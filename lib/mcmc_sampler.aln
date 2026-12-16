@@ -180,18 +180,32 @@
       4607019963775302583 13819351973668611272 4607040195955932526 13818917306274040502 4607059093103722971 13818481678489208312 4607076652372832968 13818045155918056723 4607092871118901179 13817607804299279311 4607107746899444102 13817169689496421151 4607121277474223905 13816418098203238353 4607133460805585796 13815539211942059022
       4607144295058764886 13814659195793660703 4607153778602162496 13813778182285238422 4607161910007591876 13812896304094185910 4607168688050493276 13811487330910918640 4607174111710118367 13809720912864398679 4607178180169683960 13807870668321181428 4607180892816495009 13804334636947672829 4607182249242036882 13797096252370256031))
 
-  ;; Compile-time .rodata exponent-ln2 table [12288..13311] (64 entries [(10-lz)*ln2_hi, (10-lz)*ln2_lo], bit-exact).
+  ;; Compile-time .rodata exponent-ln2 table [12288..13311] indexed directly by (e & 63) for e in [1023, 1076]:
+  ;; slot s in [0..52] holds (s-52)*ln2 [hi, lo], slot 63 holds -53*ln2 [hi, lo], bit-exact to (10-lz)*ln2.
   (defmacro hmc-mtab-p3 ()
-    `(hmc-pack-words
-      4619490161887594603 4373195224286228519 4618709747541573933 4372454493248335943 4617929333195553263 4371513776100966463 4617148918849532593 4370573058953596983 4616368504503511923 4369632341806227503 4614986562260224107 4368691624658858023 4613425733568182767 4367010176473595967 4611864904876141427 4365128742178857007
-      4608922133940812271 4362506576846225471 4604418534313441775 4358002977218854975 0 0 13827790571168217583 13581375014073630783 13832294170795588079 13585878613701001279 13835236941730917235 13588500779033632815 13836797770422958575 13590382213328371775 13838358599114999915 13592063661513633831
-      13839740541358287731 13593004378661003311 13840520955704308401 13593945095808372791 13841301370050329071 13594885812955742271 13842081784396349741 13595826530103111751 13842862198742370411 13596567261141004327 13843642613088391081 13597037619714689067 13844244140985658227 13597507978288373807 13844634348158668562 13597978336862058547
-      13845024555331678897 13598448695435743287 13845414762504689232 13598919054009428027 13845804969677699567 13599389412583112767 13846195176850709902 13599859771156797507 13846585384023720237 13600330129730482247 13846975591196730572 13600800488304166987 13847365798369740907 13601070860768374823 13847756005542751242 13601306040055217193
-      13848146212715761577 13601541219342059563 13848536419888771912 13601776398628901933 13848747740613028723 13602011577915744303 13848942844199533891 13602246757202586673 13849137947786039058 13602481936489429043 13849333051372544226 13602717115776271413 13849528154959049393 13602952295063113783 13849723258545554561 13603187474349956153
-      13849918362132059728 13603422653636798523 13850113465718564896 13603657832923640893 13850308569305070063 13603893012210483263 13850503672891575230 13604128191497325633 13850698776478080398 13604363370784168003 13850893880064585565 13604598550071010373 13851088983651090733 13604833729357852743 13851284087237595900 13605068908644695113
-      13851479190824101068 13605304087931537483 13851674294410606235 13605456870752324134 13851869397997111403 13605574460395745319 13852064501583616570 13605692050039166504 13852259605170121738 13605809639682587689 13852454708756626905 13605927229326008874 13852649812343132073 13606044818969430059 13852844915929637240 13606162408612851244
-      13853040019516142408 13606279998256272429 13853153788447146636 13606397587899693614 13853251340240399219 13606515177543114799 13853348892033651803 13606632767186535984 13853446443826904387 13606750356829957169 13853543995620156970 13606867946473378354 13853641547413409554 13606985536116799539 13853739099206662138 13607103125760220724
-      0.008333333333333333 -0.16666666666666666 0.041666666666666664))
+    (let* ((old (vec
+                  4619490161887594603 4373195224286228519 4618709747541573933 4372454493248335943 4617929333195553263 4371513776100966463 4617148918849532593 4370573058953596983 4616368504503511923 4369632341806227503 4614986562260224107 4368691624658858023 4613425733568182767 4367010176473595967 4611864904876141427 4365128742178857007
+                  4608922133940812271 4362506576846225471 4604418534313441775 4358002977218854975 0 0 13827790571168217583 13581375014073630783 13832294170795588079 13585878613701001279 13835236941730917235 13588500779033632815 13836797770422958575 13590382213328371775 13838358599114999915 13592063661513633831
+                  13839740541358287731 13593004378661003311 13840520955704308401 13593945095808372791 13841301370050329071 13594885812955742271 13842081784396349741 13595826530103111751 13842862198742370411 13596567261141004327 13843642613088391081 13597037619714689067 13844244140985658227 13597507978288373807 13844634348158668562 13597978336862058547
+                  13845024555331678897 13598448695435743287 13845414762504689232 13598919054009428027 13845804969677699567 13599389412583112767 13846195176850709902 13599859771156797507 13846585384023720237 13600330129730482247 13846975591196730572 13600800488304166987 13847365798369740907 13601070860768374823 13847756005542751242 13601306040055217193
+                  13848146212715761577 13601541219342059563 13848536419888771912 13601776398628901933 13848747740613028723 13602011577915744303 13848942844199533891 13602246757202586673 13849137947786039058 13602481936489429043 13849333051372544226 13602717115776271413 13849528154959049393 13602952295063113783 13849723258545554561 13603187474349956153
+                  13849918362132059728 13603422653636798523 13850113465718564896 13603657832923640893 13850308569305070063 13603893012210483263 13850503672891575230 13604128191497325633 13850698776478080398 13604363370784168003 13850893880064585565 13604598550071010373 13851088983651090733 13604833729357852743 13851284087237595900 13605068908644695113
+                  13851479190824101068 13605304087931537483 13851674294410606235 13605456870752324134 13851869397997111403 13605574460395745319 13852064501583616570 13605692050039166504 13852259605170121738 13605809639682587689 13852454708756626905 13605927229326008874 13852649812343132073 13606044818969430059 13852844915929637240 13606162408612851244
+                  13853040019516142408 13606279998256272429 13853153788447146636 13606397587899693614 13853251340240399219 13606515177543114799 13853348892033651803 13606632767186535984 13853446443826904387 13606750356829957169 13853543995620156970 13606867946473378354 13853641547413409554 13606985536116799539 13853739099206662138 13607103125760220724))
+           (build (lambda (self s acc)
+                    (if (fx= s 64) (reverse acc)
+                      (let* ((lz (cond ((fx<= s 52) (fx- 62 s)) ((fx= s 63) 63) (t 10)))
+                             (hi (at old (fxshl lz 1)))
+                             (lo (at old (fx+ (fxshl lz 1) 1))))
+                        (self self (fx+ s 1) (cons (bytes-u64 lo) (cons (bytes-u64 hi) acc)))))))
+           (tail (list (bytes-u64 (f64->bits 0.008333333333333333))
+                       (bytes-u64 (f64->bits -0.16666666666666666))
+                       (bytes-u64 (f64->bits 0.041666666666666664))
+                       (bytes-u64 (f64->bits -0.25))
+                       (bytes-u64 (f64->bits 0.3333333333333333))
+                       (bytes-u64 (f64->bits -0.5))
+                       (bytes-u64 (f64->bits -2.0)))))
+      (bytes-concat (append (build build 0 nil) tail))))
 
   ;; Combined 13 KiB L1-resident read-only math table literal (zero runtime build cost or allocation).
   (defmacro hmc-mtab-lit ()
@@ -199,33 +213,32 @@
 
   ;; Zero-divsd, zero-clz 256-table ln(sm64_unit(s)): via (f64->bits (f64 k53)) hardware normalization.
   ;; Keeps the (hi + ((lo + c) + p)) table-sum order, so draws stay bit-identical to the clz formulation (not to m/log).
-  ;; k53 in [1, 2^53] converts losslessly to IEEE-754 f64; e in [1023, 1076] gives lz = (1086 - e) & 63 in [10, 63],
-  ;; keeping kidx statically in [12288, 13296] so bytes-f64-at stays inline & nogc (.lambda PTW!).
+  ;; k53 in [1, 2^53] gives IEEE-754 biased exponent e in [1023, 1076], all 54 values distinct mod 64, so
+  ;; (b >> 48) & 1008 directly yields (e & 63) * 16 in [0, 1008] in 2 instructions (zero fx- / fxshl!).
   (defmacro log-u01-sm64 (s tab)
     `(let* ((k53# (fx- 9007199254740992 (u64->fx (u64-shr (sm64-mix ,s) 11))))
             (b# (f64->bits (f64 k53#)))
-            (lz# (fxand (fx- 1086 (u64->fx (u64-shr b# 52))) 63))
-            (kidx# (fx+ 12288 (fxshl lz# 4)))
+            (kidx# (u64->fx (u64-and (u64-shr b# 48) 1008)))
             (idx# (u64->fx (u64-and (u64-shr b# 40) 4080)))
             (m# (bits->f64 (u64-or (u64-and b# 4503599627370495) 4607182418800017408)))
             (r# (f64- (f64* m# (bytes-f64-at ,tab idx#)) 1.0))
             (p# (f64+ (f64* (f64* r# r#)
-                            (f64+ (f64* (f64+ (f64* r# -0.25) 0.3333333333333333) r#) -0.5)) r#))
-            (lv# (f64+ (bytes-f64-at ,tab kidx#)
-                       (f64+ (f64+ (bytes-f64-at ,tab (fx+ kidx# 8)) (bytes-f64-at ,tab (fx+ idx# 8))) p#))))
+                            (f64+ (f64* (f64+ (f64* r# (bytes-f64-at ,tab 13336)) (bytes-f64-at ,tab 13344)) r#) (bytes-f64-at ,tab 13352))) r#))
+            (lv# (f64+ (bytes-f64-at ,tab (fx+ 12288 kidx#))
+                       (f64+ (f64+ (bytes-f64-at ,tab (fx+ 12296 kidx#)) (bytes-f64-at ,tab (fx+ idx# 8))) p#))))
        (if (f64< lv# 0.0) lv# 0.0)))
 
   ;; Direct u64-bit 512-table cos(2*pi*sm64_unit(s)): |h| <= pi/512 (~6.14e-3), full degree-4 ch and degree-5 sh
-  ;; preserves bit-exact double-precision parity with the baseline table evaluation.
+  ;; preserves bit-exact double-precision parity with the baseline table evaluation (table-hosted coeffs -> zero spills).
   (defmacro cos-2pi-sm64 (s tab)
     `(let* ((k# (u64- 9007199254740992 (u64-shr (sm64-mix ,s) 11)))
-            (j# (fx+ 4096 (u64->fx (u64-and (u64-shr k# 40) 8176))))
+            (j# (u64->fx (u64-and (u64-shr k# 40) 8176)))
             (rem# (fx- (u64->fx (u64-and k# 17592186044415)) 8796093022208))
             (h# (f64* (f64 rem#) 6.975736996017264e-16))
             (h2# (f64* h# h#))
-            (ch# (f64+ (f64* (f64+ (f64* h2# 0.041666666666666664) -0.5) h2#) 1.0))
-            (sh# (f64* (f64+ (f64* (f64+ (f64* h2# (bytes-f64-at ,tab 13312)) -0.16666666666666666) h2#) 1.0) h#)))
-       (f64- (f64* (bytes-f64-at ,tab j#) ch#) (f64* (bytes-f64-at ,tab (fx+ j# 8)) sh#))))
+            (ch# (f64+ (f64* (f64+ (f64* h2# (bytes-f64-at ,tab 13328)) (bytes-f64-at ,tab 13352)) h2#) 1.0))
+            (sh# (f64* (f64+ (f64* (f64+ (f64* h2# (bytes-f64-at ,tab 13312)) (bytes-f64-at ,tab 13320)) h2#) 1.0) h#)))
+       (f64- (f64* (bytes-f64-at ,tab (fx+ 4096 j#)) ch#) (f64* (bytes-f64-at ,tab (fx+ 4104 j#)) sh#))))
 
   ;; Branchless intra-module cos(2*pi*w) for w in [0, 1]: degree-10 Chebyshev polynomial in z = (w - 0.5)^2 in [0, 0.25]
   ;; evaluated in Estrin form (zero branches, zero table loads, max error <= 3e-15).
@@ -297,7 +310,7 @@
   ;; Validates user callbacks before using their output as a momentum increment.
   (def- evaluate ((target Target) (q f64-vec) (n i64)) -> (r/Option Point)
     (if (not (all-finite? q 0 n)) (r/None)
-      (let ((v (funcall target q)))
+      (let ((v (target q)))
         (if (and (fin-p (car v)) (fx= n (f64-vec-len (cdr v))) (all-finite? (cdr v) 0 n))
           (r/Some (make-Point q (car v) (cdr v))) (r/None)))))
 
@@ -567,28 +580,29 @@
           (refresh-kick-2x! (f64-vec-set vm i1 v1) (fx+ i 2) cg h l n heps k2)))))
 
   ;; 2-lane pipelined Box-Muller + kick macro keeping s unboxed in 1 GPR across pairs (zero sm64-skip mul!).
-  (defmacro rk-pair (v cg heps tab s off acc v-out s-out k-out body)
-    `(let* ((s1# (sm64-next ,s)) (s2# (sm64-next s1#)) (s3# (sm64-next s2#)) (,s-out (sm64-next s3#))
-            (r0# (f64sqrt (f64* (log-u01-sm64 s1# ,tab) -2.0)))
-            (r1# (f64sqrt (f64* (log-u01-sm64 s3# ,tab) -2.0)))
-            (z0# (f64* r0# (cos-2pi-sm64 s2# ,tab)))
-            (k1# (f64+ ,acc (f64* z0# z0#)))
-            ((vm# !f64-vec) (f64-vec-set ,v ,off (f64+ z0# (f64* (f64-vec-ref ,cg ,off) ,heps))))
-            (z1# (f64* r1# (cos-2pi-sm64 ,s-out ,tab)))
-            (,k-out (f64+ k1# (f64* z1# z1#)))
-            ((,v-out !f64-vec) (f64-vec-set vm# (fx+ ,off 1) (f64+ z1# (f64* (f64-vec-ref ,cg (fx+ ,off 1)) ,heps)))))
-       ,body))
+  (defmacro rk-pair (v cg heps tab s off acc first? v-out s-out k-out body)
+    (let ((k1-expr (if first? `(f64* z0# z0#) `(f64+ ,acc (f64* z0# z0#)))))
+      `(let* ((s1# (sm64-next ,s)) (s2# (sm64-next s1#)) (s3# (sm64-next s2#)) (,s-out (sm64-next s3#))
+              (r0# (f64sqrt (f64* (log-u01-sm64 s1# ,tab) -2.0)))
+              (r1# (f64sqrt (f64* (log-u01-sm64 s3# ,tab) -2.0)))
+              (z0# (f64* r0# (cos-2pi-sm64 s2# ,tab)))
+              (k1# ,k1-expr)
+              ((vm# !f64-vec) (f64-vec-set ,v ,off (f64+ z0# (f64* (f64-vec-ref ,cg ,off) ,heps))))
+              (z1# (f64* r1# (cos-2pi-sm64 ,s-out ,tab)))
+              (,k-out (f64+ k1# (f64* z1# z1#)))
+              ((,v-out !f64-vec) (f64-vec-set vm# (fx+ ,off 1) (f64+ z1# (f64* (f64-vec-ref ,cg (fx+ ,off 1)) ,heps)))))
+         ,body)))
 
   ;; Dedicated 5-pair PTW Box-Muller + kick for n==10 (param 0 = v -> direct .lambda chaining, 0 wr_slow, 0 jae!).
   (def- refresh-kick-10! ((v !f64-vec) (cg f64-vec) (h i64) (l i64) (heps f64)) -> !f64-vec
     (if (fx< h -900000000000000000) (refresh-kick-10! v cg 0 l heps)
       (let* ((tab (hmc-mtab-lit)) (s0 (pack-u64 h l))
              (_a (f64-vec-ref cg 9)) (_b (f64-vec-ref v 10)))
-        (rk-pair v cg heps tab s0 0 0.0 v1 s1 k1
-          (rk-pair v1 cg heps tab s1 2 k1 v2 s2 k2
-            (rk-pair v2 cg heps tab s2 4 k2 v3 s3 k3
-              (rk-pair v3 cg heps tab s3 6 k3 v4 s4 k4
-                (rk-pair v4 cg heps tab s4 8 k4 v5 _s5 k5
+        (rk-pair v cg heps tab s0 0 0.0 t v1 s1 k1
+          (rk-pair v1 cg heps tab s1 2 k1 nil v2 s2 k2
+            (rk-pair v2 cg heps tab s2 4 k2 nil v3 s3 k3
+              (rk-pair v3 cg heps tab s3 6 k3 nil v4 s4 k4
+                (rk-pair v4 cg heps tab s4 8 k4 nil v5 _s5 k5
                   (f64-vec-set v5 10 (f64* 0.5 k5))))))))))
 
   ;; Packs u64 state s into two unboxed 32-bit fixnums via a tiny macro to prevent BigInt boxing across loop params.
@@ -630,6 +644,23 @@
        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ,out (fx+ ,base (fx+ ,off 3)) x3#)
          (fx+ ,base (fx+ ,off 2)) x2#) (fx+ ,base (fx+ ,off 1)) x1#) (fx+ ,base ,off) x0#)))
 
+  ;; Dedicated 10-lane PTW drift (q at param 0 -> .lambda PTW with 0 wr_slow, 0 rt_fbip_f64_vec_set, 1 BCE!).
+  (def- drift-10! ((q !f64-vec) (xq f64-vec) (v &f64-vec) (eps f64) (guard i64)) -> f64-vec
+    (if (fx< guard 0) (drift-10! q xq v eps 0)
+      (let* ((q9 (f64+ (f64* (f64-vec-ref v 9) eps) (f64-vec-ref xq 9)))
+             (q8 (f64+ (f64* (f64-vec-ref v 8) eps) (f64-vec-ref xq 8)))
+             ((q0 !f64-vec) (f64-vec-set (f64-vec-set q 9 q9) 8 q8)))
+        (drift-blk4 q0 xq v eps 4 (f64+ q8 q9) q1 a1
+          (drift-blk4 q1 xq v eps 0 a1 q2 a2 (if (fin-p a2) q2 xq))))))
+
+  ;; Dedicated 10-lane nogc interior kick (single writability check + 1-check Window BCE + 0 spills!).
+  (def- kick-10! ((v !f64-vec) (ng f64-vec) (eps f64)) -> !f64-vec
+    (let* ((u9 (f64+ (f64* (f64-vec-ref ng 9) eps) (f64-vec-ref v 9)))
+           (u8 (f64+ (f64* (f64-vec-ref ng 8) eps) (f64-vec-ref v 8)))
+           ((v0 !f64-vec) (f64-vec-set (f64-vec-set v 9 u9) 8 u8))
+           ((v1 !f64-vec) (kick-blk4 v0 ng eps 4)))
+      (kick-blk4 v1 ng eps 0)))
+
   ;; Zero-boxing leapfrog integrator for warmup: stores ke1 (or NaN) in v[n] and nlp in v[n+1].
   (def- hmc-leap! ((v !f64-vec) (target Target) (xq f64-vec) (eps f64) (heps f64) (n i64) (left i64))
       -> (values f64-vec f64-vec f64-vec)
@@ -639,15 +670,15 @@
       (bind (q qok) (if (not (eq q0 xq)) (values q0 t) (drift-check-cold! (f64-vec-make n 0.0) xq v 0 n eps))
         (if (not qok)
           (values (f64-vec-set v n (f64/ 0.0 0.0)) xq xq)
-          (let* ((ev (funcall target q)) (nlp (car ev)) (ng (cdr ev)))
+          (let* ((ev (target q)) (nlp (car ev)) (ng (cdr ev)))
             (if (and (f64p nlp) (f64-vecp ng) (fin-p nlp) (fx= n (f64-vec-len ng)))
               (if (fx> left 1)
-                (hmc-leap! (if (fx= n 10) (kick-10! v ng left eps) (kick-8x! v 0 ng n eps)) target q eps heps n (fx- left 1))
+                (hmc-leap! (if (fx= n 10) (kick-10! v ng eps) (kick-8x! v 0 ng n eps)) target q eps heps n (fx- left 1))
                 (let ((ke1 (if (fx= n 10) (kk-10-m v ng heps) (kick-kinetic v ng heps 0 n 0.0))))
                   (values (f64-vec-set (f64-vec-set v (fx+ n 1) nlp) n ke1) q ng)))
               (values (f64-vec-set v n (f64/ 0.0 0.0)) xq xq)))))))
 
-  ;; Carries HMC chain state across thread-local arena chunks (zero GC pauses on 4-core pmap-vec!).
+  ;; Carries HMC chain state across L1/L2-resident thread-local arena chunks.
   (struct HmcChunk (cq f64-vec) (clp f64) (cg f64-vec) (h i64) (l i64)
                    (i i64) (eps f64) (state Adapt) (yes i64) (bad i64))
 
@@ -694,24 +725,6 @@
                         (hmc-warm-chunk! cfg nq nl ng1 nh nl0 j stop (cdr up) (car up)))
                       (hmc-warm-chunk! cfg nq nl ng1 nh nl0 j stop eps state)))))))))))
 
-  ;; Dedicated 10-lane PTW drift (q at param 0 -> .lambda PTW with 0 wr_slow, 0 rt_fbip_f64_vec_set, 1 BCE!).
-  (def- drift-10! ((q !f64-vec) (xq f64-vec) (v &f64-vec) (eps f64) (guard i64)) -> f64-vec
-    (if (fx< guard 0) (drift-10! q xq v eps 0)
-      (let* ((q9 (f64+ (f64* (f64-vec-ref v 9) eps) (f64-vec-ref xq 9)))
-             (q8 (f64+ (f64* (f64-vec-ref v 8) eps) (f64-vec-ref xq 8)))
-             ((q0 !f64-vec) (f64-vec-set (f64-vec-set q 9 q9) 8 q8)))
-        (drift-blk4 q0 xq v eps 4 (f64+ q8 q9) q1 a1
-          (drift-blk4 q1 xq v eps 0 a1 q2 a2 (if (fin-p a2) q2 xq))))))
-
-  ;; Dedicated 10-lane nogc PTW interior kick (v at param 0 -> .lambda PTW with 0 wr_slow, 0 fbip, 0 jae, 0 spills!).
-  (def- kick-10! ((v !f64-vec) (ng f64-vec) (h i64) (eps f64)) -> !f64-vec
-    (if (fx< h -900000000000000000) (kick-10! v ng 0 eps)
-      (let* ((u9 (f64+ (f64* (f64-vec-ref ng 9) eps) (f64-vec-ref v 9)))
-             (u8 (f64+ (f64* (f64-vec-ref ng 8) eps) (f64-vec-ref v 8)))
-             ((v0 !f64-vec) (f64-vec-set (f64-vec-set v 9 u9) 8 u8))
-             ((v1 !f64-vec) (kick-blk4 v0 ng eps 4)))
-        (kick-blk4 v1 ng eps 0))))
-
   ;; Inline 10-lane exact left-to-right final kick + kinetic energy (read-only -> 0 wr_slow, 1 BCE per vec, 0 calls!).
   (defmacro kk-10-m (v g heps)
     `(let* ((_a (f64-vec-ref ,g 9)) (_b (f64-vec-ref ,v 9))
@@ -729,12 +742,11 @@
              ((o1 !f64-vec) (store-blk4 o0 x b 4)))
         (store-blk4 o1 x b 0))))
 
-  ;; Ultra-compact .lambda PTW HMC sampling chunk loop for 10D states (0 wr_slow, 0 rt_fbip_f64_vec_set!):
-  ;; kk-10-m (read-only) inlines cleanly; drift-10!, kick-10!, store-10!, refresh-kick-10! run in param-0 nogc .lambda twins!
+  ;; Ultra-compact .lambda PTW HMC sampling chunk loop for 10D states (reuses v across all draws, direct call *%r11 target):
+  ;; drift-10!, kick-10!, store-10!, refresh-kick-10! run in param-0 nogc .lambda twins with 0 wr_slow and 0 rt_b_funcall!
   ;; ll = (leaps << 16) | left; oyb = (bad << 24) | (yes << 15) | off.
   (def- hmc-sample-10! ((v !f64-vec) (out !f64-vec) (target Target) (cq f64-vec) (cg f64-vec) (xq f64-vec)
-                        (ll i64) (h i64) (l i64) (oyb i64)
-                        (clp f64) (k0 f64) (eps f64) (heps f64))
+                        (ll i64) (h i64) (l i64) (oyb i64) (clp f64) (k0 f64) (eps f64) (heps f64))
       -> (tuple HmcChunk f64-vec i64 i64 i64)
     (let ((left (fxand ll 65535)))
       (if (fx> left 0)
@@ -743,11 +755,10 @@
             (if (not qok)
               (hmc-sample-10! v (store-draw-8x! out 0 cq (fxand oyb 32767) 10) target cq cg cq
                 (fx- ll left) h l (fx+ (fx+ oyb 10) 16777216) clp 0.0 eps heps)
-              (let* ((ev (funcall target q)) (nlp (car ev)) (ng (cdr ev)))
+              (let* ((ev (target q)) (nlp (car ev)) (ng (cdr ev)))
                 (if (and (f64p nlp) (f64-vecp ng) (fin-p nlp) (fx= 10 (f64-vec-len ng)))
                   (if (fx> left 1)
-                    (hmc-sample-10! (kick-10! v ng h eps) out target cq cg q
-                      (fx- ll 1) h l oyb clp k0 eps heps)
+                    (hmc-sample-10! (kick-10! v ng eps) out target cq cg q (fx- ll 1) h l oyb clp k0 eps heps)
                     (let* ((ke1 (kk-10-m v ng heps))
                            (ratio (f64+ (f64- nlp clp) (f64- k0 ke1)))
                            (off (fxand oyb 32767)))
@@ -772,10 +783,9 @@
               (if (not (fin-p nk0))
                 (hmc-sample-10! v1 (store-draw-8x! out 0 cq off 10) target cq cg cq
                   ll nh nl0 (fx+ (fx+ oyb 10) 16777216) clp 0.0 eps heps)
-                (hmc-sample-10! v1 out target cq cg cq
-                  (fxor ll (fxshr ll 16)) nh nl0 oyb clp nk0 eps heps))))))))
+                (hmc-sample-10! v1 out target cq cg cq (fxor ll (fxshr ll 16)) nh nl0 oyb clp nk0 eps heps))))))))
 
-  ;; General-dimension post-warmup draw + leapfrog loop (direct .lambda 8x calls, 0 wrapper boxing!).
+  ;; General-dimension post-warmup draw + leapfrog loop (reuses v across all draws, direct target call).
   ;; oyb packs off in low 32 bits (< 2^32, safe for all admitted dims up to 33.5M), yes in bits 32..40, bad in bits 41..59.
   (def- hmc-sample-chunk! ((out !f64-vec) (v !f64-vec) (target Target) (cq f64-vec) (cg f64-vec) (xq f64-vec)
                            (n i64) (leaps i64) (left i64) (h i64) (l i64) (oyb i64)
@@ -787,7 +797,7 @@
           (if (not qok)
             (hmc-sample-chunk! (store-draw-8x! out 0 cq (fxand oyb 4294967295) n) v target cq cg cq
               n leaps 0 h l (fx+ (fx+ oyb n) 2199023255552) clp 0.0 eps heps)
-            (let* ((ev (funcall target q)) (nlp (car ev)) (ng (cdr ev)))
+            (let* ((ev (target q)) (nlp (car ev)) (ng (cdr ev)))
               (if (and (f64p nlp) (f64-vecp ng) (fin-p nlp) (fx= n (f64-vec-len ng)))
                 (if (fx> left 1)
                   (hmc-sample-chunk! out (kick-8x! v 0 ng n eps) target cq cg q
@@ -818,16 +828,19 @@
                 n leaps 0 nh nl0 (fx+ (fx+ oyb n) 2199023255552) clp 0.0 eps heps)
               (hmc-sample-chunk! out v1 target cq cg cq n leaps leaps nh nl0 oyb clp nk0 eps heps)))))))
 
-  ;; Retained draws per arena chunk: bounded to <= 500 (oyb 9-bit yes/bad cap & GC64K safe) and <= 16,384 lanes.
-  (def- chunk-draws ((n i64)) -> i64
-    (let ((c (fx/ 16384 n))) (cond ((fx< c 1) 1) ((fx> c 500) 500) (t c))))
+  ;; Retained draws per L1/L2-resident arena chunk: caps per-chunk live+dead arena working set across n & leaps
+  ;; so streaming RSS stays flat, arena transitions stay infrequent, and GC64K never copies large buffers.
+  (def- chunk-draws ((n i64) (leaps i64)) -> i64
+    (let* ((per (fx* (fx+ n 4) (fx+ 2 (fxshl (if (fx> leaps 256) 256 leaps) 1))))
+           (c (fx/ 84000 per)))
+      (cond ((fx< c 1) 1) ((fx> c 500) 500) (t c))))
 
   ;; Outer arena-chunked HMC chain driver: dispatches 10D states (leaps < 65536) to nogc-leaf hmc-sample-10!, else general path.
   (def- hmc-chain-sample! ((cfg HmcCfg) (st HmcChunk) (i i64) (out !f64-vec)) -> McmcChain
     (let ((end (hmccfg-end cfg)) (warm (hmccfg-warm cfg)) (n (hmccfg-n cfg)) (leaps (hmccfg-leaps cfg)))
       (if (fx>= i end)
         (make-McmcChain out (hmcchunk-yes st) (hmcchunk-bad st) (hmcchunk-eps st))
-        (let* ((cd (chunk-draws n))
+        (let* ((cd (chunk-draws n leaps))
                (stop0 (fx+ i cd)) (stop (if (fx> stop0 end) end stop0))
                (nd (fx- stop i))
                (eps (hmcchunk-eps st))
@@ -851,11 +864,12 @@
 
   ;; Warmup phase driver using L1/L2-resident arena chunks before handing off to hmc-chain-sample!.
   (def- hmc-chain-warm! ((cfg HmcCfg) (st HmcChunk)) -> McmcChain
-    (let ((i (hmcchunk-i st)) (warm (hmccfg-warm cfg)) (end (hmccfg-end cfg)) (n (hmccfg-n cfg)))
+    (let ((i (hmcchunk-i st)) (warm (hmccfg-warm cfg)) (end (hmccfg-end cfg))
+          (n (hmccfg-n cfg)) (leaps (hmccfg-leaps cfg)))
       (if (fx>= i warm)
         (let ((nd (fx- end warm)))
-          (hmc-chain-sample! cfg st i (f64-vec-make (if (fx<= nd (chunk-draws n)) 0 (fx* n nd)) 0.0)))
-        (let* ((stop0 (fx+ i (chunk-draws n))) (stop (if (fx> stop0 warm) warm stop0))
+          (hmc-chain-sample! cfg st i (f64-vec-make (if (fx<= nd (chunk-draws n leaps)) 0 (fx* n nd)) 0.0)))
+        (let* ((stop0 (fx+ i (chunk-draws n leaps))) (stop (if (fx> stop0 warm) warm stop0))
                (res (with-arena
                       (hmc-warm-chunk! cfg (hmcchunk-cq st) (hmcchunk-clp st)
                         (hmcchunk-cg st) (hmcchunk-h st) (hmcchunk-l st) i stop (hmcchunk-eps st) (hmcchunk-state st)))))

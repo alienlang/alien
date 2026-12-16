@@ -442,16 +442,9 @@ fun xaFfiParseParamsLoopOpts(ps: Any?, seen: Any?, acc: Any?, ctx: Any?, allowCf
 // `let`, `quote`, `lambda`, `setq`, `while`, `def`, `defmacro`, `match`, `fn`, ...): such a form is dispatched before
 // any call, so an extern-c binding of that name could never be called.
 fun xaFfiSpecialFormNameP(low: Any?): Any? {
-    return xaAirDualStrMemP(
+    return xaSetHas(
         low,
-        listOf(
-            "quote", "quasiquote", "unquote", "unquote-splicing", "if", "cond", "case",
-            "match", "recv-match", "let", "let*", "par-let", "mv-let", "bind", "lambda",
-            "fn", "progn", "and", "or", "def", "def-", "defun", "defun-local",
-            "defmacro", "struct", "defstruct", "data", "module", "import", "export",
-            "setq", "defvar", "while", "with-arena", "catch-return", "return-val",
-            "values", "future", "->>", "extern-c", "export-c", "ffi-callback"
-        )
+        " quote quasiquote unquote unquote-splicing if cond case match recv-match let let* par-let mv-let bind lambda fn progn and or def def- defun defun-local defmacro struct defstruct data module import export setq defvar while with-arena catch-return return-val values future ->> extern-c export-c ffi-callback "
     )
 }
 
@@ -805,22 +798,9 @@ fun xaFfiInternalPrefix(s: Any?): Any? {
 
 // Test whether s is a core libc/libm/loader symbol that a library export must never interpose process-wide.
 fun xaFfiLibcReservedP(s: Any?): Any? {
-    return xaAirDualStrMemP(
+    return xaSetHas(
         s,
-        listOf(
-            "malloc", "free", "calloc", "realloc", "reallocarray", "posix_memalign",
-            "aligned_alloc", "memalign", "valloc", "pvalloc", "malloc_usable_size",
-            "memcpy", "memmove", "memset", "memcmp", "memchr", "strlen", "strnlen",
-            "strcmp", "strncmp", "strcpy", "strncpy", "strcat", "strdup", "strndup",
-            "strchr", "strrchr", "strstr", "abort", "exit", "_exit", "_Exit", "atexit",
-            "at_quick_exit", "quick_exit", "errno", "environ", "getauxval", "dlopen",
-            "dlsym", "dlclose", "dlerror", "dladdr", "signal", "sigaction",
-            "sigprocmask", "raise", "fork", "vfork", "execve", "execvp", "system",
-            "getpid", "gettid", "syscall", "setjmp", "longjmp", "sigsetjmp",
-            "siglongjmp", "printf", "fprintf", "sprintf", "snprintf", "puts", "fputs",
-            "fwrite", "fread", "fflush", "fopen", "fclose", "stdin", "stdout", "stderr",
-            "_init", "_fini"
-        )
+        " malloc free calloc realloc reallocarray posix_memalign aligned_alloc memalign valloc pvalloc malloc_usable_size memcpy memmove memset memcmp memchr strlen strnlen strcmp strncmp strcpy strncpy strcat strdup strndup strchr strrchr strstr abort exit _exit _Exit atexit at_quick_exit quick_exit errno environ getauxval dlopen dlsym dlclose dlerror dladdr signal sigaction sigprocmask raise fork vfork execve execvp system getpid gettid syscall setjmp longjmp sigsetjmp siglongjmp printf fprintf sprintf snprintf puts fputs fwrite fread fflush fopen fclose stdin stdout stderr _init _fini "
     )
 }
 
@@ -965,15 +945,9 @@ fun xaFfiValidateExternsLoop(exts: Any?, isa: Any?, symPfx: Any?, funs: Any?, tb
 
 // Return true when object-CLI flag `a` consumes a following value argument after `--`.
 fun xaFfiCliObjValFlagP(a: Any?): Any? {
-    return xaAirDualStrMemP(
+    return xaSetHas(
         a,
-        listOf(
-            "--target", "--out-obj", "--gc-size", "--lib-prefix", "--emit-header",
-            "--emit-modulemap", "--minos", "--sdk-version", "--caps", "--file",
-            "--aln-manifest", "--wasm-min-pages", "--wasm-max-pages",
-            "--wasm-stack-size", "--debug-comp-dir", "--debug-src", "--debug-rt",
-            "--debug-rt-root"
-        )
+        " --target --out-obj --gc-size --lib-prefix --emit-header --emit-modulemap --minos --sdk-version --caps --file --aln-manifest --wasm-min-pages --wasm-max-pages --wasm-stack-size --debug-comp-dir --debug-src --debug-rt --debug-rt-root "
     )
 }
 
@@ -2171,26 +2145,9 @@ fun xaFfiTypeToC99(ty: Any?): Any? {
 
 // Recognize C/C++ keywords, predefined tokens and names supplied by the header's standard includes.
 fun xaFfiCKeywordP(s: Any?): Any? {
-    return xaAirDualStrMemP(
+    return xaSetHas(
         s,
-        listOf(
-            "auto", "break", "case", "char", "const", "continue", "default", "do",
-            "double", "else", "enum", "extern", "float", "for", "goto", "if", "inline",
-            "int", "long", "register", "restrict", "return", "short", "signed",
-            "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned",
-            "void", "volatile", "while", "bool", "true", "false", "class", "namespace",
-            "template", "typename", "new", "delete", "operator", "private", "protected",
-            "public", "virtual", "this", "try", "catch", "throw", "using", "nullptr",
-            "alignas", "alignof", "and", "and_eq", "asm", "bitand", "bitor", "char8_t",
-            "char16_t", "char32_t", "compl", "concept", "consteval", "constexpr",
-            "constinit", "const_cast", "co_await", "co_return", "co_yield", "decltype",
-            "dynamic_cast", "explicit", "export", "friend", "mutable", "noexcept",
-            "not", "not_eq", "or", "or_eq", "reinterpret_cast", "requires",
-            "static_assert", "static_cast", "thread_local", "typeid", "wchar_t", "xor",
-            "xor_eq", "typeof", "typeof_unqual", "NULL", "offsetof", "max_align_t",
-            "ptrdiff_t", "size_t", "nullptr_t", "intptr_t", "uintptr_t", "intmax_t",
-            "uintmax_t", "rsize_t"
-        )
+        " auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while bool true false class namespace template typename new delete operator private protected public virtual this try catch throw using nullptr alignas alignof and and_eq asm bitand bitor char8_t char16_t char32_t compl concept consteval constexpr constinit const_cast co_await co_return co_yield decltype dynamic_cast explicit export friend mutable noexcept not not_eq or or_eq reinterpret_cast requires static_assert static_cast thread_local typeid wchar_t xor xor_eq typeof typeof_unqual NULL offsetof max_align_t ptrdiff_t size_t nullptr_t intptr_t uintptr_t intmax_t uintmax_t rsize_t "
     )
 }
 
