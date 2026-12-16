@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 247 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 250 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4201,11 +4201,46 @@ function xaCanShortBrPosP(lbl: unknown, pos: unknown, acnt: unknown, tbl: unknow
 }
 
 /**
+ * True when `insts` contains no explicit short-branch opcodes `6` (`jcc-s`) or `8` (`jmp-s`),
+ * so fusing `(1 4 5) (19 5)` into 1-byte `leave` cannot shift an explicit short branch across an alignment directive.
+ */
+export function xaStreamNoShortBrP(insts: unknown): unknown {
+  if ((insts === null)) {
+    return true;
+  } else if (al_truthy((() => {
+    const op = head(head(insts));
+    return (al_equal(op, 6n) || al_equal(op, 8n));
+  })())) {
+    return null;
+  } else {
+    return xaStreamNoShortBrP(tail(insts));
+  }
+}
+
+/**
  * Fused pass-1 scan over one function's numeric IR. The public cursor is a byte run since the last event;
  * the inner loop keeps the run's origin fixed and only computes its length when it records an event.
  */
-export function xaStreamPass1AlignFn(insts: unknown, pos: unknown, run: unknown, evts: unknown, meta: unknown): unknown {
-  return xaStreamPass1AlignCursor(insts, pos, al_wrap((pos - run)), evts, meta);
+export function xaStreamPass1AlignFn(insts: unknown, pos: unknown, run: unknown, evts: unknown, meta: unknown, fuseP: unknown): unknown {
+  return xaStreamPass1AlignCursor(insts, pos, al_wrap((pos - run)), evts, meta, fuseP);
+}
+
+/**
+ * True when `ins` is `(1 4 5)` (`mov rsp, rbp`) immediately followed by `(19 5)` (`pop rbp`),
+ * which encodes identically as 1-byte `leave` (`0xC9`) on System V x86-64 ELF64 (saving 3 B).
+ */
+// local
+function xaStreamLeavePairP(ins: unknown, rest: unknown): unknown {
+  return (
+    al_bool((head(tail(ins)) === 4n)) &&
+    (
+      al_bool((head(tail(tail(ins))) === 5n)) &&
+      (
+        pairp(rest) &&
+        (pairp(head(rest)) && (al_equal(head(head(rest)), 19n) && al_equal(head(tail(head(rest))), 5n)))
+      )
+    )
+  );
 }
 
 /**
@@ -4213,7 +4248,7 @@ export function xaStreamPass1AlignFn(insts: unknown, pos: unknown, run: unknown,
  * hasbr|acnt<<1|nlbls<<21. Returns nil if symbolic opcodes require normalization.
  */
 // local
-function xaStreamPass1AlignCursor(insts: unknown, pos: unknown, origin: unknown, evts: unknown, meta: unknown): unknown {
+function xaStreamPass1AlignCursor(insts: unknown, pos: unknown, origin: unknown, evts: unknown, meta: unknown, fuseP: unknown): unknown {
   if ((insts === null)) {
     return [pos, al_wrap((pos - origin)), evts, (meta >> 21n), al_bool((!((meta & 1n) === 0n)))];
   } else {
@@ -4225,9 +4260,16 @@ function xaStreamPass1AlignCursor(insts: unknown, pos: unknown, origin: unknown,
       {
         const lbl = head(tail(ins));
         const pa = xaPackPosAcnt(pos, ((meta >> 1n) & 1048575n));
-        return xaStreamPass1AlignCursor(rest, pos, pos, cons(cons(al_wrap((al_wrap((pos - origin)) << 6n)), cons(pa, lbl)), evts), al_wrap((meta + 2097152n)));
+        return xaStreamPass1AlignCursor(rest, pos, pos, cons(cons(al_wrap((al_wrap((pos - origin)) << 6n)), cons(pa, lbl)), evts), al_wrap((meta + 2097152n)), fuseP);
       }
       case 1n:
+      {
+        if ((al_truthy(fuseP) && al_truthy(xaStreamLeavePairP(ins, rest)))) {
+          return xaStreamPass1AlignCursor(tail(rest), al_wrap((pos + 1n)), origin, evts, meta, fuseP);
+        } else {
+          return xaStreamPass1AlignCursor(rest, al_wrap((pos + 3n)), origin, evts, meta, fuseP);
+        }
+      }
       case 22n:
       case 23n:
       case 24n:
@@ -4238,7 +4280,7 @@ function xaStreamPass1AlignCursor(insts: unknown, pos: unknown, origin: unknown,
       case 29n:
       case 30n:
       {
-        return xaStreamPass1AlignCursor(rest, al_wrap((pos + 3n)), origin, evts, meta);
+        return xaStreamPass1AlignCursor(rest, al_wrap((pos + 3n)), origin, evts, meta, fuseP);
       }
       case 2n:
       case 14n:
@@ -4249,7 +4291,7 @@ function xaStreamPass1AlignCursor(insts: unknown, pos: unknown, origin: unknown,
         const disp = head(tail(t2));
         const sib = ((bl === 4n) ? 1n : 0n);
         const sz = (((disp === 0n) && (!(bl === 5n))) ? al_wrap((3n + sib)) : (((disp >= -128n) && (disp <= 127n)) ? al_wrap((4n + sib)) : al_wrap((7n + sib))));
-        return xaStreamPass1AlignCursor(rest, al_wrap((pos + sz)), origin, evts, meta);
+        return xaStreamPass1AlignCursor(rest, al_wrap((pos + sz)), origin, evts, meta, fuseP);
       }
       case 3n:
       case 39n:
@@ -4259,36 +4301,36 @@ function xaStreamPass1AlignCursor(insts: unknown, pos: unknown, origin: unknown,
         const disp = head(tail(t1));
         const sib = ((bl === 4n) ? 1n : 0n);
         const sz = (((disp === 0n) && (!(bl === 5n))) ? al_wrap((3n + sib)) : (((disp >= -128n) && (disp <= 127n)) ? al_wrap((4n + sib)) : al_wrap((7n + sib))));
-        return xaStreamPass1AlignCursor(rest, al_wrap((pos + sz)), origin, evts, meta);
+        return xaStreamPass1AlignCursor(rest, al_wrap((pos + sz)), origin, evts, meta, fuseP);
       }
       case 4n:
       {
         const t1 = tail(ins);
         const sz = xaMovriSize(head(t1), head(tail(t1)));
-        return xaStreamPass1AlignCursor(rest, al_wrap((pos + sz)), origin, evts, meta);
+        return xaStreamPass1AlignCursor(rest, al_wrap((pos + sz)), origin, evts, meta, fuseP);
       }
       case 5n:
       {
         const lbl = head(tail(tail(ins)));
         const pa = xaPackPosAcnt(pos, ((meta >> 1n) & 1048575n));
         const next = al_wrap((pos + 6n));
-        return xaStreamPass1AlignCursor(rest, next, next, cons(cons((al_wrap((al_wrap((pos - origin)) << 6n)) | 5n), cons(pa, lbl)), evts), (meta | 1n));
+        return xaStreamPass1AlignCursor(rest, next, next, cons(cons((al_wrap((al_wrap((pos - origin)) << 6n)) | 5n), cons(pa, lbl)), evts), (meta | 1n), fuseP);
       }
       case 6n:
       case 8n:
       {
-        return xaStreamPass1AlignCursor(rest, al_wrap((pos + 2n)), origin, evts, meta);
+        return xaStreamPass1AlignCursor(rest, al_wrap((pos + 2n)), origin, evts, meta, fuseP);
       }
       case 7n:
       {
         const lbl = head(tail(ins));
         const pa = xaPackPosAcnt(pos, ((meta >> 1n) & 1048575n));
         const next = al_wrap((pos + 5n));
-        return xaStreamPass1AlignCursor(rest, next, next, cons(cons((al_wrap((al_wrap((pos - origin)) << 6n)) | 7n), cons(pa, lbl)), evts), (meta | 1n));
+        return xaStreamPass1AlignCursor(rest, next, next, cons(cons((al_wrap((al_wrap((pos - origin)) << 6n)) | 7n), cons(pa, lbl)), evts), (meta | 1n), fuseP);
       }
       case 9n:
       {
-        return xaStreamPass1AlignCursor(rest, al_wrap((pos + 5n)), origin, evts, meta);
+        return xaStreamPass1AlignCursor(rest, al_wrap((pos + 5n)), origin, evts, meta, fuseP);
       }
       case 10n:
       case 11n:
@@ -4304,54 +4346,54 @@ function xaStreamPass1AlignCursor(insts: unknown, pos: unknown, origin: unknown,
             ? xaAdd32riSize(head(args), head(tail(args)))
             : xaAluriSize(head(args), head(tail(args)))
         );
-        return xaStreamPass1AlignCursor(rest, al_wrap((pos + sz)), origin, evts, meta);
+        return xaStreamPass1AlignCursor(rest, al_wrap((pos + sz)), origin, evts, meta, fuseP);
       }
       case 13n:
       {
         const t1 = tail(ins);
         const sz = xaTestriSize(head(t1), head(tail(t1)));
-        return xaStreamPass1AlignCursor(rest, al_wrap((pos + sz)), origin, evts, meta);
+        return xaStreamPass1AlignCursor(rest, al_wrap((pos + sz)), origin, evts, meta, fuseP);
       }
       case 15n:
       case 16n:
       case 17n:
       {
-        return xaStreamPass1AlignCursor(rest, al_wrap((pos + 7n)), origin, evts, meta);
+        return xaStreamPass1AlignCursor(rest, al_wrap((pos + 7n)), origin, evts, meta, fuseP);
       }
       case 18n:
       case 19n:
       {
         const sz = ((head(tail(ins)) >= 8n) ? 2n : 1n);
-        return xaStreamPass1AlignCursor(rest, al_wrap((pos + sz)), origin, evts, meta);
+        return xaStreamPass1AlignCursor(rest, al_wrap((pos + sz)), origin, evts, meta, fuseP);
       }
       case 21n:
       {
-        return xaStreamPass1AlignCursor(rest, al_wrap((pos + 1n)), origin, evts, meta);
+        return xaStreamPass1AlignCursor(rest, al_wrap((pos + 1n)), origin, evts, meta, fuseP);
       }
       case 34n:
       case 35n:
       case 36n:
       {
-        return xaStreamPass1AlignCursor(rest, al_wrap((pos + xaShiftriSize(nth(2n, ins)))), origin, evts, meta);
+        return xaStreamPass1AlignCursor(rest, al_wrap((pos + xaShiftriSize(nth(2n, ins)))), origin, evts, meta, fuseP);
       }
       case 37n:
       {
-        return xaStreamPass1AlignCursor(rest, al_wrap((pos + 4n)), origin, evts, meta);
+        return xaStreamPass1AlignCursor(rest, al_wrap((pos + 4n)), origin, evts, meta, fuseP);
       }
       case 50n:
       case 51n:
       {
         const next = al_wrap((pos + ((op === 51n) ? xaAlign16Pad(pos) : xaAlign8Pad(pos))));
-        return xaStreamPass1AlignCursor(rest, next, next, cons((al_wrap((al_wrap((pos - origin)) << 6n)) | op), evts), al_wrap((meta + 2n)));
+        return xaStreamPass1AlignCursor(rest, next, next, cons((al_wrap((al_wrap((pos - origin)) << 6n)) | op), evts), al_wrap((meta + 2n)), fuseP);
       }
       default:
       {
-        if ((((op === 191n) || (op === 267n)) && (tail(ins) === null))) {
+        if ((numberp(op) && ((op === 191n) || (op === 267n)) && (tail(ins) === null))) {
           const m = ((op === 267n) ? 63n : 31n);
           const next = al_wrap((pos + (al_wrap((0n - pos)) & m)));
-          return xaStreamPass1AlignCursor(rest, next, next, cons((al_wrap((al_wrap((pos - origin)) << 6n)) | m), evts), al_wrap((meta + ((op === 267n) ? 10n : 6n))));
+          return xaStreamPass1AlignCursor(rest, next, next, cons((al_wrap((al_wrap((pos - origin)) << 6n)) | m), evts), al_wrap((meta + ((op === 267n) ? 10n : 6n))), fuseP);
         } else if (numberp(op)) {
-          return xaStreamPass1AlignCursor(rest, al_wrap((pos + xaInstSize(ins, pos))), origin, evts, meta);
+          return xaStreamPass1AlignCursor(rest, al_wrap((pos + xaInstSize(ins, pos))), origin, evts, meta, fuseP);
         } else {
           return null;
         }
@@ -4562,8 +4604,12 @@ export function xaStreamFnPass2Loop(insts: unknown, va: unknown, gtbl: unknown, 
       }
       case 1n:
       {
-        const fields = tail(ins);
-        return xaStreamFnPass2Loop(rest, al_wrap((va + 3n)), gtbl, ltbl, brflags, cons(xaEncRrWord(137n, head(fields), head(tail(fields))), acc));
+        if (al_truthy(xaStreamLeavePairP(ins, rest))) {
+          return xaStreamFnPass2Loop(tail(rest), al_wrap((va + 1n)), gtbl, ltbl, brflags, cons(72057594037928137n, acc));
+        } else {
+          const fields = tail(ins);
+          return xaStreamFnPass2Loop(rest, al_wrap((va + 3n)), gtbl, ltbl, brflags, cons(xaEncRrWord(137n, head(fields), head(tail(fields))), acc));
+        }
       }
       case 2n:
       case 14n:
@@ -4829,8 +4875,8 @@ export function xaStreamFnPass2Loop(insts: unknown, va: unknown, gtbl: unknown, 
   }
 }
 
-/** Fallback pass-2 loop for rare unaligned `vbase` values where `align8`/`align16` padding depends on `pos` rather than `vbase + pos`. */
-export function xaStreamFnPass2Unaligned(insts: unknown, pos: unknown, vbase: unknown, gtbl: unknown, ltbl: unknown, brflags: unknown, acc: unknown): unknown {
+/** Fallback pass-2 loop for rare unaligned `vbase` values or functions with explicit short branches (`fuse-p = nil`). */
+export function xaStreamFnPass2Unaligned(insts: unknown, pos: unknown, vbase: unknown, gtbl: unknown, ltbl: unknown, brflags: unknown, acc: unknown, fuseP: unknown): unknown {
   if ((insts === null)) {
     return acc;
   } else {
@@ -4839,17 +4885,26 @@ export function xaStreamFnPass2Unaligned(insts: unknown, pos: unknown, vbase: un
     const op = head(ins);
     const va = al_wrap((vbase + pos));
     switch (op) {
+      case 1n:
+      {
+        if ((al_truthy(fuseP) && al_truthy(xaStreamLeavePairP(ins, rest)))) {
+          return xaStreamFnPass2Unaligned(tail(rest), al_wrap((pos + 1n)), vbase, gtbl, ltbl, brflags, cons(72057594037928137n, acc), fuseP);
+        } else {
+          const fields = tail(ins);
+          return xaStreamFnPass2Unaligned(rest, al_wrap((pos + 3n)), vbase, gtbl, ltbl, brflags, cons(xaEncRrWord(137n, head(fields), head(tail(fields))), acc), fuseP);
+        }
+      }
       case 50n:
       {
         const pad = xaAlign8Pad(pos);
-        return xaStreamFnPass2Unaligned(rest, al_wrap((pos + pad)), vbase, gtbl, ltbl, brflags, xaPushZerosRaw(pad, acc));
+        return xaStreamFnPass2Unaligned(rest, al_wrap((pos + pad)), vbase, gtbl, ltbl, brflags, xaPushZerosRaw(pad, acc), fuseP);
       }
       case 51n:
       case 191n:
       case 267n:
       {
         const pad = ((op === 51n) ? xaAlign16Pad(pos) : xaAlignOpPad(ins, pos, ((op === 267n) ? 63n : 31n)));
-        return xaStreamFnPass2Unaligned(rest, al_wrap((pos + pad)), vbase, gtbl, ltbl, brflags, xaPushNopsRaw(pad, acc));
+        return xaStreamFnPass2Unaligned(rest, al_wrap((pos + pad)), vbase, gtbl, ltbl, brflags, xaPushNopsRaw(pad, acc), fuseP);
       }
       case 5n:
       {
@@ -4859,9 +4914,9 @@ export function xaStreamFnPass2Unaligned(insts: unknown, pos: unknown, vbase: un
         const issh = (pairp(brflags) ? head(brflags) : null);
         const nbr = (pairp(brflags) ? tail(brflags) : null);
         if (al_truthy(issh)) {
-          return xaStreamFnPass2Unaligned(rest, al_wrap((pos + 2n)), vbase, gtbl, ltbl, nbr, xaEncJccsRaw(cc, lbl, va, (numberp(lbl) ? ltbl : gtbl), acc));
+          return xaStreamFnPass2Unaligned(rest, al_wrap((pos + 2n)), vbase, gtbl, ltbl, nbr, xaEncJccsRaw(cc, lbl, va, (numberp(lbl) ? ltbl : gtbl), acc), fuseP);
         } else {
-          return xaStreamFnPass2Unaligned(rest, al_wrap((pos + 6n)), vbase, gtbl, ltbl, nbr, xaStreamEncJcc(cc, lbl, va, (numberp(lbl) ? ltbl : gtbl), acc));
+          return xaStreamFnPass2Unaligned(rest, al_wrap((pos + 6n)), vbase, gtbl, ltbl, nbr, xaStreamEncJcc(cc, lbl, va, (numberp(lbl) ? ltbl : gtbl), acc), fuseP);
         }
       }
       case 7n:
@@ -4870,16 +4925,16 @@ export function xaStreamFnPass2Unaligned(insts: unknown, pos: unknown, vbase: un
         const issh = (pairp(brflags) ? head(brflags) : null);
         const nbr = (pairp(brflags) ? tail(brflags) : null);
         if (al_truthy(issh)) {
-          return xaStreamFnPass2Unaligned(rest, al_wrap((pos + 2n)), vbase, gtbl, ltbl, nbr, xaEncJmpsRawTo(lbl, va, (numberp(lbl) ? ltbl : gtbl), acc));
+          return xaStreamFnPass2Unaligned(rest, al_wrap((pos + 2n)), vbase, gtbl, ltbl, nbr, xaEncJmpsRawTo(lbl, va, (numberp(lbl) ? ltbl : gtbl), acc), fuseP);
         } else {
-          return xaStreamFnPass2Unaligned(rest, al_wrap((pos + 5n)), vbase, gtbl, ltbl, nbr, xaStreamEncRel5(233n, lbl, va, (numberp(lbl) ? ltbl : gtbl), acc));
+          return xaStreamFnPass2Unaligned(rest, al_wrap((pos + 5n)), vbase, gtbl, ltbl, nbr, xaStreamEncRel5(233n, lbl, va, (numberp(lbl) ? ltbl : gtbl), acc), fuseP);
         }
       }
       default:
       {
         const sz = xaInstSize(ins, pos);
         const nacc = xaStreamFnEncInst(ins, va, gtbl, ltbl, acc);
-        return xaStreamFnPass2Unaligned(rest, al_wrap((pos + sz)), vbase, gtbl, ltbl, brflags, nacc);
+        return xaStreamFnPass2Unaligned(rest, al_wrap((pos + sz)), vbase, gtbl, ltbl, brflags, nacc, fuseP);
       }
     }
   }
@@ -4901,24 +4956,24 @@ export function xaAlignReqMask(insts: unknown, m: bigint): bigint {
   }
 }
 
-/** Dispatch pass-2 encoding to the aligned fast path (when `vbase` satisfies `xa-align-req-mask`) or unaligned fallback. */
+/** Dispatch pass-2 encoding to the aligned fast path (when `fuse-p` and `vbase` satisfies `xa-align-req-mask`) or fallback. */
 // local
-function xaStreamFnPass2(insts: unknown, pos: unknown, vbase: unknown, gtbl: unknown, ltbl: unknown, brflags: unknown, acc: unknown): unknown {
-  if ((((vbase & 63n) === 0n) || ((vbase & xaAlignReqMask(insts, 15n)) === 0n))) {
+function xaStreamFnPass2(insts: unknown, pos: unknown, vbase: unknown, gtbl: unknown, ltbl: unknown, brflags: unknown, acc: unknown, fuseP: unknown): unknown {
+  if ((al_truthy(fuseP) && (((vbase & 63n) === 0n) || ((vbase & xaAlignReqMask(insts, 15n)) === 0n)))) {
     return xaStreamFnPass2Loop(insts, al_wrap((vbase + pos)), gtbl, ltbl, brflags, acc);
   } else {
-    return xaStreamFnPass2Unaligned(insts, pos, vbase, gtbl, ltbl, brflags, acc);
+    return xaStreamFnPass2Unaligned(insts, pos, vbase, gtbl, ltbl, brflags, acc, fuseP);
   }
 }
 
 /**
  * Per-function streaming assembler: runs pass-1 sizing (normalizing symbolic IR on demand), applies fast-path
- * or relaxed label layout, and encodes pass-2 bytes.
+ * or relaxed label layout, and encodes pass-2 bytes. `fuse-p` enables 1-byte `leave` fusion for compiler-generated streams.
  */
-export function xaStreamAddFnIrNorm(ninsts: unknown, pos: unknown, vbase: unknown, gtbl: unknown, acc: unknown): unknown {
-  const p1 = xaStreamPass1AlignFn(ninsts, pos, 0n, null, 0n);
+export function xaStreamAddFnIrNorm(ninsts: unknown, pos: unknown, vbase: unknown, gtbl: unknown, acc: unknown, fuseP: unknown): unknown {
+  const p1 = xaStreamPass1AlignFn(ninsts, pos, 0n, null, 0n, fuseP);
   if ((p1 === null)) {
-    return xaStreamAddFnIrNorm(xaNormInstsLoop(ninsts, null), pos, vbase, gtbl, acc);
+    return xaStreamAddFnIrNorm(xaNormInstsLoop(ninsts, null), pos, vbase, gtbl, acc, fuseP);
   } else {
     const endpos = nth(0n, p1);
     const tailrun = nth(1n, p1);
@@ -4926,15 +4981,14 @@ export function xaStreamAddFnIrNorm(ninsts: unknown, pos: unknown, vbase: unknow
     const nlbls = nth(3n, p1);
     const hasbr = nth(4n, p1);
     if ((nlbls === 0n)) {
-      return [endpos, gtbl, xaStreamFnPass2(ninsts, pos, vbase, gtbl, null, null, acc)];
+      return [endpos, gtbl, xaStreamFnPass2(ninsts, pos, vbase, gtbl, null, null, acc, fuseP)];
     } else if ((hasbr === null)) {
       const fevts = reverse(evts);
       const usemap = al_bool((nlbls > 8n));
       const tp = xaApplyEvtsNobr(fevts, vbase, usemap, gtbl, (al_truthy(usemap) ? new Map() : null));
       const gtbl1 = head(tp);
       const ltbl1 = tail(tp);
-      const nacc = xaStreamFnPass2(ninsts, pos, vbase, gtbl1, ltbl1, null, acc);
-      return [endpos, gtbl1, nacc];
+      return [endpos, gtbl1, xaStreamFnPass2(ninsts, pos, vbase, gtbl1, ltbl1, null, acc, fuseP)];
     } else {
       const fevts = reverse(evts);
       const usemap = al_bool((nlbls > 8n));
@@ -4942,17 +4996,20 @@ export function xaStreamAddFnIrNorm(ninsts: unknown, pos: unknown, vbase: unknow
       const rel = xaRelaxFnEvents(fevts, pos, vbase, tbla, usemap, gtbl, (al_truthy(usemap) ? new Map() : null), null);
       const newpos = al_wrap((head(rel) + tailrun));
       const gtbl1 = nth(1n, rel);
-      const ltbl1 = nth(2n, rel);
-      const brflags = nth(3n, rel);
-      const nacc = xaStreamFnPass2(ninsts, pos, vbase, gtbl1, ltbl1, brflags, acc);
-      return [newpos, gtbl1, nacc];
+      return [newpos, gtbl1, xaStreamFnPass2(ninsts, pos, vbase, gtbl1, nth(2n, rel), nth(3n, rel), acc, fuseP)];
     }
   }
 }
 
 /** Relax and stream-encode one function's IR without polluting the global label table with numeric local labels. */
 export function xaStreamAddFnIr(insts: unknown, vbase: unknown, sst: unknown): unknown {
-  return xaStreamAddFnIrNorm(xaX64CompactTcStores(xaNormInsts(insts)), head(sst), vbase, nth(1n, sst), nth(2n, sst));
+  return xaStreamAddFnIrNorm(xaX64CompactTcStores(xaNormInsts(insts)), head(sst), vbase, nth(1n, sst), nth(2n, sst), null);
+}
+
+/** Stream-encode compiler-generated AIR->x64 IR, enabling 1-byte `leave` fusion when no explicit short branches appear. */
+export function xaStreamAddFnIrFused(insts: unknown, vbase: unknown, sst: unknown): unknown {
+  const ninsts = xaX64CompactTcStores(xaNormInsts(insts));
+  return xaStreamAddFnIrNorm(ninsts, head(sst), vbase, nth(1n, sst), nth(2n, sst), xaStreamNoShortBrP(ninsts));
 }
 
 /**

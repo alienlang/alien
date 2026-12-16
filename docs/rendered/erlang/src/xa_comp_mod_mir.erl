@@ -122,7 +122,7 @@ xa_air_compile_fns_tgt_facts_loop(Funcs, FnLblMap, DataMap, Cmod, FastRaP, Sst, 
                     IrList = al_nth(0, Payload),
                     NewCmod = al_nth(1, Payload),
                     Opt = xa_peephole_for_mod(IrList, NewCmod),
-                    Nsst = xa_stream_add_fn_ir(Opt, 4194304, Sst),
+                    Nsst = xa_stream_add_fn_ir_fused(Opt, 4194304, Sst),
                     xa_air_compile_fns_tgt_facts_loop(
                         al_cdr(Funcs),
                         FnLblMap,
@@ -450,7 +450,7 @@ xa_air_par_rt_lower_compile_loop_fpre(Rforms, TargetS, Sigs, BcloTbl, FnLblMap, 
                     Res = xa_air_par_rt_compile_one(Form, TargetS, Sigs, FnLblMap, DataMap, Mod, Target, Fpre),
                     Opt = al_car(Res),
                     Sst1 = xa_air_m4b_tmpl_align_ak(Sst, xa_air_m4b_tmpl_align_kind(Opt), Mod),
-                    Nsst = xa_stream_add_fn_ir(Opt, 0, Sst1),
+                    Nsst = xa_stream_add_fn_ir_fused(Opt, 0, Sst1),
                     Nsdefs = xa_par_collect_str_defs(Opt, al_nth(1, Nsst), Sdefs),
                     Nbacc = case (BcloTbl =:= nil orelse BcloTbl =:= []) of
                         true -> Bacc;
@@ -2544,7 +2544,7 @@ xa_air_compile_top_irs(Funcs, FnLblMap, DataMap, Cmod, FastRaP, Acc) ->
 xa_air_stream_irs(Irs, Sst) ->
     case (Irs =:= nil orelse Irs =:= []) of
         true -> Sst;
-        false -> xa_air_stream_irs(al_cdr(Irs), xa_stream_add_fn_ir(al_car(Irs), 4194304, Sst))
+        false -> xa_air_stream_irs(al_cdr(Irs), xa_stream_add_fn_ir_fused(al_car(Irs), 4194304, Sst))
     end.
 
 %% Merge a fused worker chunk's interned symbols, strings, bigints, quotes, and cold/data items into `mod`.
@@ -4372,7 +4372,7 @@ xa_m4b_reencode_user_loop(Ufns, Vbase, Tbl, RefM, Acc) ->
                 false -> case (not al_truthy(xa_m4b_user_ir_safe_p(Insts))) of
                     true -> error(("forbidden raw-byte/align op in USER-MIR: " ++ Flbl));
                     false -> Pos0 = al_wrap((St - Vbase)),
-                    St1 = xa_stream_add_fn_ir(Insts, Vbase, [Pos0, #{}, nil]),
+                    St1 = xa_stream_add_fn_ir_fused(Insts, Vbase, [Pos0, #{}, nil]),
                     EndOff = al_nth(0, St1),
                     Tbl1 = xa_m4b_merge_tbl(al_nth(1, St1), Tbl),
                     RefM1 = xa_air_m4b_collect_codeacc_lbls(al_nth(2, St1), RefM),

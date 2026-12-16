@@ -271,7 +271,7 @@ function xaAcrCCompileUserFnsSeq(funcs, fnLblMap, dataMap, cmod, o2P, preemptP, 
   } else {
     const r = xaAcrCCompileOne(head(funcs), fnLblMap, dataMap, cmod, o2P, preemptP, target);
     const ir = head(r);
-    return xaAcrCCompileUserFnsSeq(tail(funcs), fnLblMap, dataMap, tail(r), o2P, preemptP, target, xaStreamAddFnIr(ir, 4194304n, sst), xaAcrCMaxFrame(mf, ir));
+    return xaAcrCCompileUserFnsSeq(tail(funcs), fnLblMap, dataMap, tail(r), o2P, preemptP, target, xaStreamAddFnIrFused(ir, 4194304n, sst), xaAcrCMaxFrame(mf, ir));
   }
 }
 
