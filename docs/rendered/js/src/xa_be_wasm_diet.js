@@ -8110,7 +8110,7 @@ function xaBeWasmPickOwn(names, vis, formM, seen, acc) {
       return xaBeWasmPickOwn(tail(names), vis, formM, seen, acc);
     } else {
       const f = (formM.get(nm) ?? null);
-      return xaBeWasmPickOwn(tail(names), vis, formM, mapPut(seen, nm, true), ((f === null) ? acc : cons(f, acc)));
+      return xaBeWasmPickOwn(tail(names), vis, formM, mapPut(seen, nm, true), ((f === null) ? acc : cons(xaAirRtW1nExpandIfLazy(f), acc)));
     }
   }
 }

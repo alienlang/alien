@@ -7534,7 +7534,7 @@ private fun xaBeWasmPickOwn(names: Any?, vis: Any?, formM: Any?, seen: Any?, acc
                 vis,
                 formM,
                 (seen + (nm to true)),
-                if (f == null) acc else Pair(f, acc)
+                if (f == null) acc else Pair(xaAirRtW1nExpandIfLazy(f), acc)
             )
         }
     }

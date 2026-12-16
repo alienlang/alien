@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 16 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 20 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_core_str_routines/0, xa_air_rt_core_vec_io_routines/0]).
+-export([xa_air_rt_core_str_routines/0, xa_air_rt_core_str_routines_lazy/0, xa_air_rt_core_vec_io_routines/0, xa_air_rt_core_vec_io_routines_lazy/0]).
 
 %% Core string and symbol routines rt_str_alloc_slow through rt_b_char_code_at (part 1 of 9 of xa-air-rt-core-str-routines).
 % local
@@ -9,16 +9,12 @@ xa_air_rt_core_str_part_1() ->
         [
             routine,
             "rt_str_alloc_slow",
-            [[nbytes, i64], [totb, i64]],
-            '->',
-            [val],
-            [attrs, noguard],
+            [['$x7', nbytes, totb]],
+            val,
             [
                 'let*',
                 [[p, i64, [call, "rt_alloc", totb]], [pp, ptr, ['i64->ptr', p]]],
-                [store, i64, pp, 0, ['or', [shl, totb, 8], 16]],
-                [store, i64, pp, 8, nbytes],
-                [store, i64, pp, ['-', totb, 8], 0],
+                ['$x3', pp, 0, ['or', [shl, totb, 8], 16], 8, nbytes, ['-', totb, 8], 0],
                 [ret, ['i64->val', ['or', p, 2]]]
             ]
         ],
@@ -26,9 +22,7 @@ xa_air_rt_core_str_part_1() ->
             routine,
             "rt_str_alloc",
             [[nbytes, i64]],
-            '->',
-            [val],
-            [attrs, noguard],
+            val,
             [
                 'if',
                 ['u>', ['-', nbytes, 1], 67108863],
@@ -40,15 +34,14 @@ xa_air_rt_core_str_part_1() ->
                 ]
             ],
             [
-                'let*',
-                [[totb, i64, ['and', ['+', nbytes, 24], -8]], [cur, i64, ['hp-get']], [nxt, i64, ['+', cur, totb]]],
-                ['if', ['u>', nxt, ['hl-get']], [tailcall, "rt_str_alloc_slow", nbytes, totb]],
+                '$x8',
+                [totb, ['and', ['+', nbytes, 24], -8], cur, ['hp-get'], nxt, ['+', cur, totb]],
+                ['$x16', ['u>', nxt, ['hl-get']], "rt_str_alloc_slow", nbytes, totb],
                 ['hp-set', nxt],
                 [
                     'let',
                     [[pp, ptr, ['i64->ptr', cur]]],
-                    [store, i64, pp, 0, ['or', [shl, totb, 8], 16]],
-                    [store, i64, pp, 8, nbytes],
+                    ['$x3', pp, 0, ['or', [shl, totb, 8], 16], 8, nbytes],
                     [store, i64, ['i64->ptr', nxt], -8, 0],
                     [ret, ['i64->val', ['or', cur, 2]]]
                 ]
@@ -58,10 +51,8 @@ xa_air_rt_core_str_part_1() ->
             routine,
             "rt_str_alloc_any",
             [[nbytes, i64]],
-            '->',
-            [val],
-            [attrs, noguard],
-            ['if', ['u<=', nbytes, 67108864], [tailcall, "rt_str_alloc", nbytes]],
+            val,
+            ['$x16', ['u<=', nbytes, 67108864], "rt_str_alloc", nbytes],
             ['if', ['u>', nbytes, 536870888], [tailcall, "rt_prim_oob_val"]],
             [tailcall, "rt_str_alloc_slow", nbytes, ['and', ['+', nbytes, 24], -8]]
         ],
@@ -69,9 +60,7 @@ xa_air_rt_core_str_part_1() ->
             routine,
             "rt_b_string_length",
             [[s, val]],
-            '->',
-            [val],
-            [attrs, noguard],
+            val,
             [
                 'let',
                 [[w, i64, ['val->i64', s]]],
@@ -83,17 +72,15 @@ xa_air_rt_core_str_part_1() ->
             routine,
             "rt_b_char_code_at",
             [[s, val], [idx, val]],
-            '->',
-            [val],
-            [attrs, noguard],
+            val,
             [
-                'let',
-                [[ws, i64, ['val->i64', s]], [wi, i64, ['val->i64', idx]]],
+                '$x9',
+                [ws, ['val->i64', s], wi, ['val->i64', idx]],
                 ['if', ['!=', ['and', ws, 7], 2], [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]],
-                ['if', ['!=', ['and', wi, 7], 0], [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]],
+                ['$x11', ['!=', ['and', wi, 7], 0], ['call-void', "rt_err_not_num"], [ret, [nil]]],
                 [
-                    'let*',
-                    [[slen, i64, [load, i64, ['i64->ptr', ['-', ws, 2]], 8]], [i, i64, [sar, wi, 3]]],
+                    '$x8',
+                    [slen, [load, i64, ['i64->ptr', ['-', ws, 2]], 8], i, [sar, wi, 3]],
                     ['if', ['<', i, 0], ['set!', i, ['+', i, slen]]],
                     ['if', ['or', ['<', i, 0], ['>=', i, slen]], [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]],
                     [
@@ -109,93 +96,89 @@ xa_air_rt_core_str_part_1() ->
 %% Core string and symbol routines rt_str_append2 through rt_str_fill2 (part 2 of 9 of xa-air-rt-core-str-routines).
 % local
 xa_air_rt_core_str_part_2() ->
-    [[routine, "rt_str_append2", [[a, val], [b, val]], '->', [val], [attrs, noguard], [
-        'if',
+    [
         [
-            'or',
-            ['!=', ['and', ['or', ['xor', ['val->i64', a], 2], ['xor', ['val->i64', b], 2]], 7], 0],
-            ['==', ['tc-load', sandbox], 2]
-        ],
-        [tailcall, "rt_str_append2_slow", a, b]
-    ], [
-        'let',
-        [
-            [la, i64, [load, i64, ['i64->ptr', ['val->i64', a]], 6]],
-            [lb, i64, [load, i64, ['i64->ptr', ['val->i64', b]], 6]]
-        ],
-        ['if', ['==', la, 0], [ret, b]],
-        ['if', ['==', lb, 0], [ret, a]],
-        [
-            'let*',
-            [[n, i64, ['+', la, lb]], [cur, i64, ['hp-get']], [nxt, i64, ['+', cur, ['and', ['+', n, 24], -8]]]],
+            routine,
+            "rt_str_append2",
+            [[a, val], [b, val]],
+            val,
             [
-                'if',
-                ['or', ['u>', n, 67108864], ['u>', nxt, ['hl-get']]],
-                [tailcall, "rt_str_append2_slow", a, b]
-            ],
-            ['hp-set', nxt],
-            [store, i64, ['i64->ptr', nxt], -8, 0],
-            [store, i64, ['i64->ptr', cur], 0, ['or', [shl, ['-', nxt, cur], 8], 16]],
-            [store, i64, ['i64->ptr', cur], 8, n],
-            [
-                'if',
-                ['u<=', la, 16],
+                '$x16',
                 [
-                    progn,
+                    'or',
+                    ['!=', ['and', ['or', ['xor', ['val->i64', a], 2], ['xor', ['val->i64', b], 2]], 7], 0],
+                    ['==', ['tc-load', sandbox], 2]
+                ],
+                "rt_str_append2_slow",
+                a,
+                b
+            ],
+            [
+                '$x9',
+                [
+                    la,
+                    [load, i64, ['i64->ptr', ['val->i64', a]], 6],
+                    lb,
+                    [load, i64, ['i64->ptr', ['val->i64', b]], 6]
+                ],
+                ['if', ['==', la, 0], [ret, b]],
+                ['if', ['==', lb, 0], [ret, a]],
+                [
+                    '$x8',
+                    [n, ['+', la, lb], cur, ['hp-get'], nxt, ['+', cur, ['and', ['+', n, 24], -8]]],
+                    ['$x16', ['or', ['u>', n, 67108864], ['u>', nxt, ['hl-get']]], "rt_str_append2_slow", a, b],
+                    ['hp-set', nxt],
+                    [store, i64, ['i64->ptr', nxt], -8, 0],
+                    ['$x3', ['i64->ptr', cur], 0, ['$x28', ['-', nxt, cur], 8, 16], 8, n],
                     [
-                        'if',
-                        ['u<', la, 8],
+                        '$x11',
+                        ['u<=', la, 16],
                         [
                             'if',
-                            ['u<', la, 4],
+                            ['u<', la, 8],
                             [
                                 'if',
-                                ['u<', la, 2],
-                                [store, i8, ['i64->ptr', cur], 16, [load, i8, ['i64->ptr', ['val->i64', a]], 14]],
+                                ['u<', la, 4],
+                                [
+                                    'if',
+                                    ['u<', la, 2],
+                                    [store, i8, ['i64->ptr', cur], 16, [load, i8, ['i64->ptr', ['val->i64', a]], 14]],
+                                    [
+                                        progn,
+                                        [store, i16, ['i64->ptr', cur], 16, [load, i16, ['i64->ptr', ['val->i64', a]], 14]],
+                                        [
+                                            store,
+                                            i16,
+                                            ['i64->ptr', ['+', cur, la]],
+                                            14,
+                                            [load, i16, ['i64->ptr', ['+', ['val->i64', a], la]], 12]
+                                        ]
+                                    ]
+                                ],
                                 [
                                     progn,
-                                    [store, i16, ['i64->ptr', cur], 16, [load, i16, ['i64->ptr', ['val->i64', a]], 14]],
+                                    [store, i32, ['i64->ptr', cur], 16, [load, i32, ['i64->ptr', ['val->i64', a]], 14]],
                                     [
                                         store,
-                                        i16,
+                                        i32,
                                         ['i64->ptr', ['+', cur, la]],
-                                        14,
-                                        [load, i16, ['i64->ptr', ['+', ['val->i64', a], la]], 12]
+                                        12,
+                                        [load, i32, ['i64->ptr', ['+', ['val->i64', a], la]], 10]
                                     ]
                                 ]
                             ],
                             [
                                 progn,
-                                [store, i32, ['i64->ptr', cur], 16, [load, i32, ['i64->ptr', ['val->i64', a]], 14]],
-                                [
-                                    store,
-                                    i32,
-                                    ['i64->ptr', ['+', cur, la]],
-                                    12,
-                                    [load, i32, ['i64->ptr', ['+', ['val->i64', a], la]], 10]
-                                ]
+                                [store, i64, ['i64->ptr', cur], 16, ['$x6', ['val->i64', a], 14]],
+                                [store, i64, ['i64->ptr', ['+', cur, la]], 8, ['$x6', ['+', ['val->i64', a], la], 6]]
                             ]
                         ],
                         [
-                            progn,
-                            [store, i64, ['i64->ptr', cur], 16, [load, i64, ['i64->ptr', ['val->i64', a]], 14]],
+                            '$x9',
+                            [db, ['+', cur, la]],
                             [
-                                store,
-                                i64,
-                                ['i64->ptr', ['+', cur, la]],
-                                8,
-                                [load, i64, ['i64->ptr', ['+', ['val->i64', a], la]], 6]
-                            ]
-                        ]
-                    ],
-                    [
-                        'let',
-                        [[db, i64, ['+', cur, la]]],
-                        [
-                            'if',
-                            ['u<=', lb, 16],
-                            [
-                                progn,
+                                '$x11',
+                                ['u<=', lb, 16],
                                 [
                                     'if',
                                     ['u<', lb, 8],
@@ -232,106 +215,93 @@ xa_air_rt_core_str_part_2() ->
                                     ],
                                     [
                                         progn,
-                                        [store, i64, ['i64->ptr', db], 16, [load, i64, ['i64->ptr', ['val->i64', b]], 14]],
-                                        [
-                                            store,
-                                            i64,
-                                            ['i64->ptr', ['+', db, lb]],
-                                            8,
-                                            [load, i64, ['i64->ptr', ['+', ['val->i64', b], lb]], 6]
-                                        ]
+                                        [store, i64, ['i64->ptr', db], 16, ['$x6', ['val->i64', b], 14]],
+                                        [store, i64, ['i64->ptr', ['+', db, lb]], 8, ['$x6', ['+', ['val->i64', b], lb], 6]]
                                     ]
                                 ],
                                 [ret, ['i64->val', ['or', cur, 2]]]
-                            ]
-                        ],
-                        [tailcall, "rt_str_fill_at", cur, db, ['val->i64', b], lb]
-                    ]
-                ]
-            ],
-            [
-                'if',
-                ['u<=', lb, 16],
-                [
-                    'let',
-                    [[db, i64, ['+', cur, la]]],
-                    [
-                        'if',
-                        ['u<', lb, 8],
-                        [
-                            'if',
-                            ['u<', lb, 4],
-                            [
-                                'if',
-                                ['u<', lb, 2],
-                                [store, i8, ['i64->ptr', db], 16, [load, i8, ['i64->ptr', ['val->i64', b]], 14]],
-                                [
-                                    progn,
-                                    [store, i16, ['i64->ptr', db], 16, [load, i16, ['i64->ptr', ['val->i64', b]], 14]],
-                                    [
-                                        store,
-                                        i16,
-                                        ['i64->ptr', ['+', db, lb]],
-                                        14,
-                                        [load, i16, ['i64->ptr', ['+', ['val->i64', b], lb]], 12]
-                                    ]
-                                ]
                             ],
-                            [
-                                progn,
-                                [store, i32, ['i64->ptr', db], 16, [load, i32, ['i64->ptr', ['val->i64', b]], 14]],
-                                [
-                                    store,
-                                    i32,
-                                    ['i64->ptr', ['+', db, lb]],
-                                    12,
-                                    [load, i32, ['i64->ptr', ['+', ['val->i64', b], lb]], 10]
-                                ]
-                            ]
-                        ],
-                        [
-                            progn,
-                            [store, i64, ['i64->ptr', db], 16, [load, i64, ['i64->ptr', ['val->i64', b]], 14]],
-                            [
-                                store,
-                                i64,
-                                ['i64->ptr', ['+', db, lb]],
-                                8,
-                                [load, i64, ['i64->ptr', ['+', ['val->i64', b], lb]], 6]
-                            ]
+                            [tailcall, "rt_str_fill_at", cur, db, ['val->i64', b], lb]
                         ]
                     ],
-                    [tailcall, "rt_str_fill_at", cur, cur, ['val->i64', a], la]
-                ]
-            ],
-            [tailcall, "rt_str_fill2", cur, ['val->i64', a], la, ['val->i64', b], lb]
-        ]
-    ]], [
-        routine,
-        "rt_str_fill2",
-        [[dst, i64], [wa, i64], [la, i64], [wb, i64], [lb, i64]],
-        '->',
-        [val],
-        [attrs, noguard],
-        [
-            'if',
-            ['u>=', la, 64],
-            [memcpy, ['i64->ptr', ['+', dst, 16]], ['i64->ptr', ['+', wa, 14]], la],
-            [
-                'let',
-                [[off, i64, 8], [lim, i64, ['-', la, 8]]],
-                [store, i64, ['i64->ptr', dst], 16, [load, i64, ['i64->ptr', wa], 14]],
-                [store, i64, ['i64->ptr', ['+', dst, la]], 8, [load, i64, ['i64->ptr', ['+', wa, la]], 6]],
-                [
-                    while,
-                    ['u<', off, lim],
-                    [store, i64, ['i64->ptr', ['+', dst, off]], 16, [load, i64, ['i64->ptr', ['+', wa, off]], 14]],
-                    ['set!', off, ['+', off, 8]]
+                    [
+                        'if',
+                        ['u<=', lb, 16],
+                        [
+                            '$x9',
+                            [db, ['+', cur, la]],
+                            [
+                                'if',
+                                ['u<', lb, 8],
+                                [
+                                    'if',
+                                    ['u<', lb, 4],
+                                    [
+                                        'if',
+                                        ['u<', lb, 2],
+                                        [store, i8, ['i64->ptr', db], 16, [load, i8, ['i64->ptr', ['val->i64', b]], 14]],
+                                        [
+                                            progn,
+                                            [store, i16, ['i64->ptr', db], 16, [load, i16, ['i64->ptr', ['val->i64', b]], 14]],
+                                            [
+                                                store,
+                                                i16,
+                                                ['i64->ptr', ['+', db, lb]],
+                                                14,
+                                                [load, i16, ['i64->ptr', ['+', ['val->i64', b], lb]], 12]
+                                            ]
+                                        ]
+                                    ],
+                                    [
+                                        progn,
+                                        [store, i32, ['i64->ptr', db], 16, [load, i32, ['i64->ptr', ['val->i64', b]], 14]],
+                                        [
+                                            store,
+                                            i32,
+                                            ['i64->ptr', ['+', db, lb]],
+                                            12,
+                                            [load, i32, ['i64->ptr', ['+', ['val->i64', b], lb]], 10]
+                                        ]
+                                    ]
+                                ],
+                                [
+                                    progn,
+                                    [store, i64, ['i64->ptr', db], 16, ['$x6', ['val->i64', b], 14]],
+                                    [store, i64, ['i64->ptr', ['+', db, lb]], 8, ['$x6', ['+', ['val->i64', b], lb], 6]]
+                                ]
+                            ],
+                            [tailcall, "rt_str_fill_at", cur, cur, ['val->i64', a], la]
+                        ]
+                    ],
+                    [tailcall, "rt_str_fill2", cur, ['val->i64', a], la, ['val->i64', b], lb]
                 ]
             ]
         ],
-        [tailcall, "rt_str_fill_at", dst, ['+', dst, la], wb, lb]
-    ]].
+        [
+            routine,
+            "rt_str_fill2",
+            [['$x7', dst, wa, la, wb, lb]],
+            val,
+            [
+                'if',
+                ['u>=', la, 64],
+                [memcpy, ['i64->ptr', ['+', dst, 16]], ['i64->ptr', ['+', wa, 14]], la],
+                [
+                    '$x9',
+                    [off, 8, lim, ['-', la, 8]],
+                    [store, i64, ['i64->ptr', dst], 16, [load, i64, ['i64->ptr', wa], 14]],
+                    [store, i64, ['i64->ptr', ['+', dst, la]], 8, [load, i64, ['i64->ptr', ['+', wa, la]], 6]],
+                    [
+                        while,
+                        ['u<', off, lim],
+                        [store, i64, ['i64->ptr', ['+', dst, off]], 16, ['$x6', ['+', wa, off], 14]],
+                        ['set!', off, ['+', off, 8]]
+                    ]
+                ]
+            ],
+            [tailcall, "rt_str_fill_at", dst, ['+', dst, la], wb, lb]
+        ]
+    ].
 
 %% Core string and symbol routines rt_str_append2_slow through rt_str_append_fill (part 3 of 9 of xa-air-rt-core-str-routines).
 % local
@@ -344,29 +314,32 @@ xa_air_rt_core_str_part_3() ->
             '->',
             [val],
             [
-                'let',
-                [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
+                '$x9',
+                [wa, ['val->i64', a], wb, ['val->i64', b]],
                 [
                     'if',
                     ['or', ['!=', ['and', wa, 7], 2], ['!=', ['and', wb, 7], 2]],
                     [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]
                 ],
                 [
-                    'let',
-                    [
-                        [la, i64, [load, i64, ['i64->ptr', ['-', wa, 2]], 8]],
-                        [lb, i64, [load, i64, ['i64->ptr', ['-', wb, 2]], 8]]
-                    ],
-                    ['if', ['==', la, 0], [progn, ['call-void', "rt_sb_charge", 1], [ret, b]]],
-                    ['if', ['==', lb, 0], [progn, ['call-void', "rt_sb_charge", 1], [ret, a]]],
+                    '$x9',
+                    [la, [load, i64, ['i64->ptr', ['-', wa, 2]], 8], lb, [load, i64, ['i64->ptr', ['-', wb, 2]], 8]],
+                    ['$x11', ['==', la, 0], ['call-void', "rt_sb_charge", 1], [ret, b]],
+                    ['$x11', ['==', lb, 0], ['call-void', "rt_sb_charge", 1], [ret, a]],
                     ['call-void', "rt_sb_charge", ['+', 1, [shr, ['+', la, lb], 6]]],
                     [
                         'let*',
                         [
                             [out, val, [call, "rt_str_alloc", ['+', la, lb]]],
-                            [oo, i64, ['-', ['val->i64', out], 2]],
-                            [oa, i64, ['-', ['val->i64', a], 2]],
-                            [ob, i64, ['-', ['val->i64', b], 2]]
+                            [
+                                '$x2',
+                                oo,
+                                ['-', ['val->i64', out], 2],
+                                oa,
+                                ['-', ['val->i64', a], 2],
+                                ob,
+                                ['-', ['val->i64', b], 2]
+                            ]
                         ],
                         [
                             'if',
@@ -403,17 +376,15 @@ xa_air_rt_core_str_part_3() ->
             routine,
             "rt_b_string_append",
             [[argc, i64], [argv, ptr]],
-            '->',
-            [val],
-            [attrs, noguard],
+            val,
             [
                 'if',
                 ['==', ['tc-load', sandbox], 2],
                 [tailcall, "rt_variadic_string_append", [nil], argc, ['ptr->i64', argv]]
             ],
             [
-                'let',
-                [[tot, i64, 0], [i, i64, 0]],
+                '$x9',
+                [tot, 0, i, 0],
                 [
                     while,
                     ['<', i, argc],
@@ -425,14 +396,14 @@ xa_air_rt_core_str_part_3() ->
                             ['!=', ['and', ws, 7], 2],
                             [tailcall, "rt_variadic_string_append", [nil], argc, ['ptr->i64', argv]]
                         ],
-                        ['set!', tot, ['+', tot, [load, i64, ['i64->ptr', ws], 6]]],
+                        ['$x23', tot, [load, i64, ['i64->ptr', ws], 6]],
                         ['set!', i, ['+', i, 1]]
                     ]
                 ],
                 ['if', ['==', tot, 0], [ret, [data, "rt_d_empty"]]],
                 [
-                    'let*',
-                    [[cur, i64, ['hp-get']], [nxt, i64, ['+', cur, ['and', ['+', tot, 24], -8]]]],
+                    '$x8',
+                    [cur, ['hp-get'], nxt, ['+', cur, ['and', ['+', tot, 24], -8]]],
                     [
                         'if',
                         ['or', ['u>', tot, 67108864], ['u>', nxt, ['hl-get']]],
@@ -440,8 +411,7 @@ xa_air_rt_core_str_part_3() ->
                     ],
                     ['hp-set', nxt],
                     [store, i64, ['i64->ptr', nxt], -8, 0],
-                    [store, i64, ['i64->ptr', cur], 0, ['or', [shl, ['-', nxt, cur], 8], 16]],
-                    [store, i64, ['i64->ptr', cur], 8, tot],
+                    ['$x3', ['i64->ptr', cur], 0, ['$x28', ['-', nxt, cur], 8, 16], 8, tot],
                     [tailcall, "rt_str_append_fill", cur, argc, ['ptr->i64', argv]]
                 ]
             ]
@@ -449,25 +419,20 @@ xa_air_rt_core_str_part_3() ->
         [
             routine,
             "rt_str_append_fill",
-            [[dst, i64], [argc, i64], [argv, i64]],
-            '->',
-            [val],
-            [attrs, noguard],
+            [['$x7', dst, argc, argv]],
+            val,
             [
-                'let',
-                [[dw, i64, dst], [i, i64, 0]],
+                '$x9',
+                [dw, dst, i, 0],
                 [
                     while,
                     ['<', i, argc],
                     [
-                        'let*',
+                        '$x8',
+                        [ws, ['val->i64', [loadx, val, ['i64->ptr', argv], i, 8, 0]], n, [load, i64, ['i64->ptr', ws], 6]],
                         [
-                            [ws, i64, ['val->i64', [loadx, val, ['i64->ptr', argv], i, 8, 0]]],
-                            [n, i64, [load, i64, ['i64->ptr', ws], 6]]
-                        ],
-                        [
-                            'if',
-                            ['!=', n, 0],
+                            '$x12',
+                            n,
                             [
                                 'if',
                                 ['u<=', n, 16],
@@ -498,23 +463,23 @@ xa_air_rt_core_str_part_3() ->
                                         [
                                             progn,
                                             [store, i64, ['i64->ptr', dw], 16, [load, i64, ['i64->ptr', ws], 14]],
-                                            [store, i64, ['i64->ptr', ['+', dw, n]], 8, [load, i64, ['i64->ptr', ['+', ws, n]], 6]]
+                                            [store, i64, ['i64->ptr', ['+', dw, n]], 8, ['$x6', ['+', ws, n], 6]]
                                         ]
                                     ],
-                                    ['set!', dw, ['+', dw, n]]
+                                    ['$x23', dw, n]
                                 ],
                                 [
-                                    'let',
-                                    [[off, i64, 8], [lim, i64, ['-', n, 8]]],
+                                    '$x9',
+                                    [off, 8, lim, ['-', n, 8]],
                                     [store, i64, ['i64->ptr', dw], 16, [load, i64, ['i64->ptr', ws], 14]],
-                                    [store, i64, ['i64->ptr', ['+', dw, n]], 8, [load, i64, ['i64->ptr', ['+', ws, n]], 6]],
+                                    [store, i64, ['i64->ptr', ['+', dw, n]], 8, ['$x6', ['+', ws, n], 6]],
                                     [
                                         while,
                                         ['u<', off, lim],
-                                        [store, i64, ['i64->ptr', ['+', dw, off]], 16, [load, i64, ['i64->ptr', ['+', ws, off]], 14]],
+                                        [store, i64, ['i64->ptr', ['+', dw, off]], 16, ['$x6', ['+', ws, off], 14]],
                                         ['set!', off, ['+', off, 8]]
                                     ],
-                                    ['set!', dw, ['+', dw, ['+', lim, 8]]]
+                                    ['$x23', dw, ['+', lim, 8]]
                                 ]
                             ]
                         ],
@@ -533,13 +498,13 @@ xa_air_rt_core_str_part_4() ->
         [
             routine,
             "rt_variadic_string_append",
-            [[args, val], [argc, i64], [argv, i64]],
+            [[args, val], ['$x7', argc, argv]],
             '->',
             [val],
             ['call-void', "rt_sb_charge", ['+', 1, argc]],
             [
-                'let',
-                [[av, i64, argv], [tot, i64, 0], [i, i64, 0]],
+                '$x9',
+                [av, argv, tot, 0, i, 0],
                 [
                     while,
                     ['<', i, argc],
@@ -547,20 +512,17 @@ xa_air_rt_core_str_part_4() ->
                         'let*',
                         [[s, val, [call, "rt_variadic_arg", args, av, i]], [ws, i64, ['val->i64', s]]],
                         [
-                            'if',
+                            '$x11',
                             ['!=', ['and', ws, 7], 2],
                             [
-                                progn,
-                                [
-                                    'if',
-                                    ['>', argc, 1030],
-                                    ['call-void', "rt_err_expects", [data, "rt_d_efs_sapp"], ws],
-                                    ['call-void', "rt_err_not_str"]
-                                ],
-                                [ret, [nil]]
-                            ]
+                                'if',
+                                ['>', argc, 1030],
+                                ['call-void', "rt_err_expects", [data, "rt_d_efs_sapp"], ws],
+                                ['call-void', "rt_err_not_str"]
+                            ],
+                            [ret, [nil]]
                         ],
-                        ['set!', tot, ['+', tot, [load, i64, ['i64->ptr', ['-', ws, 2]], 8]]],
+                        ['$x23', tot, [load, i64, ['i64->ptr', ['-', ws, 2]], 8]],
                         ['set!', i, ['+', i, 1]]
                     ]
                 ],
@@ -568,7 +530,7 @@ xa_air_rt_core_str_part_4() ->
                 ['call-void', "rt_sb_charge", [shr, ['if', ['u>', tot, 67108864], 67108864, tot], 6]],
                 [
                     'let*',
-                    [[out, val, [call, "rt_str_alloc", tot]], [dst_off, i64, 0], [j, i64, 0]],
+                    [[out, val, [call, "rt_str_alloc", tot]], ['$x2', dst_off, 0, j, 0]],
                     [
                         while,
                         ['<', j, argc],
@@ -576,9 +538,15 @@ xa_air_rt_core_str_part_4() ->
                             'let*',
                             [
                                 [s, val, [call, "rt_variadic_arg", args, av, j]],
-                                [os, i64, ['-', ['val->i64', s], 2]],
-                                [slen, i64, [load, i64, ['i64->ptr', os], 8]],
-                                [oo, i64, ['-', ['val->i64', out], 2]]
+                                [
+                                    '$x2',
+                                    os,
+                                    ['-', ['val->i64', s], 2],
+                                    slen,
+                                    [load, i64, ['i64->ptr', os], 8],
+                                    oo,
+                                    ['-', ['val->i64', out], 2]
+                                ]
                             ],
                             [
                                 'if',
@@ -604,7 +572,7 @@ xa_air_rt_core_str_part_4() ->
                                     [memcpy, ['i64->ptr', ['+', ['+', oo, 16], dst_off]], ['i64->ptr', ['+', os, 16]], slen]
                                 ]
                             ],
-                            ['set!', dst_off, ['+', dst_off, slen]],
+                            ['$x23', dst_off, slen],
                             ['set!', j, ['+', j, 1]]
                         ]
                     ],
@@ -616,51 +584,46 @@ xa_air_rt_core_str_part_4() ->
             routine,
             "rt_b_string_join",
             [[lst, val], [sep, val]],
-            '->',
-            [val],
-            [attrs, noguard],
+            val,
             [
-                'if',
+                '$x16',
                 ['or', ['!=', ['and', ['val->i64', sep], 7], 2], ['==', ['tc-load', sandbox], 2]],
-                [tailcall, "rt_string_join_slow", lst, sep]
+                "rt_string_join_slow",
+                lst,
+                sep
             ],
             [
-                'let',
-                [[c, i64, ['val->i64', lst]], [cnt, i64, 0], [sum, i64, 0]],
+                '$x9',
+                [c, ['val->i64', lst], cnt, 0, sum, 0],
                 [
                     while,
                     ['==', ['and', c, 7], 1],
                     [
                         'let',
                         [[we, i64, ['val->i64', [load, val, ['i64->ptr', c], 7]]]],
-                        ['if', ['!=', ['and', we, 7], 2], [tailcall, "rt_string_join_slow", lst, sep]],
-                        ['set!', sum, ['+', sum, [load, i64, ['i64->ptr', we], 6]]],
+                        ['$x16', ['!=', ['and', we, 7], 2], "rt_string_join_slow", lst, sep],
+                        ['$x23', sum, [load, i64, ['i64->ptr', we], 6]],
                         ['set!', cnt, ['+', cnt, 1]],
                         ['set!', c, ['val->i64', [load, val, ['i64->ptr', c], 15]]]
                     ]
                 ],
-                ['if', ['!=', c, 7], [tailcall, "rt_string_join_slow", lst, sep]],
+                ['$x16', ['!=', c, 7], "rt_string_join_slow", lst, sep],
                 ['if', ['==', cnt, 0], [ret, [data, "rt_d_empty"]]],
-                ['if', ['==', cnt, 1], [ret, [load, val, ['i64->ptr', ['val->i64', lst]], 7]]],
+                ['$x14', ['==', cnt, 1], [load, val, ['i64->ptr', ['val->i64', lst]], 7]],
                 [
-                    'let',
-                    [[tot, i64, ['+', sum, ['*', ['-', cnt, 1], [load, i64, ['i64->ptr', ['val->i64', sep]], 6]]]]],
+                    '$x9',
+                    [tot, ['+', sum, ['*', ['-', cnt, 1], [load, i64, ['i64->ptr', ['val->i64', sep]], 6]]]],
                     ['if', ['==', tot, 0], [ret, [data, "rt_d_empty"]]],
                     [
-                        'let*',
-                        [[cur, i64, ['hp-get']], [nxt, i64, ['+', cur, ['and', ['+', tot, 24], -8]]]],
-                        [
-                            'if',
-                            ['or', ['u>', tot, 67108864], ['u>', nxt, ['hl-get']]],
-                            [tailcall, "rt_string_join_slow", lst, sep]
-                        ],
+                        '$x8',
+                        [cur, ['hp-get'], nxt, ['+', cur, ['and', ['+', tot, 24], -8]]],
+                        ['$x16', ['or', ['u>', tot, 67108864], ['u>', nxt, ['hl-get']]], "rt_string_join_slow", lst, sep],
                         ['hp-set', nxt],
                         [store, i64, ['i64->ptr', nxt], -8, 0],
-                        [store, i64, ['i64->ptr', cur], 0, ['or', [shl, ['-', nxt, cur], 8], 16]],
-                        [store, i64, ['i64->ptr', cur], 8, tot],
+                        ['$x3', ['i64->ptr', cur], 0, ['$x28', ['-', nxt, cur], 8, 16], 8, tot],
                         [
-                            'if',
-                            ['==', [load, i64, ['i64->ptr', ['val->i64', sep]], 6], 0],
+                            '$x13',
+                            [load, i64, ['i64->ptr', ['val->i64', sep]], 6],
                             [tailcall, "rt_str_join_fill0", cur, ['val->i64', lst]]
                         ],
                         [tailcall, "rt_str_join_fill", cur, ['val->i64', lst], ['val->i64', sep]]
@@ -671,10 +634,8 @@ xa_air_rt_core_str_part_4() ->
         [
             routine,
             "rt_str_join_fill0",
-            [[dst, i64], [c, i64]],
-            '->',
-            [val],
-            [attrs, noguard],
+            [['$x7', dst, c]],
+            val,
             [
                 'let',
                 [[dp, ptr, ['i64->ptr', dst]], [cv, val, ['i64->val', c]]],
@@ -688,11 +649,11 @@ xa_air_rt_core_str_part_4() ->
                             'if',
                             ['u<=', [load, i64, wv, 6], 16],
                             [
-                                'let',
-                                [[n, i64, [load, i64, wv, 6]]],
+                                '$x9',
+                                [n, [load, i64, wv, 6]],
                                 [
-                                    'if',
-                                    ['!=', n, 0],
+                                    '$x12',
+                                    n,
                                     [
                                         progn,
                                         [
@@ -720,7 +681,7 @@ xa_air_rt_core_str_part_4() ->
                                             [
                                                 progn,
                                                 [store, i64, dp, 16, [load, i64, wv, 14]],
-                                                [store, i64, ['ptr+', dp, n], 8, [load, i64, ['i64->ptr', ['+', ['val->i64', wv], n]], 6]]
+                                                [store, i64, ['ptr+', dp, n], 8, ['$x6', ['+', ['val->i64', wv], n], 6]]
                                             ]
                                         ],
                                         ['set!', dp, ['ptr+', dp, n]]
@@ -728,14 +689,14 @@ xa_air_rt_core_str_part_4() ->
                                 ]
                             ],
                             [
-                                'let*',
-                                [[n, i64, [load, i64, wv, 6]], [off, i64, 8], [lim, i64, ['-', n, 8]]],
+                                '$x8',
+                                [n, [load, i64, wv, 6], off, 8, lim, ['-', n, 8]],
                                 [store, i64, dp, 16, [load, i64, wv, 14]],
-                                [store, i64, ['ptr+', dp, n], 8, [load, i64, ['i64->ptr', ['+', ['val->i64', wv], n]], 6]],
+                                [store, i64, ['ptr+', dp, n], 8, ['$x6', ['+', ['val->i64', wv], n], 6]],
                                 [
                                     while,
                                     ['u<', off, lim],
-                                    [store, i64, ['ptr+', dp, off], 16, [load, i64, ['i64->ptr', ['+', ['val->i64', wv], off]], 14]],
+                                    [store, i64, ['ptr+', dp, off], 16, ['$x6', ['+', ['val->i64', wv], off], 14]],
                                     ['set!', off, ['+', off, 8]]
                                 ],
                                 ['set!', dp, ['ptr+', dp, ['+', lim, 8]]]
@@ -756,25 +717,20 @@ xa_air_rt_core_str_part_5() ->
         [
             routine,
             "rt_str_join_fill",
-            [[dst, i64], [c, i64], [wsep, i64]],
-            '->',
-            [val],
-            [attrs, noguard],
+            [['$x7', dst, c, wsep]],
+            val,
             [
-                'let',
-                [[dw, i64, dst]],
+                '$x9',
+                [dw, dst],
                 [
                     while,
                     ['==', 1, 1],
                     [
-                        'let*',
+                        '$x8',
+                        [we, ['val->i64', [load, val, ['i64->ptr', c], 7]], n, [load, i64, ['i64->ptr', we], 6]],
                         [
-                            [we, i64, ['val->i64', [load, val, ['i64->ptr', c], 7]]],
-                            [n, i64, [load, i64, ['i64->ptr', we], 6]]
-                        ],
-                        [
-                            'if',
-                            ['!=', n, 0],
+                            '$x12',
+                            n,
                             [
                                 'if',
                                 ['u<=', n, 16],
@@ -804,24 +760,24 @@ xa_air_rt_core_str_part_5() ->
                                         ],
                                         [
                                             progn,
-                                            [store, i64, ['i64->ptr', dw], 16, [load, i64, ['i64->ptr', we], 14]],
-                                            [store, i64, ['i64->ptr', ['+', dw, n]], 8, [load, i64, ['i64->ptr', ['+', we, n]], 6]]
+                                            [store, i64, ['i64->ptr', dw], 16, ['$x6', we, 14]],
+                                            [store, i64, ['i64->ptr', ['+', dw, n]], 8, ['$x6', ['+', we, n], 6]]
                                         ]
                                     ],
-                                    ['set!', dw, ['+', dw, n]]
+                                    ['$x23', dw, n]
                                 ],
                                 [
-                                    'let',
-                                    [[off, i64, 8], [lim, i64, ['-', n, 8]]],
-                                    [store, i64, ['i64->ptr', dw], 16, [load, i64, ['i64->ptr', we], 14]],
-                                    [store, i64, ['i64->ptr', ['+', dw, n]], 8, [load, i64, ['i64->ptr', ['+', we, n]], 6]],
+                                    '$x9',
+                                    [off, 8, lim, ['-', n, 8]],
+                                    [store, i64, ['i64->ptr', dw], 16, ['$x6', we, 14]],
+                                    [store, i64, ['i64->ptr', ['+', dw, n]], 8, ['$x6', ['+', we, n], 6]],
                                     [
                                         while,
                                         ['u<', off, lim],
-                                        [store, i64, ['i64->ptr', ['+', dw, off]], 16, [load, i64, ['i64->ptr', ['+', we, off]], 14]],
+                                        [store, i64, ['i64->ptr', ['+', dw, off]], 16, ['$x6', ['+', we, off], 14]],
                                         ['set!', off, ['+', off, 8]]
                                     ],
-                                    ['set!', dw, ['+', dw, ['+', lim, 8]]]
+                                    ['$x23', dw, ['+', lim, 8]]
                                 ]
                             ]
                         ]
@@ -829,8 +785,8 @@ xa_air_rt_core_str_part_5() ->
                     ['set!', c, ['val->i64', [load, val, ['i64->ptr', c], 15]]],
                     ['if', ['==', c, 7], [break]],
                     [
-                        'let',
-                        [[sl, i64, [load, i64, ['i64->ptr', wsep], 6]]],
+                        '$x9',
+                        [sl, [load, i64, ['i64->ptr', wsep], 6]],
                         [
                             'if',
                             ['u<=', sl, 16],
@@ -860,24 +816,24 @@ xa_air_rt_core_str_part_5() ->
                                     ],
                                     [
                                         progn,
-                                        [store, i64, ['i64->ptr', dw], 16, [load, i64, ['i64->ptr', wsep], 14]],
-                                        [store, i64, ['i64->ptr', ['+', dw, sl]], 8, [load, i64, ['i64->ptr', ['+', wsep, sl]], 6]]
+                                        [store, i64, ['i64->ptr', dw], 16, ['$x6', wsep, 14]],
+                                        [store, i64, ['i64->ptr', ['+', dw, sl]], 8, ['$x6', ['+', wsep, sl], 6]]
                                     ]
                                 ],
-                                ['set!', dw, ['+', dw, sl]]
+                                ['$x23', dw, sl]
                             ],
                             [
-                                'let',
-                                [[off, i64, 8], [lim, i64, ['-', sl, 8]]],
-                                [store, i64, ['i64->ptr', dw], 16, [load, i64, ['i64->ptr', wsep], 14]],
-                                [store, i64, ['i64->ptr', ['+', dw, sl]], 8, [load, i64, ['i64->ptr', ['+', wsep, sl]], 6]],
+                                '$x9',
+                                [off, 8, lim, ['-', sl, 8]],
+                                [store, i64, ['i64->ptr', dw], 16, ['$x6', wsep, 14]],
+                                [store, i64, ['i64->ptr', ['+', dw, sl]], 8, ['$x6', ['+', wsep, sl], 6]],
                                 [
                                     while,
                                     ['u<', off, lim],
-                                    [store, i64, ['i64->ptr', ['+', dw, off]], 16, [load, i64, ['i64->ptr', ['+', wsep, off]], 14]],
+                                    [store, i64, ['i64->ptr', ['+', dw, off]], 16, ['$x6', ['+', wsep, off], 14]],
                                     ['set!', off, ['+', off, 8]]
                                 ],
-                                ['set!', dw, ['+', dw, ['+', lim, 8]]]
+                                ['$x23', dw, ['+', lim, 8]]
                             ]
                         ]
                     ]
@@ -898,7 +854,7 @@ xa_air_rt_core_str_part_5() ->
                 ['call-void', "rt_sb_charge", 1],
                 [
                     'let',
-                    [[cur, val, lst], [sb, i64, ['tc-load', sandbox]], [cnt, i64, 0], [sum, i64, 0]],
+                    [[cur, val, lst], ['$x2', sb, ['tc-load', sandbox], cnt, 0, sum, 0]],
                     [
                         while,
                         ['==', ['and', ['val->i64', cur], 7], 1],
@@ -924,11 +880,8 @@ xa_air_rt_core_str_part_5() ->
                     ['if', ['==', cnt, 0], [ret, [data, "rt_d_empty"]]],
                     ['if', ['==', cnt, 1], [ret, [load, val, ['i64->ptr', ['-', ['val->i64', lst], 1]], 8]]],
                     [
-                        'let*',
-                        [
-                            [seplen, i64, [load, i64, ['i64->ptr', ['-', ['val->i64', sep], 2]], 8]],
-                            [tot, i64, ['+', sum, ['*', ['-', cnt, 1], seplen]]]
-                        ],
+                        '$x8',
+                        [seplen, ['$x6', ['-', ['val->i64', sep], 2], 8], tot, ['+', sum, ['*', ['-', cnt, 1], seplen]]],
                         ['if', ['==', tot, 0], [ret, [data, "rt_d_empty"]]],
                         [
                             'if',
@@ -942,21 +895,24 @@ xa_air_rt_core_str_part_5() ->
                                 while,
                                 ['==', ['and', ['val->i64', c2], 7], 1],
                                 [
-                                    'if',
-                                    ['==', fst, 0],
+                                    '$x13',
+                                    fst,
                                     [
-                                        'let*',
+                                        '$x8',
                                         [
-                                            [os, i64, ['-', ['val->i64', sep], 2]],
-                                            [sl, i64, [load, i64, ['i64->ptr', os], 8]],
-                                            [oo, i64, ['-', ['val->i64', out], 2]]
+                                            os,
+                                            ['-', ['val->i64', sep], 2],
+                                            sl,
+                                            [load, i64, ['i64->ptr', os], 8],
+                                            oo,
+                                            ['-', ['val->i64', out], 2]
                                         ],
                                         [
                                             'if',
                                             ['>', sl, 0],
                                             [memcpy, ['i64->ptr', ['+', ['+', oo, 16], dst_off]], ['i64->ptr', ['+', os, 16]], sl]
                                         ],
-                                        ['set!', dst_off, ['+', dst_off, sl]]
+                                        ['$x23', dst_off, sl]
                                     ]
                                 ],
                                 ['set!', fst, 0],
@@ -966,16 +922,22 @@ xa_air_rt_core_str_part_5() ->
                                         [cp, ptr, ['i64->ptr', ['-', ['val->i64', c2], 1]]],
                                         [el, val, [load, val, cp, 8]],
                                         [tl, val, [load, val, cp, 16]],
-                                        [oe, i64, ['-', ['val->i64', el], 2]],
-                                        [el_len, i64, [load, i64, ['i64->ptr', oe], 8]],
-                                        [oo, i64, ['-', ['val->i64', out], 2]]
+                                        [
+                                            '$x2',
+                                            oe,
+                                            ['-', ['val->i64', el], 2],
+                                            el_len,
+                                            [load, i64, ['i64->ptr', oe], 8],
+                                            oo,
+                                            ['-', ['val->i64', out], 2]
+                                        ]
                                     ],
                                     [
                                         'if',
                                         ['>', el_len, 0],
                                         [memcpy, ['i64->ptr', ['+', ['+', oo, 16], dst_off]], ['i64->ptr', ['+', oe, 16]], el_len]
                                     ],
-                                    ['set!', dst_off, ['+', dst_off, el_len]],
+                                    ['$x23', dst_off, el_len],
                                     ['set!', c2, tl]
                                 ]
                             ],
@@ -995,11 +957,9 @@ xa_air_rt_core_str_part_6() ->
             routine,
             "rt_b_substring",
             [[s, val], [start, val], ['end', val]],
-            '->',
-            [val],
-            [attrs, noguard],
+            val,
             [
-                'if',
+                '$x16',
                 [
                     'or',
                     [
@@ -1009,14 +969,20 @@ xa_air_rt_core_str_part_6() ->
                     ],
                     ['==', ['tc-load', sandbox], 2]
                 ],
-                [tailcall, "rt_substring_slow", s, start, 'end']
+                "rt_substring_slow",
+                s,
+                start,
+                'end'
             ],
             [
-                'let*',
+                '$x8',
                 [
-                    [slen, i64, [load, i64, ['i64->ptr', ['val->i64', s]], 6]],
-                    [si, i64, [sar, ['val->i64', start], 3]],
-                    [ei, i64, [sar, ['val->i64', 'end'], 3]]
+                    slen,
+                    [load, i64, ['i64->ptr', ['val->i64', s]], 6],
+                    si,
+                    [sar, ['val->i64', start], 3],
+                    ei,
+                    [sar, ['val->i64', 'end'], 3]
                 ],
                 [
                     'if',
@@ -1039,26 +1005,17 @@ xa_air_rt_core_str_part_6() ->
                     ]
                 ],
                 [
-                    'let',
-                    [[n, i64, ['-', ei, si]]],
+                    '$x9',
+                    [n, ['-', ei, si]],
                     ['if', ['<=', n, 0], [ret, [data, "rt_d_empty"]]],
                     ['if', ['==', n, slen], [ret, s]],
                     [
-                        'let*',
-                        [
-                            [cur, i64, ['hp-get']],
-                            [nxt, i64, ['+', cur, ['and', ['+', n, 24], -8]]],
-                            [w, i64, ['+', ['val->i64', s], si]]
-                        ],
-                        [
-                            'if',
-                            ['or', ['u>', n, 67108864], ['u>', nxt, ['hl-get']]],
-                            [tailcall, "rt_substring_slow", s, start, 'end']
-                        ],
+                        '$x8',
+                        [cur, ['hp-get'], nxt, ['+', cur, ['and', ['+', n, 24], -8]], w, ['+', ['val->i64', s], si]],
+                        ['$x16', ['or', ['u>', n, 67108864], ['u>', nxt, ['hl-get']]], "rt_substring_slow", s, start, 'end'],
                         ['hp-set', nxt],
                         [store, i64, ['i64->ptr', nxt], -8, 0],
-                        [store, i64, ['i64->ptr', cur], 0, ['or', [shl, ['-', nxt, cur], 8], 16]],
-                        [store, i64, ['i64->ptr', cur], 8, n],
+                        ['$x3', ['i64->ptr', cur], 0, ['$x28', ['-', nxt, cur], 8, 16], 8, n],
                         [
                             'if',
                             ['u<=', n, 16],
@@ -1093,7 +1050,7 @@ xa_air_rt_core_str_part_6() ->
                                 [
                                     progn,
                                     [store, i64, ['i64->ptr', cur], 16, [load, i64, ['i64->ptr', w], 14]],
-                                    [store, i64, ['i64->ptr', ['+', cur, n]], 8, [load, i64, ['i64->ptr', ['+', w, n]], 6]],
+                                    [store, i64, ['i64->ptr', ['+', cur, n]], 8, ['$x6', ['+', w, n], 6]],
                                     [ret, ['i64->val', ['or', cur, 2]]]
                                 ]
                             ]
@@ -1106,23 +1063,21 @@ xa_air_rt_core_str_part_6() ->
         [
             routine,
             "rt_str_fill_long",
-            [[dst, i64], [w, i64], [n, i64]],
-            '->',
-            [val],
-            [attrs, noguard],
+            [['$x7', dst, w, n]],
+            val,
             [
                 'if',
                 ['u>=', n, 64],
                 [memcpy, ['i64->ptr', ['+', dst, 16]], ['i64->ptr', ['+', w, 14]], n],
                 [
-                    'let',
-                    [[off, i64, 8], [lim, i64, ['-', n, 8]]],
+                    '$x9',
+                    [off, 8, lim, ['-', n, 8]],
                     [store, i64, ['i64->ptr', dst], 16, [load, i64, ['i64->ptr', w], 14]],
-                    [store, i64, ['i64->ptr', ['+', dst, n]], 8, [load, i64, ['i64->ptr', ['+', w, n]], 6]],
+                    [store, i64, ['i64->ptr', ['+', dst, n]], 8, ['$x6', ['+', w, n], 6]],
                     [
                         while,
                         ['u<', off, lim],
-                        [store, i64, ['i64->ptr', ['+', dst, off]], 16, [load, i64, ['i64->ptr', ['+', w, off]], 14]],
+                        [store, i64, ['i64->ptr', ['+', dst, off]], 16, ['$x6', ['+', w, off], 14]],
                         ['set!', off, ['+', off, 8]]
                     ]
                 ]
@@ -1132,10 +1087,8 @@ xa_air_rt_core_str_part_6() ->
         [
             routine,
             "rt_str_fill_at",
-            [[dst, i64], [d, i64], [w, i64], [n, i64]],
-            '->',
-            [val],
-            [attrs, noguard],
+            [['$x7', dst, d, w, n]],
+            val,
             [
                 'if',
                 ['u<=', n, 16],
@@ -1164,7 +1117,7 @@ xa_air_rt_core_str_part_6() ->
                     [
                         progn,
                         [store, i64, ['i64->ptr', d], 16, [load, i64, ['i64->ptr', w], 14]],
-                        [store, i64, ['i64->ptr', ['+', d, n]], 8, [load, i64, ['i64->ptr', ['+', w, n]], 6]]
+                        [store, i64, ['i64->ptr', ['+', d, n]], 8, ['$x6', ['+', w, n], 6]]
                     ]
                 ],
                 [
@@ -1172,14 +1125,14 @@ xa_air_rt_core_str_part_6() ->
                     ['u>=', n, 64],
                     [memcpy, ['i64->ptr', ['+', d, 16]], ['i64->ptr', ['+', w, 14]], n],
                     [
-                        'let',
-                        [[off, i64, 8], [lim, i64, ['-', n, 8]]],
+                        '$x9',
+                        [off, 8, lim, ['-', n, 8]],
                         [store, i64, ['i64->ptr', d], 16, [load, i64, ['i64->ptr', w], 14]],
-                        [store, i64, ['i64->ptr', ['+', d, n]], 8, [load, i64, ['i64->ptr', ['+', w, n]], 6]],
+                        [store, i64, ['i64->ptr', ['+', d, n]], 8, ['$x6', ['+', w, n], 6]],
                         [
                             while,
                             ['u<', off, lim],
-                            [store, i64, ['i64->ptr', ['+', d, off]], 16, [load, i64, ['i64->ptr', ['+', w, off]], 14]],
+                            [store, i64, ['i64->ptr', ['+', d, off]], 16, ['$x6', ['+', w, off], 14]],
                             ['set!', off, ['+', off, 8]]
                         ]
                     ]
@@ -1200,8 +1153,8 @@ xa_air_rt_core_str_part_7() ->
             '->',
             [val],
             [
-                'let',
-                [[ws, i64, ['val->i64', s]], [w1, i64, ['val->i64', start]], [w2, i64, ['val->i64', 'end']]],
+                '$x9',
+                [ws, ['val->i64', s], w1, ['val->i64', start], w2, ['val->i64', 'end']],
                 ['if', ['!=', ['and', ws, 7], 2], [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]],
                 [
                     'if',
@@ -1209,30 +1162,25 @@ xa_air_rt_core_str_part_7() ->
                     [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
                 ],
                 [
-                    'let*',
-                    [
-                        [slen, i64, [load, i64, ['i64->ptr', ['-', ws, 2]], 8]],
-                        [si, i64, [sar, w1, 3]],
-                        [ei, i64, [sar, w2, 3]]
-                    ],
-                    ['if', ['<', si, 0], ['set!', si, ['+', si, slen]]],
+                    '$x8',
+                    [slen, [load, i64, ['i64->ptr', ['-', ws, 2]], 8], si, [sar, w1, 3], ei, [sar, w2, 3]],
+                    ['$x15', ['<', si, 0], si, ['+', si, slen]],
                     ['if', ['<', si, 0], ['set!', si, 0]],
                     ['if', ['>', si, slen], ['set!', si, slen]],
-                    ['if', ['<', ei, 0], ['set!', ei, ['+', ei, slen]]],
+                    ['$x15', ['<', ei, 0], ei, ['+', ei, slen]],
                     ['if', ['<', ei, 0], ['set!', ei, 0]],
                     ['if', ['>', ei, slen], ['set!', ei, slen]],
                     [
                         'let',
                         [[sub_len, i64, ['-', ei, si]]],
-                        ['if', ['<=', sub_len, 0], [progn, ['call-void', "rt_sb_charge", 1], [ret, [data, "rt_d_empty"]]]],
+                        ['$x11', ['<=', sub_len, 0], ['call-void', "rt_sb_charge", 1], [ret, [data, "rt_d_empty"]]],
                         ['call-void', "rt_sb_charge", ['+', 1, [shr, sub_len, 6]]],
                         ['if', ['==', sub_len, slen], [ret, s]],
                         [
                             'let*',
                             [
                                 [out, val, [call, "rt_str_alloc_any", sub_len]],
-                                [oo, i64, ['-', ['val->i64', out], 2]],
-                                [os, i64, ['-', ['val->i64', s], 2]]
+                                ['$x2', oo, ['-', ['val->i64', out], 2], os, ['-', ['val->i64', s], 2]]
                             ],
                             [memcpy, ['i64->ptr', ['+', oo, 16]], ['i64->ptr', ['+', ['+', os, 16], si]], sub_len],
                             [ret, out]
@@ -1248,105 +1196,114 @@ xa_air_rt_core_str_part_7() ->
             '->',
             [val],
             [
-                'let*',
-                [[ws, i64, ['val->i64', s]], [slen, i64, [load, i64, ['i64->ptr', ['-', ws, 2]], 8]]],
+                '$x8',
+                [ws, ['val->i64', s], slen, [load, i64, ['i64->ptr', ['-', ws, 2]], 8]],
                 ['call-void', "rt_sb_charge", ['+', 1, [shr, slen, 6]]],
                 ['if', ['==', slen, 0], [ret, [data, "rt_d_empty"]]],
                 [
                     'let',
                     [
                         [sp, ptr, ['i64->ptr', ['+', ['-', ws, 2], 16]]],
-                        [m80, i64, -9187201950435737472],
-                        [c3f, i64, 4557430888798830399],
-                        [c25, i64, 2676586395008836901],
-                        [has_up, i64, 0],
-                        [si, i64, 0]
+                        [
+                            '$x2',
+                            m80,
+                            -9187201950435737472,
+                            c3f,
+                            4557430888798830399,
+                            c25,
+                            2676586395008836901,
+                            has_up,
+                            0,
+                            si,
+                            0
+                        ]
                     ],
                     [
                         while,
                         ['<=', ['+', si, 8], slen],
                         [
-                            'let',
-                            [[w, i64, [load, i64, sp, si]]],
+                            '$x9',
+                            [w, [load, i64, sp, si]],
                             [
-                                'if',
-                                ['==', ['and', w, m80], 0],
+                                '$x13',
+                                ['and', w, m80],
+                                ['$x12', ['and', ['xor', ['+', w, c3f], ['+', w, c25]], m80], [progn, ['set!', has_up, 1], [break]]],
                                 [
-                                    'if',
-                                    ['!=', ['and', ['xor', ['+', w, c3f], ['+', w, c25]], m80], 0],
-                                    [progn, ['set!', has_up, 1], [break]]
-                                ],
-                                [
-                                    'let',
-                                    [[e8, i64, ['+', si, 8]], [j, i64, si]],
+                                    '$x9',
+                                    [e8, ['+', si, 8], j, si],
                                     [
                                         while,
                                         ['<', j, e8],
                                         [
                                             'let',
                                             [[c, i64, [zext, i64, [load, i8, sp, j]]]],
-                                            ['if', ['u<', ['-', c, 65], 26], [progn, ['set!', has_up, 1], [break]]]
+                                            ['$x11', ['u<', ['-', c, 65], 26], ['set!', has_up, 1], [break]]
                                         ],
                                         ['set!', j, ['+', j, 1]]
                                     ],
-                                    ['if', ['!=', has_up, 0], [break]]
+                                    ['$x12', has_up, [break]]
                                 ]
                             ]
                         ],
-                        ['set!', si, ['+', si, 8]]
+                        ['$x23', si, 8]
                     ],
                     [
-                        'if',
-                        ['==', has_up, 0],
+                        '$x13',
+                        has_up,
                         [
                             while,
                             ['<', si, slen],
-                            [
-                                'let',
-                                [[c, i64, [zext, i64, [load, i8, sp, si]]]],
-                                ['if', ['u<', ['-', c, 65], 26], [progn, ['set!', has_up, 1], [break]]]
-                            ],
+                            ['$x9', [c, ['$x5', sp, si]], ['$x11', ['u<', ['-', c, 65], 26], ['set!', has_up, 1], [break]]],
                             ['set!', si, ['+', si, 1]]
                         ]
                     ],
-                    ['if', ['==', has_up, 0], [ret, s]]
+                    ['$x13', has_up, [ret, s]]
                 ],
                 [
                     'let*',
                     [
                         [out, val, [call, "rt_str_alloc_any", slen]],
-                        [oo, i64, ['+', ['-', ['val->i64', out], 2], 16]],
-                        [os, i64, ['+', ['-', ['val->i64', s], 2], 16]],
-                        [m80, i64, -9187201950435737472],
-                        [c3f, i64, 4557430888798830399],
-                        [c25, i64, 2676586395008836901],
-                        [i, i64, 0]
+                        [
+                            '$x2',
+                            oo,
+                            ['+', ['-', ['val->i64', out], 2], 16],
+                            os,
+                            ['+', ['-', ['val->i64', s], 2], 16],
+                            m80,
+                            -9187201950435737472,
+                            c3f,
+                            4557430888798830399,
+                            c25,
+                            2676586395008836901,
+                            i,
+                            0
+                        ]
                     ],
                     [
                         while,
                         ['<=', ['+', i, 8], slen],
                         [
-                            'let',
-                            [[w, i64, [load, i64, ['i64->ptr', ['+', os, i]], 0]]],
+                            '$x9',
+                            [w, ['$x6', ['+', os, i], 0]],
                             [
-                                'if',
-                                ['==', ['and', w, m80], 0],
+                                '$x13',
+                                ['and', w, m80],
                                 [
                                     'let',
                                     [[up, i64, ['and', ['xor', ['+', w, c3f], ['+', w, c25]], m80]]],
                                     [store, i64, ['i64->ptr', ['+', oo, i]], 0, ['or', w, [shr, up, 2]]]
                                 ],
                                 [
-                                    'let',
-                                    [[e8, i64, ['+', i, 8]], [j, i64, i]],
+                                    '$x9',
+                                    [e8, ['+', i, 8], j, i],
                                     [
                                         while,
                                         ['<', j, e8],
                                         [
-                                            'let',
-                                            [[c, i64, [zext, i64, [load, i8, ['i64->ptr', os], j]]]],
+                                            '$x9',
+                                            [c, ['$x5', ['i64->ptr', os], j]],
                                             ['if', ['u<', ['-', c, 65], 26], ['set!', c, ['+', c, 32]]],
-                                            [store, i8, ['i64->ptr', oo], j, [trunc, i8, c]],
+                                            ['$x4', ['i64->ptr', oo], j, c],
                                             ['set!', j, ['+', j, 1]]
                                         ]
                                     ]
@@ -1359,10 +1316,10 @@ xa_air_rt_core_str_part_7() ->
                         while,
                         ['<', i, slen],
                         [
-                            'let',
-                            [[c, i64, [zext, i64, [load, i8, ['i64->ptr', os], i]]]],
+                            '$x9',
+                            [c, ['$x5', ['i64->ptr', os], i]],
                             ['if', ['u<', ['-', c, 65], 26], ['set!', c, ['+', c, 32]]],
-                            [store, i8, ['i64->ptr', oo], i, [trunc, i8, c]],
+                            ['$x4', ['i64->ptr', oo], i, c],
                             ['set!', i, ['+', i, 1]]
                         ]
                     ],
@@ -1374,14 +1331,12 @@ xa_air_rt_core_str_part_7() ->
             routine,
             "rt_b_string_downcase",
             [[s, val]],
-            '->',
-            [val],
-            [attrs, noguard],
+            val,
             [
                 'let',
                 [[ws, i64, ['val->i64', s]]],
                 ['if', ['!=', ['and', ws, 7], 2], [tailcall, "rt_err_not_str_val"]],
-                ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_string_downcase_slow", s]],
+                ['$x16', ['==', ['tc-load', sandbox], 2], "rt_string_downcase_slow", s],
                 [
                     'let',
                     [[slen, i64, [load, i64, ['i64->ptr', ws], 6]]],
@@ -1394,46 +1349,38 @@ xa_air_rt_core_str_part_7() ->
                             ['u<=', slen, 8],
                             ['set!', w, ['and', [load, i64, sp, 0], [shr, -1, [shl, ['-', 8, slen], 3]]]],
                             [
-                                'let',
-                                [[si, i64, 0], [lim, i64, ['-', slen, 8]]],
+                                '$x9',
+                                [si, 0, lim, ['-', slen, 8]],
                                 [
                                     while,
                                     ['u<', si, lim],
                                     [
-                                        'let*',
-                                        [[cw, i64, [load, i64, sp, si]], [lo, i64, ['and', cw, 9187201950435737471]]],
+                                        '$x8',
+                                        [cw, [load, i64, sp, si], lo, ['and', cw, 9187201950435737471]],
                                         [
-                                            'if',
+                                            '$x12',
                                             [
-                                                '!=',
-                                                [
-                                                    'and',
-                                                    ['and', ['xor', ['+', lo, 4557430888798830399], ['+', lo, 2676586395008836901]], ['xor', cw, -1]],
-                                                    -9187201950435737472
-                                                ],
-                                                0
+                                                'and',
+                                                ['and', ['xor', ['+', lo, 4557430888798830399], ['+', lo, 2676586395008836901]], ['xor', cw, -1]],
+                                                -9187201950435737472
                                             ],
                                             [tailcall, "rt_string_downcase_slow", s]
                                         ]
                                     ],
-                                    ['set!', si, ['+', si, 8]]
+                                    ['$x23', si, 8]
                                 ],
                                 ['set!', w, [load, i64, sp, lim]]
                             ]
                         ],
                         [
-                            'let',
-                            [[lo, i64, ['and', w, 9187201950435737471]]],
+                            '$x9',
+                            [lo, ['and', w, 9187201950435737471]],
                             [
-                                'if',
+                                '$x12',
                                 [
-                                    '!=',
-                                    [
-                                        'and',
-                                        ['and', ['xor', ['+', lo, 4557430888798830399], ['+', lo, 2676586395008836901]], ['xor', w, -1]],
-                                        -9187201950435737472
-                                    ],
-                                    0
+                                    'and',
+                                    ['and', ['xor', ['+', lo, 4557430888798830399], ['+', lo, 2676586395008836901]], ['xor', w, -1]],
+                                    -9187201950435737472
                                 ],
                                 [tailcall, "rt_string_downcase_slow", s]
                             ]
@@ -1456,21 +1403,20 @@ xa_air_rt_core_str_part_8() ->
             '->',
             [val],
             [
-                'let',
-                [[ws, i64, ['val->i64', s]], [wi, i64, ['val->i64', idx]]],
+                '$x9',
+                [ws, ['val->i64', s], wi, ['val->i64', idx]],
                 ['if', ['!=', ['and', ws, 7], 2], [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]],
-                ['if', ['!=', ['and', wi, 7], 0], [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]],
+                ['$x11', ['!=', ['and', wi, 7], 0], ['call-void', "rt_err_not_num"], [ret, [nil]]],
                 [
-                    'let*',
-                    [[slen, i64, [load, i64, ['i64->ptr', ['-', ws, 2]], 8]], [i, i64, [sar, wi, 3]]],
+                    '$x8',
+                    [slen, [load, i64, ['i64->ptr', ['-', ws, 2]], 8], i, [sar, wi, 3]],
                     ['if', ['<', i, 0], ['set!', i, ['+', i, slen]]],
                     ['if', ['or', ['<', i, 0], ['>=', i, slen]], [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]],
                     [
                         'let*',
                         [
                             [out, val, [call, "rt_str_alloc", 1]],
-                            [os, i64, ['-', ['val->i64', s], 2]],
-                            [oo, i64, ['-', ['val->i64', out], 2]],
+                            ['$x2', os, ['-', ['val->i64', s], 2], oo, ['-', ['val->i64', out], 2]],
                             [b, i8, [load, i8, ['i64->ptr', ['+', os, 16]], i]]
                         ],
                         [store, i8, ['i64->ptr', ['+', oo, 16]], 0, b],
@@ -1483,16 +1429,14 @@ xa_air_rt_core_str_part_8() ->
             routine,
             "rt_b_char_code",
             [[s, val]],
-            '->',
-            [val],
-            [attrs, noguard],
+            val,
             [
                 'let',
                 [[w, i64, ['val->i64', s]]],
                 ['if', ['!=', ['and', w, 7], 2], [tailcall, "rt_err_not_str_val"]],
                 [
-                    'let',
-                    [[slen, i64, [load, i64, ['i64->ptr', w], 6]]],
+                    '$x9',
+                    [slen, [load, i64, ['i64->ptr', w], 6]],
                     ['if', ['<=', slen, 0], [ret, ['i64->val', 0]]],
                     ['let', [[b, i8, [load, i8, ['i64->ptr', w], 14]]], [ret, ['fix-word', [shl, [zext, i64, b], 3]]]]
                 ]
@@ -1502,13 +1446,11 @@ xa_air_rt_core_str_part_8() ->
             routine,
             "rt_b_symbol_to_string",
             [[sym, val]],
-            '->',
-            [val],
-            [attrs, noguard],
+            val,
             [
-                'let',
-                [[w, i64, ['val->i64', sym]]],
-                ['if', ['==', ['and', ['-', w, 3], 7], 0], [ret, [load, val, ['i64->ptr', w], 5]]],
+                '$x9',
+                [w, ['val->i64', sym]],
+                ['$x13', ['and', ['-', w, 3], 7], [ret, [load, val, ['i64->ptr', w], 5]]],
                 ['if', ['==', w, 7], [ret, [data, "rt_d_nil"]]],
                 ['if', ['==', w, ['val->i64', ['$alien:sym:true']]], [ret, [data, "rt_d_t"]]],
                 [tailcall, "rt_err_type_val"]
@@ -1526,13 +1468,13 @@ xa_air_rt_core_str_part_8() ->
                 ['if', ['!=', ['and', ws, 7], 2], [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]],
                 [
                     'let*',
-                    [[os, i64, ['-', ws, 2]], [slen, i64, [load, i64, ['i64->ptr', os], 8]]],
+                    [['$x2', os, ['-', ws, 2], slen, [load, i64, ['i64->ptr', os], 8]]],
                     [
                         'if',
                         ['==', slen, 1],
                         [
-                            'let',
-                            [[c0, i64, [zext, i64, [load, i8, ['i64->ptr', ['+', os, 16]], 0]]]],
+                            '$x9',
+                            [c0, ['$x5', ['i64->ptr', ['+', os, 16]], 0]],
                             [
                                 'if',
                                 ['or', ['==', c0, 116], ['==', c0, 84]],
@@ -1545,14 +1487,14 @@ xa_air_rt_core_str_part_8() ->
                         ]
                     ],
                     [
-                        'let',
-                        [[h, i64, -3750763034362895579], [i, i64, 0]],
+                        '$x9',
+                        [h, -3750763034362895579, i, 0],
                         [
                             while,
                             ['<', i, slen],
                             [
-                                'let',
-                                [[c, i64, [zext, i64, [load, i8, ['i64->ptr', ['+', os, 16]], i]]]],
+                                '$x9',
+                                [c, ['$x5', ['i64->ptr', ['+', os, 16]], i]],
                                 ['if', ['and', ['>=', c, 65], ['<=', c, 90]], ['set!', c, ['+', c, 32]]],
                                 ['set!', h, ['*', ['xor', h, c], 1099511628211]],
                                 ['set!', i, ['+', i, 1]]
@@ -1571,25 +1513,21 @@ xa_air_rt_core_str_part_8() ->
                                         'let*',
                                         [
                                             [nv, val, [load, val, ['i64->ptr', cur], 8]],
-                                            [no, i64, ['-', ['val->i64', nv], 2]],
-                                            [nl, i64, [load, i64, ['i64->ptr', no], 8]]
+                                            ['$x2', no, ['-', ['val->i64', nv], 2], nl, [load, i64, ['i64->ptr', no], 8]]
                                         ],
                                         [
                                             'if',
                                             ['==', nl, slen],
                                             [
-                                                'let',
-                                                [[eq_p, i64, 1], [k, i64, 0]],
+                                                '$x9',
+                                                [eq_p, 1, k, 0],
                                                 [
                                                     while,
                                                     ['<', k, slen],
                                                     [
-                                                        'let',
-                                                        [
-                                                            [c1, i64, [zext, i64, [load, i8, ['i64->ptr', ['+', os, 16]], k]]],
-                                                            [c2, i64, [zext, i64, [load, i8, ['i64->ptr', ['+', no, 16]], k]]]
-                                                        ],
-                                                        ['if', ['and', ['>=', c1, 65], ['<=', c1, 90]], ['set!', c1, ['+', c1, 32]]],
+                                                        '$x9',
+                                                        [c1, ['$x5', ['i64->ptr', ['+', os, 16]], k], c2, ['$x5', ['i64->ptr', ['+', no, 16]], k]],
+                                                        ['$x15', ['and', ['>=', c1, 65], ['<=', c1, 90]], c1, ['+', c1, 32]],
                                                         ['if', ['!=', c1, c2], [progn, ['set!', eq_p, 0], [break]]],
                                                         ['set!', k, ['+', k, 1]]
                                                     ]
@@ -1612,8 +1550,7 @@ xa_air_rt_core_str_part_8() ->
                             ],
                             [store, i64, pp, 0, 8216],
                             [store, val, pp, 8, nm],
-                            [store, i64, pp, 16, h],
-                            [store, i64, pp, 24, head],
+                            ['$x3', pp, 16, h, 24, head],
                             ['tc-store', 'weak-sym-head', p],
                             [ret, ['i64->val', ['or', p, 3]]]
                         ]
@@ -1624,7 +1561,7 @@ xa_air_rt_core_str_part_8() ->
         [
             routine,
             "rt_intern_buf",
-            [[buf, i64], [n, i64]],
+            [['$x7', buf, n]],
             '->',
             [val],
             [
@@ -1664,8 +1601,8 @@ xa_air_rt_core_str_part_8() ->
             '->',
             [val],
             [
-                'let*',
-                [[w, i64, ['val->i64', x]], [tg, i64, ['and', w, 7]]],
+                '$x8',
+                [w, ['val->i64', x], tg, ['and', w, 7]],
                 ['if', ['==', tg, 2], [ret, x]],
                 ['if', ['==', tg, 0], [tailcall, "rt_b_number_to_string", x]],
                 ['if', ['or', ['==', tg, 3], ['==', w, 7]], [tailcall, "rt_b_symbol_to_string", x]],
@@ -1689,13 +1626,18 @@ xa_air_rt_core_str_part_9() ->
                 [[w, i64, ['val->i64', n]]],
                 ['if', ['!=', ['and', w, 7], 0], [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]],
                 [
-                    'let*',
+                    '$x8',
                     [
-                        [x, i64, [sar, w, 3]],
-                        [neg, i64, ['if', ['<', x, 0], 1, 0]],
-                        [u, i64, ['if', ['<', x, 0], ['-', 0, x], x]],
-                        [tmp, i64, u],
-                        [nd, i64, 1]
+                        x,
+                        [sar, w, 3],
+                        neg,
+                        ['if', ['<', x, 0], 1, 0],
+                        u,
+                        ['if', ['<', x, 0], ['-', 0, x], x],
+                        tmp,
+                        u,
+                        nd,
+                        1
                     ],
                     [while, ['u>=', tmp, 10], ['set!', nd, ['+', nd, 1]], ['set!', tmp, [udiv, tmp, 10]]],
                     [
@@ -1703,21 +1645,20 @@ xa_air_rt_core_str_part_9() ->
                         [
                             [tot, i64, ['+', nd, neg]],
                             [out, val, [call, "rt_str_alloc", tot]],
-                            [oo, i64, ['-', ['val->i64', out], 2]],
-                            [idx, i64, ['-', tot, 1]]
+                            ['$x2', oo, ['-', ['val->i64', out], 2], idx, ['-', tot, 1]]
                         ],
                         [
                             while,
                             ['u>=', u, 10],
                             [
-                                'let',
-                                [[d, i64, ['+', [urem, u, 10], 48]]],
-                                [store, i8, ['i64->ptr', ['+', oo, 16]], idx, [trunc, i8, d]],
+                                '$x9',
+                                [d, ['+', [urem, u, 10], 48]],
+                                ['$x4', ['i64->ptr', ['+', oo, 16]], idx, d],
                                 ['set!', u, [udiv, u, 10]],
                                 ['set!', idx, ['-', idx, 1]]
                             ]
                         ],
-                        [store, i8, ['i64->ptr', ['+', oo, 16]], idx, [trunc, i8, ['+', u, 48]]],
+                        ['$x4', ['i64->ptr', ['+', oo, 16]], idx, ['+', u, 48]],
                         ['if', ['!=', neg, 0], [store, i8, ['i64->ptr', ['+', oo, 16]], 0, [trunc, i8, 45]]],
                         [ret, out]
                     ]
@@ -1728,27 +1669,20 @@ xa_air_rt_core_str_part_9() ->
             routine,
             "rt_b_string_to_number",
             [[s, val]],
-            '->',
-            [val],
-            [attrs, noguard],
+            val,
             [
                 'let',
                 [[ws, i64, ['val->i64', s]]],
                 ['if', ['!=', ['and', ws, 7], 2], [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]],
                 [
-                    'let*',
-                    [
-                        [os, i64, ['-', ws, 2]],
-                        [slen, i64, [load, i64, ['i64->ptr', os], 8]],
-                        [i, i64, 0],
-                        [sign, i64, 1]
-                    ],
+                    '$x8',
+                    [os, ['-', ws, 2], slen, [load, i64, ['i64->ptr', os], 8], i, 0, sign, 1],
                     [
                         while,
                         ['<', i, slen],
                         [
-                            'let',
-                            [[c, i64, [zext, i64, [load, i8, ['i64->ptr', ['+', os, 16]], i]]]],
+                            '$x9',
+                            [c, ['$x5', ['i64->ptr', ['+', os, 16]], i]],
                             [
                                 'if',
                                 ['or', ['==', c, 32], ['==', c, 10], ['==', c, 9], ['==', c, 13]],
@@ -1761,8 +1695,8 @@ xa_air_rt_core_str_part_9() ->
                         'if',
                         ['<', i, slen],
                         [
-                            'let',
-                            [[c, i64, [zext, i64, [load, i8, ['i64->ptr', ['+', os, 16]], i]]]],
+                            '$x9',
+                            [c, ['$x5', ['i64->ptr', ['+', os, 16]], i]],
                             [
                                 'if',
                                 ['==', c, 45],
@@ -1778,8 +1712,8 @@ xa_air_rt_core_str_part_9() ->
                             while,
                             ['<', i, slen],
                             [
-                                'let',
-                                [[d, i64, ['-', [zext, i64, [load, i8, ['i64->ptr', ['+', os, 16]], i]], 48]]],
+                                '$x9',
+                                [d, ['-', ['$x5', ['i64->ptr', ['+', os, 16]], i], 48]],
                                 ['if', ['or', ['<', d, 0], ['>', d, 9]], [break]],
                                 ['set!', acc, ['+', ['*', acc, 10], d]],
                                 ['set!', i, ['+', i, 1]]
@@ -1794,9 +1728,7 @@ xa_air_rt_core_str_part_9() ->
             routine,
             "rt_b_int",
             [[x, val]],
-            '->',
-            [val],
-            [attrs, noguard],
+            val,
             [
                 'let',
                 [[tg, i64, ['and', ['val->i64', x], 7]]],
@@ -1809,7 +1741,9 @@ xa_air_rt_core_str_part_9() ->
     ].
 
 %% Returns M4a core string allocation, indexing, concatenation, downcasing, symbol interning, and number/string conversions.
-xa_air_rt_core_str_routines() ->
+%% Raw compacted core string/symbol routines.
+% local
+xa_air_rt_core_str_raw() ->
     _Th1 = xa_air_rt_core_str_part_9(),
     _Th2 = xa_append_fast(xa_air_rt_core_str_part_8(), _Th1),
     _Th3 = xa_append_fast(xa_air_rt_core_str_part_7(), _Th2),
@@ -1820,6 +1754,14 @@ xa_air_rt_core_str_routines() ->
     _Th8 = xa_append_fast(xa_air_rt_core_str_part_2(), _Th7),
     xa_append_fast(xa_air_rt_core_str_part_1(), _Th8).
 
+%% Public export assembling core string/symbol routines (eagerly expanded).
+xa_air_rt_core_str_routines() ->
+    xa_air_rt_w1n_expand_list(xa_air_rt_core_str_raw(), nil, xa_air_rt_w1n_stmpl(), nil).
+
+%% Lazy core string/symbol routines keeping compacted bodies unexpanded until reachable.
+xa_air_rt_core_str_routines_lazy() ->
+    xa_air_rt_w1n_lazy_list(xa_air_rt_core_str_raw(), w2p, nil, nil).
+
 %% Core vector, formatting and printing routines rt_vec_slow through rt_vec_ref_raw (part 1 of 5 of xa-air-rt-core-vec-io-routines).
 % local
 xa_air_rt_core_vec_io_part_1() ->
@@ -1828,20 +1770,15 @@ xa_air_rt_core_vec_io_part_1() ->
             routine,
             "rt_vec_slow",
             [[argc, i64], [argv, ptr]],
-            '->',
-            [val],
-            [attrs, noguard],
+            val,
             ['if', ['u>', argc, 33554432], [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]],
             [
                 'let*',
                 [
-                    [av, i64, ['ptr->i64', argv]],
-                    [totb, i64, ['+', 16, [shl, argc, 3]]],
-                    [p, i64, [call, "rt_alloc", totb]],
+                    ['$x2', av, ['ptr->i64', argv], totb, ['+', 16, [shl, argc, 3]], p, [call, "rt_alloc", totb]],
                     [pp, ptr, ['i64->ptr', p]]
                 ],
-                [store, i64, pp, 0, ['or', [shl, totb, 8], 104]],
-                [store, i64, pp, 8, argc],
+                ['$x3', pp, 0, ['or', [shl, totb, 8], 104], 8, argc],
                 ['if', ['>', argc, 0], [memcpy, ['i64->ptr', ['+', p, 16]], ['i64->ptr', av], [shl, argc, 3]]],
                 [ret, ['i64->val', ['or', p, 5]]]
             ]
@@ -1850,25 +1787,17 @@ xa_air_rt_core_vec_io_part_1() ->
             routine,
             "rt_b_vec",
             [[argc, i64], [argv, ptr]],
-            '->',
-            [val],
-            [attrs, noguard],
-            ['if', ['u>', argc, 33554432], [tailcall, "rt_vec_slow", argc, argv]],
+            val,
+            ['$x16', ['u>', argc, 33554432], "rt_vec_slow", argc, argv],
             [
-                'let*',
-                [
-                    [bytes, i64, [shl, argc, 3]],
-                    [totb, i64, ['+', 16, bytes]],
-                    [cur, i64, ['hp-get']],
-                    [nxt, i64, ['+', cur, totb]]
-                ],
-                ['if', ['u>', nxt, ['hl-get']], [tailcall, "rt_vec_slow", argc, argv]],
+                '$x8',
+                [bytes, [shl, argc, 3], totb, ['+', 16, bytes], cur, ['hp-get'], nxt, ['+', cur, totb]],
+                ['$x16', ['u>', nxt, ['hl-get']], "rt_vec_slow", argc, argv],
                 ['hp-set', nxt],
                 [
                     'let',
                     [[pp, ptr, ['i64->ptr', cur]]],
-                    [store, i64, pp, 0, ['or', [shl, totb, 8], 104]],
-                    [store, i64, pp, 8, argc],
+                    ['$x3', pp, 0, ['or', [shl, totb, 8], 104], 8, argc],
                     [
                         'if',
                         ['u>=', bytes, 32],
@@ -1882,8 +1811,7 @@ xa_air_rt_core_vec_io_part_1() ->
                                 [store, val, dp, 8, [load, val, sp, 8]],
                                 [store, val, dp, 16, [load, val, sp, 16]],
                                 [store, val, dp, 24, [load, val, sp, 24]],
-                                ['set!', dp, ['ptr+', dp, 32]],
-                                ['set!', sp, ['ptr+', sp, 32]]
+                                ['$x10', dp, ['ptr+', dp, 32], sp, ['ptr+', sp, 32]]
                             ],
                             [
                                 'let',
@@ -1895,20 +1823,14 @@ xa_air_rt_core_vec_io_part_1() ->
                             ]
                         ],
                         [
-                            'if',
+                            '$x11',
                             ['>', bytes, 0],
+                            [store, val, pp, 16, [load, val, argv, 0]],
                             [
-                                progn,
-                                [store, val, pp, 16, [load, val, argv, 0]],
-                                [
-                                    'if',
-                                    ['u>=', bytes, 16],
-                                    [
-                                        progn,
-                                        [store, val, pp, 24, [load, val, argv, 8]],
-                                        ['if', ['==', bytes, 24], [store, val, pp, 32, [load, val, argv, 16]]]
-                                    ]
-                                ]
+                                '$x11',
+                                ['u>=', bytes, 16],
+                                [store, val, pp, 24, [load, val, argv, 8]],
+                                ['if', ['==', bytes, 24], [store, val, pp, 32, [load, val, argv, 16]]]
                             ]
                         ]
                     ],
@@ -1920,14 +1842,11 @@ xa_air_rt_core_vec_io_part_1() ->
             routine,
             "rt_vec2_slow",
             [[a, val], [b, val]],
-            '->',
-            [val],
-            [attrs, noguard],
+            val,
             [
                 'let*',
                 [[p, i64, [call, "rt_alloc", 32]], [pp, ptr, ['i64->ptr', p]]],
-                [store, i64, pp, 0, 8296],
-                [store, i64, pp, 8, 2],
+                ['$x3', pp, 0, 8296, 8, 2],
                 [store, val, pp, 16, a],
                 [store, val, pp, 24, b],
                 [ret, ['i64->val', ['or', p, 5]]]
@@ -1937,12 +1856,10 @@ xa_air_rt_core_vec_io_part_1() ->
             routine,
             "rt_b_vec2",
             [[a, val], [b, val]],
-            '->',
-            [val],
-            [attrs, noguard],
+            val,
             [
-                'let*',
-                [[cur, i64, ['hp-get']], [nxt, i64, ['+', cur, 32]]],
+                '$x8',
+                [cur, ['hp-get'], nxt, ['+', cur, 32]],
                 [
                     'if',
                     ['u<=', nxt, ['hl-get']],
@@ -1952,8 +1869,7 @@ xa_air_rt_core_vec_io_part_1() ->
                         [
                             'let',
                             [[pp, ptr, ['i64->ptr', cur]]],
-                            [store, i64, pp, 0, 8296],
-                            [store, i64, pp, 8, 2],
+                            ['$x3', pp, 0, 8296, 8, 2],
                             [store, val, pp, 16, a],
                             [store, val, pp, 24, b],
                             [ret, ['i64->val', ['or', cur, 5]]]
@@ -1967,16 +1883,14 @@ xa_air_rt_core_vec_io_part_1() ->
             routine,
             "rt_b_vec_len",
             [[v, val]],
-            '->',
-            [val],
-            [attrs, noguard],
+            val,
             [
                 'let',
                 [[w, i64, ['val->i64', v]]],
                 ['if', ['!=', ['and', w, 7], 5], [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]],
                 [
-                    'let*',
-                    [[hdr, i64, [load, i64, ['i64->ptr', ['-', w, 5]], 0]], [sub, i64, ['and', hdr, 248]]],
+                    '$x8',
+                    [hdr, [load, i64, ['i64->ptr', ['-', w, 5]], 0], sub, ['and', hdr, 248]],
                     ['if', ['or', ['==', sub, 120], ['==', sub, 152]], [ret, ['fix-word', ['-', [shr, hdr, 8], 8]]]],
                     ['if', ['!=', sub, 104], [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]],
                     [ret, ['fix-word', [shl, [load, i64, ['i64->ptr', ['-', w, 5]], 8], 3]]]
@@ -1987,12 +1901,10 @@ xa_air_rt_core_vec_io_part_1() ->
             routine,
             "rt_f64_box",
             [[x, f64]],
-            '->',
-            [val],
-            [attrs, noguard],
+            val,
             [
-                'let*',
-                [[cur, i64, ['hp-get']], [nxt, i64, ['+', cur, 16]]],
+                '$x8',
+                [cur, ['hp-get'], nxt, ['+', cur, 16]],
                 [
                     'if',
                     ['u<=', nxt, ['hl-get']],
@@ -2015,14 +1927,11 @@ xa_air_rt_core_vec_io_part_1() ->
             routine,
             "rt_f64_box_slow",
             [[x, f64]],
-            '->',
-            [val],
-            [attrs, noguard],
+            val,
             [
                 'let*',
-                [[bits, i64, ['f64->bits', x]], [p, i64, [call, "rt_alloc", 16]], [pp, ptr, ['i64->ptr', p]]],
-                [store, i64, pp, 0, 4312],
-                [store, i64, pp, 8, bits],
+                [['$x2', bits, ['f64->bits', x], p, [call, "rt_alloc", 16]], [pp, ptr, ['i64->ptr', p]]],
+                ['$x3', pp, 0, 4312, 8, bits],
                 [ret, ['i64->val', ['or', p, 5]]]
             ]
         ],
@@ -2030,16 +1939,15 @@ xa_air_rt_core_vec_io_part_1() ->
             routine,
             "rt_b_vec_ref",
             [[v, val], [idx, val]],
-            '->',
-            [val],
-            [attrs, noguard],
+            val,
             [
-                'let',
-                [[wv, i64, ['val->i64', v]], [wi, i64, ['val->i64', idx]]],
+                '$x9',
+                [wv, ['val->i64', v], wi, ['val->i64', idx]],
                 [
-                    'if',
+                    '$x11',
                     ['!=', ['and', wv, 7], 5],
-                    [progn, ['call-void', "rt_err_expects", [data, "rt_d_ef_vref"], wv], [ret, [nil]]]
+                    ['call-void', "rt_err_expects", [data, "rt_d_ef_vref"], wv],
+                    [ret, [nil]]
                 ],
                 [
                     'let',
@@ -2047,16 +1955,17 @@ xa_air_rt_core_vec_io_part_1() ->
                     ['if', ['==', sub, 120], [tailcall, "rt_vec_ref_raw", v, idx, 0]],
                     ['if', ['==', sub, 152], [tailcall, "rt_vec_ref_raw", v, idx, 1]],
                     [
-                        'if',
+                        '$x11',
                         ['!=', sub, 104],
-                        [progn, ['call-void', "rt_err_expects", [data, "rt_d_ef_vref"], wv], [ret, [nil]]]
+                        ['call-void', "rt_err_expects", [data, "rt_d_ef_vref"], wv],
+                        [ret, [nil]]
                     ],
                     ['if', ['!=', ['and', wi, 7], 0], [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]],
                     [
-                        'let*',
-                        [[n, i64, [load, i64, ['i64->ptr', ['-', wv, 5]], 8]], [i, i64, [sar, wi, 3]]],
+                        '$x8',
+                        [n, [load, i64, ['i64->ptr', ['-', wv, 5]], 8], i, [sar, wi, 3]],
                         ['if', ['<', i, 0], ['set!', i, ['+', i, n]]],
-                        ['if', ['or', ['<', i, 0], ['>=', i, n]], [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]],
+                        ['$x11', ['or', ['<', i, 0], ['>=', i, n]], ['call-void', "rt_prim_oob"], [ret, [nil]]],
                         [ret, [loadx, val, ['i64->ptr', ['-', wv, 5]], i, 8, 16]]
                     ]
                 ]
@@ -2069,17 +1978,22 @@ xa_air_rt_core_vec_io_part_1() ->
             '->',
             [val],
             [
-                'let*',
+                '$x8',
                 [
-                    [oc, i64, ['-', ['val->i64', col], 5]],
-                    [hdr, i64, [load, i64, ['i64->ptr', oc], 0]],
-                    [n, i64, [shr, ['-', [shr, hdr, 8], 8], 3]],
-                    [wi, i64, ['val->i64', idx]],
-                    [i, i64, [sar, wi, 3]]
+                    oc,
+                    ['-', ['val->i64', col], 5],
+                    hdr,
+                    ['$x6', oc, 0],
+                    n,
+                    [shr, ['-', [shr, hdr, 8], 8], 3],
+                    wi,
+                    ['val->i64', idx],
+                    i,
+                    [sar, wi, 3]
                 ],
                 ['if', ['!=', ['and', wi, 7], 0], [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]],
                 ['if', ['<', i, 0], ['set!', i, ['+', i, n]]],
-                ['if', ['or', ['<', i, 0], ['>=', i, n]], [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]],
+                ['$x11', ['or', ['<', i, 0], ['>=', i, n]], ['call-void', "rt_prim_oob"], [ret, [nil]]],
                 ['if', ['==', i, 0], [ret, [load, val, ['i64->ptr', oc], 8]]],
                 [
                     'if',
@@ -2103,8 +2017,8 @@ xa_air_rt_core_vec_io_part_2() ->
             [i64, i64],
             [attrs, noguard],
             [
-                'let*',
-                [[w, i64, ['val->i64', x]], [tag, i64, ['and', w, 7]]],
+                '$x8',
+                [w, ['val->i64', x], tag, ['and', w, 7]],
                 ['if', ['==', tag, 0], [ret, [sar, w, 3], 1]],
                 ['if', ['!=', tag, 6], [ret, 0, 0]],
                 [
@@ -2112,13 +2026,14 @@ xa_air_rt_core_vec_io_part_2() ->
                     [[p, ptr, ['i64->ptr', ['-', w, 6]]], [n, i64, [load, i64, p, 16]]],
                     ['if', ['u>', n, 2], [ret, 0, 0]],
                     [
-                        'let',
-                        [[mag, i64, ['if', ['>', n, 0], [zext, i64, [load, i32, p, 24]], 0]]],
-                        ['if', ['==', n, 2], ['set!', mag, ['or', mag, [shl, [zext, i64, [load, i32, p, 28]], 32]]]],
+                        '$x9',
+                        [mag, ['if', ['>', n, 0], [zext, i64, [load, i32, p, 24]], 0]],
+                        ['$x15', ['==', n, 2], mag, ['$x20', mag, [zext, i64, [load, i32, p, 28]], 32]],
                         [
-                            'if',
+                            '$x11',
                             ['<', [load, i64, p, 8], 0],
-                            [progn, ['if', ['u>', mag, -9223372036854775808], [ret, 0, 0]], [ret, ['-', 0, mag], 1]]
+                            ['if', ['u>', mag, -9223372036854775808], [ret, 0, 0]],
+                            [ret, ['-', 0, mag], 1]
                         ],
                         ['if', ['<', mag, 0], [ret, 0, 0]],
                         [ret, mag, 1]
@@ -2133,18 +2048,24 @@ xa_air_rt_core_vec_io_part_2() ->
             '->',
             [val],
             [
-                'let*',
+                '$x8',
                 [
-                    [totb, i64, [shr, [load, i64, ['i64->ptr', ['-', ['val->i64', v], 5]], 0], 8]],
-                    [n, i64, [shr, ['-', totb, 8], 3]],
-                    [wi, i64, ['val->i64', idx]],
-                    [i, i64, [sar, wi, 3]],
-                    [raw_bits, i64, 0],
-                    [raw_ok, i64, 0]
+                    totb,
+                    [shr, [load, i64, ['i64->ptr', ['-', ['val->i64', v], 5]], 0], 8],
+                    n,
+                    [shr, ['-', totb, 8], 3],
+                    wi,
+                    ['val->i64', idx],
+                    i,
+                    [sar, wi, 3],
+                    raw_bits,
+                    0,
+                    raw_ok,
+                    0
                 ],
                 ['if', ['!=', ['and', wi, 7], 0], [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]],
                 ['if', ['<', i, 0], ['set!', i, ['+', i, n]]],
-                ['if', ['or', ['<', i, 0], ['>=', i, n]], [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]],
+                ['$x11', ['or', ['<', i, 0], ['>=', i, n]], ['call-void', "rt_prim_oob"], [ret, [nil]]],
                 [
                     'if',
                     ['>', i, 0],
@@ -2155,12 +2076,11 @@ xa_air_rt_core_vec_io_part_2() ->
                             'let-mv',
                             [[bits, i64], [ok, i64]],
                             [call, "rt_try_unbox_i64", replacement],
-                            ['set!', raw_bits, bits],
-                            ['set!', raw_ok, ok]
+                            ['$x10', raw_bits, bits, raw_ok, ok]
                         ],
                         [
-                            'let',
-                            [[w, i64, ['val->i64', replacement]]],
+                            '$x9',
+                            [w, ['val->i64', replacement]],
                             [
                                 'if',
                                 ['==', ['and', w, 7], 5],
@@ -2168,9 +2088,9 @@ xa_air_rt_core_vec_io_part_2() ->
                                     'let',
                                     [[p, ptr, ['i64->ptr', ['-', w, 5]]]],
                                     [
-                                        'if',
+                                        '$x11',
                                         ['==', ['and', [load, i64, p, 0], 248], 216],
-                                        [progn, ['set!', raw_bits, [load, i64, p, 8]], ['set!', raw_ok, 1]]
+                                        ['$x10', raw_bits, [load, i64, p, 8], raw_ok, 1]
                                     ]
                                 ]
                             ]
@@ -2178,8 +2098,8 @@ xa_air_rt_core_vec_io_part_2() ->
                     ]
                 ],
                 [
-                    'if',
-                    ['!=', raw_ok, 0],
+                    '$x12',
+                    raw_ok,
                     [
                         'let*',
                         [[p, i64, [call, "rt_alloc", totb]], [src, ptr, ['i64->ptr', ['-', ['val->i64', v], 5]]]],
@@ -2216,13 +2136,11 @@ xa_air_rt_core_vec_io_part_2() ->
                     [
                         'let*',
                         [
-                            [size, i64, ['+', 16, ['*', n, 8]]],
-                            [p, i64, [call, "rt_alloc", size]],
+                            ['$x2', size, ['+', 16, ['*', n, 8]], p, [call, "rt_alloc", size]],
                             [cur, val, rev],
                             [j2, i64, ['-', n, 1]]
                         ],
-                        [store, i64, ['i64->ptr', p], 0, ['or', [shl, size, 8], 104]],
-                        [store, i64, ['i64->ptr', p], 8, n],
+                        ['$x3', ['i64->ptr', p], 0, ['or', [shl, size, 8], 104], 8, n],
                         [
                             while,
                             ['>=', j2, 0],
@@ -2232,7 +2150,7 @@ xa_air_rt_core_vec_io_part_2() ->
                                 [storex, val, ['i64->ptr', p], j2, 8, 16, [load, val, cp, 8]],
                                 ['set!', cur, [load, val, cp, 16]]
                             ],
-                            ['set!', j2, ['-', j2, 1]]
+                            ['$x24', j2, 1]
                         ],
                         [ret, ['i64->val', ['or', p, 5]]]
                     ]
@@ -2246,36 +2164,34 @@ xa_air_rt_core_vec_io_part_2() ->
             '->',
             [val],
             [
-                'let',
-                [[wv, i64, ['val->i64', v]], [wi, i64, ['val->i64', idx]]],
+                '$x9',
+                [wv, ['val->i64', v], wi, ['val->i64', idx]],
                 [
-                    'if',
+                    '$x11',
                     ['!=', ['and', wv, 7], 5],
-                    [progn, ['call-void', "rt_err_expects", [data, "rt_d_ef_vset"], wv], [ret, [nil]]]
+                    ['call-void', "rt_err_expects", [data, "rt_d_ef_vset"], wv],
+                    [ret, [nil]]
                 ],
                 [
                     'let',
                     [[sub, i64, ['and', [load, i64, ['i64->ptr', ['-', wv, 5]], 0], 248]]],
                     ['if', ['or', ['==', sub, 120], ['==', sub, 152]], [tailcall, "rt_vec_set_raw", v, idx, val_v, sub]],
                     [
-                        'if',
+                        '$x11',
                         ['!=', sub, 104],
-                        [progn, ['call-void', "rt_err_expects", [data, "rt_d_ef_vset"], wv], [ret, [nil]]]
+                        ['call-void', "rt_err_expects", [data, "rt_d_ef_vset"], wv],
+                        [ret, [nil]]
                     ]
                 ],
                 ['if', ['!=', ['and', wi, 7], 0], [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]],
                 [
-                    'let*',
-                    [[n, i64, [load, i64, ['i64->ptr', ['-', wv, 5]], 8]], [i, i64, [sar, wi, 3]]],
+                    '$x8',
+                    [n, [load, i64, ['i64->ptr', ['-', wv, 5]], 8], i, [sar, wi, 3]],
                     ['if', ['<', i, 0], ['set!', i, ['+', i, n]]],
-                    ['if', ['or', ['<', i, 0], ['>=', i, n]], [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]],
+                    ['$x11', ['or', ['<', i, 0], ['>=', i, n]], ['call-void', "rt_prim_oob"], [ret, [nil]]],
                     [
-                        'let*',
-                        [
-                            [totb, i64, ['+', 16, ['*', n, 8]]],
-                            [p, i64, [call, "rt_alloc", totb]],
-                            [ov, i64, ['-', ['val->i64', v], 5]]
-                        ],
+                        '$x8',
+                        [totb, ['+', 16, ['*', n, 8]], p, [call, "rt_alloc", totb], ov, ['-', ['val->i64', v], 5]],
                         [memcpy, ['i64->ptr', p], ['i64->ptr', ov], totb],
                         [storex, val, ['i64->ptr', p], i, 8, 16, val_v],
                         [ret, ['i64->val', ['or', p, 5]]]
@@ -2290,8 +2206,8 @@ xa_air_rt_core_vec_io_part_2() ->
             '->',
             [val],
             [
-                'let*',
-                [[w, i64, ['val->i64', v]], [tg, i64, ['and', w, 7]]],
+                '$x8',
+                [w, ['val->i64', v], tg, ['and', w, 7]],
                 ['if', ['==', w, 7], [ret, ['i64->val', 0]]],
                 ['if', ['==', tg, 2], [tailcall, "rt_b_string_length", v]],
                 ['if', ['==', tg, 1], [tailcall, "rt_b_length", v]],
@@ -2301,7 +2217,7 @@ xa_air_rt_core_vec_io_part_2() ->
                     [
                         'let',
                         [[sub, i64, ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248]]],
-                        ['if', ['or', ['==', sub, 104], ['==', sub, 120], ['==', sub, 152]], [tailcall, "rt_b_vec_len", v]]
+                        ['$x16', ['or', ['==', sub, 104], ['==', sub, 120], ['==', sub, 152]], "rt_b_vec_len", v]
                     ]
                 ],
                 ['call-void', "rt_err_len_type", v],
@@ -2315,8 +2231,8 @@ xa_air_rt_core_vec_io_part_2() ->
             '->',
             [val],
             [
-                'let*',
-                [[w, i64, ['val->i64', col]], [tg, i64, ['and', w, 7]]],
+                '$x8',
+                [w, ['val->i64', col], tg, ['and', w, 7]],
                 ['if', ['==', tg, 2], [tailcall, "rt_b_char_code_at", col, idx]],
                 ['if', ['or', ['==', tg, 1], ['==', w, 7]], [tailcall, "rt_b_nth", idx, col]],
                 [
@@ -2349,8 +2265,8 @@ xa_air_rt_core_vec_io_part_3() ->
             '->',
             [val],
             [
-                'let*',
-                [[w, i64, ['val->i64', col]], [tg, i64, ['and', w, 7]]],
+                '$x8',
+                [w, ['val->i64', col], tg, ['and', w, 7]],
                 [
                     'if',
                     ['==', tg, 5],
@@ -2375,19 +2291,14 @@ xa_air_rt_core_vec_io_part_3() ->
             '->',
             [val],
             [
-                'let*',
-                [
-                    [os0, i64, ['-', ['val->i64', s], 2]],
-                    [slen, i64, [load, i64, ['i64->ptr', os0], 8]],
-                    [extra, i64, 2],
-                    [i, i64, 0]
-                ],
+                '$x8',
+                [os0, ['-', ['val->i64', s], 2], slen, [load, i64, ['i64->ptr', os0], 8], extra, 2, i, 0],
                 [
                     while,
                     ['<', i, slen],
                     [
-                        'let',
-                        [[c, i64, [zext, i64, [load, i8, ['i64->ptr', ['+', os0, 16]], i]]]],
+                        '$x9',
+                        [c, ['$x5', ['i64->ptr', ['+', os0, 16]], i]],
                         ['if', ['or', ['==', c, 34], ['==', c, 92]], ['set!', extra, ['+', extra, 1]]],
                         ['set!', i, ['+', i, 1]]
                     ]
@@ -2396,22 +2307,20 @@ xa_air_rt_core_vec_io_part_3() ->
                     'let*',
                     [
                         [out, val, [call, "rt_str_alloc", ['+', slen, extra]]],
-                        [oo, i64, ['-', ['val->i64', out], 2]],
-                        [os, i64, ['-', ['val->i64', s], 2]],
-                        [wp, i64, 1],
-                        [j, i64, 0]
+                        ['$x2', oo, ['-', ['val->i64', out], 2], os, ['-', ['val->i64', s], 2], wp, 1, j, 0]
                     ],
                     [store, i8, ['i64->ptr', ['+', oo, 16]], 0, [trunc, i8, 34]],
                     [
                         while,
                         ['<', j, slen],
                         [
-                            'let',
-                            [[c, i64, [zext, i64, [load, i8, ['i64->ptr', ['+', os, 16]], j]]]],
+                            '$x9',
+                            [c, ['$x5', ['i64->ptr', ['+', os, 16]], j]],
                             [
-                                'if',
+                                '$x11',
                                 ['or', ['==', c, 34], ['==', c, 92]],
-                                [progn, [store, i8, ['i64->ptr', ['+', oo, 16]], wp, [trunc, i8, 92]], ['set!', wp, ['+', wp, 1]]]
+                                [store, i8, ['i64->ptr', ['+', oo, 16]], wp, [trunc, i8, 92]],
+                                ['set!', wp, ['+', wp, 1]]
                             ],
                             [store, i8, ['i64->ptr', ['+', oo, 16]], wp, [trunc, i8, c]],
                             ['set!', wp, ['+', wp, 1]],
@@ -2430,15 +2339,15 @@ xa_air_rt_core_vec_io_part_3() ->
             '->',
             [val],
             [
-                'let*',
-                [[w, i64, ['val->i64', x]], [tg, i64, ['and', w, 7]]],
+                '$x8',
+                [w, ['val->i64', x], tg, ['and', w, 7]],
                 ['if', ['==', w, 7], [ret, [data, "rt_d_nil"]]],
                 ['if', ['==', w, ['val->i64', ['$alien:sym:true']]], [ret, [data, "rt_d_t"]]],
                 ['if', ['==', tg, 0], [tailcall, "rt_b_number_to_string", x]],
-                ['if', ['==', tg, 2], [tailcall, "rt_quote_str", x]],
+                ['$x16', ['==', tg, 2], "rt_quote_str", x],
                 ['if', ['==', tg, 3], [tailcall, "rt_b_symbol_to_string", x]],
                 ['if', ['==', tg, 4], [ret, [data, "rt_d_clo_str"]]],
-                ['if', ['==', tg, 6], [ret, [data, "rt_d_big_str"]]],
+                ['$x14', ['==', tg, 6], [data, "rt_d_big_str"]],
                 [
                     'if',
                     ['==', tg, 1],
@@ -2460,8 +2369,7 @@ xa_air_rt_core_vec_io_part_3() ->
                                     [es, val, [call, "rt_b_format_sexp", eh]],
                                     [sp, val, [call, "rt_str_append2", acc, [data, "rt_d_sp"]]]
                                 ],
-                                ['set!', acc, [call, "rt_str_append2", sp, es]],
-                                ['set!', cur, [call, "rt_b_cdr", cur]]
+                                ['$x10', acc, [call, "rt_str_append2", sp, es], cur, [call, "rt_b_cdr", cur]]
                             ]
                         ],
                         [
@@ -2485,7 +2393,7 @@ xa_air_rt_core_vec_io_part_3() ->
                     [
                         'let',
                         [[sub, i64, ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248]]],
-                        ['if', ['==', sub, 216], [ret, [data, "rt_d_f64_str"]]],
+                        ['$x14', ['==', sub, 216], [data, "rt_d_f64_str"]],
                         [
                             'if',
                             ['==', sub, 104],
@@ -2499,7 +2407,7 @@ xa_air_rt_core_vec_io_part_3() ->
                                 [
                                     while,
                                     ['<', i, n],
-                                    ['if', ['>', i, 0], ['set!', acc, [call, "rt_str_append2", acc, [data, "rt_d_sp"]]]],
+                                    ['$x15', ['>', i, 0], acc, [call, "rt_str_append2", acc, [data, "rt_d_sp"]]],
                                     [
                                         'let*',
                                         [
@@ -2521,7 +2429,7 @@ xa_air_rt_core_vec_io_part_3() ->
         [
             routine,
             "rt_print_fd",
-            [[fd, i64], [argc, i64], [argv, ptr]],
+            [['$x7', fd, argc], [argv, ptr]],
             '->',
             [val],
             [
@@ -2615,8 +2523,8 @@ xa_air_rt_core_vec_io_part_4() ->
             nil,
             [attrs, noguard, noreturn],
             [
-                'let',
-                [[av, i64, ['ptr->i64', argv]], [i, i64, 0]],
+                '$x9',
+                [av, ['ptr->i64', argv], i, 0],
                 ['call-void', "rt_restore_heap_regs"],
                 ['call-void', "rt_write_cstr", 2, [data, "rt_d_err_pfx"]],
                 ['if', ['<=', argc, 0], ['call-void', "rt_write_cstr", 2, [data, "rt_d_msg_error"]]],
@@ -2651,15 +2559,18 @@ xa_air_rt_core_vec_io_part_4() ->
             [
                 'let',
                 [[ts, ptr, [alloca, 16]]],
-                [store, i64, ts, 0, 0],
-                [store, i64, ts, 8, 0],
+                ['$x3', ts, 0, 0, 8, 0],
                 [
-                    'let*',
+                    '$x8',
                     [
-                        ['_rc', i64, [sys, clock_gettime, 1, ['ptr->i64', ts]]],
-                        [sec, i64, [load, i64, ts, 0]],
-                        [nsec, i64, [load, i64, ts, 8]],
-                        [tot, i64, ['+', ['*', sec, 1000000000], nsec]]
+                        '_rc',
+                        [sys, clock_gettime, 1, ['ptr->i64', ts]],
+                        sec,
+                        [load, i64, ts, 0],
+                        nsec,
+                        [load, i64, ts, 8],
+                        tot,
+                        ['+', ['*', sec, 1000000000], nsec]
                     ],
                     [ret, ['fix-word', [shl, tot, 3]]]
                 ]
@@ -2696,22 +2607,22 @@ xa_air_rt_core_vec_io_part_4() ->
         [
             routine,
             "rt_prof_write_u64",
-            [[fd, i64], [v, i64]],
+            [['$x7', fd, v]],
             '->',
             nil,
             [attrs, noguard],
             [
                 'let',
-                [[buf, ptr, [alloca, 24]], [pos, i64, 24], [u, i64, v]],
+                [[buf, ptr, [alloca, 24]], ['$x2', pos, 24, u, v]],
                 [
-                    'if',
-                    ['==', u, 0],
+                    '$x13',
+                    u,
                     [progn, ['set!', pos, 23], [store, i8, buf, 23, [trunc, i8, 48]]],
                     [
                         while,
                         ['!=', u, 0],
                         ['set!', pos, ['-', pos, 1]],
-                        [store, i8, buf, pos, [trunc, i8, ['+', [urem, u, 10], 48]]],
+                        ['$x4', buf, pos, ['+', [urem, u, 10], 48]],
                         ['set!', u, [udiv, u, 10]]
                     ]
                 ],
@@ -2721,7 +2632,7 @@ xa_air_rt_core_vec_io_part_4() ->
         [
             routine,
             "rt_prof_write_cstr_raw",
-            [[fd, i64], [cstr, i64]],
+            [['$x7', fd, cstr]],
             '->',
             nil,
             [attrs, noguard],
@@ -2736,16 +2647,14 @@ xa_air_rt_core_vec_io_part_4() ->
         [
             routine,
             "rt_prof_utf8_len",
-            [[p, ptr], [i, i64], [b, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            [[p, ptr], ['$x7', i, b]],
+            i64,
             [
                 'if',
                 ['and', ['>=', b, 194], ['<=', b, 223]],
                 [
-                    'let',
-                    [[b1, i64, [zext, i64, [load, i8, p, ['+', i, 1]]]]],
+                    '$x9',
+                    [b1, [zext, i64, [load, i8, p, ['+', i, 1]]]],
                     ['if', ['and', ['>=', b1, 128], ['<=', b1, 191]], [ret, 2], [ret, 0]]
                 ]
             ],
@@ -2753,12 +2662,12 @@ xa_air_rt_core_vec_io_part_4() ->
                 'if',
                 ['and', ['>=', b, 224], ['<=', b, 239]],
                 [
-                    'let',
-                    [[b1, i64, [zext, i64, [load, i8, p, ['+', i, 1]]]]],
-                    ['if', ['==', b1, 0], [ret, 0]],
+                    '$x9',
+                    [b1, [zext, i64, [load, i8, p, ['+', i, 1]]]],
+                    ['$x13', b1, [ret, 0]],
                     [
-                        'let',
-                        [[b2, i64, [zext, i64, [load, i8, p, ['+', i, 2]]]]],
+                        '$x9',
+                        [b2, ['$x5', p, ['+', i, 2]]],
                         ['if', ['or', ['<', b2, 128], ['>', b2, 191]], [ret, 0]],
                         [
                             'if',
@@ -2778,16 +2687,16 @@ xa_air_rt_core_vec_io_part_4() ->
                 'if',
                 ['and', ['>=', b, 240], ['<=', b, 244]],
                 [
-                    'let',
-                    [[b1, i64, [zext, i64, [load, i8, p, ['+', i, 1]]]]],
-                    ['if', ['==', b1, 0], [ret, 0]],
+                    '$x9',
+                    [b1, [zext, i64, [load, i8, p, ['+', i, 1]]]],
+                    ['$x13', b1, [ret, 0]],
                     [
-                        'let',
-                        [[b2, i64, [zext, i64, [load, i8, p, ['+', i, 2]]]]],
+                        '$x9',
+                        [b2, ['$x5', p, ['+', i, 2]]],
                         ['if', ['or', ['<', b2, 128], ['>', b2, 191]], [ret, 0]],
                         [
-                            'let',
-                            [[b3, i64, [zext, i64, [load, i8, p, ['+', i, 3]]]]],
+                            '$x9',
+                            [b3, ['$x5', p, ['+', i, 3]]],
                             ['if', ['or', ['<', b3, 128], ['>', b3, 191]], [ret, 0]],
                             [
                                 'if',
@@ -2809,7 +2718,7 @@ xa_air_rt_core_vec_io_part_4() ->
         [
             routine,
             "rt_prof_write_u00xx",
-            [[fd, i64], [b, i64]],
+            [['$x7', fd, b]],
             '->',
             nil,
             [attrs, noguard],
@@ -2817,17 +2726,24 @@ xa_air_rt_core_vec_io_part_4() ->
                 'let*',
                 [
                     [buf, ptr, [alloca, 8]],
-                    [hi, i64, ['and', [shr, b, 4], 15]],
-                    [lo, i64, ['and', b, 15]],
-                    [hc, i64, ['if', ['<', hi, 10], ['+', hi, 48], ['+', hi, 87]]],
-                    [lc, i64, ['if', ['<', lo, 10], ['+', lo, 48], ['+', lo, 87]]]
+                    [
+                        '$x2',
+                        hi,
+                        ['and', [shr, b, 4], 15],
+                        lo,
+                        ['and', b, 15],
+                        hc,
+                        ['if', ['<', hi, 10], ['+', hi, 48], ['+', hi, 87]],
+                        lc,
+                        ['if', ['<', lo, 10], ['+', lo, 48], ['+', lo, 87]]
+                    ]
                 ],
                 [store, i8, buf, 0, [trunc, i8, 92]],
-                [store, i8, buf, 1, [trunc, i8, 117]],
-                [store, i8, buf, 2, [trunc, i8, 48]],
-                [store, i8, buf, 3, [trunc, i8, 48]],
-                [store, i8, buf, 4, [trunc, i8, hc]],
-                [store, i8, buf, 5, [trunc, i8, lc]],
+                ['$x4', buf, 1, 117],
+                ['$x4', buf, 2, 48],
+                ['$x4', buf, 3, 48],
+                ['$x4', buf, 4, hc],
+                ['$x4', buf, 5, lc],
                 ['call-void', "rt_write_all", fd, ['ptr->i64', buf], 6]
             ]
         ]
@@ -2840,27 +2756,27 @@ xa_air_rt_core_vec_io_part_5() ->
         [
             routine,
             "rt_prof_write_json_cstr",
-            [[fd, i64], [cstr, i64]],
+            [['$x7', fd, cstr]],
             '->',
             nil,
             [attrs, noguard],
             ['if', ['==', cstr, 0], [ret]],
             [
                 'let',
-                [[p, ptr, ['i64->ptr', cstr]], [start, i64, 0], [i, i64, 0]],
+                [[p, ptr, ['i64->ptr', cstr]], ['$x2', start, 0, i, 0]],
                 [
                     while,
                     ['==', 1, 1],
                     [
-                        'let',
-                        [[b, i64, [zext, i64, [load, i8, p, i]]]],
+                        '$x9',
+                        [b, [zext, i64, [load, i8, p, i]]],
                         ['if', ['==', b, 0], [break]],
                         [
                             'if',
                             ['>=', b, 128],
                             [
-                                'let',
-                                [[k, i64, [call, "rt_prof_utf8_len", p, i, b]]],
+                                '$x9',
+                                [k, [call, "rt_prof_utf8_len", p, i, b]],
                                 [
                                     'if',
                                     ['>', k, 0],
@@ -2910,22 +2826,22 @@ xa_air_rt_core_vec_io_part_5() ->
             nil,
             [attrs, noguard],
             [
-                'let',
-                [[tab, i64, ['sym-addr', "xa_prof_table"]], [emitted, i64, 0], [top, i64, 0]],
+                '$x9',
+                [tab, ['sym-addr', "xa_prof_table"], emitted, 0, top, 0],
                 [
-                    'if',
-                    ['==', json_flag, 0],
+                    '$x13',
+                    json_flag,
                     [
                         progn,
-                        ['if', ['==', [load, i64, ['i64->ptr', tab], 0], 0], [ret]],
+                        ['$x13', [load, i64, ['i64->ptr', tab], 0], [ret]],
                         ['call-void', "rt_write_cstr", 2, [data, "rt_d_prof_hdr"]]
                     ],
                     [
                         progn,
                         ['call-void', "rt_write_cstr", 2, [data, "rt_d_profj_hdr"]],
                         [
-                            'if',
-                            ['==', [load, i64, ['i64->ptr', tab], 0], 0],
+                            '$x13',
+                            [load, i64, ['i64->ptr', tab], 0],
                             [progn, ['call-void', "rt_write_cstr", 2, [data, "rt_d_profj_end"]], [ret]]
                         ]
                     ]
@@ -2934,33 +2850,29 @@ xa_air_rt_core_vec_io_part_5() ->
                     while,
                     ['<', top, 25],
                     [
-                        'let',
-                        [[cur, i64, tab], [best_p, i64, 0], [best_cyc, i64, 0]],
+                        '$x9',
+                        [cur, tab, best_p, 0, best_cyc, 0],
                         [
                             while,
                             ['!=', [load, i64, ['i64->ptr', cur], 0], 0],
                             [
-                                'let',
-                                [[calls, i64, [load, i64, ['i64->ptr', cur], 8]], [cyc, i64, [load, i64, ['i64->ptr', cur], 16]]],
+                                '$x9',
+                                [calls, [load, i64, ['i64->ptr', cur], 8], cyc, [load, i64, ['i64->ptr', cur], 16]],
                                 [
-                                    'if',
+                                    '$x11',
                                     ['and', ['u>', calls, 0], ['or', ['==', best_p, 0], ['u>', cyc, best_cyc]]],
-                                    [progn, ['set!', best_p, cur], ['set!', best_cyc, cyc]]
+                                    ['$x10', best_p, cur, best_cyc, cyc]
                                 ]
                             ],
-                            ['set!', cur, ['+', cur, 24]]
+                            ['$x23', cur, 24]
                         ],
-                        ['if', ['==', best_p, 0], [break]],
+                        ['$x13', best_p, [break]],
                         [
-                            'let',
+                            '$x9',
+                            [nm, ['$x6', best_p, 0], calls, ['$x6', best_p, 8], cyc, ['$x6', best_p, 16]],
                             [
-                                [nm, i64, [load, i64, ['i64->ptr', best_p], 0]],
-                                [calls, i64, [load, i64, ['i64->ptr', best_p], 8]],
-                                [cyc, i64, [load, i64, ['i64->ptr', best_p], 16]]
-                            ],
-                            [
-                                'if',
-                                ['==', json_flag, 0],
+                                '$x13',
+                                json_flag,
                                 [
                                     progn,
                                     ['call-void', "rt_write_cstr", 2, [data, "rt_d_prof_at"]],
@@ -2974,7 +2886,7 @@ xa_air_rt_core_vec_io_part_5() ->
                                 [
                                     progn,
                                     ['if', ['>', emitted, 0], ['call-void', "rt_write_cstr", 2, [data, "rt_d_profj_comma"]]],
-                                    ['set!', emitted, ['+', emitted, 1]],
+                                    ['$x23', emitted, 1],
                                     ['call-void', "rt_write_cstr", 2, [data, "rt_d_profj_fn"]],
                                     ['call-void', "rt_prof_write_json_cstr", 2, nm],
                                     ['call-void', "rt_write_cstr", 2, [data, "rt_d_profj_calls"]],
@@ -2985,11 +2897,11 @@ xa_air_rt_core_vec_io_part_5() ->
                                 ]
                             ],
                             [store, i64, ['i64->ptr', best_p], 8, 0],
-                            ['set!', top, ['+', top, 1]]
+                            ['$x23', top, 1]
                         ]
                     ]
                 ],
-                ['if', ['!=', json_flag, 0], ['call-void', "rt_write_cstr", 2, [data, "rt_d_profj_end"]]]
+                ['$x12', json_flag, ['call-void', "rt_write_cstr", 2, [data, "rt_d_profj_end"]]]
             ]
         ],
         [
@@ -3000,8 +2912,8 @@ xa_air_rt_core_vec_io_part_5() ->
             nil,
             [attrs, noguard],
             [
-                'if',
-                ['!=', json_flag, 0],
+                '$x12',
+                json_flag,
                 [
                     progn,
                     ['call-void', "rt_write_cstr", 2, [data, "rt_d_profj_hdr"]],
@@ -3013,9 +2925,7 @@ xa_air_rt_core_vec_io_part_5() ->
             routine,
             "rt_cli_env_prefix_eq1",
             [[ent, i64], [pfx_s, val], [plen, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            i64,
             [
                 'let',
                 [
@@ -3026,16 +2936,12 @@ xa_air_rt_core_vec_io_part_5() ->
                 [
                     while,
                     ['<', i, plen],
-                    ['if', ['!=', [zext, i64, [load, i8, ep, i]], [zext, i64, [load, i8, pp, i]]], [ret, 0]],
+                    ['$x14', ['!=', ['$x5', ep, i], ['$x5', pp, i]], 0],
                     ['set!', i, ['+', i, 1]]
                 ],
                 [
                     'if',
-                    [
-                        'and',
-                        ['==', [zext, i64, [load, i8, ep, plen]], 49],
-                        ['==', [zext, i64, [load, i8, ep, ['+', plen, 1]]], 0]
-                    ],
+                    ['and', ['==', ['$x5', ep, plen], 49], ['==', ['$x5', ep, ['+', plen, 1]], 0]],
                     [ret, 1],
                     [ret, 0]
                 ]
@@ -3045,16 +2951,10 @@ xa_air_rt_core_vec_io_part_5() ->
             routine,
             "rt_cli_env_telemetry",
             nil,
-            '->',
-            [i64],
-            [attrs, noguard],
+            i64,
             [
-                'let',
-                [
-                    [envp, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_cli_envp"]], 0]],
-                    [flags, i64, 0],
-                    [idx, i64, 0]
-                ],
+                '$x9',
+                [envp, [load, i64, ['i64->ptr', ['sym-addr', "rt_cli_envp"]], 0], flags, 0, idx, 0],
                 ['if', ['==', envp, 0], [ret, 0]],
                 [
                     while,
@@ -3064,25 +2964,22 @@ xa_air_rt_core_vec_io_part_5() ->
                         [[ent, i64, [loadx, i64, ['i64->ptr', envp], idx, 8, 0]]],
                         ['if', ['==', ent, 0], [break]],
                         [
-                            'if',
-                            ['==', [zext, i64, [load, i8, ['i64->ptr', ent], 0]], 65],
+                            '$x11',
+                            ['==', ['$x5', ['i64->ptr', ent], 0], 65],
                             [
-                                progn,
-                                [
-                                    'if',
-                                    ['!=', [call, "rt_cli_env_prefix_eq1", ent, [data, "rt_d_env_gcstats"], 15], 0],
-                                    ['set!', flags, ['or', flags, 1]]
-                                ],
-                                [
-                                    'if',
-                                    ['!=', [call, "rt_cli_env_prefix_eq1", ent, [data, "rt_d_env_profjson"], 19], 0],
-                                    ['set!', flags, ['or', flags, 2]]
-                                ],
-                                [
-                                    'if',
-                                    ['!=', [call, "rt_cli_env_prefix_eq1", ent, [data, "rt_d_env_noavx2"], 14], 0],
-                                    ['set!', flags, ['or', flags, 4]]
-                                ]
+                                '$x12',
+                                [call, "rt_cli_env_prefix_eq1", ent, [data, "rt_d_env_gcstats"], 15],
+                                ['set!', flags, ['or', flags, 1]]
+                            ],
+                            [
+                                '$x12',
+                                [call, "rt_cli_env_prefix_eq1", ent, [data, "rt_d_env_profjson"], 19],
+                                ['set!', flags, ['or', flags, 2]]
+                            ],
+                            [
+                                '$x12',
+                                [call, "rt_cli_env_prefix_eq1", ent, [data, "rt_d_env_noavx2"], 14],
+                                ['set!', flags, ['or', flags, 4]]
                             ]
                         ],
                         ['set!', idx, ['+', idx, 1]]
@@ -3094,10 +2991,20 @@ xa_air_rt_core_vec_io_part_5() ->
     ].
 
 %% Returns M4a core vector ops, f64 boxing, polymorphic len/at/put stubs, S-exp formatter, print, and error routines.
-xa_air_rt_core_vec_io_routines() ->
+%% Raw compacted core vector/formatting/printing routines.
+% local
+xa_air_rt_core_vec_io_raw() ->
     _Th1 = xa_air_rt_core_vec_io_part_5(),
     _Th2 = xa_append_fast(xa_air_rt_core_vec_io_part_4(), _Th1),
     _Th3 = xa_append_fast(xa_air_rt_core_vec_io_part_3(), _Th2),
     _Th4 = xa_append_fast(xa_air_rt_core_vec_io_part_2(), _Th3),
     xa_append_fast(xa_air_rt_core_vec_io_part_1(), _Th4).
+
+%% Public export assembling core vector/formatting/printing routines (eagerly expanded).
+xa_air_rt_core_vec_io_routines() ->
+    xa_air_rt_w1n_expand_list(xa_air_rt_core_vec_io_raw(), nil, xa_air_rt_w1n_stmpl(), nil).
+
+%% Lazy core vector/formatting/printing routines keeping compacted bodies unexpanded until reachable.
+xa_air_rt_core_vec_io_routines_lazy() ->
+    xa_air_rt_w1n_lazy_list(xa_air_rt_core_vec_io_raw(), w2p, nil, nil).
 
