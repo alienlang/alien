@@ -743,7 +743,12 @@
          (q8-oob-ok (and (equal (st/q8-0-quantize-row "abc" 0 1) "")
                          (equal (st/q8-0-quantize-row "abc" -1 1) "")
                          (equal (st/q8-0-quantize "abc" 32 1) "")
-                         (equal (st/q8-0-quantize (ad/zeros 132) 33 1) ""))))
+                         (equal (st/q8-0-quantize (ad/zeros 132) 33 1) "")
+                         (equal (st/q8-0-quantize "" 576460752303423488 1) "")
+                         (equal (st/q8-0-quantize (ad/zeros 128) 576460752303423520 1) "")
+                         (equal (st/q8-0-quantize (ad/zeros 128) 288230376151711744 1) "")
+                         (equal (st/q8-0-quantize (ad/zeros 128) 32 2) "")
+                         (fx= (len (st/q8-0-quantize (ad/zeros 128) 32 1)) 34))))
     (cond
       ((not (null bad)) (progn (print-err (cat "[FAIL] vision packer negatives: " (string-join bad "; "))) 1))
       ((not (car bf)) (progn (print-err (cat "[FAIL] vision packer: BF16 source did not pack: " (cdr bf))) 1))
