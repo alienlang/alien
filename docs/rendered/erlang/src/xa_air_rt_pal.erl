@@ -1543,7 +1543,7 @@ xa_air_rt_pal_sync_net_stack_and_yield() ->
                             [sz, i64, ['call-ext-raw', "pthread_get_stacksize_np", 0, self]]
                         ],
                         ['if', ['and', ['u>', top, sz], ['u>=', sz, 131072]], [ret, ['+', ['-', top, sz], 65536]]],
-                        ['if', ['and', ['u>', top, sz], ['u>=', sz, 32768]], [ret, ['+', ['-', top, sz], [shr, sz, 1]]]],
+                        ['if', ['and', ['u>', top, sz], ['u>=', sz, 16384]], [ret, ['+', ['-', top, sz], [shr, sz, 1]]]],
                         [ret, ['-', ['fp-get'], 524288]]
                     ]
                 ],
@@ -1598,7 +1598,7 @@ xa_air_rt_pal_sync_net_stack_and_yield() ->
                                     [
                                         progn,
                                         ['if', ['u>=', sz, 131072], [ret, ['+', base, 65536]]],
-                                        ['if', ['u>=', sz, 32768], [ret, ['+', base, [shr, sz, 1]]]]
+                                        ['if', ['u>=', sz, 16384], [ret, ['+', base, [shr, sz, 1]]]]
                                     ]
                                 ],
                                 [ret, -1]
@@ -1633,7 +1633,7 @@ xa_air_rt_pal_sync_net_stack_and_yield() ->
                                             [[slim, i64, ['and', [load, i64, rlim, 0], -4096]]],
                                             [
                                                 'if',
-                                                ['and', ['u>=', slim, 32768], ['u<=', slim, 67108864]],
+                                                ['and', ['u>=', slim, 16384], ['u<=', slim, 67108864]],
                                                 [
                                                     'let',
                                                     [[top, i64, ['if', ['u>', ptop, 1], ptop, [call, "rt_pal_auxv_query", 1, fp]]]],
@@ -1697,7 +1697,7 @@ xa_air_rt_pal_sync_net_stack_and_yield() ->
                                                         [
                                                             progn,
                                                             ['if', ['u>=', sz, 131072], [ret, ['+', base, 65536]]],
-                                                            ['if', ['u>=', sz, 32768], [ret, ['+', base, [shr, sz, 1]]]]
+                                                            ['if', ['u>=', sz, 16384], [ret, ['+', base, [shr, sz, 1]]]]
                                                         ]
                                                     ]
                                                 ]

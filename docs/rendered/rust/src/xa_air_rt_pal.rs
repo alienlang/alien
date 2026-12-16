@@ -2356,7 +2356,7 @@ fn xa_air_rt_pal_sync_net_stack_and_yield() -> Val {
                     ],
                     vec![
                         sym("if"),
-                        vec![sym("and"), vec![sym("u>"), sym("top"), sym("sz")], vec![sym("u>="), sym("sz"), 32768]],
+                        vec![sym("and"), vec![sym("u>"), sym("top"), sym("sz")], vec![sym("u>="), sym("sz"), 16384]],
                         vec![
                             sym("ret"),
                             vec![sym("+"), vec![sym("-"), sym("top"), sym("sz")], vec![sym("shr"), sym("sz"), 1]]
@@ -2423,7 +2423,7 @@ fn xa_air_rt_pal_sync_net_stack_and_yield() -> Val {
                             ],
                             vec![
                                 sym("if"),
-                                vec![sym("u>="), sym("sz"), 32768],
+                                vec![sym("u>="), sym("sz"), 16384],
                                 vec![sym("ret"), vec![sym("+"), sym("base"), vec![sym("shr"), sym("sz"), 1]]]
                             ]
                         ]
@@ -2480,7 +2480,7 @@ fn xa_air_rt_pal_sync_net_stack_and_yield() -> Val {
                                 ],
                                 vec![
                                     sym("if"),
-                                    vec![sym("and"), vec![sym("u>="), sym("slim"), 32768], vec![sym("u<="), sym("slim"), 67108864]],
+                                    vec![sym("and"), vec![sym("u>="), sym("slim"), 16384], vec![sym("u<="), sym("slim"), 67108864]],
                                     vec![
                                         sym("let"),
                                         vec![
@@ -2602,7 +2602,7 @@ fn xa_air_rt_pal_sync_net_stack_and_yield() -> Val {
                                                 ],
                                                 vec![
                                                     sym("if"),
-                                                    vec![sym("u>="), sym("sz"), 32768],
+                                                    vec![sym("u>="), sym("sz"), 16384],
                                                     vec![sym("ret"), vec![sym("+"), sym("base"), vec![sym("shr"), sym("sz"), 1]]]
                                                 ]
                                             ]
