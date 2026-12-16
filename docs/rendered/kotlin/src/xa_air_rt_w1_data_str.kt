@@ -1959,11 +1959,7 @@ private fun xaAirRtW1dSlicePart05(): Any? {
                                 ),
                                 listOf("tailcall", "rt_w1d_sfind_tail", "hp", "np", "nxt", "lim", "nlen")
                             ),
-                            listOf(
-                                "portable",
-                                listOf("\$x16", listOf(">=", "span", 7L), "rt_w1d_sfind_swar", "hp", "np", "nxt", "lim", "nlen"),
-                                listOf("tailcall", "rt_w1d_sfind_tail", "hp", "np", "nxt", "lim", "nlen")
-                            )
+                            listOf("portable", listOf("tailcall", "rt_w1d_sfind_swar", "hp", "np", "nxt", "lim", "nlen"))
                         )
                     )
                 )
@@ -2449,143 +2445,157 @@ private fun xaAirRtW1dSlicePart06b(): Any? {
             listOf(
                 "\$x8",
                 listOf(
-                    "last_idx",
-                    listOf("-", "nlen", 1L),
                     "c0",
                     listOf("zext", "i64", listOf("load", "i8", "np", 0L)),
-                    "clast",
-                    listOf("\$x5", "np", "last_idx"),
-                    "ones",
-                    72340172838076673L,
-                    "highs",
-                    -9187201950435737472L,
-                    "pat0",
-                    listOf("*", "c0", "ones"),
-                    "patl",
-                    listOf("*", "clast", "ones"),
                     "swar_lim",
                     listOf("-", "lim", 7L),
                     "pos",
-                    "si",
-                    "work",
-                    0L
+                    "si"
                 ),
                 listOf(
-                    "while",
+                    "if",
                     listOf("<=", "pos", "swar_lim"),
                     listOf(
                         "\$x8",
                         listOf(
-                            "x0",
-                            listOf("xor", listOf("load", "i64", "hp", "pos"), "pat0"),
-                            "hz0",
-                            listOf("and", listOf("and", listOf("-", "x0", "ones"), listOf("xor", "x0", -1L)), "highs")
+                            "last_idx",
+                            listOf("-", "nlen", 1L),
+                            "clast",
+                            listOf("\$x5", "np", "last_idx"),
+                            "ones",
+                            72340172838076673L,
+                            "highs",
+                            -9187201950435737472L,
+                            "pat0",
+                            listOf("*", "c0", "ones"),
+                            "patl",
+                            listOf("*", "clast", "ones"),
+                            "work",
+                            0L
                         ),
                         listOf(
-                            "\$x12",
-                            "hz0",
+                            "while",
+                            listOf("==", 1L, 1L),
                             listOf(
                                 "\$x8",
                                 listOf(
-                                    "x1",
-                                    listOf("xor", listOf("load", "i64", "hp", listOf("+", "pos", "last_idx")), "patl"),
-                                    "hz",
-                                    listOf(
-                                        "and",
-                                        "hz0",
-                                        listOf("and", listOf("and", listOf("-", "x1", "ones"), listOf("xor", "x1", -1L)), "highs")
-                                    )
+                                    "x0",
+                                    listOf("xor", listOf("load", "i64", "hp", "pos"), "pat0"),
+                                    "hz0",
+                                    listOf("and", listOf("and", listOf("-", "x0", "ones"), listOf("xor", "x0", -1L)), "highs")
                                 ),
                                 listOf(
-                                    "while",
-                                    listOf("!=", "hz", 0L),
+                                    "\$x12",
+                                    "hz0",
                                     listOf(
                                         "\$x8",
-                                        listOf("off", listOf("shr", listOf("ctz", "hz"), 3L), "cand", listOf("+", "pos", "off")),
                                         listOf(
-                                            "if",
+                                            "x1",
+                                            listOf("xor", listOf("load", "i64", "hp", listOf("+", "pos", "last_idx")), "patl"),
+                                            "hz",
                                             listOf(
                                                 "and",
-                                                listOf("==", listOf("\$x5", "hp", "cand"), "c0"),
-                                                listOf("==", listOf("\$x5", "hp", listOf("+", "cand", "last_idx")), "clast")
-                                            ),
-                                            listOf(
-                                                "\$x9",
-                                                listOf("ok", 1L, "k", 1L),
-                                                listOf(
-                                                    "if",
-                                                    listOf("==", "nlen", 2L),
-                                                    listOf("ret", listOf("fix-word", listOf("shl", "cand", 3L)))
-                                                ),
-                                                listOf(
-                                                    "while",
-                                                    listOf("<=", listOf("+", "k", 8L), "last_idx"),
-                                                    listOf(
-                                                        "if",
-                                                        listOf(
-                                                            "!=",
-                                                            listOf("load", "i64", "hp", listOf("+", "cand", "k")),
-                                                            listOf("load", "i64", "np", "k")
-                                                        ),
-                                                        listOf("progn", listOf("set!", "ok", 0L), listOf("break"))
-                                                    ),
-                                                    listOf("set!", "k", listOf("+", "k", 8L))
-                                                ),
-                                                listOf(
-                                                    "if",
-                                                    listOf("!=", "ok", 0L),
-                                                    listOf(
-                                                        "while",
-                                                        listOf("<", "k", "last_idx"),
-                                                        listOf(
-                                                            "if",
-                                                            listOf(
-                                                                "!=",
-                                                                listOf("zext", "i64", listOf("load", "i8", "hp", listOf("+", "cand", "k"))),
-                                                                listOf("zext", "i64", listOf("load", "i8", "np", "k"))
-                                                            ),
-                                                            listOf("progn", listOf("set!", "ok", 0L), listOf("break"))
-                                                        ),
-                                                        listOf("set!", "k", listOf("+", "k", 1L))
-                                                    )
-                                                ),
-                                                listOf(
-                                                    "if",
-                                                    listOf("!=", "ok", 0L),
-                                                    listOf("ret", listOf("fix-word", listOf("shl", "cand", 3L)))
-                                                ),
-                                                listOf("set!", "work", listOf("+", "work", "k")),
-                                                listOf(
-                                                    "\$x16",
-                                                    listOf(
-                                                        ">",
-                                                        "work",
-                                                        listOf(
-                                                            "select",
-                                                            listOf(">", listOf("-", "pos", "si"), 64L),
-                                                            listOf("shl", listOf("-", "pos", "si"), 2L),
-                                                            256L
-                                                        )
-                                                    ),
-                                                    "rt_w1d_sfind_twoway",
-                                                    "hp",
-                                                    "np",
-                                                    listOf("+", "cand", 1L),
-                                                    "lim",
-                                                    "nlen"
-                                                )
+                                                "hz0",
+                                                listOf("and", listOf("and", listOf("-", "x1", "ones"), listOf("xor", "x1", -1L)), "highs")
                                             )
+                                        ),
+                                        listOf(
+                                            "while",
+                                            listOf("!=", "hz", 0L),
+                                            listOf(
+                                                "let*",
+                                                listOf(
+                                                    listOf("cand", "i64", listOf("+", "pos", listOf("shr", listOf("ctz", "hz"), 3L))),
+                                                    listOf("cp", "ptr", listOf("ptr+", "hp", "cand"))
+                                                ),
+                                                listOf(
+                                                    "if",
+                                                    listOf(
+                                                        "and",
+                                                        listOf("==", listOf("\$x5", "cp", 0L), "c0"),
+                                                        listOf("==", listOf("\$x5", "cp", "last_idx"), "clast")
+                                                    ),
+                                                    listOf(
+                                                        "\$x9",
+                                                        listOf("k", 1L),
+                                                        listOf(
+                                                            "while",
+                                                            listOf("<=", listOf("+", "k", 8L), "last_idx"),
+                                                            listOf(
+                                                                "if",
+                                                                listOf("!=", listOf("load", "i64", "cp", "k"), listOf("load", "i64", "np", "k")),
+                                                                listOf("break")
+                                                            ),
+                                                            listOf("set!", "k", listOf("+", "k", 8L))
+                                                        ),
+                                                        listOf(
+                                                            "while",
+                                                            listOf("<", "k", "last_idx"),
+                                                            listOf(
+                                                                "if",
+                                                                listOf("!=", listOf("load", "i8", "cp", "k"), listOf("load", "i8", "np", "k")),
+                                                                listOf("break")
+                                                            ),
+                                                            listOf("set!", "k", listOf("+", "k", 1L))
+                                                        ),
+                                                        listOf("\$x14", listOf("==", "k", "last_idx"), listOf("fix-word", listOf("shl", "cand", 3L))),
+                                                        listOf("set!", "work", listOf("+", "work", "k")),
+                                                        listOf(
+                                                            "\$x9",
+                                                            listOf("adv", listOf("-", "pos", "si")),
+                                                            listOf(
+                                                                "\$x16",
+                                                                listOf(
+                                                                    "and",
+                                                                    listOf(">", "work", listOf("select", listOf(">", "adv", 64L), listOf("shl", "adv", 2L), 256L)),
+                                                                    listOf("<", "cand", "lim")
+                                                                ),
+                                                                "rt_w1d_sfind_twoway",
+                                                                "hp",
+                                                                "np",
+                                                                listOf("+", "cand", 1L),
+                                                                "lim",
+                                                                "nlen"
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            ),
+                                            listOf("set!", "hz", listOf("and", "hz", listOf("-", "hz", 1L)))
                                         )
-                                    ),
-                                    listOf("set!", "hz", listOf("and", "hz", listOf("-", "hz", 1L)))
+                                    )
                                 )
-                            )
+                            ),
+                            listOf("set!", "pos", listOf("+", "pos", 8L)),
+                            listOf("if", listOf(">", "pos", "swar_lim"), listOf("break"))
+                        )
+                    )
+                ),
+                listOf(
+                    "while",
+                    listOf("<=", "pos", "lim"),
+                    listOf(
+                        "if",
+                        listOf("==", listOf("\$x5", "hp", "pos"), "c0"),
+                        listOf(
+                            "\$x14",
+                            listOf(
+                                "!=",
+                                listOf(
+                                    "call",
+                                    "rt_w1d_eq_bytes",
+                                    listOf("+", listOf("ptr->i64", "hp"), "pos"),
+                                    listOf("ptr->i64", "np"),
+                                    "nlen"
+                                ),
+                                0L
+                            ),
+                            listOf("fix-word", listOf("shl", "pos", 3L))
                         )
                     ),
-                    listOf("set!", "pos", listOf("+", "pos", 8L))
+                    listOf("set!", "pos", listOf("+", "pos", 1L))
                 ),
-                listOf("if", listOf(">", "pos", "lim"), listOf("ret", listOf("i64->val", -8L))),
-                listOf("tailcall", "rt_w1d_sfind_tail", "hp", "np", "pos", "lim", "nlen")
+                listOf("ret", listOf("i64->val", -8L))
             )
         )
     )
@@ -2596,16 +2606,11 @@ private fun xaAirRtW1dSlicePart07a(): Any? {
     return listOf(listOf(
         "routine",
         "rt_w1d_string_find_dispatch",
-        listOf(listOf("\$x7", "wh", "wn", "si", "nlen")),
+        listOf(listOf("\$x7", "wh", "wn", "si", "nlen", "hlen")),
         "val",
         listOf(
-            "\$x8",
-            listOf(
-                "hlen",
-                listOf("load", "i64", listOf("i64->ptr", "wh"), 6L),
-                "lim",
-                listOf("-", "hlen", "nlen")
-            ),
+            "\$x9",
+            listOf("lim", listOf("-", "hlen", "nlen")),
             listOf("if", listOf(">", "si", "lim"), listOf("ret", listOf("i64->val", -8L))),
             listOf(
                 "let",
@@ -2810,15 +2815,16 @@ private fun xaAirRtW1dSlicePart07b(): Any? {
                         "si",
                         listOf("sar", "ws", 3L),
                         "nlen",
-                        listOf("load", "i64", listOf("i64->ptr", "wn"), 6L)
+                        listOf("load", "i64", listOf("i64->ptr", "wn"), 6L),
+                        "hlen",
+                        listOf("load", "i64", listOf("i64->ptr", "wh"), 6L)
                     ),
                     listOf("if", listOf("<", "si", 0L), listOf("set!", "si", 0L)),
                     listOf(
                         "if",
                         listOf("==", "nlen", 1L),
                         listOf(
-                            "\$x9",
-                            listOf("hlen", listOf("load", "i64", listOf("i64->ptr", "wh"), 6L)),
+                            "progn",
                             listOf("if", listOf(">=", "si", "hlen"), listOf("ret", listOf("i64->val", -8L))),
                             listOf(
                                 "tailcall",
@@ -2835,12 +2841,35 @@ private fun xaAirRtW1dSlicePart07b(): Any? {
                         listOf("==", "nlen", 0L),
                         listOf(
                             "if",
-                            listOf(">", "si", listOf("load", "i64", listOf("i64->ptr", "wh"), 6L)),
+                            listOf(">", "si", "hlen"),
                             listOf("i64->val", -8L),
                             listOf("fix-word", listOf("shl", "si", 3L))
                         )
                     ),
-                    listOf("tailcall", "rt_w1d_string_find_dispatch", "wh", "wn", "si", "nlen")
+                    listOf(
+                        "impl",
+                        listOf(
+                            "wasm32",
+                            listOf(
+                                "\$x9",
+                                listOf("lim", listOf("-", "hlen", "nlen")),
+                                listOf("if", listOf(">", "si", "lim"), listOf("ret", listOf("i64->val", -8L))),
+                                listOf(
+                                    "tailcall",
+                                    "rt_w1d_sfind_swar",
+                                    listOf("i64->ptr", listOf("+", "wh", 14L)),
+                                    listOf("i64->ptr", listOf("+", "wn", 14L)),
+                                    "si",
+                                    "lim",
+                                    "nlen"
+                                )
+                            )
+                        ),
+                        listOf(
+                            "portable",
+                            listOf("tailcall", "rt_w1d_string_find_dispatch", "wh", "wn", "si", "nlen", "hlen")
+                        )
+                    )
                 )
             )
         )
