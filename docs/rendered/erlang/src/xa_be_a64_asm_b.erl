@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 108 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 111 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_peep_fold_select_ex/7, xa_be_a64_peep_branch_select/3, xa_be_a64_peep_const_isect/3, xa_be_a64_peep_al_del_key/2, xa_be_a64_peep_kt_kill/2, xa_be_a64_peep_kt_set/4, xa_be_a64_peep_tag_keep_cs/2, xa_be_a64_peep_kt_bl/1, xa_be_a64_peep_regs1617_ue_loop/4, xa_be_a64_peep_reg_ue_p/3, xa_be_a64_peep_x16_ue_p/2, xa_be_a64_peep_x16_dead_tail_p/3, xa_be_a64_peep_eval_cmp_cc/3, xa_be_a64_peep_range_skip_b/2, xa_be_a64_peep_fold_range_cm/7, xa_be_a64_peep_fold_tbnz63_range/5, xa_be_a64_peep_fold_swidth_range/5, xa_be_a64_peep_fold_ccmp/4, xa_be_a64_peep_trap_nonbr_refs/2, xa_be_a64_peep_has_catch_top_p/1, xa_be_a64_peep_dedup_traps/1, xa_be_a64_peep_record_edge/10, xa_be_a64_peep_refine_bcond/4, xa_be_a64_peep_run_r6/15, xa_be_a64_peep_add12_cse/4, xa_be_a64_peep_post_rw/3, xa_be_a64_peep_run_loop/16, xa_be_a64_peep_gbit/1, xa_be_a64_str_pfx_loop/4, xa_be_a64_str_pfx_p/2, xa_be_a64_peep_aligned8_lbl_p/1, xa_be_a64_peep_noreturn_trap_p/1, xa_be_a64_peep_bl_use/4, xa_be_a64_peep_live_ud/4, xa_be_a64_peep_pure_dce_p/1, xa_be_a64_peep_retargetable_p/1, xa_be_a64_peep_split_blks_ex/14, xa_be_a64_post_narrow_ld_p/1, xa_be_a64_post_x16_dead_blk_p/2, xa_be_a64_peep_has_post_live_p/1, xa_be_a64_peep_post_live_ex/3, xa_be_a64_tramp_save_tc_x9_body/2, xa_be_a64_tramp_rest_tc_x9/2, xa_be_a64_tramp_save_tc_opt/4, xa_be_a64_tramp_rest_tc_opt/4]).
+-export([xa_be_a64_peep_fold_select_ex/7, xa_be_a64_peep_branch_select/3, xa_be_a64_peep_const_isect/3, xa_be_a64_peep_al_del_key/2, xa_be_a64_peep_kt_kill/2, xa_be_a64_peep_kt_set/4, xa_be_a64_peep_tag_keep_cs/2, xa_be_a64_peep_kt_bl/1, xa_be_a64_peep_regs1617_ue_loop/4, xa_be_a64_peep_reg_ue_p/3, xa_be_a64_peep_x16_ue_p/2, xa_be_a64_peep_x16_dead_tail_p/3, xa_be_a64_peep_eval_cmp_cc/3, xa_be_a64_peep_range_skip_b/2, xa_be_a64_peep_fold_range_cm/7, xa_be_a64_peep_fold_tbnz63_range/5, xa_be_a64_peep_fold_swidth_range/5, xa_be_a64_peep_fold_ccmp/4, xa_be_a64_peep_trap_nonbr_refs/2, xa_be_a64_peep_has_catch_top_p/1, xa_be_a64_peep_dedup_traps/1, xa_be_a64_peep_record_edge/10, xa_be_a64_peep_refine_bcond/4, xa_be_a64_peep_run_r6/15, xa_be_a64_peep_stk16_allow_off/3, xa_be_a64_peep_add12_cse/4, xa_be_a64_peep_post_rw/3, xa_be_a64_peep_run_loop/16, xa_be_a64_peep_gbit/1, xa_be_a64_str_pfx_loop/4, xa_be_a64_str_pfx_p/2, xa_be_a64_peep_aligned8_lbl_p/1, xa_be_a64_peep_noreturn_trap_p/1, xa_be_a64_peep_bl_use/4, xa_be_a64_peep_live_ud/4, xa_be_a64_peep_pure_dce_p/1, xa_be_a64_peep_retargetable_p/1, xa_be_a64_peep_split_blks_ex/14, xa_be_a64_post_narrow_ld_p/1, xa_be_a64_post_x16_dead_blk_p/2, xa_be_a64_peep_has_post_live_p/1, xa_be_a64_peep_post_live_ex/3, xa_be_a64_tramp_save_tc_x9_body/2, xa_be_a64_tramp_rest_tc_x9/2, xa_be_a64_tramp_save_tc_opt/4, xa_be_a64_tramp_rest_tc_opt/4]).
 
 %% Test whether static data label `lbl` names an immutable startup-initialized `.data` constant safe to read speculatively.
 % local
@@ -958,7 +958,8 @@ xa_be_a64_peep_build_cmpbr(Xs, BackM, M) ->
             end
     end.
 
-%% Upgrade a 6-element `cfg` vector to an 8-element vector carrying `cmpbr-m` and `user-fn-p` (`xfn_*` entry) once at `peep-run-r6` entry.
+%% Upgrade a 6- or 7-element `cfg` vector to a 9-element vector carrying `cmpbr-m`, `user-fn-p` (`xfn_*` entry),
+%% and `stk16-allow` (`0` when absent or blocked) once at `peep-run-r6` entry.
 %% Only `xfn_*` functions run strictly after `_start` and `xa_init_program` finish initializing `rt_val_t`/`rt_val_empty_str`/`xsym_*`/`xbig_*`.
 % local
 xa_be_a64_peep_cfg_upgrade(Xs, Cfg) ->
@@ -975,6 +976,10 @@ xa_be_a64_peep_cfg_upgrade(Xs, Cfg) ->
             end;
         false -> nil
     end,
+    Stk16Allow = case (al_len(Cfg) > 6) of
+        true -> al_at(Cfg, 6);
+        false -> 0
+    end,
     al_vec([
         al_at(Cfg, 0),
         al_at(Cfg, 1),
@@ -983,7 +988,8 @@ xa_be_a64_peep_cfg_upgrade(Xs, Cfg) ->
         al_at(Cfg, 4),
         al_at(Cfg, 5),
         xa_be_a64_peep_build_cmpbr(Xs, al_at(Cfg, 3), #{}),
-        UserFnP
+        UserFnP,
+        Stk16Allow
     ]).
 
 %% Try statically threading an unconditional `(b tgt)` through a forward `cmp-i; bcond` or `cbz`/`cbnz` label using `kt`.
@@ -1090,7 +1096,8 @@ end);
                 al_at(Cfg, 4),
                 al_at(Cfg, 5),
                 al_at(Cfg, 6),
-                al_at(Cfg, 7)
+                al_at(Cfg, 7),
+                al_at(Cfg, 8)
             ])
     end.
 
@@ -1928,7 +1935,7 @@ xa_be_a64_peep_kt_and_bm(Op, D, Rn, Immr, Imms, Kt) ->
 xa_be_a64_peep_run_r6(Xs, Cfg, SafeSlotMin, FpdEnv, Fpd, CopyM, AndM, SlotM0, QslotM0, ExtM, Kt, CmpSig, MvclrP, EdgeM, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
-        false -> case ((Acc =:= nil orelse Acc =:= []) andalso (al_len(Cfg) =:= 6)) of
+        false -> case ((Acc =:= nil orelse Acc =:= []) andalso (al_len(Cfg) =< 7)) of
             true -> xa_be_a64_peep_run_r6(
                 Xs,
                 xa_be_a64_peep_cfg_upgrade(Xs, Cfg),
@@ -3954,6 +3961,117 @@ end, al_wrap((Imms - Immr)))], Em0);
         )
     end.
 
+%% True when `ins` is a straight-line in-place `x16` tag-conversion op emitted between a caller-stack load
+%% `[x29, #>=16]` and its private spill store `(stur-x 16 29 off)`.
+% local
+xa_be_a64_peep_stk_x16_conv_p(Ins) ->
+    Op = al_car(Ins),
+    ((((Op =:= ubfm) orelse (Op =:= sbfm)) andalso
+            (al_nth(1, Ins) =:= 16) andalso
+            (al_nth(2, Ins) =:= 16)) orelse
+        (Ins =:= ['tst-bm', 16, 0, 7]) orelse
+        (Ins =:= ['cmp-i', 16, 0]) orelse
+        (Ins =:= [cset, 16, "ne"])).
+
+%% True when `x16` holds a positive caller-stack load `[x29, #>=16]` (possibly followed by straight-line `x16`
+%% tag-conversion ops and `nop` markers) immediately before `(stur-x 16 29 off)`. Suppressing `(off . 16)`
+%% from `slot-m` keeps `x16` dead after the spill store for Wave 4A-3 verification and prevents deleting
+%% `(stur-x 16 29 off)` when `xa-be-leaf-remap-stk-desc-body-ex` (`xa-be-leaf-promo-walk`) rejects promotion.
+% local
+xa_be_a64_peep_stk_x16_p(Xs, Steps) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse (Steps =< 0)) of
+        true -> nil;
+        false -> X = al_car(Xs),
+        Op = al_car(X),
+        case (Op =:= nop) of
+            true -> xa_be_a64_peep_stk_x16_p(al_cdr(Xs), Steps);
+            false -> case (((Op =:= 'ldr-x') orelse (Op =:= 'ldrsw-x') orelse (Op =:= 'ldr-w') orelse (Op =:= 'ldr-b')) andalso
+                (al_nth(1, X) =:= 16) andalso
+                (al_nth(2, X) =:= 29) andalso
+                is_number(al_nth(3, X)) andalso
+                (al_nth(3, X) >= 16)) of
+                true -> true;
+                false -> case al_truthy(xa_be_a64_peep_stk_x16_conv_p(X)) of
+                    true -> xa_be_a64_peep_stk_x16_p(al_cdr(Xs), al_wrap((Steps - 1)));
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% Single-pass O(n) scan returning the unique negative `[x29, #off]` caller-stack `x16` spill slot with zero
+%% subsequent private stack stores, negative-x29 address-takes, or calls (`0` when none or blocked).
+xa_be_a64_peep_stk16_allow_off(Xs, St, Allow) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Allow;
+        false ->
+            Ins = al_car(Xs),
+            Op = al_car(Ins),
+            St1 = case (Op =:= nop) of
+                true -> St;
+                false -> case (((Op =:= 'ldr-x') orelse (Op =:= 'ldrsw-x') orelse (Op =:= 'ldr-w') orelse (Op =:= 'ldr-b')) andalso
+                    (al_nth(1, Ins) =:= 16) andalso
+                    (al_nth(2, Ins) =:= 29) andalso
+                    is_number(al_nth(3, Ins)) andalso
+                    (al_nth(3, Ins) >= 16)) of
+                    true -> 4;
+                    false -> case ((St > 0) andalso
+                        (Op =:= 'stur-x') andalso
+                        (al_nth(1, Ins) =:= 16) andalso
+                        (al_nth(2, Ins) =:= 29) andalso
+                        is_number(al_nth(3, Ins)) andalso
+                        (al_nth(3, Ins) < 0)) of
+                        true -> -1;
+                        false -> case ((St > 1) andalso al_truthy(xa_be_a64_peep_stk_x16_conv_p(Ins))) of
+                            true -> al_wrap((St - 1));
+                            false -> 0
+                        end
+                    end
+                end
+            end,
+            Allow1 = case (St1 =:= -1) of
+                true -> Off = al_nth(3, Ins),
+                case (Allow =:= Off) of
+                    true -> 0;
+                    false -> Off
+                end;
+                false -> case (Allow =:= 0) of
+                    true -> 0;
+                    false -> case ((Op =:= bl) orelse
+                        (Op =:= blr) orelse
+                        (Op =:= br) orelse
+                        (((Op =:= 'stur-x') orelse
+                                (Op =:= 'stur-w') orelse
+                                (Op =:= 'stur-h') orelse
+                                (Op =:= 'stur-b') orelse
+                                (Op =:= 'stur-d') orelse
+                                (Op =:= 'stur-s') orelse
+                                (Op =:= 'stur-q')) andalso
+                            (al_nth(2, Ins) =:= 29) andalso
+                            is_number(al_nth(3, Ins)) andalso
+                            (al_nth(3, Ins) < 0)) orelse
+                        (((Op =:= 'str-x') orelse
+                                (Op =:= 'str-w') orelse
+                                (Op =:= 'str-h') orelse
+                                (Op =:= 'str-b') orelse
+                                (Op =:= 'str-d') orelse
+                                (Op =:= 'str-s') orelse
+                                (Op =:= 'str-q')) andalso
+                            ((al_nth(2, Ins) =:= 29) orelse (al_nth(2, Ins) =:= 31))) orelse
+                        (((Op =:= 'stp-off') orelse (Op =:= 'stp-pre') orelse (Op =:= 'stp-d')) andalso
+                            ((al_nth(3, Ins) =:= 29) orelse (al_nth(3, Ins) =:= 31))) orelse
+                        ((Op =:= 'sub-i') andalso
+                            (al_nth(2, Ins) =:= 29) andalso
+                            is_number(al_nth(3, Ins)) andalso
+                            (al_nth(3, Ins) > 0))) of
+                        true -> 0;
+                        false -> Allow
+                    end
+                end
+            end,
+            xa_be_a64_peep_stk16_allow_off(al_cdr(Xs), St1, Allow1)
+    end.
+
 %% Dispatch group 5 of `xa-be-a64-peep-run-r6` covering the `and-bm and-bm0` through `cmp-sp cmp-r-asr63 ccmp-i fcmp-d fcmp-s` arms, split out to
 %% respect the function size cap; unmatched keys fall through to `xa-be-a64-peep-run-r6-g6`.
 % local
@@ -4478,7 +4596,16 @@ xa_be_a64_peep_run_r6_g5(Cfg, SafeSlotMin, FpdEnv, CopyM, AndM, ExtM, Kt, CmpSig
                             true -> nil;
                             false -> xa_be_a64_peep_al_del_slot_overlap(Off_1, 8, SlotM, nil)
                         end,
-                        Sm1_5 = case ((Rt_1 < 31) andalso (not (Rt_1 =:= 29))) of
+                        Stk16Block = case (Rt_1 =:= 16) of
+                            true ->
+                                case al_truthy(xa_be_a64_peep_stk_x16_p(Acc, 4)) of
+                                    true ->
+                                        (not ((al_len(Cfg) > 8) andalso (Off_1 =:= al_at(Cfg, 8))));
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end,
+                        Sm1_5 = case ((Rt_1 < 31) andalso (not (Rt_1 =:= 29)) andalso (not al_truthy(Stk16Block))) of
                             true -> al_cons(al_cons(Off_1, Rt_1), Sm0_1);
                             false -> Sm0_1
                         end,

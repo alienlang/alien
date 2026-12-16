@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 160 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 161 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -476,6 +476,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 [[nodiscard]] AlVal xa_be_x64_mv_dead_in_blk_p(auto rev_insts, auto live, auto lbl_to_bid, auto live_in_m, auto sv_m);
+[[nodiscard]] AlVal xa_be_x64_peephole_sv_ex2(auto ir_list, auto fr, auto has_jtbl_p, auto has_fp_get_p, auto cmod_in, auto cmod_out, auto cold_first, auto call_arity_m, auto sv_m, auto mv_ret_p, auto no_stk11_p);
 [[nodiscard]] AlVal xa_be_x64_ccw_ins_gpr_mask(auto ins);
 [[nodiscard]] AlVal xa_be_x64_crf_any_spbp_p(auto args, auto op, auto p);
 [[nodiscard]] AlVal xa_be_x64_crf_args_cs_mask(auto args, auto op, auto p, auto mask);
@@ -1009,6 +1010,24 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// seeding, forward-edge/cold-stub merges, 17-bit GPR+flag liveness with module `sv-m`, stub hoisting, runtime tail calls,
 /// dead MV-marker clear, scalar XMM peepholes and dead slot-store removal.
 [[nodiscard]] AlVal xa_be_x64_peephole_sv_ex(auto ir_list, auto fr, auto has_jtbl_p, auto has_fp_get_p, auto cmod_in, auto cmod_out, auto cold_first, auto call_arity_m, auto sv_m, auto mv_ret_p) {
+  return xa_be_x64_peephole_sv_ex2(
+    ir_list,
+    fr,
+    has_jtbl_p,
+    has_fp_get_p,
+    cmod_in,
+    cmod_out,
+    cold_first,
+    call_arity_m,
+    sv_m,
+    mv_ret_p,
+    nullptr
+  );
+}
+
+/// Extended entry of `xa-be-x64-peephole-sv-ex`: when `no-stk11-p` is true, suppresses all caller-stack `r11` spill
+/// forwarding unconditionally (used by leaf C-ABI retry when `xa-be-leaf-remap-stk-desc-body-ex` rejects promotion).
+[[nodiscard]] AlVal xa_be_x64_peephole_sv_ex2(auto ir_list, auto fr, auto has_jtbl_p, auto has_fp_get_p, auto cmod_in, auto cmod_out, auto cold_first, auto call_arity_m, auto sv_m, auto mv_ret_p, auto no_stk11_p) {
   if (al_is_null(ir_list)) {
     return ir_list;
   } else {
@@ -1031,6 +1050,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       ref0,
       sv_m,
       has_jtbl_p,
+      al_if(al_truthy(no_stk11_p), [&]() { return int64_t{0}; }, [&]() { return al_nth(int64_t{4}, li); }),
     };
     const auto safe_slot_min = [&]() -> AlVal {
       if (al_truthy(has_fp_get_p)) {

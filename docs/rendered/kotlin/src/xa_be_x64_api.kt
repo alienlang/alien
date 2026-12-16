@@ -2548,11 +2548,12 @@ fun xaBeX64EmitFnBodySvTd(airLFn: Any?, raRes: Any?, locMap: Any?, vmap: Any?, f
     val szP = xaAirVHasAttrP(xaAirFnAttrs(airLFn), "opt-size")
     val leafCabiP = xaBeLeafCtxOf(dataMap) != null
     val mvRetP = xaBeX64RetGprCount(xaAirFnRets(airLFn), 0L) >= 2L
+    val noStk11P = (mapp(dataMap) && dataMap.containsKey("xa-leaf-no-stk11-fwd"))
     val irPeep = run {
         if (isrP != null) {
             irRaw
         } else {
-            xaBeX64PeepholeSvEx(
+            xaBeX64PeepholeSvEx2(
                 irRaw,
                 fr,
                 hasSw,
@@ -2562,7 +2563,8 @@ fun xaBeX64EmitFnBodySvTd(airLFn: Any?, raRes: Any?, locMap: Any?, vmap: Any?, f
                 coldFirst,
                 callArM,
                 svM,
-                mvRetP
+                mvRetP,
+                noStk11P
             )
         }
     }

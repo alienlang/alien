@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 160 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 161 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -594,6 +594,24 @@ func xaBeX64DeadMvClear(ir any, fr any, svM any) any {
 // seeding, forward-edge/cold-stub merges, 17-bit GPR+flag liveness with module `sv-m`, stub hoisting, runtime tail calls,
 // dead MV-marker clear, scalar XMM peepholes and dead slot-store removal.
 func xaBeX64PeepholeSvEx(irList any, fr any, hasJtblP any, hasFpGetP any, cmodIn any, cmodOut any, coldFirst any, callArityM any, svM any, mvRetP any) any {
+	return xaBeX64PeepholeSvEx2(
+		irList,
+		fr,
+		hasJtblP,
+		hasFpGetP,
+		cmodIn,
+		cmodOut,
+		coldFirst,
+		callArityM,
+		svM,
+		mvRetP,
+		nil,
+	)
+}
+
+// Extended entry of `xa-be-x64-peephole-sv-ex`: when `no-stk11-p` is true, suppresses all caller-stack `r11` spill
+// forwarding unconditionally (used by leaf C-ABI retry when `xa-be-leaf-remap-stk-desc-body-ex` rejects promotion).
+func xaBeX64PeepholeSvEx2(irList any, fr any, hasJtblP any, hasFpGetP any, cmodIn any, cmodOut any, coldFirst any, callArityM any, svM any, mvRetP any, noStk11P any) any {
 	if (irList == nil) {
 		return irList
 	} else {
@@ -610,7 +628,14 @@ func xaBeX64PeepholeSvEx(irList any, fr any, hasJtblP any, hasFpGetP any, cmodIn
 		}()
 		li := xaBeX64PeepLabelInfoR2(irList, ref0, map[any]any{}, map[any]any{}, ref0, map[any]any{}, nil)
 		refM := alCons(nth(0, li), nth(1, li))
-		cfgM := []any{nth(2, li), nth(3, li), ref0, svM, hasJtblP}
+		cfgM := []any{
+			nth(2, li),
+			nth(3, li),
+			ref0,
+			svM,
+			hasJtblP,
+			func() any { if alTruthy(noStk11P) { return 0 }; return nth(4, li) }(),
+		}
 		safeSlotMin := func() any {
 			if alTruthy(hasFpGetP) {
 				return 0

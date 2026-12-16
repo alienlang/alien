@@ -1907,6 +1907,11 @@
 ;; unreachable-block stripping, global 29-bit liveness DCE/retarget/fusion/movz-sinking, and CFG `[x28+224]` MV-clear DSE.
 ;; When `raw-mv-p` is true, suppresses single-GPR `ret1-m` folds and preserves `x1..x7` at every `(ret)`.
 (def xa-be-a64-peephole-core-sv-bp (ir-list safe-slot-min has-jtbl-p call-use-m sv-m raw-mv-p bp-lbls)
+  (xa-be-a64-peephole-core-sv-bp2 ir-list safe-slot-min has-jtbl-p call-use-m sv-m raw-mv-p bp-lbls nil))
+
+;; Extended entry of `xa-be-a64-peephole-core-sv-bp`: when `no-stk16-p` is true, suppresses all caller-stack `x16`
+;; spill forwarding unconditionally (used by leaf C-ABI retry when `xa-be-leaf-remap-stk-desc-body-ex` rejects promotion).
+(def xa-be-a64-peephole-core-sv-bp2 (ir-list safe-slot-min has-jtbl-p call-use-m sv-m raw-mv-p bp-lbls no-stk16-p)
   (if (null ir-list)
     ir-list
     (let* ((ir0 (if has-jtbl-p ir-list (xa-be-a64-peep-rotate-loops ir-list nil)))
@@ -1914,7 +1919,8 @@
            (info (xa-be-a64-peep-label-info-ex ir1 (map) (map) (map) (map) (map)))
            (ir1s (xa-be-a64-peep-strip-unref-lbls ir1 (nth 0 info)))
            (x16-ok (not (xa-be-a64-peep-x16-ue-p ir1s nil)))
-           (cfg (vec (nth 0 info) (nth 1 info) (if raw-mv-p (map) (nth 2 info)) (nth 3 info) sv-m x16-ok))
+           (stk16-allow (if no-stk16-p 0 (xa-be-a64-peep-stk16-allow-off ir1s 0 0)))
+           (cfg (vec (nth 0 info) (nth 1 info) (if raw-mv-p (map) (nth 2 info)) (nth 3 info) sv-m x16-ok stk16-allow))
            (ir2 (xa-be-a64-peep-run-r6 ir1s cfg safe-slot-min
                   (xa-be-a64-peep-fpd-env ir1s safe-slot-min) 0
                   nil nil nil nil nil (cons nil nil) nil nil (map) nil))

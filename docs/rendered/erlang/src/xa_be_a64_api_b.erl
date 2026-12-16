@@ -4717,9 +4717,10 @@ xa_be_a64_compile_air_fn_sv_ipra(AirLFn0, FnLblMap, DataMap, Cmod, FastRaP, Chec
                 true -> al_car(Em);
                 false -> xa_be_a64_peep_pre(al_car(Em))
             end,
+            NoStk16P = (is_map(DataMap) andalso maps:is_key('xa-leaf-no-stk16-fwd', DataMap)),
             IrPeep = case al_truthy(IsrP) of
                 true -> IrPre;
-                false -> xa_be_a64_peephole_core_sv_bp(IrPre, SafeSlotMin, HasSw, CallUseM, SvM, RawMvP, BpLbls)
+                false -> xa_be_a64_peephole_core_sv_bp2(IrPre, SafeSlotMin, HasSw, CallUseM, SvM, RawMvP, BpLbls, NoStk16P)
             end,
             IrTco = case (al_truthy(IsrP) orelse al_truthy(RawMvP) orelse al_truthy(LeafCabiP)) of
                 true -> IrPeep;

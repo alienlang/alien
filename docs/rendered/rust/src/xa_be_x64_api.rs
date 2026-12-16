@@ -2387,10 +2387,11 @@ pub fn xa_be_x64_emit_fn_body_sv_td(air_l_fn: Val, ra_res: Val, loc_map: Val, vm
     let sz_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "opt-size");
     let leaf_cabi_p = (!xa_be_leaf_ctx_of(data_map).is_none());
     let mv_ret_p = (xa_be_x64_ret_gpr_count(xa_air_fn_rets(air_l_fn), 0) >= 2);
+    let no_stk11_p = (mapp(data_map) && data_map.contains_key(sym("xa-leaf-no-stk11-fwd")));
     let ir_peep = if al_truthy(&(isr_p)) {
         ir_raw
     } else {
-        xa_be_x64_peephole_sv_ex(
+        xa_be_x64_peephole_sv_ex2(
             ir_raw,
             fr,
             has_sw,
@@ -2400,7 +2401,8 @@ pub fn xa_be_x64_emit_fn_body_sv_td(air_l_fn: Val, ra_res: Val, loc_map: Val, vm
             cold_first,
             call_ar_m,
             sv_m,
-            mv_ret_p
+            mv_ret_p,
+            no_stk11_p
         )
     };
     let ir_rcs = if (al_truthy(&(isr_p)) || al_truthy(&(leaf_cabi_p))) {

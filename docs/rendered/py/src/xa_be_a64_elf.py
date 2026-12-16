@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 135 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 136 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2644,6 +2644,11 @@ def xa_be_a64_peep_thread_jmps_bp(ir_list, bp_lbls):
 # unreachable-block stripping, global 29-bit liveness DCE/retarget/fusion/movz-sinking, and CFG `[x28+224]` MV-clear DSE.
 # When `raw-mv-p` is true, suppresses single-GPR `ret1-m` folds and preserves `x1..x7` at every `(ret)`.
 def xa_be_a64_peephole_core_sv_bp(ir_list, safe_slot_min, has_jtbl_p, call_use_m, sv_m, raw_mv_p, bp_lbls):
+    return xa_be_a64_peephole_core_sv_bp2(ir_list, safe_slot_min, has_jtbl_p, call_use_m, sv_m, raw_mv_p, bp_lbls, None)
+
+# Extended entry of `xa-be-a64-peephole-core-sv-bp`: when `no-stk16-p` is true, suppresses all caller-stack `x16`
+# spill forwarding unconditionally (used by leaf C-ABI retry when `xa-be-leaf-remap-stk-desc-body-ex` rejects promotion).
+def xa_be_a64_peephole_core_sv_bp2(ir_list, safe_slot_min, has_jtbl_p, call_use_m, sv_m, raw_mv_p, bp_lbls, no_stk16_p):
     if (ir_list is None):
         return ir_list
     else:
@@ -2652,13 +2657,15 @@ def xa_be_a64_peephole_core_sv_bp(ir_list, safe_slot_min, has_jtbl_p, call_use_m
         info = xa_be_a64_peep_label_info_ex(ir1, {}, {}, {}, {}, {})
         ir1s = xa_be_a64_peep_strip_unref_lbls(ir1, nth(0, info))
         x16_ok = al_bool((not al_truthy(xa_be_a64_peep_x16_ue_p(ir1s, None))))
+        stk16_allow = (0 if al_truthy(no_stk16_p) else xa_be_a64_peep_stk16_allow_off(ir1s, 0, 0))
         cfg = [
             nth(0, info),
             nth(1, info),
             ({} if al_truthy(raw_mv_p) else nth(2, info)),
             nth(3, info),
             sv_m,
-            x16_ok
+            x16_ok,
+            stk16_allow
         ]
         ir2 = xa_be_a64_peep_run_r6(
             ir1s,

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 185 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 188 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3675,6 +3675,14 @@ export function xaBeX64LeafRaTgtCs(win64P: unknown): unknown {
  * returns `(cons ir homes)` or nil (when `plan` is `(list 'plan-ro plan0 ro-names ro)`, enriches data-map with `.rodata`).
  */
 export function xaBeX64LeafUCompilePlan(lfn: unknown, flbl: unknown, cSym: unknown, raTgt: unknown, td: unknown, plan: unknown): unknown {
+  return xaBeX64LeafUCompilePlanEx(lfn, flbl, cSym, raTgt, td, plan, null);
+}
+
+/**
+ * Extended entry of `xa-be-x64-leaf-u-compile-plan` supporting `no-stk11-p` to suppress caller-stack `r11` spill
+ * forwarding when `xa-be-x64-leaf-u-assemble` rejects scratch promotion.
+ */
+export function xaBeX64LeafUCompilePlanEx(lfn: unknown, flbl: unknown, cSym: unknown, raTgt: unknown, td: unknown, plan: unknown, noStk11P: unknown): unknown {
   const rp = (pairp(plan) && al_eq(head(plan), sym("plan-ro")));
   const p0 = (al_truthy(rp) ? nth(1n, plan) : plan);
   const rns = (al_truthy(rp) ? nth(2n, plan) : null);
@@ -3686,7 +3694,8 @@ export function xaBeX64LeafUCompilePlan(lfn: unknown, flbl: unknown, cSym: unkno
       ? mapPut(new Map(), sym("xa-leaf-clone-ctx"), [sym("leaf-ctx"), cSym, xaBeLeafBailLbl(cSym), p0, (".Lleaf_bail_ro_" + cSym), rbl])
       : xaBeLeafCtxDataMap(cSym, p0)
   );
-  const dm = xaBeLeafRoAddDm(dm0, rns, ro);
+  const dm1 = xaBeLeafRoAddDm(dm0, rns, ro);
+  const dm = (al_truthy(noStk11P) ? mapPut(dm1, sym("xa-leaf-no-stk11-fwd"), true) : dm1);
   const cr = xaBeX64CompileFnRaSvTdNhr(
     xaBeLeafNojtFn(lfn, null),
     fm,
@@ -4004,28 +4013,52 @@ export function xaBeX64LeafUTryOptU(d: unknown, flbl: unknown, idx: unknown, td:
           );
           const memP = xaBeLeafMemMode(lfn, tags, roNames);
           const vtgt = (al_truthy(win64P) ? xaBeX64LeafRaTgtWin64() : xaBeX64LeafRaTgtSysv());
-          const r0 = xaBeX64LeafUCloneCheckedEx(xaBeX64LeafUCompilePlan(lfn, flbl, cSym, vtgt, td, plan), flbl, cSym, fixr, win64P, null, memP, null, wits);
-          const r1 = (
-            (r0 === null)
-              ? xaBeX64LeafUCloneCheckedEx(xaBeX64LeafUCompilePlan(lfn, flbl, cSym, xaBeX64LeafRaTgtCs(win64P), td, plan), flbl, cSym, fixr, win64P, true, memP, true, wits)
-              : r0
+          const stkCls = (al_truthy(hasStkP) ? clsList : null);
+          const a0 = xaBeX64LeafUTryStage(lfn, flbl, cSym, vtgt, td, plan, fixr, win64P, null, memP, null, wits, params, td0, tags, stkCls);
+          const a1 = (
+            (a0 === null)
+              ? xaBeX64LeafUTryStage(lfn, flbl, cSym, xaBeX64LeafRaTgtCs(win64P), td, plan, fixr, win64P, true, memP, true, wits, params, td0, tags, stkCls)
+              : a0
           );
-          const r2 = (
-            (r1 === null)
-              ? xaBeX64LeafUCloneCheckedEx(xaBeX64LeafUCompilePlan(lfn, flbl, cSym, vtgt, td, plan), flbl, cSym, fixr, win64P, null, memP, true, wits)
-              : r1
-          );
-          if ((r2 === null)) {
-            return null;
-          } else if ((al_truthy(win64P) && (al_vec_ref(r2, 1n) === 2n) && (!al_truthy(xaBeLeafWin64T2P(td0))))) {
-            return sym("t2-refused");
+          if ((a1 === null)) {
+            return xaBeX64LeafUTryStage(lfn, flbl, cSym, vtgt, td, plan, fixr, win64P, null, memP, true, wits, params, td0, tags, stkCls);
           } else {
-            return xaBeX64LeafUAssemble(cSym, params, r2, td0, tags, (al_truthy(hasStkP) ? clsList : null));
+            return a1;
           }
         })()
     ),
     xaBeLeafURetry(u)
   );
+}
+
+/** Finish a checked x86-64 leaf clone `r` through Win64 Tier-2 opt-in and exact `xa-be-x64-leaf-u-assemble` acceptance. */
+// local
+function xaBeX64LeafUFinR(r: unknown, cSym: unknown, params: unknown, td0: unknown, tags: unknown, stkCls: unknown, win64P: unknown): unknown {
+  if ((r === null)) {
+    return null;
+  } else if ((al_truthy(win64P) && (al_vec_ref(r, 1n) === 2n) && (!al_truthy(xaBeLeafWin64T2P(td0))))) {
+    return sym("t2-refused");
+  } else {
+    return xaBeX64LeafUAssemble(cSym, params, r, td0, tags, stkCls);
+  }
+}
+
+/**
+ * Run one x86-64 leaf RA stage (`r0`/`r1`/`r2`) through exact `xa-be-x64-leaf-u-assemble` acceptance; on a spilling
+ * caller-stack stage whose first attempt fails assembly (e.g. `xa-be-leaf-promo-walk` rejected `r11` promotion),
+ * retry that stage with caller-stack `r11` spill forwarding suppressed (`no-stk11-p = t`).
+ */
+// local
+function xaBeX64LeafUTryStage(lfn: unknown, flbl: unknown, cSym: unknown, raTgt: unknown, td: unknown, plan: unknown, fixr: unknown, win64P: unknown, csP: unknown, memP: unknown, spillP: unknown, wits: unknown, params: unknown, td0: unknown, tags: unknown, stkCls: unknown): unknown {
+  const r0 = xaBeX64LeafUCloneCheckedEx(xaBeX64LeafUCompilePlanEx(lfn, flbl, cSym, raTgt, td, plan, null), flbl, cSym, fixr, win64P, csP, memP, spillP, wits);
+  const a0 = xaBeX64LeafUFinR(r0, cSym, params, td0, tags, stkCls, win64P);
+  if ((!(a0 === null))) {
+    return a0;
+  } else if (((!(stkCls === null)) && al_truthy(spillP))) {
+    return xaBeX64LeafUFinR(xaBeX64LeafUCloneCheckedEx(xaBeX64LeafUCompilePlanEx(lfn, flbl, cSym, raTgt, td, plan, true), flbl, cSym, fixr, win64P, csP, memP, spillP, wits), cSym, params, td0, tags, stkCls, win64P);
+  } else {
+    return null;
+  }
 }
 
 /**

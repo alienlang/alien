@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 141 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 144 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_x64_peep_al_has_copy_p/2, xa_be_x64_peep_al_del_copy_loop/4, xa_be_x64_peep_al_del_copy/3, xa_be_x64_peep_al_has_and_p/2, xa_be_x64_peep_al_del_and_loop/3, xa_be_x64_peep_al_del_and/3, xa_be_x64_peep_al_has_slot_reg_p/2, xa_be_x64_peep_al_del_slot_reg_loop/3, xa_be_x64_peep_al_del_slot_reg/3, xa_be_x64_peep_al_has_slot_off_p/2, xa_be_x64_peep_al_del_slot_off_loop/3, xa_be_x64_peep_al_del_slot_off/3, xa_be_x64_peep_al_del_slot_overlap/4, xa_be_x64_peep_skip_unref_lbls/2, xa_be_x64_peep_local_lbl_p/1, xa_be_x64_peep_label_info_r2/7, xa_be_x64_peep_def_lbl_span/4, xa_be_x64_peep_copy_root/3, xa_be_x64_peep_subst_ins/2, xa_be_x64_peep_base_flags_on_def/2, xa_be_x64_peep_flags_on_def/2, xa_be_x64_peep_const_set/3, xa_be_x64_peep_static_jcc/3, xa_be_x64_peep_branch_consts/3, xa_be_x64_peep_trim_dead_cmp/3, xa_be_x64_peep_skip_dead_to_lbl/1, xa_be_x64_peep_flag_sink_p/1, xa_be_x64_peep_flag_transp_p/1, xa_be_x64_peep_flags_dead_next_p/3, xa_be_x64_peep_leading_lbl_p/2, xa_be_x64_peep_overwrites_gpr_p/2, xa_be_x64_peep_trim_acc_lbl/2, xa_be_x64_peep_single_gpr_def_p/1, xa_be_x64_peep_fold_lea_load/2, xa_be_x64_peep_fold_lea_copy/2, xa_be_x64_peep_al_isect/3, xa_be_x64_peep_cfg_bm/1, xa_be_x64_peep_record_edge_ex/6, xa_be_x64_peep_rt_sv_p/1, xa_be_x64_peep_fold_leasib_load/2, xa_be_x64_peep_run_ex/12, xa_be_x64_peep_tsc_rw/5, xa_be_x64_peep_run_ex_tail/14, xa_be_x64_fold_trunc_imm/2, xa_be_x64_peep_arm_145/13, xa_be_x64_peep_arm_189/13, xa_be_x64_peep_run_ex_tail_b/14, xa_be_x64_peep_arm_0/13, xa_be_x64_peep_arm_1/13, xa_be_x64_peep_arm_2/13, xa_be_x64_peep_arm_5/13, xa_be_x64_peep_arm_14/13, xa_be_x64_sw_parse_leaf_cfg/4, xa_be_x64_sw_emit_leaf_cfg/4, xa_be_x64_pp_try_r2_ex3/8, xa_be_x64_pp_try_r2_ex/5, xa_be_x64_pp_try_r2/4, xa_be_x64_pp_r2_flags_dead_lt_p/3, xa_be_x64_pp_r2_dead_sr_p/5, xa_be_x64_pp_r2_loop_ex3/9, xa_be_x64_lv_fold_cmov_bool/8, xa_be_x64_lv_fold_bt_mask/8, xa_be_x64_pp_r2_pass_ex5/5, xa_be_x64_pp_r2_pass_ex4/4]).
 
@@ -240,10 +240,88 @@ xa_be_x64_peep_note_pred(M, Lbl, Fact) ->
         end
     end.
 
+%% True when `ins` is a positive caller-stack load `[rbp + >=16]` into scratch register `r11`.
+% local
+xa_be_x64_peep_stk_r11_load_p(Ins) ->
+    Op = al_car(Ins),
+    (((Op =:= 2) orelse (Op =:= 38) orelse (Op =:= 135)) andalso
+        (al_nth(1, Ins) =:= 11) andalso
+        (al_nth(2, Ins) =:= 5) andalso
+        is_number(al_nth(3, Ins)) andalso
+        (al_nth(3, Ins) >= 16)).
+
+%% True when `ins` is a straight-line in-place `r11` tag-conversion op emitted between a caller-stack load
+%% `[rbp + >=16]` and its private spill store `(3 5 off 11)`.
+% local
+xa_be_x64_peep_stk_r11_conv_p(Ins) ->
+    ((Ins =:= [34, 11, 3]) orelse
+        (Ins =:= [145, 32, 11, 11]) orelse
+        (Ins =:= [28, 11, 11]) orelse
+        (Ins =:= [10, 11, 0]) orelse
+        (Ins =:= [140, "ne", 11]) orelse
+        (Ins =:= [141, 11]) orelse
+        (Ins =:= [56, 11, 11])).
+
+%% Step caller-stack `r11` tracker across `ins`: 1..5 holds remaining conversion fuel after a caller-stack load,
+%% -1 marks a caller-stack `(3 5 off 11)` store immediately preceding a jump, and 0 resets on any other op.
+% local
+xa_be_x64_peep_stk_r11_step(Ins, St) ->
+    Op = al_car(Ins),
+    case ((Op =:= 50) orelse (Op =:= 51) orelse (Op =:= 191) orelse (Op =:= 267)) of
+        true -> St;
+        false -> case al_truthy(xa_be_x64_peep_stk_r11_load_p(Ins)) of
+            true -> 5;
+            false -> case ((St > 0) andalso
+                (Op =:= 3) andalso
+                (al_car(al_cdr(Ins)) =:= 5) andalso
+                (al_nth(2, Ins) < 0) andalso
+                (al_nth(3, Ins) =:= 11)) of
+                true -> -1;
+                false -> case ((St > 1) andalso al_truthy(xa_be_x64_peep_stk_r11_conv_p(Ins))) of
+                    true -> al_wrap((St - 1));
+                    false -> 0
+                end
+            end
+        end
+    end.
+
+%% Track the unique negative `[rbp + off]` caller-stack `r11` spill slot with zero subsequent private stack stores
+%% or negative-rbp address-takes (`0` when none or blocked); used by `xa-be-x64-peep-run-ex-tail` to allow `r11`
+%% promotion only when no later private store would force `xa-be-leaf-promo-walk` to reject it.
+% local
+xa_be_x64_peep_stk11_upd(Ins, St1, Allow) ->
+    case (St1 =:= -1) of
+        true -> Off = al_nth(2, Ins),
+        case (Allow =:= Off) of
+            true -> 0;
+            false -> Off
+        end;
+        false -> case (Allow =:= 0) of
+            true -> 0;
+            false -> Op = al_car(Ins),
+            case ((((Op =:= 3) orelse
+                        (Op =:= 39) orelse
+                        (Op =:= 96) orelse
+                        (Op =:= 136) orelse
+                        (Op =:= 142) orelse
+                        (Op =:= 144)) andalso
+                    (al_nth(1, Ins) =:= 5) andalso
+                    is_number(al_nth(2, Ins)) andalso
+                    (al_nth(2, Ins) < 0)) orelse
+                ((Op =:= 14) andalso
+                    (al_nth(2, Ins) =:= 5) andalso
+                    is_number(al_nth(3, Ins)) andalso
+                    (al_nth(3, Ins) < 0))) of
+                true -> 0;
+                false -> Allow
+            end
+        end
+    end.
+
 %% A single predecessor can supply either a slot store or a register copy, never both.
 % local
-xa_be_x64_peep_pred_fact(Ins) ->
-    case (Ins =:= nil orelse Ins =:= []) of
+xa_be_x64_peep_pred_fact(Ins, Stk11) ->
+    case ((Ins =:= nil orelse Ins =:= []) orelse (Stk11 =:= -1)) of
         true -> bad;
         false -> case ((al_car(Ins) =:= 3) andalso
             (al_car(al_cdr(Ins)) =:= 5) andalso
@@ -272,7 +350,7 @@ xa_be_x64_peep_label_info_r2(Xs, RefM, FlagM, Seen, BackM, PredM, PrevIns) ->
         false -> nil
     end,
     Res = case ((Rg =:= nil orelse Rg =:= []) orelse (al_wrap((al_cdr(Rg) - al_car(Rg))) > 65535)) of
-        true -> xa_be_x64_peep_label_info_m(Xs, RefM, FlagM, Seen, BackM, PredM, PrevIns);
+        true -> xa_be_x64_peep_label_info_m(Xs, RefM, FlagM, Seen, BackM, PredM, PrevIns, 0, 0);
         false ->
             xa_be_x64_peep_label_info_bs(
                 Xs,
@@ -284,14 +362,17 @@ xa_be_x64_peep_label_info_r2(Xs, RefM, FlagM, Seen, BackM, PredM, PrevIns) ->
                 Seen,
                 BackM,
                 PredM,
-                PrevIns
+                PrevIns,
+                0,
+                0
             )
     end,
     [
         al_nth(0, Res),
         al_nth(1, Res),
         al_nth(2, Res),
-        xa_be_x64_peep_cold_clobs(Xs, RefM, al_nth(3, Res))
+        xa_be_x64_peep_cold_clobs(Xs, RefM, al_nth(3, Res)),
+        al_nth(4, Res)
     ].
 
 %% `(lo . hi)` of the fixnum labels that label instructions of `xs` define, or nil when there are none.
@@ -331,10 +412,10 @@ xa_be_x64_peep_def_lbl_span(Xs, Lo, Hi, Found) ->
 %% (other labels go to the `seen` map).
 % local
 % !unique: Sb: !i64-vec
-% -spec xa_be_x64_peep_label_info_bs(any(), any(), any(), list(integer()), integer(), integer(), any(), any(), any(), any()) -> any().
-xa_be_x64_peep_label_info_bs(Xs, RefM, FlagM, Sb, Lo, Hi, Seen, BackM, PredM, PrevIns) ->
+% -spec xa_be_x64_peep_label_info_bs(any(), any(), any(), list(integer()), integer(), integer(), any(), any(), any(), any(), any(), any()) -> any().
+xa_be_x64_peep_label_info_bs(Xs, RefM, FlagM, Sb, Lo, Hi, Seen, BackM, PredM, PrevIns, Stk11, StkAllow) ->
     case (Xs =:= nil orelse Xs =:= []) of
-        true -> [RefM, FlagM, BackM, PredM];
+        true -> [RefM, FlagM, BackM, PredM, StkAllow];
         false ->
             Ins = al_car(Xs),
             Rest = al_cdr(Xs),
@@ -361,9 +442,24 @@ xa_be_x64_peep_label_info_bs(Xs, RefM, FlagM, Sb, Lo, Hi, Seen, BackM, PredM, Pr
                     end,
                     BackM,
                     PredM,
-                    nil
+                    nil,
+                    0,
+                    StkAllow
                 );
-                AlCase_1 when AlCase_1 =:= 51; AlCase_1 =:= 191; AlCase_1 =:= 267 -> xa_be_x64_peep_label_info_bs(Rest, RefM, FlagM, Sb, Lo, Hi, Seen, BackM, PredM, PrevIns);
+                AlCase_1 when AlCase_1 =:= 51; AlCase_1 =:= 191; AlCase_1 =:= 267 -> xa_be_x64_peep_label_info_bs(
+                    Rest,
+                    RefM,
+                    FlagM,
+                    Sb,
+                    Lo,
+                    Hi,
+                    Seen,
+                    BackM,
+                    PredM,
+                    PrevIns,
+                    Stk11,
+                    StkAllow
+                );
                 AlCase_2 when AlCase_2 =:= 5; AlCase_2 =:= 6; AlCase_2 =:= 7; AlCase_2 =:= 8 -> Jcc = (Op =< 6),
                 L_1 = case al_truthy(Jcc) of
                     true -> al_nth(2, Ins);
@@ -376,7 +472,7 @@ xa_be_x64_peep_label_info_bs(Xs, RefM, FlagM, Sb, Lo, Hi, Seen, BackM, PredM, Pr
                             L_1,
                             case al_truthy(Jcc) of
                                 true -> bad;
-                                false -> xa_be_x64_peep_pred_fact(PrevIns)
+                                false -> xa_be_x64_peep_pred_fact(PrevIns, Stk11)
                             end
                         );
                     false -> PredM
@@ -401,7 +497,9 @@ xa_be_x64_peep_label_info_bs(Xs, RefM, FlagM, Sb, Lo, Hi, Seen, BackM, PredM, Pr
                         false -> BackM
                     end,
                     Pred1,
-                    nil
+                    nil,
+                    0,
+                    StkAllow
                 );
                 AlCase_3 when AlCase_3 =:= 15; AlCase_3 =:= 16; AlCase_3 =:= 17; AlCase_3 =:= 47 -> L_2 = case (Op =< 16) of
                     true -> al_nth(2, Ins);
@@ -424,17 +522,33 @@ xa_be_x64_peep_label_info_bs(Xs, RefM, FlagM, Sb, Lo, Hi, Seen, BackM, PredM, Pr
                     Seen,
                     al_put(BackM, L_2, true),
                     Pred1_1,
-                    nil
+                    nil,
+                    0,
+                    0
                 );
-                _ -> xa_be_x64_peep_label_info_bs(Rest, RefM, FlagM, Sb, Lo, Hi, Seen, BackM, PredM, Ins)
+                _ -> St1 = xa_be_x64_peep_stk_r11_step(Ins, Stk11),
+                xa_be_x64_peep_label_info_bs(
+                    Rest,
+                    RefM,
+                    FlagM,
+                    Sb,
+                    Lo,
+                    Hi,
+                    Seen,
+                    BackM,
+                    PredM,
+                    Ins,
+                    St1,
+                    xa_be_x64_peep_stk11_upd(Ins, St1, StkAllow)
+                )
             end
     end.
 
 %% xa-be-x64-peep-label-info-r2 with every passed label in the `seen` map.
 % local
-xa_be_x64_peep_label_info_m(Xs, RefM, FlagM, Seen, BackM, PredM, PrevIns) ->
+xa_be_x64_peep_label_info_m(Xs, RefM, FlagM, Seen, BackM, PredM, PrevIns, Stk11, StkAllow) ->
     case (Xs =:= nil orelse Xs =:= []) of
-        true -> [RefM, FlagM, BackM, PredM];
+        true -> [RefM, FlagM, BackM, PredM, StkAllow];
         false ->
             Ins = al_car(Xs),
             Rest = al_cdr(Xs),
@@ -451,9 +565,11 @@ xa_be_x64_peep_label_info_m(Xs, RefM, FlagM, Seen, BackM, PredM, PrevIns) ->
                     al_put(Seen, L, true),
                     BackM,
                     PredM,
-                    nil
+                    nil,
+                    0,
+                    StkAllow
                 );
-                AlCase_1 when AlCase_1 =:= 51; AlCase_1 =:= 191; AlCase_1 =:= 267 -> xa_be_x64_peep_label_info_m(Rest, RefM, FlagM, Seen, BackM, PredM, PrevIns);
+                AlCase_1 when AlCase_1 =:= 51; AlCase_1 =:= 191; AlCase_1 =:= 267 -> xa_be_x64_peep_label_info_m(Rest, RefM, FlagM, Seen, BackM, PredM, PrevIns, Stk11, StkAllow);
                 AlCase_2 when AlCase_2 =:= 5; AlCase_2 =:= 6; AlCase_2 =:= 7; AlCase_2 =:= 8 -> Jcc = (Op =< 6),
                 L_1 = case al_truthy(Jcc) of
                     true -> al_nth(2, Ins);
@@ -466,7 +582,7 @@ xa_be_x64_peep_label_info_m(Xs, RefM, FlagM, Seen, BackM, PredM, PrevIns) ->
                             L_1,
                             case al_truthy(Jcc) of
                                 true -> bad;
-                                false -> xa_be_x64_peep_pred_fact(PrevIns)
+                                false -> xa_be_x64_peep_pred_fact(PrevIns, Stk11)
                             end
                         );
                     false -> PredM
@@ -484,7 +600,9 @@ xa_be_x64_peep_label_info_m(Xs, RefM, FlagM, Seen, BackM, PredM, PrevIns) ->
                         false -> BackM
                     end,
                     Pred1,
-                    nil
+                    nil,
+                    0,
+                    StkAllow
                 );
                 AlCase_3 when AlCase_3 =:= 15; AlCase_3 =:= 16; AlCase_3 =:= 17; AlCase_3 =:= 47 -> L_2 = case (Op =< 16) of
                     true -> al_nth(2, Ins);
@@ -504,9 +622,22 @@ xa_be_x64_peep_label_info_m(Xs, RefM, FlagM, Seen, BackM, PredM, PrevIns) ->
                     Seen,
                     al_put(BackM, L_2, true),
                     Pred1_1,
-                    nil
+                    nil,
+                    0,
+                    0
                 );
-                _ -> xa_be_x64_peep_label_info_m(Rest, RefM, FlagM, Seen, BackM, PredM, Ins)
+                _ -> St1 = xa_be_x64_peep_stk_r11_step(Ins, Stk11),
+                xa_be_x64_peep_label_info_m(
+                    Rest,
+                    RefM,
+                    FlagM,
+                    Seen,
+                    BackM,
+                    PredM,
+                    Ins,
+                    St1,
+                    xa_be_x64_peep_stk11_upd(Ins, St1, StkAllow)
+                )
             end
     end.
 
@@ -1356,41 +1487,23 @@ xa_be_x64_peep_feeds_fx_guard_p(D, Xs, Fuel) ->
 %% Forward streaming x86-64 peephole with constant-reg propagation (`const-m`), copy propagation (including
 %% exact intersection across forward-only local CFG edges via `back-m`/`edge-cm`), redundant cmp/test/mov/reload/store
 %% elimination, 3-op mov+add/lea+add -> lea/lea-sib, lea-sib+load -> SIB load, lea-rip+mov-rm -> mov-rrip, and branch cleanup.
-%% True when `r11` was just loaded from a positive caller-stack slot `[rbp + >=16]` within the last `steps` emitted ops
-%% AND the private spill slot `[rbp + off]` has >= 2 loads in `rem` (so the store stays alive and `r11` must stay dead
-%% after the store for Wave 4A-3 spilled-home verification, while single-use slots still promote cleanly to `r11`).
+%% True when `r11` holds a positive caller-stack load `[rbp + >=16]` (possibly followed by straight-line `r11`
+%% tag-conversion ops and debug/alignment markers) immediately before `(3 5 off 11)`. Suppressing `(off . 11)`
+%% from `slot-m` keeps `r11` dead after the spill store for Wave 4A-3 verification and prevents deleting
+%% `(3 5 off 11)` when `xa-be-leaf-remap-stk-desc-body-ex` (`xa-be-leaf-promo-walk`) rejects scratch promotion.
 % local
-xa_be_x64_peep_slot_multi_load_p(Xs, Off, Cnt) ->
-    case (Cnt >= 2) of
-        true -> true;
-        false -> case (Xs =:= nil orelse Xs =:= []) of
-            true -> nil;
-            false -> X = al_car(Xs),
-            Op = al_car(X),
-            case ((Op =:= 2) andalso (al_nth(2, X) =:= 5) andalso (al_nth(3, X) =:= Off)) of
-                true -> xa_be_x64_peep_slot_multi_load_p(al_cdr(Xs), Off, al_wrap((Cnt + 1)));
-                false -> xa_be_x64_peep_slot_multi_load_p(al_cdr(Xs), Off, Cnt)
-            end
-        end
-    end.
-
-% local
-xa_be_x64_peep_stk_r11_p(Xs, Steps, Rem, Off) ->
+xa_be_x64_peep_stk_r11_p(Xs, Steps) ->
     case ((Xs =:= nil orelse Xs =:= []) orelse (Steps =< 0)) of
         true -> nil;
         false -> X = al_car(Xs),
         Op = al_car(X),
-        case (Op =:= 50) of
-            true -> xa_be_x64_peep_stk_r11_p(al_cdr(Xs), Steps, Rem, Off);
-            false -> case (((Op =:= 2) orelse (Op =:= 38) orelse (Op =:= 135)) andalso
-                (al_nth(1, X) =:= 11) andalso
-                (al_nth(2, X) =:= 5) andalso
-                is_number(al_nth(3, X)) andalso
-                (al_nth(3, X) >= 16)) of
-                true -> xa_be_x64_peep_slot_multi_load_p(Rem, Off, 0);
-                false -> case ((Op =:= 0) orelse (Op =:= 5) orelse (Op =:= 6) orelse (Op =:= 7) orelse (Op =:= 8)) of
-                    true -> nil;
-                    false -> xa_be_x64_peep_stk_r11_p(al_cdr(Xs), al_wrap((Steps - 1)), Rem, Off)
+        case ((Op =:= 50) orelse (Op =:= 51) orelse (Op =:= 191) orelse (Op =:= 267)) of
+            true -> xa_be_x64_peep_stk_r11_p(al_cdr(Xs), Steps);
+            false -> case al_truthy(xa_be_x64_peep_stk_r11_load_p(X)) of
+                true -> true;
+                false -> case al_truthy(xa_be_x64_peep_stk_r11_conv_p(X)) of
+                    true -> xa_be_x64_peep_stk_r11_p(al_cdr(Xs), al_wrap((Steps - 1)));
+                    false -> nil
                 end
             end
         end
@@ -1632,7 +1745,18 @@ xa_be_x64_peep_run_ex_tail(Ins, Op, R1, RefM, SafeSlotMin, HasJtblP, CopyM, AndM
                             true -> nil;
                             false -> xa_be_x64_peep_al_del_slot_overlap(Off, 8, SlotM, nil)
                         end,
-                        Sm1 = case ((R =:= 5) orelse ((R =:= 11) andalso al_truthy(xa_be_x64_peep_stk_r11_p(Acc, 6, R1, Off)))) of
+                        Stk11Block = case (R =:= 11) of
+                            true ->
+                                case al_truthy(xa_be_x64_peep_stk_r11_p(Acc, 5)) of
+                                    true ->
+                                        (not ((is_tuple(BackM) andalso element(1, BackM) =:= al_vec) andalso
+    (al_len(BackM) > 5) andalso
+    (Off =:= al_at(BackM, 5))));
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end,
+                        Sm1 = case ((R =:= 5) orelse al_truthy(Stk11Block)) of
                             true -> Sm0;
                             false -> al_cons(al_cons(Off, R), Sm0)
                         end,
