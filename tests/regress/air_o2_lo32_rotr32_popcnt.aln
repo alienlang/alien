@@ -70,6 +70,57 @@
            (nv (fxor (u8-vec-ref b bi) (fxshl 1 (fxand p 7)))))
       (set-u8-bits (u8-vec-set b bi nv) (fx+ p 1) n))))
 
+;; Direct unboxed i64-vec copy + popcnt (covers wide 64-bit lanes >= 2^60 and negative lanes).
+(def- copy-popcnt-i64v ((src i64-vec) (dst !i64-vec) (i i64) (n i64) (acc i64)) -> (list any)
+  (if (fx>= i n) (list dst acc)
+    (let ((x (i64-vec-ref src i)))
+      (copy-popcnt-i64v src (i64-vec-set dst i x) (fx+ i 1) n (fx+ acc (i64-popcnt x))))))
+
+;; Pure-fixnum param feeding a downstream u64 join consumed only by i64-popcnt (q stays unboxed, p stays fixnum).
+(def- fix-param-u64-join ((flag bool) (flag2 bool) (x i64)) -> i64
+  (let* ((p (if flag 209 211))
+         (q (if flag2 p (u64+ (u64 x) (u64 5)))))
+    (i64-popcnt q)))
+
+;; Pure-fixnum block param alongside i64-popcnt (must stay boxed fixnum without rt_w1d_u64_to_val).
+(def- fix-param-u64-diamond ((flag bool) (flag2 bool) (x i64)) -> i64
+  (let* ((p (if flag 209 211))
+         (q (if flag2 p (u64+ (u64 x) (u64 5))))
+         (r (if (fixnump q) q 0)))
+    (fx+ r (i64-popcnt x))))
+
+;; Copy one lane through `rt_fbip_i64_vec_set` (elided raw load -> cold `rt_i64_to_val` when `dst` is non-writable).
+(def- copy-one-fbip ((src i64-vec) (dst !i64-vec) (idx i64)) -> !i64-vec
+  (i64-vec-set dst 0 (i64-vec-ref src idx)))
+
+;; Force cold writability fallback (`rt_i64_to_val` -> `rt_fbip_i64_vec_set`) on one lane via fresh outer dst in `with-arena`.
+(def- copy-cold-one ((src i64-vec) (idx i64)) -> i64-vec
+  (let (((dst !i64-vec) (i64-vec-make 1 0)))
+    (with-arena (copy-one-fbip src dst idx))))
+
+;; Verify cold fallback preserves every boundary lane (0, -1, INT64_MIN/MAX, +/-2^60 cutoffs, alternating bits).
+(def- check-cold-wide ((src i64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((equal (i64-vec-ref (copy-cold-one src i) 0) (i64-vec-ref src i))
+     (check-cold-wide src (fx+ i 1) n))
+    (t nil)))
+
+;; Build boundary vector covering +/-2^60 cutoffs, INT64_MIN/MAX, and alternating bits for cold-box verification.
+(def- mk-cold-bounds () -> i64-vec
+  (let* (((v !i64-vec) (i64-vec-make 10 0))
+         ((v !i64-vec) (i64-vec-set v 0 0))
+         ((v !i64-vec) (i64-vec-set v 1 -1))
+         ((v !i64-vec) (i64-vec-set v 2 -9223372036854775808))
+         ((v !i64-vec) (i64-vec-set v 3 9223372036854775807))
+         ((v !i64-vec) (i64-vec-set v 4 1152921504606846975))
+         ((v !i64-vec) (i64-vec-set v 5 1152921504606846976))
+         ((v !i64-vec) (i64-vec-set v 6 -1152921504606846976))
+         ((v !i64-vec) (i64-vec-set v 7 -1152921504606846977))
+         ((v !i64-vec) (i64-vec-set v 8 6148914691236517205))
+         ((v !i64-vec) (i64-vec-set v 9 -6148914691236517206)))
+    v))
+
 ;; Sum all bytes of u8-vec.
 (def- sum-u8v ((b u8-vec) (i i64) (n i64) (acc i64)) -> i64
   (if (fx>= i n) acc (sum-u8v b (fx+ i 1) n (fx+ acc (u8-vec-ref b i)))))
@@ -85,5 +136,14 @@
          (ub (set-u8-bits (u8-vec-make 8 0) 0 64))
          (us (sum-u8v ub 0 8 0))
          (t-hi (try1 (lambda () (u8-vec-set (u8-vec-make 2 0) 0 (hide 256)))))
-         (t-lo (try1 (lambda () (u8-vec-set (u8-vec-make 2 0) 0 (hide -1))))))
-    (list (equal v vc) bs rc dh oh nc us t-hi t-lo)))
+         (t-lo (try1 (lambda () (u8-vec-set (u8-vec-make 2 0) 0 (hide -1)))))
+         (cp (copy-popcnt-i64v v (i64-vec-make 70 0) 0 70 0))
+         (cb (mk-cold-bounds))
+         (cc (check-cold-wide cb 0 10))
+         (jp (list (fix-param-u64-join (hide t) (hide t) 7)
+                   (fix-param-u64-join (hide nil) (hide t) 7)
+                   (fix-param-u64-join (hide t) (hide nil) 7)))
+         (dp (list (fix-param-u64-diamond (hide t) (hide t) 7)
+                   (fix-param-u64-diamond (hide nil) (hide t) 7)
+                   (fix-param-u64-diamond (hide t) (hide nil) 7))))
+    (list (equal v vc) bs rc dh oh nc us t-hi t-lo dp (equal v (car cp)) (cadr cp) jp cc)))

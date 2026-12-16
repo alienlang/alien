@@ -1587,7 +1587,7 @@ pub fn xa_air_h2l_emit_packed_set_direct(ek: Val, args: Val, dst: Val, st: Val) 
         let bx = xa_air_h2l_box_f64_to(uv_x, None, None, None, st);
         xa_air_h2l_emit_dst(dst, "val", "call.rt", vec![nth(0, args), v, idx, vec![sym("var"), head(bx)]], None, tail(bx))
     } else if (!u64_x.is_none()) {
-        let bx = xa_air_h2l_emit_fresh("val", "call.rt", vec![vec![sym("imm-sym"), "rt_w1d_i64_to_val"], vec![sym("var"), u64_x]], st);
+        let bx = xa_air_h2l_emit_fresh("val", "call.rt", vec![vec![sym("imm-sym"), "rt_i64_to_val"], vec![sym("var"), u64_x]], st);
         xa_air_h2l_emit_dst(dst, "val", "call.rt", vec![nth(0, args), v, idx, vec![sym("var"), head(bx)]], None, tail(bx))
     } else {
         xa_air_h2l_emit_dst(dst, "val", "call.rt", args, None, st)

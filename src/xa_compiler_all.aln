@@ -39821,7 +39821,7 @@
            (list (nth 0 args) v idx (list 'var (car bx))) nil (cdr bx))))
       ((not (null u64-x))
        (let ((bx (xa-air-h2l-emit-fresh "val" "call.rt"
-                   (list (list 'imm-sym "rt_w1d_i64_to_val") (list 'var u64-x)) st)))
+                   (list (list 'imm-sym "rt_i64_to_val") (list 'var u64-x)) st)))
          (xa-air-h2l-emit-dst dst "val" "call.rt"
            (list (nth 0 args) v idx (list 'var (car bx))) nil (cdr bx))))
       (t (xa-air-h2l-emit-dst dst "val" "call.rt" args nil st)))))
@@ -48466,7 +48466,7 @@
                      (list (nth 0 args) v idx (list 'var (car bx))) (cdr bx))))
                 ((not (null u64-x))
                  (let ((bx (xa-air-h2l-emit-fresh "val" "call.rt"
-                             (list (list 'imm-sym "rt_w1d_i64_to_val") (list 'var u64-x)) s9)))
+                             (list (list 'imm-sym "rt_i64_to_val") (list 'var u64-x)) s9)))
                    (xa-air-h2l-emit-fresh "val" "call.rt"
                      (list (nth 0 args) v idx (list 'var (car bx))) (cdr bx))))
                 (t (xa-air-h2l-emit-fresh "val" "call.rt" args s9))))
@@ -463673,6 +463673,63 @@ gI U2 ^ !gI0 xA8w
   (let ((r (xa-word-u64-edge-prune blocks 1 nb emap subst def-blk canon-set ucands valtbl dkmap nil)))
     (if (cdr r) (xa-word-u64-edge-fix blocks nb emap subst def-blk canon-set (car r) valtbl dkmap) (car r))))
 
+;; True when edge list `edges` passes at least one real 64-bit value (BigInt `'big` constant, `canon-set` producer,
+;; or an already-seeded param in `real`) at parameter index `j`.
+(def- xa-word-u64-edges-real-p (edges j subst canon-set real valtbl blocks dkmap)
+  (if (null edges)
+    nil
+    (let* ((a (nth j (cdr (car edges))))
+           (cc (xa-word-u64-const-canon a valtbl blocks dkmap)))
+      (cond
+        ((eq cc 'big) t)
+        ((and (eq (xa-air-v-op-tag a) 'var)
+              (let ((rv (xa-air-h2l-resolve-var (xa-air-v-op-arg1 a) subst 0)))
+                (or (xa-sb-has-p rv canon-set) (xa-sb-has-p rv real))))
+         t)
+        (t (xa-word-u64-edges-real-p (cdr edges) j subst canon-set real valtbl blocks dkmap))))))
+
+;; One least-fixpoint pass adding `ucands` params fed by a real 64-bit producer or seeded param into `real`.
+(def- xa-word-u64-real-step-ps (ps j edges subst canon-set ucands real valtbl blocks dkmap chg)
+  (if (null ps)
+    (cons real chg)
+    (let ((pnm (nth 0 (car ps))))
+      (if (and (xa-sb-has-p pnm ucands) (not (xa-sb-has-p pnm real))
+               (xa-word-u64-edges-real-p edges j subst canon-set real valtbl blocks dkmap))
+        (xa-word-u64-real-step-ps (cdr ps) (fx+ j 1) edges subst canon-set ucands (xa-sb-put pnm t real) valtbl blocks dkmap t)
+        (xa-word-u64-real-step-ps (cdr ps) (fx+ j 1) edges subst canon-set ucands real valtbl blocks dkmap chg)))))
+
+;; Walk blocks `b..nb-1` for one least-fixpoint pass of real-u64 parameter reachability.
+(def- xa-word-u64-real-step (blocks b nb emap subst canon-set ucands real valtbl dkmap chg)
+  (if (fx>= b nb)
+    (cons real chg)
+    (let* ((blk (vec-ref blocks b))
+           (ps (xa-air-blk-params blk))
+           (edges (xa-sb-get-val (xa-air-blk-name blk) emap))
+           (r (if (and (pairp ps) (pairp edges))
+                (xa-word-u64-real-step-ps ps 0 edges subst canon-set ucands real valtbl blocks dkmap chg)
+                (cons real chg))))
+      (xa-word-u64-real-step blocks (fx+ b 1) nb emap subst canon-set ucands (car r) valtbl dkmap (cdr r)))))
+
+;; Least-fixpoint set of `ucands` params transitively fed by a `'big` constant or `canon-set` producer.
+(def- xa-word-u64-real-fix (blocks nb emap subst canon-set ucands real valtbl dkmap)
+  (let ((r (xa-word-u64-real-step blocks 1 nb emap subst canon-set ucands real valtbl dkmap nil)))
+    (if (cdr r)
+      (xa-word-u64-real-fix blocks nb emap subst canon-set ucands (car r) valtbl dkmap)
+      (car r))))
+
+;; Partition `u0` keys `ks` into `(uc1 . fixp)`: params in `real` keep their block id in `uc1`, others enter `fixp`.
+(def- xa-word-u64-split-real (ks u0 real uc1 fixp)
+  (if (null ks)
+    (cons uc1 fixp)
+    (let ((k (car ks)))
+      (if (xa-sb-has-p k real)
+        (xa-word-u64-split-real (cdr ks) u0 real (xa-sb-put k (xa-sb-get-val k u0) uc1) fixp)
+        (xa-word-u64-split-real (cdr ks) u0 real uc1 (xa-sb-put k t fixp))))))
+
+;; Record proven non-negative constant-only fixnum block params `ks` as `"fix"` in `kmap`.
+(def- xa-word-u64-mark-fixp (ks kmap)
+  (if (null ks) kmap (xa-word-u64-mark-fixp (cdr ks) (xa-sb-put (car ks) "fix" kmap))))
+
 ;; Collect every candidate param in `ucands` used boxed in `stk` into `acc` (either `bad` outside `er` or per-block `bm`).
 (def xa-word-u64-mark-box (stk subst ucands acc)
   (if (null stk)
@@ -463782,10 +463839,8 @@ gI U2 ^ !gI0 xA8w
     (reverse acc)
     (xa-word-u64-filter-names (cdr ps) kset (if (xa-sb-has-p (car ps) kset) (cons (car ps) acc) acc))))
 
-;; True when edge argument `a` entering a box-reaching parameter (`need`) preserves `eq` identity without a memo:
-;; fixnum constant (`< 2^60`, immediate), another kept param, or an elided canonical producer (not in `mb`).
-;; Rejects `>= 2^60` static BigInt constants and non-elided producers whose pre-existing heap box could be `eq`-compared.
-(def xa-word-u64-eq-edge-ok-p (a subst canon-set kset mb valtbl blocks dkmap)
+;; True when edge arg `a` entering a box-reaching param preserves `eq` identity (`'fix`, `fixp`, `kset`, or elided prod).
+(def xa-word-u64-eq-edge-ok-p (a subst canon-set kset fixp mb valtbl blocks dkmap)
   (let ((cc (xa-word-u64-const-canon a valtbl blocks dkmap)))
     (cond
       ((eq cc 'fix) t)
@@ -463793,49 +463848,50 @@ gI U2 ^ !gI0 xA8w
       ((not (eq (xa-air-v-op-tag a) 'var)) nil)
       (t
        (let ((rv (xa-air-h2l-resolve-var (xa-air-v-op-arg1 a) subst 0)))
-         (or (xa-sb-has-p rv kset) (and (xa-sb-has-p rv canon-set) (not (xa-sb-has-p rv mb)))))))))
+         (or (xa-sb-has-p rv kset) (xa-sb-has-p rv fixp)
+             (and (xa-sb-has-p rv canon-set) (not (xa-sb-has-p rv mb)))))))))
 
 ;; True when every incoming edge at param index `j` passes an `eq`-safe argument.
-(def xa-word-u64-eq-edges-ok (edges j subst canon-set kset mb valtbl blocks dkmap)
+(def xa-word-u64-eq-edges-ok (edges j subst canon-set kset fixp mb valtbl blocks dkmap)
   (cond
     ((null edges) t)
-    ((xa-word-u64-eq-edge-ok-p (nth j (cdr (car edges))) subst canon-set kset mb valtbl blocks dkmap)
-     (xa-word-u64-eq-edges-ok (cdr edges) j subst canon-set kset mb valtbl blocks dkmap))
+    ((xa-word-u64-eq-edge-ok-p (nth j (cdr (car edges))) subst canon-set kset fixp mb valtbl blocks dkmap)
+     (xa-word-u64-eq-edges-ok (cdr edges) j subst canon-set kset fixp mb valtbl blocks dkmap))
     (t nil)))
 
 ;; Prune any parameter in `need` (kept params reaching a box event) that receives an edge violating `eq`-identity.
-(def xa-word-u64-eq-prune-blks (blocks b nb emap subst canon-set need kset mb valtbl dkmap chg)
+(def xa-word-u64-eq-prune-blks (blocks b nb emap subst canon-set need kset fixp mb valtbl dkmap chg)
   (if (fx>= b nb)
     (cons kset chg)
     (let* ((blk (vec-ref blocks b))
            (ps (xa-air-blk-params blk))
            (edges (xa-sb-get-val (xa-air-blk-name blk) emap))
            (r (if (and (pairp ps) (pairp edges))
-                (xa-word-u64-eq-prune-ps ps 0 edges subst canon-set need kset mb valtbl blocks dkmap chg)
+                (xa-word-u64-eq-prune-ps ps 0 edges subst canon-set need kset fixp mb valtbl blocks dkmap chg)
                 (cons kset chg))))
-      (xa-word-u64-eq-prune-blks blocks (fx+ b 1) nb emap subst canon-set need (car r) mb valtbl dkmap (cdr r)))))
+      (xa-word-u64-eq-prune-blks blocks (fx+ b 1) nb emap subst canon-set need (car r) fixp mb valtbl dkmap (cdr r)))))
 
 ;; Check parameters of one block against `need` and `eq`-safety.
-(def xa-word-u64-eq-prune-ps (ps j edges subst canon-set need kset mb valtbl blocks dkmap chg)
+(def xa-word-u64-eq-prune-ps (ps j edges subst canon-set need kset fixp mb valtbl blocks dkmap chg)
   (if (null ps)
     (cons kset chg)
     (let ((pnm (nth 0 (car ps))))
       (if (or (not (xa-sb-has-p pnm need)) (not (xa-sb-has-p pnm kset))
-              (xa-word-u64-eq-edges-ok edges j subst canon-set kset mb valtbl blocks dkmap))
-        (xa-word-u64-eq-prune-ps (cdr ps) (fx+ j 1) edges subst canon-set need kset mb valtbl blocks dkmap chg)
-        (xa-word-u64-eq-prune-ps (cdr ps) (fx+ j 1) edges subst canon-set need (del kset pnm) mb valtbl blocks dkmap t)))))
+              (xa-word-u64-eq-edges-ok edges j subst canon-set kset fixp mb valtbl blocks dkmap))
+        (xa-word-u64-eq-prune-ps (cdr ps) (fx+ j 1) edges subst canon-set need kset fixp mb valtbl blocks dkmap chg)
+        (xa-word-u64-eq-prune-ps (cdr ps) (fx+ j 1) edges subst canon-set need (del kset pnm) fixp mb valtbl blocks dkmap t)))))
 
 ;; Iterate `must-box` + `eq`-identity pruning to fixpoint; returns `(kset . mb)`.
-(def xa-word-u64-eq-fix (blocks nb emap subst def-blk canon-set signed-set kmap bpm valtbl dkmap deps rets mat mbox kset)
+(def xa-word-u64-eq-fix (blocks nb emap subst def-blk canon-set signed-set kmap bpm valtbl dkmap deps rets mat mbox kset fixp)
   (let* ((mb (xa-word-u64-scan-elide blocks 0 nb valtbl subst def-blk canon-set signed-set kmap kset bpm mbox))
          (need0 (xa-air-h2l-fp-mat-cands (map-keys mat) mat rets))
          (need (if (fx= (map-len kset) 0) (map)
                  (xa-air-h2l-fp-memo-fix (map-keys kset) deps kset (xa-air-h2l-fp-only-kept (map-keys need0) kset (map)))))
          (pr (if (fx= (map-len need) 0) (cons kset nil)
-               (xa-word-u64-eq-prune-blks blocks 1 nb emap subst canon-set need kset mb valtbl dkmap nil))))
+               (xa-word-u64-eq-prune-blks blocks 1 nb emap subst canon-set need kset fixp mb valtbl dkmap nil))))
     (if (cdr pr)
       (xa-word-u64-eq-fix blocks nb emap subst def-blk canon-set signed-set kmap bpm valtbl dkmap deps rets mat mbox
-        (xa-air-h2l-fp-prune-fix deps (car pr)))
+        (xa-air-h2l-fp-prune-fix deps (car pr)) fixp)
       (cons kset mb))))
 
 ;; Assign fresh raw `i64` parameter names for every selected `u64` parameter in `names`; returns `(uconv . st)`.
@@ -463924,12 +463980,18 @@ gI U2 ^ !gI0 xA8w
            (def-blk (nth 0 pi)) (canon-set (nth 1 pi)) (cands (nth 2 pi)) (signed-set (nth 3 pi))
            (bpm (xa-air-h2l-fp-bparams blocks 0 nb (map)))
            (uc0 (if has-reg (map) (xa-word-u64-param-cands blocks 1 nb (car escan) (cdr escan) fp-conv (map))))
-           (uc1 (if (fx= (map-len uc0) 0) uc0
-                  (xa-word-u64-edge-fix blocks nb (car escan) subst def-blk canon-set uc0 valtbl dkmap)))
+           (u0 (if (fx= (map-len uc0) 0) uc0
+                 (xa-word-u64-edge-fix blocks nb (car escan) subst def-blk canon-set uc0 valtbl dkmap)))
+           (sp (if (fx= (map-len u0) 0)
+                 (cons u0 (map))
+                 (xa-word-u64-split-real (map-keys u0) u0
+                   (xa-word-u64-real-fix blocks nb (car escan) subst canon-set u0 (map) valtbl dkmap) (map) (map))))
+           (uc1 (car sp)) (fixp (cdr sp))
+           (kmap1 (if (fx= (map-len fixp) 0) kmap (xa-word-u64-mark-fixp (map-keys fixp) kmap)))
            (sr (if (fx= (map-len uc1) 0)
                  (list (map) (map) (map) (map) (map))
                  (let* ((er (xa-air-h2l-fp-er blocks nb (cdr escan) (map)))
-                        (ur (xa-word-u64-scan-puses blocks 0 nb subst valtbl uc1 kmap bpm er (map) (map) (map) (map) (map)))
+                        (ur (xa-word-u64-scan-puses blocks 0 nb subst valtbl uc1 kmap1 bpm er (map) (map) (map) (map) (map)))
                         (mat (nth 3 ur)) (r1 (nth 4 ur))
                         (us (map-keys (xa-air-l-rcc-name-set (map-keys r1) (xa-air-l-rcc-name-set (map-keys mat) (map)))))
                         (bm (if (null us) (cons (nth 0 ur) (map))
@@ -463937,12 +463999,13 @@ gI U2 ^ !gI0 xA8w
                         (k0 (xa-air-h2l-fp-prune-fix (nth 1 ur)
                               (xa-air-h2l-fp-keep (map-keys uc1) (car bm) (nth 1 ur) (map)))))
                    (list k0 (nth 1 ur) (nth 2 ur) mat (cdr bm)))))
-           (eqr (xa-word-u64-eq-fix blocks nb (car escan) subst def-blk canon-set signed-set kmap bpm valtbl dkmap
-                  (nth 1 sr) (nth 2 sr) (nth 3 sr) (nth 4 sr) (nth 0 sr)))
+           (eqr (xa-word-u64-eq-fix blocks nb (car escan) subst def-blk canon-set signed-set kmap1 bpm valtbl dkmap
+                  (nth 1 sr) (nth 2 sr) (nth 3 sr) (nth 4 sr) (nth 0 sr) fixp))
            (kset (car eqr)) (mb (cdr eqr))
            (umat (if (fx= (map-len kset) 0) (map) (xa-word-u64-filter-umat (map-keys (nth 3 sr)) (nth 3 sr) kset (map))))
            (elide (xa-air-h2l-build-elide-set cands mb (map)))
-           (st1 (xa-air-h2l-st-set-elideu64 st elide)))
+           (st0k (if (fx= (map-len fixp) 0) st (xa-air-h2l-st-set-kinds st kmap1 (xa-air-h2l-st-dkmap st))))
+           (st1 (xa-air-h2l-st-set-elideu64 st0k elide)))
       (if (fx= (map-len kset) 0)
         (cons nil st1)
         (let* ((nr (xa-word-u64-param-names (map-keys kset) (map) st1))

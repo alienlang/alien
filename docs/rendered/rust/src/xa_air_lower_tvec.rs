@@ -925,7 +925,7 @@ pub fn xa_air_h2l_emit_packed_set(ek: Val, args: Val, known_v: Val, known_i: Val
         let bx = xa_air_h2l_emit_fresh(
             "val",
             "call.rt",
-            vec![vec![sym("imm-sym"), "rt_w1d_i64_to_val"], vec![sym("var"), u64_x]],
+            vec![vec![sym("imm-sym"), "rt_i64_to_val"], vec![sym("var"), u64_x]],
             s9
         );
         xa_air_h2l_emit_fresh(
