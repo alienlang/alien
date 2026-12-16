@@ -1060,9 +1060,11 @@
             ($x12 (and bm (shl 1 i))
               ($x8
                 (sb (+ (+ tc 72704) (shl i 4)) meta (load i64 (i64->ptr sb) 8))
-                ($x9 (prev (load i64 (i64->ptr sb) 0))
-                  ($x50 sb 0 (nil))
-                  (call-void "rt_lib_drop_idle_if_ten" tc prev 7))
+                (impl (wasm32 ($x50 sb 0 (nil)))
+                  (portable
+                    ($x9 (prev (load i64 (i64->ptr sb) 0))
+                      ($x50 sb 0 (nil))
+                      (call-void "rt_lib_drop_idle_if_ten" tc prev 7))))
                 ($x45 sb 8 (or (and meta -5) 2))
                 (set! lm (and lm (xor (shl 1 i) -1)))))
             (set! i (+ i 1)))
@@ -1131,9 +1133,11 @@
                     (while (< ai depth)
                       ($x9 (ent (+ arr (shl ai 5))) ($x45 ent 16 (or (load i64 (i64->ptr ent) 16) 1)))
                       (set! ai (+ ai 1))))))
-              ($x9 (prev (load i64 (i64->ptr sb) 0))
-                ($x50 sb 0 v)
-                (call-void "rt_lib_drop_idle_if_ten" tc prev (val->i64 v)))
+              (impl (wasm32 ($x50 sb 0 v))
+                (portable
+                  ($x9 (prev (load i64 (i64->ptr sb) 0))
+                    ($x50 sb 0 v)
+                    (call-void "rt_lib_drop_idle_if_ten" tc prev (val->i64 v)))))
               (ret (fix-word 8)))))))))
 
 ;; Per-thread R1 library handle busy-transition, poison, free, and status-query primitives.
@@ -1174,9 +1178,11 @@
                     (while (< ai depth)
                       ($x9 (ent (+ arr (shl ai 5))) ($x45 ent 16 (or (load i64 (i64->ptr ent) 16) 1)))
                       (set! ai (+ ai 1))))))
-              ($x9 (prev (load i64 (i64->ptr sb) 0))
-                ($x50 sb 0 v)
-                (call-void "rt_lib_drop_idle_if_ten" tc prev (val->i64 v)))
+              (impl (wasm32 ($x50 sb 0 v))
+                (portable
+                  ($x9 (prev (load i64 (i64->ptr sb) 0))
+                    ($x50 sb 0 v)
+                    (call-void "rt_lib_drop_idle_if_ten" tc prev (val->i64 v)))))
               ($x45 sb 8 (and meta -5))
               ($x45 (+ tc 73704) 0 (and ($x6 (+ tc 73704) 0) (xor (shl 1 slot) -1)))
               (ret (fix-word 8)))))))
@@ -1193,9 +1199,11 @@
             ($x8
               (sb (+ (+ tc 72704) (shl slot 4)) meta (load i64 (i64->ptr sb) 8))
               ($x14 (or (== (and meta 1) 0) (!= ($x21 meta 8 281474976710655) wgen)) (fix-word 0))
-              ($x9 (prev (load i64 (i64->ptr sb) 0))
-                ($x50 sb 0 (nil))
-                (call-void "rt_lib_drop_idle_if_ten" tc prev 7))
+              (impl (wasm32 ($x50 sb 0 (nil)))
+                (portable
+                  ($x9 (prev (load i64 (i64->ptr sb) 0))
+                    ($x50 sb 0 (nil))
+                    (call-void "rt_lib_drop_idle_if_ten" tc prev 7))))
               ($x45 sb 8 (or (and meta -5) 2))
               ($x45 (+ tc 73696) 0 (and (load i64 (i64->ptr (+ tc 73696)) 0) (xor (shl 1 slot) -1)))
               ($x45 (+ tc 73704) 0 (and ($x6 (+ tc 73704) 0) (xor (shl 1 slot) -1)))
@@ -1213,9 +1221,11 @@
             ($x8
               (sb (+ (+ tc 72704) (shl slot 4)) meta (load i64 (i64->ptr sb) 8))
               ($x14 (or (== (and meta 1) 0) (!= (and meta 4) 0) (!= ($x21 meta 8 281474976710655) wgen)) (fix-word 0))
-              ($x9 (prev (load i64 (i64->ptr sb) 0))
-                ($x50 sb 0 (nil))
-                (call-void "rt_lib_drop_idle_if_ten" tc prev 7))
+              (impl (wasm32 ($x50 sb 0 (nil)))
+                (portable
+                  ($x9 (prev (load i64 (i64->ptr sb) 0))
+                    ($x50 sb 0 (nil))
+                    (call-void "rt_lib_drop_idle_if_ten" tc prev 7))))
               ($x45 sb 8 (and meta -8))
               ($x45 (+ tc 73696) 0 (and (load i64 (i64->ptr (+ tc 73696)) 0) (xor (shl 1 slot) -1)))
               (ret (fix-word 8)))))))

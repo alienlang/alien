@@ -2889,7 +2889,7 @@ function xalExtEnsureObj(target: string, topoIdxs: readonly bigint[], fvec: read
 /** Build deterministic JSON link plan sidecar for iOS, iOS-Sim, or Win64 cached static libraries. */
 // local
 function xalExtLinkPlanJson(target: string, outPath: string, objPath: string, parseHits: bigint, parseMisses: bigint, objHit: boolean, dbgP: boolean): string {
-  const cmd = (al_equal(target, "aarch64-apple-ios") ? ["clang", "-arch", "arm64", "-mios-version-min=17.0", "-Wl,-dead_strip", outPath] : (al_equal(target, "aarch64-apple-ios-sim") ? ["clang", "-arch", "arm64", "-mios-simulator-version-min=17.0", "-Wl,-dead_strip", outPath] : (al_truthy(dbgP) ? [
+  const cmd = (al_equal(target, "aarch64-apple-ios") ? ["clang", "-arch", "arm64", "-mios-version-min=16.0", "-Wl,-dead_strip", outPath] : (al_equal(target, "aarch64-apple-ios-sim") ? ["clang", "-arch", "arm64", "-mios-simulator-version-min=16.0", "-Wl,-dead_strip", outPath] : (al_truthy(dbgP) ? [
     "lld-link",
     "/nologo",
     "/debug:dwarf",

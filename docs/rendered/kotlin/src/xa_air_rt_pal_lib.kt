@@ -2705,10 +2705,17 @@ private fun xaAirRtPalFfiHandlesRw(): Any? {
                                     listOf("load", "i64", listOf("i64->ptr", "sb"), 8L)
                                 ),
                                 listOf(
-                                    "\$x9",
-                                    listOf("prev", listOf("load", "i64", listOf("i64->ptr", "sb"), 0L)),
-                                    listOf("\$x50", "sb", 0L, listOf(null)),
-                                    listOf("call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", 7L)
+                                    "impl",
+                                    listOf("wasm32", listOf("\$x50", "sb", 0L, listOf(null))),
+                                    listOf(
+                                        "portable",
+                                        listOf(
+                                            "\$x9",
+                                            listOf("prev", listOf("load", "i64", listOf("i64->ptr", "sb"), 0L)),
+                                            listOf("\$x50", "sb", 0L, listOf(null)),
+                                            listOf("call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", 7L)
+                                        )
+                                    )
                                 ),
                                 listOf("\$x45", "sb", 8L, listOf("or", listOf("and", "meta", -5L), 2L)),
                                 listOf("set!", "lm", listOf("and", "lm", listOf("xor", listOf("shl", 1L, "i"), -1L)))
@@ -2989,10 +2996,17 @@ private fun xaAirRtPalFfiHandlesRw(): Any? {
                                 )
                             ),
                             listOf(
-                                "\$x9",
-                                listOf("prev", listOf("load", "i64", listOf("i64->ptr", "sb"), 0L)),
-                                listOf("\$x50", "sb", 0L, "v"),
-                                listOf("call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", listOf("val->i64", "v"))
+                                "impl",
+                                listOf("wasm32", listOf("\$x50", "sb", 0L, "v")),
+                                listOf(
+                                    "portable",
+                                    listOf(
+                                        "\$x9",
+                                        listOf("prev", listOf("load", "i64", listOf("i64->ptr", "sb"), 0L)),
+                                        listOf("\$x50", "sb", 0L, "v"),
+                                        listOf("call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", listOf("val->i64", "v"))
+                                    )
+                                )
                             ),
                             listOf("ret", listOf("fix-word", 8L))
                         )
@@ -3175,10 +3189,17 @@ private fun xaAirRtPalFfiHandlesCtl(): Any? {
                                 )
                             ),
                             listOf(
-                                "\$x9",
-                                listOf("prev", listOf("load", "i64", listOf("i64->ptr", "sb"), 0L)),
-                                listOf("\$x50", "sb", 0L, "v"),
-                                listOf("call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", listOf("val->i64", "v"))
+                                "impl",
+                                listOf("wasm32", listOf("\$x50", "sb", 0L, "v")),
+                                listOf(
+                                    "portable",
+                                    listOf(
+                                        "\$x9",
+                                        listOf("prev", listOf("load", "i64", listOf("i64->ptr", "sb"), 0L)),
+                                        listOf("\$x50", "sb", 0L, "v"),
+                                        listOf("call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", listOf("val->i64", "v"))
+                                    )
+                                )
                             ),
                             listOf("\$x45", "sb", 8L, listOf("and", "meta", -5L)),
                             listOf(
@@ -3262,10 +3283,17 @@ private fun xaAirRtPalFfiHandlesCtl(): Any? {
                                 listOf("fix-word", 0L)
                             ),
                             listOf(
-                                "\$x9",
-                                listOf("prev", listOf("load", "i64", listOf("i64->ptr", "sb"), 0L)),
-                                listOf("\$x50", "sb", 0L, listOf(null)),
-                                listOf("call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", 7L)
+                                "impl",
+                                listOf("wasm32", listOf("\$x50", "sb", 0L, listOf(null))),
+                                listOf(
+                                    "portable",
+                                    listOf(
+                                        "\$x9",
+                                        listOf("prev", listOf("load", "i64", listOf("i64->ptr", "sb"), 0L)),
+                                        listOf("\$x50", "sb", 0L, listOf(null)),
+                                        listOf("call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", 7L)
+                                    )
+                                )
                             ),
                             listOf("\$x45", "sb", 8L, listOf("or", listOf("and", "meta", -5L), 2L)),
                             listOf(
@@ -3360,10 +3388,17 @@ private fun xaAirRtPalFfiHandlesCtl(): Any? {
                                 listOf("fix-word", 0L)
                             ),
                             listOf(
-                                "\$x9",
-                                listOf("prev", listOf("load", "i64", listOf("i64->ptr", "sb"), 0L)),
-                                listOf("\$x50", "sb", 0L, listOf(null)),
-                                listOf("call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", 7L)
+                                "impl",
+                                listOf("wasm32", listOf("\$x50", "sb", 0L, listOf(null))),
+                                listOf(
+                                    "portable",
+                                    listOf(
+                                        "\$x9",
+                                        listOf("prev", listOf("load", "i64", listOf("i64->ptr", "sb"), 0L)),
+                                        listOf("\$x50", "sb", 0L, listOf(null)),
+                                        listOf("call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", 7L)
+                                    )
+                                )
                             ),
                             listOf("\$x45", "sb", 8L, listOf("and", "meta", -8L)),
                             listOf(

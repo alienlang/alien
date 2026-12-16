@@ -413,7 +413,8 @@
                (equal lbl "rt_ffi_read_u8") (equal lbl "rt_ffi_read_zigzag_array") (equal lbl
                "rt_ffi_read_zigzag_to")))
       (115 (or (equal lbl "rt_ffi_scan_copy_json_str") (equal lbl "rt_ffi_secret_alloc") (equal lbl
-               "rt_ffi_set_last_err") (equal lbl "rt_ffi_set_last_err_val") (equal lbl "rt_ffi_skip_json_ws")
+               "rt_ffi_set_last_err") (equal lbl "rt_ffi_set_last_err_val") (equal lbl "rt_ffi_set_last_err_val_h")
+               (equal lbl "rt_ffi_skip_json_ws")
                (equal lbl "rt_ffi_span_eq") (equal lbl "rt_ffi_state_get") (equal lbl "rt_ffi_state_set")))
       (117 (equal lbl "rt_ffi_u64_to_val"))
       (118 (or (equal lbl "rt_ffi_val_to_bool") (equal lbl "rt_ffi_val_to_cstr_buf") (equal lbl
@@ -961,7 +962,7 @@
       (115 (cond
              ((equal nm "rt_ffi_state_get") 0)
              ((or (equal nm "rt_ffi_secret_alloc") (equal nm "rt_ffi_set_last_err_val")
-                  (equal nm "rt_ffi_state_set")) 1)
+                  (equal nm "rt_ffi_set_last_err_val_h") (equal nm "rt_ffi_state_set")) 1)
              ((equal nm "rt_ffi_set_last_err") 2)
              ((or (equal nm "rt_ffi_skip_json_ws") (equal nm "rt_ffi_span_eq")) 3)
              ((equal nm "rt_ffi_scan_copy_json_str") 6)

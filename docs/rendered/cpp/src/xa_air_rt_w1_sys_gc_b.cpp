@@ -3158,31 +3158,59 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
         sexp(al_sym("tc-store"), al_sym("gc-bytes-live"), al_sym("live_o")),
         al_unquote_splice(xa_air_rt_gc_form(int64_t{3}, nullptr, nullptr)),
         sexp(
-          al_sym("if"),
+          al_sym("let*"),
           sexp(
-            al_sym("u<"),
-            al_sym("live_t"),
             sexp(
-              al_sym("load"),
+              al_sym("ir"),
               al_sym("i64"),
-              sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{73800})),
-              int64_t{0}
+              sexp(
+                al_sym("load"),
+                al_sym("i64"),
+                sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{73800})),
+                int64_t{0}
+              )
+            ),
+            sexp(
+              al_sym("im"),
+              al_sym("i64"),
+              sexp(al_sym("and"), al_sym("ir"), int64_t{281474976710655LL})
+            ),
+            sexp(
+              al_sym("lt"),
+              al_sym("i64"),
+              sexp(
+                al_sym("if"),
+                sexp(al_sym("u>"), al_sym("live_t"), int64_t{281474976710655LL}),
+                int64_t{281474976710655LL},
+                al_sym("live_t")
+              )
+            ),
+            sexp(
+              al_sym("nv"),
+              al_sym("i64"),
+              sexp(
+                al_sym("or"),
+                sexp(
+                  al_sym("if"),
+                  sexp(al_sym("u<"), al_sym("lt"), al_sym("im")),
+                  al_sym("lt"),
+                  al_sym("im")
+                ),
+                sexp(al_sym("and"), al_sym("ir"), int64_t{-9223372036854775807LL-1})
+              )
             )
           ),
           sexp(
-            al_sym("store"),
-            al_sym("i64"),
-            sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{73800})),
-            int64_t{0},
-            al_sym("live_t")
+            al_sym("if"),
+            sexp(al_sym("!="), al_sym("ir"), al_sym("nv")),
+            sexp(
+              al_sym("store"),
+              al_sym("i64"),
+              sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{73800})),
+              int64_t{0},
+              al_sym("nv")
+            )
           )
-        ),
-        sexp(
-          al_sym("store"),
-          al_sym("i64"),
-          sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{73832})),
-          int64_t{0},
-          int64_t{0}
         )
       )
     ),

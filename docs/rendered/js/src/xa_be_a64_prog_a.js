@@ -265,7 +265,7 @@ function xaBeA64Sha256K64Bytes() {
 
 /**
  * Return true when `tgt-desc` and `minos` statically guarantee optional ARMv8.0 / mandatory ARMv8.1 CRC32
- * (macOS, iOS simulator, or iOS with `--minos >= 16`; iOS `< 16` includes A7/A8/A9 which lack CRC32).
+ * (macOS, iOS simulator, or iOS with `--minos >= 17`; iOS `< 17` includes A7/A8/A9 which lack CRC32).
  */
 // local
 function xaBeA64StaticCrc32P(tgtDesc, minos) {
@@ -276,7 +276,7 @@ function xaBeA64StaticCrc32P(tgtDesc, minos) {
     if ((al_equal(os, "darwin") || al_equal(os, "ios-sim"))) {
       return true;
     } else if (al_equal(os, "ios")) {
-      return al_bool((xaBeA64MinosMajor(minos) >= 16n));
+      return al_bool((xaBeA64MinosMajor(minos) >= 17n));
     } else {
       return null;
     }

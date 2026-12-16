@@ -253,7 +253,7 @@
     (list 0 (cat pfx "alien_ext_bytes_force_revoke_tag"))    (list 7 "rt_lib_ext_bytes_force_revoke_tag")
     (list 0 (cat pfx "alien_ext_bytes_force_revoke_thread")) (list 7 "rt_lib_ext_bytes_force_revoke_thread")))
 
-;; Emit the 5 core C-ABI library lifecycle wrappers (plus 13 R2 ext-bytes wrappers when `eb-p`), `rt_lib_enter`, and `rt_lib_run_init_on_tc`.
+;; Emit the 6 core C-ABI library lifecycle wrappers (plus 13 R2 ext-bytes wrappers when `eb-p`), `rt_lib_enter`, and `rt_lib_run_init_on_tc`.
 (def xa-be-x64-emit-lib-lifecycle-wrappers-opt (lib-pfx eb-p)
   (let ((pfx (if (stringp lib-pfx) lib-pfx "")))
     (xa-append-fast (if eb-p (xa-be-x64-emit-eb-lifecycle-wrappers pfx) nil)
@@ -440,7 +440,7 @@
     (list 19 15) (list 19 14) (list 19 13) (list 19 12) (list 19 5) (list 19 3)
     (list 21)))
 
-;; Compatibility wrapper emitting all 18 x86-64 `--lib` lifecycle wrappers (5 core + 13 ext-bytes).
+;; Compatibility wrapper emitting all 19 x86-64 `--lib` lifecycle wrappers (6 core + 13 ext-bytes).
 (def xa-be-x64-emit-lib-lifecycle-wrappers (lib-pfx)
   (xa-be-x64-emit-lib-lifecycle-wrappers-opt lib-pfx t))
 

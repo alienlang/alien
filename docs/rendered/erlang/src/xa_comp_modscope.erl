@@ -1790,7 +1790,7 @@ xa_obj_fs_x64_ret_err(RetTy, OnErr, Acc) ->
         end
     end.
 
-%% Emit the 5 x86-64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
+%% Emit the 6 core x86-64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
 % local
 xa_obj_fs_x64_lifecycle(LibPfx) ->
     Pfx = case is_list(LibPfx) of
@@ -2956,7 +2956,7 @@ xa_obj_fs_a64_ret_err(RetTy, OnErr, Acc) ->
         end
     end.
 
-%% Emit the 5 AArch64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
+%% Emit the 6 core AArch64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
 % local
 xa_obj_fs_a64_lifecycle(LibPfx) ->
     Pfx = case is_list(LibPfx) of

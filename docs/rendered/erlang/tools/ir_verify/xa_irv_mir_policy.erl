@@ -709,6 +709,7 @@ xav_amir_rt_ffi_allow_p(Lbl) ->
                     (Lbl =:= "rt_ffi_secret_alloc") orelse
                     (Lbl =:= "rt_ffi_set_last_err") orelse
                     (Lbl =:= "rt_ffi_set_last_err_val") orelse
+                    (Lbl =:= "rt_ffi_set_last_err_val_h") orelse
                     (Lbl =:= "rt_ffi_skip_json_ws") orelse
                     (Lbl =:= "rt_ffi_span_eq") orelse
                     (Lbl =:= "rt_ffi_state_get") orelse
@@ -2030,6 +2031,7 @@ xav_amir_rt_arity_ffi(Nm) ->
                     true -> 0;
                     false -> case ((Nm =:= "rt_ffi_secret_alloc") orelse
                         (Nm =:= "rt_ffi_set_last_err_val") orelse
+                        (Nm =:= "rt_ffi_set_last_err_val_h") orelse
                         (Nm =:= "rt_ffi_state_set")) of
                         true -> 1;
                         false -> case (Nm =:= "rt_ffi_set_last_err") of

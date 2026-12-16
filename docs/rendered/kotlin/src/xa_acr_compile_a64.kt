@@ -1636,11 +1636,15 @@ fun xaAcrCompileA64ObjTdFpc(forms: Any?, td: Any?, o2P: Any?, preemptP: Any?, li
                 val exps = if (pairp(ffi)) ffi.second else null
                 val cbs = xaFfiCollectCallbacks(cmod0b)
                 val hasFfi = (exps != null || exts != null || cbs != null)
+                val htakeP = xaObjRefsUseHtakeP(uRefs, bcloFlbls)
                 val ebRoots = if (libP1 != null) xaFfiEbRtRoots() else null
                 val extraRoots = xaObjA64DarwinMainRoots(
                     appleP,
                     libP1,
-                    xaAppendFast(ebRoots, xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP1, hasFfi, bcloFlbls)))
+                    xaAppendFast(
+                        if (htakeP != null) listOf("rt_ffi_set_last_err_val_h") else null,
+                        xaAppendFast(ebRoots, xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP1, hasFfi, bcloFlbls)))
+                    )
                 )
                 val rtPr = xaAirRtShakenModAndLblMapOpts(td1, null, extraRoots, null)
                 val rtMod = rtPr.first
@@ -1667,8 +1671,14 @@ fun xaAcrCompileA64ObjTdFpc(forms: Any?, td: Any?, o2P: Any?, preemptP: Any?, li
                     xaAcrA64GcRunGate(xaObjA64RtTramps(pthreadP, (libP1 != null || hasFfi != null)), null, null),
                     pswap.second
                 )
-                val expIr = xaObjA64EmitTrampsIndexed(exps, pfx, td1, fnLblMap, libP1, null, xaBeA64UseLseP(cmod0b), null)
-                val cbIr = xaBeA64EmitCallbackTrampsLse(cbs, libP1, td1, fnLblMap, xaBeA64UseLseP(cmod0b))
+                val expIr = xaObjA64UseErrH(
+                    htakeP,
+                    xaObjA64EmitTrampsIndexed(exps, pfx, td1, fnLblMap, libP1, null, xaBeA64UseLseP(cmod0b), null)
+                )
+                val cbIr = xaObjA64UseErrH(
+                    htakeP,
+                    xaBeA64EmitCallbackTrampsLse(cbs, libP1, td1, fnLblMap, xaBeA64UseLseP(cmod0b))
+                )
                 val saP = xaObjSaAnchorP(libP1, exps, cbs)
                 val mainIr0 = run {
                     when {
@@ -1683,19 +1693,22 @@ fun xaAcrCompileA64ObjTdFpc(forms: Any?, td: Any?, o2P: Any?, preemptP: Any?, li
                         }
                     }
                 }
-                val entryIr = run {
-                    when {
-                        libP1 != null -> {
-                            xaAcrLibShutdownGateA64(true, xaBeA64EmitLibLifecycleWrappers(pfx), null)
-                        }
-                        saP != null -> {
-                            xaObjA64SaAnchorMain(mainIr0)
-                        }
-                        else -> {
-                            mainIr0
+                val entryIr = xaObjA64UseErrH(
+                    htakeP,
+                    run {
+                        when {
+                            libP1 != null -> {
+                                xaAcrLibShutdownGateA64(true, xaBeA64EmitLibLifecycleWrappers(pfx), null)
+                            }
+                            saP != null -> {
+                                xaObjA64SaAnchorMain(mainIr0)
+                            }
+                            else -> {
+                                mainIr0
+                            }
                         }
                     }
-                }
+                )
                 val codeAll = xaObjFlattenIrsRev(
                     listOf(
                         entryIr,

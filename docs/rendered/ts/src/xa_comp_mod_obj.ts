@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 230 fns, 0 structs | 24 effectful]
+// [Alien pure view (ts) | 235 fns, 0 structs | 24 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1805,6 +1805,68 @@ function xaObjRefsUseEbP(refs: unknown): unknown {
   }
 }
 
+/**
+ * True when `refs` or `bclo-flbls` references `rt_ffi_handle_take` (the sole setter of TC+73704 busy-handle bits)
+ * or JIT (`rt_b_xa_jit_call`, which may dynamically invoke `ffi-handle-take`).
+ */
+export function xaObjRefsUseHtakeP(refs: unknown, bcloFlbls: unknown): unknown {
+  return al_or(
+    xaTgtImplHasP(refs, "rt_ffi_handle_take"),
+    () => al_or(
+      xaTgtImplHasP(bcloFlbls, "rt_ffi_handle_take"),
+      () => xaTgtImplHasP(refs, "rt_b_xa_jit_call")
+    )
+  );
+}
+
+/** Rewrite `(9 "rt_ffi_set_last_err_val")` calls to `"rt_ffi_set_last_err_val_h"` in x86-64 IR when `htake-p` holds. */
+// local
+function xaObjX64UseErrHLoop(insts: unknown, acc: unknown): unknown {
+  if ((insts === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(insts);
+    return xaObjX64UseErrHLoop(tail(insts), cons(
+      (al_equal(ins, [9n, "rt_ffi_set_last_err_val"]) ? [9n, "rt_ffi_set_last_err_val_h"] : ins),
+      acc
+    ));
+  }
+}
+
+export function xaObjX64UseErrH(htakeP: unknown, insts: unknown): unknown {
+  if ((al_truthy(htakeP) && pairp(insts))) {
+    return xaObjX64UseErrHLoop(insts, null);
+  } else {
+    return insts;
+  }
+}
+
+/** Rewrite `(bl "rt_ffi_set_last_err_val")` calls to `"rt_ffi_set_last_err_val_h"` in AArch64 IR when `htake-p` holds. */
+// local
+function xaObjA64UseErrHLoop(forms: unknown, acc: unknown): unknown {
+  if ((forms === null)) {
+    return reverse(acc);
+  } else {
+    const f = head(forms);
+    return xaObjA64UseErrHLoop(tail(forms), cons(
+      (
+        al_equal(f, [sym("bl"), "rt_ffi_set_last_err_val"])
+          ? [sym("bl"), "rt_ffi_set_last_err_val_h"]
+          : f
+      ),
+      acc
+    ));
+  }
+}
+
+export function xaObjA64UseErrH(htakeP: unknown, forms: unknown): unknown {
+  if ((al_truthy(htakeP) && pairp(forms))) {
+    return xaObjA64UseErrHLoop(forms, null);
+  } else {
+    return forms;
+  }
+}
+
 /** True when `lmod` was compiled with `-Os` (`"opt-size"` stamped on its functions). */
 // local
 function xaObjLmodOptSizeP(lmod: unknown): unknown {
@@ -1821,7 +1883,7 @@ function xaObjKeepBtblP(libP: unknown, lmod: unknown, cmod: unknown, td: unknown
     (((pairp(td) && (!al_truthy(xaTgtWasmP(td)))) ? nth(8n, td) : null) === null))));
 }
 
-/** Return `--lib` lifecycle export names: all 18 (core + ext-bytes) when `eb-p`, else the 5 core lifecycle names. */
+/** Return `--lib` lifecycle export names: all 19 (core + ext-bytes) when `eb-p`, else the 6 core lifecycle names. */
 // local
 function xaObjLifeNamesOpt(libPfx: unknown, ebP: unknown): unknown {
   if (al_truthy(ebP)) {
@@ -2166,6 +2228,9 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
         : xaBeX64EmitX64CMainTd(xaObjPickEntryLbl(fnLblMap), tgtDesc, nurseryBytes)
     );
     const uRefs0 = (al_truthy(usesJitP) ? null : xaAirRtShakeScanModFns(xaAirModFuncs(lmod1), null));
+    const htakeP = (al_truthy(usesJitP) ? usesJitP : xaObjRefsUseHtakeP(uRefs0, bcloFlbls));
+    const expIr_2 = xaObjX64UseErrH(htakeP, expIr);
+    const cbIr_2 = xaObjX64UseErrH(htakeP, cbIr);
     const ebP = (
       al_truthy(libP)
         ? (
@@ -2175,23 +2240,27 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
         )
         : null
     );
-    const entryIr = (al_truthy(libP) ? xaBeX64EmitLibLifecycleWrappersTdOpt(libPfx, tgtDesc, ebP) : (al_truthy(saP) ? xaObjX64SaAnchorMain(mainIr0, (al_truthy(tcR15P) ? tcR15P : win64P)) : mainIr0));
+    const entryIr = xaObjX64UseErrH(htakeP, (al_truthy(libP) ? xaBeX64EmitLibLifecycleWrappersTdOpt(libPfx, tgtDesc, ebP) : (al_truthy(saP) ? xaObjX64SaAnchorMain(mainIr0, (al_truthy(tcR15P) ? tcR15P : win64P)) : mainIr0)));
     const exactP = al_bool((!al_truthy(usesJitP)));
     const irRefs = (
       al_truthy(usesJitP)
         ? null
-        : xaObjX64IrsRtRefs(cons(entryIr, cons(cbEnterIr, cons(expIr, cons(cbIr, uIrs_2)))), new Map(), null)
+        : xaObjX64IrsRtRefs(cons(entryIr, cons(cbEnterIr, cons(expIr_2, cons(cbIr_2, uIrs_2)))), new Map(), null)
     );
     const ebRoots = (al_truthy(ebP) ? xaFfiEbRtRoots() : null);
+    const htakeRoots = (al_truthy(htakeP) ? ["rt_ffi_set_last_err_val_h"] : null);
     const qsP = (al_truthy(coffP) ? al_bool((!al_truthy(xaCmodSandboxP(cmod2_2)))) : null);
     const cmod2Lits = (
       (al_truthy(usesJitP) || al_truthy(qsP))
         ? cmod2_2
-        : xaObjX64ShakeLits(cmod2_2, keptFlbls, entryIr, cbEnterIr, expIr, cbIr, uIrs_2, null, new Map())
+        : xaObjX64ShakeLits(cmod2_2, keptFlbls, entryIr, cbEnterIr, expIr_2, cbIr_2, uIrs_2, null, new Map())
     );
     const extraRoots = xaAppendFast(
-      ebRoots,
-      xaObjRtRootsForOptsQs(cmod2Lits, libP, hasFfi, exactP, null, qsP, irRefs, bcloFlbls)
+      htakeRoots,
+      xaAppendFast(
+        ebRoots,
+        xaObjRtRootsForOptsQs(cmod2Lits, libP, hasFfi, exactP, null, qsP, irRefs, bcloFlbls)
+      )
     );
     const ffiFl = (al_truthy(usesJitP) ? cons(true, true) : xaObjFfiTyFlags(exps, exts, cbs));
     const btblP = xaObjKeepBtblP(libP, lmod1, cmod0, tgtDesc);
@@ -2220,7 +2289,7 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
       (!al_truthy(usesJitP)) &&
       al_truthy(xaAirM4bTmplHaveP()) &&
       ((tgtDesc === null) || al_equal(xaTgtName(tgtDesc), "x86-64-linux")))) {
-      return xaObjFinishX64Tmpl(cmod0, topFn, libP, libPfx, exps, exts, tgtDesc, raTgt, bcloTbl, bcloRefs0, hasFfi, cmod2_2, uIrs_2, expIr, cbIr, saP, cbEnterIr, entryIr, extraRoots, uRefs0, objAlts, linkMode, keptFns, keptFlbls, ebP, btblP, mvSkip);
+      return xaObjFinishX64Tmpl(cmod0, topFn, libP, libPfx, exps, exts, tgtDesc, raTgt, bcloTbl, bcloRefs0, hasFfi, cmod2_2, uIrs_2, expIr_2, cbIr_2, saP, cbEnterIr, entryIr, extraRoots, uRefs0, objAlts, linkMode, keptFns, keptFlbls, ebP, btblP, mvSkip);
     } else {
       const rtPr = xaAirRtShakenModAndLblMapMode(tgtDesc, lmod1, extraRoots, null, linkMode);
       const rtMod = head(rtPr);
@@ -2235,7 +2304,7 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
       const cmod3s = (
         (al_truthy(usesJitP) || al_truthy(qsP))
           ? cmod3
-          : xaObjX64ShakeLits(cmod3, keptFlbls, entryIr, cbEnterIr, expIr, cbIr, uIrs_2, rtIrs, new Map())
+          : xaObjX64ShakeLits(cmod3, keptFlbls, entryIr, cbEnterIr, expIr_2, cbIr_2, uIrs_2, rtIrs, new Map())
       );
       const ipr = (
         ((!(tgtDesc === null)) && al_truthy(xaTgtCoffP(tgtDesc)))
@@ -2257,7 +2326,7 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
       const bcloRefs = xaAirM4bMergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(null, modf));
       const codeRefsNt = (
         ((qsData === null) && (!(keptFns === null)))
-          ? xaObjX64AddBundleRefs(entryIr_2, cbEnterIr, expIr, cbIr, initIr, rtIrs, uIrs_2, bcloRefs, bcloTbl, xaObjX64CollectRefLbls(xaFilterXcmdataLive(xaCmodXcmdata(modf), keptFlbls), new Map()))
+          ? xaObjX64AddBundleRefs(entryIr_2, cbEnterIr, expIr_2, cbIr_2, initIr, rtIrs, uIrs_2, bcloRefs, bcloTbl, xaObjX64CollectRefLbls(xaFilterXcmdataLive(xaCmodXcmdata(modf), keptFlbls), new Map()))
           : null
       );
       const udata0 = (
@@ -2266,7 +2335,7 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
           : xaAirM4bUserDataQs(modf, qsData)
       );
       const udata = (al_truthy(saP) ? xaAppendFast(udata0, xaObjX64SaAnchorData()) : udata0);
-      const preRefs = xaObjX64AddBundleRefs(entryIr_2, cbEnterIr, expIr, cbIr, initIr, rtIrs, uIrs_2, bcloRefs, bcloTbl, xaObjX64CollectRefLbls(udata, new Map()));
+      const preRefs = xaObjX64AddBundleRefs(entryIr_2, cbEnterIr, expIr_2, cbIr_2, initIr, rtIrs, uIrs_2, bcloRefs, bcloTbl, xaObjX64CollectRefLbls(udata, new Map()));
       const trampBase = xaObjX64TrampsShaken(tcR15P, androidP, win64P, (al_truthy(libP) ? libP : hasFfi), usesJitP, xaObjA64HasFnP(rtFns, "rt_gc_run"), xaRtFfiBmi2NeededPFns(rtFns), preRefs, tail(pswap));
       const pthrIr = xaObjX64PthrIr(win64P, tcR15P, usesJitP, preRefs, saP);
       const stubRefs = (
@@ -2287,8 +2356,8 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
       const codeAll = xaObjFlattenIrsRev([
         entryIr_2,
         cbEnterIr,
-        expIr,
-        cbIr,
+        expIr_2,
+        cbIr_2,
         xaAppendFast(trampBase, cstubs),
         pthrIr,
         xaObjFlattenIrsRev(nth(0n, mvRes), null),
@@ -2590,6 +2659,9 @@ export function xaObjA64BuildIr(cmod0: unknown, lmod: unknown, topFn: unknown, f
     const saP = xaObjSaAnchorP(libP, exps, cbs);
     const mainIr0 = (al_truthy(libP) ? null : (al_truthy(appleP) ? xaBeA64EmitDarwinMainSized(xaObjPickEntryLbl(fnLblMap), tgtDesc, nurseryBytes) : xaBeA64EmitLinuxCMain(xaObjPickEntryLbl(fnLblMap), nurseryBytes)));
     const uRefs0 = xaAirRtShakeScanModFnsNofpx(xaAirModFuncs(lmod1), null);
+    const htakeP = (al_truthy(usesJitP) ? usesJitP : xaObjRefsUseHtakeP(uRefs0, bcloFlbls));
+    const expIr_2 = xaObjA64UseErrH(htakeP, expIr);
+    const cbIr_2 = xaObjA64UseErrH(htakeP, cbIr);
     const ebP = (
       al_truthy(libP)
         ? (
@@ -2599,25 +2671,29 @@ export function xaObjA64BuildIr(cmod0: unknown, lmod: unknown, topFn: unknown, f
         )
         : null
     );
-    const entryIr = (al_truthy(libP) ? xaBeA64EmitLibLifecycleWrappersOpt(libPfx, ebP) : (al_truthy(saP) ? xaObjA64SaAnchorMain(mainIr0) : mainIr0));
+    const entryIr = xaObjA64UseErrH(htakeP, (al_truthy(libP) ? xaBeA64EmitLibLifecycleWrappersOpt(libPfx, ebP) : (al_truthy(saP) ? xaObjA64SaAnchorMain(mainIr0) : mainIr0)));
     const exactP = al_bool((!al_truthy(usesJitP)));
     const irRefs = (
       al_truthy(usesJitP)
         ? null
-        : xaObjA64IrsRtRefs(cons(entryIr, cons(expIr, cons(cbIr, uIrs_2))), new Map(), null)
+        : xaObjA64IrsRtRefs(cons(entryIr, cons(expIr_2, cons(cbIr_2, uIrs_2))), new Map(), null)
     );
     const cmod2Lits = (
       al_truthy(usesJitP)
         ? cmod2_2
         : xaObjShakeCmodLitsFromRefs(
           cmod2_2,
-          xaObjX64CollectRefLbls(xaFilterXcmdataLive(xaCmodXcmdata(cmod2_2), keptFlbls), xaObjA64IrsCollectRefLbls(cons(entryIr, cons(expIr, cons(cbIr, uIrs_2))), new Map()))
+          xaObjX64CollectRefLbls(xaFilterXcmdataLive(xaCmodXcmdata(cmod2_2), keptFlbls), xaObjA64IrsCollectRefLbls(cons(entryIr, cons(expIr_2, cons(cbIr_2, uIrs_2))), new Map()))
         )
     );
     const ebRoots = (al_truthy(ebP) ? xaFfiEbRtRoots() : null);
+    const htakeRoots = (al_truthy(htakeP) ? ["rt_ffi_set_last_err_val_h"] : null);
     const extraRoots = xaAppendFast(
-      ebRoots,
-      xaObjA64JitRoots(usesJitP, xaObjA64DarwinMainRoots(appleP, libP, xaObjRtRootsForOpts(cmod2Lits, libP, hasFfi, exactP, null, irRefs, bcloFlbls)))
+      htakeRoots,
+      xaAppendFast(
+        ebRoots,
+        xaObjA64JitRoots(usesJitP, xaObjA64DarwinMainRoots(appleP, libP, xaObjRtRootsForOpts(cmod2Lits, libP, hasFfi, exactP, null, irRefs, bcloFlbls)))
+      )
     );
     const ffiFl = (al_truthy(usesJitP) ? cons(true, true) : xaObjFfiTyFlags(exps, exts, cbs));
     const btblP = xaObjKeepBtblP(libP, lmod1, cmod0, tgtDesc);
@@ -2668,8 +2744,8 @@ export function xaObjA64BuildIr(cmod0: unknown, lmod: unknown, topFn: unknown, f
         : (() => {
           const __th_1 = xaObjX64CollectRefLbls(xaFilterXcmdataLive(xaCmodXcmdata(cmod3), keptFlbls), tRefs);
           const __th_2 = xaObjA64CollectRefLbls(entryIr_2, __th_1);
-          const __th_3 = xaObjA64CollectRefLbls(expIr, __th_2);
-          return xaObjA64CollectRefLbls(cbIr, __th_3);
+          const __th_3 = xaObjA64CollectRefLbls(expIr_2, __th_2);
+          return xaObjA64CollectRefLbls(cbIr_2, __th_3);
         })()
     );
     const ipr = xaBeA64InitProgramIr(
@@ -2749,8 +2825,8 @@ export function xaObjA64BuildIr(cmod0: unknown, lmod: unknown, topFn: unknown, f
     );
     const codeAll = xaObjFlattenIrsRev([
       entryIr_2,
-      expIr,
-      cbIr,
+      expIr_2,
+      cbIr_2,
       trampIr,
       pthrIr,
       xaObjFlattenIrsRev(nth(0n, epiRes), null),

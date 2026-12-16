@@ -1216,7 +1216,7 @@ def xcl_shim_call_kind(arch: str, pol, tnm):
         elif (al_equal(tnm, "__xa_a64_tramp_tc_rest") and
             (al_eq(sub, sym("exit")) or al_eq(sub, sym("catch-r")))):
             return sym("tc-rest")
-        elif (al_equal(tnm, "rt_ffi_set_last_err_val") and
+        elif ((al_equal(tnm, "rt_ffi_set_last_err_val") or al_equal(tnm, "rt_ffi_set_last_err_val_h")) and
             (al_eq(sub, sym("catch-f")) or al_eq(sub, sym("catch-r")))):
             return sym("cleanup-err")
         elif (al_equal(tnm, "rt_arena_unwind_to_depth") and
@@ -1254,7 +1254,7 @@ def xcl_shim_call_kind(arch: str, pol, tnm):
             return sym("export-open")
         else:
             return sym("export")
-    elif al_equal(tnm, "rt_ffi_set_last_err_val"):
+    elif (al_equal(tnm, "rt_ffi_set_last_err_val") or al_equal(tnm, "rt_ffi_set_last_err_val_h")):
         return sym("cleanup-err")
     elif al_equal(tnm, "rt_arena_unwind_to_depth"):
         return sym("cleanup-arena")

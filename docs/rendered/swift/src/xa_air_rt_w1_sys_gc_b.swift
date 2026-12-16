@@ -1363,11 +1363,19 @@ private func xaAirRtW1sRtGcRunPathCInner(_ acrPoolP: Any?) -> Any? {
                 ["tc-store", "gc-bytes-live", "live_o"],
                 alUnquoteSplice(xaAirRtGcForm(3, nil, nil)),
                 [
-                    "if",
-                    ["u<", "live_t", ["load", "i64", ["i64->ptr", ["+", "tc", 73800]], 0]],
-                    ["store", "i64", ["i64->ptr", ["+", "tc", 73800]], 0, "live_t"]
-                ],
-                ["store", "i64", ["i64->ptr", ["+", "tc", 73832]], 0, 0]
+                    "let*",
+                    [
+                        ["ir", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 73800]], 0]],
+                        ["im", "i64", ["and", "ir", 281474976710655]],
+                        ["lt", "i64", ["if", ["u>", "live_t", 281474976710655], 281474976710655, "live_t"]],
+                        [
+                            "nv",
+                            "i64",
+                            ["or", ["if", ["u<", "lt", "im"], "lt", "im"], ["and", "ir", -9223372036854775808]]
+                        ]
+                    ],
+                    ["if", ["!=", "ir", "nv"], ["store", "i64", ["i64->ptr", ["+", "tc", 73800]], 0, "nv"]]
+                ]
             ]
         ],
         ["tc-store", "remset-count", 0],

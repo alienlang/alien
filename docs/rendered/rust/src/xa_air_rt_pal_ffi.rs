@@ -849,7 +849,6 @@ fn xa_air_rt_pal_ffi_errors_and_pointers() -> Val {
             sym("->"),
             None,
             vec![sym("attrs"), sym("noguard")],
-            vec![sym("call-void"), "rt_ffi_handle_poison_busy"],
             vec![
                 sym("$x8"),
                 vec![sym("w"), vec![sym("val->i64"), sym("v")], sym("tg"), vec![sym("and"), sym("w"), 7]],
@@ -879,6 +878,16 @@ fn xa_air_rt_pal_ffi_errors_and_pointers() -> Val {
                     vec![sym("call-void"), "rt_ffi_set_last_err", vec![sym("+"), sym("fb"), 16], sym("fblen")]
                 ]
             ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_ffi_set_last_err_val_h",
+            vec![vec![sym("v"), sym("val")]],
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("call-void"), "rt_ffi_handle_poison_busy"],
+            vec![sym("call-void"), "rt_ffi_set_last_err_val", sym("v")]
         ],
         vec![
             sym("routine"),
@@ -5407,21 +5416,37 @@ fn xa_air_rt_pal_ffi_state() -> Val {
                 ]
             ],
             vec![
-                sym("$x9"),
-                vec![sym("prev"), vec![sym("$x6"), vec![sym("sym-addr"), "rt_ffi_state_root"], 0]],
+                sym("impl"),
                 vec![
-                    sym("store"),
-                    sym("val"),
-                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_ffi_state_root"]],
-                    0,
-                    sym("v")
+                    sym("wasm32"),
+                    vec![
+                        sym("store"),
+                        sym("val"),
+                        vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_ffi_state_root"]],
+                        0,
+                        sym("v")
+                    ]
                 ],
                 vec![
-                    sym("call-void"),
-                    "rt_lib_drop_idle_if_ten",
-                    vec![sym("tc-load"), sym("base")],
-                    sym("prev"),
-                    vec![sym("val->i64"), sym("v")]
+                    sym("portable"),
+                    vec![
+                        sym("$x9"),
+                        vec![sym("prev"), vec![sym("$x6"), vec![sym("sym-addr"), "rt_ffi_state_root"], 0]],
+                        vec![
+                            sym("store"),
+                            sym("val"),
+                            vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_ffi_state_root"]],
+                            0,
+                            sym("v")
+                        ],
+                        vec![
+                            sym("call-void"),
+                            "rt_lib_drop_idle_if_ten",
+                            vec![sym("tc-load"), sym("base")],
+                            sym("prev"),
+                            vec![sym("val->i64"), sym("v")]
+                        ]
+                    ]
                 ]
             ],
             vec![sym("ret"), sym("v")]

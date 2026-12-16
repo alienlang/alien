@@ -2201,35 +2201,92 @@
                       (memcpy (i64->ptr dp) (i64->ptr sp) cnt)))))
               (ret v)))))))))
 
-;; Fast/slow split for automatic post-call trim on outermost `--lib` C-FFI exit.
-(def- xa-air-rt-pal-lib-exit-trim-routines ()
+;; Root-drop invalidation for `--lib` idle-trim baseline (`TC+73800`: bits 0..47 live bytes, 48..55 countdown,
+;; 56..59 backoff exponent, 63 root-dirty). Wrapping any `prev` in a retaining cons `(cons prev x)` / `(cons x prev)`
+;; returns early as a 0-GC no-op. Otherwise, direct LOS or `>= 64 KiB` old-gen drops zero `TC+73800`/`TC+70136`
+;; (matching automatic exit-trim); `>= 64 KiB` `sbin` slabs, `>= 64 KiB` `ext-bytes` root drops (with a different
+;; backing string), and `>= 64 KiB` map/vec structural shrinks reset backoff (`idle0 | b63`); all other drops set
+;; bit 63 (`idle_raw | b63`) without causing automatic exit-trim storms or defeating exponential backoff.
+(def- xa-air-rt-pal-lib-drop-idle-routines ()
   '(
+    ;; Library idle-trim drop hook (mirrored in `rt_w1s_fbip_vec_set_old` in src/xa_air_rt_w1_sys.aln: keep cons-wrap,
+    ;; mask 577282354, and tag-5 backoff-reset thresholds 64 / 168>=2048 / 104>=8192 in sync).
     (routine "rt_lib_drop_idle_if_ten" (($x7 tc prev v))
       ->
       ()
       (attrs noguard)
-      (if (or (== prev v) (== (load i64 (i64->ptr (+ tc 73800)) 0) 0) (u>= (- (and prev 7) 1) 6)) (ret))
-      (let*
-        (($x2 obj (- prev (and prev 7)) hdr ($x12 obj (load i64 (i64->ptr obj) 0) 0) os (tc-load old-start) oe (tc-load old-end))
-          (in_old b1 (and (!= os 0) (u< (- obj os) (- oe os)))))
-        ;; Any tenured/LOS root replacement marks explicit-trim dirty (`TC[73832]=1`) so explicit `alien_lib_thread_trim()`
-        ;; reclaims graphs reachable only through a replaced small old-gen wrapper regardless of `v`'s generation.
-        (if (or (!= (and hdr 4) 0) in_old) (store i64 (i64->ptr (+ tc 73832)) 0 1))
-        ($x11
-          (or (!= (and hdr 4) 0) (and in_old (u>= (shr hdr 8) 65536)))
-          (store i64 (i64->ptr (+ tc 73800)) 0 0)
-          (store i64 (i64->ptr (+ tc 70136)) 0 0)
-          (ret))
-        (if in_old
-          ($x8
-            (vtg (and v 7) vo (if (u< (- vtg 1) 6) (- v vtg) 0) ns (tc-load nursery-start) ne (tc-load nursery-end))
-            ($x11
-              (or (== vo 0)
-                (and (or (== ns 0) (u>= (- vo ns) (- ne ns)))
-                  (or (== os 0) (u>= (- vo os) (- oe os)))
-                  (== (and ($x6 vo 0) 4) 0)))
-              (store i64 (i64->ptr (+ tc 73800)) 0 0)
-              (store i64 (i64->ptr (+ tc 70136)) 0 0))))))
+      (impl (wasm32 (ret))
+        (portable
+          (let* ((p73 ptr (i64->ptr (+ tc 73800)))
+                 (idle_raw i64 (load i64 p73 0))
+                 (idle0 i64 (and idle_raw 281474976710655))
+                 (ptg i64 (and prev 7)))
+            (if (or (== prev v) (== idle0 0) (u>= (- ptg 1) 6)) (ret))
+            ;; O(1) cons-prepend retention check before any LOS/sbin/ext-bytes drop branch: wrapping `prev` in
+            ;; `(cons prev x)` or `(cons x prev)` keeps `prev` reachable with 0 GCs.
+            (if (== (and v 7) 1)
+              (let ((cvo i64 (- v 1)))
+                (if (and (!= cvo 0) (or (== (load i64 (i64->ptr cvo) 8) prev) (== (load i64 (i64->ptr cvo) 16) prev)))
+                  (ret))))
+            (let*
+              ((obj i64 (- prev ptg))
+               (hdr i64 ($x12 obj (load i64 (i64->ptr obj) 0) 0))
+               (os i64 (tc-load old-start))
+               (olen i64 (if (!= os 0) (- (tc-load old-end) os) 0))
+               (in_old b1 (u< (- obj os) olen))
+               (psub i64 (and hdr 248))
+               (b63 i64 -9223372036854775808)
+               (out i64 1))
+              ;; out: 1 = no-op, 0 = zero TC[73800]+TC[70136], else store out into TC[73800].
+              (if (or (!= (and hdr 4) 0) (and in_old (u>= (shr hdr 8) 65536)))
+                (set! out 0)
+                (if (== psub 144)
+                  ;; Actor sbin slabs start at 4 KiB: never zero TC[73800]; reset backoff when >= 64 KiB.
+                  (set! out (or (if (u>= (shr hdr 8) 65536) idle0 idle_raw) b63))
+                  (if (== psub 64)
+                    ;; ext-bytes root: skip zero-copy slice of identical backing; reset backoff when backing >= 64 KiB / LOS.
+                    (let* ((sb i64 (load i64 (i64->ptr obj) 8))
+                           (vtg i64 (and v 7))
+                           (vo i64 (if (u< (- vtg 1) 6) (- v vtg) 0))
+                           (same_eb b1 (and (!= vo 0) (== vtg 5) (== (and (load i64 (i64->ptr vo) 0) 248) 64)
+                                            (== (load i64 (i64->ptr vo) 8) sb))))
+                      (if (not same_eb)
+                        (let ((eb_big b1 (== 0 1)))
+                          (if (== (and sb 7) 2)
+                            (let ((sp i64 (- sb 2)))
+                              (if (!= sp 0)
+                                (let ((sh i64 (load i64 (i64->ptr sp) 0)))
+                                  (if (or (!= (and sh 4) 0)
+                                          (and (or (== (and sh 248) 144) (u< (- sp os) olen)) (u>= (shr sh 8) 65536)))
+                                    (set! eb_big (== 0 0)))))))
+                          (set! out (or (if eb_big idle0 idle_raw) b63)))))
+                    ;; GC pointer-bearing subtag mask 577282354 (0x2268a132 = 577282362 minus interned sym 24).
+                    (if (== (and (shr 577282354 (shr psub 3)) 1) 0)
+                      (if in_old (set! out (or idle_raw b63)))
+                      (let* ((ns i64 (tc-load nursery-start))
+                             (nlen i64 (if (!= ns 0) (- (tc-load nursery-end) ns) 0)))
+                        (if (or in_old (u< (- obj ns) nlen))
+                          (let* ((vtg i64 (and v 7))
+                                 (vo i64 (if (u< (- vtg 1) 6) (- v vtg) 0))
+                                 (drop_big b1 (== 0 1)))
+                            (if (and (== ptg 5) (or (== psub 168) (== psub 104)))
+                              (let* ((plen i64 (load i64 (i64->ptr obj) 8))
+                                     (same b1 (and (!= vo 0) (== vtg 5) (== (and (load i64 (i64->ptr vo) 0) 248) psub)))
+                                     (vlen i64 (if same (load i64 (i64->ptr vo) 8) 0))
+                                     (min_drop i64 (if (== psub 168) 2048 8192)))
+                                (if (and (u> plen vlen) (u>= (- plen vlen) min_drop))
+                                  (set! drop_big (== 0 0)))))
+                            (set! out (or (if drop_big idle0 idle_raw) b63)))))))))
+              (if (!= out 1)
+                (progn
+                  (store i64 p73 0 out)
+                  (if (== out 0) (store i64 (i64->ptr (+ tc 70136)) 0 0)))))))))
+   ))
+
+;; Fast/slow split for automatic post-call trim on outermost `--lib` C-FFI exit.
+(def- xa-air-rt-pal-lib-exit-trim-routines ()
+  (append (xa-air-rt-pal-lib-drop-idle-routines)
+  '(
     (routine "rt_lib_exit_maybe_trim_slow" ()
       ->
       ()
@@ -2239,11 +2296,11 @@
         (wasm32 (ret))
         (portable
           (let*
-            (($x2 tc (tc-load base) hp (hp-get) ns (tc-load nursery-start) ne (tc-load nursery-end) os (tc-load old-start) oe (tc-load old-end) ob (tc-load old-bump) as (and (tc-load old-alt-start) -2) ae (tc-load old-alt-end) u_nur (if (and (!= ns 0) (u>= hp ns) (u<= hp ne)) (- hp ns) 0) u_old (if (and (!= os 0) (u>= ob os) (u<= ob oe)) (- ob os) 0) u_los (load i64 (i64->ptr (+ tc 69992)) 0) u_ten (if (u> u_old (- 9223372036854775807 u_los)) 9223372036854775807 (+ u_old u_los)) f_nur (if (and (!= ns 0) (u>= hp ns) (u<= hp ne)) (- ne hp) 0) f_old (if (and (!= os 0) (u>= ob os) (u<= ob oe)) (- oe ob) 0) f_alt (if (and (!= as 0) (u> ae as)) (- ae as) 0) nsz_cur (if (and (!= ns 0) (u> ne ns)) (- ne ns) 0) base_thr (if (u<= nsz_cur 4194304) 4194304 (if (u> nsz_cur 8388608) 8388608 nsz_cur)) idle0 (load i64 (i64->ptr (+ tc 73800)) 0) idle_live (if (u< u_ten idle0) u_ten idle0) thr0 (if (u> idle_live 4611686018427387903) 4611686018427387903 (shl idle_live 1)) thr (if (u> thr0 base_thr) thr0 base_thr) delta_ten (if (u> u_ten idle_live) (- u_ten idle_live) 0))
+            (($x2 tc (tc-load base) hp (hp-get) ns (tc-load nursery-start) ne (tc-load nursery-end) os (tc-load old-start) oe (tc-load old-end) ob (tc-load old-bump) as (and (tc-load old-alt-start) -2) ae (tc-load old-alt-end) m48 281474976710655 u_nur (if (and (!= ns 0) (u>= hp ns) (u<= hp ne)) (- hp ns) 0) u_old (if (and (!= os 0) (u>= ob os) (u<= ob oe)) (- ob os) 0) u_los (load i64 (i64->ptr (+ tc 69992)) 0) u_ten (if (u> u_old (- m48 u_los)) m48 (+ u_old u_los)) f_nur (if (and (!= ns 0) (u>= hp ns) (u<= hp ne)) (- ne hp) 0) f_old (if (and (!= os 0) (u>= ob os) (u<= ob oe)) (- oe ob) 0) f_alt (if (and (!= as 0) (u> ae as)) (- ae as) 0) nsz_cur (if (and (!= ns 0) (u> ne ns)) (- ne ns) 0) base_thr (if (u<= nsz_cur 4194304) 4194304 (if (u> nsz_cur 8388608) 8388608 nsz_cur)) idle_raw (load i64 (i64->ptr (+ tc 73800)) 0) idle0 (and idle_raw m48) idle_live (if (u< u_ten idle0) u_ten idle0) thr0 (if (u> idle_live 140737488355327) m48 (shl idle_live 1)) thr (if (u> thr0 base_thr) thr0 base_thr) delta_ten (if (u> u_ten idle_live) (- u_ten idle_live) 0))
               (ad0 b1 (== (tc-load arena-depth) 0))
               (need_gc b1 (and ad0 (or (u> u_nur thr) (u> delta_ten thr))))
-              ($x2 pool_b 0 nf 4194304 nf_loc 4194304))
-            (if (u< u_ten idle0) (store i64 (i64->ptr (+ tc 73800)) 0 u_ten))
+              ($x2 pool_b 0 nf 8388608 nf_loc 8388608))
+            (if (u< u_ten idle0) (store i64 (i64->ptr (+ tc 73800)) 0 (or u_ten (and idle_raw -281474976710656))))
             (impl (linux-kernel (set! pool_b (load-acq i64 (i64->ptr (sym-addr "rt_slab_pool")) 16))))
             (impl (apple (progn ($x10 nf 2097152 nf_loc 4194304))))
             (let*
@@ -2260,8 +2317,7 @@
                 (l1 (tc-load gc-bytes-live) l2 (load i64 (i64->ptr (+ tc 69992)) 0))
                 (store i64 (i64->ptr (+ tc 73800))
                   0
-                  (if (u> l1 (- 9223372036854775807 l2)) 9223372036854775807 (+ l1 l2)))
-                (store i64 (i64->ptr (+ tc 73832)) 0 0)))
+                  (if (u> l1 (- m48 l2)) m48 (+ l1 l2)))))
             ($x8
               (_n
                 (call "rt_lib_trim_tc_unused" tc (hp-get) 2097152 nf)
@@ -2305,7 +2361,7 @@
               u_old
               (- (tc-load old-bump) (tc-load old-start))
               nf_loc
-              4194304)
+              8388608)
             (impl (linux-kernel (set! pool_b (load-acq i64 (i64->ptr (sym-addr "rt_slab_pool")) 16))))
             (impl (apple (set! nf_loc 4194304)))
             (if
@@ -2316,7 +2372,7 @@
                 (u<= u_nur 4194304)
                 (u<= u_old 4194304))
               (ret))
-            (tailcall "rt_lib_exit_maybe_trim_slow")))))))
+            (tailcall "rt_lib_exit_maybe_trim_slow"))))))))
 
 ;; No-TC shallow Tier-0 FFI fast-path helpers (return sentinel 15 to bail cleanly to general trampoline).
 (def- xa-air-rt-pal-lib-fast-routines ()

@@ -1760,11 +1760,15 @@ func xaAcrCompileA64ObjTdFpc(forms any, td any, o2P any, preemptP any, libP any,
 			exps := func() any { if pairp(ffi) { return alTail(ffi) }; return nil }()
 			cbs := xaFfiCollectCallbacks(cmod0b)
 			hasFfi := ((!(exps == nil)) || (!(exts == nil)) || (!(cbs == nil)))
+			htakeP := xaObjRefsUseHtakeP(uRefs, bcloFlbls)
 			ebRoots := func() any { if alTruthy(libP1) { return xaFfiEbRtRoots() }; return nil }()
 			extraRoots := xaObjA64DarwinMainRoots(
 				appleP,
 				libP1,
-				xaAppendFast(ebRoots, xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP1, hasFfi, bcloFlbls))),
+				xaAppendFast(
+					func() any { if alTruthy(htakeP) { return []any{"rt_ffi_set_last_err_val_h"} }; return nil }(),
+					xaAppendFast(ebRoots, xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP1, hasFfi, bcloFlbls))),
+				),
 			)
 			rtPr := xaAirRtShakenModAndLblMapOpts(td1, nil, extraRoots, nil)
 			rtMod := alHead(rtPr)
@@ -1795,8 +1799,14 @@ func xaAcrCompileA64ObjTdFpc(forms any, td any, o2P any, preemptP any, libP any,
 				),
 				alTail(pswap),
 			)
-			expIr := xaObjA64EmitTrampsIndexed(exps, pfx, td1, fnLblMap, libP1, nil, xaBeA64UseLseP(cmod0b), nil)
-			cbIr := xaBeA64EmitCallbackTrampsLse(cbs, libP1, td1, fnLblMap, xaBeA64UseLseP(cmod0b))
+			expIr := xaObjA64UseErrH(
+				htakeP,
+				xaObjA64EmitTrampsIndexed(exps, pfx, td1, fnLblMap, libP1, nil, xaBeA64UseLseP(cmod0b), nil),
+			)
+			cbIr := xaObjA64UseErrH(
+				htakeP,
+				xaBeA64EmitCallbackTrampsLse(cbs, libP1, td1, fnLblMap, xaBeA64UseLseP(cmod0b)),
+			)
 			saP := xaObjSaAnchorP(libP1, exps, cbs)
 			mainIr0 := func() any {
 				if alTruthy(libP1) {
@@ -1807,15 +1817,18 @@ func xaAcrCompileA64ObjTdFpc(forms any, td any, o2P any, preemptP any, libP any,
 					return xaBeA64EmitLinuxCMain(xaObjPickEntryLbl(fnLblMap), nurseryBytes)
 				}
 			}()
-			entryIr := func() any {
-				if alTruthy(libP1) {
-					return xaAcrLibShutdownGateA64(true, xaBeA64EmitLibLifecycleWrappers(pfx), nil)
-				} else if alTruthy(saP) {
-					return xaObjA64SaAnchorMain(mainIr0)
-				} else {
-					return mainIr0
-				}
-			}()
+			entryIr := xaObjA64UseErrH(
+				htakeP,
+				func() any {
+					if alTruthy(libP1) {
+						return xaAcrLibShutdownGateA64(true, xaBeA64EmitLibLifecycleWrappers(pfx), nil)
+					} else if alTruthy(saP) {
+						return xaObjA64SaAnchorMain(mainIr0)
+					} else {
+						return mainIr0
+					}
+				}(),
+			)
 			codeAll := xaObjFlattenIrsRev(
 				[]any{
 					entryIr,

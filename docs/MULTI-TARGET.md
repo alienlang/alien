@@ -93,8 +93,8 @@ Alien supports **12 canonical targets**: 10 hosted native/WebAssembly targets fo
   - Values (`1..4294967296`; runtime `0..4294967296`) clamp to 64 KiB to 1 GiB (4 KiB aligned; 64 KiB on AArch64) and scale old-gen VA reservations (`clamp(semi * 16, 4 MiB, 1 GiB)`, override via `ALIEN_OLD_VA_CAP=<bytes|0>`).
   - Does not resize library-thread heaps; on `wasm32`, overrides the default nursery (including under `--wasm-compact`).
 - `-O0`, `-O1` *(default)*, `-O2`, `-Os`: Optimization level for native ELF64, `--out-obj`, `--lib`, and WebAssembly targets (`-O0` skips AIR-H/AIR-L optimization passes and `--lib` leaf C-ABI clone search for fastest dev builds; `-O2` enables full loop/IPA passes; `-Os` minimizes code size while preserving `--lib` leaf C-ABI fast paths).
-- `--lib`: Library mode (valid with `--out-obj`; implied on `aarch64-apple-ios*`, `--link-shared`, and `--link-staticlib`). Omits `_start`/`_main`, keeps all internal symbols local, tree-shakes unused CLI/REPL code, forbids mutable `defvar` globals, and exports only user `(export-c ...)` symbols plus the 5 lifecycle functions.
-- `--lib-prefix <ident>`: Optional ASCII C identifier matching `^[A-Za-z_][A-Za-z0-9_]*$` (default `""`). Applies **only** to the 5 lifecycle exports (`<pfx>alien_*`), letting multiple Alien static libraries link into one host binary without symbol collisions. User `(export-c "c_name" ...)` and `(extern-c ...)` names are never prefixed.
+- `--lib`: Library mode (valid with `--out-obj`; implied on `aarch64-apple-ios*`, `--link-shared`, and `--link-staticlib`). Omits `_start`/`_main`, keeps all internal symbols local, tree-shakes unused CLI/REPL code, forbids mutable `defvar` globals, and exports only user `(export-c ...)` symbols plus the 6 core lifecycle functions (and 13 R2 `ext-bytes` host-mapping exports on hosted POSIX native targets, tree-shaken at `-Os` when `ext-bytes` is unused; `--emit-header` always declares all 13 on hosted POSIX native targets).
+- `--lib-prefix <ident>`: Optional ASCII C identifier matching `^[A-Za-z_][A-Za-z0-9_]*$` (default `""`). Applies **only** to the emitted lifecycle exports (the 6 core `<pfx>alien_*` functions on all targets plus the 13 hosted POSIX native R2 `<pfx>alien_ext_bytes_*` functions), letting multiple Alien static libraries link into one host binary without symbol collisions. User `(export-c "c_name" ...)` and `(extern-c ...)` names are never prefixed.
 - `--lib-tc=gs|r15`: Optional Thread Context base-register mode for `x86-64-linux --lib` objects (default: `gs`).
   - `gs` keeps `%gs:` as the TC base (freeing `r15` as an extra GPR for register-heavy loops; uses `wrgsbase` or `arch_prctl(ARCH_SET_GS)` on entry/exit, skipping both when `old_gs == tc`).
   - `r15` emits a closed-bundle object pinning `r15` as the TC base with zero `%gs:` operands, zero `rdgsbase`/`wrgsbase`, and zero `arch_prctl(ARCH_GET_GS/ARCH_SET_GS)` syscalls (matching Android x86-64 TLS hygiene and lowering non-leaf call overhead, at the cost of one fewer GPR on long loops).
@@ -102,9 +102,11 @@ Alien supports **12 canonical targets**: 10 hosted native/WebAssembly targets fo
 - `--strict-c-abi`: Reject narrow 61-bit `i64`/`fixnum` Alien target parameters when a C `i64` (`int64_t`) parameter is declared on `(export-c ...)` or `(ffi-callback ...)`, requiring full 64-bit `int` (or narrowing the C ABI parameter to `i32`/`u32`). Still permits `i64`/`fixnum` return values and C `i32`/`u32` parameters. Also sets fail-closed default `:on-error` sentinels when `:on-error` is omitted on `(export-c ...)`: `-1` for `i32`/`i64`, `UINT32_MAX` (`4294967295`) for `u32`, `UINT64_MAX` (`18446744073709551615`) for `u64`, and `0` (`NULL`/zero) for `c-ptr`/fp/bool/void (an explicit `:on-error <const-int>`, including `:on-error 0`, always overrides).
 - `--emit-header <path>`: Emit a deterministic C99/C++-guarded header with lifecycle declarations, callback typedefs, and user exports.
 - `--emit-modulemap <path>`: Emit a Clang/Swift modulemap for the generated header. Requires `--emit-header`.
-- `--a64-lse` / `--no-a64-lse`: Force ARMv8.1-A LSE atomics or ARMv8.0 LL/SC atomics on any AArch64 target (auto-enabled on macOS, iOS Simulator, and iOS `>= 16`; overrides `ALIEN_A64_LSE`).
+- `--a64-lse` / `--no-a64-lse`: Force ARMv8.1-A LSE atomics or ARMv8.0 LL/SC atomics on any AArch64 target (overrides `ALIEN_A64_LSE`).
+  - LSE auto-enables on macOS, iOS Simulator, and iOS `>= 26` (A12+ floor matching Apple Clang); iOS `< 26` (including default `16.0` and `17.x`/`18.x`) uses LL/SC for A9/A10 iPadOS compatibility.
+  - Static ARMv8.0 CRC32 auto-enables on macOS, iOS Simulator, and iOS `>= 17` (A10+ floor); iOS `< 17` uses software CRC32C (`rt_has_sse42=2`) for A9/A9X safety.
 - `--a64-dotprod` / `--no-a64-dotprod`: Emit ARMv8.2-A `+dotprod` `sdot` or baseline ARMv8.0-A NEON for signed-byte `v.sdot` on any AArch64 target (OFF by default on every AArch64 target; explicit opt-in via `--a64-dotprod`).
-- `--minos <major.minor[.patch]>`: Override `LC_BUILD_VERSION.minos` on Apple targets (defaults: `14.0.0` macOS, `17.0.0` iOS and iOS Simulator).
+- `--minos <major.minor[.patch]>`: Override `LC_BUILD_VERSION.minos` on Apple targets (defaults: `14.0.0` macOS, `16.0.0` iOS and iOS Simulator).
 - `--sdk-version <major.minor[.patch]>`: Optional `LC_BUILD_VERSION.sdk` on Apple targets (default `0` / `n/a`, matching `clang`).
 - `--wasm-no-eh`, `--wasm-no-simd`, `--wasm-no-tail-call`, `--wasm-compact`, `--wasm-strip`, `--wasm-min-pages <N>`, `--wasm-max-pages <N>`, `--wasm-stack-size <KiB>`, `--wasm-import-memory`, `--wasm-embedded`: Opt-in `wasm32` flags (see [WebAssembly Freestanding & Embedded Output Flags](#webassembly-freestanding--embedded-output-flags)).
 
@@ -444,7 +446,7 @@ All `ffi-*` builtins require `!ffi` except the pure null-pointer helpers:
 - **`(ffi-crc32c ptr n)`:**
   - **Signature:** `int i64 -> i64`
   - **Cap:** `!ffi`
-  - **Behavior:** Zero-copy hardware-accelerated Castagnoli CRC32C over foreign `ptr[0..n)` (`0 <= n <= 256 MiB`); returns unsigned 32-bit CRC32C matching `(bytes-crc32c (ffi-read-str ptr n) 0 n)`.
+  - **Behavior:** Zero-copy Castagnoli CRC32C over foreign `ptr[0..n)` (`0 <= n <= 256 MiB`), hardware-accelerated on CPUs with detected or statically enabled CRC32 (using software CRC32C otherwise, including `aarch64-apple-ios` with `--minos < 17`); returns unsigned 32-bit CRC32C matching `(bytes-crc32c (ffi-read-str ptr n) 0 n)`.
 - **`(ffi-xxh64 ptr n seed)`:**
   - **Signature:** `int i64 int -> int`
   - **Cap:** `!ffi`
@@ -472,16 +474,20 @@ All `ffi-*` builtins require `!ffi` except the pure null-pointer helpers:
 
 ### C-ABI Lifecycle Functions & `dlclose` Quiescence Contract
 
-Every `--lib` artifact exports 5 core lifecycle functions plus 13 native R2 `ext-bytes` host-mapping lifecycle functions (all prefixed by `--lib-prefix` when set; `--emit-header` uses a case-preserving hex outer include guard `ALIEN_FFI_HDR_<hex>_H` and wraps the shared 128-byte `ExtBytesRegistry` v1 typedef in `#ifndef ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED`):
+Every `--lib` artifact exports 6 core lifecycle functions on all targets, plus 13 native R2 `ext-bytes` host-mapping exports on hosted POSIX native targets:
+
+- `ext-bytes` exports are omitted on Win64, Wasm32, and freestanding Linux, and tree-shaken at `-Os` when unused (`--emit-header` still declares all 13 on hosted POSIX native targets).
+- `--lib-prefix` prefixes all emitted lifecycle exports; `--emit-header` emits a case-preserving hex include guard (`ALIEN_FFI_HDR_<hex>_H`) and wraps the 128-byte `ExtBytesRegistry` v1 typedef in `#ifndef ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED`.
 
 ```c
 uint32_t    <pfx>alien_abi_version(void);       /* Returns 1 */
 int32_t     <pfx>alien_lib_init(void);          /* 0 = ok, -1 = failed (idempotent) */
 int32_t     <pfx>alien_lib_thread_detach(void); /* 0 = ok, -1 = busy (reentrant/handles/ext-bytes) or TLS error */
+int64_t     <pfx>alien_lib_thread_trim(void);   /* Idle/memory-pressure trim: >= 0 advised bytes, -1 uninit/active/OOM (0 idle no-op on Win64) */
 int32_t     <pfx>alien_lib_shutdown(void);      /* 0 = ok, -1 = active attached threads remain */
 const char *<pfx>alien_last_error(void);        /* Thread-local UTF-8 message or NULL */
 
-/* Native R2 ext-bytes host-mapping lifecycle (omitted on wasm32) */
+/* Native R2 ext-bytes host-mapping lifecycle (hosted POSIX native targets; omitted on Win64, wasm32, and freestanding) */
 int32_t     <pfx>alien_ext_bytes_registry_init(ExtBytesRegistry *reg, size_t reg_size, uint32_t abi_version);
 int32_t     <pfx>alien_ext_bytes_bind_registry(ExtBytesRegistry *reg);
 int32_t     <pfx>alien_ext_bytes_disable_host_reg(void);
@@ -506,6 +512,13 @@ The POSIX lifecycle details below apply to Linux and Apple. Win64 uses Windows T
 - **Fault containment:**
   - Alien traps never unwind across C/C++/Swift frames or call `_exit`. Instead, the trampoline cleans up arenas and temp buffers, saves the UTF-8 error for `<pfx>alien_last_error()`, and returns the export's `:on-error` integer sentinel (default `0`, `0.0`, or `NULL`).
   - Throwing C++ exceptions, calling `longjmp()`, or POSIX thread cancellation across active Alien frames is Undefined Behavior.
+- **Idle memory trimming (`<pfx>alien_lib_thread_trim()`):**
+  - Intended as an idle-boundary or memory-pressure hook (e.g. between requests, on app backgrounding, or OS trim callbacks), not inside tight per-microsecond loops.
+  - On Linux/Android/Apple, collects quiescent dead heap when nursery or tenured growth exceeds `clamp(idle_live / 8, 64 KiB, 4 MiB)` or after tenured root drops, then advises unused nursery and old-gen pages past a 256 KiB warm floor.
+  - Preserves `alien_last_error()` on successful calls; if an internal GC allocation fails, returns `-1` and records an OOM message.
+  - Immediate next-trim probes fire on direct drops of LOS, `>= 64 KiB` old-gen, `>= 64 KiB` actor `sbin`, or `ext-bytes` roots backed by `>= 64 KiB`/LOS strings (with a different backing), and on `>= 64 KiB` map/vec shrinks (`>= 2048` map entries or `>= 8192` vec elements).
+  - Wrapping a dropped value in a retaining cons is a 0-GC no-op; other pointer-bearing container drops and `< 64 KiB` old-gen leaf drops mark the thread dirty without resetting backoff (up to every 32 trims until a profitable probe, major GC, or threshold allocation resets it).
+  - Returns advised bytes `>= 0`, or `-1` if uninitialized, active/reentrant, or OOM. On Win64, returns `-1` if uninitialized or active and `0` when idle.
 - **Host quiescence & `dlclose` contract:**
   - Before `<pfx>alien_lib_shutdown()` or `dlclose()`, the host **must quiesce** all concurrent calls into the library and join worker threads or call `<pfx>alien_lib_thread_detach()` on every calling thread.
   - `<pfx>alien_lib_shutdown()` returns `-1` (`EBUSY`) if any attached thread remains; otherwise it deletes `pthread_key_t`, unmaps permanent slabs, and destroys Darwin futex mutexes/condvars with zero leaks across `dlopen`/`dlclose` cycles.
@@ -523,10 +536,10 @@ build/alien --target aarch64-apple-darwin --lib --lib-prefix exact_ \
 
 # iOS device and iOS Simulator object files (--lib is implied on iOS)
 build/alien --target aarch64-apple-ios --lib-prefix exact_ \
-  --minos 17.0 --file exact_core.aln --out-obj build/exact_core_ios.o
+  --minos 16.0 --file exact_core.aln --out-obj build/exact_core_ios.o
 
 build/alien --target aarch64-apple-ios-sim --lib-prefix exact_ \
-  --minos 17.0 --file exact_core.aln --out-obj build/exact_core_iossim.o
+  --minos 16.0 --file exact_core.aln --out-obj build/exact_core_iossim.o
 ```
 
 On macOS/Xcode, archive and bundle into an XCFramework or Swift package (`ExactKit` / C target):

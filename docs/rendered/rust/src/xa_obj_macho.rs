@@ -46,12 +46,12 @@ pub fn xa_macho_platform_id(os: Val) -> Val {
     }
 }
 
-/// Return the default LC_BUILD_VERSION minos value for an Apple OS (14.0.0 macOS, 17.0.0 iOS/iOS-sim).
+/// Return the default LC_BUILD_VERSION minos value for an Apple OS (14.0.0 macOS, 16.0.0 iOS/iOS-sim).
 pub fn xa_macho_default_minos(os: Val) -> Val {
     if (os == "darwin") {
         xa_macho_pack_ver(14, 0, 0)
     } else {
-        xa_macho_pack_ver(17, 0, 0)
+        xa_macho_pack_ver(16, 0, 0)
     }
 }
 

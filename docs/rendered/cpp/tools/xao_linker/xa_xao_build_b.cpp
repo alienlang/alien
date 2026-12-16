@@ -3847,7 +3847,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
         "clang",
         "-arch",
         "arm64",
-        "-mios-version-min=17.0",
+        "-mios-version-min=16.0",
         "-Wl,-dead_strip",
         out_path
       );
@@ -3856,7 +3856,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
         "clang",
         "-arch",
         "arm64",
-        "-mios-simulator-version-min=17.0",
+        "-mios-simulator-version-min=16.0",
         "-Wl,-dead_strip",
         out_path
       );
