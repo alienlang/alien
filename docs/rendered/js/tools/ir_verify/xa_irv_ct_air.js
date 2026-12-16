@@ -430,6 +430,8 @@ function xctUubLadder(u) {
     return 65536n;
   } else if ((u <= 16777216n)) {
     return 16777216n;
+  } else if ((u <= 1073741825n)) {
+    return 1073741825n;
   } else if ((u <= 2147483649n)) {
     return 2147483649n;
   } else {
@@ -438,9 +440,8 @@ function xctUubLadder(u) {
 }
 
 /**
- * Join two optional exclusive unsigned upper bounds (`a`/`b` abstract values, `ua`/`ub` effective `xct-uub-of`).
- * Keeps slot 12 nil when neither side carries an explicit bound (known bits already capture `0|k`), adopts an explicit
- * bound `sb`/`sa` verbatim when it covers the other side's known-bit bound, and ladders distinct explicit bounds.
+ * Join two optional exclusive unsigned upper bounds (`a`/`b` abstract values, `ua`/`ub` effective `xct-uub-of`);
+ * keeps slot 12 nil when neither carries an explicit bound, adopts a covering bound, and ladders distinct bounds.
  */
 // local
 function xctUubJoin(a, b, ua, ub) {
@@ -987,7 +988,7 @@ function xctRgGet(c, id) {
     return [null, null, true, "str"];
   } else if ((al_truthy(xavStrStartsWithP(id, "g:")) &&
     (al_truthy(xctConstCellP(al_sub(id, 2n, al_len(id)))) ||
-      (!(al_truthy((c.get("unkst") ?? null))))))) {
+      (!(al_truthy((c.get("unkst") ?? null)) || al_truthy((c.get("unkglb") ?? null))))))) {
     return [null, null, true, "obj"];
   } else {
     return [true, true, null, "obj"];
@@ -1995,6 +1996,9 @@ function xctRtKind(name) {
     al_equal(name, "rt_b_bytes_hmac_sha1") ||
     al_equal(name, "rt_b_bytes_hmac_sha256_mac"))) {
     return "hmac";
+  } else if ((al_equal(name, "rt_b_bytes_hkdf_sha256_expand") ||
+    al_equal(name, "rt_b_bytes_hkdf_sha256_expand_label"))) {
+    return "hkdf";
   } else if (al_equal(name, "rt_b_bytes_sha256_from_midstate")) {
     return "sha256-mid";
   } else if ((al_equal(name, "rt_b_bytes_blake2b") || al_equal(name, "rt_b_bytes_blake2b_param"))) {
@@ -2032,6 +2036,15 @@ function xctRtKind(name) {
   } else if ((al_equal(name, "rt_b_secret_slot_aead_open_into") ||
     al_equal(name, "rt_fbip_secret_slot_aead_open_into"))) {
     return "sslot-open-into";
+  } else if ((al_equal(name, "rt_b_secret_slot_aes128_ecb") || al_equal(name, "rt_b_secret_slot_aes256_ecb"))) {
+    return "sslot-ecb";
+  } else if (al_equal(name, "rt_b_secret_slot_aes128_hp_mask5")) {
+    return "sslot-ecb-word";
+  } else if ((al_equal(name, "rt_b_secret_slot_aes128_ecb_into") ||
+    al_equal(name, "rt_fbip_secret_slot_aes128_ecb_into") ||
+    al_equal(name, "rt_b_secret_slot_aes256_ecb_into") ||
+    al_equal(name, "rt_fbip_secret_slot_aes256_ecb_into"))) {
+    return "sslot-ecb-into";
   } else if ((al_equal(name, "rt_b_secret_slot_quic_1rtt_seal_into") ||
     al_equal(name, "rt_fbip_secret_slot_quic_1rtt_seal_into"))) {
     return "sslot-quic-seal";
@@ -2079,7 +2092,12 @@ function xctRtKind(name) {
     return "box";
   } else if (al_equal(name, "rt_aead_hw_probe")) {
     return "hw-probe";
-  } else if ((al_equal(name, "rt_aead_aes128_gcm_hw") || al_equal(name, "rt_aead_aes256_gcm_hw"))) {
+  } else if ((al_equal(name, "rt_aead_aes128_ecb_hw") || al_equal(name, "rt_aead_aes256_ecb_hw"))) {
+    return "zc-ecb-hw";
+  } else if ((al_equal(name, "rt_aead_aes128_gcm_hw") ||
+    al_equal(name, "rt_aead_aes256_gcm_hw") ||
+    al_equal(name, "rt_aead_aes128_gcm_fast_hw") ||
+    al_equal(name, "rt_aead_aes256_gcm_fast_hw"))) {
     return "zc-gcm-hw";
   } else if ((al_equal(name, "rt_aead_chacha20_avx2") || al_equal(name, "rt_aead_chacha20_avx512"))) {
     return "zc-cc-hw";
@@ -2089,21 +2107,8 @@ function xctRtKind(name) {
     return "zc-cc-xor-hw";
   } else if (al_equal(name, "rt_sha256_blocks_shani")) {
     return "zc-shani";
-  } else if ((al_equal(name, "rt_ffi_zc_sha256") ||
-    al_equal(name, "rt_ffi_zc_hmac_sha256") ||
-    al_equal(name, "rt_ffi_zc_chacha20_hp_mask"))) {
-    return "zc-ffi-hash";
-  } else if (al_equal(name, "rt_ffi_zc_chacha20_block")) {
-    return "zc-ffi-cc7";
-  } else if (al_equal(name, "rt_ffi_zc_chacha20_xor")) {
-    return "zc-ffi-cc9";
-  } else if ((al_equal(name, "rt_ffi_zc_aes128_gcm_seal") ||
-    al_equal(name, "rt_ffi_zc_aes128_gcm_open") ||
-    al_equal(name, "rt_ffi_zc_aes256_gcm_seal") ||
-    al_equal(name, "rt_ffi_zc_aes256_gcm_open") ||
-    al_equal(name, "rt_ffi_zc_chacha20_poly1305_seal") ||
-    al_equal(name, "rt_ffi_zc_chacha20_poly1305_open"))) {
-    return "zc-ffi-aead";
+  } else if (al_truthy(xavRtFfiZcPublicP(name))) {
+    return "zc-ffi";
   } else if (al_truthy(xctRtAbortP(name))) {
     return "abort";
   } else {
@@ -2968,7 +2973,11 @@ function xctHashLn(name, a3) {
 function xctRtApply(c, name, args, site, where) {
   const kind = xctRtKind(name);
   if ((kind === null)) {
-    return [c, xctTop(), null];
+    if (al_equal(name, "rt_b_secret_slot_aes128_ecb_u64")) {
+      return [xctViol(c, (where + ": " + name + " performs secret-dependent BigInt boxing in rt_w1d_u64_to_val (fail closed)")), xctTop(), null];
+    } else {
+      return [c, xctTop(), null];
+    }
   } else if (al_equal(kind, "abort")) {
     return [c, null, true];
   } else if ((al_equal(kind, "len") || al_equal(kind, "at") || al_equal(kind, "bytes"))) {
@@ -2982,39 +2991,8 @@ function xctRtApply(c, name, args, site, where) {
     return xctRtUnbox(c, xctArg(args, 0n), name, where);
   } else if (al_equal(kind, "box")) {
     return xctRtBox(c, xctArg(args, 0n), name, where);
-  } else if (al_equal(kind, "hw-probe")) {
-    if ((!(al_truthy((c.get("rt-mode") ?? null))))) {
-      return [xctViol(c, (where + ": privileged HW probe " + name + " forbidden outside --ct-rt (fail closed)")), xctTop(), null];
-    } else {
-      return [xctNeedPub(c, xctArg(args, 0n), ("argument passed to " + name), where), xctPub(), true];
-    }
-  } else if ((al_equal(kind, "zc-gcm-hw") || al_equal(kind, "zc-cc-hw"))) {
-    if ((!(al_truthy((c.get("rt-mode") ?? null))))) {
-      return [xctViol(c, (where + ": privileged HW crypto leaf " + name + " forbidden outside --ct-rt (fail closed)")), xctSec(), null];
-    } else {
-      const [c2, r] = xctRtZcAeadHw(c, al_equal(kind, "zc-gcm-hw"), name, args, where);
-      return [c2, r, true];
-    }
-  } else if ((al_equal(kind, "zc-cc-blk-hw") || al_equal(kind, "zc-cc-xor-hw"))) {
-    if ((!(al_truthy((c.get("rt-mode") ?? null))))) {
-      return [xctViol(c, (where + ": privileged HW crypto leaf " + name + " forbidden outside --ct-rt (fail closed)")), xctSec(), null];
-    } else {
-      const [c2, r] = xctRtZcCcHw(c, al_equal(kind, "zc-cc-xor-hw"), name, args, where);
-      return [c2, r, true];
-    }
-  } else if (al_equal(kind, "zc-shani")) {
-    if ((!(al_truthy((c.get("rt-mode") ?? null))))) {
-      return [xctViol(c, (where + ": privileged HW crypto leaf " + name + " forbidden outside --ct-rt (fail closed)")), xctSec(), null];
-    } else {
-      const [c2, r] = xctRtZcShani(c, name, args, where);
-      return [c2, r, true];
-    }
-  } else if ((al_equal(kind, "zc-ffi-hash") ||
-    al_equal(kind, "zc-ffi-cc7") ||
-    al_equal(kind, "zc-ffi-cc9") ||
-    al_equal(kind, "zc-ffi-aead"))) {
-    const [c2, r] = xctRtZcFfi(c, name, args, where);
-    return [c2, r, true];
+  } else if (al_truthy(xctRtZcKindP(kind))) {
+    return xctRtApplyZc(c, kind, name, args, site, where);
   } else {
     const [c2, r] = xctRtWrite(c, kind, name, args, site, where);
     return [c2, r, true];
@@ -3119,7 +3097,7 @@ function xctParseIdxList(s, i, acc, have, out, ovr) {
   } else if ((al_truthy(have) &&
     ((al_at(s, i) === 112n) || (al_at(s, i) === 80n)) &&
     (al_wrap((i + 1n)) < al_len(s)) &&
-    (al_at(s, al_wrap((i + 1n))) === 61n))) {
+    ((al_at(s, al_wrap((i + 1n))) === 61n) || (al_at(s, al_wrap((i + 1n))) === 64n)))) {
     const r = xctParseSpanCap(s, i, acc);
     if ((pairp(r) && (!ovr.has(acc)) && (!al_truthy(inOut(acc))))) {
       return xctParseIdxList(s, tail(r), acc, have, out, mapPut(ovr, acc, head(r)));
@@ -4876,6 +4854,7 @@ function xctDoCall(c, op, args, dst) {
   const name = xctSymName(head(args));
   const avs = xctOpnds(c, tail(args));
   const where = xctWhere(c);
+  const aerr = (stringp(name) ? xctRtAirArityErr(name, xavListLen(avs)) : null);
   if ((!al_truthy(xctAllP(avs)))) {
     return [c, null];
   } else if ((name === null)) {
@@ -4893,6 +4872,8 @@ function xctDoCall(c, op, args, dst) {
     return [xctResolveDizAu(c2, dst, tail(args)), r];
   } else if (al_equal(name, "rt_x64_wr_slow")) {
     return [xctViol(c, (where + ": direct AIR call to MIR-only private leaf rt_x64_wr_slow (fail closed)")), xctTop()];
+  } else if ((!(aerr === null))) {
+    return [xctViol(c, (where + ": " + aerr)), xctTop()];
   } else {
     const [c2, r, handled] = xctRtApply(c, name, avs, ((c.get("fn") ?? null) + "@" + dst), where);
     if (al_truthy(handled)) {

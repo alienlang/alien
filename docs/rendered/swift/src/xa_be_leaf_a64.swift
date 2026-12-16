@@ -2705,13 +2705,13 @@ func xaBeA64LeafEmitTramp3(_ cSym: Any?, _ params0: Any?, _ cl: Any?, _ general:
     return xaRevPrepend(entry, xaAppendFast(cl[1], (["lbl", slow], general.1)))
 }
 
-/// Build AArch64 `xa_lf_fast_<c-sym>` MIR: tail branch (<= 6 args) or framed packer for 7 (64B), 9 (80B), 12 (96B).
+/// Build AArch64 `xa_lf_fast_<c-sym>` MIR: tail branch (<= 6 args) or framed packer for 7/8 (64B), 9 (80B), 11/12 (96B).
 private func xaBeA64LeafZcFastBody(_ cSym: Any?, _ rtZcSym: Any?, _ nparams: Any?) -> Any? {
     if nparams <= 6 {
         return [["lbl", xaBeLeafFastLbl(cSym)], ["b", rtZcSym]]
     } else {
         let fsz = ({
-            if nparams == 7 {
+            if (nparams == 7 || nparams == 8) {
                 return 64
             } else if nparams == 9 {
                 return 80
@@ -2728,6 +2728,13 @@ private func xaBeA64LeafZcFastBody(_ cSym: Any?, _ rtZcSym: Any?, _ nparams: Any
                     ["stp-off", 4, 5, 31, 4],
                     ["str-x", 6, 31, 48]
                 ]
+            } else if nparams == 8 {
+                return [
+                    ["stp-off", 0, 1, 31, 0],
+                    ["stp-off", 2, 3, 31, 2],
+                    ["stp-off", 4, 5, 31, 4],
+                    ["stp-off", 6, 7, 31, 6]
+                ]
             } else if nparams == 9 {
                 return [
                     ["stp-off", 0, 1, 31, 0],
@@ -2736,6 +2743,17 @@ private func xaBeA64LeafZcFastBody(_ cSym: Any?, _ rtZcSym: Any?, _ nparams: Any
                     ["stp-off", 6, 7, 31, 6],
                     ["ldr-x", 9, 29, 16],
                     ["str-x", 9, 31, 64]
+                ]
+            } else if nparams == 11 {
+                return [
+                    ["stp-off", 0, 1, 31, 0],
+                    ["stp-off", 2, 3, 31, 2],
+                    ["stp-off", 4, 5, 31, 4],
+                    ["stp-off", 6, 7, 31, 6],
+                    ["ldp-off", 9, 10, 29, 2],
+                    ["ldr-x", 11, 29, 32],
+                    ["stp-off", 9, 10, 31, 8],
+                    ["stp-off", 11, 31, 31, 10]
                 ]
             } else {
                 return [

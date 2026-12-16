@@ -368,6 +368,8 @@ fn xct_uub_ladder(u: i64) -> Val {
         65536
     } else if (u <= 16777216) {
         16777216
+    } else if (u <= 1073741825) {
+        1073741825
     } else if (u <= 2147483649) {
         2147483649
     } else {
@@ -375,9 +377,8 @@ fn xct_uub_ladder(u: i64) -> Val {
     }
 }
 
-/// Join two optional exclusive unsigned upper bounds (`a`/`b` abstract values, `ua`/`ub` effective `xct-uub-of`).
-/// Keeps slot 12 nil when neither side carries an explicit bound (known bits already capture `0|k`), adopts an explicit
-/// bound `sb`/`sa` verbatim when it covers the other side's known-bit bound, and ladders distinct explicit bounds.
+/// Join two optional exclusive unsigned upper bounds (`a`/`b` abstract values, `ua`/`ub` effective `xct-uub-of`);
+/// keeps slot 12 nil when neither carries an explicit bound, adopts a covering bound, and ladders distinct bounds.
 // local
 fn xct_uub_join(a: Val, b: Val, ua: Val, ub: Val) -> Val {
     let sa = xct_uub(a);
@@ -922,7 +923,7 @@ pub fn xct_rg_get(c: XaiCfgMap, id: String) -> Val {
         vec![None, None, true, "str"]
     } else if (al_truthy(&(xav_str_starts_with_p(id, "g:"))) &&
         (al_truthy(&(xct_const_cell_p((&id[2..id.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))) ||
-            (!al_truthy(&(c.get("unkst")))))) {
+            (!(al_truthy(&(c.get("unkst"))) || al_truthy(&(c.get("unkglb"))))))) {
         vec![None, None, true, "obj"]
     } else {
         vec![true, true, None, "obj"]
@@ -1837,6 +1838,8 @@ pub fn xct_rt_kind(name: String) -> Val {
         (name == "rt_b_bytes_hmac_sha1") ||
         (name == "rt_b_bytes_hmac_sha256_mac")) {
         "hmac"
+    } else if ((name == "rt_b_bytes_hkdf_sha256_expand") || (name == "rt_b_bytes_hkdf_sha256_expand_label")) {
+        "hkdf"
     } else if (name == "rt_b_bytes_sha256_from_midstate") {
         "sha256-mid"
     } else if ((name == "rt_b_bytes_blake2b") || (name == "rt_b_bytes_blake2b_param")) {
@@ -1872,6 +1875,15 @@ pub fn xct_rt_kind(name: String) -> Val {
         "sslot-seal-into"
     } else if ((name == "rt_b_secret_slot_aead_open_into") || (name == "rt_fbip_secret_slot_aead_open_into")) {
         "sslot-open-into"
+    } else if ((name == "rt_b_secret_slot_aes128_ecb") || (name == "rt_b_secret_slot_aes256_ecb")) {
+        "sslot-ecb"
+    } else if (name == "rt_b_secret_slot_aes128_hp_mask5") {
+        "sslot-ecb-word"
+    } else if ((name == "rt_b_secret_slot_aes128_ecb_into") ||
+        (name == "rt_fbip_secret_slot_aes128_ecb_into") ||
+        (name == "rt_b_secret_slot_aes256_ecb_into") ||
+        (name == "rt_fbip_secret_slot_aes256_ecb_into")) {
+        "sslot-ecb-into"
     } else if ((name == "rt_b_secret_slot_quic_1rtt_seal_into") ||
         (name == "rt_fbip_secret_slot_quic_1rtt_seal_into")) {
         "sslot-quic-seal"
@@ -1918,7 +1930,12 @@ pub fn xct_rt_kind(name: String) -> Val {
         "box"
     } else if (name == "rt_aead_hw_probe") {
         "hw-probe"
-    } else if ((name == "rt_aead_aes128_gcm_hw") || (name == "rt_aead_aes256_gcm_hw")) {
+    } else if ((name == "rt_aead_aes128_ecb_hw") || (name == "rt_aead_aes256_ecb_hw")) {
+        "zc-ecb-hw"
+    } else if ((name == "rt_aead_aes128_gcm_hw") ||
+        (name == "rt_aead_aes256_gcm_hw") ||
+        (name == "rt_aead_aes128_gcm_fast_hw") ||
+        (name == "rt_aead_aes256_gcm_fast_hw")) {
         "zc-gcm-hw"
     } else if ((name == "rt_aead_chacha20_avx2") || (name == "rt_aead_chacha20_avx512")) {
         "zc-cc-hw"
@@ -1928,21 +1945,8 @@ pub fn xct_rt_kind(name: String) -> Val {
         "zc-cc-xor-hw"
     } else if (name == "rt_sha256_blocks_shani") {
         "zc-shani"
-    } else if ((name == "rt_ffi_zc_sha256") ||
-        (name == "rt_ffi_zc_hmac_sha256") ||
-        (name == "rt_ffi_zc_chacha20_hp_mask")) {
-        "zc-ffi-hash"
-    } else if (name == "rt_ffi_zc_chacha20_block") {
-        "zc-ffi-cc7"
-    } else if (name == "rt_ffi_zc_chacha20_xor") {
-        "zc-ffi-cc9"
-    } else if ((name == "rt_ffi_zc_aes128_gcm_seal") ||
-        (name == "rt_ffi_zc_aes128_gcm_open") ||
-        (name == "rt_ffi_zc_aes256_gcm_seal") ||
-        (name == "rt_ffi_zc_aes256_gcm_open") ||
-        (name == "rt_ffi_zc_chacha20_poly1305_seal") ||
-        (name == "rt_ffi_zc_chacha20_poly1305_open")) {
-        "zc-ffi-aead"
+    } else if al_truthy(&(xav_rt_ffi_zc_public_p(name))) {
+        "zc-ffi"
     } else if al_truthy(&(xct_rt_abort_p(name))) {
         "abort"
     } else {
@@ -2831,7 +2835,11 @@ pub fn xct_hash_ln(name: String, a3: Val) -> Val {
 pub fn xct_rt_apply(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, where_: String) -> Val {
     let kind = xct_rt_kind(name);
     if kind.is_none() {
-        (c, xct_top(), None)
+        if (name == "rt_b_secret_slot_aes128_ecb_u64") {
+            (xct_viol(c, concat(where_, ": ", name, " performs secret-dependent BigInt boxing in rt_w1d_u64_to_val (fail closed)")), xct_top(), None)
+        } else {
+            (c, xct_top(), None)
+        }
     } else if (kind == "abort") {
         (c, None, true)
     } else if ((kind == "len") || (kind == "at") || (kind == "bytes")) {
@@ -2845,39 +2853,8 @@ pub fn xct_rt_apply(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, wh
         xct_rt_unbox(c, xct_arg(args, 0), name, where_)
     } else if (kind == "box") {
         xct_rt_box(c, xct_arg(args, 0), name, where_)
-    } else if (kind == "hw-probe") {
-        if (!al_truthy(&(c.get("rt-mode")))) {
-            (xct_viol(c, concat(where_, ": privileged HW probe ", name, " forbidden outside --ct-rt (fail closed)")), xct_top(), None)
-        } else {
-            (xct_need_pub(c, xct_arg(args, 0), concat("argument passed to ", name), where_), xct_pub(), true)
-        }
-    } else if ((kind == "zc-gcm-hw") || (kind == "zc-cc-hw")) {
-        if (!al_truthy(&(c.get("rt-mode")))) {
-            (xct_viol(c, concat(where_, ": privileged HW crypto leaf ", name, " forbidden outside --ct-rt (fail closed)")), xct_sec(), None)
-        } else {
-            let (c2, r) = xct_rt_zc_aead_hw(c, (kind == "zc-gcm-hw"), name, args, where_);
-            (c2, r, true)
-        }
-    } else if ((kind == "zc-cc-blk-hw") || (kind == "zc-cc-xor-hw")) {
-        if (!al_truthy(&(c.get("rt-mode")))) {
-            (xct_viol(c, concat(where_, ": privileged HW crypto leaf ", name, " forbidden outside --ct-rt (fail closed)")), xct_sec(), None)
-        } else {
-            let (c2, r) = xct_rt_zc_cc_hw(c, (kind == "zc-cc-xor-hw"), name, args, where_);
-            (c2, r, true)
-        }
-    } else if (kind == "zc-shani") {
-        if (!al_truthy(&(c.get("rt-mode")))) {
-            (xct_viol(c, concat(where_, ": privileged HW crypto leaf ", name, " forbidden outside --ct-rt (fail closed)")), xct_sec(), None)
-        } else {
-            let (c2, r) = xct_rt_zc_shani(c, name, args, where_);
-            (c2, r, true)
-        }
-    } else if ((kind == "zc-ffi-hash") ||
-        (kind == "zc-ffi-cc7") ||
-        (kind == "zc-ffi-cc9") ||
-        (kind == "zc-ffi-aead")) {
-        let (c2, r) = xct_rt_zc_ffi(c, name, args, where_);
-        (c2, r, true)
+    } else if al_truthy(&(xct_rt_zc_kind_p(kind))) {
+        xct_rt_apply_zc(c, kind, name, args, site, where_)
     } else {
         let (c2, r) = xct_rt_write(c, kind, name, args, site, where_);
         (c2, r, true)
@@ -2976,7 +2953,7 @@ pub fn xct_parse_idx_list(s: String, i: i64, acc: i64, have: bool, out: Vec<Val>
     } else if (al_truthy(&(have)) &&
         ((al_at(s, i) == 112) || (al_at(s, i) == 80)) &&
         (al_wrap((i + 1)) < s.len()) &&
-        (al_at(s, al_wrap((i + 1))) == 61)) {
+        ((al_at(s, al_wrap((i + 1))) == 61) || (al_at(s, al_wrap((i + 1))) == 64))) {
         let r = xct_parse_span_cap(s, i, acc);
         if (pairp(r) && (!ovr.contains_key(acc)) && (!al_truthy(&(in_out(acc))))) {
             xct_parse_idx_list(s, tail(r), acc, have, out, map_put(ovr, acc, head(r)))
@@ -4644,6 +4621,7 @@ pub fn xct_do_call(c: XaiCfgMap, op: String, args: Vec<Val>, dst: String) -> Val
     let name = xct_sym_name(head(args));
     let avs = xct_opnds(c, tail(args));
     let where_ = xct_where(c);
+    let aerr = (if stringp(name) { xct_rt_air_arity_err(name, xav_list_len(avs)) } else { None });
     if (!al_truthy(&(xct_all_p(avs)))) {
         (c, None)
     } else if name.is_none() {
@@ -4660,6 +4638,8 @@ pub fn xct_do_call(c: XaiCfgMap, op: String, args: Vec<Val>, dst: String) -> Val
         (xct_resolve_diz_au(c2, dst, tail(args)), r)
     } else if (name == "rt_x64_wr_slow") {
         (xct_viol(c, concat(where_, ": direct AIR call to MIR-only private leaf rt_x64_wr_slow (fail closed)")), xct_top())
+    } else if (!aerr.is_none()) {
+        (xct_viol(c, concat(where_, ": ", aerr)), xct_top())
     } else {
         let (c2, r, handled) = xct_rt_apply(c, name, avs, concat(c.get("fn"), "@", dst), where_);
         if al_truthy(&(handled)) {

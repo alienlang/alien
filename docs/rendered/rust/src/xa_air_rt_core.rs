@@ -1,10 +1,40 @@
-// [Alien pure view (rust) | 35 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 37 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+/// Unpack `"lbl@msg~..."` into `(data lbl "string" msg)` forms prepended onto `tail` (saves static .data).
+// local
+fn xa_air_rt_unpack_sdata_l(s: Val, p: Val, n: Val, acc: Val) -> Val {
+    if (p >= n) {
+        acc
+    } else {
+        let sep = string_find(s, "~", p);
+        let end = (if (sep < 0) { n } else { sep });
+        let atp = string_find(s, "@", p);
+        if ((atp < 0) || (atp >= end)) {
+            panic!("{}", "xa-air-rt-unpack-sdata: malformed entry");
+        } else {
+            xa_air_rt_unpack_sdata_l(s, al_wrap((end + 1)), n, cons(
+                vec![
+                    sym("data"),
+                    concat("rt_d_", (&s[p..atp] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
+                    "string",
+                    (&s[al_wrap((atp + 1))..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                ],
+                acc
+            ))
+        }
+    }
+}
+
+/// Unpack `"lbl@msg~..."` into `(data lbl "string" msg)` forms in order followed by `tail`.
+pub fn xa_air_rt_unpack_sdata(s: Val, tail_2: Val) -> Val {
+    xa_append_fast(reverse(xa_air_rt_unpack_sdata_l(s, 0, s.len(), None)), tail_2)
+}
 
 /// Returns M4a core portable runtime static (data ...) forms: formatting tokens, type names, and error messages.
 pub fn xa_air_rt_parse_str_data_rev(s: Val, i: i64, n: i64, acc: Val) -> Val {

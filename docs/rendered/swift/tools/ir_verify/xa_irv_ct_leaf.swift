@@ -588,7 +588,12 @@ func xclStorePol(_ st: Any?, _ ea: Any?, _ w: Int64, _ v: Int64, _ sp: Int64, _ 
             return (st, "stack store above the entry stack pointer")
         } else {
             let exact = lo == ea[2]
-            let isFlag1 = (pk == 6 && exact != nil && w == 8 && v == 14 && xclRv(st, 84) == 0)
+            let isFlag1 = (pk == 6 &&
+                exact != nil &&
+                w == 8 &&
+                v == 14 &&
+                xclRv(st, 84) == 0 &&
+                (!(xclK(sp) == 5) || (lo - xclSplo(sp)) > 32))
             let st1 = xclCstore(st, xclCkey(lo), xclCkey(end - 1), lo, end, v, exact)
             let st2 = xclShimInvalSbTok(st1, lo, end)
             return ((isFlag1 != nil ? xclSet(st2, 84, 2) : st2), nil)
@@ -1650,7 +1655,10 @@ func xclRet(_ cx: Any?, _ i: Int64, _ st: Any?) -> Any? {
     let openOk = ((pk == 5 || pk == 6) &&
         Int64(pol.count) > 2 &&
         pol[2] != nil &&
-        (xavStrEndsWithP(nth(2, pol[2]), "-open")) != nil)
+        ({
+            let enm = nth(2, pol[2])
+            return ((xavStrEndsWithP(enm, "-open")) != nil || (xavStrEndsWithP(enm, "-open-noclobb")) != nil)
+        }()) != nil)
     let cx0 = xclRetBase(xclMarkExit(cx, 1), i, st)
     let cx1 = ({
         if (((pk >= 4 && pk <= 6) || cc != nil) && rv == 15) {
@@ -1995,7 +2003,8 @@ func xclPolicy(_ arch: String, _ name: String) -> Any? {
                 ["rt_aead_hw_probe", 0, 0],
                 ["rt_sha512_hw_probe", 0, 0],
                 ["rt_pqc_hw_probe", 0, 0],
-                ["rt_aead_aes128_ecb_hw", 1, 0, [1, 2, 3, 4, 9]],
+                ["rt_aead_aes128_ecb_hw", 1, 0, [1, 2, 3, 4, 9, 14]],
+                ["rt_aead_aes256_ecb_hw", 1, 0, [1, 2, 3, 4, 5, 6, 7, 8, 9, 14]],
                 ["rt_aead_aes_ecb_hw", 1, 0, [1, 2, 3, 4, 5, 6, 7, 8, 9]],
                 ["rt_aead_aes128_cbcmac_hw", 1, 0, [1, 2, 3, 4, 9]],
                 ["rt_aead_aes128_ctr_hw", 1, 0, [1, 2, 3, 4, 9, 13, 14]],
@@ -2029,6 +2038,7 @@ func xclPolicy(_ arch: String, _ name: String) -> Any? {
                 ["rt_sha512_hw_probe", 0, 0],
                 ["rt_pqc_hw_probe", 0, 0],
                 ["rt_aead_aes128_ecb_hw", 1, 0],
+                ["rt_aead_aes256_ecb_hw", 1, 0],
                 ["rt_aead_aes_ecb_hw", 1, 0],
                 ["rt_aead_aes128_cbcmac_hw", 1, 0],
                 ["rt_aead_aes128_ctr_hw", 1, 0],
@@ -2036,6 +2046,8 @@ func xclPolicy(_ arch: String, _ name: String) -> Any? {
                 ["rt_aead_chacha20_xor_hw", 1, 0, [0, 1, 2, 6, 7, 8, 9, 10, 11, 80], "cc-xor"],
                 ["rt_aead_aes128_gcm_hw", 1, 1],
                 ["rt_aead_aes256_gcm_hw", 1, 1],
+                ["rt_aead_aes128_gcm_fast_hw", 1, 1],
+                ["rt_aead_aes256_gcm_fast_hw", 1, 1],
                 ["rt_aead_chacha20_avx2", 1, 1],
                 ["rt_aead_chacha20_avx512", 1, 1],
                 ["rt_aead_aes256_gcm_siv_hw", 1, 1],
@@ -2096,6 +2108,7 @@ func xclKnownLeaves(_ arch: String) -> Any? {
                     "rt_sha512_hw_probe",
                     "rt_pqc_hw_probe",
                     "rt_aead_aes128_ecb_hw",
+                    "rt_aead_aes256_ecb_hw",
                     "rt_aead_aes_ecb_hw",
                     "rt_aead_aes128_cbcmac_hw",
                     "rt_aead_aes128_ctr_hw",
@@ -2118,6 +2131,7 @@ func xclKnownLeaves(_ arch: String) -> Any? {
                         "rt_sha512_hw_probe",
                         "rt_pqc_hw_probe",
                         "rt_aead_aes128_ecb_hw",
+                        "rt_aead_aes256_ecb_hw",
                         "rt_aead_aes_ecb_hw",
                         "rt_aead_aes128_cbcmac_hw",
                         "rt_aead_aes128_ctr_hw",
@@ -2125,6 +2139,8 @@ func xclKnownLeaves(_ arch: String) -> Any? {
                         "rt_aead_chacha20_xor_hw",
                         "rt_aead_aes128_gcm_hw",
                         "rt_aead_aes256_gcm_hw",
+                        "rt_aead_aes128_gcm_fast_hw",
+                        "rt_aead_aes256_gcm_fast_hw",
                         "rt_aead_chacha20_avx2",
                         "rt_aead_chacha20_avx512",
                         "rt_aead_aes256_gcm_siv_hw",

@@ -835,7 +835,7 @@ private func xaAirIpaSvnmLocalInstsOkP(_ insts: Any?, _ i: Int64, _ n: Int64, _ 
             }
         } else if op == "call.rt" {
             let rtn = ((pairp(args) && xaAirVOpTag(args.0) == "imm-sym") ? String(xaAirVOpArg1(args.0)) : "")
-            if (!(rtn == "") && (xaBeX64PeepRtSvP(rtn) != nil || (rtM.index(forKey: rtn) != nil))) {
+            if (!(rtn == "") && (xaAirIpaSvnmX64RtOkP(rtn, rtM)) != nil) {
                 return xaAirIpaSvnmLocalInstsOkP(insts, i + 1, n, mvM, rtM)
             } else {
                 return nil

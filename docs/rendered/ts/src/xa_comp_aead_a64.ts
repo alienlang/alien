@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 122 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 124 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -426,8 +426,8 @@ function xaA64aeGcmPrologue(acc: unknown, nr: unknown, p: unknown): unknown {
     const __th_1 = xaA64aeReduce(xaA64aeMul(cons([sym("v-mov"), 0n, 13n], a4), 0n, 11n, true), 14n);
     const __th_2 = xaA64C4(sym("ldr-x"), 11n, 15n, 88n, __th_1);
     const __th_3 = xaA64C4(sym("ldr-x"), 12n, 15n, 96n, __th_2);
-    const __th_4 = xaA64C3(sym("cmp-i"), 12n, 1n, __th_3);
-    return xaA64C3(sym("bcond"), "ne", (p + "_kdone"), __th_4);
+    const __th_4 = xaA64C4(sym("tst-bm"), 12n, 0n, 0n, __th_3);
+    return xaA64C3(sym("bcond"), "eq", (p + "_kdone"), __th_4);
   })();
   const a6 = (() => {
     const __th_1 = xaA64aeStoreKeysBase(a5, 11n, 64n, 0n, nr);
@@ -435,7 +435,11 @@ function xaA64aeGcmPrologue(acc: unknown, nr: unknown, p: unknown): unknown {
     const __th_3 = xaA64C4(sym("str-q"), 12n, 11n, 320n, __th_2);
     const __th_4 = xaA64C4(sym("str-q"), 13n, 11n, 336n, __th_3);
     const __th_5 = xaA64C4(sym("str-q"), 14n, 11n, 352n, __th_4);
-    return xaA64C2(sym("lbl"), (p + "_kdone"), __th_5);
+    const __th_6 = xaA64C3(sym("cmp-i"), 12n, 3n, __th_5);
+    const __th_7 = xaA64C3(sym("bcond"), "ne", (p + "_kdone"), __th_6);
+    const __th_8 = xaA64aeZeroGprs([1n, 2n, 3n, 4n, 5n, 6n, 7n, 8n, 9n], __th_7);
+    const __th_9 = xaA64C2(sym("b"), (p + "_ok"), __th_8);
+    return xaA64C2(sym("lbl"), (p + "_kdone"), __th_9);
   })();
   return a6;
 }
@@ -1022,30 +1026,93 @@ function xaA64aeCtrIr(lbl: unknown): unknown {
   );
 }
 
-/** Emit `rt_aead_aes128_ecb_hw(x0 = ctx {key, in, out}) -> 0`, wiping the scalar and vector schedule and its frame. */
+/**
+ * Emit `rt_aead_aes{128,256}_ecb_hw(x0 = ctx {key, in, out, cache_ptr, cache_mode}) -> 0` for `nr` = 10 or 14.
+ * cache_mode: 0 uncached, 1 populate+enc, 2 frameless 16B HIT, 3 init-only, 6 frameless 5B QUIC HP mask HIT.
+ */
 // local
-function xaA64aeEcbIr(lbl: unknown): unknown {
-  const a0 = xaA64aeExpand((() => {
+function xaA64aeEcbNrIr(lbl: unknown, nr: unknown, p: unknown): unknown {
+  const fsz = ((nr === 14n) ? 240n : 176n);
+  const vlist = (
+    (nr === 14n)
+      ? [0n, 16n, 17n, 18n, 19n, 20n, 21n, 22n, 23n, 24n, 25n, 26n, 27n, 28n, 29n, 30n]
+      : [0n, 16n, 17n, 18n, 19n, 20n, 21n, 22n, 23n, 24n, 25n, 26n]
+  );
+  const glist = ((nr === 14n) ? [1n, 2n, 3n, 4n, 5n, 6n, 7n, 8n, 9n, 14n] : [1n, 2n, 3n, 4n, 9n, 14n]);
+  const a0 = (() => {
     const __th_1 = [[sym("lbl"), lbl]];
-    const __th_2 = xaA64C4(sym("sub-i"), 31n, 31n, 176n, __th_1);
-    return xaA64C4(sym("ldr-x"), 11n, 0n, 0n, __th_2);
-  })(), 10n);
+    const __th_2 = xaA64C4(sym("ldr-x"), 12n, 0n, 32n, __th_1);
+    const __th_3 = xaA64C3(sym("cmp-i"), 12n, 2n, __th_2);
+    const __th_4 = xaA64C3(sym("bcond"), "eq", (p + "_hit"), __th_3);
+    const __th_5 = xaA64C3(sym("cmp-i"), 12n, 6n, __th_4);
+    const __th_6 = xaA64C3(sym("bcond"), "ne", (p + "_slow"), __th_5);
+    const __th_7 = xaA64C2(sym("lbl"), (p + "_hit"), __th_6);
+    const __th_8 = xaA64C4(sym("ldr-x"), 11n, 0n, 24n, __th_7);
+    const __th_9 = xaA64C4(sym("ldr-x"), 13n, 0n, 8n, __th_8);
+    return xaA64C4(sym("ldr-q"), 0n, 13n, 0n, __th_9);
+  })();
+  const a1 = (() => {
+    const __th_1 = xaA64aeZeroVregs((() => {
+      const __th_1 = xaA64aeEnc1(xaA64aeLoadKeysBase(a0, 11n, 64n, 0n, nr), 0n, nr);
+      const __th_2 = xaA64C4(sym("ldr-x"), 13n, 0n, 16n, __th_1);
+      const __th_3 = xaA64C3(sym("cmp-i"), 12n, 6n, __th_2);
+      const __th_4 = xaA64C3(sym("bcond"), "eq", (p + "_hp5"), __th_3);
+      const __th_5 = xaA64C4(sym("str-q"), 0n, 13n, 0n, __th_4);
+      const __th_6 = xaA64C2(sym("b"), (p + "_hret"), __th_5);
+      const __th_7 = xaA64C2(sym("lbl"), (p + "_hp5"), __th_6);
+      const __th_8 = xaA64C4(sym("v-umov-d"), 14n, 0n, 0n, __th_7);
+      const __th_9 = xaA64C4(sym("str-w"), 14n, 13n, 0n, __th_8);
+      const __th_10 = xaA64C5(sym("ubfm"), 14n, 14n, 32n, 39n, __th_9);
+      const __th_11 = xaA64C4(sym("str-b"), 14n, 13n, 4n, __th_10);
+      const __th_12 = xaA64C4(sym("movz"), 14n, 0n, 0n, __th_11);
+      return xaA64C2(sym("lbl"), (p + "_hret"), __th_12);
+    })(), vlist);
+    const __th_2 = xaA64C4(sym("movz"), 0n, 0n, 0n, __th_1);
+    const __th_3 = xaA64C1(sym("ret"), __th_2);
+    const __th_4 = xaA64C2(sym("lbl"), (p + "_slow"), __th_3);
+    const __th_5 = xaA64C4(sym("sub-i"), 31n, 31n, fsz, __th_4);
+    return xaA64C4(sym("ldr-x"), 11n, 0n, 0n, __th_5);
+  })();
+  const a2 = (() => {
+    const __th_1 = xaA64aeExpand(a1, nr);
+    const __th_2 = xaA64C4(sym("ldr-x"), 12n, 0n, 32n, __th_1);
+    const __th_3 = xaA64C4(sym("tst-bm"), 12n, 0n, 0n, __th_2);
+    const __th_4 = xaA64C3(sym("bcond"), "eq", (p + "_enc"), __th_3);
+    return xaA64C4(sym("ldr-x"), 11n, 0n, 24n, __th_4);
+  })();
+  const a3 = (() => {
+    const __th_1 = xaA64aeStoreKeysBase(a2, 11n, 64n, 0n, nr);
+    const __th_2 = xaA64C3(sym("cmp-i"), 12n, 3n, __th_1);
+    const __th_3 = xaA64C3(sym("bcond"), "eq", (p + "_wipe"), __th_2);
+    const __th_4 = xaA64C2(sym("lbl"), (p + "_enc"), __th_3);
+    const __th_5 = xaA64C4(sym("ldr-x"), 12n, 0n, 8n, __th_4);
+    return xaA64C4(sym("ldr-q"), 0n, 12n, 0n, __th_5);
+  })();
   return reverse(
     (() => {
-      const __th_1 = xaA64aeEnc1((() => {
-        const __th_1 = a0;
-        const __th_2 = xaA64C4(sym("ldr-x"), 12n, 0n, 8n, __th_1);
-        return xaA64C4(sym("ldr-q"), 0n, 12n, 0n, __th_2);
-      })(), 0n, 10n);
+      const __th_1 = xaA64aeEnc1(a3, 0n, nr);
       const __th_2 = xaA64C4(sym("ldr-x"), 13n, 0n, 16n, __th_1);
       const __th_3 = xaA64C4(sym("str-q"), 0n, 13n, 0n, __th_2);
-      const __th_4 = xaA64aeWipeTail(176n, __th_3);
-      const __th_5 = xaA64aeZeroGprs([1n, 2n, 3n, 4n, 9n], __th_4);
-      const __th_6 = xaA64C4(sym("add-i"), 31n, 31n, 176n, __th_5);
-      const __th_7 = xaA64C4(sym("movz"), 0n, 0n, 0n, __th_6);
-      return xaA64C1(sym("ret"), __th_7);
+      const __th_4 = xaA64C2(sym("lbl"), (p + "_wipe"), __th_3);
+      const __th_5 = xaA64aeWipeTail(fsz, __th_4);
+      const __th_6 = xaA64aeZeroGprs(glist, __th_5);
+      const __th_7 = xaA64C4(sym("add-i"), 31n, 31n, fsz, __th_6);
+      const __th_8 = xaA64C4(sym("movz"), 0n, 0n, 0n, __th_7);
+      return xaA64C1(sym("ret"), __th_8);
     })()
   );
+}
+
+/** Emit `rt_aead_aes128_ecb_hw(x0 = ctx)` (10 rounds, cache_mode 0/1/2/3). */
+// local
+function xaA64aeEcbIr(lbl: unknown): unknown {
+  return xaA64aeEcbNrIr(lbl, 10n, ".La_e128");
+}
+
+/** Emit `rt_aead_aes256_ecb_hw(x0 = ctx)` (14 rounds, cache_mode 0/1/2/3). */
+// local
+function xaA64aeEcb256Ir(lbl: unknown): unknown {
+  return xaA64aeEcbNrIr(lbl, 14n, ".La_e256");
 }
 
 /** Little-endian 32-bit word of the bytes of `s` at `off..off+3`, zero past the end. */
@@ -2668,6 +2735,8 @@ export function xaA64AeadLeafIr(fname: unknown, lbl: unknown): unknown {
     return xaA64aeCapProbe(lbl, "ALIEN_NO_HW_AEAD=1", [[1n, 65n], [3n, 65n], [4n, 67n]]);
   } else if (al_equal(fname, "rt_aead_aes128_ecb_hw")) {
     return xaA64aeEcbIr(lbl);
+  } else if (al_equal(fname, "rt_aead_aes256_ecb_hw")) {
+    return xaA64aeEcb256Ir(lbl);
   } else if (al_equal(fname, "rt_aead_aes_ecb_hw")) {
     return xaA64aeEcbGenIr(lbl);
   } else if (al_equal(fname, "rt_aead_aes128_cbcmac_hw")) {

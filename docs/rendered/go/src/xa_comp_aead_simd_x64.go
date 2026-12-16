@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 288 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 305 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -327,6 +327,18 @@ func xaSimdPunpcklqdq(acc any, dst any, src any) any {
 // local
 func xaSimdPaddd(acc any, dst any, src any) any {
 	return xaAeadSse2(acc, 254, dst, src)
+}
+
+// Emit legacy SSE2 packed byte shift right `psrldq dst, imm` (`66 [REX.B] 0F 73 /3 ib`).
+// local
+func xaSimdPsrldq(acc any, dst any, imm any) any {
+	return xaAeadEmitBytes(
+		acc,
+		append(
+			func() any { if (dst >= 8) { return []any{102, 65, 15} }; return []any{102, 15} }(),
+			[]any{115, xaMdModrm(3, dst), imm},
+		),
+	)
 }
 
 // local
@@ -5670,27 +5682,49 @@ func xaRtAeadAes128CtrOnto(acc any) any {
 	return xaAsm(xaSimdZeroXmms(xaSimdWipe16(a9, 0, 15), 0), addRi(4, 248), xorRr(0, 0), ret())
 }
 
-// True when any AES block-mode or SIMD ChaCha20 builtin is present in `rt-names`.
+// True when any AES block-mode, pre-expanded ECB/GCM ctx, or SIMD ChaCha20 builtin is present in `rt-names`.
 func xaRtAeadSimdNeededP(rtNames any) any {
-	return xaAeadAnyRtP(
-		[]any{
-			"rt_b_bytes_aes256_ecb_block",
-			"rt_b_bytes_aes128_ecb_decrypt_block",
-			"rt_b_bytes_aes256_ecb_decrypt_block",
-			"rt_b_bytes_aes128_cbc_mac",
-			"rt_b_bytes_aes128_ctr32be",
-			"rt_b_bytes_chacha20_block",
-			"rt_b_bytes_chacha20_xor",
-			"rt_zc_chacha20_block_raw",
-			"rt_zc_chacha20_hp_mask_raw",
-			"rt_zc_chacha20_xor_raw",
-			"rt_b_secret_slot_quic_1rtt_seal_into",
-			"rt_fbip_secret_slot_quic_1rtt_seal_into",
-			"rt_b_secret_slot_quic_1rtt_open_into",
-			"rt_fbip_secret_slot_quic_1rtt_open_into",
-		},
-		rtNames,
-	)
+	return ((!(xaSbHasP("rt_b_bytes_aes256_ecb_block", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_bytes_aes128_ecb_decrypt_block", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_bytes_aes256_ecb_decrypt_block", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_bytes_aes128_cbc_mac", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_bytes_aes128_ctr32be", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_bytes_chacha20_block", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_bytes_chacha20_xor", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_zc_chacha20_block_raw", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_zc_chacha20_hp_mask_raw", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_zc_chacha20_xor_raw", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_secret_slot_aes256_ecb", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_secret_slot_aes128_ecb_into", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_fbip_secret_slot_aes128_ecb_into", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_secret_slot_aes256_ecb_into", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_fbip_secret_slot_aes256_ecb_into", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_secret_slot_quic_1rtt_seal_into", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_fbip_secret_slot_quic_1rtt_seal_into", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_secret_slot_quic_1rtt_open_into", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_fbip_secret_slot_quic_1rtt_open_into", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_ffi_zc_aes128_ecb_ctx_init", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_ffi_zc_aes128_ecb_ctx_encrypt_block", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_ffi_zc_aes128_ecb_ctx_hp_mask", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_ffi_zc_aes256_ecb_ctx_init", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_ffi_zc_aes256_ecb_ctx_encrypt_block", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_ffi_zc_aes256_ecb_ctx_hp_mask", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_ffi_zc_aes256_ecb_block", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_zc_aes256_ecb_block_raw", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_ffi_zc_aes128_gcm_ctx_init", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_ffi_zc_aes128_gcm_ctx_seal", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_ffi_zc_aes128_gcm_ctx_open", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_ffi_zc_aes128_gcm_ctx_open_noclobb", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_ffi_zc_aes256_gcm_ctx_init", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_ffi_zc_aes256_gcm_ctx_seal", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_ffi_zc_aes256_gcm_ctx_open", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_ffi_zc_aes256_gcm_ctx_open_noclobb", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_zc_aes128_gcm_ctx_seal_ctx", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_zc_aes128_gcm_ctx_open_ctx", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_zc_aes128_gcm_ctx_open_noclobb_ctx", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_zc_aes256_gcm_ctx_seal_ctx", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_zc_aes256_gcm_ctx_open_ctx", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_zc_aes256_gcm_ctx_open_noclobb_ctx", rtNames) == nil)))
 }
 
 // Legacy SSE2 `movq xmm, r64` (`66 REX.W 0F 6E /r`).
@@ -6874,6 +6908,586 @@ func xaRtAeadChacha20XorOnto(acc any) any {
 	return xaSimdCcxAvx2(xaSimdCcxV512Z(xaSimdCcxV512X4(a8)))
 }
 
+// Apply AES rounds to `blk` reading round keys directly from `[base + off..last]` (clobbers xmm15).
+// local
+func xaSimdEnc1BaseLp(acc any, base any, blk any, off any, last any) any {
+	a0 := xaAsm(acc, movdquXm(15, base, off))
+	a1 := func() any { if (off == last) { return xaAeadAesenclast(a0, blk, 15) }; return xaAeadAesenc(a0, blk, 15) }()
+	if (off == last) {
+		return a1
+	} else {
+		return xaSimdEnc1BaseLp(a1, base, blk, (off + 16), last)
+	}
+}
+
+// Encrypt 1 block in `blk` with `nr` rounds reading round keys directly from `[base + 64..64+16*nr]`.
+// local
+func xaSimdEnc1Base(acc any, base any, blk any, nr any) any {
+	return xaSimdEnc1BaseLp(
+		xaAsm(acc, movdquXm(15, base, 64), pxorXx(blk, 15)),
+		base,
+		blk,
+		80,
+		(64 + (nr * 16)),
+	)
+}
+
+// Apply `nr` AES encryption rounds to 4 blocks in `xmm0..xmm3` reading round keys from `[base + off..last]`.
+// local
+func xaSimdEnc4BaseLp(acc any, base any, off any, last any) any {
+	a0 := xaAsm(acc, movdquXm(15, base, off))
+	a1 := func() any {
+		if (off == last) {
+			return xaAeadAesenclast(
+				xaAeadAesenclast(xaAeadAesenclast(xaAeadAesenclast(a0, 0, 15), 1, 15), 2, 15),
+				3,
+				15,
+			)
+		} else {
+			return xaAeadAesenc(xaAeadAesenc(xaAeadAesenc(xaAeadAesenc(a0, 0, 15), 1, 15), 2, 15), 3, 15)
+		}
+	}()
+	if (off == last) {
+		return a1
+	} else {
+		return xaSimdEnc4BaseLp(a1, base, (off + 16), last)
+	}
+}
+
+// Encrypt 4 blocks in `xmm0..xmm3` with `nr` rounds reading round keys directly from `[base + 64..]`.
+// local
+func xaSimdEnc4Base(acc any, base any, nr any) any {
+	return xaSimdEnc4BaseLp(
+		xaAsm(acc, movdquXm(15, base, 64), pxorXx(0, 15), pxorXx(1, 15), pxorXx(2, 15), pxorXx(3, 15)),
+		base,
+		80,
+		(64 + (nr * 16)),
+	)
+}
+
+// Emit `rt_aead_aes256_ecb_hw(rdi=ctx) -> 0`: ctx = {key_ptr, in_ptr, out_ptr, cache_ptr, cache_mode}.
+// cache_mode: 0 uncached, 1 populate+enc, 2 frameless 16B HIT, 3 init-only, 6 frameless 5B QUIC HP mask HIT.
+// local
+func xaRtAeadAes256EcbOnto(acc any) any {
+	a0 := xaAsm(
+		acc,
+		label("rt_aead_aes256_ecb_hw"),
+		movRr(8, 7),
+		movRm(0, 8, 32),
+		cmpRi(0, 2),
+		jcc("e", ".Le256_hit"),
+		cmpRi(0, 6),
+		jcc("ne", ".Le256_slow"),
+		label(".Le256_hit"),
+		movRm(10, 8, 24),
+		movRm(6, 8, 8),
+		movRm(2, 8, 16),
+		movdquXm(3, 6, 0),
+	)
+	a1 := xaAsm(
+		xaSimdEnc1Base(a0, 10, 3, 14),
+		cmpRi(0, 6),
+		jcc("e", ".Le256_hp5"),
+		movdquMx(2, 0, 3),
+		pxorXx(3, 3),
+		pxorXx(15, 15),
+		xorRr(0, 0),
+		ret(),
+		label(".Le256_hp5"),
+		movqRx(0, 3),
+		movMr32(2, 0, 0),
+		shrRi(0, 32),
+		movMr8(2, 4, 0),
+		pxorXx(3, 3),
+		pxorXx(15, 15),
+		xorRr(0, 0),
+		ret(),
+		label(".Le256_slow"),
+		subRi(4, 248),
+		movRm(6, 8, 0),
+	)
+	a2 := xaAsm(
+		xaSimdAes256Expand(a1, 6, 0),
+		movRm(0, 8, 32),
+		testRi(0, 1),
+		jcc("e", ".Le256_enc"),
+		movRm(10, 8, 24),
+	)
+	a3 := xaAsm(
+		xaAeadGcmCopy16(a2, 10, 64, 4, 0, 15),
+		cmpRi(0, 3),
+		jcc("e", ".Le256_wipe"),
+		label(".Le256_enc"),
+		movRm(6, 8, 8),
+		movdquXm(3, 6, 0),
+	)
+	a4 := xaSimdEnc1Nr(a3, 3, 14)
+	return xaAsm(
+		xaSimdZeroXmms(
+			xaSimdWipe16(
+				xaAsm(a4, movRm(2, 8, 16), movdquMx(2, 0, 3), label(".Le256_wipe"), pxorXx(1, 1)),
+				0,
+				15,
+			),
+			0,
+		),
+		addRi(4, 248),
+		xorRr(0, 0),
+		ret(),
+	)
+}
+
+// Fold accumulated Karatsuba middle `xmm14` into `[xmm13:xmm12]` and reduce modulo `xmm7` into `xmm10`.
+// local
+func xaSimdGfFold(acc any) any {
+	a0 := xaAsm(acc, pxorXx(14, 12), pxorXx(14, 13), movdqaXx(15, 14))
+	a1 := xaAsm(xaAeadPslldq(a0, 15, 8), pxorXx(12, 15))
+	a2 := xaAsm(xaSimdPsrldq(a1, 14, 8), pxorXx(13, 14))
+	return xaSimdPvRed(a2, 10, 12, 13, 14)
+}
+
+// Single-block GHASH multiply-reduce `xmm10 = ghash_mul(xmm10, xmm8=H1, xmm9=H1_k, xmm7=poly)`.
+// local
+func xaSimdGfMul1(acc any) any {
+	a0 := xaAsm(acc, movdqaXx(12, 10), movdqaXx(13, 10), pshufdXxi(14, 10, 78), pxorXx(14, 10))
+	a1 := xaAeadPclmul(xaAeadPclmul(xaAeadPclmul(a0, 12, 8, 0), 13, 8, 17), 14, 9, 0)
+	return xaSimdGfFold(a1)
+}
+
+// Accumulate Karatsuba product of block `b` against `H` (`[r10+hoff]` or `xmm8`) and `Hk` (`[r10+koff]` or `xmm9`).
+// local
+func xaSimdGfAcc1(acc any, b any, hoff any, koff any, init any) any {
+	a0 := func() any { if (hoff >= 0) { return xaAsm(acc, movdquXm(15, 10, hoff)) }; return acc }()
+	hr := func() any { if (hoff >= 0) { return 15 }; return 8 }()
+	a1 := func() any {
+		if alTruthy(init) {
+			return xaAeadPclmul(xaAeadPclmul(xaAsm(a0, movdqaXx(12, b), movdqaXx(13, b)), 12, hr, 0), 13, hr, 17)
+		} else {
+			t0 := xaAeadPclmul(xaAsm(a0, movdqaXx(4, b)), 4, hr, 0)
+			t1 := xaAsm(t0, pxorXx(12, 4), movdqaXx(4, b))
+			return xaAsm(xaAeadPclmul(t1, 4, hr, 17), pxorXx(13, 4))
+		}
+	}()
+	a2 := func() any { if (koff >= 0) { return xaAsm(a1, movdquXm(15, 10, koff)) }; return a1 }()
+	kr := func() any { if (koff >= 0) { return 15 }; return 9 }()
+	if alTruthy(init) {
+		return xaAeadPclmul(xaAsm(a2, pshufdXxi(14, b, 78), pxorXx(14, b)), 14, kr, 0)
+	} else {
+		return xaAsm(xaAeadPclmul(xaAsm(a2, pshufdXxi(4, b, 78), pxorXx(4, b)), 4, kr, 0), pxorXx(14, 4))
+	}
+}
+
+// 4-block aggregated Karatsuba GHASH of `xmm0..xmm3` reading H^2..4 / H^2..4_k directly from `[r10+320..447]`.
+// local
+func xaSimdGfGhash4(acc any) any {
+	a0 := xaAsm(acc, pshufbXx(0, 6), pxorXx(0, 10), pshufbXx(1, 6), pshufbXx(2, 6), pshufbXx(3, 6))
+	a1 := xaSimdGfAcc1(a0, 0, 368, 432, true)
+	a2 := xaSimdGfAcc1(a1, 1, 352, 416, nil)
+	a3 := xaSimdGfAcc1(a2, 2, 336, 400, nil)
+	return xaSimdGfFold(xaSimdGfAcc1(a3, 3, -1, -1, nil))
+}
+
+// Setup for fast cache-HIT GCM leaf (40B+16B = 56B frame): constants, J0, E(K,J0) in xmm5, and AAD GHASH.
+// local
+func xaSimdGcmFastSetup(acc any, nr any, p any) any {
+	a0 := xaAeadStoreU32s(
+		xaAsm(acc, subRi(4, 56), movRr(8, 7), movRm(10, 8, 88)),
+		0,
+		32,
+		[]any{1, 0, 0, 0},
+	)
+	a1 := xaAsm(
+		xaAeadStoreU32s(a0, 0, 0, []any{202182159, 134810123, 67438087, 66051}),
+		movdquXm(6, 4, 0),
+	)
+	a2 := xaAsm(
+		xaAeadStoreU32s(a1, 0, 0, []any{0, 3254779904, 0, 0}),
+		movdquXm(7, 4, 0),
+		movdquXm(8, 10, 320),
+		movdquXm(9, 10, 384),
+		movRm(6, 8, 8),
+		movRm(0, 6, 0),
+		movMr(4, 0, 0),
+		movRm32(0, 6, 8),
+		movMr32(4, 8, 0),
+		movRi(0, 16777216),
+		movMr32(4, 12, 0),
+		movdquXm(11, 4, 0),
+		movdqaXx(5, 11),
+	)
+	a3 := xaAsm(
+		xaSimdEnc1Base(a2, 10, 5, nr),
+		pshufbXx(11, 6),
+		pxorXx(10, 10),
+		movRm(6, 8, 16),
+		movRm(1, 8, 24),
+		label(alCat(p, "_alp")),
+		cmpRi(1, 16),
+		jcc("b", alCat(p, "_arem")),
+		movdquXm(0, 6, 0),
+		pshufbXx(0, 6),
+		pxorXx(10, 0),
+	)
+	a4 := xaAsm(
+		xaSimdGfMul1(a3),
+		addRi(6, 16),
+		subRi(1, 16),
+		jmp(alCat(p, "_alp")),
+		label(alCat(p, "_arem")),
+		cmpRi(1, 0),
+		jcc("e", alCat(p, "_adn")),
+		pxorXx(0, 0),
+		movdquMx(4, 0, 0),
+		xorRr(7, 7),
+		label(alCat(p, "_acp")),
+		movzxRm8(0, 6, 0),
+		movRr(11, 4),
+		addRr(11, 7),
+		movMr8(11, 0, 0),
+		addRi(6, 1),
+		addRi(7, 1),
+		cmpRr(7, 1),
+		jcc("b", alCat(p, "_acp")),
+		movdquXm(0, 4, 0),
+		pshufbXx(0, 6),
+		pxorXx(10, 0),
+	)
+	return xaAsm(xaSimdGfMul1(a4), label(alCat(p, "_adn")))
+}
+
+// Emit verify-only GHASH over `in[0..in_len)` for fast cache-HIT GCM leaf (`isdec == 2`, zero writes to `out`).
+// local
+func xaSimdGcmFastNcGh(acc any, p any) any {
+	a0 := xaAsm(
+		acc,
+		label(alCat(p, "_nc_g4")),
+		cmpRi(1, 64),
+		jcc("b", alCat(p, "_nc_g1")),
+		movdquXm(0, 6, 0),
+		movdquXm(1, 6, 16),
+		movdquXm(2, 6, 32),
+		movdquXm(3, 6, 48),
+	)
+	a1 := xaAsm(
+		xaSimdGfGhash4(a0),
+		addRi(6, 64),
+		subRi(1, 64),
+		jmp(alCat(p, "_nc_g4")),
+		label(alCat(p, "_nc_g1")),
+		cmpRi(1, 16),
+		jcc("b", alCat(p, "_nc_gr")),
+		movdquXm(0, 6, 0),
+		pshufbXx(0, 6),
+		pxorXx(10, 0),
+	)
+	a2 := xaAsm(
+		xaSimdGfMul1(a1),
+		addRi(6, 16),
+		subRi(1, 16),
+		jmp(alCat(p, "_nc_g1")),
+		label(alCat(p, "_nc_gr")),
+		cmpRi(1, 0),
+		jcc("e", alCat(p, "_len")),
+		pxorXx(0, 0),
+		movdquMx(4, 16, 0),
+		xorRr(7, 7),
+		label(alCat(p, "_nc_cp")),
+		movzxRm8(0, 6, 0),
+		movRr(11, 4),
+		addRi(11, 16),
+		addRr(11, 7),
+		movMr8(11, 0, 0),
+		addRi(6, 1),
+		addRi(7, 1),
+		cmpRr(7, 1),
+		jcc("b", alCat(p, "_nc_cp")),
+		movdquXm(0, 4, 16),
+		pshufbXx(0, 6),
+		pxorXx(10, 0),
+	)
+	return xaAsm(xaSimdGfMul1(a2), jmp(alCat(p, "_len")))
+}
+
+// Emit post-verify pure CTR decryption `in -> out` for fast cache-HIT GCM leaf (`isdec == 2`, `r8=ctx`, `r10=cache_ptr`).
+// local
+func xaSimdGcmFastNcCtr(acc any, nr any, p any) any {
+	a0 := xaAsm(
+		acc,
+		movRm(6, 8, 32),
+		movRm(1, 8, 40),
+		movRm(2, 8, 48),
+		label(alCat(p, "_ncc4")),
+		cmpRi(1, 64),
+		jcc("b", alCat(p, "_ncc1")),
+		movdquXm(12, 4, 32),
+		padddXx(11, 12),
+		movdqaXx(0, 11),
+		pshufbXx(0, 6),
+		padddXx(11, 12),
+		movdqaXx(1, 11),
+		pshufbXx(1, 6),
+		padddXx(11, 12),
+		movdqaXx(2, 11),
+		pshufbXx(2, 6),
+		padddXx(11, 12),
+		movdqaXx(3, 11),
+		pshufbXx(3, 6),
+	)
+	a1 := xaAsm(
+		xaSimdEnc4Base(a0, 10, nr),
+		movdquXm(4, 6, 0),
+		pxorXx(0, 4),
+		movdquMx(2, 0, 0),
+		movdquXm(4, 6, 16),
+		pxorXx(1, 4),
+		movdquMx(2, 16, 1),
+		movdquXm(4, 6, 32),
+		pxorXx(2, 4),
+		movdquMx(2, 32, 2),
+		movdquXm(4, 6, 48),
+		pxorXx(3, 4),
+		movdquMx(2, 48, 3),
+		addRi(6, 64),
+		addRi(2, 64),
+		subRi(1, 64),
+		jmp(alCat(p, "_ncc4")),
+		label(alCat(p, "_ncc1")),
+		cmpRi(1, 16),
+		jcc("b", alCat(p, "_nccr")),
+		movdquXm(12, 4, 32),
+		padddXx(11, 12),
+		movdqaXx(0, 11),
+		pshufbXx(0, 6),
+	)
+	a2 := xaAsm(
+		xaSimdEnc1Base(a1, 10, 0, nr),
+		movdquXm(4, 6, 0),
+		pxorXx(0, 4),
+		movdquMx(2, 0, 0),
+		addRi(6, 16),
+		addRi(2, 16),
+		subRi(1, 16),
+		jmp(alCat(p, "_ncc1")),
+		label(alCat(p, "_nccr")),
+		cmpRi(1, 0),
+		jcc("e", alCat(p, "_ok")),
+		movdquXm(12, 4, 32),
+		padddXx(11, 12),
+		movdqaXx(0, 11),
+		pshufbXx(0, 6),
+	)
+	return xaAsm(
+		xaSimdEnc1Base(a2, 10, 0, nr),
+		movdquMx(4, 0, 0),
+		xorRr(7, 7),
+		label(alCat(p, "_nccrl")),
+		movzxRm8(0, 6, 0),
+		movRr(11, 4),
+		addRr(11, 7),
+		movzxRm8(11, 11, 0),
+		xorRr(11, 0),
+		movMr8(2, 0, 11),
+		addRi(6, 1),
+		addRi(2, 1),
+		addRi(7, 1),
+		cmpRr(7, 1),
+		jcc("b", alCat(p, "_nccrl")),
+	)
+}
+
+// Emit 4-block + 1-block + partial-tail CTR + GHASH body for fast cache-HIT GCM leaf (`r8=ctx, r10=cache_ptr`).
+// Dispatches `isdec == 2` to verify-only GHASH (`_nc_g4`) leaving `out` untouched on tag mismatch.
+// local
+func xaSimdGcmFastBody(acc any, nr any, p any) any {
+	a0 := xaAsm(
+		acc,
+		movRm(6, 8, 32),
+		movRm(1, 8, 40),
+		movRm(2, 8, 48),
+		movRm(9, 8, 64),
+		cmpRi(9, 2),
+		jcc("e", alCat(p, "_nc_g4")),
+		label(alCat(p, "_b4")),
+		cmpRi(1, 64),
+		jcc("b", alCat(p, "_b1")),
+		movdquXm(12, 4, 32),
+		padddXx(11, 12),
+		movdqaXx(0, 11),
+		pshufbXx(0, 6),
+		padddXx(11, 12),
+		movdqaXx(1, 11),
+		pshufbXx(1, 6),
+		padddXx(11, 12),
+		movdqaXx(2, 11),
+		pshufbXx(2, 6),
+		padddXx(11, 12),
+		movdqaXx(3, 11),
+		pshufbXx(3, 6),
+	)
+	a1 := xaAsm(
+		xaSimdEnc4Base(a0, 10, nr),
+		movdquXm(4, 6, 0),
+		pxorXx(0, 4),
+		movdquMx(2, 0, 0),
+		movdquXm(12, 6, 16),
+		pxorXx(1, 12),
+		movdquMx(2, 16, 1),
+		movdquXm(13, 6, 32),
+		pxorXx(2, 13),
+		movdquMx(2, 32, 2),
+		movdquXm(14, 6, 48),
+		pxorXx(3, 14),
+		movdquMx(2, 48, 3),
+		cmpRi(9, 0),
+		jcc("e", alCat(p, "_b4h")),
+		movdqaXx(0, 4),
+		movdqaXx(1, 12),
+		movdqaXx(2, 13),
+		movdqaXx(3, 14),
+		label(alCat(p, "_b4h")),
+	)
+	a2 := xaAsm(
+		xaSimdGfGhash4(a1),
+		addRi(6, 64),
+		addRi(2, 64),
+		subRi(1, 64),
+		jmp(alCat(p, "_b4")),
+		label(alCat(p, "_b1")),
+		cmpRi(1, 16),
+		jcc("b", alCat(p, "_rem")),
+		movdquXm(12, 4, 32),
+		padddXx(11, 12),
+		movdqaXx(0, 11),
+		pshufbXx(0, 6),
+	)
+	a3 := xaAsm(
+		xaSimdEnc1Base(a2, 10, 0, nr),
+		movdquXm(4, 6, 0),
+		pxorXx(0, 4),
+		movdquMx(2, 0, 0),
+		cmpRi(9, 0),
+		jcc("e", alCat(p, "_b1h")),
+		movdqaXx(0, 4),
+		label(alCat(p, "_b1h")),
+		pshufbXx(0, 6),
+		pxorXx(10, 0),
+	)
+	a4 := xaAsm(
+		xaSimdGfMul1(a3),
+		addRi(6, 16),
+		addRi(2, 16),
+		subRi(1, 16),
+		jmp(alCat(p, "_b1")),
+		label(alCat(p, "_rem")),
+		cmpRi(1, 0),
+		jcc("e", alCat(p, "_len")),
+		movdquXm(12, 4, 32),
+		padddXx(11, 12),
+		movdqaXx(0, 11),
+		pshufbXx(0, 6),
+	)
+	a5 := xaAsm(
+		xaSimdEnc1Base(a4, 10, 0, nr),
+		movdquMx(4, 0, 0),
+		pxorXx(1, 1),
+		movdquMx(4, 16, 1),
+		xorRr(7, 7),
+		label(alCat(p, "_rlp")),
+		movzxRm8(0, 6, 0),
+		movRr(11, 4),
+		addRr(11, 7),
+		movzxRm8(11, 11, 0),
+		xorRr(11, 0),
+		movMr8(2, 0, 11),
+		cmpRi(9, 0),
+		cmovcc("ne", 11, 0),
+		movRr(0, 4),
+		addRi(0, 16),
+		addRr(0, 7),
+		movMr8(0, 0, 11),
+		addRi(6, 1),
+		addRi(2, 1),
+		addRi(7, 1),
+		cmpRr(7, 1),
+		jcc("b", alCat(p, "_rlp")),
+		movdquXm(0, 4, 16),
+		pshufbXx(0, 6),
+		pxorXx(10, 0),
+	)
+	return xaSimdGcmFastNcGh(xaAsm(xaSimdGfMul1(a5), jmp(alCat(p, "_len"))), p)
+}
+
+// Emit fast small-payload cache-HIT AES-GCM leaf `name` (`nr` = 10 or 14, 56B frame, zero rk/H copies, zero vzeroupper).
+// Supports `isdec` = 0 (seal), 1 (fused open, wipes `out` on fail), 2 (verify-first open, leaves `out` untouched on fail).
+// local
+func xaRtAeadGcmFastOnto(acc any, nr any, name any, p any) any {
+	a0 := xaSimdGcmFastBody(xaSimdGcmFastSetup(xaAsm(acc, label(name)), nr, p), nr, p)
+	a1 := xaAsm(
+		a0,
+		label(alCat(p, "_len")),
+		movRm(0, 8, 40),
+		shlRi(0, 3),
+		movMr(4, 0, 0),
+		movRm(0, 8, 24),
+		shlRi(0, 3),
+		movMr(4, 8, 0),
+		movdquXm(0, 4, 0),
+		pxorXx(10, 0),
+	)
+	a2 := xaAsm(
+		xaSimdGfMul1(a1),
+		pshufbXx(10, 6),
+		pxorXx(10, 5),
+		movRm(2, 8, 56),
+		cmpRi(9, 0),
+		jcc("e", alCat(p, "_st")),
+		movdquXm(0, 2, 0),
+		pxorXx(10, 0),
+		movdquMx(4, 0, 10),
+		movRm(0, 4, 0),
+		movRm(2, 4, 8),
+		orRr(0, 2),
+		jcc("e", alCat(p, "_tok")),
+		cmpRi(9, 2),
+		jcc("e", alCat(p, "_fnw")),
+		movRm(1, 8, 40),
+		movRm(7, 8, 48),
+		xorRr(0, 0),
+		ascii(xaMdBytesLoop([]any{243, 170}, nil)),
+		label(alCat(p, "_fnw")),
+		xorRr(0, 0),
+		jmp(alCat(p, "_ex")),
+		label(alCat(p, "_st")),
+		movdquMx(2, 0, 10),
+		jmp(alCat(p, "_ok")),
+		label(alCat(p, "_tok")),
+		cmpRi(9, 2),
+		jcc("ne", alCat(p, "_ok")),
+	)
+	a3 := xaAsm(
+		xaSimdGcmFastNcCtr(a2, nr, p),
+		label(alCat(p, "_ok")),
+		movRi(0, 1),
+		label(alCat(p, "_ex")),
+		xorRr(2, 2),
+		xorRr(11, 11),
+		pxorXx(1, 1),
+	)
+	return xaAsm(xaSimdZeroXmms(xaSimdWipe16(a3, 0, 3), 0), addRi(4, 56), ret())
+}
+
+// Emit `rt_aead_aes128_gcm_fast_hw` (10 rounds, cache_mode == 2 small-payload fast path; requires nlen=12, trailer=0).
+// local
+func xaRtAeadGcm128FastOnto(acc any) any {
+	return xaRtAeadGcmFastOnto(acc, 10, "rt_aead_aes128_gcm_fast_hw", ".Lg128f")
+}
+
+// Emit `rt_aead_aes256_gcm_fast_hw` (14 rounds, cache_mode == 2 small-payload fast path; requires nlen=12, trailer=0).
+// local
+func xaRtAeadGcm256FastOnto(acc any) any {
+	return xaRtAeadGcmFastOnto(acc, 14, "rt_aead_aes256_gcm_fast_hw", ".Lg256f")
+}
+
 // Collect the SIMD entrypoints so the linker can retain each leaf only when reachable.
 func xaRtAeadSimdX64Ir() any {
 	return reverse(
@@ -6887,10 +7501,13 @@ func xaRtAeadSimdX64Ir() any {
 			__th_7 := xaRtArgon2Avx512Onto(__th_6)
 			__th_8 := xaRtArgon2Avx2Onto(__th_7)
 			__th_9 := xaRtAeadAesEcbOnto(__th_8)
-			__th_10 := xaRtAeadAes128CbcmacOnto(__th_9)
-			__th_11 := xaRtAeadAes128CtrOnto(__th_10)
-			__th_12 := xaRtAeadChacha20BlockOnto(__th_11)
-			return xaRtAeadChacha20XorOnto(__th_12)
+			__th_10 := xaRtAeadAes256EcbOnto(__th_9)
+			__th_11 := xaRtAeadGcm128FastOnto(__th_10)
+			__th_12 := xaRtAeadGcm256FastOnto(__th_11)
+			__th_13 := xaRtAeadAes128CbcmacOnto(__th_12)
+			__th_14 := xaRtAeadAes128CtrOnto(__th_13)
+			__th_15 := xaRtAeadChacha20BlockOnto(__th_14)
+			return xaRtAeadChacha20XorOnto(__th_15)
 		}(),
 	)
 }

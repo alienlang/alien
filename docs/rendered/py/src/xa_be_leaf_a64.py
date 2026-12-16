@@ -2567,13 +2567,13 @@ def xa_be_a64_leaf_emit_tramp3(c_sym, params0, cl, general):
     entry = (chk if al_truthy(xa_be_leaf_desc_raw_p(cl[2])) else (xa_be_a64_leaf_tag_cls(stk_cls, tags, chk) if (not (stk_cls is None)) else xa_be_a64_leaf_tag_args(params, 0, chk)))
     return xa_rev_prepend(entry, xa_append_fast(cl[1], cons([sym("lbl"), slow], tail(general))))
 
-# Build AArch64 `xa_lf_fast_<c-sym>` MIR: tail branch (<= 6 args) or framed packer for 7 (64B), 9 (80B), 12 (96B).
+# Build AArch64 `xa_lf_fast_<c-sym>` MIR: tail branch (<= 6 args) or framed packer for 7/8 (64B), 9 (80B), 11/12 (96B).
 # local
 def xa_be_a64_leaf_zc_fast_body(c_sym, rt_zc_sym, nparams):
     if (nparams <= 6):
         return [[sym("lbl"), xa_be_leaf_fast_lbl(c_sym)], [sym("b"), rt_zc_sym]]
     else:
-        fsz = (64 if al_num_eq(nparams, 7) else (80 if al_num_eq(nparams, 9) else 96))
+        fsz = (64 if (al_num_eq(nparams, 7) or al_num_eq(nparams, 8)) else (80 if al_num_eq(nparams, 9) else 96))
         d = xa_be_leaf_mk_desc("aarch64", "aapcs64", True, None, None, fsz, None)
         pack = ([
             [sym("stp-off"), 0, 1, 31, 0],
@@ -2584,10 +2584,24 @@ def xa_be_a64_leaf_zc_fast_body(c_sym, rt_zc_sym, nparams):
             [sym("stp-off"), 0, 1, 31, 0],
             [sym("stp-off"), 2, 3, 31, 2],
             [sym("stp-off"), 4, 5, 31, 4],
+            [sym("stp-off"), 6, 7, 31, 6]
+        ] if al_num_eq(nparams, 8) else ([
+            [sym("stp-off"), 0, 1, 31, 0],
+            [sym("stp-off"), 2, 3, 31, 2],
+            [sym("stp-off"), 4, 5, 31, 4],
             [sym("stp-off"), 6, 7, 31, 6],
             [sym("ldr-x"), 9, 29, 16],
             [sym("str-x"), 9, 31, 64]
-        ] if al_num_eq(nparams, 9) else [
+        ] if al_num_eq(nparams, 9) else ([
+            [sym("stp-off"), 0, 1, 31, 0],
+            [sym("stp-off"), 2, 3, 31, 2],
+            [sym("stp-off"), 4, 5, 31, 4],
+            [sym("stp-off"), 6, 7, 31, 6],
+            [sym("ldp-off"), 9, 10, 29, 2],
+            [sym("ldr-x"), 11, 29, 32],
+            [sym("stp-off"), 9, 10, 31, 8],
+            [sym("stp-off"), 11, 31, 31, 10]
+        ] if al_num_eq(nparams, 11) else [
             [sym("stp-off"), 0, 1, 31, 0],
             [sym("stp-off"), 2, 3, 31, 2],
             [sym("stp-off"), 4, 5, 31, 4],
@@ -2596,7 +2610,7 @@ def xa_be_a64_leaf_zc_fast_body(c_sym, rt_zc_sym, nparams):
             [sym("ldp-off"), 11, 12, 29, 4],
             [sym("stp-off"), 9, 10, 31, 8],
             [sym("stp-off"), 11, 12, 31, 10]
-        ]))
+        ]))))
         return cons(
             [sym("lbl"), xa_be_leaf_fast_lbl(c_sym)],
             xa_append_fast(

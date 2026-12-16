@@ -72,9 +72,16 @@
       ffi-read-bytes-into! ffi-crc32 ffi-crc32c ffi-xxh64 ffi-find-byte
       ffi-f64-dot-ptr ffi-f64-dot-norm-ptr
       ffi-alloc-buf ffi-free-buf ffi-state-get ffi-state-set ffi-secret-alloc ffi-zeroize! secret-slot-from-ffi
-      ffi-aes128-gcm-seal ffi-aes128-gcm-open ffi-aes256-gcm-seal ffi-aes256-gcm-open
-      ffi-chacha20-poly1305-seal ffi-chacha20-poly1305-open ffi-sha256 ffi-hmac-sha256
-      ffi-chacha20-block ffi-chacha20-hp-mask ffi-chacha20-xor)
+      ffi-aes128-gcm-seal ffi-aes128-gcm-open ffi-aes128-gcm-open-noclobb
+      ffi-aes256-gcm-seal ffi-aes256-gcm-open ffi-aes256-gcm-open-noclobb
+      ffi-chacha20-poly1305-seal ffi-chacha20-poly1305-open ffi-chacha20-poly1305-open-noclobb
+      ffi-sha256 ffi-hmac-sha256 ffi-hmac-sha256-trunc ffi-aes128-ecb-block ffi-aes256-ecb-block
+      ffi-chacha20-block ffi-chacha20-hp-mask ffi-chacha20-xor
+      ffi-aes128-ecb-ctx-init ffi-aes128-ecb-ctx-encrypt-block ffi-aes128-ecb-ctx-hp-mask ffi-aes128-ecb-ctx-wipe
+      ffi-aes256-ecb-ctx-init ffi-aes256-ecb-ctx-encrypt-block ffi-aes256-ecb-ctx-hp-mask ffi-aes256-ecb-ctx-wipe
+      ffi-aes128-gcm-ctx-init ffi-aes128-gcm-ctx-seal ffi-aes128-gcm-ctx-open ffi-aes128-gcm-ctx-open-noclobb ffi-aes128-gcm-ctx-wipe
+      ffi-aes256-gcm-ctx-init ffi-aes256-gcm-ctx-seal ffi-aes256-gcm-ctx-open ffi-aes256-gcm-ctx-open-noclobb ffi-aes256-gcm-ctx-wipe
+      ffi-hkdf-sha256-extract ffi-hkdf-sha256-expand ffi-hkdf-sha256-expand-label)
      (xae-raise (cat "FFI error: cannot execute foreign memory builtin '" (str bname)
                      "' in alien-eval interpreter (compile with --out-obj)")))
     ((sys-fd-read-ptr sys-fd-read-exact-ptr sys-fd-write-ptr
@@ -230,6 +237,18 @@
     (bytes-sha256-slice (xae-b-bytes-sha256-slice arg-vals genv))
     (bytes-chacha20-block (xae-b-bytes-chacha20-block arg-vals genv))
     (bytes-chacha20-xor (xae-b-bytes-chacha20-xor arg-vals genv))
+    (bytes-hkdf-sha256-expand (xae-b-bytes-hkdf-sha256-expand arg-vals genv))
+    (bytes-hkdf-sha256-expand-label (xae-b-bytes-hkdf-sha256-expand-label arg-vals genv))
+    (secret-slot-from-bytes (xae-b-secret-slot-from-bytes arg-vals genv))
+    (secret-slot-len (xae-b-secret-slot-len arg-vals genv))
+    (secret-slot-live-p (xae-b-secret-slot-live-p arg-vals genv))
+    (secret-slot-wipe! (xae-b-secret-slot-wipe arg-vals genv))
+    (secret-slot-aes128-ecb (xae-b-secret-slot-aes128-ecb arg-vals genv))
+    (secret-slot-aes256-ecb (xae-b-secret-slot-aes256-ecb arg-vals genv))
+    (secret-slot-aes128-ecb-into (xae-b-secret-slot-aes128-ecb-into arg-vals genv))
+    (secret-slot-aes256-ecb-into (xae-b-secret-slot-aes256-ecb-into arg-vals genv))
+    (secret-slot-aes128-ecb-u64 (xae-b-secret-slot-aes128-ecb-u64 arg-vals genv))
+    (secret-slot-aes128-hp-mask5 (xae-b-secret-slot-aes128-hp-mask5 arg-vals genv))
     (char-code (xae-b-char-code arg-vals genv))
     (string-to-symbol (xae-b-string-to-symbol arg-vals genv))
     (symbol-to-string (xae-b-symbol-to-string arg-vals genv))
@@ -380,7 +399,11 @@
       u8-vec-copy u8-vec-fill u8-vec-eq-range
       u64 u64->i64 u64-not u64-bswap u64+ u64- u64* u64-mulhi u64-div u64-rem u64-add-carry u64-sub-borrow
       u64-and u64-or u64-xor u64-shl u64-shr u64-sar u64-rotl u64-rotr u64= u64< u64<= u64> u64>=
-      sha256 hmac-sha256 bytes-sha256-slice bytes-chacha20-block bytes-chacha20-xor)
+      sha256 hmac-sha256 bytes-sha256-slice bytes-chacha20-block bytes-chacha20-xor
+      bytes-hkdf-sha256-expand bytes-hkdf-sha256-expand-label
+      secret-slot-from-bytes secret-slot-len secret-slot-live-p secret-slot-wipe!
+      secret-slot-aes128-ecb secret-slot-aes256-ecb secret-slot-aes128-ecb-into secret-slot-aes256-ecb-into
+      secret-slot-aes128-ecb-u64 secret-slot-aes128-hp-mask5)
      (if (fx> (xae-genv-try-depth genv) 0)
        (xae-dispatch-leaf bname arg-vals genv)
        (xae-unwrap-guard-mv
@@ -389,6 +412,43 @@
                      (bind (v ng) (xae-dispatch-leaf bname arg-vals genv)
                        (vec xae-ok-sentinel v ng))))))))
     (else (values (xae-dispatch-pure-1 bname arg-vals genv) genv))))
+
+;; Pure crypto/SecretSlot builtins resolved lazily on first lookup so `alien-eval` startup pays zero map-insert cost.
+(def xae-lazy-pure-bi-p ((sym sym)) -> bool
+  (case sym
+    ((bytes-hkdf-sha256-expand bytes-hkdf-sha256-expand-label
+      secret-slot-from-bytes secret-slot-len secret-slot-live-p secret-slot-wipe!
+      secret-slot-aes128-ecb secret-slot-aes256-ecb secret-slot-aes128-ecb-into secret-slot-aes256-ecb-into
+      secret-slot-aes128-ecb-u64 secret-slot-aes128-hp-mask5) t)
+    (else nil)))
+
+;; Impure `!ffi` builtins resolved lazily on lookup miss (outside `--pure`), raising the FFI error on call.
+(def xae-lazy-ffi-bi-p ((sym sym)) -> bool
+  (case sym
+    ((ffi-ptr-add ffi-read-bytes ffi-write-bytes ffi-read-str ffi-read-cstr ffi-find-json-special ffi-skip-json-ws
+      ffi-read-i64 ffi-read-i64-fx ffi-write-i64 ffi-read-i32 ffi-read-u32 ffi-write-i32 ffi-read-f64 ffi-write-f64
+      ffi-read-f32 ffi-write-f32 ffi-read-u32-be ffi-write-u32-be ffi-read-u64-be ffi-write-u64-be
+      ffi-span-eq ffi-memeq ffi-copy-at ffi-scan-copy-json-str ffi-parse-i64-to ffi-parse-f64-to
+      ffi-read-leb128-to ffi-read-zigzag-to ffi-read-zigzag-array ffi-write-leb128 ffi-write-zigzag
+      ffi-write-zigzag-from ffi-write-zigzag-array ffi-write-i64-dec
+      ffi-read-u8 ffi-write-u8 ffi-memcpy ffi-memset
+      ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
+      ffi-read-i64-vec ffi-write-i64-vec
+      ffi-read-i32-vec ffi-read-i32-vec-into! ffi-write-i32-vec
+      ffi-read-bytes-into! ffi-crc32 ffi-crc32c ffi-xxh64 ffi-find-byte
+      ffi-f64-dot-ptr ffi-f64-dot-norm-ptr
+      ffi-alloc-buf ffi-free-buf ffi-state-get ffi-state-set ffi-secret-alloc ffi-zeroize! secret-slot-from-ffi
+      ffi-aes128-gcm-seal ffi-aes128-gcm-open ffi-aes128-gcm-open-noclobb
+      ffi-aes256-gcm-seal ffi-aes256-gcm-open ffi-aes256-gcm-open-noclobb
+      ffi-chacha20-poly1305-seal ffi-chacha20-poly1305-open ffi-chacha20-poly1305-open-noclobb
+      ffi-sha256 ffi-hmac-sha256 ffi-hmac-sha256-trunc ffi-aes128-ecb-block ffi-aes256-ecb-block
+      ffi-chacha20-block ffi-chacha20-hp-mask ffi-chacha20-xor
+      ffi-aes128-ecb-ctx-init ffi-aes128-ecb-ctx-encrypt-block ffi-aes128-ecb-ctx-hp-mask ffi-aes128-ecb-ctx-wipe
+      ffi-aes256-ecb-ctx-init ffi-aes256-ecb-ctx-encrypt-block ffi-aes256-ecb-ctx-hp-mask ffi-aes256-ecb-ctx-wipe
+      ffi-aes128-gcm-ctx-init ffi-aes128-gcm-ctx-seal ffi-aes128-gcm-ctx-open ffi-aes128-gcm-ctx-open-noclobb ffi-aes128-gcm-ctx-wipe
+      ffi-aes256-gcm-ctx-init ffi-aes256-gcm-ctx-seal ffi-aes256-gcm-ctx-open ffi-aes256-gcm-ctx-open-noclobb ffi-aes256-gcm-ctx-wipe
+      ffi-hkdf-sha256-extract ffi-hkdf-sha256-expand ffi-hkdf-sha256-expand-label) t)
+    (else nil)))
 
 ;; Registers a list of builtin symbol names into a unique `!map` in-place via FBIP for fast evaluator startup.
 (def- xae-reg-builtins! ((m (!map sym any)) (specs xae-sym-list)) -> (!map sym any)
@@ -482,18 +542,7 @@
                  xa-pvec-ok-p xa-pvec-len xa-pvec-ref xa-std-parse-lisp-try
                  map len at put str sym int cat sub byte xa-try get has del
                  map-get-or get-or vec-get-or pvec-get-or list-head-or try-parse-lisp
-                 ffi-null-ptr ffi-ptr-null? ffi-ptr-add ffi-read-bytes ffi-write-bytes ffi-find-json-special ffi-skip-json-ws
-                 ffi-read-str ffi-read-cstr ffi-read-i64 ffi-read-i64-fx ffi-write-i64 ffi-read-i32 ffi-read-u32 ffi-write-i32 ffi-read-f64 ffi-write-f64 ffi-read-f32 ffi-write-f32 ffi-read-u32-be ffi-write-u32-be ffi-read-u64-be ffi-write-u64-be ffi-span-eq ffi-memeq ffi-copy-at ffi-scan-copy-json-str ffi-parse-i64-to ffi-parse-f64-to ffi-read-leb128-to ffi-read-zigzag-to ffi-read-zigzag-array ffi-write-leb128 ffi-write-zigzag ffi-write-zigzag-from ffi-write-zigzag-array ffi-write-i64-dec
-                 ffi-read-u8 ffi-write-u8 ffi-memcpy ffi-memset
-                 ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
-                 ffi-read-i64-vec ffi-write-i64-vec
-                 ffi-read-i32-vec ffi-read-i32-vec-into! ffi-write-i32-vec
-                 ffi-read-bytes-into! ffi-crc32 ffi-crc32c ffi-xxh64 ffi-find-byte
-                 ffi-f64-dot-ptr ffi-f64-dot-norm-ptr
-                 ffi-alloc-buf ffi-free-buf ffi-state-get ffi-state-set ffi-secret-alloc ffi-zeroize! secret-slot-from-ffi
-                 ffi-aes128-gcm-seal ffi-aes128-gcm-open ffi-aes256-gcm-seal ffi-aes256-gcm-open
-                 ffi-chacha20-poly1305-seal ffi-chacha20-poly1305-open ffi-sha256 ffi-hmac-sha256
-                 ffi-chacha20-block ffi-chacha20-hp-mask ffi-chacha20-xor
+                 ffi-null-ptr ffi-ptr-null?
                  sys-fd-read-ptr sys-fd-read-exact-ptr sys-fd-write-ptr
                  sys-fd-read-bytes sys-fd-write-bytes))))
     (vec (xae-t21-reg-builtins (xae-word-reg-builtins m2)) 0 (map) (map) is-child (map) nil (cons 'env-id is-child) 0 nil nil (cons 0 (map)) nil 0 0 0 0 nil
@@ -515,18 +564,6 @@
                  node-listen node-connect xa-jit-call
                  sys-argv sys-stat sys-lstat sys-readlink sys-getcwd sys-mkdir sys-rename sys-unlink
                  sys-time-ns sys-wall-seconds sys-readdir sys-exec proc-spawn proc-write proc-read-line proc-wait xa-try
-                 ffi-ptr-add ffi-read-bytes ffi-write-bytes ffi-read-str ffi-read-cstr ffi-find-json-special ffi-skip-json-ws
-                 ffi-read-i64 ffi-read-i64-fx ffi-write-i64 ffi-read-i32 ffi-read-u32 ffi-write-i32 ffi-read-f64 ffi-write-f64 ffi-read-f32 ffi-write-f32 ffi-read-u32-be ffi-write-u32-be ffi-read-u64-be ffi-write-u64-be ffi-span-eq ffi-memeq ffi-copy-at ffi-scan-copy-json-str ffi-parse-i64-to ffi-parse-f64-to ffi-read-leb128-to ffi-read-zigzag-to ffi-read-zigzag-array ffi-write-leb128 ffi-write-zigzag ffi-write-zigzag-from ffi-write-zigzag-array ffi-write-i64-dec
-                 ffi-read-u8 ffi-write-u8 ffi-memcpy ffi-memset
-                 ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
-                 ffi-read-i64-vec ffi-write-i64-vec
-                 ffi-read-i32-vec ffi-read-i32-vec-into! ffi-write-i32-vec
-                 ffi-read-bytes-into! ffi-crc32 ffi-crc32c ffi-xxh64 ffi-find-byte
-                 ffi-f64-dot-ptr ffi-f64-dot-norm-ptr
-                 ffi-alloc-buf ffi-free-buf ffi-state-get ffi-state-set ffi-secret-alloc ffi-zeroize! secret-slot-from-ffi
-                 ffi-aes128-gcm-seal ffi-aes128-gcm-open ffi-aes256-gcm-seal ffi-aes256-gcm-open
-                 ffi-chacha20-poly1305-seal ffi-chacha20-poly1305-open ffi-sha256 ffi-hmac-sha256
-                 ffi-chacha20-block ffi-chacha20-hp-mask ffi-chacha20-xor
                  sys-fd-read-ptr sys-fd-read-exact-ptr sys-fd-write-ptr
                  sys-fd-read-bytes sys-fd-write-bytes))))
     (put (xae-genv-with-bindings env bm) 7 (cons 'pure-env nil))))

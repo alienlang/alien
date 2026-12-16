@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 35 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 37 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -66,12 +66,45 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
+func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alList(xs ...any) []any { return xs }
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
+
+// Unpack `"lbl@msg~..."` into `(data lbl "string" msg)` forms prepended onto `tail` (saves static .data).
+// local
+func xaAirRtUnpackSdataL(s any, p any, n any, acc any) any {
+	if (p >= n) {
+		return acc
+	} else {
+		sep := stringFind(s, "~", p)
+		end := func() any { if (sep < 0) { return n }; return sep }()
+		atp := stringFind(s, "@", p)
+		if ((atp < 0) || (atp >= end)) {
+			panic("xa-air-rt-unpack-sdata: malformed entry")
+		} else {
+			return xaAirRtUnpackSdataL(
+				s,
+				alWrap((end + 1)),
+				n,
+				alCons([]any{
+					alSym("data"),
+					alCat("rt_d_", alSub(s, p, atp)),
+					"string",
+					alSub(s, alWrap((atp + 1)), end),
+				}, acc),
+			)
+		}
+	}
+}
+
+// Unpack `"lbl@msg~..."` into `(data lbl "string" msg)` forms in order followed by `tail`.
+func xaAirRtUnpackSdata(s any, tail any) any {
+	return xaAppendFast(reverse(xaAirRtUnpackSdataL(s, 0, alLen(s), nil)), tail)
+}
 
 // Returns M4a core portable runtime static (data ...) forms: formatting tokens, type names, and error messages.
 func xaAirRtParseStrDataRev(s any, i int64, n int64, acc any) any {

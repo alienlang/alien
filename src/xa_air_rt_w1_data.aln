@@ -30,32 +30,32 @@
 ;; `mode == 0`: walk list spine `xs`, accumulating reversed results in `acc`.
 ;; `mode == 1`: resume parent frame on `stk` with completed child value `xs`.
 (def- xa-air-rt-tmpl-subst-loop (mode xs keys vals acc stk)
-  (if (eq mode 1)
-    (if (null stk)
-      xs
-      (let ((fr (car stk)))
-        (xa-air-rt-tmpl-subst-loop 0 (car fr) keys vals (cons xs (cdr fr)) (cdr stk))))
-    (cond
-      ((null xs)
-       (xa-air-rt-tmpl-subst-loop 1 (reverse acc) keys vals nil stk))
-      ((not (pairp xs))
-       (let* ((hit (if (symbolp xs) (xa-air-rt-tmpl-lookup xs keys vals) nil))
-              (tail (if (null hit) xs (cdr hit))))
-         (xa-air-rt-tmpl-subst-loop 1 (xa-air-rt-tmpl-rev-push acc tail) keys vals nil stk)))
-      (t
-       (let ((h (car xs)) (tl (cdr xs)))
-         (cond
-           ((and (pairp h) (eq (car h) '$@) (pairp (cdr h)) (null (cddr h)))
-            (let ((hit (xa-air-rt-tmpl-lookup (cadr h) keys vals)))
-              (if (null hit)
-                (xa-air-rt-tmpl-subst-loop 0 tl keys vals (cons h acc) stk)
-                (xa-air-rt-tmpl-subst-loop 0 tl keys vals (xa-air-rt-tmpl-rev-push (cdr hit) acc) stk))))
-           ((pairp h)
-            (xa-air-rt-tmpl-subst-loop 0 h keys vals nil (cons (cons tl acc) stk)))
-           ((symbolp h)
-            (let ((hit (xa-air-rt-tmpl-lookup h keys vals)))
-              (xa-air-rt-tmpl-subst-loop 0 tl keys vals (cons (if (null hit) h (cdr hit)) acc) stk)))
-           (t (xa-air-rt-tmpl-subst-loop 0 tl keys vals (cons h acc) stk))))))))
+  (cond
+    ((eq mode 1)
+     (if (null stk)
+       xs
+       (let ((fr (car stk)))
+         (xa-air-rt-tmpl-subst-loop 0 (car fr) keys vals (cons xs (cdr fr)) (cdr stk)))))
+    ((null xs)
+     (xa-air-rt-tmpl-subst-loop 1 (reverse acc) keys vals nil stk))
+    ((not (pairp xs))
+     (let* ((hit (if (symbolp xs) (xa-air-rt-tmpl-lookup xs keys vals) nil))
+            (tail (if (null hit) xs (cdr hit))))
+       (xa-air-rt-tmpl-subst-loop 1 (xa-air-rt-tmpl-rev-push acc tail) keys vals nil stk)))
+    (t
+     (let ((h (car xs)) (tl (cdr xs)))
+       (cond
+         ((and (pairp h) (eq (car h) '$@) (pairp (cdr h)) (null (cddr h)))
+          (let ((hit (xa-air-rt-tmpl-lookup (cadr h) keys vals)))
+            (if (null hit)
+              (xa-air-rt-tmpl-subst-loop 0 tl keys vals (cons h acc) stk)
+              (xa-air-rt-tmpl-subst-loop 0 tl keys vals (xa-air-rt-tmpl-rev-push (cdr hit) acc) stk))))
+         ((pairp h)
+          (xa-air-rt-tmpl-subst-loop 0 h keys vals nil (cons (cons tl acc) stk)))
+         ((symbolp h)
+          (let ((hit (xa-air-rt-tmpl-lookup h keys vals)))
+            (xa-air-rt-tmpl-subst-loop 0 tl keys vals (cons (if (null hit) h (cdr hit)) acc) stk)))
+         (t (xa-air-rt-tmpl-subst-loop 0 tl keys vals (cons h acc) stk)))))))
 
 ;; Instantiate static quoted S-expression template `tmpl` by replacing symbols in `keys` with corresponding
 ;; values in `vals` and splicing lists at `($@ key)` markers.
@@ -251,50 +251,52 @@
                      (nth 3 stvars) (nth 4 stvars) (nth 5 stvars) (nth 6 stvars))))
       (xa-air-rt-w1d-sha-rounds-loop (+ idx 1) n is-sched nst (cons frm acc)))))
 
-;; Constructs the noguard multi-block rt_w1d_sha256_blocks_scalar(st, blk, nblks) routine with 8x-unrolled
-;; 64-round compression over a stack-allocated 264-byte message schedule scratch buffer wiped once on exit.
+;; Constructs the noguard multi-block rt_w1d_sha256_blocks_scalar(st, blk, nblks) routine as a compact
+;; constant-time 64-round loop over a stack-allocated 256-byte message schedule wiped once on exit.
 (def xa-air-rt-w1d-sha256-block-routine ()
-  (let* ((stvars '(a b c d e f g h))
-         (stvars4 '(e f g h a b c d))
-         (r0_3 (xa-air-rt-w1d-sha-rounds-loop 0 4 nil stvars nil))
-         (r4_7 (xa-air-rt-w1d-sha-rounds-loop 0 4 nil stvars4 nil))
-         (r_sched8 (xa-air-rt-w1d-sha-rounds-loop 0 8 t stvars nil)))
-    (xa-air-rt-tmpl-s3
-      '(routine "rt_w1d_sha256_blocks_scalar" ((st ptr) (blk i64) (nblks i64)) -> () (attrs noguard no-tc)
-         (if (<= nblks 0) (ret))
-         (let ((wbuf ptr (alloca 256)) (stslot ptr (alloca 8)) (bp ptr (i64->ptr blk)) (nrem i64 nblks)) (store i64 stslot 0 (ptr->i64 st))
-           (while (> nrem 0)
-             (let*
-               ((stp0 ptr (i64->ptr (load i64 stslot 0))) (kptr ptr (i64->ptr (val->i64 (data "rt_d_sha_k64"))))
-                 (wp ptr wbuf) (a i64 (zext i64 (load i32 stp0 0))) (b i64 (zext i64 (load i32 stp0 4)))
-                 (c i64 (zext i64 (load i32 stp0 8))) (d i64 (zext i64 (load i32 stp0 12)))
-                 (e i64 (zext i64 (load i32 stp0 16))) (f i64 (zext i64 (load i32 stp0 20)))
-                 (g i64 (zext i64 (load i32 stp0 24))) (h i64 (zext i64 (load i32 stp0 28))) (woff i64 0))
-               (progn
-                 (while (< woff 64)
-                   (progn (set! wp (ptr+ wbuf woff)) (let . $x0) (set! wp (ptr+ wbuf (+ woff 16))) (set! kptr (ptr+ kptr 32))
-                     (let . $x1) (set! bp (ptr+ bp 32)) (set! kptr (ptr+ kptr 32)) (set! woff (+ woff 32))))
-                 (set! woff 64)
-                 (while (< woff 256) (progn (set! wp (ptr+ wbuf woff)) ($@ $x2) (set! kptr (ptr+ kptr 64)) (set! woff (+ woff 32))))
-                 (let ((stp ptr (i64->ptr (load i64 stslot 0))))
-                   (store i32 stp 0 (trunc i32 (+ (zext i64 (load i32 stp 0)) a)))
-                   (store i32 stp 4 (trunc i32 (+ (zext i64 (load i32 stp 4)) b)))
-                   (store i32 stp 8 (trunc i32 (+ (zext i64 (load i32 stp 8)) c)))
-                   (store i32 stp 12 (trunc i32 (+ (zext i64 (load i32 stp 12)) d)))
-                   (store i32 stp 16 (trunc i32 (+ (zext i64 (load i32 stp 16)) e)))
-                   (store i32 stp 20 (trunc i32 (+ (zext i64 (load i32 stp 20)) f)))
-                   (store i32 stp 24 (trunc i32 (+ (zext i64 (load i32 stp 24)) g)))
-                   (store i32 stp 28 (trunc i32 (+ (zext i64 (load i32 stp 28)) h))))
-                 (set! nrem (- nrem 1)))))
-           (let ((wbase i64 (ptr->i64 wbuf)) (wi i64 0))
-             (while (< wi 256) (store-rel i64 (i64->ptr (+ wbase wi)) 0 0) (set! wi (+ wi 8))))
-           (fence)))
-      '($x0 $x1 $x2)
-      (cons '((q01 i64 (bswap64 (load i64 bp 0)))
-                            (q23 i64 (bswap64 (load i64 bp 8))))
-                      r0_3) (cons '((q01 i64 (bswap64 (load i64 bp 16)))
-                            (q23 i64 (bswap64 (load i64 bp 24))))
-                      r4_7) r_sched8)))
+  '(routine "rt_w1d_sha256_blocks_scalar" ((st ptr) (blk i64) (nblks i64)) -> () (attrs noguard no-tc)
+     (if (<= nblks 0) (ret))
+     (let ((wbuf ptr (alloca 256)) (bp ptr (i64->ptr blk)) (kptr ptr (i64->ptr (val->i64 (data "rt_d_sha_k64")))) (nrem i64 nblks))
+       (while (> nrem 0)
+         (let ((i i64 0))
+           (while (< i 16)
+             (store i32 wbuf (shl (and i 15) 2) (bswap32 (load i32 bp (shl (and i 15) 2))))
+             (set! i (+ i 1)))
+           (while (< i 64)
+             (let* ((x15 i64 (zext i64 (load i32 wbuf (shl (and (- i 15) 63) 2))))
+                    (x2 i64 (zext i64 (load i32 wbuf (shl (and (- i 2) 63) 2))))
+                    (s0 i64 (xor (rotr32 x15 7) (xor (rotr32 x15 18) (shr x15 3))))
+                    (s1 i64 (xor (rotr32 x2 17) (xor (rotr32 x2 19) (shr x2 10))))
+                    (w0 i64 (+ (+ (zext i64 (load i32 wbuf (shl (and (- i 16) 63) 2))) s0)
+                               (+ (zext i64 (load i32 wbuf (shl (and (- i 7) 63) 2))) s1))))
+               (store i32 wbuf (shl (and i 63) 2) (trunc i32 w0)))
+             (set! i (+ i 1))))
+         (let ((a i64 (zext i64 (load i32 st 0))) (b i64 (zext i64 (load i32 st 4)))
+               (c i64 (zext i64 (load i32 st 8))) (d i64 (zext i64 (load i32 st 12)))
+               (e i64 (zext i64 (load i32 st 16))) (f i64 (zext i64 (load i32 st 20)))
+               (g i64 (zext i64 (load i32 st 24))) (h i64 (zext i64 (load i32 st 28))) (r i64 0))
+           (while (< r 64)
+             (let* ((s1 i64 (xor (rotr32 e 6) (xor (rotr32 e 11) (rotr32 e 25))))
+                    (ch i64 (xor g (and e (xor f g))))
+                    (t1 i64 (+ (+ (+ h s1) ch) (+ (load i64 kptr (shl (and r 63) 3)) (zext i64 (load i32 wbuf (shl (and r 63) 2))))))
+                    (s0 i64 (xor (rotr32 a 2) (xor (rotr32 a 13) (rotr32 a 22))))
+                    (maj i64 (or (and a b) (and c (or a b)))))
+               (set! h g) (set! g f) (set! f e) (set! e (and (+ d t1) 4294967295))
+               (set! d c) (set! c b) (set! b a) (set! a (and (+ t1 (+ s0 maj)) 4294967295)))
+             (set! r (+ r 1)))
+           (store i32 st 0 (trunc i32 (+ (zext i64 (load i32 st 0)) a)))
+           (store i32 st 4 (trunc i32 (+ (zext i64 (load i32 st 4)) b)))
+           (store i32 st 8 (trunc i32 (+ (zext i64 (load i32 st 8)) c)))
+           (store i32 st 12 (trunc i32 (+ (zext i64 (load i32 st 12)) d)))
+           (store i32 st 16 (trunc i32 (+ (zext i64 (load i32 st 16)) e)))
+           (store i32 st 20 (trunc i32 (+ (zext i64 (load i32 st 20)) f)))
+           (store i32 st 24 (trunc i32 (+ (zext i64 (load i32 st 24)) g)))
+           (store i32 st 28 (trunc i32 (+ (zext i64 (load i32 st 28)) h))))
+         (set! bp (ptr+ bp 64))
+         (set! nrem (- nrem 1)))
+       (let ((wbase i64 (ptr->i64 wbuf)) (wi i64 0))
+         (while (< wi 256) (store-rel i64 (i64->ptr (+ wbase wi)) 0 0) (set! wi (+ wi 8))))
+       (fence))))
 
 ;; Builds a 256-byte 0/1 classification LUT (whitespace or S-exp delimiters) in reverse countdown order.
 (def xa-air-rt-w1d-lut256-rev (i vals acc)
@@ -343,6 +345,10 @@
 ;;; ----------------------------------------------------------------------------
 
 ;; Exports Wave 1 Data static (data ...) forms: canonical empty HAMT map, 256 single-byte strings,
+;; Static string/error/format messages shared by `xa-air-rt-w1d-data` and lazy MIR data selection.
+(def xa-air-rt-w1d-msg-data ()
+  (xa-air-rt-unpack-sdata "msg_not_map@Expected map\n~msg_not_slice@Expected slice\n~msg_depth@Maximum recursion depth exceeded\n~msg_i32_rng@i32 element out of range (expected -2147483648..2147483647)\n~msg_u8_rng@u8 element out of range (expected 0..255)\n~msg_f32add_len@f32-vec-add length mismatch\n~msg_i32add_len@i32-vec-add length mismatch\n~msg_nul@Path contains interior NUL byte\n~msg_map_odd@map expects even number of key/value arguments\n~fmt_map_pfx@#<map:~fmt_pid_pfx@#<pid:~fmt_fut@#<future>~fmt_f64v_pfx@#<f64-vec:~fmt_i64v_pfx@#<i64-vec:~fmt_f32v_pfx@#<f32-vec:~fmt_i32v_pfx@#<i32-vec:~fmt_u8v_pfx@#<u8-vec:~fmt_eb_pfx@#<ext-bytes len=~fmt_mb@#<mut-bytes>~msg_eb_nothash@ext-bytes: not-hashable\n~ef_strbuf@strbuf: expected builder, got ~fmt_gt@>~fmt_squote@'~fmt_dotch@.~fmt_bar@|~fmt_esc_nl@\\n~fmt_esc_tab@\\t~fmt_esc_cr@\\r~w1d_io@File I/O error\n" nil))
+
 ;; SHA-256 H0/K tables, scanner LUTs, and data-structure error/formatting strings.
 (def xa-air-rt-w1d-data ()
   (let* ((sha-k-vals
@@ -381,36 +387,7 @@
                  (xa-air-rt-w1d-rep-rev 92 16
                    (cons 128 (xa-air-rt-w1d-rep-rev 0 29 (list 3 0))))) (xa-air-rt-w1d-crc32c-s8-bytes) (xa-air-rt-w1d-mask8-bytes))))
          (strs
-           '(
-             (data "rt_d_msg_not_map" "string" "Expected map\n")
-             (data "rt_d_msg_not_slice" "string" "Expected slice\n")
-             (data "rt_d_msg_depth" "string" "Maximum recursion depth exceeded\n")
-             (data "rt_d_msg_i32_rng" "string" "i32 element out of range (expected -2147483648..2147483647)\n")
-             (data "rt_d_msg_u8_rng" "string" "u8 element out of range (expected 0..255)\n")
-             (data "rt_d_msg_f32add_len" "string" "f32-vec-add length mismatch\n")
-             (data "rt_d_msg_i32add_len" "string" "i32-vec-add length mismatch\n")
-             (data "rt_d_msg_nul" "string" "Path contains interior NUL byte\n")
-             (data "rt_d_msg_map_odd" "string" "map expects even number of key/value arguments\n")
-             (data "rt_d_fmt_map_pfx" "string" "#<map:")
-             (data "rt_d_fmt_pid_pfx" "string" "#<pid:")
-             (data "rt_d_fmt_fut" "string" "#<future>")
-             (data "rt_d_fmt_f64v_pfx" "string" "#<f64-vec:")
-             (data "rt_d_fmt_i64v_pfx" "string" "#<i64-vec:")
-             (data "rt_d_fmt_f32v_pfx" "string" "#<f32-vec:")
-             (data "rt_d_fmt_i32v_pfx" "string" "#<i32-vec:")
-             (data "rt_d_fmt_u8v_pfx" "string" "#<u8-vec:")
-             (data "rt_d_fmt_eb_pfx" "string" "#<ext-bytes len=")
-             (data "rt_d_fmt_mb" "string" "#<mut-bytes>")
-             (data "rt_d_msg_eb_nothash" "string" "ext-bytes: not-hashable\n")
-             (data "rt_d_ef_strbuf" "string" "strbuf: expected builder, got ")
-             (data "rt_d_fmt_gt" "string" ">")
-             (data "rt_d_fmt_squote" "string" "'")
-             (data "rt_d_fmt_dotch" "string" ".")
-             (data "rt_d_fmt_bar" "string" "|")
-             (data "rt_d_fmt_esc_nl" "string" "\\n")
-             (data "rt_d_fmt_esc_tab" "string" "\\t")
-             (data "rt_d_fmt_esc_cr" "string" "\\r")
-             (data "rt_d_w1d_io" "string" "File I/O error\n"))))
+           (xa-air-rt-w1d-msg-data)))
     (xa-air-rt-w1d-concat
       (list raw-tables strs (xa-air-rt-w1d-html-data) (xa-air-rt-w1d-aead-data)
             (xa-air-rt-w1d-blake2b-data) (xa-air-rt-w1d-sha1-data)
@@ -1008,9 +985,12 @@
                                                                          '((p $x0) (m i64))
                                                                          '$x0
                                                                          pt)))
-         (p-binds (if dot-p
-                    (if f32-p '((ca ptr (i64->ptr pa)) (cb ptr (i64->ptr pb))) '((ca ptr pa) (cb ptr pb)))
-                    (if f32-p '((cur ptr (i64->ptr p))) '((cur ptr p)))))
+         (p-binds
+           (cond
+             (dot-p
+              (if f32-p '((ca ptr (i64->ptr pa)) (cb ptr (i64->ptr pb))) '((ca ptr pa) (cb ptr pb))))
+             (f32-p '((cur ptr (i64->ptr p))))
+             (t '((cur ptr p)))))
          (r-bind (list (if f32-p '(acc f64 (f 0.0)) '(res f64 (f 0.0)))))
          (st86 (if f32-p 16 32))
          (sta64 (if f32-p 8 16))
@@ -2136,7 +2116,7 @@
       cs-rs)))
 
 ;; Internal helper assembling Wave 1 Data routines with caller-supplied eager or lazy groups.
-(def- xa-air-rt-w1d-routines-with (hlp-rs map-rs slice-rs vec-rs pvec-rs u8-2d-rs simd-rs bytes-rs beam-rs crypto-rs aead-rs)
+(def- xa-air-rt-w1d-routines-with (hlp-rs map-rs slice-rs vec-rs pvec-rs u8-2d-rs simd-rs bytes-rs beam-rs crypto-rs aead-rs tail-rs)
   (->> hlp-rs
     (xa-append-fast map-rs)
     (xa-append-fast slice-rs)
@@ -2152,12 +2132,7 @@
     (xa-append-fast crypto-rs)
     (xa-append-fast (xa-air-rt-w1d-poly-routines))
     (xa-append-fast aead-rs)
-    (xa-append-fast (xa-append-fast (xa-air-rt-w1d-blake2b-routines)
-      (xa-append-fast (xa-air-rt-tmpl-s4
-                        '(($@ $x0) ($@ $x1) ($@ $x2) ($@ $x3))
-                        '($x0 $x1 $x2 $x3)
-                        (xa-air-rt-w1d-hmac-routines) (xa-air-rt-w1d-sha1-routines) (xa-air-rt-w1d-modexp-routines) (xa-air-rt-w1d-siv-routines))
-                      (xa-air-rt-w1d-zc-crypto-routines))))))
+    (xa-append-fast (xa-append-fast (xa-air-rt-w1d-blake2b-routines) tail-rs))))
 
 ;; Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering.
 (def xa-air-rt-w1d-routines ()
@@ -2165,7 +2140,10 @@
     (xa-air-rt-w1d-vec-make-routines) (xa-air-rt-w1d-pvec-routines) (xa-air-rt-w1d-u8-2d-routines) (xa-air-rt-w1d-x64-simd-routines) (xa-air-rt-w1d-bytes-routines)
     (xa-air-rt-w1d-beam-with (xa-air-rt-w1n-expand-list (xa-air-rt-w1d-beam-run) nil (xa-air-rt-w1n-stmpl) nil)
       (xa-air-rt-w1d-beam-search-routines) (xa-air-rt-w1d-code-scan-routines))
-    (xa-air-rt-w1d-crypto-routines) (xa-air-rt-w1d-aead-routines)))
+    (xa-air-rt-w1d-crypto-routines) (xa-air-rt-w1d-aead-routines)
+    (xa-air-rt-w1d-concat
+      (list (xa-air-rt-w1d-hmac-routines) (xa-air-rt-w1d-sha1-routines) (xa-air-rt-w1d-modexp-routines)
+            (xa-air-rt-w1d-siv-routines) (xa-air-rt-w1d-zc-crypto-routines)))))
 
 ;; Lazy Wave 1 Data routines keeping compacted routine bodies unexpanded until actually reachable.
 (def xa-air-rt-w1d-routines-lazy ()
@@ -2173,4 +2151,7 @@
     (xa-air-rt-w1d-vec-make-routines-lazy) (xa-air-rt-w1d-pvec-routines-lazy) (xa-air-rt-w1d-u8-2d-routines-lazy) (xa-air-rt-w1d-x64-simd-routines-lazy) (xa-air-rt-w1d-bytes-routines-lazy)
     (xa-air-rt-w1d-beam-with (xa-air-rt-w1n-lazy-list (xa-air-rt-w1d-beam-run) 'w2p nil nil)
       (xa-air-rt-w1d-beam-search-routines-lazy) (xa-air-rt-w1d-code-scan-routines-lazy))
-    (xa-air-rt-w1d-crypto-routines-lazy) (xa-air-rt-w1d-aead-routines-lazy)))
+    (xa-air-rt-w1d-crypto-routines-lazy) (xa-air-rt-w1d-aead-routines-lazy)
+    (xa-air-rt-w1d-concat
+      (list (xa-air-rt-w1d-hmac-routines-lazy) (xa-air-rt-w1d-sha1-routines-lazy) (xa-air-rt-w1d-modexp-routines)
+            (xa-air-rt-w1d-siv-routines-lazy) (xa-air-rt-w1d-zc-crypto-routines-lazy)))))

@@ -985,7 +985,9 @@ func xaUqRoUpdIdx(_ hn: Any?, _ argc: Any?) -> Any? {
                 "i64-vec-jpeg-fdct8x8"
             )) != nil) ||
         (argc == 6 && (xaStrIn(hn, "u8-vec-lut256", "u8-vec-swizzle4")) != nil) ||
-        (argc == 5 && (xaStrIn(hn, "u8-vec-copy", "i32-vec-jpeg-idct8x8", "i32-vec-cms3-add")) != nil)) {
+        (argc == 5 && (xaStrIn(hn, "u8-vec-copy", "i32-vec-jpeg-idct8x8", "i32-vec-cms3-add")) != nil) ||
+        (argc == 4 &&
+            (xaStrIn(hn, "secret-slot-aes128-ecb-into", "secret-slot-aes256-ecb-into")) != nil)) {
         return 0
     } else if (argc == 7 && hn == "f32-vec-dot-rows") {
         return 6
@@ -1049,6 +1051,8 @@ func xaUqRoUpdBorrows(_ hn: Any?, _ ro: Any?, _ targ: Any?, _ env: Any?) -> Any?
             "i64-vec-jpeg-fdct8x8",
             "secret-slot-aead-seal-into",
             "secret-slot-aead-open-into",
+            "secret-slot-aes128-ecb-into",
+            "secret-slot-aes256-ecb-into",
             "secret-slot-quic-1rtt-seal-into",
             "secret-slot-quic-1rtt-open-into",
             "i32-vec-argon2-fill-block"

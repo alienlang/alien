@@ -2677,14 +2677,7 @@ function xaAirM4bTailCallees(stk, m) {
 function xaAirM4bSafeTailBiP(nm, rtM) {
   const bi = xaAirLRtBuiltin(nm);
   return al_or(
-    (
-      pairp(bi)
-        ? (() => {
-          const rtn = nth(2n, bi);
-          return al_or(xaBeX64PeepRtSvP(rtn), () => al_bool(rtM.has(rtn)));
-        })()
-        : null
-    ),
+    (pairp(bi) ? xaAirIpaSvnmX64RtOkP(nth(2n, bi), rtM) : null),
     () => xaSetHas(
       nm,
       " cons car cdr list vec null not eq equal error + - * / mod = < > <= >= fx+ fx- fx* fx/ fxmod fx= fx< fx> fx<= fx>= f64 f64+ f64- f64* f64/ f64= f64< f64> f64<= f64>= f64p pairp symbolp stringp numberp vecp int str sym sub cat len at put get has nth reverse string-join string-append string-ref char-code-at vec-ref vec-len vec-set i64-vec-ref i32-vec-ref u8-vec-ref f64-vec-ref f32-vec-ref "

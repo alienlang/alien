@@ -993,7 +993,9 @@ export function xaUqRoUpdIdx(hn: unknown, argc: unknown): unknown {
       ))) ||
     (al_equal(argc, 6n) && al_truthy(xaStrIn(hn, "u8-vec-lut256", "u8-vec-swizzle4"))) ||
     (al_equal(argc, 5n) &&
-      al_truthy(xaStrIn(hn, "u8-vec-copy", "i32-vec-jpeg-idct8x8", "i32-vec-cms3-add"))))) {
+      al_truthy(xaStrIn(hn, "u8-vec-copy", "i32-vec-jpeg-idct8x8", "i32-vec-cms3-add"))) ||
+    (al_equal(argc, 4n) &&
+      al_truthy(xaStrIn(hn, "secret-slot-aes128-ecb-into", "secret-slot-aes256-ecb-into"))))) {
     return 0n;
   } else if ((al_equal(argc, 7n) && al_equal(hn, "f32-vec-dot-rows"))) {
     return 6n;
@@ -1059,6 +1061,8 @@ export function xaUqRoUpdBorrows(hn: unknown, ro: unknown, targ: unknown, env: u
       "i64-vec-jpeg-fdct8x8",
       "secret-slot-aead-seal-into",
       "secret-slot-aead-open-into",
+      "secret-slot-aes128-ecb-into",
+      "secret-slot-aes256-ecb-into",
       "secret-slot-quic-1rtt-seal-into",
       "secret-slot-quic-1rtt-open-into",
       "i32-vec-argon2-fill-block"

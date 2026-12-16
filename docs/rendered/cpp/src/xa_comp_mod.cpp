@@ -3722,11 +3722,7 @@ using XaCompPred = std::function<bool(A)>;
 // local
 [[nodiscard]] bool xa_air_m4b_safe_tail_bi_p(std::string nm, auto rt_m) {
   const auto bi = xa_air_l_rt_builtin(nm);
-  return ((al_is_pair(bi) &&
-      al_truthy([&]() -> AlVal {
-        const auto rtn = al_nth(int64_t{2}, bi);
-        return al_or(xa_be_x64_peep_rt_sv_p(rtn), [&]() -> AlVal { return al_has(rt_m, rtn); });
-      }())) ||
+  return ((al_is_pair(bi) && al_truthy(xa_air_ipa_svnm_x64_rt_ok_p(al_nth(int64_t{2}, bi), rt_m))) ||
     al_truthy(xa_set_has(
       nm,
       " cons car cdr list vec null not eq equal error + - * / mod = < > <= >= fx+ fx- fx* fx/ fxmod fx= fx< fx> fx<= fx>= f64 f64+ f64- f64* f64/ f64= f64< f64> f64<= f64>= f64p pairp symbolp stringp numberp vecp int str sym sub cat len at put get has nth reverse string-join string-append string-ref char-code-at vec-ref vec-len vec-set i64-vec-ref i32-vec-ref u8-vec-ref f64-vec-ref f32-vec-ref "

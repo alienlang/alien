@@ -1,8 +1,36 @@
-// [Alien pure view (ts) | 33 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 35 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out: number[] = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0)!;
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i: any): number { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v: any, i: any): any { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 /** Flatten a list of Alien-S v2 form groups preserving declaration order. */
@@ -1652,91 +1680,41 @@ export function xaAcrDioForms(): unknown {
   return xaAcrDioConcat([xaAcrDioDataForms(), xaAcrDioPoolRoutines(), xaAcrDioAbiRoutines()]);
 }
 
+/** Decode a compact type-code run (`i` = `"i64"`, `v` = `"val"`) from `s[p..e)` into a list. */
+// local
+function xaAcrDioTys(s: unknown, p: unknown, e: unknown, acc: unknown): unknown {
+  if ((p >= e)) {
+    return reverse(acc);
+  } else {
+    return xaAcrDioTys(s, al_wrap((p + 1n)), e, cons(((al_at(s, p) === 118n) ? "val" : "i64"), acc));
+  }
+}
+
+/** Decode packed `"name:arg_tys:ret_tys ..."` string into `xa-acr-dio-expected-sigs` list. */
+// local
+function xaAcrDioSigsUnpack(s: unknown, p: unknown, n: unknown, acc: unknown): unknown {
+  if ((p >= n)) {
+    return reverse(acc);
+  } else {
+    const sp = stringFind(s, " ", p);
+    const end = ((sp < 0n) ? n : sp);
+    const c1 = stringFind(s, ":", p);
+    const c2 = stringFind(s, ":", al_wrap((c1 + 1n)));
+    return xaAcrDioSigsUnpack(s, al_wrap((end + 1n)), n, cons(
+      [
+        ("rt_acr_" + al_sub(s, p, c1)),
+        xaAcrDioTys(s, al_wrap((c1 + 1n)), c2, null),
+        xaAcrDioTys(s, al_wrap((c2 + 1n)), end, null)
+      ],
+      acc
+    ));
+  }
+}
+
 /** Return the exact signature allowlist matching every (routine ...) in xa-acr-dio-forms. */
 export function xaAcrDioExpectedSigs(): unknown {
-  return [
-    ["rt_acr_dio_memcpy", ["i64", "i64", "i64"], null],
-    ["rt_acr_dio_detach_cstr", ["i64", "i64", "i64"], ["i64", "i64"]],
-    ["rt_acr_dio_detach_bytes", ["i64", "i64", "i64"], ["i64", "i64"]],
-    ["rt_acr_dio_free_buf", ["i64", "i64"], null],
-    ["rt_acr_dio_read_stream", ["i64", "i64"], ["i64", "i64", "i64", "i64"]],
-    ["rt_acr_dio_read_stream_slow", ["i64", "i64", "i64"], ["i64", "i64", "i64", "i64"]],
-    ["rt_acr_dio_stat_at", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_dio_stat_fd", ["i64", "i64"], ["i64"]],
-    ["rt_acr_dio_stat_path", ["i64", "i64"], ["i64"]],
-    ["rt_acr_dio_sb_rem", null, ["i64"]],
-    ["rt_acr_dio_detach_argv", ["val", "i64"], ["i64", "i64"]],
-    ["rt_acr_dio_grow_buf", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_dio_wait_fd", ["i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_dio_rl_lookahead", ["i64", "i64"], ["i64"]],
-    ["rt_acr_dio_stdin_mode", null, ["i64"]],
-    ["rt_acr_dio_stdin_read1", ["i64", "i64"], ["i64"]],
-    ["rt_acr_dio_rl_poison", ["i64"], null],
-    ["rt_acr_dio_fd_read_line", ["i64", "i64", "i64", "i64"], null],
-    ["rt_acr_dio_exec_readdir", ["i64", "i64", "i64"], null],
-    ["rt_acr_dio_exec_fail_job", ["i64", "i64", "i64", "i64", "i64", "i64", "i64", "i64"], null],
-    ["rt_acr_dio_exec_sys_exec", ["i64"], null],
-    ["rt_acr_dio_publish_child", ["i64", "i64"], ["i64"]],
-    ["rt_acr_dio_cancelled", ["i64"], ["i64"]],
-    ["rt_acr_dio_unpublish_child", ["i64"], null],
-    ["rt_acr_dio_reap_child", ["i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_dio_write_nonblock", ["i64", "i64", "i64"], ["i64", "i64"]],
-    ["rt_acr_dio_write_all", ["i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_dio_cancel_proc", ["i64", "i64"], null],
-    ["rt_acr_dio_exec_proc_spawn", ["i64"], null],
-    ["rt_acr_dio_exec_proc_write", ["i64"], null],
-    ["rt_acr_dio_exec_proc_read_line", ["i64"], null],
-    ["rt_acr_dio_exec_proc_wait", ["i64"], null],
-    ["rt_acr_dio_exec_write_slow", ["i64"], null],
-    ["rt_acr_dio_flock_identity", ["i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_dio_flock_wait", ["i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_dio_sync_dir", ["i64"], ["i64"]],
-    ["rt_acr_dio_exec_fd", ["i64", "i64", "i64", "i64"], null],
-    ["rt_acr_dio_exec_job", ["i64"], null],
-    ["rt_acr_dio_op_is_fast", ["i64"], ["i64"]],
-    ["rt_acr_dio_spawn_worker", ["i64", "i64"], ["i64"]],
-    ["rt_acr_dio_maybe_grow", null, null],
-    ["rt_acr_dio_blocked_maybe_grow", null, null],
-    ["rt_acr_dio_fast_maybe_grow", null, null],
-    ["rt_acr_dio_job_blocking", ["i64"], ["i64"]],
-    ["rt_acr_dio_cancel_job", ["i64"], null],
-    ["rt_acr_dio_append_locked", ["i64", "i64", "i64"], null],
-    ["rt_acr_dio_unlink_locked", ["i64", "i64", "i64", "i64"], null],
-    ["rt_acr_dio_retry_head_locked", null, ["i64", "i64", "i64"]],
-    ["rt_acr_dio_defer_flock", ["i64"], ["i64"]],
-    ["rt_acr_dio_worker_loop", ["i64", "i64"], null],
-    ["rt_acr_dio_worker_entry", ["i64"], null],
-    ["rt_acr_dio_fast_worker_entry", ["i64"], null],
-    ["rt_acr_dio_ensure", null, null],
-    ["rt_acr_dio_fast_ensure", null, null],
-    ["rt_acr_dio_enqueue", ["i64", "i64"], null],
-    ["rt_acr_dio_submit_and_wait", ["i64", "i64"], null],
-    ["rt_acr_io_read_file", ["val"], ["val"]],
-    ["rt_acr_dio_finish_write_handoff", ["i64", "i64", "i64", "i64", "i64", "i64"], null],
-    ["rt_acr_io_write_file", ["val", "val"], ["val"]],
-    ["rt_acr_io_append_file", ["val", "val"], ["val"]],
-    ["rt_acr_io_bytes_write_file", ["val", "val", "val"], ["val"]],
-    ["rt_acr_io_sys_stat", ["val"], ["val"]],
-    ["rt_acr_io_sys_mkdir", ["val"], ["val"]],
-    ["rt_acr_io_sys_rename", ["val", "val"], ["val"]],
-    ["rt_acr_io_sys_unlink", ["val"], ["val"]],
-    ["rt_acr_io_sys_lstat", ["val"], ["val"]],
-    ["rt_acr_io_sys_readlink", ["val"], ["val"]],
-    ["rt_acr_io_sys_getcwd", null, ["val"]],
-    ["rt_acr_io_sys_readdir", ["val"], ["val"]],
-    ["rt_acr_dio_finish_read_line", ["i64"], ["val"]],
-    ["rt_acr_io_read_line", null, ["val"]],
-    ["rt_acr_io_sys_exec", ["val", "val"], ["val"]],
-    ["rt_acr_io_proc_spawn", ["val"], ["val"]],
-    ["rt_acr_io_proc_write", ["val", "val"], ["val"]],
-    ["rt_acr_io_proc_read_line", ["val"], ["val"]],
-    ["rt_acr_io_proc_wait", ["val"], ["val"]],
-    ["rt_acr_io_shm_ring_call", ["val", "val", "val"], ["val"]],
-    ["rt_acr_dio_fd_job", ["i64", "i64", "i64", "i64"], ["val"]],
-    ["rt_acr_io_fd_flock", ["val", "val"], ["val"]],
-    ["rt_acr_io_fd_fdatasync", ["val"], ["val"]],
-    ["rt_acr_io_fd_fsync_dir", ["val"], ["val"]]
-  ];
+  const s = "dio_memcpy:iii: dio_detach_cstr:iii:ii dio_detach_bytes:iii:ii dio_free_buf:ii: dio_read_stream:ii:iiii dio_read_stream_slow:iii:iiii dio_stat_at:iiiii:i dio_stat_fd:ii:i dio_stat_path:ii:i dio_sb_rem::i dio_detach_argv:vi:ii dio_grow_buf:iiiii:i dio_wait_fd:iii:i dio_rl_lookahead:ii:i dio_stdin_mode::i dio_stdin_read1:ii:i dio_rl_poison:i: dio_fd_read_line:iiii: dio_exec_readdir:iii: dio_exec_fail_job:iiiiiiii: dio_exec_sys_exec:i: dio_publish_child:ii:i dio_cancelled:i:i dio_unpublish_child:i: dio_reap_child:iiii:i dio_write_nonblock:iii:ii dio_write_all:iiii:i dio_cancel_proc:ii: dio_exec_proc_spawn:i: dio_exec_proc_write:i: dio_exec_proc_read_line:i: dio_exec_proc_wait:i: dio_exec_write_slow:i: dio_flock_identity:iii:i dio_flock_wait:iii:i dio_sync_dir:i:i dio_exec_fd:iiii: dio_exec_job:i: dio_op_is_fast:i:i dio_spawn_worker:ii:i dio_maybe_grow:: dio_blocked_maybe_grow:: dio_fast_maybe_grow:: dio_job_blocking:i:i dio_cancel_job:i: dio_append_locked:iii: dio_unlink_locked:iiii: dio_retry_head_locked::iii dio_defer_flock:i:i dio_worker_loop:ii: dio_worker_entry:i: dio_fast_worker_entry:i: dio_ensure:: dio_fast_ensure:: dio_enqueue:ii: dio_submit_and_wait:ii: io_read_file:v:v dio_finish_write_handoff:iiiiii: io_write_file:vv:v io_append_file:vv:v io_bytes_write_file:vvv:v io_sys_stat:v:v io_sys_mkdir:v:v io_sys_rename:vv:v io_sys_unlink:v:v io_sys_lstat:v:v io_sys_readlink:v:v io_sys_getcwd::v io_sys_readdir:v:v dio_finish_read_line:i:v io_read_line::v io_sys_exec:vv:v io_proc_spawn:v:v io_proc_write:vv:v io_proc_read_line:v:v io_proc_wait:v:v io_shm_ring_call:vvv:v dio_fd_job:iiii:v io_fd_flock:vv:v io_fd_fdatasync:v:v io_fd_fsync_dir:v:v";
+  return xaAcrDioSigsUnpack(s, 0n, al_len(s), null);
 }
 
 /** Insert each `(stem . arity)` dirty I/O builtin closure mapping into `m`. */

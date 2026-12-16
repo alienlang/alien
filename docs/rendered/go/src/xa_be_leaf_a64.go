@@ -3458,14 +3458,14 @@ func xaBeA64LeafEmitTramp3(cSym any, params0 any, cl any, general any) any {
 	)
 }
 
-// Build AArch64 `xa_lf_fast_<c-sym>` MIR: tail branch (<= 6 args) or framed packer for 7 (64B), 9 (80B), 12 (96B).
+// Build AArch64 `xa_lf_fast_<c-sym>` MIR: tail branch (<= 6 args) or framed packer for 7/8 (64B), 9 (80B), 11/12 (96B).
 // local
 func xaBeA64LeafZcFastBody(cSym any, rtZcSym any, nparams any) any {
 	if (nparams <= 6) {
 		return []any{[]any{alSym("lbl"), xaBeLeafFastLbl(cSym)}, []any{alSym("b"), rtZcSym}}
 	} else {
 		fsz := func() any {
-			if (nparams == 7) {
+			if ((nparams == 7) || (nparams == 8)) {
 				return 64
 			} else if (nparams == 9) {
 				return 80
@@ -3482,6 +3482,13 @@ func xaBeA64LeafZcFastBody(cSym any, rtZcSym any, nparams any) any {
 					[]any{alSym("stp-off"), 4, 5, 31, 4},
 					[]any{alSym("str-x"), 6, 31, 48},
 				}
+			} else if (nparams == 8) {
+				return []any{
+					[]any{alSym("stp-off"), 0, 1, 31, 0},
+					[]any{alSym("stp-off"), 2, 3, 31, 2},
+					[]any{alSym("stp-off"), 4, 5, 31, 4},
+					[]any{alSym("stp-off"), 6, 7, 31, 6},
+				}
 			} else if (nparams == 9) {
 				return []any{
 					[]any{alSym("stp-off"), 0, 1, 31, 0},
@@ -3490,6 +3497,17 @@ func xaBeA64LeafZcFastBody(cSym any, rtZcSym any, nparams any) any {
 					[]any{alSym("stp-off"), 6, 7, 31, 6},
 					[]any{alSym("ldr-x"), 9, 29, 16},
 					[]any{alSym("str-x"), 9, 31, 64},
+				}
+			} else if (nparams == 11) {
+				return []any{
+					[]any{alSym("stp-off"), 0, 1, 31, 0},
+					[]any{alSym("stp-off"), 2, 3, 31, 2},
+					[]any{alSym("stp-off"), 4, 5, 31, 4},
+					[]any{alSym("stp-off"), 6, 7, 31, 6},
+					[]any{alSym("ldp-off"), 9, 10, 29, 2},
+					[]any{alSym("ldr-x"), 11, 29, 32},
+					[]any{alSym("stp-off"), 9, 10, 31, 8},
+					[]any{alSym("stp-off"), 11, 31, 31, 10},
 				}
 			} else {
 				return []any{

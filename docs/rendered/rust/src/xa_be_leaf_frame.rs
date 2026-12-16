@@ -3696,26 +3696,23 @@ pub fn xa_be_x64_leaf_epi_pops_p(code: Val, p: Val, pushes: Val, alloc: Val) -> 
 
 /// Map boxed `!ffi` zero-copy crypto runtime label `rtn` (with exact arity `n`) to its `no-tc` kernel label, or nil.
 pub fn xa_be_leaf_zc_rt_target(rtn: Val, n: Val) -> Val {
-    let hit = assoc(
-        rtn,
-        vec![
-            cons("rt_ffi_zc_sha256", cons(4, "rt_zc_sha256_raw")),
-            cons("rt_ffi_zc_hmac_sha256", cons(6, "rt_zc_hmac_sha256_raw")),
-            cons("rt_ffi_zc_chacha20_hp_mask", cons(6, "rt_zc_chacha20_hp_mask_raw")),
-            cons("rt_ffi_zc_chacha20_block", cons(7, "rt_zc_chacha20_block_raw")),
-            cons("rt_ffi_zc_chacha20_xor", cons(9, "rt_zc_chacha20_xor_raw")),
-            cons("rt_ffi_zc_aes128_gcm_seal", cons(12, "rt_zc_aes128_gcm_seal_ctx")),
-            cons("rt_ffi_zc_aes128_gcm_open", cons(12, "rt_zc_aes128_gcm_open_ctx")),
-            cons("rt_ffi_zc_aes256_gcm_seal", cons(12, "rt_zc_aes256_gcm_seal_ctx")),
-            cons("rt_ffi_zc_aes256_gcm_open", cons(12, "rt_zc_aes256_gcm_open_ctx")),
-            cons("rt_ffi_zc_chacha20_poly1305_seal", cons(12, "rt_zc_chacha20_poly1305_seal_ctx")),
-            cons("rt_ffi_zc_chacha20_poly1305_open", cons(12, "rt_zc_chacha20_poly1305_open_ctx"))
-        ]
-    );
-    if (pairp(hit) && (head(tail(hit)) == n)) {
-        tail(tail(hit))
-    } else {
+    if ((!stringp(rtn)) || (rtn.len() < 16) || (!(al_truthy(&(string_eq_at(rtn, 0, "rt_ffi_zc_")))))) {
         None
+    } else {
+        let stem = (&rtn[10..rtn.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+        let c = xa_kv_code(
+            stem,
+            " sha256:4 hmac_sha256:6 hmac_sha256_trunc:6 aes128_ecb_block:6 aes256_ecb_block:6 chacha20_hp_mask:6 chacha20_block:7 chacha20_xor:9 hkdf_sha256_extract:6 hkdf_sha256_expand:6 hkdf_sha256_expand_label:8 aes128_gcm_seal:< aes128_gcm_open:< aes128_gcm_open_noclobb:< aes256_gcm_seal:< aes256_gcm_open:< aes256_gcm_open_noclobb:< chacha20_poly1305_seal:< chacha20_poly1305_open:< chacha20_poly1305_open_noclobb:< aes128_gcm_ctx_seal:; aes128_gcm_ctx_open:; aes128_gcm_ctx_open_noclobb:; aes256_gcm_ctx_seal:; aes256_gcm_ctx_open:; aes256_gcm_ctx_open_noclobb:; aes128_ecb_ctx_init:3 aes128_ecb_ctx_encrypt_block:5 aes128_ecb_ctx_hp_mask:5 aes128_ecb_ctx_wipe:1 aes256_ecb_ctx_init:3 aes256_ecb_ctx_encrypt_block:5 aes256_ecb_ctx_hp_mask:5 aes256_ecb_ctx_wipe:1 aes128_gcm_ctx_init:3 aes128_gcm_ctx_wipe:1 aes256_gcm_ctx_init:3 aes256_gcm_ctx_wipe:1 "
+        );
+        if ((c == 0) || (!(al_wrap((c - 48)) == n))) {
+            None
+        } else if ((n == 11) || (n == 12)) {
+            concat("rt_zc_", stem, "_ctx")
+        } else if ((n == 1) || (n == 3) || (n == 5)) {
+            concat("rt_zc_", stem)
+        } else {
+            concat("rt_zc_", stem, "_raw")
+        }
     }
 }
 
@@ -3733,7 +3730,7 @@ fn xa_be_leaf_zc_pairs_ok_p(params: Val) -> Val {
     }
 }
 
-/// True when `params` matches the exact zero-copy C-ABI parameter layout for `nparams` (4/6/12 pairs, or 7/9 with counter).
+/// True when `params` matches the exact zero-copy C-ABI parameter layout for `nparams` (4/6/8/12 pairs, 1/3/5/11 ctx+pairs, or 7/9 counter).
 // local
 fn xa_be_leaf_zc_params_ok_p(params: Val, nparams: Val) -> Val {
     if ((nparams == 7) || (nparams == 9)) {
@@ -3756,6 +3753,16 @@ fn xa_be_leaf_zc_params_ok_p(params: Val, nparams: Val) -> Val {
                 } else {
                     None
                 }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if ((nparams & 1) == 1) {
+        if pairp(params) {
+            if (xa_be_x64_param_fty(head(params)) == "c-ptr") {
+                xa_be_leaf_zc_pairs_ok_p(tail(params))
             } else {
                 None
             }
@@ -4052,7 +4059,7 @@ pub fn xa_be_leaf_zc_crypto_match(d: Val, flbl: Val, idx: Val) -> Val {
     let nparams = xa_list_len(params);
     let ret_ty = xa_ffi_exp_ret(d).to_string();
     if (!(pairp(hit) &&
-        ((nparams == 4) || (nparams == 6) || (nparams == 7) || (nparams == 9) || (nparams == 12)) &&
+        al_truthy(&(xa_be_x64_leaf_in_p(nparams, vec![1, 3, 4, 5, 6, 7, 8, 9, 11, 12]))) &&
         ((ret_ty == "i64") || (ret_ty == "int")) &&
         al_truthy(&(xa_be_leaf_zc_params_ok_p(params, nparams))) &&
         (string_downcase(xa_air_fn_name(head(hit)).to_string()) == string_downcase(xa_ffi_exp_alien_fn(d).to_string())))) {
@@ -4071,13 +4078,13 @@ pub fn xa_be_leaf_zc_crypto_match(d: Val, flbl: Val, idx: Val) -> Val {
     }
 }
 
-/// Build SysV x86-64 `xa_lf_fast_<c-sym>` MIR: tail jump (<= 6 args) or framed stack packer for 7 (64B), 9 (80B), 12 (96B).
+/// Build SysV x86-64 `xa_lf_fast_<c-sym>` MIR: tail jump (<= 6 args) or framed stack packer for 7/8 (64B), 9 (80B), 11/12 (96B).
 // local
 fn xa_be_x64_leaf_zc_fast_body(c_sym: Val, rt_zc_sym: Val, nparams: Val) -> Val {
     if (nparams <= 6) {
         vec![vec![0, xa_be_leaf_fast_lbl(c_sym)], vec![7, rt_zc_sym]]
     } else {
-        let fsz = (if (nparams == 7) { 64 } else { (if (nparams == 9) { 80 } else { 96 }) });
+        let fsz = (if ((nparams == 7) || (nparams == 8)) { 64 } else { (if (nparams == 9) { 80 } else { 96 }) });
         let b0 = al_wrap((0 - fsz));
         let d = xa_be_leaf_mk_desc("x86-64", "sysv", true, None, None, fsz, None);
         let pack_regs = vec![
@@ -4088,13 +4095,26 @@ fn xa_be_x64_leaf_zc_fast_body(c_sym: Val, rt_zc_sym: Val, nparams: Val) -> Val 
             vec![3, 5, al_wrap((b0 + 32)), 8],
             vec![3, 5, al_wrap((b0 + 40)), 9]
         ];
-        let pack_stk = (if (nparams == 7) { vec![vec![2, 0, 5, 16], vec![3, 5, -16, 0]] } else { (if (nparams == 9) { vec![
+        let pack_stk = (if (nparams == 7) { vec![vec![2, 0, 5, 16], vec![3, 5, -16, 0]] } else { (if (nparams == 8) { vec![vec![2, 0, 5, 16], vec![2, 10, 5, 24], vec![3, 5, -16, 0], vec![3, 5, -8, 10]] } else { (if (nparams == 9) { vec![
             vec![2, 0, 5, 16],
             vec![2, 10, 5, 24],
             vec![3, 5, -32, 0],
             vec![3, 5, -24, 10],
             vec![2, 0, 5, 32],
             vec![3, 5, -16, 0]
+        ] } else { (if (nparams == 11) { vec![
+            vec![2, 0, 5, 16],
+            vec![2, 10, 5, 24],
+            vec![3, 5, -48, 0],
+            vec![3, 5, -40, 10],
+            vec![2, 0, 5, 32],
+            vec![2, 10, 5, 40],
+            vec![3, 5, -32, 0],
+            vec![3, 5, -24, 10],
+            vec![2, 0, 5, 48],
+            vec![27, 10, 10],
+            vec![3, 5, -16, 0],
+            vec![3, 5, -8, 10]
         ] } else { vec![
             vec![2, 0, 5, 16],
             vec![2, 10, 5, 24],
@@ -4108,7 +4128,7 @@ fn xa_be_x64_leaf_zc_fast_body(c_sym: Val, rt_zc_sym: Val, nparams: Val) -> Val 
             vec![2, 10, 5, 56],
             vec![3, 5, -16, 0],
             vec![3, 5, -8, 10]
-        ] }) });
+        ] }) }) }) });
         cons(
             vec![0, xa_be_leaf_fast_lbl(c_sym)],
             xa_append_fast(

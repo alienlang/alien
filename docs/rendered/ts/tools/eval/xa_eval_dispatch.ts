@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 22 fns, 0 structs | 7 effectful]
+// [Alien pure view (ts) | 24 fns, 0 structs | 7 effectful]
 // effects: sys-exec=1, xa-jit-call=1, spawn=1, pmap=1, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -320,15 +320,42 @@ function xaeDispatchPureTail(bname: unknown, argVals: unknown, genv: unknown): u
     case sym("secret-slot-from-ffi"):
     case sym("ffi-aes128-gcm-seal"):
     case sym("ffi-aes128-gcm-open"):
+    case sym("ffi-aes128-gcm-open-noclobb"):
     case sym("ffi-aes256-gcm-seal"):
     case sym("ffi-aes256-gcm-open"):
+    case sym("ffi-aes256-gcm-open-noclobb"):
     case sym("ffi-chacha20-poly1305-seal"):
     case sym("ffi-chacha20-poly1305-open"):
+    case sym("ffi-chacha20-poly1305-open-noclobb"):
     case sym("ffi-sha256"):
     case sym("ffi-hmac-sha256"):
+    case sym("ffi-hmac-sha256-trunc"):
+    case sym("ffi-aes128-ecb-block"):
+    case sym("ffi-aes256-ecb-block"):
     case sym("ffi-chacha20-block"):
     case sym("ffi-chacha20-hp-mask"):
     case sym("ffi-chacha20-xor"):
+    case sym("ffi-aes128-ecb-ctx-init"):
+    case sym("ffi-aes128-ecb-ctx-encrypt-block"):
+    case sym("ffi-aes128-ecb-ctx-hp-mask"):
+    case sym("ffi-aes128-ecb-ctx-wipe"):
+    case sym("ffi-aes256-ecb-ctx-init"):
+    case sym("ffi-aes256-ecb-ctx-encrypt-block"):
+    case sym("ffi-aes256-ecb-ctx-hp-mask"):
+    case sym("ffi-aes256-ecb-ctx-wipe"):
+    case sym("ffi-aes128-gcm-ctx-init"):
+    case sym("ffi-aes128-gcm-ctx-seal"):
+    case sym("ffi-aes128-gcm-ctx-open"):
+    case sym("ffi-aes128-gcm-ctx-open-noclobb"):
+    case sym("ffi-aes128-gcm-ctx-wipe"):
+    case sym("ffi-aes256-gcm-ctx-init"):
+    case sym("ffi-aes256-gcm-ctx-seal"):
+    case sym("ffi-aes256-gcm-ctx-open"):
+    case sym("ffi-aes256-gcm-ctx-open-noclobb"):
+    case sym("ffi-aes256-gcm-ctx-wipe"):
+    case sym("ffi-hkdf-sha256-extract"):
+    case sym("ffi-hkdf-sha256-expand"):
+    case sym("ffi-hkdf-sha256-expand-label"):
     {
       return xaeRaise(("FFI error: cannot execute foreign memory builtin '" + al_str(bname) + "' in alien-eval interpreter (compile with --out-obj)"));
     }
@@ -921,6 +948,54 @@ export function xaeDispatchPure1(bname: unknown, argVals: unknown, genv: unknown
     {
       return xaeBBytesChacha20Xor(argVals, genv);
     }
+    case sym("bytes-hkdf-sha256-expand"):
+    {
+      return xaeBBytesHkdfSha256Expand(argVals, genv);
+    }
+    case sym("bytes-hkdf-sha256-expand-label"):
+    {
+      return xaeBBytesHkdfSha256ExpandLabel(argVals, genv);
+    }
+    case sym("secret-slot-from-bytes"):
+    {
+      return xaeBSecretSlotFromBytes(argVals, genv);
+    }
+    case sym("secret-slot-len"):
+    {
+      return xaeBSecretSlotLen(argVals, genv);
+    }
+    case sym("secret-slot-live-p"):
+    {
+      return xaeBSecretSlotLiveP(argVals, genv);
+    }
+    case sym("secret-slot-wipe!"):
+    {
+      return xaeBSecretSlotWipe(argVals, genv);
+    }
+    case sym("secret-slot-aes128-ecb"):
+    {
+      return xaeBSecretSlotAes128Ecb(argVals, genv);
+    }
+    case sym("secret-slot-aes256-ecb"):
+    {
+      return xaeBSecretSlotAes256Ecb(argVals, genv);
+    }
+    case sym("secret-slot-aes128-ecb-into"):
+    {
+      return xaeBSecretSlotAes128EcbInto(argVals, genv);
+    }
+    case sym("secret-slot-aes256-ecb-into"):
+    {
+      return xaeBSecretSlotAes256EcbInto(argVals, genv);
+    }
+    case sym("secret-slot-aes128-ecb-u64"):
+    {
+      return xaeBSecretSlotAes128EcbU64(argVals, genv);
+    }
+    case sym("secret-slot-aes128-hp-mask5"):
+    {
+      return xaeBSecretSlotAes128HpMask5(argVals, genv);
+    }
     case sym("char-code"):
     {
       return xaeBCharCode(argVals, genv);
@@ -1485,6 +1560,18 @@ function xaeDispatchBuiltinGo(bname: unknown, argVals: unknown, genv: unknown): 
     case sym("bytes-sha256-slice"):
     case sym("bytes-chacha20-block"):
     case sym("bytes-chacha20-xor"):
+    case sym("bytes-hkdf-sha256-expand"):
+    case sym("bytes-hkdf-sha256-expand-label"):
+    case sym("secret-slot-from-bytes"):
+    case sym("secret-slot-len"):
+    case sym("secret-slot-live-p"):
+    case sym("secret-slot-wipe!"):
+    case sym("secret-slot-aes128-ecb"):
+    case sym("secret-slot-aes256-ecb"):
+    case sym("secret-slot-aes128-ecb-into"):
+    case sym("secret-slot-aes256-ecb-into"):
+    case sym("secret-slot-aes128-ecb-u64"):
+    case sym("secret-slot-aes128-hp-mask5"):
     {
       if ((xaeGenvTryDepth(genv) > 0n)) {
         return xaeDispatchLeaf(bname, argVals, genv);
@@ -1504,6 +1591,143 @@ function xaeDispatchBuiltinGo(bname: unknown, argVals: unknown, genv: unknown): 
     default:
     {
       return [xaeDispatchPure1(bname, argVals, genv), genv];
+    }
+  }
+}
+
+/** Pure crypto/SecretSlot builtins resolved lazily on first lookup so `alien-eval` startup pays zero map-insert cost. */
+export function xaeLazyPureBiP(sym_2: string): boolean {
+  switch (sym_2) {
+    case sym("bytes-hkdf-sha256-expand"):
+    case sym("bytes-hkdf-sha256-expand-label"):
+    case sym("secret-slot-from-bytes"):
+    case sym("secret-slot-len"):
+    case sym("secret-slot-live-p"):
+    case sym("secret-slot-wipe!"):
+    case sym("secret-slot-aes128-ecb"):
+    case sym("secret-slot-aes256-ecb"):
+    case sym("secret-slot-aes128-ecb-into"):
+    case sym("secret-slot-aes256-ecb-into"):
+    case sym("secret-slot-aes128-ecb-u64"):
+    case sym("secret-slot-aes128-hp-mask5"):
+    {
+      return true;
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/** Impure `!ffi` builtins resolved lazily on lookup miss (outside `--pure`), raising the FFI error on call. */
+export function xaeLazyFfiBiP(sym_2: string): boolean {
+  switch (sym_2) {
+    case sym("ffi-ptr-add"):
+    case sym("ffi-read-bytes"):
+    case sym("ffi-write-bytes"):
+    case sym("ffi-read-str"):
+    case sym("ffi-read-cstr"):
+    case sym("ffi-find-json-special"):
+    case sym("ffi-skip-json-ws"):
+    case sym("ffi-read-i64"):
+    case sym("ffi-read-i64-fx"):
+    case sym("ffi-write-i64"):
+    case sym("ffi-read-i32"):
+    case sym("ffi-read-u32"):
+    case sym("ffi-write-i32"):
+    case sym("ffi-read-f64"):
+    case sym("ffi-write-f64"):
+    case sym("ffi-read-f32"):
+    case sym("ffi-write-f32"):
+    case sym("ffi-read-u32-be"):
+    case sym("ffi-write-u32-be"):
+    case sym("ffi-read-u64-be"):
+    case sym("ffi-write-u64-be"):
+    case sym("ffi-span-eq"):
+    case sym("ffi-memeq"):
+    case sym("ffi-copy-at"):
+    case sym("ffi-scan-copy-json-str"):
+    case sym("ffi-parse-i64-to"):
+    case sym("ffi-parse-f64-to"):
+    case sym("ffi-read-leb128-to"):
+    case sym("ffi-read-zigzag-to"):
+    case sym("ffi-read-zigzag-array"):
+    case sym("ffi-write-leb128"):
+    case sym("ffi-write-zigzag"):
+    case sym("ffi-write-zigzag-from"):
+    case sym("ffi-write-zigzag-array"):
+    case sym("ffi-write-i64-dec"):
+    case sym("ffi-read-u8"):
+    case sym("ffi-write-u8"):
+    case sym("ffi-memcpy"):
+    case sym("ffi-memset"):
+    case sym("ffi-read-f64-vec"):
+    case sym("ffi-read-f64-vec-into!"):
+    case sym("ffi-write-f64-vec"):
+    case sym("ffi-read-i64-vec"):
+    case sym("ffi-write-i64-vec"):
+    case sym("ffi-read-i32-vec"):
+    case sym("ffi-read-i32-vec-into!"):
+    case sym("ffi-write-i32-vec"):
+    case sym("ffi-read-bytes-into!"):
+    case sym("ffi-crc32"):
+    case sym("ffi-crc32c"):
+    case sym("ffi-xxh64"):
+    case sym("ffi-find-byte"):
+    case sym("ffi-f64-dot-ptr"):
+    case sym("ffi-f64-dot-norm-ptr"):
+    case sym("ffi-alloc-buf"):
+    case sym("ffi-free-buf"):
+    case sym("ffi-state-get"):
+    case sym("ffi-state-set"):
+    case sym("ffi-secret-alloc"):
+    case sym("ffi-zeroize!"):
+    case sym("secret-slot-from-ffi"):
+    case sym("ffi-aes128-gcm-seal"):
+    case sym("ffi-aes128-gcm-open"):
+    case sym("ffi-aes128-gcm-open-noclobb"):
+    case sym("ffi-aes256-gcm-seal"):
+    case sym("ffi-aes256-gcm-open"):
+    case sym("ffi-aes256-gcm-open-noclobb"):
+    case sym("ffi-chacha20-poly1305-seal"):
+    case sym("ffi-chacha20-poly1305-open"):
+    case sym("ffi-chacha20-poly1305-open-noclobb"):
+    case sym("ffi-sha256"):
+    case sym("ffi-hmac-sha256"):
+    case sym("ffi-hmac-sha256-trunc"):
+    case sym("ffi-aes128-ecb-block"):
+    case sym("ffi-aes256-ecb-block"):
+    case sym("ffi-chacha20-block"):
+    case sym("ffi-chacha20-hp-mask"):
+    case sym("ffi-chacha20-xor"):
+    case sym("ffi-aes128-ecb-ctx-init"):
+    case sym("ffi-aes128-ecb-ctx-encrypt-block"):
+    case sym("ffi-aes128-ecb-ctx-hp-mask"):
+    case sym("ffi-aes128-ecb-ctx-wipe"):
+    case sym("ffi-aes256-ecb-ctx-init"):
+    case sym("ffi-aes256-ecb-ctx-encrypt-block"):
+    case sym("ffi-aes256-ecb-ctx-hp-mask"):
+    case sym("ffi-aes256-ecb-ctx-wipe"):
+    case sym("ffi-aes128-gcm-ctx-init"):
+    case sym("ffi-aes128-gcm-ctx-seal"):
+    case sym("ffi-aes128-gcm-ctx-open"):
+    case sym("ffi-aes128-gcm-ctx-open-noclobb"):
+    case sym("ffi-aes128-gcm-ctx-wipe"):
+    case sym("ffi-aes256-gcm-ctx-init"):
+    case sym("ffi-aes256-gcm-ctx-seal"):
+    case sym("ffi-aes256-gcm-ctx-open"):
+    case sym("ffi-aes256-gcm-ctx-open-noclobb"):
+    case sym("ffi-aes256-gcm-ctx-wipe"):
+    case sym("ffi-hkdf-sha256-extract"):
+    case sym("ffi-hkdf-sha256-expand"):
+    case sym("ffi-hkdf-sha256-expand-label"):
+    {
+      return true;
+    }
+    default:
+    {
+      return null;
     }
   }
 }
@@ -1865,78 +2089,6 @@ export function xaeMakeEnvEx(isChild: boolean): readonly unknown[] {
     sym("try-parse-lisp"),
     sym("ffi-null-ptr"),
     sym("ffi-ptr-null?"),
-    sym("ffi-ptr-add"),
-    sym("ffi-read-bytes"),
-    sym("ffi-write-bytes"),
-    sym("ffi-find-json-special"),
-    sym("ffi-skip-json-ws"),
-    sym("ffi-read-str"),
-    sym("ffi-read-cstr"),
-    sym("ffi-read-i64"),
-    sym("ffi-read-i64-fx"),
-    sym("ffi-write-i64"),
-    sym("ffi-read-i32"),
-    sym("ffi-read-u32"),
-    sym("ffi-write-i32"),
-    sym("ffi-read-f64"),
-    sym("ffi-write-f64"),
-    sym("ffi-read-f32"),
-    sym("ffi-write-f32"),
-    sym("ffi-read-u32-be"),
-    sym("ffi-write-u32-be"),
-    sym("ffi-read-u64-be"),
-    sym("ffi-write-u64-be"),
-    sym("ffi-span-eq"),
-    sym("ffi-memeq"),
-    sym("ffi-copy-at"),
-    sym("ffi-scan-copy-json-str"),
-    sym("ffi-parse-i64-to"),
-    sym("ffi-parse-f64-to"),
-    sym("ffi-read-leb128-to"),
-    sym("ffi-read-zigzag-to"),
-    sym("ffi-read-zigzag-array"),
-    sym("ffi-write-leb128"),
-    sym("ffi-write-zigzag"),
-    sym("ffi-write-zigzag-from"),
-    sym("ffi-write-zigzag-array"),
-    sym("ffi-write-i64-dec"),
-    sym("ffi-read-u8"),
-    sym("ffi-write-u8"),
-    sym("ffi-memcpy"),
-    sym("ffi-memset"),
-    sym("ffi-read-f64-vec"),
-    sym("ffi-read-f64-vec-into!"),
-    sym("ffi-write-f64-vec"),
-    sym("ffi-read-i64-vec"),
-    sym("ffi-write-i64-vec"),
-    sym("ffi-read-i32-vec"),
-    sym("ffi-read-i32-vec-into!"),
-    sym("ffi-write-i32-vec"),
-    sym("ffi-read-bytes-into!"),
-    sym("ffi-crc32"),
-    sym("ffi-crc32c"),
-    sym("ffi-xxh64"),
-    sym("ffi-find-byte"),
-    sym("ffi-f64-dot-ptr"),
-    sym("ffi-f64-dot-norm-ptr"),
-    sym("ffi-alloc-buf"),
-    sym("ffi-free-buf"),
-    sym("ffi-state-get"),
-    sym("ffi-state-set"),
-    sym("ffi-secret-alloc"),
-    sym("ffi-zeroize!"),
-    sym("secret-slot-from-ffi"),
-    sym("ffi-aes128-gcm-seal"),
-    sym("ffi-aes128-gcm-open"),
-    sym("ffi-aes256-gcm-seal"),
-    sym("ffi-aes256-gcm-open"),
-    sym("ffi-chacha20-poly1305-seal"),
-    sym("ffi-chacha20-poly1305-open"),
-    sym("ffi-sha256"),
-    sym("ffi-hmac-sha256"),
-    sym("ffi-chacha20-block"),
-    sym("ffi-chacha20-hp-mask"),
-    sym("ffi-chacha20-xor"),
     sym("sys-fd-read-ptr"),
     sym("sys-fd-read-exact-ptr"),
     sym("sys-fd-write-ptr"),
@@ -2017,78 +2169,6 @@ export function xaeMakePureEnv(): readonly unknown[] {
     sym("proc-read-line"),
     sym("proc-wait"),
     sym("xa-try"),
-    sym("ffi-ptr-add"),
-    sym("ffi-read-bytes"),
-    sym("ffi-write-bytes"),
-    sym("ffi-read-str"),
-    sym("ffi-read-cstr"),
-    sym("ffi-find-json-special"),
-    sym("ffi-skip-json-ws"),
-    sym("ffi-read-i64"),
-    sym("ffi-read-i64-fx"),
-    sym("ffi-write-i64"),
-    sym("ffi-read-i32"),
-    sym("ffi-read-u32"),
-    sym("ffi-write-i32"),
-    sym("ffi-read-f64"),
-    sym("ffi-write-f64"),
-    sym("ffi-read-f32"),
-    sym("ffi-write-f32"),
-    sym("ffi-read-u32-be"),
-    sym("ffi-write-u32-be"),
-    sym("ffi-read-u64-be"),
-    sym("ffi-write-u64-be"),
-    sym("ffi-span-eq"),
-    sym("ffi-memeq"),
-    sym("ffi-copy-at"),
-    sym("ffi-scan-copy-json-str"),
-    sym("ffi-parse-i64-to"),
-    sym("ffi-parse-f64-to"),
-    sym("ffi-read-leb128-to"),
-    sym("ffi-read-zigzag-to"),
-    sym("ffi-read-zigzag-array"),
-    sym("ffi-write-leb128"),
-    sym("ffi-write-zigzag"),
-    sym("ffi-write-zigzag-from"),
-    sym("ffi-write-zigzag-array"),
-    sym("ffi-write-i64-dec"),
-    sym("ffi-read-u8"),
-    sym("ffi-write-u8"),
-    sym("ffi-memcpy"),
-    sym("ffi-memset"),
-    sym("ffi-read-f64-vec"),
-    sym("ffi-read-f64-vec-into!"),
-    sym("ffi-write-f64-vec"),
-    sym("ffi-read-i64-vec"),
-    sym("ffi-write-i64-vec"),
-    sym("ffi-read-i32-vec"),
-    sym("ffi-read-i32-vec-into!"),
-    sym("ffi-write-i32-vec"),
-    sym("ffi-read-bytes-into!"),
-    sym("ffi-crc32"),
-    sym("ffi-crc32c"),
-    sym("ffi-xxh64"),
-    sym("ffi-find-byte"),
-    sym("ffi-f64-dot-ptr"),
-    sym("ffi-f64-dot-norm-ptr"),
-    sym("ffi-alloc-buf"),
-    sym("ffi-free-buf"),
-    sym("ffi-state-get"),
-    sym("ffi-state-set"),
-    sym("ffi-secret-alloc"),
-    sym("ffi-zeroize!"),
-    sym("secret-slot-from-ffi"),
-    sym("ffi-aes128-gcm-seal"),
-    sym("ffi-aes128-gcm-open"),
-    sym("ffi-aes256-gcm-seal"),
-    sym("ffi-aes256-gcm-open"),
-    sym("ffi-chacha20-poly1305-seal"),
-    sym("ffi-chacha20-poly1305-open"),
-    sym("ffi-sha256"),
-    sym("ffi-hmac-sha256"),
-    sym("ffi-chacha20-block"),
-    sym("ffi-chacha20-hp-mask"),
-    sym("ffi-chacha20-xor"),
     sym("sys-fd-read-ptr"),
     sym("sys-fd-read-exact-ptr"),
     sym("sys-fd-write-ptr"),

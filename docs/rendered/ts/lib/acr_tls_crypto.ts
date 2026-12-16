@@ -311,51 +311,65 @@ export namespace acr_tls_crypto {
     }
   }
 
-  /** Expand up to 255 hash blocks as required by RFC 5869 (SHA-256 hl=32 or SHA-384 hl=48). */
+  /** Expand up to 255 hash blocks as required by RFC 5869 (stack-only native path for SHA-256, CT strbuf for SHA-384). */
   // local
   function hkdfExpandH(hl: bigint, prk: string, info: string, length: bigint): string {
     if ((!((hl === 32n) || (hl === 48n)))) {
       throw new Error("Invalid HKDF hash length");
     } else if (((length < 0n) || (length > al_wrap((255n * hl))))) {
       throw new Error("Invalid HKDF output length");
+    } else if ((hl === 32n)) {
+      return bytesHkdfSha256Expand(prk, info, length);
     } else {
       return hkdfExpandLoop(hl, hl, prk, info, length, 0n, 1n, "", strbufNew(length));
     }
   }
 
-  /** Expand up to 255 SHA-256 blocks as required by RFC 5869. */
+  /** Expand up to 255 SHA-256 blocks as required by RFC 5869 (stack-only native kernel). */
   export function hkdfExpandImpl(prk: string, info: string, length: bigint): string {
-    return hkdfExpandH(32n, prk, info, length);
+    if (((length < 0n) || (length > 8160n))) {
+      throw new Error("Invalid HKDF output length");
+    } else {
+      return bytesHkdfSha256Expand(prk, info, length);
+    }
   }
 
   /** Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding, with the hl-byte hash. */
   export function hkdfExpandLabelH(hl: bigint, secret: string, label: string, context: string, length: bigint): string {
     if ((!((hl === 32n) || (hl === 48n)))) {
       throw new Error("Invalid HKDF hash length");
+    } else if ((al_equal(label, "") ||
+      (al_len(label) > 249n) ||
+      (al_len(context) > 255n) ||
+      (length < 0n) ||
+      (length > al_wrap((255n * hl))))) {
+      throw new Error("Invalid TLS HKDF label or length");
+    } else if ((hl === 32n)) {
+      return bytesHkdfSha256ExpandLabel(secret, label, context, length);
     } else {
       const tlsLabel = ("tls13 " + label);
-      if ((al_equal(label, "") ||
-        (al_len(tlsLabel) > 255n) ||
-        (al_len(context) > 255n) ||
-        (length < 0n) ||
-        (length > al_wrap((255n * hl))))) {
-        throw new Error("Invalid TLS HKDF label or length");
-      } else {
-        const ib: Strbuf = strbufNew(al_wrap((4n + al_wrap((al_len(tlsLabel) + al_len(context)))))); // !unique
-        const ib_2: Strbuf = strbufPushByteBang(ib, ((length >> 8n) & 255n)); // !unique
-        const ib_3: Strbuf = strbufPushByteBang(ib_2, (length & 255n)); // !unique
-        const ib_4: Strbuf = strbufPushByteBang(ib_3, al_len(tlsLabel)); // !unique
-        const ib_5: Strbuf = strbufPushStrBang(ib_4, tlsLabel); // !unique
-        const ib_6: Strbuf = strbufPushByteBang(ib_5, al_len(context)); // !unique
-        const ib_7: Strbuf = strbufPushStrBang(ib_6, context); // !unique
-        return hkdfExpandH(hl, secret, strbufToStr(ib_7), length);
-      }
+      const ib: Strbuf = strbufNew(al_wrap((4n + al_wrap((al_len(tlsLabel) + al_len(context)))))); // !unique
+      const ib_2: Strbuf = strbufPushByteBang(ib, ((length >> 8n) & 255n)); // !unique
+      const ib_3: Strbuf = strbufPushByteBang(ib_2, (length & 255n)); // !unique
+      const ib_4: Strbuf = strbufPushByteBang(ib_3, al_len(tlsLabel)); // !unique
+      const ib_5: Strbuf = strbufPushStrBang(ib_4, tlsLabel); // !unique
+      const ib_6: Strbuf = strbufPushByteBang(ib_5, al_len(context)); // !unique
+      const ib_7: Strbuf = strbufPushStrBang(ib_6, context); // !unique
+      return hkdfExpandH(hl, secret, strbufToStr(ib_7), length);
     }
   }
 
-  /** Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding (SHA-256). */
+  /** Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding (SHA-256, zero intermediate allocs). */
   export function hkdfExpandLabelImpl(secret: string, label: string, context: string, length: bigint): string {
-    return hkdfExpandLabelH(32n, secret, label, context, length);
+    if ((al_equal(label, "") ||
+      (al_len(label) > 249n) ||
+      (al_len(context) > 255n) ||
+      (length < 0n) ||
+      (length > 8160n))) {
+      throw new Error("Invalid TLS HKDF label or length");
+    } else {
+      return bytesHkdfSha256ExpandLabel(secret, label, context, length);
+    }
   }
 
   /** Derive-Secret(secret, label, messages) for the hl-byte hash. */

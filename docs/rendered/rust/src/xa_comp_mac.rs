@@ -1064,14 +1064,16 @@ pub fn xa_builtin_info_ffi(name: Val) -> Val {
             let st = xa_bi_stem_u(name, 4, name.len(), None);
             vec![ar, concat("rt_ffi_", st), concat("rt_clo_ffi_", st)]
         } else {
-            let ztbl = " aes128-gcm-seal:< aes128-gcm-open:< aes256-gcm-seal:< aes256-gcm-open:< chacha20-poly1305-seal:< chacha20-poly1305-open:< sha256:4 hmac-sha256:6 chacha20-block:7 chacha20-hp-mask:6 chacha20-xor:9 ";
-            let zpos = string_find(ztbl, pat, 0);
-            if (zpos < 0) {
+            let d = xa_word_zc_ffi_lower_builtin(name);
+            if d.is_none() {
                 None
             } else {
-                let ar = al_wrap((al_at(ztbl, al_wrap((zpos + pat.len()))) - 48));
-                let st = xa_bi_stem_u(name, 4, name.len(), None);
-                vec![ar, concat("rt_ffi_zc_", st), concat("rt_clo_ffi_", st)]
+                let rtn = nth(2, d);
+                vec![
+                    head(d),
+                    rtn,
+                    concat("rt_clo_ffi_", (&rtn[10..rtn.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+                ]
             }
         }
     }
@@ -3250,10 +3252,9 @@ fn xa_typ_arity_ok_p(c: i64, argc: Val) -> Val {
 pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
     if ((argc == 2) && al_truthy(&(xa_word_pure2_p(hname)))) {
         1
-    } else if al_truthy(&(xa_typ_arity_ok_p(xa_kv_code(hname, " ffi-null-ptr:0 sys-wall-seconds:0 fx-:a string-length:1 char-code:1 length:1 vec-len:1 len:1 map-len:1 pvec-len:1 slice-len:1 f64-vec-len:1 i64-vec-len:1 f32-vec-len:1 i32-vec-len:1 u8-vec-len:1 u8-vec-sum:1 strbuf-len:1 ffi-alloc-buf:1 ffi-secret-alloc:1 ffi-handle-new:1 ffi-handle-poison:1 ffi-handle-free:1 ffi-handle-valid-p:1 ext-bytes-len:1 mut-bytes-len:1 i64-popcnt:1 i64-ctz:1 i64-clz:1 fx+:2 fx*:2 fx/:2 fxmod:2 fxand:2 fxor:2 fxxor:2 fxshl:2 fxshr:2 char-code-at:2 byte:2 bytes-skip-ws:2 bytes-scan-atom:2 bytes-find-html-special:2 slice-ref:2 i32-vec-ref:2 u8-vec-ref:2 i64-vec-count-distinct-sel:2 ffi-ptr-add:2 ffi-read-i64:2 ffi-read-i64-fx:2 ffi-read-i32:2 ffi-read-u32:2 ffi-read-u32-be:2 ffi-read-u8:2 ffi-crc32c:2 ffi-zeroize!:2 ffi-handle-set:2 ffi-handle-put:2 ext-bytes-u8-at:2 ext-bytes-u16-at:2 ext-bytes-u32-at:2 mut-bytes-u8-at:2 mut-bytes-u16-at:2 mut-bytes-u32-at:2 string-find:3 bytes-find-byte:3 bytes-crc32c:3 u8-vec-find:3 ffi-write-bytes:3 adler32-combine:3 bytes-find-json-special:3 bytes-skip-json-ws:3 ffi-find-json-special:3 ffi-skip-json-ws:3 sys-fd-read-ptr:3 sys-fd-read-exact-ptr:3 sys-fd-write-ptr:3 ffi-memcpy:3 ffi-memset:3 ffi-write-f64-vec:3 ffi-write-i64-vec:3 ffi-write-i32-vec:3 ffi-crc32:3 bytes-find-byte-in:4 sys-fd-write-bytes:4 crc32c-u8-vec:4 crc32c-str:4 crc32-ieee-u8-vec:4 crc32-ieee-str:4 adler32-update:4 ffi-write-leb128:4 ffi-write-zigzag:4 ffi-write-i64-dec:4 ffi-find-byte:4 ext-bytes-crc32c:4 ext-bytes-cmp-str-range:4 i32-vec-cms3-sum:4 ffi-sha256:4 ffi-copy-at:5 ffi-parse-i64-to:5 ffi-parse-f64-to:5 ffi-read-leb128-to:5 ffi-read-zigzag-to:5 ffi-read-zigzag-array:5 ffi-write-zigzag-from:5 ffi-write-zigzag-array:5 ffi-scan-copy-json-str:6 ffi-hmac-sha256:6 ffi-chacha20-hp-mask:6 ffi-chacha20-block:7 ffi-chacha20-xor:9 "), argc))) {
+    } else if al_truthy(&(xa_typ_arity_ok_p(xa_kv_code(hname, " ffi-null-ptr:0 sys-wall-seconds:0 fx-:a string-length:1 char-code:1 length:1 vec-len:1 len:1 map-len:1 pvec-len:1 slice-len:1 f64-vec-len:1 i64-vec-len:1 f32-vec-len:1 i32-vec-len:1 u8-vec-len:1 u8-vec-sum:1 strbuf-len:1 ffi-alloc-buf:1 ffi-secret-alloc:1 ffi-handle-new:1 ffi-handle-poison:1 ffi-handle-free:1 ffi-handle-valid-p:1 ext-bytes-len:1 mut-bytes-len:1 i64-popcnt:1 i64-ctz:1 i64-clz:1 fx+:2 fx*:2 fx/:2 fxmod:2 fxand:2 fxor:2 fxxor:2 fxshl:2 fxshr:2 char-code-at:2 byte:2 bytes-skip-ws:2 bytes-scan-atom:2 bytes-find-html-special:2 slice-ref:2 i32-vec-ref:2 u8-vec-ref:2 i64-vec-count-distinct-sel:2 ffi-ptr-add:2 ffi-read-i64:2 ffi-read-i64-fx:2 ffi-read-i32:2 ffi-read-u32:2 ffi-read-u32-be:2 ffi-read-u8:2 ffi-crc32c:2 ffi-zeroize!:2 ffi-handle-set:2 ffi-handle-put:2 ext-bytes-u8-at:2 ext-bytes-u16-at:2 ext-bytes-u32-at:2 mut-bytes-u8-at:2 mut-bytes-u16-at:2 mut-bytes-u32-at:2 string-find:3 bytes-find-byte:3 bytes-crc32c:3 u8-vec-find:3 ffi-write-bytes:3 adler32-combine:3 secret-slot-aes128-hp-mask5:3 bytes-find-json-special:3 bytes-skip-json-ws:3 ffi-find-json-special:3 ffi-skip-json-ws:3 sys-fd-read-ptr:3 sys-fd-read-exact-ptr:3 sys-fd-write-ptr:3 ffi-memcpy:3 ffi-memset:3 ffi-write-f64-vec:3 ffi-write-i64-vec:3 ffi-write-i32-vec:3 ffi-crc32:3 bytes-find-byte-in:4 sys-fd-write-bytes:4 crc32c-u8-vec:4 crc32c-str:4 crc32-ieee-u8-vec:4 crc32-ieee-str:4 adler32-update:4 ffi-write-leb128:4 ffi-write-zigzag:4 ffi-write-i64-dec:4 ffi-find-byte:4 ext-bytes-crc32c:4 ext-bytes-cmp-str-range:4 i32-vec-cms3-sum:4 ffi-copy-at:5 ffi-parse-i64-to:5 ffi-parse-f64-to:5 ffi-read-leb128-to:5 ffi-read-zigzag-to:5 ffi-read-zigzag-array:5 ffi-write-zigzag-from:5 ffi-write-zigzag-array:5 ffi-scan-copy-json-str:6 "), argc))) {
         1
-    } else if ((argc == 12) &&
-        al_truthy(&(xa_str_in(hname, "ffi-aes128-gcm-seal", "ffi-aes128-gcm-open", "ffi-aes256-gcm-seal", "ffi-aes256-gcm-open", "ffi-chacha20-poly1305-seal", "ffi-chacha20-poly1305-open")))) {
+    } else if al_truthy(&(xa_word_zc_ffi_argc_ok_p(hname, argc))) {
         1
     } else {
         0

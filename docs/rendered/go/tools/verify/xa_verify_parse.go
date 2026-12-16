@@ -1328,15 +1328,42 @@ func xanImpureOpP(sym any) any {
 			alEqual(s, "ffi-zeroize!") ||
 			alEqual(s, "ffi-aes128-gcm-seal") ||
 			alEqual(s, "ffi-aes128-gcm-open") ||
+			alEqual(s, "ffi-aes128-gcm-open-noclobb") ||
 			alEqual(s, "ffi-aes256-gcm-seal") ||
 			alEqual(s, "ffi-aes256-gcm-open") ||
+			alEqual(s, "ffi-aes256-gcm-open-noclobb") ||
 			alEqual(s, "ffi-chacha20-poly1305-seal") ||
 			alEqual(s, "ffi-chacha20-poly1305-open") ||
+			alEqual(s, "ffi-chacha20-poly1305-open-noclobb") ||
 			alEqual(s, "ffi-sha256") ||
 			alEqual(s, "ffi-hmac-sha256") ||
+			alEqual(s, "ffi-hmac-sha256-trunc") ||
+			alEqual(s, "ffi-aes128-ecb-block") ||
+			alEqual(s, "ffi-aes256-ecb-block") ||
 			alEqual(s, "ffi-chacha20-block") ||
 			alEqual(s, "ffi-chacha20-hp-mask") ||
 			alEqual(s, "ffi-chacha20-xor") ||
+			alEqual(s, "ffi-aes128-ecb-ctx-init") ||
+			alEqual(s, "ffi-aes128-ecb-ctx-encrypt-block") ||
+			alEqual(s, "ffi-aes128-ecb-ctx-hp-mask") ||
+			alEqual(s, "ffi-aes128-ecb-ctx-wipe") ||
+			alEqual(s, "ffi-aes256-ecb-ctx-init") ||
+			alEqual(s, "ffi-aes256-ecb-ctx-encrypt-block") ||
+			alEqual(s, "ffi-aes256-ecb-ctx-hp-mask") ||
+			alEqual(s, "ffi-aes256-ecb-ctx-wipe") ||
+			alEqual(s, "ffi-aes128-gcm-ctx-init") ||
+			alEqual(s, "ffi-aes128-gcm-ctx-seal") ||
+			alEqual(s, "ffi-aes128-gcm-ctx-open") ||
+			alEqual(s, "ffi-aes128-gcm-ctx-open-noclobb") ||
+			alEqual(s, "ffi-aes128-gcm-ctx-wipe") ||
+			alEqual(s, "ffi-aes256-gcm-ctx-init") ||
+			alEqual(s, "ffi-aes256-gcm-ctx-seal") ||
+			alEqual(s, "ffi-aes256-gcm-ctx-open") ||
+			alEqual(s, "ffi-aes256-gcm-ctx-open-noclobb") ||
+			alEqual(s, "ffi-aes256-gcm-ctx-wipe") ||
+			alEqual(s, "ffi-hkdf-sha256-extract") ||
+			alEqual(s, "ffi-hkdf-sha256-expand") ||
+			alEqual(s, "ffi-hkdf-sha256-expand-label") ||
 			alEqual(s, "ffi-ext-bytes-wrap") ||
 			alEqual(s, "mut-bytes-set-u8!") ||
 			alEqual(s, "mut-bytes-set-u16!") ||

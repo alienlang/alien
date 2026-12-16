@@ -626,7 +626,7 @@
 ;; value slot, whose region taint the slot carries back to its reader as a GC frame slot would; a stack address only
 ;; as the multi-value marker; never over the self-pointer word); exact offsets update "gs" and the path-tracked slots,
 ;; and any other offset may land anywhere, so xcb-store treats it as an unattributed store.
-(def xca-st ((c xai-cfg-map) st (idx i64) (b i64) (ix i64) (sc i64) (disp i64) (w i64) v)
+(def xca-st ((c xai-cfg-map) st (idx i64) (b i64) (ix i64) (sc i64) (disp i64) (w i64) v vn)
   (let* ((base (xcb-reg st b))
          (tco (if (fx< ix 0) (xca-tc-off base disp) nil))
          (tc-p (or (xca-tc-p base) (and (fx>= ix 0) (xca-tc-p (xcb-reg st ix)))))
@@ -635,7 +635,7 @@
       ((not (null tco))
        (let ((c2 (xcb-addr-check c1 st b ix idx)))
          (values (xcb-tc-gs-store c2 tco w v) (xcb-tc-store-path st tco w v) 0 nil)))
-      (t (bind (c2 st2) (xcb-store-sc c1 st b ix sc disp w v idx) (values c2 (if tc-p (xcb-drop-tc st2) st2) 0 nil))))))
+      (t (bind (c2 st2) (xcb-store-vn-sc c1 st b ix sc disp w v vn idx) (values c2 (if tc-p (xcb-drop-tc st2) st2) 0 nil))))))
 
 ;; True when single-register AArch64 memory mnemonic string s is a register-offset form (ldr-r* / str-r*).
 (def xca-reg-mem-p ((s str)) -> bool
@@ -692,7 +692,7 @@
                          nil)))
             (bind (c2 st2 ctl tgt) (xca-ld c st idx (xca-rt-key rt vec-p) b ix sc disp w (nth 1 sh) (xcb-fresh idx))
               (values c2 (if (null jtlbl) st2 (xcb-mark-jtt st2 rt jtlbl)) ctl tgt)))
-          (xca-st c st idx b ix sc disp w (xca-st-val st rt vec-p)))))))
+          (xca-st c st idx b ix sc disp w (xca-st-val st rt vec-p) (if (or vec-p (fx= rt 31)) nil (xcb-vn st rt))))))))
 
 ;; Register pairs: ldp/stp with signed imm7 (-64..63) scaled by register size, stp-pre / ldp-post with writeback.
 (def xca-step-pair ((c xai-cfg-map) st ins (idx i64))
@@ -724,8 +724,8 @@
               (if (and (not (null (xct-so bv))) (null (xct-so nbv)))
                 (values (xct-viol c (cat (xcb-where c idx) ": stp-pre stack offset overflow (fail closed)")) (xcb-drop-sv st) 3 nil)
                 (let ((st1 (xcb-set st b nbv)))
-                  (bind (c1 st2 k1 t1) (xca-st c st1 idx b -1 1 0 8 (xca-rz st r1))
-                    (bind (c2 st3 k2 t2) (xca-st c1 st2 idx b -1 1 8 8 (xca-rz st r2))
+                  (bind (c1 st2 k1 t1) (xca-st c st1 idx b -1 1 0 8 (xca-rz st r1) (if (fx= r1 31) nil (xcb-vn st r1)))
+                    (bind (c2 st3 k2 t2) (xca-st c1 st2 idx b -1 1 8 8 (xca-rz st r2) (if (fx= r2 31) nil (xcb-vn st r2)))
                       (values c2 (if lr-save (xcb-a64-mark-lr-slot st3) st3) k2 t2)))))))
            ((eq op 'ldp-post)
             (bind (c1 st1) (xca-ld-pair c st idx r1 r2 b 0 8)
@@ -735,8 +735,8 @@
                   (values (xct-viol c1 (cat (xcb-where c idx) ": ldp-post stack offset overflow (fail closed)")) (xcb-drop-sv st1) 3 nil)
                   (values c1 (xcb-set st1 b nbv) 0 nil)))))
            ((xav-str-starts-with-p s "stp")
-            (bind (c1 st1 k1 t1) (xca-st c st idx b -1 1 off w (xca-st-val st r1 vec-p))
-              (xca-st c1 st1 idx b -1 1 (fx+ off w) w (xca-st-val st r2 vec-p))))
+            (bind (c1 st1 k1 t1) (xca-st c st idx b -1 1 off w (xca-st-val st r1 vec-p) (if (or vec-p (fx= r1 31)) nil (xcb-vn st r1)))
+              (xca-st c1 st1 idx b -1 1 (fx+ off w) w (xca-st-val st r2 vec-p) (if (or vec-p (fx= r2 31)) nil (xcb-vn st r2)))))
            (t
             (bind (c1 st1) (xca-ld-pair c st idx (xca-rt-key r1 vec-p) (xca-rt-key r2 vec-p) b off w)
               (values c1 st1 0 nil)))))))))
@@ -1048,12 +1048,15 @@
                    ((or (fx>= dec 0) (not secret) sel) c)
                    (bc (xct-viol c (cat (xcb-where c idx) ": b." (str (nth 1 ins)) " on secret NZCV flags (secret branch)")))
                    (t (xct-viol c (cat (xcb-where c idx) ": " (str op) " on secret register x" (str (nth 1 ins)) " (secret branch)")))))
-             (sg (and (not secret) tb (fx= (nth 2 ins) 63) (not (null (xcb-vn st (nth 1 ins))))))
+             (sg (and (not secret) tb (fx= (nth 2 ins) 63) (not (fx= (nth 1 ins) 31))))
+             (sgn-r (if sg (nth 1 ins) -1))
+             (sgn-vn (if sg (or (xcb-vn st sgn-r) (xcb-fresh idx)) nil))
+             (st-sg (if (and sg (null (xcb-vn st sgn-r))) (xcb-set-vn st sgn-r v sgn-vn) st))
              (rvn (if (or bc tb secret) nil (xcb-vn st (nth 1 ins))))
              (sp (xca-sp st))
              (sts (cond (bc (xcb-edge-states st sp (xca-cc (nth 1 ins)) fl))
-                        ((and sg (eq op 'tbnz)) (cons (xcb-sgn-refine st sp (xcb-vn st (nth 1 ins))) st))
-                        (sg (cons st (xcb-sgn-refine st sp (xcb-vn st (nth 1 ins)))))
+                        ((and sg (eq op 'tbnz)) (cons (xcb-sgn-refine st-sg sp sgn-vn) st))
+                        (sg (cons st (xcb-sgn-refine st-sg sp sgn-vn)))
                         ((and (eq op 'cbz) (not (null rvn))) (cons st (xcb-apply-diz st sp rvn)))
                         ((and (eq op 'cbnz) (not (null rvn))) (cons (xcb-apply-diz st sp rvn) st))
                         (t (cons st st)))))

@@ -1173,11 +1173,7 @@
        (cond
          ((and (equal argc 1) (equal hn "ffi-ext-bytes-wrap")) 1)
          ((and (equal argc 3) (xa-str-in hn "ffi-f64-dot-ptr" "ffi-f64-dot-norm-ptr")) "int")
-         ((or (and (equal argc 4) (equal hn "ffi-sha256"))
-              (and (equal argc 6) (xa-str-in hn "ffi-hmac-sha256" "ffi-chacha20-hp-mask"))
-              (and (equal argc 7) (equal hn "ffi-chacha20-block"))
-              (and (equal argc 9) (equal hn "ffi-chacha20-xor"))
-              (and (equal argc 12) (xa-str-in hn "ffi-aes128-gcm-seal" "ffi-aes128-gcm-open" "ffi-aes256-gcm-seal" "ffi-aes256-gcm-open" "ffi-chacha20-poly1305-seal" "ffi-chacha20-poly1305-open"))) "int")
+         ((xa-word-zc-ffi-argc-ok-p hn argc) "int")
          ((or (and (equal hn "fx-") (or (equal argc 1) (equal argc 2)))
               (and (equal argc 2)
                 (xa-str-in hn "fx+" "fx*" "fx/" "fxmod" "fx<" "fx>" "fx<=" "fx>=" "fx="

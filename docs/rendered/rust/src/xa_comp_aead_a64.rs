@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 122 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 124 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -376,8 +376,8 @@ fn xa_a64ae_gcm_prologue(acc: Val, nr: Val, p: Val) -> Val {
         let __th_1 = xa_a64ae_reduce(xa_a64ae_mul(cons(vec![sym("v-mov"), 0, 13], a4), 0, 11, true), 14);
         let __th_2 = xa_a64_c4(sym("ldr-x"), 11, 15, 88, __th_1);
         let __th_3 = xa_a64_c4(sym("ldr-x"), 12, 15, 96, __th_2);
-        let __th_4 = xa_a64_c3(sym("cmp-i"), 12, 1, __th_3);
-        xa_a64_c3(sym("bcond"), "ne", concat(p, "_kdone"), __th_4)
+        let __th_4 = xa_a64_c4(sym("tst-bm"), 12, 0, 0, __th_3);
+        xa_a64_c3(sym("bcond"), "eq", concat(p, "_kdone"), __th_4)
     };
     let a6 = {
         let __th_1 = xa_a64ae_store_keys_base(a5, 11, 64, 0, nr);
@@ -385,7 +385,11 @@ fn xa_a64ae_gcm_prologue(acc: Val, nr: Val, p: Val) -> Val {
         let __th_3 = xa_a64_c4(sym("str-q"), 12, 11, 320, __th_2);
         let __th_4 = xa_a64_c4(sym("str-q"), 13, 11, 336, __th_3);
         let __th_5 = xa_a64_c4(sym("str-q"), 14, 11, 352, __th_4);
-        xa_a64_c2(sym("lbl"), concat(p, "_kdone"), __th_5)
+        let __th_6 = xa_a64_c3(sym("cmp-i"), 12, 3, __th_5);
+        let __th_7 = xa_a64_c3(sym("bcond"), "ne", concat(p, "_kdone"), __th_6);
+        let __th_8 = xa_a64ae_zero_gprs(vec![1, 2, 3, 4, 5, 6, 7, 8, 9], __th_7);
+        let __th_9 = xa_a64_c2(sym("b"), concat(p, "_ok"), __th_8);
+        xa_a64_c2(sym("lbl"), concat(p, "_kdone"), __th_9)
     };
     a6
 }
@@ -933,30 +937,91 @@ fn xa_a64ae_ctr_ir(lbl: Val) -> Val {
     )
 }
 
-/// Emit `rt_aead_aes128_ecb_hw(x0 = ctx {key, in, out}) -> 0`, wiping the scalar and vector schedule and its frame.
+/// Emit `rt_aead_aes{128,256}_ecb_hw(x0 = ctx {key, in, out, cache_ptr, cache_mode}) -> 0` for `nr` = 10 or 14.
+/// cache_mode: 0 uncached, 1 populate+enc, 2 frameless 16B HIT, 3 init-only, 6 frameless 5B QUIC HP mask HIT.
 // local
-fn xa_a64ae_ecb_ir(lbl: Val) -> Val {
-    let a0 = xa_a64ae_expand({
+fn xa_a64ae_ecb_nr_ir(lbl: Val, nr: Val, p: Val) -> Val {
+    let fsz = (if (nr == 14) { 240 } else { 176 });
+    let vlist = if (nr == 14) {
+        vec![0, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
+    } else {
+        vec![0, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26]
+    };
+    let glist = (if (nr == 14) { vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 14] } else { vec![1, 2, 3, 4, 9, 14] });
+    let a0 = {
         let __th_1 = vec![vec![sym("lbl"), lbl]];
-        let __th_2 = xa_a64_c4(sym("sub-i"), 31, 31, 176, __th_1);
-        xa_a64_c4(sym("ldr-x"), 11, 0, 0, __th_2)
-    }, 10);
+        let __th_2 = xa_a64_c4(sym("ldr-x"), 12, 0, 32, __th_1);
+        let __th_3 = xa_a64_c3(sym("cmp-i"), 12, 2, __th_2);
+        let __th_4 = xa_a64_c3(sym("bcond"), "eq", concat(p, "_hit"), __th_3);
+        let __th_5 = xa_a64_c3(sym("cmp-i"), 12, 6, __th_4);
+        let __th_6 = xa_a64_c3(sym("bcond"), "ne", concat(p, "_slow"), __th_5);
+        let __th_7 = xa_a64_c2(sym("lbl"), concat(p, "_hit"), __th_6);
+        let __th_8 = xa_a64_c4(sym("ldr-x"), 11, 0, 24, __th_7);
+        let __th_9 = xa_a64_c4(sym("ldr-x"), 13, 0, 8, __th_8);
+        xa_a64_c4(sym("ldr-q"), 0, 13, 0, __th_9)
+    };
+    let a1 = {
+        let __th_1 = xa_a64ae_zero_vregs({
+            let __th_1 = xa_a64ae_enc1(xa_a64ae_load_keys_base(a0, 11, 64, 0, nr), 0, nr);
+            let __th_2 = xa_a64_c4(sym("ldr-x"), 13, 0, 16, __th_1);
+            let __th_3 = xa_a64_c3(sym("cmp-i"), 12, 6, __th_2);
+            let __th_4 = xa_a64_c3(sym("bcond"), "eq", concat(p, "_hp5"), __th_3);
+            let __th_5 = xa_a64_c4(sym("str-q"), 0, 13, 0, __th_4);
+            let __th_6 = xa_a64_c2(sym("b"), concat(p, "_hret"), __th_5);
+            let __th_7 = xa_a64_c2(sym("lbl"), concat(p, "_hp5"), __th_6);
+            let __th_8 = xa_a64_c4(sym("v-umov-d"), 14, 0, 0, __th_7);
+            let __th_9 = xa_a64_c4(sym("str-w"), 14, 13, 0, __th_8);
+            let __th_10 = xa_a64_c5(sym("ubfm"), 14, 14, 32, 39, __th_9);
+            let __th_11 = xa_a64_c4(sym("str-b"), 14, 13, 4, __th_10);
+            let __th_12 = xa_a64_c4(sym("movz"), 14, 0, 0, __th_11);
+            xa_a64_c2(sym("lbl"), concat(p, "_hret"), __th_12)
+        }, vlist);
+        let __th_2 = xa_a64_c4(sym("movz"), 0, 0, 0, __th_1);
+        let __th_3 = xa_a64_c1(sym("ret"), __th_2);
+        let __th_4 = xa_a64_c2(sym("lbl"), concat(p, "_slow"), __th_3);
+        let __th_5 = xa_a64_c4(sym("sub-i"), 31, 31, fsz, __th_4);
+        xa_a64_c4(sym("ldr-x"), 11, 0, 0, __th_5)
+    };
+    let a2 = {
+        let __th_1 = xa_a64ae_expand(a1, nr);
+        let __th_2 = xa_a64_c4(sym("ldr-x"), 12, 0, 32, __th_1);
+        let __th_3 = xa_a64_c4(sym("tst-bm"), 12, 0, 0, __th_2);
+        let __th_4 = xa_a64_c3(sym("bcond"), "eq", concat(p, "_enc"), __th_3);
+        xa_a64_c4(sym("ldr-x"), 11, 0, 24, __th_4)
+    };
+    let a3 = {
+        let __th_1 = xa_a64ae_store_keys_base(a2, 11, 64, 0, nr);
+        let __th_2 = xa_a64_c3(sym("cmp-i"), 12, 3, __th_1);
+        let __th_3 = xa_a64_c3(sym("bcond"), "eq", concat(p, "_wipe"), __th_2);
+        let __th_4 = xa_a64_c2(sym("lbl"), concat(p, "_enc"), __th_3);
+        let __th_5 = xa_a64_c4(sym("ldr-x"), 12, 0, 8, __th_4);
+        xa_a64_c4(sym("ldr-q"), 0, 12, 0, __th_5)
+    };
     reverse(
         {
-            let __th_1 = xa_a64ae_enc1({
-                let __th_1 = a0;
-                let __th_2 = xa_a64_c4(sym("ldr-x"), 12, 0, 8, __th_1);
-                xa_a64_c4(sym("ldr-q"), 0, 12, 0, __th_2)
-            }, 0, 10);
+            let __th_1 = xa_a64ae_enc1(a3, 0, nr);
             let __th_2 = xa_a64_c4(sym("ldr-x"), 13, 0, 16, __th_1);
             let __th_3 = xa_a64_c4(sym("str-q"), 0, 13, 0, __th_2);
-            let __th_4 = xa_a64ae_wipe_tail(176, __th_3);
-            let __th_5 = xa_a64ae_zero_gprs(vec![1, 2, 3, 4, 9], __th_4);
-            let __th_6 = xa_a64_c4(sym("add-i"), 31, 31, 176, __th_5);
-            let __th_7 = xa_a64_c4(sym("movz"), 0, 0, 0, __th_6);
-            xa_a64_c1(sym("ret"), __th_7)
+            let __th_4 = xa_a64_c2(sym("lbl"), concat(p, "_wipe"), __th_3);
+            let __th_5 = xa_a64ae_wipe_tail(fsz, __th_4);
+            let __th_6 = xa_a64ae_zero_gprs(glist, __th_5);
+            let __th_7 = xa_a64_c4(sym("add-i"), 31, 31, fsz, __th_6);
+            let __th_8 = xa_a64_c4(sym("movz"), 0, 0, 0, __th_7);
+            xa_a64_c1(sym("ret"), __th_8)
         }
     )
+}
+
+/// Emit `rt_aead_aes128_ecb_hw(x0 = ctx)` (10 rounds, cache_mode 0/1/2/3).
+// local
+fn xa_a64ae_ecb_ir(lbl: Val) -> Val {
+    xa_a64ae_ecb_nr_ir(lbl, 10, ".La_e128")
+}
+
+/// Emit `rt_aead_aes256_ecb_hw(x0 = ctx)` (14 rounds, cache_mode 0/1/2/3).
+// local
+fn xa_a64ae_ecb256_ir(lbl: Val) -> Val {
+    xa_a64ae_ecb_nr_ir(lbl, 14, ".La_e256")
 }
 
 /// Little-endian 32-bit word of the bytes of `s` at `off..off+3`, zero past the end.
@@ -2569,6 +2634,8 @@ pub fn xa_a64_aead_leaf_ir(fname: Val, lbl: Val) -> Val {
         xa_a64ae_cap_probe(lbl, "ALIEN_NO_HW_AEAD=1", vec![vec![1, 65], vec![3, 65], vec![4, 67]])
     } else if (fname == "rt_aead_aes128_ecb_hw") {
         xa_a64ae_ecb_ir(lbl)
+    } else if (fname == "rt_aead_aes256_ecb_hw") {
+        xa_a64ae_ecb256_ir(lbl)
     } else if (fname == "rt_aead_aes_ecb_hw") {
         xa_a64ae_ecb_gen_ir(lbl)
     } else if (fname == "rt_aead_aes128_cbcmac_hw") {

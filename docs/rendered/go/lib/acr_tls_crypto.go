@@ -426,51 +426,65 @@ func hkdfExpandLoop(hl int64, bsz int64, prk string, info string, n int64, done 
 	}
 }
 
-// Expand up to 255 hash blocks as required by RFC 5869 (SHA-256 hl=32 or SHA-384 hl=48).
+// Expand up to 255 hash blocks as required by RFC 5869 (stack-only native path for SHA-256, CT strbuf for SHA-384).
 // local
 func hkdfExpandH(hl int64, prk string, info string, length int64) string {
 	if (!((hl == 32) || (hl == 48))) {
 		panic("Invalid HKDF hash length")
 	} else if ((length < 0) || (length > alWrap((255 * hl)))) {
 		panic("Invalid HKDF output length")
+	} else if (hl == 32) {
+		return bytesHkdfSha256Expand(prk, info, length)
 	} else {
 		return hkdfExpandLoop(hl, hl, prk, info, length, 0, 1, "", strbufNew(length))
 	}
 }
 
-// Expand up to 255 SHA-256 blocks as required by RFC 5869.
+// Expand up to 255 SHA-256 blocks as required by RFC 5869 (stack-only native kernel).
 func hkdfExpandImpl(prk string, info string, length int64) string {
-	return hkdfExpandH(32, prk, info, length)
+	if ((length < 0) || (length > 8160)) {
+		panic("Invalid HKDF output length")
+	} else {
+		return bytesHkdfSha256Expand(prk, info, length)
+	}
 }
 
 // Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding, with the hl-byte hash.
 func hkdfExpandLabelH(hl int64, secret string, label string, context string, length int64) string {
 	if (!((hl == 32) || (hl == 48))) {
 		panic("Invalid HKDF hash length")
+	} else if (alEqual(label, "") ||
+		(alLen(label) > 249) ||
+		(alLen(context) > 255) ||
+		(length < 0) ||
+		(length > alWrap((255 * hl)))) {
+		panic("Invalid TLS HKDF label or length")
+	} else if (hl == 32) {
+		return bytesHkdfSha256ExpandLabel(secret, label, context, length)
 	} else {
 		tlsLabel := alCat("tls13 ", label)
-		if (alEqual(label, "") ||
-			(alLen(tlsLabel) > 255) ||
-			(alLen(context) > 255) ||
-			(length < 0) ||
-			(length > alWrap((255 * hl)))) {
-			panic("Invalid TLS HKDF label or length")
-		} else {
-			var ib Strbuf = strbufNew(alWrap((4 + alWrap((alLen(tlsLabel) + alLen(context)))))) // !unique
-			var ib_2 Strbuf = strbufPushByteBang(ib, (alShr(length, 8) & 255)) // !unique
-			var ib_3 Strbuf = strbufPushByteBang(ib_2, (length & 255)) // !unique
-			var ib_4 Strbuf = strbufPushByteBang(ib_3, alLen(tlsLabel)) // !unique
-			var ib_5 Strbuf = strbufPushStrBang(ib_4, tlsLabel) // !unique
-			var ib_6 Strbuf = strbufPushByteBang(ib_5, alLen(context)) // !unique
-			var ib_7 Strbuf = strbufPushStrBang(ib_6, context) // !unique
-			return hkdfExpandH(hl, secret, strbufToStr(ib_7), length)
-		}
+		var ib Strbuf = strbufNew(alWrap((4 + alWrap((alLen(tlsLabel) + alLen(context)))))) // !unique
+		var ib_2 Strbuf = strbufPushByteBang(ib, (alShr(length, 8) & 255)) // !unique
+		var ib_3 Strbuf = strbufPushByteBang(ib_2, (length & 255)) // !unique
+		var ib_4 Strbuf = strbufPushByteBang(ib_3, alLen(tlsLabel)) // !unique
+		var ib_5 Strbuf = strbufPushStrBang(ib_4, tlsLabel) // !unique
+		var ib_6 Strbuf = strbufPushByteBang(ib_5, alLen(context)) // !unique
+		var ib_7 Strbuf = strbufPushStrBang(ib_6, context) // !unique
+		return hkdfExpandH(hl, secret, strbufToStr(ib_7), length)
 	}
 }
 
-// Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding (SHA-256).
+// Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding (SHA-256, zero intermediate allocs).
 func hkdfExpandLabelImpl(secret string, label string, context string, length int64) string {
-	return hkdfExpandLabelH(32, secret, label, context, length)
+	if (alEqual(label, "") ||
+		(alLen(label) > 249) ||
+		(alLen(context) > 255) ||
+		(length < 0) ||
+		(length > 8160)) {
+		panic("Invalid TLS HKDF label or length")
+	} else {
+		return bytesHkdfSha256ExpandLabel(secret, label, context, length)
+	}
 }
 
 // Derive-Secret(secret, label, messages) for the hl-byte hash.

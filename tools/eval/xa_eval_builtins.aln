@@ -708,6 +708,66 @@
 (def xae-b-bytes-chacha20-xor (args genv)
   (if (not (fx= (length args) 4)) (xae-raise "bytes-chacha20-xor expects 4 arguments") nil)
   (bytes-chacha20-xor (nth 0 args) (nth 1 args) (nth 2 args) (nth 3 args)))
+
+;; Builtin handler for RFC 5869 bytes-hkdf-sha256-expand(prk, info, length).
+(def xae-b-bytes-hkdf-sha256-expand (args genv)
+  (if (not (fx= (length args) 3)) (xae-raise "bytes-hkdf-sha256-expand expects 3 arguments") nil)
+  (bytes-hkdf-sha256-expand (nth 0 args) (nth 1 args) (nth 2 args)))
+
+;; Builtin handler for RFC 8446 bytes-hkdf-sha256-expand-label(secret, label, ctx, length).
+(def xae-b-bytes-hkdf-sha256-expand-label (args genv)
+  (if (not (fx= (length args) 4)) (xae-raise "bytes-hkdf-sha256-expand-label expects 4 arguments") nil)
+  (bytes-hkdf-sha256-expand-label (nth 0 args) (nth 1 args) (nth 2 args) (nth 3 args)))
+
+;; Builtin handler for secret-slot-from-bytes(bytes).
+(def xae-b-secret-slot-from-bytes (args genv)
+  (if (not (fx= (length args) 1)) (xae-raise "secret-slot-from-bytes expects 1 argument") nil)
+  (secret-slot-from-bytes (nth 0 args)))
+
+;; Builtin handler for secret-slot-len(slot).
+(def xae-b-secret-slot-len (args genv)
+  (if (not (fx= (length args) 1)) (xae-raise "secret-slot-len expects 1 argument") nil)
+  (secret-slot-len (nth 0 args)))
+
+;; Builtin handler for secret-slot-live-p(slot).
+(def xae-b-secret-slot-live-p (args genv)
+  (if (not (fx= (length args) 1)) (xae-raise "secret-slot-live-p expects 1 argument") nil)
+  (secret-slot-live-p (nth 0 args)))
+
+;; Builtin handler for secret-slot-wipe!(slot).
+(def xae-b-secret-slot-wipe (args genv)
+  (if (not (fx= (length args) 1)) (xae-raise "secret-slot-wipe! expects 1 argument") nil)
+  (secret-slot-wipe! (nth 0 args)))
+
+;; Builtin handler for secret-slot-aes128-ecb(slot, blk16).
+(def xae-b-secret-slot-aes128-ecb (args genv)
+  (if (not (fx= (length args) 2)) (xae-raise "secret-slot-aes128-ecb expects 2 arguments") nil)
+  (secret-slot-aes128-ecb (nth 0 args) (nth 1 args)))
+
+;; Builtin handler for secret-slot-aes256-ecb(slot, blk16).
+(def xae-b-secret-slot-aes256-ecb (args genv)
+  (if (not (fx= (length args) 2)) (xae-raise "secret-slot-aes256-ecb expects 2 arguments") nil)
+  (secret-slot-aes256-ecb (nth 0 args) (nth 1 args)))
+
+;; Builtin handler for secret-slot-aes128-ecb-into(dst, slot, src, src-off).
+(def xae-b-secret-slot-aes128-ecb-into (args genv)
+  (if (not (fx= (length args) 4)) (xae-raise "secret-slot-aes128-ecb-into expects 4 arguments") nil)
+  (secret-slot-aes128-ecb-into (nth 0 args) (nth 1 args) (nth 2 args) (nth 3 args)))
+
+;; Builtin handler for secret-slot-aes256-ecb-into(dst, slot, src, src-off).
+(def xae-b-secret-slot-aes256-ecb-into (args genv)
+  (if (not (fx= (length args) 4)) (xae-raise "secret-slot-aes256-ecb-into expects 4 arguments") nil)
+  (secret-slot-aes256-ecb-into (nth 0 args) (nth 1 args) (nth 2 args) (nth 3 args)))
+
+;; Builtin handler for secret-slot-aes128-ecb-u64(slot, src, off).
+(def xae-b-secret-slot-aes128-ecb-u64 (args genv)
+  (if (not (fx= (length args) 3)) (xae-raise "secret-slot-aes128-ecb-u64 expects 3 arguments") nil)
+  (secret-slot-aes128-ecb-u64 (nth 0 args) (nth 1 args) (nth 2 args)))
+
+;; Builtin handler for secret-slot-aes128-hp-mask5(slot, src, off).
+(def xae-b-secret-slot-aes128-hp-mask5 (args genv)
+  (if (not (fx= (length args) 3)) (xae-raise "secret-slot-aes128-hp-mask5 expects 3 arguments") nil)
+  (secret-slot-aes128-hp-mask5 (nth 0 args) (nth 1 args) (nth 2 args)))
 (xae-def-b xae-b-string-downcase "string-downcase" string-downcase str)
 (xae-def-b xae-b-char-code "char-code" char-code str)
 (xae-def-b xae-b-string-to-symbol "string-to-symbol" sym str)

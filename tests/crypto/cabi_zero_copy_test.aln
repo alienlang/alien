@@ -60,13 +60,33 @@
          (r (sh/exec-cmd (list gcc "-std=c11" p "-lcrypto" "-o" o) "")))
     (fx= (at r 0) 0)))
 
-;; All 11 public C-ABI zero-copy crypto symbol names.
+;; All 30 public C-ABI zero-copy crypto symbol names.
 (def- cabi-syms () -> (list str)
   (list "alien_aes128_gcm_seal" "alien_aes128_gcm_open"
         "alien_aes256_gcm_seal" "alien_aes256_gcm_open"
         "alien_chacha20_poly1305_seal" "alien_chacha20_poly1305_open"
         "alien_sha256" "alien_hmac_sha256"
-        "alien_chacha20_block" "alien_chacha20_hp_mask" "alien_chacha20_xor"))
+        "alien_chacha20_block" "alien_chacha20_hp_mask" "alien_chacha20_xor"
+        "alien_aes128_ecb_ctx_init" "alien_aes128_ecb_ctx_encrypt_block"
+        "alien_aes128_ecb_ctx_hp_mask" "alien_aes128_ecb_ctx_wipe"
+        "alien_aes256_ecb_ctx_init" "alien_aes256_ecb_ctx_encrypt_block"
+        "alien_aes256_ecb_ctx_hp_mask" "alien_aes256_ecb_ctx_wipe"
+        "alien_aes128_gcm_ctx_init" "alien_aes128_gcm_ctx_seal"
+        "alien_aes128_gcm_ctx_open" "alien_aes128_gcm_ctx_wipe"
+        "alien_aes256_gcm_ctx_init" "alien_aes256_gcm_ctx_seal"
+        "alien_aes256_gcm_ctx_open" "alien_aes256_gcm_ctx_wipe"
+        "alien_hkdf_sha256_extract" "alien_hkdf_sha256_expand" "alien_hkdf_sha256_expand_label"))
+
+;; True when `sym` is a > 6-arg framed fast shim (7/8/9/11/12 args); all others are frameless tail jumps.
+(def- framed-sym-p ((sym str)) -> bool
+  (not (null (member sym
+               (list "alien_aes128_gcm_seal" "alien_aes128_gcm_open"
+                     "alien_aes256_gcm_seal" "alien_aes256_gcm_open"
+                     "alien_chacha20_poly1305_seal" "alien_chacha20_poly1305_open"
+                     "alien_chacha20_block" "alien_chacha20_xor"
+                     "alien_aes128_gcm_ctx_seal" "alien_aes128_gcm_ctx_open"
+                     "alien_aes256_gcm_ctx_seal" "alien_aes256_gcm_ctx_open"
+                     "alien_hkdf_sha256_expand_label")))))
 
 ;; Extract the disassembly block for `<fname>:` from `dis`.
 (def- fn-dis ((dis str) (fname str)) -> str
@@ -100,9 +120,8 @@
                        (has-sub both "pthread_getspecific") (has-sub both "rt_alloc"))
                    (cat sym ": forbidden TC/alloc ref"))
                   ((not (has-sub f "rt_zc_")) (cat sym ": fast shim does not target rt_zc_*"))
-                  ((and (or (equal sym "alien_sha256") (equal sym "alien_hmac_sha256") (equal sym "alien_chacha20_hp_mask"))
-                        (or (has-sub f "push") (not (has-sub f "jmp"))))
-                   (cat sym ": 4/6-arg fast shim not frameless jmp"))
+                  ((and (not (framed-sym-p sym)) (or (has-sub f "push") (not (has-sub f "jmp"))))
+                   (cat sym ": <=6-arg fast shim not frameless jmp"))
                   (t ""))))
       (if (fx> (len bad) 0) bad (x64-disasm-ok dis (cdr syms))))))
 
@@ -129,7 +148,7 @@
            (f (if macho-p (fn-dis-next dis (cat p sym)) (fn-dis dis (cat "xa_lf_fast_" sym))))
            (s (if macho-p "ok" (fn-dis dis (cat "xa_lf_slow_" sym))))
            (both (cat g "\n" f))
-           (is-hash (or (equal sym "alien_sha256") (equal sym "alien_hmac_sha256") (equal sym "alien_chacha20_hp_mask")))
+           (is-frameless (not (framed-sym-p sym)))
            (bad (cond
                   ((or (fx= (len g) 0) (fx= (len f) 0) (fx= (len s) 0)) (cat sym ": missing 3-symbol layout"))
                   ((or (a64-has-reg both "x28") (a64-has-reg both "w28")
@@ -138,8 +157,8 @@
                        (has-sub both "rt_lib_enter") (has-sub both "rt_lib_attach_tc"))
                    (cat sym ": forbidden x28/x18/tpidr/svc/TC ref"))
                   ((and (not macho-p) (not (has-sub f "rt_zc_"))) (cat sym ": fast shim does not target rt_zc_*"))
-                  ((and macho-p is-hash (not (has-sub f "\tb\t"))) (cat sym ": macho hash fast shim missing tail b"))
-                  ((and macho-p (not is-hash) (not (has-sub f "\tbl\t"))) (cat sym ": macho aead fast shim missing bl"))
+                  ((and macho-p is-frameless (not (has-sub f "\tb\t"))) (cat sym ": macho frameless fast shim missing tail b"))
+                  ((and macho-p (not is-frameless) (not (has-sub f "\tbl\t"))) (cat sym ": macho framed fast shim missing bl"))
                   (t ""))))
       (if (fx> (len bad) 0) bad (a64-disasm-ok dis (cdr syms) macho-p)))))
 
@@ -810,8 +829,53 @@
     "  if(alien_sha256(out,40,out+1,32)!=-1||alien_hmac_sha256(out,32,msg,16,out,32)!=-1)return 9;\n"
     "  /* TBI: differently-tagged partial overlap rejected */\n"
     "  if(alien_sha256(out,40,(u8*)(((u64)(out+1))|(0xb4UL<<56)),32)!=-1)return 10;\n"
+    "  alien_aes128_ecb_ctx_t ec1; alien_aes256_ecb_ctx_t ec2;\n"
+    "  alien_aes128_gcm_ctx_t gc1; alien_aes256_gcm_ctx_t gc2;\n"
+    "  u8 blk[16], eb1[16], eb2[16], hp5[5], iv[12], aad[16], gct[300], gdec[300], gout[300], gtag[16], okm[64];\n"
+    "  fill_pat(blk,16,9); fill_pat(iv,12,2); fill_pat(aad,16,3); fill_pat(gdec,300,4);\n"
+    "  mset(ec1.opaque,0,sizeof(ec1));\n"
+    "  if(alien_aes128_ecb_ctx_init((alien_aes128_ecb_ctx_t*)(ec1.opaque+1),key,16)!=-1)return 21;\n"
+    "  if(alien_aes128_gcm_ctx_init((alien_aes128_gcm_ctx_t*)(gc1.opaque+1),key,16)!=-1)return 22;\n"
+    "  if(alien_aes128_ecb_ctx_encrypt_block(&ec1,blk,16,eb1,16)!=-1)return 23;\n"
+    "  if(alien_aes128_ecb_ctx_init(&ec1,key,16)!=0 || alien_aes256_ecb_ctx_init(&ec2,key,32)!=0)return 24;\n"
+    "  if(alien_aes128_ecb_ctx_encrypt_block(&ec1,blk,16,eb1,16)!=16 || alien_aes128_ecb_ctx_hp_mask(&ec1,blk,16,hp5,5)!=5 || !meq(eb1,hp5,5))return 25;\n"
+    "  if(alien_aes256_ecb_ctx_encrypt_block(&ec2,blk,16,eb2,16)!=16 || alien_aes256_ecb_ctx_hp_mask(&ec2,blk,16,hp5,5)!=5 || !meq(eb2,hp5,5))return 26;\n"
+    "  if(alien_aes256_ecb_ctx_encrypt_block((const alien_aes256_ecb_ctx_t*)&ec1,blk,16,eb2,16)!=-1)return 27;\n"
+    "  if(alien_aes128_gcm_ctx_init(&gc1,key,16)!=0 || alien_aes256_gcm_ctx_init(&gc2,key,32)!=0)return 28;\n"
+    "  if(alien_aes128_gcm_ctx_seal(&gc1,iv,12,aad,16,gdec,257,gct,257,gtag,16)!=257)return 29;\n"
+    "  if(alien_aes128_gcm_ctx_open(&gc1,iv,12,aad,16,gct,257,gtag,16,gct,257)!=257||!meq(gct,gdec,257))return 30;\n"
+    "  if(alien_aes256_gcm_ctx_seal(&gc2,iv,12,aad,16,gdec,257,gct,257,gtag,16)!=257)return 31;\n"
+    "  if(alien_aes256_gcm_ctx_open(&gc2,iv,12,aad,16,gct,257,gtag,16,gct,257)!=257||!meq(gct,gdec,257))return 32;\n"
+    "  gtag[0]^=1; mset(gct,0xaa,257);\n"
+    "  if(alien_aes256_gcm_ctx_open(&gc2,iv,12,aad,16,gdec,257,gtag,16,gct,257)!=-2)return 33;\n"
+    "  for(int j=0;j<257;j++)if(gct[j]!=0)return 34;\n"
+    "  /* New v2 extensions on AArch64: hmac_trunc, one-shot ecb_block, TBI alias, 5x open_noclobb (disjoint + in-place) */\n"
+    "  if(alien_aes128_ecb_ctx_encrypt_block(&ec1,blk,16,(u8*)(((u64)ec1.opaque)|(0xb4UL<<56)),16)!=-1)return 40;\n"
+    "  if(alien_hmac_sha256(key,32,msg,16,out,32)!=32||alien_hmac_sha256_trunc(key,32,msg,16,okm,16)!=16||!meq(out,okm,16))return 40;\n"
+    "  if(alien_hmac_sha256_trunc(key,32,msg,16,okm,0)!=-1||alien_hmac_sha256_trunc(key,32,msg,16,okm,33)!=-1)return 41;\n"
+    "  if(alien_aes128_ecb_block(key,16,blk,16,okm,16)!=16||!meq(okm,eb1,16))return 42;\n"
+    "  if(alien_aes256_ecb_block(key,32,blk,16,okm,16)!=16||!meq(okm,eb2,16))return 43;\n"
+    "  if(alien_aes128_gcm_ctx_seal(&gc1,iv,12,aad,16,gdec,257,gct,257,gtag,16)!=257)return 44;\n"
+    "  if(alien_aes128_gcm_ctx_open_noclobb(&gc1,iv,12,aad,16,gct,257,gtag,16,gout,257)!=257||!meq(gout,gdec,257))return 45;\n"
+    "  gtag[0]^=1; mset(gout,0x5a,257);\n"
+    "  if(alien_aes128_gcm_ctx_open_noclobb(&gc1,iv,12,aad,16,gct,257,gtag,16,gout,257)!=-2)return 46;\n"
+    "  for(int j=0;j<257;j++)if(gout[j]!=0x5a)return 47;\n"
+    "  if(alien_aes128_gcm_open_noclobb(key,16,iv,12,aad,16,gct,257,gtag,16,gout,257)!=-2)return 48;\n"
+    "  for(int j=0;j<257;j++)if(gout[j]!=0x5a)return 49;\n"
+    "  for(int j=0;j<257;j++)gout[j]=gct[j];\n"
+    "  if(alien_aes128_gcm_ctx_open_noclobb(&gc1,iv,12,aad,16,gout,257,gtag,16,gout,257)!=-2||!meq(gout,gct,257))return 50;\n"
+    "  if(alien_chacha20_poly1305_seal(key,32,iv,12,aad,16,gdec,257,gct,257,gtag,16)!=257)return 51;\n"
+    "  gtag[0]^=1; mset(gout,0x5a,257);\n"
+    "  if(alien_chacha20_poly1305_open_noclobb(key,32,iv,12,aad,16,gct,257,gtag,16,gout,257)!=-2)return 52;\n"
+    "  for(int j=0;j<257;j++)if(gout[j]!=0x5a)return 53;\n"
+    "  if(alien_hkdf_sha256_extract(0,0,key,32,okm,32)!=32)return 35;\n"
+    "  if(alien_hkdf_sha256_expand(okm,16,aad,16,gct,32)!=-1||alien_hkdf_sha256_expand(okm,32,aad,16,gct,48)!=48)return 36;\n"
+    "  if(alien_hkdf_sha256_expand_label(okm,32,0,0,aad,16,gdec,32)!=-1||alien_hkdf_sha256_expand_label(okm,32,(const u8*)\"key\",3,aad,16,gdec,48)!=48)return 37;\n"
+    "  if(alien_aes128_ecb_ctx_wipe((alien_aes128_ecb_ctx_t*)(ec1.opaque+1))!=-1)return 54;\n"
+    "  if(alien_aes128_ecb_ctx_wipe(&ec1)!=0||alien_aes256_ecb_ctx_wipe(&ec2)!=0||alien_aes128_gcm_ctx_wipe(&gc1)!=0||alien_aes256_gcm_ctx_wipe(&gc2)!=0)return 38;\n"
+    "  if(alien_aes128_gcm_ctx_seal(&gc1,iv,12,aad,16,gdec,16,gct,16,gtag,16)!=-1)return 39;\n"
     "  if(alien_lib_shutdown()!=0)return 19;\n"
-    "  /* Verify REAL post-shutdown -3 (ALIEN_CRYPTO_ERR_RUNTIME) return on all 11 exports */\n"
+    "  /* Verify REAL post-shutdown -3 (ALIEN_CRYPTO_ERR_RUNTIME) return on exports */\n"
     "  if(alien_aes128_gcm_seal(pk,16,piv,12,0,0,ppt,17,pct,17,ptag,16)!=ALIEN_CRYPTO_ERR_RUNTIME)return 20;\n"
     "  if(alien_aes128_gcm_open(pk,16,piv,12,0,0,pct,17,ptag,16,pdec,17)!=ALIEN_CRYPTO_ERR_RUNTIME)return 20;\n"
     "  if(alien_aes256_gcm_seal(pk,32,piv,12,0,0,ppt,17,pct,17,ptag,16)!=ALIEN_CRYPTO_ERR_RUNTIME)return 20;\n"
@@ -823,6 +887,17 @@
     "  if(alien_chacha20_block(pk,32,0,piv,12,out,64)!=ALIEN_CRYPTO_ERR_RUNTIME)return 20;\n"
     "  if(alien_chacha20_hp_mask(pk,32,ppt,16,out,5)!=ALIEN_CRYPTO_ERR_RUNTIME)return 20;\n"
     "  if(alien_chacha20_xor(pk,32,0,piv,12,ppt,17,pct,17)!=ALIEN_CRYPTO_ERR_RUNTIME)return 20;\n"
+    "  if(alien_aes128_ecb_ctx_init(&ec1,key,16)!=ALIEN_CRYPTO_ERR_RUNTIME)return 20;\n"
+    "  if(alien_aes128_gcm_ctx_init(&gc1,key,16)!=ALIEN_CRYPTO_ERR_RUNTIME)return 20;\n"
+    "  if(alien_hmac_sha256_trunc(key,32,msg,16,okm,16)!=ALIEN_CRYPTO_ERR_RUNTIME)return 20;\n"
+    "  if(alien_aes128_ecb_block(key,16,blk,16,okm,16)!=ALIEN_CRYPTO_ERR_RUNTIME)return 20;\n"
+    "  if(alien_aes256_ecb_block(key,32,blk,16,okm,16)!=ALIEN_CRYPTO_ERR_RUNTIME)return 20;\n"
+    "  if(alien_aes128_gcm_open_noclobb(pk,16,piv,12,0,0,pct,17,ptag,16,pdec,17)!=ALIEN_CRYPTO_ERR_RUNTIME)return 20;\n"
+    "  if(alien_aes256_gcm_ctx_open_noclobb(&gc2,piv,12,0,0,pct,17,ptag,16,pdec,17)!=ALIEN_CRYPTO_ERR_RUNTIME)return 20;\n"
+    "  if(alien_chacha20_poly1305_open_noclobb(pk,32,piv,12,0,0,pct,17,ptag,16,pdec,17)!=ALIEN_CRYPTO_ERR_RUNTIME)return 20;\n"
+    "  if(alien_hkdf_sha256_extract(0,0,key,32,okm,32)!=ALIEN_CRYPTO_ERR_RUNTIME)return 20;\n"
+    "  if(alien_hkdf_sha256_expand(okm,32,aad,16,gct,48)!=ALIEN_CRYPTO_ERR_RUNTIME)return 20;\n"
+    "  if(alien_hkdf_sha256_expand_label(okm,32,(const u8*)\"key\",3,aad,16,gdec,48)!=ALIEN_CRYPTO_ERR_RUNTIME)return 20;\n"
     "  wr(\"A64_CABI_OK FP=\"); wr_hex(g_fp); wr(\"\\n\"); return 0;\n}\n"))
 
 ;; Build and execute the live AArch64 C-ABI harness under qemu-aarch64 (HW + portable + in_asm fast-path check).
@@ -861,14 +936,300 @@
                      (has-sub td "IN: xa_lf_fast_alien_chacha20_block\n")
                      (has-sub td "IN: xa_lf_fast_alien_chacha20_hp_mask\n")
                      (has-sub td "IN: xa_lf_fast_alien_chacha20_xor\n")
+                     (has-sub td "IN: xa_lf_fast_alien_aes128_ecb_ctx_encrypt_block\n")
+                     (has-sub td "IN: xa_lf_fast_alien_aes256_gcm_ctx_seal\n")
+                     (has-sub td "IN: xa_lf_fast_alien_hkdf_sha256_expand_label\n")
                      (has-sub td "IN: rt_zc_aes128_gcm_seal_ctx\n")
                      (has-sub td "IN: rt_zc_chacha20_block_raw\n")
                      (has-sub td "IN: rt_zc_chacha20_hp_mask_raw\n")
                      (has-sub td "IN: rt_zc_chacha20_xor_raw\n")
+                     (has-sub td "IN: rt_zc_aes256_gcm_ctx_seal_ctx\n")
+                     (has-sub td "IN: rt_zc_hkdf_sha256_expand_label_raw\n")
                      (has-sub td "IN: rt_zc_sha256_raw\n"))
           "qemu-aarch64 -d in_asm proves live execution of xa_lf_fast_alien_* -> rt_zc_*" "")))))
 
-;; Verify Wasm32 general-path execution under Node (all 11 entry points + FP parity + OOB rejection + wipe),
+;; C harness testing pre-expanded AES-128/256 ECB & GCM contexts + RFC 5869/8448 HKDF-SHA256 vs reusable OpenSSL 3.5.9
+;; + fail-closed uninit/wrong-alg/wiped/stale-flags/overlap/tamper+wipe + 8-thread concurrent read-only ctx reuse.
+(def- x64-ctx-hkdf-c () -> str
+  (cat
+    "#define _POSIX_C_SOURCE 200809L\n"
+    "#include <pthread.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+    "#include <openssl/core_names.h>\n#include <openssl/evp.h>\n#include <openssl/kdf.h>\n#include <openssl/params.h>\n"
+    "#include \"crypto_cabi.h\"\n"
+    "#define CHK(c, m) do { if (!(c)) { fprintf(stderr, \"FAIL %s:%d: %s\\n\", __FILE__, __LINE__, m); return 1; } } while (0)\n"
+    "static void pat(uint8_t *p, size_t n, uint8_t s) { for (size_t i = 0; i < n; i++) p[i] = (uint8_t)((i * 37U + s * 13U + 7U) & 0xffU); }\n"
+    "static int allz(const uint8_t *p, size_t n) { for (size_t i = 0; i < n; i++) if (p[i] != 0) return 0; return 1; }\n"
+    "static int from_hex(const char *h, uint8_t *out, size_t maxn) {\n"
+    "  size_t n = strlen(h) / 2; if (n > maxn) return -1;\n"
+    "  for (size_t i = 0; i < n; i++) { unsigned v = 0; sscanf(h + 2*i, \"%2x\", &v); out[i] = (uint8_t)v; }\n"
+    "  return (int)n;\n}\n"
+    "static int ossl_gcm(EVP_CIPHER_CTX *c, const uint8_t *iv, const uint8_t *aad, int al, const uint8_t *pt, int pl, uint8_t *ct, uint8_t *tag) {\n"
+    "  int o = 0, f = 0;\n"
+    "  return EVP_EncryptInit_ex2(c, NULL, NULL, iv, NULL) && (!al || EVP_EncryptUpdate(c, NULL, &o, aad, al))\n"
+    "      && (!pl || EVP_EncryptUpdate(c, ct, &o, pt, pl)) && EVP_EncryptFinal_ex(c, ct + o, &f)\n"
+    "      && EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_AEAD_GET_TAG, 16, tag);\n}\n"
+    "typedef struct { const alien_aes128_ecb_ctx_t *e1; const alien_aes256_ecb_ctx_t *e2; const alien_aes128_gcm_ctx_t *g1; const alien_aes256_gcm_ctx_t *g2; int tid; int fail; } MtCtx;\n"
+    "static void *mt_reuse(void *arg) {\n"
+    "  MtCtx *a = (MtCtx *)arg; uint8_t blk[16], o1[16], o2[16], m5[5], iv[12], aad[16], pt[300], ct[300], dec[300], tag[16];\n"
+    "  for (int i = 0; i < 600; i++) {\n"
+    "    pat(blk, 16, (uint8_t)(a->tid + i)); pat(iv, 12, (uint8_t)(a->tid * 7 + i)); pat(aad, 16, (uint8_t)i);\n"
+    "    size_t sz = (i & 1) ? 257 : 63; pat(pt, sz, (uint8_t)(a->tid + i * 3));\n"
+    "    if (alien_aes128_ecb_ctx_encrypt_block(a->e1, blk, 16, o1, 16) != 16 || alien_aes128_ecb_ctx_hp_mask(a->e1, blk, 16, m5, 5) != 5 || memcmp(o1, m5, 5) != 0) { a->fail = 1; return NULL; }\n"
+    "    if (alien_aes256_ecb_ctx_encrypt_block(a->e2, blk, 16, o2, 16) != 16 || alien_aes256_ecb_ctx_hp_mask(a->e2, blk, 16, m5, 5) != 5 || memcmp(o2, m5, 5) != 0) { a->fail = 2; return NULL; }\n"
+    "    if (alien_aes128_gcm_ctx_seal(a->g1, iv, 12, aad, 16, pt, (int64_t)sz, ct, (int64_t)sz, tag, 16) != (int64_t)sz || alien_aes128_gcm_ctx_open(a->g1, iv, 12, aad, 16, ct, (int64_t)sz, tag, 16, dec, (int64_t)sz) != (int64_t)sz || memcmp(dec, pt, sz) != 0) { a->fail = 3; return NULL; }\n"
+    "    if (alien_aes256_gcm_ctx_seal(a->g2, iv, 12, aad, 16, pt, (int64_t)sz, ct, (int64_t)sz, tag, 16) != (int64_t)sz || alien_aes256_gcm_ctx_open(a->g2, iv, 12, aad, 16, ct, (int64_t)sz, tag, 16, dec, (int64_t)sz) != (int64_t)sz || memcmp(dec, pt, sz) != 0) { a->fail = 4; return NULL; }\n"
+    "  }\n  return NULL;\n}\n"
+    "int main(void) {\n"
+    "  CHK(alien_lib_init() == 0, \"init\");\n"
+    "  uint8_t k[32], iv[12], aad[64], blk[16], o1[16], o2[16], m5[5], tag[16], rtag[16];\n"
+    "  static uint8_t pt[16384], ct[16400], rct[16400], dec[16400];\n"
+    "  pat(k, 32, 1); pat(iv, 12, 2); pat(aad, 64, 3); pat(blk, 16, 4); pat(pt, 16384, 5);\n"
+    "  alien_aes128_ecb_ctx_t e1; alien_aes256_ecb_ctx_t e2; alien_aes128_gcm_ctx_t g1; alien_aes256_gcm_ctx_t g2;\n"
+    "  memset(&e1, 0, sizeof(e1)); memset(&e2, 0xaa, sizeof(e2)); memset(&g1, 0, sizeof(g1)); memset(&g2, 0xaa, sizeof(g2));\n"
+    "  CHK(alien_aes128_ecb_ctx_encrypt_block(&e1, blk, 16, o1, 16) == -1, \"uninit e1\");\n"
+    "  CHK(alien_aes256_ecb_ctx_hp_mask(&e2, blk, 16, m5, 5) == -1, \"uninit e2\");\n"
+    "  CHK(alien_aes128_gcm_ctx_seal(&g1, iv, 12, aad, 16, pt, 16, ct, 16, tag, 16) == -1, \"uninit g1\");\n"
+    "  CHK(alien_aes256_gcm_ctx_open(&g2, iv, 12, aad, 16, pt, 16, tag, 16, dec, 16) == -1, \"uninit g2\");\n"
+    "  CHK(alien_aes128_ecb_ctx_init((alien_aes128_ecb_ctx_t *)(e1.opaque + 1), k, 16) == -1, \"unaligned e1\");\n"
+    "  CHK(alien_aes128_gcm_ctx_init((alien_aes128_gcm_ctx_t *)(g1.opaque + 1), k, 16) == -1, \"unaligned g1\");\n"
+    "  CHK(alien_aes128_ecb_ctx_init(&e1, k, 32) == -1 && alien_aes256_ecb_ctx_init(&e2, k, 16) == -1, \"bad ecb klen\");\n"
+    "  CHK(alien_aes128_gcm_ctx_init(&g1, k, 32) == -1 && alien_aes256_gcm_ctx_init(&g2, k, 16) == -1, \"bad gcm klen\");\n"
+    "  CHK(alien_aes128_ecb_ctx_init(&e1, e1.opaque + 8, 16) == -1 && alien_aes128_gcm_ctx_init(&g1, g1.opaque + 8, 16) == -1, \"init ovl\");\n"
+    "  CHK(alien_aes128_ecb_ctx_init(&e1, k, 16) == 0 && alien_aes256_ecb_ctx_init(&e2, k, 32) == 0, \"ecb init\");\n"
+    "  CHK(alien_aes128_gcm_ctx_init(&g1, k, 16) == 0 && alien_aes256_gcm_ctx_init(&g2, k, 32) == 0, \"gcm init\");\n"
+    "  CHK(alien_aes256_ecb_ctx_encrypt_block((const alien_aes256_ecb_ctx_t *)&e1, blk, 16, o1, 16) == -1, \"wrong alg e1->e2\");\n"
+    "  CHK(alien_aes128_ecb_ctx_encrypt_block((const alien_aes128_ecb_ctx_t *)&g1, blk, 16, o1, 16) == -1, \"wrong alg g1->e1\");\n"
+    "  CHK(alien_aes256_gcm_ctx_seal((const alien_aes256_gcm_ctx_t *)&g1, iv, 12, aad, 16, pt, 16, ct, 16, tag, 16) == -1, \"wrong alg g1->g2\");\n"
+    "  alien_aes128_ecb_ctx_t e1bad = e1; e1bad.opaque[16] ^= 1;\n"
+    "  CHK(alien_aes128_ecb_ctx_encrypt_block(&e1bad, blk, 16, o1, 16) == -1, \"stale flags e1\");\n"
+    "  alien_aes128_gcm_ctx_t g1bad = g1; g1bad.opaque[16] ^= 1;\n"
+    "  CHK(alien_aes128_gcm_ctx_seal(&g1bad, iv, 12, aad, 16, pt, 16, ct, 16, tag, 16) == -1, \"stale flags g1\");\n"
+    "  EVP_CIPHER *ce1 = EVP_CIPHER_fetch(NULL, \"AES-128-ECB\", NULL), *ce2 = EVP_CIPHER_fetch(NULL, \"AES-256-ECB\", NULL);\n"
+    "  EVP_CIPHER *cg1 = EVP_CIPHER_fetch(NULL, \"AES-128-GCM\", NULL), *cg2 = EVP_CIPHER_fetch(NULL, \"AES-256-GCM\", NULL);\n"
+    "  EVP_CIPHER_CTX *xe1 = EVP_CIPHER_CTX_new(), *xe2 = EVP_CIPHER_CTX_new(), *xg1 = EVP_CIPHER_CTX_new(), *xg2 = EVP_CIPHER_CTX_new();\n"
+    "  EVP_EncryptInit_ex2(xe1, ce1, k, NULL, NULL); EVP_CIPHER_CTX_set_padding(xe1, 0);\n"
+    "  EVP_EncryptInit_ex2(xe2, ce2, k, NULL, NULL); EVP_CIPHER_CTX_set_padding(xe2, 0);\n"
+    "  EVP_EncryptInit_ex2(xg1, cg1, k, NULL, NULL); EVP_EncryptInit_ex2(xg2, cg2, k, NULL, NULL);\n"
+    "  int ol = 0;\n"
+    "  CHK(EVP_EncryptUpdate(xe1, o2, &ol, blk, 16) && ol == 16, \"ossl e1\");\n"
+    "  CHK(alien_aes128_ecb_ctx_encrypt_block(&e1, blk, 16, o1, 16) == 16 && memcmp(o1, o2, 16) == 0, \"e1 parity\");\n"
+    "  memcpy(o1, blk, 16); CHK(alien_aes128_ecb_ctx_encrypt_block(&e1, o1, 16, o1, 16) == 16 && memcmp(o1, o2, 16) == 0, \"e1 in-place\");\n"
+    "  CHK(alien_aes128_ecb_ctx_hp_mask(&e1, blk, 16, m5, 5) == 5 && memcmp(m5, o2, 5) == 0, \"e1 hp parity\");\n"
+    "  CHK(alien_aes128_ecb_ctx_encrypt_block(&e1, ct, 16, ct + 1, 16) == -1 && alien_aes128_ecb_ctx_encrypt_block(&e1, blk, 16, e1.opaque, 16) == -1, \"e1 ovl\");\n"
+    "  CHK(alien_aes128_ecb_block(k, 16, blk, 16, o1, 16) == 16 && memcmp(o1, o2, 16) == 0, \"ecb128 oneshot\");\n"
+    "  memcpy(o1, blk, 16); CHK(alien_aes128_ecb_block(k, 16, o1, 16, o1, 16) == 16 && memcmp(o1, o2, 16) == 0, \"ecb128 ip\");\n"
+    "  CHK(alien_aes128_ecb_block(k, 32, blk, 16, o1, 16) == -1 && alien_aes128_ecb_block(k, 16, ct, 16, ct + 1, 16) == -1 && alien_aes128_ecb_block(k, 16, blk, 16, k + 4, 16) == -1, \"ecb128 neg\");\n"
+    "  CHK(EVP_EncryptUpdate(xe2, o2, &ol, blk, 16) && ol == 16, \"ossl e2\");\n"
+    "  CHK(alien_aes256_ecb_ctx_encrypt_block(&e2, blk, 16, o1, 16) == 16 && memcmp(o1, o2, 16) == 0, \"e2 parity\");\n"
+    "  CHK(alien_aes256_ecb_ctx_hp_mask(&e2, blk, 16, m5, 5) == 5 && memcmp(m5, o2, 5) == 0, \"e2 hp parity\");\n"
+    "  CHK(alien_aes256_ecb_block(k, 32, blk, 16, o1, 16) == 16 && memcmp(o1, o2, 16) == 0, \"ecb256 oneshot\");\n"
+    "  memcpy(o1, blk, 16); CHK(alien_aes256_ecb_block(k, 32, o1, 16, o1, 16) == 16 && memcmp(o1, o2, 16) == 0, \"ecb256 ip\");\n"
+    "  CHK(alien_aes256_ecb_block(k, 16, blk, 16, o1, 16) == -1 && alien_aes256_ecb_block(k, 32, blk, 15, o1, 16) == -1, \"ecb256 neg\");\n"
+    "  /* Truncated HMAC-SHA256 1..32 B + invalid bounds */\n"
+    "  { uint8_t hf[32], ht[32]; static const int64_t TSL[6] = {1, 8, 16, 20, 31, 32};\n"
+    "    CHK(alien_hmac_sha256(k, 32, pt, 137, hf, 32) == 32, \"hmac full\");\n"
+    "    for (int ti = 0; ti < 6; ti++) { memset(ht, 0xee, 32);\n"
+    "      CHK(alien_hmac_sha256_trunc(k, 32, pt, 137, ht, TSL[ti]) == TSL[ti] && memcmp(ht, hf, (size_t)TSL[ti]) == 0, \"hmac trunc\");\n"
+    "      for (int j = (int)TSL[ti]; j < 32; j++) CHK(ht[j] == 0xee, \"hmac trunc overrun\"); }\n"
+    "    CHK(alien_hmac_sha256_trunc(k, 32, pt, 16, ht, 0) == -1 && alien_hmac_sha256_trunc(k, 32, pt, 16, ht, 33) == -1, \"hmac trunc bad\");\n"
+    "    CHK(alien_hmac_sha256_trunc(k, 32, pt, 16, k, 16) == -1 && alien_hmac_sha256_trunc(NULL, 0, NULL, 0, ht, 16) == 16, \"hmac trunc ovl/empty\"); }\n"
+    "  /* All 5 verify-first noclobb open variants: disjoint + in-place across fast_hw (<256B) and bulk (>=256B) */\n"
+    "  { static const size_t NL[6] = {0, 15, 65, 128, 1024, 2048};\n"
+    "    for (int ni = 0; ni < 6; ni++) { size_t n = NL[ni];\n"
+    "      CHK(alien_aes128_gcm_ctx_seal(&g1, iv, 12, aad, 16, n?pt:NULL, (int64_t)n, n?ct:NULL, (int64_t)n, tag, 16) == (int64_t)n, \"nc g1s\");\n"
+    "      CHK(alien_aes128_gcm_ctx_open_noclobb(&g1, iv, 12, aad, 16, n?ct:NULL, (int64_t)n, tag, 16, n?dec:NULL, (int64_t)n) == (int64_t)n && (!n || memcmp(dec, pt, n) == 0), \"nc g1co ok\");\n"
+    "      CHK(alien_aes128_gcm_open_noclobb(k, 16, iv, 12, aad, 16, n?ct:NULL, (int64_t)n, tag, 16, n?dec:NULL, (int64_t)n) == (int64_t)n && (!n || memcmp(dec, pt, n) == 0), \"nc g1o ok\");\n"
+    "      tag[0] ^= 1; memset(dec, 0x5a, n + 16);\n"
+    "      CHK(alien_aes128_gcm_ctx_open_noclobb(&g1, iv, 12, aad, 16, n?ct:NULL, (int64_t)n, tag, 16, n?dec:NULL, (int64_t)n) == -2, \"nc g1co fail\");\n"
+    "      for (size_t j = 0; j < n; j++) CHK(dec[j] == 0x5a, \"nc g1co keep\");\n"
+    "      CHK(alien_aes128_gcm_open_noclobb(k, 16, iv, 12, aad, 16, n?ct:NULL, (int64_t)n, tag, 16, n?dec:NULL, (int64_t)n) == -2, \"nc g1o fail\");\n"
+    "      for (size_t j = 0; j < n; j++) CHK(dec[j] == 0x5a, \"nc g1o keep\");\n"
+    "      if (n) { memcpy(dec, ct, n); CHK(alien_aes128_gcm_ctx_open_noclobb(&g1, iv, 12, aad, 16, dec, (int64_t)n, tag, 16, dec, (int64_t)n) == -2 && memcmp(dec, ct, n) == 0, \"nc g1co ip\"); }\n"
+    "      CHK(alien_aes256_gcm_ctx_seal(&g2, iv, 12, aad, 16, n?pt:NULL, (int64_t)n, n?ct:NULL, (int64_t)n, tag, 16) == (int64_t)n, \"nc g2s\");\n"
+    "      CHK(alien_aes256_gcm_ctx_open_noclobb(&g2, iv, 12, aad, 16, n?ct:NULL, (int64_t)n, tag, 16, n?dec:NULL, (int64_t)n) == (int64_t)n && (!n || memcmp(dec, pt, n) == 0), \"nc g2co ok\");\n"
+    "      CHK(alien_aes256_gcm_open_noclobb(k, 32, iv, 12, aad, 16, n?ct:NULL, (int64_t)n, tag, 16, n?dec:NULL, (int64_t)n) == (int64_t)n && (!n || memcmp(dec, pt, n) == 0), \"nc g2o ok\");\n"
+    "      tag[15] ^= 1; memset(dec, 0x6b, n + 16);\n"
+    "      CHK(alien_aes256_gcm_ctx_open_noclobb(&g2, iv, 12, aad, 16, n?ct:NULL, (int64_t)n, tag, 16, n?dec:NULL, (int64_t)n) == -2, \"nc g2co fail\");\n"
+    "      for (size_t j = 0; j < n; j++) CHK(dec[j] == 0x6b, \"nc g2co keep\");\n"
+    "      CHK(alien_aes256_gcm_open_noclobb(k, 32, iv, 12, aad, 16, n?ct:NULL, (int64_t)n, tag, 16, n?dec:NULL, (int64_t)n) == -2, \"nc g2o fail\");\n"
+    "      for (size_t j = 0; j < n; j++) CHK(dec[j] == 0x6b, \"nc g2o keep\");\n"
+    "      if (n) { memcpy(dec, ct, n); CHK(alien_aes256_gcm_open_noclobb(k, 32, iv, 12, aad, 16, dec, (int64_t)n, tag, 16, dec, (int64_t)n) == -2 && memcmp(dec, ct, n) == 0, \"nc g2o ip\"); }\n"
+    "      CHK(alien_chacha20_poly1305_seal(k, 32, iv, 12, aad, 16, n?pt:NULL, (int64_t)n, n?ct:NULL, (int64_t)n, tag, 16) == (int64_t)n, \"nc ccs\");\n"
+    "      CHK(alien_chacha20_poly1305_open_noclobb(k, 32, iv, 12, aad, 16, n?ct:NULL, (int64_t)n, tag, 16, n?dec:NULL, (int64_t)n) == (int64_t)n && (!n || memcmp(dec, pt, n) == 0), \"nc cco ok\");\n"
+    "      tag[7] ^= 1; memset(dec, 0x7c, n + 16);\n"
+    "      CHK(alien_chacha20_poly1305_open_noclobb(k, 32, iv, 12, aad, 16, n?ct:NULL, (int64_t)n, tag, 16, n?dec:NULL, (int64_t)n) == -2, \"nc cco fail\");\n"
+    "      for (size_t j = 0; j < n; j++) CHK(dec[j] == 0x7c, \"nc cco keep\");\n"
+    "      if (n) { memcpy(dec, ct, n); CHK(alien_chacha20_poly1305_open_noclobb(k, 32, iv, 12, aad, 16, dec, (int64_t)n, tag, 16, dec, (int64_t)n) == -2 && memcmp(dec, ct, n) == 0, \"nc cco ip\"); }\n"
+    "    } }\n"
+    "  static const size_t GL[] = {0,1,7,15,16,17,31,32,63,64,65,127,128,255,256,257,512,1024,4096,8192,16384};\n"
+    "  static const size_t AL[] = {0, 13, 16, 37};\n"
+    "  for (size_t i = 0; i < sizeof(GL)/sizeof(GL[0]); i++) {\n"
+    "    size_t n = GL[i]; size_t al = AL[i % 4];\n"
+    "    CHK(ossl_gcm(xg1, iv, aad, (int)al, pt, (int)n, rct, rtag), \"ossl g1\");\n"
+    "    CHK(alien_aes128_gcm_ctx_seal(&g1, iv, 12, al?aad:NULL, (int64_t)al, n?pt:NULL, (int64_t)n, n?ct:NULL, (int64_t)n, tag, 16) == (int64_t)n, \"g1 seal\");\n"
+    "    CHK((!n || memcmp(ct, rct, n) == 0) && memcmp(tag, rtag, 16) == 0, \"g1 seal eq\");\n"
+    "    CHK(alien_aes128_gcm_ctx_open(&g1, iv, 12, al?aad:NULL, (int64_t)al, n?ct:NULL, (int64_t)n, tag, 16, n?dec:NULL, (int64_t)n) == (int64_t)n && (!n || memcmp(dec, pt, n) == 0), \"g1 open\");\n"
+    "    if (n) memcpy(dec, pt, n);\n"
+    "    CHK(alien_aes128_gcm_ctx_seal(&g1, iv, 12, aad, (int64_t)al, dec, (int64_t)n, dec, (int64_t)(n+16), dec + n, 16) == (int64_t)n && memcmp(dec + n, rtag, 16) == 0, \"g1 ip\");\n"
+    "    CHK(ossl_gcm(xg2, iv, aad, (int)al, pt, (int)n, rct, rtag), \"ossl g2\");\n"
+    "    CHK(alien_aes256_gcm_ctx_seal(&g2, iv, 12, al?aad:NULL, (int64_t)al, n?pt:NULL, (int64_t)n, n?ct:NULL, (int64_t)n, tag, 16) == (int64_t)n, \"g2 seal\");\n"
+    "    CHK((!n || memcmp(ct, rct, n) == 0) && memcmp(tag, rtag, 16) == 0, \"g2 seal eq\");\n"
+    "    CHK(alien_aes256_gcm_ctx_open(&g2, iv, 12, al?aad:NULL, (int64_t)al, n?ct:NULL, (int64_t)n, tag, 16, n?dec:NULL, (int64_t)n) == (int64_t)n && (!n || memcmp(dec, pt, n) == 0), \"g2 open\");\n"
+    "  }\n"
+    "  CHK(alien_aes128_gcm_ctx_seal(&g1, iv, 12, aad, 16, pt, 65, ct, 65, tag, 16) == 65, \"g1 tseal\");\n"
+    "  tag[0] ^= 1; memset(dec, 0xcc, 65);\n"
+    "  CHK(alien_aes128_gcm_ctx_open(&g1, iv, 12, aad, 16, ct, 65, tag, 16, dec, 65) == -2 && allz(dec, 65), \"g1 tamper wipe\");\n"
+    "  { static const size_t TL[3] = {0, 32, 512}; uint8_t zt[16] = {0}; uint64_t rdxv = 0, exp_hi = 0;\n"
+    "    for (int ti = 0; ti < 3; ti++) { size_t n = TL[ti];\n"
+    "      CHK(alien_aes128_gcm_ctx_seal(&g1, iv, 12, aad, 13, n?pt:NULL, (int64_t)n, n?ct:NULL, (int64_t)n, rtag, 16) == (int64_t)n, \"rdx seal\");\n"
+    "      memcpy(&exp_hi, rtag + 8, 8);\n"
+    "      int64_t rc = alien_aes128_gcm_ctx_open(&g1, iv, 12, aad, 13, n?ct:NULL, (int64_t)n, zt, 16, n?dec:NULL, (int64_t)n);\n"
+    "      __asm__ volatile(\"mov %%rdx, %0\" : \"=r\"(rdxv));\n"
+    "      CHK(rc == -2 && rdxv != exp_hi, \"no rdx tag leak\"); } }\n"
+    "  CHK(alien_aes128_gcm_ctx_seal(&g1, iv, 12, aad, 16, pt, 16, g1.opaque, 16, tag, 16) == -1, \"g1 dst vs ctx\");\n"
+    "  uint8_t ikm1[22], salt1[13], info1[10], prk1[32], okm1[82], exp_prk[32], exp_okm[82], big_o[8160], big_a[8160];\n"
+    "  memset(ikm1, 0x0b, 22); from_hex(\"000102030405060708090a0b0c\", salt1, 13); from_hex(\"f0f1f2f3f4f5f6f7f8f9\", info1, 10);\n"
+    "  from_hex(\"077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5\", exp_prk, 32);\n"
+    "  from_hex(\"3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865\", exp_okm, 42);\n"
+    "  CHK(alien_hkdf_sha256_extract(salt1, 13, ikm1, 22, prk1, 32) == 32 && memcmp(prk1, exp_prk, 32) == 0, \"rfc5869 tc1 ext\");\n"
+    "  CHK(alien_hkdf_sha256_expand(prk1, 32, info1, 10, okm1, 42) == 42 && memcmp(okm1, exp_okm, 42) == 0, \"rfc5869 tc1 exp\");\n"
+    "  from_hex(\"19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04\", exp_prk, 32);\n"
+    "  from_hex(\"8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8\", exp_okm, 42);\n"
+    "  CHK(alien_hkdf_sha256_extract(NULL, 0, ikm1, 22, prk1, 32) == 32 && memcmp(prk1, exp_prk, 32) == 0, \"rfc5869 tc3 null salt\");\n"
+    "  CHK(alien_hkdf_sha256_expand(prk1, 32, NULL, 0, okm1, 42) == 42 && memcmp(okm1, exp_okm, 42) == 0, \"rfc5869 tc3 null info\");\n"
+    "  uint8_t z32[32] = {0}, esec[32], esec_exp[32], der[32], der_exp[32], ehash[32];\n"
+    "  from_hex(\"33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a\", esec_exp, 32);\n"
+    "  from_hex(\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\", ehash, 32);\n"
+    "  from_hex(\"6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba\", der_exp, 32);\n"
+    "  CHK(alien_hkdf_sha256_extract(z32, 32, z32, 32, esec, 32) == 32 && memcmp(esec, esec_exp, 32) == 0, \"rfc8448 early\");\n"
+    "  CHK(alien_hkdf_sha256_expand_label(esec, 32, (const uint8_t *)\"derived\", 7, ehash, 32, der, 32) == 32 && memcmp(der, der_exp, 32) == 0, \"rfc8448 derived\");\n"
+    "  EVP_KDF *tk = EVP_KDF_fetch(NULL, \"TLS13-KDF\", NULL); EVP_KDF_CTX *tc = EVP_KDF_CTX_new(tk);\n"
+    "  uint8_t maxl[249], maxc[255]; pat(maxl, 249, 8); pat(maxc, 255, 9);\n"
+    "  static const size_t LL[4] = {1, 3, 12, 249}, CL[3] = {0, 32, 255}, OL[5] = {0, 12, 32, 48, 8160};\n"
+    "  CHK(alien_hkdf_sha256_expand_label(k, 32, NULL, 0, NULL, 0, big_a, 16) == -1, \"hkl empty label\");\n"
+    "  for (int li = 0; li < 4; li++) for (int ci = 0; ci < 3; ci++) for (int oi = 0; oi < 5; oi++) {\n"
+    "    size_t ll = LL[li], cl = CL[ci], ol2 = OL[oi];\n"
+    "    CHK(alien_hkdf_sha256_expand_label(k, 32, ll?maxl:NULL, (int64_t)ll, cl?maxc:NULL, (int64_t)cl, ol2?big_a:NULL, (int64_t)ol2) == (int64_t)ol2, \"hkl sweep\");\n"
+    "    if (ol2 > 0) {\n"
+    "      int md = EVP_KDF_HKDF_MODE_EXPAND_ONLY; char dn[] = \"SHA256\"; static const char pf[] = \"tls13 \";\n"
+    "      OSSL_PARAM ps[7] = { OSSL_PARAM_construct_int(OSSL_KDF_PARAM_MODE, &md), OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST, dn, 0),\n"
+    "        OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_KEY, k, 32), OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_PREFIX, (void*)pf, 6),\n"
+    "        OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_LABEL, maxl, ll), OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_DATA, maxc, cl), OSSL_PARAM_construct_end() };\n"
+    "      CHK(EVP_KDF_derive(tc, big_o, ol2, ps) == 1 && memcmp(big_a, big_o, ol2) == 0, \"hkl ossl eq\");\n"
+    "    }\n"
+    "  }\n"
+    "  CHK(alien_hkdf_sha256_expand(k, 32, info1, 10, big_a, 8161) == -1 && alien_hkdf_sha256_expand(NULL, 32, info1, 10, big_a, 32) == -1, \"hkdf bad\");\n"
+    "  CHK(alien_hkdf_sha256_expand(k, 16, info1, 10, big_a, 32) == -1 && alien_hkdf_sha256_expand(k, 31, info1, 10, big_a, 32) == -1, \"hkdf short prk\");\n"
+    "  CHK(alien_hkdf_sha256_expand_label(k, 31, maxl, 3, maxc, 0, big_a, 32) == -1 && alien_hkdf_sha256_expand_label(k, 32, maxl, 250, maxc, 32, big_a, 32) == -1 && alien_hkdf_sha256_expand_label(k, 32, maxl, 12, maxc, 256, big_a, 32) == -1, \"hkl bad len\");\n"
+    "  CHK(alien_hkdf_sha256_extract(k, 32, pt, 32, k, 32) == -1 && alien_hkdf_sha256_expand(k, 32, info1, 10, k, 32) == -1, \"hkdf ovl\");\n"
+    "  pthread_t th[8]; MtCtx ta[8];\n"
+    "  for (int i = 0; i < 8; i++) { ta[i] = (MtCtx){&e1, &e2, &g1, &g2, i, 0}; CHK(pthread_create(&th[i], NULL, mt_reuse, &ta[i]) == 0, \"pth\"); }\n"
+    "  for (int i = 0; i < 8; i++) { pthread_join(th[i], NULL); CHK(ta[i].fail == 0, \"mt reuse\"); }\n"
+    "  { uint8_t mis[2100]; memset(mis, 0x33, sizeof(mis));\n"
+    "    CHK(alien_aes128_ecb_ctx_wipe((alien_aes128_ecb_ctx_t *)(mis + 1)) == -1 && mis[1] == 0x33, \"misalign wipe e1\");\n"
+    "    CHK(alien_aes256_ecb_ctx_wipe((alien_aes256_ecb_ctx_t *)(mis + 4)) == -1 && mis[4] == 0x33, \"misalign wipe e2\");\n"
+    "    CHK(alien_aes128_gcm_ctx_wipe((alien_aes128_gcm_ctx_t *)(mis + 1)) == -1 && mis[1] == 0x33, \"misalign wipe g1\");\n"
+    "    CHK(alien_aes256_gcm_ctx_wipe((alien_aes256_gcm_ctx_t *)(mis + 4)) == -1 && mis[4] == 0x33, \"misalign wipe g2\"); }\n"
+    "  CHK(alien_aes128_ecb_ctx_wipe(&e1) == 0 && allz(e1.opaque, sizeof(e1)), \"wipe e1\");\n"
+    "  CHK(alien_aes256_ecb_ctx_wipe(&e2) == 0 && allz(e2.opaque, sizeof(e2)), \"wipe e2\");\n"
+    "  CHK(alien_aes128_gcm_ctx_wipe(&g1) == 0 && allz(g1.opaque, sizeof(g1)), \"wipe g1\");\n"
+    "  CHK(alien_aes256_gcm_ctx_wipe(&g2) == 0 && allz(g2.opaque, sizeof(g2)), \"wipe g2\");\n"
+    "  CHK(alien_aes128_ecb_ctx_encrypt_block(&e1, blk, 16, o1, 16) == -1 && alien_aes256_gcm_ctx_seal(&g2, iv, 12, aad, 16, pt, 16, ct, 16, tag, 16) == -1, \"post-wipe\");\n"
+    "  EVP_KDF_CTX_free(tc); EVP_KDF_free(tk); EVP_CIPHER_CTX_free(xe1); EVP_CIPHER_CTX_free(xe2); EVP_CIPHER_CTX_free(xg1); EVP_CIPHER_CTX_free(xg2);\n"
+    "  EVP_CIPHER_free(ce1); EVP_CIPHER_free(ce2); EVP_CIPHER_free(cg1); EVP_CIPHER_free(cg2);\n"
+    "  CHK(alien_lib_shutdown() == 0, \"shutdown\");\n"
+    "  puts(\"CTX_HKDF_OK\"); return 0;\n}\n"))
+
+;; Run the pre-expanded AES ECB/GCM ctx + HKDF OpenSSL 3.5.9 differential + MT + SW + Native handle suite.
+(def- check-ctx-hkdf-and-native ((wd str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let ((gcc (sh/which "gcc")) (ar (sh/which "ar")))
+    (let* ((nat-src (sh/path-join wd "nat_ctx_hkdf.aln"))
+           (nat-bin (sh/path-join wd "nat_ctx_hkdf"))
+           (_wn (write-file nat-src
+                  (cat "(import crypto :as c)\n(import acr_tls :as tls)\n(import acr_quic_crypto :as qc)\n(import result :as res)\n"
+                       "(def loop-hp ((k c/Aes128EcbKey) (src u8-vec) (dst !u8-vec) (n i64)) -> !u8-vec\n"
+                       "  (if (fx<= n 0) dst (loop-hp k src (c/aes128-ecb-key-hp-mask-into k dst src) (fx- n 1))))\n"
+                       "(def main () -> i64\n"
+                       "  (let* ((k16 \"0123456789abcdef\") (k32 \"0123456789abcdef0123456789abcdef\")\n"
+                       "         (iv \"0123456789ab\") (aad \"aad-16-bytes-ok!\") (blk \"sample16-bytes!!\") (pt \"hello-pre-expanded-aes-gcm-256!!\")\n"
+                       "         (e1 (match (c/aes128-ecb-key-new k16) ((res/Ok k) k) ((res/Err e) (error e))))\n"
+                       "         (e2 (match (c/aes256-ecb-key-new k32) ((res/Ok k) k) ((res/Err e) (error e))))\n"
+                       "         (g1 (match (c/aes128-gcm-key-new k16) ((res/Ok k) k) ((res/Err e) (error e))))\n"
+                       "         (g2 (match (c/aes256-gcm-key-new k32) ((res/Ok k) k) ((res/Err e) (error e))))\n"
+                       "         (b1 (match (c/aes128-ecb-key-encrypt e1 blk) ((res/Ok s) s) ((res/Err e) (error e))))\n"
+                       "         (m1 (match (c/aes128-ecb-key-hp-mask e1 blk) ((res/Ok s) s) ((res/Err e) (error e))))\n"
+                       "         (b2 (match (c/aes256-ecb-key-encrypt e2 blk) ((res/Ok s) s) ((res/Err e) (error e))))\n"
+                       "         (m2 (match (c/aes256-ecb-key-hp-mask e2 blk) ((res/Ok s) s) ((res/Err e) (error e))))\n"
+                       "         (blkv (u8-vec-copy-str (u8-vec-make 16 0) 0 blk))\n"
+                       "         ((e1v !u8-vec) (c/aes128-ecb-key-encrypt-into e1 (u8-vec-make 16 0) blkv))\n"
+                       "         ((m1v !u8-vec) (loop-hp e1 blkv (u8-vec-make 5 0) 500))\n"
+                       "         ((m2v !u8-vec) (c/aes256-ecb-key-hp-mask-into e2 (u8-vec-make 5 0) blkv))\n"
+                       "         (c1 (match (c/aes128-gcm-key-seal g1 iv aad pt) ((res/Ok s) s) ((res/Err e) (error e))))\n"
+                       "         (p1 (match (c/aes128-gcm-key-open g1 iv aad c1) ((res/Ok s) s) ((res/Err e) (error e))))\n"
+                       "         (c2 (match (c/aes256-gcm-key-seal g2 iv aad pt) ((res/Ok s) s) ((res/Err e) (error e))))\n"
+                       "         (p2 (match (c/aes256-gcm-key-open g2 iv aad c2) ((res/Ok s) s) ((res/Err e) (error e))))\n"
+                       "         (ptv (u8-vec-copy-str (u8-vec-make (len pt) 0) 0 pt))\n"
+                       "         ((c1v !u8-vec) (c/aes128-gcm-key-seal-into g1 (u8-vec-make (fx+ (len pt) 16) 0) iv aad ptv (len pt)))\n"
+                       "         (p1v (c/aes128-gcm-key-open-into g1 (u8-vec-make (len pt) 0) iv aad c1v (fx+ (len pt) 16)))\n"
+                       "         (sk1 (qc/quic-slot-keys-from-secret (qc/cipher-aes-128-gcm) k32))\n"
+                       "         (sk2 (qc/quic-slot-keys-from-secret (qc/cipher-aes-256-gcm) (cat k32 k16)))\n"
+                       "         (qhp1-m5 (qc/quic-slot-aes128-hp-mask5 sk1 (cat \"zz\" blk \"yy\") 2))\n"
+                       "         (qhp1-b (bytes-aes128-ecb-block (bytes-hkdf-sha256-expand-label k32 \"quic hp\" \"\" 16) blk))\n"
+                       "         (qhp1-exp (fxor (byte qhp1-b 0) (fxor (fxshl (byte qhp1-b 1) 8) (fxor (fxshl (byte qhp1-b 2) 16) (fxor (fxshl (byte qhp1-b 3) 24) (fxshl (byte qhp1-b 4) 32))))))\n"
+                       "         (hs (secret-slot-from-bytes k16))\n"
+                       "         (u64-s (secret-slot-aes128-ecb-u64 hs (cat \"aa\" blk \"bb\") 2))\n"
+                       "         (u64-v (secret-slot-aes128-ecb-u64 hs blkv 0))\n"
+                       "         (m5-v (secret-slot-aes128-hp-mask5 hs blkv 0))\n"
+                       "         (_whs (secret-slot-wipe! hs))\n"
+                       "         (m5-exp (fxor (byte b1 0) (fxor (fxshl (byte b1 1) 8) (fxor (fxshl (byte b1 2) 16) (fxor (fxshl (byte b1 3) 24) (fxshl (byte b1 4) 32))))))\n"
+                       "         (qhp2 (qc/quic-slot-aes256-hp sk2 blk))\n"
+                       "         ((qhp2v !u8-vec) (qc/quic-slot-aes256-hp-into sk2 (u8-vec-make 5 0) blkv))\n"
+                       "         (_qw1 (qc/quic-slot-keys-wipe! sk1)) (_qw (qc/quic-slot-keys-wipe! sk2))\n"
+                       "         (hl1 (match (c/hkdf-expand-label k32 \"derived\" (c/sha256 \"\") 32) ((res/Ok s) s) ((res/Err e) (error e))))\n"
+                       "         (hl2 (tls/hkdf-expand-label k32 \"derived\" (c/sha256 \"\") 32))\n"
+                       "         (_w1 (c/aes128-ecb-key-wipe! e1)) (_w2 (c/aes256-ecb-key-wipe! e2))\n"
+                       "         (_w3 (c/aes128-gcm-key-wipe! g1)) (_w4 (c/aes256-gcm-key-wipe! g2))\n"
+                       "         (wiped-ok (and (match (c/aes128-ecb-key-encrypt e1 blk) ((res/Err _e) t) ((res/Ok _s) nil))\n"
+                       "                        (match (c/aes256-gcm-key-seal g2 iv aad pt) ((res/Err _e) t) ((res/Ok _s) nil)))))\n"
+                       "    (if (and (equal b1 (bytes-aes128-ecb-block k16 blk)) (equal m1 (sub b1 0 5))\n"
+                       "             (equal b2 (bytes-aes256-ecb-block k32 blk)) (equal m2 (sub b2 0 5))\n"
+                       "             (equal (bytes-from-tvec e1v 0 16) b1) (equal (bytes-from-tvec m1v 0 5) m1)\n"
+                       "             (equal (bytes-from-tvec m2v 0 5) m2) (equal p1 pt) (equal p2 pt)\n"
+                       "             (u64= u64-s (u64 (bytes-u64-at b1 0))) (u64= u64-s u64-v)\n"
+                       "             (fx= m5-v m5-exp) (fx= qhp1-m5 qhp1-exp)\n"
+                       "             (equal c1 (bytes-aes128-gcm-seal k16 iv aad pt)) (equal c2 (bytes-aes256-gcm-seal k32 iv aad pt))\n"
+                       "             (u8-vecp p1v) (equal (bytes-from-tvec p1v 0 (len pt)) pt)\n"
+                       "             (equal (bytes-from-tvec qhp2v 0 5) qhp2) (equal hl1 hl2) wiped-ok)\n"
+                       "      99 1)))\n")))
+           (_bn (must-run (list "./build/alien" "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--verify-ir"
+                                "--file" nat-src "--bin" nat-bin) "nat build"))
+           (rn (must-run (list nat-bin "--call" "main") "nat run"))
+           (rnsw (sh/exec-in-dir "." (list (cons "ALIEN_NO_HW_AEAD" "1") (cons "ALIEN_NO_SHA_NI" "1")) (list nat-bin "--call" "main") ""))
+           (s0 (chk st (and (has-sub rn "99") (fx= (at rnsw 0) 0) (has-sub (at rnsw 1) "99"))
+                 "Native --caps none Aes128/256 EcbKey+GcmKey + ecb-u64/hp-mask5 + QUIC AES-128/256 HP + HKDF-Expand-Label (HW + SW)"
+                 (cat rn " " (at rnsw 1) (at rnsw 2)))))
+      (if (or (null gcc) (null ar) (not (has-openssl-dev wd gcc)))
+        (progn (print "[SKIP] C-ABI ctx+hkdf+noclobb OpenSSL differential: gcc, ar, or OpenSSL dev headers not found") s0)
+        (let* ((cf (sh/path-join wd "x64_ctx_hkdf.c"))
+               (_wc (write-file cf (x64-ctx-hkdf-c)))
+               (e-gs (sh/path-join wd "ctx_gs")) (e-r15 (sh/path-join wd "ctx_r15"))
+               (_bg (must-run (list gcc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Ilib" cf
+                                    (sh/path-join wd "libgs2.a") "-lcrypto" "-pthread" "-o" e-gs) "gcc ctx gs"))
+               (_br (must-run (list gcc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Ilib" cf
+                                    (sh/path-join wd "libr2.a") "-lcrypto" "-pthread" "-o" e-r15) "gcc ctx r15"))
+               (og (must-run (list e-gs) "run ctx gs"))
+               (or15 (must-run (list e-r15) "run ctx r15"))
+               (oavx2 (sh/exec-in-dir "." (list (cons "ALIEN_NO_HW_AEAD" "2")) (list e-gs) ""))
+               (onozmm (sh/exec-in-dir "." (list (cons "ALIEN_NO_HW_AEAD" "3")) (list e-gs) ""))
+               (osw (sh/exec-in-dir "." (list (cons "ALIEN_NO_HW_AEAD" "1") (cons "ALIEN_NO_SHA_NI" "1")) (list e-gs) "")))
+          (chk s0 (and (has-sub og "CTX_HKDF_OK") (has-sub or15 "CTX_HKDF_OK")
+                       (fx= (at oavx2 0) 0) (has-sub (at oavx2 1) "CTX_HKDF_OK")
+                       (fx= (at onozmm 0) 0) (has-sub (at onozmm 1) "CTX_HKDF_OK")
+                       (fx= (at osw 0) 0) (has-sub (at osw 1) "CTX_HKDF_OK"))
+            "C-ABI AES-128/256 ECB+GCM ctx + noclobb + trunc-HMAC + ECB-block + RFC 5869/8448 HKDF vs OpenSSL 3.5.9 + 8-thread MT (gs/r15/AVX2/no-ZMM/SW)"
+            (cat og or15 (at oavx2 1) (at onozmm 1) (at osw 1) (at osw 2))))))))
+
+;; Verify Wasm32 general-path execution under Node (all 30 entry points + FP parity + OOB/4KiB rejection + wipe),
 ;; direct Alien `!ffi` caller execution, and `--caps none` rejection.
 (def- check-wasm32-and-caps ((wd str) (ref-fp str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (let* ((cap-src (sh/path-join wd "cap_deny.aln"))
@@ -1022,6 +1383,32 @@
                          "if (ex.alien_chacha20_block(4095, 32n, 0n, rn, 12n, blk, 64n) !== -1n) throw new Error('ccblk res4095');\n"
                          "if (ex.alien_chacha20_hp_mask(qhp, 32n, 4095, 16n, blk, 5n) !== -1n) throw new Error('cchp res4095');\n"
                          "if (ex.alien_chacha20_xor(rk, 32n, 0n, rn, 12n, 4095, 1n, cct, 1n) !== -1n) throw new Error('ccxor res4095');\n"
+                         "if (ex.alien_aes128_ecb_ctx_wipe(8) !== -1n || ex.alien_aes128_gcm_ctx_wipe(8) !== -1n) throw new Error('ctx res8');\n"
+                         "const cbuf = ex.alien_wasm_alloc(4096); if (!cbuf) throw new Error('calloc');\n"
+                         "if (ex.alien_aes128_ecb_ctx_init(cbuf, k, 16n) !== 0n || ex.alien_aes128_ecb_ctx_encrypt_block(cbuf, pt, 16n, ct, 16n) !== 16n || ex.alien_aes128_ecb_ctx_hp_mask(cbuf, pt, 16n, dec, 5n) !== 5n) throw new Error('w32 e1');\n"
+                         "if (ex.alien_aes128_ecb_ctx_wipe(cbuf) !== 0n || ex.alien_aes128_ecb_ctx_encrypt_block(cbuf, pt, 16n, ct, 16n) !== -1n) throw new Error('w32 e1w');\n"
+                         "if (ex.alien_aes256_ecb_ctx_init(cbuf, k, 32n) !== 0n || ex.alien_aes256_ecb_ctx_encrypt_block(cbuf, pt, 16n, ct, 16n) !== 16n || ex.alien_aes256_ecb_ctx_hp_mask(cbuf, pt, 16n, dec, 5n) !== 5n || ex.alien_aes256_ecb_ctx_wipe(cbuf) !== 0n) throw new Error('w32 e2');\n"
+                         "if (ex.alien_aes128_gcm_ctx_init(cbuf, k, 16n) !== 0n || ex.alien_aes128_gcm_ctx_seal(cbuf, iv, 12n, aad, 16n, pt, 33n, ct, 33n, tag, 16n) !== 33n || ex.alien_aes128_gcm_ctx_open(cbuf, iv, 12n, aad, 16n, ct, 33n, tag, 16n, dec, 33n) !== 33n) throw new Error('w32 g1');\n"
+                         "if (ex.alien_aes128_gcm_ctx_open_noclobb(cbuf, iv, 12n, aad, 16n, ct, 33n, tag, 16n, dec, 33n) !== 33n) throw new Error('w32 g1 nc ok');\n"
+                         "{ let m = view(); m[tag] ^= 1; m.fill(0x5a, dec, dec + 33);\n"
+                         "  if (ex.alien_aes128_gcm_ctx_open_noclobb(cbuf, iv, 12n, aad, 16n, ct, 33n, tag, 16n, dec, 33n) !== -2n) throw new Error('w32 g1 nc fail');\n"
+                         "  m = view(); for (let i = 0; i < 33; i++) if (m[dec+i] !== 0x5a) throw new Error('w32 g1 nc keep');\n"
+                         "  if (ex.alien_aes128_gcm_open_noclobb(k, 16n, iv, 12n, aad, 16n, ct, 33n, tag, 16n, dec, 33n) !== -2n) throw new Error('w32 g1o nc fail');\n"
+                         "  m = view(); for (let i = 0; i < 33; i++) if (m[dec+i] !== 0x5a) throw new Error('w32 g1o nc keep'); }\n"
+                         "if (ex.alien_aes128_gcm_ctx_init(view().length - 100, k, 16n) !== -1n || ex.alien_aes128_gcm_ctx_wipe(cbuf) !== 0n) throw new Error('w32 g1 oob');\n"
+                         "if (ex.alien_aes256_gcm_ctx_init(cbuf, k, 32n) !== 0n || ex.alien_aes256_gcm_ctx_seal(cbuf, iv, 12n, aad, 16n, pt, 33n, ct, 33n, tag, 16n) !== 33n || ex.alien_aes256_gcm_ctx_open(cbuf, iv, 12n, aad, 16n, ct, 33n, tag, 16n, dec, 33n) !== 33n) throw new Error('w32 g2');\n"
+                         "{ let m = view(); m[tag] ^= 1; m.fill(0x6b, dec, dec + 33);\n"
+                         "  if (ex.alien_aes256_gcm_ctx_open_noclobb(cbuf, iv, 12n, aad, 16n, ct, 33n, tag, 16n, dec, 33n) !== -2n || ex.alien_aes256_gcm_open_noclobb(k, 32n, iv, 12n, aad, 16n, ct, 33n, tag, 16n, dec, 33n) !== -2n) throw new Error('w32 g2 nc fail');\n"
+                         "  m = view(); for (let i = 0; i < 33; i++) if (m[dec+i] !== 0x6b) throw new Error('w32 g2 nc keep'); }\n"
+                         "if (ex.alien_aes256_gcm_ctx_wipe(cbuf) !== 0n) throw new Error('w32 g2 wipe');\n"
+                         "if (ex.alien_chacha20_poly1305_seal(k, 32n, iv, 12n, aad, 16n, pt, 33n, ct, 33n, tag, 16n) !== 33n) throw new Error('w32 cc s');\n"
+                         "{ let m = view(); m[tag] ^= 1; m.fill(0x7c, dec, dec + 33);\n"
+                         "  if (ex.alien_chacha20_poly1305_open_noclobb(k, 32n, iv, 12n, aad, 16n, ct, 33n, tag, 16n, dec, 33n) !== -2n) throw new Error('w32 cc nc fail');\n"
+                         "  m = view(); for (let i = 0; i < 33; i++) if (m[dec+i] !== 0x7c) throw new Error('w32 cc nc keep'); }\n"
+                         "if (ex.alien_hmac_sha256_trunc(k, 32n, pt, 16n, dec, 16n) !== 16n || ex.alien_hmac_sha256_trunc(k, 32n, pt, 16n, dec, 0n) !== -1n) throw new Error('w32 htrunc');\n"
+                         "if (ex.alien_aes128_ecb_block(k, 16n, pt, 16n, ct, 16n) !== 16n || ex.alien_aes256_ecb_block(k, 32n, pt, 16n, ct, 16n) !== 16n) throw new Error('w32 ecb1');\n"
+                         "if (ex.alien_hkdf_sha256_extract(0, 0n, k, 32n, dec, 32n) !== 32n || ex.alien_hkdf_sha256_expand(dec, 32n, aad, 16n, ct, 48n) !== 48n || ex.alien_hkdf_sha256_expand_label(dec, 32n, pt, 3n, aad, 16n, ct, 48n) !== 48n) throw new Error('w32 hkdf');\n"
+                         "ex.alien_wasm_free(cbuf, 4096);\n"
                          "ex.alien_wasm_free(base, 4096);\n"
                          "console.log('WASM32_CABI_OK FP=' + fp.toString(16).padStart(16, '0'));\n")))
              (w32-noeh (sh/path-join wd "cabi_w32_noeh.wasm"))
@@ -1032,10 +1419,10 @@
              (wfp2 (extract-fp (at rn2 1)))
              (s3 (chk s2 (and (fx= (at rn 0) 0) (has-sub (at rn 1) "WASM32_CABI_OK")
                               (or (fx= (len ref-fp) 0) (equal wfp ref-fp)))
-                   (cat "Wasm32 --lib EH passes all 11 entry points + reserved-4KiB/OOB rejection + wipe + OpenSSL FP (" wfp ")")
+                   (cat "Wasm32 --lib EH passes all 38 entry points + reserved-4KiB/OOB rejection + noclobb + wipe + OpenSSL FP (" wfp ")")
                    (cat (at rn 1) (at rn 2)))))
         (chk s3 (and (fx= (at rn2 0) 0) (has-sub (at rn2 1) "WASM32_CABI_OK") (equal wfp2 wfp))
-          (cat "Wasm32 --lib --wasm-no-eh passes all 11 entry points + reserved-4KiB [1,4096) rejection without trap (" wfp2 ")")
+          (cat "Wasm32 --lib --wasm-no-eh passes all 38 entry points + reserved-4KiB [1,4096) rejection without trap (" wfp2 ")")
           (cat (at rn2 1) (at rn2 2)))))))
 
 ;; Verify x86-64 ChaCha20 leaves gate legacy `pshufb` on SSSE3 bit 5 (`0x20`) and produce exact parity on pure SSE2 fallback.
@@ -1102,7 +1489,8 @@
       (let* ((st1 (check-targets-and-disasm wd odx oda (cons 0 0)))
              (xr (check-x64-live wd want-asan st1))
              (st1b (check-x64-cc-sse2-fallback wd odx (car xr)))
-             (st2 (check-post-err-and-coexist wd st1b))
+             (st1c (check-ctx-hkdf-and-native wd st1b))
+             (st2 (check-post-err-and-coexist wd st1c))
              (st3 (check-a64-qemu wd (cdr xr) st2))
              (st4 (check-wasm32-and-caps wd (cdr xr) st3))
              (_rm (sh/rm-rf wd)))

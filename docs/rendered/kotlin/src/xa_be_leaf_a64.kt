@@ -3156,14 +3156,14 @@ fun xaBeA64LeafEmitTramp3(cSym: Any?, params0: Any?, cl: Any?, general: Any?): A
     return xaRevPrepend(entry, xaAppendFast(cl[1], Pair(listOf("lbl", slow), general.second)))
 }
 
-// Build AArch64 `xa_lf_fast_<c-sym>` MIR: tail branch (<= 6 args) or framed packer for 7 (64B), 9 (80B), 12 (96B).
+// Build AArch64 `xa_lf_fast_<c-sym>` MIR: tail branch (<= 6 args) or framed packer for 7/8 (64B), 9 (80B), 11/12 (96B).
 private fun xaBeA64LeafZcFastBody(cSym: Any?, rtZcSym: Any?, nparams: Any?): Any? {
     if (nparams <= 6L) {
         return listOf(listOf("lbl", xaBeLeafFastLbl(cSym)), listOf("b", rtZcSym))
     } else {
         val fsz = run {
             when {
-                nparams == 7L -> {
+                (nparams == 7L || nparams == 8L) -> {
                     64L
                 }
                 nparams == 9L -> {
@@ -3185,6 +3185,14 @@ private fun xaBeA64LeafZcFastBody(cSym: Any?, rtZcSym: Any?, nparams: Any?): Any
                         listOf("str-x", 6L, 31L, 48L)
                     )
                 }
+                nparams == 8L -> {
+                    listOf(
+                        listOf("stp-off", 0L, 1L, 31L, 0L),
+                        listOf("stp-off", 2L, 3L, 31L, 2L),
+                        listOf("stp-off", 4L, 5L, 31L, 4L),
+                        listOf("stp-off", 6L, 7L, 31L, 6L)
+                    )
+                }
                 nparams == 9L -> {
                     listOf(
                         listOf("stp-off", 0L, 1L, 31L, 0L),
@@ -3193,6 +3201,18 @@ private fun xaBeA64LeafZcFastBody(cSym: Any?, rtZcSym: Any?, nparams: Any?): Any
                         listOf("stp-off", 6L, 7L, 31L, 6L),
                         listOf("ldr-x", 9L, 29L, 16L),
                         listOf("str-x", 9L, 31L, 64L)
+                    )
+                }
+                nparams == 11L -> {
+                    listOf(
+                        listOf("stp-off", 0L, 1L, 31L, 0L),
+                        listOf("stp-off", 2L, 3L, 31L, 2L),
+                        listOf("stp-off", 4L, 5L, 31L, 4L),
+                        listOf("stp-off", 6L, 7L, 31L, 6L),
+                        listOf("ldp-off", 9L, 10L, 29L, 2L),
+                        listOf("ldr-x", 11L, 29L, 32L),
+                        listOf("stp-off", 9L, 10L, 31L, 8L),
+                        listOf("stp-off", 11L, 31L, 31L, 10L)
                     )
                 }
                 else -> {

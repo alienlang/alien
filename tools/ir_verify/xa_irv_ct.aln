@@ -1662,38 +1662,14 @@
       c
       (xct-viol c (cat (xcb-where c idx) ": runtime helper " name " called after a store that may have overwritten the TCB self-pointer gs:[0] (fail closed)")))))
 
-;; Value a runtime helper writes through its first argument (an element set, a strbuf push, an in-place vector
-;; transform or the in-place `strbuf-to-str` retag), or nil when it writes nothing through it.
-(def xcb-rt-write-av ((name str) (args list))
-  (let ((kind (xct-rt-kind name)))
-    (cond
-      ((equal kind "vset") (xct-arg args 2))
-      ((equal kind "sbpush") (xct-arg args 1))
-      ((and (xav-str-starts-with-p name "rt_fbip_")
-            (or (equal kind "vntt") (equal kind "vpqmul") (equal kind "vecc") (equal kind "sbstr")
-                (equal kind "sbpush-str") (equal kind "sbpush-slice")
-                (equal kind "argon2-fill") (equal kind "sslot-seal-into") (equal kind "sslot-open-into")
-                (equal kind "sslot-quic-seal") (equal kind "sslot-quic-open")))
-       (xct-sec))
-      (t nil))))
-
-;; Record conservative stack/TCB write effects for `xcb-rt-write-av` helpers and all `rt_ffi_zc_*` kinds
-;; (`hash`/`cc7`/`cc9`/`aead`): restores AArch64 LR only on proven-disjoint ZC spans, else sets `unkwr`/`unkptr`/`unkst`.
+;; Record conservative stack/TCB write effects for `xcb-rt-write-av` helpers and all `rt_ffi_zc_*` kinds:
+;; preserves active stack slots on proven-disjoint ZC spans, else runs `xcb-unk-store` (invalidating `tcself` too).
 (def xcb-rt-unk-write ((c xai-cfg-map) st (name str) (args list) (where str))
   (let ((kind (xct-rt-kind name))
         (v (xcb-rt-write-av name args))
         (a0 (xct-arg args 0)))
     (cond
-      ((or (equal kind "zc-ffi-hash") (equal kind "zc-ffi-cc7") (equal kind "zc-ffi-cc9") (equal kind "zc-ffi-aead"))
-       (let* ((d (xct-mk t 0 0 nil nil (xct-unk-rs) nil))
-              (sp (xcb-cur-sp c st))
-              (has-tc (xav-list-any-p (lambda (a) -> bool (xca-tc-p a)) args))
-              (disj (and (not has-tc) (xcb-zc-ffi-disjoint-p c name args)))
-              (st2 (xcb-restore-a64-lr c st (xcb-drop-sv (xcb-taint-slots st sp d)) sp disj))
-              (c1 (if disj
-                    (xcb-sticky (xcb-sticky c "unkptr" t) "unkstk" t)
-                    (xcb-sticky (xcb-sticky (xcb-sticky c "unkwr" t) "unkptr" t) "unkst" t))))
-         (if has-tc (xcb-unk-store (xcb-tc-store-check c1 nil 8 d where) st2 d) (values c1 st2))))
+      ((equal kind "zc-ffi") (xcb-rt-zc-ffi-unk-write c st name args where))
       ((null v) (values c st))
       ((xca-tc-p a0)
        (let ((c1 (xcb-tc-store-check c nil 8 v where)))
@@ -2898,7 +2874,7 @@
     "none"
     (string-join (reverse (xav-list-fold (lambda ((acc xai-str-list) (i i64)) -> xai-str-list
                                            (let ((k (get ovr i)))
-                                             (cons (cat "#" (str i) ":" (cond ((null k) "auto") ((stringp k) k) ((and (pairp k) (eq (car k) 'span)) (cat (nth 1 k) "=" (str (nth 2 k)))) (t "struct"))) acc)))
+                                             (cons (cat "#" (str i) ":" (cond ((null k) "auto") ((stringp k) k) ((and (pairp k) (eq (car k) 'span)) (cat (nth 1 k) "=" (str (nth 2 k)))) ((and (pairp k) (eq (car k) 'fspan)) (cat (nth 1 k) "@" (str (nth 2 k)))) (t "struct"))) acc)))
                                          nil idxs))
                  ",")))
 

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 115 fns, 3 structs | 0 effectful]
+// [Alien pure view (go) | 119 fns, 3 structs | 0 effectful]
 package acr_quic_crypto
 
 // Alien semantics helpers used below
@@ -147,7 +147,7 @@ func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k
 
 // module acr_quic_crypto
 
-// export: cipher-aes-128-gcm, cipher-aes-256-gcm, cipher-chacha20-poly1305, group-x25519, group-x25519-mlkem768, kex-pq-flag, kex-pq-only-flag, kex-classic-flag, aes128-ecb-block, aes256-ecb-block, aes128-hp-mask, aes256-hp-mask, quic-hp-mask, quic-hp-mask-for, quic-aead-encrypt, quic-aead-decrypt, quic-aead-seal, quic-aead-open, quic-key-len, quic-packet-keys, quic-ku-secret, quic-next-app-secret, quic-aead-conf-limit, quic-aead-integ-limit, quic-hkdf-label, quic-suite-for-key, quic-secret-len-ok, quic-transcript-hash, unprotect-raw-any-for, qslotkeys, make-qslotkeys, qslotkeys-cipher, qslotkeys-sec-slot, qslotkeys-key-slot, qslotkeys-iv, qslotkeys-hp-slot, quic-slot-keys-from-secret, quic-slot-ku-next!, quic-slot-aead-seal, quic-slot-aead-open, quic-slot-aes128-hp, quic-slot-keys-wipe!, unmaskedshort, make-unmaskedshort, unmaskedshort-pn, unmaskedshort-hdr, unmaskedshort-ct-off, unmaskedshort-b0, unmask-short-cipher, open-short-unmasked, unmask-short-slot-cipher, open-short-slot-unmasked, protect-short-slot-cipher, protect-short-raw, protect-long-raw, unprotect-raw, unprotect-raw-any, protect-short-cipher, protect-long-cipher, unprotect-cipher, quic-hybrid-client-share, quic-srv-kex, quic-cli-kex, quic-build-ch, quic-ed25519-cert, quic-mldsa-cert, quic-mldsa-id-blob, quic-id-mldsa-level, quic-server-cert, quic-server-scheme, quic-server-cv, tlschparsed, make-tlschparsed, tlschparsed-session-id, tlschparsed-cipher, tlschparsed-peer-pub, tlschparsed-alpn, tlschparsed-tp, tlschparsed-err, tls-build-ch, tls-parse-ch, tls-build-sh, tls-parse-sh, tls-build-ee, tls-parse-ee, tls-build-cert, tls-parse-cert, tls-build-cv, tls-parse-cv, sig-ed25519, sig-mldsa-for-key, tls-parse-cert-key, tls-build-cv-scheme, tls-ch-sig-offered, quic-cv-verify
+// export: cipher-aes-128-gcm, cipher-aes-256-gcm, cipher-chacha20-poly1305, group-x25519, group-x25519-mlkem768, kex-pq-flag, kex-pq-only-flag, kex-classic-flag, aes128-ecb-block, aes256-ecb-block, aes128-hp-mask, aes256-hp-mask, quic-hp-mask, quic-hp-mask-for, quic-aead-encrypt, quic-aead-decrypt, quic-aead-seal, quic-aead-open, quic-key-len, quic-packet-keys, quic-ku-secret, quic-next-app-secret, quic-aead-conf-limit, quic-aead-integ-limit, quic-hkdf-label, quic-suite-for-key, quic-secret-len-ok, quic-transcript-hash, unprotect-raw-any-for, qslotkeys, make-qslotkeys, qslotkeys-cipher, qslotkeys-sec-slot, qslotkeys-key-slot, qslotkeys-iv, qslotkeys-hp-slot, quic-slot-keys-from-secret, quic-slot-ku-next!, quic-slot-aead-seal, quic-slot-aead-open, quic-slot-aes128-hp, quic-slot-aes256-hp, quic-slot-aes128-hp-into, quic-slot-aes256-hp-into, quic-slot-aes128-hp-mask5, quic-slot-keys-wipe!, unmaskedshort, make-unmaskedshort, unmaskedshort-pn, unmaskedshort-hdr, unmaskedshort-ct-off, unmaskedshort-b0, unmask-short-cipher, open-short-unmasked, unmask-short-slot-cipher, open-short-slot-unmasked, protect-short-slot-cipher, protect-short-raw, protect-long-raw, unprotect-raw, unprotect-raw-any, protect-short-cipher, protect-long-cipher, unprotect-cipher, quic-hybrid-client-share, quic-srv-kex, quic-cli-kex, quic-build-ch, quic-ed25519-cert, quic-mldsa-cert, quic-mldsa-id-blob, quic-id-mldsa-level, quic-server-cert, quic-server-scheme, quic-server-cv, tlschparsed, make-tlschparsed, tlschparsed-session-id, tlschparsed-cipher, tlschparsed-peer-pub, tlschparsed-alpn, tlschparsed-tp, tlschparsed-err, tls-build-ch, tls-parse-ch, tls-build-sh, tls-parse-sh, tls-build-ee, tls-parse-ee, tls-build-cert, tls-parse-cert, tls-build-cv, tls-parse-cv, sig-ed25519, sig-mldsa-for-key, tls-parse-cert-key, tls-build-cv-scheme, tls-ch-sig-offered, quic-cv-verify
 
 // import acr_tls as tls
 
@@ -473,6 +473,28 @@ func quicSlotAes128Hp(sk QSlotKeys, sample string) string {
 	return alSub(secretSlotAes128Ecb(qslotkeysHpSlot(sk), sample), 0, 5)
 }
 
+// Compute 5-byte AES-256-ECB QUIC header protection mask directly from QSlotKeys hp-slot.
+func quicSlotAes256Hp(sk QSlotKeys, sample string) string {
+	return alSub(secretSlotAes256Ecb(qslotkeysHpSlot(sk), sample), 0, 5)
+}
+
+// Zero-allocation 40-bit QUIC header protection mask fixnum from `pkt[off..off+16)` via AES-128-ECB hp-slot.
+func quicSlotAes128HpMask5(sk QSlotKeys, pkt string, off int64) int64 {
+	return secretSlotAes128HpMask5(qslotkeysHpSlot(sk), pkt, off)
+}
+
+// Zero-allocation FBIP 5-byte AES-128-ECB QUIC header protection mask into `dst[0..5)`.
+// !unique: dst: !u8-vec, -> !u8-vec
+func quicSlotAes128HpInto(sk QSlotKeys, dst []uint8, sample []uint8) []uint8 {
+	return secretSlotAes128EcbInto(dst, qslotkeysHpSlot(sk), sample, 5)
+}
+
+// Zero-allocation FBIP 5-byte AES-256-ECB QUIC header protection mask into `dst[0..5)`.
+// !unique: dst: !u8-vec, -> !u8-vec
+func quicSlotAes256HpInto(sk QSlotKeys, dst []uint8, sample []uint8) []uint8 {
+	return secretSlotAes256EcbInto(dst, qslotkeysHpSlot(sk), sample, 5)
+}
+
 // Deterministically zeroize (store-rel + fence) all SecretSlots in QSlotKeys.
 func quicSlotKeysWipeBang(sk QSlotKeys) bool {
 	_1 := func() any { if (qslotkeysKeySlot(sk) > 0) { return secretSlotWipeBang(qslotkeysKeySlot(sk)) }; return nil }()
@@ -593,6 +615,8 @@ func openShortUnmasked(cipher int64, pkt string, u UnmaskedShort, end int64, key
 func hpMaskSlotOrBytes(cipher int64, hpSlot int64, hp string, sample string) *string {
 	if ((cipher == cipherAes128Gcm()) && (hpSlot > 0) && alTruthy(secretSlotLiveP(hpSlot))) {
 		return alSub(secretSlotAes128Ecb(hpSlot, sample), 0, 5)
+	} else if ((cipher == cipherAes256Gcm()) && (hpSlot > 0) && alTruthy(secretSlotLiveP(hpSlot))) {
+		return alSub(secretSlotAes256Ecb(hpSlot, sample), 0, 5)
 	} else if (alLen(hp) == quicKeyLen(cipher)) {
 		return quicHpMaskFor(cipher, hp, sample)
 	} else {
@@ -600,7 +624,7 @@ func hpMaskSlotOrBytes(cipher int64, hpSlot int64, hp string, sample string) *st
 	}
 }
 
-// Remove RFC 9001 header protection from a 1-RTT short header using SecretSlot hp-slot (AES-128) or hp bytes.
+// Remove RFC 9001 header protection from a 1-RTT short header using SecretSlot hp-slot (AES-128/256) or hp bytes.
 func unmaskShortSlotCipher(cipher int64, pkt string, pnoff int64, end int64, hpSlot int64, hp string, largest int64) *UnmaskedShort {
 	if ((!((cipher == cipherAes128Gcm()) ||
 			(cipher == cipherAes256Gcm()) ||
@@ -610,6 +634,39 @@ func unmaskShortSlotCipher(cipher int64, pkt string, pnoff int64, end int64, hpS
 		(end > alLen(pkt)) ||
 		(!((alAt(pkt, 0) & 128) == 0))) {
 		return nil
+	} else if ((cipher == cipherAes128Gcm()) && (hpSlot > 0) && alTruthy(secretSlotLiveP(hpSlot))) {
+		m5 := secretSlotAes128HpMask5(hpSlot, pkt, alWrap((pnoff + 4)))
+		b0 := (alAt(pkt, 0) ^ (m5 & 31))
+		pnlen := alWrap(((b0 & 3) + 1))
+		p0 := (alAt(pkt, pnoff) ^ (alShr(m5, 8) & 255))
+		p1 := func() any { if (pnlen >= 2) { return (alAt(pkt, alWrap((pnoff + 1))) ^ (alShr(m5, 16) & 255)) }; return 0 }()
+		p2 := func() any { if (pnlen >= 3) { return (alAt(pkt, alWrap((pnoff + 2))) ^ (alShr(m5, 24) & 255)) }; return 0 }()
+		p3 := func() any { if (pnlen >= 4) { return (alAt(pkt, alWrap((pnoff + 3))) ^ (alShr(m5, 32) & 255)) }; return 0 }()
+		pnraw := func() any {
+			if (pnlen == 1) {
+				return w.b1(p0)
+			} else if (pnlen == 2) {
+				return alCat(w.b1(p0), w.b1(p1))
+			} else if (pnlen == 3) {
+				return alCat(w.b1(p0), w.b1(p1), w.b1(p2))
+			} else {
+				return alCat(w.b1(p0), w.b1(p1), w.b1(p2), w.b1(p3))
+			}
+		}()
+		pnBe := func() any {
+			if (pnlen == 1) {
+				return p0
+			} else if (pnlen == 2) {
+				return (alWrap(alShl(p0, 8)) | p1)
+			} else if (pnlen == 3) {
+				return (alWrap(alShl(p0, 16)) | (alWrap(alShl(p1, 8)) | p2))
+			} else {
+				return (alWrap(alShl(p0, 24)) | (alWrap(alShl(p1, 16)) | (alWrap(alShl(p2, 8)) | p3)))
+			}
+		}()
+		pn := w.pnDecode(largest, pnBe, alWrap((8 * pnlen)))
+		hdr := alCat(w.b1(b0), alSub(pkt, 1, pnoff), pnraw)
+		return makeUnmaskedshort(pn, hdr, alWrap((pnoff + pnlen)), b0)
 	} else {
 		mask := hpMaskSlotOrBytes(cipher, hpSlot, hp, alSub(pkt, alWrap((pnoff + 4)), alWrap((pnoff + 20))))
 		if (mask == nil) {
