@@ -3846,6 +3846,7 @@ func xavAirMirPositiveTests() any {
 			xavAirMirPosGroup10(),
 			xavAirMirPosNilm(),
 			xavAirMirPosStrEq(),
+			xavAirMirPosOrSpill(),
 		},
 		nil,
 	)
@@ -5108,6 +5109,7 @@ func xavAirNegExpected() XaiStrPairList {
 			xavAirNegExpectedLeaf(),
 			xavAirNegNilmExpected(),
 			xavAirNegStrEqExpected(),
+			xavAirNegOrSpillExpected(),
 		},
 		nil,
 	)
@@ -5405,7 +5407,7 @@ func xavStV2DumpErr(rtTbls []any) *string {
 // check of xav-st-suite-integrity-err) turns into a self-test failure.
 // local
 func xavAirMirPosCount() int64 {
-	return 128
+	return 132
 }
 
 // First string of `xs` already in `seen` (a repeated fixture name), or nil.
