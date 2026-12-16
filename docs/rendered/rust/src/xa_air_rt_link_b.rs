@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 66 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 67 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1198,12 +1198,18 @@ pub fn xa_air_rt_shaken_raw_from_refs_opts(target: Val, u_refs: Val, extra_roots
         tail(xa_air_rt_standalone_jit_aliases(alts, None, alias_m0))
     };
     let bclo_tbl = xa_air_rt_bclo_table();
-    let visited = if al_truthy(&(link_mode)) {
-        xa_air_rt_raw_worklist_indexed(wl0, HashMap::new(), alias_m, body_m, target, bclo_tbl, index)
+    let vis_pr = if al_truthy(&(link_mode)) {
+        xa_air_rt_raw_worklist_indexed_exp(wl0, HashMap::new(), alias_m, body_m, target, bclo_tbl, index)
     } else {
-        xa_air_rt_raw_worklist(wl0, HashMap::new(), alias_m, body_m, target, bclo_tbl)
+        cons(
+            xa_air_rt_raw_worklist(wl0, HashMap::new(), alias_m, body_m, target, bclo_tbl),
+            cons(None, None)
+        )
     };
-    let kept_forms0 = xa_air_rt_raw_filter_forms(forms, visited, None);
+    let visited = head(vis_pr);
+    let exp_m = head(tail(vis_pr));
+    let exp_cache = tail(tail(vis_pr));
+    let kept_forms0 = xa_air_rt_raw_filter_forms_cached(forms, visited, exp_m, exp_cache, None);
     let kept_forms = if al_truthy(&(xa_air_rt_static_target_p(target))) {
         xa_air_rt_drop_pal_data(
             kept_forms0,
@@ -1890,16 +1896,16 @@ pub fn xa_air_rt_merge_routine_groups_indexed(groups: Val) -> Val {
 /// Compute raw runtime reachability, also recording references to non-routine labels for static-data liveness.
 /// Tail worklist helper threading the lazy-expansion table cache across indexed raw routines.
 // local
-fn xa_air_rt_raw_worklist_indexed_loop(wl: Val, visited: Val, alias_m: Val, body_m: Val, target: Val, bclo_tbl: Val, index: Val, cache: Val) -> Val {
+fn xa_air_rt_raw_worklist_indexed_loop(wl: Val, visited: Val, alias_m: Val, body_m: Val, target: Val, bclo_tbl: Val, index: Val, cache: Val, exp_m: Val) -> Val {
     if wl.is_none() {
-        visited
+        cons(visited, cons(exp_m, cache))
     } else {
         let sym_2 = head(wl);
         let rest = tail(wl);
         let canon = (if stringp(sym_2) { xa_sb_get_val(sym_2, alias_m) } else { None });
         let key = (if canon.is_none() { sym_2 } else { canon });
         if ((!stringp(key)) || al_truthy(&(xa_sb_has_p(key, visited)))) {
-            xa_air_rt_raw_worklist_indexed_loop(rest, visited, alias_m, body_m, target, bclo_tbl, index, cache)
+            xa_air_rt_raw_worklist_indexed_loop(rest, visited, alias_m, body_m, target, bclo_tbl, index, cache, exp_m)
         } else {
             let visited1 = xa_sb_put(key, true, visited);
             let deps = (if canon.is_none() { None } else { xa_air_m4b_tmpl_deps(index, canon, rest) });
@@ -1911,21 +1917,40 @@ fn xa_air_rt_raw_worklist_indexed_loop(wl: Val, visited: Val, alias_m: Val, body
                     None
                 };
                 let next = (if clo.is_none() { xa_air_rt_tramp_deps(key, rest) } else { cons(head(clo), rest) });
-                xa_air_rt_raw_worklist_indexed_loop(next, visited1, alias_m, body_m, target, bclo_tbl, index, cache)
+                xa_air_rt_raw_worklist_indexed_loop(next, visited1, alias_m, body_m, target, bclo_tbl, index, cache, exp_m)
             } else if al_truthy(&(deps)) {
-                xa_air_rt_raw_worklist_indexed_loop(tail(deps), visited1, alias_m, body_m, target, bclo_tbl, index, cache)
+                xa_air_rt_raw_worklist_indexed_loop(tail(deps), visited1, alias_m, body_m, target, bclo_tbl, index, cache, exp_m)
             } else {
-                let bc = xa_air_rt_w1n_expand_lazy_body_cached(xa_sb_get_val(canon, body_m), cache);
-                let next = xa_air_rt_raw_scan_body(head(bc), target, bclo_tbl, rest);
-                xa_air_rt_raw_worklist_indexed_loop(next, visited1, alias_m, body_m, target, bclo_tbl, index, tail(bc))
+                let raw_body = xa_sb_get_val(canon, body_m);
+                let b0 = (if pairp(raw_body) { head(raw_body) } else { None });
+                if (pairp(b0) && al_eq(head(b0), sym("xa-lazy-rt"))) {
+                    let ec = xa_air_rt_w1n_expand_lazy_tag_cached(b0, cache);
+                    let ef = head(ec);
+                    let r5 = tail(tail(tail(tail(tail(ef)))));
+                    let eb = if (pairp(r5) && pairp(head(r5)) && al_eq(head(head(r5)), sym("attrs"))) {
+                        tail(r5)
+                    } else {
+                        r5
+                    };
+                    let next = xa_air_rt_raw_scan_body(eb, target, bclo_tbl, rest);
+                    xa_air_rt_raw_worklist_indexed_loop(next, visited1, alias_m, body_m, target, bclo_tbl, index, tail(ec), (if exp_m.is_none() { None } else { xa_sb_put(canon, ef, exp_m) }))
+                } else {
+                    let next = xa_air_rt_raw_scan_body(raw_body, target, bclo_tbl, rest);
+                    xa_air_rt_raw_worklist_indexed_loop(next, visited1, alias_m, body_m, target, bclo_tbl, index, cache, exp_m)
+                }
             }
         }
     }
 }
 
+/// Indexed worklist returning `(visited . (exp-m . cache))` so kept lazy routines are never expanded twice.
+pub fn xa_air_rt_raw_worklist_indexed_exp(wl: Val, visited: Val, alias_m: Val, body_m: Val, target: Val, bclo_tbl: Val, index: Val) -> Val {
+    xa_air_rt_raw_worklist_indexed_loop(wl, visited, alias_m, body_m, target, bclo_tbl, index, None, HashMap::new())
+}
+
 /// Indexed variant of `xa-air-rt-raw-worklist`: uses template deps when available and scans raw bodies otherwise.
 pub fn xa_air_rt_raw_worklist_indexed(wl: Val, visited: Val, alias_m: Val, body_m: Val, target: Val, bclo_tbl: Val, index: Val) -> Val {
-    xa_air_rt_raw_worklist_indexed_loop(wl, visited, alias_m, body_m, target, bclo_tbl, index, None)
+    head(xa_air_rt_raw_worklist_indexed_loop(wl, visited, alias_m, body_m, target, bclo_tbl, index, None, None))
 }
 
 /// Filter portable data by label; only data referenced by a kept routine needs eager interning in a static ELF.

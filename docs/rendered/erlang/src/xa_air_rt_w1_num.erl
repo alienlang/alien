@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 78 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 79 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w1n_ryu_bsp_list/0, xa_air_rt_w1n_ryu_binv_list/0, xa_air_rt_w1n_ryu_csp_list/0, xa_air_rt_w1n_ryu_cinv_list/0, xa_air_rt_w1n_p5_list_loop/3, xa_air_rt_w1n_ryu_hot/5, xa_air_rt_w1n_p5div_list/4, xa_air_rt_w1n_f64_pow10_list/0, xa_air_rt_w1n_pow10_u64_list/0, xa_air_rt_w1n_i100_strs_rev/2, xa_air_rt_w1n_data/0, xa_air_rt_w1n_parse_fixnum_fast_routine/0, xa_air_rt_w1n_scan_dec_exp_routine/0, xa_air_rt_w1n_swar8_binds/2, xa_air_rt_w1n_dlen8/1, xa_air_rt_w1n_put_d8/3, xa_air_rt_w1n_expand_list/4, xa_air_rt_w1n_lazy_list/4, xa_air_rt_w1n_expand_lazy_tag_cached/2, xa_air_rt_w1n_expand_lazy_tag/1, xa_air_rt_w1n_expand_if_lazy/1, xa_air_rt_w1n_expand_lazy_body_cached/2, xa_air_rt_w1n_expand_lazy_body/1, xa_air_rt_w1n_expand_lazy_forms/2, xa_air_rt_w1n_ntbl/0, xa_air_rt_w1n_stmpl/0, xa_air_rt_w1n_routines/0, xa_air_rt_w1n_routines_lazy/0]).
+-export([xa_air_rt_w1n_ryu_bsp_list/0, xa_air_rt_w1n_ryu_binv_list/0, xa_air_rt_w1n_ryu_csp_list/0, xa_air_rt_w1n_ryu_cinv_list/0, xa_air_rt_w1n_p5_list_loop/3, xa_air_rt_w1n_ryu_hot/5, xa_air_rt_w1n_p5div_list/4, xa_air_rt_w1n_f64_pow10_list/0, xa_air_rt_w1n_pow10_u64_list/0, xa_air_rt_w1n_i100_strs_rev/2, xa_air_rt_w1n_data/0, xa_air_rt_w1n_parse_fixnum_fast_routine/0, xa_air_rt_w1n_scan_dec_exp_routine/0, xa_air_rt_w1n_swar8_binds/2, xa_air_rt_w1n_dlen8/1, xa_air_rt_w1n_put_d8/3, xa_air_rt_w1n_expand_list/4, xa_air_rt_w1n_lazy_list/4, xa_air_rt_w1n_expand_lazy_tag_cached/2, xa_air_rt_w1n_expand_lazy_tag/1, xa_air_rt_w1n_form_lazy_tag/1, xa_air_rt_w1n_expand_if_lazy_cached/2, xa_air_rt_w1n_expand_if_lazy/1, xa_air_rt_w1n_expand_lazy_body_cached/2, xa_air_rt_w1n_expand_lazy_body/1, xa_air_rt_w1n_expand_lazy_forms/2, xa_air_rt_w1n_ntbl/0, xa_air_rt_w1n_stmpl/0, xa_air_rt_w1n_routines/0, xa_air_rt_w1n_routines_lazy/0]).
 
 %% Returns the Ryu compressed 128-bit positive power-of-5 base table (26 u64 words) for f64 formatting.
 xa_air_rt_w1n_ryu_bsp_list() ->
@@ -917,7 +917,7 @@ xa_air_rt_w1n_lazy_list(Rs, Kind, Ntbl, Acc) ->
     end,
     xa_air_rt_w1n_lazy_loop(Rs, Kind, Nvec, Acc).
 
-%% Expand a single (xa-lazy-rt kind it) marker with an immutable 4-tuple cache `(smap w1n-nv w1d-nv empty-nv)`.
+%% Expand a single (xa-lazy-rt kind it) marker with an immutable 5-tuple cache `(smap w1n-nv w1d-nv empty-nv w1f-tmpls)`.
 %% Returns `(expanded-form . updated-cache)`, building each table at most once on demand.
 xa_air_rt_w1n_expand_lazy_tag_cached(Ltag, Cache) ->
     Kind = al_car(al_cdr(Ltag)),
@@ -938,40 +938,56 @@ xa_air_rt_w1n_expand_lazy_tag_cached(Ltag, Cache) ->
         true -> nil;
         false -> al_car(al_cdr(al_cdr(al_cdr(Cache))))
     end,
-    Smap1 = case (Smap0 =:= nil orelse Smap0 =:= []) of
-        true -> xa_air_rt_w1n_make_smap(xa_air_rt_w1n_stmpl());
-        false -> Smap0
+    W1f0 = case (Cache =:= nil orelse Cache =:= []) of
+        true -> nil;
+        false -> al_car(al_cdr(al_cdr(al_cdr(al_cdr(Cache)))))
     end,
-    W1n1 = case ((Kind =:= w1n) andalso (W1n0 =:= nil orelse W1n0 =:= [])) of
-        true -> xa_air_rt_w1n_fill_nmap(xa_air_rt_w1n_ntbl(), #{});
-        false -> W1n0
-    end,
-    W1d1 = case ((Kind =:= w1d) andalso (W1d0 =:= nil orelse W1d0 =:= [])) of
-        true -> xa_air_rt_w1n_fill_nmap(xa_air_rt_w1d_bytes_ntbl(), #{});
-        false -> W1d0
-    end,
-    Emp1 = case ((Kind =:= w2p) andalso (Emp0 =:= nil orelse Emp0 =:= [])) of
-        true -> #{};
-        false -> Emp0
-    end,
-    Nvec = case (Kind =:= w1n) of
-        true -> W1n1;
-        false -> case (Kind =:= w1d) of
-            true -> W1d1;
-            false -> case (Kind =:= w2p) of
-                true -> Emp1;
-                false -> error("xa-air-rt-w1n: unknown lazy routine kind")
-            end
-        end
-    end,
-    [xa_air_rt_w1n_expand_one(It, Nvec, Smap1) | [Smap1, W1n1, W1d1, Emp1]].
+    case (Kind =:= w1f) of
+        true ->
+            W1f1 = case (W1f0 =:= nil orelse W1f0 =:= []) of
+                true -> xa_air_rt_w1f_tmpls();
+                false -> W1f0
+            end,
+            [xa_air_rt_w1f_expand_one(It, W1f1) | [Smap0, W1n0, W1d0, Emp0, W1f1]];
+        false ->
+            Smap1 = case (Smap0 =:= nil orelse Smap0 =:= []) of
+                true -> xa_air_rt_w1n_make_smap(xa_air_rt_w1n_stmpl());
+                false -> Smap0
+            end,
+            W1n1 = case ((Kind =:= w1n) andalso (W1n0 =:= nil orelse W1n0 =:= [])) of
+                true -> xa_air_rt_w1n_fill_nmap(xa_air_rt_w1n_ntbl(), #{});
+                false -> W1n0
+            end,
+            W1d1 = case ((Kind =:= w1d) andalso (W1d0 =:= nil orelse W1d0 =:= [])) of
+                true -> xa_air_rt_w1n_fill_nmap(xa_air_rt_w1d_bytes_ntbl(), #{});
+                false -> W1d0
+            end,
+            Emp1 = case (((Kind =:= w2p) orelse (Kind =:= ffi)) andalso (Emp0 =:= nil orelse Emp0 =:= [])) of
+                true -> #{};
+                false -> Emp0
+            end,
+            Nvec = case (Kind =:= w1n) of
+                true -> W1n1;
+                false -> case (Kind =:= w1d) of
+                    true -> W1d1;
+                    false -> case ((Kind =:= w2p) orelse (Kind =:= ffi)) of
+                        true -> Emp1;
+                        false -> error("xa-air-rt-w1n: unknown lazy routine kind")
+                    end
+                end
+            end,
+            Src = case (Kind =:= ffi) of
+                true -> xa_air_rt_pal_ffi_expand(It);
+                false -> It
+            end,
+            [xa_air_rt_w1n_expand_one(Src, Nvec, Smap1) | [Smap1, W1n1, W1d1, Emp1, W1f0]]
+    end.
 
 %% Expand a single (xa-lazy-rt kind it) marker into its full AIR routine form.
 xa_air_rt_w1n_expand_lazy_tag(Ltag) ->
     al_car(xa_air_rt_w1n_expand_lazy_tag_cached(Ltag, nil)).
 
-%% Extract the lazy tag (xa-lazy-rt kind it) from a routine form, or return nil if already expanded.
-% local
+%% Public helper extracting the lazy tag (xa-lazy-rt kind it) from a routine form, or nil if already expanded.
 xa_air_rt_w1n_form_lazy_tag(F) ->
     case ((is_list(F) andalso F =/= []) andalso (al_car(F) =:= routine)) of
         true ->
@@ -995,13 +1011,17 @@ xa_air_rt_w1n_form_lazy_tag(F) ->
         false -> nil
     end.
 
-%% If `f` is a lazy compact routine form, expand it into full AIR; otherwise return `f` unchanged.
-xa_air_rt_w1n_expand_if_lazy(F) ->
+%% Cached variant of `xa-air-rt-w1n-expand-if-lazy`: returns `(expanded-form . updated-cache)`.
+xa_air_rt_w1n_expand_if_lazy_cached(F, Cache) ->
     Lt = xa_air_rt_w1n_form_lazy_tag(F),
     case (Lt =:= nil orelse Lt =:= []) of
-        true -> F;
-        false -> xa_air_rt_w1n_expand_lazy_tag(Lt)
+        true -> al_cons(F, Cache);
+        false -> xa_air_rt_w1n_expand_lazy_tag_cached(Lt, Cache)
     end.
+
+%% If `f` is a lazy compact routine form, expand it into full AIR; otherwise return `f` unchanged.
+xa_air_rt_w1n_expand_if_lazy(F) ->
+    al_car(xa_air_rt_w1n_expand_if_lazy_cached(F, nil)).
 
 %% Cached variant of `xa-air-rt-w1n-expand-lazy-body`: returns `(expanded-body . updated-cache)`.
 xa_air_rt_w1n_expand_lazy_body_cached(B, Cache) ->

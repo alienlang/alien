@@ -1477,37 +1477,34 @@
 ;; past every static check. So do the c-str marshalers (rt_ffi_val_to_cstr_buf, rt_ffi_cstr_to_val), behind the gate
 ;; air-lower emits ahead of every extern-c call and ffi-callback address. ffi-ptr-add, ffi-null-ptr, ffi-ptr-null?
 ;; and the scalar marshalers only compute, compare or convert integers and floats.
-;; Raw compacted FFI routine bundle.
-(def- xa-air-rt-pal-ffi-raw ()
-  (->> (xa-air-rt-pal-ffi-expand
-         (->> (xa-air-rt-pal-ffi-fd-buffers)
-           (xa-append-fast (xa-air-rt-pal-ffi-state))
-           (xa-append-fast (xa-air-rt-pal-ffi-dot-and-allocation))))
+;; Raw unexpanded FFI routine bundle (containing both __SB__/__NUL__/__OOB__/__OVF__ and $x* shorthands).
+(def- xa-air-rt-pal-ffi-raw-unexp ()
+  (->> (xa-air-rt-pal-ffi-fd-buffers)
+    (xa-append-fast (xa-air-rt-pal-ffi-state))
+    (xa-append-fast (xa-air-rt-pal-ffi-dot-and-allocation))
     (xa-append-fast (xa-air-rt-pal-ffi-dot-norm-sse))
     (xa-append-fast (xa-air-rt-pal-ffi-dot-norm-avx))
     (xa-append-fast (xa-air-rt-pal-ffi-dot-sse))
     (xa-append-fast (xa-air-rt-pal-ffi-dot-avx))
-    (xa-append-fast
-      (xa-air-rt-pal-ffi-expand
-        (->> (xa-air-rt-pal-ffi-f64-vectors)
-          (xa-append-fast (xa-air-rt-pal-ffi-byte-memory))
-          (xa-append-fast (xa-air-rt-pal-ffi-secret-memory))
-          (xa-append-fast (xa-air-rt-pal-ffi-wide-scalars))
-          (xa-append-fast (xa-air-rt-pal-ffi-bytes-slow))
-          (xa-append-fast (xa-air-rt-pal-ffi-bytes-and-strings)))))
+    (xa-append-fast (xa-air-rt-pal-ffi-f64-vectors))
+    (xa-append-fast (xa-air-rt-pal-ffi-byte-memory))
+    (xa-append-fast (xa-air-rt-pal-ffi-secret-memory))
+    (xa-append-fast (xa-air-rt-pal-ffi-wide-scalars))
+    (xa-append-fast (xa-air-rt-pal-ffi-bytes-slow))
+    (xa-append-fast (xa-air-rt-pal-ffi-bytes-and-strings))
     (xa-append-fast (xa-air-rt-pal-ffi-errors-and-pointers))
-    (xa-append-fast (xa-air-rt-pal-ffi-expand (xa-air-rt-pal-ffi-cstr-cleanup)))
-    (xa-append-fast (xa-air-rt-pal-ffi-expand (xa-air-rt-pal-ffi-cbytes)))
-    (xa-append-fast (xa-air-rt-pal-ffi-expand (xa-air-rt-pal-ffi-strings-and-cleanup)))
+    (xa-append-fast (xa-air-rt-pal-ffi-cstr-cleanup))
+    (xa-append-fast (xa-air-rt-pal-ffi-cbytes))
+    (xa-append-fast (xa-air-rt-pal-ffi-strings-and-cleanup))
     (xa-append-fast (xa-air-rt-pal-ffi-scalars))))
 
 ;; Public export assembling all FFI routines (eagerly expanded).
 (def xa-air-rt-pal-ffi-routines ()
-  (xa-air-rt-w1n-expand-list (xa-air-rt-pal-ffi-raw) nil (xa-air-rt-w1n-stmpl) nil))
+  (xa-air-rt-w1n-expand-list (xa-air-rt-pal-ffi-expand (xa-air-rt-pal-ffi-raw-unexp)) nil (xa-air-rt-w1n-stmpl) nil))
 
-;; Lazy FFI routines keeping compacted bodies unexpanded until reachable.
+;; Lazy FFI routines deferring both pal-ffi-expand and $x* expansion until actually reachable.
 (def xa-air-rt-pal-ffi-routines-lazy ()
-  (xa-air-rt-w1n-lazy-list (xa-air-rt-pal-ffi-raw) 'w2p nil nil))
+  (xa-air-rt-w1n-lazy-list (xa-air-rt-pal-ffi-raw-unexp) 'ffi nil nil))
 
 ;; Scan the remaining JSON string with bounded word loads, then copy only after validation.
 (def- xa-air-rt-pal-ffi-json-long ()
@@ -2613,31 +2610,29 @@
           (let ((c i64 (call "rt_crc32_ieee_raw" seed (shr wp 3) n)))
             (ret (fix-word (shl (and c 4294967295) 3)))))))))
 
-;; Raw compacted FFI scan/JSON/LEB128/CRC32 tail routines.
+;; Raw unexpanded FFI scan/JSON/LEB128/CRC32 tail routines.
 (def- xa-air-rt-pal-ffi-scan-tail-raw ()
-  (->> (xa-air-rt-pal-ffi-expand
-         (->> (xa-air-rt-pal-ffi-be-f32-routines)
-           (xa-append-fast (xa-air-rt-pal-ffi-write-i64-dec-routines))
-           (xa-append-fast (xa-air-rt-pal-ffi-leb128-write-array-routines))
-           (xa-append-fast (xa-air-rt-pal-ffi-leb128-read-array-routines))
-           (xa-append-fast (xa-air-rt-pal-ffi-leb128-write-routines))
-           (xa-append-fast (xa-air-rt-pal-ffi-leb128-read-routines))
-           (xa-append-fast (xa-air-rt-pal-ffi-memeq-routines))
-           (xa-append-fast (xa-air-rt-pal-ffi-parse-i64-routines))
-           (xa-append-fast (xa-air-rt-pal-ffi-parse-f64-routines))))
+  (->> (xa-air-rt-pal-ffi-be-f32-routines)
+    (xa-append-fast (xa-air-rt-pal-ffi-write-i64-dec-routines))
+    (xa-append-fast (xa-air-rt-pal-ffi-leb128-write-array-routines))
+    (xa-append-fast (xa-air-rt-pal-ffi-leb128-read-array-routines))
+    (xa-append-fast (xa-air-rt-pal-ffi-leb128-write-routines))
+    (xa-append-fast (xa-air-rt-pal-ffi-leb128-read-routines))
+    (xa-append-fast (xa-air-rt-pal-ffi-memeq-routines))
+    (xa-append-fast (xa-air-rt-pal-ffi-parse-i64-routines))
+    (xa-append-fast (xa-air-rt-pal-ffi-parse-f64-routines))
     (xa-append-fast (xa-air-rt-pal-ffi-json-long))
-    (xa-append-fast
-      (xa-air-rt-pal-ffi-expand (xa-air-rt-pal-ffi-json-entry)))
-    (xa-append-fast
-      (xa-air-rt-pal-ffi-expand (xa-air-rt-pal-ffi-scan-slow-routines)))
-    (xa-append-fast
-      (xa-air-rt-pal-ffi-expand (xa-air-rt-pal-ffi-crc32-routines)))))
+    (xa-append-fast (xa-air-rt-pal-ffi-json-entry))
+    (xa-append-fast (xa-air-rt-pal-ffi-scan-slow-routines))
+    (xa-append-fast (xa-air-rt-pal-ffi-crc32-routines))))
 
 ;; Assemble FFI scan routines with caller-supplied tail (eager or lazy).
-(def- xa-air-rt-pal-ffi-scan-with (tail)
-  (xa-append-fast
-    (xa-air-rt-pal-ffi-expand
-      '(
+(def- xa-air-rt-pal-ffi-scan-with (head-raw tail)
+  (xa-append-fast head-raw tail))
+
+;; Raw unexpanded FFI scan head routines.
+(def- xa-air-rt-pal-ffi-scan-head-raw ()
+  '(
       ;; Internal non-overlapping raw memcpy (n in [0, 256 MiB] fits 61-bit fixnum directly); runtime callee loads before storing up to 64B.
       (routine "rt_ffi_memcpy_raw" ((d i64) (s i64) (n i64)) -> (val)
         (attrs noguard)
@@ -2740,14 +2735,15 @@
                     (store i64 dp 0 b0) (store i64 dp (- n 8) b1) (ret (fix-word (shl n 3))))))
               (tailcall "rt_ffi_memcpy_raw" d s n)))))
      ))
-    tail))
 
 ;; Public export assembling FFI scan routines (eagerly expanded).
 (def xa-air-rt-pal-ffi-scan-routines ()
   (xa-air-rt-pal-ffi-scan-with
-    (xa-air-rt-w1n-expand-list (xa-air-rt-pal-ffi-scan-tail-raw) nil (xa-air-rt-w1n-stmpl) nil)))
+    (xa-air-rt-pal-ffi-expand (xa-air-rt-pal-ffi-scan-head-raw))
+    (xa-air-rt-w1n-expand-list (xa-air-rt-pal-ffi-expand (xa-air-rt-pal-ffi-scan-tail-raw)) nil (xa-air-rt-w1n-stmpl) nil)))
 
-;; Lazy FFI scan routines keeping compacted tail bodies unexpanded until reachable.
+;; Lazy FFI scan routines deferring both pal-ffi-expand and $x* expansion until reachable.
 (def xa-air-rt-pal-ffi-scan-routines-lazy ()
   (xa-air-rt-pal-ffi-scan-with
-    (xa-air-rt-w1n-lazy-list (xa-air-rt-pal-ffi-scan-tail-raw) 'w2p nil nil)))
+    (xa-air-rt-w1n-lazy-list (xa-air-rt-pal-ffi-scan-head-raw) 'ffi nil nil)
+    (xa-air-rt-w1n-lazy-list (xa-air-rt-pal-ffi-scan-tail-raw) 'ffi nil nil)))

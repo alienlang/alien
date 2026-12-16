@@ -62604,14 +62604,14 @@
           pal)
     nil))
 
-;; Internal helper assembling merged runtime forms with caller-supplied core/w1n/w1d/w1s/w2s/w2p/pal routine lists (eager or lazy).
-(def- xa-air-rt-full-merged-forms-with (core-rs w1n-rs w1d-rs w1s-rs w2s-rs w2p-rs pal-rs)
+;; Internal helper assembling merged runtime forms with caller-supplied core/w1n/w1d/w1s/w1f/w2s/w2p/pal routine lists (eager or lazy).
+(def- xa-air-rt-full-merged-forms-with (core-rs w1n-rs w1d-rs w1s-rs w1f-rs w2s-rs w2p-rs pal-rs)
   (let* ((dlist (xa-air-rt-full-data-forms))
          (routine-lists (list core-rs
                               w1n-rs
                               w1d-rs
                               w1s-rs
-                              (xa-air-rt-w1f-routines)
+                              w1f-rs
                               (xa-air-rt-w1u-routines)
                               w2s-rs
                               w2p-rs
@@ -62621,11 +62621,11 @@
 
 ;; Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
 (def xa-air-rt-full-merged-forms ()
-  (xa-air-rt-full-merged-forms-with (xa-air-rt-core-routines) (xa-air-rt-w1n-routines) (xa-air-rt-w1d-routines) (xa-air-rt-w1s-routines) (xa-air-rt-w2s-routines) (xa-air-rt-w2p-routines) (xa-air-rt-pal-routines)))
+  (xa-air-rt-full-merged-forms-with (xa-air-rt-core-routines) (xa-air-rt-w1n-routines) (xa-air-rt-w1d-routines) (xa-air-rt-w1s-routines) (xa-air-rt-w1f-routines) (xa-air-rt-w2s-routines) (xa-air-rt-w2p-routines) (xa-air-rt-pal-routines)))
 
-;; Lazy variant keeping core, w1_num, w1_data, w1_sys, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
+;; Lazy variant keeping core, w1_num, w1_data, w1_sys, w1_fd, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
 (def xa-air-rt-full-merged-forms-lazy ()
-  (xa-air-rt-full-merged-forms-with (xa-air-rt-core-routines-lazy) (xa-air-rt-w1n-routines-lazy) (xa-air-rt-w1d-routines-lazy) (xa-air-rt-w1s-routines-lazy) (xa-air-rt-w2s-routines-lazy) (xa-air-rt-w2p-routines-lazy) (xa-air-rt-pal-routines-lazy)))
+  (xa-air-rt-full-merged-forms-with (xa-air-rt-core-routines-lazy) (xa-air-rt-w1n-routines-lazy) (xa-air-rt-w1d-routines-lazy) (xa-air-rt-w1s-routines-lazy) (xa-air-rt-w1f-routines-lazy) (xa-air-rt-w2s-routines-lazy) (xa-air-rt-w2p-routines-lazy) (xa-air-rt-pal-routines-lazy)))
 
 ;; Adds the arch-specific hand-assembled trampolines (GC, closure call, try/unwind, clone, JIT, longjmp) to a label map.
 (def- xa-air-rt-add-tramp-flat (s (i i64) (n i64) m)
@@ -62681,7 +62681,7 @@
                                  (xa-air-rt-w1d-aead-nonx64-stubs)
                                  (xa-air-rt-w1d-modexp-nonx64-stubs)
                                  (if lazy-p (xa-air-rt-w1s-routines-lazy) (xa-air-rt-w1s-routines))
-                                 (xa-air-rt-w1f-routines)
+                                 (if lazy-p (xa-air-rt-w1f-routines-lazy) (xa-air-rt-w1f-routines))
                                  (xa-air-rt-w1u-routines)
                                  (if lazy-p (xa-air-rt-w2s-routines-lazy) (xa-air-rt-w2s-routines))
                                  (if lazy-p (xa-air-rt-w2p-routines-lazy) (xa-air-rt-w2p-routines))
@@ -63511,15 +63511,29 @@
   (xa-air-rt-raw-worklist-loop wl visited alias-m body-m target bclo-tbl nil))
 
 ;; Keeps all static data forms and only the reachable raw routine forms selected by pre-lowering tree shaking.
-(def xa-air-rt-raw-filter-forms (forms visited acc)
+;; Cached helper for `xa-air-rt-raw-filter-forms`: reuses pre-expanded forms from `exp-m` (when present)
+;; and threads a single lazy-expansion table `cache` across all kept routines (O(N), zero per-routine table rebuilds).
+(def xa-air-rt-raw-filter-forms-cached (forms visited exp-m cache acc)
   (if (null forms)
     (reverse acc)
     (let ((f (car forms)))
       (if (and (pairp f) (equal (xa-air-rt-kw-str (car f)) "routine"))
         (let ((nm (xa-air-rt-routine-name f)))
-          (xa-air-rt-raw-filter-forms (cdr forms) visited
-            (if (null (xa-sb-get nm visited)) acc (cons (xa-air-rt-w1n-expand-if-lazy f) acc))))
-        (xa-air-rt-raw-filter-forms (cdr forms) visited (cons f acc))))))
+          (if (null (xa-sb-get nm visited))
+            (xa-air-rt-raw-filter-forms-cached (cdr forms) visited exp-m cache acc)
+            (let* ((lt (xa-air-rt-w1n-form-lazy-tag f))
+                   (pre (if (or (null lt) (null exp-m)) nil (xa-sb-get-val nm exp-m))))
+              (if (not (null pre))
+                (xa-air-rt-raw-filter-forms-cached (cdr forms) visited exp-m cache (cons pre acc))
+                (if (null lt)
+                  (xa-air-rt-raw-filter-forms-cached (cdr forms) visited exp-m cache (cons f acc))
+                  (let ((ec (xa-air-rt-w1n-expand-lazy-tag-cached lt cache)))
+                    (xa-air-rt-raw-filter-forms-cached (cdr forms) visited exp-m (cdr ec) (cons (car ec) acc))))))))
+        (xa-air-rt-raw-filter-forms-cached (cdr forms) visited exp-m cache (cons f acc))))))
+
+;; Retains only visited `(routine ...)` forms (expanding lazy bodies with a shared cache) plus all non-routine forms.
+(def xa-air-rt-raw-filter-forms (forms visited acc)
+  (xa-air-rt-raw-filter-forms-cached forms visited nil nil acc))
 
 ;; Reports whether target lowers runtime impl arms through the static zero-libc chain (legacy static ELF builds).
 (def xa-air-rt-static-target-p (target)
@@ -64594,10 +64608,13 @@
                  (t nil)))
          (alias-m (if (null alts) alias-m0 (cdr (xa-air-rt-standalone-jit-aliases alts nil alias-m0))))
          (bclo-tbl (xa-air-rt-bclo-table))
-         (visited (if link-mode
-                    (xa-air-rt-raw-worklist-indexed wl0 (map) alias-m body-m target bclo-tbl index)
-                    (xa-air-rt-raw-worklist wl0 (map) alias-m body-m target bclo-tbl)))
-         (kept-forms0 (xa-air-rt-raw-filter-forms forms visited nil))
+         (vis-pr (if link-mode
+                   (xa-air-rt-raw-worklist-indexed-exp wl0 (map) alias-m body-m target bclo-tbl index)
+                   (cons (xa-air-rt-raw-worklist wl0 (map) alias-m body-m target bclo-tbl) (cons nil nil))))
+         (visited (car vis-pr))
+         (exp-m (car (cdr vis-pr)))
+         (exp-cache (cdr (cdr vis-pr)))
+         (kept-forms0 (xa-air-rt-raw-filter-forms-cached forms visited exp-m exp-cache nil))
          (kept-forms (if (xa-air-rt-static-target-p target)
                        (xa-air-rt-drop-pal-data kept-forms0 (xa-air-rt-pal-data-label-set (xa-air-rt-pal-data) (map))
                          (not (null (xa-sb-get "rt_ffi_trap_msg" visited))) nil)
@@ -65041,15 +65058,15 @@
 
 ;; Compute raw runtime reachability, also recording references to non-routine labels for static-data liveness.
 ;; Tail worklist helper threading the lazy-expansion table cache across indexed raw routines.
-(def- xa-air-rt-raw-worklist-indexed-loop (wl visited alias-m body-m target bclo-tbl index cache)
+(def- xa-air-rt-raw-worklist-indexed-loop (wl visited alias-m body-m target bclo-tbl index cache exp-m)
   (if (null wl)
-    visited
+    (cons visited (cons exp-m cache))
     (let* ((sym (car wl))
            (rest (cdr wl))
            (canon (if (stringp sym) (xa-sb-get-val sym alias-m) nil))
            (key (if (null canon) sym canon)))
       (if (or (not (stringp key)) (xa-sb-has-p key visited))
-        (xa-air-rt-raw-worklist-indexed-loop rest visited alias-m body-m target bclo-tbl index cache)
+        (xa-air-rt-raw-worklist-indexed-loop rest visited alias-m body-m target bclo-tbl index cache exp-m)
         (let* ((visited1 (xa-sb-put key t visited))
                (deps (if (null canon) nil (xa-air-m4b-tmpl-deps index canon rest))))
           (cond
@@ -65057,17 +65074,30 @@
              (let* ((clo (if (and (fx>= (len key) 7) (equal (sub key 0 7) "rt_clo_"))
                            (xa-sb-get-val key bclo-tbl) nil))
                     (next (if (null clo) (xa-air-rt-tramp-deps key rest) (cons (car clo) rest))))
-               (xa-air-rt-raw-worklist-indexed-loop next visited1 alias-m body-m target bclo-tbl index cache)))
+               (xa-air-rt-raw-worklist-indexed-loop next visited1 alias-m body-m target bclo-tbl index cache exp-m)))
             (deps
-             (xa-air-rt-raw-worklist-indexed-loop (cdr deps) visited1 alias-m body-m target bclo-tbl index cache))
+             (xa-air-rt-raw-worklist-indexed-loop (cdr deps) visited1 alias-m body-m target bclo-tbl index cache exp-m))
             (t
-             (let* ((bc (xa-air-rt-w1n-expand-lazy-body-cached (xa-sb-get-val canon body-m) cache))
-                    (next (xa-air-rt-raw-scan-body (car bc) target bclo-tbl rest)))
-               (xa-air-rt-raw-worklist-indexed-loop next visited1 alias-m body-m target bclo-tbl index (cdr bc))))))))))
+             (let* ((raw-body (xa-sb-get-val canon body-m))
+                    (b0 (if (pairp raw-body) (car raw-body) nil)))
+               (if (and (pairp b0) (eq (car b0) 'xa-lazy-rt))
+                 (let* ((ec (xa-air-rt-w1n-expand-lazy-tag-cached b0 cache))
+                        (ef (car ec))
+                        (r5 (cdr (cdr (cdr (cdr (cdr ef))))))
+                        (eb (if (and (pairp r5) (pairp (car r5)) (eq (car (car r5)) 'attrs)) (cdr r5) r5))
+                        (next (xa-air-rt-raw-scan-body eb target bclo-tbl rest)))
+                   (xa-air-rt-raw-worklist-indexed-loop next visited1 alias-m body-m target bclo-tbl index (cdr ec)
+                     (if (null exp-m) nil (xa-sb-put canon ef exp-m))))
+                 (let ((next (xa-air-rt-raw-scan-body raw-body target bclo-tbl rest)))
+                   (xa-air-rt-raw-worklist-indexed-loop next visited1 alias-m body-m target bclo-tbl index cache exp-m)))))))))))
+
+;; Indexed worklist returning `(visited . (exp-m . cache))` so kept lazy routines are never expanded twice.
+(def xa-air-rt-raw-worklist-indexed-exp (wl visited alias-m body-m target bclo-tbl index)
+  (xa-air-rt-raw-worklist-indexed-loop wl visited alias-m body-m target bclo-tbl index nil (map)))
 
 ;; Indexed variant of `xa-air-rt-raw-worklist`: uses template deps when available and scans raw bodies otherwise.
 (def xa-air-rt-raw-worklist-indexed (wl visited alias-m body-m target bclo-tbl index)
-  (xa-air-rt-raw-worklist-indexed-loop wl visited alias-m body-m target bclo-tbl index nil))
+  (car (xa-air-rt-raw-worklist-indexed-loop wl visited alias-m body-m target bclo-tbl index nil nil)))
 
 ;; Filter portable data by label; only data referenced by a kept routine needs eager interning in a static ELF.
 (def xa-air-rt-raw-live-data (data visited acc)
@@ -69322,37 +69352,34 @@
 ;; past every static check. So do the c-str marshalers (rt_ffi_val_to_cstr_buf, rt_ffi_cstr_to_val), behind the gate
 ;; air-lower emits ahead of every extern-c call and ffi-callback address. ffi-ptr-add, ffi-null-ptr, ffi-ptr-null?
 ;; and the scalar marshalers only compute, compare or convert integers and floats.
-;; Raw compacted FFI routine bundle.
-(def- xa-air-rt-pal-ffi-raw ()
-  (->> (xa-air-rt-pal-ffi-expand
-         (->> (xa-air-rt-pal-ffi-fd-buffers)
-           (xa-append-fast (xa-air-rt-pal-ffi-state))
-           (xa-append-fast (xa-air-rt-pal-ffi-dot-and-allocation))))
+;; Raw unexpanded FFI routine bundle (containing both __SB__/__NUL__/__OOB__/__OVF__ and $x* shorthands).
+(def- xa-air-rt-pal-ffi-raw-unexp ()
+  (->> (xa-air-rt-pal-ffi-fd-buffers)
+    (xa-append-fast (xa-air-rt-pal-ffi-state))
+    (xa-append-fast (xa-air-rt-pal-ffi-dot-and-allocation))
     (xa-append-fast (xa-air-rt-pal-ffi-dot-norm-sse))
     (xa-append-fast (xa-air-rt-pal-ffi-dot-norm-avx))
     (xa-append-fast (xa-air-rt-pal-ffi-dot-sse))
     (xa-append-fast (xa-air-rt-pal-ffi-dot-avx))
-    (xa-append-fast
-      (xa-air-rt-pal-ffi-expand
-        (->> (xa-air-rt-pal-ffi-f64-vectors)
-          (xa-append-fast (xa-air-rt-pal-ffi-byte-memory))
-          (xa-append-fast (xa-air-rt-pal-ffi-secret-memory))
-          (xa-append-fast (xa-air-rt-pal-ffi-wide-scalars))
-          (xa-append-fast (xa-air-rt-pal-ffi-bytes-slow))
-          (xa-append-fast (xa-air-rt-pal-ffi-bytes-and-strings)))))
+    (xa-append-fast (xa-air-rt-pal-ffi-f64-vectors))
+    (xa-append-fast (xa-air-rt-pal-ffi-byte-memory))
+    (xa-append-fast (xa-air-rt-pal-ffi-secret-memory))
+    (xa-append-fast (xa-air-rt-pal-ffi-wide-scalars))
+    (xa-append-fast (xa-air-rt-pal-ffi-bytes-slow))
+    (xa-append-fast (xa-air-rt-pal-ffi-bytes-and-strings))
     (xa-append-fast (xa-air-rt-pal-ffi-errors-and-pointers))
-    (xa-append-fast (xa-air-rt-pal-ffi-expand (xa-air-rt-pal-ffi-cstr-cleanup)))
-    (xa-append-fast (xa-air-rt-pal-ffi-expand (xa-air-rt-pal-ffi-cbytes)))
-    (xa-append-fast (xa-air-rt-pal-ffi-expand (xa-air-rt-pal-ffi-strings-and-cleanup)))
+    (xa-append-fast (xa-air-rt-pal-ffi-cstr-cleanup))
+    (xa-append-fast (xa-air-rt-pal-ffi-cbytes))
+    (xa-append-fast (xa-air-rt-pal-ffi-strings-and-cleanup))
     (xa-append-fast (xa-air-rt-pal-ffi-scalars))))
 
 ;; Public export assembling all FFI routines (eagerly expanded).
 (def xa-air-rt-pal-ffi-routines ()
-  (xa-air-rt-w1n-expand-list (xa-air-rt-pal-ffi-raw) nil (xa-air-rt-w1n-stmpl) nil))
+  (xa-air-rt-w1n-expand-list (xa-air-rt-pal-ffi-expand (xa-air-rt-pal-ffi-raw-unexp)) nil (xa-air-rt-w1n-stmpl) nil))
 
-;; Lazy FFI routines keeping compacted bodies unexpanded until reachable.
+;; Lazy FFI routines deferring both pal-ffi-expand and $x* expansion until actually reachable.
 (def xa-air-rt-pal-ffi-routines-lazy ()
-  (xa-air-rt-w1n-lazy-list (xa-air-rt-pal-ffi-raw) 'w2p nil nil))
+  (xa-air-rt-w1n-lazy-list (xa-air-rt-pal-ffi-raw-unexp) 'ffi nil nil))
 
 ;; Scan the remaining JSON string with bounded word loads, then copy only after validation.
 (def- xa-air-rt-pal-ffi-json-long ()
@@ -70458,31 +70485,29 @@
           (let ((c i64 (call "rt_crc32_ieee_raw" seed (shr wp 3) n)))
             (ret (fix-word (shl (and c 4294967295) 3)))))))))
 
-;; Raw compacted FFI scan/JSON/LEB128/CRC32 tail routines.
+;; Raw unexpanded FFI scan/JSON/LEB128/CRC32 tail routines.
 (def- xa-air-rt-pal-ffi-scan-tail-raw ()
-  (->> (xa-air-rt-pal-ffi-expand
-         (->> (xa-air-rt-pal-ffi-be-f32-routines)
-           (xa-append-fast (xa-air-rt-pal-ffi-write-i64-dec-routines))
-           (xa-append-fast (xa-air-rt-pal-ffi-leb128-write-array-routines))
-           (xa-append-fast (xa-air-rt-pal-ffi-leb128-read-array-routines))
-           (xa-append-fast (xa-air-rt-pal-ffi-leb128-write-routines))
-           (xa-append-fast (xa-air-rt-pal-ffi-leb128-read-routines))
-           (xa-append-fast (xa-air-rt-pal-ffi-memeq-routines))
-           (xa-append-fast (xa-air-rt-pal-ffi-parse-i64-routines))
-           (xa-append-fast (xa-air-rt-pal-ffi-parse-f64-routines))))
+  (->> (xa-air-rt-pal-ffi-be-f32-routines)
+    (xa-append-fast (xa-air-rt-pal-ffi-write-i64-dec-routines))
+    (xa-append-fast (xa-air-rt-pal-ffi-leb128-write-array-routines))
+    (xa-append-fast (xa-air-rt-pal-ffi-leb128-read-array-routines))
+    (xa-append-fast (xa-air-rt-pal-ffi-leb128-write-routines))
+    (xa-append-fast (xa-air-rt-pal-ffi-leb128-read-routines))
+    (xa-append-fast (xa-air-rt-pal-ffi-memeq-routines))
+    (xa-append-fast (xa-air-rt-pal-ffi-parse-i64-routines))
+    (xa-append-fast (xa-air-rt-pal-ffi-parse-f64-routines))
     (xa-append-fast (xa-air-rt-pal-ffi-json-long))
-    (xa-append-fast
-      (xa-air-rt-pal-ffi-expand (xa-air-rt-pal-ffi-json-entry)))
-    (xa-append-fast
-      (xa-air-rt-pal-ffi-expand (xa-air-rt-pal-ffi-scan-slow-routines)))
-    (xa-append-fast
-      (xa-air-rt-pal-ffi-expand (xa-air-rt-pal-ffi-crc32-routines)))))
+    (xa-append-fast (xa-air-rt-pal-ffi-json-entry))
+    (xa-append-fast (xa-air-rt-pal-ffi-scan-slow-routines))
+    (xa-append-fast (xa-air-rt-pal-ffi-crc32-routines))))
 
 ;; Assemble FFI scan routines with caller-supplied tail (eager or lazy).
-(def- xa-air-rt-pal-ffi-scan-with (tail)
-  (xa-append-fast
-    (xa-air-rt-pal-ffi-expand
-      '(
+(def- xa-air-rt-pal-ffi-scan-with (head-raw tail)
+  (xa-append-fast head-raw tail))
+
+;; Raw unexpanded FFI scan head routines.
+(def- xa-air-rt-pal-ffi-scan-head-raw ()
+  '(
       ;; Internal non-overlapping raw memcpy (n in [0, 256 MiB] fits 61-bit fixnum directly); runtime callee loads before storing up to 64B.
       (routine "rt_ffi_memcpy_raw" ((d i64) (s i64) (n i64)) -> (val)
         (attrs noguard)
@@ -70585,17 +70610,18 @@
                     (store i64 dp 0 b0) (store i64 dp (- n 8) b1) (ret (fix-word (shl n 3))))))
               (tailcall "rt_ffi_memcpy_raw" d s n)))))
      ))
-    tail))
 
 ;; Public export assembling FFI scan routines (eagerly expanded).
 (def xa-air-rt-pal-ffi-scan-routines ()
   (xa-air-rt-pal-ffi-scan-with
-    (xa-air-rt-w1n-expand-list (xa-air-rt-pal-ffi-scan-tail-raw) nil (xa-air-rt-w1n-stmpl) nil)))
+    (xa-air-rt-pal-ffi-expand (xa-air-rt-pal-ffi-scan-head-raw))
+    (xa-air-rt-w1n-expand-list (xa-air-rt-pal-ffi-expand (xa-air-rt-pal-ffi-scan-tail-raw)) nil (xa-air-rt-w1n-stmpl) nil)))
 
-;; Lazy FFI scan routines keeping compacted tail bodies unexpanded until reachable.
+;; Lazy FFI scan routines deferring both pal-ffi-expand and $x* expansion until reachable.
 (def xa-air-rt-pal-ffi-scan-routines-lazy ()
   (xa-air-rt-pal-ffi-scan-with
-    (xa-air-rt-w1n-lazy-list (xa-air-rt-pal-ffi-scan-tail-raw) 'w2p nil nil)))
+    (xa-air-rt-w1n-lazy-list (xa-air-rt-pal-ffi-scan-head-raw) 'ffi nil nil)
+    (xa-air-rt-w1n-lazy-list (xa-air-rt-pal-ffi-scan-tail-raw) 'ffi nil nil)))
 
 ;;; Host lifecycle, per-thread management, and filesystem/process forms for the runtime PAL.
 
@@ -74932,7 +74958,7 @@
   (let ((nvec (if (null ntbl) nil (xa-air-rt-w1n-fill-nmap ntbl (map)))))
     (xa-air-rt-w1n-lazy-loop rs kind nvec acc)))
 
-;; Expand a single (xa-lazy-rt kind it) marker with an immutable 4-tuple cache `(smap w1n-nv w1d-nv empty-nv)`.
+;; Expand a single (xa-lazy-rt kind it) marker with an immutable 5-tuple cache `(smap w1n-nv w1d-nv empty-nv w1f-tmpls)`.
 ;; Returns `(expanded-form . updated-cache)`, building each table at most once on demand.
 (def xa-air-rt-w1n-expand-lazy-tag-cached (ltag cache)
   (let* ((kind (car (cdr ltag)))
@@ -74941,23 +74967,28 @@
          (w1n0 (if (null cache) nil (car (cdr cache))))
          (w1d0 (if (null cache) nil (car (cdr (cdr cache)))))
          (emp0 (if (null cache) nil (car (cdr (cdr (cdr cache))))))
-         (smap1 (if (null smap0) (xa-air-rt-w1n-make-smap (xa-air-rt-w1n-stmpl)) smap0))
-         (w1n1 (if (and (eq kind 'w1n) (null w1n0)) (xa-air-rt-w1n-fill-nmap (xa-air-rt-w1n-ntbl) (map)) w1n0))
-         (w1d1 (if (and (eq kind 'w1d) (null w1d0)) (xa-air-rt-w1n-fill-nmap (xa-air-rt-w1d-bytes-ntbl) (map)) w1d0))
-         (emp1 (if (and (eq kind 'w2p) (null emp0)) (map) emp0))
-         (nvec (cond
-                 ((eq kind 'w1n) w1n1)
-                 ((eq kind 'w1d) w1d1)
-                 ((eq kind 'w2p) emp1)
-                 (t (error "xa-air-rt-w1n: unknown lazy routine kind")))))
-    (cons (xa-air-rt-w1n-expand-one it nvec smap1) (list smap1 w1n1 w1d1 emp1))))
+         (w1f0 (if (null cache) nil (car (cdr (cdr (cdr (cdr cache))))))))
+    (if (eq kind 'w1f)
+      (let ((w1f1 (if (null w1f0) (xa-air-rt-w1f-tmpls) w1f0)))
+        (cons (xa-air-rt-w1f-expand-one it w1f1) (list smap0 w1n0 w1d0 emp0 w1f1)))
+      (let* ((smap1 (if (null smap0) (xa-air-rt-w1n-make-smap (xa-air-rt-w1n-stmpl)) smap0))
+             (w1n1 (if (and (eq kind 'w1n) (null w1n0)) (xa-air-rt-w1n-fill-nmap (xa-air-rt-w1n-ntbl) (map)) w1n0))
+             (w1d1 (if (and (eq kind 'w1d) (null w1d0)) (xa-air-rt-w1n-fill-nmap (xa-air-rt-w1d-bytes-ntbl) (map)) w1d0))
+             (emp1 (if (and (or (eq kind 'w2p) (eq kind 'ffi)) (null emp0)) (map) emp0))
+             (nvec (cond
+                     ((eq kind 'w1n) w1n1)
+                     ((eq kind 'w1d) w1d1)
+                     ((or (eq kind 'w2p) (eq kind 'ffi)) emp1)
+                     (t (error "xa-air-rt-w1n: unknown lazy routine kind"))))
+             (src (if (eq kind 'ffi) (xa-air-rt-pal-ffi-expand it) it)))
+        (cons (xa-air-rt-w1n-expand-one src nvec smap1) (list smap1 w1n1 w1d1 emp1 w1f0))))))
 
 ;; Expand a single (xa-lazy-rt kind it) marker into its full AIR routine form.
 (def xa-air-rt-w1n-expand-lazy-tag (ltag)
   (car (xa-air-rt-w1n-expand-lazy-tag-cached ltag nil)))
 
-;; Extract the lazy tag (xa-lazy-rt kind it) from a routine form, or return nil if already expanded.
-(def- xa-air-rt-w1n-form-lazy-tag (f)
+;; Public helper extracting the lazy tag (xa-lazy-rt kind it) from a routine form, or nil if already expanded.
+(def xa-air-rt-w1n-form-lazy-tag (f)
   (if (and (pairp f) (eq (car f) 'routine))
     (let ((r5 (cdr (cdr (cdr (cdr (cdr f)))))))
       (if (null r5)
@@ -74968,10 +74999,14 @@
           (if (and (pairp b0) (eq (car b0) 'xa-lazy-rt)) b0 nil))))
     nil))
 
+;; Cached variant of `xa-air-rt-w1n-expand-if-lazy`: returns `(expanded-form . updated-cache)`.
+(def xa-air-rt-w1n-expand-if-lazy-cached (f cache)
+  (let ((lt (xa-air-rt-w1n-form-lazy-tag f)))
+    (if (null lt) (cons f cache) (xa-air-rt-w1n-expand-lazy-tag-cached lt cache))))
+
 ;; If `f` is a lazy compact routine form, expand it into full AIR; otherwise return `f` unchanged.
 (def xa-air-rt-w1n-expand-if-lazy (f)
-  (let ((lt (xa-air-rt-w1n-form-lazy-tag f)))
-    (if (null lt) f (xa-air-rt-w1n-expand-lazy-tag lt))))
+  (car (xa-air-rt-w1n-expand-if-lazy-cached f nil)))
 
 ;; Cached variant of `xa-air-rt-w1n-expand-lazy-body`: returns `(expanded-body . updated-cache)`.
 (def xa-air-rt-w1n-expand-lazy-body-cached (b cache)
@@ -115590,30 +115625,54 @@
     (routine "rt_fbip_u8_vec_resample_v16" 8 dst hbuf hstr "rt_w1f_resample_v16" 1)
   ))
 
+;; Expand a single `w1_fd` routine item `it` on demand using `tmpls` (called by `'w1f` lazy tag expansion).
+(def xa-air-rt-w1f-expand-one (it tmpls)
+  (let ((r (if (eq (nth 3 it) '->)
+             it
+             (let ((e (xa-air-rt-w1f-find (nth 2 it) tmpls)))
+               (car (xa-air-rt-sub-rows (nth 2 e) (nth 1 e)
+                      (list (cons (nth 1 it) (cdr (cdr (cdr it))))) nil))))))
+    (xa-air-rt-w1f-walk r nil nil tmpls)))
+
+;; Public accessor returning the combined `w1_fd` template table for on-demand `'w1f` lazy expansion.
+(def xa-air-rt-w1f-tmpls ()
+  (xa-append-fast (xa-air-rt-w1f-tmpls-1) (xa-air-rt-w1f-tmpls-2)))
+
+;; Zero-body-walk lazy wrapper for `w1_fd` part lists: verbatim `(routine ... -> ...)` headers are wrapped with
+;; `(xa-lazy-rt w1f it)` without walking bodies; template-headed items expand only their 1-line routine header.
+(def- xa-air-rt-w1f-lazy-expand (parts items tmpls acc)
+  (cond
+    ((not (null items))
+     (let* ((it (car items))
+            (r (if (eq (nth 3 it) '->)
+                 (let* ((r5 (cdr (cdr (cdr (cdr (cdr it))))))
+                        (at (if (and (pairp r5) (pairp (car r5)) (eq (car (car r5)) 'attrs)) (car r5) nil))
+                        (ltag (list 'xa-lazy-rt 'w1f it)))
+                   (if (null at)
+                     (list 'routine (nth 1 it) (nth 2 it) '-> (nth 4 it) ltag)
+                     (list 'routine (nth 1 it) (nth 2 it) '-> (nth 4 it) at ltag)))
+                 (xa-air-rt-w1f-expand-one it tmpls))))
+       (xa-air-rt-w1f-lazy-expand parts (cdr items) tmpls (cons r acc))))
+    ((null parts) (reverse acc))
+    (t (xa-air-rt-w1f-lazy-expand (cdr parts) (car parts) tmpls acc))))
+
+;; Returns the 16 `w1_fd` part lists in canonical order.
+(def- xa-air-rt-w1f-parts ()
+  (list
+    (xa-air-rt-w1f-part-01) (xa-air-rt-w1f-part-02) (xa-air-rt-w1f-part-03) (xa-air-rt-w1f-part-04)
+    (xa-air-rt-w1f-part-05) (xa-air-rt-w1f-part-06) (xa-air-rt-w1f-part-07) (xa-air-rt-w1f-part-08)
+    (xa-air-rt-w1f-part-09) (xa-air-rt-w1f-part-10) (xa-air-rt-w1f-part-11) (xa-air-rt-w1f-part-12)
+    (xa-air-rt-w1f-part-13) (xa-air-rt-w1f-part-14) (xa-air-rt-w1f-part-15) (xa-air-rt-w1f-part-16)))
+
 ;; Assembles all fd I/O, CRC32C, IEEE CRC-32, Adler-32, u8-vec word/copy/fill, and R4 byte-lane routines into one flat list.
 (def xa-air-rt-w1f-routines ()
-  (let ((tmpls (xa-append-fast (xa-air-rt-w1f-tmpls-1) (xa-air-rt-w1f-tmpls-2))))
-    (xa-append-fast
-      (xa-air-rt-w1f-expand
-        (list
-          (xa-air-rt-w1f-part-01)
-            (xa-air-rt-w1f-part-02)
-            (xa-air-rt-w1f-part-03)
-            (xa-air-rt-w1f-part-04)
-            (xa-air-rt-w1f-part-05)
-            (xa-air-rt-w1f-part-06)
-            (xa-air-rt-w1f-part-07)
-            (xa-air-rt-w1f-part-08)
-            (xa-air-rt-w1f-part-09)
-            (xa-air-rt-w1f-part-10)
-            (xa-air-rt-w1f-part-11)
-            (xa-air-rt-w1f-part-12)
-            (xa-air-rt-w1f-part-13)
-            (xa-air-rt-w1f-part-14)
-            (xa-air-rt-w1f-part-15)
-            (xa-air-rt-w1f-part-16))
-        nil tmpls nil)
-      (xa-air-rt-w1r5-routines))))
+  (let ((tmpls (xa-air-rt-w1f-tmpls)))
+    (xa-append-fast (xa-air-rt-w1f-expand (xa-air-rt-w1f-parts) nil tmpls nil) (xa-air-rt-w1r5-routines))))
+
+;; Lazy variant keeping verbatim `w1_fd` routine bodies unwalked until actually reachable.
+(def xa-air-rt-w1f-routines-lazy ()
+  (let ((tmpls (xa-air-rt-w1f-tmpls)))
+    (xa-append-fast (xa-air-rt-w1f-lazy-expand (xa-air-rt-w1f-parts) nil tmpls nil) (xa-air-rt-w1r5-routines))))
 
 ;;; xa_air_rt_w1_r5.aln -- Wave 13 R5 portable SIMD codec builtins and exact scalar fallbacks
 ;;; Pure vanilla Stage-0 English32 ALIEN (xa-air-rt-w1r5-* prefix, zero non-tail self-recursion).
@@ -315154,16 +315213,23 @@ kI U2 ^ !kI0 xA8w
      t)
     (else nil)))
 
-;; True when any non-hub surviving raw routine in `ks` calls `rt_f64_box` or `rt_w1d_f64_box`.
-(def- xa-be-wasm-raw-has-f64-prod-p (ks body-m td bclo-tbl)
+;; True when any non-hub surviving raw routine in `ks` calls `rt_f64_box` or `rt_w1d_f64_box` (threading a shared lazy cache).
+(def- xa-be-wasm-raw-has-f64-prod-loop (ks body-m td bclo-tbl cache)
   (if (null ks)
     nil
     (let* ((nm (car ks))
-           (bh (if (xa-be-wasm-generic-f64-hub-p nm) nil (xa-sb-get nm body-m)))
-           (refs (if (null bh) nil (xa-air-rt-raw-scan-body (xa-air-rt-w1n-expand-lazy-body (cdr bh)) td bclo-tbl nil))))
-      (if (or (xa-air-v-in-list-p "rt_f64_box" refs) (xa-air-v-in-list-p "rt_w1d_f64_box" refs))
-        t
-        (xa-be-wasm-raw-has-f64-prod-p (cdr ks) body-m td bclo-tbl)))))
+           (bh (if (xa-be-wasm-generic-f64-hub-p nm) nil (xa-sb-get nm body-m))))
+      (if (null bh)
+        (xa-be-wasm-raw-has-f64-prod-loop (cdr ks) body-m td bclo-tbl cache)
+        (let* ((bc (xa-air-rt-w1n-expand-lazy-body-cached (cdr bh) cache))
+               (refs (xa-air-rt-raw-scan-body (car bc) td bclo-tbl nil)))
+          (if (or (xa-air-v-in-list-p "rt_f64_box" refs) (xa-air-v-in-list-p "rt_w1d_f64_box" refs))
+            t
+            (xa-be-wasm-raw-has-f64-prod-loop (cdr ks) body-m td bclo-tbl (cdr bc))))))))
+
+;; Wrapper calling `xa-be-wasm-raw-has-f64-prod-loop` with an empty initial lazy-expansion cache.
+(def- xa-be-wasm-raw-has-f64-prod-p (ks body-m td bclo-tbl)
+  (xa-be-wasm-raw-has-f64-prod-loop ks body-m td bclo-tbl nil))
 
 ;; Set capability key `k` in `m` when already set or any runtime producer in `prods` survived in `rt-set`.
 (def- xa-be-wasm-cap-or-rt (m k prods rt-set)
@@ -315226,7 +315292,9 @@ kI U2 ^ !kI0 xA8w
                       (not (null (get c11 "has-f64v")))
                       (not (null (get c11 "has-f32v")))
                       (and (or (not (null (get visited "rt_f64_box"))) (not (null (get visited "rt_w1d_f64_box"))))
-                           (xa-be-wasm-raw-has-f64-prod-p (map-keys visited) body-m td bclo-tbl)))))
+                           (xa-be-wasm-raw-has-f64-prod-p
+                             (map-fold (lambda (acc k _v) (cons k acc)) nil visited)
+                             body-m td bclo-tbl)))))
     (if has-f64 (put c11 "has-f64" t) c11)))
 
 ;; Overlay Alien-S routine forms `forms` onto `(list body-m alias-m sigs lbl-m form-m ovr-set)`.
@@ -315366,30 +315434,44 @@ kI U2 ^ !kI0 xA8w
         nil))))
 
 ;; Filter routine forms in `forms` to those visited in `vis` and matching `want-ovr` membership in `ovr-set`.
-(def- xa-be-wasm-pick-forms (forms vis ovr-set want-ovr acc)
+(def- xa-be-wasm-pick-forms-loop (forms vis ovr-set want-ovr cache acc)
   (if (null forms)
     (reverse acc)
     (let ((f (car forms)))
       (if (and (pairp f) (equal (xa-air-rt-kw-str (car f)) "routine"))
         (let* ((nm (xa-air-rt-routine-name f))
                (keep (and (not (null (get vis nm))) (eq (not (null (get ovr-set nm))) want-ovr))))
-          (xa-be-wasm-pick-forms (cdr forms) vis ovr-set want-ovr
-            (if keep (cons (xa-air-rt-w1n-expand-if-lazy f) acc) acc)))
-        (xa-be-wasm-pick-forms (cdr forms) vis ovr-set want-ovr acc)))))
+          (if keep
+            (let ((ec (xa-air-rt-w1n-expand-if-lazy-cached f cache)))
+              (xa-be-wasm-pick-forms-loop (cdr forms) vis ovr-set want-ovr (cdr ec) (cons (car ec) acc)))
+            (xa-be-wasm-pick-forms-loop (cdr forms) vis ovr-set want-ovr cache acc)))
+        (xa-be-wasm-pick-forms-loop (cdr forms) vis ovr-set want-ovr cache acc)))))
+
+;; Pick visited non-override or override routine forms with a shared lazy-expansion cache.
+(def- xa-be-wasm-pick-forms (forms vis ovr-set want-ovr acc)
+  (xa-be-wasm-pick-forms-loop forms vis ovr-set want-ovr nil acc))
 
 ;; Collect visited own/override forms from `form-m` in deterministic order `names` (deduplicated via `seen`).
-(def- xa-be-wasm-pick-own (names vis form-m seen acc)
+(def- xa-be-wasm-pick-own-loop (names vis form-m seen cache acc)
   (if (null names)
     (reverse acc)
     (let ((nm (car names)))
       (if (or (null (get vis nm)) (not (null (get seen nm))))
-        (xa-be-wasm-pick-own (cdr names) vis form-m seen acc)
+        (xa-be-wasm-pick-own-loop (cdr names) vis form-m seen cache acc)
         (let ((f (get form-m nm)))
-          (xa-be-wasm-pick-own (cdr names) vis form-m (put seen nm t) (if (null f) acc (cons (xa-air-rt-w1n-expand-if-lazy f) acc))))))))
+          (if (null f)
+            (xa-be-wasm-pick-own-loop (cdr names) vis form-m (put seen nm t) cache acc)
+            (let ((ec (xa-air-rt-w1n-expand-if-lazy-cached f cache)))
+              (xa-be-wasm-pick-own-loop (cdr names) vis form-m (put seen nm t) (cdr ec) (cons (car ec) acc)))))))))
 
-;; True when maps `m1` and `m2` contain the exact same key set (used for monotonic fixpoint convergence).
+;; Wrapper calling `xa-be-wasm-pick-own-loop` with an empty initial lazy-expansion cache.
+(def- xa-be-wasm-pick-own (names vis form-m seen acc)
+  (xa-be-wasm-pick-own-loop names vis form-m seen nil acc))
+
+;; True when maps `m1` and `m2` contain the exact same key set (expected O(K) unordered `map-fold`, zero `map-keys` sort).
 (def- xa-be-wasm-map-eq-p (m1 m2)
-  (and (fx= (map-len m1) (map-len m2)) (xa-be-wasm-nf-all-in-p (map-keys m1) m2)))
+  (and (fx= (map-len m1) (map-len m2))
+       (map-fold (lambda (ok k _v) (and ok (not (null (get m2 k))))) t m1)))
 
 ;; Compute exact raw-shaking roots for one fixpoint iteration given base `roots`, current `caps`, and previous `vis`.
 (def- xa-be-wasm-rt-iter-roots (roots caps vis)
