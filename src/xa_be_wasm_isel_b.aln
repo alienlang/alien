@@ -675,14 +675,11 @@
 
 ;; Ops the lowering dispatcher implements (used by the fail-closed pre-scan).
 (def xa-be-wasm-op-supported-p (op)
-  (or (equal op "h.const") (equal op "h.refine") (equal op "h.clo.new") (equal op "h.arena.enter")
-      (equal op "h.arena.exit") (equal op "h.mv.call")
-      (equal op "call") (equal op "call.u") (equal op "call.rt") (equal op "call.clo")
-      (equal op "call.ext") (equal op "call.ext.raw")
-      (equal op "v.load") (equal op "v.store") (equal op "v.zeroupper") (xa-be-wasm-simd-op-p op)
+  (or (xa-set-has op " h.const h.refine h.clo.new h.arena.enter h.arena.exit h.mv.call call call.u call.rt call.clo call.ext call.ext.raw v.load v.store v.zeroupper ")
+      (xa-be-wasm-simd-op-p op)
       (and (fx>= (len op) 2) (equal (sub op 0 2) "l.")
-           (not (null (xa-air-op-info op))) (not (equal op "l.alloca.dyn"))
-           (not (equal op "l.load.vol")) (not (equal op "l.store.vol")) (not (equal op "l.isa")))))
+           (not (null (xa-air-op-info op)))
+           (not (xa-set-has op " l.alloca.dyn l.load.vol l.store.vol l.isa ")))))
 
 ;; Return an "unsupported on wasm32" message for the first unsupported construct of a function, or nil.
 (def xa-be-wasm-fn-unsup (fn mc)
