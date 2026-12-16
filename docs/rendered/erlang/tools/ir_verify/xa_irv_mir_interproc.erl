@@ -5561,14 +5561,17 @@ xav_a64_tcf_has_sa_p(Tcf) ->
         false -> nil
     end.
 
-%% Format diagnostic when static-label-tainted input mask `hit` (bits 0..7 GPR, bit 8 FP, bit 9 TC) enters `who`.
+%% Format diagnostic when static-label-tainted input mask `hit` (bits 0..7 GPR, 8 FP, 9 TC, 19..27 CS GPR) enters `who`.
 % -spec xav_a64_sa_sink_msg(integer(), string(), string(), integer()) -> string().
 xav_a64_sa_sink_msg(Hit, Who, FnName, Idx) ->
     (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden static code/data label address passed in " ++ case (not ((Hit band 255) =:= 0)) of
     true -> ("x" ++ al_str(xav_a64_first_bit((Hit band 255), 0)));
-    false -> case (not ((Hit band 256) =:= 0)) of
-        true -> "fp";
-        false -> "tc"
+    false -> case (not ((Hit band 267911168) =:= 0)) of
+        true -> ("x" ++ al_str(xav_a64_first_bit((Hit band 267911168), 0)));
+        false -> case (not ((Hit band 256) =:= 0)) of
+            true -> "fp";
+            false -> "tc"
+        end
     end
 end ++ " to " ++ Who ++ " (stores through parameter)").
 
@@ -5744,7 +5747,7 @@ xav_a64_p_set_mask(Wm, V, P0, P1, P2, P3, P4, P5) ->
             xav_a64_p_set_mask((Wm band al_wrap((Wm - 1))), V, Q0, Q1, Q2, Q3, Q4, Q5)
     end.
 
-%% Read 12-bit provenance of FP register `d` (0..31) from `(fp0, fp1, fph)`.
+%% Read 12-bit provenance of FP register `d` (0..31) from `(fp0, fp1, fph)` (fph[32..47] tracks `d8..d15`).
 % -spec xav_a64_fp_get(integer(), integer(), integer(), integer()) -> integer().
 xav_a64_fp_get(D, Fp0, Fp1, Fph) ->
     case ((D < 0) orelse (D >= 32)) of
@@ -5754,7 +5757,13 @@ xav_a64_fp_get(D, Fp0, Fp1, Fph) ->
             false -> case (D < 8) of
                 true -> ((Fp1 bsr (al_wrap((al_wrap((D - 5)) * 12)) band 63)) band 4095);
                 false -> case (D < 16) of
-                    true -> ((Fp1 bsr 48) band 4095);
+                    true -> (case ((Fph band xav_bit(al_wrap((D + 24)))) =:= 0) of
+    true -> 0;
+    false -> ((Fp1 bsr 48) band 4095)
+end bor case ((Fph band xav_bit(al_wrap((D + 32)))) =:= 0) of
+    true -> 0;
+    false -> 256
+end);
                     false -> (case ((Fph band xav_bit(al_wrap((D - 16)))) =:= 0) of
     true -> 0;
     false -> ((Fp1 bsr 36) band 4095)
@@ -5793,13 +5802,17 @@ xav_a64_fp_set(D, V, Fp0, Fp1, Fph) ->
             false -> case (D < 8) of
                 true -> {values, Fp0, xav_a64_p_put_w(Fp1, al_wrap((D - 5)), V), Fph};
                 false -> case (D < 16) of
-                    true -> {values, Fp0, (Fp1 bor al_wrap(((V band 4095) bsl 48))), Fph};
-                    false -> Gb = xav_bit(al_wrap((D - 16))),
-                    Ib = xav_bit(D),
-                    H0 = (Fph band (Ib bxor 4294967295)),
+                    true -> Gb = xav_bit(al_wrap((D + 24))),
+                    H0 = (Fph band (xav_bit(al_wrap((D + 32))) bxor 281474976710655)),
                     case (V =:= 0) of
-                        true -> {values, Fp0, Fp1, (H0 band (Gb bxor 4294967295))};
-                        false -> {values, Fp0, (Fp1 bor al_wrap(((V band 4095) bsl 36))), (H0 bor Gb)}
+                        true -> {values, Fp0, Fp1, (H0 band (Gb bxor 281474976710655))};
+                        false -> {values, Fp0, (Fp1 bor al_wrap(((V band 4095) bsl 48))), (H0 bor Gb)}
+                    end;
+                    false -> Gb_1 = xav_bit(al_wrap((D - 16))),
+                    H0_1 = (Fph band (xav_bit(D) bxor 281474976710655)),
+                    case (V =:= 0) of
+                        true -> {values, Fp0, Fp1, (H0_1 band (Gb_1 bxor 281474976710655))};
+                        false -> {values, Fp0, (Fp1 bor al_wrap(((V band 4095) bsl 36))), (H0_1 bor Gb_1)}
                     end
                 end
             end
@@ -5817,16 +5830,19 @@ xav_a64_fp_set_mask(Dm, V, Fp0, Fp1, Fph) ->
             xav_a64_fp_set_mask((Dm band al_wrap((Dm - 1))), V, Q0, Q1, Qh)
     end.
 
-%% Union of all caller-saved FP provenances (`d0..d7` and active `d16..d31`) for passing `fp-in` into a callee.
+%% Union of all FP provenances (`d0..d7`, `d8..d15`, and `d16..d31`) for passing `fp-in` into a callee.
 % -spec xav_a64_fp_caller_union(integer(), integer(), integer()) -> integer().
 xav_a64_fp_caller_union(Fp0, Fp1, Fph) ->
     ((Fp0 band 4095) bor (((Fp0 bsr 12) band 4095) bor (((Fp0 bsr 24) band 4095) bor (((Fp0 bsr 36) band 4095) bor (((Fp0 bsr 48) band 4095) bor ((Fp1 band 4095) bor (((Fp1 bsr 12) band 4095) bor (((Fp1 bsr 24) band 4095) bor (case ((Fph band 65535) =:= 0) of
     true -> 0;
     false -> ((Fp1 bsr 36) band 4095)
-end bor case ((Fph bsr 16) =:= 0) of
+end bor (case (((Fph bsr 32) band 255) =:= 0) of
+    true -> 0;
+    false -> ((Fp1 bsr 48) band 4095)
+end bor case ((((Fph bsr 16) band 65535) bor ((Fph bsr 40) band 255)) =:= 0) of
     true -> 0;
     false -> 256
-end))))))))).
+end)))))))))).
 
 %% Apply a 10-bit callee input dependency mask `dep` to caller's current `(p0, p1, afp, atc)` -> 12-bit provenance.
 % -spec xav_a64_sa_apply_dep(integer(), integer(), integer(), integer(), integer()) -> integer().

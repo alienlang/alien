@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 215 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 222 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4925,15 +4925,706 @@ function xavA64GcMvCallFix(dsts, i, cm, acc) {
   }
 }
 
+/** Find index of `(lbl lbl)` in `imap[k..n)` matching label key `lbl` (`-1` if not found). */
+// local
+/** @param {readonly unknown[]} imap @param {bigint} k @param {bigint} n @param {string} lbl @returns {bigint} */
+function xavA64BcsFindLbl(imap, k, n, lbl) {
+  if ((k >= n)) {
+    return -1n;
+  } else if ((al_eq(head(al_at(imap, k)), sym("lbl")) && al_equal(xavLblKey(xavI1(al_at(imap, k))), lbl))) {
+    return k;
+  } else {
+    return xavA64BcsFindLbl(imap, al_wrap((k + 1n)), n, lbl);
+  }
+}
+
+/** Extract normalized label key of control-transfer instruction `ins`, or nil. */
+// local
+/** @param {readonly unknown[]} ins @returns {(string | null)} */
+function xavA64BcsBrTgt(ins) {
+  const tg = (() => {
+    switch (head(ins)) {
+      case sym("b"):
+      case sym("b-far"):
+      {
+        return xavI1(ins);
+      }
+      case sym("bcond"):
+      case sym("bcond-far"):
+      case sym("cbz"):
+      case sym("cbz-far"):
+      case sym("cbnz"):
+      case sym("cbnz-far"):
+      {
+        return xavI2(ins);
+      }
+      case sym("tbz"):
+      case sym("tbz-far"):
+      case sym("tbnz"):
+      case sym("tbnz-far"):
+      {
+        return xavI3(ins);
+      }
+      default:
+      {
+        return null;
+      }
+    }
+  })();
+  if ((tg === null)) {
+    return null;
+  } else {
+    const k = xavLblKey(tg);
+    if (stringp(k)) {
+      return k;
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Build `(values ok lbl-to-bstart)` over `imap[k..n)`; returns `ok = nil` (fail closed) on any indirect `br`. */
+// local
+/** @param {readonly unknown[]} imap @param {bigint} k @param {bigint} n @param {XaiStrIntMap} acc @returns {[boolean, XaiStrIntMap]} */
+function xavA64BcsLblMap(imap, k, n, acc) {
+  if ((k >= n)) {
+    return [true, acc];
+  } else {
+    const ins = al_at(imap, k);
+    const op = head(ins);
+    if (al_eq(op, sym("br"))) {
+      return [null, acc];
+    } else if (al_eq(op, sym("lbl"))) {
+      return xavA64BcsLblMap(imap, al_wrap((k + 1n)), n, mapPut(acc, xavLblKey(xavI1(ins)), al_wrap((k + 1n))));
+    } else {
+      return xavA64BcsLblMap(imap, al_wrap((k + 1n)), n, acc);
+    }
+  }
+}
+
+/** True when any `(adr-lbl|adr-lbl-add _ lbl ...)` in `imap[k..n)` takes the address of a local label in `lmap`. */
+// local
+/** @param {readonly unknown[]} imap @param {bigint} k @param {bigint} n @param {XaiStrIntMap} lmap @returns {boolean} */
+function xavA64BcsHasAtakenP(imap, k, n, lmap) {
+  if ((k >= n)) {
+    return null;
+  } else {
+    const ins = al_at(imap, k);
+    const op = head(ins);
+    if ((al_truthy((() => {
+        switch (op) {
+          case sym("adr-lbl"):
+          case sym("adr-lbl-add"):
+          {
+            return true;
+          }
+          default:
+          {
+            return null;
+          }
+        }
+      })()) &&
+      lmap.has(xavLblKey(xavI2(ins))))) {
+      return true;
+    } else {
+      return xavA64BcsHasAtakenP(imap, al_wrap((k + 1n)), n, lmap);
+    }
+  }
+}
+
+/** One backward reachability sweep over `imap[k..n)`, adding block start `s` to `reach` whenever it can reach `reach`. */
+// local
+/** @param {readonly unknown[]} imap @param {bigint} k @param {bigint} n @param {bigint} s @param {XaiStrIntMap} lmap @param {XaiIntIntMap} reach @param {boolean} chg @returns {[XaiIntIntMap, boolean]} */
+function xavA64BcsReachSweep(imap, k, n, s, lmap, reach, chg) {
+  if ((k >= n)) {
+    return [reach, chg];
+  } else {
+    const ins = al_at(imap, k);
+    const op = head(ins);
+    const tg = xavA64BcsBrTgt(ins);
+    const hitBr = (
+      (!(tg === null))
+        ? (
+          (!reach.has(s))
+            ? (() => {
+              const ts = al_map_get_or(lmap, tg, -1n);
+              return (al_bool((ts >= 0n)) && al_bool(reach.has(ts)));
+            })()
+            : null
+        )
+        : null
+    );
+    const hitFt = (al_eq(op, sym("lbl")) && (al_bool((!reach.has(s))) && al_bool(reach.has(al_wrap((k + 1n))))));
+    const hit = (al_truthy(hitBr) ? hitBr : hitFt);
+    const r1 = (al_truthy(hit) ? mapPut(reach, s, 1n) : reach);
+    const c1 = (al_truthy(chg) ? chg : hit);
+    const ns = (
+      al_truthy((() => {
+        switch (op) {
+          case sym("lbl"):
+          case sym("b"):
+          case sym("b-far"):
+          case sym("ret"):
+          case sym("br"):
+          case sym("brk"):
+          {
+            return true;
+          }
+          default:
+          {
+            return null;
+          }
+        }
+      })())
+        ? al_wrap((k + 1n))
+        : s
+    );
+    return xavA64BcsReachSweep(imap, al_wrap((k + 1n)), n, ns, lmap, r1, c1);
+  }
+}
+
+/** Fixed-point backward reachability to `bstart`: returns set of block starts that can reach `bstart`, or `nil` (all blocks). */
+// local
+/** @param {readonly unknown[]} imap @param {bigint} n @param {XaiStrIntMap} lmap @param {XaiIntIntMap} reach @param {bigint} fuel @returns {(XaiIntIntMap | null)} */
+function xavA64BcsReachFp(imap, n, lmap, reach, fuel) {
+  if ((fuel <= 0n)) {
+    return null;
+  } else {
+    const [r1, chg] = xavA64BcsReachSweep(imap, 0n, n, 0n, lmap, reach, null);
+    if ((!al_truthy(chg))) {
+      return r1;
+    } else {
+      return xavA64BcsReachFp(imap, n, lmap, r1, al_wrap((fuel - 1n)));
+    }
+  }
+}
+
+/** Compute `(values lmap reach)` of local labels and block starts able to reach `bstart` (`reach = nil` fails closed to all). */
+// local
+/** @param {readonly unknown[]} imap @param {bigint} n @param {bigint} bstart @returns {[XaiStrIntMap, (XaiIntIntMap | null)]} */
+function xavA64BcsReachInfo(imap, n, bstart) {
+  const [ok, lmap] = xavA64BcsLblMap(imap, 0n, n, new Map());
+  if (((!al_truthy(ok)) || al_truthy(xavA64BcsHasAtakenP(imap, 0n, n, lmap)))) {
+    return [lmap, null];
+  } else {
+    return [lmap, xavA64BcsReachFp(imap, n, lmap, mapPut(new Map(), bstart, 1n), 64n)];
+  }
+}
+
 /**
- * Scan prologue/preheader `imap[k..lim)` tracking regs/slots holding `rstr` (`sp` set: reg `0..29` or `1000-off` for
- * `[x29+off]`) and regs/slots holding `sat_sub([rstr + 6], slack)` (`lm` map: key -> slack `>= 0`).
+ * First CFG cut (`lbl`, `b`, `b-far`, `ret`, `br`, `brk`, or conditional branch whose target can reach `idx`) at or
+ * after `k` in `imap` (`n` if none), ensuring `[1..ecut)` strictly dominates `idx`.
  */
 // local
-/** @param {readonly unknown[]} imap @param {bigint} k @param {bigint} lim @param {XaiIntIntMap} sp @param {XaiIntIntMap} lm @returns {XaiIntIntMap} */
-function xavA64BcsScanLen(imap, k, lim, sp, lm) {
+/** @param {readonly unknown[]} imap @param {bigint} k @param {bigint} n @param {XaiStrIntMap} lmap @param {(XaiIntIntMap | null)} reach @returns {bigint} */
+function xavA64BcsEntryCut(imap, k, n, lmap, reach) {
+  if ((k >= n)) {
+    return n;
+  } else {
+    const ins = al_at(imap, k);
+    const op = head(ins);
+    if (al_truthy((() => {
+      switch (op) {
+        case sym("lbl"):
+        case sym("b"):
+        case sym("b-far"):
+        case sym("ret"):
+        case sym("br"):
+        case sym("brk"):
+        {
+          return true;
+        }
+        default:
+        {
+          return null;
+        }
+      }
+    })())) {
+      return k;
+    } else if (al_truthy((() => {
+      switch (op) {
+        case sym("bcond"):
+        case sym("bcond-far"):
+        case sym("cbz"):
+        case sym("cbz-far"):
+        case sym("cbnz"):
+        case sym("cbnz-far"):
+        case sym("tbz"):
+        case sym("tbz-far"):
+        case sym("tbnz"):
+        case sym("tbnz-far"):
+        {
+          return true;
+        }
+        default:
+        {
+          return null;
+        }
+      }
+    })())) {
+      const tg = xavA64BcsBrTgt(ins);
+      if ((stringp(tg) && al_truthy(xavA64TrapLblP(tg)))) {
+        return xavA64BcsEntryCut(imap, al_wrap((k + 1n)), n, lmap, reach);
+      } else if (((reach === null) || (tg === null))) {
+        return k;
+      } else {
+        const ts = al_map_get_or(lmap, tg, -1n);
+        if (((ts >= 0n) && (!reach.has(ts)))) {
+          return xavA64BcsEntryCut(imap, al_wrap((k + 1n)), n, lmap, reach);
+        } else {
+          return k;
+        }
+      }
+    } else {
+      return xavA64BcsEntryCut(imap, al_wrap((k + 1n)), n, lmap, reach);
+    }
+  }
+}
+
+/** First instruction of the basic block containing `idx` (right after nearest prior CFG cut, or `0`). */
+// local
+/** @param {readonly unknown[]} imap @param {bigint} k @returns {bigint} */
+function xavA64BcsBlkStart(imap, k) {
+  if ((k <= 0n)) {
+    return 0n;
+  } else if (al_truthy((() => {
+    switch (head(al_at(imap, al_wrap((k - 1n))))) {
+      case sym("lbl"):
+      case sym("b"):
+      case sym("b-far"):
+      case sym("ret"):
+      case sym("br"):
+      case sym("brk"):
+      {
+        return true;
+      }
+      default:
+      {
+        return null;
+      }
+    }
+  })())) {
+    return k;
+  } else {
+    return xavA64BcsBlkStart(imap, al_wrap((k - 1n)));
+  }
+}
+
+/** True when any instruction in `imap[k..lim)` writes GPR `r` (or calls `bl`/`blr` when `r < 19`). */
+// local
+/** @param {readonly unknown[]} imap @param {bigint} k @param {bigint} lim @param {bigint} r @returns {boolean} */
+function xavA64BcsRegWrittenP(imap, k, lim, r) {
   if ((k >= lim)) {
+    return null;
+  } else {
+    const ins = al_at(imap, k);
+    const op = head(ins);
+    if (((r < 19n) &&
+      al_truthy((() => {
+        switch (op) {
+          case sym("bl"):
+          case sym("blr"):
+          {
+            return true;
+          }
+          default:
+          {
+            return null;
+          }
+        }
+      })()))) {
+      return true;
+    } else if ((!((xavA64GprWriteMask(ins) & xavBit(r)) === 0n))) {
+      return true;
+    } else {
+      return xavA64BcsRegWrittenP(imap, al_wrap((k + 1n)), lim, r);
+    }
+  }
+}
+
+/** True when any instruction in `imap[k..lim)` inside a block in `reach` writes GPR `r` (or calls when `r < 19`). */
+// local
+/** @param {readonly unknown[]} imap @param {bigint} k @param {bigint} lim @param {bigint} s @param {bigint} r @returns {boolean} */
+function xavA64BcsRegWrittenReachP(imap, k, lim, s, reach, r) {
+  if ((k >= lim)) {
+    return null;
+  } else {
+    const ins = al_at(imap, k);
+    const op = head(ins);
+    const ns = (
+      al_truthy((() => {
+        switch (op) {
+          case sym("lbl"):
+          case sym("b"):
+          case sym("b-far"):
+          case sym("ret"):
+          case sym("br"):
+          case sym("brk"):
+          {
+            return true;
+          }
+          default:
+          {
+            return null;
+          }
+        }
+      })())
+        ? al_wrap((k + 1n))
+        : s
+    );
+    const live = (al_bool((reach === null)) || al_bool(reach.has(s)));
+    if ((al_truthy(live) &&
+      (r < 19n) &&
+      al_truthy((() => {
+        switch (op) {
+          case sym("bl"):
+          case sym("blr"):
+          {
+            return true;
+          }
+          default:
+          {
+            return null;
+          }
+        }
+      })()))) {
+      return true;
+    } else if ((al_truthy(live) && (!((xavA64GprWriteMask(ins) & xavBit(r)) === 0n)))) {
+      return true;
+    } else {
+      return xavA64BcsRegWrittenReachP(imap, al_wrap((k + 1n)), lim, ns, reach, r);
+    }
+  }
+}
+
+/** Compute transitive bitmask of GPRs (`0..30`, plus bit 31 = `sp`) that may ever hold a frame/stack pointer alias in `imap`. */
+// local
+/** @param {readonly unknown[]} imap @param {bigint} k @param {bigint} n @param {bigint} fm @returns {bigint} */
+function xavA64BcsFaSweep(imap, k, n, fm) {
+  if ((k >= n)) {
+    return fm;
+  } else {
+    const ins = al_at(imap, k);
+    const rm = xavA64GprValReadMask(ins);
+    const wm = xavA64GprWriteMask(ins);
+    const nf = (((!(wm === 0n)) && (!((rm & fm) === 0n))) ? (fm | wm) : fm);
+    return xavA64BcsFaSweep(imap, al_wrap((k + 1n)), n, nf);
+  }
+}
+
+/** Fixed-point closure of `{x29, sp}` frame/stack pointer alias GPRs in `imap` (used so heap stores never wipe frame slots). */
+// local
+/** @param {readonly unknown[]} imap @param {bigint} n @param {bigint} fm @param {bigint} fuel @returns {bigint} */
+function xavA64BcsFaMask(imap, n, fm, fuel) {
+  if ((fuel <= 0n)) {
+    return 4294967295n;
+  } else {
+    const nf = xavA64BcsFaSweep(imap, 1n, n, fm);
+    if ((nf === fm)) {
+      return fm;
+    } else {
+      return xavA64BcsFaMask(imap, n, nf, al_wrap((fuel - 1n)));
+    }
+  }
+}
+
+/** True when any frame/stack-aliased store in `imap[k..lim)` may overwrite frame slot `[x29 + off .. off + 8)`. */
+// local
+/** @param {readonly unknown[]} imap @param {bigint} k @param {bigint} lim @param {bigint} off @param {bigint} fm @returns {boolean} */
+function xavA64BcsSlotWrittenP(imap, k, lim, off, fm) {
+  if ((k >= lim)) {
+    return null;
+  } else {
+    const ins = al_at(imap, k);
+    const sp = xavA64CspStoreSpan(ins);
+    if ((pairp(sp) && al_equal(head(sp), 29n))) {
+      if (((head(tail(sp)) < al_wrap((off + 8n))) && (tail(tail(sp)) > off))) {
+        return true;
+      } else {
+        return xavA64BcsSlotWrittenP(imap, al_wrap((k + 1n)), lim, off, fm);
+      }
+    } else if ((pairp(sp) &&
+      al_truthy(fixnump(head(sp))) &&
+      (head(sp) >= 0n) &&
+      (head(sp) <= 31n) &&
+      (!((fm & xavBit(head(sp))) === 0n)))) {
+      return true;
+    } else {
+      return xavA64BcsSlotWrittenP(imap, al_wrap((k + 1n)), lim, off, fm);
+    }
+  }
+}
+
+/** Delete all stack-slot keys `>= 1000` from `m` (conservative invalidation on non-x29 stores). */
+// local
+/** @param {readonly unknown[]} ks @param {XaiIntIntMap} m @returns {XaiIntIntMap} */
+function xavA64BcsDelSlots(ks, m) {
+  if ((ks === null)) {
+    return m;
+  } else {
+    const k = head(ks);
+    return xavA64BcsDelSlots(tail(ks), ((k >= 1000n) ? mapDel(m, k) : m));
+  }
+}
+
+/** Delete stack-slot keys in `m` overlapping `[lo, hi)` (where key `1000 - off` tracks `[x29 + off .. off + 8)`). */
+// local
+/** @param {readonly unknown[]} ks @param {XaiIntIntMap} m @param {bigint} lo @param {bigint} hi @returns {XaiIntIntMap} */
+function xavA64BcsDelSlotOv(ks, m, lo, hi) {
+  if ((ks === null)) {
+    return m;
+  } else {
+    const k = head(ks);
+    if (((k >= 1000n) &&
+      al_truthy((() => {
+        const off = al_wrap((1000n - k));
+        return (al_bool((off < hi)) && al_bool((al_wrap((off + 8n)) > lo)));
+      })()))) {
+      return xavA64BcsDelSlotOv(tail(ks), mapDel(m, k), lo, hi);
+    } else {
+      return xavA64BcsDelSlotOv(tail(ks), m, lo, hi);
+    }
+  }
+}
+
+/** Invalidate any `m` entry overwritten by a frame/stack store `ins` (exact overlap on `x29`, drop all slots on `fm` alias). */
+// local
+/** @param {readonly unknown[]} ins @param {bigint} fm @param {XaiIntIntMap} m @returns {XaiIntIntMap} */
+function xavA64BcsKillStore(ins, fm, m) {
+  const sp = xavA64CspStoreSpan(ins);
+  if ((pairp(sp) && al_equal(head(sp), 29n))) {
+    return xavA64BcsDelSlotOv(mapKeys(m), m, head(tail(sp)), tail(tail(sp)));
+  } else if ((pairp(sp) &&
+    al_truthy(fixnump(head(sp))) &&
+    (head(sp) >= 0n) &&
+    (head(sp) <= 31n) &&
+    (!((fm & xavBit(head(sp))) === 0n)))) {
+    return xavA64BcsDelSlots(mapKeys(m), m);
+  } else {
+    return m;
+  }
+}
+
+/** Intersect two `sp` or `lm` maps (keeping keys present in both with `min` slack). */
+// local
+/** @param {readonly unknown[]} ks @param {XaiIntIntMap} a @param {XaiIntIntMap} b @param {XaiIntIntMap} acc @returns {XaiIntIntMap} */
+function xavA64BcsMapInter(ks, a, b, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const k = head(ks);
+    if ((!b.has(k))) {
+      return xavA64BcsMapInter(tail(ks), a, b, acc);
+    } else {
+      const va = (a.get(k) ?? null);
+      const vb = (b.get(k) ?? null);
+      return xavA64BcsMapInter(tail(ks), a, b, mapPut(acc, k, ((va < vb) ? va : vb)));
+    }
+  }
+}
+
+/**
+ * Scan end `e` of a straight-line shrink-wrapped prologue branch starting at `k` (`-1` if it hits `idx`, a non-dead
+ * branch, or doesn't end in `b`/`b-far`).
+ */
+// local
+/** @param {readonly unknown[]} imap @param {bigint} k @param {bigint} n @param {bigint} idx @param {XaiStrIntMap} lmap @param {(XaiIntIntMap | null)} reach @returns {bigint} */
+function xavA64BcsSwEnd(imap, k, n, idx, lmap, reach) {
+  if (((k >= n) || (k === idx))) {
+    return -1n;
+  } else {
+    const ins = al_at(imap, k);
+    const op = head(ins);
+    if (al_truthy((() => {
+      switch (op) {
+        case sym("b"):
+        case sym("b-far"):
+        {
+          return true;
+        }
+        default:
+        {
+          return null;
+        }
+      }
+    })())) {
+      return k;
+    } else if (al_truthy((() => {
+      switch (op) {
+        case sym("lbl"):
+        case sym("ret"):
+        case sym("br"):
+        case sym("brk"):
+        case sym("bl"):
+        case sym("blr"):
+        {
+          return true;
+        }
+        default:
+        {
+          return null;
+        }
+      }
+    })())) {
+      return -1n;
+    } else if (al_truthy((() => {
+      switch (op) {
+        case sym("bcond"):
+        case sym("bcond-far"):
+        case sym("cbz"):
+        case sym("cbz-far"):
+        case sym("cbnz"):
+        case sym("cbnz-far"):
+        case sym("tbz"):
+        case sym("tbz-far"):
+        case sym("tbnz"):
+        case sym("tbnz-far"):
+        {
+          return true;
+        }
+        default:
+        {
+          return null;
+        }
+      }
+    })())) {
+      const tg = xavA64BcsBrTgt(ins);
+      if ((stringp(tg) && al_truthy(xavA64TrapLblP(tg)))) {
+        return xavA64BcsSwEnd(imap, al_wrap((k + 1n)), n, idx, lmap, reach);
+      } else if (((reach === null) || (tg === null))) {
+        return -1n;
+      } else {
+        const ts = al_map_get_or(lmap, tg, -1n);
+        if (((ts >= 0n) && (!reach.has(ts)))) {
+          return xavA64BcsSwEnd(imap, al_wrap((k + 1n)), n, idx, lmap, reach);
+        } else {
+          return -1n;
+        }
+      }
+    } else {
+      return xavA64BcsSwEnd(imap, al_wrap((k + 1n)), n, idx, lmap, reach);
+    }
+  }
+}
+
+/**
+ * Detect a dual shrink-wrapped prologue split at `ecut`: returns `(values ok ti te fe)` where `[ti..te)` and
+ * `[ecut+1..fe)` are the two exclusive prologue copies (neither containing `idx` nor reachable from any loop).
+ */
+// local
+/** @param {readonly unknown[]} imap @param {bigint} ecut @param {bigint} n @param {bigint} idx @param {XaiStrIntMap} lmap @param {(XaiIntIntMap | null)} reach @param {XaiStrIntMap} l2b @param {[unknown, unknown]} indBlks @returns {[boolean, bigint, bigint, bigint]} */
+function xavA64BcsSwPro(imap, ecut, n, idx, lmap, reach, l2b, indBlks) {
+  if (((ecut >= n) || (idx < ecut))) {
+    return [null, -1n, -1n, -1n];
+  } else {
+    const ins = al_at(imap, ecut);
+    const op = head(ins);
+    if ((!(al_truthy((() => {
+      switch (op) {
+        case sym("bcond"):
+        case sym("bcond-far"):
+        case sym("cbz"):
+        case sym("cbz-far"):
+        case sym("cbnz"):
+        case sym("cbnz-far"):
+        case sym("tbz"):
+        case sym("tbz-far"):
+        case sym("tbnz"):
+        case sym("tbnz-far"):
+        {
+          return true;
+        }
+        default:
+        {
+          return null;
+        }
+      }
+    })())))) {
+      return [null, -1n, -1n, -1n];
+    } else {
+      const tg = xavA64BcsBrTgt(ins);
+      const ti = ((tg === null) ? -1n : al_map_get_or(lmap, tg, -1n));
+      if (((ti < 1n) ||
+        (tg === null) ||
+        (!(xavA64BcsSoleBr(imap, 0n, n, tg, -1n, l2b, indBlks) === ecut)))) {
+        return [null, -1n, -1n, -1n];
+      } else {
+        const te = xavA64BcsSwEnd(imap, ti, n, idx, lmap, reach);
+        const fe = xavA64BcsSwEnd(imap, al_wrap((ecut + 1n)), n, idx, lmap, reach);
+        if (((te > ti) && (fe > al_wrap((ecut + 1n))))) {
+          return [true, ti, te, fe];
+        } else {
+          return [null, -1n, -1n, -1n];
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Global kill pass over `imap[k..n)`: removes any GPR or stack slot from `lm` written in any block able to reach `idx`
+ * outside shrink-wrapped prologue copy `[sw-ti..sw-te)`.
+ */
+// local
+/** @param {readonly unknown[]} imap @param {bigint} k @param {bigint} n @param {bigint} s @param {bigint} swTi @param {bigint} swTe @param {bigint} fm @param {XaiIntIntMap} lm @returns {XaiIntIntMap} */
+function xavA64BcsKillAfter(imap, k, n, s, reach, swTi, swTe, fm, lm) {
+  if (((k >= n) || (al_len(lm) === 0n))) {
     return lm;
+  } else {
+    const ins = al_at(imap, k);
+    const op = head(ins);
+    const ns = (
+      al_truthy((() => {
+        switch (op) {
+          case sym("lbl"):
+          case sym("b"):
+          case sym("b-far"):
+          case sym("ret"):
+          case sym("br"):
+          case sym("brk"):
+          {
+            return true;
+          }
+          default:
+          {
+            return null;
+          }
+        }
+      })())
+        ? al_wrap((k + 1n))
+        : s
+    );
+    if ((((swTi >= 0n) && (k >= swTi) && (k <= swTe)) || ((!(reach === null)) && (!reach.has(s))))) {
+      return xavA64BcsKillAfter(imap, al_wrap((k + 1n)), n, ns, reach, swTi, swTe, fm, lm);
+    } else {
+      const __th_1 = (al_truthy((() => {
+        switch (op) {
+          case sym("bl"):
+          case sym("blr"):
+          {
+            return true;
+          }
+          default:
+          {
+            return null;
+          }
+        }
+      })()) ? xavA64BcsDelCaller(lm, 0n) : xavA64BcsDelMask(lm, xavA64GprWriteMask(ins), 0n));
+      const __th_2 = xavA64BcsKillStore(ins, fm, __th_1);
+      return xavA64BcsKillAfter(imap, al_wrap((k + 1n)), n, ns, reach, swTi, swTe, fm, __th_2);
+    }
+  }
+}
+
+/**
+ * Scan straight-line range `imap[k..lim)` (must contain no CFG cuts) tracking regs/slots holding `rstr` (`sp`)
+ * and `sat_sub([rstr + 6], slack)` (`lm`). When `keep-slots` is nil, only register keys `< 30` are recorded in `lm`.
+ */
+// local
+/** @param {readonly unknown[]} imap @param {bigint} k @param {bigint} lim @param {XaiIntIntMap} sp @param {XaiIntIntMap} lm @param {boolean} keepSlots @param {bigint} fm @returns {[XaiIntIntMap, XaiIntIntMap]} */
+function xavA64BcsScanLen(imap, k, lim, sp, lm, keepSlots, fm) {
+  if ((k >= lim)) {
+    return [sp, lm];
   } else {
     const ins = al_at(imap, k);
     const op = head(ins);
@@ -4942,7 +5633,7 @@ function xavA64BcsScanLen(imap, k, lim, sp, lm) {
       al_truthy(fixnump(xavI1(ins))) &&
       al_truthy(fixnump(xavI2(ins))) &&
       sp.has(xavI2(ins)))) {
-      return xavA64BcsScanLen(imap, al_wrap((k + 1n)), lim, mapDel(sp, xavI1(ins)), mapPut(lm, xavI1(ins), 0n));
+      return xavA64BcsScanLen(imap, al_wrap((k + 1n)), lim, mapDel(sp, xavI1(ins)), mapPut(lm, xavI1(ins), 0n), keepSlots, fm);
     } else if ((al_eq(op, sym("ldur-x")) &&
       al_equal(xavI2(ins), 29n) &&
       al_truthy(fixnump(xavI1(ins))) &&
@@ -4952,17 +5643,20 @@ function xavA64BcsScanLen(imap, k, lim, sp, lm) {
       const sk = al_wrap((1000n - xavI3(ins)));
       const sp1 = (sp.has(sk) ? mapPut(sp, d, 1n) : mapDel(sp, d));
       const lm1 = (lm.has(sk) ? mapPut(lm, d, (lm.get(sk) ?? null)) : mapDel(lm, d));
-      return xavA64BcsScanLen(imap, al_wrap((k + 1n)), lim, sp1, lm1);
+      return xavA64BcsScanLen(imap, al_wrap((k + 1n)), lim, sp1, lm1, keepSlots, fm);
     } else if ((al_eq(op, sym("stur-x")) &&
       al_equal(xavI2(ins), 29n) &&
       al_truthy(fixnump(xavI1(ins))) &&
       al_truthy(fixnump(xavI3(ins))) &&
       (xavI3(ins) < 0n))) {
       const s = xavI1(ins);
-      const sk = al_wrap((1000n - xavI3(ins)));
-      const sp1 = (sp.has(s) ? mapPut(sp, sk, 1n) : mapDel(sp, sk));
-      const lm1 = (lm.has(s) ? mapPut(lm, sk, (lm.get(s) ?? null)) : mapDel(lm, sk));
-      return xavA64BcsScanLen(imap, al_wrap((k + 1n)), lim, sp1, lm1);
+      const o = xavI3(ins);
+      const sk = al_wrap((1000n - o));
+      const sp0 = xavA64BcsDelSlotOv(mapKeys(sp), sp, o, al_wrap((o + 8n)));
+      const lm0 = xavA64BcsDelSlotOv(mapKeys(lm), lm, o, al_wrap((o + 8n)));
+      const sp1 = ((al_truthy(keepSlots) && sp0.has(s)) ? mapPut(sp0, sk, 1n) : sp0);
+      const lm1 = ((al_truthy(keepSlots) && lm0.has(s)) ? mapPut(lm0, sk, (lm0.get(s) ?? null)) : lm0);
+      return xavA64BcsScanLen(imap, al_wrap((k + 1n)), lim, sp1, lm1, keepSlots, fm);
     } else if ((al_eq(op, sym("ldp-off")) &&
       al_equal(xavI3(ins), 29n) &&
       al_truthy(fixnump(xavI4(ins))) &&
@@ -4976,7 +5670,7 @@ function xavA64BcsScanLen(imap, k, lim, sp, lm) {
       const sp1 = (sp.has(k1) ? mapPut(sp0, r1, 1n) : mapDel(sp0, r1));
       const lm0 = (lm.has(k0) ? mapPut(lm, r0, (lm.get(k0) ?? null)) : mapDel(lm, r0));
       const lm1 = (lm.has(k1) ? mapPut(lm0, r1, (lm.get(k1) ?? null)) : mapDel(lm0, r1));
-      return xavA64BcsScanLen(imap, al_wrap((k + 1n)), lim, sp1, lm1);
+      return xavA64BcsScanLen(imap, al_wrap((k + 1n)), lim, sp1, lm1, keepSlots, fm);
     } else if ((al_eq(op, sym("stp-off")) &&
       al_equal(xavI3(ins), 29n) &&
       al_truthy(fixnump(xavI4(ins))) &&
@@ -4986,17 +5680,19 @@ function xavA64BcsScanLen(imap, k, lim, sp, lm) {
       const o0 = al_wrap((8n * xavI4(ins)));
       const k0 = al_wrap((1000n - o0));
       const k1 = al_wrap((1000n - al_wrap((o0 + 8n))));
-      const sp0 = (sp.has(r0) ? mapPut(sp, k0, 1n) : mapDel(sp, k0));
-      const sp1 = (sp.has(r1) ? mapPut(sp0, k1, 1n) : mapDel(sp0, k1));
-      const lm0 = (lm.has(r0) ? mapPut(lm, k0, (lm.get(r0) ?? null)) : mapDel(lm, k0));
-      const lm1 = (lm.has(r1) ? mapPut(lm0, k1, (lm.get(r1) ?? null)) : mapDel(lm0, k1));
-      return xavA64BcsScanLen(imap, al_wrap((k + 1n)), lim, sp1, lm1);
+      const sp0a = xavA64BcsDelSlotOv(mapKeys(sp), sp, o0, al_wrap((o0 + 16n)));
+      const lm0a = xavA64BcsDelSlotOv(mapKeys(lm), lm, o0, al_wrap((o0 + 16n)));
+      const sp0 = ((al_truthy(keepSlots) && sp0a.has(r0)) ? mapPut(sp0a, k0, 1n) : sp0a);
+      const sp1 = ((al_truthy(keepSlots) && sp0a.has(r1)) ? mapPut(sp0, k1, 1n) : sp0);
+      const lm0 = ((al_truthy(keepSlots) && lm0a.has(r0)) ? mapPut(lm0a, k0, (lm0a.get(r0) ?? null)) : lm0a);
+      const lm1 = ((al_truthy(keepSlots) && lm0a.has(r1)) ? mapPut(lm0, k1, (lm0a.get(r1) ?? null)) : lm0);
+      return xavA64BcsScanLen(imap, al_wrap((k + 1n)), lim, sp1, lm1, keepSlots, fm);
     } else if ((al_eq(op, sym("mov-rr")) && al_truthy(fixnump(xavI1(ins))) && al_truthy(fixnump(xavI2(ins))))) {
       const d = xavI1(ins);
       const s = xavI2(ins);
       const sp1 = (sp.has(s) ? mapPut(sp, d, 1n) : mapDel(sp, d));
       const lm1 = (lm.has(s) ? mapPut(lm, d, (lm.get(s) ?? null)) : mapDel(lm, d));
-      return xavA64BcsScanLen(imap, al_wrap((k + 1n)), lim, sp1, lm1);
+      return xavA64BcsScanLen(imap, al_wrap((k + 1n)), lim, sp1, lm1, keepSlots, fm);
     } else if ((al_eq(op, sym("csel")) &&
       al_equal(xavI3(ins), 31n) &&
       ((al_equal(xavI4(ins), "cs") &&
@@ -5080,7 +5776,7 @@ function xavA64BcsScanLen(imap, k, lim, sp, lm) {
       const d = xavI1(ins);
       const subi = al_at(imap, (al_equal(xavI4(ins), "cs") ? al_wrap((k - 1n)) : al_wrap((k - 2n))));
       const sl = al_wrap(((lm.get(xavI2(subi)) ?? null) + xavI3(subi)));
-      return xavA64BcsScanLen(imap, al_wrap((k + 1n)), lim, mapDel(sp, d), mapPut(lm, d, sl));
+      return xavA64BcsScanLen(imap, al_wrap((k + 1n)), lim, mapDel(sp, d), mapPut(lm, d, sl), keepSlots, fm);
     } else if (al_truthy((() => {
       switch (op) {
         case sym("bl"):
@@ -5094,10 +5790,12 @@ function xavA64BcsScanLen(imap, k, lim, sp, lm) {
         }
       }
     })())) {
-      return xavA64BcsScanLen(imap, al_wrap((k + 1n)), lim, xavA64BcsDelCaller(sp, 0n), xavA64BcsDelCaller(lm, 0n));
+      return xavA64BcsScanLen(imap, al_wrap((k + 1n)), lim, xavA64BcsDelCaller(sp, 0n), xavA64BcsDelCaller(lm, 0n), keepSlots, fm);
     } else {
       const wm = xavA64GprWriteMask(ins);
-      return xavA64BcsScanLen(imap, al_wrap((k + 1n)), lim, xavA64BcsDelMask(sp, wm, 0n), xavA64BcsDelMask(lm, wm, 0n));
+      const sp1 = xavA64BcsKillStore(ins, fm, xavA64BcsDelMask(sp, wm, 0n));
+      const lm1 = xavA64BcsKillStore(ins, fm, xavA64BcsDelMask(lm, wm, 0n));
+      return xavA64BcsScanLen(imap, al_wrap((k + 1n)), lim, sp1, lm1, keepSlots, fm);
     }
   }
 }
@@ -5126,10 +5824,13 @@ function xavA64BcsDelMask(m, wm, r) {
   }
 }
 
-/** Scan backward `imap[j..lim)` (stopping on any write to `rlen`, label, or call) for `(ldur-x rlen 29 off)` in `lm`. */
+/**
+ * Scan backward `imap[j..lim)` (stopping on any write to `rlen`, label, or call) for `(ldur-x rlen 29 off)` in `lm`
+ * whose slot `[x29 + off]` is never overwritten in `[j + 1 .. chk-end)`.
+ */
 // local
-/** @param {readonly unknown[]} imap @param {bigint} j @param {bigint} lim @param {bigint} rlen @param {XaiIntIntMap} lm @returns {bigint} */
-function xavA64BcsFindRlenLd(imap, j, lim, rlen, lm) {
+/** @param {readonly unknown[]} imap @param {bigint} j @param {bigint} lim @param {bigint} chkEnd @param {bigint} rlen @param {bigint} fm @param {XaiIntIntMap} lm @returns {bigint} */
+function xavA64BcsFindRlenLd(imap, j, lim, chkEnd, rlen, fm, lm) {
   if ((j < lim)) {
     return -1n;
   } else {
@@ -5141,7 +5842,11 @@ function xavA64BcsFindRlenLd(imap, j, lim, rlen, lm) {
       al_truthy(fixnump(xavI3(p))) &&
       (xavI3(p) < 0n) &&
       lm.has(al_wrap((1000n - xavI3(p)))))) {
-      return (lm.get(al_wrap((1000n - xavI3(p)))) ?? null);
+      if (al_truthy(xavA64BcsSlotWrittenP(imap, al_wrap((j + 1n)), chkEnd, xavI3(p), fm))) {
+        return -1n;
+      } else {
+        return (lm.get(al_wrap((1000n - xavI3(p)))) ?? null);
+      }
     } else if (al_truthy((() => {
       switch (op) {
         case sym("lbl"):
@@ -5165,19 +5870,26 @@ function xavA64BcsFindRlenLd(imap, j, lim, rlen, lm) {
     } else if ((!((xavA64GprWriteMask(p) & xavBit(rlen)) === 0n))) {
       return -1n;
     } else {
-      return xavA64BcsFindRlenLd(imap, al_wrap((j - 1n)), lim, rlen, lm);
+      return xavA64BcsFindRlenLd(imap, al_wrap((j - 1n)), lim, chkEnd, rlen, fm, lm);
     }
   }
 }
 
-/** Resolve string-length slack (`>= 0`) of register `rlen` at `imap[k]` using `lm` (directly or via `(ldur-x rlen 29 off)`). */
+/**
+ * Resolve string-length slack (`>= 0`) of register `rlen` at `imap[k]` using `lm` (requiring `rlen` unwritten in `[k..chk-end)`
+ * for register hits, or a reload from an unwritten slot `[x29 + off]` in `lm`).
+ */
 // local
-/** @param {readonly unknown[]} imap @param {bigint} k @param {bigint} rlen @param {XaiIntIntMap} lm @returns {bigint} */
-function xavA64BcsRlenSlack(imap, k, rlen, lm) {
+/** @param {readonly unknown[]} imap @param {bigint} k @param {bigint} chkEnd @param {bigint} rlen @param {bigint} fm @param {XaiIntIntMap} lm @returns {bigint} */
+function xavA64BcsRlenSlack(imap, k, chkEnd, rlen, fm, lm) {
   if (lm.has(rlen)) {
-    return (lm.get(rlen) ?? null);
+    if (al_truthy(xavA64BcsRegWrittenP(imap, k, chkEnd, rlen))) {
+      return -1n;
+    } else {
+      return (lm.get(rlen) ?? null);
+    }
   } else {
-    return xavA64BcsFindRlenLd(imap, al_wrap((k - 1n)), ((al_wrap((k - 10n)) > 0n) ? al_wrap((k - 10n)) : 0n), rlen, lm);
+    return xavA64BcsFindRlenLd(imap, al_wrap((k - 1n)), ((al_wrap((k - 10n)) > 0n) ? al_wrap((k - 10n)) : 0n), chkEnd, rlen, fm, lm);
   }
 }
 
@@ -5259,61 +5971,181 @@ function xavA64BcsIndHitP(imap, lblK, l2b, indBlks) {
   );
 }
 
-/** Find sole branch targeting normalized label `lbl-k` in `imap[k..n)` (`-1` if none, `-2` if multiple or indirectly targeted). */
+/** Find sole branch targeting normalized label `lbl` in `imap[k..n)` (`-1` if none, `-2` if multiple, address-taken, or indirectly targeted). */
 // local
-/** @param {readonly unknown[]} imap @param {bigint} k @param {bigint} n @param {string} lblK @param {bigint} found @param {XaiStrIntMap} l2b @param {[unknown, unknown]} indBlks @returns {bigint} */
-function xavA64BcsSoleBr(imap, k, n, lblK, found, l2b, indBlks) {
-  if (((k === 0n) && al_truthy(xavA64BcsIndHitP(imap, lblK, l2b, indBlks)))) {
+/** @param {readonly unknown[]} imap @param {bigint} k @param {bigint} n @param {string} lbl @param {bigint} found @param {XaiStrIntMap} l2b @param {[unknown, unknown]} indBlks @returns {bigint} */
+function xavA64BcsSoleBr(imap, k, n, lbl, found, l2b, indBlks) {
+  if (((k === 0n) && al_truthy(xavA64BcsIndHitP(imap, lbl, l2b, indBlks)))) {
     return -2n;
   } else if ((k >= n)) {
     return found;
   } else {
     const ins = al_at(imap, k);
     const op = head(ins);
-    const tg = (() => {
-      switch (op) {
-        case sym("b"):
-        case sym("b-far"):
-        {
-          return xavI1(ins);
+    const adr = (
+      al_truthy((() => {
+        switch (op) {
+          case sym("adr-lbl"):
+          case sym("adr-lbl-add"):
+          {
+            return true;
+          }
+          default:
+          {
+            return null;
+          }
         }
-        case sym("bcond"):
-        case sym("bcond-far"):
-        case sym("cbz"):
-        case sym("cbnz"):
-        {
-          return xavI2(ins);
-        }
-        case sym("tbz"):
-        case sym("tbnz"):
-        {
-          return xavI3(ins);
-        }
-        default:
-        {
-          return null;
-        }
-      }
-    })();
-    if (((!(tg === null)) && al_equal(al_str(xavLblKey(tg)), lblK))) {
+      })())
+        ? al_equal(xavLblKey(xavI2(ins)), lbl)
+        : null
+    );
+    const tg = xavA64BcsBrTgt(ins);
+    if (al_truthy(adr)) {
+      return -2n;
+    } else if (((!(tg === null)) && al_equal(tg, lbl))) {
       if ((found >= 0n)) {
         return -2n;
       } else {
-        return xavA64BcsSoleBr(imap, al_wrap((k + 1n)), n, lblK, k, l2b, indBlks);
+        return xavA64BcsSoleBr(imap, al_wrap((k + 1n)), n, lbl, k, l2b, indBlks);
       }
     } else {
-      return xavA64BcsSoleBr(imap, al_wrap((k + 1n)), n, lblK, found, l2b, indBlks);
+      return xavA64BcsSoleBr(imap, al_wrap((k + 1n)), n, lbl, found, l2b, indBlks);
+    }
+  }
+}
+
+/** True when `imap[k..lim)` contains no control-flow or call instruction. */
+// local
+/** @param {readonly unknown[]} imap @param {bigint} k @param {bigint} lim @returns {boolean} */
+function xavA64BcsStraightP(imap, k, lim) {
+  if ((k >= lim)) {
+    return true;
+  } else if (al_truthy((() => {
+    switch (head(al_at(imap, k))) {
+      case sym("lbl"):
+      case sym("b"):
+      case sym("b-far"):
+      case sym("bcond"):
+      case sym("bcond-far"):
+      case sym("cbz"):
+      case sym("cbz-far"):
+      case sym("cbnz"):
+      case sym("cbnz-far"):
+      case sym("tbz"):
+      case sym("tbz-far"):
+      case sym("tbnz"):
+      case sym("tbnz-far"):
+      case sym("bl"):
+      case sym("blr"):
+      case sym("ret"):
+      case sym("br"):
+      case sym("brk"):
+      {
+        return true;
+      }
+      default:
+      {
+        return null;
+      }
+    }
+  })())) {
+    return null;
+  } else {
+    return xavA64BcsStraightP(imap, al_wrap((k + 1n)), lim);
+  }
+}
+
+/**
+ * Match the negative-index wrap-around diamond at `(lbl M)` (`imap[k]`): fallthrough `(cmp-r r0 rlen); (bcond "cs" S)`
+ * (with optional `(mov-rr didx r0)` before `(lbl M)`) and sole branch `pj` `(cmp-r didx rlen); (bcond "cc" M)` from
+ * straight-line block `S`. Returns `(values didx rlen si pj ck)` where `ck` is the fallthrough `cmp-r` index.
+ */
+// local
+/** @param {readonly unknown[]} imap @param {bigint} k @param {XaiStrIntMap} l2b @param {[unknown, unknown]} indBlks @returns {[bigint, bigint, bigint, bigint, bigint]} */
+function xavA64BcsNegIdxMerge(imap, k, l2b, indBlks) {
+  if (((k < 2n) || (!(al_eq(head(al_at(imap, k)), sym("lbl")))))) {
+    return [-1n, -1n, -1n, -1n, -1n];
+  } else {
+    const mk = xavLblKey(xavI1(al_at(imap, k)));
+    const m1 = al_at(imap, al_wrap((k - 1n)));
+    const hasMv = (
+      (k >= 3n)
+        ? (
+          al_eq(head(m1), sym("mov-rr"))
+            ? (
+              al_truthy(fixnump(xavI1(m1)))
+                ? (
+                  al_truthy(fixnump(xavI2(m1)))
+                    ? (
+                      al_bool((xavI1(m1) >= 0n)) &&
+                      (
+                        al_bool((xavI1(m1) < 28n)) &&
+                        (
+                          al_bool((xavI2(m1) >= 0n)) &&
+                          (al_bool((xavI2(m1) < 28n)) && al_bool((!(xavI1(m1) === xavI2(m1)))))
+                        )
+                      )
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    const bi = (al_truthy(hasMv) ? al_wrap((k - 2n)) : al_wrap((k - 1n)));
+    const ck = al_wrap((bi - 1n));
+    const b1 = al_at(imap, bi);
+    const c1 = al_at(imap, ck);
+    const n = al_len(imap);
+    if ((!(stringp(mk) &&
+      al_eq(head(b1), sym("bcond")) &&
+      al_equal(xavI1(b1), "cs") &&
+      (!(al_equal(xavLblKey(xavI2(b1)), mk))) &&
+      al_eq(head(c1), sym("cmp-r")) &&
+      al_truthy(fixnump(xavI1(c1))) &&
+      al_truthy(fixnump(xavI2(c1))) &&
+      (!(al_equal(xavI1(c1), xavI2(c1)))) &&
+      ((!al_truthy(hasMv)) || al_equal(xavI2(m1), xavI1(c1)))))) {
+      return [-1n, -1n, -1n, -1n, -1n];
+    } else {
+      const didx = (al_truthy(hasMv) ? xavI1(m1) : xavI1(c1));
+      const rlen = xavI2(c1);
+      const sk = xavLblKey(xavI2(b1));
+      const pj = xavA64BcsSoleBr(imap, 0n, n, mk, -1n, l2b, indBlks);
+      if ((!(stringp(sk) &&
+        (!(didx === rlen)) &&
+        (pj >= 2n) &&
+        al_eq(head(al_at(imap, pj)), sym("bcond")) &&
+        al_equal(xavI1(al_at(imap, pj)), "cc") &&
+        al_eq(head(al_at(imap, al_wrap((pj - 1n)))), sym("cmp-r")) &&
+        al_equal(xavI1(al_at(imap, al_wrap((pj - 1n)))), didx) &&
+        al_equal(xavI2(al_at(imap, al_wrap((pj - 1n)))), rlen)))) {
+        return [-1n, -1n, -1n, -1n, -1n];
+      } else {
+        const si = xavA64BcsFindLbl(imap, 0n, n, sk);
+        if (((si >= 0n) &&
+          (si < pj) &&
+          (al_wrap((pj - si)) <= 8n) &&
+          (xavA64BcsSoleBr(imap, 0n, n, sk, -1n, l2b, indBlks) === bi) &&
+          al_truthy(xavA64BcsStraightP(imap, al_wrap((si + 1n)), pj)))) {
+          return [didx, rlen, si, pj, ck];
+        } else {
+          return [-1n, -1n, -1n, -1n, -1n];
+        }
+      }
     }
   }
 }
 
 /**
  * Scan backward `j..lim` for `(cmp-r didx rlen); (bcond "cs" _)` (and optional `+M` high-byte check) proving
- * `0 <= didx` and `didx + req < len(rstr)`. `has-lo` tracks `didx < len`, `max-m` tracks proved margin `>= req`.
+ * `0 <= didx` and `didx + req < len(rstr)`. Requires `rlen` unwritten up to `idx` and never crosses arbitrary labels.
  */
 // local
-/** @param {readonly unknown[]} imap @param {bigint} j @param {bigint} lim @param {bigint} didx @param {bigint} rfix @param {bigint} req @param {XaiIntIntMap} lm @param {boolean} hasLo @param {bigint} maxM @param {boolean} allowLbl @param {XaiStrIntMap} l2b @param {[unknown, unknown]} indBlks @returns {boolean} */
-function xavA64BcsFindChk(imap, j, lim, didx, rfix, req, lm, hasLo, maxM, allowLbl, l2b, indBlks) {
+/** @param {readonly unknown[]} imap @param {bigint} j @param {bigint} lim @param {bigint} idx @param {bigint} ecut @param {bigint} didx @param {bigint} rfix @param {bigint} req @param {bigint} fm @param {XaiIntIntMap} lm @param {XaiIntIntMap} lmEnt @param {XaiIntIntMap} spEnt @param {boolean} hasLo @param {bigint} maxM @param {boolean} allowLbl @param {XaiStrIntMap} l2b @param {[unknown, unknown]} indBlks @returns {boolean} */
+function xavA64BcsFindChk(imap, j, lim, idx, ecut, didx, rfix, req, fm, lm, lmEnt, spEnt, hasLo, maxM, allowLbl, l2b, indBlks) {
   if ((al_truthy(hasLo) && (maxM >= req))) {
     return true;
   } else if ((j < lim)) {
@@ -5325,10 +6157,11 @@ function xavA64BcsFindChk(imap, j, lim, didx, rfix, req, lm, hasLo, maxM, allowL
       al_equal(xavI1(ins), "cs") &&
       (j > 0n) &&
       al_eq(head(al_at(imap, al_wrap((j - 1n)))), sym("cmp-r")) &&
-      al_truthy(fixnump(xavI2(al_at(imap, al_wrap((j - 1n)))))))) {
+      al_truthy(fixnump(xavI2(al_at(imap, al_wrap((j - 1n)))))) &&
+      (!(al_equal(xavI1(al_at(imap, al_wrap((j - 1n)))), xavI2(al_at(imap, al_wrap((j - 1n))))))))) {
       const ci = al_at(imap, al_wrap((j - 1n)));
       const r1 = xavI1(ci);
-      const sl = xavA64BcsRlenSlack(imap, al_wrap((j - 1n)), xavI2(ci), lm);
+      const sl = xavA64BcsRlenSlack(imap, al_wrap((j - 1n)), idx, xavI2(ci), fm, lm);
       const ak = (
         ((j >= 3n) &&
           al_eq(head(al_at(imap, al_wrap((j - 2n)))), sym("ldur-x")) &&
@@ -5337,7 +6170,7 @@ function xavA64BcsFindChk(imap, j, lim, didx, rfix, req, lm, hasLo, maxM, allowL
           : al_wrap((j - 2n))
       );
       if (((sl >= 0n) && al_equal(r1, didx))) {
-        return xavA64BcsFindChk(imap, al_wrap((j - 2n)), lim, didx, rfix, req, lm, true, ((sl > maxM) ? sl : maxM), allowLbl, l2b, indBlks);
+        return xavA64BcsFindChk(imap, al_wrap((j - 2n)), lim, idx, ecut, didx, rfix, req, fm, lm, lmEnt, spEnt, true, ((sl > maxM) ? sl : maxM), allowLbl, l2b, indBlks);
       } else if (((sl >= 0n) &&
         (ak >= 0n) &&
         al_eq(head(al_at(imap, ak)), sym("add-i")) &&
@@ -5346,7 +6179,7 @@ function xavA64BcsFindChk(imap, j, lim, didx, rfix, req, lm, hasLo, maxM, allowL
         al_truthy(fixnump(xavI3(al_at(imap, ak)))) &&
         (xavI3(al_at(imap, ak)) > 0n))) {
         const m1 = al_wrap((sl + xavI3(al_at(imap, ak))));
-        return xavA64BcsFindChk(imap, al_wrap((ak - 1n)), lim, didx, rfix, req, lm, hasLo, ((m1 > maxM) ? m1 : maxM), allowLbl, l2b, indBlks);
+        return xavA64BcsFindChk(imap, al_wrap((ak - 1n)), lim, idx, ecut, didx, rfix, req, fm, lm, lmEnt, spEnt, hasLo, ((m1 > maxM) ? m1 : maxM), allowLbl, l2b, indBlks);
       } else if (((sl >= 0n) &&
         (rfix >= 0n) &&
         (j >= 3n) &&
@@ -5359,41 +6192,61 @@ function xavA64BcsFindChk(imap, j, lim, didx, rfix, req, lm, hasLo, maxM, allowL
         al_equal(xavI2(al_at(imap, al_wrap((j - 3n)))), rfix) &&
         al_truthy(fixnump(xavI3(al_at(imap, al_wrap((j - 3n)))))) &&
         (xavI3(al_at(imap, al_wrap((j - 3n)))) > 0n) &&
-        ((xavI3(al_at(imap, al_wrap((j - 3n)))) & 7n) === 0n))) {
+        ((xavI3(al_at(imap, al_wrap((j - 3n)))) & 7n) === 0n) &&
+        (!(al_truthy(xavA64BcsRegWrittenP(imap, al_wrap((j - 2n)), idx, rfix)))))) {
         const m1 = al_wrap((sl + (xavI3(al_at(imap, al_wrap((j - 3n)))) >> 3n)));
-        return xavA64BcsFindChk(imap, al_wrap((j - 4n)), lim, didx, rfix, req, lm, hasLo, ((m1 > maxM) ? m1 : maxM), allowLbl, l2b, indBlks);
+        return xavA64BcsFindChk(imap, al_wrap((j - 4n)), lim, idx, ecut, didx, rfix, req, fm, lm, lmEnt, spEnt, hasLo, ((m1 > maxM) ? m1 : maxM), allowLbl, l2b, indBlks);
       } else {
-        return xavA64BcsFindChk(imap, al_wrap((j - 1n)), lim, didx, rfix, req, lm, hasLo, maxM, allowLbl, l2b, indBlks);
+        return xavA64BcsFindChk(imap, al_wrap((j - 1n)), lim, idx, ecut, didx, rfix, req, fm, lm, lmEnt, spEnt, hasLo, maxM, allowLbl, l2b, indBlks);
       }
-    } else if ((al_eq(op, sym("lbl")) && al_truthy(allowLbl) && (req === 0n))) {
-      return xavA64BcsFindChk(imap, al_wrap((j - 1n)), lim, didx, rfix, req, lm, hasLo, maxM, null, l2b, indBlks);
-    } else if ((al_eq(op, sym("lbl")) &&
-      al_truthy(allowLbl) &&
-      (!al_truthy(hasLo)) &&
-      (maxM >= req) &&
-      (j > 0n) &&
-      al_truthy((() => {
-        switch (head(al_at(imap, al_wrap((j - 1n))))) {
-          case sym("b"):
-          case sym("b-far"):
-          case sym("ret"):
-          case sym("br"):
-          case sym("brk"):
-          {
-            return true;
+    } else if ((al_eq(op, sym("lbl")) && al_truthy(allowLbl) && (!al_truthy(hasLo)))) {
+      const [md, mr, si, pj, ck] = ((req === 0n) ? xavA64BcsNegIdxMerge(imap, j, l2b, indBlks) : [-1n, -1n, -1n, -1n, -1n]);
+      if (((si >= 0n) &&
+        (md === didx) &&
+        al_truthy((() => {
+          const [_sp1, lmPre] = (
+          (lmEnt.has(mr) && (!(al_truthy(xavA64BcsRegWrittenP(imap, ck, idx, mr)))))
+            ? [spEnt, lmEnt]
+            : xavA64BcsScanLen(imap, xavA64BcsBlkStart(imap, ck), ck, spEnt, lmEnt, null, fm)
+        );
+          return (
+            lmPre.has(mr)
+              ? (() => {
+                const [_sp2, lmSl] = xavA64BcsScanLen(imap, al_wrap((si + 1n)), al_wrap((pj - 1n)), spEnt, lmPre, null, fm);
+                return al_bool(lmSl.has(mr));
+              })()
+              : null
+          );
+        })()))) {
+        return true;
+      } else if (((maxM >= req) &&
+        (j > 0n) &&
+        al_truthy((() => {
+          switch (head(al_at(imap, al_wrap((j - 1n))))) {
+            case sym("b"):
+            case sym("b-far"):
+            case sym("ret"):
+            case sym("br"):
+            case sym("brk"):
+            {
+              return true;
+            }
+            default:
+            {
+              return null;
+            }
           }
-          default:
-          {
-            return null;
-          }
-        }
-      })()))) {
-      const pj = xavA64BcsSoleBr(imap, 0n, al_len(imap), al_str(xavLblKey(xavI1(ins))), -1n, l2b, indBlks);
-      return (
-        (pj > 0n)
-          ? xavA64BcsFindChk(imap, al_wrap((pj - 1n)), ((al_wrap((pj - 12n)) > 0n) ? al_wrap((pj - 12n)) : 0n), didx, -1n, 0n, lm, null, -1n, null, l2b, indBlks)
-          : null
-      );
+        })()))) {
+        const lk = xavLblKey(xavI1(ins));
+        const pj2 = (stringp(lk) ? xavA64BcsSoleBr(imap, 0n, al_len(imap), lk, -1n, l2b, indBlks) : -1n);
+        return (
+          (pj2 > 0n)
+            ? xavA64BcsFindChk(imap, al_wrap((pj2 - 1n)), ((al_wrap((pj2 - 12n)) > 0n) ? al_wrap((pj2 - 12n)) : 0n), ((pj2 <= ecut) ? ecut : pj2), ecut, didx, -1n, 0n, fm, lmEnt, lmEnt, spEnt, null, -1n, null, l2b, indBlks)
+            : null
+        );
+      } else {
+        return null;
+      }
     } else if (al_truthy((() => {
       switch (op) {
         case sym("lbl"):
@@ -5416,33 +6269,29 @@ function xavA64BcsFindChk(imap, j, lim, didx, rfix, req, lm, hasLo, maxM, allowL
       return null;
     } else if ((!((xavA64GprWriteMask(ins) & xavBit(didx)) === 0n))) {
       if (((req === 0n) &&
-        al_eq(op, sym("mov-rr")) &&
-        al_equal(xavI1(ins), didx) &&
-        al_truthy(fixnump(xavI2(ins))) &&
-        (xavI2(ins) >= 0n) &&
-        (xavI2(ins) < 28n))) {
-        return xavA64BcsFindChk(imap, al_wrap((j - 1n)), lim, xavI2(ins), -1n, 0n, lm, hasLo, maxM, allowLbl, l2b, indBlks);
-      } else if (((req === 0n) &&
         al_eq(op, sym("add-i")) &&
         al_equal(xavI1(ins), didx) &&
         al_truthy(fixnump(xavI2(ins))) &&
         al_truthy(fixnump(xavI3(ins))) &&
         (xavI3(ins) >= 1n) &&
         (xavI3(ins) <= 8n))) {
-        return xavA64BcsFindChk(imap, al_wrap((j - 1n)), lim, xavI2(ins), -1n, xavI3(ins), lm, null, -1n, null, l2b, indBlks);
+        return xavA64BcsFindChk(imap, al_wrap((j - 1n)), lim, idx, ecut, xavI2(ins), -1n, xavI3(ins), fm, lm, lmEnt, spEnt, null, -1n, null, l2b, indBlks);
       } else {
         return null;
       }
     } else {
-      return xavA64BcsFindChk(imap, al_wrap((j - 1n)), lim, didx, rfix, req, lm, hasLo, maxM, allowLbl, l2b, indBlks);
+      return xavA64BcsFindChk(imap, al_wrap((j - 1n)), lim, idx, ecut, didx, rfix, req, fm, lm, lmEnt, spEnt, hasLo, maxM, allowLbl, l2b, indBlks);
     }
   }
 }
 
-/** Find `(add-i base rstr 13/14)` in `imap[j..lim)` without intervening write to `base` or call, returning `(values pos rstr off)`. */
+/**
+ * Scan straight-line backward `[lim..j]` (crossing only a verified negative-index diamond where `base` is unwritten)
+ * for `(add-i base rstr 13/14)`.
+ */
 // local
-/** @param {readonly unknown[]} imap @param {bigint} j @param {bigint} lim @param {bigint} base @param {bigint} w @returns {[bigint, bigint, bigint]} */
-function xavA64BcsFindBase(imap, j, lim, base, w) {
+/** @param {readonly unknown[]} imap @param {bigint} j @param {bigint} lim @param {bigint} base @param {bigint} w @param {XaiStrIntMap} l2b @param {[unknown, unknown]} indBlks @returns {[bigint, bigint, bigint]} */
+function xavA64BcsFindBaseBlk(imap, j, lim, base, w, l2b, indBlks) {
   if ((j < lim)) {
     return [-1n, -1n, 0n];
   } else {
@@ -5455,8 +6304,19 @@ function xavA64BcsFindBase(imap, j, lim, base, w) {
       (xavI2(ins) < 28n) &&
       (al_equal(xavI3(ins), 14n) || (al_equal(xavI3(ins), 13n) && (w === 8n))))) {
       return [j, xavI2(ins), xavI3(ins)];
+    } else if (al_eq(op, sym("lbl"))) {
+      const [md, _r, si, pj, ck] = xavA64BcsNegIdxMerge(imap, j, l2b, indBlks);
+      if (((si >= 0n) &&
+        ((ck === al_wrap((j - 2n))) || (!(md === base))) &&
+        (!(al_truthy(xavA64BcsRegWrittenP(imap, al_wrap((si + 1n)), pj, base)))))) {
+        return xavA64BcsFindBaseBlk(imap, ck, lim, base, w, l2b, indBlks);
+      } else {
+        return [-1n, -1n, 0n];
+      }
     } else if (al_truthy((() => {
       switch (op) {
+        case sym("b"):
+        case sym("b-far"):
         case sym("bl"):
         case sym("blr"):
         case sym("ret"):
@@ -5475,41 +6335,120 @@ function xavA64BcsFindBase(imap, j, lim, base, w) {
     } else if ((!((xavA64GprWriteMask(ins) & xavBit(base)) === 0n))) {
       return [-1n, -1n, 0n];
     } else {
-      return xavA64BcsFindBase(imap, al_wrap((j - 1n)), lim, base, w);
+      return xavA64BcsFindBaseBlk(imap, al_wrap((j - 1n)), lim, base, w, l2b, indBlks);
     }
   }
 }
 
-/** Find the entry register `s` copied into `rstr` via `(mov-rr rstr s)` or `(stur-x s 29 ssl)` in `imap[k..lim)`. */
+/**
+ * Locate dominating `(add-i base rstr 13/14)` in `idx`'s basic block (or across a verified negative-index diamond)
+ * or the dominating entry block `[1..ecut)` (requiring `base` never written on any path able to reach `idx`).
+ */
 // local
-/** @param {readonly unknown[]} imap @param {bigint} k @param {bigint} lim @param {bigint} rstr @param {bigint} ssl @returns {bigint} */
-function xavA64BcsOrigReg(imap, k, lim, rstr, ssl) {
+/** @param {readonly unknown[]} imap @param {bigint} idx @param {bigint} ecut @param {bigint} bstart @param {bigint} base @param {bigint} w @param {XaiStrIntMap} l2b @param {[unknown, unknown]} indBlks @returns {[bigint, bigint, bigint]} */
+function xavA64BcsFindBase(imap, idx, ecut, bstart, reach, base, w, l2b, indBlks) {
+  const lim = ((al_wrap((idx - 80n)) > 1n) ? al_wrap((idx - 80n)) : 1n);
+  const [jb, rstr, off] = xavA64BcsFindBaseBlk(imap, al_wrap((idx - 1n)), lim, base, w, l2b, indBlks);
+  if ((jb >= 1n)) {
+    return [jb, rstr, off];
+  } else if ((bstart >= ecut)) {
+    const [jb2, rstr2, off2] = xavA64BcsFindBaseBlk(imap, al_wrap((ecut - 1n)), 1n, base, w, l2b, indBlks);
+    if (((jb2 >= 1n) &&
+      (!(al_truthy(xavA64BcsRegWrittenReachP(imap, al_wrap((jb2 + 1n)), al_len(imap), xavA64BcsBlkStart(imap, al_wrap((jb2 + 1n))), reach, base)))))) {
+      return [jb2, rstr2, off2];
+    } else {
+      return [-1n, -1n, 0n];
+    }
+  } else {
+    return [-1n, -1n, 0n];
+  }
+}
+
+/**
+ * Find the unmodified entry register `s < 8` copied into `rstr` (or frame slot `ssl`) inside straight-line prologue
+ * segment `[k..lim)` (starting at `seg0`, preceded by `[1..pre)` when `seg0 > 1`), failing closed (`-1`) if overwritten.
+ */
+// local
+/** @param {readonly unknown[]} imap @param {bigint} seg0 @param {bigint} pre @param {bigint} k @param {bigint} lim @param {bigint} rstr @param {bigint} ssl @param {bigint} fm @param {bigint} cur @returns {bigint} */
+function xavA64BcsOrigReg(imap, seg0, pre, k, lim, rstr, ssl, fm, cur) {
   if ((k >= lim)) {
-    return -1n;
+    return cur;
   } else {
     const ins = al_at(imap, k);
     const op = head(ins);
-    if (((ssl === 0n) &&
-      al_eq(op, sym("mov-rr")) &&
-      al_equal(xavI1(ins), rstr) &&
-      al_truthy(fixnump(xavI2(ins))) &&
-      (xavI2(ins) < 8n))) {
-      return xavI2(ins);
+    if (al_truthy((() => {
+      switch (op) {
+        case sym("lbl"):
+        case sym("b"):
+        case sym("b-far"):
+        case sym("bl"):
+        case sym("blr"):
+        case sym("ret"):
+        case sym("br"):
+        case sym("brk"):
+        {
+          return true;
+        }
+        default:
+        {
+          return null;
+        }
+      }
+    })())) {
+      return -1n;
+    } else if (((ssl === 0n) && al_eq(op, sym("mov-rr")) && al_equal(xavI1(ins), rstr))) {
+      const s = xavI2(ins);
+      const ok = (
+        al_truthy(fixnump(s))
+          ? (
+            al_bool((s >= 0n)) &&
+            (
+              al_bool((s < 8n)) &&
+              (
+                al_bool((!(al_truthy(xavA64BcsRegWrittenP(imap, seg0, k, s))))) &&
+                (al_bool((seg0 <= 1n)) || al_bool((!(al_truthy(xavA64BcsRegWrittenP(imap, 1n, pre, s))))))
+              )
+            )
+          )
+          : null
+      );
+      return xavA64BcsOrigReg(imap, seg0, pre, al_wrap((k + 1n)), lim, rstr, ssl, fm, (al_truthy(ok) ? s : -1n));
+    } else if (((ssl === 0n) && (!((xavA64GprWriteMask(ins) & xavBit(rstr)) === 0n)))) {
+      return xavA64BcsOrigReg(imap, seg0, pre, al_wrap((k + 1n)), lim, rstr, ssl, fm, -1n);
     } else if (((ssl < 0n) &&
       al_eq(op, sym("stur-x")) &&
       al_equal(xavI2(ins), 29n) &&
-      al_equal(xavI3(ins), ssl) &&
-      al_truthy(fixnump(xavI1(ins))) &&
-      (xavI1(ins) < 8n))) {
-      return xavI1(ins);
+      al_equal(xavI3(ins), ssl))) {
+      const s = xavI1(ins);
+      const ok = (
+        al_truthy(fixnump(s))
+          ? (
+            al_bool((s >= 0n)) &&
+            (
+              al_bool((s < 8n)) &&
+              (
+                al_bool((!(al_truthy(xavA64BcsRegWrittenP(imap, seg0, k, s))))) &&
+                (al_bool((seg0 <= 1n)) || al_bool((!(al_truthy(xavA64BcsRegWrittenP(imap, 1n, pre, s))))))
+              )
+            )
+          )
+          : null
+      );
+      return xavA64BcsOrigReg(imap, seg0, pre, al_wrap((k + 1n)), lim, rstr, ssl, fm, (al_truthy(ok) ? s : -1n));
     } else if (((ssl < 0n) &&
       al_eq(op, sym("stp-off")) &&
       al_equal(xavI3(ins), 29n) &&
       al_truthy(fixnump(xavI4(ins))))) {
       const o0 = al_wrap((8n * xavI4(ins)));
-      const sr = ((o0 === ssl) ? xavI1(ins) : ((al_wrap((o0 + 8n)) === ssl) ? xavI2(ins) : -1n));
-      if ((al_truthy(fixnump(sr)) && (sr >= 0n) && (sr < 8n))) {
-        return sr;
+      const sr = ((o0 === ssl) ? xavI1(ins) : ((al_wrap((o0 + 8n)) === ssl) ? xavI2(ins) : -2n));
+      if ((sr === -2n)) {
+        return xavA64BcsOrigReg(imap, seg0, pre, al_wrap((k + 1n)), lim, rstr, ssl, fm, cur);
+      } else if ((al_truthy(fixnump(sr)) &&
+        (sr >= 0n) &&
+        (sr < 8n) &&
+        (!(al_truthy(xavA64BcsRegWrittenP(imap, seg0, k, sr)))) &&
+        ((seg0 <= 1n) || (!(al_truthy(xavA64BcsRegWrittenP(imap, 1n, pre, sr))))))) {
+        return xavA64BcsOrigReg(imap, seg0, pre, al_wrap((k + 1n)), lim, rstr, ssl, fm, sr);
       } else if ((al_truthy(fixnump(sr)) &&
         (sr >= 8n) &&
         (k > 0n) &&
@@ -5518,12 +6457,45 @@ function xavA64BcsOrigReg(imap, k, lim, rstr, ssl) {
         al_equal(xavI2(al_at(imap, al_wrap((k - 1n)))), 29n) &&
         al_truthy(fixnump(xavI3(al_at(imap, al_wrap((k - 1n)))))) &&
         (xavI3(al_at(imap, al_wrap((k - 1n)))) < 0n))) {
-        return xavA64BcsOrigReg(imap, 0n, k, rstr, xavI3(al_at(imap, al_wrap((k - 1n)))));
+        const o2 = xavA64BcsOrigReg(imap, seg0, pre, seg0, k, rstr, xavI3(al_at(imap, al_wrap((k - 1n)))), fm, -1n);
+        return xavA64BcsOrigReg(imap, seg0, pre, al_wrap((k + 1n)), lim, rstr, ssl, fm, o2);
       } else {
-        return xavA64BcsOrigReg(imap, al_wrap((k + 1n)), lim, rstr, ssl);
+        return xavA64BcsOrigReg(imap, seg0, pre, al_wrap((k + 1n)), lim, rstr, ssl, fm, -1n);
       }
+    } else if (((ssl < 0n) &&
+      al_truthy((() => {
+        const sp = xavA64CspStoreSpan(ins);
+        const db = xavA64DynStoreBase(ins);
+        return (
+          (pairp(sp) &&
+            al_equal(head(sp), 29n) &&
+            (head(tail(sp)) < al_wrap((ssl + 8n))) &&
+            (tail(tail(sp)) > ssl))
+            ? true
+            : al_or(
+              (
+                pairp(sp)
+                  ? (
+                    (!(al_equal(head(sp), 29n)))
+                      ? (
+                        al_truthy(fixnump(head(sp)))
+                          ? (
+                            al_bool((head(sp) >= 0n)) &&
+                            (al_bool((head(sp) <= 31n)) && al_bool((!((fm & xavBit(head(sp))) === 0n))))
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              ),
+              () => (al_bool((db >= 0n)) && (al_bool((db <= 31n)) && al_bool((!((fm & xavBit(db)) === 0n)))))
+            )
+        );
+      })()))) {
+      return xavA64BcsOrigReg(imap, seg0, pre, al_wrap((k + 1n)), lim, rstr, ssl, fm, -1n);
     } else {
-      return xavA64BcsOrigReg(imap, al_wrap((k + 1n)), lim, rstr, ssl);
+      return xavA64BcsOrigReg(imap, seg0, pre, al_wrap((k + 1n)), lim, rstr, ssl, fm, cur);
     }
   }
 }
@@ -5702,51 +6674,6 @@ function xavA64SaVecLenGuardP(imap, k, lo, rb, subOk) {
       return xavA64SaVecLenGuardP(imap, al_wrap((k - 1n)), lo, rb, subOk);
     }
   }
-}
-
-/**
- * True when `(ldur-x d rb 6)` reads a verified-AIR-L string length word, or `(ldur-x d rb 3)` reads a length word
- * of a straight-line tag-5 vector-subtype-guarded register (never frame/TCB/sp-off).
- */
-/** @param {string} op @param {bigint} off @param {XaiStrIntMap} xlens @param {bigint} spm @param {bigint} tcm @param {readonly unknown[]} imap @param {bigint} idx @returns {boolean} */
-function xavA64SaStrLenLdP(op, off, rb, xlens, spm, tcm, spOff, imap, idx) {
-  return (
-    al_eq(op, sym("ldur-x"))
-      ? (
-        al_truthy(fixnump(rb))
-          ? (
-            (rb >= 0n)
-              ? (
-                (rb < 28n)
-                  ? (
-                    (((spm | tcm) & xavBit(rb)) === 0n)
-                      ? (
-                        ((spOff === null) || (!spOff.has(rb)))
-                          ? (
-                            ((off === 6n) && (al_len(xlens) > 0n))
-                              ? true
-                              : (
-                                (off === 3n)
-                                  ? (
-                                    (idx > 5n)
-                                      ? xavA64SaVecLenGuardP(imap, al_wrap((idx - 1n)), ((al_wrap((idx - 24n)) > 0n) ? al_wrap((idx - 24n)) : 0n), rb, null)
-                                      : null
-                                  )
-                                  : null
-                              )
-                          )
-                          : null
-                      )
-                      : null
-                  )
-                  : null
-              )
-              : null
-          )
-          : null
-      )
-      : null
-  );
 }
 
 /**
@@ -5960,483 +6887,101 @@ function xavA64GcTstbmSlotOm(om, rn) {
   }
 }
 
-/** True when `ins` at `imap[i]` is either an `ro` string load or a verified-AIR-L in-bounds tag-2 string payload read. */
-/** @param {string} op @param {readonly unknown[]} ins @param {readonly unknown[]} imap @param {bigint} i @param {XaiStrIntMap} xlens @param {XaiStrIntMap} l2b @param {[unknown, unknown]} indBlks @returns {boolean} */
-function xavA64SaStrPayLdP(op, ins, imap, i, spOff, xlens, l2b, indBlks) {
-  return (
-    (al_eq(op, sym("ldr-rb")) ||
-      al_eq(op, sym("ldr-rx")) ||
-      al_eq(op, sym("ldr-rw")) ||
-      al_eq(op, sym("ldr-rh")))
-      ? al_or(
-        xavA64RoSaLoadOkP(ins, spOff),
-        () => (
-          (al_len(xlens) > 0n)
-            ? (
-              al_equal(xavI4(ins), 0n)
-                ? xavA64SaBcStrReadP(imap, i, xavI2(ins), xavI3(ins), xavA64LoadWidth(op), l2b, indBlks)
-                : null
-            )
-            : null
-        )
-      )
-      : null
-  );
-}
-
-/** Find the single `(lbl Lbody)` immediately above `idx` (within 6 insts, no call/branch/write to `didx`), returning `(values pos lbl)` or `(values -1 nil)`. */
-// local
-/** @param {readonly unknown[]} imap @param {bigint} j @param {bigint} lim @param {bigint} didx */
-function xavA64BcsFindLbl(imap, j, lim, didx) {
-  if ((j < lim)) {
-    return [-1n, null];
+/** Classify string payload load at `imap[i]`: `1` = self-contained bounded `ro` load, `2` = CFG-sound `bcs` read, `0` = none. */
+/** @param {string} op @param {readonly unknown[]} ins @param {readonly unknown[]} imap @param {bigint} i @param {XaiStrIntMap} xlens @param {bigint} vbase @param {boolean} noOc @param {XaiStrIntMap} l2b @param {[unknown, unknown]} indBlks @returns {bigint} */
+function xavA64SaStrPayLdK(op, ins, imap, i, spOff, xlens, vbase, noOc, l2b, indBlks) {
+  if ((!(al_eq(op, sym("ldr-rb")) ||
+    al_eq(op, sym("ldr-rx")) ||
+    al_eq(op, sym("ldr-rw")) ||
+    al_eq(op, sym("ldr-rh"))))) {
+    return 0n;
+  } else if (al_truthy(xavA64RoSaLoadOkP(ins, spOff))) {
+    return 1n;
+  } else if (((!al_truthy(noOc)) &&
+    (al_len(xlens) > 0n) &&
+    al_equal(xavI4(ins), 0n) &&
+    al_truthy(xavA64SaBcStrReadP(imap, i, xavI2(ins), xavI3(ins), xavA64LoadWidth(op), spOff, vbase, l2b, indBlks)))) {
+    return 2n;
   } else {
-    const ins = al_at(imap, j);
-    const op = head(ins);
-    if (al_eq(op, sym("lbl"))) {
-      return [j, xavI1(ins)];
-    } else if (al_truthy((() => {
-      switch (op) {
-        case sym("bl"):
-        case sym("blr"):
-        case sym("b"):
-        case sym("b-far"):
-        case sym("bcond"):
-        case sym("bcond-far"):
-        case sym("cbz"):
-        case sym("cbnz"):
-        case sym("tbz"):
-        case sym("tbnz"):
-        case sym("ret"):
-        case sym("br"):
-        case sym("brk"):
-        {
-          return true;
-        }
-        default:
-        {
-          return null;
-        }
-      }
-    })())) {
-      return [-1n, null];
-    } else if ((!((xavA64GprWriteMask(ins) & xavBit(didx)) === 0n))) {
-      return [-1n, null];
-    } else {
-      return xavA64BcsFindLbl(imap, al_wrap((j - 1n)), lim, didx);
-    }
+    return 0n;
   }
 }
 
 /**
- * True when any instruction in `imap[i..n)` reads `x29` or `sp` (`x31`) as a value operand outside prologue/epilogue
- * (`stp-pre 29 30 31 _`, `mov-rr 29 31`, `mov-rr 31 29`, `add-i/sub-i 31 31 _`), flag-only compares, or dead trap args.
+ * Build `(values ok lm lm-ent sp-ent)` for `xav-a64-sa-bc-str-read-p`, proving `base-src` holds the tracked entry string `sp0`
+ * right at `base-at` (intersecting both copies when `sw-ok` marks a dual shrink-wrapped prologue, or advancing across an
+ * acyclic forward-only post-entry specialization diamond `(lbl pd-m)` that strictly dominates `idx`).
  */
 // local
-/** @param {readonly unknown[]} imap @param {bigint} i @param {bigint} n @returns {boolean} */
-function xavA64BcsFrameEscP(imap, i, n) {
-  if ((i >= n)) {
-    return null;
-  } else {
-    const ins = al_at(imap, i);
-    const op = head(ins);
-    const vrm = xavA64GprValReadMask(ins);
-    if (((vrm & 2684354560n) === 0n)) {
-      return xavA64BcsFrameEscP(imap, al_wrap((i + 1n)), n);
+/** @param {readonly unknown[]} imap @param {bigint} n @param {bigint} idx @param {bigint} ecut @param {bigint} bstart @param {bigint} jb @param {bigint} baseAt @param {bigint} baseSrc @param {XaiStrIntMap} lmap @param {(XaiIntIntMap | null)} reach @param {boolean} swOk @param {bigint} swTi @param {bigint} swTe @param {bigint} swFe @param {bigint} fm @param {XaiIntIntMap} sp0 @param {XaiStrIntMap} l2b @param {[unknown, unknown]} indBlks @returns {[boolean, XaiIntIntMap, XaiIntIntMap, XaiIntIntMap]} */
+function xavA64BcsBuildLm(imap, n, idx, ecut, bstart, jb, baseAt, baseSrc, lmap, reach, swOk, swTi, swTe, swFe, fm, sp0, l2b, indBlks) {
+  const k0 = (al_truthy(swOk) ? al_wrap((swFe + 1n)) : ecut);
+  const es = xavA64BcsBlkStart(imap, k0);
+  if ((jb < ecut)) {
+    const elim = ((ecut < idx) ? ecut : idx);
+    const [spB, lmB] = xavA64BcsScanLen(imap, 1n, baseAt, sp0, new Map(), true, fm);
+    if ((!spB.has(baseSrc))) {
+      return [null, new Map(), new Map(), new Map()];
     } else {
-      const safe = (
-        (al_eq(op, sym("stp-pre")) &&
-          al_equal(xavI1(ins), 29n) &&
-          al_equal(xavI2(ins), 30n) &&
-          al_equal(xavI3(ins), 31n) &&
-          (al_wrap((i + 1n)) < n) &&
-          al_equal(al_at(imap, al_wrap((i + 1n))), [sym("mov-rr"), 29n, 31n]))
-          ? true
-          : (
-            al_equal(ins, [sym("mov-rr"), 29n, 31n])
-              ? true
-              : (
-                al_equal(ins, [sym("mov-rr"), 31n, 29n])
-                  ? true
-                  : al_or(
-                    (
-                      al_truthy((() => {
-                        switch (op) {
-                          case sym("add-i"):
-                          case sym("sub-i"):
-                          case sym("add-i12"):
-                          case sym("sub-i12"):
-                          {
-                            return true;
-                          }
-                          default:
-                          {
-                            return null;
-                          }
-                        }
-                      })())
-                        ? (al_equal(xavI1(ins), 31n) && al_equal(xavI2(ins), 31n))
-                        : null
-                    ),
-                    () => al_or(
-                      (() => {
-                        switch (op) {
-                          case sym("cmp-r"):
-                          case sym("cmp-sp"):
-                          case sym("cmp-i"):
-                          case sym("cmp-i12"):
-                          case sym("cmn-i"):
-                          case sym("cmn-i12"):
-                          case sym("ccmp-i"):
-                          case sym("tst-r"):
-                          case sym("tst-r-lsl"):
-                          case sym("tst-r-lsr"):
-                          case sym("tst-r-asr"):
-                          case sym("tst-bm"):
-                          case sym("tst-bm0"):
-                          {
-                            return true;
-                          }
-                          default:
-                          {
-                            return null;
-                          }
-                        }
-                      })(),
-                      () => (
-                        al_eq(op, sym("mov-rr"))
-                          ? (
-                            al_equal(xavI2(ins), 31n)
-                              ? (
-                                (al_wrap((i + 1n)) < n)
-                                  ? (
-                                    al_eq(head(al_at(imap, al_wrap((i + 1n)))), sym("bl"))
-                                      ? xavA64TrapLblP(xavI1(al_at(imap, al_wrap((i + 1n)))))
-                                      : null
-                                  )
-                                  : null
-                              )
-                              : null
-                          )
-                          : null
-                      )
-                    )
-                  )
-              )
-          )
-      );
-      if (al_truthy(safe)) {
-        return xavA64BcsFrameEscP(imap, al_wrap((i + 1n)), n);
+      const [sp1, lm0] = xavA64BcsScanLen(imap, baseAt, elim, spB, lmB, true, fm);
+      const lm1 = ((idx < ecut) ? lm0 : xavA64BcsKillAfter(imap, k0, n, es, reach, swTi, swTe, fm, lm0));
+      const sp2 = ((idx < ecut) ? sp1 : xavA64BcsKillAfter(imap, k0, n, es, reach, swTi, swTe, fm, sp1));
+      if ((bstart >= ecut)) {
+        const [_sp3, lm] = xavA64BcsScanLen(imap, bstart, idx, sp2, lm1, null, fm);
+        return [true, lm, lm1, sp2];
       } else {
-        return true;
+        return [true, lm0, lm0, sp1];
       }
     }
-  }
-}
-
-/** True when `ins` may overwrite frame slot `[x29 + off .. x29 + off + 8)` (via `x29` write/overlap or any `sp`-based store). */
-// local
-/** @param {readonly unknown[]} ins @param {bigint} off @returns {boolean} */
-function xavA64BcsSlotClobP(ins, off) {
-  if ((!((xavA64GprWriteMask(ins) & 536870912n) === 0n))) {
-    return true;
   } else {
-    const db = xavA64DynStoreBase(ins);
-    if ((db >= 0n)) {
-      return (al_bool((db === 29n)) || al_bool((db === 31n)));
+    const [spP, lmP] = xavA64BcsScanLen(imap, 1n, ecut, sp0, new Map(), true, fm);
+    const [pdM, pdE] = (
+  al_truthy(swOk)
+    ? [-1n, -1n]
+    : (() => {
+      const plim = ((al_wrap((ecut + 48n)) < bstart) ? al_wrap((ecut + 48n)) : al_wrap((bstart - 1n)));
+      return xavA64BcsPostDom(imap, al_wrap((ecut + 1n)), plim, ecut, n, jb, bstart, lmap, reach, l2b, indBlks);
+    })()
+);
+    const [sp1, lm0] = (al_truthy(swOk) ? (() => {
+  const [spA, lmA] = xavA64BcsScanLen(imap, swTi, swTe, spP, lmP, true, fm);
+  const [spB2, lmB2] = xavA64BcsScanLen(imap, al_wrap((ecut + 1n)), swFe, spP, lmP, true, fm);
+  return [xavA64BcsMapInter(mapKeys(spA), spA, spB2, new Map()), xavA64BcsMapInter(mapKeys(lmA), lmA, lmB2, new Map())];
+})() : ((pdM > 0n) ? (() => {
+  const spM = xavA64BcsKillAfter(imap, ecut, pdM, xavA64BcsBlkStart(imap, ecut), null, -1n, -1n, fm, spP);
+  const lmM = xavA64BcsKillAfter(imap, ecut, pdM, xavA64BcsBlkStart(imap, ecut), null, -1n, -1n, fm, lmP);
+  return xavA64BcsScanLen(imap, al_wrap((pdM + 1n)), pdE, spM, lmM, true, fm);
+})() : [spP, lmP]));
+    const k1 = ((pdE > 0n) ? pdE : k0);
+    const es1 = xavA64BcsBlkStart(imap, k1);
+    const lm1 = xavA64BcsKillAfter(imap, k1, n, es1, reach, swTi, swTe, fm, lm0);
+    const sp2 = xavA64BcsKillAfter(imap, k1, n, es1, reach, swTi, swTe, fm, sp1);
+    const jbS = ((jb < bstart) ? xavA64BcsBlkStart(imap, jb) : bstart);
+    const [spB, lmB] = xavA64BcsScanLen(imap, jbS, baseAt, sp2, lm1, null, fm);
+    if ((!spB.has(baseSrc))) {
+      return [null, new Map(), new Map(), new Map()];
+    } else if ((jb < bstart)) {
+      const [_sp3, lm] = xavA64BcsScanLen(imap, bstart, idx, sp2, lm1, null, fm);
+      return [true, lm, lm1, sp2];
     } else {
-      const [isSt, base, lo, hi] = xavA64StoreSpan(ins);
-      return (
-        al_truthy(isSt)
-          ? (
-            al_bool((base === 31n)) ||
-            (al_bool((base === 29n)) && (al_bool((lo < al_wrap((off + 8n)))) && al_bool((hi > off))))
-          )
-          : null
-      );
+      const [_sp3, lm] = xavA64BcsScanLen(imap, baseAt, idx, spB, lmB, null, fm);
+      return [true, lm, lm1, sp2];
     }
   }
 }
 
-/** True when `ins` neither performs an indirect branch/call nor overwrites `rstr` (or `[x29 + ssl]` when `ssl < 0`). */
+/** Resolve `oreg` across `[1..olim)` (or intersecting both copies of a dual shrink-wrapped prologue when `sw-ok`). */
 // local
-/** @param {readonly unknown[]} ins @param {bigint} rstr @param {bigint} ssl @returns {boolean} */
-function xavA64BcsBceRstrOkP(ins, rstr, ssl) {
-  const op = head(ins);
-  return (
-    (!(al_eq(op, sym("br"))))
-      ? (
-        (!(al_eq(op, sym("blr"))))
-          ? (
-            (ssl < 0n)
-              ? al_bool((!(al_truthy(xavA64BcsSlotClobP(ins, ssl)))))
-              : al_bool(((xavA64GprWriteMask(ins) & xavBit(rstr)) === 0n))
-          )
-          : null
-      )
-      : null
-  );
-}
-
-/** True when every branch in `imap[i..n)` targeting `lbl` originates within one `(lo . hi)` interval in `ranges`. */
-// local
-/** @param {bigint} p @param {readonly unknown[]} ranges @returns {boolean} */
-function xavA64BcsBceInRangesP(p, ranges) {
-  if ((ranges === null)) {
-    return null;
-  } else if (((p >= head(head(ranges))) && (p < tail(head(ranges))))) {
-    return true;
+/** @param {readonly unknown[]} imap @param {bigint} olim @param {bigint} ecut @param {bigint} rstr @param {bigint} ssl @param {bigint} fm @param {boolean} swOk @param {bigint} swTi @param {bigint} swTe @param {bigint} swFe @returns {bigint} */
+function xavA64BcsResolveOreg(imap, olim, ecut, rstr, ssl, fm, swOk, swTi, swTe, swFe) {
+  const o0 = xavA64BcsOrigReg(imap, 1n, 1n, 1n, olim, rstr, ssl, fm, -1n);
+  if (((o0 >= 0n) || (!al_truthy(swOk)))) {
+    return o0;
   } else {
-    return xavA64BcsBceInRangesP(p, tail(ranges));
-  }
-}
-
-/** Scan `imap[i..n)` ensuring every branch targeting `lbl` comes from an interval in `ranges` (zero direct/indirect side-entry). */
-// local
-/** @param {readonly unknown[]} imap @param {bigint} i @param {bigint} n @param {readonly unknown[]} ranges @param {XaiStrIntMap} l2b @param {[unknown, unknown]} indBlks @returns {boolean} */
-function xavA64BcsBceLblClosedP(imap, i, n, lbl, ranges, l2b, indBlks) {
-  if (((i === 0n) && al_truthy(xavA64BcsIndHitP(imap, al_str(xavLblKey(lbl)), l2b, indBlks)))) {
-    return null;
-  } else if ((i >= n)) {
-    return true;
-  } else {
-    const ins = al_at(imap, i);
-    const op = head(ins);
-    const tg = (() => {
-      switch (op) {
-        case sym("b"):
-        case sym("b-far"):
-        {
-          return xavI1(ins);
-        }
-        case sym("bcond"):
-        case sym("bcond-far"):
-        case sym("cbz"):
-        case sym("cbnz"):
-        {
-          return xavI2(ins);
-        }
-        case sym("tbz"):
-        case sym("tbnz"):
-        {
-          return xavI3(ins);
-        }
-        default:
-        {
-          return null;
-        }
-      }
-    })();
-    if (((!(tg === null)) && al_equal(tg, lbl) && (!(al_truthy(xavA64BcsBceInRangesP(i, ranges)))))) {
-      return null;
-    } else {
-      return xavA64BcsBceLblClosedP(imap, al_wrap((i + 1n)), n, lbl, ranges, l2b, indBlks);
-    }
-  }
-}
-
-/**
- * Scan straight-line backward `imap[j..lim)` from `(ldur-x rl oreg 6)` for exact `(mov-rr rstr oreg)` with no label,
- * call, branch, or intervening write to `rstr` or `oreg`.
- */
-// local
-/** @param {readonly unknown[]} imap @param {bigint} j @param {bigint} lim @param {bigint} rstr @param {bigint} oreg @returns {boolean} */
-function xavA64BcsBceMovOregP(imap, j, lim, rstr, oreg) {
-  if ((j < lim)) {
-    return null;
-  } else {
-    const ins = al_at(imap, j);
-    const op = head(ins);
-    if (al_equal(ins, [sym("mov-rr"), rstr, oreg])) {
-      return true;
-    } else if (al_truthy((() => {
-      switch (op) {
-        case sym("lbl"):
-        case sym("bl"):
-        case sym("blr"):
-        case sym("b"):
-        case sym("b-far"):
-        case sym("bcond"):
-        case sym("bcond-far"):
-        case sym("cbz"):
-        case sym("cbnz"):
-        case sym("tbz"):
-        case sym("tbnz"):
-        case sym("ret"):
-        case sym("br"):
-        case sym("brk"):
-        {
-          return true;
-        }
-        default:
-        {
-          return null;
-        }
-      }
-    })())) {
-      return null;
-    } else if ((!((xavA64GprWriteMask(ins) & (xavBit(rstr) | xavBit(oreg))) === 0n))) {
-      return null;
-    } else {
-      return xavA64BcsBceMovOregP(imap, al_wrap((j - 1n)), lim, rstr, oreg);
-    }
-  }
-}
-
-/**
- * Scan straight-line backward `imap[j..lim)` from `(ldur-x/ldp-off iv-t 29 off)` for an unchanged save of `iv-t` to
- * `[x29 + off]`, returning the save index or `-1`.
- */
-// local
-/** @param {readonly unknown[]} imap @param {bigint} j @param {bigint} lim @param {bigint} ivT @param {bigint} off @param {bigint} rstr @param {bigint} ssl @returns {bigint} */
-function xavA64BcsBceFindSave(imap, j, lim, ivT, off, rstr, ssl) {
-  if ((j < lim)) {
-    return -1n;
-  } else {
-    const ins = al_at(imap, j);
-    const op = head(ins);
-    if ((!(al_truthy(xavA64BcsBceRstrOkP(ins, rstr, ssl))))) {
-      return -1n;
-    } else if (((al_eq(op, sym("stur-x")) || al_eq(op, sym("str-x"))) &&
-      al_equal(xavI2(ins), 29n) &&
-      al_equal(xavI3(ins), off))) {
-      if (al_equal(xavI1(ins), ivT)) {
-        return j;
-      } else {
-        return -1n;
-      }
-    } else if ((al_eq(op, sym("stp-off")) && al_equal(xavI3(ins), 29n) && al_truthy(fixnump(xavI4(ins))))) {
-      const o0 = al_wrap((8n * xavI4(ins)));
-      if ((o0 === off)) {
-        if (al_equal(xavI1(ins), ivT)) {
-          return j;
-        } else {
-          return -1n;
-        }
-      } else if ((al_wrap((o0 + 8n)) === off)) {
-        if (al_equal(xavI2(ins), ivT)) {
-          return j;
-        } else {
-          return -1n;
-        }
-      } else {
-        return xavA64BcsBceFindSave(imap, al_wrap((j - 1n)), lim, ivT, off, rstr, ssl);
-      }
-    } else if (al_truthy(xavA64BcsSlotClobP(ins, off))) {
-      return -1n;
-    } else if (al_truthy((() => {
-      switch (op) {
-        case sym("lbl"):
-        case sym("b"):
-        case sym("b-far"):
-        case sym("bcond"):
-        case sym("bcond-far"):
-        case sym("cbz"):
-        case sym("cbnz"):
-        case sym("tbz"):
-        case sym("tbnz"):
-        case sym("ret"):
-        case sym("br"):
-        case sym("brk"):
-        {
-          return true;
-        }
-        default:
-        {
-          return null;
-        }
-      }
-    })())) {
-      return -1n;
-    } else {
-      return xavA64BcsBceFindSave(imap, al_wrap((j - 1n)), lim, ivT, off, rstr, ssl);
-    }
-  }
-}
-
-/**
- * Scan backward `imap[j..lim)` from a cold backedge's `(add-i iv-t iv-t 8)` to its starting `(lbl Lc)`, ensuring no
- * fallthrough into `Lc`, no `rstr`/`ssl` write, no `br`/`blr`, and no `iv-t` write except verified spill-across-call.
- */
-// local
-/** @param {readonly unknown[]} imap @param {bigint} j @param {bigint} lim @param {bigint} ivT @param {bigint} rstr @param {bigint} ssl @param {boolean} fesc @returns {bigint} */
-function xavA64BcsBceColdPrefix(imap, j, lim, ivT, rstr, ssl, fesc) {
-  if ((j < lim)) {
-    return -1n;
-  } else {
-    const ins = al_at(imap, j);
-    const op = head(ins);
-    if (al_eq(op, sym("lbl"))) {
-      if (((j >= 1n) &&
-        al_truthy((() => {
-          switch (head(al_at(imap, al_wrap((j - 1n))))) {
-            case sym("b"):
-            case sym("b-far"):
-            case sym("ret"):
-            case sym("br"):
-            case sym("brk"):
-            {
-              return true;
-            }
-            default:
-            {
-              return null;
-            }
-          }
-        })()))) {
-        return j;
-      } else {
-        return -1n;
-      }
-    } else if (al_truthy((() => {
-      switch (op) {
-        case sym("b"):
-        case sym("b-far"):
-        case sym("ret"):
-        case sym("br"):
-        case sym("brk"):
-        case sym("blr"):
-        {
-          return true;
-        }
-        default:
-        {
-          return null;
-        }
-      }
-    })())) {
-      return -1n;
-    } else if ((!(al_truthy(xavA64BcsBceRstrOkP(ins, rstr, ssl))))) {
-      return -1n;
-    } else if (((xavA64GprWriteMask(ins) & xavBit(ivT)) === 0n)) {
-      return xavA64BcsBceColdPrefix(imap, al_wrap((j - 1n)), lim, ivT, rstr, ssl, fesc);
-    } else if (((!al_truthy(fesc)) &&
-      al_eq(op, sym("ldur-x")) &&
-      al_equal(xavI1(ins), ivT) &&
-      al_equal(xavI2(ins), 29n) &&
-      al_truthy(fixnump(xavI3(ins))) &&
-      (xavI3(ins) < 0n))) {
-      const sv = xavA64BcsBceFindSave(imap, al_wrap((j - 1n)), lim, ivT, xavI3(ins), rstr, ssl);
-      if ((sv < 0n)) {
-        return -1n;
-      } else {
-        return xavA64BcsBceColdPrefix(imap, al_wrap((sv - 1n)), lim, ivT, rstr, ssl, fesc);
-      }
-    } else if (((!al_truthy(fesc)) &&
-      al_eq(op, sym("ldp-off")) &&
-      al_equal(xavI3(ins), 29n) &&
-      al_truthy(fixnump(xavI4(ins))) &&
-      (xavI4(ins) < 0n) &&
-      (al_equal(xavI1(ins), ivT) || al_equal(xavI2(ins), ivT)) &&
-      (!(al_equal(xavI1(ins), xavI2(ins)))))) {
-      const o0 = al_wrap((8n * xavI4(ins)));
-      const off = (al_equal(xavI1(ins), ivT) ? o0 : al_wrap((o0 + 8n)));
-      const sv = xavA64BcsBceFindSave(imap, al_wrap((j - 1n)), lim, ivT, off, rstr, ssl);
-      if ((sv < 0n)) {
-        return -1n;
-      } else {
-        return xavA64BcsBceColdPrefix(imap, al_wrap((sv - 1n)), lim, ivT, rstr, ssl, fesc);
-      }
+    const oa = xavA64BcsOrigReg(imap, swTi, ecut, swTi, swTe, rstr, ssl, fm, -1n);
+    const ob = xavA64BcsOrigReg(imap, al_wrap((ecut + 1n)), ecut, al_wrap((ecut + 1n)), swFe, rstr, ssl, fm, -1n);
+    if (((oa >= 0n) && (oa === ob))) {
+      return oa;
     } else {
       return -1n;
     }
@@ -6444,668 +6989,64 @@ function xavA64BcsBceColdPrefix(imap, j, lim, ivT, rstr, ssl, fesc) {
 }
 
 /**
- * Scan straight-line backward `imap[j..lim)` from `(ldur-x iv-t 29 off)` for `(add-i iv-t iv-t 8) (stur-x iv-t 29 off)`
- * with no `rstr`/`ssl` write or conflicting store to `[x29 + off]`, returning the `add-i` index or `-1`.
+ * True when `(ldr-r{b,h,w,x} d base didx 0)` at `imap[idx]` is a CFG-sound in-bounds read of an unshifted tag-2 string
+ * payload (`base = rstr + 14` with `didx + w - 1 < [rstr + 6]`, or `base = rstr + 13` with `w == 8` and `didx + 6 < [rstr + 6]`).
  */
-// local
-/** @param {readonly unknown[]} imap @param {bigint} j @param {bigint} lim @param {bigint} ivT @param {bigint} off @param {bigint} rstr @param {bigint} ssl @returns {bigint} */
-function xavA64BcsBceSlotStep(imap, j, lim, ivT, off, rstr, ssl) {
-  if ((j < lim)) {
-    return -1n;
-  } else {
-    const ins = al_at(imap, j);
-    const op = head(ins);
-    if ((!(al_truthy(xavA64BcsBceRstrOkP(ins, rstr, ssl))))) {
-      return -1n;
-    } else if (((al_eq(op, sym("stur-x")) || al_eq(op, sym("str-x"))) &&
-      al_equal(xavI2(ins), 29n) &&
-      al_equal(xavI3(ins), off))) {
-      if ((al_equal(xavI1(ins), ivT) &&
-        (j >= 1n) &&
-        al_equal(al_at(imap, al_wrap((j - 1n))), [sym("add-i"), ivT, ivT, 8n]))) {
-        return al_wrap((j - 1n));
-      } else {
-        return -1n;
-      }
-    } else if (al_truthy(xavA64BcsSlotClobP(ins, off))) {
-      return -1n;
-    } else if (al_truthy((() => {
-      switch (op) {
-        case sym("lbl"):
-        case sym("b"):
-        case sym("b-far"):
-        case sym("bcond"):
-        case sym("bcond-far"):
-        case sym("cbz"):
-        case sym("cbnz"):
-        case sym("tbz"):
-        case sym("tbnz"):
-        case sym("ret"):
-        case sym("br"):
-        case sym("brk"):
-        {
-          return true;
-        }
-        default:
-        {
-          return null;
-        }
-      }
-    })())) {
-      return -1n;
-    } else {
-      return xavA64BcsBceSlotStep(imap, al_wrap((j - 1n)), lim, ivT, off, rstr, ssl);
-    }
-  }
-}
-
-/**
- * Scan backward `imap[j..lim)` from a BCE preheader `(b lhdr)` for an exact straight-line `(ldur-x rl r 6) (cmp-i rl k2)
- * (bcond "le" _)` (`k <= k2 < 4096`) length guard on `rstr`, straight-line copied `oreg`, or `[x29+ssl]` with `rstr` unwritten.
- */
-// local
-/** @param {readonly unknown[]} imap @param {bigint} j @param {bigint} lim @param {bigint} k @param {bigint} rstr @param {bigint} oreg @param {bigint} ssl @returns {boolean} */
-function xavA64BcsBceGuardScan(imap, j, lim, k, rstr, oreg, ssl) {
-  if ((j < lim)) {
-    return null;
-  } else {
-    const ins = al_at(imap, j);
-    const op = head(ins);
-    if ((!(al_truthy(xavA64BcsBceRstrOkP(ins, rstr, ssl))))) {
-      return null;
-    } else if ((al_eq(op, sym("bcond")) && al_equal(xavI1(ins), "le") && (j >= 2n))) {
-      const c1 = al_at(imap, al_wrap((j - 1n)));
-      const c2 = al_at(imap, al_wrap((j - 2n)));
-      return (
-        al_eq(head(c1), sym("cmp-i"))
-          ? (
-            al_truthy(fixnump(xavI2(c1)))
-              ? (
-                (xavI2(c1) >= k)
-                  ? (
-                    (xavI2(c1) < 4096n)
-                      ? (
-                        al_eq(head(c2), sym("ldur-x"))
-                          ? (
-                            al_equal(xavI1(c2), xavI1(c1))
-                              ? (
-                                al_equal(xavI3(c2), 6n)
-                                  ? (
-                                    ((ssl < 0n) || (!(al_equal(xavI1(c2), rstr))))
-                                      ? (
-                                        (ssl < 0n)
-                                          ? (
-                                            al_bool((j >= 3n)) &&
-                                            al_equal(al_at(imap, al_wrap((j - 3n))), [sym("ldur-x"), xavI2(c2), 29n, ssl])
-                                          )
-                                          : (
-                                            al_equal(xavI2(c2), rstr)
-                                              ? true
-                                              : (
-                                                (oreg >= 0n)
-                                                  ? (
-                                                    al_equal(xavI2(c2), oreg)
-                                                      ? xavA64BcsBceMovOregP(imap, al_wrap((j - 3n)), ((al_wrap((j - 12n)) > 0n) ? al_wrap((j - 12n)) : 0n), rstr, oreg)
-                                                      : null
-                                                  )
-                                                  : null
-                                              )
-                                          )
-                                      )
-                                      : null
-                                  )
-                                  : null
-                              )
-                              : null
-                          )
-                          : null
-                      )
-                      : null
-                  )
-                  : null
-              )
-              : null
-          )
-          : null
-      );
-    } else if (al_truthy((() => {
-      switch (op) {
-        case sym("lbl"):
-        case sym("bl"):
-        case sym("blr"):
-        case sym("b"):
-        case sym("b-far"):
-        case sym("bcond"):
-        case sym("bcond-far"):
-        case sym("cbz"):
-        case sym("cbnz"):
-        case sym("tbz"):
-        case sym("tbnz"):
-        case sym("ret"):
-        case sym("br"):
-        case sym("brk"):
-        {
-          return true;
-        }
-        default:
-        {
-          return null;
-        }
-      }
-    })())) {
-      return null;
-    } else {
-      return xavA64BcsBceGuardScan(imap, al_wrap((j - 1n)), lim, k, rstr, oreg, ssl);
-    }
-  }
-}
-
-/** True when `imap[0..jb)` has a preheader `(movz didx 0 0) ... (b lhdr)` guarded by `(ldur-x rl r 6) (cmp-i rl k2) (bcond "le" _)`. */
-// local
-/** @param {readonly unknown[]} imap @param {bigint} jb @param {bigint} didx @param {bigint} k @param {bigint} rstr @param {bigint} oreg @param {bigint} ssl @returns {boolean} */
-function xavA64BcsBcePreP(imap, jb, didx, k, rstr, oreg, ssl) {
-  const n = al_len(imap);
-  const hasZ0 = (
-    (jb >= 1n)
-      ? (
-        al_equal(al_at(imap, al_wrap((jb - 1n))), [sym("movz"), didx, 0n, 0n])
-          ? true
-          : (
-            (jb >= 2n)
-              ? (
-                al_equal(al_at(imap, al_wrap((jb - 2n))), [sym("movz"), didx, 0n, 0n])
-                  ? (() => {
-                    const m1 = al_at(imap, al_wrap((jb - 1n)));
-                    return (
-                      ((xavA64GprWriteMask(m1) & xavBit(didx)) === 0n)
-                        ? (
-                          al_truthy(xavA64BcsBceRstrOkP(m1, rstr, ssl))
-                            ? al_bool((!(al_truthy((() => {
-                              switch (head(m1)) {
-                                case sym("lbl"):
-                                case sym("bl"):
-                                case sym("blr"):
-                                case sym("b"):
-                                case sym("b-far"):
-                                case sym("bcond"):
-                                case sym("bcond-far"):
-                                case sym("cbz"):
-                                case sym("cbnz"):
-                                case sym("tbz"):
-                                case sym("tbnz"):
-                                case sym("ret"):
-                                case sym("br"):
-                                case sym("brk"):
-                                {
-                                  return true;
-                                }
-                                default:
-                                {
-                                  return null;
-                                }
-                              }
-                            })()))))
-                            : null
-                        )
-                        : null
-                    );
-                  })()
-                  : null
-              )
-              : null
-          )
-      )
-      : null
-  );
-  if (((!al_truthy(hasZ0)) || (jb >= n))) {
-    return null;
-  } else {
-    return xavA64BcsBceGuardScan(imap, al_wrap((jb - 1n)), ((al_wrap((jb - 8n)) > 0n) ? al_wrap((jb - 8n)) : 0n), k, rstr, oreg, ssl);
-  }
-}
-
-/**
- * Scan straight-line backward `imap[j..lim)` from a `bl` (stopping on any label, branch, or write to `iv-t`/`rstr`/`ssl`)
- * for `(add-i iv-t iv-t 8)`, returning its index or `-1`.
- */
-// local
-/** @param {readonly unknown[]} imap @param {bigint} j @param {bigint} lim @param {bigint} ivT @param {bigint} rstr @param {bigint} ssl @returns {bigint} */
-function xavA64BcsBceCsStep(imap, j, lim, ivT, rstr, ssl) {
-  if ((j < lim)) {
-    return -1n;
-  } else {
-    const ins = al_at(imap, j);
-    const op = head(ins);
-    if (al_equal(ins, [sym("add-i"), ivT, ivT, 8n])) {
-      return j;
-    } else if ((!(al_truthy(xavA64BcsBceRstrOkP(ins, rstr, ssl))))) {
-      return -1n;
-    } else if (al_truthy((() => {
-      switch (op) {
-        case sym("lbl"):
-        case sym("b"):
-        case sym("b-far"):
-        case sym("bcond"):
-        case sym("bcond-far"):
-        case sym("cbz"):
-        case sym("cbnz"):
-        case sym("tbz"):
-        case sym("tbnz"):
-        case sym("ret"):
-        case sym("br"):
-        case sym("brk"):
-        {
-          return true;
-        }
-        default:
-        {
-          return null;
-        }
-      }
-    })())) {
-      return -1n;
-    } else if ((!((xavA64GprWriteMask(ins) & xavBit(ivT)) === 0n))) {
-      return -1n;
-    } else {
-      return xavA64BcsBceCsStep(imap, al_wrap((j - 1n)), lim, ivT, rstr, ssl);
-    }
-  }
-}
-
-/**
- * Verify a cold backedge `(b lhdr)` at `imap[k]` computes `didx = (iv_t + 8) >> 3` from an untouched `iv_t` and `rstr`,
- * returning `(values c-start step-pos)` for its cold block or `(values -1 -1)`.
- */
-// local
-/** @param {readonly unknown[]} imap @param {bigint} k @param {bigint} didx @param {bigint} ivT @param {bigint} rstr @param {bigint} ssl @param {boolean} fesc @returns {[bigint, bigint]} */
-function xavA64BcsBceBackSpan(imap, k, didx, ivT, rstr, ssl, fesc) {
-  const sp = (((k >= 2n) && al_equal(al_at(imap, al_wrap((k - 1n))), [sym("sbfm"), didx, ivT, 3n, 63n])) ? al_wrap((k - 2n)) : (((k >= 3n) &&
-    al_equal(al_at(imap, al_wrap((k - 1n))), [sym("mov-rr"), didx, ivT]) &&
-    al_equal(al_at(imap, al_wrap((k - 2n))), [sym("sbfm"), ivT, ivT, 3n, 63n])) ? al_wrap((k - 3n)) : (((k >= 4n) &&
-    al_equal(al_at(imap, al_wrap((k - 1n))), [sym("mov-rr"), didx, ivT]) &&
-    al_equal(al_at(imap, al_wrap((k - 3n))), [sym("sbfm"), ivT, ivT, 3n, 63n]) &&
-    al_truthy((() => {
-      const m2 = al_at(imap, al_wrap((k - 2n)));
-      return (
-        ((xavA64GprWriteMask(m2) & xavBit(ivT)) === 0n)
-          ? (
-            al_truthy(xavA64BcsBceRstrOkP(m2, rstr, ssl))
-              ? al_bool((!(al_truthy((() => {
-                switch (head(m2)) {
-                  case sym("lbl"):
-                  case sym("bl"):
-                  case sym("blr"):
-                  case sym("b"):
-                  case sym("b-far"):
-                  case sym("bcond"):
-                  case sym("bcond-far"):
-                  case sym("cbz"):
-                  case sym("cbnz"):
-                  case sym("tbz"):
-                  case sym("tbnz"):
-                  case sym("ret"):
-                  case sym("br"):
-                  case sym("brk"):
-                  {
-                    return true;
-                  }
-                  default:
-                  {
-                    return null;
-                  }
-                }
-              })()))))
-              : null
-          )
-          : null
-      );
-    })())) ? al_wrap((k - 4n)) : -1n)));
-  if ((sp < 0n)) {
-    return [-1n, -1n];
-  } else {
-    const p = al_at(imap, sp);
-    const stPos = (al_equal(p, [sym("add-i"), ivT, ivT, 8n]) ? sp : (((ivT >= 19n) &&
-      (ivT <= 25n) &&
-      al_eq(head(p), sym("bl")) &&
-      al_truthy(xavA64BcsBceRstrOkP(p, rstr, ssl))) ? xavA64BcsBceCsStep(imap, al_wrap((sp - 1n)), ((al_wrap((sp - 24n)) > 0n) ? al_wrap((sp - 24n)) : 0n), ivT, rstr, ssl) : (((!al_truthy(fesc)) &&
-      al_eq(head(p), sym("ldur-x")) &&
-      al_equal(xavI1(p), ivT) &&
-      al_equal(xavI2(p), 29n) &&
-      al_truthy(fixnump(xavI3(p))) &&
-      (xavI3(p) < 0n)) ? xavA64BcsBceSlotStep(imap, al_wrap((sp - 1n)), ((al_wrap((sp - 24n)) > 0n) ? al_wrap((sp - 24n)) : 0n), ivT, xavI3(p), rstr, ssl) : -1n)));
-    if ((stPos < 0n)) {
-      return [-1n, -1n];
-    } else {
-      const cs = xavA64BcsBceColdPrefix(imap, al_wrap((stPos - 1n)), ((al_wrap((stPos - 120n)) > 0n) ? al_wrap((stPos - 120n)) : 0n), ivT, rstr, ssl, fesc);
-      if ((cs < 0n)) {
-        return [-1n, -1n];
-      } else {
-        return [cs, stPos];
-      }
-    }
-  }
-}
-
-/**
- * Scan the inline loop body `imap[p..end)` (`lb-pos + 2 .. bj - 4`): reject any write to `iv-t` (unless exact inline
- * `(add-i iv-t iv-t 8) (sbfm didx iv-t 3 63) (b lhdr)`), any write to `rstr`/`ssl` (except `jb - 1` reload when `ssl < 0`),
- * any `br`/`blr`, and any internal label targeted from outside `[lb-pos .. bj]` or any jump table.
- */
-// local
-/** @param {readonly unknown[]} imap @param {bigint} p @param {bigint} end @param {bigint} lbPos @param {bigint} bj @param {bigint} jb @param {bigint} didx @param {bigint} ivT @param {bigint} rstr @param {bigint} ssl @param {XaiStrIntMap} l2b @param {[unknown, unknown]} indBlks @returns {boolean} */
-function xavA64BcsBceBodyOkP(imap, p, end, lbPos, bj, jb, lhdr, didx, ivT, rstr, ssl, l2b, indBlks) {
-  if ((p >= end)) {
-    return true;
-  } else {
-    const ins = al_at(imap, p);
-    const op = head(ins);
-    if ((al_eq(op, sym("br")) || al_eq(op, sym("blr")))) {
-      return null;
-    } else if ((al_eq(op, sym("lbl")) &&
-      (!(al_truthy(xavA64BcsBceLblClosedP(imap, 0n, al_len(imap), xavI1(ins), [cons(lbPos, bj)], l2b, indBlks)))))) {
-      return null;
-    } else if (((!((ssl < 0n) && (p === al_wrap((jb - 1n))))) &&
-      (!(al_truthy(xavA64BcsBceRstrOkP(ins, rstr, ssl)))))) {
-      return null;
-    } else if ((!((xavA64GprWriteMask(ins) & xavBit(ivT)) === 0n))) {
-      if (((al_wrap((p + 2n)) < end) &&
-        al_equal(ins, [sym("add-i"), ivT, ivT, 8n]) &&
-        al_equal(al_at(imap, al_wrap((p + 1n))), [sym("sbfm"), didx, ivT, 3n, 63n]) &&
-        al_equal(al_at(imap, al_wrap((p + 2n))), [sym("b"), lhdr]))) {
-        return xavA64BcsBceBodyOkP(imap, al_wrap((p + 3n)), end, lbPos, bj, jb, lhdr, didx, ivT, rstr, ssl, l2b, indBlks);
-      } else {
-        return null;
-      }
-    } else {
-      return xavA64BcsBceBodyOkP(imap, al_wrap((p + 1n)), end, lbPos, bj, jb, lhdr, didx, ivT, rstr, ssl, l2b, indBlks);
-    }
-  }
-}
-
-/**
- * Verify every jump into `lhdr` at `lh-pos` initializes `didx = 0` via a BCE preheader or comes from a verified cold
- * backedge block, and ensure every cold block is entered solely from inside the loop body or another cold block pre-step.
- */
-// local
-/** @param {readonly unknown[]} imap @param {bigint} k @param {bigint} n @param {bigint} lhPos @param {bigint} lbPos @param {bigint} bj @param {bigint} didx @param {bigint} limK @param {bigint} rstr @param {bigint} oreg @param {bigint} ssl @param {bigint} ivT @param {boolean} hasPre @param {readonly unknown[]} cspans @param {XaiStrIntMap} l2b @param {[unknown, unknown]} indBlks @param {boolean} fesc @returns {boolean} */
-function xavA64BcsBceEdgesOkP(imap, k, n, lhdr, lhPos, lbPos, bj, didx, limK, rstr, oreg, ssl, ivT, hasPre, cspans, l2b, indBlks, fesc) {
-  if ((k >= n)) {
-    return (
-      al_truthy(hasPre)
-        ? (() => {
-          const allowed = cons(cons(al_wrap((lbPos + 2n)), al_wrap((bj - 4n))), cspans);
-          return xavListFold(
-            ((ok, sp) => {
-              return (
-                al_truthy(ok)
-                  ? xavA64BcsBceLblClosedP(imap, 0n, n, xavI1(al_at(imap, head(sp))), allowed, l2b, indBlks)
-                  : null
-              );
-            }),
-            true,
-            cspans
-          );
-        })()
-        : null
-    );
-  } else {
-    const ins = al_at(imap, k);
-    const op = head(ins);
-    const tg = (() => {
-      switch (op) {
-        case sym("b"):
-        case sym("b-far"):
-        {
-          return xavI1(ins);
-        }
-        case sym("bcond"):
-        case sym("bcond-far"):
-        case sym("cbz"):
-        case sym("cbnz"):
-        {
-          return xavI2(ins);
-        }
-        case sym("tbz"):
-        case sym("tbnz"):
-        {
-          return xavI3(ins);
-        }
-        default:
-        {
-          return null;
-        }
-      }
-    })();
-    if (((tg === null) || (!(al_equal(tg, lhdr))))) {
-      return xavA64BcsBceEdgesOkP(imap, al_wrap((k + 1n)), n, lhdr, lhPos, lbPos, bj, didx, limK, rstr, oreg, ssl, ivT, hasPre, cspans, l2b, indBlks, fesc);
-    } else if ((al_eq(op, sym("b")) &&
-      (k < lhPos) &&
-      al_truthy(xavA64BcsBcePreP(imap, k, didx, limK, rstr, oreg, ssl)))) {
-      return xavA64BcsBceEdgesOkP(imap, al_wrap((k + 1n)), n, lhdr, lhPos, lbPos, bj, didx, limK, rstr, oreg, ssl, ivT, true, cspans, l2b, indBlks, fesc);
-    } else if ((al_eq(op, sym("b")) &&
-      (k >= al_wrap((lbPos + 2n))) &&
-      (k < al_wrap((bj - 4n))) &&
-      (k >= 2n) &&
-      al_equal(al_at(imap, al_wrap((k - 1n))), [sym("sbfm"), didx, ivT, 3n, 63n]) &&
-      al_equal(al_at(imap, al_wrap((k - 2n))), [sym("add-i"), ivT, ivT, 8n]))) {
-      return xavA64BcsBceEdgesOkP(imap, al_wrap((k + 1n)), n, lhdr, lhPos, lbPos, bj, didx, limK, rstr, oreg, ssl, ivT, hasPre, cspans, l2b, indBlks, fesc);
-    } else if (al_eq(op, sym("b"))) {
-      const [cs, stp] = xavA64BcsBceBackSpan(imap, k, didx, ivT, rstr, ssl, fesc);
-      if ((cs < 0n)) {
-        return null;
-      } else {
-        return xavA64BcsBceEdgesOkP(imap, al_wrap((k + 1n)), n, lhdr, lhPos, lbPos, bj, didx, limK, rstr, oreg, ssl, ivT, hasPre, cons(cons(cs, stp), cspans), l2b, indBlks, fesc);
-      }
-    } else {
-      return null;
-    }
-  }
-}
-
-/**
- * True when `ldr-rb` at `imap[idx]` lies in a `-O2` loop-versioned BCE fast loop (`0 <= didx <= K < len(rstr)`)
- * entered solely via `(lbl lhdr) (cmp-i didx K) (bcond "le" lbody)` with `+1` tagged IV `iv_t = didx << 3`,
- * `(add-i base rstr 14)` inside the loop body, untouched `rstr`/`iv_t`, and zero direct or jump-table side-entry.
- */
-// local
-/** @param {readonly unknown[]} imap @param {bigint} idx @param {bigint} jb @param {bigint} didx @param {bigint} rstr @param {bigint} oreg @param {bigint} ssl @param {XaiStrIntMap} l2b @param {[unknown, unknown]} indBlks @returns {boolean} */
-function xavA64BcsBceLoopP(imap, idx, jb, didx, rstr, oreg, ssl, l2b, indBlks) {
-  const [lbPos, lbody] = xavA64BcsFindLbl(imap, al_wrap((idx - 1n)), ((al_wrap((idx - 6n)) > 0n) ? al_wrap((idx - 6n)) : 0n), didx);
-  const fesc = xavA64BcsFrameEscP(imap, 0n, al_len(imap));
-  if ((((ssl < 0n) && al_truthy(fesc)) ||
-    (lbPos < 2n) ||
-    (jb <= lbPos) ||
-    (jb >= idx) ||
-    (al_wrap((lbPos + 1n)) >= al_len(imap)) ||
-    (rstr === 18n) ||
-    (rstr === didx) ||
-    (!(al_truthy((() => {
-      switch (head(al_at(imap, al_wrap((lbPos - 1n))))) {
-        case sym("b"):
-        case sym("b-far"):
-        case sym("ret"):
-        case sym("br"):
-        case sym("brk"):
-        {
-          return true;
-        }
-        default:
-        {
-          return null;
-        }
-      }
-    })()))))) {
-    return null;
-  } else {
-    const u = al_at(imap, al_wrap((lbPos + 1n)));
-    const ivT = (
-      (al_eq(head(u), sym("ubfm")) &&
-        al_equal(xavI2(u), didx) &&
-        al_equal(xavI3(u), 61n) &&
-        al_equal(xavI4(u), 60n) &&
-        al_truthy(fixnump(xavI1(u))) &&
-        (xavI1(u) >= 0n) &&
-        (xavI1(u) < 28n) &&
-        (!(al_equal(xavI1(u), 18n))) &&
-        (!(al_equal(xavI1(u), didx))) &&
-        (!(al_equal(xavI1(u), rstr))))
-        ? xavI1(u)
-        : -1n
-    );
-    const bj = (
-      (ivT >= 0n)
-        ? xavA64BcsSoleBr(imap, 0n, al_len(imap), al_str(xavLblKey(lbody)), -1n, l2b, indBlks)
-        : -1n
-    );
-    if (((bj < 4n) || (bj <= idx) || (al_wrap((bj - 4n)) < al_wrap((lbPos + 2n))))) {
-      return null;
-    } else {
-      const bi = al_at(imap, bj);
-      const ci = al_at(imap, al_wrap((bj - 1n)));
-      const li = al_at(imap, al_wrap((bj - 2n)));
-      const fi = al_at(imap, al_wrap((bj - 3n)));
-      return (
-        al_eq(head(bi), sym("bcond"))
-          ? (
-            al_equal(xavI1(bi), "le")
-              ? (
-                al_eq(head(ci), sym("cmp-i"))
-                  ? (
-                    al_equal(xavI1(ci), didx)
-                      ? (
-                        al_truthy(fixnump(xavI2(ci)))
-                          ? (
-                            (xavI2(ci) >= 0n)
-                              ? (
-                                (xavI2(ci) < 4096n)
-                                  ? (
-                                    al_eq(head(li), sym("lbl"))
-                                      ? (
-                                        (!(al_truthy(xavA64BcsIndHitP(imap, al_str(xavLblKey(xavI1(li))), l2b, indBlks))))
-                                          ? (
-                                            al_equal(fi, [sym("sbfm"), didx, ivT, 3n, 63n])
-                                              ? (
-                                                al_equal(al_at(imap, al_wrap((bj - 4n))), [sym("add-i"), ivT, ivT, 8n])
-                                                  ? (
-                                                    al_truthy(xavA64BcsBceBodyOkP(imap, al_wrap((lbPos + 2n)), al_wrap((bj - 4n)), lbPos, bj, jb, xavI1(li), didx, ivT, rstr, ssl, l2b, indBlks))
-                                                      ? xavA64BcsBceEdgesOkP(imap, 0n, al_len(imap), xavI1(li), al_wrap((bj - 2n)), lbPos, bj, didx, xavI2(ci), rstr, oreg, ssl, ivT, null, null, l2b, indBlks, fesc)
-                                                      : null
-                                                  )
-                                                  : null
-                                              )
-                                              : null
-                                          )
-                                          : null
-                                      )
-                                      : null
-                                  )
-                                  : null
-                              )
-                              : null
-                          )
-                          : null
-                      )
-                      : null
-                  )
-                  : null
-              )
-              : null
-          )
-          : null
-      );
-    }
-  }
-}
-
-/**
- * Scan backward `imap[j..lim)` (stopping on any write to `rstr`, label, call, or unconditional transfer) for a direct
- * `(ldur-x rlen rstr 6)` string-length load into `lm`, so straight-line checks past index 100 are also recognized.
- */
-// local
-/** @param {readonly unknown[]} imap @param {bigint} j @param {bigint} lim @param {bigint} rstr @param {XaiIntIntMap} lm @returns {XaiIntIntMap} */
-function xavA64BcsLocalLen(imap, j, lim, rstr, lm) {
-  if ((j < lim)) {
-    return lm;
-  } else {
-    const ins = al_at(imap, j);
-    const op = head(ins);
-    if ((al_eq(op, sym("ldur-x")) &&
-      al_equal(xavI2(ins), rstr) &&
-      al_equal(xavI3(ins), 6n) &&
-      al_truthy(fixnump(xavI1(ins))) &&
-      (xavI1(ins) >= 0n) &&
-      (xavI1(ins) < 28n) &&
-      (!(al_equal(xavI1(ins), rstr))))) {
-      return mapPut(lm, xavI1(ins), 0n);
-    } else if (al_truthy((() => {
-      switch (op) {
-        case sym("lbl"):
-        case sym("bl"):
-        case sym("blr"):
-        case sym("b"):
-        case sym("b-far"):
-        case sym("ret"):
-        case sym("br"):
-        case sym("brk"):
-        {
-          return true;
-        }
-        default:
-        {
-          return null;
-        }
-      }
-    })())) {
-      return lm;
-    } else if ((!((xavA64GprWriteMask(ins) & xavBit(rstr)) === 0n))) {
-      return lm;
-    } else {
-      return xavA64BcsLocalLen(imap, al_wrap((j - 1n)), lim, rstr, lm);
-    }
-  }
-}
-
-/**
- * True when `(ldr-r{b,h,w,x} d base didx 0)` at `imap[idx]` is a proven in-bounds read of a tag-2 string's UTF-8 payload
- * (`base = rstr + 14` with `didx + w - 1 < [rstr + 6]`, or `base = rstr + 13` with `w == 8` and `didx + 6 < [rstr + 6]`).
- */
-/** @param {readonly unknown[]} imap @param {bigint} idx @param {bigint} base @param {bigint} didx @param {bigint} w @param {XaiStrIntMap} l2b @param {[unknown, unknown]} indBlks @returns {boolean} */
-function xavA64SaBcStrReadP(imap, idx, base, didx, w, l2b, indBlks) {
+/** @param {readonly unknown[]} imap @param {bigint} idx @param {bigint} base @param {bigint} didx @param {bigint} w @param {bigint} vbase @param {XaiStrIntMap} l2b @param {[unknown, unknown]} indBlks @returns {boolean} */
+function xavA64SaBcStrReadP(imap, idx, base, didx, w, spOff, vbase, l2b, indBlks) {
   if (((idx < 3n) || (base < 0n) || (base >= 28n) || (didx < 0n) || (didx >= 30n) || (base === didx))) {
     return null;
   } else {
-    const [jb, rstr, off] = xavA64BcsFindBase(imap, al_wrap((idx - 1n)), ((al_wrap((idx - 80n)) > 0n) ? al_wrap((idx - 80n)) : 0n), base, w);
-    if ((jb < 1n)) {
+    const n = al_len(imap);
+    const bstart = xavA64BcsBlkStart(imap, idx);
+    const fm = xavA64BcsFaMask(imap, n, 2684354560n, 8n);
+    const [lmap, reach] = xavA64BcsReachInfo(imap, n, bstart);
+    const ecut = xavA64BcsEntryCut(imap, 1n, n, lmap, reach);
+    const [swOk, swTi, swTe, swFe] = xavA64BcsSwPro(imap, ecut, n, idx, lmap, reach, l2b, indBlks);
+    const [jb, rstr, off] = xavA64BcsFindBase(imap, idx, ecut, bstart, reach, base, w, l2b, indBlks);
+    if (((jb < 1n) ||
+      ((!(rstr === base)) && al_truthy(xavA64SaRegShiftedP(spOff, rstr))) ||
+      ((!((vbase & 1024n) === 0n)) &&
+        al_truthy((() => {
+          const bb = ((spOff === null) ? 0n : al_map_get_or(spOff, al_wrap((300n + base)), 0n));
+          const br = ((spOff === null) ? 0n : al_map_get_or(spOff, al_wrap((300n + rstr)), 0n));
+          return al_bool((!((xavA64XstrPayRem(bb) > 0n) || ((!(rstr === base)) && al_truthy(xavA64SaStrBaseMarkP(br))))));
+        })())))) {
       return null;
     } else {
       const req = ((off === 13n) ? 6n : al_wrap((w - 1n)));
-      const pv = al_at(imap, al_wrap((jb - 1n)));
-      const ssl = (
-        (al_eq(head(pv), sym("ldur-x")) &&
-          al_equal(xavI1(pv), rstr) &&
-          al_equal(xavI2(pv), 29n) &&
-          al_truthy(fixnump(xavI3(pv))) &&
-          (xavI3(pv) < 0n))
-          ? xavI3(pv)
-          : 0n
-      );
-      const oreg = xavA64BcsOrigReg(imap, 0n, ((40n < idx) ? 40n : idx), rstr, ssl);
-      const sp0a = ((ssl < 0n) ? mapPut(new Map(), al_wrap((1000n - ssl)), 1n) : mapPut(new Map(), rstr, 1n));
-      const sp0 = ((oreg >= 0n) ? mapPut(sp0a, oreg, 1n) : sp0a);
-      const lm0 = xavA64BcsScanLen(imap, 0n, ((256n < idx) ? 256n : idx), sp0, new Map());
-      const lm = xavA64BcsLocalLen(imap, al_wrap((jb - 1n)), ((al_wrap((jb - 12n)) > 0n) ? al_wrap((jb - 12n)) : 0n), rstr, lm0);
-      return al_or(
-        (
-          (al_len(lm) > 0n)
-            ? (() => {
+      const slim = (() => {
+        const s0 = ((al_wrap((jb - 8n)) > 1n) ? al_wrap((jb - 8n)) : 1n);
+        if ((s0 > bstart)) {
+          return s0;
+        } else {
+          return bstart;
+        }
+      })();
+      const [baseAt, ssl] = xavA64BcsFindSsl(imap, al_wrap((jb - 1n)), slim, jb, rstr);
+      const baseSrc = ((ssl < 0n) ? al_wrap((1000n - ssl)) : rstr);
+      const elim = ((ecut < idx) ? ecut : idx);
+      const olim = ((baseAt < elim) ? baseAt : elim);
+      const oreg = xavA64BcsResolveOreg(imap, olim, ecut, rstr, ssl, fm, swOk, swTi, swTe, swFe);
+      const rstrOk = (al_bool((oreg >= 0n)) || (al_bool((ssl === 0n)) && al_bool((rstr < 8n))));
+      if ((!al_truthy(rstrOk))) {
+        return null;
+      } else {
+        const sp0 = ((oreg >= 0n) ? mapPut(new Map(), oreg, 1n) : mapPut(new Map(), rstr, 1n));
+        const [lmOk, lm, lmEnt, spEnt] = xavA64BcsBuildLm(imap, n, idx, ecut, bstart, jb, baseAt, baseSrc, lmap, reach, swOk, swTi, swTe, swFe, fm, sp0, l2b, indBlks);
+        if (((!al_truthy(lmOk)) || ((al_len(lm) === 0n) && (al_len(spEnt) === 0n)))) {
+          return null;
+        } else {
+          return al_or(
+            (() => {
               const lim = ((al_wrap((idx - 16n)) > 0n) ? al_wrap((idx - 16n)) : 0n);
-              const rfix = xavA64BcsFixSrc(imap, al_wrap((idx - 1n)), ((al_wrap((idx - 16n)) > 0n) ? al_wrap((idx - 16n)) : 0n), didx);
-              return xavA64BcsFindChk(imap, al_wrap((idx - 1n)), lim, didx, rfix, req, lm, null, -1n, true, l2b, indBlks);
-            })()
-            : null
-        ),
-        () => ((req === 0n) ? xavA64BcsBceLoopP(imap, idx, jb, didx, rstr, oreg, ssl, l2b, indBlks) : null)
-      );
+              const rfix = xavA64BcsFixSrc(imap, al_wrap((idx - 1n)), ((al_wrap((idx - 16n)) > bstart) ? al_wrap((idx - 16n)) : bstart), didx);
+              return xavA64BcsFindChk(imap, al_wrap((idx - 1n)), lim, idx, ecut, didx, rfix, req, fm, lm, lmEnt, spEnt, null, -1n, true, l2b, indBlks);
+            })(),
+            () => ((req === 0n) ? xavA64BcsBceLoopP(imap, idx, jb, didx, rstr, oreg, ssl, l2b, indBlks) : null)
+          );
+        }
+      }
     }
   }
 }

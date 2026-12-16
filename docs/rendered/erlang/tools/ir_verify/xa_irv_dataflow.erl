@@ -3772,16 +3772,28 @@ xav_a64_xstr_pay_rem(C) ->
         false -> -1
     end.
 
-%% True when `v` is a spillable closure, `xba_dfk_*`, or bounded `xstr_*` marker for `4000+off` frame slots.
+%% True when `v` is a spillable closure, `xba_dfk_*`, or bounded/unshifted `xstr_*` marker for `4000+off` frame slots.
 % -spec xav_a64_ro_mark_p(integer()) -> boolean().
 xav_a64_ro_mark_p(V) ->
     case (V =:= -281474976710667) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
-            case xav_a64_sclo_mark_p(V) of
+            case (V =:= -281474976710668) of
                 AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                 _ ->
-                    ((xav_a64_xstr_base_len(V) > 0) orelse (xav_a64_xstr_pay_rem(V) > 0))
+                    case (V =:= -281474976710669) of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case (V =:= -281474976720000) of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    case xav_a64_sclo_mark_p(V) of
+                                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                        _ ->
+                                            ((xav_a64_xstr_base_len(V) > 0) orelse (xav_a64_xstr_pay_rem(V) > 0))
+                                    end
+                            end
+                    end
             end
     end.
 
@@ -5054,7 +5066,7 @@ xav_a64_sa_sum_used8(Sv) ->
     U3 = (U2 bor ((F0 band 255) bor (((F0 bsr 10) band 255) bor (((F0 bsr 20) band 255) bor ((F0 bsr 30) band 255))))),
     (U3 bor ((F1 band 255) bor (((F1 bsr 10) band 255) bor (((F1 bsr 20) band 255) bor ((F1 bsr 30) band 255))))).
 
-%% Exact equality of two 8-element function summaries.
+%% Exact equality of two 10-element function summaries.
 % -spec xav_a64_sa_sum_eq_p(list(), list()) -> boolean().
 xav_a64_sa_sum_eq_p(A, B) ->
     ((al_at(A, 0) =:= al_at(B, 0)) andalso
@@ -5064,9 +5076,11 @@ xav_a64_sa_sum_eq_p(A, B) ->
         (al_at(A, 4) =:= al_at(B, 4)) andalso
         (al_at(A, 5) =:= al_at(B, 5)) andalso
         (al_at(A, 6) =:= al_at(B, 6)) andalso
-        (al_at(A, 7) =:= al_at(B, 7))).
+        (al_at(A, 7) =:= al_at(B, 7)) andalso
+        (al_at(A, 8) =:= al_at(B, 8)) andalso
+        (al_at(A, 9) =:= al_at(B, 9))).
 
-%% True when an 8-element function summary is completely empty (all provenance & TC-read words zero).
+%% True when a 10-element function summary is completely empty (all provenance, TC-read, oc & cs words zero).
 % -spec xav_a64_sa_sum_zero_p(list()) -> boolean().
 xav_a64_sa_sum_zero_p(S) ->
     ((al_at(S, 0) =:= 0) andalso
@@ -5075,7 +5089,9 @@ xav_a64_sa_sum_zero_p(S) ->
         (al_at(S, 3) =:= 0) andalso
         (al_at(S, 4) =:= 0) andalso
         (al_at(S, 5) =:= 0) andalso
-        (al_at(S, 7) =:= 0)).
+        (al_at(S, 7) =:= 0) andalso
+        (al_at(S, 8) =:= 0) andalso
+        (al_at(S, 9) =:= 0)).
 
 %% Enqueue callers `cs` not yet in `fpfns` onto FIFO tail `qb`.
 % local

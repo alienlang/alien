@@ -2625,11 +2625,12 @@
                        (or acc (and (fx>= k 0) (not (fx= (fxand v 2) 0)))))
              nil tcf))))
 
-;; Format diagnostic when static-label-tainted input mask `hit` (bits 0..7 GPR, bit 8 FP, bit 9 TC) enters `who`.
+;; Format diagnostic when static-label-tainted input mask `hit` (bits 0..7 GPR, 8 FP, 9 TC, 19..27 CS GPR) enters `who`.
 (def xav-a64-sa-sink-msg ((hit i64) (who str) (fn-name str) (idx i64)) -> str
   (cat fn-name "@" (str idx) ": forbidden static code/data label address passed in "
        (cond
          ((not (fx= (fxand hit 255) 0)) (cat "x" (str (xav-a64-first-bit (fxand hit 255) 0))))
+         ((not (fx= (fxand hit 267911168) 0)) (cat "x" (str (xav-a64-first-bit (fxand hit 267911168) 0))))
          ((not (fx= (fxand hit 256) 0)) "fp")
          (t "tc"))
        " to " who " (stores through parameter)"))
@@ -2729,13 +2730,15 @@
       (bind (q0 q1 q2 q3 q4 q5) (xav-a64-p-set r v p0 p1 p2 p3 p4 p5)
         (xav-a64-p-set-mask (fxand wm (fx- wm 1)) v q0 q1 q2 q3 q4 q5)))))
 
-;; Read 12-bit provenance of FP register `d` (0..31) from `(fp0, fp1, fph)`.
+;; Read 12-bit provenance of FP register `d` (0..31) from `(fp0, fp1, fph)` (fph[32..47] tracks `d8..d15`).
 (def xav-a64-fp-get ((d i64) (fp0 i64) (fp1 i64) (fph i64)) -> i64
   (cond
     ((or (fx< d 0) (fx>= d 32)) 0)
     ((fx< d 5) (fxand (fxshr fp0 (fx* d 12)) 4095))
     ((fx< d 8) (fxand (fxshr fp1 (fx* (fx- d 5) 12)) 4095))
-    ((fx< d 16) (fxand (fxshr fp1 48) 4095))
+    ((fx< d 16)
+     (fxor (if (fx= (fxand fph (xav-bit (fx+ d 24))) 0) 0 (fxand (fxshr fp1 48) 4095))
+       (if (fx= (fxand fph (xav-bit (fx+ d 32))) 0) 0 256)))
     (t (fxor (if (fx= (fxand fph (xav-bit (fx- d 16))) 0) 0 (fxand (fxshr fp1 36) 4095))
          (if (fx= (fxand fph (xav-bit d)) 0) 0 256)))))
 
@@ -2752,13 +2755,15 @@
     ((or (fx< d 0) (fx>= d 32)) (values fp0 fp1 fph))
     ((fx< d 5) (values (xav-a64-p-put-w fp0 d v) fp1 fph))
     ((fx< d 8) (values fp0 (xav-a64-p-put-w fp1 (fx- d 5) v) fph))
-    ((fx< d 16) (values fp0 (fxor fp1 (fxshl (fxand v 4095) 48)) fph))
-    (t
-     (let* ((gb (xav-bit (fx- d 16)))
-            (ib (xav-bit d))
-            (h0 (fxand fph (fxxor ib 4294967295))))
+    ((fx< d 16)
+     (let* ((gb (xav-bit (fx+ d 24))) (h0 (fxand fph (fxxor (xav-bit (fx+ d 32)) 281474976710655))))
        (if (fx= v 0)
-         (values fp0 fp1 (fxand h0 (fxxor gb 4294967295)))
+         (values fp0 fp1 (fxand h0 (fxxor gb 281474976710655)))
+         (values fp0 (fxor fp1 (fxshl (fxand v 4095) 48)) (fxor h0 gb)))))
+    (t
+     (let* ((gb (xav-bit (fx- d 16))) (h0 (fxand fph (fxxor (xav-bit d) 281474976710655))))
+       (if (fx= v 0)
+         (values fp0 fp1 (fxand h0 (fxxor gb 281474976710655)))
          (values fp0 (fxor fp1 (fxshl (fxand v 4095) 36)) (fxor h0 gb)))))))
 
 ;; Write 12-bit provenance `v` into every FP register set in 32-bit mask `dm`.
@@ -2769,7 +2774,7 @@
       (bind (q0 q1 qh) (xav-a64-fp-set d v fp0 fp1 fph)
         (xav-a64-fp-set-mask (fxand dm (fx- dm 1)) v q0 q1 qh)))))
 
-;; Union of all caller-saved FP provenances (`d0..d7` and active `d16..d31`) for passing `fp-in` into a callee.
+;; Union of all FP provenances (`d0..d7`, `d8..d15`, and `d16..d31`) for passing `fp-in` into a callee.
 (def xav-a64-fp-caller-union ((fp0 i64) (fp1 i64) (fph i64)) -> i64
   (fxor (fxand fp0 4095)
     (fxor (fxand (fxshr fp0 12) 4095)
@@ -2780,7 +2785,8 @@
               (fxor (fxand (fxshr fp1 12) 4095)
                 (fxor (fxand (fxshr fp1 24) 4095)
                   (fxor (if (fx= (fxand fph 65535) 0) 0 (fxand (fxshr fp1 36) 4095))
-                    (if (fx= (fxshr fph 16) 0) 0 256)))))))))))
+                    (fxor (if (fx= (fxand (fxshr fph 32) 255) 0) 0 (fxand (fxshr fp1 48) 4095))
+                      (if (fx= (fxor (fxand (fxshr fph 16) 65535) (fxand (fxshr fph 40) 255)) 0) 0 256))))))))))))
 
 ;; Apply a 10-bit callee input dependency mask `dep` to caller's current `(p0, p1, afp, atc)` -> 12-bit provenance.
 (def xav-a64-sa-apply-dep ((dep i64) (p0 i64) (p1 i64) (afp i64) (atc i64)) -> i64

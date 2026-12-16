@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 151 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 147 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -541,20 +541,24 @@ def xav_a64_sa_scan_fn(imap: list[Any], i: int, n: int, m: int, nm: str, cfgm: d
             )))))))(op)
             return xav_a64_sa_scan_fn(imap, al_wrap((i + 1)), n, m1, nm, cfgm, ataken, ext_clo)
 
-# Reject a direct call or tail transfer to user callee `tgt` when a static-label-tainted argument (GPR `x0..x7` in
-# either `sa-m` half, FP, or TC word read by `tgt`) enters a parameter lane that `tgt` (or a transitive callee) stores through.
+# Reject a direct call or tail transfer to user callee `tgt` when a static-label-tainted argument (GPR `x0..x7` or
+# `x19..x27` in either `sa-m` half, FP `d0..d31`, or TC word read by `tgt`) enters a sink lane of `tgt`.
 # local
 def xav_a64_sa_param_store_err(tgt: str, st: list[Any], ctx: list[Any], fn_name: str, idx: int) -> str:
     sa_raw = al_at(st, 25)
-    sa8 = (((sa_raw & 1073741823) | (sa_raw >> 30)) & 255)
-    fsa = (al_at(st, 28) & 4294902015)
+    sa_all = ((sa_raw & 1073741823) | (sa_raw >> 30))
+    sa8 = (sa_all & 255)
+    sa_cs = ((sa_all >> 19) & 511)
+    fsa = al_at(st, 28)
     tcf = al_at(st, 24)
-    if (al_num_eq(sa8, 0) and al_num_eq(fsa, 0) and al_num_eq(al_len(tcf), 0)):
+    if (al_num_eq(sa8, 0) and al_num_eq(sa_cs, 0) and al_num_eq(fsa, 0) and al_num_eq(al_len(tcf), 0)):
         return ""
     else:
         sv = al_map_get_or(al_at(al_at(ctx, 9), 0), tgt, None)
         stin = (0 if (sv is None) else (al_at(sv, 5) & 1023))
-        if al_num_eq(stin, 0):
+        oc_w = (((al_at(sv, 8) >> 20) & 1023) if (vecp(sv) and (al_len(sv) >= 9)) else 0)
+        cs_h = xav_a64_sa_cs_bad_store(sv, st)
+        if (al_num_eq(stin, 0) and al_num_eq(oc_w, 0) and al_num_eq(cs_h, 0)):
             return ""
         else:
             tr = (al_at(sv, 7) if (al_len(sv) >= 8) else 8589934591)
@@ -564,19 +568,34 @@ def xav_a64_sa_param_store_err(tgt: str, st: list[Any], ctx: list[Any], fn_name:
                 if ((not al_num_eq((stin & 512), 0)) and al_truthy(xav_a64_tcf_hits_rd_p(tcf, tsink)))
                 else 0
             )
-            hit = ((sa8 | ((0 if al_num_eq(fsa, 0) else 256) | tcin)) & stin)
+            tcin_oc = (
+                512
+                if ((not al_num_eq((oc_w & 512), 0)) and al_truthy(xav_a64_tcf_hits_rd_p(tcf, 8589934591)))
+                else 0
+            )
+            hit = (cs_h | xav_a64_sa_oc_hit(
+                sv,
+                st,
+                sa8,
+                fsa,
+                tcin_oc,
+                ((sa8 | ((0 if al_num_eq(fsa, 0) else 256) | tcin)) & stin)
+            ))
             if al_num_eq(hit, 0):
                 return ""
             else:
                 return xav_a64_sa_sink_msg(hit, tgt, fn_name, idx)
 
 # Reject an indirect closure call (`blr`, closure tail `br`, or closure `rt_tail_guard`) when any active static-tainted
-# argument (`arg-mask` of `x0..x7`, FP, or TC) hits the closure store-through-parameter mask (exact target mask when `x9`
-# carries a local static closure `consts` marker `<= -281474976711000`, else arity-scoped `clo-astin` / `clo-stin`).
+# argument (`arg-mask` of `x0..x7`, `x19..x27`, FP `d0..d31`, or TC) hits the closure store-through-parameter mask.
 def xav_a64_sa_ind_store_err(st: list[Any], ctx: list[Any], arg_mask: int, fn_name: str, idx: int, who: str) -> str:
     sa_info = al_at(ctx, 9)
     cstin0 = al_at(sa_info, 4)
-    if al_num_eq(cstin0, 0):
+    clo_cs = (al_at(sa_info, 10) if (al_len(sa_info) >= 11) else 0)
+    cs_h = xav_a64_sa_cs_bad_store_word(clo_cs, st)
+    if (not al_num_eq(cs_h, 0)):
+        return xav_a64_sa_sink_msg(cs_h, who, fn_name, idx)
+    elif al_num_eq(cstin0, 0):
         return ""
     else:
         imap = al_at(ctx, 3)
@@ -601,7 +620,7 @@ def xav_a64_sa_ind_store_err(st: list[Any], ctx: list[Any], arg_mask: int, fn_na
         else:
             sa_raw = al_at(st, 25)
             sa8 = ((((sa_raw & 1073741823) | (sa_raw >> 30)) & 255) & arg_mask)
-            fsa = (0 if al_num_eq((al_at(st, 28) & 4294902015), 0) else 256)
+            fsa = (0 if al_num_eq(al_at(st, 28), 0) else 256)
             tcin = (512 if al_truthy(xav_a64_tcf_has_sa_p(al_at(st, 24))) else 0)
             hit = ((sa8 | (fsa | tcin)) & cstin)
             if al_num_eq(hit, 0):
@@ -636,7 +655,11 @@ def xav_a64_sa_staged_hit_p(es: XaiIntIntMap, boff: int, skip: int, j: int, narg
 def xav_a64_sa_ind_disp_err(tgt: str, st: list[Any], ctx: list[Any], creg: int, areg: int, skip: int, fn_name: str, idx: int) -> str:
     sa_info = al_at(ctx, 9)
     cstin0 = al_at(sa_info, 4)
-    if al_num_eq(cstin0, 0):
+    clo_cs = (al_at(sa_info, 10) if (al_len(sa_info) >= 11) else 0)
+    cs_h = xav_a64_sa_cs_bad_store_word(clo_cs, st)
+    if (not al_num_eq(cs_h, 0)):
+        return xav_a64_sa_sink_msg(cs_h, tgt, fn_name, idx)
+    elif al_num_eq(cstin0, 0):
         return ""
     else:
         has_k = (al_bool((creg in al_at(st, 13))) and al_bool(((al_at(st, 13)).get(creg) >= 0)))
@@ -663,7 +686,7 @@ def xav_a64_sa_ind_disp_err(tgt: str, st: list[Any], ctx: list[Any], creg: int, 
         if al_num_eq(cstin, 0):
             return ""
         else:
-            fsa = (0 if al_num_eq((al_at(st, 28) & 4294902015), 0) else 256)
+            fsa = (0 if al_num_eq(al_at(st, 28), 0) else 256)
             tcin = (512 if al_truthy(xav_a64_tcf_has_sa_p(al_at(st, 24))) else 0)
             hit0 = ((fsa | tcin) & cstin)
             if (not al_num_eq(hit0, 0)):
@@ -898,7 +921,7 @@ def xav_a64_sa_step_generic(ins: list[Any], p0: int, p1: int, p2: int, p3: int, 
                                         )((31 if ((wr0 >= 31) or (not al_num_eq((w30 & (1 | xav_bit(wr0))), 0))) else wr0))
                                 )(((spm >> 32) & 31))
                         )((1 if (al_num_eq((w30 & 1), 0) and (not al_num_eq((spm & 2147483648), 0))) else 0))
-                )(((s0 | w30) if (not al_num_eq((vrm & (spm & 2147483647)), 0)) else s0))
+                )(((s0 | w30) if (not al_num_eq((vrm & ((spm & 2147483647) | 2147483648)), 0)) else s0))
         )(((spm & (w30 ^ 2147483647)) | 536870912))
     )
     tcm1 = (
@@ -1176,18 +1199,38 @@ def xav_a64_sa_bl_wr_reg(tgt: Any, imap: list[Any], s: int, i: int) -> int:
 
 # Step a non-tail `bl` or `blr` call in `xav-a64-sa-blk-step`, returning `(values call-vec acc1)`.
 # local
-def xav_a64_sa_step_call(fctx: list[Any], op: str, ins: list[Any], s: int, i: int, p0: int, p1: int, fp0: int, fp1: int, fph: int, spm: int, tcm: int, tc, sp_sa, sp_unk: int, sp_off, acc: list[Any]) -> tuple[list[Any], list[Any]]:
+def xav_a64_sa_step_call(fctx: list[Any], op: str, ins: list[Any], s: int, i: int, p0: int, p1: int, p3: int, p4: int, p5: int, fp0: int, fp1: int, fph: int, spm: int, tcm: int, tc, sp_sa, sp_unk: int, sp_off, acc: list[Any]) -> tuple[list[Any], list[Any]]:
     imap = al_at(fctx, 0)
     is_bl = al_eq(op, sym("bl"))
     tgt = (xav_i1(ins) if al_truthy(is_bl) else None)
     _u, sv, rt_pm = (
-    xav_a64_sa_resolve_tgt(tgt, al_at(fctx, 2), al_at(fctx, 3), al_at(fctx, 5), al_at(fctx, 7), imap, i)
+    xav_a64_sa_resolve_tgt(
+        tgt,
+        al_at(fctx, 2),
+        al_at(fctx, 3),
+        al_at(fctx, 5),
+        al_at(fctx, 7),
+        al_at(fctx, 10),
+        imap,
+        i
+    )
     if al_truthy(is_bl)
     else (
         lambda ar:
             (
                 lambda cs:
-                    (None, [al_at(fctx, 3), 0, 0, 0, 0, cs, -281474976710657, (0 if al_num_eq((cs & 512), 0) else 8589934591)], 0)
+                    (None, [
+                        al_at(fctx, 3),
+                        0,
+                        0,
+                        0,
+                        0,
+                        cs,
+                        -281474976710657,
+                        (0 if al_num_eq((cs & 512), 0) else 8589934591),
+                        561850441793536,
+                        al_at(fctx, 10)
+                    ], 0)
             )(xav_a64_sa_cstin_for(al_at(fctx, 5), al_at(fctx, 7), ar))
     )(xav_a64_sa_ind_call_arity(
             imap,
@@ -1200,7 +1243,8 @@ def xav_a64_sa_step_call(fctx: list[Any], op: str, ins: list[Any], s: int, i: in
         if al_truthy(is_bl)
         else None
     )
-    np0a, np1, nfp0, nfp1, nfph, ntc, nstin, ptcr = xav_a64_sa_call_effect(
+    no_oc = al_bool((not al_num_eq((al_at(fctx, 9) & 4), 0)))
+    np0a, np1a, nfp0a, nfp1a, nfph, ntca, nstin, ptcr = xav_a64_sa_call_effect(
     sv,
     rt_pm,
     p0,
@@ -1217,16 +1261,34 @@ def xav_a64_sa_step_call(fctx: list[Any], op: str, ins: list[Any], s: int, i: in
     ),
     al_at(fctx, 6)
 )
+    np0b, np1b, nfp0b, nfp1b, ntcb, acc_oc = xav_a64_sa_call_oc(
+    sv,
+    p0,
+    p1,
+    fp0,
+    fp1,
+    fph,
+    tc,
+    sp_off,
+    np0a,
+    np1a,
+    nfp0a,
+    nfp1a,
+    ntca,
+    no_oc,
+    acc
+)
+    np0c, np1, nfp0, nfp1, ntc, acc_cs, osh_cs = xav_a64_sa_call_cs(sv, p3, p4, p5, sp_off, np0b, np1b, nfp0b, nfp1b, ntcb, no_oc, acc_oc)
     np0 = (
         0
         if (al_truthy(is_bl) and
             (al_equal(tgt, "rt_b_at") or al_equal(tgt, "rt_b_vec_ref")) and
             al_num_eq((p0 & 1023), 0) and
             ((not al_num_eq((spm & 8796093022208), 0)) or al_truthy(xav_a64_tcm_nt5_p(tcm, 0))))
-        else np0a
+        else np0c
     )
     wr, wsl = (xav_a64_sa_bl_wr_info(tgt, imap, s, i, sp_off) if al_truthy(is_bl) else (31, 0))
-    acc0 = (acc if al_num_eq(nstin, 0) else map_put(acc, 5, (al_at(acc, 5) | nstin)))
+    acc0 = (acc_cs if al_num_eq(nstin, 0) else map_put(acc_cs, 5, (al_at(acc_cs, 5) | nstin)))
     acc1 = (acc0 if al_num_eq(ptcr, 0) else map_put(acc0, 7, xav_a64_sa_tr_or(al_at(acc0, 7), ptcr)))
     nt5 = (
         8796093022208
@@ -1246,7 +1308,8 @@ def xav_a64_sa_step_call(fctx: list[Any], op: str, ins: list[Any], s: int, i: in
     nhi = (((tcm >> 30) & 536346624) | ((1 if ((not al_num_eq(nt5, 0)) or al_num_eq((np0 & 2047), 0)) else 0) | (2 if ((not al_num_eq(nt5_1, 0)) or al_num_eq(((np0 >> 12) & 2047), 0)) else 0)))
     tcm1 = ((((tcm & 1073741823) & 1073217536) | 268435456) | al_wrap((nhi << 30)))
     so0 = (None if (sp_off is None) else xav_a64_spoff_del_mask(sp_off, 524287))
-    so1 = (map_put(({} if (so0 is None) else so0), 200, wsl) if (wsl < 0) else so0)
+    so1a = (map_put(({} if (so0 is None) else so0), 200, wsl) if (wsl < 0) else so0)
+    so1 = xav_a64_sa_sh_apply_call(so1a, (osh_cs | xav_a64_sa_call_ret_sh(sv, rt_pm, sp_off, np0, np1, ntc)))
     return ([np0, np1, nfp0, nfp1, nfph, spm1, tcm1, ntc, so1], acc1)
 
 # Step a terminator branch (`b`, `bcond`, `cbz`, `cbnz`, `tbz`, `tbnz`, `br`) in `xav-a64-sa-blk-step`, folding
@@ -1266,21 +1329,25 @@ def xav_a64_sa_step_branch(fctx: list[Any], op: str, ins: list[Any], s: int, i: 
                 (al_wrap((i - 16)) if (al_wrap((i - 16)) > s) else s)
             )
             cs = xav_a64_sa_cstin_for(al_at(fctx, 5), al_at(fctx, 7), ar)
-            np0, np1, nfp0, nfp1, nfph, ntc, nstin, ptcr = xav_a64_sa_call_effect(
-    [al_at(fctx, 3), 0, 0, 0, 0, cs, -281474976710657, (0 if al_num_eq((cs & 512), 0) else 8589934591)],
-    0,
-    p0,
-    p1,
-    fp0,
-    fp1,
-    fph,
-    tc,
-    None,
-    0,
-    al_at(fctx, 6)
-)
-            acc0 = (acc if al_num_eq(nstin, 0) else map_put(acc, 5, (al_at(acc, 5) | nstin)))
+            isv = [
+                al_at(fctx, 3),
+                0,
+                0,
+                0,
+                0,
+                cs,
+                -281474976710657,
+                (0 if al_num_eq((cs & 512), 0) else 8589934591),
+                561850441793536,
+                al_at(fctx, 10)
+            ]
+            no_oc = al_bool((not al_num_eq((al_at(fctx, 9) & 4), 0)))
+            np0a, np1a, nfp0a, nfp1a, nfph, ntca, nstin, ptcr = xav_a64_sa_call_effect(isv, 0, p0, p1, fp0, fp1, fph, tc, None, 0, al_at(fctx, 6))
+            np0, np1, nfp0, nfp1, ntc, acc_cs, osh_cs = xav_a64_sa_call_cs(isv, p3, p4, p5, sp_off, np0a, np1a, nfp0a, nfp1a, ntca, no_oc, acc)
+            acc0 = (acc_cs if al_num_eq(nstin, 0) else map_put(acc_cs, 5, (al_at(acc_cs, 5) | nstin)))
             acc0b = (acc0 if al_num_eq(ptcr, 0) else map_put(acc0, 7, xav_a64_sa_tr_or(al_at(acc0, 7), ptcr)))
+            osh = ((osh_cs | xav_a64_sa_call_ret_sh(isv, 0, sp_off, np0, np1, ntc)) & ((al_at(fctx, 4) & 255) | 256))
+            acc0c = xav_a64_sa_acc_sh(acc0b, al_wrap((osh << 40)))
             nt5 = (
                 al_bool(al_num_eq((al_at(fctx, 3) & 2199023255552), 0)) and
                 al_bool(al_num_eq((np0 & 1023), 0))
@@ -1300,7 +1367,7 @@ def xav_a64_sa_step_branch(fctx: list[Any], op: str, ins: list[Any], s: int, i: 
                 nt5,
                 nt5_1,
                 al_at(fctx, 4),
-                acc0b
+                acc0c
             )
             return (st_out, acc1, True)
     else:
@@ -1308,9 +1375,19 @@ def xav_a64_sa_step_branch(fctx: list[Any], op: str, ins: list[Any], s: int, i: 
         if (stringp(tgt) and
             (not (xav_lbl_key(tgt) in al_at(fctx, 1))) and
             (not al_truthy(xav_a64_trap_lbl_p(tgt)))):
-            _u, sv, rt_pm = xav_a64_sa_resolve_tgt(tgt, al_at(fctx, 2), al_at(fctx, 3), al_at(fctx, 5), al_at(fctx, 7), imap, i)
+            _u, sv, rt_pm = xav_a64_sa_resolve_tgt(
+    tgt,
+    al_at(fctx, 2),
+    al_at(fctx, 3),
+    al_at(fctx, 5),
+    al_at(fctx, 7),
+    al_at(fctx, 10),
+    imap,
+    i
+)
             st_p = (al_equal(tgt, "rt_call_clo") or (al_equal(tgt, "rt_b_funcall") or al_equal(tgt, "rt_b_apply")))
-            np0, np1, nfp0, nfp1, nfph, ntc, nstin, ptcr = xav_a64_sa_call_effect(
+            no_oc = al_bool((not al_num_eq((al_at(fctx, 9) & 4), 0)))
+            np0a, np1a, nfp0a, nfp1a, nfph, ntca, nstin, ptcr = xav_a64_sa_call_effect(
     sv,
     rt_pm,
     p0,
@@ -1327,8 +1404,28 @@ def xav_a64_sa_step_branch(fctx: list[Any], op: str, ins: list[Any], s: int, i: 
     ),
     al_at(fctx, 6)
 )
-            acc0 = (acc if al_num_eq(nstin, 0) else map_put(acc, 5, (al_at(acc, 5) | nstin)))
+            np0b, np1b, nfp0b, nfp1b, ntcb, acc_oc = xav_a64_sa_call_oc(
+    sv,
+    p0,
+    p1,
+    fp0,
+    fp1,
+    fph,
+    tc,
+    sp_off,
+    np0a,
+    np1a,
+    nfp0a,
+    nfp1a,
+    ntca,
+    no_oc,
+    acc
+)
+            np0, np1, nfp0, nfp1, ntc, acc_cs, osh_cs = xav_a64_sa_call_cs(sv, p3, p4, p5, sp_off, np0b, np1b, nfp0b, nfp1b, ntcb, no_oc, acc_oc)
+            acc0 = (acc_cs if al_num_eq(nstin, 0) else map_put(acc_cs, 5, (al_at(acc_cs, 5) | nstin)))
             acc0b = (acc0 if al_num_eq(ptcr, 0) else map_put(acc0, 7, xav_a64_sa_tr_or(al_at(acc0, 7), ptcr)))
+            osh = ((osh_cs | xav_a64_sa_call_ret_sh(sv, rt_pm, sp_off, np0, np1, ntc)) & ((al_at(fctx, 4) & 255) | 256))
+            acc0c = xav_a64_sa_acc_sh(acc0b, al_wrap((osh << 40)))
             tk = (al_at(sv, 6) if (vecp(sv) and (al_len(sv) >= 7)) else -281474976710657)
             nt5 = (
                 (
@@ -1348,7 +1445,7 @@ def xav_a64_sa_step_branch(fctx: list[Any], op: str, ins: list[Any], s: int, i: 
                 if vecp(sv)
                 else None
             )
-            acc1 = xav_a64_sa_acc_ret(np0, np1, nfp0, nfp1, nfph, ntc, tk, nt5, nt5_1, al_at(fctx, 4), acc0b)
+            acc1 = xav_a64_sa_acc_ret(np0, np1, nfp0, nfp1, nfph, ntc, tk, nt5, nt5_1, al_at(fctx, 4), acc0c)
             return (st_out, acc1, al_eq(op, sym("b")))
         else:
             return (st_out, acc, ((xav_a64_trap_lbl_p(tgt) if stringp(tgt) else None) if al_eq(op, sym("b")) else None))
@@ -1373,11 +1470,7 @@ def xav_a64_sa_step_adr(op: str, ins: list[Any], imap: list[Any], s: int, i: int
     so0 = (None if (sp_off is None) else xav_a64_spoff_del(sp_off, d))
     so1 = ((
         lambda bl:
-            (
-                map_put(({} if (so0 is None) else so0), al_wrap((300 + d)), al_wrap((-281474976720000 - bl)))
-                if ((bl > 0) and (bl <= 16777215))
-                else so0
-            )
+            map_put(({} if (so0 is None) else so0), al_wrap((300 + d)), (al_wrap((-281474976720000 - bl)) if ((bl >= 0) and (bl <= 16777215)) else -281474976710668))
     )(al_map_get_or(xlens, xav_i2(ins), -1)) if (al_eq(op, sym("adr-lbl-add")) and
         al_truthy(fixnump(d)) and
         (d >= 0) and
@@ -1583,11 +1676,8 @@ def xav_a64_sa_step_alu2(op, ins: list[Any], imap: list[Any], s: int, i: int, d:
     bm = ((xav_bit(s1) if (al_truthy(fixnump(s1)) and (s1 >= 0) and (s1 < 31)) else 0) | (xav_bit(s2) if (al_truthy(fixnump(s2)) and (s2 >= 0) and (s2 < 31)) else 0))
     v = (xav_a64_p_get(s1, p0, p1, p2, p3, p4, p5) | xav_a64_p_get(s2, p0, p1, p2, p3, p4, p5))
     ns0 = ((spm & (k | 35182224605184)) | 536870912)
-    ns1 = (
-        (ns0 | db)
-        if ((not al_num_eq((spm & bm), 0)) or al_equal(s1, 31) or al_equal(s2, 31))
-        else ns0
-    )
+    s1_sp = (al_equal(s1, 31) and (al_eq(op, sym("add-ext")) or al_eq(op, sym("sub-ext"))))
+    ns1 = ((ns0 | db) if ((not al_num_eq((spm & bm), 0)) or al_truthy(s1_sp)) else ns0)
     ns = (
         xav_a64_spm_meta_step(op, ins, imap, s, i, ns1, d)
         if (al_truthy(has_wr) or al_num_eq(d, 0) or al_num_eq(d, 1) or al_num_eq(d, 11))
@@ -1608,43 +1698,13 @@ def xav_a64_sa_step_alu2(op, ins: list[Any], imap: list[Any], s: int, i: int, d:
         ((nt0 | db) if (not al_num_eq(((tcm & 1073741823) & bm), 0)) else nt0)
     )
     so0 = (None if (sp_off is None) else xav_a64_spoff_del(sp_off, d))
-    so1 = (
+    so1a = (
         xav_a64_sa_csel_pair_so(imap, s, i, d, s1, s2, xav_i4(ins), p0, p1, p2, p3, p4, p5, so0)
         if al_eq(op, sym("csel"))
         else so0
     )
+    so1 = xav_a64_sa_sh_alu2(op, d, s1, s2, v, sp_off, so1a)
     return (v, ns, tcm1, so1, (-281474976710657 if al_num_eq(d, 0) else x0k))
-
-# Compute `x0k` after a 1-source ALU op writing `d` from `sr` (propagating `sp-off[390]` on `mov-rr 0 1` across blocks).
-# local
-def xav_a64_sa_alu1_x0k(op: str, d: int, sr, imap: list[Any], i: int, sp_off, x0k: int) -> int:
-    if (not al_num_eq(d, 0)):
-        return x0k
-    elif (al_eq(op, sym("mov-rr")) and al_equal(sr, 1) and (not (sp_off is None)) and (390 in sp_off)):
-        return sp_off.get(390)
-    elif (al_eq(op, sym("mov-rr")) and al_truthy(fixnump(sr)) and (sr >= 0) and (sr < 30)):
-        return xav_a64_sa_find_k48(
-            imap,
-            al_wrap((i - 1)),
-            (al_wrap((i - 12)) if (al_wrap((i - 12)) > 0) else 0),
-            sr
-        )
-    else:
-        return -281474976710657
-
-# Resolve `x1` error-discriminant `x0` constant at `ret`: direct `x0k`, else `sp-off[391]` when `(391, 392, 393=0)` covers `x1`.
-# local
-def xav_a64_sa_ret_errk(x0k: int, sp_off) -> int:
-    if al_truthy(xav_a64_k48_p(x0k)):
-        return x0k
-    elif ((not (sp_off is None)) and
-        (391 in sp_off) and
-        (392 in sp_off) and
-        al_num_eq(al_map_get_or(sp_off, 393, 1), 0) and
-        (not al_num_eq((sp_off.get(392) & 2), 0))):
-        return sp_off.get(391)
-    else:
-        return x0k
 
 # Step provenance state across block `imap[i..e)` (where `fctx` is `(vec imap l2b sums clo-gen ret-m clo-stin tc-probe clo-astin)`),
 # accumulating return, downward-store, TC-read, and `x0`-discriminant summary into 8-vec `acc`.
@@ -1707,7 +1767,7 @@ def xav_a64_sa_blk_step(fctx: list[Any], s: int, i: int, e: int, p0: int, p1: in
                 ns0 = ((spm & (k | 35182224605184)) | 536870912)
                 ns1 = (
                     (ns0 | db)
-                    if ((not al_num_eq((spm & sb), 0)) or (al_equal(sr, 31) and (not al_truthy(is_bm))))
+                    if ((not al_num_eq((spm & sb), 0)) or (al_equal(sr, 31) and al_truthy(xav_a64_sa_alu1_sp_p(op))))
                     else ns0
                 )
                 ns = (
@@ -1723,11 +1783,12 @@ def xav_a64_sa_blk_step(fctx: list[Any], s: int, i: int, e: int, p0: int, p1: in
                     else xav_a64_sa_alu1_tcm(op, ins, d, sr, v, is_bm, tcm)
                 )
                 xk1 = xav_a64_sa_alu1_x0k(op, d, sr, imap, i, sp_off, x0k)
+                so2 = xav_a64_sa_sh_alu1(op, d, sr, v, sp_off, so1)
                 if al_num_eq(v, xav_a64_p_get(d, p0, p1, p2, p3, p4, p5)):
-                    return xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, ns, nt, tc, sp_sa, sp_unk, sr1, so1, xk1, acc)
+                    return xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, ns, nt, tc, sp_sa, sp_unk, sr1, so2, xk1, acc)
                 else:
                     q0, q1, q2, q3, q4, q5 = xav_a64_p_set(d, v, p0, p1, p2, p3, p4, p5)
-                    return xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, q0, q1, q2, q3, q4, q5, fp0, fp1, fph, ns, nt, tc, sp_sa, sp_unk, sr1, so1, xk1, acc)
+                    return xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, q0, q1, q2, q3, q4, q5, fp0, fp1, fph, ns, nt, tc, sp_sa, sp_unk, sr1, so2, xk1, acc)
             else:
                 return xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm, tcm, tc, sp_sa, sp_unk, sr1, so1, x0k, acc)
         elif al_equal(__xar_case_k, sym("ldur-x")) or al_equal(__xar_case_k, sym("ldr-x")) or al_equal(__xar_case_k, sym("ldr-w")) or al_equal(__xar_case_k, sym("ldur-w")) or al_equal(__xar_case_k, sym("ldr-b")) or al_equal(__xar_case_k, sym("ldur-b")) or al_equal(__xar_case_k, sym("ldr-h")) or al_equal(__xar_case_k, sym("ldur-h")) or al_equal(__xar_case_k, sym("ldrsw-x")) or al_equal(__xar_case_k, sym("ldursw-x")):
@@ -1756,17 +1817,20 @@ def xav_a64_sa_blk_step(fctx: list[Any], s: int, i: int, e: int, p0: int, p1: in
                     (xav_a64_sa_step_ro_ubnd(op, ins, imap, i, sp_off, so1a) if al_truthy(is_ro) else so1a)
                 )
                 v0, tr = xav_a64_sa_loadw(xav_i2(ins), off, w, p0, p1, p2, p3, p4, p5, spm, tcm, tc, sp_sa, sp_unk, sp_rel, sp_off, al_at(fctx, 6))
-                v = (
+                ock = (
                     0
-                    if al_truthy(xav_a64_sa_str_len_ld_p(op, off, xav_i2(ins), al_at(fctx, 8), spm, tcm, sp_off, imap, i))
-                    else v0
+                    if (not al_num_eq((fn_fl & 4), 0))
+                    else xav_a64_sa_str_len_ld_k(op, off, xav_i2(ins), v0, al_at(fctx, 8), spm, tcm, sp_off, imap, i)
                 )
-                acc1 = (acc if al_num_eq(tr, 0) else map_put(acc, 7, xav_a64_sa_tr_or(al_at(acc, 7), tr)))
+                v = (0 if (ock > 0) else v0)
+                so2 = xav_a64_sa_sh_load_mem(d, xav_i2(ins), off, v, sp_rel, spm, tcm, sp_off, so1)
+                acc0 = (acc if al_num_eq(ock, 0) else xav_a64_sa_oc_record(acc, ock, v0))
+                acc1 = (acc0 if al_num_eq(tr, 0) else map_put(acc0, 7, xav_a64_sa_tr_or(al_at(acc0, 7), tr)))
                 if al_num_eq(v, xav_a64_p_get(d, p0, p1, p2, p3, p4, p5)):
-                    return xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm1, tcm1, tc, sp_sa, sp_unk, sp_rel, so1, xk1, acc1)
+                    return xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm1, tcm1, tc, sp_sa, sp_unk, sp_rel, so2, xk1, acc1)
                 else:
                     q0, q1, q2, q3, q4, q5 = xav_a64_p_set(d, v, p0, p1, p2, p3, p4, p5)
-                    return xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, q0, q1, q2, q3, q4, q5, fp0, fp1, fph, spm1, tcm1, tc, sp_sa, sp_unk, sp_rel, so1, xk1, acc1)
+                    return xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, q0, q1, q2, q3, q4, q5, fp0, fp1, fph, spm1, tcm1, tc, sp_sa, sp_unk, sp_rel, so2, xk1, acc1)
             else:
                 return xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm, tcm, tc, sp_sa, sp_unk, sp_rel, sp_off, x0k, acc)
         elif al_equal(__xar_case_k, sym("stur-x")) or al_equal(__xar_case_k, sym("str-x")) or al_equal(__xar_case_k, sym("stp-off")) or al_equal(__xar_case_k, sym("str-d")) or al_equal(__xar_case_k, sym("stur-d")) or al_equal(__xar_case_k, sym("stp-d-off")) or al_equal(__xar_case_k, sym("str-w")) or al_equal(__xar_case_k, sym("stur-w")) or al_equal(__xar_case_k, sym("str-b")) or al_equal(__xar_case_k, sym("stur-b")) or al_equal(__xar_case_k, sym("str-h")) or al_equal(__xar_case_k, sym("stur-h")) or al_equal(__xar_case_k, sym("str-s")) or al_equal(__xar_case_k, sym("stur-s")) or al_equal(__xar_case_k, sym("str-q")) or al_equal(__xar_case_k, sym("stur-q")) or al_equal(__xar_case_k, sym("stp-q-off")) or al_equal(__xar_case_k, sym("str-rx")) or al_equal(__xar_case_k, sym("str-rb")) or al_equal(__xar_case_k, sym("str-rw")) or al_equal(__xar_case_k, sym("str-rd")) or al_equal(__xar_case_k, sym("str-rh")):
@@ -1774,11 +1838,19 @@ def xav_a64_sa_blk_step(fctx: list[Any], s: int, i: int, e: int, p0: int, p1: in
             st_m = ((st1 & 1023) | (0 if al_num_eq((st1 & 2048), 0) else 512))
             acc0 = (acc if al_num_eq(st_m, 0) else map_put(acc, 5, (al_at(acc, 5) | st_m)))
             acc1 = (acc0 if al_num_eq((st1 & 2048), 0) else map_put(acc0, 7, (al_at(acc0, 7) | 4294967296)))
-            so1 = xav_a64_sa_spoff_ub_store(
+            so1 = xav_a64_sa_sh_store(
                 op,
                 ins,
+                sp_rel,
+                spm,
+                tcm,
                 sp_off,
-                xav_a64_sa_spoff_store(op, ins, sp_rel, sp_off, spm, tcm, p0, p1, p2, p3, p4, p5)
+                xav_a64_sa_spoff_ub_store(
+                    op,
+                    ins,
+                    sp_off,
+                    xav_a64_sa_spoff_store(op, ins, sp_rel, sp_off, spm, tcm, p0, p1, p2, p3, p4, p5)
+                )
             )
             return xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm, tcm, tc1, sp1, su1, sp_rel, so1, x0k, acc1)
         elif al_equal(__xar_case_k, sym("bcond")) or al_equal(__xar_case_k, sym("b")) or al_equal(__xar_case_k, sym("cbz")) or al_equal(__xar_case_k, sym("cbnz")) or al_equal(__xar_case_k, sym("tbz")) or al_equal(__xar_case_k, sym("tbnz")) or al_equal(__xar_case_k, sym("br")):
@@ -1818,7 +1890,7 @@ def xav_a64_sa_blk_step(fctx: list[Any], s: int, i: int, e: int, p0: int, p1: in
             if (al_eq(op, sym("bl")) and stringp(xav_i1(ins)) and al_truthy(xav_a64_trap_lbl_p(xav_i1(ins)))):
                 return ([p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm, tcm, tc, sp_sa, sp_unk, sp_rel, sp_off, x0k], acc, True)
             else:
-                cv, acc1 = xav_a64_sa_step_call(fctx, op, ins, s, i, p0, p1, fp0, fp1, fph, spm, tcm, tc, sp_sa, sp_unk, sp_off, acc)
+                cv, acc1 = xav_a64_sa_step_call(fctx, op, ins, s, i, p0, p1, p3, p4, p5, fp0, fp1, fph, spm, tcm, tc, sp_sa, sp_unk, sp_off, acc)
                 return xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, al_at(cv, 0), al_at(cv, 1), 0, (p3 & 1152640029630136320), p4, p5, al_at(cv, 2), al_at(cv, 3), al_at(cv, 4), al_at(cv, 5), al_at(cv, 6), al_at(cv, 7), sp_sa, sp_unk, sp_rel, al_at(cv, 8), -281474976710657, acc1)
         elif al_equal(__xar_case_k, sym("ldp-off")) or al_equal(__xar_case_k, sym("ldp-post")):
             r1 = xav_i1(ins)
@@ -1868,7 +1940,17 @@ def xav_a64_sa_blk_step(fctx: list[Any], s: int, i: int, e: int, p0: int, p1: in
             )
             a0, a1, a2, a3, a4, a5 = xav_a64_p_set(r1, v1, p0, p1, p2, p3, p4, p5)
             q0, q1, q2, q3, q4, q5 = xav_a64_p_set(r2, v2, a0, a1, a2, a3, a4, a5)
-            return xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, q0, q1, q2, q3, q4, q5, fp0, fp1, fph, spm1, tcm1, tc, sp_sa, sp_unk, sr1, so1, xk1, acc1)
+            return xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, q0, q1, q2, q3, q4, q5, fp0, fp1, fph, spm1, tcm1, tc, sp_sa, sp_unk, sr1, xav_a64_sa_sh_load_mem(
+                r2,
+                b,
+                al_wrap((off + 8)),
+                v2,
+                sp_rel,
+                spm,
+                tcm,
+                sp_off,
+                xav_a64_sa_sh_load_mem(r1, b, off, v1, sp_rel, spm, tcm, sp_off, so1)
+            ), xk1, acc1)
         elif al_equal(__xar_case_k, sym("add-r")) or al_equal(__xar_case_k, sym("sub-r")) or al_equal(__xar_case_k, sym("adds-r")) or al_equal(__xar_case_k, sym("subs-r")) or al_equal(__xar_case_k, sym("orr-r")) or al_equal(__xar_case_k, sym("eor-r")) or al_equal(__xar_case_k, sym("and-r")) or al_equal(__xar_case_k, sym("bic-r")) or al_equal(__xar_case_k, sym("mul")) or al_equal(__xar_case_k, sym("sdiv")) or al_equal(__xar_case_k, sym("udiv")) or al_equal(__xar_case_k, sym("lsl-r")) or al_equal(__xar_case_k, sym("lsr-r")) or al_equal(__xar_case_k, sym("asr-r")) or al_equal(__xar_case_k, sym("add-r-lsl")) or al_equal(__xar_case_k, sym("add-r-lsr")) or al_equal(__xar_case_k, sym("add-r-asr")) or al_equal(__xar_case_k, sym("sub-r-lsl")) or al_equal(__xar_case_k, sym("orr-r-lsl")) or al_equal(__xar_case_k, sym("add-ext")) or al_equal(__xar_case_k, sym("sub-ext")) or al_equal(__xar_case_k, sym("csel")):
             d = xav_i1(ins)
             if (al_truthy(fixnump(d)) and (d >= 0) and (d < 30)):
@@ -1892,7 +1974,7 @@ def xav_a64_sa_blk_step(fctx: list[Any], s: int, i: int, e: int, p0: int, p1: in
                 (True if (not al_num_eq((spm & 8796093022208), 0)) else xav_a64_tcm_nt5_p(tcm, 0)),
                 (True if (not al_num_eq((spm & 17592186044416), 0)) else xav_a64_tcm_nt5_p(tcm, 1)),
                 al_at(fctx, 4),
-                acc
+                xav_a64_sa_acc_sh(acc, xav_a64_sa_ret_sh_bits(p0, p1, tc, sp_off, al_at(fctx, 4)))
             ), True)
         elif al_equal(__xar_case_k, sym("brk")):
             return ([p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm, tcm, tc, sp_sa, sp_unk, sp_rel, sp_off, x0k], acc, True)
@@ -1912,24 +1994,30 @@ def xav_a64_sa_blk_step(fctx: list[Any], s: int, i: int, e: int, p0: int, p1: in
                 xav_a64_tcm_set_nt5(tcm, d, None)
                 if (al_truthy(fixnump(d)) and al_equal(xav_i3(ins), 0))
                 else tcm
-            ), tc, sp_sa, sp_unk, sp_rel, xav_a64_sa_movk_spoff(ins, d, sp_off), xav_a64_sa_step_x0k(op, ins, x0k), acc)
+            ), tc, sp_sa, sp_unk, sp_rel, xav_a64_sa_sh_movk(d, xav_a64_sa_movk_spoff(ins, d, sp_off), p0, p1, p2, p3, p4, p5), xav_a64_sa_step_x0k(op, ins, x0k), acc)
         else:
-            nv, st1, tr1 = xav_a64_sa_step_generic(ins, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm, tcm, tc, sp_sa, sp_unk, sp_rel, sp_off, al_at(fctx, 6), xav_a64_sa_str_pay_ld_p(op, ins, imap, i, sp_off, al_at(fctx, 8), al_at(fctx, 1), al_at(fctx, 10)))
-            st_m = ((st1 & 1023) | (0 if al_num_eq((st1 & 2048), 0) else 512))
-            tr_m = (tr1 if al_num_eq((st1 & 2048), 0) else (tr1 | 4294967296))
-            acc0 = (acc if al_num_eq(st_m, 0) else map_put(acc, 5, (al_at(acc, 5) | st_m)))
-            acc1 = (acc0 if al_num_eq(tr_m, 0) else map_put(acc0, 7, xav_a64_sa_tr_or(al_at(acc0, 7), tr_m)))
-            so1 = xav_a64_sa_step_u8idx(
+            vb0 = (
+                xav_a64_p_get(xav_i2(ins), p0, p1, p2, p3, p4, p5)
+                if (al_eq(op, sym("ldr-rb")) or
+                    al_eq(op, sym("ldr-rx")) or
+                    al_eq(op, sym("ldr-rw")) or
+                    al_eq(op, sym("ldr-rh")))
+                else 0
+            )
+            pk = xav_a64_sa_str_pay_ld_k(
                 op,
                 ins,
+                imap,
+                i,
                 sp_off,
-                (
-                    xav_a64_sa_step_ro_ubnd(op, ins, imap, i, sp_off, al_at(nv, 15))
-                    if al_truthy(is_ro)
-                    else al_at(nv, 15)
-                )
+                al_at(fctx, 8),
+                vb0,
+                al_bool((not al_num_eq((fn_fl & 4), 0))),
+                al_at(fctx, 1),
+                al_at(fctx, 11)
             )
-            xk1 = (x0k if al_num_eq((xav_a64_gpr_write_mask(ins) & 1), 0) else -281474976710657)
+            nv, st1, tr1 = xav_a64_sa_step_generic(ins, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm, tcm, tc, sp_sa, sp_unk, sp_rel, sp_off, al_at(fctx, 6), al_bool((pk > 0)))
+            so1, acc1, xk1 = xav_a64_sa_blk_gen_post(op, ins, imap, i, is_ro, sp_off, sp_rel, nv, st1, tr1, pk, vb0, x0k, acc)
             return xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, al_at(nv, 0), al_at(nv, 1), al_at(nv, 2), al_at(nv, 3), al_at(nv, 4), al_at(nv, 5), al_at(nv, 6), al_at(nv, 7), al_at(nv, 8), al_at(nv, 9), al_at(nv, 10), al_at(nv, 11), al_at(nv, 12), al_at(nv, 13), al_at(nv, 14), so1, xk1, acc1)
 
 # Join successor states `sv` into `in-m`, inserting changed blocks into ascending ready list `inq`.
@@ -2211,20 +2299,6 @@ def xav_a64_sa_edge_nt5_p(imap: list[Any], s: int, i0: int, eq_edge: bool) -> bo
         else None
     )
 
-# Full fail-closed 8-element top summary for GPR return mask `rm` (taints every return lane, FP, TC, may-t5, sinks & TC reads).
-# local
-def xav_a64_sa_top_sum(rm: int) -> list[Any]:
-    return [
-        (rm | (al_wrap((4294902015 << 8)) | (1099511627776 | 6597069766656))),
-        1099511627775,
-        1099511627775,
-        1099511627775,
-        1099511627775,
-        (1048575 | (al_wrap((1023 << 20)) | al_wrap((65535 << 30)))),
-        -281474976710657,
-        8589934591
-    ]
-
 # Min-block-id worklist solver for `xav-a64-sa-eval-fn`: visits sequential diamond CFGs in 1 pass (never O(D^2) waves)
 # and cold-path loops without sweep exhaustion, failing closed to full return + store-sink summary on fuel exhaustion.
 # local
@@ -2433,19 +2507,32 @@ def xav_a64_sa_solve(inq: list[Any], in_m: dict[Any, Any], cfg: list[Any], fctx:
                     m1, inq2 = xav_a64_sa_push_q(succs, st_tk, in_m, inq1)
                     return xav_a64_sa_solve(inq2, m1, cfg, fctx, acc1, al_wrap((fuel - 1)))
 
-# Evaluate 8-element summary `(vec gen gout0 gout1 fout0 fout1 meta err-k tc-rd)` of `cfg` in linear time; when multiple
-# exact TC slots `512..568` are read without wildcard bit 32, prune slots proven never to reach any return/store/TC-out.
+# Run one CFG summary pass over `cfg` under `fctx` from entry state `(p0, p1, p3, p4, p5, fp0, fp1, fph, spm0, tcm0)`.
 # local
-def xav_a64_sa_eval_fn(cfg: list[Any], sums: dict[Any, Any], clo_gen: int, clo_stin: int, clo_astin: XaiIntIntMap, ret_m: int, has_fp: bool, xlens: XaiStrIntMap, fn_fl: int) -> list[Any]:
+def xav_a64_sa_run_pass(cfg: list[Any], fctx: list[Any], p0: int, p1: int, p3: int, p4: int, p5: int, fp0: int, fp1: int, fph: int, spm0: int, tcm0: int) -> list[Any]:
+    acc0 = [0, 0, 0, 0, 0, 0, -281474976710658, 0, 0, 0]
+    if al_num_eq(nth(2, cfg), 1):
+        br = al_at(nth(1, cfg), 0)
+        _st, acc1, _d = xav_a64_sa_blk_step(fctx, head(br), head(br), tail(br), p0, p1, 0, p3, p4, p5, fp0, fp1, fph, spm0, tcm0, None, None, 0, 1, None, -281474976710657, acc0)
+        return acc1
+    else:
+        st0 = [p0, p1, 0, p3, p4, p5, fp0, fp1, fph, spm0, tcm0, None, None, 0, 1, None, -281474976710657]
+        return xav_a64_sa_solve([0], map_put({}, 0, st0), cfg, fctx, acc0, al_wrap((256 + al_wrap((nth(2, cfg) * 48)))))
+
+# Evaluate 10-element summary `(vec gen gout0 gout1 fout0 fout1 meta err-k tc-rd oc cs)` of `cfg` in linear time.
+# local
+def xav_a64_sa_eval_fn(cfg: list[Any], sums: dict[Any, Any], clo_gen: int, clo_stin: int, clo_astin: XaiIntIntMap, clo_cs: int, ret_m: int, has_fp: bool, xlens: XaiStrIntMap, fn_fl: int) -> list[Any]:
     if ((not pairp(cfg)) or (nth(2, cfg) <= 0)):
-        return [0, 0, 0, 0, 0, 0, -281474976710658, 0]
+        return [0, 0, 0, 0, 0, 0, -281474976710658, 0, 0, 0]
     else:
         p0 = 4504149450301441
         p1 = 2147745824
         fp0 = (72075190519988480 if al_truthy(has_fp) else 0)
         fp1 = (17596482060544 if al_truthy(has_fp) else 0)
-        fph = (4294901760 if al_truthy(has_fp) else 0)
+        fph = (280379759984640 if al_truthy(has_fp) else 0)
         spm0 = xav_a64_spm_pack(536870912, 0, 31, 0, 31)
+        tcm0 = 576460751498117120
+        ind_blks = cons(nth(4, cfg), al_at(nth(5, cfg), 0))
         fctx = [
             nth(0, cfg),
             nth(3, cfg),
@@ -2457,24 +2544,10 @@ def xav_a64_sa_eval_fn(cfg: list[Any], sums: dict[Any, Any], clo_gen: int, clo_s
             clo_astin,
             xlens,
             fn_fl,
-            cons(nth(4, cfg), al_at(nth(5, cfg), 0))
+            clo_cs,
+            ind_blks
         ]
-        acc0 = [0, 0, 0, 0, 0, 0, -281474976710658, 0]
-        tcm0 = 576460751498117120
-        res = (
-            (
-                lambda br:
-                    (
-                        lambda _st, acc1, _d:
-                            acc1
-                    )(*(xav_a64_sa_blk_step(fctx, head(br), head(br), tail(br), p0, p1, 0, 0, 0, 0, fp0, fp1, fph, spm0, tcm0, None, None, 0, 1, None, -281474976710657, acc0)))
-            )(al_at(nth(1, cfg), 0))
-            if al_num_eq(nth(2, cfg), 1)
-            else (
-                lambda st0:
-                    xav_a64_sa_solve([0], map_put({}, 0, st0), cfg, fctx, acc0, al_wrap((256 + al_wrap((nth(2, cfg) * 48)))))
-            )([p0, p1, 0, 0, 0, 0, fp0, fp1, fph, spm0, tcm0, None, None, 0, 1, None, -281474976710657])
-        )
+        res = xav_a64_sa_run_pass(cfg, fctx, p0, p1, 0, 0, 0, fp0, fp1, fph, spm0, tcm0)
         tr0 = al_at(res, 7)
         tr8 = (tr0 & 255)
         thi = al_wrap((((tr0 >> 51) & 255) << 51))
@@ -2486,31 +2559,15 @@ def xav_a64_sa_eval_fn(cfg: list[Any], sums: dict[Any, Any], clo_gen: int, clo_s
                 else (
                     lambda fctx2:
                         (
-                            lambda acc2:
+                            lambda pr:
                                 (
-                                    lambda pr:
+                                    lambda u8:
                                         (
-                                            lambda u8:
-                                                (
-                                                    lambda s8:
-                                                        (thi | (((tr0 & 8589934336) | (tr8 & u8)) | (2199023255552 | al_wrap(((tr8 & s8) << 33)))))
-                                                )((al_at(pr, 5) & 255))
-                                        )(xav_a64_sa_sum_used8(pr))
-                                )((
-                                        (
-                                            lambda br:
-                                                (
-                                                    lambda _st, a1, _d:
-                                                        a1
-                                                )(*(xav_a64_sa_blk_step(fctx2, head(br), head(br), tail(br), 0, 0, 0, 0, 0, 0, 0, 0, 0, spm0, 268435456, None, None, 0, 1, None, -281474976710657, acc2)))
-                                        )(al_at(nth(1, cfg), 0))
-                                        if al_num_eq(nth(2, cfg), 1)
-                                        else (
-                                            lambda st2:
-                                                xav_a64_sa_solve([0], map_put({}, 0, st2), cfg, fctx2, acc2, al_wrap((256 + al_wrap((nth(2, cfg) * 48)))))
-                                        )([0, 0, 0, 0, 0, 0, 0, 0, 0, spm0, 268435456, None, None, 0, 1, None, -281474976710657])
-                                    ))
-                        )([0, 0, 0, 0, 0, 0, -281474976710658, 0])
+                                            lambda s8:
+                                                (thi | (((tr0 & 8589934336) | (tr8 & u8)) | (2199023255552 | al_wrap(((tr8 & s8) << 33)))))
+                                        )((al_at(pr, 5) & 255))
+                                )(xav_a64_sa_sum_used8(pr))
+                        )(xav_a64_sa_run_pass(cfg, fctx2, 0, 0, 0, 0, 0, 0, 0, 0, spm0, 268435456))
                 )([
                         nth(0, cfg),
                         nth(3, cfg),
@@ -2522,7 +2579,8 @@ def xav_a64_sa_eval_fn(cfg: list[Any], sums: dict[Any, Any], clo_gen: int, clo_s
                         clo_astin,
                         xlens,
                         fn_fl,
-                        cons(nth(4, cfg), al_at(nth(5, cfg), 0))
+                        clo_cs,
+                        ind_blks
                     ])
             )
             if (al_num_eq((tr0 & 4294967296), 0) and
@@ -2538,25 +2596,9 @@ def xav_a64_sa_eval_fn(cfg: list[Any], sums: dict[Any, Any], clo_gen: int, clo_s
                 else (
                     lambda fctx3:
                         (
-                            lambda acc3:
-                                (
-                                    lambda prh:
-                                        (lambda sh: (tr1 | (1125899906842624 | al_wrap(((trh & sh) << 42)))))((al_at(prh, 5) & 255))
-                                )((
-                                        (
-                                            lambda br:
-                                                (
-                                                    lambda _st, a1, _d:
-                                                        a1
-                                                )(*(xav_a64_sa_blk_step(fctx3, head(br), head(br), tail(br), 0, 0, 0, 0, 0, 0, 0, 0, 0, spm0, 268435456, None, None, 0, 1, None, -281474976710657, acc3)))
-                                        )(al_at(nth(1, cfg), 0))
-                                        if al_num_eq(nth(2, cfg), 1)
-                                        else (
-                                            lambda st3:
-                                                xav_a64_sa_solve([0], map_put({}, 0, st3), cfg, fctx3, acc3, al_wrap((256 + al_wrap((nth(2, cfg) * 48)))))
-                                        )([0, 0, 0, 0, 0, 0, 0, 0, 0, spm0, 268435456, None, None, 0, 1, None, -281474976710657])
-                                    ))
-                        )([0, 0, 0, 0, 0, 0, -281474976710658, 0])
+                            lambda prh:
+                                (lambda sh: (tr1 | (1125899906842624 | al_wrap(((trh & sh) << 42)))))((al_at(prh, 5) & 255))
+                        )(xav_a64_sa_run_pass(cfg, fctx3, 0, 0, 0, 0, 0, 0, 0, 0, spm0, 268435456))
                 )([
                         nth(0, cfg),
                         nth(3, cfg),
@@ -2568,85 +2610,84 @@ def xav_a64_sa_eval_fn(cfg: list[Any], sums: dict[Any, Any], clo_gen: int, clo_s
                         clo_astin,
                         xlens,
                         fn_fl,
-                        cons(nth(4, cfg), al_at(nth(5, cfg), 0))
+                        clo_cs,
+                        ind_blks
                     ])
             )
             if (al_num_eq((tr0 & 4294967296), 0) and (not al_num_eq(trh, 0)))
             else tr1
         )
-        if al_num_eq(tr2, tr0):
-            return res
+        res1 = (res if al_num_eq(tr2, tr0) else map_put(res, 7, tr2))
+        fctx_oc = [
+            nth(0, cfg),
+            nth(3, cfg),
+            sums,
+            clo_gen,
+            ret_m,
+            clo_stin,
+            0,
+            clo_astin,
+            xlens,
+            (fn_fl | 4),
+            clo_cs,
+            ind_blks
+        ]
+        res2 = (
+            res1
+            if al_num_eq((al_at(res1, 8) & 1048575), 0)
+            else xav_a64_sa_finalize_oc(
+                res1,
+                xav_a64_sa_run_pass(cfg, fctx_oc, p0, p1, 0, 0, 0, fp0, fp1, fph, spm0, tcm0)
+            )
+        )
+        if (not al_truthy(xav_a64_sa_may_use_cs_p(nth(0, cfg), 0, al_len(nth(0, cfg)), sums, clo_cs))):
+            return res2
         else:
-            return map_put(res, 7, tr2)
-
-# Pointwise union of two 8-element function summaries (preserves exact TC-sink bits 33..50 only when both sides agree).
-# local
-def xav_a64_sa_sum_or(a: list[Any], b: list[Any]) -> list[Any]:
-    ta = al_at(a, 7)
-    tb = al_at(b, 7)
-    ha = ((ta >> 51) & 255)
-    hb = ((tb >> 51) & 255)
-    tlo = (((ta & 8589934591) | (tb & 8589934591)) | al_wrap(((ha if (ha > hb) else hb) << 51)))
-    pa = al_bool((not al_num_eq((ta & 2199023255552), 0)))
-    pb = al_bool((not al_num_eq((tb & 2199023255552), 0)))
-    qa = al_bool((not al_num_eq((ta & 1125899906842624), 0)))
-    qb = al_bool((not al_num_eq((tb & 1125899906842624), 0)))
-    t7a = (
-        (tlo | (2199023255552 | al_wrap(((((ta >> 33) & 255) | ((tb >> 33) & 255)) << 33))))
-        if (al_truthy(pa) and al_truthy(pb) and al_num_eq((tlo & 4294967296), 0))
-        else tlo
-    )
-    t7 = (
-        (t7a | (1125899906842624 | al_wrap(((((ta >> 42) & 255) | ((tb >> 42) & 255)) << 42))))
-        if (al_truthy(qa) and al_truthy(qb) and al_num_eq((tlo & 4294967296), 0))
-        else t7a
-    )
-    return [
-        (al_at(a, 0) | al_at(b, 0)),
-        (al_at(a, 1) | al_at(b, 1)),
-        (al_at(a, 2) | al_at(b, 2)),
-        (al_at(a, 3) | al_at(b, 3)),
-        (al_at(a, 4) | al_at(b, 4)),
-        (al_at(a, 5) | al_at(b, 5)),
-        xav_a64_sa_errk_join(al_at(a, 6), al_at(b, 6)),
-        t7
-    ]
-
-# Fail-closed top-summary fill for every function in `order` when the module fixpoint exhausts its step fuel.
-# local
-def xav_a64_sa_fail_closed(order: list[Any], sums: dict[Any, Any]) -> tuple[dict[Any, Any], int, int, XaiIntIntMap]:
-    top = xav_a64_sa_top_sum(255)
-    return (xav_list_fold((lambda acc, nm: map_put(acc, nm, top)), sums, order), al_at(top, 0), 1023, map_put({}, -1, 1023))
+            rc = xav_a64_sa_run_pass(cfg, fctx, 0, 0, 281474976710656, 9008298900602882, 4295491648, 0, 0, 0, spm0, tcm0)
+            rno_c = (
+                rc
+                if al_num_eq((al_at(rc, 8) & 1048575), 0)
+                else xav_a64_sa_run_pass(cfg, fctx_oc, 0, 0, 281474976710656, 9008298900602882, 4295491648, 0, 0, 0, spm0, tcm0)
+            )
+            cs9 = xav_a64_sa_pack_cs(rc, rno_c)
+            if al_num_eq(cs9, 0):
+                return res2
+            else:
+                return map_put(res2, 9, cs9)
 
 # Amortized-O(1) callee-first FIFO worklist for module static-label summaries: runs in linear time on arbitrary DAG call
 # chains (e.g. 2,000+ deep), converges cyclic and self-recursive call graphs, and fails closed on fuel exhaustion.
 # local
-def xav_a64_sa_wl(qf: list[Any], qb: list[Any], inq: XaiStrSet, cfgm: dict[Any, Any], callers: dict[Any, Any], sums: dict[Any, Any], clo_gen: int, clo_stin: int, clo_astin: XaiIntIntMap, mv_sets: list[Any], rmv_m: XaiStrIntMap, icall_ls: list[Any], fpfns: XaiStrSet, ataken: dict[Any, Any], order: list[Any], wmeta: list[Any], fuel: int) -> tuple[dict[Any, Any], int, int, XaiIntIntMap]:
+def xav_a64_sa_wl(qf: list[Any], qb: list[Any], inq: XaiStrSet, cfgm: dict[Any, Any], callers: dict[Any, Any], sums: dict[Any, Any], clo_gen: int, clo_stin: int, clo_astin: XaiIntIntMap, clo_cs: int, mv_sets: list[Any], rmv_m: XaiStrIntMap, icall_ls: list[Any], fpfns: XaiStrSet, ataken: dict[Any, Any], order: list[Any], wmeta: list[Any], fuel: int) -> tuple[dict[Any, Any], int, int, XaiIntIntMap, int]:
     if ((qf is None) and (qb is None)):
-        return (sums, clo_gen, clo_stin, clo_astin)
+        return (sums, clo_gen, clo_stin, clo_astin, clo_cs)
     elif (fuel <= 0):
         return xav_a64_sa_fail_closed(order, sums)
     elif (qf is None):
-        return xav_a64_sa_wl(reverse(qb), None, inq, cfgm, callers, sums, clo_gen, clo_stin, clo_astin, mv_sets, rmv_m, icall_ls, fpfns, ataken, order, wmeta, fuel)
+        return xav_a64_sa_wl(reverse(qb), None, inq, cfgm, callers, sums, clo_gen, clo_stin, clo_astin, clo_cs, mv_sets, rmv_m, icall_ls, fpfns, ataken, order, wmeta, fuel)
     else:
         nm = head(qf)
         qf1 = tail(qf)
         inq1 = map_del(inq, nm)
         cfg = al_map_get_or(cfgm, nm, None)
         if ((not pairp(cfg)) or (nth(2, cfg) <= 0)):
-            return xav_a64_sa_wl(qf1, qb, inq1, cfgm, callers, sums, clo_gen, clo_stin, clo_astin, mv_sets, rmv_m, icall_ls, fpfns, ataken, order, wmeta, al_wrap((fuel - 1)))
+            return xav_a64_sa_wl(qf1, qb, inq1, cfgm, callers, sums, clo_gen, clo_stin, clo_astin, clo_cs, mv_sets, rmv_m, icall_ls, fpfns, ataken, order, wmeta, al_wrap((fuel - 1)))
         else:
             old = al_map_get_or(sums, nm, None)
             fn_fl = ((1 if (nm in al_at(wmeta, 1)) else 0) | (2 if (nm in al_at(wmeta, 2)) else 0))
-            raw = xav_a64_sa_eval_fn(cfg, sums, clo_gen, clo_stin, clo_astin, xav_a64_sa_fn_ret_m(nm, mv_sets, rmv_m), al_bool((nm in fpfns)), al_at(wmeta, 0), fn_fl)
+            raw = xav_a64_sa_eval_fn(cfg, sums, clo_gen, clo_stin, clo_astin, clo_cs, xav_a64_sa_fn_ret_m(nm, mv_sets, rmv_m), al_bool((nm in fpfns)), al_at(wmeta, 0), fn_fl)
             nv = (raw if (old is None) else xav_a64_sa_sum_or(old, raw))
             if (((old is None) and al_truthy(xav_a64_sa_sum_zero_p(nv))) or
                 ((not (old is None)) and al_truthy(xav_a64_sa_sum_eq_p(nv, old)))):
-                return xav_a64_sa_wl(qf1, qb, inq1, cfgm, callers, sums, clo_gen, clo_stin, clo_astin, mv_sets, rmv_m, icall_ls, fpfns, ataken, order, wmeta, al_wrap((fuel - 1)))
+                return xav_a64_sa_wl(qf1, qb, inq1, cfgm, callers, sums, clo_gen, clo_stin, clo_astin, clo_cs, mv_sets, rmv_m, icall_ls, fpfns, ataken, order, wmeta, al_wrap((fuel - 1)))
             else:
                 has_at = al_bool((al_len(ataken) > 0))
-                cg1 = ((clo_gen | al_at(nv, 0)) if ((not al_truthy(has_at)) or (nm in ataken)) else clo_gen)
-                st_m = (al_at(nv, 5) & 1023)
+                cg1 = (
+                    (clo_gen | (al_at(nv, 0) | xav_a64_sa_oc_ataken_gen(nv)))
+                    if ((not al_truthy(has_at)) or (nm in ataken))
+                    else clo_gen
+                )
+                st_m = ((al_at(nv, 5) & 1023) | xav_a64_sa_oc_ataken_stin(nv))
                 cs1 = ((clo_stin | st_m) if (nm in ataken) else clo_stin)
                 ca1 = (
                     (
@@ -2659,6 +2700,7 @@ def xav_a64_sa_wl(qf: list[Any], qb: list[Any], inq: XaiStrSet, cfgm: dict[Any, 
                     if ((nm in ataken) and (not al_num_eq(st_m, 0)))
                     else clo_astin
                 )
+                ccs1 = ((clo_cs | al_at(nv, 9)) if ((not al_truthy(has_at)) or (nm in ataken)) else clo_cs)
                 cs_wl = (
                     cons(nm, al_map_get_or(callers, nm, None))
                     if (nm in al_at(wmeta, 3))
@@ -2667,11 +2709,14 @@ def xav_a64_sa_wl(qf: list[Any], qb: list[Any], inq: XaiStrSet, cfgm: dict[Any, 
                 qb1, inq2 = xav_a64_sa_wl_enq(cs_wl, al_at(wmeta, 4), qb, inq1)
                 qb2, inq3 = (
     xav_a64_sa_wl_enq(icall_ls, al_at(wmeta, 4), qb1, inq2)
-    if (((not al_num_eq(cg1, clo_gen)) or (not al_num_eq(cs1, clo_stin)) or (not al_eq(ca1, clo_astin))) and
+    if (((not al_num_eq(cg1, clo_gen)) or
+            (not al_num_eq(cs1, clo_stin)) or
+            (not al_eq(ca1, clo_astin)) or
+            (not al_num_eq(ccs1, clo_cs))) and
         pairp(icall_ls))
     else (qb1, inq2)
 )
-                return xav_a64_sa_wl(qf1, qb2, inq3, cfgm, callers, map_put(sums, nm, nv), cg1, cs1, ca1, mv_sets, rmv_m, icall_ls, fpfns, ataken, order, wmeta, al_wrap((fuel - 1)))
+                return xav_a64_sa_wl(qf1, qb2, inq3, cfgm, callers, map_put(sums, nm, nv), cg1, cs1, ca1, ccs1, mv_sets, rmv_m, icall_ls, fpfns, ataken, order, wmeta, al_wrap((fuel - 1)))
 
 # Collect `(values adr-fns icall-set fp-set ataken ext-clo t5-preds (vec ro-set selfrec wr-set))` across `cfgs`.
 # local
@@ -2697,7 +2742,7 @@ def xav_a64_build_sa_ret(cfgs: list[Any], cfgm: dict[Any, Any], mv_sets: list[An
     selfrec = al_at(sets3, 1)
     wr_set = al_at(sets3, 2)
     if ((adr_fns is None) and (not al_truthy(ext_clo))):
-        return [{}, 0, icalls, fpfns0, 0, {}, t5p, ro_set, None, {}]
+        return [{}, 0, icalls, fpfns0, 0, {}, t5p, ro_set, None, {}, 0]
     else:
         order0, callers = xav_a64_cg_order_callers(cfgs, cfgm)
         xlens = xav_a64_build_xstr_lens(mir_fns, lmod, ro_set)
@@ -2711,30 +2756,32 @@ def xav_a64_build_sa_ret(cfgs: list[Any], cfgm: dict[Any, Any], mv_sets: list[An
         cg0 = (al_at(xav_a64_sa_top_sum(255), 0) if al_truthy(ext_clo) else 0)
         cs0 = (1023 if al_truthy(ext_clo) else 0)
         ca0 = (map_put({}, -1, 1023) if al_truthy(ext_clo) else {})
-        sums, clo_gen, clo_stin, clo_astin = xav_a64_sa_wl(order, None, inq0, cfgm, callers, {}, cg0, cs0, ca0, mv_sets, rmv_m, icall_ls, fpfns, ataken, order, wmeta, al_wrap((256 + al_wrap((32 * xav_list_len(order))))))
+        ccs0 = (126100789566636031 if al_truthy(ext_clo) else 0)
+        sums, clo_gen, clo_stin, clo_astin, clo_cs = xav_a64_sa_wl(order, None, inq0, cfgm, callers, {}, cg0, cs0, ca0, ccs0, mv_sets, rmv_m, icall_ls, fpfns, ataken, order, wmeta, al_wrap((256 + al_wrap((32 * xav_list_len(order))))))
         has_tco = (
             True
             if (not al_num_eq((clo_gen & 1099511627776), 0))
             else al_map_fold((lambda b, _k, v: (b if al_truthy(b) else al_bool((not al_num_eq((al_at(v, 0) & 1099511627776), 0))))), None, sums)
         )
-        return [sums, clo_gen, icalls, fpfns, clo_stin, clo_astin, t5p, ro_set, has_tco, xlens]
+        return [sums, clo_gen, icalls, fpfns, clo_stin, clo_astin, t5p, ro_set, has_tco, xlens, clo_cs]
 
 # Packed 41-bit static-label taint returned by call `ins` (`bl` or `blr`) from state `st` and `ctx` in O(1): applies
 # the precomputed module summary (`sums`/`clo-gen`) and runtime field-reader pass-through (`xav-a64-rt-sa-pass-mask`)
-# to caller's tainted GPR, FP, and TC extra-argument inputs with zero per-call callee re-walks.
+# to caller's tainted GPR (`x0..x7`, `x19..x27`), FP (`d0..d31`), and TC extra-argument inputs.
 def xav_a64_call_sa_pack(ins: list[Any], st: list[Any], ctx: list[Any]) -> int:
     op = head(ins)
     sa_info = al_at(ctx, 9)
     sums = al_at(sa_info, 0)
     clo_gen = al_at(sa_info, 1)
+    clo_cs = (al_at(sa_info, 10) if (al_len(sa_info) >= 11) else 0)
     if al_eq(op, sym("blr")):
-        return clo_gen
+        return xav_a64_sa_cs_pack_word(clo_cs, st, clo_gen)
     else:
         tgt = xav_i1(ins)
         if (not stringp(tgt)):
-            return clo_gen
+            return xav_a64_sa_cs_pack_word(clo_cs, st, clo_gen)
         elif (al_equal(tgt, "rt_call_clo") or al_equal(tgt, "rt_b_funcall") or al_equal(tgt, "rt_b_apply")):
-            return clo_gen
+            return xav_a64_sa_cs_pack_word(clo_cs, st, clo_gen)
         elif al_truthy(xav_str_starts_with_p(tgt, "rt_")):
             pm = xav_a64_rt_sa_pass_mask(tgt)
             sa_all = ((al_at(st, 25) & 1073741823) | (al_at(st, 25) >> 30))
@@ -2744,7 +2791,8 @@ def xav_a64_call_sa_pack(ins: list[Any], st: list[Any], ctx: list[Any]) -> int:
                 return 0
         else:
             sv = al_map_get_or(sums, tgt, None)
-            fsa_cs = (al_at(st, 28) & 4294902015)
+            fsa_all = al_at(st, 28)
+            fsa_cs = (fsa_all & 4294902015)
             fp_keep = (
                 al_wrap((fsa_cs << 8))
                 if ((not al_num_eq(fsa_cs, 0)) and (not (tgt in al_at(sa_info, 3))))
@@ -2757,7 +2805,7 @@ def xav_a64_call_sa_pack(ins: list[Any], st: list[Any], ctx: list[Any]) -> int:
                 t5_trap = al_bool(al_num_eq(al_map_get_or(al_at(sa_info, 6), tgt, 0), 2))
                 sa_hi = (((sa_raw >> 30) & 1073741822) if al_truthy(t5_trap) else (sa_raw >> 30))
                 sa8 = (((sa_raw & 1073741823) | sa_hi) & 255)
-                fin = (0 if al_num_eq(fsa_cs, 0) else 256)
+                fin = (0 if al_num_eq(fsa_all, 0) else 256)
                 tr_sv = (
                     (lambda tr7: ((tr7 & 8589934591) | al_wrap((((tr7 >> 51) & 255) << 51))))(al_at(sv, 7))
                     if (al_len(sv) >= 8)
@@ -2783,7 +2831,18 @@ def xav_a64_call_sa_pack(ins: list[Any], st: list[Any], ctx: list[Any]) -> int:
                     if ((not al_num_eq(x1_gen_only, 0)) and al_num_eq((al_at(sv, 0) & 4398046511104), 0))
                     else 0
                 )
-                return (x0_hi | (x1_hi | (x1_gen_only | (fp_keep | (xav_a64_sa_eval_sum(sv, in10) & 1152914907537080319)))))
+                return xav_a64_sa_cs_pack(
+                    sv,
+                    st,
+                    xav_a64_sa_oc_pack(
+                        sv,
+                        st,
+                        sa8,
+                        fsa_all,
+                        tcin,
+                        (x0_hi | (x1_hi | (x1_gen_only | (fp_keep | (xav_a64_sa_eval_sum(sv, in10) & 1152914907537080319)))))
+                    )
+                )
 
 # Build an AArch64 R1-R4 GC-root abstract state vector (16 slots):
 #   5: nfx (non-fixnum tagged mask), 12: cmp-fx-m (bitmask of GPRs proven fixnum on eq/cbz),
