@@ -180,6 +180,154 @@
        (fx= (f64-vec-len (n/fresh-f64 100000000)) 0)
        (fx= (f64-vec-len (n/fresh-f64 4)) 4)))
 
+;; Verifies lp-simplex runs Phase I when -eps <= min(b) < 0, upgrades suboptimal Phase-I Ok via tight-feasibility
+;; no-Phase-I retry, falls back on Phase-I Err, and selects e2 over e1 only when e1 hits iteration limit.
+(def review-lp-small-neg-rhs () -> bool
+  (let* ((a (f64-vec-from-list (list 0.01 -1000.0 1.0 0.0 0.0 1.0)))
+         (b (f64-vec-from-list (list -5.0e-4 1.0 1.0)))
+         (c (f64-vec-from-list (list 10.0 -2000000.0)))
+         (ok-feas
+           (match (o/lp-simplex a b c 1.0e-3 100)
+             ((res/Err _) nil)
+             ((res/Ok sol)
+              (let ((x (o/lpsolution-x sol)))
+                (and (fx= (f64-vec-len x) 2)
+                     (f64< (n/abs (f64-vec-ref x 0)) 1.0e-12)
+                     (f64< (n/abs (f64- (f64-vec-ref x 1) 5.0e-7)) 1.0e-12)
+                     (f64< (n/abs (f64- (o/lpsolution-value sol) -1.0)) 1.0e-12))))))
+         (ok-eps-boundary
+           (match (o/lp-simplex (f64-vec-from-list (list 1.0)) (f64-vec-from-list (list -5.0e-4))
+                                (f64-vec-from-list (list 1.0)) 1.0e-3 100)
+             ((res/Err _) nil)
+             ((res/Ok sol)
+              (and (f64< (n/abs (f64-vec-ref (o/lpsolution-x sol) 0)) 1.0e-12)
+                   (f64< (n/abs (o/lpsolution-value sol)) 1.0e-12)))))
+         (a-tiny (f64-vec-from-list (list 0.0 0.0 1.0 1.0 -2.0 -3.0 0.01 1.0e6 0.0 -1.0e-6 -2.0 -5.0)))
+         (c-tiny (f64-vec-from-list (list 0.0 -1.0 4.0)))
+         (ok-tiny?
+           (lambda ((b1 f64)) -> bool
+             (match (o/lp-simplex a-tiny (f64-vec-from-list (list 4.0 b1 -0.0 0.0)) c-tiny 1.0e-6 100)
+               ((res/Err _) nil)
+               ((res/Ok sol) (f64< (n/abs (f64- (o/lpsolution-value sol) 16.0)) 1.0e-12)))))
+         (a-sub (f64-vec-from-list (list -1.0e7 1.0)))
+         (c-sub (f64-vec-from-list (list 1.0)))
+         (ok-subopt?
+           (lambda ((b0 f64)) -> bool
+             (match (o/lp-simplex a-sub (f64-vec-from-list (list b0 1.0)) c-sub 1.0e-6 100)
+               ((res/Err _) nil)
+               ((res/Ok sol)
+                (and (f64< (n/abs (f64- (o/lpsolution-value sol) 1.0)) 1.0e-12)
+                     (f64< (n/abs (f64- (f64-vec-ref (o/lpsolution-x sol) 0) 1.0)) 1.0e-12))))))
+         (ok-tight-guard
+           (match (o/lp-simplex (f64-vec-from-list (list -1.0)) (f64-vec-from-list (list -5.0e-4))
+                                (f64-vec-from-list (list -1.0)) 1.0e-3 100)
+             ((res/Err _) nil)
+             ((res/Ok sol)
+              (and (f64< (n/abs (f64- (f64-vec-ref (o/lpsolution-x sol) 0) 5.0e-4)) 1.0e-12)
+                   (f64< (n/abs (f64- (o/lpsolution-value sol) -5.0e-4)) 1.0e-12)))))
+         (ok-err-choice
+           (and (match (o/lp-simplex (f64-vec-from-list (list -1.0)) (f64-vec-from-list (list -1.0e-9))
+                                     (f64-vec-from-list (list 1.0)) 1.0e-6 1)
+                  ((res/Ok _) nil)
+                  ((res/Err e) (equal e "lp-simplex: unbounded")))
+                (match (o/lp-simplex (f64-vec-from-list (list -1.0e-5 1.0e305)) (f64-vec-from-list (list -1.0e-9))
+                                     (f64-vec-from-list (list 1.0 0.0)) 1.0e-6 10)
+                  ((res/Ok _) nil)
+                  ((res/Err e) (equal e "lp-simplex: non-finite pivot"))))))
+    (and ok-feas ok-eps-boundary ok-tight-guard ok-err-choice
+         (funcall ok-tiny? -1.0e-300)
+         (funcall ok-tiny? -1.0e-15)
+         (funcall ok-tiny? -1.0e-9)
+         (funcall ok-tiny? -1.0e-6)
+         (funcall ok-subopt? -1.0e-300)
+         (funcall ok-subopt? -1.0e-15)
+         (funcall ok-subopt? -1.0e-9))))
+
+;; Pins Phase-I tightened-tolerance retry on ill-conditioned small negative RHS, tight-feasibility
+;; guarding on that retry, strict objective comparison, unbounded propagation, and max-residual tolerance.
+(def review-lp-phase1-retry-tol () -> bool
+  (let* ((ok-tight-p1-a
+           (match (o/lp-simplex
+                    (f64-vec-from-list (list 2.1 -5.0 -6.784 0.0 -1.0e7 -2.0 1.358 6.738 1.0e5 0.0 0.0 -7.975))
+                    (f64-vec-from-list (list 4.0 -1.0e-6 15.0 -1.0e-6))
+                    (f64-vec-from-list (list 0.0 1.0 3.5))
+                    1.0e-6 100)
+             ((res/Err _) nil)
+             ((res/Ok sol)
+              (let ((x (o/lpsolution-x sol)))
+                (and (fx= (f64-vec-len x) 3)
+                     (f64< (n/abs (f64- (o/lpsolution-value sol) 2.2243193487923727)) 1.0e-8)
+                     (f64< (n/abs (f64-vec-ref x 0)) 1.0e-8)
+                     (f64< (n/abs (f64- (f64-vec-ref x 1) 2.2243189099208993)) 1.0e-8)
+                     (f64< (n/abs (f64- (f64-vec-ref x 2) 1.2539184952978057e-7)) 1.0e-8))))))
+         (ok-tight-p1-b
+           (match (o/lp-simplex
+                    (f64-vec-from-list (list 1.0e7 -0.002 -2.521 -2.498 0.0 -2.0 0.0 0.0 -3.0e8))
+                    (f64-vec-from-list (list -2.4264129674345938e-5 5.0 -1.0e-9))
+                    (f64-vec-from-list (list 1.0 -1.0 -1.0))
+                    1.0e-4 100)
+             ((res/Err _) nil)
+             ((res/Ok sol)
+              (let ((x (o/lpsolution-x sol)))
+                (and (fx= (f64-vec-len x) 3)
+                     (f64< (n/abs (f64- (o/lpsolution-value sol) -9.624803520168957e-6)) 1.0e-9)
+                     (f64< (n/abs (f64-vec-ref x 0)) 1.0e-9)
+                     (f64< (n/abs (f64-vec-ref x 1)) 1.0e-9)
+                     (f64< (n/abs (f64- (f64-vec-ref x 2) 9.624803520168957e-6)) 1.0e-9))))))
+         (ok-tight-p1-guard
+           (match (o/lp-simplex
+                    (f64-vec-from-list (list 7.744 -1.0 6.222 100000.0 0.0 -100.0 4.408 -0.007417 -10000000.0))
+                    (f64-vec-from-list (list 10.168 7.333 -1.0e-11))
+                    (f64-vec-from-list (list -2.0 -1.15 1.0))
+                    1.0e-5 100)
+             ((res/Err _) nil)
+             ((res/Ok sol)
+              (let* ((x (o/lpsolution-x sol))
+                     (r0 (f64- (f64+ (f64+ (f64* 7.744 (f64-vec-ref x 0)) (f64* -1.0 (f64-vec-ref x 1)))
+                                     (f64* 6.222 (f64-vec-ref x 2)))
+                               10.168)))
+                (and (fx= (f64-vec-len x) 3)
+                     (f64< (n/abs (f64- (o/lpsolution-value sol) 1.6342012214721955)) 1.0e-10)
+                     (not (f64> r0 1.0e-9)))))))
+         (ok-s2-strict-val
+           (match (o/lp-simplex
+                    (f64-vec-from-list (list -2.0 6.615 -1.0 1.0e7 1.0 -0.002 0.0 1.0))
+                    (f64-vec-from-list (list 1.0e-300 -1.0e-9 7.0 11.0))
+                    (f64-vec-from-list (list 0.0 2.0))
+                    1.0e-3 100)
+             ((res/Err _) nil)
+             ((res/Ok sol)
+              (let ((x (o/lpsolution-x sol)))
+                (and (fx= (f64-vec-len x) 2)
+                     (f64< (n/abs (f64- (o/lpsolution-value sol) 1.40000000008e-6)) 1.0e-12)
+                     (f64< (n/abs (f64- (f64-vec-ref x 0) 7.0000000014)) 1.0e-8)
+                     (f64< (n/abs (f64- (f64-vec-ref x 1) 7.0000000004e-7)) 1.0e-12))))))
+         (a-unb (f64-vec-from-list (list -1.0 1.0 -1.0e7 0.0)))
+         (c-unb (f64-vec-from-list (list 0.0 1.0)))
+         (ok-alt-unb?
+           (lambda ((b1 f64)) -> bool
+             (match (o/lp-simplex a-unb (f64-vec-from-list (list 1.0 b1)) c-unb 1.0e-6 100)
+               ((res/Ok _) nil)
+               ((res/Err e) (equal e "lp-simplex: unbounded")))))
+         (ok-alt-max-res
+           (match (o/lp-simplex
+                    (f64-vec-from-list (list 0.0 -0.01 -1000.0 -1.0e-6 1.0e-6 8.745))
+                    (f64-vec-from-list (list -5.015078607006887e-10 -1.0000000000000002e-12 1.0))
+                    (f64-vec-from-list (list 4.42 3.91))
+                    1.0e-9 100)
+             ((res/Err _) nil)
+             ((res/Ok sol)
+              (let ((x (o/lpsolution-x sol)))
+                (and (fx= (f64-vec-len x) 2)
+                     (f64> (o/lpsolution-value sol) 4.4e6)
+                     (f64< (n/abs (f64- (o/lpsolution-value sol) 4420000.0)) 1.0e-6)
+                     (f64< (n/abs (f64- (f64-vec-ref x 0) 1000000.0)) 1.0e-6)
+                     (f64< (n/abs (f64-vec-ref x 1)) 1.0e-12)))))))
+    (and ok-tight-p1-a ok-tight-p1-b ok-tight-p1-guard ok-s2-strict-val
+         (funcall ok-alt-unb? -1.0e-12)
+         (funcall ok-alt-unb? -1.0e-300)
+         ok-alt-max-res)))
+
 ;; Runs each independently reproducible numerical regression within the package matrix.
 (def main () -> str
   (cond ((not (review-student-tail)) (error "Student-t small tail cancellation"))
@@ -195,4 +343,6 @@
     ((not (review-poisson-binomial-large)) (error "Poisson/Binomial large-scale cancellation"))
     ((not (review-lp-select-deep-stack)) (error "LP/select O(1) Wasm32 stack regression"))
     ((not (review-fresh-f64-bounds)) (error "fresh-f64 invalid size guard"))
+    ((not (review-lp-small-neg-rhs)) (error "LP small negative RHS Phase-I skip"))
+    ((not (review-lp-phase1-retry-tol)) (error "LP tightened Phase-I retry and value guard"))
     (t "ALL_TESTS_PASSED")))
