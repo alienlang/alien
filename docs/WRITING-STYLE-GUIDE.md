@@ -95,7 +95,7 @@ Every pillar section in `README.md` follows the exact same order with **zero rep
    - In **§6 AlienDB**, place **Built for anything from mobile apps to web-scale services** as the final bullet right above the charts.
 4. **Visual showcase immediately following the bullets:**
    - A uniform **2x2 Light/Dark SVG benchmark grid** (`<p align="center">` with 4 `width="390"` cards):
-     - **§1 Language:** 1 representative chart each for compile time, runtime, concurrency (HTTP/1.1), and built-in crypto.
+     - **§1 Language (`3x2` grid):** compile time (`lang-compile`), runtime (`lang-parse`), concurrency (`conc-2`), aggregated stdlib vs. competition (`lang-stdlib`), Lean 4 proof effort (`lang-verif-lean`), and static verification hazards (`lang-verif-hazards`).
      - **§2 Alien-ML:** 4 whole-model GPU inference and multi-GPU training charts.
    - Or for interactive pillars (**§3 Mobile / AlienTouch**, **§4 Games / AlienGames**, **§8 Operating System / AlienOS Desktop**, **§9 Browser / AlienBrowser**, and any future interactive UI/Wasm project), a live-captured showcase GIF (`docs/assets/<project>-showcase.gif` or `docs/assets/touch-iteration-combined.gif`) rendered by a pure-Alien generator with `--check` (and a crisp horizontal divider between stacked multi-device captures).
    - Optional collapsible `<details>` breakdown sits directly under the visual grid.

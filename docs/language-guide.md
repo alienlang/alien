@@ -132,7 +132,7 @@ Alien spans the full latency-vs-assurance spectrum in **one language and runtime
 - **5. Proof-carrying & verified:**
   - **Mode / Flags:** [`--opt`](verification-and-security.md#4-proof-carrying-parallel-e-graph-optimizer---opt--alien-opt) + `--check-contracts` / [`--verify-native`](verification-and-security.md#3-zero-dependency-native-certifying-verifier---verify-native--alien-verify) / [`--verify`](verification-and-security.md#2-mechanized-lean-4-extraction--alien---verify) *(composable with `--strict-types`)*
   - **Typical Latency:** `~4–6 ms` extract + prover
-  - **Checking & Safety:** Always statically checked (rejects `--no-typecheck`); E-graph laws + `0 sorry` Lean 4 proofs
+  - **Checking & Safety:** Always statically checked (rejects `--no-typecheck`); E-graph laws + machine-checked Lean 4 proofs
 
 Measured compile and run times live in the auto-updated [benchmark tables](benchmarks.md).
 
