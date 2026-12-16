@@ -23,7 +23,10 @@
           inputeditres-sel0 inputeditres-sel1 inputeditres-copy-ok
           v17-utf8-char-len v17-utf8-byte-at-char v17-input-edit v17-autofill-admit?
           v17-find-admit? v17-find-step-idx
-          v17-live-fx-budget-ok? v17-gif-meta-ok?)
+          v17-live-fx-budget-ok? v17-gif-meta-ok?
+          v17-css-string-end v17-var-at? v17-var-candidate? v17-find-var-call v17-has-var? v17-match-var-rparen
+          v17-valid-var-name? v17-css-wide-kw v17-css-resolve-var-computed v17-css-resolve-var-computed-b v17-css-resolve-var-raw
+          v17-elem-var-budget v17-css-compute-vars-b v17-css-compute-vars v17-css-var-cycles)
 
   (import browser.verify_sec :as vs)
   (import common_util :as _cu)
@@ -673,4 +676,460 @@
             (fx< frames 20) (fx> frames 256) (fx< delay-cs 2) (fx> delay-cs 300)
             (fx< tbytes 32) (fx> tbytes 1572864))
       nil
-      (fx= (vs/sec-gif-showcase-v17-ok w h frames delay-cs tbytes) 1))))
+      (fx= (vs/sec-gif-showcase-v17-ok w h frames delay-cs tbytes) 1)))
+
+  ;; --- 7. W3C CSS Custom Properties Level 1 Computed-Value Inheritance & O(k + E_local) Cycle Engine ---
+
+  ;; Zero-alloc trim of CSS whitespace when s has no leading or trailing whitespace.
+  (def- ctrim ((s str)) -> str
+    (let ((n (len s)))
+      (if (or (fx= n 0) (and (not (_cu/ws?-2 (byte s 0))) (not (_cu/ws?-2 (byte s (fx- n 1))))))
+        s
+        (let* ((a (skip-ws s 0 n)) (b (trim-r s n a)))
+          (if (fx>= a b) "" (sub s a b))))))
+
+  ;; Trimmed substring of s[a, b) with at most one slice allocation.
+  (def- trim-sub ((s str) (a i64) (b i64)) -> str
+    (let* ((a1 (skip-ws s a b)) (b1 (trim-r s b a1)))
+      (if (fx>= a1 b1) "" (sub s a1 b1))))
+
+  ;; Index of quote q closing a CSS string starting at i (with opening quote at i - 1), or newline/end.
+  (def v17-css-string-end ((s str) (i i64) (n i64) (q i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((fx= (byte s i) q) i)
+      ((let ((b (byte s i))) (or (fx= b 10) (fx= b 12) (fx= b 13))) i)
+      ((and (fx= (byte s i) 92) (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 13) (fx= (byte s (fx+ i 2)) 10))
+       (v17-css-string-end s (fx+ i 3) n q))
+      ((and (fx= (byte s i) 92) (fx< (fx+ i 1) n)) (v17-css-string-end s (fx+ i 2) n q))
+      (t (v17-css-string-end s (fx+ i 1) n q))))
+
+  ;; Index just past a CSS string whose opening quote q sits at i - 1.
+  (def- skip-css-str ((s str) (i i64) (n i64) (q i64)) -> i64
+    (let ((e (v17-css-string-end s i n q)))
+      (if (and (fx< e n) (fx= (byte s e) q)) (fx+ e 1) e)))
+
+  ;; True when an unprefixed ASCII case-insensitive `var(` call starts at s[i].
+  (def v17-var-at? ((s str) (i i64) (n i64)) -> bool
+    (and (fx<= (fx+ i 4) n)
+         (let ((b0 (byte s i)) (b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))))
+           (and (or (fx= b0 118) (fx= b0 86)) (or (fx= b1 97) (fx= b1 65))
+                (or (fx= b2 114) (fx= b2 82)) (fx= (byte s (fx+ i 3)) 40)
+                (or (fx= i 0) (not (_cu/ident-byte? (byte s (fx- i 1)))))))))
+
+  ;; Fast native `(` pre-check proving whether s[i..) can contain any ASCII case-insensitive `var(`.
+  (def v17-var-candidate? ((s str) (i i64)) -> bool
+    (let ((lp (bytes-find-byte s i 40)))
+      (cond
+        ((fx< lp 0) nil)
+        ((and (fx>= lp 3)
+              (or (fx= (byte s (fx- lp 3)) 118) (fx= (byte s (fx- lp 3)) 86))
+              (or (fx= (byte s (fx- lp 2)) 97) (fx= (byte s (fx- lp 2)) 65))
+              (or (fx= (byte s (fx- lp 1)) 114) (fx= (byte s (fx- lp 1)) 82)))
+         t)
+        (t (v17-var-candidate? s (fx+ lp 1))))))
+
+  ;; First index >= i of an unquoted, unprefixed `var(` in s[i, n), or -1.
+  (def v17-find-var-call ((s str) (i i64) (n i64)) -> i64
+    (if (fx> (fx+ i 4) n)
+      -1
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx= b 34) (fx= b 39)) (v17-find-var-call s (skip-css-str s (fx+ i 1) n b) n))
+          ((v17-var-at? s i n) i)
+          (t (v17-find-var-call s (fx+ i 1) n))))))
+
+  ;; True when s contains at least one unquoted, unprefixed `var(` call.
+  (def v17-has-var? ((s str)) -> bool
+    (and (fx>= (len s) 6) (v17-var-candidate? s 0) (fx>= (v17-find-var-call s 0 (len s)) 0)))
+
+  ;; Index of the `)` matching a `var(` opened before i, respecting nested parens and quoted strings, or -1.
+  (def v17-match-var-rparen ((s str) (i i64) (n i64) (d i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx= b 34) (fx= b 39)) (v17-match-var-rparen s (skip-css-str s (fx+ i 1) n b) n d))
+          ((fx= b 40) (v17-match-var-rparen s (fx+ i 1) n (fx+ d 1)))
+          ((fx= b 41) (if (fx= d 0) i (v17-match-var-rparen s (fx+ i 1) n (fx- d 1))))
+          (t (v17-match-var-rparen s (fx+ i 1) n d))))))
+
+  ;; True when s[i, n) contains no CSS whitespace byte.
+  (def- no-cws? ((s str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t) ((_cu/ws?-2 (byte s i)) nil) (t (no-cws? s (fx+ i 1) n))))
+
+  ;; True when s is a valid CSS custom property name (`--` followed by >= 1 non-whitespace byte).
+  (def v17-valid-var-name? ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx>= n 3) (fx= (byte s 0) 45) (fx= (byte s 1) 45) (no-cws? s 2 n))))
+
+  ;; Classify CSS-wide keywords on custom properties: 1 = initial, 2 = inherit/unset/revert/revert-layer, 0 = other.
+  (def v17-css-wide-kw ((s str)) -> i64
+    (let ((n (len s)))
+      (if (or (fx< n 5) (fx> n 12))
+        0
+        (let ((lo (bytes-ascii-downcase s)))
+          (cond
+            ((equal lo "initial") 1)
+            ((or (equal lo "inherit") (equal lo "unset") (equal lo "revert") (equal lo "revert-layer")) 2)
+            (t 0))))))
+
+  ;; First comma byte inside s[a, b), or -1 (bounded SIMD scan stopping at b).
+  (def- find-comma-in ((s str) (a i64) (b i64)) -> i64
+    (if (fx>= a b) -1 (bytes-find-byte-in s a b 44)))
+
+  ;; Record dependency edge u -> id-of[s[a, b)] (or self-loop flag) when trimmed name is in id-of.
+  (def- add-edge ((s str) (a i64) (b i64) (id-of (map str i64)) (u i64)
+                  (acc (list i64)) (self? bool)) -> (pair (list i64) bool)
+    (let* ((vn (trim-sub s a b)) (hit (has id-of vn)) (vid (if hit (get id-of vn) -1)))
+      (cons (if (and hit (not (fx= vid u))) (cons vid acc) acc) (or self? (fx= vid u)))))
+
+  ;; Single-pass O(N) tail-recursive extraction of local dependency edges u -> id-of[vname] and self-loop flag.
+  ;; Each stack frame is (name-start . nest): name-start >= 0 before the first comma of var(), -1 inside fallback.
+  ;; Unclosed var() frames at EOF roll back to (top-acc . top-self), matching v17-match-var-rparen < 0 exactly.
+  (def- extract-edges-go ((s str) (i i64) (n i64) (id-of (map str i64)) (u i64)
+                          (stk (list (pair i64 i64))) (acc (list i64)) (self? bool)
+                          (top-acc (list i64)) (top-self bool)) -> (pair (list i64) bool)
+    (cond
+      ((fx>= i n) (if (null stk) (cons acc self?) (cons top-acc top-self)))
+      ((null stk)
+       (let ((vp (v17-find-var-call s i n)))
+         (if (fx< vp 0)
+           (cons acc self?)
+           (extract-edges-go s (fx+ vp 4) n id-of u (list (cons (fx+ vp 4) 0)) acc self? acc self?))))
+      (t
+       (let* ((b (byte s i)) (top (car stk)) (ns (car top)) (nest (cdr top)))
+         (cond
+           ((or (fx= b 34) (fx= b 39))
+            (extract-edges-go s (skip-css-str s (fx+ i 1) n b) n id-of u stk acc self? top-acc top-self))
+           ((fx>= ns 0)
+            (cond
+              ((fx= b 44)
+               (let ((e (add-edge s ns i id-of u acc self?)))
+                 (extract-edges-go s (fx+ i 1) n id-of u (cons (cons -1 nest) (cdr stk))
+                   (car e) (cdr e) top-acc top-self)))
+              ((fx= b 40)
+               (extract-edges-go s (fx+ i 1) n id-of u (cons (cons ns (fx+ nest 1)) (cdr stk))
+                 acc self? top-acc top-self))
+              ((fx= b 41)
+               (if (fx> nest 0)
+                 (extract-edges-go s (fx+ i 1) n id-of u (cons (cons ns (fx- nest 1)) (cdr stk))
+                   acc self? top-acc top-self)
+                 (let ((e (add-edge s ns i id-of u acc self?)))
+                   (extract-edges-go s (fx+ i 1) n id-of u (cdr stk) (car e) (cdr e) top-acc top-self))))
+              (t (extract-edges-go s (fx+ i 1) n id-of u stk acc self? top-acc top-self))))
+           ((and (or (fx= b 118) (fx= b 86)) (v17-var-at? s i n))
+            (extract-edges-go s (fx+ i 4) n id-of u (cons (cons (fx+ i 4) 0) stk) acc self? top-acc top-self))
+           ((fx= b 40)
+            (extract-edges-go s (fx+ i 1) n id-of u (cons (cons -1 (fx+ nest 1)) (cdr stk))
+              acc self? top-acc top-self))
+           ((fx= b 41)
+            (if (fx> nest 0)
+              (extract-edges-go s (fx+ i 1) n id-of u (cons (cons -1 (fx- nest 1)) (cdr stk))
+                acc self? top-acc top-self)
+              (extract-edges-go s (fx+ i 1) n id-of u (cdr stk) acc self? top-acc top-self)))
+           (t (extract-edges-go s (fx+ i 1) n id-of u stk acc self? top-acc top-self)))))))
+
+  (def- extract-edges ((s str) (id-of (map str i64)) (u i64)) -> (pair (list i64) bool)
+    (extract-edges-go s 0 (len s) id-of u nil nil nil nil nil))
+
+  ;; Pack remaining substitution budget (1..256) and remaining element new-byte budget into a positive i64.
+  (def- pack-br ((bud i64) (rem i64)) -> i64 (fxor (fxshl rem 9) bud))
+
+  ;; Per-value output cap bounded by both 16 KiB and the element's remaining new-byte budget.
+  (def- rem-cap ((rem i64)) -> i64 (if (fx< rem 16384) rem 16384))
+
+  ;; Per-element newly-allocated custom-property expansion byte budget (64 KiB on root/small pages, 4 MiB / dom-n scaled).
+  (def v17-elem-var-budget ((depth i64) (dom-n i64)) -> i64
+    (if (fx<= depth 1)
+      65536
+      (let* ((dn (if (fx< dom-n 1) 1 dom-n))
+             (b (fx/ 4194304 dn)))
+        (cond ((fx> b 65536) 65536) ((fx< b 256) 256) (t b)))))
+
+  ;; Resolve one `var(inner)` against already-computed vars in O(1); cdr > 0 valid (pack-br), <= 0 invalid/exhausted.
+  (def- resolve-one-c ((s str) (a i64) (b i64) (vars (map str str)) (depth i64) (bud i64) (rem i64)) -> (pair str i64)
+    (let* ((cm (find-comma-in s a b)) (vn (trim-sub s a (if (fx< cm 0) b cm))) (ok (v17-valid-var-name? vn)))
+      (cond
+        ((not ok) (cons "" 0))
+        ((has vars vn)
+         (let* ((sv (get vars vn)) (nb (fx- bud (fx+ 1 (fxshr (len sv) 6)))))
+           (if (or (fx<= nb 0) (fx> (len sv) 16384)) (cons "" 0) (cons sv (pack-br nb rem)))))
+        ((fx< cm 0) (cons "" -1))
+        (t
+         (let* ((fb (trim-sub s (fx+ cm 1) b)) (nb (fx- bud (fx+ 1 (fxshr (len fb) 6)))))
+           (if (fx<= nb 0) (cons "" 0) (resolve-var-c fb vars (fx+ depth 1) nb rem)))))))
+
+  ;; Finalize a scan buffer after appending s[i, n), enforcing rem-cap and deducting newly allocated bytes.
+  (def- finish-scan-var ((s str) (i i64) (n i64) (sb !strbuf) (bud i64) (rem i64)) -> (pair str i64)
+    (if (fx> (fx+ (strbuf-len sb) (fx- n i)) (rem-cap rem))
+      (cons "" 0)
+      (let* ((out (strbuf-to-str (strbuf-push-slice! sb s i n))) (rem1 (fx- rem (len out))))
+        (cons out (pack-br bud (if (fx< rem1 0) 0 rem1))))))
+
+  ;; Scan and substitute all `var()` calls in s[i, n) against already-computed vars.
+  (def- resolve-scan-c ((s str) (i i64) (n i64) (vp i64) (vars (map str str)) (depth i64)
+                        (sb !strbuf) (bud i64) (rem i64)) -> (pair str i64)
+    (let ((rp (if (fx< vp 0) -1 (v17-match-var-rparen s (fx+ vp 4) n 0))))
+      (cond
+        ((fx<= bud 0) (cons "" 0))
+        ((fx< rp 0) (finish-scan-var s i n sb bud rem))
+        (t
+         (let* ((rr (resolve-one-c s (fx+ vp 4) rp vars depth bud rem)) (rb (cdr rr)))
+           (if (fx<= rb 0)
+             rr
+             (let* ((nb (fxand rb 511)) (rem1 (fxshr rb 9))
+                    (need (fx+ (strbuf-len sb) (fx+ (fx- vp i) (len (car rr))))))
+               (if (fx> need (rem-cap rem1))
+                 (cons "" 0)
+                 (let* (((s1 !strbuf) (if (fx> vp i) (strbuf-push-slice! sb s i vp) sb))
+                        ((s2 !strbuf) (strbuf-push-str! s1 (car rr))) (ni (fx+ rp 1)))
+                   (resolve-scan-c s ni n (v17-find-var-call s ni n) vars depth s2 nb rem1))))))))))
+
+  ;; Computed-value `var()` substitution core (zero raw/cycle/seen state; O(1) lookup, byte-budgeted).
+  (def- resolve-var-c ((val str) (vars (map str str)) (depth i64) (bud i64) (rem i64)) -> (pair str i64)
+    (cond
+      ((fx<= bud 0) (cons "" 0))
+      ((or (fx< (len val) 6) (not (v17-var-candidate? val 0)))
+       (let ((s (ctrim val))) (if (fx> (len s) 16384) (cons "" 0) (cons s (pack-br bud rem)))))
+      (t
+       (let* ((s (ctrim val)) (n (len s)) (vp (v17-find-var-call s 0 n)))
+         (cond
+           ((fx< vp 0) (if (fx> n 16384) (cons "" 0) (cons s (pack-br bud rem))))
+           ((or (fx>= depth 8) (fx> n 4096)) (cons "" 0))
+           (t
+            (let ((rp (v17-match-var-rparen s (fx+ vp 4) n 0)))
+              (cond
+                ((and (fx= vp 0) (fx= rp (fx- n 1))) (resolve-one-c s 4 rp vars depth bud rem))
+                ((fx< rp 0) (if (fx> n (rem-cap rem)) (cons "" 0) (cons s (pack-br bud rem))))
+                (t
+                 (let* ((rr (resolve-one-c s (fx+ vp 4) rp vars depth bud rem)) (rb (cdr rr)))
+                   (if (fx<= rb 0)
+                     rr
+                     (let* ((nb (fxand rb 511)) (rem1 (fxshr rb 9)))
+                       (if (fx> (fx+ vp (len (car rr))) (rem-cap rem1))
+                         (cons "" 0)
+                         (let* (((sb0 !strbuf) (strbuf-new (fx+ n 16)))
+                                ((s1 !strbuf) (if (fx> vp 0) (strbuf-push-slice! sb0 s 0 vp) sb0))
+                                ((s2 !strbuf) (strbuf-push-str! s1 (car rr)))
+                                (ni (fx+ rp 1))
+                                (r2 (resolve-scan-c s ni n (v17-find-var-call s ni n) vars depth s2 nb rem1)))
+                           (if (fx<= (cdr r2) 0) r2 (cons (ctrim (car r2)) (cdr r2)))))))))))))))))
+
+  ;; Resolve all `var(--name[, fallback])` calls in val against ALREADY-COMPUTED custom properties (O(1) per lookup).
+  (def v17-css-resolve-var-computed ((val str) (vars (map str str))) -> str
+    (let ((r (resolve-var-c val vars 0 256 16384))) (if (fx<= (cdr r) 0) "" (car r))))
+
+  ;; Computed-value `var()` substitution with output capped by the element byte budget cap (<= 16 KiB).
+  (def v17-css-resolve-var-computed-b ((val str) (vars (map str str)) (cap i64)) -> str
+    (let ((r (resolve-var-c val vars 0 256 (if (fx< cap 16384) cap 16384)))) (if (fx<= (cdr r) 0) "" (car r))))
+
+  ;; Standalone raw `var(inner)` resolver with cycle set cyc and active seen stack (tree-shaken when unused).
+  (def- resolve-one-raw ((s str) (a i64) (b i64) (vars (map str str)) (depth i64) (bud i64)
+                         (seen (list str)) (cyc (map str str))) -> (pair str i64)
+    (let* ((cm (find-comma-in s a b)) (vn (trim-sub s a (if (fx< cm 0) b cm)))
+           (ok (v17-valid-var-name? vn)) (hv (and ok (has vars vn))))
+      (cond
+        ((not ok) (cons "" 0))
+        ((or (not hv) (has cyc vn))
+         (if (fx< cm 0) (cons "" (fx- 0 (if (fx> bud 1) (fx- bud 1) 1)))
+           (let* ((fb (trim-sub s (fx+ cm 1) b)) (nb (fx- bud (fx+ 1 (fxshr (len fb) 6)))))
+             (if (fx<= nb 0) (cons "" 0) (resolve-var-raw fb vars (fx+ depth 1) nb seen cyc)))))
+        ((not (null (member vn seen))) (cons "" (fx- 0 (if (fx> bud 1) (fx- bud 1) 1))))
+        (t
+         (let* ((sv (get vars vn)) (nb (fx- bud (fx+ 1 (fxshr (len sv) 6)))))
+           (if (fx<= nb 0) (cons "" 0)
+             (let* ((r (resolve-var-raw sv vars (fx+ depth 1) nb (cons vn seen) cyc)) (rb (cdr r)))
+               (cond
+                 ((fx> rb 0) r)
+                 ((or (fx= rb 0) (fx< cm 0)) r)
+                 (t (let* ((fb (trim-sub s (fx+ cm 1) b)) (fb-bud (fx- (fx- 0 rb) (fx+ 1 (fxshr (len fb) 6)))))
+                      (if (fx<= fb-bud 0) (cons "" 0) (resolve-var-raw fb vars (fx+ depth 1) fb-bud seen cyc))))))))))))
+
+  ;; Scan and substitute `var()` calls against a raw custom-property map (tree-shaken when unused).
+  (def- resolve-scan-raw ((s str) (i i64) (n i64) (vp i64) (vars (map str str)) (depth i64)
+                          (sb !strbuf) (bud i64) (seen (list str)) (cyc (map str str))) -> (pair str i64)
+    (let ((rp (if (fx< vp 0) -1 (v17-match-var-rparen s (fx+ vp 4) n 0))))
+      (cond
+        ((fx<= bud 0) (cons "" 0))
+        ((fx< rp 0) (let ((o (strbuf-to-str (strbuf-push-slice! sb s i n)))) (if (fx> (len o) 16384) (cons "" 0) (cons o bud))))
+        (t
+         (let* ((rr (resolve-one-raw s (fx+ vp 4) rp vars depth bud seen cyc)) (nb (cdr rr)))
+           (if (fx<= nb 0) rr
+             (let* (((s1 !strbuf) (if (fx> vp i) (strbuf-push-slice! sb s i vp) sb))
+                    ((s2 !strbuf) (strbuf-push-str! s1 (car rr))) (ni (fx+ rp 1)))
+               (if (fx> (strbuf-len s2) 16384) (cons "" 0)
+                 (resolve-scan-raw s ni n (v17-find-var-call s ni n) vars depth s2 nb seen cyc)))))))))
+
+  ;; Raw `var()` substitution core with cycle set and depth <= 8 (tree-shaken when unused).
+  (def- resolve-var-raw ((val str) (vars (map str str)) (depth i64) (bud i64) (seen (list str)) (cyc (map str str))) -> (pair str i64)
+    (cond
+      ((fx<= bud 0) (cons "" 0))
+      ((or (fx< (len val) 6) (not (v17-var-candidate? val 0)))
+       (let ((s (ctrim val))) (if (fx> (len s) 16384) (cons "" 0) (cons s bud))))
+      (t
+       (let* ((s (ctrim val)) (n (len s)) (vp (v17-find-var-call s 0 n)))
+         (cond
+           ((fx< vp 0) (if (fx> n 16384) (cons "" 0) (cons s bud)))
+           ((or (fx>= depth 8) (fx> n 4096)) (cons "" 0))
+           (t
+            (let ((rp (if (fx= vp 0) (v17-match-var-rparen s 4 n 0) -1)))
+              (if (fx= rp (fx- n 1))
+                (resolve-one-raw s 4 rp vars depth bud seen cyc)
+                (let ((rr (resolve-scan-raw s 0 n vp vars depth (strbuf-new (fx+ n 16)) bud seen cyc)))
+                  (if (fx<= (cdr rr) 0) rr (cons (ctrim (car rr)) (cdr rr))))))))))))
+
+  ;; Resolve all `var(--name[, fallback])` calls in val against a RAW custom-property map (O(V + E) Tarjan cycles, depth <= 8).
+  (def v17-css-resolve-var-raw ((val str) (vars (map str str))) -> str
+    (if (or (fx< (len val) 6) (not (v17-var-candidate? val 0)))
+      val
+      (let ((r (resolve-var-raw val vars 0 256 nil (v17-css-var-cycles vars)))) (if (fx<= (cdr r) 0) "" (car r)))))
+
+  ;; Immutable local dependency graph bundle for compact iterative Tarjan SCC traversal.
+  (struct VarGraph (k i64) (keys (vec str)) (vals (vec str)) (adj (vec (list i64))) (resolve? bool))
+
+  ;; Mark node u discovered at timestamp tm in Tarjan state vector st (disc, low, on-stack).
+  (def- tj-visit ((st !i64-vec) (k i64) (u i64) (tm i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set st u tm) (fx+ k u) tm) (fx+ (fx* 2 k) u) 1))
+
+  ;; Delete or mark every node in a cyclic SCC comp inside acc (del when resolve?, put "1" when cycle-only).
+  (def- apply-cyc-scc ((comp (list i64)) (keys (vec str)) (resolve? bool) (acc (map str str))) -> (map str str)
+    (if (null comp)
+      acc
+      (let ((k (at keys (car comp))))
+        (apply-cyc-scc (cdr comp) keys resolve?
+          (if resolve? (if (has acc k) (del acc k) acc) (put acc k "1"))))))
+
+  ;; Apply one popped SCC in reverse topological order, threading remaining newly-allocated byte budget rem.
+  (def- apply-scc ((g VarGraph) (comp (list i64)) (self? bool) (acc (map str str)) (rem i64)) -> (pair (map str str) i64)
+    (cond
+      ((or (not (null (cdr comp))) self?)
+       (cons (apply-cyc-scc comp (vargraph-keys g) (vargraph-resolve? g) acc) rem))
+      ((not (vargraph-resolve? g)) (cons acc rem))
+      (t
+       (let* ((u (car comp)) (ku (at (vargraph-keys g) u))
+              (r (resolve-var-c (at (vargraph-vals g) u) acc 0 256 rem)) (rb (cdr r)))
+         (cond
+           ((fx> rb 0) (cons (put acc ku (car r)) (fxshr rb 9)))
+           ((has acc ku) (cons (del acc ku) rem))
+           (t (cons acc rem)))))))
+
+  ;; Iterative O(k + E_local) Tarjan SCC + reverse-topo resolution over k local nodes (O(1) call stack, affine state st).
+  (def- tarjan-loop ((g VarGraph) (st !i64-vec) (root i64) (timer i64) (call-stk (list (pair i64 (list i64))))
+                     (scc-stk (list i64)) (pop-u i64) (comp (list i64)) (mode i64)
+                     (acc (map str str)) (rem i64)) -> (map str str)
+    (let ((k (vargraph-k g)))
+      (cond
+        ((fx= mode 0)
+         (cond
+           ((fx>= root k) acc)
+           ((not (fx= (i64-vec-ref st root) 0))
+            (tarjan-loop g st (fx+ root 1) timer nil scc-stk 0 nil 0 acc rem))
+           (t (tarjan-loop g (tj-visit st k root timer) root (fx+ timer 1)
+                (list (cons root (at (vargraph-adj g) root))) (cons root scc-stk) 0 nil 1 acc rem))))
+        ((fx= mode 1)
+         (if (null call-stk)
+           (tarjan-loop g st (fx+ root 1) timer nil scc-stk 0 nil 0 acc rem)
+           (let* ((top (car call-stk)) (u (car top)) (nbrs (cdr top)))
+             (if (not (null nbrs))
+               (let* ((v (car nbrs)) (c1 (cons (cons u (cdr nbrs)) (cdr call-stk))) (dv (i64-vec-ref st v)))
+                 (cond
+                   ((fx= dv 0)
+                    (tarjan-loop g (tj-visit st k v timer) root (fx+ timer 1)
+                      (cons (cons v (at (vargraph-adj g) v)) c1) (cons v scc-stk) 0 nil 1 acc rem))
+                   ((fx= (i64-vec-ref st (fx+ (fx* 2 k) v)) 1)
+                    (let* ((lu (i64-vec-ref st (fx+ k u)))
+                           ((s1 !i64-vec) (if (fx< dv lu) (i64-vec-set st (fx+ k u) dv) st)))
+                      (tarjan-loop g s1 root timer c1 scc-stk 0 nil 1 acc rem)))
+                   (t (tarjan-loop g st root timer c1 scc-stk 0 nil 1 acc rem))))
+               (let* ((c1 (cdr call-stk)) (du (i64-vec-ref st u)) (lu (i64-vec-ref st (fx+ k u)))
+                      ((s1 !i64-vec)
+                       (if (null c1) st
+                         (let* ((par (car (car c1))) (lp (i64-vec-ref st (fx+ k par))))
+                           (if (fx< lu lp) (i64-vec-set st (fx+ k par) lu) st)))))
+                 (tarjan-loop g s1 root timer c1 scc-stk (if (fx= lu du) u 0) nil (if (fx= lu du) 2 1) acc rem))))))
+        (t
+         (let* ((w (car scc-stk)) (scc1 (cdr scc-stk))
+                ((s1 !i64-vec) (i64-vec-set st (fx+ (fx* 2 k) w) 0)) (comp1 (cons w comp)))
+           (if (fx= w pop-u)
+             (let ((ar (apply-scc g comp1 (fx= (i64-vec-ref s1 (fx+ (fx* 3 k) pop-u)) 1) acc rem)))
+               (tarjan-loop g s1 root timer call-stk scc1 0 nil 1 (car ar) (cdr ar)))
+             (tarjan-loop g s1 root timer call-stk scc1 pop-u comp1 2 acc rem)))))))
+
+  ;; Populate indexed key/val vectors and name->id map from active custom-property list ks.
+  (def- fill-kv ((ks (list str)) (act (map str str)) (i i64) (kv (!vec str)) (vv (!vec str))
+                 (id-of (map str i64))) -> (pair (vec str) (pair (vec str) (map str i64)))
+    (if (null ks)
+      (cons kv (cons vv id-of))
+      (let* ((key (car ks))
+             ((kv1 (!vec str)) (vec-set kv i key))
+             ((vv1 (!vec str)) (vec-set vv i (get act key))))
+        (fill-kv (cdr ks) act (fx+ i 1) kv1 vv1 (put id-of key i)))))
+
+  ;; Build local adjacency list vec and self-loop flags into st[3*k..4*k), then run iterative Tarjan.
+  (def- build-adj-and-run ((u i64) (k i64) (keys (vec str)) (vals (vec str)) (id-of (map str i64))
+                           (adj (!vec (list i64))) (st !i64-vec) (resolve? bool) (acc (map str str)) (rem i64)) -> (map str str)
+    (if (fx>= u k)
+      (tarjan-loop (make-vargraph k keys vals adj resolve?) st 0 1 nil nil 0 nil 0 acc rem)
+      (let* ((v (at vals u))
+             (pr (if (and (fx>= (len v) 6) (v17-var-candidate? v 0))
+                   (extract-edges v id-of u)
+                   (cons nil nil)))
+             ((adj1 (!vec (list i64))) (vec-set adj u (car pr)))
+             ((st1 !i64-vec) (if (cdr pr) (i64-vec-set st (fx+ (fx* 3 k) u) 1) st)))
+        (build-adj-and-run (fx+ u 1) k keys vals id-of adj1 st1 resolve? acc rem))))
+
+  ;; Run Tarjan SCC over k >= 2 active custom properties in act (resolve? = t updates acc; nil returns cyclic set).
+  (def- tarjan-over-act ((act (map str str)) (ks (list str)) (k i64) (resolve? bool) (acc (map str str)) (rem i64)) -> (map str str)
+    (let* ((tri (fill-kv ks act 0 (vec-make k "") (vec-make k "") (map)))
+           (keys (car tri)) (vals (car (cdr tri))) (id-of (cdr (cdr tri))))
+      (build-adj-and-run 0 k keys vals id-of (vec-make k nil) (i64-vec-make (fx* 4 k) 0) resolve? acc rem)))
+
+  ;; Split element's own custom properties: apply plain/keyword values directly to base and collect var() entries in act.
+  (def- split-own-vars ((ks (list str)) (own (map str str)) (base (map str str))
+                        (act (map str str))) -> (pair (map str str) (map str str))
+    (if (null ks)
+      (cons base act)
+      (let* ((k (car ks)) (v (get own k)) (kw (v17-css-wide-kw v)))
+        (cond
+          ((fx= kw 1) (split-own-vars (cdr ks) own (if (has base k) (del base k) base) act))
+          ((fx= kw 2) (split-own-vars (cdr ks) own base act))
+          ((and (fx>= (len v) 6) (v17-var-candidate? v 0))
+           (split-own-vars (cdr ks) own base (put act k v)))
+          ((fx> (len v) 16384)
+           (split-own-vars (cdr ks) own (if (has base k) (del base k) base) act))
+          (t (split-own-vars (cdr ks) own (put base k v) act))))))
+
+  ;; Compute W3C CSS Custom Properties Level 1 values for one element with explicit newly-allocated byte budget ebud.
+  (def v17-css-compute-vars-b ((base (map str str)) (own (map str str)) (spec? bool) (ebud i64)) -> (map str str)
+    (if (not spec?)
+      (map-fold (lambda ((m (map str str)) (k str) (v str)) -> (map str str) (put m k v)) base own)
+      (let* ((pr (split-own-vars (map-keys own) own base (map)))
+             (b1 (car pr)) (act (cdr pr)) (aks (map-keys act)) (k (len aks)))
+        (cond
+          ((fx= k 0) b1)
+          ((fx= k 1)
+           (let* ((k0 (car aks)) (v0 (get act k0)))
+             (if (cdr (extract-edges v0 (put (map) k0 0) 0))
+               (if (has b1 k0) (del b1 k0) b1)
+               (let ((r (resolve-var-c v0 b1 0 256 ebud)))
+                 (cond ((fx> (cdr r) 0) (put b1 k0 (car r))) ((has b1 k0) (del b1 k0)) (t b1))))))
+          (t (tarjan-over-act act aks k t b1 ebud))))))
+
+  ;; Compute W3C CSS Custom Properties Level 1 values for one element in O(k + E_local) with default 64 KiB budget.
+  (def v17-css-compute-vars ((base (map str str)) (own (map str str)) (spec? bool)) -> (map str str)
+    (v17-css-compute-vars-b base own spec? 65536))
+
+  ;; Return map of all cyclic custom-property keys in a raw (uncomputed) vars map for standalone css-resolve-var.
+  (def v17-css-var-cycles ((vars (map str str))) -> (map str str)
+    (let* ((act (map-fold (lambda ((a (map str str)) (k str) (v str)) -> (map str str)
+                            (if (and (v17-valid-var-name? k) (fx>= (len v) 6) (v17-var-candidate? v 0))
+                              (put a k v) a))
+                          (map) vars))
+           (aks (map-keys act)) (k (len aks)))
+      (cond
+        ((fx= k 0) (map))
+        ((fx= k 1)
+         (let* ((k0 (car aks)) (v0 (get act k0)))
+           (if (cdr (extract-edges v0 (put (map) k0 0) 0)) (put (map) k0 "1") (map))))
+        (t (tarjan-over-act act aks k nil (map) 0))))))
