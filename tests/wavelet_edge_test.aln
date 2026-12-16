@@ -561,6 +561,38 @@
          (fx= (wf/wavelet-clamp-bin-hi (f64/ 1.0 0.0) 16) 16)
          (fx= (wf/wavelet-clamp-bin-hi (f64/ -1.0 0.0) 16) 0))))
 
+;; Verifies 4-step Stockham CWT (m=4096) serial vs parallel bit-exact parity and finite accuracy.
+(def- check-cwt-4s-par-parity () -> bool
+  (let* ((n 4096)
+         (sig (f64-vec-set (f64-vec-set (f64-vec-make n 0.0) 17 1.25) 1024 -0.75))
+         (sc (f64-vec-from-list (list 2.0 4.0 8.0 16.0 32.0 64.0 96.0 128.0)))
+         (sres (w2/cwt-morlet sig sc 6.0))
+         (pres (w2/cwt-morlet-par sig sc 6.0)))
+    (match sres
+      ((res/Err _) nil)
+      ((res/Ok scwt)
+       (match pres
+         ((res/Err _) nil)
+         ((res/Ok pcwt)
+          (and (equal (w2/cwtcomplex-re scwt) (w2/cwtcomplex-re pcwt))
+               (equal (w2/cwtcomplex-im scwt) (w2/cwtcomplex-im pcwt))
+               (wf/wavelet-vec-finite? (w2/cwtcomplex-re scwt))
+               (wf/wavelet-vec-finite? (w2/cwtcomplex-im scwt)))))))))
+
+;; Pins exact mul+add bits of the 4-step CWT twiddle kernels (f64-fma lowers to a soft-float helper on wasm32).
+(def- check-cwt-4s-mul-add-pin () -> bool
+  (let* ((n 4096)
+         (sig (f64-vec-set (f64-vec-set (f64-vec-make n 0.0) 17 1.25) 1024 -0.75))
+         (sc (f64-vec-from-list (list 2.0 4.0 8.0 16.0 32.0 64.0 96.0 128.0))))
+    (match (w2/cwt-morlet sig sc 6.0)
+      ((res/Err _) nil)
+      ((res/Ok c)
+       (let ((re (w2/cwtcomplex-re c)) (im (w2/cwtcomplex-im c)))
+         (and (equal (f64->bits (f64-vec-ref re 3)) 13785219105625378032)
+              (equal (f64->bits (f64-vec-ref re 4)) 4563248201040682356)
+              (equal (f64->bits (f64-vec-ref im 1)) 4584847098443421087)))))))
+
+
 ;; Full hostile + wide-int + 56,000-trial fuzz entry point (--strict-types --caps none).
 (def main () -> str
   (assert! (check-wide-ints) "wide ints")
@@ -571,8 +603,10 @@
   (assert! (check-cwt-r4-stack-safe) "cwt r4 stack safe")
   (assert! (check-cwt-peak-and-mad-overflow) "cwt peak and mad overflow")
   (assert! (check-cwt-4s-nyquist-tr2) "cwt 4s nyquist and tr2")
+  (assert! (check-cwt-4s-par-parity) "cwt 4s m=4096 serial/parallel parity")
   (assert! (check-next-pow2-wrap) "next-pow2 61-bit saturation")
   (assert! (check-cwt-helper-guards) "cwt helper div0 and oob guards")
+  (assert! (check-cwt-4s-mul-add-pin) "cwt 4s mul-add twiddle bit pin")
   (let ((n (fuzz-loop 0 56000 20261206 (i64-vec-make 1 0))))
     (cat "WAVELET_EDGE_OK trials=" (cat (str n) " raises=0"))))
 
@@ -588,5 +622,6 @@
   (assert! (check-cwt-4s-nyquist-tr2) "cwt 4s nyquist and tr2")
   (assert! (check-next-pow2-wrap) "next-pow2 61-bit saturation")
   (assert! (check-cwt-helper-guards) "cwt helper div0 and oob guards")
+  (assert! (check-cwt-4s-mul-add-pin) "cwt 4s mul-add twiddle bit pin")
   (let ((n (fuzz-loop 0 2000 20261206 (i64-vec-make 1 0))))
     (cat "WAVELET_EDGE_OK trials=" (cat (str n) " raises=0"))))
