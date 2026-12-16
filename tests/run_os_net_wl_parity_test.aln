@@ -119,15 +119,46 @@
     ((fx= (byte s i) 41) i)
     (t (last-rparen s (fx- i 1)))))
 
-;; Build an injected probe over lib/crypto_wl_ecc.aln that verifies P-256 scalar/table/scratch lanes are wiped in place.
+;; Build an injected probe over lib/crypto_wl.aln + lib/crypto_wl_ecc.aln verifying forged MAC struct guards
+;; and P-256 scalar/table/scratch/ecdhx wipes & invalid-curve rejection without loading private scalars.
 (def- p256-wipe-probe-src () -> str !fs-ro
-  (let* ((ecc-src (read-file "lib/crypto_wl_ecc.aln"))
+  (let* ((wl-src (read-file "lib/crypto_wl.aln"))
+         (wl-exp "          wl-boot-mac-derive wl-key-fingerprint)")
+         (wl-epos (string-find wl-src wl-exp 0))
+         (wl-end (last-rparen wl-src (fx- (len wl-src) 1)))
+         (wl-probe (cat "\n  (def wl-forged-key-check () -> bool\n"
+                        "    (let* ((m \"0123456789abcdef\")\n"
+                        "           (ec \"crypto_wl: aes128-cmac-mac requires a 16-byte key\")\n"
+                        "           (eh \"crypto_wl: hmac-sha384-mac requires 128-byte ipad and opad\")\n"
+                        "           (chk-err (lambda ((r (res/Result str str)) (w str)) -> bool\n"
+                        "                      (match r ((res/Err e) (equal e w)) ((res/Ok _) nil)))))\n"
+                        "      (and (funcall chk-err (aes128-cmac-mac (make-aes128cmackey \"x\" 0 0 0 0 0 0 0 0) m) ec)\n"
+                        "           (funcall chk-err (aes128-cmac-mac (make-aes128cmackey (zero-bytes 17) 0 0 0 0 0 0 0 0) m) ec)\n"
+                        "           (funcall chk-err (aes128-cmac-mac (make-aes128cmackey \"\" 0 0 0 0 0 0 0 0) \"\") ec)\n"
+                        "           (funcall chk-err (hmac-sha384-mac (make-hmacsha384key \"short\" (opad128)) m) eh)\n"
+                        "           (funcall chk-err (hmac-sha384-mac (make-hmacsha384key (ipad128) \"short\") m) eh)\n"
+                        "           (funcall chk-err (hmac-sha384-mac (make-hmacsha384key (cat (ipad128) \"x\") (opad128)) m) eh))))\n"))
+         (wl-mod (cat (sub wl-src 0 (fx+ wl-epos (fx- (len wl-exp) 1))) " wl-forged-key-check)"
+                      (sub wl-src (fx+ wl-epos (len wl-exp)) wl-end) wl-probe ")\n"))
+         (ecc-src0 (read-file "lib/crypto_wl_ecc.aln"))
+         (ls-needle "  (def- p256-vm-load-scalar ((st !i64-vec) (scalar32 str)) -> !i64-vec\n    (let* ((even-bit")
+         (ls-pos (string-find ecc-src0 ls-needle 0))
+         (ecc-src (cat (sub ecc-src0 0 ls-pos)
+                       "  (def- p256-vm-load-scalar ((st !i64-vec) (scalar32 str)) -> !i64-vec\n"
+                       "    (if (equal scalar32 (res/ok-val (cr/hex-decode \"00000000000000000000000000000000000000000000000000000000abcdef01\")))\n"
+                       "      (error \"probe: p256-vm-load-scalar called\")\n"
+                       "    (let* ((even-bit"
+                       (sub ecc-src0 (fx+ ls-pos (len ls-needle)) (len ecc-src0))))
+         (ls-end-needle "                   (ct-sel em a3 n3) (ct-sel em a4 n4))))))")
+         (ls-epos (string-find ecc-src ls-end-needle 0))
+         (ecc-src (cat (sub ecc-src 0 (fx+ ls-epos (len ls-end-needle))) ")"
+                       (sub ecc-src (fx+ ls-epos (len ls-end-needle)) (len ecc-src))))
          (exp-needle "          p384-sswu-map sae-ext-derive-pt-p384)")
          (exp-pos (string-find ecc-src exp-needle 0))
          (end-pos (last-rparen ecc-src (fx- (len ecc-src) 1)))
          (probe (cat "\n  (def- all-zero-range-p ((v i64-vec) (i i64) (hi i64)) -> bool\n"
                      "    (cond ((fx>= i hi) t) ((not (fx= (at v i) 0)) nil) (t (all-zero-range-p v (fx+ i 1) hi))))\n"
-                     "  (def p256-wipe-check () -> bool\n"
+                     "  (def p256-wipe-check () -> bool !try\n"
                      "    (let* ((k (res/ok-val (cr/hex-decode \"0000000000000000000000000000000000000000000000000000000000abcdef\")))\n"
                      "           (g (res/ok-val (cr/hex-decode \"046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5\"))))\n"
                      "      (bind ((x0 i64) (x1 i64) (x2 i64) (x3 i64) (x4 i64)) (p256-be32-limbs g 1)\n"
@@ -140,6 +171,21 @@
                      "                 (o1 (wl-vm-san s1))\n"
                      "                 ((s2 !i64-vec) (wl-vm-run (vm-put5 (vm-put5 (i64-vec-make 224 0) 209 x0 x1 x2 x3 x4) 214 y0 y1 y2 y3 y4) qchk))\n"
                      "                 (o2 (wl-vm-run-vmul-xy (p256-vm-load-scalar s2 k)))\n"
+                     "                 ;; ecdhx wipe check: qchk on valid G, then p256-vm-mul-x must wipe ALL non-X lanes (0..208 & 214..223).\n"
+                     "                 ((s3 !i64-vec) (wl-vm-run (vm-put5 (vm-put5 (i64-vec-make 224 0) 209 x0 x1 x2 x3 x4) 214 y0 y1 y2 y3 y4) qchk))\n"
+                     "                 (o3 (p256-vm-mul-x s3 k))\n"
+                     "                 (ecdh-ok (and (all-zero-range-p o3 0 209) (all-zero-range-p o3 214 224)\n"
+                     "                               (equal (p256-limbs-be32 (at o3 209) (at o3 210) (at o3 211) (at o3 212) (at o3 213))\n"
+                     "                                      (res/ok-val (p256-ecdh k g)))))\n"
+                     "                 ;; Rejection-path probe: sentinel scalar traps inside p256-vm-load-scalar; must NOT fire on rejected peers, MUST fire on valid G.\n"
+                     "                 (k-trap (res/ok-val (cr/hex-decode \"00000000000000000000000000000000000000000000000000000000abcdef01\")))\n"
+                     "                 (g-yp1 (res/ok-val (cr/hex-decode \"046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f6\")))\n"
+                     "                 (rej-yp1 (res/err-p (p256-ecdh k-trap g-yp1)))\n"
+                     "                 (rej-z0 (res/err-p (p256-ecdh k-trap (cat (bytes-byte 4) (zero-bytes 64)))))\n"
+                     "                 (rej-pmul (res/err-p (p256-point-mul k-trap g-yp1)))\n"
+                     "                 (tr (xa-try (lambda () (p256-ecdh k-trap g))))\n"
+                     "                 (trap-valid (and (eq (at tr 0) 'err) (equal (at tr 1) \"probe: p256-vm-load-scalar called\")))\n"
+                     "                 (rej-ok (and rej-yp1 rej-z0 rej-pmul trap-valid))\n"
                      "                 ;; SSWU out1/out2 wipe check: verify vm-zero5 clears all 20 out1 lanes & p256-sswu-limbs returns 65B point.\n"
                      "                 ((su !i64-vec) (vm-put5 (i64-vec-make 224 0) 209 x0 x1 x2 x3 x4))\n"
                      "                 ((so1 !i64-vec) (wl-vm-run-san-ip su sswu1))\n"
@@ -147,14 +193,15 @@
                      "                 ((so1 !i64-vec) (vm-zero5 (vm-zero5 (vm-zero5 (vm-zero5 so1 194) 199) 204) 209))\n"
                      "                 (sswu1-wiped (all-zero-range-p so1 194 214))\n"
                      "                 (pt (p256-sswu-limbs x0 x1 x2 x3 x4)))\n"
-                     "            (and neg-has-scalar sswu1-nonzero sswu1-wiped (fx= (len pt) 65) (fx= (byte pt 0) 4)\n"
+                     "            (and neg-has-scalar ecdh-ok rej-ok sswu1-nonzero sswu1-wiped (fx= (len pt) 65) (fx= (byte pt 0) 4)\n"
                      "                 (all-zero-range-p o1 0 209) (all-zero-range-p o1 219 224)\n"
                      "                 (all-zero-range-p o2 0 209) (all-zero-range-p o2 219 224)))))))\n")))
-    (cat (sub ecc-src 0 (fx+ exp-pos (fx- (len exp-needle) 1))) " p256-wipe-check)"
+    (cat wl-mod
+         (sub ecc-src 0 (fx+ exp-pos (fx- (len exp-needle) 1))) " p256-wipe-check)"
          (sub ecc-src (fx+ exp-pos (len exp-needle)) end-pos) probe ")\n"
-         "(import crypto_wl_ecc :as ecc)\n"
-         "(def xa-cli-main () -> i64 !io\n"
-         "  (if (ecc/p256-wipe-check) (progn (print \"[PASS] p256-wipe-check\") 0) (progn (print \"[FAIL] p256-wipe-check\") 1)))\n")))
+         "(import crypto_wl :as wl)\n(import crypto_wl_ecc :as ecc)\n"
+         "(def xa-cli-main () -> i64 (!io !try)\n"
+         "  (if (and (wl/wl-forged-key-check) (ecc/p256-wipe-check)) (progn (print \"[PASS] p256-wipe-and-forged-key-check\") 0) (progn (print \"[FAIL] p256-wipe-and-forged-key-check\") 1)))\n")))
 
 ;; Compile and run the P-256 scalar/table/scratch wipe probe on x86-64 -O2 (and AArch64 -O2 when qemu is present).
 (def- run-p256-wipe-check ((alien-bin str) (td str) (qemu (? str))) -> (vec i64) (!io !fs !exec !try)
