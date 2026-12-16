@@ -560,10 +560,10 @@
   ;; Export Directory Table parser (O(log S) RVA + StrPool)
   ;; ---------------------------------------------------------------------------
 
-  ;; Map export function indices to their interned exported names from AddressOfNames + AddressOfNameOrdinals.
+  ;; Map each export function index to its interned exported names in reverse wire order from AddressOfNames + AddressOfNameOrdinals.
   (def- build-exp-names ((s str) (rmap PeRvaMap) (names-off i64) (ords-off i64)
-                         (nfuncs i64) (i i64) (nnames i64) (max-str i64) (pool w/StrPool) (m (map i64 str)))
-    -> (r/Result (pair (map i64 str) w/StrPool) str)
+                         (nfuncs i64) (i i64) (nnames i64) (max-str i64) (pool w/StrPool) (m (map i64 (list str))))
+    -> (r/Result (pair (map i64 (list str)) w/StrPool) str)
     (if (fx>= i nnames)
       (r/Ok (cons m pool))
       (let* ((nrva (bytes-u32-at s (fx+ names-off (fx* i 4))))
@@ -576,12 +576,19 @@
            (match (w/strpool-read-cstr-file pool s noff (len s) max-str)
              ((r/Err e) (r/Err e))
              ((r/Ok pr)
-              (build-exp-names s rmap names-off ords-off nfuncs (fx+ i 1) nnames max-str
-                (cdr pr) (put m oidx (car pr))))))))))
+              (let ((prev (get-or m oidx nil)))
+                (build-exp-names s rmap names-off ords-off nfuncs (fx+ i 1) nnames max-str
+                  (cdr pr) (put m oidx (cons (car pr) prev)))))))))))
 
-  ;; Build PeExportFn records for all non-zero entries in AddressOfFunctions (interning forwarders).
+  ;; Push one PeExportFn per alias name in wire order onto acc.
+  (def- push-exp-aliases ((names (list str)) (ord i64) (frva i64) (fwd str) (acc (list PeExportFn))) -> (list PeExportFn)
+    (if (null names)
+      acc
+      (push-exp-aliases (cdr names) ord frva fwd (cons (make-peexportfn (car names) ord frva fwd) acc))))
+
+  ;; Build PeExportFn records for all non-zero entries in AddressOfFunctions (preserving aliased names and forwarders).
   (def- build-exp-fns ((s str) (rmap PeRvaMap) (funcs-off i64) (ord-base i64)
-                       (dir-rva i64) (dir-end i64) (nmap (map i64 str)) (max-str i64)
+                       (dir-rva i64) (dir-end i64) (nmap (map i64 (list str))) (max-str i64)
                        (i i64) (nfuncs i64) (pool w/StrPool) (acc (list PeExportFn)))
     -> (r/Result (pair (vec PeExportFn) w/StrPool) str)
     (if (fx>= i nfuncs)
@@ -589,7 +596,7 @@
       (let ((frva (bytes-u32-at s (fx+ funcs-off (fx* i 4)))))
         (if (fx= frva 0)
           (build-exp-fns s rmap funcs-off ord-base dir-rva dir-end nmap max-str (fx+ i 1) nfuncs pool acc)
-          (let ((nm (get-or nmap i ""))
+          (let ((nms (reverse (get-or nmap i nil)))
                 (ord (fx+ ord-base i)))
             (if (and (fx>= frva dir-rva) (fx< frva dir-end))
               (let ((foff (pe-rva-map-lookup rmap frva)))
@@ -598,10 +605,15 @@
                   (match (w/strpool-read-cstr-file pool s foff (len s) max-str)
                     ((r/Err e) (r/Err e))
                     ((r/Ok pr)
-                     (build-exp-fns s rmap funcs-off ord-base dir-rva dir-end nmap max-str (fx+ i 1) nfuncs
-                       (cdr pr) (cons (make-peexportfn nm ord frva (car pr)) acc))))))
-              (build-exp-fns s rmap funcs-off ord-base dir-rva dir-end nmap max-str (fx+ i 1) nfuncs pool
-                (cons (make-peexportfn nm ord frva "") acc))))))))
+                     (let ((acc2 (if (null nms)
+                                   (cons (make-peexportfn "" ord frva (car pr)) acc)
+                                   (push-exp-aliases nms ord frva (car pr) acc))))
+                       (build-exp-fns s rmap funcs-off ord-base dir-rva dir-end nmap max-str (fx+ i 1) nfuncs
+                         (cdr pr) acc2))))))
+              (let ((acc2 (if (null nms)
+                            (cons (make-peexportfn "" ord frva "") acc)
+                            (push-exp-aliases nms ord frva "" acc))))
+                (build-exp-fns s rmap funcs-off ord-base dir-rva dir-end nmap max-str (fx+ i 1) nfuncs pool acc2))))))))
 
   ;; Parse the Export Directory Table referenced by DataDirectory[0], if present.
   (def- parse-exports ((s str) (opt PeOptHeader) (rmap PeRvaMap) (lim w/BinfmtLimits) (pool w/StrPool)) -> (r/Result (pair (r/Option PeExportDir) w/StrPool) str)

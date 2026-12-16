@@ -213,7 +213,7 @@
   ;; Classifies page encoding statistics: 1 if every data page is dictionary encoded, 0 if one is not, -1 unknown.
   (def- dict-only ((v t/Compact)) -> i64
     (match v
-      ((t/Seq _k _tag xs) (if (null xs) -1 (dict-only-loop xs 1)))
+      ((t/Seq _k _tag xs) (dict-only-loop xs -1))
       (_ -1)))
 
   ;; Walks PageEncodingStats entries (page_type 1, encoding 2, count 3); data pages are types 0 and 3.
@@ -221,7 +221,11 @@
     (if (null xs) acc
       (let* ((x (car xs)) (kind (i32-field x 1)) (enc (i32-field x 2)) (n (i32-field x 3)))
         (dict-only-loop (cdr xs)
-          (if (and (or (fx= kind 0) (fx= kind 3)) (fx> n 0) (not (or (fx= enc 2) (fx= enc 8)))) 0 acc)))))
+          (if (and (or (fx= kind 0) (fx= kind 3)) (fx> n 0))
+            (if (or (fx= enc 2) (fx= enc 8))
+              (if (fx= acc 0) 0 1)
+              0)
+            acc)))))
 
   ;; Accepts only in-file unencrypted chunks with a checked extent; the dictionary page, when present, must start
   ;; the chunk and precede the first data page.
@@ -290,19 +294,23 @@
             ((r/Ok col) (groups ls (cdr xs) end pad (fx+ total n)
                                 (cons (make-group n (apply vec col) (i64-field x 2)) out))))))))
 
+  ;; Scales an accumulated major[.minor[.patch]] value by missing trailing version components.
+  (def- scale-version ((acc i64) (cur i64) (part i64)) -> i64
+    (fx* (fx+ (fx* acc 1000) cur)
+      (cond
+        ((fx= part 0) 1000000)
+        ((fx= part 1) 1000)
+        (t 1))))
+
   ;; Parses "major.minor.patch" prefixes into a comparable number (missing parts count as 0).
   (def- version-number ((s str) (i i64) (part i64) (acc i64) (cur i64)) -> i64
     (cond
-      ((or (fx= i (len s)) (fx= part 3)) (fx+ (fx* acc 1000) cur))
+      ((fx= part 3) acc)
+      ((fx= i (len s)) (scale-version acc cur part))
       ((fx= (byte s i) 46) (version-number s (fx+ i 1) (fx+ part 1) (fx+ (fx* acc 1000) cur) 0))
       ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57) (fx< cur 100000))
        (version-number s (fx+ i 1) part acc (fx+ (fx* cur 10) (fx- (byte s i) 48))))
-      (t
-       (fx* (fx+ (fx* acc 1000) cur)
-         (cond
-           ((fx= part 0) 1000000)
-           ((fx= part 1) 1000)
-           (t 1))))))
+      (t (scale-version acc cur part))))
 
   ;; parquet-mr 1.2.8 and older left the dictionary page header out of total_compressed_size; like other readers,
   ;; chunks of such files get up to 100 bytes of slack (PARQUET-816).
