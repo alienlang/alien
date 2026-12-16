@@ -3094,7 +3094,7 @@ pub fn xa_obj_prep_lmod_fpc(forms: Val, td: Val, lib_p: Val, pfx: Val, minos: Va
         xa_cmod_xcmdata(cmod0)
     );
     let cmod0b = xa_cmod_upd(cmod0, _data, lam_dacc);
-    let cmod0p = xa_air_preintern_data_loop(mod_data, cmod0b);
+    let cmod0p = xa_air_preintern_data_loop(xa_air_mod_data(lmod), cmod0b);
     vec![cmod0p, lmod, top_fn, fn_lbl_map, data_map, exps, exts]
 }
 

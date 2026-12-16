@@ -2579,7 +2579,10 @@ fn xav_fp_rtsv_p(nm: String) -> bool {
             (nm == "rt_b_string_append") ||
             (
                 (nm == "rt_b_string_length") ||
-                ((nm == "rt_b_cons") || ((nm == "rt_b_vec") || (nm == "rt_b_number_to_string")))
+                (
+                    (nm == "rt_b_cons") ||
+                    ((nm == "rt_b_vec2") || ((nm == "rt_b_vec") || (nm == "rt_b_number_to_string")))
+                )
             )
         )
     )

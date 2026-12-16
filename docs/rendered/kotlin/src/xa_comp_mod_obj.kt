@@ -3101,7 +3101,7 @@ fun xaObjPrepLmodFpc(forms: Any?, td: Any?, libP: Any?, pfx: Any?, minos: Any?, 
     val fnLblMap = xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0L)
     val lamDacc = xaAirEmitLamClosLoop(lfuncs, fnLblMap, topFn, xaCmodXcmfuns(cmod0), xaCmodXcmdata(cmod0))
     val cmod0b = xaCmodUpd(cmod0, _data, lamDacc)
-    val cmod0p = xaAirPreinternDataLoop(modData, cmod0b)
+    val cmod0p = xaAirPreinternDataLoop(xaAirModData(lmod), cmod0b)
     return listOf(cmod0p, lmod, topFn, fnLblMap, dataMap, exps, exts)
 }
 

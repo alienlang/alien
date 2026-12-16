@@ -1525,6 +1525,7 @@ private func xavA64RtMvClrP(_ lbl: Any?) -> Bool {
                 return (lbl == "rt_b_vec_ref" ||
                     lbl == "rt_b_at" ||
                     lbl == "rt_b_cons" ||
+                    lbl == "rt_b_vec2" ||
                     lbl == "rt_b_equal" ||
                     lbl == "rt_b_str_eq" ||
                     lbl == "rt_b_bytes_skip_ws" ||

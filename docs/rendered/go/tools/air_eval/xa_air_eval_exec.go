@@ -354,6 +354,13 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 					vals,
 					alValues(true, []any{xaireWrapArena(alCons(nth(0, vals), nth(1, vals)), astk)}),
 				)
+			case "rt_vec2_slow", "rt_b_vec2":
+				return xaireReqArity(
+					2,
+					rname,
+					vals,
+					alValues(true, []any{xaireWrapArena([]any{nth(0, vals), nth(1, vals)}, astk)}),
+				)
 			case "rt_f64_box":
 				return xaireReqArity(
 					1,

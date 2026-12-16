@@ -141,7 +141,7 @@ def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeState):
                     (True, [(True if al_truthy(res) else None)])
                 )
         )(("strbuf" if al_equal(rname, "rt_b_strbufp") else "future"))
-    ) if al_equal(__xar_k, "rt_b_futurep") or al_equal(__xar_k, "rt_b_strbufp") else (xaire_req_arity(2, rname, vals, (True, [xaire_wrap_arena(cons(nth(0, vals), nth(1, vals)), astk)])) if al_equal(__xar_k, "rt_cons_slow") or al_equal(__xar_k, "rt_b_cons") else (xaire_req_arity(
+    ) if al_equal(__xar_k, "rt_b_futurep") or al_equal(__xar_k, "rt_b_strbufp") else (xaire_req_arity(2, rname, vals, (True, [xaire_wrap_arena(cons(nth(0, vals), nth(1, vals)), astk)])) if al_equal(__xar_k, "rt_cons_slow") or al_equal(__xar_k, "rt_b_cons") else (xaire_req_arity(2, rname, vals, (True, [xaire_wrap_arena([nth(0, vals), nth(1, vals)], astk)])) if al_equal(__xar_k, "rt_vec2_slow") or al_equal(__xar_k, "rt_b_vec2") else (xaire_req_arity(
         1,
         "rt_f64_box",
         vals,
@@ -276,7 +276,7 @@ def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeState):
                     (True, [(True if al_truthy(res) else None)])
             )((lambda __xar_k_2: (al_bool((fa < fb)) if al_equal(__xar_k_2, "rt_b_f64_lt") else (al_bool((fa > fb)) if al_equal(__xar_k_2, "rt_b_f64_gt") else al_bool(al_num_eq(fa, fb)))))(rname))
         )
-    ) if al_equal(__xar_k, "rt_b_f64_lt") or al_equal(__xar_k, "rt_b_f64_gt") or al_equal(__xar_k, "rt_b_f64_eq") else xaire_call_rt_num_str(rname, vals, st))))))))))))))))))))))))(rname))
+    ) if al_equal(__xar_k, "rt_b_f64_lt") or al_equal(__xar_k, "rt_b_f64_gt") or al_equal(__xar_k, "rt_b_f64_eq") else xaire_call_rt_num_str(rname, vals, st)))))))))))))))))))))))))(rname))
 
 # Runtime routines for generic arithmetic/comparison, equality, vectors and string access,
 # falling through to `xaire-call-rt-conv` for unmatched names.

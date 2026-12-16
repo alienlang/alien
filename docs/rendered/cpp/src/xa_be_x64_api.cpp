@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 197 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 198 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -520,7 +520,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_be_x64_ft_align_loop(auto ord, auto prev, auto pc, auto align_m);
 [[nodiscard]] AlVal xa_be_x64_gcd_skip_nils(auto xs, auto n, auto acc);
 [[nodiscard]] AlVal xa_be_x64_gcd_noreturn_lbl_p(auto lbl);
-[[nodiscard]] AlVal xa_be_x64_gcd(auto ir, auto fr, auto cmod_in, auto cmod_out, auto cold_first);
+[[nodiscard]] AlVal xa_be_x64_gcd_opts(auto ir, auto fr, auto cmod_in, auto cmod_out, auto cold_first, auto sz_p);
 [[nodiscard]] AlVal xa_be_x64_gcd_cold_idx(auto xs, auto cold_spec, auto i);
 [[nodiscard]] AlVal xa_be_x64_gcd_set_count(auto xs, auto k, auto c, auto acc);
 [[nodiscard]] AlVal xa_be_x64_pp_inv_br_rw(auto xs, auto acc);
@@ -2110,7 +2110,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// stay calls so runtime backtraces preserve the calling frame.
 [[nodiscard]] AlVal xa_be_x64_tco_rt_ok_p(auto lbl) {
   return (al_is_str(lbl) &&
-    (al_equal(lbl, "rt_alloc") || al_equal(lbl, "rt_alloc_slow") || al_equal(lbl, "rt_b_cons")));
+    (al_equal(lbl, "rt_alloc") ||
+      al_equal(lbl, "rt_alloc_slow") ||
+      al_equal(lbl, "rt_b_cons") ||
+      al_equal(lbl, "rt_b_vec2")));
 }
 
 /// True when `xa-be-x64-rt-tailcall` would rewrite some call of `xs` (its first rewrite site is the first position
@@ -3642,6 +3645,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     }
   }();
   const auto isr_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "isr");
+  const auto sz_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "opt-size");
   const auto leaf_cabi_p = (!al_is_null(xa_be_leaf_ctx_of(data_map)));
   const auto mv_ret_p = (xa_be_x64_ret_gpr_count(xa_air_fn_rets(air_l_fn), int64_t{0}) >= int64_t{2});
   const auto ir_peep = [&]() -> AlVal {
@@ -3676,19 +3680,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       );
     }
   }();
-  const auto ir_gcd = [&]() -> AlVal {
-    if (al_truthy(isr_p)) {
+  const auto ir_dts = [&]() -> AlVal {
+    if (al_truthy(isr_p) ||
+      al_truthy(leaf_cabi_p) ||
+      al_truthy(xa_air_dt_unsafe_p(blks, int64_t{0}, xa_air_v_nblks(blks)))) {
       return xa_be_x64_trim_frame(ir_rcs, fr);
     } else {
-      return xa_be_x64_gcd(
-        xa_be_x64_trim_frame(ir_rcs, fr),
-        fr,
-        cmod1,
-        al_nth(int64_t{2}, st3),
-        gcd_cold_m
-      );
+      return xa_be_x64_dedup_trap_stubs(xa_be_x64_trim_frame(ir_rcs, fr));
     }
   }();
+  const auto ir_gcd = al_if(al_truthy(isr_p), [&]() { return ir_dts; }, [&]() { return xa_be_x64_gcd_opts(ir_dts, fr, cmod1, al_nth(int64_t{2}, st3), gcd_cold_m, sz_p); });
   const auto ccw_res = [&]() -> AlVal {
     if (al_truthy(isr_p) || al_truthy(leaf_cabi_p)) {
       return al_cons(ir_gcd, al_nth(int64_t{2}, st3));
@@ -3794,7 +3795,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     }
   }();
   return xa_dws_x64_finish_fn(
-    xa_be_x64_guard_sink(ir_clean, al_tail(fx_res)),
+    [&]() -> AlVal {
+      const auto ir_fin = xa_be_x64_guard_sink(ir_clean, al_tail(fx_res));
+      if (al_truthy(isr_p) || al_truthy(leaf_cabi_p)) {
+        return ir_fin;
+      } else {
+        return xa_be_x64_pack_nil_runs(ir_fin);
+      }
+    }(),
     dbg_m,
     fn_lbl,
     air_l_fn,
@@ -4250,10 +4258,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Running GC slot counts for a counted -O2 frame (see xa-gcd-run): the prologue pushes the saved-root count instead
+/// Running GC slot counts for a counted -O2/-Os frame (see xa-gcd-run): the prologue pushes the saved-root count instead
 /// of n-tot and reserves the remaining GC slots without nil-filling them; count stores and nil fills precede the
-/// safepoints that need them. Returns IR unchanged when the prologue has another shape or the pass declines.
-[[nodiscard]] AlVal xa_be_x64_gcd(auto ir, auto fr, auto cmod_in, auto cmod_out, auto cold_first) {
+/// safepoints that need them. Declines under `-Os` (`sz-p`) whenever keeping 2-byte `push $7` is smaller or equal.
+[[nodiscard]] AlVal xa_be_x64_gcd_opts(auto ir, auto fr, auto cmod_in, auto cmod_out, auto cold_first, auto sz_p) {
   if ((!al_truthy(xa_be_x64_fr_counted_p(fr))) ||
     al_truthy(xa_be_x64_fr_frameless_p(fr)) ||
     (!al_truthy(xa_cmod_o2_p(cmod_out)))) {
@@ -4305,16 +4313,26 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         const auto sub = al_fx_add(al_fx_mul(int64_t{8}, al_fx_sub(n_tot, k)), al_nth(int64_t{1}, sp));
         const auto pre = xa_be_x64_gcd_set_count(al_nth(int64_t{0}, sp), k, fl, nullptr);
         const auto acc = al_if((sub > int64_t{0}), [&]() { return al_cons(al_list(int64_t{12}, int64_t{4}, sub), pre); }, [&]() { return pre; });
-        return al_reverse(xa_gcd_rewrite(
+        const auto cand = al_reverse(xa_gcd_rewrite(
           al_nth(int64_t{2}, sp),
           nullptr,
           int64_t{0},
           plan,
           xa_gcd_emit_fills(initm, int64_t{0}, acc)
         ));
+        if (al_truthy(sz_p) && (!(al_truthy(xa_be_x64_gcd_cand_smaller_p(ir, cand))))) {
+          return ir;
+        } else {
+          return cand;
+        }
       }
     }
   }
+}
+
+/// Default `-O2` entry point for `xa-be-x64-gcd-opts` (speed mode, `sz-p = nil`).
+[[nodiscard]] AlVal xa_be_x64_gcd(auto ir, auto fr, auto cmod_in, auto cmod_out, auto cold_first) {
+  return xa_be_x64_gcd_opts(ir, fr, cmod_in, cmod_out, cold_first, nullptr);
 }
 
 /// Index in XS of the first label instruction matching COLD-SPEC (a single `(0 lbl)` instruction or a map of cold

@@ -4451,7 +4451,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     xa_cmod_xcmdata(cmod0)
   );
   const auto cmod0b = xa_cmod_upd(cmod0, al_sym(":data"), lam_dacc);
-  const auto cmod0p = xa_air_preintern_data_loop(mod_data, cmod0b);
+  const auto cmod0p = xa_air_preintern_data_loop(xa_air_mod_data(lmod), cmod0b);
   return al_list(cmod0p, lmod, top_fn, fn_lbl_map, data_map, exps, exts);
 }
 

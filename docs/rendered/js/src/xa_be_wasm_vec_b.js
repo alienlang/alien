@@ -2932,7 +2932,9 @@ function xaBeWasmGdConstRetKey(b) {
         : null
     );
     if (((rnm === null) ||
-      ((!(al_equal(rnm, "rt_b_cons"))) && (!(al_truthy(stringEqAt(rnm, 0n, "rt_alloc_vec"))))))) {
+      ((!(al_equal(rnm, "rt_b_cons"))) &&
+        (!(al_equal(rnm, "rt_b_vec2"))) &&
+        (!(al_truthy(stringEqAt(rnm, 0n, "rt_alloc_vec"))))))) {
       return null;
     } else {
       const ak = xaBeWasmGdJoinConstArgs(tail(la), cm, "");

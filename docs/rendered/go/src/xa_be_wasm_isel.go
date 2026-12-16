@@ -1733,10 +1733,20 @@ func xaBeWasmLd64OffStub(k any) any {
 		return "__wasm_ld64_16"
 	} else if (k == 19) {
 		return "__wasm_ld64_19"
+	} else if (k == 22) {
+		return "__wasm_ld64_22"
 	} else if (k == 24) {
 		return "__wasm_ld64_24"
 	} else if (k == 27) {
 		return "__wasm_ld64_27"
+	} else if (k == 35) {
+		return "__wasm_ld64_35"
+	} else if (k == 43) {
+		return "__wasm_ld64_43"
+	} else if (k == 51) {
+		return "__wasm_ld64_51"
+	} else if (k == 59) {
+		return "__wasm_ld64_59"
 	} else {
 		return nil
 	}

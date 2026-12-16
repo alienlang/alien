@@ -4283,7 +4283,7 @@ pub fn xa_air_opt_l_mod(lmod: Val) -> Val {
         let fns1 = xa_air_ptw_post_fns_data(fns0b, xa_air_mod_data(lmod));
         let priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(lmod), "privileged");
         let fns = xa_air_l_fix_effects_opts(fns1, priv_p);
-        xa_air_ok(xa_air_mk_mod(xa_air_mod_name(lmod), xa_air_mod_data(lmod), fns, xa_air_mod_attrs(lmod)))
+        xa_air_ok(xa_air_shake_mod_data(xa_air_mk_mod(xa_air_mod_name(lmod), xa_air_mod_data(lmod), fns, xa_air_mod_attrs(lmod))))
     }
 }
 

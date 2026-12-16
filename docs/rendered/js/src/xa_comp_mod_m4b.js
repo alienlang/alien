@@ -5030,10 +5030,12 @@ function xaAirM4bOptLFnPostRo(fn, roFns) {
     );
     if ((!al_truthy(loopP))) {
       const q5 = xaAirOptBrSelectFn(xaAirOptSbBatchFn(q1));
-      if ((xaAirWproofCallsOf(q5) === null)) {
-        return q5;
+      const q5b = ((xaAirWproofCallsOf(q5) === null) ? q5 : xaAirWproofLCheck(q5));
+      const fa = xaAirFnAttrs(q5b);
+      if ((al_truthy(xaAirVHasAttrP(fa, "opt-size")) || al_truthy(xaAirVHasAttrP(fa, "tgt-wasm")))) {
+        return xaAirOptDedupTrapsFn(q5b);
       } else {
-        return xaAirWproofLCheck(q5);
+        return q5b;
       }
     } else {
       const q6 = xaAirOptR1DedupPhiFn(xaAirOptBrSelectFn(xaAirOptSbBatchFn(xaAirOptLvIdTrampFn(q1))));
@@ -5065,7 +5067,13 @@ function xaAirM4bOptLFnPostRo(fn, roFns) {
         }
       })();
       const q18 = xaAirOptR1SinkColdFn(q17b);
-      return xaBeWasmSpecStrFn(((xaAirWproofCallsOf(q18) === null) ? q18 : xaAirWproofLCheck(q18)));
+      const q19 = xaBeWasmSpecStrFn(((xaAirWproofCallsOf(q18) === null) ? q18 : xaAirWproofLCheck(q18)));
+      const fa19 = xaAirFnAttrs(q19);
+      if ((al_truthy(xaAirVHasAttrP(fa19, "opt-size")) || al_truthy(xaAirVHasAttrP(fa19, "tgt-wasm")))) {
+        return xaAirOptDedupTrapsFn(q19);
+      } else {
+        return q19;
+      }
     }
   }
 }

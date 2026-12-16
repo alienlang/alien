@@ -4940,7 +4940,7 @@ function xaAirFnsX64TgtP(fns: unknown): unknown {
 /** Post-PTW AIR-L cleanup, R1/R2 loop-tail polish, witness re-check, and proven `rt_b_str`/`rt_b_equal` specialization. */
 export function xaAirOptLFnPostRo(fn: unknown, roFns: unknown): unknown {
   const f0 = xaAirOptBrSelectFn(xaAirOptSbBatchFn(xaAirOptLvIdTrampFn(xaAirOptLPwfReopt(xaAirOptPwfFnRo(fn, roFns)))));
-  return xaBeWasmSpecStrFn(
+  const f8 = xaBeWasmSpecStrFn(
     (
       ((!al_truthy(xaAirOptLoopEnabledP(f0))) || al_truthy(xaAirPtwColdWrapP(f0)))
         ? xaAirWproofLCheck(f0)
@@ -4965,6 +4965,12 @@ export function xaAirOptLFnPostRo(fn: unknown, roFns: unknown): unknown {
         })()
     )
   );
+  const fa8 = xaAirFnAttrs(f8);
+  if ((al_truthy(xaAirVHasAttrP(fa8, "opt-size")) || al_truthy(xaAirVHasAttrP(fa8, "tgt-wasm")))) {
+    return xaAirOptDedupTrapsFn(f8);
+  } else {
+    return f8;
+  }
 }
 
 export function xaAirOptLFnPost(fn: unknown): unknown {

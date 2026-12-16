@@ -2975,7 +2975,9 @@ fn xa_be_wasm_gd_const_ret_key(b: Val) -> Val {
             None
         };
         if (rnm.is_none() ||
-            ((!(rnm == "rt_b_cons")) && (!(al_truthy(&(string_eq_at(rnm, 0, "rt_alloc_vec"))))))) {
+            ((!(rnm == "rt_b_cons")) &&
+                (!(rnm == "rt_b_vec2")) &&
+                (!(al_truthy(&(string_eq_at(rnm, 0, "rt_alloc_vec"))))))) {
             None
         } else {
             let ak = xa_be_wasm_gd_join_const_args(tail(la), cm, "");

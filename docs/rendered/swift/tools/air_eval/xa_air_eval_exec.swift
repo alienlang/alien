@@ -120,6 +120,8 @@ func xaireCallRt(_ rname: String, _ vals: XaaeAnyList, _ st: XaaeState) -> Any? 
             )
         case "rt_cons_slow", "rt_b_cons":
             return xaireReqArity(2, rname, vals, (true, [xaireWrapArena((nth(0, vals), nth(1, vals)), astk)]))
+        case "rt_vec2_slow", "rt_b_vec2":
+            return xaireReqArity(2, rname, vals, (true, [xaireWrapArena([nth(0, vals), nth(1, vals)], astk)]))
         case "rt_f64_box":
             return xaireReqArity(
                 1,

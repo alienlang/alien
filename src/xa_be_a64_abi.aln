@@ -113,7 +113,7 @@
             (equal rt-name "rt_b_cddr") (equal rt-name "rt_b_f64p") (equal rt-name "rt_b_mapp")
             (equal rt-name "rt_b_null") (equal rt-name "rt_b_pidp") (equal rt-name "rt_b_vecp"))
         1)
-       ((or (equal rt-name "rt_b_cons") (equal rt-name "rt_b_fxor")
+       ((or (equal rt-name "rt_b_cons") (equal rt-name "rt_b_vec2") (equal rt-name "rt_b_fxor")
             (equal rt-name "rt_b_pmap") (equal rt-name "rt_b_send"))
         2)
        (t -1)))

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 226 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 229 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4596,7 +4596,7 @@ export function xaAirH2lFnCore(fn: unknown, fnBase: unknown, dataMap: unknown): 
   );
   const fattrs = xaAirFnAttrs(fn);
   const szP = al_or(xaAirVHasAttrP(fattrs, "opt-size"), () => xaAirVHasAttrP(fattrs, "wasm-compact"));
-  const o2P = (al_truthy(szP) ? sym("size") : (al_truthy(xaAirVHasAttrP(fattrs, "loop-opt")) ? true : null));
+  const o2P = ((al_truthy(szP) && al_truthy(xaAirVHasAttrP(fattrs, "tgt-wasm"))) ? sym("size-wasm") : (al_truthy(szP) ? sym("size") : (al_truthy(xaAirVHasAttrP(fattrs, "loop-opt")) ? true : null)));
   const uvals0 = (al_truthy(nth(6n, sr)) ? xaAirH2lReserveParams(fparams, valtbl) : null);
   const st0a = xaAirH2lStSetO2(
     xaAirH2lStSetElidebox(
@@ -4673,6 +4673,36 @@ export function xaAirH2lMod(hmod: unknown): unknown {
   const privP = xaAirVHasAttrP(xaAirModAttrs(hmod), "privileged");
   const fns = xaAirLFixEffectsOpts(fns1, privP);
   return xaAirOk(xaAirMkMod(xaAirModName(hmod), xaAirModData(hmod), fns, xaAirModAttrs(hmod)));
+}
+
+/** True when H->L lowering is in Wasm32 `--wasm-compact` size mode (slot 14 = `'size-wasm`). */
+export function xaAirH2lStSzWasmP(st: unknown): unknown {
+  return al_eq(al_vec_ref(al_vec_ref(st, 5n), 14n), sym("size-wasm"));
+}
+
+/**
+ * Check vec/struct family subtags `(104 120 152)` in two steps: `(hdr & 232) == 104` covers both 104 and 120,
+ * followed by `(hdr & 248) == 152`, eliminating one basic block and branch on every `(h.is (kind vec) x)`.
+ */
+export function xaAirH2lEmitSubtagVec(hdrv: unknown, jblk: unknown, src: unknown, st: unknown): unknown {
+  const m1r = xaAirH2lEmitFresh("i64", "l.and", [[sym("var"), hdrv], [sym("imm-i"), 232n]], st);
+  const c1r = xaAirH2lEmitFresh("b1", "l.eq", [[sym("var"), head(m1r)], [sym("imm-i"), 104n]], tail(m1r));
+  const brn = xaAirH2lFreshBlk(tail(c1r));
+  const st1 = (() => {
+    const __th_1 = tail(brn);
+    const __th_2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(c1r), jblk, [head(c1r)], head(brn), null, src), __th_1);
+    return xaAirH2lOpenBlk(head(brn), null, null, __th_2);
+  })();
+  const m2r = xaAirH2lEmitFresh("i64", "l.and", [[sym("var"), hdrv], [sym("imm-i"), 248n]], st1);
+  const c2r = xaAirH2lEmitFresh("b1", "l.eq", [[sym("var"), head(m2r)], [sym("imm-i"), 152n]], tail(m2r));
+  return xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(c2r)], src), tail(c2r));
+}
+
+/** Size-compact direct `call.rt` lowering for unproven generic numeric comparisons (`rt_b_lt`/`le`/`gt`/`ge`/`num_eq`). */
+export function xaAirH2lEmitGenCmpRt(rtLbl: unknown, aOp: unknown, bOp: unknown, dst: unknown, st: unknown): unknown {
+  const srr = xaAirH2lEmitFresh("val", "call.rt", [[sym("imm-sym"), rtLbl], aOp, bOp], st);
+  const swr = xaAirH2lEmitFresh("i64", "l.val.bits", [[sym("var"), head(srr)]], tail(srr));
+  return xaAirH2lEmitDst(dst, "b1", "l.ne", [[sym("var"), head(swr)], [sym("imm-i"), 7n]], null, tail(swr));
 }
 
 /** Public API: lower module forms to AIR-H, verify, legalize to AIR-L, and verify the resulting AIR-L module. */

@@ -1946,6 +1946,8 @@
       (vec repo need-cd "rodata" (xrt-aln-script repo "tests/compiler/rodata_const_section_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "os-size-opt" ""
       (vec repo need-cd "ossize" (xrt-aln-script repo "tests/compiler/os_size_opt_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "wave-s6-size-opt" ""
+      (vec repo need-cd "waves6" (xrt-aln-script repo "tests/compiler/wave_s6_size_opt_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p3-a64-static-quote" ""
       (vec repo need-cd "p3a64qs" (xrt-aln-script repo "tests/compiler/p3_a64_static_quote_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "w13b-layout-sites" ""

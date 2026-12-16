@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 166 fns, 0 structs | 5 effectful]
+// [Alien pure view (js) | 173 fns, 0 structs | 5 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2854,6 +2854,122 @@ function xaAirM4bBuildMvExclMap(defs, topDefs) {
     } else {
       return cons(closed, rtM);
     }
+  }
+}
+
+/** Add relocation target label names from a worker chunk's `rels` list into map `m`. */
+// local
+function xaM4bLitRels(rels, m) {
+  if ((rels === null)) {
+    return m;
+  } else {
+    const lbl = head(tail(head(rels)));
+    return xaM4bLitRels(tail(rels), (stringp(lbl) ? xaSbPut(lbl, true, m) : m));
+  }
+}
+
+/** Push elements `i..n-1` of vector `v` onto worklist `wl`. */
+// local
+/** @param {bigint} i @param {bigint} n */
+function xaM4bQvalPushVec(v, i, n, wl) {
+  if ((i >= n)) {
+    return wl;
+  } else {
+    return xaM4bQvalPushVec(v, al_wrap((i + 1n)), n, cons(al_vec_ref(v, i), wl));
+  }
+}
+
+/**
+ * Tail-recursively collect symbol/string/bigint literals referenced inside quote values `wl` into `(list qsym qstr qbig)`,
+ * returning `'bail` if an unknown compound value type appears.
+ */
+// local
+function xaM4bScanQvals(wl, qsym, qstr, qbig) {
+  if ((wl === null)) {
+    return [qsym, qstr, qbig];
+  } else {
+    const v = head(wl);
+    const rem = tail(wl);
+    if (((v === null) || al_eq(v, true) || f64p(v))) {
+      return xaM4bScanQvals(rem, qsym, qstr, qbig);
+    } else if (numberp(v)) {
+      if (((v >= -1152921504606846976n) && (v <= 1152921504606846975n))) {
+        return xaM4bScanQvals(rem, qsym, qstr, qbig);
+      } else {
+        return xaM4bScanQvals(rem, qsym, qstr, xaSbPut(numberToString(v), true, qbig));
+      }
+    } else if (symbolp(v)) {
+      const low = stringDowncase(symbolToString(v));
+      return xaM4bScanQvals(rem, (al_equal(low, "t") ? qsym : xaSbPut(low, true, qsym)), qstr, qbig);
+    } else if (stringp(v)) {
+      return xaM4bScanQvals(rem, qsym, ((al_len(v) > 0n) ? xaSbPut(v, true, qstr) : qstr), qbig);
+    } else if (pairp(v)) {
+      return xaM4bScanQvals(cons(head(v), cons(tail(v), rem)), qsym, qstr, qbig);
+    } else if (vecp(v)) {
+      return xaM4bScanQvals(xaM4bQvalPushVec(v, 0n, al_len(v), rem), qsym, qstr, qbig);
+    } else {
+      return sym("bail");
+    }
+  }
+}
+
+/** Filter `xcmquos` keeping only `(qid . qval)` whose `xq_<qid>` label appears in `live-m` (preserving order). */
+// local
+function xaM4bFilterQuos(quos, cmod, liveM, acc) {
+  if ((quos === null)) {
+    return reverse(acc);
+  } else {
+    const q = head(quos);
+    return xaM4bFilterQuos(tail(quos), cmod, liveM, (al_truthy(xaSbHasP(xaObjSym("xq_", head(q), cmod), liveM)) ? cons(q, acc) : acc));
+  }
+}
+
+/** Collect quote payload values from `quos` into a worklist. */
+// local
+function xaM4bQuosVals(quos, acc) {
+  if ((quos === null)) {
+    return acc;
+  } else {
+    return xaM4bQuosVals(tail(quos), cons(tail(head(quos)), acc));
+  }
+}
+
+/** Filter `(id . payload)` intern-order list keeping entries referenced by `pfx` in `live-m` or payload in `q-m`. */
+// local
+function xaM4bFilterOrd(ord, pfx, cmod, liveM, qM, acc) {
+  if ((ord === null)) {
+    return reverse(acc);
+  } else {
+    const e = head(ord);
+    return xaM4bFilterOrd(tail(ord), pfx, cmod, liveM, qM, (
+      (al_truthy(xaSbHasP(xaObjSym(pfx, head(e), cmod), liveM)) || al_truthy(xaSbHasP(tail(e), qM)))
+        ? cons(e, acc)
+        : acc
+    ));
+  }
+}
+
+/**
+ * Shake unreferenced pre-interned `xq_*` quotes (and dead `xsym_*`/`xstr_*`/`xbig_*` literals not referenced by
+ * compiled code, data tables, or surviving quotes) from `cmod` before compiling `xa_init_program`.
+ */
+function xaAirM4bShakeCmodLits(cmod, sst, topCres) {
+  const m0 = xaAirM4bCollectUdataLbls(xaCmodXcmdata(cmod), xaAirM4bCollectCodeaccLbls(nth(2n, sst), new Map()));
+  const liveM = ((topCres === null) ? m0 : xaM4bLitRels(nth(3n, topCres), m0));
+  const quos0 = xaCmodXcmquos(cmod);
+  const quos1 = xaM4bFilterQuos(quos0, cmod, liveM, null);
+  const qs = xaM4bScanQvals(xaM4bQuosVals(quos1, null), new Map(), new Map(), new Map());
+  if (al_eq(qs, sym("bail"))) {
+    if ((xaListLen(quos1) === xaListLen(quos0))) {
+      return cmod;
+    } else {
+      return xaCmodUpd(cmod, _quos, quos1);
+    }
+  } else {
+    const syms1 = xaM4bFilterOrd(xaCmodXcmsymord(cmod), "xsym_", cmod, liveM, nth(0n, qs), null);
+    const strs1 = xaM4bFilterOrd(xaCmodXcmstrord(cmod), "xstr_", cmod, liveM, nth(1n, qs), null);
+    const bigs1 = xaM4bFilterOrd(xaCmodXcmbigord(cmod), "xbig_", cmod, liveM, nth(2n, qs), null);
+    return xaCmodUpd(cmod, _quos, quos1, _symord, syms1, _strord, strs1, _bigord, bigs1);
   }
 }
 

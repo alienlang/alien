@@ -474,7 +474,10 @@ def xa_air_m4b_stage1_user_mt_fpc(forms, caps_str, shk, pure, o2, mt_opts, preem
                                                                 (
                                                                     lambda cmod0b:
                                                                         [fn_lbl_map, cmod0b, data_map, lmod]
-                                                                )(xa_air_preintern_data_loop(mod_data, xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0)))
+                                                                )(xa_air_preintern_data_loop(
+                                                                        xa_air_mod_data(lmod),
+                                                                        xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0)
+                                                                    ))
                                                         )(xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, 0))
                                                 )(xa_air_mod_funcs(lmod))
                                         )(xa_air_opt_compile_hmod(None, hmod))
@@ -1354,7 +1357,11 @@ def xa_air_m4b_finish_unified_jit(cmodp, top_fn, user_tasks, top_task, k_user, i
     top_cres = (al_at(res_vec, k_user) if al_truthy(has_top) else None)
     cmod1a = xa_cmod_upd(head(fpr), _code, None)
     cmod1b = (cmod1a if (top_cres is None) else xa_air_merge_chunk_cmod(top_cres, cmod1a))
-    cmod1 = xa_cmod_upd(cmod1b, _id, (id_base + ((rt_off + 5) * 10000000)))
+    cmod1 = xa_air_m4b_shake_cmod_lits(
+        xa_cmod_upd(cmod1b, _id, (id_base + ((rt_off + 5) * 10000000))),
+        tail(fpr),
+        top_cres
+    )
     sst3 = tail(fpr)
     iq = xa_air_m4b_compile_init_program_qs(cmod1, top_fn, sst3)
     ipr = head(iq)
@@ -1593,8 +1600,9 @@ def xa_air_m4b_finish_hmod_par(cmod0, top_fn, prof, hfuncs, mod_data, chk):
                 True
             )
             cmod1a = xa_cmod_upd(head(fpr), _code, None)
-            cmod1 = (cmod1a if (top_cres is None) else xa_air_merge_chunk_cmod(top_cres, cmod1a))
+            cmod1b = (cmod1a if (top_cres is None) else xa_air_merge_chunk_cmod(top_cres, cmod1a))
             sst3 = tail(fpr)
+            cmod1 = xa_air_m4b_shake_cmod_lits(cmod1b, sst3, top_cres)
             iq = xa_air_m4b_compile_init_program_qs(cmod1, top_fn, sst3)
             ipr = head(iq)
             modf = head(ipr)
@@ -2300,8 +2308,9 @@ def xa_compile_air_m4b_cmod_elf_plan(cmod0, prof, chk):
                     True
                 )
                 cmod1a = xa_cmod_upd(head(fpr), _code, None)
-                cmod1 = (cmod1a if (top_cres is None) else xa_air_merge_chunk_cmod(top_cres, cmod1a))
+                cmod1b = (cmod1a if (top_cres is None) else xa_air_merge_chunk_cmod(top_cres, cmod1a))
                 sst3 = tail(fpr)
+                cmod1 = xa_air_m4b_shake_cmod_lits(cmod1b, sst3, top_cres)
                 iq = xa_air_m4b_compile_init_program_qs(cmod1, top_fn, sst3)
                 ipr = head(iq)
                 modf = head(ipr)
@@ -2372,7 +2381,10 @@ def xa_air_m4b_finish_hmod_chk(cmod0, top_fn, prof, inline_p, no_inl, hmod, veri
     lmod0 = head(opt_res)
     lfuncs0 = xa_air_mod_funcs(lmod0)
     fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs0, fn_lbl_map0, 0)
-    cmod0b = xa_air_preintern_data_loop(mod_data, xa_air_emit_lam_clos(lfuncs0, fn_lbl_map, top_fn, cmod0))
+    cmod0b = xa_air_preintern_data_loop(
+        xa_air_mod_data(lmod0),
+        xa_air_emit_lam_clos(lfuncs0, fn_lbl_map, top_fn, cmod0)
+    )
     lmod0b = (
         lmod0
         if (prof is None)
@@ -2603,7 +2615,10 @@ def xa_dump_air_m4b_image_to(forms, elf_path, dump_path, o2):
     lmod = xa_air_opt_compile_hmod(None, hmod)
     lfuncs = xa_air_mod_funcs(lmod)
     fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, 0)
-    cmod0b = xa_air_preintern_data_loop(mod_data, xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0))
+    cmod0b = xa_air_preintern_data_loop(
+        xa_air_mod_data(lmod),
+        xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0)
+    )
     _verify = xa_air_m4b_verify_user(lmod)
     bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0b)
     bclo_tbl = xa_air_rt_bclo_table()

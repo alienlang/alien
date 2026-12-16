@@ -5534,7 +5534,7 @@ private fun xaAirFnsX64TgtP(fns: Any?): Any? {
 // Post-PTW AIR-L cleanup, R1/R2 loop-tail polish, witness re-check, and proven `rt_b_str`/`rt_b_equal` specialization.
 fun xaAirOptLFnPostRo(fn: Any?, roFns: Any?): Any? {
     val f0 = xaAirOptBrSelectFn(xaAirOptSbBatchFn(xaAirOptLvIdTrampFn(xaAirOptLPwfReopt(xaAirOptPwfFnRo(fn, roFns)))))
-    return xaBeWasmSpecStrFn(
+    val f8 = xaBeWasmSpecStrFn(
         run {
             if (!(xaAirOptLoopEnabledP(f0) != null) || xaAirPtwColdWrapP(f0)) {
                 xaAirWproofLCheck(f0)
@@ -5559,6 +5559,12 @@ fun xaAirOptLFnPostRo(fn: Any?, roFns: Any?): Any? {
             }
         }
     )
+    val fa8 = xaAirFnAttrs(f8)
+    if ((xaAirVHasAttrP(fa8, "opt-size")) != null || (xaAirVHasAttrP(fa8, "tgt-wasm")) != null) {
+        return xaAirOptDedupTrapsFn(f8)
+    } else {
+        return f8
+    }
 }
 
 fun xaAirOptLFnPost(fn: Any?): Any? {

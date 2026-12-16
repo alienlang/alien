@@ -5744,7 +5744,7 @@ xa_air_opt_l_mod(Lmod) ->
             Fns1 = xa_air_ptw_post_fns_data(Fns0b, xa_air_mod_data(Lmod)),
             PrivP = xa_air_v_has_attr_p(xa_air_mod_attrs(Lmod), "privileged"),
             Fns = xa_air_l_fix_effects_opts(Fns1, PrivP),
-            xa_air_ok(xa_air_mk_mod(xa_air_mod_name(Lmod), xa_air_mod_data(Lmod), Fns, xa_air_mod_attrs(Lmod)))
+            xa_air_ok(xa_air_shake_mod_data(xa_air_mk_mod(xa_air_mod_name(Lmod), xa_air_mod_data(Lmod), Fns, xa_air_mod_attrs(Lmod))))
     end.
 
 %% Computes constant byte offset `k * sc + disp` when `idx` is a constant i64 and result fits signed 32-bit.

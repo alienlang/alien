@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 268 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 279 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -29,6 +29,13 @@ function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+
 function al_idx(i: any): number { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
   if (typeof i !== "bigint") throw new TypeError("index must be an integer");
   return Number(i);
+}
+function al_at(v: any, i: any): any { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   if (v === null) return 0n;
@@ -842,20 +849,133 @@ export function xaBeLeafIvRfSwap(p: unknown): unknown {
   }
 }
 
+/**
+ * True when AV v has no S->U cross-view gap for signed compares (`S` is single-sign, or `U` is full `[0, umax]`),
+ * so single-view signed bound checks match `xa-be-leaf-iv-rf-lt` without allocating new AVs.
+ */
+// local
+function xaBeLeafIvNoGapP(v: unknown): unknown {
+  return (
+    al_bool((xaBeLeafIvLo(v) >= 0n)) ||
+    (
+      al_bool((xaBeLeafIvHi(v) < 0n)) ||
+      (al_bool((xaBeLeafIvUlo(v) === 0n)) && al_bool((xaBeLeafIvUhi(v) === xaBeLeafIvUmax())))
+    )
+  );
+}
+
+/**
+ * True when AV v has no U->S cross-view gap for unsigned compares (`S >= 0` already bridges `S == U`, or `hi >= 0`
+ * with full `U = [0, umax]` guarantees `[0, u1]` still intersects `S` at `0`).
+ */
+// local
+function xaBeLeafIvNoGapUP(v: unknown): unknown {
+  return (
+    al_bool((xaBeLeafIvLo(v) >= 0n)) ||
+    (
+      al_bool((xaBeLeafIvHi(v) >= 0n)) &&
+      (al_bool((xaBeLeafIvUlo(v) === 0n)) && al_bool((xaBeLeafIvUhi(v) === xaBeLeafIvUmax())))
+    )
+  );
+}
+
+/** Fast zero-alloc truth test for ordered compares `(l.lt/le/gt/ge/ult/ule/ugt/uge)` when both AVs are gap-free. */
+// local
+function xaBeLeafIvCmpOrdFast(op: unknown, x: unknown, y: unknown): unknown {
+  if (al_equal(op, "l.lt")) {
+    if ((xaBeLeafIvHi(x) < xaBeLeafIvLo(y))) {
+      return sym("true");
+    } else if ((xaBeLeafIvLo(x) >= xaBeLeafIvHi(y))) {
+      return sym("false");
+    } else {
+      return null;
+    }
+  } else if (al_equal(op, "l.le")) {
+    if ((xaBeLeafIvHi(x) <= xaBeLeafIvLo(y))) {
+      return sym("true");
+    } else if ((xaBeLeafIvLo(x) > xaBeLeafIvHi(y))) {
+      return sym("false");
+    } else {
+      return null;
+    }
+  } else if (al_equal(op, "l.gt")) {
+    if ((xaBeLeafIvLo(x) > xaBeLeafIvHi(y))) {
+      return sym("true");
+    } else if ((xaBeLeafIvHi(x) <= xaBeLeafIvLo(y))) {
+      return sym("false");
+    } else {
+      return null;
+    }
+  } else if (al_equal(op, "l.ge")) {
+    if ((xaBeLeafIvLo(x) >= xaBeLeafIvHi(y))) {
+      return sym("true");
+    } else if ((xaBeLeafIvHi(x) < xaBeLeafIvLo(y))) {
+      return sym("false");
+    } else {
+      return null;
+    }
+  } else if (al_equal(op, "l.ult")) {
+    if ((xaBeLeafIvUhi(x) < xaBeLeafIvUlo(y))) {
+      return sym("true");
+    } else if ((xaBeLeafIvUlo(x) >= xaBeLeafIvUhi(y))) {
+      return sym("false");
+    } else {
+      return null;
+    }
+  } else if (al_equal(op, "l.ule")) {
+    if ((xaBeLeafIvUhi(x) <= xaBeLeafIvUlo(y))) {
+      return sym("true");
+    } else if ((xaBeLeafIvUlo(x) > xaBeLeafIvUhi(y))) {
+      return sym("false");
+    } else {
+      return null;
+    }
+  } else if (al_equal(op, "l.ugt")) {
+    if ((xaBeLeafIvUlo(x) > xaBeLeafIvUhi(y))) {
+      return sym("true");
+    } else if ((xaBeLeafIvUhi(x) <= xaBeLeafIvUlo(y))) {
+      return sym("false");
+    } else {
+      return null;
+    }
+  } else if (al_equal(op, "l.uge")) {
+    if ((xaBeLeafIvUlo(x) >= xaBeLeafIvUhi(y))) {
+      return sym("true");
+    } else if ((xaBeLeafIvUhi(x) < xaBeLeafIvUlo(y))) {
+      return sym("false");
+    } else {
+      return null;
+    }
+  } else {
+    return sym("slow");
+  }
+}
+
 /** Evaluate a compare to 'true / 'false / nil: an infeasible true edge proves false, an infeasible false edge true. */
 export function xaBeLeafIvCmpEval(op: unknown, x: unknown, y: unknown): unknown {
-  const rt = xaBeLeafIvRefine(op, x, y, true);
-  const rf = xaBeLeafIvRefine(op, x, y, null);
-  if (((rt === null) || (rf === null))) {
-    return null;
-  } else if ((al_eq(rt, sym("bot")) && al_eq(rf, sym("bot")))) {
-    return null;
-  } else if (al_eq(rt, sym("bot"))) {
-    return sym("false");
-  } else if (al_eq(rf, sym("bot"))) {
-    return sym("true");
+  const uP = (al_bool((al_len(op) >= 4n)) && al_bool((al_at(op, 2n) === 117n)));
+  const okFast = (
+    al_truthy(uP)
+      ? (al_truthy(xaBeLeafIvNoGapUP(x)) ? xaBeLeafIvNoGapUP(y) : null)
+      : (al_truthy(xaBeLeafIvNoGapP(x)) ? xaBeLeafIvNoGapP(y) : null)
+  );
+  const fast = (al_truthy(okFast) ? xaBeLeafIvCmpOrdFast(op, x, y) : sym("slow"));
+  if ((!(al_eq(fast, sym("slow"))))) {
+    return fast;
   } else {
-    return null;
+    const rt = xaBeLeafIvRefine(op, x, y, true);
+    const rf = xaBeLeafIvRefine(op, x, y, null);
+    if (((rt === null) || (rf === null))) {
+      return null;
+    } else if ((al_eq(rt, sym("bot")) && al_eq(rf, sym("bot")))) {
+      return null;
+    } else if (al_eq(rt, sym("bot"))) {
+      return sym("false");
+    } else if (al_eq(rf, sym("bot"))) {
+      return sym("true");
+    } else {
+      return null;
+    }
   }
 }
 
@@ -929,28 +1049,33 @@ export function xaBeLeafIvCfg(fn: unknown): unknown {
   if (al_eq(bi, sym("fail"))) {
     return sym("fail");
   } else {
-    const c = xaBeLeafIvCfgBlks(blks, 0n, nb, bi, xaBeLeafIvPuts(new Map(), [
-      "nb",
-      nb,
-      "bidx",
-      bi,
-      "succ",
-      new Map(),
-      "pred",
-      new Map(),
-      "ins",
-      new Map(),
-      "pblk",
-      new Map(),
-      "ty",
-      xaBeLeafIvCfgPtys(xaAirFnParams(fn), new Map())
-    ]));
+    const c = xaBeLeafIvCfgBlksFast(blks, 0n, nb, bi, new Map(), xaBeLeafIvCfgPtys(xaAirFnParams(fn), new Map()), new Map(), new Map(), new Map(), null);
     if (al_eq(c, sym("fail"))) {
       return sym("fail");
     } else {
-      const c1 = mapPut(mapPut(c, "blks", blks), "uses", xaBeLeafIvCfgUses(blks, 0n, nb, new Map()));
-      const xu = xaBeLeafIvCfgXuses(c1, 0n, nb, (c1.get("uses") ?? null));
-      return mapPut(c1, "uses", xu);
+      const als = nth(5n, c);
+      const c0 = xaBeLeafIvPuts(new Map(), [
+        "nb",
+        nb,
+        "bidx",
+        bi,
+        "blks",
+        blks,
+        "ins",
+        nth(0n, c),
+        "ty",
+        nth(1n, c),
+        "pblk",
+        nth(2n, c),
+        "succ",
+        nth(3n, c),
+        "pred",
+        nth(4n, c)
+      ]);
+      const u0 = xaBeLeafIvCfgUses(blks, 0n, nb, new Map());
+      const xu = xaBeLeafIvCfgXuses(c0, 0n, nb, u0);
+      const ckm = xaBeLeafIvBuildCkeys(c0, als, new Map());
+      return mapPut(mapPut(c0, "uses", xu), "ckey", ckm);
     }
   }
 }
@@ -975,6 +1100,58 @@ export function xaBeLeafIvCfgPtys(ps: unknown, m: unknown): unknown {
     return m;
   } else {
     return xaBeLeafIvCfgPtys(tail(ps), mapPut(m, xaAirVParamName(head(ps)), al_str(xaAirVParamType(head(ps)))));
+  }
+}
+
+/**
+ * Thread `(im ty pblk sm pm als)` across blocks without per-block outer map updates, collecting only
+ * `l.val.bits`/`h.refine` destination names in `als` for the sparse O(1) `"ckey"` table.
+ */
+// local
+function xaBeLeafIvCfgBlksFast(blks: unknown, b: unknown, nb: unknown, bi: unknown, im: unknown, ty: unknown, pblk: unknown, sm: unknown, pm: unknown, als: unknown): unknown {
+  if ((b >= nb)) {
+    return [im, ty, pblk, sm, pm, als];
+  } else {
+    const blk = xaAirVBlkAt(blks, b);
+    const bps = xaAirBlkParams(blk);
+    const ty1 = xaBeLeafIvCfgBpTys(bps, ty, new Map(), al_bool((b === 0n)));
+    const pb1 = xaAirOptJtParamsPut(bps, b, pblk);
+    const insts = xaAirBlkInsts(blk);
+    const ii = (
+      al_eq(ty1, sym("fail"))
+        ? sym("fail")
+        : xaBeLeafIvCfgInstsAls(insts, 0n, xaAirVNinsts(insts), b, im, ty1, als)
+    );
+    const refs = xaBeLeafIvTermRefs(xaAirBlkTerm(blk));
+    const e = (al_eq(ii, sym("fail")) ? sym("fail") : xaBeLeafIvCfgEdges(refs, b, bi, sm, pm));
+    if (al_eq(e, sym("fail"))) {
+      return sym("fail");
+    } else {
+      return xaBeLeafIvCfgBlksFast(blks, al_wrap((b + 1n)), nb, bi, nth(0n, ii), nth(1n, ii), pb1, head(e), tail(e), nth(2n, ii));
+    }
+  }
+}
+
+/** Record instruction defs, types, and `l.val.bits`/`h.refine` alias names for instructions `i..n-1` of block `b`. */
+// local
+function xaBeLeafIvCfgInstsAls(insts: unknown, i: unknown, n: unknown, b: unknown, im: unknown, ty: unknown, als: unknown): unknown {
+  if ((i >= n)) {
+    return [im, ty, als];
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const r = xaBeLeafIvCfgDsts(xaAirInstDsts(ins), b, ins, im, ty);
+    if (al_eq(r, sym("fail"))) {
+      return sym("fail");
+    } else {
+      const op = al_str(xaAirInstOp(ins));
+      const ds = xaAirInstDsts(ins);
+      const als1 = (
+        (pairp(ds) && (al_equal(op, "l.val.bits") || al_equal(op, "h.refine")))
+          ? cons(xaAirVDstName(head(ds)), als)
+          : als
+      );
+      return xaBeLeafIvCfgInstsAls(insts, al_wrap((i + 1n)), n, b, head(r), tail(r), als1);
+    }
   }
 }
 
@@ -1085,8 +1262,7 @@ export function xaBeLeafIvUsesOps(os: unknown, b: unknown, um: unknown): unknown
   } else if ((!pairp(head(os)))) {
     return xaBeLeafIvUsesOps(tail(os), b, um);
   } else if ((al_eq(head(head(os)), sym("var")) && stringp(nth(1n, head(os))))) {
-    const v = nth(1n, head(os));
-    return xaBeLeafIvUsesOps(tail(os), b, mapPut(um, v, cons(b, (um.has(v) ? (um.get(v) ?? null) : null))));
+    return xaBeLeafIvUsesOps(tail(os), b, xaBeLeafIvUsesAdd(um, nth(1n, head(os)), b));
   } else if (al_eq(head(head(os)), sym("blk-ref"))) {
     return xaBeLeafIvUsesOps(xaAppendFast(nth(2n, head(os)), tail(os)), b, um);
   } else if (al_eq(head(head(os)), sym("sw-arm"))) {
@@ -1556,12 +1732,37 @@ export function xaBeLeafIvMask8(a: unknown): unknown {
   return xaBeLeafIvNorm(xaBeLeafIvFloor8(xaBeLeafIvLo(a)), xaBeLeafIvFloor8(xaBeLeafIvHi(a)), xaBeLeafIvFloor8(xaBeLeafIvUlo(a)), xaBeLeafIvFloor8(xaBeLeafIvUhi(a)), true);
 }
 
-/** Canonical key of any SSA name by its type (val names use the val congruence). */
-export function xaBeLeafIvCkey(cfg: unknown, nm: unknown): unknown {
+/** Uncached canonical key of SSA name nm by its type (val names use the val congruence). */
+// local
+function xaBeLeafIvCkeyRaw(cfg: unknown, nm: unknown): unknown {
   if (al_equal(xaBeLeafIvTy(cfg, nm), "val")) {
     return xaBeLeafIvVkey(cfg, nm);
   } else {
     return xaBeLeafIvKey(cfg, nm);
+  }
+}
+
+/** Pre-compute sparse static `nm -> ckey` table over `l.val.bits`/`h.refine` alias defs only (all other names self-key). */
+// local
+function xaBeLeafIvBuildCkeys(cfg: unknown, ks: unknown, m: unknown): unknown {
+  if ((ks === null)) {
+    return m;
+  } else {
+    const nm = head(ks);
+    const k = xaBeLeafIvCkeyRaw(cfg, nm);
+    return xaBeLeafIvBuildCkeys(cfg, tail(ks), (al_equal(k, nm) ? m : mapPut(m, nm, k)));
+  }
+}
+
+/** Canonical key of any SSA name by its type (O(1) lookup from cfg's sparse `"ckey"` map). */
+export function xaBeLeafIvCkey(cfg: unknown, nm: unknown): unknown {
+  const cm = (cfg.get("ckey") ?? null);
+  if ((cm === null)) {
+    return xaBeLeafIvCkeyRaw(cfg, nm);
+  } else if (cm.has(nm)) {
+    return (cm.get(nm) ?? null);
+  } else {
+    return nm;
   }
 }
 
@@ -1575,18 +1776,24 @@ export function xaBeLeafIvBase(st: unknown, k: unknown): unknown {
   }
 }
 
+/** AV of SSA variable name nm under refinement map env (zero-alloc fast path avoiding `(list 'var nm)`). */
+// local
+function xaBeLeafIvVarAvEnv(st: unknown, env: unknown, nm: unknown): unknown {
+  const k = xaBeLeafIvCkey((st.get("cfg") ?? null), nm);
+  const b = xaBeLeafIvBase(st, k);
+  if ((al_truthy(env) && env.has(k))) {
+    return xaBeLeafIvMeet(b, (env.get(k) ?? null));
+  } else {
+    return b;
+  }
+}
+
 /** AV of operand o under refinement map env: immediates by their word, nil/val consts by their word. */
 export function xaBeLeafIvOpvEnv(st: unknown, env: unknown, o: unknown): unknown {
   if ((pairp(o) && al_eq(head(o), sym("imm-i")) && numberp(nth(1n, o)))) {
     return xaBeLeafIvConst(nth(1n, o));
   } else if ((pairp(o) && al_eq(head(o), sym("var")))) {
-    const k = xaBeLeafIvCkey((st.get("cfg") ?? null), nth(1n, o));
-    const b = xaBeLeafIvBase(st, k);
-    if ((al_truthy(env) && env.has(k))) {
-      return xaBeLeafIvMeet(b, (env.get(k) ?? null));
-    } else {
-      return b;
-    }
+    return xaBeLeafIvVarAvEnv(st, env, nth(1n, o));
   } else {
     return xaBeLeafIvTop();
   }
@@ -3149,6 +3356,29 @@ export function xaBeLeafIvImpEdgeOkP(st: unknown, pm: unknown, e: unknown, n: un
   );
 }
 
+/** Pre-filter candidate pointer keys `pks` once per block to those live-in at `b` with `lo < 8` (or block param). */
+// local
+function xaBeLeafIvBlkImpLivePks(st: unknown, b: unknown, pm: unknown, env: unknown, pks: unknown, acc: unknown): unknown {
+  if ((pks === null)) {
+    return reverse(acc);
+  } else {
+    const pk = head(pks);
+    const ok = (
+      al_truthy(xaBeLeafIvImpLiveInP(st, b, pm, pk))
+        ? (
+          pm.has(pk)
+            ? true
+            : (() => {
+              const avp = xaBeLeafIvVarAvEnv(st, env, pk);
+              return (al_bool((!(al_eq(avp, sym("bot"))))) && al_bool((xaBeLeafIvLo(avp) < 8n)));
+            })()
+        )
+        : null
+    );
+    return xaBeLeafIvBlkImpLivePks(st, b, pm, env, tail(pks), (al_truthy(ok) ? cons(pk, acc) : acc));
+  }
+}
+
 /**
  * Compute the checked `n > 0 => p >= 8` implication map for block b from its feasible incoming edges frs,
  * strictly admitting only live-in count and pointer keys at b.
@@ -3161,7 +3391,12 @@ export function xaBeLeafIvBlkImp(st: unknown, b: unknown, frs: unknown, env: unk
   } else {
     const cfg = (st.get("cfg") ?? null);
     const pm = xaBeLeafIvImpPidx(cfg, xaAirBlkParams(xaAirVBlkAt((cfg.get("blks") ?? null), b)), 0n, new Map());
-    return xaBeLeafIvBlkImpNs(st, b, pm, frs, env, nks, pks, new Map());
+    const pks1 = xaBeLeafIvBlkImpLivePks(st, b, pm, env, pks, null);
+    if ((pks1 === null)) {
+      return new Map();
+    } else {
+      return xaBeLeafIvBlkImpNs(st, b, pm, frs, env, nks, pks1, new Map());
+    }
   }
 }
 
@@ -3170,12 +3405,18 @@ export function xaBeLeafIvBlkImpNs(st: unknown, b: unknown, pm: unknown, frs: un
     return acc;
   } else {
     const n = head(nks);
-    const avn = (pm.has(n) ? null : xaBeLeafIvOpvEnv(st, env, [sym("var"), n]));
+    const liveP = xaBeLeafIvImpLiveInP(st, b, pm, n);
     const ps1 = (
-      ((!(al_truthy(xaBeLeafIvImpLiveInP(st, b, pm, n)))) ||
-        ((!pm.has(n)) && (al_eq(avn, sym("bot")) || (xaBeLeafIvHi(avn) <= 0n))))
+      (!al_truthy(liveP))
         ? null
-        : xaBeLeafIvBlkImpPs(st, b, pm, frs, env, n, pks, null)
+        : (() => {
+          const avn = (pm.has(n) ? null : xaBeLeafIvVarAvEnv(st, env, n));
+          if (((!pm.has(n)) && (al_eq(avn, sym("bot")) || (xaBeLeafIvHi(avn) <= 0n)))) {
+            return null;
+          } else {
+            return xaBeLeafIvBlkImpPs(st, b, pm, frs, env, n, pks, null);
+          }
+        })()
     );
     return xaBeLeafIvBlkImpNs(st, b, pm, frs, env, tail(nks), pks, (pairp(ps1) ? mapPut(acc, n, ps1) : acc));
   }
@@ -3186,20 +3427,7 @@ export function xaBeLeafIvBlkImpPs(st: unknown, b: unknown, pm: unknown, frs: un
     return reverse(acc);
   } else {
     const pk = head(pks);
-    const avp = (pm.has(pk) ? null : xaBeLeafIvOpvEnv(st, env, [sym("var"), pk]));
-    const ok = (
-      (!(al_equal(n, pk)))
-        ? (
-          al_truthy(xaBeLeafIvImpLiveInP(st, b, pm, pk))
-            ? (
-              (pm.has(pk) || ((!(al_eq(avp, sym("bot")))) && (xaBeLeafIvLo(avp) < 8n)))
-                ? xaBeLeafIvImpHoldsP(st, pm, frs, n, pk)
-                : null
-            )
-            : null
-        )
-        : null
-    );
+    const ok = ((!(al_equal(n, pk))) ? xaBeLeafIvImpHoldsP(st, pm, frs, n, pk) : null);
     return xaBeLeafIvBlkImpPs(st, b, pm, frs, env, n, tail(pks), (al_truthy(ok) ? cons(pk, acc) : acc));
   }
 }
@@ -3807,6 +4035,40 @@ export function xaBeLeafIvAllSameP(xs: unknown, x: unknown): unknown {
   }
 }
 
+/**
+ * Feasible incoming refs for worklist visits reading cached `st["eenv"][p]` in O(1) (falling back to live edge-env);
+ * the independent post-fixpoint checker `xa-be-leaf-iv-chk-blk` still invokes live `xa-be-leaf-iv-feasible`.
+ */
+// local
+function xaBeLeafIvFeasibleCached(st: unknown, ps: unknown, reach: unknown, eem: unknown, acc: unknown): unknown {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else {
+    const r = head(ps);
+    const p = nth(0n, r);
+    const slot = nth(1n, r);
+    const e = (
+      (!reach.has(p))
+        ? sym("bot")
+        : (() => {
+          const ee = (eem.has(p) ? (eem.get(p) ?? null) : null);
+          if ((ee === null)) {
+            return xaBeLeafIvEdgeEnv(st, p, slot);
+          } else if (pairp(tail(ee))) {
+            if ((slot === 1n)) {
+              return head(ee);
+            } else {
+              return head(tail(ee));
+            }
+          } else {
+            return head(ee);
+          }
+        })()
+    );
+    return xaBeLeafIvFeasibleCached(st, tail(ps), reach, eem, (al_eq(e, sym("bot")) ? acc : cons([p, slot, nth(2n, r), e], acc)));
+  }
+}
+
 /** Feasible incoming refs of block b: `(p slot args env)` for every reached predecessor whose edge is not 'bot. */
 export function xaBeLeafIvFeasible(st: unknown, ps: unknown, acc: unknown): unknown {
   if ((ps === null)) {
@@ -4315,19 +4577,25 @@ export function xaBeLeafIvPutFacts(st: unknown, fs: unknown, chg: unknown): unkn
   } else {
     const f = head(fs);
     if (al_eq(nth(0n, f), sym("bc"))) {
+      const k = nth(1n, f);
       const bc = (st.get("bc") ?? null);
-      const old = (bc.has(nth(1n, f)) ? (bc.get(nth(1n, f)) ?? null) : sym("none"));
+      const old = (bc.has(k) ? (bc.get(k) ?? null) : sym("none"));
       const v = (al_eq(old, sym("none")) ? nth(2n, f) : (al_eq(old, nth(2n, f)) ? old : null));
-      return xaBeLeafIvPutFacts(mapPut(st, "bc", mapPut(bc, nth(1n, f), v)), tail(fs), ((!(al_eq(old, v))) ? cons(nth(1n, f), chg) : chg));
+      if (((!(al_eq(old, sym("none")))) && al_eq(old, v))) {
+        return xaBeLeafIvPutFacts(st, tail(fs), chg);
+      } else {
+        return xaBeLeafIvPutFacts(mapPut(st, "bc", mapPut(bc, k, v)), tail(fs), cons(k, chg));
+      }
     } else {
+      const k = nth(1n, f);
       const vals = (st.get("vals") ?? null);
-      const old = (vals.has(nth(1n, f)) ? (vals.get(nth(1n, f)) ?? null) : sym("bot"));
-      const v = xaBeLeafIvJoin(old, nth(2n, f));
-      return xaBeLeafIvPutFacts(mapPut(st, "vals", mapPut(vals, nth(1n, f), v)), tail(fs), (
-        (al_eq(old, sym("bot")) || (!(al_truthy(xaBeLeafIvEqv(v, old)))))
-          ? cons(nth(1n, f), chg)
-          : chg
-      ));
+      const old = (vals.has(k) ? (vals.get(k) ?? null) : sym("bot"));
+      const v = (al_eq(old, sym("bot")) ? nth(2n, f) : xaBeLeafIvJoin(old, nth(2n, f)));
+      if (((!(al_eq(old, sym("bot")))) && al_truthy(xaBeLeafIvEqv(v, old)))) {
+        return xaBeLeafIvPutFacts(st, tail(fs), chg);
+      } else {
+        return xaBeLeafIvPutFacts(mapPut(st, "vals", mapPut(vals, k, v)), tail(fs), cons(k, chg));
+      }
     }
   }
 }
@@ -4366,14 +4634,27 @@ export function xaBeLeafIvEnvEqKs(a: unknown, b: unknown, ks: unknown): unknown 
   }
 }
 
-/** Published outgoing edge-env list for block b (slots 1 and 2 for `br`, slot 0 for other blocks with successors). */
+/** Merge entry `env` with edge refinement `rf` and close under block `b`'s checked implications. */
+// local
+function xaBeLeafIvRfToEenv(st: unknown, b: unknown, env: unknown, rf: unknown): unknown {
+  const e0 = xaBeLeafIvEnvMerge(env, rf);
+  if (al_eq(e0, sym("bot"))) {
+    return sym("bot");
+  } else {
+    return xaBeLeafIvApplyImp(st, b, e0);
+  }
+}
+
+/** Published outgoing edge-env list for block b (computes `br-info` once for both `br` arms). */
 export function xaBeLeafIvOutEenvs(st: unknown, b: unknown): unknown {
   const cfg = (st.get("cfg") ?? null);
   const tm = xaAirBlkTerm(xaAirVBlkAt((cfg.get("blks") ?? null), b));
   if (al_equal(al_str(xaAirTermOp(tm)), "br")) {
-    return [xaBeLeafIvEdgeEnv(st, b, 1n), xaBeLeafIvEdgeEnv(st, b, 2n)];
+    const bi = xaBeLeafIvBrInfo(st, b);
+    const env = xaBeLeafIvEnv(st, b);
+    return [xaBeLeafIvRfToEenv(st, b, env, nth(1n, bi)), xaBeLeafIvRfToEenv(st, b, env, nth(2n, bi))];
   } else if (pairp(xaBeLeafIvSuccs(cfg, b))) {
-    return [xaBeLeafIvEdgeEnv(st, b, 0n)];
+    return [xaBeLeafIvRfToEenv(st, b, xaBeLeafIvEnv(st, b), new Map())];
   } else {
     return null;
   }
@@ -4397,7 +4678,7 @@ export function xaBeLeafIvEenvsEq(a: unknown, b: unknown): unknown {
  */
 export function xaBeLeafIvVisit(st: unknown, b: unknown): unknown {
   const cfg = (st.get("cfg") ?? null);
-  const frs = xaBeLeafIvFeasible(st, xaBeLeafIvPreds(cfg, b), null);
+  const frs = xaBeLeafIvFeasibleCached(st, xaBeLeafIvPreds(cfg, b), (st.get("reach") ?? null), (st.get("eenv") ?? null), null);
   if (((!(b === 0n)) && (frs === null))) {
     return cons(st, null);
   } else {
@@ -4410,7 +4691,9 @@ export function xaBeLeafIvVisit(st: unknown, b: unknown): unknown {
         ? first
         : al_bool((!(al_truthy(xaBeLeafIvImpEq(imp1, xaBeLeafIvImpOf(st, b))))))
     );
-    const st1 = mapPut(mapPut(mapPut(st, "reach", mapPut((st.get("reach") ?? null), b, true)), "env", mapPut((st.get("env") ?? null), b, env)), "imp", mapPut((st.get("imp") ?? null), b, imp1));
+    const st0a = (al_truthy(first) ? mapPut(st, "reach", mapPut((st.get("reach") ?? null), b, true)) : st);
+    const st0b = (al_truthy(envChg) ? mapPut(st0a, "env", mapPut((st0a.get("env") ?? null), b, env)) : st0a);
+    const st1 = (al_truthy(impChg) ? mapPut(st0b, "imp", mapPut((st0b.get("imp") ?? null), b, imp1)) : st0b);
     const pe = xaBeLeafIvParamsEval(st1, b, frs, env);
     const r2 = xaBeLeafIvPutParams(st1, nth(0n, pe), null);
     const efk = (al_truthy(nth(1n, pe)) ? (al_str(b) + ":" + al_str(head(nth(1n, pe)))) : null);

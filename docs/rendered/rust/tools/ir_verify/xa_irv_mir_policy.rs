@@ -2098,7 +2098,8 @@ fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
             }
         }
         118 => {
-            if ((nm == "rt_b_vec_ref") ||
+            if ((nm == "rt_b_vec2") ||
+                (nm == "rt_b_vec_ref") ||
                 (nm == "rt_b_vec_make") ||
                 (nm == "rt_b_vecx_append") ||
                 (nm == "rt_b_vecx_push") ||
@@ -3023,7 +3024,7 @@ fn xav_amir_rt_val_arg_n(tgt: String) -> i64 {
             118 => {
                 if ((tgt == "rt_b_vecp") || (tgt == "rt_b_vec_len")) {
                     1
-                } else if ((tgt == "rt_b_vec_ref") || (tgt == "rt_b_vec_make")) {
+                } else if ((tgt == "rt_b_vec2") || (tgt == "rt_b_vec_ref") || (tgt == "rt_b_vec_make")) {
                     2
                 } else if (tgt == "rt_b_vec_set") {
                     3

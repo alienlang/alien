@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 82 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 84 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -301,26 +301,47 @@ pub fn xa_be_x64_emit_csp_saves_in(cold_p: Val, saves: Val, fr: Val, st: Val) ->
     }
 }
 
-/// Emit the reloads of a cold safepoint's saved registers after its call, resetting each GC save slot to nil so no
-/// stale root outlives the call; cold stream or inline as in `xa-be-x64-emit-csp-saves-in`.
-pub fn xa_be_x64_emit_csp_restores_in(cold_p: Val, saves: Val, fr: Val, st: Val) -> Val {
+/// Emit only the register reloads of a cold safepoint's save plan.
+// local
+fn xa_be_x64_emit_csp_reloads_in(cold_p: Val, saves: Val, fr: Val, st: Val) -> Val {
     if saves.is_none() {
         st
     } else {
         let sv = head(saves);
         let rx = xa_be_x64_resolve_loc(nth(0, sv), fr);
         let sx = xa_be_x64_resolve_loc(nth(1, sv), fr);
-        let st1 = xa_be_x64_emit_in(cold_p, if al_eq(head(rx), sym("xmm")) {
+        xa_be_x64_emit_csp_reloads_in(cold_p, tail(saves), fr, xa_be_x64_emit_in(cold_p, if al_eq(head(rx), sym("xmm")) {
             vec![95, tail(rx), 5, tail(sx)]
         } else {
             vec![2, tail(rx), 5, tail(sx)]
-        }, st);
-        xa_be_x64_emit_csp_restores_in(cold_p, tail(saves), fr, if al_truthy(&(xa_air_ra_gc_slot_p(nth(1, sv)))) {
-            xa_be_x64_emit_in(cold_p, vec![142, 5, tail(sx), 7], st1)
-        } else {
-            st1
-        })
+        }, st))
     }
+}
+
+/// Emit the consecutive GC save-slot nil scrubs of a cold safepoint's save plan so `xa-be-x64-pack-nil-runs`
+/// packs >= 2 scrubs into a single `mov $7, %r11d` + `mov %r11, off(%rbp)` run.
+// local
+fn xa_be_x64_emit_csp_scrubs_in(cold_p: Val, saves: Val, fr: Val, st: Val) -> Val {
+    if saves.is_none() {
+        st
+    } else {
+        let sv = head(saves);
+        let st1 = if al_truthy(&(xa_air_ra_gc_slot_p(nth(1, sv)))) {
+            {
+                let sx = xa_be_x64_resolve_loc(nth(1, sv), fr);
+                xa_be_x64_emit_in(cold_p, vec![142, 5, tail(sx), 7], st)
+            }
+        } else {
+            st
+        };
+        xa_be_x64_emit_csp_scrubs_in(cold_p, tail(saves), fr, st1)
+    }
+}
+
+/// Emit the reloads of a cold safepoint's saved registers after its call, then reset each GC save slot to nil so no
+/// stale root outlives the call; cold stream or inline as in `xa-be-x64-emit-csp-saves-in`.
+pub fn xa_be_x64_emit_csp_restores_in(cold_p: Val, saves: Val, fr: Val, st: Val) -> Val {
+    xa_be_x64_emit_csp_scrubs_in(cold_p, saves, fr, xa_be_x64_emit_csp_reloads_in(cold_p, saves, fr, st))
 }
 
 /// Lower a `c` op (`call*`). A call in a cold block is a cold safepoint: the caller-saved registers live across it

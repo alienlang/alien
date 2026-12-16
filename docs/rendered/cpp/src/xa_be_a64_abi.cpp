@@ -843,6 +843,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             al_equal(rt_name, "rt_b_vecp")) {
             return int64_t{1};
           } else if (al_equal(rt_name, "rt_b_cons") ||
+            al_equal(rt_name, "rt_b_vec2") ||
             al_equal(rt_name, "rt_b_fxor") ||
             al_equal(rt_name, "rt_b_pmap") ||
             al_equal(rt_name, "rt_b_send")) {
