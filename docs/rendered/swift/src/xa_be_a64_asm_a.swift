@@ -1705,7 +1705,7 @@ func xaBeA64PeepOpExt(_ op: Any?) -> Any? {
         return ("zext", 7)
     case "v-umov-h", "ldr-h", "ldur-h", "ldr-rh":
         return ("zext", 15)
-    case "v-umov-s", "ldr-w", "ldur-w", "ldr-rw", "udiv32":
+    case "v-umov-s", "ldr-w", "ldur-w", "ldr-rw", "udiv32", "rev32", "ror-i32", "rorv32":
         return ("zext", 31)
     case "clz":
         return ("zext", 6)

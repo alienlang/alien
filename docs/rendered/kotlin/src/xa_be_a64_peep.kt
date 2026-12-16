@@ -1122,6 +1122,18 @@ private fun xaBeA64PeepPostLoopEx(xs: Any?, refM: Any?, flagM: Any?, backM: Any?
                     true
                 )
             }
+            (xaBeA64PeepPostRw(ins, ins1, rest)) != null -> {
+                return xaBeA64PeepPostLoopEx(
+                    xaBeA64PeepPostRw(ins, ins1, rest),
+                    refM,
+                    flagM,
+                    backM,
+                    x16OkP,
+                    copyM,
+                    acc,
+                    true
+                )
+            }
             (!(op == "movk") &&
                 xaBeA64PeepSingleGprDefP(op) != null &&
                 (xaBeA64PeepTryRetarget(ins, rest)) != null) -> {

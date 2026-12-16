@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 150 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -235,8 +235,23 @@ func xaBeA64SwPruneRestores(rs any, targetXs any, acc any) any {
 	}
 }
 
+// Reuse or emit one shared `.Lswp_` prologue-and-restore stub `(pro; rm1; b tgt)`, keyed by `(list 'framed tgt rm1)` in `stub-lbl-m`.
+// local
+func xaBeA64SwProStub(tgt any, rm1 any, pro any, stubLblM any, cmod any, stubsAcc any) any {
+	key := []any{alSym("framed"), tgt, rm1}
+	if alHas(stubLblM, key) {
+		return []any{alGet(stubLblM, key), stubLblM, cmod, stubsAcc}
+	} else {
+		lp := xaCmodLabel(".Lswp_", cmod)
+		plbl := alHead(lp)
+		cmod1 := alTail(lp)
+		st1 := alCons([]any{alSym("b"), tgt}, xaRevPrepend(rm1, xaRevPrepend(pro, alCons([]any{alSym("lbl"), plbl}, stubsAcc))))
+		return []any{plbl, alPut(stubLblM, key, plbl), cmod1, st1}
+	}
+}
+
 // Emit rewritten hoisted prefix, shared `.Lsw_*` / `.Lswp_*` direct, split, 2-way, inverted-split, and framed stubs.
-// If a `'framed` branch targets `rem-lbl` (with identical `restores`), it jumps directly to shared `fall-lbl` on `pro`.
+// Identical framed/split/inv-split prologue stubs share one `.Lswp_` (or `fall-lbl` on `pro` when targeting `rem-lbl`).
 func xaBeA64SwRewritePfx(xs any, pro any, remLbl any, fallLbl any, fallRestores any, fullRest any, stubLblM any, hrefM any, cmod any, pfxAcc any, stubsAcc any) any {
 	if (xs == nil) {
 		return []any{reverse(pfxAcc), reverse(stubsAcc), hrefM, cmod}
@@ -250,56 +265,18 @@ func xaBeA64SwRewritePfx(xs any, pro any, remLbl any, fallLbl any, fallRestores 
 			hc := alGet(hrefM, tgt)
 			href1 := func() any { if alEq(stag, alSym("framed")) { return hrefM }; return alPut(hrefM, tgt, func() any { if (hc == nil) { return 1 }; return alWrap((hc + 1)) }()) }()
 			if alEq(stag, alSym("framed")) {
-				if ((!(remLbl == nil)) &&
-					(!(fallLbl == nil)) &&
-					alEqual(nth(1, stub), remLbl) &&
-					alEqual(nth(2, stub), fallRestores)) {
-					return xaBeA64SwRewritePfx(
-						alTail(xs),
-						pro,
-						remLbl,
-						fallLbl,
-						fallRestores,
-						fullRest,
-						stubLblM,
-						href1,
-						cmod,
-						alCons(xaBeA64SwRetargetBr(brIns, fallLbl), pfxAcc),
-						stubsAcc,
-					)
-				} else {
-					lp := xaCmodLabel(".Lswp_", cmod)
-					plbl := alHead(lp)
-					cmod1 := alTail(lp)
-					rm1 := xaBeA64SwPruneRestores(nth(2, stub), xaBeA64SwFindLblTail(fullRest, nth(1, stub)), nil)
-					st1 := alCons([]any{alSym("b"), nth(1, stub)}, xaRevPrepend(rm1, xaRevPrepend(pro, alCons([]any{alSym("lbl"), plbl}, stubsAcc))))
-					return xaBeA64SwRewritePfx(
-						alTail(xs),
-						pro,
-						remLbl,
-						fallLbl,
-						fallRestores,
-						fullRest,
-						stubLblM,
-						href1,
-						cmod1,
-						alCons(xaBeA64SwRetargetBr(brIns, plbl), pfxAcc),
-						st1,
-					)
-				}
-			} else if alEq(stag, alSym("split")) {
-				lp := xaCmodLabel(".Lsw_", cmod)
-				slbl := alHead(lp)
-				cmod1 := alTail(lp)
-				lp2 := xaCmodLabel(".Lswp_", cmod1)
-				plbl := alHead(lp2)
-				cmod2 := alTail(lp2)
-				rm1 := xaBeA64SwPruneRestores(nth(5, stub), xaBeA64SwFindLblTail(fullRest, nth(3, stub)), nil)
-				st1 := xaRevPrepend(
-					nth(4, stub),
-					alCons(xaBeA64SwRetargetBr(nth(2, stub), plbl), xaRevPrepend(nth(1, stub), alCons([]any{alSym("lbl"), slbl}, stubsAcc))),
-				)
-				st2 := alCons([]any{alSym("b"), nth(3, stub)}, xaRevPrepend(rm1, xaRevPrepend(pro, alCons([]any{alSym("lbl"), plbl}, st1))))
+				ftgt := nth(1, stub)
+				rm1 := xaBeA64SwPruneRestores(nth(2, stub), xaBeA64SwFindLblTail(fullRest, ftgt), nil)
+				ps := func() any {
+					if ((!(remLbl == nil)) &&
+						(!(fallLbl == nil)) &&
+						alEqual(ftgt, remLbl) &&
+						alEqual(rm1, fallRestores)) {
+						return []any{fallLbl, stubLblM, cmod, stubsAcc}
+					} else {
+						return xaBeA64SwProStub(ftgt, rm1, pro, stubLblM, cmod, stubsAcc)
+					}
+				}()
 				return xaBeA64SwRewritePfx(
 					alTail(xs),
 					pro,
@@ -307,11 +284,44 @@ func xaBeA64SwRewritePfx(xs any, pro any, remLbl any, fallLbl any, fallRestores 
 					fallLbl,
 					fallRestores,
 					fullRest,
-					stubLblM,
+					nth(1, ps),
 					href1,
-					cmod2,
+					nth(2, ps),
+					alCons(xaBeA64SwRetargetBr(brIns, nth(0, ps)), pfxAcc),
+					nth(3, ps),
+				)
+			} else if alEq(stag, alSym("split")) {
+				lp := xaCmodLabel(".Lsw_", cmod)
+				slbl := alHead(lp)
+				cmod1 := alTail(lp)
+				ftgt := nth(3, stub)
+				rm1 := xaBeA64SwPruneRestores(nth(5, stub), xaBeA64SwFindLblTail(fullRest, ftgt), nil)
+				ps := func() any {
+					if ((!(remLbl == nil)) &&
+						(!(fallLbl == nil)) &&
+						alEqual(ftgt, remLbl) &&
+						alEqual(rm1, fallRestores)) {
+						return []any{fallLbl, stubLblM, cmod1, stubsAcc}
+					} else {
+						return xaBeA64SwProStub(ftgt, rm1, pro, stubLblM, cmod1, stubsAcc)
+					}
+				}()
+				st1 := xaRevPrepend(
+					nth(4, stub),
+					alCons(xaBeA64SwRetargetBr(nth(2, stub), nth(0, ps)), xaRevPrepend(nth(1, stub), alCons([]any{alSym("lbl"), slbl}, nth(3, ps)))),
+				)
+				return xaBeA64SwRewritePfx(
+					alTail(xs),
+					pro,
+					remLbl,
+					fallLbl,
+					fallRestores,
+					fullRest,
+					nth(1, ps),
+					href1,
+					nth(2, ps),
 					alCons(xaBeA64SwRetargetBr(brIns, slbl), pfxAcc),
-					st2,
+					st1,
 				)
 			} else if alEq(stag, alSym("exit2")) {
 				lp := xaCmodLabel(".Lsw_", cmod)
@@ -344,21 +354,28 @@ func xaBeA64SwRewritePfx(xs any, pro any, remLbl any, fallLbl any, fallRestores 
 				lp := xaCmodLabel(".Lsw_", cmod)
 				slbl := alHead(lp)
 				cmod1 := alTail(lp)
-				lp2 := xaCmodLabel(".Lswp_", cmod1)
-				plbl := alHead(lp2)
-				cmod2 := alTail(lp2)
-				rm1 := xaBeA64SwPruneRestores(nth(3, stub), xaBeA64SwFindLblTail(fullRest, nth(1, stub)), nil)
+				ftgt := nth(1, stub)
+				rm1 := xaBeA64SwPruneRestores(nth(3, stub), xaBeA64SwFindLblTail(fullRest, ftgt), nil)
+				ps := func() any {
+					if ((!(remLbl == nil)) &&
+						(!(fallLbl == nil)) &&
+						alEqual(ftgt, remLbl) &&
+						alEqual(rm1, fallRestores)) {
+						return []any{fallLbl, stubLblM, cmod1, stubsAcc}
+					} else {
+						return xaBeA64SwProStub(ftgt, rm1, pro, stubLblM, cmod1, stubsAcc)
+					}
+				}()
 				em := xaBeA64SwEmitSteps(
 					nth(2, stub),
 					pro,
-					cmod2,
+					nth(2, ps),
 					map[any]any{},
 					[]any{[]any{alSym("lbl"), slbl}},
-					stubsAcc,
+					nth(3, ps),
 				)
-				st1 := alCons([]any{alSym("b"), plbl}, nth(0, em))
+				st1 := alCons([]any{alSym("b"), nth(0, ps)}, nth(0, em))
 				sa1 := xaAppendFast(st1, nth(1, em))
-				sa2 := alCons([]any{alSym("b"), nth(1, stub)}, xaRevPrepend(rm1, xaRevPrepend(pro, alCons([]any{alSym("lbl"), plbl}, sa1))))
 				return xaBeA64SwRewritePfx(
 					alTail(xs),
 					pro,
@@ -366,11 +383,11 @@ func xaBeA64SwRewritePfx(xs any, pro any, remLbl any, fallLbl any, fallRestores 
 					fallLbl,
 					fallRestores,
 					fullRest,
-					stubLblM,
+					nth(1, ps),
 					href1,
 					nth(2, em),
 					alCons(xaBeA64SwRetargetBr(brIns, slbl), pfxAcc),
-					sa2,
+					sa1,
 				)
 			} else {
 				key := alCons(tgt, stub)
@@ -1841,6 +1858,38 @@ func xaBeA64CcswEmitItems(items any, fr any, pro any, anyFp any, csGc any, csRaw
 	}
 }
 
+// True when the hot-path instructions of partitioned `items` (skipping `'cold` and `'trap` stubs) contain a backward branch to an earlier local label.
+// local
+func xaBeA64CcswHasLoopP(items any, seen any) any {
+	if (items == nil) {
+		return nil
+	} else {
+		it := alHead(items)
+		op := alHead(it)
+		if (alEq(op, alSym("cold")) || alEq(op, alSym("trap"))) {
+			return xaBeA64CcswHasLoopP(alTail(items), seen)
+		} else if (alEq(op, alSym("lbl")) && alTruthy(xaBeX64PeepLocalLblP(nth(1, it)))) {
+			return xaBeA64CcswHasLoopP(alTail(items), alPut(seen, nth(1, it), true))
+		} else if alTruthy(func() any {
+			__xar_case_k := op
+			switch __xar_case_k {
+			case alSym("b"), alSym("b-far"):
+				return alHas(seen, nth(1, it))
+			case alSym("bcond"), alSym("bcond-far"), alSym("cbz"), alSym("cbz-far"), alSym("cbnz"), alSym("cbnz-far"):
+				return alHas(seen, nth(2, it))
+			case alSym("tbz"), alSym("tbz-far"), alSym("tbnz"), alSym("tbnz-far"):
+				return alHas(seen, nth(3, it))
+			default:
+				return nil
+			}
+		}()) {
+			return true
+		} else {
+			return xaBeA64CcswHasLoopP(alTail(items), seen)
+		}
+	}
+}
+
 // Cold-call frameless hot-path shrink-wrapping: when a framed function's ONLY calls are cold slow-path runtime helpers
 // (`rt_b_vec_ref`, `rt_b_char_code_at`, `rt_alloc`, `rt_add2`, etc.) or noreturn traps and its hot path uses zero
 // stack slots, strip the function prologue/epilogue completely, remap callee-saved `x19..x25` into free caller-saved
@@ -1866,8 +1915,19 @@ func xaBeA64ColdCallSwEx(ir any, fr any, cloSelfVids any, hasFpGetP any, callUse
 			pro := nth(1, sp)
 			rest := nth(2, sp)
 			part := xaBeA64CcswPartition(rest, nil, 0, nil, nil)
-			ue1617 := func() any { if alTruthy(nth(0, part)) { return alOr(xaBeA64PeepRegUeP(rest, 16, true), func() any { return xaBeA64PeepRegUeP(rest, 17, true) }) }; return true }()
-			if (alTruthy(ue1617) || (!(alTruthy(nth(0, part))))) {
+			multiOk := alAnd(
+				nth(0, part),
+				func() any {
+					return alOr(
+						(nth(2, part) <= 1),
+						func() any {
+							return xaBeA64CcswHasLoopP(nth(1, part), map[any]any{})
+						},
+					)
+				},
+			)
+			ue1617 := func() any { if alTruthy(multiOk) { return alOr(xaBeA64PeepRegUeP(rest, 16, true), func() any { return xaBeA64PeepRegUeP(rest, 17, true) }) }; return true }()
+			if (alTruthy(ue1617) || (!alTruthy(multiOk))) {
 				return ir
 			} else {
 				items := nth(1, part)
@@ -2038,16 +2098,28 @@ func xaBeA64ShrinkWrap(ir any, fr any, noguardP any, hasFpGetP any, cmod any) an
 								rem0 := nth(2, cut)
 								joinLbl := nth(3, cut)
 								joinOrig := nth(4, cut)
-								remLbl := func() any { if (pairp(rem0) && alEq(alHead(alHead(rem0)), alSym("lbl"))) { return nth(1, alHead(rem0)) }; return nil }()
+								remLbl := func() any {
+									if (pairp(rem0) && alEq(alHead(alHead(rem0)), alSym("lbl"))) {
+										return nth(1, alHead(rem0))
+									} else if (pairp(rem0) &&
+										alEq(alHead(alHead(rem0)), alSym("b")) &&
+										alTruthy(xaBeX64PeepLocalLblP(nth(1, alHead(rem0))))) {
+										return nth(1, alHead(rem0))
+									} else {
+										return nil
+									}
+								}()
 								flp := func() any { if (!(remLbl == nil)) { return xaCmodLabel(".Lswf_", cmod) }; return alCons(nil, cmod) }()
 								fallLbl := alHead(flp)
 								cmod0 := alTail(flp)
+								remTail := func() any { if ((!(remLbl == nil)) && pairp(rem0) && alEq(alHead(alHead(rem0)), alSym("b"))) { return xaBeA64SwFindLblTail(rest, remLbl) }; return rem0 }()
+								restores1 := xaBeA64SwPruneRestores(restores, remTail, nil)
 								rw := xaBeA64SwRewritePfx(
 									reverse(nth(0, cut)),
 									pro,
 									remLbl,
 									fallLbl,
-									restores,
+									restores1,
 									rest,
 									map[any]any{},
 									map[any]any{},
@@ -2060,7 +2132,6 @@ func xaBeA64ShrinkWrap(ir any, fr any, noguardP any, hasFpGetP any, cmod any) an
 								hrefM := nth(2, rw)
 								cmod1 := nth(3, rw)
 								proWithFl := func() any { if (fallLbl == nil) { return pro }; return alCons([]any{alSym("lbl"), fallLbl}, pro) }()
-								restores1 := xaBeA64SwPruneRestores(restores, rem0, nil)
 								if (!(joinLbl == nil)) {
 									lp := xaCmodLabel(".Lswb_", cmod1)
 									blbl := alHead(lp)

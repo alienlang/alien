@@ -970,6 +970,17 @@ private func xaBeA64PeepPostLoopEx(_ xs: Any?, _ refM: Any?, _ flagM: Any?, _ ba
                 acc,
                 true
             )
+        } else if (xaBeA64PeepPostRw(ins, ins1, rest)) != nil {
+            return xaBeA64PeepPostLoopEx(
+                xaBeA64PeepPostRw(ins, ins1, rest),
+                refM,
+                flagM,
+                backM,
+                x16OkP,
+                copyM,
+                acc,
+                true
+            )
         } else if (!(op == "movk") &&
             xaBeA64PeepSingleGprDefP(op) != nil &&
             (xaBeA64PeepTryRetarget(ins, rest)) != nil) {
