@@ -378,7 +378,9 @@
   ;; iteration of its body: writes at indexes that do not name v survive, writes that sweep the counter fill
   ;; the regions they cover, and outputs written by the body are written.
   (def- after-loop ((c Ctx) (body Facts) (v str) (n i64)) -> Facts
-    (make-facts (survivors (facts-writes body) v nil) (fills c (facts-writes body) v n (facts-full body)) (facts-outs body)))
+    (let* ((ws (facts-writes body))
+           (cmap (build-chunk-map ws v (map))))
+      (make-facts (survivors ws v nil) (fills c cmap ws v n (facts-full body)) (facts-outs body))))
 
   ;; The writes whose index does not name v.
   (def- survivors ((ws (list Wr)) (v str) (acc (list Wr))) -> (list Wr)
@@ -386,23 +388,54 @@
           ((null (member v (ir/iexpr-vars (wr-idx (car ws))))) (survivors (cdr ws) v (cons (car ws) acc)))
           (t (survivors (cdr ws) v acc))))
 
+  ;; Index unconditional stride-chunk writes `(rn, s, w, off)` for loop counter `v` into an O(1) lookup map.
+  (def- build-chunk-map ((ws (list Wr)) (v str) (acc (map str bool))) -> (map str bool)
+    (if (null ws)
+      acc
+      (let* ((x (car ws)) (rn (wr-region x)) (w (wr-w x))
+             (acc1 (match (wr-idx x)
+                     ((ir/IAdd (ir/IMulc s (ir/IVar u)) (ir/IConst c))
+                      (if (and (equal u v) (fx> s w) (fx<= s 64) (fx> c 0) (fx< c s))
+                        (map-put acc (cat rn ":" (cat (str s) ":" (cat (str w) ":" (str c)))) t)
+                        acc))
+                     ((ir/IAdd (ir/IConst c) (ir/IMulc s (ir/IVar u)))
+                      (if (and (equal u v) (fx> s w) (fx<= s 64) (fx> c 0) (fx< c s))
+                        (map-put acc (cat rn ":" (cat (str s) ":" (cat (str w) ":" (str c)))) t)
+                        acc))
+                     (_ acc))))
+        (build-chunk-map (cdr ws) v acc1))))
+
+  ;; True when `cmap` covers every aligned chunk `off = cur, cur + w, ..., s - w` of stride `s` for `(rn, v)` in O(s/w).
+  (def- has-all-chunks-p ((cmap (map str bool)) (rn str) (s i64) (w i64) (cur i64)) -> bool
+    (if (fx>= cur s)
+      t
+      (and (or (map-get cmap (cat rn ":" (cat (str s) ":" (cat (str w) ":" (str cur))))) nil)
+           (has-all-chunks-p cmap rn s w (fx+ cur w)))))
+
   ;; The number of leading elements a write sweeping counter v over n iterations covers: index v with w lanes
-  ;; covers n + w - 1, index w * v with w lanes covers w * n, and any other index covers none.
-  (def- sweep ((x Wr) (v str) (n i64)) -> i64
+  ;; covers n + w - 1, index w * v with w lanes covers w * n, and multi-chunk `s * v + {0, w, ..., s - w}` covers s * n.
+  (def- sweep ((cmap (map str bool)) (x Wr) (v str) (n i64)) -> i64
     (let ((w (wr-w x)))
       (match (wr-idx x)
         ((ir/IVar u) (if (equal u v) (fx- (fx+ n w) 1) 0))
-        ((ir/IMulc s (ir/IVar u)) (if (and (equal u v) (fx= s w)) (fx* w n) 0))
+        ((ir/IMulc s (ir/IVar u))
+         (cond
+           ((not (equal u v)) 0)
+           ((fx= s w) (fx* w n))
+           ((and (fx> w 0) (fx> s w) (fx<= s 64) (fx= (fxmod s w) 0)
+                 (has-all-chunks-p cmap (wr-region x) s w w))
+            (fx* s n))
+           (t 0)))
         (_ 0))))
 
   ;; Add to full every scratch region that a write sweeping counter v covers entirely.
-  (def- fills ((c Ctx) (ws (list Wr)) (v str) (n i64) (full (list str))) -> (list str)
+  (def- fills ((c Ctx) (cmap (map str bool)) (ws (list Wr)) (v str) (n i64) (full (list str))) -> (list str)
     (if (null ws)
       full
       (let* ((rn (wr-region (car ws)))
              (r (ir/kernel-find-region (ctx-k c) rn))
-             (hit (and (not (null r)) (fx>= (sweep (car ws) v n) (ir/region-count r)))))
-        (fills c (cdr ws) v n (if (and hit (null (member rn full))) (cons rn full) full)))))
+             (hit (and (not (null r)) (fx>= (sweep cmap (car ws) v n) (ir/region-count r)))))
+        (fills c cmap (cdr ws) v n (if (and hit (null (member rn full))) (cons rn full) full)))))
 
   ;; The first port in i .. n - 1 missing from outs, or -1.
   (def- first-missing ((outs (list i64)) (i i64) (n i64)) -> i64

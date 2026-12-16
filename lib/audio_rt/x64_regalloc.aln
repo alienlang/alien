@@ -9,7 +9,7 @@
   (export
     LocSlot make-locslot locslot-is-reg locslot-idx locslot-ty
     LocPool lp-new lp-alloc lp-alloc-cap lp-alloc-caps lp-alloc-spill lp-alloc-tmp-vreg lp-free-vreg
-    lp-free lp-free-list lp-reset-to lp-max-spills lp-used-vregs
+    lp-free lp-free-list lp-reset-to lp-max-spills lp-used-vregs lp-used-v-mask
     lp-free-vregs lp-free-vregs-cap lp-free-gregs lp-free-gregs-cap
     compute-last-use compute-last-use-ext stmts-free-vars find-evictable-gregs
     stmts-peak-regs stmts-peak-gregs-no-xmasks stmts-live-out-vregs collect-v4-consts
@@ -47,6 +47,9 @@
 
   ;; Maximum XMM local register index + 1 touched.
   (def lp-used-vregs ((lp LocPool)) -> i64 (LocPool-max-v lp))
+
+  ;; Current live XMM local register bitmask (`bit k` = `xmm[4 + k]` reserved in `lp`).
+  (def lp-used-v-mask ((lp LocPool)) -> i64 (LocPool-used-v lp))
 
   ;; Restore live-set masks back to `base` while preserving `cur`'s high-water `max-s` and `max-v`.
   (def lp-reset-to ((base LocPool) (cur LocPool)) -> LocPool
