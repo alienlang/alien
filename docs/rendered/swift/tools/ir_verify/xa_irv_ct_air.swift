@@ -1606,6 +1606,11 @@ func xctRtKind(_ name: String) -> Any? {
         return "hmac"
     } else if (name == "rt_b_bytes_hkdf_sha256_expand" || name == "rt_b_bytes_hkdf_sha256_expand_label") {
         return "hkdf"
+    } else if (name == "rt_b_bytes_hmac_sha384_init" ||
+        name == "rt_b_bytes_hmac_sha384_mac" ||
+        name == "rt_b_bytes_aes128_ccm_star_seal" ||
+        name == "rt_b_bytes_aes128_ccm_star_open") {
+        return "wl-crypto"
     } else if name == "rt_b_bytes_sha256_from_midstate" {
         return "sha256-mid"
     } else if (name == "rt_b_bytes_blake2b" || name == "rt_b_bytes_blake2b_param") {

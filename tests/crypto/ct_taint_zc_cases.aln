@@ -2200,6 +2200,54 @@
            (g17 (check-zc-lane2-micro-seal ivf dir)))
       (sum-groups (list g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 g13 g14 g15 g16 g17) nil 0)))
 
+  ;; Verify CCM* open CT verdict soundness at BOTH Level A and Level B (`-O1` and `-O2`):
+  ;; - branching on `(null (bytes-aes128-ccm-star-open ... 8))` without `--ct-declassify` MUST fail closed;
+  ;; - explicit `--ct-declassify` on a pure verdict-release helper MUST pass both levels (and fail without it);
+  ;; - `tag-len = 0` (encryption-only CTR, never nil) keeps pointer public while plaintext bytes stay secret-tainted.
+  (def- check-wl-ccm-open-ct ((ivf str) (comp str) (dir str)) -> (pair (list str) i64) (!fs !exec)
+    (let* ((src (cat "(def ccm-open-leak ((k str) (n str) (a str) (ct str)) -> i64\n"
+                     "  (let ((pt (bytes-aes128-ccm-star-open k n a ct 8))) (if (null pt) 0 (len pt))))\n"
+                     "(def ccm-open-verdict ((k str) (n str) (a str) (ct str)) -> bool\n"
+                     "  (if (null (bytes-aes128-ccm-star-open k n a ct 8)) nil t))\n"
+                     "(def ccm-open-tag0-len ((k str) (n str) (a str) (ct str)) -> i64\n"
+                     "  (len (bytes-aes128-ccm-star-open k n a ct 0)))\n"
+                     "(def ccm-open-tag0-byte-leak ((k str) (n str) (a str) (ct str)) -> i64\n"
+                     "  (let ((pt (bytes-aes128-ccm-star-open k n a ct 0)))\n"
+                     "    (if (fx= (byte pt 0) 0) 1 2)))\n"
+                     "(def xa-cli-main () -> i64 !io\n"
+                     "  (let ((k \"0123456789abcdef\") (n \"0123456789ab\"))\n"
+                     "    (progn (print (ccm-open-leak k n \"\" k)) (print (ccm-open-verdict k n \"\" k))\n"
+                     "           (print (ccm-open-tag0-len k n \"\" k)) (print (ccm-open-tag0-byte-leak k n \"\" k)) 0)))\n"))
+           (p (cat dir "/wl_ccm_open_ct.aln"))
+           (_w (write-file p src))
+           (r-lk-a (run-verify ivf (list "--compiler" comp "--file" p "--ct-level" "a" "--ct-check" "ccm-open-leak:0s,3s")))
+           (r-lk-b (run-verify ivf (list "--compiler" comp "--file" p "--ct-level" "b" "--ct-check" "ccm-open-leak:0s,3s")))
+           (r-vn-a (run-verify ivf (list "--compiler" comp "--file" p "--ct-level" "a" "--ct-check" "ccm-open-verdict:0s,3s")))
+           (r-vn-b (run-verify ivf (list "--compiler" comp "--file" p "--ct-level" "b" "--ct-check" "ccm-open-verdict:0s,3s")))
+           (r-vd   (run-verify ivf (list "--compiler" comp "--file" p "--ct-declassify" "ccm-open-verdict"
+                                         "--ct-check" "ccm-open-verdict:0s,3s")))
+           (r-t0   (run-verify ivf (list "--compiler" comp "--file" p "--ct-check" "ccm-open-tag0-len:0s,3s")))
+           (r-t0l-a (run-verify ivf (list "--compiler" comp "--file" p "--ct-level" "a" "--ct-check" "ccm-open-tag0-byte-leak:0s,3s")))
+           (r-t0l-b (run-verify ivf (list "--compiler" comp "--file" p "--ct-level" "b" "--ct-check" "ccm-open-tag0-byte-leak:0s,3s"))))
+      (cons (->> nil
+              (cli-chk (and (fx= (cdr r-lk-a) 1) (str-has (car r-lk-a) "secret branch"))
+                "ccm-open-leak Level A must reject undeclared auth verdict branch")
+              (cli-chk (and (fx= (cdr r-lk-b) 1) (str-has (car r-lk-b) "secret branch"))
+                "ccm-open-leak Level B must reject undeclared auth verdict branch")
+              (cli-chk (and (fx= (cdr r-vn-a) 1) (str-has (car r-vn-a) "secret branch"))
+                "ccm-open-verdict Level A must fail without --ct-declassify")
+              (cli-chk (and (fx= (cdr r-vn-b) 1) (str-has (car r-vn-b) "secret branch"))
+                "ccm-open-verdict Level B must fail without --ct-declassify")
+              (cli-chk (fx= (cdr r-vd) 0)
+                "ccm-open-verdict with --ct-declassify must pass both Level A and Level B")
+              (cli-chk (fx= (cdr r-t0) 0)
+                "ccm-open-tag0-len (tag-len=0 CTR) must pass both Level A and Level B")
+              (cli-chk (and (fx= (cdr r-t0l-a) 1) (str-has (car r-t0l-a) "secret branch"))
+                "ccm-open-tag0-byte-leak Level A must reject secret plaintext byte branch")
+              (cli-chk (and (fx= (cdr r-t0l-b) 1) (str-has (car r-t0l-b) "secret branch"))
+                "ccm-open-tag0-byte-leak Level B must reject secret plaintext byte branch"))
+            8)))
+
   ;; Run all Wave 3 zero-copy C-ABI CT taint groups (`rt_zc_*` x64+a64 O1+O2, `--ct-rt` guards, leaks, `rt_ffi_zc_*`,
   ;; and all Review-1 + Seal adversarial hardening regressions).
   (def check-zc-cabi-ct ((ivf str) (comp str) (dir str)) -> (pair (list str) i64) (!fs !exec)
@@ -2219,6 +2267,7 @@
            (g-r5c (check-zc-cc-r5 ivf dir))
            (g-r6c (check-zc-cc-r6 ivf dir))
            (g-l2 (check-zc-lane2-seal ivf dir))
+           (g-ccm (check-wl-ccm-open-ct ivf comp dir))
            (r-nort (run-verify ivf (list "--air-file" (cat dir "/rt_zc_x64_o2.airdump") "--ct-check" "rt_zc_zero_bytes:0p")))
            (r-bad (run-verify ivf (list "--ct-rt" "--ct-check" "rt_zc_zero_bytes:0p")))
            (gf (cons (->> nil
@@ -2226,7 +2275,7 @@
                        (cli-chk (and (fx= (cdr r-bad) 1) (str-has (car r-bad) "--ct-rt requires --air-file"))
                          "--ct-rt without --air-file must fail closed"))
                      2)))
-      (sum-groups (list g-x64 g-a64 g-f1 g-f2 g-adv1 g-adv2 g-adv3 g-seal g-r2 g-r4 g-r5 g-cc g-r4c g-r5c g-r6c g-l2 gf) nil 0)))
+      (sum-groups (list g-x64 g-a64 g-f1 g-f2 g-adv1 g-adv2 g-adv3 g-seal g-r2 g-r4 g-r5 g-cc g-r4c g-r5c g-r6c g-l2 g-ccm gf) nil 0)))
 
 
 )

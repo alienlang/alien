@@ -886,8 +886,9 @@ struct TlsChParsed;
       (cipher == cipher_chacha20_poly1305()))) ||
     (!(al_len(hp) == klen)) ||
     (pnoff < int64_t{1}) ||
-    (al_fx_add(pnoff, int64_t{20}) > end) ||
     (end > al_len(pkt)) ||
+    (end < int64_t{20}) ||
+    (pnoff > al_fx_sub(end, int64_t{20})) ||
     (!((al_at_c<0>(pkt) & int64_t{128}) == int64_t{0}))) {
     return std::nullopt;
   } else {
@@ -946,8 +947,9 @@ struct TlsChParsed;
       (cipher == cipher_aes_256_gcm()) ||
       (cipher == cipher_chacha20_poly1305()))) ||
     (pnoff < int64_t{1}) ||
-    (al_fx_add(pnoff, int64_t{20}) > end) ||
     (end > al_len(pkt)) ||
+    (end < int64_t{20}) ||
+    (pnoff > al_fx_sub(end, int64_t{20})) ||
     (!((al_at_c<0>(pkt) & int64_t{128}) == int64_t{0}))) {
     return std::nullopt;
   } else if ((cipher == cipher_aes_128_gcm()) &&
@@ -1154,8 +1156,9 @@ struct TlsChParsed;
     (al_len(hp) == klen) &&
     (al_len(iv) == int64_t{12}) &&
     (pnoff >= int64_t{1}) &&
-    (al_fx_add(pnoff, int64_t{20}) <= end) &&
     (end <= al_len(pkt)) &&
+    (end >= int64_t{20}) &&
+    (pnoff <= al_fx_sub(end, int64_t{20})) &&
     al_eq(long_, (!((al_at_c<0>(pkt) & int64_t{128}) == int64_t{0}))));
 }
 

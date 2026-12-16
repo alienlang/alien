@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 260 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 279 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_aead_emit_bytes/2, xa_aead_store_u32s/4, xa_aead_sse2/4, xa_aead_sse38/4, xa_aead_sse3a_imm/5, xa_aead_aesenc/3, xa_aead_aesenclast/3, xa_aead_aeskeygen/4, xa_aead_pclmul/4, xa_aead_pslldq/3, xa_aead_pand/3, xa_aead_por/3, xa_aead_adc_ri8/3, xa_aead_ybcast_m/4, xa_aead_evp/8, xa_aead_vzeroall/1, xa_aead_push_n/3, xa_aead_cc8_aad/2, xa_aead_cc8_advance/1, xa_aead_rorx/4, xa_aead_sha512_rot/1, xa_pq_kk_rho/1, xa_aead_any_rt_p/2, xa_rt_aead_needed_p/1, xa_rt_aead_x64_ir/0, xa_ecc_adx/4, xa_rt_ecc_needed_p/1, xa_rt_ecc_x64_ir/0, xa_rt_modexp_needed_p/1, xa_rt_modexp_x64_ir/0]).
 
@@ -4569,13 +4569,21 @@ xa_rt_aead_needed_p(RtNames) ->
                                                                                                                                                                                                                                                                             case (not al_null(xa_sb_has_p("rt_b_bytes_sha384", RtNames))) of
                                                                                                                                                                                                                                                                                 AlOr_34 when AlOr_34 =/= nil, AlOr_34 =/= false -> AlOr_34;
                                                                                                                                                                                                                                                                                 _ ->
-                                                                                                                                                                                                                                                                                    case (not al_null(xa_sb_has_p("rt_b_i32_vec_argon2_fill_block", RtNames))) of
+                                                                                                                                                                                                                                                                                    case (not al_null(xa_sb_has_p("rt_b_bytes_hmac_sha384_init", RtNames))) of
                                                                                                                                                                                                                                                                                         AlOr_35 when AlOr_35 =/= nil, AlOr_35 =/= false -> AlOr_35;
                                                                                                                                                                                                                                                                                         _ ->
-                                                                                                                                                                                                                                                                                            case (not al_null(xa_sb_has_p("rt_fbip_i32_vec_argon2_fill_block", RtNames))) of
+                                                                                                                                                                                                                                                                                            case (not al_null(xa_sb_has_p("rt_b_bytes_hmac_sha384_mac", RtNames))) of
                                                                                                                                                                                                                                                                                                 AlOr_36 when AlOr_36 =/= nil, AlOr_36 =/= false -> AlOr_36;
                                                                                                                                                                                                                                                                                                 _ ->
-                                                                                                                                                                                                                                                                                                    xa_rt_aead_simd_needed_p(RtNames)
+                                                                                                                                                                                                                                                                                                    case (not al_null(xa_sb_has_p("rt_b_i32_vec_argon2_fill_block", RtNames))) of
+                                                                                                                                                                                                                                                                                                        AlOr_37 when AlOr_37 =/= nil, AlOr_37 =/= false -> AlOr_37;
+                                                                                                                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                                                                                                                            case (not al_null(xa_sb_has_p("rt_fbip_i32_vec_argon2_fill_block", RtNames))) of
+                                                                                                                                                                                                                                                                                                                AlOr_38 when AlOr_38 =/= nil, AlOr_38 =/= false -> AlOr_38;
+                                                                                                                                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                                                                                                                                    xa_rt_aead_simd_needed_p(RtNames)
+                                                                                                                                                                                                                                                                                                            end
+                                                                                                                                                                                                                                                                                                    end
                                                                                                                                                                                                                                                                                             end
                                                                                                                                                                                                                                                                                     end
                                                                                                                                                                                                                                                                             end
@@ -4797,50 +4805,100 @@ xa_ecc_red25519(Acc) ->
     ),
     xa_ecc_store4(A5, 8).
 
-%% One Montgomery step on t[i] = m: t += m p 2^(64 i) (p = 2^256 - 2^224 + 2^192 + 2^96 - 1, rsi = p[3]),
-%% deferring the carry out of t[i+4] into dead register r(8+i) (for i < 3) or rbx (i = 3): zero adc0 tail.
+%% One `T_lo`-only Montgomery step on `r8..r11` with `mulx p3` (`rsi = p3`): rotates `(t0,t1,t2,t3)` with zero
+%% dependency on `r12..r15` and zero overflow in `adc $0, t0` (`hi(m*p3) <= 2^64 - 2^32`). 9 instructions per step.
 % local
-xa_ecc_pstep(Acc, I) ->
-    T = (8 + I),
-    C = case (I == 3) of
-        true -> 3;
-        false -> T
-    end,
-    A0 = xa_asm(xa_aead_mulx(xa_asm(Acc, mov_rr(2, T)), 5, 1, 6), mov_rr(0, T), shl_ri(0, 32), shr_ri(2, 32)),
-    A1 = case (I == 3) of
-        true -> A0;
-        false -> xa_asm(A0, xor_rr(T, T))
-    end,
-    xa_aead_adc_ri8(
-        xa_asm(A1, add_rr((T + 1), 0), adc_rr((T + 2), 2), adc_rr((T + 3), 1), adc_rr((T + 4), 5)),
-        C,
-        0
-    ).
+xa_ecc_pstep_tlom(Acc, T0, T1, T2, T3) ->
+    A0 = xa_aead_mulx(xa_asm(Acc, mov_rr(2, T0)), T0, 1, 6),
+    A1 = xa_asm(A0, mov_rr(0, 2), shl_ri(0, 32), shr_ri(2, 32)),
+    xa_aead_adc_ri8(xa_asm(A1, add_rr(T1, 0), adc_rr(T2, 2), adc_rr(T3, 1)), T0, 0).
 
-%% Reduce `r8..r15 * 2^-256 mod p` into canonical `r12..r15` (four deferred-carry steps, 4-op fold, cmovc sub p).
+%% One 0-`mulx` `T_lo`-only Montgomery step on `r8..r11`: uses shifts + `sub/sbb` so reduction runs on ALU ports
+%% in parallel with `a^2` `mulx` instructions with zero multiply-port contention. 10 instructions per step.
+% local
+xa_ecc_pstep_tlo0(Acc, T0, T1, T2, T3) ->
+    A0 = xa_asm(
+        Acc,
+        mov_rr(0, T0),
+        shl_ri(0, 32),
+        mov_rr(2, T0),
+        shr_ri(2, 32),
+        mov_rr(1, T0),
+        sub_rr(1, 0),
+        sbb_rr(T0, 2)
+    ),
+    xa_aead_adc_ri8(xa_asm(A0, add_rr(T1, 0), adc_rr(T2, 2), adc_rr(T3, 1)), T0, 0).
+
+%% Canonical conditional subtraction `r12..r15 -= p` (top carry in rbx, rsi = p[3]): returns canonical `[0, p-1]` in `r12..r15`.
+% local
+xa_ecc_p256_csub_fin(Acc) ->
+    A0 = xa_asm(Acc, mov_rr(8, 12), mov_rr(9, 13), mov_rr(10, 14), mov_rr(11, 15), mov_ri(0, 4294967295)),
+    A1 = xa_ecc_grp1_i8(xa_asm(xa_ecc_grp1_i8(A0, 5, 12, -1), sbb_rr(13, 0)), 3, 14, 0),
+    A2 = xa_ecc_grp1_i8(xa_asm(A1, sbb_rr(15, 6)), 3, 3, 0),
+    xa_ecc_cmovc(xa_ecc_cmovc(xa_ecc_cmovc(xa_ecc_cmovc(A2, 12, 8), 13, 9), 14, 10), 15, 11).
+
+%% Reduce `r8..r15 * 2^-256 mod p` into canonical `r12..r15` using `T_lo`-only reduction (`mulx` for mul, 0-`mulx` for sqr).
+% local
+xa_ecc_redp256_reg_k(Acc, SqrP) ->
+    A0 = case al_truthy(SqrP) of
+        true ->
+            xa_ecc_pstep_tlo0(
+                xa_ecc_pstep_tlo0(
+                    xa_ecc_pstep_tlo0(xa_ecc_pstep_tlo0(Acc, 8, 9, 10, 11), 9, 10, 11, 8),
+                    10,
+                    11,
+                    8,
+                    9
+                ),
+                11,
+                8,
+                9,
+                10
+            );
+        false ->
+            S0 = xa_asm(Acc, mov_ri(6, -4294967295)),
+            xa_ecc_pstep_tlom(
+                xa_ecc_pstep_tlom(
+                    xa_ecc_pstep_tlom(xa_ecc_pstep_tlom(S0, 8, 9, 10, 11), 9, 10, 11, 8),
+                    10,
+                    11,
+                    8,
+                    9
+                ),
+                11,
+                8,
+                9,
+                10
+            )
+    end,
+    A1 = xa_aead_adc_ri8(
+        xa_asm(A0, xor_rr(3, 3), add_rr(12, 8), adc_rr(13, 9), adc_rr(14, 10), adc_rr(15, 11)),
+        3,
+        0
+    ),
+    A2 = case al_truthy(SqrP) of
+        true -> xa_asm(A1, mov_ri(6, -4294967295));
+        false -> A1
+    end,
+    xa_ecc_p256_csub_fin(A2).
+
+%% Default `mul` P-256 reduction (`mulx` `T_lo`).
 % local
 xa_ecc_redp256_reg(Acc) ->
-    A0 = xa_asm(Acc, mov_ri(6, -4294967295), xor_rr(3, 3)),
-    A1 = xa_ecc_pstep(xa_ecc_pstep(xa_ecc_pstep(xa_ecc_pstep(A0, 0), 1), 2), 3),
-    A2 = xa_asm(
-        xa_aead_adc_ri8(xa_asm(A1, add_rr(13, 8), adc_rr(14, 9), adc_rr(15, 10)), 3, 0),
-        mov_rr(8, 12),
-        mov_rr(9, 13),
-        mov_rr(10, 14),
-        mov_rr(11, 15),
-        mov_ri(0, 4294967295)
-    ),
-    A3 = xa_ecc_grp1_i8(xa_asm(xa_ecc_grp1_i8(A2, 5, 12, -1), sbb_rr(13, 0)), 3, 14, 0),
-    A4 = xa_ecc_grp1_i8(xa_asm(A3, sbb_rr(15, 6)), 3, 3, 0),
-    xa_ecc_cmovc(xa_ecc_cmovc(xa_ecc_cmovc(xa_ecc_cmovc(A4, 12, 8), 13, 9), 14, 10), 15, 11).
+    xa_ecc_redp256_reg_k(Acc, nil).
+
+%% Reduction for field f (0 = 2^255 - 19, 1 = P-256), choosing `sqr-p` variant for P-256.
+% local
+xa_ecc_red_k(Acc, F, SqrP) ->
+    case (F == 0) of
+        true -> xa_ecc_red25519(Acc);
+        false -> xa_ecc_store4(xa_ecc_redp256_reg_k(Acc, SqrP), 12)
+    end.
 
 %% Reduction for field f (0 = 2^255 - 19, 1 = P-256).
 % local
 xa_ecc_red(Acc, F) ->
-    case (F == 0) of
-        true -> xa_ecc_red25519(Acc);
-        false -> xa_ecc_store4(xa_ecc_redp256_reg(Acc), 12)
-    end.
+    xa_ecc_red_k(Acc, F, nil).
 
 %% Zero the scratch GPRs, restore rbx, rbp, r12..r15 and return 1.
 % local
@@ -4870,24 +4928,444 @@ xa_rt_ecc_mul_onto(Acc, Lbl, F) ->
     A0 = xa_asm(Acc, label(Lbl), push(3), push(5), push(12), push(13), push(14), push(15), mov_rr(3, 2)),
     xa_ecc_exit(xa_ecc_red(xa_ecc_prod(A0, 3), F)).
 
+%% Emit `imul r64` (`REX.W F7 /5`): signed 64x64 -> 128-bit `rdx:rax = rax * r64`.
+% local
+xa_ecc_imul_r(Acc, R) ->
+    xa_aead_emit_bytes(
+        Acc,
+        [
+            (72 + case (R >= 8) of
+                true -> 1;
+                false -> 0
+            end),
+            247,
+            (232 + al_mod(R, 8))
+        ]
+    ).
+
+%% Signed 128-bit arithmetic shift right by 59 of `(hi:lo)` in registers `(rh:rl)` using scratch `rcx`.
+% local
+xa_ecc_inv_sar59(Acc, Rl, Rh) ->
+    xa_asm(Acc, shr_ri(Rl, 59), mov_rr(1, Rh), shl_ri(1, 5), or_rr(Rl, 1), sar_ri(Rh, 59)).
+
+%% Emit one unrolled limb `i` (0..4) of `(f, g) = ((u*f + v*g) >> 59, (q*f + r*g) >> 59)` with static `[rsp+disp]`.
+% local
+xa_ecc_inv_fg_limb(Acc, I) ->
+    Fo = (8 * I),
+    Go = (40 + Fo),
+    A0 = xa_ecc_imul_r(xa_asm(Acc, mov_rm(3, 4, Fo), mov_rm(6, 4, Go), mov_rr(0, 8)), 3),
+    A1 = case (I == 0) of
+        true -> xa_asm(A0, mov_rr(12, 0), mov_rr(13, 2));
+        false -> xa_asm(A0, add_rr(12, 0), adc_rr(13, 2))
+    end,
+    A2 = xa_asm(xa_ecc_imul_r(xa_asm(A1, mov_rr(0, 9)), 6), add_rr(12, 0), adc_rr(13, 2)),
+    A3 = case (I == 0) of
+        true -> A2;
+        false -> xa_asm(A2, mov_rr(1, 12), and_rr(1, 7), mov_mr(4, (Fo - 8), 1))
+    end,
+    A4 = xa_ecc_inv_sar59(A3, 12, 13),
+    A5 = xa_ecc_imul_r(xa_asm(A4, mov_rr(0, 10)), 3),
+    A6 = case (I == 0) of
+        true -> xa_asm(A5, mov_rr(14, 0), mov_rr(15, 2));
+        false -> xa_asm(A5, add_rr(14, 0), adc_rr(15, 2))
+    end,
+    A7 = xa_asm(xa_ecc_imul_r(xa_asm(A6, mov_rr(0, 11)), 6), add_rr(14, 0), adc_rr(15, 2)),
+    A8 = case (I == 0) of
+        true -> A7;
+        false -> xa_asm(A7, mov_rr(1, 14), and_rr(1, 7), mov_mr(4, (Go - 8), 1))
+    end,
+    xa_ecc_inv_sar59(A8, 14, 15).
+
+%% Emit one unrolled limb `i` (1..4) of `(d, e) = ((u*d + v*e + md*P) >> 59, (q*d + r*e + me*P) >> 59)`; `p_off` = -1 skips P[2]=0.
+% local
+xa_ecc_inv_de_limb(Acc, I, POff) ->
+    Do = (80 + (8 * I)),
+    Eo = (120 + (8 * I)),
+    A0 = xa_asm(
+        xa_ecc_imul_r(xa_asm(Acc, mov_rm(3, 4, Do), mov_rm(6, 4, Eo), mov_rr(0, 8)), 3),
+        add_rr(12, 0),
+        adc_rr(13, 2)
+    ),
+    A1 = xa_asm(xa_ecc_imul_r(xa_asm(A0, mov_rr(0, 9)), 6), add_rr(12, 0), adc_rr(13, 2)),
+    A2 = case (POff < 0) of
+        true -> A1;
+        false ->
+            xa_asm(
+                xa_ecc_imul_r(xa_asm(A1, mov_rm(1, 4, POff), mov_rm(0, 4, 224)), 1),
+                add_rr(12, 0),
+                adc_rr(13, 2)
+            )
+    end,
+    A3 = xa_ecc_inv_sar59(xa_asm(A2, mov_rr(1, 12), and_rr(1, 7), mov_mr(4, (Do - 8), 1)), 12, 13),
+    A4 = xa_asm(xa_ecc_imul_r(xa_asm(A3, mov_rr(0, 10)), 3), add_rr(14, 0), adc_rr(15, 2)),
+    A5 = xa_asm(xa_ecc_imul_r(xa_asm(A4, mov_rr(0, 11)), 6), add_rr(14, 0), adc_rr(15, 2)),
+    A6 = case (POff < 0) of
+        true -> A5;
+        false ->
+            xa_asm(
+                xa_ecc_imul_r(xa_asm(A5, mov_rm(1, 4, POff), mov_rm(0, 4, 232)), 1),
+                add_rr(14, 0),
+                adc_rr(15, 2)
+            )
+    end,
+    xa_ecc_inv_sar59(xa_asm(A6, mov_rr(1, 14), and_rr(1, 7), mov_mr(4, (Eo - 8), 1)), 14, 15).
+
+%% Unrolled 5-limb normalization helpers over static `[rsp+80..112]` (d), `[rsp+160..192]` (t), `[rsp+240..264]` (P59).
+% local
+xa_ecc_inv_neg5(Acc, I) ->
+    case (I == 5) of
+        true -> Acc;
+        false ->
+            O = (80 + (8 * I)),
+            xa_ecc_inv_neg5(
+                xa_asm(
+                    Acc,
+                    mov_rm(0, 4, O),
+                    xor_rr(0, 8),
+                    sub_rr(0, 8),
+                    add_rr(9, 0),
+                    mov_rr(1, 9),
+                    and_rr(1, 7),
+                    mov_mr(4, O, 1),
+                    sar_ri(9, 59)
+                ),
+                (I + 1)
+            )
+    end.
+
+%% Conditionally add `P59` (mask in `r8`, carry in `r9`) onto 5-limb `[rsp+80..112]` (`p_off < 0` skips P[2] = 0).
+% local
+xa_ecc_inv_addp5(Acc, I, POffs) ->
+    case (POffs =:= nil orelse POffs =:= []) of
+        true -> Acc;
+        false ->
+            O = (80 + (8 * I)),
+            Po = al_car(POffs),
+            A0 = case (Po < 0) of
+                true -> xa_asm(Acc, mov_rm(0, 4, O));
+                false -> xa_asm(Acc, mov_rm(0, 4, Po), and_rr(0, 8), add_rr(0, 9), mov_rr(9, 0), mov_rm(0, 4, O))
+            end,
+            xa_ecc_inv_addp5(
+                xa_asm(A0, add_rr(9, 0), mov_rr(1, 9), and_rr(1, 7), mov_mr(4, O, 1), sar_ri(9, 59)),
+                (I + 1),
+                al_cdr(POffs)
+            )
+    end.
+
+%% Compute 5-limb `t[0..4] = d[0..4] - P59` into `[rsp+160..192]` with signed borrow in `r9` (`p_off < 0` skips P[2] = 0).
+% local
+xa_ecc_inv_subp5(Acc, I, POffs) ->
+    case (POffs =:= nil orelse POffs =:= []) of
+        true -> Acc;
+        false ->
+            Do = (80 + (8 * I)),
+            To = (160 + (8 * I)),
+            Po = al_car(POffs),
+            A0 = case (Po < 0) of
+                true -> xa_asm(Acc, mov_rm(0, 4, Do));
+                false -> xa_asm(Acc, mov_rm(0, 4, Do), mov_rm(1, 4, Po), sub_rr(0, 1))
+            end,
+            xa_ecc_inv_subp5(
+                xa_asm(A0, add_rr(9, 0), mov_rr(1, 9), and_rr(1, 7), mov_mr(4, To, 1), sar_ri(9, 59)),
+                (I + 1),
+                al_cdr(POffs)
+            )
+    end.
+
+%% Branchlessly select `d[i] = (r8 == 0) ? t[i] : d[i]` across all 5 limbs `[rsp+80..112]` / `[rsp+160..192]`.
+% local
+xa_ecc_inv_sel5(Acc, I) ->
+    case (I == 5) of
+        true -> Acc;
+        false ->
+            Do = (80 + (8 * I)),
+            To = (160 + (8 * I)),
+            xa_ecc_inv_sel5(
+                xa_asm(Acc, mov_rm(0, 4, Do), mov_rm(1, 4, To), test_rr(8, 8), cmovcc("e", 0, 1), mov_mr(4, Do, 0)),
+                (I + 1)
+            )
+    end.
+
+%% Emit native x86-64 constant-time Bernstein-Yang half-delta safegcd 5x59 Montgomery inverse mod P-256 (entered from
+%% `rt_p256_mont_sq_hw` when public `rdx == 0`): 10x59=590 half-delta divsteps, static stack offsets, full 288-B wipe.
+% local
+xa_rt_p256_inv_onto(Acc) ->
+    Lb = ".Lp256_inv_b",
+    Ls = ".Lp256_inv_s",
+    La = ".Lp256_inv_a",
+    Cn = "ne",
+    A0 = xa_asm(
+        Acc,
+        label(".Lp256_inv"),
+        sub_ri(4, 288),
+        mov_mr(4, 200, 7),
+        mov_rm(8, 6, 0),
+        mov_rm(9, 6, 8),
+        mov_rm(10, 6, 16),
+        mov_rm(11, 6, 24),
+        mov_rr(0, 8),
+        mov_rr(1, 9),
+        mov_rr(2, 10),
+        mov_rr(3, 11),
+        xor_rr(14, 14),
+        mov_ri(12, -1),
+        sub_rr(0, 12),
+        mov_ri(12, 4294967295),
+        sbb_rr(1, 12),
+        sbb_rr(2, 14),
+        mov_ri(12, -4294967295),
+        sbb_rr(3, 12),
+        cmovcc("ae", 8, 0),
+        cmovcc("ae", 9, 1),
+        cmovcc("ae", 10, 2),
+        cmovcc("ae", 11, 3),
+        mov_ri(15, 576460752303423487),
+        mov_ri(0, 137438953471),
+        mov_ri(1, 576320014815100928),
+        mov_ri(2, 1048575),
+        mov_mr(4, 0, 15),
+        mov_mr(4, 8, 0),
+        xor_rr(3, 3),
+        mov_mr(4, 16, 3),
+        mov_mr(4, 24, 1),
+        mov_mr(4, 32, 2),
+        mov_mr(4, 264, 15),
+        mov_mr(4, 240, 0),
+        mov_mr(4, 248, 1),
+        mov_mr(4, 256, 2),
+        mov_rr(0, 8),
+        and_rr(0, 15),
+        mov_mr(4, 40, 0),
+        shr_ri(8, 59),
+        mov_rr(0, 9),
+        shl_ri(0, 5),
+        or_rr(0, 8),
+        and_rr(0, 15),
+        mov_mr(4, 48, 0),
+        shr_ri(9, 54),
+        mov_rr(0, 10),
+        shl_ri(0, 10),
+        or_rr(0, 9),
+        and_rr(0, 15),
+        mov_mr(4, 56, 0),
+        shr_ri(10, 49),
+        mov_rr(0, 11),
+        shl_ri(0, 15),
+        or_rr(0, 10),
+        and_rr(0, 15),
+        mov_mr(4, 64, 0),
+        shr_ri(11, 44),
+        mov_mr(4, 72, 11),
+        mov_mr(4, 80, 3),
+        mov_mr(4, 88, 3),
+        mov_mr(4, 96, 3),
+        mov_mr(4, 104, 3),
+        mov_mr(4, 112, 3),
+        mov_ri(0, 3),
+        mov_mr(4, 120, 0),
+        mov_ri(0, 576460202547609568),
+        mov_mr(4, 128, 0),
+        mov_ri(0, 576460752303422463),
+        mov_mr(4, 136, 0),
+        mov_ri(0, 703687441711103),
+        mov_mr(4, 144, 0),
+        mov_mr(4, 152, 3),
+        mov_ri(0, -1),
+        mov_mr(4, 208, 0),
+        mov_ri(0, 10),
+        mov_mr(4, 216, 0),
+        label(Lb),
+        mov_ri(8, 1),
+        xor_rr(9, 9),
+        xor_rr(10, 10),
+        mov_ri(11, 1),
+        mov_rm(7, 4, 264),
+        mov_rm(12, 4, 0),
+        and_rr(12, 7),
+        mov_rm(13, 4, 40),
+        and_rr(13, 7),
+        mov_rm(14, 4, 208),
+        mov_ri(15, 59),
+        label(Ls),
+        mov_rr(0, 13),
+        and_ri(0, 1),
+        neg_r(0),
+        mov_rr(6, 14),
+        sar_ri(6, 63),
+        and_rr(6, 0),
+        mov_rr(1, 12),
+        neg_r(1),
+        mov_rr(2, 8),
+        neg_r(2),
+        mov_rr(3, 9),
+        neg_r(3),
+        mov_rr(5, 14),
+        not_r(5),
+        test_rr(6, 6),
+        cmovcc(Cn, 14, 5),
+        cmovcc(Cn, 12, 13),
+        cmovcc(Cn, 13, 1),
+        cmovcc(Cn, 8, 10),
+        cmovcc(Cn, 10, 2),
+        cmovcc(Cn, 9, 11),
+        cmovcc(Cn, 11, 3),
+        sub_ri(14, 1),
+        mov_rr(1, 12),
+        and_rr(1, 0),
+        add_rr(13, 1),
+        sar_ri(13, 1),
+        mov_rr(2, 8),
+        and_rr(2, 0),
+        add_rr(10, 2),
+        shl_ri(8, 1),
+        mov_rr(3, 9),
+        and_rr(3, 0),
+        add_rr(11, 3),
+        shl_ri(9, 1),
+        sub_ri(15, 1),
+        jcc(Cn, Ls),
+        mov_mr(4, 208, 14)
+    ),
+    A1 = xa_asm(
+        xa_ecc_inv_fg_limb(
+            xa_ecc_inv_fg_limb(xa_ecc_inv_fg_limb(xa_ecc_inv_fg_limb(xa_ecc_inv_fg_limb(A0, 0), 1), 2), 3),
+            4
+        ),
+        mov_mr(4, 32, 12),
+        mov_mr(4, 72, 14),
+        mov_rm(1, 4, 112),
+        sar_ri(1, 63),
+        mov_rm(6, 4, 152),
+        sar_ri(6, 63),
+        mov_rr(0, 8),
+        and_rr(0, 1),
+        mov_rr(3, 9),
+        and_rr(3, 6),
+        add_rr(0, 3),
+        mov_mr(4, 224, 0),
+        mov_rr(0, 10),
+        and_rr(0, 1),
+        mov_rr(3, 11),
+        and_rr(3, 6),
+        add_rr(0, 3),
+        mov_mr(4, 232, 0),
+        mov_rm(3, 4, 80),
+        mov_rm(6, 4, 120),
+        mov_rr(0, 8)
+    ),
+    A2 = xa_asm(xa_ecc_imul_r(A1, 3), mov_rr(12, 0), mov_rr(13, 2), mov_rr(0, 9)),
+    A3 = xa_asm(xa_ecc_imul_r(A2, 6), add_rr(12, 0), adc_rr(13, 2), mov_rr(0, 10)),
+    A4 = xa_asm(xa_ecc_imul_r(A3, 3), mov_rr(14, 0), mov_rr(15, 2), mov_rr(0, 11)),
+    A5 = xa_asm(
+        xa_ecc_imul_r(A4, 6),
+        add_rr(14, 0),
+        adc_rr(15, 2),
+        mov_rm(0, 4, 224),
+        mov_rr(1, 0),
+        sub_rr(1, 12),
+        and_rr(1, 7),
+        sub_rr(0, 1),
+        mov_mr(4, 224, 0)
+    ),
+    A6 = xa_ecc_inv_sar59(xa_asm(xa_ecc_imul_r(A5, 7), add_rr(12, 0), adc_rr(13, 2)), 12, 13),
+    A7 = xa_asm(
+        A6,
+        mov_rm(0, 4, 232),
+        mov_rr(1, 0),
+        sub_rr(1, 14),
+        and_rr(1, 7),
+        sub_rr(0, 1),
+        mov_mr(4, 232, 0)
+    ),
+    A8 = xa_ecc_inv_sar59(xa_asm(xa_ecc_imul_r(A7, 7), add_rr(14, 0), adc_rr(15, 2)), 14, 15),
+    A9 = xa_asm(
+        xa_ecc_inv_de_limb(
+            xa_ecc_inv_de_limb(xa_ecc_inv_de_limb(xa_ecc_inv_de_limb(A8, 1, 240), 2, -1), 3, 248),
+            4,
+            256
+        ),
+        mov_mr(4, 112, 12),
+        mov_mr(4, 152, 14),
+        mov_rm(0, 4, 216),
+        sub_ri(0, 1),
+        mov_mr(4, 216, 0),
+        jcc(Cn, Lb),
+        mov_rm(8, 4, 32),
+        sar_ri(8, 63),
+        xor_rr(9, 9)
+    ),
+    A10 = xa_asm(
+        xa_ecc_inv_neg5(A9, 0),
+        shl_ri(9, 59),
+        mov_rm(0, 4, 112),
+        add_rr(0, 9),
+        mov_mr(4, 112, 0),
+        mov_ri(10, 2),
+        label(La),
+        mov_rm(8, 4, 112),
+        sar_ri(8, 63),
+        xor_rr(9, 9)
+    ),
+    A11 = xa_asm(
+        xa_ecc_inv_addp5(A10, 0, [264, 240, -1, 248, 256]),
+        shl_ri(9, 59),
+        mov_rm(0, 4, 112),
+        add_rr(0, 9),
+        mov_mr(4, 112, 0),
+        sub_ri(10, 1),
+        jcc(Cn, La),
+        xor_rr(9, 9)
+    ),
+    A12 = xa_asm(
+        xa_ecc_inv_subp5(A11, 0, [264, 240, -1, 248, 256]),
+        shl_ri(9, 59),
+        mov_rm(0, 4, 192),
+        add_rr(0, 9),
+        mov_mr(4, 192, 0),
+        mov_rr(8, 0),
+        sar_ri(8, 63)
+    ),
+    A13 = xa_asm(
+        xa_ecc_inv_sel5(A12, 0),
+        mov_rm(7, 4, 200),
+        mov_rm(8, 4, 80),
+        mov_rm(9, 4, 88),
+        mov_rm(10, 4, 96),
+        mov_rm(11, 4, 104),
+        mov_rm(12, 4, 112),
+        mov_rr(0, 9),
+        shl_ri(0, 59),
+        or_rr(0, 8),
+        mov_mr(7, 0, 0),
+        shr_ri(9, 5),
+        mov_rr(0, 10),
+        shl_ri(0, 54),
+        or_rr(0, 9),
+        mov_mr(7, 8, 0),
+        shr_ri(10, 10),
+        mov_rr(0, 11),
+        shl_ri(0, 49),
+        or_rr(0, 10),
+        mov_mr(7, 16, 0),
+        shr_ri(11, 15),
+        shl_ri(12, 44),
+        or_rr(12, 11),
+        mov_mr(7, 24, 12)
+    ),
+    xa_ecc_fused_exit(A13, 288, 9).
+
 %% Emit `lbl(rdi = d, rsi = a, rdx = n)`: d = a^(2^n) in field f (n >= 1 squarings; the public count lives at [rsp]).
+%% For P-256 (`f = 1`), public `n == 0` dispatches to native constant-time safegcd Montgomery inversion `a^-1 mod P`.
 % local
 xa_rt_ecc_sq_onto(Acc, Lbl, F) ->
     Lp = (".L" ++ Lbl ++ "_lp"),
-    A0 = xa_asm(
-        Acc,
-        label(Lbl),
-        push(3),
-        push(5),
-        push(12),
-        push(13),
-        push(14),
-        push(15),
-        push(2),
-        label(Lp)
-    ),
-    A1 = xa_ecc_red(xa_ecc_sqr(A0), F),
-    xa_ecc_exit(
+    A0 = xa_asm(Acc, label(Lbl), push(3), push(5), push(12), push(13), push(14), push(15)),
+    A0b = case (F == 1) of
+        true -> xa_asm(A0, cmp_ri(2, 0), jcc("e", ".Lp256_inv"));
+        false -> A0
+    end,
+    A1 = xa_ecc_red_k(xa_ecc_sqr(xa_asm(A0b, push(2), label(Lp))), F, true),
+    A2 = xa_ecc_exit(
         xa_asm(
             A1,
             mov_rr(6, 7),
@@ -4898,7 +5376,11 @@ xa_rt_ecc_sq_onto(Acc, Lbl, F) ->
             pop(0),
             xor_rr(0, 0)
         )
-    ).
+    ),
+    case (F == 1) of
+        true -> xa_rt_p256_inv_onto(A2);
+        false -> A2
+    end.
 
 %% Load [rsi] into r8..r11 and add (sub-p nil) or subtract [rdx] with the carry chain.
 % local
@@ -5087,17 +5569,136 @@ xa_ecc_p256_csub(Acc) ->
         )
     ).
 
-%% Double `r8..r11` modulo P-256 in registers (zero memory traffic; preserves r12..r15).
+%% Fast cmovc conditional subtraction of P-256 `r8..r11 -= p` (carry in CF, clobbers rax, rcx, rdx, r12..r15).
+% local
+xa_ecc_p256_csub_fast(Acc) ->
+    A0 = xa_asm(
+        Acc,
+        adc_rr(0, 0),
+        mov_rr(12, 8),
+        mov_rr(13, 9),
+        mov_rr(14, 10),
+        mov_rr(15, 11),
+        mov_ri(1, 4294967295),
+        mov_ri(2, -4294967295)
+    ),
+    A1 = xa_ecc_grp1_i8(xa_asm(xa_ecc_grp1_i8(A0, 5, 8, -1), sbb_rr(9, 1)), 3, 10, 0),
+    A2 = xa_ecc_grp1_i8(xa_asm(A1, sbb_rr(11, 2)), 3, 0, 0),
+    xa_ecc_cmovc(xa_ecc_cmovc(xa_ecc_cmovc(xa_ecc_cmovc(A2, 8, 12), 9, 13), 10, 14), 11, 15).
+
+%% Double `r8..r11` modulo P-256 in registers using cmovc (clobbers r12..r15).
+% local
+xa_ecc_p256_dbl_fast(Acc) ->
+    xa_ecc_p256_csub_fast(xa_asm(Acc, xor_rr(0, 0), add_rr(8, 8), adc_rr(9, 9), adc_rr(10, 10), adc_rr(11, 11))).
+
+%% Double `r8..r11` modulo P-256 in registers (preserves r12..r15 for mul-mul3).
 % local
 xa_ecc_p256_dbl_reg(Acc) ->
     xa_ecc_p256_csub(xa_asm(Acc, xor_rr(0, 0), add_rr(8, 8), adc_rr(9, 9), adc_rr(10, 10), adc_rr(11, 11))).
+
+%% Fast P-256 add/sub `[rdi] = [rsi] +- [rdx]` using cmovc (clobbers r12..r15; for fused point leaves only).
+% local
+xa_ecc_p256_addsub_fast(Acc, SubP) ->
+    A1 = xa_ecc_load_op(xa_asm(Acc, xor_rr(0, 0)), SubP),
+    case al_truthy(SubP) of
+        true ->
+            A2 = xa_asm(
+                A1,
+                sbb_rr(0, 0),
+                mov_rr(12, 8),
+                mov_rr(13, 9),
+                mov_rr(14, 10),
+                mov_rr(15, 11),
+                mov_ri(1, 4294967295),
+                mov_ri(2, -4294967295)
+            ),
+            A3 = xa_asm(
+                xa_ecc_grp1_i8(xa_asm(xa_ecc_grp1_i8(A2, 0, 12, -1), adc_rr(13, 1)), 2, 14, 0),
+                adc_rr(15, 2),
+                add_rr(0, 0)
+            ),
+            xa_ecc_store4(
+                xa_ecc_cmovc(xa_ecc_cmovc(xa_ecc_cmovc(xa_ecc_cmovc(A3, 8, 12), 9, 13), 10, 14), 11, 15),
+                8
+            );
+        false -> xa_ecc_store4(xa_ecc_p256_csub_fast(A1), 8)
+    end.
 
 %% Copy `r12..r15` into `r8..r11` (zero-latency mov-elimination on Zen 4).
 % local
 xa_ecc_mv12_8(Acc) ->
     xa_asm(Acc, mov_rr(8, 12), mov_rr(9, 13), mov_rr(10, 14), mov_rr(11, 15)).
 
-%% Emit one fused field operation (mul / sqr / add / sub / copy / dbl / mul-dbl / sqr-dbl3 / mul-dbl48 / mul-mul3).
+%% Subtract `[rdx]` from `r12..r15` modulo P-256 in registers using cmovc (clobbers rax, rcx, rdx, r8..r11).
+% local
+xa_ecc_p256_subm_r12(Acc) ->
+    A0 = xa_asm(
+        xa_aead_gm(
+            xa_aead_gm(
+                xa_aead_gm(xa_aead_gm(Acc, [43], 12, 2, 0, nil), [27], 13, 2, 8, nil),
+                [27],
+                14,
+                2,
+                16,
+                nil
+            ),
+            [27],
+            15,
+            2,
+            24,
+            nil
+        ),
+        sbb_rr(0, 0),
+        mov_rr(8, 12),
+        mov_rr(9, 13),
+        mov_rr(10, 14),
+        mov_rr(11, 15),
+        mov_ri(1, 4294967295),
+        mov_ri(2, -4294967295)
+    ),
+    A1 = xa_asm(
+        xa_ecc_grp1_i8(xa_asm(xa_ecc_grp1_i8(A0, 0, 8, -1), adc_rr(9, 1)), 2, 10, 0),
+        adc_rr(11, 2),
+        add_rr(0, 0)
+    ),
+    xa_ecc_cmovc(xa_ecc_cmovc(xa_ecc_cmovc(xa_ecc_cmovc(A1, 12, 8), 13, 9), 14, 10), 15, 11).
+
+%% Constant-time divide `r12..r15` by 2 modulo P-256: adds `p` if odd, then shifts right 1 bit across 257 bits.
+% local
+xa_ecc_p256_half_r12(Acc) ->
+    xa_asm(
+        Acc,
+        mov_rr(0, 12),
+        and_ri(0, 1),
+        neg_r(0),
+        mov_ri(1, 4294967295),
+        mov_ri(2, -4294967295),
+        and_rr(1, 0),
+        and_rr(2, 0),
+        xor_rr(8, 8),
+        add_rr(12, 0),
+        adc_rr(13, 1),
+        adc_rr(14, 8),
+        adc_rr(15, 2),
+        adc_rr(8, 8),
+        shr_ri(12, 1),
+        mov_rr(0, 13),
+        shl_ri(0, 63),
+        or_rr(12, 0),
+        shr_ri(13, 1),
+        mov_rr(0, 14),
+        shl_ri(0, 63),
+        or_rr(13, 0),
+        shr_ri(14, 1),
+        mov_rr(0, 15),
+        shl_ri(0, 63),
+        or_rr(14, 0),
+        shr_ri(15, 1),
+        shl_ri(8, 63),
+        or_rr(15, 8)
+    ).
+
+%% Emit one fused field operation (mul / sqr / add / sub / copy / dbl / mul-dbl / mul-sdbl / sqr-half / sqr-sub / mul-sub / mul-mul3).
 % local
 xa_ecc_emit_op(Acc, F, Po, Qo, Ins) ->
     K = al_car(Ins),
@@ -5108,7 +5709,7 @@ xa_ecc_emit_op(Acc, F, Po, Qo, Ins) ->
         xa_ecc_red(xa_ecc_prod(A0, 3), F);
         false -> case (K =:= sqr) of
             true -> A0_1 = xa_ecc_addr(xa_ecc_addr(Acc, 7, D, Po, Qo), 6, A, Po, Qo),
-            xa_ecc_red(xa_ecc_sqr(A0_1), F);
+            xa_ecc_red_k(xa_ecc_sqr(A0_1), F, true);
             false -> case (K =:= copy) of
                 true -> A0_2 = xa_ecc_addr(xa_ecc_addr(Acc, 7, D, Po, Qo), 6, A, Po, Qo),
                 xa_ecc_store4(
@@ -5118,27 +5719,38 @@ xa_ecc_emit_op(Acc, F, Po, Qo, Ins) ->
                 false -> case (K =:= dbl) of
                     true -> A0_3 = xa_ecc_addr(xa_ecc_addr(Acc, 7, D, Po, Qo), 6, A, Po, Qo),
                     A1 = xa_aead_ldq(xa_aead_ldq(xa_aead_ldq(xa_aead_ldq(A0_3, 8, 6, 0), 9, 6, 8), 10, 6, 16), 11, 6, 24),
-                    xa_ecc_store4(xa_ecc_p256_dbl_reg(A1), 8);
+                    xa_ecc_store4(xa_ecc_p256_dbl_fast(A1), 8);
                     false -> case (K =:= 'mul-dbl') of
                         true -> A0_4 = xa_ecc_addr(xa_ecc_addr(xa_ecc_addr(Acc, 7, D, Po, Qo), 6, A, Po, Qo), 3, al_nth(3, Ins), Po, Qo),
                         A1_1 = xa_ecc_mv12_8(xa_ecc_redp256_reg(xa_ecc_prod(A0_4, 3))),
-                        xa_ecc_store4(xa_ecc_p256_dbl_reg(A1_1), 8);
-                        false -> case (K =:= 'sqr-dbl3') of
-                            true -> A0_5 = xa_ecc_addr(xa_ecc_addr(Acc, 7, D, Po, Qo), 6, A, Po, Qo),
-                            A1_2 = xa_ecc_mv12_8(xa_ecc_redp256_reg(xa_ecc_sqr(A0_5))),
-                            xa_ecc_store4(xa_ecc_p256_dbl_reg(xa_ecc_p256_dbl_reg(xa_ecc_p256_dbl_reg(A1_2))), 8);
-                            false -> case (K =:= 'mul-dbl48') of
-                                true -> A0_6 = xa_ecc_addr(xa_ecc_addr(xa_ecc_addr(Acc, 7, D, Po, Qo), 6, A, Po, Qo), 3, al_nth(3, Ins), Po, Qo),
-                                A1_3 = xa_ecc_mv12_8(xa_ecc_redp256_reg(xa_ecc_prod(A0_6, 3))),
-                                A2 = xa_ecc_store4(xa_ecc_p256_dbl_reg(xa_ecc_p256_dbl_reg(A1_3)), 8),
-                                xa_ecc_store4(xa_ecc_addr(xa_ecc_p256_dbl_reg(A2), 7, al_nth(4, Ins), Po, Qo), 8);
-                                false -> case (K =:= 'mul-mul3') of
-                                    true -> A0_7 = xa_ecc_addr(xa_ecc_addr(xa_ecc_addr(Acc, 7, D, Po, Qo), 6, A, Po, Qo), 3, al_nth(3, Ins), Po, Qo),
-                                    A1_4 = xa_ecc_p256_dbl_reg(xa_ecc_mv12_8(xa_ecc_redp256_reg(xa_ecc_prod(A0_7, 3)))),
-                                    A2_1 = xa_ecc_p256_csub(xa_asm(A1_4, xor_rr(0, 0), add_rr(8, 12), adc_rr(9, 13), adc_rr(10, 14), adc_rr(11, 15))),
-                                    xa_ecc_store4(A2_1, 8);
-                                    false -> A0_8 = xa_ecc_addr(xa_ecc_addr(xa_ecc_addr(Acc, 7, D, Po, Qo), 6, A, Po, Qo), 2, al_nth(3, Ins), Po, Qo),
-                                    xa_ecc_addsub_body(A0_8, F, (K =:= sub))
+                        xa_ecc_store4(xa_ecc_p256_dbl_fast(A1_1), 8);
+                        false -> case (K =:= 'mul-sdbl') of
+                            true -> A0_5 = xa_ecc_addr(xa_ecc_addr(xa_ecc_addr(Acc, 7, D, Po, Qo), 6, A, Po, Qo), 3, al_nth(3, Ins), Po, Qo),
+                            A1_2 = xa_ecc_store4(xa_ecc_redp256_reg(xa_ecc_prod(A0_5, 3)), 12),
+                            xa_ecc_store4(xa_ecc_addr(xa_ecc_p256_dbl_fast(xa_ecc_mv12_8(A1_2)), 7, al_nth(4, Ins), Po, Qo), 8);
+                            false -> case (K =:= 'sqr-half') of
+                                true -> A0_6 = xa_ecc_addr(xa_ecc_addr(Acc, 7, D, Po, Qo), 6, A, Po, Qo),
+                                xa_ecc_store4(xa_ecc_p256_half_r12(xa_ecc_redp256_reg_k(xa_ecc_sqr(A0_6), true)), 12);
+                                false -> case (K =:= 'sqr-sub') of
+                                    true -> A0_7 = xa_ecc_addr(xa_ecc_addr(Acc, 7, D, Po, Qo), 6, A, Po, Qo),
+                                    A1_3 = xa_ecc_addr(xa_ecc_redp256_reg_k(xa_ecc_sqr(A0_7), true), 2, al_nth(3, Ins), Po, Qo),
+                                    xa_ecc_store4(xa_ecc_p256_subm_r12(A1_3), 12);
+                                    false -> case (K =:= 'mul-sub') of
+                                        true -> A0_8 = xa_ecc_addr(xa_ecc_addr(xa_ecc_addr(Acc, 7, D, Po, Qo), 6, A, Po, Qo), 3, al_nth(3, Ins), Po, Qo),
+                                        A1_4 = xa_ecc_addr(xa_ecc_redp256_reg(xa_ecc_prod(A0_8, 3)), 2, al_nth(4, Ins), Po, Qo),
+                                        xa_ecc_store4(xa_ecc_p256_subm_r12(A1_4), 12);
+                                        false -> case (K =:= 'mul-mul3') of
+                                            true -> A0_9 = xa_ecc_addr(xa_ecc_addr(xa_ecc_addr(Acc, 7, D, Po, Qo), 6, A, Po, Qo), 3, al_nth(3, Ins), Po, Qo),
+                                            A1_5 = xa_ecc_p256_dbl_reg(xa_ecc_mv12_8(xa_ecc_redp256_reg(xa_ecc_prod(A0_9, 3)))),
+                                            A2 = xa_ecc_p256_csub_fast(xa_asm(A1_5, xor_rr(0, 0), add_rr(8, 12), adc_rr(9, 13), adc_rr(10, 14), adc_rr(11, 15))),
+                                            xa_ecc_store4(A2, 8);
+                                            false -> A0_10 = xa_ecc_addr(xa_ecc_addr(xa_ecc_addr(Acc, 7, D, Po, Qo), 6, A, Po, Qo), 2, al_nth(3, Ins), Po, Qo),
+                                            case (F == 1) of
+                                                true -> xa_ecc_p256_addsub_fast(A0_10, (K =:= sub));
+                                                false -> xa_ecc_addsub_body(A0_10, F, (K =:= sub))
+                                            end
+                                        end
+                                    end
                                 end
                             end
                         end
@@ -5193,7 +5805,8 @@ xa_ecc_cswap4(Acc, Oa, Ob, K) ->
 xa_ecc_fused_exit(Acc, Fsz, Ny) ->
     xa_ecc_exit(xa_asm(xa_aead_wipe16(xa_asm(Acc, pxor_xx(1, 1)), 0, (Ny * 2)), add_ri(4, Fsz))).
 
-%% Emit `rt_p256_dbl_hw(rdi = P, rsi = count)`: `count >= 1` Jacobian a = -3 doublings of P = (x, y, z).
+%% Emit `rt_p256_dbl_hw(rdi = P, rsi = count)`: `count >= 1` Jacobian a = -3 doublings of P = (x, y, z),
+%% staging `(X, Y, Z)` at fixed stack slots `[rsp+0..95]` with zero-stall op schedule, `Y2 = 2Y`, `half(16Y^4)`.
 % local
 xa_rt_p256_dbl_onto(Acc) ->
     A0 = xa_asm(
@@ -5205,35 +5818,40 @@ xa_rt_p256_dbl_onto(Acc) ->
         push(13),
         push(14),
         push(15),
-        sub_ri(4, 256),
-        mov_mr(4, 224, 7),
-        mov_mr(4, 232, 6),
+        sub_ri(4, 320),
+        mov_mr(4, 288, 7),
+        mov_mr(4, 296, 6)
+    ),
+    A1 = xa_asm(
+        xa_ecc_run_seq(A0, 1, 288, 288, [[copy, 0, [p | 0]], [copy, 32, [p | 32]], [copy, 64, [p | 64]]]),
         label(".Lpdbl_lp")
     ),
     Ops = [
-        [sqr, 0, [p | 64]],
-        [sqr, 32, [p | 32]],
-        ['mul-dbl48', 128, [p | 0], 32, 160],
-        [sub, 96, [p | 0], 0],
-        [add, 64, [p | 0], 0],
-        ['mul-mul3', 96, 96, 64],
-        [sqr, 192, 96],
-        [sub, [p | 0], 192, 160],
-        ['mul-dbl', [p | 64], [p | 32], [p | 64]],
-        [sub, 160, 128, [p | 0]],
-        [mul, 160, 96, 160],
-        ['sqr-dbl3', 192, 32],
-        [sub, [p | 32], 160, 192]
+        [sqr, 96, 64],
+        [dbl, 128, 32],
+        [sub, 224, 0, 96],
+        [mul, 64, 128, 64],
+        [add, 96, 0, 96],
+        [sqr, 128, 128],
+        ['mul-mul3', 224, 224, 96],
+        ['mul-sdbl', 160, 0, 128, 192],
+        ['sqr-half', 256, 128],
+        ['sqr-sub', 0, 224, 192],
+        [sub, 160, 160, 0],
+        ['mul-sub', 32, 224, 160, 256]
     ],
-    A1 = xa_ecc_run_seq(A0, 1, 224, 224, Ops),
-    xa_ecc_fused_exit(
-        xa_asm(A1, mov_rm(0, 4, 232), sub_ri(0, 1), mov_mr(4, 232, 0), jcc("ne", ".Lpdbl_lp")),
-        256,
-        8
-    ).
+    A2 = xa_asm(
+        xa_ecc_run_seq(A1, 1, 288, 288, Ops),
+        mov_rm(0, 4, 296),
+        sub_ri(0, 1),
+        mov_mr(4, 296, 0),
+        jcc("ne", ".Lpdbl_lp")
+    ),
+    A3 = xa_ecc_run_seq(A2, 1, 288, 288, [[copy, [p | 0], 0], [copy, [p | 32], 32], [copy, [p | 64], 64]]),
+    xa_ecc_fused_exit(A3, 320, 10).
 
-%% Emit `rt_p256_madd_hw(rdi = P, rsi = Q, rdx = neg, rcx = out_st)`: incomplete Jacobian mixed add P += +-Q,
-%% storing fixnum status `(z==0) | ((R==0) << 1)` at `[out_st]` (constant-time conditional negate, zero secret branches).
+%% Emit `rt_p256_madd_hw(rdi = P, rsi = Q, rdx = neg, rcx = out_st)`: incomplete Jacobian mixed add P += +-Q
+%% (Q affine 64 B), storing fixnum status `(z==0) | ((R==0) << 1)` at `[out_st]` (compact ~5.8 KB, zero L1i thrash).
 % local
 xa_rt_p256_madd_onto(Acc) ->
     A0 = xa_asm(
@@ -5306,10 +5924,8 @@ xa_rt_p256_madd_onto(Acc) ->
             264,
             [
                 [mul, 96, 0, 128],
-                [sqr, 160, 32],
-                [mul, 64, [p | 0], 128],
-                [sub, 160, 160, 96],
-                [dbl, 192, 64],
+                ['sqr-sub', 160, 32, 96],
+                ['mul-sdbl', 64, [p | 0], 128, 192],
                 [mul, 128, [p | 32], 96],
                 [sub, [p | 0], 160, 192],
                 [sub, 160, 64, [p | 0]],
@@ -5322,7 +5938,7 @@ xa_rt_p256_madd_onto(Acc) ->
         mov_mr(4, 280, 12)
     ),
     A5 = xa_asm(
-        xa_ecc_run_seq(A4, 1, 256, 264, [[mul, 160, 32, 160], [sub, [p | 32], 160, 128]]),
+        xa_ecc_run_seq(A4, 1, 256, 264, [['mul-sub', [p | 32], 32, 160, 128]]),
         mov_rm(8, 4, 280),
         mov_rr(9, 8),
         neg_r(9),
@@ -5510,25 +6126,33 @@ xa_ecc_lkp_exit(Acc) ->
         ret()
     ).
 
-%% Emit `rt_ecc_lookup_hw(rdi = dp, rsi = tp, rdx = c, rcx = e, r8 = k)`: constant-time AVX2 masked table lookup
-%% for `c = 2` (P-256) or `c = 3` (Ed25519) 32-byte slots across `e` entries; caller-saved registers only.
+%% Broadcast clamped index `r8` (`< n`, else `n`) into `ymm7`, zero `ymm8`, set `ymm9 = 1`, `ymm6 = 2` for unrolled AVX2 lookup.
 % local
-xa_rt_ecc_lookup_onto(Acc) ->
-    A0 = xa_asm(
-        Acc,
-        label("rt_ecc_lookup_hw"),
-        cmp_ri(2, 3),
-        jcc("e", ".Llkp_c3"),
-        cmp_ri(1, 8),
-        jcc("ne", ".Llkp_c2"),
-        mov_ri(10, 8),
-        cmp_ri(8, 8),
-        cmovcc("b", 10, 8)
-    ),
-    A1 = xa_aead_vx(
+xa_ecc_lkp_bcast(Acc, N) ->
+    xa_aead_vx(
         xa_aead_vex256(
             xa_aead_vx(
-                xa_aead_vx(xa_aead_vx(xa_ecc_vmovq(A0, 7, 10), 1, 1, 2, 0, 88, 7, 7, -1), 1, 1, 1, 8, 239, 8, 8, -1),
+                xa_aead_vx(
+                    xa_aead_vx(
+                        xa_ecc_vmovq(xa_asm(Acc, mov_ri(10, N), cmp_ri(8, N), cmovcc("b", 10, 8)), 7, 10),
+                        1,
+                        1,
+                        2,
+                        0,
+                        88,
+                        7,
+                        7,
+                        -1
+                    ),
+                    1,
+                    1,
+                    1,
+                    8,
+                    239,
+                    8,
+                    8,
+                    -1
+                ),
                 1,
                 1,
                 1,
@@ -5553,9 +6177,27 @@ xa_rt_ecc_lookup_onto(Acc) ->
         6,
         9,
         -1
+    ).
+
+%% Emit `rt_ecc_lookup_hw(rdi = dp, rsi = tp, rdx = c, rcx = e, r8 = k)`: constant-time AVX2 masked table lookup
+%% for `c = 2` (P-256) or `c = 3` (Ed25519) 32-byte slots across `e` entries; caller-saved registers only.
+% local
+xa_rt_ecc_lookup_onto(Acc) ->
+    A0 = xa_asm(
+        Acc,
+        label("rt_ecc_lookup_hw"),
+        cmp_ri(2, 3),
+        jcc("e", ".Llkp_c3"),
+        cmp_ri(1, 16),
+        jcc("e", ".Llkp_e16"),
+        cmp_ri(1, 8),
+        jcc("ne", ".Llkp_c2")
     ),
+    A1 = xa_ecc_lkp_bcast(A0, 8),
+    A1b = xa_asm(xa_ecc_lkp_exit(xa_ecc_lkp_c2e(A1, 0, 4)), label(".Llkp_e16")),
+    A1c = xa_ecc_lkp_bcast(A1b, 16),
     A2 = xa_asm(
-        xa_aead_vzeroall(xa_asm(xa_ecc_lkp_exit(xa_ecc_lkp_c2e8(A1, 0)), label(".Llkp_c2"))),
+        xa_aead_vzeroall(xa_asm(xa_ecc_lkp_exit(xa_ecc_lkp_c2e(A1c, 0, 8)), label(".Llkp_c2"))),
         xor_rr(9, 9),
         cmp_ri(1, 0),
         jcc("e", ".Llkp_st")

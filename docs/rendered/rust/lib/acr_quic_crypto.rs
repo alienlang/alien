@@ -451,8 +451,9 @@ pub mod acr_quic_crypto {
                 (cipher == cipher_chacha20_poly1305()))) ||
             (!(hp.len() == klen)) ||
             (pnoff < 1) ||
-            (al_wrap((pnoff + 20)) > end) ||
             (end > pkt.len()) ||
+            (end < 20) ||
+            (pnoff > al_wrap((end - 20))) ||
             (!((al_at(pkt, 0) & 128) == 0))) {
             None
         } else {
@@ -499,8 +500,9 @@ pub mod acr_quic_crypto {
                 (cipher == cipher_aes_256_gcm()) ||
                 (cipher == cipher_chacha20_poly1305()))) ||
             (pnoff < 1) ||
-            (al_wrap((pnoff + 20)) > end) ||
             (end > pkt.len()) ||
+            (end < 20) ||
+            (pnoff > al_wrap((end - 20))) ||
             (!((al_at(pkt, 0) & 128) == 0))) {
             None
         } else if ((cipher == cipher_aes_128_gcm()) && (hp_slot > 0) && al_truthy(&(secret_slot_live_p(hp_slot)))) {
@@ -632,8 +634,11 @@ pub mod acr_quic_crypto {
                         (
                             (pnoff >= 1) &&
                             (
-                                (al_wrap((pnoff + 20)) <= end) &&
-                                ((end <= pkt.len()) && al_eq(long, (!((al_at(pkt, 0) & 128) == 0))))
+                                (end <= pkt.len()) &&
+                                (
+                                    (end >= 20) &&
+                                    ((pnoff <= al_wrap((end - 20))) && al_eq(long, (!((al_at(pkt, 0) & 128) == 0))))
+                                )
                             )
                         )
                     )

@@ -48,7 +48,7 @@ def xa_air_rt_w1d_b2b_sigma_row_bytes(row, acc):
     else:
         return xa_air_rt_w1d_b2b_sigma_row_bytes(tail(row), cons(al_wrap((head(row) << 3)), acc))
 
-# Flatten all 12 RFC 7693 SIGMA rows into a 192-byte byte-offset table for `.rodata` (appended after IV at `iv+64`).
+# Flatten all 10 RFC 7693 SIGMA rows into a 160-byte byte-offset table for `.rodata` (appended after IV at `iv+64`).
 # local
 def xa_air_rt_w1d_b2b_sigma_bytes(rows, acc):
     if (rows is None):
@@ -56,7 +56,7 @@ def xa_air_rt_w1d_b2b_sigma_bytes(rows, acc):
     else:
         return xa_air_rt_w1d_b2b_sigma_bytes(tail(rows), xa_air_rt_w1d_b2b_sigma_row_bytes(head(rows), acc))
 
-# Static BLAKE2b and Argon2 data: 64-byte LE IV + 192-byte SIGMA byte-offset table at `iv+64`, and error messages.
+# Static BLAKE2b and Argon2 data: 64-byte LE IV + 160-byte SIGMA byte-offset table at `iv+64`, and error messages.
 def xa_air_rt_w1d_blake2b_data():
     return [
         [
@@ -82,7 +82,7 @@ def xa_air_rt_w1d_blake2b_data():
         ]
     ]
 
-# RFC 7693 Section 2.7 message-word permutation rows for rounds 0..11 (rows 10 and 11 repeat 0 and 1).
+# RFC 7693 Section 2.7 message-word permutation rows 0..9 (rounds 10 and 11 wrap to rows 0 and 1 in the loop).
 # local
 def xa_air_rt_w1d_b2b_sigma():
     return [
@@ -95,9 +95,7 @@ def xa_air_rt_w1d_b2b_sigma():
         [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
         [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
         [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
-        [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
-        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
-        [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3]
+        [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0]
     ]
 
 # Emit one RFC 7693 G(v, a, b, c, d, m[sig[jx]], m[sig[jy]]) quarter-round indexed by public round row `sp`.
@@ -201,8 +199,20 @@ def xa_air_rt_w1d_blake2b_compress_routine():
                 sym("while"),
                 [sym("<"), sym("r"), 12],
                 cons(sym("progn"), body),
-                [sym("set!"), sym("sp"), [sym("ptr+"), sym("sp"), 16]],
-                [sym("set!"), sym("r"), [sym("+"), sym("r"), 1]]
+                [sym("set!"), sym("r"), [sym("+"), sym("r"), 1]],
+                [
+                    sym("set!"),
+                    sym("sp"),
+                    [
+                        sym("ptr+"),
+                        sym("iv"),
+                        [
+                            sym("+"),
+                            64,
+                            [sym("shl"), [sym("select"), [sym("<"), sym("r"), 10], sym("r"), [sym("-"), sym("r"), 10]], 4]
+                        ]
+                    ]
+                ]
             ],
             [
                 sym("store"),

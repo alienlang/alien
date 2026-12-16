@@ -2065,6 +2065,30 @@ xa_air_rt_w1d_ecc_dispatch() ->
             [ret, [call, "rt_w1d_ecc_p384_op", w, sb, n, hw, ['+', cx, 32]]]
         ],
         [
+            'if',
+            ['==', op, 26],
+            [
+                'if',
+                ['and', ['==', f, 1], ['u<=', 220, n], ['u<=', ['+', d, 5], n]],
+                [progn, ['call-void', "rt_w1d_ecc_p256_vmul5", sb, ['+', sb, [shl, d, 3]], hw], [ret, 1]],
+                [ret, 0]
+            ]
+        ],
+        [
+            'if',
+            ['==', op, 27],
+            [
+                'if',
+                ['and', ['==', f, 1], ['u<=', ['+', d, 4], n], ['u<=', ['+', a, 4], n]],
+                [
+                    progn,
+                    ['call-void', "rt_w1d_p256_inv", ['+', sb, [shl, d, 3]], ['+', sb, [shl, a, 3]], hw, ['+', cx, 32]],
+                    [ret, 1]
+                ],
+                [ret, 0]
+            ]
+        ],
+        [
             'let*',
             [
                 [code, i64, [select, ['or', ['==', op, 8], ['==', op, 9]], 1, 0]],
@@ -2370,6 +2394,8 @@ xa_air_rt_w1d_ecc_vm_entry() ->
                             ['and', ['u>=', op, 17], ['u<=', op, 25]],
                             ['set!', cost, ['+', cost, [call, "rt_w1d_ecc_p384_fuel", w, op, c]]]
                         ],
+                        ['if', ['==', op, 26], ['set!', cost, ['+', cost, 24576]]],
+                        ['if', ['==', op, 27], ['set!', cost, ['+', cost, 1120]]],
                         [
                             'if',
                             [

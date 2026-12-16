@@ -921,9 +921,10 @@ function xaA64aeCbcmacIr(lbl: unknown): unknown {
     const __th_4 = xaA64C4(sym("ldr-x"), 12n, 15n, 16n, __th_3);
     const __th_5 = xaA64C4(sym("ldr-x"), 13n, 15n, 24n, __th_4);
     const __th_6 = xaA64C2(sym("lbl"), ".La_cm_lp", __th_5);
-    const __th_7 = xaA64C3(sym("cbz"), 13n, ".La_cm_dn", __th_6);
-    const __th_8 = xaA64C4(sym("ldr-q"), 1n, 12n, 0n, __th_7);
-    return xaA64C4(sym("v-eor"), 0n, 0n, 1n, __th_8);
+    const __th_7 = xaA64C3(sym("cmp-i"), 13n, 0n, __th_6);
+    const __th_8 = xaA64C3(sym("bcond"), "le", ".La_cm_dn", __th_7);
+    const __th_9 = xaA64C4(sym("ldr-q"), 1n, 12n, 0n, __th_8);
+    return xaA64C4(sym("v-eor"), 0n, 0n, 1n, __th_9);
   })();
   return reverse(
     (() => {

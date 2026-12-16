@@ -1158,6 +1158,132 @@
                                   (i64v-bytes-loop copy-lt   0 (len copy-lt)   (strbuf-new 40))))))
     (cons ok raw)))
 
+;; Encode 4 raw 64-bit unsigned limbs into `st` starting at lane `off` using 52-bit radix `pack` (avoiding 60-bit fixnum wrap).
+(def- p256-pack-be32 ((st i64-vec) (off i64) (be32 str)) -> i64-vec
+  ;; Pack big-endian 32-byte value into 5 radix-2^52 lanes at `off..off+4` (little-endian 52-bit limbs).
+  (let* ((w0 (bytes-u64-at be32 24)) (w1 (bytes-u64-at be32 16))
+         (w2 (bytes-u64-at be32 8))  (w3 (bytes-u64-at be32 0))
+         (b0 (u64-bswap w0)) (b1 (u64-bswap w1)) (b2 (u64-bswap w2)) (b3 (u64-bswap w3))
+         (m52 (u64 4503599627370495))
+         (l0 (u64->i64 (u64-and b0 m52)))
+         (l1 (u64->i64 (u64-and (u64-or (u64-shr b0 (u64 52)) (u64-shl b1 (u64 12))) m52)))
+         (l2 (u64->i64 (u64-and (u64-or (u64-shr b1 (u64 40)) (u64-shl b2 (u64 24))) m52)))
+         (l3 (u64->i64 (u64-and (u64-or (u64-shr b2 (u64 28)) (u64-shl b3 (u64 36))) m52)))
+         (l4 (u64->i64 (u64-shr b3 (u64 16)))))
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set st off l0) (fx+ off 1) l1)
+                                           (fx+ off 2) l2) (fx+ off 3) l3) (fx+ off 4) l4)))
+
+;; True iff two 5-lane radix-2^52 slots in `st` at `a` and `b` are equal.
+(def- p256-slot5-eq ((st i64-vec) (a i64) (b i64)) -> bool
+  (and (fx= (i64-vec-ref st a) (i64-vec-ref st b))
+       (fx= (i64-vec-ref st (fx+ a 1)) (i64-vec-ref st (fx+ b 1)))
+       (fx= (i64-vec-ref st (fx+ a 2)) (i64-vec-ref st (fx+ b 2)))
+       (fx= (i64-vec-ref st (fx+ a 3)) (i64-vec-ref st (fx+ b 3)))
+       (fx= (i64-vec-ref st (fx+ a 4)) (i64-vec-ref st (fx+ b 4)))))
+
+;; Verify one P-256 `op 27` (`p256-inv`) residue `be32` against the independent 12-mul Fermat addition chain
+;; (and `mont_mul(a, inv) == R mod P` for nonzero canonical residues, plus `d == a` in-place aliasing).
+(def- test-p256-inv-one ((code str) (n-ins i64) (be32 str) (canon-nz bool) (want-zero bool)) -> (pair bool str)
+  (let* ((st0 (p256-pack-be32 (i64-vec-make 64 0) 40 be32))
+         (st (i64-vec-ecc st0 code 0 (fx+ n-ins 4096)))
+         ;; Unpacked 5-lane outputs: 45..49 = op 27(a), 50..54 = Fermat(a), 55..59 = mont_mul(a, op27(a)), 35..39 = op27 in-place.
+         (ok-alias (p256-slot5-eq st 45 35))
+         (ok-val
+           (cond
+             (want-zero
+              (and (fx= (i64-vec-ref st 45) 0) (fx= (i64-vec-ref st 46) 0) (fx= (i64-vec-ref st 47) 0)
+                   (fx= (i64-vec-ref st 48) 0) (fx= (i64-vec-ref st 49) 0)))
+             (canon-nz
+              (and (p256-slot5-eq st 45 50)
+                   ;; Check mont_mul(a, op27(a)) == R mod P = 0x00000000fffffffe_ffffffffffffffff_ffffffff00000000_0000000000000001
+                   (p256-slot5-eq st 55 30)))
+             (t t)))
+         (dig (i64v-bytes-loop st 45 50 (strbuf-new 40))))
+    (cons (and ok-alias ok-val) dig)))
+
+;; Run `test-p256-inv-one` across a list of canonical hex residues, accumulating pass status and digest bytes.
+(def- p256-inv-canon-loop ((code str) (n-ins i64) (xs (list str)) (ok-acc bool) (sb !strbuf)) -> (pair bool str)
+  (if (null xs)
+    (cons ok-acc (strbuf-to-str sb))
+    (let ((r (test-p256-inv-one code n-ins (hx (car xs)) t nil)))
+      (p256-inv-canon-loop code n-ins (cdr xs) (and ok-acc (car r)) (strbuf-push-str! sb (cdr r))))))
+
+;; Run `test-p256-inv-one` across 32 SHA-256-derived canonical residues (< P by clearing top byte).
+(def- p256-inv-rnd-loop ((code str) (n-ins i64) (i i64) (ok-acc bool) (sb !strbuf)) -> (pair bool str)
+  (if (fx>= i 32)
+    (cons ok-acc (strbuf-to-str sb))
+    (let* ((h (sha256 (cat "p256-safegcd-kat-" (str i))))
+           (be (cat "\x00" (sub h 1 32)))
+           (r (test-p256-inv-one code n-ins be t nil)))
+      (p256-inv-rnd-loop code n-ins (fx+ i 1) (and ok-acc (car r)) (strbuf-push-str! sb (cdr r))))))
+
+;; Run P-256 `op 27` (`p256-inv`) KAT sweep (edge residues 0, 1, 2, p-1, p-2, p, 2^256-1, worst-case high-divstep
+;; patterns, and 32 pseudo-random residues) plus legacy `op 16` (`comb`, `e=1`, `d=196 < 200`) backward compatibility.
+(def- test-p256-safegcd-and-op16-compat () -> (pair bool str) !io
+  (let* ((w1 (lambda ((op sym) (d i64) (a i64) (b i64)) -> int (vm/ecc-w 1 op d a b 0 0)))
+         ;; Program:
+         ;;   lanes 0..3 = a (packed from 40..44), 4..7 = op27(a), 8..11 = Fermat(a), 12..15 = mont_mul(a, op27(a))
+         ;;   16..35 = scratch (t0..t4), 30..34 = R mod P (unpacked), 35..39 = op27(a) in-place alias,
+         ;;   45..49 = unpack(op27), 50..54 = unpack(Fermat), 55..59 = unpack(mont_mul(a, op27))
+         (ins (list (w1 'pack 0 40 0)
+                    (vm/ecc-w 1 'p256-inv 4 0 0 0 0)
+                    ;; Independent 12-mul Fermat addition chain: 8 = a^(P-2) mod P
+                    (w1 'sqr 16 0 1) (w1 'mul 16 16 0) (w1 'sqr 20 16 1) (w1 'mul 20 20 0)
+                    (w1 'sqr 24 20 3) (w1 'mul 24 24 20) (w1 'sqr 28 24 6) (w1 'mul 28 28 24)
+                    (w1 'sqr 24 28 3) (w1 'mul 24 24 20) (w1 'sqr 28 24 15) (w1 'mul 28 28 24)
+                    (w1 'sqr 32 28 2) (w1 'mul 32 32 16) (w1 'sqr 16 32 32) (w1 'mul 16 16 0)
+                    (w1 'sqr 16 16 128) (w1 'mul 16 16 32) (w1 'sqr 16 16 32) (w1 'mul 16 16 32)
+                    (w1 'sqr 16 16 30) (w1 'mul 16 16 28) (w1 'sqr 16 16 2) (w1 'mul 8 16 0)
+                    ;; Algebraic identity check: mont_mul(a, op27(a)) == R mod P
+                    (w1 'mul 12 0 4)
+                    (w1 'unpack 45 4 0) (w1 'unpack 50 8 0) (w1 'unpack 55 12 0)
+                    ;; In-place alias check: op27(d=0, a=0)
+                    (vm/ecc-w 1 'p256-inv 0 0 0 0 0) (w1 'unpack 35 0 0)
+                    ;; Unpack R mod P constant from data block 0 into lanes 30..34
+                    (vm/ecc-w 1 'ldc 16 0 0 1 0) (w1 'unpack 30 16 0)))
+         (code (vm/ecc-assemble (list (cons 'inv ins))
+                 (list (cons 'r1 (list (+ 1 (* 18446744069414584320 18446744073709551616)
+                                          (* 18446744073709551615 340282366920938463463374607431768211456)
+                                          (* 4294967294 6277101735386680763835789423207666416102355444464034512896)))))))
+         (n-ins (len ins))
+         ;; Edge cases + worst-case high-divstep patterns (Fibonacci/golden-ratio/alternating bits)
+         (p-hex "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff")
+         (pm1   "ffffffff00000001000000000000000000000000fffffffffffffffffffffffe")
+         (pm2   "ffffffff00000001000000000000000000000000fffffffffffffffffffffffd")
+         (max256 "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
+         (max256-red "00000000fffffffeffffffffffffffffffffffff000000000000000000000000")
+         (canon-cases
+           (list "0000000000000000000000000000000000000000000000000000000000000001"
+                 "0000000000000000000000000000000000000000000000000000000000000002"
+                 pm1 pm2
+                 "9e3779b97f4a7c15f39cc0605cedc8341082276bf3a27251f86c6a11d0c18e95"
+                 "61c8864680b583eb0c633f9fa31237cbef7dd8940c5d8dae079395ee2f3e716b"
+                 "5555555555555555555555555555555555555555555555555555555555555555"
+                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa9"
+                 "8000000000000000000000000000000000000000000000000000000000000001"
+                 "0000000000000000000000000000000080000000000000000000000000000001"))
+         (r0 (test-p256-inv-one code n-ins (hx "0000000000000000000000000000000000000000000000000000000000000000") nil t))
+         (rp (test-p256-inv-one code n-ins (hx p-hex) nil t))
+         (rmax (test-p256-inv-one code n-ins (hx max256) nil nil))
+         (rmax-r (test-p256-inv-one code n-ins (hx max256-red) t nil))
+         (rc (p256-inv-canon-loop code n-ins canon-cases t (strbuf-new 512)))
+         (rr (p256-inv-rnd-loop code n-ins 0 t (strbuf-new 1536)))
+         ;; Legacy `op 16` (`comb`, `e=1`, `d=196 < 200`) backward compatibility: 220-lane state, 8-entry table, scalar 3 at 196.
+         ;; Verify op 16 still runs original 4-bit vmul (NOT inversion!) and reads caller-supplied `q6` (lane 172 -> lane 24)
+         ;; while setting `P2.Z = c1` at lane 32 (and leaving lanes 41..43 zero).
+         (op16-code (vm/ecc-assemble (list (cons 'op16 (list (vm/ecc-w 1 'comb 196 0 0 0 1)))) nil))
+         (st16-0 (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 220 0) 84 1) 100 1) 172 424242) 196 3))
+         (st16 (i64-vec-ecc st16-0 op16-code 0 (fx+ 1 4096)))
+         (ok-op16 (and (fx= (i64-vec-ref st16 24) 424242)
+                       (fx= (i64-vec-ref st16 32) 1)
+                       (fx= (i64-vec-ref st16 41) 0) (fx= (i64-vec-ref st16 42) 0)
+                       (fx= (i64-vec-ref st16 43) 0)))
+         (ok (and (car r0) (car rp) (car rmax) (car rmax-r) (equal (cdr rmax) (cdr rmax-r))
+                  (car rc) (car rr) ok-op16))
+         (ok (chk ok "P-256 op 27 half-delta safegcd KAT sweep (0,1,2,p-1,p-2,p,2^256-1,32 rnd,alias) + legacy op 16 e=1 compat" t))
+         (raw (bytes-concat (list (cdr r0) (cdr rp) (cdr rmax) (cdr rc) (cdr rr)))))
+    (cons ok raw)))
+
 ;; Entry point running all C-WL1..C-WL6 vector, HW/portable AES, P-256 edge, and P-384 raw-VM regression suites.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
   (let* ((ok t)
@@ -1181,8 +1307,9 @@
          (fr (test-p384-raw-vm-field))
          (mr (test-p384-raw-vm-mulp))
          (cr-ov (test-ecc-cmov-overlap))
-         (ok (and (car fr) (car mr) (car cr-ov) ok))
-         (digest (cr/hex-encode (sha256 (cat (cdr fr) (cat (cdr mr) (cdr cr-ov))))))
+         (inv-r (test-p256-safegcd-and-op16-compat))
+         (ok (and (car fr) (car mr) (car cr-ov) (car inv-r) ok))
+         (digest (cr/hex-encode (sha256 (cat (cdr fr) (cat (cdr mr) (cat (cdr cr-ov) (cdr inv-r)))))))
          (aes-dig (cdr ar))
          (_d (print (cat "P384_VM_DIGEST=" digest)))
          (_a (print (cat "WL_AES_DIGEST=" aes-dig)))

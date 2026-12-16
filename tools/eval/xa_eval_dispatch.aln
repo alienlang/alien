@@ -239,6 +239,10 @@
     (bytes-chacha20-xor (xae-b-bytes-chacha20-xor arg-vals genv))
     (bytes-hkdf-sha256-expand (xae-b-bytes-hkdf-sha256-expand arg-vals genv))
     (bytes-hkdf-sha256-expand-label (xae-b-bytes-hkdf-sha256-expand-label arg-vals genv))
+    (bytes-hmac-sha384-init (xae-b-bytes-hmac-sha384-init arg-vals genv))
+    (bytes-hmac-sha384-mac (xae-b-bytes-hmac-sha384-mac arg-vals genv))
+    (bytes-aes128-ccm-star-seal (xae-b-bytes-aes128-ccm-star-seal arg-vals genv))
+    (bytes-aes128-ccm-star-open (xae-b-bytes-aes128-ccm-star-open arg-vals genv))
     (secret-slot-from-bytes (xae-b-secret-slot-from-bytes arg-vals genv))
     (secret-slot-len (xae-b-secret-slot-len arg-vals genv))
     (secret-slot-live-p (xae-b-secret-slot-live-p arg-vals genv))
@@ -401,6 +405,7 @@
       u64-and u64-or u64-xor u64-shl u64-shr u64-sar u64-rotl u64-rotr u64= u64< u64<= u64> u64>=
       sha256 hmac-sha256 bytes-sha256-slice bytes-chacha20-block bytes-chacha20-xor
       bytes-hkdf-sha256-expand bytes-hkdf-sha256-expand-label
+      bytes-hmac-sha384-init bytes-hmac-sha384-mac bytes-aes128-ccm-star-seal bytes-aes128-ccm-star-open
       secret-slot-from-bytes secret-slot-len secret-slot-live-p secret-slot-wipe!
       secret-slot-aes128-ecb secret-slot-aes256-ecb secret-slot-aes128-ecb-into secret-slot-aes256-ecb-into
       secret-slot-aes128-ecb-u64 secret-slot-aes128-hp-mask5)
@@ -417,6 +422,7 @@
 (def xae-lazy-pure-bi-p ((sym sym)) -> bool
   (case sym
     ((bytes-hkdf-sha256-expand bytes-hkdf-sha256-expand-label
+      bytes-hmac-sha384-init bytes-hmac-sha384-mac bytes-aes128-ccm-star-seal bytes-aes128-ccm-star-open
       secret-slot-from-bytes secret-slot-len secret-slot-live-p secret-slot-wipe!
       secret-slot-aes128-ecb secret-slot-aes256-ecb secret-slot-aes128-ecb-into secret-slot-aes256-ecb-into
       secret-slot-aes128-ecb-u64 secret-slot-aes128-hp-mask5) t)

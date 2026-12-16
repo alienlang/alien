@@ -719,6 +719,26 @@
   (if (not (fx= (length args) 4)) (xae-raise "bytes-hkdf-sha256-expand-label expects 4 arguments") nil)
   (bytes-hkdf-sha256-expand-label (nth 0 args) (nth 1 args) (nth 2 args) (nth 3 args)))
 
+;; Builtin handler for RFC 2104 bytes-hmac-sha384-init(key) -> 128-byte midstate.
+(def xae-b-bytes-hmac-sha384-init (args genv)
+  (if (not (fx= (length args) 1)) (xae-raise "bytes-hmac-sha384-init expects 1 argument") nil)
+  (bytes-hmac-sha384-init (nth 0 args)))
+
+;; Builtin handler for RFC 2104 bytes-hmac-sha384-mac(state128, msg) -> 48-byte MAC.
+(def xae-b-bytes-hmac-sha384-mac (args genv)
+  (if (not (fx= (length args) 2)) (xae-raise "bytes-hmac-sha384-mac expects 2 arguments") nil)
+  (bytes-hmac-sha384-mac (nth 0 args) (nth 1 args)))
+
+;; Builtin handler for RFC 3610 / IEEE 802.15.4 bytes-aes128-ccm-star-seal(key, nonce, aad, pt, tag-len).
+(def xae-b-bytes-aes128-ccm-star-seal (args genv)
+  (if (not (fx= (length args) 5)) (xae-raise "bytes-aes128-ccm-star-seal expects 5 arguments") nil)
+  (bytes-aes128-ccm-star-seal (nth 0 args) (nth 1 args) (nth 2 args) (nth 3 args) (nth 4 args)))
+
+;; Builtin handler for RFC 3610 / IEEE 802.15.4 bytes-aes128-ccm-star-open(key, nonce, aad, ct, tag-len).
+(def xae-b-bytes-aes128-ccm-star-open (args genv)
+  (if (not (fx= (length args) 5)) (xae-raise "bytes-aes128-ccm-star-open expects 5 arguments") nil)
+  (bytes-aes128-ccm-star-open (nth 0 args) (nth 1 args) (nth 2 args) (nth 3 args) (nth 4 args)))
+
 ;; Builtin handler for secret-slot-from-bytes(bytes).
 (def xae-b-secret-slot-from-bytes (args genv)
   (if (not (fx= (length args) 1)) (xae-raise "secret-slot-from-bytes expects 1 argument") nil)

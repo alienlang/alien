@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 191 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 192 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4798,12 +4798,13 @@ func xctRtZcKindP(kind string) bool {
 		alEqual(kind, "zc-shani") ||
 		alEqual(kind, "zc-ffi") ||
 		alEqual(kind, "hkdf") ||
+		alEqual(kind, "wl-crypto") ||
 		alEqual(kind, "sslot-ecb") ||
 		alEqual(kind, "sslot-ecb-word") ||
 		alEqual(kind, "sslot-ecb-into"))
 }
 
-// Dispatch ZC/HW/HKDF/SecretSlot-ECB runtime helper kinds from `xct-rt-apply`: `(values c result handled-p)`.
+// Dispatch ZC/HW/HKDF/SecretSlot-ECB/wireless-crypto runtime helper kinds from `xct-rt-apply`: `(values c result handled-p)`.
 func xctRtApplyZc(c XaiCfgMap, kind string, name string, args []any, site string, where string) any {
 	if alEqual(kind, "hw-probe") {
 		if (!(alTruthy(alGet(c, "rt-mode")))) {
@@ -4860,6 +4861,9 @@ func xctRtApplyZc(c XaiCfgMap, kind string, name string, args []any, site string
 	} else if alEqual(kind, "hkdf") {
 		c2, r := xctRtHkdf(c, name, args, site, where)
 		return alValues(c2, r, true)
+	} else if alEqual(kind, "wl-crypto") {
+		c2, r := xctRtWlCrypto(c, name, args, site, where)
+		return alValues(c2, r, true)
 	} else if alEqual(kind, "sslot-ecb") {
 		c2, r := xctRtSslotEcb(c, name, args, site, where)
 		return alValues(c2, r, true)
@@ -4872,10 +4876,17 @@ func xctRtApplyZc(c XaiCfgMap, kind string, name string, args []any, site string
 	}
 }
 
-// Validate exact AIR-L operand count before Level A dispatches native HKDF, SecretSlot-ECB, or `rt_ffi_zc_*` summaries.
+// Validate exact AIR-L operand count before Level A dispatches native HKDF, wireless crypto, SecretSlot-ECB, or `rt_ffi_zc_*`.
 func xctRtAirArityErr(name string, got int64) *string {
 	want := func() any {
-		if alEqual(name, "rt_b_bytes_hkdf_sha256_expand") {
+		if alEqual(name, "rt_b_bytes_hmac_sha384_init") {
+			return 1
+		} else if alEqual(name, "rt_b_bytes_hmac_sha384_mac") {
+			return 2
+		} else if (alEqual(name, "rt_b_bytes_aes128_ccm_star_seal") ||
+			alEqual(name, "rt_b_bytes_aes128_ccm_star_open")) {
+			return 5
+		} else if alEqual(name, "rt_b_bytes_hkdf_sha256_expand") {
 			return 3
 		} else if alEqual(name, "rt_b_bytes_hkdf_sha256_expand_label") {
 			return 4
@@ -4898,6 +4909,127 @@ func xctRtAirArityErr(name string, got int64) *string {
 		return alCat("arity mismatch for ", name, " (expected ", alStr(want), ", got ", alStr(got), ", fail closed)")
 	} else {
 		panic("non-exhaustive")
+	}
+}
+
+// CT summary for pure native `bytes-hmac-sha384-{init,mac}` (1/2 args) & `bytes-aes128-ccm-star-{seal,open}` (5 args).
+// Requires all string pointers, string lengths, and tag-len public; joins content taints into the fresh output string.
+func xctRtWlCrypto(c XaiCfgMap, name string, args []any, site string, where string) any {
+	if alEqual(name, "rt_b_bytes_hmac_sha384_init") {
+		a0 := xctArg(args, 0)
+		c1 := xctNeedPub(c, a0, alCat("key pointer passed to ", name), where)
+		ms, _ := xctRgReadMeta(c1, xctBaseIds(a0))
+		cs, _ := xctRgReadLoop(c1, xctBaseIds(a0), 16, nil, true)
+		return alValues(xctRgPut(
+			func() any { if alTruthy(ms) { return xctViol(c1, alCat(where, ": secret key length passed to ", name)) }; return c1 }(),
+			site,
+			nil,
+			cs,
+			nil,
+			"str",
+		), xctWithLn(xctPtrAv(site, "str"), alPut(map[any]any{}, 128, true)))
+	} else if alEqual(name, "rt_b_bytes_hmac_sha384_mac") {
+		a0 := xctArg(args, 0)
+		a1 := xctArg(args, 1)
+		c1 := xctNeedPub(
+			xctNeedPub(c, a0, alCat("midstate pointer passed to ", name), where),
+			a1,
+			alCat("message pointer passed to ", name),
+			where,
+		)
+		ms0, _ := xctRgReadMeta(c1, xctBaseIds(a0))
+		ms1, _ := xctRgReadMeta(c1, xctBaseIds(a1))
+		cs0, _ := xctRgReadLoop(c1, xctBaseIds(a0), 16, nil, true)
+		cs1, _ := xctRgReadLoop(c1, xctBaseIds(a1), 16, nil, true)
+		c2 := func() any { if alTruthy(ms0) { return xctViol(c1, alCat(where, ": secret midstate length passed to ", name)) }; return c1 }()
+		c3 := func() any { if alTruthy(ms1) { return xctViol(c2, alCat(where, ": secret message length passed to ", name)) }; return c2 }()
+		return alValues(xctRgPut(c3, site, nil, alOr(cs0, func() any { return cs1 }), nil, "str"), xctWithLn(xctPtrAv(site, "str"), alPut(map[any]any{}, 48, true)))
+	} else {
+		opn := alEqual(name, "rt_b_bytes_aes128_ccm_star_open")
+		a0 := xctArg(args, 0)
+		a1 := xctArg(args, 1)
+		a2 := xctArg(args, 2)
+		a3 := xctArg(args, 3)
+		a4 := xctArg(args, 4)
+		c1 := xctNeedPub(
+			xctNeedPub(
+				xctNeedPub(
+					xctNeedPub(
+						xctNeedPub(c, a0, alCat("key pointer passed to ", name), where),
+						a1,
+						alCat("nonce pointer passed to ", name),
+						where,
+					),
+					a2,
+					alCat("aad pointer passed to ", name),
+					where,
+				),
+				a3,
+				alCat(func() any { if alTruthy(opn) { return "ciphertext" }; return "plaintext" }(), " pointer passed to ", name),
+				where,
+			),
+			a4,
+			alCat("tag-len passed to ", name),
+			where,
+		)
+		i0 := xctBaseIds(a0)
+		i1 := xctBaseIds(a1)
+		i2 := xctBaseIds(a2)
+		i3 := xctBaseIds(a3)
+		tknown := alAnd(
+			xctKnownP(a4),
+			func() any {
+				return (((xctKo(a4) & 7) == 0) && (alShr(xctKo(a4), 3) >= 0) && (alShr(xctKo(a4), 3) <= 16))
+			},
+		)
+		tv := func() any { if alTruthy(tknown) { return alShr(xctKo(a4), 3) }; return 0 }()
+		ln := func() any {
+			if ((!alTruthy(opn)) && alTruthy(tknown) && (!(xctLn(a3) == nil))) {
+				return alMapFold(func(m any, n int64, _v any) any {
+					return alPut(m, alWrap((n + tv)), true)
+				}, map[any]any{}, xctLn(a3))
+			} else {
+				return nil
+			}
+		}()
+		ms0, _ := xctRgReadMeta(c1, i0)
+		ms1, _ := xctRgReadMeta(c1, i1)
+		ms2, _ := xctRgReadMeta(c1, i2)
+		ms3, _ := xctRgReadMeta(c1, i3)
+		cs0, _ := xctRgReadLoop(c1, i0, 16, nil, true)
+		cs1, _ := xctRgReadLoop(c1, i1, 16, nil, true)
+		cs2, _ := xctRgReadLoop(c1, i2, 16, nil, true)
+		cs3, _ := xctRgReadLoop(c1, i3, 16, nil, true)
+		ms := alOr(
+			ms0,
+			func() any {
+				return alOr(ms1, func() any { return alOr(ms2, func() any { return ms3 }) })
+			},
+		)
+		cs := alOr(
+			cs0,
+			func() any {
+				return alOr(cs1, func() any { return alOr(cs2, func() any { return cs3 }) })
+			},
+		)
+		c2 := xctRgPut(
+			func() any { if alTruthy(ms) { return xctViol(c1, alCat(where, ": secret string length passed to ", name)) }; return c1 }(),
+			site,
+			nil,
+			cs,
+			nil,
+			"str",
+		)
+		ret := func() any {
+			if (!alTruthy(opn)) {
+				return xctWithLn(xctPtrAv(site, "str"), ln)
+			} else if (alTruthy(tknown) && (tv == 0)) {
+				return xctWithLn(xctPtrAv(site, "str"), xctLn(a3))
+			} else {
+				return xctJoin(xctPtrAv(site, "str"), alPut(xctConst(7), 0, cs))
+			}
+		}()
+		return alValues(c2, ret)
 	}
 }
 

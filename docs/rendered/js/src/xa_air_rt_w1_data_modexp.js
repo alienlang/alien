@@ -3019,6 +3019,57 @@ function xaAirRtW1dEccDispatch() {
       ]
     ],
     [
+      sym("if"),
+      [sym("=="), sym("op"), 26n],
+      [
+        sym("if"),
+        [
+          sym("and"),
+          [sym("=="), sym("f"), 1n],
+          [sym("u<="), 220n, sym("n")],
+          [sym("u<="), [sym("+"), sym("d"), 5n], sym("n")]
+        ],
+        [
+          sym("progn"),
+          [
+            sym("call-void"),
+            "rt_w1d_ecc_p256_vmul5",
+            sym("sb"),
+            [sym("+"), sym("sb"), [sym("shl"), sym("d"), 3n]],
+            sym("hw")
+          ],
+          [sym("ret"), 1n]
+        ],
+        [sym("ret"), 0n]
+      ]
+    ],
+    [
+      sym("if"),
+      [sym("=="), sym("op"), 27n],
+      [
+        sym("if"),
+        [
+          sym("and"),
+          [sym("=="), sym("f"), 1n],
+          [sym("u<="), [sym("+"), sym("d"), 4n], sym("n")],
+          [sym("u<="), [sym("+"), sym("a"), 4n], sym("n")]
+        ],
+        [
+          sym("progn"),
+          [
+            sym("call-void"),
+            "rt_w1d_p256_inv",
+            [sym("+"), sym("sb"), [sym("shl"), sym("d"), 3n]],
+            [sym("+"), sym("sb"), [sym("shl"), sym("a"), 3n]],
+            sym("hw"),
+            [sym("+"), sym("cx"), 32n]
+          ],
+          [sym("ret"), 1n]
+        ],
+        [sym("ret"), 0n]
+      ]
+    ],
+    [
       sym("let*"),
       [
         [
@@ -3456,6 +3507,12 @@ function xaAirRtW1dEccVmEntry() {
                 [sym("+"), sym("cost"), [sym("call"), "rt_w1d_ecc_p384_fuel", sym("w"), sym("op"), sym("c")]]
               ]
             ],
+            [
+              sym("if"),
+              [sym("=="), sym("op"), 26n],
+              [sym("set!"), sym("cost"), [sym("+"), sym("cost"), 24576n]]
+            ],
+            [sym("if"), [sym("=="), sym("op"), 27n], [sym("set!"), sym("cost"), [sym("+"), sym("cost"), 1120n]]],
             [
               sym("if"),
               [
