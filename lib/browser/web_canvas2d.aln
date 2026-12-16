@@ -343,10 +343,12 @@
           ((res/Ok c1) (quad-steps-go c1 x0 y0 qx qy x1 y1 (fx+ k 1) steps))))))
 
   ;; Flatten quadraticCurveTo into 8 line segments charged directly against path_segs <= 4096.
+  ;; Per HTML Canvas 2D §4.12.5.1.8, ensures a subpath starts at (qx, qy) when no current point exists.
   (def canvas2d-quad-to ((c CanvasStateV16) (qx i64) (qy i64) (x1 i64) (y1 i64)) -> (res/Result CanvasStateV16 str)
     (if (or (not (coord-ok? qx)) (not (coord-ok? qy)) (not (coord-ok? x1)) (not (coord-ok? y1)))
       (res/Ok c)
-      (quad-steps-go c (canvasstatev16-cx c) (canvasstatev16-cy c) qx qy x1 y1 1 8)))
+      (let ((c0 (if (canvasstatev16-has-pt c) c (canvas2d-move-to c qx qy))))
+        (quad-steps-go c0 (canvasstatev16-cx c0) (canvasstatev16-cy c0) qx qy x1 y1 1 8))))
 
   (def- arc-steps-go ((c CanvasStateV16) (acx i64) (acy i64) (rad i64) (a0 i64) (da i64) (k i64) (steps i64)) -> (res/Result CanvasStateV16 str)
     (if (fx> k steps)
