@@ -202072,43 +202072,114 @@ gI U2 ^ !gI0 xA8w
             (xa-be-x64-written-gc-in-loop (cdr ivs) lo hi loc-map nonimm-slot-m wr-m)))
         (xa-be-x64-written-gc-in-loop (cdr ivs) lo hi loc-map nonimm-slot-m wr-m)))))
 
-;; Return dead `(gc-slot k)` locations (excluding callee-saved root slots) to scrub on an edge into a `"loop-header"` block,
-;; ONLY when full RA ran (`mode != 'fast`) and `[t-pos, loop-end)` has a GC safepoint and writes to a GC slot that may hold a heap pointer.
-(def xa-be-x64-backedge-scrub-locs (bref air-fn ctx)
+;; Collect `(dst-bid t-pos loop-end dblk)` entries for every `"loop-header"` block whose loop body has a safepoint/csp.
+(def- xa-be-x64-scrub-lh-scan (blks (i i64) (nb i64) blk-spans bjoin-m sps csps acc)
+  (if (fx>= i nb)
+    acc
+    (let* ((dblk (xa-air-v-blk-at blks i))
+           (battrs (xa-air-blk-attrs dblk))
+           (acc1 (if (not (and (pairp battrs) (xa-air-v-has-attr-p battrs "loop-header")))
+                   acc
+                   (let ((sp (get blk-spans i)))
+                     (if (null sp)
+                       acc
+                       (let* ((t-pos (car sp))
+                              (tgt-name (xa-air-blk-name dblk))
+                              (loop-end (xa-be-x64-loop-max-end blks 0 nb tgt-name t-pos blk-spans bjoin-m (cdr sp))))
+                         (if (or (xa-be-x64-has-sp-in-range-p sps t-pos loop-end)
+                                 (xa-be-x64-has-sp-in-range-p csps t-pos loop-end))
+                           (cons (list i t-pos loop-end dblk) acc)
+                           acc)))))))
+      (xa-be-x64-scrub-lh-scan blks (fx+ i 1) nb blk-spans bjoin-m sps csps acc1))))
+
+;; Populate `dst-bid -> slocs` for each qualifying loop header, reusing function-invariant `nonimm-m`.
+(def- xa-be-x64-scrub-lh-fill (lhs ivs loc-map vmap nonimm-m (k-roots i64) (n-gc i64) acc)
+  (if (null lhs)
+    acc
+    (let* ((ent (car lhs))
+           (dst-bid (nth 0 ent))
+           (t-pos (nth 1 ent))
+           (loop-end (nth 2 ent))
+           (dblk (nth 3 ent))
+           (wr-m (xa-be-x64-written-gc-in-loop ivs t-pos loop-end loc-map nonimm-m (map)))
+           (acc1 (if (fx= (map-len wr-m) 0)
+                   acc
+                   (let* ((live0 (xa-be-x64-live-gc-at-ivs ivs t-pos loc-map (map)))
+                          (live1 (xa-be-x64-live-gc-bparams (xa-air-blk-params dblk) vmap loc-map live0))
+                          (slocs (xa-be-x64-collect-dead-gc k-roots n-gc live1 wr-m nil)))
+                     (if (null slocs) acc (put acc dst-bid slocs))))))
+      (xa-be-x64-scrub-lh-fill (cdr lhs) ivs loc-map vmap nonimm-m k-roots n-gc acc1))))
+
+;; Precompute `dst-bid -> slocs` once per function (computing `imm-m` & `nonimm-m` at most once instead of per edge).
+(def xa-be-x64-backedge-scrub-map (air-fn ctx)
   (let* ((fr (at ctx 4))
          (ra-res (at ctx 5))
          (n-gc (xa-be-x64-fr-n-gc-ra fr))
          (k-roots (xa-list-len (xa-be-x64-fr-saved-roots fr))))
     (if (or (not (xa-be-x64-fr-counted-p fr)) (fx<= n-gc k-roots) (eq (xa-air-ra-res-mode ra-res) 'fast))
-      nil
+      (map)
+      (let* ((ivinfo (xa-air-ra-res-ivinfo ra-res))
+             (blk-spans (if (null ivinfo) nil (xa-air-ra-ivinfo-blk-spans ivinfo))))
+        (if (null blk-spans)
+          (map)
+          (let* ((blks (xa-air-fn-blocks air-fn))
+                 (nb (xa-air-v-nblks blks))
+                 (bjoin-m (if (fx> (vec-len ctx) 9) (at ctx 9) nil))
+                 (lhs (xa-be-x64-scrub-lh-scan blks 0 nb blk-spans bjoin-m
+                        (xa-air-ra-ivinfo-safepoints ivinfo) (xa-air-ra-ivinfo-csps ivinfo) nil)))
+            (if (null lhs)
+              (map)
+              (let* ((ivs (xa-air-ra-ivinfo-ivs ivinfo))
+                     (loc-map (at ctx 2))
+                     (vmap (at ctx 3))
+                     (imm-m (xa-be-x64-imm-vid-map air-fn vmap))
+                     (nonimm-m (xa-be-x64-nonimm-gc-slots ivs loc-map imm-m (map))))
+                (xa-be-x64-scrub-lh-fill lhs ivs loc-map vmap nonimm-m k-roots n-gc (map))))))))))
+
+;; Return dead `(gc-slot k)` locations (excluding callee-saved root slots) to scrub on an edge into a `"loop-header"` block,
+;; ONLY when full RA ran (`mode != 'fast`) and `[t-pos, loop-end)` has a GC safepoint and writes to a GC slot that may hold a heap pointer.
+(def xa-be-x64-backedge-scrub-locs (bref air-fn ctx)
+  (if (fx> (vec-len ctx) 16)
+    (let ((sm (at ctx 16)))
+      (if (or (null sm) (fx= (map-len sm) 0))
+        nil
+        (get sm (get (at ctx 7) (xa-air-v-op-arg1 bref)))))
+    (let* ((fr (at ctx 4))
+           (ra-res (at ctx 5))
+           (n-gc (xa-be-x64-fr-n-gc-ra fr))
+           (k-roots (xa-list-len (xa-be-x64-fr-saved-roots fr))))
+      (if (or (not (xa-be-x64-fr-counted-p fr)) (fx<= n-gc k-roots) (eq (xa-air-ra-res-mode ra-res) 'fast))
+        nil
       (let* ((tgt-name (xa-air-v-op-arg1 bref))
-             (dst-bid (get (at ctx 7) tgt-name))
-             (blks (xa-air-fn-blocks air-fn))
-             (dblk (xa-air-v-blk-at blks dst-bid))
-             (battrs (xa-air-blk-attrs dblk)))
-        (if (not (and (pairp battrs) (xa-air-v-has-attr-p battrs "loop-header")))
+             (dst-bid (get (at ctx 7) tgt-name)))
+        (if (null dst-bid)
           nil
-          (let* ((ivinfo (xa-air-ra-res-ivinfo ra-res))
-                 (blk-spans (if (null ivinfo) nil (xa-air-ra-ivinfo-blk-spans ivinfo)))
-                 (sp (if (null blk-spans) nil (get blk-spans dst-bid))))
-            (if (null sp)
+          (let* ((blks (xa-air-fn-blocks air-fn))
+                 (dblk (xa-air-v-blk-at blks dst-bid))
+                 (battrs (xa-air-blk-attrs dblk)))
+            (if (not (and (pairp battrs) (xa-air-v-has-attr-p battrs "loop-header")))
               nil
-              (let* ((t-pos (car sp))
-                     (bjoin-m (if (fx> (vec-len ctx) 9) (at ctx 9) nil))
-                     (loop-end (xa-be-x64-loop-max-end blks 0 (xa-air-v-nblks blks) tgt-name t-pos blk-spans bjoin-m (cdr sp))))
-                (if (not (or (xa-be-x64-has-sp-in-range-p (xa-air-ra-ivinfo-safepoints ivinfo) t-pos loop-end)
-                             (xa-be-x64-has-sp-in-range-p (xa-air-ra-ivinfo-csps ivinfo) t-pos loop-end)))
+              (let* ((ivinfo (xa-air-ra-res-ivinfo ra-res))
+                     (blk-spans (if (null ivinfo) nil (xa-air-ra-ivinfo-blk-spans ivinfo)))
+                     (sp (if (null blk-spans) nil (get blk-spans dst-bid))))
+                (if (null sp)
                   nil
-                  (let* ((ivs (xa-air-ra-ivinfo-ivs ivinfo))
-                         (loc-map (at ctx 2))
-                         (imm-m (xa-be-x64-imm-vid-map air-fn (at ctx 3)))
-                         (nonimm-m (xa-be-x64-nonimm-gc-slots ivs loc-map imm-m (map)))
-                         (wr-m (xa-be-x64-written-gc-in-loop ivs t-pos loop-end loc-map nonimm-m (map))))
-                    (if (fx= (map-len wr-m) 0)
+                  (let* ((t-pos (car sp))
+                         (bjoin-m (if (fx> (vec-len ctx) 9) (at ctx 9) nil))
+                         (loop-end (xa-be-x64-loop-max-end blks 0 (xa-air-v-nblks blks) tgt-name t-pos blk-spans bjoin-m (cdr sp))))
+                    (if (not (or (xa-be-x64-has-sp-in-range-p (xa-air-ra-ivinfo-safepoints ivinfo) t-pos loop-end)
+                                 (xa-be-x64-has-sp-in-range-p (xa-air-ra-ivinfo-csps ivinfo) t-pos loop-end)))
                       nil
-                      (let* ((live0 (xa-be-x64-live-gc-at-ivs ivs t-pos loc-map (map)))
-                             (live1 (xa-be-x64-live-gc-bparams (xa-air-blk-params dblk) (at ctx 3) loc-map live0)))
-                        (xa-be-x64-collect-dead-gc k-roots n-gc live1 wr-m nil)))))))))))))
+                      (let* ((ivs (xa-air-ra-ivinfo-ivs ivinfo))
+                             (loc-map (at ctx 2))
+                             (imm-m (xa-be-x64-imm-vid-map air-fn (at ctx 3)))
+                             (nonimm-m (xa-be-x64-nonimm-gc-slots ivs loc-map imm-m (map)))
+                             (wr-m (xa-be-x64-written-gc-in-loop ivs t-pos loop-end loc-map nonimm-m (map))))
+                        (if (fx= (map-len wr-m) 0)
+                          nil
+                          (let* ((live0 (xa-be-x64-live-gc-at-ivs ivs t-pos loc-map (map)))
+                                 (live1 (xa-be-x64-live-gc-bparams (xa-air-blk-params dblk) (at ctx 3) loc-map live0)))
+                            (xa-be-x64-collect-dead-gc k-roots n-gc live1 wr-m nil))))))))))))))))
 
 ;; Copy evacuated multi-value results out of GC staging slots into h.arena.exit destinations.
 (def xa-be-x64-move-stage-to-dsts (dsts idx argc fr loc-map vmap st)
@@ -224808,8 +224879,9 @@ gI U2 ^ !gI0 xA8w
          (ctx0 (vec fn-lbl-map data-map loc-map vmap fr ra-res blk-lbl-map bmap use-cnt-m bjoin-m
                  (xa-be-x64-ft-align-m (car layout) blks bmap (cdr layout))
                  (xa-be-leaf-ut-al-map (xa-air-ra-res-save-plan ra-res) (map))
-                 jtbl-blk-m td (xa-be-x64-nz-ctz-map air-l-fn) nil))
-         (ctx (vec-set ctx0 15 (xa-be-x64-rmw-map air-l-fn ctx0)))
+                 jtbl-blk-m td (xa-be-x64-nz-ctz-map air-l-fn) nil nil))
+         (ctx1 (vec-set ctx0 15 (xa-be-x64-rmw-map air-l-fn ctx0)))
+         (ctx (vec-set ctx1 16 (xa-be-x64-backedge-scrub-map air-l-fn ctx1)))
          (st0 (list nil nil (xa-dws-x64-reset cmod2)))
          (st1 (xa-be-x64-emit-prologue-opts fn-lbl entry-aliases noguard-p fr st0))
          (st2 (xa-be-x64-emit-entry-params-dm air-l-fn ra-res loc-map vmap fr target clo-self-vids data-map st1))
