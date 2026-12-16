@@ -21,35 +21,31 @@ xa_air_rt_w2s_guard_g_1() ->
                     locks,
                     [
                         progn,
-                        ['$x12', ['and', locks, 1], ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_perm_lock"]], 0, 0]],
-                        ['$x12', ['and', locks, 2], ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_sym_lock"]], 0, 0]],
-                        ['$x12', ['and', locks, 4], ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_l0_lock"]], 0, 0]],
-                        ['$x12', ['and', locks, 8], ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_l1_lock"]], 0, 0]],
-                        ['$x12', ['and', locks, 16], ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_ux_fd_lock"]], 0, 0]],
-                        [
-                            '$x12',
-                            ['and', locks, 32],
-                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_fut_lock"]], 0, 0]
-                        ],
-                        ['$x12', ['and', locks, 64], ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_peer_lock"]], 0, 0]]
+                        ['$x12', ['and', locks, 1], ['$x48', ['sym-addr', "rt_perm_lock"], 0, 0]],
+                        ['$x12', ['and', locks, 2], ['$x48', ['sym-addr', "rt_sym_lock"], 0, 0]],
+                        ['$x12', ['and', locks, 4], ['$x48', ['sym-addr', "rt_pool_l0_lock"], 0, 0]],
+                        ['$x12', ['and', locks, 8], ['$x48', ['sym-addr', "rt_pool_l1_lock"], 0, 0]],
+                        ['$x12', ['and', locks, 16], ['$x48', ['sym-addr', "rt_ux_fd_lock"], 0, 0]],
+                        ['$x12', ['and', locks, 32], ['$x48', ['sym-addr', "rt_pool_fut_lock"], 0, 0]],
+                        ['$x12', ['and', locks, 64], ['$x48', ['sym-addr', "rt_peer_lock"], 0, 0]]
                     ]
                 ],
-                [store, i64, ['i64->ptr', ['+', tc, 432]], 0, 0],
-                [store, i64, ['i64->ptr', ['+', tc, 440]], 0, 0],
-                [store, i64, ['i64->ptr', ['+', tc, 448]], 0, 0],
-                [store, i64, ['i64->ptr', ['+', tc, 456]], 0, 0],
-                [store, i64, ['i64->ptr', ['+', tc, 464]], 0, 0],
-                [store, i64, ['i64->ptr', ['+', tc, 472]], 0, 0],
-                [store, i64, ['i64->ptr', ['+', tc, 496]], 0, 0],
-                [store, i64, ['i64->ptr', ['+', tc, 504]], 0, 0],
-                [store, i64, ['i64->ptr', ['+', tc, 63400]], 0, 0],
-                [store, i64, ['i64->ptr', ['+', tc, 65528]], 0, 0],
+                ['$x45', ['+', tc, 432], 0, 0],
+                ['$x45', ['+', tc, 440], 0, 0],
+                ['$x45', ['+', tc, 448], 0, 0],
+                ['$x45', ['+', tc, 456], 0, 0],
+                ['$x45', ['+', tc, 464], 0, 0],
+                ['$x45', ['+', tc, 472], 0, 0],
+                ['$x45', ['+', tc, 496], 0, 0],
+                ['$x45', ['+', tc, 504], 0, 0],
+                ['$x45', ['+', tc, 63400], 0, 0],
+                ['$x45', ['+', tc, 65528], 0, 0],
                 [
                     '$x9',
                     [jht, ['$x6', ['+', tc, 69728], 0], jhsz, ['$x6', ['+', tc, 69736], 0]],
-                    [store, i64, ['i64->ptr', ['+', tc, 69728]], 0, 0],
-                    [store, i64, ['i64->ptr', ['+', tc, 69736]], 0, 0],
-                    [store, val, ['i64->ptr', ['+', tc, 69744]], 0, [nil]],
+                    ['$x45', ['+', tc, 69728], 0, 0],
+                    ['$x45', ['+', tc, 69736], 0, 0],
+                    ['$x50', ['+', tc, 69744], 0, [nil]],
                     ['$x12', jht, ['sys-void', munmap, jht, jhsz]]
                 ],
                 ['tc-store', 'is-major', 0],
@@ -76,16 +72,16 @@ xa_air_rt_w2s_guard_g_1() ->
                                 [[node, i64, [load, i64, ['i64->ptr', ['+', tc, 400]], 0]]],
                                 ['if', ['or', ['==', node, 0], ['==', node, stop_node]], [break]],
                                 ['if', ['!=', [load, i64, ['i64->ptr', ['+', node, 33554352]], 0], 1], [break]],
-                                [store, i64, ['i64->ptr', ['+', tc, 280]], 0, ['$x6', ['+', node, 33554360], 0]],
-                                [store, i64, ['i64->ptr', ['+', tc, 288]], 0, ['$x6', ['+', node, 33554368], 0]],
-                                [store, i64, ['i64->ptr', ['+', tc, 296]], 0, [load, i64, ['i64->ptr', ['+', node, 33554376]], 0]],
-                                [store, i64, ['i64->ptr', ['+', tc, 304]], 0, ['$x6', ['+', node, 33554384], 0]],
-                                [store, i64, ['i64->ptr', ['+', tc, 480]], 0, ['$x6', ['+', node, 33554392], 0]],
-                                [store, i64, ['i64->ptr', ['+', tc, 488]], 0, ['$x6', ['+', node, 33554400], 0]],
+                                ['$x45', ['+', tc, 280], 0, ['$x6', ['+', node, 33554360], 0]],
+                                ['$x45', ['+', tc, 288], 0, ['$x6', ['+', node, 33554368], 0]],
+                                ['$x45', ['+', tc, 296], 0, [load, i64, ['i64->ptr', ['+', node, 33554376]], 0]],
+                                ['$x45', ['+', tc, 304], 0, ['$x6', ['+', node, 33554384], 0]],
+                                ['$x45', ['+', tc, 480], 0, ['$x6', ['+', node, 33554392], 0]],
+                                ['$x45', ['+', tc, 488], 0, ['$x6', ['+', node, 33554400], 0]],
                                 [
                                     '$x9',
                                     [nxt, [load, i64, ['i64->ptr', ['+', node, 33554424]], 0]],
-                                    [store, i64, ['i64->ptr', ['+', tc, 400]], 0, nxt],
+                                    ['$x45', ['+', tc, 400], 0, nxt],
                                     ['sys-void', munmap, node, 33554432]
                                 ]
                             ]
@@ -100,8 +96,8 @@ xa_air_rt_w2s_guard_g_1() ->
                         maddr,
                         [
                             progn,
-                            [store, i64, ['i64->ptr', ['+', tc, 88]], 0, 0],
-                            [store, i64, ['i64->ptr', ['+', tc, 312]], 0, 0],
+                            ['$x45', ['+', tc, 88], 0, 0],
+                            ['$x45', ['+', tc, 312], 0, 0],
                             ['sys-void', munmap, maddr, msz]
                         ]
                     ]
@@ -109,18 +105,14 @@ xa_air_rt_w2s_guard_g_1() ->
                 [
                     '$x9',
                     [ebuf, ['$x6', ['+', tc, 65504], 0], esz, ['$x6', ['+', tc, 65512], 0]],
-                    [store, i64, ['i64->ptr', ['+', tc, 65504]], 0, 0],
-                    [store, i64, ['i64->ptr', ['+', tc, 65512]], 0, 0],
+                    ['$x45', ['+', tc, 65504], 0, 0],
+                    ['$x45', ['+', tc, 65512], 0, 0],
                     ['$x12', ebuf, ['sys-void', munmap, ebuf, esz]]
                 ],
                 [
                     '$x9',
                     [fdp1, ['$x6', ['+', tc, 65520], 0]],
-                    [
-                        '$x12',
-                        fdp1,
-                        [progn, [store, i64, ['i64->ptr', ['+', tc, 65520]], 0, 0], ['sys-void', close, ['-', fdp1, 1]]]
-                    ]
+                    ['$x12', fdp1, [progn, ['$x45', ['+', tc, 65520], 0, 0], ['sys-void', close, ['-', fdp1, 1]]]]
                 ],
                 [
                     '$x9',
@@ -136,11 +128,11 @@ xa_air_rt_w2s_guard_g_1() ->
                         pidx,
                         ['$x6', ['+', tc, 69688], 0]
                     ],
-                    [store, i64, ['i64->ptr', ['+', tc, 69656]], 0, 0],
-                    [store, i64, ['i64->ptr', ['+', tc, 69664]], 0, 0],
-                    [store, i64, ['i64->ptr', ['+', tc, 69672]], 0, 0],
-                    [store, i64, ['i64->ptr', ['+', tc, 69680]], 0, 0],
-                    [store, i64, ['i64->ptr', ['+', tc, 69688]], 0, 0],
+                    ['$x45', ['+', tc, 69656], 0, 0],
+                    ['$x45', ['+', tc, 69664], 0, 0],
+                    ['$x45', ['+', tc, 69672], 0, 0],
+                    ['$x45', ['+', tc, 69680], 0, 0],
+                    ['$x45', ['+', tc, 69688], 0, 0],
                     [
                         '$x12',
                         pout,
@@ -168,26 +160,22 @@ xa_air_rt_w2s_guard_g_1() ->
                 [
                     '$x9',
                     [fblk, [load, i64, ['i64->ptr', ['+', tc, 69696]], 0]],
-                    [store, i64, ['i64->ptr', ['+', tc, 69696]], 0, 0],
+                    ['$x45', ['+', tc, 69696], 0, 0],
                     [
                         while,
                         ['!=', fblk, 0],
                         [
                             '$x9',
                             [nxt_fblk, ['$x6', fblk, 72], fenv, ['$x6', fblk, 32]],
-                            [store, i64, ['i64->ptr', fblk], 72, 0],
-                            [
-                                '$x12',
-                                fenv,
-                                [progn, [store, i64, ['i64->ptr', fblk], 32, 0], ['call-void', "rt_w2p_msg_free", fenv]]
-                            ],
+                            ['$x45', fblk, 72, 0],
+                            ['$x12', fenv, [progn, ['$x45', fblk, 32, 0], ['call-void', "rt_w2p_msg_free", fenv]]],
                             [
                                 'let-mv',
                                 [[fenc, i64], [fok, i64]],
                                 [call, "rt_w2p_pool_try_enc", msg, 1],
-                                ['store-rel', i64, ['i64->ptr', fblk], 40, fenc]
+                                ['$x48', fblk, 40, fenc]
                             ],
-                            ['store-rel', i64, ['i64->ptr', fblk], 0, 3],
+                            ['$x48', fblk, 0, 3],
                             ['sys-void', futex, fblk, 129, 2147483647, 0, 0, 0],
                             ['call-void', "rt_w2p_fut_release_blk", fblk],
                             ['set!', fblk, nxt_fblk]
@@ -228,16 +216,16 @@ xa_air_rt_w2s_guard_g_2() ->
                         [[node, i64, [load, i64, ['i64->ptr', ['+', tc, 400]], 0]]],
                         ['if', ['or', ['==', node, 0], ['==', node, stop_node]], [break]],
                         ['if', ['!=', [load, i64, ['i64->ptr', ['+', node, 33554352]], 0], 1], [break]],
-                        [store, i64, ['i64->ptr', ['+', tc, 280]], 0, ['$x6', ['+', node, 33554360], 0]],
-                        [store, i64, ['i64->ptr', ['+', tc, 288]], 0, ['$x6', ['+', node, 33554368], 0]],
-                        [store, i64, ['i64->ptr', ['+', tc, 296]], 0, [load, i64, ['i64->ptr', ['+', node, 33554376]], 0]],
-                        [store, i64, ['i64->ptr', ['+', tc, 304]], 0, ['$x6', ['+', node, 33554384], 0]],
-                        [store, i64, ['i64->ptr', ['+', tc, 480]], 0, ['$x6', ['+', node, 33554392], 0]],
-                        [store, i64, ['i64->ptr', ['+', tc, 488]], 0, ['$x6', ['+', node, 33554400], 0]],
+                        ['$x45', ['+', tc, 280], 0, ['$x6', ['+', node, 33554360], 0]],
+                        ['$x45', ['+', tc, 288], 0, ['$x6', ['+', node, 33554368], 0]],
+                        ['$x45', ['+', tc, 296], 0, [load, i64, ['i64->ptr', ['+', node, 33554376]], 0]],
+                        ['$x45', ['+', tc, 304], 0, ['$x6', ['+', node, 33554384], 0]],
+                        ['$x45', ['+', tc, 480], 0, ['$x6', ['+', node, 33554392], 0]],
+                        ['$x45', ['+', tc, 488], 0, ['$x6', ['+', node, 33554400], 0]],
                         [
                             '$x9',
                             [nxt, [load, i64, ['i64->ptr', ['+', node, 33554424]], 0]],
-                            [store, i64, ['i64->ptr', ['+', tc, 400]], 0, nxt]
+                            ['$x45', ['+', tc, 400], 0, nxt]
                         ],
                         [
                             '$x9',
@@ -247,8 +235,8 @@ xa_air_rt_w2s_guard_g_2() ->
                                 maddr,
                                 [
                                     progn,
-                                    [store, i64, ['i64->ptr', ['+', tc, 88]], 0, 0],
-                                    [store, i64, ['i64->ptr', ['+', tc, 312]], 0, 0],
+                                    ['$x45', ['+', tc, 88], 0, 0],
+                                    ['$x45', ['+', tc, 312], 0, 0],
                                     ['sys-void', munmap, maddr, msz]
                                 ]
                             ]
@@ -261,8 +249,8 @@ xa_air_rt_w2s_guard_g_2() ->
                                 ebuf,
                                 [
                                     progn,
-                                    [store, i64, ['i64->ptr', ['+', tc, 65504]], 0, 0],
-                                    [store, i64, ['i64->ptr', ['+', tc, 65512]], 0, 0],
+                                    ['$x45', ['+', tc, 65504], 0, 0],
+                                    ['$x45', ['+', tc, 65512], 0, 0],
                                     ['sys-void', munmap, ebuf, esz]
                                 ]
                             ]
@@ -270,17 +258,13 @@ xa_air_rt_w2s_guard_g_2() ->
                         [
                             '$x9',
                             [fdp1, ['$x6', ['+', tc, 65520], 0]],
-                            [
-                                '$x12',
-                                fdp1,
-                                [progn, [store, i64, ['i64->ptr', ['+', tc, 65520]], 0, 0], ['sys-void', close, ['-', fdp1, 1]]]
-                            ]
+                            ['$x12', fdp1, [progn, ['$x45', ['+', tc, 65520], 0, 0], ['sys-void', close, ['-', fdp1, 1]]]]
                         ],
-                        [store, i64, ['i64->ptr', ['+', tc, 88]], 0, node],
-                        [store, i64, ['i64->ptr', ['+', tc, 312]], 0, 33554432],
-                        [store, i64, ['i64->ptr', ['+', tc, 448]], 0, 0],
-                        [store, i64, ['i64->ptr', ['+', tc, 472]], 0, 0],
-                        [store, i64, ['i64->ptr', ['+', tc, 65528]], 0, 0],
+                        ['$x45', ['+', tc, 88], 0, node],
+                        ['$x45', ['+', tc, 312], 0, 33554432],
+                        ['$x45', ['+', tc, 448], 0, 0],
+                        ['$x45', ['+', tc, 472], 0, 0],
+                        ['$x45', ['+', tc, 65528], 0, 0],
                         [
                             'let',
                             [[stash0, val, ['tc-load', 'root-stash']]],
@@ -306,8 +290,8 @@ xa_air_rt_w2s_guard_g_2() ->
                                 ]
                             ]
                         ],
-                        [store, i64, ['i64->ptr', ['+', tc, 88]], 0, 0],
-                        [store, i64, ['i64->ptr', ['+', tc, 312]], 0, 0],
+                        ['$x45', ['+', tc, 88], 0, 0],
+                        ['$x45', ['+', tc, 312], 0, 0],
                         ['sys-void', munmap, node, 33554432]
                     ]
                 ],
@@ -591,7 +575,7 @@ xa_air_rt_w2s_guard_g_3() ->
             '->',
             nil,
             [attrs, noguard, noreturn],
-            ['let', [[tc, i64, ['tc-load', base]]], [store, i64, ['i64->ptr', ['+', tc, 424]], 0, 1]],
+            ['let', [[tc, i64, ['tc-load', base]]], ['$x45', ['+', tc, 424], 0, 1]],
             [tailcall, "rt_fatal_str", [data, "rt_d_w2s_msg_sb_mem"]]
         ],
         [
@@ -739,9 +723,9 @@ xa_air_rt_w2s_guard_g_4() ->
                                     ['==', [load, i64, ['i64->ptr', ['+', tc, 122904]], 0], 0],
                                     ['or', ['==', sbm, 0], ['==', sbm, 3]]
                                 ],
-                                [store, i64, ['i64->ptr', ['+', tc, 123000]], 0, sz],
+                                ['$x45', ['+', tc, 123000], 0, sz],
                                 ['call-void', "rt_gc_entry"],
-                                [store, i64, ['i64->ptr', ['+', tc, 123000]], 0, 0],
+                                ['$x45', ['+', tc, 123000], 0, 0],
                                 [
                                     '$x8',
                                     [
@@ -759,7 +743,7 @@ xa_air_rt_w2s_guard_g_4() ->
                                     ['$x11', ['and', ['u>=', ng, cg], ['u<=', ng, lg], ['u<=', sz, nlim]], ['hp-set', ng], [ret, cg]]
                                 ]
                             ],
-                            ['if', ['==', sbm, 2], [store, i64, ['i64->ptr', tc], 408, ['hp-get']]],
+                            ['if', ['==', sbm, 2], ['$x45', tc, 408, ['hp-get']]],
                             [
                                 '$x9',
                                 [lp, [call, "rt_w2s_alloc_old_large", sz]],
@@ -877,7 +861,7 @@ xa_air_rt_w2s_guard_g_4() ->
             [[p, i64, [call, "rt_old_alloc", sz]]],
             ['if', ['==', p, 0], [ret, 0]],
             ['if', ['==', ['tc-load', 'non-main'], 2], [memset, ['i64->ptr', p], [trunc, i8, 0], sz]],
-            [store, i64, ['i64->ptr', p], 0, ['or', [shl, sz, 8], 16]],
+            ['$x45', p, 0, ['or', [shl, sz, 8], 16]],
             ['call-void', "rt_w2s_rem_push_obj", p],
             [
                 'let',
@@ -893,7 +877,7 @@ xa_air_rt_w2s_guard_g_4() ->
                             fl,
                             [load, i64, ['i64->ptr', ent], 16]
                         ],
-                        [store, i64, ['i64->ptr', ent], 16, ['or', fl, 2]]
+                        ['$x45', ent, 16, ['or', fl, 2]]
                     ]
                 ]
             ],
@@ -960,7 +944,7 @@ xa_air_rt_w2s_jev_g_1() ->
                         'if',
                         ['u>=', nbytes, left],
                         [progn, ['call-void', "rt_w2s_jev_memo_end"], ['call-void', "rt_sandbox_mem_err"]],
-                        [store, i64, ['i64->ptr', ['+', tc, 65528]], 0, ['-', left, nbytes]]
+                        ['$x45', ['+', tc, 65528], 0, ['-', left, nbytes]]
                     ]
                 ]
             ]
@@ -978,12 +962,12 @@ xa_air_rt_w2s_jev_g_1() ->
                 [
                     '$x11',
                     ['u>', d, 256],
-                    [store, i64, ['i64->ptr', ['+', tc, 448]], 0, 0],
+                    ['$x45', ['+', tc, 448], 0, 0],
                     ['call-void', "rt_w2s_jev_memo_end"],
                     ['call-void', "rt_fatal_str", [data, "rt_d_w2s_msg_depth"]],
                     [ret]
                 ],
-                [store, i64, ['i64->ptr', ['+', tc, 448]], 0, d]
+                ['$x45', ['+', tc, 448], 0, d]
             ]
         ],
         [
@@ -996,7 +980,7 @@ xa_air_rt_w2s_jev_g_1() ->
             [
                 '$x8',
                 [tc, ['tc-load', base], d, ['$x6', ['+', tc, 448], 0]],
-                ['if', ['>', d, 0], [store, i64, ['i64->ptr', ['+', tc, 448]], 0, ['-', d, 1]]]
+                ['if', ['>', d, 0], ['$x45', ['+', tc, 448], 0, ['-', d, 1]]]
             ]
         ],
         [
@@ -1009,10 +993,10 @@ xa_air_rt_w2s_jev_g_1() ->
             [
                 '$x8',
                 [tc, ['tc-load', base], ht, ['$x6', ['+', tc, 69728], 0], hbytes, ['$x6', ['+', tc, 69736], 0]],
-                [store, i64, ['i64->ptr', ['+', tc, 448]], 0, 0],
-                [store, i64, ['i64->ptr', ['+', tc, 69728]], 0, 0],
-                [store, i64, ['i64->ptr', ['+', tc, 69736]], 0, 0],
-                [store, val, ['i64->ptr', ['+', tc, 69744]], 0, [nil]],
+                ['$x45', ['+', tc, 448], 0, 0],
+                ['$x45', ['+', tc, 69728], 0, 0],
+                ['$x45', ['+', tc, 69736], 0, 0],
+                ['$x50', ['+', tc, 69744], 0, [nil]],
                 ['if', ['!=', ht, 0], ['sys-void', munmap, ht, hbytes]]
             ]
         ],
@@ -1069,7 +1053,7 @@ xa_air_rt_w2s_jev_g_1() ->
                         ],
                         ['set!', i, ['+', i, 1]]
                     ],
-                    [store, i64, ['i64->ptr', ht], 32, ep]
+                    ['$x45', ht, 32, ep]
                 ]
             ]
         ],
@@ -1164,15 +1148,15 @@ xa_air_rt_w2s_jev_g_2() ->
                         40,
                         0
                     ],
-                    [store, i64, ['i64->ptr', ['+', tc, 69728]], 0, m],
-                    [store, i64, ['i64->ptr', ['+', tc, 69736]], 0, 4096],
+                    ['$x45', ['+', tc, 69728], 0, m],
+                    ['$x45', ['+', tc, 69736], 0, 4096],
                     ['set!', ht, m],
                     [
                         'let*',
                         [[vp, i64, [call, "rt_alloc", 1040]], [vpp, ptr, ['i64->ptr', vp]], [i, i64, 0]],
                         ['$x3', vpp, 0, ['$x28', 1040, 8, 104], 8, 128],
                         [while, ['<', i, 128], [storex, val, vpp, i, 8, 16, [nil]], ['set!', i, ['+', i, 1]]],
-                        [store, val, ['i64->ptr', ['+', tc, 69744]], 0, ['i64->val', ['or', vp, 5]]]
+                        ['$x50', ['+', tc, 69744], 0, ['i64->val', ['or', vp, 5]]]
                     ]
                 ]
             ],
@@ -1214,8 +1198,8 @@ xa_air_rt_w2s_jev_g_2() ->
                             ],
                             ['set!', i, ['+', i, 1]]
                         ],
-                        [store, val, ['i64->ptr', ['+', tc, 69744]], 0, ['i64->val', ['or', nvp, 5]]],
-                        [store, i64, ['i64->ptr', ht], 24, nvcap]
+                        ['$x50', ['+', tc, 69744], 0, ['i64->val', ['or', nvp, 5]]],
+                        ['$x45', ht, 24, nvcap]
                     ]
                 ],
                 ['call-void', "rt_w2s_jev_memo_sync", ht],
@@ -1290,8 +1274,8 @@ xa_air_rt_w2s_jev_g_2() ->
                             ]
                         ],
                         ['sys-void', munmap, ht, old_bytes],
-                        [store, i64, ['i64->ptr', ['+', tc, 69728]], 0, nht],
-                        [store, i64, ['i64->ptr', ['+', tc, 69736]], 0, new_bytes],
+                        ['$x45', ['+', tc, 69728], 0, nht],
+                        ['$x45', ['+', tc, 69736], 0, new_bytes],
                         ['$x10', ht, nht, cap, new_cap]
                     ]
                 ],
@@ -1337,9 +1321,9 @@ xa_air_rt_w2s_jev_g_2() ->
                                     progn,
                                     ['call-void', "rt_rem_slot", ['+', vp, ['+', 16, [shl, vlen, 4]]], sk],
                                     ['call-void', "rt_rem_slot", ['+', vp, ['+', 24, [shl, vlen, 4]]], ['val->i64', ev_val]],
-                                    [store, i64, ['i64->ptr', ht], 16, ['+', vlen, 1]],
+                                    ['$x45', ht, 16, ['+', vlen, 1]],
                                     ['$x3', ['i64->ptr', slots], off, sk, ['+', off, 8], ['+', vlen, 1]],
-                                    [store, i64, ['i64->ptr', ht], 8, ['+', cnt, 1]],
+                                    ['$x45', ht, 8, ['+', cnt, 1]],
                                     [ret]
                                 ]
                             ],
@@ -1404,7 +1388,7 @@ xa_air_rt_w2s_jev_g_2() ->
                         'let*',
                         [[dst, i64, [call, "rt_alloc", totb]], [dv, val, ['i64->val', ['or', dst, 5]]]],
                         [memcpy, ['i64->ptr', dst], ['i64->ptr', obj0], totb],
-                        [store, val, ['i64->ptr', dst], 8, [nil]],
+                        ['$x50', dst, 8, [nil]],
                         ['call-void', "rt_w2s_jev_memo_put", v, dv],
                         [
                             'let*',
@@ -1998,7 +1982,7 @@ xa_air_rt_w2s_jev_g_5() ->
                             '$x9',
                             [nb, ['-', bud, 1]],
                             ['$x11', ['<=', nb, 0], ['call-void', "rt_w2s_jev_memo_end"], ['call-void', "rt_sandbox_mem_err"]],
-                            [store, i64, ['i64->ptr', ['+', tc, 472]], 0, nb]
+                            ['$x45', ['+', tc, 472], 0, nb]
                         ]
                     ]
                 ],
@@ -2181,14 +2165,14 @@ xa_air_rt_w2s_jev_g_5() ->
                         'let',
                         [[node, i64, [load, i64, ['i64->ptr', ['+', tc, 400]], 0]]],
                         ['if', ['or', ['==', node, 0], ['==', node, stop_node]], [break]],
-                        [store, i64, ['i64->ptr', ['+', tc, 448]], 0, 0],
-                        [store, i64, ['i64->ptr', ['+', tc, 472]], 0, 0],
-                        [store, i64, ['i64->ptr', ['+', tc, 65528]], 0, 0],
+                        ['$x45', ['+', tc, 448], 0, 0],
+                        ['$x45', ['+', tc, 472], 0, 0],
+                        ['$x45', ['+', tc, 65528], 0, 0],
                         ['set!', kept, [call, "rt_jit_evacuate_val", kept, node, ['+', node, 33554432]]],
                         [
                             '$x9',
                             [nxt, [load, i64, ['i64->ptr', ['+', node, 33554424]], 0]],
-                            [store, i64, ['i64->ptr', ['+', tc, 400]], 0, nxt],
+                            ['$x45', ['+', tc, 400], 0, nxt],
                             ['sys-void', munmap, node, 33554432]
                         ]
                     ]
@@ -2504,35 +2488,31 @@ xa_air_rt_w2s_sb_g_2() ->
                     locks,
                     [
                         progn,
-                        ['$x12', ['and', locks, 1], ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_perm_lock"]], 0, 0]],
-                        ['$x12', ['and', locks, 2], ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_sym_lock"]], 0, 0]],
-                        ['$x12', ['and', locks, 4], ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_l0_lock"]], 0, 0]],
-                        ['$x12', ['and', locks, 8], ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_l1_lock"]], 0, 0]],
-                        ['$x12', ['and', locks, 16], ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_ux_fd_lock"]], 0, 0]],
-                        [
-                            '$x12',
-                            ['and', locks, 32],
-                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_fut_lock"]], 0, 0]
-                        ],
-                        ['$x12', ['and', locks, 64], ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_peer_lock"]], 0, 0]]
+                        ['$x12', ['and', locks, 1], ['$x48', ['sym-addr', "rt_perm_lock"], 0, 0]],
+                        ['$x12', ['and', locks, 2], ['$x48', ['sym-addr', "rt_sym_lock"], 0, 0]],
+                        ['$x12', ['and', locks, 4], ['$x48', ['sym-addr', "rt_pool_l0_lock"], 0, 0]],
+                        ['$x12', ['and', locks, 8], ['$x48', ['sym-addr', "rt_pool_l1_lock"], 0, 0]],
+                        ['$x12', ['and', locks, 16], ['$x48', ['sym-addr', "rt_ux_fd_lock"], 0, 0]],
+                        ['$x12', ['and', locks, 32], ['$x48', ['sym-addr', "rt_pool_fut_lock"], 0, 0]],
+                        ['$x12', ['and', locks, 64], ['$x48', ['sym-addr', "rt_peer_lock"], 0, 0]]
                     ]
                 ],
-                [store, i64, ['i64->ptr', ['+', tc, 432]], 0, 0],
-                [store, i64, ['i64->ptr', ['+', tc, 440]], 0, 0],
-                [store, i64, ['i64->ptr', ['+', tc, 448]], 0, 0],
-                [store, i64, ['i64->ptr', ['+', tc, 456]], 0, 0],
-                [store, i64, ['i64->ptr', ['+', tc, 464]], 0, 0],
-                [store, i64, ['i64->ptr', ['+', tc, 472]], 0, 0],
-                [store, i64, ['i64->ptr', ['+', tc, 496]], 0, 0],
-                [store, i64, ['i64->ptr', ['+', tc, 504]], 0, 0],
-                [store, i64, ['i64->ptr', ['+', tc, 63400]], 0, 0],
-                [store, i64, ['i64->ptr', ['+', tc, 65528]], 0, 0],
+                ['$x45', ['+', tc, 432], 0, 0],
+                ['$x45', ['+', tc, 440], 0, 0],
+                ['$x45', ['+', tc, 448], 0, 0],
+                ['$x45', ['+', tc, 456], 0, 0],
+                ['$x45', ['+', tc, 464], 0, 0],
+                ['$x45', ['+', tc, 472], 0, 0],
+                ['$x45', ['+', tc, 496], 0, 0],
+                ['$x45', ['+', tc, 504], 0, 0],
+                ['$x45', ['+', tc, 63400], 0, 0],
+                ['$x45', ['+', tc, 65528], 0, 0],
                 [
                     '$x9',
                     [jht, ['$x6', ['+', tc, 69728], 0], jhsz, ['$x6', ['+', tc, 69736], 0]],
-                    [store, i64, ['i64->ptr', ['+', tc, 69728]], 0, 0],
-                    [store, i64, ['i64->ptr', ['+', tc, 69736]], 0, 0],
-                    [store, val, ['i64->ptr', ['+', tc, 69744]], 0, [nil]],
+                    ['$x45', ['+', tc, 69728], 0, 0],
+                    ['$x45', ['+', tc, 69736], 0, 0],
+                    ['$x50', ['+', tc, 69744], 0, [nil]],
                     ['$x12', jht, ['sys-void', munmap, jht, jhsz]]
                 ],
                 ['tc-store', 'is-major', 0],
@@ -2553,8 +2533,8 @@ xa_air_rt_w2s_sb_g_2() ->
                         maddr,
                         [
                             progn,
-                            [store, i64, ['i64->ptr', ['+', tc, 88]], 0, 0],
-                            [store, i64, ['i64->ptr', ['+', tc, 312]], 0, 0],
+                            ['$x45', ['+', tc, 88], 0, 0],
+                            ['$x45', ['+', tc, 312], 0, 0],
                             ['sys-void', munmap, maddr, msz]
                         ]
                     ]
@@ -2562,18 +2542,14 @@ xa_air_rt_w2s_sb_g_2() ->
                 [
                     '$x9',
                     [ebuf, ['$x6', ['+', tc, 65504], 0], esz, ['$x6', ['+', tc, 65512], 0]],
-                    [store, i64, ['i64->ptr', ['+', tc, 65504]], 0, 0],
-                    [store, i64, ['i64->ptr', ['+', tc, 65512]], 0, 0],
+                    ['$x45', ['+', tc, 65504], 0, 0],
+                    ['$x45', ['+', tc, 65512], 0, 0],
                     ['$x12', ebuf, ['sys-void', munmap, ebuf, esz]]
                 ],
                 [
                     '$x9',
                     [fdp1, ['$x6', ['+', tc, 65520], 0]],
-                    [
-                        '$x12',
-                        fdp1,
-                        [progn, [store, i64, ['i64->ptr', ['+', tc, 65520]], 0, 0], ['sys-void', close, ['-', fdp1, 1]]]
-                    ]
+                    ['$x12', fdp1, [progn, ['$x45', ['+', tc, 65520], 0, 0], ['sys-void', close, ['-', fdp1, 1]]]]
                 ]
             ]
         ]
@@ -2591,200 +2567,201 @@ xa_air_rt_w2s_sb_g_3() ->
         'if',
         ['!=', ['and', ['val->i64', fn_name], 7], 2],
         [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]
-    ], ['call-void', "rt_w2s_check_no_nul", fn_name], ['let', [
+    ], ['call-void', "rt_w2s_check_no_nul", fn_name], [
+        'let',
         [
-            comp_clo,
-            val,
             [
-                call,
-                "rt_w2s_host_export_cached",
-                8,
-                ['+', ['-', ['val->i64', [data, "rt_d_w2s_jit_comp"]], 2], 16]
+                comp_clo,
+                val,
+                [
+                    call,
+                    "rt_w2s_host_export_cached",
+                    8,
+                    ['+', ['-', ['val->i64', [data, "rt_d_w2s_jit_comp"]], 2], 16]
+                ]
             ]
-        ]
-    ], [
-        '$x11',
-        ['==', ['val->i64', comp_clo], 0],
-        ['call-void', "rt_fatal_str", [data, "rt_d_w2s_msg_nojit"]],
-        [ret, [nil]]
-    ], [
-        '$x8',
-        [
-            tc,
-            ['tc-load', base],
-            sb0,
-            ['tc-load', sandbox],
-            saved_jrs,
-            [load, i64, ['i64->ptr', ['+', tc, 280]], 0],
-            saved_jre,
-            [load, i64, ['i64->ptr', ['+', tc, 288]], 0],
-            saved_exp,
-            [load, i64, ['i64->ptr', ['+', tc, 296]], 0],
-            saved_ini,
-            [load, i64, ['i64->ptr', ['+', tc, 304]], 0],
-            saved_480,
-            [load, i64, ['i64->ptr', ['+', tc, 480]], 0],
-            saved_488,
-            [load, i64, ['i64->ptr', ['+', tc, 488]], 0],
-            saved_chain,
-            [load, i64, ['i64->ptr', ['+', tc, 400]], 0],
-            jit_buf,
-            [call, "rt_w2s_jit_acquire"]
         ],
         [
             '$x11',
-            ['<=', jit_buf, 0],
-            ['call-void', "rt_fatal_str", [data, "rt_d_w2s_msg_jit_oom"]],
+            ['==', ['val->i64', comp_clo], 0],
+            ['call-void', "rt_fatal_str", [data, "rt_d_w2s_msg_nojit"]],
             [ret, [nil]]
         ],
-        [store, i64, ['i64->ptr', ['+', jit_buf, 33554352]], 0, ['if', ['==', sb0, 3], 1, 0]],
-        [store, i64, ['i64->ptr', ['+', jit_buf, 33554360]], 0, saved_jrs],
-        [store, i64, ['i64->ptr', ['+', jit_buf, 33554368]], 0, saved_jre],
-        [store, i64, ['i64->ptr', ['+', jit_buf, 33554376]], 0, saved_exp],
-        [store, i64, ['i64->ptr', ['+', jit_buf, 33554384]], 0, saved_ini],
-        [store, i64, ['i64->ptr', ['+', jit_buf, 33554392]], 0, saved_480],
-        [store, i64, ['i64->ptr', ['+', jit_buf, 33554400]], 0, saved_488],
-        [store, i64, ['i64->ptr', ['+', jit_buf, 33554408]], 0, 0],
-        [store, i64, ['i64->ptr', ['+', jit_buf, 33554416]], 0, 0],
-        [store, i64, ['i64->ptr', ['+', jit_buf, 33554424]], 0, saved_chain],
-        [store, i64, ['i64->ptr', ['+', tc, 400]], 0, jit_buf],
         [
-            'let*',
+            '$x8',
             [
-                [symalist, val, [call, "rt_build_jit_symalist"]],
-                [
-                    cargs,
-                    val,
-                    [
-                        call,
-                        "rt_b_cons",
-                        forms,
-                        [call, "rt_b_cons", symalist, [call, "rt_b_cons", ['i64->val', [shl, jit_buf, 3]], [nil]]]
-                    ]
-                ],
-                [pkg, val, [call, "rt_apply_list", comp_clo, cargs]]
+                tc,
+                ['tc-load', base],
+                sb0,
+                ['tc-load', sandbox],
+                saved_jrs,
+                [load, i64, ['i64->ptr', ['+', tc, 280]], 0],
+                saved_jre,
+                [load, i64, ['i64->ptr', ['+', tc, 288]], 0],
+                saved_exp,
+                [load, i64, ['i64->ptr', ['+', tc, 296]], 0],
+                saved_ini,
+                [load, i64, ['i64->ptr', ['+', tc, 304]], 0],
+                saved_480,
+                [load, i64, ['i64->ptr', ['+', tc, 480]], 0],
+                saved_488,
+                [load, i64, ['i64->ptr', ['+', tc, 488]], 0],
+                saved_chain,
+                [load, i64, ['i64->ptr', ['+', tc, 400]], 0],
+                jit_buf,
+                [call, "rt_w2s_jit_acquire"]
             ],
             [
-                'let-mv',
-                [[init_fn, i64], [jit_exp, i64], [r_start, i64], [r_end, i64]],
-                [call, "rt_w2s_install_jit", jit_buf, pkg],
+                '$x11',
+                ['<=', jit_buf, 0],
+                ['call-void', "rt_fatal_str", [data, "rt_d_w2s_msg_jit_oom"]],
+                [ret, [nil]]
+            ],
+            ['$x45', ['+', jit_buf, 33554352], 0, ['if', ['==', sb0, 3], 1, 0]],
+            ['$x45', ['+', jit_buf, 33554360], 0, saved_jrs],
+            ['$x45', ['+', jit_buf, 33554368], 0, saved_jre],
+            ['$x45', ['+', jit_buf, 33554376], 0, saved_exp],
+            ['$x45', ['+', jit_buf, 33554384], 0, saved_ini],
+            ['$x45', ['+', jit_buf, 33554392], 0, saved_480],
+            ['$x45', ['+', jit_buf, 33554400], 0, saved_488],
+            ['$x45', ['+', jit_buf, 33554408], 0, 0],
+            ['$x45', ['+', jit_buf, 33554416], 0, 0],
+            ['$x45', ['+', jit_buf, 33554424], 0, saved_chain],
+            ['$x45', ['+', tc, 400], 0, jit_buf],
+            [
+                'let*',
                 [
-                    '$x13',
-                    init_fn,
+                    [symalist, val, [call, "rt_build_jit_symalist"]],
                     [
-                        progn,
-                        [store, i64, ['i64->ptr', ['+', tc, 400]], 0, saved_chain],
-                        ['call-void', "rt_w2s_jit_release", jit_buf],
-                        ['call-void', "rt_fatal_str", [data, "rt_d_w2s_msg_jit_oom"]],
-                        [ret, [nil]]
-                    ]
+                        cargs,
+                        val,
+                        [
+                            call,
+                            "rt_b_cons",
+                            forms,
+                            [call, "rt_b_cons", symalist, [call, "rt_b_cons", ['i64->val', [shl, jit_buf, 3]], [nil]]]
+                        ]
+                    ],
+                    [pkg, val, [call, "rt_apply_list", comp_clo, cargs]]
                 ],
                 [
-                    '$x9',
-                    [saved_ct, ['tc-load', 'catch-top'], saved_224, ['$x6', ['+', tc, 224], 0]],
-                    [
-                        '$x12',
-                        saved_ct,
-                        [
-                            '$x9',
-                            [rec, ['+', saved_ct, 32]],
-                            [
-                                'if',
-                                ['==', rec, ['+', tc, 63392]],
-                                ['set!', rec, ['+', tc, 66624]],
-                                [
-                                    '$x11',
-                                    ['u>=', rec, ['+', tc, 69632]],
-                                    [store, i64, ['i64->ptr', ['+', tc, 400]], 0, saved_chain],
-                                    ['call-void', "rt_w2s_jit_release", jit_buf],
-                                    ['call-void', "rt_err_catch_depth"],
-                                    [ret, [nil]]
-                                ]
-                            ],
-                            [
-                                'let',
-                                [[rp, ptr, ['i64->ptr', rec]]],
-                                [
-                                    '$x3',
-                                    rp,
-                                    0,
-                                    saved_ct,
-                                    8,
-                                    ['fp-get'],
-                                    16,
-                                    ['ptr->i64', [alloca, 8]],
-                                    24,
-                                    ['sym-addr', "rt_bad_ret"]
-                                ],
-                                ['tc-store', 'catch-top', rec]
-                            ]
-                        ]
-                    ],
+                    'let-mv',
+                    [[init_fn, i64], [jit_exp, i64], [r_start, i64], [r_end, i64]],
+                    [call, "rt_w2s_install_jit", jit_buf, pkg],
                     [
                         '$x13',
-                        saved_480,
+                        init_fn,
                         [
                             progn,
-                            [store, i64, ['i64->ptr', ['+', tc, 480]], 0, saved_jrs],
-                            [store, i64, ['i64->ptr', ['+', tc, 488]], 0, saved_jre]
+                            ['$x45', ['+', tc, 400], 0, saved_chain],
+                            ['call-void', "rt_w2s_jit_release", jit_buf],
+                            ['call-void', "rt_fatal_str", [data, "rt_d_w2s_msg_jit_oom"]],
+                            [ret, [nil]]
                         ]
                     ],
-                    [store, i64, ['i64->ptr', ['+', tc, 280]], 0, r_start],
-                    [store, i64, ['i64->ptr', ['+', tc, 288]], 0, r_end],
-                    [store, i64, ['i64->ptr', ['+', tc, 296]], 0, jit_exp],
-                    [store, i64, ['i64->ptr', ['+', tc, 304]], 0, init_fn],
                     [
-                        'let',
-                        [['_init_ign', val, ['call-rt', "rt_jit_invoke_tramp", init_fn, 0, 0, 0, 0, 0, 0]]],
+                        '$x9',
+                        [saved_ct, ['tc-load', 'catch-top'], saved_224, ['$x6', ['+', tc, 224], 0]],
+                        [
+                            '$x12',
+                            saved_ct,
+                            [
+                                '$x9',
+                                [rec, ['+', saved_ct, 32]],
+                                [
+                                    'if',
+                                    ['==', rec, ['+', tc, 63392]],
+                                    ['set!', rec, ['+', tc, 66624]],
+                                    [
+                                        '$x11',
+                                        ['u>=', rec, ['+', tc, 69632]],
+                                        ['$x45', ['+', tc, 400], 0, saved_chain],
+                                        ['call-void', "rt_w2s_jit_release", jit_buf],
+                                        ['call-void', "rt_err_catch_depth"],
+                                        [ret, [nil]]
+                                    ]
+                                ],
+                                [
+                                    'let',
+                                    [[rp, ptr, ['i64->ptr', rec]]],
+                                    [
+                                        '$x3',
+                                        rp,
+                                        0,
+                                        saved_ct,
+                                        8,
+                                        ['fp-get'],
+                                        16,
+                                        ['ptr->i64', [alloca, 8]],
+                                        24,
+                                        ['sym-addr', "rt_bad_ret"]
+                                    ],
+                                    ['tc-store', 'catch-top', rec]
+                                ]
+                            ]
+                        ],
+                        [
+                            '$x13',
+                            saved_480,
+                            [progn, ['$x45', ['+', tc, 480], 0, saved_jrs], ['$x45', ['+', tc, 488], 0, saved_jre]]
+                        ],
+                        ['$x45', ['+', tc, 280], 0, r_start],
+                        ['$x45', ['+', tc, 288], 0, r_end],
+                        ['$x45', ['+', tc, 296], 0, jit_exp],
+                        ['$x45', ['+', tc, 304], 0, init_fn],
                         [
                             'let',
-                            [[fn_clo, val, [call, "rt_find_export", jit_exp, ['+', ['-', ['val->i64', fn_name], 2], 16]]]],
-                            [
-                                '$x13',
-                                ['val->i64', fn_clo],
-                                [
-                                    progn,
-                                    ['tc-store', 'catch-top', saved_ct],
-                                    [store, i64, ['i64->ptr', ['+', tc, 224]], 0, saved_224],
-                                    ['tc-store', 'mv-count', 0],
-                                    [store, i64, ['i64->ptr', ['+', tc, 280]], 0, saved_jrs],
-                                    [store, i64, ['i64->ptr', ['+', tc, 288]], 0, saved_jre],
-                                    [store, i64, ['i64->ptr', ['+', tc, 296]], 0, saved_exp],
-                                    [store, i64, ['i64->ptr', ['+', tc, 304]], 0, saved_ini],
-                                    [store, i64, ['i64->ptr', ['+', tc, 480]], 0, saved_480],
-                                    [store, i64, ['i64->ptr', ['+', tc, 488]], 0, saved_488],
-                                    [store, i64, ['i64->ptr', ['+', tc, 400]], 0, saved_chain],
-                                    ['call-void', "rt_w2s_jit_release", jit_buf],
-                                    ['call-void', "rt_fatal_str", [data, "rt_d_w2s_msg_notfound"]],
-                                    [ret, [nil]]
-                                ]
-                            ],
+                            [['_init_ign', val, ['call-rt', "rt_jit_invoke_tramp", init_fn, 0, 0, 0, 0, 0, 0]]],
                             [
                                 'let',
-                                [[raw_res, val, [call, "rt_apply_list", fn_clo, args]]],
-                                ['tc-store', 'catch-top', saved_ct],
-                                [store, i64, ['i64->ptr', ['+', tc, 224]], 0, saved_224],
-                                ['tc-store', 'mv-count', 0],
+                                [[fn_clo, val, [call, "rt_find_export", jit_exp, ['+', ['-', ['val->i64', fn_name], 2], 16]]]],
                                 [
-                                    'let*',
+                                    '$x13',
+                                    ['val->i64', fn_clo],
                                     [
-                                        [ev_res, val, [call, "rt_jit_evacuate_val", raw_res, jit_buf, ['+', jit_buf, 33554432]]],
-                                        [stash0, val, ['tc-load', 'root-stash']]
-                                    ],
+                                        progn,
+                                        ['tc-store', 'catch-top', saved_ct],
+                                        ['$x45', ['+', tc, 224], 0, saved_224],
+                                        ['tc-store', 'mv-count', 0],
+                                        ['$x45', ['+', tc, 280], 0, saved_jrs],
+                                        ['$x45', ['+', tc, 288], 0, saved_jre],
+                                        ['$x45', ['+', tc, 296], 0, saved_exp],
+                                        ['$x45', ['+', tc, 304], 0, saved_ini],
+                                        ['$x45', ['+', tc, 480], 0, saved_480],
+                                        ['$x45', ['+', tc, 488], 0, saved_488],
+                                        ['$x45', ['+', tc, 400], 0, saved_chain],
+                                        ['call-void', "rt_w2s_jit_release", jit_buf],
+                                        ['call-void', "rt_fatal_str", [data, "rt_d_w2s_msg_notfound"]],
+                                        [ret, [nil]]
+                                    ]
+                                ],
+                                [
+                                    'let',
+                                    [[raw_res, val, [call, "rt_apply_list", fn_clo, args]]],
+                                    ['tc-store', 'catch-top', saved_ct],
+                                    ['$x45', ['+', tc, 224], 0, saved_224],
+                                    ['tc-store', 'mv-count', 0],
                                     [
-                                        'if',
-                                        ['!=', ['val->i64', stash0], 7],
-                                        ['tc-store', 'root-stash', [call, "rt_jit_evacuate_val", stash0, jit_buf, ['+', jit_buf, 33554432]]]
-                                    ],
-                                    [store, i64, ['i64->ptr', ['+', tc, 280]], 0, saved_jrs],
-                                    [store, i64, ['i64->ptr', ['+', tc, 288]], 0, saved_jre],
-                                    [store, i64, ['i64->ptr', ['+', tc, 296]], 0, saved_exp],
-                                    [store, i64, ['i64->ptr', ['+', tc, 304]], 0, saved_ini],
-                                    [store, i64, ['i64->ptr', ['+', tc, 480]], 0, saved_480],
-                                    [store, i64, ['i64->ptr', ['+', tc, 488]], 0, saved_488],
-                                    [store, i64, ['i64->ptr', ['+', tc, 400]], 0, saved_chain],
-                                    ['call-void', "rt_w2s_jit_release", jit_buf],
-                                    [ret, ev_res]
+                                        'let*',
+                                        [
+                                            [ev_res, val, [call, "rt_jit_evacuate_val", raw_res, jit_buf, ['+', jit_buf, 33554432]]],
+                                            [stash0, val, ['tc-load', 'root-stash']]
+                                        ],
+                                        [
+                                            'if',
+                                            ['!=', ['val->i64', stash0], 7],
+                                            ['tc-store', 'root-stash', [call, "rt_jit_evacuate_val", stash0, jit_buf, ['+', jit_buf, 33554432]]]
+                                        ],
+                                        ['$x45', ['+', tc, 280], 0, saved_jrs],
+                                        ['$x45', ['+', tc, 288], 0, saved_jre],
+                                        ['$x45', ['+', tc, 296], 0, saved_exp],
+                                        ['$x45', ['+', tc, 304], 0, saved_ini],
+                                        ['$x45', ['+', tc, 480], 0, saved_480],
+                                        ['$x45', ['+', tc, 488], 0, saved_488],
+                                        ['$x45', ['+', tc, 400], 0, saved_chain],
+                                        ['call-void', "rt_w2s_jit_release", jit_buf],
+                                        [ret, ev_res]
+                                    ]
                                 ]
                             ]
                         ]
@@ -2792,7 +2769,7 @@ xa_air_rt_w2s_sb_g_3() ->
                 ]
             ]
         ]
-    ]]], [
+    ]], [
         routine,
         "rt_w2s_jit_cli_cleanup",
         nil,
@@ -2805,16 +2782,16 @@ xa_air_rt_w2s_sb_g_3() ->
             [
                 '$x11',
                 ['and', ['!=', node, 0], ['==', [load, i64, ['i64->ptr', ['+', node, 33554352]], 0], 2]],
-                [store, i64, ['i64->ptr', ['+', tc, 280]], 0, ['$x6', ['+', node, 33554360], 0]],
-                [store, i64, ['i64->ptr', ['+', tc, 288]], 0, ['$x6', ['+', node, 33554368], 0]],
-                [store, i64, ['i64->ptr', ['+', tc, 296]], 0, [load, i64, ['i64->ptr', ['+', node, 33554376]], 0]],
-                [store, i64, ['i64->ptr', ['+', tc, 304]], 0, ['$x6', ['+', node, 33554384], 0]],
-                [store, i64, ['i64->ptr', ['+', tc, 480]], 0, ['$x6', ['+', node, 33554392], 0]],
-                [store, i64, ['i64->ptr', ['+', tc, 488]], 0, ['$x6', ['+', node, 33554400], 0]],
+                ['$x45', ['+', tc, 280], 0, ['$x6', ['+', node, 33554360], 0]],
+                ['$x45', ['+', tc, 288], 0, ['$x6', ['+', node, 33554368], 0]],
+                ['$x45', ['+', tc, 296], 0, [load, i64, ['i64->ptr', ['+', node, 33554376]], 0]],
+                ['$x45', ['+', tc, 304], 0, ['$x6', ['+', node, 33554384], 0]],
+                ['$x45', ['+', tc, 480], 0, ['$x6', ['+', node, 33554392], 0]],
+                ['$x45', ['+', tc, 488], 0, ['$x6', ['+', node, 33554400], 0]],
                 [
                     '$x9',
                     [nxt, [load, i64, ['i64->ptr', ['+', node, 33554424]], 0]],
-                    [store, i64, ['i64->ptr', ['+', tc, 400]], 0, nxt],
+                    ['$x45', ['+', tc, 400], 0, nxt],
                     [
                         'if',
                         ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_multicore_active"]], 0], 0],
@@ -2898,17 +2875,17 @@ xa_air_rt_w2s_sb_g_4() ->
                         ['call-void', "rt_fatal_str", [data, "rt_d_w2s_msg_jit_oom"]],
                         [ret, [nil]]
                     ],
-                    [store, i64, ['i64->ptr', ['+', jit_buf, 33554352]], 0, 2],
-                    [store, i64, ['i64->ptr', ['+', jit_buf, 33554360]], 0, saved_jrs],
-                    [store, i64, ['i64->ptr', ['+', jit_buf, 33554368]], 0, saved_jre],
-                    [store, i64, ['i64->ptr', ['+', jit_buf, 33554376]], 0, saved_exp],
-                    [store, i64, ['i64->ptr', ['+', jit_buf, 33554384]], 0, saved_ini],
-                    [store, i64, ['i64->ptr', ['+', jit_buf, 33554392]], 0, saved_480],
-                    [store, i64, ['i64->ptr', ['+', jit_buf, 33554400]], 0, saved_488],
-                    [store, i64, ['i64->ptr', ['+', jit_buf, 33554408]], 0, 0],
-                    [store, i64, ['i64->ptr', ['+', jit_buf, 33554416]], 0, 0],
-                    [store, i64, ['i64->ptr', ['+', jit_buf, 33554424]], 0, saved_chain],
-                    [store, i64, ['i64->ptr', ['+', tc, 400]], 0, jit_buf],
+                    ['$x45', ['+', jit_buf, 33554352], 0, 2],
+                    ['$x45', ['+', jit_buf, 33554360], 0, saved_jrs],
+                    ['$x45', ['+', jit_buf, 33554368], 0, saved_jre],
+                    ['$x45', ['+', jit_buf, 33554376], 0, saved_exp],
+                    ['$x45', ['+', jit_buf, 33554384], 0, saved_ini],
+                    ['$x45', ['+', jit_buf, 33554392], 0, saved_480],
+                    ['$x45', ['+', jit_buf, 33554400], 0, saved_488],
+                    ['$x45', ['+', jit_buf, 33554408], 0, 0],
+                    ['$x45', ['+', jit_buf, 33554416], 0, 0],
+                    ['$x45', ['+', jit_buf, 33554424], 0, saved_chain],
+                    ['$x45', ['+', tc, 400], 0, jit_buf],
                     [
                         'let*',
                         [[symalist, val, [call, "rt_build_jit_symalist"]], [pkg, val, [nil]]],
@@ -2965,7 +2942,7 @@ xa_air_rt_w2s_sb_g_4() ->
                                 init_fn,
                                 [
                                     progn,
-                                    [store, i64, ['i64->ptr', ['+', tc, 400]], 0, saved_chain],
+                                    ['$x45', ['+', tc, 400], 0, saved_chain],
                                     ['sys-void', munmap, jit_buf, 33554432],
                                     ['call-void', "rt_fatal_str", [data, "rt_d_w2s_msg_jit_oom"]],
                                     [ret, [nil]]
@@ -2974,16 +2951,12 @@ xa_air_rt_w2s_sb_g_4() ->
                             [
                                 '$x13',
                                 saved_480,
-                                [
-                                    progn,
-                                    [store, i64, ['i64->ptr', ['+', tc, 480]], 0, saved_jrs],
-                                    [store, i64, ['i64->ptr', ['+', tc, 488]], 0, saved_jre]
-                                ]
+                                [progn, ['$x45', ['+', tc, 480], 0, saved_jrs], ['$x45', ['+', tc, 488], 0, saved_jre]]
                             ],
-                            [store, i64, ['i64->ptr', ['+', tc, 280]], 0, r_start],
-                            [store, i64, ['i64->ptr', ['+', tc, 288]], 0, r_end],
-                            [store, i64, ['i64->ptr', ['+', tc, 296]], 0, jit_exp],
-                            [store, i64, ['i64->ptr', ['+', tc, 304]], 0, init_fn],
+                            ['$x45', ['+', tc, 280], 0, r_start],
+                            ['$x45', ['+', tc, 288], 0, r_end],
+                            ['$x45', ['+', tc, 296], 0, jit_exp],
+                            ['$x45', ['+', tc, 304], 0, init_fn],
                             [
                                 'let',
                                 [['_init_ign', val, ['call-rt', "rt_jit_invoke_tramp", init_fn, 0, 0, 0, 0, 0, 0]]],
@@ -3077,178 +3050,174 @@ xa_air_rt_w2s_sb_g_4() ->
 %% Compact Wave 2 sandbox core routines (part 5).
 % local
 xa_air_rt_w2s_sb_g_5() ->
-    [[
-        routine,
-        "rt_w2s_sb_runner",
-        [[req, val], [stats_ptr, i64]],
-        '->',
-        [val],
+    [
         [
-            'let*',
+            routine,
+            "rt_w2s_sb_runner",
+            [[req, val], [stats_ptr, i64]],
+            '->',
+            [val],
             [
-                [rp, ptr, ['i64->ptr', ['-', ['val->i64', req], 5]]],
-                [forms, val, [load, val, rp, 16]],
-                [fn_name, val, [load, val, rp, 24]],
-                [fn_args, val, [load, val, rp, 32]],
-                [caps, val, [load, val, rp, 40]],
-                [sp, ptr, ['i64->ptr', stats_ptr]],
+                'let*',
                 [
-                    '$x2',
-                    want_stats,
-                    [load, i64, sp, 48],
-                    max_steps,
-                    [load, i64, sp, 56],
-                    mem_bytes,
-                    [load, i64, sp, 64],
-                    caps_mask,
-                    [load, i64, sp, 72],
-                    tc,
-                    ['tc-load', base],
-                    saved_chain,
-                    [load, i64, ['i64->ptr', ['+', tc, 400]], 0]
-                ]
-            ],
-            ['$x12', want_stats, [store, i64, ['i64->ptr', stats_ptr], 0, [call, "rt_w2s_now_ns"]]],
-            [
-                '$x9',
-                [jit_buf, [call, "rt_w2s_jit_mmap"]],
-                [
-                    '$x11',
-                    ['<=', jit_buf, 0],
-                    ['call-void', "rt_fatal_str", [data, "rt_d_w2s_msg_jit_oom"]],
-                    [ret, [nil]]
-                ],
-                [
-                    store,
-                    i64,
-                    ['i64->ptr', ['+', jit_buf, 33554376]],
-                    0,
-                    [load, i64, ['i64->ptr', ['+', tc, 296]], 0]
-                ],
-                [store, i64, ['i64->ptr', ['+', jit_buf, 33554408]], 0, 0],
-                [store, i64, ['i64->ptr', ['+', jit_buf, 33554416]], 0, 0],
-                [store, i64, ['i64->ptr', ['+', jit_buf, 33554424]], 0, saved_chain],
-                [store, i64, ['i64->ptr', ['+', tc, 400]], 0, jit_buf],
-                [
-                    'let*',
+                    [rp, ptr, ['i64->ptr', ['-', ['val->i64', req], 5]]],
+                    [forms, val, [load, val, rp, 16]],
+                    [fn_name, val, [load, val, rp, 24]],
+                    [fn_args, val, [load, val, rp, 32]],
+                    [caps, val, [load, val, rp, 40]],
+                    [sp, ptr, ['i64->ptr', stats_ptr]],
                     [
-                        [symalist, val, [call, "rt_build_jit_symalist"]],
+                        '$x2',
+                        want_stats,
+                        [load, i64, sp, 48],
+                        max_steps,
+                        [load, i64, sp, 56],
+                        mem_bytes,
+                        [load, i64, sp, 64],
+                        caps_mask,
+                        [load, i64, sp, 72],
+                        tc,
+                        ['tc-load', base],
+                        saved_chain,
+                        [load, i64, ['i64->ptr', ['+', tc, 400]], 0]
+                    ]
+                ],
+                ['$x12', want_stats, ['$x45', stats_ptr, 0, [call, "rt_w2s_now_ns"]]],
+                [
+                    '$x9',
+                    [jit_buf, [call, "rt_w2s_jit_mmap"]],
+                    [
+                        '$x11',
+                        ['<=', jit_buf, 0],
+                        ['call-void', "rt_fatal_str", [data, "rt_d_w2s_msg_jit_oom"]],
+                        [ret, [nil]]
+                    ],
+                    ['$x45', ['+', jit_buf, 33554376], 0, [load, i64, ['i64->ptr', ['+', tc, 296]], 0]],
+                    ['$x45', ['+', jit_buf, 33554408], 0, 0],
+                    ['$x45', ['+', jit_buf, 33554416], 0, 0],
+                    ['$x45', ['+', jit_buf, 33554424], 0, saved_chain],
+                    ['$x45', ['+', tc, 400], 0, jit_buf],
+                    [
+                        'let*',
                         [
-                            cargs,
-                            val,
+                            [symalist, val, [call, "rt_build_jit_symalist"]],
                             [
-                                call,
-                                "rt_b_cons",
-                                forms,
+                                cargs,
+                                val,
                                 [
                                     call,
                                     "rt_b_cons",
-                                    symalist,
-                                    [call, "rt_b_cons", ['i64->val', [shl, jit_buf, 3]], [call, "rt_b_cons", caps, [nil]]]
+                                    forms,
+                                    [
+                                        call,
+                                        "rt_b_cons",
+                                        symalist,
+                                        [call, "rt_b_cons", ['i64->val', [shl, jit_buf, 3]], [call, "rt_b_cons", caps, [nil]]]
+                                    ]
+                                ]
+                            ],
+                            [
+                                comp_clo,
+                                val,
+                                [
+                                    call,
+                                    "rt_w2s_host_export_cached",
+                                    16,
+                                    ['+', ['-', ['val->i64', [data, "rt_d_w2s_jit_sb"]], 2], 16]
                                 ]
                             ]
                         ],
                         [
-                            comp_clo,
-                            val,
-                            [
-                                call,
-                                "rt_w2s_host_export_cached",
-                                16,
-                                ['+', ['-', ['val->i64', [data, "rt_d_w2s_jit_sb"]], 2], 16]
-                            ]
-                        ]
-                    ],
-                    [
-                        '$x11',
-                        ['==', ['val->i64', comp_clo], 0],
-                        ['call-void', "rt_fatal_str", [data, "rt_d_w2s_msg_nojit"]],
-                        [ret, [nil]]
-                    ],
-                    [
-                        'let',
-                        [[pkg, val, [call, "rt_apply_list", comp_clo, cargs]]],
+                            '$x11',
+                            ['==', ['val->i64', comp_clo], 0],
+                            ['call-void', "rt_fatal_str", [data, "rt_d_w2s_msg_nojit"]],
+                            [ret, [nil]]
+                        ],
                         [
-                            'let-mv',
-                            [[init_fn, i64], [jit_exp, i64], [r_start, i64], [r_end, i64]],
-                            [call, "rt_w2s_install_jit", jit_buf, pkg],
+                            'let',
+                            [[pkg, val, [call, "rt_apply_list", comp_clo, cargs]]],
                             [
-                                '$x13',
-                                init_fn,
-                                [progn, ['call-void', "rt_fatal_str", [data, "rt_d_w2s_msg_jit_oom"]], [ret, [nil]]]
-                            ],
-                            [
-                                '$x13',
-                                [load, i64, ['i64->ptr', ['+', tc, 480]], 0],
+                                'let-mv',
+                                [[init_fn, i64], [jit_exp, i64], [r_start, i64], [r_end, i64]],
+                                [call, "rt_w2s_install_jit", jit_buf, pkg],
                                 [
-                                    progn,
-                                    [store, i64, ['i64->ptr', ['+', tc, 480]], 0, [load, i64, ['i64->ptr', ['+', tc, 280]], 0]],
-                                    [store, i64, ['i64->ptr', ['+', tc, 488]], 0, [load, i64, ['i64->ptr', ['+', tc, 288]], 0]]
-                                ]
-                            ],
-                            [store, i64, ['i64->ptr', ['+', tc, 280]], 0, r_start],
-                            [store, i64, ['i64->ptr', ['+', tc, 288]], 0, r_end],
-                            [store, i64, ['i64->ptr', ['+', tc, 296]], 0, jit_exp],
-                            [store, i64, ['i64->ptr', ['+', tc, 304]], 0, init_fn],
-                            [
-                                '$x9',
-                                [cur_hp, ['hp-get'], cur_hl, [call, "rt_w1s_nursery_unsoft"]],
-                                [store, i64, ['i64->ptr', ['+', tc, 328]], 0, max_steps],
-                                [store, i64, ['i64->ptr', ['+', tc, 336]], 0, mem_bytes],
-                                [store, i64, ['i64->ptr', ['+', tc, 368]], 0, cur_hl],
-                                [store, i64, ['i64->ptr', ['+', tc, 408]], 0, cur_hp],
-                                [store, i64, ['i64->ptr', ['+', tc, 416]], 0, cur_hp],
-                                [store, i64, ['i64->ptr', ['+', tc, 424]], 0, 0],
-                                [store, i64, ['i64->ptr', ['+', tc, 496]], 0, caps_mask],
-                                ['if', ['u<', mem_bytes, ['-', cur_hl, cur_hp]], ['hl-set', ['+', cur_hp, mem_bytes]]]
-                            ],
-                            [store, i64, ['i64->ptr', stats_ptr], 8, 1],
-                            ['$x12', want_stats, [store, i64, ['i64->ptr', stats_ptr], 0, [call, "rt_w2s_now_ns"]]],
-                            ['tc-store', sandbox, 2],
-                            [
-                                'let',
-                                [['_init_ign', val, ['call-rt', "rt_jit_invoke_tramp", init_fn, 0, 0, 0, 0, 0, 0]]],
+                                    '$x13',
+                                    init_fn,
+                                    [progn, ['call-void', "rt_fatal_str", [data, "rt_d_w2s_msg_jit_oom"]], [ret, [nil]]]
+                                ],
+                                [
+                                    '$x13',
+                                    [load, i64, ['i64->ptr', ['+', tc, 480]], 0],
+                                    [
+                                        progn,
+                                        ['$x45', ['+', tc, 480], 0, [load, i64, ['i64->ptr', ['+', tc, 280]], 0]],
+                                        ['$x45', ['+', tc, 488], 0, [load, i64, ['i64->ptr', ['+', tc, 288]], 0]]
+                                    ]
+                                ],
+                                ['$x45', ['+', tc, 280], 0, r_start],
+                                ['$x45', ['+', tc, 288], 0, r_end],
+                                ['$x45', ['+', tc, 296], 0, jit_exp],
+                                ['$x45', ['+', tc, 304], 0, init_fn],
+                                [
+                                    '$x9',
+                                    [cur_hp, ['hp-get'], cur_hl, [call, "rt_w1s_nursery_unsoft"]],
+                                    ['$x45', ['+', tc, 328], 0, max_steps],
+                                    ['$x45', ['+', tc, 336], 0, mem_bytes],
+                                    ['$x45', ['+', tc, 368], 0, cur_hl],
+                                    ['$x45', ['+', tc, 408], 0, cur_hp],
+                                    ['$x45', ['+', tc, 416], 0, cur_hp],
+                                    ['$x45', ['+', tc, 424], 0, 0],
+                                    ['$x45', ['+', tc, 496], 0, caps_mask],
+                                    ['if', ['u<', mem_bytes, ['-', cur_hl, cur_hp]], ['hl-set', ['+', cur_hp, mem_bytes]]]
+                                ],
+                                ['$x45', stats_ptr, 8, 1],
+                                ['$x12', want_stats, ['$x45', stats_ptr, 0, [call, "rt_w2s_now_ns"]]],
+                                ['tc-store', sandbox, 2],
                                 [
                                     'let',
-                                    [[fn_clo, val, [call, "rt_find_export", jit_exp, ['+', ['-', ['val->i64', fn_name], 2], 16]]]],
-                                    [
-                                        '$x13',
-                                        ['val->i64', fn_clo],
-                                        [progn, ['call-void', "rt_fatal_str", [data, "rt_d_w2s_msg_notfound"]], [ret, [nil]]]
-                                    ],
+                                    [['_init_ign', val, ['call-rt', "rt_jit_invoke_tramp", init_fn, 0, 0, 0, 0, 0, 0]]],
                                     [
                                         'let',
-                                        [[raw_res, val, [call, "rt_apply_list", fn_clo, fn_args]]],
-                                        [store, i64, ['i64->ptr', ['+', tc, 416]], 0, ['hp-get']],
-                                        ['hl-set', [load, i64, ['i64->ptr', ['+', tc, 368]], 0]],
-                                        ['tc-store', 'caps-mask', 0],
-                                        ['tc-store', sandbox, 1],
-                                        [store, i64, ['i64->ptr', stats_ptr], 16, 0],
-                                        [store, i64, ['i64->ptr', ['+', tc, 448]], 0, 0],
+                                        [[fn_clo, val, [call, "rt_find_export", jit_exp, ['+', ['-', ['val->i64', fn_name], 2], 16]]]],
                                         [
-                                            '$x8',
-                                            [
-                                                bud0,
-                                                [shr, mem_bytes, 3],
-                                                bud1,
-                                                ['if', ['u<', bud0, 65536], 65536, bud0],
-                                                bud2,
-                                                ['if', ['u>', bud1, 4194304], 4194304, bud1]
-                                            ],
-                                            [store, i64, ['i64->ptr', ['+', tc, 472]], 0, bud2]
-                                        ],
-                                        [
-                                            '$x9',
-                                            [cap_b, ['if', ['u<', mem_bytes, 16777216], mem_bytes, 16777216]],
-                                            [store, i64, ['i64->ptr', ['+', tc, 65528]], 0, ['+', cap_b, 1]]
+                                            '$x13',
+                                            ['val->i64', fn_clo],
+                                            [progn, ['call-void', "rt_fatal_str", [data, "rt_d_w2s_msg_notfound"]], [ret, [nil]]]
                                         ],
                                         [
                                             'let',
-                                            [[ev_res, val, [call, "rt_jit_evacuate_val", raw_res, jit_buf, ['+', jit_buf, 33554432]]]],
-                                            [store, i64, ['i64->ptr', ['+', tc, 472]], 0, 0],
-                                            [store, i64, ['i64->ptr', ['+', tc, 65528]], 0, 0],
-                                            ['$x12', want_stats, ['call-void', "rt_w2s_capture_sb_stats", stats_ptr]],
-                                            [ret, ev_res]
+                                            [[raw_res, val, [call, "rt_apply_list", fn_clo, fn_args]]],
+                                            ['$x45', ['+', tc, 416], 0, ['hp-get']],
+                                            ['hl-set', [load, i64, ['i64->ptr', ['+', tc, 368]], 0]],
+                                            ['tc-store', 'caps-mask', 0],
+                                            ['tc-store', sandbox, 1],
+                                            ['$x45', stats_ptr, 16, 0],
+                                            ['$x45', ['+', tc, 448], 0, 0],
+                                            [
+                                                '$x8',
+                                                [
+                                                    bud0,
+                                                    [shr, mem_bytes, 3],
+                                                    bud1,
+                                                    ['if', ['u<', bud0, 65536], 65536, bud0],
+                                                    bud2,
+                                                    ['if', ['u>', bud1, 4194304], 4194304, bud1]
+                                                ],
+                                                ['$x45', ['+', tc, 472], 0, bud2]
+                                            ],
+                                            [
+                                                '$x9',
+                                                [cap_b, ['if', ['u<', mem_bytes, 16777216], mem_bytes, 16777216]],
+                                                ['$x45', ['+', tc, 65528], 0, ['+', cap_b, 1]]
+                                            ],
+                                            [
+                                                'let',
+                                                [[ev_res, val, [call, "rt_jit_evacuate_val", raw_res, jit_buf, ['+', jit_buf, 33554432]]]],
+                                                ['$x45', ['+', tc, 472], 0, 0],
+                                                ['$x45', ['+', tc, 65528], 0, 0],
+                                                ['$x12', want_stats, ['call-void', "rt_w2s_capture_sb_stats", stats_ptr]],
+                                                [ret, ev_res]
+                                            ]
                                         ]
                                     ]
                                 ]
@@ -3257,35 +3226,36 @@ xa_air_rt_w2s_sb_g_5() ->
                     ]
                 ]
             ]
-        ]
-    ], [
-        routine,
-        "rt_w2s_sb_early_err",
-        [[msg, val], ['$x7', want_stats, t0]],
-        '->',
-        [val],
+        ],
         [
-            'let',
-            [[esym, val, [call, "rt_intern_buf", ['+', ['-', ['val->i64', [data, "rt_d_w2s_err"]], 2], 16], 3]]],
-            ['$x13', want_stats, [tailcall, "rt_w2s_iso_mk_pair", esym, msg]],
+            routine,
+            "rt_w2s_sb_early_err",
+            [[msg, val], ['$x7', want_stats, t0]],
+            '->',
+            [val],
             [
-                'let*',
+                'let',
+                [[esym, val, [call, "rt_intern_buf", ['+', ['-', ['val->i64', [data, "rt_d_w2s_err"]], 2], 16], 3]]],
+                ['$x13', want_stats, [tailcall, "rt_w2s_iso_mk_pair", esym, msg]],
                 [
-                    ['$x2', el0, ['-', [call, "rt_w2s_now_ns"], t0], el, ['if', ['<', el0, 0], 0, el0]],
-                    [nv, val, ['call-rt', "rt_u64_to_val", el]],
-                    [vp, i64, [call, "rt_alloc", 56]],
-                    [vpp, ptr, ['i64->ptr', vp]]
-                ],
-                ['$x3', vpp, 0, 14440, 8, 5],
-                [storex, val, vpp, 0, 8, 16, esym],
-                [storex, val, vpp, 1, 8, 16, msg],
-                [storex, val, vpp, 2, 8, 16, ['i64->val', 0]],
-                [storex, val, vpp, 3, 8, 16, ['i64->val', 0]],
-                [storex, val, vpp, 4, 8, 16, nv],
-                [ret, ['i64->val', ['or', vp, 5]]]
+                    'let*',
+                    [
+                        ['$x2', el0, ['-', [call, "rt_w2s_now_ns"], t0], el, ['if', ['<', el0, 0], 0, el0]],
+                        [nv, val, ['call-rt', "rt_u64_to_val", el]],
+                        [vp, i64, [call, "rt_alloc", 56]],
+                        [vpp, ptr, ['i64->ptr', vp]]
+                    ],
+                    ['$x3', vpp, 0, 14440, 8, 5],
+                    [storex, val, vpp, 0, 8, 16, esym],
+                    [storex, val, vpp, 1, 8, 16, msg],
+                    [storex, val, vpp, 2, 8, 16, ['i64->val', 0]],
+                    [storex, val, vpp, 3, 8, 16, ['i64->val', 0]],
+                    [storex, val, vpp, 4, 8, 16, nv],
+                    [ret, ['i64->val', ['or', vp, 5]]]
+                ]
             ]
         ]
-    ]].
+    ].
 
 %% Compact Wave 2 sandbox core routines (part 6).
 % local
@@ -3447,14 +3417,14 @@ xa_air_rt_w2s_sb_g_6() ->
                                         [payload, val, [load, val, rp, 24]],
                                         [ev_pl, val, [call, "rt_w2s_cleanup_jit_chain", saved_chain, payload]]
                                     ],
-                                    [store, i64, ['i64->ptr', ['+', tc, 280]], 0, saved_jrs],
-                                    [store, i64, ['i64->ptr', ['+', tc, 288]], 0, saved_jre],
-                                    [store, i64, ['i64->ptr', ['+', tc, 296]], 0, saved_exp],
-                                    [store, i64, ['i64->ptr', ['+', tc, 304]], 0, saved_ini],
-                                    [store, i64, ['i64->ptr', ['+', tc, 480]], 0, saved_480],
-                                    [store, i64, ['i64->ptr', ['+', tc, 488]], 0, saved_488],
-                                    [store, i64, ['i64->ptr', ['+', tc, 400]], 0, saved_chain],
-                                    [store, i64, ['i64->ptr', ['+', tc, 424]], 0, 0],
+                                    ['$x45', ['+', tc, 280], 0, saved_jrs],
+                                    ['$x45', ['+', tc, 288], 0, saved_jre],
+                                    ['$x45', ['+', tc, 296], 0, saved_exp],
+                                    ['$x45', ['+', tc, 304], 0, saved_ini],
+                                    ['$x45', ['+', tc, 480], 0, saved_480],
+                                    ['$x45', ['+', tc, 488], 0, saved_488],
+                                    ['$x45', ['+', tc, 400], 0, saved_chain],
+                                    ['$x45', ['+', tc, 424], 0, 0],
                                     ['tc-store', 'root-stash', saved_stash],
                                     ['$x13', want_stats, [tailcall, "rt_w2s_iso_mk_pair", tag_s, ev_pl]],
                                     [

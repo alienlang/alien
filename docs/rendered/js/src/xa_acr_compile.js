@@ -1078,7 +1078,7 @@ function xaAcrLibThreadRoutines() {
                     [sym("call-void"), "rt_spin_unlock", sym("lk")],
                     [sym("ret"), -12n]
                   ],
-                  [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("tp")], 0n, sym("tab")]
+                  [sym("$x48"), sym("tp"), 0n, sym("tab")]
                 ]
               ],
               [
@@ -1116,7 +1116,7 @@ function xaAcrLibThreadRoutines() {
                   8n,
                   sym("tc")
                 ],
-                [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("np")], 0n, [sym("+"), sym("n"), 1n]],
+                [sym("$x48"), sym("np"), 0n, [sym("+"), sym("n"), 1n]],
                 [sym("call-void"), "rt_spin_unlock", sym("lk")],
                 [sym("ret"), 0n]
               ]
@@ -1172,7 +1172,7 @@ function xaAcrLibThreadRoutines() {
                     8n,
                     [sym("$x6"), [sym("+"), sym("tab"), [sym("shl"), [sym("-"), sym("n"), 1n], 4n]], 8n]
                   ],
-                  [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("np")], 0n, [sym("-"), sym("n"), 1n]],
+                  [sym("$x48"), sym("np"), 0n, [sym("-"), sym("n"), 1n]],
                   [sym("break")]
                 ],
                 [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
@@ -1215,8 +1215,8 @@ function xaAcrLibThreadRoutines() {
                     [sym("or"), [sym("<="), sym("nb"), 0n], [sym("u>"), sym("nb"), -4096n]],
                     [sym("progn"), [sym("call-void"), "rt_spin_unlock", sym("lk")], [sym("ret")]]
                   ],
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), sym("nb")], 0n, sym("pg")],
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), sym("hp")], 0n, sym("nb")],
+                  [sym("$x45"), sym("nb"), 0n, sym("pg")],
+                  [sym("$x45"), sym("hp"), 0n, sym("nb")],
                   [sym("set!"), sym("pg"), sym("nb")]
                 ]
               ],
@@ -1231,7 +1231,7 @@ function xaAcrLibThreadRoutines() {
                   24n,
                   sym("len")
                 ],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("pg")], 8n, [sym("+"), sym("c"), 1n]]
+                [sym("$x45"), sym("pg"), 8n, [sym("+"), sym("c"), 1n]]
               ]
             ],
             [sym("call-void"), "rt_spin_unlock", sym("lk")],
@@ -1306,7 +1306,7 @@ function xaAcrLibStopRoutines() {
           sym("i"),
           0n
         ],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("one")], 0n, 1n],
+        [sym("$x45"), sym("one"), 0n, 1n],
         [
           sym("if"),
           [sym("!="), sym("warr"), 0n],
@@ -1417,7 +1417,7 @@ function xaAcrLibStopRoutines() {
               0n
             ],
             [sym("if"), [sym("or"), [sym("=="), sym("tab"), 0n], [sym("=="), sym("n"), 0n]], [sym("ret"), 0n]],
-            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_stopping"]], 0n, 1n],
+            [sym("$x48"), [sym("sym-addr"), "acr_lib_stopping"], 0n, 1n],
             [sym("fence")],
             [sym("$x3"), [sym("i64->ptr"), sym("ts")], 0n, 0n, 8n, 1000000n],
             [
@@ -1487,7 +1487,7 @@ function xaAcrLibStopRoutines() {
               ],
               [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
             ],
-            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_thr_n"]], 0n, 0n],
+            [sym("$x48"), [sym("sym-addr"), "acr_lib_thr_n"], 0n, 0n],
             [sym("ret"), 0n]
           ]
         ],
@@ -1644,36 +1644,24 @@ function xaAcrLibFreeReactorRoutines() {
           ]
         ],
         [sym("call-void"), "rt_acr_upb_stg_drain"],
-        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_upb_stg_cap"]], 0n, 0n],
-        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_upb_stg_miss"]], 0n, 0n],
-        [
-          sym("store-rel"),
-          sym("i64"),
-          [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_shard_base"]],
-          0n,
-          0n
-        ],
-        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_nshards"]], 0n, 0n],
-        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_wshards"]], 0n, 0n],
-        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_nwshards"]], 0n, 0n],
-        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_fdst"]], 0n, 0n],
-        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0n, 0n],
-        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_hi"]], 0n, 0n],
-        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_rbufs"]], 0n, 0n],
-        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_pins"]], 0n, 0n],
-        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_pins_raw"]], 0n, 0n],
-        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_inited"]], 0n, 0n],
-        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_ctrl_inited"]], 0n, 0n],
-        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_dio_inited"]], 0n, 0n],
-        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_dio_nworkers"]], 0n, 0n],
-        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_dio_fast_inited"]], 0n, 0n],
-        [
-          sym("store-rel"),
-          sym("i64"),
-          [sym("i64->ptr"), [sym("sym-addr"), "acr_dio_fast_nworkers"]],
-          0n,
-          0n
-        ],
+        [sym("$x48"), [sym("sym-addr"), "acr_upb_stg_cap"], 0n, 0n],
+        [sym("$x48"), [sym("sym-addr"), "acr_upb_stg_miss"], 0n, 0n],
+        [sym("$x48"), [sym("sym-addr"), "acr_reactor_shard_base"], 0n, 0n],
+        [sym("$x48"), [sym("sym-addr"), "acr_reactor_nshards"], 0n, 0n],
+        [sym("$x48"), [sym("sym-addr"), "acr_reactor_wshards"], 0n, 0n],
+        [sym("$x48"), [sym("sym-addr"), "acr_reactor_nwshards"], 0n, 0n],
+        [sym("$x48"), [sym("sym-addr"), "acr_reactor_fdst"], 0n, 0n],
+        [sym("$x48"), [sym("sym-addr"), "acr_tcp_fd_tbl"], 0n, 0n],
+        [sym("$x48"), [sym("sym-addr"), "acr_tcp_fd_hi"], 0n, 0n],
+        [sym("$x48"), [sym("sym-addr"), "acr_tcp_rbufs"], 0n, 0n],
+        [sym("$x48"), [sym("sym-addr"), "acr_tcp_fd_pins"], 0n, 0n],
+        [sym("$x48"), [sym("sym-addr"), "acr_tcp_fd_pins_raw"], 0n, 0n],
+        [sym("$x48"), [sym("sym-addr"), "acr_reactor_inited"], 0n, 0n],
+        [sym("$x48"), [sym("sym-addr"), "acr_ctrl_inited"], 0n, 0n],
+        [sym("$x48"), [sym("sym-addr"), "acr_dio_inited"], 0n, 0n],
+        [sym("$x48"), [sym("sym-addr"), "acr_dio_nworkers"], 0n, 0n],
+        [sym("$x48"), [sym("sym-addr"), "acr_dio_fast_inited"], 0n, 0n],
+        [sym("$x48"), [sym("sym-addr"), "acr_dio_fast_nworkers"], 0n, 0n],
         [sym("ret")]
       ]
     ]
@@ -1697,13 +1685,7 @@ function xaAcrLibFreeSchedRoutines() {
         [
           sym("while"),
           [sym("<"), sym("i"), sym("n")],
-          [
-            sym("store-rel"),
-            sym("i64"),
-            [sym("i64->ptr"), [sym("+"), sym("addr"), [sym("shl"), sym("i"), 3n]]],
-            0n,
-            0n
-          ],
+          [sym("$x48"), [sym("+"), sym("addr"), [sym("shl"), sym("i"), 3n]], 0n, 0n],
           [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
         ],
         [sym("ret")]
@@ -1948,55 +1930,55 @@ function xaAcrLibGateRoutines() {
       [sym("call-void"), "rt_acr_lib_zero_words", [sym("sym-addr"), "acr_cblk_batches"], 32n],
       [sym("call-void"), "rt_acr_lib_zero_words", [sym("sym-addr"), "acr_dimg_hints"], 64n],
       [sym("call-void"), "rt_acr_lib_zero_words", [sym("sym-addr"), "acr_sleep_bits"], 32n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_thr_tab"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_thr_n"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_map_tab"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_workers_ptr"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_nworkers"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tbl_ptr"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_desc_ptr"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_desc_end"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_desc_free"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_desc_batches"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_main_act"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_slab_free"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_slab_cur"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_slab_end"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_slab_batches"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_slab_cold_pages"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_slab_warm_count"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_slab_growing"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_growing"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_slab_act"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_slab_trim_seen"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_slab_trim_ns"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_cap_act"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_cap_trim_seen"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_cap_trim_ns"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_sarg_free"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_sarg_ptr"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_sarg_end"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_sarg_batches"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_free"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_cur"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_batches"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_attached"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_eff_cap"]], 0n, 1024n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_glane_any"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_nur_grown"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_cblk_ptr"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_cblk_end"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_stpl_ptr"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_stpl_end"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_stpl_bytes"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_msg_cap"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_idle_sleepers"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_idle_nappers"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_idle_spinner"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_cap_free"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_cap_cnt"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_stopping"]], 0n, 0n],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_inited"]], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_lib_thr_tab"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_lib_thr_n"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_lib_map_tab"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_workers_ptr"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_nworkers"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_tbl_ptr"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_desc_ptr"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_desc_end"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_desc_free"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_desc_batches"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_main_act"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_slab_free"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_slab_cur"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_slab_end"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_slab_batches"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_slab_cold_pages"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_slab_warm_count"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_slab_growing"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_tcp_growing"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_slab_act"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_slab_trim_seen"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_slab_trim_ns"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_cap_act"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_cap_trim_seen"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_cap_trim_ns"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_sarg_free"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_sarg_ptr"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_sarg_end"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_sarg_batches"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_tcp_free"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_tcp_cur"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_tcp_batches"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_tc_attached"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_tc_eff_cap"], 0n, 1024n],
+      [sym("$x48"), [sym("sym-addr"), "acr_glane_any"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_nur_grown"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_cblk_ptr"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_cblk_end"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_stpl_ptr"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_stpl_end"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_stpl_bytes"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_msg_cap"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_idle_sleepers"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_idle_nappers"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_idle_spinner"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_cap_free"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_cap_cnt"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_lib_stopping"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_inited"], 0n, 0n],
       [sym("ret")]
     ],
     [
@@ -2170,13 +2152,13 @@ function xaAcrLibShutdownRoutines() {
       sym("->"),
       [sym("i64")],
       [sym("attrs"), sym("noguard"), sym("no-tc")],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_init_state"]], 0n, 4n],
+      [sym("$x48"), [sym("sym-addr"), "rt_lib_init_state"], 0n, 4n],
       [sym("call-void"), "rt_lib_lock_release"],
       [
         sym("$x9"),
         [sym("rc"), [sym("call"), "rt_acr_lib_teardown"]],
         [sym("call-void"), "rt_lib_lock_acquire"],
-        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_init_state"]], 0n, -3n],
+        [sym("$x48"), [sym("sym-addr"), "rt_lib_init_state"], 0n, -3n],
         [sym("call-void"), "rt_lib_lock_release"],
         [sym("if"), [sym("!="), sym("rc"), 0n], [sym("ret"), -1n]],
         [sym("tailcall"), "rt_lib_shutdown"]
@@ -2224,7 +2206,7 @@ function xaAcrLibShutdownRoutines() {
               ],
               [sym("progn"), [sym("call-void"), "rt_lib_lock_release"], [sym("ret"), -1n]]
             ],
-            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_init_state"]], 0n, 3n],
+            [sym("$x48"), [sym("sym-addr"), "rt_lib_init_state"], 0n, 3n],
             [sym("call-void"), "rt_lib_lock_release"]
           ],
           [
@@ -2233,7 +2215,7 @@ function xaAcrLibShutdownRoutines() {
             [
               sym("progn"),
               [sym("call-void"), "rt_lib_lock_acquire"],
-              [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_init_state"]], 0n, 1n],
+              [sym("$x48"), [sym("sym-addr"), "rt_lib_init_state"], 0n, 1n],
               [sym("call-void"), "rt_lib_lock_release"],
               [sym("ret"), -1n]
             ]
@@ -2249,7 +2231,7 @@ function xaAcrLibShutdownRoutines() {
             ],
             [sym("progn"), [sym("call-void"), "rt_lib_lock_release"], [sym("ret"), -1n]]
           ],
-          [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_init_state"]], 0n, -2n],
+          [sym("$x48"), [sym("sym-addr"), "rt_lib_init_state"], 0n, -2n],
           [
             sym("call-ext-raw-void"),
             "pthread_key_delete",

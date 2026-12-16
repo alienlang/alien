@@ -689,19 +689,14 @@ xa_acr_reactor_uring_setup_routines() ->
                     i,
                     0
                 ],
-                [while, ['<', i, 120], [store, i64, ['i64->ptr', p], i, 0], ['set!', i, ['+', i, 8]]],
-                ['if', ['!=', mode, 0], [store, i32, ['i64->ptr', p], 8, [trunc, i32, ['or', mode, 64]]]],
+                [while, ['<', i, 120], ['$x45', p, i, 0], ['set!', i, ['+', i, 8]]],
+                ['if', ['!=', mode, 0], ['$x51', p, 8, [trunc, i32, ['or', mode, 64]]]],
                 [
                     '$x8',
                     [fd, [call, "rt_acr_sys_io_uring_setup", 256, p], feat, ['$x29', ['i64->ptr', p], 20]],
                     ['if', ['<', fd, 0], [ret, 0]],
                     ['set!', i, 0],
-                    [
-                        while,
-                        ['<', i, ['+', 16, [shl, ops, 3]]],
-                        [store, i64, ['i64->ptr', probe], i, 0],
-                        ['set!', i, ['+', i, 8]]
-                    ],
+                    [while, ['<', i, ['+', 16, [shl, ops, 3]]], ['$x45', probe, i, 0], ['set!', i, ['+', i, 8]]],
                     [
                         '$x8',
                         [cancel, ['-', ops, 1], off, ['+', 16, [shl, cancel, 3]]],
@@ -781,29 +776,23 @@ xa_acr_reactor_uring_setup_routines() ->
                         [
                             '$x12',
                             ['and', mode, 8192],
-                            [
-                                store,
-                                i64,
-                                ['i64->ptr', r],
-                                4184,
-                                ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_uring_batch_on"]], 0]
-                            ]
+                            ['$x45', r, 4184, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_uring_batch_on"]], 0]]
                         ],
                         [
                             '$x9',
                             [sq, [sys, mmap, 0, slen, 3, 1, fd, 0]],
                             ['$x11', ['<=', sq, 0], ['call-void', "rt_acr_uring_dispose", r], [ret, 0]],
-                            [store, i64, ['i64->ptr', r], 8, sq],
+                            ['$x45', r, 8, sq],
                             [
                                 '$x9',
                                 [cq, ['$x12', one, sq, [sys, mmap, 0, cl, 3, 1, fd, 134217728]]],
                                 ['$x11', ['<=', cq, 0], ['call-void', "rt_acr_uring_dispose", r], [ret, 0]],
-                                [store, i64, ['i64->ptr', r], 16, cq],
+                                ['$x45', r, 16, cq],
                                 [
                                     '$x9',
                                     [es, [sys, mmap, 0, elen, 3, 1, fd, 268435456]],
                                     ['$x11', ['<=', es, 0], ['call-void', "rt_acr_uring_dispose", r], [ret, 0]],
-                                    [store, i64, ['i64->ptr', r], 24, es]
+                                    ['$x45', r, 24, es]
                                 ]
                             ],
                             [
@@ -891,13 +880,13 @@ xa_acr_reactor_uring_setup_routines() ->
                                         '$x9',
                                         [sb, ['+', shards, [shl, i, 7]]],
                                         ['call-void', "rt_acr_uring_dispose", ['$x6', sb, 40]],
-                                        [store, i64, ['i64->ptr', sb], 40, 0]
+                                        ['$x45', sb, 40, 0]
                                     ]
                                 ],
                                 [ret]
                             ]
                         ],
-                        [store, i64, ['i64->ptr', ['+', shards, [shl, i, 7]]], 40, ring]
+                        ['$x45', ['+', shards, [shl, i, 7]], 40, ring]
                     ],
                     ['set!', i, ['+', i, 1]]
                 ]
@@ -913,13 +902,13 @@ xa_acr_reactor_uring_setup_routines() ->
             [
                 '$x9',
                 [last, ['$x6', sb, 56]],
-                [store, i64, ['i64->ptr', w], 96, 0],
-                [store, i64, ['i64->ptr', sb], 56, w],
+                ['$x45', w, 96, 0],
+                ['$x45', sb, 56, w],
                 [
                     '$x13',
                     last,
-                    [progn, [store, i64, ['i64->ptr', sb], 48, w], ['call-void', "rt_acr_uring_kick", sb]],
-                    [store, i64, ['i64->ptr', last], 96, w]
+                    [progn, ['$x45', sb, 48, w], ['call-void', "rt_acr_uring_kick", sb]],
+                    ['$x45', last, 96, w]
                 ]
             ]
         ],
@@ -932,9 +921,9 @@ xa_acr_reactor_uring_setup_routines() ->
             [
                 '$x9',
                 [rc, [call, "rt_acr_sys_io_uring_register", ['$x6', r, 0], 12, 0, 0]],
-                ['$x11', ['<', rc, 0], ['store-rel', i64, ['i64->ptr', r], 216, 1], [ret, 0]]
+                ['$x11', ['<', rc, 0], ['$x48', r, 216, 1], [ret, 0]]
             ],
-            ['store-rel', i64, ['i64->ptr', r], 232, 1],
+            ['$x48', r, 232, 1],
             [ret, 1]
         ]
     ].
@@ -1099,12 +1088,7 @@ xa_acr_reactor_uring_queue_routines() ->
                         '$x9',
                         [rc, [call, "rt_acr_uring_enter", r, n, 0, ['if', ['>', ['$x6', r, 256], 0], 1, 0], 0, 0]],
                         ['$x15', ['==', rc, -16], rc, [call, "rt_acr_uring_enter", r, n, 0, 1, 0, 0]],
-                        [
-                            '$x11',
-                            ['and', ['<', rc, 0], ['!=', rc, -4]],
-                            ['store-rel', i64, ['i64->ptr', r], 216, 1],
-                            [ret, 0]
-                        ]
+                        ['$x11', ['and', ['<', rc, 0], ['!=', rc, -4]], ['$x48', r, 216, 1], [ret, 0]]
                     ],
                     ['set!', n, [call, "rt_acr_uring_pending", r]]
                 ],
@@ -1128,7 +1112,7 @@ xa_acr_reactor_uring_queue_routines() ->
                 ],
                 [store, i64, first, 0, 0],
                 ['store-rel', i64, first, 8, 0],
-                [store, i64, ['i64->ptr', r], 224, ['+', r, 384]]
+                ['$x45', r, 224, ['+', r, 384]]
             ]
         ],
         [
@@ -1146,9 +1130,9 @@ xa_acr_reactor_uring_queue_routines() ->
                     [
                         '$x9',
                         [next, [sys, mmap, 0, 4096, 3, 34, -1, 0]],
-                        ['$x11', ['<=', next, 0], ['store-rel', i64, ['i64->ptr', r], 216, 1], [ret, 0]],
-                        [store, i64, ['i64->ptr', b], 0, next],
-                        [store, i64, ['i64->ptr', r], 224, next],
+                        ['$x11', ['<=', next, 0], ['$x48', r, 216, 1], [ret, 0]],
+                        ['$x45', b, 0, next],
+                        ['$x45', r, 224, next],
                         ['$x10', b, next, n, 0]
                     ]
                 ],
@@ -1157,9 +1141,9 @@ xa_acr_reactor_uring_queue_routines() ->
                     [[entry, ptr, ['i64->ptr', ['+', ['+', b, 16], [shl, n, 4]]]]],
                     ['$x3', entry, 0, id, 8, out]
                 ],
-                ['store-rel', i64, ['i64->ptr', b], 8, ['+', n, 1]],
-                ['if', ['<', id, 0], [store, i64, ['i64->ptr', r], 256, ['+', ['$x6', r, 256], 1]]],
-                ['if', ['<', id, 0], ['store-rel', i64, ['i64->ptr', r], 288, ['+', ['$x6', r, 288], 1]]],
+                ['$x48', b, 8, ['+', n, 1]],
+                ['if', ['<', id, 0], ['$x45', r, 256, ['+', ['$x6', r, 256], 1]]],
+                ['if', ['<', id, 0], ['$x48', r, 288, ['+', ['$x6', r, 288], 1]]],
                 [ret, 1]
             ]
         ]
@@ -1219,8 +1203,8 @@ xa_acr_reactor_uring_submit_routines() ->
                                                     '$x9',
                                                     [arg, ['$x28', ['or', 8219, [load, i64, entry, 8]], 32, 1]],
                                                     ['$x13', [call, "rt_acr_uring_put_locked", r, 6, fd, arg, id], [ret, 0]],
-                                                    [store, i64, ['i64->ptr', sp], 48, 1],
-                                                    [store, i64, ['i64->ptr', r], 264, ['+', ['$x6', r, 264], 1]]
+                                                    ['$x45', sp, 48, 1],
+                                                    ['$x45', r, 264, ['+', ['$x6', r, 264], 1]]
                                                 ]
                                             ]
                                         ]
@@ -1364,8 +1348,8 @@ xa_acr_reactor_uring_submit_routines() ->
             [
                 '$x9',
                 [p, [load, i64, ['i64->ptr', sp], 32], n, ['$x6', sp, 40]],
-                ['if', ['!=', p, 0], [store, i64, ['i64->ptr', p], 40, n], [store, i64, ['i64->ptr', r], 184, n]],
-                ['if', ['!=', n, 0], [store, i64, ['i64->ptr', n], 32, p]],
+                ['if', ['!=', p, 0], ['$x45', p, 40, n], ['$x45', r, 184, n]],
+                ['if', ['!=', n, 0], ['$x45', n, 32, p]],
                 ['$x3', ['i64->ptr', sp], 24, 0, 48, 0, 56, 0]
             ]
         ],
@@ -1411,7 +1395,7 @@ xa_acr_reactor_uring_submit_routines() ->
                         [ret, ['load-acq', i64, ['i64->ptr', r], 216]]
                     ],
                     ['call-void', "rt_acr_uring_unwatch_locked", r, sp],
-                    [store, i64, ['i64->ptr', r], 208, ['+', ['$x6', r, 208], 1]],
+                    ['$x45', r, 208, ['+', ['$x6', r, 208], 1]],
                     [
                         '$x12',
                         armed,
@@ -1422,11 +1406,7 @@ xa_acr_reactor_uring_submit_routines() ->
                                 '$x12',
                                 [call, "rt_acr_uring_local_p", sb],
                                 ['$x13', [call, "rt_acr_uring_submit_locked", sb, r], [ret, 1]],
-                                [
-                                    progn,
-                                    [store, i64, ['i64->ptr', r], 248, ['+', ['$x6', r, 248], 1]],
-                                    ['call-void', "rt_acr_uring_kick", sb]
-                                ]
+                                [progn, ['$x45', r, 248, ['+', ['$x6', r, 248], 1]], ['call-void', "rt_acr_uring_kick", sb]]
                             ]
                         ]
                     ],
@@ -1475,7 +1455,7 @@ xa_acr_reactor_uring_watch_routines() ->
             [
                 '$x8',
                 [gen, ['+', ['$x6', r, 128], 1], id, ['$x28', gen, 17, ['+', fd, 1]]],
-                ['$x11', ['>=', gen, 8796093022208], ['store-rel', i64, ['i64->ptr', r], 216, 1], [ret, 0]],
+                ['$x11', ['>=', gen, 8796093022208], ['$x48', r, 216, 1], [ret, 0]],
                 ['$x13', [call, "rt_acr_uring_enqueue_locked", r, id, out], [ret, 0]],
                 [
                     '$x9',
@@ -1487,8 +1467,8 @@ xa_acr_reactor_uring_watch_routines() ->
                             '$x9',
                             [old, ['$x6', r, 184]],
                             ['$x3', ['i64->ptr', sp], 32, 0, 40, old],
-                            ['$x12', old, [store, i64, ['i64->ptr', old], 32, sp]],
-                            [store, i64, ['i64->ptr', r], 184, sp]
+                            ['$x12', old, ['$x45', old, 32, sp]],
+                            ['$x45', r, 184, sp]
                         ]
                     ],
                     [
@@ -1503,7 +1483,7 @@ xa_acr_reactor_uring_watch_routines() ->
                                 4,
                                 [trunc, i32, ['and', ['+', ['$x29', ['i64->ptr', sp], 4], 1], 2147483647]]
                             ],
-                            [store, i32, ['i64->ptr', sp], 0, [trunc, i32, ['or', st, 64]]]
+                            ['$x51', sp, 0, [trunc, i32, ['or', st, 64]]]
                         ]
                     ],
                     ['$x3', ['i64->ptr', sp], 24, id, 48, 0, 56, out]
@@ -1512,11 +1492,7 @@ xa_acr_reactor_uring_watch_routines() ->
                 [
                     '$x9',
                     [inject, ['$x6', r, 160]],
-                    [
-                        'if',
-                        ['>', inject, 0],
-                        [store, i64, ['i64->ptr', r], 160, ['if', ['==', inject, 1], -1, ['-', inject, 1]]]
-                    ]
+                    ['if', ['>', inject, 0], ['$x45', r, 160, ['if', ['==', inject, 1], -1, ['-', inject, 1]]]]
                 ],
                 [ret, 1]
             ]
@@ -1600,19 +1576,13 @@ xa_acr_reactor_uring_watch_routines() ->
                 [
                     while,
                     ['!=', sp, 0],
-                    [store, i64, ['i64->ptr', sp], 24, 0],
-                    [
-                        store,
-                        i32,
-                        ['i64->ptr', sp],
-                        0,
-                        [trunc, i32, ['and', [zext, i64, [load, i32, ['i64->ptr', sp], 0]], -224]]
-                    ],
+                    ['$x45', sp, 24, 0],
+                    ['$x51', sp, 0, [trunc, i32, ['and', [zext, i64, [load, i32, ['i64->ptr', sp], 0]], -224]]],
                     ['set!', sp, ['$x6', sp, 40]]
                 ],
                 ['set!', wake, [call, "rt_acr_upb_retire_locked", sb, r, wake]],
                 ['call-void', "rt_acr_uring_dispose", r],
-                ['store-rel', i64, ['i64->ptr', sb], 48, 0],
+                ['$x48', sb, 48, 0],
                 [
                     '$x9',
                     [w, ['$x6', whd, 0]],
@@ -1626,7 +1596,7 @@ xa_acr_reactor_uring_watch_routines() ->
                                 '$x11',
                                 ['==', ['$x6', w, 112], 2],
                                 ['call-void', "rt_acr_reactor_unlink_locked", whd, w],
-                                [store, i64, ['i64->ptr', w], 112, 0],
+                                ['$x45', w, 112, 0],
                                 [
                                     '$x9',
                                     [rc, [call, "rt_acr_reactor_epoll_link_locked", sb, w, 1]],
@@ -1642,13 +1612,7 @@ xa_acr_reactor_uring_watch_routines() ->
                         ]
                     ]
                 ],
-                [
-                    'store-rel',
-                    i64,
-                    ['i64->ptr', sb],
-                    40,
-                    ['$x13', ['$x6', sb, 104], 0, ['$x6', [load, i64, ['i64->ptr', sb], 96], 0]]
-                ],
+                ['$x48', sb, 40, ['$x13', ['$x6', sb, 104], 0, ['$x6', [load, i64, ['i64->ptr', sb], 96], 0]]],
                 [ret, wake]
             ]
         ]
@@ -1705,22 +1669,16 @@ xa_acr_reactor_uring_harvest_routines() ->
                             ]
                         ],
                         ['set!', h, ['and', ['+', h, 1], 4294967295]],
-                        [
-                            '$x11',
-                            ['==', id, 0],
-                            [store, i64, ['i64->ptr', r], 176, 2],
-                            ['if', ['<', rev, 0], ['store-rel', i64, ['i64->ptr', r], 216, 1]],
-                            [continue]
-                        ],
+                        ['$x11', ['==', id, 0], ['$x45', r, 176, 2], ['if', ['<', rev, 0], ['$x48', r, 216, 1]], [continue]],
                         [
                             '$x11',
                             ['<', id, 0],
-                            [store, i64, ['i64->ptr', r], 256, ['-', ['$x6', r, 256], 1]],
+                            ['$x45', r, 256, ['-', ['$x6', r, 256], 1]],
                             [
                                 'if',
                                 ['==', rev, -114],
                                 [call, "rt_acr_uring_cancel_token_locked", r, ['xor', id, -1]],
-                                ['if', ['and', ['<', rev, 0], ['!=', rev, -2]], ['store-rel', i64, ['i64->ptr', r], 216, 1]]
+                                ['if', ['and', ['<', rev, 0], ['!=', rev, -2]], ['$x48', r, 216, 1]]
                             ],
                             [continue]
                         ],
@@ -1737,7 +1695,7 @@ xa_acr_reactor_uring_harvest_routines() ->
                                 [continue]
                             ]
                         ],
-                        ['$x13', more, [store, i64, ['i64->ptr', r], 264, ['-', ['$x6', r, 264], 1]]],
+                        ['$x13', more, ['$x45', r, 264, ['-', ['$x6', r, 264], 1]]],
                         [
                             '$x8',
                             [fd, ['-', ['and', id, 131071], 1], sp, ['if', ['u<', fd, 65536], ['+', tbl, [shl, fd, 6]], 0]],
@@ -1751,7 +1709,7 @@ xa_acr_reactor_uring_harvest_routines() ->
                                 ],
                                 [continue]
                             ],
-                            ['$x11', ['<', rev, 0], ['store-rel', i64, ['i64->ptr', r], 216, 1], [break]],
+                            ['$x11', ['<', rev, 0], ['$x48', r, 216, 1], [break]],
                             ['$x12', more, ['$x23', more_count, 1]],
                             [
                                 '$x9',
@@ -1837,7 +1795,7 @@ xa_acr_reactor_uring_harvest_routines() ->
                     ]
                 ],
                 ['call-void', "rt_spin_unlock", sb],
-                ['store-rel', i64, ['i64->ptr', sb], 88, 0],
+                ['$x48', sb, 88, 0],
                 ['call-void', "rt_acr_upb_accept_release", sb],
                 ['call-void', "rt_acr_reactor_wake_list", wake]
             ]
@@ -1874,11 +1832,7 @@ xa_acr_reactor_uring_harvest_routines() ->
                             ['$x12', ['and', info, 1], ['call-void', "rt_acr_reactor_evfd_drain", sb]]
                         ]
                     ],
-                    [
-                        '$x12',
-                        [call, "rt_acr_uring_put_locked", r, 6, epfd, [shl, 1, 32], 0],
-                        [store, i64, ['i64->ptr', r], 176, 1]
-                    ],
+                    ['$x12', [call, "rt_acr_uring_put_locked", r, 6, epfd, [shl, 1, 32], 0], ['$x45', r, 176, 1]],
                     [ret, wake]
                 ]
             ]
@@ -1949,7 +1903,7 @@ xa_acr_reactor_uring_wait_routines() ->
                 [
                     'if',
                     ['and', ['<', rc, 0], ['!=', rc, -4], ['!=', rc, -62], ['!=', rc, -11], ['!=', rc, -16]],
-                    ['store-rel', i64, ['i64->ptr', r], 216, 1]
+                    ['$x48', r, 216, 1]
                 ]
             ]
         ],
@@ -2001,7 +1955,7 @@ xa_acr_reactor_uring_wait_routines() ->
                 [call, "rt_acr_uring_pending", r],
                 [
                     progn,
-                    ['store-rel', i64, ['i64->ptr', r], 216, 1],
+                    ['$x48', r, 216, 1],
                     ['call-void', "rt_acr_p3_discard_sq", r],
                     [
                         'store-rel',
@@ -2012,7 +1966,7 @@ xa_acr_reactor_uring_wait_routines() ->
                     ]
                 ]
             ],
-            [store, i64, ['i64->ptr', r], 4112, 0]
+            ['$x45', r, 4112, 0]
         ],
         [
             routine,
@@ -2022,7 +1976,7 @@ xa_acr_reactor_uring_wait_routines() ->
             nil,
             [attrs, noguard],
             ['if', ['or', ['==', ['$x6', r, 272], 0], ['and', ['>=', ns, 0], ['<', ns, 50000]]], [ret]],
-            [store, i64, ['i64->ptr', r], 272, 0],
+            ['$x45', r, 272, 0],
             [
                 'let',
                 [
@@ -2093,11 +2047,10 @@ xa_acr_reactor_uring_wait_routines() ->
                                 [
                                     '$x9',
                                     [off, [shl, n, 3], em, ['if', ['==', kind, 2], ['and', [load, i64, ['i64->ptr', w], 24], 65535], 1]],
-                                    [store, i64, ['i64->ptr', waiters], off, w],
+                                    ['$x45', waiters, off, w],
                                     [
-                                        store,
-                                        i64,
-                                        ['i64->ptr', pfds],
+                                        '$x45',
+                                        pfds,
                                         off,
                                         [
                                             '$x20',
@@ -2114,7 +2067,7 @@ xa_acr_reactor_uring_wait_routines() ->
                         ['set!', w, ['$x6', w, 0]],
                         ['$x23', visited, 1]
                     ],
-                    [store, i64, ['i64->ptr', r], 280, w],
+                    ['$x45', r, 280, w],
                     ['$x3', ['i64->ptr', ts], 0, 0, 8, 0],
                     [
                         'if',
@@ -2209,7 +2162,7 @@ xa_acr_reactor_uring_repoll_routines() ->
                     [
                         '$x9',
                         [pc, ['+', ['$x6', ['+', stc, 128096], 0], 1]],
-                        [store, i64, ['i64->ptr', ['+', stc, 128096]], 0, pc],
+                        ['$x45', ['+', stc, 128096], 0, pc],
                         ['$x12', ['and', pc, 15], [ret, 0]],
                         ['set!', bud, 2]
                     ]
@@ -2266,7 +2219,7 @@ xa_acr_reactor_uring_repoll_routines() ->
                                     [
                                         '$x11',
                                         ['or', ['!=', cqr, 0], ['!=', ne, 0]],
-                                        [store, i64, ['i64->ptr', ['+', stc, 128088]], 0, ['if', ['<', bud, 3], ['+', bud, 1], 3]],
+                                        ['$x45', ['+', stc, 128088], 0, ['if', ['<', bud, 3], ['+', bud, 1], 3]],
                                         ['$x13', cqr, ['call-void', "rt_acr_uring_wait", r, 0]],
                                         [ret, 1]
                                     ]
@@ -2281,7 +2234,7 @@ xa_acr_reactor_uring_repoll_routines() ->
                         ['$x23', round, 1]
                     ]
                 ],
-                [store, i64, ['i64->ptr', ['+', stc, 128088]], 0, 0],
+                ['$x45', ['+', stc, 128088], 0, 0],
                 [ret, 0]
             ]
         ]
@@ -2502,10 +2455,10 @@ xa_acr_reactor_uring_token_routines() ->
                     state,
                     ['and', [load, i64, ['i64->ptr', w], 72], ['xor', clear, -1]]
                 ],
-                [store, i64, ['i64->ptr', w], 72, state],
+                ['$x45', w, 72, state],
                 ['$x12', state, [ret, wake]],
-                [store, i64, ['i64->ptr', slot], 0, ['$x6', w, 0]],
-                [store, i64, ['i64->ptr', w], 0, wake],
+                ['$x45', slot, 0, ['$x6', w, 0]],
+                ['$x45', w, 0, wake],
                 [ret, w]
             ]
         ],
@@ -2585,7 +2538,7 @@ xa_acr_reactor_uring_token_routines() ->
                     while,
                     ['==', 1, 1],
                     ['set!', gen, ['+', gen, 1]],
-                    ['$x11', ['>', gen, 2147483646], ['set!', gen, 1], [store, i64, ['i64->ptr', r], 152, 1]],
+                    ['$x11', ['>', gen, 2147483646], ['set!', gen, 1], ['$x45', r, 152, 1]],
                     [
                         '$x9',
                         [token, ['$x28', gen, 32, ['+', fd, 1]]],
@@ -2600,7 +2553,7 @@ xa_acr_reactor_uring_token_routines() ->
                                     ['==', [call, "rt_acr_uring_cancel_slot", r, ['xor', token, -1]], 0]
                                 ]
                             ],
-                            [store, i64, ['i64->ptr', r], 128, gen],
+                            ['$x45', r, 128, gen],
                             [ret, token]
                         ]
                     ]
@@ -2619,7 +2572,7 @@ xa_acr_reactor_expire_routines() ->
             "rt_acr_reactor_arm_rel_locked",
             [['$x7', sb, now, wake0]],
             i64,
-            ['store-rel', i64, ['i64->ptr', sb], 80, ['and', [load, i64, ['i64->ptr', sb], 80], -3]],
+            ['$x48', sb, 80, ['and', [load, i64, ['i64->ptr', sb], 80], -3]],
             [
                 '$x9',
                 [whd, ['+', sb, 24], cur, ['$x6', ['+', sb, 24], 0], wake, wake0],
@@ -2649,7 +2602,7 @@ xa_acr_reactor_expire_routines() ->
                                 ],
                                 [
                                     progn,
-                                    [store, i64, ['i64->ptr', cur], 144, 0],
+                                    ['$x45', cur, 144, 0],
                                     ['call-void', "rt_acr_reactor_unlink_locked", whd, cur],
                                     ['if', ['==', ['$x6', cur, 112], 2], ['call-void', "rt_acr_uring_writer_left_locked", sb, cur]],
                                     ['$x3', ['i64->ptr', cur], 48, 0, 0, wake],
@@ -2741,7 +2694,7 @@ xa_acr_reactor_expire_routines() ->
                 [
                     '$x9',
                     [next, ['if', ['>', ['$x6', sb, 104], 0], [load, i64, ['i64->ptr', hp], 0], 0]],
-                    ['store-rel', i64, ['i64->ptr', ['+', sb, hint]], 0, next],
+                    ['$x48', ['+', sb, hint], 0, next],
                     [ret, next, wake]
                 ]
             ]
@@ -2782,15 +2735,15 @@ xa_acr_reactor_uring_stage_routines() ->
                         [
                             '$x8',
                             [n, ['$x6', w, 96], id, ['$x6', w, 104]],
-                            [store, i64, ['i64->ptr', sb], 48, n],
-                            ['if', ['==', n, 0], [store, i64, ['i64->ptr', sb], 56, 0]],
+                            ['$x45', sb, 48, n],
+                            ['if', ['==', n, 0], ['$x45', sb, 56, 0]],
                             [
                                 'if',
                                 ['<', id, 0],
                                 [
                                     'if',
                                     ['==', id, -1],
-                                    [progn, [store, i64, ['i64->ptr', w], 0, wake], ['set!', wake, w]],
+                                    [progn, ['$x45', w, 0, wake], ['set!', wake, w]],
                                     [
                                         '$x9',
                                         [slot, [call, "rt_acr_uring_cancel_slot", r, id]],
@@ -2818,7 +2771,7 @@ xa_acr_reactor_uring_stage_routines() ->
                                         inject,
                                         ['$x6', r, 160]
                                     ],
-                                    [store, i64, ['i64->ptr', w], 104, token],
+                                    ['$x45', w, 104, token],
                                     [
                                         'call-void',
                                         "rt_acr_uring_sqe",
@@ -2829,11 +2782,7 @@ xa_acr_reactor_uring_stage_routines() ->
                                         [shl, ['and', [load, i64, ['i64->ptr', w], 24], 65535], 32],
                                         token
                                     ],
-                                    [
-                                        'if',
-                                        ['>', inject, 0],
-                                        [store, i64, ['i64->ptr', r], 160, ['if', ['==', inject, 1], -1, ['-', inject, 1]]]
-                                    ],
+                                    ['if', ['>', inject, 0], ['$x45', r, 160, ['if', ['==', inject, 1], -1, ['-', inject, 1]]]],
                                     ['$x23', tail, 1],
                                     ['set!', left, ['-', left, 1]]
                                 ]
@@ -2865,7 +2814,7 @@ xa_acr_reactor_uring_stage_routines() ->
                         [
                             '$x9',
                             [n, ['$x6', w, 96]],
-                            ['$x11', ['==', ['$x6', w, 104], -1], [store, i64, ['i64->ptr', w], 0, wake], ['set!', wake, w]],
+                            ['$x11', ['==', ['$x6', w, 104], -1], ['$x45', w, 0, wake], ['set!', wake, w]],
                             ['set!', w, n]
                         ]
                     ]
@@ -2873,11 +2822,7 @@ xa_acr_reactor_uring_stage_routines() ->
                 [
                     '$x9',
                     [w, ['$x6', r, 144]],
-                    [
-                        while,
-                        ['!=', w, 0],
-                        ['$x9', [n, ['$x6', w, 0]], [store, i64, ['i64->ptr', w], 0, wake], ['$x10', wake, w, w, n]]
-                    ]
+                    [while, ['!=', w, 0], ['$x9', [n, ['$x6', w, 0]], ['$x45', w, 0, wake], ['$x10', wake, w, w, n]]]
                 ],
                 ['call-void', "rt_acr_uring_dispose", r],
                 ['$x3', ['i64->ptr', sb], 48, 0, 56, 0],
@@ -2896,7 +2841,7 @@ xa_acr_reactor_uring_stage_routines() ->
                                 [
                                     progn,
                                     ['call-void', "rt_acr_reactor_unlink_locked", whd, w],
-                                    [store, i64, ['i64->ptr', w], 112, 0],
+                                    ['$x45', w, 112, 0],
                                     [
                                         '$x9',
                                         [rc, [call, "rt_acr_reactor_epoll_link_locked", sb, w, 1]],
@@ -2913,14 +2858,8 @@ xa_acr_reactor_uring_stage_routines() ->
                         ]
                     ]
                 ],
-                [
-                    'store-rel',
-                    i64,
-                    ['i64->ptr', sb],
-                    32,
-                    ['$x13', ['$x6', sb, 104], 0, ['$x6', [load, i64, ['i64->ptr', sb], 96], 0]]
-                ],
-                ['store-rel', i64, ['i64->ptr', sb], 40, 0],
+                ['$x48', sb, 32, ['$x13', ['$x6', sb, 104], 0, ['$x6', [load, i64, ['i64->ptr', sb], 96], 0]]],
+                ['$x48', sb, 40, 0],
                 ['call-void', "rt_spin_unlock", sb],
                 ['call-void', "rt_acr_reactor_wake_list", wake]
             ]

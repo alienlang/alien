@@ -3107,6 +3107,50 @@ template <typename C> inline auto al_reverse(const C& xs) {
         sexp(al_sym("$x6"), sexp(al_sym("-"), al_sym("__w__"), int64_t{5}), int64_t{0}),
         int64_t{248}
       )
+    ),
+    sexp(
+      al_sym("$x45"),
+      sexp(al_sym("__p__"), al_sym("__a__"), al_sym("__v__")),
+      sexp(
+        al_sym("store"),
+        al_sym("i64"),
+        sexp(al_sym("i64->ptr"), al_sym("__p__")),
+        al_sym("__a__"),
+        al_sym("__v__")
+      )
+    ),
+    sexp(
+      al_sym("$x48"),
+      sexp(al_sym("__p__"), al_sym("__a__"), al_sym("__v__")),
+      sexp(
+        al_sym("store-rel"),
+        al_sym("i64"),
+        sexp(al_sym("i64->ptr"), al_sym("__p__")),
+        al_sym("__a__"),
+        al_sym("__v__")
+      )
+    ),
+    sexp(
+      al_sym("$x50"),
+      sexp(al_sym("__p__"), al_sym("__a__"), al_sym("__v__")),
+      sexp(
+        al_sym("store"),
+        al_sym("val"),
+        sexp(al_sym("i64->ptr"), al_sym("__p__")),
+        al_sym("__a__"),
+        al_sym("__v__")
+      )
+    ),
+    sexp(
+      al_sym("$x51"),
+      sexp(al_sym("__p__"), al_sym("__a__"), al_sym("__v__")),
+      sexp(
+        al_sym("store"),
+        al_sym("i32"),
+        sexp(al_sym("i64->ptr"), al_sym("__p__")),
+        al_sym("__a__"),
+        al_sym("__v__")
+      )
     )
   );
 }

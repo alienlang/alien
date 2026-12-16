@@ -80,31 +80,27 @@
             nsb
             (if (== want 0) (call "rt_acr_reactor_default_shard" fd) (+ base (shl (- want 1) 7))))
           ($x11 (and (!= wt 0) (!= want 0))
-            ($x13 (and cell 16711680) (progn (store-rel i64 (i64->ptr hp) 0 (+ cell 65536)) (ret 0)))
+            ($x13 (and cell 16711680) (progn ($x48 hp 0 (+ cell 65536)) (ret 0)))
             ($x14 (and (!= ($x6 sp 64) 0) (> (load-acq i64 (i64->ptr nsb) 32) (+ (load i64 (i64->ptr sp) 32) 1))) 0))
           (if (and (!= wt 0) (!= (call "rt_acr_uring_forget_locked" sp fd) 0)) (ret 3))
           ($x11
             (or (!= wt 0) (and (!= r 0) (== (and st 128) 0)))
-            (store i32 (i64->ptr stp)
-              0
-              (trunc i32 (or (and st -224) (if (and (!= r 0) (!= ($x6 r 296) ($x6 r 288))) 32 0))))
+            ($x51 stp 0 (trunc i32 (or (and st -224) (if (and (!= r 0) (!= ($x6 r 296) ($x6 r 288))) 32 0))))
             (store-rel i32 (i64->ptr stp) 4 (trunc i32 (+ ($x29 (i64->ptr stp) 4) 1))))
-          ($x12 wt (progn (store-rel i64 (i64->ptr hp) 0 (if (== want 0) 16777216 want)) (ret 1)))
+          ($x12 wt (progn ($x48 hp 0 (if (== want 0) 16777216 want)) (ret 1)))
           ($x13 (and st 128)
             ($x9
               (nws (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0))
               ($x11
                 (or (== want 0) (<= nws 1) (!= local_p 0))
-                (store-rel i64 (i64->ptr hp) 0 (if (== want 0) 16777216 want))
+                ($x48 hp 0 (if (== want 0) 16777216 want))
                 (ret 1))
               ($x12 ($x6 sp 64) (ret 0))
-              (store-rel i64 (i64->ptr hp)
-                0
-                (+ (urem (xadd i64 (i64->ptr (sym-addr "acr_reactor_home_rr")) 0 1) nws) 1))
+              ($x48 hp 0 (+ (urem (xadd i64 (i64->ptr (sym-addr "acr_reactor_home_rr")) 0 1) nws) 1))
               (ret 2)))
           ($x12 want
             (progn
-              ($x11 (< (and cell 16711680) 196608) (store-rel i64 (i64->ptr hp) 0 (+ cell 65536)) (ret 0))
+              ($x11 (< (and cell 16711680) 196608) ($x48 hp 0 (+ cell 65536)) (ret 0))
               ($x14 (and (!= ($x6 sp 64) 0) (> (load-acq i64 (i64->ptr nsb) 32) (+ (load i64 (i64->ptr sp) 32) 1))) 0)))
           ($x9 (held 0)
             (if (== want 0)
@@ -119,8 +115,8 @@
                 ($x15 (== rc -17) rc (call "rt_acr_sys_epoll_ctl" epfd 3 fd ev))
                 ($x11 (< rc 0) (call-void "rt_spin_unlock" nsb) (ret 0)))
               (call "rt_acr_sys_epoll_ctl" (load i64 (i64->ptr sp) 8) 2 fd 0)
-              (store i32 (i64->ptr stp) 0 (trunc i32 (or (shl gen 8) (and st 255)))))
-            (store-rel i64 (i64->ptr hp) 0 (if (== want 0) 16777216 want))
+              ($x51 stp 0 (trunc i32 (or (shl gen 8) (and st 255)))))
+            ($x48 hp 0 (if (== want 0) 16777216 want))
             (call-void "rt_spin_unlock" nsb)
             (ret 1)))))))
 
@@ -149,7 +145,7 @@
               ($x9 (sp0 (+ shs0 (shl (- want0 1) 7)))
                 ($x12 (xchg i64 (i64->ptr sp0) 0 1) (call-void "rt_spin_lock" sp0))
                 ($x14 (== (load-acq i64 (i64->ptr hp) 0) want0) sp0)
-                (store-rel i64 (i64->ptr sp0) 0 0)))
+                ($x48 sp0 0 0)))
             ($x13 cell0
               ($x8
                 (nws
@@ -162,7 +158,7 @@
                   ($x9 (sp (+ shs0 (shl (- want 1) 7)))
                     ($x12 (xchg i64 (i64->ptr sp) 0 1) (call-void "rt_spin_lock" sp))
                     (let-mv ((_seen i64) (ok b1)) (cas i64 (i64->ptr hp) 0 0 want) (if ok (ret sp)))
-                    (store-rel i64 (i64->ptr sp) 0 0)))))))
+                    ($x48 sp 0 0)))))))
         (while (== 1 1)
           ($x8
             (tag
@@ -197,7 +193,7 @@
                         (continue)))))
                     (ret sp)))
                 ($x9 (want (+ (load i64 (i64->ptr cw) 72) 1))
-                  ($x11 (== want tag) (if (!= cell tag) (store-rel i64 (i64->ptr hp) 0 tag)) (ret sp))
+                  ($x11 (== want tag) (if (!= cell tag) ($x48 hp 0 tag)) (ret sp))
                   ($x9
                     (rh (call "rt_acr_reactor_rehome" sp fd hp cell want (if (== persist 2) 1 0)))
                     (if (== rh 0) (ret sp))
@@ -213,10 +209,10 @@
       ->
       ()
       (attrs noguard)
-      (store i32 (i64->ptr ev_ptr) 0 (trunc i32 ev_mask))
+      ($x51 ev_ptr 0 (trunc i32 ev_mask))
       (if (== (arch-id) 0)
-        (store i64 (i64->ptr ev_ptr) 4 data_val)
-        (progn (store i32 (i64->ptr ev_ptr) 4 (trunc i32 0)) (store i64 (i64->ptr ev_ptr) 8 data_val))))
+        ($x45 ev_ptr 4 data_val)
+        (progn ($x51 ev_ptr 4 (trunc i32 0)) ($x45 ev_ptr 8 data_val))))
     (routine "rt_acr_reactor_fdwt_ptr" ((fd i64))
       i64
       (if (or (< fd 0) (>= fd 1048576)) (ret 0))
@@ -228,7 +224,7 @@
       ->
       ()
       (attrs noguard)
-      ($x9 (e (+ hp (shl i 4))) ($x3 (i64->ptr e) 0 dl 8 w) (store i64 (i64->ptr w) 88 (+ i 1))))
+      ($x9 (e (+ hp (shl i 4))) ($x3 (i64->ptr e) 0 dl 8 w) ($x45 w 88 (+ i 1))))
     (routine "rt_acr_reactor_heap_up" (($x7 hp i0 dl w))
       ->
       ()
@@ -269,7 +265,7 @@
               (if (!= hp 0) (sys-void munmap hp (shl cap 4)))
               ($x3 (i64->ptr sb) 96 nb 112 ncap)
               (set! hp nb))))
-        (store-rel i64 (i64->ptr sb) 104 (+ n 1))
+        ($x48 sb 104 (+ n 1))
         (call-void "rt_acr_reactor_heap_up" hp n (load i64 (i64->ptr w) 32) w)
         (ret 0)))))
 
@@ -282,13 +278,13 @@
       (attrs noguard)
       ($x9
         (hi ($x6 w 88) cnt ($x6 sb 104) hp (load i64 (i64->ptr sb) 96))
-        (store i64 (i64->ptr w) 88 0)
+        ($x45 w 88 0)
         (if (or (<= hi 0) (> hi cnt)) (ret))
         (if (!= ($x6 (+ hp (shl (- hi 1) 4)) 8) w) (ret))
         ($x9 (i (- hi 1) n (- cnt 1))
-          (store i64 (i64->ptr sb) 104 n)
+          ($x45 sb 104 n)
           ($x13 n
-            ($x9 (hint (if (== (load i64 (i64->ptr sb) 64) 0) 32 40)) (store-rel i64 (i64->ptr (+ sb hint)) 0 0)))
+            ($x9 (hint (if (== (load i64 (i64->ptr sb) 64) 0) 32 40)) ($x48 (+ sb hint) 0 0)))
           (if (== i n) (ret))
           ($x8
             (le (+ hp (shl n 4)) ldl ($x6 le 0) lw ($x6 le 8))
@@ -302,8 +298,8 @@
       (attrs noguard)
       ($x9 (old_hd ($x6 whd 0))
         ($x3 (i64->ptr w) 0 old_hd 8 0)
-        (if (!= old_hd 0) (store i64 (i64->ptr old_hd) 8 w))
-        (store i64 (i64->ptr whd) 0 w)
+        (if (!= old_hd 0) ($x45 old_hd 8 w))
+        ($x45 whd 0 w)
         ($x3 (i64->ptr w) 120 0 128 0)
         ($x8
           (wfd (load i64 (i64->ptr w) 16)
@@ -313,9 +309,9 @@
             ($x12 fdst ($x40 fdst 8 (shl wfd 6)) 0))
           ($x12 wp
             ($x9 (fh (load i64 (i64->ptr wp) 0))
-              (store i64 (i64->ptr w) 120 fh)
-              (if (!= fh 0) (store i64 (i64->ptr fh) 128 w))
-              (store i64 (i64->ptr wp) 0 w)))))
+              ($x45 w 120 fh)
+              (if (!= fh 0) ($x45 fh 128 w))
+              ($x45 wp 0 w)))))
       ($x8
         (sb (- whd 24) owner (load i64 (i64->ptr sb) 64))
         ($x12 owner
@@ -323,7 +319,7 @@
             ((cw i64 (load i64 (i64->ptr (+ (tc-load base) 122896)) 0)))
             (if
               (and (!= cw 0) (== (+ (load i64 (i64->ptr cw) 72) 1) owner))
-              (store-rel i64 (i64->ptr sb) 32 (+ (load i64 (i64->ptr sb) 32) 1))
+              ($x48 sb 32 (+ (load i64 (i64->ptr sb) 32) 1))
               (xadd i64 (i64->ptr sb) 32 1))))))
     (routine "rt_acr_reactor_unlink_locked" (($x7 whd w))
       ->
@@ -340,15 +336,15 @@
           (if (u< wfd 1048576) (load-acq i64 (i64->ptr (sym-addr "acr_reactor_fdst")) 0) 0)
           wp
           ($x12 fdst ($x40 fdst 8 (shl wfd 6)) 0))
-        ($x12 prv (store i64 (i64->ptr prv) 0 nxt) (store i64 (i64->ptr whd) 0 nxt))
-        ($x12 nxt (store i64 (i64->ptr nxt) 8 prv))
+        ($x12 prv ($x45 prv 0 nxt) ($x45 whd 0 nxt))
+        ($x12 nxt ($x45 nxt 8 prv))
         ($x12 wp
           ($x9
             (fn (load i64 (i64->ptr w) 120) fp ($x6 w 128))
             (if (!= fp 0)
-              (store i64 (i64->ptr fp) 120 fn)
-              (if (== (load i64 (i64->ptr wp) 0) w) (store i64 (i64->ptr wp) 0 fn)))
-            (if (!= fn 0) (store i64 (i64->ptr fn) 128 fp))))
+              ($x45 fp 120 fn)
+              (if (== (load i64 (i64->ptr wp) 0) w) ($x45 wp 0 fn)))
+            (if (!= fn 0) ($x45 fn 128 fp))))
         ($x3 (i64->ptr w) 0 0 8 0 120 0 128 0)
         ($x9 (sb (- whd 24))
           ($x12 (load i64 (i64->ptr sb) 64)
@@ -356,10 +352,10 @@
               (ring (load i64 (i64->ptr sb) 48) remaining (- (load i64 (i64->ptr sb) 32) 1))
               ($x12 ring
                 (progn
-                  (if (== ($x6 ring 280) w) (store i64 (i64->ptr ring) 280 nxt))
-                  (if (== ($x6 w 112) 6) (store-rel i64 (i64->ptr ring) 4200 1))))
-              ($x13 remaining (progn (store-rel i64 (i64->ptr sb) 80 0) (store-rel i64 (i64->ptr sb) 40 0)))
-              (store-rel i64 (i64->ptr sb) 32 remaining))))))
+                  (if (== ($x6 ring 280) w) ($x45 ring 280 nxt))
+                  (if (== ($x6 w 112) 6) ($x48 ring 4200 1))))
+              ($x13 remaining (progn ($x48 sb 80 0) ($x48 sb 40 0)))
+              ($x48 sb 32 remaining))))))
     (routine "rt_acr_reactor_fd_iter" (($x7 whd fd))
       ->
       (i64 i64)
@@ -420,7 +416,7 @@
           ($x9
             (nxt (load i64 (i64->ptr cur) 0) act (load i64 (i64->ptr cur) 40))
             (xadd i64 (i64->ptr act) 208 1)
-            (store-rel i64 (i64->ptr cur) 56 1)
+            ($x48 cur 56 1)
             (call-void "rt_acr_wake_from_io" act)
             (call-void "rt_acr_desc_release" act)
             (set! cur nxt)))))
@@ -446,7 +442,7 @@
                 ($x9
                   (rc (call "rt_acr_sys_epoll_pwait2" epfd buf 64 ts 0 8))
                   (if (and (!= rc -38) (!= rc -1) (!= rc -13)) (ret rc))
-                  (store-rel i64 (i64->ptr disabled) 0 1)))))
+                  ($x48 disabled 0 1)))))
           (tailcall "rt_acr_sys_epoll_pwait" epfd buf 64 (sdiv (+ ns 999999) 1000000) 0 8))))))
 
 ;; Emit bounded hit-adaptive active-worker epoll micro-recheck before OS sleep.
@@ -458,7 +454,7 @@
         (stc (load i64 (i64->ptr w) 48) bud ($x6 (+ stc 128088) 0))
         (if (<= bud 0)
           ($x9 (pc (+ ($x6 (+ stc 128096) 0) 1))
-            (store i64 (i64->ptr (+ stc 128096)) 0 pc)
+            ($x45 (+ stc 128096) 0 pc)
             ($x12 (and pc 15) (ret 0))
             (set! bud 1)))
         (let ((r i64 0))
@@ -480,22 +476,22 @@
                 ($x23 s 4)))
             ($x9
               (n (call "rt_acr_sys_epoll_pwait" epfd ev_buf 64 0 0 8))
-              ($x11 (> n 0) (store i64 (i64->ptr (+ stc 128088)) 0 (if (< bud 3) (+ bud 1) 3)) (ret n))
+              ($x11 (> n 0) ($x45 (+ stc 128088) 0 (if (< bud 3) (+ bud 1) 3)) (ret n))
               (if (< n 0) (ret n)))
             (set! r (+ r 1))))
-        (store i64 (i64->ptr (+ stc 128088)) 0 0)
+        ($x45 (+ stc 128088) 0 0)
         (ret 0)))
     (routine "rt_acr_reactor_arm_rel_idle" (($x7 w sh stc is_own take_first))
       i64
       (let ((now2 i64 (call "rt_acr_now_ns")))
         (if
           (and (!= is_own 0) (> now2 0) (> now2 (load i64 (i64->ptr (+ stc 126464)) 0)))
-          (store i64 (i64->ptr (+ stc 126464)) 0 now2))
+          ($x45 (+ stc 126464) 0 now2))
         (call-void "rt_spin_lock" sh)
         (let-mv ((_nx i64) (wake i64))
           (call "rt_acr_reactor_expire_locked" sh (if (< now2 0) 9223372036854775807 now2) 0)
           (call-void "rt_spin_unlock" sh)
-          ($x12 is_own (store i64 (i64->ptr (+ stc 127512)) 0 0))
+          ($x12 is_own ($x45 (+ stc 127512) 0 0))
           ($x12 wake (ret (call "rt_acr_wake_batch_on_worker" w wake take_first)))
           (ret 0))))))
 
@@ -537,18 +533,18 @@
               (if
                 (and (== need_clk 0) (!= def_rel 0) (!= is_own 0))
                 ($x9 (pc_d (+ ($x6 (+ stc 128104) 0) 1))
-                  (store i64 (i64->ptr (+ stc 128104)) 0 pc_d)
+                  ($x45 (+ stc 128104) 0 pc_d)
                   ($x15 (or (== (and pc_d 3) 0) (<= (load i64 (i64->ptr (+ stc 127512)) 0) 1)) need_clk 1)))
               ($x12 need_clk (set! now (call "rt_acr_now_ns")))
               ($x12 is_own
                 (progn
-                  (if (and (> now 0) (> now (load i64 (i64->ptr (+ stc 126464)) 0))) (store i64 (i64->ptr (+ stc 126464)) 0 now))
+                  (if (and (> now 0) (> now (load i64 (i64->ptr (+ stc 126464)) 0))) ($x45 (+ stc 126464) 0 now))
                   ($x13 def_rel
-                    (store i64 (i64->ptr (+ stc 127512)) 0 0)
+                    ($x45 (+ stc 127512) 0 0)
                     ($x12 need_clk
                       ($x9
                         (t0 (load i64 (i64->ptr (+ stc 127512)) 0))
-                        (if (<= t0 1) (if (> now 0) (store i64 (i64->ptr (+ stc 127512)) 0 now)) ($x15 (or (< now t0) (>= (- now t0) 12000000)) arm_now 1))))))
+                        (if (<= t0 1) (if (> now 0) ($x45 (+ stc 127512) 0 now)) ($x15 (or (< now t0) (>= (- now t0) 12000000)) arm_now 1))))))
                 ($x15 (and (!= def_rel 0) (== blocking 0)) arm_now 1))
               (while
                 (or (!= arm_now 0) (and (!= ndl 0) (or (< now 0) (>= now ndl))))
@@ -558,7 +554,7 @@
                   (call "rt_acr_reactor_expire_locked" sh (if (< now 0) 9223372036854775807 now) 0)
                   (call-void "rt_spin_unlock" sh)
                   ($x10 ndl next def_rel 0)
-                  ($x12 is_own (store i64 (i64->ptr (+ stc 127512)) 0 0))
+                  ($x12 is_own ($x45 (+ stc 127512) 0 0))
                   ($x12 wake ($x9 (first (call "rt_acr_wake_batch_on_worker" w wake (if (== first_act 0) take_first 0))) ($x15 (!= first 0) first_act first)))))
               (if
                 (and (== first_act 0) (!= do_wait 0) (!= blocking 0))
@@ -599,7 +595,7 @@
                         ($x15 (and (!= sa 0) (!= (call "rt_acr_uring_repoll" w ring sa) 0)) wake (call "rt_acr_uring_inline_poll" sh ring 0 own))))
                     ($x12 wake
                       (progn
-                        (if (and (!= blocking 0) (!= own 0) (== ($x6 (+ stc 128088) 0) 0)) (store i64 (i64->ptr (+ stc 128088)) 0 2))
+                        (if (and (!= blocking 0) (!= own 0) (== ($x6 (+ stc 128088) 0) 0)) ($x45 (+ stc 128088) 0 2))
                         (set! first_act (call "rt_acr_wake_batch_on_worker" w wake take_first)))
                       ($x15 (and (!= blocking 0) (!= def_rel 0)) first_act (call "rt_acr_reactor_arm_rel_idle" w sh stc is_own take_first)))
                     (set! do_wait 0))))
@@ -617,18 +613,18 @@
                     ($x9 (sa (load i64 (i64->ptr (+ (tc-load base) 122888)) 0)) ($x15 (!= sa 0) n (call "rt_acr_reactor_epoll_repoll" w epfd_w ev_buf sa))))
                   (if (> n 0)
                     (progn
-                      (if (and (!= blocking 0) (!= is_own 0) (>= n 2)) (store i64 (i64->ptr (+ stc 128088)) 0 1))
+                      (if (and (!= blocking 0) (!= is_own 0) (>= n 2)) ($x45 (+ stc 128088) 0 1))
                       (if (!= (xchg i64 (i64->ptr sh) 0 1) 0) (call-void "rt_spin_lock" sh))
                       (let-mv ((wake i64) (info i64))
                         (call "rt_acr_reactor_dispatch_locked" sh ev_buf n 0)
-                        (store-rel i64 (i64->ptr sh) 0 0)
+                        ($x48 sh 0 0)
                         (if (and (!= (and info 1) 0) (== sid (load i64 (i64->ptr w) 72))) (call-void "rt_acr_reactor_evfd_drain" sh))
                         ($x12 wake (set! first_act (call "rt_acr_wake_batch_on_worker" w wake take_first)))))
                     ($x15 (and (== n 0) (!= blocking 0) (!= def_rel 0)) first_act (call "rt_acr_reactor_arm_rel_idle" w sh stc is_own take_first)))))
-              ($x12 blocking (store-rel i64 (i64->ptr sh) 72 0))
-              (store-rel i64 (i64->ptr sh) 88 0)
+              ($x12 blocking ($x48 sh 72 0))
+              ($x48 sh 88 0)
               ($x12 (load-acq i64 (i64->ptr sh) 56) (call-void "rt_acr_upb_accept_release" sh))
-              ($x12 out_act (store i64 (i64->ptr out_act) 0 first_act)))))))
+              ($x12 out_act ($x45 out_act 0 first_act)))))))
     (routine "rt_acr_reactor_poll_shard"
       (($x7 w blocking timer_dl take_first out_act))
       ->
@@ -649,7 +645,7 @@
         ($x11 (!= tk (load i64 (i64->ptr snap) 0)) ($x3 (i64->ptr snap) 0 tk 8 0) (ret 0))
         ($x9
           (now (call "rt_acr_now_ns") t0 (load i64 (i64->ptr snap) 8))
-          ($x11 (== t0 0) (store i64 (i64->ptr snap) 8 (if (<= now 0) 1 now)) (ret 0))
+          ($x11 (== t0 0) ($x45 snap 8 (if (<= now 0) 1 now)) (ret 0))
           (ret (if (or (< now t0) (>= (- now t0) 200000)) 1 0)))))))
 
 ;; Emit peer-shard poll stealing and final-close fd deregistration.
@@ -697,13 +693,13 @@
                         (if (and (> sdl now_p) (< sdl cap_dl)) sdl cap_dl)
                         cur_d
                         ($x6 out_dl 0))
-                        (if (or (== cur_d 0) (< want cur_d)) (store i64 (i64->ptr out_dl) 0 want)))))
+                        (if (or (== cur_d 0) (< want cur_d)) ($x45 out_dl 0 want)))))
                         (progn
                         ($x13 now_p (set! now_p (call "rt_acr_now_ns")))
                         (if (> now_p 0)
                         ($x9
                         (want (+ now_p 2000000) cur_d ($x6 out_dl 0))
-                        (if (or (== cur_d 0) (< want cur_d)) (store i64 (i64->ptr out_dl) 0 want)))))))))))
+                        (if (or (== cur_d 0) (< want cur_d)) ($x45 out_dl 0 want)))))))))))
             ($x23 sid 1)))))
     (routine "rt_acr_reactor_lock_delete" ((fd i64))
       i64
@@ -743,7 +739,7 @@
           ($x8
             (stp (call "rt_acr_reactor_fdst_ptr" fd) st ($x13 stp 0 ($x29 (i64->ptr stp) 0)))
             (set! moved (and st 32))
-            ($x12 stp (store i32 (i64->ptr stp) 0 (trunc i32 (and st -256)))))
+            ($x12 stp ($x51 stp 0 (trunc i32 (and st -256)))))
           (let-mv ((c0 i64) (noff i64))
             (call "rt_acr_reactor_fd_iter" whd fd)
             ($x9 (cur c0)
@@ -755,7 +751,7 @@
                       (call-void "rt_acr_uring_cancel_locked" sp cur -9)
                       (progn ($x3 (i64->ptr cur) 48 -9 0 wake_head) (set! wake_head cur))))
                   (set! cur nxt)))))
-          ($x9 (hp (call "rt_acr_reactor_fdsh_ptr" fd)) (if (!= hp 0) (store-rel i64 (i64->ptr hp) 0 0)))
+          ($x9 (hp (call "rt_acr_reactor_fdsh_ptr" fd)) (if (!= hp 0) ($x48 hp 0 0)))
           (call-void "rt_spin_unlock" sp)
           ($x12 retire (call-void "rt_acr_uring_retire" sp))
           ($x12 wake_head (call-void "rt_acr_reactor_wake_list" wake_head))
@@ -909,9 +905,7 @@
           (store-rel i32 (i64->ptr sp)
             4
             (trunc i32 (or (or (and (+ e1 1) 2147483647) (and e1 2147483648)) ($x12 (and rev 8218) 2147483648 0))))))
-      (store i32 (i64->ptr sp)
-        0
-        (trunc i32
+      ($x51 sp 0 (trunc i32
           (or (or (zext i64 (load i32 (i64->ptr sp) 0)) ($x13 taken (and rev 24) 0)) (and (and rev 5) (xor taken -1))))))
     (routine "rt_acr_reactor_dispatch_locked" (($x7 sb ev_buf n wake0))
       ->
@@ -976,15 +970,15 @@
                         ($x6 c2 128)
                         rem
                         (- (load i64 (i64->ptr sb) 32) 1))
-                        ($x12 prv (store i64 (i64->ptr prv) 0 nxt) (store i64 (i64->ptr whd) 0 nxt))
-                        ($x12 nxt (store i64 (i64->ptr nxt) 8 prv))
+                        ($x12 prv ($x45 prv 0 nxt) ($x45 whd 0 nxt))
+                        ($x12 nxt ($x45 nxt 8 prv))
                         (if (!= fp 0)
-                        (store i64 (i64->ptr fp) 120 fn)
-                        (if (== (load i64 (i64->ptr slot) 8) c2) (store i64 (i64->ptr slot) 8 fn)))
-                        (if (!= fn 0) (store i64 (i64->ptr fn) 128 fp))
+                        ($x45 fp 120 fn)
+                        (if (== (load i64 (i64->ptr slot) 8) c2) ($x45 slot 8 fn)))
+                        (if (!= fn 0) ($x45 fn 128 fp))
                         ($x3 (i64->ptr c2) 8 0 120 0 128 0)
-                        (if (== rem 0) (progn (store-rel i64 (i64->ptr sb) 80 0) (store-rel i64 (i64->ptr sb) 40 0)))
-                        (store-rel i64 (i64->ptr sb) 32 rem))
+                        (if (== rem 0) (progn ($x48 sb 80 0) ($x48 sb 40 0)))
+                        ($x48 sb 32 rem))
                         (call-void "rt_acr_reactor_unlink_locked" whd c2))
                         ($x3 (i64->ptr c2) 48 rev 0 w_ready)
                         (set! w_ready c2))))
@@ -997,9 +991,7 @@
                         (trunc i32
                         (or (or (and (+ e1 1) 2147483647) (and e1 2147483648)) ($x12 (and rev 8218) 2147483648 0))))))
                         ($x12 et
-                        (store i32 (i64->ptr sp)
-                        0
-                        (trunc i32 (or (or st ($x13 taken (and rev 24) 0)) (and (and rev 5) (xor taken -1)))))
+                        ($x51 sp 0 (trunc i32 (or (or st ($x13 taken (and rev 24) 0)) (and (and rev 5) (xor taken -1)))))
                         ($x12 matched (call-void "rt_acr_reactor_rearm_or_del_locked" whd epfd wfd)))))))))))
             ($x23 ep (if (== (arch-id) 0) 12 16))
             (set! i (+ i 1)))
@@ -1397,24 +1389,24 @@
                   (if (< rc 0) (ret rc)))
                 (store-rel i32 (i64->ptr sp) 4 (trunc i32 (and (+ ($x29 (i64->ptr sp) 4) 1) 2147483647)))
                 (set! st (or (shl gen 8) (or 128 (and st 32))))
-                (store i32 (i64->ptr sp) 0 (trunc i32 st))))
+                ($x51 sp 0 (trunc i32 st))))
             ($x8
               (mask (or (and events 5) 24) ready (and st mask))
-              ($x11 (!= ready 0) (store i32 (i64->ptr sp) 0 (trunc i32 (and st (xor mask -1)))) (ret ready)))
+              ($x11 (!= ready 0) ($x51 sp 0 (trunc i32 (and st (xor mask -1)))) (ret ready)))
             ($x9
               (old_hd ($x6 whd 0) fh (load i64 (i64->ptr sp) 8) owner (load i64 (i64->ptr sb) 64))
               ($x3 (i64->ptr w) 0 old_hd 8 0)
-              (if (!= old_hd 0) (store i64 (i64->ptr old_hd) 8 w))
-              (store i64 (i64->ptr whd) 0 w)
+              (if (!= old_hd 0) ($x45 old_hd 8 w))
+              ($x45 whd 0 w)
               ($x3 (i64->ptr w) 120 fh 128 0)
-              (if (!= fh 0) (store i64 (i64->ptr fh) 128 w))
-              (store i64 (i64->ptr sp) 8 w)
+              (if (!= fh 0) ($x45 fh 128 w))
+              ($x45 sp 8 w)
               ($x12 owner
                 (let
                   ((cw i64 (load i64 (i64->ptr (+ (tc-load base) 122896)) 0)))
                   (if
                     (and (!= cw 0) (== (+ (load i64 (i64->ptr cw) 72) 1) owner))
-                    (store-rel i64 (i64->ptr sb) 32 (+ (load i64 (i64->ptr sb) 32) 1))
+                    ($x48 sb 32 (+ (load i64 (i64->ptr sb) 32) 1))
                     (xadd i64 (i64->ptr sb) 32 1))))))
           ($x9 (comb events gen 0)
             (let-mv ((s0 i64) (noff i64))
@@ -1426,8 +1418,8 @@
                     ($x10 comb (or comb ($x6 scan 24)) gen ($x6 scan 136)))
                   (set! scan ($x6 (+ scan noff) 0)))))
             ($x13 gen
-              (progn (set! gen (or (and (+ ($x6 sb 120) 1) 1073741823) 1073741824)) (store i64 (i64->ptr sb) 120 gen)))
-            (store i64 (i64->ptr w) 136 gen)
+              (progn (set! gen (or (and (+ ($x6 sb 120) 1) 1073741823) 1073741824)) ($x45 sb 120 gen)))
+            ($x45 w 136 gen)
             (call-void "rt_acr_reactor_pack_ev" ev (or comb 1073741824) ($x28 gen 32 (+ fd 1)))
             ($x9
               (rc (call "rt_acr_sys_epoll_ctl" epfd 1 fd ev))
@@ -1469,7 +1461,7 @@
                 ($x12 warr
                   (progn
                     (set! target (+ warr (* (- owner 1) 192)))
-                    (store-rel i64 (i64->ptr sb) 80 (or (load i64 (i64->ptr sb) 80) 1))
+                    ($x48 sb 80 (or (load i64 (i64->ptr sb) 80) 1))
                     (set! wake_peer 1)
                     ($x9
                       (sleep_mode (load-acq i64 (i64->ptr target) 176))
@@ -1538,7 +1530,7 @@
           (+ sb 24)
           w
           (ptr->i64 (alloca 152)))
-        ($x12 rel_p (store i64 (i64->ptr rel_p) 0 0))
+        ($x12 rel_p ($x45 rel_p 0 0))
         ($x11 (== (load-acq i64 (i64->ptr act) 192) 2) (call-void "rt_spin_unlock" sb) (call-void "rt_acr_tcp_fd_unpin_cur") (ret -4))
         ($x12 close_key
           ($x9 (ux_bit (shl 1 62))
@@ -1563,7 +1555,7 @@
           ($x8
             (fdst_d (if (u< fd 1048576) (load-acq i64 (i64->ptr (sym-addr "acr_reactor_fdst")) 0) 0) epp ($x12 fdst_d ($x40 fdst_d 4 (shl fd 6)) 0))
             ($x11 (or (== epp 0) (!= ($x29 (i64->ptr epp) 0) (- dtok 1))) (call-void "rt_spin_unlock" sb) (call-void "rt_acr_tcp_fd_unpin_cur") (ret 1))))
-        (store i64 (i64->ptr w) 144 0)
+        ($x45 w 144 0)
         ($x9 (defer_rel 0)
           ($x12 rel_p
             (let
@@ -1571,15 +1563,15 @@
               (if
                 (and (!= owner 0) (!= cw 0) (== (+ (load i64 (i64->ptr cw) 72) 1) owner))
                 (progn (set! dl 1)
-                  (store i64 (i64->ptr w) 144 tns)
+                  ($x45 w 144 tns)
                   (if
                     (and (or (== (load i64 (i64->ptr sb) 48) 0) (== events_mask 1)) (>= tns 50000000))
                     (let ((stc i64 (load i64 (i64->ptr cw) 48)))
                       (set! defer_rel 1)
-                      (if (== (load i64 (i64->ptr (+ stc 127512)) 0) 0) (let ((ln i64 (load i64 (i64->ptr (+ stc 126464)) 0))) (store i64 (i64->ptr (+ stc 127512)) 0 (if (> ln 0) ln 1)))))))
+                      (if (== (load i64 (i64->ptr (+ stc 127512)) 0) 0) (let ((ln i64 (load i64 (i64->ptr (+ stc 126464)) 0))) ($x45 (+ stc 127512) 0 (if (> ln 0) ln 1)))))))
                 (let ((now i64 (call "rt_acr_now_ns"))) ($x11 (< now 0) (call-void "rt_spin_unlock" sb) (call-void "rt_acr_tcp_fd_unpin_cur") (ret 0)) (set! dl (+ now tns))))))
           ($x3 (i64->ptr w) 16 fd 24 events_mask 32 ($x12 defer_rel 0 dl) 40 act 48 0 56 0 64 close_key 72 0 80 key2 88 0 104 0)
-          (store-rel i64 (i64->ptr act) 216 0)
+          ($x48 act 216 0)
           ($x11 (and (!= dl 0) (== defer_rel 0) (< (call "rt_acr_reactor_heap_push" sb w) 0)) (call-void "rt_spin_unlock" sb) (call-void "rt_acr_tcp_fd_unpin_cur") (ret -12))
           ($x8
             (ring
@@ -1594,7 +1586,7 @@
                 ($x13 (and st 128)
                   (progn
                     ($x11 (!= ready 0)
-                      (store i32 (i64->ptr sp) 0 (trunc i32 (and st (xor mask -1))))
+                      ($x51 sp 0 (trunc i32 (and st (xor mask -1))))
                       (call-void "rt_acr_reactor_heap_remove" sb w)
                       (call-void "rt_spin_unlock" sb)
                       (call-void "rt_acr_tcp_fd_unpin_cur")
@@ -1604,21 +1596,21 @@
                         (and (!= (load i64 (i64->ptr sp) 24) 0) (or (== out 0) (!= ($x6 sp 56) 0)))
                         (set! on_ring 2)
                         (progn (call "rt_acr_uring_watch_locked" ring sp fd out) (set! on_ring 3))))))))
-            (store i64 (i64->ptr w) 112 (if (== on_ring 3) 2 on_ring))
+            ($x45 w 112 (if (== on_ring 3) 2 on_ring))
             ($x12 on_ring
               (progn (call-void "rt_acr_reactor_link_locked" whd w) (if (== on_ring 1) (call-void "rt_acr_uring_queue_locked" sb w)))
               ($x9
                 (rc (call "rt_acr_reactor_epoll_link_locked" sb w persist))
                 ($x12 rc (progn ($x13 defer_rel (call-void "rt_acr_reactor_heap_remove" sb w)) (call-void "rt_spin_unlock" sb) (call-void "rt_acr_tcp_fd_unpin_cur") (ret rc)))))
             ($x12 defer_rel
-              (progn ($x13 (and (load i64 (i64->ptr sb) 80) 2) (store-rel i64 (i64->ptr sb) 80 (or (load i64 (i64->ptr sb) 80) 2))) (store-rel i64 (i64->ptr sb) 0 0))
+              (progn ($x13 (and (load i64 (i64->ptr sb) 80) 2) ($x48 sb 80 (or (load i64 (i64->ptr sb) 80) 2))) ($x48 sb 0 0))
               (call-void "rt_acr_reactor_publish_wait" sb owner dl on_ring)))
           ($x9
             (pins_u (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_pins_raw")) 0))
-            ($x12 pins_u ($x9 (cw_u (load i64 (i64->ptr (+ (tc-load base) 122896)) 0)) ($x12 cw_u (store-rel i64 (i64->ptr (+ pins_u (shl ($x6 cw_u 72) 6))) 0 0)))))
+            ($x12 pins_u ($x9 (cw_u (load i64 (i64->ptr (+ (tc-load base) 122896)) 0)) ($x12 cw_u ($x48 (+ pins_u (shl ($x6 cw_u 72) 6)) 0 0)))))
           (call-void "rt_acr_park_wait_io" act)
           (while (== (load-acq i64 (i64->ptr w) 56) 0) (call-void "rt_acr_park_wait_io" act))
-          ($x12 rel_p (store i64 (i64->ptr rel_p) 0 ($x13 (load i64 (i64->ptr w) 144) (load i64 (i64->ptr w) 32) 0)))
+          ($x12 rel_p ($x45 rel_p 0 ($x13 (load i64 (i64->ptr w) 144) (load i64 (i64->ptr w) 32) 0)))
           (ret (load i64 (i64->ptr w) 48)))))))
 
 ;; Return the dedicated worker-local ET deferred EPOLLIN fast path for rt_acr_tcp_read_pinned.
