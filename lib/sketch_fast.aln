@@ -391,12 +391,15 @@
             (,c2 (u64->fx (u64-and (u64+ ,uw2 (u64-shr (u64* ,uw (u64-xor c3--b2 (u64-shr c3--b2 16))) 32)) 524287))))
        ,body))
 
-  ;; Branchless (!i32-vec 2048) increment on fixed-stride 516/1032 layout (hoisted BCE + disp 0x81b/0x102b folding).
+  ;; Branchless (!i32-vec 2048) increment on fixed-stride 516/1032 layout (parallel 3-row load + disp 0x81b/0x102b folding).
   (defmacro cms-i32-a1-516! (v h uw)
     `(with-cms-col3-516 ,h ,uw ca--c0 ca--c1 ca--c2
-       (let* (((,v (!i32-vec 2048)) (put ,v ca--c0 (fxand (fx+ (i32-vec-ref ,v ca--c0) 1) 2147483647)))
-              ((,v (!i32-vec 2048)) (put ,v ca--c1 (fxand (fx+ (i32-vec-ref ,v ca--c1) 1) 2147483647))))
-         (put ,v ca--c2 (fxand (fx+ (i32-vec-ref ,v ca--c2) 1) 2147483647)))))
+       (let* ((ca--v0 (fxand (fx+ (i32-vec-ref ,v ca--c0) 1) 2147483647))
+              (ca--v1 (fxand (fx+ (i32-vec-ref ,v ca--c1) 1) 2147483647))
+              (ca--v2 (fxand (fx+ (i32-vec-ref ,v ca--c2) 1) 2147483647))
+              ((,v (!i32-vec 2048)) (put ,v ca--c0 ca--v0))
+              ((,v (!i32-vec 2048)) (put ,v ca--c1 ca--v1)))
+         (put ,v ca--c2 ca--v2))))
 
   ;; Branchless !i32-vec increment for wide tables (w > 511).
   (defmacro cms-i32-a1-wide! (v h uw uw2)
@@ -496,17 +499,22 @@
         (with-mm-from-k0 (u64* (u64 i) 14313749767032793493) sd h
           (cms-add3-small-tail (cms-i32-a1-516! v h uw) (fx+ i 1) end w0 sl sh)))))
 
-  ;; Single-backedge 32x (4 x B=8 with k-carry) (!i32-vec 2048) CMS add (hoisted mm, disp 0x81b/0x102b, minimal loop overhead).
-  (def- cms-add3-i32-small ((v (!i32-vec 2048)) (i i64) (end i64) (w0 i64) (sl i64) (sh i64)) -> (!i32-vec 2048)
+  ;; Single-backedge 32x (4 x B=8 with k-carry) (!i32-vec 2048) CMS add returning v directly (low spills, disp 0x81b/0x102b).
+  (def- cms-add3-small-main ((v (!i32-vec 2048)) (i i64) (lim i64) (w0 i64) (sl i64) (sh i64)) -> (!i32-vec 2048)
     (let* ((sd (mm-seed sl sh)) (w (fxand w0 511)) (uw (u64 w))
-           (mm (u64-xor (u64-shr (u64 w0) 63) 14313749767032793493)) (lim (fx- end 31)))
-      (if (fx>= i lim)
-        (cms-add3-small-tail v i end w0 sl sh)
+           (mm (u64-xor (u64-shr (u64 w0) 63) 14313749767032793493)))
+      (if (fx>= i lim) v
         (cms-add8-step! v (u64* (u64 i) mm) sd mm uw k7
           (cms-add8-step! v (u64+ k7 mm) sd mm uw k15
             (cms-add8-step! v (u64+ k15 mm) sd mm uw k23
               (cms-add8-step! v (u64+ k23 mm) sd mm uw k31
-                (cms-add3-i32-small v (fx+ i 32) end w0 sl sh))))))))
+                (cms-add3-small-main v (fx+ i 32) lim w0 sl sh))))))))
+
+  ;; Run 32x fixed-stride 3-row CMS range update main loop then 0..31 tail keys.
+  (def- cms-add3-i32-small ((v (!i32-vec 2048)) (i i64) (end i64) (w0 i64) (sl i64) (sh i64)) -> (!i32-vec 2048)
+    (let* ((lim (fx+ i (fxand (fx- end i) -32)))
+           ((v1 (!i32-vec 2048)) (cms-add3-small-main v i lim w0 sl sh)))
+      (cms-add3-small-tail v1 lim end w0 sl sh)))
 
   ;; Tail loop for wide (w > 511) 3-row CMS range update.
   (def- cms-add3-wide-tail ((v !i32-vec) (i i64) (end i64) (w i64) (sl i64) (sh i64)) -> !i32-vec
@@ -564,12 +572,19 @@
             (let ((c32b (if (fx= d 3) (cms-add3-i32-wide c32 i end w sl sh) (cms-add-i32-gen c32 i end w sl sh))))
               (cms-from-i32-loop dst c32b 0 nc)))))))
 
+  ;; Sequential read-modify-write variant of cms-i32-a1-516! kept for the 4x-unrolled batch kernel (lower register pressure).
+  (defmacro cms-i32-a1-516-seq! (v h uw)
+    `(with-cms-col3-516 ,h ,uw ca--c0 ca--c1 ca--c2
+       (let* (((,v (!i32-vec 2048)) (put ,v ca--c0 (fxand (fx+ (i32-vec-ref ,v ca--c0) 1) 2147483647)))
+              ((,v (!i32-vec 2048)) (put ,v ca--c1 (fxand (fx+ (i32-vec-ref ,v ca--c1) 1) 2147483647))))
+         (put ,v ca--c2 (fxand (fx+ (i32-vec-ref ,v ca--c2) 1) 2147483647)))))
+
   ;; Tail loop for (!i32-vec 2048) fixed-stride 3-row CMS i64-vec batch update.
   (def- cms-add3-batch-tail ((v (!i32-vec 2048)) (keys i64-vec) (i i64) (n i64) (wsl i64) (sh i64)) -> (!i32-vec 2048)
     (let* ((w (fxand wsl 511)) (sl (fxshr wsl 18)) (sd (mm-seed sl sh)) (uw (u64 w)))
       (if (fx>= i n) v
         (with-mm-from-k0 (u64* (u64 (i64-vec-ref keys i)) 14313749767032793493) sd h
-          (cms-add3-batch-tail (cms-i32-a1-516! v h uw) keys (fx+ i 1) n wsl sh)))))
+          (cms-add3-batch-tail (cms-i32-a1-516-seq! v h uw) keys (fx+ i 1) n wsl sh)))))
 
   ;; Single-backedge 4x-unrolled (!i32-vec 2048) fixed-stride 3-row CMS i64-vec batch update (hoisted mm, ZERO BCE!).
   (def- cms-add3-i32-batch-small ((v (!i32-vec 2048)) (keys i64-vec) (i i64) (n i64) (wsl i64) (sh i64)) -> (!i32-vec 2048)
@@ -582,8 +597,8 @@
                (c0 (u64* (u64 (i64-vec-ref keys (fx+ i 2))) mm))
                (d0 (u64* (u64 (i64-vec-ref keys (fx+ i 3))) mm)))
           (with-mm-4x-m a0 b0 c0 d0 sd mm h0 h1 h2 h3
-            (let* (((v (!i32-vec 2048)) (cms-i32-a1-516! v h0 uw)) ((v (!i32-vec 2048)) (cms-i32-a1-516! v h1 uw))
-                   ((v (!i32-vec 2048)) (cms-i32-a1-516! v h2 uw)) ((v (!i32-vec 2048)) (cms-i32-a1-516! v h3 uw)))
+            (let* (((v (!i32-vec 2048)) (cms-i32-a1-516-seq! v h0 uw)) ((v (!i32-vec 2048)) (cms-i32-a1-516-seq! v h1 uw))
+                   ((v (!i32-vec 2048)) (cms-i32-a1-516-seq! v h2 uw)) ((v (!i32-vec 2048)) (cms-i32-a1-516-seq! v h3 uw)))
               (cms-add3-i32-batch-small v keys (fx+ i 4) n wsl sh)))))))
 
   ;; Arbitrary-row CMS i64-vec batch update on !i32-vec (wsl=(sl<<18)|w).
@@ -639,22 +654,24 @@
               (cq--p2 (u64 (i32-vec-ref ,v cq--c2))))
          (if (u64< cq--p2 cq--m01) cq--p2 cq--m01))))
 
-  ;; First 8-key fixed-stride CMS query step using b32 on keys 0..1 so all 288 32-bit masks emit mov r32,r32.
+  ;; First 8-key fixed-stride CMS query step using b32 on keys 0..1 and balanced tree-sum reduction.
   (defmacro cms-qry8-first! (v k0 sd mm uw s-in k7 s-out body)
     `(with-mm-8x-mk ,k0 ,sd ,mm ,k7 qh--0 qh--1 qh--2 qh--3 qh--4 qh--5 qh--6 qh--7
-       (let* ((qs--0 (u64+ ,s-in (cms-i32-q1-516-b32! ,v qh--0 ,uw))) (qs--1 (u64+ qs--0 (cms-i32-q1-516-b32! ,v qh--1 ,uw)))
-              (qs--2 (u64+ qs--1 (cms-i32-q1-516! ,v qh--2 ,uw))) (qs--3 (u64+ qs--2 (cms-i32-q1-516! ,v qh--3 ,uw)))
-              (qs--4 (u64+ qs--3 (cms-i32-q1-516! ,v qh--4 ,uw))) (qs--5 (u64+ qs--4 (cms-i32-q1-516! ,v qh--5 ,uw)))
-              (qs--6 (u64+ qs--5 (cms-i32-q1-516! ,v qh--6 ,uw))) (,s-out (u64+ qs--6 (cms-i32-q1-516! ,v qh--7 ,uw))))
+       (let* ((q01 (u64+ (cms-i32-q1-516-b32! ,v qh--0 ,uw) (cms-i32-q1-516-b32! ,v qh--1 ,uw)))
+              (q23 (u64+ (cms-i32-q1-516! ,v qh--2 ,uw) (cms-i32-q1-516! ,v qh--3 ,uw)))
+              (q45 (u64+ (cms-i32-q1-516! ,v qh--4 ,uw) (cms-i32-q1-516! ,v qh--5 ,uw)))
+              (q67 (u64+ (cms-i32-q1-516! ,v qh--6 ,uw) (cms-i32-q1-516! ,v qh--7 ,uw)))
+              (,s-out (u64+ ,s-in (u64+ (u64+ q01 q23) (u64+ q45 q67)))))
          ,body)))
 
-  ;; Accumulate 8 consecutive fixed-stride i32-vec CMS queries via with-mm-8x-mk with hoisted mm, chaining k7 and s-out.
+  ;; Accumulate 8 consecutive fixed-stride i32-vec CMS queries via with-mm-8x-mk with hoisted mm and tree-sum reduction.
   (defmacro cms-qry8-step! (v k0 sd mm uw s-in k7 s-out body)
     `(with-mm-8x-mk ,k0 ,sd ,mm ,k7 qh--0 qh--1 qh--2 qh--3 qh--4 qh--5 qh--6 qh--7
-       (let* ((qs--0 (u64+ ,s-in (cms-i32-q1-516! ,v qh--0 ,uw))) (qs--1 (u64+ qs--0 (cms-i32-q1-516! ,v qh--1 ,uw)))
-              (qs--2 (u64+ qs--1 (cms-i32-q1-516! ,v qh--2 ,uw))) (qs--3 (u64+ qs--2 (cms-i32-q1-516! ,v qh--3 ,uw)))
-              (qs--4 (u64+ qs--3 (cms-i32-q1-516! ,v qh--4 ,uw))) (qs--5 (u64+ qs--4 (cms-i32-q1-516! ,v qh--5 ,uw)))
-              (qs--6 (u64+ qs--5 (cms-i32-q1-516! ,v qh--6 ,uw))) (,s-out (u64+ qs--6 (cms-i32-q1-516! ,v qh--7 ,uw))))
+       (let* ((q01 (u64+ (cms-i32-q1-516! ,v qh--0 ,uw) (cms-i32-q1-516! ,v qh--1 ,uw)))
+              (q23 (u64+ (cms-i32-q1-516! ,v qh--2 ,uw) (cms-i32-q1-516! ,v qh--3 ,uw)))
+              (q45 (u64+ (cms-i32-q1-516! ,v qh--4 ,uw) (cms-i32-q1-516! ,v qh--5 ,uw)))
+              (q67 (u64+ (cms-i32-q1-516! ,v qh--6 ,uw) (cms-i32-q1-516! ,v qh--7 ,uw)))
+              (,s-out (u64+ ,s-in (u64+ (u64+ q01 q23) (u64+ q45 q67)))))
          ,body)))
 
   ;; Tail loop for remaining 0..31 keys of fixed-stride 3-row CMS range sum.
