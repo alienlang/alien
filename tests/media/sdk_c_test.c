@@ -23,6 +23,17 @@
 
 #include "amm_core.h"
 
+#ifdef AMM_TESTING
+extern int32_t amm_alien_lib_init(void);
+extern int32_t amm_alien_lib_thread_detach(void);
+extern int32_t amm_alien_lib_shutdown(void);
+extern int64_t amm_native_exif_orient(const void *in_ptr, int64_t in_len,
+                                      void *err_ptr, int64_t err_cap);
+extern int64_t amm_native_decode(const void *in_ptr, int64_t in_len, const void *limits_ptr,
+                                 void *alloc_ctx, void *meta_ptr,
+                                 void *err_ptr, int64_t err_cap);
+#endif
+
 /* Always-active check macro (never stripped by -DNDEBUG). */
 #define CHECK(cond)                                                                           \
     do {                                                                                      \
@@ -99,7 +110,15 @@ static void test_abi_and_validation(void) {
     CHECK(amm_exif_orientation(k_tiny_png, 0u, &ori) == AMM_ERR_INVALID_ARG);
     CHECK(ori == 1u);
 
-    /* Valid PNG EXIF -> orientation 1 */
+    /* Over-64-MiB input cap on exif_orientation and decode must return LIMIT_EXCEEDED without trapping! */
+    ori = 7u;
+    CHECK(amm_exif_orientation(k_tiny_png, (size_t)64u * 1024u * 1024u + 1u, &ori) == AMM_ERR_LIMIT_EXCEEDED);
+    CHECK(ori == 1u);
+    ori = 7u;
+    CHECK(amm_exif_orientation(k_tiny_png, (size_t)256u * 1024u * 1024u + 1u, &ori) == AMM_ERR_INVALID_ARG);
+    CHECK(ori == 1u);
+
+    /* Valid PNG EXIF -> orientation 1 (proves worker was NOT poisoned!) */
     CHECK(amm_exif_orientation(k_tiny_png, sizeof(k_tiny_png), &ori) == AMM_OK);
     CHECK(ori == 1u);
 
@@ -121,10 +140,14 @@ static void test_abi_and_validation(void) {
     bad_lim.max_frames = 0u;
     CHECK(amm_decode(k_tiny_png, sizeof(k_tiny_png), &bad_lim, &img) == AMM_ERR_INVALID_ARG);
 
-    /* max_input_bytes exceeded -> LIMIT_EXCEEDED */
+    /* max_input_bytes exceeded -> LIMIT_EXCEEDED (including caller max_input_bytes > 64 MiB str ceiling!) */
     AmmLimits small_lim = def;
     small_lim.max_input_bytes = 8u;
     CHECK(amm_decode(k_tiny_png, sizeof(k_tiny_png), &small_lim, &img) == AMM_ERR_LIMIT_EXCEEDED);
+    AmmLimits big_in_lim = def;
+    big_in_lim.max_input_bytes = 134217728u; /* 128 MiB */
+    CHECK(amm_decode(k_tiny_png, (size_t)64u * 1024u * 1024u + 1u, &big_in_lim, &img) == AMM_ERR_LIMIT_EXCEEDED);
+    CHECK(amm_decode(k_tiny_png, (size_t)256u * 1024u * 1024u + 1u, &big_in_lim, &img) == AMM_ERR_INVALID_ARG);
 
     /* Decode PNG with limits == NULL */
     CHECK(amm_decode(k_tiny_png, sizeof(k_tiny_png), NULL, &img) == AMM_OK);
@@ -953,6 +976,18 @@ static void test_s5_trap_during_draining(void) {
     CHECK(a2.rc == AMM_ERR_TRAPPED || a2.rc == AMM_ERR_SHUTDOWN);
     CHECK(a3.rc == AMM_ERR_TRAPPED || a3.rc == AMM_ERR_SHUTDOWN);
     CHECK(amm_exif_orientation(k_tiny_png, sizeof(k_tiny_png), &ori) == AMM_ERR_TRAPPED);
+    /* Wave 11 input-cap precedence against trapped runtime: >256 MiB -> INVALID_ARG, >64 MiB -> LIMIT_EXCEEDED! */
+    CHECK(amm_exif_orientation(k_tiny_png, (size_t)256u * 1024u * 1024u + 1u, &ori) == AMM_ERR_INVALID_ARG);
+    CHECK(amm_exif_orientation(k_tiny_png, (size_t)64u * 1024u * 1024u + 1u, &ori) == AMM_ERR_LIMIT_EXCEEDED);
+    {
+        AmmImage dimg;
+        amm_image_init(&dimg);
+        AmmLimits bl = amm_limits_default();
+        bl.max_input_bytes = 134217728u;
+        CHECK(amm_decode(k_tiny_png, (size_t)256u * 1024u * 1024u + 1u, &bl, &dimg) == AMM_ERR_INVALID_ARG);
+        CHECK(amm_decode(k_tiny_png, (size_t)64u * 1024u * 1024u + 1u, &bl, &dimg) == AMM_ERR_LIMIT_EXCEEDED);
+        CHECK(amm_decode(k_tiny_png, sizeof(k_tiny_png), NULL, &dimg) == AMM_ERR_TRAPPED);
+    }
 
 #if AMM_PROFILE >= 1
     /* Wave 12 Section 6.1 exact 7-step precedence against trapped runtime! */
@@ -1060,6 +1095,36 @@ int main(int argc, char **argv) {
         if (strcmp(argv[1], "s6") == 0) {
             test_s6_cancel_safety();
             printf("AMM_SDK_C_TEST_OK (profile=%d case=s6)\n", AMM_PROFILE);
+            return 0;
+        }
+        if (strcmp(argv[1], "s7") == 0) {
+            /* Direct Alien FFI guard verification (bypasses amm_core.c so removing .aln 64 MiB checks fails!). */
+            CHECK(amm_alien_lib_init() == 0);
+            char ebuf[256];
+            uint8_t meta[24];
+            uint8_t lwire[56];
+            memset(lwire, 0, sizeof(lwire));
+            /* mw=16384, mh=16384, mpx=16777216, mb=67108864, mfr=64, minb=134217728 (128 MiB!), flags=1, moutb=67108864 */
+            uint64_t lw64[6] = {16384u, 16384u, 16777216u, 67108864u, 64u, 134217728u};
+            for (int i = 0; i < 6; ++i) {
+                for (int b = 0; b < 8; ++b) {
+                    lwire[i * 8 + b] = (uint8_t)((lw64[i] >> (b * 8)) & 0xFFu);
+                }
+            }
+            lwire[48] = 1u;
+            uint32_t mout = 67108864u;
+            for (int b = 0; b < 4; ++b) {
+                lwire[52 + b] = (uint8_t)((mout >> (b * 8)) & 0xFFu);
+            }
+            uint8_t dummy_ctx[32];
+            memset(dummy_ctx, 0, sizeof(dummy_ctx));
+            CHECK(amm_native_exif_orient(k_tiny_png, (int64_t)67108865, ebuf, (int64_t)sizeof(ebuf)) == -3);
+            CHECK(amm_native_exif_orient(k_tiny_png, (int64_t)sizeof(k_tiny_png), ebuf, (int64_t)sizeof(ebuf)) == 1);
+            CHECK(amm_native_decode(k_tiny_png, (int64_t)67108865, lwire, dummy_ctx, meta, ebuf, (int64_t)sizeof(ebuf)) == -3);
+            CHECK(amm_native_exif_orient(k_tiny_png, (int64_t)sizeof(k_tiny_png), ebuf, (int64_t)sizeof(ebuf)) == 1);
+            CHECK(amm_alien_lib_thread_detach() == 0);
+            CHECK(amm_alien_lib_shutdown() == 0);
+            printf("AMM_SDK_C_TEST_OK (profile=%d case=s7)\n", AMM_PROFILE);
             return 0;
         }
     }

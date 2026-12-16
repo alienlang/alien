@@ -517,6 +517,45 @@ assert.ok(jpegFixture.length > 20 && jpegFixture[0] === 0xff && jpegFixture[1] =
       'last_error_copy live OOB must fail closed with 0 trap sentinel',
     );
   }
+
+  // 2i. Over-64-MiB input cap on raw Wasm32 amm_wasm_exif_orient and amm_wasm_decode (both profiles):
+  //     grow linear memory past pIn + 64 MiB + 1 so check-span-live! passes and verify -3 (NOT 0n trap!).
+  for (const [label, bytes] of [['decode', decodeBytes], ['full', fullBytes]]) {
+    const inst = new WebAssembly.Instance(new WebAssembly.Module(bytes), {});
+    const we = inst.exports;
+    assert.equal(Number(we.alien_lib_init()), 0);
+    const pLim = Number(we.alien_wasm_alloc(56)) >>> 0;
+    const pMeta = Number(we.alien_wasm_alloc(24)) >>> 0;
+    const pOut = Number(we.alien_wasm_alloc(2048)) >>> 0;
+    const pIn = Number(we.alien_wasm_alloc(4096)) >>> 0;
+    const overLen = 67108865; // 64 MiB + 1
+    const needPages = Math.ceil((pIn + overLen + 4096 - we.memory.buffer.byteLength) / 65536);
+    if (needPages > 0) we.memory.grow(needPages);
+    const wire128m = encodeWireLimits({ maxInputBytes: 134217728 });
+    new Uint8Array(we.memory.buffer, pLim, 56).set(wire128m);
+    new Uint8Array(we.memory.buffer, pIn, jpegOri6.length).set(jpegOri6);
+    assert.equal(
+      we.amm_wasm_exif_orient(pIn, BigInt(overLen)),
+      BigInt(-AMM_ERR_LIMIT_EXCEEDED),
+      `${label}: amm_wasm_exif_orient >64 MiB must return -3 without trapping`,
+    );
+    assert.equal(
+      we.amm_wasm_exif_orient(pIn, BigInt(jpegOri6.length)),
+      6n,
+      `${label}: amm_wasm_exif_orient must remain healthy after >64 MiB rejection`,
+    );
+    assert.equal(
+      we.amm_wasm_decode(pIn, BigInt(overLen), pLim, pOut, 2048n, pMeta),
+      BigInt(-AMM_ERR_LIMIT_EXCEEDED),
+      `${label}: amm_wasm_decode >64 MiB must return -3 without trapping`,
+    );
+    new Uint8Array(we.memory.buffer, pIn, pngFixture.length).set(pngFixture);
+    assert.equal(
+      we.amm_wasm_decode(pIn, BigInt(pngFixture.length), pLim, pOut, 2048n, pMeta),
+      1n,
+      `${label}: amm_wasm_decode must remain healthy after >64 MiB rejection`,
+    );
+  }
 }
 
 // =========================================================================
