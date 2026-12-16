@@ -1,0 +1,269 @@
+#!/usr/bin/env alien-run
+;;; bench/gen_stdlib_verif_charts.aln -- Deterministic Light/Dark mobile SVG chart generator for
+;;; aggregated stdlib benchmarks (bench/stdlib_summary.json) and Lean 4 verifiability
+;;; (bench/verify/verif_results.json).
+;;; Generates 6 width="390" (viewBox 0 0 386 433) cards under docs/assets/bench/:
+;;;   - lang-stdlib-{light,dark}.svg
+;;;   - lang-verif-lean-{light,dark}.svg
+;;;   - lang-verif-hazards-{light,dark}.svg
+;;; Usage: ./build/alien-run bench/gen_stdlib_verif_charts.aln [--root <dir>] [--check]
+
+(import sh :as sh)
+(import str :as s)
+(import sjson :as j)
+
+;; Parses CLI arguments (--root <dir> and --check).
+(def- parse-args ((args (list str)) (root str) (chk bool)) -> (list any)
+  (cond
+    ((null args) (list root chk))
+    ((and (equal (car args) "--root") (pairp (cdr args)))
+     (parse-args (cdr (cdr args)) (car (cdr args)) chk))
+    ((equal (car args) "--check")
+     (parse-args (cdr args) root t))
+    (t (error (cat "gen_stdlib_verif_charts: unknown arg: " (car args))))))
+
+;; Escapes XML special characters for safe SVG text nodes.
+(def- fmt-int-comma ((n i64)) -> str
+  (if (fx< n 1000) (str n)
+    (let ((hi (fx/ n 1000)) (lo (fxmod n 1000)))
+      (cat (str hi) "," (if (fx< lo 10) (cat "00" (str lo)) (if (fx< lo 100) (cat "0" (str lo)) (str lo)))))))
+
+(def- xml-esc ((x str)) -> str
+  (s/replace-all (s/replace-all (s/replace-all x "&" "&amp;") "<" "&lt;") ">" "&gt;"))
+
+;; Formats a non-negative float with 1 or 2 fixed decimal places (rounded half up).
+(def- fmt-dec ((val f64) (digits i64)) -> str
+  (let* ((scale (if (fx= digits 1) 10.0 100.0))
+         (sc (if (fx= digits 1) 10 100))
+         (n (int (f64+ (f64* val scale) 0.5)))
+         (whole (fx/ n sc))
+         (frac (fxmod n sc)))
+    (if (fx= digits 1)
+      (cat (str whole) "." (str frac))
+      (cat (str whole) "." (if (fx< frac 10) (cat "0" (str frac)) (str frac))))))
+
+;; Computes exact linear proportional bar width in [0.0, 354.0] px (zero artificial floor).
+(def- max2 ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+(def- fmt-bar-w ((v f64) (vmax f64)) -> str
+  (if (or (not (f64> vmax 0.0)) (not (f64> v 0.0)))
+    "0.0"
+    (let ((w (f64* (f64/ v vmax) 354.0)))
+      (fmt-dec (if (f64> w 354.0) 354.0 w) 1))))
+
+;; Returns theme palette: (bg border fg mut trk alien_c c_c rust_c go_c node_c py_c lib1_c lib2_c bdg_bg bdg_st bdg_fg div_c note_c).
+(def- theme-pal ((dark bool)) -> (list str)
+  (if dark
+    (list "#161b22" "#30363d" "#f0f6fc" "#94a3b8" "#21262d"
+          "#2dd4bf" "#94a3b8" "#f59e0b" "#38bdf8" "#4ade80" "#818cf8"
+          "#c084fc" "#fb7185" "#0f3d3b" "#14b8a6" "#2dd4bf" "#30363d" "#8b949e")
+    (list "#f6f8fa" "#d0d7de" "#1f2328" "#57606a" "#eaeef2"
+          "#0f766e" "#475569" "#b45309" "#0284c7" "#16a34a" "#4f46e5"
+          "#7c3aed" "#be123c" "#ccfbf1" "#5eead4" "#0f766e" "#d0d7de" "#6e7781")))
+
+;; Emits common 386x433 SVG card header matching lang-compile/lang-parse sibling geometry.
+(def- svg-head ((title str) (desc str) (sub1 str) (sub2 str) (pal (list str))) -> str
+  (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 433\" width=\"390\" height=\"433\" role=\"img\" aria-label=\"" (xml-esc title) "\">\n"
+       "  <title>" (xml-esc title) "</title>\n"
+       "  <desc>" (xml-esc desc) "</desc>\n"
+       "  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>\n"
+       "  <rect x=\"2.0\" y=\"2.0\" width=\"382.0\" height=\"429.0\" rx=\"10\" fill=\"" (nth 0 pal) "\" stroke=\"" (nth 1 pal) "\" stroke-width=\"1\"/>\n"
+       "  <text x=\"16.0\" y=\"29.0\" font-size=\"16.5\" font-weight=\"700\" fill=\"" (nth 2 pal) "\">" (xml-esc title) "</text>\n"
+       "  <text x=\"16.0\" y=\"48.0\" font-size=\"13.5\" fill=\"" (nth 3 pal) "\">" (xml-esc sub1) "</text>\n"
+       "  <text x=\"16.0\" y=\"65.0\" font-size=\"13.5\" fill=\"" (nth 3 pal) "\">" (xml-esc sub2) "</text>\n"))
+
+;; Emits a 2-line bottom badge flush at y=369.0..417.0 matching sibling card alignment.
+(def- svg-badge2 ((line1 str) (line2 str) (pal (list str))) -> str
+  (cat "  <rect x=\"16.0\" y=\"369.0\" width=\"354.0\" height=\"48.0\" rx=\"6\" fill=\"" (nth 13 pal) "\" stroke=\"" (nth 14 pal) "\" stroke-width=\"0.9\"/>\n"
+       "  <text x=\"193.0\" y=\"388.5\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\"" (nth 15 pal) "\">" (xml-esc line1) "</text>\n"
+       "  <text x=\"193.0\" y=\"406.5\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\"" (nth 15 pal) "\">" (xml-esc line2) "</text>\n"
+       "</svg>\n"))
+
+;; Emits one standard bar row (label + right-aligned value + track + proportional fill).
+(def- svg-row ((y f64) (lbl str) (val-txt str) (val f64) (vmax f64) (bar-col str) (is-alien bool) (pal (list str))) -> str
+  (let* ((y-s (fmt-dec y 1))
+         (by-s (fmt-dec (f64+ y 7.0) 1))
+         (bw (fmt-bar-w val vmax))
+         (l-col (if is-alien (nth 2 pal) (nth 3 pal)))
+         (l-wt (if is-alien "700" "600"))
+         (v-col (if is-alien (nth 5 pal) (nth 2 pal))))
+    (cat "  <text x=\"16.0\" y=\"" y-s "\" font-size=\"14.5\" font-weight=\"" l-wt "\" fill=\"" l-col "\">" (xml-esc lbl) "</text>\n"
+         "  <text x=\"370.0\" y=\"" y-s "\" text-anchor=\"end\" font-size=\"14.5\" font-weight=\"700\" fill=\"" v-col "\">" (xml-esc val-txt) "</text>\n"
+         "  <rect x=\"16.0\" y=\"" by-s "\" width=\"354.0\" height=\"11.0\" rx=\"4\" fill=\"" (nth 4 pal) "\"/>\n"
+         (if (f64> val 0.0)
+           (cat "  <rect x=\"16.0\" y=\"" by-s "\" width=\"" bw "\" height=\"11.0\" rx=\"4\" fill=\"" bar-col "\"/>\n")
+           ""))))
+
+;; Reads numeric f64 field from a JSON map with fail-closed validation.
+(def- req-f64 ((m any) (k str)) -> f64
+  (let ((v (j/jget-f64 m k -1.0)))
+    (if (f64< v 0.0) (error (cat "missing numeric field: " k)) v)))
+
+;; Reads integer field from a JSON map with fail-closed validation.
+(def- req-i64 ((m any) (k str)) -> i64
+  (let ((v (j/jget-int m k -1)))
+    (if (fx< v 0) (error (cat "missing int field: " k)) v)))
+
+;; Builds docs/assets/bench/lang-stdlib-{light,dark}.svg from bench/stdlib_summary.json.
+(def- build-stdlib-svg ((st any) (dark bool)) -> str
+  (let* ((pal (theme-pal dark))
+         (nsuites (req-i64 st "suites_included"))
+         (lb (j/jget-map st "language_baselines" (map)))
+         (libb (j/jget-map st "library_baselines" (map)))
+         (bn (j/jget-map lb "best_native" (map)))
+         (cm (j/jget-map lb "c" (map)))
+         (rm (j/jget-map lb "rust" (map)))
+         (gm (j/jget-map lb "go" (map)))
+         (nm (j/jget-map lb "node" (map)))
+         (pm (j/jget-map lb "python" (map)))
+         (ossl (j/jget-map libb "openssl_3_5" (map)))
+         (med (j/jget-map libb "media_c_codecs" (map)))
+         (juce (j/jget-map libb "juce_8" (map)))
+         (icu (j/jget-map libb "libicu" (map)))
+         (v-med (req-f64 med "geomean"))
+         (v-c (req-f64 cm "suite_geomean"))
+         (v-r (req-f64 rm "suite_geomean"))
+         (v-o (req-f64 ossl "geomean"))
+         (v-g (req-f64 gm "suite_geomean"))
+         (v-n (req-f64 nm "suite_geomean"))
+         (v-bn (req-f64 bn "suite_geomean"))
+         (v-py (req-f64 pm "suite_geomean"))
+         (v-ju (req-f64 juce "geomean"))
+         (v-ic (req-f64 icu "geomean"))
+         (vmax (max2 1.0 (max2 v-n (max2 v-g (max2 v-o (max2 v-r (max2 v-c v-med))))))))
+    (cat (svg-head
+           "Stdlib Suites vs. Competition"
+           "Equal-suite geometric mean runtime normalized to Alien = 1.00x across all checked-in stdlib suites and production C/C++ libraries."
+           (cat "Geomean runtime (Alien = 1.0x) · " (str nsuites) " suites")
+           "Linear · Equal suite weight · Lower is better"
+           pal)
+         (svg-row 89.0  "Alien (-O2)" "1.00x" 1.0 vmax (nth 5 pal) t pal)
+         (svg-row 127.0 "C Codecs (jpeg/png/webp)" (cat (fmt-dec v-med 2) "x") v-med vmax (nth 11 pal) nil pal)
+         (svg-row 165.0 (cat "C (-O3) · " (str (req-i64 cm "suites")) " suites") (cat (fmt-dec v-c 2) "x") v-c vmax (nth 6 pal) nil pal)
+         (svg-row 203.0 (cat "Rust (-O) · " (str (req-i64 rm "suites")) " suites") (cat (fmt-dec v-r 2) "x") v-r vmax (nth 7 pal) nil pal)
+         (svg-row 241.0 (cat "OpenSSL 3.5 · " (str (req-i64 ossl "workloads")) " ops") (cat (fmt-dec v-o 2) "x") v-o vmax (nth 12 pal) nil pal)
+         (svg-row 279.0 (cat "Go (1.27) · " (str (req-i64 gm "suites")) " suites") (cat (fmt-dec v-g 2) "x") v-g vmax (nth 8 pal) nil pal)
+         (svg-row 317.0 (cat "Node.js (V8) · " (str (req-i64 nm "suites")) " suites") (cat (fmt-dec v-n 2) "x") v-n vmax (nth 9 pal) nil pal)
+         (svg-badge2
+           (cat "Best C/Rust/Go: " (fmt-dec v-bn 2) "x · JUCE/ICU: " (fmt-dec v-ju 1) "-" (fmt-dec v-ic 1) "x")
+           (cat "Python/NumPy/SciPy: " (fmt-dec v-py 1) "x (" (str (req-i64 pm "suites")) " suites)")
+           pal))))
+
+;; Builds docs/assets/bench/lang-verif-lean-{light,dark}.svg from bench/verify/verif_results.json.
+(def- build-verif-lean-svg ((verif any) (dark bool)) -> str
+  (let* ((pal (theme-pal dark))
+         (l4 (j/jget-map verif "lean4_formal_verification" (map)))
+         (al (j/jget-map l4 "alien" (map)))
+         (c11 (j/jget-map l4 "c11_model" (map)))
+         (al-loc (req-i64 al "proofs_lean_loc"))
+         (c-loc (req-i64 c11 "model_and_proofs_lean_loc"))
+         (al-hyp (req-i64 al "total_hypotheses_7_theorems"))
+         (c-hyp (req-i64 c11 "total_hypotheses_7_theorems"))
+         (ext-ms (req-f64 al "extraction_ms"))
+         (ext-loc (req-i64 al "extracted_lean_loc"))
+         (loc-ratio (f64/ (f64 c-loc) (f64 al-loc)))
+         (hyp-ratio (f64/ (f64 c-hyp) (f64 al-hyp))))
+    (cat (svg-head
+           "Lean 4 Proof Effort (7 Theorems)"
+           "Handwritten Lean 4 proof LOC and manual hypotheses comparing mechanically extracted Alien against a C11 machine model."
+           "Same Mini-Alien targets · Zero unproven gaps"
+           "Linear per group · Lower is better"
+           pal)
+         "  <text x=\"16.0\" y=\"88.0\" font-size=\"13.0\" font-weight=\"700\" fill=\"" (nth 3 pal) "\">HANDWRITTEN LEAN 4 PROOF LOC</text>\n"
+         (svg-row 109.0 "Alien (auto-extracted)" (cat (str al-loc) " LOC") (f64 al-loc) (f64 c-loc) (nth 5 pal) t pal)
+         (svg-row 147.0 "C11 Machine Model" (cat (str c-loc) " LOC") (f64 c-loc) (f64 c-loc) (nth 6 pal) nil pal)
+         "  <line x1=\"16.0\" y1=\"174.0\" x2=\"370.0\" y2=\"174.0\" stroke=\"" (nth 16 pal) "\" stroke-width=\"1\"/>\n"
+         "  <text x=\"16.0\" y=\"196.0\" font-size=\"13.0\" font-weight=\"700\" fill=\"" (nth 3 pal) "\">MANUAL PROOF HYPOTHESES</text>\n"
+         (svg-row 217.0 "Alien (--pure)" (cat (str al-hyp) " hyp") (f64 al-hyp) (f64 c-hyp) (nth 5 pal) t pal)
+         (svg-row 255.0 "C11 Machine Model" (cat (str c-hyp) " hyps") (f64 c-hyp) (f64 c-hyp) (nth 6 pal) nil pal)
+         "  <line x1=\"16.0\" y1=\"282.0\" x2=\"370.0\" y2=\"282.0\" stroke=\"" (nth 16 pal) "\" stroke-width=\"1\"/>\n"
+         "  <text x=\"16.0\" y=\"304.0\" font-size=\"13.0\" font-weight=\"700\" fill=\"" (nth 3 pal) "\">AST TO LEAN 4 EXTRACTION</text>\n"
+         "  <text x=\"16.0\" y=\"325.0\" font-size=\"13.5\" font-weight=\"700\" fill=\"" (nth 5 pal) "\">Alien: " (fmt-dec ext-ms 1) " ms automatic (" (str ext-loc) " LOC)</text>\n"
+         "  <text x=\"16.0\" y=\"345.0\" font-size=\"13.0\" fill=\"" (nth 17 pal) "\">C / Rust / Go / Node / Python: manual model</text>\n"
+         (svg-badge2
+           (cat (fmt-dec loc-ratio 1) "x less Lean LOC · " (fmt-dec hyp-ratio 1) "x fewer hypotheses")
+           "Zero manual heap, aliasing, or UB modeling"
+           pal))))
+
+;; Computes total static verification hazards for one language entry in static_verification_surface.
+(def- hazard-total ((e any)) -> i64
+  (let* ((f (lambda (k) (j/jget-int e k 0)))
+         (base (fx+ (f "mutable_globals")
+                    (fx+ (f "mutating_assign_sites")
+                         (fx+ (f "mut_bindings")
+                              (fx+ (f "refcell_interior_mut")
+                                   (fx+ (f "raw_ptr_derefs")
+                                        (fx+ (f "manual_alloc_free")
+                                             (fx+ (f "int64_overflow_ub_sites")
+                                                  (fx+ (f "ffi_sites")
+                                                       (fx+ (f "dynamic_exec_eval_sites")
+                                                            (f "unsafe_blocks"))))))))))))
+    base))
+
+;; Builds docs/assets/bench/lang-verif-hazards-{light,dark}.svg (386x433 height-matched twin of verif-3).
+(def- build-verif-hazards-svg ((verif any) (dark bool)) -> str
+  (let* ((pal (theme-pal dark))
+         (surf (j/jget-map verif "static_verification_surface" (map)))
+         (h-al (hazard-total (j/jget-map surf "alien" (map))))
+         (h-er (hazard-total (j/jget-map surf "erlang" (map))))
+         (h-py (hazard-total (j/jget-map surf "python" (map))))
+         (h-rs (hazard-total (j/jget-map surf "rust" (map))))
+         (h-go (hazard-total (j/jget-map surf "go" (map))))
+         (h-nd (hazard-total (j/jget-map surf "node" (map))))
+         (h-c  (hazard-total (j/jget-map surf "c" (map))))
+         (vmax (f64 h-c)))
+    (cat (svg-head
+           "Static Verification Hazards"
+           "7-language static verification hazard audit (mutation, pointers, manual alloc, unsafe, FFI, int64 UB)."
+           "Mutation, ptrs, unsafe, FFI & UB sites"
+           "Linear · Lower is better"
+           pal)
+         (svg-row 89.0  "Alien (--pure)" (cat (str h-al) " hazards") (f64 h-al) vmax (nth 5 pal) t pal)
+         "  <text x=\"16.0\" y=\"127.0\" font-size=\"14.5\" font-weight=\"600\" fill=\"" (nth 3 pal) "\">Erlang (OTP)</text>\n"
+         "  <text x=\"370.0\" y=\"127.0\" text-anchor=\"end\" font-size=\"14.5\" font-weight=\"700\" fill=\"" (nth 2 pal) "\">" (str h-er) "</text>\n"
+         "  <text x=\"16.0\" y=\"145.0\" font-size=\"13.0\" font-style=\"italic\" fill=\"" (nth 17 pal) "\">" (str (fx/ h-c (if (fx> h-er 0) h-er 1))) "x fewer than C11 (too small for linear bar)</text>\n"
+         (svg-row 173.0 "Python" (str h-py) (f64 h-py) vmax (nth 10 pal) nil pal)
+         (svg-row 211.0 "Rust" (str h-rs) (f64 h-rs) vmax (nth 7 pal) nil pal)
+         (svg-row 249.0 "Go" (str h-go) (f64 h-go) vmax (nth 8 pal) nil pal)
+         (svg-row 287.0 "Node.js" (str h-nd) (f64 h-nd) vmax (nth 9 pal) nil pal)
+         (svg-row 325.0 "C11" (str h-c) (f64 h-c) vmax (nth 6 pal) nil pal)
+         (svg-badge2
+           (cat "Alien: " (str h-al) " static verification hazards")
+           (cat "vs " (str h-rs) " Rust · " (str h-go) " Go · " (str h-c) " C11")
+           pal))))
+
+;; Checks or writes one SVG file atomically, returning 0 on match/write or 1 on drift.
+(def- sync-one ((path str) (content str) (chk bool)) -> i64 (!io !fs !try)
+  (let ((exists (sh/file-p path)))
+    (if chk
+      (if (and exists (equal (read-file path) content))
+        0
+        (progn (print-err (cat "DRIFT: " path)) 1))
+      (if (and exists (equal (read-file path) content))
+        0
+        (if (sh/write-atomic path content nil)
+          0
+          (progn (print-err (cat "ERROR: failed to write " path)) 1))))))
+
+;; Entrypoint: loads bench/stdlib_summary.json & bench/verify/verif_results.json and syncs all 6 SVGs.
+(def xa-cli-main () -> i64 (!io !fs !try)
+  (let* ((parsed (parse-args (cdr (sys-argv)) "." nil))
+         (root (nth 0 parsed))
+         (chk (nth 1 parsed))
+         (st-p (sh/path-join root "bench/stdlib_summary.json"))
+         (vr-p (sh/path-join root "bench/verify/verif_results.json"))
+         (st-r (j/decode (read-file st-p)))
+         (st (if (eq (car st-r) 'ok) (cdr st-r) (error (cat "bad JSON: " st-p))))
+         (vr-r (j/decode (read-file vr-p)))
+         (vr (if (eq (car vr-r) 'ok) (cdr vr-r) (error (cat "bad JSON: " vr-p))))
+         (dir (sh/path-join root "docs/assets/bench"))
+         (rc0 (sync-one (sh/path-join dir "lang-stdlib-light.svg") (build-stdlib-svg st nil) chk))
+         (rc1 (sync-one (sh/path-join dir "lang-stdlib-dark.svg") (build-stdlib-svg st t) chk))
+         (rc2 (sync-one (sh/path-join dir "lang-verif-lean-light.svg") (build-verif-lean-svg vr nil) chk))
+         (rc3 (sync-one (sh/path-join dir "lang-verif-lean-dark.svg") (build-verif-lean-svg vr t) chk))
+         (rc4 (sync-one (sh/path-join dir "lang-verif-hazards-light.svg") (build-verif-hazards-svg vr nil) chk))
+         (rc5 (sync-one (sh/path-join dir "lang-verif-hazards-dark.svg") (build-verif-hazards-svg vr t) chk))
+         (rc (fx+ rc0 (fx+ rc1 (fx+ rc2 (fx+ rc3 (fx+ rc4 rc5)))))))
+    (if (fx= rc 0)
+      (progn (print (if chk "[OK] all 6 stdlib & verifiability SVG charts are up to date" "[OK] wrote 6 stdlib & verifiability SVG charts")) 0)
+      1)))

@@ -703,6 +703,21 @@
             0))))))
 
 ;; Sync the two Touch clean AOT size charts, skipping only when neither generator nor results exist under --root, and failing closed when one is missing.
+
+;; Sync the 6 aggregated stdlib & Lean verifiability Light/Dark charts, failing closed if absent.
+(def- sync-stdlib-verif-svgs (root check-mode quiet) (!io !fs-ro !exec !try)
+  (let ((script (sh/path-join root "bench/gen_stdlib_verif_charts.aln")))
+    (if (not (try-file-p script))
+      (progn (print-err (cat "ERROR: stdlib/verif chart generator missing: " script)) 1)
+      (let* ((local-ar (sh/path-join root "build/alien-run"))
+             (ar (if (try-file-p local-ar) local-ar "alien-run"))
+             (base (list ar "--lib-dir" (sh/path-join root "lib") script "--root" root))
+             (cmd (if check-mode (append base (list "--check")) base))
+             (res (sh/exec-cmd cmd "")))
+        (if (fx= (at res 0) 0)
+          (progn (if (not quiet) (print "[OK] all 6 stdlib & verifiability SVG charts are up to date") nil) 0)
+          (progn (print-err (cat "ERROR: stdlib/verif SVG check/update failed: " (str (at res 2)))) 1))))))
+
 (def- sync-touch-clean-aot-svgs (root check-mode quiet) (!io !fs-ro !exec !try)
   (let* ((script (sh/path-join root "bench/touch/gen_clean_aot_chart.aln"))
          (res-p (sh/path-join root "bench/touch/results_clean_aot_compile.json"))
@@ -778,7 +793,8 @@
                                (rc3 (if (fx= rc2 0) (sync-audio-rt-svgs root check-mode quiet) rc2))
                                (rc4 (if (fx= rc3 0) (sync-embedded-svgs root check-mode quiet) rc3))
                                (rc5 (if (fx= rc4 0) (sync-awfy-svgs root check-mode quiet) rc4)))
-                          (if (fx= rc5 0) (sync-touch-clean-aot-svgs root check-mode quiet) rc5))))))))))))))
+                          (let ((rc6 (if (fx= rc5 0) (sync-touch-clean-aot-svgs root check-mode quiet) rc5)))
+                            (if (fx= rc6 0) (sync-stdlib-verif-svgs root check-mode quiet) rc6)))))))))))))))
 
 ;; Resolves optional CLI JSON inputs #(key flag default-rel label) into #(key canon-path required label) entries.
 (def- resolve-opt-specs (root opts defs acc) (!fs-ro !try)
