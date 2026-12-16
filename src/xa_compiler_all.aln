@@ -724,6 +724,23 @@
 (def xa-lbl-put (lbl v ltbl)
   (put (if (null ltbl) (map) ltbl) lbl v))
 
+;; Insert `lbl -> v` into map `ltbl`, failing closed on duplicate label definitions instead of silently overwriting.
+(def xa-lbl-put-strict (lbl v ltbl)
+  (if (and (not (null ltbl)) (has ltbl lbl))
+    (error (cat "xa-asm: duplicate label definition: " (str lbl)))
+    (put (if (null ltbl) (map) ltbl) lbl v)))
+
+;; Insert local numeric label `lbl -> v` into a map (`usemap`) or short alist (`<=8` labels), rejecting duplicates.
+(def xa-lbl-local-put-strict (lbl v usemap ltbl)
+  (cond
+    (usemap
+     (if (has ltbl lbl)
+       (error (cat "xa-asm: duplicate label definition: " (str lbl)))
+       (put ltbl lbl v)))
+    ((not (null (assoc lbl ltbl)))
+     (error (cat "xa-asm: duplicate label definition: " (str lbl))))
+    (t (cons (cons lbl v) ltbl))))
+
 ;; Map x86-64 GPR number 0..15 to its 64-bit Intel/GAS register name (rax..r15).
 (def xa-reg-name ((r i64)) -> str
   (case r
@@ -4046,7 +4063,7 @@
            (rest (cdr insts))
            (op (car ins)))
       (case op
-        (0 (xa-pass1-loop rest pos vbase (xa-lbl-put (car (cdr ins)) (fx+ vbase pos) tbl)))
+        (0 (xa-pass1-loop rest pos vbase (xa-lbl-put-strict (car (cdr ins)) (fx+ vbase pos) tbl)))
         ((46 47) (xa-pass1-loop rest (fx+ pos 8) vbase tbl))
         (48 (xa-pass1-loop rest (fx+ pos (len (car (cdr ins)))) vbase tbl))
         (49 (xa-pass1-loop rest (fx+ pos (car (cdr ins))) vbase tbl))
@@ -4179,7 +4196,7 @@
     (let* ((ins (car insts))
            (op (car ins)))
       (if (fx= op 0)
-        (xa-pass1-align-loop (cdr insts) pos vbase acnt (xa-lbl-put (nth 1 ins) (cons (fx+ vbase pos) acnt) tbl))
+        (xa-pass1-align-loop (cdr insts) pos vbase acnt (xa-lbl-put-strict (nth 1 ins) (cons (fx+ vbase pos) acnt) tbl))
         (let ((sz (xa-inst-size ins pos)))
           (cond
             ((or (fx= op 51) (fx= op 50)) (xa-pass1-align-loop (cdr insts) (fx+ pos sz) vbase (fx+ acnt 1) tbl))
@@ -4208,7 +4225,7 @@
            (op (car ins)))
       (cond
         ((fx= op 0)
-         (xa-relax-pass1-loop (cdr insts) oldp newp vbase acnt tbla (xa-lbl-put (nth 1 ins) (fx+ vbase newp) tbl1) (cons ins acc)))
+         (xa-relax-pass1-loop (cdr insts) oldp newp vbase acnt tbla (xa-lbl-put-strict (nth 1 ins) (fx+ vbase newp) tbl1) (cons ins acc)))
         ((fx= op 51)
          (xa-relax-p1-align16 ins (cdr insts) oldp newp vbase acnt tbla tbl1 acc))
         ((fx= op 50)
@@ -4509,8 +4526,8 @@
                (pos (if (pairp pa) (car pa) (fxshr pa 20)))
                (addr (fx+ vbase pos)))
           (if (numberp lbl)
-            (xa-apply-evts-nobr (cdr fevts) vbase usemap gtbl (if usemap (put ltbl lbl addr) (cons (cons lbl addr) ltbl)))
-            (xa-apply-evts-nobr (cdr fevts) vbase usemap (put (if (null gtbl) (map) gtbl) lbl addr) ltbl)))
+            (xa-apply-evts-nobr (cdr fevts) vbase usemap gtbl (xa-lbl-local-put-strict lbl addr usemap ltbl))
+            (xa-apply-evts-nobr (cdr fevts) vbase usemap (xa-lbl-put-strict lbl addr gtbl) ltbl)))
         (xa-apply-evts-nobr (cdr fevts) vbase usemap gtbl ltbl)))))
 
 ;; Relax and stream-encode a top-level IR chunk, updating position, global labels, and chunk accumulator.
@@ -4535,8 +4552,8 @@
             (0
              (let ((addr (fx+ vbase p0)))
                (if (numberp lbl)
-                 (xa-relax-fn-events rest p0 vbase tbla usemap gtbl (if usemap (put ltbl lbl addr) (cons (cons lbl addr) ltbl)) brflags)
-                 (xa-relax-fn-events rest p0 vbase tbla usemap (put (if (null gtbl) (map) gtbl) lbl addr) ltbl brflags))))
+                 (xa-relax-fn-events rest p0 vbase tbla usemap gtbl (xa-lbl-local-put-strict lbl addr usemap ltbl) brflags)
+                 (xa-relax-fn-events rest p0 vbase tbla usemap (xa-lbl-put-strict lbl addr gtbl) ltbl brflags))))
             (5
              (let ((oldp (if (pairp pa) (car pa) (fxshr pa 20)))
                    (acnt (if (pairp pa) (cdr pa) (fxand pa 1048575))))
@@ -192563,13 +192580,15 @@ yI U2 ^ !yI0 #SA
      nil)
     (t (xa-air-ra-lx-fits-class-p (cdr occ) rs s cls))))
 
-;; True when pure copy `iv` may take its source's register (occupancy `occ`): it crosses no call, safepoint, or cold
-;; safepoint (explicit arithmetic clobbers are excluded by `cm` at the caller) and conflicts only with its copy class.
+;; True when pure copy `iv` may take its source's register (`occ`): crosses no call, safepoint, `'csp`, or list `xp`
+;; (explicit arithmetic clobbers are excluded by `cm` at the caller) and conflicts only with its copy class.
 (def- xa-air-ra-lx-copy-fits-p (occ iv rs s)
-  (let ((r (xa-air-ra-iv-croot iv)))
+  (let ((r (xa-air-ra-iv-croot iv))
+        (xp (xa-air-ra-iv-xp iv)))
     (and (not (null r))
          (null (vec-ref iv 4))
-         (not (eq (xa-air-ra-iv-xp iv) 'csp))
+         (not (eq xp 'csp))
+         (not (pairp xp))
          (xa-air-ra-lx-fits-class-p occ rs s r))))
 
 ;; Unexpired occupants (span end at or after `s`) of an occupancy list (reversed).
@@ -192698,13 +192717,16 @@ yI U2 ^ !yI0 #SA
             (xa-air-ra-sb-commit bk2 (if (fx>= hs 0) hs nx) iv rs s e arid-p)))))))
 
 ;; Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
-;; (unconditionally skips intervals crossing any safepoint or `'csp` to satisfy `xa-air-ra-chk-coloc` in both GC
-;; and `nogc` functions, and separates `'gc`/`'raw` banks when `allow-gc-p` is set).
+;; (unconditionally skips intervals crossing any safepoint, `'csp`, or non-compact position list to satisfy
+;; `xa-air-ra-chk-coloc` in both GC and `nogc` functions, skips arena-born GC intervals so they never inherit
+;; a non-arena copy's hole-reused slot, and separates `'gc`/`'raw` banks when `allow-gc-p` is set).
 (def- xa-air-ra-spill-cc-key (iv allow-gc-p)
-  (let ((rk (xa-air-ra-rep-kind (vec-ref iv 1))))
+  (let ((rk (xa-air-ra-rep-kind (vec-ref iv 1)))
+        (xp (xa-air-ra-iv-xp iv)))
     (cond
       ((or (eq rk 'simd) (fx< (vec-len iv) 6)) nil)
-      ((or (vec-ref iv 4) (eq (xa-air-ra-iv-xp iv) 'csp)) nil)
+      ((or (vec-ref iv 4) (eq xp 'csp) (pairp xp)) nil)
+      ((and allow-gc-p (eq rk 'val) (fx> (vec-len iv) 8) (not (null (vec-ref iv 8)))) nil)
       (t (cons (xa-air-ra-iv-class iv) (if (and allow-gc-p (eq rk 'val)) 'gc 'raw))))))
 
 ;; Precompute `(max-end . multi-p)` per `(cls . bank)` so multi-member copy classes reserve their full `[s, e_cls]`
@@ -235634,27 +235656,41 @@ yI U2 ^ !yI0 #SA
       ((equal fname "rt_simd_batch_hw") (xa-x64-simd-batch-ir))
       (t (error (cat "xa-x64-media-leaf-ir: unknown x64-hw-leaf " fname))))))
 
-;; Shift every numeric local label (0=label, 5=jcc, 7=jmp) in a media leaf IR by `base` so labels stay unique across chunks.
-(def- xa-md-rebase-lbls (ir base acc)
+;; Validate numeric local label `n` lies inside `[0, lim)` for `x64-hw-leaf` `fname` and shift by `base`.
+(def- xa-md-rebase-num (n base lim fname)
+  (if (or (fx< n 0) (fx>= n lim))
+    (error (cat "xa-x64-compile-media-leaf: label " (cat (str n) (cat " out of reserved range in " fname))))
+    (fx+ base n)))
+
+;; Shift every numeric local label (0=label, 5=jcc, 6=jcc-s, 7=jmp, 8=jmp-s, 9=call) in a media leaf IR by `base`,
+;; rejecting out-of-range numeric labels (`[0, lim)`) and duplicate label definitions inside the leaf.
+(def xa-md-rebase-lbls (ir base lim fname seen acc)
   (if (null ir)
     (reverse acc)
     (let* ((ins (car ir))
            (op (car ins))
+           (seen1 (if (fx= op 0)
+                    (let ((lbl (nth 1 ins)))
+                      (if (and (not (null seen)) (has seen lbl))
+                        (error (cat "xa-x64-compile-media-leaf: duplicate label " (cat (str lbl) (cat " in " fname))))
+                        (put (if (null seen) (map) seen) lbl t)))
+                    seen))
            (ni (cond
-                 ((and (or (fx= op 0) (fx= op 7)) (numberp (nth 1 ins)))
-                  (list op (fx+ base (nth 1 ins))))
-                 ((and (fx= op 5) (numberp (nth 2 ins)))
-                  (list op (nth 1 ins) (fx+ base (nth 2 ins))))
+                 ((and (or (fx= op 0) (fx= op 7) (fx= op 8) (fx= op 9)) (numberp (nth 1 ins)))
+                  (list op (xa-md-rebase-num (nth 1 ins) base lim fname)))
+                 ((and (or (fx= op 5) (fx= op 6)) (numberp (nth 2 ins)))
+                  (list op (nth 1 ins) (xa-md-rebase-num (nth 2 ins) base lim fname)))
                  (t ins))))
-      (xa-md-rebase-lbls (cdr ir) base (cons ni acc)))))
+      (xa-md-rebase-lbls (cdr ir) base lim fname seen1 (cons ni acc)))))
 
 ;; Compile one `x64-hw-leaf` media routine, reserving 2048 unique numeric labels in `cmod` so XAO and .o bundles never collide.
 (def xa-x64-compile-media-leaf (fname cmod)
-  (let* ((bl (xa-be-x64-reserve-blk-lbls 2048 cmod))
+  (let* ((lim 2048)
+         (bl (xa-be-x64-reserve-blk-lbls lim cmod))
          (base (car bl))
          (cmod2 (cdr bl))
          (cmod3 (if (equal fname "rt_r5_vp8_lpf_hw") (xa-r5x-vp8-p4-shuf-data cmod2) cmod2))
-         (ir (xa-md-rebase-lbls (xa-x64-media-leaf-ir fname) base nil)))
+         (ir (xa-md-rebase-lbls (xa-x64-media-leaf-ir fname) base lim fname (map) nil)))
     (xa-air-ok (list ir cmod3 (list 0 0 0 'fast (list nil 0 t 0))))))
 
 ;;; ============================================================================
@@ -255052,7 +255088,7 @@ yI U2 ^ !yI0 #SA
 ;;; Hardware IEEE CRC-32 Leaf: Short-Buffer PCLMULQDQ + 256-bit AVX2 VPCLMULQDQ
 ;;; ----------------------------------------------------------------------------
 ;;; Frameless, zero-STLF pure register constants and zero-memory pshufb tail fold.
-;;; Uses numeric local labels 1..13 (within the 32 labels reserved by xa-x64-compile-media-leaf).
+;;; Uses numeric local labels 1..13 (within the 2048 labels reserved by xa-x64-compile-media-leaf).
 
 ;; Emit legacy `pclmulqdq dst, src, imm8` (`66 [REX] 0F 3A 44 ModRM imm8`).
 (def- xa-crcx-pclmul (acc dst src imm)
