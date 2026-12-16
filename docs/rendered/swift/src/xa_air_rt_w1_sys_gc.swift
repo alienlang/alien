@@ -1327,14 +1327,15 @@ private func xaAirRtW1sGcArenaRoutinesPart03() -> Any? {
                         "let*",
                         [
                             ["tcb", "i64", ["tc-load", "base"]],
-                            ["hwm", "i64", ["load", "i64", ["i64->ptr", ["+", "tcb", 73760]], 0]],
+                            ["t73", "i64", ["+", "tcb", 73760]],
+                            ["hwm", "i64", ["load", "i64", ["i64->ptr", "t73"], 0]],
                             ["cur", "i64", ["-", "ne", "ns"]],
                             ["nne", "i64", "ne"]
                         ],
                         [
                             "if",
-                            ["==", ["load", "i64", ["i64->ptr", ["+", "tcb", 73768]], 0], 0],
-                            ["store", "i64", ["i64->ptr", ["+", "tcb", 73768]], 0, "ne"]
+                            ["==", ["load", "i64", ["i64->ptr", "t73"], 8], 0],
+                            ["store", "i64", ["i64->ptr", "t73"], 8, "ne"]
                         ],
                         [
                             "if",
@@ -1425,7 +1426,7 @@ private func xaAirRtW1sGcArenaRoutinesPart03() -> Any? {
                                     ["and", ["u>", "pf_lo0", "need"], ["u<", "pf_lo", "pf_hi"]],
                                     [
                                         "progn",
-                                        ["store", "i64", ["i64->ptr", ["+", "tcb", 73760]], 0, "pf_hi"],
+                                        ["store", "i64", ["i64->ptr", "t73"], 0, "pf_hi"],
                                         ["let", [["_pid", "i64", ["call", "rt_w1s_helper_spawn", 1, "pf_lo", "pf_hi"]]], ["ret", 1]]
                                     ]
                                 ]
@@ -1675,6 +1676,50 @@ private func xaAirRtW1sGcArenaRoutinesPart04() -> Any? {
                 ["store", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 184]], 0, 0],
                 ["if", ["==", ["tc-load", "semi-size"], 0], ["tc-store", "semi-size", "isz"]],
                 ["ret", 1]
+            ]
+        ],
+        [
+            "routine",
+            "rt_w1s_gc_entry_nosb",
+            [["req", "i64"]],
+            "->",
+            nil,
+            ["attrs", "noguard"],
+            ["tc-store", "is-major", "req"],
+            ["tailcall", "rt_gc_entry"]
+        ],
+        [
+            "routine",
+            "rt_w1s_sb_charge_evac",
+            [["tc", "i64"], ["evac_bytes", "i64"]],
+            "->",
+            nil,
+            ["attrs", "noguard"],
+            [
+                "if",
+                ["==", ["tc-load", "sandbox"], 2],
+                [
+                    "let*",
+                    [
+                        ["cur_hp", "i64", ["hp-get"]],
+                        ["sbhp", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 408]], 0]],
+                        ["used", "i64", ["if", ["u>", "cur_hp", "sbhp"], ["-", "cur_hp", "sbhp"], 0]],
+                        ["charge", "i64", ["if", ["u>", "evac_bytes", "used"], "evac_bytes", "used"]],
+                        ["mlft", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 336]], 0]]
+                    ],
+                    [
+                        "if",
+                        ["u>", "charge", "mlft"],
+                        [
+                            "progn",
+                            ["store", "i64", ["i64->ptr", ["+", "tc", 336]], 0, 0],
+                            ["call-void", "rt_w1s_fatal_sb_mem"],
+                            ["ret"]
+                        ]
+                    ],
+                    ["store", "i64", ["i64->ptr", ["+", "tc", 336]], 0, ["-", "mlft", "charge"]],
+                    ["store", "i64", ["i64->ptr", ["+", "tc", 408]], 0, "cur_hp"]
+                ]
             ]
         ],
         [
@@ -2071,36 +2116,7 @@ private func xaAirRtW1sGcArenaRoutinesPart05() -> Any? {
                     )
                 ],
                 ["tc-store", "old-bump", "to_p"],
-                [
-                    "let",
-                    [["evac_bytes", "i64", ["-", "to_p", "ob0"]]],
-                    [
-                        "if",
-                        ["==", ["tc-load", "sandbox"], 2],
-                        [
-                            "let*",
-                            [
-                                ["cur_hp", "i64", ["hp-get"]],
-                                ["sbhp", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 408]], 0]],
-                                ["used", "i64", ["if", ["u>", "cur_hp", "sbhp"], ["-", "cur_hp", "sbhp"], 0]],
-                                ["charge", "i64", ["if", ["u>", "evac_bytes", "used"], "evac_bytes", "used"]],
-                                ["mlft", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 336]], 0]]
-                            ],
-                            [
-                                "if",
-                                ["u>", "charge", "mlft"],
-                                [
-                                    "progn",
-                                    ["store", "i64", ["i64->ptr", ["+", "tc", 336]], 0, 0],
-                                    ["call-void", "rt_w1s_fatal_sb_mem"],
-                                    ["ret", "root_i"]
-                                ]
-                            ],
-                            ["store", "i64", ["i64->ptr", ["+", "tc", 336]], 0, ["-", "mlft", "charge"]],
-                            ["store", "i64", ["i64->ptr", ["+", "tc", 408]], 0, "cur_hp"]
-                        ]
-                    ]
-                ],
+                ["call-void", "rt_w1s_sb_charge_evac", "tc", ["-", "to_p", "ob0"]],
                 ["call-void", "rt_w1s_arena_do_reset", "tc", "a_s"],
                 ["ret", "root_i"]
             ]
@@ -2155,7 +2171,7 @@ private func xaAirRtW1sGcArenaRoutinesPart05() -> Any? {
                                                         ["store", "i64", ["i64->ptr", "sb"], 0, ["or", ["-", "chdr", 1], "tg"]],
                                                         [
                                                             "let",
-                                                            [["ctot", "i64", ["shr", "chdr", 8]], ["fin", "i64", ["-", "to_p", "asz"]]],
+                                                            [["ctot", "i64", ["shr", "chdr", 8]]],
                                                             [
                                                                 "if",
                                                                 ["or", ["==", "chdr", 6312], ["u>", "ctot", ["-", "scr_lim", "to_p"]]],
@@ -2166,8 +2182,12 @@ private func xaAirRtW1sGcArenaRoutinesPart05() -> Any? {
                                                                 ]
                                                             ],
                                                             xaW1sEvacCopyFast("to_p", "op", "chdr", "ctot"),
-                                                            ["store", "i64", "op", 0, ["or", "fin", 1]],
-                                                            ["store", "i64", ["i64->ptr", "sb"], 0, ["or", "fin", "tg"]],
+                                                            [
+                                                                "let",
+                                                                [["fin", "i64", ["-", "to_p", "asz"]]],
+                                                                ["store", "i64", "op", 0, ["or", "fin", 1]],
+                                                                ["store", "i64", ["i64->ptr", "sb"], 0, ["or", "fin", "tg"]]
+                                                            ],
                                                             ["set!", "to_p", ["+", "to_p", "ctot"]]
                                                         ]
                                                     ]
@@ -2180,11 +2200,14 @@ private func xaAirRtW1sGcArenaRoutinesPart05() -> Any? {
                             ]
                         )
                     ],
-                    ["set!", "rtot", ["-", "to_p", "a_e"]],
-                    ["call-void", "rt_w1s_evac_copy_mem", ["i64->ptr", "a_s"], ["i64->ptr", "a_e"], "rtot"],
-                    ["call-void", "rt_w1s_arena_do_reset", ["tc-load", "base"], ["+", "a_s", "rtot"]]
-                ],
-                ["ret", 1]
+                    [
+                        "let",
+                        [["evac_bytes", "i64", ["-", "to_p", "a_e"]]],
+                        ["call-void", "rt_w1s_evac_copy_mem", ["i64->ptr", "a_s"], ["i64->ptr", "a_e"], "evac_bytes"],
+                        ["call-void", "rt_w1s_arena_do_reset", ["tc-load", "base"], ["+", "a_s", "evac_bytes"]],
+                        ["ret", 1]
+                    ]
+                ]
             ]
         ],
         [
@@ -2435,27 +2458,29 @@ private func xaAirRtW1sGcArenaRoutinesPart07() -> Any? {
     return (xaAirRtGcForm(8, nil, nil), [["routine", "rt_w1s_arena_exit_evac", [["v", "val"], ["saved_hp", "i64"], ["cur_hp", "i64"], ["new_depth", "i64"]], "->", ["val"], ["let*", [
         ["tc", "i64", ["tc-load", "base"]],
         ["sb", "i64", ["tc-load", "sandbox"]],
+        ["t73", "i64", ["+", "tc", 73760]],
         ["max_need", "i64", ["-", "cur_hp", "saved_hp"]],
-        ["had_grow", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 73768]], 0]],
+        ["had_grow", "i64", ["load", "i64", ["i64->ptr", "t73"], 8]],
         ["nur_aborted", "i64", 0],
-        ["nur_done", "i64", 1]
-    ], ["let", [["ns", "i64", ["tc-load", "nursery-start"]]], ["if", [
+        ["nur_done", "i64", 1],
+        ["ns", "i64", ["tc-load", "nursery-start"]],
+        ["ne", "i64", ["tc-load", "nursery-end"]],
+        ["hl", "i64", ["hl-get"]],
+        ["scr_lim0", "i64", ["if", ["u<", "hl", "ne"], "hl", "ne"]]
+    ], ["if", [
         "and",
         ["==", ["load", "i64", ["i64->ptr", ["+", "tc", 69720]], 0], 0],
         ["u>=", "saved_hp", "ns"]
     ], [
         "let*",
         [
-            ["ne", "i64", ["tc-load", "nursery-end"]],
-            ["hl", "i64", ["hl-get"]],
-            ["scr_lim0", "i64", ["if", ["u<", "hl", "ne"], "hl", "ne"]],
             ["avail", "i64", ["if", ["u>", "scr_lim0", "cur_hp"], ["-", "scr_lim0", "cur_hp"], 0]],
             [
                 "cd_a",
                 "i64",
                 [
                     "+",
-                    "tc",
+                    "t73",
                     [
                         "if",
                         [
@@ -2467,8 +2492,8 @@ private func xaAirRtW1sGcArenaRoutinesPart07() -> Any? {
                             ],
                             0
                         ],
-                        73824,
-                        73816
+                        64,
+                        56
                     ]
                 ]
             ],
@@ -2543,7 +2568,7 @@ private func xaAirRtW1sGcArenaRoutinesPart07() -> Any? {
                                         "apple",
                                         [
                                             "if",
-                                            ["==", ["load", "i64", ["i64->ptr", ["+", "tc", 73776]], 0], 0],
+                                            ["==", ["load", "i64", ["i64->ptr", "t73"], 16], 0],
                                             ["set!", "g_ok", ["call", "rt_w1s_arena_grow_at", ["+", "cur_hp", "c2"]]]
                                         ]
                                     ],
@@ -2554,7 +2579,8 @@ private func xaAirRtW1sGcArenaRoutinesPart07() -> Any? {
                                     ["!=", "g_ok", 0],
                                     [
                                         "progn",
-                                        ["set!", "avail", ["-", ["tc-load", "nursery-end"], "cur_hp"]],
+                                        ["set!", "scr_lim0", ["tc-load", "nursery-end"]],
+                                        ["set!", "avail", ["-", "scr_lim0", "cur_hp"]],
                                         ["set!", "live_cap", "avail"],
                                         ["set!", "nur_done", 0]
                                     ]
@@ -2625,8 +2651,16 @@ private func xaAirRtW1sGcArenaRoutinesPart07() -> Any? {
                                             [
                                                 "if",
                                                 ["<", "lvl", 5],
-                                                ["set!", "nraw", ["or", "nraw", ["if", ["==", "lvl", 0], ["if", ["==", "ok", 3], 196, 64], ["or", ["shl", 1, ["+", "lvl", 1]], ["shl", ["+", "lvl", 2], 6]]]]],
-                                                ["let", [["s1", "i64", ["+", ["*", ["shr", "raw", 9], 25214903917], 19194025463083391]]], ["set!", "nraw", ["or", ["+", 480, ["and", ["shr", "s1", 51], 15]], ["shl", "s1", 9]]]]
+                                                [
+                                                    "set!",
+                                                    "nraw",
+                                                    ["or", "nraw", ["if", ["==", "lvl", 0], ["if", ["==", "ok", 3], 196, 64], ["or", ["shl", 1, ["+", "lvl", 1]], ["shl", ["+", "lvl", 2], 6]]]]
+                                                ],
+                                                [
+                                                    "let",
+                                                    [["s1", "i64", ["+", ["*", ["shr", "raw", 9], 25214903917], 19194025463083391]]],
+                                                    ["set!", "nraw", ["or", ["+", 480, ["and", ["shr", "s1", 51], 15]], ["shl", "s1", 9]]]
+                                                ]
                                             ]
                                         ],
                                         ["store", "i64", ["i64->ptr", "cd_a"], 0, "nraw"]
@@ -2638,7 +2672,7 @@ private func xaAirRtW1sGcArenaRoutinesPart07() -> Any? {
                 ]
             ]
         ]
-    ]]], [
+    ]], [
         "if",
         ["==", ["tc-load", "old-start"], 0],
         [
@@ -2654,30 +2688,23 @@ private func xaAirRtW1sGcArenaRoutinesPart07() -> Any? {
                     "progn",
                     [
                         "if",
-                        ["==", "nur_done", 0],
                         [
-                            "let*",
+                            "and",
+                            ["==", "nur_done", 0],
+                            ["u>", "scr_lim0", "cur_hp"],
                             [
-                                ["hl2", "i64", ["hl-get"]],
-                                ["ne2", "i64", ["tc-load", "nursery-end"]],
-                                ["lim2", "i64", ["if", ["u<", "hl2", "ne2"], "hl2", "ne2"]]
-                            ],
-                            [
-                                "if",
-                                [
-                                    "and",
-                                    ["u>", "lim2", "cur_hp"],
-                                    ["==", ["call", "rt_w1s_arena_evac_nur", ["val->i64", "v"], "saved_hp", "cur_hp", "lim2"], 1]
-                                ],
-                                [
-                                    "tailcall",
-                                    "rt_w1s_arena_maybe_shrink",
-                                    ["i64->val", ["or", "saved_hp", ["and", ["val->i64", "v"], 7]]],
-                                    "tc",
-                                    "had_grow",
-                                    0
-                                ]
+                                "==",
+                                ["call", "rt_w1s_arena_evac_nur", ["val->i64", "v"], "saved_hp", "cur_hp", "scr_lim0"],
+                                1
                             ]
+                        ],
+                        [
+                            "tailcall",
+                            "rt_w1s_arena_maybe_shrink",
+                            ["i64->val", ["or", "saved_hp", ["and", ["val->i64", "v"], 7]]],
+                            "tc",
+                            "had_grow",
+                            0
                         ]
                     ],
                     ["call-void", "rt_gc_oom"],
@@ -2749,23 +2776,27 @@ private func xaW1sArenaPart07bDyn() -> Any? {
             ["val"],
             ["attrs", "noguard"],
             [
-                "if",
+                "let",
+                [["ta", "i64", ["+", "tc", 122880]]],
                 [
-                    "and",
-                    ["==", ["tc-load", "arena-depth"], 0],
+                    "if",
                     [
-                        "or",
-                        ["and", ["!=", ["tc-load", "sandbox"], 2], ["!=", "flag", 0]],
+                        "and",
+                        ["==", ["tc-load", "arena-depth"], 0],
                         [
-                            "and",
-                            ["!=", ["load", "i64", ["i64->ptr", ["+", "tc", 122888]], 0], 0],
-                            ["!=", ["and", ["load", "i64", ["i64->ptr", ["+", "tc", 122992]], 0], 4611686018427387904], 0]
+                            "or",
+                            ["and", ["!=", ["tc-load", "sandbox"], 2], ["!=", "flag", 0]],
+                            [
+                                "and",
+                                ["!=", ["load", "i64", ["i64->ptr", "ta"], 8], 0],
+                                ["!=", ["and", ["load", "i64", ["i64->ptr", "ta"], 112], 4611686018427387904], 0]
+                            ]
                         ]
-                    ]
+                    ],
+                    ["tailcall", "rt_w1s_arena_shrink_ret", "v", "half_gc"]
                 ],
-                ["tailcall", "rt_w1s_arena_shrink_ret", "v", "half_gc"]
-            ],
-            ["ret", "v"]
+                ["ret", "v"]
+            ]
         ]
     ]
 }
@@ -2786,57 +2817,50 @@ private func xaAirRtW1sGcArenaRoutinesPart07b() -> Any? {
                     [
                         ["depth", "i64", ["tc-load", "arena-depth"]],
                         ["tc", "i64", ["tc-load", "base"]],
-                        ["new_depth", "i64", ["-", "depth", 1]],
-                        ["ent", "i64", ["+", ["+", "tc", 63424], ["shl", "new_depth", 5]]],
-                        ["saved_hp", "i64", ["load", "i64", ["i64->ptr", "ent"], 0]],
-                        ["saved_ep", "i64", ["load", "i64", ["i64->ptr", "ent"], 8]],
-                        ["cur_hp", "i64", ["hp-get"]]
+                        ["ent", "i64", ["+", ["+", "tc", 63424], ["shl", ["-", "depth", 1], 5]]],
+                        ["saved_ep", "i64", ["load", "i64", ["i64->ptr", "ent"], 8]]
                     ],
                     [
                         "if",
                         ["!=", ["call", "rt_w1s_remset_ptr_obj_p", ["shr", "saved_ep", 32]], 0],
                         ["progn", ["call-void", "rt_arena_exit_mv"], ["ret", "v"]]
                     ],
+                    ["store", "i64", ["i64->ptr", "ent"], 16, ["and", ["load", "i64", ["i64->ptr", "ent"], 16], -3]],
+                    ["tailcall", "rt_arena_exit", "v"]
+                ]
+            ],
+            [
+                "routine",
+                "rt_w1s_acr_arena_unspill",
+                [["tc", "i64"], ["sb", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                [
+                    "let*",
                     [
-                        "let",
+                        ["ta", "i64", ["+", "tc", 122880]],
+                        ["acr_m", "i64", ["load", "i64", ["i64->ptr", "ta"], 8]],
+                        ["acr_i", "i64", ["load", "i64", ["i64->ptr", "ta"], 24]]
+                    ],
+                    [
+                        "if",
                         [
-                            [
-                                "new_abase",
-                                "i64",
-                                ["if", ["==", "new_depth", 0], 0, ["load", "i64", ["i64->ptr", ["-", "ent", 32]], 0]]
-                            ]
+                            "and",
+                            ["!=", "acr_m", 0],
+                            ["!=", ["and", ["load", "i64", ["i64->ptr", "ta"], 112], 4611686018427387904], 0],
+                            ["==", "acr_i", 0],
+                            ["or", ["==", "sb", 0], ["==", "sb", 3]]
                         ],
-                        ["tc-store", "arena-depth", "new_depth"],
-                        ["tc-store", "arena-base", "new_abase"],
                         [
-                            "if",
-                            [">", "new_depth", 0],
-                            [
-                                "tc-store",
-                                "arena-epoch",
-                                ["loadx", "i64", ["i64->ptr", ["+", "tc", 72192]], "new_depth", 8, 0]
-                            ]
+                            "progn",
+                            ["store", "i64", ["i64->ptr", "ta"], 120, -1],
+                            ["call-void", "rt_gc_entry"],
+                            ["store", "i64", ["i64->ptr", "ta"], 120, 0],
+                            ["ret", 1]
                         ]
                     ],
-                    [
-                        "let*",
-                        [["vw", "i64", ["val->i64", "v"]], ["tg", "i64", ["and", "vw", 7]]],
-                        [
-                            "if",
-                            [
-                                "and",
-                                ["u<", ["-", "tg", 1], 6],
-                                ["u<", ["-", ["-", "vw", "tg"], "saved_hp"], ["-", "cur_hp", "saved_hp"]]
-                            ],
-                            ["tailcall", "rt_w1s_arena_exit_evac", "v", "saved_hp", "cur_hp", "new_depth"]
-                        ]
-                    ],
-                    [
-                        "let",
-                        [["had_grow", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 73768]], 0]]],
-                        ["call-void", "rt_w1s_arena_do_reset", "tc", "saved_hp"],
-                        ["tailcall", "rt_w1s_arena_maybe_shrink", "v", "tc", "had_grow", 0]
-                    ]
+                    ["ret", ["if", ["!=", ["or", "acr_m", "acr_i"], 0], 1, 0]]
                 ]
             ]
         ]
@@ -2855,29 +2879,8 @@ private func xaAirRtW1sGcArenaRoutinesPart08() -> Any? {
             ["call-void", "rt_w1s_nursery_shrink"],
             [
                 "let*",
-                [
-                    ["tc", "i64", ["tc-load", "base"]],
-                    ["sb", "i64", ["tc-load", "sandbox"]],
-                    ["acr_m", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 122888]], 0]],
-                    ["acr_i", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 122904]], 0]]
-                ],
-                [
-                    "if",
-                    [
-                        "and",
-                        ["!=", "acr_m", 0],
-                        ["!=", ["and", ["load", "i64", ["i64->ptr", ["+", "tc", 122992]], 0], 4611686018427387904], 0],
-                        ["==", "acr_i", 0],
-                        ["or", ["==", "sb", 0], ["==", "sb", 3]]
-                    ],
-                    [
-                        "progn",
-                        ["store", "i64", ["i64->ptr", ["+", "tc", 123000]], 0, -1],
-                        ["call-void", "rt_gc_entry"],
-                        ["store", "i64", ["i64->ptr", ["+", "tc", 123000]], 0, 0],
-                        ["ret", "v"]
-                    ]
-                ],
+                [["tc", "i64", ["tc-load", "base"]], ["sb", "i64", ["tc-load", "sandbox"]]],
+                ["if", ["!=", ["call", "rt_w1s_acr_arena_unspill", "tc", "sb"], 0], ["ret", "v"]],
                 [
                     "let*",
                     [
@@ -2885,7 +2888,8 @@ private func xaAirRtW1sGcArenaRoutinesPart08() -> Any? {
                         ["ne", "i64", ["tc-load", "nursery-end"]],
                         ["cur_hp", "i64", ["hp-get"]],
                         ["nsz_r", "i64", ["-", "ne", "ns"]],
-                        ["used_n", "i64", ["-", "cur_hp", "ns"]]
+                        ["used_n", "i64", ["-", "cur_hp", "ns"]],
+                        ["t69", "i64", ["+", "tc", 69632]]
                     ],
                     [
                         "if",
@@ -2899,12 +2903,8 @@ private func xaAirRtW1sGcArenaRoutinesPart08() -> Any? {
                                 "!=",
                                 [
                                     "or",
-                                    ["or", ["tc-load", "is-major"], ["or", "acr_m", "acr_i"]],
-                                    [
-                                        "or",
-                                        ["load", "i64", ["i64->ptr", ["+", "tc", 69648]], 0],
-                                        ["load", "i64", ["i64->ptr", ["+", "tc", 69720]], 0]
-                                    ]
+                                    ["tc-load", "is-major"],
+                                    ["or", ["load", "i64", ["i64->ptr", "t69"], 16], ["load", "i64", ["i64->ptr", "t69"], 88]]
                                 ],
                                 0
                             ]
@@ -2916,21 +2916,21 @@ private func xaAirRtW1sGcArenaRoutinesPart08() -> Any? {
                         [
                             "apple",
                             [
-                                "if",
+                                "let",
+                                [["t73", "ptr", ["i64->ptr", ["+", "tc", 73760]]]],
                                 [
-                                    "!=",
+                                    "if",
                                     [
-                                        "or",
-                                        ["load", "i64", ["i64->ptr", ["+", "tc", 73776]], 0],
+                                        "!=",
                                         [
                                             "or",
-                                            ["load", "i64", ["i64->ptr", ["+", "tc", 73784]], 0],
-                                            ["load", "i64", ["i64->ptr", ["+", "tc", 73792]], 0]
-                                        ]
+                                            ["load", "i64", "t73", 16],
+                                            ["or", ["load", "i64", "t73", 24], ["load", "i64", "t73", 32]]
+                                        ],
+                                        0
                                     ],
-                                    0
-                                ],
-                                ["ret", "v"]
+                                    ["ret", "v"]
+                                ]
                             ]
                         ]
                     ],
@@ -2977,8 +2977,8 @@ private func xaAirRtW1sGcArenaRoutinesPart08() -> Any? {
                                         "if",
                                         ["and", ["!=", "os", 0], ["u>", "oe", "os"]],
                                         [
-                                            "let*",
-                                            [["osz", "i64", ["-", "oe", "os"]], ["b_oe", "i64", "oe"]],
+                                            "let",
+                                            [["b_oe", "i64", "oe"], ["osz", "i64", ["-", "oe", "os"]]],
                                             [
                                                 "if",
                                                 [
@@ -2997,7 +2997,7 @@ private func xaAirRtW1sGcArenaRoutinesPart08() -> Any? {
                                                             ["+", ["+", "os", ["+", ["if", ["u<", "semi", 65536], 65536, "semi"], "nsz_e"]], 4096]
                                                         ]
                                                     ],
-                                                    ["if", ["and", ["u>=", "acr_sl", "os"], ["u<", "acr_sl", "oe"]], ["set!", "b_oe", "acr_sl"]]
+                                                    ["if", ["and", ["u>=", "acr_sl", "os"], ["u<", "acr_sl", "b_oe"]], ["set!", "b_oe", "acr_sl"]]
                                                 ]
                                             ],
                                             [

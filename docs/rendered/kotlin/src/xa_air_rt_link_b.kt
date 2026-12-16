@@ -288,6 +288,7 @@ fun xaAirRtCompactElfAltsExt(uRefs: Any?, uAll: Any?, extraRoots: Any?, daemonP:
             xaAppendFast(
                 listOf(
                     Pair("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"),
+                    Pair("rt_w1s_acr_arena_unspill", "rt_lib_stop_threads_nopar"),
                     Pair("rt_w2p_poa_drop", "rt_lib_stop_threads_nopar"),
                     Pair("rt_w2p_sbin_drop", "rt_w1s_los_drop"),
                     Pair("rt_w2p_sbin_release_all_tc", "rt_w1s_los_release_all_tc"),
@@ -312,7 +313,25 @@ fun xaAirRtCompactElfAltsExt(uRefs: Any?, uAll: Any?, extraRoots: Any?, daemonP:
             }
         }
     }
-    val a3 = if (daemonP != null) a2 else Pair(Pair("rt_cli_run_comp_daemon", "rt_cli_no_comp_daemon"), Pair(Pair("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"), Pair(Pair("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"), Pair(Pair("rt_w1s_helper_reap", "rt_pal_futex_table_destroy"), a2))))
+    val a3 = run {
+        if (daemonP != null) {
+            a2
+        } else {
+            xaAppendFast(
+                listOf(
+                    Pair("rt_cli_run_comp_daemon", "rt_cli_no_comp_daemon"),
+                    Pair("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"),
+                    Pair("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"),
+                    Pair("rt_w1s_helper_reap", "rt_pal_futex_table_destroy"),
+                    Pair("rt_w1s_prefault_nursery", "rt_freeze_noop"),
+                    Pair("rt_w1s_prefault_init", "rt_aot_jit_unwind"),
+                    Pair("rt_w1s_nursery_grow_pf", "rt_aot_jit_unwind"),
+                    Pair("rt_w1s_exit_detach", "rt_freeze_noop")
+                ),
+                a2
+            )
+        }
+    }
     val a3b = if (cmod != null && xaCmodXcmprof(cmod) == null) Pair(Pair("rt_print_profile", "rt_print_profile_empty"), a3) else a3
     val a3c = if (cloP != null) a3b else Pair(Pair("rt_err_arity_clo", "rt_err_arity"), a3b)
     val a3c1 = run {
@@ -463,7 +482,16 @@ fun xaAirRtCompactObjAltsExt(uRefs: Any?, extraRoots: Any?, libP: Any?, hasFfi: 
         xaAirRtStandaloneJitAlts(),
         xaAppendFast(
             xaAirRtNonjitSbAlts(),
-            listOf(Pair("rt_ffi_sb_cap_val", "rt_err_type"), Pair("rt_ffi_sb_cap_i64", "rt_err_type"))
+            listOf(
+                Pair("rt_ffi_sb_cap_val", "rt_err_type"),
+                Pair("rt_ffi_sb_cap_i64", "rt_err_type"),
+                Pair("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"),
+                Pair("rt_w1s_helper_reap", "rt_aot_jit_unwind"),
+                Pair("rt_w1s_prefault_nursery", "rt_freeze_noop"),
+                Pair("rt_w1s_prefault_init", "rt_aot_jit_unwind"),
+                Pair("rt_w1s_nursery_grow_pf", "rt_aot_jit_unwind"),
+                Pair("rt_w1s_exit_detach", "rt_freeze_noop")
+            )
         )
     ))
     val a1a = run {
@@ -482,18 +510,21 @@ fun xaAirRtCompactObjAltsExt(uRefs: Any?, extraRoots: Any?, libP: Any?, hasFfi: 
             )
         }
     }
+    val daemonObjP = (!(libP != null) &&
+        cmod != null &&
+        (xaAirRtInListP("xa-daemon-prefix", xaCmodXcmfunord(cmod))) != null &&
+        (xaAirRtInListP("xa-daemon-compile", xaCmodXcmfunord(cmod))) != null)
+    val a1b = if (daemonObjP != null) a1a else Pair(Pair("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"), a1a)
     val a1 = run {
         if (!(libP != null)) {
-            a1a
+            a1b
         } else {
             xaAppendFast(
                 listOf(
-                    Pair("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"),
-                    Pair("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"),
                     Pair("rt_w1s_env_flag1", "rt_lib_stop_threads_nopar"),
                     Pair("rt_w1s_env_old_va_cap", "rt_lib_stop_threads_nopar")
                 ),
-                a1a
+                a1b
             )
         }
     }
