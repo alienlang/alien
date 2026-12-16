@@ -2830,7 +2830,7 @@ def xav_a64_sa_sh_movk(d, so_out, p0: int, p1: int, p2: int, p3: int, p4: int, p
 # Mark every 8-byte aligned frame word in `[w..hi)` (`w < 0`, `w >= -1000`) as shifted in `so` (`8000+w -> 1`).
 # local
 def xav_a64_sa_sh_mark_span(so, w: int, hi: int):
-    if ((w >= hi) or (w >= 0)):
+    if ((w >= hi) or (w >= 0) or (w < -1000)):
         return so
     else:
         return xav_a64_sa_sh_mark_span(map_put(so, al_wrap((8000 + w)), 1), al_wrap((w + 8)), hi)

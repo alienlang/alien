@@ -3183,7 +3183,7 @@ pub fn xav_a64_sa_sh_movk(d: Val, so_out: Val, p0: i64, p1: i64, p2: i64, p3: i6
 /// Mark every 8-byte aligned frame word in `[w..hi)` (`w < 0`, `w >= -1000`) as shifted in `so` (`8000+w -> 1`).
 // local
 fn xav_a64_sa_sh_mark_span(so: Val, w: i64, hi: i64) -> Val {
-    if ((w >= hi) || (w >= 0)) {
+    if ((w >= hi) || (w >= 0) || (w < -1000)) {
         so
     } else {
         xav_a64_sa_sh_mark_span(map_put(so, al_wrap((8000 + w)), 1), al_wrap((w + 8)), hi)

@@ -3227,7 +3227,7 @@ func xavA64SaShMovk(d any, soOut any, p0 int64, p1 int64, p2 int64, p3 int64, p4
 // Mark every 8-byte aligned frame word in `[w..hi)` (`w < 0`, `w >= -1000`) as shifted in `so` (`8000+w -> 1`).
 // local
 func xavA64SaShMarkSpan(so any, w int64, hi int64) any {
-	if ((w >= hi) || (w >= 0)) {
+	if ((w >= hi) || (w >= 0) || (w < -1000)) {
 		return so
 	} else {
 		return xavA64SaShMarkSpan(alPut(so, alWrap((8000 + w)), 1), alWrap((w + 8)), hi)

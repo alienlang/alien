@@ -3842,7 +3842,7 @@ function xavA64SaShMovk(d, soOut, p0, p1, p2, p3, p4, p5) {
 // local
 /** @param {bigint} w @param {bigint} hi */
 function xavA64SaShMarkSpan(so, w, hi) {
-  if (((w >= hi) || (w >= 0n))) {
+  if (((w >= hi) || (w >= 0n) || (w < -1000n))) {
     return so;
   } else {
     return xavA64SaShMarkSpan(mapPut(so, al_wrap((8000n + w)), 1n), al_wrap((w + 8n)), hi);
