@@ -2687,9 +2687,19 @@ xa_air_h2l_emit_shared_trap_blks(Ents, St) ->
         true -> St;
         false ->
             E = al_car(Ents),
+            Kind = al_car(E),
             xa_air_h2l_emit_shared_trap_blks(
                 al_cdr(Ents),
-                xa_air_h2l_emit_trap_blk(al_car(al_cdr(E)), al_car(E), al_cdr(al_cdr(E)), St)
+                case (Kind =:= "no-i64") of
+                    true -> St;
+                    false ->
+                        Tblk = al_car(al_cdr(E)),
+                        Rest = al_cdr(al_cdr(E)),
+                        case (Kind =:= "i64") of
+                            true -> xa_air_h2l_emit_trap_blk_param(Tblk, Kind, al_cdr(Rest), al_car(Rest), St);
+                            false -> xa_air_h2l_emit_trap_blk(Tblk, Kind, Rest, St)
+                        end
+                end
             )
     end.
 
@@ -5850,10 +5860,18 @@ xa_air_h2l_fn_core(Fn, FnBase, DataMap) ->
         true -> Em0;
         false -> xa_air_h2l_f64_elide_set(Blocks, Nb, Valtbl, Subst0, Kmap1, Conv0, Bpm, Finfo, al_nth(4, Fsel))
     end,
-    O2P = case al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "loop-opt")) of
-        true ->
-            (not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "wasm-compact")));
-        false -> nil
+    Fattrs = xa_air_fn_attrs(Fn),
+    SzP = case xa_air_v_has_attr_p(Fattrs, "opt-size") of
+        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+        _ ->
+            xa_air_v_has_attr_p(Fattrs, "wasm-compact")
+    end,
+    O2P = case al_truthy(SzP) of
+        true -> size;
+        false -> case al_truthy(xa_air_v_has_attr_p(Fattrs, "loop-opt")) of
+            true -> true;
+            false -> nil
+        end
     end,
     Uvals0 = case al_truthy(al_nth(6, Sr)) of
         true -> xa_air_h2l_reserve_params(Fparams, Valtbl);
@@ -5888,7 +5906,11 @@ xa_air_h2l_fn_core(Fn, FnBase, DataMap) ->
     end,
     St0b = case al_truthy(HasReg) of
         true -> xa_air_h2l_st_set_traptype(St0v, 'no-share');
-        false -> St0v
+        false -> case (al_truthy(xa_air_v_has_attr_p(Fattrs, "tgt-wasm")) orelse
+            (not al_truthy(xa_air_h2l_multi_fix_chk_p(Blocks, 0, Nb, 0)))) of
+            true -> xa_air_h2l_st_set_traptype(St0v, [["no-i64"]]);
+            false -> St0v
+        end
     end,
     Fpn = case (al_len(Conv0) =:= 0) of
         true -> nil;

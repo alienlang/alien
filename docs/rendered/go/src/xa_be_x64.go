@@ -3171,7 +3171,18 @@ func xaBeX64MirInstOp(ins any, opstr any, c0 any, vmap any, vrepM any, target an
 	if (c0 == 108) {
 		c2 := func() any { if (alLen(opstr) > 2) { return alAt(opstr, 2) }; return 0 }()
 		allocP := ((c2 == 97) && (alEqual(opstr, "l.alloc") || alEqual(opstr, "l.alloc.fill")))
-		coldAllocP := alAnd(allocP, func() any { return alEqual(opstr, "l.alloc") })
+		dirP := alAnd(
+			allocP,
+			func() any {
+				return alAnd(
+					alEqual(opstr, "l.alloc"),
+					func() any {
+						return xaBeX64AttrFlagP(xaAirInstAttrs(ins), "alloc-direct")
+					},
+				)
+			},
+		)
+		coldAllocP := alAnd(allocP, func() any { return (alEqual(opstr, "l.alloc") && (!alTruthy(dirP))) })
 		flags := func() any {
 			if alTruthy(coldAllocP) {
 				return 257
@@ -3183,7 +3194,7 @@ func xaBeX64MirInstOp(ins any, opstr any, c0 any, vmap any, vrepM any, target an
 		}()
 		con := xaBeX64MirLConstraints(opstr, c2)
 		ukind := (con & 7)
-		clobbers := xaBeX64MirLClobbersCon(opstr, c2, con, rawArgs, allCallerClobs)
+		clobbers := func() any { if alTruthy(dirP) { return allCallerClobs }; return xaBeX64MirLClobbersCon(opstr, c2, con, rawArgs, allCallerClobs) }()
 		uses := func() any {
 			if (ukind == 0) {
 				if (vrepM == nil) {

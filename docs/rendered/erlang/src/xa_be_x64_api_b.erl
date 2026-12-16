@@ -3525,7 +3525,11 @@ xa_be_x64_compile_fn_legalized_b(AirLFn0, FnLblMap, DataMap, Cmod, FastRaP, Chec
                     end
                 end
             end,
-            Rm = xa_be_x64_ra_remat_ipra(AirLFn0, FastRaP, CheckP, Target, EffNogc, IpraM, FnLblMap),
+            AirLFn0a = case al_truthy(FastRaP) of
+                true -> AirLFn0;
+                false -> xa_be_x64_mark_os_direct_allocs(AirLFn0)
+            end,
+            Rm = xa_be_x64_ra_remat_ipra(AirLFn0a, FastRaP, CheckP, Target, EffNogc, IpraM, FnLblMap),
             AirLFn = al_nth(0, Rm),
             MirRes = al_nth(1, Rm),
             Mfn = al_nth(0, MirRes),

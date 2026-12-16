@@ -3250,7 +3250,8 @@ private fun xaBeX64CompileFnLegalizedB(airLFn0: Any?, fnLblMap: Any?, dataMap: A
                     }
                 }
             }
-            val rm = xaBeX64RaRematIpra(airLFn0, fastRaP, checkP, target, effNogc, ipraM, fnLblMap)
+            val airLFn0a = if (fastRaP != null) airLFn0 else xaBeX64MarkOsDirectAllocs(airLFn0)
+            val rm = xaBeX64RaRematIpra(airLFn0a, fastRaP, checkP, target, effNogc, ipraM, fnLblMap)
             val airLFn = nth(0L, rm)
             val mirRes = nth(1L, rm)
             val mfn = nth(0L, mirRes)

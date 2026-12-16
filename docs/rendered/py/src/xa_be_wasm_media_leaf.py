@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 129 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 132 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3796,6 +3796,119 @@ def xa_be_wasm_dm_pass2(blks, bi, nb, entry, bmap, uc, in_cnt, vt, nid, acc):
         else:
             return xa_be_wasm_dm_pass2(blks, al_wrap((bi + 1)), nb, entry, bmap, uc, in_cnt, vt, nid, cons(b, acc))
 
+# True when `opnd` is constant fixnum `1` (literal `imm-i 1` or SSA var mapped to `1` in `icm`).
+# local
+def xa_be_wasm_dm_const1_p(opnd, icm):
+    return (
+        (al_eq(xa_air_v_op_tag(opnd), sym("imm-i")) and al_equal(xa_air_v_op_arg1(opnd), 1)) or
+        (al_eq(xa_air_v_op_tag(opnd), sym("var")) and al_equal(icm.get(xa_air_v_op_arg1(opnd)), 1))
+    )
+
+# Rewrite direct `(call.rt rt_b_vec_ref v 1)` instructions in `insts[i..n)` to `(call.rt rt_wasm_vref1 v)`.
+# local
+def xa_be_wasm_dm_vref1_insts(insts, i, n, icm, acc, chg):
+    if (i >= n):
+        if al_truthy(chg):
+            return xa_air_list_to_vec(reverse(acc))
+        else:
+            return None
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        a = xa_air_inst_args(ins)
+        hit = (
+            (
+                (
+                    (
+                        xa_be_wasm_dm_const1_p(nth(2, a), icm)
+                        if al_equal(str(xa_air_v_op_arg1(head(a))), "rt_b_vec_ref")
+                        else None
+                    )
+                    if al_eq(xa_air_v_op_tag(head(a)), sym("imm-sym"))
+                    else None
+                )
+                if al_num_eq(xa_list_len(a), 3)
+                else None
+            )
+            if al_equal(str(xa_air_inst_op(ins)), "call.rt")
+            else None
+        )
+        return xa_be_wasm_dm_vref1_insts(insts, al_wrap((i + 1)), n, icm, cons(
+            (
+                xa_air_mk_inst(
+                    xa_air_inst_dsts(ins),
+                    "call.rt",
+                    [[sym("imm-sym"), "rt_wasm_vref1"], nth(1, a)],
+                    xa_air_inst_facts(ins),
+                    xa_air_inst_src(ins),
+                    xa_air_inst_attrs(ins)
+                )
+                if al_truthy(hit)
+                else ins
+            ),
+            acc
+        ), (chg if al_truthy(chg) else hit))
+
+# Rewrite direct `call.rt`/`tailcall.rt` of `rt_b_vec_ref` with constant index `1` to `rt_wasm_vref1` across `blks`.
+# local
+def xa_be_wasm_dm_fold_vref1_blks(blks, bi, nb, icm, acc, chg):
+    if (bi >= nb):
+        if al_truthy(chg):
+            return xa_air_list_to_vec(reverse(acc))
+        else:
+            return blks
+    else:
+        b = xa_air_v_blk_at(blks, bi)
+        is_ = xa_air_blk_insts(b)
+        nis = xa_be_wasm_dm_vref1_insts(is_, 0, xa_air_v_ninsts(is_), icm, None, None)
+        tm = xa_air_blk_term(b)
+        ta = (None if (tm is None) else xa_air_term_args(tm))
+        thit = (
+            (
+                (
+                    (
+                        (
+                            xa_be_wasm_dm_const1_p(nth(2, ta), icm)
+                            if al_equal(str(xa_air_v_op_arg1(head(ta))), "rt_b_vec_ref")
+                            else None
+                        )
+                        if al_eq(xa_air_v_op_tag(head(ta)), sym("imm-sym"))
+                        else None
+                    )
+                    if al_num_eq(xa_list_len(ta), 3)
+                    else None
+                )
+                if al_equal(str(xa_air_term_op(tm)), "tailcall.rt")
+                else None
+            )
+            if (not (tm is None))
+            else None
+        )
+        ntm = (
+            xa_air_mk_term(
+                "tailcall.rt",
+                [[sym("imm-sym"), "rt_wasm_vref1"], nth(1, ta)],
+                xa_air_term_src(tm),
+                xa_air_term_attrs(tm)
+            )
+            if al_truthy(thit)
+            else tm
+        )
+        return xa_be_wasm_dm_fold_vref1_blks(blks, al_wrap((bi + 1)), nb, icm, cons(
+            (
+                xa_air_mk_blk(
+                    xa_air_blk_id(b),
+                    xa_air_blk_name(b),
+                    xa_air_blk_params(b),
+                    (is_ if (nis is None) else nis),
+                    ntm,
+                    xa_air_blk_attrs(b)
+                )
+                if ((not (nis is None)) or al_truthy(thit))
+                else b
+            ),
+            acc
+        ), (chg if al_truthy(chg) else (True if (not (nis is None)) else thit)))
+
 # Apply compact Wasm32 fast/slow diamond outlining across all functions in `fns`.
 def xa_be_wasm_diet_diamonds_fns(fns, acc):
     if (fns is None):
@@ -3804,49 +3917,79 @@ def xa_be_wasm_diet_diamonds_fns(fns, acc):
         fn = head(fns)
         blks0 = xa_air_fn_blocks(fn)
         nb = xa_air_v_nblks(blks0)
+        wc_p = xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "wasm-compact")
         return xa_be_wasm_diet_diamonds_fns(tail(fns), cons(
             (
                 fn
-                if (nb <= 1)
+                if (nb <= 0)
                 else (
-                    lambda sc0:
+                    lambda dm0:
                         (
-                            lambda dm0:
+                            lambda icm0:
                                 (
-                                    lambda vt0:
+                                    lambda blks_a:
                                         (
-                                            lambda r1:
-                                                (
-                                                    lambda blks1:
-                                                        (
-                                                            lambda sc1:
-                                                                (
-                                                                    lambda in1:
-                                                                        (
-                                                                            lambda entry:
-                                                                                (
-                                                                                    lambda r2:
-                                                                                        xa_air_mk_fn(
-                                                                                            xa_air_fn_name(fn),
-                                                                                            xa_air_fn_params(fn),
-                                                                                            xa_air_fn_rets(fn),
-                                                                                            xa_air_fn_effects(fn),
-                                                                                            xa_air_fn_caps(fn),
-                                                                                            nth(0, r2),
-                                                                                            nth(1, r2),
-                                                                                            xa_air_fn_valord(fn),
-                                                                                            xa_air_fn_blkidx(fn),
-                                                                                            xa_air_fn_attrs(fn)
-                                                                                        )
-                                                                                )(xa_be_wasm_dm_pass2(blks1, 0, nb, entry, head(sc1), tail(sc1), in1, nth(1, r1), nth(2, r1), None))
-                                                                        )(xa_air_blk_name(xa_air_v_blk_at(blks1, 0)))
-                                                                )(xa_be_wasm_gd_pred_counts(blks1, 0, nb, {}))
-                                                        )(xa_be_wasm_gd_scan_blks(blks1, 0, nb, {}, {}))
-                                                )(nth(0, r1))
-                                        )(xa_be_wasm_dm_pass1(blks0, 0, nb, head(sc0), tail(sc0), nth(0, dm0), nth(3, dm0), nth(4, dm0), nth(5, dm0), nth(6, dm0), vt0, 0, None))
-                                )((lambda v: ({} if (v is None) else v))(xa_air_fn_valtbl(fn)))
-                        )(xa_be_wasm_dm_scan_blks(blks0, 0, nb, {}, {}, {}, {}, {}, {}, {}))
-                )(xa_be_wasm_gd_scan_blks(blks0, 0, nb, {}, {}))
+                                            (
+                                                fn
+                                                if al_eq(blks_a, blks0)
+                                                else xa_air_mk_fn(
+                                                    xa_air_fn_name(fn),
+                                                    xa_air_fn_params(fn),
+                                                    xa_air_fn_rets(fn),
+                                                    xa_air_fn_effects(fn),
+                                                    xa_air_fn_caps(fn),
+                                                    blks_a,
+                                                    xa_air_fn_valtbl(fn),
+                                                    xa_air_fn_valord(fn),
+                                                    xa_air_fn_blkidx(fn),
+                                                    xa_air_fn_attrs(fn)
+                                                )
+                                            )
+                                            if (nb <= 1)
+                                            else (
+                                                lambda sc0:
+                                                    (
+                                                        lambda vt0:
+                                                            (
+                                                                lambda r1:
+                                                                    (
+                                                                        lambda blks1:
+                                                                            (
+                                                                                lambda sc1:
+                                                                                    (
+                                                                                        lambda in1:
+                                                                                            (
+                                                                                                lambda entry:
+                                                                                                    (
+                                                                                                        lambda r2:
+                                                                                                            xa_air_mk_fn(
+                                                                                                                xa_air_fn_name(fn),
+                                                                                                                xa_air_fn_params(fn),
+                                                                                                                xa_air_fn_rets(fn),
+                                                                                                                xa_air_fn_effects(fn),
+                                                                                                                xa_air_fn_caps(fn),
+                                                                                                                nth(0, r2),
+                                                                                                                nth(1, r2),
+                                                                                                                xa_air_fn_valord(fn),
+                                                                                                                xa_air_fn_blkidx(fn),
+                                                                                                                xa_air_fn_attrs(fn)
+                                                                                                            )
+                                                                                                    )(xa_be_wasm_dm_pass2(blks1, 0, nb, entry, head(sc1), tail(sc1), in1, nth(1, r1), nth(2, r1), None))
+                                                                                            )(xa_air_blk_name(xa_air_v_blk_at(blks1, 0)))
+                                                                                    )(xa_be_wasm_gd_pred_counts(blks1, 0, nb, {}))
+                                                                            )(xa_be_wasm_gd_scan_blks(blks1, 0, nb, {}, {}))
+                                                                    )(nth(0, r1))
+                                                            )(xa_be_wasm_dm_pass1(blks_a, 0, nb, head(sc0), tail(sc0), icm0, nth(3, dm0), nth(4, dm0), nth(5, dm0), nth(6, dm0), vt0, 0, None))
+                                                    )((lambda v: ({} if (v is None) else v))(xa_air_fn_valtbl(fn)))
+                                            )(xa_be_wasm_gd_scan_blks(blks_a, 0, nb, {}, {}))
+                                        )
+                                )((xa_be_wasm_dm_fold_vref1_blks(blks0, 0, nb, icm0, None, None) if al_truthy(wc_p) else blks0))
+                        )((None if (dm0 is None) else nth(0, dm0)))
+                )((
+                        xa_be_wasm_dm_scan_blks(blks0, 0, nb, {}, {}, {}, {}, {}, {}, {})
+                        if (al_truthy(wc_p) or (nb > 1))
+                        else None
+                    ))
             ),
             acc
         ))

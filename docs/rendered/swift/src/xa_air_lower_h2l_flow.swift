@@ -2183,7 +2183,23 @@ func xaAirH2lEmitSharedTrapBlks(_ ents: Any?, _ st: Any?) -> Any? {
         return st
     } else {
         let e = ents.0
-        return xaAirH2lEmitSharedTrapBlks(ents.1, xaAirH2lEmitTrapBlk(e.1.0, e.0, e.1.1, st))
+        let kind = e.0
+        return xaAirH2lEmitSharedTrapBlks(
+            ents.1,
+            ({
+                if kind == "no-i64" {
+                    return st
+                } else {
+                    let tblk = e.1.0
+                    let rest = e.1.1
+                    if kind == "i64" {
+                        return xaAirH2lEmitTrapBlkParam(tblk, kind, rest.1, rest.0, st)
+                    } else {
+                        return xaAirH2lEmitTrapBlk(tblk, kind, rest, st)
+                    }
+                }
+            }())
+        )
     }
 }
 
@@ -4687,8 +4703,17 @@ func xaAirH2lFnCore(_ fn: Any?, _ fnBase: Any?, _ dataMap: Any?) -> Any? {
     let bpm = nth(2, fsel)
     let pbox = nth(2, finfo)
     let elideM = ((nth(1, finfo)) == nil ? em0 : xaAirH2lF64ElideSet(blocks, nb, valtbl, subst0, kmap1, conv0, bpm, finfo, nth(4, fsel)))
-    let o2P = ((xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt")) != nil &&
-        !((xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact")) != nil))
+    let fattrs = xaAirFnAttrs(fn)
+    let szP = ((xaAirVHasAttrP(fattrs, "opt-size")) != nil || (xaAirVHasAttrP(fattrs, "wasm-compact")) != nil)
+    let o2P = ({
+        if szP != nil {
+            return "size"
+        } else if (xaAirVHasAttrP(fattrs, "loop-opt")) != nil {
+            return true
+        } else {
+            return nil
+        }
+    }())
     let uvals0 = ((nth(6, sr)) != nil ? xaAirH2lReserveParams(fparams, valtbl) : nil)
     let st0a = xaAirH2lStSetO2(
         xaAirH2lStSetElidebox(
@@ -4709,7 +4734,16 @@ func xaAirH2lFnCore(_ fn: Any?, _ fnBase: Any?, _ dataMap: Any?) -> Any? {
             )
         }
     }())
-    let st0b = (hasReg != nil ? xaAirH2lStSetTraptype(st0v, "no-share") : st0v)
+    let st0b = ({
+        if hasReg != nil {
+            return xaAirH2lStSetTraptype(st0v, "no-share")
+        } else if ((xaAirVHasAttrP(fattrs, "tgt-wasm")) != nil ||
+            !((xaAirH2lMultiFixChkP(blocks, 0, nb, 0)) != nil)) {
+            return xaAirH2lStSetTraptype(st0v, [("no-i64", nil)])
+        } else {
+            return st0v
+        }
+    }())
     let fpn = (Int64(conv0.count) == 0 ? nil : xaAirH2lFpNames(mapKeys(conv0), nth(1, fsel), [:], [:], st0b))
     let fp = (fpn == nil ? nil : [fpn.0.0, fpn.0.1, bpm, nth(3, fsel)])
     let st0f = (fpn == nil ? st0b : fpn.1)

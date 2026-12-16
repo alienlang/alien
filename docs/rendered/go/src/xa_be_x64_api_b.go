@@ -3629,7 +3629,8 @@ func xaBeX64CompileFnLegalizedB(airLFn0 any, fnLblMap any, dataMap any, cmod any
 				return alPut(nogcFns, fn0Name, true)
 			}
 		}()
-		rm := xaBeX64RaRematIpra(airLFn0, fastRaP, checkP, target, effNogc, ipraM, fnLblMap)
+		airLFn0a := func() any { if alTruthy(fastRaP) { return airLFn0 }; return xaBeX64MarkOsDirectAllocs(airLFn0) }()
+		rm := xaBeX64RaRematIpra(airLFn0a, fastRaP, checkP, target, effNogc, ipraM, fnLblMap)
 		airLFn := nth(0, rm)
 		mirRes := nth(1, rm)
 		mfn := nth(0, mirRes)
