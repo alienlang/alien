@@ -205,33 +205,58 @@
     (let ((nm (car ks)))
       (xa-be-x64-imm-seed-vt (cdr ks) valtbl (if (xa-be-x64-val-imm-p nm valtbl) (put nm-m nm t) nm-m)))))
 
-;; Mark any `vid` that has at least one coalesced SSA name in `ks` NOT proven immediate (`nm-m`) into `bad-v`.
-(def- xa-be-x64-imm-bad-vids (ks nm-m vmap bad-v)
+;; Mark any `vid` in `loc-map` with a `(gc-slot k)` location that has at least one coalesced SSA name in `ks`
+;; NOT proven immediate (`nm-m`) into `bad-v`.
+(def- xa-be-x64-imm-bad-vids (ks nm-m vmap loc-map bad-v)
   (if (null ks) bad-v
     (let* ((nm (car ks))
            (b1 (if (has nm-m nm) bad-v
-                 (let ((vid (xa-air-ra-vmap-get vmap nm))) (if (null vid) bad-v (put bad-v vid t))))))
-      (xa-be-x64-imm-bad-vids (cdr ks) nm-m vmap b1))))
+                 (let ((vid (xa-air-ra-vmap-get vmap nm)))
+                   (if (or (null vid) (not (xa-air-ra-gc-slot-p (get loc-map vid)))) bad-v (put bad-v vid t))))))
+      (xa-be-x64-imm-bad-vids (cdr ks) nm-m vmap loc-map b1))))
 
-;; Convert `name -> t` map `nm-m` into `vid -> t` via `vmap`, excluding any `vid` in `bad-v` (coalesced with a non-imm name).
-(def- xa-be-x64-imm-to-vids (ks vmap bad-v m)
+;; Convert `name -> t` map `nm-m` into `vid -> t` via `vmap` for `(gc-slot k)` vids, excluding any `vid` in `bad-v`.
+(def- xa-be-x64-imm-to-vids (ks vmap loc-map bad-v m)
   (if (null ks) m
     (let ((vid (xa-air-ra-vmap-get vmap (car ks))))
-      (xa-be-x64-imm-to-vids (cdr ks) vmap bad-v
-        (if (or (null vid) (has bad-v vid)) m (put m vid t))))))
+      (xa-be-x64-imm-to-vids (cdr ks) vmap loc-map bad-v
+        (if (or (null vid) (has bad-v vid) (not (xa-air-ra-gc-slot-p (get loc-map vid)))) m (put m vid t))))))
 
-;; Build `vid -> t` for all `val` vregs in `air-fn` where EVERY SSA name mapped to `vid` is a proven immediate (`fix`/`bool`/`nil`).
-(def- xa-be-x64-imm-vid-map (air-fn vmap)
+;; Build `vid -> t` for all `(gc-slot k)` vregs in `air-fn` where EVERY SSA name mapped to `vid` is a proven immediate.
+;; Iterating `(map-keys vmap)` once covers every name with a non-nil `xa-air-ra-vmap-get` entry.
+(def- xa-be-x64-imm-vid-map (air-fn vmap loc-map)
   (let* ((valtbl (xa-air-fn-valtbl air-fn))
          (valord (xa-air-fn-valord air-fn))
          (blks (xa-air-fn-blocks air-fn)) (nb (xa-air-v-nblks blks))
          (m0 (xa-be-x64-imm-seed-vt valord valtbl (map)))
          (m1 (xa-be-x64-imm-seed-blks blks 0 nb m0))
-         (m2 (xa-be-x64-imm-prop-loop blks nb (xa-air-fn-blkidx air-fn) m1 4))
-         (bad0 (xa-be-x64-imm-bad-vids valord m2 vmap (map)))
-         (bad1 (xa-be-x64-imm-bad-vids (map-keys valtbl) m2 vmap bad0))
-         (bad2 (xa-be-x64-imm-bad-vids (map-keys vmap) m2 vmap bad1)))
-    (xa-be-x64-imm-to-vids (map-keys m2) vmap bad2 (map))))
+         (m2 (xa-be-x64-imm-prop-loop blks nb (xa-air-fn-blkidx air-fn) m1 4)))
+    (if (fx= (map-len m2) 0)
+      (map)
+      (let ((bad (xa-be-x64-imm-bad-vids (map-keys vmap) m2 vmap loc-map (map))))
+        (xa-be-x64-imm-to-vids (map-keys m2) vmap loc-map bad (map))))))
+
+;; O(1)-space single-pass pre-check for `xa-be-x64-avx2-vec-wrap`: return true iff `xs` contains at least one
+;; single-block backward-jcc loop matching `xa-be-x64-avx-rewrite-ir` + `xa-be-x64-avx-collect-loop` (`n <= 160`).
+;; Runs only after `xa-be-x64-avx-fn-ok-p` passes, strictly before CFG/liveness construction.
+(def xa-be-x64-avx-has-sblk-loop-p (xs cur-lbl (n i64) prev-lbl-p) -> bool
+  (if (null xs)
+    nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((or (fx= op 59) (fx= op 60) (fx= op 47)) nil)
+        ((fx= op 0)
+         (xa-be-x64-avx-has-sblk-loop-p (cdr xs)
+           (if (and (not prev-lbl-p) (xa-be-x64-peep-local-lbl-p (nth 1 ins))) (nth 1 ins) nil) 0 t))
+        ((or (fx= op 5) (fx= op 6))
+         (if (and (not (null cur-lbl)) (fx<= n 160) (equal (nth 2 ins) cur-lbl))
+           t
+           (xa-be-x64-avx-has-sblk-loop-p (cdr xs) nil 0 nil)))
+        ((or (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 21))
+         (xa-be-x64-avx-has-sblk-loop-p (cdr xs) nil 0 nil))
+        ((not (fx= (xa-be-x64-xs-class op) 0)) nil)
+        (t
+         (xa-be-x64-avx-has-sblk-loop-p (cdr xs) cur-lbl (if (null cur-lbl) 0 (fx+ n 1)) nil))))))
 
 ;; Mark every physical `(gc-slot k)` that is assigned ANY interval across the entire function not proven immediate in `imm-m`.
 ;; A slot absent from `nonimm-slot-m` is initialized to `nil` at entry and can only ever receive immediate values anywhere in the function.
@@ -349,7 +374,7 @@
                      (vmap (at ctx 3)))
                 (if (not (xa-be-x64-scrub-lhs-need-imm-p lhs ivs loc-map vmap k-roots n-gc))
                   (map)
-                  (let* ((imm-m (xa-be-x64-imm-vid-map air-fn vmap))
+                  (let* ((imm-m (xa-be-x64-imm-vid-map air-fn vmap loc-map))
                          (nonimm-m (xa-be-x64-nonimm-gc-slots ivs loc-map imm-m (map))))
                     (xa-be-x64-scrub-lh-fill lhs ivs loc-map vmap nonimm-m k-roots n-gc (map))))))))))))
 
@@ -389,7 +414,7 @@
                       nil
                       (let* ((ivs (xa-air-ra-ivinfo-ivs ivinfo))
                              (loc-map (at ctx 2))
-                             (imm-m (xa-be-x64-imm-vid-map air-fn (at ctx 3)))
+                             (imm-m (xa-be-x64-imm-vid-map air-fn (at ctx 3) loc-map))
                              (nonimm-m (xa-be-x64-nonimm-gc-slots ivs loc-map imm-m (map)))
                              (wr-m (xa-be-x64-written-gc-in-loop ivs t-pos loop-end loc-map nonimm-m (map))))
                         (if (fx= (map-len wr-m) 0)
