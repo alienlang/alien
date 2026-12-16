@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 225 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 227 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4512,6 +4512,7 @@ export function xaBeLeafRwR9gPreOkP(ref: unknown, an: unknown, dbn: unknown, pre
   } else if ((al_truthy(xaBeLeafRwPreInstP(head(pre))) ||
     al_truthy(xaBeLeafRwPreBigP(ref, head(pre))) ||
     al_truthy(xaBeLeafRwPreRoP(ref, head(pre))) ||
+    al_truthy(xaBeLeafRwPreMemP(ref, an, dbn, head(pre))) ||
     ((!(al_eq(an, sym("fail")))) && (!(xaBeLeafRwDivWit(ref, an, dbn, head(pre)) === null))))) {
     return xaBeLeafRwR9gPreOkP(ref, an, dbn, tail(pre));
   } else {
@@ -5043,7 +5044,7 @@ export function xaBeLeafRwR16Src(ref: unknown, y: unknown, wbn: unknown): unknow
   }
 }
 
-/** Match `(call.rt (sym rt_b_{u8,i32,i64}_vec_make) k-op init-op)` for destination `dn`, `1 <= k*eb <= 256` cumulative. */
+/** Match `(call.rt (sym rt_b_{u8,i32,i64,f64}_vec_make) k-op init-op)` for destination `dn`, `1 <= k*eb <= 2048` cumulative. */
 export function xaBeLeafRwR5aTa(ref: unknown, ns: unknown, is: unknown, acc: unknown): unknown {
   if (pairp(is)) {
     const i = head(is);
@@ -5075,24 +5076,55 @@ export function xaBeLeafRwR5aConst(ref: unknown, o: unknown): unknown {
   }
 }
 
+/**
+ * Constant initial fill bits for `rt_b_f64_vec_make`: accepts an exact IEEE-754 integer `h.const (i n)` (`|n| <= 2^53`,
+ * identical under all 4 rounding modes with zero `FE_INEXACT`; generic `>=`/`<=` safely declines BigInts) or a static `f64`.
+ */
+export function xaBeLeafRwR5aF64Init(ref: unknown, o: unknown): unknown {
+  const hi = xaBeLeafRwDop(ref, xaBeLeafRwVname(o), "h.const");
+  const a0 = ((al_truthy(hi) && al_equal(xaBeLeafRwDty(hi), "val")) ? xaBeLeafRwArg(hi, 0n) : null);
+  const f64s = (ref.get("f64s") ?? null);
+  if ((pairp(a0) &&
+    al_eq(head(a0), sym("imm-i")) &&
+    numberp(nth(1n, a0)) &&
+    (!(f64p(nth(1n, a0)))) &&
+    (nth(1n, a0) >= -9007199254740992n) &&
+    (nth(1n, a0) <= 9007199254740992n))) {
+    return xaBeA64F64ToBits(f64(nth(1n, a0)));
+  } else if ((mapp(f64s) && pairp(a0) && al_eq(head(a0), sym("imm-data")) && f64s.has(al_str(nth(1n, a0))))) {
+    return xaBeA64F64ToBits((f64s.get(al_str(nth(1n, a0))) ?? null));
+  } else {
+    return null;
+  }
+}
+
 export function xaBeLeafRwR5aMakeInfo(ref: unknown, dn: unknown): unknown {
   const d = xaBeLeafRwDef(ref, dn);
   const abn = ((al_truthy(d) && (!(al_eq(tail(d), sym("param"))))) ? head(d) : null);
   const ci = (al_truthy(abn) ? tail(d) : null);
   const rs = (al_truthy(ci) ? xaBeLeafRwRtSym(ci) : "");
-  const spec = (al_equal(rs, "rt_b_u8_vec_make") ? ["i8", 1n, "rt_fbip_u8_vec_set", "rt_b_u8_vec_set", "rt_b_u8_vec_ref", "rt_b_u8_vec_len", 248n] : (al_equal(rs, "rt_b_i32_vec_make") ? ["i32", 4n, "rt_fbip_i32_vec_set", "rt_b_i32_vec_set", "rt_b_i32_vec_ref", "rt_b_i32_vec_len", 184n] : (al_equal(rs, "rt_b_i64_vec_make") ? ["i64", 8n, "rt_fbip_i64_vec_set", "rt_b_i64_vec_set", "rt_b_i64_vec_ref", "rt_b_i64_vec_len", 136n] : null)));
+  const spec = (al_equal(rs, "rt_b_u8_vec_make") ? ["i8", 1n, "rt_fbip_u8_vec_set", "rt_b_u8_vec_set", "rt_b_u8_vec_ref", "rt_b_u8_vec_len", 248n] : (al_equal(rs, "rt_b_i32_vec_make") ? ["i32", 4n, "rt_fbip_i32_vec_set", "rt_b_i32_vec_set", "rt_b_i32_vec_ref", "rt_b_i32_vec_len", 184n] : (al_equal(rs, "rt_b_i64_vec_make") ? ["i64", 8n, "rt_fbip_i64_vec_set", "rt_b_i64_vec_set", "rt_b_i64_vec_ref", "rt_b_i64_vec_len", 136n] : (al_equal(rs, "rt_b_f64_vec_make") ? ["f64", 8n, "rt_fbip_f64_vec_set", "rt_b_f64_vec_set", "rt_b_f64_vec_ref", "rt_b_f64_vec_len", 56n] : null))));
+  const f64P = (al_truthy(spec) ? al_equal(nth(0n, spec), "f64") : null);
   const k = (
     (al_truthy(spec) && (xaListLen(xaAirInstArgs(ci)) === 3n))
       ? xaBeLeafRwR5aConst(ref, xaBeLeafRwArg(ci, 1n))
       : null
   );
-  const init = (al_truthy(k) ? xaBeLeafRwR5aConst(ref, xaBeLeafRwArg(ci, 2n)) : null);
+  const init = (
+    al_truthy(k)
+      ? (
+        al_truthy(f64P)
+          ? xaBeLeafRwR5aF64Init(ref, xaBeLeafRwArg(ci, 2n))
+          : xaBeLeafRwR5aConst(ref, xaBeLeafRwArg(ci, 2n))
+      )
+      : null
+  );
   const eb = (al_truthy(spec) ? nth(1n, spec) : 0n);
   const kOk = (
     al_truthy(spec)
       ? (
         numberp(k) &&
-        (al_bool((!f64p(k))) && (al_bool((k >= 1n)) && al_bool((k <= al_wrap(al_div(256n, eb))))))
+        (al_bool((!f64p(k))) && (al_bool((k >= 1n)) && al_bool((k <= al_wrap(al_div(2048n, eb))))))
       )
       : null
   );
@@ -5100,13 +5132,13 @@ export function xaBeLeafRwR5aMakeInfo(ref: unknown, dn: unknown): unknown {
   const alB = ((rawB > 0n) ? xaBeLeafAlign16(rawB) : 0n);
   const initOk = (
     (!(init === null))
-      ? ((eb === 1n) ? (al_bool((init >= 0n)) && al_bool((init <= 255n))) : ((eb === 4n) ? (al_bool((init >= -2147483648n)) && al_bool((init <= 2147483647n))) : true))
+      ? (al_truthy(f64P) ? true : ((eb === 1n) ? (al_bool((init >= 0n)) && al_bool((init <= 255n))) : ((eb === 4n) ? (al_bool((init >= -2147483648n)) && al_bool((init <= 2147483647n))) : true)))
       : null
   );
   if ((al_truthy(kOk) &&
     al_truthy(initOk) &&
-    (rawB <= 256n) &&
-    (al_wrap((xaBeLeafRwR5aTa(ref, (ref.get("order") ?? null), null, 0n) + alB)) <= 256n))) {
+    (rawB <= 2048n) &&
+    (al_wrap((xaBeLeafRwR5aTa(ref, (ref.get("order") ?? null), null, 0n) + alB)) <= 2048n))) {
     return [abn, ci, nth(0n, spec), eb, k, init, alB, spec];
   } else {
     return null;
@@ -5221,13 +5253,22 @@ export function xaBeLeafRwR5aPrune(ref: unknown, spec: unknown, ks: unknown, vse
       const i = tail(d);
       const op = xaBeLeafRwOp(tail(d));
       const rs = xaBeLeafRwRtSym(tail(d));
-      return al_or(
-        xaBeX64LeafInP(rs, ["rt_b_u8_vec_make", "rt_b_i32_vec_make", "rt_b_i64_vec_make"]),
-        () => (
-          (al_equal(op, "h.refine") && al_bool(vset.has(xaBeLeafRwVname(xaBeLeafRwArg(i, 0n))))) ||
+      return (
+        al_equal(rs, "rt_b_u8_vec_make") ||
+        (
+          al_equal(rs, "rt_b_i32_vec_make") ||
           (
-            (al_equal(rs, nth(2n, spec)) || al_equal(rs, nth(3n, spec))) &&
-            al_bool(vset.has(xaBeLeafRwVname(xaBeLeafRwArg(i, 1n))))
+            al_equal(rs, "rt_b_i64_vec_make") ||
+            (
+              al_equal(rs, "rt_b_f64_vec_make") ||
+              (
+                (al_equal(op, "h.refine") && al_bool(vset.has(xaBeLeafRwVname(xaBeLeafRwArg(i, 0n))))) ||
+                (
+                  (al_equal(rs, nth(2n, spec)) || al_equal(rs, nth(3n, spec))) &&
+                  al_bool(vset.has(xaBeLeafRwVname(xaBeLeafRwArg(i, 1n))))
+                )
+              )
+            )
           )
         )
       );
@@ -5426,7 +5467,11 @@ export function xaBeLeafRwR5aBailColds(ref: unknown, colds: unknown, tch: unknow
   }
 }
 
-/** Rewrite every element `l.load`/`l.store`/`l.loadx`/`l.storex` on `vset` to base `sptr` with offset shifted by `-11`. */
+/**
+ * Rewrite every element `l.load`/`l.store`/`l.loadx`/`l.storex` on `vset` to base `sptr` with offset shifted by `-11`.
+ * Lower indexed `f64` stores to `l.bitcast i64` + `l.storex i64` so x86-64 emits a direct SIB store (`45`/`188`)
+ * instead of an untrackable dynamic `lea`+`movsd` pair.
+ */
 export function xaBeLeafRwR5aRwMems(ref: unknown, mems: unknown, sptr: unknown): unknown {
   if ((mems === null)) {
     return ref;
@@ -5439,37 +5484,65 @@ export function xaBeLeafRwR5aRwMems(ref: unknown, mems: unknown, sptr: unknown):
       const op = xaBeLeafRwOp(ins);
       const as = xaAirInstArgs(ins);
       const idxP = (al_equal(op, "l.loadx") || al_equal(op, "l.storex"));
-      const nas = (
-        al_truthy(idxP)
-          ? cons(
-            nth(0n, as),
-            cons(
-              [sym("var"), sptr],
+      const f64Sx = (al_equal(op, "l.storex") ? xaBeLeafOpTyP(nth(0n, as), "f64") : null);
+      if (al_truthy(f64Sx)) {
+        const fr = xaBeLeafRwFresh(ref, "r5f");
+        const b = head(fr);
+        const r0 = tail(fr);
+        const epos = xaBeLeafRwEffPos(xaBeLeafRbInsts(xaBeLeafRwBlk(r0, bn)), ins, 0n);
+        const i0 = xaBeLeafRwMk(b, "i64", "l.bitcast", [[sym("imm-type"), "i64"], nth(5n, as)]);
+        const i1 = xaAirMkInst(
+          null,
+          "l.storex",
+          [
+            [sym("imm-type"), "i64"],
+            [sym("var"), sptr],
+            nth(2n, as),
+            nth(3n, as),
+            [sym("imm-i"), al_wrap((nth(1n, nth(4n, as)) - 11n))],
+            [sym("var"), b]
+          ],
+          null,
+          xaAirInstSrc(ins),
+          xaAirInstAttrs(ins)
+        );
+        return xaBeLeafRwR5aRwMems(xaBeLeafRwLog(
+          xaBeLeafRwReplInstMany(r0, bn, ins, [i0, i1]),
+          [sym("r5fadd"), bn, b, "l.bitcast", epos]
+        ), tail(mems), sptr);
+      } else {
+        const nas = (
+          al_truthy(idxP)
+            ? cons(
+              nth(0n, as),
               cons(
-                nth(2n, as),
+                [sym("var"), sptr],
                 cons(
-                  nth(3n, as),
+                  nth(2n, as),
                   cons(
-                    [sym("imm-i"), al_wrap((nth(1n, nth(4n, as)) - 11n))],
-                    (al_equal(op, "l.storex") ? [nth(5n, as)] : null)
+                    nth(3n, as),
+                    cons(
+                      [sym("imm-i"), al_wrap((nth(1n, nth(4n, as)) - 11n))],
+                      (al_equal(op, "l.storex") ? [nth(5n, as)] : null)
+                    )
                   )
                 )
               )
             )
-          )
-          : cons(
-            nth(0n, as),
-            cons(
-              [sym("var"), sptr],
+            : cons(
+              nth(0n, as),
               cons(
-                [sym("imm-i"), al_wrap((nth(1n, nth(2n, as)) - 11n))],
-                (al_equal(op, "l.store") ? [nth(3n, as)] : null)
+                [sym("var"), sptr],
+                cons(
+                  [sym("imm-i"), al_wrap((nth(1n, nth(2n, as)) - 11n))],
+                  (al_equal(op, "l.store") ? [nth(3n, as)] : null)
+                )
               )
             )
-          )
-      );
-      const ni = xaAirMkInst(xaAirInstDsts(ins), xaAirInstOp(ins), nas, null, xaAirInstSrc(ins), xaAirInstAttrs(ins));
-      return xaBeLeafRwR5aRwMems(xaBeLeafRwReplInst(ref, bn, ins, ni), tail(mems), sptr);
+        );
+        const ni = xaAirMkInst(xaAirInstDsts(ins), xaAirInstOp(ins), nas, null, xaAirInstSrc(ins), xaAirInstAttrs(ins));
+        return xaBeLeafRwR5aRwMems(xaBeLeafRwReplInst(ref, bn, ins, ni), tail(mems), sptr);
+      }
     }
   }
 }
@@ -5582,6 +5655,81 @@ export function xaBeLeafRwR5aDpBlks(ref: unknown, mm: unknown, ns: unknown): unk
   }
 }
 
+/**
+ * Replace `ci` in `abn` with `(l.alloca (i al-b))` plus either unrolled 8-byte stores (`al-b <= 256`) or a
+ * compact 3-block bounds-proven init loop (`al-b > 256`, avoiding code bloat up to 2048 B); returns `(ref . log-entry)`.
+ */
+export function xaBeLeafRwR5aEmitAlloc(ref: unknown, abn: unknown, ci: unknown, dn: unknown, sptr: unknown, alB: unknown, iw: unknown): unknown {
+  const alI = xaBeLeafRwMk(sptr, "ptr", "l.alloca", [[sym("imm-i"), alB]]);
+  if ((alB <= 256n)) {
+    const stIs = xaBeLeafRwR5aInitStores(sptr, 0n, alB, iw, null);
+    return cons(
+      xaBeLeafRwReplInstMany(ref, abn, ci, cons(alI, stIs)),
+      [sym("r5aswap"), abn, dn, sptr, xaListLen(stIs)]
+    );
+  } else {
+    const b = xaBeLeafRwBlk(ref, abn);
+    const sp = xaBeLeafRwR9gSplit(xaBeLeafRbInsts(b), ci, null);
+    const fr = xaBeLeafRwFresh(ref, (dn + "_il"));
+    const p = head(fr);
+    const r0 = tail(fr);
+    const ih = (p + "_h");
+    const ib = (p + "_b");
+    const id = (p + "_d");
+    const ii = (p + "_i");
+    const ic = (p + "_c");
+    const in_ = (p + "_n");
+    const nw = (alB >> 3n);
+    const b0 = xaBeLeafRbMk(
+      abn,
+      xaBeLeafRbParams(b),
+      xaAppendFast(head(sp), [alI]),
+      xaAirMkTerm("jump", [[sym("blk-ref"), ih, [[sym("imm-i"), 0n]]]], null, null),
+      xaBeLeafRbAttrs(b)
+    );
+    const bh = xaBeLeafRbMk(
+      ih,
+      [[ii, "i64", null]],
+      [xaBeLeafRwMk(ic, "b1", "l.lt", [[sym("var"), ii], [sym("imm-i"), nw]])],
+      xaAirMkTerm(
+        "br",
+        [[sym("var"), ic], [sym("blk-ref"), ib, null], [sym("blk-ref"), id, null]],
+        null,
+        null
+      ),
+      null
+    );
+    const bb = xaBeLeafRbMk(
+      ib,
+      null,
+      [
+        xaAirMkInst(
+          null,
+          "l.storex",
+          [
+            [sym("imm-type"), "i64"],
+            [sym("var"), sptr],
+            [sym("var"), ii],
+            [sym("imm-i"), 8n],
+            [sym("imm-i"), 0n],
+            [sym("imm-i"), iw]
+          ],
+          null,
+          null,
+          null
+        ),
+        xaBeLeafRwMk(in_, "i64", "l.add", [[sym("var"), ii], [sym("imm-i"), 1n]])
+      ],
+      xaAirMkTerm("jump", [[sym("blk-ref"), ih, [[sym("var"), in_]]]], null, null),
+      null
+    );
+    const bd = xaBeLeafRbMk(id, null, tail(tail(sp)), xaBeLeafRbTerm(b), null);
+    const r1 = xaBeLeafRwPutBlk(xaBeLeafRwPutBlk(xaBeLeafRwPutBlk(xaBeLeafRwPutBlk(r0, b0), bh), bb), bd);
+    const r2 = mapPut(r1, "order", xaBeLeafRwSplice((r1.get("order") ?? null), abn, [abn, ih, ib, id]));
+    return cons(r2, [sym("r5aloop"), abn, id, dn, sptr, ih, ib]);
+  }
+}
+
 export function xaBeLeafRwR5a(ref: unknown, dn: unknown): unknown {
   const info = xaBeLeafRwR5aMakeInfo(ref, dn);
   if ((info === null)) {
@@ -5613,19 +5761,17 @@ export function xaBeLeafRwR5a(ref: unknown, dn: unknown): unknown {
       } else {
         const fr = xaBeLeafRwFresh(r4, (dn + "_stk"));
         const sptr = head(fr);
-        const iw = ((init === 0n) ? 0n : ((eb === 1n) ? head(xaBeLeafIvWord((init * 72340172838076673n))) : ((eb === 4n) ? (() => {
+        const iw = (al_equal(ety, "f64") ? init : ((init === 0n) ? 0n : ((eb === 1n) ? head(xaBeLeafIvWord((init * 72340172838076673n))) : ((eb === 4n) ? (() => {
           const u = ((init < 0n) ? (init + 4294967296n) : init);
           return head(xaBeLeafIvWord((u + (u * 4294967296n))));
-        })() : init)));
-        const stIs = xaBeLeafRwR5aInitStores(sptr, 0n, alB, iw, null);
-        const alI = xaBeLeafRwMk(sptr, "ptr", "l.alloca", [[sym("imm-i"), alB]]);
+        })() : init))));
         const r5 = xaBeLeafRwR5aRwMems(tail(fr), (cl.get(2n) ?? null), sptr);
-        const r6 = xaBeLeafRwReplInstMany(r5, abn, ci, cons(alI, stIs));
-        const r8 = xaBeLeafRwR5aDrop(xaBeLeafRwSweep(r6, (cl.get(4n) ?? null)), vset);
+        const ea = xaBeLeafRwR5aEmitAlloc(r5, abn, ci, dn, sptr, alB, iw);
+        const r8 = xaBeLeafRwR5aDrop(xaBeLeafRwSweep(head(ea), (cl.get(4n) ?? null)), vset);
         if ((!(al_truthy(xaBeLeafRwClosureEmptyP(r8, mapKeys(vset)))))) {
           return sym("fail");
         } else {
-          return xaBeLeafRwDirty(mapPut(xaBeLeafRwLog(r8, [sym("r5aswap"), abn, dn, sptr, xaListLen(stIs)]), "has-alloca", true));
+          return xaBeLeafRwDirty(mapPut(xaBeLeafRwLog(r8, tail(ea)), "has-alloca", true));
         }
       }
     }

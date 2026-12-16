@@ -1367,26 +1367,27 @@
          (ir-clean0 (if (or isr-p leaf-cabi-p) ir-dead
                       (xa-be-x64-compact-raw-frame-ex ir-dead air-l-fn fr noguard-p has-fp-get
                         (and (not (xa-tgt-win64-abi-p target)) (not (xa-cmod-sandbox-p (cdr fx-res)))))))
-         (ir-clean (if (or isr-p (xa-cmod-sandbox-p (cdr fx-res))
-                           (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "ffi-export")
-                           (and (stringp fn-lbl) (fx>= (len fn-lbl) 3) (string-eq-at fn-lbl 0 "rt_")))
-                     ir-clean0
-                     (let* ((no-eh (not (xa-air-ra-blocks-have-handler-p blks 0 (xa-air-v-nblks blks))))
-                            (o2-reloc (if (and no-eh (xa-cmod-o2-p cmod1) (not leaf-cabi-p)) 'o2 no-eh))
-                            (rets (xa-air-fn-rets air-l-fn))
-                            (sr0 (and (not mv-ret-p) (fx<= (xa-list-len rets) 1)
-                                      (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "sv-nomv")))
-                            (sr (if (and sr0 (or (null rets)
-                                                 (and (not (equal (str (car rets)) "i128"))
-                                                      (not (equal (str (car rets)) "u128")))))
-                                  'sr1 sr0)))
-                       (let ((ir-pp (xa-be-x64-pp-r2-pass-ex5 ir-clean0 sr
-                                      (and (not has-sw) no-eh)
-                                      o2-reloc
-                                      (and noguard-p (xa-be-x64-fn-has-vol-p blks 0 (xa-air-v-nblks blks))))))
-                         (if (and noguard-p (not (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "opt-size")))
-                           (xa-be-x64-align-backedge-loops (xa-be-x64-tail-merge-mov-tramp (xa-be-x64-strip-dead-push-pop ir-pp)))
-                           ir-pp))))))
+         (ir-clean
+           (if (or isr-p (xa-cmod-sandbox-p (cdr fx-res))
+                   (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "ffi-export")
+                   (and (stringp fn-lbl) (fx>= (len fn-lbl) 3) (string-eq-at fn-lbl 0 "rt_")))
+             ir-clean0
+             (let* ((no-eh (not (xa-air-ra-blocks-have-handler-p blks 0 (xa-air-v-nblks blks))))
+                    (o2-reloc (if (and no-eh (xa-cmod-o2-p cmod1) (not leaf-cabi-p)) 'o2 no-eh))
+                    (rets (xa-air-fn-rets air-l-fn))
+                    (sr0 (and (not mv-ret-p) (fx<= (xa-list-len rets) 1)
+                              (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "sv-nomv")))
+                    (sr (if (and sr0 (or (null rets)
+                                         (and (not (equal (str (car rets)) "i128"))
+                                              (not (equal (str (car rets)) "u128")))))
+                          'sr1 sr0))
+                    (ir-pp (xa-be-x64-pp-r2-pass-ex5 ir-clean0 sr
+                             (and (not has-sw) no-eh)
+                             o2-reloc
+                             (and noguard-p (xa-be-x64-fn-has-vol-p blks 0 (xa-air-v-nblks blks))))))
+               (if (and noguard-p (not (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "opt-size")))
+                 (xa-be-x64-align-backedge-loops (xa-be-x64-tail-merge-mov-tramp (xa-be-x64-strip-dead-push-pop ir-pp)))
+                 ir-pp)))))
     (xa-dws-x64-finish-fn (xa-be-x64-guard-sink ir-clean (cdr fx-res)) dbg-m fn-lbl air-l-fn loc-map vmap fr
       (not (eq ir-rcs ir-peep))
       (and (not (xa-be-x64-fr-counted-p fr)) (not (xa-be-x64-fr-frameless-p fr)) (not (eq ir-clean0 ir-dead)))
@@ -1868,24 +1869,7 @@
 ;; Strict `mir-nhr`-aligned non-returning fatal trap allowlist (exact subset of `xav-amir-nhr-fatal-trap-p` and
 ;; `xa-be-x64-noreturn-rt-p`; excludes `rt_b_error`, `rt_err_user`, `rt_fatal_str`, and returning `rt_err_i64_msg`).
 (def- xa-be-x64-crf-nhr-fatal-trap-p ((tgt str)) -> bool
-  (or (equal tgt "rt_prim_oob") (equal tgt "rt_prim_oob_val")
-      (equal tgt "rt_div_zero") (equal tgt "rt_gc_oom")
-      (equal tgt "rt_sb_stack_err") (equal tgt "rt_sandbox_fuel_err")
-      (equal tgt "rt_err_pair") (equal tgt "rt_err_pair_val")
-      (equal tgt "rt_err_not_num") (equal tgt "rt_err_not_num_val")
-      (equal tgt "rt_err_not_str") (equal tgt "rt_err_not_str_val")
-      (equal tgt "rt_err_not_vec") (equal tgt "rt_err_arity") (equal tgt "rt_err_notfn")
-      (equal tgt "rt_err_type") (equal tgt "rt_err_type_val")
-      (equal tgt "rt_err_i64raw_ovf") (equal tgt "rt_err_not_map") (equal tgt "rt_err_not_slice")
-      (equal tgt "rt_err_i32_rng") (equal tgt "rt_err_u8_rng") (equal tgt "rt_err_depth")
-      (equal tgt "rt_err_str_big") (equal tgt "rt_err_str_big_val")
-      (equal tgt "rt_err_i64_val") (equal tgt "rt_err_expects") (equal tgt "rt_err_arity_clo")
-      (equal tgt "rt_err_len_type") (equal tgt "rt_err_vsz")
-      (equal tgt "rt_err_not_f64") (equal tgt "rt_err_not_i64v") (equal tgt "rt_err_not_f64v")
-      (equal tgt "rt_err_not_f32v") (equal tgt "rt_err_not_i32v") (equal tgt "rt_err_not_u8v")
-      (equal tgt "rt_err_f32add_len") (equal tgt "rt_err_i32add_len") (equal tgt "rt_err_nul")
-      (equal tgt "rt_err_io") (equal tgt "rt_err_f64_int")
-      (equal tgt "rt_err_arena_depth") (equal tgt "rt_err_catch_depth")))
+  (xa-set-has tgt " rt_prim_oob rt_prim_oob_val rt_div_zero rt_gc_oom rt_sb_stack_err rt_sandbox_fuel_err rt_err_pair rt_err_pair_val rt_err_not_num rt_err_not_num_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_type rt_err_type_val rt_err_i64raw_ovf rt_err_not_map rt_err_not_slice rt_err_i32_rng rt_err_u8_rng rt_err_depth rt_err_str_big rt_err_str_big_val rt_err_i64_val rt_err_expects rt_err_arity_clo rt_err_len_type rt_err_vsz rt_err_not_f64 rt_err_not_i64v rt_err_not_f64v rt_err_not_f32v rt_err_not_i32v rt_err_not_u8v rt_err_f32add_len rt_err_i32add_len rt_err_nul rt_err_io rt_err_f64_int rt_err_arena_depth rt_err_catch_depth "))
 
 ;; True when `ir` satisfies `mir-nhr` self-recursive non-allocating rules: zero TC alloc/catch writes, zero `r12`/`r13`,
 ;; and every `(9 tgt)` call strictly targets `fn-lbl` or an audited `mir-nhr` fatal trap.

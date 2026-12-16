@@ -4500,7 +4500,7 @@ func xaAirVCheckOpCapsEff(op any, args any, attrs any, src any, privP any, fnCap
 								func() any {
 									return func() any {
 										n := xaAirVOpArg1(alHead(args))
-										return (numberp(n) && (!f64p(n)) && (n >= 1) && (n <= 256))
+										return (numberp(n) && (!f64p(n)) && (n >= 1) && (n <= 2048))
 									}()
 								},
 							)

@@ -6056,7 +6056,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                 [&]() -> AlVal {
                   return [&]() -> AlVal {
                     const auto n = xa_air_v_op_arg1(al_head(args));
-                    return (al_is_int(n) && (!al_is_f64(n)) && (n >= int64_t{1}) && (n <= int64_t{256}));
+                    return (al_is_int(n) && (!al_is_f64(n)) && (n >= int64_t{1}) && (n <= int64_t{2048}));
                   }();
                 }
               );

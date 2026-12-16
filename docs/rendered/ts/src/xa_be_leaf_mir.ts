@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 92 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 96 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -54,58 +54,64 @@ const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 
 export function xaBeX64LeafFlagsMayWriteP(ins: unknown): unknown {
   const op = (pairp(ins) ? head(ins) : null);
   return al_bool((!(numberp(op) &&
-    al_truthy(xaBeX64LeafInP(
-      op,
-      [
-        1n,
-        2n,
-        3n,
-        4n,
-        14n,
-        15n,
-        16n,
-        38n,
-        39n,
-        40n,
-        41n,
-        42n,
-        43n,
-        44n,
-        45n,
-        51n,
-        52n,
-        56n,
-        62n,
-        76n,
-        79n,
-        80n,
-        94n,
-        95n,
-        96n,
-        114n,
-        115n,
-        120n,
-        135n,
-        136n,
-        138n,
-        140n,
-        141n,
-        142n,
-        143n,
-        144n,
-        145n,
-        148n,
-        187n,
-        188n,
-        196n,
-        197n,
-        207n,
-        245n,
-        246n,
-        247n,
-        248n
-      ]
-    )))));
+    al_truthy((() => {
+      switch (op) {
+        case 1n:
+        case 2n:
+        case 3n:
+        case 4n:
+        case 14n:
+        case 15n:
+        case 16n:
+        case 38n:
+        case 39n:
+        case 40n:
+        case 41n:
+        case 42n:
+        case 43n:
+        case 44n:
+        case 45n:
+        case 51n:
+        case 52n:
+        case 56n:
+        case 62n:
+        case 76n:
+        case 79n:
+        case 80n:
+        case 94n:
+        case 95n:
+        case 96n:
+        case 114n:
+        case 115n:
+        case 120n:
+        case 135n:
+        case 136n:
+        case 138n:
+        case 140n:
+        case 141n:
+        case 142n:
+        case 143n:
+        case 144n:
+        case 145n:
+        case 148n:
+        case 187n:
+        case 188n:
+        case 196n:
+        case 197n:
+        case 207n:
+        case 245n:
+        case 246n:
+        case 247n:
+        case 248n:
+        {
+          return true;
+        }
+        default:
+        {
+          return null;
+        }
+      }
+    })()))));
 }
 
 /**
@@ -116,117 +122,123 @@ export function xaBeX64LeafFlagsMayWriteP(ins: unknown): unknown {
 export function xaBeA64LeafNzcvMayWriteP(ins: unknown): unknown {
   const op = (pairp(ins) ? head(ins) : null);
   return al_bool((!(symbolp(op) &&
-    al_truthy(xaBeX64LeafInP(
-      op,
-      [
-        sym("nop"),
-        sym("movz"),
-        sym("movn"),
-        sym("movk"),
-        sym("mov-rr"),
-        sym("neg-r"),
-        sym("mvn-r"),
-        sym("clz"),
-        sym("rbit"),
-        sym("rev"),
-        sym("rev32"),
-        sym("add-i"),
-        sym("sub-i"),
-        sym("add-i12"),
-        sym("sub-i12"),
-        sym("ror-i32"),
-        sym("ubfm"),
-        sym("sbfm"),
-        sym("and-bm"),
-        sym("orr-bm"),
-        sym("eor-bm"),
-        sym("and-bm0"),
-        sym("orr-bm0"),
-        sym("eor-bm0"),
-        sym("add-r"),
-        sym("sub-r"),
-        sym("and-r"),
-        sym("bic-r"),
-        sym("orr-r"),
-        sym("orn-r"),
-        sym("eor-r"),
-        sym("add-r-lsl"),
-        sym("add-r-lsr"),
-        sym("add-r-asr"),
-        sym("sub-r-lsl"),
-        sym("sub-r-lsr"),
-        sym("sub-r-asr"),
-        sym("and-r-lsl"),
-        sym("and-r-lsr"),
-        sym("and-r-asr"),
-        sym("orr-r-lsl"),
-        sym("orr-r-lsr"),
-        sym("orr-r-asr"),
-        sym("eor-r-lsl"),
-        sym("eor-r-lsr"),
-        sym("eor-r-asr"),
-        sym("lslv"),
-        sym("lsrv"),
-        sym("asrv"),
-        sym("rorv"),
-        sym("rorv32"),
-        sym("csel"),
-        sym("csinc"),
-        sym("csinv"),
-        sym("csneg"),
-        sym("cset"),
-        sym("adr-lbl-add"),
-        sym("ldr-x"),
-        sym("str-x"),
-        sym("ldr-w"),
-        sym("str-w"),
-        sym("ldrsw-x"),
-        sym("ldr-h"),
-        sym("str-h"),
-        sym("ldrsh-x"),
-        sym("ldr-b"),
-        sym("str-b"),
-        sym("ldrsb-x"),
-        sym("ldr-d"),
-        sym("str-d"),
-        sym("ldr-s"),
-        sym("str-s"),
-        sym("ldur-x"),
-        sym("stur-x"),
-        sym("ldur-w"),
-        sym("stur-w"),
-        sym("ldursw-x"),
-        sym("ldur-h"),
-        sym("stur-h"),
-        sym("ldursh-x"),
-        sym("ldur-b"),
-        sym("stur-b"),
-        sym("ldursb-x"),
-        sym("ldur-d"),
-        sym("stur-d"),
-        sym("ldur-s"),
-        sym("stur-s"),
-        sym("ldr-rx"),
-        sym("str-rx"),
-        sym("ldr-rw"),
-        sym("str-rw"),
-        sym("ldr-rh"),
-        sym("str-rh"),
-        sym("ldr-rb"),
-        sym("str-rb"),
-        sym("ldrsw-rx"),
-        sym("ldrsh-rx"),
-        sym("ldrsb-rx"),
-        sym("ldr-rd"),
-        sym("str-rd"),
-        sym("ldr-rs"),
-        sym("str-rs"),
-        sym("ldp-off"),
-        sym("stp-off"),
-        sym("fcvt-ds"),
-        sym("fcvt-sd")
-      ]
-    )))));
+    al_truthy((() => {
+      switch (op) {
+        case sym("nop"):
+        case sym("movz"):
+        case sym("movn"):
+        case sym("movk"):
+        case sym("mov-rr"):
+        case sym("neg-r"):
+        case sym("mvn-r"):
+        case sym("clz"):
+        case sym("rbit"):
+        case sym("rev"):
+        case sym("rev32"):
+        case sym("add-i"):
+        case sym("sub-i"):
+        case sym("add-i12"):
+        case sym("sub-i12"):
+        case sym("ror-i32"):
+        case sym("ubfm"):
+        case sym("sbfm"):
+        case sym("and-bm"):
+        case sym("orr-bm"):
+        case sym("eor-bm"):
+        case sym("and-bm0"):
+        case sym("orr-bm0"):
+        case sym("eor-bm0"):
+        case sym("add-r"):
+        case sym("sub-r"):
+        case sym("and-r"):
+        case sym("bic-r"):
+        case sym("orr-r"):
+        case sym("orn-r"):
+        case sym("eor-r"):
+        case sym("add-r-lsl"):
+        case sym("add-r-lsr"):
+        case sym("add-r-asr"):
+        case sym("sub-r-lsl"):
+        case sym("sub-r-lsr"):
+        case sym("sub-r-asr"):
+        case sym("and-r-lsl"):
+        case sym("and-r-lsr"):
+        case sym("and-r-asr"):
+        case sym("orr-r-lsl"):
+        case sym("orr-r-lsr"):
+        case sym("orr-r-asr"):
+        case sym("eor-r-lsl"):
+        case sym("eor-r-lsr"):
+        case sym("eor-r-asr"):
+        case sym("lslv"):
+        case sym("lsrv"):
+        case sym("asrv"):
+        case sym("rorv"):
+        case sym("rorv32"):
+        case sym("csel"):
+        case sym("csinc"):
+        case sym("csinv"):
+        case sym("csneg"):
+        case sym("cset"):
+        case sym("adr-lbl-add"):
+        case sym("ldr-x"):
+        case sym("str-x"):
+        case sym("ldr-w"):
+        case sym("str-w"):
+        case sym("ldrsw-x"):
+        case sym("ldr-h"):
+        case sym("str-h"):
+        case sym("ldrsh-x"):
+        case sym("ldr-b"):
+        case sym("str-b"):
+        case sym("ldrsb-x"):
+        case sym("ldr-d"):
+        case sym("str-d"):
+        case sym("ldr-s"):
+        case sym("str-s"):
+        case sym("ldur-x"):
+        case sym("stur-x"):
+        case sym("ldur-w"):
+        case sym("stur-w"):
+        case sym("ldursw-x"):
+        case sym("ldur-h"):
+        case sym("stur-h"):
+        case sym("ldursh-x"):
+        case sym("ldur-b"):
+        case sym("stur-b"):
+        case sym("ldursb-x"):
+        case sym("ldur-d"):
+        case sym("stur-d"):
+        case sym("ldur-s"):
+        case sym("stur-s"):
+        case sym("ldr-rx"):
+        case sym("str-rx"):
+        case sym("ldr-rw"):
+        case sym("str-rw"):
+        case sym("ldr-rh"):
+        case sym("str-rh"):
+        case sym("ldr-rb"):
+        case sym("str-rb"):
+        case sym("ldrsw-rx"):
+        case sym("ldrsh-rx"):
+        case sym("ldrsb-rx"):
+        case sym("ldr-rd"):
+        case sym("str-rd"):
+        case sym("ldr-rs"):
+        case sym("str-rs"):
+        case sym("ldp-off"):
+        case sym("stp-off"):
+        case sym("fcvt-ds"):
+        case sym("fcvt-sd"):
+        {
+          return true;
+        }
+        default:
+        {
+          return null;
+        }
+      }
+    })()))));
 }
 
 /** Index every label of the code vector: label -> instruction index. */
@@ -329,67 +341,77 @@ export function xaBeX64LeafPreInsExP(ins: unknown, frameLo: unknown, frameHi: un
   return (
     pairp(ins)
       ? al_or(
-        xaBeX64LeafInP(
-          head(ins),
-          [
-            0n,
-            1n,
-            4n,
-            5n,
-            6n,
-            7n,
-            8n,
-            10n,
-            11n,
-            12n,
-            13n,
-            14n,
-            15n,
-            21n,
-            22n,
-            23n,
-            24n,
-            25n,
-            26n,
-            27n,
-            28n,
-            29n,
-            30n,
-            31n,
-            32n,
-            33n,
-            34n,
-            35n,
-            36n,
-            37n,
-            51n,
-            52n,
-            56n,
-            57n,
-            58n,
-            61n,
-            62n,
-            63n,
-            64n,
-            67n,
-            76n,
-            77n,
-            78n,
-            137n,
-            138n,
-            139n,
-            140n,
-            141n,
-            145n,
-            148n,
-            163n,
-            183n,
-            191n,
-            207n,
-            263n,
-            266n,
-            267n
-          ]
+        (
+          numberp(head(ins))
+            ? (() => {
+              switch (head(ins)) {
+                case 0n:
+                case 1n:
+                case 4n:
+                case 5n:
+                case 6n:
+                case 7n:
+                case 8n:
+                case 10n:
+                case 11n:
+                case 12n:
+                case 13n:
+                case 14n:
+                case 15n:
+                case 21n:
+                case 22n:
+                case 23n:
+                case 24n:
+                case 25n:
+                case 26n:
+                case 27n:
+                case 28n:
+                case 29n:
+                case 30n:
+                case 31n:
+                case 32n:
+                case 33n:
+                case 34n:
+                case 35n:
+                case 36n:
+                case 37n:
+                case 51n:
+                case 52n:
+                case 56n:
+                case 57n:
+                case 58n:
+                case 61n:
+                case 62n:
+                case 63n:
+                case 64n:
+                case 67n:
+                case 76n:
+                case 77n:
+                case 78n:
+                case 137n:
+                case 138n:
+                case 139n:
+                case 140n:
+                case 141n:
+                case 145n:
+                case 148n:
+                case 163n:
+                case 183n:
+                case 191n:
+                case 207n:
+                case 263n:
+                case 266n:
+                case 267n:
+                {
+                  return true;
+                }
+                default:
+                {
+                  return null;
+                }
+              }
+            })()
+            : null
         ),
         () => al_or(
           (
@@ -398,7 +420,7 @@ export function xaBeX64LeafPreInsExP(ins: unknown, frameLo: unknown, frameHi: un
               : null
           ),
           () => (
-            al_truthy(xaBeX64LeafInP(head(ins), [3n, 142n]))
+            (al_equal(head(ins), 3n) || al_equal(head(ins), 142n))
               ? (al_equal(nth(1n, ins), 5n) ? xaBeLeafPrivSlotP(nth(2n, ins), frameLo, frameHi) : null)
               : null
           )
@@ -447,112 +469,122 @@ export function xaBeA64LeafPreInsExP(ins: unknown, frameLo: unknown, frameHi: un
   return (
     pairp(ins)
       ? al_or(
-        xaBeX64LeafInP(
-          head(ins),
-          [
-            sym("lbl"),
-            sym("nop"),
-            sym("ret"),
-            sym("b"),
-            sym("bcond"),
-            sym("cbz"),
-            sym("cbnz"),
-            sym("tbz"),
-            sym("tbnz"),
-            sym("movz"),
-            sym("movn"),
-            sym("movk"),
-            sym("mov-rr"),
-            sym("neg-r"),
-            sym("mvn-r"),
-            sym("clz"),
-            sym("rbit"),
-            sym("rev"),
-            sym("rev32"),
-            sym("add-i"),
-            sym("sub-i"),
-            sym("add-i12"),
-            sym("sub-i12"),
-            sym("ror-i32"),
-            sym("ror-i64"),
-            sym("ubfm"),
-            sym("sbfm"),
-            sym("and-bm"),
-            sym("orr-bm"),
-            sym("eor-bm"),
-            sym("and-bm0"),
-            sym("orr-bm0"),
-            sym("eor-bm0"),
-            sym("add-r"),
-            sym("sub-r"),
-            sym("and-r"),
-            sym("bic-r"),
-            sym("orr-r"),
-            sym("orn-r"),
-            sym("eor-r"),
-            sym("mul"),
-            sym("smulh"),
-            sym("umulh"),
-            sym("lslv"),
-            sym("lsrv"),
-            sym("asrv"),
-            sym("rorv"),
-            sym("rorv32"),
-            sym("madd"),
-            sym("msub"),
-            sym("add-r-lsl"),
-            sym("add-r-lsr"),
-            sym("add-r-asr"),
-            sym("sub-r-lsl"),
-            sym("sub-r-lsr"),
-            sym("sub-r-asr"),
-            sym("and-r-lsl"),
-            sym("and-r-lsr"),
-            sym("and-r-asr"),
-            sym("orr-r-lsl"),
-            sym("orr-r-lsr"),
-            sym("orr-r-asr"),
-            sym("eor-r-lsl"),
-            sym("eor-r-lsr"),
-            sym("eor-r-asr"),
-            sym("adds-r"),
-            sym("subs-r"),
-            sym("adds-i"),
-            sym("subs-i"),
-            sym("adds-i12"),
-            sym("subs-i12"),
-            sym("cmp-i"),
-            sym("cmn-i"),
-            sym("cmp-i12"),
-            sym("cmn-i12"),
-            sym("tst-bm"),
-            sym("tst-bm0"),
-            sym("cmp-r"),
-            sym("cmp-r-asr63"),
-            sym("tst-r"),
-            sym("cmp-r-lsl"),
-            sym("cmp-r-lsr"),
-            sym("cmp-r-asr"),
-            sym("tst-r-lsl"),
-            sym("tst-r-lsr"),
-            sym("tst-r-asr"),
-            sym("ccmp-i"),
-            sym("csel"),
-            sym("csinc"),
-            sym("csinv"),
-            sym("csneg"),
-            sym("cset"),
-            sym("adr-lbl-add")
-          ]
+        (
+          symbolp(head(ins))
+            ? (() => {
+              switch (head(ins)) {
+                case sym("lbl"):
+                case sym("nop"):
+                case sym("ret"):
+                case sym("b"):
+                case sym("bcond"):
+                case sym("cbz"):
+                case sym("cbnz"):
+                case sym("tbz"):
+                case sym("tbnz"):
+                case sym("movz"):
+                case sym("movn"):
+                case sym("movk"):
+                case sym("mov-rr"):
+                case sym("neg-r"):
+                case sym("mvn-r"):
+                case sym("clz"):
+                case sym("rbit"):
+                case sym("rev"):
+                case sym("rev32"):
+                case sym("add-i"):
+                case sym("sub-i"):
+                case sym("add-i12"):
+                case sym("sub-i12"):
+                case sym("ror-i32"):
+                case sym("ror-i64"):
+                case sym("ubfm"):
+                case sym("sbfm"):
+                case sym("and-bm"):
+                case sym("orr-bm"):
+                case sym("eor-bm"):
+                case sym("and-bm0"):
+                case sym("orr-bm0"):
+                case sym("eor-bm0"):
+                case sym("add-r"):
+                case sym("sub-r"):
+                case sym("and-r"):
+                case sym("bic-r"):
+                case sym("orr-r"):
+                case sym("orn-r"):
+                case sym("eor-r"):
+                case sym("mul"):
+                case sym("smulh"):
+                case sym("umulh"):
+                case sym("lslv"):
+                case sym("lsrv"):
+                case sym("asrv"):
+                case sym("rorv"):
+                case sym("rorv32"):
+                case sym("madd"):
+                case sym("msub"):
+                case sym("add-r-lsl"):
+                case sym("add-r-lsr"):
+                case sym("add-r-asr"):
+                case sym("sub-r-lsl"):
+                case sym("sub-r-lsr"):
+                case sym("sub-r-asr"):
+                case sym("and-r-lsl"):
+                case sym("and-r-lsr"):
+                case sym("and-r-asr"):
+                case sym("orr-r-lsl"):
+                case sym("orr-r-lsr"):
+                case sym("orr-r-asr"):
+                case sym("eor-r-lsl"):
+                case sym("eor-r-lsr"):
+                case sym("eor-r-asr"):
+                case sym("adds-r"):
+                case sym("subs-r"):
+                case sym("adds-i"):
+                case sym("subs-i"):
+                case sym("adds-i12"):
+                case sym("subs-i12"):
+                case sym("cmp-i"):
+                case sym("cmn-i"):
+                case sym("cmp-i12"):
+                case sym("cmn-i12"):
+                case sym("tst-bm"):
+                case sym("tst-bm0"):
+                case sym("cmp-r"):
+                case sym("cmp-r-asr63"):
+                case sym("tst-r"):
+                case sym("cmp-r-lsl"):
+                case sym("cmp-r-lsr"):
+                case sym("cmp-r-asr"):
+                case sym("tst-r-lsl"):
+                case sym("tst-r-lsr"):
+                case sym("tst-r-asr"):
+                case sym("ccmp-i"):
+                case sym("csel"):
+                case sym("csinc"):
+                case sym("csinv"):
+                case sym("csneg"):
+                case sym("cset"):
+                case sym("adr-lbl-add"):
+                {
+                  return true;
+                }
+                default:
+                {
+                  return null;
+                }
+              }
+            })()
+            : null
         ),
         () => al_or(
           (
-            al_truthy(xaBeX64LeafInP(head(ins), [sym("ldur-x"), sym("stur-x")]))
+            (al_eq(head(ins), sym("ldur-x")) || al_eq(head(ins), sym("stur-x")))
               ? (al_equal(nth(2n, ins), 29n) ? xaBeLeafPrivSlotP(nth(3n, ins), frameLo, frameHi) : null)
               : null
           ),
           () => (
-            al_truthy(xaBeX64LeafInP(head(ins), [sym("ldr-x"), sym("str-x")]))
+            (al_eq(head(ins), sym("ldr-x")) || al_eq(head(ins), sym("str-x")))
               ? (
                 (!(xaBeLeafA64SpPrivOff(ins, frameLo, frameHi) === null))
                   ? (
@@ -576,10 +608,12 @@ export function xaBeLeafTagStkSz(tag: unknown): unknown {
     return 1n;
   } else if ((al_equal(tag, "raw-i32") || al_equal(tag, "raw-u32"))) {
     return 4n;
-  } else if (al_truthy(member(
-    tag,
-    ["raw-f64", "raw-u64-mod", "tagged-61-signed", "tagged-60-unsigned", "tagged-56-ptr", "raw-ptr56"]
-  ))) {
+  } else if ((al_equal(tag, "raw-f64") ||
+    al_equal(tag, "raw-u64-mod") ||
+    al_equal(tag, "tagged-61-signed") ||
+    al_equal(tag, "tagged-60-unsigned") ||
+    al_equal(tag, "tagged-56-ptr") ||
+    al_equal(tag, "raw-ptr56"))) {
     return 8n;
   } else {
     return 0n;
@@ -1650,7 +1684,7 @@ export function xaBeA64LeafRegDeadWl(code: unknown, wl: unknown, r: unknown, lbl
       const op = (pairp(ins) ? head(ins) : null);
       const s1 = mapPut(seen, i, true);
       const l = xaBeLeafMirBrLbl(ins, "aarch64");
-      const bailP = (al_bool((!(bail === null))) && al_equal(l, bail));
+      const bailP = xaBeLeafBailAnyP(l, bail);
       if ((!symbolp(op))) {
         return null;
       } else if (al_eq(op, sym("lbl"))) {
@@ -2023,56 +2057,337 @@ export function xaBeLeafA64StkAt(code: unknown, i: unknown, stkDesc: unknown, fl
   }
 }
 
+/** Return the validated per-block `R8e` map from `wits` (`('ro-err . blk-map)`), or nil when none exists. */
+export function xaBeLeafWitsRoErrBlks(wits: unknown): unknown {
+  if ((pairp(wits) &&
+    pairp(head(wits)) &&
+    al_eq(head(head(wits)), sym("ro-err")) &&
+    mapp(tail(head(wits))) &&
+    (al_len(tail(head(wits))) > 0n))) {
+    return tail(head(wits));
+  } else {
+    return null;
+  }
+}
+
 /**
- * Forward OR fixpoint of `touched` (a NON_PRE instruction executed) AND caller-stack load verification (Section 3.5)
- * over the clone CFG from entry (index 0, synthetic incoming `false`). When `div-pre-ok-p` is `t` (passed ONLY after
- * `xa-be-x64-leaf-div-ok-p` / `xa-be-a64-leaf-div-ok-p` proved every division in `code` non-trapping and witness-bound),
- * verified non-trapping `div`/`idiv`/`sdiv`/`udiv` stay replayable in `PRE` (zero memory, zero FP, zero `#DE`).
+ * True when MIR instruction `ins` at `pt` (from `xa-be-leaf-prov-map`, already bounds-verified) is a replayable
+ * GPR-only private `l.alloca` base+disp or constant-index load/store (zero caller memory, zero FP ops/flags,
+ * zero unknown-index or unknown-offset accesses, zero FP/SP destinations).
  */
-export function xaBeLeafPrefixOkEx2P(code: unknown, isa: unknown, bail: unknown, stkDesc: unknown, flo: unknown, fhi: unknown, win64P: unknown, divPreOkP: unknown): unknown {
-  if ((!(al_truthy(xaBeLeafStkDescOkP(stkDesc, isa, flo, fhi, win64P))))) {
+export function xaBeLeafPreProvMemP(ins: unknown, isa: unknown, pt: unknown): unknown {
+  if ((!(mapp(pt) && pairp(ins)))) {
     return null;
   } else {
-    const x64P = al_equal(isa, "x86-64");
-    const lblOp = (al_truthy(x64P) ? 0n : sym("lbl"));
-    const lbls = xaBeLeafMirLabels(code, 0n, lblOp, new Map());
-    const tails0 = (al_truthy(x64P) ? xaBeX64LeafLabelTails(xaBeLeafVecSlice(code, 0n), new Map()) : null);
-    const tails = ((al_truthy(x64P) && (!(bail === null))) ? mapPut(tails0, bail, [[21n]]) : tails0);
-    const ctx = [code, isa, bail, lbls, stkDesc, flo, fhi, win64P, tails, divPreOkP];
-    const lbl0P = (
-      al_bool((al_len(code) > 0n)) &&
-      (pairp(al_vec_ref(code, 0n)) && al_equal(head(al_vec_ref(code, 0n)), lblOp))
-    );
-    const loop0P = (
-      al_truthy(lbl0P)
-        ? (pairp(stkDesc) ? xaBeLeafMirHasBrToP(code, 0n, isa, nth(1n, al_vec_ref(code, 0n))) : null)
-        : null
-    );
-    const r0 = (
-      al_truthy(loop0P)
-        ? sym("fail")
-        : xaBeLeafPrefixBlkEx(ctx, (al_truthy(lbl0P) ? 1n : 0n), null, true, new Map(), new Map(), null)
-    );
-    if (al_eq(r0, sym("fail"))) {
-      return null;
+    const op = head(ins);
+    if (al_equal(isa, "x86-64")) {
+      return (
+        numberp(op)
+          ? (
+            (!al_truthy(xaBeLeafX64TouchesFpSpP(ins)))
+              ? (() => {
+                switch (op) {
+                  case 2n:
+                  case 38n:
+                  case 135n:
+                  case 143n:
+                  case 245n:
+                  {
+                    const a = (pt.get(nth(2n, ins)) ?? null);
+                    return (pairp(a) && al_eq(head(a), sym("al")));
+                  }
+                  case 40n:
+                  case 42n:
+                  case 44n:
+                  case 120n:
+                  case 187n:
+                  case 246n:
+                  case 247n:
+                  {
+                    const a = (pt.get(nth(2n, ins)) ?? null);
+                    const b = (pt.get(nth(3n, ins)) ?? null);
+                    return (
+                      (pairp(a) && (al_eq(head(a), sym("al")) && (pairp(b) && al_eq(head(b), sym("k"))))) ||
+                      (pairp(b) && (al_eq(head(b), sym("al")) && (pairp(a) && al_eq(head(a), sym("k")))))
+                    );
+                  }
+                  case 3n:
+                  case 39n:
+                  case 136n:
+                  case 144n:
+                  case 142n:
+                  {
+                    const a = (pt.get(nth(1n, ins)) ?? null);
+                    return (pairp(a) && al_eq(head(a), sym("al")));
+                  }
+                  case 41n:
+                  case 43n:
+                  case 45n:
+                  case 188n:
+                  case 248n:
+                  {
+                    const a = (pt.get(nth(1n, ins)) ?? null);
+                    const b = (pt.get(nth(2n, ins)) ?? null);
+                    return (
+                      (pairp(a) && (al_eq(head(a), sym("al")) && (pairp(b) && al_eq(head(b), sym("k"))))) ||
+                      (pairp(b) && (al_eq(head(b), sym("al")) && (pairp(a) && al_eq(head(a), sym("k")))))
+                    );
+                  }
+                  default:
+                  {
+                    return null;
+                  }
+                }
+              })()
+              : null
+          )
+          : null
+      );
     } else {
-      return xaBeLeafPrefixWlEx(ctx, r0, mapPut(new Map(), 0n, null));
+      return (
+        symbolp(op)
+          ? (
+            (!al_truthy(xaBeLeafA64TouchesFpSpP(ins)))
+              ? (() => {
+                switch (op) {
+                  case sym("ldr-x"):
+                  case sym("ldr-w"):
+                  case sym("ldrsw-x"):
+                  case sym("ldr-h"):
+                  case sym("ldrsh-x"):
+                  case sym("ldr-b"):
+                  case sym("ldrsb-x"):
+                  case sym("ldur-x"):
+                  case sym("ldur-w"):
+                  case sym("ldursw-x"):
+                  case sym("ldur-h"):
+                  case sym("ldursh-x"):
+                  case sym("ldur-b"):
+                  case sym("ldursb-x"):
+                  case sym("str-x"):
+                  case sym("str-w"):
+                  case sym("str-h"):
+                  case sym("str-b"):
+                  case sym("stur-x"):
+                  case sym("stur-w"):
+                  case sym("stur-h"):
+                  case sym("stur-b"):
+                  {
+                    const a = (pt.get(nth(2n, ins)) ?? null);
+                    return (pairp(a) && al_eq(head(a), sym("al")));
+                  }
+                  case sym("ldr-rx"):
+                  case sym("ldr-rw"):
+                  case sym("ldr-rh"):
+                  case sym("ldr-rb"):
+                  case sym("ldrsw-rx"):
+                  case sym("ldrsh-rx"):
+                  case sym("ldrsb-rx"):
+                  case sym("str-rx"):
+                  case sym("str-rw"):
+                  case sym("str-rh"):
+                  case sym("str-rb"):
+                  {
+                    const a = (pt.get(nth(2n, ins)) ?? null);
+                    const b = (pt.get(nth(3n, ins)) ?? null);
+                    return (
+                      (pairp(a) && (al_eq(head(a), sym("al")) && (pairp(b) && al_eq(head(b), sym("k"))))) ||
+                      (pairp(b) && (al_eq(head(b), sym("al")) && (pairp(a) && al_eq(head(a), sym("k")))))
+                    );
+                  }
+                  case sym("ldp-off"):
+                  case sym("stp-off"):
+                  {
+                    const a = (pt.get(nth(3n, ins)) ?? null);
+                    return (pairp(a) && al_eq(head(a), sym("al")));
+                  }
+                  default:
+                  {
+                    return null;
+                  }
+                }
+              })()
+              : null
+          )
+          : null
+      );
     }
   }
 }
 
-/** Worklist over `(index . touched)` block-start states (every queued block after index 0 runs with in-entry-p = nil). */
+/**
+ * True when MIR instruction `ins` is a read-only integer load (never FP, never store, never frame/stack):
+ * admitted strictly ahead of per-site `R8e` `.Lleaf_bail_ro_<c-sym>` exits (never strict `.Lleaf_bail_<c-sym>`).
+ */
+export function xaBeLeafPreRoLoadP(ins: unknown, isa: unknown): unknown {
+  return (
+    pairp(ins)
+      ? (
+        al_equal(isa, "x86-64")
+          ? (
+            numberp(head(ins))
+              ? (
+                (!al_truthy(xaBeLeafX64TouchesFpSpP(ins)))
+                  ? (() => {
+                    switch (head(ins)) {
+                      case 2n:
+                      case 38n:
+                      case 40n:
+                      case 42n:
+                      case 44n:
+                      case 120n:
+                      case 135n:
+                      case 143n:
+                      case 187n:
+                      case 245n:
+                      case 246n:
+                      case 247n:
+                      {
+                        return true;
+                      }
+                      default:
+                      {
+                        return null;
+                      }
+                    }
+                  })()
+                  : null
+              )
+              : null
+          )
+          : (
+            symbolp(head(ins))
+              ? (
+                (!al_truthy(xaBeLeafA64TouchesFpSpP(ins)))
+                  ? (() => {
+                    switch (head(ins)) {
+                      case sym("ldr-x"):
+                      case sym("ldr-w"):
+                      case sym("ldrsw-x"):
+                      case sym("ldr-h"):
+                      case sym("ldrsh-x"):
+                      case sym("ldr-b"):
+                      case sym("ldrsb-x"):
+                      case sym("ldur-x"):
+                      case sym("ldur-w"):
+                      case sym("ldursw-x"):
+                      case sym("ldur-h"):
+                      case sym("ldursh-x"):
+                      case sym("ldur-b"):
+                      case sym("ldursb-x"):
+                      case sym("ldr-rx"):
+                      case sym("ldr-rw"):
+                      case sym("ldr-rh"):
+                      case sym("ldr-rb"):
+                      case sym("ldrsw-rx"):
+                      case sym("ldrsh-rx"):
+                      case sym("ldrsb-rx"):
+                      case sym("ldp-off"):
+                      {
+                        return true;
+                      }
+                      default:
+                      {
+                        return null;
+                      }
+                    }
+                  })()
+                  : null
+              )
+              : null
+          )
+      )
+      : null
+  );
+}
+
+/**
+ * Forward OR fixpoint of `touched` (a NON_PRE instruction executed) AND caller-stack load verification (Section 3.5)
+ * over the clone CFG from entry (index 0, synthetic incoming state `0`). Backward-compatible 8-arg entry.
+ */
+export function xaBeLeafPrefixOkEx2P(code: unknown, isa: unknown, bail: unknown, stkDesc: unknown, flo: unknown, fhi: unknown, win64P: unknown, divPreOkP: unknown): unknown {
+  return xaBeLeafPrefixOkEx3P(code, isa, bail, stkDesc, flo, fhi, win64P, divPreOkP, null, 0n, null);
+}
+
+/**
+ * Extended replayable-prefix check with 3-state monotone lattice `0 = strict-PRE < 1 = ro-load < 2 = NON_PRE`:
+ * strict `.Lleaf_bail_<c-sym>` exits require state `0`, while validated per-site `R8e` `.Lleaf_bail_ro_<c-sym>`
+ * exits (carried in `(cons strict-bail ro-bail)` when `ro-err-p` is true) accept state `<= 1`. Foreign stores,
+ * FP ops, `popcnt`, probes, and unwitnessed divisions always transition to state `2` and reject every bailout.
+ */
+export function xaBeLeafPrefixOkEx3P(code: unknown, isa: unknown, bail: unknown, stkDesc: unknown, flo: unknown, fhi: unknown, win64P: unknown, divPreOkP: unknown, memMode: unknown, raS: unknown, roErrP: unknown): unknown {
+  if ((!(al_truthy(xaBeLeafStkDescOkP(stkDesc, isa, flo, fhi, win64P))))) {
+    return null;
+  } else {
+    const ptMap = xaBeLeafProvMap(code, isa, memMode, fhi, raS, bail);
+    if (al_eq(ptMap, sym("fail"))) {
+      return null;
+    } else {
+      const x64P = al_equal(isa, "x86-64");
+      const lblOp = (al_truthy(x64P) ? 0n : sym("lbl"));
+      const lbls = xaBeLeafMirLabels(code, 0n, lblOp, new Map());
+      const tails0 = (al_truthy(x64P) ? xaBeX64LeafLabelTails(xaBeLeafVecSlice(code, 0n), new Map()) : null);
+      const tails = (
+        (al_truthy(x64P) && (!(bail === null)))
+          ? (() => {
+            const v = [[21n]];
+            if (pairp(bail)) {
+              return mapPut(mapPut(tails0, head(bail), v), tail(bail), v);
+            } else {
+              return mapPut(tails0, bail, v);
+            }
+          })()
+          : tails0
+      );
+      const ctx = [
+        code,
+        isa,
+        bail,
+        lbls,
+        stkDesc,
+        flo,
+        fhi,
+        win64P,
+        tails,
+        divPreOkP,
+        ptMap,
+        (al_truthy(roErrP) ? (pairp(bail) && al_bool((!(tail(bail) === null)))) : null)
+      ];
+      const lbl0P = (
+        al_bool((al_len(code) > 0n)) &&
+        (pairp(al_vec_ref(code, 0n)) && al_equal(head(al_vec_ref(code, 0n)), lblOp))
+      );
+      const loop0P = (
+        al_truthy(lbl0P)
+          ? (pairp(stkDesc) ? xaBeLeafMirHasBrToP(code, 0n, isa, nth(1n, al_vec_ref(code, 0n))) : null)
+          : null
+      );
+      const r0 = (
+        al_truthy(loop0P)
+          ? sym("fail")
+          : xaBeLeafPrefixBlkEx(ctx, (al_truthy(lbl0P) ? 1n : 0n), 0n, true, new Map(), new Map(), null)
+      );
+      if (al_eq(r0, sym("fail"))) {
+        return null;
+      } else {
+        return xaBeLeafPrefixWlEx(ctx, r0, mapPut(new Map(), 0n, 0n));
+      }
+    }
+  }
+}
+
+/** Worklist over `(index . state)` block-start states (`0`/`1`/`2`; every queued block after index 0 has `ie-p = nil`). */
 export function xaBeLeafPrefixWlEx(ctx: unknown, wl: unknown, st: unknown): unknown {
   if ((wl === null)) {
     return true;
   } else {
     const i = head(head(wl));
     const tin = tail(head(wl));
-    const old = (st.has(i) ? (st.get(i) ?? null) : sym("none"));
-    if ((al_equal(old, true) || (al_equal(old, null) && (tin === null)))) {
+    const old = (st.has(i) ? (st.get(i) ?? null) : -1n);
+    if ((old >= tin)) {
       return xaBeLeafPrefixWlEx(ctx, tail(wl), st);
     } else {
-      const nt = (al_truthy(tin) ? tin : al_equal(old, true));
+      const nt = ((tin > old) ? tin : old);
       const r = xaBeLeafPrefixBlkEx(ctx, al_wrap((i + 1n)), nt, null, null, null, tail(wl));
       if (al_eq(r, sym("fail"))) {
         return null;
@@ -2201,6 +2516,8 @@ export function xaBeLeafPrefixBlkEx(ctx: unknown, i: unknown, tin: unknown, ieP:
   const win64P = al_vec_ref(ctx, 7n);
   const tails = al_vec_ref(ctx, 8n);
   const divPreP = al_vec_ref(ctx, 9n);
+  const ptMap = al_vec_ref(ctx, 10n);
+  const roErrP = al_vec_ref(ctx, 11n);
   if ((i >= al_len(code))) {
     if ((al_truthy(ieP) && (!(al_truthy(xaBeLeafStkAllLoadedP(stkDesc, loaded)))))) {
       return sym("fail");
@@ -2212,14 +2529,20 @@ export function xaBeLeafPrefixBlkEx(ctx: unknown, i: unknown, tin: unknown, ieP:
     const x64P = al_equal(isa, "x86-64");
     const lblP = (pairp(ins) && al_equal(head(ins), (al_truthy(x64P) ? 0n : sym("lbl"))));
     const l = xaBeLeafMirBrLbl(ins, isa);
-    const bailP = (al_bool((!(bail === null))) && al_equal(l, bail));
+    const bailSP = (al_bool((!(l === null))) && al_equal(l, (pairp(bail) ? head(bail) : bail)));
+    const bailRP = (
+      al_bool((!(l === null))) &&
+      (pairp(bail) && (al_bool((!(tail(bail) === null))) && al_equal(l, tail(bail))))
+    );
+    const bailP = (al_truthy(bailSP) ? bailSP : bailRP);
     if ((al_truthy(lblP) && (i > 0n))) {
       if ((al_truthy(ieP) && (!(al_truthy(xaBeLeafStkAllLoadedP(stkDesc, loaded)))))) {
         return sym("fail");
       } else {
         return cons(cons(i, tin), wl);
       }
-    } else if ((al_truthy(bailP) && al_truthy(tin))) {
+    } else if (((al_truthy(bailSP) && (tin > 0n)) ||
+      (al_truthy(bailRP) && ((!al_truthy(roErrP)) || (tin > 1n))))) {
       return sym("fail");
     } else {
       const stk = (
@@ -2234,16 +2557,16 @@ export function xaBeLeafPrefixBlkEx(ctx: unknown, i: unknown, tin: unknown, ieP:
         const disp = nth(1n, stk);
         const wgprs = nth(2n, stk);
         const hgpr = nth(3n, stk);
-        if ((al_truthy(tin) ||
+        if (((tin > 0n) ||
           (!al_truthy(ieP)) ||
           loaded.has(disp) ||
           al_truthy(xaAirSroaAnyInP(wgprs, lgprs)))) {
           return sym("fail");
         } else {
-          return xaBeLeafPrefixBlkEx(ctx, al_wrap((i + ulen)), null, ieP, mapPut(loaded, disp, true), ((hgpr === null) ? lgprs : mapPut(lgprs, hgpr, true)), wl);
+          return xaBeLeafPrefixBlkEx(ctx, al_wrap((i + ulen)), 0n, ieP, mapPut(loaded, disp, true), ((hgpr === null) ? lgprs : mapPut(lgprs, hgpr, true)), wl);
         }
       } else {
-        const preOk = al_or(
+        const strictOk = al_or(
           (al_truthy(x64P) ? xaBeX64LeafPreInsExP(ins, flo, fhi) : xaBeA64LeafPreInsExP(ins, flo, fhi)),
           () => al_or(
             (
@@ -2259,17 +2582,20 @@ export function xaBeLeafPrefixBlkEx(ctx: unknown, i: unknown, tin: unknown, ieP:
                 )
                 : null
             ),
-            () => (
-              al_truthy(ieP)
-                ? ((!al_truthy(tin)) ? xaBeLeafEntryFprCopyP(ins, isa, win64P, flo, fhi) : null)
-                : null
+            () => al_or(
+              (mapp(ptMap) ? xaBeLeafPreProvMemP(ins, isa, (ptMap.get(i) ?? null)) : null),
+              () => (
+                al_truthy(ieP)
+                  ? ((tin === 0n) ? xaBeLeafEntryFprCopyP(ins, isa, win64P, flo, fhi) : null)
+                  : null
+              )
             )
           )
         );
-        const t1 = (al_truthy(tin) ? tin : al_bool((!al_truthy(preOk))));
+        const t1 = (al_truthy(strictOk) ? tin : ((al_truthy(roErrP) && al_truthy(xaBeLeafPreRoLoadP(ins, isa))) ? ((tin < 1n) ? 1n : tin) : 2n));
         const ie1 = (
           al_truthy(ieP)
-            ? (al_bool((l === null)) && (al_bool((!al_truthy(lblP))) && al_bool((!al_truthy(t1)))))
+            ? (al_bool((l === null)) && (al_bool((!al_truthy(lblP))) && al_bool((t1 === 0n))))
             : null
         );
         const exitingIe = (al_truthy(ieP) ? ((!al_truthy(ie1)) ? true : xaBeLeafMirTermP(ins, isa)) : null);
