@@ -1841,6 +1841,7 @@ pub fn xa_be_a64_enc_text_xao_tbz_far(is_nz: Val, rt: Val, bit: Val, sym_2: Val,
 }
 
 /// Encode AArch64 code forms into XAO1 `.text` chunks, collecting string symbol defs and CALL26/JUMP26/ADR21 relocs.
+/// Emits AArch64 `nop` (`0xd503201f`) padding for `align8`/`align16`/`align32` matching Pass-1 layout offsets.
 pub fn xa_be_a64_enc_text_xao_loop(forms: Val, pos: Val, tbl: Val, chs: Val, defs: Val, rels: Val) -> Val {
     if forms.is_none() {
         vec![pos, reverse(chs), reverse(defs), reverse(rels)]
@@ -1850,7 +1851,24 @@ pub fn xa_be_a64_enc_text_xao_loop(forms: Val, pos: Val, tbl: Val, chs: Val, def
         let rem = tail(forms);
         if al_eq(op, sym("lbl")) {
             let nm = nth(1, ins);
-            xa_be_a64_enc_text_xao_loop(rem, pos, tbl, chs, (if stringp(nm) { cons(cons(nm, pos), defs) } else { defs }), rels)
+            xa_be_a64_enc_text_xao_loop(rem, pos, tbl, chs, if stringp(nm) {
+                {
+                    let info = tbl.get(nm);
+                    cons(cons(nm, (if pairp(info) { head(info) } else { pos })), defs)
+                }
+            } else {
+                defs
+            }, rels)
+        } else if (al_eq(op, sym("align8")) || al_eq(op, sym("align16")) || al_eq(op, sym("align32"))) {
+            let pad = xa_be_a64_align_pad(
+                pos,
+                (if al_eq(op, sym("align32")) { 32 } else { (if al_eq(op, sym("align16")) { 16 } else { 8 }) })
+            );
+            if (!((pad & 3) == 0)) {
+                panic!("{}", concat("Unaligned AArch64 XAO1 code alignment pad: ", pad.to_string()));
+            } else {
+                xa_be_a64_enc_text_xao_loop(rem, al_wrap((pos + pad)), tbl, xa_be_a64_push_nops_enc((pad >> 2), chs), defs, rels)
+            }
         } else if (al_eq(op, sym("bl")) && (!(tbl.contains_key(nth(1, ins))))) {
             xa_be_a64_enc_text_xao_loop(rem, (pos + 4), tbl, cons(xa_pk_u32(2483027968), chs), defs, cons(vec!["TEXT_REL_A64_CALL26", pos, nth(1, ins)], rels))
         } else if (al_eq(op, sym("b")) && (!(tbl.contains_key(nth(1, ins))))) {
@@ -2725,11 +2743,11 @@ fn xa_be_a64_tramp_sh_catch_o2(acc: Val) -> Val {
 /// Emit once-per-object `-O1`/`-O2` shared AArch64 export-c helpers (preserving fast 4-slot non-reentrant host path).
 pub fn xa_be_a64_tramp_shared_helpers_o2(lib_p: Val, tgt_desc: Val, lse_p: Val) -> Val {
     let specs = xa_be_a64_tramp_tc_specs();
-    let a0 = xa_be_a64_tramp_rest_tc_x9(specs, vec![vec![sym("lbl"), "__xa_a64_tramp_tc_rest"]]);
-    let a1 = xa_be_a64_tramp_sh_entry_o2(specs, lib_p, tgt_desc, lse_p, a0);
-    let a2 = xa_be_a64_tramp_sh_exit_o2(lib_p, lse_p, a1);
-    let a3 = xa_be_a64_tramp_sh_catch_o2(a2);
-    reverse(a3)
+    let __th_1 = xa_be_a64_tramp_rest_tc_x9(specs, vec![vec![sym("lbl"), "__xa_a64_tramp_tc_rest"]]);
+    let __th_2 = xa_be_a64_tramp_sh_entry_o2(specs, lib_p, tgt_desc, lse_p, __th_1);
+    let __th_3 = xa_be_a64_tramp_sh_exit_o2(lib_p, lse_p, __th_2);
+    let __th_4 = xa_be_a64_tramp_sh_catch_o2(__th_3);
+    reverse(__th_4)
 }
 
 /// Emit AArch64 fast (4-slot, TC[70040]==TC[70072]==TC[70064]==0) vs reentrant (15-slot) TC entry and catch barrier.

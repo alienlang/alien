@@ -1236,7 +1236,7 @@ xa_air_rt_w1d_bgrp_1() ->
                         [
                             'let',
                             [[tbl, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_bss_str_cache"]], 0]]],
-                            ['if', ['==', tbl, 0], [tailcall, "rt_w1d_byte_str_init_get", b]],
+                            ['if', ['==', tbl, 0], [tailcall, "rt_w1d_byte_str_init_ng", b]],
                             [ret, ['i64->val', ['or', ['+', ['+', tbl, 2400], ['*', b, 24]], 2]]]
                         ]
                     ]
@@ -1266,7 +1266,7 @@ xa_air_rt_w1d_bgrp_1() ->
                             [
                                 'let',
                                 [[tbl, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_bss_str_cache"]], 0]]],
-                                ['if', ['==', tbl, 0], [tailcall, "rt_w1d_byte_str_init_get", b]],
+                                ['if', ['==', tbl, 0], [tailcall, "rt_w1d_byte_str_init_ng", b]],
                                 [ret, ['i64->val', ['or', ['+', ['+', tbl, 2400], ['*', b, 24]], 2]]]
                             ]
                         ]

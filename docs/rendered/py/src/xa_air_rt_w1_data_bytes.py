@@ -1959,7 +1959,7 @@ def xa_air_rt_w1d_bgrp_1():
                                 [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_bss_str_cache"]], 0]
                             ]
                         ],
-                        [sym("if"), [sym("=="), sym("tbl"), 0], [sym("tailcall"), "rt_w1d_byte_str_init_get", sym("b")]],
+                        [sym("if"), [sym("=="), sym("tbl"), 0], [sym("tailcall"), "rt_w1d_byte_str_init_ng", sym("b")]],
                         [
                             sym("ret"),
                             [
@@ -2010,7 +2010,7 @@ def xa_air_rt_w1d_bgrp_1():
                                     [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_bss_str_cache"]], 0]
                                 ]
                             ],
-                            [sym("if"), [sym("=="), sym("tbl"), 0], [sym("tailcall"), "rt_w1d_byte_str_init_get", sym("b")]],
+                            [sym("if"), [sym("=="), sym("tbl"), 0], [sym("tailcall"), "rt_w1d_byte_str_init_ng", sym("b")]],
                             [
                                 sym("ret"),
                                 [

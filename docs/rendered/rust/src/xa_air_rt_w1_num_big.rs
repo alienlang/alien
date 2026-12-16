@@ -3951,6 +3951,11 @@ fn xa_air_rt_w1n_big_part_10() -> Val {
                         sym("let"),
                         vec![vec![sym("tbl"), sym("i64"), vec![sym("call"), "rt_str_cache_ensure"]]],
                         vec![
+                            sym("if"),
+                            vec![sym("=="), sym("tbl"), 0],
+                            vec![sym("tailcall"), "rt_w1n_fmt_u64", vec![sym("shr"), sym("w"), 3], 0]
+                        ],
+                        vec![
                             sym("ret"),
                             vec![sym("i64->val"), vec![sym("or"), vec![sym("+"), sym("tbl"), vec![sym("*"), sym("w"), 3]], 2]]
                         ]

@@ -862,7 +862,7 @@ private func xaAirRtQvalPushMap(_ ks: Any?, _ m: Any?, _ slot: Any?, _ stk: Any?
 
 /// Walk quote-root worklist `stk` of `(slot . datum)` pairs, accumulating a 5-bit requirement bitmask:
 /// 1=f64 (`rt_b_f64`), 2=bigint (`rt_cstr_to_num`), 4=map (`rt_b_map_from_pairs`),
-/// 8=wide-vec (`rt_w2p_alloc_vec_nil`), 16=cons (`rt_b_cons`).
+/// 8=wide-vec (`rt_w2p_alloc_vec_nil`, `rt_rem_slot`), 16=cons (`rt_b_cons`).
 private func xaAirRtScanQvalLoop(_ stk: Any?, _ flags: Any?) -> Any? {
     if stk == nil {
         return flags
@@ -938,7 +938,7 @@ func xaAirRtQflagsToRoots(_ flags: Any?, _ f64P: Any?, _ acc: Any?) -> Any? {
     let a0 = (!((flags & 1) == 0) ? ((f64P != nil ? "rt_b_f64" : "rt_f64_box"), a00) : a00)
     let a1 = (!((flags & 2) == 0) ? ("rt_cstr_to_num", a0) : a0)
     let a2 = (!((flags & 4) == 0) ? ("rt_b_map_from_pairs", a1) : a1)
-    let a3 = (!((flags & 8) == 0) ? ("rt_w2p_alloc_vec_nil", a2) : a2)
+    let a3 = (!((flags & 8) == 0) ? ("rt_w2p_alloc_vec_nil", ("rt_rem_slot", a2)) : a2)
     let a4 = (!((flags & 64) == 0) ? ("rt_b_vec", a3) : a3)
     let a5 = (!((flags & 128) == 0) ? ("rt_intern_buf", a4) : a4)
     if !((flags & 16) == 0) {

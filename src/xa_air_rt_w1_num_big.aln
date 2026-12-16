@@ -1240,12 +1240,15 @@
         (ret (nil))))
 
     ;; Cold initializer wrapper for the mmap-backed `"0".."99"` string cache (`rt_bss_str_cache[0..2399]`).
+    ;; Falls back to `rt_w1n_fmt_u64` in the nursery heap when `mmap` is unavailable under tight VA limits.
     (routine "rt_w1n_i100_str_init_get" ((w i64)) -> (val)
       (attrs noguard)
       (impl
         (wasm32 (ret (i64->val (or (+ (val->i64 (data "rt_d_w1n_i100_strs")) (* w 3)) 2))))
         (portable
           (let ((tbl i64 (call "rt_str_cache_ensure")))
+            (if (== tbl 0)
+              (tailcall "rt_w1n_fmt_u64" (shr w 3) 0))
             (ret (i64->val (or (+ tbl (* w 3)) 2)))))))
 
     ;; ---- Number <-> String & int Conversion ----

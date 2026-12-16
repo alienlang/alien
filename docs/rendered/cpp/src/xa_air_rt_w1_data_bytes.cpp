@@ -3098,7 +3098,7 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
             sexp(
               al_sym("if"),
               sexp(al_sym("=="), al_sym("tbl"), int64_t{0}),
-              sexp(al_sym("tailcall"), "rt_w1d_byte_str_init_get", al_sym("b"))
+              sexp(al_sym("tailcall"), "rt_w1d_byte_str_init_ng", al_sym("b"))
             ),
             sexp(
               al_sym("ret"),
@@ -3178,7 +3178,7 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
               sexp(
                 al_sym("if"),
                 sexp(al_sym("=="), al_sym("tbl"), int64_t{0}),
-                sexp(al_sym("tailcall"), "rt_w1d_byte_str_init_get", al_sym("b"))
+                sexp(al_sym("tailcall"), "rt_w1d_byte_str_init_ng", al_sym("b"))
               ),
               sexp(
                 al_sym("ret"),

@@ -1780,7 +1780,6 @@ func xavRtStrictNoallocSet() XaiStrSet {
 			"rt_b_length",
 			"rt_b_char_code",
 			"rt_b_char_code_at",
-			"rt_b_string_ref",
 			"rt_b_eq",
 			"rt_b_equal",
 			"rt_equal_bool",
@@ -2094,7 +2093,6 @@ func xavRtXmmPreserveSet() XaiStrSet {
 			"rt_b_u8_vec_sum",
 			"rt_b_char_code",
 			"rt_b_char_code_at",
-			"rt_b_string_ref",
 			"rt_b_slice_ref",
 			"rt_b_symbol_to_string",
 			"rt_b_bytes_byte",
@@ -2148,12 +2146,13 @@ func xavRtXmmPreserveSet() XaiStrSet {
 // fails closed to 65535.
 func xavRtXmmPartialMap() XaiStrIntMap {
 	__th_1 := map[any]any{}
-	__th_2 := xavBuildMaskMapLoop(
+	__th_2 := xavBuildMaskMapLoop([]any{"rt_b_string_ref"}, 1, __th_1)
+	__th_3 := xavBuildMaskMapLoop(
 		[]any{"rt_cmp", "rt_cmp_i", "rt_b_lt", "rt_b_gt", "rt_b_le", "rt_b_ge", "rt_b_num_eq"},
 		3,
-		__th_1,
+		__th_2,
 	)
-	__th_3 := xavBuildMaskMapLoop(
+	__th_4 := xavBuildMaskMapLoop(
 		[]any{
 			"rt_b_f64_i64",
 			"rt_b_f64_sqrt",
@@ -2166,9 +2165,9 @@ func xavRtXmmPartialMap() XaiStrIntMap {
 			"rt_b_format_sexp",
 		},
 		15,
-		__th_2,
+		__th_3,
 	)
-	__th_4 := xavBuildMaskMapLoop(
+	__th_5 := xavBuildMaskMapLoop(
 		[]any{
 			"rt_b_f64",
 			"rt_b_f64_add",
@@ -2186,12 +2185,12 @@ func xavRtXmmPartialMap() XaiStrIntMap {
 			"rt_fbip_f64_vec_set",
 		},
 		32783,
-		__th_3,
+		__th_4,
 	)
 	return xavBuildMaskMapLoop(
 		[]any{"rt_b_sha256", "rt_b_hmac_sha256", "rt_b_node_connect"},
 		32767,
-		__th_4,
+		__th_5,
 	)
 }
 

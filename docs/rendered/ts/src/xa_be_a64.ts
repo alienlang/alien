@@ -3420,7 +3420,7 @@ export function xaBeA64LayoutCodeFixpoint(forms: unknown, startPos: unknown, vba
 
 /**
  * Pass-2 encoder converting laid-out code (`code-p = t`) or data (`code-p = nil`) forms into little-endian chunks.
- * Emits AArch64 `nop` (`0xd503201f`) padding for `align32` in code, and zero bytes in data.
+ * Emits AArch64 `nop` (`0xd503201f`) padding for `align8`/`align16`/`align32` in code, and zero bytes in data.
  */
 export function xaBeA64EncodeLoopEx(forms: unknown, pos: unknown, vbase: unknown, lbls: unknown, codeP: unknown, acc: unknown): unknown {
   if ((forms === null)) {
@@ -3439,7 +3439,7 @@ export function xaBeA64EncodeLoopEx(forms: unknown, pos: unknown, vbase: unknown
       {
         const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align32")) ? 32n : (al_eq(op, sym("align16")) ? 16n : 8n)));
         return xaBeA64EncodeLoopEx(tail(forms), (pos + pad), vbase, lbls, codeP, (
-          (al_truthy(codeP) && al_eq(op, sym("align32")) && ((pad & 3n) === 0n))
+          (al_truthy(codeP) && ((pad & 3n) === 0n))
             ? xaBeA64PushNopsEnc((pad >> 2n), acc)
             : xaPushZerosRaw(pad, acc)
         ));
@@ -3845,7 +3845,7 @@ function xaBeA64ObjEncodeCodeLoop(forms: unknown, pos: unknown, oenv: unknown, b
         {
           const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align32")) ? 32n : (al_eq(op, sym("align16")) ? 16n : 8n)));
           return xaBeA64ObjEncodeCodeLoop(tail(forms), al_wrap((pos + pad)), oenv, (
-            (al_eq(op, sym("align32")) && ((pad & 3n) === 0n))
+            ((pad & 3n) === 0n)
               ? xaBeA64PushNopsEnc((pad >> 2n), bytesAcc)
               : xaPushZerosRaw(pad, bytesAcc)
           ), trelsAcc, extSt);
