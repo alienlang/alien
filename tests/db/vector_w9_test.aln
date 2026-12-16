@@ -788,5 +788,52 @@
          (_ (test-vector-dim-mismatch-guards))
          (_ (test-vector-and-compact-entry-guards))
          (_ (test-vector-io-mmap-neg-row))
+         (_ (test-ivf-chunk-tail-parity))
          (_ (print "All vector W9 tests PASSED\n")))
+    0))
+
+;; Deterministic pseudo-random vector i (dim lanes in [-1, 1)) for the IVF chunk/tail parity test.
+(def- ivf-par-vec ((i i64) (dim i64)) -> f32-vec
+  (f32-vec-from-list (ivf-par-lanes (fx+ (fx* i 7919) 17) dim nil)))
+
+;; dim LCG lanes in [-1, 1) starting from state s.
+(def- ivf-par-lanes ((s i64) (dim i64) (acc (list f64))) -> (list f64)
+  (if (fx<= dim 0) acc
+    (let ((s1 (lcg-next s)))
+      (ivf-par-lanes s1 (fx- dim 1) (cons (f64- (f64/ (f64 s1) 536870912.0) 1.0) acc)))))
+
+;; Append vectors i..n-1 (id 1000+i) to ix, also consing them onto vs and ids (newest first).
+(def- ivf-par-add ((ix vec/IvfSq8Index) (i i64) (n i64) (dim i64) (vs (list f32-vec)) (ids (list i64)))
+    -> (values vec/IvfSq8Index (list f32-vec) (list i64))
+  (if (fx>= i n) (values ix vs ids)
+    (let ((v (ivf-par-vec i dim)))
+      (ivf-par-add (vec/ivfsq8-add ix (fx+ 1000 i) v) (fx+ i 1) n dim (cons v vs) (cons (fx+ 1000 i) ids)))))
+
+;; Ids of an (id . dist) result list.
+(def- ivf-par-ids ((hs (list (pair i64 f64))) (acc (list i64))) -> (list i64)
+  (if (null hs) (reverse acc) (ivf-par-ids (cdr hs) (cons (car (car hs)) acc))))
+
+;; Grow a single-list IVF index through each size in ns; its k = 10 and k = n results must equal exact flat search.
+(def- ivf-par-loop ((metric vec/VecDist) (ix vec/IvfSq8Index) (vs (list f32-vec)) (ids (list i64)) (have i64)
+                    (ns (list i64))) -> i64 !io
+  (if (null ns) 0
+    (bind (ix1 vs1 ids1) (ivf-par-add ix have (car ns) 6 vs ids)
+      (let* ((n (car ns))
+             (q (ivf-par-vec 777777 6))
+             (fl (vec/flat-vec-build metric 6 (i64-vec-from-list (reverse ids1)) (apply vec (reverse vs1)))))
+        (assert-true (equal (ivf-par-ids (vec/ivfsq8-search ix1 q 10 1) nil) (ivf-par-ids (vec/flat-vec-search fl q 10) nil))
+          (cat "ivf parity k=10 n=" (str n)))
+        (assert-true (equal (ivf-par-ids (vec/ivfsq8-search ix1 q n 1) nil) (ivf-par-ids (vec/flat-vec-search fl q n) nil))
+          (cat "ivf parity k=n n=" (str n)))
+        (ivf-par-loop metric ix1 vs1 ids1 n (cdr ns))))))
+
+;; IVF-SQ8 search over appended rows (staged tail, sealed and merged chunks) equals exact flat search at the
+;; 63/64/65/128/129/1100/2049-row boundaries for L2 and IP.
+(def test-ivf-chunk-tail-parity () -> i64 !io
+  (let* ((tr (vec (ivf-par-vec 5000 6) (ivf-par-vec 5001 6)))
+         (_l2 (ivf-par-loop (vec/VecDistL2) (vec/ivfsq8-train-vec (vec/VecDistL2) 6 1 tr 2) nil nil 0
+                (list 63 64 65 128 129 1100 2049)))
+         (_ip (ivf-par-loop (vec/VecDistIP) (vec/ivfsq8-train-vec (vec/VecDistIP) 6 1 tr 2) nil nil 0
+                (list 63 65 129 1100))))
+    (print "IVF chunk/tail parity vs flat test PASSED\n")
     0))
