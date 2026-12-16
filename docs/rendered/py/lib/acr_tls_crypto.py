@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 69 fns, 2 structs | 0 effectful]
+# [Alien pure view (python) | 70 fns, 2 structs | 0 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -58,7 +58,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_tls_crypto
 
-# export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, tls-cipher-hash-len, tls-hash, tls-th, tls-hmac, tls-traffic-key, tls-traffic-iv, tls-key-cipher, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, hkdf-extract-h, hkdf-expand-label-h, derive-secret-h, sha384-impl, hmac-sha384-impl, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
+# export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, tls-cipher-hash-len, tls-hash, tls-th, tls-hmac, tls-traffic-key, tls-traffic-iv, tls-key-cipher, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, hkdf-extract-h, hkdf-expand-label-h, derive-secret-h, sha384-impl, hmac-sha384-impl, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, mgf1-h, mgf1-sha256, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
 
 import crypto_scalar25519
 
@@ -598,18 +598,42 @@ def acr_tls_crypto__ecdsa_p256_sign_impl(private_key: str, msg: str) -> str | No
     else:
         return None
 
-# Expand MGF1-SHA256 blocks until exactly mask-len bytes have been produced.
+# Expand RFC 8017 MGF1 blocks (hl=32 SHA-256 or hl=48 SHA-384) into an exact-sized affine strbuf (zero sub interning).
 # local
-def acr_tls_crypto__mgf1_loop(seed: str, mask_len: int, counter: int, acc: str) -> str:
-    if (al_len(acc) >= mask_len):
-        return al_sub(acc, 0, mask_len)
+# !unique: sb: !strbuf
+def acr_tls_crypto__mgf1_loop(hl: int, seed: str, mask_len: int, done: int, counter: int, sb: Strbuf) -> str:
+    if (done >= mask_len):
+        return strbuf_to_str(sb)
     else:
-        return acr_tls_crypto__mgf1_loop(seed, mask_len, al_wrap((counter + 1)), (acc + sha256((seed + acr_tls_crypto__bytes_u32_be(counter)))))
+        mb: Strbuf = strbuf_new(al_wrap((al_len(seed) + 4)))  # !unique
+        mb_2: Strbuf = strbuf_push_str_bang(mb, seed)  # !unique
+        mb_3: Strbuf = strbuf_push_byte_bang(mb_2, ((counter >> 24) & 255))  # !unique
+        mb_4: Strbuf = strbuf_push_byte_bang(mb_3, ((counter >> 16) & 255))  # !unique
+        mb_5: Strbuf = strbuf_push_byte_bang(mb_4, ((counter >> 8) & 255))  # !unique
+        mb_6: Strbuf = strbuf_push_byte_bang(mb_5, (counter & 255))  # !unique
+        block = acr_tls_crypto__tls_hash(hl, strbuf_to_str(mb_6))
+        rem = al_wrap((mask_len - done))
+        if (rem >= hl):
+            sb1: Strbuf = strbuf_push_str_bang(sb, block)  # !unique
+            return acr_tls_crypto__mgf1_loop(hl, seed, mask_len, al_wrap((done + hl)), al_wrap((counter + 1)), sb1)
+        else:
+            sb1: Strbuf = strbuf_push_slice_bang(sb, block, 0, rem)  # !unique
+            return strbuf_to_str(sb1)
+
+# RFC 8017 MGF1 using SHA-256 (hl=32) or SHA-384 (hl=48) with exact pre-sized strbuf output.
+def acr_tls_crypto__mgf1_h(hl: int, seed: str, mask_len: int) -> str:
+    if (not (al_num_eq(hl, 32) or al_num_eq(hl, 48))):
+        raise RuntimeError("Invalid MGF1 hash length")
+    elif ((mask_len < 0) or (mask_len > al_wrap((4294967296 * hl)))):
+        raise RuntimeError("Invalid MGF1 mask length")
+    elif al_num_eq(mask_len, 0):
+        return ""
+    else:
+        return acr_tls_crypto__mgf1_loop(hl, seed, mask_len, 0, 0, strbuf_new(mask_len))
 
 # MGF1 with SHA-256.
-# local
 def acr_tls_crypto__mgf1_sha256(seed: str, mask_len: int) -> str:
-    return acr_tls_crypto__mgf1_loop(seed, mask_len, 0, "")
+    return acr_tls_crypto__mgf1_h(32, seed, mask_len)
 
 # Require a run of zero bytes followed by the PSS 0x01 delimiter.
 # local

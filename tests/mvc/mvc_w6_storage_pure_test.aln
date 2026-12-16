@@ -72,10 +72,87 @@
             (check "token" (equal (header (sc/signeds3request-headers s) "x-amz-security-token") "fixture+/="))
             (check "scope date" (equal (sc/signeds3request-date-stamp s) "20130524")))))))
 
+;; Pad a small non-negative integer to 3 decimal digits for deterministic lexicographic key order.
+(def- pad3 ((n i64)) -> str
+  (cond ((fx< n 10) (cat "00" (str n))) ((fx< n 100) (cat "0" (str n))) (t (str n))))
+
+;; Build n reverse-sorted (key . val) pairs with duplicate keys every 5th slot.
+(def- rev-pairs ((i i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx<= i 0) acc
+    (let* ((k (cat "k" (pad3 (fx/ (fx- i 1) 2))))
+           (v (cat "v" (pad3 (fxmod i 7)))))
+      (rev-pairs (fx- i 1) (cons (cons k v) acc)))))
+
+;; Build n reverse-sorted unique extra headers ("x-h-NNN" . "val").
+(def- rev-hdrs ((i i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx<= i 0) acc
+    (rev-hdrs (fx- i 1) (cons (cons (cat "X-H-" (pad3 i)) (cat "  val  " (str i) "  ")) acc))))
+
+;; Compare ASCII byte strings lexicographically for reference sort parity tests.
+(def- lex-lt ((a str) (b str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len a)) (fx< i (len b)))
+    ((fx>= i (len b)) nil)
+    ((fx= (byte a i) (byte b i)) (lex-lt a b (fx+ i 1)))
+    (t (fx< (byte a i) (byte b i)))))
+
+;; True iff pair list xs is non-decreasing in (key, value) lexicographic order.
+(def- pairs-sorted-p ((xs (list (pair str str)))) -> bool
+  (cond
+    ((or (null xs) (null (cdr xs))) t)
+    (t (let ((a (car xs)) (b (cadr xs)))
+         (and (or (lex-lt (car a) (car b) 0)
+                  (and (equal (car a) (car b))
+                       (or (equal (cdr a) (cdr b)) (lex-lt (cdr a) (cdr b) 0))))
+              (pairs-sorted-p (cdr xs)))))))
+
+;; Reference O(N^2) stable insertion sort to verify exact parity of s3-sort-pairs across edge cases and N=200.
+(def- ref-insert ((p (pair str str)) (xs (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (or (null xs)
+          (lex-lt (car p) (car (car xs)) 0)
+          (and (equal (car p) (car (car xs))) (lex-lt (cdr p) (cdr (car xs)) 0)))
+    (append (reverse acc) (cons p xs))
+    (ref-insert p (cdr xs) (cons (car xs) acc))))
+
+;; Reference insertion sort over a pair list.
+(def- ref-sort ((xs (list (pair str str))) (out (list (pair str str)))) -> (list (pair str str))
+  (if (null xs) out (ref-sort (cdr xs) (ref-insert (car xs) out nil))))
+
+;; Regression P2-CR5: verify stable O(N log N) s3-sort-pairs and s3-sigv4-sign-request parity across edge cases & N=200.
+(def- sort-and-scale-cases () -> bool
+  (let* ((cfg (sc/make-s3signingcfg "https" "s3.amazonaws.com" 443 "examplebucket" nil "us-east-1" "AKIAIOSFODNN7EXAMPLE"
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY" nil))
+         (date "20130524T000000Z")
+         (dup-in (list (cons "b" "2") (cons "a" "2") (cons "a" "1") (cons "a" "1") (cons "b" "1") (cons "a" "0")))
+         (p200 (rev-pairs 200 nil))
+         (s200 (sc/s3-sort-pairs p200))
+         (q128 (rev-pairs 128 nil))
+         (h64 (rev-hdrs 64 nil)))
+    (check "sort empty" (null (sc/s3-sort-pairs nil)))
+    (check "sort 1" (equal (sc/s3-sort-pairs (list (cons "a" "1"))) (list (cons "a" "1"))))
+    (check "sort 2 rev" (equal (sc/s3-sort-pairs (list (cons "b" "1") (cons "a" "2")))
+                          (list (cons "a" "2") (cons "b" "1"))))
+    (check "sort dup keys exact" (equal (sc/s3-sort-pairs dup-in) (ref-sort dup-in nil)))
+    (check "sort N=200 exact parity" (and (fx= (len s200) 200) (pairs-sorted-p s200) (equal s200 (ref-sort p200 nil))))
+    (match (sc/s3-sigv4-sign-request cfg "GET" "big.bin" q128 h64 "" date)
+      ((res/Err e) (error (cat "P2-CR5 128q/64h sign failed: " e)))
+      ((res/Ok signed)
+       (let ((cq (sc/signeds3request-canonical-query signed))
+             (auth (header (sc/signeds3request-headers signed) "authorization")))
+         (and (check "sigv4 128q starts with k000" (string-eq-at cq 0 "k000="))
+              (check "sigv4 64h signed x-h-001 and x-h-064"
+                (and (fx>= (string-find auth "x-h-001" 0) 0) (fx>= (string-find auth "x-h-064" 0) 0)))
+              (match (sc/s3-sigv4-sign-request cfg "GET" "big.bin" (reverse q128) (reverse h64) "" date)
+                ((res/Err e) (error e))
+                ((res/Ok s2)
+                 (check "sigv4 byte-identical regardless of input order"
+                   (and (equal cq (sc/signeds3request-canonical-query s2))
+                        (equal auth (header (sc/signeds3request-headers s2) "authorization"))))))))))))
+
 ;; Return the exact MVC harness success sentinel.
 (def main () -> i64
   (let* ((r (sc/storage-download-resp "application/pdf" "café.pdf" "data")) (h (wt/webresp-headers r)))
-    (mime-cases) (key-cases) (sign-cases)
+    (mime-cases) (key-cases) (sign-cases) (sort-and-scale-cases)
     (check "RFC5987" (equal (header h "content-disposition") "attachment; filename=\"caf__.pdf\"; filename*=UTF-8''caf%C3%A9.pdf"))
     (check "nosniff" (equal (header h "x-content-type-options") "nosniff"))
     (check "sandbox" (equal (header h "content-security-policy") "default-src 'none'; sandbox"))

@@ -483,9 +483,17 @@
         (del-codes a (cdr rs) (mf/plan-add-op (mf/plan-add-pre p (mf/make-ppre t0 (dbt/dbrow-pk r) (mf/dv-int r (mf/RK-VER)) -1 (dbt/DbNull)))
                                 (mf/PDel t0 (dbt/dbrow-pk r)))))))
 
+  ;; Append quoted recovery codes into sb in O(N) using affine !strbuf.
+  (def- codes-json-loop ((cs (list str)) (first bool) (sb !strbuf)) -> str
+    (if (null cs)
+      (strbuf-to-str (strbuf-push-byte! sb 93))
+      (let* (((sb1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+             ((sb2 !strbuf) (strbuf-push-str! sb1 (json/quote-str (car cs)))))
+        (codes-json-loop (cdr cs) nil sb2))))
+
   ;; JSON array of display codes.
-  (def- codes-json ((cs (list str)) (acc str)) -> str
-    (if (null cs) (cat acc "]") (codes-json (cdr cs) (cat acc (if (equal acc "[") "" ",") (json/quote-str (car cs))))))
+  (def- codes-json ((cs (list str))) -> str
+    (codes-json-loop cs t (strbuf-push-byte! (strbuf-new (fx+ 2 (fx* (len cs) 16))) 91)))
 
   ;; Lockout steps 1..3: commit this request's GCRA charge before any evaluation; Ok (row after the charge . X), or
   ;; Err 429 (denied without evaluation, or two lost CAS races) / 503.
@@ -1144,7 +1152,7 @@
                              (n (u-mod u e2 (fx+ (mf/userrow-tgen u) 1) m t (mf/lockout-refund (authsvc-mfa (authrt-svc a)) x (lockout-now ctx)) fg
                                   (if (mf/userrow-ton u) (mf/userrow-fcount u) (fx+ (mf/userrow-fcount u) 1)) gen fg nil))
                              (plan (mf/plan-merge (mf/plan-merge auth (user-cas a u n)) (del-codes a old-rcs (cdr codes))))
-                             (body (cat ",\"recovery_codes\":" (codes-json (car codes) "["))))
+                             (body (cat ",\"recovery_codes\":" (codes-json (car codes)))))
                         (match (priv-batch-a a ctx uid plan t)
                           ((res/Err e) (res/Err (serr e)))
                           ((res/Ok ep) (res/Ok (make-totpbatcha (sid-of ctx) uid fg ep body))))))))))))))
@@ -1203,7 +1211,7 @@
                               (plan (mf/plan-merge (mf/plan-merge (car pf) (user-cas a u n)) (del-codes a old-rcs (cdr codes)))))
                          (match (as/st-finish-run (st a) plan)
                            ((res/Err e) (serr (as/st-sens-status e)))
-                           ((res/Ok _) (jout 200 (cat "{\"ok\":true,\"recovery_codes\":" (codes-json (car codes) "[") "}") nil))))))))))))))))
+                           ((res/Ok _) (jout 200 (cat "{\"ok\":true,\"recovery_codes\":" (codes-json (car codes)) "}") nil))))))))))))))))
 
   ;; POST /auth/factor/remove (kind=totp, or kind=passkey with cred=<pk>): an assurance-2 step-up; the last factor is
   ;; kept under require-mfa; when factor-count reaches 0 the recovery codes go in the same batch (after step 0).

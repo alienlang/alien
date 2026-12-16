@@ -15,7 +15,7 @@
     tls13-derive-hs-secrets tls13-derive-app-secrets tls13-finished-verify word64-add sha512-impl
     ed-expand-secret
     ed-hash-to-scalar p256-decode-public ecdsa-p256-verify-impl p256-scalar-ok ecdsa-p256-public-key-impl
-    ecdsa-p256-sign-impl rsa-pss-sha256-verify-impl rsa-pkcs1-sha256-verify-impl der-wrap der-seq
+    ecdsa-p256-sign-impl mgf1-h mgf1-sha256 rsa-pss-sha256-verify-impl rsa-pkcs1-sha256-verify-impl der-wrap der-seq
     der-bitstring ed25519-oid P256Point)
   (import crypto_scalar25519)
   (import result :as r)
@@ -444,15 +444,35 @@
       ((r/Ok rs) (der-seq (cat (der-uint32-bytes (car rs) 0) (der-uint32-bytes (cdr rs) 0))))
       ((r/Err _) nil)))
 
-  ;; Expand MGF1-SHA256 blocks until exactly mask-len bytes have been produced.
-  (def- mgf1-loop ((seed str) (mask-len i64) (counter i64) (acc str)) -> str
-    (if (fx>= (len acc) mask-len) (sub acc 0 mask-len)
-      (mgf1-loop seed mask-len (fx+ counter 1)
-        (cat acc (sha256 (cat seed (bytes-u32-be counter)))))))
+  ;; Expand RFC 8017 MGF1 blocks (hl=32 SHA-256 or hl=48 SHA-384) into an exact-sized affine strbuf (zero sub interning).
+  (def- mgf1-loop ((hl i64) (seed str) (mask-len i64) (done i64) (counter i64) (sb !strbuf)) -> str
+    (if (fx>= done mask-len)
+      (strbuf-to-str sb)
+      (let* (((mb !strbuf) (strbuf-new (fx+ (len seed) 4)))
+             ((mb !strbuf) (strbuf-push-str! mb seed))
+             ((mb !strbuf) (strbuf-push-byte! mb (fxand (fxshr counter 24) 255)))
+             ((mb !strbuf) (strbuf-push-byte! mb (fxand (fxshr counter 16) 255)))
+             ((mb !strbuf) (strbuf-push-byte! mb (fxand (fxshr counter 8) 255)))
+             ((mb !strbuf) (strbuf-push-byte! mb (fxand counter 255)))
+             (block (tls-hash hl (strbuf-to-str mb)))
+             (rem (fx- mask-len done)))
+        (if (fx>= rem hl)
+          (let (((sb1 !strbuf) (strbuf-push-str! sb block)))
+            (mgf1-loop hl seed mask-len (fx+ done hl) (fx+ counter 1) sb1))
+          (let (((sb1 !strbuf) (strbuf-push-slice! sb block 0 rem)))
+            (strbuf-to-str sb1))))))
+
+  ;; RFC 8017 MGF1 using SHA-256 (hl=32) or SHA-384 (hl=48) with exact pre-sized strbuf output.
+  (def mgf1-h ((hl i64) (seed str) (mask-len i64)) -> str
+    (cond
+      ((not (or (fx= hl 32) (fx= hl 48))) (error "Invalid MGF1 hash length"))
+      ((or (fx< mask-len 0) (fx> mask-len (fx* 4294967296 hl))) (error "Invalid MGF1 mask length"))
+      ((fx= mask-len 0) "")
+      (t (mgf1-loop hl seed mask-len 0 0 (strbuf-new mask-len)))))
 
   ;; MGF1 with SHA-256.
-  (def- mgf1-sha256 ((seed str) (mask-len i64)) -> str
-    (mgf1-loop seed mask-len 0 ""))
+  (def mgf1-sha256 ((seed str) (mask-len i64)) -> str
+    (mgf1-h 32 seed mask-len))
 
   ;; Require a run of zero bytes followed by the PSS 0x01 delimiter.
   (def- pss-db-prefix-ok ((db str) (i i64) (one i64)) -> bool
