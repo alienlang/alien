@@ -53,16 +53,7 @@ private fun xaAirRtPalLibLifecycleState(): Any? {
             listOf(
                 "impl",
                 listOf("static", listOf("ret")),
-                listOf(
-                    "portable",
-                    listOf(
-                        "store-rel",
-                        "i64",
-                        listOf("i64->ptr", listOf("sym-addr", "rt_lib_lifecycle_lock")),
-                        0L,
-                        0L
-                    )
-                )
+                listOf("portable", listOf("\$x48", listOf("sym-addr", "rt_lib_lifecycle_lock"), 0L, 0L))
             )
         ),
         listOf(
@@ -130,10 +121,10 @@ private fun xaAirRtPalLibLifecycleState(): Any? {
                                 listOf("set!", "cur", "nxt")
                             )
                         ),
-                        listOf("store", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_perm_chunk_head")), 0L, 0L),
-                        listOf("store", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_perm_ptr")), 0L, 0L),
-                        listOf("store", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_perm_end")), 0L, 0L),
-                        listOf("store", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_bss_str_cache")), 0L, 0L)
+                        listOf("\$x45", listOf("sym-addr", "rt_perm_chunk_head"), 0L, 0L),
+                        listOf("\$x45", listOf("sym-addr", "rt_perm_ptr"), 0L, 0L),
+                        listOf("\$x45", listOf("sym-addr", "rt_perm_end"), 0L, 0L),
+                        listOf("\$x45", listOf("sym-addr", "rt_bss_str_cache"), 0L, 0L)
                     )
                 )
             )
@@ -198,7 +189,7 @@ private fun xaAirRtPalLibLifecycleState(): Any? {
                             listOf(
                                 "\$x11",
                                 listOf("!=", "ch", 0L),
-                                listOf("store", "i64", listOf("i64->ptr", "slot"), 0L, 0L),
+                                listOf("\$x45", "slot", 0L, 0L),
                                 listOf("call-void", "rt_pal_munmap_raw", "ch", 16384L)
                             )
                         ),
@@ -206,9 +197,9 @@ private fun xaAirRtPalLibLifecycleState(): Any? {
                     )
                 ),
                 listOf("\$x3", listOf("i64->ptr", "sc"), 0L, 0L, 8L, 0L, 24L, 0L, 32L, 0L, 48L, 0L, 56L, 0L),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "sc", 2136L)), 0L, 0L),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "sc", 2144L)), 0L, 0L),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "sc", 2152L)), 0L, 0L)
+                listOf("\$x45", listOf("+", "sc", 2136L), 0L, 0L),
+                listOf("\$x45", listOf("+", "sc", 2144L), 0L, 0L),
+                listOf("\$x45", listOf("+", "sc", 2152L), 0L, 0L)
             )
         )
     )
@@ -260,7 +251,7 @@ private fun xaAirRtPalLibMessagesAndActors(): Any? {
                                             listOf(
                                                 "\$x9",
                                                 listOf("old", listOf("load-acq", "i64", "oh", 0L)),
-                                                listOf("store", "i64", listOf("i64->ptr", "cur"), 0L, "old"),
+                                                listOf("\$x45", "cur", 0L, "old"),
                                                 listOf(
                                                     "let-mv",
                                                     listOf(listOf("o2", "i64"), listOf("ok", "b1")),
@@ -407,7 +398,7 @@ private fun xaAirRtPalLibMessagesAndActors(): Any? {
                                                 "if",
                                                 listOf("==", "prev", 0L),
                                                 listOf("store-rel", "i64", "slot", 0L, "nxt"),
-                                                listOf("store-rel", "i64", listOf("i64->ptr", "prev"), 8L, "nxt")
+                                                listOf("\$x48", "prev", 8L, "nxt")
                                             ),
                                             listOf("break")
                                         )
@@ -505,10 +496,10 @@ private fun xaAirRtPalLibThreadContexts(): Any? {
                         listOf("!=", "eb_tab", 0L),
                         listOf("!=", listOf("\$x6", listOf("+", "tc", 73728L), 0L), 0L)
                     ),
-                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73728L)), 0L, 0L),
-                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73736L)), 0L, 0L),
-                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73744L)), 0L, 0L),
-                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73752L)), 0L, 0L)
+                    listOf("\$x45", listOf("+", "tc", 73728L), 0L, 0L),
+                    listOf("\$x45", listOf("+", "tc", 73736L), 0L, 0L),
+                    listOf("\$x45", listOf("+", "tc", 73744L), 0L, 0L),
+                    listOf("\$x45", listOf("+", "tc", 73752L), 0L, 0L)
                 )
             ),
             listOf(
@@ -518,8 +509,8 @@ private fun xaAirRtPalLibThreadContexts(): Any? {
                     listOf("!=", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 73696L)), 0L), 0L),
                     listOf("!=", listOf("\$x6", listOf("+", "tc", 73704L), 0L), 0L)
                 ),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73696L)), 0L, 0L),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73704L)), 0L, 0L),
+                listOf("\$x45", listOf("+", "tc", 73696L), 0L, 0L),
+                listOf("\$x45", listOf("+", "tc", 73704L), 0L, 0L),
                 listOf(
                     "let",
                     listOf(listOf("hi", "i64", 0L)),
@@ -538,7 +529,7 @@ private fun xaAirRtPalLibThreadContexts(): Any? {
             listOf(
                 "\$x11",
                 listOf("!=", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 70048L)), 0L), 0L),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 70048L)), 0L, 0L),
+                listOf("\$x45", listOf("+", "tc", 70048L), 0L, 0L),
                 listOf("call-void", "rt_lib_err_active_add", -1L)
             ),
             listOf(
@@ -553,13 +544,13 @@ private fun xaAirRtPalLibThreadContexts(): Any? {
                     ),
                     listOf("call-void", "rt_lib_actor_detach", "act")
                 ),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 264L)), 0L, 0L)
+                listOf("\$x45", listOf("+", "tc", 264L), 0L, 0L)
             ),
             listOf(
                 "\$x9",
                 listOf("cur", listOf("\$x6", listOf("+", "tc", 70064L), 0L)),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 70064L)), 0L, 0L),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 74224L)), 0L, 0L),
+                listOf("\$x45", listOf("+", "tc", 70064L), 0L, 0L),
+                listOf("\$x45", listOf("+", "tc", 74224L), 0L, 0L),
                 listOf(
                     "while",
                     listOf("!=", "cur", 0L),
@@ -701,30 +692,18 @@ private fun xaAirRtPalLibThreadContexts(): Any? {
                             listOf("call-void", "rt_pal_munmap_raw", "tc", 131072L),
                             listOf("ret", 0L)
                         ),
-                        listOf("store", "i64", listOf("i64->ptr", "tc"), 0L, "tc"),
-                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 16L)), 0L, "nur"),
-                        listOf(
-                            "store",
-                            "i64",
-                            listOf("i64->ptr", listOf("+", "tc", 24L)),
-                            0L,
-                            listOf("+", "nur", 4194304L)
-                        ),
-                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 32L)), 0L, 4194304L),
-                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 80L)), 0L, 4194304L),
-                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 272L)), 0L, "non_main"),
-                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 320L)), 0L, 3L),
-                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 504L)), 0L, "slim"),
-                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73808L)), 0L, "slim"),
-                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 70136L)), 0L, 1L),
-                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 70016L)), 0L, "nur"),
-                        listOf(
-                            "store",
-                            "i64",
-                            listOf("i64->ptr", listOf("+", "tc", 70024L)),
-                            0L,
-                            listOf("+", "nur", 4194304L)
-                        ),
+                        listOf("\$x45", "tc", 0L, "tc"),
+                        listOf("\$x45", listOf("+", "tc", 16L), 0L, "nur"),
+                        listOf("\$x45", listOf("+", "tc", 24L), 0L, listOf("+", "nur", 4194304L)),
+                        listOf("\$x45", listOf("+", "tc", 32L), 0L, 4194304L),
+                        listOf("\$x45", listOf("+", "tc", 80L), 0L, 4194304L),
+                        listOf("\$x45", listOf("+", "tc", 272L), 0L, "non_main"),
+                        listOf("\$x45", listOf("+", "tc", 320L), 0L, 3L),
+                        listOf("\$x45", listOf("+", "tc", 504L), 0L, "slim"),
+                        listOf("\$x45", listOf("+", "tc", 73808L), 0L, "slim"),
+                        listOf("\$x45", listOf("+", "tc", 70136L), 0L, 1L),
+                        listOf("\$x45", listOf("+", "tc", 70016L), 0L, "nur"),
+                        listOf("\$x45", listOf("+", "tc", 70024L), 0L, listOf("+", "nur", 4194304L)),
                         listOf("ret", "tc")
                     )
                 )
@@ -745,13 +724,7 @@ private fun xaAirRtPalLibThreadContexts(): Any? {
                     listOf("or", listOf("<=", "nur", 0L), listOf("u>", "nur", -4096L)),
                     listOf("call-void", "rt_pal_exit", 1L)
                 ),
-                listOf(
-                    "store-rel",
-                    "i64",
-                    listOf("i64->ptr", listOf("sym-addr", "rt_semi_size")),
-                    0L,
-                    "nursery_bytes"
-                ),
+                listOf("\$x48", listOf("sym-addr", "rt_semi_size"), 0L, "nursery_bytes"),
                 listOf(
                     "let",
                     listOf(listOf("end", "i64", listOf("+", "nur", "nursery_bytes"))),
@@ -764,15 +737,9 @@ private fun xaAirRtPalLibThreadContexts(): Any? {
                     listOf("hp-set", "nur"),
                     listOf("hl-set", "end")
                 ),
-                listOf("store", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_cli_argc")), 0L, "argc"),
-                listOf("store", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_cli_argv")), 0L, "argv"),
-                listOf(
-                    "store",
-                    "i64",
-                    listOf("i64->ptr", listOf("sym-addr", "rt_hash_seed")),
-                    0L,
-                    -7046029254386353131L
-                ),
+                listOf("\$x45", listOf("sym-addr", "rt_cli_argc"), 0L, "argc"),
+                listOf("\$x45", listOf("sym-addr", "rt_cli_argv"), 0L, "argv"),
+                listOf("\$x45", listOf("sym-addr", "rt_hash_seed"), 0L, -7046029254386353131L),
                 listOf(
                     "let",
                     listOf(listOf("tab", "i64", listOf("call", "rt_pal_mmap_anon_raw", 135168L))),
@@ -781,12 +748,11 @@ private fun xaAirRtPalLibThreadContexts(): Any? {
                         listOf("or", listOf("<=", "tab", 0L), listOf("u>", "tab", -4096L)),
                         listOf("call-void", "rt_pal_exit", 1L)
                     ),
-                    listOf("store", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_sym_buckets")), 0L, "tab")
+                    listOf("\$x45", listOf("sym-addr", "rt_sym_buckets"), 0L, "tab")
                 ),
                 listOf(
-                    "store",
-                    "i64",
-                    listOf("i64->ptr", listOf("sym-addr", "rt_val_empty_str")),
+                    "\$x45",
+                    listOf("sym-addr", "rt_val_empty_str"),
                     0L,
                     listOf("+", listOf("sym-addr", "rt_str_empty"), 2L)
                 ),
@@ -804,7 +770,7 @@ private fun xaAirRtPalLibThreadContexts(): Any? {
                             )
                         )
                     ),
-                    listOf("store", "val", listOf("i64->ptr", listOf("sym-addr", "rt_val_t")), 0L, "tv")
+                    listOf("\$x50", listOf("sym-addr", "rt_val_t"), 0L, "tv")
                 ),
                 listOf("tc-store", "ffi-saved-hp", listOf("hp-get")),
                 listOf("tc-store", "ffi-saved-hl", listOf("hl-get")),
@@ -824,13 +790,7 @@ private fun xaAirRtPalLibInitAndRollback(): Any? {
             "->",
             null,
             listOf("attrs", "noguard"),
-            listOf(
-                "store",
-                "i64",
-                listOf("i64->ptr", listOf("sym-addr", "rt_hash_seed")),
-                0L,
-                -7046029254386353131L
-            ),
+            listOf("\$x45", listOf("sym-addr", "rt_hash_seed"), 0L, -7046029254386353131L),
             listOf(
                 "let",
                 listOf(listOf("tab", "i64", listOf("call", "rt_pal_mmap_anon_raw", 135168L))),
@@ -839,12 +799,11 @@ private fun xaAirRtPalLibInitAndRollback(): Any? {
                     listOf("or", listOf("<=", "tab", 0L), listOf("u>", "tab", -4096L)),
                     listOf("progn", listOf("call-void", "rt_gc_oom"), listOf("ret"))
                 ),
-                listOf("store", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_sym_buckets")), 0L, "tab")
+                listOf("\$x45", listOf("sym-addr", "rt_sym_buckets"), 0L, "tab")
             ),
             listOf(
-                "store",
-                "i64",
-                listOf("i64->ptr", listOf("sym-addr", "rt_val_empty_str")),
+                "\$x45",
+                listOf("sym-addr", "rt_val_empty_str"),
                 0L,
                 listOf("+", listOf("sym-addr", "rt_str_empty"), 2L)
             ),
@@ -862,7 +821,7 @@ private fun xaAirRtPalLibInitAndRollback(): Any? {
                         )
                     )
                 ),
-                listOf("store", "val", listOf("i64->ptr", listOf("sym-addr", "rt_val_t")), 0L, "tv")
+                listOf("\$x50", listOf("sym-addr", "rt_val_t"), 0L, "tv")
             ),
             listOf("call-void", "xa_init_program"),
             listOf("call-void", "rt_freeze_const_globals")
@@ -893,13 +852,13 @@ private fun xaAirRtPalLibInitAndRollback(): Any? {
                             listOf("!=", "sb", 0L),
                             listOf(
                                 "progn",
-                                listOf("store", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_sym_buckets")), 0L, 0L),
+                                listOf("\$x45", listOf("sym-addr", "rt_sym_buckets"), 0L, 0L),
                                 listOf("call-void", "rt_pal_munmap_raw", "sb", 135168L)
                             )
                         )
                     ),
-                    listOf("store", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_ffi_state_root")), 0L, 7L),
-                    listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_const_frozen")), 0L, 0L),
+                    listOf("\$x45", listOf("sym-addr", "rt_ffi_state_root"), 0L, 7L),
+                    listOf("\$x48", listOf("sym-addr", "rt_const_frozen"), 0L, 0L),
                     listOf("call-void", "rt_lib_free_orphans_raw"),
                     listOf("call-void", "rt_lib_free_perm_slabs"),
                     listOf(
@@ -1106,32 +1065,25 @@ private fun xaAirRtPalLibInitAndAttach(): Any? {
                                     listOf(
                                         "progn",
                                         listOf(
-                                            "store",
-                                            "i64",
-                                            listOf("i64->ptr", listOf("sym-addr", "rt_lib_init_owner")),
+                                            "\$x45",
+                                            listOf("sym-addr", "rt_lib_init_owner"),
                                             0L,
                                             listOf("call-ext-raw", "pthread_self", 0L)
                                         ),
-                                        listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_init_state")), 0L, 2L),
+                                        listOf("\$x48", listOf("sym-addr", "rt_lib_init_state"), 0L, 2L),
                                         listOf("call-void", "rt_lib_lock_release"),
                                         listOf(
                                             "\$x9",
                                             listOf("rc", listOf("call", "rt_lib_do_init")),
                                             listOf("call-void", "rt_lib_lock_acquire"),
-                                            listOf("store", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_init_owner")), 0L, 0L),
+                                            listOf("\$x45", listOf("sym-addr", "rt_lib_init_owner"), 0L, 0L),
                                             listOf(
                                                 "if",
                                                 listOf("==", "rc", 0L),
                                                 listOf(
                                                     "progn",
-                                                    listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_const_frozen")), 0L, 1L),
-                                                    listOf(
-                                                        "store-rel",
-                                                        "i64",
-                                                        listOf("i64->ptr", listOf("sym-addr", "rt_multicore_active")),
-                                                        0L,
-                                                        1L
-                                                    ),
+                                                    listOf("\$x48", listOf("sym-addr", "rt_const_frozen"), 0L, 1L),
+                                                    listOf("\$x48", listOf("sym-addr", "rt_multicore_active"), 0L, 1L),
                                                     listOf(
                                                         "store",
                                                         "i8",
@@ -1139,12 +1091,11 @@ private fun xaAirRtPalLibInitAndAttach(): Any? {
                                                         0L,
                                                         listOf("trunc", "i8", 0L)
                                                     ),
-                                                    listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_init_state")), 0L, 1L)
+                                                    listOf("\$x48", listOf("sym-addr", "rt_lib_init_state"), 0L, 1L)
                                                 ),
                                                 listOf(
-                                                    "store-rel",
-                                                    "i64",
-                                                    listOf("i64->ptr", listOf("sym-addr", "rt_lib_init_state")),
+                                                    "\$x48",
+                                                    listOf("sym-addr", "rt_lib_init_state"),
                                                     0L,
                                                     listOf("if", listOf("==", "rc", -4L), 0L, "rc")
                                                 )
@@ -1452,7 +1403,7 @@ private fun xaAirRtPalLibDetachAndStopCheck(): Any? {
                 listOf("static", listOf("ret")),
                 listOf(
                     "linux",
-                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 70072L)), 0L, 1L),
+                    listOf("\$x45", listOf("+", "tc", 70072L), 0L, 1L),
                     listOf(
                         "if",
                         listOf(
@@ -1623,7 +1574,7 @@ private fun xaAirRtPalLibWakeAndEvict(): Any? {
                             ),
                             listOf("set!", "b", listOf("+", "b", 1L))
                         ),
-                        listOf("store-rel", "i64", listOf("i64->ptr", "alp"), 0L, 0L)
+                        listOf("\$x48", "alp", 0L, 0L)
                     ),
                     listOf("ret")
                 ),
@@ -1663,7 +1614,7 @@ private fun xaAirRtPalLibWakeAndEvict(): Any? {
                             ),
                             listOf("set!", "b", listOf("+", "b", 1L))
                         ),
-                        listOf("store-rel", "i64", listOf("i64->ptr", "alp"), 0L, 0L)
+                        listOf("\$x48", "alp", 0L, 0L)
                     ),
                     listOf("ret")
                 ),
@@ -1703,7 +1654,7 @@ private fun xaAirRtPalLibWakeAndEvict(): Any? {
                             ),
                             listOf("set!", "b", listOf("+", "b", 1L))
                         ),
-                        listOf("store-rel", "i64", listOf("i64->ptr", "alp"), 0L, 0L)
+                        listOf("\$x48", "alp", 0L, 0L)
                     ),
                     listOf("ret")
                 ),
@@ -1747,13 +1698,7 @@ private fun xaAirRtPalLibWakeAndEvict(): Any? {
                                             "\$x11",
                                             "ok",
                                             listOf("sys-void", "shutdown", listOf("-", "cur", 1L), 2L),
-                                            listOf(
-                                                "store-rel",
-                                                "i64",
-                                                listOf("i64->ptr", "sp"),
-                                                0L,
-                                                listOf("or", "cur", listOf("shl", 1L, 41L))
-                                            )
+                                            listOf("\$x48", "sp", 0L, listOf("or", "cur", listOf("shl", 1L, 41L)))
                                         )
                                     )
                                 )
@@ -1790,13 +1735,7 @@ private fun xaAirRtPalLibWakeAndEvict(): Any? {
                                             "\$x11",
                                             "ok",
                                             listOf("sys-void", "shutdown", listOf("-", "cur", 1L), 2L),
-                                            listOf(
-                                                "store-rel",
-                                                "i64",
-                                                listOf("i64->ptr", "sp"),
-                                                0L,
-                                                listOf("or", "cur", listOf("shl", 1L, 41L))
-                                            )
+                                            listOf("\$x48", "sp", 0L, listOf("or", "cur", listOf("shl", 1L, 41L)))
                                         )
                                     )
                                 )
@@ -1833,13 +1772,7 @@ private fun xaAirRtPalLibWakeAndEvict(): Any? {
                                             "\$x11",
                                             "ok",
                                             listOf("sys-void", "shutdown", listOf("-", "cur", 1L), 2L),
-                                            listOf(
-                                                "store-rel",
-                                                "i64",
-                                                listOf("i64->ptr", "sp"),
-                                                0L,
-                                                listOf("or", "cur", listOf("shl", 1L, 41L))
-                                            )
+                                            listOf("\$x48", "sp", 0L, listOf("or", "cur", listOf("shl", 1L, 41L)))
                                         )
                                     )
                                 )
@@ -2042,8 +1975,8 @@ private fun xaAirRtPalLibReapAndFree(): Any? {
                     0L
                 ),
                 listOf("set!", "cur", listOf("load", "i64", listOf("i64->ptr", "hd"), 0L)),
-                listOf("store", "i64", listOf("i64->ptr", "hd"), 0L, 0L),
-                listOf("store", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_msg_slab_cnt")), 0L, 0L),
+                listOf("\$x45", "hd", 0L, 0L),
+                listOf("\$x45", listOf("sym-addr", "rt_msg_slab_cnt"), 0L, 0L),
                 listOf(
                     "while",
                     listOf("!=", "cur", 0L),
@@ -2080,11 +2013,10 @@ private fun xaAirRtPalLibReapAndFree(): Any? {
                             "cur",
                             listOf("load", "i64", listOf("i64->ptr", "hd"), 0L)
                         ),
-                        listOf("store", "i64", listOf("i64->ptr", "hd"), 0L, 0L),
+                        listOf("\$x45", "hd", 0L, 0L),
                         listOf(
-                            "store",
-                            "i64",
-                            listOf("i64->ptr", listOf("+", listOf("sym-addr", "rt_xf_blk_cnt"), listOf("shl", "cls", 3L))),
+                            "\$x45",
+                            listOf("+", listOf("sym-addr", "rt_xf_blk_cnt"), listOf("shl", "cls", 3L)),
                             0L,
                             0L
                         ),
@@ -2127,7 +2059,7 @@ private fun xaAirRtPalLibStopPool(): Any? {
                         "i",
                         0L
                     ),
-                    listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_stop")), 0L, 1L),
+                    listOf("\$x48", listOf("sym-addr", "rt_pool_stop"), 0L, 1L),
                     listOf("xadd", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_wake_seq")), 0L, 1L),
                     listOf(
                         "sys-void",
@@ -2164,9 +2096,9 @@ private fun xaAirRtPalLibStopPool(): Any? {
                         ),
                         listOf("set!", "i", listOf("+", "i", 1L))
                     ),
-                    listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_nworkers")), 0L, 0L),
-                    listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_inited")), 0L, 0L),
-                    listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_stop")), 0L, 0L)
+                    listOf("\$x48", listOf("sym-addr", "rt_pool_nworkers"), 0L, 0L),
+                    listOf("\$x48", listOf("sym-addr", "rt_pool_inited"), 0L, 0L),
+                    listOf("\$x48", listOf("sym-addr", "rt_pool_stop"), 0L, 0L)
                 )
             ),
             listOf(
@@ -2176,7 +2108,7 @@ private fun xaAirRtPalLibStopPool(): Any? {
                     listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_l0_scratch")), 0L)
                 ),
                 listOf("call-void", "rt_lib_free_scratch", "sc"),
-                listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_l0_scratch")), 0L, 0L)
+                listOf("\$x48", listOf("sym-addr", "rt_pool_l0_scratch"), 0L, 0L)
             ),
             listOf("call-void", "rt_lib_free_msg_slabs"),
             listOf("call-void", "rt_lib_free_xf_blks"),
@@ -2197,7 +2129,7 @@ private fun xaAirRtPalLibStopPool(): Any? {
                         "i",
                         0L
                     ),
-                    listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_stop")), 0L, 1L),
+                    listOf("\$x48", listOf("sym-addr", "rt_pool_stop"), 0L, 1L),
                     listOf("xadd", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_wake_seq")), 0L, 1L),
                     listOf("call-void", "rt_pal_futex_wake", listOf("sym-addr", "rt_pool_wake_seq"), 2147483647L),
                     listOf("\$x15", listOf(">", "nw", 8L), "nw", 8L),
@@ -2225,9 +2157,9 @@ private fun xaAirRtPalLibStopPool(): Any? {
                         ),
                         listOf("set!", "i", listOf("+", "i", 1L))
                     ),
-                    listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_nworkers")), 0L, 0L),
-                    listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_inited")), 0L, 0L),
-                    listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_stop")), 0L, 0L)
+                    listOf("\$x48", listOf("sym-addr", "rt_pool_nworkers"), 0L, 0L),
+                    listOf("\$x48", listOf("sym-addr", "rt_pool_inited"), 0L, 0L),
+                    listOf("\$x48", listOf("sym-addr", "rt_pool_stop"), 0L, 0L)
                 )
             ),
             listOf(
@@ -2237,7 +2169,7 @@ private fun xaAirRtPalLibStopPool(): Any? {
                     listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_l0_scratch")), 0L)
                 ),
                 listOf("call-void", "rt_lib_free_scratch", "sc"),
-                listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_l0_scratch")), 0L, 0L)
+                listOf("\$x48", listOf("sym-addr", "rt_pool_l0_scratch"), 0L, 0L)
             ),
             listOf("call-void", "rt_lib_free_msg_slabs"),
             listOf("call-void", "rt_lib_free_xf_blks"),
@@ -2258,7 +2190,7 @@ private fun xaAirRtPalLibStopPool(): Any? {
                         "i",
                         0L
                     ),
-                    listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_stop")), 0L, 1L),
+                    listOf("\$x48", listOf("sym-addr", "rt_pool_stop"), 0L, 1L),
                     listOf("xadd", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_wake_seq")), 0L, 1L),
                     listOf(
                         "sys-void",
@@ -2295,9 +2227,9 @@ private fun xaAirRtPalLibStopPool(): Any? {
                         ),
                         listOf("set!", "i", listOf("+", "i", 1L))
                     ),
-                    listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_nworkers")), 0L, 0L),
-                    listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_inited")), 0L, 0L),
-                    listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_stop")), 0L, 0L)
+                    listOf("\$x48", listOf("sym-addr", "rt_pool_nworkers"), 0L, 0L),
+                    listOf("\$x48", listOf("sym-addr", "rt_pool_inited"), 0L, 0L),
+                    listOf("\$x48", listOf("sym-addr", "rt_pool_stop"), 0L, 0L)
                 )
             ),
             listOf(
@@ -2307,7 +2239,7 @@ private fun xaAirRtPalLibStopPool(): Any? {
                     listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_l0_scratch")), 0L)
                 ),
                 listOf("call-void", "rt_lib_free_scratch", "sc"),
-                listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_l0_scratch")), 0L, 0L)
+                listOf("\$x48", listOf("sym-addr", "rt_pool_l0_scratch"), 0L, 0L)
             ),
             listOf("call-void", "rt_lib_free_msg_slabs"),
             listOf("call-void", "rt_lib_free_xf_blks"),
@@ -2319,210 +2251,213 @@ private fun xaAirRtPalLibStopPool(): Any? {
 
 // Stop and join library actor threads before teardown.
 private fun xaAirRtPalLibStopThreads(): Any? {
-    return listOf(listOf(
-        "routine",
-        "rt_lib_stop_threads",
-        null,
-        "->",
-        listOf("i64"),
-        listOf("attrs", "noguard", "no-tc"),
+    return listOf(
         listOf(
-            "impl",
-            listOf("static", listOf("ret", 0L)),
+            "routine",
+            "rt_lib_stop_threads",
+            null,
+            "->",
+            listOf("i64"),
+            listOf("attrs", "noguard", "no-tc"),
             listOf(
-                "linux",
-                listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_stopping")), 0L, 1L),
-                listOf("call-void", "rt_lib_wake_actors"),
+                "impl",
+                listOf("static", listOf("ret", 0L)),
                 listOf(
-                    "\$x9",
+                    "linux",
+                    listOf("\$x48", listOf("sym-addr", "rt_lib_stopping"), 0L, 1L),
+                    listOf("call-void", "rt_lib_wake_actors"),
                     listOf(
-                        "lfd",
-                        listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_listen_fd")), 0L)
-                    ),
-                    listOf("if", listOf(">=", "lfd", 0L), listOf("sys-void", "shutdown", "lfd", 2L))
-                ),
-                listOf("call-void", "rt_lib_evict_handshakes"),
-                listOf(
-                    "\$x9",
-                    listOf("waited", 0L, "ts", listOf("ptr->i64", listOf("alloca", 16L))),
-                    listOf("\$x3", listOf("i64->ptr", "ts"), 0L, 0L, 8L, 1000000L),
-                    listOf(
-                        "while",
+                        "\$x9",
                         listOf(
-                            "!=",
-                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_thr_live")), 0L),
-                            0L
+                            "lfd",
+                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_listen_fd")), 0L)
+                        ),
+                        listOf("if", listOf(">=", "lfd", 0L), listOf("sys-void", "shutdown", "lfd", 2L))
+                    ),
+                    listOf("call-void", "rt_lib_evict_handshakes"),
+                    listOf(
+                        "\$x9",
+                        listOf("waited", 0L, "ts", listOf("ptr->i64", listOf("alloca", 16L))),
+                        listOf("\$x3", listOf("i64->ptr", "ts"), 0L, 0L, 8L, 1000000L),
+                        listOf(
+                            "while",
+                            listOf(
+                                "!=",
+                                listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_thr_live")), 0L),
+                                0L
+                            ),
+                            listOf(
+                                "\$x11",
+                                listOf(">=", "waited", 5000L),
+                                listOf("\$x48", listOf("sym-addr", "rt_lib_stopping"), 0L, 0L),
+                                listOf("ret", -1L)
+                            ),
+                            listOf(
+                                "\$x13",
+                                listOf("and", "waited", 63L),
+                                listOf(
+                                    "progn",
+                                    listOf("call-void", "rt_lib_wake_actors"),
+                                    listOf("call-void", "rt_lib_evict_handshakes")
+                                )
+                            ),
+                            listOf("sys-void", "nanosleep", "ts", 0L),
+                            listOf("set!", "waited", listOf("+", "waited", 1L))
+                        )
+                    ),
+                    listOf("call-void", "rt_lib_reap_all"),
+                    listOf(
+                        "\$x9",
+                        listOf(
+                            "lfd2",
+                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_listen_fd")), 0L)
                         ),
                         listOf(
                             "\$x11",
-                            listOf(">=", "waited", 5000L),
-                            listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_stopping")), 0L, 0L),
-                            listOf("ret", -1L)
-                        ),
+                            listOf(">=", "lfd2", 0L),
+                            listOf("\$x48", listOf("sym-addr", "rt_listen_fd"), 0L, -1L),
+                            listOf("sys-void", "close", "lfd2")
+                        )
+                    ),
+                    listOf("call-void", "rt_lib_stop_pool"),
+                    listOf("\$x48", listOf("sym-addr", "rt_lib_stopping"), 0L, 0L),
+                    listOf("ret", 0L)
+                ),
+                listOf(
+                    "apple",
+                    listOf("\$x48", listOf("sym-addr", "rt_lib_stopping"), 0L, 1L),
+                    listOf("call-void", "rt_lib_wake_actors"),
+                    listOf(
+                        "\$x9",
                         listOf(
-                            "\$x13",
-                            listOf("and", "waited", 63L),
+                            "lfd",
+                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_listen_fd")), 0L)
+                        ),
+                        listOf("if", listOf(">=", "lfd", 0L), listOf("sys-void", "shutdown", "lfd", 2L))
+                    ),
+                    listOf("call-void", "rt_lib_evict_handshakes"),
+                    listOf(
+                        "\$x9",
+                        listOf("waited", 0L, "ts", listOf("ptr->i64", listOf("alloca", 16L))),
+                        listOf("\$x3", listOf("i64->ptr", "ts"), 0L, 0L, 8L, 1000000L),
+                        listOf(
+                            "while",
                             listOf(
-                                "progn",
-                                listOf("call-void", "rt_lib_wake_actors"),
-                                listOf("call-void", "rt_lib_evict_handshakes")
-                            )
-                        ),
-                        listOf("sys-void", "nanosleep", "ts", 0L),
-                        listOf("set!", "waited", listOf("+", "waited", 1L))
-                    )
-                ),
-                listOf("call-void", "rt_lib_reap_all"),
-                listOf(
-                    "\$x9",
-                    listOf(
-                        "lfd2",
-                        listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_listen_fd")), 0L)
+                                "!=",
+                                listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_thr_live")), 0L),
+                                0L
+                            ),
+                            listOf(
+                                "\$x11",
+                                listOf(">=", "waited", 5000L),
+                                listOf("\$x48", listOf("sym-addr", "rt_lib_stopping"), 0L, 0L),
+                                listOf("ret", -1L)
+                            ),
+                            listOf(
+                                "\$x13",
+                                listOf("and", "waited", 63L),
+                                listOf(
+                                    "progn",
+                                    listOf("call-void", "rt_lib_wake_actors"),
+                                    listOf("call-void", "rt_lib_evict_handshakes")
+                                )
+                            ),
+                            listOf("sys-void", "nanosleep", "ts", 0L),
+                            listOf("set!", "waited", listOf("+", "waited", 1L))
+                        )
                     ),
+                    listOf("call-void", "rt_lib_reap_all"),
                     listOf(
-                        "\$x11",
-                        listOf(">=", "lfd2", 0L),
-                        listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_listen_fd")), 0L, -1L),
-                        listOf("sys-void", "close", "lfd2")
-                    )
-                ),
-                listOf("call-void", "rt_lib_stop_pool"),
-                listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_stopping")), 0L, 0L),
-                listOf("ret", 0L)
-            ),
-            listOf(
-                "apple",
-                listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_stopping")), 0L, 1L),
-                listOf("call-void", "rt_lib_wake_actors"),
-                listOf(
-                    "\$x9",
-                    listOf(
-                        "lfd",
-                        listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_listen_fd")), 0L)
-                    ),
-                    listOf("if", listOf(">=", "lfd", 0L), listOf("sys-void", "shutdown", "lfd", 2L))
-                ),
-                listOf("call-void", "rt_lib_evict_handshakes"),
-                listOf(
-                    "\$x9",
-                    listOf("waited", 0L, "ts", listOf("ptr->i64", listOf("alloca", 16L))),
-                    listOf("\$x3", listOf("i64->ptr", "ts"), 0L, 0L, 8L, 1000000L),
-                    listOf(
-                        "while",
+                        "\$x9",
                         listOf(
-                            "!=",
-                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_thr_live")), 0L),
-                            0L
+                            "lfd2",
+                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_listen_fd")), 0L)
                         ),
                         listOf(
                             "\$x11",
-                            listOf(">=", "waited", 5000L),
-                            listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_stopping")), 0L, 0L),
-                            listOf("ret", -1L)
-                        ),
+                            listOf(">=", "lfd2", 0L),
+                            listOf("\$x48", listOf("sym-addr", "rt_listen_fd"), 0L, -1L),
+                            listOf("sys-void", "close", "lfd2")
+                        )
+                    ),
+                    listOf("call-void", "rt_lib_stop_pool"),
+                    listOf("\$x48", listOf("sym-addr", "rt_lib_stopping"), 0L, 0L),
+                    listOf("ret", 0L)
+                ),
+                listOf(
+                    "android",
+                    listOf("\$x48", listOf("sym-addr", "rt_lib_stopping"), 0L, 1L),
+                    listOf("call-void", "rt_lib_wake_actors"),
+                    listOf(
+                        "\$x9",
                         listOf(
-                            "\$x13",
-                            listOf("and", "waited", 63L),
+                            "lfd",
+                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_listen_fd")), 0L)
+                        ),
+                        listOf("if", listOf(">=", "lfd", 0L), listOf("sys-void", "shutdown", "lfd", 2L))
+                    ),
+                    listOf("call-void", "rt_lib_evict_handshakes"),
+                    listOf(
+                        "\$x9",
+                        listOf("waited", 0L, "ts", listOf("ptr->i64", listOf("alloca", 16L))),
+                        listOf("\$x3", listOf("i64->ptr", "ts"), 0L, 0L, 8L, 1000000L),
+                        listOf(
+                            "while",
                             listOf(
-                                "progn",
-                                listOf("call-void", "rt_lib_wake_actors"),
-                                listOf("call-void", "rt_lib_evict_handshakes")
-                            )
-                        ),
-                        listOf("sys-void", "nanosleep", "ts", 0L),
-                        listOf("set!", "waited", listOf("+", "waited", 1L))
-                    )
-                ),
-                listOf("call-void", "rt_lib_reap_all"),
-                listOf(
-                    "\$x9",
-                    listOf(
-                        "lfd2",
-                        listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_listen_fd")), 0L)
+                                "!=",
+                                listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_thr_live")), 0L),
+                                0L
+                            ),
+                            listOf(
+                                "\$x11",
+                                listOf(">=", "waited", 5000L),
+                                listOf("\$x48", listOf("sym-addr", "rt_lib_stopping"), 0L, 0L),
+                                listOf("ret", -1L)
+                            ),
+                            listOf(
+                                "\$x13",
+                                listOf("and", "waited", 63L),
+                                listOf(
+                                    "progn",
+                                    listOf("call-void", "rt_lib_wake_actors"),
+                                    listOf("call-void", "rt_lib_evict_handshakes")
+                                )
+                            ),
+                            listOf("sys-void", "nanosleep", "ts", 0L),
+                            listOf("set!", "waited", listOf("+", "waited", 1L))
+                        )
                     ),
+                    listOf("call-void", "rt_lib_reap_all"),
                     listOf(
-                        "\$x11",
-                        listOf(">=", "lfd2", 0L),
-                        listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_listen_fd")), 0L, -1L),
-                        listOf("sys-void", "close", "lfd2")
-                    )
-                ),
-                listOf("call-void", "rt_lib_stop_pool"),
-                listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_stopping")), 0L, 0L),
-                listOf("ret", 0L)
-            ),
-            listOf(
-                "android",
-                listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_stopping")), 0L, 1L),
-                listOf("call-void", "rt_lib_wake_actors"),
-                listOf(
-                    "\$x9",
-                    listOf(
-                        "lfd",
-                        listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_listen_fd")), 0L)
-                    ),
-                    listOf("if", listOf(">=", "lfd", 0L), listOf("sys-void", "shutdown", "lfd", 2L))
-                ),
-                listOf("call-void", "rt_lib_evict_handshakes"),
-                listOf(
-                    "\$x9",
-                    listOf("waited", 0L, "ts", listOf("ptr->i64", listOf("alloca", 16L))),
-                    listOf("\$x3", listOf("i64->ptr", "ts"), 0L, 0L, 8L, 1000000L),
-                    listOf(
-                        "while",
+                        "\$x9",
                         listOf(
-                            "!=",
-                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_thr_live")), 0L),
-                            0L
+                            "lfd2",
+                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_listen_fd")), 0L)
                         ),
                         listOf(
                             "\$x11",
-                            listOf(">=", "waited", 5000L),
-                            listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_stopping")), 0L, 0L),
-                            listOf("ret", -1L)
-                        ),
-                        listOf(
-                            "\$x13",
-                            listOf("and", "waited", 63L),
-                            listOf(
-                                "progn",
-                                listOf("call-void", "rt_lib_wake_actors"),
-                                listOf("call-void", "rt_lib_evict_handshakes")
-                            )
-                        ),
-                        listOf("sys-void", "nanosleep", "ts", 0L),
-                        listOf("set!", "waited", listOf("+", "waited", 1L))
-                    )
-                ),
-                listOf("call-void", "rt_lib_reap_all"),
-                listOf(
-                    "\$x9",
-                    listOf(
-                        "lfd2",
-                        listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_listen_fd")), 0L)
+                            listOf(">=", "lfd2", 0L),
+                            listOf("\$x48", listOf("sym-addr", "rt_listen_fd"), 0L, -1L),
+                            listOf("sys-void", "close", "lfd2")
+                        )
                     ),
-                    listOf(
-                        "\$x11",
-                        listOf(">=", "lfd2", 0L),
-                        listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_listen_fd")), 0L, -1L),
-                        listOf("sys-void", "close", "lfd2")
-                    )
+                    listOf("call-void", "rt_lib_stop_pool"),
+                    listOf("\$x48", listOf("sym-addr", "rt_lib_stopping"), 0L, 0L),
+                    listOf("ret", 0L)
                 ),
-                listOf("call-void", "rt_lib_stop_pool"),
-                listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_stopping")), 0L, 0L),
-                listOf("ret", 0L)
-            ),
-            listOf("portable", listOf("ret", 0L))
+                listOf("portable", listOf("ret", 0L))
+            )
+        ),
+        listOf(
+            "routine",
+            "rt_lib_stop_threads_nopar",
+            null,
+            "->",
+            listOf("i64"),
+            listOf("attrs", "noguard", "no-tc"),
+            listOf("ret", 0L)
         )
-    ), listOf(
-        "routine",
-        "rt_lib_stop_threads_nopar",
-        null,
-        "->",
-        listOf("i64"),
-        listOf("attrs", "noguard", "no-tc"),
-        listOf("ret", 0L)
-    ))
+    )
 }
 
 // Finish library shutdown and retrieve the current error string.
@@ -2560,7 +2495,7 @@ private fun xaAirRtPalLibShutdownAndError(): Any? {
                             listOf("==", "st", 0L),
                             listOf(
                                 "progn",
-                                listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_init_state")), 0L, -2L),
+                                listOf("\$x48", listOf("sym-addr", "rt_lib_init_state"), 0L, -2L),
                                 listOf("call-void", "rt_lib_lock_release"),
                                 listOf("ret", 0L)
                             )
@@ -2585,14 +2520,14 @@ private fun xaAirRtPalLibShutdownAndError(): Any? {
                                 ),
                                 listOf("progn", listOf("call-void", "rt_lib_lock_release"), listOf("ret", -1L))
                             ),
-                            listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_init_state")), 0L, -2L),
+                            listOf("\$x48", listOf("sym-addr", "rt_lib_init_state"), 0L, -2L),
                             listOf("call-void", "rt_lib_lock_release"),
                             listOf("ret", 0L)
                         ),
                         listOf(
                             "\$x11",
                             listOf("==", "st", -3L),
-                            listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_init_state")), 0L, 4L),
+                            listOf("\$x48", listOf("sym-addr", "rt_lib_init_state"), 0L, 4L),
                             listOf("call-void", "rt_lib_lock_release"),
                             listOf(
                                 "\$x9",
@@ -2601,11 +2536,11 @@ private fun xaAirRtPalLibShutdownAndError(): Any? {
                                 listOf(
                                     "\$x11",
                                     listOf("!=", "frc", 0L),
-                                    listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_init_state")), 0L, -3L),
+                                    listOf("\$x48", listOf("sym-addr", "rt_lib_init_state"), 0L, -3L),
                                     listOf("call-void", "rt_lib_lock_release"),
                                     listOf("ret", -1L)
                                 ),
-                                listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_init_state")), 0L, -2L),
+                                listOf("\$x48", listOf("sym-addr", "rt_lib_init_state"), 0L, -2L),
                                 listOf("call-void", "rt_lib_release_globals"),
                                 listOf("call-void", "rt_lib_lock_release"),
                                 listOf("ret", 0L)
@@ -2625,7 +2560,7 @@ private fun xaAirRtPalLibShutdownAndError(): Any? {
                             ),
                             listOf("progn", listOf("call-void", "rt_lib_lock_release"), listOf("ret", -1L))
                         ),
-                        listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_init_state")), 0L, 3L),
+                        listOf("\$x48", listOf("sym-addr", "rt_lib_init_state"), 0L, 3L),
                         listOf("call-void", "rt_lib_lock_release")
                     ),
                     listOf(
@@ -2643,12 +2578,12 @@ private fun xaAirRtPalLibShutdownAndError(): Any? {
                                     0L
                                 )
                             ),
-                            listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_init_state")), 0L, 1L),
+                            listOf("\$x48", listOf("sym-addr", "rt_lib_init_state"), 0L, 1L),
                             listOf("call-void", "rt_lib_lock_release"),
                             listOf("ret", -1L)
                         )
                     ),
-                    listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_init_state")), 0L, -2L),
+                    listOf("\$x48", listOf("sym-addr", "rt_lib_init_state"), 0L, -2L),
                     listOf(
                         "let",
                         listOf(
@@ -2770,7 +2705,7 @@ private fun xaAirRtPalFfiHandlesRw(): Any? {
                 "\$x8",
                 listOf("tc", listOf("tc-load", "base"), "bm", listOf("\$x6", listOf("+", "tc", 73704L), 0L)),
                 listOf("if", listOf("==", "bm", 0L), listOf("ret")),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73704L)), 0L, 0L),
+                listOf("\$x45", listOf("+", "tc", 73704L), 0L, 0L),
                 listOf(
                     "\$x9",
                     listOf("lm", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 73696L)), 0L), "i", 0L),
@@ -2791,22 +2726,16 @@ private fun xaAirRtPalFfiHandlesRw(): Any? {
                                 listOf(
                                     "\$x9",
                                     listOf("prev", listOf("load", "i64", listOf("i64->ptr", "sb"), 0L)),
-                                    listOf("store", "val", listOf("i64->ptr", "sb"), 0L, listOf(null)),
+                                    listOf("\$x50", "sb", 0L, listOf(null)),
                                     listOf("call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", 7L)
                                 ),
-                                listOf(
-                                    "store",
-                                    "i64",
-                                    listOf("i64->ptr", "sb"),
-                                    8L,
-                                    listOf("or", listOf("and", "meta", -5L), 2L)
-                                ),
+                                listOf("\$x45", "sb", 8L, listOf("or", listOf("and", "meta", -5L), 2L)),
                                 listOf("set!", "lm", listOf("and", "lm", listOf("xor", listOf("shl", 1L, "i"), -1L)))
                             )
                         ),
                         listOf("set!", "i", listOf("+", "i", 1L))
                     ),
-                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73696L)), 0L, "lm")
+                    listOf("\$x45", listOf("+", "tc", 73696L), 0L, "lm")
                 )
             )
         ),
@@ -2878,9 +2807,8 @@ private fun xaAirRtPalFfiHandlesRw(): Any? {
                                                     "\$x9",
                                                     listOf("ent", listOf("+", "arr", listOf("shl", "ai", 5L))),
                                                     listOf(
-                                                        "store",
-                                                        "i64",
-                                                        listOf("i64->ptr", "ent"),
+                                                        "\$x45",
+                                                        "ent",
                                                         16L,
                                                         listOf("or", listOf("load", "i64", listOf("i64->ptr", "ent"), 16L), 1L)
                                                     )
@@ -2889,12 +2817,11 @@ private fun xaAirRtPalFfiHandlesRw(): Any? {
                                             )
                                         )
                                     ),
-                                    listOf("store", "val", listOf("i64->ptr", "sb"), 0L, "v"),
-                                    listOf("store", "i64", listOf("i64->ptr", "sb"), 8L, listOf("or", listOf("shl", "ng", 8L), 1L)),
+                                    listOf("\$x50", "sb", 0L, "v"),
+                                    listOf("\$x45", "sb", 8L, listOf("or", listOf("shl", "ng", 8L), 1L)),
                                     listOf(
-                                        "store",
-                                        "i64",
-                                        listOf("i64->ptr", listOf("+", "tc", 73696L)),
+                                        "\$x45",
+                                        listOf("+", "tc", 73696L),
                                         0L,
                                         listOf(
                                             "\$x20",
@@ -3069,9 +2996,8 @@ private fun xaAirRtPalFfiHandlesRw(): Any? {
                                                 "\$x9",
                                                 listOf("ent", listOf("+", "arr", listOf("shl", "ai", 5L))),
                                                 listOf(
-                                                    "store",
-                                                    "i64",
-                                                    listOf("i64->ptr", "ent"),
+                                                    "\$x45",
+                                                    "ent",
                                                     16L,
                                                     listOf("or", listOf("load", "i64", listOf("i64->ptr", "ent"), 16L), 1L)
                                                 )
@@ -3084,7 +3010,7 @@ private fun xaAirRtPalFfiHandlesRw(): Any? {
                             listOf(
                                 "\$x9",
                                 listOf("prev", listOf("load", "i64", listOf("i64->ptr", "sb"), 0L)),
-                                listOf("store", "val", listOf("i64->ptr", "sb"), 0L, "v"),
+                                listOf("\$x50", "sb", 0L, "v"),
                                 listOf("call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", listOf("val->i64", "v"))
                             ),
                             listOf("ret", listOf("fix-word", 8L))
@@ -3163,11 +3089,10 @@ private fun xaAirRtPalFfiHandlesCtl(): Any? {
                                 ),
                                 listOf(null)
                             ),
-                            listOf("store", "i64", listOf("i64->ptr", "sb"), 8L, listOf("or", "meta", 4L)),
+                            listOf("\$x45", "sb", 8L, listOf("or", "meta", 4L)),
                             listOf(
-                                "store",
-                                "i64",
-                                listOf("i64->ptr", listOf("+", "tc", 73704L)),
+                                "\$x45",
+                                listOf("+", "tc", 73704L),
                                 0L,
                                 listOf("\$x20", listOf("\$x6", listOf("+", "tc", 73704L), 0L), 1L, "slot")
                             ),
@@ -3257,9 +3182,8 @@ private fun xaAirRtPalFfiHandlesCtl(): Any? {
                                                 "\$x9",
                                                 listOf("ent", listOf("+", "arr", listOf("shl", "ai", 5L))),
                                                 listOf(
-                                                    "store",
-                                                    "i64",
-                                                    listOf("i64->ptr", "ent"),
+                                                    "\$x45",
+                                                    "ent",
                                                     16L,
                                                     listOf("or", listOf("load", "i64", listOf("i64->ptr", "ent"), 16L), 1L)
                                                 )
@@ -3272,14 +3196,13 @@ private fun xaAirRtPalFfiHandlesCtl(): Any? {
                             listOf(
                                 "\$x9",
                                 listOf("prev", listOf("load", "i64", listOf("i64->ptr", "sb"), 0L)),
-                                listOf("store", "val", listOf("i64->ptr", "sb"), 0L, "v"),
+                                listOf("\$x50", "sb", 0L, "v"),
                                 listOf("call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", listOf("val->i64", "v"))
                             ),
-                            listOf("store", "i64", listOf("i64->ptr", "sb"), 8L, listOf("and", "meta", -5L)),
+                            listOf("\$x45", "sb", 8L, listOf("and", "meta", -5L)),
                             listOf(
-                                "store",
-                                "i64",
-                                listOf("i64->ptr", listOf("+", "tc", 73704L)),
+                                "\$x45",
+                                listOf("+", "tc", 73704L),
                                 0L,
                                 listOf(
                                     "and",
@@ -3360,20 +3283,13 @@ private fun xaAirRtPalFfiHandlesCtl(): Any? {
                             listOf(
                                 "\$x9",
                                 listOf("prev", listOf("load", "i64", listOf("i64->ptr", "sb"), 0L)),
-                                listOf("store", "val", listOf("i64->ptr", "sb"), 0L, listOf(null)),
+                                listOf("\$x50", "sb", 0L, listOf(null)),
                                 listOf("call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", 7L)
                             ),
+                            listOf("\$x45", "sb", 8L, listOf("or", listOf("and", "meta", -5L), 2L)),
                             listOf(
-                                "store",
-                                "i64",
-                                listOf("i64->ptr", "sb"),
-                                8L,
-                                listOf("or", listOf("and", "meta", -5L), 2L)
-                            ),
-                            listOf(
-                                "store",
-                                "i64",
-                                listOf("i64->ptr", listOf("+", "tc", 73696L)),
+                                "\$x45",
+                                listOf("+", "tc", 73696L),
                                 0L,
                                 listOf(
                                     "and",
@@ -3382,9 +3298,8 @@ private fun xaAirRtPalFfiHandlesCtl(): Any? {
                                 )
                             ),
                             listOf(
-                                "store",
-                                "i64",
-                                listOf("i64->ptr", listOf("+", "tc", 73704L)),
+                                "\$x45",
+                                listOf("+", "tc", 73704L),
                                 0L,
                                 listOf(
                                     "and",
@@ -3466,14 +3381,13 @@ private fun xaAirRtPalFfiHandlesCtl(): Any? {
                             listOf(
                                 "\$x9",
                                 listOf("prev", listOf("load", "i64", listOf("i64->ptr", "sb"), 0L)),
-                                listOf("store", "val", listOf("i64->ptr", "sb"), 0L, listOf(null)),
+                                listOf("\$x50", "sb", 0L, listOf(null)),
                                 listOf("call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", 7L)
                             ),
-                            listOf("store", "i64", listOf("i64->ptr", "sb"), 8L, listOf("and", "meta", -8L)),
+                            listOf("\$x45", "sb", 8L, listOf("and", "meta", -8L)),
                             listOf(
-                                "store",
-                                "i64",
-                                listOf("i64->ptr", listOf("+", "tc", 73696L)),
+                                "\$x45",
+                                listOf("+", "tc", 73696L),
                                 0L,
                                 listOf(
                                     "and",
@@ -3609,7 +3523,7 @@ private fun xaAirRtPalExtBytesCore(): Any? {
             "->",
             null,
             listOf("attrs", "noguard", "no-tc"),
-            listOf("store-rel", "i64", listOf("i64->ptr", listOf("+", "reg", 16L)), 0L, 0L),
+            listOf("\$x48", listOf("+", "reg", 16L), 0L, 0L),
             listOf("ret")
         ),
         listOf(
@@ -3983,14 +3897,8 @@ private fun xaAirRtPalExtBytesVa(): Any? {
                                 listOf(
                                     "\$x11",
                                     "ok",
-                                    listOf(
-                                        "store-rel",
-                                        "i64",
-                                        listOf("i64->ptr", listOf("sym-addr", "rt_ext_bytes_reg_ptr")),
-                                        0L,
-                                        "reg"
-                                    ),
-                                    listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_ext_bytes_state")), 0L, 1L),
+                                    listOf("\$x48", listOf("sym-addr", "rt_ext_bytes_reg_ptr"), 0L, "reg"),
+                                    listOf("\$x48", listOf("sym-addr", "rt_ext_bytes_state"), 0L, 1L),
                                     listOf("ret", 0L)
                                 )
                             )
@@ -4054,7 +3962,7 @@ private fun xaAirRtPalExtBytesVa(): Any? {
                 "\$x9",
                 listOf("reg", listOf("call", "rt_lib_eb_reg")),
                 listOf("call-void", "rt_lib_eb_lock", "reg"),
-                listOf("store", "i64", listOf("i64->ptr", "reg"), 40L, "cap_bytes"),
+                listOf("\$x45", "reg", 40L, "cap_bytes"),
                 listOf("call-void", "rt_lib_eb_unlock", "reg"),
                 listOf("ret", 0L)
             )
@@ -4126,7 +4034,7 @@ private fun xaAirRtPalExtBytesVa(): Any? {
                                     listOf("call-void", "rt_lib_eb_unlock", "reg"),
                                     listOf("ret", -5L)
                                 ),
-                                listOf("store", "i64", listOf("i64->ptr", "reg"), 80L, listOf("+", "rid", 1L)),
+                                listOf("\$x45", "reg", 80L, listOf("+", "rid", 1L)),
                                 listOf(
                                     "let",
                                     listOf(
@@ -4147,7 +4055,7 @@ private fun xaAirRtPalExtBytesVa(): Any? {
                                     listOf("+", "vres", "rounded")
                                 ),
                                 listOf("call-void", "rt_lib_eb_unlock", "reg"),
-                                listOf("store", "i64", listOf("i64->ptr", "out_res_id"), 0L, "rid"),
+                                listOf("\$x45", "out_res_id", 0L, "rid"),
                                 listOf("ret", 0L)
                             )
                         )
@@ -4454,7 +4362,7 @@ private fun xaAirRtPalExtBytesReg(): Any? {
                             )
                         )
                     ),
-                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73728L)), 0L, "got")
+                    listOf("\$x45", listOf("+", "tc", 73728L), 0L, "got")
                 )
             )
         ),
@@ -4477,8 +4385,8 @@ private fun xaAirRtPalExtBytesReg(): Any? {
                         listOf("or", listOf("<=", "nb", 0L), listOf("u>", "nb", -4096L)),
                         listOf("ret", -3L)
                     ),
-                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73736L)), 0L, "nb"),
-                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73744L)), 0L, 64L),
+                    listOf("\$x45", listOf("+", "tc", 73736L), 0L, "nb"),
+                    listOf("\$x45", listOf("+", "tc", 73744L), 0L, 64L),
                     listOf("ret", 0L)
                 )
             ),
@@ -4521,8 +4429,8 @@ private fun xaAirRtPalExtBytesReg(): Any? {
                     listOf("_u", listOf("call", "rt_pal_munmap_raw", "tptr", listOf("shl", "tcap", 6L))),
                     listOf("progn")
                 ),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73736L)), 0L, "nb"),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73744L)), 0L, "ncap"),
+                listOf("\$x45", listOf("+", "tc", 73736L), 0L, "nb"),
+                listOf("\$x45", listOf("+", "tc", 73744L), 0L, "ncap"),
                 listOf("ret", "tcap")
             )
         )
@@ -4706,7 +4614,7 @@ private fun xaAirRtPalExtBytesReg(): Any? {
                             listOf("call-void", "rt_lib_eb_unlock", "reg"),
                             listOf("ret", -9L)
                         ),
-                        listOf("store", "i64", listOf("i64->ptr", "reg"), 32L, listOf("+", "gen", 1L)),
+                        listOf("\$x45", "reg", 32L, listOf("+", "gen", 1L)),
                         listOf(
                             "if",
                             listOf("==", "umode", 1L),
@@ -4725,7 +4633,7 @@ private fun xaAirRtPalExtBytesReg(): Any? {
                                         listOf("\$x3", "re", 0L, listOf("load", "i64", "le", 0L), 8L, listOf("load", "i64", "le", 8L))
                                     )
                                 ),
-                                listOf("store", "i64", listOf("i64->ptr", "reg"), 64L, "last")
+                                listOf("\$x45", "reg", 64L, "last")
                             )
                         ),
                         listOf(
@@ -4742,7 +4650,7 @@ private fun xaAirRtPalExtBytesReg(): Any? {
                                 "\$x3", "fe", 0L, "tc_oid", 8L, "sidx", 16L, "base", 24L, "foot_hi", 32L,
                                 "va_chg", 40L, "umode"
                             ),
-                            listOf("store", "i64", listOf("i64->ptr", "reg"), 96L, listOf("+", "flen", 1L))
+                            listOf("\$x45", "reg", 96L, listOf("+", "flen", 1L))
                         ),
                         listOf("call-void", "rt_lib_eb_unlock", "reg"),
                         listOf(
@@ -4779,9 +4687,8 @@ private fun xaAirRtPalExtBytesReg(): Any? {
                             )
                         ),
                         listOf(
-                            "store",
-                            "i64",
-                            listOf("i64->ptr", listOf("+", "tc", 73752L)),
+                            "\$x45",
+                            listOf("+", "tc", 73752L),
                             0L,
                             listOf("+", listOf("\$x6", listOf("+", "tc", 73752L), 0L), 1L)
                         ),
@@ -4914,13 +4821,7 @@ private fun xaAirRtPalExtBytesRevoke(): Any? {
                             listOf("and", listOf("==", "force_p", 0L), listOf("!=", listOf("\$x6", "sl_a", 24L), 0L)),
                             -11L
                         ),
-                        listOf(
-                            "store",
-                            "i64",
-                            listOf("i64->ptr", "sl_a"),
-                            0L,
-                            listOf("or", listOf("shl", "gen", 8L), 2L)
-                        ),
+                        listOf("\$x45", "sl_a", 0L, listOf("or", listOf("shl", "gen", 8L), 2L)),
                         listOf("call-void", "rt_lib_eb_f_update", "reg", "tc_oid", "sidx", 0L, 1L)
                     ),
                     listOf("if", listOf("!=", "st", 3L), listOf("ret", -12L))
@@ -4966,9 +4867,8 @@ private fun xaAirRtPalExtBytesRevoke(): Any? {
                                 )
                             ),
                             listOf(
-                                "store",
-                                "i64",
-                                listOf("i64->ptr", listOf("+", "tc", 73752L)),
+                                "\$x45",
+                                listOf("+", "tc", 73752L),
                                 0L,
                                 listOf("-", listOf("\$x6", listOf("+", "tc", 73752L), 0L), 1L)
                             ),
@@ -5004,22 +4904,15 @@ private fun xaAirRtPalExtBytesRevoke(): Any? {
                                 )
                             ),
                             listOf(
-                                "store",
-                                "i64",
-                                listOf("i64->ptr", listOf("+", "tc", 73752L)),
+                                "\$x45",
+                                listOf("+", "tc", 73752L),
                                 0L,
                                 listOf("-", listOf("\$x6", listOf("+", "tc", 73752L), 0L), 1L)
                             ),
                             listOf("ret", -13L)
                         )
                     ),
-                    listOf(
-                        "store",
-                        "i64",
-                        listOf("i64->ptr", "sl_a"),
-                        0L,
-                        listOf("or", listOf("shl", "gen", 8L), 3L)
-                    ),
+                    listOf("\$x45", "sl_a", 0L, listOf("or", listOf("shl", "gen", 8L), 3L)),
                     listOf("call-void", "rt_lib_eb_f_update", "reg", "tc_oid", "sidx", 0L, 2L),
                     listOf("ret", -13L)
                 )
@@ -7319,7 +7212,7 @@ private fun xaAirRtPalFsProcessBasics(): Any? {
                     listOf(
                         "\$x9",
                         listOf("sz_i", listOf("ptr->i64", listOf("alloca", 8L))),
-                        listOf("store", "i32", listOf("i64->ptr", "sz_i"), 0L, listOf("trunc", "i32", "buflen")),
+                        listOf("\$x51", "sz_i", 0L, listOf("trunc", "i32", "buflen")),
                         listOf(
                             "\$x9",
                             listOf(
@@ -7487,8 +7380,8 @@ private fun xaAirRtPalFsDirectoryList(): Any? {
                             listOf("acc", "val", listOf(null)),
                             listOf("off", "i64", 0L)
                         ),
-                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 88L)), 0L, "buf"),
-                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 312L)), 0L, "cap"),
+                        listOf("\$x45", listOf("+", "tc", 88L), 0L, "buf"),
+                        listOf("\$x45", listOf("+", "tc", 312L), 0L, "cap"),
                         listOf(
                             "while",
                             listOf("<", "off", "used"),
@@ -7522,8 +7415,8 @@ private fun xaAirRtPalFsDirectoryList(): Any? {
                                 )
                             )
                         ),
-                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 88L)), 0L, 0L),
-                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 312L)), 0L, 0L),
+                        listOf("\$x45", listOf("+", "tc", 88L), 0L, 0L),
+                        listOf("\$x45", listOf("+", "tc", 312L), 0L, 0L),
                         listOf("sys-void", "munmap", "buf", "cap"),
                         listOf("ret", "acc")
                     )
@@ -7609,7 +7502,7 @@ private fun xaAirRtPalFsSpawn(): Any? {
                             listOf("ret", listOf("-", 0L, listOf("call", "rt_pal_map_os_errno", "rc1")))
                         ),
                         listOf("call-ext-raw-void", "posix_spawnattr_setflags", 0L, "attr_i", 16388L),
-                        listOf("store", "i32", listOf("i64->ptr", "sigset_i"), 0L, listOf("trunc", "i32", 16781312L)),
+                        listOf("\$x51", "sigset_i", 0L, listOf("trunc", "i32", 16781312L)),
                         listOf("call-ext-raw-void", "posix_spawnattr_setsigdefault", 0L, "attr_i", "sigset_i"),
                         listOf(
                             "\$x9",
@@ -7648,7 +7541,7 @@ private fun xaAirRtPalFsSpawn(): Any? {
                                 listOf("call-ext-raw-void", "posix_spawn_file_actions_adddup2", 0L, "fa_i", "err_fd", 2L),
                                 listOf("call-ext-raw-void", "posix_spawn_file_actions_addinherit_np", 0L, "fa_i", 2L)
                             ),
-                            listOf("store", "i32", listOf("i64->ptr", "pid_i"), 0L, listOf("trunc", "i32", 0L)),
+                            listOf("\$x51", "pid_i", 0L, listOf("trunc", "i32", 0L)),
                             listOf(
                                 "\$x9",
                                 listOf(

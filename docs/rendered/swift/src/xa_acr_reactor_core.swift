@@ -185,7 +185,7 @@ private func xaAcrReactorCoreShardRoutines() -> Any? {
                         [
                             "$x13",
                             ["and", "cell", 16711680],
-                            ["progn", ["store-rel", "i64", ["i64->ptr", "hp"], 0, ["+", "cell", 65536]], ["ret", 0]]
+                            ["progn", ["$x48", "hp", 0, ["+", "cell", 65536]], ["ret", 0]]
                         ],
                         [
                             "$x14",
@@ -210,9 +210,8 @@ private func xaAcrReactorCoreShardRoutines() -> Any? {
                         "$x11",
                         ["or", ["!=", "wt", 0], ["and", ["!=", "r", 0], ["==", ["and", "st", 128], 0]]],
                         [
-                            "store",
-                            "i32",
-                            ["i64->ptr", "stp"],
+                            "$x51",
+                            "stp",
                             0,
                             [
                                 "trunc",
@@ -235,11 +234,7 @@ private func xaAcrReactorCoreShardRoutines() -> Any? {
                     [
                         "$x12",
                         "wt",
-                        [
-                            "progn",
-                            ["store-rel", "i64", ["i64->ptr", "hp"], 0, ["if", ["==", "want", 0], 16777216, "want"]],
-                            ["ret", 1]
-                        ]
+                        ["progn", ["$x48", "hp", 0, ["if", ["==", "want", 0], 16777216, "want"]], ["ret", 1]]
                     ],
                     [
                         "$x13",
@@ -250,14 +245,13 @@ private func xaAcrReactorCoreShardRoutines() -> Any? {
                             [
                                 "$x11",
                                 ["or", ["==", "want", 0], ["<=", "nws", 1], ["!=", "local_p", 0]],
-                                ["store-rel", "i64", ["i64->ptr", "hp"], 0, ["if", ["==", "want", 0], 16777216, "want"]],
+                                ["$x48", "hp", 0, ["if", ["==", "want", 0], 16777216, "want"]],
                                 ["ret", 1]
                             ],
                             ["$x12", ["$x6", "sp", 64], ["ret", 0]],
                             [
-                                "store-rel",
-                                "i64",
-                                ["i64->ptr", "hp"],
+                                "$x48",
+                                "hp",
                                 0,
                                 [
                                     "+",
@@ -276,7 +270,7 @@ private func xaAcrReactorCoreShardRoutines() -> Any? {
                             [
                                 "$x11",
                                 ["<", ["and", "cell", 16711680], 196608],
-                                ["store-rel", "i64", ["i64->ptr", "hp"], 0, ["+", "cell", 65536]],
+                                ["$x48", "hp", 0, ["+", "cell", 65536]],
                                 ["ret", 0]
                             ],
                             [
@@ -329,15 +323,9 @@ private func xaAcrReactorCoreShardRoutines() -> Any? {
                                 ["$x11", ["<", "rc", 0], ["call-void", "rt_spin_unlock", "nsb"], ["ret", 0]]
                             ],
                             ["call", "rt_acr_sys_epoll_ctl", ["load", "i64", ["i64->ptr", "sp"], 8], 2, "fd", 0],
-                            [
-                                "store",
-                                "i32",
-                                ["i64->ptr", "stp"],
-                                0,
-                                ["trunc", "i32", ["or", ["shl", "gen", 8], ["and", "st", 255]]]
-                            ]
+                            ["$x51", "stp", 0, ["trunc", "i32", ["or", ["shl", "gen", 8], ["and", "st", 255]]]]
                         ],
-                        ["store-rel", "i64", ["i64->ptr", "hp"], 0, ["if", ["==", "want", 0], 16777216, "want"]],
+                        ["$x48", "hp", 0, ["if", ["==", "want", 0], 16777216, "want"]],
                         ["call-void", "rt_spin_unlock", "nsb"],
                         ["ret", 1]
                     ]
@@ -397,7 +385,7 @@ private func xaAcrReactorCoreRouteRoutines() -> Any? {
                             ["sp0", ["+", "shs0", ["shl", ["-", "want0", 1], 7]]],
                             ["$x12", ["xchg", "i64", ["i64->ptr", "sp0"], 0, 1], ["call-void", "rt_spin_lock", "sp0"]],
                             ["$x14", ["==", ["load-acq", "i64", ["i64->ptr", "hp"], 0], "want0"], "sp0"],
-                            ["store-rel", "i64", ["i64->ptr", "sp0"], 0, 0]
+                            ["$x48", "sp0", 0, 0]
                         ]
                     ],
                     [
@@ -433,7 +421,7 @@ private func xaAcrReactorCoreRouteRoutines() -> Any? {
                                         ["cas", "i64", ["i64->ptr", "hp"], 0, 0, "want"],
                                         ["if", "ok", ["ret", "sp"]]
                                     ],
-                                    ["store-rel", "i64", ["i64->ptr", "sp"], 0, 0]
+                                    ["$x48", "sp", 0, 0]
                                 ]
                             ]
                         ]
@@ -516,7 +504,7 @@ private func xaAcrReactorCoreRouteRoutines() -> Any? {
                                 [
                                     "$x11",
                                     ["==", "want", "tag"],
-                                    ["if", ["!=", "cell", "tag"], ["store-rel", "i64", ["i64->ptr", "hp"], 0, "tag"]],
+                                    ["if", ["!=", "cell", "tag"], ["$x48", "hp", 0, "tag"]],
                                     ["ret", "sp"]
                                 ],
                                 [
@@ -565,16 +553,12 @@ private func xaAcrReactorCoreHeapRoutines() -> Any? {
             "->",
             nil,
             ["attrs", "noguard"],
-            ["store", "i32", ["i64->ptr", "ev_ptr"], 0, ["trunc", "i32", "ev_mask"]],
+            ["$x51", "ev_ptr", 0, ["trunc", "i32", "ev_mask"]],
             [
                 "if",
                 ["==", ["arch-id"], 0],
-                ["store", "i64", ["i64->ptr", "ev_ptr"], 4, "data_val"],
-                [
-                    "progn",
-                    ["store", "i32", ["i64->ptr", "ev_ptr"], 4, ["trunc", "i32", 0]],
-                    ["store", "i64", ["i64->ptr", "ev_ptr"], 8, "data_val"]
-                ]
+                ["$x45", "ev_ptr", 4, "data_val"],
+                ["progn", ["$x51", "ev_ptr", 4, ["trunc", "i32", 0]], ["$x45", "ev_ptr", 8, "data_val"]]
             ]
         ],
         [
@@ -601,7 +585,7 @@ private func xaAcrReactorCoreHeapRoutines() -> Any? {
                 "$x9",
                 ["e", ["+", "hp", ["shl", "i", 4]]],
                 ["$x3", ["i64->ptr", "e"], 0, "dl", 8, "w"],
-                ["store", "i64", ["i64->ptr", "w"], 88, ["+", "i", 1]]
+                ["$x45", "w", 88, ["+", "i", 1]]
             ]
         ],
         [
@@ -720,7 +704,7 @@ private func xaAcrReactorCoreHeapRoutines() -> Any? {
                         ]
                     ]
                 ],
-                ["store-rel", "i64", ["i64->ptr", "sb"], 104, ["+", "n", 1]],
+                ["$x48", "sb", 104, ["+", "n", 1]],
                 ["call-void", "rt_acr_reactor_heap_up", "hp", "n", ["load", "i64", ["i64->ptr", "w"], 32], "w"],
                 ["ret", 0]
             ]
@@ -748,20 +732,20 @@ private func xaAcrReactorCoreLinkRoutines() -> Any? {
                     "hp",
                     ["load", "i64", ["i64->ptr", "sb"], 96]
                 ],
-                ["store", "i64", ["i64->ptr", "w"], 88, 0],
+                ["$x45", "w", 88, 0],
                 ["if", ["or", ["<=", "hi", 0], [">", "hi", "cnt"]], ["ret"]],
                 ["if", ["!=", ["$x6", ["+", "hp", ["shl", ["-", "hi", 1], 4]], 8], "w"], ["ret"]],
                 [
                     "$x9",
                     ["i", ["-", "hi", 1], "n", ["-", "cnt", 1]],
-                    ["store", "i64", ["i64->ptr", "sb"], 104, "n"],
+                    ["$x45", "sb", 104, "n"],
                     [
                         "$x13",
                         "n",
                         [
                             "$x9",
                             ["hint", ["if", ["==", ["load", "i64", ["i64->ptr", "sb"], 64], 0], 32, 40]],
-                            ["store-rel", "i64", ["i64->ptr", ["+", "sb", "hint"]], 0, 0]
+                            ["$x48", ["+", "sb", "hint"], 0, 0]
                         ]
                     ],
                     ["if", ["==", "i", "n"], ["ret"]],
@@ -793,8 +777,8 @@ private func xaAcrReactorCoreLinkRoutines() -> Any? {
                 "$x9",
                 ["old_hd", ["$x6", "whd", 0]],
                 ["$x3", ["i64->ptr", "w"], 0, "old_hd", 8, 0],
-                ["if", ["!=", "old_hd", 0], ["store", "i64", ["i64->ptr", "old_hd"], 8, "w"]],
-                ["store", "i64", ["i64->ptr", "whd"], 0, "w"],
+                ["if", ["!=", "old_hd", 0], ["$x45", "old_hd", 8, "w"]],
+                ["$x45", "whd", 0, "w"],
                 ["$x3", ["i64->ptr", "w"], 120, 0, 128, 0],
                 [
                     "$x8",
@@ -817,9 +801,9 @@ private func xaAcrReactorCoreLinkRoutines() -> Any? {
                         [
                             "$x9",
                             ["fh", ["load", "i64", ["i64->ptr", "wp"], 0]],
-                            ["store", "i64", ["i64->ptr", "w"], 120, "fh"],
-                            ["if", ["!=", "fh", 0], ["store", "i64", ["i64->ptr", "fh"], 128, "w"]],
-                            ["store", "i64", ["i64->ptr", "wp"], 0, "w"]
+                            ["$x45", "w", 120, "fh"],
+                            ["if", ["!=", "fh", 0], ["$x45", "fh", 128, "w"]],
+                            ["$x45", "wp", 0, "w"]
                         ]
                     ]
                 ]
@@ -836,7 +820,7 @@ private func xaAcrReactorCoreLinkRoutines() -> Any? {
                         [
                             "if",
                             ["and", ["!=", "cw", 0], ["==", ["+", ["load", "i64", ["i64->ptr", "cw"], 72], 1], "owner"]],
-                            ["store-rel", "i64", ["i64->ptr", "sb"], 32, ["+", ["load", "i64", ["i64->ptr", "sb"], 32], 1]],
+                            ["$x48", "sb", 32, ["+", ["load", "i64", ["i64->ptr", "sb"], 32], 1]],
                             ["xadd", "i64", ["i64->ptr", "sb"], 32, 1]
                         ]
                     ]
@@ -870,13 +854,8 @@ private func xaAcrReactorCoreLinkRoutines() -> Any? {
                     "wp",
                     ["$x12", "fdst", ["$x40", "fdst", 8, ["shl", "wfd", 6]], 0]
                 ],
-                [
-                    "$x12",
-                    "prv",
-                    ["store", "i64", ["i64->ptr", "prv"], 0, "nxt"],
-                    ["store", "i64", ["i64->ptr", "whd"], 0, "nxt"]
-                ],
-                ["$x12", "nxt", ["store", "i64", ["i64->ptr", "nxt"], 8, "prv"]],
+                ["$x12", "prv", ["$x45", "prv", 0, "nxt"], ["$x45", "whd", 0, "nxt"]],
+                ["$x12", "nxt", ["$x45", "nxt", 8, "prv"]],
                 [
                     "$x12",
                     "wp",
@@ -886,14 +865,10 @@ private func xaAcrReactorCoreLinkRoutines() -> Any? {
                         [
                             "if",
                             ["!=", "fp", 0],
-                            ["store", "i64", ["i64->ptr", "fp"], 120, "fn"],
-                            [
-                                "if",
-                                ["==", ["load", "i64", ["i64->ptr", "wp"], 0], "w"],
-                                ["store", "i64", ["i64->ptr", "wp"], 0, "fn"]
-                            ]
+                            ["$x45", "fp", 120, "fn"],
+                            ["if", ["==", ["load", "i64", ["i64->ptr", "wp"], 0], "w"], ["$x45", "wp", 0, "fn"]]
                         ],
-                        ["if", ["!=", "fn", 0], ["store", "i64", ["i64->ptr", "fn"], 128, "fp"]]
+                        ["if", ["!=", "fn", 0], ["$x45", "fn", 128, "fp"]]
                     ]
                 ],
                 ["$x3", ["i64->ptr", "w"], 0, 0, 8, 0, 120, 0, 128, 0],
@@ -916,20 +891,12 @@ private func xaAcrReactorCoreLinkRoutines() -> Any? {
                                 "ring",
                                 [
                                     "progn",
-                                    ["if", ["==", ["$x6", "ring", 280], "w"], ["store", "i64", ["i64->ptr", "ring"], 280, "nxt"]],
-                                    ["if", ["==", ["$x6", "w", 112], 6], ["store-rel", "i64", ["i64->ptr", "ring"], 4200, 1]]
+                                    ["if", ["==", ["$x6", "ring", 280], "w"], ["$x45", "ring", 280, "nxt"]],
+                                    ["if", ["==", ["$x6", "w", 112], 6], ["$x48", "ring", 4200, 1]]
                                 ]
                             ],
-                            [
-                                "$x13",
-                                "remaining",
-                                [
-                                    "progn",
-                                    ["store-rel", "i64", ["i64->ptr", "sb"], 80, 0],
-                                    ["store-rel", "i64", ["i64->ptr", "sb"], 40, 0]
-                                ]
-                            ],
-                            ["store-rel", "i64", ["i64->ptr", "sb"], 32, "remaining"]
+                            ["$x13", "remaining", ["progn", ["$x48", "sb", 80, 0], ["$x48", "sb", 40, 0]]],
+                            ["$x48", "sb", 32, "remaining"]
                         ]
                     ]
                 ]
@@ -1065,7 +1032,7 @@ private func xaAcrReactorCoreFdstRoutines() -> Any? {
                             ["load", "i64", ["i64->ptr", "cur"], 40]
                         ],
                         ["xadd", "i64", ["i64->ptr", "act"], 208, 1],
-                        ["store-rel", "i64", ["i64->ptr", "cur"], 56, 1],
+                        ["$x48", "cur", 56, 1],
                         ["call-void", "rt_acr_wake_from_io", "act"],
                         ["call-void", "rt_acr_desc_release", "act"],
                         ["set!", "cur", "nxt"]
@@ -1131,7 +1098,7 @@ private func xaAcrReactorCoreFdstRoutines() -> Any? {
                                     "$x9",
                                     ["rc", ["call", "rt_acr_sys_epoll_pwait2", "epfd", "buf", 64, "ts", 0, 8]],
                                     ["if", ["and", ["!=", "rc", -38], ["!=", "rc", -1], ["!=", "rc", -13]], ["ret", "rc"]],
-                                    ["store-rel", "i64", ["i64->ptr", "disabled"], 0, 1]
+                                    ["$x48", "disabled", 0, 1]
                                 ]
                             ]
                         ]
@@ -1169,7 +1136,7 @@ private func xaAcrReactorCoreRepollRoutines() -> Any? {
                     [
                         "$x9",
                         ["pc", ["+", ["$x6", ["+", "stc", 128096], 0], 1]],
-                        ["store", "i64", ["i64->ptr", ["+", "stc", 128096]], 0, "pc"],
+                        ["$x45", ["+", "stc", 128096], 0, "pc"],
                         ["$x12", ["and", "pc", 15], ["ret", 0]],
                         ["set!", "bud", 1]
                     ]
@@ -1222,13 +1189,7 @@ private func xaAcrReactorCoreRepollRoutines() -> Any? {
                             [
                                 "$x11",
                                 [">", "n", 0],
-                                [
-                                    "store",
-                                    "i64",
-                                    ["i64->ptr", ["+", "stc", 128088]],
-                                    0,
-                                    ["if", ["<", "bud", 3], ["+", "bud", 1], 3]
-                                ],
+                                ["$x45", ["+", "stc", 128088], 0, ["if", ["<", "bud", 3], ["+", "bud", 1], 3]],
                                 ["ret", "n"]
                             ],
                             ["if", ["<", "n", 0], ["ret", "n"]]
@@ -1236,7 +1197,7 @@ private func xaAcrReactorCoreRepollRoutines() -> Any? {
                         ["set!", "r", ["+", "r", 1]]
                     ]
                 ],
-                ["store", "i64", ["i64->ptr", ["+", "stc", 128088]], 0, 0],
+                ["$x45", ["+", "stc", 128088], 0, 0],
                 ["ret", 0]
             ]
         ],
@@ -1256,7 +1217,7 @@ private func xaAcrReactorCoreRepollRoutines() -> Any? {
                         [">", "now2", 0],
                         [">", "now2", ["load", "i64", ["i64->ptr", ["+", "stc", 126464]], 0]]
                     ],
-                    ["store", "i64", ["i64->ptr", ["+", "stc", 126464]], 0, "now2"]
+                    ["$x45", ["+", "stc", 126464], 0, "now2"]
                 ],
                 ["call-void", "rt_spin_lock", "sh"],
                 [
@@ -1270,7 +1231,7 @@ private func xaAcrReactorCoreRepollRoutines() -> Any? {
                         0
                     ],
                     ["call-void", "rt_spin_unlock", "sh"],
-                    ["$x12", "is_own", ["store", "i64", ["i64->ptr", ["+", "stc", 127512]], 0, 0]],
+                    ["$x12", "is_own", ["$x45", ["+", "stc", 127512], 0, 0]],
                     ["$x12", "wake", ["ret", ["call", "rt_acr_wake_batch_on_worker", "w", "wake", "take_first"]]],
                     ["ret", 0]
                 ]
@@ -1342,7 +1303,7 @@ private func xaAcrReactorCorePollRoutines() -> Any? {
             [
                 "$x9",
                 ["pc_d", ["+", ["$x6", ["+", "stc", 128104], 0], 1]],
-                ["store", "i64", ["i64->ptr", ["+", "stc", 128104]], 0, "pc_d"],
+                ["$x45", ["+", "stc", 128104], 0, "pc_d"],
                 [
                     "$x15",
                     [
@@ -1364,12 +1325,12 @@ private func xaAcrReactorCorePollRoutines() -> Any? {
                 [
                     "if",
                     ["and", [">", "now", 0], [">", "now", ["load", "i64", ["i64->ptr", ["+", "stc", 126464]], 0]]],
-                    ["store", "i64", ["i64->ptr", ["+", "stc", 126464]], 0, "now"]
+                    ["$x45", ["+", "stc", 126464], 0, "now"]
                 ],
                 [
                     "$x13",
                     "def_rel",
-                    ["store", "i64", ["i64->ptr", ["+", "stc", 127512]], 0, 0],
+                    ["$x45", ["+", "stc", 127512], 0, 0],
                     [
                         "$x12",
                         "need_clk",
@@ -1379,7 +1340,7 @@ private func xaAcrReactorCorePollRoutines() -> Any? {
                             [
                                 "if",
                                 ["<=", "t0", 1],
-                                ["if", [">", "now", 0], ["store", "i64", ["i64->ptr", ["+", "stc", 127512]], 0, "now"]],
+                                ["if", [">", "now", 0], ["$x45", ["+", "stc", 127512], 0, "now"]],
                                 ["$x15", ["or", ["<", "now", "t0"], [">=", ["-", "now", "t0"], 12000000]], "arm_now", 1]
                             ]
                         ]
@@ -1409,7 +1370,7 @@ private func xaAcrReactorCorePollRoutines() -> Any? {
                 ],
                 ["call-void", "rt_spin_unlock", "sh"],
                 ["$x10", "ndl", "next", "def_rel", 0],
-                ["$x12", "is_own", ["store", "i64", ["i64->ptr", ["+", "stc", 127512]], 0, 0]],
+                ["$x12", "is_own", ["$x45", ["+", "stc", 127512], 0, 0]],
                 [
                     "$x12",
                     "wake",
@@ -1529,7 +1490,7 @@ private func xaAcrReactorCorePollRoutines() -> Any? {
                             [
                                 "if",
                                 ["and", ["!=", "blocking", 0], ["!=", "own", 0], ["==", ["$x6", ["+", "stc", 128088], 0], 0]],
-                                ["store", "i64", ["i64->ptr", ["+", "stc", 128088]], 0, 2]
+                                ["$x45", ["+", "stc", 128088], 0, 2]
                             ],
                             ["set!", "first_act", ["call", "rt_acr_wake_batch_on_worker", "w", "wake", "take_first"]]
                         ],
@@ -1593,7 +1554,7 @@ private func xaAcrReactorCorePollRoutines() -> Any? {
                         [
                             "if",
                             ["and", ["!=", "blocking", 0], ["!=", "is_own", 0], [">=", "n", 2]],
-                            ["store", "i64", ["i64->ptr", ["+", "stc", 128088]], 0, 1]
+                            ["$x45", ["+", "stc", 128088], 0, 1]
                         ],
                         [
                             "if",
@@ -1604,7 +1565,7 @@ private func xaAcrReactorCorePollRoutines() -> Any? {
                             "let-mv",
                             [["wake", "i64"], ["info", "i64"]],
                             ["call", "rt_acr_reactor_dispatch_locked", "sh", "ev_buf", "n", 0],
-                            ["store-rel", "i64", ["i64->ptr", "sh"], 0, 0],
+                            ["$x48", "sh", 0, 0],
                             [
                                 "if",
                                 ["and", ["!=", ["and", "info", 1], 0], ["==", "sid", ["load", "i64", ["i64->ptr", "w"], 72]]],
@@ -1626,14 +1587,14 @@ private func xaAcrReactorCorePollRoutines() -> Any? {
                 ]
             ]
         ],
-        ["$x12", "blocking", ["store-rel", "i64", ["i64->ptr", "sh"], 72, 0]],
-        ["store-rel", "i64", ["i64->ptr", "sh"], 88, 0],
+        ["$x12", "blocking", ["$x48", "sh", 72, 0]],
+        ["$x48", "sh", 88, 0],
         [
             "$x12",
             ["load-acq", "i64", ["i64->ptr", "sh"], 56],
             ["call-void", "rt_acr_upb_accept_release", "sh"]
         ],
-        ["$x12", "out_act", ["store", "i64", ["i64->ptr", "out_act"], 0, "first_act"]]
+        ["$x12", "out_act", ["$x45", "out_act", 0, "first_act"]]
     ]]]]], [
         "routine",
         "rt_acr_reactor_poll_shard",
@@ -1683,12 +1644,7 @@ private func xaAcrReactorCoreStalledRoutines() -> Any? {
                 [
                     "$x9",
                     ["now", ["call", "rt_acr_now_ns"], "t0", ["load", "i64", ["i64->ptr", "snap"], 8]],
-                    [
-                        "$x11",
-                        ["==", "t0", 0],
-                        ["store", "i64", ["i64->ptr", "snap"], 8, ["if", ["<=", "now", 0], 1, "now"]],
-                        ["ret", 0]
-                    ],
+                    ["$x11", ["==", "t0", 0], ["$x45", "snap", 8, ["if", ["<=", "now", 0], 1, "now"]], ["ret", 0]],
                     ["ret", ["if", ["or", ["<", "now", "t0"], [">=", ["-", "now", "t0"], 200000]], 1, 0]]
                 ]
             ]
@@ -1793,11 +1749,7 @@ private func xaAcrReactorCoreStealRoutines() -> Any? {
                                                                 "cur_d",
                                                                 ["$x6", "out_dl", 0]
                                                             ],
-                                                            [
-                                                                "if",
-                                                                ["or", ["==", "cur_d", 0], ["<", "want", "cur_d"]],
-                                                                ["store", "i64", ["i64->ptr", "out_dl"], 0, "want"]
-                                                            ]
+                                                            ["if", ["or", ["==", "cur_d", 0], ["<", "want", "cur_d"]], ["$x45", "out_dl", 0, "want"]]
                                                         ]
                                                     ]
                                                 ],
@@ -1810,11 +1762,7 @@ private func xaAcrReactorCoreStealRoutines() -> Any? {
                                                         [
                                                             "$x9",
                                                             ["want", ["+", "now_p", 2000000], "cur_d", ["$x6", "out_dl", 0]],
-                                                            [
-                                                                "if",
-                                                                ["or", ["==", "cur_d", 0], ["<", "want", "cur_d"]],
-                                                                ["store", "i64", ["i64->ptr", "out_dl"], 0, "want"]
-                                                            ]
+                                                            ["if", ["or", ["==", "cur_d", 0], ["<", "want", "cur_d"]], ["$x45", "out_dl", 0, "want"]]
                                                         ]
                                                     ]
                                                 ]
@@ -1909,7 +1857,7 @@ private func xaAcrReactorCoreStealRoutines() -> Any? {
                             ["$x13", "stp", 0, ["$x29", ["i64->ptr", "stp"], 0]]
                         ],
                         ["set!", "moved", ["and", "st", 32]],
-                        ["$x12", "stp", ["store", "i32", ["i64->ptr", "stp"], 0, ["trunc", "i32", ["and", "st", -256]]]]
+                        ["$x12", "stp", ["$x51", "stp", 0, ["trunc", "i32", ["and", "st", -256]]]]
                     ],
                     [
                         "let-mv",
@@ -1943,7 +1891,7 @@ private func xaAcrReactorCoreStealRoutines() -> Any? {
                     [
                         "$x9",
                         ["hp", ["call", "rt_acr_reactor_fdsh_ptr", "fd"]],
-                        ["if", ["!=", "hp", 0], ["store-rel", "i64", ["i64->ptr", "hp"], 0, 0]]
+                        ["if", ["!=", "hp", 0], ["$x48", "hp", 0, 0]]
                     ],
                     ["call-void", "rt_spin_unlock", "sp"],
                     ["$x12", "retire", ["call-void", "rt_acr_uring_retire", "sp"]],
@@ -2295,9 +2243,8 @@ private func xaAcrReactorCoreDispatchRoutines() -> Any? {
             ]
         ],
         [
-            "store",
-            "i32",
-            ["i64->ptr", "sp"],
+            "$x51",
+            "sp",
             0,
             [
                 "trunc",
@@ -2402,7 +2349,7 @@ private func xaAcrReactorCoreDispatchRoutines() -> Any? {
                                                             [
                                                                 "if",
                                                                 ["and", ["==", ["$x6", "c2", 16], "wfd"], ["==", ["$x6", "c2", 112], 0], ["or", ["!=", "et", 0], ["==", ["$x6", "c2", 136], "egen"]]],
-                                                                ["$x9", ["em", ["$x6", "c2", 24]], ["set!", "matched", 1], ["$x11", ["or", ["!=", ["and", "em", "rev"], 0], ["!=", ["and", "rev", 24], 0], ["and", ["!=", ["and", "em", 1], 0], ["!=", ["and", "rev", 8192], 0]]], ["set!", "taken", ["or", "taken", "em"]], ["if", ["and", ["!=", "slot", 0], ["!=", "et", 0], ["!=", "fast_sh", 0], ["==", ["$x6", "c2", 88], 0]], ["$x8", ["nxt", ["$x6", "c2", 0], "prv", ["$x6", "c2", 8], "fn", ["$x6", "c2", 120], "fp", ["$x6", "c2", 128], "rem", ["-", ["load", "i64", ["i64->ptr", "sb"], 32], 1]], ["$x12", "prv", ["store", "i64", ["i64->ptr", "prv"], 0, "nxt"], ["store", "i64", ["i64->ptr", "whd"], 0, "nxt"]], ["$x12", "nxt", ["store", "i64", ["i64->ptr", "nxt"], 8, "prv"]], ["if", ["!=", "fp", 0], ["store", "i64", ["i64->ptr", "fp"], 120, "fn"], ["if", ["==", ["load", "i64", ["i64->ptr", "slot"], 8], "c2"], ["store", "i64", ["i64->ptr", "slot"], 8, "fn"]]], ["if", ["!=", "fn", 0], ["store", "i64", ["i64->ptr", "fn"], 128, "fp"]], ["$x3", ["i64->ptr", "c2"], 8, 0, 120, 0, 128, 0], ["if", ["==", "rem", 0], ["progn", ["store-rel", "i64", ["i64->ptr", "sb"], 80, 0], ["store-rel", "i64", ["i64->ptr", "sb"], 40, 0]]], ["store-rel", "i64", ["i64->ptr", "sb"], 32, "rem"]], ["call-void", "rt_acr_reactor_unlink_locked", "whd", "c2"]], ["$x3", ["i64->ptr", "c2"], 48, "rev", 0, "w_ready"], ["set!", "w_ready", "c2"]]]
+                                                                ["$x9", ["em", ["$x6", "c2", 24]], ["set!", "matched", 1], ["$x11", ["or", ["!=", ["and", "em", "rev"], 0], ["!=", ["and", "rev", 24], 0], ["and", ["!=", ["and", "em", 1], 0], ["!=", ["and", "rev", 8192], 0]]], ["set!", "taken", ["or", "taken", "em"]], ["if", ["and", ["!=", "slot", 0], ["!=", "et", 0], ["!=", "fast_sh", 0], ["==", ["$x6", "c2", 88], 0]], ["$x8", ["nxt", ["$x6", "c2", 0], "prv", ["$x6", "c2", 8], "fn", ["$x6", "c2", 120], "fp", ["$x6", "c2", 128], "rem", ["-", ["load", "i64", ["i64->ptr", "sb"], 32], 1]], ["$x12", "prv", ["$x45", "prv", 0, "nxt"], ["$x45", "whd", 0, "nxt"]], ["$x12", "nxt", ["$x45", "nxt", 8, "prv"]], ["if", ["!=", "fp", 0], ["$x45", "fp", 120, "fn"], ["if", ["==", ["load", "i64", ["i64->ptr", "slot"], 8], "c2"], ["$x45", "slot", 8, "fn"]]], ["if", ["!=", "fn", 0], ["$x45", "fn", 128, "fp"]], ["$x3", ["i64->ptr", "c2"], 8, 0, 120, 0, 128, 0], ["if", ["==", "rem", 0], ["progn", ["$x48", "sb", 80, 0], ["$x48", "sb", 40, 0]]], ["$x48", "sb", 32, "rem"]], ["call-void", "rt_acr_reactor_unlink_locked", "whd", "c2"]], ["$x3", ["i64->ptr", "c2"], 48, "rev", 0, "w_ready"], ["set!", "w_ready", "c2"]]]
                                                             ],
                                                             ["set!", "c2", "n2"]
                                                         ]
@@ -2426,9 +2373,8 @@ private func xaAcrReactorCoreDispatchRoutines() -> Any? {
                                                         "$x12",
                                                         "et",
                                                         [
-                                                            "store",
-                                                            "i32",
-                                                            ["i64->ptr", "sp"],
+                                                            "$x51",
+                                                            "sp",
                                                             0,
                                                             [
                                                                 "trunc",
@@ -3434,7 +3380,7 @@ private func xaAcrReactorCorePublishRoutines() -> Any? {
                                     ["trunc", "i32", ["and", ["+", ["$x29", ["i64->ptr", "sp"], 4], 1], 2147483647]]
                                 ],
                                 ["set!", "st", ["or", ["shl", "gen", 8], ["or", 128, ["and", "st", 32]]]],
-                                ["store", "i32", ["i64->ptr", "sp"], 0, ["trunc", "i32", "st"]]
+                                ["$x51", "sp", 0, ["trunc", "i32", "st"]]
                             ]
                         ],
                         [
@@ -3443,7 +3389,7 @@ private func xaAcrReactorCorePublishRoutines() -> Any? {
                             [
                                 "$x11",
                                 ["!=", "ready", 0],
-                                ["store", "i32", ["i64->ptr", "sp"], 0, ["trunc", "i32", ["and", "st", ["xor", "mask", -1]]]],
+                                ["$x51", "sp", 0, ["trunc", "i32", ["and", "st", ["xor", "mask", -1]]]],
                                 ["ret", "ready"]
                             ]
                         ],
@@ -3458,11 +3404,11 @@ private func xaAcrReactorCorePublishRoutines() -> Any? {
                                 ["load", "i64", ["i64->ptr", "sb"], 64]
                             ],
                             ["$x3", ["i64->ptr", "w"], 0, "old_hd", 8, 0],
-                            ["if", ["!=", "old_hd", 0], ["store", "i64", ["i64->ptr", "old_hd"], 8, "w"]],
-                            ["store", "i64", ["i64->ptr", "whd"], 0, "w"],
+                            ["if", ["!=", "old_hd", 0], ["$x45", "old_hd", 8, "w"]],
+                            ["$x45", "whd", 0, "w"],
                             ["$x3", ["i64->ptr", "w"], 120, "fh", 128, 0],
-                            ["if", ["!=", "fh", 0], ["store", "i64", ["i64->ptr", "fh"], 128, "w"]],
-                            ["store", "i64", ["i64->ptr", "sp"], 8, "w"],
+                            ["if", ["!=", "fh", 0], ["$x45", "fh", 128, "w"]],
+                            ["$x45", "sp", 8, "w"],
                             [
                                 "$x12",
                                 "owner",
@@ -3472,7 +3418,7 @@ private func xaAcrReactorCorePublishRoutines() -> Any? {
                                     [
                                         "if",
                                         ["and", ["!=", "cw", 0], ["==", ["+", ["load", "i64", ["i64->ptr", "cw"], 72], 1], "owner"]],
-                                        ["store-rel", "i64", ["i64->ptr", "sb"], 32, ["+", ["load", "i64", ["i64->ptr", "sb"], 32], 1]],
+                                        ["$x48", "sb", 32, ["+", ["load", "i64", ["i64->ptr", "sb"], 32], 1]],
                                         ["xadd", "i64", ["i64->ptr", "sb"], 32, 1]
                                     ]
                                 ]
@@ -3511,10 +3457,10 @@ private func xaAcrReactorCorePublishRoutines() -> Any? {
                             [
                                 "progn",
                                 ["set!", "gen", ["or", ["and", ["+", ["$x6", "sb", 120], 1], 1073741823], 1073741824]],
-                                ["store", "i64", ["i64->ptr", "sb"], 120, "gen"]
+                                ["$x45", "sb", 120, "gen"]
                             ]
                         ],
-                        ["store", "i64", ["i64->ptr", "w"], 136, "gen"],
+                        ["$x45", "w", 136, "gen"],
                         [
                             "call-void",
                             "rt_acr_reactor_pack_ev",
@@ -3617,7 +3563,7 @@ private func xaAcrReactorCorePublishRoutines() -> Any? {
                                     [
                                         "progn",
                                         ["set!", "target", ["+", "warr", ["*", ["-", "owner", 1], 192]]],
-                                        ["store-rel", "i64", ["i64->ptr", "sb"], 80, ["or", ["load", "i64", ["i64->ptr", "sb"], 80], 1]],
+                                        ["$x48", "sb", 80, ["or", ["load", "i64", ["i64->ptr", "sb"], 80], 1]],
                                         ["set!", "wake_peer", 1],
                                         [
                                             "$x9",
@@ -3723,7 +3669,7 @@ private func xaAcrReactorWaitParkRoutines() -> Any? {
             "w",
             ["ptr->i64", ["alloca", 152]]
         ],
-        ["$x12", "rel_p", ["store", "i64", ["i64->ptr", "rel_p"], 0, 0]],
+        ["$x12", "rel_p", ["$x45", "rel_p", 0, 0]],
         [
             "$x11",
             ["==", ["load-acq", "i64", ["i64->ptr", "act"], 192], 2],
@@ -3820,7 +3766,7 @@ private func xaAcrReactorWaitParkRoutines() -> Any? {
                 ]
             ]
         ],
-        ["store", "i64", ["i64->ptr", "w"], 144, 0],
+        ["$x45", "w", 144, 0],
         [
             "$x9",
             ["defer_rel", 0],
@@ -3841,7 +3787,7 @@ private func xaAcrReactorWaitParkRoutines() -> Any? {
                         [
                             "progn",
                             ["set!", "dl", 1],
-                            ["store", "i64", ["i64->ptr", "w"], 144, "tns"],
+                            ["$x45", "w", 144, "tns"],
                             [
                                 "if",
                                 [
@@ -3859,7 +3805,7 @@ private func xaAcrReactorWaitParkRoutines() -> Any? {
                                         [
                                             "let",
                                             [["ln", "i64", ["load", "i64", ["i64->ptr", ["+", "stc", 126464]], 0]]],
-                                            ["store", "i64", ["i64->ptr", ["+", "stc", 127512]], 0, ["if", [">", "ln", 0], "ln", 1]]
+                                            ["$x45", ["+", "stc", 127512], 0, ["if", [">", "ln", 0], "ln", 1]]
                                         ]
                                     ]
                                 ]
@@ -3906,7 +3852,7 @@ private func xaAcrReactorWaitParkRoutines() -> Any? {
                 104,
                 0
             ],
-            ["store-rel", "i64", ["i64->ptr", "act"], 216, 0],
+            ["$x48", "act", 216, 0],
             [
                 "$x11",
                 [
@@ -3960,7 +3906,7 @@ private func xaAcrReactorWaitParkRoutines() -> Any? {
                                 [
                                     "$x11",
                                     ["!=", "ready", 0],
-                                    ["store", "i32", ["i64->ptr", "sp"], 0, ["trunc", "i32", ["and", "st", ["xor", "mask", -1]]]],
+                                    ["$x51", "sp", 0, ["trunc", "i32", ["and", "st", ["xor", "mask", -1]]]],
                                     ["call-void", "rt_acr_reactor_heap_remove", "sb", "w"],
                                     ["call-void", "rt_spin_unlock", "sb"],
                                     ["call-void", "rt_acr_tcp_fd_unpin_cur"],
@@ -3988,7 +3934,7 @@ private func xaAcrReactorWaitParkRoutines() -> Any? {
                         ]
                     ]
                 ],
-                ["store", "i64", ["i64->ptr", "w"], 112, ["if", ["==", "on_ring", 3], 2, "on_ring"]],
+                ["$x45", "w", 112, ["if", ["==", "on_ring", 3], 2, "on_ring"]],
                 [
                     "$x12",
                     "on_ring",
@@ -4021,9 +3967,9 @@ private func xaAcrReactorWaitParkRoutines() -> Any? {
                         [
                             "$x13",
                             ["and", ["load", "i64", ["i64->ptr", "sb"], 80], 2],
-                            ["store-rel", "i64", ["i64->ptr", "sb"], 80, ["or", ["load", "i64", ["i64->ptr", "sb"], 80], 2]]
+                            ["$x48", "sb", 80, ["or", ["load", "i64", ["i64->ptr", "sb"], 80], 2]]
                         ],
-                        ["store-rel", "i64", ["i64->ptr", "sb"], 0, 0]
+                        ["$x48", "sb", 0, 0]
                     ],
                     ["call-void", "rt_acr_reactor_publish_wait", "sb", "owner", "dl", "on_ring"]
                 ]
@@ -4037,11 +3983,7 @@ private func xaAcrReactorWaitParkRoutines() -> Any? {
                     [
                         "$x9",
                         ["cw_u", ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122896]], 0]],
-                        [
-                            "$x12",
-                            "cw_u",
-                            ["store-rel", "i64", ["i64->ptr", ["+", "pins_u", ["shl", ["$x6", "cw_u", 72], 6]]], 0, 0]
-                        ]
+                        ["$x12", "cw_u", ["$x48", ["+", "pins_u", ["shl", ["$x6", "cw_u", 72], 6]], 0, 0]]
                     ]
                 ]
             ],
@@ -4055,9 +3997,8 @@ private func xaAcrReactorWaitParkRoutines() -> Any? {
                 "$x12",
                 "rel_p",
                 [
-                    "store",
-                    "i64",
-                    ["i64->ptr", "rel_p"],
+                    "$x45",
+                    "rel_p",
                     0,
                     ["$x13", ["load", "i64", ["i64->ptr", "w"], 144], ["load", "i64", ["i64->ptr", "w"], 32], 0]
                 ]
