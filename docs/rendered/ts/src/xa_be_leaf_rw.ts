@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 175 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 189 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -105,9 +105,20 @@ export function xaBeLeafRwOfFnEx(fn: unknown, cps: unknown, cret: unknown, bigs0
   const bigs = (al_truthy(brp) ? nth(1n, bigs0) : bigs0);
   const ro0 = (al_truthy(brp) ? nth(2n, bigs0) : null);
   const crcOk = ((al_truthy(brp) && pairp(tail(tail(tail(bigs0))))) ? nth(3n, bigs0) : null);
+  const f64s0 = (
+    (al_truthy(brp) && pairp(tail(tail(tail(bigs0)))) && pairp(tail(tail(tail(tail(bigs0))))))
+      ? nth(4n, bigs0)
+      : null
+  );
   const blks = xaAirFnBlocks(fn);
   const ro = ((mapp(ro0) && (al_len(ro0) > 0n)) ? xaBeLeafRwFnRoFilter(blks, 0n, 0n, ro0, new Map()) : null);
   const ro1 = ((mapp(ro) && (al_len(ro) > 0n)) ? ro : null);
+  const f64s = (
+    (mapp(f64s0) && (al_len(f64s0) > 0n))
+      ? xaBeLeafRwFnRoFilter(blks, 0n, 0n, f64s0, new Map())
+      : null
+  );
+  const f64s1 = ((mapp(f64s) && (al_len(f64s) > 0n)) ? f64s : null);
   const ob = xaBeLeafRwBlksOf(blks, 0n, xaAirVNblks(blks), null, new Map());
   const r0 = xaBeLeafIvPuts(
     new Map(),
@@ -138,10 +149,14 @@ export function xaBeLeafRwOfFnEx(fn: unknown, cps: unknown, cret: unknown, bigs0
       (mapp(bigs) ? bigs : new Map()),
       "ro",
       ro1,
+      "f64s",
+      f64s1,
       "crc-ok",
       crcOk,
       "has-alloca",
       null,
+      "ro-err-blks",
+      new Map(),
       "defm",
       new Map(),
       "uc",
@@ -394,13 +409,19 @@ export function xaBeLeafRwPutBlk(ref: unknown, b: unknown): unknown {
   }
 }
 
-/** Remove block record named bn and subtract its defs/uses/edges from incremental indexes. */
+/** Remove block record named bn and subtract its defs/uses/edges from incremental indexes (also pruning `ro-err-blks`). */
 export function xaBeLeafRwDelBlk(ref: unknown, bn: unknown): unknown {
   const old = xaBeLeafRwBlk(ref, bn);
   if ((old === null)) {
     return ref;
   } else {
-    return mapPut(xaBeLeafRwIdxBlkDelta(ref, old, -1n), "blk", mapDel((ref.get("blk") ?? null), bn));
+    const r1 = mapPut(xaBeLeafRwIdxBlkDelta(ref, old, -1n), "blk", mapDel((ref.get("blk") ?? null), bn));
+    const rb = (r1.get("ro-err-blks") ?? null);
+    if ((mapp(rb) && rb.has(bn))) {
+      return mapPut(r1, "ro-err-blks", mapDel(rb, bn));
+    } else {
+      return r1;
+    }
   }
 }
 
@@ -961,50 +982,9 @@ export function xaBeLeafRwListRmAcc(xs: unknown, x: unknown, acc: unknown): unkn
 
 /** Positive whitelist PRE_OPS (Section 3.5); every other opcode is NON_PRE. */
 export function xaBeLeafRwPreOpP(op: unknown): unknown {
-  return xaBeX64LeafInP(
+  return xaSetHas(
     op,
-    [
-      "h.refine",
-      "l.val.bits",
-      "l.fix.word",
-      "l.add",
-      "l.sub",
-      "l.mul",
-      "l.and",
-      "l.or",
-      "l.xor",
-      "l.not",
-      "l.neg",
-      "l.shl",
-      "l.shr",
-      "l.sar",
-      "l.rotr32",
-      "l.bswap",
-      "l.clz",
-      "l.ctz",
-      "l.umulh",
-      "l.mulh",
-      "l.add.c",
-      "l.sub.c",
-      "l.add.ovf",
-      "l.sub.ovf",
-      "l.mul.ovf",
-      "l.eq",
-      "l.ne",
-      "l.lt",
-      "l.le",
-      "l.gt",
-      "l.ge",
-      "l.ult",
-      "l.ule",
-      "l.ugt",
-      "l.uge",
-      "l.sext",
-      "l.zext",
-      "l.trunc",
-      "l.select",
-      "l.i64.to.ptr"
-    ]
+    " h.refine l.val.bits l.fix.word l.add l.sub l.mul l.and l.or l.xor l.not l.neg l.shl l.shr l.sar l.rotr32 l.bswap l.clz l.ctz l.umulh l.mulh l.add.c l.sub.c l.add.ovf l.sub.ovf l.mul.ovf l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.sext l.zext l.trunc l.select l.i64.to.ptr "
   );
 }
 
@@ -1079,6 +1059,127 @@ export function xaBeLeafRwPreRoP(ref: unknown, ins: unknown): unknown {
 }
 
 /**
+ * True when ins is a strict-PRE replayable private-stack (`l.alloca`) integer memory op with statically constant
+ * offset (`l.alloca`, base+disp `l.load`/`l.store`, or constant-index `l.loadx`/`l.storex`), matching MIR's
+ * independent `xa-be-leaf-pre-prov-mem-p` (zero caller memory, zero FP ops/flags, zero dynamic index).
+ */
+export function xaBeLeafRwPreMemP(ref: unknown, an: unknown, bn: unknown, ins: unknown): unknown {
+  if (al_eq(an, sym("fail"))) {
+    return null;
+  } else {
+    const op = xaBeLeafRwOp(ins);
+    const a0 = xaBeLeafRwArg(ins, 0n);
+    const ity = (
+      pairp(a0)
+        ? (
+          al_eq(head(a0), sym("imm-type"))
+            ? (() => {
+              const ty = al_str(nth(1n, a0));
+              return (al_equal(ty, "i8") || (al_equal(ty, "i16") || (al_equal(ty, "i32") || al_equal(ty, "i64"))));
+            })()
+            : null
+        )
+        : null
+    );
+    if (al_equal(op, "l.alloca")) {
+      return (
+        al_truthy((ref.get("has-alloca") ?? null))
+          ? (
+            al_equal(xaBeLeafRwDty(ins), "ptr") &&
+            (
+              pairp(a0) &&
+              (
+                al_eq(head(a0), sym("imm-i")) &&
+                (
+                  numberp(nth(1n, a0)) &&
+                  (
+                    al_bool((!(f64p(nth(1n, a0))))) &&
+                    (al_bool((nth(1n, a0) >= 1n)) && al_bool((nth(1n, a0) <= 2048n)))
+                  )
+                )
+              )
+            )
+          )
+          : null
+      );
+    } else if ((al_equal(op, "l.load") || al_equal(op, "l.store"))) {
+      return (
+        al_truthy((ref.get("has-alloca") ?? null))
+          ? (al_truthy(ity) ? xaBeLeafUbAllocaMemOkP(ref, an, bn, ins) : null)
+          : null
+      );
+    } else if ((al_equal(op, "l.loadx") || al_equal(op, "l.storex"))) {
+      return (
+        al_truthy((ref.get("has-alloca") ?? null))
+          ? (
+            al_truthy(ity)
+              ? (
+                al_truthy((() => {
+                  const idx = xaBeLeafRwArg(ins, 2n);
+                  return (pairp(idx) && al_eq(head(idx), sym("imm-i")));
+                })())
+                  ? xaBeLeafUbAllocaMemOkP(ref, an, bn, ins)
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * True when ins is a read-only integer load (`i8`/`i16`/`i32`/`i64`, never FP, never stores) from `ptr-raw`,
+ * bounds-proven `.rodata`, or bounds-proven `l.alloca`: replayable strictly ahead of per-site `R8e` cold-error
+ * bailouts (never ahead of strict `R6`/`R8`/`R9g` bailouts).
+ */
+export function xaBeLeafRwRoLoadP(ref: unknown, an: unknown, bn: unknown, ins: unknown): unknown {
+  const op = xaBeLeafRwOp(ins);
+  const a0 = xaBeLeafRwArg(ins, 0n);
+  return (
+    (al_equal(op, "l.load") || al_equal(op, "l.loadx"))
+      ? (
+        pairp(a0)
+          ? (
+            al_eq(head(a0), sym("imm-type"))
+              ? (
+                al_truthy((() => {
+                  const ty = al_str(nth(1n, a0));
+                  return (al_equal(ty, "i8") || (al_equal(ty, "i16") || (al_equal(ty, "i32") || al_equal(ty, "i64"))));
+                })())
+                  ? al_or(
+                    xaBeLeafUbPtrP(ref, xaBeLeafRwArg(ins, 1n)),
+                    () => al_or(
+                      (
+                        (!(al_eq(an, sym("fail"))))
+                          ? (
+                            (!((ref.get("ro") ?? null) === null))
+                              ? xaBeLeafUbRoValP(ref, an, xaBeLeafRwVname(xaBeLeafRwArg(ins, 1n)))
+                              : null
+                          )
+                          : null
+                      ),
+                      () => (
+                        (!(al_eq(an, sym("fail"))))
+                          ? (al_truthy((ref.get("has-alloca") ?? null)) ? xaBeLeafUbAllocaMemOkP(ref, an, bn, ins) : null)
+                          : null
+                      )
+                    )
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
  * True when block b contains a NON_PRE instruction under `ref` (divisions are NON_PRE here; read-only module
  * BigInt and `.rodata` LUT constants are side-effect-free in PRE).
  */
@@ -1101,7 +1202,8 @@ export function xaBeLeafRwAnyNonpreRefP(ref: unknown, is: unknown): unknown {
 /**
  * True when block bn contains a NON_PRE instruction under analysis an: a 64-bit integer division (`l.sdiv`/`l.srem`/
  * `l.udiv`/`l.urem`) is replayable in PRE ONLY when it already has a re-derived W1/W2 nonzero divisor witness
- * (every idiv is either guarded or has a proven non-INT64_MIN dividend, and the MIR re-verifies every division `#DE`-free).
+ * (every idiv is either guarded or has a proven non-INT64_MIN dividend, and the MIR re-verifies every division `#DE`-free);
+ * proven private `l.alloca` and immutable `.rodata` LUT accesses are also replayable in PRE.
  */
 export function xaBeLeafRwNonpreBlkAtP(ref: unknown, an: unknown, bn: unknown, b: unknown): unknown {
   return xaBeLeafRwAnyNonpreAtP(ref, an, bn, xaBeLeafRbInsts(b));
@@ -1112,7 +1214,8 @@ export function xaBeLeafRwAnyNonpreAtP(ref: unknown, an: unknown, bn: unknown, i
     return null;
   } else if ((al_truthy(xaBeLeafRwPreInstP(head(is))) ||
     al_truthy(xaBeLeafRwPreBigP(ref, head(is))) ||
-    al_truthy(xaBeLeafRwPreRoP(ref, head(is))))) {
+    al_truthy(xaBeLeafRwPreRoP(ref, head(is))) ||
+    al_truthy(xaBeLeafRwPreMemP(ref, an, bn, head(is))))) {
     return xaBeLeafRwAnyNonpreAtP(ref, an, bn, tail(is));
   } else if (((!(al_eq(an, sym("fail")))) && (!(xaBeLeafRwDivWit(ref, an, bn, head(is)) === null)))) {
     return xaBeLeafRwAnyNonpreAtP(ref, an, bn, tail(is));
@@ -1121,20 +1224,18 @@ export function xaBeLeafRwAnyNonpreAtP(ref: unknown, an: unknown, bn: unknown, i
   }
 }
 
-/** Indexed variant of `nonpre-blk-at-p` using precomputed W2 witness index `wm` (alias resolution + `idom` walks per div). */
-export function xaBeLeafRwNonpreBlkWmP(ref: unknown, an: unknown, wm: unknown, bn: unknown, b: unknown): unknown {
-  return xaBeLeafRwAnyNonpreWmP(ref, an, wm, bn, xaBeLeafRbInsts(b));
-}
-
-export function xaBeLeafRwAnyNonpreWmP(ref: unknown, an: unknown, wm: unknown, bn: unknown, is: unknown): unknown {
+/** Indexed variant of `nonpre-blk-at-p` (`wr-p = t` also permits read-only integer foreign loads for `R8e`). */
+export function xaBeLeafRwAnyNonpreWmP(ref: unknown, an: unknown, wm: unknown, wrP: unknown, bn: unknown, is: unknown): unknown {
   if ((is === null)) {
     return null;
   } else if ((al_truthy(xaBeLeafRwPreInstP(head(is))) ||
     al_truthy(xaBeLeafRwPreBigP(ref, head(is))) ||
-    al_truthy(xaBeLeafRwPreRoP(ref, head(is))))) {
-    return xaBeLeafRwAnyNonpreWmP(ref, an, wm, bn, tail(is));
+    al_truthy(xaBeLeafRwPreRoP(ref, head(is))) ||
+    al_truthy(xaBeLeafRwPreMemP(ref, an, bn, head(is))) ||
+    (al_truthy(wrP) && al_truthy(xaBeLeafRwRoLoadP(ref, an, bn, head(is)))))) {
+    return xaBeLeafRwAnyNonpreWmP(ref, an, wm, wrP, bn, tail(is));
   } else if (((!(al_eq(an, sym("fail")))) && (!(xaBeLeafRwDivWitWm(ref, an, wm, bn, head(is)) === null)))) {
-    return xaBeLeafRwAnyNonpreWmP(ref, an, wm, bn, tail(is));
+    return xaBeLeafRwAnyNonpreWmP(ref, an, wm, wrP, bn, tail(is));
   } else {
     return true;
   }
@@ -1158,7 +1259,13 @@ export function xaBeLeafRwHasDivNs(ref: unknown, ns: unknown): unknown {
 export function xaBeLeafRwHasDivIs(is: unknown): unknown {
   if ((is === null)) {
     return null;
-  } else if (al_truthy(xaBeX64LeafInP(xaBeLeafRwOp(head(is)), ["l.sdiv", "l.srem", "l.udiv", "l.urem"]))) {
+  } else if (al_truthy((() => {
+    const o = xaBeLeafRwOp(head(is));
+    return (
+      al_equal(o, "l.sdiv") ||
+      (al_equal(o, "l.srem") || (al_equal(o, "l.udiv") || al_equal(o, "l.urem")))
+    );
+  })())) {
     return true;
   } else {
     return xaBeLeafRwHasDivIs(tail(is));
@@ -1176,48 +1283,49 @@ export function xaBeLeafRwPredCounts(ref: unknown): unknown {
 }
 
 /**
- * Conservative cached `touched-effect` map `(ref1 . tm)`: OR over all incoming edges of `touched-effect-out[pred]`,
- * entry receiving one synthetic `false` edge. Cost separates into optional `iv-analyze`, W2 witness index construction
- * (`single-entry-p`/`refs-to` can scan `order` on multi-pred joins), NON_PRE seed classification (`alias-src` + `idom`
- * chain walks per division), and O(V + E) BFS worklist reachability propagation. Cached `tch` is a conservative
- * over-approximation: R10 deleting a dead pure non-PRE `h.const` can leave a stale positive bit that only declines a
- * subsequent R8 (never falsely authorizes a bailout) and is cleared on round reset or invalidation.
+ * Conservative cached `touched-effect` map `(ref1 . tm)` (`wr-p = nil`: strict Theorem-2 PRE; `wr-p = t`: read-only
+ * `wr-touched` for `R8e` terminal cold-error outlining, permitting read-only integer foreign loads).
  */
-export function xaBeLeafRwTouchedRes(ref: unknown): unknown {
-  if ((!((ref.get("tch") ?? null) === null))) {
+export function xaBeLeafRwTouchedCore(ref: unknown, wrP: unknown): unknown {
+  if (((!al_truthy(wrP)) && (!((ref.get("tch") ?? null) === null)))) {
     return cons(ref, (ref.get("tch") ?? null));
   } else {
     const divP = xaBeLeafRwHasDivP(ref);
-    const ra = (al_truthy(divP) ? xaBeLeafRwAn(ref) : cons(ref, null));
+    const needAn = (
+      al_truthy(divP)
+        ? divP
+        : al_or((ref.get("has-alloca") ?? null), () => al_bool((!((ref.get("ro") ?? null) === null))))
+    );
+    const ra = (al_truthy(needAn) ? xaBeLeafRwAn(ref) : cons(ref, null));
     const ref1 = head(ra);
     const an = tail(ra);
     const wm = ((al_truthy(divP) && (!(al_eq(an, sym("fail"))))) ? xaBeLeafRwW2Index(ref1, an) : null);
-    const tm = xaBeLeafRwTouchedWl(ref1, an, wm);
-    return cons(mapPut(mapPut(ref1, "tch", tm), "tch-stale", null), tm);
+    const seed = xaBeLeafRwTouchedSeed(ref1, an, wm, wrP, (ref1.get("order") ?? null), new Map(), null);
+    const tm = xaBeLeafRwTouchedBfs(ref1, tail(seed), head(seed));
+    return cons((al_truthy(wrP) ? ref1 : mapPut(mapPut(ref1, "tch", tm), "tch-stale", null)), tm);
   }
 }
 
+export function xaBeLeafRwTouchedRes(ref: unknown): unknown {
+  return xaBeLeafRwTouchedCore(ref, null);
+}
+
 export function xaBeLeafRwTouched(ref: unknown): unknown {
-  return tail(xaBeLeafRwTouchedRes(ref));
+  return tail(xaBeLeafRwTouchedCore(ref, null));
 }
 
-export function xaBeLeafRwTouchedWl(ref: unknown, an: unknown, wm: unknown): unknown {
-  const seed = xaBeLeafRwTouchedSeed(ref, an, wm, (ref.get("order") ?? null), new Map(), null);
-  return xaBeLeafRwTouchedBfs(ref, tail(seed), head(seed));
-}
-
-export function xaBeLeafRwTouchedSeed(ref: unknown, an: unknown, wm: unknown, ns: unknown, tm: unknown, wl: unknown): unknown {
+export function xaBeLeafRwTouchedSeed(ref: unknown, an: unknown, wm: unknown, wrP: unknown, ns: unknown, tm: unknown, wl: unknown): unknown {
   if ((ns === null)) {
     return cons(tm, wl);
   } else {
     const bn = head(ns);
     const b = xaBeLeafRwBlk(ref, bn);
-    const np = ((an === null) ? xaBeLeafRwNonpreBlkRefP(ref, b) : xaBeLeafRwNonpreBlkWmP(ref, an, wm, bn, b));
+    const np = (al_truthy(wrP) ? xaBeLeafRwAnyNonpreWmP(ref, an, wm, true, bn, xaBeLeafRbInsts(b)) : ((an === null) ? xaBeLeafRwNonpreBlkRefP(ref, b) : xaBeLeafRwAnyNonpreWmP(ref, an, wm, null, bn, xaBeLeafRbInsts(b))));
     if (al_truthy(np)) {
       const st = xaBeLeafRwPushSuccs(xaBeLeafIvTermRefs(xaBeLeafRbTerm(b)), tm, wl);
-      return xaBeLeafRwTouchedSeed(ref, an, wm, tail(ns), head(st), tail(st));
+      return xaBeLeafRwTouchedSeed(ref, an, wm, wrP, tail(ns), head(st), tail(st));
     } else {
-      return xaBeLeafRwTouchedSeed(ref, an, wm, tail(ns), tm, wl);
+      return xaBeLeafRwTouchedSeed(ref, an, wm, wrP, tail(ns), tm, wl);
     }
   }
 }
@@ -1526,7 +1634,11 @@ export function xaBeLeafRwR1bMatch(ref: unknown, bigs: unknown, hn: unknown): un
     const cOk = (
       al_truthy(i0)
         ? (
-          al_truthy(xaBeX64LeafInP(rts, ["rt_b_lt", "rt_b_le", "rt_b_gt", "rt_b_ge", "rt_b_num_eq"]))
+          (al_equal(rts, "rt_b_lt") ||
+            al_equal(rts, "rt_b_le") ||
+            al_equal(rts, "rt_b_gt") ||
+            al_equal(rts, "rt_b_ge") ||
+            al_equal(rts, "rt_b_num_eq"))
             ? (
               (xaListLen(xaAirInstArgs(i0)) === 3n)
                 ? (
@@ -1783,53 +1895,10 @@ export function xaBeLeafRwSbLoadP(ti: unknown): unknown {
  */
 export function xaBeLeafRwPureOpP(op: unknown): unknown {
   return (
-    al_truthy(xaBeX64LeafInP(
-      op,
-      [
-        "h.const",
-        "h.refine",
-        "l.val.bits",
-        "l.fix.word",
-        "l.tag",
-        "l.add",
-        "l.sub",
-        "l.mul",
-        "l.and",
-        "l.or",
-        "l.xor",
-        "l.not",
-        "l.neg",
-        "l.shl",
-        "l.shr",
-        "l.sar",
-        "l.rotr32",
-        "l.bswap",
-        "l.clz",
-        "l.ctz",
-        "l.popcnt",
-        "l.umulh",
-        "l.mulh",
-        "l.add.c",
-        "l.sub.c",
-        "l.add.ovf",
-        "l.sub.ovf",
-        "l.mul.ovf",
-        "l.eq",
-        "l.ne",
-        "l.lt",
-        "l.le",
-        "l.gt",
-        "l.ge",
-        "l.ult",
-        "l.ule",
-        "l.ugt",
-        "l.uge",
-        "l.sext",
-        "l.zext",
-        "l.trunc",
-        "l.select",
-        "l.i64.to.ptr"
-      ]
+    al_truthy((
+      al_equal(op, "h.const")
+        ? true
+        : (al_equal(op, "l.tag") ? true : (al_equal(op, "l.popcnt") ? true : xaBeLeafRwPreOpP(op)))
     ))
       ? (() => {
         const oi = xaAirOpInfo(op);
@@ -2120,7 +2189,7 @@ export function xaBeLeafRwR10mSubst(ref: unknown, tps: unknown, jargs: unknown):
  * by a terminator or another block. Returns t or nil.
  */
 export function xaBeLeafRwR8BodyOkP(ref: unknown, b: unknown): unknown {
-  const r = xaBeLeafRwR8Scan(xaBeLeafRbInsts(b), null, null, null);
+  const r = xaBeLeafRwR8Scan(xaBeLeafRbInsts(b), null, null, null, null);
   return (
     (!(al_eq(r, sym("fail"))))
       ? (
@@ -2129,17 +2198,21 @@ export function xaBeLeafRwR8BodyOkP(ref: unknown, b: unknown): unknown {
             ? xaBeX64LeafInP(xaBeLeafRwTop(b), ["ret", "jump", "br", "trap"])
             : al_equal(xaBeLeafRwTop(b), "trap")
         ))
-          ? xaBeLeafRwR8PrivateP(ref, xaBeLeafRbName(b), xaAppendFast(nth(1n, r), nth(2n, r)))
+          ? (
+            al_truthy(xaBeLeafRwR8PrivateP(ref, xaBeLeafRbName(b), xaAppendFast(nth(1n, r), nth(2n, r))))
+              ? xaBeLeafRwLocalNamesP(ref, xaBeLeafRbName(b), nth(3n, r))
+              : null
+          )
           : null
       )
       : null
   );
 }
 
-/** Scan state `(call-p boxes tags)` after instructions is, or 'fail (a second call, or any instruction after the call). */
-export function xaBeLeafRwR8Scan(is: unknown, callP: unknown, boxes: unknown, tags: unknown): unknown {
+/** Scan state `(call-p boxes tags consts)` after instructions is, or 'fail (a second call, or any instruction after the call). */
+export function xaBeLeafRwR8Scan(is: unknown, callP: unknown, boxes: unknown, tags: unknown, consts: unknown): unknown {
   if ((is === null)) {
-    return [callP, boxes, tags];
+    return [callP, boxes, tags, consts];
   } else {
     const i = head(is);
     const op = xaBeLeafRwOp(i);
@@ -2148,30 +2221,32 @@ export function xaBeLeafRwR8Scan(is: unknown, callP: unknown, boxes: unknown, ta
     if (al_truthy(callP)) {
       return sym("fail");
     } else if (al_equal(op, "call.rt")) {
-      return xaBeLeafRwR8Scan(tail(is), true, boxes, tags);
+      return xaBeLeafRwR8Scan(tail(is), true, boxes, tags, consts);
     } else if (al_truthy(xaBeLeafRwPreInstP(i))) {
       if (al_truthy(xaBeLeafRwNamesAnyP(as, bt))) {
         return sym("fail");
       } else {
-        return xaBeLeafRwR8Scan(tail(is), null, boxes, tags);
+        return xaBeLeafRwR8Scan(tail(is), null, boxes, tags, consts);
       }
+    } else if ((al_equal(op, "h.const") && al_truthy(xaBeLeafRwD0(i)))) {
+      return xaBeLeafRwR8Scan(tail(is), null, boxes, tags, cons(xaBeLeafRwD0(i), consts));
     } else if ((al_equal(op, "l.alloc") &&
       (!(al_truthy(xaBeLeafRwNamesAnyP(as, bt)))) &&
       al_truthy(xaBeLeafRwD0(i)))) {
-      return xaBeLeafRwR8Scan(tail(is), null, cons(xaBeLeafRwD0(i), boxes), tags);
+      return xaBeLeafRwR8Scan(tail(is), null, cons(xaBeLeafRwD0(i), boxes), tags, consts);
     } else if ((al_equal(op, "l.store") &&
       (xaListLen(as) === 4n) &&
       al_truthy(xaBeLeafRwVname(nth(1n, as))) &&
       al_truthy(member(xaBeLeafRwVname(nth(1n, as)), boxes)) &&
       (!(al_truthy(xaBeLeafRwNamesAnyP([nth(0n, as), nth(2n, as), nth(3n, as)], bt)))))) {
-      return xaBeLeafRwR8Scan(tail(is), null, boxes, tags);
+      return xaBeLeafRwR8Scan(tail(is), null, boxes, tags, consts);
     } else if ((al_equal(op, "l.tag") &&
       (xaListLen(as) === 2n) &&
       al_truthy(xaBeLeafRwVname(head(as))) &&
       al_truthy(member(xaBeLeafRwVname(head(as)), boxes)) &&
       (!(al_truthy(xaBeLeafRwNamesAnyP(tail(as), bt)))) &&
       al_truthy(xaBeLeafRwD0(i)))) {
-      return xaBeLeafRwR8Scan(tail(is), null, boxes, cons(xaBeLeafRwD0(i), tags));
+      return xaBeLeafRwR8Scan(tail(is), null, boxes, cons(xaBeLeafRwD0(i), tags), consts);
     } else {
       return sym("fail");
     }
@@ -2330,6 +2405,146 @@ export function xaBeLeafRwR8nc(ref: unknown, bn: unknown): unknown {
   }
 }
 
+/** Normalized trap kind of terminator `tm` (string), or `nil` when `tm` is not a trap or has no valid kind. */
+export function xaBeLeafRwTrapKind(tm: unknown): unknown {
+  if (al_equal(al_str(xaAirTermOp(tm)), "trap")) {
+    const as = xaAirTermArgs(tm);
+    if (pairp(as)) {
+      return xaAirVTrapKindNorm(head(as));
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True when `tm` is a non-bail, non-`div0` AIR `trap` terminator eligible for `R8e` read-only cold-error outlining
+ * (`"div0"` stays strictly under `R8` so division-after-read witnesses remain fail-closed).
+ */
+export function xaBeLeafRwR8eTrapP(tm: unknown): unknown {
+  const k = xaBeLeafRwTrapKind(tm);
+  return (stringp(k) && (al_bool((!(al_equal(k, "leaf_bail")))) && al_bool((!(al_equal(k, "div0"))))));
+}
+
+/**
+ * True when block b is a terminal cold error/panic/trap block (zero outgoing CFG edges back to normal execution):
+ * rejects `"leaf_bail"` and `"div0"` up front; when `b`'s final instruction is `call.rt`, unconditionally requires
+ * the callee to be in the cold non-div0 error allowlist (regardless of whether `b` ends in `trap` or `ret`);
+ * otherwise requires a non-bail, non-`div0` `(trap ...)` terminator (e.g. `(error "msg")` or bare `(trap bounds)`).
+ */
+export function xaBeLeafRwR8eBlkOkP(ref: unknown, b: unknown): unknown {
+  const tm = xaBeLeafRbTerm(b);
+  const top = xaBeLeafRwTop(b);
+  const tk = xaBeLeafRwTrapKind(tm);
+  const is = xaBeLeafRbInsts(b);
+  const lastI = (pairp(is) ? xaBeLeafLast(is) : null);
+  const callP = (al_truthy(lastI) ? al_equal(xaBeLeafRwOp(lastI), "call.rt") : null);
+  const rs = (al_truthy(callP) ? xaBeLeafRwRtSym(lastI) : "");
+  return (
+    (!al_truthy(xaBeLeafRwBailTermP(tm)))
+      ? (
+        (!(al_equal(tk, "div0")))
+          ? (
+            al_truthy(xaBeLeafRwLocalDefsP(ref, b))
+              ? (
+                al_truthy(xaBeLeafRwR8BodyOkP(ref, b))
+                  ? (
+                    al_truthy(callP)
+                      ? (
+                        (al_equal(top, "trap") || al_equal(top, "ret")) &&
+                        (
+                          al_equal(rs, "rt_error") ||
+                          (
+                            al_equal(rs, "rt_err_user") ||
+                            (
+                              al_equal(rs, "rt_err_type") ||
+                              (
+                                al_equal(rs, "rt_err_not_num") ||
+                                (
+                                  al_equal(rs, "rt_err_not_str") ||
+                                  (
+                                    al_equal(rs, "rt_err_i64_msg") ||
+                                    (
+                                      al_equal(rs, "rt_prim_oob") ||
+                                      (
+                                        al_equal(rs, "rt_prim_oob_val") ||
+                                        (
+                                          al_equal(rs, "rt_ffi_trap_msg") ||
+                                          (
+                                            al_equal(rs, "rt_ffi_sb_cap_val") ||
+                                            (
+                                              al_equal(rs, "rt_ffi_sb_cap_i64") ||
+                                              (
+                                                al_equal(rs, "rt_w1d_err_not_num_val") ||
+                                                (
+                                                  al_equal(rs, "rt_w1d_err_vsz_val") ||
+                                                  (
+                                                    al_equal(rs, "rt_w1d_err_not_i32v_val") ||
+                                                    (
+                                                      al_equal(rs, "rt_w1d_err_not_i64v_val") ||
+                                                      (
+                                                        al_equal(rs, "rt_w1d_err_not_u8v_val") ||
+                                                        (al_equal(rs, "rt_w1d_err_not_f64v_val") || al_equal(rs, "rt_w1d_err_i32_rng_val"))
+                                                      )
+                                                    )
+                                                  )
+                                                )
+                                              )
+                                            )
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                      : xaBeLeafRwR8eTrapP(tm)
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * (R8e) Read-only terminal cold-error outlining: rewrites a non-entry terminal error/trap block `bn` with
+ * `wr-touched[bn] == false` (zero foreign stores, zero `l.memcpy`, zero FP ops, zero `l.popcnt`, zero unwitnessed
+ * divisions, and zero calls on any path from entry; only pure ALU, constant-offset private stack scratch, and
+ * read-only integer loads may precede it) to `(trap "leaf_bail")`, recording `bn` in `"ro-err-blks"` for per-exit
+ * AIR and dual-label MIR verification. Never touches `R6` return checks or value-returning fallbacks.
+ */
+export function xaBeLeafRwR8e(ref: unknown, bn: unknown): unknown {
+  const ord = (ref.get("order") ?? null);
+  const b = ((pairp(ord) && (!(al_equal(bn, head(ord))))) ? xaBeLeafRwBlk(ref, bn) : null);
+  if (((b === null) || (!(al_truthy(xaBeLeafRwR8eBlkOkP(ref, b)))))) {
+    return sym("fail");
+  } else {
+    const rt = xaBeLeafRwTouchedCore(ref, true);
+    const ref1 = head(rt);
+    const wt = tail(rt);
+    if (wt.has(bn)) {
+      return sym("fail");
+    } else {
+      const r2 = xaBeLeafRwPrune(xaBeLeafRwLog(xaBeLeafRwPutBlk(ref1, xaBeLeafRbMk(bn, xaBeLeafRbParams(b), null, xaBeLeafRwBailTerm(), xaBeLeafRbAttrs(b))), [sym("r8"), bn]));
+      if ((!al_truthy(xaBeLeafRwHasRetP(r2)))) {
+        return sym("fail");
+      } else {
+        return xaBeLeafRwDirty(mapPut(r2, "ro-err-blks", mapPut((r2.get("ro-err-blks") ?? null), bn, true)));
+      }
+    }
+  }
+}
+
 /** Exact Castagnoli (0x82F63B78 = 2197175160) 256-entry CRC32C table as an immutable `.rodata` `'i32v` entry. */
 export function xaBeLeafCrc32cLoop(i: unknown, c: unknown, k: unknown, acc: unknown): unknown {
   if ((k > 0n)) {
@@ -2402,16 +2617,201 @@ export function xaBeLeafRwR17SpanOkP(ap: unknown, ao: unknown, anv: unknown): un
   );
 }
 
-/** Tiny template interpreter for R17 AIR instructions (`(dst-or-nil ty op . args)`): keeps R17 compact in `.text`. */
+/**
+ * Compact R17 template interpreter: `(d op . args)` defaults dst type to `"i64"` (use `b1`/`val`/`ptr`/`i8`/`i32`
+ * shorthand opcodes `vb`/`fw`/`i2p`/`ld8`/`ld32`/`ld64`/`st8`/`st64`/`st64m`/`z64`/`t8`/`hc`/`crt`/`+`/`-`/`*`/`&`/`|`/`^`/`~`/`<<`/`>>`/`>>s`/`==`/`!=`/`<`/`<=`/`>`/`>=`/`u<`/`u<=`/`u>`/`u>=`/`ctz`/`neg`)
+ * so all 14 R17 templates fit in ~3.5 KiB total in `.data` with 0 B static cons `.bss`.
+ */
 export function xaBeLeafRwR17Eas(p: unknown, env: unknown, as: unknown, acc: unknown): unknown {
   if ((as === null)) {
     return reverse(acc);
   } else {
     const a = head(as);
     return xaBeLeafRwR17Eas(p, env, tail(as), cons(
-      (numberp(a) ? [sym("imm-i"), a] : (stringp(a) ? [sym("var"), (p + a)] : (al_eq(a, true) ? [sym("imm-t")] : (al_eq(a, null) ? [sym("imm-nil")] : (symbolp(a) ? (env.get(a) ?? null) : (al_eq(head(a), sym("ty")) ? [sym("imm-type"), nth(1n, a)] : [sym("imm-data"), nth(1n, a)])))))),
+      (numberp(a) ? [sym("imm-i"), a] : (stringp(a) ? [sym("var"), (p + a)] : (al_eq(a, true) ? [sym("imm-t")] : (al_eq(a, null) ? [sym("imm-nil")] : (symbolp(a) ? (() => {
+        switch (a) {
+          case sym("kp1"):
+          {
+            return [sym("imm-i"), -7046029288634856825n];
+          }
+          case sym("kp2"):
+          {
+            return [sym("imm-i"), -4417276706812531889n];
+          }
+          case sym("kp3"):
+          {
+            return [sym("imm-i"), 1609587929392839161n];
+          }
+          case sym("kp4"):
+          {
+            return [sym("imm-i"), -8796714831421723037n];
+          }
+          case sym("kp5"):
+          {
+            return [sym("imm-i"), 2870177450012600261n];
+          }
+          case sym("km01"):
+          {
+            return [sym("imm-i"), 72340172838076673n];
+          }
+          case sym("km80"):
+          {
+            return [sym("imm-i"), -9187201950435737472n];
+          }
+          default:
+          {
+            if (env.has(a)) {
+              return (env.get(a) ?? null);
+            } else {
+              return [sym("var"), (p + al_str(a))];
+            }
+          }
+        }
+      })() : (al_eq(head(a), sym("ty")) ? [sym("imm-type"), al_str(nth(1n, a))] : (al_eq(head(a), sym("sym")) ? [sym("imm-sym"), al_str(nth(1n, a))] : [sym("imm-data"), al_str(nth(1n, a))]))))))),
       acc
     ));
+  }
+}
+
+/** Decode compact R17 op alias `s` to AIR-L opcode string (zero static cons pairs in `.data`). */
+export function xaBeLeafRwR17Op(s: unknown): unknown {
+  switch (s) {
+    case sym("vb"):
+    {
+      return "l.val.bits";
+    }
+    case sym("fw"):
+    {
+      return "l.fix.word";
+    }
+    case sym("i2p"):
+    {
+      return "l.i64.to.ptr";
+    }
+    case sym("hc"):
+    {
+      return "h.const";
+    }
+    case sym("crt"):
+    case sym("crti"):
+    {
+      return "call.rt";
+    }
+    case sym("+"):
+    {
+      return "l.add";
+    }
+    case sym("-"):
+    {
+      return "l.sub";
+    }
+    case sym("*"):
+    {
+      return "l.mul";
+    }
+    case sym("&"):
+    {
+      return "l.and";
+    }
+    case sym("bor"):
+    {
+      return "l.or";
+    }
+    case sym("^"):
+    {
+      return "l.xor";
+    }
+    case sym("~"):
+    {
+      return "l.not";
+    }
+    case sym("neg"):
+    {
+      return "l.neg";
+    }
+    case sym("<<"):
+    {
+      return "l.shl";
+    }
+    case sym(">>"):
+    {
+      return "l.shr";
+    }
+    case sym(">>s"):
+    {
+      return "l.sar";
+    }
+    case sym("ctz"):
+    {
+      return "l.ctz";
+    }
+    case sym("z64"):
+    {
+      return "l.zext";
+    }
+    case sym("t8"):
+    {
+      return "l.trunc";
+    }
+    case sym("=="):
+    {
+      return "l.eq";
+    }
+    case sym("!="):
+    {
+      return "l.ne";
+    }
+    case sym("<"):
+    {
+      return "l.lt";
+    }
+    case sym("<="):
+    {
+      return "l.le";
+    }
+    case sym(">"):
+    {
+      return "l.gt";
+    }
+    case sym(">="):
+    {
+      return "l.ge";
+    }
+    case sym("u<"):
+    {
+      return "l.ult";
+    }
+    case sym("u<="):
+    {
+      return "l.ule";
+    }
+    case sym("u>"):
+    {
+      return "l.ugt";
+    }
+    case sym("u>="):
+    {
+      return "l.uge";
+    }
+    case sym("ld8"):
+    case sym("ld32"):
+    case sym("ld64"):
+    {
+      return "l.loadx";
+    }
+    case sym("st8"):
+    case sym("st64"):
+    {
+      return "l.storex";
+    }
+    case sym("st64m"):
+    {
+      return "l.store";
+    }
+    default:
+    {
+      return null;
+    }
   }
 }
 
@@ -2421,12 +2821,129 @@ export function xaBeLeafRwR17Eis(p: unknown, env: unknown, ss: unknown, acc: unk
   } else {
     const s = head(ss);
     const d = nth(0n, s);
-    const op = nth(2n, s);
-    const as = xaBeLeafRwR17Eas(p, env, tail(tail(tail(s))), null);
-    return xaBeLeafRwR17Eis(p, env, tail(ss), cons(
-      ((d === null) ? xaAirMkInst(null, op, as, null, null, null) : (al_equal(op, "l.i64.to.ptr") ? xaAirMkInst([[(p + d), "ptr"]], op, as, null, null, [["cap", "ffi"]]) : xaBeLeafRwMk((p + d), nth(1n, s), op, as))),
-      acc
-    ));
+    const so = nth(1n, s);
+    if (al_eq(so, sym("rol"))) {
+      const dn = (p + al_str(d));
+      const xv = head(xaBeLeafRwR17Eas(p, env, [nth(2n, s)], null));
+      const k = nth(3n, s);
+      const i0 = xaBeLeafRwMk((dn + "a"), "i64", "l.shl", [xv, [sym("imm-i"), k]]);
+      const i1 = xaBeLeafRwMk((dn + "b"), "i64", "l.shr", [xv, [sym("imm-i"), al_wrap((64n - k))]]);
+      const i2 = xaBeLeafRwMk(dn, "i64", "l.or", [[sym("var"), (dn + "a")], [sym("var"), (dn + "b")]]);
+      return xaBeLeafRwR17Eis(p, env, tail(ss), cons(i2, cons(i1, cons(i0, acc))));
+    } else {
+      const mop = xaBeLeafRwR17Op(so);
+      const op = (al_truthy(mop) ? mop : al_str(nth(2n, s)));
+      const ty = (
+        (mop === null)
+          ? al_str(so)
+          : (() => {
+            switch (so) {
+              case sym("fw"):
+              case sym("hc"):
+              case sym("crt"):
+              {
+                return "val";
+              }
+              case sym("i2p"):
+              {
+                return "ptr";
+              }
+              case sym("t8"):
+              case sym("ld8"):
+              {
+                return "i8";
+              }
+              case sym("ld32"):
+              {
+                return "i32";
+              }
+              case sym("=="):
+              case sym("!="):
+              case sym("<"):
+              case sym("<="):
+              case sym(">"):
+              case sym(">="):
+              case sym("u<"):
+              case sym("u<="):
+              case sym("u>"):
+              case sym("u>="):
+              {
+                return "b1";
+              }
+              default:
+              {
+                return "i64";
+              }
+            }
+          })()
+      );
+      const eas0 = xaBeLeafRwR17Eas(p, env, (al_truthy(mop) ? tail(tail(s)) : tail(tail(tail(s)))), null);
+      const eas = (
+        (al_truthy((() => {
+            switch (so) {
+              case sym("ld8"):
+              case sym("ld32"):
+              case sym("ld64"):
+              {
+                return true;
+              }
+              default:
+              {
+                return null;
+              }
+            }
+          })()) &&
+          (xaListLen(eas0) === 2n))
+          ? xaAppendFast(eas0, [[sym("imm-i"), 1n], [sym("imm-i"), 0n]])
+          : (
+            (al_truthy((() => {
+                switch (so) {
+                  case sym("st8"):
+                  case sym("st64"):
+                  {
+                    return true;
+                  }
+                  default:
+                  {
+                    return null;
+                  }
+                }
+              })()) &&
+              (xaListLen(eas0) === 3n))
+              ? [nth(0n, eas0), nth(1n, eas0), [sym("imm-i"), 1n], [sym("imm-i"), 0n], nth(2n, eas0)]
+              : eas0
+          )
+      );
+      const as = (() => {
+        switch (so) {
+          case sym("z64"):
+          case sym("ld64"):
+          case sym("st64"):
+          case sym("st64m"):
+          {
+            return cons([sym("imm-type"), "i64"], eas);
+          }
+          case sym("ld32"):
+          {
+            return cons([sym("imm-type"), "i32"], eas);
+          }
+          case sym("t8"):
+          case sym("ld8"):
+          case sym("st8"):
+          {
+            return cons([sym("imm-type"), "i8"], eas);
+          }
+          default:
+          {
+            return eas;
+          }
+        }
+      })();
+      return xaBeLeafRwR17Eis(p, env, tail(ss), cons(
+        ((d === null) ? xaAirMkInst(null, op, as, null, null, null) : (al_equal(op, "l.i64.to.ptr") ? xaAirMkInst([[(p + al_str(d)), "ptr"]], op, as, null, null, [["cap", "ffi"]]) : xaBeLeafRwMk((p + al_str(d)), ty, op, as))),
+        acc
+      ));
+    }
   }
 }
 
@@ -2434,7 +2951,7 @@ export function xaBeLeafRwR17Etm(p: unknown, env: unknown, tm: unknown): unknown
   if (al_eq(head(tm), sym("j"))) {
     return xaAirMkTerm(
       "jump",
-      [[sym("blk-ref"), (p + nth(1n, tm)), xaBeLeafRwR17Eas(p, env, nth(2n, tm), null)]],
+      [[sym("blk-ref"), (p + al_str(nth(1n, tm))), xaBeLeafRwR17Eas(p, env, nth(2n, tm), null)]],
       null,
       null
     );
@@ -2442,13 +2959,26 @@ export function xaBeLeafRwR17Etm(p: unknown, env: unknown, tm: unknown): unknown
     return xaAirMkTerm(
       "br",
       [
-        [sym("var"), (p + nth(1n, tm))],
-        [sym("blk-ref"), (p + nth(2n, tm)), xaBeLeafRwR17Eas(p, env, nth(3n, tm), null)],
-        [sym("blk-ref"), (p + nth(4n, tm)), xaBeLeafRwR17Eas(p, env, nth(5n, tm), null)]
+        [sym("var"), (p + al_str(nth(1n, tm)))],
+        [sym("blk-ref"), (p + al_str(nth(2n, tm))), xaBeLeafRwR17Eas(p, env, nth(3n, tm), null)],
+        [sym("blk-ref"), (p + al_str(nth(4n, tm))), xaBeLeafRwR17Eas(p, env, nth(5n, tm), null)]
       ],
       null,
       null
     );
+  }
+}
+
+/** Instantiate R17 template block parameter list `ps` under fresh prefix `p` (defaulting untyped params to `i64`). */
+export function xaBeLeafRwR17Eps(p: unknown, ps: unknown, acc: unknown): unknown {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else {
+    const e = head(ps);
+    return xaBeLeafRwR17Eps(p, tail(ps), cons(
+      (pairp(e) ? [(p + al_str(head(e))), al_str(nth(1n, e)), null] : [(p + al_str(e)), "i64", null]),
+      acc
+    ));
   }
 }
 
@@ -2457,19 +2987,9 @@ export function xaBeLeafRwR17Ebs(p: unknown, env: unknown, bs: unknown, acc: unk
     return reverse(acc);
   } else {
     const b = head(bs);
-    const ps = nth(1n, b);
+    const at = (pairp(tail(tail(tail(tail(b))))) ? nth(4n, b) : null);
     return xaBeLeafRwR17Ebs(p, env, tail(bs), cons(
-      xaBeLeafRbMk((p + nth(0n, b)), (
-        (ps === null)
-          ? null
-          : (() => {
-            const p0 = head(ps);
-            return cons(
-              [(p + head(p0)), nth(1n, p0), null],
-              (pairp(tail(ps)) ? [[(p + head(nth(1n, ps))), nth(1n, nth(1n, ps)), null]] : null)
-            );
-          })()
-      ), xaBeLeafRwR17Eis(p, env, nth(2n, b), null), xaBeLeafRwR17Etm(p, env, nth(3n, b)), null),
+      xaBeLeafRbMk((p + al_str(nth(0n, b))), xaBeLeafRwR17Eps(p, nth(1n, b), null), xaBeLeafRwR17Eis(p, env, nth(2n, b), null), xaBeLeafRwR17Etm(p, env, nth(3n, b)), at),
       acc
     ));
   }
@@ -2493,10 +3013,17 @@ export function xaBeLeafRwR17PutBs(ref: unknown, bs: unknown, nms: unknown, effs
   }
 }
 
-/** Single-engine R17 template expansion: `(ok pre-tpl tm-tpl blks-tpl env bail-p)` -> 1 shared `fresh`/`eis`/`ebs`/`commit`. */
+/** Parse a flat-string R17 template `(pre-tpl tm-tpl blks-tpl)` on demand (zero static cons/GC-root bloat in `.data`/`.bss`). */
+export function xaBeLeafRwR17P(s: unknown, bp: unknown): unknown {
+  const xs = xaStdParseLisp(s);
+  return [nth(0n, xs), nth(1n, xs), nth(2n, xs), bp];
+}
+
+/** Single-engine R17 template expansion: `(pre-tpl tm-tpl blks-tpl bail-p)` -> 1 shared `fresh`/`eis`/`ebs`/`commit`. */
 export function xaBeLeafRwR17Spec(ref: unknown, an: unknown, bn: unknown, rs: unknown, args: unknown, avs: unknown, pre: unknown): unknown {
   const z0 = xaBeLeafIvConst(0n);
   const na = xaListLen(args);
+  const pse = "((pw vb a1)(pb >> pw 3)(pp i2p pb)(sw vb a2)(sv >>s sw 3)(ew vb a3)(ev >>s ew 3)";
   if ((al_equal(rs, "rt_ffi_crc32c") &&
     (na === 3n) &&
     al_truthy(xaBeLeafRwR17SpanOkP(nth(0n, avs), z0, nth(1n, avs))))) {
@@ -2505,268 +3032,24 @@ export function xaBeLeafRwR17Spec(ref: unknown, an: unknown, bn: unknown, rs: un
         ? ((!xaBeLeafRwTouched(ref).has(bn)) ? xaBeLeafRwR9gPreOkP(ref, an, bn, pre) : null)
         : null
     );
-    return [
-      (
-        al_truthy(bp)
-          ? [
-            ["_pw", "i64", "l.val.bits", sym("a1")],
-            ["_pb", "i64", "l.shr", "_pw", 3n],
-            ["_pp", "ptr", "l.i64.to.ptr", "_pb"],
-            ["_nw", "i64", "l.val.bits", sym("a2")],
-            ["_nv", "i64", "l.sar", "_nw", 3n],
-            ["_tb", "val", "h.const", [sym("dt"), "__leaf_crc32c_t0"]],
-            ["_g", "b1", "l.ule", "_nv", 32n]
-          ]
-          : [
-            ["_pw", "i64", "l.val.bits", sym("a1")],
-            ["_pb", "i64", "l.shr", "_pw", 3n],
-            ["_pp", "ptr", "l.i64.to.ptr", "_pb"],
-            ["_nw", "i64", "l.val.bits", sym("a2")],
-            ["_nv", "i64", "l.sar", "_nw", 3n],
-            ["_tb", "val", "h.const", [sym("dt"), "__leaf_crc32c_t0"]]
-          ]
-      ),
-      (
-        al_truthy(bp)
-          ? [sym("b"), "_g", "_h", [0n, 4294967295n], "_bl", null]
-          : [sym("j"), "_h", [0n, 4294967295n]]
-      ),
-      [
-        [
-          "_h",
-          [["_i", "i64"], ["_c", "i64"]],
-          [["_lc", "b1", "l.lt", "_i", "_nv"]],
-          [sym("b"), "_lc", "_b", null, "_d", null]
-        ],
-        [
-          "_b",
-          null,
-          [
-            ["_b8", "i8", "l.loadx", [sym("ty"), "i8"], "_pp", "_i", 1n, 0n],
-            ["_bz", "i64", "l.zext", [sym("ty"), "i64"], "_b8"],
-            ["_xr", "i64", "l.xor", "_c", "_bz"],
-            ["_ix", "i64", "l.and", "_xr", 255n],
-            ["_t3", "i32", "l.loadx", [sym("ty"), "i32"], "_tb", "_ix", 4n, 11n],
-            ["_tz", "i64", "l.zext", [sym("ty"), "i64"], "_t3"],
-            ["_cs", "i64", "l.shr", "_c", 8n],
-            ["_c1", "i64", "l.xor", "_cs", "_tz"],
-            ["_i1", "i64", "l.add", "_i", 1n]
-          ],
-          [sym("j"), "_h", ["_i1", "_c1"]]
-        ],
-        [
-          "_d",
-          null,
-          [
-            ["_fx", "i64", "l.xor", "_c", 4294967295n],
-            ["_fa", "i64", "l.and", "_fx", 4294967295n],
-            ["_fs", "i64", "l.shl", "_fa", 3n],
-            ["_fw", "val", "l.fix.word", "_fs"]
-          ],
-          [sym("j"), "_j", ["_fw"]]
-        ]
-      ],
-      bp
-    ];
+    return xaBeLeafRwR17P(("((pw vb a1)(pb >> pw 3)(pp i2p pb)(nw vb a2)(nv >>s nw 3)(tb hc (dt __leaf_crc32c_t0))" + (al_truthy(bp) ? "(g u<= nv 32))(b g h (0 4294967295) _bl nil)" : ")(j h (0 4294967295))") + "((h (i c)((lc < i nv))(b lc b nil d nil))(b nil((b8 ld8 pp i)(bz z64 b8)(xr ^ c bz)(ix & xr 255)(t3 ld32 tb ix 4 11)(tz z64 t3)(cs >> c 8)(c1 ^ cs tz)(i1 + i 1))(j h (i1 c1)))(d nil((fx ^ c 4294967295)(fa & fx 4294967295)(fs << fa 3)(f fw fs))(j _j (f))))"), bp);
   } else if ((al_equal(rs, "rt_ffi_find_byte") &&
     (na === 5n) &&
     al_truthy(xaBeLeafRwR17SpanOkP(nth(0n, avs), z0, nth(2n, avs))) &&
-    al_truthy(xaBeLeafRwR17FixInP(nth(1n, avs), 0n, 2147483648n)) &&
+    al_truthy(xaBeLeafRwR17FixInP(nth(1n, avs), 0n, xaBeLeafIvSmax())) &&
     al_truthy(xaBeLeafRwR17FixInP(nth(3n, avs), 0n, 2040n)) &&
     al_truthy(xaBeLeafRwR17LeDomP(ref, an, bn, nth(2n, args), nth(3n, args))))) {
-    return [
-      [
-        ["_pw", "i64", "l.val.bits", sym("a1")],
-        ["_pb", "i64", "l.shr", "_pw", 3n],
-        ["_pp", "ptr", "l.i64.to.ptr", "_pb"],
-        ["_sw", "i64", "l.val.bits", sym("a2")],
-        ["_sv", "i64", "l.sar", "_sw", 3n],
-        ["_ew", "i64", "l.val.bits", sym("a3")],
-        ["_ev", "i64", "l.sar", "_ew", 3n],
-        ["_bw", "i64", "l.val.bits", sym("a4")],
-        ["_bv", "i64", "l.sar", "_bw", 3n],
-        ["_rp", "i64", "l.mul", "_bv", 72340172838076673n],
-        ["_l8", "i64", "l.sub", "_ev", 8n]
-      ],
-      [sym("j"), "_sh", ["_sv"]],
-      [
-        [
-          "_sh",
-          [["_i", "i64"]],
-          [["_c1", "b1", "l.le", "_i", "_l8"]],
-          [sym("b"), "_c1", "_sb", null, "_th", ["_i"]]
-        ],
-        [
-          "_sb",
-          null,
-          [
-            ["_w", "i64", "l.loadx", [sym("ty"), "i64"], "_pp", "_i", 1n, 0n],
-            ["_x", "i64", "l.xor", "_w", "_rp"],
-            ["_x1", "i64", "l.sub", "_x", 72340172838076673n],
-            ["_nx", "i64", "l.not", "_x"],
-            ["_m0", "i64", "l.and", "_x1", "_nx"],
-            ["_m", "i64", "l.and", "_m0", -9187201950435737472n],
-            ["_cm", "b1", "l.ne", "_m", 0n]
-          ],
-          [sym("b"), "_cm", "_ht", null, "_sn", null]
-        ],
-        [
-          "_ht",
-          null,
-          [
-            ["_tz", "i64", "l.ctz", "_m"],
-            ["_by", "i64", "l.shr", "_tz", 3n],
-            ["_fi", "i64", "l.add", "_i", "_by"],
-            ["_fs", "i64", "l.shl", "_fi", 3n],
-            ["_fw", "val", "l.fix.word", "_fs"]
-          ],
-          [sym("j"), "_j", ["_fw"]]
-        ],
-        ["_sn", null, [["_i8", "i64", "l.add", "_i", 8n]], [sym("j"), "_sh", ["_i8"]]],
-        [
-          "_th",
-          [["_ti", "i64"]],
-          [["_c2", "b1", "l.lt", "_ti", "_ev"]],
-          [sym("b"), "_c2", "_tb", null, "_ms", null]
-        ],
-        [
-          "_tb",
-          null,
-          [
-            ["_b8", "i8", "l.loadx", [sym("ty"), "i8"], "_pp", "_ti", 1n, 0n],
-            ["_bz", "i64", "l.zext", [sym("ty"), "i64"], "_b8"],
-            ["_ce", "b1", "l.eq", "_bz", "_bv"]
-          ],
-          [sym("b"), "_ce", "_h2", null, "_tn", null]
-        ],
-        [
-          "_h2",
-          null,
-          [["_ts", "i64", "l.shl", "_ti", 3n], ["_tw", "val", "l.fix.word", "_ts"]],
-          [sym("j"), "_j", ["_tw"]]
-        ],
-        ["_tn", null, [["_t1", "i64", "l.add", "_ti", 1n]], [sym("j"), "_th", ["_t1"]]],
-        ["_ms", null, [["_m1", "val", "h.const", -1n]], [sym("j"), "_j", ["_m1"]]]
-      ],
-      null
-    ];
+    return xaBeLeafRwR17P((pse + "(bw vb a4)(bv >>s bw 3)(rp * bv km01)(l8 - ev 8))(j sh (sv))((sh (i)((c1 <= i l8))(b c1 sb nil th (i)))(sb nil((w ld64 pp i)(x ^ w rp)(x1 - x km01)(nx ~ x)(m0 & x1 nx)(m & m0 km80)(cm != m 0))(b cm ht nil sn nil))(ht nil((tz ctz m)(by >> tz 3)(fi + i by)(fs << fi 3)(f fw fs))(j _j (f)))(sn nil((i8 + i 8))(j sh (i8)))(th (ti)((c2 < ti ev))(b c2 tb nil ms nil))(tb nil((b8 ld8 pp ti)(bz z64 b8)(ce == bz bv))(b ce h2 nil tn nil))(h2 nil((ts << ti 3)(tw fw ts))(j _j (tw)))(tn nil((t1 + ti 1))(j th (t1)))(ms nil((m1 hc -1))(j _j (m1))))"), null);
   } else if ((al_equal(rs, "rt_ffi_memeq") &&
     (na === 6n) &&
     al_truthy(xaBeLeafRwR17SpanOkP(nth(0n, avs), nth(1n, avs), nth(4n, avs))) &&
     al_truthy(xaBeLeafRwR17SpanOkP(nth(2n, avs), nth(3n, avs), nth(4n, avs))))) {
-    return [
-      [
-        ["_1w", "i64", "l.val.bits", sym("a1")],
-        ["_1b", "i64", "l.shr", "_1w", 3n],
-        ["_1o", "i64", "l.val.bits", sym("a2")],
-        ["_1v", "i64", "l.sar", "_1o", 3n],
-        ["_1a", "i64", "l.add", "_1b", "_1v"],
-        ["_1p", "ptr", "l.i64.to.ptr", "_1a"],
-        ["_2w", "i64", "l.val.bits", sym("a3")],
-        ["_2b", "i64", "l.shr", "_2w", 3n],
-        ["_2o", "i64", "l.val.bits", sym("a4")],
-        ["_2v", "i64", "l.sar", "_2o", 3n],
-        ["_2a", "i64", "l.add", "_2b", "_2v"],
-        ["_2p", "ptr", "l.i64.to.ptr", "_2a"],
-        ["_nw", "i64", "l.val.bits", sym("a5")],
-        ["_nv", "i64", "l.sar", "_nw", 3n],
-        ["_l8", "i64", "l.sub", "_nv", 8n]
-      ],
-      [sym("j"), "_sh", [0n]],
-      [
-        [
-          "_sh",
-          [["_i", "i64"]],
-          [["_c1", "b1", "l.le", "_i", "_l8"]],
-          [sym("b"), "_c1", "_sb", null, "_th", ["_i"]]
-        ],
-        [
-          "_sb",
-          null,
-          [
-            ["_w1", "i64", "l.loadx", [sym("ty"), "i64"], "_1p", "_i", 1n, 0n],
-            ["_w2", "i64", "l.loadx", [sym("ty"), "i64"], "_2p", "_i", 1n, 0n],
-            ["_ce", "b1", "l.eq", "_w1", "_w2"]
-          ],
-          [sym("b"), "_ce", "_sn", null, "_nq", null]
-        ],
-        ["_sn", null, [["_i8", "i64", "l.add", "_i", 8n]], [sym("j"), "_sh", ["_i8"]]],
-        [
-          "_th",
-          [["_ti", "i64"]],
-          [["_c2", "b1", "l.lt", "_ti", "_nv"]],
-          [sym("b"), "_c2", "_tb", null, "_eq", null]
-        ],
-        [
-          "_tb",
-          null,
-          [
-            ["_x1", "i8", "l.loadx", [sym("ty"), "i8"], "_1p", "_ti", 1n, 0n],
-            ["_z1", "i64", "l.zext", [sym("ty"), "i64"], "_x1"],
-            ["_x2", "i8", "l.loadx", [sym("ty"), "i8"], "_2p", "_ti", 1n, 0n],
-            ["_z2", "i64", "l.zext", [sym("ty"), "i64"], "_x2"],
-            ["_cb", "b1", "l.eq", "_z1", "_z2"]
-          ],
-          [sym("b"), "_cb", "_tn", null, "_nq", null]
-        ],
-        ["_tn", null, [["_t1", "i64", "l.add", "_ti", 1n]], [sym("j"), "_th", ["_t1"]]],
-        ["_eq", null, [["_vt", "val", "h.const", true]], [sym("j"), "_j", ["_vt"]]],
-        ["_nq", null, [["_vn", "val", "h.const", null]], [sym("j"), "_j", ["_vn"]]]
-      ],
-      null
-    ];
+    return xaBeLeafRwR17P("((w1 vb a1)(b1 >> w1 3)(o1 vb a2)(v1 >>s o1 3)(q1 + b1 v1)(p1 i2p q1)(w2 vb a3)(b2 >> w2 3)(o2 vb a4)(v2 >>s o2 3)(q2 + b2 v2)(p2 i2p q2)(nw vb a5)(nv >>s nw 3)(l8 - nv 8))(j sh (0))((sh (i)((c1 <= i l8))(b c1 sb nil th (i)))(sb nil((u1 ld64 p1 i)(u2 ld64 p2 i)(ce == u1 u2))(b ce sn nil nq nil))(sn nil((i8 + i 8))(j sh (i8)))(th (ti)((c2 < ti nv))(b c2 tb nil eq nil))(tb nil((x1 ld8 p1 ti)(z1 z64 x1)(x2 ld8 p2 ti)(z2 z64 x2)(cb == z1 z2))(b cb tn nil nq nil))(tn nil((t1 + ti 1))(j th (t1)))(eq nil((vt hc t))(j _j (vt)))(nq nil((vn hc nil))(j _j (vn))))", null);
   } else if ((al_equal(rs, "rt_ffi_memset") &&
     (na === 4n) &&
     al_truthy(xaBeLeafRwR17SpanOkP(nth(0n, avs), z0, nth(2n, avs))) &&
     al_truthy(xaBeLeafRwR17FixInP(nth(1n, avs), 0n, 2040n)))) {
-    return [
-      [
-        ["_dw", "i64", "l.val.bits", sym("a1")],
-        ["_db", "i64", "l.shr", "_dw", 3n],
-        ["_dp", "ptr", "l.i64.to.ptr", "_db"],
-        ["_bw", "i64", "l.val.bits", sym("a2")],
-        ["_bv", "i64", "l.sar", "_bw", 3n],
-        ["_b8", "i8", "l.trunc", [sym("ty"), "i8"], "_bv"],
-        ["_rp", "i64", "l.mul", "_bv", 72340172838076673n],
-        ["_nw", "i64", "l.val.bits", sym("a3")],
-        ["_nv", "i64", "l.sar", "_nw", 3n],
-        ["_l8", "i64", "l.sub", "_nv", 8n]
-      ],
-      [sym("j"), "_sh", [0n]],
-      [
-        [
-          "_sh",
-          [["_i", "i64"]],
-          [["_c1", "b1", "l.le", "_i", "_l8"]],
-          [sym("b"), "_c1", "_sb", null, "_th", ["_i"]]
-        ],
-        [
-          "_sb",
-          null,
-          [
-            [null, null, "l.storex", [sym("ty"), "i64"], "_dp", "_i", 1n, 0n, "_rp"],
-            ["_i8", "i64", "l.add", "_i", 8n]
-          ],
-          [sym("j"), "_sh", ["_i8"]]
-        ],
-        [
-          "_th",
-          [["_ti", "i64"]],
-          [["_c2", "b1", "l.lt", "_ti", "_nv"]],
-          [sym("b"), "_c2", "_tb", null, "_j", [sym("a3")]]
-        ],
-        [
-          "_tb",
-          null,
-          [
-            [null, null, "l.storex", [sym("ty"), "i8"], "_dp", "_ti", 1n, 0n, "_b8"],
-            ["_t1", "i64", "l.add", "_ti", 1n]
-          ],
-          [sym("j"), "_th", ["_t1"]]
-        ]
-      ],
-      null
-    ];
+    return xaBeLeafRwR17P("((dw vb a1)(db >> dw 3)(dp i2p db)(bw vb a2)(bv >>s bw 3)(b8 t8 bv)(rp * bv km01)(nw vb a3)(nv >>s nw 3)(l8 - nv 8))(j sh (0))((sh (i)((c1 <= i l8))(b c1 sb nil th (i)))(sb nil((nil st64 dp i rp)(i8 + i 8))(j sh (i8)))(th (ti)((c2 < ti nv))(b c2 tb nil _j (a3)))(tb nil((nil st8 dp ti b8)(t1 + ti 1))(j th (t1))))", null);
   } else if (((al_equal(rs, "rt_ffi_memcpy") &&
       (na === 4n) &&
       al_truthy(xaBeLeafRwR17SpanOkP(nth(0n, avs), z0, nth(2n, avs))) &&
@@ -2776,112 +3059,136 @@ export function xaBeLeafRwR17Spec(ref: unknown, an: unknown, bn: unknown, rs: un
       al_truthy(xaBeLeafRwR17SpanOkP(nth(0n, avs), nth(1n, avs), nth(4n, avs))) &&
       al_truthy(xaBeLeafRwR17SpanOkP(nth(2n, avs), nth(3n, avs), nth(4n, avs)))))) {
     const catP = al_bool((na === 6n));
-    return [
-      (
-        al_truthy(catP)
-          ? [
-            ["_dw", "i64", "l.val.bits", sym("a1")],
-            ["_db", "i64", "l.shr", "_dw", 3n],
-            ["_do", "i64", "l.val.bits", sym("a2")],
-            ["_dv", "i64", "l.sar", "_do", 3n],
-            ["_da", "i64", "l.add", "_db", "_dv"],
-            ["_dp", "ptr", "l.i64.to.ptr", "_da"],
-            ["_sw", "i64", "l.val.bits", sym("a3")],
-            ["_sb", "i64", "l.shr", "_sw", 3n],
-            ["_so", "i64", "l.val.bits", sym("a4")],
-            ["_sv", "i64", "l.sar", "_so", 3n],
-            ["_sa", "i64", "l.add", "_sb", "_sv"],
-            ["_sp", "ptr", "l.i64.to.ptr", "_sa"],
-            ["_nw", "i64", "l.val.bits", sym("a5")],
-            ["_nv", "i64", "l.sar", "_nw", 3n],
-            ["_l8", "i64", "l.sub", "_nv", 8n]
-          ]
-          : [
-            ["_dw", "i64", "l.val.bits", sym("a1")],
-            ["_db", "i64", "l.shr", "_dw", 3n],
-            ["_dp", "ptr", "l.i64.to.ptr", "_db"],
-            ["_sw", "i64", "l.val.bits", sym("a2")],
-            ["_sb", "i64", "l.shr", "_sw", 3n],
-            ["_sp", "ptr", "l.i64.to.ptr", "_sb"],
-            ["_nw", "i64", "l.val.bits", sym("a3")],
-            ["_nv", "i64", "l.sar", "_nw", 3n],
-            ["_l8", "i64", "l.sub", "_nv", 8n]
-          ]
-      ),
-      [sym("j"), "_sh", [0n]],
-      (
-        al_truthy(catP)
-          ? [
-            [
-              "_sh",
-              [["_i", "i64"]],
-              [["_c1", "b1", "l.le", "_i", "_l8"]],
-              [sym("b"), "_c1", "_sb", null, "_th", ["_i"]]
-            ],
-            [
-              "_sb",
-              null,
-              [
-                ["_w", "i64", "l.loadx", [sym("ty"), "i64"], "_sp", "_i", 1n, 0n],
-                [null, null, "l.storex", [sym("ty"), "i64"], "_dp", "_i", 1n, 0n, "_w"],
-                ["_i8", "i64", "l.add", "_i", 8n]
-              ],
-              [sym("j"), "_sh", ["_i8"]]
-            ],
-            [
-              "_th",
-              [["_ti", "i64"]],
-              [["_c2", "b1", "l.lt", "_ti", "_nv"]],
-              [sym("b"), "_c2", "_tb", null, "_j", [sym("a5")]]
-            ],
-            [
-              "_tb",
-              null,
-              [
-                ["_b8", "i8", "l.loadx", [sym("ty"), "i8"], "_sp", "_ti", 1n, 0n],
-                [null, null, "l.storex", [sym("ty"), "i8"], "_dp", "_ti", 1n, 0n, "_b8"],
-                ["_t1", "i64", "l.add", "_ti", 1n]
-              ],
-              [sym("j"), "_th", ["_t1"]]
-            ]
-          ]
-          : [
-            [
-              "_sh",
-              [["_i", "i64"]],
-              [["_c1", "b1", "l.le", "_i", "_l8"]],
-              [sym("b"), "_c1", "_sb", null, "_th", ["_i"]]
-            ],
-            [
-              "_sb",
-              null,
-              [
-                ["_w", "i64", "l.loadx", [sym("ty"), "i64"], "_sp", "_i", 1n, 0n],
-                [null, null, "l.storex", [sym("ty"), "i64"], "_dp", "_i", 1n, 0n, "_w"],
-                ["_i8", "i64", "l.add", "_i", 8n]
-              ],
-              [sym("j"), "_sh", ["_i8"]]
-            ],
-            [
-              "_th",
-              [["_ti", "i64"]],
-              [["_c2", "b1", "l.lt", "_ti", "_nv"]],
-              [sym("b"), "_c2", "_tb", null, "_j", [sym("a3")]]
-            ],
-            [
-              "_tb",
-              null,
-              [
-                ["_b8", "i8", "l.loadx", [sym("ty"), "i8"], "_sp", "_ti", 1n, 0n],
-                [null, null, "l.storex", [sym("ty"), "i8"], "_dp", "_ti", 1n, 0n, "_b8"],
-                ["_t1", "i64", "l.add", "_ti", 1n]
-              ],
-              [sym("j"), "_th", ["_t1"]]
-            ]
-          ]
-      ),
-      null
-    ];
+    return xaBeLeafRwR17P(((
+      al_truthy(catP)
+        ? "((dw vb a1)(db >> dw 3)(do vb a2)(dv >>s do 3)(da + db dv)(dp i2p da)(sw vb a3)(sb >> sw 3)(so vb a4)(sv >>s so 3)(sa + sb sv)(sp i2p sa)(nw vb a5)(nv >>s nw 3)(l8 - nv 8))"
+        : "((dw vb a1)(db >> dw 3)(dp i2p db)(sw vb a2)(sb >> sw 3)(sp i2p sb)(nw vb a3)(nv >>s nw 3)(l8 - nv 8))"
+    ) + "(j sh (0))((sh (i)((c1 <= i l8))(b c1 sb nil th (i)))(sb nil((w ld64 sp i)(nil st64 dp i w)(i8 + i 8))(j sh (i8)))(th (ti)((c2 < ti nv))(b c2 tb nil _j (" + (al_truthy(catP) ? "a5" : "a3") + ")))(tb nil((b8 ld8 sp ti)(nil st8 dp ti b8)(t1 + ti 1))(j th (t1))))"), null);
+  } else {
+    return xaBeLeafRwR17SpecB(ref, an, bn, rs, args, avs, pse);
+  }
+}
+
+/** Generate one XXH64 stripe round (`m-p = nil`) or lane-merge round (`m-p = t`) template string for lane `j`. */
+export function xaBeLeafRwR17XxhS(mP: unknown, j: unknown, a: unknown): unknown {
+  const k = al_str(j);
+  if (al_truthy(mP)) {
+    return ("(t" + k + " * v" + k + " kp2)(u" + k + "c rol t" + k + " 31)(u" + k + " * u" + k + "c kp1)(x" + k + " ^ " + a + " u" + k + ")(y" + k + " * x" + k + " kp1)(z" + k + " + y" + k + " kp4)");
+  } else {
+    return ("(w" + k + " ld64 pp si 1 " + al_str(a) + ")(m" + k + " * w" + k + " kp2)(q" + k + " + v" + k + " m" + k + ")(r" + k + " rol q" + k + " 31)(n" + k + " * r" + k + " kp1)");
+  }
+}
+
+/** Exact upstream XXH64 R17 template (`rt_ffi_xxh64`, 4-lane stripe + 8/4/1 tail + avalanche). */
+export function xaBeLeafRwR17Xxh64(rawSeedP: unknown): unknown {
+  return xaBeLeafRwR17P(((
+    al_truthy(rawSeedP)
+      ? "((pw vb a1)(pb >> pw 3)(pp i2p pb)(nw vb a2)(nv >>s nw 3))(j kj (a3))("
+      : "((pw vb a1)(pb >> pw 3)(pp i2p pb)(nw vb a2)(nv >>s nw 3)(kw vb a3)(kt & kw 7)(kf == kt 0))(b kf kfx nil kcl nil)((kfx nil((k0 >>s kw 3))(j kj (k0)))(kcl nil((k1 crti (sym rt_w1d_val_to_low_u64) a3))(j kj (k1))(\"cold\"))"
+  ) + "(kj (kv)((g32 >= nv 32))(b g32 s0 nil sm nil))(s0 nil((v1a + kv kp1)(v10 + v1a kp2)(v20 + kv kp2)(v40 - kv kp1)(l32 - nv 32))(j sl (0 v10 v20 kv v40)))(sl (si v1 v2 v3 v4)((sc <= si l32))(b sc sb nil sd nil))(sb nil(" + xaBeLeafRwR17XxhS(null, 1n, 0n) + xaBeLeafRwR17XxhS(null, 2n, 8n) + xaBeLeafRwR17XxhS(null, 3n, 16n) + xaBeLeafRwR17XxhS(null, 4n, 24n) + "(si2 + si 32))(j sl (si2 n1 n2 n3 n4)))(sd nil((c1 rol v1 1)(c2 rol v2 7)(c3 rol v3 12)(c4 rol v4 18)(h0a + c1 c2)(h0b + c3 c4)(h00 + h0a h0b)" + xaBeLeafRwR17XxhS(true, 1n, "h00") + xaBeLeafRwR17XxhS(true, 2n, "z1") + xaBeLeafRwR17XxhS(true, 3n, "z2") + xaBeLeafRwR17XxhS(true, 4n, "z3") + ")(j ta (si z4)))(sm nil((hs + kv kp5))(j ta (0 hs)))(ta (ti h0)((h1 + h0 nv)(l8 - nv 8))(j t8h (ti h1)))(t8h (i8 h8)((c8 <= i8 l8))(b c8 t8b nil t4 nil))(t8b nil((w8 ld64 pp i8)(p8 * w8 kp2)(q8 rol p8 31)(k8 * q8 kp1)(x8 ^ h8 k8)(d8 rol x8 27)(e8 * d8 kp1)(h8n + e8 kp4)(i8n + i8 8))(j t8h (i8n h8n)))(t4 nil((l4 - nv 4)(c40 <= i8 l4))(b c40 t4b nil t1h (i8 h8)))(t4b nil((w40 ld32 pp i8)(w4z z64 w40)(k4 * w4z kp1)(x40 ^ h8 k4)(d4 rol x40 23)(e4 * d4 kp2)(h4n + e4 kp3)(i4n + i8 4))(j t1h (i4n h4n)))(t1h (i1 h1a)((c10 < i1 nv))(b c10 t1b nil av nil))(t1b nil((b10 ld8 pp i1)(b1z z64 b10)(k10 * b1z kp5)(x10 ^ h1a k10)(d1 rol x10 11)(h1n * d1 kp1)(i1n + i1 1))(j t1h (i1n h1n)))(av nil((av1 >> h1a 33)(av2 ^ h1a av1)(av3 * av2 kp2)(av4 >> av3 29)(av5 ^ av3 av4)(av6 * av5 kp3)(av7 >> av6 32)(hf ^ av6 av7)(rv crt (sym rt_w1d_u64_to_val) hf))(j _j (rv))))"), null);
+}
+
+/** R17 template builder for LEB128/ZigZag read (`zz-p = nil/t`) and write (`zz-p = nil/t`). */
+export function xaBeLeafRwR17ReadLeb(zzP: unknown, pse: unknown): unknown {
+  return xaBeLeafRwR17P((pse + "(ow vb a4)(ob >> ow 3)(fw vb a5)(fv >>s fw 3)(oa + ob fv)(op i2p oa)(ce >= sv ev))(b ce er nil f0 nil)((er nil((m1 hc -1))(j _j (m1)))(f0 nil((b0 ld8 pp sv)(z0 z64 b0)(c0 < z0 128)(p1 + sv 1))(b c0 st (z0 p1) lp0 nil))(lp0 nil((q0 & z0 127))(j lh (p1 q0 7)))(lh (p ac sh)((cs < sh 63))(b cs lb nil b9c nil))(lb nil((cp >= p ev))(b cp er nil lb2 nil))(lb2 nil((bi ld8 pp p)(bz z64 bi)(p2 + p 1)(bm & bz 127)(bs << bm sh)(q2 bor ac bs)(hi & bz 128)(cd == hi 0)(sh2 + sh 7))(b cd st (q2 p2) lh (p2 q2 sh2)))(b9c nil((cp9 >= p ev))(b cp9 er nil b9 nil))(b9 nil((b98 ld8 pp p)(b9z z64 b98)(ov9 u> b9z 1)(b9s << b9z 63)(q9 bor ac b9s)(p9 + p 1))(b ov9 er nil st (q9 p9)))" + (
+    al_truthy(zzP)
+      ? "(st (rv0 rp)((zs >> rv0 1)(za & rv0 1)(zn neg za)(zv ^ zs zn)(nil st64m op 0 zv)(rs << rp 3)(rw fw rs))(j _j (rw))))"
+      : "(st (rv0 rp)((nil st64m op 0 rv0)(rs << rp 3)(rw fw rs))(j _j (rw))))"
+  )), null);
+}
+
+/** Build R17 LEB128/ZigZag write template string (`zz-p` = zigzag, `raw-u-p` = untagged `raw-u64-mod` input). */
+export function xaBeLeafRwR17WriteLeb(zzP: unknown, rawUP: unknown, pse: unknown): unknown {
+  return xaBeLeafRwR17P((pse + (al_truthy(zzP) ? "(vw vb a4)(vs >>s vw 3)(vl << vs 1)(vr >>s vs 63)(u0 ^ vl vr)(ce >= sv ev))" : (al_truthy(rawUP) ? "(u0 + a4 0)(ce >= sv ev))" : "(vw vb a4)(u0 >> vw 3)(ce >= sv ev))")) + "(b ce er nil f0 nil)((er nil((m1 hc -1))(j _j (m1)))(f0 nil((c1 u< u0 128))(b c1 f1 nil ch (u0 1)))(f1 nil((b0 t8 u0)(nil st8 pp sv b0)(p1 + sv 1)(s1 << p1 3)(w1 fw s1))(j _j (w1)))(ch (tt nd)((ct u>= tt 128))(b ct cb nil ck nil))(cb nil((t2 >> tt 7)(n2 + nd 1))(j ch (t2 n2)))(ck nil((pe + sv nd)(ov > pe ev))(b ov er nil wh (sv u0)))(wh (wp wv)((cw2 u>= wv 128))(b cw2 wb nil wd nil))(wb nil((wm & wv 127)(wo bor wm 128)(w8 t8 wo)(nil st8 pp wp w8)(wp2 + wp 1)(wv2 >> wv 7))(j wh (wp2 wv2)))(wd nil((wf8 t8 wv)(nil st8 pp wp wf8)(wpf + wp 1)(ws << wpf 3)(ww fw ws))(j _j (ww))))"), null);
+}
+
+/** Second half of R17 specs (XXH64, JSON WS/special SWAR, `.rodata` span_eq, LEB128/ZigZag read/write). */
+export function xaBeLeafRwR17SpecB(ref: unknown, an: unknown, bn: unknown, rs: unknown, args: unknown, avs: unknown, pse: unknown): unknown {
+  const z0 = xaBeLeafIvConst(0n);
+  const na = xaListLen(args);
+  if ((al_equal(rs, "rt_ffi_xxh64") &&
+    (na === 4n) &&
+    al_truthy(xaBeLeafRwR17SpanOkP(nth(0n, avs), z0, nth(1n, avs))))) {
+    const sn = xaBeLeafRwVname(nth(3n, args));
+    const stg = (al_truthy(sn) ? ((ref.get("tags") ?? null).get(sn) ?? null) : null);
+    const rawP = (
+      al_truthy(sn)
+        ? (al_equal(xaBeLeafRwTy(ref, sn), "i64") && al_equal(stg, "raw-u64-mod"))
+        : null
+    );
+    const ok = (
+      al_truthy(rawP)
+        ? rawP
+        : al_or(
+          (vecp(nth(2n, avs)) ? xaBeLeafIvZ(nth(2n, avs)) : null),
+          () => (al_equal(stg, "tagged-60-unsigned") || al_equal(stg, "tagged-61-signed"))
+        )
+    );
+    if (al_truthy(ok)) {
+      return xaBeLeafRwR17Xxh64(rawP);
+    } else {
+      return null;
+    }
+  } else if ((al_equal(rs, "rt_ffi_skip_json_ws") &&
+    (na === 4n) &&
+    al_truthy(xaBeLeafRwR17SpanOkP(nth(0n, avs), z0, nth(2n, avs))) &&
+    al_truthy(xaBeLeafRwR17FixInP(nth(1n, avs), 0n, xaBeLeafIvSmax())) &&
+    al_truthy(xaBeLeafRwR17LeDomP(ref, an, bn, nth(2n, args), nth(3n, args))))) {
+    return xaBeLeafRwR17P((pse + ")(j h (sv))((h (i)((c < i ev))(b c b nil d nil))(b nil((b8 ld8 pp i)(bz z64 b8)(cg > bz 32))(b cg d nil b2 nil))(b2 nil((sh >> 4294977024 bz)(m & sh 1)(cw != m 0)(i1 + i 1))(b cw h (i1) d nil))(d nil((fs << i 3)(f fw fs))(j _j (f))))"), null);
+  } else if ((al_equal(rs, "rt_ffi_find_json_special") &&
+    (na === 4n) &&
+    al_truthy(xaBeLeafRwR17SpanOkP(nth(0n, avs), z0, nth(2n, avs))) &&
+    al_truthy(xaBeLeafRwR17FixInP(nth(1n, avs), 0n, xaBeLeafIvSmax())) &&
+    al_truthy(xaBeLeafRwR17LeDomP(ref, an, bn, nth(2n, args), nth(3n, args))))) {
+    return xaBeLeafRwR17P((pse + "(l8 - ev 8))(j sh (sv))((sh (i)((c1 <= i l8))(b c1 sb nil th (i)))(sb nil((w ld64 pp i)(q ^ w 2459565876494606882)(b ^ w 6655295901103053916)(w0 - w 2314885530818453536)(lo bor w w0)(q1 - q km01)(nq ~ q)(mq & q1 nq)(b1 - b km01)(nb ~ b)(mb & b1 nb)(m0 bor mq mb)(m1 bor lo m0)(m & m1 km80)(cm != m 0))(b cm ht nil sn nil))(ht nil((tz ctz m)(by >> tz 3)(fi + i by)(fs << fi 3)(f fw fs))(j _j (f)))(sn nil((i8 + i 8))(j sh (i8)))(th (ti)((c2 < ti ev))(b c2 tb nil ms nil))(tb nil((b8 ld8 pp ti)(bz z64 b8)(bd - bz 32)(s1 u> bd 95))(b s1 h2 nil tb2 nil))(tb2 nil((s3 == bz 34))(b s3 h2 nil tb3 nil))(tb3 nil((s4 == bz 92))(b s4 h2 nil tn nil))(h2 nil((ts << ti 3)(tw fw ts))(j _j (tw)))(tn nil((t1 + ti 1))(j th (t1)))(ms nil((es << ev 3)(ew2 fw es))(j _j (ew2))))"), null);
+  } else if ((al_equal(rs, "rt_ffi_span_eq") && (na === 4n))) {
+    const ro = (ref.get("ro") ?? null);
+    const hi = (mapp(ro) ? xaBeLeafRwDop(ref, xaBeLeafRwVname(nth(3n, args)), "h.const") : null);
+    const a0 = ((al_truthy(hi) && al_equal(xaBeLeafRwDty(hi), "val")) ? xaBeLeafRwArg(hi, 0n) : null);
+    const re = (
+      (pairp(a0) && al_eq(head(a0), sym("imm-data")) && ro.has(al_str(nth(1n, a0))))
+        ? (ro.get(al_str(nth(1n, a0))) ?? null)
+        : null
+    );
+    const sl = ((al_truthy(re) && al_eq(head(re), sym("str"))) ? nth(1n, re) : null);
+    if ((al_truthy(sl) &&
+      al_truthy(xaBeLeafRwR17SpanOkP(nth(0n, avs), nth(1n, avs), xaBeLeafIvConst((sl * 8n)))))) {
+      return xaBeLeafRwR17P(("((pw vb a1)(pb >> pw 3)(ow vb a2)(ov >>s ow 3)(pa + pb ov)(pp i2p pa))(j h (0))((h (i)((c < i " + al_str(sl) + "))(b c b nil eq nil))(b nil((x1 ld8 pp i)(z1 z64 x1)(x2 ld8 a3 i 1 14)(z2 z64 x2)(ce == z1 z2))(b ce n nil nq nil))(n nil((i1 + i 1))(j h (i1)))(eq nil((vt hc t))(j _j (vt)))(nq nil((vn hc nil))(j _j (vn))))"), null);
+    } else {
+      return null;
+    }
+  } else if (((al_equal(rs, "rt_ffi_read_leb128_to") || al_equal(rs, "rt_ffi_read_zigzag_to")) &&
+    (na === 6n) &&
+    al_truthy(xaBeLeafRwR17SpanOkP(nth(0n, avs), z0, nth(2n, avs))) &&
+    al_truthy(xaBeLeafRwR17FixInP(nth(1n, avs), 0n, xaBeLeafIvSmax())) &&
+    al_truthy(xaBeLeafRwR17LeDomP(ref, an, bn, nth(2n, args), nth(3n, args))) &&
+    al_truthy(xaBeLeafRwR17SpanOkP(nth(3n, avs), nth(4n, avs), xaBeLeafIvConst(64n))))) {
+    return xaBeLeafRwR17ReadLeb(al_equal(rs, "rt_ffi_read_zigzag_to"), pse);
+  } else if (((al_equal(rs, "rt_ffi_write_leb128") || al_equal(rs, "rt_ffi_write_zigzag")) &&
+    (na === 5n) &&
+    al_truthy(xaBeLeafRwR17SpanOkP(nth(0n, avs), z0, nth(2n, avs))) &&
+    al_truthy(xaBeLeafRwR17FixInP(nth(1n, avs), 0n, xaBeLeafIvSmax())) &&
+    al_truthy(xaBeLeafRwR17LeDomP(ref, an, bn, nth(2n, args), nth(3n, args))))) {
+    const zzP = al_equal(rs, "rt_ffi_write_zigzag");
+    const vn = xaBeLeafRwVname(nth(4n, args));
+    const rawP = (
+      (!al_truthy(zzP))
+        ? (
+          al_truthy(vn)
+            ? (
+              al_equal(xaBeLeafRwTy(ref, vn), "i64") &&
+              al_equal(((ref.get("tags") ?? null).get(vn) ?? null), "raw-u64-mod")
+            )
+            : null
+        )
+        : null
+    );
+    const vok = (al_truthy(zzP) ? (vecp(nth(3n, avs)) ? xaBeLeafIvZ(nth(3n, avs)) : null) : (al_truthy(rawP) ? true : xaBeLeafRwR17FixInP(nth(3n, avs), 0n, xaBeLeafIvSmax())));
+    if (al_truthy(vok)) {
+      return xaBeLeafRwR17WriteLeb(zzP, rawP, pse);
+    } else {
+      return null;
+    }
   } else {
     return null;
   }
@@ -2950,6 +3257,47 @@ export function xaBeLeafRwR17LeWalk(ref: unknown, cfg: unknown, idom: unknown, b
   }
 }
 
+/** True when runtime symbol `rs` is one of the 14 pure borrowed-slice FFI routines expanded by R17. */
+export function xaBeLeafRwR17SymP(rs: unknown): unknown {
+  return (
+    al_equal(rs, "rt_ffi_crc32c") ||
+    (
+      al_equal(rs, "rt_ffi_find_byte") ||
+      (
+        al_equal(rs, "rt_ffi_memeq") ||
+        (
+          al_equal(rs, "rt_ffi_memset") ||
+          (
+            al_equal(rs, "rt_ffi_memcpy") ||
+            (
+              al_equal(rs, "rt_ffi_copy_at") ||
+              (
+                al_equal(rs, "rt_ffi_xxh64") ||
+                (
+                  al_equal(rs, "rt_ffi_skip_json_ws") ||
+                  (
+                    al_equal(rs, "rt_ffi_find_json_special") ||
+                    (
+                      al_equal(rs, "rt_ffi_span_eq") ||
+                      (
+                        al_equal(rs, "rt_ffi_read_leb128_to") ||
+                        (
+                          al_equal(rs, "rt_ffi_read_zigzag_to") ||
+                          (al_equal(rs, "rt_ffi_write_leb128") || al_equal(rs, "rt_ffi_write_zigzag"))
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
 /** (R17) Checked borrowed-slice FFI call expansion for `dn = (call.rt (sym rt_ffi_*) ...)`. */
 export function xaBeLeafRwR17(ref: unknown, dn: unknown): unknown {
   const d = xaBeLeafRwDef(ref, dn);
@@ -2969,17 +3317,7 @@ export function xaBeLeafRwR17(ref: unknown, dn: unknown): unknown {
     })()
   );
   if ((!(al_truthy(capOk) &&
-    al_truthy(xaBeX64LeafInP(
-      rs,
-      [
-        "rt_ffi_crc32c",
-        "rt_ffi_find_byte",
-        "rt_ffi_memeq",
-        "rt_ffi_memset",
-        "rt_ffi_memcpy",
-        "rt_ffi_copy_at"
-      ]
-    )) &&
+    al_truthy(xaBeLeafRwR17SymP(rs)) &&
     ((!(al_equal(rs, "rt_ffi_crc32c"))) || al_truthy((ref.get("crc-ok") ?? null)))))) {
     return sym("fail");
   } else {

@@ -3961,7 +3961,7 @@ function xaAirVCheckOpCapsEff(op, args, attrs, src, privP, fnCaps, fnMap, fnName
                 al_eq(xaAirVOpTag(head(args)), sym("imm-i"))
                   ? (() => {
                     const n = xaAirVOpArg1(head(args));
-                    return (numberp(n) && (al_bool((!f64p(n))) && (al_bool((n >= 1n)) && al_bool((n <= 256n)))));
+                    return (numberp(n) && (al_bool((!f64p(n))) && (al_bool((n >= 1n)) && al_bool((n <= 2048n)))));
                   })()
                   : null
               )

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 267 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 268 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -720,9 +720,27 @@ def xa_be_leaf_iv_cmp_eval(op, x, y):
 
 # True when op is an integer compare the domain refines.
 def xa_be_leaf_iv_cmp_op_p(op):
-    return xa_be_x64_leaf_in_p(
-        op,
-        ["l.eq", "l.ne", "l.lt", "l.le", "l.gt", "l.ge", "l.ult", "l.ule", "l.ugt", "l.uge"]
+    return (
+        al_equal(op, "l.eq") or
+        (
+            al_equal(op, "l.ne") or
+            (
+                al_equal(op, "l.lt") or
+                (
+                    al_equal(op, "l.le") or
+                    (
+                        al_equal(op, "l.gt") or
+                        (
+                            al_equal(op, "l.ge") or
+                            (
+                                al_equal(op, "l.ult") or
+                                (al_equal(op, "l.ule") or (al_equal(op, "l.ugt") or al_equal(op, "l.uge")))
+                            )
+                        )
+                    )
+                )
+            )
+        )
     )
 
 # Collect `(slot name args)` for every block reference of terminator `tm` (slot 0 jump, 1/2 br true/false, 3.. switch).
@@ -1436,6 +1454,54 @@ def xa_be_leaf_iv_ro_load(st, env, cfg, op, dty, as_):
     else:
         return None
 
+# Exact round-trip identity `(l.sext|l.zext i64 (l.trunc i8|i16|i32 x)) == x` when `x`'s proven interval fits width `w`.
+def xa_be_leaf_iv_trunc_id_p(st, env, cfg, se, x):
+    sn = (nth(1, se) if (pairp(se) and al_eq(head(se), sym("var"))) else None)
+    xn = (nth(1, x) if (pairp(x) and al_eq(head(x), sym("var"))) else None)
+    si = (xa_be_leaf_iv_def(cfg, sn) if (al_truthy(sn) and al_truthy(xn)) else None)
+    sop = (str(xa_air_inst_op(si)) if al_truthy(si) else "")
+    sas = (xa_air_inst_args(si) if al_truthy(si) else None)
+    tn = (
+        nth(1, nth(1, sas))
+        if ((al_equal(sop, "l.sext") or al_equal(sop, "l.zext")) and
+            al_num_eq(xa_list_len(sas), 2) and
+            pairp(nth(0, sas)) and
+            al_eq(head(nth(0, sas)), sym("imm-type")) and
+            al_equal(str(nth(1, nth(0, sas))), "i64") and
+            pairp(nth(1, sas)) and
+            al_eq(head(nth(1, sas)), sym("var")))
+        else None
+    )
+    ti = (xa_be_leaf_iv_def(cfg, tn) if al_truthy(tn) else None)
+    tas = (
+        xa_air_inst_args(ti)
+        if (al_truthy(ti) and al_equal(str(xa_air_inst_op(ti)), "l.trunc"))
+        else None
+    )
+    wty = (
+        str(nth(1, nth(0, tas)))
+        if (al_num_eq(xa_list_len(tas), 2) and
+            pairp(nth(0, tas)) and
+            al_eq(head(nth(0, tas)), sym("imm-type")) and
+            pairp(nth(1, tas)) and
+            al_eq(head(nth(1, tas)), sym("var")) and
+            al_equal(nth(1, nth(1, tas)), xn))
+        else ""
+    )
+    av = (xa_be_leaf_iv_opv_env(st, env, x) if (al_len(wty) > 0) else None)
+    return (
+        (
+            ((al_bool((xa_be_leaf_iv_lo(av) >= -128)) and al_bool((xa_be_leaf_iv_hi(av) <= 127))) if al_equal(wty, "i8") else ((al_bool((xa_be_leaf_iv_lo(av) >= -32768)) and al_bool((xa_be_leaf_iv_hi(av) <= 32767))) if al_equal(wty, "i16") else ((
+                al_bool((xa_be_leaf_iv_lo(av) >= -2147483648)) and
+                al_bool((xa_be_leaf_iv_hi(av) <= 2147483647))
+            ) if al_equal(wty, "i32") else None)))
+            if al_equal(sop, "l.sext")
+            else (al_bool((xa_be_leaf_iv_uhi(av) <= 255)) if al_equal(wty, "i8") else (al_bool((xa_be_leaf_iv_uhi(av) <= 65535)) if al_equal(wty, "i16") else (al_bool((xa_be_leaf_iv_uhi(av) <= 4294967295)) if al_equal(wty, "i32") else None)))
+        )
+        if vecp(av)
+        else None
+    )
+
 # Abstract result of one instruction under env: a list of `('av key AV)` / `('bc name const)` facts.
 def xa_be_leaf_iv_inst_eval(st, env, ins):
     cfg = st.get("cfg")
@@ -1486,11 +1552,14 @@ def xa_be_leaf_iv_inst_eval(st, env, ins):
         if (al_truthy(xa_be_leaf_iv_cmp_op_p(op)) and
             al_equal(xa_be_leaf_iv_oty(cfg, oa), "i64") and
             al_equal(xa_be_leaf_iv_oty(cfg, ob), "i64")):
+            c0 = xa_be_leaf_iv_cmp_eval(op, xa_be_leaf_iv_opv_env(st, env, oa), xa_be_leaf_iv_opv_env(st, env, ob))
             return [
                 [
                     sym("bc"),
                     d0,
-                    xa_be_leaf_iv_cmp_eval(op, xa_be_leaf_iv_opv_env(st, env, oa), xa_be_leaf_iv_opv_env(st, env, ob))
+                    (c0 if al_truthy(c0) else ((sym("true") if al_equal(op, "l.eq") else sym("false")) if ((al_equal(op, "l.eq") or al_equal(op, "l.ne")) and
+                        (al_truthy(xa_be_leaf_iv_trunc_id_p(st, env, cfg, oa, ob)) or
+                            al_truthy(xa_be_leaf_iv_trunc_id_p(st, env, cfg, ob, oa)))) else None))
                 ]
             ]
         else:
@@ -1506,9 +1575,15 @@ def xa_be_leaf_iv_inst_eval(st, env, ins):
             [
                 sym("av"),
                 d0,
-                (xa_be_leaf_iv_sv(True, -8, 2147483648, True) if al_equal(sym_2, "rt_ffi_find_byte") else (xa_be_leaf_iv_sv(True, 0, 34359738360, True) if al_equal(sym_2, "rt_ffi_crc32c") else (xa_be_leaf_iv_sv(True, 0, 2147483648, True) if (al_equal(sym_2, "rt_ffi_memset") or
+                (xa_be_leaf_iv_sv(True, -8, 2147483648, True) if (al_equal(sym_2, "rt_ffi_find_byte") or
+                    al_equal(sym_2, "rt_ffi_read_leb128_to") or
+                    al_equal(sym_2, "rt_ffi_read_zigzag_to") or
+                    al_equal(sym_2, "rt_ffi_write_leb128") or
+                    al_equal(sym_2, "rt_ffi_write_zigzag")) else (xa_be_leaf_iv_sv(True, 0, 34359738360, True) if al_equal(sym_2, "rt_ffi_crc32c") else (xa_be_leaf_iv_sv(True, 0, 2147483648, True) if (al_equal(sym_2, "rt_ffi_memset") or
                     al_equal(sym_2, "rt_ffi_memcpy") or
-                    al_equal(sym_2, "rt_ffi_copy_at")) else xa_be_leaf_iv_top())))
+                    al_equal(sym_2, "rt_ffi_copy_at") or
+                    al_equal(sym_2, "rt_ffi_skip_json_ws") or
+                    al_equal(sym_2, "rt_ffi_find_json_special")) else xa_be_leaf_iv_top())))
             ]
         ]
     elif (al_equal(op, "l.select") and (not (al_equal(dty, "i64") or al_equal(dty, "val")))):
@@ -3137,6 +3212,10 @@ def xa_be_leaf_iv_match_loop(cfg, idom, h, backs, ents):
     as_ = (xa_air_inst_args(ci) if al_truthy(ci) else None)
     ord_p = (
         (
+            al_equal(op0, "l.lt") or
+            (al_equal(op0, "l.le") or (al_equal(op0, "l.gt") or al_equal(op0, "l.ge")))
+        ) and
+        (
             pairp(as_) and
             (
                 pairp(tail(as_)) and
@@ -3146,8 +3225,6 @@ def xa_be_leaf_iv_match_loop(cfg, idom, h, backs, ents):
                 )
             )
         )
-        if al_truthy(xa_be_x64_leaf_in_p(op0, ["l.lt", "l.le", "l.gt", "l.ge"]))
-        else None
     )
     m0 = (xa_be_leaf_iv_hdr_phi(cfg, ps, pass_, head(as_)) if al_truthy(ord_p) else None)
     m1 = (

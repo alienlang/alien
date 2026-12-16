@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 92 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 96 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -25,58 +25,16 @@ fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 pub fn xa_be_x64_leaf_flags_may_write_p(ins: Val) -> Val {
     let op = (if pairp(ins) { head(ins) } else { None });
     (!(numberp(op) &&
-        al_truthy(&(xa_be_x64_leaf_in_p(
-            op,
-            vec![
-                1,
-                2,
-                3,
-                4,
-                14,
-                15,
-                16,
-                38,
-                39,
-                40,
-                41,
-                42,
-                43,
-                44,
-                45,
-                51,
-                52,
-                56,
-                62,
-                76,
-                79,
-                80,
-                94,
-                95,
-                96,
-                114,
-                115,
-                120,
-                135,
-                136,
-                138,
-                140,
-                141,
-                142,
-                143,
-                144,
-                145,
-                148,
-                187,
-                188,
-                196,
-                197,
-                207,
-                245,
-                246,
-                247,
-                248
-            ]
-        )))))
+        al_truthy(&({
+            match op {
+                1 | 2 | 3 | 4 | 14 | 15 | 16 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 45 | 51 | 52 | 56 | 62 | 76 | 79 | 80 | 94 | 95 | 96 | 114 | 115 | 120 | 135 | 136 | 138 | 140 | 141 | 142 | 143 | 144 | 145 | 148 | 187 | 188 | 196 | 197 | 207 | 245 | 246 | 247 | 248 => {
+                    true
+                }
+                _ => {
+                    None
+                }
+            }
+        }))))
 }
 
 /// May AArch64 MIR instruction ins write OR leave undefined any NZCV bit? Explicit non-writer allowlist (literal
@@ -85,117 +43,14 @@ pub fn xa_be_x64_leaf_flags_may_write_p(ins: Val) -> Val {
 pub fn xa_be_a64_leaf_nzcv_may_write_p(ins: Val) -> Val {
     let op = (if pairp(ins) { head(ins) } else { None });
     (!(symbolp(op) &&
-        al_truthy(&(xa_be_x64_leaf_in_p(
-            op,
-            vec![
-                sym("nop"),
-                sym("movz"),
-                sym("movn"),
-                sym("movk"),
-                sym("mov-rr"),
-                sym("neg-r"),
-                sym("mvn-r"),
-                sym("clz"),
-                sym("rbit"),
-                sym("rev"),
-                sym("rev32"),
-                sym("add-i"),
-                sym("sub-i"),
-                sym("add-i12"),
-                sym("sub-i12"),
-                sym("ror-i32"),
-                sym("ubfm"),
-                sym("sbfm"),
-                sym("and-bm"),
-                sym("orr-bm"),
-                sym("eor-bm"),
-                sym("and-bm0"),
-                sym("orr-bm0"),
-                sym("eor-bm0"),
-                sym("add-r"),
-                sym("sub-r"),
-                sym("and-r"),
-                sym("bic-r"),
-                sym("orr-r"),
-                sym("orn-r"),
-                sym("eor-r"),
-                sym("add-r-lsl"),
-                sym("add-r-lsr"),
-                sym("add-r-asr"),
-                sym("sub-r-lsl"),
-                sym("sub-r-lsr"),
-                sym("sub-r-asr"),
-                sym("and-r-lsl"),
-                sym("and-r-lsr"),
-                sym("and-r-asr"),
-                sym("orr-r-lsl"),
-                sym("orr-r-lsr"),
-                sym("orr-r-asr"),
-                sym("eor-r-lsl"),
-                sym("eor-r-lsr"),
-                sym("eor-r-asr"),
-                sym("lslv"),
-                sym("lsrv"),
-                sym("asrv"),
-                sym("rorv"),
-                sym("rorv32"),
-                sym("csel"),
-                sym("csinc"),
-                sym("csinv"),
-                sym("csneg"),
-                sym("cset"),
-                sym("adr-lbl-add"),
-                sym("ldr-x"),
-                sym("str-x"),
-                sym("ldr-w"),
-                sym("str-w"),
-                sym("ldrsw-x"),
-                sym("ldr-h"),
-                sym("str-h"),
-                sym("ldrsh-x"),
-                sym("ldr-b"),
-                sym("str-b"),
-                sym("ldrsb-x"),
-                sym("ldr-d"),
-                sym("str-d"),
-                sym("ldr-s"),
-                sym("str-s"),
-                sym("ldur-x"),
-                sym("stur-x"),
-                sym("ldur-w"),
-                sym("stur-w"),
-                sym("ldursw-x"),
-                sym("ldur-h"),
-                sym("stur-h"),
-                sym("ldursh-x"),
-                sym("ldur-b"),
-                sym("stur-b"),
-                sym("ldursb-x"),
-                sym("ldur-d"),
-                sym("stur-d"),
-                sym("ldur-s"),
-                sym("stur-s"),
-                sym("ldr-rx"),
-                sym("str-rx"),
-                sym("ldr-rw"),
-                sym("str-rw"),
-                sym("ldr-rh"),
-                sym("str-rh"),
-                sym("ldr-rb"),
-                sym("str-rb"),
-                sym("ldrsw-rx"),
-                sym("ldrsh-rx"),
-                sym("ldrsb-rx"),
-                sym("ldr-rd"),
-                sym("str-rd"),
-                sym("ldr-rs"),
-                sym("str-rs"),
-                sym("ldp-off"),
-                sym("stp-off"),
-                sym("fcvt-ds"),
-                sym("fcvt-sd")
-            ]
-        )))))
+        al_truthy(&({
+            let __xar_case_k = op;
+            if __xar_case_k == sym("nop") || __xar_case_k == sym("movz") || __xar_case_k == sym("movn") || __xar_case_k == sym("movk") || __xar_case_k == sym("mov-rr") || __xar_case_k == sym("neg-r") || __xar_case_k == sym("mvn-r") || __xar_case_k == sym("clz") || __xar_case_k == sym("rbit") || __xar_case_k == sym("rev") || __xar_case_k == sym("rev32") || __xar_case_k == sym("add-i") || __xar_case_k == sym("sub-i") || __xar_case_k == sym("add-i12") || __xar_case_k == sym("sub-i12") || __xar_case_k == sym("ror-i32") || __xar_case_k == sym("ubfm") || __xar_case_k == sym("sbfm") || __xar_case_k == sym("and-bm") || __xar_case_k == sym("orr-bm") || __xar_case_k == sym("eor-bm") || __xar_case_k == sym("and-bm0") || __xar_case_k == sym("orr-bm0") || __xar_case_k == sym("eor-bm0") || __xar_case_k == sym("add-r") || __xar_case_k == sym("sub-r") || __xar_case_k == sym("and-r") || __xar_case_k == sym("bic-r") || __xar_case_k == sym("orr-r") || __xar_case_k == sym("orn-r") || __xar_case_k == sym("eor-r") || __xar_case_k == sym("add-r-lsl") || __xar_case_k == sym("add-r-lsr") || __xar_case_k == sym("add-r-asr") || __xar_case_k == sym("sub-r-lsl") || __xar_case_k == sym("sub-r-lsr") || __xar_case_k == sym("sub-r-asr") || __xar_case_k == sym("and-r-lsl") || __xar_case_k == sym("and-r-lsr") || __xar_case_k == sym("and-r-asr") || __xar_case_k == sym("orr-r-lsl") || __xar_case_k == sym("orr-r-lsr") || __xar_case_k == sym("orr-r-asr") || __xar_case_k == sym("eor-r-lsl") || __xar_case_k == sym("eor-r-lsr") || __xar_case_k == sym("eor-r-asr") || __xar_case_k == sym("lslv") || __xar_case_k == sym("lsrv") || __xar_case_k == sym("asrv") || __xar_case_k == sym("rorv") || __xar_case_k == sym("rorv32") || __xar_case_k == sym("csel") || __xar_case_k == sym("csinc") || __xar_case_k == sym("csinv") || __xar_case_k == sym("csneg") || __xar_case_k == sym("cset") || __xar_case_k == sym("adr-lbl-add") || __xar_case_k == sym("ldr-x") || __xar_case_k == sym("str-x") || __xar_case_k == sym("ldr-w") || __xar_case_k == sym("str-w") || __xar_case_k == sym("ldrsw-x") || __xar_case_k == sym("ldr-h") || __xar_case_k == sym("str-h") || __xar_case_k == sym("ldrsh-x") || __xar_case_k == sym("ldr-b") || __xar_case_k == sym("str-b") || __xar_case_k == sym("ldrsb-x") || __xar_case_k == sym("ldr-d") || __xar_case_k == sym("str-d") || __xar_case_k == sym("ldr-s") || __xar_case_k == sym("str-s") || __xar_case_k == sym("ldur-x") || __xar_case_k == sym("stur-x") || __xar_case_k == sym("ldur-w") || __xar_case_k == sym("stur-w") || __xar_case_k == sym("ldursw-x") || __xar_case_k == sym("ldur-h") || __xar_case_k == sym("stur-h") || __xar_case_k == sym("ldursh-x") || __xar_case_k == sym("ldur-b") || __xar_case_k == sym("stur-b") || __xar_case_k == sym("ldursb-x") || __xar_case_k == sym("ldur-d") || __xar_case_k == sym("stur-d") || __xar_case_k == sym("ldur-s") || __xar_case_k == sym("stur-s") || __xar_case_k == sym("ldr-rx") || __xar_case_k == sym("str-rx") || __xar_case_k == sym("ldr-rw") || __xar_case_k == sym("str-rw") || __xar_case_k == sym("ldr-rh") || __xar_case_k == sym("str-rh") || __xar_case_k == sym("ldr-rb") || __xar_case_k == sym("str-rb") || __xar_case_k == sym("ldrsw-rx") || __xar_case_k == sym("ldrsh-rx") || __xar_case_k == sym("ldrsb-rx") || __xar_case_k == sym("ldr-rd") || __xar_case_k == sym("str-rd") || __xar_case_k == sym("ldr-rs") || __xar_case_k == sym("str-rs") || __xar_case_k == sym("ldp-off") || __xar_case_k == sym("stp-off") || __xar_case_k == sym("fcvt-ds") || __xar_case_k == sym("fcvt-sd") {
+                true
+            } else {
+                None
+            }
+        }))))
 }
 
 /// Index every label of the code vector: label -> instruction index.
@@ -293,68 +148,20 @@ pub fn xa_be_leaf_priv_slot_p(off: Val, frame_lo: Val, frame_hi: Val) -> Val {
 pub fn xa_be_x64_leaf_pre_ins_ex_p(ins: Val, frame_lo: Val, frame_hi: Val) -> Val {
     if pairp(ins) {
         al_or(
-            xa_be_x64_leaf_in_p(
-                head(ins),
-                vec![
-                    0,
-                    1,
-                    4,
-                    5,
-                    6,
-                    7,
-                    8,
-                    10,
-                    11,
-                    12,
-                    13,
-                    14,
-                    15,
-                    21,
-                    22,
-                    23,
-                    24,
-                    25,
-                    26,
-                    27,
-                    28,
-                    29,
-                    30,
-                    31,
-                    32,
-                    33,
-                    34,
-                    35,
-                    36,
-                    37,
-                    51,
-                    52,
-                    56,
-                    57,
-                    58,
-                    61,
-                    62,
-                    63,
-                    64,
-                    67,
-                    76,
-                    77,
-                    78,
-                    137,
-                    138,
-                    139,
-                    140,
-                    141,
-                    145,
-                    148,
-                    163,
-                    183,
-                    191,
-                    207,
-                    263,
-                    266,
-                    267
-                ]
-            ),
+            if numberp(head(ins)) {
+                {
+                    match head(ins) {
+                        0 | 1 | 4 | 5 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 15 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 51 | 52 | 56 | 57 | 58 | 61 | 62 | 63 | 64 | 67 | 76 | 77 | 78 | 137 | 138 | 139 | 140 | 141 | 145 | 148 | 163 | 183 | 191 | 207 | 263 | 266 | 267 => {
+                            true
+                        }
+                        _ => {
+                            None
+                        }
+                    }
+                }
+            } else {
+                None
+            },
             || al_or(
                 if (head(ins) == 2) {
                     if (nth(2, ins) == 5) {
@@ -365,7 +172,7 @@ pub fn xa_be_x64_leaf_pre_ins_ex_p(ins: Val, frame_lo: Val, frame_hi: Val) -> Va
                 } else {
                     None
                 },
-                || if al_truthy(&(xa_be_x64_leaf_in_p(head(ins), vec![3, 142]))) {
+                || if ((head(ins) == 3) || (head(ins) == 142)) {
                     if (nth(1, ins) == 5) {
                         xa_be_leaf_priv_slot_p(nth(2, ins), frame_lo, frame_hi)
                     } else {
@@ -415,106 +222,20 @@ pub fn xa_be_leaf_a64_sp_priv_off(ins: Val, flo: Val, fhi: Val) -> Val {
 pub fn xa_be_a64_leaf_pre_ins_ex_p(ins: Val, frame_lo: Val, frame_hi: Val) -> Val {
     if pairp(ins) {
         al_or(
-            xa_be_x64_leaf_in_p(
-                head(ins),
-                vec![
-                    sym("lbl"),
-                    sym("nop"),
-                    sym("ret"),
-                    sym("b"),
-                    sym("bcond"),
-                    sym("cbz"),
-                    sym("cbnz"),
-                    sym("tbz"),
-                    sym("tbnz"),
-                    sym("movz"),
-                    sym("movn"),
-                    sym("movk"),
-                    sym("mov-rr"),
-                    sym("neg-r"),
-                    sym("mvn-r"),
-                    sym("clz"),
-                    sym("rbit"),
-                    sym("rev"),
-                    sym("rev32"),
-                    sym("add-i"),
-                    sym("sub-i"),
-                    sym("add-i12"),
-                    sym("sub-i12"),
-                    sym("ror-i32"),
-                    sym("ror-i64"),
-                    sym("ubfm"),
-                    sym("sbfm"),
-                    sym("and-bm"),
-                    sym("orr-bm"),
-                    sym("eor-bm"),
-                    sym("and-bm0"),
-                    sym("orr-bm0"),
-                    sym("eor-bm0"),
-                    sym("add-r"),
-                    sym("sub-r"),
-                    sym("and-r"),
-                    sym("bic-r"),
-                    sym("orr-r"),
-                    sym("orn-r"),
-                    sym("eor-r"),
-                    sym("mul"),
-                    sym("smulh"),
-                    sym("umulh"),
-                    sym("lslv"),
-                    sym("lsrv"),
-                    sym("asrv"),
-                    sym("rorv"),
-                    sym("rorv32"),
-                    sym("madd"),
-                    sym("msub"),
-                    sym("add-r-lsl"),
-                    sym("add-r-lsr"),
-                    sym("add-r-asr"),
-                    sym("sub-r-lsl"),
-                    sym("sub-r-lsr"),
-                    sym("sub-r-asr"),
-                    sym("and-r-lsl"),
-                    sym("and-r-lsr"),
-                    sym("and-r-asr"),
-                    sym("orr-r-lsl"),
-                    sym("orr-r-lsr"),
-                    sym("orr-r-asr"),
-                    sym("eor-r-lsl"),
-                    sym("eor-r-lsr"),
-                    sym("eor-r-asr"),
-                    sym("adds-r"),
-                    sym("subs-r"),
-                    sym("adds-i"),
-                    sym("subs-i"),
-                    sym("adds-i12"),
-                    sym("subs-i12"),
-                    sym("cmp-i"),
-                    sym("cmn-i"),
-                    sym("cmp-i12"),
-                    sym("cmn-i12"),
-                    sym("tst-bm"),
-                    sym("tst-bm0"),
-                    sym("cmp-r"),
-                    sym("cmp-r-asr63"),
-                    sym("tst-r"),
-                    sym("cmp-r-lsl"),
-                    sym("cmp-r-lsr"),
-                    sym("cmp-r-asr"),
-                    sym("tst-r-lsl"),
-                    sym("tst-r-lsr"),
-                    sym("tst-r-asr"),
-                    sym("ccmp-i"),
-                    sym("csel"),
-                    sym("csinc"),
-                    sym("csinv"),
-                    sym("csneg"),
-                    sym("cset"),
-                    sym("adr-lbl-add")
-                ]
-            ),
+            if symbolp(head(ins)) {
+                {
+                    let __xar_case_k = head(ins);
+                    if __xar_case_k == sym("lbl") || __xar_case_k == sym("nop") || __xar_case_k == sym("ret") || __xar_case_k == sym("b") || __xar_case_k == sym("bcond") || __xar_case_k == sym("cbz") || __xar_case_k == sym("cbnz") || __xar_case_k == sym("tbz") || __xar_case_k == sym("tbnz") || __xar_case_k == sym("movz") || __xar_case_k == sym("movn") || __xar_case_k == sym("movk") || __xar_case_k == sym("mov-rr") || __xar_case_k == sym("neg-r") || __xar_case_k == sym("mvn-r") || __xar_case_k == sym("clz") || __xar_case_k == sym("rbit") || __xar_case_k == sym("rev") || __xar_case_k == sym("rev32") || __xar_case_k == sym("add-i") || __xar_case_k == sym("sub-i") || __xar_case_k == sym("add-i12") || __xar_case_k == sym("sub-i12") || __xar_case_k == sym("ror-i32") || __xar_case_k == sym("ror-i64") || __xar_case_k == sym("ubfm") || __xar_case_k == sym("sbfm") || __xar_case_k == sym("and-bm") || __xar_case_k == sym("orr-bm") || __xar_case_k == sym("eor-bm") || __xar_case_k == sym("and-bm0") || __xar_case_k == sym("orr-bm0") || __xar_case_k == sym("eor-bm0") || __xar_case_k == sym("add-r") || __xar_case_k == sym("sub-r") || __xar_case_k == sym("and-r") || __xar_case_k == sym("bic-r") || __xar_case_k == sym("orr-r") || __xar_case_k == sym("orn-r") || __xar_case_k == sym("eor-r") || __xar_case_k == sym("mul") || __xar_case_k == sym("smulh") || __xar_case_k == sym("umulh") || __xar_case_k == sym("lslv") || __xar_case_k == sym("lsrv") || __xar_case_k == sym("asrv") || __xar_case_k == sym("rorv") || __xar_case_k == sym("rorv32") || __xar_case_k == sym("madd") || __xar_case_k == sym("msub") || __xar_case_k == sym("add-r-lsl") || __xar_case_k == sym("add-r-lsr") || __xar_case_k == sym("add-r-asr") || __xar_case_k == sym("sub-r-lsl") || __xar_case_k == sym("sub-r-lsr") || __xar_case_k == sym("sub-r-asr") || __xar_case_k == sym("and-r-lsl") || __xar_case_k == sym("and-r-lsr") || __xar_case_k == sym("and-r-asr") || __xar_case_k == sym("orr-r-lsl") || __xar_case_k == sym("orr-r-lsr") || __xar_case_k == sym("orr-r-asr") || __xar_case_k == sym("eor-r-lsl") || __xar_case_k == sym("eor-r-lsr") || __xar_case_k == sym("eor-r-asr") || __xar_case_k == sym("adds-r") || __xar_case_k == sym("subs-r") || __xar_case_k == sym("adds-i") || __xar_case_k == sym("subs-i") || __xar_case_k == sym("adds-i12") || __xar_case_k == sym("subs-i12") || __xar_case_k == sym("cmp-i") || __xar_case_k == sym("cmn-i") || __xar_case_k == sym("cmp-i12") || __xar_case_k == sym("cmn-i12") || __xar_case_k == sym("tst-bm") || __xar_case_k == sym("tst-bm0") || __xar_case_k == sym("cmp-r") || __xar_case_k == sym("cmp-r-asr63") || __xar_case_k == sym("tst-r") || __xar_case_k == sym("cmp-r-lsl") || __xar_case_k == sym("cmp-r-lsr") || __xar_case_k == sym("cmp-r-asr") || __xar_case_k == sym("tst-r-lsl") || __xar_case_k == sym("tst-r-lsr") || __xar_case_k == sym("tst-r-asr") || __xar_case_k == sym("ccmp-i") || __xar_case_k == sym("csel") || __xar_case_k == sym("csinc") || __xar_case_k == sym("csinv") || __xar_case_k == sym("csneg") || __xar_case_k == sym("cset") || __xar_case_k == sym("adr-lbl-add") {
+                        true
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                None
+            },
             || al_or(
-                if al_truthy(&(xa_be_x64_leaf_in_p(head(ins), vec![sym("ldur-x"), sym("stur-x")]))) {
+                if (al_eq(head(ins), sym("ldur-x")) || al_eq(head(ins), sym("stur-x"))) {
                     if (nth(2, ins) == 29) {
                         xa_be_leaf_priv_slot_p(nth(3, ins), frame_lo, frame_hi)
                     } else {
@@ -523,7 +244,7 @@ pub fn xa_be_a64_leaf_pre_ins_ex_p(ins: Val, frame_lo: Val, frame_hi: Val) -> Va
                 } else {
                     None
                 },
-                || if al_truthy(&(xa_be_x64_leaf_in_p(head(ins), vec![sym("ldr-x"), sym("str-x")]))) {
+                || if (al_eq(head(ins), sym("ldr-x")) || al_eq(head(ins), sym("str-x"))) {
                     if (!((xa_be_leaf_a64_sp_priv_off(ins, frame_lo, frame_hi)).is_none())) {
                         if al_eq(head(ins), sym("ldr-x")) {
                             (!(al_truthy(&(xa_be_leaf_a64_fp_sp_p(nth(1, ins))))))
@@ -549,17 +270,12 @@ pub fn xa_be_leaf_tag_stk_sz(tag: Val) -> Val {
         1
     } else if ((tag == "raw-i32") || (tag == "raw-u32")) {
         4
-    } else if al_truthy(&(member(
-        tag,
-        vec![
-            "raw-f64",
-            "raw-u64-mod",
-            "tagged-61-signed",
-            "tagged-60-unsigned",
-            "tagged-56-ptr",
-            "raw-ptr56"
-        ]
-    ))) {
+    } else if ((tag == "raw-f64") ||
+        (tag == "raw-u64-mod") ||
+        (tag == "tagged-61-signed") ||
+        (tag == "tagged-60-unsigned") ||
+        (tag == "tagged-56-ptr") ||
+        (tag == "raw-ptr56")) {
         8
     } else {
         0
@@ -1049,7 +765,7 @@ pub fn xa_be_a64_leaf_reg_dead_wl(code: Val, wl: Val, r: Val, lbls: Val, bail: V
             let op = (if pairp(ins) { head(ins) } else { None });
             let s1 = map_put(seen, i, true);
             let l = xa_be_leaf_mir_br_lbl(ins, "aarch64");
-            let bail_p = ((!bail.is_none()) && (l == bail));
+            let bail_p = xa_be_leaf_bail_any_p(l, bail);
             if (!symbolp(op)) {
                 None
             } else if al_eq(op, sym("lbl")) {
@@ -1409,59 +1125,229 @@ pub fn xa_be_leaf_a64_stk_at(code: Val, i: Val, stk_desc: Val, flo: Val, fhi: Va
     }
 }
 
-/// Forward OR fixpoint of `touched` (a NON_PRE instruction executed) AND caller-stack load verification (Section 3.5)
-/// over the clone CFG from entry (index 0, synthetic incoming `false`). When `div-pre-ok-p` is `t` (passed ONLY after
-/// `xa-be-x64-leaf-div-ok-p` / `xa-be-a64-leaf-div-ok-p` proved every division in `code` non-trapping and witness-bound),
-/// verified non-trapping `div`/`idiv`/`sdiv`/`udiv` stay replayable in `PRE` (zero memory, zero FP, zero `#DE`).
-pub fn xa_be_leaf_prefix_ok_ex2_p(code: Val, isa: Val, bail: Val, stk_desc: Val, flo: Val, fhi: Val, win64_p: Val, div_pre_ok_p: Val) -> Val {
-    if (!(al_truthy(&(xa_be_leaf_stk_desc_ok_p(stk_desc, isa, flo, fhi, win64_p))))) {
+/// Return the validated per-block `R8e` map from `wits` (`('ro-err . blk-map)`), or nil when none exists.
+pub fn xa_be_leaf_wits_ro_err_blks(wits: Val) -> Val {
+    if (pairp(wits) &&
+        pairp(head(wits)) &&
+        al_eq(head(head(wits)), sym("ro-err")) &&
+        mapp(tail(head(wits))) &&
+        (tail(head(wits)).len() > 0)) {
+        tail(head(wits))
+    } else {
+        None
+    }
+}
+
+/// True when MIR instruction `ins` at `pt` (from `xa-be-leaf-prov-map`, already bounds-verified) is a replayable
+/// GPR-only private `l.alloca` base+disp or constant-index load/store (zero caller memory, zero FP ops/flags,
+/// zero unknown-index or unknown-offset accesses, zero FP/SP destinations).
+pub fn xa_be_leaf_pre_prov_mem_p(ins: Val, isa: Val, pt: Val) -> Val {
+    if (!(mapp(pt) && pairp(ins))) {
         None
     } else {
-        let x64_p = (isa == "x86-64");
-        let lbl_op = (if al_truthy(&(x64_p)) { 0 } else { sym("lbl") });
-        let lbls = xa_be_leaf_mir_labels(code, 0, lbl_op, HashMap::new());
-        let tails0 = if al_truthy(&(x64_p)) {
-            xa_be_x64_leaf_label_tails(xa_be_leaf_vec_slice(code, 0), HashMap::new())
+        let op = head(ins);
+        if (isa == "x86-64") {
+            if numberp(op) {
+                if (!al_truthy(&(xa_be_leaf_x64_touches_fp_sp_p(ins)))) {
+                    {
+                        match op {
+                            2 | 38 | 135 | 143 | 245 => {
+                                let a = pt.get(nth(2, ins));
+                                (pairp(a) && al_eq(head(a), sym("al")))
+                            }
+                            40 | 42 | 44 | 120 | 187 | 246 | 247 => {
+                                let a = pt.get(nth(2, ins));
+                                let b = pt.get(nth(3, ins));
+                                (
+                                    (pairp(a) && (al_eq(head(a), sym("al")) && (pairp(b) && al_eq(head(b), sym("k"))))) ||
+                                    (pairp(b) && (al_eq(head(b), sym("al")) && (pairp(a) && al_eq(head(a), sym("k")))))
+                                )
+                            }
+                            3 | 39 | 136 | 144 | 142 => {
+                                let a = pt.get(nth(1, ins));
+                                (pairp(a) && al_eq(head(a), sym("al")))
+                            }
+                            41 | 43 | 45 | 188 | 248 => {
+                                let a = pt.get(nth(1, ins));
+                                let b = pt.get(nth(2, ins));
+                                (
+                                    (pairp(a) && (al_eq(head(a), sym("al")) && (pairp(b) && al_eq(head(b), sym("k"))))) ||
+                                    (pairp(b) && (al_eq(head(b), sym("al")) && (pairp(a) && al_eq(head(a), sym("k")))))
+                                )
+                            }
+                            _ => {
+                                None
+                            }
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
-            None
-        };
-        let tails = if (al_truthy(&(x64_p)) && (!bail.is_none())) {
-            map_put(tails0, bail, vec![vec![21]])
-        } else {
-            tails0
-        };
-        let ctx = vec![code, isa, bail, lbls, stk_desc, flo, fhi, win64_p, tails, div_pre_ok_p];
-        let lbl0_p = ((code.len() > 0) && (pairp(code[0]) && (head(code[0]) == lbl_op)));
-        let loop0_p = if al_truthy(&(lbl0_p)) {
-            (if pairp(stk_desc) { xa_be_leaf_mir_has_br_to_p(code, 0, isa, nth(1, code[0])) } else { None })
-        } else {
-            None
-        };
-        let r0 = if al_truthy(&(loop0_p)) {
-            sym("fail")
-        } else {
-            xa_be_leaf_prefix_blk_ex(ctx, (if al_truthy(&(lbl0_p)) { 1 } else { 0 }), None, true, HashMap::new(), HashMap::new(), None)
-        };
-        if al_eq(r0, sym("fail")) {
-            None
-        } else {
-            xa_be_leaf_prefix_wl_ex(ctx, r0, map_put(HashMap::new(), 0, None))
+            if symbolp(op) {
+                if (!al_truthy(&(xa_be_leaf_a64_touches_fp_sp_p(ins)))) {
+                    {
+                        let __xar_case_k = op;
+                        if __xar_case_k == sym("ldr-x") || __xar_case_k == sym("ldr-w") || __xar_case_k == sym("ldrsw-x") || __xar_case_k == sym("ldr-h") || __xar_case_k == sym("ldrsh-x") || __xar_case_k == sym("ldr-b") || __xar_case_k == sym("ldrsb-x") || __xar_case_k == sym("ldur-x") || __xar_case_k == sym("ldur-w") || __xar_case_k == sym("ldursw-x") || __xar_case_k == sym("ldur-h") || __xar_case_k == sym("ldursh-x") || __xar_case_k == sym("ldur-b") || __xar_case_k == sym("ldursb-x") || __xar_case_k == sym("str-x") || __xar_case_k == sym("str-w") || __xar_case_k == sym("str-h") || __xar_case_k == sym("str-b") || __xar_case_k == sym("stur-x") || __xar_case_k == sym("stur-w") || __xar_case_k == sym("stur-h") || __xar_case_k == sym("stur-b") {
+                            let a = pt.get(nth(2, ins));
+                            (pairp(a) && al_eq(head(a), sym("al")))
+                        } else if __xar_case_k == sym("ldr-rx") || __xar_case_k == sym("ldr-rw") || __xar_case_k == sym("ldr-rh") || __xar_case_k == sym("ldr-rb") || __xar_case_k == sym("ldrsw-rx") || __xar_case_k == sym("ldrsh-rx") || __xar_case_k == sym("ldrsb-rx") || __xar_case_k == sym("str-rx") || __xar_case_k == sym("str-rw") || __xar_case_k == sym("str-rh") || __xar_case_k == sym("str-rb") {
+                            let a = pt.get(nth(2, ins));
+                            let b = pt.get(nth(3, ins));
+                            (
+                                (pairp(a) && (al_eq(head(a), sym("al")) && (pairp(b) && al_eq(head(b), sym("k"))))) ||
+                                (pairp(b) && (al_eq(head(b), sym("al")) && (pairp(a) && al_eq(head(a), sym("k")))))
+                            )
+                        } else if __xar_case_k == sym("ldp-off") || __xar_case_k == sym("stp-off") {
+                            let a = pt.get(nth(3, ins));
+                            (pairp(a) && al_eq(head(a), sym("al")))
+                        } else {
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         }
     }
 }
 
-/// Worklist over `(index . touched)` block-start states (every queued block after index 0 runs with in-entry-p = nil).
+/// True when MIR instruction `ins` is a read-only integer load (never FP, never store, never frame/stack):
+/// admitted strictly ahead of per-site `R8e` `.Lleaf_bail_ro_<c-sym>` exits (never strict `.Lleaf_bail_<c-sym>`).
+pub fn xa_be_leaf_pre_ro_load_p(ins: Val, isa: Val) -> Val {
+    if pairp(ins) {
+        if (isa == "x86-64") {
+            if numberp(head(ins)) {
+                if (!al_truthy(&(xa_be_leaf_x64_touches_fp_sp_p(ins)))) {
+                    {
+                        match head(ins) {
+                            2 | 38 | 40 | 42 | 44 | 120 | 135 | 143 | 187 | 245 | 246 | 247 => {
+                                true
+                            }
+                            _ => {
+                                None
+                            }
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            if symbolp(head(ins)) {
+                if (!al_truthy(&(xa_be_leaf_a64_touches_fp_sp_p(ins)))) {
+                    {
+                        let __xar_case_k = head(ins);
+                        if __xar_case_k == sym("ldr-x") || __xar_case_k == sym("ldr-w") || __xar_case_k == sym("ldrsw-x") || __xar_case_k == sym("ldr-h") || __xar_case_k == sym("ldrsh-x") || __xar_case_k == sym("ldr-b") || __xar_case_k == sym("ldrsb-x") || __xar_case_k == sym("ldur-x") || __xar_case_k == sym("ldur-w") || __xar_case_k == sym("ldursw-x") || __xar_case_k == sym("ldur-h") || __xar_case_k == sym("ldursh-x") || __xar_case_k == sym("ldur-b") || __xar_case_k == sym("ldursb-x") || __xar_case_k == sym("ldr-rx") || __xar_case_k == sym("ldr-rw") || __xar_case_k == sym("ldr-rh") || __xar_case_k == sym("ldr-rb") || __xar_case_k == sym("ldrsw-rx") || __xar_case_k == sym("ldrsh-rx") || __xar_case_k == sym("ldrsb-rx") || __xar_case_k == sym("ldp-off") {
+                            true
+                        } else {
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    }
+}
+
+/// Forward OR fixpoint of `touched` (a NON_PRE instruction executed) AND caller-stack load verification (Section 3.5)
+/// over the clone CFG from entry (index 0, synthetic incoming state `0`). Backward-compatible 8-arg entry.
+pub fn xa_be_leaf_prefix_ok_ex2_p(code: Val, isa: Val, bail: Val, stk_desc: Val, flo: Val, fhi: Val, win64_p: Val, div_pre_ok_p: Val) -> Val {
+    xa_be_leaf_prefix_ok_ex3_p(code, isa, bail, stk_desc, flo, fhi, win64_p, div_pre_ok_p, None, 0, None)
+}
+
+/// Extended replayable-prefix check with 3-state monotone lattice `0 = strict-PRE < 1 = ro-load < 2 = NON_PRE`:
+/// strict `.Lleaf_bail_<c-sym>` exits require state `0`, while validated per-site `R8e` `.Lleaf_bail_ro_<c-sym>`
+/// exits (carried in `(cons strict-bail ro-bail)` when `ro-err-p` is true) accept state `<= 1`. Foreign stores,
+/// FP ops, `popcnt`, probes, and unwitnessed divisions always transition to state `2` and reject every bailout.
+pub fn xa_be_leaf_prefix_ok_ex3_p(code: Val, isa: Val, bail: Val, stk_desc: Val, flo: Val, fhi: Val, win64_p: Val, div_pre_ok_p: Val, mem_mode: Val, ra_s: Val, ro_err_p: Val) -> Val {
+    if (!(al_truthy(&(xa_be_leaf_stk_desc_ok_p(stk_desc, isa, flo, fhi, win64_p))))) {
+        None
+    } else {
+        let pt_map = xa_be_leaf_prov_map(code, isa, mem_mode, fhi, ra_s, bail);
+        if al_eq(pt_map, sym("fail")) {
+            None
+        } else {
+            let x64_p = (isa == "x86-64");
+            let lbl_op = (if al_truthy(&(x64_p)) { 0 } else { sym("lbl") });
+            let lbls = xa_be_leaf_mir_labels(code, 0, lbl_op, HashMap::new());
+            let tails0 = if al_truthy(&(x64_p)) {
+                xa_be_x64_leaf_label_tails(xa_be_leaf_vec_slice(code, 0), HashMap::new())
+            } else {
+                None
+            };
+            let tails = if (al_truthy(&(x64_p)) && (!bail.is_none())) {
+                {
+                    let v = vec![vec![21]];
+                    if pairp(bail) {
+                        map_put(map_put(tails0, head(bail), v), tail(bail), v)
+                    } else {
+                        map_put(tails0, bail, v)
+                    }
+                }
+            } else {
+                tails0
+            };
+            let ctx = vec![
+                code,
+                isa,
+                bail,
+                lbls,
+                stk_desc,
+                flo,
+                fhi,
+                win64_p,
+                tails,
+                div_pre_ok_p,
+                pt_map,
+                (if al_truthy(&(ro_err_p)) { (pairp(bail) && (!tail(bail).is_none())) } else { None })
+            ];
+            let lbl0_p = ((code.len() > 0) && (pairp(code[0]) && (head(code[0]) == lbl_op)));
+            let loop0_p = if al_truthy(&(lbl0_p)) {
+                (if pairp(stk_desc) { xa_be_leaf_mir_has_br_to_p(code, 0, isa, nth(1, code[0])) } else { None })
+            } else {
+                None
+            };
+            let r0 = if al_truthy(&(loop0_p)) {
+                sym("fail")
+            } else {
+                xa_be_leaf_prefix_blk_ex(ctx, (if al_truthy(&(lbl0_p)) { 1 } else { 0 }), 0, true, HashMap::new(), HashMap::new(), None)
+            };
+            if al_eq(r0, sym("fail")) {
+                None
+            } else {
+                xa_be_leaf_prefix_wl_ex(ctx, r0, map_put(HashMap::new(), 0, 0))
+            }
+        }
+    }
+}
+
+/// Worklist over `(index . state)` block-start states (`0`/`1`/`2`; every queued block after index 0 has `ie-p = nil`).
 pub fn xa_be_leaf_prefix_wl_ex(ctx: Val, wl: Val, st: Val) -> Val {
     if wl.is_none() {
         true
     } else {
         let i = head(head(wl));
         let tin = tail(head(wl));
-        let old = (if st.contains_key(i) { st.get(i) } else { sym("none") });
-        if ((old == true) || ((old == None) && tin.is_none())) {
+        let old = (if st.contains_key(i) { st.get(i) } else { -1 });
+        if (old >= tin) {
             xa_be_leaf_prefix_wl_ex(ctx, tail(wl), st)
         } else {
-            let nt = (if al_truthy(&(tin)) { tin } else { (old == true) });
+            let nt = (if (tin > old) { tin } else { old });
             let r = xa_be_leaf_prefix_blk_ex(ctx, al_wrap((i + 1)), nt, None, None, None, tail(wl));
             if al_eq(r, sym("fail")) {
                 None
@@ -1586,6 +1472,8 @@ pub fn xa_be_leaf_prefix_blk_ex(ctx: Val, i: Val, tin: Val, ie_p: Val, loaded: V
     let win64_p = ctx[7];
     let tails = ctx[8];
     let div_pre_p = ctx[9];
+    let pt_map = ctx[10];
+    let ro_err_p = ctx[11];
     if (i >= code.len()) {
         if (al_truthy(&(ie_p)) && (!(al_truthy(&(xa_be_leaf_stk_all_loaded_p(stk_desc, loaded)))))) {
             sym("fail")
@@ -1597,14 +1485,17 @@ pub fn xa_be_leaf_prefix_blk_ex(ctx: Val, i: Val, tin: Val, ie_p: Val, loaded: V
         let x64_p = (isa == "x86-64");
         let lbl_p = (pairp(ins) && (head(ins) == (if al_truthy(&(x64_p)) { 0 } else { sym("lbl") })));
         let l = xa_be_leaf_mir_br_lbl(ins, isa);
-        let bail_p = ((!bail.is_none()) && (l == bail));
+        let bail_s_p = ((!l.is_none()) && (l == (if pairp(bail) { head(bail) } else { bail })));
+        let bail_r_p = ((!l.is_none()) && (pairp(bail) && ((!tail(bail).is_none()) && (l == tail(bail)))));
+        let bail_p = (if al_truthy(&(bail_s_p)) { bail_s_p } else { bail_r_p });
         if (al_truthy(&(lbl_p)) && (i > 0)) {
             if (al_truthy(&(ie_p)) && (!(al_truthy(&(xa_be_leaf_stk_all_loaded_p(stk_desc, loaded)))))) {
                 sym("fail")
             } else {
                 cons(cons(i, tin), wl)
             }
-        } else if (al_truthy(&(bail_p)) && al_truthy(&(tin))) {
+        } else if ((al_truthy(&(bail_s_p)) && (tin > 0)) ||
+            (al_truthy(&(bail_r_p)) && ((!al_truthy(&(ro_err_p))) || (tin > 1)))) {
             sym("fail")
         } else {
             let stk = if al_truthy(&(x64_p)) {
@@ -1619,16 +1510,16 @@ pub fn xa_be_leaf_prefix_blk_ex(ctx: Val, i: Val, tin: Val, ie_p: Val, loaded: V
                 let disp = nth(1, stk);
                 let wgprs = nth(2, stk);
                 let hgpr = nth(3, stk);
-                if (al_truthy(&(tin)) ||
+                if ((tin > 0) ||
                     (!al_truthy(&(ie_p))) ||
                     loaded.contains_key(disp) ||
                     al_truthy(&(xa_air_sroa_any_in_p(wgprs, lgprs)))) {
                     sym("fail")
                 } else {
-                    xa_be_leaf_prefix_blk_ex(ctx, al_wrap((i + ulen)), None, ie_p, map_put(loaded, disp, true), (if hgpr.is_none() { lgprs } else { map_put(lgprs, hgpr, true) }), wl)
+                    xa_be_leaf_prefix_blk_ex(ctx, al_wrap((i + ulen)), 0, ie_p, map_put(loaded, disp, true), (if hgpr.is_none() { lgprs } else { map_put(lgprs, hgpr, true) }), wl)
                 }
             } else {
-                let pre_ok = al_or(
+                let strict_ok = al_or(
                     if al_truthy(&(x64_p)) {
                         xa_be_x64_leaf_pre_ins_ex_p(ins, flo, fhi)
                     } else {
@@ -1648,23 +1539,18 @@ pub fn xa_be_leaf_prefix_blk_ex(ctx: Val, i: Val, tin: Val, ie_p: Val, loaded: V
                         } else {
                             None
                         },
-                        || if al_truthy(&(ie_p)) {
-                            if (!al_truthy(&(tin))) {
-                                xa_be_leaf_entry_fpr_copy_p(ins, isa, win64_p, flo, fhi)
+                        || al_or(
+                            (if mapp(pt_map) { xa_be_leaf_pre_prov_mem_p(ins, isa, pt_map.get(i)) } else { None }),
+                            || if al_truthy(&(ie_p)) {
+                                (if (tin == 0) { xa_be_leaf_entry_fpr_copy_p(ins, isa, win64_p, flo, fhi) } else { None })
                             } else {
                                 None
                             }
-                        } else {
-                            None
-                        }
+                        )
                     )
                 );
-                let t1 = (if al_truthy(&(tin)) { tin } else { (!al_truthy(&(pre_ok))) });
-                let ie1 = if al_truthy(&(ie_p)) {
-                    (l.is_none() && ((!al_truthy(&(lbl_p))) && (!al_truthy(&(t1)))))
-                } else {
-                    None
-                };
+                let t1 = (if al_truthy(&(strict_ok)) { tin } else { (if (al_truthy(&(ro_err_p)) && al_truthy(&(xa_be_leaf_pre_ro_load_p(ins, isa)))) { (if (tin < 1) { 1 } else { tin }) } else { 2 }) });
+                let ie1 = (if al_truthy(&(ie_p)) { (l.is_none() && ((!al_truthy(&(lbl_p))) && (t1 == 0))) } else { None });
                 let exiting_ie = if al_truthy(&(ie_p)) {
                     (if (!al_truthy(&(ie1))) { true } else { xa_be_leaf_mir_term_p(ins, isa) })
                 } else {

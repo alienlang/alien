@@ -1594,15 +1594,7 @@
 
 ;; Pure non-memory allowlist for `F` blocks (forbids calls, allocs, barriers, unknown side effects).
 (def xa-air-r17sp-pure-op-p ((op str)) -> bool
-  (or (equal op "l.val.bits") (equal op "l.fix.word") (equal op "l.bitcast") (equal op "h.const")
-      (equal op "l.add") (equal op "l.sub") (equal op "l.mul") (equal op "l.sar") (equal op "l.shl")
-      (equal op "l.shr") (equal op "l.lshr") (equal op "l.sext") (equal op "l.zext") (equal op "l.trunc")
-      (equal op "l.and") (equal op "l.or") (equal op "l.xor") (equal op "l.eq") (equal op "l.ne")
-      (equal op "l.lt") (equal op "l.le") (equal op "l.gt") (equal op "l.ge")
-      (equal op "l.ult") (equal op "l.ule") (equal op "l.ugt") (equal op "l.uge")
-      (equal op "l.select") (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul")
-      (equal op "l.fdiv") (equal op "l.fsqrt") (equal op "l.feq") (equal op "l.flt") (equal op "l.fle")
-      (equal op "l.fgt") (equal op "l.fge") (equal op "l.i2f") (equal op "l.f2i") (equal op "l.fneg") (equal op "l.fabs")))
+  (xa-set-has op " l.val.bits l.fix.word l.bitcast h.const l.add l.sub l.mul l.sar l.shl l.shr l.lshr l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.feq l.flt l.fle l.fgt l.fge l.i2f l.f2i l.fneg l.fabs "))
 
 ;; True when SSA var `v` is proven a multiple of `1 << k` (`1 <= k <= 4`): either directly `(l.shl _ (i k))`,
 ;; or a block param whose every incoming edge passes `(l.shl _ (i k))` or itself!
