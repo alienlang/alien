@@ -1,6 +1,7 @@
 ;;; Regressions from the adversarial review of the original statistics and tree suite.
 (import result :as res)
 (import stats :as s)
+(import stats_dist :as sd)
 (import stats_num :as n)
 (import optim :as o)
 (import trees :as tml)
@@ -563,6 +564,152 @@
          (beta-inc-monotone? 1.0e-15 1.0e-16 tiny-xs 0 0.0)
          (beta-inc-monotone? 1.0e-12 1.0e-13 tiny-xs 0 0.0))))
 
+;; Pins cancellation-free beta-cf-comp for tiny-x huge-b and mirror huge-a, mid-rho accuracy,
+;; beta-dev-term, log1pmx cutoff, gamma-tail direct upper tail, large-trials binomial-cdf,
+;; huge-a x-near-1 routing, (b < 8, a >= 8) log cancellation, and b >= 256 threshold.
+(def review-beta-tiny-x-and-pins () -> bool
+  (let ((mono-xs (f64-vec-from-list
+                   (list 4.0e-17 5.5e-17 5.6e-17 1.0e-16 1.65e-16 3.0e-16 1.0e-15)))
+        (huge-a-xs (f64-vec-from-list
+                     (list 0.9999999999999991 0.9999999999999996 0.9999999999999997
+                           0.9999999999999998 0.9999999999999999))))
+    (and ;; Tiny x > 2^-54 with huge b above x0 (previously up to 97.5% error via 1 - x cancellation)
+         (relative (s/beta-inc 200.0 1.0e17 2.01201e-15) 0.54312725393977201 1.0e-14)
+         (relative (s/beta-inc 10.0 1.0e17 1.65e-16) 0.96625925465872231 1.0e-14)
+         (relative (s/beta-inc 0.5 1.0e16 1.0e-15) 0.99999225578356898 1.0e-15)
+         (relative (s/beta-inc 2.0 1.0e15 3.552713678800501e-15) 0.86957934055319364 1.0e-14)
+         (relative (s/beta-inc 0.5 1.0e16 8.881784197001252e-16) 0.99997498727849454 1.0e-15)
+         (relative (s/beta-ppf 0.96625925465872231 10.0 1.0e17) 1.65e-16 1.0e-14)
+         (relative (s/beta-ppf 0.86957934055319364 2.0 1.0e15) 3.552713678800501e-15 1.0e-14)
+         (beta-inc-monotone? 10.0 1.0e17 mono-xs 0 0.0)
+         ;; Mid-rho large-b, symmetric mirror huge-a, beta-dev-term, and log1pmx 0.25 cutoff
+         (relative (s/beta-inc 1.0e5 1.0e9 1.00091e-4) 0.62566029651540345 1.0e-13)
+         (relative (s/beta-inc 2.0e4 2.0e8 1.00095e-4) 0.55994027870507312 1.0e-13)
+         (relative (s/beta-inc 1.0e8 1.0e4 (f64- 1.0 1.0e-4)) 0.49468106803552647 1.0e-13)
+         (relative (s/beta-inc 1.0e15 0.1 (f64- 1.0 1.1102230246251565e-15)) 0.020275513438316742 1.0e-14)
+         (relative (s/beta-inc 1.0e16 50.0 (f64- 1.0 1.0e-14)) 1.2283412893782035e-8 1.0e-13)
+         (relative (s/beta-inc 1.0e15 20.0 (f64- 1.0 1.0e-13)) 3.6709897726280307e-23 5.0e-15)
+         (relative (s/beta-inc 20.0 1.0e200 8.0e-200) 0.00025293940209195665 5.0e-15)
+         (relative (s/beta-inc 50.0 1.0e250 2.0e-249) 1.245892607971937e-8 1.0e-14)
+         (relative (s/beta-inc 5.0 1.0e200 7.0e-200) 0.82700839211792865 1.0e-14)
+         (relative (s/beta-inc 2.041e4 1.158e12 1.4961e-8) 2.998502965692923e-115 1.0e-13)
+         (relative (s/beta-inc 5.0e4 1.0e12 4.35e-8) 1.0325960628566981e-203 2.5e-13)
+         (relative (s/beta-inc 6.0e4 1.0e12 5.22e-8) 5.6211460706383847e-244 2.0e-13)
+         (relative (s/binomial-cdf 2 1000000000000000 1.0e-14) 0.0027693957155114851 1.0e-14)
+         ;; Huge a >= 2^53 with x near 1 routing (beta-use-lower? in beta-inc and binomial-cdf)
+         (relative (s/beta-inc 3.1345e17 35.606 0.9999999999999998) 2.6406575840495978e-6 1.0e-14)
+         (relative (s/beta-inc 3.1345e17 35.606 0.9999999999999991) 2.2173071810513389e-76 5.0e-15)
+         (relative (s/beta-inc 3.1345e17 35.606 0.9999999999999997) 1.9337376503352688e-15 1.5e-14)
+         (relative (s/beta-inc 3.1345e17 35.606 0.9999999999999999) 0.53192604932849146 5.0e-15)
+         (relative (s/beta-inc 2.185063926505549e18 153.5156000448151 0.9999999999999999) 3.5769337716594119e-10 5.0e-14)
+         (relative (s/beta-inc 2.3732098667350836e16 4.264055041693694e-6 0.9999999999999998) 3.5723689975944741e-9 5.0e-15)
+         (beta-inc-monotone? 3.1345e17 35.606 huge-a-xs 0 0.0)
+         (relative (s/binomial-cdf 836968011988568556 836968011988568704 0.9999999999999999) 8.62001853378569e-8 5.0e-15)
+         ;; (b < 8, a >= 8) log(a*y) and log(h/a) cancellation-free accuracy near x = 1
+         (relative (s/binomial-cdf 6 168906950651175104 1.4118629869119233e-16) 1.4766172598819936e-5 5.0e-15)
+         (relative (s/beta-inc 4.32e15 7.367 0.9999999999999976) 0.12374035152580906 1.5e-14)
+         (relative (s/beta-inc 1.0e16 0.001 (f64- 1.0 5.551115123125783e-16)) 6.0553785437598476e-7 1.5e-15)
+         (relative (s/beta-inc 1.0e17 0.01 (f64- 1.0 2.220446049250313e-16)) 1.0186323423937839e-13 1.5e-15)
+         ;; Direct upper incomplete-gamma tail for a < 1 and p > 0.875 (pins both sides of threshold)
+         (relative (res/Ok (sd/chi2-tail 3.998 1.998)) 0.13524976310564001 5.0e-16)
+         (relative (res/Ok (sd/chi2-tail 3.2 1.998)) 0.20159884388237285 6.0e-16)
+         (relative (res/Ok (sd/chi2-tail 3.997 1.998)) 0.13531742935669661 1.0e-15)
+         (relative (res/Ok (sd/chi2-tail 3.28378 1.46364)) 0.12157693816391552 3.0e-15)
+         (relative (res/Ok (sd/chi2-tail 1.0 1.0e-6)) 2.798868707329886e-7 1.0e-14)
+         ;; Pin b >= 256 asymptotic threshold in beta-upper-small (kills 256 -> 16/64 mutation)
+         (relative (s/beta-inc 16.0 0.1 0.9398342541436464) 0.025518222340334563 5.0e-15)
+         (relative (s/beta-inc 64.0 0.1 (f64- 1.0 0.015)) 0.025714354689190207 5.0e-15)
+         (relative (s/beta-inc 255.9 0.1 (f64- 1.0 0.004)) 0.023225581197914999 5.0e-15)
+         (relative (s/beta-inc 0.1 16.0 0.06016574585635359) 0.97448177765966548 5.0e-15))))
+
+;; Verifies binomial-cdf(k, n, p) is non-increasing across consecutive binary64 ULPs starting at p0.
+(def- binom-ulp-noninc? ((k i64) (n i64) (p f64) (rem i64) (prev f64)) -> bool
+  (if (fx<= rem 0) t
+    (match (s/binomial-cdf k n p)
+      ((res/Err _) nil)
+      ((res/Ok v)
+       (and (or (f64< prev 0.0) (not (f64> v prev)))
+            (binom-ulp-noninc? k n (bits->f64 (u64+ (f64->bits p) 1)) (fx- rem 1) v))))))
+
+;; Verifies chi2-tail(2*x, 2*a) is non-increasing across consecutive binary64 ULPs starting at x0.
+(def- chi2-ulp-noninc? ((df f64) (x f64) (rem i64) (prev f64)) -> bool
+  (if (fx<= rem 0) t
+    (let ((v (sd/chi2-tail x df)))
+      (and (or (f64< prev 0.0) (not (f64> v prev)))
+           (chi2-ulp-noninc? df (bits->f64 (u64+ (f64->bits x) 1)) (fx- rem 1) v)))))
+
+;; Pins compensated huge-shape beta-asymptotic (including 106-bit cancellation and 240-decade aspect ratios),
+;; adjacent-ULP binomial-cdf monotonicity, monotone small-a gamma-tail, and beta-cf-comp / beta-dev-term precision.
+(def review-beta-gamma-binom-seals () -> bool
+  (let* ((a216 (n/scale2 1.0 216))
+         (b216 (n/scale2 (f64+ 1.0 2.220446049250313e-16) 216))
+         (x216 (f64- 0.5 5.551115123125783e-17))
+         (n60 1152921504606846975))
+    (and ;; Huge-shape beta-asymptotic exact displacement and complement symmetry
+         (within (s/beta-inc 1.0e40 1.5e40 0.4) 1.0 1.0e-15)
+         (relative (s/beta-inc 1.0e33 8.999999999999999e32 0.5263157894736842) 0.0005819635064720821 2.0e-15)
+         (relative (s/beta-inc 8.999999999999999e32 1.0e33 0.4736842105263158) 0.9994180364935279 2.0e-15)
+         (relative (s/beta-inc 1.0e30 3.0e30 0.25) 0.46761964907345821 5.0e-15)
+         (match (s/beta-inc 1.0e30 3.0e30 0.25)
+           ((res/Err _) nil)
+           ((res/Ok v1)
+            (match (s/beta-inc 3.0e30 1.0e30 0.75)
+              ((res/Err _) nil)
+              ((res/Ok v2) (f64= (f64+ v1 v2) 1.0)))))
+         (relative (s/beta-inc 1.0e32 3.0e32 0.24999999999999997) 0.03577222955145385 5.0e-15)
+         (relative (s/beta-inc 1.0e32 3.0e32 0.25000000000000006) 0.97951924274183388 5.0e-15)
+         (within (s/beta-inc 1.0e308 1.5e308 0.4) 1.0 1.0e-15)
+         ;; 106-bit cancellation residual and 240-decade aspect ratio in beta-asymptotic
+         (relative (s/beta-inc a216 b216 x216) 7.7086289501400398e-9 5.0e-15)
+         (relative (s/beta-inc 1.0e10 1.0e250 1.0e-240) 0.5000013298032315 5.0e-15)
+         (relative (s/beta-inc 1.0e10 1.0e250 1.00003e-240) 0.9986499837832512 5.0e-15)
+         (relative (s/beta-inc 1.0e10 1.0e250 9.9997e-241) 0.0013497798514030977 5.0e-15)
+         ;; Barndorff-Nielsen r* accuracy at min(a, b) >= 1e8, c1 near-center term, cutoffs, and non-linear tail
+         (relative (s/beta-inc 1.0e9 3.0e9 0.25) 0.50000242788540128 2.0e-15)
+         (relative (s/beta-inc 1.0e9 3.0e9 0.2499794604040936) 0.0013496822621762491 2.0e-15)
+         (relative (s/beta-inc 1.0e9 3.0e9 0.24994522774425629) 6.201616347139549e-16 1.0e-14)
+         (relative (s/beta-inc 1.0e10 3.0e10 0.2500000649519053) 0.51196724014541644 1.0e-14)
+         (relative (s/beta-inc 1.0e9 1.0e80 1.0e-71) 0.50000420521980405 1.0e-14)
+         (relative (s/beta-inc 1.0e10 1.0e20 9.9979999990003e-11) 2.6811551646895536e-89 1.0e-12)
+         (relative (s/beta-inc 1.0e10 1.0e250 9.9988e-241) 1.7662795053865013e-33 1.0e-12)
+         (relative (s/beta-inc 1.0e8 3.0e8 0.250000001) 0.5000261040028615 5.0e-14)
+         (relative (s/beta-inc 1.0e8 3.0e8 0.24982679491945961) 6.1599693308032682e-16 2.0e-13)
+         (relative (s/beta-inc 2.0e8 2.0e8 0.49999) 0.34457825846686524 5.0e-14)
+         ;; Binomial-cdf adjacent-ULP monotonicity and accuracy across routing seams (min(k+1, n-k) >= 1e8 up to 2^60 - 1)
+         (relative (s/binomial-cdf 25000000000 1000000000000000000 2.5000000001999996e-08) 0.49999663583369084 2.0e-15)
+         (relative (s/binomial-cdf 25000000000 1000000000000000000 2.5000000002e-08) 0.49999663582534249 2.0e-15)
+         (binom-ulp-noninc? 150000000 1000000000000 1.5e-4 32 -1.0)
+         (binom-ulp-noninc? 200000000 1000000000000000 2.0e-7 32 -1.0)
+         (binom-ulp-noninc? 25000000000 1000000000000000000 2.500000000199998e-08 20 -1.0)
+         (binom-ulp-noninc? (fx/ n60 2) n60 (f64- 0.5 1.1102230246251565e-15) 20 -1.0)
+         (binom-ulp-noninc? (fx- n60 25000000000) n60 (f64- 1.0 2.1684043451e-8) 20 -1.0)
+         (binom-ulp-noninc? 836968011988568556 836968011988568704 0.9999999999999996 5 -1.0)
+         (relative (s/binomial-cdf 313449999999999999 313450000000000035 0.9999999999999998) 0.99999651324043437 1.0e-14)
+         ;; Monotone small-a gamma-tail (chi2-tail) across Q ~ 1, P = 0.25, p = 0.875, and x = 1.0 seams
+         (f64= (sd/chi2-tail 1.0e-300 1.0) 1.0)
+         (relative (res/Ok (sd/chi2-tail 2.37e-7 0.854)) 0.99875553175676296 1.0e-15)
+         (relative (res/Ok (sd/chi2-tail 2.0e-7 1.022)) 0.99970128554356427 1.0e-15)
+         (relative (res/Ok (sd/chi2-tail 0.14732113963232787 1.132)) 0.74999999999999968 1.0e-14)
+         (chi2-ulp-noninc? 1.132 0.14732113963232771 20 -1.0)
+         (chi2-ulp-noninc? 1.2 0.63140403403221657 20 -1.0)
+         (chi2-ulp-noninc? 1.022 0.1086605641133167 20 -1.0)
+         (chi2-ulp-noninc? 0.498 0.0051643100796948862 20 -1.0)
+         (relative (res/Ok (sd/chi2-tail 1.2271116962777655 0.498)) 0.12500000000000006 5.0e-16)
+         (relative (res/Ok (sd/chi2-tail 1.2271116962777657 0.498)) 0.12500000000000003 5.0e-16)
+         (chi2-ulp-noninc? 0.498 1.2271116962777646 16 -1.0)
+         (relative (res/Ok (sd/chi2-tail 2.0 0.30)) 0.037763688610867346 1.0e-15)
+         (chi2-ulp-noninc? 0.30 1.9999999999999991 10 -1.0)
+         (chi2-ulp-noninc? 0.498 1.9999999999999991 10 -1.0)
+         (chi2-ulp-noninc? 1.998 1.9999999999999991 10 -1.0)
+         ;; beta-cf-comp f2*d / f2/c reassociation and beta-dev-term log1pmx / log(arg) pins
+         (relative (s/beta-inc 10.0 500.0 1.0e-20) 2.9429188374322297e-180 1.0e-12)
+         (relative (s/beta-inc 10000.0 1.0e15 1.002e-11) 0.5805104908469233 1.5e-15)
+         (relative (s/beta-inc 10000.0 1.0e16 1.005e-12) 0.69234244073787476 4.0e-15)
+         (relative (s/beta-inc 10000.0 1.0e15 1.005e-11) 0.69234244105563769 2.0e-15)
+         (relative (s/beta-inc 1.0e7 1.0e11 1.0001e-4) 0.73649668067693175 1.0e-14)
+         (relative (s/beta-inc 1000.0 1.0e50 4.5e-48) 2.71861364098341e-110 1.5e-13)
+         (relative (s/beta-inc 2000.0 1.0e80 9.0e-78) 2.2837564562867507e-218 5.0e-13))))
+
 ;; Verifies both L-BFGS and nonlinear CG converge to (3, -2) for a scaled 2D quadratic across 500 decades.
 (def- quad-scale-ok? ((sc f64) (tol f64)) -> bool
   (let* ((f (lambda ((x f64-vec)) -> o/Evaluation
@@ -745,6 +892,7 @@
        (quad-scale-ok? 1.0e250 1.0e240)
        (quad-scale-ok? 1.0e306 1.0e296)
        (rosen-scale-ok? 1.0e-200 1.0e-207 45 450)
+       (rosen-scale-ok? 1.0e-162 1.0e-169 35 450)
        (rosen-scale-ok? 1.0e200 1.0e193 45 450)
        (optim-normal-and-reset-ok?)))
 
@@ -768,5 +916,7 @@
     ((not (review-ols-ridge-extreme-scale)) (error "OLS/Ridge extreme-scale prescaling"))
     ((not (review-beta-small-and-symmetry)) (error "beta small-shape pole cancellation and symmetry"))
     ((not (review-beta-seam-and-ordinary)) (error "beta large-b seam, 1-x==1 gamma limit, and ordinary shapes"))
+    ((not (review-beta-tiny-x-and-pins)) (error "beta tiny-x huge-b, mirror huge-a, and b>=256 threshold pins"))
+    ((not (review-beta-gamma-binom-seals)) (error "beta huge-shape, binomial-cdf monotonicity, and small-a gamma-tail seals"))
     ((not (review-optim-diff-scales)) (error "L-BFGS/CG extreme-scale convergence"))
     (t "ALL_TESTS_PASSED")))
