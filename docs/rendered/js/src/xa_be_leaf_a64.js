@@ -599,7 +599,11 @@ function xaBeA64LeafFpXfer(ins, s, amask, mo) {
           return xaBeA64LeafXfer(ins, s, 4n, null, null, null, sym("g"), null, 0n, amask);
         } else if ((al_equal(tg, "raw-bool") && al_eq(op, sym("ldr-b")))) {
           return xaBeA64LeafXfer(ins, s, 4n, null, null, null, sym("g"), null, 0n, amask);
-        } else if ((al_truthy(member(tg, ["raw-u64-mod", "tagged-61-signed", "tagged-60-unsigned", "tagged-56-ptr", "raw-ptr56"])) &&
+        } else if (((al_equal(tg, "raw-u64-mod") ||
+            al_equal(tg, "tagged-61-signed") ||
+            al_equal(tg, "tagged-60-unsigned") ||
+            al_equal(tg, "tagged-56-ptr") ||
+            al_equal(tg, "raw-ptr56")) &&
           al_eq(op, sym("ldr-x")))) {
           return xaBeA64LeafXfer(ins, s, 4n, null, null, null, sym("g"), null, 0n, amask);
         } else {
@@ -894,7 +898,7 @@ function xaBeA64LeafUWalk(code, labels, wl, seen, retTy, bail, amask, memP) {
       const op = head(ins);
       const bp = xaBeA64LeafBranchPos(op);
       const lbl = (al_truthy(bp) ? nth(bp, ins) : null);
-      const bailP = (al_truthy(bp) ? al_equal(lbl, bail) : null);
+      const bailP = (al_truthy(bp) ? xaBeLeafBailAnyP(lbl, bail) : null);
       const next = xaBeA64LeafUMins(ins, s, amask, memP);
       const target = ((al_truthy(bp) && (!al_truthy(bailP))) ? (labels.get(lbl) ?? null) : null);
       const seen1 = mapPut(seen, pc, s);
@@ -936,7 +940,7 @@ function xaBeA64LeafUEmit(code, i, labels, seen, pfx, bail, acc) {
     const op = head(ins);
     const pos = xaBeA64LeafBranchPos(op);
     const raw = (al_truthy(pos) ? nth(pos, ins) : null);
-    const l = ((pos === null) ? null : (al_equal(raw, bail) ? bail : xaBeA64LeafLabel(pfx, (labels.get(raw) ?? null))));
+    const l = ((pos === null) ? null : (al_truthy(xaBeLeafBailAnyP(raw, bail)) ? raw : xaBeA64LeafLabel(pfx, (labels.get(raw) ?? null))));
     const a = ((!seen.has(i)) ? acc : (al_eq(op, sym("lbl")) ? cons([sym("lbl"), xaBeA64LeafLabel(pfx, i)], acc) : (al_eq(op, sym("b")) ? cons([sym("b"), l], acc) : (al_truthy(xaBeA64InListP(
       op,
       [sym("bcond"), sym("bcond-far"), sym("cbz"), sym("cbnz"), sym("cbz-far"), sym("cbnz-far")]
@@ -984,104 +988,111 @@ function xaBeA64LeafGw(ins) {
   const op = head(ins);
   if (al_eq(op, sym("ldp-off"))) {
     return [nth(1n, ins), nth(2n, ins)];
-  } else if (al_truthy(xaBeX64LeafInP(
-    op,
-    [
-      sym("movz"),
-      sym("movn"),
-      sym("movk"),
-      sym("mov-rr"),
-      sym("neg-r"),
-      sym("mvn-r"),
-      sym("clz"),
-      sym("rbit"),
-      sym("rev"),
-      sym("rev32"),
-      sym("add-i"),
-      sym("sub-i"),
-      sym("add-i12"),
-      sym("sub-i12"),
-      sym("ror-i32"),
-      sym("ror-i64"),
-      sym("ubfm"),
-      sym("sbfm"),
-      sym("and-bm"),
-      sym("orr-bm"),
-      sym("eor-bm"),
-      sym("and-bm0"),
-      sym("orr-bm0"),
-      sym("eor-bm0"),
-      sym("add-r"),
-      sym("sub-r"),
-      sym("and-r"),
-      sym("bic-r"),
-      sym("orr-r"),
-      sym("orn-r"),
-      sym("eor-r"),
-      sym("mul"),
-      sym("smulh"),
-      sym("umulh"),
-      sym("lslv"),
-      sym("lsrv"),
-      sym("asrv"),
-      sym("rorv"),
-      sym("rorv32"),
-      sym("sdiv"),
-      sym("udiv"),
-      sym("madd"),
-      sym("msub"),
-      sym("add-r-lsl"),
-      sym("add-r-lsr"),
-      sym("add-r-asr"),
-      sym("sub-r-lsl"),
-      sym("sub-r-lsr"),
-      sym("sub-r-asr"),
-      sym("and-r-lsl"),
-      sym("and-r-lsr"),
-      sym("and-r-asr"),
-      sym("orr-r-lsl"),
-      sym("orr-r-lsr"),
-      sym("orr-r-asr"),
-      sym("eor-r-lsl"),
-      sym("eor-r-lsr"),
-      sym("eor-r-asr"),
-      sym("adds-r"),
-      sym("subs-r"),
-      sym("adds-i"),
-      sym("subs-i"),
-      sym("adds-i12"),
-      sym("subs-i12"),
-      sym("csel"),
-      sym("csinc"),
-      sym("csinv"),
-      sym("csneg"),
-      sym("cset"),
-      sym("adr-ldr-x"),
-      sym("adr-lbl-add"),
-      sym("fmov-xd"),
-      sym("ldr-x"),
-      sym("ldr-w"),
-      sym("ldrsw-x"),
-      sym("ldr-h"),
-      sym("ldrsh-x"),
-      sym("ldr-b"),
-      sym("ldrsb-x"),
-      sym("ldur-x"),
-      sym("ldur-w"),
-      sym("ldursw-x"),
-      sym("ldur-h"),
-      sym("ldursh-x"),
-      sym("ldur-b"),
-      sym("ldursb-x"),
-      sym("ldr-rx"),
-      sym("ldr-rw"),
-      sym("ldr-rh"),
-      sym("ldr-rb"),
-      sym("ldrsw-rx"),
-      sym("ldrsh-rx"),
-      sym("ldrsb-rx")
-    ]
-  ))) {
+  } else if ((symbolp(op) &&
+    al_truthy((() => {
+      switch (op) {
+        case sym("movz"):
+        case sym("movn"):
+        case sym("movk"):
+        case sym("mov-rr"):
+        case sym("neg-r"):
+        case sym("mvn-r"):
+        case sym("clz"):
+        case sym("rbit"):
+        case sym("rev"):
+        case sym("rev32"):
+        case sym("add-i"):
+        case sym("sub-i"):
+        case sym("add-i12"):
+        case sym("sub-i12"):
+        case sym("ror-i32"):
+        case sym("ror-i64"):
+        case sym("ubfm"):
+        case sym("sbfm"):
+        case sym("and-bm"):
+        case sym("orr-bm"):
+        case sym("eor-bm"):
+        case sym("and-bm0"):
+        case sym("orr-bm0"):
+        case sym("eor-bm0"):
+        case sym("add-r"):
+        case sym("sub-r"):
+        case sym("and-r"):
+        case sym("bic-r"):
+        case sym("orr-r"):
+        case sym("orn-r"):
+        case sym("eor-r"):
+        case sym("mul"):
+        case sym("smulh"):
+        case sym("umulh"):
+        case sym("lslv"):
+        case sym("lsrv"):
+        case sym("asrv"):
+        case sym("rorv"):
+        case sym("rorv32"):
+        case sym("sdiv"):
+        case sym("udiv"):
+        case sym("madd"):
+        case sym("msub"):
+        case sym("add-r-lsl"):
+        case sym("add-r-lsr"):
+        case sym("add-r-asr"):
+        case sym("sub-r-lsl"):
+        case sym("sub-r-lsr"):
+        case sym("sub-r-asr"):
+        case sym("and-r-lsl"):
+        case sym("and-r-lsr"):
+        case sym("and-r-asr"):
+        case sym("orr-r-lsl"):
+        case sym("orr-r-lsr"):
+        case sym("orr-r-asr"):
+        case sym("eor-r-lsl"):
+        case sym("eor-r-lsr"):
+        case sym("eor-r-asr"):
+        case sym("adds-r"):
+        case sym("subs-r"):
+        case sym("adds-i"):
+        case sym("subs-i"):
+        case sym("adds-i12"):
+        case sym("subs-i12"):
+        case sym("csel"):
+        case sym("csinc"):
+        case sym("csinv"):
+        case sym("csneg"):
+        case sym("cset"):
+        case sym("adr-ldr-x"):
+        case sym("adr-lbl-add"):
+        case sym("fmov-xd"):
+        case sym("ldr-x"):
+        case sym("ldr-w"):
+        case sym("ldrsw-x"):
+        case sym("ldr-h"):
+        case sym("ldrsh-x"):
+        case sym("ldr-b"):
+        case sym("ldrsb-x"):
+        case sym("ldur-x"):
+        case sym("ldur-w"):
+        case sym("ldursw-x"):
+        case sym("ldur-h"):
+        case sym("ldursh-x"):
+        case sym("ldur-b"):
+        case sym("ldursb-x"):
+        case sym("ldr-rx"):
+        case sym("ldr-rw"):
+        case sym("ldr-rh"):
+        case sym("ldr-rb"):
+        case sym("ldrsw-rx"):
+        case sym("ldrsh-rx"):
+        case sym("ldrsb-rx"):
+        {
+          return true;
+        }
+        default:
+        {
+          return null;
+        }
+      }
+    })()))) {
     return [nth(1n, ins)];
   } else {
     return null;
@@ -1343,11 +1354,12 @@ function xaBeA64LeafUsesFpOffP(xs, off) {
 function xaBeA64LeafCloneUEx(ir, flbl, cSym, fixr, ngpr, nfpr, retTy, csP, memP, spillP, stkDesc0) {
   const srp = (
     vecp(stkDesc0) &&
-    (al_bool((al_len(stkDesc0) === 3n)) && al_eq(al_vec_ref(stkDesc0, 0n), sym("stk-ro")))
+    (al_bool((al_len(stkDesc0) >= 3n)) && al_eq(al_vec_ref(stkDesc0, 0n), sym("stk-ro")))
   );
   const stkDesc = (al_truthy(srp) ? al_vec_ref(stkDesc0, 1n) : stkDesc0);
   const roLbls = (al_truthy(srp) ? al_vec_ref(stkDesc0, 2n) : null);
-  const bail = xaBeLeafBailLbl(cSym);
+  const roErrP = (al_truthy(srp) ? ((al_len(stkDesc0) >= 4n) ? al_vec_ref(stkDesc0, 3n) : null) : null);
+  const bail = xaBeLeafBailPair(cSym, roErrP);
   const stkP = pairp(stkDesc);
   const roP = (mapp(roLbls) && al_bool((al_len(roLbls) > 0n)));
   const rest0 = (
@@ -1367,7 +1379,19 @@ function xaBeA64LeafCloneUEx(ir, flbl, cSym, fixr, ngpr, nfpr, retTy, csP, memP,
   } else {
     const raS = al_vec_ref(uf, 3n);
     const body = xaBeA64LeafStripHead(rest, fixr, null);
-    const labels = xaBeA64LeafLabels(body, 0n, new Map(), mapPut(mapPut(new Map(), al_str(flbl), true), bail, true));
+    const labels = xaBeA64LeafLabels(
+      body,
+      0n,
+      new Map(),
+      (() => {
+        const r0 = mapPut(new Map(), al_str(flbl), true);
+        if (pairp(bail)) {
+          return mapPut(mapPut(r0, head(bail), true), tail(bail), true);
+        } else {
+          return mapPut(r0, bail, true);
+        }
+      })()
+    );
     const code = xaAirListToVec(body);
     const amask = xaBeA64LeafGmask(csP);
     const mo = (
@@ -1417,7 +1441,7 @@ function xaBeA64LeafCloneUEx(ir, flbl, cSym, fixr, ngpr, nfpr, retTy, csP, memP,
 function xaBeA64LeafBailRefs(xs, bail, n) {
   if ((xs === null)) {
     return n;
-  } else if (al_equal(xaBeLeafMirBrLbl(head(xs), "aarch64"), bail)) {
+  } else if (al_truthy(xaBeLeafBailAnyP(xaBeLeafMirBrLbl(head(xs), "aarch64"), bail))) {
     return xaBeA64LeafBailRefs(tail(xs), bail, al_wrap((n + 1n)));
   } else {
     return xaBeA64LeafBailRefs(tail(xs), bail, n);
@@ -1427,80 +1451,87 @@ function xaBeA64LeafBailRefs(xs, bail, n) {
 /** True when AArch64 MIR ins may write GPR r (unknown opcodes write everything). */
 function xaBeA64LeafWritesP(ins, r) {
   const op = head(ins);
-  if (al_truthy(xaBeX64LeafInP(
-    op,
-    [
-      sym("lbl"),
-      sym("nop"),
-      sym("ret"),
-      sym("b"),
-      sym("bcond"),
-      sym("cbz"),
-      sym("cbnz"),
-      sym("tbz"),
-      sym("tbnz"),
-      sym("cmp-i"),
-      sym("cmn-i"),
-      sym("cmp-i12"),
-      sym("cmn-i12"),
-      sym("tst-bm"),
-      sym("tst-bm0"),
-      sym("cmp-r"),
-      sym("cmp-r-asr63"),
-      sym("tst-r"),
-      sym("cmp-r-lsl"),
-      sym("cmp-r-lsr"),
-      sym("cmp-r-asr"),
-      sym("tst-r-lsl"),
-      sym("tst-r-lsr"),
-      sym("tst-r-asr"),
-      sym("ccmp-i"),
-      sym("fcmp-d"),
-      sym("str-x"),
-      sym("str-w"),
-      sym("str-h"),
-      sym("str-b"),
-      sym("stur-x"),
-      sym("stur-w"),
-      sym("stur-h"),
-      sym("stur-b"),
-      sym("str-d"),
-      sym("str-s"),
-      sym("stur-d"),
-      sym("stur-s"),
-      sym("str-rx"),
-      sym("str-rw"),
-      sym("str-rh"),
-      sym("str-rb"),
-      sym("str-rd"),
-      sym("str-rs"),
-      sym("stp-off"),
-      sym("fadd-d"),
-      sym("fsub-d"),
-      sym("fmul-d"),
-      sym("fdiv-d"),
-      sym("fsqrt-d"),
-      sym("frintm-d"),
-      sym("frintp-d"),
-      sym("frintz-d"),
-      sym("fmov-dd"),
-      sym("fcvt-ds"),
-      sym("fcvt-sd"),
-      sym("fmadd-d"),
-      sym("fmsub-d"),
-      sym("fmov-dx"),
-      sym("scvtf-dx"),
-      sym("fcsel-d"),
-      sym("v-movi0"),
-      sym("fmov-di"),
-      sym("ldr-d"),
-      sym("ldr-s"),
-      sym("ldur-d"),
-      sym("ldur-s"),
-      sym("ldr-rd"),
-      sym("ldr-rs")
-    ]
-  ))) {
+  if ((symbolp(op) &&
+    al_truthy((() => {
+      switch (op) {
+        case sym("lbl"):
+        case sym("nop"):
+        case sym("ret"):
+        case sym("b"):
+        case sym("bcond"):
+        case sym("cbz"):
+        case sym("cbnz"):
+        case sym("tbz"):
+        case sym("tbnz"):
+        case sym("cmp-i"):
+        case sym("cmn-i"):
+        case sym("cmp-i12"):
+        case sym("cmn-i12"):
+        case sym("tst-bm"):
+        case sym("tst-bm0"):
+        case sym("cmp-r"):
+        case sym("cmp-r-asr63"):
+        case sym("tst-r"):
+        case sym("cmp-r-lsl"):
+        case sym("cmp-r-lsr"):
+        case sym("cmp-r-asr"):
+        case sym("tst-r-lsl"):
+        case sym("tst-r-lsr"):
+        case sym("tst-r-asr"):
+        case sym("ccmp-i"):
+        case sym("fcmp-d"):
+        case sym("str-x"):
+        case sym("str-w"):
+        case sym("str-h"):
+        case sym("str-b"):
+        case sym("stur-x"):
+        case sym("stur-w"):
+        case sym("stur-h"):
+        case sym("stur-b"):
+        case sym("str-d"):
+        case sym("str-s"):
+        case sym("stur-d"):
+        case sym("stur-s"):
+        case sym("str-rx"):
+        case sym("str-rw"):
+        case sym("str-rh"):
+        case sym("str-rb"):
+        case sym("str-rd"):
+        case sym("str-rs"):
+        case sym("stp-off"):
+        case sym("fadd-d"):
+        case sym("fsub-d"):
+        case sym("fmul-d"):
+        case sym("fdiv-d"):
+        case sym("fsqrt-d"):
+        case sym("frintm-d"):
+        case sym("frintp-d"):
+        case sym("frintz-d"):
+        case sym("fmov-dd"):
+        case sym("fcvt-ds"):
+        case sym("fcvt-sd"):
+        case sym("fmadd-d"):
+        case sym("fmsub-d"):
+        case sym("fmov-dx"):
+        case sym("scvtf-dx"):
+        case sym("fcsel-d"):
+        case sym("v-movi0"):
+        case sym("fmov-di"):
+        case sym("ldr-d"):
+        case sym("ldr-s"):
+        case sym("ldur-d"):
+        case sym("ldur-s"):
+        case sym("ldr-rd"):
+        case sym("ldr-rs"):
+        {
+          return true;
+        }
+        default:
+        {
+          return null;
+        }
+      }
+    })()))) {
     return null;
   } else if (pairp(xaBeA64LeafGw(ins))) {
     return xaBeX64LeafInP(r, xaBeA64LeafGw(ins));
@@ -2673,7 +2704,11 @@ function xaBeA64LeafFixRegsCls(clsList, tags, acc) {
     const tg = head(tags);
     return xaBeA64LeafFixRegsCls(tail(clsList), tail(tags), (
       (al_equal(nth(1n, e), "gpr") &&
-        al_truthy(member(tg, ["tagged-61-signed", "tagged-60-unsigned", "tagged-56-ptr", "raw-i32", "raw-u32"])))
+        (al_equal(tg, "tagged-61-signed") ||
+          al_equal(tg, "tagged-60-unsigned") ||
+          al_equal(tg, "tagged-56-ptr") ||
+          al_equal(tg, "raw-i32") ||
+          al_equal(tg, "raw-u32")))
         ? cons(nth(2n, e), acc)
         : acc
     ));
@@ -2830,8 +2865,14 @@ function xaBeA64LeafUCompilePlan(lfn, flbl, cSym, raTgt, plan) {
   const p0 = (al_truthy(rp) ? nth(1n, plan) : plan);
   const rns = (al_truthy(rp) ? nth(2n, plan) : null);
   const ro = (al_truthy(rp) ? nth(3n, plan) : null);
+  const rbl = ((al_truthy(rp) && (xaListLen(plan) > 4n)) ? nth(4n, plan) : null);
   const fm = mapPut(new Map(), xaAirFnName(lfn), [flbl, ""]);
-  const dm = xaBeLeafRoAddDm(xaBeLeafCtxDataMap(cSym, p0), rns, ro);
+  const dm0 = (
+    pairp(rbl)
+      ? mapPut(new Map(), sym("xa-leaf-clone-ctx"), [sym("leaf-ctx"), cSym, xaBeLeafBailLbl(cSym), p0, (".Lleaf_bail_ro_" + cSym), rbl])
+      : xaBeLeafCtxDataMap(cSym, p0)
+  );
+  const dm = xaBeLeafRoAddDm(dm0, rns, ro);
   const cr = xaBeA64CompileFnWithTgtSvNhr(
     xaBeLeafNojtFn(lfn, true),
     fm,
@@ -2859,14 +2900,16 @@ function xaBeA64LeafUCompilePlan(lfn, flbl, cSym, raTgt, plan) {
 /**
  * Clone + independent MIR checks: division witness proof FIRST (proving zero divide-by-zero), then prefix
  * classification for Tier 2 (verified non-trapping sdiv/udiv stay replayable in PRE).
- * Returns `#(body tier used-cs spill h stk-desc div-ok ra-s)` with every division identity tag stripped, or nil.
+ * Returns `#(body tier used-cs spill h stk-desc div-ok ra-s mem-p ro-err-p)` with every division identity tag stripped, or nil.
  */
 function xaBeA64LeafUCloneCheckedEx(irH, flbl, cSym, fixr, ngpr, nfpr, retTy, csP, memP, spillP, wits) {
   const r3p = (pairp(irH) && al_eq(head(irH), sym("ir-ro")));
   const ir = (al_truthy(r3p) ? nth(1n, irH) : (pairp(irH) ? head(irH) : null));
   const homes = (al_truthy(r3p) ? nth(2n, irH) : (pairp(irH) ? tail(irH) : null));
   const roLbls = (al_truthy(r3p) ? nth(3n, irH) : null);
-  const sd = (al_truthy(roLbls) ? [sym("stk-ro"), homes, roLbls] : homes);
+  const roErrP = al_bool((!(xaBeLeafWitsRoErrBlks(wits) === null)));
+  const sd = ((al_truthy(roLbls) || al_truthy(roErrP)) ? [sym("stk-ro"), homes, roLbls, roErrP] : homes);
+  const bail = xaBeLeafBailPair(cSym, roErrP);
   const r = (
     (ir === null)
       ? null
@@ -2879,15 +2922,18 @@ function xaBeA64LeafUCloneCheckedEx(irH, flbl, cSym, fixr, ngpr, nfpr, retTy, cs
   if ((al_truthy(divOk) &&
     (pairp(homes) ||
       (al_vec_ref(r, 1n) === 1n) ||
-      al_truthy(xaBeLeafPrefixOkEx2P(
+      al_truthy(xaBeLeafPrefixOkEx3P(
         xaAirListToVec(al_vec_ref(r, 0n)),
         "aarch64",
-        xaBeLeafBailLbl(cSym),
+        bail,
         null,
         pflo,
         pfhi,
         null,
-        true
+        true,
+        memP,
+        raS,
+        roErrP
       ))))) {
     return [
       xaBeLeafStripDivTags(al_vec_ref(r, 0n), null),
@@ -2897,7 +2943,9 @@ function xaBeA64LeafUCloneCheckedEx(irH, flbl, cSym, fixr, ngpr, nfpr, retTy, cs
       al_vec_ref(r, 4n),
       homes,
       true,
-      raS
+      raS,
+      memP,
+      roErrP
     ];
   } else {
     return null;
@@ -2988,9 +3036,14 @@ function xaBeA64LeafUTryTdOptU(d, flbl, idx, td, untagP, pu) {
           const mdata = xaBeLeafIdxModData(idx);
           const ro = xaBeLeafMdRo(mdata);
           const roNames = xaBeLeafFnRoLbls(lfn, mdata);
+          const roErrLbls = xaBeLeafRoErrMirLbls(lfn, xaBeLeafWitsRoErrBlks(wits));
           const fplan0 = [sym("leaf-c-abi"), clsList, tags, ((td === null) ? xaTgtLookup("aarch64-linux") : td)];
-          const fplan = (pairp(roNames) ? [sym("plan-ro"), fplan0, roNames, ro] : fplan0);
-          const plan = (al_truthy(hasStkP) ? fplan : (pairp(roNames) ? [sym("plan-ro"), null, roNames, ro] : null));
+          const fplan = (
+            (pairp(roNames) || pairp(roErrLbls))
+              ? [sym("plan-ro"), fplan0, roNames, ro, roErrLbls]
+              : fplan0
+          );
+          const plan = (al_truthy(hasStkP) ? fplan : ((pairp(roNames) || pairp(roErrLbls)) ? [sym("plan-ro"), null, roNames, ro, roErrLbls] : null));
           const eps = xaBeLeafEntryParams(ps, tags);
           const fixr = (
             al_truthy(hasStkP)
@@ -3044,6 +3097,12 @@ function xaBeA64LeafUAssemble(cSym, ps, r, tags, stkCls) {
   const delta = al_wrap((h - al_wrap((csBytes + al_wrap((8n * ns))))));
   const body0 = al_vec_ref(r, 0n);
   const body1 = (((spill > 0n) && (n <= 4080n)) ? xaBeA64LeafRemapSpills(body0, delta, raS, n, null) : body0);
+  const flo = al_wrap((0n - n));
+  const fhi = al_wrap((0n - al_wrap((csBytes + al_wrap((8n * ns))))));
+  const divOk = ((al_len(r) > 6n) ? al_vec_ref(r, 6n) : null);
+  const memM = ((al_len(r) > 8n) ? al_vec_ref(r, 8n) : null);
+  const roErrP = ((al_len(r) > 9n) ? al_vec_ref(r, 9n) : null);
+  const bail = xaBeLeafBailPair(cSym, roErrP);
   const stkDesc = (
     al_truthy(hasStkP)
       ? xaBeLeafRemapStkDescBodyEx(
@@ -3052,28 +3111,28 @@ function xaBeA64LeafUAssemble(cSym, ps, r, tags, stkCls) {
         body0,
         "aarch64",
         16n,
-        (al_truthy(rawP) ? xaBeLeafBailLbl(cSym) : null)
+        (al_truthy(rawP) ? bail : null)
       )
       : null
   );
-  const flo = al_wrap((0n - n));
-  const fhi = al_wrap((0n - al_wrap((csBytes + al_wrap((8n * ns))))));
-  const divOk = ((al_len(r) > 6n) ? al_vec_ref(r, 6n) : null);
   const stkOk = (
     al_truthy(hasStkP)
       ? (
         al_truthy(xaBeLeafDescFramedP(desc))
           ? (
             al_truthy(xaBeLeafStkDescMatchesClsP(stkDesc, stkCls, tags))
-              ? xaBeLeafPrefixOkEx2P(
+              ? xaBeLeafPrefixOkEx3P(
                 xaAirListToVec(body1),
                 "aarch64",
-                (al_truthy(rawP) ? xaBeLeafBailLbl(cSym) : null),
+                (al_truthy(rawP) ? bail : null),
                 stkDesc,
                 flo,
                 fhi,
                 null,
-                divOk
+                divOk,
+                memM,
+                n,
+                roErrP
               )
               : null
           )
@@ -3082,20 +3141,28 @@ function xaBeA64LeafUAssemble(cSym, ps, r, tags, stkCls) {
       : (
         (!(al_truthy(rawP) && (n > 256n)))
           ? true
-          : xaBeLeafPrefixOkEx2P(
+          : xaBeLeafPrefixOkEx3P(
             xaAirListToVec(body1),
             "aarch64",
-            xaBeLeafBailLbl(cSym),
+            bail,
             null,
             flo,
             fhi,
             null,
-            divOk
+            divOk,
+            memM,
+            n,
+            roErrP
           )
       )
   );
+  const body2 = (
+    (al_truthy(stkOk) && al_truthy(roErrP))
+      ? xaBeLeafMergeRoBail(body1, "aarch64", xaBeLeafBailLbl(cSym), (".Lleaf_bail_ro_" + cSym), null)
+      : body1
+  );
   const pack = ((!al_truthy(rawP)) ? null : (al_truthy(hasStkP) ? reverse(xaBeA64LeafTagCls(stkCls, tags, null)) : reverse(xaBeA64LeafTagArgs(eps, 0n, null))));
-  const fast = ((n <= 4080n) ? xaBeA64LeafFastBody(cSym, body1, desc, tier, pack) : null);
+  const fast = ((n <= 4080n) ? xaBeA64LeafFastBody(cSym, body2, desc, tier, pack) : null);
   if (((n <= 4080n) &&
     al_truthy(stkOk) &&
     al_truthy(xaBeLeafDescOkP(desc, tier)) &&

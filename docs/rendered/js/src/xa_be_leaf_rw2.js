@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 296 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 300 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -729,10 +729,22 @@ function xaBeLeafRwNoValReadsP(ss) {
   if ((ss === null)) {
     return true;
   } else if ((al_eq(nth(1n, head(ss)), sym("inst")) &&
-    al_truthy(xaBeX64LeafInP(
-      xaBeLeafRwOp(nth(2n, head(ss))),
-      ["l.val.bits", "h.refine", "call.rt", "l.store", "l.storex", "l.load", "l.loadx"]
-    )))) {
+    al_truthy((() => {
+      const o = xaBeLeafRwOp(nth(2n, head(ss)));
+      return (
+        al_equal(o, "l.val.bits") ||
+        (
+          al_equal(o, "h.refine") ||
+          (
+            al_equal(o, "call.rt") ||
+            (
+              al_equal(o, "l.store") ||
+              (al_equal(o, "l.storex") || (al_equal(o, "l.load") || al_equal(o, "l.loadx")))
+            )
+          )
+        )
+      );
+    })()))) {
     return null;
   } else {
     return xaBeLeafRwNoValReadsP(tail(ss));
@@ -1365,39 +1377,90 @@ function xaBeLeafRwFindParam(ps, n) {
 }
 
 /**
- * Fresh non-escaping `f64` boxes of ref: `(b payload footprint-insts blk)` for the inline triple
- * `p = l.alloc 16 4312; l.store f64 p 8 r; b = l.tag p 5` (one block, this order, p read only by the store and tag) or
- * `b = call.rt rt_f64_box r`.
+ * True when any site in `ss` is a `call.rt` instruction (so a static `f64` constant still feeding
+ * `rt_b_f64_vec_make` before `R5a` does not block `R11f`/`R5f` on unrelated `f64` boxes).
  */
-function xaBeLeafRwBoxes(ref) {
-  return xaBeLeafRwBoxesNs(ref, (ref.get("order") ?? null), null);
-}
-
-function xaBeLeafRwBoxesNs(ref, ns, acc) {
-  if ((ns === null)) {
-    return reverse(acc);
+function xaBeLeafRwSitesRtP(ss) {
+  if ((ss === null)) {
+    return null;
+  } else if ((al_eq(nth(1n, head(ss)), sym("inst")) && al_equal(xaBeLeafRwOp(nth(2n, head(ss))), "call.rt"))) {
+    return true;
   } else {
-    return xaBeLeafRwBoxesNs(ref, tail(ns), xaBeLeafRwBoxesIs(ref, head(ns), xaBeLeafRbInsts(xaBeLeafRwBlk(ref, head(ns))), acc));
+    return xaBeLeafRwSitesRtP(tail(ss));
   }
 }
 
-function xaBeLeafRwBoxesIs(ref, bn, is, acc) {
+/** Count effect-traced instructions in list `is` strictly before instruction `target` (for exact `R5fadd` ordering). */
+function xaBeLeafRwEffPos(is, target, k) {
+  if ((is === null)) {
+    return k;
+  } else if (al_eq(head(is), target)) {
+    return k;
+  } else if (al_truthy(xaBeLeafRwEffectOpP(xaBeLeafRwOp(head(is))))) {
+    return xaBeLeafRwEffPos(tail(is), target, al_wrap((k + 1n)));
+  } else {
+    return xaBeLeafRwEffPos(tail(is), target, k);
+  }
+}
+
+/**
+ * Fresh non-escaping `f64` boxes of ref: `(b payload footprint-insts blk)` for the inline triple
+ * `p = l.alloc 16 4312; l.store f64 p 8 r; b = l.tag p 5` (one block, this order, p read only by the store and tag),
+ * `b = call.rt rt_f64_box r`, or a static module `f64` constant `(h.const (data sym))` in `ref["f64s"]`.
+ */
+function xaBeLeafRwBoxes(ref) {
+  return xaBeLeafRwBoxesOpt(ref, true);
+}
+
+function xaBeLeafRwBoxesOpt(ref, incF64s) {
+  return xaBeLeafRwBoxesNs(ref, (ref.get("order") ?? null), incF64s, null);
+}
+
+function xaBeLeafRwBoxesNs(ref, ns, incF64s, acc) {
+  if ((ns === null)) {
+    return reverse(acc);
+  } else {
+    return xaBeLeafRwBoxesNs(ref, tail(ns), incF64s, xaBeLeafRwBoxesIs(ref, head(ns), xaBeLeafRbInsts(xaBeLeafRwBlk(ref, head(ns))), incF64s, acc));
+  }
+}
+
+function xaBeLeafRwBoxesIs(ref, bn, is, incF64s, acc) {
   if ((is === null)) {
     return acc;
   } else {
     const i = head(is);
     const op = xaBeLeafRwOp(i);
+    const f64s = (al_truthy(incF64s) ? (ref.get("f64s") ?? null) : null);
     if ((al_equal(xaBeLeafRwRtSym(i), "rt_f64_box") &&
       (xaListLen(xaAirInstArgs(i)) === 2n) &&
       al_truthy(xaBeLeafRwF64VarP(ref, xaBeLeafRwArg(i, 1n))))) {
-      return xaBeLeafRwBoxesIs(ref, bn, tail(is), cons([xaBeLeafRwD0(i), xaBeLeafRwArg(i, 1n), [i], bn], acc));
+      return xaBeLeafRwBoxesIs(ref, bn, tail(is), incF64s, cons([xaBeLeafRwD0(i), xaBeLeafRwArg(i, 1n), [i], bn], acc));
     } else if ((al_equal(op, "l.alloc") &&
       al_truthy(xaBeLeafRwImmP(xaBeLeafRwArg(i, 0n), 16n)) &&
       al_truthy(xaBeLeafRwImmP(xaBeLeafRwArg(i, 1n), 4312n)))) {
       const m = xaBeLeafRwBoxTail(ref, xaBeLeafRwD0(i), tail(is), null);
-      return xaBeLeafRwBoxesIs(ref, bn, tail(is), (al_truthy(m) ? cons([nth(0n, m), nth(1n, m), cons(i, nth(2n, m)), bn], acc) : acc));
+      return xaBeLeafRwBoxesIs(ref, bn, tail(is), incF64s, (al_truthy(m) ? cons([nth(0n, m), nth(1n, m), cons(i, nth(2n, m)), bn], acc) : acc));
+    } else if ((mapp(f64s) &&
+      al_equal(op, "h.const") &&
+      al_equal(xaBeLeafRwDty(i), "val") &&
+      pairp(xaAirInstArgs(i)) &&
+      pairp(xaBeLeafRwArg(i, 0n)) &&
+      al_eq(head(xaBeLeafRwArg(i, 0n)), sym("imm-data")) &&
+      f64s.has(al_str(nth(1n, xaBeLeafRwArg(i, 0n)))) &&
+      al_truthy(xaBeLeafRwD0(i)) &&
+      (xaBeLeafRwNuses(ref, xaBeLeafRwD0(i)) > 0n) &&
+      (!(al_truthy(xaBeLeafRwSitesRtP(xaBeLeafRwSites(ref, xaBeLeafRwD0(i)))))))) {
+      return xaBeLeafRwBoxesIs(ref, bn, tail(is), incF64s, cons(
+        [
+          xaBeLeafRwD0(i),
+          [sym("f64-const"), (f64s.get(al_str(nth(1n, xaBeLeafRwArg(i, 0n)))) ?? null)],
+          [i],
+          bn
+        ],
+        acc
+      ));
     } else {
-      return xaBeLeafRwBoxesIs(ref, bn, tail(is), acc);
+      return xaBeLeafRwBoxesIs(ref, bn, tail(is), incF64s, acc);
     }
   }
 }
@@ -1444,7 +1507,9 @@ function xaBeLeafRwF64AdmitBoxes(bs, m) {
   if ((bs === null)) {
     return m;
   } else {
-    return xaBeLeafRwF64AdmitBoxes(tail(bs), mapPut(m, nth(0n, head(bs)), nth(1n, head(bs))));
+    const b = head(bs);
+    const pl = nth(1n, b);
+    return xaBeLeafRwF64AdmitBoxes(tail(bs), mapPut(m, nth(0n, b), ((pairp(pl) && al_eq(head(pl), sym("f64-const"))) ? [sym("var"), nth(0n, b)] : pl)));
   }
 }
 
@@ -1919,13 +1984,47 @@ function xaBeLeafRwF64DelBoxes(ref, bs) {
     return ref;
   } else {
     const b = xaBeLeafRwBoxNamed(xaBeLeafRwBoxes(ref), nth(0n, head(bs)));
-    const r1 = (al_truthy(b) ? xaBeLeafRwSubst(ref, nth(0n, b), nth(1n, b)) : ref);
-    const r2 = (
-      al_truthy(b)
-        ? xaBeLeafRwDelInsts(r1, nth(3n, b), xaBeLeafRwBoxInsts(r1, nth(3n, b), nth(2n, b)))
-        : r1
-    );
-    return xaBeLeafRwF64DelBoxes(xaBeLeafRwLog(r2, [sym("r5f"), nth(0n, head(bs))]), tail(bs));
+    if ((b === null)) {
+      return xaBeLeafRwF64DelBoxes(ref, tail(bs));
+    } else if ((pairp(nth(1n, b)) && al_eq(head(nth(1n, b)), sym("f64-const")))) {
+      const dn = nth(0n, b);
+      const bn = nth(3n, b);
+      const ci = head(nth(2n, b));
+      const fv = nth(1n, nth(1n, b));
+      const fb = xaBeA64F64ToBits(fv);
+      const epos = xaBeLeafRwEffPos(xaBeLeafRbInsts(xaBeLeafRwBlk(ref, bn)), ci, 0n);
+      const fr1 = xaBeLeafRwFresh(ref, (dn + "_f"));
+      const fnm = head(fr1);
+      const r0 = tail(fr1);
+      const r1 = (
+        (fb === 0n)
+          ? xaBeLeafRwReplInst(
+            r0,
+            bn,
+            ci,
+            xaBeLeafRwMk(fnm, "f64", "l.bitcast", [[sym("imm-type"), "f64"], [sym("imm-i"), 0n]])
+          )
+          : (() => {
+            const fr2 = xaBeLeafRwFresh(r0, (dn + "_w"));
+            const wnm = head(fr2);
+            return xaBeLeafRwReplInstMany(
+              tail(fr2),
+              bn,
+              ci,
+              [
+                xaBeLeafRwMk(wnm, "i64", "l.add", [[sym("imm-i"), fb], [sym("imm-i"), 0n]]),
+                xaBeLeafRwMk(fnm, "f64", "l.bitcast", [[sym("imm-type"), "f64"], [sym("var"), wnm]])
+              ]
+            );
+          })()
+      );
+      const r2 = xaBeLeafRwSubst(r1, dn, [sym("var"), fnm]);
+      return xaBeLeafRwF64DelBoxes(xaBeLeafRwLog(r2, [sym("r5fadd"), bn, fnm, "l.bitcast", epos]), tail(bs));
+    } else {
+      const r1 = xaBeLeafRwSubst(ref, nth(0n, b), nth(1n, b));
+      const r2 = xaBeLeafRwDelInsts(r1, nth(3n, b), xaBeLeafRwBoxInsts(r1, nth(3n, b), nth(2n, b)));
+      return xaBeLeafRwF64DelBoxes(xaBeLeafRwLog(r2, [sym("r5f"), nth(0n, head(bs))]), tail(bs));
+    }
   }
 }
 
@@ -1984,14 +2083,24 @@ function xaBeLeafRwF64Retype(ref, ks) {
  * `rt_b_f64_add` cold arm R0 split per edge feeds the result join).
  */
 function xaBeLeafRwF64Tx(ref, fpend, rule) {
-  const boxes = xaBeLeafRwBoxes(ref);
+  const r = xaBeLeafRwF64TxWith(ref, fpend, rule, true);
+  if ((al_eq(r, sym("fail")) && mapp((ref.get("f64s") ?? null)))) {
+    return xaBeLeafRwF64TxWith(ref, fpend, rule, null);
+  } else {
+    return r;
+  }
+}
+
+/** Single `f64` transaction attempt with static `f64` constants included only when `inc-f64s` is true. */
+function xaBeLeafRwF64TxWith(ref, fpend, rule, incF64s) {
+  const boxes = xaBeLeafRwBoxesOpt(ref, incF64s);
   const adm = xaBeLeafRwF64Admit(ref, fpend, boxes);
   const trues = xaBeLeafRwF64Trues(ref, adm, (ref.get("order") ?? null), null);
   if (((fpend === null) && (boxes === null))) {
     return sym("fail");
   } else {
     const r1 = xaBeLeafRwFoldTrues(ref, trues, 16n);
-    const adm1 = xaBeLeafRwF64Admit(r1, fpend, xaBeLeafRwBoxes(r1));
+    const adm1 = xaBeLeafRwF64Admit(r1, fpend, xaBeLeafRwBoxesOpt(r1, incF64s));
     const trues1 = xaBeLeafRwTrueParams(r1, tail((r1.get("order") ?? null)), trues);
     const cl = xaBeLeafRwF64Classify(r1, adm1, trues1, mapKeys(adm1), null);
     if ((al_eq(cl, sym("fail")) ||
@@ -1999,7 +2108,7 @@ function xaBeLeafRwF64Tx(ref, fpend, rule) {
       (!(al_truthy(xaBeLeafRwAdmSubP(adm, adm1, mapKeys(adm))))))) {
       return sym("fail");
     } else {
-      const r2 = xaBeLeafRwF64Apply(r1, adm1, trues1, xaBeLeafRwBoxes(r1), rule);
+      const r2 = xaBeLeafRwF64Apply(r1, adm1, trues1, xaBeLeafRwBoxesOpt(r1, incF64s), rule);
       if (((!(al_truthy(xaBeLeafRwClosureEmptyP(r2, xaBeLeafRwF64Live(r2, mapKeys(adm1)))))) ||
         (!(al_truthy(xaBeLeafRwBoxesGoneP(r2, boxes)))))) {
         return sym("fail");
@@ -2556,7 +2665,10 @@ function xaBeLeafRwR5u64aColdCall(ref, cb) {
   const b = (al_truthy(jn) ? xaBeLeafRwVname(xaBeLeafRwArg(call, 2n)) : null);
   if ((al_truthy(a) &&
     al_truthy(b) &&
-    al_truthy(xaBeX64LeafInP(rsym, ["rt_div2", "rt_sub2", "rt_mul2", "rt_add2"])))) {
+    (al_equal(rsym, "rt_div2") ||
+      al_equal(rsym, "rt_sub2") ||
+      al_equal(rsym, "rt_mul2") ||
+      al_equal(rsym, "rt_add2")))) {
     return [rsym, a, b, jn];
   } else {
     return null;
@@ -2816,7 +2928,11 @@ function xaBeLeafRwR5u64aSlIs(ref, an, tch, cm, hn, is) {
   } else {
     const i = head(is);
     const rsym = ((xaListLen(xaAirInstArgs(i)) === 3n) ? xaBeLeafRwRtSym(i) : "");
-    const dn = (al_truthy(xaBeX64LeafInP(rsym, ["rt_div2", "rt_sub2", "rt_add2"])) ? xaBeLeafRwD0(i) : null);
+    const dn = (
+      (al_equal(rsym, "rt_div2") || al_equal(rsym, "rt_sub2") || al_equal(rsym, "rt_add2"))
+        ? xaBeLeafRwD0(i)
+        : null
+    );
     if (((dn === null) || cm.has(dn))) {
       return xaBeLeafRwR5u64aSlIs(ref, an, tch, cm, hn, tail(is));
     } else {
@@ -4754,7 +4870,7 @@ function xaBeLeafRwR12Opnd(ref, an, bn, o, a, lo, rd) {
 function xaBeLeafRwR12Round(op, rightP) {
   if ((al_equal(op, "l.eq") || al_equal(op, "l.ne"))) {
     return sym("exact");
-  } else if (al_truthy(xaBeX64LeafInP(op, ["l.lt", "l.ult", "l.ge", "l.uge"]))) {
+  } else if ((al_equal(op, "l.lt") || al_equal(op, "l.ult") || al_equal(op, "l.ge") || al_equal(op, "l.uge"))) {
     if (al_truthy(rightP)) {
       return sym("ceil");
     } else {
@@ -4869,7 +4985,16 @@ function xaBeLeafRwSarAUsesP(ss, nm, a, g) {
           () => (
             al_truthy(g)
               ? (
-                al_truthy(xaBeX64LeafInP(xaBeLeafRwOp(i), ["l.add", "l.sub", "l.and", "l.or", "l.xor"]))
+                al_truthy((() => {
+                  const o = xaBeLeafRwOp(i);
+                  return (
+                    al_equal(o, "l.add") ||
+                    (
+                      al_equal(o, "l.sub") ||
+                      (al_equal(o, "l.and") || (al_equal(o, "l.or") || al_equal(o, "l.xor")))
+                    )
+                  );
+                })())
                   ? al_equal(xaBeLeafRwDty(i), "i64")
                   : null
               )
@@ -5068,7 +5193,7 @@ function xaBeLeafRwR12Opt(ref, nm, g) {
   } else if ((al_truthy(two) &&
     (al_equal(op, "l.add") ||
       al_equal(op, "l.sub") ||
-      (al_truthy(g) && al_truthy(xaBeX64LeafInP(op, ["l.and", "l.or", "l.xor"])))))) {
+      (al_truthy(g) && (al_equal(op, "l.and") || al_equal(op, "l.or") || al_equal(op, "l.xor")))))) {
     return xaBeLeafRwR12Dist(ref1, bn, ins, nm, op, g);
   } else if ((al_truthy(two) &&
     al_truthy(xaBeLeafIvCmpOpP(op)) &&
@@ -5076,7 +5201,10 @@ function xaBeLeafRwR12Opt(ref, nm, g) {
     al_truthy(xaBeLeafRwI64OpndsP(ref1, xaAirInstArgs(ins))))) {
     const a = xaBeLeafRwR12CmpA(ref1, xaAirInstArgs(ins));
     const lo = (
-      al_truthy(xaBeX64LeafInP(op, ["l.ult", "l.ule", "l.ugt", "l.uge"]))
+      (al_equal(op, "l.ult") ||
+        al_equal(op, "l.ule") ||
+        al_equal(op, "l.ugt") ||
+        al_equal(op, "l.uge"))
         ? 0n
         : (0n - xaBeLeafIvPow2(al_wrap((63n - a))))
     );

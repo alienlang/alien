@@ -545,10 +545,11 @@ func xaBeA64LeafFpXfer(ins any, s any, amask any, mo any) any {
 					return xaBeA64LeafXfer(ins, s, 4, nil, nil, nil, alSym("g"), nil, 0, amask)
 				} else if (alEqual(tg, "raw-bool") && alEq(op, alSym("ldr-b"))) {
 					return xaBeA64LeafXfer(ins, s, 4, nil, nil, nil, alSym("g"), nil, 0, amask)
-				} else if (alTruthy(member(
-						tg,
-						[]any{"raw-u64-mod", "tagged-61-signed", "tagged-60-unsigned", "tagged-56-ptr", "raw-ptr56"},
-					)) &&
+				} else if ((alEqual(tg, "raw-u64-mod") ||
+						alEqual(tg, "tagged-61-signed") ||
+						alEqual(tg, "tagged-60-unsigned") ||
+						alEqual(tg, "tagged-56-ptr") ||
+						alEqual(tg, "raw-ptr56")) &&
 					alEq(op, alSym("ldr-x"))) {
 					return xaBeA64LeafXfer(ins, s, 4, nil, nil, nil, alSym("g"), nil, 0, amask)
 				} else {
@@ -770,7 +771,7 @@ func xaBeA64LeafUWalk(code any, labels any, wl any, seen any, retTy any, bail an
 			op := alHead(ins)
 			bp := xaBeA64LeafBranchPos(op)
 			lbl := func() any { if alTruthy(bp) { return nth(bp, ins) }; return nil }()
-			bailP := alAnd(bp, func() any { return alEqual(lbl, bail) })
+			bailP := alAnd(bp, func() any { return xaBeLeafBailAnyP(lbl, bail) })
 			next := xaBeA64LeafUMins(ins, s, amask, memP)
 			target := func() any { if (alTruthy(bp) && (!alTruthy(bailP))) { return alGet(labels, lbl) }; return nil }()
 			seen1 := alPut(seen, pc, s)
@@ -818,8 +819,8 @@ func xaBeA64LeafUEmit(code any, i any, labels any, seen any, pfx any, bail any, 
 		l := func() any {
 			if (pos == nil) {
 				return nil
-			} else if alEqual(raw, bail) {
-				return bail
+			} else if alTruthy(xaBeLeafBailAnyP(raw, bail)) {
+				return raw
 			} else {
 				return xaBeA64LeafLabel(pfx, alGet(labels, raw))
 			}
@@ -879,104 +880,16 @@ func xaBeA64LeafGw(ins any) any {
 	op := alHead(ins)
 	if alEq(op, alSym("ldp-off")) {
 		return []any{nth(1, ins), nth(2, ins)}
-	} else if alTruthy(xaBeX64LeafInP(
-		op,
-		[]any{
-			alSym("movz"),
-			alSym("movn"),
-			alSym("movk"),
-			alSym("mov-rr"),
-			alSym("neg-r"),
-			alSym("mvn-r"),
-			alSym("clz"),
-			alSym("rbit"),
-			alSym("rev"),
-			alSym("rev32"),
-			alSym("add-i"),
-			alSym("sub-i"),
-			alSym("add-i12"),
-			alSym("sub-i12"),
-			alSym("ror-i32"),
-			alSym("ror-i64"),
-			alSym("ubfm"),
-			alSym("sbfm"),
-			alSym("and-bm"),
-			alSym("orr-bm"),
-			alSym("eor-bm"),
-			alSym("and-bm0"),
-			alSym("orr-bm0"),
-			alSym("eor-bm0"),
-			alSym("add-r"),
-			alSym("sub-r"),
-			alSym("and-r"),
-			alSym("bic-r"),
-			alSym("orr-r"),
-			alSym("orn-r"),
-			alSym("eor-r"),
-			alSym("mul"),
-			alSym("smulh"),
-			alSym("umulh"),
-			alSym("lslv"),
-			alSym("lsrv"),
-			alSym("asrv"),
-			alSym("rorv"),
-			alSym("rorv32"),
-			alSym("sdiv"),
-			alSym("udiv"),
-			alSym("madd"),
-			alSym("msub"),
-			alSym("add-r-lsl"),
-			alSym("add-r-lsr"),
-			alSym("add-r-asr"),
-			alSym("sub-r-lsl"),
-			alSym("sub-r-lsr"),
-			alSym("sub-r-asr"),
-			alSym("and-r-lsl"),
-			alSym("and-r-lsr"),
-			alSym("and-r-asr"),
-			alSym("orr-r-lsl"),
-			alSym("orr-r-lsr"),
-			alSym("orr-r-asr"),
-			alSym("eor-r-lsl"),
-			alSym("eor-r-lsr"),
-			alSym("eor-r-asr"),
-			alSym("adds-r"),
-			alSym("subs-r"),
-			alSym("adds-i"),
-			alSym("subs-i"),
-			alSym("adds-i12"),
-			alSym("subs-i12"),
-			alSym("csel"),
-			alSym("csinc"),
-			alSym("csinv"),
-			alSym("csneg"),
-			alSym("cset"),
-			alSym("adr-ldr-x"),
-			alSym("adr-lbl-add"),
-			alSym("fmov-xd"),
-			alSym("ldr-x"),
-			alSym("ldr-w"),
-			alSym("ldrsw-x"),
-			alSym("ldr-h"),
-			alSym("ldrsh-x"),
-			alSym("ldr-b"),
-			alSym("ldrsb-x"),
-			alSym("ldur-x"),
-			alSym("ldur-w"),
-			alSym("ldursw-x"),
-			alSym("ldur-h"),
-			alSym("ldursh-x"),
-			alSym("ldur-b"),
-			alSym("ldursb-x"),
-			alSym("ldr-rx"),
-			alSym("ldr-rw"),
-			alSym("ldr-rh"),
-			alSym("ldr-rb"),
-			alSym("ldrsw-rx"),
-			alSym("ldrsh-rx"),
-			alSym("ldrsb-rx"),
-		},
-	)) {
+	} else if (symbolp(op) &&
+		alTruthy(func() any {
+			__xar_case_k := op
+			switch __xar_case_k {
+			case alSym("movz"), alSym("movn"), alSym("movk"), alSym("mov-rr"), alSym("neg-r"), alSym("mvn-r"), alSym("clz"), alSym("rbit"), alSym("rev"), alSym("rev32"), alSym("add-i"), alSym("sub-i"), alSym("add-i12"), alSym("sub-i12"), alSym("ror-i32"), alSym("ror-i64"), alSym("ubfm"), alSym("sbfm"), alSym("and-bm"), alSym("orr-bm"), alSym("eor-bm"), alSym("and-bm0"), alSym("orr-bm0"), alSym("eor-bm0"), alSym("add-r"), alSym("sub-r"), alSym("and-r"), alSym("bic-r"), alSym("orr-r"), alSym("orn-r"), alSym("eor-r"), alSym("mul"), alSym("smulh"), alSym("umulh"), alSym("lslv"), alSym("lsrv"), alSym("asrv"), alSym("rorv"), alSym("rorv32"), alSym("sdiv"), alSym("udiv"), alSym("madd"), alSym("msub"), alSym("add-r-lsl"), alSym("add-r-lsr"), alSym("add-r-asr"), alSym("sub-r-lsl"), alSym("sub-r-lsr"), alSym("sub-r-asr"), alSym("and-r-lsl"), alSym("and-r-lsr"), alSym("and-r-asr"), alSym("orr-r-lsl"), alSym("orr-r-lsr"), alSym("orr-r-asr"), alSym("eor-r-lsl"), alSym("eor-r-lsr"), alSym("eor-r-asr"), alSym("adds-r"), alSym("subs-r"), alSym("adds-i"), alSym("subs-i"), alSym("adds-i12"), alSym("subs-i12"), alSym("csel"), alSym("csinc"), alSym("csinv"), alSym("csneg"), alSym("cset"), alSym("adr-ldr-x"), alSym("adr-lbl-add"), alSym("fmov-xd"), alSym("ldr-x"), alSym("ldr-w"), alSym("ldrsw-x"), alSym("ldr-h"), alSym("ldrsh-x"), alSym("ldr-b"), alSym("ldrsb-x"), alSym("ldur-x"), alSym("ldur-w"), alSym("ldursw-x"), alSym("ldur-h"), alSym("ldursh-x"), alSym("ldur-b"), alSym("ldursb-x"), alSym("ldr-rx"), alSym("ldr-rw"), alSym("ldr-rh"), alSym("ldr-rb"), alSym("ldrsw-rx"), alSym("ldrsh-rx"), alSym("ldrsb-rx"):
+				return true
+			default:
+				return nil
+			}
+		}())) {
 		return []any{nth(1, ins)}
 	} else {
 		return nil
@@ -1230,10 +1143,16 @@ func xaBeA64LeafUsesFpOffP(xs any, off any) any {
 
 // AArch64 MIR clone of a unified leaf body with optional RA spill unframing, Wave 4A-3 `stk-desc` (or `#(stk-ro homes ro-lbls)`).
 func xaBeA64LeafCloneUEx(ir any, flbl any, cSym any, fixr any, ngpr any, nfpr any, retTy any, csP any, memP any, spillP any, stkDesc0 any) any {
-	srp := (vecp(stkDesc0) && (alLen(stkDesc0) == 3) && alEq(alVecRef(stkDesc0, 0), alSym("stk-ro")))
+	srp := (vecp(stkDesc0) && (alLen(stkDesc0) >= 3) && alEq(alVecRef(stkDesc0, 0), alSym("stk-ro")))
 	stkDesc := func() any { if alTruthy(srp) { return alVecRef(stkDesc0, 1) }; return stkDesc0 }()
 	roLbls := func() any { if alTruthy(srp) { return alVecRef(stkDesc0, 2) }; return nil }()
-	bail := xaBeLeafBailLbl(cSym)
+	roErrP := alAnd(
+		srp,
+		func() any {
+			return alAnd((alLen(stkDesc0) >= 4), func() any { return alVecRef(stkDesc0, 3) })
+		},
+	)
+	bail := xaBeLeafBailPair(cSym, roErrP)
 	stkP := pairp(stkDesc)
 	roP := (mapp(roLbls) && (alLen(roLbls) > 0))
 	rest0 := func() any { if (pairp(ir) && alEqual(alHead(ir), []any{alSym("lbl"), flbl})) { return xaBeA64LeafStripDbg(alTail(ir), nil) }; return alSym("fail") }()
@@ -1257,7 +1176,14 @@ func xaBeA64LeafCloneUEx(ir any, flbl any, cSym any, fixr any, ngpr any, nfpr an
 			body,
 			0,
 			map[any]any{},
-			alPut(alPut(map[any]any{}, alStr(flbl), true), bail, true),
+			func() any {
+				r0 := alPut(map[any]any{}, alStr(flbl), true)
+				if pairp(bail) {
+					return alPut(alPut(r0, alHead(bail), true), alTail(bail), true)
+				} else {
+					return alPut(r0, bail, true)
+				}
+			}(),
 		)
 		code := xaAirListToVec(body)
 		amask := xaBeA64LeafGmask(csP)
@@ -1330,7 +1256,7 @@ func xaBeA64LeafCloneUEx(ir any, flbl any, cSym any, fixr any, ngpr any, nfpr an
 func xaBeA64LeafBailRefs(xs any, bail any, n any) any {
 	if (xs == nil) {
 		return n
-	} else if alEqual(xaBeLeafMirBrLbl(alHead(xs), "aarch64"), bail) {
+	} else if alTruthy(xaBeLeafBailAnyP(xaBeLeafMirBrLbl(alHead(xs), "aarch64"), bail)) {
 		return xaBeA64LeafBailRefs(alTail(xs), bail, alWrap((n + 1)))
 	} else {
 		return xaBeA64LeafBailRefs(alTail(xs), bail, n)
@@ -1340,80 +1266,16 @@ func xaBeA64LeafBailRefs(xs any, bail any, n any) any {
 // True when AArch64 MIR ins may write GPR r (unknown opcodes write everything).
 func xaBeA64LeafWritesP(ins any, r any) any {
 	op := alHead(ins)
-	if alTruthy(xaBeX64LeafInP(
-		op,
-		[]any{
-			alSym("lbl"),
-			alSym("nop"),
-			alSym("ret"),
-			alSym("b"),
-			alSym("bcond"),
-			alSym("cbz"),
-			alSym("cbnz"),
-			alSym("tbz"),
-			alSym("tbnz"),
-			alSym("cmp-i"),
-			alSym("cmn-i"),
-			alSym("cmp-i12"),
-			alSym("cmn-i12"),
-			alSym("tst-bm"),
-			alSym("tst-bm0"),
-			alSym("cmp-r"),
-			alSym("cmp-r-asr63"),
-			alSym("tst-r"),
-			alSym("cmp-r-lsl"),
-			alSym("cmp-r-lsr"),
-			alSym("cmp-r-asr"),
-			alSym("tst-r-lsl"),
-			alSym("tst-r-lsr"),
-			alSym("tst-r-asr"),
-			alSym("ccmp-i"),
-			alSym("fcmp-d"),
-			alSym("str-x"),
-			alSym("str-w"),
-			alSym("str-h"),
-			alSym("str-b"),
-			alSym("stur-x"),
-			alSym("stur-w"),
-			alSym("stur-h"),
-			alSym("stur-b"),
-			alSym("str-d"),
-			alSym("str-s"),
-			alSym("stur-d"),
-			alSym("stur-s"),
-			alSym("str-rx"),
-			alSym("str-rw"),
-			alSym("str-rh"),
-			alSym("str-rb"),
-			alSym("str-rd"),
-			alSym("str-rs"),
-			alSym("stp-off"),
-			alSym("fadd-d"),
-			alSym("fsub-d"),
-			alSym("fmul-d"),
-			alSym("fdiv-d"),
-			alSym("fsqrt-d"),
-			alSym("frintm-d"),
-			alSym("frintp-d"),
-			alSym("frintz-d"),
-			alSym("fmov-dd"),
-			alSym("fcvt-ds"),
-			alSym("fcvt-sd"),
-			alSym("fmadd-d"),
-			alSym("fmsub-d"),
-			alSym("fmov-dx"),
-			alSym("scvtf-dx"),
-			alSym("fcsel-d"),
-			alSym("v-movi0"),
-			alSym("fmov-di"),
-			alSym("ldr-d"),
-			alSym("ldr-s"),
-			alSym("ldur-d"),
-			alSym("ldur-s"),
-			alSym("ldr-rd"),
-			alSym("ldr-rs"),
-		},
-	)) {
+	if (symbolp(op) &&
+		alTruthy(func() any {
+			__xar_case_k := op
+			switch __xar_case_k {
+			case alSym("lbl"), alSym("nop"), alSym("ret"), alSym("b"), alSym("bcond"), alSym("cbz"), alSym("cbnz"), alSym("tbz"), alSym("tbnz"), alSym("cmp-i"), alSym("cmn-i"), alSym("cmp-i12"), alSym("cmn-i12"), alSym("tst-bm"), alSym("tst-bm0"), alSym("cmp-r"), alSym("cmp-r-asr63"), alSym("tst-r"), alSym("cmp-r-lsl"), alSym("cmp-r-lsr"), alSym("cmp-r-asr"), alSym("tst-r-lsl"), alSym("tst-r-lsr"), alSym("tst-r-asr"), alSym("ccmp-i"), alSym("fcmp-d"), alSym("str-x"), alSym("str-w"), alSym("str-h"), alSym("str-b"), alSym("stur-x"), alSym("stur-w"), alSym("stur-h"), alSym("stur-b"), alSym("str-d"), alSym("str-s"), alSym("stur-d"), alSym("stur-s"), alSym("str-rx"), alSym("str-rw"), alSym("str-rh"), alSym("str-rb"), alSym("str-rd"), alSym("str-rs"), alSym("stp-off"), alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fsqrt-d"), alSym("frintm-d"), alSym("frintp-d"), alSym("frintz-d"), alSym("fmov-dd"), alSym("fcvt-ds"), alSym("fcvt-sd"), alSym("fmadd-d"), alSym("fmsub-d"), alSym("fmov-dx"), alSym("scvtf-dx"), alSym("fcsel-d"), alSym("v-movi0"), alSym("fmov-di"), alSym("ldr-d"), alSym("ldr-s"), alSym("ldur-d"), alSym("ldur-s"), alSym("ldr-rd"), alSym("ldr-rs"):
+				return true
+			default:
+				return nil
+			}
+		}())) {
 		return nil
 	} else if pairp(xaBeA64LeafGw(ins)) {
 		return xaBeX64LeafInP(r, xaBeA64LeafGw(ins))
@@ -2903,10 +2765,11 @@ func xaBeA64LeafFixRegsCls(clsList any, tags any, acc any) any {
 			alTail(tags),
 			func() any {
 				if (alEqual(nth(1, e), "gpr") &&
-					alTruthy(member(
-						tg,
-						[]any{"tagged-61-signed", "tagged-60-unsigned", "tagged-56-ptr", "raw-i32", "raw-u32"},
-					))) {
+					(alEqual(tg, "tagged-61-signed") ||
+						alEqual(tg, "tagged-60-unsigned") ||
+						alEqual(tg, "tagged-56-ptr") ||
+						alEqual(tg, "raw-i32") ||
+						alEqual(tg, "raw-u32"))) {
 					return alCons(nth(2, e), acc)
 				} else {
 					return acc
@@ -3084,8 +2947,10 @@ func xaBeA64LeafUCompilePlan(lfn any, flbl any, cSym any, raTgt any, plan any) a
 	p0 := func() any { if alTruthy(rp) { return nth(1, plan) }; return plan }()
 	rns := func() any { if alTruthy(rp) { return nth(2, plan) }; return nil }()
 	ro := func() any { if alTruthy(rp) { return nth(3, plan) }; return nil }()
+	rbl := func() any { if (alTruthy(rp) && (xaListLen(plan) > 4)) { return nth(4, plan) }; return nil }()
 	fm := alPut(map[any]any{}, xaAirFnName(lfn), []any{flbl, ""})
-	dm := xaBeLeafRoAddDm(xaBeLeafCtxDataMap(cSym, p0), rns, ro)
+	dm0 := func() any { if pairp(rbl) { return alPut(map[any]any{}, alSym("xa-leaf-clone-ctx"), []any{alSym("leaf-ctx"), cSym, xaBeLeafBailLbl(cSym), p0, alCat(".Lleaf_bail_ro_", cSym), rbl}) }; return xaBeLeafCtxDataMap(cSym, p0) }()
+	dm := xaBeLeafRoAddDm(dm0, rns, ro)
 	cr := xaBeA64CompileFnWithTgtSvNhr(
 		xaBeLeafNojtFn(lfn, true),
 		fm,
@@ -3112,7 +2977,7 @@ func xaBeA64LeafUCompilePlan(lfn any, flbl any, cSym any, raTgt any, plan any) a
 
 // Clone + independent MIR checks: division witness proof FIRST (proving zero divide-by-zero), then prefix
 // classification for Tier 2 (verified non-trapping sdiv/udiv stay replayable in PRE).
-// Returns `#(body tier used-cs spill h stk-desc div-ok ra-s)` with every division identity tag stripped, or nil.
+// Returns `#(body tier used-cs spill h stk-desc div-ok ra-s mem-p ro-err-p)` with every division identity tag stripped, or nil.
 func xaBeA64LeafUCloneCheckedEx(irH any, flbl any, cSym any, fixr any, ngpr any, nfpr any, retTy any, csP any, memP any, spillP any, wits any) any {
 	r3p := (pairp(irH) && alEq(alHead(irH), alSym("ir-ro")))
 	ir := func() any {
@@ -3134,7 +2999,9 @@ func xaBeA64LeafUCloneCheckedEx(irH any, flbl any, cSym any, fixr any, ngpr any,
 		}
 	}()
 	roLbls := func() any { if alTruthy(r3p) { return nth(3, irH) }; return nil }()
-	sd := func() any { if alTruthy(roLbls) { return []any{alSym("stk-ro"), homes, roLbls} }; return homes }()
+	roErrP := (!(xaBeLeafWitsRoErrBlks(wits) == nil))
+	sd := func() any { if (alTruthy(roLbls) || alTruthy(roErrP)) { return []any{alSym("stk-ro"), homes, roLbls, roErrP} }; return homes }()
+	bail := xaBeLeafBailPair(cSym, roErrP)
 	r := func() any { if (ir == nil) { return nil }; return xaBeA64LeafCloneUEx(ir, flbl, cSym, fixr, ngpr, nfpr, retTy, csP, memP, spillP, sd) }()
 	raS := func() any { if ((!(r == nil)) && (alLen(r) > 5)) { return alVecRef(r, 5) }; return 0 }()
 	divOk := alAnd((!(r == nil)), func() any { return xaBeA64LeafDivOkSP(alVecRef(r, 0), wits, fixr, raS) })
@@ -3143,15 +3010,18 @@ func xaBeA64LeafUCloneCheckedEx(irH any, flbl any, cSym any, fixr any, ngpr any,
 	if (alTruthy(divOk) &&
 		(pairp(homes) ||
 			(alVecRef(r, 1) == 1) ||
-			alTruthy(xaBeLeafPrefixOkEx2P(
+			alTruthy(xaBeLeafPrefixOkEx3P(
 				xaAirListToVec(alVecRef(r, 0)),
 				"aarch64",
-				xaBeLeafBailLbl(cSym),
+				bail,
 				nil,
 				pflo,
 				pfhi,
 				nil,
 				true,
+				memP,
+				raS,
+				roErrP,
 			)))) {
 		return []any{
 			xaBeLeafStripDivTags(alVecRef(r, 0), nil),
@@ -3162,6 +3032,8 @@ func xaBeA64LeafUCloneCheckedEx(irH any, flbl any, cSym any, fixr any, ngpr any,
 			homes,
 			true,
 			raS,
+			memP,
+			roErrP,
 		}
 	} else {
 		return nil
@@ -3265,18 +3137,19 @@ func xaBeA64LeafUTryTdOptU(d any, flbl any, idx any, td any, untagP any, pu any)
 			mdata := xaBeLeafIdxModData(idx)
 			ro := xaBeLeafMdRo(mdata)
 			roNames := xaBeLeafFnRoLbls(lfn, mdata)
+			roErrLbls := xaBeLeafRoErrMirLbls(lfn, xaBeLeafWitsRoErrBlks(wits))
 			fplan0 := []any{
 				alSym("leaf-c-abi"),
 				clsList,
 				tags,
 				func() any { if (td == nil) { return xaTgtLookup("aarch64-linux") }; return td }(),
 			}
-			fplan := func() any { if pairp(roNames) { return []any{alSym("plan-ro"), fplan0, roNames, ro} }; return fplan0 }()
+			fplan := func() any { if (pairp(roNames) || pairp(roErrLbls)) { return []any{alSym("plan-ro"), fplan0, roNames, ro, roErrLbls} }; return fplan0 }()
 			plan := func() any {
 				if alTruthy(hasStkP) {
 					return fplan
-				} else if pairp(roNames) {
-					return []any{alSym("plan-ro"), nil, roNames, ro}
+				} else if (pairp(roNames) || pairp(roErrLbls)) {
+					return []any{alSym("plan-ro"), nil, roNames, ro, roErrLbls}
 				} else {
 					return nil
 				}
@@ -3370,6 +3243,12 @@ func xaBeA64LeafUAssemble(cSym any, ps any, r any, tags any, stkCls any) any {
 	delta := alWrap((h - alWrap((csBytes + alWrap((8 * ns))))))
 	body0 := alVecRef(r, 0)
 	body1 := func() any { if ((spill > 0) && (n <= 4080)) { return xaBeA64LeafRemapSpills(body0, delta, raS, n, nil) }; return body0 }()
+	flo := alWrap((0 - n))
+	fhi := alWrap((0 - alWrap((csBytes + alWrap((8 * ns))))))
+	divOk := alAnd((alLen(r) > 6), func() any { return alVecRef(r, 6) })
+	memM := func() any { if (alLen(r) > 8) { return alVecRef(r, 8) }; return nil }()
+	roErrP := alAnd((alLen(r) > 9), func() any { return alVecRef(r, 9) })
+	bail := xaBeLeafBailPair(cSym, roErrP)
 	stkDesc := func() any {
 		if alTruthy(hasStkP) {
 			return xaBeLeafRemapStkDescBodyEx(
@@ -3378,15 +3257,12 @@ func xaBeA64LeafUAssemble(cSym any, ps any, r any, tags any, stkCls any) any {
 				body0,
 				"aarch64",
 				16,
-				func() any { if alTruthy(rawP) { return xaBeLeafBailLbl(cSym) }; return nil }(),
+				func() any { if alTruthy(rawP) { return bail }; return nil }(),
 			)
 		} else {
 			return nil
 		}
 	}()
-	flo := alWrap((0 - n))
-	fhi := alWrap((0 - alWrap((csBytes + alWrap((8 * ns))))))
-	divOk := alAnd((alLen(r) > 6), func() any { return alVecRef(r, 6) })
 	stkOk := func() any {
 		if alTruthy(hasStkP) {
 			return alAnd(
@@ -3395,15 +3271,18 @@ func xaBeA64LeafUAssemble(cSym any, ps any, r any, tags any, stkCls any) any {
 					return alAnd(
 						xaBeLeafStkDescMatchesClsP(stkDesc, stkCls, tags),
 						func() any {
-							return xaBeLeafPrefixOkEx2P(
+							return xaBeLeafPrefixOkEx3P(
 								xaAirListToVec(body1),
 								"aarch64",
-								func() any { if alTruthy(rawP) { return xaBeLeafBailLbl(cSym) }; return nil }(),
+								func() any { if alTruthy(rawP) { return bail }; return nil }(),
 								stkDesc,
 								flo,
 								fhi,
 								nil,
 								divOk,
+								memM,
+								n,
+								roErrP,
 							)
 						},
 					)
@@ -3413,18 +3292,34 @@ func xaBeA64LeafUAssemble(cSym any, ps any, r any, tags any, stkCls any) any {
 			return alOr(
 				(!(alTruthy(rawP) && (n > 256))),
 				func() any {
-					return xaBeLeafPrefixOkEx2P(
+					return xaBeLeafPrefixOkEx3P(
 						xaAirListToVec(body1),
 						"aarch64",
-						xaBeLeafBailLbl(cSym),
+						bail,
 						nil,
 						flo,
 						fhi,
 						nil,
 						divOk,
+						memM,
+						n,
+						roErrP,
 					)
 				},
 			)
+		}
+	}()
+	body2 := func() any {
+		if (alTruthy(stkOk) && alTruthy(roErrP)) {
+			return xaBeLeafMergeRoBail(
+				body1,
+				"aarch64",
+				xaBeLeafBailLbl(cSym),
+				alCat(".Lleaf_bail_ro_", cSym),
+				nil,
+			)
+		} else {
+			return body1
 		}
 	}()
 	pack := func() any {
@@ -3436,7 +3331,7 @@ func xaBeA64LeafUAssemble(cSym any, ps any, r any, tags any, stkCls any) any {
 			return reverse(xaBeA64LeafTagArgs(eps, 0, nil))
 		}
 	}()
-	fast := func() any { if (n <= 4080) { return xaBeA64LeafFastBody(cSym, body1, desc, tier, pack) }; return nil }()
+	fast := func() any { if (n <= 4080) { return xaBeA64LeafFastBody(cSym, body2, desc, tier, pack) }; return nil }()
 	if ((n <= 4080) &&
 		alTruthy(stkOk) &&
 		alTruthy(xaBeLeafDescOkP(desc, tier)) &&

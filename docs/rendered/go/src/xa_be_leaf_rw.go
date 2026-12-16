@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 175 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 189 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -229,9 +229,20 @@ func xaBeLeafRwOfFnEx(fn any, cps any, cret any, bigs0 any) any {
 	bigs := func() any { if alTruthy(brp) { return nth(1, bigs0) }; return bigs0 }()
 	ro0 := func() any { if alTruthy(brp) { return nth(2, bigs0) }; return nil }()
 	crcOk := func() any { if (alTruthy(brp) && pairp(alTail(alTail(alTail(bigs0))))) { return nth(3, bigs0) }; return nil }()
+	f64s0 := func() any {
+		if (alTruthy(brp) &&
+			pairp(alTail(alTail(alTail(bigs0)))) &&
+			pairp(alTail(alTail(alTail(alTail(bigs0)))))) {
+			return nth(4, bigs0)
+		} else {
+			return nil
+		}
+	}()
 	blks := xaAirFnBlocks(fn)
 	ro := func() any { if (mapp(ro0) && (alLen(ro0) > 0)) { return xaBeLeafRwFnRoFilter(blks, 0, 0, ro0, map[any]any{}) }; return nil }()
 	ro1 := func() any { if (mapp(ro) && (alLen(ro) > 0)) { return ro }; return nil }()
+	f64s := func() any { if (mapp(f64s0) && (alLen(f64s0) > 0)) { return xaBeLeafRwFnRoFilter(blks, 0, 0, f64s0, map[any]any{}) }; return nil }()
+	f64s1 := func() any { if (mapp(f64s) && (alLen(f64s) > 0)) { return f64s }; return nil }()
 	ob := xaBeLeafRwBlksOf(blks, 0, xaAirVNblks(blks), nil, map[any]any{})
 	r0 := xaBeLeafIvPuts(
 		map[any]any{},
@@ -262,10 +273,14 @@ func xaBeLeafRwOfFnEx(fn any, cps any, cret any, bigs0 any) any {
 			func() any { if mapp(bigs) { return bigs }; return map[any]any{} }(),
 			"ro",
 			ro1,
+			"f64s",
+			f64s1,
 			"crc-ok",
 			crcOk,
 			"has-alloca",
 			nil,
+			"ro-err-blks",
+			map[any]any{},
 			"defm",
 			map[any]any{},
 			"uc",
@@ -592,13 +607,19 @@ func xaBeLeafRwPutBlk(ref any, b any) any {
 	}
 }
 
-// Remove block record named bn and subtract its defs/uses/edges from incremental indexes.
+// Remove block record named bn and subtract its defs/uses/edges from incremental indexes (also pruning `ro-err-blks`).
 func xaBeLeafRwDelBlk(ref any, bn any) any {
 	old := xaBeLeafRwBlk(ref, bn)
 	if (old == nil) {
 		return ref
 	} else {
-		return alPut(xaBeLeafRwIdxBlkDelta(ref, old, -1), "blk", alDel(alGet(ref, "blk"), bn))
+		r1 := alPut(xaBeLeafRwIdxBlkDelta(ref, old, -1), "blk", alDel(alGet(ref, "blk"), bn))
+		rb := alGet(r1, "ro-err-blks")
+		if (mapp(rb) && alHas(rb, bn)) {
+			return alPut(r1, "ro-err-blks", alDel(rb, bn))
+		} else {
+			return r1
+		}
 	}
 }
 
@@ -1281,50 +1302,9 @@ func xaBeLeafRwListRmAcc(xs any, x any, acc any) any {
 
 // Positive whitelist PRE_OPS (Section 3.5); every other opcode is NON_PRE.
 func xaBeLeafRwPreOpP(op any) any {
-	return xaBeX64LeafInP(
+	return xaSetHas(
 		op,
-		[]any{
-			"h.refine",
-			"l.val.bits",
-			"l.fix.word",
-			"l.add",
-			"l.sub",
-			"l.mul",
-			"l.and",
-			"l.or",
-			"l.xor",
-			"l.not",
-			"l.neg",
-			"l.shl",
-			"l.shr",
-			"l.sar",
-			"l.rotr32",
-			"l.bswap",
-			"l.clz",
-			"l.ctz",
-			"l.umulh",
-			"l.mulh",
-			"l.add.c",
-			"l.sub.c",
-			"l.add.ovf",
-			"l.sub.ovf",
-			"l.mul.ovf",
-			"l.eq",
-			"l.ne",
-			"l.lt",
-			"l.le",
-			"l.gt",
-			"l.ge",
-			"l.ult",
-			"l.ule",
-			"l.ugt",
-			"l.uge",
-			"l.sext",
-			"l.zext",
-			"l.trunc",
-			"l.select",
-			"l.i64.to.ptr",
-		},
+		" h.refine l.val.bits l.fix.word l.add l.sub l.mul l.and l.or l.xor l.not l.neg l.shl l.shr l.sar l.rotr32 l.bswap l.clz l.ctz l.umulh l.mulh l.add.c l.sub.c l.add.ovf l.sub.ovf l.mul.ovf l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.sext l.zext l.trunc l.select l.i64.to.ptr ",
 	)
 }
 
@@ -1395,6 +1375,132 @@ func xaBeLeafRwPreRoP(ref any, ins any) any {
 	)
 }
 
+// True when ins is a strict-PRE replayable private-stack (`l.alloca`) integer memory op with statically constant
+// offset (`l.alloca`, base+disp `l.load`/`l.store`, or constant-index `l.loadx`/`l.storex`), matching MIR's
+// independent `xa-be-leaf-pre-prov-mem-p` (zero caller memory, zero FP ops/flags, zero dynamic index).
+func xaBeLeafRwPreMemP(ref any, an any, bn any, ins any) any {
+	if alEq(an, alSym("fail")) {
+		return nil
+	} else {
+		op := xaBeLeafRwOp(ins)
+		a0 := xaBeLeafRwArg(ins, 0)
+		ity := alAnd(
+			pairp(a0),
+			func() any {
+				return alAnd(
+					alEq(alHead(a0), alSym("imm-type")),
+					func() any {
+						return func() any {
+							ty := alStr(nth(1, a0))
+							return (alEqual(ty, "i8") || alEqual(ty, "i16") || alEqual(ty, "i32") || alEqual(ty, "i64"))
+						}()
+					},
+				)
+			},
+		)
+		if alEqual(op, "l.alloca") {
+			return alAnd(
+				alGet(ref, "has-alloca"),
+				func() any {
+					return (alEqual(xaBeLeafRwDty(ins), "ptr") &&
+						pairp(a0) &&
+						alEq(alHead(a0), alSym("imm-i")) &&
+						numberp(nth(1, a0)) &&
+						(!(f64p(nth(1, a0)))) &&
+						(nth(1, a0) >= 1) &&
+						(nth(1, a0) <= 2048))
+				},
+			)
+		} else if (alEqual(op, "l.load") || alEqual(op, "l.store")) {
+			return alAnd(
+				alGet(ref, "has-alloca"),
+				func() any {
+					return alAnd(ity, func() any { return xaBeLeafUbAllocaMemOkP(ref, an, bn, ins) })
+				},
+			)
+		} else if (alEqual(op, "l.loadx") || alEqual(op, "l.storex")) {
+			return alAnd(
+				alGet(ref, "has-alloca"),
+				func() any {
+					return alAnd(
+						ity,
+						func() any {
+							return alAnd(
+								func() any {
+									idx := xaBeLeafRwArg(ins, 2)
+									return (pairp(idx) && alEq(alHead(idx), alSym("imm-i")))
+								}(),
+								func() any {
+									return xaBeLeafUbAllocaMemOkP(ref, an, bn, ins)
+								},
+							)
+						},
+					)
+				},
+			)
+		} else {
+			return nil
+		}
+	}
+}
+
+// True when ins is a read-only integer load (`i8`/`i16`/`i32`/`i64`, never FP, never stores) from `ptr-raw`,
+// bounds-proven `.rodata`, or bounds-proven `l.alloca`: replayable strictly ahead of per-site `R8e` cold-error
+// bailouts (never ahead of strict `R6`/`R8`/`R9g` bailouts).
+func xaBeLeafRwRoLoadP(ref any, an any, bn any, ins any) any {
+	op := xaBeLeafRwOp(ins)
+	a0 := xaBeLeafRwArg(ins, 0)
+	return alAnd(
+		(alEqual(op, "l.load") || alEqual(op, "l.loadx")),
+		func() any {
+			return alAnd(
+				pairp(a0),
+				func() any {
+					return alAnd(
+						alEq(alHead(a0), alSym("imm-type")),
+						func() any {
+							return alAnd(
+								func() any {
+									ty := alStr(nth(1, a0))
+									return (alEqual(ty, "i8") || alEqual(ty, "i16") || alEqual(ty, "i32") || alEqual(ty, "i64"))
+								}(),
+								func() any {
+									return alOr(
+										xaBeLeafUbPtrP(ref, xaBeLeafRwArg(ins, 1)),
+										func() any {
+											return alOr(
+												alAnd(
+													(!(alEq(an, alSym("fail")))),
+													func() any {
+														return alAnd(
+															(!(alGet(ref, "ro") == nil)),
+															func() any {
+																return xaBeLeafUbRoValP(ref, an, xaBeLeafRwVname(xaBeLeafRwArg(ins, 1)))
+															},
+														)
+													},
+												),
+												func() any {
+													return alAnd(
+														(!(alEq(an, alSym("fail")))),
+														func() any {
+															return alAnd(alGet(ref, "has-alloca"), func() any { return xaBeLeafUbAllocaMemOkP(ref, an, bn, ins) })
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // True when block b contains a NON_PRE instruction under `ref` (divisions are NON_PRE here; read-only module
 // BigInt and `.rodata` LUT constants are side-effect-free in PRE).
 func xaBeLeafRwNonpreBlkRefP(ref any, b any) any {
@@ -1415,7 +1521,8 @@ func xaBeLeafRwAnyNonpreRefP(ref any, is any) any {
 
 // True when block bn contains a NON_PRE instruction under analysis an: a 64-bit integer division (`l.sdiv`/`l.srem`/
 // `l.udiv`/`l.urem`) is replayable in PRE ONLY when it already has a re-derived W1/W2 nonzero divisor witness
-// (every idiv is either guarded or has a proven non-INT64_MIN dividend, and the MIR re-verifies every division `#DE`-free).
+// (every idiv is either guarded or has a proven non-INT64_MIN dividend, and the MIR re-verifies every division `#DE`-free);
+// proven private `l.alloca` and immutable `.rodata` LUT accesses are also replayable in PRE.
 func xaBeLeafRwNonpreBlkAtP(ref any, an any, bn any, b any) any {
 	return xaBeLeafRwAnyNonpreAtP(ref, an, bn, xaBeLeafRbInsts(b))
 }
@@ -1425,7 +1532,8 @@ func xaBeLeafRwAnyNonpreAtP(ref any, an any, bn any, is any) any {
 		return nil
 	} else if (alTruthy(xaBeLeafRwPreInstP(alHead(is))) ||
 		alTruthy(xaBeLeafRwPreBigP(ref, alHead(is))) ||
-		alTruthy(xaBeLeafRwPreRoP(ref, alHead(is)))) {
+		alTruthy(xaBeLeafRwPreRoP(ref, alHead(is))) ||
+		alTruthy(xaBeLeafRwPreMemP(ref, an, bn, alHead(is)))) {
 		return xaBeLeafRwAnyNonpreAtP(ref, an, bn, alTail(is))
 	} else if ((!(alEq(an, alSym("fail")))) && (!(xaBeLeafRwDivWit(ref, an, bn, alHead(is)) == nil))) {
 		return xaBeLeafRwAnyNonpreAtP(ref, an, bn, alTail(is))
@@ -1434,20 +1542,18 @@ func xaBeLeafRwAnyNonpreAtP(ref any, an any, bn any, is any) any {
 	}
 }
 
-// Indexed variant of `nonpre-blk-at-p` using precomputed W2 witness index `wm` (alias resolution + `idom` walks per div).
-func xaBeLeafRwNonpreBlkWmP(ref any, an any, wm any, bn any, b any) any {
-	return xaBeLeafRwAnyNonpreWmP(ref, an, wm, bn, xaBeLeafRbInsts(b))
-}
-
-func xaBeLeafRwAnyNonpreWmP(ref any, an any, wm any, bn any, is any) any {
+// Indexed variant of `nonpre-blk-at-p` (`wr-p = t` also permits read-only integer foreign loads for `R8e`).
+func xaBeLeafRwAnyNonpreWmP(ref any, an any, wm any, wrP any, bn any, is any) any {
 	if (is == nil) {
 		return nil
 	} else if (alTruthy(xaBeLeafRwPreInstP(alHead(is))) ||
 		alTruthy(xaBeLeafRwPreBigP(ref, alHead(is))) ||
-		alTruthy(xaBeLeafRwPreRoP(ref, alHead(is)))) {
-		return xaBeLeafRwAnyNonpreWmP(ref, an, wm, bn, alTail(is))
+		alTruthy(xaBeLeafRwPreRoP(ref, alHead(is))) ||
+		alTruthy(xaBeLeafRwPreMemP(ref, an, bn, alHead(is))) ||
+		(alTruthy(wrP) && alTruthy(xaBeLeafRwRoLoadP(ref, an, bn, alHead(is))))) {
+		return xaBeLeafRwAnyNonpreWmP(ref, an, wm, wrP, bn, alTail(is))
 	} else if ((!(alEq(an, alSym("fail")))) && (!(xaBeLeafRwDivWitWm(ref, an, wm, bn, alHead(is)) == nil))) {
-		return xaBeLeafRwAnyNonpreWmP(ref, an, wm, bn, alTail(is))
+		return xaBeLeafRwAnyNonpreWmP(ref, an, wm, wrP, bn, alTail(is))
 	} else {
 		return true
 	}
@@ -1471,7 +1577,10 @@ func xaBeLeafRwHasDivNs(ref any, ns any) any {
 func xaBeLeafRwHasDivIs(is any) any {
 	if (is == nil) {
 		return nil
-	} else if alTruthy(xaBeX64LeafInP(xaBeLeafRwOp(alHead(is)), []any{"l.sdiv", "l.srem", "l.udiv", "l.urem"})) {
+	} else if alTruthy(func() any {
+		o := xaBeLeafRwOp(alHead(is))
+		return (alEqual(o, "l.sdiv") || alEqual(o, "l.srem") || alEqual(o, "l.udiv") || alEqual(o, "l.urem"))
+	}()) {
 		return true
 	} else {
 		return xaBeLeafRwHasDivIs(alTail(is))
@@ -1488,47 +1597,57 @@ func xaBeLeafRwPredCounts(ref any) any {
 	return alGet(ref, "pc")
 }
 
-// Conservative cached `touched-effect` map `(ref1 . tm)`: OR over all incoming edges of `touched-effect-out[pred]`,
-// entry receiving one synthetic `false` edge. Cost separates into optional `iv-analyze`, W2 witness index construction
-// (`single-entry-p`/`refs-to` can scan `order` on multi-pred joins), NON_PRE seed classification (`alias-src` + `idom`
-// chain walks per division), and O(V + E) BFS worklist reachability propagation. Cached `tch` is a conservative
-// over-approximation: R10 deleting a dead pure non-PRE `h.const` can leave a stale positive bit that only declines a
-// subsequent R8 (never falsely authorizes a bailout) and is cleared on round reset or invalidation.
-func xaBeLeafRwTouchedRes(ref any) any {
-	if (!(alGet(ref, "tch") == nil)) {
+// Conservative cached `touched-effect` map `(ref1 . tm)` (`wr-p = nil`: strict Theorem-2 PRE; `wr-p = t`: read-only
+// `wr-touched` for `R8e` terminal cold-error outlining, permitting read-only integer foreign loads).
+func xaBeLeafRwTouchedCore(ref any, wrP any) any {
+	if ((!alTruthy(wrP)) && (!(alGet(ref, "tch") == nil))) {
 		return alCons(ref, alGet(ref, "tch"))
 	} else {
 		divP := xaBeLeafRwHasDivP(ref)
-		ra := func() any { if alTruthy(divP) { return xaBeLeafRwAn(ref) }; return alCons(ref, nil) }()
+		needAn := alOr(
+			divP,
+			func() any {
+				return alOr(alGet(ref, "has-alloca"), func() any { return (!(alGet(ref, "ro") == nil)) })
+			},
+		)
+		ra := func() any { if alTruthy(needAn) { return xaBeLeafRwAn(ref) }; return alCons(ref, nil) }()
 		ref1 := alHead(ra)
 		an := alTail(ra)
 		wm := func() any { if (alTruthy(divP) && (!(alEq(an, alSym("fail"))))) { return xaBeLeafRwW2Index(ref1, an) }; return nil }()
-		tm := xaBeLeafRwTouchedWl(ref1, an, wm)
-		return alCons(alPut(alPut(ref1, "tch", tm), "tch-stale", nil), tm)
+		seed := xaBeLeafRwTouchedSeed(ref1, an, wm, wrP, alGet(ref1, "order"), map[any]any{}, nil)
+		tm := xaBeLeafRwTouchedBfs(ref1, alTail(seed), alHead(seed))
+		return alCons(func() any { if alTruthy(wrP) { return ref1 }; return alPut(alPut(ref1, "tch", tm), "tch-stale", nil) }(), tm)
 	}
 }
 
+func xaBeLeafRwTouchedRes(ref any) any {
+	return xaBeLeafRwTouchedCore(ref, nil)
+}
+
 func xaBeLeafRwTouched(ref any) any {
-	return alTail(xaBeLeafRwTouchedRes(ref))
+	return alTail(xaBeLeafRwTouchedCore(ref, nil))
 }
 
-func xaBeLeafRwTouchedWl(ref any, an any, wm any) any {
-	seed := xaBeLeafRwTouchedSeed(ref, an, wm, alGet(ref, "order"), map[any]any{}, nil)
-	return xaBeLeafRwTouchedBfs(ref, alTail(seed), alHead(seed))
-}
-
-func xaBeLeafRwTouchedSeed(ref any, an any, wm any, ns any, tm any, wl any) any {
+func xaBeLeafRwTouchedSeed(ref any, an any, wm any, wrP any, ns any, tm any, wl any) any {
 	if (ns == nil) {
 		return alCons(tm, wl)
 	} else {
 		bn := alHead(ns)
 		b := xaBeLeafRwBlk(ref, bn)
-		np := func() any { if (an == nil) { return xaBeLeafRwNonpreBlkRefP(ref, b) }; return xaBeLeafRwNonpreBlkWmP(ref, an, wm, bn, b) }()
+		np := func() any {
+			if alTruthy(wrP) {
+				return xaBeLeafRwAnyNonpreWmP(ref, an, wm, true, bn, xaBeLeafRbInsts(b))
+			} else if (an == nil) {
+				return xaBeLeafRwNonpreBlkRefP(ref, b)
+			} else {
+				return xaBeLeafRwAnyNonpreWmP(ref, an, wm, nil, bn, xaBeLeafRbInsts(b))
+			}
+		}()
 		if alTruthy(np) {
 			st := xaBeLeafRwPushSuccs(xaBeLeafIvTermRefs(xaBeLeafRbTerm(b)), tm, wl)
-			return xaBeLeafRwTouchedSeed(ref, an, wm, alTail(ns), alHead(st), alTail(st))
+			return xaBeLeafRwTouchedSeed(ref, an, wm, wrP, alTail(ns), alHead(st), alTail(st))
 		} else {
-			return xaBeLeafRwTouchedSeed(ref, an, wm, alTail(ns), tm, wl)
+			return xaBeLeafRwTouchedSeed(ref, an, wm, wrP, alTail(ns), tm, wl)
 		}
 	}
 }
@@ -1870,7 +1989,11 @@ func xaBeLeafRwR1bMatch(ref any, bigs any, hn any) any {
 			i0,
 			func() any {
 				return alAnd(
-					xaBeX64LeafInP(rts, []any{"rt_b_lt", "rt_b_le", "rt_b_gt", "rt_b_ge", "rt_b_num_eq"}),
+					(alEqual(rts, "rt_b_lt") ||
+						alEqual(rts, "rt_b_le") ||
+						alEqual(rts, "rt_b_gt") ||
+						alEqual(rts, "rt_b_ge") ||
+						alEqual(rts, "rt_b_num_eq")),
 					func() any {
 						return alAnd(
 							(xaListLen(xaAirInstArgs(i0)) == 3),
@@ -2198,52 +2321,15 @@ func xaBeLeafRwSbLoadP(ti any) any {
 // is effectful. FP ops (status flags), `l.cvt.*` and `l.bitcast` stay effectful by design although their mask is 0.
 func xaBeLeafRwPureOpP(op any) any {
 	return alAnd(
-		xaBeX64LeafInP(
-			op,
-			[]any{
-				"h.const",
-				"h.refine",
-				"l.val.bits",
-				"l.fix.word",
-				"l.tag",
-				"l.add",
-				"l.sub",
-				"l.mul",
-				"l.and",
-				"l.or",
-				"l.xor",
-				"l.not",
-				"l.neg",
-				"l.shl",
-				"l.shr",
-				"l.sar",
-				"l.rotr32",
-				"l.bswap",
-				"l.clz",
-				"l.ctz",
-				"l.popcnt",
-				"l.umulh",
-				"l.mulh",
-				"l.add.c",
-				"l.sub.c",
-				"l.add.ovf",
-				"l.sub.ovf",
-				"l.mul.ovf",
-				"l.eq",
-				"l.ne",
-				"l.lt",
-				"l.le",
-				"l.gt",
-				"l.ge",
-				"l.ult",
-				"l.ule",
-				"l.ugt",
-				"l.uge",
-				"l.sext",
-				"l.zext",
-				"l.trunc",
-				"l.select",
-				"l.i64.to.ptr",
+		alOr(
+			alEqual(op, "h.const"),
+			func() any {
+				return alOr(
+					alEqual(op, "l.tag"),
+					func() any {
+						return alOr(alEqual(op, "l.popcnt"), func() any { return xaBeLeafRwPreOpP(op) })
+					},
+				)
 			},
 		),
 		func() any {
@@ -2563,24 +2649,29 @@ func xaBeLeafRwR10mSubst(ref any, tps any, jargs any) any {
 // private: read only by instructions of the block (its stores as their destination, its tag, the terminal call), never
 // by a terminator or another block. Returns t or nil.
 func xaBeLeafRwR8BodyOkP(ref any, b any) any {
-	r := xaBeLeafRwR8Scan(xaBeLeafRbInsts(b), nil, nil, nil)
+	r := xaBeLeafRwR8Scan(xaBeLeafRbInsts(b), nil, nil, nil, nil)
 	return alAnd(
 		(!(alEq(r, alSym("fail")))),
 		func() any {
 			return alAnd(
 				func() any { if alTruthy(nth(0, r)) { return xaBeX64LeafInP(xaBeLeafRwTop(b), []any{"ret", "jump", "br", "trap"}) }; return alEqual(xaBeLeafRwTop(b), "trap") }(),
 				func() any {
-					return xaBeLeafRwR8PrivateP(ref, xaBeLeafRbName(b), xaAppendFast(nth(1, r), nth(2, r)))
+					return alAnd(
+						xaBeLeafRwR8PrivateP(ref, xaBeLeafRbName(b), xaAppendFast(nth(1, r), nth(2, r))),
+						func() any {
+							return xaBeLeafRwLocalNamesP(ref, xaBeLeafRbName(b), nth(3, r))
+						},
+					)
 				},
 			)
 		},
 	)
 }
 
-// Scan state `(call-p boxes tags)` after instructions is, or 'fail (a second call, or any instruction after the call).
-func xaBeLeafRwR8Scan(is any, callP any, boxes any, tags any) any {
+// Scan state `(call-p boxes tags consts)` after instructions is, or 'fail (a second call, or any instruction after the call).
+func xaBeLeafRwR8Scan(is any, callP any, boxes any, tags any, consts any) any {
 	if (is == nil) {
-		return []any{callP, boxes, tags}
+		return []any{callP, boxes, tags, consts}
 	} else {
 		i := alHead(is)
 		op := xaBeLeafRwOp(i)
@@ -2589,30 +2680,32 @@ func xaBeLeafRwR8Scan(is any, callP any, boxes any, tags any) any {
 		if alTruthy(callP) {
 			return alSym("fail")
 		} else if alEqual(op, "call.rt") {
-			return xaBeLeafRwR8Scan(alTail(is), true, boxes, tags)
+			return xaBeLeafRwR8Scan(alTail(is), true, boxes, tags, consts)
 		} else if alTruthy(xaBeLeafRwPreInstP(i)) {
 			if alTruthy(xaBeLeafRwNamesAnyP(as, bt)) {
 				return alSym("fail")
 			} else {
-				return xaBeLeafRwR8Scan(alTail(is), nil, boxes, tags)
+				return xaBeLeafRwR8Scan(alTail(is), nil, boxes, tags, consts)
 			}
+		} else if (alEqual(op, "h.const") && alTruthy(xaBeLeafRwD0(i))) {
+			return xaBeLeafRwR8Scan(alTail(is), nil, boxes, tags, alCons(xaBeLeafRwD0(i), consts))
 		} else if (alEqual(op, "l.alloc") &&
 			(!(alTruthy(xaBeLeafRwNamesAnyP(as, bt)))) &&
 			alTruthy(xaBeLeafRwD0(i))) {
-			return xaBeLeafRwR8Scan(alTail(is), nil, alCons(xaBeLeafRwD0(i), boxes), tags)
+			return xaBeLeafRwR8Scan(alTail(is), nil, alCons(xaBeLeafRwD0(i), boxes), tags, consts)
 		} else if (alEqual(op, "l.store") &&
 			(xaListLen(as) == 4) &&
 			alTruthy(xaBeLeafRwVname(nth(1, as))) &&
 			alTruthy(member(xaBeLeafRwVname(nth(1, as)), boxes)) &&
 			(!(alTruthy(xaBeLeafRwNamesAnyP([]any{nth(0, as), nth(2, as), nth(3, as)}, bt))))) {
-			return xaBeLeafRwR8Scan(alTail(is), nil, boxes, tags)
+			return xaBeLeafRwR8Scan(alTail(is), nil, boxes, tags, consts)
 		} else if (alEqual(op, "l.tag") &&
 			(xaListLen(as) == 2) &&
 			alTruthy(xaBeLeafRwVname(alHead(as))) &&
 			alTruthy(member(xaBeLeafRwVname(alHead(as)), boxes)) &&
 			(!(alTruthy(xaBeLeafRwNamesAnyP(alTail(as), bt)))) &&
 			alTruthy(xaBeLeafRwD0(i))) {
-			return xaBeLeafRwR8Scan(alTail(is), nil, boxes, alCons(xaBeLeafRwD0(i), tags))
+			return xaBeLeafRwR8Scan(alTail(is), nil, boxes, alCons(xaBeLeafRwD0(i), tags), consts)
 		} else {
 			return alSym("fail")
 		}
@@ -2774,6 +2867,121 @@ func xaBeLeafRwR8nc(ref any, bn any) any {
 	}
 }
 
+// Normalized trap kind of terminator `tm` (string), or `nil` when `tm` is not a trap or has no valid kind.
+func xaBeLeafRwTrapKind(tm any) any {
+	if alEqual(alStr(xaAirTermOp(tm)), "trap") {
+		as := xaAirTermArgs(tm)
+		if pairp(as) {
+			return xaAirVTrapKindNorm(alHead(as))
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// True when `tm` is a non-bail, non-`div0` AIR `trap` terminator eligible for `R8e` read-only cold-error outlining
+// (`"div0"` stays strictly under `R8` so division-after-read witnesses remain fail-closed).
+func xaBeLeafRwR8eTrapP(tm any) any {
+	k := xaBeLeafRwTrapKind(tm)
+	return (stringp(k) && (!(alEqual(k, "leaf_bail"))) && (!(alEqual(k, "div0"))))
+}
+
+// True when block b is a terminal cold error/panic/trap block (zero outgoing CFG edges back to normal execution):
+// rejects `"leaf_bail"` and `"div0"` up front; when `b`'s final instruction is `call.rt`, unconditionally requires
+// the callee to be in the cold non-div0 error allowlist (regardless of whether `b` ends in `trap` or `ret`);
+// otherwise requires a non-bail, non-`div0` `(trap ...)` terminator (e.g. `(error "msg")` or bare `(trap bounds)`).
+func xaBeLeafRwR8eBlkOkP(ref any, b any) any {
+	tm := xaBeLeafRbTerm(b)
+	top := xaBeLeafRwTop(b)
+	tk := xaBeLeafRwTrapKind(tm)
+	is := xaBeLeafRbInsts(b)
+	lastI := func() any { if pairp(is) { return xaBeLeafLast(is) }; return nil }()
+	callP := alAnd(lastI, func() any { return alEqual(xaBeLeafRwOp(lastI), "call.rt") })
+	rs := func() any { if alTruthy(callP) { return xaBeLeafRwRtSym(lastI) }; return "" }()
+	return alAnd(
+		(!alTruthy(xaBeLeafRwBailTermP(tm))),
+		func() any {
+			return alAnd(
+				(!(alEqual(tk, "div0"))),
+				func() any {
+					return alAnd(
+						xaBeLeafRwLocalDefsP(ref, b),
+						func() any {
+							return alAnd(
+								xaBeLeafRwR8BodyOkP(ref, b),
+								func() any {
+									return func() any {
+										if alTruthy(callP) {
+											return ((alEqual(top, "trap") || alEqual(top, "ret")) &&
+												(alEqual(rs, "rt_error") ||
+													alEqual(rs, "rt_err_user") ||
+													alEqual(rs, "rt_err_type") ||
+													alEqual(rs, "rt_err_not_num") ||
+													alEqual(rs, "rt_err_not_str") ||
+													alEqual(rs, "rt_err_i64_msg") ||
+													alEqual(rs, "rt_prim_oob") ||
+													alEqual(rs, "rt_prim_oob_val") ||
+													alEqual(rs, "rt_ffi_trap_msg") ||
+													alEqual(rs, "rt_ffi_sb_cap_val") ||
+													alEqual(rs, "rt_ffi_sb_cap_i64") ||
+													alEqual(rs, "rt_w1d_err_not_num_val") ||
+													alEqual(rs, "rt_w1d_err_vsz_val") ||
+													alEqual(rs, "rt_w1d_err_not_i32v_val") ||
+													alEqual(rs, "rt_w1d_err_not_i64v_val") ||
+													alEqual(rs, "rt_w1d_err_not_u8v_val") ||
+													alEqual(rs, "rt_w1d_err_not_f64v_val") ||
+													alEqual(rs, "rt_w1d_err_i32_rng_val")))
+										} else {
+											return xaBeLeafRwR8eTrapP(tm)
+										}
+									}()
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// (R8e) Read-only terminal cold-error outlining: rewrites a non-entry terminal error/trap block `bn` with
+// `wr-touched[bn] == false` (zero foreign stores, zero `l.memcpy`, zero FP ops, zero `l.popcnt`, zero unwitnessed
+// divisions, and zero calls on any path from entry; only pure ALU, constant-offset private stack scratch, and
+// read-only integer loads may precede it) to `(trap "leaf_bail")`, recording `bn` in `"ro-err-blks"` for per-exit
+// AIR and dual-label MIR verification. Never touches `R6` return checks or value-returning fallbacks.
+func xaBeLeafRwR8e(ref any, bn any) any {
+	ord := alGet(ref, "order")
+	b := func() any { if (pairp(ord) && (!(alEqual(bn, alHead(ord))))) { return xaBeLeafRwBlk(ref, bn) }; return nil }()
+	if ((b == nil) || (!(alTruthy(xaBeLeafRwR8eBlkOkP(ref, b))))) {
+		return alSym("fail")
+	} else {
+		rt := xaBeLeafRwTouchedCore(ref, true)
+		ref1 := alHead(rt)
+		wt := alTail(rt)
+		if alHas(wt, bn) {
+			return alSym("fail")
+		} else {
+			r2 := xaBeLeafRwPrune(
+				xaBeLeafRwLog(
+					xaBeLeafRwPutBlk(
+						ref1,
+						xaBeLeafRbMk(bn, xaBeLeafRbParams(b), nil, xaBeLeafRwBailTerm(), xaBeLeafRbAttrs(b)),
+					),
+					[]any{alSym("r8"), bn},
+				),
+			)
+			if (!alTruthy(xaBeLeafRwHasRetP(r2))) {
+				return alSym("fail")
+			} else {
+				return xaBeLeafRwDirty(alPut(r2, "ro-err-blks", alPut(alGet(r2, "ro-err-blks"), bn, true)))
+			}
+		}
+	}
+}
+
 // Exact Castagnoli (0x82F63B78 = 2197175160) 256-entry CRC32C table as an immutable `.rodata` `'i32v` entry.
 func xaBeLeafCrc32cLoop(i any, c any, k any, acc any) any {
 	if (k > 0) {
@@ -2859,7 +3067,9 @@ func xaBeLeafRwR17SpanOkP(ap any, ao any, anv any) any {
 	)
 }
 
-// Tiny template interpreter for R17 AIR instructions (`(dst-or-nil ty op . args)`): keeps R17 compact in `.text`.
+// Compact R17 template interpreter: `(d op . args)` defaults dst type to `"i64"` (use `b1`/`val`/`ptr`/`i8`/`i32`
+// shorthand opcodes `vb`/`fw`/`i2p`/`ld8`/`ld32`/`ld64`/`st8`/`st64`/`st64m`/`z64`/`t8`/`hc`/`crt`/`+`/`-`/`*`/`&`/`|`/`^`/`~`/`<<`/`>>`/`>>s`/`==`/`!=`/`<`/`<=`/`>`/`>=`/`u<`/`u<=`/`u>`/`u>=`/`ctz`/`neg`)
+// so all 14 R17 templates fit in ~3.5 KiB total in `.data` with 0 B static cons `.bss`.
 func xaBeLeafRwR17Eas(p any, env any, as any, acc any) any {
 	if (as == nil) {
 		return reverse(acc)
@@ -2879,14 +3089,111 @@ func xaBeLeafRwR17Eas(p any, env any, as any, acc any) any {
 				} else if alEq(a, nil) {
 					return []any{alSym("imm-nil")}
 				} else if symbolp(a) {
-					return alGet(env, a)
+					__xar_case_k := a
+					switch __xar_case_k {
+					case alSym("kp1"):
+						return []any{alSym("imm-i"), -7046029288634856825}
+					case alSym("kp2"):
+						return []any{alSym("imm-i"), -4417276706812531889}
+					case alSym("kp3"):
+						return []any{alSym("imm-i"), 1609587929392839161}
+					case alSym("kp4"):
+						return []any{alSym("imm-i"), -8796714831421723037}
+					case alSym("kp5"):
+						return []any{alSym("imm-i"), 2870177450012600261}
+					case alSym("km01"):
+						return []any{alSym("imm-i"), 72340172838076673}
+					case alSym("km80"):
+						return []any{alSym("imm-i"), -9187201950435737472}
+					default:
+						if alHas(env, a) {
+							return alGet(env, a)
+						} else {
+							return []any{alSym("var"), alCat(p, alStr(a))}
+						}
+					}
 				} else if alEq(alHead(a), alSym("ty")) {
-					return []any{alSym("imm-type"), nth(1, a)}
+					return []any{alSym("imm-type"), alStr(nth(1, a))}
+				} else if alEq(alHead(a), alSym("sym")) {
+					return []any{alSym("imm-sym"), alStr(nth(1, a))}
 				} else {
-					return []any{alSym("imm-data"), nth(1, a)}
+					return []any{alSym("imm-data"), alStr(nth(1, a))}
 				}
 			}(), acc),
 		)
+	}
+}
+
+// Decode compact R17 op alias `s` to AIR-L opcode string (zero static cons pairs in `.data`).
+func xaBeLeafRwR17Op(s any) any {
+	__xar_case_k := s
+	switch __xar_case_k {
+	case alSym("vb"):
+		return "l.val.bits"
+	case alSym("fw"):
+		return "l.fix.word"
+	case alSym("i2p"):
+		return "l.i64.to.ptr"
+	case alSym("hc"):
+		return "h.const"
+	case alSym("crt"), alSym("crti"):
+		return "call.rt"
+	case alSym("+"):
+		return "l.add"
+	case alSym("-"):
+		return "l.sub"
+	case alSym("*"):
+		return "l.mul"
+	case alSym("&"):
+		return "l.and"
+	case alSym("bor"):
+		return "l.or"
+	case alSym("^"):
+		return "l.xor"
+	case alSym("~"):
+		return "l.not"
+	case alSym("neg"):
+		return "l.neg"
+	case alSym("<<"):
+		return "l.shl"
+	case alSym(">>"):
+		return "l.shr"
+	case alSym(">>s"):
+		return "l.sar"
+	case alSym("ctz"):
+		return "l.ctz"
+	case alSym("z64"):
+		return "l.zext"
+	case alSym("t8"):
+		return "l.trunc"
+	case alSym("=="):
+		return "l.eq"
+	case alSym("!="):
+		return "l.ne"
+	case alSym("<"):
+		return "l.lt"
+	case alSym("<="):
+		return "l.le"
+	case alSym(">"):
+		return "l.gt"
+	case alSym(">="):
+		return "l.ge"
+	case alSym("u<"):
+		return "l.ult"
+	case alSym("u<="):
+		return "l.ule"
+	case alSym("u>"):
+		return "l.ugt"
+	case alSym("u>="):
+		return "l.uge"
+	case alSym("ld8"), alSym("ld32"), alSym("ld64"):
+		return "l.loadx"
+	case alSym("st8"), alSym("st64"):
+		return "l.storex"
+	case alSym("st64m"):
+		return "l.store"
+	default:
+		return nil
 	}
 }
 
@@ -2896,22 +3203,118 @@ func xaBeLeafRwR17Eis(p any, env any, ss any, acc any) any {
 	} else {
 		s := alHead(ss)
 		d := nth(0, s)
-		op := nth(2, s)
-		as := xaBeLeafRwR17Eas(p, env, alTail(alTail(alTail(s))), nil)
-		return xaBeLeafRwR17Eis(
-			p,
-			env,
-			alTail(ss),
-			alCons(func() any {
-				if (d == nil) {
-					return xaAirMkInst(nil, op, as, nil, nil, nil)
-				} else if alEqual(op, "l.i64.to.ptr") {
-					return xaAirMkInst([]any{[]any{alCat(p, d), "ptr"}}, op, as, nil, nil, []any{[]any{"cap", "ffi"}})
+		so := nth(1, s)
+		if alEq(so, alSym("rol")) {
+			dn := alCat(p, alStr(d))
+			xv := alHead(xaBeLeafRwR17Eas(p, env, []any{nth(2, s)}, nil))
+			k := nth(3, s)
+			i0 := xaBeLeafRwMk(alCat(dn, "a"), "i64", "l.shl", []any{xv, []any{alSym("imm-i"), k}})
+			i1 := xaBeLeafRwMk(alCat(dn, "b"), "i64", "l.shr", []any{xv, []any{alSym("imm-i"), alWrap((64 - k))}})
+			i2 := xaBeLeafRwMk(
+				dn,
+				"i64",
+				"l.or",
+				[]any{[]any{alSym("var"), alCat(dn, "a")}, []any{alSym("var"), alCat(dn, "b")}},
+			)
+			return xaBeLeafRwR17Eis(p, env, alTail(ss), alCons(i2, alCons(i1, alCons(i0, acc))))
+		} else {
+			mop := xaBeLeafRwR17Op(so)
+			op := func() any { if alTruthy(mop) { return mop }; return alStr(nth(2, s)) }()
+			ty := func() any {
+				if (mop == nil) {
+					return alStr(so)
 				} else {
-					return xaBeLeafRwMk(alCat(p, d), nth(1, s), op, as)
+					__xar_case_k := so
+					switch __xar_case_k {
+					case alSym("fw"), alSym("hc"), alSym("crt"):
+						return "val"
+					case alSym("i2p"):
+						return "ptr"
+					case alSym("t8"), alSym("ld8"):
+						return "i8"
+					case alSym("ld32"):
+						return "i32"
+					case alSym("=="), alSym("!="), alSym("<"), alSym("<="), alSym(">"), alSym(">="), alSym("u<"), alSym("u<="), alSym("u>"), alSym("u>="):
+						return "b1"
+					default:
+						return "i64"
+					}
 				}
-			}(), acc),
-		)
+			}()
+			eas0 := xaBeLeafRwR17Eas(
+				p,
+				env,
+				func() any { if alTruthy(mop) { return alTail(alTail(s)) }; return alTail(alTail(alTail(s))) }(),
+				nil,
+			)
+			eas := func() any {
+				if (alTruthy(func() any {
+						__xar_case_k := so
+						switch __xar_case_k {
+						case alSym("ld8"), alSym("ld32"), alSym("ld64"):
+							return true
+						default:
+							return nil
+						}
+					}()) &&
+					(xaListLen(eas0) == 2)) {
+					return xaAppendFast(eas0, []any{[]any{alSym("imm-i"), 1}, []any{alSym("imm-i"), 0}})
+				} else if (alTruthy(func() any {
+						__xar_case_k := so
+						switch __xar_case_k {
+						case alSym("st8"), alSym("st64"):
+							return true
+						default:
+							return nil
+						}
+					}()) &&
+					(xaListLen(eas0) == 3)) {
+					return []any{
+						nth(0, eas0),
+						nth(1, eas0),
+						[]any{alSym("imm-i"), 1},
+						[]any{alSym("imm-i"), 0},
+						nth(2, eas0),
+					}
+				} else {
+					return eas0
+				}
+			}()
+			as := func() any {
+				__xar_case_k := so
+				switch __xar_case_k {
+				case alSym("z64"), alSym("ld64"), alSym("st64"), alSym("st64m"):
+					return alCons([]any{alSym("imm-type"), "i64"}, eas)
+				case alSym("ld32"):
+					return alCons([]any{alSym("imm-type"), "i32"}, eas)
+				case alSym("t8"), alSym("ld8"), alSym("st8"):
+					return alCons([]any{alSym("imm-type"), "i8"}, eas)
+				default:
+					return eas
+				}
+			}()
+			return xaBeLeafRwR17Eis(
+				p,
+				env,
+				alTail(ss),
+				alCons(func() any {
+					if (d == nil) {
+						return xaAirMkInst(nil, op, as, nil, nil, nil)
+					} else if alEqual(op, "l.i64.to.ptr") {
+						return xaAirMkInst(
+							[]any{[]any{alCat(p, alStr(d)), "ptr"}},
+							op,
+							as,
+							nil,
+							nil,
+							[]any{[]any{"cap", "ffi"}},
+						)
+					} else {
+						return xaBeLeafRwMk(alCat(p, alStr(d)), ty, op, as)
+					}
+				}(), acc),
+			)
+		}
 	}
 }
 
@@ -2919,7 +3322,7 @@ func xaBeLeafRwR17Etm(p any, env any, tm any) any {
 	if alEq(alHead(tm), alSym("j")) {
 		return xaAirMkTerm(
 			"jump",
-			[]any{[]any{alSym("blk-ref"), alCat(p, nth(1, tm)), xaBeLeafRwR17Eas(p, env, nth(2, tm), nil)}},
+			[]any{[]any{alSym("blk-ref"), alCat(p, alStr(nth(1, tm))), xaBeLeafRwR17Eas(p, env, nth(2, tm), nil)}},
 			nil,
 			nil,
 		)
@@ -2927,12 +3330,26 @@ func xaBeLeafRwR17Etm(p any, env any, tm any) any {
 		return xaAirMkTerm(
 			"br",
 			[]any{
-				[]any{alSym("var"), alCat(p, nth(1, tm))},
-				[]any{alSym("blk-ref"), alCat(p, nth(2, tm)), xaBeLeafRwR17Eas(p, env, nth(3, tm), nil)},
-				[]any{alSym("blk-ref"), alCat(p, nth(4, tm)), xaBeLeafRwR17Eas(p, env, nth(5, tm), nil)},
+				[]any{alSym("var"), alCat(p, alStr(nth(1, tm)))},
+				[]any{alSym("blk-ref"), alCat(p, alStr(nth(2, tm))), xaBeLeafRwR17Eas(p, env, nth(3, tm), nil)},
+				[]any{alSym("blk-ref"), alCat(p, alStr(nth(4, tm))), xaBeLeafRwR17Eas(p, env, nth(5, tm), nil)},
 			},
 			nil,
 			nil,
+		)
+	}
+}
+
+// Instantiate R17 template block parameter list `ps` under fresh prefix `p` (defaulting untyped params to `i64`).
+func xaBeLeafRwR17Eps(p any, ps any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		e := alHead(ps)
+		return xaBeLeafRwR17Eps(
+			p,
+			alTail(ps),
+			alCons(func() any { if pairp(e) { return []any{alCat(p, alStr(alHead(e))), alStr(nth(1, e)), nil} }; return []any{alCat(p, alStr(e)), "i64", nil} }(), acc),
 		)
 	}
 }
@@ -2942,24 +3359,17 @@ func xaBeLeafRwR17Ebs(p any, env any, bs any, acc any) any {
 		return reverse(acc)
 	} else {
 		b := alHead(bs)
-		ps := nth(1, b)
+		at := func() any { if pairp(alTail(alTail(alTail(alTail(b))))) { return nth(4, b) }; return nil }()
 		return xaBeLeafRwR17Ebs(
 			p,
 			env,
 			alTail(bs),
 			alCons(xaBeLeafRbMk(
-				alCat(p, nth(0, b)),
-				func() any {
-					if (ps == nil) {
-						return nil
-					} else {
-						p0 := alHead(ps)
-						return alCons([]any{alCat(p, alHead(p0)), nth(1, p0), nil}, func() any { if pairp(alTail(ps)) { return []any{[]any{alCat(p, alHead(nth(1, ps))), nth(1, nth(1, ps)), nil}} }; return nil }())
-					}
-				}(),
+				alCat(p, alStr(nth(0, b))),
+				xaBeLeafRwR17Eps(p, nth(1, b), nil),
 				xaBeLeafRwR17Eis(p, env, nth(2, b), nil),
 				xaBeLeafRwR17Etm(p, env, nth(3, b)),
-				nil,
+				at,
 			), acc),
 		)
 	}
@@ -2999,10 +3409,17 @@ func xaBeLeafRwR17PutBs(ref any, bs any, nms any, effs any) any {
 	}
 }
 
-// Single-engine R17 template expansion: `(ok pre-tpl tm-tpl blks-tpl env bail-p)` -> 1 shared `fresh`/`eis`/`ebs`/`commit`.
+// Parse a flat-string R17 template `(pre-tpl tm-tpl blks-tpl)` on demand (zero static cons/GC-root bloat in `.data`/`.bss`).
+func xaBeLeafRwR17P(s any, bp any) any {
+	xs := xaStdParseLisp(s)
+	return []any{nth(0, xs), nth(1, xs), nth(2, xs), bp}
+}
+
+// Single-engine R17 template expansion: `(pre-tpl tm-tpl blks-tpl bail-p)` -> 1 shared `fresh`/`eis`/`ebs`/`commit`.
 func xaBeLeafRwR17Spec(ref any, an any, bn any, rs any, args any, avs any, pre any) any {
 	z0 := xaBeLeafIvConst(0)
 	na := xaListLen(args)
+	pse := "((pw vb a1)(pb >> pw 3)(pp i2p pb)(sw vb a2)(sv >>s sw 3)(ew vb a3)(ev >>s ew 3)"
 	if (alEqual(rs, "rt_ffi_crc32c") &&
 		(na == 3) &&
 		alTruthy(xaBeLeafRwR17SpanOkP(nth(0, avs), z0, nth(1, avs)))) {
@@ -3017,301 +3434,36 @@ func xaBeLeafRwR17Spec(ref any, an any, bn any, rs any, args any, avs any, pre a
 				)
 			},
 		)
-		return []any{
-			func() any {
-				if alTruthy(bp) {
-					return []any{
-						[]any{"_pw", "i64", "l.val.bits", alSym("a1")},
-						[]any{"_pb", "i64", "l.shr", "_pw", 3},
-						[]any{"_pp", "ptr", "l.i64.to.ptr", "_pb"},
-						[]any{"_nw", "i64", "l.val.bits", alSym("a2")},
-						[]any{"_nv", "i64", "l.sar", "_nw", 3},
-						[]any{"_tb", "val", "h.const", []any{alSym("dt"), "__leaf_crc32c_t0"}},
-						[]any{"_g", "b1", "l.ule", "_nv", 32},
-					}
-				} else {
-					return []any{
-						[]any{"_pw", "i64", "l.val.bits", alSym("a1")},
-						[]any{"_pb", "i64", "l.shr", "_pw", 3},
-						[]any{"_pp", "ptr", "l.i64.to.ptr", "_pb"},
-						[]any{"_nw", "i64", "l.val.bits", alSym("a2")},
-						[]any{"_nv", "i64", "l.sar", "_nw", 3},
-						[]any{"_tb", "val", "h.const", []any{alSym("dt"), "__leaf_crc32c_t0"}},
-					}
-				}
-			}(),
-			func() any { if alTruthy(bp) { return []any{alSym("b"), "_g", "_h", []any{0, 4294967295}, "_bl", nil} }; return []any{alSym("j"), "_h", []any{0, 4294967295}} }(),
-			[]any{
-				[]any{
-					"_h",
-					[]any{[]any{"_i", "i64"}, []any{"_c", "i64"}},
-					[]any{[]any{"_lc", "b1", "l.lt", "_i", "_nv"}},
-					[]any{alSym("b"), "_lc", "_b", nil, "_d", nil},
-				},
-				[]any{
-					"_b",
-					nil,
-					[]any{
-						[]any{"_b8", "i8", "l.loadx", []any{alSym("ty"), "i8"}, "_pp", "_i", 1, 0},
-						[]any{"_bz", "i64", "l.zext", []any{alSym("ty"), "i64"}, "_b8"},
-						[]any{"_xr", "i64", "l.xor", "_c", "_bz"},
-						[]any{"_ix", "i64", "l.and", "_xr", 255},
-						[]any{"_t3", "i32", "l.loadx", []any{alSym("ty"), "i32"}, "_tb", "_ix", 4, 11},
-						[]any{"_tz", "i64", "l.zext", []any{alSym("ty"), "i64"}, "_t3"},
-						[]any{"_cs", "i64", "l.shr", "_c", 8},
-						[]any{"_c1", "i64", "l.xor", "_cs", "_tz"},
-						[]any{"_i1", "i64", "l.add", "_i", 1},
-					},
-					[]any{alSym("j"), "_h", []any{"_i1", "_c1"}},
-				},
-				[]any{
-					"_d",
-					nil,
-					[]any{
-						[]any{"_fx", "i64", "l.xor", "_c", 4294967295},
-						[]any{"_fa", "i64", "l.and", "_fx", 4294967295},
-						[]any{"_fs", "i64", "l.shl", "_fa", 3},
-						[]any{"_fw", "val", "l.fix.word", "_fs"},
-					},
-					[]any{alSym("j"), "_j", []any{"_fw"}},
-				},
-			},
+		return xaBeLeafRwR17P(
+			alCat("((pw vb a1)(pb >> pw 3)(pp i2p pb)(nw vb a2)(nv >>s nw 3)(tb hc (dt __leaf_crc32c_t0))", func() any { if alTruthy(bp) { return "(g u<= nv 32))(b g h (0 4294967295) _bl nil)" }; return ")(j h (0 4294967295))" }(), "((h (i c)((lc < i nv))(b lc b nil d nil))(b nil((b8 ld8 pp i)(bz z64 b8)(xr ^ c bz)(ix & xr 255)(t3 ld32 tb ix 4 11)(tz z64 t3)(cs >> c 8)(c1 ^ cs tz)(i1 + i 1))(j h (i1 c1)))(d nil((fx ^ c 4294967295)(fa & fx 4294967295)(fs << fa 3)(f fw fs))(j _j (f))))"),
 			bp,
-		}
+		)
 	} else if (alEqual(rs, "rt_ffi_find_byte") &&
 		(na == 5) &&
 		alTruthy(xaBeLeafRwR17SpanOkP(nth(0, avs), z0, nth(2, avs))) &&
-		alTruthy(xaBeLeafRwR17FixInP(nth(1, avs), 0, 2147483648)) &&
+		alTruthy(xaBeLeafRwR17FixInP(nth(1, avs), 0, xaBeLeafIvSmax())) &&
 		alTruthy(xaBeLeafRwR17FixInP(nth(3, avs), 0, 2040)) &&
 		alTruthy(xaBeLeafRwR17LeDomP(ref, an, bn, nth(2, args), nth(3, args)))) {
-		return []any{
-			[]any{
-				[]any{"_pw", "i64", "l.val.bits", alSym("a1")},
-				[]any{"_pb", "i64", "l.shr", "_pw", 3},
-				[]any{"_pp", "ptr", "l.i64.to.ptr", "_pb"},
-				[]any{"_sw", "i64", "l.val.bits", alSym("a2")},
-				[]any{"_sv", "i64", "l.sar", "_sw", 3},
-				[]any{"_ew", "i64", "l.val.bits", alSym("a3")},
-				[]any{"_ev", "i64", "l.sar", "_ew", 3},
-				[]any{"_bw", "i64", "l.val.bits", alSym("a4")},
-				[]any{"_bv", "i64", "l.sar", "_bw", 3},
-				[]any{"_rp", "i64", "l.mul", "_bv", 72340172838076673},
-				[]any{"_l8", "i64", "l.sub", "_ev", 8},
-			},
-			[]any{alSym("j"), "_sh", []any{"_sv"}},
-			[]any{
-				[]any{
-					"_sh",
-					[]any{[]any{"_i", "i64"}},
-					[]any{[]any{"_c1", "b1", "l.le", "_i", "_l8"}},
-					[]any{alSym("b"), "_c1", "_sb", nil, "_th", []any{"_i"}},
-				},
-				[]any{
-					"_sb",
-					nil,
-					[]any{
-						[]any{"_w", "i64", "l.loadx", []any{alSym("ty"), "i64"}, "_pp", "_i", 1, 0},
-						[]any{"_x", "i64", "l.xor", "_w", "_rp"},
-						[]any{"_x1", "i64", "l.sub", "_x", 72340172838076673},
-						[]any{"_nx", "i64", "l.not", "_x"},
-						[]any{"_m0", "i64", "l.and", "_x1", "_nx"},
-						[]any{"_m", "i64", "l.and", "_m0", -9187201950435737472},
-						[]any{"_cm", "b1", "l.ne", "_m", 0},
-					},
-					[]any{alSym("b"), "_cm", "_ht", nil, "_sn", nil},
-				},
-				[]any{
-					"_ht",
-					nil,
-					[]any{
-						[]any{"_tz", "i64", "l.ctz", "_m"},
-						[]any{"_by", "i64", "l.shr", "_tz", 3},
-						[]any{"_fi", "i64", "l.add", "_i", "_by"},
-						[]any{"_fs", "i64", "l.shl", "_fi", 3},
-						[]any{"_fw", "val", "l.fix.word", "_fs"},
-					},
-					[]any{alSym("j"), "_j", []any{"_fw"}},
-				},
-				[]any{
-					"_sn",
-					nil,
-					[]any{[]any{"_i8", "i64", "l.add", "_i", 8}},
-					[]any{alSym("j"), "_sh", []any{"_i8"}},
-				},
-				[]any{
-					"_th",
-					[]any{[]any{"_ti", "i64"}},
-					[]any{[]any{"_c2", "b1", "l.lt", "_ti", "_ev"}},
-					[]any{alSym("b"), "_c2", "_tb", nil, "_ms", nil},
-				},
-				[]any{
-					"_tb",
-					nil,
-					[]any{
-						[]any{"_b8", "i8", "l.loadx", []any{alSym("ty"), "i8"}, "_pp", "_ti", 1, 0},
-						[]any{"_bz", "i64", "l.zext", []any{alSym("ty"), "i64"}, "_b8"},
-						[]any{"_ce", "b1", "l.eq", "_bz", "_bv"},
-					},
-					[]any{alSym("b"), "_ce", "_h2", nil, "_tn", nil},
-				},
-				[]any{
-					"_h2",
-					nil,
-					[]any{[]any{"_ts", "i64", "l.shl", "_ti", 3}, []any{"_tw", "val", "l.fix.word", "_ts"}},
-					[]any{alSym("j"), "_j", []any{"_tw"}},
-				},
-				[]any{
-					"_tn",
-					nil,
-					[]any{[]any{"_t1", "i64", "l.add", "_ti", 1}},
-					[]any{alSym("j"), "_th", []any{"_t1"}},
-				},
-				[]any{
-					"_ms",
-					nil,
-					[]any{[]any{"_m1", "val", "h.const", -1}},
-					[]any{alSym("j"), "_j", []any{"_m1"}},
-				},
-			},
+		return xaBeLeafRwR17P(
+			alCat(pse, "(bw vb a4)(bv >>s bw 3)(rp * bv km01)(l8 - ev 8))(j sh (sv))((sh (i)((c1 <= i l8))(b c1 sb nil th (i)))(sb nil((w ld64 pp i)(x ^ w rp)(x1 - x km01)(nx ~ x)(m0 & x1 nx)(m & m0 km80)(cm != m 0))(b cm ht nil sn nil))(ht nil((tz ctz m)(by >> tz 3)(fi + i by)(fs << fi 3)(f fw fs))(j _j (f)))(sn nil((i8 + i 8))(j sh (i8)))(th (ti)((c2 < ti ev))(b c2 tb nil ms nil))(tb nil((b8 ld8 pp ti)(bz z64 b8)(ce == bz bv))(b ce h2 nil tn nil))(h2 nil((ts << ti 3)(tw fw ts))(j _j (tw)))(tn nil((t1 + ti 1))(j th (t1)))(ms nil((m1 hc -1))(j _j (m1))))"),
 			nil,
-		}
+		)
 	} else if (alEqual(rs, "rt_ffi_memeq") &&
 		(na == 6) &&
 		alTruthy(xaBeLeafRwR17SpanOkP(nth(0, avs), nth(1, avs), nth(4, avs))) &&
 		alTruthy(xaBeLeafRwR17SpanOkP(nth(2, avs), nth(3, avs), nth(4, avs)))) {
-		return []any{
-			[]any{
-				[]any{"_1w", "i64", "l.val.bits", alSym("a1")},
-				[]any{"_1b", "i64", "l.shr", "_1w", 3},
-				[]any{"_1o", "i64", "l.val.bits", alSym("a2")},
-				[]any{"_1v", "i64", "l.sar", "_1o", 3},
-				[]any{"_1a", "i64", "l.add", "_1b", "_1v"},
-				[]any{"_1p", "ptr", "l.i64.to.ptr", "_1a"},
-				[]any{"_2w", "i64", "l.val.bits", alSym("a3")},
-				[]any{"_2b", "i64", "l.shr", "_2w", 3},
-				[]any{"_2o", "i64", "l.val.bits", alSym("a4")},
-				[]any{"_2v", "i64", "l.sar", "_2o", 3},
-				[]any{"_2a", "i64", "l.add", "_2b", "_2v"},
-				[]any{"_2p", "ptr", "l.i64.to.ptr", "_2a"},
-				[]any{"_nw", "i64", "l.val.bits", alSym("a5")},
-				[]any{"_nv", "i64", "l.sar", "_nw", 3},
-				[]any{"_l8", "i64", "l.sub", "_nv", 8},
-			},
-			[]any{alSym("j"), "_sh", []any{0}},
-			[]any{
-				[]any{
-					"_sh",
-					[]any{[]any{"_i", "i64"}},
-					[]any{[]any{"_c1", "b1", "l.le", "_i", "_l8"}},
-					[]any{alSym("b"), "_c1", "_sb", nil, "_th", []any{"_i"}},
-				},
-				[]any{
-					"_sb",
-					nil,
-					[]any{
-						[]any{"_w1", "i64", "l.loadx", []any{alSym("ty"), "i64"}, "_1p", "_i", 1, 0},
-						[]any{"_w2", "i64", "l.loadx", []any{alSym("ty"), "i64"}, "_2p", "_i", 1, 0},
-						[]any{"_ce", "b1", "l.eq", "_w1", "_w2"},
-					},
-					[]any{alSym("b"), "_ce", "_sn", nil, "_nq", nil},
-				},
-				[]any{
-					"_sn",
-					nil,
-					[]any{[]any{"_i8", "i64", "l.add", "_i", 8}},
-					[]any{alSym("j"), "_sh", []any{"_i8"}},
-				},
-				[]any{
-					"_th",
-					[]any{[]any{"_ti", "i64"}},
-					[]any{[]any{"_c2", "b1", "l.lt", "_ti", "_nv"}},
-					[]any{alSym("b"), "_c2", "_tb", nil, "_eq", nil},
-				},
-				[]any{
-					"_tb",
-					nil,
-					[]any{
-						[]any{"_x1", "i8", "l.loadx", []any{alSym("ty"), "i8"}, "_1p", "_ti", 1, 0},
-						[]any{"_z1", "i64", "l.zext", []any{alSym("ty"), "i64"}, "_x1"},
-						[]any{"_x2", "i8", "l.loadx", []any{alSym("ty"), "i8"}, "_2p", "_ti", 1, 0},
-						[]any{"_z2", "i64", "l.zext", []any{alSym("ty"), "i64"}, "_x2"},
-						[]any{"_cb", "b1", "l.eq", "_z1", "_z2"},
-					},
-					[]any{alSym("b"), "_cb", "_tn", nil, "_nq", nil},
-				},
-				[]any{
-					"_tn",
-					nil,
-					[]any{[]any{"_t1", "i64", "l.add", "_ti", 1}},
-					[]any{alSym("j"), "_th", []any{"_t1"}},
-				},
-				[]any{
-					"_eq",
-					nil,
-					[]any{[]any{"_vt", "val", "h.const", true}},
-					[]any{alSym("j"), "_j", []any{"_vt"}},
-				},
-				[]any{
-					"_nq",
-					nil,
-					[]any{[]any{"_vn", "val", "h.const", nil}},
-					[]any{alSym("j"), "_j", []any{"_vn"}},
-				},
-			},
+		return xaBeLeafRwR17P(
+			"((w1 vb a1)(b1 >> w1 3)(o1 vb a2)(v1 >>s o1 3)(q1 + b1 v1)(p1 i2p q1)(w2 vb a3)(b2 >> w2 3)(o2 vb a4)(v2 >>s o2 3)(q2 + b2 v2)(p2 i2p q2)(nw vb a5)(nv >>s nw 3)(l8 - nv 8))(j sh (0))((sh (i)((c1 <= i l8))(b c1 sb nil th (i)))(sb nil((u1 ld64 p1 i)(u2 ld64 p2 i)(ce == u1 u2))(b ce sn nil nq nil))(sn nil((i8 + i 8))(j sh (i8)))(th (ti)((c2 < ti nv))(b c2 tb nil eq nil))(tb nil((x1 ld8 p1 ti)(z1 z64 x1)(x2 ld8 p2 ti)(z2 z64 x2)(cb == z1 z2))(b cb tn nil nq nil))(tn nil((t1 + ti 1))(j th (t1)))(eq nil((vt hc t))(j _j (vt)))(nq nil((vn hc nil))(j _j (vn))))",
 			nil,
-		}
+		)
 	} else if (alEqual(rs, "rt_ffi_memset") &&
 		(na == 4) &&
 		alTruthy(xaBeLeafRwR17SpanOkP(nth(0, avs), z0, nth(2, avs))) &&
 		alTruthy(xaBeLeafRwR17FixInP(nth(1, avs), 0, 2040))) {
-		return []any{
-			[]any{
-				[]any{"_dw", "i64", "l.val.bits", alSym("a1")},
-				[]any{"_db", "i64", "l.shr", "_dw", 3},
-				[]any{"_dp", "ptr", "l.i64.to.ptr", "_db"},
-				[]any{"_bw", "i64", "l.val.bits", alSym("a2")},
-				[]any{"_bv", "i64", "l.sar", "_bw", 3},
-				[]any{"_b8", "i8", "l.trunc", []any{alSym("ty"), "i8"}, "_bv"},
-				[]any{"_rp", "i64", "l.mul", "_bv", 72340172838076673},
-				[]any{"_nw", "i64", "l.val.bits", alSym("a3")},
-				[]any{"_nv", "i64", "l.sar", "_nw", 3},
-				[]any{"_l8", "i64", "l.sub", "_nv", 8},
-			},
-			[]any{alSym("j"), "_sh", []any{0}},
-			[]any{
-				[]any{
-					"_sh",
-					[]any{[]any{"_i", "i64"}},
-					[]any{[]any{"_c1", "b1", "l.le", "_i", "_l8"}},
-					[]any{alSym("b"), "_c1", "_sb", nil, "_th", []any{"_i"}},
-				},
-				[]any{
-					"_sb",
-					nil,
-					[]any{
-						[]any{nil, nil, "l.storex", []any{alSym("ty"), "i64"}, "_dp", "_i", 1, 0, "_rp"},
-						[]any{"_i8", "i64", "l.add", "_i", 8},
-					},
-					[]any{alSym("j"), "_sh", []any{"_i8"}},
-				},
-				[]any{
-					"_th",
-					[]any{[]any{"_ti", "i64"}},
-					[]any{[]any{"_c2", "b1", "l.lt", "_ti", "_nv"}},
-					[]any{alSym("b"), "_c2", "_tb", nil, "_j", []any{alSym("a3")}},
-				},
-				[]any{
-					"_tb",
-					nil,
-					[]any{
-						[]any{nil, nil, "l.storex", []any{alSym("ty"), "i8"}, "_dp", "_ti", 1, 0, "_b8"},
-						[]any{"_t1", "i64", "l.add", "_ti", 1},
-					},
-					[]any{alSym("j"), "_th", []any{"_t1"}},
-				},
-			},
+		return xaBeLeafRwR17P(
+			"((dw vb a1)(db >> dw 3)(dp i2p db)(bw vb a2)(bv >>s bw 3)(b8 t8 bv)(rp * bv km01)(nw vb a3)(nv >>s nw 3)(l8 - nv 8))(j sh (0))((sh (i)((c1 <= i l8))(b c1 sb nil th (i)))(sb nil((nil st64 dp i rp)(i8 + i 8))(j sh (i8)))(th (ti)((c2 < ti nv))(b c2 tb nil _j (a3)))(tb nil((nil st8 dp ti b8)(t1 + ti 1))(j th (t1))))",
 			nil,
-		}
+		)
 	} else if ((alEqual(rs, "rt_ffi_memcpy") &&
 			(na == 4) &&
 			alTruthy(xaBeLeafRwR17SpanOkP(nth(0, avs), z0, nth(2, avs))) &&
@@ -3321,115 +3473,159 @@ func xaBeLeafRwR17Spec(ref any, an any, bn any, rs any, args any, avs any, pre a
 			alTruthy(xaBeLeafRwR17SpanOkP(nth(0, avs), nth(1, avs), nth(4, avs))) &&
 			alTruthy(xaBeLeafRwR17SpanOkP(nth(2, avs), nth(3, avs), nth(4, avs))))) {
 		catP := (na == 6)
-		return []any{
-			func() any {
-				if alTruthy(catP) {
-					return []any{
-						[]any{"_dw", "i64", "l.val.bits", alSym("a1")},
-						[]any{"_db", "i64", "l.shr", "_dw", 3},
-						[]any{"_do", "i64", "l.val.bits", alSym("a2")},
-						[]any{"_dv", "i64", "l.sar", "_do", 3},
-						[]any{"_da", "i64", "l.add", "_db", "_dv"},
-						[]any{"_dp", "ptr", "l.i64.to.ptr", "_da"},
-						[]any{"_sw", "i64", "l.val.bits", alSym("a3")},
-						[]any{"_sb", "i64", "l.shr", "_sw", 3},
-						[]any{"_so", "i64", "l.val.bits", alSym("a4")},
-						[]any{"_sv", "i64", "l.sar", "_so", 3},
-						[]any{"_sa", "i64", "l.add", "_sb", "_sv"},
-						[]any{"_sp", "ptr", "l.i64.to.ptr", "_sa"},
-						[]any{"_nw", "i64", "l.val.bits", alSym("a5")},
-						[]any{"_nv", "i64", "l.sar", "_nw", 3},
-						[]any{"_l8", "i64", "l.sub", "_nv", 8},
-					}
-				} else {
-					return []any{
-						[]any{"_dw", "i64", "l.val.bits", alSym("a1")},
-						[]any{"_db", "i64", "l.shr", "_dw", 3},
-						[]any{"_dp", "ptr", "l.i64.to.ptr", "_db"},
-						[]any{"_sw", "i64", "l.val.bits", alSym("a2")},
-						[]any{"_sb", "i64", "l.shr", "_sw", 3},
-						[]any{"_sp", "ptr", "l.i64.to.ptr", "_sb"},
-						[]any{"_nw", "i64", "l.val.bits", alSym("a3")},
-						[]any{"_nv", "i64", "l.sar", "_nw", 3},
-						[]any{"_l8", "i64", "l.sub", "_nv", 8},
-					}
-				}
-			}(),
-			[]any{alSym("j"), "_sh", []any{0}},
-			func() any {
-				if alTruthy(catP) {
-					return []any{
-						[]any{
-							"_sh",
-							[]any{[]any{"_i", "i64"}},
-							[]any{[]any{"_c1", "b1", "l.le", "_i", "_l8"}},
-							[]any{alSym("b"), "_c1", "_sb", nil, "_th", []any{"_i"}},
-						},
-						[]any{
-							"_sb",
-							nil,
-							[]any{
-								[]any{"_w", "i64", "l.loadx", []any{alSym("ty"), "i64"}, "_sp", "_i", 1, 0},
-								[]any{nil, nil, "l.storex", []any{alSym("ty"), "i64"}, "_dp", "_i", 1, 0, "_w"},
-								[]any{"_i8", "i64", "l.add", "_i", 8},
-							},
-							[]any{alSym("j"), "_sh", []any{"_i8"}},
-						},
-						[]any{
-							"_th",
-							[]any{[]any{"_ti", "i64"}},
-							[]any{[]any{"_c2", "b1", "l.lt", "_ti", "_nv"}},
-							[]any{alSym("b"), "_c2", "_tb", nil, "_j", []any{alSym("a5")}},
-						},
-						[]any{
-							"_tb",
-							nil,
-							[]any{
-								[]any{"_b8", "i8", "l.loadx", []any{alSym("ty"), "i8"}, "_sp", "_ti", 1, 0},
-								[]any{nil, nil, "l.storex", []any{alSym("ty"), "i8"}, "_dp", "_ti", 1, 0, "_b8"},
-								[]any{"_t1", "i64", "l.add", "_ti", 1},
-							},
-							[]any{alSym("j"), "_th", []any{"_t1"}},
-						},
-					}
-				} else {
-					return []any{
-						[]any{
-							"_sh",
-							[]any{[]any{"_i", "i64"}},
-							[]any{[]any{"_c1", "b1", "l.le", "_i", "_l8"}},
-							[]any{alSym("b"), "_c1", "_sb", nil, "_th", []any{"_i"}},
-						},
-						[]any{
-							"_sb",
-							nil,
-							[]any{
-								[]any{"_w", "i64", "l.loadx", []any{alSym("ty"), "i64"}, "_sp", "_i", 1, 0},
-								[]any{nil, nil, "l.storex", []any{alSym("ty"), "i64"}, "_dp", "_i", 1, 0, "_w"},
-								[]any{"_i8", "i64", "l.add", "_i", 8},
-							},
-							[]any{alSym("j"), "_sh", []any{"_i8"}},
-						},
-						[]any{
-							"_th",
-							[]any{[]any{"_ti", "i64"}},
-							[]any{[]any{"_c2", "b1", "l.lt", "_ti", "_nv"}},
-							[]any{alSym("b"), "_c2", "_tb", nil, "_j", []any{alSym("a3")}},
-						},
-						[]any{
-							"_tb",
-							nil,
-							[]any{
-								[]any{"_b8", "i8", "l.loadx", []any{alSym("ty"), "i8"}, "_sp", "_ti", 1, 0},
-								[]any{nil, nil, "l.storex", []any{alSym("ty"), "i8"}, "_dp", "_ti", 1, 0, "_b8"},
-								[]any{"_t1", "i64", "l.add", "_ti", 1},
-							},
-							[]any{alSym("j"), "_th", []any{"_t1"}},
-						},
-					}
-				}
-			}(),
+		return xaBeLeafRwR17P(
+			alCat(func() any { if alTruthy(catP) { return "((dw vb a1)(db >> dw 3)(do vb a2)(dv >>s do 3)(da + db dv)(dp i2p da)(sw vb a3)(sb >> sw 3)(so vb a4)(sv >>s so 3)(sa + sb sv)(sp i2p sa)(nw vb a5)(nv >>s nw 3)(l8 - nv 8))" }; return "((dw vb a1)(db >> dw 3)(dp i2p db)(sw vb a2)(sb >> sw 3)(sp i2p sb)(nw vb a3)(nv >>s nw 3)(l8 - nv 8))" }(), "(j sh (0))((sh (i)((c1 <= i l8))(b c1 sb nil th (i)))(sb nil((w ld64 sp i)(nil st64 dp i w)(i8 + i 8))(j sh (i8)))(th (ti)((c2 < ti nv))(b c2 tb nil _j (", func() any { if alTruthy(catP) { return "a5" }; return "a3" }(), ")))(tb nil((b8 ld8 sp ti)(nil st8 dp ti b8)(t1 + ti 1))(j th (t1))))"),
 			nil,
+		)
+	} else {
+		return xaBeLeafRwR17SpecB(ref, an, bn, rs, args, avs, pse)
+	}
+}
+
+// Generate one XXH64 stripe round (`m-p = nil`) or lane-merge round (`m-p = t`) template string for lane `j`.
+func xaBeLeafRwR17XxhS(mP any, j any, a any) any {
+	k := alStr(j)
+	if alTruthy(mP) {
+		return alCat("(t", k, " * v", k, " kp2)(u", k, "c rol t", k, " 31)(u", k, " * u", k, "c kp1)(x", k, " ^ ", a, " u", k, ")(y", k, " * x", k, " kp1)(z", k, " + y", k, " kp4)")
+	} else {
+		return alCat("(w", k, " ld64 pp si 1 ", alStr(a), ")(m", k, " * w", k, " kp2)(q", k, " + v", k, " m", k, ")(r", k, " rol q", k, " 31)(n", k, " * r", k, " kp1)")
+	}
+}
+
+// Exact upstream XXH64 R17 template (`rt_ffi_xxh64`, 4-lane stripe + 8/4/1 tail + avalanche).
+func xaBeLeafRwR17Xxh64(rawSeedP any) any {
+	return xaBeLeafRwR17P(
+		alCat(func() any { if alTruthy(rawSeedP) { return "((pw vb a1)(pb >> pw 3)(pp i2p pb)(nw vb a2)(nv >>s nw 3))(j kj (a3))(" }; return "((pw vb a1)(pb >> pw 3)(pp i2p pb)(nw vb a2)(nv >>s nw 3)(kw vb a3)(kt & kw 7)(kf == kt 0))(b kf kfx nil kcl nil)((kfx nil((k0 >>s kw 3))(j kj (k0)))(kcl nil((k1 crti (sym rt_w1d_val_to_low_u64) a3))(j kj (k1))(\"cold\"))" }(), "(kj (kv)((g32 >= nv 32))(b g32 s0 nil sm nil))(s0 nil((v1a + kv kp1)(v10 + v1a kp2)(v20 + kv kp2)(v40 - kv kp1)(l32 - nv 32))(j sl (0 v10 v20 kv v40)))(sl (si v1 v2 v3 v4)((sc <= si l32))(b sc sb nil sd nil))(sb nil(", xaBeLeafRwR17XxhS(nil, 1, 0), xaBeLeafRwR17XxhS(nil, 2, 8), xaBeLeafRwR17XxhS(nil, 3, 16), xaBeLeafRwR17XxhS(nil, 4, 24), "(si2 + si 32))(j sl (si2 n1 n2 n3 n4)))(sd nil((c1 rol v1 1)(c2 rol v2 7)(c3 rol v3 12)(c4 rol v4 18)(h0a + c1 c2)(h0b + c3 c4)(h00 + h0a h0b)", xaBeLeafRwR17XxhS(true, 1, "h00"), xaBeLeafRwR17XxhS(true, 2, "z1"), xaBeLeafRwR17XxhS(true, 3, "z2"), xaBeLeafRwR17XxhS(true, 4, "z3"), ")(j ta (si z4)))(sm nil((hs + kv kp5))(j ta (0 hs)))(ta (ti h0)((h1 + h0 nv)(l8 - nv 8))(j t8h (ti h1)))(t8h (i8 h8)((c8 <= i8 l8))(b c8 t8b nil t4 nil))(t8b nil((w8 ld64 pp i8)(p8 * w8 kp2)(q8 rol p8 31)(k8 * q8 kp1)(x8 ^ h8 k8)(d8 rol x8 27)(e8 * d8 kp1)(h8n + e8 kp4)(i8n + i8 8))(j t8h (i8n h8n)))(t4 nil((l4 - nv 4)(c40 <= i8 l4))(b c40 t4b nil t1h (i8 h8)))(t4b nil((w40 ld32 pp i8)(w4z z64 w40)(k4 * w4z kp1)(x40 ^ h8 k4)(d4 rol x40 23)(e4 * d4 kp2)(h4n + e4 kp3)(i4n + i8 4))(j t1h (i4n h4n)))(t1h (i1 h1a)((c10 < i1 nv))(b c10 t1b nil av nil))(t1b nil((b10 ld8 pp i1)(b1z z64 b10)(k10 * b1z kp5)(x10 ^ h1a k10)(d1 rol x10 11)(h1n * d1 kp1)(i1n + i1 1))(j t1h (i1n h1n)))(av nil((av1 >> h1a 33)(av2 ^ h1a av1)(av3 * av2 kp2)(av4 >> av3 29)(av5 ^ av3 av4)(av6 * av5 kp3)(av7 >> av6 32)(hf ^ av6 av7)(rv crt (sym rt_w1d_u64_to_val) hf))(j _j (rv))))"),
+		nil,
+	)
+}
+
+// R17 template builder for LEB128/ZigZag read (`zz-p = nil/t`) and write (`zz-p = nil/t`).
+func xaBeLeafRwR17ReadLeb(zzP any, pse any) any {
+	return xaBeLeafRwR17P(
+		alCat(pse, "(ow vb a4)(ob >> ow 3)(fw vb a5)(fv >>s fw 3)(oa + ob fv)(op i2p oa)(ce >= sv ev))(b ce er nil f0 nil)((er nil((m1 hc -1))(j _j (m1)))(f0 nil((b0 ld8 pp sv)(z0 z64 b0)(c0 < z0 128)(p1 + sv 1))(b c0 st (z0 p1) lp0 nil))(lp0 nil((q0 & z0 127))(j lh (p1 q0 7)))(lh (p ac sh)((cs < sh 63))(b cs lb nil b9c nil))(lb nil((cp >= p ev))(b cp er nil lb2 nil))(lb2 nil((bi ld8 pp p)(bz z64 bi)(p2 + p 1)(bm & bz 127)(bs << bm sh)(q2 bor ac bs)(hi & bz 128)(cd == hi 0)(sh2 + sh 7))(b cd st (q2 p2) lh (p2 q2 sh2)))(b9c nil((cp9 >= p ev))(b cp9 er nil b9 nil))(b9 nil((b98 ld8 pp p)(b9z z64 b98)(ov9 u> b9z 1)(b9s << b9z 63)(q9 bor ac b9s)(p9 + p 1))(b ov9 er nil st (q9 p9)))", func() any { if alTruthy(zzP) { return "(st (rv0 rp)((zs >> rv0 1)(za & rv0 1)(zn neg za)(zv ^ zs zn)(nil st64m op 0 zv)(rs << rp 3)(rw fw rs))(j _j (rw))))" }; return "(st (rv0 rp)((nil st64m op 0 rv0)(rs << rp 3)(rw fw rs))(j _j (rw))))" }()),
+		nil,
+	)
+}
+
+// Build R17 LEB128/ZigZag write template string (`zz-p` = zigzag, `raw-u-p` = untagged `raw-u64-mod` input).
+func xaBeLeafRwR17WriteLeb(zzP any, rawUP any, pse any) any {
+	return xaBeLeafRwR17P(
+		alCat(pse, func() any {
+			if alTruthy(zzP) {
+				return "(vw vb a4)(vs >>s vw 3)(vl << vs 1)(vr >>s vs 63)(u0 ^ vl vr)(ce >= sv ev))"
+			} else if alTruthy(rawUP) {
+				return "(u0 + a4 0)(ce >= sv ev))"
+			} else {
+				return "(vw vb a4)(u0 >> vw 3)(ce >= sv ev))"
+			}
+		}(), "(b ce er nil f0 nil)((er nil((m1 hc -1))(j _j (m1)))(f0 nil((c1 u< u0 128))(b c1 f1 nil ch (u0 1)))(f1 nil((b0 t8 u0)(nil st8 pp sv b0)(p1 + sv 1)(s1 << p1 3)(w1 fw s1))(j _j (w1)))(ch (tt nd)((ct u>= tt 128))(b ct cb nil ck nil))(cb nil((t2 >> tt 7)(n2 + nd 1))(j ch (t2 n2)))(ck nil((pe + sv nd)(ov > pe ev))(b ov er nil wh (sv u0)))(wh (wp wv)((cw2 u>= wv 128))(b cw2 wb nil wd nil))(wb nil((wm & wv 127)(wo bor wm 128)(w8 t8 wo)(nil st8 pp wp w8)(wp2 + wp 1)(wv2 >> wv 7))(j wh (wp2 wv2)))(wd nil((wf8 t8 wv)(nil st8 pp wp wf8)(wpf + wp 1)(ws << wpf 3)(ww fw ws))(j _j (ww))))"),
+		nil,
+	)
+}
+
+// Second half of R17 specs (XXH64, JSON WS/special SWAR, `.rodata` span_eq, LEB128/ZigZag read/write).
+func xaBeLeafRwR17SpecB(ref any, an any, bn any, rs any, args any, avs any, pse any) any {
+	z0 := xaBeLeafIvConst(0)
+	na := xaListLen(args)
+	if (alEqual(rs, "rt_ffi_xxh64") &&
+		(na == 4) &&
+		alTruthy(xaBeLeafRwR17SpanOkP(nth(0, avs), z0, nth(1, avs)))) {
+		sn := xaBeLeafRwVname(nth(3, args))
+		stg := func() any { if alTruthy(sn) { return alGet(alGet(ref, "tags"), sn) }; return nil }()
+		rawP := alAnd(
+			sn,
+			func() any {
+				return (alEqual(xaBeLeafRwTy(ref, sn), "i64") && alEqual(stg, "raw-u64-mod"))
+			},
+		)
+		ok := alOr(
+			rawP,
+			func() any {
+				return alOr(
+					alAnd(vecp(nth(2, avs)), func() any { return xaBeLeafIvZ(nth(2, avs)) }),
+					func() any {
+						return (alEqual(stg, "tagged-60-unsigned") || alEqual(stg, "tagged-61-signed"))
+					},
+				)
+			},
+		)
+		if alTruthy(ok) {
+			return xaBeLeafRwR17Xxh64(rawP)
+		} else {
+			return nil
+		}
+	} else if (alEqual(rs, "rt_ffi_skip_json_ws") &&
+		(na == 4) &&
+		alTruthy(xaBeLeafRwR17SpanOkP(nth(0, avs), z0, nth(2, avs))) &&
+		alTruthy(xaBeLeafRwR17FixInP(nth(1, avs), 0, xaBeLeafIvSmax())) &&
+		alTruthy(xaBeLeafRwR17LeDomP(ref, an, bn, nth(2, args), nth(3, args)))) {
+		return xaBeLeafRwR17P(
+			alCat(pse, ")(j h (sv))((h (i)((c < i ev))(b c b nil d nil))(b nil((b8 ld8 pp i)(bz z64 b8)(cg > bz 32))(b cg d nil b2 nil))(b2 nil((sh >> 4294977024 bz)(m & sh 1)(cw != m 0)(i1 + i 1))(b cw h (i1) d nil))(d nil((fs << i 3)(f fw fs))(j _j (f))))"),
+			nil,
+		)
+	} else if (alEqual(rs, "rt_ffi_find_json_special") &&
+		(na == 4) &&
+		alTruthy(xaBeLeafRwR17SpanOkP(nth(0, avs), z0, nth(2, avs))) &&
+		alTruthy(xaBeLeafRwR17FixInP(nth(1, avs), 0, xaBeLeafIvSmax())) &&
+		alTruthy(xaBeLeafRwR17LeDomP(ref, an, bn, nth(2, args), nth(3, args)))) {
+		return xaBeLeafRwR17P(
+			alCat(pse, "(l8 - ev 8))(j sh (sv))((sh (i)((c1 <= i l8))(b c1 sb nil th (i)))(sb nil((w ld64 pp i)(q ^ w 2459565876494606882)(b ^ w 6655295901103053916)(w0 - w 2314885530818453536)(lo bor w w0)(q1 - q km01)(nq ~ q)(mq & q1 nq)(b1 - b km01)(nb ~ b)(mb & b1 nb)(m0 bor mq mb)(m1 bor lo m0)(m & m1 km80)(cm != m 0))(b cm ht nil sn nil))(ht nil((tz ctz m)(by >> tz 3)(fi + i by)(fs << fi 3)(f fw fs))(j _j (f)))(sn nil((i8 + i 8))(j sh (i8)))(th (ti)((c2 < ti ev))(b c2 tb nil ms nil))(tb nil((b8 ld8 pp ti)(bz z64 b8)(bd - bz 32)(s1 u> bd 95))(b s1 h2 nil tb2 nil))(tb2 nil((s3 == bz 34))(b s3 h2 nil tb3 nil))(tb3 nil((s4 == bz 92))(b s4 h2 nil tn nil))(h2 nil((ts << ti 3)(tw fw ts))(j _j (tw)))(tn nil((t1 + ti 1))(j th (t1)))(ms nil((es << ev 3)(ew2 fw es))(j _j (ew2))))"),
+			nil,
+		)
+	} else if (alEqual(rs, "rt_ffi_span_eq") && (na == 4)) {
+		ro := alGet(ref, "ro")
+		hi := func() any { if mapp(ro) { return xaBeLeafRwDop(ref, xaBeLeafRwVname(nth(3, args)), "h.const") }; return nil }()
+		a0 := func() any { if (alTruthy(hi) && alEqual(xaBeLeafRwDty(hi), "val")) { return xaBeLeafRwArg(hi, 0) }; return nil }()
+		re := func() any { if (pairp(a0) && alEq(alHead(a0), alSym("imm-data")) && alHas(ro, alStr(nth(1, a0)))) { return alGet(ro, alStr(nth(1, a0))) }; return nil }()
+		sl := func() any { if (alTruthy(re) && alEq(alHead(re), alSym("str"))) { return nth(1, re) }; return nil }()
+		if (alTruthy(sl) &&
+			alTruthy(xaBeLeafRwR17SpanOkP(nth(0, avs), nth(1, avs), xaBeLeafIvConst((sl * 8))))) {
+			return xaBeLeafRwR17P(
+				alCat("((pw vb a1)(pb >> pw 3)(ow vb a2)(ov >>s ow 3)(pa + pb ov)(pp i2p pa))(j h (0))((h (i)((c < i ", alStr(sl), "))(b c b nil eq nil))(b nil((x1 ld8 pp i)(z1 z64 x1)(x2 ld8 a3 i 1 14)(z2 z64 x2)(ce == z1 z2))(b ce n nil nq nil))(n nil((i1 + i 1))(j h (i1)))(eq nil((vt hc t))(j _j (vt)))(nq nil((vn hc nil))(j _j (vn))))"),
+				nil,
+			)
+		} else {
+			return nil
+		}
+	} else if ((alEqual(rs, "rt_ffi_read_leb128_to") || alEqual(rs, "rt_ffi_read_zigzag_to")) &&
+		(na == 6) &&
+		alTruthy(xaBeLeafRwR17SpanOkP(nth(0, avs), z0, nth(2, avs))) &&
+		alTruthy(xaBeLeafRwR17FixInP(nth(1, avs), 0, xaBeLeafIvSmax())) &&
+		alTruthy(xaBeLeafRwR17LeDomP(ref, an, bn, nth(2, args), nth(3, args))) &&
+		alTruthy(xaBeLeafRwR17SpanOkP(nth(3, avs), nth(4, avs), xaBeLeafIvConst(64)))) {
+		return xaBeLeafRwR17ReadLeb(alEqual(rs, "rt_ffi_read_zigzag_to"), pse)
+	} else if ((alEqual(rs, "rt_ffi_write_leb128") || alEqual(rs, "rt_ffi_write_zigzag")) &&
+		(na == 5) &&
+		alTruthy(xaBeLeafRwR17SpanOkP(nth(0, avs), z0, nth(2, avs))) &&
+		alTruthy(xaBeLeafRwR17FixInP(nth(1, avs), 0, xaBeLeafIvSmax())) &&
+		alTruthy(xaBeLeafRwR17LeDomP(ref, an, bn, nth(2, args), nth(3, args)))) {
+		zzP := alEqual(rs, "rt_ffi_write_zigzag")
+		vn := xaBeLeafRwVname(nth(4, args))
+		rawP := alAnd(
+			(!alTruthy(zzP)),
+			func() any {
+				return alAnd(
+					vn,
+					func() any {
+						return (alEqual(xaBeLeafRwTy(ref, vn), "i64") && alEqual(alGet(alGet(ref, "tags"), vn), "raw-u64-mod"))
+					},
+				)
+			},
+		)
+		vok := func() any {
+			if alTruthy(zzP) {
+				return alAnd(vecp(nth(3, avs)), func() any { return xaBeLeafIvZ(nth(3, avs)) })
+			} else if alTruthy(rawP) {
+				return true
+			} else {
+				return xaBeLeafRwR17FixInP(nth(3, avs), 0, xaBeLeafIvSmax())
+			}
+		}()
+		if alTruthy(vok) {
+			return xaBeLeafRwR17WriteLeb(zzP, rawP, pse)
+		} else {
+			return nil
 		}
 	} else {
 		return nil
@@ -3515,6 +3711,24 @@ func xaBeLeafRwR17LeWalk(ref any, cfg any, idom any, bi any, sk any, ek any, ns 
 	}
 }
 
+// True when runtime symbol `rs` is one of the 14 pure borrowed-slice FFI routines expanded by R17.
+func xaBeLeafRwR17SymP(rs any) any {
+	return (alEqual(rs, "rt_ffi_crc32c") ||
+		alEqual(rs, "rt_ffi_find_byte") ||
+		alEqual(rs, "rt_ffi_memeq") ||
+		alEqual(rs, "rt_ffi_memset") ||
+		alEqual(rs, "rt_ffi_memcpy") ||
+		alEqual(rs, "rt_ffi_copy_at") ||
+		alEqual(rs, "rt_ffi_xxh64") ||
+		alEqual(rs, "rt_ffi_skip_json_ws") ||
+		alEqual(rs, "rt_ffi_find_json_special") ||
+		alEqual(rs, "rt_ffi_span_eq") ||
+		alEqual(rs, "rt_ffi_read_leb128_to") ||
+		alEqual(rs, "rt_ffi_read_zigzag_to") ||
+		alEqual(rs, "rt_ffi_write_leb128") ||
+		alEqual(rs, "rt_ffi_write_zigzag"))
+}
+
 // (R17) Checked borrowed-slice FFI call expansion for `dn = (call.rt (sym rt_ffi_*) ...)`.
 func xaBeLeafRwR17(ref any, dn any) any {
 	d := xaBeLeafRwDef(ref, dn)
@@ -3534,17 +3748,7 @@ func xaBeLeafRwR17(ref any, dn any) any {
 		}(),
 	)
 	if (!(alTruthy(capOk) &&
-		alTruthy(xaBeX64LeafInP(
-			rs,
-			[]any{
-				"rt_ffi_crc32c",
-				"rt_ffi_find_byte",
-				"rt_ffi_memeq",
-				"rt_ffi_memset",
-				"rt_ffi_memcpy",
-				"rt_ffi_copy_at",
-			},
-		)) &&
+		alTruthy(xaBeLeafRwR17SymP(rs)) &&
 		((!(alEqual(rs, "rt_ffi_crc32c"))) || alTruthy(alGet(ref, "crc-ok"))))) {
 		return alSym("fail")
 	} else {
