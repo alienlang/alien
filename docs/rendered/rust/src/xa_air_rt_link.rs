@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 118 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 119 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -134,15 +134,15 @@ pub fn xa_air_rt_full_data_forms_pal(pal: Val) -> Val {
     )
 }
 
-/// Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w2s/w2p/pal routine lists (eager or lazy).
+/// Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w1s/w2s/w2p/pal routine lists (eager or lazy).
 // local
-fn xa_air_rt_full_merged_forms_with(w1n_rs: Val, w1d_rs: Val, w2s_rs: Val, w2p_rs: Val, pal_rs: Val) -> Val {
+fn xa_air_rt_full_merged_forms_with(w1n_rs: Val, w1d_rs: Val, w1s_rs: Val, w2s_rs: Val, w2p_rs: Val, pal_rs: Val) -> Val {
     let dlist = xa_air_rt_full_data_forms();
     let routine_lists = vec![
         xa_air_rt_core_routines(),
         w1n_rs,
         w1d_rs,
-        xa_air_rt_w1s_routines(),
+        w1s_rs,
         xa_air_rt_w1f_routines(),
         xa_air_rt_w1u_routines(),
         w2s_rs,
@@ -155,12 +155,12 @@ fn xa_air_rt_full_merged_forms_with(w1n_rs: Val, w1d_rs: Val, w2s_rs: Val, w2p_r
 
 /// Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
 pub fn xa_air_rt_full_merged_forms() -> Val {
-    xa_air_rt_full_merged_forms_with(xa_air_rt_w1n_routines(), xa_air_rt_w1d_routines(), xa_air_rt_w2s_routines(), xa_air_rt_w2p_routines(), xa_air_rt_pal_routines())
+    xa_air_rt_full_merged_forms_with(xa_air_rt_w1n_routines(), xa_air_rt_w1d_routines(), xa_air_rt_w1s_routines(), xa_air_rt_w2s_routines(), xa_air_rt_w2p_routines(), xa_air_rt_pal_routines())
 }
 
-/// Lazy variant keeping w1_num, w1_data_{bytes,aead}, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
+/// Lazy variant keeping w1_num, w1_data, w1_sys, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
 pub fn xa_air_rt_full_merged_forms_lazy() -> Val {
-    xa_air_rt_full_merged_forms_with(xa_air_rt_w1n_routines_lazy(), xa_air_rt_w1d_routines_lazy(), xa_air_rt_w2s_routines_lazy(), xa_air_rt_w2p_routines_lazy(), xa_air_rt_pal_routines_lazy())
+    xa_air_rt_full_merged_forms_with(xa_air_rt_w1n_routines_lazy(), xa_air_rt_w1d_routines_lazy(), xa_air_rt_w1s_routines_lazy(), xa_air_rt_w2s_routines_lazy(), xa_air_rt_w2p_routines_lazy(), xa_air_rt_pal_routines_lazy())
 }
 
 /// Adds the arch-specific hand-assembled trampolines (GC, closure call, try/unwind, clone, JIT, longjmp) to a label map.
@@ -239,7 +239,7 @@ fn xa_air_rt_full_merged_forms_for_opt(target: Val, lazy_p: Val) -> Val {
             (if al_truthy(&(lazy_p)) { xa_air_rt_w1d_routines_lazy() } else { xa_air_rt_w1d_routines() }),
             xa_air_rt_w1d_aead_nonx64_stubs(),
             xa_air_rt_w1d_modexp_nonx64_stubs(),
-            xa_air_rt_w1s_routines(),
+            (if al_truthy(&(lazy_p)) { xa_air_rt_w1s_routines_lazy() } else { xa_air_rt_w1s_routines() }),
             xa_air_rt_w1f_routines(),
             xa_air_rt_w1u_routines(),
             (if al_truthy(&(lazy_p)) { xa_air_rt_w2s_routines_lazy() } else { xa_air_rt_w2s_routines() }),
@@ -1421,8 +1421,9 @@ pub fn xa_air_rt_raw_build_maps(forms: Val, body_m: Val, alias_m: Val, sigs: Val
     vec![nth(0, r), nth(1, r), nth(2, r), nth(3, r)]
 }
 
-/// Computes transitive reachability directly on raw Alien-S v2 routine bodies before lowering.
-pub fn xa_air_rt_raw_worklist(wl: Val, visited: Val, alias_m: Val, body_m: Val, target: Val, bclo_tbl: Val) -> Val {
+/// Tail worklist helper threading the lazy-expansion table cache across reachable raw routines.
+// local
+fn xa_air_rt_raw_worklist_loop(wl: Val, visited: Val, alias_m: Val, body_m: Val, target: Val, bclo_tbl: Val, cache: Val) -> Val {
     if wl.is_none() {
         visited
     } else {
@@ -1430,23 +1431,29 @@ pub fn xa_air_rt_raw_worklist(wl: Val, visited: Val, alias_m: Val, body_m: Val, 
         let rest = tail(wl);
         let ch = (if stringp(sym_2) { xa_sb_get(sym_2, alias_m) } else { None });
         if ch.is_none() {
-            xa_air_rt_raw_worklist(rest, visited, alias_m, body_m, target, bclo_tbl)
+            xa_air_rt_raw_worklist_loop(rest, visited, alias_m, body_m, target, bclo_tbl, cache)
         } else {
             let cname = tail(ch);
             if (!((xa_sb_get(cname, visited)).is_none())) {
-                xa_air_rt_raw_worklist(rest, visited, alias_m, body_m, target, bclo_tbl)
+                xa_air_rt_raw_worklist_loop(rest, visited, alias_m, body_m, target, bclo_tbl, cache)
             } else {
                 let visited1 = xa_sb_put(cname, true, visited);
                 let bh = xa_sb_get(cname, body_m);
-                let refs = if bh.is_none() {
-                    None
+                if bh.is_none() {
+                    xa_air_rt_raw_worklist_loop(rest, visited1, alias_m, body_m, target, bclo_tbl, cache)
                 } else {
-                    xa_air_rt_raw_scan_body(xa_air_rt_w1n_expand_lazy_body(tail(bh)), target, bclo_tbl, None)
-                };
-                xa_air_rt_raw_worklist(xa_rev_prepend(refs, rest), visited1, alias_m, body_m, target, bclo_tbl)
+                    let bc = xa_air_rt_w1n_expand_lazy_body_cached(tail(bh), cache);
+                    let refs = xa_air_rt_raw_scan_body(head(bc), target, bclo_tbl, None);
+                    xa_air_rt_raw_worklist_loop(xa_rev_prepend(refs, rest), visited1, alias_m, body_m, target, bclo_tbl, tail(bc))
+                }
             }
         }
     }
+}
+
+/// Computes transitive reachability directly on raw Alien-S v2 routine bodies before lowering.
+pub fn xa_air_rt_raw_worklist(wl: Val, visited: Val, alias_m: Val, body_m: Val, target: Val, bclo_tbl: Val) -> Val {
+    xa_air_rt_raw_worklist_loop(wl, visited, alias_m, body_m, target, bclo_tbl, None)
 }
 
 /// Keeps all static data forms and only the reachable raw routine forms selected by pre-lowering tree shaking.

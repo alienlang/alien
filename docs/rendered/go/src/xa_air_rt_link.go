@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 118 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 119 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -274,15 +274,15 @@ func xaAirRtFullDataFormsPal(pal any) any {
 	)
 }
 
-// Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w2s/w2p/pal routine lists (eager or lazy).
+// Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w1s/w2s/w2p/pal routine lists (eager or lazy).
 // local
-func xaAirRtFullMergedFormsWith(w1nRs any, w1dRs any, w2sRs any, w2pRs any, palRs any) any {
+func xaAirRtFullMergedFormsWith(w1nRs any, w1dRs any, w1sRs any, w2sRs any, w2pRs any, palRs any) any {
 	dlist := xaAirRtFullDataForms()
 	routineLists := []any{
 		xaAirRtCoreRoutines(),
 		w1nRs,
 		w1dRs,
-		xaAirRtW1sRoutines(),
+		w1sRs,
 		xaAirRtW1fRoutines(),
 		xaAirRtW1uRoutines(),
 		w2sRs,
@@ -298,17 +298,19 @@ func xaAirRtFullMergedForms() any {
 	return xaAirRtFullMergedFormsWith(
 		xaAirRtW1nRoutines(),
 		xaAirRtW1dRoutines(),
+		xaAirRtW1sRoutines(),
 		xaAirRtW2sRoutines(),
 		xaAirRtW2pRoutines(),
 		xaAirRtPalRoutines(),
 	)
 }
 
-// Lazy variant keeping w1_num, w1_data_{bytes,aead}, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
+// Lazy variant keeping w1_num, w1_data, w1_sys, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
 func xaAirRtFullMergedFormsLazy() any {
 	return xaAirRtFullMergedFormsWith(
 		xaAirRtW1nRoutinesLazy(),
 		xaAirRtW1dRoutinesLazy(),
+		xaAirRtW1sRoutinesLazy(),
 		xaAirRtW2sRoutinesLazy(),
 		xaAirRtW2pRoutinesLazy(),
 		xaAirRtPalRoutinesLazy(),
@@ -383,7 +385,7 @@ func xaAirRtFullMergedFormsForOpt(target any, lazyP any) any {
 			func() any { if alTruthy(lazyP) { return xaAirRtW1dRoutinesLazy() }; return xaAirRtW1dRoutines() }(),
 			xaAirRtW1dAeadNonx64Stubs(),
 			xaAirRtW1dModexpNonx64Stubs(),
-			xaAirRtW1sRoutines(),
+			func() any { if alTruthy(lazyP) { return xaAirRtW1sRoutinesLazy() }; return xaAirRtW1sRoutines() }(),
 			xaAirRtW1fRoutines(),
 			xaAirRtW1uRoutines(),
 			func() any { if alTruthy(lazyP) { return xaAirRtW2sRoutinesLazy() }; return xaAirRtW2sRoutines() }(),
@@ -1641,8 +1643,9 @@ func xaAirRtRawBuildMaps(forms any, bodyM any, aliasM any, sigs any, errAcc any)
 	return []any{nth(0, r), nth(1, r), nth(2, r), nth(3, r)}
 }
 
-// Computes transitive reachability directly on raw Alien-S v2 routine bodies before lowering.
-func xaAirRtRawWorklist(wl any, visited any, aliasM any, bodyM any, target any, bcloTbl any) any {
+// Tail worklist helper threading the lazy-expansion table cache across reachable raw routines.
+// local
+func xaAirRtRawWorklistLoop(wl any, visited any, aliasM any, bodyM any, target any, bcloTbl any, cache any) any {
 	if (wl == nil) {
 		return visited
 	} else {
@@ -1650,19 +1653,37 @@ func xaAirRtRawWorklist(wl any, visited any, aliasM any, bodyM any, target any, 
 		rest := alTail(wl)
 		ch := func() any { if stringp(sym) { return xaSbGet(sym, aliasM) }; return nil }()
 		if (ch == nil) {
-			return xaAirRtRawWorklist(rest, visited, aliasM, bodyM, target, bcloTbl)
+			return xaAirRtRawWorklistLoop(rest, visited, aliasM, bodyM, target, bcloTbl, cache)
 		} else {
 			cname := alTail(ch)
 			if (!(xaSbGet(cname, visited) == nil)) {
-				return xaAirRtRawWorklist(rest, visited, aliasM, bodyM, target, bcloTbl)
+				return xaAirRtRawWorklistLoop(rest, visited, aliasM, bodyM, target, bcloTbl, cache)
 			} else {
 				visited1 := xaSbPut(cname, true, visited)
 				bh := xaSbGet(cname, bodyM)
-				refs := func() any { if (bh == nil) { return nil }; return xaAirRtRawScanBody(xaAirRtW1nExpandLazyBody(alTail(bh)), target, bcloTbl, nil) }()
-				return xaAirRtRawWorklist(xaRevPrepend(refs, rest), visited1, aliasM, bodyM, target, bcloTbl)
+				if (bh == nil) {
+					return xaAirRtRawWorklistLoop(rest, visited1, aliasM, bodyM, target, bcloTbl, cache)
+				} else {
+					bc := xaAirRtW1nExpandLazyBodyCached(alTail(bh), cache)
+					refs := xaAirRtRawScanBody(alHead(bc), target, bcloTbl, nil)
+					return xaAirRtRawWorklistLoop(
+						xaRevPrepend(refs, rest),
+						visited1,
+						aliasM,
+						bodyM,
+						target,
+						bcloTbl,
+						alTail(bc),
+					)
+				}
 			}
 		}
 	}
+}
+
+// Computes transitive reachability directly on raw Alien-S v2 routine bodies before lowering.
+func xaAirRtRawWorklist(wl any, visited any, aliasM any, bodyM any, target any, bcloTbl any) any {
+	return xaAirRtRawWorklistLoop(wl, visited, aliasM, bodyM, target, bcloTbl, nil)
 }
 
 // Keeps all static data forms and only the reachable raw routine forms selected by pre-lowering tree shaking.
