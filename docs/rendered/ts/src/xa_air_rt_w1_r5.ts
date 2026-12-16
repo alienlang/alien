@@ -4946,6 +4946,7 @@ function xaAirRtW1r5JpegEncRowExtRoutine(): unknown {
         [sym("!="), sym("mode"), 11n],
         [sym("!="), sym("mode"), 12n],
         [sym("!="), sym("mode"), 13n],
+        [sym("!="), sym("mode"), 14n],
         [sym("!="), sym("mode"), 15n]
       ],
       [sym("<"), sym("dlen"), 64n],
@@ -4999,7 +5000,7 @@ function xaAirRtW1r5JpegEncRowExtRoutine(): unknown {
         ],
         [
           sym("if"),
-          [sym("!="), [sym("and"), sym("mode"), 8n], 0n],
+          [sym("or"), [sym("=="), sym("mode"), 11n], [sym("=="), sym("mode"), 15n]],
           [
             sym("if"),
             [
@@ -5015,7 +5016,7 @@ function xaAirRtW1r5JpegEncRowExtRoutine(): unknown {
           ],
           [
             sym("if"),
-            [sym("=="), [sym("and"), sym("mode"), 1n], 0n],
+            [sym("or"), [sym("=="), sym("mode"), 0n], [sym("=="), sym("mode"), 4n]],
             [
               sym("if"),
               [
@@ -5062,7 +5063,7 @@ function xaAirRtW1r5JpegEncRowExtRoutine(): unknown {
                 sym("if"),
                 [sym("or"), [sym("=="), sym("mode"), 12n], [sym("=="), sym("mode"), 13n]],
                 6n,
-                [sym("if"), [sym("!="), [sym("and"), sym("mode"), 1n], 0n], 12n, 2n]
+                [sym("if"), [sym("or"), [sym("=="), sym("mode"), 0n], [sym("=="), sym("mode"), 4n]], 2n, 12n]
               ]
             ]
           ]
