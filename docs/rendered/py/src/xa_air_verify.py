@@ -3831,7 +3831,7 @@ def xa_air_v_check_op_caps_eff(op, args, attrs, src, priv_p, fn_caps, fn_map, fn
                 (
                     (
                         lambda n:
-                            (numberp(n) and (al_bool((not f64p(n))) and (al_bool((n >= 1)) and al_bool((n <= 256)))))
+                            (numberp(n) and (al_bool((not f64p(n))) and (al_bool((n >= 1)) and al_bool((n <= 2048)))))
                     )(xa_air_v_op_arg1(head(args)))
                     if al_eq(xa_air_v_op_tag(head(args)), sym("imm-i"))
                     else None

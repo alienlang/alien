@@ -4260,7 +4260,7 @@ pub fn xa_air_v_check_op_caps_eff(op: Val, args: Val, attrs: Val, src: Val, priv
                 if al_eq(xa_air_v_op_tag(head(args)), sym("imm-i")) {
                     {
                         let n = xa_air_v_op_arg1(head(args));
-                        (numberp(n) && ((!f64p(n)) && ((n >= 1) && (n <= 256))))
+                        (numberp(n) && ((!f64p(n)) && ((n >= 1) && (n <= 2048))))
                     }
                 } else {
                     None

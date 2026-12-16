@@ -3843,7 +3843,7 @@ func xaAirVCheckOpCapsEff(_ op: Any?, _ args: Any?, _ attrs: Any?, _ src: Any?, 
         xaAirVOpTag(args.0) == "imm-i" &&
         ({
             let n = xaAirVOpArg1(args.0)
-            return (numberp(n) && !f64p(n) && n >= 1 && n <= 256)
+            return (numberp(n) && !f64p(n) && n >= 1 && n <= 2048)
         }()))
     let e0 = ({
         if (fullPrivP == nil && ffiI2pP == nil && leafAllocaP == nil && !((opFlags & 1024) == 0)) {

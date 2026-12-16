@@ -5087,7 +5087,7 @@ xa_air_v_check_op_caps_eff(Op, Args, Attrs, Src, PrivP, FnCaps, FnMap, FnName, B
                                 true ->
                                     begin
                                         N = xa_air_v_op_arg1(al_car(Args)),
-                                        (is_number(N) andalso (not is_float(N)) andalso (N >= 1) andalso (N =< 256))
+                                        (is_number(N) andalso (not is_float(N)) andalso (N >= 1) andalso (N =< 2048))
                                     end;
                                 false -> nil
                             end;
