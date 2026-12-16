@@ -3901,7 +3901,11 @@ func xaAirOptLvTryU8Mred(_ fn: Any?, _ fx_2: Any?, _ lp: Any?, _ iv: Any?) -> An
         let dk = xaAirOptLoopDisp(lp, fx_2, [:])
         let am = dk[2]
         let pr = xaAirOptLvPreRange(lp, iv, fx_2, dk, 16)
-        let b0 = (pr == nil ? nil : xaAirOptLoopB0(iv, dk, pr[4], fx_2))
+        let limC = (pr == nil ? nil : xaAirOptLoopImm(pr[2]))
+        let leafSkip = (numberp(limC) &&
+            limC <= ((iv[2] != nil ? 16384 : 2048)) &&
+            (xaAirVHasAttrP(xaAirFnAttrs(fn), "ffi-lib")) != nil)
+        let b0 = ((pr == nil || leafSkip != nil) ? nil : xaAirOptLoopB0(iv, dk, pr[4], fx_2))
         let lm1 = (b0 == nil ? nil : xaAirOptLoopEmit(b0.1, "lv_lm", "i64", "l.sub", [pr[2], ["imm-i", 1]], fx_2))
         let cAl = ({
             if lm1 == nil {

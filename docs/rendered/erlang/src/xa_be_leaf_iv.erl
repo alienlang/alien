@@ -2180,11 +2180,38 @@ xa_be_leaf_iv_base(St, K) ->
 %% AV of SSA variable name nm under refinement map env (zero-alloc fast path avoiding `(list 'var nm)`).
 % local
 xa_be_leaf_iv_var_av_env(St, Env, Nm) ->
-    K = xa_be_leaf_iv_ckey(maps:get("cfg", St, nil), Nm),
+    Cfg = maps:get("cfg", St, nil),
+    K = xa_be_leaf_iv_ckey(Cfg, Nm),
     B = xa_be_leaf_iv_base(St, K),
-    case (al_truthy(Env) andalso maps:is_key(K, Env)) of
+    R0 = case (al_truthy(Env) andalso maps:is_key(K, Env)) of
         true -> xa_be_leaf_iv_meet(B, maps:get(K, Env, nil));
         false -> B
+    end,
+    Ins = case (al_truthy(Env) andalso (not (R0 =:= bot))) of
+        true -> xa_be_leaf_iv_def(Cfg, Nm);
+        false -> nil
+    end,
+    As = case (al_truthy(Ins) andalso (al_str(xa_air_inst_op(Ins)) =:= "l.shl")) of
+        true -> xa_air_inst_args(Ins);
+        false -> nil
+    end,
+    case ((is_list(As) andalso As =/= []) andalso
+        al_pairp(al_cdr(As)) andalso
+        al_pairp(al_car(As)) andalso
+        (al_car(al_car(As)) =:= var) andalso
+        (al_nth(1, As) =:= ['imm-i', 3])) of
+        true ->
+            Xk = xa_be_leaf_iv_ckey(Cfg, al_nth(1, al_car(As))),
+            case maps:is_key(Xk, Env) of
+                true ->
+                    Xv = xa_be_leaf_iv_meet(xa_be_leaf_iv_base(St, Xk), maps:get(Xk, Env, nil)),
+                    case (Xv =:= bot) of
+                        true -> bot;
+                        false -> xa_be_leaf_iv_meet(R0, xa_be_leaf_iv_shift2("l.shl", Xv, xa_be_leaf_iv_const(3), ['imm-i', 3]))
+                    end;
+                false -> R0
+            end;
+        false -> R0
     end.
 
 %% AV of operand o under refinement map env: immediates by their word, nil/val consts by their word.

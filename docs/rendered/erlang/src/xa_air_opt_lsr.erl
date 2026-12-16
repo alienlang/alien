@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 240 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 245 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_loop_lsr_cold_dom_p/5, xa_air_opt_loop_lsr_csp_scan/6, xa_air_opt_loop_lsr_inst_clob_mask/2, xa_air_opt_loop_lsr_clob/9, xa_air_opt_loop_lsr_hdr_gp/2, xa_air_opt_loop_lsr_canon_var/3, xa_air_opt_loop_lsr_remat_p/1, xa_air_opt_loop_lsr_inv_gp/2, xa_air_opt_no_sb2_fn/1, xa_air_opt_no_sb2_fns/2, xa_air_opt_no_sb2_mod/1, xa_air_r5_collect_inc_args/4, xa_air_r5_dom_children/3, xa_air_r5_has_hot_pred_m/2, xa_air_r5_ll_used_pfx/2, xa_air_r5_collect_jb_inc/4, xa_air_r5_has_lh_p/3, xa_air_r5ub_ops_has_var/2, xa_air_r5_has_lenload_p/3, xa_air_r5_scan_flags/4, xa_air_r19_nn_bparams/8, xa_air_opt_r3_drop_dup_bce_fn/1, xa_air_r19ll_rets_cover_p/6, xa_air_opt_r19_sentinel_bce_fn/1, xa_air_opt_r19_simd_early_exit_fn/1, xa_air_r20_add_nn_map/2, xa_air_r20_add_nn_inbounds_p/8, xa_air_opt_r20_dup_disp_fn/1, xa_air_r20_rf_edge_rm/8, xa_air_opt_kd_drw/6, xa_air_opt_kd_rem_st/6, xa_air_opt_kd_umagic/4, xa_air_opt_kd_div_rw/3, xa_air_r17sf_pred_ents/5, xa_air_opt_r17_unroll_const_fn/1, xa_air_opt_r17_untag_select_fn/1, xa_air_opt_r17_stlf_sink_fn/1, xa_air_r13sg_wg_direct_p/5, xa_air_r13sg_sink_a_fb/4, xa_air_opt_r17_inv_bparam_fn/1, xa_air_opt_r17_ret_param_fns/1]).
+-export([xa_air_opt_loop_lsr_cold_dom_p/5, xa_air_opt_loop_lsr_csp_scan/6, xa_air_opt_loop_lsr_inst_clob_mask/2, xa_air_opt_loop_lsr_clob/9, xa_air_opt_loop_lsr_hdr_gp/2, xa_air_opt_loop_lsr_canon_var/3, xa_air_opt_loop_lsr_remat_p/1, xa_air_opt_loop_lsr_inv_gp/2, xa_air_opt_no_sb2_fn/1, xa_air_opt_no_sb2_fns/2, xa_air_opt_no_sb2_mod/1, xa_air_r5_collect_inc_args/4, xa_air_r5_dom_children/3, xa_air_r5_has_hot_pred_m/2, xa_air_r5_ll_used_pfx/2, xa_air_r5_collect_jb_inc/4, xa_air_r5_has_lh_p/3, xa_air_r5ub_ops_has_var/2, xa_air_r5_has_lenload_p/3, xa_air_r5_scan_flags/4, xa_air_r19_nn_bparams/8, xa_air_opt_r3_drop_dup_bce_fn/1, xa_air_r19ll_rets_cover_p/6, xa_air_opt_r19_sentinel_bce_fn/1, xa_air_opt_r19_simd_early_exit_fn/1, xa_air_r20_add_nn_map/2, xa_air_r20_add_nn_inbounds_p/8, xa_air_opt_r20_dup_disp_fn/1, xa_air_r20_rf_edge_rm/8, xa_air_opt_kd_drw/6, xa_air_opt_kd_rem_st/6, xa_air_opt_kd_umagic/4, xa_air_opt_kd_div_rw/3, xa_air_r17sf_pred_ents/5, xa_air_opt_r17_unroll_const_fn/1, xa_air_opt_r17_untag_select_fn/1, xa_air_opt_r17_stlf_sink_fn/1, xa_air_r13sg_wg_direct_p/5, xa_air_r13sg_sink_a_fb/4, xa_air_opt_r17_inv_bparam_fn/1, xa_air_opt_r17_ret_param_fns/1, xa_air_opt_loop_sub_step/5, xa_air_opt_loop_down_plain_step/4, xa_air_opt_loop_down_ovf_step/4]).
 
 %% True when block `b` is tagged `cold` or `pwf-cold`, or is dominated inside the loop (below `h`) by such a block.
 % -spec xa_air_opt_loop_lsr_cold_dom_p(integer(), integer(), any(), any(), integer()) -> any().
@@ -7985,6 +7985,180 @@ xa_air_opt_r17_ret_param_fns(Fns) ->
     case (al_len(RpM) =:= 0) of
         true -> Fns;
         false -> xa_air_r17rp_apply_fns(Fns, RpM, nil)
+    end.
+
+%% Negative step `-c` (`-2^20 < -c < 0`, multiple of 8 when `pval`) of `(l.sub[.ovf] X c)` or `(l.add[.ovf] X -c)`, else nil.
+xa_air_opt_loop_sub_step(Op, Args, P, Pval, Fx) ->
+    case (not (xa_list_len(Args) =:= 2)) of
+        true -> nil;
+        false ->
+            A0 = al_nth(0, Args),
+            A1 = al_nth(1, Args),
+            C0 = xa_air_opt_loop_imm(A1),
+            C1 = xa_air_opt_loop_imm(A0),
+            D = case (((Op =:= "l.sub") orelse (Op =:= "l.sub.ovf")) andalso
+                is_number(C0) andalso
+                (C0 > 0) andalso
+                al_truthy(xa_air_opt_loop_x_p(A0, P, Pval, Fx))) of
+                true -> al_wrap((0 - C0));
+                false -> case (((Op =:= "l.add") orelse (Op =:= "l.add.ovf")) andalso
+                    is_number(C0) andalso
+                    (C0 < 0) andalso
+                    al_truthy(xa_air_opt_loop_x_p(A0, P, Pval, Fx))) of
+                    true -> C0;
+                    false -> case (((Op =:= "l.add") orelse (Op =:= "l.add.ovf")) andalso
+                        is_number(C1) andalso
+                        (C1 < 0) andalso
+                        al_truthy(xa_air_opt_loop_x_p(A1, P, Pval, Fx))) of
+                        true -> C1;
+                        false -> nil
+                    end
+                end
+            end,
+            case (is_number(D) andalso
+                (D < 0) andalso
+                (D > -1048576) andalso
+                ((not al_truthy(Pval)) orelse ((D band 7) =:= 0))) of
+                true -> D;
+                false -> nil
+            end
+    end.
+
+%% Negative plain-latch step of downward IV `p` (raw `i64` or tagged `l.fix.word`), else nil.
+xa_air_opt_loop_down_plain_step(U, P, Pval, Fx) ->
+    case (not al_truthy(xa_air_opt_licm_var_p(U))) of
+        true -> nil;
+        false -> case (not al_truthy(Pval)) of
+            true -> Op = xa_air_opt_loop_def_op(U, Fx),
+            case ((Op =:= "l.sub") orelse (Op =:= "l.add")) of
+                true -> xa_air_opt_loop_sub_step(Op, xa_air_opt_loop_def_args(U, Fx), P, nil, Fx);
+                false -> nil
+            end;
+            false -> case (xa_air_opt_loop_def_op(U, Fx) =:= "l.fix.word") of
+                true -> W = al_car(xa_air_opt_loop_def_args(U, Fx)),
+                Op_1 = xa_air_opt_loop_def_op(W, Fx),
+                case ((Op_1 =:= "l.sub") orelse (Op_1 =:= "l.add")) of
+                    true -> xa_air_opt_loop_sub_step(Op_1, xa_air_opt_loop_def_args(W, Fx), P, true, Fx);
+                    false -> nil
+                end;
+                false -> nil
+            end
+        end
+    end.
+
+%% Classify one incoming edge `q -> M` of a downward overflow-merge latch value (`l.sub.ovf` or `l.add.ovf`).
+% local
+xa_air_opt_loop_dovf_edge(Q, Mname, J, Lp, P, Fx) ->
+    Blocks = al_at(Fx, 0),
+    Al = xa_air_opt_loop_edge_args(al_at(Blocks, Q), Mname),
+    A = case ((Al =:= no) orelse (J >= xa_list_len(Al))) of
+        true -> nil;
+        false -> al_nth(J, Al)
+    end,
+    W = case (xa_air_opt_loop_def_op(A, Fx) =:= "l.fix.word") of
+        true -> al_car(xa_air_opt_loop_def_args(A, Fx));
+        false -> nil
+    end,
+    Wi = case al_truthy(xa_air_opt_licm_var_p(W)) of
+        true -> xa_air_opt_loop_def(al_nth(1, W), Fx);
+        false -> nil
+    end,
+    Wds = case (Wi =:= nil orelse Wi =:= []) of
+        true -> nil;
+        false -> xa_air_inst_dsts(Wi)
+    end,
+    Wop = case (Wi =:= nil orelse Wi =:= []) of
+        true -> "";
+        false -> xa_air_opt_licm_opstr(xa_air_inst_op(Wi))
+    end,
+    Qps = maps:get(Q, al_at(Fx, 3), nil),
+    case ((not (Wi =:= nil orelse Wi =:= [])) andalso
+        (xa_list_len(Wds) =:= 2) andalso
+        (al_nth(0, al_car(Wds)) =:= al_nth(1, W)) andalso
+        ((Wop =:= "l.sub.ovf") orelse (Wop =:= "l.add.ovf")) andalso
+        is_number(xa_air_opt_loop_sub_step(Wop, xa_air_inst_args(Wi), P, true, Fx))) of
+        true -> [fast, xa_air_opt_loop_sub_step(Wop, xa_air_inst_args(Wi), P, true, Fx), al_nth(0, al_nth(1, Wds))];
+        false -> case ((is_list(Qps) andalso Qps =/= []) andalso
+            al_null(al_cdr(Qps)) andalso
+            maps:is_key(al_car(Qps), al_at(Lp, 1)) andalso
+            (not (al_car(Qps) =:= al_at(Lp, 0)))) of
+            true -> xa_air_opt_loop_slow_edge(Q, al_car(Qps), Blocks);
+            false -> nil
+        end
+    end.
+
+%% Fold incoming edges of a downward overflow-merge latch value into `(c flag slow-rs)`, else nil.
+% local
+xa_air_opt_loop_dovf_fold(Qs, Mname, J, Lp, P, Fx, C, Flag, Rs) ->
+    case (Qs =:= nil orelse Qs =:= []) of
+        true ->
+            case (is_number(C) andalso (not (Flag =:= nil orelse Flag =:= []))) of
+                true -> [C, Flag, Rs];
+                false -> nil
+            end;
+        false ->
+            E = case maps:is_key(al_car(Qs), al_at(Lp, 1)) of
+                true -> xa_air_opt_loop_dovf_edge(al_car(Qs), Mname, J, Lp, P, Fx);
+                false -> nil
+            end,
+            case (E =:= nil orelse E =:= []) of
+                true -> nil;
+                false -> case (al_nth(0, E) =:= fast) of
+                    true -> case (((C =:= nil orelse C =:= []) orelse (C =:= al_nth(1, E))) andalso
+                        ((Flag =:= nil orelse Flag =:= []) orelse (Flag =:= al_nth(2, E)))) of
+                        true -> xa_air_opt_loop_dovf_fold(al_cdr(Qs), Mname, J, Lp, P, Fx, al_nth(1, E), al_nth(2, E), Rs);
+                        false -> nil
+                    end;
+                    false -> case ((Flag =:= nil orelse Flag =:= []) orelse (Flag =:= al_nth(2, E))) of
+                        true -> xa_air_opt_loop_dovf_fold(
+                            al_cdr(Qs),
+                            Mname,
+                            J,
+                            Lp,
+                            P,
+                            Fx,
+                            C,
+                            al_nth(2, E),
+                            al_cons(al_nth(1, E), Rs)
+                        );
+                        false -> nil
+                    end
+                end
+            end
+    end.
+
+%% Downward overflow-merge step `(c slow-rs)` (`c < 0`) of a tagged latch value `u`, else nil.
+xa_air_opt_loop_down_ovf_step(U, Lp, P, Fx) ->
+    Site = case al_truthy(xa_air_opt_licm_var_p(U)) of
+        true -> xa_air_opt_licm_site(al_nth(1, U), al_at(Fx, 2), al_at(Fx, 0));
+        false -> nil
+    end,
+    M = case ((is_list(Site) andalso Site =/= []) andalso al_null(al_nth(1, Site))) of
+        true -> al_nth(0, Site);
+        false -> nil
+    end,
+    case ((M =:= nil orelse M =:= []) orelse
+        (M =:= al_at(Lp, 0)) orelse
+        (not maps:is_key(M, al_at(Lp, 1)))) of
+        true -> nil;
+        false ->
+            Mblk = al_at(al_at(Fx, 0), M),
+            J = xa_air_opt_loop_param_idx(xa_air_blk_params(Mblk), al_nth(1, U), 0),
+            R = xa_air_opt_loop_dovf_fold(
+                maps:get(M, al_at(Fx, 3), nil),
+                xa_air_blk_name(Mblk),
+                J,
+                Lp,
+                P,
+                Fx,
+                nil,
+                nil,
+                nil
+            ),
+            case (R =:= nil orelse R =:= []) of
+                true -> nil;
+                false -> [al_nth(0, R), al_nth(2, R)]
+            end
     end.
 
 %% Alien semantics helpers

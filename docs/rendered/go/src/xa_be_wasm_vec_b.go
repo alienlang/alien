@@ -1187,22 +1187,7 @@ func xaBeWasmFcmpDiet(ins any, fx any, mc any, acc any) any {
 	vt := func() any { if alTruthy(f32p) { return 125 }; return 124 }()
 	o := func() any { if alTruthy(f32p) { return -6 }; return 0 }()
 	dn := xaAirVDstName(alHead(xaAirInstDsts(ins)))
-	if (alEqual(pred, "eq") ||
-		alEqual(pred, "oeq") ||
-		alEqual(pred, "ne") ||
-		alEqual(pred, "une") ||
-		alEqual(pred, "lt") ||
-		alEqual(pred, "olt") ||
-		alEqual(pred, "gt") ||
-		alEqual(pred, "ogt") ||
-		alEqual(pred, "le") ||
-		alEqual(pred, "ole") ||
-		alEqual(pred, "ge") ||
-		alEqual(pred, "oge") ||
-		alEqual(pred, "ult") ||
-		alEqual(pred, "ule") ||
-		alEqual(pred, "ugt") ||
-		alEqual(pred, "uge")) {
+	if alTruthy(xaSetHas(pred, " eq oeq ne une lt olt gt ogt le ole ge oge ult ule ugt uge ")) {
 		r := xaBeWasmOp2(rem, vt, fx, mc, acc)
 		a2 := xaBeWasmStrCase(
 			pred,

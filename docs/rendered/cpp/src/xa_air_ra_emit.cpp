@@ -5553,7 +5553,19 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
     const auto dk = xa_air_opt_loop_disp(lp, fx, AlMap{});
     const auto am = al_at_c<2>(dk);
     const auto pr = xa_air_opt_lv_pre_range(lp, iv, fx, dk, int64_t{16});
-    const auto b0 = al_if(al_is_null(pr), [&]() { return nullptr; }, [&]() { return xa_air_opt_loop_b0(iv, dk, al_at_c<4>(pr), fx); });
+    const auto lim_c = al_if(al_is_null(pr), [&]() { return nullptr; }, [&]() { return xa_air_opt_loop_imm(al_at_c<2>(pr)); });
+    const auto leaf_skip = al_and(
+      al_is_int(lim_c),
+      [&]() -> AlVal {
+        return al_and(
+          (lim_c <= (al_truthy(al_at_c<2>(iv)) ? int64_t{16384} : int64_t{2048})),
+          [&]() -> AlVal {
+            return xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "ffi-lib");
+          }
+        );
+      }
+    );
+    const auto b0 = al_if((al_is_null(pr) || al_truthy(leaf_skip)), [&]() { return nullptr; }, [&]() { return xa_air_opt_loop_b0(iv, dk, al_at_c<4>(pr), fx); });
     const auto lm1 = [&]() -> AlVal {
       if (al_is_null(b0)) {
         return nullptr;

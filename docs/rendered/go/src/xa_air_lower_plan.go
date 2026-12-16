@@ -943,22 +943,25 @@ func xaAirLStepCondClause(cls any, env any, inTail any, wantMv any, jblk any, jc
 
 // Return t when `rt-name` is one of the 16 scalar FFI builtins lowered inline to AIR-L.
 func xaAirLFfiInlineP(rtName any) any {
-	return (alEqual(rtName, "rt_ffi_ptr_add") ||
-		alEqual(rtName, "rt_ffi_read_i64") ||
-		alEqual(rtName, "rt_ffi_read_i64_fx") ||
-		alEqual(rtName, "rt_ffi_read_u64") ||
-		alEqual(rtName, "rt_ffi_write_i64") ||
-		alEqual(rtName, "rt_ffi_read_i32") ||
-		alEqual(rtName, "rt_ffi_read_u32") ||
-		alEqual(rtName, "rt_ffi_write_i32") ||
-		alEqual(rtName, "rt_ffi_read_u16") ||
-		alEqual(rtName, "rt_ffi_write_u16") ||
-		alEqual(rtName, "rt_ffi_read_u8") ||
-		alEqual(rtName, "rt_ffi_write_u8") ||
-		alEqual(rtName, "rt_ffi_read_u32_be") ||
-		alEqual(rtName, "rt_ffi_write_u32_be") ||
-		alEqual(rtName, "rt_ffi_read_u64_be") ||
-		alEqual(rtName, "rt_ffi_write_u64_be"))
+	return alAnd(
+		stringp(rtName),
+		func() any {
+			return alAnd(
+				(alLen(rtName) >= 14),
+				func() any {
+					return alAnd(
+						stringEqAt(rtName, 0, "rt_ffi_"),
+						func() any {
+							return xaSetHas(
+								rtName,
+								" rt_ffi_ptr_add rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_read_u64 rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be ",
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Shared helper: wrap pre-untagged `base` as `ptr` (`(l.i64.to.ptr base)`) and untag signed byte offset `wo`.
@@ -1899,28 +1902,30 @@ func xaAirLFinishArgsRaw(tag any, data any, vnames any, kstk any, st any) any {
 // True when `rt-name` is a provably non-allocating `ext-bytes` or `mut-bytes` runtime leaf eligible for `(attr nogc t)`.
 // local
 func xaAirLExtBytesNogcRtP(rtName any) any {
-	return (alEqual(rtName, "rt_ext_bytes_len") ||
-		alEqual(rtName, "rt_ext_bytes_u8_at") ||
-		alEqual(rtName, "rt_ext_bytes_u16_at") ||
-		alEqual(rtName, "rt_ext_bytes_u32_at") ||
-		alEqual(rtName, "rt_ext_bytes_eq") ||
-		alEqual(rtName, "rt_ext_bytes_eq_str_at") ||
-		alEqual(rtName, "rt_ext_bytes_cmp_str_range") ||
-		alEqual(rtName, "rt_ext_bytes_crc32c") ||
-		alEqual(rtName, "rt_mut_bytes_len") ||
-		alEqual(rtName, "rt_mut_bytes_u8_at") ||
-		alEqual(rtName, "rt_mut_bytes_u16_at") ||
-		alEqual(rtName, "rt_mut_bytes_u32_at") ||
-		alEqual(rtName, "rt_mut_bytes_set_u8") ||
-		alEqual(rtName, "rt_mut_bytes_set_u16") ||
-		alEqual(rtName, "rt_mut_bytes_set_u32") ||
-		alEqual(rtName, "rt_mut_bytes_set_i64") ||
-		alEqual(rtName, "rt_mut_bytes_fill") ||
-		alEqual(rtName, "rt_mut_bytes_copy_from") ||
-		alEqual(rtName, "rt_mut_bytes_swizzle4") ||
-		alEqual(rtName, "rt_mut_bytes_color_conv") ||
-		alEqual(rtName, "rt_mut_bytes_png_unfilter") ||
-		alEqual(rtName, "rt_mut_bytes_yuv420_to_rgba"))
+	return alAnd(
+		stringp(rtName),
+		func() any {
+			return alAnd(
+				(alLen(rtName) >= 15),
+				func() any {
+					return alAnd(
+						alOr(
+							stringEqAt(rtName, 0, "rt_ext_bytes_"),
+							func() any {
+								return stringEqAt(rtName, 0, "rt_mut_bytes_")
+							},
+						),
+						func() any {
+							return xaSetHas(
+								rtName,
+								" rt_ext_bytes_len rt_ext_bytes_u8_at rt_ext_bytes_u16_at rt_ext_bytes_u32_at rt_ext_bytes_eq rt_ext_bytes_eq_str_at rt_ext_bytes_cmp_str_range rt_ext_bytes_crc32c rt_mut_bytes_len rt_mut_bytes_u8_at rt_mut_bytes_u16_at rt_mut_bytes_u32_at rt_mut_bytes_set_u8 rt_mut_bytes_set_u16 rt_mut_bytes_set_u32 rt_mut_bytes_set_i64 rt_mut_bytes_fill rt_mut_bytes_copy_from rt_mut_bytes_swizzle4 rt_mut_bytes_color_conv rt_mut_bytes_png_unfilter rt_mut_bytes_yuv420_to_rgba ",
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Runtime call completion for finished call arguments, choosing tail, multi-value, FFI, and plain call emission.

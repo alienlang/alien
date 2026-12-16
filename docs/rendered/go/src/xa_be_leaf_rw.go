@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 199 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 220 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1772,33 +1772,65 @@ func xaBeLeafRwRenameUses(b any, names any, sfx any) any {
 	}
 }
 
-// True when no value defined in block b (parameter or destination) is read outside b.
-func xaBeLeafRwLocalDefsP(ref any, b any) any {
-	return xaBeLeafRwLocalNamesP(
-		ref,
-		xaBeLeafRbName(b),
-		xaAppendFast(
-			xaBeX64LeafNames(xaBeLeafRbParams(b), nil),
-			xaBeLeafRwBlkDsts(xaBeLeafRbInsts(b), nil),
-		),
-	)
+// True when SSA name nm is never read outside block bn (O(1) via incremental `useb` index: dead when absent from
+// `useb`, or strictly local when `useb[nm]` has exactly one entry, `bn`).
+func xaBeLeafRwLocalNameP(ub any, bn any, nm any) any {
+	bm := func() any { if alHas(ub, nm) { return alGet(ub, nm) }; return nil }()
+	return ((bm == nil) || ((alLen(bm) == 1) && alHas(bm, bn)))
 }
 
 func xaBeLeafRwLocalNamesP(ref any, bn any, names any) any {
+	return xaBeLeafRwLocalNamesUb(alGet(ref, "useb"), bn, names)
+}
+
+func xaBeLeafRwLocalNamesUb(ub any, bn any, names any) any {
 	if (names == nil) {
 		return true
-	} else if alTruthy(xaBeLeafRwSitesAllInP(xaBeLeafRwSites(ref, alHead(names)), bn)) {
-		return xaBeLeafRwLocalNamesP(ref, bn, alTail(names))
+	} else if alTruthy(xaBeLeafRwLocalNameP(ub, bn, alHead(names))) {
+		return xaBeLeafRwLocalNamesUb(ub, bn, alTail(names))
 	} else {
 		return nil
 	}
 }
 
-func xaBeLeafRwSitesAllInP(ss any, bn any) any {
-	if (ss == nil) {
+// True when no value defined in block b (parameter or destination) is read outside b (O(D) via O(1) `useb` lookups,
+// zero intermediate list allocation, and early exit on the first escaping def).
+func xaBeLeafRwLocalDefsP(ref any, b any) any {
+	ub := alGet(ref, "useb")
+	bn := xaBeLeafRbName(b)
+	return alAnd(
+		xaBeLeafRwLocalPsP(ub, bn, xaBeLeafRbParams(b)),
+		func() any {
+			return xaBeLeafRwLocalIsP(ub, bn, xaBeLeafRbInsts(b))
+		},
+	)
+}
+
+func xaBeLeafRwLocalPsP(ub any, bn any, ps any) any {
+	if (ps == nil) {
 		return true
-	} else if alEqual(nth(0, alHead(ss)), bn) {
-		return xaBeLeafRwSitesAllInP(alTail(ss), bn)
+	} else if alTruthy(xaBeLeafRwLocalNameP(ub, bn, xaAirVParamName(alHead(ps)))) {
+		return xaBeLeafRwLocalPsP(ub, bn, alTail(ps))
+	} else {
+		return nil
+	}
+}
+
+func xaBeLeafRwLocalDsP(ub any, bn any, ds any) any {
+	if (ds == nil) {
+		return true
+	} else if alTruthy(xaBeLeafRwLocalNameP(ub, bn, xaAirVDstName(alHead(ds)))) {
+		return xaBeLeafRwLocalDsP(ub, bn, alTail(ds))
+	} else {
+		return nil
+	}
+}
+
+func xaBeLeafRwLocalIsP(ub any, bn any, is any) any {
+	if (is == nil) {
+		return true
+	} else if alTruthy(xaBeLeafRwLocalDsP(ub, bn, xaAirInstDsts(alHead(is)))) {
+		return xaBeLeafRwLocalIsP(ub, bn, alTail(is))
 	} else {
 		return nil
 	}
@@ -1865,8 +1897,8 @@ func xaBeLeafRwSpliceAcc(order any, bn any, names any, acc any) any {
 	}
 }
 
-// (R1) Fold the `br` of block bn to a `jump` on a b1 proved constant in the post-fixpoint of the CURRENT ref, then
-// prune unreachable blocks via a CFG walk (prove before prune: the decision is computed before any removal).
+// (R1) Fold the `br` of block bn to a `jump` on a b1 proved constant in the post-fixpoint of the CURRENT ref (or by a
+// dominating loop-versioning non-overflow sum bound for `p + i > 0`), then prune unreachable blocks via a CFG walk.
 // Keeps cached `an` valid within the current round (dead edges pruned) and clears cached `tch` so subsequent R8 sees
 // newly-untouched blocks immediately.
 func xaBeLeafRwR1(ref any, bn any) any {
@@ -1875,7 +1907,17 @@ func xaBeLeafRwR1(ref any, bn any) any {
 	an := alTail(ra)
 	b := xaBeLeafRwBlk(ref1, bn)
 	bi := func() any { if (alEq(an, alSym("fail")) || (b == nil)) { return nil }; return xaBeLeafIvBidx(an, bn) }()
-	d := func() any { if (alTruthy(bi) && alEqual(xaBeLeafRwTop(b), "br")) { return xaBeLeafIvDecision(an, bi) }; return nil }()
+	d0 := func() any { if (alTruthy(bi) && alEqual(xaBeLeafRwTop(b), "br")) { return xaBeLeafIvDecision(an, bi) }; return nil }()
+	d := func() any {
+		if ((d0 == nil) &&
+			alTruthy(bi) &&
+			alEqual(xaBeLeafRwTop(b), "br") &&
+			alTruthy(xaBeLeafRwR1DomSumP(ref1, an, bi, bn, b))) {
+			return alSym("true")
+		} else {
+			return d0
+		}
+	}()
 	if (d == nil) {
 		return alSym("fail")
 	} else {
@@ -2869,6 +2911,662 @@ func xaBeLeafRwR8nc(ref any, bn any) any {
 	}
 }
 
+// (R8edge) PRE-edge bailout on `br` terminator arm `slot` (1 or 2) of block `bn`: requires `touched[bn] == false` AND
+// `nonpre-blk[bn] == false` (zero memory/call/FP/unwitnessed-div effects on any path through the end of `bn`), redirects
+// arm `slot` to a fresh cold `(trap "leaf_bail")` block `<bn>_eb<slot>`, prunes dead blocks, and keeps >= 1 reachable `ret`.
+func xaBeLeafRwR8edge(ref any, bn any, slot any) any {
+	b := xaBeLeafRwBlk(ref, bn)
+	tm := func() any { if alTruthy(b) { return xaBeLeafRbTerm(b) }; return nil }()
+	ta := func() any { if (alTruthy(b) && alEqual(xaBeLeafRwTop(b), "br")) { return xaAirTermArgs(tm) }; return nil }()
+	ok0 := alAnd(b, func() any { return (((slot == 1) || (slot == 2)) && (xaListLen(ta) == 3)) })
+	tgt := func() any { if alTruthy(ok0) { return nth(1, nth(slot, ta)) }; return nil }()
+	tb := func() any { if alTruthy(tgt) { return xaBeLeafRwBlk(ref, tgt) }; return nil }()
+	bailBn := func() any { if alTruthy(ok0) { return alCat(bn, func() any { if (slot == 1) { return "_eb1" }; return "_eb2" }()) }; return nil }()
+	if ((!alTruthy(ok0)) ||
+		(tb == nil) ||
+		alTruthy(xaBeLeafRwBailTermP(xaBeLeafRbTerm(tb))) ||
+		(!(xaBeLeafRwBlk(ref, bailBn) == nil))) {
+		return alSym("fail")
+	} else {
+		rt0 := xaBeLeafRwTouchedRes(ref)
+		rt := func() any { if (alHas(alTail(rt0), bn) && alTruthy(alGet(alHead(rt0), "tch-stale"))) { return xaBeLeafRwTouchedRes(alPut(alPut(alHead(rt0), "tch", nil), "tch-stale", nil)) }; return rt0 }()
+		ref1 := alHead(rt)
+		tch := alTail(rt)
+		ra := func() any { if alHas(tch, bn) { return nil }; return xaBeLeafRwAn(ref1) }()
+		ref2 := func() any { if alTruthy(ra) { return alHead(ra) }; return ref1 }()
+		an := func() any { if alTruthy(ra) { return alTail(ra) }; return alSym("fail") }()
+		if (alHas(tch, bn) || alEq(an, alSym("fail")) || alTruthy(xaBeLeafRwNonpreBlkAtP(ref2, an, bn, b))) {
+			return alSym("fail")
+		} else {
+			bref := []any{alSym("blk-ref"), bailBn, nil}
+			nta := func() any { if (slot == 1) { return []any{nth(0, ta), bref, nth(2, ta)} }; return []any{nth(0, ta), nth(1, ta), bref} }()
+			ntm := xaAirMkTerm("br", nta, xaAirTermSrc(tm), xaAirTermAttrs(tm))
+			bblk := xaBeLeafRbMk(bailBn, nil, nil, xaBeLeafRwBailTerm(), []any{"cold"})
+			r1 := alPut(xaBeLeafRwPutBlk(xaBeLeafRwSetTerm(ref2, bn, ntm), bblk), "order", xaAppendFast(alGet(ref2, "order"), []any{bailBn}))
+			r2 := xaBeLeafRwPrune(xaBeLeafRwLog(r1, []any{alSym("r8edge"), bailBn}))
+			if (!alTruthy(xaBeLeafRwHasRetP(r2))) {
+				return alSym("fail")
+			} else {
+				return alPut(r2, "tch-stale", true)
+			}
+		}
+	}
+}
+
+// List of predecessor block names of `nm` from `ref`'s incremental `preds` index.
+// local
+func xaBeLeafRwPreds(ref any, nm any) any {
+	pr := alGet(ref, "preds")
+	if alHas(pr, nm) {
+		return mapKeys(alGet(pr, nm))
+	} else {
+		return nil
+	}
+}
+
+// Follow invariant/single-pred non-entry block-parameter copies on SSA var `v` up to `fuel` hops to canonicalize aliases.
+// local
+func xaBeLeafRwRootVal(ref any, v any, fuel any) any {
+	if ((fuel <= 0) || (!stringp(v))) {
+		return v
+	} else {
+		dm := alGet(ref, "defm")
+		de := func() any { if alHas(dm, v) { return alGet(dm, v) }; return nil }()
+		e0 := alHead(alGet(ref, "order"))
+		bn := func() any { if (pairp(de) && alEq(alTail(de), alSym("param")) && (!(alEqual(alHead(de), e0)))) { return alHead(de) }; return nil }()
+		b := func() any { if alTruthy(bn) { return xaBeLeafRwBlk(ref, bn) }; return nil }()
+		ps := func() any { if alTruthy(b) { return xaBeLeafRbParams(b) }; return nil }()
+		idx := func() any { if alTruthy(ps) { return xaBeLeafRwParamPos(ps, v, 0) }; return -1 }()
+		prs := func() any { if (idx >= 0) { return xaBeLeafRwPreds(ref, bn) }; return nil }()
+		nv := func() any { if pairp(prs) { return xaBeLeafRwInvParamSrc(ref, bn, idx, v, prs, nil) }; return nil }()
+		if (alTruthy(nv) && (!(alEqual(nv, v)))) {
+			return xaBeLeafRwRootVal(ref, nv, alWrap((fuel - 1)))
+		} else {
+			return v
+		}
+	}
+}
+
+// Sole non-self incoming SSA var at param `idx` of block `bn` across all predecessors `prs`, else nil.
+// local
+func xaBeLeafRwInvParamSrc(ref any, bn any, idx any, v any, prs any, cur any) any {
+	if (prs == nil) {
+		return cur
+	} else {
+		pb := xaBeLeafRwBlk(ref, alHead(prs))
+		refs := func() any { if alTruthy(pb) { return xaBeLeafIvTermRefs(xaBeLeafRbTerm(pb)) }; return nil }()
+		mref := func() any { if alTruthy(refs) { return xaBeLeafRwSoleBref(refs, bn, nil) }; return nil }()
+		arg := func() any { if (alTruthy(mref) && pairp(nth(2, mref)) && (idx < xaListLen(nth(2, mref)))) { return nth(idx, nth(2, mref)) }; return nil }()
+		av := func() any { if alTruthy(arg) { return xaBeLeafRwVname(arg) }; return nil }()
+		if (av == nil) {
+			return nil
+		} else if alEqual(av, v) {
+			return xaBeLeafRwInvParamSrc(ref, bn, idx, v, alTail(prs), cur)
+		} else if ((cur == nil) || alEqual(cur, av)) {
+			return xaBeLeafRwInvParamSrc(ref, bn, idx, v, alTail(prs), av)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Index of parameter `v` in block parameter list `ps`, or -1.
+// local
+func xaBeLeafRwParamPos(ps any, v any, i int64) any {
+	if (ps == nil) {
+		return -1
+	} else if alEqual(xaAirVParamName(alHead(ps)), v) {
+		return i
+	} else {
+		return xaBeLeafRwParamPos(alTail(ps), v, alWrap((i + 1)))
+	}
+}
+
+// Sole `blk-ref` in `refs` targeting `bn`, or nil when zero or multiple refs target `bn`.
+// local
+func xaBeLeafRwSoleBref(refs any, bn any, found any) any {
+	if (refs == nil) {
+		return found
+	} else if alEqual(nth(1, alHead(refs)), bn) {
+		if alTruthy(found) {
+			return nil
+		} else {
+			return xaBeLeafRwSoleBref(alTail(refs), bn, alHead(refs))
+		}
+	} else {
+		return xaBeLeafRwSoleBref(alTail(refs), bn, found)
+	}
+}
+
+// Canonical identity of a tagged fixnum word: `(l.val.bits v)` or `(l.shl v 3)` canonicalizes through root copies.
+// local
+func xaBeLeafRwWordId(ref any, wn any) any {
+	rw := xaBeLeafRwRootVal(ref, wn, 8)
+	iv := xaBeLeafRwDop(ref, rw, "l.val.bits")
+	is := func() any { if alTruthy(iv) { return nil }; return xaBeLeafRwDop(ref, rw, "l.shl") }()
+	if (alTruthy(iv) && alTruthy(xaBeLeafRwVname(xaBeLeafRwArg(iv, 0)))) {
+		return alCons(alSym("vb"), xaBeLeafRwRootVal(ref, xaBeLeafRwVname(xaBeLeafRwArg(iv, 0)), 8))
+	} else if (alTruthy(is) &&
+		alEqual(xaBeLeafRwArg(is, 1), []any{alSym("imm-i"), 3}) &&
+		alTruthy(xaBeLeafRwVname(xaBeLeafRwArg(is, 0)))) {
+		return alCons(alSym("shl3"), xaBeLeafRwRootVal(ref, xaBeLeafRwVname(xaBeLeafRwArg(is, 0)), 8))
+	} else {
+		return alCons(alSym("raw"), rw)
+	}
+}
+
+// True when `tgt` is a non-entry block whose every non-backedge predecessor is `dn` via `br` arm `slot` only.
+// local
+func xaBeLeafRwDomArmP(ref any, an any, idom any, tgt any, dn any, slot any) any {
+	ti := xaBeLeafIvBidx(an, tgt)
+	db := xaBeLeafRwBlk(ref, dn)
+	ta := func() any { if (alTruthy(db) && alEqual(xaBeLeafRwTop(db), "br")) { return xaAirTermArgs(xaBeLeafRbTerm(db)) }; return nil }()
+	oSlot := func() any { if (slot == 1) { return 2 }; return 1 }()
+	return alAnd(
+		ti,
+		func() any {
+			return alAnd(
+				(ti > 0),
+				func() any {
+					return alAnd(
+						(!(alEqual(tgt, alHead(alGet(ref, "order"))))),
+						func() any {
+							return alAnd(
+								ta,
+								func() any {
+									return alAnd(
+										alEqual(nth(1, nth(slot, ta)), tgt),
+										func() any {
+											return alAnd(
+												(!(alEqual(nth(1, nth(oSlot, ta)), tgt))),
+												func() any {
+													return xaBeLeafRwDomArmPredsP(an, idom, ti, dn, xaBeLeafRwPreds(ref, tgt))
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Verify every predecessor in `prs` is either `dn` or dominated by `ti` (a loop backedge).
+// local
+func xaBeLeafRwDomArmPredsP(an any, idom any, ti any, dn any, prs any) any {
+	if (prs == nil) {
+		return true
+	} else if alEqual(alHead(prs), dn) {
+		return xaBeLeafRwDomArmPredsP(an, idom, ti, dn, alTail(prs))
+	} else {
+		pi := xaBeLeafIvBidx(an, alHead(prs))
+		return alAnd(
+			pi,
+			func() any {
+				return alAnd(
+					xaBeLeafIvDomP(idom, ti, pi),
+					func() any {
+						return xaBeLeafRwDomArmPredsP(an, idom, ti, dn, alTail(prs))
+					},
+				)
+			},
+		)
+	}
+}
+
+// Return untagged var `u` when `wn = (l.shl u 3)` and `0 <= u <= 2^60 - 1` at `bn` (no shift wraparound), else nil.
+// local
+func xaBeLeafRwUntagOf(ref any, an any, bn any, wn any) any {
+	i := xaBeLeafRwDop(ref, wn, "l.shl")
+	u := func() any { if (alTruthy(i) && alEqual(xaBeLeafRwArg(i, 1), []any{alSym("imm-i"), 3})) { return xaBeLeafRwVname(xaBeLeafRwArg(i, 0)) }; return nil }()
+	uav := func() any { if alTruthy(u) { return xaBeLeafRwAv(an, bn, []any{alSym("var"), u}) }; return nil }()
+	if (alTruthy(u) &&
+		vecp(uav) &&
+		(xaBeLeafIvLo(uav) >= 0) &&
+		(xaBeLeafIvHi(uav) <= 1152921504606846975)) {
+		return u
+	} else {
+		return nil
+	}
+}
+
+// Collect `(req-true . req-false)` `b1` sets implied by `b1` var `cn` being true (walking `l.ne ... 0`, `l.and`, `l.zext`, `l.eq ... 0`, `l.or`).
+// local
+func xaBeLeafRwReqB1(ref any, wl any, rt any, rf any, fuel any) any {
+	if ((wl == nil) || (fuel <= 0)) {
+		return alCons(rt, rf)
+	} else {
+		it := alHead(wl)
+		mode := alHead(it)
+		nm := alTail(it)
+		ins := xaBeLeafRwDinst(ref, nm)
+		op := func() any { if alTruthy(ins) { return xaBeLeafRwOp(ins) }; return "" }()
+		if (alEq(mode, alSym("t1")) && alHas(rt, nm)) {
+			return xaBeLeafRwReqB1(ref, alTail(wl), rt, rf, fuel)
+		} else if (alEq(mode, alSym("f1")) && alHas(rf, nm)) {
+			return xaBeLeafRwReqB1(ref, alTail(wl), rt, rf, fuel)
+		} else if alEq(mode, alSym("t1")) {
+			rt1 := alPut(rt, nm, true)
+			if (alEqual(op, "l.ne") &&
+				alEqual(xaBeLeafRwArg(ins, 1), []any{alSym("imm-i"), 0}) &&
+				alTruthy(xaBeLeafRwVname(xaBeLeafRwArg(ins, 0)))) {
+				return xaBeLeafRwReqB1(
+					ref,
+					alCons(alCons(alSym("nz"), xaBeLeafRwVname(xaBeLeafRwArg(ins, 0))), alTail(wl)),
+					rt1,
+					rf,
+					alWrap((fuel - 1)),
+				)
+			} else if (alEqual(op, "l.eq") &&
+				alEqual(xaBeLeafRwArg(ins, 1), []any{alSym("imm-i"), 0}) &&
+				alTruthy(xaBeLeafRwVname(xaBeLeafRwArg(ins, 0)))) {
+				return xaBeLeafRwReqB1(
+					ref,
+					alCons(alCons(alSym("zr"), xaBeLeafRwVname(xaBeLeafRwArg(ins, 0))), alTail(wl)),
+					rt1,
+					rf,
+					alWrap((fuel - 1)),
+				)
+			} else {
+				return xaBeLeafRwReqB1(ref, alTail(wl), rt1, rf, alWrap((fuel - 1)))
+			}
+		} else if alEq(mode, alSym("f1")) {
+			return xaBeLeafRwReqB1(ref, alTail(wl), rt, alPut(rf, nm, true), alWrap((fuel - 1)))
+		} else if alEq(mode, alSym("nz")) {
+			if (alEqual(op, "l.and") &&
+				alTruthy(xaBeLeafRwVname(xaBeLeafRwArg(ins, 0))) &&
+				alTruthy(xaBeLeafRwVname(xaBeLeafRwArg(ins, 1)))) {
+				return xaBeLeafRwReqB1(
+					ref,
+					alCons(alCons(alSym("nz"), xaBeLeafRwVname(xaBeLeafRwArg(ins, 0))), alCons(alCons(alSym("nz"), xaBeLeafRwVname(xaBeLeafRwArg(ins, 1))), alTail(wl))),
+					rt,
+					rf,
+					alWrap((fuel - 1)),
+				)
+			} else if (alEqual(op, "l.and") &&
+				alEqual(xaBeLeafRwArg(ins, 0), []any{alSym("imm-i"), 1}) &&
+				alTruthy(xaBeLeafRwVname(xaBeLeafRwArg(ins, 1)))) {
+				return xaBeLeafRwReqB1(
+					ref,
+					alCons(alCons(alSym("nz"), xaBeLeafRwVname(xaBeLeafRwArg(ins, 1))), alTail(wl)),
+					rt,
+					rf,
+					alWrap((fuel - 1)),
+				)
+			} else if (alEqual(op, "l.and") &&
+				alEqual(xaBeLeafRwArg(ins, 1), []any{alSym("imm-i"), 1}) &&
+				alTruthy(xaBeLeafRwVname(xaBeLeafRwArg(ins, 0)))) {
+				return xaBeLeafRwReqB1(
+					ref,
+					alCons(alCons(alSym("nz"), xaBeLeafRwVname(xaBeLeafRwArg(ins, 0))), alTail(wl)),
+					rt,
+					rf,
+					alWrap((fuel - 1)),
+				)
+			} else if (alEqual(op, "l.zext") && alTruthy(xaBeLeafRwVname(xaBeLeafRwArg(ins, 1)))) {
+				return xaBeLeafRwReqB1(
+					ref,
+					alCons(alCons(alSym("t1"), xaBeLeafRwVname(xaBeLeafRwArg(ins, 1))), alTail(wl)),
+					rt,
+					rf,
+					alWrap((fuel - 1)),
+				)
+			} else {
+				return xaBeLeafRwReqB1(ref, alTail(wl), rt, rf, alWrap((fuel - 1)))
+			}
+		} else if alEq(mode, alSym("zr")) {
+			if (alEqual(op, "l.or") &&
+				alTruthy(xaBeLeafRwVname(xaBeLeafRwArg(ins, 0))) &&
+				alTruthy(xaBeLeafRwVname(xaBeLeafRwArg(ins, 1)))) {
+				return xaBeLeafRwReqB1(
+					ref,
+					alCons(alCons(alSym("zr"), xaBeLeafRwVname(xaBeLeafRwArg(ins, 0))), alCons(alCons(alSym("zr"), xaBeLeafRwVname(xaBeLeafRwArg(ins, 1))), alTail(wl))),
+					rt,
+					rf,
+					alWrap((fuel - 1)),
+				)
+			} else if (alEqual(op, "l.or") &&
+				alEqual(xaBeLeafRwArg(ins, 0), []any{alSym("imm-i"), 0}) &&
+				alTruthy(xaBeLeafRwVname(xaBeLeafRwArg(ins, 1)))) {
+				return xaBeLeafRwReqB1(
+					ref,
+					alCons(alCons(alSym("zr"), xaBeLeafRwVname(xaBeLeafRwArg(ins, 1))), alTail(wl)),
+					rt,
+					rf,
+					alWrap((fuel - 1)),
+				)
+			} else if (alEqual(op, "l.or") &&
+				alEqual(xaBeLeafRwArg(ins, 1), []any{alSym("imm-i"), 0}) &&
+				alTruthy(xaBeLeafRwVname(xaBeLeafRwArg(ins, 0)))) {
+				return xaBeLeafRwReqB1(
+					ref,
+					alCons(alCons(alSym("zr"), xaBeLeafRwVname(xaBeLeafRwArg(ins, 0))), alTail(wl)),
+					rt,
+					rf,
+					alWrap((fuel - 1)),
+				)
+			} else if (alEqual(op, "l.zext") && alTruthy(xaBeLeafRwVname(xaBeLeafRwArg(ins, 1)))) {
+				return xaBeLeafRwReqB1(
+					ref,
+					alCons(alCons(alSym("f1"), xaBeLeafRwVname(xaBeLeafRwArg(ins, 1))), alTail(wl)),
+					rt,
+					rf,
+					alWrap((fuel - 1)),
+				)
+			} else {
+				return xaBeLeafRwReqB1(ref, alTail(wl), rt, rf, alWrap((fuel - 1)))
+			}
+		} else {
+			return xaBeLeafRwReqB1(ref, alTail(wl), rt, rf, alWrap((fuel - 1)))
+		}
+	}
+}
+
+// True when `rt`/`rf` (proven true/false `b1` vars) prove `ovf(pw' + (nw' - 8)) == 0 && (pw' + (nw' - 8)) > 0`.
+// local
+func xaBeLeafRwReqHasSumP(ref any, rtKs any, rf any, pid any, nid any) any {
+	if (rtKs == nil) {
+		return nil
+	} else {
+		ci := xaBeLeafRwDop(ref, alHead(rtKs), "l.gt")
+		rv := func() any { if (alTruthy(ci) && alEqual(xaBeLeafRwArg(ci, 1), []any{alSym("imm-i"), 0})) { return xaBeLeafRwVname(xaBeLeafRwArg(ci, 0)) }; return nil }()
+		ai := func() any { if alTruthy(rv) { return xaBeLeafRwDop(ref, rv, "l.add.ovf") }; return nil }()
+		ds := func() any { if alTruthy(ai) { return xaAirInstDsts(ai) }; return nil }()
+		o1 := func() any { if (alTruthy(ds) && pairp(alTail(ds)) && alEqual(xaAirVDstName(alHead(ds)), rv)) { return xaAirVDstName(nth(1, ds)) }; return nil }()
+		a0 := func() any { if alTruthy(o1) { return xaBeLeafRwVname(xaBeLeafRwArg(ai, 0)) }; return nil }()
+		a1 := func() any { if alTruthy(o1) { return xaBeLeafRwVname(xaBeLeafRwArg(ai, 1)) }; return nil }()
+		ok := alAnd(
+			o1,
+			func() any {
+				return alAnd(
+					alHas(rf, o1),
+					func() any {
+						return alAnd(
+							a0,
+							func() any {
+								return alAnd(
+									a1,
+									func() any {
+										return alOr(
+											alAnd(
+												alEqual(xaBeLeafRwWordId(ref, a0), pid),
+												func() any {
+													return xaBeLeafRwSub8OfP(ref, a1, nid)
+												},
+											),
+											func() any {
+												return alAnd(
+													alEqual(xaBeLeafRwWordId(ref, a1), pid),
+													func() any {
+														return xaBeLeafRwSub8OfP(ref, a0, nid)
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		if alTruthy(ok) {
+			return true
+		} else {
+			return xaBeLeafRwReqHasSumP(ref, alTail(rtKs), rf, pid, nid)
+		}
+	}
+}
+
+// True when `xn` is `(l.sub nw' (imm-i 8))` whose `nw'` matches word-id `nid`.
+// local
+func xaBeLeafRwSub8OfP(ref any, xn any, nid any) any {
+	si := xaBeLeafRwDop(ref, xn, "l.sub")
+	return alAnd(
+		si,
+		func() any {
+			return alAnd(
+				alEqual(xaBeLeafRwArg(si, 1), []any{alSym("imm-i"), 8}),
+				func() any {
+					return func() any {
+						n0 := xaBeLeafRwVname(xaBeLeafRwArg(si, 0))
+						return alAnd(n0, func() any { return alEqual(xaBeLeafRwWordId(ref, n0), nid) })
+					}()
+				},
+			)
+		},
+	)
+}
+
+// Walk dominator chain from `cur` to find a strictly dominating `single-entry` true-arm `br` proving `ovf(pid + nid - 8) == 0 && > 0`.
+// local
+func xaBeLeafRwDomOvfOkP(ref any, an any, idom any, blks any, bi any, cur any, pid any, nid any, fuel any) any {
+	if ((fuel <= 0) || (!(alHas(idom, cur)))) {
+		return nil
+	} else {
+		d := alGet(idom, cur)
+		dn := xaAirBlkName(xaAirVBlkAt(blks, d))
+		db := func() any { if alTruthy(dn) { return xaBeLeafRwBlk(ref, dn) }; return nil }()
+		ta := func() any { if (alTruthy(db) && alEqual(xaBeLeafRwTop(db), "br")) { return xaAirTermArgs(xaBeLeafRbTerm(db)) }; return nil }()
+		cn := func() any { if alTruthy(ta) { return xaBeLeafRwVname(alHead(ta)) }; return nil }()
+		t1 := func() any { if alTruthy(ta) { return nth(1, nth(1, ta)) }; return nil }()
+		hit := alAnd(
+			cn,
+			func() any {
+				return alAnd(
+					t1,
+					func() any {
+						return alAnd(
+							xaBeLeafRwDomArmP(ref, an, idom, t1, dn, 1),
+							func() any {
+								return alAnd(
+									func() any {
+										t1i := xaBeLeafIvBidx(an, t1)
+										return alAnd(t1i, func() any { return xaBeLeafIvDomP(idom, t1i, bi) })
+									}(),
+									func() any {
+										return func() any {
+											rq := xaBeLeafRwReqB1(ref, []any{alCons(alSym("t1"), cn)}, map[any]any{}, map[any]any{}, 64)
+											return xaBeLeafRwReqHasSumP(ref, mapKeys(alHead(rq)), alTail(rq), pid, nid)
+										}()
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		if alTruthy(hit) {
+			return true
+		} else if (d == cur) {
+			return nil
+		} else {
+			return xaBeLeafRwDomOvfOkP(ref, an, idom, blks, bi, d, pid, nid, alWrap((fuel - 1)))
+		}
+	}
+}
+
+// Return `word-id` of upper bound `nw` if `nw` has `Z(nw) = true` (multiple of 8) at `dn`, else nil.
+// local
+func xaBeLeafRwTag0Nid(ref any, an any, dn any, nw any) any {
+	nav := func() any { if alTruthy(nw) { return xaBeLeafRwAv(an, dn, []any{alSym("var"), nw}) }; return nil }()
+	if (vecp(nav) && alTruthy(xaBeLeafIvZ(nav))) {
+		return xaBeLeafRwWordId(ref, nw)
+	} else {
+		return nil
+	}
+}
+
+// Walk `idom` from `cur` to find a dominating strict upper bound `iw < nw` (or `iu < nw >> 3`) with `Z(nw) = true`.
+// local
+func xaBeLeafRwDomLtNid(ref any, an any, idom any, blks any, bi any, cur any, iw any, iu any, fuel any) any {
+	if ((fuel <= 0) || (!(alHas(idom, cur)))) {
+		return nil
+	} else {
+		d := alGet(idom, cur)
+		dn := xaAirBlkName(xaAirVBlkAt(blks, d))
+		db := func() any { if alTruthy(dn) { return xaBeLeafRwBlk(ref, dn) }; return nil }()
+		ta := func() any { if (alTruthy(db) && alEqual(xaBeLeafRwTop(db), "br")) { return xaAirTermArgs(xaBeLeafRbTerm(db)) }; return nil }()
+		cn := func() any { if alTruthy(ta) { return xaBeLeafRwVname(alHead(ta)) }; return nil }()
+		ci := func() any { if alTruthy(cn) { return xaBeLeafRwDinst(ref, cn) }; return nil }()
+		cop := func() any { if alTruthy(ci) { return xaBeLeafRwOp(ci) }; return "" }()
+		t1 := func() any { if alTruthy(ta) { return nth(1, nth(1, ta)) }; return nil }()
+		t2 := func() any { if alTruthy(ta) { return nth(1, nth(2, ta)) }; return nil }()
+		t1i := func() any { if alTruthy(t1) { return xaBeLeafIvBidx(an, t1) }; return nil }()
+		t2i := func() any { if alTruthy(t2) { return xaBeLeafIvBidx(an, t2) }; return nil }()
+		inT := alAnd(
+			t1i,
+			func() any {
+				return alAnd(
+					xaBeLeafRwDomArmP(ref, an, idom, t1, dn, 1),
+					func() any {
+						return xaBeLeafIvDomP(idom, t1i, bi)
+					},
+				)
+			},
+		)
+		inF := alAnd(
+			t2i,
+			func() any {
+				return alAnd(
+					xaBeLeafRwDomArmP(ref, an, idom, t2, dn, 2),
+					func() any {
+						return xaBeLeafIvDomP(idom, t2i, bi)
+					},
+				)
+			},
+		)
+		a0 := func() any { if alTruthy(ci) { return xaBeLeafRwVname(xaBeLeafRwArg(ci, 0)) }; return nil }()
+		a1 := func() any { if alTruthy(ci) { return xaBeLeafRwVname(xaBeLeafRwArg(ci, 1)) }; return nil }()
+		ub := func() any {
+			if (alTruthy(a0) &&
+				alTruthy(a1) &&
+				((alTruthy(inT) && alEqual(cop, "l.lt")) || (alTruthy(inF) && alEqual(cop, "l.ge")))) {
+				if alEqual(a0, iw) {
+					return xaBeLeafRwTag0Nid(ref, an, dn, a1)
+				} else if (alTruthy(iu) && alEqual(a0, iu)) {
+					si := xaBeLeafRwDop(ref, xaBeLeafRwRootVal(ref, a1, 8), "l.sar")
+					if (alTruthy(si) && alEqual(xaBeLeafRwArg(si, 1), []any{alSym("imm-i"), 3})) {
+						return xaBeLeafRwTag0Nid(ref, an, dn, xaBeLeafRwVname(xaBeLeafRwArg(si, 0)))
+					} else {
+						return nil
+					}
+				} else {
+					return nil
+				}
+			} else if (alTruthy(a0) &&
+				alTruthy(a1) &&
+				((alTruthy(inT) && alEqual(cop, "l.gt")) || (alTruthy(inF) && alEqual(cop, "l.le")))) {
+				if alEqual(a1, iw) {
+					return xaBeLeafRwTag0Nid(ref, an, dn, a0)
+				} else if (alTruthy(iu) && alEqual(a1, iu)) {
+					si := xaBeLeafRwDop(ref, xaBeLeafRwRootVal(ref, a0, 8), "l.sar")
+					if (alTruthy(si) && alEqual(xaBeLeafRwArg(si, 1), []any{alSym("imm-i"), 3})) {
+						return xaBeLeafRwTag0Nid(ref, an, dn, xaBeLeafRwVname(xaBeLeafRwArg(si, 0)))
+					} else {
+						return nil
+					}
+				} else {
+					return nil
+				}
+			} else {
+				return nil
+			}
+		}()
+		if (!(ub == nil)) {
+			return ub
+		} else if (d == cur) {
+			return nil
+		} else {
+			return xaBeLeafRwDomLtNid(ref, an, idom, blks, bi, d, iw, iu, alWrap((fuel - 1)))
+		}
+	}
+}
+
+// Prove `br (l.gt (l.add pw iw) 0)` statically true when `0 < pw`, `0 <= iw < nw` (all tag0), and a dominating dispatch proved `pw + nw - 8` non-overflowing > 0.
+// local
+func xaBeLeafRwR1DomSumP(ref any, an any, bi any, bn any, b any) any {
+	ta := xaAirTermArgs(xaBeLeafRbTerm(b))
+	cn := xaBeLeafRwVname(alHead(ta))
+	ci := func() any { if alTruthy(cn) { return xaBeLeafRwDop(ref, cn, "l.gt") }; return nil }()
+	sv := func() any { if (alTruthy(ci) && alEqual(xaBeLeafRwArg(ci, 1), []any{alSym("imm-i"), 0})) { return xaBeLeafRwVname(xaBeLeafRwArg(ci, 0)) }; return nil }()
+	si := func() any { if alTruthy(sv) { return xaBeLeafRwDop(ref, sv, "l.add") }; return nil }()
+	x0 := func() any { if alTruthy(si) { return xaBeLeafRwVname(xaBeLeafRwArg(si, 0)) }; return nil }()
+	x1 := func() any { if alTruthy(si) { return xaBeLeafRwVname(xaBeLeafRwArg(si, 1)) }; return nil }()
+	if (!(alTruthy(x0) && alTruthy(x1))) {
+		return nil
+	} else {
+		av0 := xaBeLeafRwAv(an, bn, []any{alSym("var"), x0})
+		av1 := xaBeLeafRwAv(an, bn, []any{alSym("var"), x1})
+		ok0 := alAnd(
+			vecp(av0),
+			func() any {
+				return alAnd(
+					xaBeLeafIvZ(av0),
+					func() any {
+						return alAnd(vecp(av1), func() any { return xaBeLeafIvZ(av1) })
+					},
+				)
+			},
+		)
+		idom := alGet(an, "idom")
+		blks := alGet(alGet(an, "cfg"), "blks")
+		return alAnd(
+			ok0,
+			func() any {
+				return alOr(
+					alAnd(
+						(xaBeLeafIvLo(av0) > 0),
+						func() any {
+							return alAnd(
+								(xaBeLeafIvLo(av1) >= 0),
+								func() any {
+									return func() any {
+										nid := xaBeLeafRwDomLtNid(ref, an, idom, blks, bi, bi, x1, xaBeLeafRwUntagOf(ref, an, bn, x1), 64)
+										return alAnd(
+											nid,
+											func() any {
+												return xaBeLeafRwDomOvfOkP(ref, an, idom, blks, bi, bi, xaBeLeafRwWordId(ref, x0), nid, 64)
+											},
+										)
+									}()
+								},
+							)
+						},
+					),
+					func() any {
+						return alAnd(
+							(xaBeLeafIvLo(av1) > 0),
+							func() any {
+								return alAnd(
+									(xaBeLeafIvLo(av0) >= 0),
+									func() any {
+										return func() any {
+											nid := xaBeLeafRwDomLtNid(ref, an, idom, blks, bi, bi, x0, xaBeLeafRwUntagOf(ref, an, bn, x0), 64)
+											return alAnd(
+												nid,
+												func() any {
+													return xaBeLeafRwDomOvfOkP(ref, an, idom, blks, bi, bi, xaBeLeafRwWordId(ref, x1), nid, 64)
+												},
+											)
+										}()
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+	}
+}
+
 // Normalized trap kind of terminator `tm` (string), or `nil` when `tm` is not a trap or has no valid kind.
 func xaBeLeafRwTrapKind(tm any) any {
 	if alEqual(alStr(xaAirTermOp(tm)), "trap") {
@@ -2916,26 +3614,15 @@ func xaBeLeafRwR8eBlkOkP(ref any, b any) any {
 								func() any {
 									return func() any {
 										if alTruthy(callP) {
-											return ((alEqual(top, "trap") || alEqual(top, "ret")) &&
-												(alEqual(rs, "rt_error") ||
-													alEqual(rs, "rt_err_user") ||
-													alEqual(rs, "rt_err_type") ||
-													alEqual(rs, "rt_err_not_num") ||
-													alEqual(rs, "rt_err_not_str") ||
-													alEqual(rs, "rt_err_i64_msg") ||
-													alEqual(rs, "rt_prim_oob") ||
-													alEqual(rs, "rt_prim_oob_val") ||
-													alEqual(rs, "rt_ffi_trap_msg") ||
-													alEqual(rs, "rt_ffi_err_int_ovf") ||
-													alEqual(rs, "rt_ffi_sb_cap_val") ||
-													alEqual(rs, "rt_ffi_sb_cap_i64") ||
-													alEqual(rs, "rt_w1d_err_not_num_val") ||
-													alEqual(rs, "rt_w1d_err_vsz_val") ||
-													alEqual(rs, "rt_w1d_err_not_i32v_val") ||
-													alEqual(rs, "rt_w1d_err_not_i64v_val") ||
-													alEqual(rs, "rt_w1d_err_not_u8v_val") ||
-													alEqual(rs, "rt_w1d_err_not_f64v_val") ||
-													alEqual(rs, "rt_w1d_err_i32_rng_val")))
+											return alAnd(
+												(alEqual(top, "trap") || alEqual(top, "ret")),
+												func() any {
+													return xaSetHas(
+														rs,
+														" rt_error rt_err_user rt_err_type rt_err_not_num rt_err_not_str rt_err_i64_msg rt_prim_oob rt_prim_oob_val rt_ffi_trap_msg rt_ffi_err_int_ovf rt_ffi_sb_cap_val rt_ffi_sb_cap_i64 rt_w1d_err_not_num_val rt_w1d_err_vsz_val rt_w1d_err_not_i32v_val rt_w1d_err_not_i64v_val rt_w1d_err_not_u8v_val rt_w1d_err_not_f64v_val rt_w1d_err_i32_rng_val ",
+													)
+												},
+											)
 										} else {
 											return xaBeLeafRwR8eTrapP(tm)
 										}
@@ -2988,31 +3675,20 @@ func xaBeLeafRwR8e(ref any, bn any) any {
 // True when runtime symbol `rs` is a scalar FFI read/write/ptr-add fallback (must be proved by R1/R3/R3w or
 // remain strict `R8` under Theorem 2 Test #5, never outlined by `R8ncro`).
 func xaBeLeafRwScalarFfiFbP(rs any) any {
-	return ((alLen(rs) > 11) &&
-		(alEqual(rs, "rt_ffi_read_u8") ||
-			alEqual(rs, "rt_ffi_read_u16") ||
-			alEqual(rs, "rt_ffi_read_i32") ||
-			alEqual(rs, "rt_ffi_read_u32") ||
-			alEqual(rs, "rt_ffi_read_u32_be") ||
-			alEqual(rs, "rt_ffi_read_i64") ||
-			alEqual(rs, "rt_ffi_read_i64_fx") ||
-			alEqual(rs, "rt_ffi_read_u64") ||
-			alEqual(rs, "rt_ffi_read_u64_be") ||
-			alEqual(rs, "rt_ffi_read_f32") ||
-			alEqual(rs, "rt_ffi_read_f64") ||
-			alEqual(rs, "rt_ffi_read_f32_u") ||
-			alEqual(rs, "rt_ffi_read_f64_u") ||
-			alEqual(rs, "rt_ffi_write_u8") ||
-			alEqual(rs, "rt_ffi_write_u16") ||
-			alEqual(rs, "rt_ffi_write_i32") ||
-			alEqual(rs, "rt_ffi_write_u32_be") ||
-			alEqual(rs, "rt_ffi_write_i64") ||
-			alEqual(rs, "rt_ffi_write_u64_be") ||
-			alEqual(rs, "rt_ffi_write_f32") ||
-			alEqual(rs, "rt_ffi_write_f64") ||
-			alEqual(rs, "rt_ffi_write_f32_u") ||
-			alEqual(rs, "rt_ffi_write_f64_u") ||
-			alEqual(rs, "rt_ffi_ptr_add")))
+	return alAnd(
+		(alLen(rs) > 11),
+		func() any {
+			return alAnd(
+				stringEqAt(rs, 0, "rt_ffi_"),
+				func() any {
+					return xaSetHas(
+						rs,
+						" rt_ffi_read_u8 rt_ffi_read_u16 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_read_u32_be rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_read_u64 rt_ffi_read_u64_be rt_ffi_read_f32 rt_ffi_read_f64 rt_ffi_read_f32_u rt_ffi_read_f64_u rt_ffi_write_u8 rt_ffi_write_u16 rt_ffi_write_i32 rt_ffi_write_u32_be rt_ffi_write_i64 rt_ffi_write_u64_be rt_ffi_write_f32 rt_ffi_write_f64 rt_ffi_write_f32_u rt_ffi_write_f64_u rt_ffi_ptr_add ",
+					)
+				},
+			)
+		},
+	)
 }
 
 // True when decoded runtime callee name `rs` is `rt_div_zero` or a scalar FFI fallback.
@@ -3892,20 +4568,25 @@ func xaBeLeafRwR17LeWalk(ref any, cfg any, idom any, bi any, sk any, ek any, ns 
 
 // True when runtime symbol `rs` is one of the 14 pure borrowed-slice FFI routines expanded by R17.
 func xaBeLeafRwR17SymP(rs any) any {
-	return (alEqual(rs, "rt_ffi_crc32c") ||
-		alEqual(rs, "rt_ffi_find_byte") ||
-		alEqual(rs, "rt_ffi_memeq") ||
-		alEqual(rs, "rt_ffi_memset") ||
-		alEqual(rs, "rt_ffi_memcpy") ||
-		alEqual(rs, "rt_ffi_copy_at") ||
-		alEqual(rs, "rt_ffi_xxh64") ||
-		alEqual(rs, "rt_ffi_skip_json_ws") ||
-		alEqual(rs, "rt_ffi_find_json_special") ||
-		alEqual(rs, "rt_ffi_span_eq") ||
-		alEqual(rs, "rt_ffi_read_leb128_to") ||
-		alEqual(rs, "rt_ffi_read_zigzag_to") ||
-		alEqual(rs, "rt_ffi_write_leb128") ||
-		alEqual(rs, "rt_ffi_write_zigzag"))
+	return alAnd(
+		stringp(rs),
+		func() any {
+			return alAnd(
+				(alLen(rs) >= 12),
+				func() any {
+					return alAnd(
+						stringEqAt(rs, 0, "rt_ffi_"),
+						func() any {
+							return xaSetHas(
+								rs,
+								" rt_ffi_crc32c rt_ffi_find_byte rt_ffi_memeq rt_ffi_memset rt_ffi_memcpy rt_ffi_copy_at rt_ffi_xxh64 rt_ffi_skip_json_ws rt_ffi_find_json_special rt_ffi_span_eq rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_write_leb128 rt_ffi_write_zigzag ",
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // (R17) Checked borrowed-slice FFI call expansion for `dn = (call.rt (sym rt_ffi_*) ...)`.

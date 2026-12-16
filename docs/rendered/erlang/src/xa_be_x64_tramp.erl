@@ -2899,41 +2899,22 @@ xa_be_x64_pp_sld_lv_ctx(Ir, NoMvRetP, LvCtx) ->
 %% `rt_err_user`, and all argument-taking `rt_err_*` routines).
 % -spec xa_be_x64_pp_sld_trap_call_p(any()) -> boolean().
 xa_be_x64_pp_sld_trap_call_p(Tgt) ->
-    (is_list(Tgt) andalso
-        ((Tgt =:= "rt_prim_oob") orelse
-            (Tgt =:= "rt_prim_oob_val") orelse
-            (Tgt =:= "rt_div_zero") orelse
-            (Tgt =:= "rt_gc_oom") orelse
-            (Tgt =:= "rt_sb_stack_err") orelse
-            (Tgt =:= "rt_sandbox_fuel_err") orelse
-            (Tgt =:= "rt_err_pair") orelse
-            (Tgt =:= "rt_err_pair_val") orelse
-            (Tgt =:= "rt_err_not_num") orelse
-            (Tgt =:= "rt_err_not_num_val") orelse
-            (Tgt =:= "rt_err_not_str") orelse
-            (Tgt =:= "rt_err_not_str_val") orelse
-            (Tgt =:= "rt_err_not_vec") orelse
-            (Tgt =:= "rt_err_str_big") orelse
-            (Tgt =:= "rt_err_str_big_val") orelse
-            (Tgt =:= "rt_err_arity") orelse
-            (Tgt =:= "rt_err_notfn") orelse
-            (Tgt =:= "rt_err_type") orelse
-            (Tgt =:= "rt_err_type_val") orelse
-            (Tgt =:= "rt_err_match_arity") orelse
-            (Tgt =:= "rt_err_match_fail") orelse
-            (Tgt =:= "rt_err_i64raw_ovf") orelse
-            (Tgt =:= "rt_err_catch_depth") orelse
-            (Tgt =:= "rt_err_not_map") orelse
-            (Tgt =:= "rt_err_not_slice") orelse
-            (Tgt =:= "rt_err_depth") orelse
-            (Tgt =:= "rt_err_i32_rng") orelse
-            (Tgt =:= "rt_err_u8_rng") orelse
-            (Tgt =:= "rt_err_f32add_len") orelse
-            (Tgt =:= "rt_err_i32add_len") orelse
-            (Tgt =:= "rt_err_nul") orelse
-            (Tgt =:= "rt_err_io") orelse
-            (Tgt =:= "rt_err_f64_int") orelse
-            (Tgt =:= "rt_err_arena_depth"))).
+    case is_list(Tgt) of
+        true ->
+            case (al_len(Tgt) >= 9) of
+                true ->
+                    case al_truthy(string_eq_at(Tgt, 0, "rt_")) of
+                        true ->
+                            xa_set_has(
+                                Tgt,
+                                " rt_prim_oob rt_prim_oob_val rt_div_zero rt_gc_oom rt_sb_stack_err rt_sandbox_fuel_err rt_err_pair rt_err_pair_val rt_err_not_num rt_err_not_num_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_str_big rt_err_str_big_val rt_err_arity rt_err_notfn rt_err_type rt_err_type_val rt_err_match_arity rt_err_match_fail rt_err_i64raw_ovf rt_err_catch_depth rt_err_not_map rt_err_not_slice rt_err_depth rt_err_i32_rng rt_err_u8_rng rt_err_f32add_len rt_err_i32add_len rt_err_nul rt_err_io rt_err_f64_int rt_err_arena_depth "
+                            );
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
 
 %% Stage-0 tail-recursive CFG deadness proof for non-pointer-proven `d` (treats strictly 0-arg noreturn runtime
 %% traps as dead exits; treats `op 75` (`pause`) as fallthrough; fails closed on all other calls or budget exhaustion).

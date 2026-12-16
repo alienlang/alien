@@ -2242,20 +2242,25 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Runtime routines that read only the `f64` payload of their `val` arguments, never their identity.
 [[nodiscard]] AlVal xa_air_sroa_bx_rt_p(auto rtn) {
-  return (al_equal(rtn, "rt_b_f64_add") ||
-    al_equal(rtn, "rt_b_f64_sub") ||
-    al_equal(rtn, "rt_b_f64_mul") ||
-    al_equal(rtn, "rt_b_f64_div") ||
-    al_equal(rtn, "rt_b_f64_lt") ||
-    al_equal(rtn, "rt_b_f64_gt") ||
-    al_equal(rtn, "rt_b_f64_eq") ||
-    al_equal(rtn, "rt_b_f64_sqrt") ||
-    al_equal(rtn, "rt_b_f64_floor") ||
-    al_equal(rtn, "rt_b_f64_ceil") ||
-    al_equal(rtn, "rt_b_f64_trunc") ||
-    al_equal(rtn, "rt_b_f64_to_bits") ||
-    al_equal(rtn, "rt_b_f64_to_int") ||
-    al_equal(rtn, "rt_b_f64_to_str"));
+  return al_and(
+    al_is_str(rtn),
+    [&]() -> AlVal {
+      return al_and(
+        (al_len(rtn) >= int64_t{11}),
+        [&]() -> AlVal {
+          return al_and(
+            al_string_eq_at(rtn, int64_t{0}, "rt_b_f64_"),
+            [&]() -> AlVal {
+              return xa_set_has(
+                rtn,
+                " rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_to_bits rt_b_f64_to_int rt_b_f64_to_str "
+              );
+            }
+          );
+        }
+      );
+    }
+  );
 }
 
 /// Identity class of an instruction's variable operands: 'value when each is read only for its numeric value or kind,

@@ -110,19 +110,7 @@
 
 ;; Return true when `ty` is in the closed atomic FFI parameter type subset (excludes `void` and `c-fn`).
 (def xa-ffi-atomic-param-type-valid-p (ty)
-  (and (stringp ty)
-       (or (equal ty "i64")
-           (equal ty "u64")
-           (equal ty "i32")
-           (equal ty "u32")
-           (equal ty "f64")
-           (equal ty "f32")
-           (equal ty "bool")
-           (equal ty "c-ptr")
-           (equal ty "c-str")
-           (equal ty "c-bytes")
-           (equal ty "c-bytes-view")
-           (equal ty "c-mut-bytes"))))
+  (xa-set-has ty " i64 u64 i32 u32 f64 f32 bool c-ptr c-str c-bytes c-bytes-view c-mut-bytes "))
 
 ;; Return true when `ty` is in the closed FFI return type subset (excludes `c-str` and `c-fn`).
 (def xa-ffi-ret-type-valid-p (ty)
@@ -384,9 +372,12 @@
                ((null (xa-ffi-ret-type-valid-p rty))
                 (error (cat "FFI error in " (cat ctx (cat ": invalid FFI return type " (str raw-ret))))))
                (t
-                (let ((on-err (if (fx= flen 8)
-                                (xa-ffi-parse-export-on-error form ctx rty)
-                                (if strict-p (xa-ffi-strict-default-on-error rty) 0))))
+                (let ((on-err
+                        (cond
+                          ((fx= flen 8)
+                           (xa-ffi-parse-export-on-error form ctx rty))
+                          (strict-p (xa-ffi-strict-default-on-error rty))
+                          (t 0))))
                   (xa-ffi-mk-export-err c-sym (str afn-sym) params rty on-err)))))))))))
 
 ;; Parse a top-level `(export-c ...)` form with default (non-strict) `:on-error 0` behavior.

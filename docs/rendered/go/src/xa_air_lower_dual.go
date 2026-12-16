@@ -1974,33 +1974,10 @@ func xaAirLDualArgItems(ix any, args any, bd any, stk any) any {
 // True for a builtin whose every result is a newly boxed float, or that never returns (`error`).
 // local
 func xaAirLDualFreshOpP(bn any) any {
-	return (stringp(bn) &&
-		(alEqual(bn, "f64+") ||
-			alEqual(bn, "f64-") ||
-			alEqual(bn, "f64*") ||
-			alEqual(bn, "f64/") ||
-			alEqual(bn, "f64sqrt") ||
-			alEqual(bn, "f64-fma") ||
-			alEqual(bn, "f32-fma") ||
-			alEqual(bn, "f64-floor") ||
-			alEqual(bn, "f64-ceil") ||
-			alEqual(bn, "f64-trunc") ||
-			alEqual(bn, "f64-vec-ref") ||
-			alEqual(bn, "f32-vec-ref") ||
-			alEqual(bn, "f64-vec-dot") ||
-			alEqual(bn, "f32-vec-dot") ||
-			alEqual(bn, "f32-vec-dot-at") ||
-			alEqual(bn, "f64-vec-sum") ||
-			alEqual(bn, "f32-vec-sum") ||
-			alEqual(bn, "ext-bytes-f32-dot-at") ||
-			alEqual(bn, "ext-bytes-f32-l2-at") ||
-			alEqual(bn, "__xa_raw_f64_ref") ||
-			alEqual(bn, "bits->f64") ||
-			alEqual(bn, "bytes-f64-at") ||
-			alEqual(bn, "ffi-read-f64") ||
-			alEqual(bn, "ffi-read-f32") ||
-			alEqual(bn, "ffi-f64-dot-ptr") ||
-			alEqual(bn, "error")))
+	return xaSetHas(
+		bn,
+		" f64+ f64- f64* f64/ f64sqrt f64-fma f32-fma f64-floor f64-ceil f64-trunc f64-vec-ref f32-vec-ref f64-vec-dot f32-vec-dot f32-vec-dot-at f64-vec-sum f32-vec-sum ext-bytes-f32-dot-at ext-bytes-f32-l2-at __xa_raw_f64_ref bits->f64 bytes-f64-at ffi-read-f64 ffi-read-f32 ffi-f64-dot-ptr error ",
+	)
 }
 
 // True when `x` is never a float (so `(f64 x)` boxes a new one rather than returning `x`): an integer literal, a

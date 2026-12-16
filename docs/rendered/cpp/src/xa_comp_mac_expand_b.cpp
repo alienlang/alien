@@ -1455,19 +1455,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Recognizes declarative top-level forms (`import`, `export`, `struct`, `data`, internal metas) skipped by
 /// `--pure` checking.
 [[nodiscard]] AlVal xa_pure_top_skip_p(auto hn) {
-  return (al_equal(hn, "import") ||
-    al_equal(hn, "export") ||
-    al_equal(hn, "extern-c") ||
-    al_equal(hn, "export-c") ||
-    al_equal(hn, "defstruct") ||
-    al_equal(hn, "struct") ||
-    al_equal(hn, "data") ||
-    al_equal(hn, "type") ||
-    al_equal(hn, "__xa_struct_meta") ||
-    al_equal(hn, "__xa_data_meta") ||
-    al_equal(hn, "__xa_type_meta") ||
-    al_equal(hn, "__xa_newtype_meta") ||
-    al_equal(hn, "__xa_mod_priv_meta"));
+  return xa_set_has(
+    hn,
+    " import export extern-c export-c defstruct struct data type __xa_struct_meta __xa_data_meta __xa_type_meta __xa_newtype_meta __xa_mod_priv_meta "
+  );
 }
 
 /// Explicit-stack `--pure` syntax gate rejecting imperative forms (`defvar`, `setq`, `while`) and typed

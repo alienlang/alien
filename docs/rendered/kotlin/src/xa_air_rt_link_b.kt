@@ -145,26 +145,16 @@ fun xaAirRtRefsUseSymP(refs: Any?): Any? {
         refs == null -> {
             return null
         }
-        run {
+        (run {
             val nm = refs.first
             (stringp(nm) &&
-                (nm == "rt_intern_buf" ||
-                    nm == "rt_intern_buf_ptr" ||
-                    nm == "rt_b_string_to_symbol" ||
-                    nm == "rt_clo_string_to_symbol" ||
-                    nm == "rt_b_sym" ||
-                    nm == "rt_clo_sym" ||
-                    nm == "rt_b_slice_to_symbol" ||
-                    nm == "rt_clo_slice_to_symbol" ||
-                    nm == "rt_str_range_to_sym" ||
-                    nm == "rt_b_parse_lisp" ||
-                    nm == "rt_clo_parse_lisp" ||
-                    nm == "rt_parse_lisp" ||
-                    nm == "rt_b_format_program" ||
-                    nm == "rt_clo_format_program" ||
-                    nm == "rt_cli_aln_file_arg" ||
-                    nm == "rt_cli_aln_manifest"))
-        } -> {
+                nm.size >= 8L &&
+                (stringEqAt(nm, 0L, "rt_")) != null &&
+                (xaSetHas(
+                    nm,
+                    " rt_intern_buf rt_intern_buf_ptr rt_b_string_to_symbol rt_clo_string_to_symbol rt_b_sym rt_clo_sym rt_b_slice_to_symbol rt_clo_slice_to_symbol rt_str_range_to_sym rt_b_parse_lisp rt_clo_parse_lisp rt_parse_lisp rt_b_format_program rt_clo_format_program rt_cli_aln_file_arg rt_cli_aln_manifest "
+                )) != null)
+        }) != null -> {
             return true
         }
         else -> {
@@ -179,24 +169,16 @@ private fun xaAirRtRefsUseHotSymP(refs: Any?): Any? {
         refs == null -> {
             return null
         }
-        run {
+        (run {
             val nm = refs.first
             (stringp(nm) &&
-                (nm == "rt_b_string_to_symbol" ||
-                    nm == "rt_clo_string_to_symbol" ||
-                    nm == "rt_b_sym" ||
-                    nm == "rt_clo_sym" ||
-                    nm == "rt_b_slice_to_symbol" ||
-                    nm == "rt_clo_slice_to_symbol" ||
-                    nm == "rt_str_range_to_sym" ||
-                    nm == "rt_b_parse_lisp" ||
-                    nm == "rt_clo_parse_lisp" ||
-                    nm == "rt_parse_lisp" ||
-                    nm == "rt_b_format_program" ||
-                    nm == "rt_clo_format_program" ||
-                    nm == "rt_cli_aln_file_arg" ||
-                    nm == "rt_cli_aln_manifest"))
-        } -> {
+                nm.size >= 8L &&
+                (stringEqAt(nm, 0L, "rt_")) != null &&
+                (xaSetHas(
+                    nm,
+                    " rt_b_string_to_symbol rt_clo_string_to_symbol rt_b_sym rt_clo_sym rt_b_slice_to_symbol rt_clo_slice_to_symbol rt_str_range_to_sym rt_b_parse_lisp rt_clo_parse_lisp rt_parse_lisp rt_b_format_program rt_clo_format_program rt_cli_aln_file_arg rt_cli_aln_manifest "
+                )) != null)
+        }) != null -> {
             return true
         }
         else -> {

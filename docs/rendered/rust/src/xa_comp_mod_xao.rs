@@ -1969,39 +1969,9 @@ pub fn xa_xao_t21_vec_head_p(hs: Val) -> Val {
 
 /// Recognizes the five packed length-indexed vector heads in bare, unique `!`, and borrowed `&` spellings.
 pub fn xa_xao_t21_lenvec_head_p(hs: Val) -> Val {
-    (
-        (hs == "f64-vec") ||
-        (
-            (hs == "i64-vec") ||
-            (
-                (hs == "f32-vec") ||
-                (
-                    (hs == "i32-vec") ||
-                    (
-                        (hs == "u8-vec") ||
-                        (
-                            (hs == "!f64-vec") ||
-                            (
-                                (hs == "!i64-vec") ||
-                                (
-                                    (hs == "!f32-vec") ||
-                                    (
-                                        (hs == "!i32-vec") ||
-                                        (
-                                            (hs == "!u8-vec") ||
-                                            (
-                                                (hs == "&f64-vec") ||
-                                                ((hs == "&i64-vec") || ((hs == "&f32-vec") || ((hs == "&i32-vec") || (hs == "&u8-vec"))))
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    xa_set_has(
+        hs,
+        " f64-vec i64-vec f32-vec i32-vec u8-vec !f64-vec !i64-vec !f32-vec !i32-vec !u8-vec &f64-vec &i64-vec &f32-vec &i32-vec &u8-vec "
     )
 }
 

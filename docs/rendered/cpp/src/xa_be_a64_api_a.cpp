@@ -467,6 +467,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
   else return AlVal(xs);
 }
+inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string& pat) {
+  if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;
+  return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
+}
 
 [[nodiscard]] AlVal xa_air_ipa_svnm_insts_ok_p(auto insts, int64_t i, int64_t n);
 [[nodiscard]] AlVal xa_be_a64_sw_retarget_br(auto br_ins, auto new_lbl);
@@ -6550,23 +6554,25 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// True when `tgt` is a zero-argument noreturn AArch64 runtime trap symbol safe for per-function cold stub dedup.
 [[nodiscard]] AlVal xa_be_a64_zero_arg_trap_p(auto tgt) {
-  return (al_is_str(tgt) &&
-    (al_equal(tgt, "rt_err_type") ||
-      al_equal(tgt, "rt_err_pair") ||
-      al_equal(tgt, "rt_err_not_num") ||
-      al_equal(tgt, "rt_err_not_str") ||
-      al_equal(tgt, "rt_err_not_vec") ||
-      al_equal(tgt, "rt_err_notfn") ||
-      al_equal(tgt, "rt_prim_oob") ||
-      al_equal(tgt, "rt_div_zero") ||
-      al_equal(tgt, "rt_err_arity") ||
-      al_equal(tgt, "rt_err_i64raw_ovf") ||
-      al_equal(tgt, "rt_sb_cap_err") ||
-      al_equal(tgt, "rt_sb_stack_err") ||
-      al_equal(tgt, "rt_err_match_arity") ||
-      al_equal(tgt, "rt_err_match_fail") ||
-      al_equal(tgt, "rt_sandbox_fuel_err") ||
-      al_equal(tgt, "rt_gc_oom")));
+  return al_and(
+    al_is_str(tgt),
+    [&]() -> AlVal {
+      return al_and(
+        (al_len(tgt) >= int64_t{9}),
+        [&]() -> AlVal {
+          return al_and(
+            al_string_eq_at(tgt, int64_t{0}, "rt_"),
+            [&]() -> AlVal {
+              return xa_set_has(
+                tgt,
+                " rt_err_type rt_err_pair rt_err_not_num rt_err_not_str rt_err_not_vec rt_err_notfn rt_prim_oob rt_div_zero rt_err_arity rt_err_i64raw_ovf rt_sb_cap_err rt_sb_stack_err rt_err_match_arity rt_err_match_fail rt_sandbox_fuel_err rt_gc_oom "
+              );
+            }
+          );
+        }
+      );
+    }
+  );
 }
 
 /// True when `ins` is a dead pure caller-saved scratch move into `x0..x17` before a 0-arg noreturn trap.

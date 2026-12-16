@@ -2313,21 +2313,10 @@ xa_xao_t21_vec_head_p(Hs) ->
 
 %% Recognizes the five packed length-indexed vector heads in bare, unique `!`, and borrowed `&` spellings.
 xa_xao_t21_lenvec_head_p(Hs) ->
-    ((Hs =:= "f64-vec") orelse
-        (Hs =:= "i64-vec") orelse
-        (Hs =:= "f32-vec") orelse
-        (Hs =:= "i32-vec") orelse
-        (Hs =:= "u8-vec") orelse
-        (Hs =:= "!f64-vec") orelse
-        (Hs =:= "!i64-vec") orelse
-        (Hs =:= "!f32-vec") orelse
-        (Hs =:= "!i32-vec") orelse
-        (Hs =:= "!u8-vec") orelse
-        (Hs =:= "&f64-vec") orelse
-        (Hs =:= "&i64-vec") orelse
-        (Hs =:= "&f32-vec") orelse
-        (Hs =:= "&i32-vec") orelse
-        (Hs =:= "&u8-vec")).
+    xa_set_has(
+        Hs,
+        " f64-vec i64-vec f32-vec i32-vec u8-vec !f64-vec !i64-vec !f32-vec !i32-vec !u8-vec &f64-vec &i64-vec &f32-vec &i32-vec &u8-vec "
+    ).
 
 %% Recognizes structural record type heads (bare, unique `!`, borrowed `&`).
 xa_xao_t21_rec_head_p(Hs) ->

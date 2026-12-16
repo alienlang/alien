@@ -1842,33 +1842,10 @@ xa_air_l_dual_arg_items(Ix, Args, Bd, Stk) ->
 %% True for a builtin whose every result is a newly boxed float, or that never returns (`error`).
 % local
 xa_air_l_dual_fresh_op_p(Bn) ->
-    (is_list(Bn) andalso
-        ((Bn =:= "f64+") orelse
-            (Bn =:= "f64-") orelse
-            (Bn =:= "f64*") orelse
-            (Bn =:= "f64/") orelse
-            (Bn =:= "f64sqrt") orelse
-            (Bn =:= "f64-fma") orelse
-            (Bn =:= "f32-fma") orelse
-            (Bn =:= "f64-floor") orelse
-            (Bn =:= "f64-ceil") orelse
-            (Bn =:= "f64-trunc") orelse
-            (Bn =:= "f64-vec-ref") orelse
-            (Bn =:= "f32-vec-ref") orelse
-            (Bn =:= "f64-vec-dot") orelse
-            (Bn =:= "f32-vec-dot") orelse
-            (Bn =:= "f32-vec-dot-at") orelse
-            (Bn =:= "f64-vec-sum") orelse
-            (Bn =:= "f32-vec-sum") orelse
-            (Bn =:= "ext-bytes-f32-dot-at") orelse
-            (Bn =:= "ext-bytes-f32-l2-at") orelse
-            (Bn =:= "__xa_raw_f64_ref") orelse
-            (Bn =:= "bits->f64") orelse
-            (Bn =:= "bytes-f64-at") orelse
-            (Bn =:= "ffi-read-f64") orelse
-            (Bn =:= "ffi-read-f32") orelse
-            (Bn =:= "ffi-f64-dot-ptr") orelse
-            (Bn =:= "error"))).
+    xa_set_has(
+        Bn,
+        " f64+ f64- f64* f64/ f64sqrt f64-fma f32-fma f64-floor f64-ceil f64-trunc f64-vec-ref f32-vec-ref f64-vec-dot f32-vec-dot f32-vec-dot-at f64-vec-sum f32-vec-sum ext-bytes-f32-dot-at ext-bytes-f32-l2-at __xa_raw_f64_ref bits->f64 bytes-f64-at ffi-read-f64 ffi-read-f32 ffi-f64-dot-ptr error "
+    ).
 
 %% True when `x` is never a float (so `(f64 x)` boxes a new one rather than returning `x`): an integer literal, a
 %% parameter guarded as an integer, or a fixnum builtin call (no local or user definition `dn` of that name).

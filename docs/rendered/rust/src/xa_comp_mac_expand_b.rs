@@ -788,36 +788,9 @@ pub fn xa_pure_push_match(cls: Val, bnd: Val, isrecv: Val, stk: Val) -> Val {
 /// Recognizes declarative top-level forms (`import`, `export`, `struct`, `data`, internal metas) skipped by
 /// `--pure` checking.
 pub fn xa_pure_top_skip_p(hn: Val) -> Val {
-    (
-        (hn == "import") ||
-        (
-            (hn == "export") ||
-            (
-                (hn == "extern-c") ||
-                (
-                    (hn == "export-c") ||
-                    (
-                        (hn == "defstruct") ||
-                        (
-                            (hn == "struct") ||
-                            (
-                                (hn == "data") ||
-                                (
-                                    (hn == "type") ||
-                                    (
-                                        (hn == "__xa_struct_meta") ||
-                                        (
-                                            (hn == "__xa_data_meta") ||
-                                            ((hn == "__xa_type_meta") || ((hn == "__xa_newtype_meta") || (hn == "__xa_mod_priv_meta")))
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    xa_set_has(
+        hn,
+        " import export extern-c export-c defstruct struct data type __xa_struct_meta __xa_data_meta __xa_type_meta __xa_newtype_meta __xa_mod_priv_meta "
     )
 }
 

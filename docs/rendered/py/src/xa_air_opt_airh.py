@@ -1999,56 +1999,28 @@ def xa_air_opt_h_inline_dir_call_ok_p(opstr, callee_name, valtbl, data_kinds, ar
 # local
 def xa_air_opt_h_inline_o2_rt_p(rt_name, data_kinds):
     return (
-        al_bool((not (data_kinds.get(sym("rt-ok")) is None))) and
         (
-            al_bool((not (data_kinds.get(sym("mv-rt")) is None))) and
             (
-                al_equal(rt_name, "rt_b_len") or
                 (
-                    al_equal(rt_name, "rt_b_string_length") or
                     (
-                        al_equal(rt_name, "rt_b_vec_len") or
-                        (
-                            al_equal(rt_name, "rt_b_i64_vec_len") or
-                            (
-                                al_equal(rt_name, "rt_b_i32_vec_len") or
-                                (
-                                    al_equal(rt_name, "rt_b_u8_vec_len") or
-                                    (
-                                        al_equal(rt_name, "rt_b_f64_vec_len") or
-                                        (
-                                            al_equal(rt_name, "rt_b_f32_vec_len") or
-                                            (
-                                                al_equal(rt_name, "rt_b_bytes_find_byte") or
-                                                (
-                                                    al_equal(rt_name, "rt_b_bytes_find_byte_in") or
-                                                    (
-                                                        al_equal(rt_name, "rt_b_bytes_skip_ws") or
-                                                        (
-                                                            al_equal(rt_name, "rt_b_bytes_find_json_special") or
-                                                            (
-                                                                al_equal(rt_name, "rt_b_bytes_byte") or
-                                                                (
-                                                                    al_equal(rt_name, "rt_b_bytes_scan_atom") or
-                                                                    (
-                                                                        al_equal(rt_name, "rt_b_char_code_at") or
-                                                                        (al_equal(rt_name, "rt_b_string_eq_at") or al_equal(rt_name, "rt_b_string_find"))
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
+                        xa_set_has(
+                            rt_name,
+                            " rt_b_len rt_b_string_length rt_b_vec_len rt_b_i64_vec_len rt_b_i32_vec_len rt_b_u8_vec_len rt_b_f64_vec_len rt_b_f32_vec_len rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_skip_ws rt_b_bytes_find_json_special rt_b_bytes_byte rt_b_bytes_scan_atom rt_b_char_code_at rt_b_string_eq_at rt_b_string_find "
                         )
+                        if al_truthy(string_eq_at(rt_name, 0, "rt_b_"))
+                        else None
                     )
+                    if (al_len(rt_name) >= 8)
+                    else None
                 )
+                if stringp(rt_name)
+                else None
             )
+            if (not (data_kinds.get(sym("mv-rt")) is None))
+            else None
         )
+        if (not (data_kinds.get(sym("rt-ok")) is None))
+        else None
     )
 
 # True when a `call.rt` is to a whitelisted leaf runtime safe to clone in an inline (no `unique`/`ret-guard`/

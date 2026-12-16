@@ -1252,42 +1252,9 @@ def xa_xif_params_typed_p(ps):
 # True for the head of a Wave-T9B/T21 length-indexed packed vector type (`(f64-vec N)` .. `(u8-vec N)`), including
 # its `!`-unique and `&`-borrowed spellings. The plain `(vec T N)` form is headed by `vec`.
 def xa_xif_lenvec_head_p(hs):
-    return (
-        al_equal(hs, "f64-vec") or
-        (
-            al_equal(hs, "i64-vec") or
-            (
-                al_equal(hs, "f32-vec") or
-                (
-                    al_equal(hs, "i32-vec") or
-                    (
-                        al_equal(hs, "u8-vec") or
-                        (
-                            al_equal(hs, "!f64-vec") or
-                            (
-                                al_equal(hs, "!i64-vec") or
-                                (
-                                    al_equal(hs, "!f32-vec") or
-                                    (
-                                        al_equal(hs, "!i32-vec") or
-                                        (
-                                            al_equal(hs, "!u8-vec") or
-                                            (
-                                                al_equal(hs, "&f64-vec") or
-                                                (
-                                                    al_equal(hs, "&i64-vec") or
-                                                    (al_equal(hs, "&f32-vec") or (al_equal(hs, "&i32-vec") or al_equal(hs, "&u8-vec")))
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    return xa_set_has(
+        hs,
+        " f64-vec i64-vec f32-vec i32-vec u8-vec !f64-vec !i64-vec !f32-vec !i32-vec !u8-vec &f64-vec &i64-vec &f32-vec &i32-vec &u8-vec "
     )
 
 # True for a fixed literal or compound linear length index inside a type application, never a refinement predicate,
@@ -2263,19 +2230,7 @@ def xa_xif_raw_has_param_p(stk, stypes):
             return True
         elif (pairp(x) and symbolp(head(x)) and pairp(tail(x))):
             hs = string_downcase(str(head(x)))
-            if (al_equal(hs, "vec") or
-                al_equal(hs, "!vec") or
-                al_equal(hs, "list") or
-                al_equal(hs, "pvec") or
-                al_equal(hs, "map") or
-                al_equal(hs, "!map") or
-                al_equal(hs, "pair") or
-                al_equal(hs, "slice") or
-                al_equal(hs, "fn") or
-                al_equal(hs, "?") or
-                al_equal(hs, "tuple") or
-                al_equal(hs, "future") or
-                al_equal(hs, "values")):
+            if al_truthy(xa_set_has(hs, " vec !vec list pvec map !map pair slice fn ? tuple future values ")):
                 return True
             elif al_truthy(xa_xif_lenvec_head_p(hs)):
                 return True

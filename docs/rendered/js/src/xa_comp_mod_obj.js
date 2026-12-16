@@ -3186,7 +3186,8 @@ function xaObjPrepLmodFpc(forms, td, libP, pfx, minos, sdk, capsStr, shk, o2, co
       : hmod1
   );
   const hmod2b = (al_truthy(xaTgtWasmP(td)) ? xaObjAddFnAttrMod(hmod2, "tgt-wasm") : (al_truthy(xaTgtA64P(td)) ? xaObjAddFnAttrMod(hmod2, "tgt-a64") : hmod2));
-  const hmod3 = (al_eq(o2Real, sym("size")) ? xaObjAddFnAttrMod(hmod2b, "opt-size") : hmod2b);
+  const hmod2c = ((pairp(exps) && (!al_truthy(xaTgtWasmP(td)))) ? xaObjAddFnAttrMod(hmod2b, "ffi-lib") : hmod2b);
+  const hmod3 = (al_eq(o2Real, sym("size")) ? xaObjAddFnAttrMod(hmod2c, "opt-size") : hmod2c);
   const hmod4 = (
     al_truthy(o0P)
       ? xaAirMkMod(

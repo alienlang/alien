@@ -3371,10 +3371,10 @@ fun xaAirOptR11I32SextShlFn(fn: Any?): Any? {
     }
 }
 
-// Map `v -> (untagged-i64-op)` for `(h.const (i K))` (`K` in `i32`) and `(l.fix.word (l.shl u 3)) (tag0)`.
-private fun xaAirR12fsScanIv(iv: List<Any?>, i: Long, n: Long, shlM: Any?, vm: Any?): Any? {
+// Collect `(cons vm tm)` mapping fixnum `val` defs to untagged `i64` ops (`vm`) and tagged `tag0` `i64` ops (`tm`).
+private fun xaAirR12fsScanIv(iv: List<Any?>, i: Long, n: Long, shlM: Any?, vm: Any?, tm: Any?): Any? {
     if (i >= n) {
-        return vm
+        return Pair(vm, tm)
     } else {
         val ins = iv[i.toInt()]
         val op = xaAirInstOp(ins).toString()
@@ -3385,38 +3385,37 @@ private fun xaAirR12fsScanIv(iv: List<Any?>, i: Long, n: Long, shlM: Any?, vm: A
                 op == "h.const" &&
                 xaListLen(`as`) == 1L &&
                 xaAirVOpTag(`as`.first) == "imm-i" &&
-                xaAirS3FixnumP(xaAirVOpArg1(`as`.first)) != null &&
-                xaAirVOpArg1(`as`.first) >= -2147483648L &&
-                xaAirVOpArg1(`as`.first) <= 2147483647L) -> {
-                return xaAirR12fsScanIv(iv, i + 1L, n, shlM, (vm + (d to listOf("imm-i", xaAirVOpArg1(`as`.first)))))
+                xaAirS3FixnumP(xaAirVOpArg1(`as`.first)) != null) -> {
+                val kv = xaAirVOpArg1(`as`.first)
+                val vm1 = if (kv >= -2147483648L && kv <= 2147483647L) (vm + (d to listOf("imm-i", kv))) else vm
+                val tm1 = if (kv >= -144115188075855872L && kv <= 144115188075855871L) (tm + (d to listOf("imm-i", kv * 8L))) else tm
+                return xaAirR12fsScanIv(iv, i + 1L, n, shlM, vm1, tm1)
             }
             (d != null &&
                 op == "l.fix.word" &&
                 xaListLen(`as`) == 1L &&
                 xaAirVOpTag(`as`.first) == "var" &&
-                (xaAirOptKdAttrTrueP(xaAirInstAttrs(ins), "tag0")) != null &&
-                shlM.containsKey(xaAirVOpArg1(`as`.first))) -> {
-                return xaAirR12fsScanIv(
-                    iv,
-                    i + 1L,
-                    n,
-                    shlM,
-                    (vm + (d to listOf("var", shlM[xaAirVOpArg1(`as`.first)])))
-                )
+                (xaAirOptKdAttrTrueP(xaAirInstAttrs(ins), "tag0")) != null) -> {
+                val wn = xaAirVOpArg1(`as`.first)
+                val vm1 = if (shlM.containsKey(wn)) (vm + (d to listOf("var", shlM[wn]))) else vm
+                val tm1 = (tm + (d to `as`.first))
+                return xaAirR12fsScanIv(iv, i + 1L, n, shlM, vm1, tm1)
             }
             else -> {
-                return xaAirR12fsScanIv(iv, i + 1L, n, shlM, vm)
+                return xaAirR12fsScanIv(iv, i + 1L, n, shlM, vm, tm)
             }
         }
     }
 }
 
-private fun xaAirR12fsScanBlks(blks: List<Any?>, b: Long, nb: Long, shlM: Any?, vm: Any?): Any? {
+// Run `xa-air-r12fs-scan-iv` across all blocks `blks[b..nb)` returning `(cons vm tm)`.
+private fun xaAirR12fsScanBlks(blks: List<Any?>, b: Long, nb: Long, shlM: Any?, vm: Any?, tm: Any?): Any? {
     if (b >= nb) {
-        return vm
+        return Pair(vm, tm)
     } else {
         val iv = xaAirBlkInsts(blks[b.toInt()])
-        return xaAirR12fsScanBlks(blks, b + 1L, nb, shlM, xaAirR12fsScanIv(iv, 0L, iv.size, shlM, vm))
+        val r = xaAirR12fsScanIv(iv, 0L, iv.size, shlM, vm, tm)
+        return xaAirR12fsScanBlks(blks, b + 1L, nb, shlM, r.first, r.second)
     }
 }
 
@@ -3424,7 +3423,8 @@ private fun xaAirR12fsFactsOkP(fs: Any?): Any? {
     return (fs == null || (pairp(fs) && fs.second == null && fs.first.toString() == "fix"))
 }
 
-private fun xaAirR12fsRwIv(iv: List<Any?>, i: Long, n: Long, vm: Any?, vt: Any?, tk: Any?, acc: Any?, chg: Any?): Any? {
+// Rewrite fixnum `val` `l.select` instructions in `iv` into untagged `l.select` + `l.shl 3` (via `vm`) or tagged `l.select` (via `tm`).
+private fun xaAirR12fsRwIv(iv: List<Any?>, i: Long, n: Long, vm: Any?, tm: Any?, vt: Any?, tk: Any?, acc: Any?, chg: Any?): Any? {
     if (i >= n) {
         return listOf(if (chg != null) xaAirListToVec(reverse(acc)) else iv, tk, chg)
     } else {
@@ -3432,65 +3432,94 @@ private fun xaAirR12fsRwIv(iv: List<Any?>, i: Long, n: Long, vm: Any?, vt: Any?,
         val op = xaAirInstOp(ins).toString()
         val `as` = xaAirInstArgs(ins)
         val d = xaAirSroaDst1(ins)
-        if (d != null &&
+        val selOk = (d != null &&
             op == "l.select" &&
             xaListLen(`as`) == 3L &&
             xaAirVParamType(xaAirInstDsts(ins).first).toString() == "val" &&
             xaAirR12fsFactsOkP(xaAirInstFacts(ins)) != null &&
             xaAirVOpTag(nth(1L, `as`)) == "var" &&
-            vm.containsKey(xaAirVOpArg1(nth(1L, `as`))) &&
-            xaAirVOpTag(nth(2L, `as`)) == "var" &&
-            vm.containsKey(xaAirVOpArg1(nth(2L, `as`)))) {
-            val u0 = vm[xaAirVOpArg1(nth(1L, `as`))]
-            val u1 = vm[xaAirVOpArg1(nth(2L, `as`))]
-            val du = xaAirOptLoopFreshBlk("_r12fs_u_", "", tk.size, vt, tk)
-            val tk1 = (tk + (du to true))
-            val ds = xaAirOptLoopFreshBlk("_r12fs_s_", "", tk1.size, vt, tk1)
-            val tk2 = (tk1 + (ds to true))
-            val iSel = xaAirMkInst(
-                listOf(listOf(du, "i64")),
-                "l.select",
-                listOf(nth(0L, `as`), u0, u1),
-                null,
-                xaAirInstSrc(ins),
-                null
-            )
-            val iShl = xaAirMkInst(
-                listOf(listOf(ds, "i64")),
-                "l.shl",
-                listOf(listOf("var", du), listOf("imm-i", 3L)),
-                null,
-                xaAirInstSrc(ins),
-                null
-            )
-            val iFw = xaAirMkInst(
-                xaAirInstDsts(ins),
-                "l.fix.word",
-                listOf(listOf("var", ds)),
-                xaAirInstFacts(ins),
-                xaAirInstSrc(ins),
-                listOf(listOf("tag0", true))
-            )
-            return xaAirR12fsRwIv(iv, i + 1L, n, vm, vt, tk2, Pair(iFw, Pair(iShl, Pair(iSel, acc))), true)
-        } else {
-            return xaAirR12fsRwIv(iv, i + 1L, n, vm, vt, tk, Pair(ins, acc), chg)
+            xaAirVOpTag(nth(2L, `as`)) == "var")
+        val k1 = if (selOk != null) xaAirVOpArg1(nth(1L, `as`)) else null
+        val k2 = if (selOk != null) xaAirVOpArg1(nth(2L, `as`)) else null
+        when {
+            (selOk != null && vm.containsKey(k1) && vm.containsKey(k2)) -> {
+                val u0 = vm[k1]
+                val u1 = vm[k2]
+                val du = xaAirOptLoopFreshBlk("_r12fs_u_", "", tk.size, vt, tk)
+                val tk1 = (tk + (du to true))
+                val ds = xaAirOptLoopFreshBlk("_r12fs_s_", "", tk1.size, vt, tk1)
+                val tk2 = (tk1 + (ds to true))
+                val iSel = xaAirMkInst(
+                    listOf(listOf(du, "i64")),
+                    "l.select",
+                    listOf(nth(0L, `as`), u0, u1),
+                    null,
+                    xaAirInstSrc(ins),
+                    null
+                )
+                val iShl = xaAirMkInst(
+                    listOf(listOf(ds, "i64")),
+                    "l.shl",
+                    listOf(listOf("var", du), listOf("imm-i", 3L)),
+                    null,
+                    xaAirInstSrc(ins),
+                    null
+                )
+                val iFw = xaAirMkInst(
+                    xaAirInstDsts(ins),
+                    "l.fix.word",
+                    listOf(listOf("var", ds)),
+                    xaAirInstFacts(ins),
+                    xaAirInstSrc(ins),
+                    listOf(listOf("tag0", true))
+                )
+                return xaAirR12fsRwIv(iv, i + 1L, n, vm, tm, vt, tk2, Pair(iFw, Pair(iShl, Pair(iSel, acc))), true)
+            }
+            (selOk != null && tm.containsKey(k1) && tm.containsKey(k2)) -> {
+                val w0 = tm[k1]
+                val w1 = tm[k2]
+                val dt = xaAirOptLoopFreshBlk("_r12fs_t_", "", tk.size, vt, tk)
+                val tk1 = (tk + (dt to true))
+                val iSel = xaAirMkInst(
+                    listOf(listOf(dt, "i64")),
+                    "l.select",
+                    listOf(nth(0L, `as`), w0, w1),
+                    null,
+                    xaAirInstSrc(ins),
+                    null
+                )
+                val iFw = xaAirMkInst(
+                    xaAirInstDsts(ins),
+                    "l.fix.word",
+                    listOf(listOf("var", dt)),
+                    xaAirInstFacts(ins),
+                    xaAirInstSrc(ins),
+                    listOf(listOf("tag0", true))
+                )
+                return xaAirR12fsRwIv(iv, i + 1L, n, vm, tm, vt, tk1, Pair(iFw, Pair(iSel, acc)), true)
+            }
+            else -> {
+                return xaAirR12fsRwIv(iv, i + 1L, n, vm, tm, vt, tk, Pair(ins, acc), chg)
+            }
         }
     }
 }
 
-private fun xaAirR12fsRwBlks(blks: List<Any?>, b: Long, nb: Long, vm: Any?, vt: Any?, tk: Any?, acc: Any?, chg: Any?): Any? {
+// Apply `xa-air-r12fs-rw-iv` across all blocks `blks[b..nb)`.
+private fun xaAirR12fsRwBlks(blks: List<Any?>, b: Long, nb: Long, vm: Any?, tm: Any?, vt: Any?, tk: Any?, acc: Any?, chg: Any?): Any? {
     if (b >= nb) {
         return Pair(if (chg != null) xaAirListToVec(reverse(acc)) else blks, chg)
     } else {
         val blk = blks[b.toInt()]
         val iv = xaAirBlkInsts(blk)
-        val r = xaAirR12fsRwIv(iv, 0L, iv.size, vm, vt, tk, null, null)
+        val r = xaAirR12fsRwIv(iv, 0L, iv.size, vm, tm, vt, tk, null, null)
         if ((nth(2L, r)) != null) {
             return xaAirR12fsRwBlks(
                 blks,
                 b + 1L,
                 nb,
                 vm,
+                tm,
                 vt,
                 nth(1L, r),
                 Pair(xaAirMkBlk(
@@ -3504,7 +3533,7 @@ private fun xaAirR12fsRwBlks(blks: List<Any?>, b: Long, nb: Long, vm: Any?, vt: 
                 true
             )
         } else {
-            return xaAirR12fsRwBlks(blks, b + 1L, nb, vm, vt, nth(1L, r), Pair(blk, acc), chg)
+            return xaAirR12fsRwBlks(blks, b + 1L, nb, vm, tm, vt, nth(1L, r), Pair(blk, acc), chg)
         }
     }
 }
@@ -3523,11 +3552,13 @@ private fun xaAirR12fsRounds(fn: Any?, rem: Long, chg: Any?): Any? {
             val i32fM = xaAirR11ssCollectI32f(blks, 0L, nb, emptyMap())
             val i32M = (xaAirR11ssFix(blks, nb, it, vt, i32fM, emptyMap(), emptyMap(), 4L)).first
             val shlM = xaAirR10fmScanShlBlks(blks, 0L, nb, xaAirR12fsI32ToSw(mapKeys(i32M), emptyMap()), emptyMap())
-            val vm = xaAirR12fsScanBlks(blks, 0L, nb, shlM, emptyMap())
-            if (vm.size == 0L) {
+            val vmtm = xaAirR12fsScanBlks(blks, 0L, nb, shlM, emptyMap(), emptyMap())
+            val vm = vmtm.first
+            val tm = vmtm.second
+            if (vm.size == 0L && tm.size == 0L) {
                 return Pair(fn, chg)
             } else {
-                val rr = xaAirR12fsRwBlks(blks, 0L, nb, vm, vt, emptyMap(), null, null)
+                val rr = xaAirR12fsRwBlks(blks, 0L, nb, vm, tm, vt, emptyMap(), null, null)
                 if (!(rr.second != null)) {
                     return Pair(fn, chg)
                 } else {
@@ -3547,11 +3578,12 @@ private fun xaAirR12fsI32ToSw(ks: Any?, m: Any?): Any? {
     }
 }
 
+// Unbox nested fixnum `val` `l.select` trees (up to 8 levels) into a single `i64` `l.select` chain + `l.fix.word`.
 fun xaAirOptR12UnboxFixSelFn(fn: Any?): Any? {
     if (!(xaAirOptLoopEnabledP(fn) != null)) {
         return fn
     } else {
-        val r = xaAirR12fsRounds(fn, 4L, null)
+        val r = xaAirR12fsRounds(fn, 8L, null)
         if (r.second != null) {
             return xaAirOptLCfgDce(xaAirOptLFnCore(r.first))
         } else {

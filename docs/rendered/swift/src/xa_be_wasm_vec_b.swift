@@ -926,22 +926,7 @@ func xaBeWasmFcmpDiet(_ ins: Any?, _ fx: Any?, _ mc: Any?, _ acc: Any?) -> Any? 
     let vt = (f32p != nil ? 125 : 124)
     let o = (f32p != nil ? -6 : 0)
     let dn = xaAirVDstName(xaAirInstDsts(ins).0)
-    if (pred == "eq" ||
-        pred == "oeq" ||
-        pred == "ne" ||
-        pred == "une" ||
-        pred == "lt" ||
-        pred == "olt" ||
-        pred == "gt" ||
-        pred == "ogt" ||
-        pred == "le" ||
-        pred == "ole" ||
-        pred == "ge" ||
-        pred == "oge" ||
-        pred == "ult" ||
-        pred == "ule" ||
-        pred == "ugt" ||
-        pred == "uge") {
+    if (xaSetHas(pred, " eq oeq ne une lt olt gt ogt le ole ge oge ult ule ugt uge ")) != nil {
         let r = xaBeWasmOp2(rem, vt, fx, mc, acc)
         let a2 = xaBeWasmStrCase(
             pred,

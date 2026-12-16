@@ -986,9 +986,20 @@
 
 ;; AV of SSA variable name nm under refinement map env (zero-alloc fast path avoiding `(list 'var nm)`).
 (def- xa-be-leaf-iv-var-av-env (st env nm)
-  (let* ((k (xa-be-leaf-iv-ckey (get st "cfg") nm))
-         (b (xa-be-leaf-iv-base st k)))
-    (if (and env (has env k)) (xa-be-leaf-iv-meet b (get env k)) b)))
+  (let* ((cfg (get st "cfg"))
+         (k (xa-be-leaf-iv-ckey cfg nm))
+         (b (xa-be-leaf-iv-base st k))
+         (r0 (if (and env (has env k)) (xa-be-leaf-iv-meet b (get env k)) b))
+         (ins (if (and env (not (eq r0 'bot))) (xa-be-leaf-iv-def cfg nm) nil))
+         (as (if (and ins (equal (str (xa-air-inst-op ins)) "l.shl")) (xa-air-inst-args ins) nil)))
+    (if (and (pairp as) (pairp (cdr as)) (pairp (car as)) (eq (car (car as)) 'var) (equal (nth 1 as) '(imm-i 3)))
+      (let ((xk (xa-be-leaf-iv-ckey cfg (nth 1 (car as)))))
+        (if (has env xk)
+          (let ((xv (xa-be-leaf-iv-meet (xa-be-leaf-iv-base st xk) (get env xk))))
+            (if (eq xv 'bot) 'bot
+              (xa-be-leaf-iv-meet r0 (xa-be-leaf-iv-shift2 "l.shl" xv (xa-be-leaf-iv-const 3) '(imm-i 3)))))
+          r0))
+      r0)))
 
 ;; AV of operand o under refinement map env: immediates by their word, nil/val consts by their word.
 (def xa-be-leaf-iv-opv-env (st env o)

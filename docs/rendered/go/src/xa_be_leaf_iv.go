@@ -2083,12 +2083,30 @@ func xaBeLeafIvBase(st any, k any) any {
 // AV of SSA variable name nm under refinement map env (zero-alloc fast path avoiding `(list 'var nm)`).
 // local
 func xaBeLeafIvVarAvEnv(st any, env any, nm any) any {
-	k := xaBeLeafIvCkey(alGet(st, "cfg"), nm)
+	cfg := alGet(st, "cfg")
+	k := xaBeLeafIvCkey(cfg, nm)
 	b := xaBeLeafIvBase(st, k)
-	if (alTruthy(env) && alHas(env, k)) {
-		return xaBeLeafIvMeet(b, alGet(env, k))
+	r0 := func() any { if (alTruthy(env) && alHas(env, k)) { return xaBeLeafIvMeet(b, alGet(env, k)) }; return b }()
+	ins := func() any { if (alTruthy(env) && (!(alEq(r0, alSym("bot"))))) { return xaBeLeafIvDef(cfg, nm) }; return nil }()
+	as := func() any { if (alTruthy(ins) && alEqual(alStr(xaAirInstOp(ins)), "l.shl")) { return xaAirInstArgs(ins) }; return nil }()
+	if (pairp(as) &&
+		pairp(alTail(as)) &&
+		pairp(alHead(as)) &&
+		alEq(alHead(alHead(as)), alSym("var")) &&
+		alEqual(nth(1, as), []any{alSym("imm-i"), 3})) {
+		xk := xaBeLeafIvCkey(cfg, nth(1, alHead(as)))
+		if alHas(env, xk) {
+			xv := xaBeLeafIvMeet(xaBeLeafIvBase(st, xk), alGet(env, xk))
+			if alEq(xv, alSym("bot")) {
+				return alSym("bot")
+			} else {
+				return xaBeLeafIvMeet(r0, xaBeLeafIvShift2("l.shl", xv, xaBeLeafIvConst(3), []any{alSym("imm-i"), 3}))
+			}
+		} else {
+			return r0
+		}
 	} else {
-		return b
+		return r0
 	}
 }
 

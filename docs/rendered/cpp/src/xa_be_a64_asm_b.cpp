@@ -3499,25 +3499,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
       (r < int64_t{31}) &&
       al_is_pair(r1) &&
       al_eq(al_head(al_head(r1)), al_sym("bcond")) &&
-      al_truthy([&]() -> AlVal {
-        const auto cc1 = al_nth(int64_t{1}, al_head(r1));
-        return (al_equal(cc1, "eq") ||
-          al_equal(cc1, "e") ||
-          al_equal(cc1, "ne") ||
-          al_equal(cc1, "lt") ||
-          al_equal(cc1, "l") ||
-          al_equal(cc1, "ge") ||
-          al_equal(cc1, "ls") ||
-          al_equal(cc1, "be") ||
-          al_equal(cc1, "hi") ||
-          al_equal(cc1, "a") ||
-          al_equal(cc1, "cc") ||
-          al_equal(cc1, "lo") ||
-          al_equal(cc1, "b") ||
-          al_equal(cc1, "cs") ||
-          al_equal(cc1, "hs") ||
-          al_equal(cc1, "ae"));
-      }())) {
+      al_truthy(xa_set_has(
+        al_nth(int64_t{1}, al_head(r1)),
+        " eq e ne lt l ge ls be hi a cc lo b cs hs ae "
+      ))) {
       const auto cc1 = al_nth(int64_t{1}, al_head(r1));
       const auto tgt1 = al_nth(int64_t{2}, al_head(r1));
       if (al_equal(cc1, "cc") || al_equal(cc1, "lo") || al_equal(cc1, "b")) {
@@ -6519,26 +6504,30 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Identify known noreturn runtime error labels (reads at most `x0`, never returns to caller).
 [[nodiscard]] AlVal xa_be_a64_peep_noreturn_trap_p(auto lbl) {
-  return (al_is_str(lbl) &&
-    (al_len(lbl) >= int64_t{9}) &&
-    (al_at_c<0>(lbl) == int64_t{114}) &&
-    (al_at_c<1>(lbl) == int64_t{116}) &&
-    (al_equal(lbl, "rt_sb_stack_err") ||
-      al_equal(lbl, "rt_sandbox_fuel_err") ||
-      al_equal(lbl, "rt_err_type") ||
-      al_equal(lbl, "rt_err_match_arity") ||
-      al_equal(lbl, "rt_err_match_fail") ||
-      al_equal(lbl, "rt_err_val") ||
-      al_equal(lbl, "rt_err_pair") ||
-      al_equal(lbl, "rt_err_not_num") ||
-      al_equal(lbl, "rt_err_i64_val") ||
-      al_equal(lbl, "rt_prim_oob") ||
-      al_equal(lbl, "rt_div_zero") ||
-      al_equal(lbl, "rt_err_arity") ||
-      al_equal(lbl, "rt_err_i64raw_ovf") ||
-      al_equal(lbl, "rt_sb_cap_err") ||
-      al_equal(lbl, "rt_gc_oom") ||
-      al_equal(lbl, "rt_err_catch_depth")));
+  return al_and(
+    al_is_str(lbl),
+    [&]() -> AlVal {
+      return al_and(
+        (al_len(lbl) >= int64_t{9}),
+        [&]() -> AlVal {
+          return al_and(
+            (al_at_c<0>(lbl) == int64_t{114}),
+            [&]() -> AlVal {
+              return al_and(
+                (al_at_c<1>(lbl) == int64_t{116}),
+                [&]() -> AlVal {
+                  return xa_set_has(
+                    lbl,
+                    " rt_sb_stack_err rt_sandbox_fuel_err rt_err_type rt_err_match_arity rt_err_match_fail rt_err_val rt_err_pair rt_err_not_num rt_err_i64_val rt_prim_oob rt_div_zero rt_err_arity rt_err_i64raw_ovf rt_sb_cap_err rt_gc_oom rt_err_catch_depth "
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
 }
 
 /// Return exact GPR argument bitmask (`0`, `1`, `3`, or `7`) for fixed-arity runtime helpers, or `-1` if unknown.

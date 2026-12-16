@@ -2424,11 +2424,17 @@ fn xa_air_opt_br_select_loop(fn_: Val, rem: i64, any_chg: Val) -> Val {
 
 /// Same-target and 1-const-diamond `br` -> `l.select` + `jump` if-conversion so `cmp + l.select` fuses to `cmovcc`/`csel`/`select`.
 pub fn xa_air_opt_br_select_fn(fn_: Val) -> Val {
-    let r1 = xa_air_opt_br_select_loop(fn_, 6, None);
+    let r1 = xa_air_opt_br_select_loop(fn_, 8, None);
     if (!al_truthy(&(head(r1)))) {
         tail(r1)
     } else {
-        tail(xa_air_opt_br_select_loop(xa_air_opt_l_fn_core(tail(r1)), 2, None))
+        let f2 = xa_air_opt_r12_unbox_fix_sel_fn(tail(r1));
+        let r2 = xa_air_opt_br_select_loop(xa_air_opt_l_fn_core(f2), 2, None);
+        if al_truthy(&(head(r2))) {
+            xa_air_opt_r12_unbox_fix_sel_fn(tail(r2))
+        } else {
+            tail(r2)
+        }
     }
 }
 

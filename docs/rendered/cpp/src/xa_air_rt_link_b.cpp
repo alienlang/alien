@@ -588,23 +588,25 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return nullptr;
   } else if (al_truthy([&]() -> AlVal {
     const auto nm = al_head(refs);
-    return (al_is_str(nm) &&
-      (al_equal(nm, "rt_intern_buf") ||
-        al_equal(nm, "rt_intern_buf_ptr") ||
-        al_equal(nm, "rt_b_string_to_symbol") ||
-        al_equal(nm, "rt_clo_string_to_symbol") ||
-        al_equal(nm, "rt_b_sym") ||
-        al_equal(nm, "rt_clo_sym") ||
-        al_equal(nm, "rt_b_slice_to_symbol") ||
-        al_equal(nm, "rt_clo_slice_to_symbol") ||
-        al_equal(nm, "rt_str_range_to_sym") ||
-        al_equal(nm, "rt_b_parse_lisp") ||
-        al_equal(nm, "rt_clo_parse_lisp") ||
-        al_equal(nm, "rt_parse_lisp") ||
-        al_equal(nm, "rt_b_format_program") ||
-        al_equal(nm, "rt_clo_format_program") ||
-        al_equal(nm, "rt_cli_aln_file_arg") ||
-        al_equal(nm, "rt_cli_aln_manifest")));
+    return al_and(
+      al_is_str(nm),
+      [&]() -> AlVal {
+        return al_and(
+          (al_len(nm) >= int64_t{8}),
+          [&]() -> AlVal {
+            return al_and(
+              al_string_eq_at(nm, int64_t{0}, "rt_"),
+              [&]() -> AlVal {
+                return xa_set_has(
+                  nm,
+                  " rt_intern_buf rt_intern_buf_ptr rt_b_string_to_symbol rt_clo_string_to_symbol rt_b_sym rt_clo_sym rt_b_slice_to_symbol rt_clo_slice_to_symbol rt_str_range_to_sym rt_b_parse_lisp rt_clo_parse_lisp rt_parse_lisp rt_b_format_program rt_clo_format_program rt_cli_aln_file_arg rt_cli_aln_manifest "
+                );
+              }
+            );
+          }
+        );
+      }
+    );
   }())) {
     return true;
   } else {
@@ -619,21 +621,25 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return nullptr;
   } else if (al_truthy([&]() -> AlVal {
     const auto nm = al_head(refs);
-    return (al_is_str(nm) &&
-      (al_equal(nm, "rt_b_string_to_symbol") ||
-        al_equal(nm, "rt_clo_string_to_symbol") ||
-        al_equal(nm, "rt_b_sym") ||
-        al_equal(nm, "rt_clo_sym") ||
-        al_equal(nm, "rt_b_slice_to_symbol") ||
-        al_equal(nm, "rt_clo_slice_to_symbol") ||
-        al_equal(nm, "rt_str_range_to_sym") ||
-        al_equal(nm, "rt_b_parse_lisp") ||
-        al_equal(nm, "rt_clo_parse_lisp") ||
-        al_equal(nm, "rt_parse_lisp") ||
-        al_equal(nm, "rt_b_format_program") ||
-        al_equal(nm, "rt_clo_format_program") ||
-        al_equal(nm, "rt_cli_aln_file_arg") ||
-        al_equal(nm, "rt_cli_aln_manifest")));
+    return al_and(
+      al_is_str(nm),
+      [&]() -> AlVal {
+        return al_and(
+          (al_len(nm) >= int64_t{8}),
+          [&]() -> AlVal {
+            return al_and(
+              al_string_eq_at(nm, int64_t{0}, "rt_"),
+              [&]() -> AlVal {
+                return xa_set_has(
+                  nm,
+                  " rt_b_string_to_symbol rt_clo_string_to_symbol rt_b_sym rt_clo_sym rt_b_slice_to_symbol rt_clo_slice_to_symbol rt_str_range_to_sym rt_b_parse_lisp rt_clo_parse_lisp rt_parse_lisp rt_b_format_program rt_clo_format_program rt_cli_aln_file_arg rt_cli_aln_manifest "
+                );
+              }
+            );
+          }
+        );
+      }
+    );
   }())) {
     return true;
   } else {

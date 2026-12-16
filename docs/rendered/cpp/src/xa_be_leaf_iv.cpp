@@ -169,6 +169,7 @@ struct AlPair {
 using AlMap = std::unordered_map<AlVal, AlVal>;
 
 inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }
+template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
 template <typename T> using al_list_decay_t = std::conditional_t<std::is_same_v<std::decay_t<T>, const char*>, std::string, std::decay_t<T>>;
 template <typename... Args> struct al_list_elem { using type = void; };
 template <typename T, typename... Rest> struct al_list_elem<T, Rest...> { using type = std::conditional_t<(std::is_same_v<al_list_decay_t<T>, al_list_decay_t<Rest>> && ...), al_list_decay_t<T>, void>; };
@@ -2793,12 +2794,38 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// AV of SSA variable name nm under refinement map env (zero-alloc fast path avoiding `(list 'var nm)`).
 // local
 [[nodiscard]] AlVal xa_be_leaf_iv_var_av_env(auto st, auto env, auto nm) {
-  const auto k = xa_be_leaf_iv_ckey(al_get(st, "cfg"), nm);
+  const auto cfg = al_get(st, "cfg");
+  const auto k = xa_be_leaf_iv_ckey(cfg, nm);
   const auto b = xa_be_leaf_iv_base(st, k);
-  if (al_truthy(env) && al_has(env, k)) {
-    return xa_be_leaf_iv_meet(b, al_get(env, k));
+  const auto r0 = al_if((al_truthy(env) && al_has(env, k)), [&]() { return xa_be_leaf_iv_meet(b, al_get(env, k)); }, [&]() { return b; });
+  const auto ins = al_if((al_truthy(env) && (!(al_eq(r0, al_sym("bot"))))), [&]() { return xa_be_leaf_iv_def(cfg, nm); }, [&]() { return nullptr; });
+  const auto as = al_if((al_truthy(ins) && al_equal(al_str(xa_air_inst_op(ins)), "l.shl")), [&]() { return xa_air_inst_args(ins); }, [&]() { return nullptr; });
+  if (al_is_pair(as) &&
+    al_is_pair(al_tail(as)) &&
+    al_is_pair(al_head(as)) &&
+    al_eq(al_head(al_head(as)), al_sym("var")) &&
+    al_equal(al_nth(int64_t{1}, as), sexp(al_sym("imm-i"), int64_t{3}))) {
+    const auto xk = xa_be_leaf_iv_ckey(cfg, al_nth(int64_t{1}, al_head(as)));
+    if (al_has(env, xk)) {
+      const auto xv = xa_be_leaf_iv_meet(xa_be_leaf_iv_base(st, xk), al_get(env, xk));
+      if (al_eq(xv, al_sym("bot"))) {
+        return al_sym("bot");
+      } else {
+        return xa_be_leaf_iv_meet(
+          r0,
+          xa_be_leaf_iv_shift2(
+            "l.shl",
+            xv,
+            xa_be_leaf_iv_const(int64_t{3}),
+            sexp(al_sym("imm-i"), int64_t{3})
+          )
+        );
+      }
+    } else {
+      return r0;
+    }
   } else {
-    return b;
+    return r0;
   }
 }
 

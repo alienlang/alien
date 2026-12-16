@@ -2994,28 +2994,10 @@ xa_be_a64_peep_run_r6_g3(Cfg, SafeSlotMin, FpdEnv, CopyM, AndM, ExtM, Kt, CmpSig
                                 (R < 31) andalso
                                 (is_list(R1) andalso R1 =/= []) andalso
                                 (al_car(al_car(R1)) =:= bcond) andalso
-                                al_truthy(begin
-                                    Cc1_1 = al_nth(1, al_car(R1)),
-                                    ((Cc1_1 =:= "eq") orelse
-                                        (Cc1_1 =:= "e") orelse
-                                        (Cc1_1 =:= "ne") orelse
-                                        (Cc1_1 =:= "lt") orelse
-                                        (Cc1_1 =:= "l") orelse
-                                        (Cc1_1 =:= "ge") orelse
-                                        (Cc1_1 =:= "ls") orelse
-                                        (Cc1_1 =:= "be") orelse
-                                        (Cc1_1 =:= "hi") orelse
-                                        (Cc1_1 =:= "a") orelse
-                                        (Cc1_1 =:= "cc") orelse
-                                        (Cc1_1 =:= "lo") orelse
-                                        (Cc1_1 =:= "b") orelse
-                                        (Cc1_1 =:= "cs") orelse
-                                        (Cc1_1 =:= "hs") orelse
-                                        (Cc1_1 =:= "ae"))
-                                end)) of
-                                true -> Cc1_2 = al_nth(1, al_car(R1)),
+                                al_truthy(xa_set_has(al_nth(1, al_car(R1)), " eq e ne lt l ge ls be hi a cc lo b cs hs ae "))) of
+                                true -> Cc1_1 = al_nth(1, al_car(R1)),
                                 Tgt1 = al_nth(2, al_car(R1)),
-                                case ((Cc1_2 =:= "cc") orelse (Cc1_2 =:= "lo") orelse (Cc1_2 =:= "b")) of
+                                case ((Cc1_1 =:= "cc") orelse (Cc1_1 =:= "lo") orelse (Cc1_1 =:= "b")) of
                                     true -> case al_truthy(xa_be_a64_peep_flags_dead_next_p(al_cdr(R1), FlagM, 16)) of
                                         true ->
                                             xa_be_a64_peep_run_r6(
@@ -3054,7 +3036,7 @@ xa_be_a64_peep_run_r6_g3(Cfg, SafeSlotMin, FpdEnv, CopyM, AndM, ExtM, Kt, CmpSig
                                                 al_cons(Ins, Acc)
                                             )
                                     end;
-                                    false -> case ((Cc1_2 =:= "cs") orelse (Cc1_2 =:= "hs") orelse (Cc1_2 =:= "ae")) of
+                                    false -> case ((Cc1_1 =:= "cs") orelse (Cc1_1 =:= "hs") orelse (Cc1_1 =:= "ae")) of
                                         true -> case ((not al_truthy(xa_be_x64_peep_local_lbl_p(Tgt1))) orelse
                                             ((not (FlagM =:= nil orelse FlagM =:= [])) andalso maps:is_key(Tgt1, FlagM))) of
                                             true ->
@@ -3095,11 +3077,11 @@ xa_be_a64_peep_run_r6_g3(Cfg, SafeSlotMin, FpdEnv, CopyM, AndM, ExtM, Kt, CmpSig
                                                 )
                                         end;
                                         false -> case al_truthy(xa_be_a64_peep_flags_dead_both_p(al_cdr(R1), Tgt1, FlagM)) of
-                                            true -> Br1 = case ((Cc1_2 =:= "eq") orelse (Cc1_2 =:= "e") orelse (Cc1_2 =:= "ls") orelse (Cc1_2 =:= "be")) of
+                                            true -> Br1 = case ((Cc1_1 =:= "eq") orelse (Cc1_1 =:= "e") orelse (Cc1_1 =:= "ls") orelse (Cc1_1 =:= "be")) of
                                                 true -> [cbz, R, Tgt1];
-                                                false -> case ((Cc1_2 =:= "ne") orelse (Cc1_2 =:= "hi") orelse (Cc1_2 =:= "a")) of
+                                                false -> case ((Cc1_1 =:= "ne") orelse (Cc1_1 =:= "hi") orelse (Cc1_1 =:= "a")) of
                                                     true -> [cbnz, R, Tgt1];
-                                                    false -> case ((Cc1_2 =:= "lt") orelse (Cc1_2 =:= "l")) of
+                                                    false -> case ((Cc1_1 =:= "lt") orelse (Cc1_1 =:= "l")) of
                                                         true -> [tbnz, R, 63, Tgt1];
                                                         false -> [tbz, R, 63, Tgt1]
                                                     end
@@ -6196,26 +6178,26 @@ xa_be_a64_peep_aligned8_lbl_p(Lbl) ->
 
 %% Identify known noreturn runtime error labels (reads at most `x0`, never returns to caller).
 xa_be_a64_peep_noreturn_trap_p(Lbl) ->
-    (is_list(Lbl) andalso
-        (al_len(Lbl) >= 9) andalso
-        (al_at(Lbl, 0) =:= 114) andalso
-        (al_at(Lbl, 1) =:= 116) andalso
-        ((Lbl =:= "rt_sb_stack_err") orelse
-            (Lbl =:= "rt_sandbox_fuel_err") orelse
-            (Lbl =:= "rt_err_type") orelse
-            (Lbl =:= "rt_err_match_arity") orelse
-            (Lbl =:= "rt_err_match_fail") orelse
-            (Lbl =:= "rt_err_val") orelse
-            (Lbl =:= "rt_err_pair") orelse
-            (Lbl =:= "rt_err_not_num") orelse
-            (Lbl =:= "rt_err_i64_val") orelse
-            (Lbl =:= "rt_prim_oob") orelse
-            (Lbl =:= "rt_div_zero") orelse
-            (Lbl =:= "rt_err_arity") orelse
-            (Lbl =:= "rt_err_i64raw_ovf") orelse
-            (Lbl =:= "rt_sb_cap_err") orelse
-            (Lbl =:= "rt_gc_oom") orelse
-            (Lbl =:= "rt_err_catch_depth"))).
+    case is_list(Lbl) of
+        true ->
+            case (al_len(Lbl) >= 9) of
+                true ->
+                    case (al_at(Lbl, 0) =:= 114) of
+                        true ->
+                            case (al_at(Lbl, 1) =:= 116) of
+                                true ->
+                                    xa_set_has(
+                                        Lbl,
+                                        " rt_sb_stack_err rt_sandbox_fuel_err rt_err_type rt_err_match_arity rt_err_match_fail rt_err_val rt_err_pair rt_err_not_num rt_err_i64_val rt_prim_oob rt_div_zero rt_err_arity rt_err_i64raw_ovf rt_sb_cap_err rt_gc_oom rt_err_catch_depth "
+                                    );
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
 
 %% Return exact GPR argument bitmask (`0`, `1`, `3`, or `7`) for fixed-arity runtime helpers, or `-1` if unknown.
 % local

@@ -587,19 +587,8 @@
 ;; Recognizes declarative top-level forms (`import`, `export`, `struct`, `data`, internal metas) skipped by
 ;; `--pure` checking.
 (def xa-pure-top-skip-p (hn)
-  (or (equal hn "import")
-    (equal hn "export")
-    (equal hn "extern-c")
-    (equal hn "export-c")
-    (equal hn "defstruct")
-    (equal hn "struct")
-    (equal hn "data")
-    (equal hn "type")
-    (equal hn "__xa_struct_meta")
-    (equal hn "__xa_data_meta")
-    (equal hn "__xa_type_meta")
-    (equal hn "__xa_newtype_meta")
-    (equal hn "__xa_mod_priv_meta")))
+  (xa-set-has hn
+    " import export extern-c export-c defstruct struct data type __xa_struct_meta __xa_data_meta __xa_type_meta __xa_newtype_meta __xa_mod_priv_meta "))
 
 ;; Explicit-stack `--pure` syntax gate rejecting imperative forms (`defvar`, `setq`, `while`) and typed
 ;; `lambda`/`bind` params.

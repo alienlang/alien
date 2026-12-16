@@ -4148,50 +4148,20 @@ def xa_be_a64_neon_f32_quiet_fn(fn):
 # True when `tgt` is a zero-argument noreturn AArch64 runtime trap symbol safe for per-function cold stub dedup.
 def xa_be_a64_zero_arg_trap_p(tgt):
     return (
-        stringp(tgt) and
         (
-            al_equal(tgt, "rt_err_type") or
             (
-                al_equal(tgt, "rt_err_pair") or
-                (
-                    al_equal(tgt, "rt_err_not_num") or
-                    (
-                        al_equal(tgt, "rt_err_not_str") or
-                        (
-                            al_equal(tgt, "rt_err_not_vec") or
-                            (
-                                al_equal(tgt, "rt_err_notfn") or
-                                (
-                                    al_equal(tgt, "rt_prim_oob") or
-                                    (
-                                        al_equal(tgt, "rt_div_zero") or
-                                        (
-                                            al_equal(tgt, "rt_err_arity") or
-                                            (
-                                                al_equal(tgt, "rt_err_i64raw_ovf") or
-                                                (
-                                                    al_equal(tgt, "rt_sb_cap_err") or
-                                                    (
-                                                        al_equal(tgt, "rt_sb_stack_err") or
-                                                        (
-                                                            al_equal(tgt, "rt_err_match_arity") or
-                                                            (
-                                                                al_equal(tgt, "rt_err_match_fail") or
-                                                                (al_equal(tgt, "rt_sandbox_fuel_err") or al_equal(tgt, "rt_gc_oom"))
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
+                xa_set_has(
+                    tgt,
+                    " rt_err_type rt_err_pair rt_err_not_num rt_err_not_str rt_err_not_vec rt_err_notfn rt_prim_oob rt_div_zero rt_err_arity rt_err_i64raw_ovf rt_sb_cap_err rt_sb_stack_err rt_err_match_arity rt_err_match_fail rt_sandbox_fuel_err rt_gc_oom "
                 )
+                if al_truthy(string_eq_at(tgt, 0, "rt_"))
+                else None
             )
+            if (al_len(tgt) >= 9)
+            else None
         )
+        if stringp(tgt)
+        else None
     )
 
 # True when `ins` is a dead pure caller-saved scratch move into `x0..x17` before a 0-arg noreturn trap.

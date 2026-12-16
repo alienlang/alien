@@ -5124,48 +5124,9 @@ function xaStreamResolveLoop(revacc, tbl, out) {
  * initialized records, or members of a range traversed through start/end labels.
  */
 function xaRtBssBufferP(lbl) {
-  return (
-    al_equal(lbl, "rt_actor_buckets") ||
-    (
-      al_equal(lbl, "rt_pool_l0_inline_job") ||
-      (
-        al_equal(lbl, "rt_pool_l1_inline_job") ||
-        (
-          al_equal(lbl, "rt_peer_buckets") ||
-          (
-            al_equal(lbl, "rt_conn_pend") ||
-            (
-              al_equal(lbl, "rt_hs_slots") ||
-              (
-                al_equal(lbl, "rt_unix_fd_tab") ||
-                (
-                  al_equal(lbl, "rt_shm_tab") ||
-                  (
-                    al_equal(lbl, "rt_proc_tab") ||
-                    (
-                      al_equal(lbl, "rt_mmap_tab") ||
-                      (
-                        al_equal(lbl, "rt_uring_tab") ||
-                        (
-                          al_equal(lbl, "rt_pal_futex_table") ||
-                          (
-                            al_equal(lbl, "rt_lib_init_errbuf") ||
-                            (
-                              al_equal(lbl, "rt_lib_pool_thr") ||
-                              (al_equal(lbl, "rt_slab_pool") || al_equal(lbl, "xa_qs_cells"))
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
+  return xaSetHas(
+    lbl,
+    " rt_actor_buckets rt_pool_l0_inline_job rt_pool_l1_inline_job rt_peer_buckets rt_conn_pend rt_hs_slots rt_unix_fd_tab rt_shm_tab rt_proc_tab rt_mmap_tab rt_uring_tab rt_pal_futex_table rt_lib_init_errbuf rt_lib_pool_thr rt_slab_pool xa_qs_cells "
   );
 }
 

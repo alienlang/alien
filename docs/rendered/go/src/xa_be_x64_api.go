@@ -3400,22 +3400,12 @@ func xaBeX64PpHbmPro(xs any, st int64, refM any, pfx any, sm any, cm any, pwM in
 // local
 func xaBeX64PpHbmTrapSymP(sym any) bool {
 	return (stringp(sym) &&
-		(alEqual(sym, "rt_err_i32_rng") ||
-			alEqual(sym, "rt_err_u8_rng") ||
-			alEqual(sym, "rt_prim_oob") ||
-			alEqual(sym, "rt_div_zero") ||
-			alEqual(sym, "rt_err_type") ||
-			alEqual(sym, "rt_err_pair") ||
-			alEqual(sym, "rt_err_not_num") ||
-			alEqual(sym, "rt_err_arity") ||
-			alEqual(sym, "rt_err_i64raw_ovf") ||
-			alEqual(sym, "rt_sb_cap_err") ||
-			alEqual(sym, "rt_sb_stack_err") ||
-			alEqual(sym, "rt_sandbox_fuel_err") ||
-			alEqual(sym, "rt_err_match_arity") ||
-			alEqual(sym, "rt_err_match_fail") ||
-			alEqual(sym, "rt_gc_oom") ||
-			alEqual(sym, "rt_err_catch_depth")))
+		(alLen(sym) >= 9) &&
+		alTruthy(stringEqAt(sym, 0, "rt_")) &&
+		alTruthy(xaSetHas(
+			sym,
+			" rt_err_i32_rng rt_err_u8_rng rt_prim_oob rt_div_zero rt_err_type rt_err_pair rt_err_not_num rt_err_arity rt_err_i64raw_ovf rt_sb_cap_err rt_sb_stack_err rt_sandbox_fuel_err rt_err_match_arity rt_err_match_fail rt_gc_oom rt_err_catch_depth ",
+		)))
 }
 
 // True ONLY when `ins` is a verified zero-arg noreturn runtime trap call followed immediately by `op 75` (pause)

@@ -3596,11 +3596,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Same-target and 1-const-diamond `br` -> `l.select` + `jump` if-conversion so `cmp + l.select` fuses to `cmovcc`/`csel`/`select`.
 [[nodiscard]] AlVal xa_air_opt_br_select_fn(auto fn) {
-  const auto r1 = xa_air_opt_br_select_loop(fn, int64_t{6}, nullptr);
+  const auto r1 = xa_air_opt_br_select_loop(fn, int64_t{8}, nullptr);
   if (!al_truthy(al_head(r1))) {
     return al_tail(r1);
   } else {
-    return al_tail(xa_air_opt_br_select_loop(xa_air_opt_l_fn_core(al_tail(r1)), int64_t{2}, nullptr));
+    const auto f2 = xa_air_opt_r12_unbox_fix_sel_fn(al_tail(r1));
+    const auto r2 = xa_air_opt_br_select_loop(xa_air_opt_l_fn_core(f2), int64_t{2}, nullptr);
+    if (al_truthy(al_head(r2))) {
+      return xa_air_opt_r12_unbox_fix_sel_fn(al_tail(r2));
+    } else {
+      return al_tail(r2);
+    }
   }
 }
 

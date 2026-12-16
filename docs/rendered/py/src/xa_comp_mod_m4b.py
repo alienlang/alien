@@ -2757,41 +2757,16 @@ def xa_air_m4b_f64_rt_safe_use_p(op, args, allow_unbox_p):
                     (
                         lambda rtn:
                             (
-                                al_equal(rtn, "rt_b_f64_add") or
                                 (
-                                    al_equal(rtn, "rt_b_f64_sub") or
-                                    (
-                                        al_equal(rtn, "rt_b_f64_mul") or
-                                        (
-                                            al_equal(rtn, "rt_b_f64_div") or
-                                            (
-                                                al_equal(rtn, "rt_b_f64_sqrt") or
-                                                (
-                                                    al_equal(rtn, "rt_b_f64_floor") or
-                                                    (
-                                                        al_equal(rtn, "rt_b_f64_ceil") or
-                                                        (
-                                                            al_equal(rtn, "rt_b_f64_trunc") or
-                                                            (
-                                                                al_equal(rtn, "rt_b_f64_lt") or
-                                                                (
-                                                                    al_equal(rtn, "rt_b_f64_gt") or
-                                                                    (
-                                                                        al_equal(rtn, "rt_b_f64_eq") or
-                                                                        (
-                                                                            al_equal(rtn, "rt_b_f64_to_int") or
-                                                                            (al_equal(rtn, "rt_b_f64_vec_set") or al_equal(rtn, "rt_b_f32_vec_set"))
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
+                                    xa_set_has(
+                                        rtn,
+                                        " rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_f64_to_int rt_b_f64_vec_set rt_b_f32_vec_set "
                                     )
+                                    if al_truthy(string_eq_at(rtn, 0, "rt_b_f"))
+                                    else None
                                 )
+                                if (al_len(rtn) >= 11)
+                                else None
                             )
                     )(str(xa_air_v_op_arg1(head(args))))
                     if al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))

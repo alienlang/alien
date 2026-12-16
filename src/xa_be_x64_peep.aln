@@ -2203,20 +2203,9 @@
 ;; (verified in `src/xa_air_rt_core.aln` and `src/xa_air_rt_w1_data.aln`; excludes 1-arg `rt_fatal_str`,
 ;; `rt_err_vsz`, `rt_err_i64_val`, `rt_b_error`, `rt_w1d_err_len_type_val`). Never read any SysV GPR arg!
 (def- xa-be-x64-noreturn-rt0-p (nm)
-  (and (stringp nm)
-       (or (equal nm "rt_err_i32_rng") (equal nm "rt_err_u8_rng")
-           (equal nm "rt_prim_oob") (equal nm "rt_prim_oob_val")
-           (equal nm "rt_div_zero") (equal nm "rt_sb_stack_err")
-           (equal nm "rt_gc_oom") (equal nm "rt_err_i64raw_ovf")
-           (equal nm "rt_err_type") (equal nm "rt_err_type_val")
-           (equal nm "rt_err_match_arity") (equal nm "rt_err_match_fail")
-           (equal nm "rt_err_not_num") (equal nm "rt_err_not_num_val")
-           (equal nm "rt_err_pair") (equal nm "rt_err_pair_val")
-           (equal nm "rt_err_not_str") (equal nm "rt_err_not_str_val")
-           (equal nm "rt_err_not_vec") (equal nm "rt_err_arity")
-           (equal nm "rt_err_notfn") (equal nm "rt_err_str_big")
-           (equal nm "rt_err_str_big_val") (equal nm "rt_sb_cap_err")
-           (equal nm "rt_sandbox_fuel_err"))))
+  (and (stringp nm) (fx>= (len nm) 9) (string-eq-at nm 0 "rt_")
+       (xa-set-has nm
+         " rt_err_i32_rng rt_err_u8_rng rt_prim_oob rt_prim_oob_val rt_div_zero rt_sb_stack_err rt_gc_oom rt_err_i64raw_ovf rt_err_type rt_err_type_val rt_err_match_arity rt_err_match_fail rt_err_not_num rt_err_not_num_val rt_err_pair rt_err_pair_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_str_big rt_err_str_big_val rt_sb_cap_err rt_sandbox_fuel_err ")))
 
 ;; Strictly tail-recursive worklist dead-GPR check (handles callee-saved GPRs + CFG cycles via `seen` label map).
 (def- xa-be-x64-pp-r2-dead-wl ((r i64) xs wl seen lt-m single-ret-p (fuel i64))

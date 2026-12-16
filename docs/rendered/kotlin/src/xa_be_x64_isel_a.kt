@@ -2839,22 +2839,12 @@ fun xaBeX64PackNilRuns(ir: Any?): Any? {
 // True when `tgt` is a zero-argument noreturn runtime trap symbol safe for per-function cold stub deduplication.
 private fun xaBeX64ZeroArgTrapP(tgt: Any?): Any? {
     return (stringp(tgt) &&
-        (tgt == "rt_err_type" ||
-            tgt == "rt_err_pair" ||
-            tgt == "rt_err_not_num" ||
-            tgt == "rt_err_not_str" ||
-            tgt == "rt_err_not_vec" ||
-            tgt == "rt_err_notfn" ||
-            tgt == "rt_prim_oob" ||
-            tgt == "rt_div_zero" ||
-            tgt == "rt_err_arity" ||
-            tgt == "rt_err_i64raw_ovf" ||
-            tgt == "rt_sb_cap_err" ||
-            tgt == "rt_sb_stack_err" ||
-            tgt == "rt_err_match_arity" ||
-            tgt == "rt_err_match_fail" ||
-            tgt == "rt_sandbox_fuel_err" ||
-            tgt == "rt_gc_oom"))
+        tgt.size >= 9L &&
+        (stringEqAt(tgt, 0L, "rt_")) != null &&
+        (xaSetHas(
+            tgt,
+            " rt_err_type rt_err_pair rt_err_not_num rt_err_not_str rt_err_not_vec rt_err_notfn rt_prim_oob rt_div_zero rt_err_arity rt_err_i64raw_ovf rt_sb_cap_err rt_sb_stack_err rt_err_match_arity rt_err_match_fail rt_sandbox_fuel_err rt_gc_oom "
+        )) != null)
 }
 
 // Collect `(addr-m . br-m)` over `xs`: `addr-m` holds labels referenced by non-branch ops (`call`, `lea-rip`,

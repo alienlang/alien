@@ -863,23 +863,10 @@ export function xaAirLRoUpdBase(bn: unknown): unknown {
     al_equal(bn, "i32-vec-simd-batch") ||
     al_equal(bn, "i32-vec-cms3-add"))) {
     return "i32-vec";
-  } else if ((al_equal(bn, "u8-vec-blit-2d") ||
-    al_equal(bn, "u8-vec-copy") ||
-    al_equal(bn, "u8-vec-byte-op") ||
-    al_equal(bn, "u8-vec-lut256") ||
-    al_equal(bn, "u8-vec-swizzle4") ||
-    al_equal(bn, "u8-vec-deinterleave") ||
-    al_equal(bn, "u8-vec-interleave") ||
-    al_equal(bn, "u8-vec-macc-u8") ||
-    al_equal(bn, "u8-vec-resample-v16") ||
-    al_equal(bn, "u8-vec-png-unfilter-row") ||
-    al_equal(bn, "u8-vec-vp8-lpf") ||
-    al_equal(bn, "secret-slot-aead-seal-into") ||
-    al_equal(bn, "secret-slot-aead-open-into") ||
-    al_equal(bn, "secret-slot-aes128-ecb-into") ||
-    al_equal(bn, "secret-slot-aes256-ecb-into") ||
-    al_equal(bn, "secret-slot-quic-1rtt-seal-into") ||
-    al_equal(bn, "secret-slot-quic-1rtt-open-into"))) {
+  } else if (al_truthy(xaSetHas(
+    bn,
+    " u8-vec-blit-2d u8-vec-copy u8-vec-byte-op u8-vec-lut256 u8-vec-swizzle4 u8-vec-deinterleave u8-vec-interleave u8-vec-macc-u8 u8-vec-resample-v16 u8-vec-png-unfilter-row u8-vec-vp8-lpf secret-slot-aead-seal-into secret-slot-aead-open-into secret-slot-aes128-ecb-into secret-slot-aes256-ecb-into secret-slot-quic-1rtt-seal-into secret-slot-quic-1rtt-open-into "
+  ))) {
     return "u8-vec";
   } else if ((al_equal(bn, "i64-vec-ntt") ||
     al_equal(bn, "i64-vec-pqmul") ||
@@ -900,21 +887,10 @@ export function xaAirLUniqUpdIdx(bn: unknown, argc: unknown): unknown {
   } else if ((xaAirLRoUpdIdx(bn, argc) >= 0n)) {
     return xaAirLRoUpdIdx(bn, argc);
   } else if (((argc === 3n) &&
-    (al_equal(bn, "put") ||
-      al_equal(bn, "vec-set") ||
-      al_equal(bn, "i64-vec-set") ||
-      al_equal(bn, "f64-vec-set") ||
-      al_equal(bn, "f32-vec-set") ||
-      al_equal(bn, "i32-vec-set") ||
-      al_equal(bn, "u8-vec-set") ||
-      al_equal(bn, "u8-vec-set-u16") ||
-      al_equal(bn, "u8-vec-set-u32") ||
-      al_equal(bn, "u8-vec-set-u56") ||
-      al_equal(bn, "u8-vec-copy-str") ||
-      al_equal(bn, "map-put") ||
-      al_equal(bn, "ffi-read-f64-vec-into!") ||
-      al_equal(bn, "ffi-read-bytes-into!") ||
-      al_equal(bn, "ffi-read-i32-vec-into!")))) {
+    al_truthy(xaSetHas(
+      bn,
+      " put vec-set i64-vec-set f64-vec-set f32-vec-set i32-vec-set u8-vec-set u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56 u8-vec-copy-str map-put ffi-read-f64-vec-into! ffi-read-bytes-into! ffi-read-i32-vec-into! "
+    )))) {
     return 0n;
   } else if (((argc === 4n) && al_equal(bn, "u8-vec-fill"))) {
     return 0n;
@@ -3413,9 +3389,14 @@ export function xaAirLS1Plan(fname: unknown, body: unknown, params: unknown, raw
       (!(al_truthy(xaAirLS1MentionsP([tail(pc)], stringToSymbol(fname))))))) {
       return null;
     } else {
+      const pt = xaAirLS1PartGuards(fname, names, gs, tail(pc));
+      const igs = ((head(pt) === null) ? gs : head(pt));
+      const vgs = ((head(pt) === null) ? null : tail(pt));
+      const imask = ((head(pt) === null) ? gmask : xaAirLS1Mask(names, igs, null));
+      const inner = xaAirLS1Wrap(reverse(vgs), tail(pc));
       return cons(
-        [xaAirLS1Wrap(reverse(gs), [sym("__xa_self_hdr"), tail(pc)])],
-        [sym("self1"), gmask, names, ptys, xaAirLS1Col(params, 2n, null), null, null, null]
+        [xaAirLS1Wrap(reverse(igs), [sym("__xa_self_hdr"), inner])],
+        [sym("self1"), imask, names, ptys, xaAirLS1Col(params, 2n, null), null, null, null]
       );
     }
   }

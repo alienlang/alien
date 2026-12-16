@@ -1395,39 +1395,9 @@ fn xa_xif_params_typed_p(ps: Val) -> Val {
 /// True for the head of a Wave-T9B/T21 length-indexed packed vector type (`(f64-vec N)` .. `(u8-vec N)`), including
 /// its `!`-unique and `&`-borrowed spellings. The plain `(vec T N)` form is headed by `vec`.
 pub fn xa_xif_lenvec_head_p(hs: Val) -> Val {
-    (
-        (hs == "f64-vec") ||
-        (
-            (hs == "i64-vec") ||
-            (
-                (hs == "f32-vec") ||
-                (
-                    (hs == "i32-vec") ||
-                    (
-                        (hs == "u8-vec") ||
-                        (
-                            (hs == "!f64-vec") ||
-                            (
-                                (hs == "!i64-vec") ||
-                                (
-                                    (hs == "!f32-vec") ||
-                                    (
-                                        (hs == "!i32-vec") ||
-                                        (
-                                            (hs == "!u8-vec") ||
-                                            (
-                                                (hs == "&f64-vec") ||
-                                                ((hs == "&i64-vec") || ((hs == "&f32-vec") || ((hs == "&i32-vec") || (hs == "&u8-vec"))))
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    xa_set_has(
+        hs,
+        " f64-vec i64-vec f32-vec i32-vec u8-vec !f64-vec !i64-vec !f32-vec !i32-vec !u8-vec &f64-vec &i64-vec &f32-vec &i32-vec &u8-vec "
     )
 }
 
@@ -2542,19 +2512,7 @@ pub fn xa_xif_raw_has_param_p(stk: Val, stypes: Val) -> Val {
             true
         } else if (pairp(x) && symbolp(head(x)) && pairp(tail(x))) {
             let hs = string_downcase(head(x).to_string());
-            if ((hs == "vec") ||
-                (hs == "!vec") ||
-                (hs == "list") ||
-                (hs == "pvec") ||
-                (hs == "map") ||
-                (hs == "!map") ||
-                (hs == "pair") ||
-                (hs == "slice") ||
-                (hs == "fn") ||
-                (hs == "?") ||
-                (hs == "tuple") ||
-                (hs == "future") ||
-                (hs == "values")) {
+            if al_truthy(&(xa_set_has(hs, " vec !vec list pvec map !map pair slice fn ? tuple future values "))) {
                 true
             } else if al_truthy(&(xa_xif_lenvec_head_p(hs))) {
                 true

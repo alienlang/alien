@@ -31,18 +31,16 @@ fun xaBeLeafRwArg(ins: Any?, i: Any?): Any? {
     return nth(i, xaAirInstArgs(ins))
 }
 
-// True when block bn has no parameters and exactly one incoming reference, from block pb slot k (calls `refs-to`,
-// which avoids an `order` scan for 0 or 1 distinct predecessor block while still scanning that predecessor's
-// terminator and matching edges, and scans `order` on multi-pred joins).
+// True when block bn has no parameters and exactly one incoming reference, from block pb slot k: O(1) fast-reject
+// via `pc[bn] == 1` and `preds[bn][pb]` so multi-pred blocks never invoke `refs-to`'s O(V) `order` scan; when
+// `pc[bn] == 1`, scans only pb's terminator to verify slot k.
 fun xaBeLeafRwSingleEntryP(ref: Any?, bn: Any?, pb: Any?, k: Any?): Any? {
-    val b = xaBeLeafRwBlk(ref, bn)
-    val rs = xaBeLeafRwRefsTo(ref, bn)
-    return (b != null &&
-        xaBeLeafRbParams(b) == null &&
-        pairp(rs) &&
-        rs.second == null &&
-        nth(0L, rs.first) == pb &&
-        nth(1L, rs.first) == k)
+    val pc = ref["pc"]
+    val b = if (pc.containsKey(bn) && pc[bn] == 1L) xaBeLeafRwBlk(ref, bn) else null
+    val pr = if (b != null && xaBeLeafRbParams(b) == null) ref["preds"] else null
+    val pm = if (pr != null && pr.containsKey(bn)) pr[bn] else null
+    val rs = if (pm != null && pm.containsKey(pb)) xaBeLeafRwRefsTo(ref, bn) else null
+    return (pairp(rs) && rs.second == null && nth(0L, rs.first) == pb && nth(1L, rs.first) == k)
 }
 
 // Retype parameter pn to type ty in the function parameter list and in its defining block's parameter list.

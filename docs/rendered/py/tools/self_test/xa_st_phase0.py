@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 182 fns, 0 structs | 25 effectful]
+# [Alien pure view (python) | 183 fns, 0 structs | 25 effectful]
 # effects: sys-exec=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2118,7 +2118,19 @@ def xat_irvp_defs(forms, names, acc):
             else acc
         ))
 
-# Collect string literals inside S-expression worklist `todo` matching predicate `pred` into set map `acc`.
+# Extract space-delimited tokens from flat `xa-set-has` table `s` matching `pred` into set map `acc`.
+# local
+def xat_irvp_set_toks(s, i: int, n: int, pred, acc):
+    if (i >= n):
+        return acc
+    else:
+        sp = string_find(s, " ", i)
+        end = (n if (sp < 0) else sp)
+        tok = (al_sub(s, i, end) if (end > i) else "")
+        acc1 = (map_put(acc, tok, True) if ((al_len(tok) > 0) and al_truthy(pred(tok))) else acc)
+        return xat_irvp_set_toks(s, al_wrap((end + 1)), n, pred, acc1)
+
+# Collect string literals (and `xa-set-has` flat-set tokens) inside S-expression worklist `todo` matching `pred` into `acc`.
 # local
 def xat_irvp_strs(todo, pred, acc):
     if (todo is None):
@@ -2128,6 +2140,11 @@ def xat_irvp_strs(todo, pred, acc):
         r = tail(todo)
         if stringp(x):
             return xat_irvp_strs(r, pred, (map_put(acc, x, True) if al_truthy(pred(x)) else acc))
+        elif (pairp(x) and
+            al_eq(head(x), sym("xa-set-has")) and
+            al_num_eq(xat_list_len(x), 3) and
+            stringp(nth(2, x))):
+            return xat_irvp_strs(r, pred, xat_irvp_set_toks(nth(2, x), 0, al_len(nth(2, x)), pred, acc))
         elif pairp(x):
             return xat_irvp_strs(cons(head(x), cons(tail(x), r)), pred, acc)
         else:
@@ -2419,7 +2436,7 @@ def xat_phase0_irv_parity(root):
                 xat_irvp_read_defs(root, "src/xa_be_a64_abi.aln", ["xa-be-a64-rt-nogc-p"]),
                 append(
                     xat_irvp_read_defs(root, "src/xa_air.aln", ["xa-air-ffi-nogc-p"]),
-                    xat_irvp_read_defs(root, "src/xa_comp_word.aln", ["xa-word-rt-nogc-p", "xa-word-rt-fix-p", "xa-word-rt-bitop-p"])
+                    xat_irvp_read_defs(root, "src/xa_comp_word.aln", ["xa-word-rt-nogc-p", "xa-word-rt-zc-ffi-p", "xa-word-rt-fix-p", "xa-word-rt-bitop-p"])
                 )
             ), xat_irvp_rt_p, {})
             a64_irv = xat_irvp_strs(xat_irvp_read_defs(root, "tools/ir_verify/xa_irv_a64_csp.aln", ["xav-a64-csp-rt-nogc-names"]), xat_irvp_rt_p, {})

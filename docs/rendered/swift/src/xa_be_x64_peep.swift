@@ -5083,31 +5083,12 @@ private func xaBeX64PpR2FlagsDeadP(_ xs: Any?, _ fuel: Int64) -> Any? {
 /// `rt_err_vsz`, `rt_err_i64_val`, `rt_b_error`, `rt_w1d_err_len_type_val`). Never read any SysV GPR arg!
 private func xaBeX64NoreturnRt0P(_ nm: Any?) -> Any? {
     return (stringp(nm) &&
-        (nm == "rt_err_i32_rng" ||
-            nm == "rt_err_u8_rng" ||
-            nm == "rt_prim_oob" ||
-            nm == "rt_prim_oob_val" ||
-            nm == "rt_div_zero" ||
-            nm == "rt_sb_stack_err" ||
-            nm == "rt_gc_oom" ||
-            nm == "rt_err_i64raw_ovf" ||
-            nm == "rt_err_type" ||
-            nm == "rt_err_type_val" ||
-            nm == "rt_err_match_arity" ||
-            nm == "rt_err_match_fail" ||
-            nm == "rt_err_not_num" ||
-            nm == "rt_err_not_num_val" ||
-            nm == "rt_err_pair" ||
-            nm == "rt_err_pair_val" ||
-            nm == "rt_err_not_str" ||
-            nm == "rt_err_not_str_val" ||
-            nm == "rt_err_not_vec" ||
-            nm == "rt_err_arity" ||
-            nm == "rt_err_notfn" ||
-            nm == "rt_err_str_big" ||
-            nm == "rt_err_str_big_val" ||
-            nm == "rt_sb_cap_err" ||
-            nm == "rt_sandbox_fuel_err"))
+        Int64(nm.count) >= 9 &&
+        (stringEqAt(nm, 0, "rt_")) != nil &&
+        (xaSetHas(
+            nm,
+            " rt_err_i32_rng rt_err_u8_rng rt_prim_oob rt_prim_oob_val rt_div_zero rt_sb_stack_err rt_gc_oom rt_err_i64raw_ovf rt_err_type rt_err_type_val rt_err_match_arity rt_err_match_fail rt_err_not_num rt_err_not_num_val rt_err_pair rt_err_pair_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_str_big rt_err_str_big_val rt_sb_cap_err rt_sandbox_fuel_err "
+        )) != nil)
 }
 
 /// Strictly tail-recursive worklist dead-GPR check (handles callee-saved GPRs + CFG cycles via `seen` label map).

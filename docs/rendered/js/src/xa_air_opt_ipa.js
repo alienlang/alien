@@ -1452,41 +1452,20 @@ function xaAirOptHInlineInstsSiteP(insts, i, n, candMap, self) {
 /** Runtime routines that read only the `f64` payload of their `val` arguments, never their identity. */
 function xaAirSroaBxRtP(rtn) {
   return (
-    al_equal(rtn, "rt_b_f64_add") ||
-    (
-      al_equal(rtn, "rt_b_f64_sub") ||
-      (
-        al_equal(rtn, "rt_b_f64_mul") ||
-        (
-          al_equal(rtn, "rt_b_f64_div") ||
-          (
-            al_equal(rtn, "rt_b_f64_lt") ||
-            (
-              al_equal(rtn, "rt_b_f64_gt") ||
-              (
-                al_equal(rtn, "rt_b_f64_eq") ||
-                (
-                  al_equal(rtn, "rt_b_f64_sqrt") ||
-                  (
-                    al_equal(rtn, "rt_b_f64_floor") ||
-                    (
-                      al_equal(rtn, "rt_b_f64_ceil") ||
-                      (
-                        al_equal(rtn, "rt_b_f64_trunc") ||
-                        (
-                          al_equal(rtn, "rt_b_f64_to_bits") ||
-                          (al_equal(rtn, "rt_b_f64_to_int") || al_equal(rtn, "rt_b_f64_to_str"))
-                        )
-                      )
-                    )
-                  )
-                )
+    stringp(rtn)
+      ? (
+        (al_len(rtn) >= 11n)
+          ? (
+            al_truthy(stringEqAt(rtn, 0n, "rt_b_f64_"))
+              ? xaSetHas(
+                rtn,
+                " rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_to_bits rt_b_f64_to_int rt_b_f64_to_str "
               )
-            )
+              : null
           )
-        )
+          : null
       )
-    )
+      : null
   );
 }
 
