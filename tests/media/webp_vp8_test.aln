@@ -120,6 +120,10 @@
 (def- mk-anim ((bg i64) (loops i64)) -> str
   (riff-chunk "ANIM" (cat (bytes-u32 bg) (bytes-u16 loops))))
 
+;; Wraps VP8X + ANIM(bg=0, loops) + ANMF frames into a RIFF/WEBP container.
+(def- mk-anim-webp ((flags i64) (w i64) (h i64) (loops i64) (frames str)) -> str
+  (riff-webp (cat (mk-vp8x flags w h) (cat (mk-anim 0 loops) frames))))
+
 ;; Builds an ANMF chunk with 16-byte header and inner sub-chunks.
 (def- mk-anmf ((x i64) (y i64) (w i64) (h i64) (dur i64) (blend i64) (disp i64) (inner str)) -> str
   (let ((hdr (cat (u24-str (fxshr x 1))
@@ -190,21 +194,6 @@
 (def- encode-eobs ((e BoolEnc) (defp u8-vec) (tp i64) (band i64) (ctx i64) (n i64)) -> BoolEnc
   (if (fx<= n 0) e (encode-eobs (encode-eob e defp tp band ctx) defp tp band ctx (fx- n 1))))
 
-;; Encodes a DCT_CAT6 magnitude (val >= 67) + sign bit (0=pos, 1=neg) at (tp, band, ctx).
-(def- encode-cat6-tok ((e BoolEnc) (defp u8-vec) (tp i64) (band i64) (ctx i64)
-                       (val i64) (sgn i64) (c6 u8-vec)) -> BoolEnc
-  (let* ((pbase (fx+ (fx* tp 264) (fx+ (fx* band 33) (fx* ctx 11))))
-         (e1 (be-put e 1 (u8-vec-ref defp pbase)))
-         (e2 (be-put e1 1 (u8-vec-ref defp (fx+ pbase 1))))
-         (e3 (be-put e2 1 (u8-vec-ref defp (fx+ pbase 2))))
-         (e4 (be-put e3 1 (u8-vec-ref defp (fx+ pbase 3))))
-         (e5 (be-put e4 1 (u8-vec-ref defp (fx+ pbase 6))))
-         (e6 (be-put e5 1 (u8-vec-ref defp (fx+ pbase 8))))
-         (e7 (be-put e6 1 (u8-vec-ref defp (fx+ pbase 10))))
-         (extra (fx- val 67))
-         (e8 (encode-cat6-bits e7 c6 extra 0)))
-    (be-put e8 sgn 128)))
-
 ;; Encodes 11 extra bits of DCT_CAT6 MSB-first using c6 probs.
 (def- encode-cat6-bits ((e BoolEnc) (c6 u8-vec) (extra i64) (i i64)) -> BoolEnc
   (if (fx>= i 11)
@@ -222,9 +211,14 @@
          (e5 (be-put e4 1 (u8-vec-ref defp (fx+ pbase 6))))
          (e6 (be-put e5 1 (u8-vec-ref defp (fx+ pbase 8))))
          (e7 (be-put e6 1 (u8-vec-ref defp (fx+ pbase 10))))
-         (extra (fx- val 67))
-         (e8 (encode-cat6-bits e7 c6 extra 0)))
+         (e8 (encode-cat6-bits e7 c6 (fx- val 67) 0)))
     (be-put e8 sgn 128)))
+
+;; Encodes a DCT_CAT6 magnitude (val >= 67) + sign bit (0=pos, 1=neg) at (tp, band, ctx).
+(def- encode-cat6-tok ((e BoolEnc) (defp u8-vec) (tp i64) (band i64) (ctx i64)
+                       (val i64) (sgn i64) (c6 u8-vec)) -> BoolEnc
+  (let ((pbase (fx+ (fx* tp 264) (fx+ (fx* band 33) (fx* ctx 11)))))
+    (encode-cat6-tok-after-zero (be-put e 1 (u8-vec-ref defp pbase)) defp tp band ctx val sgn c6)))
 
 ;; Encodes a single magnitude-1 token (+1 when sgn=0, -1 when sgn=1) at (tp, band, ctx).
 (def- encode-one-tok ((e BoolEnc) (defp u8-vec) (tp i64) (band i64) (ctx i64) (sgn i64)) -> BoolEnc
@@ -283,6 +277,44 @@
 (def- check ((ok bool) (msg str)) -> i64 (!io)
   (if ok 0 (progn (print (cat "FAIL: " msg)) 1)))
 
+;; Sums a list of failure counts.
+(def- sum-fails ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sum-fails (cdr xs) (fx+ acc (car xs)))))
+
+;; Decodes a raw VP8 frame under standard 16383x16383 / 8MP / 32MiB limits.
+(def- dec-yuv-dfl ((f str)) -> (res/Result vd/Vp8Yuv str)
+  (vd/vp8-decode-yuv-limits f 0 (len f) 16383 16383 8388608 33554432))
+
+;; Converts decoded Vp8Yuv to opaque straight RGBA.
+(def- yuv-to-rgba-op ((yuv vd/Vp8Yuv)) -> u8-vec
+  (vy/vp8-yuv-to-rgba (vd/vp8yuv-y yuv) (vd/vp8yuv-u yuv) (vd/vp8yuv-v yuv) (u8-vec-make 0 0)
+                      (vd/vp8yuv-width yuv) (vd/vp8yuv-height yuv) (vd/vp8yuv-y-stride yuv) (vd/vp8yuv-uv-stride yuv)))
+
+;; Builds a 4x4 all-skipped VP8 keyframe.
+(def- mk-vp8-sk4 () -> str
+  (mk-vp8-frame 4 4 (be-finish (encode-mb-dc16 (encode-p0-hdr 0 0 0 0 0 0 10 0 0 0 0 0 1 128) t 1 128)) (bytes-u32 0)))
+
+;; Asserts any Result failed with exact error message want.
+(def- (chk-err a) ((r (res/Result a str)) (want str) (msg str)) -> i64 (!io)
+  (check (match r ((res/Err e) (equal e want)) ((res/Ok _) nil)) msg))
+
+;; Checks exact byte-for-byte parity between webp-decode (HW fused stream), rgba-stream, and portable YUV+RGBA SW.
+(def- check-vp8-frame-parity ((frame str) (label str)) -> i64 (!io)
+  (let* ((r-yuv (dec-yuv-dfl frame))
+         (r-full (webp/webp-decode (riff-webp (riff-chunk "VP8 " frame)))))
+    (check (match r-yuv
+             ((res/Err _) nil)
+             ((res/Ok yuv)
+              (let ((ref (yuv-to-rgba-op yuv)))
+                (match r-full
+                  ((res/Err _) nil)
+                  ((res/Ok im)
+                   (let ((ok-full (u8-vec-eq-range (img/image-bytes im) 0 ref 0 (u8-vec-len ref))))
+                     (match (vd/vp8-decode-rgba-stream frame 0 (len frame) 16383 16383 8388608 33554432)
+                       ((res/Err _) ok-full)
+                       ((res/Ok sp) (and ok-full (u8-vec-eq-range (car sp) 0 ref 0 (u8-vec-len ref)))))))))))
+           label)))
+
 ;; Group 1: Boolean decoder + pure VP8 geometry helpers (P9-P11).
 (def- test-bool-and-geom () -> i64 (!io)
   (let* ((norm (tbl/vp8-norm-shift))
@@ -325,8 +357,7 @@
                         (e4 (encode-eobs e3 defp 0 1 0 16))
                         (e5 (encode-eobs e4 defp 2 0 0 8)))
                    (be-finish e5)))
-         (f-y2 (match (vd/vp8-decode-yuv-limits (mk-vp8-frame 16 16 p0-y2 tok-y2) 0 (fx+ 10 (fx+ (len p0-y2) (len tok-y2)))
-                                                16383 16383 8388608 33554432)
+         (f-y2 (match (dec-yuv-dfl (mk-vp8-frame 16 16 p0-y2 tok-y2))
                  ((res/Err e) (progn (print (cat "FAIL y2-cancel: " e)) 1))
                  ((res/Ok yuv)
                   (check (and (all-u8-eq (vd/vp8yuv-y yuv) 0 256 128)
@@ -339,26 +370,18 @@
                         (e1 (encode-eobs e0 defp 0 1 0 16))
                         (e2 (encode-cat6-tok e1 defp 2 0 0 1024 0 c6))
                         (e3 (encode-eob e2 defp 2 1 2))
-                        (e4 (encode-eobs e3 defp 2 0 1 1))
-                        (e5 (encode-eobs e4 defp 2 0 1 1))
-                        (e6 (encode-eobs e5 defp 2 0 0 5)))
-                   (be-finish e6)))
-         (f-uv (match (vd/vp8-decode-yuv-limits (mk-vp8-frame 16 16 p0-uv tok-uv) 0 (fx+ 10 (fx+ (len p0-uv) (len tok-uv)))
-                                                16383 16383 8388608 33554432)
+                        (e4 (encode-eobs e3 defp 2 0 1 2))
+                        (e5 (encode-eobs e4 defp 2 0 0 5)))
+                   (be-finish e5)))
+         (f-uv (match (dec-yuv-dfl (mk-vp8-frame 16 16 p0-uv tok-uv))
                  ((res/Err e) (progn (print (cat "FAIL uv-wrap: " e)) 1))
                  ((res/Ok yuv) (check (fx= (u8-vec-ref (vd/vp8yuv-u yuv) 0) 128) "uv dc wrap-to-zero -> 128"))))
          ;; 2c. filter_level == 0 master disable with ref_delta[0]=63 vs filter_level == 1 active delta
          (p0-lf0 (be-finish (encode-mb-dc16 (encode-p0-hdr 0 0 0 1 63 63 10 0 0 0 0 0 0 0) nil 0 0)))
          (p0-lf1 (be-finish (encode-mb-dc16 (encode-p0-hdr 0 1 0 1 30 0 10 0 0 0 0 0 0 0) nil 0 0)))
          (tok-empty (be-finish (encode-eobs (encode-eobs (encode-eob (be-new) defp 1 0 0) defp 0 1 0 16) defp 2 0 0 8)))
-         (f-lf (fx+ (check (match (vd/vp8-decode-yuv-limits (mk-vp8-frame 16 16 p0-lf0 tok-empty) 0
-                                                            (fx+ 10 (fx+ (len p0-lf0) (len tok-empty)))
-                                                            16383 16383 8388608 33554432)
-                             ((res/Ok _) t) ((res/Err _) nil)) "lf=0 master disable")
-                    (check (match (vd/vp8-decode-yuv-limits (mk-vp8-frame 16 16 p0-lf1 tok-empty) 0
-                                                            (fx+ 10 (fx+ (len p0-lf1) (len tok-empty)))
-                                                            16383 16383 8388608 33554432)
-                             ((res/Ok _) t) ((res/Err _) nil)) "lf=1 active delta")))
+         (f-lf (fx+ (check (match (dec-yuv-dfl (mk-vp8-frame 16 16 p0-lf0 tok-empty)) ((res/Ok _) t) ((res/Err _) nil)) "lf=0 master disable")
+                    (check (match (dec-yuv-dfl (mk-vp8-frame 16 16 p0-lf1 tok-empty)) ((res/Ok _) t) ((res/Err _) nil)) "lf=1 active delta")))
          ;; 2d. Simple filter saturation-before-shift: p0=100, q0=150, p1=150, q1=100 -> w=s8(150+50)=127 -> a1=s8(131)>>3=15, a2=s8(130)>>3=15
          ((sbuf0 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 512 128) 14 150) 15 100) 16 150) 17 100))
          (smeta (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 8 0) 4 63) 5 63) 6 2) 7 1))
@@ -367,32 +390,26 @@
                        "simple filter w=127 saturation-before-shift"))
          ;; 2e. All-skipped macroblock frame (mb_no_skip_coeff == 1, skip == 1)
          (p0-sk (be-finish (encode-mb-dc16 (encode-p0-hdr 0 0 0 0 0 0 10 0 0 0 0 0 1 128) t 1 128)))
-         (f-sk (match (vd/vp8-decode-yuv-limits (mk-vp8-frame 16 16 p0-sk (bytes-u32 0)) 0
-                                                (fx+ 14 (len p0-sk)) 16383 16383 8388608 33554432)
+         (f-sk (match (dec-yuv-dfl (mk-vp8-frame 16 16 p0-sk (bytes-u32 0)))
                  ((res/Err e) (progn (print (cat "FAIL skip-mb: " e)) 1))
                  ((res/Ok yuv) (check (fx= (u8-vec-ref (vd/vp8yuv-y yuv) 0) 128) "skipped MB DC=128"))))
          ;; 2f. Truncated Partition 0 mode data -> exact error "webp: premature end of VP8 partition 0"
          ;; Valid header (p0-hdr-only) with 0 mode bytes for a 64x64 (16-MB) frame!
          (p0-hdr-only (be-finish (encode-p0-hdr 0 0 0 0 0 0 10 0 0 0 0 0 0 0)))
-         (f-tp0 (match (vd/vp8-decode-yuv-limits (mk-vp8-frame 64 64 p0-hdr-only tok-empty) 0
-                                                 (fx+ 10 (fx+ (len p0-hdr-only) (len tok-empty)))
-                                                 16383 16383 8388608 33554432)
-                  ((res/Err e) (check (equal e "webp: premature end of VP8 partition 0") (cat "trunc p0 msg: " e)))
-                  ((res/Ok _) (check nil "trunc p0 should fail"))))
+         (f-tp0 (chk-err (dec-yuv-dfl (mk-vp8-frame 64 64 p0-hdr-only tok-empty))
+                             "webp: premature end of VP8 partition 0" "trunc p0"))
          ;; 2g. Header rejections: interframe, profile=4, show_frame=0, bad sync, color_space=1, 16383x1 working bytes
-         (f-hdr (fx+ (check (match (vd/vp8-decode-yuv-limits (cat (u24-str 17) "1234567") 0 10 16383 16383 8388608 33554432)
-                              ((res/Err e) (equal e "webp: VP8 interframes are unsupported")) ((res/Ok _) nil)) "interframe")
-                     (fx+ (check (match (vd/vp8-decode-yuv-limits (cat (u24-str 24) "1234567") 0 10 16383 16383 8388608 33554432)
-                                   ((res/Err e) (equal e "webp: unsupported VP8 profile")) ((res/Ok _) nil)) "profile>3")
-                          (fx+ (check (match (vd/vp8-decode-yuv-limits (cat (u24-str 0) "1234567") 0 10 16383 16383 8388608 33554432)
-                                        ((res/Err e) (equal e "webp: VP8 frame not displayable")) ((res/Ok _) nil)) "show=0")
-                               (check (match (vd/vp8-decode-yuv-limits
-                                               (mk-vp8-frame 16383 1 p0-sk tok-empty) 0
-                                               (fx+ 10 (fx+ (len p0-sk) (len tok-empty)))
-                                               16383 16383 8388608 100000)
-                                        ((res/Err e) (equal e "webp: VP8 working bytes exceed limits")) ((res/Ok _) nil))
-                                      "16383x1 working bytes"))))))
-    (fx+ f-y2 (fx+ f-uv (fx+ f-lf (fx+ f-sat (fx+ f-sk (fx+ f-tp0 f-hdr))))))))
+         (f-hdr (sum-fails
+                  (list
+                    (chk-err (dec-yuv-dfl (cat (u24-str 17) "1234567")) "webp: VP8 interframes are unsupported" "interframe")
+                    (chk-err (dec-yuv-dfl (cat (u24-str 24) "1234567")) "webp: unsupported VP8 profile" "profile>3")
+                    (chk-err (dec-yuv-dfl (cat (u24-str 0) "1234567")) "webp: VP8 frame not displayable" "show=0")
+                    (chk-err (vd/vp8-decode-yuv-limits (mk-vp8-frame 16383 1 p0-sk tok-empty) 0
+                                                           (fx+ 10 (fx+ (len p0-sk) (len tok-empty)))
+                                                           16383 16383 8388608 100000)
+                                 "webp: VP8 working bytes exceed limits" "16383x1 working bytes"))
+                  0)))
+    (sum-fails (list f-y2 f-uv f-lf f-sat f-sk f-tp0 f-hdr) 0)))
 
 ;; Reference scalar VP8Clip8 matching libwebp 1.6.0 verbatim.
 (def- ref-vp8-clip8 ((v i64)) -> i64
@@ -563,39 +580,34 @@
 ;; Group 4: VP8X, ALPH (raw, preproc=1, preproc=2/3 reject, comp=2/3 reject, VP8L), key-frame bypass,
 ;; copy-on-yield snapshot, single-frame animated decode, and H1 media_decode integration.
 (def- test-vp8x-alph-anim () -> i64 (!io)
-  (let* ((defp (tbl/vp8-default-coeffs-proba))
-         (p0-sk (be-finish (encode-mb-dc16 (encode-p0-hdr 0 0 0 0 0 0 10 0 0 0 0 0 1 128) t 1 128)))
-         (vp8-4x4 (mk-vp8-frame 4 4 p0-sk (bytes-u32 0)))
+  (let* ((vp8-4x4 (mk-vp8-sk4))
          ;; 4a. ALPH preprocessing 2 and 3 MUST be rejected before allocation
-         (w-pre2 (riff-webp (cat (mk-vp8x 16 4 4) (cat (riff-chunk "ALPH" (cat (bytes-u8 32) (bytes-u8 255)))
-                                                       (riff-chunk "VP8 " vp8-4x4)))))
-         (w-pre3 (riff-webp (cat (mk-vp8x 16 4 4) (cat (riff-chunk "ALPH" (cat (bytes-u8 48) (bytes-u8 255)))
-                                                       (riff-chunk "VP8 " vp8-4x4)))))
-         (w-comp2 (riff-webp (cat (mk-vp8x 16 4 4) (cat (riff-chunk "ALPH" (cat (bytes-u8 2) (bytes-u8 255)))
-                                                        (riff-chunk "VP8 " vp8-4x4)))))
+         (w-pre2 (riff-webp (cat (mk-vp8x 16 4 4) (cat (riff-chunk "ALPH" (cat (bytes-u8 32) (bytes-u8 255))) (riff-chunk "VP8 " vp8-4x4)))))
+         (w-pre3 (riff-webp (cat (mk-vp8x 16 4 4) (cat (riff-chunk "ALPH" (cat (bytes-u8 48) (bytes-u8 255))) (riff-chunk "VP8 " vp8-4x4)))))
+         (w-comp2 (riff-webp (cat (mk-vp8x 16 4 4) (cat (riff-chunk "ALPH" (cat (bytes-u8 2) (bytes-u8 255))) (riff-chunk "VP8 " vp8-4x4)))))
          (raw-a16 (cat (bytes-u64 1157442765409226768) (bytes-u64 1157442765409226768)))
-         (w-pre1 (riff-webp (cat (mk-vp8x 16 4 4) (cat (riff-chunk "ALPH" (cat (bytes-u8 16) raw-a16))
-                                                       (riff-chunk "VP8 " vp8-4x4)))))
-         (f-alph (fx+ (check (match (webp/webp-decode w-pre2) ((res/Err e) (equal e "webp: invalid ALPH preprocessing")) ((res/Ok _) nil)) "ALPH preproc=2")
-                      (fx+ (check (match (webp/webp-decode w-pre3) ((res/Err e) (equal e "webp: invalid ALPH preprocessing")) ((res/Ok _) nil)) "ALPH preproc=3")
-                           (fx+ (check (match (webp/webp-decode w-comp2) ((res/Err e) (equal e "webp: invalid ALPH compression")) ((res/Ok _) nil)) "ALPH comp=2")
-                                (check (match (webp/webp-decode w-pre1)
-                                         ((res/Ok im) (fx= (u8-vec-ref (img/image-bytes im) 3) 16))
-                                         ((res/Err _) nil)) "ALPH preproc=1 accept")))))
+         (w-pre1 (riff-webp (cat (mk-vp8x 16 4 4) (cat (riff-chunk "ALPH" (cat (bytes-u8 16) raw-a16)) (riff-chunk "VP8 " vp8-4x4)))))
+         (f-alph (sum-fails
+                   (list
+                     (chk-err (webp/webp-decode w-pre2) "webp: invalid ALPH preprocessing" "ALPH preproc=2")
+                     (chk-err (webp/webp-decode w-pre3) "webp: invalid ALPH preprocessing" "ALPH preproc=3")
+                     (chk-err (webp/webp-decode w-comp2) "webp: invalid ALPH compression" "ALPH comp=2")
+                     (check (match (webp/webp-decode w-pre1)
+                              ((res/Ok im) (fx= (u8-vec-ref (img/image-bytes im) 3) 16))
+                              ((res/Err _) nil)) "ALPH preproc=1 accept"))
+                   0))
          ;; 4b. Key-frame blend-bypass: (255, 0, 0, 3) with blend=0 MUST preserve R=255 (not 254!)
          (vp8l-2x2 (solid-vp8l-payload 2 2 255 0 0 3))
-         (anim-kf (riff-webp (cat (mk-vp8x 18 4 4)
-                                  (cat (mk-anim 0 0)
-                                       (cat (mk-anmf 0 0 2 2 10 0 1 (riff-chunk "VP8L" vp8l-2x2))
-                                            (cat (mk-anmf 2 2 2 2 20 0 1 (riff-chunk "VP8L" vp8l-2x2))
-                                                 (mk-anmf 0 2 2 2 30 0 1 (riff-chunk "VP8L" vp8l-2x2))))))))
+         (anim-kf (mk-anim-webp 18 4 4 0
+                    (cat (mk-anmf 0 0 2 2 10 0 1 (riff-chunk "VP8L" vp8l-2x2))
+                         (cat (mk-anmf 2 2 2 2 20 0 1 (riff-chunk "VP8L" vp8l-2x2))
+                              (mk-anmf 0 2 2 2 30 0 1 (riff-chunk "VP8L" vp8l-2x2))))))
          ;; Case 4: full-canvas VP8L with header alpha_is_used bit cleared (bit 28 = 0) but decoded alpha=3, blend=0
          (hd-no-a (fxand (c/u32le vp8l-2x2 1) (fxxor 4294967295 268435456)))
          (vp8l-no-a (cat (sub vp8l-2x2 0 1) (cat (bytes-u32 hd-no-a) (sub vp8l-2x2 5 (len vp8l-2x2)))))
-         (anim-kf4 (riff-webp (cat (mk-vp8x 18 2 2)
-                                   (cat (mk-anim 0 0)
-                                        (cat (mk-anmf 0 0 2 2 10 1 0 (riff-chunk "VP8L" (solid-vp8l-payload 2 2 10 20 30 255)))
-                                             (mk-anmf 0 0 2 2 20 0 0 (riff-chunk "VP8L" vp8l-no-a)))))))
+         (anim-kf4 (mk-anim-webp 18 2 2 0
+                     (cat (mk-anmf 0 0 2 2 10 1 0 (riff-chunk "VP8L" (solid-vp8l-payload 2 2 10 20 30 255)))
+                          (mk-anmf 0 0 2 2 20 0 0 (riff-chunk "VP8L" vp8l-no-a)))))
          (f-kf (fx+ (match (webp/webp-decode-anim anim-kf (webp/webp-anim-default-limits))
                       ((res/Err e) (progn (print (cat "FAIL kf-chain: " e)) 1))
                       ((res/Ok an)
@@ -617,19 +629,16 @@
          ;; 4c. Single-frame webp-decode on animated WebP + H1 media_decode integration
          (simple-vp8 (riff-webp (riff-chunk "VP8 " vp8-4x4)))
          (mlim (md/media-default-limits))
-         (f-h1 (fx+ (check (match (webp/webp-decode anim-kf)
-                             ((res/Ok im) (and (fx= (img/image-width im) 4) (fx= (u8-vec-ref (img/image-bytes im) 0) 255)))
-                             ((res/Err _) nil)) "single-frame webp-decode on anim")
-                    (fx+ (check (match (md/decode-image-raster-limits-only simple-vp8 mlim)
-                                  ((res/Ok _) t) ((res/Err _) nil)) "H1 raster-only decodes VP8")
-                         (fx+ (check (match (md/decode-image-raster-limits-only anim-kf mlim)
-                                       ((res/Ok _) t) ((res/Err _) nil)) "H1 raster-only decodes ANIM")
-                              (fx+ (check (match (md/decode-image simple-vp8 mlim)
-                                            ((res/Err e) (equal e "media: unsupported-budget")) ((res/Ok _) nil))
-                                          "H1 decode-image fail-closed on webp")
-                                   (check (match (md/thumbnail simple-vp8 2 2 mlim)
-                                            ((res/Err e) (equal e "media: unsupported-budget")) ((res/Ok _) nil))
-                                          "H1 thumbnail fail-closed on webp")))))))
+         (f-h1 (sum-fails
+                 (list
+                   (check (match (webp/webp-decode anim-kf)
+                            ((res/Ok im) (and (fx= (img/image-width im) 4) (fx= (u8-vec-ref (img/image-bytes im) 0) 255)))
+                            ((res/Err _) nil)) "single-frame webp-decode on anim")
+                   (check (match (md/decode-image-raster-limits-only simple-vp8 mlim) ((res/Ok _) t) ((res/Err _) nil)) "H1 raster-only decodes VP8")
+                   (check (match (md/decode-image-raster-limits-only anim-kf mlim) ((res/Ok _) t) ((res/Err _) nil)) "H1 raster-only decodes ANIM")
+                   (chk-err (md/decode-image simple-vp8 mlim) "media: unsupported-budget" "H1 decode-image fail-closed on webp")
+                   (chk-err (md/thumbnail simple-vp8 2 2 mlim) "media: unsupported-budget" "H1 thumbnail fail-closed on webp"))
+                 0)))
     (fx+ f-alph (fx+ f-kf f-h1))))
 
 ;; ---------------------------------------------------------------------------
@@ -735,32 +744,24 @@
          (need (fx+ (fx* n-groups 4) 64))
          (pad (if (fx< (len body0) need) (bytes-from-tvec (u8-vec-make (fx- need (len body0)) 0) 0 (fx- need (len body0))) ""))
          (vp8l (cat (bytes-u8 47) (cat (bytes-u32 0) (cat body0 pad)))))
-    (riff-webp (cat (mk-vp8x 2 1 1)
-                    (cat (mk-anim 0 0) (mk-anmf 0 0 1 1 10 1 0 (riff-chunk "VP8L" vp8l)))))))
+    (mk-anim-webp 2 1 1 0 (mk-anmf 0 0 1 1 10 1 0 (riff-chunk "VP8L" vp8l)))))
 
 ;; Tests Stage-1 build-work rejection, Stage-2 LUT-work rejection, and LUT-memory-cap rejection.
 (def- test-budget-rejections () -> i64 (!io)
   (let* ((lim (c/codec-default-limits))
          ;; Stage-1: 1,024 groups, cache_bits=11 (Stage-1 = 1,024 * 129,536 = 132,644,864 > 10,000,000)
-         (s1-anim (mk-multigroup-anim 1024 0))
          (a1 (webp/webp-anim-limits lim 16 1024 1024 65536 10000000))
-         (f1 (check (match (webp/webp-decode-anim s1-anim a1)
-                      ((res/Err e) (equal e "webp: animation work limit exceeded"))
-                      ((res/Ok _) nil)) "Stage-1 build-work rejection"))
          ;; Stage-2: 64 groups with 3,840 LUT entries/group; Stage-1 = 64 * 129,536 = 8,290,304;
          ;; max-work = 8,600,000 leaves ~244K work (< 3 * 64 * 3,840 = 737,280), while total LUT 245,760 < 8,388,608!
-         (s2-anim (mk-multigroup-anim 64 64))
          (a2 (webp/webp-anim-limits lim 16 1024 1024 65536 8600000))
-         (f2 (check (match (webp/webp-decode-anim s2-anim a2)
-                      ((res/Err e) (equal e "webp: animation work limit exceeded"))
-                      ((res/Ok _) nil)) "Stage-2 LUT-work rejection"))
          ;; LUT-memory-cap: max-work = 1 << 36, 2,500 groups x 3,840 entries/group = 9,600,000 > rem_lut (8,388,608)!
-         (s3-anim (mk-multigroup-anim 2500 2500))
-         (a3 (webp/webp-anim-limits lim 16 1024 1024 65536 68719476736))
-         (f3 (check (match (webp/webp-decode-anim s3-anim a3)
-                      ((res/Err e) (equal e "webp: Huffman tables exceed memory limit"))
-                      ((res/Ok _) nil)) "LUT-memory-cap rejection")))
-    (fx+ f1 (fx+ f2 f3))))
+         (a3 (webp/webp-anim-limits lim 16 1024 1024 65536 68719476736)))
+    (sum-fails
+      (list
+        (chk-err (webp/webp-decode-anim (mk-multigroup-anim 1024 0) a1) "webp: animation work limit exceeded" "Stage-1 build-work rejection")
+        (chk-err (webp/webp-decode-anim (mk-multigroup-anim 64 64) a2) "webp: animation work limit exceeded" "Stage-2 LUT-work rejection")
+        (chk-err (webp/webp-decode-anim (mk-multigroup-anim 2500 2500) a3) "webp: Huffman tables exceed memory limit" "LUT-memory-cap rejection"))
+      0)))
 
 ;; ---------------------------------------------------------------------------
 ;; Group 5b: Segmentation default (H2/W8-01), B_PRED, 2-part, normal filter, wrapped Y AC, terminal zero-run
@@ -788,8 +789,7 @@
                         (e4 (encode-eobs e3 defp 2 0 1 2))
                         (e5 (encode-eobs e4 defp 2 0 0 5)))
                    (be-finish e5)))
-         (f-seg (match (vd/vp8-decode-yuv-limits (mk-vp8-frame 16 16 p0-seg tok-u1) 0 (fx+ 10 (fx+ (len p0-seg) (len tok-u1)))
-                                                 16383 16383 8388608 33554432)
+         (f-seg (match (dec-yuv-dfl (mk-vp8-frame 16 16 p0-seg tok-u1))
                   ((res/Err e) (progn (print (cat "FAIL seg-no-upd: " e)) 1))
                   ((res/Ok yuv)
                    (check (and (fx= (u8-vec-ref (vd/vp8yuv-u yuv) 0) 129)
@@ -804,15 +804,14 @@
                         (e3 (encode-eobs e2 defp 3 0 0 13))
                         (e4 (encode-eobs e3 defp 2 0 0 8)))
                    (be-finish e4)))
-         (f-bp (match (vd/vp8-decode-yuv-limits (mk-vp8-frame 16 16 p0-bp tok-bp) 0 (fx+ 10 (fx+ (len p0-bp) (len tok-bp)))
-                                                16383 16383 8388608 33554432)
+         (f-bp (match (dec-yuv-dfl (mk-vp8-frame 16 16 p0-bp tok-bp))
                  ((res/Err e) (progn (print (cat "FAIL bpred: " e)) 1))
                  ((res/Ok yuv) (check (fx> (u8-vec-ref (vd/vp8yuv-y yuv) 0) 128) "B_PRED + normal filter"))))
          ;; 3. 2 token partitions (log2_parts = 1) on 16x32 (2 MB rows)
          (p0-2p (be-finish (encode-mb-dc16 (encode-mb-dc16 (encode-p0-hdr-ex 0 0 0 0 10 0 0 0 0 1 20 0 0 0 0 0 0 0) nil 0 0) nil 0 0)))
          (tok-row (be-finish (encode-eobs (encode-eobs (encode-eob (be-new) defp 1 0 0) defp 0 1 0 16) defp 2 0 0 8)))
          (frm-2p (mk-vp8-frame 16 32 p0-2p (cat (u24-str (len tok-row)) (cat tok-row tok-row))))
-         (f-2p (match (vd/vp8-decode-yuv-limits frm-2p 0 (len frm-2p) 16383 16383 8388608 33554432)
+         (f-2p (match (dec-yuv-dfl frm-2p)
                  ((res/Err e) (progn (print (cat "FAIL 2-parts: " e)) 1))
                  ((res/Ok yuv) (check (and (fx= (vd/vp8yuv-height yuv) 32) (all-u8-eq (vd/vp8yuv-y yuv) 0 512 128)) "2 token partitions"))))
          ;; 4. Wrapped Y AC (base_q=57 -> kAc[57]=64 -> coeff[1]=1024 -> s16(65536)=0) & terminal zero-run
@@ -836,13 +835,9 @@
                          (e5 (encode-eobs e4 defp 0 1 0 11))
                          (e6 (encode-eobs e5 defp 2 0 0 8)))
                     (be-finish e6)))
-         (f-wac (check (match (vd/vp8-decode-yuv-limits (mk-vp8-frame 16 16 p0-ac tok-wac) 0 (fx+ 10 (fx+ (len p0-ac) (len tok-wac)))
-                                                        16383 16383 8388608 33554432)
-                         ((res/Ok yuv) (all-u8-eq (vd/vp8yuv-y yuv) 0 256 128)) ((res/Err _) nil)) "wrapped Y AC"))
-         (f-tzr (check (match (vd/vp8-decode-yuv-limits (mk-vp8-frame 16 16 p0-ac tok-tzr) 0 (fx+ 10 (fx+ (len p0-ac) (len tok-tzr)))
-                                                        16383 16383 8388608 33554432)
-                         ((res/Ok _) t) ((res/Err _) nil)) "terminal zero-run")))
-    (fx+ f-seg (fx+ f-bp (fx+ f-2p (fx+ f-wac f-tzr))))))
+         (f-wac (check (match (dec-yuv-dfl (mk-vp8-frame 16 16 p0-ac tok-wac)) ((res/Ok yuv) (all-u8-eq (vd/vp8yuv-y yuv) 0 256 128)) ((res/Err _) nil)) "wrapped Y AC"))
+         (f-tzr (check (match (dec-yuv-dfl (mk-vp8-frame 16 16 p0-ac tok-tzr)) ((res/Ok _) t) ((res/Err _) nil)) "terminal zero-run")))
+    (sum-fails (list f-seg f-bp f-2p f-wac f-tzr) 0)))
 
 ;; ---------------------------------------------------------------------------
 ;; Group 5c: Opus H1 3-frame non-key blend=0 over dispose=1 & 512x512 O(N) affine canvas
@@ -860,11 +855,10 @@
          ((b2 !u8-vec) (u8-vec-set-u32 b2 8 (fxor 100 (fxor (fxshl 150 8) (fxor (fxshl 200 16) (fxshl 128 24))))))
          ((b2 !u8-vec) (u8-vec-set-u32 b2 12 4294967295))
          (f2-p (rgba-vp8l-payload 2 2 b2))
-         (anim-h1 (riff-webp (cat (mk-vp8x 18 4 4)
-                                  (cat (mk-anim 0 2)
-                                       (cat (mk-anmf 0 0 4 4 10 1 0 (riff-chunk "VP8L" f0-p))
-                                            (cat (mk-anmf 0 0 2 2 20 0 1 (riff-chunk "VP8L" f1-p))
-                                                 (mk-anmf 0 0 2 2 30 0 0 (riff-chunk "VP8L" f2-p))))))))
+         (anim-h1 (mk-anim-webp 18 4 4 2
+                    (cat (mk-anmf 0 0 4 4 10 1 0 (riff-chunk "VP8L" f0-p))
+                         (cat (mk-anmf 0 0 2 2 20 0 1 (riff-chunk "VP8L" f1-p))
+                              (mk-anmf 0 0 2 2 30 0 0 (riff-chunk "VP8L" f2-p))))))
          (f-h1 (match (webp/webp-decode-anim anim-h1 (webp/webp-anim-default-limits))
                  ((res/Err e) (progn (print (cat "FAIL anim-h1: " e)) 1))
                  ((res/Ok an)
@@ -884,10 +878,9 @@
          ;; 512x512 2-frame animation verifying O(N) affine !u8-vec canvas (zero per-pixel copy, zero OOM)
          (s512-0 (solid-vp8l-payload 512 512 10 20 30 255))
          (s512-1 (solid-vp8l-payload 512 512 200 100 50 128))
-         (anim-512 (riff-webp (cat (mk-vp8x 18 512 512)
-                                   (cat (mk-anim 0 1)
-                                        (cat (mk-anmf 0 0 512 512 16 1 0 (riff-chunk "VP8L" s512-0))
-                                             (mk-anmf 0 0 512 512 16 0 0 (riff-chunk "VP8L" s512-1)))))))
+         (anim-512 (mk-anim-webp 18 512 512 1
+                     (cat (mk-anmf 0 0 512 512 16 1 0 (riff-chunk "VP8L" s512-0))
+                          (mk-anmf 0 0 512 512 16 0 0 (riff-chunk "VP8L" s512-1)))))
          (f-512 (match (webp/webp-decode-anim anim-512 (webp/webp-anim-default-limits))
                   ((res/Err e) (progn (print (cat "FAIL anim-512: " e)) 1))
                   ((res/Ok an)
@@ -909,77 +902,63 @@
          (vp8-4x4 (mk-vp8-frame 4 4 p0-sk (bytes-u32 0)))
          ;; Hostile 4096x2048 VP8 frame inside 1x1 ANMF & 1x1 VP8X (rejected pre-allocation!)
          (vp8-big (mk-vp8-frame 4096 2048 p0-sk (bytes-u32 0)))
-         (hostile-anmf (riff-webp (cat (mk-vp8x 2 1 1)
-                                       (cat (mk-anim 0 0) (mk-anmf 0 0 1 1 10 1 0 (riff-chunk "VP8 " vp8-big))))))
+         (hostile-anmf (mk-anim-webp 2 1 1 0 (mk-anmf 0 0 1 1 10 1 0 (riff-chunk "VP8 " vp8-big))))
          (hostile-vp8x (riff-webp (cat (mk-vp8x 0 1 1) (riff-chunk "VP8 " vp8-big))))
          (lim (c/codec-default-limits))
          (alim10k (webp/webp-anim-limits lim 16 1024 1024 65536 10000))
-         (f-pre (fx+ (check (match (webp/webp-decode-anim hostile-anmf alim10k)
-                              ((res/Err e) (equal e "webp: VP8X canvas dimension mismatch")) ((res/Ok _) nil))
-                            "hostile 1x1 ANMF + 4096x2048 VP8 pre-alloc reject")
-                     (fx+ (check (match (webp/webp-decode hostile-vp8x)
-                                   ((res/Err e) (equal e "webp: VP8X canvas dimension mismatch")) ((res/Ok _) nil))
-                                 "hostile 1x1 VP8X + 4096x2048 VP8 pre-alloc reject")
-                          (fx+ (check (match (webp/webp-decode-yuv hostile-vp8x lim)
-                                        ((res/Err e) (equal e "webp: VP8X canvas dimension mismatch")) ((res/Ok _) nil))
-                                      "hostile 1x1 VP8X webp-decode-yuv pre-alloc reject")
-                               ;; Simple VP8 interframe rejected by webp-probe (Neon W8-6)
-                               (check (match (webp/webp-probe
-                                               (riff-webp (riff-chunk "VP8 " (cat (u24-str 17) (cat (bytes-u8 157) (cat (bytes-u8 1) (cat (bytes-u8 42) (cat (bytes-u16 4) (bytes-u16 4))))))))
-                                               lim)
-                                        ((res/Err e) (equal e "webp: VP8 interframes are unsupported")) ((res/Ok _) nil))
-                                      "simple VP8 interframe rejected by webp-probe")))))
+         (dim-err "webp: VP8X canvas dimension mismatch")
+         (adj-err "webp: ALPH must immediately precede VP8")
+         (f-pre (sum-fails
+                  (list
+                    (chk-err (webp/webp-decode-anim hostile-anmf alim10k) dim-err "hostile 1x1 ANMF + 4096x2048 VP8 pre-alloc reject")
+                    (chk-err (webp/webp-decode hostile-vp8x) dim-err "hostile 1x1 VP8X + 4096x2048 VP8 pre-alloc reject")
+                    (chk-err (webp/webp-decode-yuv hostile-vp8x lim) dim-err "hostile 1x1 VP8X webp-decode-yuv pre-alloc reject")
+                    ;; Simple VP8 interframe rejected by webp-probe (Neon W8-6)
+                    (check (match (webp/webp-probe
+                                    (riff-webp (riff-chunk "VP8 " (cat (u24-str 17) (cat (bytes-u8 157) (cat (bytes-u8 1) (cat (bytes-u8 42) (cat (bytes-u16 4) (bytes-u16 4))))))))
+                                    lim)
+                             ((res/Err e) (equal e "webp: VP8 interframes are unsupported")) ((res/Ok _) nil))
+                           "simple VP8 interframe rejected by webp-probe"))
+                  0))
          ;; Strict immediate ALPH -> VP8 adjacency (top-level JUNK/EXIF and ANMF JUNK)
          (raw-a16 (cat (bytes-u64 1157442765409226768) (bytes-u64 1157442765409226768)))
-         (adj-top-junk (riff-webp (cat (mk-vp8x 16 4 4)
-                                       (cat (riff-chunk "ALPH" (cat (bytes-u8 0) raw-a16))
-                                            (cat (riff-chunk "JUNK" "") (riff-chunk "VP8 " vp8-4x4))))))
-         (adj-top-exif (riff-webp (cat (mk-vp8x 24 4 4)
-                                       (cat (riff-chunk "ALPH" (cat (bytes-u8 0) raw-a16))
-                                            (cat (riff-chunk "EXIF" "ab") (riff-chunk "VP8 " vp8-4x4))))))
-         (adj-anmf (riff-webp (cat (mk-vp8x 18 4 4)
-                                   (cat (mk-anim 0 0)
-                                        (mk-anmf 0 0 4 4 10 1 0
-                                                 (cat (riff-chunk "ALPH" (cat (bytes-u8 0) raw-a16))
-                                                      (cat (riff-chunk "JUNK" "") (riff-chunk "VP8 " vp8-4x4))))))))
-         (f-adj (fx+ (check (match (webp/webp-decode adj-top-junk)
-                              ((res/Err e) (equal e "webp: ALPH must immediately precede VP8")) ((res/Ok _) nil))
-                            "top-level ALPH->JUNK->VP8 reject")
-                     (fx+ (check (match (webp/webp-decode adj-top-exif)
-                                   ((res/Err e) (equal e "webp: ALPH must immediately precede VP8")) ((res/Ok _) nil))
-                                 "top-level ALPH->EXIF->VP8 reject")
-                          (check (match (webp/webp-decode-anim adj-anmf (webp/webp-anim-default-limits))
-                                   ((res/Err e) (equal e "webp: ALPH must immediately precede VP8")) ((res/Ok _) nil))
-                                 "ANMF ALPH->JUNK->VP8 reject"))))
+         (adj-top-junk (riff-webp (cat (mk-vp8x 16 4 4) (cat (riff-chunk "ALPH" (cat (bytes-u8 0) raw-a16))
+                                                             (cat (riff-chunk "JUNK" "") (riff-chunk "VP8 " vp8-4x4))))))
+         (adj-top-exif (riff-webp (cat (mk-vp8x 24 4 4) (cat (riff-chunk "ALPH" (cat (bytes-u8 0) raw-a16))
+                                                             (cat (riff-chunk "EXIF" "ab") (riff-chunk "VP8 " vp8-4x4))))))
+         (adj-anmf (mk-anim-webp 18 4 4 0
+                     (mk-anmf 0 0 4 4 10 1 0
+                       (cat (riff-chunk "ALPH" (cat (bytes-u8 0) raw-a16)) (cat (riff-chunk "JUNK" "") (riff-chunk "VP8 " vp8-4x4))))))
+         (f-adj (sum-fails
+                  (list
+                    (chk-err (webp/webp-decode adj-top-junk) adj-err "top-level ALPH->JUNK->VP8 reject")
+                    (chk-err (webp/webp-decode adj-top-exif) adj-err "top-level ALPH->EXIF->VP8 reject")
+                    (chk-err (webp/webp-decode-anim adj-anmf (webp/webp-anim-default-limits)) adj-err "ANMF ALPH->JUNK->VP8 reject"))
+                  0))
          ;; VP8L-compressed ALPH with 20-entry deferred palette (32x1) & filters 0..3
          (pal20-vp8l (rgba-vp8l-payload 32 1 (fill-pal20-green (u8-vec-make 128 0) 0)))
          (pal20-hdrless (sub pal20-vp8l 5 (len pal20-vp8l)))
          (p0-2mb (be-finish (encode-mb-dc16 (encode-mb-dc16 (encode-p0-hdr 0 0 0 0 0 0 10 0 0 0 0 0 1 128) t 1 128) t 1 128)))
          (vp8-32x1 (mk-vp8-frame 32 1 p0-2mb (bytes-u32 0)))
-         (w-pal-f0 (riff-webp (cat (mk-vp8x 16 32 1) (cat (riff-chunk "ALPH" (cat (bytes-u8 1) pal20-hdrless))
-                                                          (riff-chunk "VP8 " vp8-32x1)))))
-         (w-pal-f1 (riff-webp (cat (mk-vp8x 16 32 1) (cat (riff-chunk "ALPH" (cat (bytes-u8 5) pal20-hdrless))
-                                                          (riff-chunk "VP8 " vp8-32x1)))))
-         (w-pal-f2 (riff-webp (cat (mk-vp8x 16 32 1) (cat (riff-chunk "ALPH" (cat (bytes-u8 9) pal20-hdrless))
-                                                          (riff-chunk "VP8 " vp8-32x1)))))
-         (w-pal-f3 (riff-webp (cat (mk-vp8x 16 32 1) (cat (riff-chunk "ALPH" (cat (bytes-u8 13) pal20-hdrless))
-                                                          (riff-chunk "VP8 " vp8-32x1)))))
-         (f-pal (fx+ (check (match (webp/webp-decode w-pal-f0)
-                              ((res/Ok im) (and (fx= (u8-vec-ref (img/image-bytes im) 3) 0)
-                                                (fx= (u8-vec-ref (img/image-bytes im) 7) 12)
-                                                (fx= (u8-vec-ref (img/image-bytes im) 79) 228)))
-                              ((res/Err _) nil)) "VP8L-ALPH 20-entry deferred palette filter=0")
-                     (fx+ (check (match (webp/webp-decode w-pal-f1)
-                                   ((res/Ok im) (and (fx= (u8-vec-ref (img/image-bytes im) 3) 0)
-                                                     (fx= (u8-vec-ref (img/image-bytes im) 7) 12)
-                                                     (fx= (u8-vec-ref (img/image-bytes im) 11) 36)))
-                                   ((res/Err _) nil)) "VP8L-ALPH filter=1 horiz")
-                          (fx+ (check (match (webp/webp-decode w-pal-f2)
-                                        ((res/Ok im) (fx= (u8-vec-ref (img/image-bytes im) 11) 36))
-                                        ((res/Err _) nil)) "VP8L-ALPH filter=2 vert")
-                               (check (match (webp/webp-decode w-pal-f3)
-                                        ((res/Ok im) (fx= (u8-vec-ref (img/image-bytes im) 11) 36))
-                                        ((res/Err _) nil)) "VP8L-ALPH filter=3 grad"))))))
+         (mk-pal (lambda ((hdr i64))
+                   (riff-webp (cat (mk-vp8x 16 32 1) (cat (riff-chunk "ALPH" (cat (bytes-u8 hdr) pal20-hdrless)) (riff-chunk "VP8 " vp8-32x1))))))
+         (f-pal (sum-fails
+                  (list
+                    (check (match (webp/webp-decode (funcall mk-pal 1))
+                             ((res/Ok im) (and (fx= (u8-vec-ref (img/image-bytes im) 3) 0)
+                                               (fx= (u8-vec-ref (img/image-bytes im) 7) 12)
+                                               (fx= (u8-vec-ref (img/image-bytes im) 79) 228)))
+                             ((res/Err _) nil)) "VP8L-ALPH 20-entry deferred palette filter=0")
+                    (check (match (webp/webp-decode (funcall mk-pal 5))
+                             ((res/Ok im) (and (fx= (u8-vec-ref (img/image-bytes im) 3) 0)
+                                               (fx= (u8-vec-ref (img/image-bytes im) 7) 12)
+                                               (fx= (u8-vec-ref (img/image-bytes im) 11) 36)))
+                             ((res/Err _) nil)) "VP8L-ALPH filter=1 horiz")
+                    (check (match (webp/webp-decode (funcall mk-pal 9))
+                             ((res/Ok im) (fx= (u8-vec-ref (img/image-bytes im) 11) 36)) ((res/Err _) nil)) "VP8L-ALPH filter=2 vert")
+                    (check (match (webp/webp-decode (funcall mk-pal 13))
+                             ((res/Ok im) (fx= (u8-vec-ref (img/image-bytes im) 11) 36)) ((res/Err _) nil)) "VP8L-ALPH filter=3 grad"))
+                  0)))
     (fx+ f-pre (fx+ f-adj f-pal))))
 
 ;; ---------------------------------------------------------------------------
@@ -1044,15 +1023,11 @@
 
 ;; Runs n seeded hostile mutants over VP8, VP8X+ALPH, and ANIM seeds, returning 64-hex outcome transcript.
 (def- run-mutants ((n i64)) -> str
-  (let* ((p0-sk (be-finish (encode-mb-dc16 (encode-p0-hdr 0 0 0 0 0 0 10 0 0 0 0 0 1 128) t 1 128)))
-         (vp8-4x4 (mk-vp8-frame 4 4 p0-sk (bytes-u32 0)))
+  (let* ((vp8-4x4 (mk-vp8-sk4))
          (s0 (riff-webp (riff-chunk "VP8 " vp8-4x4)))
          (raw-a16 (cat (bytes-u64 1157442765409226768) (bytes-u64 1157442765409226768)))
-         (s1 (riff-webp (cat (mk-vp8x 16 4 4) (cat (riff-chunk "ALPH" (cat (bytes-u8 4) raw-a16))
-                                                   (riff-chunk "VP8 " vp8-4x4)))))
-         (vp8l-2x2 (solid-vp8l-payload 2 2 255 0 0 3))
-         (s2 (riff-webp (cat (mk-vp8x 18 4 4)
-                             (cat (mk-anim 0 0) (mk-anmf 0 0 2 2 10 0 1 (riff-chunk "VP8L" vp8l-2x2))))))
+         (s1 (riff-webp (cat (mk-vp8x 16 4 4) (cat (riff-chunk "ALPH" (cat (bytes-u8 4) raw-a16)) (riff-chunk "VP8 " vp8-4x4)))))
+         (s2 (mk-anim-webp 18 4 4 0 (mk-anmf 0 0 2 2 10 0 1 (riff-chunk "VP8L" (solid-vp8l-payload 2 2 255 0 0 3)))))
          (lim (c/codec-limits 256 256 65536 262144 65536 16 256))
          (alim (webp/webp-anim-limits lim 16 65536 65536 262144 10000000)))
     (fuzz-loop (vec s0 s1 s2) 0 n 20261210 lim alim (strbuf-new 8192) "")))
@@ -1065,72 +1040,48 @@
          (vp8l-2 (solid-vp8l-payload 2 2 255 0 0 255))
          (f1 (mk-anmf 0 0 2 2 10 0 0 (riff-chunk "VP8L" vp8l-2)))
          (f1-junk (mk-anmf 0 0 2 2 10 0 0 (cat (riff-chunk "JUNK" "ab") (riff-chunk "VP8L" vp8l-2))))
-         (anim10 (riff-webp (cat (mk-vp8x 18 4 4)
-                                 (cat (mk-anim 0 0)
-                                      (cat f1 (cat f1 (cat f1 (cat f1 (cat f1 (cat f1 (cat f1 (cat f1 (cat f1 f1)))))))))))))
-         (anim-big (riff-webp (cat (mk-vp8x 18 4096 4096)
-                                   (cat (mk-anim 0 0) (mk-anmf 0 0 4096 4096 10 0 0 (riff-chunk "VP8L" vp8l-2))))))
-         (anim-2j (riff-webp (cat (mk-vp8x 18 4 4) (cat (mk-anim 0 0) (cat f1-junk f1)))))
+         (anim10 (mk-anim-webp 18 4 4 0 (cat f1 (cat f1 (cat f1 (cat f1 (cat f1 (cat f1 (cat f1 (cat f1 (cat f1 f1)))))))))))
+         (anim-big (mk-anim-webp 18 4096 4096 0 (mk-anmf 0 0 4096 4096 10 0 0 (riff-chunk "VP8L" vp8l-2))))
+         (anim-2j (mk-anim-webp 18 4 4 0 (cat f1-junk f1)))
          (lim-big (c/codec-limits-webp 4096 4096 16777216 67108864 65536 16 65536))
          (lim-d (c/codec-default-limits))
          (lim-b5 (c/codec-limits 256 256 65536 262144 65536 16 5))
          (lim-b6 (c/codec-limits 256 256 65536 262144 65536 16 6))
          (lim-b7 (c/codec-limits 256 256 65536 262144 65536 16 7))
          (fold-cnt (lambda ((acc i64) (_fr webp/WebpFrame)) (fx+ acc 1)))
-         ;; 1. Bounded outer ANMF scan (10 ANMF chunks with max-frames=3, both anim and fold)
-         (f-mf (fx+ (check (match (webp/webp-decode-anim anim10 (webp/webp-anim-limits lim-d 3 65536 65536 262144 10000000))
-                             ((res/Err e) (equal e "webp: animation frame limit exceeded")) ((res/Ok _) nil))
-                           "bounded outer ANMF scan anim")
-                    (check (match (webp/webp-decode-anim-fold anim10 (webp/webp-anim-limits lim-d 3 65536 65536 262144 10000000) 0 fold-cnt)
-                             ((res/Err e) (equal e "webp: animation frame limit exceeded")) ((res/Ok _) nil))
-                           "bounded outer ANMF scan fold")))
-         ;; 2. Pre-canvas admission on 4096x4096 canvas (max-frames=0, max-dec, max-comp, max-work)
-         (f-pc (fx+ (check (match (webp/webp-decode-anim-fold anim-big (webp/webp-anim-limits lim-big 0 16777216 16777216 67108864 1073741824) 0 fold-cnt)
-                             ((res/Err e) (equal e "webp: animation frame limit exceeded")) ((res/Ok _) nil))
-                           "pre-canvas fold max-frames=0")
-                    (fx+ (check (match (webp/webp-decode-anim-fold anim-big (webp/webp-anim-limits lim-big 4 100 16777216 67108864 1073741824) 0 fold-cnt)
-                                  ((res/Err e) (equal e "webp: animation decoded pixel limit exceeded")) ((res/Ok _) nil))
-                                "pre-canvas fold max-dec-px")
-                         (fx+ (check (match (webp/webp-decode-anim-fold anim-big (webp/webp-anim-limits lim-big 4 16777216 100 67108864 1073741824) 0 fold-cnt)
-                                       ((res/Err e) (equal e "webp: animation composited pixel limit exceeded")) ((res/Ok _) nil))
-                                     "pre-canvas fold max-comp-px")
-                              (check (match (webp/webp-decode-anim anim-big (webp/webp-anim-limits lim-big 4 16777216 16777216 67108864 100))
-                                       ((res/Err e) (equal e "webp: animation work limit exceeded")) ((res/Ok _) nil))
-                                     "pre-canvas anim max-work")))))
-         ;; 3. Cumulative outer + inner max-blocks cap (4 outer + 2 inner + 1 inner = 7 total)
-         (f-mb (fx+ (check (match (webp/webp-decode-anim anim-2j (webp/webp-anim-limits lim-b5 8 65536 65536 262144 10000000))
-                             ((res/Err e) (equal e "webp: ANMF sub-chunk limit exceeded")) ((res/Ok _) nil))
-                           "cumulative max-blocks=5 pre-canvas")
-                    (fx+ (check (match (webp/webp-decode-anim anim-2j (webp/webp-anim-limits lim-b6 8 65536 65536 262144 10000000))
-                                  ((res/Err e) (equal e "webp: ANMF sub-chunk limit exceeded")) ((res/Ok _) nil))
-                                "cumulative max-blocks=6 inner reject")
-                         (fx+ (check (match (webp/webp-decode-anim-fold anim-2j (webp/webp-anim-limits lim-b6 8 65536 65536 262144 10000000) 0 fold-cnt)
-                                       ((res/Err e) (equal e "webp: ANMF sub-chunk limit exceeded")) ((res/Ok _) nil))
-                                     "cumulative max-blocks=6 fold inner reject")
-                              (check (match (webp/webp-decode-anim anim-2j (webp/webp-anim-limits lim-b7 8 65536 65536 262144 10000000))
-                                       ((res/Ok an) (fx= (len (webp/webpanimation-frames an)) 2)) ((res/Err _) nil))
-                                     "cumulative max-blocks=7 exact pass")))))
-         ;; 4. Accurate VP8 Track A scratch working-byte admission (16x16=4396B, 16383x1=597736B)
-         (f-wb (fx+ (check (match (vd/vp8-decode-yuv-limits vp8-16 0 (len vp8-16) 16383 16383 8388608 4395)
-                             ((res/Err e) (equal e "webp: VP8 working bytes exceed limits")) ((res/Ok _) nil))
-                           "VP8 16x16 working bytes 4395 reject")
-                    (fx+ (check (match (vd/vp8-decode-yuv-limits vp8-16 0 (len vp8-16) 16383 16383 8388608 4396)
-                                  ((res/Ok yuv) (and (fx= (vd/vp8yuv-width yuv) 16) (fx= (vd/vp8yuv-height yuv) 16)))
-                                  ((res/Err _) nil))
-                                "VP8 16x16 working bytes 4396 pass")
-                         (check (match (vd/vp8-decode-yuv-limits vp8-wide 0 (len vp8-wide) 16383 16383 8388608 500000)
-                                  ((res/Err e) (equal e "webp: VP8 working bytes exceed limits")) ((res/Ok _) nil))
-                                "VP8 16383x1 working bytes 500000 reject")))))
-    (fx+ f-mf (fx+ f-pc (fx+ f-mb f-wb)))))
+         (e-frm "webp: animation frame limit exceeded")
+         (e-sub "webp: ANMF sub-chunk limit exceeded")
+         (e-wb "webp: VP8 working bytes exceed limits"))
+    (sum-fails
+      (list
+        ;; 1. Bounded outer ANMF scan (10 ANMF chunks with max-frames=3, both anim and fold)
+        (chk-err (webp/webp-decode-anim anim10 (webp/webp-anim-limits lim-d 3 65536 65536 262144 10000000)) e-frm "bounded outer ANMF scan anim")
+        (chk-err (webp/webp-decode-anim-fold anim10 (webp/webp-anim-limits lim-d 3 65536 65536 262144 10000000) 0 fold-cnt) e-frm "bounded outer ANMF scan fold")
+        ;; 2. Pre-canvas admission on 4096x4096 canvas (max-frames=0, max-dec, max-comp, max-work)
+        (chk-err (webp/webp-decode-anim-fold anim-big (webp/webp-anim-limits lim-big 0 16777216 16777216 67108864 1073741824) 0 fold-cnt) e-frm "pre-canvas fold max-frames=0")
+        (chk-err (webp/webp-decode-anim-fold anim-big (webp/webp-anim-limits lim-big 4 100 16777216 67108864 1073741824) 0 fold-cnt) "webp: animation decoded pixel limit exceeded" "pre-canvas fold max-dec-px")
+        (chk-err (webp/webp-decode-anim-fold anim-big (webp/webp-anim-limits lim-big 4 16777216 100 67108864 1073741824) 0 fold-cnt) "webp: animation composited pixel limit exceeded" "pre-canvas fold max-comp-px")
+        (chk-err (webp/webp-decode-anim anim-big (webp/webp-anim-limits lim-big 4 16777216 16777216 67108864 100)) "webp: animation work limit exceeded" "pre-canvas anim max-work")
+        ;; 3. Cumulative outer + inner max-blocks cap (4 outer + 2 inner + 1 inner = 7 total)
+        (chk-err (webp/webp-decode-anim anim-2j (webp/webp-anim-limits lim-b5 8 65536 65536 262144 10000000)) e-sub "cumulative max-blocks=5 pre-canvas")
+        (chk-err (webp/webp-decode-anim anim-2j (webp/webp-anim-limits lim-b6 8 65536 65536 262144 10000000)) e-sub "cumulative max-blocks=6 inner reject")
+        (chk-err (webp/webp-decode-anim-fold anim-2j (webp/webp-anim-limits lim-b6 8 65536 65536 262144 10000000) 0 fold-cnt) e-sub "cumulative max-blocks=6 fold inner reject")
+        (check (match (webp/webp-decode-anim anim-2j (webp/webp-anim-limits lim-b7 8 65536 65536 262144 10000000))
+                 ((res/Ok an) (fx= (len (webp/webpanimation-frames an)) 2)) ((res/Err _) nil)) "cumulative max-blocks=7 exact pass")
+        ;; 4. Accurate VP8 Track A scratch working-byte admission (16x16=4396B, 16383x1=597736B)
+        (chk-err (vd/vp8-decode-yuv-limits vp8-16 0 (len vp8-16) 16383 16383 8388608 4395) e-wb "VP8 16x16 working bytes 4395 reject")
+        (check (match (vd/vp8-decode-yuv-limits vp8-16 0 (len vp8-16) 16383 16383 8388608 4396)
+                 ((res/Ok yuv) (and (fx= (vd/vp8yuv-width yuv) 16) (fx= (vd/vp8yuv-height yuv) 16))) ((res/Err _) nil))
+               "VP8 16x16 working bytes 4396 pass")
+        (chk-err (vd/vp8-decode-yuv-limits vp8-wide 0 (len vp8-wide) 16383 16383 8388608 500000) e-wb "VP8 16383x1 working bytes 500000 reject"))
+      0)))
 
 ;; Group 11: Wave 38 libwebp conformance regressions (trailing RIFF metadata chunks, bits<0 row handoff, VP8GetSignedValue).
 (def- test-w38-conformance () -> i64 (!io)
-  (let* ((p0-sk (be-finish (encode-mb-dc16 (encode-p0-hdr 0 0 0 0 0 0 10 0 0 0 0 0 1 128) t 1 128)))
-         (vp8-4x4 (mk-vp8-frame 4 4 p0-sk (bytes-u32 0)))
+  (let* ((vp8-4x4 (mk-vp8-sk4))
          ;; Simple VP8 with trailing IART + odd-length ICMT RIFF metadata chunks (matches libwebp-test-data) + truncated reject!
          (w-base (riff-webp (riff-chunk "VP8 " vp8-4x4)))
-         (w-trail (riff-webp (cat (riff-chunk "VP8 " vp8-4x4)
-                                  (cat (riff-chunk "IART" "test") (riff-chunk "ICMT" "odd")))))
+         (w-trail (riff-webp (cat (riff-chunk "VP8 " vp8-4x4) (cat (riff-chunk "IART" "test") (riff-chunk "ICMT" "odd")))))
          (w-trunc (riff-webp (cat (riff-chunk "VP8 " vp8-4x4) "IART\x10\x00\x00\x00xx")))
          ;; Simple VP8L with trailing ICMT metadata chunk + truncated reject!
          (vp8l-2x2 (solid-vp8l-payload 2 2 10 20 30 255))
@@ -1139,26 +1090,35 @@
          ;; VP8GetSignedValue (bool-st-signed!) with range==255 & bit==0 MUST normalize range to 128 (not 256!).
          (norm (tbl/vp8-norm-shift))
          (z8 (bytes-from-tvec (u8-vec-make 8 0) 0 8))
-         (st-sv (bd/bool-st-signed! z8 (i64-vec-set (i64-vec-set (bd/bool-st-make 0 8) 3 255) 4 0) 0 norm))
-         (f0 (check (fx= (i64-vec-ref st-sv 3) 128) "bool-st-signed! keeps range<=255 (128)"))
-         (f1 (check (match (webp/webp-decode w-base)
-                      ((res/Ok im0)
-                       (match (webp/webp-decode w-trail)
-                         ((res/Ok im1) (equal (img/image-bytes im0) (img/image-bytes im1)))
-                         ((res/Err _) nil)))
-                      ((res/Err _) nil)) "simple VP8 trailing IART+ICMT parity"))
-         (f2 (check (match (webp/webp-decode w-trunc) ((res/Err _) t) ((res/Ok _) nil)) "simple VP8 truncated trailing reject"))
-         (f3 (check (match (webp/webp-decode wl-trail)
-                      ((res/Ok im) (and (fx= (img/image-width im) 2) (fx= (u8-vec-ref (img/image-bytes im) 0) 10)))
-                      ((res/Err _) nil)) "simple VP8L trailing ICMT accept"))
-         (f4 (check (match (webp/webp-decode wl-trunc) ((res/Err _) t) ((res/Ok _) nil)) "simple VP8L truncated trailing reject")))
-    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 f4))))))
+         (st-sv (bd/bool-st-signed! z8 (i64-vec-set (i64-vec-set (bd/bool-st-make 0 8) 3 255) 4 0) 0 norm)))
+    (sum-fails
+      (list
+        (check (fx= (i64-vec-ref st-sv 3) 128) "bool-st-signed! keeps range<=255 (128)")
+        (check (match (webp/webp-decode w-base)
+                 ((res/Ok im0)
+                  (match (webp/webp-decode w-trail)
+                    ((res/Ok im1) (equal (img/image-bytes im0) (img/image-bytes im1))) ((res/Err _) nil)))
+                 ((res/Err _) nil)) "simple VP8 trailing IART+ICMT parity")
+        (check (match (webp/webp-decode w-trunc) ((res/Err _) t) ((res/Ok _) nil)) "simple VP8 truncated trailing reject")
+        (check (match (webp/webp-decode wl-trail)
+                 ((res/Ok im) (and (fx= (img/image-width im) 2) (fx= (u8-vec-ref (img/image-bytes im) 0) 10)))
+                 ((res/Err _) nil)) "simple VP8L trailing ICMT accept")
+        (check (match (webp/webp-decode wl-trunc) ((res/Err _) t) ((res/Ok _) nil)) "simple VP8L truncated trailing reject"))
+      0)))
 
-;; Encodes a 16x16 V_PRED / UV V_PRED macroblock mode (skip disabled).
-(def- encode-mb-v16 ((e BoolEnc)) -> BoolEnc
+;; Encodes a 16x16 intra mode (ym in 0=DC,1=TM,2=V,3=H) and 8x8 UV mode (uvm in 0..3) into P0 bool encoder.
+(def- encode-mb-i16-mode ((e BoolEnc) (ym i64) (uvm i64)) -> BoolEnc
   (let* ((e1 (be-put e 1 145))
-         (e2 (be-put (be-put e1 0 156) 1 163)))
-    (be-put (be-put e2 1 142) 0 114)))
+         (e2 (cond
+               ((fx= ym 0) (be-put (be-put e1 0 156) 0 163))
+               ((fx= ym 2) (be-put (be-put e1 0 156) 1 163))
+               ((fx= ym 3) (be-put (be-put e1 1 156) 0 128))
+               (t (be-put (be-put e1 1 156) 1 128)))))
+    (cond
+      ((fx= uvm 0) (be-put e2 0 142))
+      ((fx= uvm 2) (be-put (be-put e2 1 142) 0 114))
+      ((fx= uvm 3) (be-put (be-put (be-put e2 1 142) 1 114) 0 183))
+      (t (be-put (be-put (be-put e2 1 142) 1 114) 1 183)))))
 
 ;; Encodes a single magnitude-3 token (+3 when sgn=0, -3 when sgn=1) at (tp, band, ctx).
 (def- encode-three-tok ((e BoolEnc) (defp u8-vec) (tp i64) (band i64) (ctx i64) (sgn i64)) -> BoolEnc
@@ -1172,7 +1132,7 @@
   (let* ((defp (tbl/vp8-default-coeffs-proba))
          (c6 (tbl/vp8-cat6-probs))
          (p0e0 (encode-p0-hdr 0 63 0 0 0 0 base-q 0 0 0 0 0 0 0))
-         (p0 (be-finish (encode-mb-dc16 (encode-mb-v16 (encode-mb-dc16 (encode-mb-dc16 p0e0 nil 0 0) nil 0 0)) nil 0 0)))
+         (p0 (be-finish (encode-mb-dc16 (encode-mb-i16-mode (encode-mb-dc16 (encode-mb-dc16 p0e0 nil 0 0) nil 0 0) 2 2) nil 0 0)))
          ;; MB(0,0): Y2=[0, +3], Y=EOB, U[0..3]=[+3, -3, +3, -3], V=EOB (creates sharp 4x4 interior edges along bottom of row 0).
          (t0 (be-put (be-put (be-new) 1 (u8-vec-ref defp 264)) 0 (u8-vec-ref defp 265)))
          (t1 (let* ((pb (fx+ 264 33))
@@ -1199,24 +1159,7 @@
 
 ;; Verifies fused SSE2 stream3 and full YUV/scalar decode agree byte-for-byte on one UV DC s16-wraparound case.
 (def- check-hasnz-wrap-one ((base-q i64) (wrap-val i64) (sgn i64) (label str)) -> i64 (!io)
-  (let* ((frame (build-hasnz-wrap-frame base-q wrap-val sgn))
-         (wbytes (riff-webp (riff-chunk "VP8 " frame)))
-         (r-yuv (vd/vp8-decode-yuv-limits frame 0 (len frame) 16383 16383 8388608 33554432))
-         (r-full (webp/webp-decode wbytes)))
-    (check (match r-yuv
-             ((res/Err _) nil)
-             ((res/Ok yuv)
-              (let ((ref (vy/vp8-yuv-to-rgba (vd/vp8yuv-y yuv) (vd/vp8yuv-u yuv) (vd/vp8yuv-v yuv)
-                                             (u8-vec-make 0 0) (vd/vp8yuv-width yuv) (vd/vp8yuv-height yuv)
-                                             (vd/vp8yuv-y-stride yuv) (vd/vp8yuv-uv-stride yuv))))
-                (match r-full
-                  ((res/Err _) nil)
-                  ((res/Ok im)
-                   (let ((ok-full (u8-vec-eq-range (img/image-bytes im) 0 ref 0 (u8-vec-len ref))))
-                     (match (vd/vp8-decode-rgba-stream frame 0 (len frame) 16383 16383 8388608 33554432)
-                       ((res/Err _) ok-full)
-                       ((res/Ok sp) (and ok-full (u8-vec-eq-range (car sp) 0 ref 0 (u8-vec-len ref)))))))))))
-           label)))
+  (check-vp8-frame-parity (build-hasnz-wrap-frame base-q wrap-val sgn) label))
 
 ;; Encodes k..15 Y2 CAT6 tokens each of magnitude `mag` (sign 0) into bool encoder `e` using RFC 6386 band mapping.
 (def- encode-y2-const-ac ((e BoolEnc) (defp u8-vec) (c6 u8-vec) (bands u8-vec) (k i64) (ctx i64) (mag i64)) -> BoolEnc
@@ -1233,21 +1176,15 @@
          (t1 (encode-eobs (encode-eobs t0 defp 0 1 0 16) defp 2 0 0 8))
          (pad "00000000000000000000000000000000")
          (frame (mk-vp8-frame 16 16 (cat p0 pad) (cat (be-finish t1) pad)))
-         (wbytes (riff-webp (riff-chunk "VP8 " frame)))
-         (r-yuv (vd/vp8-decode-yuv-limits frame 0 (len frame) 16383 16383 8388608 33554432))
-         (r-full (webp/webp-decode wbytes)))
+         (r-yuv (dec-yuv-dfl frame))
+         (r-full (webp/webp-decode (riff-webp (riff-chunk "VP8 " frame)))))
     (check (match r-yuv
              ((res/Err _) nil)
              ((res/Ok yuv)
-              (let ((y0 (u8-vec-ref (vd/vp8yuv-y yuv) 0))
-                    (ref (vy/vp8-yuv-to-rgba (vd/vp8yuv-y yuv) (vd/vp8yuv-u yuv) (vd/vp8yuv-v yuv)
-                                             (u8-vec-make 0 0) (vd/vp8yuv-width yuv) (vd/vp8yuv-height yuv)
-                                             (vd/vp8yuv-y-stride yuv) (vd/vp8yuv-uv-stride yuv))))
+              (let ((y0 (u8-vec-ref (vd/vp8yuv-y yuv) 0)) (ref (yuv-to-rgba-op yuv)))
                 (match r-full
                   ((res/Err _) nil)
-                  ((res/Ok im)
-                   (and (fx= y0 0)
-                        (u8-vec-eq-range (img/image-bytes im) 0 ref 0 (u8-vec-len ref))))))))
+                  ((res/Ok im) (and (fx= y0 0) (u8-vec-eq-range (img/image-bytes im) 0 ref 0 (u8-vec-len ref))))))))
            "wht4x4 s16 wrap (37125 -> -28411 -> Y=0, not sat 32767 -> 255)")))
 
 ;; Builds deterministic 33x33 RGB8 scene whose encoded VP8 stream rolls back row 2 at bits==53 with bit-60 set in val.
@@ -1258,66 +1195,46 @@
     (t
      (let* ((o (fx* (fx+ (fx* y 33) x) 3))
             (blk (fxand (fx+ (fxshr x 4) (fxshr y 4)) 3))
-            (r (cond
-                 ((fx= blk 0) 120)
-                 ((fx= blk 1) (fxand (fx+ (fx* x 19) (fx* y 7)) 255))
-                 ((fx= blk 2) (if (fx= (fxand (fx+ x y) 4) 0) 245 15))
-                 (t (fxand (fx+ (fx* (fx+ x 132) 73) (fx* y 37)) 255))))
-            (g (cond
-                 ((fx= blk 0) 120)
-                 ((fx= blk 1) (fxand (fx+ (fx* y 23) (fx* x 5)) 255))
-                 ((fx= blk 2) (if (fx= (fxand x 2) 0) 230 20))
-                 (t (fxand (fx+ (fx* x 41) (fx* (fx+ y 132) 89)) 255))))
-            (b (cond
-                 ((fx= blk 0) 120)
-                 ((fx= blk 1) (fxand (fx* (fx+ x y) 13) 255))
-                 ((fx= blk 2) (if (fx= (fxand y 2) 0) 250 10))
-                 (t (fxand (fx+ (fx* x 113) (fx* y 59)) 255))))
-            ((v1 !u8-vec) (u8-vec-set v o r))
-            ((v2 !u8-vec) (u8-vec-set v1 (fx+ o 1) g)))
-       (mk-bits53-scene-loop (u8-vec-set v2 (fx+ o 2) b) (fx+ x 1) y)))))
+            (r (cond ((fx= blk 0) 120) ((fx= blk 1) (fxand (fx+ (fx* x 19) (fx* y 7)) 255))
+                     ((fx= blk 2) (if (fx= (fxand (fx+ x y) 4) 0) 245 15)) (t (fxand (fx+ (fx* (fx+ x 132) 73) (fx* y 37)) 255))))
+            (g (cond ((fx= blk 0) 120) ((fx= blk 1) (fxand (fx+ (fx* y 23) (fx* x 5)) 255))
+                     ((fx= blk 2) (if (fx= (fxand x 2) 0) 230 20)) (t (fxand (fx+ (fx* x 41) (fx* (fx+ y 132) 89)) 255))))
+            (b (cond ((fx= blk 0) 120) ((fx= blk 1) (fxand (fx* (fx+ x y) 13) 255))
+                     ((fx= blk 2) (if (fx= (fxand y 2) 0) 250 10)) (t (fxand (fx+ (fx* x 113) (fx* y 59)) 255)))))
+       (mk-bits53-scene-loop (u8-vec-set (u8-vec-set (u8-vec-set v o r) (fx+ o 1) g) (fx+ o 2) b) (fx+ x 1) y)))))
 
 ;; Verifies HW VP8 bool-decoder exit un-reads 1 byte when bits==53 so 61-bit fixnum val never wraps negative on fallback.
 (def- check-bool-bits53-eof-parity () -> i64 (!io)
   (let* ((pix (mk-bits53-scene-loop (u8-vec-make 3267 0) 0 0))
          (opts (venc/vp8encopts-with-sharpness
-                 (venc/vp8encopts-with-filter-strength
-                   (venc/vp8encopts-with-quality (venc/vp8-enc-default-opts) 25) 63)
-                 7)))
+                 (venc/vp8encopts-with-filter-strength (venc/vp8encopts-with-quality (venc/vp8-enc-default-opts) 25) 63) 7)))
     (check (match (img/image-make 33 33 3 8 pix)
              ((res/Err _) nil)
              ((res/Ok im0)
               (match (venc/webp-encode-vp8-opts im0 opts)
                 ((res/Err _) nil)
                 ((res/Ok wb)
-                 (let ((frame (sub wb 20 (len wb))))
-                   (match (vd/vp8-decode-yuv-limits frame 0 (len frame) 16383 16383 8388608 33554432)
-                     ((res/Err _) nil)
-                     ((res/Ok yuv)
-                      (let ((y32 (u8-vec-ref (vd/vp8yuv-y yuv) 1568))
-                            (u16 (u8-vec-ref (vd/vp8yuv-u yuv) 400))
-                            (v16 (u8-vec-ref (vd/vp8yuv-v yuv) 400))
-                            (ref (vy/vp8-yuv-to-rgba (vd/vp8yuv-y yuv) (vd/vp8yuv-u yuv) (vd/vp8yuv-v yuv)
-                                                     (u8-vec-make 0 0) (vd/vp8yuv-width yuv) (vd/vp8yuv-height yuv)
-                                                     (vd/vp8yuv-y-stride yuv) (vd/vp8yuv-uv-stride yuv))))
-                        (match (webp/webp-decode wb)
-                          ((res/Err _) nil)
-                          ((res/Ok im)
-                           (and (fx= y32 118)
-                                (fx= u16 130)
-                                (fx= v16 134)
-                                (u8-vec-eq-range (img/image-bytes im) 0 ref 0 (u8-vec-len ref)))))))))))))
+                 (match (dec-yuv-dfl (sub wb 20 (len wb)))
+                   ((res/Err _) nil)
+                   ((res/Ok yuv)
+                    (let ((ref (yuv-to-rgba-op yuv)))
+                      (match (webp/webp-decode wb)
+                        ((res/Err _) nil)
+                        ((res/Ok im)
+                         (and (fx= (u8-vec-ref (vd/vp8yuv-y yuv) 1568) 118)
+                              (fx= (u8-vec-ref (vd/vp8yuv-u yuv) 400) 130)
+                              (fx= (u8-vec-ref (vd/vp8yuv-v yuv) 400) 134)
+                              (u8-vec-eq-range (img/image-bytes im) 0 ref 0 (u8-vec-len ref))))))))))))
            "vp8 hw bool bits==53 exit un-read parity (33x33 q=25 f=63 last MB Y=118 U=130 V=134)")))
 
 ;; Group 12: Wave 42 branchless has_nz s16-wraparound + WHT4x4 s16-wrap + bits==53 EOF-handoff regressions.
 (def- test-w42-hasnz-wrap-parity () -> i64 (!io)
-  (fx+ (check-bool-bits53-eof-parity)
-       (fx+ (check-wht-s16-wrap)
-            (fx+ (check-hasnz-wrap-one 69 1024 0 "hasnz wrap q=69 +1024")
-                 (fx+ (check-hasnz-wrap-one 69 1024 1 "hasnz wrap q=69 -1024")
-                      (fx+ (check-hasnz-wrap-one 115 512 0 "hasnz wrap q=115 +512")
-                           (fx+ (check-hasnz-wrap-one 35 2048 0 "hasnz wrap q=35 +2048")
-                                (check-hasnz-wrap-one 99 2048 0 "hasnz wrap q=99 +2048"))))))))
+  (sum-fails
+    (list (check-bool-bits53-eof-parity) (check-wht-s16-wrap)
+          (check-hasnz-wrap-one 69 1024 0 "hasnz wrap q=69 +1024") (check-hasnz-wrap-one 69 1024 1 "hasnz wrap q=69 -1024")
+          (check-hasnz-wrap-one 115 512 0 "hasnz wrap q=115 +512") (check-hasnz-wrap-one 35 2048 0 "hasnz wrap q=35 +2048")
+          (check-hasnz-wrap-one 99 2048 0 "hasnz wrap q=99 +2048"))
+    0))
 
 ;; Group 13: Dense all-ge2 16x16 VP8 keyframe exercises all 24 blocks x 16 |coeff|>=2 steps in parse-mb-blocks-fast!
 ;; to guarantee O(1) stack on Wasm32 --wasm-compact --wasm-no-tail-call.
@@ -1327,14 +1244,10 @@
          (frame (mk-vp8-frame 16 16 p0 p1))
          (wbytes (riff-webp (riff-chunk "VP8 " frame)))
          (r-dec (webp/webp-decode wbytes))
-         (r-yuv (vd/vp8-decode-yuv-limits frame 0 (len frame) 16383 16383 8388608 33554432)))
-    (fx+ (check (match r-dec
-                  ((res/Ok im) (and (fx= (img/image-width im) 16) (fx= (img/image-height im) 16)))
-                  ((res/Err _) nil))
+         (r-yuv (dec-yuv-dfl frame)))
+    (fx+ (check (match r-dec ((res/Ok im) (and (fx= (img/image-width im) 16) (fx= (img/image-height im) 16))) ((res/Err _) nil))
                 "vp8 dense ge2 webp-decode O(1) stack")
-         (check (match r-yuv
-                  ((res/Ok yuv) (and (fx= (vd/vp8yuv-width yuv) 16) (fx= (vd/vp8yuv-height yuv) 16)))
-                  ((res/Err _) nil))
+         (check (match r-yuv ((res/Ok yuv) (and (fx= (vd/vp8yuv-width yuv) 16) (fx= (vd/vp8yuv-height yuv) 16))) ((res/Err _) nil))
                 "vp8 dense ge2 yuv decode O(1) stack"))))
 
 ;; Group 14: Tiny hostile 48-byte 2800x2800 VP8 keyframe rejects before multi-MiB YUV/RGBA allocation.
@@ -1344,16 +1257,13 @@
          (frame (mk-vp8-frame 2800 2800 p0 p1))
          (wbytes (riff-webp (riff-chunk "VP8 " frame)))
          (want "webp: premature end of VP8 partition 0"))
-    (fx+ (check (match (webp/webp-decode wbytes) ((res/Err e) (equal e want)) ((res/Ok _) nil))
-                "vp8 tiny p0 bomb webp-decode")
-         (fx+ (check (match (vd/vp8-decode-rgba-stream frame 0 (len frame) 16383 16383 8388608 33554432)
-                       ((res/Err e) (equal e want))
-                       ((res/Ok _) nil))
-                     "vp8 tiny p0 bomb rgba-stream")
-              (check (match (vd/vp8-decode-yuv-limits frame 0 (len frame) 16383 16383 8388608 33554432)
-                       ((res/Err e) (equal e want))
-                       ((res/Ok _) nil))
-                     "vp8 tiny p0 bomb yuv-limits")))))
+    (sum-fails
+      (list
+        (chk-err (webp/webp-decode wbytes) want "vp8 tiny p0 bomb webp-decode")
+        (check (match (vd/vp8-decode-rgba-stream frame 0 (len frame) 16383 16383 8388608 33554432)
+                 ((res/Err e) (equal e want)) ((res/Ok _) nil)) "vp8 tiny p0 bomb rgba-stream")
+        (chk-err (dec-yuv-dfl frame) want "vp8 tiny p0 bomb yuv-limits"))
+      0)))
 
 ;; Group 15: Direct webp_vp8_bool entry guards against forged short states, short norm tables, bad prob, and OOB partitions.
 (def- test-vp8-bool-entry-guards () -> i64 (!io)
@@ -1399,19 +1309,12 @@
 
 ;; libwebp WebPDecodeRGBA digests of each still fixture.
 (def- alph-goldens () -> (list AlphGolden)
-  (list
-    (make-alphgolden "w192_alph_f0_lossless" 192 192 958496089)
-    (make-alphgolden "w192_alph_f1_lossless" 192 192 958496089)
-    (make-alphgolden "w192_alph_f2_lossless" 192 192 958496089)
-    (make-alphgolden "w192_alph_f3_lossless" 192 192 958496089)
-    (make-alphgolden "w192_native_grad_alph" 192 192 2297857071)
-    (make-alphgolden "w192_lossy_grad_alph" 192 192 1786816744)
-    (make-alphgolden "w192_lossy_radial_alph" 192 192 2476318971)
-    (make-alphgolden "w192_lossy_radial_alph_q" 192 192 4116767911)
-    (make-alphgolden "w320x240_lossy_wave_alph" 320 240 933367545)
-    (make-alphgolden "w17_alph_f3_raw" 17 17 3925638838)
-    (make-alphgolden "w64x48_alph_f1_raw" 64 48 1212772847)
-    (make-alphgolden "w64x48_alph_f2_raw" 64 48 4232510041)))
+  (list (make-alphgolden "w192_alph_f0_lossless" 192 192 958496089) (make-alphgolden "w192_alph_f1_lossless" 192 192 958496089)
+        (make-alphgolden "w192_alph_f2_lossless" 192 192 958496089) (make-alphgolden "w192_alph_f3_lossless" 192 192 958496089)
+        (make-alphgolden "w192_native_grad_alph" 192 192 2297857071) (make-alphgolden "w192_lossy_grad_alph" 192 192 1786816744)
+        (make-alphgolden "w192_lossy_radial_alph" 192 192 2476318971) (make-alphgolden "w192_lossy_radial_alph_q" 192 192 4116767911)
+        (make-alphgolden "w320x240_lossy_wave_alph" 320 240 933367545) (make-alphgolden "w17_alph_f3_raw" 17 17 3925638838)
+        (make-alphgolden "w64x48_alph_f1_raw" 64 48 1212772847) (make-alphgolden "w64x48_alph_f2_raw" 64 48 4232510041)))
 
 ;; Counts still fixtures whose fancy-upsampled straight RGBA differs from the recorded libwebp digest.
 (def- check-alph-goldens ((gs (list AlphGolden)) (fails i64)) -> i64 (!io !fs-ro)
@@ -1448,13 +1351,9 @@
 
 ;; libwebp WebPDecodeRGBA digests of >= 16384-pixel VP8L stills (gray, opaque RGB, palette, LZ77/cache, narrow).
 (def- vp8l-goldens () -> (list AlphGolden)
-  (list
-    (make-alphgolden "vp8l_k2_362x194" 362 194 1290829421)
-    (make-alphgolden "vp8l_k0_142x141" 142 141 606126828)
-    (make-alphgolden "vp8l_k1_161x144" 161 144 3547199469)
-    (make-alphgolden "vp8l_k5_135x138" 135 138 1577698573)
-    (make-alphgolden "vp8l_k5_18x923" 18 923 332234056)
-    (make-alphgolden "vp8l_k0_2x8241" 2 8241 1598501765)))
+  (list (make-alphgolden "vp8l_k2_362x194" 362 194 1290829421) (make-alphgolden "vp8l_k0_142x141" 142 141 606126828)
+        (make-alphgolden "vp8l_k1_161x144" 161 144 3547199469) (make-alphgolden "vp8l_k5_135x138" 135 138 1577698573)
+        (make-alphgolden "vp8l_k5_18x923" 18 923 332234056) (make-alphgolden "vp8l_k0_2x8241" 2 8241 1598501765)))
 
 ;; Counts VP8L fixtures whose R5 flt=17 pixel-stream decode (webp-lossless-decode: x86-64 leaf, AArch64 port or
 ;; exact library fallback) differs from the libwebp digest.
@@ -1645,11 +1544,10 @@
          (p0 (strip-vp8l-riff (match (wl/webp-lossless-encode-with-opts im0 eopts lim32) ((res/Ok s) s) ((res/Err e) (error e)))))
          (p1 (strip-vp8l-riff (match (wl/webp-lossless-encode-with-opts im1 eopts lim32) ((res/Ok s) s) ((res/Err e) (error e)))))
          ;; Frame 0 (disp=0) -> Frame 1 (blend=0 over Frame 0, disp=1) -> Frame 2 (blend=0 over full-cleared Frame 1!)
-         (an-wire (riff-webp (cat (mk-vp8x 18 36 2)
-                                  (cat (mk-anim 0 0)
-                                       (cat (mk-anmf 0 0 36 2 10 0 0 (riff-chunk "VP8L" p0))
-                                            (cat (mk-anmf 0 0 36 2 10 0 1 (riff-chunk "VP8L" p1))
-                                                 (mk-anmf 0 0 36 2 10 0 0 (riff-chunk "VP8L" p1))))))))
+         (an-wire (mk-anim-webp 18 36 2 0
+                    (cat (mk-anmf 0 0 36 2 10 0 0 (riff-chunk "VP8L" p0))
+                         (cat (mk-anmf 0 0 36 2 10 0 1 (riff-chunk "VP8L" p1))
+                              (mk-anmf 0 0 36 2 10 0 0 (riff-chunk "VP8L" p1))))))
          (f-bl (check (match (webp/webp-decode-anim an-wire (webp/webp-anim-default-limits))
                         ((res/Err _) nil)
                         ((res/Ok an)
@@ -1660,21 +1558,7 @@
                                 (check-blend-matrix b0 b1 g1 0 72)
                                 (u8-vec-eq-range g2 0 b1 0 288)))))
                       "36-combo (dst_a x src_a) + span alpha-over & dispose=1 full-clear bit-exact parity")))
-    (fx+ f-lim (fx+ f-vl (fx+ f-wl (fx+ f-vp (fx+ f-va (fx+ f-rej f-bl))))))))
-
-;; Encodes a 16x16 intra mode (ym in 0=DC,1=TM,2=V,3=H) and 8x8 UV mode (uvm in 0..3) into P0 bool encoder.
-(def- encode-mb-i16-mode ((e BoolEnc) (ym i64) (uvm i64)) -> BoolEnc
-  (let* ((e1 (be-put e 1 145))
-         (e2 (cond
-               ((fx= ym 0) (be-put (be-put e1 0 156) 0 163))
-               ((fx= ym 2) (be-put (be-put e1 0 156) 1 163))
-               ((fx= ym 3) (be-put (be-put e1 1 156) 0 128))
-               (t (be-put (be-put e1 1 156) 1 128)))))
-    (cond
-      ((fx= uvm 0) (be-put e2 0 142))
-      ((fx= uvm 2) (be-put (be-put e2 1 142) 0 114))
-      ((fx= uvm 3) (be-put (be-put (be-put e2 1 142) 1 114) 0 183))
-      (t (be-put (be-put (be-put e2 1 142) 1 114) 1 183)))))
+    (sum-fails (list f-lim f-vl f-wl f-vp f-va f-rej f-bl) 0)))
 
 ;; Encodes a B_PRED macroblock with all 16 subblocks using B_TM_PRED (mode 1) and UV TM_PRED.
 (def- encode-mb-bpred-tm ((e BoolEnc) (bm-probs u8-vec) (k i64)) -> BoolEnc
@@ -1703,26 +1587,6 @@
           (encode-cat6-tok e defp tp b ctx mag sgn c6))
         defp c6 bands tp (fx+ k 1) (if (fx= mag 1) 1 2) m0 m1))))
 
-;; Checks exact byte-for-byte parity between webp-decode (HW fused stream), rgba-stream, and portable YUV+RGBA SW.
-(def- check-vp8-frame-parity ((frame str) (label str)) -> i64 (!io)
-  (let* ((wbytes (riff-webp (riff-chunk "VP8 " frame)))
-         (r-yuv (vd/vp8-decode-yuv-limits frame 0 (len frame) 16383 16383 8388608 33554432))
-         (r-full (webp/webp-decode wbytes)))
-    (check (match r-yuv
-             ((res/Err _) nil)
-             ((res/Ok yuv)
-              (let ((ref (vy/vp8-yuv-to-rgba (vd/vp8yuv-y yuv) (vd/vp8yuv-u yuv) (vd/vp8yuv-v yuv)
-                                             (u8-vec-make 0 0) (vd/vp8yuv-width yuv) (vd/vp8yuv-height yuv)
-                                             (vd/vp8yuv-y-stride yuv) (vd/vp8yuv-uv-stride yuv))))
-                (match r-full
-                  ((res/Err _) nil)
-                  ((res/Ok im)
-                   (let ((ok-full (u8-vec-eq-range (img/image-bytes im) 0 ref 0 (u8-vec-len ref))))
-                     (match (vd/vp8-decode-rgba-stream frame 0 (len frame) 16383 16383 8388608 33554432)
-                       ((res/Err _) ok-full)
-                       ((res/Ok sp) (and ok-full (u8-vec-eq-range (car sp) 0 ref 0 (u8-vec-len ref)))))))))))
-           label)))
-
 ;; Group 16: Wave M2D AArch64 NEON VP8 IDCT extreme i16 (-32768..+32767) & TM/DC/V/H intra-prediction regressions.
 (def- test-m2d-vp8-neon-corners () -> i64 (!io)
   (let* ((defp (tbl/vp8-default-coeffs-proba))
@@ -1742,14 +1606,8 @@
          (t-e21 (encode-eobs (encode-eobs t-e20 defp 3 0 0 15) defp 2 0 0 8))
          (f-ex2 (mk-vp8-frame 16 16 (cat p0-ex2 pad) (cat (be-finish t-e21) pad)))
          ;; 2. 32x32 2x2 MB covering ALL 4 16x16/8x8 modes (DC, TM, V, H) across ALL 4 (has_top, has_left) corners + clamping!
-         (p0-sq (be-finish
-                  (encode-mb-i16-mode
-                    (encode-mb-i16-mode
-                      (encode-mb-i16-mode
-                        (encode-mb-i16-mode (encode-p0-hdr 0 0 0 0 0 0 40 0 0 0 0 0 0 0) 1 1)
-                        3 3)
-                      2 2)
-                    1 1)))
+         (p0-sq (be-finish (encode-mb-i16-mode (encode-mb-i16-mode (encode-mb-i16-mode (encode-mb-i16-mode
+                             (encode-p0-hdr 0 0 0 0 0 0 40 0 0 0 0 0 0 0) 1 1) 3 3) 2 2) 1 1)))
          ;; High-contrast residuals on MB(0,0), MB(1,0), MB(0,1) so MB(1,1) TM_PRED hits both <0 and >255 clamps!
          (ts0 (encode-eobs (encode-eobs (encode-cat6-tok (be-new) defp 1 0 0 90 0 c6) defp 0 1 0 16) defp 2 0 0 8))
          (ts1 (encode-eobs (encode-eobs (encode-cat6-tok ts0 defp 1 0 1 90 1 c6) defp 0 1 0 16) defp 2 0 0 8))
@@ -1757,23 +1615,17 @@
          (ts3 (encode-eobs (encode-eobs (encode-eob ts2 defp 1 0 2) defp 0 1 0 16) defp 2 0 0 8))
          (f-sq (mk-vp8-frame 32 32 (cat p0-sq pad) (cat (be-finish ts3) pad)))
          ;; 3. 32x32 2x2 I4x4 B_TM covering BOTH border (!has_top||!has_left) AND interior (has_top&&has_left) subblocks!
-         (p0-tm4 (be-finish
-                   (encode-mb-bpred-tm
-                     (encode-mb-bpred-tm
-                       (encode-mb-bpred-tm
-                         (encode-mb-bpred-tm (encode-p0-hdr 0 0 0 0 0 0 40 0 0 0 0 0 0 0) bmp 0)
-                         bmp 0)
-                       bmp 0)
-                     bmp 0)))
+         (p0-tm4 (be-finish (encode-mb-bpred-tm (encode-mb-bpred-tm (encode-mb-bpred-tm (encode-mb-bpred-tm
+                              (encode-p0-hdr 0 0 0 0 0 0 40 0 0 0 0 0 0 0) bmp 0) bmp 0) bmp 0) bmp 0)))
          (tt0 (encode-eobs (encode-eobs (encode-extreme-blk (be-new) defp c6 bands 3 0 0 80 70) defp 3 0 0 15) defp 2 0 0 8))
          (tt1 (encode-eobs (encode-eobs tt0 defp 3 0 0 16) defp 2 0 0 8))
          (tt2 (encode-eobs (encode-eobs tt1 defp 3 0 0 16) defp 2 0 0 8))
          (tt3 (encode-eobs (encode-eobs tt2 defp 3 0 0 16) defp 2 0 0 8))
          (f-tm4 (mk-vp8-frame 32 32 (cat p0-tm4 pad) (cat (be-finish tt3) pad))))
-    (fx+ (check-vp8-frame-parity f-ex1 "m2d extreme i16 IDCT (-32768/+32640/+-2048/+-128, 64b horiz smull)")
-         (fx+ (check-vp8-frame-parity f-ex2 "m2d extreme i16 IDCT (+32767/-32767 corner)")
-              (fx+ (check-vp8-frame-parity f-sq "m2d 16x16/8x8 DC/TM/V/H all 4 border corners + TM clamp")
-                   (check-vp8-frame-parity f-tm4 "m2d 4x4 B_TM border + frameless interior parity"))))))
+    (sum-fails (list (check-vp8-frame-parity f-ex1 "m2d extreme i16 IDCT (-32768/+32640/+-2048/+-128, 64b horiz smull)")
+                     (check-vp8-frame-parity f-ex2 "m2d extreme i16 IDCT (+32767/-32767 corner)")
+                     (check-vp8-frame-parity f-sq "m2d 16x16/8x8 DC/TM/V/H all 4 border corners + TM clamp")
+                     (check-vp8-frame-parity f-tm4 "m2d 4x4 B_TM border + frameless interior parity")) 0)))
 
 ;; Fills a 256x16 RGBA pair covering all 256 src_a values x 16 dst_a levels (4,096 px -> hits R5 flt=17 + blend-semi-same!).
 (def- fill-m2e-alpha256! ((f0 !u8-vec) (f1 !u8-vec) (das (vec i64)) (i i64)) -> (pair u8-vec u8-vec)
@@ -1812,34 +1664,23 @@
 
 ;; Verifies decoded RGBA alpha channel equals expected alpha plane byte-for-byte.
 (def- m2e-check-alpha? ((rgba u8-vec) (want u8-vec) (i i64) (n i64)) -> bool
-  (cond
-    ((fx>= i n) t)
-    ((not (fx= (u8-vec-ref rgba (fx+ (fxshl i 2) 3)) (u8-vec-ref want i))) nil)
-    (t (m2e-check-alpha? rgba want (fx+ i 1) n))))
+  (cond ((fx>= i n) t) ((not (fx= (u8-vec-ref rgba (fx+ (fxshl i 2) 3)) (u8-vec-ref want i))) nil) (t (m2e-check-alpha? rgba want (fx+ i 1) n))))
 
 ;; Checks all 4 raw ALPH filters (0..3) on one (w, h) geometry against exact ground-truth alpha plane.
 (def- m2e-check-alph-geom ((w i64) (h i64) (flt i64)) -> bool
-  (if (fx>= flt 4)
-    t
-    (let* ((n (fx* w h))
-           (want (m2e-fill-a! 0 n (fx+ w flt) (u8-vec-make n 0)))
+  (if (fx>= flt 4) t
+    (let* ((n (fx* w h)) (want (m2e-fill-a! 0 n (fx+ w flt) (u8-vec-make n 0)))
            (enc-a (m2e-fwd-alph! want w h flt 0 (u8-vec-make n 0)))
-           (vp8-raw (mk-vp8-skip-frame w h))
-           (alph-pay (cat (bytes-u8 (fxshl flt 2)) (c/u8-string enc-a)))
-           (wbytes (riff-webp (cat (mk-vp8x 16 w h) (cat (riff-chunk "ALPH" alph-pay) (riff-chunk "VP8 " vp8-raw)))))
-           (ok (match (webp/webp-decode wbytes)
-                 ((res/Ok im) (m2e-check-alpha? (img/image-bytes im) want 0 n))
-                 ((res/Err _) nil))))
+           (wbytes (riff-webp (cat (mk-vp8x 16 w h) (cat (riff-chunk "ALPH" (cat (bytes-u8 (fxshl flt 2)) (c/u8-string enc-a)))
+                                                         (riff-chunk "VP8 " (mk-vp8-skip-frame w h))))))
+           (ok (match (webp/webp-decode wbytes) ((res/Ok im) (m2e-check-alpha? (img/image-bytes im) want 0 n)) ((res/Err _) nil))))
       (and ok (m2e-check-alph-geom w h (fx+ flt 1))))))
 
 ;; Encodes a Partition 0 header updating coeff probs 0..7 with new 8-bit values (exercises read-bits-nr in update-probs-fast!).
 (def- m2e-encode-p0-upd-probs ((e BoolEnc) (upd u8-vec) (i i64)) -> BoolEnc
-  (if (fx>= i 1056)
-    e
+  (if (fx>= i 1056) e
     (let ((p (u8-vec-ref upd i)))
-      (if (fx< i 8)
-        (m2e-encode-p0-upd-probs (be-put-u (be-put e 1 p) (fx+ 100 (fx* i 13)) 8) upd (fx+ i 1))
-        (m2e-encode-p0-upd-probs (be-put e 0 p) upd (fx+ i 1))))))
+      (m2e-encode-p0-upd-probs (if (fx< i 8) (be-put-u (be-put e 1 p) (fx+ 100 (fx* i 13)) 8) (be-put e 0 p)) upd (fx+ i 1)))))
 
 ;; Group 18: Wave M2E animated alpha-over 256x16 LUT/SWAR parity, odd-width ALPH filters 0..3, R5 budgeted VP8L, & P0 prob updates.
 (def- test-m2e-anim-alpha-and-vp8-opts () -> i64 (!io)
@@ -1855,13 +1696,11 @@
          ;; Partial rect 24x8 at (8, 4) with semi-transparent pixels -> exercises blend-semi-span! (cp != sp) + dispose=1!
          (p2-raw (mk-solid-vp8l-raw 24 8 180 90 45 128))
          (p3-raw (mk-solid-vp8l-raw 256 16 11 22 33 255))
-         (anim-256 (riff-webp
-                     (cat (mk-vp8x 18 256 16)
-                          (cat (mk-anim 0 0)
-                               (cat (mk-anmf 0 0 256 16 10 0 0 (riff-chunk "VP8L" p0))
-                                    (cat (mk-anmf 0 0 256 16 10 0 0 (riff-chunk "VP8L" p1))
-                                         (cat (mk-anmf 8 4 24 8 10 0 1 (riff-chunk "VP8L" p2-raw))
-                                              (mk-anmf 0 0 256 16 10 1 0 (riff-chunk "VP8L" p3-raw)))))))))
+         (anim-256 (mk-anim-webp 18 256 16 0
+                     (cat (mk-anmf 0 0 256 16 10 0 0 (riff-chunk "VP8L" p0))
+                          (cat (mk-anmf 0 0 256 16 10 0 0 (riff-chunk "VP8L" p1))
+                               (cat (mk-anmf 8 4 24 8 10 0 1 (riff-chunk "VP8L" p2-raw))
+                                    (mk-anmf 0 0 256 16 10 1 0 (riff-chunk "VP8L" p3-raw)))))))
          (f-a256 (check (match (webp/webp-decode-anim anim-256 (webp/webp-anim-default-limits))
                           ((res/Ok an)
                            (let* ((frs (webp/webpanimation-frames an))
@@ -1881,19 +1720,15 @@
                                   (px-eq? (img/image-bytes im3) 0 11 22 33 255))))
                           ((res/Err _) nil))
                         "m2e 256x16 all-256 sa x 16 da LUT/SWAR parity + partial blend-semi-span! + full overwrite"))
-         (f-odd (check (and (m2e-check-alph-geom 1 13 0)
-                            (m2e-check-alph-geom 3 13 0)
-                            (m2e-check-alph-geom 5 13 0)
-                            (m2e-check-alph-geom 17 13 0)
-                            (m2e-check-alph-geom 33 13 0))
+         (f-odd (check (and (m2e-check-alph-geom 1 13 0) (m2e-check-alph-geom 3 13 0) (m2e-check-alph-geom 5 13 0)
+                            (m2e-check-alph-geom 17 13 0) (m2e-check-alph-geom 33 13 0))
                        "m2e odd widths (1,3,5,17,33) x raw ALPH filters 0..3 exact parity"))
          ;; Lossless ALPH >= 4,096 px (64x64) exercising R5 flt=17 budgeted path + tiny max-work rejection!
          (a64-raw (mk-solid-vp8l-raw 64 64 0 173 0 255))
          (a64-pay (cat (bytes-u8 1) (sub a64-raw 5 (len a64-raw))))
          (vp8-64 (mk-vp8-skip-frame 64 64))
-         (w64-anim (riff-webp (cat (mk-vp8x 18 64 64)
-                                   (cat (mk-anim 0 0)
-                                        (mk-anmf 0 0 64 64 10 0 0 (cat (riff-chunk "ALPH" a64-pay) (riff-chunk "VP8 " vp8-64)))))))
+         (w64-anim (mk-anim-webp 18 64 64 0
+                     (mk-anmf 0 0 64 64 10 0 0 (cat (riff-chunk "ALPH" a64-pay) (riff-chunk "VP8 " vp8-64)))))
          (tiny-alim (webp/webp-anim-limits (c/codec-default-limits) 16 1048576 1048576 4194304 1000))
          (f-a64 (check (and (match (webp/webp-decode-anim w64-anim (webp/webp-anim-default-limits))
                               ((res/Ok an)
@@ -1934,90 +1769,56 @@
                            ((res/Err _) nil)))
                         ((res/Err _) nil))
                       "m2e 47x32 (<4096 px) VP8L pre-gated fallback matches webp-lossless-decode")))
-    (fx+ f-a256 (fx+ f-odd (fx+ f-a64 (fx+ f-p0u (fx+ f-dn0 f-sm)))))))
-
-;; Minimal LSB-first bit writer for constructing targeted VP8L/ALPH regression bitstreams.
-(struct LsbBW (bytes (list i64)) (cur i64) (nb i64))
-
-;; Creates an empty LSB-first bit writer.
-(def- lsb-new () -> LsbBW
-  (make-lsbbw nil 0 0))
-
-;; Appends k LSB-first bits of v into bit writer b.
-(def- lsb-put ((b LsbBW) (v i64) (k i64)) -> LsbBW
-  (if (fx<= k 0)
-    b
-    (let* ((c1 (fxor (lsbbw-cur b) (fxshl (fxand v 1) (lsbbw-nb b))))
-           (n1 (fx+ (lsbbw-nb b) 1)))
-      (if (fx= n1 8)
-        (lsb-put (make-lsbbw (cons c1 (lsbbw-bytes b)) 0 0) (fxshr v 1) (fx- k 1))
-        (lsb-put (make-lsbbw (lsbbw-bytes b) c1 n1) (fxshr v 1) (fx- k 1))))))
-
-;; Flushes LSB-first bit writer b to a byte string.
-(def- lsb-finish ((b LsbBW)) -> str
-  (let ((bs (reverse (if (fx> (lsbbw-nb b) 0) (cons (lsbbw-cur b) (lsbbw-bytes b)) (lsbbw-bytes b)))))
-    (c/u8-string (u8-vec-from-list bs))))
-
-;; Writes a 1-symbol simple VP8L prefix tree for symbol sym (0..255).
-(def- lsb-simple1 ((b LsbBW) (sym i64)) -> LsbBW
-  (if (fx<= sym 1)
-    (lsb-put (lsb-put (lsb-put (lsb-put b 1 1) 0 1) 0 1) sym 1)
-    (lsb-put (lsb-put (lsb-put (lsb-put b 1 1) 0 1) 1 1) sym 8)))
+    (sum-fails (list f-a256 f-odd f-a64 f-p0u f-dn0 f-sm) 0)))
 
 ;; Writes a 2-symbol simple VP8L prefix tree for symbols s0 (code 0) and s1 (code 1).
-(def- lsb-simple2 ((b LsbBW) (s0 i64) (s1 i64)) -> LsbBW
-  (lsb-put (lsb-put (lsb-put (lsb-put (lsb-put b 1 1) 1 1) 1 1) s0 8) s1 8))
+(def- bw-simple2 ((b BitWr) (s0 i64) (s1 i64)) -> BitWr
+  (bw-put (bw-put (bw-put b 7 3) s0 8) s1 8))
 
 ;; Writes a 5-tree single-color VP8L group emitting solid ARGB with 0 bits per pixel.
-(def- lsb-solid-grp ((b LsbBW) (r i64) (g i64) (bl i64) (a i64)) -> LsbBW
-  (lsb-simple1 (lsb-simple1 (lsb-simple1 (lsb-simple1 (lsb-simple1 b g) r) bl) a) 0))
+(def- bw-solid-grp ((b BitWr) (r i64) (g i64) (bl i64) (a i64)) -> BitWr
+  (bw-simple1 (bw-simple1 (bw-simple1 (bw-simple1 (bw-simple1 b g) r) bl) a) 0))
 
 ;; Builds a headerless VP8L bitstream with a 2-color palette transform (shift=3, shrinking 64x64 to 8x64 < 4,096 px).
 (def- mk-m2e-pal2-body () -> str
-  (let* ((b0 (lsb-put (lsb-put (lsb-put (lsb-new) 1 1) 3 2) 1 8))
-         (b1 (lsb-put b0 0 1))
-         (b2 (lsb-simple1 (lsb-simple1 (lsb-simple1 (lsb-simple1 (lsb-simple2 b1 17 200) 50) 90) 255) 0))
-         (b3 (lsb-put (lsb-put b2 0 1) 1 1))
-         (b4 (lsb-put b3 0 1))
-         (b5 (lsb-solid-grp (lsb-put (lsb-put b4 0 1) 0 1) 0 170 0 255)))
-    (lsb-finish (lsb-put b5 0 256))))
+  (let* ((b0 (bw-put (bw-put (bw-put (make-bitwr nil 0 0) 1 1) 3 2) 1 8))
+         (b1 (bw-put b0 0 1))
+         (b2 (bw-simple1 (bw-simple1 (bw-simple1 (bw-simple1 (bw-simple2 b1 17 200) 50) 90) 255) 0))
+         (b3 (bw-put (bw-put b2 0 1) 1 1))
+         (b4 (bw-put b3 0 1))
+         (b5 (bw-solid-grp (bw-put (bw-put b4 0 1) 0 1) 0 170 0 255)))
+    (bw-finish (bw-put b5 0 256))))
 
 ;; Writes a 5-symbol normal Huffman tree for green symbols 0..4 (code lengths 2, 2, 2, 3, 3).
-(def- lsb-normal-g5 ((b LsbBW)) -> LsbBW
-  (let* ((b1 (lsb-put (lsb-put b 0 1) 2 4))
-         (b2 (lsb-put (lsb-put (lsb-put (lsb-put (lsb-put (lsb-put b1 0 3) 0 3) 0 3) 0 3) 1 3) 1 3))
-         (b3 (lsb-put (lsb-put (lsb-put b2 1 1) 0 3) 3 2)))
-    (lsb-put (lsb-put (lsb-put (lsb-put (lsb-put b3 0 1) 0 1) 0 1) 1 1) 1 1)))
+(def- bw-normal-g5 ((b BitWr)) -> BitWr
+  (let* ((b1 (bw-put (bw-put b 0 1) 2 4))
+         (b2 (bw-put (bw-put (bw-put (bw-put (bw-put (bw-put b1 0 3) 0 3) 0 3) 0 3) 1 3) 1 3))
+         (b3 (bw-put (bw-put (bw-put b2 1 1) 0 3) 3 2)))
+    (bw-put (bw-put (bw-put (bw-put (bw-put b3 0 1) 0 1) 0 1) 1 1) 1 1)))
 
 ;; Encodes n meta-image pixels cycling green symbols 0..4 under canonical lengths [2, 2, 2, 3, 3].
-(def- lsb-meta5-px ((b LsbBW) (i i64) (n i64)) -> LsbBW
-  (if (fx>= i n)
-    b
-    (let ((sym (fxmod i 5)))
-      (cond
-        ((fx= sym 0) (lsb-meta5-px (lsb-put b 0 2) (fx+ i 1) n))
-        ((fx= sym 1) (lsb-meta5-px (lsb-put b 2 2) (fx+ i 1) n))
-        ((fx= sym 2) (lsb-meta5-px (lsb-put b 1 2) (fx+ i 1) n))
-        ((fx= sym 3) (lsb-meta5-px (lsb-put b 3 3) (fx+ i 1) n))
-        (t (lsb-meta5-px (lsb-put b 7 3) (fx+ i 1) n))))))
+(def- bw-meta5-px ((b BitWr) (i i64) (n i64)) -> BitWr
+  (if (fx>= i n) b
+    (let ((s (fxmod i 5)))
+      (bw-meta5-px (cond ((fx= s 0) (bw-put b 0 2)) ((fx= s 1) (bw-put b 2 2))
+                         ((fx= s 2) (bw-put b 1 2)) ((fx= s 3) (bw-put b 3 3)) (t (bw-put b 7 3)))
+                   (fx+ i 1) n))))
 
 ;; Appends n solid groups to bit writer b for multi-group entropy meta-image testing.
-(def- lsb-n-solid-grps ((b LsbBW) (k i64) (n i64)) -> LsbBW
-  (if (fx>= k n)
-    b
-    (lsb-n-solid-grps (lsb-solid-grp b (fxand (fx* k 31) 255) (fxand (fx* k 47) 255) (fxand (fx* k 17) 255) 255)
-                      (fx+ k 1) n)))
+(def- bw-n-solid-grps ((b BitWr) (k i64) (n i64)) -> BitWr
+  (if (fx>= k n) b
+    (bw-n-solid-grps (bw-solid-grp b (fxand (fx* k 31) 255) (fxand (fx* k 47) 255) (fxand (fx* k 17) 255) 255) (fx+ k 1) n)))
 
 ;; Builds a 64x64 VP8L chunk with mflag=1 entropy meta-image declaring 5 groups (> 4 R5 floor for n < 16,384).
 (def- mk-m2e-meta5-vp8l ((w i64) (h i64)) -> str
   (let* ((hd (fxor (fx- w 1) (fxor (fxshl (fx- h 1) 14) (fxshl 1 28))))
-         (b0 (lsb-put (lsb-put (lsb-put (lsb-put (lsb-new) 0 1) 0 1) 1 1) 0 3))
+         (b0 (bw-put (bw-put (bw-put (bw-put (make-bitwr nil 0 0) 0 1) 0 1) 1 1) 0 3))
          (ew (wpx/ceil-shift w 2)) (eh (wpx/ceil-shift h 2))
-         (b1 (lsb-put b0 0 1))
-         (b2 (lsb-simple1 (lsb-simple1 (lsb-simple1 (lsb-simple1 (lsb-normal-g5 b1) 0) 0) 0) 0))
-         (b3 (lsb-meta5-px b2 0 (fx* ew eh)))
-         (b4 (lsb-n-solid-grps b3 0 5)))
-    (cat (bytes-u8 47) (cat (bytes-u32 hd) (lsb-finish (lsb-put b4 0 256))))))
+         (b1 (bw-put b0 0 1))
+         (b2 (bw-simple1 (bw-simple1 (bw-simple1 (bw-simple1 (bw-normal-g5 b1) 0) 0) 0) 0))
+         (b3 (bw-meta5-px b2 0 (fx* ew eh)))
+         (b4 (bw-n-solid-grps b3 0 5)))
+    (cat (bytes-u8 47) (cat (bytes-u32 hd) (bw-finish (bw-put b4 0 256))))))
 
 ;; Verifies decode-transforms-u8-budget matches decode-transforms-for-rgba-budget on exact (rem-lut, rem-work) and pixels.
 (def- check-r5-budget-parity ((chunk str) (w i64) (h i64) (rl0 i64) (rw0 i64)) -> bool
@@ -2047,70 +1848,47 @@
          (pal2-body (mk-m2e-pal2-body))
          (pal2-vp8l (cat (bytes-u8 47) (cat (bytes-u32 hd64) pal2-body)))
          (meta5-vp8l (mk-m2e-meta5-vp8l 64 64))
-         (anim-pal2 (riff-webp (cat (mk-vp8x 18 64 64)
-                                    (cat (mk-anim 0 0) (mk-anmf 0 0 64 64 10 0 0 (riff-chunk "VP8L" pal2-vp8l))))))
-         (anim-meta5 (riff-webp (cat (mk-vp8x 18 64 64)
-                                     (cat (mk-anim 0 0) (mk-anmf 0 0 64 64 10 0 0 (riff-chunk "VP8L" meta5-vp8l))))))
+         (anim-pal2 (mk-anim-webp 18 64 64 0 (mk-anmf 0 0 64 64 10 0 0 (riff-chunk "VP8L" pal2-vp8l))))
+         (anim-meta5 (mk-anim-webp 18 64 64 0 (mk-anmf 0 0 64 64 10 0 0 (riff-chunk "VP8L" meta5-vp8l))))
          (vp8-64 (mk-vp8-skip-frame 64 64))
-         (anim-ap2 (riff-webp (cat (mk-vp8x 18 64 64)
-                                   (cat (mk-anim 0 0)
-                                        (mk-anmf 0 0 64 64 10 0 0
-                                                 (cat (riff-chunk "ALPH" (cat (bytes-u8 1) pal2-body))
-                                                      (riff-chunk "VP8 " vp8-64)))))))
+         (anim-ap2 (mk-anim-webp 18 64 64 0
+                     (mk-anmf 0 0 64 64 10 0 0 (cat (riff-chunk "ALPH" (cat (bytes-u8 1) pal2-body)) (riff-chunk "VP8 " vp8-64)))))
          ;; Exact single-charge work limits (buggy double-charge required +47,622 / +47,640 more work!).
-         (lim-p-ok (webp/webp-anim-limits (c/codec-default-limits) 16 1048576 1048576 4194304 242774))
-         (lim-p-no (webp/webp-anim-limits (c/codec-default-limits) 16 1048576 1048576 4194304 242773))
-         (lim-m-ok (webp/webp-anim-limits (c/codec-default-limits) 16 1048576 1048576 4194304 433256))
-         (lim-m-no (webp/webp-anim-limits (c/codec-default-limits) 16 1048576 1048576 4194304 433255))
-         (lim-a-ok (webp/webp-anim-limits (c/codec-default-limits) 16 1048576 1048576 4194304 341094))
-         (lim-a-no (webp/webp-anim-limits (c/codec-default-limits) 16 1048576 1048576 4194304 341093))
-         (f-pal2 (check (and (match (webp/webp-decode-anim anim-pal2 lim-p-ok) ((res/Ok _) t) ((res/Err _) nil))
-                             (match (webp/webp-decode-anim anim-pal2 lim-p-no)
-                               ((res/Err e) (equal e "webp: animation work limit exceeded"))
-                               ((res/Ok _) nil))
+         (dlim (c/codec-default-limits))
+         (ew "webp: animation work limit exceeded")
+         (chk-w (lambda ((an str) (w i64))
+                  (and (match (webp/webp-decode-anim an (webp/webp-anim-limits dlim 16 1048576 1048576 4194304 w))
+                         ((res/Ok _) t) ((res/Err _) nil))
+                       (match (webp/webp-decode-anim an (webp/webp-anim-limits dlim 16 1048576 1048576 4194304 (fx- w 1)))
+                         ((res/Err e) (equal e ew)) ((res/Ok _) nil)))))
+         (f-pal2 (check (and (funcall chk-w anim-pal2 242774)
                              (check-r5-budget-parity pal2-vp8l 64 64 8388608 1000000)
                              (check-r5-budget-parity pal2-vp8l 64 64 2 1000000)
                              (check-r5-budget-parity pal2-vp8l 64 64 1 1000000))
                         "m2e 64x64 VP8L pal2 R5->i32 fallback single-charge (rem-lut, rem-work) parity"))
-         (f-meta5 (check (and (match (webp/webp-decode-anim anim-meta5 lim-m-ok) ((res/Ok _) t) ((res/Err _) nil))
-                              (match (webp/webp-decode-anim anim-meta5 lim-m-no)
-                                ((res/Err e) (equal e "webp: animation work limit exceeded"))
-                                ((res/Ok _) nil))
+         (f-meta5 (check (and (funcall chk-w anim-meta5 433256)
                               (check-r5-budget-parity meta5-vp8l 64 64 8388608 1000000)
                               (check-r5-budget-parity meta5-vp8l 64 64 8 1000000)
                               (check-r5-budget-parity meta5-vp8l 64 64 7 1000000))
                          "m2e 64x64 VP8L meta5 R5->i32 fallback single-charge (rem-lut, rem-work) parity"))
          (solid64-r5 (cat (mk-solid-vp8l-raw 64 64 11 22 33 255) "00000000000000000000000000000000"))
-         (f-ap2 (check (and (match (webp/webp-decode-anim anim-ap2 lim-a-ok) ((res/Ok _) t) ((res/Err _) nil))
-                            (match (webp/webp-decode-anim anim-ap2 lim-a-no)
-                              ((res/Err e) (equal e "webp: animation work limit exceeded"))
-                              ((res/Ok _) nil))
-                            (check-r5-budget-parity solid64-r5 64 64 8388608 1000000))
+         (f-ap2 (check (and (funcall chk-w anim-ap2 341094) (check-r5-budget-parity solid64-r5 64 64 8388608 1000000))
                        "m2e 64x64 lossless ALPH pal2 R5->i32 fallback + R5 fast-path single-charge work parity")))
     (fx+ f-pal2 (fx+ f-meta5 f-ap2))))
 
-;; FNV-1a 32-bit hash over a u8-vec for exact pixel-buffer golden verification.
-(def- m2f-fnv32 ((v u8-vec) (i i64) (n i64) (h i64)) -> i64
-  (if (fx>= i n) h
-    (m2f-fnv32 v (fx+ i 1) n (fxand (fx* (fxxor h (u8-vec-ref v i)) 16777619) 4294967295))))
-
 ;; Encodes n alternating I16x16 macroblock modes into a Partition 0 BoolEnc.
 (def- m2f-enc-mbs ((e BoolEnc) (n i64)) -> BoolEnc
-  (if (fx<= n 0) e
-    (m2f-enc-mbs (encode-mb-i16-mode e (fxand n 3) (fxand (fxshr n 1) 3)) (fx- n 1))))
+  (if (fx<= n 0) e (m2f-enc-mbs (encode-mb-i16-mode e (fxand n 3) (fxand (fxshr n 1) 3)) (fx- n 1))))
 
 ;; Deterministic plane initializer for direct flt=20 mode=7 LPF wrap regression tests.
 (def- m2f-lpf-fill-pat ((v !u8-vec) (i i64) (n i64)) -> !u8-vec
-  (if (fx>= i n) v
-    (m2f-lpf-fill-pat (u8-vec-set v i (fxand (fx+ (fx* i 37) (fxshr i 4)) 255)) (fx+ i 1) n)))
+  (if (fx>= i n) v (m2f-lpf-fill-pat (u8-vec-set v i (fxand (fx+ (fx* i 37) (fxshr i 4)) 255)) (fx+ i 1) n)))
 
 ;; Deterministic 4-MB LPF metadata initializer for direct flt=20 mode=7 wrap regression tests.
 (def- m2f-lpf-fill-meta ((v !u8-vec) (i i64) (n i64) (lvl i64) (il i64) (hev i64)) -> !u8-vec
   (if (fx>= i n) v
-    (let* (((v1 !u8-vec) (u8-vec-set v i lvl))
-           ((v2 !u8-vec) (u8-vec-set v1 (fx+ i 1) il))
-           ((v3 !u8-vec) (u8-vec-set v2 (fx+ i 2) hev)))
-      (m2f-lpf-fill-meta (u8-vec-set v3 (fx+ i 3) 0) (fx+ i 4) n lvl il hev))))
+    (m2f-lpf-fill-meta (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set v i lvl) (fx+ i 1) il) (fx+ i 2) hev) (fx+ i 3) 0)
+                       (fx+ i 4) n lvl il hev)))
 
 ;; Runs direct whole-plane LPF (flt=20 mode=7) on a 2x2 MB plane and returns FNV-32 hash.
 (def- m2f-lpf-wrap-hash ((is-y i64) (lvl i64) (il i64) (hev i64)) -> i64
@@ -2118,7 +1896,7 @@
          ((pl0 !u8-vec) (m2f-lpf-fill-pat (u8-vec-make sz 0) 0 sz))
          ((m0 u8-vec) (m2f-lpf-fill-meta (u8-vec-make 16 0) 0 16 lvl il hev))
          ((pl1 !u8-vec) (u8-vec-png-unfilter-row 20 7 pl0 is-y m0 2 m0 2 0)))
-    (m2f-fnv32 pl1 0 sz 2166136261)))
+    (fnv32 pl1 0 sz 2166136261)))
 
 ;; Helper: verifies webp-decode succeeds with exact dimensions, pinned libwebp FNV-32 hash, and YUV+RGBA parity.
 (def- m2f-check-golden ((wbytes str) (exp-w i64) (exp-h i64) (exp-hash i64) (label str)) -> i64 !io
@@ -2126,21 +1904,23 @@
            ((res/Ok im)
             (let ((px (img/image-bytes im)))
               (and (fx= (img/image-width im) exp-w) (fx= (img/image-height im) exp-h)
-                   (fx= (m2f-fnv32 px 0 (u8-vec-len px) 2166136261) exp-hash)
+                   (fx= (fnv32 px 0 (u8-vec-len px) 2166136261) exp-hash)
                    (match (vd/vp8-decode-yuv-limits wbytes 20 (len wbytes) 16383 16383 8388608 33554432)
-                     ((res/Ok yuv)
-                      (let ((rg (vy/vp8-yuv-to-rgba (vd/vp8yuv-y yuv) (vd/vp8yuv-u yuv) (vd/vp8yuv-v yuv)
-                                                    (u8-vec-make 0 0) exp-w exp-h
-                                                    (vd/vp8yuv-y-stride yuv) (vd/vp8yuv-uv-stride yuv))))
-                        (u8-vec-eq-range px 0 rg 0 (u8-vec-len px))))
+                     ((res/Ok yuv) (u8-vec-eq-range px 0 (yuv-to-rgba-op yuv) 0 (u8-vec-len px)))
                      ((res/Err _) nil)))))
            ((res/Err _) nil))
          label))
 
+;; Verifies vp8-decode-yuv-prefix tile path matches expected libwebp FNV-32 hash.
+(def- m2f-tile-ok? ((raw str) (end i64) (rows i64) (exp-hash i64)) -> bool
+  (match (vt/vp8-decode-yuv-prefix raw 20 end rows t 1000000)
+    ((res/Ok pr) (let ((rg (yuv-to-rgba-op (car pr)))) (fx= (fnv32 rg 0 (u8-vec-len rg) 2166136261) exp-hash)))
+    ((res/Err _) nil)))
+
 ;; Regression tests for Wave M2F: libwebp-pinned 0xFF token partition parity (multi-row, 4-part, short/EOF, tile) + AArch64 LPF wrap parity.
 (def- test-m2f-p0-0xff-and-a64-lpf () -> i64 !io
   (let* ((repro-b64
-          (cat "UklGRgYCAABXRUJQVlA4IPoBAADwAgCdASoQABAAAQAYAAAUIP43f4z/7///GL75L/fP7Tf/9/X/mEHj//5fXr78e//b39/5nfh+fadn/9/x/a/Pzf6AVP/4nfYB9o/xO+JR/0ufBr//3dlfzNGz+//qz/u/J3j/+8h9o/N2/rPpZZ9XP1c5N6P9Lnq5//R7RhY7/vv/0ufaP8gz/M7v9Vft/+z8P+TJ6/1c/M47hsT/id8nfP//6ueG+H5+//0ufZf/3e/9eLXx/b//4udf+Z33/78D/n/wbffq5yfg1/M6//B7yv735/wv3X/n/+lc/5//xi/v//J3pZzP/bxX8vj+9+6fjtpvuuC1+MX/7eF/b+J391/9//5//k6o/aP8zvw0P9XPb+XsNb/8Wb/aP9o3fyOP6Kn/jt//7/5n/Br+Z1v//M79WhL/Vz8zvz/87/yHl8zv8Sp4oXC+5O3ybX/9/xO+0frfvz6/3lLy+J34xf0uc/9b2b/63//q5+Tvydpn+Ynsv+rhZq76f/n/vgP63C/3X/pvyzkfuf/E2//X/iA/0uY/8GohbieLr/0/z91/v/zgP68KS2hntf/r/1/7f9Lhf9f8df//lg/iK8n8/+//TAfzX/yd0/45sn4/pn/P/n/fj3Pb3if7/9efz3I/h/u/H2n+YvE/2M0G0fW/8/+f/OA/v/6i1+zoAA=="))
+          "UklGRgYCAABXRUJQVlA4IPoBAADwAgCdASoQABAAAQAYAAAUIP43f4z/7///GL75L/fP7Tf/9/X/mEHj//5fXr78e//b39/5nfh+fadn/9/x/a/Pzf6AVP/4nfYB9o/xO+JR/0ufBr//3dlfzNGz+//qz/u/J3j/+8h9o/N2/rPpZZ9XP1c5N6P9Lnq5//R7RhY7/vv/0ufaP8gz/M7v9Vft/+z8P+TJ6/1c/M47hsT/id8nfP//6ueG+H5+//0ufZf/3e/9eLXx/b//4udf+Z33/78D/n/wbffq5yfg1/M6//B7yv735/wv3X/n/+lc/5//xi/v//J3pZzP/bxX8vj+9+6fjtpvuuC1+MX/7eF/b+J391/9//5//k6o/aP8zvw0P9XPb+XsNb/8Wb/aP9o3fyOP6Kn/jt//7/5n/Br+Z1v//M79WhL/Vz8zvz/87/yHl8zv8Sp4oXC+5O3ybX/9/xO+0frfvz6/3lLy+J34xf0uc/9b2b/63//q5+Tvydpn+Ynsv+rhZq76f/n/vgP63C/3X/pvyzkfuf/E2//X/iA/0uY/8GohbieLr/0/z91/v/zgP68KS2hntf/r/1/7f9Lhf9f8df//lg/iK8n8/+//TAfzX/yd0/45sn4/pn/P/n/fj3Pb3if7/9efz3I/h/u/H2n+YvE/2M0G0fW/8/+f/OA/v/6i1+zoAA==")
          (repro-raw (match (b64/base64-decode repro-b64) ((res/Ok s) s) ((res/Err _) "")))
          (ff-bytes (sub repro-raw 53 526))
          (pad "0000000000000000000000000000000000000000000000000000000000000000")
@@ -2160,77 +1940,43 @@
                                 (encode-p0-hdr 0 24 0 0 0 0 12 0 0 0 0 0 0 0) 0 0) 1 2) 2 1) 3 3)) pad))
          (t-lpf (be-finish (encode-eobs (encode-eobs (encode-eob (encode-one-tok (be-new) defp 1 0 0 0) defp 1 1 1)
                                                      defp 0 1 0 16) defp 2 0 0 8)))
-         (f-lpf (check-vp8-frame-parity (mk-vp8-frame 32 32 p0-a (cat t-lpf pad pad pad pad))
-                                        "m2f 32x32 lf_level=24 16-wide Y + paired/unpaired UV LPF parity"))
          ;; (a) 32x32 multi-row single-partition 0xFF frame pinned to libwebp golden (1494960550; kills dropped mbst[452] save).
          (wa (riff-webp (riff-chunk "VP8 " (mk-vp8-frame 32 32 p0-a (cat ff-bytes pad pad)))))
-         (f-a (m2f-check-golden wa 32 32 1494960550
-                                "m2f (a) 32x32 multi-row 0xFF single-partition libwebp golden (1494960550)"))
          ;; (b) 32x64 4-partition frame with 0xFF on partition 2 only pinned to libwebp golden (226288662).
          (p0-b (cat (be-finish (m2f-enc-mbs (encode-p0-hdr-ex 0 0 0 0 12 0 0 0 0 2 12 0 0 0 0 0 0 0) 8)) pad))
-         (p-norm (cat pad pad))
-         (p-ff (cat ff-bytes pad))
-         (tok-b (cat (u24-str (len p-norm)) (u24-str (len p-norm)) (u24-str (len p-ff))
-                     p-norm p-norm p-ff p-norm))
+         (p-norm (cat pad pad)) (p-ff (cat ff-bytes pad))
+         (tok-b (cat (u24-str (len p-norm)) (u24-str (len p-norm)) (u24-str (len p-ff)) p-norm p-norm p-ff p-norm))
          (wb (riff-webp (riff-chunk "VP8 " (mk-vp8-frame 32 64 p0-b tok-b))))
-         (f-b (m2f-check-golden wb 32 64 226288662
-                                "m2f (b) 32x64 4-partition 0xFF on part 2 libwebp golden (226288662)"))
          ;; (c) 5-byte truncated 0xFF token partition exercises VP8LoadFinalBytes + EOF latch (matches libwebp ERR).
          (p0-c (cat (be-finish (encode-mb-i16-mode (encode-p0-hdr 0 4 0 0 0 0 12 0 0 0 0 0 0 0) 0 0)) pad))
-         (wc5 (riff-webp (riff-chunk "VP8 " (mk-vp8-frame 16 16 p0-c (sub ff-bytes 0 5)))))
-         (f-c (check (match (webp/webp-decode wc5)
-                       ((res/Err e) (equal e "webp: truncated VP8 token partition"))
-                       ((res/Ok _) nil))
-                     "m2f (c) 5-byte truncated 0xFF partition hits EOF latch matching libwebp ERR"))
-         ;; (d) Tile/region path vp8-decode-yuv-prefix on 0xFF reproducer + multi-row case (a) pinned to libwebp goldens.
-         (f-d (check (and (match (vt/vp8-decode-yuv-prefix repro-raw 20 526 1 t 1000000)
-                            ((res/Ok pr)
-                             (let* ((y (car pr))
-                                    (rg (vy/vp8-yuv-to-rgba (vd/vp8yuv-y y) (vd/vp8yuv-u y) (vd/vp8yuv-v y)
-                                                            (u8-vec-make 0 0) 16 16
-                                                            (vd/vp8yuv-y-stride y) (vd/vp8yuv-uv-stride y))))
-                               (fx= (m2f-fnv32 rg 0 (u8-vec-len rg) 2166136261) 2402757157)))
-                            ((res/Err _) nil))
-                          (match (vt/vp8-decode-yuv-prefix wa 20 (len wa) 2 t 1000000)
-                            ((res/Ok pr)
-                             (let* ((y (car pr))
-                                    (rg (vy/vp8-yuv-to-rgba (vd/vp8yuv-y y) (vd/vp8yuv-u y) (vd/vp8yuv-v y)
-                                                            (u8-vec-make 0 0) 32 32
-                                                            (vd/vp8yuv-y-stride y) (vd/vp8yuv-uv-stride y))))
-                               (fx= (m2f-fnv32 rg 0 (u8-vec-len rg) 2166136261) 1494960550)))
-                            ((res/Err _) nil)))
-                     "m2f (d) vp8-decode-yuv-prefix tile path on 0xFF repro + multi-row matches libwebp goldens"))
-         ;; (e) Direct flt=20 mode=7 LPF u8 blim/mblim truncation parity for (126,10,1) and (255,255,0) across Y & UV.
-         (f-e (check (and (fx= (m2f-lpf-wrap-hash 1 126 10 1) 1181818437)
-                          (fx= (m2f-lpf-wrap-hash 1 255 255 0) 3216078883)
-                          (fx= (m2f-lpf-wrap-hash 0 126 10 1) 1172808037)
-                          (fx= (m2f-lpf-wrap-hash 0 255 255 0) 3550900437))
-                     "m2f (e) direct flt=20 mode=7 LPF u8 blim/mblim wrap golden parity (126/10 & 255/255)")))
-    (fx+ f-repro (fx+ f-lpf (fx+ f-a (fx+ f-b (fx+ f-c (fx+ f-d f-e))))))))
+         (wc5 (riff-webp (riff-chunk "VP8 " (mk-vp8-frame 16 16 p0-c (sub ff-bytes 0 5))))))
+    (sum-fails
+      (list
+        f-repro
+        (check-vp8-frame-parity (mk-vp8-frame 32 32 p0-a (cat t-lpf pad pad pad pad))
+                                "m2f 32x32 lf_level=24 16-wide Y + paired/unpaired UV LPF parity")
+        (m2f-check-golden wa 32 32 1494960550 "m2f (a) 32x32 multi-row 0xFF single-partition libwebp golden (1494960550)")
+        (m2f-check-golden wb 32 64 226288662 "m2f (b) 32x64 4-partition 0xFF on part 2 libwebp golden (226288662)")
+        (chk-err (webp/webp-decode wc5) "webp: truncated VP8 token partition"
+                 "m2f (c) 5-byte truncated 0xFF partition hits EOF latch matching libwebp ERR")
+        (check (and (m2f-tile-ok? repro-raw 526 1 2402757157) (m2f-tile-ok? wa (len wa) 2 1494960550))
+               "m2f (d) vp8-decode-yuv-prefix tile path on 0xFF repro + multi-row matches libwebp goldens")
+        (check (and (fx= (m2f-lpf-wrap-hash 1 126 10 1) 1181818437) (fx= (m2f-lpf-wrap-hash 1 255 255 0) 3216078883)
+                    (fx= (m2f-lpf-wrap-hash 0 126 10 1) 1172808037) (fx= (m2f-lpf-wrap-hash 0 255 255 0) 3550900437))
+               "m2f (e) direct flt=20 mode=7 LPF u8 blim/mblim wrap golden parity (126/10 & 255/255)"))
+      0)))
 
 ;; Shared test driver for both presubmit (n=2,000) and full (n=100,000) tiers.
 (def- run-suite ((n-mut i64)) -> str (!io !fs-ro)
-  (let ((fails (fx+ (test-bool-and-geom)
-                    (fx+ (test-vp8-get-signed-range255)
-                         (fx+ (test-vp8-synthetic)
-                              (fx+ (test-yuv-upsample)
-                                   (fx+ (test-vp8x-alph-anim)
-                                        (fx+ (test-budget-rejections)
-                                             (fx+ (test-seg-and-features)
-                                                  (fx+ (test-anim-h1-and-512)
-                                                       (fx+ (test-prealloc-and-alph-adj)
-                                                            (fx+ (test-trackb-hardening)
-                                                                 (fx+ (test-w38-conformance)
-                                                                      (fx+ (test-w42-hasnz-wrap-parity)
-                                                                           (fx+ (test-vp8-dense-ge2-o1-stack)
-                                                                                (fx+ (test-vp8-tiny-p0-bomb)
-                                                                                     (fx+ (test-vp8-bool-entry-guards)
-                                                                                          (fx+ (test-libwebp-alph-goldens)
-                                                                                               (fx+ (test-m5b-32mp-and-alpha-blend)
-                                                                                                    (fx+ (test-m2d-vp8-neon-corners)
-                                                                                                         (fx+ (test-m2e-anim-alpha-and-vp8-opts)
-                                                                                                              (fx+ (test-m2e-r5-fallback-single-charge)
-                                                                                                                   (test-m2f-p0-0xff-and-a64-lpf)))))))))))))))))))))))
+  (let ((fails (sum-fails
+                 (list (test-bool-and-geom) (test-vp8-get-signed-range255) (test-vp8-synthetic) (test-yuv-upsample)
+                       (test-vp8x-alph-anim) (test-budget-rejections) (test-seg-and-features) (test-anim-h1-and-512)
+                       (test-prealloc-and-alph-adj) (test-trackb-hardening) (test-w38-conformance)
+                       (test-w42-hasnz-wrap-parity) (test-vp8-dense-ge2-o1-stack) (test-vp8-tiny-p0-bomb)
+                       (test-vp8-bool-entry-guards) (test-libwebp-alph-goldens) (test-m5b-32mp-and-alpha-blend)
+                       (test-m2d-vp8-neon-corners) (test-m2e-anim-alpha-and-vp8-opts)
+                       (test-m2e-r5-fallback-single-charge) (test-m2f-p0-0xff-and-a64-lpf))
+                 0)))
     (if (fx= fails 0)
       (cat "MEDIA_WEBP_VP8_OK n=" (str n-mut) " transcript=" (run-mutants n-mut))
       (error (cat "MEDIA_WEBP_VP8_FAIL count=" (str fails))))))
