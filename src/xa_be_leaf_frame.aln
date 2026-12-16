@@ -47,18 +47,6 @@
                (t ins))))
       (xa-be-leaf-merge-ro-bail (cdr xs) isa bail ro-bail (cons ins1 acc)))))
 
-;; Map AIR `R8e` block names in `blks` to their reserved MIR block label ids (`1 + bid` on fresh `(xa-cmod-new)`).
-(def xa-be-leaf-ro-err-mir-lbls (lfn blks)
-  (if (not (mapp blks))
-    nil
-    (let* ((bs (xa-air-fn-blocks lfn))
-           (m (xa-be-leaf-ro-err-mir-loop bs 0 blks (map))))
-      (if (fx> (map-len m) 0) (cons (xa-air-v-nblks bs) m) nil))))
-(def xa-be-leaf-ro-err-mir-loop (bs i blks acc)
-  (if (fx>= i (xa-air-v-nblks bs)) acc
-    (xa-be-leaf-ro-err-mir-loop bs (fx+ i 1) blks
-      (if (has blks (xa-air-blk-name (xa-air-v-blk-at bs i))) (put acc (fx+ 1 i) t) acc))))
-
 ;; Local non-dot fast-body symbol of export c-sym.
 (def xa-be-leaf-fast-lbl (c-sym) (cat "xa_lf_fast_" c-sym))
 
@@ -137,41 +125,31 @@
 (def xa-be-leaf-nojt-jinfo (nojt ji)
   (if (and nojt (not (null ji)) (fx<= (xa-list-len (nth 4 ji)) (xa-be-leaf-nojt-max-arms))) nil ji))
 
-;; The clone context `#(leaf-ctx c-sym bail-lbl plan [ro-bail-lbl ro-lbls])` carried by data-map, or nil outside a clone compile.
+;; The clone context `#(leaf-ctx c-sym bail-lbl plan [ro-bail-lbl ro-err-blks])` carried by data-map, or nil outside a clone compile.
 (def xa-be-leaf-ctx-of (data-map)
   (if (and (mapp data-map) (has data-map 'xa-leaf-clone-ctx))
     (let ((c (get data-map 'xa-leaf-clone-ctx)))
       (if (and (vecp c) (or (fx= (vec-len c) 4) (fx= (vec-len c) 6)) (eq (vec-ref c 0) 'leaf-ctx) (stringp (vec-ref c 2))) c nil))
     nil))
 
-;; Nearest preceding reserved block label in `[1, nblks]` from newest-first code list `xs` (for per-site `R8e`).
-(def xa-be-leaf-last-lbl (xs lbl-op nblks)
-  (cond ((null xs) nil)
-        ((and (pairp (car xs)) (equal (car (car xs)) lbl-op) (numberp (nth 1 (car xs)))
-              (fx>= (nth 1 (car xs)) 1) (fx<= (nth 1 (car xs)) nblks))
-         (nth 1 (car xs)))
-        (t (xa-be-leaf-last-lbl (cdr xs) lbl-op nblks))))
-
-;; Lower `(trap "leaf_bail")` on x86-64: routes verified per-site `R8e` blocks to `.Lleaf_bail_ro_<c-sym>` and
-;; every other bailout to strict `.Lleaf_bail_<c-sym>`, else errors outside a clone context.
-(def xa-be-x64-leaf-bail-lower (data-map st)
+;; Lower `(trap "leaf_bail")` on x86-64: routes verified per-site `R8e` AIR block names to `.Lleaf_bail_ro_<c-sym>`
+;; and every other bailout to strict `.Lleaf_bail_<c-sym>`, else errors outside a clone context.
+(def xa-be-x64-leaf-bail-lower (data-map bname st)
   (let ((c (xa-be-leaf-ctx-of data-map)))
     (if (null c)
       (error "x86-64: (trap \"leaf_bail\") lowered outside an explicit internal leaf clone context")
-      (let* ((rl (if (fx>= (vec-len c) 6) (vec-ref c 5) nil))
-             (cur (if (pairp rl) (xa-be-leaf-last-lbl (car st) 0 (car rl)) nil))
-             (tgt (if (and cur (has (cdr rl) cur)) (vec-ref c 4) (vec-ref c 2))))
+      (let* ((rb (if (fx>= (vec-len c) 6) (vec-ref c 5) nil))
+             (tgt (if (and (mapp rb) (stringp bname) (has rb bname)) (vec-ref c 4) (vec-ref c 2))))
         (xa-be-x64-emit (list 7 tgt) st)))))
 
-;; Lower `(trap "leaf_bail")` on AArch64: routes verified per-site `R8e` blocks to `.Lleaf_bail_ro_<c-sym>` and
-;; every other bailout to strict `.Lleaf_bail_<c-sym>`, else errors outside a clone context.
-(def xa-be-a64-leaf-bail-lower (data-map st)
+;; Lower `(trap "leaf_bail")` on AArch64: routes verified per-site `R8e` AIR block names to `.Lleaf_bail_ro_<c-sym>`
+;; and every other bailout to strict `.Lleaf_bail_<c-sym>`, else errors outside a clone context.
+(def xa-be-a64-leaf-bail-lower (data-map bname st)
   (let ((c (xa-be-leaf-ctx-of data-map)))
     (if (null c)
       (error "aarch64: (trap \"leaf_bail\") lowered outside an explicit internal leaf clone context")
-      (let* ((rl (if (fx>= (vec-len c) 6) (vec-ref c 5) nil))
-             (cur (if (pairp rl) (xa-be-leaf-last-lbl (car st) 'lbl (car rl)) nil))
-             (tgt (if (and cur (has (cdr rl) cur)) (vec-ref c 4) (vec-ref c 2))))
+      (let* ((rb (if (fx>= (vec-len c) 6) (vec-ref c 5) nil))
+             (tgt (if (and (mapp rb) (stringp bname) (has rb bname)) (vec-ref c 4) (vec-ref c 2))))
         (xa-be-a64-emit (list 'b tgt) st)))))
 
 ;; Per-division identity tags (Section 3.4 (a)-(d); Sol R2-H1). Inside an explicit clone context ONLY, the selector tags
@@ -1558,7 +1536,7 @@
          (p0 (if rp (nth 1 plan) plan)) (rns (if rp (nth 2 plan) nil)) (ro (if rp (nth 3 plan) nil))
          (rbl (if (and rp (fx> (xa-list-len plan) 4)) (nth 4 plan) nil))
          (fm (put (map) (xa-air-fn-name lfn) (list flbl "")))
-         (dm0 (if (pairp rbl)
+         (dm0 (if (and (mapp rbl) (fx> (map-len rbl) 0))
                 (put (map) 'xa-leaf-clone-ctx (vec 'leaf-ctx c-sym (xa-be-leaf-bail-lbl c-sym) p0 (cat ".Lleaf_bail_ro_" c-sym) rbl))
                 (xa-be-leaf-ctx-data-map c-sym p0)))
          (dm (xa-be-leaf-ro-add-dm dm0 rns ro))
@@ -1635,7 +1613,7 @@
          (fhi0 (if (not (null r)) (fx- 0 (vec-ref r 4)) 0)))
     (if (and div-ok
              (or (pairp homes) (fx= (vec-ref r 1) 1)
-                 (xa-be-leaf-prefix-ok-ex3-p (xa-air-list-to-vec (vec-ref r 0)) "x86-64" bail nil -4096 fhi0 nil t mem-p 0 ro-err-p)))
+                 (xa-be-leaf-prefix-ok-ex3-p (xa-air-list-to-vec (vec-ref r 0)) "x86-64" bail nil -4096 fhi0 win64-p t mem-p 0 ro-err-p)))
       (vec (xa-be-leaf-strip-div-tags (vec-ref r 0) nil) (vec-ref r 1) (vec-ref r 2) (vec-ref r 3) (vec-ref r 4) homes t mem-p ro-err-p)
       nil)))
 
@@ -1688,9 +1666,9 @@
              (mdata (xa-be-leaf-idx-mod-data idx))
              (ro (xa-be-leaf-md-ro mdata))
              (ro-names (xa-be-leaf-fn-ro-lbls lfn mdata))
-             (ro-err-lbls (xa-be-leaf-ro-err-mir-lbls lfn (xa-be-leaf-wits-ro-err-blks wits)))
+             (ro-err-blks (xa-be-leaf-wits-ro-err-blks wits))
              (plan0 (if has-stk-p (vec 'leaf-c-abi cls-list tags td0) nil))
-             (plan (if (or (pairp ro-names) (pairp ro-err-lbls)) (list 'plan-ro plan0 ro-names ro ro-err-lbls) plan0))
+             (plan (if (or (pairp ro-names) (mapp ro-err-blks)) (list 'plan-ro plan0 ro-names ro ro-err-blks) plan0))
              (eps (xa-be-leaf-entry-params params tags))
              (fixr (if has-stk-p
                      (xa-be-x64-leaf-fix-regs-cls cls-list tags win64-p nil)

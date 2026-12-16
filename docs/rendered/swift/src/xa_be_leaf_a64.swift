@@ -2258,7 +2258,7 @@ func xaBeA64LeafUCompilePlan(_ lfn: Any?, _ flbl: Any?, _ cSym: Any?, _ raTgt: A
     let ro = (rp != nil ? nth(3, plan) : nil)
     let rbl = ((rp != nil && xaListLen(plan) > 4) ? nth(4, plan) : nil)
     let fm = [:].merging([xaAirFnName(lfn): [flbl, ""]]) { _, new in new }
-    let dm0 = (pairp(rbl) ? [:].merging(["xa-leaf-clone-ctx": ["leaf-ctx", cSym, xaBeLeafBailLbl(cSym), p0, ".Lleaf_bail_ro_" + cSym, rbl]]) { _, new in new } : xaBeLeafCtxDataMap(cSym, p0))
+    let dm0 = ((mapp(rbl) && Int64(rbl.count) > 0) ? [:].merging(["xa-leaf-clone-ctx": ["leaf-ctx", cSym, xaBeLeafBailLbl(cSym), p0, ".Lleaf_bail_ro_" + cSym, rbl]]) { _, new in new } : xaBeLeafCtxDataMap(cSym, p0))
     let dm = xaBeLeafRoAddDm(dm0, rns, ro)
     let cr = xaBeA64CompileFnWithTgtSvNhr(
         xaBeLeafNojtFn(lfn, true),
@@ -2413,14 +2413,14 @@ func xaBeA64LeafUTryTdOptU(_ d: Any?, _ flbl: Any?, _ idx: Any?, _ td: Any?, _ u
             let mdata = xaBeLeafIdxModData(idx)
             let ro = xaBeLeafMdRo(mdata)
             let roNames = xaBeLeafFnRoLbls(lfn, mdata)
-            let roErrLbls = xaBeLeafRoErrMirLbls(lfn, xaBeLeafWitsRoErrBlks(wits))
+            let roErrBlks = xaBeLeafWitsRoErrBlks(wits)
             let fplan0 = ["leaf-c-abi", clsList, tags, (td == nil ? xaTgtLookup("aarch64-linux") : td)]
-            let fplan = ((pairp(roNames) || pairp(roErrLbls)) ? ["plan-ro", fplan0, roNames, ro, roErrLbls] : fplan0)
+            let fplan = ((pairp(roNames) || mapp(roErrBlks)) ? ["plan-ro", fplan0, roNames, ro, roErrBlks] : fplan0)
             let plan = ({
                 if hasStkP != nil {
                     return fplan
-                } else if (pairp(roNames) || pairp(roErrLbls)) {
-                    return ["plan-ro", nil, roNames, ro, roErrLbls]
+                } else if (pairp(roNames) || mapp(roErrBlks)) {
+                    return ["plan-ro", nil, roNames, ro, roErrBlks]
                 } else {
                     return nil
                 }

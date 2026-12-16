@@ -2102,11 +2102,10 @@ private fun xaAirRtPalSyncNetStackAndYield(): Any? {
                                 listOf("and", listOf("u>", "fp", "base"), listOf("u<", "fp", "top")),
                                 listOf("\$x14", listOf("u>=", "sz", 131072L), listOf("+", "base", 65536L)),
                                 listOf("\$x14", listOf("u>=", "sz", 16384L), listOf("+", "base", listOf("shr", "sz", 1L)))
-                            ),
-                            listOf("ret", -1L)
+                            )
                         )
                     ),
-                    listOf("ret", listOf("-", "fp", 524288L))
+                    listOf("ret", -1L)
                 )
             ),
             listOf(
@@ -3764,6 +3763,30 @@ private fun xaAirRtPalVdsoClock(): Any? {
             listOf(listOf("entry", "i64")),
             "i64",
             listOf("if", listOf("==", listOf("tc-load", "sandbox"), 2L), listOf("ret", 0L)),
+            listOf(
+                "impl",
+                listOf("static", listOf("progn")),
+                listOf(
+                    "portable",
+                    listOf(
+                        "\$x9",
+                        listOf("slim", listOf("tc-load", "stack-limit")),
+                        listOf(
+                            "\$x14",
+                            listOf(
+                                "and",
+                                listOf("!=", "slim", 0L),
+                                listOf(
+                                    "or",
+                                    listOf("u>", "slim", -8193L),
+                                    listOf("u<=", listOf("fp-get"), listOf("+", "slim", 8192L))
+                                )
+                            ),
+                            0L
+                        )
+                    )
+                )
+            ),
             listOf(
                 "let-mv",
                 listOf(listOf("old", "i64"), listOf("won", "b1")),
@@ -6329,12 +6352,13 @@ private fun xaAirRtPalLibExitTrimRoutines(): Any? {
                 "delta_ten",
                 listOf("if", listOf("u>", "u_ten", "idle_live"), listOf("-", "u_ten", "idle_live"), 0L)
             ),
+            listOf("ad0", "b1", listOf("==", listOf("tc-load", "arena-depth"), 0L)),
             listOf(
                 "need_gc",
                 "b1",
                 listOf(
                     "and",
-                    listOf("==", listOf("tc-load", "arena-depth"), 0L),
+                    "ad0",
                     listOf("or", listOf("u>", "u_nur", "thr"), listOf("u>", "delta_ten", "thr"))
                 )
             ),
@@ -6386,6 +6410,7 @@ private fun xaAirRtPalLibExitTrimRoutines(): Any? {
                     "b1",
                     listOf(
                         "and",
+                        "ad0",
                         listOf("!=", "ep", listOf("\$x6", listOf("+", "tc", 70136L), 0L)),
                         listOf(
                             "or",
@@ -6404,7 +6429,11 @@ private fun xaAirRtPalLibExitTrimRoutines(): Any? {
                     listOf("u>", "pool_b", 0L),
                     listOf("impl", listOf("linux-kernel", listOf("call", "rt_w1s_slab_pool_op", 2L, 0L, 0L)))
                 ),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 70136L)), 0L, "ep"),
+                listOf(
+                    "if",
+                    "ad0",
+                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 70136L)), 0L, "ep")
+                ),
                 listOf("ret")
             )
         ),

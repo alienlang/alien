@@ -2583,8 +2583,11 @@ def xa_acr_compile_x64_obj_td_fpc(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nu
                 (al_bool((not (exts is None))) or al_bool((not (cbs is None))))
             )
             extra_roots = xa_append_fast(
-                (xa_ffi_eb_rt_roots() if al_truthy(lib_p) else None),
-                xa_append_fast(u_refs, xa_obj_rt_roots_for(cmod0c, lib_p, has_ffi, bclo_flbls))
+                (["rt_lib_exit_maybe_trim"] if pairp(exps) else None),
+                xa_append_fast(
+                    (xa_ffi_eb_rt_roots() if al_truthy(lib_p) else None),
+                    xa_append_fast(u_refs, xa_obj_rt_roots_for(cmod0c, lib_p, has_ffi, bclo_flbls))
+                )
             )
             rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(td1, None, extra_roots, None)
             rt_mod = head(rt_pr)

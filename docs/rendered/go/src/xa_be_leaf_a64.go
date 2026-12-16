@@ -2949,7 +2949,7 @@ func xaBeA64LeafUCompilePlan(lfn any, flbl any, cSym any, raTgt any, plan any) a
 	ro := func() any { if alTruthy(rp) { return nth(3, plan) }; return nil }()
 	rbl := func() any { if (alTruthy(rp) && (xaListLen(plan) > 4)) { return nth(4, plan) }; return nil }()
 	fm := alPut(map[any]any{}, xaAirFnName(lfn), []any{flbl, ""})
-	dm0 := func() any { if pairp(rbl) { return alPut(map[any]any{}, alSym("xa-leaf-clone-ctx"), []any{alSym("leaf-ctx"), cSym, xaBeLeafBailLbl(cSym), p0, alCat(".Lleaf_bail_ro_", cSym), rbl}) }; return xaBeLeafCtxDataMap(cSym, p0) }()
+	dm0 := func() any { if (mapp(rbl) && (alLen(rbl) > 0)) { return alPut(map[any]any{}, alSym("xa-leaf-clone-ctx"), []any{alSym("leaf-ctx"), cSym, xaBeLeafBailLbl(cSym), p0, alCat(".Lleaf_bail_ro_", cSym), rbl}) }; return xaBeLeafCtxDataMap(cSym, p0) }()
 	dm := xaBeLeafRoAddDm(dm0, rns, ro)
 	cr := xaBeA64CompileFnWithTgtSvNhr(
 		xaBeLeafNojtFn(lfn, true),
@@ -3137,19 +3137,19 @@ func xaBeA64LeafUTryTdOptU(d any, flbl any, idx any, td any, untagP any, pu any)
 			mdata := xaBeLeafIdxModData(idx)
 			ro := xaBeLeafMdRo(mdata)
 			roNames := xaBeLeafFnRoLbls(lfn, mdata)
-			roErrLbls := xaBeLeafRoErrMirLbls(lfn, xaBeLeafWitsRoErrBlks(wits))
+			roErrBlks := xaBeLeafWitsRoErrBlks(wits)
 			fplan0 := []any{
 				alSym("leaf-c-abi"),
 				clsList,
 				tags,
 				func() any { if (td == nil) { return xaTgtLookup("aarch64-linux") }; return td }(),
 			}
-			fplan := func() any { if (pairp(roNames) || pairp(roErrLbls)) { return []any{alSym("plan-ro"), fplan0, roNames, ro, roErrLbls} }; return fplan0 }()
+			fplan := func() any { if (pairp(roNames) || mapp(roErrBlks)) { return []any{alSym("plan-ro"), fplan0, roNames, ro, roErrBlks} }; return fplan0 }()
 			plan := func() any {
 				if alTruthy(hasStkP) {
 					return fplan
-				} else if (pairp(roNames) || pairp(roErrLbls)) {
-					return []any{alSym("plan-ro"), nil, roNames, ro, roErrLbls}
+				} else if (pairp(roNames) || mapp(roErrBlks)) {
+					return []any{alSym("plan-ro"), nil, roNames, ro, roErrBlks}
 				} else {
 					return nil
 				}

@@ -2868,7 +2868,7 @@ function xaBeA64LeafUCompilePlan(lfn, flbl, cSym, raTgt, plan) {
   const rbl = ((al_truthy(rp) && (xaListLen(plan) > 4n)) ? nth(4n, plan) : null);
   const fm = mapPut(new Map(), xaAirFnName(lfn), [flbl, ""]);
   const dm0 = (
-    pairp(rbl)
+    (mapp(rbl) && (al_len(rbl) > 0n))
       ? mapPut(new Map(), sym("xa-leaf-clone-ctx"), [sym("leaf-ctx"), cSym, xaBeLeafBailLbl(cSym), p0, (".Lleaf_bail_ro_" + cSym), rbl])
       : xaBeLeafCtxDataMap(cSym, p0)
   );
@@ -3036,14 +3036,14 @@ function xaBeA64LeafUTryTdOptU(d, flbl, idx, td, untagP, pu) {
           const mdata = xaBeLeafIdxModData(idx);
           const ro = xaBeLeafMdRo(mdata);
           const roNames = xaBeLeafFnRoLbls(lfn, mdata);
-          const roErrLbls = xaBeLeafRoErrMirLbls(lfn, xaBeLeafWitsRoErrBlks(wits));
+          const roErrBlks = xaBeLeafWitsRoErrBlks(wits);
           const fplan0 = [sym("leaf-c-abi"), clsList, tags, ((td === null) ? xaTgtLookup("aarch64-linux") : td)];
           const fplan = (
-            (pairp(roNames) || pairp(roErrLbls))
-              ? [sym("plan-ro"), fplan0, roNames, ro, roErrLbls]
+            (pairp(roNames) || mapp(roErrBlks))
+              ? [sym("plan-ro"), fplan0, roNames, ro, roErrBlks]
               : fplan0
           );
-          const plan = (al_truthy(hasStkP) ? fplan : ((pairp(roNames) || pairp(roErrLbls)) ? [sym("plan-ro"), null, roNames, ro, roErrLbls] : null));
+          const plan = (al_truthy(hasStkP) ? fplan : ((pairp(roNames) || mapp(roErrBlks)) ? [sym("plan-ro"), null, roNames, ro, roErrBlks] : null));
           const eps = xaBeLeafEntryParams(ps, tags);
           const fixr = (
             al_truthy(hasStkP)

@@ -2276,7 +2276,7 @@ function xaBeX64LowerTerm(bid, term, nextBid, airFn, ctx, st) {
     } else if (al_equal(opstr, "h.catch-ret")) {
       return xaBeX64LowerTermCatchRet(args, locMap, vmap, fr, dataMap, st);
     } else if (al_equal(opstr, "trap")) {
-      return xaBeX64LowerTermTrap(args, airFn, locMap, vmap, fr, dataMap, st);
+      return xaBeX64LowerTermTrap(bid, args, airFn, locMap, vmap, fr, dataMap, st);
     } else if (al_equal(opstr, "unreachable")) {
       return xaBeX64EmitTrapCall("rt_err_type", fr, st);
     } else {
@@ -2406,10 +2406,10 @@ function xaBeX64LowerTermCatchRet(args, locMap, vmap, fr, dataMap, st) {
 }
 
 /** Lower a `trap` terminator (user `error` w/ argv, typed `i64`-guard trap w/ bad value, or unary rt_err_* trap). */
-function xaBeX64LowerTermTrap(args, airFn, locMap, vmap, fr, dataMap, st) {
+function xaBeX64LowerTermTrap(bid, args, airFn, locMap, vmap, fr, dataMap, st) {
   const kind = al_str(xaAirVOpArg1(head(args)));
   if (al_equal(kind, "leaf_bail")) {
-    return xaBeX64LeafBailLower(dataMap, st);
+    return xaBeX64LeafBailLower(dataMap, xaAirBlkName(xaAirVBlkAt(xaAirFnBlocks(airFn), bid)), st);
   } else if (al_equal(kind, "user")) {
     const targs = tail(args);
     const argc = xaListLen(targs);

@@ -2545,7 +2545,7 @@ func xaBeX64LowerTerm(bid any, term any, nextBid any, airFn any, ctx any, st any
 		} else if alEqual(opstr, "h.catch-ret") {
 			return xaBeX64LowerTermCatchRet(args, locMap, vmap, fr, dataMap, st)
 		} else if alEqual(opstr, "trap") {
-			return xaBeX64LowerTermTrap(args, airFn, locMap, vmap, fr, dataMap, st)
+			return xaBeX64LowerTermTrap(bid, args, airFn, locMap, vmap, fr, dataMap, st)
 		} else if alEqual(opstr, "unreachable") {
 			return xaBeX64EmitTrapCall("rt_err_type", fr, st)
 		} else {
@@ -2677,10 +2677,10 @@ func xaBeX64LowerTermCatchRet(args any, locMap any, vmap any, fr any, dataMap an
 }
 
 // Lower a `trap` terminator (user `error` w/ argv, typed `i64`-guard trap w/ bad value, or unary rt_err_* trap).
-func xaBeX64LowerTermTrap(args any, airFn any, locMap any, vmap any, fr any, dataMap any, st any) any {
+func xaBeX64LowerTermTrap(bid any, args any, airFn any, locMap any, vmap any, fr any, dataMap any, st any) any {
 	kind := alStr(xaAirVOpArg1(alHead(args)))
 	if alEqual(kind, "leaf_bail") {
-		return xaBeX64LeafBailLower(dataMap, st)
+		return xaBeX64LeafBailLower(dataMap, xaAirBlkName(xaAirVBlkAt(xaAirFnBlocks(airFn), bid)), st)
 	} else if alEqual(kind, "user") {
 		targs := alTail(args)
 		argc := xaListLen(targs)

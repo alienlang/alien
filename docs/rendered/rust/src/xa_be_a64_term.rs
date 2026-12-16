@@ -1718,7 +1718,7 @@ pub fn xa_be_a64_lower_term(bid: Val, term: Val, next_bid: Val, air_fn: Val, ctx
                 }
             }
         } else {
-            xa_be_a64_lower_term_g2(st, opstr, args, data_map, loc_map, vmap, fr)
+            xa_be_a64_lower_term_g2(st, bid, air_fn, opstr, args, data_map, loc_map, vmap, fr)
         }
     }
 }
@@ -1726,7 +1726,7 @@ pub fn xa_be_a64_lower_term(bid: Val, term: Val, next_bid: Val, air_fn: Val, ctx
 /// Dispatch group 2 of `xa-be-a64-lower-term` covering the `(equal opstr "h.catch-ret")` through `(equal opstr "unreachable")` arms, split out to
 /// respect the function size cap; it also holds the original fallback.
 // local
-fn xa_be_a64_lower_term_g2(st: Val, opstr: Val, args: Val, data_map: Val, loc_map: Val, vmap: Val, fr: Val) -> Val {
+fn xa_be_a64_lower_term_g2(st: Val, bid: Val, air_fn: Val, opstr: Val, args: Val, data_map: Val, loc_map: Val, vmap: Val, fr: Val) -> Val {
     if (opstr == "h.catch-ret") {
         let m = xa_list_len(args);
         if (m == 0) {
@@ -1785,7 +1785,11 @@ fn xa_be_a64_lower_term_g2(st: Val, opstr: Val, args: Val, data_map: Val, loc_ma
     } else if (opstr == "trap") {
         let kind = xa_be_a64_op_str(xa_air_v_op_arg1(head(args)));
         if (kind == "leaf_bail") {
-            xa_be_a64_leaf_bail_lower(data_map, st)
+            xa_be_a64_leaf_bail_lower(
+                data_map,
+                xa_air_blk_name(xa_air_v_blk_at(xa_air_fn_blocks(air_fn), bid)),
+                st
+            )
         } else if (kind == "user") {
             let targs = tail(args);
             let argc = xa_list_len(targs);

@@ -4145,7 +4145,7 @@ private func xaAirLR1wCntB(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ watch: Any?,
     }
 }
 
-/// Collect vars with any use outside `xa-air-l-r1w-clears-p` (or in a terminator) across `blocks[b..nb)`.
+/// Collect vars with any use outside surviving `xa-air-l-r1w-clears-p` (excluding `l.and _ -8`, which A64 peephole may elide) or in a terminator.
 private func xaAirLR1wNcI(_ `is`: Any?, _ j: Any?, _ n: Any?, _ nc: Any?) -> Any? {
     if j >= n {
         return nc
@@ -4155,7 +4155,14 @@ private func xaAirLR1wNcI(_ `is`: Any?, _ j: Any?, _ n: Any?, _ nc: Any?) -> Any
             `is`,
             j + 1,
             n,
-            (xaAirLR1wClearsP(ins) != nil ? nc : xaAirLR1wCntOps(xaAirInstArgs(ins), nil, nc))
+            ({
+                if (xaAirLR1wClearsP(ins) != nil &&
+                    !(String(xaAirInstOp(ins)) == "l.and" && xaAirVOpArg1(nth(1, xaAirInstArgs(ins))) == -8)) {
+                    return nc
+                } else {
+                    return xaAirLR1wCntOps(xaAirInstArgs(ins), nil, nc)
+                }
+            }())
         )
     }
 }
@@ -4177,16 +4184,15 @@ private func xaAirLR1wNcB(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ nc: Any?) -> 
     }
 }
 
-/// If `av` is `(var sr)` (`sr -> w` in `sar3m`, `w` in `fx` or `rt0`+clear-only `p`) and `ac` is `8*c`, return `(list w new-c k)`.
+/// If `av` is `(var sr)` (`sr -> w` in `sar3m`, `w` in `fx` or `rt0`+clear-only `p`) and `ac` is `8*c` (`c != 1` for `rt0`-only), return `(list w new-c k)`.
 private func xaAirLR1wSmPair(_ av: Any?, _ ac: Any?, _ p: Any?, _ fx_2: Any?, _ rt0: Any?, _ nc: Any?, _ sar3m: Any?, _ cm: Any?, _ okCm: Any?) -> Any? {
     let w = (xaAirVOpTag(av) == "var" ? sar3m[xaAirVOpArg1(av)] : nil)
-    if (w == nil ||
-        !((fx_2.index(forKey: w) != nil) ||
-            ((rt0.index(forKey: w) != nil) && !(nc.index(forKey: p) != nil)))) {
+    let fxp = (w != nil && (fx_2.index(forKey: w) != nil))
+    if (w == nil || !(fxp != nil || ((rt0.index(forKey: w) != nil) && !(nc.index(forKey: p) != nil)))) {
         return nil
     } else if xaAirVOpTag(ac) == "imm-i" {
         let c = xaAirVOpArg1(ac)
-        if (numberp(c) && !f64p(c) && !(c == 0) && (c % 8) == 0) {
+        if (numberp(c) && !f64p(c) && !(c == 0) && (fxp != nil || !(c == 8)) && (c % 8) == 0) {
             return [w, ["imm-i", c / 8], nil]
         } else {
             return nil
@@ -4195,7 +4201,7 @@ private func xaAirLR1wSmPair(_ av: Any?, _ ac: Any?, _ p: Any?, _ fx_2: Any?, _ 
         let kn = xaAirVOpArg1(ac)
         let c = (kn == w ? nil : cm[kn])
         let c8 = (c == nil ? 0 : c / 8)
-        if c == nil {
+        if (c == nil || (!(fxp != nil) && c == 8)) {
             return nil
         } else if (c8 >= -2147483648 && c8 <= 2147483647) {
             return [w, ["imm-i", c8], kn]

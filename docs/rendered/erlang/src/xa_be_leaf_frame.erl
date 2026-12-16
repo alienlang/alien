@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 187 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 184 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_leaf_bail_lbl/1, xa_be_leaf_bail_pair/2, xa_be_leaf_bail_any_p/2, xa_be_leaf_merge_ro_bail/5, xa_be_leaf_ro_err_mir_lbls/2, xa_be_leaf_ro_err_mir_loop/4, xa_be_leaf_fast_lbl/1, xa_be_leaf_slow_lbl/1, xa_be_leaf_ctx_data_map/2, xa_be_leaf_nojt_fn/2, xa_be_leaf_nojt_arms/5, xa_be_leaf_nojt_bmap/3, xa_be_leaf_nojt_succs/1, xa_be_leaf_nojt_reach_p/5, xa_be_leaf_nojt_p/1, xa_be_leaf_nojt_max_arms/0, xa_be_leaf_nojt_jinfo/2, xa_be_leaf_ctx_of/1, xa_be_leaf_last_lbl/3, xa_be_x64_leaf_bail_lower/2, xa_be_a64_leaf_bail_lower/2, xa_be_leaf_tag_div/7, xa_be_leaf_tag_seg/4, xa_be_leaf_tag_seg_acc/5, xa_be_leaf_op_tag_loc/2, xa_be_x64_leaf_tag_div/9, xa_be_a64_leaf_tag_div/9, xa_be_leaf_div_tag_p/1, xa_be_leaf_keep_div_tag/2, xa_be_leaf_strip_div_tags/2, xa_be_leaf_last/1, xa_be_leaf_butlast/1, xa_be_leaf_mk_desc/7, xa_be_leaf_desc_isa/1, xa_be_leaf_desc_abi/1, xa_be_leaf_desc_framed_p/1, xa_be_leaf_desc_raw_p/1, xa_be_leaf_desc_cs/1, xa_be_leaf_desc_n/1, xa_be_leaf_desc_saves/1, xa_be_leaf_frameless_desc/2, xa_be_leaf_align16/1, xa_be_leaf_save_slots/3, xa_be_leaf_c_abi_plan/1, xa_be_leaf_cls_has_stack_p/1, xa_be_leaf_cls_reg_counts/3, xa_be_x64_leaf_mk_desc_ex/6, xa_be_a64_leaf_mk_desc_ex/5, xa_be_leaf_uniq_p/2, xa_be_leaf_saves_ok_p/5, xa_be_leaf_cs_allowed/2, xa_be_leaf_subset_p/2, xa_be_leaf_desc_ok_p/2, xa_be_x64_leaf_arg_regs/6, xa_be_x64_leaf_slot_moves/3, xa_be_x64_leaf_prologue/1, xa_be_x64_leaf_push_list/2, xa_be_x64_leaf_epilogue/2, xa_be_x64_leaf_pop_rev/2, xa_be_x64_leaf_bail_stub/2, xa_be_x64_leaf_frame_rets/3, xa_be_x64_leaf_fast_body/5, xa_be_x64_leaf_rmask/2, xa_be_x64_leaf_rbit/2, xa_be_x64_leaf_rbits/4, xa_be_x64_leaf_xmms_ok_p/3, xa_be_x64_leaf_i32_p/1, xa_be_x64_leaf_idx_disp/1, xa_be_x64_leaf_idx_ok_p/1, xa_be_x64_leaf_mo_ro/1, xa_be_leaf_mm_ffi_p/1, xa_be_leaf_mm_al_sz/1, xa_be_leaf_mm_ro_only_p/1, xa_be_x64_leaf_mir_regs/5, xa_be_x64_leaf_spill_p/2, xa_be_x64_leaf_stk_p/3, xa_be_x64_leaf_mir_mem_regs/5, xa_be_x64_leaf_u_succs/4, xa_be_x64_leaf_u_reach/6, xa_be_x64_leaf_u_emit_insts/8, xa_be_x64_leaf_u_emit_blks/8, xa_be_leaf_bail_refs/3, xa_be_leaf_used_cs/3, xa_be_x64_leaf_ra_unframe/1, xa_be_x64_leaf_unframe_exits/2, xa_be_x64_leaf_remap_spills/3, xa_be_x64_leaf_min_neg_rbp/2, xa_be_x64_leaf_uses_rbp_off_p/2, xa_be_leaf_stk_desc_matches_cls_p/3, xa_be_leaf_stk_has_gpr_p/2, xa_be_leaf_promo_find_load/6, xa_be_leaf_promo_skip_conv/4, xa_be_leaf_promo_fp_load_p/2, xa_be_leaf_promo_priv_store_p/2, xa_be_leaf_promo_step/3, xa_be_leaf_promo_walk/8, xa_be_leaf_promo_forwarded_p/7, xa_be_leaf_remap_stk_desc_body_ex/6, xa_be_leaf_remap_stk_desc_loop/10, xa_be_leaf_prov_tracked_p/1, xa_be_leaf_prov_ovlp_spill_p/4, xa_be_leaf_prov_mem_ok_p/6, xa_be_leaf_prov_idx_ok_p/8, xa_be_leaf_prov_off/2, xa_be_leaf_prov_comb/4, xa_be_leaf_prov_set/3, xa_be_leaf_prov_clr_spills/4, xa_be_leaf_prov_reads_tr_p/4, xa_be_leaf_x64_gw/1, xa_be_leaf_prov_kill_ws/3, xa_be_leaf_prov_kill/3, xa_be_leaf_prov_meet_val/2, xa_be_leaf_prov_meet_ks/4, xa_be_leaf_prov_meet/2, xa_be_leaf_prov_eq_p/2, xa_be_leaf_prov_eq_ks/3, xa_be_leaf_x64_mem_sz/1, xa_be_leaf_x64_sib_sc/2, xa_be_leaf_prov_step_x64/5, xa_be_leaf_prov_step_a64/6, xa_be_leaf_prov_walk/10, xa_be_leaf_prov_map/6, xa_be_leaf_mir_mem_prov_ok_p/6, xa_be_x64_leaf_clone_u_ex/9, xa_be_leaf_c_params_ok_p/1, xa_be_x64_leaf_u_sig_p/3, xa_be_x64_leaf_cabi_split/9, xa_be_x64_leaf_cabi_load_stk/3, xa_be_x64_emit_entry_params_leaf_c_abi/9, xa_be_x64_leaf_param_homes/5, xa_be_x64_leaf_param_homes_loop/8, xa_be_x64_leaf_arg_regs_cls/3, xa_be_x64_leaf_fix_regs_cls/4, xa_be_leaf_cnt_tag61/2, xa_be_x64_leaf_chk_cls/5, xa_be_x64_leaf_chk_cls_loop/6, xa_be_x64_leaf_tag_cls/4, xa_be_x64_leaf_ra_tgt_cs/1, xa_be_x64_leaf_u_compile_plan/6, xa_be_leaf_fn_has_op_p/2, xa_be_leaf_has_op_blks/3, xa_be_leaf_has_op_insts/3, xa_be_leaf_mem_ok_p/2, xa_be_leaf_fn_alloca_bytes/1, xa_be_leaf_al_blks/4, xa_be_leaf_mem_mode/3, xa_be_leaf_addr_tag_p/1, xa_be_x64_leaf_u_clone_checked_ex/9, xa_be_x64_leaf_u_try/4, xa_be_x64_leaf_u_try_fin/5, xa_be_x64_leaf_u_try_plain/1, xa_be_x64_leaf_u_try_opt/5, xa_be_x64_leaf_u_try_opt_u/6, xa_be_leaf_win64_t2_p/1, xa_be_x64_leaf_u_assemble/6, xa_be_x64_leaf_final_ok_p/4, xa_be_leaf_mir_max/0, xa_be_leaf_mir_cap_ok_p/2, xa_be_leaf_prefix_eq_p/3, xa_be_x64_leaf_final_scan/7, xa_be_x64_leaf_emit_tramp3/8, xa_be_x64_leaf_g_early/3, xa_obj_x64_leaf_fast_p/1, xa_obj_x64_unw_has_alloc_p/1, xa_obj_x64_leaf_unw_close/6, xa_be_x64_leaf_code_pushes/3, xa_be_x64_leaf_code_alloc/1, xa_be_x64_leaf_code_alloc_at/2, xa_be_x64_leaf_epi_indep_p/4, xa_be_x64_leaf_epi_pops_p/4, xa_be_leaf_zc_rt_target/2, xa_be_leaf_zc_crypto_match/3, xa_be_x64_leaf_zc_tramp_try/4]).
+-export([xa_be_leaf_bail_lbl/1, xa_be_leaf_bail_pair/2, xa_be_leaf_bail_any_p/2, xa_be_leaf_merge_ro_bail/5, xa_be_leaf_fast_lbl/1, xa_be_leaf_slow_lbl/1, xa_be_leaf_ctx_data_map/2, xa_be_leaf_nojt_fn/2, xa_be_leaf_nojt_arms/5, xa_be_leaf_nojt_bmap/3, xa_be_leaf_nojt_succs/1, xa_be_leaf_nojt_reach_p/5, xa_be_leaf_nojt_p/1, xa_be_leaf_nojt_max_arms/0, xa_be_leaf_nojt_jinfo/2, xa_be_leaf_ctx_of/1, xa_be_x64_leaf_bail_lower/3, xa_be_a64_leaf_bail_lower/3, xa_be_leaf_tag_div/7, xa_be_leaf_tag_seg/4, xa_be_leaf_tag_seg_acc/5, xa_be_leaf_op_tag_loc/2, xa_be_x64_leaf_tag_div/9, xa_be_a64_leaf_tag_div/9, xa_be_leaf_div_tag_p/1, xa_be_leaf_keep_div_tag/2, xa_be_leaf_strip_div_tags/2, xa_be_leaf_last/1, xa_be_leaf_butlast/1, xa_be_leaf_mk_desc/7, xa_be_leaf_desc_isa/1, xa_be_leaf_desc_abi/1, xa_be_leaf_desc_framed_p/1, xa_be_leaf_desc_raw_p/1, xa_be_leaf_desc_cs/1, xa_be_leaf_desc_n/1, xa_be_leaf_desc_saves/1, xa_be_leaf_frameless_desc/2, xa_be_leaf_align16/1, xa_be_leaf_save_slots/3, xa_be_leaf_c_abi_plan/1, xa_be_leaf_cls_has_stack_p/1, xa_be_leaf_cls_reg_counts/3, xa_be_x64_leaf_mk_desc_ex/6, xa_be_a64_leaf_mk_desc_ex/5, xa_be_leaf_uniq_p/2, xa_be_leaf_saves_ok_p/5, xa_be_leaf_cs_allowed/2, xa_be_leaf_subset_p/2, xa_be_leaf_desc_ok_p/2, xa_be_x64_leaf_arg_regs/6, xa_be_x64_leaf_slot_moves/3, xa_be_x64_leaf_prologue/1, xa_be_x64_leaf_push_list/2, xa_be_x64_leaf_epilogue/2, xa_be_x64_leaf_pop_rev/2, xa_be_x64_leaf_bail_stub/2, xa_be_x64_leaf_frame_rets/3, xa_be_x64_leaf_fast_body/5, xa_be_x64_leaf_rmask/2, xa_be_x64_leaf_rbit/2, xa_be_x64_leaf_rbits/4, xa_be_x64_leaf_xmms_ok_p/3, xa_be_x64_leaf_i32_p/1, xa_be_x64_leaf_idx_disp/1, xa_be_x64_leaf_idx_ok_p/1, xa_be_x64_leaf_mo_ro/1, xa_be_leaf_mm_ffi_p/1, xa_be_leaf_mm_al_sz/1, xa_be_leaf_mm_ro_only_p/1, xa_be_x64_leaf_mir_regs/5, xa_be_x64_leaf_spill_p/2, xa_be_x64_leaf_stk_p/3, xa_be_x64_leaf_mir_mem_regs/5, xa_be_x64_leaf_u_succs/4, xa_be_x64_leaf_u_reach/6, xa_be_x64_leaf_u_emit_insts/8, xa_be_x64_leaf_u_emit_blks/8, xa_be_leaf_bail_refs/3, xa_be_leaf_used_cs/3, xa_be_x64_leaf_ra_unframe/1, xa_be_x64_leaf_unframe_exits/2, xa_be_x64_leaf_remap_spills/3, xa_be_x64_leaf_min_neg_rbp/2, xa_be_x64_leaf_uses_rbp_off_p/2, xa_be_leaf_stk_desc_matches_cls_p/3, xa_be_leaf_stk_has_gpr_p/2, xa_be_leaf_promo_find_load/6, xa_be_leaf_promo_skip_conv/4, xa_be_leaf_promo_fp_load_p/2, xa_be_leaf_promo_priv_store_p/2, xa_be_leaf_promo_step/3, xa_be_leaf_promo_walk/8, xa_be_leaf_promo_forwarded_p/7, xa_be_leaf_remap_stk_desc_body_ex/6, xa_be_leaf_remap_stk_desc_loop/10, xa_be_leaf_prov_tracked_p/1, xa_be_leaf_prov_ovlp_spill_p/4, xa_be_leaf_prov_mem_ok_p/6, xa_be_leaf_prov_idx_ok_p/8, xa_be_leaf_prov_off/2, xa_be_leaf_prov_comb/4, xa_be_leaf_prov_set/3, xa_be_leaf_prov_clr_spills/4, xa_be_leaf_prov_reads_tr_p/4, xa_be_leaf_x64_gw/1, xa_be_leaf_prov_kill_ws/3, xa_be_leaf_prov_kill/3, xa_be_leaf_prov_meet_val/2, xa_be_leaf_prov_meet_ks/4, xa_be_leaf_prov_meet/2, xa_be_leaf_prov_eq_p/2, xa_be_leaf_prov_eq_ks/3, xa_be_leaf_x64_mem_sz/1, xa_be_leaf_x64_sib_sc/2, xa_be_leaf_prov_step_x64/5, xa_be_leaf_prov_step_a64/6, xa_be_leaf_prov_walk/10, xa_be_leaf_prov_map/6, xa_be_leaf_mir_mem_prov_ok_p/6, xa_be_x64_leaf_clone_u_ex/9, xa_be_leaf_c_params_ok_p/1, xa_be_x64_leaf_u_sig_p/3, xa_be_x64_leaf_cabi_split/9, xa_be_x64_leaf_cabi_load_stk/3, xa_be_x64_emit_entry_params_leaf_c_abi/9, xa_be_x64_leaf_param_homes/5, xa_be_x64_leaf_param_homes_loop/8, xa_be_x64_leaf_arg_regs_cls/3, xa_be_x64_leaf_fix_regs_cls/4, xa_be_leaf_cnt_tag61/2, xa_be_x64_leaf_chk_cls/5, xa_be_x64_leaf_chk_cls_loop/6, xa_be_x64_leaf_tag_cls/4, xa_be_x64_leaf_ra_tgt_cs/1, xa_be_x64_leaf_u_compile_plan/6, xa_be_leaf_fn_has_op_p/2, xa_be_leaf_has_op_blks/3, xa_be_leaf_has_op_insts/3, xa_be_leaf_mem_ok_p/2, xa_be_leaf_fn_alloca_bytes/1, xa_be_leaf_al_blks/4, xa_be_leaf_mem_mode/3, xa_be_leaf_addr_tag_p/1, xa_be_x64_leaf_u_clone_checked_ex/9, xa_be_x64_leaf_u_try/4, xa_be_x64_leaf_u_try_fin/5, xa_be_x64_leaf_u_try_plain/1, xa_be_x64_leaf_u_try_opt/5, xa_be_x64_leaf_u_try_opt_u/6, xa_be_leaf_win64_t2_p/1, xa_be_x64_leaf_u_assemble/6, xa_be_x64_leaf_final_ok_p/4, xa_be_leaf_mir_max/0, xa_be_leaf_mir_cap_ok_p/2, xa_be_leaf_prefix_eq_p/3, xa_be_x64_leaf_final_scan/7, xa_be_x64_leaf_emit_tramp3/8, xa_be_x64_leaf_g_early/3, xa_obj_x64_leaf_fast_p/1, xa_obj_x64_unw_has_alloc_p/1, xa_obj_x64_leaf_unw_close/6, xa_be_x64_leaf_code_pushes/3, xa_be_x64_leaf_code_alloc/1, xa_be_x64_leaf_code_alloc_at/2, xa_be_x64_leaf_epi_indep_p/4, xa_be_x64_leaf_epi_pops_p/4, xa_be_leaf_zc_rt_target/2, xa_be_leaf_zc_crypto_match/3, xa_be_x64_leaf_zc_tramp_try/4]).
 
 %% Private bailout label of export c-sym (a dot label: never a symbol).
 xa_be_leaf_bail_lbl(CSym) ->
@@ -57,34 +57,6 @@ xa_be_leaf_merge_ro_bail(Xs, Isa, Bail, RoBail, Acc) ->
                 end
             end,
             xa_be_leaf_merge_ro_bail(al_cdr(Xs), Isa, Bail, RoBail, al_cons(Ins1, Acc))
-    end.
-
-%% Map AIR `R8e` block names in `blks` to their reserved MIR block label ids (`1 + bid` on fresh `(xa-cmod-new)`).
-xa_be_leaf_ro_err_mir_lbls(Lfn, Blks) ->
-    case (not is_map(Blks)) of
-        true -> nil;
-        false ->
-            Bs = xa_air_fn_blocks(Lfn),
-            M = xa_be_leaf_ro_err_mir_loop(Bs, 0, Blks, #{}),
-            case (al_len(M) > 0) of
-                true -> al_cons(xa_air_v_nblks(Bs), M);
-                false -> nil
-            end
-    end.
-
-xa_be_leaf_ro_err_mir_loop(Bs, I, Blks, Acc) ->
-    case (I >= xa_air_v_nblks(Bs)) of
-        true -> Acc;
-        false ->
-            xa_be_leaf_ro_err_mir_loop(
-                Bs,
-                al_wrap((I + 1)),
-                Blks,
-                case maps:is_key(xa_air_blk_name(xa_air_v_blk_at(Bs, I)), Blks) of
-                    true -> al_put(Acc, al_wrap((1 + I)), true);
-                    false -> Acc
-                end
-            )
     end.
 
 %% Local non-dot fast-body symbol of export c-sym.
@@ -221,7 +193,7 @@ xa_be_leaf_nojt_jinfo(Nojt, Ji) ->
         false -> Ji
     end.
 
-%% The clone context `#(leaf-ctx c-sym bail-lbl plan [ro-bail-lbl ro-lbls])` carried by data-map, or nil outside a clone compile.
+%% The clone context `#(leaf-ctx c-sym bail-lbl plan [ro-bail-lbl ro-err-blks])` carried by data-map, or nil outside a clone compile.
 xa_be_leaf_ctx_of(DataMap) ->
     case (is_map(DataMap) andalso maps:is_key('xa-leaf-clone-ctx', DataMap)) of
         true ->
@@ -236,58 +208,36 @@ xa_be_leaf_ctx_of(DataMap) ->
         false -> nil
     end.
 
-%% Nearest preceding reserved block label in `[1, nblks]` from newest-first code list `xs` (for per-site `R8e`).
-xa_be_leaf_last_lbl(Xs, LblOp, Nblks) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> nil;
-        false -> case (al_pairp(al_car(Xs)) andalso
-            (al_car(al_car(Xs)) =:= LblOp) andalso
-            is_number(al_nth(1, al_car(Xs))) andalso
-            (al_nth(1, al_car(Xs)) >= 1) andalso
-            (al_nth(1, al_car(Xs)) =< Nblks)) of
-            true -> al_nth(1, al_car(Xs));
-            false -> xa_be_leaf_last_lbl(al_cdr(Xs), LblOp, Nblks)
-        end
-    end.
-
-%% Lower `(trap "leaf_bail")` on x86-64: routes verified per-site `R8e` blocks to `.Lleaf_bail_ro_<c-sym>` and
-%% every other bailout to strict `.Lleaf_bail_<c-sym>`, else errors outside a clone context.
-xa_be_x64_leaf_bail_lower(DataMap, St) ->
+%% Lower `(trap "leaf_bail")` on x86-64: routes verified per-site `R8e` AIR block names to `.Lleaf_bail_ro_<c-sym>`
+%% and every other bailout to strict `.Lleaf_bail_<c-sym>`, else errors outside a clone context.
+xa_be_x64_leaf_bail_lower(DataMap, Bname, St) ->
     C = xa_be_leaf_ctx_of(DataMap),
     case (C =:= nil orelse C =:= []) of
         true -> error("x86-64: (trap \"leaf_bail\") lowered outside an explicit internal leaf clone context");
         false ->
-            Rl = case (al_len(C) >= 6) of
+            Rb = case (al_len(C) >= 6) of
                 true -> al_at(C, 5);
                 false -> nil
             end,
-            Cur = case (is_list(Rl) andalso Rl =/= []) of
-                true -> xa_be_leaf_last_lbl(al_car(St), 0, al_car(Rl));
-                false -> nil
-            end,
-            Tgt = case (al_truthy(Cur) andalso maps:is_key(Cur, al_cdr(Rl))) of
+            Tgt = case (is_map(Rb) andalso is_list(Bname) andalso maps:is_key(Bname, Rb)) of
                 true -> al_at(C, 4);
                 false -> al_at(C, 2)
             end,
             xa_be_x64_emit([7, Tgt], St)
     end.
 
-%% Lower `(trap "leaf_bail")` on AArch64: routes verified per-site `R8e` blocks to `.Lleaf_bail_ro_<c-sym>` and
-%% every other bailout to strict `.Lleaf_bail_<c-sym>`, else errors outside a clone context.
-xa_be_a64_leaf_bail_lower(DataMap, St) ->
+%% Lower `(trap "leaf_bail")` on AArch64: routes verified per-site `R8e` AIR block names to `.Lleaf_bail_ro_<c-sym>`
+%% and every other bailout to strict `.Lleaf_bail_<c-sym>`, else errors outside a clone context.
+xa_be_a64_leaf_bail_lower(DataMap, Bname, St) ->
     C = xa_be_leaf_ctx_of(DataMap),
     case (C =:= nil orelse C =:= []) of
         true -> error("aarch64: (trap \"leaf_bail\") lowered outside an explicit internal leaf clone context");
         false ->
-            Rl = case (al_len(C) >= 6) of
+            Rb = case (al_len(C) >= 6) of
                 true -> al_at(C, 5);
                 false -> nil
             end,
-            Cur = case (is_list(Rl) andalso Rl =/= []) of
-                true -> xa_be_leaf_last_lbl(al_car(St), lbl, al_car(Rl));
-                false -> nil
-            end,
-            Tgt = case (al_truthy(Cur) andalso maps:is_key(Cur, al_cdr(Rl))) of
+            Tgt = case (is_map(Rb) andalso is_list(Bname) andalso maps:is_key(Bname, Rb)) of
                 true -> al_at(C, 4);
                 false -> al_at(C, 2)
             end,
@@ -3690,7 +3640,7 @@ xa_be_x64_leaf_u_compile_plan(Lfn, Flbl, CSym, RaTgt, Td, Plan) ->
         false -> nil
     end,
     Fm = al_put(#{}, xa_air_fn_name(Lfn), [Flbl, ""]),
-    Dm0 = case (is_list(Rbl) andalso Rbl =/= []) of
+    Dm0 = case (is_map(Rbl) andalso (al_len(Rbl) > 0)) of
         true -> al_put(#{}, 'xa-leaf-clone-ctx', al_vec(['leaf-ctx', CSym, xa_be_leaf_bail_lbl(CSym), P0, (".Lleaf_bail_ro_" ++ CSym), Rbl]));
         false -> xa_be_leaf_ctx_data_map(CSym, P0)
     end,
@@ -3896,7 +3846,7 @@ xa_be_x64_leaf_u_clone_checked_ex(IrH, Flbl, CSym, Fixr, Win64P, CsP, MemP, Spil
                 nil,
                 -4096,
                 Fhi0,
-                nil,
+                Win64P,
                 true,
                 MemP,
                 0,
@@ -4026,13 +3976,13 @@ xa_be_x64_leaf_u_try_opt_u(D, Flbl, Idx, Td, UntagP, Pu) ->
         Mdata = xa_be_leaf_idx_mod_data(Idx),
         Ro = xa_be_leaf_md_ro(Mdata),
         RoNames = xa_be_leaf_fn_ro_lbls(Lfn, Mdata),
-        RoErrLbls = xa_be_leaf_ro_err_mir_lbls(Lfn, xa_be_leaf_wits_ro_err_blks(Wits)),
+        RoErrBlks = xa_be_leaf_wits_ro_err_blks(Wits),
         Plan0 = case al_truthy(HasStkP) of
             true -> al_vec(['leaf-c-abi', ClsList, Tags, Td0]);
             false -> nil
         end,
-        Plan = case ((is_list(RoNames) andalso RoNames =/= []) orelse (is_list(RoErrLbls) andalso RoErrLbls =/= [])) of
-            true -> ['plan-ro', Plan0, RoNames, Ro, RoErrLbls];
+        Plan = case ((is_list(RoNames) andalso RoNames =/= []) orelse is_map(RoErrBlks)) of
+            true -> ['plan-ro', Plan0, RoNames, Ro, RoErrBlks];
             false -> Plan0
         end,
         Eps = xa_be_leaf_entry_params(Params, Tags),

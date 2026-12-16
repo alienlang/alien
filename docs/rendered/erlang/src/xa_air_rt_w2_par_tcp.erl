@@ -324,7 +324,7 @@ xa_air_rt_w2p_xfer_g_2() ->
                 ],
                 [
                     'if',
-                    ['==', cap, 32],
+                    ['and', ['==', cap, 32], ['!=', [load, i64, stp, 104], 0]],
                     [
                         progn,
                         ['$x10', ncap, 512, nt, [load, i64, stp, 104]],
@@ -1223,398 +1223,500 @@ xa_air_rt_w2p_xfer_g_5() ->
 %% Compact Wave 2 parallel transfer routines (part 6).
 % local
 xa_air_rt_w2p_xfer_g_6() ->
-    [[
-        routine,
-        "rt_w2p_xfer_pack_opt",
-        [[v, val], [allow_small, i64]],
-        '->',
-        [i64, i64],
-        [attrs, noguard],
-        ['if', ['!=', [call, "rt_ext_bytes_prescan_no_host_chk", ['val->i64', v]], 0], [ret, 0, 4]],
+    [
         [
-            '$x8',
-            [
-                vw,
-                ['val->i64', v],
-                vtg,
-                ['and', vw, 7],
-                poa,
-                ['if', ['!=', allow_small, 0], [call, "rt_w2p_poa_state"], 0]
-            ],
-            [
-                'if',
-                ['or', ['==', vtg, 0], ['==', ['and', vtg, 3], 3]],
-                [
-                    '$x9',
-                    [msg0, [call, "rt_w2p_xf_small_msg", poa, allow_small, 24]],
-                    ['$x13', msg0, [ret, 0, 2]],
-                    ['let', [[mp, ptr, ['i64->ptr', msg0]]], ['$x3', mp, 16, 24, 24, vw, 32, 0, 40, 0], [ret, msg0, 0]]
-                ]
-            ],
+            routine,
+            "rt_w2p_xfer_pack_opt",
+            [[v, val], [allow_small, i64]],
+            '->',
+            [i64, i64],
+            [attrs, noguard],
+            ['if', ['!=', [call, "rt_ext_bytes_prescan_no_host_chk", ['val->i64', v]], 0], [ret, 0, 4]],
             [
                 '$x8',
                 [
-                    vobj,
-                    ['-', vw, vtg],
-                    vhdr,
-                    [load, i64, ['i64->ptr', vobj], 0],
-                    vsub,
-                    ['and', vhdr, 248],
-                    vtotb,
-                    [shr, vhdr, 8]
+                    vw,
+                    ['val->i64', v],
+                    vtg,
+                    ['and', vw, 7],
+                    poa,
+                    ['if', ['!=', allow_small, 0], [call, "rt_w2p_poa_state"], 0]
                 ],
                 [
                     'if',
-                    [
-                        'and',
-                        ['==', ['and', vhdr, 1799], 0],
-                        ['u>=', vtotb, 16],
-                        ['u<=', vtotb, 4048],
-                        [
-                            'or',
-                            ['==', vsub, 16],
-                            ['==', vsub, 72],
-                            ['==', vsub, 216],
-                            ['==', vsub, 48],
-                            ['==', vsub, 56],
-                            ['==', vsub, 88],
-                            ['==', vsub, 136],
-                            ['==', vsub, 184],
-                            ['==', vsub, 248]
-                        ]
-                    ],
+                    ['or', ['==', vtg, 0], ['==', ['and', vtg, 3], 3]],
                     [
                         '$x9',
-                        [msg1, [call, "rt_w2p_xf_small_msg", poa, allow_small, ['+', 24, vtotb]]],
-                        ['$x13', msg1, [ret, 0, 2]],
-                        [
-                            'let',
-                            [[mp, ptr, ['i64->ptr', msg1]]],
-                            [memcpy, ['i64->ptr', ['+', msg1, 48]], ['i64->ptr', vobj], vtotb],
-                            ['$x3', mp, 16, ['+', 24, vtotb], 24, ['or', vtg, -9223372036854775808], 32, vtotb, 40, 0],
-                            [ret, msg1, 0]
-                        ]
+                        [msg0, [call, "rt_w2p_xf_small_msg", poa, allow_small, 24]],
+                        ['$x13', msg0, [ret, 0, 2]],
+                        ['let', [[mp, ptr, ['i64->ptr', msg0]]], ['$x3', mp, 16, 24, 24, vw, 32, 0, 40, 0], [ret, msg0, 0]]
                     ]
                 ],
                 [
-                    '$x16',
+                    '$x8',
                     [
-                        'and',
-                        ['==', ['and', vhdr, 1799], 0],
-                        ['u>', vtotb, 4048],
-                        ['u<', vtotb, 1048576],
-                        [
-                            'or',
-                            ['==', vsub, 16],
-                            ['==', vsub, 56],
-                            ['==', vsub, 88],
-                            ['==', vsub, 136],
-                            ['==', vsub, 184],
-                            ['==', vsub, 248]
-                        ]
+                        vobj,
+                        ['-', vw, vtg],
+                        vhdr,
+                        [load, i64, ['i64->ptr', vobj], 0],
+                        vsub,
+                        ['and', vhdr, 248],
+                        vtotb,
+                        [shr, vhdr, 8]
                     ],
-                    "rt_w2p_xf_pack_medium",
-                    vobj,
-                    vtg,
-                    vtotb,
-                    poa
-                ],
-                [
-                    'if',
-                    [
-                        'and',
-                        ['==', vtg, 5],
-                        ['==', vsub, 104],
-                        ['==', ['and', vhdr, 1799], 0],
-                        ['u>=', vtotb, 16],
-                        ['u<=', vtotb, 4048]
-                    ],
-                    [
-                        '$x8',
-                        [vlen, [load, i64, ['i64->ptr', vobj], 8], fe, ['+', 16, [shl, vlen, 3]]],
-                        [
-                            'if',
-                            ['u<=', fe, vtotb],
-                            [
-                                '$x9',
-                                [f, 16, all_imm, 1],
-                                [
-                                    while,
-                                    ['u<', f, fe],
-                                    [
-                                        '$x9',
-                                        [el, ['$x6', vobj, f]],
-                                        [
-                                            '$x11',
-                                            ['not', ['or', ['==', ['and', el, 7], 0], ['and', ['>=', el, 0], ['==', ['and', el, 3], 3]]]],
-                                            ['set!', all_imm, 0],
-                                            [break]
-                                        ]
-                                    ],
-                                    ['$x23', f, 8]
-                                ],
-                                [
-                                    '$x12',
-                                    all_imm,
-                                    [
-                                        '$x9',
-                                        [msg2, [call, "rt_w2p_xf_small_msg", poa, allow_small, ['+', 24, vtotb]]],
-                                        ['$x13', msg2, [ret, 0, 2]],
-                                        [
-                                            'let',
-                                            [[mp, ptr, ['i64->ptr', msg2]]],
-                                            [memcpy, ['i64->ptr', ['+', msg2, 48]], ['i64->ptr', vobj], vtotb],
-                                            ['$x3', mp, 16, ['+', 24, vtotb], 24, ['or', vtg, -9223372036854775808], 32, vtotb, 40, 0],
-                                            [ret, msg2, 0]
-                                        ]
-                                    ]
-                                ]
-                            ]
-                        ]
-                    ]
-                ]
-            ]
-        ],
-        [
-            'let*',
-            [
-                [
-                    '$x2',
-                    st,
-                    ['ptr->i64', [alloca, 120]],
-                    sbuf,
-                    ['ptr->i64', [alloca, 4096]],
-                    sht0,
-                    ['ptr->i64', [alloca, 512]],
-                    sht1,
-                    ['ptr->i64', [alloca, 8192]],
-                    sref,
-                    ['ptr->i64', [alloca, 256]]
-                ],
-                [stp, ptr, ['i64->ptr', st]],
-                ['$x2', root, 0, scan, 0]
-            ],
-            [
-                '$x3',
-                stp,
-                0,
-                sbuf,
-                8,
-                4096,
-                16,
-                0,
-                24,
-                sht0,
-                32,
-                32,
-                40,
-                0,
-                48,
-                0,
-                56,
-                0,
-                64,
-                0,
-                72,
-                sref,
-                80,
-                32,
-                88,
-                0,
-                96,
-                0,
-                104,
-                sht1,
-                112,
-                0
-            ],
-            ['call-void', "rt_w2p_zero_qwords", sht0, 256],
-            ['set!', root, [call, "rt_w2p_xf_val", st, ['val->i64', v]]],
-            [
-                while,
-                ['and', ['==', ['$x6', st, 48], 0], ['u<', scan, ['$x6', st, 16]]],
-                [
-                    'let-mv',
-                    [[next_scan, i64], [field, i64]],
-                    [call, "rt_w2p_xf_pack_loop", st, scan],
-                    ['set!', scan, next_scan],
-                    [
-                        '$x12',
-                        field,
-                        [
-                            '$x8',
-                            [obj_p, ['$x40', [load, i64, ['i64->ptr', st], 0], 48, scan], totb, [shr, ['$x6', obj_p, 0], 8]],
-                            [
-                                'let-mv',
-                                [[fs, i64], [fe, i64]],
-                                [call, "rt_w2p_xf_fields", obj_p],
-                                [
-                                    '$x9',
-                                    [f, field],
-                                    [
-                                        while,
-                                        ['and', ['==', ['$x6', st, 48], 0], ['u<', f, fe]],
-                                        [
-                                            '$x8',
-                                            [fa, ['$x40', ['+', [load, i64, ['i64->ptr', st], 0], 48], scan, f], fw, ['$x6', fa, 0]],
-                                            [
-                                                'if',
-                                                ['and', ['>', fw, 0], ['!=', ['and', fw, 7], 0], ['!=', ['and', fw, 3], 3]],
-                                                [
-                                                    '$x9',
-                                                    [nw, [call, "rt_w2p_xf_val", st, fw]],
-                                                    [store, i64, ['i64->ptr', ['$x40', ['+', [load, i64, ['i64->ptr', st], 0], 48], scan, f]], 0, nw]
-                                                ]
-                                            ]
-                                        ],
-                                        ['$x23', f, 8]
-                                    ]
-                                ]
-                            ],
-                            ['set!', scan, ['+', scan, totb]]
-                        ]
-                    ]
-                ]
-            ],
-            [
-                'if',
-                ['and', ['==', ['$x6', st, 48], 0], ['or', ['!=', ['$x6', st, 56], 0], ['!=', ['$x6', st, 112], 0]]],
-                [call, "rt_w2p_xf_reserve", st, [shl, ['$x6', st, 88], 3]]
-            ],
-            [
-                '$x8',
-                [
-                    status,
-                    ['$x6', st, 48],
-                    used,
-                    ['$x6', st, 16],
-                    nref,
-                    ['$x6', st, 88],
-                    plen,
-                    ['+', ['+', 24, used], [shl, nref, 3]],
-                    need,
-                    ['and', ['+', plen, 4119], -4096],
-                    msg,
                     [
                         'if',
                         [
                             'and',
-                            ['==', status, 0],
-                            ['==', nref, 0],
-                            ['!=', allow_small, 0],
-                            ['or', ['==', ['$x6', st, 56], 0], ['u<=', plen, 262144]]
+                            ['==', ['and', vhdr, 1799], 0],
+                            ['u>=', vtotb, 16],
+                            ['u<=', vtotb, 4048],
+                            [
+                                'or',
+                                ['==', vsub, 16],
+                                ['==', vsub, 72],
+                                ['==', vsub, 216],
+                                ['==', vsub, 48],
+                                ['==', vsub, 56],
+                                ['==', vsub, 88],
+                                ['==', vsub, 136],
+                                ['==', vsub, 184],
+                                ['==', vsub, 248]
+                            ]
                         ],
-                        [call, "rt_w2p_poa_alloc", [call, "rt_w2p_poa_state"], ['+', 24, plen]],
-                        0
-                    ]
-                ],
-                [
-                    '$x12',
-                    msg,
+                        [
+                            '$x9',
+                            [msg1, [call, "rt_w2p_xf_small_msg", poa, allow_small, ['+', 24, vtotb]]],
+                            ['$x13', msg1, [ret, 0, 2]],
+                            [
+                                'let',
+                                [[mp, ptr, ['i64->ptr', msg1]]],
+                                [memcpy, ['i64->ptr', ['+', msg1, 48]], ['i64->ptr', vobj], vtotb],
+                                ['$x3', mp, 16, ['+', 24, vtotb], 24, ['or', vtg, -9223372036854775808], 32, vtotb, 40, 0],
+                                [ret, msg1, 0]
+                            ]
+                        ]
+                    ],
                     [
-                        memcpy,
-                        ['i64->ptr', ['+', msg, 48]],
-                        ['i64->ptr', ['+', [load, i64, ['i64->ptr', st], 0], 48]],
-                        used
+                        '$x16',
+                        [
+                            'and',
+                            ['==', ['and', vhdr, 1799], 0],
+                            ['u>', vtotb, 4048],
+                            ['u<', vtotb, 1048576],
+                            [
+                                'or',
+                                ['==', vsub, 16],
+                                ['==', vsub, 56],
+                                ['==', vsub, 88],
+                                ['==', vsub, 136],
+                                ['==', vsub, 184],
+                                ['==', vsub, 248]
+                            ]
+                        ],
+                        "rt_w2p_xf_pack_medium",
+                        vobj,
+                        vtg,
+                        vtotb,
+                        poa
                     ],
                     [
                         'if',
-                        ['and', ['==', status, 0], ['!=', ['$x6', st, 56], 0]],
                         [
-                            '$x9',
-                            [cap, ['$x6', st, 8]],
-                            ['set!', msg, [load, i64, ['i64->ptr', st], 0]],
-                            [store, i64, ['i64->ptr', st], 56, 0],
-                            [
-                                '$x9',
-                                [keep, ['if', ['==', ['arch-id'], 1], ['and', ['+', need, 16383], -16384], need]],
-                                [
-                                    '$x11',
-                                    ['and', ['<', [call, "rt_w2p_xf_blk_cls", cap], 0], ['>=', ['-', cap, keep], 65536]],
-                                    ['sys-void', munmap, ['+', msg, keep], ['-', cap, keep]],
-                                    ['set!', cap, keep]
-                                ]
-                            ],
-                            ['$x3', ['i64->ptr', msg], 0, 0, 8, cap]
+                            'and',
+                            ['==', vtg, 5],
+                            ['==', vsub, 104],
+                            ['==', ['and', vhdr, 1799], 0],
+                            ['u>=', vtotb, 16],
+                            ['u<=', vtotb, 4048]
                         ],
                         [
-                            '$x13',
-                            status,
+                            '$x8',
+                            [vlen, [load, i64, ['i64->ptr', vobj], 8], fe, ['+', 16, [shl, vlen, 3]]],
                             [
-                                progn,
+                                'if',
+                                ['u<=', fe, vtotb],
                                 [
-                                    'set!',
-                                    msg,
+                                    '$x9',
+                                    [f, 16, all_imm, 1],
                                     [
-                                        'if',
-                                        ['and', ['!=', allow_small, 0], ['u<=', plen, 232]],
-                                        [call, "rt_w2p_smsg_alloc"],
-                                        [call, "rt_w2p_msg_alloc", plen]
-                                    ]
-                                ],
-                                [
-                                    '$x13',
-                                    msg,
-                                    ['set!', status, 2],
-                                    [
-                                        progn,
+                                        while,
+                                        ['u<', f, fe],
                                         [
-                                            '$x11',
-                                            ['>', need, ['if', ['==', ['arch-id'], 1], 16384, 4096]],
-                                            ['$x3', ['i64->ptr', msg], 0, 0, 8, need]
+                                            '$x9',
+                                            [el, ['$x6', vobj, f]],
+                                            [
+                                                '$x11',
+                                                ['not', ['or', ['==', ['and', el, 7], 0], ['and', ['>=', el, 0], ['==', ['and', el, 3], 3]]]],
+                                                ['set!', all_imm, 0],
+                                                [break]
+                                            ]
                                         ],
+                                        ['$x23', f, 8]
+                                    ],
+                                    [
+                                        '$x12',
+                                        all_imm,
                                         [
-                                            memcpy,
-                                            ['i64->ptr', ['+', msg, 48]],
-                                            ['i64->ptr', ['+', [load, i64, ['i64->ptr', st], 0], 48]],
-                                            used
+                                            '$x9',
+                                            [msg2, [call, "rt_w2p_xf_small_msg", poa, allow_small, ['+', 24, vtotb]]],
+                                            ['$x13', msg2, [ret, 0, 2]],
+                                            [
+                                                'let',
+                                                [[mp, ptr, ['i64->ptr', msg2]]],
+                                                [memcpy, ['i64->ptr', ['+', msg2, 48]], ['i64->ptr', vobj], vtotb],
+                                                ['$x3', mp, 16, ['+', 24, vtotb], 24, ['or', vtg, -9223372036854775808], 32, vtotb, 40, 0],
+                                                [ret, msg2, 0]
+                                            ]
                                         ]
                                     ]
                                 ]
                             ]
                         ]
                     ]
+                ]
+            ],
+            [
+                'let',
+                [[slim, i64, ['tc-load', 'stack-limit']]],
+                [
+                    'if',
+                    ['or', ['==', slim, 0], ['and', ['u<=', slim, -20481], ['u>', ['fp-get'], ['+', slim, 20480]]]],
+                    [tailcall, "rt_w2p_xf_pack_graph_big", v, allow_small],
+                    [tailcall, "rt_w2p_xf_pack_graph_small", v, allow_small]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2p_xf_pack_graph_big",
+            [[v, val], [allow_small, i64]],
+            '->',
+            [i64, i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [
+                        '$x2',
+                        st,
+                        ['ptr->i64', [alloca, 120]],
+                        sbuf,
+                        ['ptr->i64', [alloca, 4096]],
+                        sht0,
+                        ['ptr->i64', [alloca, 512]],
+                        sht1,
+                        ['ptr->i64', [alloca, 8192]],
+                        sref,
+                        ['ptr->i64', [alloca, 256]]
+                    ],
+                    [stp, ptr, ['i64->ptr', st]]
                 ],
                 [
-                    '$x13',
-                    status,
+                    '$x3',
+                    stp,
+                    0,
+                    sbuf,
+                    8,
+                    4096,
+                    16,
+                    0,
+                    24,
+                    sht0,
+                    32,
+                    32,
+                    40,
+                    0,
+                    48,
+                    0,
+                    56,
+                    0,
+                    64,
+                    0,
+                    72,
+                    sref,
+                    80,
+                    32,
+                    88,
+                    0,
+                    96,
+                    0,
+                    104,
+                    sht1,
+                    112,
+                    0
+                ],
+                [
+                    'let-mv',
+                    [[msg, i64], [status, i64]],
+                    [call, "rt_w2p_xf_pack_graph_run", v, allow_small, st],
+                    [ret, msg, status]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2p_xf_pack_graph_small",
+            [[v, val], [allow_small, i64]],
+            '->',
+            [i64, i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
                     [
-                        progn,
+                        '$x2',
+                        st,
+                        ['ptr->i64', [alloca, 120]],
+                        sbuf,
+                        ['ptr->i64', [alloca, 1024]],
+                        sht0,
+                        ['ptr->i64', [alloca, 512]],
+                        sref,
+                        ['ptr->i64', [alloca, 256]]
+                    ],
+                    [stp, ptr, ['i64->ptr', st]]
+                ],
+                [
+                    '$x3',
+                    stp,
+                    0,
+                    sbuf,
+                    8,
+                    1024,
+                    16,
+                    0,
+                    24,
+                    sht0,
+                    32,
+                    32,
+                    40,
+                    0,
+                    48,
+                    0,
+                    56,
+                    0,
+                    64,
+                    0,
+                    72,
+                    sref,
+                    80,
+                    32,
+                    88,
+                    0,
+                    96,
+                    0,
+                    104,
+                    0,
+                    112,
+                    0
+                ],
+                [
+                    'let-mv',
+                    [[msg, i64], [status, i64]],
+                    [call, "rt_w2p_xf_pack_graph_run", v, allow_small, st],
+                    [ret, msg, status]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2p_xf_pack_graph_run",
+            [[v, val], ['$x7', allow_small, st]],
+            '->',
+            [i64, i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [['$x2', root, 0, scan, 0]],
+                ['call-void', "rt_w2p_zero_qwords", ['$x6', st, 24], 256],
+                ['set!', root, [call, "rt_w2p_xf_val", st, ['val->i64', v]]],
+                [
+                    while,
+                    ['and', ['==', ['$x6', st, 48], 0], ['u<', scan, ['$x6', st, 16]]],
+                    [
+                        'let-mv',
+                        [[next_scan, i64], [field, i64]],
+                        [call, "rt_w2p_xf_pack_loop", st, scan],
+                        ['set!', scan, next_scan],
                         [
-                            '$x3',
-                            ['i64->ptr', msg],
-                            16,
-                            ['if', ['>', nref, 0], ['or', plen, 288230376151711744], plen],
-                            24,
-                            root,
-                            32,
-                            used,
-                            40,
-                            nref
+                            '$x12',
+                            field,
+                            [
+                                '$x8',
+                                [obj_p, ['$x40', [load, i64, ['i64->ptr', st], 0], 48, scan], totb, [shr, ['$x6', obj_p, 0], 8]],
+                                [
+                                    'let-mv',
+                                    [[fs, i64], [fe, i64]],
+                                    [call, "rt_w2p_xf_fields", obj_p],
+                                    [
+                                        '$x9',
+                                        [f, field],
+                                        [
+                                            while,
+                                            ['and', ['==', ['$x6', st, 48], 0], ['u<', f, fe]],
+                                            [
+                                                '$x8',
+                                                [fa, ['$x40', ['+', [load, i64, ['i64->ptr', st], 0], 48], scan, f], fw, ['$x6', fa, 0]],
+                                                [
+                                                    'if',
+                                                    ['and', ['>', fw, 0], ['!=', ['and', fw, 7], 0], ['!=', ['and', fw, 3], 3]],
+                                                    [
+                                                        '$x9',
+                                                        [nw, [call, "rt_w2p_xf_val", st, fw]],
+                                                        [store, i64, ['i64->ptr', ['$x40', ['+', [load, i64, ['i64->ptr', st], 0], 48], scan, f]], 0, nw]
+                                                    ]
+                                                ]
+                                            ],
+                                            ['$x23', f, 8]
+                                        ]
+                                    ]
+                                ],
+                                ['set!', scan, ['+', scan, totb]]
+                            ]
+                        ]
+                    ]
+                ],
+                [
+                    'if',
+                    ['and', ['==', ['$x6', st, 48], 0], ['or', ['!=', ['$x6', st, 56], 0], ['!=', ['$x6', st, 112], 0]]],
+                    [call, "rt_w2p_xf_reserve", st, [shl, ['$x6', st, 88], 3]]
+                ],
+                [
+                    '$x8',
+                    [
+                        status,
+                        ['$x6', st, 48],
+                        used,
+                        ['$x6', st, 16],
+                        nref,
+                        ['$x6', st, 88],
+                        plen,
+                        ['+', ['+', 24, used], [shl, nref, 3]],
+                        need,
+                        ['and', ['+', plen, 4119], -4096],
+                        msg,
+                        [
+                            'if',
+                            [
+                                'and',
+                                ['==', status, 0],
+                                ['==', nref, 0],
+                                ['!=', allow_small, 0],
+                                ['or', ['==', ['$x6', st, 56], 0], ['u<=', plen, 262144]]
+                            ],
+                            [call, "rt_w2p_poa_alloc", [call, "rt_w2p_poa_state"], ['+', 24, plen]],
+                            0
+                        ]
+                    ],
+                    [
+                        '$x12',
+                        msg,
+                        [
+                            memcpy,
+                            ['i64->ptr', ['+', msg, 48]],
+                            ['i64->ptr', ['+', [load, i64, ['i64->ptr', st], 0], 48]],
+                            used
                         ],
                         [
                             'if',
-                            ['>', nref, 0],
-                            [memcpy, ['i64->ptr', ['+', ['+', msg, 48], used]], ['i64->ptr', ['$x6', st, 72]], [shl, nref, 3]]
+                            ['and', ['==', status, 0], ['!=', ['$x6', st, 56], 0]],
+                            [
+                                '$x9',
+                                [cap, ['$x6', st, 8]],
+                                ['set!', msg, [load, i64, ['i64->ptr', st], 0]],
+                                [store, i64, ['i64->ptr', st], 56, 0],
+                                [
+                                    '$x9',
+                                    [keep, ['if', ['==', ['arch-id'], 1], ['and', ['+', need, 16383], -16384], need]],
+                                    [
+                                        '$x11',
+                                        ['and', ['<', [call, "rt_w2p_xf_blk_cls", cap], 0], ['>=', ['-', cap, keep], 65536]],
+                                        ['sys-void', munmap, ['+', msg, keep], ['-', cap, keep]],
+                                        ['set!', cap, keep]
+                                    ]
+                                ],
+                                ['$x3', ['i64->ptr', msg], 0, 0, 8, cap]
+                            ],
+                            [
+                                '$x13',
+                                status,
+                                [
+                                    progn,
+                                    [
+                                        'set!',
+                                        msg,
+                                        [
+                                            'if',
+                                            ['and', ['!=', allow_small, 0], ['u<=', plen, 232]],
+                                            [call, "rt_w2p_smsg_alloc"],
+                                            [call, "rt_w2p_msg_alloc", plen]
+                                        ]
+                                    ],
+                                    [
+                                        '$x13',
+                                        msg,
+                                        ['set!', status, 2],
+                                        [
+                                            progn,
+                                            [
+                                                '$x11',
+                                                ['>', need, ['if', ['==', ['arch-id'], 1], 16384, 4096]],
+                                                ['$x3', ['i64->ptr', msg], 0, 0, 8, need]
+                                            ],
+                                            [
+                                                memcpy,
+                                                ['i64->ptr', ['+', msg, 48]],
+                                                ['i64->ptr', ['+', [load, i64, ['i64->ptr', st], 0], 48]],
+                                                used
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ]
                         ]
                     ],
-                    ['call-void', "rt_w2p_xf_release_refs", ['$x6', st, 72], nref]
-                ],
-                [
-                    '$x12',
-                    ['$x6', st, 56],
-                    ['call-void', "rt_w2p_xf_blk_release", [load, i64, ['i64->ptr', st], 0], ['$x6', st, 8]]
-                ],
-                [
-                    '$x12',
-                    ['$x6', st, 64],
-                    ['call-void', "rt_w2p_xf_blk_release", ['$x6', st, 24], [shl, ['$x6', st, 32], 4]]
-                ],
-                ['$x12', ['$x6', st, 96], ['sys-void', munmap, ['$x6', st, 72], [shl, ['$x6', st, 80], 3]]],
-                [ret, msg, status]
+                    [
+                        '$x13',
+                        status,
+                        [
+                            progn,
+                            [
+                                '$x3',
+                                ['i64->ptr', msg],
+                                16,
+                                ['if', ['>', nref, 0], ['or', plen, 288230376151711744], plen],
+                                24,
+                                root,
+                                32,
+                                used,
+                                40,
+                                nref
+                            ],
+                            [
+                                'if',
+                                ['>', nref, 0],
+                                [memcpy, ['i64->ptr', ['+', ['+', msg, 48], used]], ['i64->ptr', ['$x6', st, 72]], [shl, nref, 3]]
+                            ]
+                        ],
+                        ['call-void', "rt_w2p_xf_release_refs", ['$x6', st, 72], nref]
+                    ],
+                    [
+                        '$x12',
+                        ['$x6', st, 56],
+                        ['call-void', "rt_w2p_xf_blk_release", [load, i64, ['i64->ptr', st], 0], ['$x6', st, 8]]
+                    ],
+                    [
+                        '$x12',
+                        ['$x6', st, 64],
+                        ['call-void', "rt_w2p_xf_blk_release", ['$x6', st, 24], [shl, ['$x6', st, 32], 4]]
+                    ],
+                    ['$x12', ['$x6', st, 96], ['sys-void', munmap, ['$x6', st, 72], [shl, ['$x6', st, 80], 3]]],
+                    [ret, msg, status]
+                ]
             ]
         ]
-    ]].
+    ].
 
 %% Compact Wave 2 parallel transfer routines (part 7).
 % local

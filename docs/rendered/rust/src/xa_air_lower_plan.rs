@@ -5257,14 +5257,16 @@ fn xa_air_l_r1w_cnt_b(blocks: Val, b: Val, nb: Val, watch: Val, cnt: Val) -> Val
     }
 }
 
-/// Collect vars with any use outside `xa-air-l-r1w-clears-p` (or in a terminator) across `blocks[b..nb)`.
+/// Collect vars with any use outside surviving `xa-air-l-r1w-clears-p` (excluding `l.and _ -8`, which A64 peephole may elide) or in a terminator.
 // local
 fn xa_air_l_r1w_nc_i(is: Val, j: Val, n: Val, nc: Val) -> Val {
     if (j >= n) {
         nc
     } else {
         let ins = al_vec_ref(is, j);
-        xa_air_l_r1w_nc_i(is, al_wrap((j + 1)), n, if al_truthy(&(xa_air_l_r1w_clears_p(ins))) {
+        xa_air_l_r1w_nc_i(is, al_wrap((j + 1)), n, if (al_truthy(&(xa_air_l_r1w_clears_p(ins))) &&
+                (!((xa_air_inst_op(ins).to_string() == "l.and") &&
+                    (xa_air_v_op_arg1(nth(1, xa_air_inst_args(ins))) == -8)))) {
             nc
         } else {
             xa_air_l_r1w_cnt_ops(xa_air_inst_args(ins), None, nc)
@@ -5285,15 +5287,20 @@ fn xa_air_l_r1w_nc_b(blocks: Val, b: Val, nb: Val, nc: Val) -> Val {
     }
 }
 
-/// If `av` is `(var sr)` (`sr -> w` in `sar3m`, `w` in `fx` or `rt0`+clear-only `p`) and `ac` is `8*c`, return `(list w new-c k)`.
+/// If `av` is `(var sr)` (`sr -> w` in `sar3m`, `w` in `fx` or `rt0`+clear-only `p`) and `ac` is `8*c` (`c != 1` for `rt0`-only), return `(list w new-c k)`.
 // local
 fn xa_air_l_r1w_sm_pair(av: Val, ac: Val, p: Val, fx: Val, rt0: Val, nc: Val, sar3m: Val, cm: Val, ok_cm: Val) -> Val {
     let w = (if al_eq(xa_air_v_op_tag(av), sym("var")) { sar3m.get(xa_air_v_op_arg1(av)) } else { None });
-    if (w.is_none() || (!(fx.contains_key(w) || (rt0.contains_key(w) && (!nc.contains_key(p)))))) {
+    let fxp = ((!w.is_none()) && fx.contains_key(w));
+    if (w.is_none() || (!(al_truthy(&(fxp)) || (rt0.contains_key(w) && (!nc.contains_key(p)))))) {
         None
     } else if al_eq(xa_air_v_op_tag(ac), sym("imm-i")) {
         let c = xa_air_v_op_arg1(ac);
-        if (numberp(c) && (!f64p(c)) && (!(c == 0)) && (al_mod(c, 8) == 0)) {
+        if (numberp(c) &&
+            (!f64p(c)) &&
+            (!(c == 0)) &&
+            (al_truthy(&(fxp)) || (!(c == 8))) &&
+            (al_mod(c, 8) == 0)) {
             vec![w, vec![sym("imm-i"), al_div(c, 8)], None]
         } else {
             None
@@ -5302,7 +5309,7 @@ fn xa_air_l_r1w_sm_pair(av: Val, ac: Val, p: Val, fx: Val, rt0: Val, nc: Val, sa
         let kn = xa_air_v_op_arg1(ac);
         let c = (if (kn == w) { None } else { cm.get(kn) });
         let c8 = (if c.is_none() { 0 } else { al_div(c, 8) });
-        if c.is_none() {
+        if (c.is_none() || ((!al_truthy(&(fxp))) && (c == 8))) {
             None
         } else if ((c8 >= -2147483648) && (c8 <= 2147483647)) {
             vec![w, vec![sym("imm-i"), c8], kn]
