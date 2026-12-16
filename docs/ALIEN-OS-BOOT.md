@@ -4,6 +4,10 @@ This guide documents the freestanding x86-64 AlienOS kernel image (`alienos-x64.
 
 For the overarching three-layer architecture see [`docs/ALIEN-OS-DESIGN.md`](ALIEN-OS-DESIGN.md). For the Typed Alien-S systems subset used by the kernel leaves see [`docs/ALIEN-S.md`](ALIEN-S.md). For the Ring-3 to Ring-0 syscall microbenchmark see [`bench/alien_os/kvm/README.md`](../bench/alien_os/kvm/README.md).
 
+
+![AlienOS Bare-Metal /dev/kvm Boot & Hardware Desktop Capture](assets/alien-os-metal-boot-showcase.gif)
+
+*Live `/dev/kvm` capture (`640x400`, reproducible via [`examples/alien_os/desktop_hw/render_metal_boot_gif.aln`](../examples/alien_os/desktop_hw/render_metal_boot_gif.aln)): `alienos-x64.elf` cold boot (**2.54 ms** cold, **0.28 ms** warm reset = **5.38x** Linux `unshare`), live `COM1` Ring-3 W^X + VirtIO-Blk shell, and live `1280x800` `desktop_hw_guest.elf` VirtIO-GPU hardware scanouts (`8/8` scenarios pass).*
 ---
 
 ## 1. Architecture and Component Split
