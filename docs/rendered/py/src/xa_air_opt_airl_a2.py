@@ -757,7 +757,7 @@ def xa_air_opt_l_sbpos_rt_gated_p(rtn):
         (
             xa_set_has(
                 rtn,
-                " rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_f64_dot_ptr_u rt_ffi_parse_f64_to rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec "
+                " rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_read_u64 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_f64_dot_ptr_u rt_ffi_parse_f64_to rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec "
             )
             if al_truthy(string_eq_at(rtn, 0, "rt_ffi_"))
             else None
@@ -1099,7 +1099,7 @@ def xa_air_opt_l_sbpos_rt_nz_args(rtn, args, zero_m, nz_m):
         al_truthy(string_eq_at(rtn, 0, "rt_ffi_")) and
         al_truthy(xa_set_has(
             rtn,
-            " rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec rt_ffi_ptr_add "
+            " rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_read_u64 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec rt_ffi_ptr_add "
         ))):
         return xa_air_opt_l_sbpos_set_put(nz_m, p1)
     else:
@@ -1111,7 +1111,7 @@ def xa_air_opt_l_sbpos_rt_fix_ret_p(rtn):
         (
             xa_set_has(
                 rtn,
-                " rt_ffi_read_u8 rt_ffi_read_i64_fx rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_read_u32_be rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_parse_f64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_find_byte rt_ffi_write_i32_vec rt_ffi_find_json_special rt_ffi_skip_json_ws "
+                " rt_ffi_read_u8 rt_ffi_read_i64_fx rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_read_u16 rt_ffi_read_u32_be rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_parse_f64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_find_byte rt_ffi_write_i32_vec rt_ffi_find_json_special rt_ffi_skip_json_ws "
             )
             if al_truthy(string_eq_at(rtn, 0, "rt_ffi_"))
             else None

@@ -1596,6 +1596,7 @@ func xaBeWasmCapsRtName(nm any, m any) any {
 			alEqual(nm, "rt_ffi_i64_to_val") ||
 			alEqual(nm, "rt_ffi_u64_to_val") ||
 			alEqual(nm, "rt_ffi_read_i64") ||
+			alEqual(nm, "rt_ffi_read_u64") ||
 			alEqual(nm, "rt_ffi_read_u64_be") ||
 			alTruthy(xaBeWasmStrHasP(nm, "i64_vec"))) {
 			return alPut(m13, "has-big", true)

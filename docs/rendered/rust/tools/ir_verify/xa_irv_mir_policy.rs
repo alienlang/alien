@@ -1032,14 +1032,20 @@ fn xav_amir_rt_ffi_allow_p(lbl: String) -> bool {
                                                                         (
                                                                             (lbl == "rt_ffi_read_str") ||
                                                                             (
-                                                                                (lbl == "rt_ffi_read_u32") ||
+                                                                                (lbl == "rt_ffi_read_u16") ||
                                                                                 (
-                                                                                    (lbl == "rt_ffi_read_u32_be") ||
+                                                                                    (lbl == "rt_ffi_read_u32") ||
                                                                                     (
-                                                                                        (lbl == "rt_ffi_read_u64_be") ||
+                                                                                        (lbl == "rt_ffi_read_u32_be") ||
                                                                                         (
-                                                                                            (lbl == "rt_ffi_read_u8") ||
-                                                                                            ((lbl == "rt_ffi_read_zigzag_array") || (lbl == "rt_ffi_read_zigzag_to"))
+                                                                                            (lbl == "rt_ffi_read_u64") ||
+                                                                                            (
+                                                                                                (lbl == "rt_ffi_read_u64_be") ||
+                                                                                                (
+                                                                                                    (lbl == "rt_ffi_read_u8") ||
+                                                                                                    ((lbl == "rt_ffi_read_zigzag_array") || (lbl == "rt_ffi_read_zigzag_to"))
+                                                                                                )
+                                                                                            )
                                                                                         )
                                                                                     )
                                                                                 )
@@ -1121,14 +1127,17 @@ fn xav_amir_rt_ffi_allow_p(lbl: String) -> bool {
                                                     (
                                                         (lbl == "rt_ffi_write_leb128") ||
                                                         (
-                                                            (lbl == "rt_ffi_write_u32_be") ||
+                                                            (lbl == "rt_ffi_write_u16") ||
                                                             (
-                                                                (lbl == "rt_ffi_write_u64_be") ||
+                                                                (lbl == "rt_ffi_write_u32_be") ||
                                                                 (
-                                                                    (lbl == "rt_ffi_write_u8") ||
+                                                                    (lbl == "rt_ffi_write_u64_be") ||
                                                                     (
-                                                                        (lbl == "rt_ffi_write_zigzag") ||
-                                                                        ((lbl == "rt_ffi_write_zigzag_array") || (lbl == "rt_ffi_write_zigzag_from"))
+                                                                        (lbl == "rt_ffi_write_u8") ||
+                                                                        (
+                                                                            (lbl == "rt_ffi_write_zigzag") ||
+                                                                            ((lbl == "rt_ffi_write_zigzag_array") || (lbl == "rt_ffi_write_zigzag_from"))
+                                                                        )
                                                                     )
                                                                 )
                                                             )
@@ -2358,8 +2367,10 @@ fn xav_amir_rt_arity_ffi(nm: String) -> i64 {
                     (nm == "rt_ffi_read_i64_fx") ||
                     (nm == "rt_ffi_read_i64_vec") ||
                     (nm == "rt_ffi_read_str") ||
+                    (nm == "rt_ffi_read_u16") ||
                     (nm == "rt_ffi_read_u32") ||
                     (nm == "rt_ffi_read_u32_be") ||
+                    (nm == "rt_ffi_read_u64") ||
                     (nm == "rt_ffi_read_u64_be") ||
                     (nm == "rt_ffi_read_u8")) {
                     2
@@ -2422,6 +2433,7 @@ fn xav_amir_rt_arity_ffi(nm: String) -> i64 {
                     (nm == "rt_ffi_write_i32_vec") ||
                     (nm == "rt_ffi_write_i64") ||
                     (nm == "rt_ffi_write_i64_vec") ||
+                    (nm == "rt_ffi_write_u16") ||
                     (nm == "rt_ffi_write_u32_be") ||
                     (nm == "rt_ffi_write_u64_be") ||
                     (nm == "rt_ffi_write_u8")) {

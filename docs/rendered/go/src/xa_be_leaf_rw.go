@@ -2989,15 +2989,18 @@ func xaBeLeafRwR8e(ref any, bn any) any {
 func xaBeLeafRwScalarFfiFbP(rs any) any {
 	return ((alLen(rs) > 11) &&
 		(alEqual(rs, "rt_ffi_read_u8") ||
+			alEqual(rs, "rt_ffi_read_u16") ||
 			alEqual(rs, "rt_ffi_read_i32") ||
 			alEqual(rs, "rt_ffi_read_u32") ||
 			alEqual(rs, "rt_ffi_read_u32_be") ||
 			alEqual(rs, "rt_ffi_read_i64") ||
 			alEqual(rs, "rt_ffi_read_i64_fx") ||
+			alEqual(rs, "rt_ffi_read_u64") ||
 			alEqual(rs, "rt_ffi_read_u64_be") ||
 			alEqual(rs, "rt_ffi_read_f32") ||
 			alEqual(rs, "rt_ffi_read_f64") ||
 			alEqual(rs, "rt_ffi_write_u8") ||
+			alEqual(rs, "rt_ffi_write_u16") ||
 			alEqual(rs, "rt_ffi_write_i32") ||
 			alEqual(rs, "rt_ffi_write_u32_be") ||
 			alEqual(rs, "rt_ffi_write_i64") ||

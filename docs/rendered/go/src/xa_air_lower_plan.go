@@ -941,15 +941,18 @@ func xaAirLStepCondClause(cls any, env any, inTail any, wantMv any, jblk any, jc
 	}
 }
 
-// Return t when `rt-name` is one of the 13 scalar FFI builtins lowered inline to AIR-L.
+// Return t when `rt-name` is one of the 16 scalar FFI builtins lowered inline to AIR-L.
 func xaAirLFfiInlineP(rtName any) any {
 	return (alEqual(rtName, "rt_ffi_ptr_add") ||
 		alEqual(rtName, "rt_ffi_read_i64") ||
 		alEqual(rtName, "rt_ffi_read_i64_fx") ||
+		alEqual(rtName, "rt_ffi_read_u64") ||
 		alEqual(rtName, "rt_ffi_write_i64") ||
 		alEqual(rtName, "rt_ffi_read_i32") ||
 		alEqual(rtName, "rt_ffi_read_u32") ||
 		alEqual(rtName, "rt_ffi_write_i32") ||
+		alEqual(rtName, "rt_ffi_read_u16") ||
+		alEqual(rtName, "rt_ffi_write_u16") ||
 		alEqual(rtName, "rt_ffi_read_u8") ||
 		alEqual(rtName, "rt_ffi_write_u8") ||
 		alEqual(rtName, "rt_ffi_read_u32_be") ||
@@ -1164,10 +1167,14 @@ func xaAirLEmitFfiColdJoin(rtName any, vnames any, bCold any, bJoin any, st any)
 	return alCons(alHead(resr), xaAirLOpenBlk(bJoin, []any{[]any{alHead(resr), "val", nil}}, nil, alTail(resr)))
 }
 
-// Lower 32-bit scalar FFI ops (`rt_ffi_read_i32`, `rt_ffi_read_u32`, `rt_ffi_read_u32_be`, `rt_ffi_write_i32`, `rt_ffi_write_u32_be`) to inline AIR-L.
+// Lower 16/32-bit scalar FFI ops (`rt_ffi_read_u16`/`write_u16`, `rt_ffi_read_i32`/`u32`/`write_i32`, `u32_be`) to inline AIR-L.
 // local
 func xaAirLEmitFfiI32(rtName any, wp any, base any, offv any, vnames any, bCold any, bJoin any, st0 any) any {
-	if (alEqual(rtName, "rt_ffi_write_i32") || alEqual(rtName, "rt_ffi_write_u32_be")) {
+	u16P := (alEqual(rtName, "rt_ffi_read_u16") || alEqual(rtName, "rt_ffi_write_u16"))
+	mty := func() any { if alTruthy(u16P) { return "i16" }; return "i32" }()
+	if (alEqual(rtName, "rt_ffi_write_u16") ||
+		alEqual(rtName, "rt_ffi_write_i32") ||
+		alEqual(rtName, "rt_ffi_write_u32_be")) {
 		beP := alEqual(rtName, "rt_ffi_write_u32_be")
 		gr := xaAirLEmitFfiAddrGuard(wp, base, offv, nil, bCold, st0)
 		vr := xaAirLEmitFfiValGuard(nth(2, vnames), nil, bCold, nth(3, gr))
@@ -1179,7 +1186,15 @@ func xaAirLEmitFfiI32(rtName any, wp any, base any, offv any, vnames any, bCold 
 			alTail(vr),
 		)
 		ok := func() any {
-			if alTruthy(beP) {
+			if alTruthy(u16P) {
+				return xaAirLEmit1(
+					"ffq",
+					"b1",
+					"l.ule",
+					[]any{[]any{alSym("var"), alHead(iv)}, []any{alSym("imm-i"), 65535}},
+					alTail(iv),
+				)
+			} else if alTruthy(beP) {
 				return xaAirLEmit1(
 					"ffq",
 					"b1",
@@ -1221,16 +1236,16 @@ func xaAirLEmitFfiI32(rtName any, wp any, base any, offv any, vnames any, bCold 
 		bo := xaAirLEmitFfiBaseOff(nth(1, gr), nth(2, gr), xaAirLOpenBlk(alHead(bok), nil, nil, st1))
 		wv0 := xaAirLEmit1(
 			"ffw",
-			"i32",
+			mty,
 			"l.trunc",
-			[]any{[]any{alSym("imm-type"), "i32"}, []any{alSym("var"), alHead(iv)}},
+			[]any{[]any{alSym("imm-type"), mty}, []any{alSym("var"), alHead(iv)}},
 			nth(2, bo),
 		)
 		wv := func() any { if alTruthy(beP) { return xaAirLEmit1("ffbs", "i32", "l.bswap", []any{[]any{alSym("var"), alHead(wv0)}}, alTail(wv0)) }; return wv0 }()
 		sts := xaAirLEmit0(
 			"l.storex",
 			[]any{
-				[]any{alSym("imm-type"), "i32"},
+				[]any{alSym("imm-type"), mty},
 				[]any{alSym("var"), nth(0, bo)},
 				[]any{alSym("var"), nth(1, bo)},
 				[]any{alSym("imm-i"), 1},
@@ -1256,10 +1271,10 @@ func xaAirLEmitFfiI32(rtName any, wp any, base any, offv any, vnames any, bCold 
 		bo := xaAirLEmitFfiBaseOff(nth(1, gr), nth(2, gr), nth(3, gr))
 		wr0 := xaAirLEmit1(
 			"ffw",
-			"i32",
+			mty,
 			"l.loadx",
 			[]any{
-				[]any{alSym("imm-type"), "i32"},
+				[]any{alSym("imm-type"), mty},
 				[]any{alSym("var"), nth(0, bo)},
 				[]any{alSym("var"), nth(1, bo)},
 				[]any{alSym("imm-i"), 1},
@@ -1304,7 +1319,7 @@ func xaAirLEmitFfiI32(rtName any, wp any, base any, offv any, vnames any, bCold 
 	}
 }
 
-// Lower big-endian 64-bit unsigned FFI ops (`rt_ffi_read_u64_be`, `rt_ffi_write_u64_be`) to inline AIR-L with `l.bswap`.
+// Lower unsigned 64-bit FFI ops (`rt_ffi_read_u64`, `rt_ffi_read_u64_be`, `rt_ffi_write_u64_be`) to inline AIR-L.
 // local
 func xaAirLEmitFfiU64Be(rtName any, wp any, base any, offv any, vnames any, bCold any, bJoin any, st0 any) any {
 	if alEqual(rtName, "rt_ffi_write_u64_be") {
@@ -1364,6 +1379,7 @@ func xaAirLEmitFfiU64Be(rtName any, wp any, base any, offv any, vnames any, bCol
 		)
 		return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf)
 	} else {
+		beP := alEqual(rtName, "rt_ffi_read_u64_be")
 		gr := xaAirLEmitFfiAddrGuard(wp, base, offv, nil, bCold, st0)
 		bo := xaAirLEmitFfiBaseOff(nth(1, gr), nth(2, gr), nth(3, gr))
 		raw0 := xaAirLEmit1(
@@ -1379,7 +1395,7 @@ func xaAirLEmitFfiU64Be(rtName any, wp any, base any, offv any, vnames any, bCol
 			},
 			nth(2, bo),
 		)
-		raw := xaAirLEmit1("ffbs", "i64", "l.bswap", []any{[]any{alSym("var"), alHead(raw0)}}, alTail(raw0))
+		raw := func() any { if alTruthy(beP) { return xaAirLEmit1("ffbs", "i64", "l.bswap", []any{[]any{alSym("var"), alHead(raw0)}}, alTail(raw0)) }; return raw0 }()
 		fits := xaAirLEmit1(
 			"ffq",
 			"b1",
@@ -1429,7 +1445,7 @@ func xaAirLEmitFfiU64Be(rtName any, wp any, base any, offv any, vnames any, bCol
 	}
 }
 
-// Lower scalar integer FFI builtins (`ffi-ptr-add`, `ffi-read/write-i64`, `ffi-read-i64-fx`, `ffi-read/write-i32/u32`, `ffi-read/write-u32/u64-be`, `ffi-read/write-u8`) to inline AIR-L fast paths,
+// Lower scalar integer FFI builtins (`ffi-ptr-add`, `ffi-read/write-i64`, `ffi-read-i64-fx`, `ffi-read-u64`, `ffi-read/write-i32/u32/u16`, `ffi-read/write-u32/u64-be`, `ffi-read/write-u8`) to inline AIR-L fast paths,
 // using `call.rt rt_ffi_*` on edge cases and, for memory accesses, in a Tier-1 sandbox (its entry gate refuses).
 func xaAirLEmitFfiScalar(rtName any, vnames any, st any) any {
 	bc := xaAirLFreshBlk("ffcl_", st)
@@ -1456,13 +1472,17 @@ func xaAirLEmitFfiScalar(rtName any, vnames any, st any) any {
 	}()
 	base := alHead(bsr)
 	st0 := func() any { if alTruthy(ptrAddP) { return alTail(bsr) }; return xaAirLEmitSb2Br(bCold, alTail(bsr)) }()
-	if (alEqual(rtName, "rt_ffi_read_i32") ||
+	if (alEqual(rtName, "rt_ffi_read_u16") ||
+		alEqual(rtName, "rt_ffi_write_u16") ||
+		alEqual(rtName, "rt_ffi_read_i32") ||
 		alEqual(rtName, "rt_ffi_read_u32") ||
 		alEqual(rtName, "rt_ffi_write_i32") ||
 		alEqual(rtName, "rt_ffi_read_u32_be") ||
 		alEqual(rtName, "rt_ffi_write_u32_be")) {
 		return xaAirLEmitFfiI32(rtName, wp, base, offv, vnames, bCold, bJoin, st0)
-	} else if (alEqual(rtName, "rt_ffi_read_u64_be") || alEqual(rtName, "rt_ffi_write_u64_be")) {
+	} else if (alEqual(rtName, "rt_ffi_read_u64") ||
+		alEqual(rtName, "rt_ffi_read_u64_be") ||
+		alEqual(rtName, "rt_ffi_write_u64_be")) {
 		return xaAirLEmitFfiU64Be(rtName, wp, base, offv, vnames, bCold, bJoin, st0)
 	} else if alTruthy(ptrAddP) {
 		gr := xaAirLEmitFfiAddrGuard(wp, nil, offv, true, bCold, st0)

@@ -799,7 +799,7 @@
               (equal nm "rt_vref_i64s") (equal nm "rt_ext_bytes_u64_at") (equal nm "rt_ext_bytes_i64_at")
               (xa-be-wasm-str-has-p nm "parse_lisp") (xa-be-wasm-str-has-p nm "wire_dec")
               (equal nm "rt_ffi_i64_to_val") (equal nm "rt_ffi_u64_to_val") (equal nm "rt_ffi_read_i64")
-              (equal nm "rt_ffi_read_u64_be") (xa-be-wasm-str-has-p nm "i64_vec"))
+              (equal nm "rt_ffi_read_u64") (equal nm "rt_ffi_read_u64_be") (xa-be-wasm-str-has-p nm "i64_vec"))
         (put m13 "has-big" t) m13))))
 
 ;; Push vector elements `0..i` of `v` onto worklist `wl`.

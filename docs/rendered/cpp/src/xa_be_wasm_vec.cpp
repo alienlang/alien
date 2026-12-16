@@ -2268,6 +2268,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       al_equal(nm, "rt_ffi_i64_to_val") ||
       al_equal(nm, "rt_ffi_u64_to_val") ||
       al_equal(nm, "rt_ffi_read_i64") ||
+      al_equal(nm, "rt_ffi_read_u64") ||
       al_equal(nm, "rt_ffi_read_u64_be") ||
       al_truthy(xa_be_wasm_str_has_p(nm, "i64_vec"))) {
       return al_put(m13, "has-big", true);

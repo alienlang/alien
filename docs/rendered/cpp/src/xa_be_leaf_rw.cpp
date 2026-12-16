@@ -3661,15 +3661,18 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_be_leaf_rw_scalar_ffi_fb_p(auto rs) {
   return ((al_len(rs) > int64_t{11}) &&
     (al_equal(rs, "rt_ffi_read_u8") ||
+      al_equal(rs, "rt_ffi_read_u16") ||
       al_equal(rs, "rt_ffi_read_i32") ||
       al_equal(rs, "rt_ffi_read_u32") ||
       al_equal(rs, "rt_ffi_read_u32_be") ||
       al_equal(rs, "rt_ffi_read_i64") ||
       al_equal(rs, "rt_ffi_read_i64_fx") ||
+      al_equal(rs, "rt_ffi_read_u64") ||
       al_equal(rs, "rt_ffi_read_u64_be") ||
       al_equal(rs, "rt_ffi_read_f32") ||
       al_equal(rs, "rt_ffi_read_f64") ||
       al_equal(rs, "rt_ffi_write_u8") ||
+      al_equal(rs, "rt_ffi_write_u16") ||
       al_equal(rs, "rt_ffi_write_i32") ||
       al_equal(rs, "rt_ffi_write_u32_be") ||
       al_equal(rs, "rt_ffi_write_i64") ||

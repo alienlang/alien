@@ -1753,6 +1753,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     "rt_ffi_read_i32",
     "rt_ffi_read_u32",
     "rt_ffi_write_i32",
+    "rt_ffi_read_u16",
+    "rt_ffi_write_u16",
     "rt_ffi_write_i64",
     "rt_ffi_write_f64",
     "rt_ffi_write_f32",
