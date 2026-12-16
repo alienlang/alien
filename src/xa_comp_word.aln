@@ -986,6 +986,15 @@
              (st6 (xa-air-h2l-open-blk jblk (list (list (car fvr) "f64" nil)) nil (cdr fvr))))
         (cdr (xa-air-h2l-box-f64-to (car fvr) dst facts attrs st6))))))
 
+;; Exact signed 64-bit pattern `(t . i64)` for a constant canonical `[0, 2^64 - 1]` operand of `bits->f64`, else nil.
+(def xa-word-b2f-const-bits (x-op orig-x valtbl blocks dkmap)
+  (cond
+    ((xa-word-u64-const-canon x-op valtbl blocks dkmap)
+     (xa-word-u64-const-i64 x-op valtbl blocks dkmap))
+    ((and (not (eq orig-x x-op)) (xa-word-u64-const-canon orig-x valtbl blocks dkmap))
+     (xa-word-u64-const-i64 orig-x valtbl blocks dkmap))
+    (t nil)))
+
 ;; Selects the `rt_b_i64_{popcnt,ctz,clz}` sites lowered inline (one tagged argument and a destination).
 (def xa-air-h2l-word-bitop-p (cname args valtbl dst)
   (and (xa-word-rt-bitop-p cname) (fx= (xa-list-len args) 2) (not (null dst))

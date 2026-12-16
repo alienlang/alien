@@ -4443,8 +4443,8 @@ fun xaAirH2lEmitF64Unbox(xOp: Any?, knownF64: Any?, dst: Any?, st: Any?): Any? {
             return xaAirH2lEmitDst(
                 dst,
                 "f64",
-                "l.fsub",
-                listOf(listOf("var", uv), listOf("imm-f", "0.0")),
+                "l.bitcast",
+                listOf(listOf("imm-type", "f64"), listOf("var", uv)),
                 null,
                 st
             )
@@ -5695,14 +5695,31 @@ private fun xaAirH2lLowerRtAccess(ins: Any?, dsts: Any?, origArgs: Any?, args: A
             )
         }
         (xaAirH2lWordB2fP(cname, args, valtbl)) != null -> {
-            return xaAirH2lWordEmitB2f(
-                nth(1L, args),
-                xaAirH2lArgFixP(1L, ak1, origArgs, args, kmap, valtbl, blocks),
-                dst,
-                facts,
-                attrs,
-                st0
-            )
+            val cb = xaWordB2fConstBits(nth(1L, args), nth(1L, origArgs), valtbl, blocks, xaAirH2lStDkmap(st0))
+            when {
+                cb == null -> {
+                    return xaAirH2lWordEmitB2f(
+                        nth(1L, args),
+                        xaAirH2lArgFixP(1L, ak1, origArgs, args, kmap, valtbl, blocks),
+                        dst,
+                        facts,
+                        attrs,
+                        st0
+                    )
+                }
+                dst == null -> {
+                    return st0
+                }
+                else -> {
+                    val fr = xaAirH2lEmitFresh(
+                        "f64",
+                        "l.bitcast",
+                        listOf(listOf("imm-type", "f64"), listOf("imm-i", cb.second)),
+                        st0
+                    )
+                    return (xaAirH2lBoxF64To(fr.first, dst, facts, attrs, fr.second)).second
+                }
+            }
         }
         (xaAirH2lWordF64P(cname, args, valtbl)) != null -> {
             return xaAirH2lWordEmitF64(

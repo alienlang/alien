@@ -4087,17 +4087,24 @@ func xaAirOptSroaFn(_ fn: Any?) -> Any? {
 /// routines (no `loop-opt`) keep the stricter rule.
 func xaAirOptSroaInlKinds(_ fn: Any?, _ dataKinds: Any?) -> Any? {
     let p0 = xaAirFnParams(fn).0
+    let attrs = xaAirFnAttrs(fn)
     let blocks = xaAirFnBlocks(fn)
     let nb = Int64(blocks.count)
-    if (!((xaAirOptLicmTagP(xaAirFnAttrs(fn), "loop-opt")) != nil) ||
+    let szP = ((xaAirVHasAttrP(attrs, "opt-size")) != nil || (xaAirVHasAttrP(attrs, "wasm-compact")) != nil)
+    if (!((xaAirOptLicmTagP(attrs, "loop-opt")) != nil) ||
         (pairp(p0) && String(xaAirVParamName(p0)) == "__xa_sv")) {
         return dataKinds
-    } else if ((xaAirSroaTrapsColdP(blocks, 0, nb)) != nil ||
-        (xaAirSroaReturnsFreshP(blocks, 0, nb)) != nil ||
-        xaAirOptHInlineCountInstsBlks(blocks, 0, nb, 0) <= 40) {
-        return (dataKinds.merging(["rt-ok": true]) { _, new in new }).merging(["trap-ok": true]) { _, new in new }
     } else {
-        return dataKinds.merging(["rt-ok": true]) { _, new in new }
+        let ni = xaAirOptHInlineCountInstsBlks(blocks, 0, nb, 0)
+        let d1 = dataKinds.merging(["rt-ok": true]) { _, new in new }
+        let d2 = ((!(szP != nil) && nb <= 7 && ni <= 75) ? d1.merging(["bytes-rt-ok": true]) { _, new in new } : d1)
+        if ((xaAirSroaTrapsColdP(blocks, 0, nb)) != nil ||
+            (xaAirSroaReturnsFreshP(blocks, 0, nb)) != nil ||
+            ni <= 40) {
+            return d2.merging(["trap-ok": true]) { _, new in new }
+        } else {
+            return d2
+        }
     }
 }
 
@@ -4151,6 +4158,8 @@ func xaAirSroaDefinedFreshP(_ insts: Any?, _ i: Any?, _ n: Any?, _ v: Any?) -> A
 /// the scalar boxing/unboxing and checked-read slow paths of typed struct constructors and accessors.
 func xaAirOptSroaInlRtP(_ rtName: Any?, _ dataKinds: Any?) -> Any? {
     return (xaAirOptHInlineLeafRtP(rtName) != nil ||
+        (dataKinds["bytes-rt-ok"] != nil &&
+            (xaWordRtF64P(rtName) != nil || rtName == "rt_b_bytes_u64_at" || rtName == "rt_b_bytes_i64_at")) ||
         (dataKinds["rt-ok"] != nil &&
             (xaWordRtBitopP(rtName) != nil ||
                 xaWordRtFixP(rtName) != nil ||

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 196 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 197 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -524,6 +524,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_word_u64_rt1_p(auto rtn);
 [[nodiscard]] AlVal xa_word_u64_rt2_p(auto rtn);
 [[nodiscard]] AlVal xa_word_u64_canon_rt_p(auto rtn);
+[[nodiscard]] AlVal xa_word_u64_const_i64(auto opnd, auto valtbl, auto blocks, auto dkmap);
+[[nodiscard]] AlVal xa_word_u64_const_canon(auto opnd, auto valtbl, auto blocks, auto dkmap);
 [[nodiscard]] AlVal xa_word_u64_put_map(auto dst, auto rvar, auto signed_p, auto st);
 [[nodiscard]] AlVal xa_word_u64_lookup(auto x_op, auto st);
 [[nodiscard]] AlVal xa_word_u64_lookup_canon(auto x_op, auto st);
@@ -3129,6 +3131,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_tail(fvr)
     );
     return al_tail(xa_air_h2l_box_f64_to(al_head(fvr), dst, facts, attrs, st6));
+  }
+}
+
+/// Exact signed 64-bit pattern `(t . i64)` for a constant canonical `[0, 2^64 - 1]` operand of `bits->f64`, else nil.
+[[nodiscard]] AlVal xa_word_b2f_const_bits(auto x_op, auto orig_x, auto valtbl, auto blocks, auto dkmap) {
+  if (al_truthy(xa_word_u64_const_canon(x_op, valtbl, blocks, dkmap))) {
+    return xa_word_u64_const_i64(x_op, valtbl, blocks, dkmap);
+  } else if ((!(al_eq(orig_x, x_op))) &&
+    al_truthy(xa_word_u64_const_canon(orig_x, valtbl, blocks, dkmap))) {
+    return xa_word_u64_const_i64(orig_x, valtbl, blocks, dkmap);
+  } else {
+    return nullptr;
   }
 }
 

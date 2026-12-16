@@ -3951,6 +3951,14 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
       env,
       wd,
       int64_t{180}
+    ),
+    xrt_cmd_job(
+      "arena-streaming-rss",
+      "",
+      xrt_aln_script(repo, "tests/multi_target/arena_streaming_rss_test.aln", nullptr),
+      env,
+      wd,
+      int64_t{300}
     )
   );
 }

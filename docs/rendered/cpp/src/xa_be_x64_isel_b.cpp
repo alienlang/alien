@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 98 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 101 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1038,9 +1038,88 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Return dead `(gc-slot k)` locations (excluding callee-saved root slots) to scrub on an edge into a `"loop-header"` block,
-/// ONLY when full RA ran (`mode != 'fast`) and `[t-pos, loop-end)` has a GC safepoint and writes to a GC slot that may hold a heap pointer.
-[[nodiscard]] AlVal xa_be_x64_backedge_scrub_locs(auto bref, auto air_fn, auto ctx) {
+/// Collect `(dst-bid t-pos loop-end dblk)` entries for every `"loop-header"` block whose loop body has a safepoint/csp.
+// local
+[[nodiscard]] AlVal xa_be_x64_scrub_lh_scan(auto blks, int64_t i, int64_t nb, auto blk_spans, auto bjoin_m, auto sps, auto csps, auto acc) {
+  if (i >= nb) {
+    return acc;
+  } else {
+    const auto dblk = xa_air_v_blk_at(blks, i);
+    const auto battrs = xa_air_blk_attrs(dblk);
+    const auto acc1 = [&]() -> AlVal {
+      if (!(al_is_pair(battrs) && al_truthy(xa_air_v_has_attr_p(battrs, "loop-header")))) {
+        return acc;
+      } else {
+        const auto sp = al_get(blk_spans, i);
+        if (al_is_null(sp)) {
+          return acc;
+        } else {
+          const auto t_pos = al_head(sp);
+          const auto tgt_name = xa_air_blk_name(dblk);
+          const auto loop_end = xa_be_x64_loop_max_end(
+            blks,
+            int64_t{0},
+            nb,
+            tgt_name,
+            t_pos,
+            blk_spans,
+            bjoin_m,
+            al_tail(sp)
+          );
+          if (al_truthy(xa_be_x64_has_sp_in_range_p(sps, t_pos, loop_end)) ||
+            al_truthy(xa_be_x64_has_sp_in_range_p(csps, t_pos, loop_end))) {
+            return al_cons(al_list(i, t_pos, loop_end, dblk), acc);
+          } else {
+            return acc;
+          }
+        }
+      }
+    }();
+    return xa_be_x64_scrub_lh_scan(
+      blks,
+      al_fx_add(i, int64_t{1}),
+      nb,
+      blk_spans,
+      bjoin_m,
+      sps,
+      csps,
+      acc1
+    );
+  }
+}
+
+/// Populate `dst-bid -> slocs` for each qualifying loop header, reusing function-invariant `nonimm-m`.
+// local
+[[nodiscard]] AlVal xa_be_x64_scrub_lh_fill(auto lhs, auto ivs, auto loc_map, auto vmap, auto nonimm_m, int64_t k_roots, int64_t n_gc, auto acc) {
+  if (al_is_null(lhs)) {
+    return acc;
+  } else {
+    const auto ent = al_head(lhs);
+    const auto dst_bid = al_nth(int64_t{0}, ent);
+    const auto t_pos = al_nth(int64_t{1}, ent);
+    const auto loop_end = al_nth(int64_t{2}, ent);
+    const auto dblk = al_nth(int64_t{3}, ent);
+    const auto wr_m = xa_be_x64_written_gc_in_loop(ivs, t_pos, loop_end, loc_map, nonimm_m, AlMap{});
+    const auto acc1 = [&]() -> AlVal {
+      if (al_len(wr_m) == int64_t{0}) {
+        return acc;
+      } else {
+        const auto live0 = xa_be_x64_live_gc_at_ivs(ivs, t_pos, loc_map, AlMap{});
+        const auto live1 = xa_be_x64_live_gc_bparams(xa_air_blk_params(dblk), vmap, loc_map, live0);
+        const auto slocs = xa_be_x64_collect_dead_gc(k_roots, n_gc, live1, wr_m, nullptr);
+        if (al_is_null(slocs)) {
+          return acc;
+        } else {
+          return al_put(acc, dst_bid, slocs);
+        }
+      }
+    }();
+    return xa_be_x64_scrub_lh_fill(al_tail(lhs), ivs, loc_map, vmap, nonimm_m, k_roots, n_gc, acc1);
+  }
+}
+
+/// Precompute `dst-bid -> slocs` once per function (computing `imm-m` & `nonimm-m` at most once instead of per edge).
+[[nodiscard]] AlVal xa_be_x64_backedge_scrub_map(auto air_fn, auto ctx) {
   const auto fr = al_at_c<4>(ctx);
   const auto ra_res = al_at_c<5>(ctx);
   const auto n_gc = xa_be_x64_fr_n_gc_ra(fr);
@@ -1048,49 +1127,106 @@ inline std::string al_string_downcase(std::string s) {
   if ((!al_truthy(xa_be_x64_fr_counted_p(fr))) ||
     (n_gc <= k_roots) ||
     al_eq(xa_air_ra_res_mode(ra_res), al_sym("fast"))) {
-    return nullptr;
+    return AlMap{};
   } else {
-    const auto tgt_name = xa_air_v_op_arg1(bref);
-    const auto dst_bid = al_get(al_at_c<7>(ctx), tgt_name);
-    const auto blks = xa_air_fn_blocks(air_fn);
-    const auto dblk = xa_air_v_blk_at(blks, dst_bid);
-    const auto battrs = xa_air_blk_attrs(dblk);
-    if (!(al_is_pair(battrs) && al_truthy(xa_air_v_has_attr_p(battrs, "loop-header")))) {
+    const auto ivinfo = xa_air_ra_res_ivinfo(ra_res);
+    const auto blk_spans = al_if(al_is_null(ivinfo), [&]() { return nullptr; }, [&]() { return xa_air_ra_ivinfo_blk_spans(ivinfo); });
+    if (al_is_null(blk_spans)) {
+      return AlMap{};
+    } else {
+      const auto blks = xa_air_fn_blocks(air_fn);
+      const auto nb = xa_air_v_nblks(blks);
+      const auto bjoin_m = al_if((al_len(ctx) > int64_t{9}), [&]() { return al_at_c<9>(ctx); }, [&]() { return nullptr; });
+      const auto lhs = xa_be_x64_scrub_lh_scan(
+        blks,
+        int64_t{0},
+        nb,
+        blk_spans,
+        bjoin_m,
+        xa_air_ra_ivinfo_safepoints(ivinfo),
+        xa_air_ra_ivinfo_csps(ivinfo),
+        nullptr
+      );
+      if (al_is_null(lhs)) {
+        return AlMap{};
+      } else {
+        const auto ivs = xa_air_ra_ivinfo_ivs(ivinfo);
+        const auto loc_map = al_at_c<2>(ctx);
+        const auto vmap = al_at_c<3>(ctx);
+        const auto imm_m = xa_be_x64_imm_vid_map(air_fn, vmap);
+        const auto nonimm_m = xa_be_x64_nonimm_gc_slots(ivs, loc_map, imm_m, AlMap{});
+        return xa_be_x64_scrub_lh_fill(lhs, ivs, loc_map, vmap, nonimm_m, k_roots, n_gc, AlMap{});
+      }
+    }
+  }
+}
+
+/// Return dead `(gc-slot k)` locations (excluding callee-saved root slots) to scrub on an edge into a `"loop-header"` block,
+/// ONLY when full RA ran (`mode != 'fast`) and `[t-pos, loop-end)` has a GC safepoint and writes to a GC slot that may hold a heap pointer.
+[[nodiscard]] AlVal xa_be_x64_backedge_scrub_locs(auto bref, auto air_fn, auto ctx) {
+  if (al_len(ctx) > int64_t{16}) {
+    const auto sm = al_at_c<16>(ctx);
+    if (al_is_null(sm) || (al_len(sm) == int64_t{0})) {
       return nullptr;
     } else {
-      const auto ivinfo = xa_air_ra_res_ivinfo(ra_res);
-      const auto blk_spans = al_if(al_is_null(ivinfo), [&]() { return nullptr; }, [&]() { return xa_air_ra_ivinfo_blk_spans(ivinfo); });
-      const auto sp = al_if(al_is_null(blk_spans), [&]() { return nullptr; }, [&]() { return al_get(blk_spans, dst_bid); });
-      if (al_is_null(sp)) {
+      return al_get(sm, al_get(al_at_c<7>(ctx), xa_air_v_op_arg1(bref)));
+    }
+  } else {
+    const auto fr = al_at_c<4>(ctx);
+    const auto ra_res = al_at_c<5>(ctx);
+    const auto n_gc = xa_be_x64_fr_n_gc_ra(fr);
+    const auto k_roots = xa_list_len(xa_be_x64_fr_saved_roots(fr));
+    if ((!al_truthy(xa_be_x64_fr_counted_p(fr))) ||
+      (n_gc <= k_roots) ||
+      al_eq(xa_air_ra_res_mode(ra_res), al_sym("fast"))) {
+      return nullptr;
+    } else {
+      const auto tgt_name = xa_air_v_op_arg1(bref);
+      const auto dst_bid = al_get(al_at_c<7>(ctx), tgt_name);
+      if (al_is_null(dst_bid)) {
         return nullptr;
       } else {
-        const auto t_pos = al_head(sp);
-        const auto bjoin_m = al_if((al_len(ctx) > int64_t{9}), [&]() { return al_at_c<9>(ctx); }, [&]() { return nullptr; });
-        const auto loop_end = xa_be_x64_loop_max_end(
-          blks,
-          int64_t{0},
-          xa_air_v_nblks(blks),
-          tgt_name,
-          t_pos,
-          blk_spans,
-          bjoin_m,
-          al_tail(sp)
-        );
-        if (!(al_truthy(xa_be_x64_has_sp_in_range_p(xa_air_ra_ivinfo_safepoints(ivinfo), t_pos, loop_end)) ||
-          al_truthy(xa_be_x64_has_sp_in_range_p(xa_air_ra_ivinfo_csps(ivinfo), t_pos, loop_end)))) {
+        const auto blks = xa_air_fn_blocks(air_fn);
+        const auto dblk = xa_air_v_blk_at(blks, dst_bid);
+        const auto battrs = xa_air_blk_attrs(dblk);
+        if (!(al_is_pair(battrs) && al_truthy(xa_air_v_has_attr_p(battrs, "loop-header")))) {
           return nullptr;
         } else {
-          const auto ivs = xa_air_ra_ivinfo_ivs(ivinfo);
-          const auto loc_map = al_at_c<2>(ctx);
-          const auto imm_m = xa_be_x64_imm_vid_map(air_fn, al_at_c<3>(ctx));
-          const auto nonimm_m = xa_be_x64_nonimm_gc_slots(ivs, loc_map, imm_m, AlMap{});
-          const auto wr_m = xa_be_x64_written_gc_in_loop(ivs, t_pos, loop_end, loc_map, nonimm_m, AlMap{});
-          if (al_len(wr_m) == int64_t{0}) {
+          const auto ivinfo = xa_air_ra_res_ivinfo(ra_res);
+          const auto blk_spans = al_if(al_is_null(ivinfo), [&]() { return nullptr; }, [&]() { return xa_air_ra_ivinfo_blk_spans(ivinfo); });
+          const auto sp = al_if(al_is_null(blk_spans), [&]() { return nullptr; }, [&]() { return al_get(blk_spans, dst_bid); });
+          if (al_is_null(sp)) {
             return nullptr;
           } else {
-            const auto live0 = xa_be_x64_live_gc_at_ivs(ivs, t_pos, loc_map, AlMap{});
-            const auto live1 = xa_be_x64_live_gc_bparams(xa_air_blk_params(dblk), al_at_c<3>(ctx), loc_map, live0);
-            return xa_be_x64_collect_dead_gc(k_roots, n_gc, live1, wr_m, nullptr);
+            const auto t_pos = al_head(sp);
+            const auto bjoin_m = al_if((al_len(ctx) > int64_t{9}), [&]() { return al_at_c<9>(ctx); }, [&]() { return nullptr; });
+            const auto loop_end = xa_be_x64_loop_max_end(
+              blks,
+              int64_t{0},
+              xa_air_v_nblks(blks),
+              tgt_name,
+              t_pos,
+              blk_spans,
+              bjoin_m,
+              al_tail(sp)
+            );
+            if (!(al_truthy(xa_be_x64_has_sp_in_range_p(xa_air_ra_ivinfo_safepoints(ivinfo), t_pos, loop_end)) ||
+              al_truthy(xa_be_x64_has_sp_in_range_p(xa_air_ra_ivinfo_csps(ivinfo), t_pos, loop_end)))) {
+              return nullptr;
+            } else {
+              const auto ivs = xa_air_ra_ivinfo_ivs(ivinfo);
+              const auto loc_map = al_at_c<2>(ctx);
+              const auto imm_m = xa_be_x64_imm_vid_map(air_fn, al_at_c<3>(ctx));
+              const auto nonimm_m = xa_be_x64_nonimm_gc_slots(ivs, loc_map, imm_m, AlMap{});
+              const auto wr_m = xa_be_x64_written_gc_in_loop(ivs, t_pos, loop_end, loc_map, nonimm_m, AlMap{});
+              if (al_len(wr_m) == int64_t{0}) {
+                return nullptr;
+              } else {
+                const auto live0 = xa_be_x64_live_gc_at_ivs(ivs, t_pos, loc_map, AlMap{});
+                const auto live1 = xa_be_x64_live_gc_bparams(xa_air_blk_params(dblk), al_at_c<3>(ctx), loc_map, live0);
+                return xa_be_x64_collect_dead_gc(k_roots, n_gc, live1, wr_m, nullptr);
+              }
+            }
           }
         }
       }

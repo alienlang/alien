@@ -4109,48 +4109,10 @@ func xaAirR17spInboundsAtP(fn any, blks []any, base string, off int64, hbid int6
 
 // Pure non-memory allowlist for `F` blocks (forbids calls, allocs, barriers, unknown side effects).
 func xaAirR17spPureOpP(op string) bool {
-	return (alEqual(op, "l.val.bits") ||
-		alEqual(op, "l.fix.word") ||
-		alEqual(op, "l.bitcast") ||
-		alEqual(op, "h.const") ||
-		alEqual(op, "l.add") ||
-		alEqual(op, "l.sub") ||
-		alEqual(op, "l.mul") ||
-		alEqual(op, "l.sar") ||
-		alEqual(op, "l.shl") ||
-		alEqual(op, "l.shr") ||
-		alEqual(op, "l.lshr") ||
-		alEqual(op, "l.sext") ||
-		alEqual(op, "l.zext") ||
-		alEqual(op, "l.trunc") ||
-		alEqual(op, "l.and") ||
-		alEqual(op, "l.or") ||
-		alEqual(op, "l.xor") ||
-		alEqual(op, "l.eq") ||
-		alEqual(op, "l.ne") ||
-		alEqual(op, "l.lt") ||
-		alEqual(op, "l.le") ||
-		alEqual(op, "l.gt") ||
-		alEqual(op, "l.ge") ||
-		alEqual(op, "l.ult") ||
-		alEqual(op, "l.ule") ||
-		alEqual(op, "l.ugt") ||
-		alEqual(op, "l.uge") ||
-		alEqual(op, "l.select") ||
-		alEqual(op, "l.fadd") ||
-		alEqual(op, "l.fsub") ||
-		alEqual(op, "l.fmul") ||
-		alEqual(op, "l.fdiv") ||
-		alEqual(op, "l.fsqrt") ||
-		alEqual(op, "l.feq") ||
-		alEqual(op, "l.flt") ||
-		alEqual(op, "l.fle") ||
-		alEqual(op, "l.fgt") ||
-		alEqual(op, "l.fge") ||
-		alEqual(op, "l.i2f") ||
-		alEqual(op, "l.f2i") ||
-		alEqual(op, "l.fneg") ||
-		alEqual(op, "l.fabs"))
+	return xaSetHas(
+		op,
+		" l.val.bits l.fix.word l.bitcast h.const l.add l.sub l.mul l.sar l.shl l.shr l.lshr l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.feq l.flt l.fle l.fgt l.fge l.i2f l.f2i l.fneg l.fabs ",
+	)
 }
 
 // True when SSA var `v` is proven a multiple of `1 << k` (`1 <= k <= 4`): either directly `(l.shl _ (i k))`,

@@ -3481,7 +3481,35 @@ def xa_air_rt_w1d_hamt_part_02():
             6312,
             sym("cnt"),
             sym("root"),
-            [[sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5]]]]
+            [
+                [
+                    sym("let"),
+                    [[sym("ad"), sym("i64"), [sym("tc-load"), sym("arena-depth")]]],
+                    [
+                        sym("if"),
+                        [sym("!="), sym("ad"), 0],
+                        [
+                            sym("let"),
+                            [
+                                [
+                                    sym("ep"),
+                                    sym("ptr"),
+                                    [
+                                        sym("i64->ptr"),
+                                        [
+                                            sym("+"),
+                                            [sym("+"), [sym("tc-load"), sym("base")], 63424],
+                                            [sym("shl"), [sym("-"), sym("ad"), 1], 5]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            [sym("store"), sym("i64"), sym("ep"), 16, [sym("or"), [sym("load"), sym("i64"), sym("ep"), 16], 4]]
+                        ]
+                    ]
+                ],
+                [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5]]]
+            ]
         ],
         [
             sym("routine"),
@@ -3492,7 +3520,35 @@ def xa_air_rt_w1d_hamt_part_02():
             6312,
             sym("cnt"),
             sym("root"),
-            [[sym("ret"), [sym("i64->val"), [sym("or"), sym("cur"), 5]]]],
+            [
+                [
+                    sym("let"),
+                    [[sym("ad"), sym("i64"), [sym("tc-load"), sym("arena-depth")]]],
+                    [
+                        sym("if"),
+                        [sym("!="), sym("ad"), 0],
+                        [
+                            sym("let"),
+                            [
+                                [
+                                    sym("ep"),
+                                    sym("ptr"),
+                                    [
+                                        sym("i64->ptr"),
+                                        [
+                                            sym("+"),
+                                            [sym("+"), [sym("tc-load"), sym("base")], 63424],
+                                            [sym("shl"), [sym("-"), sym("ad"), 1], 5]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            [sym("store"), sym("i64"), sym("ep"), 16, [sym("or"), [sym("load"), sym("i64"), sym("ep"), 16], 4]]
+                        ]
+                    ]
+                ],
+                [sym("ret"), [sym("i64->val"), [sym("or"), sym("cur"), 5]]]
+            ],
             [sym("tailcall"), "rt_w1d_map_alloc_slow", sym("cnt"), sym("root")]
         ],
         [

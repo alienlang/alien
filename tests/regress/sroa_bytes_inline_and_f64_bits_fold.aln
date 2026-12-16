@@ -1,0 +1,173 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Validates AIR-H inlining of compact `bytes-*-at` helpers (with cold slow-path f64 tailcall
+;; cloning), exact IEEE-754 constant folding of `f64->bits` and `bits->f64` (preserving +0.0 vs
+;; -0.0, subnormals, infinities, qNaN/sNaN payloads across cross-block unboxing, and signed/unsigned
+;; 64-bit comparisons), and cross-function global FP constant pool aliasing.
+
+;; Opaque value passthrough to prevent constant propagation on runtime comparison paths.
+(def- hide (x) (car (list x)))
+
+;; Opaque f64 passthrough so runtime `f64->bits` and `bits->f64` paths can be cross-checked.
+(def- hide-f ((x f64)) -> f64 (car (list x)))
+
+;; Opaque integer passthrough for dynamic `bits->f64` and sNaN comparison checks.
+(def- hide-i (x) (car (list x)))
+
+;; Static 36-byte little-endian / big-endian test table holding +1.5 (f64 LE), -2.25 (f32 LE),
+;; +3.5 (f64 BE), 0x0102030405060708 (u64 LE), and -42 (i64 LE).
+(def- lut-bytes () -> str
+  (cat (bytes-u64 4609434218613702656)
+       (bytes-u32 3222274048)
+       (bytes-u64 3136)
+       (bytes-u64 72623859790382856)
+       (bytes-u64 18446744073709551574)))
+
+;; Slow fallback called by `fast-lut-scale` when the input exceeds the fast range.
+(def- slow-lut-scale ((x f64)) -> f64
+  (f64+ (f64* x 0.25) 100.0))
+
+;; Compact <=7-block `bytes-*-at` helper with a slow-path f64 tailcall.
+(def- fast-lut-scale ((x f64) (b str)) -> f64
+  (let ((ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+    (if (f64< ax 10.0)
+      (let* ((k (bytes-f64-at b 0))
+             (f (bytes-f32-at b 8))
+             (g (bytes-f64be-at b 12))
+             (u (bytes-u64-at b 20))
+             (s (bytes-i64-at b 28))
+             (tag (f64+ (f64* x k) (f64+ f g))))
+        (f64+ tag (f64* (f64 (fx+ (fxand u 255) s)) 0.5)))
+      (slow-lut-scale x))))
+
+;; Caller loop exercising inlined `fast-lut-scale` on both hot and cold branches.
+(def- run-lut-loop ((b str) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n)
+    acc
+    (let ((x (if (fx= (fxand i 7) 7) (f64+ 12.0 (f64 i)) (f64* (f64 i) 0.5))))
+      (run-lut-loop b (fx+ i 1) n (f64+ acc (fast-lut-scale x b))))))
+
+;; Clamp helper modeled on `quant_math/clamp-f` with a zero-bit sign check on `lo`.
+(def- clamp-signed ((x f64) (lo f64) (hi f64)) -> f64
+  (cond
+    ((f64< x lo) lo)
+    ((f64> x hi) hi)
+    ((and (f64= x 0.0) (u64= (f64->bits lo) 0)) 0.0)
+    (t x)))
+
+;; Multi-block helper exercising cross-block `h.f64.unbox` without quieting sNaN payloads.
+(def- multi-blk-bits ((x f64) (u int) (c i64)) -> int
+  (let ((_ (bits->f64 u)))
+    (if (fx= c 0) (f64->bits x) (u64-or (f64->bits x) 0))))
+
+;; First user of shared f64 constants before 150 distinct filler constants.
+(def- pool-const-a ((x f64)) -> f64 (f64+ (f64* x 1.2345678901234567) -9.876543210987654))
+
+;; Emits 50 distinct f64 constants (group 0) to push sibling pool slots past the 512-item local scan.
+(def- pool-pad-0 ((x f64)) -> f64
+  (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ x 10.123456789012000) 10.261368146924999) 10.399279504837999) 10.537190862751000) 10.675102220664000) 10.813013578576999) 10.950924936489999) 11.088836294403000) 11.226747652316000) 11.364659010228999) 11.502570368141999) 11.640481726055000) 11.778393083968000) 11.916304441881000) 12.054215799793999) 12.192127157706999) 12.330038515620000) 12.467949873533000) 12.605861231445999) 12.743772589359001) 12.881683947272000) 13.019595305185000) 13.157506663097999) 13.295418021010999) 13.433329378924000) 13.571240736837000) 13.709152094749999) 13.847063452662999) 13.984974810575999) 14.122886168489000) 14.260797526401999) 14.398708884314999) 14.536620242228000) 14.674531600140998) 14.812442958054000) 14.950354315966999) 15.088265673879999) 15.226177031793000) 15.364088389706000) 15.501999747618999) 15.639911105532001) 15.777822463444998) 15.915733821358000) 16.053645179271001) 16.191556537183999) 16.329467895097000) 16.467379253010002) 16.605290610922999) 16.743201968835997) 16.881113326748999))
+;; Emits 50 distinct f64 constants (group 1) to push sibling pool slots past the 512-item local scan.
+(def- pool-pad-1 ((x f64)) -> f64
+  (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ x 17.019024684662000) 17.156936042574998) 17.294847400487999) 17.432758758401000) 17.570670116313998) 17.708581474227000) 17.846492832140001) 17.984404190052999) 18.122315547966000) 18.260226905879001) 18.398138263791999) 18.536049621704997) 18.673960979618002) 18.811872337531000) 18.949783695443998) 19.087695053356999) 19.225606411270000) 19.363517769182998) 19.501429127095999) 19.639340485009001) 19.777251842921999) 19.915163200835000) 20.053074558748001) 20.190985916660999) 20.328897274573997) 20.466808632487002) 20.604719990400000) 20.742631348312997) 20.880542706225999) 21.018454064139000) 21.156365422051998) 21.294276779964999) 21.432188137878001) 21.570099495790998) 21.708010853704000) 21.845922211617001) 21.983833569529999) 22.121744927442997) 22.259656285356002) 22.397567643268999) 22.535479001181997) 22.673390359094999) 22.811301717008000) 22.949213074920998) 23.087124432833999) 23.225035790747000) 23.362947148659998) 23.500858506573000) 23.638769864486001) 23.776681222398999))
+;; Emits 50 distinct f64 constants (group 2) to push sibling pool slots past the 512-item local scan.
+(def- pool-pad-2 ((x f64)) -> f64
+  (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ x 23.914592580311997) 24.052503938225001) 24.190415296137999) 24.328326654050997) 24.466238011963998) 24.604149369877000) 24.742060727789998) 24.879972085702999) 25.017883443616000) 25.155794801528998) 25.293706159441999) 25.431617517355001) 25.569528875267999) 25.707440233180996) 25.845351591094001) 25.983262949006999) 26.121174306919997) 26.259085664832998) 26.396997022746000) 26.534908380658997) 26.672819738571999) 26.810731096485000) 26.948642454397998) 27.086553812310999) 27.224465170224001) 27.362376528136998) 27.500287886050000) 27.638199243962998) 27.776110601875999) 27.914021959789000) 28.051933317701998) 28.189844675614999) 28.327756033527997) 28.465667391440999) 28.603578749354000) 28.741490107266998) 28.879401465179999) 29.017312823093000) 29.155224181005998) 29.293135538919000) 29.431046896831997) 29.568958254744999) 29.706869612658000) 29.844780970570998) 29.982692328483999) 30.120603686396997) 30.258515044309998) 30.396426402223000) 30.534337760135998) 30.672249118048999))
+
+;; Distant sibling user of the same f64 constants (>512 xcmdata items later) exercising global aliasing.
+(def- pool-const-b ((x f64)) -> f64 (f64- (f64* x 1.2345678901234567) -9.876543210987654))
+
+;; Entry point returning a deterministic list verifying all folding, NaN, sign, comparison, and inline invariants.
+(def main ()
+  (let* ((b (lut-bytes))
+         (c1 (hide-i 1))
+         (u0 (hide-i 0))
+         (b-p0 (f64->bits 0.0))
+         (b-m0 (f64->bits -0.0))
+         (b-one (f64->bits 1.0))
+         (b-mone (f64->bits -1.0))
+         (b-half (f64->bits 0.5))
+         (eq-p0-0 (u64= (f64->bits 0.0) 0))
+         (eq-m0-0 (u64= (f64->bits -0.0) 0))
+         (eq-m0-hi (u64= (f64->bits -0.0) 9223372036854775808))
+         (eq-p0-m0 (u64= (f64->bits 0.0) (f64->bits -0.0)))
+         (cmp-u-ok
+           (list (u64< (f64->bits 0.0) (f64->bits -0.0))
+                 (u64< (f64->bits -0.0) (f64->bits 0.0))
+                 (u64<= (f64->bits -0.0) 9223372036854775808)
+                 (u64> (f64->bits -1.0) 9223372036854775807)
+                 (u64>= (f64->bits (bits->f64 18446744073709551615)) (f64->bits -0.0))
+                 (u64< (f64->bits 1.0) (f64->bits -0.0))))
+         (cmp-s-ok
+           (list (< (u64->i64 (f64->bits -0.0)) 0)
+                 (< (u64->i64 (f64->bits -0.0)) (u64->i64 (f64->bits -1.0)))
+                 (> (u64->i64 (f64->bits 1.0)) (u64->i64 (f64->bits -0.0)))
+                 (< (u64->i64 (f64->bits (bits->f64 18446744073709551615))) 0)
+                 (> (u64->i64 (f64->bits (bits->f64 9223372036854775807))) 0)))
+         (rt-p0 (f64->bits (bits->f64 0)))
+         (rt-sub (f64->bits (bits->f64 1)))
+         (rt-m0 (f64->bits (bits->f64 9223372036854775808)))
+         (rt-one (f64->bits (bits->f64 4607182418800017408)))
+         (rt-pinf (f64->bits (bits->f64 9218868437227405312)))
+         (rt-ninf (f64->bits (bits->f64 18442240474082181120)))
+         (rt-qnan (f64->bits (bits->f64 9221120237041090561)))
+         (rt-nqnan (f64->bits (bits->f64 18444492273895866369)))
+         (rt-snan (f64->bits (bits->f64 9218868437227405313)))
+         (rt-nsnan (f64->bits (bits->f64 18442240474082181121)))
+         (rt-maxu (f64->bits (bits->f64 18446744073709551615)))
+         (snan-xblk
+           (list (multi-blk-bits (bits->f64 9218868437227405313) u0 c1)
+                 (multi-blk-bits (bits->f64 (hide-i 9218868437227405313)) u0 c1)
+                 (multi-blk-bits (bits->f64 18442240474082181121) u0 c1)
+                 (multi-blk-bits (bits->f64 (hide-i 18442240474082181121)) u0 c1)))
+         (dyn-ok
+           (and (equal b-p0 (f64->bits (hide-f 0.0)))
+                (equal b-m0 (f64->bits (hide-f -0.0)))
+                (equal b-one (f64->bits (hide-f 1.0)))
+                (equal b-mone (f64->bits (hide-f -1.0)))
+                (equal rt-m0 (f64->bits (bits->f64 (hide-i 9223372036854775808))))
+                (equal rt-qnan (f64->bits (bits->f64 (hide-i 9221120237041090561))))
+                (equal rt-snan (f64->bits (bits->f64 (hide-i 9218868437227405313))))
+                (equal rt-nsnan (f64->bits (bits->f64 (hide-i 18442240474082181121))))
+                (equal rt-maxu (f64->bits (bits->f64 (hide-i 18446744073709551615))))))
+         (cancel-m0 (f64->bits (bits->f64 (f64->bits (hide-f -0.0)))))
+         (cancel-nan (f64->bits (bits->f64 (f64->bits (bits->f64 (hide-i 9221120237041090561))))))
+         (cl-p0 (f64->bits (clamp-signed (hide-f -0.0) 0.0 10.0)))
+         (cl-m0 (f64->bits (clamp-signed (hide-f -0.0) -0.0 10.0)))
+         (cl-hi (f64->bits (clamp-signed (hide-f 42.0) 0.0 10.0)))
+         (lut-bits (f64->bits (run-lut-loop b 0 16 0.0)))
+         (lut-dyn (f64->bits (fast-lut-scale (hide-f 2.0) (hide b))))
+         (lut-cold (f64->bits (fast-lut-scale (hide-f 20.0) (hide b)))))
+    (->> (pool-pad-2 (pool-pad-1 (pool-pad-0 (hide-f 0.0))))
+      (f64+ (f64+ (pool-const-a (hide-f 3.0)) (pool-const-b (hide-f 3.0))))
+      f64->bits
+      (list b-p0
+        b-m0
+        b-one
+        b-mone
+        b-half
+        eq-p0-0
+        eq-m0-0
+        eq-m0-hi
+        eq-p0-m0
+        cmp-u-ok
+        cmp-s-ok
+        rt-p0
+        rt-sub
+        rt-m0
+        rt-one
+        rt-pinf
+        rt-ninf
+        rt-qnan
+        rt-nqnan
+        rt-snan
+        rt-nsnan
+        rt-maxu
+        snan-xblk
+        dyn-ok
+        cancel-m0
+        cancel-nan
+        cl-p0
+        cl-m0
+        cl-hi
+        lut-bits
+        lut-dyn
+        lut-cold))))

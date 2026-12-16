@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 98 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 101 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -485,9 +485,70 @@ fn xa_be_x64_written_gc_in_loop(ivs: Val, lo: Val, hi: Val, loc_map: Val, nonimm
     }
 }
 
-/// Return dead `(gc-slot k)` locations (excluding callee-saved root slots) to scrub on an edge into a `"loop-header"` block,
-/// ONLY when full RA ran (`mode != 'fast`) and `[t-pos, loop-end)` has a GC safepoint and writes to a GC slot that may hold a heap pointer.
-pub fn xa_be_x64_backedge_scrub_locs(bref: Val, air_fn: Val, ctx: Val) -> Val {
+/// Collect `(dst-bid t-pos loop-end dblk)` entries for every `"loop-header"` block whose loop body has a safepoint/csp.
+// local
+fn xa_be_x64_scrub_lh_scan(blks: Val, i: i64, nb: i64, blk_spans: Val, bjoin_m: Val, sps: Val, csps: Val, acc: Val) -> Val {
+    if (i >= nb) {
+        acc
+    } else {
+        let dblk = xa_air_v_blk_at(blks, i);
+        let battrs = xa_air_blk_attrs(dblk);
+        let acc1 = if (!(pairp(battrs) && al_truthy(&(xa_air_v_has_attr_p(battrs, "loop-header"))))) {
+            acc
+        } else {
+            {
+                let sp = blk_spans.get(i);
+                if sp.is_none() {
+                    acc
+                } else {
+                    let t_pos = head(sp);
+                    let tgt_name = xa_air_blk_name(dblk);
+                    let loop_end = xa_be_x64_loop_max_end(blks, 0, nb, tgt_name, t_pos, blk_spans, bjoin_m, tail(sp));
+                    if (al_truthy(&(xa_be_x64_has_sp_in_range_p(sps, t_pos, loop_end))) ||
+                        al_truthy(&(xa_be_x64_has_sp_in_range_p(csps, t_pos, loop_end)))) {
+                        cons(vec![i, t_pos, loop_end, dblk], acc)
+                    } else {
+                        acc
+                    }
+                }
+            }
+        };
+        xa_be_x64_scrub_lh_scan(blks, al_wrap((i + 1)), nb, blk_spans, bjoin_m, sps, csps, acc1)
+    }
+}
+
+/// Populate `dst-bid -> slocs` for each qualifying loop header, reusing function-invariant `nonimm-m`.
+// local
+fn xa_be_x64_scrub_lh_fill(lhs: Val, ivs: Val, loc_map: Val, vmap: Val, nonimm_m: Val, k_roots: i64, n_gc: i64, acc: Val) -> Val {
+    if lhs.is_none() {
+        acc
+    } else {
+        let ent = head(lhs);
+        let dst_bid = nth(0, ent);
+        let t_pos = nth(1, ent);
+        let loop_end = nth(2, ent);
+        let dblk = nth(3, ent);
+        let wr_m = xa_be_x64_written_gc_in_loop(ivs, t_pos, loop_end, loc_map, nonimm_m, HashMap::new());
+        let acc1 = if (wr_m.len() == 0) {
+            acc
+        } else {
+            {
+                let live0 = xa_be_x64_live_gc_at_ivs(ivs, t_pos, loc_map, HashMap::new());
+                let live1 = xa_be_x64_live_gc_bparams(xa_air_blk_params(dblk), vmap, loc_map, live0);
+                let slocs = xa_be_x64_collect_dead_gc(k_roots, n_gc, live1, wr_m, None);
+                if slocs.is_none() {
+                    acc
+                } else {
+                    map_put(acc, dst_bid, slocs)
+                }
+            }
+        };
+        xa_be_x64_scrub_lh_fill(tail(lhs), ivs, loc_map, vmap, nonimm_m, k_roots, n_gc, acc1)
+    }
+}
+
+/// Precompute `dst-bid -> slocs` once per function (computing `imm-m` & `nonimm-m` at most once instead of per edge).
+pub fn xa_be_x64_backedge_scrub_map(air_fn: Val, ctx: Val) -> Val {
     let fr = al_at(ctx, 4);
     let ra_res = al_at(ctx, 5);
     let n_gc = xa_be_x64_fr_n_gc_ra(fr);
@@ -495,40 +556,88 @@ pub fn xa_be_x64_backedge_scrub_locs(bref: Val, air_fn: Val, ctx: Val) -> Val {
     if ((!al_truthy(&(xa_be_x64_fr_counted_p(fr)))) ||
         (n_gc <= k_roots) ||
         al_eq(xa_air_ra_res_mode(ra_res), sym("fast"))) {
-        None
+        HashMap::new()
     } else {
-        let tgt_name = xa_air_v_op_arg1(bref);
-        let dst_bid = (al_at(ctx, 7)).get(tgt_name);
-        let blks = xa_air_fn_blocks(air_fn);
-        let dblk = xa_air_v_blk_at(blks, dst_bid);
-        let battrs = xa_air_blk_attrs(dblk);
-        if (!(pairp(battrs) && al_truthy(&(xa_air_v_has_attr_p(battrs, "loop-header"))))) {
+        let ivinfo = xa_air_ra_res_ivinfo(ra_res);
+        let blk_spans = (if ivinfo.is_none() { None } else { xa_air_ra_ivinfo_blk_spans(ivinfo) });
+        if blk_spans.is_none() {
+            HashMap::new()
+        } else {
+            let blks = xa_air_fn_blocks(air_fn);
+            let nb = xa_air_v_nblks(blks);
+            let bjoin_m = (if (ctx.len() > 9) { al_at(ctx, 9) } else { None });
+            let lhs = xa_be_x64_scrub_lh_scan(blks, 0, nb, blk_spans, bjoin_m, xa_air_ra_ivinfo_safepoints(ivinfo), xa_air_ra_ivinfo_csps(ivinfo), None);
+            if lhs.is_none() {
+                HashMap::new()
+            } else {
+                let ivs = xa_air_ra_ivinfo_ivs(ivinfo);
+                let loc_map = al_at(ctx, 2);
+                let vmap = al_at(ctx, 3);
+                let imm_m = xa_be_x64_imm_vid_map(air_fn, vmap);
+                let nonimm_m = xa_be_x64_nonimm_gc_slots(ivs, loc_map, imm_m, HashMap::new());
+                xa_be_x64_scrub_lh_fill(lhs, ivs, loc_map, vmap, nonimm_m, k_roots, n_gc, HashMap::new())
+            }
+        }
+    }
+}
+
+/// Return dead `(gc-slot k)` locations (excluding callee-saved root slots) to scrub on an edge into a `"loop-header"` block,
+/// ONLY when full RA ran (`mode != 'fast`) and `[t-pos, loop-end)` has a GC safepoint and writes to a GC slot that may hold a heap pointer.
+pub fn xa_be_x64_backedge_scrub_locs(bref: Val, air_fn: Val, ctx: Val) -> Val {
+    if (ctx.len() > 16) {
+        let sm = al_at(ctx, 16);
+        if (sm.is_none() || (sm.len() == 0)) {
             None
         } else {
-            let ivinfo = xa_air_ra_res_ivinfo(ra_res);
-            let blk_spans = (if ivinfo.is_none() { None } else { xa_air_ra_ivinfo_blk_spans(ivinfo) });
-            let sp = (if blk_spans.is_none() { None } else { blk_spans.get(dst_bid) });
-            if sp.is_none() {
+            sm.get((al_at(ctx, 7)).get(xa_air_v_op_arg1(bref)))
+        }
+    } else {
+        let fr = al_at(ctx, 4);
+        let ra_res = al_at(ctx, 5);
+        let n_gc = xa_be_x64_fr_n_gc_ra(fr);
+        let k_roots = xa_list_len(xa_be_x64_fr_saved_roots(fr));
+        if ((!al_truthy(&(xa_be_x64_fr_counted_p(fr)))) ||
+            (n_gc <= k_roots) ||
+            al_eq(xa_air_ra_res_mode(ra_res), sym("fast"))) {
+            None
+        } else {
+            let tgt_name = xa_air_v_op_arg1(bref);
+            let dst_bid = (al_at(ctx, 7)).get(tgt_name);
+            if dst_bid.is_none() {
                 None
             } else {
-                let t_pos = head(sp);
-                let bjoin_m = (if (ctx.len() > 9) { al_at(ctx, 9) } else { None });
-                let loop_end = xa_be_x64_loop_max_end(blks, 0, xa_air_v_nblks(blks), tgt_name, t_pos, blk_spans, bjoin_m, tail(sp));
-                if (!(al_truthy(&(xa_be_x64_has_sp_in_range_p(xa_air_ra_ivinfo_safepoints(ivinfo), t_pos, loop_end))) ||
-                    al_truthy(&(xa_be_x64_has_sp_in_range_p(xa_air_ra_ivinfo_csps(ivinfo), t_pos, loop_end))))) {
+                let blks = xa_air_fn_blocks(air_fn);
+                let dblk = xa_air_v_blk_at(blks, dst_bid);
+                let battrs = xa_air_blk_attrs(dblk);
+                if (!(pairp(battrs) && al_truthy(&(xa_air_v_has_attr_p(battrs, "loop-header"))))) {
                     None
                 } else {
-                    let ivs = xa_air_ra_ivinfo_ivs(ivinfo);
-                    let loc_map = al_at(ctx, 2);
-                    let imm_m = xa_be_x64_imm_vid_map(air_fn, al_at(ctx, 3));
-                    let nonimm_m = xa_be_x64_nonimm_gc_slots(ivs, loc_map, imm_m, HashMap::new());
-                    let wr_m = xa_be_x64_written_gc_in_loop(ivs, t_pos, loop_end, loc_map, nonimm_m, HashMap::new());
-                    if (wr_m.len() == 0) {
+                    let ivinfo = xa_air_ra_res_ivinfo(ra_res);
+                    let blk_spans = (if ivinfo.is_none() { None } else { xa_air_ra_ivinfo_blk_spans(ivinfo) });
+                    let sp = (if blk_spans.is_none() { None } else { blk_spans.get(dst_bid) });
+                    if sp.is_none() {
                         None
                     } else {
-                        let live0 = xa_be_x64_live_gc_at_ivs(ivs, t_pos, loc_map, HashMap::new());
-                        let live1 = xa_be_x64_live_gc_bparams(xa_air_blk_params(dblk), al_at(ctx, 3), loc_map, live0);
-                        xa_be_x64_collect_dead_gc(k_roots, n_gc, live1, wr_m, None)
+                        let t_pos = head(sp);
+                        let bjoin_m = (if (ctx.len() > 9) { al_at(ctx, 9) } else { None });
+                        let loop_end = xa_be_x64_loop_max_end(blks, 0, xa_air_v_nblks(blks), tgt_name, t_pos, blk_spans, bjoin_m, tail(sp));
+                        if (!(al_truthy(&(xa_be_x64_has_sp_in_range_p(xa_air_ra_ivinfo_safepoints(ivinfo), t_pos, loop_end))) ||
+                            al_truthy(&(xa_be_x64_has_sp_in_range_p(xa_air_ra_ivinfo_csps(ivinfo), t_pos, loop_end))))) {
+                            None
+                        } else {
+                            let ivs = xa_air_ra_ivinfo_ivs(ivinfo);
+                            let loc_map = al_at(ctx, 2);
+                            let imm_m = xa_be_x64_imm_vid_map(air_fn, al_at(ctx, 3));
+                            let nonimm_m = xa_be_x64_nonimm_gc_slots(ivs, loc_map, imm_m, HashMap::new());
+                            let wr_m = xa_be_x64_written_gc_in_loop(ivs, t_pos, loop_end, loc_map, nonimm_m, HashMap::new());
+                            if (wr_m.len() == 0) {
+                                None
+                            } else {
+                                let live0 = xa_be_x64_live_gc_at_ivs(ivs, t_pos, loc_map, HashMap::new());
+                                let live1 = xa_be_x64_live_gc_bparams(xa_air_blk_params(dblk), al_at(ctx, 3), loc_map, live0);
+                                xa_be_x64_collect_dead_gc(k_roots, n_gc, live1, wr_m, None)
+                            }
+                        }
                     }
                 }
             }

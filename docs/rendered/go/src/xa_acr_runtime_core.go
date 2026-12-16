@@ -328,6 +328,16 @@ func xaAcrRtCoreEnvAndTcCleanup() any {
 				[]any{alSym("!="), []any{alSym("@l"), []any{alSym("+"), alSym("tc"), 70080}, 0}, 0},
 				[]any{alSym("@s"), []any{alSym("+"), alSym("tc"), 70080}, 0, 0},
 			},
+			[]any{
+				alSym("if"),
+				[]any{alSym("!="), []any{alSym("@l"), []any{alSym("+"), alSym("tc"), 73816}, 0}, 0},
+				[]any{alSym("@s"), []any{alSym("+"), alSym("tc"), 73816}, 0, 0},
+			},
+			[]any{
+				alSym("if"),
+				[]any{alSym("!="), []any{alSym("@l"), []any{alSym("+"), alSym("tc"), 73824}, 0}, 0},
+				[]any{alSym("@s"), []any{alSym("+"), alSym("tc"), 73824}, 0, 0},
+			},
 		},
 	}
 }
@@ -1639,6 +1649,16 @@ func xaAcrRtCoreTcPoolState() any {
 				},
 				[]any{alSym("@s"), []any{alSym("+"), alSym("tc"), 122992}, 0, 0},
 				[]any{alSym("@s"), []any{alSym("+"), alSym("tc"), 123000}, 0, 0},
+				[]any{
+					alSym("if"),
+					[]any{alSym("!="), []any{alSym("@l"), []any{alSym("+"), alSym("tc"), 73816}, 0}, 0},
+					[]any{alSym("@s"), []any{alSym("+"), alSym("tc"), 73816}, 0, 0},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("!="), []any{alSym("@l"), []any{alSym("+"), alSym("tc"), 73824}, 0}, 0},
+					[]any{alSym("@s"), []any{alSym("+"), alSym("tc"), 73824}, 0, 0},
+				},
 				[]any{
 					alSym("if"),
 					[]any{alSym("<="), []any{alSym("@gla"), "acr_pool_cap"}, 16},

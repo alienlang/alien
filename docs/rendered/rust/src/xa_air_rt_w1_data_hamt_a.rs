@@ -3954,7 +3954,41 @@ fn xa_air_rt_w1d_hamt_part_02() -> Val {
             6312,
             sym("cnt"),
             sym("root"),
-            vec![vec![sym("ret"), vec![sym("i64->val"), vec![sym("or"), sym("p"), 5]]]]
+            vec![
+                vec![
+                    sym("let"),
+                    vec![vec![sym("ad"), sym("i64"), vec![sym("tc-load"), sym("arena-depth")]]],
+                    vec![
+                        sym("if"),
+                        vec![sym("!="), sym("ad"), 0],
+                        vec![
+                            sym("let"),
+                            vec![
+                                vec![
+                                    sym("ep"),
+                                    sym("ptr"),
+                                    vec![
+                                        sym("i64->ptr"),
+                                        vec![
+                                            sym("+"),
+                                            vec![sym("+"), vec![sym("tc-load"), sym("base")], 63424],
+                                            vec![sym("shl"), vec![sym("-"), sym("ad"), 1], 5]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            vec![
+                                sym("store"),
+                                sym("i64"),
+                                sym("ep"),
+                                16,
+                                vec![sym("or"), vec![sym("load"), sym("i64"), sym("ep"), 16], 4]
+                            ]
+                        ]
+                    ]
+                ],
+                vec![sym("ret"), vec![sym("i64->val"), vec![sym("or"), sym("p"), 5]]]
+            ]
         ],
         vec![
             sym("routine"),
@@ -3965,7 +3999,41 @@ fn xa_air_rt_w1d_hamt_part_02() -> Val {
             6312,
             sym("cnt"),
             sym("root"),
-            vec![vec![sym("ret"), vec![sym("i64->val"), vec![sym("or"), sym("cur"), 5]]]],
+            vec![
+                vec![
+                    sym("let"),
+                    vec![vec![sym("ad"), sym("i64"), vec![sym("tc-load"), sym("arena-depth")]]],
+                    vec![
+                        sym("if"),
+                        vec![sym("!="), sym("ad"), 0],
+                        vec![
+                            sym("let"),
+                            vec![
+                                vec![
+                                    sym("ep"),
+                                    sym("ptr"),
+                                    vec![
+                                        sym("i64->ptr"),
+                                        vec![
+                                            sym("+"),
+                                            vec![sym("+"), vec![sym("tc-load"), sym("base")], 63424],
+                                            vec![sym("shl"), vec![sym("-"), sym("ad"), 1], 5]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            vec![
+                                sym("store"),
+                                sym("i64"),
+                                sym("ep"),
+                                16,
+                                vec![sym("or"), vec![sym("load"), sym("i64"), sym("ep"), 16], 4]
+                            ]
+                        ]
+                    ]
+                ],
+                vec![sym("ret"), vec![sym("i64->val"), vec![sym("or"), sym("cur"), 5]]]
+            ],
             vec![sym("tailcall"), "rt_w1d_map_alloc_slow", sym("cnt"), sym("root")]
         ],
         vec![

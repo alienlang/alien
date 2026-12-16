@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 125 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 127 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_wasm_push_cmp/6, xa_be_wasm_push_br_cond/5, xa_be_wasm_emit_tree/5, xa_be_wasm_diet_stub_specs/0, xa_be_wasm_slot_fidx_map/5, xa_be_wasm_diet_stub_body/2, xa_be_wasm_divrem_norm/4, xa_be_wasm_divrem_diet/5, xa_be_wasm_emit_loadx_diet/4, xa_be_wasm_fcmp_diet/4, xa_be_wasm_emit_storex_diet/4, xa_be_wasm_w256_fn/2, xa_be_wasm_vpair_plan/7, xa_be_wasm_emit_vpair/7, xa_be_wasm_nloops/4, xa_be_wasm_emit_nloop_br/5, xa_be_wasm_emit_nloop_back/5, xa_be_wasm_gd_scan_blks/5, xa_be_wasm_gd_tag_tail/2, xa_be_wasm_gd_err_str/1, xa_be_wasm_gd_prefix_rev/4, xa_be_wasm_gd_keep_tail/7, xa_be_wasm_gd_fresh/4, xa_be_wasm_diet_guards_mod/3, xa_be_wasm_verify_bin_opts/2, xa_be_wasm_v_max_slots/1, xa_be_wasm_v_avail_bytes/1, xa_be_wasm_verify_ir_mod/3, xa_be_wasm_adj_peers/3, xa_be_wasm_adj_set/3, xa_be_wasm_build_adj/3, xa_be_wasm_used_colors/3, xa_be_wasm_first_free_color/2, xa_be_wasm_color_loop/5, xa_be_wasm_ssync_owners/3, xa_be_wasm_ssync_kill_clob/4]).
+-export([xa_be_wasm_push_cmp/6, xa_be_wasm_push_br_cond/5, xa_be_wasm_emit_tree/5, xa_be_wasm_parse_stubs_str/1, xa_be_wasm_diet_stub_specs/0, xa_be_wasm_slot_fidx_map/5, xa_be_wasm_diet_stub_body/2, xa_be_wasm_divrem_norm/4, xa_be_wasm_divrem_diet/5, xa_be_wasm_emit_loadx_diet/4, xa_be_wasm_fcmp_diet/4, xa_be_wasm_emit_storex_diet/4, xa_be_wasm_w256_fn/2, xa_be_wasm_vpair_plan/7, xa_be_wasm_emit_vpair/7, xa_be_wasm_nloops/4, xa_be_wasm_emit_nloop_br/5, xa_be_wasm_emit_nloop_back/5, xa_be_wasm_gd_scan_blks/5, xa_be_wasm_gd_tag_tail/2, xa_be_wasm_gd_err_str/1, xa_be_wasm_gd_prefix_rev/4, xa_be_wasm_gd_keep_tail/7, xa_be_wasm_gd_fresh/4, xa_be_wasm_diet_guards_mod/3, xa_be_wasm_verify_bin_opts/2, xa_be_wasm_v_max_slots/1, xa_be_wasm_v_avail_bytes/1, xa_be_wasm_verify_ir_mod/3, xa_be_wasm_adj_peers/3, xa_be_wasm_adj_set/3, xa_be_wasm_build_adj/3, xa_be_wasm_used_colors/3, xa_be_wasm_first_free_color/2, xa_be_wasm_color_loop/5, xa_be_wasm_ssync_owners/3, xa_be_wasm_ssync_kill_clob/4]).
 
 %% Push a pure unary op expression onto the Wasm stack; returns `(list acc mc valtype)`.
 % local
@@ -481,16 +481,30 @@ xa_be_wasm_stub_tys(S, I, End, Syms, Bytes) ->
         true -> al_cons(lists:reverse(Syms), lists:reverse(Bytes));
         false ->
             C = al_at(S, I),
-            case (C =:= 45) of
-                true -> [nil];
-                false -> case (C =:= 51) of
-                    true -> xa_be_wasm_stub_tys(S, al_wrap((I + 1)), End, al_cons("i32", Syms), al_cons(127, Bytes));
-                    false -> case (C =:= 54) of
-                        true -> xa_be_wasm_stub_tys(S, al_wrap((I + 1)), End, al_cons("i64", Syms), al_cons(126, Bytes));
-                        false -> xa_be_wasm_stub_tys(S, al_wrap((I + 1)), End, al_cons("f64", Syms), al_cons(124, Bytes))
+            case (C =:= 51) of
+                true -> xa_be_wasm_stub_tys(S, al_wrap((I + 1)), End, al_cons("i32", Syms), al_cons(127, Bytes));
+                false -> case (C =:= 54) of
+                    true -> xa_be_wasm_stub_tys(S, al_wrap((I + 1)), End, al_cons("i64", Syms), al_cons(126, Bytes));
+                    false -> case (C =:= 102) of
+                        true -> xa_be_wasm_stub_tys(S, al_wrap((I + 1)), End, al_cons("f64", Syms), al_cons(124, Bytes));
+                        false -> case (C =:= 118) of
+                            true -> xa_be_wasm_stub_tys(S, al_wrap((I + 1)), End, al_cons("val", Syms), al_cons(126, Bytes));
+                            false -> case (C =:= 112) of
+                                true -> xa_be_wasm_stub_tys(S, al_wrap((I + 1)), End, al_cons("ptr", Syms), al_cons(126, Bytes));
+                                false -> nil
+                            end
+                        end
                     end
                 end
             end
+    end.
+
+% local
+% -spec xa_be_wasm_stub_fld(any(), integer(), integer()) -> any().
+xa_be_wasm_stub_fld(S, Lo, Hi) ->
+    case ((al_wrap((Hi - Lo)) =:= 1) andalso (al_at(S, Lo) =:= 45)) of
+        true -> [nil];
+        false -> xa_be_wasm_stub_tys(S, Lo, Hi, nil, nil)
     end.
 
 % local
@@ -505,16 +519,30 @@ xa_be_wasm_parse_stubs(S, I, N, Acc) ->
                 false -> Sp
             end,
             C1 = string_find(S, ":", I),
-            C2 = string_find(S, ":", al_wrap((C1 + 1))),
-            Ps = xa_be_wasm_stub_tys(S, al_wrap((C1 + 1)), C2, nil, nil),
-            Rs = xa_be_wasm_stub_tys(S, al_wrap((C2 + 1)), End, nil, nil),
-            xa_be_wasm_parse_stubs(
-                S,
-                al_wrap((End + 1)),
-                N,
-                al_cons([al_sub(S, I, C1), al_car(Ps), al_car(Rs), al_cdr(Ps), al_cdr(Rs)], Acc)
-            )
+            C2 = case ((C1 > I) andalso (C1 < End)) of
+                true -> string_find(S, ":", al_wrap((C1 + 1)));
+                false -> -1
+            end,
+            case ((C2 > al_wrap((C1 + 1))) andalso (al_wrap((C2 + 1)) < End)) of
+                true ->
+                    Ps = xa_be_wasm_stub_fld(S, al_wrap((C1 + 1)), C2),
+                    Rs = xa_be_wasm_stub_fld(S, al_wrap((C2 + 1)), End),
+                    case (al_truthy(Ps) andalso al_truthy(Rs)) of
+                        true ->
+                            xa_be_wasm_parse_stubs(
+                                S,
+                                al_wrap((End + 1)),
+                                N,
+                                al_cons([al_sub(S, I, C1), al_car(Ps), al_car(Rs), al_cdr(Ps), al_cdr(Rs)], Acc)
+                            );
+                        false -> xa_be_wasm_parse_stubs(S, al_wrap((End + 1)), N, Acc)
+                    end;
+                false -> xa_be_wasm_parse_stubs(S, al_wrap((End + 1)), N, Acc)
+            end
     end.
+
+xa_be_wasm_parse_stubs_str(S) ->
+    xa_be_wasm_parse_stubs(S, 0, al_len(S), nil).
 
 xa_be_wasm_diet_stub_specs() ->
     S = "__wasm_pro_nat:3:- __wasm_pro_nat_ng:3:- __wasm_epi_ssp:3:- __wasm_pro_ssp384:-:- __wasm_pro_ssp384_ng:-:- __wasm_epi_ssp384:-:- __wasm_ld32:6:6 __wasm_ld32_o:66:6 __wasm_st32:66:- __wasm_st32_o:666:- __wasm_ld64_x8:666:6 __wasm_st64_x8:6666:- __wasm_ld64_x8_11:66:6 __wasm_st64_x8_11:666:- __wasm_ld32_x4:666:6 __wasm_st32_x4:6666:- __wasm_ld32_x4_11:66:6 __wasm_st32_x4_11:666:- __wasm_ld8u:6:6 __wasm_ld8u_o:66:6 __wasm_ld8_x1_14:66:6 __wasm_ld8u_x1_14:66:6 __wasm_ld8_x1_11:66:6 __wasm_ld8u_x1_11:66:6 __wasm_st8_x1_11:666:- __wasm_st8_x1_19:666:- __wasm_tag1_ne:6:3 __wasm_tag1_eq:6:3 __wasm_tag5_ne:6:3 __wasm_tag5_eq:6:3 __wasm_tag2_ne:6:3 __wasm_tag2_eq:6:3 __wasm_vec_wr:6:6 __wasm_shl3_ovf:6:36 __wasm_shl3_ok:6:36 __wasm_sdiv:66:6 __wasm_udiv:66:6 __wasm_srem:66:6 __wasm_urem:66:6 __wasm_f64_to_i64:f:6 __wasm_memcpy:666:- __wasm_memset:636:- __wasm_chk32:6:3 __wasm_chk32_off:66:3 rt_wasm_qs_unpack:333333:- __wasm_r0:-:6 __wasm_r1:-:6 __wasm_r2:-:6 __wasm_r3:-:6 __wasm_r4:-:6 __wasm_r5:-:6 __wasm_r6:-:6 __wasm_r7:-:6 __wasm_r8:-:6 __wasm_r9:-:6 __wasm_r10:-:6 __wasm_r11:-:6 __wasm_r12:-:6 __wasm_r13:-:6 __wasm_r14:-:6 __wasm_r15:-:6 __wasm_w0:6:- __wasm_w1:6:- __wasm_w2:6:- __wasm_w3:6:- __wasm_w4:6:- __wasm_w5:6:- __wasm_w6:6:- __wasm_w7:6:- __wasm_w8:6:- __wasm_w9:6:- __wasm_w10:6:- __wasm_w11:6:- __wasm_w12:6:- __wasm_w13:6:- __wasm_w14:6:- __wasm_w15:6:- __wasm_r01:-:66 __wasm_r012:-:666 __wasm_r23:-:66 __wasm_w01:66:- __wasm_w012:666:- __wasm_w23:66:- ",

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 117 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 118 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1481,17 +1481,22 @@ def xa_air_rt_no_fut_elf_alts():
         cons("rt_w1s_fut_weak_reg", "rt_lib_actor_detach_nopar")
     ]
 
-# Closed-world static-ELF aliases for minimal programs with no arenas, vectors, or file writes.
-# local
-def xa_air_rt_cli_min_elf_alts():
+# Closed-world static-ELF aliases for programs with no reachable with-arena entry or parallel tasks.
+def xa_air_rt_no_arena_elf_alts():
     return [
         cons("rt_arena_unwind_to", "rt_pal_futex_table_destroy"),
         cons("rt_arena_unwind_to_depth", "rt_pal_futex_table_destroy"),
         cons("rt_w1s_sync_arenas", "rt_pal_futex_table_destroy"),
-        cons("rt_w1s_arena_grow", "rt_pal_futex_table_init"),
-        cons("rt_b_vec", "rt_pal_futex_table_init"),
-        cons("rt_w1s_file_str_storage", "rt_pal_futex_table_init")
+        cons("rt_w1s_arena_grow", "rt_pal_futex_table_init")
     ]
+
+# Closed-world static-ELF aliases for minimal programs with no arenas, vectors, or file writes.
+# local
+def xa_air_rt_cli_min_elf_alts():
+    return cons(
+        cons("rt_b_vec", "rt_pal_futex_table_init"),
+        cons(cons("rt_w1s_file_str_storage", "rt_pal_futex_table_init"), xa_air_rt_no_arena_elf_alts())
+    )
 
 # Closed-world static-ELF subtype and pool-kind aliases, each family bound to its own exclusive 3-6 B target.
 # local

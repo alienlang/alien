@@ -596,32 +596,62 @@ export function xaBeA64EmitFcmpFlags(args: unknown, valtbl: unknown, locMap: unk
 
 /** Map IEEE-754 float predicates representable by a single ARMv8 condition code after `fcmp-d` (all except `ueq`/`one`). */
 export function xaBeA64FcmpSingleCc(pred: unknown): unknown {
-  if ((al_equal(pred, "oeq") || al_equal(pred, "eq"))) {
-    return "eq";
-  } else if ((al_equal(pred, "une") || al_equal(pred, "ne"))) {
-    return "ne";
-  } else if ((al_equal(pred, "olt") || al_equal(pred, "lt"))) {
-    return "mi";
-  } else if ((al_equal(pred, "ole") || al_equal(pred, "le"))) {
-    return "ls";
-  } else if ((al_equal(pred, "ogt") || al_equal(pred, "gt"))) {
-    return "gt";
-  } else if ((al_equal(pred, "oge") || al_equal(pred, "ge"))) {
-    return "ge";
-  } else if (al_equal(pred, "ult")) {
-    return "lt";
-  } else if (al_equal(pred, "ule")) {
-    return "le";
-  } else if (al_equal(pred, "ugt")) {
-    return "hi";
-  } else if (al_equal(pred, "uge")) {
-    return "pl";
-  } else if (al_equal(pred, "ord")) {
-    return "vc";
-  } else if (al_equal(pred, "uno")) {
-    return "vs";
-  } else {
-    return null;
+  switch (xaKvUint(
+  pred,
+  " oeq:0 eq:0 une:1 ne:1 olt:2 lt:2 ole:3 le:3 ogt:4 gt:4 oge:5 ge:5 ult:6 ule:7 ugt:8 uge:9 ord:10 uno:11 "
+)) {
+    case 0n:
+    {
+      return "eq";
+    }
+    case 1n:
+    {
+      return "ne";
+    }
+    case 2n:
+    {
+      return "mi";
+    }
+    case 3n:
+    {
+      return "ls";
+    }
+    case 4n:
+    {
+      return "gt";
+    }
+    case 5n:
+    {
+      return "ge";
+    }
+    case 6n:
+    {
+      return "lt";
+    }
+    case 7n:
+    {
+      return "le";
+    }
+    case 8n:
+    {
+      return "hi";
+    }
+    case 9n:
+    {
+      return "pl";
+    }
+    case 10n:
+    {
+      return "vc";
+    }
+    case 11n:
+    {
+      return "vs";
+    }
+    default:
+    {
+      return null;
+    }
   }
 }
 

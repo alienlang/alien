@@ -4820,6 +4820,41 @@ template <typename C> inline auto al_reverse(const C& xs) {
     sexp(al_sym("k"), al_sym("val")),
     sexp(al_sym("v"), al_sym("val"))
   ), al_sym("->"), sexp(al_sym("val")), sexp(al_sym("attrs"), al_sym("noguard")), sexp(
+    al_sym("let"),
+    sexp(sexp(al_sym("ad"), al_sym("i64"), sexp(al_sym("tc-load"), al_sym("arena-depth")))),
+    sexp(
+      al_sym("if"),
+      sexp(al_sym("!="), al_sym("ad"), int64_t{0}),
+      sexp(
+        al_sym("let"),
+        sexp(
+          sexp(
+            al_sym("ep"),
+            al_sym("ptr"),
+            sexp(
+              al_sym("i64->ptr"),
+              sexp(
+                al_sym("+"),
+                sexp(al_sym("+"), sexp(al_sym("tc-load"), al_sym("base")), int64_t{63424}),
+                sexp(al_sym("shl"), sexp(al_sym("-"), al_sym("ad"), int64_t{1}), int64_t{5})
+              )
+            )
+          )
+        ),
+        sexp(
+          al_sym("store"),
+          al_sym("i64"),
+          al_sym("ep"),
+          int64_t{16},
+          sexp(
+            al_sym("or"),
+            sexp(al_sym("load"), al_sym("i64"), al_sym("ep"), int64_t{16}),
+            int64_t{4}
+          )
+        )
+      )
+    )
+  ), sexp(
     al_sym("let*"),
     sexp(
       sexp(
@@ -5148,6 +5183,41 @@ template <typename C> inline auto al_reverse(const C& xs) {
       int64_t{6312}
     ),
     sexp(al_sym("tailcall"), "rt_w1d_err_not_map_val")
+  ), sexp(
+    al_sym("let"),
+    sexp(sexp(al_sym("ad"), al_sym("i64"), sexp(al_sym("tc-load"), al_sym("arena-depth")))),
+    sexp(
+      al_sym("if"),
+      sexp(al_sym("!="), al_sym("ad"), int64_t{0}),
+      sexp(
+        al_sym("let"),
+        sexp(
+          sexp(
+            al_sym("ep"),
+            al_sym("ptr"),
+            sexp(
+              al_sym("i64->ptr"),
+              sexp(
+                al_sym("+"),
+                sexp(al_sym("+"), sexp(al_sym("tc-load"), al_sym("base")), int64_t{63424}),
+                sexp(al_sym("shl"), sexp(al_sym("-"), al_sym("ad"), int64_t{1}), int64_t{5})
+              )
+            )
+          )
+        ),
+        sexp(
+          al_sym("store"),
+          al_sym("i64"),
+          al_sym("ep"),
+          int64_t{16},
+          sexp(
+            al_sym("or"),
+            sexp(al_sym("load"), al_sym("i64"), al_sym("ep"), int64_t{16}),
+            int64_t{4}
+          )
+        )
+      )
+    )
   ), sexp(
     al_sym("let*"),
     sexp(

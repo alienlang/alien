@@ -2636,59 +2636,14 @@ func xaBeWasmFidx(nm any, mc any) any {
 
 // Hot-offset 64-bit load helper specs (single i64 base arg -> i64) for common Alien object/struct offsets.
 func xaBeWasmLd64Specs() any {
-	return []any{
-		[]any{"__wasm_ld64", []any{"i64"}, []any{"i64"}, []any{126}, []any{126}},
-		[]any{"__wasm_ld64_o", []any{"i64", "i64"}, []any{"i64"}, []any{126, 126}, []any{126}},
-		[]any{"__wasm_ld64_m5", []any{"i64"}, []any{"i64"}, []any{126}, []any{126}},
-		[]any{"__wasm_ld64_3", []any{"i64"}, []any{"i64"}, []any{126}, []any{126}},
-		[]any{"__wasm_ld64_6", []any{"i64"}, []any{"i64"}, []any{126}, []any{126}},
-		[]any{"__wasm_ld64_7", []any{"i64"}, []any{"i64"}, []any{126}, []any{126}},
-		[]any{"__wasm_ld64_8", []any{"i64"}, []any{"i64"}, []any{126}, []any{126}},
-		[]any{"__wasm_ld64_11", []any{"i64"}, []any{"i64"}, []any{126}, []any{126}},
-		[]any{"__wasm_ld64_14", []any{"i64"}, []any{"i64"}, []any{126}, []any{126}},
-		[]any{"__wasm_ld64_15", []any{"i64"}, []any{"i64"}, []any{126}, []any{126}},
-		[]any{"__wasm_ld64_16", []any{"i64"}, []any{"i64"}, []any{126}, []any{126}},
-		[]any{"__wasm_ld64_19", []any{"i64"}, []any{"i64"}, []any{126}, []any{126}},
-		[]any{"__wasm_ld64_24", []any{"i64"}, []any{"i64"}, []any{126}, []any{126}},
-		[]any{"__wasm_ld64_27", []any{"i64"}, []any{"i64"}, []any{126}, []any{126}},
-		[]any{"__wasm_ld8", []any{"i64"}, []any{"i64"}, []any{126}, []any{126}},
-		[]any{"__wasm_ld8_o", []any{"i64", "i64"}, []any{"i64"}, []any{126, 126}, []any{126}},
-		[]any{"__wasm_st8", []any{"i64", "i64"}, nil, []any{126, 126}, nil},
-		[]any{"__wasm_st8_o", []any{"i64", "i64", "i64"}, nil, []any{126, 126, 126}, nil},
-	}
+	return xaBeWasmParseStubsStr("__wasm_ld64:6:6 __wasm_ld64_o:66:6 __wasm_ld64_m5:6:6 __wasm_ld64_3:6:6 __wasm_ld64_6:6:6 __wasm_ld64_7:6:6 __wasm_ld64_8:6:6 __wasm_ld64_11:6:6 __wasm_ld64_14:6:6 __wasm_ld64_15:6:6 __wasm_ld64_16:6:6 __wasm_ld64_19:6:6 __wasm_ld64_24:6:6 __wasm_ld64_27:6:6 __wasm_ld8:6:6 __wasm_ld8_o:66:6 __wasm_st8:66:- __wasm_st8_o:666:- ")
 }
 
 // Outlined bounds-checked store, address-check, shadow-frame, and bump-alloc helper specs (placed at low indices < 128).
 func xaBeWasmCompactSpecs() any {
 	return xaAppendFast(
-		xaBeWasmLd64Specs(),
-		xaAppendFast(
-			xaBeWasmDietStubSpecs(),
-			[]any{
-				[]any{"__wasm_st64", []any{"i64", "i64"}, nil, []any{126, 126}, nil},
-				[]any{"__wasm_st64_o", []any{"i64", "i64", "i64"}, nil, []any{126, 126, 126}, nil},
-				[]any{"__wasm_st64_8", []any{"i64", "i64"}, nil, []any{126, 126}, nil},
-				[]any{"__wasm_st64_16", []any{"i64", "i64"}, nil, []any{126, 126}, nil},
-				[]any{"__wasm_st64_24", []any{"i64", "i64"}, nil, []any{126, 126}, nil},
-				[]any{"__wasm_st64_32", []any{"i64", "i64"}, nil, []any{126, 126}, nil},
-				[]any{"__wasm_chk1", []any{"i64"}, []any{"i32"}, []any{126}, []any{127}},
-				[]any{"__wasm_chk2", []any{"i64"}, []any{"i32"}, []any{126}, []any{127}},
-				[]any{"__wasm_chk4", []any{"i64"}, []any{"i32"}, []any{126}, []any{127}},
-				[]any{"__wasm_chk8", []any{"i64"}, []any{"i32"}, []any{126}, []any{127}},
-				[]any{"__wasm_chk16", []any{"i64"}, []any{"i32"}, []any{126}, []any{127}},
-				[]any{"__wasm_chk16_off", []any{"i64", "i64"}, []any{"i32"}, []any{126, 126}, []any{127}},
-				[]any{"__wasm_pro", []any{"i32", "i32"}, []any{"i32"}, []any{127, 127}, []any{127}},
-				[]any{"__wasm_pro_ng", []any{"i32", "i32"}, []any{"i32"}, []any{127, 127}, []any{127}},
-				[]any{"__wasm_pro_v", []any{"i32", "i32"}, nil, []any{127, 127}, nil},
-				[]any{"__wasm_pro_v_ng", []any{"i32", "i32"}, nil, []any{127, 127}, nil},
-				[]any{"__wasm_pro0", nil, nil, nil, nil},
-				[]any{"__wasm_pro0_ng", nil, nil, nil, nil},
-				[]any{"__wasm_epi", nil, nil, nil, nil},
-				[]any{"__wasm_epi1", nil, nil, nil, nil},
-				[]any{"__wasm_try_alloc", []any{"i64"}, []any{"i64"}, []any{126}, []any{126}},
-				[]any{"__wasm_alloc_hdr", []any{"i64", "i64"}, []any{"i64"}, []any{126, 126}, []any{126}},
-			},
-		),
+		xaAppendFast(xaBeWasmLd64Specs(), xaBeWasmDietStubSpecs()),
+		xaBeWasmParseStubsStr("__wasm_st64:66:- __wasm_st64_o:666:- __wasm_st64_8:66:- __wasm_st64_16:66:- __wasm_st64_24:66:- __wasm_st64_32:66:- __wasm_chk1:6:3 __wasm_chk2:6:3 __wasm_chk4:6:3 __wasm_chk8:6:3 __wasm_chk16:6:3 __wasm_chk16_off:66:3 __wasm_pro:33:3 __wasm_pro_ng:33:3 __wasm_pro_v:33:- __wasm_pro_v_ng:33:- __wasm_pro0:-:- __wasm_pro0_ng:-:- __wasm_epi:-:- __wasm_epi1:-:- __wasm_try_alloc:6:6 __wasm_alloc_hdr:66:6 "),
 	)
 }
 
@@ -2696,67 +2651,7 @@ func xaBeWasmCompactSpecs() any {
 func xaBeWasmStubSpecs() any {
 	return xaAppendFast(
 		xaBeWasmCompactSpecs(),
-		[]any{
-			[]any{"rt_gc_entry", nil, nil, nil, nil},
-			[]any{"rt_call_clo", []any{"val", "i64", "ptr"}, []any{"val"}, []any{126, 126, 126}, []any{126}},
-			[]any{"rt_call_clo_vec", []any{"val", "val"}, []any{"val"}, []any{126, 126}, []any{126}},
-			[]any{"rt_sha256_blocks_shani", []any{"i64", "i64", "i64"}, nil, []any{126, 126, 126}, nil},
-			[]any{
-				"rt_crc32c_hw",
-				[]any{"i64", "i64", "i64"},
-				[]any{"i64"},
-				[]any{126, 126, 126},
-				[]any{126},
-			},
-			[]any{"rt_wasm_memory_size", nil, []any{"i64"}, nil, []any{126}},
-			[]any{"rt_wasm_memory_grow", []any{"i64"}, []any{"i64"}, []any{126}, []any{126}},
-			[]any{
-				"rt_wasm_host_write",
-				[]any{"i64", "i64", "i64"},
-				[]any{"i64"},
-				[]any{126, 126, 126},
-				[]any{126},
-			},
-			[]any{
-				"rt_wasm_host_read",
-				[]any{"i64", "i64", "i64"},
-				[]any{"i64"},
-				[]any{126, 126, 126},
-				[]any{126},
-			},
-			[]any{"rt_wasm_host_exit", []any{"i64"}, nil, []any{126}, nil},
-			[]any{"rt_wasm_clock_ns", []any{"i64"}, []any{"i64"}, []any{126}, []any{126}},
-			[]any{"rt_wasm_wall_ns", nil, []any{"i64"}, nil, []any{126}},
-			[]any{"rt_sb_longjmp", []any{"i64"}, nil, []any{126}, nil},
-			[]any{
-				"rt_jit_invoke_tramp",
-				[]any{"i64", "i64", "i64", "i64", "i64", "i64", "i64"},
-				[]any{"val"},
-				[]any{126, 126, 126, 126, 126, 126, 126},
-				[]any{126},
-			},
-			[]any{
-				"rt_clone_thread",
-				[]any{"i64", "i64", "i64", "i64"},
-				[]any{"i64"},
-				[]any{126, 126, 126, 126},
-				[]any{126},
-			},
-			[]any{"rt_lib_run_init_on_tc", []any{"i64"}, []any{"i64"}, []any{126}, []any{126}},
-			[]any{"rt_wasm_oob_trap", nil, nil, nil, nil},
-			[]any{"rt_wasm_stack_trap", nil, nil, nil, nil},
-			[]any{"rt_wasm_reset_state", nil, nil, nil, nil},
-			[]any{
-				"rt_wasm_restore_state",
-				[]any{"i64", "i64", "i64", "i64", "i64", "i64"},
-				nil,
-				[]any{126, 126, 126, 126, 126, 126},
-				nil,
-			},
-			[]any{"rt_wasm_host_return", nil, nil, nil, nil},
-			[]any{"rt_wasm_sync_memlim", nil, nil, nil, nil},
-			[]any{"rt_wasm_leaf_cold", []any{"i32"}, nil, []any{127}, nil},
-		},
+		xaBeWasmParseStubsStr("rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- "),
 	)
 }
 

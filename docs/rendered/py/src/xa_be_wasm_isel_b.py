@@ -1031,80 +1031,20 @@ def xa_be_wasm_switch_arms(scrut, valp, arms, dflt, bi, d, fx, mc, acc):
 
 # Ops the lowering dispatcher implements (used by the fail-closed pre-scan).
 def xa_be_wasm_op_supported_p(op):
-    return (
-        True
-        if al_equal(op, "h.const")
-        else (
-            True
-            if al_equal(op, "h.refine")
-            else (
-                True
-                if al_equal(op, "h.clo.new")
-                else (
-                    True
-                    if al_equal(op, "h.arena.enter")
-                    else (
-                        True
-                        if al_equal(op, "h.arena.exit")
-                        else (
-                            True
-                            if al_equal(op, "h.mv.call")
-                            else (
-                                True
-                                if al_equal(op, "call")
-                                else (
-                                    True
-                                    if al_equal(op, "call.u")
-                                    else (
-                                        True
-                                        if al_equal(op, "call.rt")
-                                        else (
-                                            True
-                                            if al_equal(op, "call.clo")
-                                            else (
-                                                True
-                                                if al_equal(op, "call.ext")
-                                                else (
-                                                    True
-                                                    if al_equal(op, "call.ext.raw")
-                                                    else (
-                                                        True
-                                                        if al_equal(op, "v.load")
-                                                        else (
-                                                            True
-                                                            if al_equal(op, "v.store")
-                                                            else (
-                                                                True
-                                                                if al_equal(op, "v.zeroupper")
-                                                                else al_or(
-                                                                    xa_be_wasm_simd_op_p(op),
-                                                                    lambda: (
-                                                                        al_bool((al_len(op) >= 2)) and
-                                                                        (
-                                                                            al_equal(al_sub(op, 0, 2), "l.") and
-                                                                            (
-                                                                                al_bool((not (xa_air_op_info(op) is None))) and
-                                                                                (
-                                                                                    al_bool((not al_equal(op, "l.alloca.dyn"))) and
-                                                                                    (
-                                                                                        al_bool((not al_equal(op, "l.load.vol"))) and
-                                                                                        (al_bool((not al_equal(op, "l.store.vol"))) and al_bool((not al_equal(op, "l.isa"))))
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
+    return al_or(
+        xa_set_has(
+            op,
+            " h.const h.refine h.clo.new h.arena.enter h.arena.exit h.mv.call call call.u call.rt call.clo call.ext call.ext.raw v.load v.store v.zeroupper "
+        ),
+        lambda: al_or(
+            xa_be_wasm_simd_op_p(op),
+            lambda: (
+                al_bool((al_len(op) >= 2)) and
+                (
+                    al_equal(al_sub(op, 0, 2), "l.") and
+                    (
+                        al_bool((not (xa_air_op_info(op) is None))) and
+                        al_bool((not al_truthy(xa_set_has(op, " l.alloca.dyn l.load.vol l.store.vol l.isa "))))
                     )
                 )
             )

@@ -844,46 +844,9 @@ function xaUqJoinVals(v1, v2) {
 
 /** Unary read-only builtins (predicates, lengths, sums) that borrow a `!T` argument without consuming ownership. */
 function xaUqRo1argP(hn) {
-  return xaStrIn(
+  return xaSetHas(
     hn,
-    "null",
-    "not",
-    "pairp",
-    "symbolp",
-    "stringp",
-    "numberp",
-    "functionp",
-    "futurep",
-    "vecp",
-    "pvecp",
-    "__xa_plain_vec_p",
-    "mapp",
-    "pidp",
-    "slicep",
-    "f64p",
-    "i64-vecp",
-    "f64-vecp",
-    "f32-vecp",
-    "i32-vecp",
-    "u8-vecp",
-    "len",
-    "length",
-    "vec-len",
-    "i64-vec-len",
-    "f64-vec-len",
-    "f32-vec-len",
-    "i32-vec-len",
-    "u8-vec-len",
-    "map-len",
-    "map-keys",
-    "strbuf-len",
-    "strbuf-to-str",
-    "strbufp",
-    "i64-vec-sum",
-    "f64-vec-sum",
-    "f32-vec-sum",
-    "i32-vec-sum",
-    "u8-vec-sum"
+    " null not pairp symbolp stringp numberp functionp futurep vecp pvecp __xa_plain_vec_p mapp pidp slicep f64p i64-vecp f64-vecp f32-vecp i32-vecp u8-vecp len length vec-len i64-vec-len f64-vec-len f32-vec-len i32-vec-len u8-vec-len map-len map-keys strbuf-len strbuf-to-str strbufp i64-vec-sum f64-vec-sum f32-vec-sum i32-vec-sum u8-vec-sum "
   );
 }
 

@@ -1956,101 +1956,20 @@ def xa_be_wasm_fidx(nm, mc):
 
 # Hot-offset 64-bit load helper specs (single i64 base arg -> i64) for common Alien object/struct offsets.
 def xa_be_wasm_ld64_specs():
-    return [
-        ["__wasm_ld64", ["i64"], ["i64"], [126], [126]],
-        ["__wasm_ld64_o", ["i64", "i64"], ["i64"], [126, 126], [126]],
-        ["__wasm_ld64_m5", ["i64"], ["i64"], [126], [126]],
-        ["__wasm_ld64_3", ["i64"], ["i64"], [126], [126]],
-        ["__wasm_ld64_6", ["i64"], ["i64"], [126], [126]],
-        ["__wasm_ld64_7", ["i64"], ["i64"], [126], [126]],
-        ["__wasm_ld64_8", ["i64"], ["i64"], [126], [126]],
-        ["__wasm_ld64_11", ["i64"], ["i64"], [126], [126]],
-        ["__wasm_ld64_14", ["i64"], ["i64"], [126], [126]],
-        ["__wasm_ld64_15", ["i64"], ["i64"], [126], [126]],
-        ["__wasm_ld64_16", ["i64"], ["i64"], [126], [126]],
-        ["__wasm_ld64_19", ["i64"], ["i64"], [126], [126]],
-        ["__wasm_ld64_24", ["i64"], ["i64"], [126], [126]],
-        ["__wasm_ld64_27", ["i64"], ["i64"], [126], [126]],
-        ["__wasm_ld8", ["i64"], ["i64"], [126], [126]],
-        ["__wasm_ld8_o", ["i64", "i64"], ["i64"], [126, 126], [126]],
-        ["__wasm_st8", ["i64", "i64"], None, [126, 126], None],
-        ["__wasm_st8_o", ["i64", "i64", "i64"], None, [126, 126, 126], None]
-    ]
+    return xa_be_wasm_parse_stubs_str("__wasm_ld64:6:6 __wasm_ld64_o:66:6 __wasm_ld64_m5:6:6 __wasm_ld64_3:6:6 __wasm_ld64_6:6:6 __wasm_ld64_7:6:6 __wasm_ld64_8:6:6 __wasm_ld64_11:6:6 __wasm_ld64_14:6:6 __wasm_ld64_15:6:6 __wasm_ld64_16:6:6 __wasm_ld64_19:6:6 __wasm_ld64_24:6:6 __wasm_ld64_27:6:6 __wasm_ld8:6:6 __wasm_ld8_o:66:6 __wasm_st8:66:- __wasm_st8_o:666:- ")
 
 # Outlined bounds-checked store, address-check, shadow-frame, and bump-alloc helper specs (placed at low indices < 128).
 def xa_be_wasm_compact_specs():
     return xa_append_fast(
-        xa_be_wasm_ld64_specs(),
-        xa_append_fast(
-            xa_be_wasm_diet_stub_specs(),
-            [
-                ["__wasm_st64", ["i64", "i64"], None, [126, 126], None],
-                ["__wasm_st64_o", ["i64", "i64", "i64"], None, [126, 126, 126], None],
-                ["__wasm_st64_8", ["i64", "i64"], None, [126, 126], None],
-                ["__wasm_st64_16", ["i64", "i64"], None, [126, 126], None],
-                ["__wasm_st64_24", ["i64", "i64"], None, [126, 126], None],
-                ["__wasm_st64_32", ["i64", "i64"], None, [126, 126], None],
-                ["__wasm_chk1", ["i64"], ["i32"], [126], [127]],
-                ["__wasm_chk2", ["i64"], ["i32"], [126], [127]],
-                ["__wasm_chk4", ["i64"], ["i32"], [126], [127]],
-                ["__wasm_chk8", ["i64"], ["i32"], [126], [127]],
-                ["__wasm_chk16", ["i64"], ["i32"], [126], [127]],
-                ["__wasm_chk16_off", ["i64", "i64"], ["i32"], [126, 126], [127]],
-                ["__wasm_pro", ["i32", "i32"], ["i32"], [127, 127], [127]],
-                ["__wasm_pro_ng", ["i32", "i32"], ["i32"], [127, 127], [127]],
-                ["__wasm_pro_v", ["i32", "i32"], None, [127, 127], None],
-                ["__wasm_pro_v_ng", ["i32", "i32"], None, [127, 127], None],
-                ["__wasm_pro0", None, None, None, None],
-                ["__wasm_pro0_ng", None, None, None, None],
-                ["__wasm_epi", None, None, None, None],
-                ["__wasm_epi1", None, None, None, None],
-                ["__wasm_try_alloc", ["i64"], ["i64"], [126], [126]],
-                ["__wasm_alloc_hdr", ["i64", "i64"], ["i64"], [126, 126], [126]]
-            ]
-        )
+        xa_append_fast(xa_be_wasm_ld64_specs(), xa_be_wasm_diet_stub_specs()),
+        xa_be_wasm_parse_stubs_str("__wasm_st64:66:- __wasm_st64_o:666:- __wasm_st64_8:66:- __wasm_st64_16:66:- __wasm_st64_24:66:- __wasm_st64_32:66:- __wasm_chk1:6:3 __wasm_chk2:6:3 __wasm_chk4:6:3 __wasm_chk8:6:3 __wasm_chk16:6:3 __wasm_chk16_off:66:3 __wasm_pro:33:3 __wasm_pro_ng:33:3 __wasm_pro_v:33:- __wasm_pro_v_ng:33:- __wasm_pro0:-:- __wasm_pro0_ng:-:- __wasm_epi:-:- __wasm_epi1:-:- __wasm_try_alloc:6:6 __wasm_alloc_hdr:66:6 ")
     )
 
 # Hand-written wasm stub specs: (name air-param-types air-rets wasm-params wasm-results).
 def xa_be_wasm_stub_specs():
     return xa_append_fast(
         xa_be_wasm_compact_specs(),
-        [
-            ["rt_gc_entry", None, None, None, None],
-            ["rt_call_clo", ["val", "i64", "ptr"], ["val"], [126, 126, 126], [126]],
-            ["rt_call_clo_vec", ["val", "val"], ["val"], [126, 126], [126]],
-            ["rt_sha256_blocks_shani", ["i64", "i64", "i64"], None, [126, 126, 126], None],
-            ["rt_crc32c_hw", ["i64", "i64", "i64"], ["i64"], [126, 126, 126], [126]],
-            ["rt_wasm_memory_size", None, ["i64"], None, [126]],
-            ["rt_wasm_memory_grow", ["i64"], ["i64"], [126], [126]],
-            ["rt_wasm_host_write", ["i64", "i64", "i64"], ["i64"], [126, 126, 126], [126]],
-            ["rt_wasm_host_read", ["i64", "i64", "i64"], ["i64"], [126, 126, 126], [126]],
-            ["rt_wasm_host_exit", ["i64"], None, [126], None],
-            ["rt_wasm_clock_ns", ["i64"], ["i64"], [126], [126]],
-            ["rt_wasm_wall_ns", None, ["i64"], None, [126]],
-            ["rt_sb_longjmp", ["i64"], None, [126], None],
-            [
-                "rt_jit_invoke_tramp",
-                ["i64", "i64", "i64", "i64", "i64", "i64", "i64"],
-                ["val"],
-                [126, 126, 126, 126, 126, 126, 126],
-                [126]
-            ],
-            ["rt_clone_thread", ["i64", "i64", "i64", "i64"], ["i64"], [126, 126, 126, 126], [126]],
-            ["rt_lib_run_init_on_tc", ["i64"], ["i64"], [126], [126]],
-            ["rt_wasm_oob_trap", None, None, None, None],
-            ["rt_wasm_stack_trap", None, None, None, None],
-            ["rt_wasm_reset_state", None, None, None, None],
-            [
-                "rt_wasm_restore_state",
-                ["i64", "i64", "i64", "i64", "i64", "i64"],
-                None,
-                [126, 126, 126, 126, 126, 126],
-                None
-            ],
-            ["rt_wasm_host_return", None, None, None, None],
-            ["rt_wasm_sync_memlim", None, None, None, None],
-            ["rt_wasm_leaf_cold", ["i32"], None, [127], None]
-        ]
+        xa_be_wasm_parse_stubs_str("rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- ")
     )
 
 # Append bytes [lsrc, lsrc+ln) into a capped linear-memory buffer whose i32 length lives at len-addr, optionally NUL-terminating.
