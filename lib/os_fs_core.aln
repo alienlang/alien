@@ -1056,28 +1056,21 @@
   (def os-fs-tx-begin ((st FsStore) (cap-slot i64) (caller-dom i64) (now-ms i64) (space-id i64)) -> (res/Result TxHandle str)
     (tx-begin-impl st cap-slot caller-dom now-ms space-id))
 
+  ;; Prepend reversed prefix xs onto acc in O(1) stack.
+  (def- rev-append-lrec ((xs (list LogRecord)) (acc (list LogRecord))) -> (list LogRecord)
+    (if (null xs) acc (rev-append-lrec (cdr xs) (cons (car xs) acc))))
+  ;; Append a CREATE intent to an open transaction in O(1) (public txhandle-ops preserves FIFO order).
   (def os-fs-tx-add-create ((tx TxHandle) (cap-slot i64) (type-bit i64) (req-cls i64) (req-sinks i64)
                             (label str) (tags (list str)) (attrs (map str str)) (payload str)) -> TxHandle
-    (make-txhandle (txhandle-boot-id tx) (txhandle-space-id tx) (txhandle-dom-id tx) (txhandle-dom-gen tx)
-                   (txhandle-base-space-gen tx) (txhandle-base-root-cid tx)
-                   (txhandle-prov-hwm tx) (txhandle-prov-fhwm tx) (txhandle-prov-sinks tx)
-                   (append (txhandle-ops tx)
-                           (list (make-txop 1 cap-slot 0 type-bit req-cls req-sinks label tags attrs payload t)))))
-
+    (os-fs-txhandle-push-op tx (make-txop 1 cap-slot 0 type-bit req-cls req-sinks label tags attrs payload t)))
+  ;; Append an UPDATE intent to an open transaction in O(1) (public txhandle-ops preserves FIFO order).
   (def os-fs-tx-add-update ((tx TxHandle) (cap-slot i64) (obj-id i64) (new-cls i64) (new-sinks i64)
                             (tags (list str)) (attrs (map str str)) (payload (? str))) -> TxHandle
-    (make-txhandle (txhandle-boot-id tx) (txhandle-space-id tx) (txhandle-dom-id tx) (txhandle-dom-gen tx)
-                   (txhandle-base-space-gen tx) (txhandle-base-root-cid tx)
-                   (txhandle-prov-hwm tx) (txhandle-prov-fhwm tx) (txhandle-prov-sinks tx)
-                   (append (txhandle-ops tx)
-                           (list (make-txop 2 cap-slot obj-id 0 new-cls new-sinks "" tags attrs
-                                            (if (null payload) "" payload) (not (null payload)))))))
-
+    (os-fs-txhandle-push-op tx (make-txop 2 cap-slot obj-id 0 new-cls new-sinks "" tags attrs
+                                          (if (null payload) "" payload) (not (null payload)))))
+  ;; Append a DEL intent to an open transaction in O(1) (public txhandle-ops preserves FIFO order).
   (def os-fs-tx-add-del ((tx TxHandle) (cap-slot i64) (obj-id i64)) -> TxHandle
-    (make-txhandle (txhandle-boot-id tx) (txhandle-space-id tx) (txhandle-dom-id tx) (txhandle-dom-gen tx)
-                   (txhandle-base-space-gen tx) (txhandle-base-root-cid tx)
-                   (txhandle-prov-hwm tx) (txhandle-prov-fhwm tx) (txhandle-prov-sinks tx)
-                   (append (txhandle-ops tx) (list (make-txop 3 cap-slot obj-id 0 0 0 "" nil (map) "" nil)))))
+    (os-fs-txhandle-push-op tx (make-txop 3 cap-slot obj-id 0 0 0 "" nil (map) "" nil)))
 
   ;; Apply intent-only TxOp list: allocates monotonic obj_id inside kernel, forces owner_dom=caller_dom on CREATE,
   (def- tx-apply-loop ((st FsStore) (dom acc/DomainState) (now-ms i64) (sid i64) (ops (list TxOp))
@@ -1085,7 +1078,7 @@
                        (blobs (map str str)) (new-blobs (map str str)) (cops (list CommitOp)) (brecs (list LogRecord))
                        (ct (map i64 acc/CapRecord)) (hot (map str HotSegment)) (next-oid i64) (used i64)) -> (res/Result (vec any) str)
     (if (null ops)
-      (res/Ok (vec ents flrs blobs new-blobs (reverse cops) brecs ct hot next-oid used))
+      (res/Ok (vec ents flrs blobs new-blobs (reverse cops) (reverse brecs) ct hot next-oid used))
       (let* ((op (car ops))
              (cs (txop-cap-slot op))
              (k (txop-kind op)))
@@ -1137,7 +1130,7 @@
                             (tx-apply-loop st dom now-ms sid (cdr ops) sp (put ents oid om1) (put flrs oid pf1)
                                            (os-fs-store-put-nodes nodes blobs) (os-fs-store-put-nodes nodes new-blobs)
                                            (cons (make-commitop 1 om1 (if use-inl 1 0) (if use-inl (txop-payload op) "") 0) cops)
-                                           (append brecs bn) ct1 hot (fx+ oid 1) (fx+ used (len (txop-payload op))))))))))))
+                                           (rev-append-lrec bn brecs) ct1 hot (fx+ oid 1) (fx+ used (len (txop-payload op))))))))))))
               ((fx= k 2)
                ;; Intent UPDATE: preserves old owner_dom, type_bit, created_ms, label; enforces log & PolicyFloor!
                (let ((oid (txop-obj-id op)))
@@ -1193,7 +1186,7 @@
                                                    (if has-pl (os-fs-store-put-nodes nodes blobs) blobs)
                                                    (if has-pl (os-fs-store-put-nodes nodes new-blobs) new-blobs)
                                                    (cons (make-commitop 1 om1 (if use-inl 1 0) (if use-inl pl-s "") 0) cops)
-                                                   (append brecs bn) ct1 (del hot hk) next-oid
+                                                   (rev-append-lrec bn brecs) ct1 (del hot hk) next-oid
                                                    (fx+ (fx- used (objectmeta-size old)) sz1))))))))))))))
               (t
                ;; Intent DEL: returns uniform ERR_RIGHTS on absent/hidden, scrubs hot buffer!
@@ -1215,10 +1208,11 @@
                                          blobs new-blobs (cons (make-commitop 2 nil 0 "" oid) cops) brecs ct1
                                          (del hot (os-fs-hot-key sid oid)) next-oid (fx- used (objectmeta-size old))))))))))))))))
 
+  ;; Commit an open CoW transaction atomically in intent order with CAS and provenance checks.
   (def os-fs-tx-commit ((st FsStore) (tx TxHandle) (now-ms i64)) -> FsOutcome
     (let ((sid (txhandle-space-id tx)) (did (txhandle-dom-id tx)))
       (cond
-        ((null (txhandle-ops tx)) (os-fs-err-clean st "ERR_ARG: invalid"))
+        ((null (txhandle-ops-rev tx)) (os-fs-err-clean st "ERR_ARG: invalid"))
         ((or (fx< now-ms 0) (fx> now-ms 4503599627370495)) (os-fs-err-clean st "ERR_ARG: timestamp out of 52-bit range"))
         ((os-fs-store-quarantined-p st) (os-fs-err-clean st "ERR_STATE: store quarantined"))
         ((or (not (has (fsstore-spaces st) sid)) (not (has (fsstore-domains st) did)))
@@ -1226,12 +1220,13 @@
         ((or (not (fx= (txhandle-boot-id tx) (fsstore-boot-id st)))
              (not (fx= (txhandle-dom-gen tx) (acc/domainstate-gen (get (fsstore-domains st) did)))))
          (os-fs-err-clean st "ERR_PRINCIPAL: invalid"))
-        ((and (fx= (fsstore-tier st) 1) (fx> (len (txhandle-ops tx)) 16))
+        ((and (fx= (fsstore-tier st) 1) (fx> (len (txhandle-ops-rev tx)) 16))
          (os-fs-err-clean st "ERR_LIMIT: exceeded"))
         (t
-         (let ((dom (get (fsstore-domains st) did)) (sp (get (fsstore-spaces st) sid)))
+         (let ((dom (get (fsstore-domains st) did)) (sp (get (fsstore-spaces st) sid))
+               (ops (txhandle-ops tx)))
            (cond
-             ((or (spacestate-op-revoked sp) (not (tx-ops-caps-live-p st dom now-ms sp (txhandle-ops tx))))
+             ((or (spacestate-op-revoked sp) (not (tx-ops-caps-live-p st dom now-ms sp ops)))
               (os-fs-err-clean st "ERR_RIGHTS: denied"))
              ((or (not (fx= (spacestate-space-gen sp) (txhandle-base-space-gen tx)))
                   (not (equal (spacestate-root-cid sp) (txhandle-base-root-cid tx))))
@@ -1241,7 +1236,7 @@
                   (not (fx= (fxand (acc/domainstate-sinks-ceil dom) (txhandle-prov-sinks tx)) (txhandle-prov-sinks tx))))
               (os-fs-err-clean st "ERR_CAS: mismatch"))
              (t
-             (let ((ra (tx-apply-loop st dom now-ms sid (txhandle-ops tx) sp (spacestate-entries sp)
+             (let ((ra (tx-apply-loop st dom now-ms sid ops sp (spacestate-entries sp)
                                       (spacestate-policy-floors sp) (fsstore-blobs st) (map) nil nil
                                       (fsstore-cap-table st) (fsstore-hot-segments st)
                                       (spacestate-next-obj-id sp) (spacestate-used-bytes sp))))

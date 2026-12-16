@@ -168,18 +168,57 @@
   (def- retryable-sync-err-p ((e str)) -> bool
     (fx>= (string-find e "ERR_PERM: Root V2-8" 0) 0))
 
-  ;; Pre-sort decoded frames by dev_seq ascending so reverse-ordered causal chains apply in a SINGLE pass!
-  (def- insert-fr-sorted ((fr vsy/VaultSyncFrame) (xs (list vsy/VaultSyncFrame))) -> (list vsy/VaultSyncFrame)
-    (if (or (null xs) (fx<= (vsy/vaultsyncframe-dev-seq fr) (vsy/vaultsyncframe-dev-seq (car xs))))
-      (cons fr xs)
-      (cons (car xs) (insert-fr-sorted fr (cdr xs)))))
+  ;; Prepend reversed prefix rev onto tail in O(1) stack.
+  (def- fr-rev-onto ((rev (list vsy/VaultSyncFrame)) (tail (list vsy/VaultSyncFrame))) -> (list vsy/VaultSyncFrame)
+    (if (null rev) tail (fr-rev-onto (cdr rev) (cons (car rev) tail))))
 
+  ;; Merge two dev_seq-sorted frame lists stably in O(|a|+|b|) time and O(1) stack.
+  (def- fr-merge ((xs (list vsy/VaultSyncFrame)) (ys (list vsy/VaultSyncFrame)) (acc (list vsy/VaultSyncFrame)))
+      -> (list vsy/VaultSyncFrame)
+    (cond
+      ((null xs) (fr-rev-onto acc ys))
+      ((null ys) (fr-rev-onto acc xs))
+      ((fx<= (vsy/vaultsyncframe-dev-seq (car xs)) (vsy/vaultsyncframe-dev-seq (car ys)))
+       (fr-merge (cdr xs) ys (cons (car xs) acc)))
+      (t (fr-merge xs (cdr ys) (cons (car ys) acc)))))
+
+  ;; Pairwise-sort frames into 1- or 2-element ascending runs by dev_seq in O(1) stack.
+  (def- fr-init-runs ((xs (list vsy/VaultSyncFrame)) (acc (list (list vsy/VaultSyncFrame))))
+      -> (list (list vsy/VaultSyncFrame))
+    (cond
+      ((null xs) (reverse acc))
+      ((null (cdr xs)) (reverse (cons xs acc)))
+      (t
+       (let ((a (car xs)) (b (car (cdr xs))))
+         (fr-init-runs (cdr (cdr xs))
+                       (cons (if (fx<= (vsy/vaultsyncframe-dev-seq a) (vsy/vaultsyncframe-dev-seq b))
+                               (list a b)
+                               (list b a))
+                             acc))))))
+
+  ;; Run one pairwise merge pass over sorted frame runs in O(1) stack.
+  (def- fr-merge-pass ((runs (list (list vsy/VaultSyncFrame))) (acc (list (list vsy/VaultSyncFrame))))
+      -> (list (list vsy/VaultSyncFrame))
+    (cond
+      ((null runs) (reverse acc))
+      ((null (cdr runs)) (reverse (cons (car runs) acc)))
+      (t (fr-merge-pass (cdr (cdr runs)) (cons (fr-merge (car runs) (car (cdr runs)) nil) acc)))))
+
+  ;; Merge all frame runs until one dev_seq-sorted list remains in O(N log N) time and O(1) stack.
+  (def- fr-merge-all ((runs (list (list vsy/VaultSyncFrame)))) -> (list vsy/VaultSyncFrame)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (fr-merge-all (fr-merge-pass runs nil)))))
+
+  ;; Decode up to rem blobs and sort valid frames ascending by dev_seq in O(N log N) and O(1) stack.
   (def- decode-and-sort-blobs ((bs (list str)) (rem i64) (acc (list vsy/VaultSyncFrame)) (bad i64))
       -> (pair (list vsy/VaultSyncFrame) i64)
-    (if (or (null bs) (fx<= rem 0)) (cons acc (fx+ bad (len bs)))
+    (if (or (null bs) (fx<= rem 0))
+      (cons (fr-merge-all (fr-init-runs acc nil)) (fx+ bad (len bs)))
       (match (vlt-relay-decode-frame (car bs))
         ((res/Err _e) (decode-and-sort-blobs (cdr bs) (fx- rem 1) acc (fx+ bad 1)))
-        ((res/Ok fr) (decode-and-sort-blobs (cdr bs) (fx- rem 1) (insert-fr-sorted fr acc) bad)))))
+        ((res/Ok fr) (decode-and-sort-blobs (cdr bs) (fx- rem 1) (cons fr acc) bad)))))
 
   ;; Drain decoded frames into VaultSyncState (bounded <= 512 frames; permanent auth/replay failures dropped immediately!).
   (def- drain-pass ((st vsy/VaultSyncState) (fs (list vsy/VaultSyncFrame)) (wall-ms i64)

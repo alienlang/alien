@@ -1887,6 +1887,86 @@
 (def xaf-disc-sort-cands ((xs (list vec))) -> (list vec)
   (xaf-disc-merge-sort xs xaf-disc-cand-better-p))
 
+;; True when candidate `a` ranks strictly worse than `b` (min-heap ordering with worst winner at root).
+(def- xaf-disc-cand-worse-p ((a vec) (b vec)) -> bool
+  (xaf-disc-cand-better-p b a))
+
+;; Sift node `i` down within a size-`sz` min-heap `h` whose root holds the worst of the current top-k winners.
+(def- xaf-disc-heap-sift-down ((h (!vec vec)) (i i64) (sz i64)) -> (!vec vec)
+  (let ((l (fx+ (fxshl i 1) 1)))
+    (if (fx>= l sz)
+      h
+      (let* ((r (fx+ l 1))
+             (w1 (if (xaf-disc-cand-worse-p (at h l) (at h i)) l i))
+             (w (if (and (fx< r sz) (xaf-disc-cand-worse-p (at h r) (at h w1))) r w1)))
+        (if (fx= w i)
+          h
+          (let* ((vi (at h i))
+                 (vw (at h w))
+                 ((h1 (!vec vec)) (vec-set h i vw))
+                 ((h2 (!vec vec)) (vec-set h1 w vi)))
+            (xaf-disc-heap-sift-down h2 w sz)))))))
+
+;; Build a min-heap over `h[0..sz)` bottom-up in O(sz) time.
+(def- xaf-disc-heapify ((h (!vec vec)) (i i64) (sz i64)) -> (!vec vec)
+  (if (fx< i 0)
+    h
+    (xaf-disc-heapify (xaf-disc-heap-sift-down h i sz) (fx- i 1) sz)))
+
+;; Split up to `k` elements off the front of `xs`, returning `(values reversed-prefix rest)`.
+(def- xaf-disc-split-prefix ((xs (list vec)) (k i64) (acc (list vec)))
+  (if (or (null xs) (fx<= k 0))
+    (values acc xs)
+    (xaf-disc-split-prefix (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+;; Populate `!vec` `h` from index `i` with every element of `xs`.
+(def- xaf-disc-fill-heap ((xs (list vec)) (i i64) (h (!vec vec))) -> (!vec vec)
+  (if (null xs)
+    h
+    (xaf-disc-fill-heap (cdr xs) (fx+ i 1) (vec-set h i (car xs)))))
+
+;; Stream remaining candidates `xs` past size-`k` min-heap `h`, replacing the worst winner only when beaten.
+(def- xaf-disc-heap-scan ((xs (list vec)) (k i64) (h (!vec vec))) -> (!vec vec)
+  (if (null xs)
+    h
+    (let ((x (car xs)))
+      (if (xaf-disc-cand-better-p x (at h 0))
+        (xaf-disc-heap-scan (cdr xs) k (xaf-disc-heap-sift-down (vec-set h 0 x) 0 k))
+        (xaf-disc-heap-scan (cdr xs) k h)))))
+
+;; Drain min-heap `h` from worst to best so `acc` is built directly in descending best-first order.
+(def- xaf-disc-heap-drain ((h (!vec vec)) (sz i64) (acc (list vec))) -> (list vec)
+  (if (fx<= sz 0)
+    acc
+    (let ((top (at h 0))
+          (last (fx- sz 1)))
+      (if (fx= last 0)
+        (cons top acc)
+        (let* ((lv (at h last))
+               ((h1 (!vec vec)) (vec-set h 0 lv)))
+          (xaf-disc-heap-drain (xaf-disc-heap-sift-down h1 0 last) last (cons top acc)))))))
+
+;; Single-pass O(N) best-candidate scan for the `k = 1` fast path.
+(def- xaf-disc-best-one ((xs (list vec)) (best vec)) -> vec
+  (if (null xs)
+    best
+    (let ((x (car xs)))
+      (xaf-disc-best-one (cdr xs) (if (xaf-disc-cand-better-p x best) x best)))))
+
+;; Select the top `k` candidates in exact `xaf-disc-cand-better-p` order without sorting all inputs.
+(def xaf-disc-top-cands ((xs (list vec)) (k i64)) -> (list vec)
+  (cond
+    ((or (null xs) (fx<= k 0)) nil)
+    ((fx= k 1) (list (xaf-disc-best-one (cdr xs) (car xs))))
+    (t
+     (bind (pfx-rev rest) (xaf-disc-split-prefix xs k nil)
+       (if (null rest)
+         (xaf-disc-sort-cands (reverse pfx-rev))
+         (let* (((h0 (!vec vec)) (xaf-disc-fill-heap pfx-rev 0 (vec-make k (car pfx-rev))))
+                ((h1 (!vec vec)) (xaf-disc-heapify h0 (fx- (fxshr k 1) 1) k))
+                ((h2 (!vec vec)) (xaf-disc-heap-scan rest k h1)))
+           (xaf-disc-heap-drain h2 k nil)))))))
+
 ;; Take the top-N highest-ranked items from a list.
 (def (xaf-disc-take-loop a) ((xs (list a)) (n i64) (acc (list a))) -> (list a)
   (if (or (null xs) (fx<= n 0))
@@ -1945,8 +2025,7 @@
           (values nil sites nil)
           (bind (site-idx bmap bkeys) (xaf-disc-index-sites sites scoped-p (map) (map) nil)
             (let* ((raw-cands (xaf-disc-eval-buckets bkeys bmap site-idx min-gain scoped-p (map) nil))
-                   (sorted (xaf-disc-sort-cands raw-cands))
-                   (top (xaf-disc-take-loop sorted max-cnt nil))
+                   (top (xaf-disc-top-cands raw-cands max-cnt))
                    (mode (if scoped-p "--discover-higher-order" "--discover-macros"))
                    (hdr (cat ";; alien-fmt " mode ": " (str (xaf-list-len top))
                              " candidate(s) (files=" (str (xaf-list-len src-pairs))

@@ -32,28 +32,15 @@
         "worker.mjs" "wasm_bridge.mjs" "opfs_adapter.mjs" "admp_codec.mjs"
         "profile_full.wasm" "profile_seal.wasm" "playground_manifest.json"))
 
-;; Convert raw SHA-256 bytes into a 64-character lowercase hexadecimal digest.
-(def- bytes-to-hex-loop ((b str) (i i64) (n i64) (sb any)) -> str
-  (if (fx>= i n)
-    (strbuf-to-str sb)
-    (let* ((v (byte b i))
-           (hx "0123456789abcdef"))
-      (bytes-to-hex-loop b (fx+ i 1) n
-                         (strbuf-push-byte! (strbuf-push-byte! sb (byte hx (fxshr v 4)))
-                                            (byte hx (fxand v 15)))))))
-
 ;; Compute lowercase hex SHA-256 digest of a byte string.
 (def- sha256-hex ((raw str)) -> str
-  (let ((h (sha256 raw)))
-    (bytes-to-hex-loop h 0 (len h) (strbuf-new 64))))
+  (s/bytes-to-hex (sha256 raw)))
 
-;; Join a list of non-empty strings with separator sep.
+;; Join a list of non-empty strings with separator sep in O(N) time.
 (def- join-str ((xs (list str)) (sep str) (acc str)) -> str
-  (cond
-    ((null xs) acc)
-    ((equal (car xs) "") (join-str (cdr xs) sep acc))
-    ((equal acc "") (join-str (cdr xs) sep (car xs)))
-    (t (join-str (cdr xs) sep (cat acc sep (car xs))))))
+  (if (equal acc "")
+    (s/join-nonempty xs sep)
+    (s/join-nonempty (cons acc xs) sep)))
 
 ;; Check whether canonical path child lies strictly inside canonical directory canon-root.
 (def- inside-root-p ((canon-root str) (child str)) -> bool

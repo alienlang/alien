@@ -1958,15 +1958,22 @@ xae_wire_pack(Val) ->
     end.
 
 %% Resolves a DAG wire slot (0 . literal) or (1 . node-id) against the unpacked node table.
-% -spec xae_dag_resolve(any(), map()) -> any().
+% &borrow: Tbl: &vec
+% -spec xae_dag_resolve(any(), list()) -> any().
 xae_dag_resolve(Sl, Tbl) ->
     case (al_car(Sl) =:= 0) of
         true -> al_cdr(Sl);
-        false -> maps:get(al_cdr(Sl), Tbl, nil)
+        false ->
+            Id = al_cdr(Sl),
+            case (al_truthy(fixnump(Id)) andalso (Id >= 0) andalso (Id < al_len(Tbl))) of
+                true -> al_at(Tbl, Id);
+                false -> nil
+            end
     end.
 
 %% Resolves a list of DAG wire slots into a proper list of unpacked element values.
-% -spec xae_dag_resolve_list(list(any()), map(), list(any())) -> list(any()).
+% &borrow: Tbl: &vec
+% -spec xae_dag_resolve_list(list(any()), list(), list(any())) -> list(any()).
 xae_dag_resolve_list(Sls, Tbl, Acc) ->
     case (Sls =:= nil orelse Sls =:= []) of
         true -> lists:reverse(Acc);
@@ -1974,7 +1981,8 @@ xae_dag_resolve_list(Sls, Tbl, Acc) ->
     end.
 
 %% Resolves a list of (k-slot . v-slot) pairs into a native host map.
-% -spec xae_dag_resolve_map(list(any()), map(), map()) -> map().
+% &borrow: Tbl: &vec
+% -spec xae_dag_resolve_map(list(any()), list(), map()) -> map().
 xae_dag_resolve_map(Kvs, Tbl, Acc) ->
     case (Kvs =:= nil orelse Kvs =:= []) of
         true -> Acc;
@@ -1988,7 +1996,8 @@ xae_dag_resolve_map(Kvs, Tbl, Acc) ->
     end.
 
 %% Resolves a list of (k-slot . v-slot) pairs into a (key . val) entry list for a nan-map.
-% -spec xae_dag_resolve_entries(list(any()), map(), list(any())) -> list(any()).
+% &borrow: Tbl: &vec
+% -spec xae_dag_resolve_entries(list(any()), list(), list(any())) -> list(any()).
 xae_dag_resolve_entries(Kvs, Tbl, Acc) ->
     case (Kvs =:= nil orelse Kvs =:= []) of
         true -> lists:reverse(Acc);
@@ -2002,7 +2011,8 @@ xae_dag_resolve_entries(Kvs, Tbl, Acc) ->
     end.
 
 %% Iteratively reconstructs a shared DAG from its bottom-up wire node table in O(N) steps without recursion.
-% -spec xae_wire_unpack_dag_loop(list(), integer(), integer(), map()) -> map().
+% !unique: Tbl: !vec
+% -spec xae_wire_unpack_dag_loop(list(), integer(), integer(), list()) -> list().
 xae_wire_unpack_dag_loop(Nodes, I, N, Tbl) ->
     case (I >= N) of
         true -> Tbl;
@@ -2025,7 +2035,7 @@ xae_wire_unpack_dag_loop(Nodes, I, N, Tbl) ->
                     end
                 end
             end,
-            xae_wire_unpack_dag_loop(Nodes, al_wrap((I + 1)), N, al_put(Tbl, I, V))
+            xae_wire_unpack_dag_loop(Nodes, al_wrap((I + 1)), N, vec_set(Tbl, I, V))
     end.
 
 %% Decodes a wire-packed DAG payload back into live evaluator values with an O(1) root check when unpacked.
@@ -2036,7 +2046,8 @@ xae_wire_unpack(Val) ->
         al_vecp(al_at(Val, 2))) of
         true ->
             Nodes = al_at(Val, 2),
-            Tbl = xae_wire_unpack_dag_loop(Nodes, 0, al_len(Nodes), #{}),
+            N = al_len(Nodes),
+            Tbl = xae_wire_unpack_dag_loop(Nodes, 0, N, al_vec(lists:duplicate(N, nil))),
             xae_dag_resolve(al_at(Val, 1), Tbl);
         false -> Val
     end.

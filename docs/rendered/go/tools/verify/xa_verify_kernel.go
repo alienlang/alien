@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 168 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 173 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -89,6 +89,7 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
+func alVecRef(v any, i int64) any { return alAt(v, i) }
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -761,7 +762,8 @@ func xanKPolyLinLoop(v any, cs any, pmap any, acc any) any {
 }
 
 // Zero-trust kernel replayer verifying acyclic lin-def and mul-def polynomial substitutions against the CG bank.
-func xanKPolyReplayDefs(steps any, bank any, bankN any, terms any, pmap any) any {
+// &borrow: bank: &vec
+func xanKPolyReplayDefs(steps any, bank []any, bankN any, terms any, pmap any) any {
 	if (steps == nil) {
 		return alCons(true, pmap)
 	} else {
@@ -782,8 +784,8 @@ func xanKPolyReplayDefs(steps any, bank any, bankN any, terms any, pmap any) any
 				(i2 >= bankN)) {
 				return alCons(nil, nil)
 			} else {
-				l1 := alGet(bank, i1)
-				l2 := alGet(bank, i2)
+				l1 := alAt(bank, i1)
+				l2 := alAt(bank, i2)
 				s := xanLinAdd(l1, l2)
 				if ((alHead(s) == 0) && (alTail(s) == nil) && (xanLinCoeff(alTail(l1), v) == 1)) {
 					pv := xanKPolyOfLinRhs(v, alHead(l1), alTail(l1), pmap)
@@ -823,7 +825,8 @@ func xanKPolyReplayDefs(steps any, bank any, bankN any, terms any, pmap any) any
 }
 
 // Zero-trust kernel check proving v1 = v2 via replayed linear and multiplicative polynomial definitions.
-func xanKCheckPolyDefEq(bank any, bankN any, terms any, v1 any, v2 any, defSteps any) any {
+// &borrow: bank: &vec
+func xanKCheckPolyDefEq(bank []any, bankN any, terms any, v1 any, v2 any, defSteps any) any {
 	if ((!(alTruthy(xanTermIsIntP(v1, terms)))) ||
 		(!(alTruthy(xanTermIsIntP(v2, terms)))) ||
 		(!alTruthy(xanProperListP(defSteps)))) {
@@ -1245,17 +1248,19 @@ func xanKCheckTeq(hypsLe any, hypsTeq any, terms any, pf any, t1 any, t2 any, de
 }
 
 // Kernel CG Bank Loader & Step Replayer
-// Load initial linear inequality hypotheses into the kernel's 0-indexed CG proof bank.
-func xanKLoadBank(hyps any, idx any, bank any) any {
+// Load initial linear inequality hypotheses into the kernel's 0-indexed flat `!vec` CG proof bank.
+// !unique: bank: !vec, -> !vec
+func xanKLoadBank(hyps any, idx int64, bank []any) []any {
 	if (hyps == nil) {
-		return alCons(idx, bank)
+		return bank
 	} else {
-		return xanKLoadBank(alTail(hyps), alWrap((idx + 1)), alPut(bank, idx, alHead(hyps)))
+		return xanKLoadBank(alTail(hyps), alWrap((idx + 1)), vecSet(bank, idx, alHead(hyps)))
 	}
 }
 
 // Kernel check computing a strictly positive-weight Farkas linear combination of existing bank inequalities.
-func xanKEvalComb(wlist any, bank any, bankN any, acc any) any {
+// &borrow: bank: &vec
+func xanKEvalComb(wlist any, bank []any, bankN any, acc any) any {
 	if (wlist == nil) {
 		return alCons(true, acc)
 	} else if (!pairp(wlist)) {
@@ -1270,7 +1275,7 @@ func xanKEvalComb(wlist any, bank any, bankN any, acc any) any {
 			(alTail(p) > 0))) {
 			return alCons(nil, nil)
 		} else {
-			scaled := xanLinScale(alGet(bank, alHead(p)), alTail(p))
+			scaled := xanLinScale(alAt(bank, alHead(p)), alTail(p))
 			return xanKEvalComb(alTail(wlist), bank, bankN, xanLinAdd(acc, scaled))
 		}
 	}
@@ -1292,7 +1297,8 @@ func xanKExtractUnitBound(lin any, expectedV any) any {
 }
 
 // Kernel McCormick step: re-derive the bilinear envelope for mv = va*vb from two unit bounds in the bank (nil rejects).
-func xanKCgMccormick(st any, bank any, bankN any, terms any) any {
+// &borrow: bank: &vec
+func xanKCgMccormick(st any, bank []any, bankN any, terms any) any {
 	mv := nth(1, st)
 	i1 := nth(2, st)
 	i2 := nth(3, st)
@@ -1315,8 +1321,8 @@ func xanKCgMccormick(st any, bank any, bankN any, terms any) any {
 			if (!(alTruthy(xanTermIsIntP(va, terms)) && alTruthy(xanTermIsIntP(vb, terms)))) {
 				return nil
 			} else {
-				b1 := xanKExtractUnitBound(alGet(bank, i1), va)
-				b2 := xanKExtractUnitBound(alGet(bank, i2), vb)
+				b1 := xanKExtractUnitBound(alAt(bank, i1), va)
+				b2 := xanKExtractUnitBound(alAt(bank, i2), vb)
 				if ((b1 == nil) || (b2 == nil)) {
 					return nil
 				} else {
@@ -1335,7 +1341,8 @@ func xanKCgMccormick(st any, bank any, bankN any, terms any) any {
 }
 
 // Kernel mul-const step: (mul-const mvar which-arg idx-le idx-ge side) pins one factor to c by two opposite unit bounds.
-func xanKCgMulConst(st any, bank any, bankN any, terms any) any {
+// &borrow: bank: &vec
+func xanKCgMulConst(st any, bank []any, bankN any, terms any) any {
 	mv := nth(1, st)
 	wa := nth(2, st)
 	i1 := nth(3, st)
@@ -1366,8 +1373,8 @@ func xanKCgMulConst(st any, bank any, bankN any, terms any) any {
 			} else {
 				vc := func() any { if (wa == 0) { return va }; return vb }()
 				vo := func() any { if (wa == 0) { return vb }; return va }()
-				b1 := xanKExtractUnitBound(alGet(bank, i1), vc)
-				b2 := xanKExtractUnitBound(alGet(bank, i2), vc)
+				b1 := xanKExtractUnitBound(alAt(bank, i1), vc)
+				b2 := xanKExtractUnitBound(alAt(bank, i2), vc)
 				if ((!(b1 == nil)) &&
 					(!(b2 == nil)) &&
 					(alHead(b1) == 1) &&
@@ -1485,7 +1492,8 @@ func xanKCgFmodC(st any, terms any) any {
 }
 
 // Kernel fdiv-var step: (fdiv-var qv rv pv idx-sign which) floor division by a sign-bounded variable divisor.
-func xanKCgFdivVar(st any, bank any, bankN any, terms any) any {
+// &borrow: bank: &vec
+func xanKCgFdivVar(st any, bank []any, bankN any, terms any) any {
 	qv := nth(1, st)
 	rv := nth(2, st)
 	pv := nth(3, st)
@@ -1521,7 +1529,7 @@ func xanKCgFdivVar(st any, bank any, bankN any, terms any) any {
 		} else {
 			va := alAt(tq, 1)
 			vd := alAt(tq, 2)
-			sb := xanKExtractUnitBound(alGet(bank, isign), vd)
+			sb := xanKExtractUnitBound(alAt(bank, isign), vd)
 			isPos := ((!(sb == nil)) && (alHead(sb) == -1) && (alTail(sb) >= 1))
 			isNeg := ((!(sb == nil)) && (alHead(sb) == 1) && (alTail(sb) >= 1))
 			if (!(alTruthy(isPos) || alTruthy(isNeg))) {
@@ -1548,7 +1556,8 @@ func xanKCgFdivVar(st any, bank any, bankN any, terms any) any {
 }
 
 // Kernel poly-eq / teq-le steps: an equality v1 = v2 justified by polynomial definitions or a term-equality proof.
-func xanKCgEqStep(st any, tag any, bank any, bankN any, hypsLe any, hypsTeq any, terms any, depth any) any {
+// &borrow: bank: &vec
+func xanKCgEqStep(st any, tag any, bank []any, bankN any, hypsLe any, hypsTeq any, terms any, depth any) any {
 	v1 := nth(1, st)
 	v2 := nth(2, st)
 	pf := nth(3, st)
@@ -1588,7 +1597,8 @@ func xanKCgEqStep(st any, tag any, bank any, bankN any, hypsLe any, hypsTeq any,
 }
 
 // Derive the linear fact of one certificate step against the current bank, or nil when the kernel rejects it.
-func xanKCgStep(st any, bank any, bankN any, hypsLe any, hypsTeq any, terms any, depth any) any {
+// &borrow: bank: &vec
+func xanKCgStep(st any, bank []any, bankN any, hypsLe any, hypsTeq any, terms any, depth any) any {
 	tag := func() any { if (pairp(st) && alTruthy(xanProperListP(st))) { return alHead(st) }; return nil }()
 	n := func() any { if (pairp(st) && alTruthy(xanProperListP(st))) { return xanProperListLen(st) }; return 0 }()
 	if (alEq(tag, alSym("comb")) &&
@@ -1607,7 +1617,7 @@ func xanKCgStep(st any, bank any, bankN any, hypsLe any, hypsTeq any, terms any,
 		if (!(numberp(idx) && numberp(d) && (idx >= 0) && (idx < bankN) && (d > 0))) {
 			return nil
 		} else {
-			return xanLinCgDiv(alGet(bank, idx), d)
+			return xanLinCgDiv(alAt(bank, idx), d)
 		}
 	} else if (alEq(tag, alSym("mccormick")) && (n == 4)) {
 		return xanKCgMccormick(st, bank, bankN, terms)
@@ -1628,25 +1638,27 @@ func xanKCgStep(st any, bank any, bankN any, hypsLe any, hypsTeq any, terms any,
 	}
 }
 
-// Zero-trust kernel step replayer verifying comb, div, mccormick, mul-const, mul-sq, fdiv/fmod, poly-eq, and teq-le deductions.
-func xanKReplayCg(steps any, bank any, bankN any, hypsLe any, hypsTeq any, terms any, depth any) any {
+// Zero-trust kernel step replayer verifying CG deductions in place on a flat `!vec` bank and checking `cidx`.
+// !unique: bank: !vec
+func xanKReplayCg(steps any, bank []any, bankN int64, hypsLe any, hypsTeq any, terms any, depth any, cidx any) bool {
 	if (steps == nil) {
-		return alCons(true, alCons(bankN, bank))
+		return ((cidx >= 0) && (cidx < bankN) && alTruthy(xanLinIsContraP(alAt(bank, cidx))))
 	} else if (!pairp(steps)) {
-		return alCons(nil, nil)
+		return nil
 	} else {
 		res := xanKCgStep(alHead(steps), bank, bankN, hypsLe, hypsTeq, terms, depth)
 		if (res == nil) {
-			return alCons(nil, nil)
+			return nil
 		} else {
 			return xanKReplayCg(
 				alTail(steps),
-				alPut(bank, bankN, res),
+				vecSet(bank, bankN, res),
 				alWrap((bankN + 1)),
 				hypsLe,
 				hypsTeq,
 				terms,
 				depth,
+				cidx,
 			)
 		}
 	}
@@ -1724,19 +1736,15 @@ func xanKCheckRefutation(hypsLe any, hypsTeq any, hypsTne any, terms any, cert a
 					},
 				)
 			} else {
-				loaded := xanKLoadBank(hypsLe, 0, map[any]any{})
-				rr := xanKReplayCg(steps, alTail(loaded), alHead(loaded), hypsLe, hypsTeq, terms, depth)
-				return alAnd(
-					alHead(rr),
-					func() any {
-						return alAnd(
-							(cidx < alHead(alTail(rr))),
-							func() any {
-								return xanLinIsContraP(alGet(alTail(alTail(rr)), cidx))
-							},
-						)
-					},
-				)
+				nh := xanProperListLen(hypsLe)
+				ns := xanProperListLen(steps)
+				tot := alWrap((nh + ns))
+				if (cidx >= tot) {
+					return nil
+				} else {
+					var b0 []any = xanKLoadBank(hypsLe, 0, vecMake(tot, nil)) // !unique
+					return xanKReplayCg(steps, b0, nh, hypsLe, hypsTeq, terms, depth, cidx)
+				}
 			}
 		} else if (alEq(tag, alSym("split")) && (xanProperListLen(cert) == 5)) {
 			lexpr := nth(1, cert)
@@ -1808,13 +1816,54 @@ func xanKCheckRefutation(hypsLe any, hypsTeq any, hypsTne any, terms any, cert a
 	}
 }
 
-// Append a directed equality-proof edge to one node's adjacency list in the CC proof graph.
-func xanSAdjAddOne(adj any, a any, b any, pf any) any {
-	return alPut(adj, a, alCons(alCons(b, pf), alGet(adj, a)))
+// Push `n` `nil` slots onto persistent vector `pv` for dense adjacency initialization or growth.
+// local
+func xanSPvecFillNil(n int64, pv []any) []any {
+	if (n <= 0) {
+		return pv
+	} else {
+		return xanSPvecFillNil(alWrap((n - 1)), pvecPush(pv, nil))
+	}
+}
+
+// Construct an empty dense CC proof graph with capacity `cap` (materializing its `pvec` on first edge).
+// local
+func xanSAdjEmpty(cap_2 int64) []any {
+	return []any{cap_2, nil, nil}
+}
+
+// Read the incident equality-proof edge list of node `u` in `adj` (nil when absent or empty).
+// local
+func xanSAdjEdges(adj []any, u int64) []any {
+	pv := alAt(adj, 2)
+	if ((pv == nil) || (u < 0) || (u >= alAt(adj, 0))) {
+		return nil
+	} else {
+		return pvecRef(pv, u)
+	}
+}
+
+// Append a directed equality-proof edge to one node's adjacency list in the dense CC proof graph.
+func xanSAdjAddOne(adj []any, a int64, b int64, pf any) []any {
+	cap0 := alAt(adj, 0)
+	cap_2 := func() any { if (a >= cap0) { return alWrap((a + 1)) }; return cap0 }()
+	pv0 := alAt(adj, 2)
+	pv1 := func() any {
+		if (pv0 == nil) {
+			return xanSPvecFillNil(cap_2, pvecEmpty())
+		} else if (cap_2 > cap0) {
+			return xanSPvecFillNil(alWrap((cap_2 - cap0)), pv0)
+		} else {
+			return pv0
+		}
+	}()
+	old := pvecRef(pv1, a)
+	act := func() any { if (old == nil) { return alCons(a, alAt(adj, 1)) }; return alAt(adj, 1) }()
+	return []any{cap_2, act, pvecSet(pv1, a, alCons(alCons(b, pf), old))}
 }
 
 // Insert a bidirectional equality proof edge (forward and sym) into the CC proof graph.
-func xanSAdjAdd(adj any, a any, b any, pf any) any {
+func xanSAdjAdd(adj []any, a int64, b int64, pf any) []any {
 	if (a == b) {
 		return adj
 	} else {
@@ -1823,7 +1872,7 @@ func xanSAdjAdd(adj any, a any, b any, pf any) any {
 }
 
 // Seed the congruence-closure proof graph with all path term-equality hypotheses.
-func xanSCcInitHyps(hypsTeq any, adj any) any {
+func xanSCcInitHyps(hypsTeq any, adj []any) []any {
 	if (hypsTeq == nil) {
 		return adj
 	} else {
@@ -1832,14 +1881,15 @@ func xanSCcInitHyps(hypsTeq any, adj any) any {
 	}
 }
 
-// O(1) amortized two-stack BFS shortest path from src to dst in adj -> proof or nil
-func xanSCcBfsStep(edges any, cur int64, pf any, qfront any, qback any, dst int64, adj any, visited XanIntuset) any {
+// O(1) amortized two-stack BFS shortest path from src to dst in dense `pv` with flat `!u8-vec` visited -> proof or nil.
+// !unique: visited: !u8-vec
+func xanSCcBfsStep(edges any, cur int64, pf any, qfront any, qback any, dst int64, pv any, visited []uint8) any {
 	if (!(edges == nil)) {
 		e := alHead(edges)
 		nxt := alHead(e)
 		epf := alTail(e)
-		if alHas(visited, nxt) {
-			return xanSCcBfsStep(alTail(edges), cur, pf, qfront, qback, dst, adj, visited)
+		if (alVecRef(visited, nxt) == 1) {
+			return xanSCcBfsStep(alTail(edges), cur, pf, qfront, qback, dst, pv, visited)
 		} else {
 			npf := func() any { if alEq(alHead(pf), alSym("refl")) { return epf }; return []any{alSym("trans"), cur, pf, epf} }()
 			if (nxt == dst) {
@@ -1852,8 +1902,8 @@ func xanSCcBfsStep(edges any, cur int64, pf any, qfront any, qback any, dst int6
 					qfront,
 					alCons(alCons(nxt, npf), qback),
 					dst,
-					adj,
-					alPut(visited, nxt, true),
+					pv,
+					u8VecSet(visited, nxt, 1),
 				)
 			}
 		}
@@ -1864,7 +1914,7 @@ func xanSCcBfsStep(edges any, cur int64, pf any, qfront any, qback any, dst int6
 		if (ncur == dst) {
 			return npf
 		} else {
-			return xanSCcBfsStep(alGet(adj, ncur), ncur, npf, alTail(qfront), qback, dst, adj, visited)
+			return xanSCcBfsStep(pvecRef(pv, ncur), ncur, npf, alTail(qfront), qback, dst, pv, visited)
 		}
 	} else if (!(qback == nil)) {
 		nf := reverse(qback)
@@ -1874,7 +1924,7 @@ func xanSCcBfsStep(edges any, cur int64, pf any, qfront any, qback any, dst int6
 		if (ncur == dst) {
 			return npf
 		} else {
-			return xanSCcBfsStep(alGet(adj, ncur), ncur, npf, alTail(nf), nil, dst, adj, visited)
+			return xanSCcBfsStep(pvecRef(pv, ncur), ncur, npf, alTail(nf), nil, dst, pv, visited)
 		}
 	} else {
 		return nil
@@ -1882,14 +1932,15 @@ func xanSCcBfsStep(edges any, cur int64, pf any, qfront any, qback any, dst int6
 }
 
 // Query the CC proof graph for a shortest certified term-equality proof between two term IDs.
-func xanSCcFindProof(adj any, src any, dst any) any {
+func xanSCcFindProof(adj []any, src int64, dst int64) any {
 	if (src == dst) {
 		return []any{alSym("refl"), src}
-	} else if ((alLen(adj) == 0) || (alGet(adj, src) == nil) || (alGet(adj, dst) == nil)) {
+	} else if ((alAt(adj, 1) == nil) || (xanSAdjEdges(adj, src) == nil) || (xanSAdjEdges(adj, dst) == nil)) {
 		return nil
 	} else {
-		var v0 XanIntuset = alPut(map[any]any{}, src, true)
-		return xanSCcBfsStep(alGet(adj, src), src, []any{alSym("refl"), src}, nil, nil, dst, adj, v0)
+		pv := alAt(adj, 2)
+		var v0 []uint8 = u8VecSet(u8VecMake(alAt(adj, 0), 0), src, 1) // !unique
+		return xanSCcBfsStep(pvecRef(pv, src), src, []any{alSym("refl"), src}, nil, nil, dst, pv, v0)
 	}
 }
 
@@ -2095,92 +2146,244 @@ func xanSCcCheckTne(hypsTne any, adj any) any {
 	}
 }
 
-// Search for a CC equality proof between one term and any later semantically disjoint term.
-func xanSCcCheckDisjointInner(id1 any, rest any, terms any, adj any) any {
-	if (rest == nil) {
+// Classify a term ID into its exact disjointness bucket (`0`=ctor, `1`=bool-lit, `2`=str lit, `3`=sym lit) or nil.
+// local
+func xanSDisjointTag(id any, terms any) any {
+	if (!(alHas(terms, id))) {
 		return nil
 	} else {
-		id2 := alHead(rest)
-		if alTruthy(xanTermsDisjointP(id1, id2, terms)) {
-			pf := xanSCcFindProof(adj, id1, id2)
-			if (!(pf == nil)) {
-				return []any{alSym("ctor-disjoint"), id1, id2, pf}
+		d := alGet(terms, id)
+		if (!(alEq(alAt(d, 0), alSym("app")))) {
+			return nil
+		} else {
+			op := alAt(d, 1)
+			if (!pairp(op)) {
+				return nil
 			} else {
-				return xanSCcCheckDisjointInner(id1, alTail(rest), terms, adj)
+				hd := alHead(op)
+				if alEq(hd, alSym("ctor")) {
+					return alCons(0, alTail(op))
+				} else if alEq(hd, alSym("bool-lit")) {
+					return alCons(1, alTail(op))
+				} else if alEq(hd, alSym("lit")) {
+					k := alAt(d, 3)
+					if alEq(k, alSym("str")) {
+						return alCons(2, alTail(op))
+					} else if alEq(k, alSym("sym")) {
+						return alCons(3, alTail(op))
+					} else {
+						return nil
+					}
+				} else {
+					return nil
+				}
 			}
-		} else {
-			return xanSCcCheckDisjointInner(id1, alTail(rest), terms, adj)
 		}
 	}
 }
 
-// Check all pairs in a term list for disjoint-constructor/constant conflicts connected in the congruence graph.
-func xanSCcCheckDisjointList(tids any, terms any, adj any) any {
-	if ((tids == nil) || (alTail(tids) == nil)) {
-		return nil
+// Record node `u` into the 4-bucket component summary `seen`; returns `(conflict-id . seen2)` (`-1` if no conflict).
+// local
+func xanSDisjointRecord(u int64, terms any, seen []any) struct{ Head int64; Tail []any } {
+	tg := xanSDisjointTag(u, terms)
+	if (tg == nil) {
+		return struct{ Head int64; Tail []any }{Head: -1, Tail: seen}
 	} else {
-		r := xanSCcCheckDisjointInner(alHead(tids), alTail(tids), terms, adj)
-		if (!(r == nil)) {
-			return r
+		k := alHead(tg)
+		val := alTail(tg)
+		hit := alAt(seen, k)
+		if (hit == nil) {
+			return struct{ Head int64; Tail []any }{Head: -1, Tail: vecSet(seen, k, alCons(u, val))}
+		} else if alTruthy(func() any { if (k <= 1) { return (!(alEq(alTail(hit), val))) }; return (!(alEqual(alTail(hit), val))) }()) {
+			return struct{ Head int64; Tail []any }{Head: alHead(hit), Tail: seen}
 		} else {
-			return xanSCcCheckDisjointList(alTail(tids), terms, adj)
+			return struct{ Head int64; Tail []any }{Head: -1, Tail: seen}
 		}
 	}
 }
 
-// Scan all term pairs for a CC equality between distinct constructors/literals, emitting 'ctor-disjoint.
-func xanSCcCheckDisjoint(tids any, terms any, adj any) any {
-	if (alLen(adj) == 0) {
-		return nil
-	} else {
-		return xanSCcCheckDisjointList(mapKeys(adj), terms, adj)
-	}
-}
-
-// Collect connected int pairs from CC to bridge into LIA
-func xanSCcCollectIntEqsInner(id1 any, rest any, terms any, adj any, acc any) any {
-	if (rest == nil) {
-		return acc
-	} else {
-		id2 := alHead(rest)
-		if alTruthy(xanTermIsIntP(id2, terms)) {
-			pf := xanSCcFindProof(adj, id1, id2)
-			if (!(pf == nil)) {
-				return xanSCcCollectIntEqsInner(id1, alTail(rest), terms, adj, alCons([]any{id1, id2, pf}, acc))
+// Single-pass O(V+E) spanning-forest BFS detecting any semantically disjoint pair within a connected CC component.
+// local
+// !unique: visited: !u8-vec
+func xanSCcDisjointForest(nodes any, edges any, qf any, qb any, seen any, terms any, pv any, visited []uint8) any {
+	if (!(edges == nil)) {
+		nxt := alHead(alHead(edges))
+		if (alVecRef(visited, nxt) == 1) {
+			return xanSCcDisjointForest(nodes, alTail(edges), qf, qb, seen, terms, pv, visited)
+		} else {
+			rec := xanSDisjointRecord(nxt, terms, seen)
+			if (alHead(rec) >= 0) {
+				return alCons(alHead(rec), nxt)
 			} else {
-				return xanSCcCollectIntEqsInner(id1, alTail(rest), terms, adj, acc)
+				return xanSCcDisjointForest(
+					nodes,
+					alTail(edges),
+					qf,
+					alCons(nxt, qb),
+					alTail(rec),
+					terms,
+					pv,
+					u8VecSet(visited, nxt, 1),
+				)
 			}
+		}
+	} else if (!(qf == nil)) {
+		return xanSCcDisjointForest(nodes, pvecRef(pv, alHead(qf)), alTail(qf), qb, seen, terms, pv, visited)
+	} else if (!(qb == nil)) {
+		nf := reverse(qb)
+		return xanSCcDisjointForest(nodes, pvecRef(pv, alHead(nf)), alTail(nf), nil, seen, terms, pv, visited)
+	} else if (!(nodes == nil)) {
+		r := alHead(nodes)
+		if (alVecRef(visited, r) == 1) {
+			return xanSCcDisjointForest(alTail(nodes), nil, nil, nil, nil, terms, pv, visited)
 		} else {
-			return xanSCcCollectIntEqsInner(id1, alTail(rest), terms, adj, acc)
+			tg := xanSDisjointTag(r, terms)
+			if (tg == nil) {
+				return xanSCcDisjointForest(alTail(nodes), nil, nil, nil, nil, terms, pv, visited)
+			} else {
+				s0 := vecSet(vecMake(4, nil), alHead(tg), alCons(r, alTail(tg)))
+				return xanSCcDisjointForest(
+					alTail(nodes),
+					pvecRef(pv, r),
+					nil,
+					nil,
+					s0,
+					terms,
+					pv,
+					u8VecSet(visited, r, 1),
+				)
+			}
+		}
+	} else {
+		return nil
+	}
+}
+
+// Scan all connected CC components in O(V+E) for distinct constructors/literals, emitting 'ctor-disjoint on first conflict.
+func xanSCcCheckDisjoint(tids any, terms any, adj []any) any {
+	act := alAt(adj, 1)
+	if (act == nil) {
+		return nil
+	} else {
+		hit := xanSCcDisjointForest(act, nil, nil, nil, nil, terms, alAt(adj, 2), u8VecMake(alAt(adj, 0), 0))
+		if (hit == nil) {
+			return nil
+		} else {
+			pf := xanSCcFindProof(adj, alHead(hit), alTail(hit))
+			if (pf == nil) {
+				return nil
+			} else {
+				return []any{alSym("ctor-disjoint"), alHead(hit), alTail(hit), pf}
+			}
 		}
 	}
 }
 
-// Collect integer-typed term pairs made equal by congruence closure for Nelson-Oppen propagation into the LIA solver.
-func xanSCcCollectIntEqsList(tids any, terms any, adj any, acc any) any {
-	if ((tids == nil) || (alTail(tids) == nil)) {
-		return acc
-	} else {
-		id1 := alHead(tids)
-		if alTruthy(xanTermIsIntP(id1, terms)) {
-			return xanSCcCollectIntEqsList(
-				alTail(tids),
+// Single-pass O(V+E) spanning-forest BFS emitting spanning-star CC equalities between integer terms per component.
+// local
+// !unique: visited: !u8-vec
+func xanSCcIntEqsForest(nodes any, root int64, edges any, cur int64, pf any, qf any, qb any, terms any, pv any, visited []uint8, acc any) any {
+	if (!(edges == nil)) {
+		e := alHead(edges)
+		nxt := alHead(e)
+		epf := alTail(e)
+		if (alVecRef(visited, nxt) == 1) {
+			return xanSCcIntEqsForest(nodes, root, alTail(edges), cur, pf, qf, qb, terms, pv, visited, acc)
+		} else {
+			npf := func() any { if alEq(alHead(pf), alSym("refl")) { return epf }; return []any{alSym("trans"), cur, pf, epf} }()
+			nacc := func() any { if alTruthy(xanTermIsIntP(nxt, terms)) { return alCons([]any{root, nxt, npf}, acc) }; return acc }()
+			return xanSCcIntEqsForest(
+				nodes,
+				root,
+				alTail(edges),
+				cur,
+				pf,
+				qf,
+				alCons(alCons(nxt, npf), qb),
 				terms,
-				adj,
-				xanSCcCollectIntEqsInner(id1, alTail(tids), terms, adj, acc),
+				pv,
+				u8VecSet(visited, nxt, 1),
+				nacc,
 			)
-		} else {
-			return xanSCcCollectIntEqsList(alTail(tids), terms, adj, acc)
 		}
+	} else if (!(qf == nil)) {
+		it := alHead(qf)
+		ncur := alHead(it)
+		npf := alTail(it)
+		return xanSCcIntEqsForest(
+			nodes,
+			root,
+			pvecRef(pv, ncur),
+			ncur,
+			npf,
+			alTail(qf),
+			qb,
+			terms,
+			pv,
+			visited,
+			acc,
+		)
+	} else if (!(qb == nil)) {
+		nf := reverse(qb)
+		it := alHead(nf)
+		ncur := alHead(it)
+		npf := alTail(it)
+		return xanSCcIntEqsForest(
+			nodes,
+			root,
+			pvecRef(pv, ncur),
+			ncur,
+			npf,
+			alTail(nf),
+			nil,
+			terms,
+			pv,
+			visited,
+			acc,
+		)
+	} else if (!(nodes == nil)) {
+		r := alHead(nodes)
+		if ((alVecRef(visited, r) == 1) || (!(alTruthy(xanTermIsIntP(r, terms))))) {
+			return xanSCcIntEqsForest(alTail(nodes), root, nil, cur, pf, nil, nil, terms, pv, visited, acc)
+		} else {
+			return xanSCcIntEqsForest(
+				alTail(nodes),
+				r,
+				pvecRef(pv, r),
+				r,
+				[]any{alSym("refl"), r},
+				nil,
+				nil,
+				terms,
+				pv,
+				u8VecSet(visited, r, 1),
+				acc,
+			)
+		}
+	} else {
+		return acc
 	}
 }
 
-// Harvest all CC-proved equalities between integer-typed terms to bridge into the LIA solver.
-func xanSCcCollectIntEqs(tids any, terms any, adj any, acc any) any {
-	if (alLen(adj) == 0) {
+// Harvest CC-proved spanning-star equalities between integer-typed terms in O(V+E) to bridge into the LIA solver.
+func xanSCcCollectIntEqs(tids any, terms any, adj []any, acc any) any {
+	act := alAt(adj, 1)
+	if (act == nil) {
 		return acc
 	} else {
-		return xanSCcCollectIntEqsList(mapKeys(adj), terms, adj, acc)
+		return xanSCcIntEqsForest(
+			act,
+			0,
+			nil,
+			0,
+			nil,
+			nil,
+			nil,
+			terms,
+			alAt(adj, 2),
+			u8VecMake(alAt(adj, 0), 0),
+			acc,
+		)
 	}
 }
 
@@ -3153,13 +3356,19 @@ func xanSFindUnitEq(eqs any, nlVars any) any {
 	}
 }
 
+// Return true when dense term ID `v` is flagged as participating in a nonlinear term inside `nlv`.
+// local
+func xanSNlVarP(v int64, nlv []uint8) bool {
+	return ((v >= 0) && (v < alLen(nlv)) && (alVecRef(nlv, v) == 1))
+}
+
 // Select the largest-ID non-NL variable with coefficient +/-1 for Gaussian unit-equality elimination.
-func xanSPickUnitVar(cs any, nlVars any, best any) any {
+func xanSPickUnitVar(cs any, nlVars []uint8, best any) any {
 	if (cs == nil) {
 		return best
 	} else {
 		p := alHead(cs)
-		if (((alTail(p) == 1) || (alTail(p) == -1)) && (!(alHas(nlVars, alHead(p))))) {
+		if (((alTail(p) == 1) || (alTail(p) == -1)) && (!(alTruthy(xanSNlVarP(alHead(p), nlVars))))) {
 			if ((best == nil) || (alHead(p) > alHead(best))) {
 				return xanSPickUnitVar(alTail(cs), nlVars, p)
 			} else {
@@ -3665,9 +3874,21 @@ func xanSBacksubInt(trace any, asgn any) any {
 	}
 }
 
-// Single-pass classification of nonlinear terms:
+// Mark term ID `i` in a dense `!u8-vec` membership bitmap if `i` lies in bounds.
+// local
+// !unique: v: !u8-vec, -> !u8-vec
+func xanSU8Mark(v []uint8, i int64) []uint8 {
+	if ((i >= 0) && (i < alLen(v))) {
+		return u8VecSet(v, i, 1)
+	} else {
+		return v
+	}
+}
+
+// Single-pass classification of nonlinear terms using a dense `!u8-vec` bitmap for `nl-vars`:
 // (vec static-nl-tids dyn-nl-tids has-mul nl-vars)
-func xanSClassifyNlLoop(tids XanIntlist, terms map[int64]any, snl XanIntlist, dnl XanIntlist, hasMul bool, nlv XanIntuset) []any {
+// !unique: nlv: !u8-vec
+func xanSClassifyNlLoop(tids XanIntlist, terms map[int64]any, snl XanIntlist, dnl XanIntlist, hasMul bool, nlv []uint8) []any {
 	if (tids == nil) {
 		return []any{reverse(snl), reverse(dnl), hasMul, nlv}
 	} else {
@@ -3678,19 +3899,19 @@ func xanSClassifyNlLoop(tids XanIntlist, terms map[int64]any, snl XanIntlist, dn
 			a := alAt(td, 1)
 			b := alAt(td, 2)
 			snl1 := func() any { if (a == b) { return alCons(tid, snl) }; return snl }()
-			var m1 XanIntuset = alPut(nlv, tid, true)
-			var m2 XanIntuset = alPut(m1, a, true)
-			var m3 XanIntuset = alPut(m2, b, true)
+			var m1 []uint8 = xanSU8Mark(nlv, tid) // !unique
+			var m2 []uint8 = xanSU8Mark(m1, a) // !unique
+			var m3 []uint8 = xanSU8Mark(m2, b) // !unique
 			return xanSClassifyNlLoop(alTail(tids), terms, snl1, alCons(tid, dnl), true, m3)
 		} else if alEq(tag, alSym("fdiv")) {
-			var m1 XanIntuset = alPut(nlv, tid, true)
-			var m2 XanIntuset = alPut(m1, alAt(td, 1), true)
-			var m3 XanIntuset = alPut(m2, alAt(td, 2), true)
+			var m1 []uint8 = xanSU8Mark(nlv, tid) // !unique
+			var m2 []uint8 = xanSU8Mark(m1, alAt(td, 1)) // !unique
+			var m3 []uint8 = xanSU8Mark(m2, alAt(td, 2)) // !unique
 			return xanSClassifyNlLoop(alTail(tids), terms, snl, alCons(tid, dnl), hasMul, m3)
 		} else if alEq(tag, alSym("fmod")) {
-			var m1 XanIntuset = alPut(nlv, tid, true)
-			var m2 XanIntuset = alPut(m1, alAt(td, 1), true)
-			var m3 XanIntuset = alPut(m2, alAt(td, 2), true)
+			var m1 []uint8 = xanSU8Mark(nlv, tid) // !unique
+			var m2 []uint8 = xanSU8Mark(m1, alAt(td, 1)) // !unique
+			var m3 []uint8 = xanSU8Mark(m2, alAt(td, 2)) // !unique
 			return xanSClassifyNlLoop(alTail(tids), terms, snl, dnl, hasMul, m3)
 		} else if (alEq(tag, alSym("fdiv-c")) || alEq(tag, alSym("fmod-c"))) {
 			return xanSClassifyNlLoop(alTail(tids), terms, alCons(tid, snl), dnl, hasMul, nlv)
@@ -3701,8 +3922,15 @@ func xanSClassifyNlLoop(tids XanIntlist, terms map[int64]any, snl XanIntlist, dn
 }
 
 // Scan all term IDs to classify nonlinear subterms (squares, products, divisions) for nonlinear bound-tightening lemmas.
-func xanSClassifyNl(allTids any, terms any) any {
-	return xanSClassifyNlLoop(allTids, terms, nil, nil, nil, map[any]any{})
+func xanSClassifyNl(allTids any, terms any, nextId int64) any {
+	return xanSClassifyNlLoop(
+		allTids,
+		terms,
+		nil,
+		nil,
+		nil,
+		u8VecMake(func() any { if (nextId > 0) { return nextId }; return 1 }(), 0),
+	)
 }
 
 // Certifying single-pass interval bound propagation for nonlinear terms:
@@ -4183,10 +4411,10 @@ func xanSAddAdjInts(ks XanIntlist, terms map[int64]any, m XanIntuset) XanIntuset
 }
 
 // Collect the minimal set of integer term IDs shared across congruence buckets, disequalities, and EUF edges to avoid wasteful Nelson-Oppen probing.
-func xanSCcRelevantInts(buckets []XanIntlist, hypsTne []struct{ Head int64; Tail int64 }, adj map[int64]any, terms map[int64]any) XanIntlist {
+func xanSCcRelevantInts(buckets []XanIntlist, hypsTne []struct{ Head int64; Tail int64 }, adj []any, terms map[int64]any) XanIntlist {
 	var m0 XanIntuset = xanSAddBucketsIntArgs(buckets, terms, map[any]any{})
 	var m1 XanIntuset = xanSAddTneInts(hypsTne, terms, m0)
-	var m2 XanIntuset = func() any { if (alLen(adj) == 0) { return m1 }; return xanSAddAdjInts(mapKeys(adj), terms, m1) }()
+	var m2 XanIntuset = func() any { if (alAt(adj, 1) == nil) { return m1 }; return xanSAddAdjInts(alAt(adj, 1), terms, m1) }()
 	return mapKeys(m2)
 }
 
@@ -4249,9 +4477,9 @@ func xanSCcAddLiaEqsLoop(tids any, allTids any, hypsLe any, hypsTeq any, terms a
 // Returns (cons 'ok cert) | (cons 'kernel-err msg) | (cons 'unproved nil)
 func xanProveRefutationCore(hypsLe any, hypsTeq any, hypsTne any, nextId any, terms any) any {
 	allTids := xanSCollectTidsLoop(nextId, nil)
-	nlInfo := xanSClassifyNl(allTids, terms)
+	nlInfo := xanSClassifyNl(allTids, terms, nextId)
 	buckets := xanSCcBuildBuckets(allTids, terms)
-	adj0 := xanSCcInitHyps(hypsTeq, map[any]any{})
+	adj0 := xanSCcInitHyps(hypsTeq, xanSAdjEmpty(nextId))
 	adj1 := xanSCcAddStructProjs(allTids, terms, adj0)
 	adj2 := xanSCcAddVecAxioms(allTids, allTids, hypsLe, hypsTeq, terms, nlInfo, adj1)
 	adj3 := xanSCcSaturateBuckets(buckets, terms, adj2, 5)

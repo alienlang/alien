@@ -170,16 +170,16 @@ pub fn xao_keep_vec_tag(hd: Val, args: Val, oargs: Val) -> Val {
 /// Return the cheapest possible root member directly: only a leaf or zero-argument shift can cost 10.
 /// The smallest node ID still wins ties, exactly as in extraction. All other candidates need relaxation.
 // local
-fn xao_cost10_member(nids: XaoIntList, raw: XaoRawTable, red: XaoIntSet, best: i64) -> i64 {
+fn xao_cost10_member(nids: XaoIntList, raw_pv: Vec<Vec<Val>>, red_pv: Vec<bool>, best: i64) -> i64 {
     if nids.is_none() {
         best
     } else {
         let nid = head(nids);
-        if (((best >= 0) && (nid >= best)) || red.contains_key(nid)) {
-            xao_cost10_member(tail(nids), raw, red, best)
+        if (((best >= 0) && (nid >= best)) || al_truthy(&(pvec_ref(red_pv, nid)))) {
+            xao_cost10_member(tail(nids), raw_pv, red_pv, best)
         } else {
-            let enode = xao_nd_enode(raw.get(nid));
-            xao_cost10_member(tail(nids), raw, red, if (al_eq(head(enode), sym("leaf")) ||
+            let enode = xao_nd_enode(pvec_ref(raw_pv, nid));
+            xao_cost10_member(tail(nids), raw_pv, red_pv, if (al_eq(head(enode), sym("leaf")) ||
                     (head(tail(tail(enode))).is_none() &&
                         (al_eq(head(tail(enode)), sym("fxshl")) || al_eq(head(tail(enode)), sym("fxshr"))))) {
                 nid
@@ -194,7 +194,8 @@ fn xao_cost10_member(nids: XaoIntList, raw: XaoRawTable, red: XaoIntSet, best: i
 // local
 fn xao_extract_root(root_nid: i64, eg: Vec<Val>, impure_fns: Val, shadow: XaoShadowSet) -> (i64, Vec<Val>) {
     let cid = xao_find(root_nid, xao_eg_uf(eg));
-    let best = xao_cost10_member(xao_eg_classes(eg).get(cid), xao_eg_raw(eg), xao_eg_reduced(eg), -1);
+    let nids = (if (cid < 0) { None } else { al_vec_get_or(xao_eg_cls_pv(eg), cid, None) });
+    let best = xao_cost10_member(nids, xao_eg_raw_pv(eg), xao_eg_red_pv(eg), -1);
     if (best >= 0) {
         (best, eg)
     } else {
@@ -239,7 +240,7 @@ pub fn xao_egraph_optimize_single_k_ctx(expr: Val, laws: Val, max_iters: Val, no
                     None
                 } else {
                     let (best_nid, eg3) = xao_extract_root(root_nid, eg2, impure_fns, shadow);
-                    let nd = xao_eg_raw(eg3).get(best_nid);
+                    let nd = (if (best_nid < 0) { None } else { al_vec_get_or(xao_eg_raw_pv(eg3), best_nid, None) });
                     if nd.is_none() {
                         None
                     } else {

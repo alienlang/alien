@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 120 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 129 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -59,6 +59,8 @@ func alEqual(a, b any) bool { // structural equality
 }
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -3175,6 +3177,135 @@ func xafDiscSortCands(xs [][]any) [][]any {
 	return xafDiscMergeSort(xs, xafDiscCandBetterP)
 }
 
+// True when candidate `a` ranks strictly worse than `b` (min-heap ordering with worst winner at root).
+// local
+func xafDiscCandWorseP(a []any, b []any) bool {
+	return xafDiscCandBetterP(b, a)
+}
+
+// Sift node `i` down within a size-`sz` min-heap `h` whose root holds the worst of the current top-k winners.
+// local
+// !unique: h: (!vec vec), -> (!vec vec)
+func xafDiscHeapSiftDown(h [][]any, i int64, sz int64) [][]any {
+	l := alWrap((alWrap(alShl(i, 1)) + 1))
+	if (l >= sz) {
+		return h
+	} else {
+		r := alWrap((l + 1))
+		w1 := func() any { if alTruthy(xafDiscCandWorseP(alAt(h, l), alAt(h, i))) { return l }; return i }()
+		w := func() any { if ((r < sz) && alTruthy(xafDiscCandWorseP(alAt(h, r), alAt(h, w1)))) { return r }; return w1 }()
+		if (w == i) {
+			return h
+		} else {
+			vi := alAt(h, i)
+			vw := alAt(h, w)
+			var h1 [][]any = vecSet(h, i, vw) // !unique
+			var h2 [][]any = vecSet(h1, w, vi) // !unique
+			return xafDiscHeapSiftDown(h2, w, sz)
+		}
+	}
+}
+
+// Build a min-heap over `h[0..sz)` bottom-up in O(sz) time.
+// local
+// !unique: h: (!vec vec), -> (!vec vec)
+func xafDiscHeapify(h [][]any, i int64, sz int64) [][]any {
+	if (i < 0) {
+		return h
+	} else {
+		return xafDiscHeapify(xafDiscHeapSiftDown(h, i, sz), alWrap((i - 1)), sz)
+	}
+}
+
+// Split up to `k` elements off the front of `xs`, returning `(values reversed-prefix rest)`.
+// local
+func xafDiscSplitPrefix(xs [][]any, k int64, acc [][]any) (any, any) {
+	if ((xs == nil) || (k <= 0)) {
+		return acc, xs
+	} else {
+		return xafDiscSplitPrefix(alTail(xs), alWrap((k - 1)), alCons(alHead(xs), acc))
+	}
+}
+
+// Populate `!vec` `h` from index `i` with every element of `xs`.
+// local
+// !unique: h: (!vec vec), -> (!vec vec)
+func xafDiscFillHeap(xs [][]any, i int64, h [][]any) [][]any {
+	if (xs == nil) {
+		return h
+	} else {
+		return xafDiscFillHeap(alTail(xs), alWrap((i + 1)), vecSet(h, i, alHead(xs)))
+	}
+}
+
+// Stream remaining candidates `xs` past size-`k` min-heap `h`, replacing the worst winner only when beaten.
+// local
+// !unique: h: (!vec vec), -> (!vec vec)
+func xafDiscHeapScan(xs [][]any, k int64, h [][]any) [][]any {
+	if (xs == nil) {
+		return h
+	} else {
+		x := alHead(xs)
+		if alTruthy(xafDiscCandBetterP(x, alAt(h, 0))) {
+			return xafDiscHeapScan(alTail(xs), k, xafDiscHeapSiftDown(vecSet(h, 0, x), 0, k))
+		} else {
+			return xafDiscHeapScan(alTail(xs), k, h)
+		}
+	}
+}
+
+// Drain min-heap `h` from worst to best so `acc` is built directly in descending best-first order.
+// local
+// !unique: h: (!vec vec)
+func xafDiscHeapDrain(h [][]any, sz int64, acc [][]any) [][]any {
+	if (sz <= 0) {
+		return acc
+	} else {
+		top := alAt(h, 0)
+		last := alWrap((sz - 1))
+		if (last == 0) {
+			return alCons(top, acc)
+		} else {
+			lv := alAt(h, last)
+			var h1 [][]any = vecSet(h, 0, lv) // !unique
+			return xafDiscHeapDrain(xafDiscHeapSiftDown(h1, 0, last), last, alCons(top, acc))
+		}
+	}
+}
+
+// Single-pass O(N) best-candidate scan for the `k = 1` fast path.
+// local
+func xafDiscBestOne(xs [][]any, best []any) []any {
+	if (xs == nil) {
+		return best
+	} else {
+		x := alHead(xs)
+		return xafDiscBestOne(
+			alTail(xs),
+			func() any { if alTruthy(xafDiscCandBetterP(x, best)) { return x }; return best }(),
+		)
+	}
+}
+
+// Select the top `k` candidates in exact `xaf-disc-cand-better-p` order without sorting all inputs.
+func xafDiscTopCands(xs [][]any, k int64) [][]any {
+	if ((xs == nil) || (k <= 0)) {
+		return nil
+	} else if (k == 1) {
+		return []any{xafDiscBestOne(alTail(xs), alHead(xs))}
+	} else {
+		pfxRev, rest := xafDiscSplitPrefix(xs, k, nil)
+		if (rest == nil) {
+			return xafDiscSortCands(reverse(pfxRev))
+		} else {
+			var h0 [][]any = xafDiscFillHeap(pfxRev, 0, vecMake(k, alHead(pfxRev))) // !unique
+			var h1 [][]any = xafDiscHeapify(h0, alWrap((alShr(k, 1) - 1)), k) // !unique
+			var h2 [][]any = xafDiscHeapScan(rest, k, h1) // !unique
+			return xafDiscHeapDrain(h2, k, nil)
+		}
+	}
+}
+
 // Take the top-N highest-ranked items from a list.
 func xafDiscTakeLoop[A any](xs []A, n int64, acc []A) []A {
 	if ((xs == nil) || (n <= 0)) {
@@ -3248,8 +3379,7 @@ func xafDiscoverSources(srcPairs []struct{ Head string; Tail string }, dcfg []an
 		} else {
 			siteIdx, bmap, bkeys := xafDiscIndexSites(sites, scopedP, map[any]any{}, map[any]any{}, nil)
 			rawCands := xafDiscEvalBuckets(bkeys, bmap, siteIdx, minGain, scopedP, map[any]any{}, nil)
-			sorted := xafDiscSortCands(rawCands)
-			top := xafDiscTakeLoop(sorted, maxCnt, nil)
+			top := xafDiscTopCands(rawCands, maxCnt)
 			mode := func() any { if alTruthy(scopedP) { return "--discover-higher-order" }; return "--discover-macros" }()
 			hdr := alCat(";; alien-fmt ", mode, ": ", alStr(xafListLen(top)), " candidate(s) (files=", alStr(xafListLen(srcPairs)), " min_gain=", alStr(minGain), " max=", alStr(maxCnt), ")")
 			out := alCat(hdr, xafDiscFormatCands(top, prefix, 1, 1, used, nil))

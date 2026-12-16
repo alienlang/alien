@@ -48,6 +48,11 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
+def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range returns default
+    if not isinstance(v, list): raise TypeError("vec-get-or: expected vec")
+    if type(i) is not int: raise TypeError("index must be an integer")
+    k = i + len(v) if i < 0 else i
+    return v[k] if 0 <= k < len(v) else d
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Iterative pre-scan checking whether an expression calls any unshadowed law-indexed or constant-foldable operator so irrelevant expressions bypass e-graph building.
@@ -177,16 +182,16 @@ def xao_keep_vec_tag(hd, args, oargs):
 # Return the cheapest possible root member directly: only a leaf or zero-argument shift can cost 10.
 # The smallest node ID still wins ties, exactly as in extraction. All other candidates need relaxation.
 # local
-def xao_cost10_member(nids: XaoIntList, raw: XaoRawTable, red: XaoIntSet, best: int) -> int:
+def xao_cost10_member(nids: XaoIntList, raw_pv: list[list[Any]], red_pv: list[bool], best: int) -> int:
     if (nids is None):
         return best
     else:
         nid = head(nids)
-        if (((best >= 0) and (nid >= best)) or (nid in red)):
-            return xao_cost10_member(tail(nids), raw, red, best)
+        if (((best >= 0) and (nid >= best)) or al_truthy(pvec_ref(red_pv, nid))):
+            return xao_cost10_member(tail(nids), raw_pv, red_pv, best)
         else:
-            enode = xao_nd_enode(raw.get(nid))
-            return xao_cost10_member(tail(nids), raw, red, (
+            enode = xao_nd_enode(pvec_ref(raw_pv, nid))
+            return xao_cost10_member(tail(nids), raw_pv, red_pv, (
                 nid
                 if (al_eq(head(enode), sym("leaf")) or
                     ((head(tail(tail(enode))) is None) and
@@ -198,7 +203,8 @@ def xao_cost10_member(nids: XaoIntList, raw: XaoRawTable, red: XaoIntSet, best: 
 # local
 def xao_extract_root(root_nid: int, eg: list[Any], impure_fns, shadow: XaoShadowSet) -> tuple[int, list[Any]]:
     cid = xao_find(root_nid, xao_eg_uf(eg))
-    best = xao_cost10_member(xao_eg_classes(eg).get(cid), xao_eg_raw(eg), xao_eg_reduced(eg), -1)
+    nids = (None if (cid < 0) else al_vec_get_or(xao_eg_cls_pv(eg), cid, None))
+    best = xao_cost10_member(nids, xao_eg_raw_pv(eg), xao_eg_red_pv(eg), -1)
     if (best >= 0):
         return (best, eg)
     else:
@@ -267,7 +273,7 @@ def xao_egraph_optimize_single_k_ctx(expr, laws, max_iters, node_cap, impure_fns
                                                             )
                                                     )(xao_nd_expr(nd))
                                                 )
-                                        )(xao_eg_raw(eg3).get(best_nid))
+                                        )((None if (best_nid < 0) else al_vec_get_or(xao_eg_raw_pv(eg3), best_nid, None)))
                                 )(*(xao_extract_root(root_nid, eg2, impure_fns, shadow)))
                             )
                     )(*(xao_sat_loop_ctx(

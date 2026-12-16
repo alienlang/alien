@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 129 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 136 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3626,12 +3626,69 @@ pub fn xal_emit_expr_list(xs: Val, nf: Val, int_vars: Val, tenv: Val, bvars: Val
     }
 }
 
+/// Appends `n` copies of string `s` onto `sb`.
+// local
+// !unique: sb: !strbuf, -> !strbuf
+fn xal_sb_push_repeat(sb: Strbuf, s: String, n: i64) -> Strbuf {
+    if (n <= 0) {
+        sb
+    } else {
+        xal_sb_push_repeat(strbuf_push_str_bang(sb, s), s, al_wrap((n - 1)))
+    }
+}
+
+/// Appends `n` copies of byte `b` onto `sb`.
+// local
+// !unique: sb: !strbuf, -> !strbuf
+fn xal_sb_push_byte_rep(sb: Strbuf, b: i64, n: i64) -> Strbuf {
+    if (n <= 0) {
+        sb
+    } else {
+        xal_sb_push_byte_rep(strbuf_push_byte_bang(sb, b), b, al_wrap((n - 1)))
+    }
+}
+
+/// Tail-recursively appends ` <item>)` for each item in `items` onto `sb`.
+// local
+// !unique: sb: !strbuf
+fn xal_fold_left_tail(items: Vec<String>, sb: Strbuf) -> String {
+    if items.is_none() {
+        strbuf_to_str(sb)
+    } else {
+        let sb1: Strbuf = strbuf_push_byte_bang(sb, 32); // !unique
+        let sb2: Strbuf = strbuf_push_str_bang(sb1, head(items)); // !unique
+        let sb3: Strbuf = strbuf_push_byte_bang(sb2, 41); // !unique
+        xal_fold_left_tail(tail(items), sb3)
+    }
+}
+
 /// Left-folds a binary Lean function name over emitted argument strings for variadic operators.
 pub fn xal_fold_left(op: Val, items: Val, acc: Val) -> Val {
     if items.is_none() {
         acc
     } else {
-        xal_fold_left(op, tail(items), concat("(", op, " ", acc, " ", head(items), ")"))
+        let k = items.len();
+        let pfx = concat("(", op, " ");
+        let sb0: Strbuf = strbuf_new(al_wrap((acc.len() + al_wrap((k * al_wrap((pfx.len() + 16))))))); // !unique
+        let sb1: Strbuf = xal_sb_push_repeat(sb0, pfx, k); // !unique
+        let sb2: Strbuf = strbuf_push_str_bang(sb1, acc); // !unique
+        xal_fold_left_tail(items, sb2)
+    }
+}
+
+/// Tail-recursively emits `(<op> <item> ` prefixes onto `sb`, then finishes with `<acc>` and `k` closing parens.
+// local
+// !unique: sb: !strbuf
+fn xal_fold_right_emit(pfx: String, items: Vec<String>, acc: String, k: i64, sb: Strbuf) -> String {
+    if items.is_none() {
+        let sb1: Strbuf = strbuf_push_str_bang(sb, acc); // !unique
+        let sb2: Strbuf = xal_sb_push_byte_rep(sb1, 41, k); // !unique
+        strbuf_to_str(sb2)
+    } else {
+        let sb1: Strbuf = strbuf_push_str_bang(sb, pfx); // !unique
+        let sb2: Strbuf = strbuf_push_str_bang(sb1, head(items)); // !unique
+        let sb3: Strbuf = strbuf_push_byte_bang(sb2, 32); // !unique
+        xal_fold_right_emit(pfx, tail(items), acc, al_wrap((k + 1)), sb3)
     }
 }
 
@@ -3640,7 +3697,24 @@ pub fn xal_fold_right_rev(op: Val, ritems: Val, acc: Val) -> Val {
     if ritems.is_none() {
         acc
     } else {
-        xal_fold_right_rev(op, tail(ritems), concat("(", op, " ", head(ritems), " ", acc, ")"))
+        let pfx = concat("(", op, " ");
+        xal_fold_right_emit(pfx, reverse(ritems), acc, 0, strbuf_new(al_wrap((acc.len() + 128))))
+    }
+}
+
+/// Tail-recursively emits sequential `progn` expressions into `sb` with `k` pending closing parens.
+// local
+// !unique: sb: !strbuf
+fn xal_emit_progn_sb(exprs: Val, nf: Val, int_vars: Val, tenv: Val, bvars: Val, k: i64, sb: Strbuf) -> String {
+    if tail(exprs).is_none() {
+        let sb1: Strbuf = strbuf_push_str_bang(sb, xal_emit_expr(head(exprs), nf, int_vars, tenv, bvars)); // !unique
+        let sb2: Strbuf = xal_sb_push_byte_rep(sb1, 41, k); // !unique
+        strbuf_to_str(sb2)
+    } else {
+        let sb1: Strbuf = strbuf_push_str_bang(sb, "(let _ := "); // !unique
+        let sb2: Strbuf = strbuf_push_str_bang(sb1, xal_emit_expr(head(exprs), nf, int_vars, tenv, bvars)); // !unique
+        let sb3: Strbuf = strbuf_push_str_bang(sb2, "; "); // !unique
+        xal_emit_progn_sb(tail(exprs), nf, int_vars, tenv, bvars, al_wrap((k + 1)), sb3)
     }
 }
 
@@ -3651,7 +3725,23 @@ pub fn xal_emit_progn(exprs: Val, nf: Val, int_vars: Val, tenv: Val, bvars: Val)
     } else if tail(exprs).is_none() {
         xal_emit_expr(head(exprs), nf, int_vars, tenv, bvars)
     } else {
-        concat("(let _ := ", xal_emit_expr(head(exprs), nf, int_vars, tenv, bvars), "; ", xal_emit_progn(tail(exprs), nf, int_vars, tenv, bvars), ")")
+        xal_emit_progn_sb(exprs, nf, int_vars, tenv, bvars, 0, strbuf_new(128))
+    }
+}
+
+/// Tail-recursively emits short-circuiting `and` clauses into `sb` with `k` pending ` else AVal.nil)` trailers.
+// local
+// !unique: sb: !strbuf
+fn xal_emit_and_sb(args: Val, nf: Val, int_vars: Val, tenv: Val, bvars: Val, k: i64, sb: Strbuf) -> String {
+    if tail(args).is_none() {
+        let sb1: Strbuf = strbuf_push_str_bang(sb, xal_emit_expr(head(args), nf, int_vars, tenv, bvars)); // !unique
+        let sb2: Strbuf = xal_sb_push_repeat(sb1, " else AVal.nil)", k); // !unique
+        strbuf_to_str(sb2)
+    } else {
+        let sb1: Strbuf = strbuf_push_str_bang(sb, "(if aTruth "); // !unique
+        let sb2: Strbuf = strbuf_push_str_bang(sb1, xal_emit_expr(head(args), nf, int_vars, tenv, bvars)); // !unique
+        let sb3: Strbuf = strbuf_push_str_bang(sb2, " then "); // !unique
+        xal_emit_and_sb(tail(args), nf, int_vars, tenv, bvars, al_wrap((k + 1)), sb3)
     }
 }
 
@@ -3662,7 +3752,23 @@ pub fn xal_emit_and(args: Val, nf: Val, int_vars: Val, tenv: Val, bvars: Val) ->
     } else if tail(args).is_none() {
         xal_emit_expr(head(args), nf, int_vars, tenv, bvars)
     } else {
-        concat("(if aTruth ", xal_emit_expr(head(args), nf, int_vars, tenv, bvars), " then ", xal_emit_and(tail(args), nf, int_vars, tenv, bvars), " else AVal.nil)")
+        xal_emit_and_sb(args, nf, int_vars, tenv, bvars, 0, strbuf_new(128))
+    }
+}
+
+/// Tail-recursively emits short-circuiting `or` clauses into `sb` with `k` pending closing parens.
+// local
+// !unique: sb: !strbuf
+fn xal_emit_or_sb(args: Val, nf: Val, int_vars: Val, tenv: Val, bvars: Val, k: i64, sb: Strbuf) -> String {
+    if tail(args).is_none() {
+        let sb1: Strbuf = strbuf_push_str_bang(sb, xal_emit_expr(head(args), nf, int_vars, tenv, bvars)); // !unique
+        let sb2: Strbuf = xal_sb_push_byte_rep(sb1, 41, k); // !unique
+        strbuf_to_str(sb2)
+    } else {
+        let sb1: Strbuf = strbuf_push_str_bang(sb, "(let __xal_or := "); // !unique
+        let sb2: Strbuf = strbuf_push_str_bang(sb1, xal_emit_expr(head(args), nf, int_vars, tenv, bvars)); // !unique
+        let sb3: Strbuf = strbuf_push_str_bang(sb2, "; if aTruth __xal_or then __xal_or else "); // !unique
+        xal_emit_or_sb(tail(args), nf, int_vars, tenv, bvars, al_wrap((k + 1)), sb3)
     }
 }
 
@@ -3673,7 +3779,7 @@ pub fn xal_emit_or(args: Val, nf: Val, int_vars: Val, tenv: Val, bvars: Val) -> 
     } else if tail(args).is_none() {
         xal_emit_expr(head(args), nf, int_vars, tenv, bvars)
     } else {
-        concat("(let __xal_or := ", xal_emit_expr(head(args), nf, int_vars, tenv, bvars), "; if aTruth __xal_or then __xal_or else ", xal_emit_or(tail(args), nf, int_vars, tenv, bvars), ")")
+        xal_emit_or_sb(args, nf, int_vars, tenv, bvars, 0, strbuf_new(128))
     }
 }
 

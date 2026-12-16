@@ -503,13 +503,50 @@
           (quiet-cands (cdr cpus) bm allow-cpu0 (append sib (cons c seen))
                        (cons (vec (fx- 1000 worst) c) acc))))))
 
+  ;; Shifts elements `v[stop..dst-1]` right by one slot into `v[stop+1..dst]` in place.
+  (def- top-k-shift-right ((v (!vec any)) (dst i64) (stop i64)) -> (!vec any)
+    (if (fx<= dst stop)
+      v
+      (top-k-shift-right (vec-set v dst (at v (fx- dst 1))) (fx- dst 1) stop)))
+
+  ;; First index `i < sz` where `score` strictly exceeds `(at (at v i) 0)`, preserving input order on ties.
+  (def- top-k-find-slot ((v (&vec any)) (score i64) (i i64) (sz i64)) -> i64
+    (cond
+      ((fx>= i sz) sz)
+      ((fx> score (at (at v i) 0)) i)
+      (t (top-k-find-slot v score (fx+ i 1) sz))))
+
+  ;; Converts `v[0..i]` into a list in ascending index order without reversing.
+  (def- top-k-vec-to-list ((v (&vec any)) (i i64) (acc (list any))) -> (list any)
+    (if (fx< i 0) acc (top-k-vec-to-list v (fx- i 1) (cons (at v i) acc))))
+
+  ;; Bounded stable top-k selection loop over `#(score ...)` records descending by slot 0.
+  (def- top-k-desc-loop ((xs (list any)) (k i64) (sz i64) (v (!vec any))) -> (list any)
+    (if (null xs)
+      (top-k-vec-to-list v (fx- sz 1) nil)
+      (let* ((x (car xs))
+             (sc (at x 0)))
+        (if (and (fx= sz k) (fx<= sc (at (at v (fx- k 1)) 0)))
+          (top-k-desc-loop (cdr xs) k sz v)
+          (let* ((pos (top-k-find-slot v sc 0 sz))
+                 (nsz (if (fx< sz k) (fx+ sz 1) k))
+                 ((v1 (!vec any)) (top-k-shift-right v (fx- nsz 1) pos))
+                 ((v2 (!vec any)) (vec-set v1 pos x)))
+            (top-k-desc-loop (cdr xs) k nsz v2))))))
+
+  ;; Selects the top `k` `#(score ...)` records descending by slot 0, preserving input order on ties.
+  (def- top-k-desc ((xs (list any)) (k i64)) -> (list any)
+    (if (or (null xs) (fx<= k 0))
+      nil
+      (top-k-desc-loop xs k 0 (vec-make k (car xs)))))
+
   ;; Selects up to min(32, max-n) least-busy physical cores from allowed CPUs al and busyness map bm,
   ;; preferring non-zero physical cores and falling back to CPU 0 / its siblings when no non-zero core is allowed.
   (def select-quiet-cpus ((al (list any)) (bm any) (max-n i64)) -> (vec any) (!fs-ro !try)
     (let* ((cap (clamp-max-cpus max-n))
            (c0 (quiet-cands al bm nil nil nil))
            (cands (if (pairp c0) c0 (quiet-cands al bm t nil nil)))
-           (picked (take-n (sort-desc cands nil) cap nil)))
+           (picked (top-k-desc cands cap)))
       (vec (map-cpus picked) (and (pairp picked) (all-quiet-p picked)))))
 
   ;; True when every #(idle-permille cpu) candidate is at least 90% idle.

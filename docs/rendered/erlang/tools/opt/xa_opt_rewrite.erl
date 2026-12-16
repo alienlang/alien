@@ -157,20 +157,20 @@ xao_keep_vec_tag(Hd, Args, Oargs) ->
 %% Return the cheapest possible root member directly: only a leaf or zero-argument shift can cost 10.
 %% The smallest node ID still wins ties, exactly as in extraction. All other candidates need relaxation.
 % local
-% -spec xao_cost10_member(xao_int_list(), xao_raw_table(), xao_int_set(), integer()) -> integer().
-xao_cost10_member(Nids, Raw, Red, Best) ->
+% -spec xao_cost10_member(xao_int_list(), list(list()), list(boolean()), integer()) -> integer().
+xao_cost10_member(Nids, RawPv, RedPv, Best) ->
     case (Nids =:= nil orelse Nids =:= []) of
         true -> Best;
         false ->
             Nid = al_car(Nids),
-            case (((Best >= 0) andalso (Nid >= Best)) orelse maps:is_key(Nid, Red)) of
-                true -> xao_cost10_member(al_cdr(Nids), Raw, Red, Best);
+            case (((Best >= 0) andalso (Nid >= Best)) orelse al_truthy(al_at(RedPv, Nid))) of
+                true -> xao_cost10_member(al_cdr(Nids), RawPv, RedPv, Best);
                 false ->
-                    Enode = xao_nd_enode(maps:get(Nid, Raw, nil)),
+                    Enode = xao_nd_enode(al_at(RawPv, Nid)),
                     xao_cost10_member(
                         al_cdr(Nids),
-                        Raw,
-                        Red,
+                        RawPv,
+                        RedPv,
                         case ((al_car(Enode) =:= leaf) orelse
                             (al_null(al_car(al_cdr(al_cdr(Enode)))) andalso
                                 ((al_car(al_cdr(Enode)) =:= fxshl) orelse (al_car(al_cdr(Enode)) =:= fxshr)))) of
@@ -186,7 +186,11 @@ xao_cost10_member(Nids, Raw, Red, Best) ->
 % -spec xao_extract_root(integer(), list(), any(), xao_shadow_set()) -> {integer(), list()}.
 xao_extract_root(RootNid, Eg, ImpureFns, Shadow) ->
     Cid = xao_find(RootNid, xao_eg_uf(Eg)),
-    Best = xao_cost10_member(maps:get(Cid, xao_eg_classes(Eg), nil), xao_eg_raw(Eg), xao_eg_reduced(Eg), -1),
+    Nids = case (Cid < 0) of
+        true -> nil;
+        false -> al_vec_get_or(xao_eg_cls_pv(Eg), Cid, nil)
+    end,
+    Best = xao_cost10_member(Nids, xao_eg_raw_pv(Eg), xao_eg_red_pv(Eg), -1),
     case (Best >= 0) of
         true -> {values, Best, Eg};
         false -> xao_extract_best(Cid, xao_compute_costs(Eg), Eg, #{}, ImpureFns, Shadow)
@@ -233,7 +237,10 @@ xao_egraph_optimize_single_k_ctx(Expr, Laws, MaxIters, NodeCap, ImpureFns, Shado
                             true -> nil;
                             false ->
                                 {values, BestNid, Eg3} = xao_extract_root(RootNid, Eg2, ImpureFns, Shadow),
-                                Nd = maps:get(BestNid, xao_eg_raw(Eg3), nil),
+                                Nd = case (BestNid < 0) of
+                                    true -> nil;
+                                    false -> al_vec_get_or(xao_eg_raw_pv(Eg3), BestNid, nil)
+                                end,
                                 case (Nd =:= nil orelse Nd =:= []) of
                                     true -> nil;
                                     false ->
@@ -4016,6 +4023,15 @@ al_map_get_or(M, K, D) when is_map(M) ->
         error -> D
     end;
 al_map_get_or(_, _, _) -> erlang:error(badarg).
+
+al_vec_get_or({al_vec, L}, I, D) when is_integer(I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    case K >= 0 andalso K < Len of
+        true -> lists:nth(K + 1, L);
+        false -> D
+    end;
+al_vec_get_or(_, _, _) -> erlang:error(badarg).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->

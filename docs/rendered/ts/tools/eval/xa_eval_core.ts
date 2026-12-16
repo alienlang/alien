@@ -2049,16 +2049,21 @@ export function xaeWirePack(val: unknown): unknown {
 }
 
 /** Resolves a DAG wire slot (0 . literal) or (1 . node-id) against the unpacked node table. */
-export function xaeDagResolve(sl: unknown, tbl: ReadonlyMap<unknown, unknown>): unknown {
+export function xaeDagResolve(sl: unknown, tbl: readonly unknown[]): unknown {
   if ((head(sl) === 0n)) {
     return tail(sl);
   } else {
-    return (tbl.get(tail(sl)) ?? null);
+    const id = tail(sl);
+    if ((al_truthy(fixnump(id)) && (id >= 0n) && (id < al_len(tbl)))) {
+      return al_at(tbl, id);
+    } else {
+      return null;
+    }
   }
 }
 
 /** Resolves a list of DAG wire slots into a proper list of unpacked element values. */
-export function xaeDagResolveList(sls: readonly unknown[], tbl: ReadonlyMap<unknown, unknown>, acc: readonly unknown[]): readonly unknown[] {
+export function xaeDagResolveList(sls: readonly unknown[], tbl: readonly unknown[], acc: readonly unknown[]): readonly unknown[] {
   if ((sls === null)) {
     return reverse(acc);
   } else {
@@ -2067,7 +2072,7 @@ export function xaeDagResolveList(sls: readonly unknown[], tbl: ReadonlyMap<unkn
 }
 
 /** Resolves a list of (k-slot . v-slot) pairs into a native host map. */
-export function xaeDagResolveMap(kvs: readonly unknown[], tbl: ReadonlyMap<unknown, unknown>, acc: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
+export function xaeDagResolveMap(kvs: readonly unknown[], tbl: readonly unknown[], acc: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
   if ((kvs === null)) {
     return acc;
   } else {
@@ -2077,7 +2082,7 @@ export function xaeDagResolveMap(kvs: readonly unknown[], tbl: ReadonlyMap<unkno
 }
 
 /** Resolves a list of (k-slot . v-slot) pairs into a (key . val) entry list for a nan-map. */
-export function xaeDagResolveEntries(kvs: readonly unknown[], tbl: ReadonlyMap<unknown, unknown>, acc: readonly unknown[]): readonly unknown[] {
+export function xaeDagResolveEntries(kvs: readonly unknown[], tbl: readonly unknown[], acc: readonly unknown[]): readonly unknown[] {
   if ((kvs === null)) {
     return reverse(acc);
   } else {
@@ -2087,14 +2092,15 @@ export function xaeDagResolveEntries(kvs: readonly unknown[], tbl: ReadonlyMap<u
 }
 
 /** Iteratively reconstructs a shared DAG from its bottom-up wire node table in O(N) steps without recursion. */
-export function xaeWireUnpackDagLoop(nodes: readonly unknown[], i: bigint, n: bigint, tbl: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
+/** @unique tbl: !vec */
+export function xaeWireUnpackDagLoop(nodes: readonly unknown[], i: bigint, n: bigint, tbl: readonly unknown[]): readonly unknown[] {
   if ((i >= n)) {
     return tbl;
   } else {
     const nd = al_at(nodes, i);
     const tag = al_at(nd, 0n);
     const v = ((tag === 0n) ? xaeMakeRawStruct(al_at(nd, 1n), al_at(nd, 2n)) : ((tag === 1n) ? cons(xaeDagResolve(al_at(nd, 1n), tbl), xaeDagResolve(al_at(nd, 2n), tbl)) : ((tag === 2n) ? vec(...(xaeDagResolveList(al_at(nd, 1n), tbl, null))) : ((tag === 3n) ? xaeDagResolveMap(al_at(nd, 1n), tbl, new Map()) : xaeMakeNanMap(xaeDagResolveMap(al_at(nd, 1n), tbl, new Map()), xaeDagResolveEntries(al_at(nd, 2n), tbl, null))))));
-    return xaeWireUnpackDagLoop(nodes, al_wrap((i + 1n)), n, mapPut(tbl, i, v));
+    return xaeWireUnpackDagLoop(nodes, al_wrap((i + 1n)), n, vecSet(tbl, i, v));
   }
 }
 
@@ -2105,7 +2111,8 @@ export function xaeWireUnpack(val: unknown): unknown {
     al_eq(al_at(val, 0n), sym("__xae_wire_dag")) &&
     vecp(al_at(val, 2n)))) {
     const nodes = al_at(val, 2n);
-    const tbl = xaeWireUnpackDagLoop(nodes, 0n, al_len(nodes), new Map());
+    const n = al_len(nodes);
+    const tbl = xaeWireUnpackDagLoop(nodes, 0n, n, new Array(al_idx(n)).fill(null));
     return xaeDagResolve(al_at(val, 1n), tbl);
   } else {
     return val;

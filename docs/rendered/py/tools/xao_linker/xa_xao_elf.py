@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 173 fns, 0 structs | 21 effectful]
+# [Alien pure view (python) | 178 fns, 0 structs | 21 effectful]
 # effects: spawn=2, pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1541,8 +1541,43 @@ def xal_collect_top_syms(init_syms, sym_va, acc):
         else:
             return xal_collect_top_syms(tail(init_syms), sym_va, acc)
 
-# Pass 1a: Lay out .text & register global text_defs, recording per-idx text-off
-def xal_p1_text(iobjs: list[XalIdxobjpair], cur_off: int, sym_va: XalIntmap, toffs_map: XalIdxintmap, init_syms_rev: XalStrlist, rt_rev: list[XalIdxobjpair], nonrt_rev: list[XalIdxobjpair], is_a64: bool, ven_counts) -> list[Any]:
+# Clone a shared `(vec str)` into a fresh unique `(!vec str)` for in-place updates.
+# local
+# !unique: dst: (!vec str), -> (!vec str)
+def xal_str_vec_clone_loop(src: list[str], i: int, n: int, dst: list[str]) -> list[str]:
+    if (i >= n):
+        return dst
+    else:
+        return xal_str_vec_clone_loop(src, al_wrap((i + 1)), n, vec_set(dst, i, al_at(src, i)))
+
+# Fill `(idx . val)` pairs into a preallocated `!i64-vec` in place.
+# local
+# !unique: dst: !i64-vec, -> !i64-vec
+def xal_i64_vec_fill_pairs(ps: list[XalIntpair], dst: list[int]) -> list[int]:
+    if (ps is None):
+        return dst
+    else:
+        return xal_i64_vec_fill_pairs(tail(ps), i64_vec_set(dst, head(head(ps)), tail(head(ps))))
+
+# Compare two equal-length `i64-vec` arrays element by element for AArch64 veneer fixed-point convergence.
+# local
+def xal_i64_vec_eq_loop(a: list[int], b: list[int], i: int, n: int) -> bool:
+    if (i >= n):
+        return True
+    elif al_num_eq(al_at(a, i), al_at(b, i)):
+        return xal_i64_vec_eq_loop(a, b, al_wrap((i + 1)), n)
+    else:
+        return None
+
+# Test structural equality of two per-object veneer-count arrays for fixed-point convergence.
+# local
+def xal_i64_vec_eq(a: list[int], b: list[int]) -> bool:
+    n = al_len(a)
+    return (xal_i64_vec_eq_loop(a, b, 0, n) if al_num_eq(n, al_len(b)) else None)
+
+# Pass 1a: Lay out .text & register global text_defs, recording per-idx text-off in a flat !i64-vec
+# !unique: toffs: !i64-vec
+def xal_p1_text(iobjs: list[XalIdxobjpair], cur_off: int, sym_va: XalIntmap, toffs: list[int], n_objs: int, init_syms_rev: XalStrlist, rt_rev: list[XalIdxobjpair], nonrt_rev: list[XalIdxobjpair], is_a64: bool, ven_counts) -> list[Any]:
     if (iobjs is None):
         pad = xal_align_pad(cur_off, (32 if al_truthy(is_a64) else 64))
         init_off = al_wrap((cur_off + pad))
@@ -1556,7 +1591,7 @@ def xal_p1_text(iobjs: list[XalIdxobjpair], cur_off: int, sym_va: XalIntmap, tof
             if al_truthy(is_a64)
             else al_wrap((init_off + al_wrap((10 + al_wrap((n_init * 5))))))
         )
-        n_init_ven = (al_map_get_or(ven_counts, -1, 0) if (al_truthy(is_a64) and al_truthy(ven_counts)) else 0)
+        n_init_ven = (al_at(ven_counts, n_objs) if (al_truthy(is_a64) and al_truthy(ven_counts)) else 0)
         codeend = al_wrap((init_end + al_wrap((n_init_ven * 16))))
         if (al_truthy(is_a64) and (al_wrap((codeend - init_off)) > 134217724)):
             return [
@@ -1571,17 +1606,7 @@ def xal_p1_text(iobjs: list[XalIdxobjpair], cur_off: int, sym_va: XalIntmap, tof
                 0
             ]
         else:
-            return [
-                toffs_map,
-                init_syms,
-                init_off,
-                init_end,
-                sym_va2,
-                reverse(rt_rev),
-                reverse(nonrt_rev),
-                None,
-                codeend
-            ]
+            return [toffs, init_syms, init_off, init_end, sym_va2, reverse(rt_rev), reverse(nonrt_rev), None, codeend]
     else:
         pair = head(iobjs)
         idx = head(pair)
@@ -1591,7 +1616,7 @@ def xal_p1_text(iobjs: list[XalIdxobjpair], cur_off: int, sym_va: XalIntmap, tof
         is_rt = al_at(obj, 2)
         tlen = al_len(al_at(obj, 3))
         tdefs = al_at(obj, 7)
-        n_ven = (al_map_get_or(ven_counts, idx, 0) if (al_truthy(is_a64) and al_truthy(ven_counts)) else 0)
+        n_ven = (al_at(ven_counts, idx) if (al_truthy(is_a64) and al_truthy(ven_counts)) else 0)
         vbytes = al_wrap((n_ven * 16))
         if (al_truthy(is_a64) and (not al_num_eq((tlen & 3), 0))):
             return [
@@ -1634,11 +1659,11 @@ def xal_p1_text(iobjs: list[XalIdxobjpair], cur_off: int, sym_va: XalIntmap, tof
                 )
                 n_rt = (cons(pair, rt_rev) if al_truthy(is_rt) else rt_rev)
                 n_nrt = (nonrt_rev if al_truthy(is_rt) else cons(pair, nonrt_rev))
-                return xal_p1_text(tail(iobjs), al_wrap((obj_off + al_wrap((tlen + vbytes)))), sym_va2, map_put(toffs_map, idx, obj_off), n_inits, n_rt, n_nrt, is_a64, ven_counts)
+                return xal_p1_text(tail(iobjs), al_wrap((obj_off + al_wrap((tlen + vbytes)))), sym_va2, i64_vec_set(toffs, idx, obj_off), n_objs, n_inits, n_rt, n_nrt, is_a64, ven_counts)
 
 # Start Pass 1a .text layout after the 176-byte ELF64 header and two program headers (first object aligns up to 192 = 0x4000c0).
-def xal_p1_text_start(iobjs: list[XalIdxobjpair], is_a64: bool, ven_counts) -> list[Any]:
-    return xal_p1_text(iobjs, 176, {}, {}, None, None, None, is_a64, ven_counts)
+def xal_p1_text_start(iobjs: list[XalIdxobjpair], n_objs: int, is_a64: bool, ven_counts) -> list[Any]:
+    return xal_p1_text(iobjs, 176, {}, ([0] * n_objs), n_objs, None, None, None, is_a64, ven_counts)
 
 # AArch64 per-object x16 veneer island planner (deduplicated by target VA per object)
 # Reserve a 16-byte deduplicated x16 branch veneer slot when an AArch64 branch target exceeds threshold distance.
@@ -1680,8 +1705,9 @@ def xal_a64_scan_obj_rels(tr: str, pos: int, rlen: int, text_va: int, text_vas: 
         else:
             return xal_a64_scan_obj_rels(tr, al_wrap((pos + 8)), rlen, text_va, text_vas, thresh, vmap, vlist_rev, next_voff)
 
-# Compute per-object AArch64 veneer tables and slot counts across all linked objects.
-def xal_a64_scan_objs(iobjs: list[XalIdxobjpair], toffs_map: XalIdxintmap, sym_va: XalIntmap, thresh: int, obj_vmaps: dict[int, XalIdxintmap], obj_vlists: dict[int, XalIntlist], ven_counts: XalIdxintmap):
+# Compute per-object AArch64 veneer tables and slot counts across all linked objects using flat vectors.
+# !unique: obj_vmaps: !vec, obj_vlists: !vec, ven_counts: !i64-vec
+def xal_a64_scan_objs(iobjs: list[XalIdxobjpair], toffs: list[int], sym_va: XalIntmap, thresh: int, obj_vmaps: list[Any], obj_vlists: list[Any], ven_counts: list[int]):
     if (iobjs is None):
         return (obj_vmaps, obj_vlists, ven_counts)
     else:
@@ -1691,18 +1717,18 @@ def xal_a64_scan_objs(iobjs: list[XalIdxobjpair], toffs_map: XalIdxintmap, sym_v
         tr = al_at(obj, 11)
         rlen = al_len(tr)
         if al_num_eq(rlen, 0):
-            return xal_a64_scan_objs(tail(iobjs), toffs_map, sym_va, thresh, obj_vmaps, obj_vlists, ven_counts)
+            return xal_a64_scan_objs(tail(iobjs), toffs, sym_va, thresh, obj_vmaps, obj_vlists, ven_counts)
         else:
             rs = al_at(obj, 13)
             text_vas = xal_a64_text_vas_loop(rs, 0, al_len(rs), sym_va, None)
-            obj_off = toffs_map.get(idx)
+            obj_off = al_at(toffs, idx)
             ven_start = al_wrap((obj_off + al_len(al_at(obj, 3))))
             vm2, vl_rev, _nv2 = xal_a64_scan_obj_rels(tr, 0, rlen, al_wrap((4194304 + obj_off)), text_vas, thresh, {}, None, ven_start)
             if (vl_rev is None):
-                return xal_a64_scan_objs(tail(iobjs), toffs_map, sym_va, thresh, obj_vmaps, obj_vlists, ven_counts)
+                return xal_a64_scan_objs(tail(iobjs), toffs, sym_va, thresh, obj_vmaps, obj_vlists, ven_counts)
             else:
                 vl = reverse(vl_rev)
-                return xal_a64_scan_objs(tail(iobjs), toffs_map, sym_va, thresh, map_put(obj_vmaps, idx, vm2), map_put(obj_vlists, idx, vl), map_put(ven_counts, idx, xal_list_len(vl)))
+                return xal_a64_scan_objs(tail(iobjs), toffs, sym_va, thresh, vec_set(obj_vmaps, idx, vm2), vec_set(obj_vlists, idx, vl), i64_vec_set(ven_counts, idx, xal_list_len(vl)))
 
 # Scan synthesized xa_init_program AArch64 BL calls and reserve veneer slots for out-of-range init targets.
 def xal_a64_scan_inits(init_syms: XalStrlist, cur_off: int, sym_va: XalIntmap, thresh: int, vmap: XalIdxintmap, vlist_rev: XalIntlist, next_voff: int):
@@ -1718,30 +1744,15 @@ def xal_a64_scan_inits(init_syms: XalStrlist, cur_off: int, sym_va: XalIntmap, t
             return xal_a64_scan_inits(tail(init_syms), al_wrap((cur_off + 4)), sym_va, thresh, vmap, vlist_rev, next_voff)
 
 # Plan all per-object and xa_init_program AArch64 veneers for the current .text layout iteration.
-def xal_collect_a64_veneers(iobjs: list[XalIdxobjpair], toffs_map: XalIdxintmap, sym_va: XalIntmap, init_off: int, init_syms: XalStrlist, init_end: int, thresh: int) -> list[Any]:
-    obj_vmaps, obj_vlists, vc1 = xal_a64_scan_objs(iobjs, toffs_map, sym_va, thresh, {}, {}, {})
+def xal_collect_a64_veneers(iobjs: list[XalIdxobjpair], n_objs: int, toffs: list[int], sym_va: XalIntmap, init_off: int, init_syms: XalStrlist, init_end: int, thresh: int) -> list[Any]:
     init_vmap, init_vl_rev, codeend = xal_a64_scan_inits(init_syms, al_wrap((init_off + 16)), sym_va, thresh, {}, None, init_end)
     init_vl = reverse(init_vl_rev)
-    vc2 = (vc1 if (init_vl is None) else map_put(vc1, -1, xal_list_len(init_vl)))
-    return [obj_vmaps, obj_vlists, init_vmap, init_vl, codeend, vc2]
-
-# Check whether two fixnum-keyed maps hold equal values for every listed key.
-def xal_map_fx_keys_eq(ks: XalIntlist, m1: XalIdxintmap, m2: XalIdxintmap) -> bool:
-    if (ks is None):
-        return True
-    else:
-        k = head(ks)
-        if al_equal(m1.get(k), m2.get(k)):
-            return xal_map_fx_keys_eq(tail(ks), m1, m2)
-        else:
-            return None
-
-# Test structural equality of two per-object veneer-count maps for fixed-point convergence.
-def xal_map_fx_eq(m1: XalIdxintmap, m2: XalIdxintmap) -> bool:
-    return (xal_map_fx_keys_eq(map_keys(m1), m1, m2) if al_num_eq(al_len(m1), al_len(m2)) else None)
+    vc0: list[int] = i64_vec_set(([0] * (al_wrap((n_objs + 1)))), n_objs, xal_list_len(init_vl))  # !unique
+    obj_vmaps, obj_vlists, vc1 = xal_a64_scan_objs(iobjs, toffs, sym_va, thresh, ([None] * n_objs), ([None] * n_objs), vc0)
+    return [obj_vmaps, obj_vlists, init_vmap, init_vl, codeend, vc1]
 
 # Iterate AArch64 .text layout and veneer planning (up to 64 rounds) until veneer counts reach a fixed point.
-def xal_p1_layout_a64_loop(iobjs: list[XalIdxobjpair], thresh: int, ven_counts: XalIdxintmap, iter: int) -> list[Any]:
+def xal_p1_layout_a64_loop(iobjs: list[XalIdxobjpair], n_objs: int, thresh: int, ven_counts: list[int], iter: int) -> list[Any]:
     if (iter >= 64):
         return [
             None,
@@ -1759,12 +1770,12 @@ def xal_p1_layout_a64_loop(iobjs: list[XalIdxobjpair], thresh: int, ven_counts: 
             "AArch64 veneer layout failed to converge"
         ]
     else:
-        r = xal_p1_text_start(iobjs, True, ven_counts)
+        r = xal_p1_text_start(iobjs, n_objs, True, ven_counts)
         err1 = al_at(r, 7)
         if al_truthy(err1):
             return [None, None, 0, 0, None, None, None, None, None, None, None, 0, err1]
         else:
-            toffs_map = al_at(r, 0)
+            toffs = al_at(r, 0)
             init_syms = al_at(r, 1)
             init_off = al_at(r, 2)
             init_end = al_at(r, 3)
@@ -1772,11 +1783,11 @@ def xal_p1_layout_a64_loop(iobjs: list[XalIdxobjpair], thresh: int, ven_counts: 
             rt_iobjs = al_at(r, 5)
             nonrt_iobjs = al_at(r, 6)
             codeend0 = al_at(r, 8)
-            vres = xal_collect_a64_veneers(iobjs, toffs_map, sym_va1, init_off, init_syms, init_end, thresh)
+            vres = xal_collect_a64_veneers(iobjs, n_objs, toffs, sym_va1, init_off, init_syms, init_end, thresh)
             new_vc = al_at(vres, 5)
-            if al_truthy(xal_map_fx_eq(ven_counts, new_vc)):
+            if al_truthy(xal_i64_vec_eq(ven_counts, new_vc)):
                 return [
-                    toffs_map,
+                    toffs,
                     init_syms,
                     init_off,
                     init_end,
@@ -1791,14 +1802,15 @@ def xal_p1_layout_a64_loop(iobjs: list[XalIdxobjpair], thresh: int, ven_counts: 
                     None
                 ]
             else:
-                return xal_p1_layout_a64_loop(iobjs, thresh, new_vc, al_wrap((iter + 1)))
+                return xal_p1_layout_a64_loop(iobjs, n_objs, thresh, new_vc, al_wrap((iter + 1)))
 
 # Execute Pass 1a .text layout, running iterative veneer convergence on AArch64 or a single pass on x86-64.
 def xal_p1_layout_text(iobjs: list[XalIdxobjpair], is_a64: bool, veneer_thresh: int) -> list[Any]:
+    n_objs = xal_list_len(iobjs)
     if al_truthy(is_a64):
-        return xal_p1_layout_a64_loop(iobjs, veneer_thresh, {}, 0)
+        return xal_p1_layout_a64_loop(iobjs, n_objs, veneer_thresh, ([0] * (al_wrap((n_objs + 1)))), 0)
     else:
-        r = xal_p1_text_start(iobjs, None, None)
+        r = xal_p1_text_start(iobjs, n_objs, None, None)
         return [
             al_at(r, 0),
             al_at(r, 1),
@@ -1816,9 +1828,11 @@ def xal_p1_layout_text(iobjs: list[XalIdxobjpair], is_a64: bool, veneer_thresh: 
         ]
 
 # Pass 1b: Lay out cdata sections (registers ONLY non-xclo cdata defs; xclo defs resolve lazily!)
-def xal_p1_cdata_loop(iobjs: list[XalIdxobjpair], cur_dlen: int, datavaddr: int, sym_va: XalIntmap, cva_map: XalIdxintmap) -> list[Any]:
+# Lay out runtime .cdata sections and return `(idx . cva)` pairs for seeding the single flat cva array.
+# local
+def xal_p1_cdata_rt_loop(iobjs: list[XalIdxobjpair], cur_dlen: int, datavaddr: int, sym_va: XalIntmap, pairs: list[XalIntpair]) -> list[Any]:
     if (iobjs is None):
-        return [cur_dlen, sym_va, cva_map, None]
+        return [cur_dlen, sym_va, pairs, None]
     else:
         pair = head(iobjs)
         idx = head(pair)
@@ -1832,7 +1846,7 @@ def xal_p1_cdata_loop(iobjs: list[XalIdxobjpair], cur_dlen: int, datavaddr: int,
             al_num_eq(al_len(cdefs), 0) and
             al_num_eq(al_len(xdefs), 0) and
             al_num_eq(al_len(crels), 0)):
-            return xal_p1_cdata_loop(tail(iobjs), cur_dlen, datavaddr, sym_va, map_put(cva_map, idx, 0))
+            return xal_p1_cdata_rt_loop(tail(iobjs), cur_dlen, datavaddr, sym_va, pairs)
         else:
             base = al_wrap((cur_dlen + xal_align_pad(cur_dlen, 8)))
             cva = al_wrap((datavaddr + base))
@@ -1840,17 +1854,53 @@ def xal_p1_cdata_loop(iobjs: list[XalIdxobjpair], cur_dlen: int, datavaddr: int,
             if al_truthy(err):
                 return [0, None, None, err]
             else:
-                return xal_p1_cdata_loop(tail(iobjs), al_wrap((base + clen)), datavaddr, sym_va2, map_put(cva_map, idx, cva))
+                return xal_p1_cdata_rt_loop(tail(iobjs), al_wrap((base + clen)), datavaddr, sym_va2, cons(cons(idx, cva), pairs))
 
-# Lay out a group of objects' .cdata sections (8-byte aligned) and register non-xclo global symbols.
-def xal_p1_cdata(iobjs: list[XalIdxobjpair], cur_dlen: int, datavaddr: int, sym_va: XalIntmap, cva_map: XalIdxintmap):
-    r = xal_p1_cdata_loop(iobjs, cur_dlen, datavaddr, sym_va, cva_map)
+# Lay out runtime objects' .cdata sections (8-byte aligned) and return recorded `(idx . cva)` pairs.
+# local
+def xal_p1_cdata_rt(iobjs: list[XalIdxobjpair], cur_dlen: int, datavaddr: int, sym_va: XalIntmap):
+    r = xal_p1_cdata_rt_loop(iobjs, cur_dlen, datavaddr, sym_va, None)
     return (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
 
-# Pass 1c: Lay out GDATA or MDATA sections, recording base VA per idx
-def xal_p1_gmdata_loop(iobjs: list[XalIdxobjpair], byte_slot: int, def_slot: int, kind: str, cur_dlen: int, datavaddr: int, sym_va: XalIntmap, va_map: XalIdxintmap) -> list[Any]:
+# Lay out non-runtime .cdata sections into a preallocated `!i64-vec` and register non-xclo global symbols.
+# !unique: cva_vec: !i64-vec
+def xal_p1_cdata_loop(iobjs: list[XalIdxobjpair], cur_dlen: int, datavaddr: int, sym_va: XalIntmap, cva_vec: list[int]) -> list[Any]:
     if (iobjs is None):
-        return [cur_dlen, sym_va, va_map, None]
+        return [cur_dlen, sym_va, cva_vec, None]
+    else:
+        pair = head(iobjs)
+        idx = head(pair)
+        obj = tail(pair)
+        obj_id = al_at(obj, 0)
+        clen = al_len(al_at(obj, 6))
+        cdefs = al_at(obj, 10)
+        crels = al_at(obj, 12)
+        xdefs = al_at(obj, 15)
+        if (al_num_eq(clen, 0) and
+            al_num_eq(al_len(cdefs), 0) and
+            al_num_eq(al_len(xdefs), 0) and
+            al_num_eq(al_len(crels), 0)):
+            return xal_p1_cdata_loop(tail(iobjs), cur_dlen, datavaddr, sym_va, cva_vec)
+        else:
+            base = al_wrap((cur_dlen + xal_align_pad(cur_dlen, 8)))
+            cva = al_wrap((datavaddr + base))
+            sym_va2, err = xal_reg_defs(cdefs, cva, clen, [obj_id, "CDATA_DEF"], sym_va)
+            if al_truthy(err):
+                return [0, None, None, err]
+            else:
+                return xal_p1_cdata_loop(tail(iobjs), al_wrap((base + clen)), datavaddr, sym_va2, i64_vec_set(cva_vec, idx, cva))
+
+# Lay out a group of objects' .cdata sections (8-byte aligned) into a flat `i64-vec` seeded with `rt-pairs`.
+def xal_p1_cdata(iobjs: list[XalIdxobjpair], cur_dlen: int, datavaddr: int, sym_va: XalIntmap, n_objs: int, rt_pairs: list[XalIntpair]):
+    cva0: list[int] = xal_i64_vec_fill_pairs(rt_pairs, ([0] * n_objs))  # !unique
+    r = xal_p1_cdata_loop(iobjs, cur_dlen, datavaddr, sym_va, cva0)
+    return (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
+
+# Pass 1c: Lay out GDATA or MDATA sections, recording base VA per idx in a flat !i64-vec
+# !unique: va_vec: !i64-vec
+def xal_p1_gmdata_loop(iobjs: list[XalIdxobjpair], byte_slot: int, def_slot: int, kind: str, cur_dlen: int, datavaddr: int, sym_va: XalIntmap, va_vec: list[int]) -> list[Any]:
+    if (iobjs is None):
+        return [cur_dlen, sym_va, va_vec, None]
     else:
         pair = head(iobjs)
         idx = head(pair)
@@ -1859,7 +1909,7 @@ def xal_p1_gmdata_loop(iobjs: list[XalIdxobjpair], byte_slot: int, def_slot: int
         slen = al_len(al_at(obj, byte_slot))
         defs = al_at(obj, def_slot)
         if (al_num_eq(slen, 0) and al_num_eq(al_len(defs), 0)):
-            return xal_p1_gmdata_loop(tail(iobjs), byte_slot, def_slot, kind, cur_dlen, datavaddr, sym_va, map_put(va_map, idx, 0))
+            return xal_p1_gmdata_loop(tail(iobjs), byte_slot, def_slot, kind, cur_dlen, datavaddr, sym_va, va_vec)
         else:
             base = al_wrap((cur_dlen + xal_align_pad(cur_dlen, 8)))
             bva = al_wrap((datavaddr + base))
@@ -1867,11 +1917,11 @@ def xal_p1_gmdata_loop(iobjs: list[XalIdxobjpair], byte_slot: int, def_slot: int
             if al_truthy(err):
                 return [0, None, None, err]
             else:
-                return xal_p1_gmdata_loop(tail(iobjs), byte_slot, def_slot, kind, al_wrap((base + slen)), datavaddr, sym_va2, map_put(va_map, idx, bva))
+                return xal_p1_gmdata_loop(tail(iobjs), byte_slot, def_slot, kind, al_wrap((base + slen)), datavaddr, sym_va2, i64_vec_set(va_vec, idx, bva))
 
 # Lay out contiguous .gdata or .mdata sections across all objects and register their global symbol VAs.
-def xal_p1_gmdata_start(iobjs: list[XalIdxobjpair], spec: list[Any], cur_dlen: int, datavaddr: int, sym_va: XalIntmap):
-    r = xal_p1_gmdata_loop(iobjs, al_at(spec, 0), al_at(spec, 1), al_at(spec, 2), cur_dlen, datavaddr, sym_va, {})
+def xal_p1_gmdata_start(iobjs: list[XalIdxobjpair], n_objs: int, spec: list[Any], cur_dlen: int, datavaddr: int, sym_va: XalIntmap):
+    r = xal_p1_gmdata_loop(iobjs, al_at(spec, 0), al_at(spec, 1), al_at(spec, 2), cur_dlen, datavaddr, sym_va, ([0] * n_objs))
     return (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
 
 # Pass 1d: Single-pass direct exports collector (ZERO exp-map HAMT & ZERO sym-va lookups on local exports!)
@@ -1931,8 +1981,8 @@ def xal_collect_exps_obj(bin: str, pos: int, n: int, cinfo: XalIntpair, seen: Xa
 
 # Pair an object's resolved .cdata base VA with its .cdata length for packed-table field decoding.
 # local
-def xal_obj_cinfo(cva_map: XalIdxintmap, idx: int, obj: list[Any]) -> XalIntpair:
-    return cons(cva_map.get(idx), al_len(al_at(obj, 6)))
+def xal_obj_cinfo(cva_vec: list[int], idx: int, obj: list[Any]) -> XalIntpair:
+    return cons(al_at(cva_vec, idx), al_len(al_at(obj, 6)))
 
 # Return an object's packed BTBL section (slot 23), or "" for objects decoded from formats without one.
 # local
@@ -1950,7 +2000,7 @@ def xal_exports_term_bytes(has_btbl: bool) -> str:
         return xal_zeros(24)
 
 # Collect all objects' exports in a single pass, producing finished xa_exports_table bytes on the fast path.
-def xal_collect_exps_all(iobjs: list[XalIdxobjpair], cva_map: XalIdxintmap, has_btbl: bool, seen: XalStrset, dups: XalVecmap, has_ext: bool, n_exps: int, chunks: XalStrlist) -> list[Any]:
+def xal_collect_exps_all(iobjs: list[XalIdxobjpair], cva_vec: list[int], has_btbl: bool, seen: XalStrset, dups: XalVecmap, has_ext: bool, n_exps: int, chunks: XalStrlist) -> list[Any]:
     if (iobjs is None):
         fast_bytes = (
             None
@@ -1965,14 +2015,14 @@ def xal_collect_exps_all(iobjs: list[XalIdxobjpair], cva_map: XalIdxintmap, has_
         ebin = al_at(obj, 14)
         elen = al_len(ebin)
         if al_num_eq(elen, 0):
-            return xal_collect_exps_all(tail(iobjs), cva_map, has_btbl, seen, dups, has_ext, n_exps, chunks)
+            return xal_collect_exps_all(tail(iobjs), cva_vec, has_btbl, seen, dups, has_ext, n_exps, chunks)
         else:
-            r = xal_collect_exps_obj(ebin, 0, elen, xal_obj_cinfo(cva_map, idx, obj), seen, dups, has_ext, n_exps, chunks)
-            return xal_collect_exps_all(tail(iobjs), cva_map, has_btbl, al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3), al_at(r, 4))
+            r = xal_collect_exps_obj(ebin, 0, elen, xal_obj_cinfo(cva_vec, idx, obj), seen, dups, has_ext, n_exps, chunks)
+            return xal_collect_exps_all(tail(iobjs), cva_vec, has_btbl, al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3), al_at(r, 4))
 
 # Run the fast single-pass export collector and report duplicate/external flags for slow-path fallback.
-def xal_collect_exps_fast(iobjs: list[XalIdxobjpair], cva_map: XalIdxintmap, has_btbl: bool):
-    r = xal_collect_exps_all(iobjs, cva_map, has_btbl, {}, {}, None, 0, None)
+def xal_collect_exps_fast(iobjs: list[XalIdxobjpair], cva_vec: list[int], has_btbl: bool):
+    r = xal_collect_exps_all(iobjs, cva_vec, has_btbl, {}, {}, None, 0, None)
     return (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
 
 # Decode a BTBL closure/cstring field into a resolved .cdata VA or an external symbol string.
@@ -2018,15 +2068,15 @@ def xal_slow_row(tag: int, cv, sv, sym_va: XalIntmap, mm: XalStrset, mr: XalStrl
         return (mm2, mr2, chunks)
 
 # Compute the non-user code barrier VA for one object (covering runtime, init/top/hooks, and veneers), or nil if none.
-def xal_obj_barrier_va(obj: list[Any], idx: int, toffs_map: XalIdxintmap, is_a64: bool, obj_vlists):
+def xal_obj_barrier_va(obj: list[Any], idx: int, toffs: list[int], is_a64: bool, obj_vlists):
     tlen = al_len(al_at(obj, 3))
-    vlist = (obj_vlists.get(idx) if (al_truthy(is_a64) and al_truthy(obj_vlists)) else None)
+    vlist = (al_at(obj_vlists, idx) if (al_truthy(is_a64) and al_truthy(obj_vlists)) else None)
     vbytes = (0 if (vlist is None) else al_wrap((xal_list_len(vlist) * 16)))
     tot_tlen = al_wrap((tlen + vbytes))
     ute = (al_at(obj, 24) if (al_len(obj) > 24) else None)
     eff_ute = (ute if (not (ute is None)) else (0 if al_truthy(al_at(obj, 2)) else (tlen if (vbytes > 0) else None)))
     if ((not (eff_ute is None)) and (eff_ute < tot_tlen)):
-        return al_wrap((4194304 + al_wrap((toffs_map.get(idx) + eff_ute))))
+        return al_wrap((4194304 + al_wrap((al_at(toffs, idx) + eff_ute))))
     else:
         return None
 
@@ -2085,7 +2135,7 @@ def xal_collect_btbl_exp_fallback(bin: str, pos: int, n: int, cinfo: XalIntpair,
         )
 
 # Collect all objects' BTBL entries and non-user code barriers in a single pass, building finished BTBL bytes on the fast path.
-def xal_collect_btbl_all(iobjs: list[XalIdxobjpair], cva_map: XalIdxintmap, toffs_map: XalIdxintmap, is_a64: bool, obj_vlists, has_ext: bool, n_bt: int, chunks: XalStrlist) -> list[Any]:
+def xal_collect_btbl_all(iobjs: list[XalIdxobjpair], cva_vec: list[int], toffs: list[int], is_a64: bool, obj_vlists, has_ext: bool, n_bt: int, chunks: XalStrlist) -> list[Any]:
     if (iobjs is None):
         fast_bytes = ("" if al_num_eq(n_bt, 0) else (None if al_truthy(has_ext) else bytes_concat(reverse(cons(xal_zeros(24), chunks)))))
         return [n_bt, has_ext, fast_bytes]
@@ -2093,7 +2143,7 @@ def xal_collect_btbl_all(iobjs: list[XalIdxobjpair], cva_map: XalIdxintmap, toff
         pair = head(iobjs)
         idx = head(pair)
         obj = tail(pair)
-        cinfo = xal_obj_cinfo(cva_map, idx, obj)
+        cinfo = xal_obj_cinfo(cva_vec, idx, obj)
         btbin = xal_obj_btbl(obj)
         btlen = al_len(btbin)
         ebin = al_at(obj, 14)
@@ -2102,18 +2152,18 @@ def xal_collect_btbl_all(iobjs: list[XalIdxobjpair], cva_map: XalIdxintmap, toff
         ext1 = al_at(r, 0)
         n1 = al_at(r, 1)
         ch1 = al_at(r, 2)
-        bar_va = xal_obj_barrier_va(obj, idx, toffs_map, is_a64, obj_vlists)
+        bar_va = xal_obj_barrier_va(obj, idx, toffs, is_a64, obj_vlists)
         n2 = (al_wrap((n1 + 1)) if al_truthy(bar_va) else n1)
         ch2 = (
             ch1
             if ((bar_va is None) or al_truthy(ext1))
             else cons(bytes_u64(bar_va), cons(bytes_u64(0), cons(bytes_u64(1), ch1)))
         )
-        return xal_collect_btbl_all(tail(iobjs), cva_map, toffs_map, is_a64, obj_vlists, ext1, n2, ch2)
+        return xal_collect_btbl_all(tail(iobjs), cva_vec, toffs, is_a64, obj_vlists, ext1, n2, ch2)
 
 # Run the fast single-pass BTBL collector across all objects, returning entry count, external-ref flag, and optional finished bytes.
-def xal_collect_btbl_fast(iobjs: list[XalIdxobjpair], cva_map: XalIdxintmap, toffs_map: XalIdxintmap, is_a64: bool, obj_vlists):
-    r = xal_collect_btbl_all(iobjs, cva_map, toffs_map, is_a64, obj_vlists, None, 0, None)
+def xal_collect_btbl_fast(iobjs: list[XalIdxobjpair], cva_vec: list[int], toffs: list[int], is_a64: bool, obj_vlists):
+    r = xal_collect_btbl_all(iobjs, cva_vec, toffs, is_a64, obj_vlists, None, 0, None)
     return (al_at(r, 0), al_at(r, 1), al_at(r, 2))
 
 # Pass 2a: Resolve external rel-syms-bin -> flat u64 VA string, with lazy xclo:* fallback!
@@ -2136,23 +2186,24 @@ def xal_resolve_obj(rbin: str, sym_va: XalIntmap, miss_map: XalStrset, miss_rev:
     r = xal_resolve_obj_syms_loop(rbin, 0, al_len(rbin), sym_va, miss_map, miss_rev, None, None)
     return (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
 
-# Resolve external symbol VA tables for all objects, tracking which objects had unresolved symbols.
-def xal_resolve_all_objs_loop(iobjs: list[XalIdxobjpair], sym_va: XalIntmap, miss_map: XalStrset, miss_rev: XalStrlist, vas_map: XalIdxstrmap, miss_iobjs: list[XalIdxobjpair]) -> list[Any]:
+# Resolve external symbol VA tables for all objects into a preallocated `(!vec str)`, tracking unresolved objects.
+# !unique: vas_vec: (!vec str)
+def xal_resolve_all_objs_loop(iobjs: list[XalIdxobjpair], sym_va: XalIntmap, miss_map: XalStrset, miss_rev: XalStrlist, vas_vec: list[str], miss_iobjs: list[XalIdxobjpair]) -> list[Any]:
     if (iobjs is None):
-        return [vas_map, miss_map, miss_rev, reverse(miss_iobjs)]
+        return [vas_vec, miss_map, miss_rev, reverse(miss_iobjs)]
     else:
         pair = head(iobjs)
         idx = head(pair)
         rbin = al_at(tail(pair), 13)
         if al_num_eq(al_len(rbin), 0):
-            return xal_resolve_all_objs_loop(tail(iobjs), sym_va, miss_map, miss_rev, map_put(vas_map, idx, ""), miss_iobjs)
+            return xal_resolve_all_objs_loop(tail(iobjs), sym_va, miss_map, miss_rev, vas_vec, miss_iobjs)
         else:
             vbin, mm2, mr2, hmiss = xal_resolve_obj(rbin, sym_va, miss_map, miss_rev)
-            return xal_resolve_all_objs_loop(tail(iobjs), sym_va, mm2, mr2, map_put(vas_map, idx, vbin), (cons(pair, miss_iobjs) if al_truthy(hmiss) else miss_iobjs))
+            return xal_resolve_all_objs_loop(tail(iobjs), sym_va, mm2, mr2, vec_set(vas_vec, idx, vbin), (cons(pair, miss_iobjs) if al_truthy(hmiss) else miss_iobjs))
 
 # Run Pass 2a symbol resolution across all objects to produce per-object VA tables and missing-symbol lists.
-def xal_resolve_all_objs(iobjs: list[XalIdxobjpair], sym_va: XalIntmap):
-    r = xal_resolve_all_objs_loop(iobjs, sym_va, {}, None, {}, None)
+def xal_resolve_all_objs(iobjs: list[XalIdxobjpair], n_objs: int, sym_va: XalIntmap):
+    r = xal_resolve_all_objs_loop(iobjs, sym_va, {}, None, ([""] * n_objs), None)
     return (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
 
 # Check whether any unresolved symbol starts with 'xclo:', triggering lazy closure symbol registration.
@@ -2186,7 +2237,7 @@ def xal_scan_xclo_defs_loop(xbin: str, pos: int, n: int, cva: int, cdata_len: in
             return xal_scan_xclo_defs_loop(xbin, s1, n, cva, cdata_len, need_map, sym_va)
 
 # Lazily register only the deferred xclo:* closure VAs actually referenced by relocations or exports.
-def xal_resolve_lazy_xclo(iobjs: list[XalIdxobjpair], cva_map: XalIdxintmap, need_map: XalStrset, sym_va: XalIntmap) -> XalIntmap:
+def xal_resolve_lazy_xclo(iobjs: list[XalIdxobjpair], cva_vec: list[int], need_map: XalStrset, sym_va: XalIntmap) -> XalIntmap:
     if (iobjs is None):
         return sym_va
     else:
@@ -2196,20 +2247,28 @@ def xal_resolve_lazy_xclo(iobjs: list[XalIdxobjpair], cva_map: XalIdxintmap, nee
         xbin = al_at(obj, 15)
         xlen = al_len(xbin)
         if al_num_eq(xlen, 0):
-            return xal_resolve_lazy_xclo(tail(iobjs), cva_map, need_map, sym_va)
+            return xal_resolve_lazy_xclo(tail(iobjs), cva_vec, need_map, sym_va)
         else:
-            return xal_resolve_lazy_xclo(tail(iobjs), cva_map, need_map, xal_scan_xclo_defs_loop(xbin, 0, xlen, cva_map.get(idx), al_len(al_at(obj, 6)), need_map, sym_va))
+            return xal_resolve_lazy_xclo(tail(iobjs), cva_vec, need_map, xal_scan_xclo_defs_loop(xbin, 0, xlen, al_at(cva_vec, idx), al_len(al_at(obj, 6)), need_map, sym_va))
 
-# Re-resolve only objects that previously missed symbols after lazy xclo:* registration populates sym-va.
-def xal_reresolve_missed_objs(miss_iobjs: list[XalIdxobjpair], sym_va: XalIntmap, vas_map: XalIdxstrmap, mm: XalStrset, mr: XalStrlist):
+# Re-resolve only objects that previously missed symbols in place inside `vas-vec`.
+# local
+# !unique: vas_vec: (!vec str)
+def xal_reresolve_missed_loop(miss_iobjs: list[XalIdxobjpair], sym_va: XalIntmap, vas_vec: list[str], mm: XalStrset, mr: XalStrlist):
     if (miss_iobjs is None):
-        return (vas_map, mm, mr)
+        return (vas_vec, mm, mr)
     else:
         pair = head(miss_iobjs)
         idx = head(pair)
         rbin = al_at(tail(pair), 13)
         vbin, mm2, mr2, _hm = xal_resolve_obj(rbin, sym_va, mm, mr)
-        return xal_reresolve_missed_objs(tail(miss_iobjs), sym_va, map_put(vas_map, idx, vbin), mm2, mr2)
+        return xal_reresolve_missed_loop(tail(miss_iobjs), sym_va, vec_set(vas_vec, idx, vbin), mm2, mr2)
+
+# Re-resolve only objects that previously missed symbols after lazy xclo:* registration populates sym-va.
+def xal_reresolve_missed_objs(miss_iobjs: list[XalIdxobjpair], sym_va: XalIntmap, vas_vec: list[str], mm: XalStrset, mr: XalStrlist):
+    n = al_len(vas_vec)
+    uv: list[str] = xal_str_vec_clone_loop(vas_vec, 0, n, ([""] * n))  # !unique
+    return xal_reresolve_missed_loop(miss_iobjs, sym_va, uv, mm, mr)
 
 # Verify every symbol in a list (such as init_syms) is defined in sym-va, recording any missing entries.
 def xal_check_sym_list(syms: XalStrlist, sym_va: XalIntmap, miss_map: XalStrset, miss_rev: XalStrlist):
@@ -2244,7 +2303,7 @@ def xal_collect_ext_exp_obj(bin: str, pos: int, n: int, cinfo: XalIntpair, sym_v
         )
 
 # Collect unresolved external closure/cstring symbols referenced by EXPORT tables across all objects.
-def xal_collect_ext_exp_all(iobjs: list[XalIdxobjpair], cva_map: XalIdxintmap, sym_va: XalIntmap, mm: XalStrset, mr: XalStrlist):
+def xal_collect_ext_exp_all(iobjs: list[XalIdxobjpair], cva_vec: list[int], sym_va: XalIntmap, mm: XalStrset, mr: XalStrlist):
     if (iobjs is None):
         return (mm, mr)
     else:
@@ -2254,10 +2313,10 @@ def xal_collect_ext_exp_all(iobjs: list[XalIdxobjpair], cva_map: XalIdxintmap, s
         ebin = al_at(obj, 14)
         elen = al_len(ebin)
         if al_num_eq(elen, 0):
-            return xal_collect_ext_exp_all(tail(iobjs), cva_map, sym_va, mm, mr)
+            return xal_collect_ext_exp_all(tail(iobjs), cva_vec, sym_va, mm, mr)
         else:
-            r = xal_collect_ext_exp_obj(ebin, 0, elen, xal_obj_cinfo(cva_map, idx, obj), sym_va, mm, mr)
-            return xal_collect_ext_exp_all(tail(iobjs), cva_map, sym_va, al_at(r, 0), al_at(r, 1))
+            r = xal_collect_ext_exp_obj(ebin, 0, elen, xal_obj_cinfo(cva_vec, idx, obj), sym_va, mm, mr)
+            return xal_collect_ext_exp_all(tail(iobjs), cva_vec, sym_va, al_at(r, 0), al_at(r, 1))
 
 # Slow-path export table builder (only used when duplicate exports OR external export syms exist!)
 # Preserves EXACT first-seen insertion order with last-defun-wins via tiny dups & dup-done maps!
@@ -2295,7 +2354,7 @@ def xal_build_exps_slow_obj(bin: str, pos: int, n: int, cinfo: XalIntpair, dups:
         )
 
 # Build the null-terminated xa_exports_table on the slow path when duplicate exports or external refs exist.
-def xal_build_exps_slow_all(iobjs: list[XalIdxobjpair], cva_map: XalIdxintmap, has_btbl: bool, dups: XalVecmap, dup_done: XalStrset, sym_va: XalIntmap, mm: XalStrset, mr: XalStrlist, chunks: XalStrlist) -> list[Any]:
+def xal_build_exps_slow_all(iobjs: list[XalIdxobjpair], cva_vec: list[int], has_btbl: bool, dups: XalVecmap, dup_done: XalStrset, sym_va: XalIntmap, mm: XalStrset, mr: XalStrlist, chunks: XalStrlist) -> list[Any]:
     if (iobjs is None):
         return [
             ("" if al_truthy(mr) else bytes_concat(reverse(cons(xal_exports_term_bytes(has_btbl), chunks)))),
@@ -2309,10 +2368,10 @@ def xal_build_exps_slow_all(iobjs: list[XalIdxobjpair], cva_map: XalIdxintmap, h
         ebin = al_at(obj, 14)
         elen = al_len(ebin)
         if al_num_eq(elen, 0):
-            return xal_build_exps_slow_all(tail(iobjs), cva_map, has_btbl, dups, dup_done, sym_va, mm, mr, chunks)
+            return xal_build_exps_slow_all(tail(iobjs), cva_vec, has_btbl, dups, dup_done, sym_va, mm, mr, chunks)
         else:
-            r = xal_build_exps_slow_obj(ebin, 0, elen, xal_obj_cinfo(cva_map, idx, obj), dups, dup_done, sym_va, mm, mr, chunks)
-            return xal_build_exps_slow_all(tail(iobjs), cva_map, has_btbl, dups, al_at(r, 0), sym_va, al_at(r, 1), al_at(r, 2), al_at(r, 3))
+            r = xal_build_exps_slow_obj(ebin, 0, elen, xal_obj_cinfo(cva_vec, idx, obj), dups, dup_done, sym_va, mm, mr, chunks)
+            return xal_build_exps_slow_all(tail(iobjs), cva_vec, has_btbl, dups, al_at(r, 0), sym_va, al_at(r, 1), al_at(r, 2), al_at(r, 3))
 
 # Entrypoint for slow-path xa_exports_table construction preserving first-seen order with last-definition-wins.
 def xal_build_exps_slow(iobjs: list[XalIdxobjpair], cfg: list[Any], sym_va: XalIntmap, mm: XalStrset, mr: XalStrlist):
@@ -2335,26 +2394,26 @@ def xal_collect_ext_btbl_bin(bin: str, pos: int, n: int, cinfo: XalIntpair, sym_
         )
 
 # Collect unresolved external closure/cstring symbols referenced by BTBL entries across all objects.
-def xal_collect_ext_btbl_all(iobjs: list[XalIdxobjpair], cva_map: XalIdxintmap, sym_va: XalIntmap, mm: XalStrset, mr: XalStrlist):
+def xal_collect_ext_btbl_all(iobjs: list[XalIdxobjpair], cva_vec: list[int], sym_va: XalIntmap, mm: XalStrset, mr: XalStrlist):
     if (iobjs is None):
         return (mm, mr)
     else:
         pair = head(iobjs)
         idx = head(pair)
         obj = tail(pair)
-        cinfo = xal_obj_cinfo(cva_map, idx, obj)
+        cinfo = xal_obj_cinfo(cva_vec, idx, obj)
         btbin = xal_obj_btbl(obj)
         btlen = al_len(btbin)
         ebin = al_at(obj, 14)
         elen = al_len(ebin)
         if (btlen > 0):
             r = xal_collect_ext_btbl_bin(btbin, 0, btlen, cinfo, sym_va, mm, mr)
-            return xal_collect_ext_btbl_all(tail(iobjs), cva_map, sym_va, al_at(r, 0), al_at(r, 1))
+            return xal_collect_ext_btbl_all(tail(iobjs), cva_vec, sym_va, al_at(r, 0), al_at(r, 1))
         elif ((not al_truthy(al_at(obj, 2))) and (elen > 0)):
             r = xal_collect_ext_exp_obj(ebin, 0, elen, cinfo, sym_va, mm, mr)
-            return xal_collect_ext_btbl_all(tail(iobjs), cva_map, sym_va, al_at(r, 0), al_at(r, 1))
+            return xal_collect_ext_btbl_all(tail(iobjs), cva_vec, sym_va, al_at(r, 0), al_at(r, 1))
         else:
-            return xal_collect_ext_btbl_all(tail(iobjs), cva_map, sym_va, mm, mr)
+            return xal_collect_ext_btbl_all(tail(iobjs), cva_vec, sym_va, mm, mr)
 
 # Resolve and emit one object's packed BTBL records on the slow path (when external symbol refs exist).
 def xal_build_btbl_slow_bin(bin: str, pos: int, n: int, cinfo: XalIntpair, sym_va: XalIntmap, mm: XalStrset, mr: XalStrlist, chunks: XalStrlist) -> list[Any]:
@@ -2393,14 +2452,14 @@ def xal_build_btbl_slow_exp(bin: str, pos: int, n: int, cinfo: XalIntpair, sym_v
         )
 
 # Build the null-terminated BTBL section across all objects on the slow path when external BTBL symbol refs exist.
-def xal_build_btbl_slow_all(iobjs: list[XalIdxobjpair], cva_map: XalIdxintmap, toffs_map: XalIdxintmap, is_a64: bool, obj_vlists, sym_va: XalIntmap, mm: XalStrset, mr: XalStrlist, chunks: XalStrlist) -> list[Any]:
+def xal_build_btbl_slow_all(iobjs: list[XalIdxobjpair], cva_vec: list[int], toffs: list[int], is_a64: bool, obj_vlists, sym_va: XalIntmap, mm: XalStrset, mr: XalStrlist, chunks: XalStrlist) -> list[Any]:
     if (iobjs is None):
         return [("" if al_truthy(mr) else bytes_concat(reverse(cons(xal_zeros(24), chunks)))), mm, mr]
     else:
         pair = head(iobjs)
         idx = head(pair)
         obj = tail(pair)
-        cinfo = xal_obj_cinfo(cva_map, idx, obj)
+        cinfo = xal_obj_cinfo(cva_vec, idx, obj)
         btbin = xal_obj_btbl(obj)
         btlen = al_len(btbin)
         ebin = al_at(obj, 14)
@@ -2409,13 +2468,13 @@ def xal_build_btbl_slow_all(iobjs: list[XalIdxobjpair], cva_map: XalIdxintmap, t
         mm1 = al_at(r, 0)
         mr1 = al_at(r, 1)
         ch1 = al_at(r, 2)
-        bar_va = xal_obj_barrier_va(obj, idx, toffs_map, is_a64, obj_vlists)
+        bar_va = xal_obj_barrier_va(obj, idx, toffs, is_a64, obj_vlists)
         ch2 = (
             ch1
             if ((bar_va is None) or al_truthy(mr1))
             else cons(bytes_u64(bar_va), cons(bytes_u64(0), cons(bytes_u64(1), ch1)))
         )
-        return xal_build_btbl_slow_all(tail(iobjs), cva_map, toffs_map, is_a64, obj_vlists, sym_va, mm1, mr1, ch2)
+        return xal_build_btbl_slow_all(tail(iobjs), cva_vec, toffs, is_a64, obj_vlists, sym_va, mm1, mr1, ch2)
 
 # Entrypoint for slow-path BTBL construction resolving external symbol references and appending per-object barriers.
 def xal_build_btbl_slow(iobjs: list[XalIdxobjpair], cfg: list[Any], sym_va: XalIntmap, mm: XalStrset, mr: XalStrlist):
@@ -2642,9 +2701,10 @@ def xal_patch_worker_loop(parent: Pid):
     else:
         return None
 
-# Coordinator loop collecting parallel relocation patch results and draining workers cleanly on completion or error.
+# Coordinator loop collecting parallel relocation patch results into a flat `!vec` and draining workers cleanly on completion or error.
 # !caps: !actors
-def xal_patch_pool_loop(rem_jobs: XalVeclist, pending: int, pmap: dict[int, Any], first_err):
+# !unique: pmap: !vec
+def xal_patch_pool_loop(rem_jobs: XalVeclist, pending: int, pmap: list[Any], first_err):
     if (pending <= 0):
         return (pmap, first_err)
     else:
@@ -2653,7 +2713,7 @@ def xal_patch_pool_loop(rem_jobs: XalVeclist, pending: int, pmap: dict[int, Any]
         res = tail(wrap)
         tag = al_at(res, 0)
         key = al_at(res, 1)
-        npmap = (map_put(pmap, key, al_at(res, 2)) if al_eq(tag, sym("ok")) else pmap)
+        npmap: list[Any] = (vec_set(pmap, key, al_at(res, 2)) if al_eq(tag, sym("ok")) else pmap)  # !unique
         nerr = (al_at(res, 2) if (al_eq(tag, sym("err")) and (first_err is None)) else first_err)
         if ((rem_jobs is None) or al_truthy(nerr)):
             send(wpid, None)
@@ -2662,8 +2722,9 @@ def xal_patch_pool_loop(rem_jobs: XalVeclist, pending: int, pmap: dict[int, Any]
             send(wpid, head(rem_jobs))
             return xal_patch_pool_loop(tail(rem_jobs), pending, npmap, nerr)
 
-# Run relocation patch jobs sequentially when workers <= 1 or only one job exists.
-def xal_patch_seq_loop(jobs: XalVeclist, pmap: dict[int, Any]):
+# Run relocation patch jobs sequentially into a flat `!vec` when workers <= 1 or only one job exists.
+# !unique: pmap: !vec
+def xal_patch_seq_loop(jobs: XalVeclist, pmap: list[Any]):
     if (jobs is None):
         return (pmap, None)
     else:
@@ -2671,7 +2732,7 @@ def xal_patch_seq_loop(jobs: XalVeclist, pmap: dict[int, Any]):
         if al_eq(al_at(res, 0), sym("err")):
             return (None, al_at(res, 2))
         else:
-            return xal_patch_seq_loop(tail(jobs), map_put(pmap, al_at(res, 1), al_at(res, 2)))
+            return xal_patch_seq_loop(tail(jobs), vec_set(pmap, al_at(res, 1), al_at(res, 2)))
 
 # Spawn n actor workers for parallel relocation patching.
 # !caps: !actors
@@ -2690,20 +2751,21 @@ def xal_sum_patch_work(jobs: XalVeclist, acc: int) -> int:
 
 # Execute relocation patch jobs sequentially for small links (<256 KiB reloc work) or across a work-stealing LPT actor pool.
 # !caps: !actors
-def xal_run_patch_jobs(jobs: XalVeclist, workers: int):
+def xal_run_patch_jobs(jobs: XalVeclist, n_objs: int, workers: int):
+    pm0: list[Any] = ([None] * (al_wrap((n_objs << 3))))  # !unique
     if (jobs is None):
-        return ({}, None)
+        return (pm0, None)
     elif ((workers <= 1) or (tail(jobs) is None) or (xal_sum_patch_work(jobs, 0) < 262144)):
-        return xal_patch_seq_loop(jobs, {})
+        return xal_patch_seq_loop(jobs, pm0)
     else:
         sorted = xal_sort_vdesc(jobs, 9)
         nw = xal_min2(workers, xal_list_len(sorted))
         pids = xal_spawn_patch_workers(self(), nw, None)
         rem, pend = xal_dispatch_init(pids, sorted, 0)
-        return xal_patch_pool_loop(rem, pend, {}, None)
+        return xal_patch_pool_loop(rem, pend, pm0, None)
 
 # Split huge .text (>= 32KB rel32 = 4096 relocs) into 4 parallel slices across workers!
-def xal_build_patch_jobs(iobjs: list[XalIdxobjpair], toffs_map: XalIdxintmap, gva_map: XalIdxintmap, mva_map: XalIdxintmap, cva_map: XalIdxintmap, vas_map: XalIdxstrmap, workers: int, a64_cfg, acc: XalVeclist) -> XalVeclist:
+def xal_build_patch_jobs(iobjs: list[XalIdxobjpair], toffs: list[int], gva_vec: list[int], mva_vec: list[int], cva_vec: list[int], vas_vec: list[str], workers: int, a64_cfg, acc: XalVeclist) -> XalVeclist:
     if (iobjs is None):
         return reverse(acc)
     else:
@@ -2716,15 +2778,20 @@ def xal_build_patch_jobs(iobjs: list[XalIdxobjpair], toffs_map: XalIdxintmap, gv
         crlen = al_len(cr)
         work = al_wrap((trlen + crlen))
         if al_num_eq(work, 0):
-            return xal_build_patch_jobs(tail(iobjs), toffs_map, gva_map, mva_map, cva_map, vas_map, workers, a64_cfg, acc)
+            return xal_build_patch_jobs(tail(iobjs), toffs, gva_vec, mva_vec, cva_vec, vas_vec, workers, a64_cfg, acc)
         else:
-            bvas = [al_wrap((4194304 + toffs_map.get(idx))), gva_map.get(idx), mva_map.get(idx), cva_map.get(idx)]
+            bvas = [
+                al_wrap((4194304 + al_at(toffs, idx))),
+                al_at(gva_vec, idx),
+                al_at(mva_vec, idx),
+                al_at(cva_vec, idx)
+            ]
             tb = al_at(obj, 3)
             cb = al_at(obj, 6)
-            vbin = vas_map.get(idx)
+            vbin = al_at(vas_vec, idx)
             oid = al_at(obj, 0)
             basek = al_wrap((idx << 3))
-            job_a64 = ([(al_at(a64_cfg, 0)).get(idx), al_at(a64_cfg, 1)] if al_truthy(a64_cfg) else None)
+            job_a64 = ([al_at(al_at(a64_cfg, 0), idx), al_at(a64_cfg, 1)] if al_truthy(a64_cfg) else None)
             if ((workers > 1) and (trlen >= 32768)):
                 tlen = al_len(tb)
                 q1 = ((trlen >> 2) & -8)
@@ -2795,24 +2862,24 @@ def xal_build_patch_jobs(iobjs: list[XalIdxobjpair], toffs_map: XalIdxintmap, gv
                         if (crlen > 0)
                         else a1
                     )
-                    return xal_build_patch_jobs(tail(iobjs), toffs_map, gva_map, mva_map, cva_map, vas_map, workers, a64_cfg, a2)
+                    return xal_build_patch_jobs(tail(iobjs), toffs, gva_vec, mva_vec, cva_vec, vas_vec, workers, a64_cfg, a2)
                 else:
                     job = [0, basek, tb, tr, cb, cr, bvas, vbin, oid, work, job_a64]
-                    return xal_build_patch_jobs(tail(iobjs), toffs_map, gva_map, mva_map, cva_map, vas_map, workers, a64_cfg, cons(job, acc))
+                    return xal_build_patch_jobs(tail(iobjs), toffs, gva_vec, mva_vec, cva_vec, vas_vec, workers, a64_cfg, cons(job, acc))
             else:
                 job = [0, basek, tb, tr, cb, cr, bvas, vbin, oid, work, job_a64]
-                return xal_build_patch_jobs(tail(iobjs), toffs_map, gva_map, mva_map, cva_map, vas_map, workers, a64_cfg, cons(job, acc))
+                return xal_build_patch_jobs(tail(iobjs), toffs, gva_vec, mva_vec, cva_vec, vas_vec, workers, a64_cfg, cons(job, acc))
 
 # Final chunk assembly helpers (only ~250 whole-section chunks!)
 # Assemble aligned patched .text buffers (reassembling 4-way split slices) and AArch64 veneer islands in order.
-def xal_emit_texts_patched(iobjs: list[XalIdxobjpair], toffs_map: XalIdxintmap, cur_off: int, pmap: dict[int, Any], is_a64: bool, obj_vlists, chunks: XalStrlist):
+def xal_emit_texts_patched(iobjs: list[XalIdxobjpair], toffs: list[int], cur_off: int, pmap: list[Any], is_a64: bool, obj_vlists, chunks: XalStrlist):
     if (iobjs is None):
         return (cur_off, chunks)
     else:
         pair = head(iobjs)
         idx = head(pair)
         obj = tail(pair)
-        obj_off = toffs_map.get(idx)
+        obj_off = al_at(toffs, idx)
         pad = al_wrap((obj_off - cur_off))
         c0 = (
             cons((xal_a64_nops(pad) if al_truthy(is_a64) else xal_nops(pad)), chunks)
@@ -2820,13 +2887,13 @@ def xal_emit_texts_patched(iobjs: list[XalIdxobjpair], toffs_map: XalIdxintmap, 
             else chunks
         )
         basek = al_wrap((idx << 3))
-        s0 = pmap.get(al_wrap((basek + 1)))
+        s0 = al_at(pmap, al_wrap((basek + 1)))
         tlen = al_len(al_at(obj, 3))
         c1 = (
             (
                 lambda s1, s2, s3:
                     cons(s3, cons(s2, cons(s1, cons(s0, c0))))
-            )(pmap.get(al_wrap((basek + 2))), pmap.get(al_wrap((basek + 3))), pmap.get(al_wrap((basek + 4))))
+            )(al_at(pmap, al_wrap((basek + 2))), al_at(pmap, al_wrap((basek + 3))), al_at(pmap, al_wrap((basek + 4))))
             if al_truthy(s0)
             else (
                 lambda pr:
@@ -2834,15 +2901,15 @@ def xal_emit_texts_patched(iobjs: list[XalIdxobjpair], toffs_map: XalIdxintmap, 
                         lambda tb:
                             (cons(tb, c0) if (tlen > 0) else c0)
                     )((head(pr) if al_truthy(pr) else al_at(obj, 3)))
-            )(pmap.get(basek))
+            )(al_at(pmap, basek))
         )
         end_off = al_wrap((obj_off + tlen))
-        vlist = ((obj_vlists.get(idx) if al_truthy(obj_vlists) else None) if al_truthy(is_a64) else None)
+        vlist = ((al_at(obj_vlists, idx) if al_truthy(obj_vlists) else None) if al_truthy(is_a64) else None)
         if al_truthy(vlist):
             toff_v, c2 = xal_emit_a64_veneers(vlist, end_off, c1)
-            return xal_emit_texts_patched(tail(iobjs), toffs_map, toff_v, pmap, is_a64, obj_vlists, c2)
+            return xal_emit_texts_patched(tail(iobjs), toffs, toff_v, pmap, is_a64, obj_vlists, c2)
         else:
-            return xal_emit_texts_patched(tail(iobjs), toffs_map, end_off, pmap, is_a64, obj_vlists, c1)
+            return xal_emit_texts_patched(tail(iobjs), toffs, end_off, pmap, is_a64, obj_vlists, c1)
 
 # Emit x86-64 relative CALL instructions for each unit init routine followed by leave/ret in xa_init_program.
 def xal_emit_init_calls(init_syms: XalStrlist, cur_off: int, sym_va: XalIntmap, chunks: XalStrlist):
@@ -2894,7 +2961,7 @@ def xal_emit_a64_veneers(tvas: XalIntlist, cur_off: int, chunks: XalStrlist):
         return xal_emit_a64_veneers(tail(tvas), al_wrap((cur_off + 16)), c1)
 
 # Assemble 8-byte-aligned patched .cdata sections into the ELF data segment chunk list.
-def xal_emit_cdatas_patched(iobjs: list[XalIdxobjpair], cur_dlen: int, pmap: dict[int, Any], chunks: XalStrlist):
+def xal_emit_cdatas_patched(iobjs: list[XalIdxobjpair], cur_dlen: int, pmap: list[Any], chunks: XalStrlist):
     if (iobjs is None):
         return (cur_dlen, chunks)
     else:
@@ -2902,8 +2969,8 @@ def xal_emit_cdatas_patched(iobjs: list[XalIdxobjpair], cur_dlen: int, pmap: dic
         idx = head(pair)
         obj = tail(pair)
         basek = al_wrap((idx << 3))
-        c_only = pmap.get(al_wrap((basek + 5)))
-        pr = (None if al_truthy(c_only) else pmap.get(basek))
+        c_only = al_at(pmap, al_wrap((basek + 5)))
+        pr = (None if al_truthy(c_only) else al_at(pmap, basek))
         cb = (c_only if al_truthy(c_only) else (tail(pr) if al_truthy(pr) else al_at(obj, 6)))
         clen = al_len(cb)
         cdefs = al_at(obj, 10)
@@ -3184,6 +3251,7 @@ def xal_link_xao_objects_with_thresh_staged(objs: XalVeclist, out_elf: str, bss_
             None,
             (bind_ok(is_a64(arch_err), xal_detect_arch(objs)))(
                 iobjs(xal_idx_list(objs, 0, None)),
+                n_objs(xal_list_len(objs)),
                 fail_if(
                     al_or(
                         xal_check_dup_syms(iobjs),
@@ -3198,7 +3266,7 @@ def xal_link_xao_objects_with_thresh_staged(objs: XalVeclist, out_elf: str, bss_
                 ),
                 tlay(xal_p1_layout_text(iobjs, is_a64, veneer_thresh)),
                 fail_if(al_at(tlay, 12)),
-                toffs_map(al_at(tlay, 0)),
+                toffs(al_at(tlay, 0)),
                 init_syms(al_at(tlay, 1)),
                 init_off(al_at(tlay, 2)),
                 sym_va1(al_at(tlay, 4)),
@@ -3212,34 +3280,37 @@ def xal_link_xao_objects_with_thresh_staged(objs: XalVeclist, out_elf: str, bss_
                 dataoff(((al_wrap((codeend + 65535)) & -65536) if al_truthy(is_a64) else xal_page_align_4096(codeend))),
                 datavaddr(al_wrap((4194304 + dataoff))),
                 a64_cfg(([obj_vmaps, veneer_thresh] if al_truthy(is_a64) else None)),
-                bind_ok(d1(sym_va2, cva_map1, err2), xal_p1_cdata(rt_iobjs, 0, datavaddr, sym_va1, {})),
+                bind_ok(d1(sym_va2, rt_cvas, err2), xal_p1_cdata_rt(rt_iobjs, 0, datavaddr, sym_va1)),
                 d1a(al_wrap((d1 + xal_align_pad(d1, 8)))),
                 const_start_va(al_wrap((datavaddr + d1a))),
                 sv2b(map_put(map_put(sym_va2, "xa_user_globals_start", const_start_va), "xa_const_globals_start", const_start_va)),
                 bind_ok(
-                    d2(sym_va3, gva_map, err3),
-                    xal_p1_gmdata_start(iobjs, [4, 8, "GDATA_DEF"], d1a, datavaddr, sv2b)
+                    d2(sym_va3, gva_vec, err3),
+                    xal_p1_gmdata_start(iobjs, n_objs, [4, 8, "GDATA_DEF"], d1a, datavaddr, sv2b)
                 ),
                 d2a(al_wrap((d2 + xal_align_pad(d2, 8)))),
                 const_end_va(al_wrap((datavaddr + d2a))),
                 sv3b(map_put(map_put(sym_va3, "xa_const_globals_end", const_end_va), "xa_mut_globals_start", const_end_va)),
                 bind_ok(
-                    d3(sym_va4, mva_map, err4),
-                    xal_p1_gmdata_start(iobjs, [5, 9, "MDATA_DEF"], d2a, datavaddr, sv3b)
+                    d3(sym_va4, mva_vec, err4),
+                    xal_p1_gmdata_start(iobjs, n_objs, [5, 9, "MDATA_DEF"], d2a, datavaddr, sv3b)
                 ),
                 d3a(al_wrap((d3 + xal_align_pad(d3, 8)))),
                 mut_end_va(al_wrap((datavaddr + d3a))),
                 sv4b(map_put(map_put(sym_va4, "xa_mut_globals_end", mut_end_va), "xa_user_globals_end", mut_end_va)),
-                bind_ok(d4(sym_va5, cva_map, err5), xal_p1_cdata(nonrt_iobjs, d3a, datavaddr, sv4b, cva_map1)),
+                bind_ok(
+                    d4(sym_va5, cva_vec, err5),
+                    xal_p1_cdata(nonrt_iobjs, d3a, datavaddr, sv4b, n_objs, rt_cvas)
+                ),
                 (
                     lambda n_btbl, has_bt_ext, fast_bt_bytes:
                         None
-                )(*(xal_collect_btbl_fast(iobjs, cva_map, toffs_map, is_a64, obj_vlists))),
+                )(*(xal_collect_btbl_fast(iobjs, cva_vec, toffs, is_a64, obj_vlists))),
                 has_btbl(al_bool((n_btbl > 0))),
                 (
                     lambda n_exps, dups, has_ext, fast_exp_bytes:
                         None
-                )(*(xal_collect_exps_fast(iobjs, cva_map, has_btbl))),
+                )(*(xal_collect_exps_fast(iobjs, cva_vec, has_btbl))),
                 d4a(al_wrap((d4 + xal_align_pad(d4, 8)))),
                 sv5b(map_put(sym_va5, "xa_exports_table", al_wrap((datavaddr + d4a)))),
                 exp_tbl_bytes(al_wrap((al_wrap((al_wrap((n_exps + 1)) * 24)) + (al_wrap((al_wrap((n_btbl + 1)) * 24)) if al_truthy(has_btbl) else 0)))),
@@ -3253,12 +3324,12 @@ def xal_link_xao_objects_with_thresh_staged(objs: XalVeclist, out_elf: str, bss_
                 dmemsz(al_wrap((datasz + al_wrap((bsspad + bss_size))))),
                 start_va(sym_va0.get("_start")),
                 fail_when(al_bool((start_va is None)), "Missing entry symbol '_start'"),
-                (lambda vas_map0, mm1, mr1, miss_iobjs: None)(*(xal_resolve_all_objs(iobjs, sym_va0))),
+                (lambda vas_vec0, mm1, mr1, miss_iobjs: None)(*(xal_resolve_all_objs(iobjs, n_objs, sym_va0))),
                 (
                     lambda mm1e0, mr1e0:
                         None
                 )(*((
-                        xal_collect_ext_exp_all(iobjs, cva_map, sym_va0, mm1, mr1)
+                        xal_collect_ext_exp_all(iobjs, cva_vec, sym_va0, mm1, mr1)
                         if al_truthy(has_ext)
                         else (mm1, mr1)
                     ))),
@@ -3266,19 +3337,19 @@ def xal_link_xao_objects_with_thresh_staged(objs: XalVeclist, out_elf: str, bss_
                     lambda mm1e, mr1e:
                         None
                 )(*((
-                        xal_collect_ext_btbl_all(iobjs, cva_map, sym_va0, mm1e0, mr1e0)
+                        xal_collect_ext_btbl_all(iobjs, cva_vec, sym_va0, mm1e0, mr1e0)
                         if al_truthy(has_bt_ext)
                         else (mm1e0, mr1e0)
                     ))),
                 need_lazy((xal_has_xclo_sym(mr1e) if (not (mr1e is None)) else None)),
-                sym_va((xal_resolve_lazy_xclo(iobjs, cva_map, mm1e, sym_va0) if al_truthy(need_lazy) else sym_va0)),
+                sym_va((xal_resolve_lazy_xclo(iobjs, cva_vec, mm1e, sym_va0) if al_truthy(need_lazy) else sym_va0)),
                 (
-                    lambda vas_map, mm2, mr2:
+                    lambda vas_vec, mm2, mr2:
                         None
                 )(*((
-                        xal_reresolve_missed_objs(miss_iobjs, sym_va, vas_map0, {}, None)
+                        xal_reresolve_missed_objs(miss_iobjs, sym_va, vas_vec0, {}, None)
                         if al_truthy(need_lazy)
-                        else (vas_map0, mm1, mr1)
+                        else (vas_vec0, mm1, mr1)
                     ))),
                 (lambda mm3, mr3: None)(*(xal_check_sym_list(init_syms, sym_va, mm2, mr2))),
                 (
@@ -3287,16 +3358,16 @@ def xal_link_xao_objects_with_thresh_staged(objs: XalVeclist, out_elf: str, bss_
                 )(*((
                         (fast_exp_bytes, mm3, mr3)
                         if al_truthy(fast_exp_bytes)
-                        else xal_build_exps_slow(iobjs, [cva_map, dups, has_btbl], sym_va, mm3, mr3)
+                        else xal_build_exps_slow(iobjs, [cva_vec, dups, has_btbl], sym_va, mm3, mr3)
                     ))),
                 (
                     lambda bt_bytes, _mm4, mr4:
                         None
-                )(*((("", mm4a, mr4a) if (not al_truthy(has_btbl)) else ((fast_bt_bytes, mm4a, mr4a) if al_truthy(fast_bt_bytes) else xal_build_btbl_slow(iobjs, [cva_map, toffs_map, is_a64, obj_vlists], sym_va, mm4a, mr4a))))),
+                )(*((("", mm4a, mr4a) if (not al_truthy(has_btbl)) else ((fast_bt_bytes, mm4a, mr4a) if al_truthy(fast_bt_bytes) else xal_build_btbl_slow(iobjs, [cva_vec, toffs, is_a64, obj_vlists], sym_va, mm4a, mr4a))))),
                 fail_when(mr4, xal_format_missing(reverse(mr4))),
                 elf_tables(cons(pub_exp_bytes, bt_bytes)),
-                pjobs(xal_build_patch_jobs(iobjs, toffs_map, gva_map, mva_map, cva_map, vas_map, workers, a64_cfg, None)),
-                bind_ok(pmap(perr), xal_run_patch_jobs(pjobs, workers))
+                pjobs(xal_build_patch_jobs(iobjs, toffs, gva_vec, mva_vec, cva_vec, vas_vec, workers, a64_cfg, None)),
+                bind_ok(pmap(perr), xal_run_patch_jobs(pjobs, n_objs, workers))
             ),
             xal_link_emit_elf64([
                 start_va,
@@ -3306,7 +3377,7 @@ def xal_link_xao_objects_with_thresh_staged(objs: XalVeclist, out_elf: str, bss_
                 datasz,
                 dmemsz,
                 iobjs,
-                toffs_map,
+                toffs,
                 pmap,
                 init_off,
                 init_syms,

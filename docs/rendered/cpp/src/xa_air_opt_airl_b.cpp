@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 193 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 194 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4838,6 +4838,27 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   }
 }
 
+/// Fast O(|rpo| + attrs) pre-check: true iff `rpo` contains at least one non-entry, non-handler, non-abnormal block with
+/// block parameters and incoming edges (necessary for `xa-air-opt-l-sc-find-elim` to inspect `mut-m` or eliminate any param).
+// local
+[[nodiscard]] bool xa_air_opt_l_sc_has_elim_blk_p(auto rpo, auto blocks, auto in_edges_m, auto abnormal_m) {
+  if (al_is_null(rpo)) {
+    return false;
+  } else {
+    const auto b = al_head(rpo);
+    const auto blk = al_vec_ref(blocks, b);
+    if ((!(b == int64_t{0})) &&
+      al_is_pair(xa_air_blk_params(blk)) &&
+      (!(al_has(abnormal_m, b))) &&
+      (!(al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(blk), "handler")))) &&
+      al_is_pair(al_get(in_edges_m, b))) {
+      return true;
+    } else {
+      return xa_air_opt_l_sc_has_elim_blk_p(al_tail(rpo), blocks, in_edges_m, abnormal_m);
+    }
+  }
+}
+
 /// Runs AIR-L trivial/loop-invariant block-parameter elimination, single-predecessor jump block merging,
 /// and unreachable-block compaction; returns (blocks blkidx changed rpo-pair).
 [[nodiscard]] AlVal xa_air_opt_l_simp_cfg_core(auto blocks, auto orig_blocks, auto blkidx, auto valtbl, auto rr_opt, auto has_hnd, auto has_hcase) {
@@ -4872,20 +4893,27 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
     const auto rr1 = al_if(al_is_null(rw), [&]() { return rr; }, [&]() { return xa_air_opt_blks_rpo_opt(bs, blkidx, nullptr); });
     const auto rpo1 = al_head(rr1);
     const auto rn1 = al_tail(rr1);
-    const auto mut_m = xa_air_opt_l_sc_build_mut_set(orig_blocks, in_edges_m, valtbl);
-    const auto el = xa_air_opt_l_sc_find_elim(
-      rpo1,
-      bs,
-      orig_blocks,
-      in_edges_m,
-      abnormal_m,
-      rn1,
-      valtbl,
-      mut_m,
-      AlMap{},
-      AlMap{},
-      AlMap{}
-    );
+    const auto has_el = xa_air_opt_l_sc_has_elim_blk_p(rpo1, bs, in_edges_m, abnormal_m);
+    const auto el = [&]() -> AlVal {
+      if (!al_truthy(has_el)) {
+        return al_list(AlMap{}, AlMap{}, AlMap{});
+      } else {
+        const auto mut_m = xa_air_opt_l_sc_build_mut_set(orig_blocks, in_edges_m, valtbl);
+        return xa_air_opt_l_sc_find_elim(
+          rpo1,
+          bs,
+          orig_blocks,
+          in_edges_m,
+          abnormal_m,
+          rn1,
+          valtbl,
+          mut_m,
+          AlMap{},
+          AlMap{},
+          AlMap{}
+        );
+      }
+    }();
     const auto drop_m = al_nth(int64_t{0}, el);
     const auto new_bp_m = al_nth(int64_t{1}, el);
     const auto subst = al_nth(int64_t{2}, el);

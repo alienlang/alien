@@ -2630,42 +2630,109 @@
     (xal-emit-expr-list (cdr xs) nf int-vars tenv bvars
       (cons (xal-emit-expr (car xs) nf int-vars tenv bvars) acc))))
 
+;; Appends `n` copies of string `s` onto `sb`.
+(def- xal-sb-push-repeat ((sb !strbuf) (s str) (n i64)) -> !strbuf
+  (if (fx<= n 0)
+    sb
+    (xal-sb-push-repeat (strbuf-push-str! sb s) s (fx- n 1))))
+
+;; Appends `n` copies of byte `b` onto `sb`.
+(def- xal-sb-push-byte-rep ((sb !strbuf) (b i64) (n i64)) -> !strbuf
+  (if (fx<= n 0)
+    sb
+    (xal-sb-push-byte-rep (strbuf-push-byte! sb b) b (fx- n 1))))
+
+;; Tail-recursively appends ` <item>)` for each item in `items` onto `sb`.
+(def- xal-fold-left-tail ((items (list str)) (sb !strbuf)) -> str
+  (if (null items)
+    (strbuf-to-str sb)
+    (let* (((sb1 !strbuf) (strbuf-push-byte! sb 32))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 (car items)))
+           ((sb3 !strbuf) (strbuf-push-byte! sb2 41)))
+      (xal-fold-left-tail (cdr items) sb3))))
+
 ;; Left-folds a binary Lean function name over emitted argument strings for variadic operators.
 (def xal-fold-left (op items acc)
   (if (null items)
     acc
-    (xal-fold-left op (cdr items) (cat "(" op " " acc " " (car items) ")"))))
+    (let* ((k (length items))
+           (pfx (cat "(" op " "))
+           ((sb0 !strbuf) (strbuf-new (fx+ (len acc) (fx* k (fx+ (len pfx) 16)))))
+           ((sb1 !strbuf) (xal-sb-push-repeat sb0 pfx k))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 acc)))
+      (xal-fold-left-tail items sb2))))
+
+;; Tail-recursively emits `(<op> <item> ` prefixes onto `sb`, then finishes with `<acc>` and `k` closing parens.
+(def- xal-fold-right-emit ((pfx str) (items (list str)) (acc str) (k i64) (sb !strbuf)) -> str
+  (if (null items)
+    (let* (((sb1 !strbuf) (strbuf-push-str! sb acc))
+           ((sb2 !strbuf) (xal-sb-push-byte-rep sb1 41 k)))
+      (strbuf-to-str sb2))
+    (let* (((sb1 !strbuf) (strbuf-push-str! sb pfx))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 (car items)))
+           ((sb3 !strbuf) (strbuf-push-byte! sb2 32)))
+      (xal-fold-right-emit pfx (cdr items) acc (fx+ k 1) sb3))))
 
 ;; Right-folds a binary Lean function name (such as `aAppend`) over a reversed argument list.
 (def xal-fold-right-rev (op ritems acc)
   (if (null ritems)
     acc
-    (xal-fold-right-rev op (cdr ritems) (cat "(" op " " (car ritems) " " acc ")"))))
+    (let ((pfx (cat "(" op " ")))
+      (xal-fold-right-emit pfx (reverse ritems) acc 0 (strbuf-new (fx+ (len acc) 128))))))
+
+;; Tail-recursively emits sequential `progn` expressions into `sb` with `k` pending closing parens.
+(def- xal-emit-progn-sb (exprs nf int-vars tenv bvars (k i64) (sb !strbuf)) -> str
+  (if (null (cdr exprs))
+    (let* (((sb1 !strbuf) (strbuf-push-str! sb (xal-emit-expr (car exprs) nf int-vars tenv bvars)))
+           ((sb2 !strbuf) (xal-sb-push-byte-rep sb1 41 k)))
+      (strbuf-to-str sb2))
+    (let* (((sb1 !strbuf) (strbuf-push-str! sb "(let _ := "))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 (xal-emit-expr (car exprs) nf int-vars tenv bvars)))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 "; ")))
+      (xal-emit-progn-sb (cdr exprs) nf int-vars tenv bvars (fx+ k 1) sb3))))
 
 ;; Emits sequential `progn`/`with-arena` expressions via chained Lean `let _ := ...;` bindings.
 (def xal-emit-progn (exprs nf int-vars tenv bvars)
   (cond
     ((null exprs) "AVal.nil")
     ((null (cdr exprs)) (xal-emit-expr (car exprs) nf int-vars tenv bvars))
-    (t (cat "(let _ := " (xal-emit-expr (car exprs) nf int-vars tenv bvars)
-                      "; " (xal-emit-progn (cdr exprs) nf int-vars tenv bvars) ")"))))
+    (t (xal-emit-progn-sb exprs nf int-vars tenv bvars 0 (strbuf-new 128)))))
+
+;; Tail-recursively emits short-circuiting `and` clauses into `sb` with `k` pending ` else AVal.nil)` trailers.
+(def- xal-emit-and-sb (args nf int-vars tenv bvars (k i64) (sb !strbuf)) -> str
+  (if (null (cdr args))
+    (let* (((sb1 !strbuf) (strbuf-push-str! sb (xal-emit-expr (car args) nf int-vars tenv bvars)))
+           ((sb2 !strbuf) (xal-sb-push-repeat sb1 " else AVal.nil)" k)))
+      (strbuf-to-str sb2))
+    (let* (((sb1 !strbuf) (strbuf-push-str! sb "(if aTruth "))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 (xal-emit-expr (car args) nf int-vars tenv bvars)))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 " then ")))
+      (xal-emit-and-sb (cdr args) nf int-vars tenv bvars (fx+ k 1) sb3))))
 
 ;; Emits short-circuiting `and` using `aTruth`, returning the final value or `AVal.nil`.
 (def xal-emit-and (args nf int-vars tenv bvars)
   (cond
     ((null args) "aTrue")
     ((null (cdr args)) (xal-emit-expr (car args) nf int-vars tenv bvars))
-    (t (cat "(if aTruth " (xal-emit-expr (car args) nf int-vars tenv bvars)
-                      " then " (xal-emit-and (cdr args) nf int-vars tenv bvars)
-                      " else AVal.nil)"))))
+    (t (xal-emit-and-sb args nf int-vars tenv bvars 0 (strbuf-new 128)))))
+
+;; Tail-recursively emits short-circuiting `or` clauses into `sb` with `k` pending closing parens.
+(def- xal-emit-or-sb (args nf int-vars tenv bvars (k i64) (sb !strbuf)) -> str
+  (if (null (cdr args))
+    (let* (((sb1 !strbuf) (strbuf-push-str! sb (xal-emit-expr (car args) nf int-vars tenv bvars)))
+           ((sb2 !strbuf) (xal-sb-push-byte-rep sb1 41 k)))
+      (strbuf-to-str sb2))
+    (let* (((sb1 !strbuf) (strbuf-push-str! sb "(let __xal_or := "))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 (xal-emit-expr (car args) nf int-vars tenv bvars)))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 "; if aTruth __xal_or then __xal_or else ")))
+      (xal-emit-or-sb (cdr args) nf int-vars tenv bvars (fx+ k 1) sb3))))
 
 ;; Emits short-circuiting `or`, binding each test to `__xal_or` so truthy operands evaluate once.
 (def xal-emit-or (args nf int-vars tenv bvars)
   (cond
     ((null args) "AVal.nil")
     ((null (cdr args)) (xal-emit-expr (car args) nf int-vars tenv bvars))
-    (t (cat "(let __xal_or := " (xal-emit-expr (car args) nf int-vars tenv bvars)
-                      "; if aTruth __xal_or then __xal_or else " (xal-emit-or (cdr args) nf int-vars tenv bvars) ")"))))
+    (t (xal-emit-or-sb args nf int-vars tenv bvars 0 (strbuf-new 128)))))
 
 ;; Recognizes an unshadowed `t` cond clause as an unconditional fallback branch.
 (def xal-emit-cond-default-p (test int-vars tenv bvars)

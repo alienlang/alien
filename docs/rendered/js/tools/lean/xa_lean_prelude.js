@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 129 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 136 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3775,12 +3775,69 @@ function xalEmitExprList(xs, nf, intVars, tenv, bvars, acc) {
   }
 }
 
+/** Appends `n` copies of string `s` onto `sb`. */
+// local
+/** @param {Strbuf} sb @param {string} s @param {bigint} n @unique sb: !strbuf, -> !strbuf @returns {Strbuf} */
+function xalSbPushRepeat(sb, s, n) {
+  if ((n <= 0n)) {
+    return sb;
+  } else {
+    return xalSbPushRepeat(strbufPushStrBang(sb, s), s, al_wrap((n - 1n)));
+  }
+}
+
+/** Appends `n` copies of byte `b` onto `sb`. */
+// local
+/** @param {Strbuf} sb @param {bigint} b @param {bigint} n @unique sb: !strbuf, -> !strbuf @returns {Strbuf} */
+function xalSbPushByteRep(sb, b, n) {
+  if ((n <= 0n)) {
+    return sb;
+  } else {
+    return xalSbPushByteRep(strbufPushByteBang(sb, b), b, al_wrap((n - 1n)));
+  }
+}
+
+/** Tail-recursively appends ` <item>)` for each item in `items` onto `sb`. */
+// local
+/** @param {readonly string[]} items @param {Strbuf} sb @unique sb: !strbuf @returns {string} */
+function xalFoldLeftTail(items, sb) {
+  if ((items === null)) {
+    return strbufToStr(sb);
+  } else {
+    const sb1 = strbufPushByteBang(sb, 32n); // !unique
+    const sb2 = strbufPushStrBang(sb1, head(items)); // !unique
+    const sb3 = strbufPushByteBang(sb2, 41n); // !unique
+    return xalFoldLeftTail(tail(items), sb3);
+  }
+}
+
 /** Left-folds a binary Lean function name over emitted argument strings for variadic operators. */
 function xalFoldLeft(op, items, acc) {
   if ((items === null)) {
     return acc;
   } else {
-    return xalFoldLeft(op, tail(items), ("(" + op + " " + acc + " " + head(items) + ")"));
+    const k = al_len(items);
+    const pfx = ("(" + op + " ");
+    const sb0 = strbufNew(al_wrap((al_len(acc) + al_wrap((k * al_wrap((al_len(pfx) + 16n))))))); // !unique
+    const sb1 = xalSbPushRepeat(sb0, pfx, k); // !unique
+    const sb2 = strbufPushStrBang(sb1, acc); // !unique
+    return xalFoldLeftTail(items, sb2);
+  }
+}
+
+/** Tail-recursively emits `(<op> <item> ` prefixes onto `sb`, then finishes with `<acc>` and `k` closing parens. */
+// local
+/** @param {string} pfx @param {readonly string[]} items @param {string} acc @param {bigint} k @param {Strbuf} sb @unique sb: !strbuf @returns {string} */
+function xalFoldRightEmit(pfx, items, acc, k, sb) {
+  if ((items === null)) {
+    const sb1 = strbufPushStrBang(sb, acc); // !unique
+    const sb2 = xalSbPushByteRep(sb1, 41n, k); // !unique
+    return strbufToStr(sb2);
+  } else {
+    const sb1 = strbufPushStrBang(sb, pfx); // !unique
+    const sb2 = strbufPushStrBang(sb1, head(items)); // !unique
+    const sb3 = strbufPushByteBang(sb2, 32n); // !unique
+    return xalFoldRightEmit(pfx, tail(items), acc, al_wrap((k + 1n)), sb3);
   }
 }
 
@@ -3789,7 +3846,24 @@ function xalFoldRightRev(op, ritems, acc) {
   if ((ritems === null)) {
     return acc;
   } else {
-    return xalFoldRightRev(op, tail(ritems), ("(" + op + " " + head(ritems) + " " + acc + ")"));
+    const pfx = ("(" + op + " ");
+    return xalFoldRightEmit(pfx, reverse(ritems), acc, 0n, strbufNew(al_wrap((al_len(acc) + 128n))));
+  }
+}
+
+/** Tail-recursively emits sequential `progn` expressions into `sb` with `k` pending closing parens. */
+// local
+/** @param {bigint} k @param {Strbuf} sb @unique sb: !strbuf @returns {string} */
+function xalEmitPrognSb(exprs, nf, intVars, tenv, bvars, k, sb) {
+  if ((tail(exprs) === null)) {
+    const sb1 = strbufPushStrBang(sb, xalEmitExpr(head(exprs), nf, intVars, tenv, bvars)); // !unique
+    const sb2 = xalSbPushByteRep(sb1, 41n, k); // !unique
+    return strbufToStr(sb2);
+  } else {
+    const sb1 = strbufPushStrBang(sb, "(let _ := "); // !unique
+    const sb2 = strbufPushStrBang(sb1, xalEmitExpr(head(exprs), nf, intVars, tenv, bvars)); // !unique
+    const sb3 = strbufPushStrBang(sb2, "; "); // !unique
+    return xalEmitPrognSb(tail(exprs), nf, intVars, tenv, bvars, al_wrap((k + 1n)), sb3);
   }
 }
 
@@ -3800,7 +3874,23 @@ function xalEmitProgn(exprs, nf, intVars, tenv, bvars) {
   } else if ((tail(exprs) === null)) {
     return xalEmitExpr(head(exprs), nf, intVars, tenv, bvars);
   } else {
-    return ("(let _ := " + xalEmitExpr(head(exprs), nf, intVars, tenv, bvars) + "; " + xalEmitProgn(tail(exprs), nf, intVars, tenv, bvars) + ")");
+    return xalEmitPrognSb(exprs, nf, intVars, tenv, bvars, 0n, strbufNew(128n));
+  }
+}
+
+/** Tail-recursively emits short-circuiting `and` clauses into `sb` with `k` pending ` else AVal.nil)` trailers. */
+// local
+/** @param {bigint} k @param {Strbuf} sb @unique sb: !strbuf @returns {string} */
+function xalEmitAndSb(args, nf, intVars, tenv, bvars, k, sb) {
+  if ((tail(args) === null)) {
+    const sb1 = strbufPushStrBang(sb, xalEmitExpr(head(args), nf, intVars, tenv, bvars)); // !unique
+    const sb2 = xalSbPushRepeat(sb1, " else AVal.nil)", k); // !unique
+    return strbufToStr(sb2);
+  } else {
+    const sb1 = strbufPushStrBang(sb, "(if aTruth "); // !unique
+    const sb2 = strbufPushStrBang(sb1, xalEmitExpr(head(args), nf, intVars, tenv, bvars)); // !unique
+    const sb3 = strbufPushStrBang(sb2, " then "); // !unique
+    return xalEmitAndSb(tail(args), nf, intVars, tenv, bvars, al_wrap((k + 1n)), sb3);
   }
 }
 
@@ -3811,7 +3901,23 @@ function xalEmitAnd(args, nf, intVars, tenv, bvars) {
   } else if ((tail(args) === null)) {
     return xalEmitExpr(head(args), nf, intVars, tenv, bvars);
   } else {
-    return ("(if aTruth " + xalEmitExpr(head(args), nf, intVars, tenv, bvars) + " then " + xalEmitAnd(tail(args), nf, intVars, tenv, bvars) + " else AVal.nil)");
+    return xalEmitAndSb(args, nf, intVars, tenv, bvars, 0n, strbufNew(128n));
+  }
+}
+
+/** Tail-recursively emits short-circuiting `or` clauses into `sb` with `k` pending closing parens. */
+// local
+/** @param {bigint} k @param {Strbuf} sb @unique sb: !strbuf @returns {string} */
+function xalEmitOrSb(args, nf, intVars, tenv, bvars, k, sb) {
+  if ((tail(args) === null)) {
+    const sb1 = strbufPushStrBang(sb, xalEmitExpr(head(args), nf, intVars, tenv, bvars)); // !unique
+    const sb2 = xalSbPushByteRep(sb1, 41n, k); // !unique
+    return strbufToStr(sb2);
+  } else {
+    const sb1 = strbufPushStrBang(sb, "(let __xal_or := "); // !unique
+    const sb2 = strbufPushStrBang(sb1, xalEmitExpr(head(args), nf, intVars, tenv, bvars)); // !unique
+    const sb3 = strbufPushStrBang(sb2, "; if aTruth __xal_or then __xal_or else "); // !unique
+    return xalEmitOrSb(tail(args), nf, intVars, tenv, bvars, al_wrap((k + 1n)), sb3);
   }
 }
 
@@ -3822,7 +3928,7 @@ function xalEmitOr(args, nf, intVars, tenv, bvars) {
   } else if ((tail(args) === null)) {
     return xalEmitExpr(head(args), nf, intVars, tenv, bvars);
   } else {
-    return ("(let __xal_or := " + xalEmitExpr(head(args), nf, intVars, tenv, bvars) + "; if aTruth __xal_or then __xal_or else " + xalEmitOr(tail(args), nf, intVars, tenv, bvars) + ")");
+    return xalEmitOrSb(args, nf, intVars, tenv, bvars, 0n, strbufNew(128n));
   }
 }
 

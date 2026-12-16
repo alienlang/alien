@@ -164,19 +164,19 @@ fun xaoKeepVecTag(hd: Any?, args: Any?, oargs: Any?): Any? {
 
 // Return the cheapest possible root member directly: only a leaf or zero-argument shift can cost 10.
 // The smallest node ID still wins ties, exactly as in extraction. All other candidates need relaxation.
-private fun xaoCost10Member(nids: XaoIntList, raw: XaoRawTable, red: XaoIntSet, best: Long): Long {
+private fun xaoCost10Member(nids: XaoIntList, rawPv: List<List<Any?>>, redPv: List<Boolean>, best: Long): Long {
     if (nids == null) {
         return best
     } else {
         val nid = nids.first
-        if ((best >= 0L && nid >= best) || red.containsKey(nid)) {
-            return xaoCost10Member(nids.second, raw, red, best)
+        if ((best >= 0L && nid >= best) || (pvecRef(redPv, nid)) != null) {
+            return xaoCost10Member(nids.second, rawPv, redPv, best)
         } else {
-            val enode = xaoNdEnode(raw[nid])
+            val enode = xaoNdEnode(pvecRef(rawPv, nid))
             return xaoCost10Member(
                 nids.second,
-                raw,
-                red,
+                rawPv,
+                redPv,
                 run {
                     if (enode.first == "leaf" ||
                         (cddr(enode).first == null && (cadr(enode) == "fxshl" || cadr(enode) == "fxshr"))) {
@@ -193,7 +193,8 @@ private fun xaoCost10Member(nids: XaoIntList, raw: XaoRawTable, red: XaoIntSet, 
 // Resolve the known lower bound without a whole-graph table; otherwise use normal cycle-safe extraction.
 private fun xaoExtractRoot(rootNid: Long, eg: List<Any?>, impureFns: Any?, shadow: XaoShadowSet): Pair<Long, List<Any?>> {
     val cid = xaoFind(rootNid, xaoEgUf(eg))
-    val best = xaoCost10Member(xaoEgClasses(eg)[cid], xaoEgRaw(eg), xaoEgReduced(eg), -1L)
+    val nids = if (cid < 0L) null else pvecGetOr(xaoEgClsPv(eg), cid, null)
+    val best = xaoCost10Member(nids, xaoEgRawPv(eg), xaoEgRedPv(eg), -1L)
     if (best >= 0L) {
         return Pair(best, eg)
     } else {
@@ -238,7 +239,7 @@ fun xaoEgraphOptimizeSingleKCtx(expr: Any?, laws: Any?, maxIters: Any?, nodeCap:
                     null
                 } else {
                     val (bestNid, eg3) = xaoExtractRoot(rootNid, eg2, impureFns, shadow)
-                    val nd = xaoEgRaw(eg3)[bestNid]
+                    val nd = if (bestNid < 0L) null else pvecGetOr(xaoEgRawPv(eg3), bestNid, null)
                     if (nd == null) {
                         null
                     } else {

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 250 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 249 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2061,30 +2061,46 @@ fn xa_air_ra_rp_prefix(dv: Vec<i64>, lm: Val, p: i64, n: i64, cur: i64, lc: i64,
     }
 }
 
-/// Largest interval end of `ivs` (at least `m`).
-pub fn xa_air_ra_rp_max_end(ivs: Val, m: Val) -> Val {
+/// Single-pass scan returning `(max-end . scratch-cnt)` (with `scratch-cnt` capped at `thr`).
+/// When `scratch-cnt < thr`, raw scratch pressure can never reach `thr` at any position, skipping both `!i64-vec` allocations.
+// local
+fn xa_air_ra_rp_max_and_cnt(ivs: Val, m: i64, cnt: i64, thr: i64) -> Val {
     if ivs.is_none() {
-        m
+        cons(m, cnt)
     } else {
-        xa_air_ra_rp_max_end(tail(ivs), xa_air_ra_max2(m, head(ivs)[3]))
+        let iv = head(ivs);
+        let m1 = xa_air_ra_max2(m, iv[3]);
+        let c1 = if ((cnt < thr) && al_truthy(&(xa_air_ra_rp_scratch_iv_p(iv)))) {
+            al_wrap((cnt + 1))
+        } else {
+            cnt
+        };
+        xa_air_ra_rp_max_and_cnt(tail(ivs), m1, c1, thr)
     }
 }
 
 /// Scratch-pressure prefix counts of the intervals `ivs` (`pre[p]`: the positions up to p, inside a loop of the blocks
 /// `ord` with depths `dv` and spans `spans`, where the competing intervals fill the `thr` registers raws may use), or nil
-/// when no position does, `thr` is not positive or the function is empty.
-pub fn xa_air_ra_raw_pressure(ivs: Val, thr: Val, ord: Val, dv: Val, spans: Val) -> Val {
-    let maxp = xa_air_ra_rp_max_end(ivs, -1);
-    if ((thr <= 0) || (maxp < 0)) {
+/// when no position does, `thr` is not positive, the function is acyclic (`dv` is nil), or fewer than `thr` scratch
+/// intervals exist.
+pub fn xa_air_ra_raw_pressure_maxp(ivs: Val, thr: i64, ord: Val, dv: Val, spans: Val) -> Val {
+    if ((thr <= 0) || dv.is_none()) {
         None
     } else {
-        let n = al_wrap((maxp + 1));
-        let lm = xa_air_ra_rp_loop_marks(ord, dv, spans, vec![0; (n) as usize]);
-        let pre = xa_air_ra_rp_prefix(xa_air_ra_rp_diff(ivs, vec![0; (n) as usize]), lm, 0, n, 0, 0, 0, thr);
-        if (al_vec_ref(pre, maxp) == 0) {
+        let mc = xa_air_ra_rp_max_and_cnt(ivs, -1, 0, thr);
+        let maxp = head(mc);
+        let cnt = tail(mc);
+        if ((maxp < 0) || (cnt < thr)) {
             None
         } else {
-            pre
+            let n = al_wrap((maxp + 1));
+            let lm = xa_air_ra_rp_loop_marks(ord, dv, spans, vec![0; (n) as usize]);
+            let pre = xa_air_ra_rp_prefix(xa_air_ra_rp_diff(ivs, vec![0; (n) as usize]), lm, 0, n, 0, 0, 0, thr);
+            if (al_vec_ref(pre, maxp) == 0) {
+                None
+            } else {
+                pre
+            }
         }
     }
 }
@@ -2108,23 +2124,6 @@ pub fn xa_air_ra_raw_hot_p(pre: Val, rs: Val) -> Val {
         true
     } else {
         xa_air_ra_raw_hot_p(pre, tail(rs))
-    }
-}
-
-/// Scratch-pressure prefix counts for the linear scan of `ivs` on `target` (blocks `blks` laid out in `order` with spans
-/// `spans`): only where raws may not use the root registers (`allow-raw-root-p` nil), with the threshold the size of the
-/// raw candidate pool (scratch and rawsave), and only inside loops: outside one, a root register's save and restore
-/// cost more than the spill it avoids, and occupant relocation still finds a root register where one pays off.
-pub fn xa_air_ra_lx_raw_pressure(ivs: Val, target: Val, allow_raw_root_p: Val, order: Val, blks: Val, spans: Val) -> Val {
-    if (al_truthy(&(allow_raw_root_p)) || spans.is_none()) {
-        None
-    } else {
-        let dv = xa_air_ra_loop_depths(order, blks);
-        if dv.is_none() {
-            None
-        } else {
-            xa_air_ra_raw_pressure(ivs, xa_list_len(xa_air_ra_tgt_idx_pools_vec(target)[4]), order, dv, spans)
-        }
     }
 }
 
@@ -3759,15 +3758,30 @@ pub fn xa_air_ra_allocate_opts(mfn: Val, target: Val, need_moves_p: Val) -> Val 
             let clob_map = xa_air_ra_clob_map_with_soft(xa_air_ra_ivinfo_clob_map(ivinfo), xa_air_ra_ivinfo_soft(ivinfo));
             let allow_gc_p = xa_air_ra_allow_gc_spill_p(mfn, true, xa_air_ra_ivinfo_safepoints(ivinfo));
             let allow_raw_root_p = ((!al_truthy(&(allow_gc_p))) && (!al_truthy(&(xa_air_ra_mfn_may_stage_p(mfn)))));
+            let blks = mfn[3];
+            let spans = xa_air_ra_ivinfo_blk_spans(ivinfo);
+            let nv = mfn[2].len();
+            let has_ecs = (if (nv < 16777216) { xa_air_ra_has_any_ecs_p(order, blks) } else { None });
+            let want_rp = ((!al_truthy(&(allow_raw_root_p))) && (!spans.is_none()));
+            let dv = if (al_truthy(&(has_ecs)) || al_truthy(&(want_rp))) {
+                xa_air_ra_loop_depths(order, blks)
+            } else {
+                None
+            };
             let st = xa_air_ra_ls_run(sorted_ivs, xa_air_ra_lx_loop_cx(
-                xa_air_ra_lx_context(target, clob_map, allow_gc_p, allow_raw_root_p, true, xa_air_ra_lx_raw_pressure(sorted_ivs, target, allow_raw_root_p, order, mfn[3], xa_air_ra_ivinfo_blk_spans(ivinfo)), sorted_ivs),
+                xa_air_ra_lx_context(target, clob_map, allow_gc_p, allow_raw_root_p, true, if (al_truthy(&(want_rp)) && (!dv.is_none())) {
+                    xa_air_ra_raw_pressure_maxp(sorted_ivs, xa_list_len(xa_air_ra_tgt_idx_pools_vec(target)[4]), order, dv, spans)
+                } else {
+                    None
+                }, sorted_ivs),
                 target,
                 order,
-                mfn[3],
-                xa_air_ra_ivinfo_blk_spans(ivinfo),
-                mfn[2].len(),
-                sorted_ivs
-            ), target, vec![sym("lazy"), order, mfn[3], mfn[2]]);
+                blks,
+                spans,
+                has_ecs,
+                sorted_ivs,
+                dv
+            ), target, vec![sym("lazy"), order, blks, mfn[2]]);
             let homes = xa_air_ra_lx_spill_homes_opt(st, allow_gc_p, (!(xa_air_ra_tgt_name(target) == "aarch64")));
             xa_air_ra_finalize_frame_and_res_live(sym("full"), mfn, target, order, ivinfo, ivs, homes[0], homes[1], homes[2], homes[3], None, need_moves_p, st[4], live_in)
         }

@@ -183,22 +183,31 @@
 ;; Differentiable GRPO + Schulman k3 KL objective helpers
 ;; ---------------------------------------------------------------------------
 
-;; Builds one row of a one-hot vector of length vocab with 1.0 at target-id.
-(def- one-hot-row ((v i64) (vocab i64) (target-id i64) (acc (list f64))) -> (list f64)
-  (if (fx>= v vocab) (reverse acc)
-    (one-hot-row (fx+ v 1) vocab target-id
-      (cons (if (fx= v target-id) 1.0 0.0) acc))))
+;; Marks target token positions with 1.0 inside a zeroed [n-toks * vocab] !f32-vec.
+(def- fill-one-hot-vec ((tids (list i64)) (row-off i64) (vocab i64) (out !f32-vec)) -> f32-vec
+  (if (null tids)
+    out
+    (let* ((tid (car tids))
+           ((o1 !f32-vec) (if (and (fx>= tid 0) (fx< tid vocab)) (f32-vec-set out (fx+ row-off tid) 1.0) out)))
+      (fill-one-hot-vec (cdr tids) (fx+ row-off vocab) vocab o1))))
 
-;; Flattens one-hot rows for each target token ID into a single f64 list.
-(def- build-one-hot-flat ((tids (list i64)) (vocab i64) (acc (list f64))) -> (list f64)
-  (if (null tids) acc
-    (let ((row (one-hot-row 0 vocab (car tids) nil)))
-      (build-one-hot-flat (cdr tids) vocab (append acc row)))))
+;; Converts an f32-vec[0..i] into a forward (list f64) in O(N) time and O(1) stack.
+(def- f32-vec-to-list ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc (f32-vec-to-list v (fx- i 1) (cons (f32-vec-ref v i) acc))))
+
+;; Flattens one-hot rows for each target token ID into a single f64 list via one zeroed !f32-vec in O(T * V).
+(def- build-one-hot-flat ((tids (list i64)) (vocab i64)) -> (list f64)
+  (let ((n-toks (list-len tids)))
+    (if (or (fx<= n-toks 0) (fx<= vocab 0))
+      nil
+      (let* ((total (fx* n-toks vocab))
+             (v (fill-one-hot-vec tids 0 vocab (f32-vec-make total 0.0))))
+        (f32-vec-to-list v (fx- total 1) nil)))))
 
 ;; Builds a [n-toks, vocab] f32 one-hot mask tensor for gathering target token log-probs.
 (def- make-target-one-hot ((target-ids (list i64)) (vocab i64)) -> ten/Tensor
   (let ((n-toks (list-len target-ids)))
-    (ten/tensor-from-f32-list (list n-toks vocab) (build-one-hot-flat target-ids vocab nil))))
+    (ten/tensor-from-f32-list (list n-toks vocab) (build-one-hot-flat target-ids vocab))))
 
 ;; Computes aligned per-token log-probabilities [n-toks] for target-ids given model params.
 ;; Slices positions [n-input - n-toks, n-input) so logit t predicts target-ids[t].

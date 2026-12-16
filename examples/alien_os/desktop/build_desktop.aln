@@ -40,13 +40,20 @@
         "invalid wasm magic")
   (scan-wasm-secs b 8 0 0))
 
-;; Collect "name:kind" strings of the Wasm export section entries starting at byte i (count n remaining).
-(def- export-names ((b str) (i i64) (end i64) (n i64) (acc (vec str))) -> (vec str)
-  (if (or (fx<= n 0) (fx>= i end)) acc
+;; Fill a preallocated !vec backwards from a reversed string list in O(n) time and O(1) stack.
+(def- fill-rev-str-vec ((xs (list str)) (idx i64) (out (!vec str))) -> (vec str)
+  (if (or (null xs) (fx< idx 0))
+    out
+    (fill-rev-str-vec (cdr xs) (fx- idx 1) (vec-set out idx (car xs)))))
+
+;; Collect "name:kind" strings of the Wasm export section entries starting at byte i (count n remaining) in O(n) time.
+(def- export-names ((b str) (i i64) (end i64) (n i64) (cnt i64) (acc (list str))) -> (vec str)
+  (if (or (fx<= n 0) (fx>= i end))
+    (if (fx<= cnt 0) (vec) (fill-rev-str-vec acc (fx- cnt 1) (vec-make cnt "")))
     (let* ((nl (leb-u32 b i end 0 0)) (p (at nl 1)) (nm (sub b p (fx+ p (at nl 0)))) (kind (byte b (fx+ p (at nl 0))))
            (ix (leb-u32 b (fx+ (fx+ p (at nl 0)) 1) end 0 0)))
-      (export-names b (at ix 1) end (fx- n 1)
-                    (vec-push acc (cat nm ":" (cond ((fx= kind 0) "function") ((fx= kind 1) "table") ((fx= kind 2) "memory") (t "global"))))))))
+      (export-names b (at ix 1) end (fx- n 1) (fx+ cnt 1)
+                    (cons (cat nm ":" (cond ((fx= kind 0) "function") ((fx= kind 1) "table") ((fx= kind 2) "memory") (t "global"))) acc)))))
 
 ;; Locate section id in a Wasm binary and return (vec body-start body-end) or (vec -1 -1).
 (def- find-sec ((b str) (pos i64) (id i64)) -> (vec i64)
@@ -57,7 +64,7 @@
 ;; Exact sorted-by-position export list ("name:kind") of a Wasm binary.
 (def- wasm-exports ((b str)) -> (vec str)
   (let ((sec (find-sec b 8 7)))
-    (if (fx< (at sec 0) 0) (vec) (let ((cnt (leb-u32 b (at sec 0) (at sec 1) 0 0))) (export-names b (at cnt 1) (at sec 1) (at cnt 0) (vec))))))
+    (if (fx< (at sec 0) 0) (vec) (let ((cnt (leb-u32 b (at sec 0) (at sec 1) 0 0))) (export-names b (at cnt 1) (at sec 1) (at cnt 0) 0 nil)))))
 
 ;; Node v24 probe: boot the live kernel, seed + persist a 1 MiB store, unlock, durably write 40 KiB, and print linear memory bytes.
 (def- peak-probe-js () -> str
