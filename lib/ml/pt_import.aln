@@ -147,7 +147,7 @@
   ;; Completes aggregate coverage checks after all descriptors have been checked.
   (def- finish-layout ((layout Layout) (meta (map str any)) (base i64) (size i64)) -> (pair sym any)
     (let* ((ends (layout-ends layout))
-           (r (boundaries (sx/sort-i64s (map-keys ends)) ends 0 (fx- size base) (map))))
+           (r (boundaries (map-keys ends) ends 0 (fx- size base) (map))))
       (cond
         ((eq (car r) 'err) r)
         ((not (empty-boundaries-p (layout-empty layout) (cdr r))) (err "safetensors: invalid empty tensor offset"))
@@ -270,11 +270,11 @@
                  (mr (merge-index keys src (ptcheckpoint-tensors acc))))
             (cond
               ((eq (car mr) 'err) mr)
-              ((not (fx= (len keys) (len (map-keys src)))) (err (cat "index: unindexed tensors in " f)))
-              ((and (not (null (map-keys old))) (not (null (map-keys new))) (not (equal old new)))
+              ((not (fx= (len keys) (len src))) (err (cat "index: unindexed tensors in " f)))
+              ((and (fx> (len old) 0) (fx> (len new) 0) (not (equal old new)))
                (err "index: conflicting shard metadata"))
               (t (read-index-shards! (cdr files) dir g
-                   (make-ptcheckpoint (cdr mr) (if (null (map-keys new)) old new)
+                   (make-ptcheckpoint (cdr mr) (if (fx= (len new) 0) old new)
                                       (fx+ (ptcheckpoint-bytes acc) (ptcheckpoint-bytes ck)))))))))))
 
   ;; Reads single-file checkpoints and HF weight_map indexes with the same validated tensor API.
@@ -285,11 +285,11 @@
         (if (eq (car r) 'err)
           r
           (let* ((root (cdr r)) (wm (if (mapp root) (map-get-or root "weight_map" nil) nil)))
-            (if (or (not (mapp wm)) (null (map-keys wm)))
+            (if (or (not (mapp wm)) (fx= (len wm) 0))
               (err "index: expected nonempty weight_map")
               (let ((g (index-groups (map-keys wm) wm (map))))
                 (if (eq (car g) 'err) g
-                  (read-index-shards! (sx/sort-strings (map-keys (cdr g))) (sh/dirname path) (cdr g)
+                  (read-index-shards! (map-keys (cdr g)) (sh/dirname path) (cdr g)
                                       (make-ptcheckpoint (map) (map) 0))))))))))
 
   ;; Decodes one little-endian floating point element from its raw byte view.
@@ -448,7 +448,7 @@
   (def- join-rows ((ks (list str)) (groups (map str (map i64 str))) (ts (map str PtTensor))
                    (ws (map str Weight))) -> (pair sym any)
     (if (null ks) (cons 'ok ws)
-      (let* ((k (car ks)) (g (get groups k)) (r (row-weight (sx/sort-i64s (map-keys g)) g ts 0 0 nil)))
+      (let* ((k (car ks)) (g (get groups k)) (r (row-weight (map-keys g) g ts 0 0 nil)))
         (cond
           ((has ws k) (err (cat "both whole and row-wise weights supplied for " k)))
           ((eq (car r) 'err) r)
@@ -947,7 +947,7 @@
   (def- (emit-bundle! !e) ((ck PtCheckpoint) (ws (map str Weight)) (h (map str any)) (out str) (arch sym)
                           (quant str) (engine sym) (verify (fn (str) (pair sym any) !e)))
     -> (pair sym any) (!fs !fs-ro !exec !try !e)
-    (let* ((ks (sx/sort-strings (map-keys ws))) (shapes (shape-map ks ws (map)))
+    (let* ((ks (map-keys ws)) (shapes (shape-map ks ws (map)))
            (c (validated-config arch shapes h)) (ts (ptcheckpoint-tensors ck)))
       (cond
         ((eq (car c) 'err) c)

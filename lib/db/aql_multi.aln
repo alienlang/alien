@@ -118,7 +118,7 @@
     (let* ((h1 (aql-graph-1hop g root atype l1))
            (near (_cu/bm-owned-map-go h1 (put (map) root t)))
            (far (hop2-loop g h1 atype l2 near (map))))
-      (sort-ids (map-keys far))))
+      (map-keys far)))
 
   ;; Collect second-hop ids not in near.
   (def- hop2-loop ((g gr/GraphStore) (h1 (list i64)) (atype sym) (l2 i64) (near (map i64 bool)) (far (map i64 bool)))
@@ -130,18 +130,6 @@
   ;; Add ids of xs that are not in near to far.
   (def- add-new ((xs (list i64)) (near (map i64 bool)) (far (map i64 bool))) -> (map i64 bool)
     (if (null xs) far (add-new (cdr xs) near (if (has near (car xs)) far (put far (car xs) t)))))
-
-  ;; Ascending order of an id list.
-  (def- sort-ids ((xs (list i64))) -> (list i64)
-    (ids-of-rows (aq/aql-order-by (id-rows xs nil) (list (cons 0 nil))) nil))
-
-  ;; Wrap ids as one-column rows.
-  (def- id-rows ((xs (list i64)) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
-    (if (null xs) acc (id-rows (cdr xs) (cons (vec (dbt/DbInt (car xs))) acc))))
-
-  ;; Unwrap one-column id rows.
-  (def- ids-of-rows ((rs (list (vec dbt/DbVal))) (acc (list i64))) -> (list i64)
-    (if (null rs) (reverse acc) (ids-of-rows (cdr rs) (cons (match (at (car rs) 0) ((dbt/DbInt n) n) (_ 0)) acc))))
 
   ;; Breadth-first traversal from root over atype up to max-depth hops, visiting at most limit nodes;
   ;; returns (id . depth) in visit order with root at depth 0.

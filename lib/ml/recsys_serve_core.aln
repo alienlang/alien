@@ -481,17 +481,17 @@
                    (bags (finalize-raw-bags acc-v (fx- num-sparse 1) nil)))
               (make-rawcoalescedbatch b dense1 bags splits))))))))
 
-  ;; Finds the smallest power-of-2 bucket >= b starting from cur without overflowing 61-bit fixnums.
-  (def- next-pow2-loop ((b i64) (cur i64)) -> i64
+  ;; Finds the smallest power-of-2 bucket >= b in O(1) via i64-clz without overflowing 61-bit fixnums.
+  (def- next-pow2 ((b i64)) -> i64
     (cond
-      ((fx>= cur b) cur)
-      ((fx>= cur 576460752303423488) b)
-      (t (next-pow2-loop b (fx* cur 2)))))
+      ((fx<= b 1) 1)
+      ((fx> b 576460752303423488) b)
+      (t (fxshl 1 (fx- 64 (i64-clz (fx- b 1)))))))
 
   ;; Returns the power-of-2 batch-size bucket in [1, 2, 4, 8, 16, 32, ...] for PLAN_RUN cache reuse.
   (def bucket-batch-size ((b i64) (max-batch i64)) -> i64
     (let* ((b0 (if (fx<= b 1) 1 b))
-           (p2 (next-pow2-loop b0 1)))
+           (p2 (next-pow2 b0)))
       (if (and (fx> max-batch 0) (fx> p2 max-batch) (fx<= b0 max-batch))
         max-batch
         p2)))

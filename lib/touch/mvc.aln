@@ -26,6 +26,7 @@
           touchroute-name touchroute-pattern touchroute-screen-id
           touchroute-pres-kind touchroute-nav-transition touchroute-title
           RouteMatch make-routematch routematch-p routematch-route routematch-params
+          TouchRouteTable touchroutetable-p compile-touch-routes match-touch-route-table
           match-touch-route route-param-str route-param-i64 build-route-path
           TouchSyncEvent SyncOp SyncResync SyncRevoked SyncKeepalive SyncInvalid
           TouchSyncCursor make-touchsynccursor touchsynccursor-p
@@ -196,39 +197,248 @@
   (def- parse-uint ((src str)) -> (res/Option i64)
     (if (= (len src) 0) (res/None) (parse-uint-loop src 0 (len src) 0)))
 
-  ;; Match pattern segments against concrete path segments, validating :name:i64 integer segments.
-  (def- match-segs ((pats (list str)) (segs (list str))
-                    (acc (list (pair str str)))) -> (res/Option (list (pair str str)))
+  ;; Sentinel index strictly larger than any valid route registration index.
+  (def- ROUTE-IDX-INF () -> i64 1152921504606846975)
+
+  ;; Parsed structural segment of a TouchRoute pattern.
+  (data TouchPatSeg
+    (TpLit (lit str))
+    (TpI64 (name str))
+    (TpStr (name str)))
+
+  ;; Terminal leaf recording the first-registered route for a structural trie path.
+  (struct TouchTrieLeaf
+    (idx i64)
+    (route TouchRoute)
+    (param-names (list str)))
+
+  ;; Prefix trie node storing subtree min-idx for O(S) branch-and-bound first-match lookup.
+  (struct TouchTrieNode
+    (min-idx i64)
+    (leaf (? TouchTrieLeaf))
+    (statics (map str TouchTrieNode))
+    (param-i64 (? TouchTrieNode))
+    (param-str (? TouchTrieNode)))
+
+  ;; Precompiled TouchRoute prefix trie supporting O(S) matching with exact declaration-order precedence.
+  ;; Raw constructor make-touchroutetable is unexported so trie invariants stay sealed.
+  (struct TouchRouteTable
+    (root TouchTrieNode))
+
+  ;; Zipper step for O(1)-stack tail-recursive TouchTrieNode insertion.
+  (data TouchInsStep
+    (TiLit (parent TouchTrieNode) (lit str))
+    (TiI64 (parent TouchTrieNode))
+    (TiStr (parent TouchTrieNode)))
+
+  ;; Worklist frame for O(1)-stack tail-recursive branch-and-bound TouchTrieNode search.
+  (struct TouchSearchFrame
+    (node TouchTrieNode)
+    (segs (list str))
+    (caps (list str)))
+
+  ;; Empty TouchTrieNode.
+  (def- touch-trie-empty () -> TouchTrieNode
+    (make-touchtrienode (ROUTE-IDX-INF) nil (map) nil nil))
+
+  ;; Classify one raw pattern segment into literal, :name:i64, or :name.
+  (def- parse-touch-seg ((pat str)) -> TouchPatSeg
+    (if (and (> (len pat) 1) (= (byte pat 0) 58))
+      (let ((body (sub pat 1 (len pat))))
+        (if (str-ends-with? body ":i64")
+          (TpI64 (sub body 0 (fx- (len body) 4)))
+          (TpStr body)))
+      (TpLit pat)))
+
+  ;; Parse a TouchRoute pattern into structural segments and captured param names in left-to-right order.
+  (def- parse-touch-pat ((segs (list str)) (pacc (list TouchPatSeg)) (nacc (list str)))
+      -> (pair (list TouchPatSeg) (list str))
+    (if (null segs)
+      (cons (reverse pacc) (reverse nacc))
+      (let ((ps (parse-touch-seg (car segs))))
+        (match ps
+          ((TpLit _) (parse-touch-pat (cdr segs) (cons ps pacc) nacc))
+          ((TpI64 nm) (parse-touch-pat (cdr segs) (cons ps pacc) (cons nm nacc)))
+          ((TpStr nm) (parse-touch-pat (cdr segs) (cons ps pacc) (cons nm nacc)))))))
+
+  ;; Minimum of two fixnums.
+  (def- fx-min2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Rebuild TouchTrieNode zipper frames bottom-up updating subtree min-idx in O(1) stack.
+  (def- touch-trie-up ((child TouchTrieNode) (idx i64) (frames (list TouchInsStep))) -> TouchTrieNode
+    (if (null frames)
+      child
+      (match (car frames)
+        ((TiLit p lit)
+         (let ((up (make-touchtrienode (fx-min2 (touchtrienode-min-idx p) idx) (touchtrienode-leaf p)
+                     (put (touchtrienode-statics p) lit child) (touchtrienode-param-i64 p)
+                     (touchtrienode-param-str p))))
+           (touch-trie-up up idx (cdr frames))))
+        ((TiI64 p)
+         (let ((up (make-touchtrienode (fx-min2 (touchtrienode-min-idx p) idx) (touchtrienode-leaf p)
+                     (touchtrienode-statics p) child (touchtrienode-param-str p))))
+           (touch-trie-up up idx (cdr frames))))
+        ((TiStr p)
+         (let ((up (make-touchtrienode (fx-min2 (touchtrienode-min-idx p) idx) (touchtrienode-leaf p)
+                     (touchtrienode-statics p) (touchtrienode-param-i64 p) child)))
+           (touch-trie-up up idx (cdr frames)))))))
+
+  ;; Descend TouchTrieNode along parsed segments recording zipper frames, keeping only smallest idx per leaf.
+  (def- touch-trie-down ((node TouchTrieNode) (segs (list TouchPatSeg)) (idx i64) (rt TouchRoute)
+                         (pnames (list str)) (frames (list TouchInsStep))) -> TouchTrieNode
+    (if (null segs)
+      (let* ((old (touchtrienode-leaf node))
+             (lf (if (and (not (null old)) (fx<= (touchtrieleaf-idx old) idx))
+                   old
+                   (make-touchtrieleaf idx rt pnames)))
+             (up (make-touchtrienode (fx-min2 (touchtrienode-min-idx node) idx) lf
+                   (touchtrienode-statics node) (touchtrienode-param-i64 node) (touchtrienode-param-str node))))
+        (touch-trie-up up idx frames))
+      (match (car segs)
+        ((TpLit lit)
+         (let ((sub0 (get-or (touchtrienode-statics node) lit (touch-trie-empty))))
+           (touch-trie-down sub0 (cdr segs) idx rt pnames (cons (TiLit node lit) frames))))
+        ((TpI64 _)
+         (let ((sub0 (let ((c (touchtrienode-param-i64 node))) (if (null c) (touch-trie-empty) c))))
+           (touch-trie-down sub0 (cdr segs) idx rt pnames (cons (TiI64 node) frames))))
+        ((TpStr _)
+         (let ((sub0 (let ((c (touchtrienode-param-str node))) (if (null c) (touch-trie-empty) c))))
+           (touch-trie-down sub0 (cdr segs) idx rt pnames (cons (TiStr node) frames)))))))
+
+  ;; Fold all TouchRoutes into a TouchTrieNode assigning declaration indices 0, 1, 2, ...
+  (def- compile-touch-loop ((routes (list TouchRoute)) (idx i64) (root TouchTrieNode)) -> TouchTrieNode
+    (if (null routes)
+      root
+      (let* ((rt (car routes))
+             (pat (touchroute-pattern rt))
+             (raw (split-segs pat 0 (len pat) 0 nil))
+             (pr (parse-touch-pat raw nil nil))
+             (root1 (touch-trie-down root (car pr) idx rt (cdr pr) nil)))
+        (compile-touch-loop (cdr routes) (fx+ idx 1) root1))))
+
+  ;; Compile a TouchRoute declaration list once into an O(S) prefix trie preserving exact first-match precedence.
+  (def compile-touch-routes ((routes (list TouchRoute))) -> TouchRouteTable
+    (make-touchroutetable (compile-touch-loop routes 0 (touch-trie-empty))))
+
+  ;; Zip parameter names and captured values into left-to-right (name . value) pairs.
+  (def- zip-touch-params ((names (list str)) (vals (list str))
+                          (acc (list (pair str str)))) -> (list (pair str str))
+    (if (or (null names) (null vals))
+      (reverse acc)
+      (zip-touch-params (cdr names) (cdr vals) (cons (cons (car names) (car vals)) acc))))
+
+  ;; Push two candidate frames onto worklist so the smaller min-idx sits on top (zero recursion).
+  (def- push-2-cands ((a TouchSearchFrame) (b TouchSearchFrame) (work (list TouchSearchFrame)))
+      -> (list TouchSearchFrame)
+    (if (fx<= (touchtrienode-min-idx (touchsearchframe-node a))
+              (touchtrienode-min-idx (touchsearchframe-node b)))
+      (cons a (cons b work))
+      (cons b (cons a work))))
+
+  ;; Push up to 3 optional candidate frames onto worklist in ascending min-idx order (smallest pops first, zero recursion).
+  (def- push-3-cands ((f1 (? TouchSearchFrame)) (f2 (? TouchSearchFrame)) (f3 (? TouchSearchFrame))
+                      (work (list TouchSearchFrame))) -> (list TouchSearchFrame)
     (cond
-      ((and (null pats) (null segs)) (res/Some (reverse acc)))
-      ((or (null pats) (null segs)) (res/None))
+      ((null f1)
+       (cond
+         ((null f2) (if (null f3) work (cons f3 work)))
+         ((null f3) (cons f2 work))
+         (t (push-2-cands f2 f3 work))))
+      ((null f2) (if (null f3) (cons f1 work) (push-2-cands f1 f3 work)))
+      ((null f3) (push-2-cands f1 f2 work))
       (t
-       (let ((pat (car pats))
-             (seg (car segs)))
+       (let ((m1 (touchtrienode-min-idx (touchsearchframe-node f1)))
+             (m2 (touchtrienode-min-idx (touchsearchframe-node f2)))
+             (m3 (touchtrienode-min-idx (touchsearchframe-node f3))))
          (cond
-           ((and (> (len pat) 1) (= (byte pat 0) 58))
-            (let ((body (sub pat 1 (len pat))))
+           ((and (fx<= m1 m2) (fx<= m1 m3)) (cons f1 (push-2-cands f2 f3 work)))
+           ((fx<= m2 m3) (cons f2 (push-2-cands f1 f3 work)))
+           (t (cons f3 (push-2-cands f1 f2 work))))))))
+
+  ;; Direct self-tail-recursive branch-and-bound trie search guaranteeing exact minimum-idx first-match precedence.
+  (def- touch-trie-search ((work (list TouchSearchFrame)) (best-idx i64)
+                           (best-leaf (? TouchTrieLeaf)) (best-caps (list str))) -> (res/Option RouteMatch)
+    (if (null work)
+      (if (null best-leaf)
+        (res/None)
+        (res/Some (make-routematch (touchtrieleaf-route best-leaf)
+                    (zip-touch-params (touchtrieleaf-param-names best-leaf) (reverse best-caps) nil))))
+      (let* ((fr (car work))
+             (wrest (cdr work))
+             (node (touchsearchframe-node fr)))
+        (if (fx>= (touchtrienode-min-idx node) best-idx)
+          (touch-trie-search wrest best-idx best-leaf best-caps)
+          (let ((segs (touchsearchframe-segs fr))
+                (caps (touchsearchframe-caps fr)))
+            (if (null segs)
+              (let ((lf (touchtrienode-leaf node)))
+                (if (and (not (null lf)) (fx< (touchtrieleaf-idx lf) best-idx))
+                  (touch-trie-search wrest (touchtrieleaf-idx lf) lf caps)
+                  (touch-trie-search wrest best-idx best-leaf best-caps)))
+              (let* ((seg (car segs))
+                     (rest (cdr segs))
+                     (st (get (touchtrienode-statics node) seg))
+                     (pi (touchtrienode-param-i64 node))
+                     (ps (touchtrienode-param-str node))
+                     (f-st (if (and (not (null st)) (fx< (touchtrienode-min-idx st) best-idx))
+                             (make-touchsearchframe st rest caps) nil))
+                     (f-pi (if (and (not (null pi)) (fx< (touchtrienode-min-idx pi) best-idx)
+                                    (match (parse-uint seg) ((res/Some _) t) ((res/None) nil)))
+                             (make-touchsearchframe pi rest (cons seg caps)) nil))
+                     (f-ps (if (and (not (null ps)) (fx< (touchtrienode-min-idx ps) best-idx))
+                             (make-touchsearchframe ps rest (cons seg caps)) nil))
+                     (w1 (push-3-cands f-st f-pi f-ps wrest)))
+                (touch-trie-search w1 best-idx best-leaf best-caps))))))))
+
+  ;; Match an AM_EV_DEEP_LINK path against a precompiled TouchRouteTable in O(S) after canonical path validation.
+  (def match-touch-route-table ((tbl TouchRouteTable) (path str)) -> (res/Option RouteMatch)
+    (if (not (cod/deep-link-route-valid? path))
+      (res/None)
+      (let ((root (touchroutetable-root tbl))
+            (segs (split-segs path 0 (len path) 0 nil)))
+        (if (fx>= (touchtrienode-min-idx root) (ROUTE-IDX-INF))
+          (res/None)
+          (touch-trie-search (list (make-touchsearchframe root segs nil)) (ROUTE-IDX-INF) nil nil)))))
+
+  ;; Zero-alloc streaming matcher comparing pattern string directly against path segments without split-segs list allocation.
+  (def- match-pat-stream ((pat str) (pos i64) (n i64) (segs (list str))
+                          (acc (list (pair str str)))) -> (res/Option (list (pair str str)))
+    (cond
+      ((fx>= pos n) (if (null segs) (res/Some (reverse acc)) (res/None)))
+      ((= (byte pat pos) 47) (match-pat-stream pat (fx+ pos 1) n segs acc))
+      ((null segs) (res/None))
+      (t
+       (let* ((sl (bytes-find-byte pat pos 47))
+              (end (if (fx< sl 0) n sl))
+              (plen (fx- end pos))
+              (next (if (fx< sl 0) n (fx+ sl 1)))
+              (seg (car segs)))
+         (cond
+           ((and (fx> plen 1) (= (byte pat pos) 58))
+            (let ((body (sub pat (fx+ pos 1) end)))
               (if (str-ends-with? body ":i64")
                 (match (parse-uint seg)
                   ((res/None) (res/None))
                   ((res/Some _)
-                   (let ((pname (sub body 0 (fx- (len body) 4))))
-                     (match-segs (cdr pats) (cdr segs) (cons (cons pname seg) acc)))))
-                (match-segs (cdr pats) (cdr segs) (cons (cons body seg) acc)))))
-           ((equal pat seg) (match-segs (cdr pats) (cdr segs) acc))
+                   (match-pat-stream pat next n (cdr segs)
+                     (cons (cons (sub body 0 (fx- (len body) 4)) seg) acc))))
+                (match-pat-stream pat next n (cdr segs) (cons (cons body seg) acc)))))
+           ((and (fx= plen (len seg)) (string-eq-at pat pos seg))
+            (match-pat-stream pat next n (cdr segs) acc))
            (t (res/None)))))))
 
-  ;; Try matching canonical route path against route table in declaration order.
+  ;; Try matching canonical route path against raw route list in declaration order without reparsing mismatched patterns.
   (def- match-routes-loop ((routes (list TouchRoute)) (segs (list str))) -> (res/Option RouteMatch)
     (if (null routes)
       (res/None)
       (let* ((rt (car routes))
-             (pats (split-segs (touchroute-pattern rt) 0 (len (touchroute-pattern rt)) 0 nil)))
-        (match (match-segs pats segs nil)
+             (pat (touchroute-pattern rt)))
+        (match (match-pat-stream pat 0 (len pat) segs nil)
           ((res/None) (match-routes-loop (cdr routes) segs))
           ((res/Some ps) (res/Some (make-routematch rt ps)))))))
 
   ;; Match an AM_EV_DEEP_LINK path against routes after enforcing canonical dot-free route grammar.
+  ;; For repeated matching against a fixed route table, compile once with compile-touch-routes and call match-touch-route-table.
   (def match-touch-route ((routes (list TouchRoute)) (path str)) -> (res/Option RouteMatch)
     (if (not (cod/deep-link-route-valid? path))
       (res/None)

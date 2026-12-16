@@ -64,15 +64,117 @@
     (let ((v (get-or m k 0)))
       (if (fx<= v 1) (del m k) (put m k (fx- v 1)))))
 
-  ;; Purge expired AttachGrants from grant map using current now-u.
-  (def- purge-expired-grants ((ks (list str)) (now-u i64) (gm (map str live/AttachGrant))) -> (map str live/AttachGrant)
-    (if (null ks)
-      gm
-      (let* ((k (car ks))
-             (g (get gm k)))
-        (if (and (not (null g)) (fx> now-u (live/attachgrant-exp-unix g)))
-          (purge-expired-grants (cdr ks) now-u (del gm k))
-          (purge-expired-grants (cdr ks) now-u gm)))))
+  ;; Persistent binary min-heap keyed by ascending exp-unix for O(1)-peek / O(log G)-pop grant expiry.
+  (struct GrantHeap
+    (exps (pvec i64))
+    (gids (pvec str))
+    (size i64))
+
+  ;; Construct an empty GrantHeap.
+  (def- grant-heap-empty () -> GrantHeap
+    (make-grantheap (pvec-empty) (pvec-empty) 0))
+
+  ;; Hole-sift (exp, gid) upward from index i in a pvec binary min-heap (tail-recursive).
+  (def- gheap-sift-up ((exps (pvec i64)) (gids (pvec str)) (i i64) (exp i64) (gid str))
+      -> (pair (pvec i64) (pvec str))
+    (if (fx<= i 0)
+      (cons (pvec-set exps 0 exp) (pvec-set gids 0 gid))
+      (let* ((p (fxshr (fx- i 1) 1))
+             (pe (pvec-ref exps p)))
+        (if (fx<= pe exp)
+          (cons (pvec-set exps i exp) (pvec-set gids i gid))
+          (gheap-sift-up (pvec-set exps i pe) (pvec-set gids i (pvec-ref gids p)) p exp gid)))))
+
+  ;; Push (exp, gid) onto GrantHeap in O(log G).
+  (def- grant-heap-push ((h GrantHeap) (exp i64) (gid str)) -> GrantHeap
+    (let* ((sz (grantheap-size h))
+           (ex0 (grantheap-exps h))
+           (gi0 (grantheap-gids h))
+           (at-end (fx= sz (pvec-len ex0)))
+           (ex1 (if at-end (pvec-push ex0 exp) (pvec-set ex0 sz exp)))
+           (gi1 (if at-end (pvec-push gi0 gid) (pvec-set gi0 sz gid))))
+      (if (fx= sz 0)
+        (make-grantheap ex1 gi1 1)
+        (let ((r (gheap-sift-up ex1 gi1 sz exp gid)))
+          (make-grantheap (car r) (cdr r) (fx+ sz 1))))))
+
+  ;; Hole-sift (exp, gid) downward from index i within size sz in a pvec binary min-heap (tail-recursive).
+  (def- gheap-sift-down ((exps (pvec i64)) (gids (pvec str)) (sz i64) (i i64) (exp i64) (gid str))
+      -> (pair (pvec i64) (pvec str))
+    (let ((l (fx+ (fxshl i 1) 1)))
+      (if (fx>= l sz)
+        (cons (pvec-set exps i exp) (pvec-set gids i gid))
+        (let* ((r (fx+ l 1))
+               (le (pvec-ref exps l))
+               (use-r (and (fx< r sz) (fx< (pvec-ref exps r) le)))
+               (c (if use-r r l))
+               (ce (if use-r (pvec-ref exps r) le)))
+          (if (fx<= exp ce)
+            (cons (pvec-set exps i exp) (pvec-set gids i gid))
+            (gheap-sift-down (pvec-set exps i ce) (pvec-set gids i (pvec-ref gids c)) sz c exp gid))))))
+
+  ;; Pop the minimum-expiry root from a non-empty GrantHeap in O(log G), clearing the vacated string slot.
+  (def- grant-heap-pop ((h GrantHeap)) -> GrantHeap
+    (let ((sz1 (fx- (grantheap-size h) 1)))
+      (if (fx<= sz1 0)
+        (grant-heap-empty)
+        (let* ((ex (grantheap-exps h))
+               (gi (grantheap-gids h))
+               (le (pvec-ref ex sz1))
+               (lg (pvec-ref gi sz1))
+               (gi0 (pvec-set gi sz1 ""))
+               (r (gheap-sift-down ex gi0 sz1 0 le lg)))
+          (make-grantheap (car r) (cdr r) sz1)))))
+
+  ;; Pop all heap entries with exp-unix < now-u and delete still-expired grants from gm (O(1) when none expired).
+  (def- purge-expired-heap ((h GrantHeap) (now-u i64) (gm (map str live/AttachGrant)))
+      -> (pair GrantHeap (map str live/AttachGrant))
+    (if (fx= (grantheap-size h) 0)
+      (cons h gm)
+      (let ((min-exp (pvec-ref (grantheap-exps h) 0)))
+        (if (fx<= now-u min-exp)
+          (cons h gm)
+          (let* ((gid (pvec-ref (grantheap-gids h) 0))
+                 (h1 (grant-heap-pop h))
+                 (cur (get gm gid))
+                 (gm1 (if (and (not (null cur)) (fx> now-u (live/attachgrant-exp-unix cur))) (del gm gid) gm)))
+            (purge-expired-heap h1 now-u gm1))))))
+
+  ;; Collect deduplicated live (exp, gid) entries from heap slots 0..sz-1 into fresh pvecs.
+  (def- gheap-collect-live ((ex (pvec i64)) (gi (pvec str)) (i i64) (sz i64)
+                            (gm (map str live/AttachGrant)) (seen (map str bool))
+                            (nex (pvec i64)) (ngi (pvec str))) -> (pair (pvec i64) (pvec str))
+    (if (fx>= i sz)
+      (cons nex ngi)
+      (let* ((gid (pvec-ref gi i))
+             (exp (pvec-ref ex i))
+             (g (if (has seen gid) nil (get gm gid))))
+        (if (and (not (null g)) (fx= (live/attachgrant-exp-unix g) exp))
+          (gheap-collect-live ex gi (fx+ i 1) sz gm (put seen gid t) (pvec-push nex exp) (pvec-push ngi gid))
+          (gheap-collect-live ex gi (fx+ i 1) sz gm seen nex ngi)))))
+
+  ;; Floyd bottom-up O(N) heapify loop over pvec heap arrays.
+  (def- gheap-heapify-loop ((ex (pvec i64)) (gi (pvec str)) (sz i64) (i i64)) -> GrantHeap
+    (if (fx< i 0)
+      (make-grantheap ex gi sz)
+      (let ((r (gheap-sift-down ex gi sz i (pvec-ref ex i) (pvec-ref gi i))))
+        (gheap-heapify-loop (car r) (cdr r) sz (fx- i 1)))))
+
+  ;; Compact GrantHeap when backing pvec-len exceeds 2 * live + 64 (O(1) amortized; O(1) reset when gm is empty).
+  (def- grant-heap-maybe-compact ((h GrantHeap) (gm (map str live/AttachGrant))) -> GrantHeap
+    (let ((live (len gm)))
+      (cond
+        ((fx= live 0) (grant-heap-empty))
+        ((fx<= (pvec-len (grantheap-exps h)) (fx+ (fx* live 2) 64)) h)
+        (t
+         (let* ((c (gheap-collect-live (grantheap-exps h) (grantheap-gids h) 0 (grantheap-size h)
+                     gm (map) (pvec-empty) (pvec-empty)))
+                (nex (car c))
+                (ngi (cdr c))
+                (nsz (pvec-len nex)))
+           (if (fx<= nsz 1)
+             (make-grantheap nex ngi nsz)
+             (gheap-heapify-loop nex ngi nsz (fx- (fxshr nsz 1) 1))))))))
 
   ;; Add lid to pid->lids map without overwriting earlier reservations owned by pid.
   (def- pid-lids-add ((m (map (pid sym) (list i64))) (p (pid sym)) (lid i64)) -> (map (pid sym) (list i64))
@@ -114,45 +216,55 @@
         (release-lids-loop (cdr lids) l1 pc1 (car r3) t1 (cdr r3)))))
 
   ;; Single-owner LiveAdmissionController event loop enforcing quotas, grant expiry, owner auth, and DOWN cleanup.
-  (def- adm-loop ((grants (map str live/AttachGrant)) (leases (map i64 SlotLease))
+  (def- adm-loop ((grants (map str live/AttachGrant)) (gheap GrantHeap) (leases (map i64 SlotLease))
                   (p-cnt (map str i64)) (t-cnt (map str i64)) (total i64)
                   (p2l (map (pid sym) (list i64))) (next-lid i64)
                   (max-per-princ i64) (max-global i64)) -> bool !actors
     (recv-match
       ((AdmMintGrant ref g now-u reply)
-       (let* ((g1 (purge-expired-grants (map-keys grants) now-u grants))
+       (let* ((pr (purge-expired-heap gheap now-u grants))
+              (h1 (car pr))
+              (g1 (cdr pr))
               (max-grants (if (fx> max-global 288230376151711743) 1152921504606846975 (fx* max-global 4)))
               (gid (live/attachgrant-id g))
-              (ok (and (not (has g1 gid)) (fx< (len g1) max-grants) (fx<= now-u (live/attachgrant-exp-unix g)))))
+              (exp (live/attachgrant-exp-unix g))
+              (ok (and (not (has g1 gid)) (fx< (len g1) max-grants) (fx<= now-u exp))))
          (if ok
-           (progn
+           (let ((g2 (put g1 gid g)))
              (send reply (AdmRepBool ref t))
-             (adm-loop (put g1 gid g) leases p-cnt t-cnt total p2l next-lid max-per-princ max-global))
+             (adm-loop g2 (grant-heap-maybe-compact (grant-heap-push h1 exp gid) g2) leases p-cnt t-cnt total p2l next-lid max-per-princ max-global))
            (progn
              (send reply (AdmRepBool ref nil))
-             (adm-loop g1 leases p-cnt t-cnt total p2l next-lid max-per-princ max-global)))))
+             (adm-loop g1 (grant-heap-maybe-compact h1 g1) leases p-cnt t-cnt total p2l next-lid max-per-princ max-global)))))
       ((AdmConsumeAndReserve ref tok princ sid vid orig tenant now-u caller reply)
-       (let* ((g1 (purge-expired-grants (map-keys grants) now-u grants))
+       (let* ((pr (purge-expired-heap gheap now-u grants))
+              (h1 (car pr))
+              (g1 (cdr pr))
               (g (get g1 tok)))
          (if (null g)
            (progn
              (send reply (AdmRepLease ref (res/Err "adm: unknown or expired attach grant")))
-             (adm-loop g1 leases p-cnt t-cnt total p2l next-lid max-per-princ max-global))
+             (adm-loop g1 (grant-heap-maybe-compact h1 g1) leases p-cnt t-cnt total p2l next-lid max-per-princ max-global))
            (let ((ok-match (live/live-grant-valid-p g princ sid vid orig now-u))
                  (cur-p (get-or p-cnt princ 0)))
              (cond
                ((not ok-match)
-                (let ((g2 (if (fx> now-u (live/attachgrant-exp-unix g)) (del g1 tok) g1)))
+                (let* ((g2 (if (fx> now-u (live/attachgrant-exp-unix g)) (del g1 tok) g1))
+                       (h2 (grant-heap-maybe-compact h1 g2)))
                   (send reply (AdmRepLease ref (res/Err "adm: attach grant mismatch")))
-                  (adm-loop g2 leases p-cnt t-cnt total p2l next-lid max-per-princ max-global)))
+                  (adm-loop g2 h2 leases p-cnt t-cnt total p2l next-lid max-per-princ max-global)))
                ((or (fx>= cur-p max-per-princ) (fx>= total max-global))
-                (send reply (AdmRepLease ref (res/Err "adm: concurrency limit reached")))
-                (adm-loop (del g1 tok) leases p-cnt t-cnt total p2l next-lid max-per-princ max-global))
+                (let* ((g2 (del g1 tok))
+                       (h2 (grant-heap-maybe-compact h1 g2)))
+                  (send reply (AdmRepLease ref (res/Err "adm: concurrency limit reached")))
+                  (adm-loop g2 h2 leases p-cnt t-cnt total p2l next-lid max-per-princ max-global)))
                (t
-                (let ((sl (make-slotlease next-lid princ tenant caller nil)))
+                (let* ((sl (make-slotlease next-lid princ tenant caller nil))
+                       (g2 (del g1 tok))
+                       (h2 (grant-heap-maybe-compact h1 g2)))
                   (monitor caller)
                   (send reply (AdmRepLease ref (res/Ok sl)))
-                  (adm-loop (del g1 tok) (put leases next-lid sl)
+                  (adm-loop g2 h2 (put leases next-lid sl)
                     (put p-cnt princ (fx+ cur-p 1)) (put t-cnt tenant (fx+ (get-or t-cnt tenant 0) 1))
                     (fx+ total 1) (pid-lids-add p2l caller next-lid) (fx+ next-lid 1)
                     max-per-princ max-global))))))))
@@ -161,19 +273,19 @@
          (cond
            ((or (null sl) (not (equal (slotlease-owner sl) caller)))
             (send reply (AdmRepBool ref nil))
-            (adm-loop grants leases p-cnt t-cnt total p2l next-lid max-per-princ max-global))
+            (adm-loop grants gheap leases p-cnt t-cnt total p2l next-lid max-per-princ max-global))
            (t
             (monitor wpid)
             (let* ((sl1 (make-slotlease lid (slotlease-principal sl) (slotlease-tenant sl) wpid wpid))
                    (p2l1 (pid-lids-add (pid-lids-del p2l caller lid) wpid lid)))
               (send reply (AdmRepBool ref t))
-              (adm-loop grants (put leases lid sl1) p-cnt t-cnt total p2l1 next-lid max-per-princ max-global))))))
+              (adm-loop grants gheap (put leases lid sl1) p-cnt t-cnt total p2l1 next-lid max-per-princ max-global))))))
       ((AdmReleaseSlot ref lid caller reply)
        (let ((sl (get leases lid)))
          (if (or (null sl) (not (equal (slotlease-owner sl) caller)))
            (progn
              (send reply (AdmRepBool ref nil))
-             (adm-loop grants leases p-cnt t-cnt total p2l next-lid max-per-princ max-global))
+             (adm-loop grants gheap leases p-cnt t-cnt total p2l next-lid max-per-princ max-global))
            (let* ((st (release-one-lease lid leases p-cnt t-cnt total p2l))
                   (t1 (car st))
                   (r1 (cdr st))
@@ -182,14 +294,14 @@
                   (pc1 (car r2))
                   (r3 (cdr r2)))
              (send reply (AdmRepBool ref t))
-             (adm-loop grants l1 pc1 (car r3) t1 (cdr r3) next-lid max-per-princ max-global)))))
+             (adm-loop grants gheap l1 pc1 (car r3) t1 (cdr r3) next-lid max-per-princ max-global)))))
       ((AdmStats ref reply)
        (send reply (AdmRepInt ref total))
-       (adm-loop grants leases p-cnt t-cnt total p2l next-lid max-per-princ max-global))
+       (adm-loop grants gheap leases p-cnt t-cnt total p2l next-lid max-per-princ max-global))
       ((list 'down from _)
        (let ((lids (get-or p2l from nil)))
          (if (null lids)
-           (adm-loop grants leases p-cnt t-cnt total p2l next-lid max-per-princ max-global)
+           (adm-loop grants gheap leases p-cnt t-cnt total p2l next-lid max-per-princ max-global)
            (let* ((st (release-lids-loop lids leases p-cnt t-cnt total (del p2l from)))
                   (t1 (car st))
                   (r1 (cdr st))
@@ -197,14 +309,14 @@
                   (r2 (cdr r1))
                   (pc1 (car r2))
                   (r3 (cdr r2)))
-             (adm-loop grants l1 pc1 (car r3) t1 (cdr r3) next-lid max-per-princ max-global)))))
+             (adm-loop grants gheap l1 pc1 (car r3) t1 (cdr r3) next-lid max-per-princ max-global)))))
       ((AdmStop) t)))
 
   ;; Start the LiveAdmissionController actor with per-principal and global slot caps (each clamped to [1, 268435456]).
   (def live-admission-start ((max-per-princ i64) (max-global i64)) -> (pid AdmCmd) !actors
     (let ((mp (cond ((fx< max-per-princ 1) 1) ((fx> max-per-princ 268435456) 268435456) (t max-per-princ)))
           (mg (cond ((fx< max-global 1) 1) ((fx> max-global 268435456) 268435456) (t max-global))))
-      (spawn (lambda () (adm-loop (map) (map) (map) (map) 0 (map) 1 mp mg)) nil)))
+      (spawn (lambda () (adm-loop (map) (grant-heap-empty) (map) (map) (map) 0 (map) 1 mp mg)) nil)))
 
   ;; Mint an AttachGrant into the controller, purging grants expired at now-u first (req-ID matched reply).
   (def live-admission-mint ((adm (pid AdmCmd)) (g live/AttachGrant) (now-u i64)) -> bool (!io !actors)

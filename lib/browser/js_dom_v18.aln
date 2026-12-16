@@ -250,16 +250,11 @@
   (def v18-headers-get ((h HeadersV18) (name str)) -> str
     (get-or (headersv18-entries h) (bytes-ascii-downcase name) ""))
 
-  (def- rebuild-map-without ((m (map str str)) (ks (list str)) (drop str) (acc (map str str))) -> (map str str)
-    (if (null ks) acc
-      (let ((k (car ks)))
-        (rebuild-map-without m (cdr ks) drop (if (equal k drop) acc (put acc k (get m k)))))))
-
+  ;; Remove header `name` (case-insensitive) from `h` in O(1) via direct HAMT delete.
   (def v18-headers-delete ((h HeadersV18) (name str)) -> HeadersV18
-    (let* ((lo (bytes-ascii-downcase name))
-           (es (headersv18-entries h))
-           (ks (map-keys es)))
-      (make-headersv18 (rebuild-map-without es ks lo (map)))))
+    (let ((lo (bytes-ascii-downcase name))
+          (es (headersv18-entries h)))
+      (if (has es lo) (make-headersv18 (del es lo)) h)))
 
   ;; --- FormData (bounded 128 entries / 1 MiB, percent-encoded serializer) ---
 
@@ -370,7 +365,7 @@
         st
         (let* ((old-cost (fx+ (fx+ (len k) (len (get es k))) (V18-STORAGE-FRAME-BYTES)))
                (nb (let ((d (fx- (storageisov18-bytes st) old-cost))) (if (fx< d 0) 0 d))))
-          (make-storageisov18 (storageisov18-key st) (rebuild-map-without es (map-keys es) k (map)) nb)))))
+          (make-storageisov18 (storageisov18-key st) (del es k) nb)))))
 
   (def v18-storage-clear ((st StorageIsoV18)) -> StorageIsoV18
     (make-storageisov18 (storageisov18-key st) (map) 0))

@@ -641,7 +641,7 @@
   ;; Return map of top-level `SLet nm TMask` in `ss` (`nm -> 32|64`) that can stay purely in XMM (zero GPR round-trip).
   (def find-xmm-mask-vars ((ss (list ir/Stmt))) -> (map str i64)
     (let ((c0 (collect-xmm-mask-cands ss (map) (map))))
-      (if (null (map-keys c0)) c0 (disqualify-stmts ss nil c0))))
+      (if (fx= (len c0) 0) c0 (disqualify-stmts ss nil c0))))
 
   ;; ---- Slot Aliasing, Dying-Register Reuse & Dest-Coalescing Helpers ----
 

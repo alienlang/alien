@@ -453,9 +453,9 @@
   ;; Verify exact 1/2-code-point prefix postings bijection and static-rank top-200 optimality on validated `sg`.
   (def search-seg-pref12-ok-p ((sg SearchSeg) (rk StaticRankSpec)) -> bool
     (let* ((pm (searchseg-pref12-postings sg)) (tm (searchseg-pref12-top200 sg))
-           (np12 (len (map-keys pm))) (tvec (searchseg-terms sg))
+           (np12 (len pm)) (tvec (searchseg-terms sg))
            (nt (vec-len tvec)) (dvec (searchseg-docs sg)) (nd (vec-len dvec)))
-      (and (fx= (len (map-keys tm)) np12)
+      (and (fx= (len tm) np12)
            (if (fx= nt 0) (fx= np12 0) (fx> np12 0))
            (pref12-stream-ok tvec (searchseg-postings sg) dvec rk 0 nt nd pm tm np12 nil (map) nil (map) 0))))
 
@@ -488,7 +488,7 @@
                          (has-prev bool) (prev-tm str) (adj-seen i64)
                          (ord-ts (map i64 (map str bool)))) -> bool
     (if (fx>= ti nt)
-      (and (fx= adj-seen (len (map-keys adj-m))) (su/reopen-dtvec-ok dtvec 0 nd ord-ts))
+      (and (fx= adj-seen (len adj-m)) (su/reopen-dtvec-ok dtvec 0 nd ord-ts))
       (let* ((tm (vec-ref tvec ti))
              (pv (vec-ref pvec ti))
              (df (vec-len pv)))
@@ -541,22 +541,25 @@
 
   ;; Validate all reopened segments (full structural integrity + pref12/top200 + unique seg-ids & live PKs).
   (def- reopen-segs-loop ((segs (list SearchSeg)) (nf i64) (rk StaticRankSpec) (next-seg-id i64)
-                          (seen-sids (map i64 bool)) (seen-pks (map i64 bool)) (live-n i64) (sums (vec i64)))
-      -> (values bool i64 (vec i64))
+                          (seen-sids (map i64 bool)) (seen-pks (map i64 bool)) (live-n i64) (sums (vec i64))) -> (values bool i64 (vec i64))
     (if (null segs)
       (values t live-n sums)
-      (let* ((sg (car segs)) (sid (searchseg-seg-id sg)))
+      (let* ((sg (car segs))
+             (sid (searchseg-seg-id sg)))
         (match sg
           ((SegMapped mb)
-           (let* ((att (mappedsegbox-att mb)) (v (sa/searchsegattached-view att)))
-             (if (or (not (su/int-in-range-p sid 1 (fx- next-seg-id 1))) (has seen-sids sid)
+            (let* ((att (mappedsegbox-att mb))
+                   (v (sa/searchsegattached-view att)))
+              (cond
+                ((or (not (su/int-in-range-p sid 1 (fx- next-seg-id 1))) (has seen-sids sid)
                      (not (fx= (sa/searchsegview-nfields v) nf))
                      (not (eq (sa/searchsegview-rank-has-col v) (staticrankspec-has-col rk)))
                      (and (staticrankspec-has-col rk)
                           (not (eq (sa/searchsegview-rank-desc v) (staticrankspec-desc rk)))))
-               (values nil live-n sums)
-               (if (and (null (cdr segs)) (fx= live-n 0))
-                 (sa/mseg-reopen-stats-single att nf)
+                 (values nil live-n sums))
+                ((and (null (cdr segs)) (fx= live-n 0))
+                 (sa/mseg-reopen-stats-single att nf))
+                (t
                  (bind (ok seen-pks1 live-n1 sums1) (sa/mseg-reopen-stats att nf seen-pks live-n sums)
                    (if (not ok)
                      (values nil live-n sums)
@@ -568,7 +571,7 @@
                   (adj-m (searchseg-term-del-adj sg)) (nd (vec-len dvec)) (nt (vec-len tvec)))
              (if (or (not (su/int-in-range-p sid 1 (fx- next-seg-id 1)))
                      (has seen-sids sid) (fx< nd 1) (not (fx= (vec-len dtvec) nd))
-                     (not (fx= (len (map-keys p2o)) nd)) (not (fx= nt (vec-len pvec)))
+                     (not (fx= (len p2o) nd)) (not (fx= nt (vec-len pvec)))
                      (not (su/del-keys-ok-p (map-keys del-m) nd))
                      (not (reopen-terms-ok tvec pvec dtvec 0 nt nd nf (fx- (fxshl 1 nf) 1) del-m adj-m nil "" 0 (map))))
                (values nil live-n sums)
@@ -627,7 +630,7 @@
       nil
       (match (car segs)
         ((SegMapped mb)
-         (if (not (null (map-keys (mappedsegbox-del mb)))) t (segs-have-unpersisted-p (cdr segs))))
+         (if (fx> (len (mappedsegbox-del mb)) 0) t (segs-have-unpersisted-p (cdr segs))))
         (_ t))))
 
   ;; True iff idx has persisted SegMapped segments AND unpersisted delta docs or dirty overlay deletes.
@@ -906,8 +909,8 @@
            (dvec (fill-doc-vec bds 0 (vec-make nd dummy-de)))
            (dtvec (fill-dt-vec bds 0 (vec-make nd nil))))
       (bind (p2o tmap pmap) (build-seg-maps-loop bds 0 nf (map) (map) (map))
-        (let* ((sorted-ts (su/sort-strs (map-keys tmap)))
-               (nt (len sorted-ts))
+        (let* ((sorted-ts (map-keys tmap))
+               (nt (len tmap))
                (tvec (su/fill-terms-vec sorted-ts 0 (vec-make nt "")))
                (pvec (fill-postings-vec sorted-ts 0 tmap (vec-make nt (vec-make 0 dummy-p)) dummy-p))
                (p-asc (su/rev-pref-map (map-keys pmap) pmap (map)))
@@ -1010,7 +1013,7 @@
     (match sg
       ((SegCompact bx) (sv/compactseg-live-n (compactsegbox-cs bx)))
       ((SegMapped mb) (sa/mseg-live-count (mappedsegbox-att mb) (mappedsegbox-del mb)))
-      ((SegMat m) (fx- (vec-len (searchsegmat-docs m)) (len (map-keys (searchsegmat-deleted m)))))))
+      ((SegMat m) (fx- (vec-len (searchsegmat-docs m)) (len (searchsegmat-deleted m))))))
 
   ;; Sum conservative upper-bound `ADMF` term-block & posting bytes across terms [ti..nt) (100% tail-recursive).
   (def- seg-terms-bytes-upper ((tvec (vec str)) (pvec (vec (vec Posting))) (ti i64) (nt i64) (nf i64) (acc i64))
@@ -1054,7 +1057,7 @@
              (np12 (match sg
                      ((SegCompact bx) (sv/compactseg-np12 (compactsegbox-cs bx)))
                      ((SegMapped mb) (sa/searchsegview-pref12-count (sa/searchsegattached-view (mappedsegbox-att mb))))
-                     ((SegMat m) (len (map-keys (searchsegmat-pref12-postings m))))))
+                     ((SegMat m) (len (searchsegmat-pref12-postings m)))))
              (sb (if (fx= ln 0) 0 (seg-admf-payload-upper sg nf))))
         (if (or (fx= ln 0)
                 (and (fx<= (fx+ acc-n ln) max-docs)

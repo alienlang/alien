@@ -432,7 +432,7 @@
                      (tvec (srch/searchseg-terms sg)) (pvec (srch/searchseg-postings sg)) (nt (vec-len tvec))
                      (nb (if (fx= nt 0) 0 (fx/ (fx+ nt (fx- (ADMF-BLOCK-SIZE) 1)) (ADMF-BLOCK-SIZE))))
                      (pm (srch/searchseg-pref12-postings sg)) (tm (srch/searchseg-pref12-top200 sg))
-                     (pks (su/sort-strs (map-keys pm))) (np12 (len pks)) (max-mask (fx- (fxshl 1 nf) 1)))
+                     (pks (map-keys pm)) (np12 (len pm)) (max-mask (fx- (fxshl 1 nf) 1)))
                 (cond
                   ((or (not (u60-ok-p tid)) (not (u60-ok-p dver)) (not (su/int-in-range-p sid 1 (U60-MAX)))
                        (fx< nd 1) (fx> nd (ADMF-MAX-DOCS)) (not (fx= nt (vec-len pvec)))
@@ -568,7 +568,7 @@
                               (del-m (map i64 bool)) (adj-m (map str i64)) (has-prev bool) (prev-tm str)
                               (seen i64)) -> bool
     (if (fx>= ti nt)
-      (fx= seen (len (map-keys adj-m)))
+      (fx= seen (len adj-m))
       (let* ((tm (vec-ref tvec ti)) (pv (vec-ref pvec ti)))
         (if (or (fx<= (len tm) 0) (and has-prev (fx<= (su/str-cmp tm prev-tm) 0)))
           nil
@@ -590,7 +590,7 @@
   (def- del-adjs-match-cseg-p ((cs sv/CompactSeg) (ti i64) (nt i64) (del-m (map i64 bool))
                                (adj-m (map str i64)) (seen i64)) -> bool
     (if (fx>= ti nt)
-      (fx= seen (len (map-keys adj-m)))
+      (fx= seen (len adj-m))
       (let* ((tm (vec-ref (sv/compactseg-terms cs) ti))
              (po (sv/compactseg-post-off cs))
              (dc (count-del-cseg-slice (sv/compactseg-post-ords cs) (i32-vec-ref po ti)
@@ -642,7 +642,7 @@
                 (not (del-keys-valid-p (map-keys del-m) nd)))
           (res/Err (sa/SsegBadDel))
           (bind (dcnt s-bm) (encode-bitmap! del-m 0 bbytes nd 0 (strbuf-new bbytes))
-            (let* ((raw-aks (map-keys adj-m)) (acnt (len raw-aks)) (aks (su/sort-strs raw-aks)))
+            (let* ((aks (map-keys adj-m)) (acnt (len adj-m)))
               (if (or (and (fx= dcnt 0) (fx> acnt 0)) (fx> acnt (ADMF-MAX-TERMS))
                       (not (del-adjs-ok-p aks adj-m dcnt))
                       (not (del-adjs-complete-p sg nd del-m adj-m dcnt aks)))

@@ -258,17 +258,28 @@
     (timbre f64)
     (pressure f64))
 
-  ;; MPE/UMP allocator state (polyphonic slots, Lower/Upper MPE zone widths, per-channel expression defaults).
-  (struct MpeAlloc
-    (slots (list MpeSlot))
+  ;; Internal representation of MPE/UMP allocator with O(1) slot/channel/free/age indexing.
+  (struct MpeAllocRep
+    (slots (pvec MpeSlot))
     (n-voices i64)
     (clock i64)
     (lower-members i64)
     (upper-members i64)
-    (chan-bend (list f64))
-    (chan-timbre (list f64))
-    (chan-pressure (list f64))
-    (rollovers i64))
+    (chan-bend f64-vec)
+    (chan-timbre f64-vec)
+    (chan-pressure f64-vec)
+    (rollovers i64)
+    (active-by-key (map i64 i64))
+    (free0 i64)
+    (free1 i64)
+    (free2 i64)
+    (age-front (list (pair i64 i64)))
+    (age-back (list (pair i64 i64)))
+    (age-qlen i64)
+    (fast-ok bool))
+
+  ;; MPE/UMP allocator state (polyphonic slots, Lower/Upper MPE zone widths, per-channel expression defaults).
+  (type MpeAlloc MpeAllocRep)
 
   ;; Internal voice pipeline commands stamped with slot generation at translation time.
   (data VoiceCmd
@@ -277,14 +288,110 @@
     (VoiceMod (slot i64) (gen i64) (bend f64) (timbre f64) (pressure f64))
     (VoiceResetAll))
 
-  ;; Build `n` inactive zeroed `MpeSlot`s.
-  (def- make-empty-slots ((n i64) (acc (list MpeSlot))) -> (list MpeSlot)
-    (if (fx<= n 0) acc
-      (make-empty-slots (fx- n 1) (cons (make-mpeslot nil 0 0 -1 0.0 0 0 0.0 0.0 0.0) acc))))
+  ;; Pack valid `(group, ch, note)` (`0..15`, `0..15`, `0..127`) into a unique 15-bit integer key.
+  (def- mpe-key ((g i64) (c i64) (n i64)) -> i64
+    (fxor (fxshl g 11) (fxor (fxshl c 7) n)))
 
-  ;; Build a list of `n` identical `f64` values.
-  (def- make-f64-list ((n i64) (v f64) (acc (list f64))) -> (list f64)
-    (if (fx<= n 0) acc (make-f64-list (fx- n 1) v (cons v acc))))
+  ;; Build low `k`-bit mask `(1 << k) - 1` for `0 <= k <= 50`.
+  (def- low-mask50 ((k i64)) -> i64
+    (if (fx<= k 0) 0 (fx- (fxshl 1 k) 1)))
+
+  ;; Initial free-slot bitmask word 0 (slots `0..49`) for `nv` slots.
+  (def- init-free0 ((nv i64)) -> i64
+    (low-mask50 (if (fx> nv 50) 50 nv)))
+
+  ;; Initial free-slot bitmask word 1 (slots `50..99`) for `nv` slots.
+  (def- init-free1 ((nv i64)) -> i64
+    (low-mask50 (cond ((fx<= nv 50) 0) ((fx> nv 100) 50) (t (fx- nv 50)))))
+
+  ;; Initial free-slot bitmask word 2 (slots `100..127`) for `nv` slots.
+  (def- init-free2 ((nv i64)) -> i64
+    (low-mask50 (if (fx<= nv 100) 0 (fx- nv 100))))
+
+  ;; Lowest set free-slot index across the 3-word bitmask, or `-1` if all slots are active.
+  (def- first-free-bit ((f0 i64) (f1 i64) (f2 i64)) -> i64
+    (cond
+      ((not (fx= f0 0)) (i64-ctz f0))
+      ((not (fx= f1 0)) (fx+ 50 (i64-ctz f1)))
+      ((not (fx= f2 0)) (fx+ 100 (i64-ctz f2)))
+      (t -1)))
+
+  ;; Clear free bit for slot index `i` (`0..127`) in the 3-word free mask.
+  (def- free-clear-bit ((f0 i64) (f1 i64) (f2 i64) (i i64)) -> (values i64 i64 i64)
+    (cond
+      ((or (fx< i 0) (fx>= i 128)) (values f0 f1 f2))
+      ((fx< i 50) (values (fxand f0 (fxxor 1125899906842623 (fxshl 1 i))) f1 f2))
+      ((fx< i 100) (values f0 (fxand f1 (fxxor 1125899906842623 (fxshl 1 (fx- i 50)))) f2))
+      (t (values f0 f1 (fxand f2 (fxxor 1125899906842623 (fxshl 1 (fx- i 100))))))))
+
+  ;; Set free bit for slot index `i` (`0..127`) in the 3-word free mask.
+  (def- free-set-bit ((f0 i64) (f1 i64) (f2 i64) (i i64)) -> (values i64 i64 i64)
+    (cond
+      ((or (fx< i 0) (fx>= i 128)) (values f0 f1 f2))
+      ((fx< i 50) (values (fxor f0 (fxshl 1 i)) f1 f2))
+      ((fx< i 100) (values f0 (fxor f1 (fxshl 1 (fx- i 50))) f2))
+      (t (values f0 f1 (fxor f2 (fxshl 1 (fx- i 100)))))))
+
+  ;; Build a persistent vector of `n` inactive zeroed `MpeSlot`s.
+  (def- make-empty-slot-pvec ((n i64) (z MpeSlot) (acc (pvec MpeSlot))) -> (pvec MpeSlot)
+    (if (fx<= n 0) acc (make-empty-slot-pvec (fx- n 1) z (pvec-push acc z))))
+
+  ;; Convert a list of `MpeSlot`s into a persistent vector preserving order.
+  (def- slot-list-to-pvec ((ss (list MpeSlot)) (acc (pvec MpeSlot))) -> (pvec MpeSlot)
+    (if (null ss) acc (slot-list-to-pvec (cdr ss) (pvec-push acc (car ss)))))
+
+  ;; Convert a persistent vector of `MpeSlot`s back into a list preserving order.
+  (def- pvec-to-slot-list ((pv (pvec MpeSlot)) (i i64) (acc (list MpeSlot))) -> (list MpeSlot)
+    (if (fx< i 0) acc (pvec-to-slot-list pv (fx- i 1) (cons (pvec-ref pv i) acc))))
+
+  ;; Copy an `f64` list into an affine `!f64-vec` in-place.
+  (def- fill-f64-vec ((xs (list f64)) (i i64) (v !f64-vec)) -> f64-vec
+    (if (null xs) v (fill-f64-vec (cdr xs) (fx+ i 1) (f64-vec-set v i (car xs)))))
+
+  ;; Convert an `f64` list into an `f64-vec` preserving exact length.
+  (def- f64-list-to-vec ((xs (list f64))) -> f64-vec
+    (let ((n (len xs)))
+      (if (fx= n 0) (f64-vec-make 0 0.0) (fill-f64-vec xs 0 (f64-vec-make n 0.0)))))
+
+  ;; True when any slot in `pv[i..n)` is currently active.
+  (def- any-active-pvec ((pv (pvec MpeSlot)) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((mpeslot-active (pvec-ref pv i)) t)
+      (t (any-active-pvec pv (fx+ i 1) n))))
+
+  ;; Construct an `MpeAlloc` from raw list fields (100% API compatible with legacy struct constructor).
+  (def make-mpealloc ((slots (list MpeSlot)) (n-voices i64) (clock i64) (lower-members i64) (upper-members i64)
+                      (chan-bend (list f64)) (chan-timbre (list f64)) (chan-pressure (list f64)) (rollovers i64))
+      -> MpeAlloc
+    (let* ((pv (slot-list-to-pvec slots (pvec-empty)))
+           (nv (pvec-len pv))
+           (fast (and (fx<= nv 128) (not (any-active-pvec pv 0 nv)))))
+      (make-mpeallocrep pv n-voices clock lower-members upper-members
+                        (f64-list-to-vec chan-bend) (f64-list-to-vec chan-timbre) (f64-list-to-vec chan-pressure)
+                        rollovers (map)
+                        (if fast (init-free0 nv) 0) (if fast (init-free1 nv) 0) (if fast (init-free2 nv) 0)
+                        nil nil 0 fast)))
+
+  ;; Return the allocator's voice slots as an ordered list.
+  (def mpealloc-slots ((st MpeAlloc)) -> (list MpeSlot)
+    (let ((pv (mpeallocrep-slots st)))
+      (pvec-to-slot-list pv (fx- (pvec-len pv) 1) nil)))
+
+  ;; Return configured voice count of `st`.
+  (def mpealloc-n-voices ((st MpeAlloc)) -> i64 (mpeallocrep-n-voices st))
+
+  ;; Return monotonic allocation clock of `st`.
+  (def mpealloc-clock ((st MpeAlloc)) -> i64 (mpeallocrep-clock st))
+
+  ;; Return Lower Zone member channel count of `st`.
+  (def mpealloc-lower-members ((st MpeAlloc)) -> i64 (mpeallocrep-lower-members st))
+
+  ;; Return Upper Zone member channel count of `st`.
+  (def mpealloc-upper-members ((st MpeAlloc)) -> i64 (mpeallocrep-upper-members st))
+
+  ;; Return generation rollover reset count of `st`.
+  (def mpealloc-rollovers ((st MpeAlloc)) -> i64 (mpeallocrep-rollovers st))
 
   ;; True when f64 `x` is finite (not NaN or +/-Inf).
   (def- finite-p ((x f64)) -> bool (f64= (f64- x x) 0.0))
@@ -293,15 +400,26 @@
   (def- clamp-f64 ((x f64) (lo f64) (hi f64) (fb f64)) -> f64
     (cond ((not (finite-p x)) fb) ((f64< x lo) lo) ((f64> x hi) hi) (t x)))
 
-  ;; Compute expression table index for `(group, ch)`: 256-entry `(g*16+c)` when full, else 16-entry `c` fallback.
-  (def- chan-expr-idx ((xs (list f64)) (g i64) (c i64)) -> i64
-    (if (fx>= (len xs) 256) (fx+ (fx* g 16) c) c))
+  ;; O(1) expression table lookup for `(group, ch)`: 256-entry `(g*16+c)` when full, else `c` fallback.
+  (def- chan-expr-get ((v f64-vec) (g i64) (c i64)) -> f64
+    (let* ((vl (f64-vec-len v))
+           (idx (if (fx>= vl 256) (fx+ (fxshl g 4) c) c)))
+      (if (and (fx>= idx 0) (fx< idx vl)) (f64-vec-ref v idx) 0.0)))
+
+  ;; O(1) expression table update for `(group, ch)` (no-op if index is out of bounds on a short forged vector).
+  (def- chan-expr-set ((v f64-vec) (g i64) (c i64) (val f64)) -> f64-vec
+    (let* ((vl (f64-vec-len v))
+           (idx (if (fx>= vl 256) (fx+ (fxshl g 4) c) c)))
+      (if (and (fx>= idx 0) (fx< idx vl)) (f64-vec-set v idx val) v)))
 
   ;; Initialize an `n-voices` MPE/UMP voice allocator (capped to `[1, 128]`, default Lower Zone = 15 member channels `1..15`).
   (def mpe-init ((n-voices i64)) -> MpeAlloc
-    (let ((nv (cond ((fx< n-voices 1) 1) ((fx> n-voices 128) 128) (t n-voices))))
-      (make-mpealloc (make-empty-slots nv nil) nv 0 15 0
-                     (make-f64-list 256 0.0 nil) (make-f64-list 256 0.0 nil) (make-f64-list 256 0.0 nil) 0)))
+    (let* ((nv (cond ((fx< n-voices 1) 1) ((fx> n-voices 128) 128) (t n-voices)))
+           (z (make-mpeslot nil 0 0 -1 0.0 0 0 0.0 0.0 0.0))
+           (z256 (f64-vec-make 256 0.0)))
+      (make-mpeallocrep (make-empty-slot-pvec nv z (pvec-empty)) nv 0 15 0
+                        z256 z256 z256 0 (map)
+                        (init-free0 nv) (init-free1 nv) (init-free2 nv) nil nil 0 t)))
 
   ;; Configure MPE Lower Zone (`1..lower`) and Upper Zone (`15-upper..14`) member channel counts (non-overlapping, >= 0).
   (def mpe-set-zones ((st MpeAlloc) (lower i64) (upper i64)) -> MpeAlloc
@@ -318,135 +436,186 @@
                ((fx< upper 0) 0)
                ((fx> upper max-hi) max-hi)
                (t upper))))
-      (make-mpealloc (mpealloc-slots st) (mpealloc-n-voices st) (mpealloc-clock st) lo hi
-                     (mpealloc-chan-bend st) (mpealloc-chan-timbre st) (mpealloc-chan-pressure st)
-                     (mpealloc-rollovers st))))
+      (make-mpeallocrep (mpeallocrep-slots st) (mpeallocrep-n-voices st) (mpeallocrep-clock st) lo hi
+                        (mpeallocrep-chan-bend st) (mpeallocrep-chan-timbre st) (mpeallocrep-chan-pressure st)
+                        (mpeallocrep-rollovers st) (mpeallocrep-active-by-key st)
+                        (mpeallocrep-free0 st) (mpeallocrep-free1 st) (mpeallocrep-free2 st)
+                        (mpeallocrep-age-front st) (mpeallocrep-age-back st) (mpeallocrep-age-qlen st)
+                        (mpeallocrep-fast-ok st))))
 
   ;; True when channel `ch` (`0..15`) is an MPE Lower or Upper Zone member channel.
   (def mpe-is-member-channel ((st MpeAlloc) (ch i64)) -> bool
-    (let ((lo (mpealloc-lower-members st)) (hi (mpealloc-upper-members st)))
+    (let ((lo (mpeallocrep-lower-members st)) (hi (mpeallocrep-upper-members st)))
       (or (and (fx> lo 0) (fx>= ch 1) (fx<= ch lo))
           (and (fx> hi 0) (fx>= ch (fx- 15 hi)) (fx<= ch 14)))))
 
-  ;; Read `i`-th element of an `f64` list (0.0 if out of range).
-  (def- list-f64-at ((xs (list f64)) (i i64)) -> f64
-    (cond ((null xs) 0.0) ((fx<= i 0) (car xs)) (t (list-f64-at (cdr xs) (fx- i 1)))))
-
-  ;; Tail-recursively prepend reversed prefix `pre` onto `tail` for `f64` lists.
-  (def- rev-app-f64 ((pre (list f64)) (tail (list f64))) -> (list f64)
-    (if (null pre) tail (rev-app-f64 (cdr pre) (cons (car pre) tail))))
-
-  ;; Tail-recursive loop replacing `i`-th element of an `f64` list with `v`.
-  (def- list-f64-set-loop ((xs (list f64)) (i i64) (v f64) (pre (list f64))) -> (list f64)
-    (cond ((null xs) (reverse pre))
-          ((fx= i 0) (rev-app-f64 pre (cons v (cdr xs))))
-          (t (list-f64-set-loop (cdr xs) (fx- i 1) v (cons (car xs) pre)))))
-
-  ;; Replace `i`-th element of an `f64` list with `v`.
-  (def- list-f64-set ((xs (list f64)) (i i64) (v f64)) -> (list f64)
-    (list-f64-set-loop xs i v nil))
-
-  ;; Read slot `idx` from `st`, or `nil` if out of range.
+  ;; Read slot `idx` from `st` in O(1), or `nil` if out of range.
   (def mpe-slot-at ((st MpeAlloc) (idx i64)) -> (? MpeSlot)
-    (slot-at-loop (mpealloc-slots st) idx))
+    (let ((pv (mpeallocrep-slots st)))
+      (if (and (fx>= idx 0) (fx< idx (pvec-len pv))) (pvec-ref pv idx) nil)))
 
-  ;; Tail-recursive list index lookup for `MpeSlot`.
-  (def- slot-at-loop ((ss (list MpeSlot)) (i i64)) -> (? MpeSlot)
-    (cond ((null ss) nil) ((fx< i 0) nil) ((fx= i 0) (car ss)) (t (slot-at-loop (cdr ss) (fx- i 1)))))
-
-  ;; Tail-recursively prepend reversed prefix `pre` onto `tail` for `MpeSlot` lists.
-  (def- rev-app-slots ((pre (list MpeSlot)) (tail (list MpeSlot))) -> (list MpeSlot)
-    (if (null pre) tail (rev-app-slots (cdr pre) (cons (car pre) tail))))
-
-  ;; Tail-recursive loop replacing slot `idx` in `ss` with `ns`.
-  (def- slot-set-at-loop ((ss (list MpeSlot)) (idx i64) (ns MpeSlot) (pre (list MpeSlot))) -> (list MpeSlot)
-    (cond ((null ss) (reverse pre))
-          ((fx= idx 0) (rev-app-slots pre (cons ns (cdr ss))))
-          (t (slot-set-at-loop (cdr ss) (fx- idx 1) ns (cons (car ss) pre)))))
-
-  ;; Replace slot `idx` in `ss` with `ns`.
-  (def- slot-set-at ((ss (list MpeSlot)) (idx i64) (ns MpeSlot)) -> (list MpeSlot)
-    (slot-set-at-loop ss idx ns nil))
-
-  ;; Find active slot index matching composite key `(group, channel, note)`, or `-1` if absent.
-  (def mpe-find-voice ((st MpeAlloc) (group i64) (ch i64) (note i64)) -> i64
-    (find-key-loop (mpealloc-slots st) group ch note 0))
-
-  ;; Scan slots for active composite `(group, channel, note)`.
-  (def- find-key-loop ((ss (list MpeSlot)) (g i64) (ch i64) (note i64) (i i64)) -> i64
-    (if (null ss) -1
-      (let ((s (car ss)))
+  ;; Fallback scan over `pvec` slots for active composite `(group, channel, note)`.
+  (def- find-key-pvec ((pv (pvec MpeSlot)) (g i64) (ch i64) (note i64) (i i64) (n i64)) -> i64
+    (if (fx>= i n) -1
+      (let ((s (pvec-ref pv i)))
         (if (and (mpeslot-active s) (fx= (mpeslot-group s) g) (fx= (mpeslot-channel s) ch) (fx= (mpeslot-note s) note))
           i
-          (find-key-loop (cdr ss) g ch note (fx+ i 1))))))
+          (find-key-pvec pv g ch note (fx+ i 1) n)))))
 
-  ;; Find first inactive slot index, or `-1`.
-  (def- find-free-loop ((ss (list MpeSlot)) (i i64)) -> i64
+  ;; Find active slot index matching composite key `(group, channel, note)` in O(1), or `-1` if absent.
+  (def mpe-find-voice ((st MpeAlloc) (group i64) (ch i64) (note i64)) -> i64
+    (if (mpeallocrep-fast-ok st)
+      (if (and (fx>= group 0) (fx<= group 15) (fx>= ch 0) (fx<= ch 15) (fx>= note 0) (fx<= note 127))
+        (map-get-or (mpeallocrep-active-by-key st) (mpe-key group ch note) -1)
+        -1)
+      (let ((pv (mpeallocrep-slots st)))
+        (find-key-pvec pv group ch note 0 (pvec-len pv)))))
+
+  ;; Fallback scan for first inactive slot index in `pv[i..n)`, or `-1`.
+  (def- find-free-pvec ((pv (pvec MpeSlot)) (i i64) (n i64)) -> i64
     (cond
-      ((null ss) -1)
-      ((not (mpeslot-active (car ss))) i)
-      (t (find-free-loop (cdr ss) (fx+ i 1)))))
+      ((fx>= i n) -1)
+      ((not (mpeslot-active (pvec-ref pv i))) i)
+      (t (find-free-pvec pv (fx+ i 1) n))))
 
-  ;; Find oldest active slot index (minimum `age`) for voice stealing.
-  (def- find-oldest-loop ((ss (list MpeSlot)) (i i64) (best-i i64) (best-age i64)) -> i64
-    (if (null ss) best-i
-      (let ((a (mpeslot-age (car ss))))
+  ;; Fallback scan for oldest slot index (minimum `age`, lowest index on tie) in `pv[i..n)`.
+  (def- find-oldest-pvec-loop ((pv (pvec MpeSlot)) (i i64) (n i64) (best-i i64) (best-age i64)) -> i64
+    (if (fx>= i n) best-i
+      (let ((a (mpeslot-age (pvec-ref pv i))))
         (if (fx< a best-age)
-          (find-oldest-loop (cdr ss) (fx+ i 1) i a)
-          (find-oldest-loop (cdr ss) (fx+ i 1) best-i best-age)))))
+          (find-oldest-pvec-loop pv (fx+ i 1) n i a)
+          (find-oldest-pvec-loop pv (fx+ i 1) n best-i best-age)))))
 
-  ;; Select slot for `(group, ch, note)`: existing matching voice -> first free slot -> oldest active steal.
-  (def- pick-mpe-slot ((st MpeAlloc) (g i64) (ch i64) (note i64)) -> i64
-    (let ((ex (mpe-find-voice st g ch note)))
-      (if (fx>= ex 0) ex
-        (let ((fr (find-free-loop (mpealloc-slots st) 0)))
-          (if (fx>= fr 0) fr
-            (let ((ss (mpealloc-slots st)))
-              (if (null ss) 0 (find-oldest-loop (cdr ss) 1 0 (mpeslot-age (car ss))))))))))
+  ;; Fallback oldest-slot selector over `pv`.
+  (def- find-oldest-pvec ((pv (pvec MpeSlot))) -> i64
+    (let ((n (pvec-len pv)))
+      (if (fx= n 0) 0 (find-oldest-pvec-loop pv 1 n 0 (mpeslot-age (pvec-ref pv 0))))))
+
+  ;; Pop oldest still-live `(slot . stamped-age)` entry from Okasaki FIFO queue (amortized O(1)).
+  (def- pop-oldest-active ((pv (pvec MpeSlot)) (front (list (pair i64 i64)))
+                           (back (list (pair i64 i64))) (qlen i64))
+      -> (values i64 (list (pair i64 i64)) (list (pair i64 i64)) i64)
+    (cond
+      ((null front)
+       (if (null back)
+         (values (find-oldest-pvec pv) nil nil 0)
+         (pop-oldest-active pv (reverse back) nil qlen)))
+      (t
+       (let* ((e (car front))
+              (s (car e))
+              (a (cdr e))
+              (q1 (fx- qlen 1)))
+         (if (and (fx>= s 0) (fx< s (pvec-len pv)))
+           (let ((sl (pvec-ref pv s)))
+             (if (and (mpeslot-active sl) (fx= (mpeslot-age sl) a))
+               (values s (cdr front) back q1)
+               (pop-oldest-active pv (cdr front) back q1)))
+           (pop-oldest-active pv (cdr front) back q1))))))
+
+  ;; Filter live matching `(slot . age)` entries from `xs` in reverse onto `acc`.
+  (def- compact-age-pass ((pv (pvec MpeSlot)) (xs (list (pair i64 i64)))
+                          (acc (list (pair i64 i64))) (cnt i64))
+      -> (values (list (pair i64 i64)) i64)
+    (if (null xs)
+      (values acc cnt)
+      (let* ((e (car xs)) (s (car e)) (a (cdr e)))
+        (if (and (fx>= s 0) (fx< s (pvec-len pv))
+                 (let ((sl (pvec-ref pv s))) (and (mpeslot-active sl) (fx= (mpeslot-age sl) a))))
+          (compact-age-pass pv (cdr xs) (cons e acc) (fx+ cnt 1))
+          (compact-age-pass pv (cdr xs) acc cnt)))))
+
+  ;; Append `(slot-i . nc)` to the age queue, compacting stale entries when `qlen > 4 * nv`.
+  (def- push-age-entry ((pv (pvec MpeSlot)) (front (list (pair i64 i64))) (back (list (pair i64 i64)))
+                        (qlen i64) (slot-i i64) (nc i64))
+      -> (values (list (pair i64 i64)) (list (pair i64 i64)) i64)
+    (let* ((b1 (cons (cons slot-i nc) back))
+           (q1 (fx+ qlen 1))
+           (nv (pvec-len pv))
+           (lim (fxshl (if (fx> nv 1) nv 1) 2)))
+      (if (fx<= q1 lim)
+        (values front b1 q1)
+        (mv-let (r1 c1) (compact-age-pass pv front nil 0)
+          (mv-let (r2 c2) (compact-age-pass pv (reverse b1) r1 c1)
+            (values (reverse r2) nil c2))))))
+
+  ;; Select slot for `(g, c, n)` along with updated age queue state (`O(1)` when `fast-ok`, else `pvec` scan).
+  (def- pick-mpe-slot ((st MpeAlloc) (g i64) (c i64) (n i64))
+      -> (values i64 (list (pair i64 i64)) (list (pair i64 i64)) i64)
+    (let ((pv (mpeallocrep-slots st))
+          (fr (mpeallocrep-age-front st))
+          (bk (mpeallocrep-age-back st))
+          (ql (mpeallocrep-age-qlen st)))
+      (if (mpeallocrep-fast-ok st)
+        (let ((ex (map-get-or (mpeallocrep-active-by-key st) (mpe-key g c n) -1)))
+          (if (fx>= ex 0)
+            (values ex fr bk ql)
+            (let ((fi (first-free-bit (mpeallocrep-free0 st) (mpeallocrep-free1 st) (mpeallocrep-free2 st))))
+              (if (fx>= fi 0)
+                (values fi fr bk ql)
+                (pop-oldest-active pv fr bk ql)))))
+        (let ((ex (find-key-pvec pv g c n 0 (pvec-len pv))))
+          (if (fx>= ex 0)
+            (values ex fr bk ql)
+            (let ((fi (find-free-pvec pv 0 (pvec-len pv))))
+              (values (if (fx>= fi 0) fi (find-oldest-pvec pv)) fr bk ql)))))))
 
   ;; Fail-closed reset of all slots (triggered if any slot generation or clock reaches `2^50`).
   (def- reset-all-slots ((st MpeAlloc)) -> MpeAlloc
-    (let* ((raw-nv (mpealloc-n-voices st))
-           (nv (cond ((fx< raw-nv 1) 1) ((fx> raw-nv 128) 128) (t raw-nv))))
-      (make-mpealloc (make-empty-slots nv nil) nv 0
-                     (mpealloc-lower-members st) (mpealloc-upper-members st)
-                     (make-f64-list 256 0.0 nil) (make-f64-list 256 0.0 nil) (make-f64-list 256 0.0 nil)
-                     (fx+ (mpealloc-rollovers st) 1))))
+    (let* ((raw-nv (mpeallocrep-n-voices st))
+           (nv (cond ((fx< raw-nv 1) 1) ((fx> raw-nv 128) 128) (t raw-nv)))
+           (z (make-mpeslot nil 0 0 -1 0.0 0 0 0.0 0.0 0.0))
+           (z256 (f64-vec-make 256 0.0)))
+      (make-mpeallocrep (make-empty-slot-pvec nv z (pvec-empty)) nv 0
+                        (mpeallocrep-lower-members st) (mpeallocrep-upper-members st)
+                        z256 z256 z256 (fx+ (mpeallocrep-rollovers st) 1) (map)
+                        (init-free0 nv) (init-free1 nv) (init-free2 nv) nil nil 0 t)))
 
   ;; Allocate or steal a slot for `(group, ch, note, vel)` with monotonic generation increment, finite velocity clamp,
   ;; and `2^50` rollover guard on both slot generation and allocator clock.
   (def mpe-note-on ((st MpeAlloc) (group i64) (ch i64) (note i64) (vel f64)) -> (pair MpeAlloc (list VoiceCmd))
     (let* ((g (fxand group 15)) (c (fxand ch 15)) (n (fxand note 127))
-           (v (clamp-f64 vel 0.0 1.0 0.0))
-           (slot-i (pick-mpe-slot st g c n))
-           (old (mpe-slot-at st slot-i)))
-      (if-some (os old)
-        (if (or (fx>= (mpeslot-gen os) (MPE-GEN-LIMIT)) (fx>= (mpealloc-clock st) (MPE-GEN-LIMIT)))
-          ;; Fail-closed rollover guard at `2^50`: reset all voices before allocating cleanly on slot 0.
-          (let* ((rst (reset-all-slots st))
-                 (idx (chan-expr-idx (mpealloc-chan-bend rst) g c))
-                 (b (list-f64-at (mpealloc-chan-bend rst) idx))
-                 (tm (list-f64-at (mpealloc-chan-timbre rst) idx))
-                 (pr (list-f64-at (mpealloc-chan-pressure rst) idx))
-                 (ns (make-mpeslot t g c n v 1 1 b tm pr))
-                 (st2 (make-mpealloc (slot-set-at (mpealloc-slots rst) 0 ns) (mpealloc-n-voices rst) 1
-                                     (mpealloc-lower-members rst) (mpealloc-upper-members rst)
-                                     (mpealloc-chan-bend rst) (mpealloc-chan-timbre rst)
-                                     (mpealloc-chan-pressure rst) (mpealloc-rollovers rst))))
-            (cons st2 (list (VoiceResetAll) (VoiceTrigger 0 1 n v b tm pr))))
-          (let* ((ng (fx+ (mpeslot-gen os) 1))
-                 (nc (fx+ (mpealloc-clock st) 1))
-                 (idx (chan-expr-idx (mpealloc-chan-bend st) g c))
-                 (b (list-f64-at (mpealloc-chan-bend st) idx))
-                 (tm (list-f64-at (mpealloc-chan-timbre st) idx))
-                 (pr (list-f64-at (mpealloc-chan-pressure st) idx))
-                 (ns (make-mpeslot t g c n v ng nc b tm pr))
-                 (st2 (make-mpealloc (slot-set-at (mpealloc-slots st) slot-i ns) (mpealloc-n-voices st) nc
-                                     (mpealloc-lower-members st) (mpealloc-upper-members st)
-                                     (mpealloc-chan-bend st) (mpealloc-chan-timbre st)
-                                     (mpealloc-chan-pressure st) (mpealloc-rollovers st))))
-            (cons st2 (list (VoiceTrigger slot-i ng n v b tm pr)))))
-        (cons st nil))))
+           (v (clamp-f64 vel 0.0 1.0 0.0)))
+      (mv-let (slot-i qf qb ql) (pick-mpe-slot st g c n)
+        (if-some (os (mpe-slot-at st slot-i))
+          (if (or (fx>= (mpeslot-gen os) (MPE-GEN-LIMIT)) (fx>= (mpeallocrep-clock st) (MPE-GEN-LIMIT)))
+            ;; Fail-closed rollover guard at `2^50`: reset all voices before allocating cleanly on slot 0.
+            (let* ((rst (reset-all-slots st))
+                   (ns (make-mpeslot t g c n v 1 1 0.0 0.0 0.0))
+                   (pv2 (pvec-set (mpeallocrep-slots rst) 0 ns))
+                   (ak2 (put (map) (mpe-key g c n) 0)))
+              (mv-let (f0 f1 f2) (free-clear-bit (mpeallocrep-free0 rst) (mpeallocrep-free1 rst) (mpeallocrep-free2 rst) 0)
+                (let ((st2 (make-mpeallocrep pv2 (mpeallocrep-n-voices rst) 1
+                                             (mpeallocrep-lower-members rst) (mpeallocrep-upper-members rst)
+                                             (mpeallocrep-chan-bend rst) (mpeallocrep-chan-timbre rst)
+                                             (mpeallocrep-chan-pressure rst) (mpeallocrep-rollovers rst)
+                                             ak2 f0 f1 f2 (list (cons 0 1)) nil 1 t)))
+                  (cons st2 (list (VoiceResetAll) (VoiceTrigger 0 1 n v 0.0 0.0 0.0))))))
+            (let* ((ng (fx+ (mpeslot-gen os) 1))
+                   (nc (fx+ (mpeallocrep-clock st) 1))
+                   (b (chan-expr-get (mpeallocrep-chan-bend st) g c))
+                   (tm (chan-expr-get (mpeallocrep-chan-timbre st) g c))
+                   (pr (chan-expr-get (mpeallocrep-chan-pressure st) g c))
+                   (ns (make-mpeslot t g c n v ng nc b tm pr))
+                   (pv2 (pvec-set (mpeallocrep-slots st) slot-i ns))
+                   (fast (mpeallocrep-fast-ok st))
+                   (ak0 (mpeallocrep-active-by-key st))
+                   (ak1 (if (and fast (mpeslot-active os))
+                          (del ak0 (mpe-key (mpeslot-group os) (mpeslot-channel os) (mpeslot-note os)))
+                          ak0))
+                   (ak2 (if fast (put ak1 (mpe-key g c n) slot-i) ak1)))
+              (mv-let (f0 f1 f2)
+                      (if fast
+                        (free-clear-bit (mpeallocrep-free0 st) (mpeallocrep-free1 st) (mpeallocrep-free2 st) slot-i)
+                        (values 0 0 0))
+                (mv-let (qf2 qb2 ql2)
+                        (if fast (push-age-entry pv2 qf qb ql slot-i nc) (values nil nil 0))
+                  (let ((st2 (make-mpeallocrep pv2 (mpeallocrep-n-voices st) nc
+                                               (mpeallocrep-lower-members st) (mpeallocrep-upper-members st)
+                                               (mpeallocrep-chan-bend st) (mpeallocrep-chan-timbre st)
+                                               (mpeallocrep-chan-pressure st) (mpeallocrep-rollovers st)
+                                               ak2 f0 f1 f2 qf2 qb2 ql2 fast)))
+                    (cons st2 (list (VoiceTrigger slot-i ng n v b tm pr))))))))
+          (cons st nil)))))
 
   ;; Translate an incoming Note Off for `(group, ch, note)` into a generation-stamped `VoiceRelease(slot, slot.gen)`
   ;; command BEFORE enqueueing to the audio pipeline (returns `nil` when no matching voice is active).
@@ -466,59 +635,69 @@
          (if (and (mpeslot-active s) (fx= (mpeslot-gen s) sgen))
            (let* ((ns (make-mpeslot nil (mpeslot-group s) (mpeslot-channel s) -1 0.0
                                     (mpeslot-gen s) (mpeslot-age s) 0.0 0.0 0.0))
-                  (st2 (make-mpealloc (slot-set-at (mpealloc-slots st) idx ns) (mpealloc-n-voices st)
-                                      (mpealloc-clock st) (mpealloc-lower-members st) (mpealloc-upper-members st)
-                                      (mpealloc-chan-bend st) (mpealloc-chan-timbre st)
-                                      (mpealloc-chan-pressure st) (mpealloc-rollovers st))))
-             (cons st2 t))
+                  (pv2 (pvec-set (mpeallocrep-slots st) idx ns))
+                  (fast (mpeallocrep-fast-ok st))
+                  (ak2 (if fast
+                         (del (mpeallocrep-active-by-key st)
+                              (mpe-key (mpeslot-group s) (mpeslot-channel s) (mpeslot-note s)))
+                         (mpeallocrep-active-by-key st))))
+             (mv-let (f0 f1 f2)
+                     (if fast
+                       (free-set-bit (mpeallocrep-free0 st) (mpeallocrep-free1 st) (mpeallocrep-free2 st) idx)
+                       (values 0 0 0))
+               (let ((st2 (make-mpeallocrep pv2 (mpeallocrep-n-voices st)
+                                            (mpeallocrep-clock st) (mpeallocrep-lower-members st)
+                                            (mpeallocrep-upper-members st) (mpeallocrep-chan-bend st)
+                                            (mpeallocrep-chan-timbre st) (mpeallocrep-chan-pressure st)
+                                            (mpeallocrep-rollovers st) ak2 f0 f1 f2
+                                            (mpeallocrep-age-front st) (mpeallocrep-age-back st)
+                                            (mpeallocrep-age-qlen st) fast)))
+                 (cons st2 t))))
            (cons st nil))
          (cons st nil)))
       (_ (cons st nil))))
 
-  ;; Release all active voices on `(group, ch)` (`CC123` All Notes Off), returning stamped releases.
-  (def- release-chan-loop ((ss (list MpeSlot)) (g i64) (c i64) (i i64) (acc-s (list MpeSlot)) (acc-c (list VoiceCmd)))
-      -> (pair (list MpeSlot) (list VoiceCmd))
-    (if (null ss)
-      (cons (reverse acc-s) (reverse acc-c))
-      (let ((s (car ss)))
+  ;; Release all active voices on `(group, ch)` (`CC123` All Notes Off) across `pv[i..n)`.
+  (def- release-chan-pvec ((pv (pvec MpeSlot)) (g i64) (c i64) (i i64) (n i64) (fast bool)
+                           (ak (map i64 i64)) (f0 i64) (f1 i64) (f2 i64) (acc-c (list VoiceCmd)))
+      -> (values (pvec MpeSlot) (map i64 i64) i64 i64 i64 (list VoiceCmd))
+    (if (fx>= i n)
+      (values pv ak f0 f1 f2 (reverse acc-c))
+      (let ((s (pvec-ref pv i)))
         (if (and (mpeslot-active s) (fx= (mpeslot-group s) g) (fx= (mpeslot-channel s) c))
-          (let ((ns (make-mpeslot nil g c -1 0.0 (mpeslot-gen s) (mpeslot-age s) 0.0 0.0 0.0)))
-            (release-chan-loop (cdr ss) g c (fx+ i 1) (cons ns acc-s) (cons (VoiceRelease i (mpeslot-gen s)) acc-c)))
-          (release-chan-loop (cdr ss) g c (fx+ i 1) (cons s acc-s) acc-c)))))
+          (let* ((ns (make-mpeslot nil g c -1 0.0 (mpeslot-gen s) (mpeslot-age s) 0.0 0.0 0.0))
+                 (pv1 (pvec-set pv i ns))
+                 (ak1 (if fast (del ak (mpe-key g c (mpeslot-note s))) ak)))
+            (mv-let (nf0 nf1 nf2) (if fast (free-set-bit f0 f1 f2 i) (values 0 0 0))
+              (release-chan-pvec pv1 g c (fx+ i 1) n fast ak1 nf0 nf1 nf2
+                                 (cons (VoiceRelease i (mpeslot-gen s)) acc-c))))
+          (release-chan-pvec pv g c (fx+ i 1) n fast ak f0 f1 f2 acc-c)))))
 
-  ;; Update expression (`kind`: 0=bend, 1=timbre, 2=pressure, 3=reset-all-controllers) on matching active slots.
-  (def- mod-slots-loop ((ss (list MpeSlot)) (g i64) (c i64) (note i64) (kind i64) (v f64) (i i64)
-                        (acc-s (list MpeSlot)) (acc-c (list VoiceCmd))) -> (pair (list MpeSlot) (list VoiceCmd))
-    (if (null ss)
-      (cons (reverse acc-s) (reverse acc-c))
-      (let* ((s (car ss))
+  ;; Apply one modulation update (`kind`: 0=bend, 1=timbre, 2=pressure, 3=reset) to slot `s` at index `i`.
+  (def- mod-one-slot ((s MpeSlot) (i i64) (kind i64) (v f64)) -> (pair MpeSlot VoiceCmd)
+    (let* ((nb (cond ((fx= kind 0) v) ((fx= kind 3) 0.0) (t (mpeslot-bend s))))
+           (nt (cond ((fx= kind 1) v) ((fx= kind 3) 0.0) (t (mpeslot-timbre s))))
+           (np (cond ((fx= kind 2) v) ((fx= kind 3) 0.0) (t (mpeslot-pressure s))))
+           (ns (make-mpeslot t (mpeslot-group s) (mpeslot-channel s) (mpeslot-note s) (mpeslot-vel s)
+                             (mpeslot-gen s) (mpeslot-age s) nb nt np)))
+      (cons ns (VoiceMod i (mpeslot-gen s) nb nt np))))
+
+  ;; Update expression (`kind`: 0=bend, 1=timbre, 2=pressure, 3=reset) on matching active slots in `pv[i..n)`.
+  (def- mod-slots-pvec ((pv (pvec MpeSlot)) (g i64) (c i64) (note i64) (kind i64) (v f64)
+                        (i i64) (n i64) (acc-c (list VoiceCmd))) -> (pair (pvec MpeSlot) (list VoiceCmd))
+    (if (fx>= i n)
+      (cons pv (reverse acc-c))
+      (let* ((s (pvec-ref pv i))
              (hit (and (mpeslot-active s) (fx= (mpeslot-group s) g) (fx= (mpeslot-channel s) c)
                        (or (fx< note 0) (fx= (mpeslot-note s) note)))))
         (if (not hit)
-          (mod-slots-loop (cdr ss) g c note kind v (fx+ i 1) (cons s acc-s) acc-c)
-          (let* ((nb
-                   (cond
-                     ((fx= kind 0) v)
-                     ((fx= kind 3) 0.0)
-                     (t (mpeslot-bend s))))
-                 (nt
-                   (cond
-                     ((fx= kind 1) v)
-                     ((fx= kind 3) 0.0)
-                     (t (mpeslot-timbre s))))
-                 (np
-                   (cond
-                     ((fx= kind 2) v)
-                     ((fx= kind 3) 0.0)
-                     (t (mpeslot-pressure s))))
-                 (ns (make-mpeslot t (mpeslot-group s) (mpeslot-channel s) (mpeslot-note s) (mpeslot-vel s)
-                                   (mpeslot-gen s) (mpeslot-age s) nb nt np)))
-            (mod-slots-loop (cdr ss) g c note kind v (fx+ i 1)
-                            (cons ns acc-s) (cons (VoiceMod i (mpeslot-gen s) nb nt np) acc-c)))))))
+          (mod-slots-pvec pv g c note kind v (fx+ i 1) n acc-c)
+          (let ((pr (mod-one-slot s i kind v)))
+            (mod-slots-pvec (pvec-set pv i (car pr)) g c note kind v (fx+ i 1) n (cons (cdr pr) acc-c)))))))
 
   ;; Apply channel or per-note expression update (`kind`: 0=bend, 1=timbre, 2=pressure, 3=reset) to allocator state.
-  ;; Per-note events (`note >= 0`) modify only the matching voice slot; channel-wide events (`note < 0`) also update
-  ;; group-isolated `(group, ch)` defaults with finite/bounded range clamping.
+  ;; Per-note events (`note >= 0`) modify only the matching voice slot in O(1); channel-wide events (`note < 0`)
+  ;; also update group-isolated `(group, ch)` defaults with finite/bounded range clamping.
   (def- apply-chan-mod ((st MpeAlloc) (g i64) (ch i64) (note i64) (kind i64) (v f64))
       -> (pair MpeAlloc (list VoiceCmd))
     (let* ((gg (fxand g 15))
@@ -528,16 +707,30 @@
                  ((fx= kind 3) 0.0)
                  (t (clamp-f64 v 0.0 1.0 0.0))))
            (ch-wide (fx< note 0))
-           (b-idx (chan-expr-idx (mpealloc-chan-bend st) gg c))
-           (t-idx (chan-expr-idx (mpealloc-chan-timbre st) gg c))
-           (p-idx (chan-expr-idx (mpealloc-chan-pressure st) gg c))
-           (cb (if (and ch-wide (or (fx= kind 0) (fx= kind 3))) (list-f64-set (mpealloc-chan-bend st) b-idx fv) (mpealloc-chan-bend st)))
-           (ct (if (and ch-wide (or (fx= kind 1) (fx= kind 3))) (list-f64-set (mpealloc-chan-timbre st) t-idx fv) (mpealloc-chan-timbre st)))
-           (cp (if (and ch-wide (or (fx= kind 2) (fx= kind 3))) (list-f64-set (mpealloc-chan-pressure st) p-idx fv) (mpealloc-chan-pressure st)))
-           (upd (mod-slots-loop (mpealloc-slots st) gg c note kind fv 0 nil nil))
-           (st2 (make-mpealloc (car upd) (mpealloc-n-voices st) (mpealloc-clock st)
-                               (mpealloc-lower-members st) (mpealloc-upper-members st)
-                               cb ct cp (mpealloc-rollovers st))))
+           (cb (if (and ch-wide (or (fx= kind 0) (fx= kind 3)))
+                 (chan-expr-set (mpeallocrep-chan-bend st) gg c fv) (mpeallocrep-chan-bend st)))
+           (ct (if (and ch-wide (or (fx= kind 1) (fx= kind 3)))
+                 (chan-expr-set (mpeallocrep-chan-timbre st) gg c fv) (mpeallocrep-chan-timbre st)))
+           (cp (if (and ch-wide (or (fx= kind 2) (fx= kind 3)))
+                 (chan-expr-set (mpeallocrep-chan-pressure st) gg c fv) (mpeallocrep-chan-pressure st)))
+           (pv0 (mpeallocrep-slots st))
+           (fast (mpeallocrep-fast-ok st))
+           (upd (cond
+                  ((and fast (not ch-wide))
+                   (let ((idx (map-get-or (mpeallocrep-active-by-key st) (mpe-key gg c note) -1)))
+                     (if (fx< idx 0)
+                       (cons pv0 nil)
+                       (let ((pr (mod-one-slot (pvec-ref pv0 idx) idx kind fv)))
+                         (cons (pvec-set pv0 idx (car pr)) (list (cdr pr)))))))
+                  ((and fast (fx= (len (mpeallocrep-active-by-key st)) 0))
+                   (cons pv0 nil))
+                  (t (mod-slots-pvec pv0 gg c note kind fv 0 (pvec-len pv0) nil))))
+           (st2 (make-mpeallocrep (car upd) (mpeallocrep-n-voices st) (mpeallocrep-clock st)
+                                  (mpeallocrep-lower-members st) (mpeallocrep-upper-members st)
+                                  cb ct cp (mpeallocrep-rollovers st) (mpeallocrep-active-by-key st)
+                                  (mpeallocrep-free0 st) (mpeallocrep-free1 st) (mpeallocrep-free2 st)
+                                  (mpeallocrep-age-front st) (mpeallocrep-age-back st)
+                                  (mpeallocrep-age-qlen st) fast)))
       (cons st2 (cdr upd))))
 
   ;; Process one parsed `MidiEvent` through the MPE/UMP allocator, handling Note On/Off, MPE pitch/timbre/pressure,
@@ -564,12 +757,21 @@
          ((fx= cc 74) (apply-chan-mod st g ch -1 1 val))
          ;; CC123: All Notes Off on `(group, ch)`.
          ((fx= cc 123)
-          (let* ((res (release-chan-loop (mpealloc-slots st) (fxand g 15) (fxand ch 15) 0 nil nil))
-                 (st2 (make-mpealloc (car res) (mpealloc-n-voices st) (mpealloc-clock st)
-                                     (mpealloc-lower-members st) (mpealloc-upper-members st)
-                                     (mpealloc-chan-bend st) (mpealloc-chan-timbre st)
-                                     (mpealloc-chan-pressure st) (mpealloc-rollovers st))))
-            (cons st2 (cdr res))))
+          (let ((fast (mpeallocrep-fast-ok st)))
+            (if (and fast (fx= (len (mpeallocrep-active-by-key st)) 0))
+              (cons st nil)
+              (let ((pv0 (mpeallocrep-slots st)))
+                (mv-let (pv1 ak1 f0 f1 f2 cmds)
+                        (release-chan-pvec pv0 (fxand g 15) (fxand ch 15) 0 (pvec-len pv0) fast
+                                           (mpeallocrep-active-by-key st) (mpeallocrep-free0 st)
+                                           (mpeallocrep-free1 st) (mpeallocrep-free2 st) nil)
+                  (let ((st2 (make-mpeallocrep pv1 (mpeallocrep-n-voices st) (mpeallocrep-clock st)
+                                               (mpeallocrep-lower-members st) (mpeallocrep-upper-members st)
+                                               (mpeallocrep-chan-bend st) (mpeallocrep-chan-timbre st)
+                                               (mpeallocrep-chan-pressure st) (mpeallocrep-rollovers st)
+                                               ak1 f0 f1 f2 (mpeallocrep-age-front st) (mpeallocrep-age-back st)
+                                               (mpeallocrep-age-qlen st) fast)))
+                    (cons st2 cmds)))))))
          ;; CC121: Reset All Controllers on `(group, ch)`.
          ((fx= cc 121) (apply-chan-mod st g ch -1 3 0.0))
          (t (cons st nil))))

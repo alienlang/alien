@@ -408,7 +408,7 @@
 
   ;; True iff handle has latched any corrupt segment and entered degraded read-only quarantine.
   (def (core-state-quarantined-p r m) ((st (CoreState r m))) -> bool
-    (not (null (map-keys (r2extstate-corrupt-segs (corestate-r2 st))))))
+    (fx> (len (r2extstate-corrupt-segs (corestate-r2 st))) 0))
 
   ;; True iff opaque VerifiedSegId id is in the quarantined corrupt-segs set.
   (def (core-state-seg-corrupt-p r m) ((st (CoreState r m)) (id (? vv/VerifiedSegId))) -> bool
@@ -505,7 +505,7 @@
            (not (en/engine-read-only eng))
            (not (en/engine-poisoned eng))
            (not (r2extstate-ckpt-active (corestate-r2 st)))
-           (null (map-keys (corestate-staged-tids st)))
+           (fx= (len (corestate-staged-tids st)) 0)
            (or (fx= (en/engine-dur-mode eng) (sg/DUR-MODE-NONE))
                (fx= (en/engine-published-lsn eng) (en/engine-durable-frontier eng))))))
 

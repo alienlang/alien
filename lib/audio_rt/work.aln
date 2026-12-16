@@ -158,9 +158,14 @@
           (t (and (match (ir/step-kind (car sts)) ((ir/SKBlock b) (fx> b 0)) ((ir/SKControl p) (fx> p 0)) (_ t))
                   (periods-ok-p (cdr sts))))))
 
+  ;; Prepend strings from `xs` in reverse onto `acc` (O(|xs|) tail-recursive).
+  (def- rev-prepend-strs ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (rev-prepend-strs (cdr xs) (cons (car xs) acc))))
+
   ;; The loop violations of every step.
   (def- steps-trips ((sts (list ir/Step)) (acc (list str))) -> (list str)
-    (if (null sts) acc (steps-trips (cdr sts) (append acc (trips-violations (ir/step-body (car sts)))))))
+    (if (null sts) (reverse acc)
+      (steps-trips (cdr sts) (rev-prepend-strs (trips-violations (ir/step-body (car sts))) acc))))
 
   ;; The work violations of a kernel including crossfade segment splits `xf-lens` (section 6.3).
   (def ceiling-violations-with-xf ((k ir/Kernel) (tm Template) (xf-lens (list i64))) -> (list str)

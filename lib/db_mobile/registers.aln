@@ -686,21 +686,6 @@
            (lo60 (fxor (fxshl (fxand b7 15) 56) lo56)))
       (make-rowdigest hi60 lo60)))
 
-  ;; Prepend rev in reverse onto tail (100% tail-recursive).
-  (def- rev-onto-i64 ((rev (list i64)) (tail (list i64))) -> (list i64)
-    (if (null rev) tail (rev-onto-i64 (cdr rev) (cons (car rev) tail))))
-
-  ;; Insert x ascending into rest (100% tail-recursive).
-  (def- ins-i64 ((x i64) (rest (list i64)) (pref (list i64))) -> (list i64)
-    (cond
-      ((null rest) (rev-onto-i64 pref (list x)))
-      ((fx<= x (car rest)) (rev-onto-i64 pref (cons x rest)))
-      (t (ins-i64 x (cdr rest) (cons (car rest) pref)))))
-
-  ;; Sort i64 list ascending (100% tail-recursive).
-  (def- sort-i64 ((xs (list i64)) (acc (list i64))) -> (list i64)
-    (if (null xs) acc (sort-i64 (cdr xs) (ins-i64 (car xs) acc nil))))
-
   ;; Push non-bottom cell registers sorted by col-id into sb (100% tail-recursive).
   (def- push-cell-regs! ((sb !strbuf) (cids (list i64)) (cmap (map i64 CellReg))) -> !strbuf
     (if (null cids)
@@ -720,7 +705,7 @@
   (def cell-row-digest ((tid i64) (cr CellRow)) -> RowDigest
     (let* ((lr (cellrow-live cr))
            (lv (livereg-ver lr))
-           (cids (sort-i64 (map-keys (cellrow-cols cr)) nil))
+           (cids (map-keys (cellrow-cols cr)))
            ((s0 !strbuf) (push-i61! (strbuf-push-u32! (strbuf-push-str! (strbuf-new 64) "RDGC") tid) (cellrow-pk cr)))
            ((s1 !strbuf) (if (regver-bottom-p lv)
                            (strbuf-push-byte! s0 0)

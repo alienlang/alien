@@ -474,14 +474,14 @@
 
   ;; Finish shutdown only after all worker-owned I/O has stopped.
   (def- dev-drain-workers ((active (map (pid sym) i64))) -> bool (!io !actors)
-    (if (null (map-keys active))
+    (if (fx= (len active) 0)
       t
       (recv-match
         ((list 'down p _reason) (dev-drain-workers (dev-reap-conn active p))))))
 
   ;; Give the hub's Close broadcasts time to finish before killing remaining workers.
   (def- dev-stop-workers ((active (map (pid sym) i64)) (deadline i64)) -> bool (!io !actors)
-    (if (null (map-keys active))
+    (if (fx= (len active) 0)
       t
       (let ((rem (fx/ (fx- deadline (net/acr-monotonic-ns)) 1000000)))
         (if (fx<= rem 0)

@@ -332,7 +332,7 @@
                       (if (null prev) 0 (webpage-scripts-skipped prev)) (if (null prev) nil (webpage-console-logs prev)))))
            (r1 (at sx 0))
            (dom1 (if need-js (js/jsrealm-dom r1) (map)))
-           (has-lis (and need-js (not (null (map-keys (js/jsrealm-listeners r1))))))
+           (has-lis (and need-js (fx> (len (js/jsrealm-listeners r1)) 0)))
            (clk (if has-lis (clickables r1 (map-keys dom1) (map)) (map)))
            (has-mut (and need-js (or (not (null prev)) (> (js/jsrealm-dom-mutations r1) 0))))
            (over0 (if has-mut (diff-dom (walk-domm w) dom1 (map-keys dom1) (map)) (map)))
