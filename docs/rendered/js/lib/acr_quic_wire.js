@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 155 fns, 13 structs | 2 effectful]
+// [Alien pure view (js) | 157 fns, 13 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -110,13 +110,20 @@ function acr_quic_wire__rd24(s, i) {
   }
 }
 
+/** Read a big-endian 32-bit integer at validated offset i (0 <= i <= len s - 4). */
+// local
+/** @param {string} s @param {bigint} i @returns {bigint} */
+function acr_quic_wire__rd32Raw(s, i) {
+  return (al_wrap((al_at(s, i) << 24n)) | (al_wrap((al_at(s, al_wrap((i + 1n))) << 16n)) | (al_wrap((al_at(s, al_wrap((i + 2n))) << 8n)) | al_at(s, al_wrap((i + 3n))))));
+}
+
 /** Read a big-endian 32-bit integer at offset i (returns 0 if out of range). */
 /** @param {string} s @param {bigint} i @returns {bigint} */
 function acr_quic_wire__rd32(s, i) {
   if (((i < 0n) || (i > al_wrap((al_len(s) - 4n))))) {
     return 0n;
   } else {
-    return (al_wrap((acr_quic_wire__rd24(s, i) << 8n)) | al_at(s, al_wrap((i + 3n))));
+    return acr_quic_wire__rd32Raw(s, i);
   }
 }
 
@@ -393,51 +400,83 @@ function acr_quic_wire__vlqSizeAt(s, off) {
   }
 }
 
+/** Decode a validated varint at off with known first byte b0 (bounds and 2^60 ceiling already checked). */
+// local
+/** @param {string} s @param {bigint} off @param {bigint} b0 @returns {bigint} */
+function acr_quic_wire__vlqRead(s, off, b0) {
+  const tag = (b0 >> 6n);
+  if ((tag === 0n)) {
+    return (b0 & 63n);
+  } else if ((tag === 1n)) {
+    return (al_wrap(((b0 & 63n) << 8n)) | al_at(s, al_wrap((off + 1n))));
+  } else if ((tag === 2n)) {
+    return (acr_quic_wire__rd32Raw(s, off) & 1073741823n);
+  } else {
+    return (al_wrap(((acr_quic_wire__rd32Raw(s, off) & 268435455n) << 32n)) | acr_quic_wire__rd32Raw(s, al_wrap((off + 4n))));
+  }
+}
+
 /** True when a complete varint fits before min(end, len s) and its value stays within the fixnum ceiling. */
 /** @param {string} s @param {bigint} off @param {bigint} end @returns {boolean} */
 function acr_quic_wire__vlqOk(s, off, end) {
   const lim = acr_quic_wire__imin(end, al_len(s));
-  return (
-    al_bool((off >= 0n)) &&
-    (
-      al_bool((off < lim)) &&
-      (
-        al_bool((al_wrap((off + acr_quic_wire__vlqSizeAt(s, off))) <= lim)) &&
-        (al_bool((al_at(s, off) < 192n)) || al_bool(((al_at(s, off) & 63n) < 16n)))
-      )
-    )
-  );
+  if (((off < 0n) || (off >= lim))) {
+    return null;
+  } else {
+    const b0 = al_at(s, off);
+    return (al_bool((al_wrap((1n << ((b0 >> 6n) & 63n))) <= al_wrap((lim - off)))) && al_bool((b0 < 208n)));
+  }
 }
 
 /** Value of the varint at off (returns 0 if off is out of bounds or truncated/overflowing). */
 /** @param {string} s @param {bigint} off @returns {bigint} */
 function acr_quic_wire__vlqAt(s, off) {
-  if ((!(al_truthy(acr_quic_wire__vlqOk(s, off, al_len(s)))))) {
+  const n = al_len(s);
+  if (((off < 0n) || (off >= n))) {
     return 0n;
   } else {
-    return acr_quic_wire__beInt(s, al_wrap((off + 1n)), al_wrap((off + acr_quic_wire__vlqSizeAt(s, off))), (al_at(s, off) & 63n));
+    const b0 = al_at(s, off);
+    if (((al_wrap((1n << ((b0 >> 6n) & 63n))) <= al_wrap((n - off))) && (b0 < 208n))) {
+      return acr_quic_wire__vlqRead(s, off, b0);
+    } else {
+      return 0n;
+    }
   }
 }
 
 /** Decode a varint at off as (value . next-offset), or nil when truncated or overflowing. */
 /** @param {string} s @param {bigint} off @returns {([bigint, bigint] | null)} */
 function acr_quic_wire__vlqDecode(s, off) {
-  if (al_truthy(acr_quic_wire__vlqOk(s, off, al_len(s)))) {
-    return cons(acr_quic_wire__vlqAt(s, off), al_wrap((off + acr_quic_wire__vlqSizeAt(s, off))));
-  } else {
+  const n = al_len(s);
+  if (((off < 0n) || (off >= n))) {
     return null;
+  } else {
+    const b0 = al_at(s, off);
+    const sz = al_wrap((1n << ((b0 >> 6n) & 63n)));
+    if (((sz <= al_wrap((n - off))) && (b0 < 208n))) {
+      return cons(acr_quic_wire__vlqRead(s, off, b0), al_wrap((off + sz)));
+    } else {
+      return null;
+    }
   }
 }
 
 /** Read n consecutive varints before end as (values . next-offset), or nil when malformed. */
 /** @param {string} s @param {bigint} off @param {bigint} end @param {bigint} n @param {readonly bigint[]} acc @returns {([readonly bigint[], bigint] | null)} */
 function acr_quic_wire__vlqs(s, off, end, n, acc) {
+  const lim = acr_quic_wire__imin(end, al_len(s));
   if ((n <= 0n)) {
     return cons(reverse(acc), off);
-  } else if (al_truthy(acr_quic_wire__vlqOk(s, off, end))) {
-    return acr_quic_wire__vlqs(s, al_wrap((off + acr_quic_wire__vlqSizeAt(s, off))), end, al_wrap((n - 1n)), cons(acr_quic_wire__vlqAt(s, off), acc));
-  } else {
+  } else if (((off < 0n) || (off >= lim))) {
     return null;
+  } else {
+    const b0 = al_at(s, off);
+    const sz = al_wrap((1n << ((b0 >> 6n) & 63n)));
+    if (((sz <= al_wrap((lim - off))) && (b0 < 208n))) {
+      return acr_quic_wire__vlqs(s, al_wrap((off + sz)), lim, al_wrap((n - 1n)), cons(acr_quic_wire__vlqRead(s, off, b0), acc));
+    } else {
+      return null;
+    }
   }
 }
 
@@ -2189,11 +2228,22 @@ function acr_quic_wire__vlqLen(v) {
 /** Decode a minimally encoded varint at off as (value . next-offset), or nil. */
 /** @param {string} s @param {bigint} off @returns {([bigint, bigint] | null)} */
 function acr_quic_wire__vlqDecodeMin(s, off) {
-  if ((al_truthy(acr_quic_wire__vlqOk(s, off, al_len(s))) &&
-    (acr_quic_wire__vlqSizeAt(s, off) === acr_quic_wire__vlqLen(acr_quic_wire__vlqAt(s, off))))) {
-    return cons(acr_quic_wire__vlqAt(s, off), al_wrap((off + acr_quic_wire__vlqSizeAt(s, off))));
-  } else {
+  const n = al_len(s);
+  if (((off < 0n) || (off >= n))) {
     return null;
+  } else {
+    const b0 = al_at(s, off);
+    const sz = al_wrap((1n << ((b0 >> 6n) & 63n)));
+    if (((sz <= al_wrap((n - off))) && (b0 < 208n))) {
+      const v = acr_quic_wire__vlqRead(s, off, b0);
+      if ((sz === acr_quic_wire__vlqLen(v))) {
+        return cons(v, al_wrap((off + sz)));
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
   }
 }
 
