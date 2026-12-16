@@ -9,7 +9,7 @@
     (t (xa-air-l-cmod-in-str-list-p s (cdr xs)))))
 
 ;; Convert a compiler-module `struct:<name>` type string into its runtime tag symbol name `__struct_<name>`.
-(def xa-air-l-cmod-tag-sym-name ((pt str)) -> str
+(def- xa-air-l-cmod-tag-sym-name ((pt str)) -> str
   (let ((low (string-downcase pt)))
     (if (and (fx>= (len low) 7) (equal (sub low 0 7) "struct:"))
       (cat "__struct_" (sub low 7 (len low)))
@@ -23,7 +23,7 @@
     (t (cons 'progn body))))
 
 ;; Tail-recursively parse a non-empty unsigned decimal integer string, returning `nil` on invalid characters.
-(def xa-air-l-parse-uint-loop (s i n acc)
+(def- xa-air-l-parse-uint-loop (s i n acc)
   (if (fx>= i n)
     acc
     (let ((c (char-code-at s i)))
@@ -32,7 +32,7 @@
         nil))))
 
 ;; Parse a non-empty unsigned decimal string into an integer, or `nil` if empty or non-decimal.
-(def xa-air-l-parse-uint (s)
+(def- xa-air-l-parse-uint (s)
   (if (and (stringp s) (fx> (len s) 0))
     (xa-air-l-parse-uint-loop s 0 (len s) 0)
     nil))
@@ -44,12 +44,12 @@
     s))
 
 ;; True when string `s` starts with prefix `p` and carries at least one byte after it.
-(def xa-air-l-vn-pfx-p (s p)
+(def- xa-air-l-vn-pfx-p (s p)
   (and (fx> (len s) (len p)) (equal (sub s 0 (len p)) p)))
 
 ;; Pair a length-indexed descriptor's AIR kind with the fixed length parsed from its `<N>` suffix, or nil
 ;; when the suffix is not a decimal count.
-(def xa-air-l-vn-mk (kind ns)
+(def- xa-air-l-vn-mk (kind ns)
   (if (xa-vecn-sym-suffix-p ns)
     (cons kind nil)
     (let ((n (xa-air-l-parse-uint ns))) (if (null n) nil (cons kind n)))))
@@ -194,7 +194,7 @@
 
 ;; Inner type of a normalized nullable type, accepting both the dotted `(cons 'opt inner)` spelling and the
 ;; `(list 'opt inner)` one.
-(def xa-air-l-ty-opt-inner (pt)
+(def- xa-air-l-ty-opt-inner (pt)
   (let ((d (cdr pt)))
     (cond
       ((not (pairp d)) d)
@@ -205,7 +205,7 @@
 ;; Worklist flattening of a normalized union or nullable type into `(nullable . member-types)`: nested
 ;; `(or ...)` members collapse into one list and every `(opt ...)` or `"opt:<inner>"` member contributes a
 ;; single `nil` short-circuit, so one guard chain covers the whole type.
-(def xa-air-l-ty-flatten-loop (stk nullable acc)
+(def- xa-air-l-ty-flatten-loop (stk nullable acc)
   (cond
     ((null stk) (cons nullable (reverse acc)))
     ((xa-air-l-gk-or-p (car stk))
@@ -237,7 +237,7 @@
 
 ;; Guard expressions of all union members in order, or nil as soon as one member has no synthesizable guard:
 ;; an unguardable member makes the union unconstrained, so no guard may be emitted for it at all.
-(def xa-air-l-cmod-or-guard-loop (var-sym ms cmod acc)
+(def- xa-air-l-cmod-or-guard-loop (var-sym ms cmod acc)
   (if (null ms)
     (reverse acc)
     (let ((g (xa-air-l-cmod-member-guard-expr var-sym (car ms) cmod)))
@@ -247,7 +247,7 @@
 
 ;; Synthesize a source-level runtime guard expression for a normalized string type code (`opt:<inner>`,
 ;; `tup:<N>`, `pvec`, struct or ADT).
-(def xa-air-l-cmod-str-guard-expr (var-sym pt cmod)
+(def- xa-air-l-cmod-str-guard-expr (var-sym pt cmod)
   (if (and (fx>= (len pt) 5) (equal (sub pt 0 4) "opt:"))
     (let* ((inner (xa-air-l-strip-opt-pfx pt))
            (ig (or (xa-air-l-cmod-prim-guard-expr var-sym inner)
@@ -282,7 +282,7 @@
 
 ;; Check whether any parameter in a compiler-module function signature requires a synthesized struct/ADT/union
 ;; runtime guard.
-(def xa-air-l-cmod-has-struct-param-p (ptypes cmod)
+(def- xa-air-l-cmod-has-struct-param-p (ptypes cmod)
   (if (null ptypes)
     nil
     (let ((pt (car ptypes)))
@@ -328,7 +328,7 @@
 
 ;; Check whether any parameter name collides with the builtins/temporaries referenced by synthesized
 ;; struct/ADT guards.
-(def xa-air-l-cmod-any-reserved-param-p ((params list)) -> bool
+(def- xa-air-l-cmod-any-reserved-param-p ((params list)) -> bool
   (cond
     ((null params) nil)
     ((and (symbolp (car params))
@@ -338,7 +338,7 @@
 
 ;; Generate fresh `__xa_gp<idx>` alpha-renamed parameter symbols so guard expressions cannot be shadowed
 ;; by user parameters.
-(def xa-air-l-cmod-guard-fresh-params ((params list) (idx i64) (acc xa-air-l-sym-list)) -> xa-air-l-sym-list
+(def- xa-air-l-cmod-guard-fresh-params ((params list) (idx i64) (acc xa-air-l-sym-list)) -> xa-air-l-sym-list
   (if (null params)
     (reverse acc)
     (xa-air-l-cmod-guard-fresh-params (cdr params) (+ idx 1) (cons (sym (cat "__xa_gp" (str idx))) acc))))
@@ -385,7 +385,7 @@
     (xa-air-l-guard-kind-sym s)))
 
 ;; Validate compiler-module function parameters and pair each name with its scalar AIR guard kind.
-(def xa-air-l-cmod-collect-params (ps ptypes allowbig seen raws-rev)
+(def- xa-air-l-cmod-collect-params (ps ptypes allowbig seen raws-rev)
   (if (null ps)
     (xa-air-ok (cons (reverse raws-rev) seen))
     (let ((p (car ps)))
@@ -404,7 +404,7 @@
                  (xa-sb-put nm t seen) (cons (cons nm gk) raws-rev))))))))))
 
 ;; Convert a compiler-module function's list of declared capability strings into an AIR capability bitmask.
-(def xa-air-l-cmod-caps-mask (dcaps mask)
+(def- xa-air-l-cmod-caps-mask (dcaps mask)
   (if (null dcaps)
     (xa-air-ok mask)
     (let* ((raw (car dcaps))
@@ -460,7 +460,7 @@
 
 ;; Structured guard descriptor for one flattened union member: a scalar AIR kind name, or the composite
 ;; descriptor of a struct, ADT, `pvec` or tuple member (nil when the member has no runtime guard).
-(def xa-air-l-cmod-member-ret-guard (m cmod)
+(def- xa-air-l-cmod-member-ret-guard (m cmod)
   (cond
     ((equal m 1) "fix")
     ((not (stringp m)) nil)
@@ -469,7 +469,7 @@
 
 ;; Member descriptors of a union in order, or nil as soon as one member has no guard (which leaves the union
 ;; unconstrained, so no guard may be emitted for it).
-(def xa-air-l-cmod-or-ret-guard-loop (ms cmod acc)
+(def- xa-air-l-cmod-or-ret-guard-loop (ms cmod acc)
   (if (null ms)
     (reverse acc)
     (let ((d (xa-air-l-cmod-member-ret-guard (car ms) cmod)))
@@ -598,7 +598,7 @@
 
 ;; FBIP def slot `(rlin-names mlin-names [uret-tbl])`: the `-O2` linear-ownership parameter names, plus the module's
 ;; uniqueness table when any definition declares a `!T` signature, so a `!T`-returning call result updates in place.
-(def xa-air-l-cmod-fbip-slot (fname pnames cmod)
+(def- xa-air-l-cmod-fbip-slot (fname pnames cmod)
   (let* ((pn (if (xa-cmod-o2-p cmod) (xa-air-l-cmod-fbip-pnames-loop fname pnames cmod nil nil) nil))
          (ut (xa-cmod-utbl cmod))
          (uret (if (and (not (null ut)) (xa-sb-has-p " ?has_uniq" ut)) ut nil)))
@@ -609,14 +609,14 @@
 
 ;; Unique (`!T`) parameters `(pname uniq base)` of a definition from the uniqueness table (whose checker guarantees
 ;; affine use), for in-place updates (`xa-air-l-fbip-upd-lbl`).
-(def xa-air-l-cmod-uniq-params (fname params cmod)
+(def- xa-air-l-cmod-uniq-params (fname params cmod)
   (let ((uhit (xa-uq-utbl-get fname (xa-cmod-utbl cmod))))
     (if (or (null uhit) (not (pairp (cdr uhit))))
       nil
       (xa-air-l-cmod-uniq-params-loop params (car (cdr uhit)) nil))))
 
 ;; Zip parameter names with their unique container kinds.
-(def xa-air-l-cmod-uniq-params-loop (params puniqs acc)
+(def- xa-air-l-cmod-uniq-params-loop (params puniqs acc)
   (if (or (null params) (not (pairp puniqs)))
     (reverse acc)
     (let ((pn (if (symbolp (car params)) (symbol-to-string (car params)) (car params))))
@@ -624,7 +624,7 @@
         (if (and (stringp pn) (stringp (car puniqs))) (cons (list pn 'uniq (car puniqs)) acc) acc)))))
 
 ;; Struct guard descriptor (`xa-air-l-cmod-struct-ret-guard`) of each parameter's type, nil for the unguarded ones.
-(def xa-air-l-cmod-param-descs (params ptypes cmod acc)
+(def- xa-air-l-cmod-param-descs (params ptypes cmod acc)
   (if (null params)
     (reverse acc)
     (xa-air-l-cmod-param-descs (cdr params) (if (pairp ptypes) (cdr ptypes) nil) cmod
@@ -633,7 +633,7 @@
 ;; Struct parameters of a definition whose struct guard wraps the whole body: raw f64/i64 ones `(pname sub nf)`, whose
 ;; fields can be read unchecked inside it (see `xa-air-l-known-raw-struct-nf`), and boxed ones `(pname 'st (nf . tag))`,
 ;; whose -O2 inlined accessor calls skip the shape test (see `xa-air-l-sacc-proven-p`).
-(def xa-air-l-cmod-raw-struct-params (params ptypes cmod acc)
+(def- xa-air-l-cmod-raw-struct-params (params ptypes cmod acc)
   (if (or (null params) (not (pairp ptypes)))
     (reverse acc)
     (let ((d (xa-air-l-cmod-struct-ret-guard (car ptypes) cmod))
@@ -648,7 +648,7 @@
 
 ;; Iterate over a compiler module's ordered function names to build normalized AIR def records and
 ;; signature entries.
-(def xa-air-l-cmod-scan-defs-loop (names funs cmod ftypes fncaps tfn fn-sigs defs-rev)
+(def- xa-air-l-cmod-scan-defs-loop (names funs cmod ftypes fncaps tfn fn-sigs defs-rev)
   (if (null names)
     (xa-air-ok (cons fn-sigs defs-rev))
     (let* ((fname (car names))
@@ -668,7 +668,7 @@
                  nsigs (cons d defs-rev))))))))))
 
 ;; Parse keyword-style `cmod` lowering options (`mod-name`, `pure-clo`, `ext-sigs`) from a property list.
-(def xa-air-l-cmod-parse-plist (xs mn pc es)
+(def- xa-air-l-cmod-parse-plist (xs mn pc es)
   (if (or (null xs) (null (cdr xs)))
     (list mn pc es)
     (let ((k (string-downcase (str (car xs))))
@@ -717,14 +717,14 @@
 ;;; declared return kind whether its callee checks it or proved it.
 
 ;; True for the kinds a `list` guard accepts (`pair`, `nil`, or the `list` union itself).
-(def xa-air-l-cw-list-k-p (k)
+(def- xa-air-l-cw-list-k-p (k)
   (or (equal k "pair") (equal k "nil") (equal k "list") (equal k "plist") (equal k "ppair")))
 
-(def xa-air-l-cw-plist-k-p (k)
+(def- xa-air-l-cw-plist-k-p (k)
   (or (equal k "nil") (equal k "plist") (equal k "ppair")))
 
 ;; True for the kinds a `number` guard accepts (fixnum, bigint, int union, boxed `f64`, or the `number` union itself).
-(def xa-air-l-cw-num-k-p (k)
+(def- xa-air-l-cw-num-k-p (k)
   (or (equal k "fix") (equal k "bigint") (equal k "int") (equal k "f64") (equal k "number")))
 
 ;; True for a struct/tuple kind: `(S . desc)` for a value passing guard descriptor `desc` (`(raw-f64-struct nf tag)`,
@@ -734,7 +734,7 @@
   (and (pairp k) (or (eq (car k) 'S) (eq (car k) 'R))))
 
 ;; True for an optional nullable kind `(O . inner)`.
-(def xa-air-l-cw-opt-p (k)
+(def- xa-air-l-cw-opt-p (k)
   (and (pairp k) (eq (car k) 'O)))
 
 ;; Exact plain boxed vector (subtag 104) length of a struct/tuple kind, or nil when unknown or raw-struct.
@@ -753,7 +753,7 @@
 
 ;; AIR kind every value of struct/tuple kind `k` has: raw structs and length-indexed typed vectors keep their
 ;; own subtag kind, the others are plain vectors.
-(def xa-air-l-cw-st-base (k)
+(def- xa-air-l-cw-st-base (k)
   (cond
     ((or (eq (car k) 'M) (eq (car k) 'L)) "map")
     ((and (eq (car k) 'S) (eq (nth 1 k) 'raw-f64-struct)) "raw-f64-struct")
@@ -764,7 +764,7 @@
 ;; Closed-world kind of a non-optional structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`,
 ;; `tvec`), else `'none`. A `(or ...)` union admits values of several kinds at once, so it is deliberately
 ;; unknown here: no caller may read one concrete kind out of it, and no guard of it is ever proven redundant.
-(def xa-air-l-cw-desc-kind-nonopt (d)
+(def- xa-air-l-cw-desc-kind-nonopt (d)
   (cond
     ((stringp d) d)
     ((xa-air-l-gk-or-p d) 'none)
@@ -785,7 +785,7 @@
 
 ;; True when every value of struct/tuple kind `k` passes the guard of struct/tuple kind `g`: equal kinds, an ADT tag
 ;; range inside `[base, base + nvars)`, or a plain-vec kind with exact length matching `(S tup n)`.
-(def xa-air-l-cw-st-sat-p (k g)
+(def- xa-air-l-cw-st-sat-p (k g)
   (cond
     ((equal k g) t)
     ((and (pairp k) (eq (car k) 'R) (eq (car g) 'S) (eq (nth 1 g) 'adt))
@@ -797,7 +797,7 @@
 
 ;; Join of two struct/tuple kinds: equal kind, hull of two ADT tag ranges (preserving equal length), ADT guard covering
 ;; a range, common exact plain-vec length `(S tup n)`, else join of their AIR kinds.
-(def xa-air-l-cw-st-join (a b)
+(def- xa-air-l-cw-st-join (a b)
   (cond
     ((equal a b) a)
     ((and (eq (car a) 'R) (eq (car b) 'R))
@@ -818,7 +818,7 @@
 ;; True for the members of the AIR `vec` family a `vec` guard accepts (plain vectors, raw f64/i64 structs and the
 ;; struct kinds). A length-indexed typed vector (`(S tvec "f64-vec" N)`) is NOT one: `f64-vec` .. `u8-vec` carry
 ;; their own header subtags and fail a plain `vec` check.
-(def xa-air-l-cw-vec-k-p (k)
+(def- xa-air-l-cw-vec-k-p (k)
   (or (equal k "vec") (equal k "raw-f64-struct") (equal k "raw-i64-struct")
       (and (xa-air-l-cw-st-p k) (not (and (eq (car k) 'S) (eq (nth 1 k) 'tvec))))))
 
@@ -834,7 +834,7 @@
     (t "nil")))
 
 ;; Non-nil projection of a single-value kind (used for short-circuiting non-final `or` operands).
-(def xa-air-l-cw-nonnil (k)
+(def- xa-air-l-cw-nonnil (k)
   (let ((k1 (xa-air-l-cw-k1 k)))
     (cond
       ((equal k1 "nil") 'bot)
@@ -844,7 +844,7 @@
       (t k1))))
 
 ;; Slotwise join of two multiple-value slot lists; a slot only one side has becomes `'none` (it may be padded).
-(def xa-air-l-cw-join-slots (as bs acc)
+(def- xa-air-l-cw-join-slots (as bs acc)
   (cond
     ((and (null as) (null bs)) (cons 'mv (reverse acc)))
     ((or (null as) (null bs))
@@ -852,7 +852,7 @@
     (t (xa-air-l-cw-join-slots (cdr as) (cdr bs) (cons (xa-air-l-cw-join (car as) (car bs)) acc)))))
 
 ;; Wrap a non-nil joined kind into `(O . j)` unless it is already unknown, multi-value, `nil`, or `list`.
-(def xa-air-l-cw-wrap-opt (j)
+(def- xa-air-l-cw-wrap-opt (j)
   (cond
     ((or (eq j 'none) (xa-air-l-cw-mv-p j)) 'none)
     ((eq j 'bot) "nil")
@@ -928,7 +928,7 @@
 ;; A quoted vector literal reaches the walk as the reader's `(__xa_vec_lit e ...)` marker list, never as a `vecp`,
 ;; so it must be classified as a tuple before the `pairp` arm (matching `xa-air-l-emit-quoted`); misreading it as
 ;; `"pair"` would elide a `pair` guard on a value that is really a boxed vector.
-(def xa-air-l-cw-datum-kind (d)
+(def- xa-air-l-cw-datum-kind (d)
   (cond
     ((null d) "nil")
     ((f64p d) "f64")
@@ -1007,7 +1007,7 @@
 
 ;; Result kind of a direct call to `nm`: the kind of a single-value scalar return guard (which the callee checks on
 ;; every value it returns), else the kind inferred for an unguarded body (`ret-kinds`), else unknown.
-(def xa-air-l-cw-ret-kind (nm ctx)
+(def- xa-air-l-cw-ret-kind (nm ctx)
   (xa-air-l-cw-ret-kind-rk (xa-sb-get-val nm (vec-ref ctx 1)) (xa-sb-get-val nm (vec-ref ctx 4))))
 
 ;; Kind of a call's result when its callee checks return guard descriptor `d`: a singleton symbol guard, or a union
@@ -1029,7 +1029,7 @@
 
 ;; xa-air-l-cw-ret-kind for a callee whose signature `sig` and `ret-kinds` entry `rk` (nil when absent) the call site
 ;; already read. Signatures are lists and inferred kinds are never nil, so each read decides membership too.
-(def xa-air-l-cw-ret-kind-rk (sig rk)
+(def- xa-air-l-cw-ret-kind-rk (sig rk)
   (let ((rg (if (and (pairp sig) (pairp (cdr sig)) (pairp (cdr (cdr sig))) (pairp (cdr (cdr (cdr sig)))))
               (car (cdr (cdr (cdr sig))))
               nil)))
@@ -1057,7 +1057,7 @@
 
 ;; Mark candidate (or hypothesis-eligible helper) `nm` as escaped (used as a value, shadowed, or called with a
 ;; mismatched arity). While logging inside `xa-air-l-cw-fix`, only records the event since `ctx[3]` is discarded.
-(def xa-air-l-cw-escape (nm ctx)
+(def- xa-air-l-cw-escape (nm ctx)
   (if (or (xa-sb-has-p nm (vec-ref ctx 0)) (xa-cwh-elig-p nm ctx))
     (let ((lg (vec-ref ctx 7)))
       (cond
@@ -1069,11 +1069,11 @@
 
 ;; While inferring return kinds (`cur-fn` set), remember that the current function calls `nm` so a change of `nm`'s
 ;; inferred kind re-queues it.
-(def xa-air-l-cw-note-call (nm ctx)
+(def- xa-air-l-cw-note-call (nm ctx)
   (xa-air-l-cw-note-call-rk nm (xa-sb-has-p nm (vec-ref ctx 4)) ctx))
 
 ;; xa-air-l-cw-note-call given whether `nm` has an inferred kind (`in-rk`).
-(def xa-air-l-cw-note-call-rk (nm in-rk ctx)
+(def- xa-air-l-cw-note-call-rk (nm in-rk ctx)
   (let ((cur (vec-ref ctx 6)))
     (if (or (not (stringp cur)) (not in-rk))
       ctx
@@ -1084,7 +1084,7 @@
 
 ;; Bind `nm` to kind `k` in a symbol-keyed closed-world scope `(vars . setq-set)` (unknown when the scope reassigns it);
 ;; binding a candidate's name shadows the function, so the candidate is conservatively escaped. Returns `(env . ctx)`.
-(def xa-air-l-cw-bind (nm k env ctx)
+(def- xa-air-l-cw-bind (nm k env ctx)
   (let ((sq (cdr env))
         (vm (car env)))
     (cons (cons (if (xa-bi-alias-p nm) vm
@@ -1093,14 +1093,14 @@
           (xa-air-l-cw-escape nm ctx))))
 
 ;; Bind a name list to a kind list in order (parallel `let`), returning `(env . ctx)`.
-(def xa-air-l-cw-bind-all (names kinds env ctx)
+(def- xa-air-l-cw-bind-all (names kinds env ctx)
   (if (null names)
     (cons env ctx)
     (let ((br (xa-air-l-cw-bind (car names) (if (pairp kinds) (car kinds) 'none) env ctx)))
       (xa-air-l-cw-bind-all (cdr names) (if (pairp kinds) (cdr kinds) nil) (car br) (cdr br)))))
 
 ;; Bind `lambda` or `mv-let` names (bare symbols or typed `(x T)` forms) as unknown kinds, returning `(env . ctx)`.
-(def xa-air-l-cw-bind-unknown (ps env ctx)
+(def- xa-air-l-cw-bind-unknown (ps env ctx)
   (if (not (pairp ps))
     (cons env ctx)
     (let* ((p (car ps))
@@ -1115,7 +1115,7 @@
 
 ;; Bind `mv-let`/`bind` names to the slots of producer kind `p`: per-slot kinds of a multiple-value kind, a single
 ;; value's kind for the first name, `'bot` for all when `p` yields nothing, and unknown otherwise. Returns `(env . ctx)`.
-(def xa-air-l-cw-bind-mv (vars p env ctx)
+(def- xa-air-l-cw-bind-mv (vars p env ctx)
   (if (not (pairp vars))
     (cons env ctx)
     (let* ((v (car vars))
@@ -1133,7 +1133,7 @@
 
 ;; Make the bound names among `names` unknown (variables a `lambda` body reassigns; captures are by value, so every
 ;; other captured variable keeps its kind).
-(def xa-air-l-cw-forget (names vm)
+(def- xa-air-l-cw-forget (names vm)
   (if (null names)
     vm
     (let ((sy (string-to-symbol (car names))))
@@ -1141,7 +1141,7 @@
 
 ;; Kind of a symbol reference resolved like `xa-air-l-eval`; a candidate used as a value escapes. Returns `(k . ctx)`.
 ;; Scope kinds are never nil, so one lookup both finds a bound name and reads its kind.
-(def xa-air-l-cw-sym-kind (e env ctx)
+(def- xa-air-l-cw-sym-kind (e env ctx)
   (let ((vk (get (car env) e)))
     (if (not (null vk))
       (cons vk ctx)
@@ -1158,18 +1158,18 @@
 
 ;; Prepend a lazy `(evs exprs . env)` frame evaluating `exprs` left to right (xa-air-l-cw-run evaluates the first and
 ;; re-queues the rest), leaving one kind per expression on the kind stack.
-(def xa-air-l-cw-push-args (exprs env ks)
+(def- xa-air-l-cw-push-args (exprs env ks)
   (if (pairp exprs) (cons (cons 'evs (cons exprs env)) ks) ks))
 
 ;; Prepend frames evaluating a body sequence (each non-final value popped) so only its last kind remains; an empty
 ;; body yields `nil`.
-(def xa-air-l-cw-push-seq (body env ks)
+(def- xa-air-l-cw-push-seq (body env ks)
   (if (null body)
     (cons (list 'push "nil") ks)
     (xa-air-l-cw-push-seq-rev (reverse body) env ks t)))
 
 ;; Prepend the frames of a reversed body sequence; `last-p` marks the final expression, whose kind is kept.
-(def xa-air-l-cw-push-seq-rev (rbody env ks last-p)
+(def- xa-air-l-cw-push-seq-rev (rbody env ks last-p)
   (if (null rbody)
     ks
     (xa-air-l-cw-push-seq-rev (cdr rbody) env
@@ -1185,13 +1185,13 @@
     (xa-air-l-cw-take (cdr vs) (fx- n 1) (cons (car vs) acc))))
 
 ;; Pop `n` kinds and push their join.
-(def xa-air-l-cw-pop-join (vs n acc)
+(def- xa-air-l-cw-pop-join (vs n acc)
   (if (or (fx<= n 0) (null vs))
     (cons acc vs)
     (xa-air-l-cw-pop-join (cdr vs) (fx- n 1) (xa-air-l-cw-join acc (car vs)))))
 
 ;; Builtin a call head resolves to (an `__xa_b_` alias, else a name no local or user function shadows), or nil.
-(def xa-air-l-cw-bi-head (hd env ctx)
+(def- xa-air-l-cw-bi-head (hd env ctx)
   (cond
     ((or (null hd) (not (symbolp hd))) nil)
     ((has (car env) hd) nil)
@@ -1204,7 +1204,7 @@
 
 ;; Narrow variable `x` to kind `k` in a symbol-keyed branch scope, keeping an already more precise kind and leaving
 ;; reassigned (`__xa_setq`) or unbound names alone.
-(def xa-air-l-cw-narrow (x k env)
+(def- xa-air-l-cw-narrow (x k env)
   (let* ((vm (car env))
          (cur (get vm x))
          (sq (cdr env)))
@@ -1216,7 +1216,7 @@
 
 ;; Branch scopes `(then-env . else-env)` of an atomic test: a builtin type predicate applied to a variable, or a bare
 ;; `list`-kinded variable (non-nil means `pair`); any other test refines nothing.
-(def xa-air-l-cw-refine-atom (tst env ctx)
+(def- xa-air-l-cw-refine-atom (tst env ctx)
   (cond
     ((and (pairp tst) (or (eq (car tst) '__xa_raw_f64_struct_p) (eq (car tst) '__xa_raw_i64_struct_p))
           (xa-air-proper-list-p tst) (fx= (xa-list-len tst) 4)
@@ -1246,13 +1246,13 @@
     (t (cons env env))))
 
 ;; Then-scope of an `and` of tests: each atomic conjunct narrows the scope seen by the rest.
-(def xa-air-l-cw-refine-and (conj env ctx)
+(def- xa-air-l-cw-refine-and (conj env ctx)
   (if (not (pairp conj))
     env
     (xa-air-l-cw-refine-and (cdr conj) (car (xa-air-l-cw-refine-atom (car conj) env ctx)) ctx)))
 
 ;; Branch scopes of a test: an atomic test, its builtin `null`/`not` negation (scopes swapped), or an `and` form.
-(def xa-air-l-cw-refine (tst env ctx)
+(def- xa-air-l-cw-refine (tst env ctx)
   (let ((bn (if (and (pairp tst) (xa-air-proper-list-p tst)) (xa-air-l-cw-bi-head (car tst) env ctx) nil)))
     (cond
       ((and (or (equal bn "null") (equal bn "not")) (pairp (cdr tst)) (null (cdr (cdr tst))))
@@ -1262,14 +1262,14 @@
       (t (xa-air-l-cw-refine-atom tst env ctx)))))
 
 ;; Pair each `and` operand with its scope (narrowed by the atomic tests before it), in reverse order.
-(def xa-air-l-cw-and-scopes (args env ctx acc)
+(def- xa-air-l-cw-and-scopes (args env ctx acc)
   (if (not (pairp args))
     acc
     (xa-air-l-cw-and-scopes (cdr args) (car (xa-air-l-cw-refine-atom (car args) env ctx)) ctx
       (cons (cons (car args) env) acc))))
 
 ;; Prepend frames for reversed `(expr . scope)` pairs, popping every value but the last.
-(def xa-air-l-cw-push-scoped-rev (rpairs ks last-p)
+(def- xa-air-l-cw-push-scoped-rev (rpairs ks last-p)
   (if (null rpairs)
     ks
     (xa-air-l-cw-push-scoped-rev (cdr rpairs)
@@ -1279,7 +1279,7 @@
       nil)))
 
 ;; Prepend frames for reversed `or` operands, projecting each non-final result to its non-nil slot-0 kind.
-(def xa-air-l-cw-push-or-rev (rargs env ks last-p)
+(def- xa-air-l-cw-push-or-rev (rargs env ks last-p)
   (if (null rargs)
     ks
     (xa-air-l-cw-push-or-rev (cdr rargs) env
@@ -1287,7 +1287,7 @@
       nil)))
 
 ;; True when some `cond` clause always matches (an unshadowed `t`/`else`/`otherwise` test, or a literal test with a body).
-(def xa-air-l-cw-cond-has-def (cls env fn-sigs)
+(def- xa-air-l-cw-cond-has-def (cls env fn-sigs)
   (cond
     ((null cls) nil)
     ((and (pairp (car cls))
@@ -1299,7 +1299,7 @@
 
 ;; Prepend the frames of reversed `cond` clauses: a default yields its body (or `t`), a 1-element clause its test value,
 ;; any other clause its body (in the test's then-scope) after the popped test. Malformed clauses yield `'none`.
-(def xa-air-l-cw-push-cond-rev (rcls env ctx ks)
+(def- xa-air-l-cw-push-cond-rev (rcls env ctx ks)
   (if (null rcls)
     ks
     (let ((cl (car rcls))
@@ -1319,7 +1319,7 @@
                    (cons (list 'pop) (xa-air-l-cw-push-seq body (car (xa-air-l-cw-refine tst env ctx)) ks)))))))))))
 
 ;; Prepend the frames of reversed `case` clauses (keys are literal data; empty bodies yield `nil`).
-(def xa-air-l-cw-push-case-rev (rcls env ks)
+(def- xa-air-l-cw-push-case-rev (rcls env ks)
   (if (null rcls)
     ks
     (let ((cl (car rcls)))
@@ -1329,14 +1329,14 @@
           (xa-air-l-cw-push-seq (cdr cl) env ks))))))
 
 ;; True when some `case` clause is a `t`/`else` default.
-(def xa-air-l-cw-case-has-def (cls)
+(def- xa-air-l-cw-case-has-def (cls)
   (cond
     ((null cls) nil)
     ((and (pairp (car cls)) (xa-air-l-is-case-default-p (car (car cls)))) t)
     (t (xa-air-l-cw-case-has-def (cdr cls)))))
 
 ;; Evaluate the next `let*` binding's right-hand side (bound by a `lets` frame), or queue the body once all are bound.
-(def xa-air-l-cw-lets-step (bs body env ks vs ctx)
+(def- xa-air-l-cw-lets-step (bs body env ks vs ctx)
   (if (null bs)
     (xa-air-l-cw-run (xa-air-l-cw-push-seq body env ks) vs ctx)
     (let ((b0 (if (pairp bs) (xa-air-l-let-bind-name (car bs)) nil)))
@@ -1374,7 +1374,7 @@
 
 ;; Queue a call whose head symbol resolves like `xa-air-l-plan-call-opts`: `__xa_b_` alias, lexical closure, user
 ;; function (a direct call site, or an escape on an arity mismatch), then builtin.
-(def xa-air-l-cw-ev-call (hd args argc env ks vs ctx)
+(def- xa-air-l-cw-ev-call (hd args argc env ks vs ctx)
   (if (has (car env) hd)
     (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'popn argc 'none) ks)) vs ctx)
     (let* ((hn (symbol-to-string hd))
@@ -1409,7 +1409,7 @@
 
 ;; Dispatch a list form, mirroring the special forms of `xa-air-l-eval-call` (anything malformed yields `'none`, since
 ;; lowering rejects it anyway). `e` is a pair, so it is a proper list exactly when its argument list is.
-(def xa-air-l-cw-ev-list (e env ks vs ctx)
+(def- xa-air-l-cw-ev-list (e env ks vs ctx)
   (xa-air-l-cw-ev-form e (xa-air-l-cw-plen (cdr e) 0) env ks vs ctx))
 
 ;; xa-air-l-cw-ev-list for a form with argument count `argc` (-1 for an improper list).
@@ -1498,7 +1498,7 @@
         (t (xa-air-l-cw-ev-call hd args argc env ks vs ctx))))))
 
 ;; Evaluate one AST expression of the closed-world walk: push its kind, or the frames computing it, and resume.
-(def xa-air-l-cw-ev (e env ks vs ctx)
+(def- xa-air-l-cw-ev (e env ks vs ctx)
   (cond
     ((null e) (xa-air-l-cw-run ks (cons "nil" vs) ctx))
     ((symbolp e)
@@ -1511,7 +1511,7 @@
     (t (xa-air-l-cw-run ks (cons (xa-air-l-cw-datum-kind e) vs) ctx))))
 
 ;; Elementwise AND of a candidate's guard proofs with whether each argument kind satisfies its parameter's guard.
-(def xa-air-l-cw-and-proofs (pg kinds old acc)
+(def- xa-air-l-cw-and-proofs (pg kinds old acc)
   (if (null pg)
     (reverse acc)
     (let ((ok (and (pairp old) (car old)
@@ -1521,7 +1521,7 @@
 
 ;; Record one direct call of `nm` (argument kinds `kinds`, in order) against its hypotheses and, escaped or not, its
 ;; guard proofs, marking a candidate called (slot 12). While logging in `xa-air-l-cw-fix`, only appends the log event.
-(def xa-air-l-cw-record (nm kinds ctx0)
+(def- xa-air-l-cw-record (nm kinds ctx0)
   (let ((lg (vec-ref ctx0 7)))
     (if (not (null lg))
       (if (or (xa-sb-has-p nm (vec-ref ctx0 0)) (xa-cwh-elig-p nm ctx0))
@@ -1544,13 +1544,13 @@
 
 ;; True for the builtins whose xa-air-l-cw-bi-kind result reads their argument kinds (`vec-set`, `put`, `at`) or count
 ;; (`list`, `vec`); every other builtin's result kind depends on its name alone.
-(def xa-air-l-cw-bi-dep-p (bn)
+(def- xa-air-l-cw-bi-dep-p (bn)
   (or (equal bn "put") (equal bn "at") (equal bn "list") (equal bn "vec") (equal bn "vec-set")
       (equal bn "cons") (equal bn "cdr")))
 
 ;; Result kind of a builtin outside xa-air-l-cw-bi-dep-p through the context's per-module memo (result kinds are never
 ;; nil, so a nil read is a miss). Returns `(kind . ctx)`.
-(def xa-air-l-cw-bi-memo (bn ctx)
+(def- xa-air-l-cw-bi-memo (bn ctx)
   (let ((hit (xa-sb-get-val bn (vec-ref ctx 8))))
     (if (not (null hit))
       (cons hit ctx)
@@ -1559,7 +1559,7 @@
 
 ;; Frame interpreter of the closed-world walk over the continuation stack `ks` and kind stack `vs`, returning the final
 ;; `(vs . ctx)`; `ctx` is the closed-world context of xa-air-l-cw-ctx-set.
-(def xa-air-l-cw-run (ks vs ctx)
+(def- xa-air-l-cw-run (ks vs ctx)
   (if (null ks)
     (cons vs ctx)
     (let* ((fr (car ks))
@@ -1650,7 +1650,7 @@
         (t (xa-air-l-cw-run rem vs ctx))))))
 
 ;; Map each parameter's interned symbol to its runtime guard kind (unknown when unguarded or reassigned by `__xa_setq`).
-(def xa-air-l-cw-param-env (rnames pguards sq (vm !map)) -> !map
+(def- xa-air-l-cw-param-env (rnames pguards sq (vm !map)) -> !map
   (if (not (pairp rnames))
     vm
     (let* ((nm (car rnames))
@@ -1660,7 +1660,7 @@
         (if (xa-bi-alias-p nm) vm (put vm (string-to-symbol nm) k))))))
 
 ;; Mark candidates shadowed by a definition's parameter names as escaped.
-(def xa-air-l-cw-mark-names (rnames ctx)
+(def- xa-air-l-cw-mark-names (rnames ctx)
   (if (not (pairp rnames))
     ctx
     (xa-air-l-cw-mark-names (cdr rnames) (if (stringp (car rnames)) (xa-air-l-cw-escape (car rnames) ctx) ctx))))
@@ -1688,7 +1688,7 @@
           (t (xa-sb-put nm (car r) bks)))))))
 
 ;; The setq name set (xa-air-l-scan-setq-names) of every definition body, in definition order.
-(def xa-air-l-cw-setq-sets (defs acc)
+(def- xa-air-l-cw-setq-sets (defs acc)
   (if (null defs)
     (reverse acc)
     (xa-air-l-cw-setq-sets (cdr defs) (cons (xa-air-l-scan-setq-names (nth 4 (car defs))) acc))))
@@ -1718,7 +1718,7 @@
 
 ;; Push the forms of a body sequence onto the tail-self worklist as `(form . tail-p)` items: the last proper element
 ;; with flag `tl`, every other element (an improper tail atom included) non-tail.
-(def xa-air-l-cw-tself-seq (forms tl stk)
+(def- xa-air-l-cw-tself-seq (forms tl stk)
   (cond
     ((null forms) stk)
     ((not (pairp forms)) (cons (cons forms nil) stk))
@@ -1726,14 +1726,14 @@
     (t (xa-air-l-cw-tself-seq (cdr forms) tl (cons (cons (car forms) nil) stk)))))
 
 ;; Push every element of a (possibly improper) list onto the tail-self worklist as non-tail.
-(def xa-air-l-cw-tself-all (xs stk)
+(def- xa-air-l-cw-tself-all (xs stk)
   (cond
     ((null xs) stk)
     ((not (pairp xs)) (cons (cons xs nil) stk))
     (t (xa-air-l-cw-tself-all (cdr xs) (cons (cons (car xs) nil) stk)))))
 
 ;; Push the clauses of a `cond` (test non-tail, body tail `tl`; a test-only or malformed clause wholly non-tail).
-(def xa-air-l-cw-tself-cond (cls tl stk)
+(def- xa-air-l-cw-tself-cond (cls tl stk)
   (cond
     ((not (pairp cls)) (xa-air-l-cw-tself-all cls stk))
     (t
@@ -1744,7 +1744,7 @@
            (cons (cons cl nil) stk)))))))
 
 ;; Push the clauses of a `case` (literal keys skipped, body tail `tl`; a malformed clause wholly non-tail).
-(def xa-air-l-cw-tself-case (cls tl stk)
+(def- xa-air-l-cw-tself-case (cls tl stk)
   (cond
     ((not (pairp cls)) (xa-air-l-cw-tself-all cls stk))
     (t
@@ -1756,7 +1756,7 @@
 
 ;; Worklist of xa-air-l-cw-tail-self-p over `(form . tail-p)` items; nil at the first use of `self` that is not the head
 ;; of a tail-position call.
-(def xa-air-l-cw-tself-loop (stk self)
+(def- xa-air-l-cw-tself-loop (stk self)
   (if (null stk)
     t
     (let* ((it (car stk))
@@ -1792,7 +1792,7 @@
 
 ;; Push every element of each `let` binding (name, type and right-hand side alike) onto the tail-self worklist as
 ;; non-tail, so a binding is never mistaken for a form headed by its name.
-(def xa-air-l-cw-tself-binds (bs stk)
+(def- xa-air-l-cw-tself-binds (bs stk)
   (cond
     ((not (pairp bs)) (if (null bs) stk (cons (cons bs nil) stk)))
     ((pairp (car bs)) (xa-air-l-cw-tself-binds (cdr bs) (xa-air-l-cw-tself-all (car bs) stk)))
@@ -1876,7 +1876,7 @@
       (xa-air-l-cw-guards-loop (nth 6 d) (nth 3 sg) nil))))
 
 ;; Zip scalar parameter guards with struct guard descriptors (a scalar guard wins; there is never both).
-(def xa-air-l-cw-guards-loop (pg sd acc)
+(def- xa-air-l-cw-guards-loop (pg sd acc)
   (if (and (null pg) (null sd))
     (reverse acc)
     (let* ((g (if (pairp pg) (car pg) nil))
@@ -1921,12 +1921,12 @@
       (xa-sb-put (car names) (xa-air-l-cw-trues (xa-sb-get-val (car names) cands) nil) acc))))
 
 ;; One `t` per element of `xs`.
-(def xa-air-l-cw-trues (xs acc)
+(def- xa-air-l-cw-trues (xs acc)
   (if (null xs) acc (xa-air-l-cw-trues (cdr xs) (cons t acc))))
 
 ;; Imported fact for guard kind `g`: `fix`, `(kind K)` for a concrete AIR kind, or nil for the `int`/`list`/`number`
 ;; unions, whose values span several kinds (a fixnum-only `fix` fact on an `int` would let a BigInt be read as one).
-(def xa-air-l-cw-kind-fact (g)
+(def- xa-air-l-cw-kind-fact (g)
   (cond
     ((equal g "fix") "fix")
     ((xa-air-l-gk-int-p g) nil)
@@ -1936,7 +1936,7 @@
 ;; Drop each proven guard of the guard kinds `cg` (a nil slot in the scalar guards `pg`; a struct/tuple/opt guard is
 ;; dropped by `xa-air-l-cw-rewrap-body`) and move its AIR kind onto the parameter spec as a fact (none for nullable `O`);
 ;; returns `(params . pguards)`.
-(def xa-air-l-cw-rewrite-params (ps cg pg proofs pacc gacc)
+(def- xa-air-l-cw-rewrite-params (ps cg pg proofs pacc gacc)
   (if (null ps)
     (cons (reverse pacc) (reverse gacc))
     (let* ((p (car ps))
@@ -1953,7 +1953,7 @@
         (cons (if (or ok (not (pairp pg))) nil (car pg)) gacc)))))
 
 ;; Per-parameter flags: a struct/tuple/opt guard kind proven at every call site (its body-wrapping guard is dropped).
-(def xa-air-l-cw-st-drops (cg proofs acc)
+(def- xa-air-l-cw-st-drops (cg proofs acc)
   (if (null cg)
     (reverse acc)
     (xa-air-l-cw-st-drops (cdr cg) (if (pairp proofs) (cdr proofs) nil)
@@ -1963,7 +1963,7 @@
 
 ;; AIR refinement kind string for the inner type of a dropped `(O . inner)` parameter, or nil for unions
 ;; (the `int` union included: no single kind covers both a fixnum and a BigInt).
-(def xa-air-l-cw-opt-refine-kind (inner)
+(def- xa-air-l-cw-opt-refine-kind (inner)
   (cond
     ((equal inner "fix") "fix")
     ((xa-air-l-gk-int-p inner) nil)
@@ -1973,7 +1973,7 @@
 
 ;; Build extra `kst` entries for CW-dropped plain-vec (`(pn 104 len)`, plus `(pn 'st (nf . tag))` for an exact boxed
 ;; struct) and optional (`(pn 'opt kind)`) parameters.
-(def xa-air-l-cw-dropped-kst (rnames cg proofs acc)
+(def- xa-air-l-cw-dropped-kst (rnames cg proofs acc)
   (if (or (null rnames) (null cg))
     acc
     (let* ((pn (car rnames))
@@ -1996,7 +1996,7 @@
     (xa-air-l-strip-contracts (xa-vlin-wrap-param-guards (car rp) (cdr rp) (nth 0 sgi) cmod (nth 4 sgi)))))
 
 ;; True when single return guard list `rg` of a one-value definition is satisfied by its body kind `bk`.
-(def xa-air-l-cw-ret-proven-p (rg rc bk)
+(def- xa-air-l-cw-ret-proven-p (rg rc bk)
   (and (pairp rg) (null (cdr rg)) (equal rc 1) (not (null bk))
        (xa-air-l-cw-sat-p bk (if (stringp (car rg)) (car rg) (xa-air-l-cw-desc-kind (car rg))))))
 
@@ -2055,7 +2055,7 @@
 
 ;; True when an AST body contains a form the raw-return lowering does not handle (`catch-return`, `return-val`,
 ;; `with-arena`, `__xa_setq`, `__xa_while`) anywhere (worklist walk).
-(def xa-air-l-rcc-body-bad-p (stk)
+(def- xa-air-l-rcc-body-bad-p (stk)
   (cond
     ((null stk) nil)
     ((not (pairp (car stk))) (xa-air-l-rcc-body-bad-p (cdr stk)))
@@ -2070,7 +2070,7 @@
          (xa-air-l-rcc-body-bad-p (xa-air-l-rcc-push-items e (cdr stk))))))))
 
 ;; Push the last body form of each `cond`/`case` clause (clauses with a body only).
-(def xa-air-l-rcc-push-clauses (cls stk)
+(def- xa-air-l-rcc-push-clauses (cls stk)
   (cond
     ((not (pairp cls)) stk)
     ((and (pairp (car cls)) (pairp (cdr (car cls))))
@@ -2114,7 +2114,7 @@
                 (xa-air-l-rcc-tails rem fn-sigs (if (xa-sb-has-p hn fn-sigs) (xa-sb-put hn t acc) acc)))))))))))
 
 ;; Every `lambda` form inside an AST (worklist walk), as a list.
-(def xa-air-l-rcc-lambdas (stk acc)
+(def- xa-air-l-rcc-lambdas (stk acc)
   (cond
     ((null stk) acc)
     ((not (pairp (car stk))) (xa-air-l-rcc-lambdas (cdr stk) acc))
@@ -2137,7 +2137,7 @@
       (xa-air-l-rcc-tail-map (cdr defs) fn-sigs skip (xa-air-l-rcc-lam-tails lams fn-sigs acc1)))))
 
 ;; Record each lambda body's tail callees with caller "".
-(def xa-air-l-rcc-lam-tails (lams fn-sigs acc)
+(def- xa-air-l-rcc-lam-tails (lams fn-sigs acc)
   (if (null lams)
     acc
     (let* ((lm (car lams))
@@ -2147,7 +2147,7 @@
         (xa-air-l-rcc-add-callers (if (null t1) nil (map-keys t1)) "" acc)))))
 
 ;; Add `caller` to the caller set of every callee in `callees`.
-(def xa-air-l-rcc-add-callers (callees caller acc)
+(def- xa-air-l-rcc-add-callers (callees caller acc)
   (if (null callees)
     acc
     (let ((cs (xa-sb-get-val (car callees) acc)))
@@ -2155,14 +2155,14 @@
         (xa-sb-put (car callees) (xa-sb-put caller t (if (null cs) (map) cs)) acc)))))
 
 ;; True when some caller in `callers` other than `self` is outside the raw-return set `rset`.
-(def xa-air-l-rcc-bad-caller-p (callers self rset)
+(def- xa-air-l-rcc-bad-caller-p (callers self rset)
   (cond
     ((null callers) nil)
     ((and (not (equal (car callers) self)) (not (xa-sb-has-p (car callers) rset))) t)
     (t (xa-air-l-rcc-bad-caller-p (cdr callers) self rset))))
 
 ;; One pass removing raw-return functions tail-called from outside the set; returns `(rset . changed)`.
-(def xa-air-l-rcc-ret-pass (names tmap rset changed)
+(def- xa-air-l-rcc-ret-pass (names tmap rset changed)
   (if (null names)
     (cons rset changed)
     (let* ((nm (car names))
@@ -2172,7 +2172,7 @@
         (xa-air-l-rcc-ret-pass (cdr names) tmap rset changed)))))
 
 ;; Greatest fixpoint of the raw-return set (bounded; on exhaustion no function returns raw).
-(def xa-air-l-rcc-ret-fix (tmap rset iters)
+(def- xa-air-l-rcc-ret-fix (tmap rset iters)
   (cond
     ((fx= (map-len rset) 0) rset)
     ((fx<= iters 0) (map))
@@ -2182,7 +2182,7 @@
 
 ;; Parameter representation list of a live candidate: "f64" where its `f64` guard is proven at every call site and
 ;; the body never reassigns the parameter, else "val".
-(def xa-air-l-rcc-ptys (cg proofs rnames sq acc)
+(def- xa-air-l-rcc-ptys (cg proofs rnames sq acc)
   (if (null cg)
     (reverse acc)
     (let ((ok (and (equal (car cg) "f64") (pairp proofs) (car proofs)
@@ -2214,7 +2214,7 @@
     (t (xa-air-l-rcc-cap-ptys (cdr ptys) k (cons (car ptys) acc)))))
 
 ;; Applies xa-air-l-rcc-cap-ptys to every entry of a ptys map, dropping entries left with no raw position.
-(def xa-air-l-rcc-cap-map (ks pm k acc)
+(def- xa-air-l-rcc-cap-map (ks pm k acc)
   (if (null ks)
     acc
     (let ((np (xa-air-l-rcc-cap-ptys (xa-sb-get-val (car ks) pm) k nil)))
@@ -2223,7 +2223,7 @@
 ;; First pass over the original definitions: parameter representations of live candidates (any parameter count; the
 ;; FP register budget is applied afterwards by xa-air-l-rcc-cap-map), and the raw-return seed set (single `f64`
 ;; return guard, one result, a body the lowering supports). Returns `(ptys-map . rset)`.
-(def xa-air-l-rcc-seed (defs ctx pm rset)
+(def- xa-air-l-rcc-seed (defs ctx pm rset)
   (if (null defs)
     (cons pm rset)
     (let* ((d (car defs))
@@ -2241,7 +2241,7 @@
         (if rraw (xa-sb-put nm t rset) rset)))))
 
 ;; Canonical builtin name of a call head (`__xa_b_` alias prefix stripped), or nil when the head is not a symbol.
-(def xa-air-l-rcc-head (e)
+(def- xa-air-l-rcc-head (e)
   (if (and (pairp e) (symbolp (car e))) (xa-bi-name (symbol-to-string (car e))) nil))
 
 ;; Arity of an f64 builtin H->L lowering consumes unboxed: ternary fused ops, binary arithmetic/comparison, or unary
@@ -2259,7 +2259,7 @@
 
 ;; True when an expression is statically an f64: a literal, a proven-f64 parameter (`fpar`), an f64 builtin result, or
 ;; a call to a function with a single `f64` return guard.
-(def xa-air-l-rcc-known-f64-p (e fpar fn-sigs)
+(def- xa-air-l-rcc-known-f64-p (e fpar fn-sigs)
   (cond
     ((f64p e) t)
     ((symbolp e) (xa-sb-has-p (symbol-to-string e) fpar))
@@ -2277,19 +2277,19 @@
                 (equal hn "f32-vec-dot") (equal hn "f32-vec-dot-at") (equal hn "ext-bytes-f32-dot-at") (equal hn "ext-bytes-f32-l2-at"))))))))
 
 ;; Push each form of a body under lexical shadow map `shad`: the last with context `ctx`, the others with 'none.
-(def xa-air-l-rcc-push-body (forms ctx shad stk)
+(def- xa-air-l-rcc-push-body (forms ctx shad stk)
   (cond
     ((not (pairp forms)) stk)
     ((not (pairp (cdr forms))) (cons (cons (car forms) (cons ctx shad)) stk))
     (t (xa-air-l-rcc-push-body (cdr forms) ctx shad (cons (cons (car forms) (cons 'none shad)) stk)))))
 
 ;; Push every element of a (possibly improper) list with context 'none under `shad`.
-(def xa-air-l-rcc-push-none (xs shad stk)
+(def- xa-air-l-rcc-push-none (xs shad stk)
   (if (pairp xs) (xa-air-l-rcc-push-none (cdr xs) shad (cons (cons (car xs) (cons 'none shad)) stk)) stk))
 
 ;; Push the bodies of `cond` clauses (tests 'none, bodies per `xa-air-l-rcc-push-body`), or of `case` clauses when
 ;; `case-p` (keys are data), under `shad`.
-(def xa-air-l-rcc-push-clauses-ctx (cls ctx case-p shad stk)
+(def- xa-air-l-rcc-push-clauses-ctx (cls ctx case-p shad stk)
   (cond
     ((not (pairp cls)) stk)
     ((not (pairp (car cls))) (xa-air-l-rcc-push-clauses-ctx (cdr cls) ctx case-p shad stk))
@@ -2300,7 +2300,7 @@
 
 ;; True when every value `stk` can produce is statically an f64: the arms of `if`/`cond` and the last form of a
 ;; `let`/`let*`/`progn` are followed (worklist walk), each leaf passing `xa-air-l-rcc-known-f64-p`.
-(def xa-air-l-rcc-known-f64-tails-p (stk fpar fn-sigs)
+(def- xa-air-l-rcc-known-f64-tails-p (stk fpar fn-sigs)
   (if (null stk)
     t
     (let* ((e (car stk))
@@ -2317,7 +2317,7 @@
 
 ;; The last body form of every `cond` clause pushed onto `stk`; a clause without a body or a final clause other than
 ;; `t`/`else` makes the `cond` able to yield nil, so it pushes nil (never an f64).
-(def xa-air-l-rcc-cond-tails (cls stk)
+(def- xa-air-l-rcc-cond-tails (cls stk)
   (cond
     ((not (pairp cls)) (cons nil stk))
     ((not (and (pairp (car cls)) (pairp (cdr (car cls))))) (cons nil stk))
@@ -2329,7 +2329,7 @@
 ;; Push the operands of a binary/unary f64 builtin under `shad`: an operand H->L lowering consumes unboxed gets context
 ;; 'f64 (a binary operand needs every value of the other operand statically f64, else the cold runtime fallback reads
 ;; the box), the others 'none.
-(def xa-air-l-rcc-push-f64-args (args cls fpar fn-sigs shad stk)
+(def- xa-air-l-rcc-push-f64-args (args cls fpar fn-sigs shad stk)
   (cond
     ((and (fx= cls 2) (pairp args) (pairp (cdr args)) (null (cdr (cdr args))))
      (let ((a (car args))
@@ -2342,7 +2342,7 @@
 
 ;; Push the arguments of a raw-convention call under `shad`: one at a raw-`f64` position gets context 'f64 (the caller
 ;; unboxes it), the others 'none.
-(def xa-air-l-rcc-push-call-args (args ptys shad stk)
+(def- xa-air-l-rcc-push-call-args (args ptys shad stk)
   (if (not (pairp args))
     stk
     (xa-air-l-rcc-push-call-args (cdr args) (if (pairp ptys) (cdr ptys) nil) shad
@@ -2374,7 +2374,7 @@
 ;; `pm`, an unshadowed packed setter lane, or a tail result of a raw-return function when `rraw`, also through the arms
 ;; of an `if`/`cond` and the tail of a `let` in such a position), so H->L lowering never re-boxes `p` and preserves `eq`
 ;; object identity. Worklist items are `(expr ctx . shad)`.
-(def xa-air-l-rcc-uses-ok-p (stk p rraw fpar pm fn-sigs)
+(def- xa-air-l-rcc-uses-ok-p (stk p rraw fpar pm fn-sigs)
   (if (null stk)
     t
     (let* ((it (car stk))
@@ -2434,28 +2434,28 @@
 
 ;; True for a 3-argument `f64-vec-set` / `f32-vec-set` builtin call, whose lane value H->L lowering stores unboxed
 ;; (the packed setter's cold path re-boxes it), so a raw `f64` parameter in that position needs no box.
-(def xa-air-l-rcc-fset-p (hn args fn-sigs)
+(def- xa-air-l-rcc-fset-p (hn args fn-sigs)
   (and (or (equal hn "f64-vec-set") (equal hn "f32-vec-set") (equal hn "ffi-write-f64") (equal hn "ffi-write-f32")) (not (xa-sb-has-p hn fn-sigs))
        (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))) (null (cdr (cdr (cdr args))))))
 
 ;; Push the operands of a packed f64/f32 setter under `shad`: the vector and index with context 'none, the lane value 'f64.
-(def xa-air-l-rcc-push-set-args (args shad stk)
+(def- xa-air-l-rcc-push-set-args (args shad stk)
   (cons (cons (nth 2 args) (cons 'f64 shad))
     (cons (cons (car args) (cons 'none shad)) (cons (cons (nth 1 args) (cons 'none shad)) stk))))
 
 ;; Push every element of a list with context `ctx` under `shad` (the branches of an `if`).
-(def xa-air-l-rcc-push-none-ctx (xs ctx shad stk)
+(def- xa-air-l-rcc-push-none-ctx (xs ctx shad stk)
   (if (pairp xs) (xa-air-l-rcc-push-none-ctx (cdr xs) ctx shad (cons (cons (car xs) (cons ctx shad)) stk)) stk))
 
 ;; Proven-f64 parameter names of a function: the source names at the `f64` positions of `ptys`.
-(def xa-air-l-rcc-fpar (names ptys acc)
+(def- xa-air-l-rcc-fpar (names ptys acc)
   (if (or (null names) (null ptys))
     acc
     (xa-air-l-rcc-fpar (cdr names) (cdr ptys)
       (if (and (equal (car ptys) "f64") (stringp (car names))) (xa-sb-put (car names) t acc) acc))))
 
 ;; Re-check each raw position of one function's representation list under parameter shadow map `shad0`; returns the new list.
-(def xa-air-l-rcc-recheck (names ptys body rraw fpar pm fn-sigs shad0 acc)
+(def- xa-air-l-rcc-recheck (names ptys body rraw fpar pm fn-sigs shad0 acc)
   (if (null ptys)
     (reverse acc)
     (let ((ok (or (not (equal (car ptys) "f64"))
@@ -2463,7 +2463,7 @@
       (xa-air-l-rcc-recheck (cdr names) (cdr ptys) body rraw fpar pm fn-sigs shad0 (cons (if ok (car ptys) "val") acc)))))
 
 ;; One pass of the raw-parameter profitability fixpoint over `defs`; returns `(pm . changed)`.
-(def xa-air-l-rcc-param-pass (defs pm0 pm rset fpars fn-sigs changed)
+(def- xa-air-l-rcc-param-pass (defs pm0 pm rset fpars fn-sigs changed)
   (if (null defs)
     (cons pm changed)
     (let* ((d (car defs))
@@ -2482,7 +2482,7 @@
             rset fpars fn-sigs (or changed (not same))))))))
 
 ;; Greatest fixpoint of raw parameter positions (bounded; on exhaustion no parameter is raw).
-(def xa-air-l-rcc-param-fix (defs pm rset fpars fn-sigs iters)
+(def- xa-air-l-rcc-param-fix (defs pm rset fpars fn-sigs iters)
   (cond
     ((fx= (map-len pm) 0) pm)
     ((fx<= iters 0) (map))
@@ -2492,7 +2492,7 @@
 
 ;; Statically-f64 name sets of every function in `pm`: its proven-f64 parameters plus the let-bound names
 ;; xa-air-l-rcc-let-fpar finds through select chains up to 32 locals deep (a 4-way heap sift-down tournament is 6 deep).
-(def xa-air-l-rcc-fpars (defs pm fn-sigs acc)
+(def- xa-air-l-rcc-fpars (defs pm fn-sigs acc)
   (if (null defs)
     acc
     (let* ((d (car defs))
@@ -2507,13 +2507,13 @@
 ;; name already in the set, or an `if` / `cond` / `let` all of whose tails are), so a binary f64 operand paired with
 ;; such a local counts as an unboxed use. A bounded fixpoint follows chains of such locals one link per pass, stopping at
 ;; a pass that adds nothing; a name bound anywhere to something else stays out. Only profitability depends on it.
-(def xa-air-l-rcc-let-fpar (body fpar fn-sigs (iters i64))
+(def- xa-air-l-rcc-let-fpar (body fpar fn-sigs (iters i64))
   (let* ((r (xa-air-l-rcc-let-scan (list body) fpar fn-sigs (map) (map)))
          (nf (xa-air-l-rcc-let-merge (map-keys (car r)) (cdr r) fpar)))
     (if (or (fx<= iters 0) (fx= (map-len nf) (map-len fpar))) nf (xa-air-l-rcc-let-fpar body nf fn-sigs (fx- iters 1)))))
 
 ;; Adds the names of `ks` absent from `bad` to `fpar`.
-(def xa-air-l-rcc-let-merge (ks bad fpar)
+(def- xa-air-l-rcc-let-merge (ks bad fpar)
   (cond
     ((null ks) fpar)
     ((xa-sb-has-p (car ks) bad) (xa-air-l-rcc-let-merge (cdr ks) bad fpar))
@@ -2521,7 +2521,7 @@
 
 ;; Worklist walk over expressions `stk` classifying every `let` / `let*` binding name as statically f64 (`good`) or
 ;; not (`bad`); returns `(good . bad)`.
-(def xa-air-l-rcc-let-scan (stk fpar fn-sigs good bad)
+(def- xa-air-l-rcc-let-scan (stk fpar fn-sigs good bad)
   (if (null stk)
     (cons good bad)
     (let* ((e (car stk))
@@ -2536,7 +2536,7 @@
 
 ;; Classifies the bindings `bs` of one `let` (see xa-air-l-rcc-let-scan), pushing their inits and the body forms `body`
 ;; onto `stk`; returns `(good bad stk)`.
-(def xa-air-l-rcc-let-binds (bs fpar fn-sigs good bad body stk)
+(def- xa-air-l-rcc-let-binds (bs fpar fn-sigs good bad body stk)
   (if (not (pairp bs))
     (list good bad (xa-air-l-rcc-push-all body stk))
     (let* ((b (car bs))
@@ -2573,7 +2573,7 @@
       (xa-air-l-rcc-attach-direct names pm rset fn-sigs))))
 
 ;; Names of `xs` plus the keys of `m` not already in `xs`.
-(def xa-air-l-rcc-union (xs m)
+(def- xa-air-l-rcc-union (xs m)
   (xa-air-l-rcc-union-loop (map-keys m) (xa-air-l-rcc-name-set xs (map)) xs))
 
 ;; Set of names.
@@ -2581,7 +2581,7 @@
   (if (null xs) acc (xa-air-l-rcc-name-set (cdr xs) (xa-sb-put (car xs) t acc))))
 
 ;; Append the names not in `seen`.
-(def xa-air-l-rcc-union-loop (ks seen acc)
+(def- xa-air-l-rcc-union-loop (ks seen acc)
   (cond
     ((null ks) acc)
     ((xa-sb-has-p (car ks) seen) (xa-air-l-rcc-union-loop (cdr ks) seen acc))
@@ -2593,7 +2593,7 @@
     (if (and (pairp sig) (fx> (xa-list-len sig) 5)) (nth 5 sig) nil)))
 
 ;; True when at least one non-entry definition carries a single-value return guard eligible for return-guard elision.
-(def xa-air-l-cw-any-retguard-p (defs tfn)
+(def- xa-air-l-cw-any-retguard-p (defs tfn)
   (cond
     ((null defs) nil)
     ((let ((d (car defs)))
@@ -2634,7 +2634,7 @@
 
 ;; True for a single return guard descriptor the inline accessor can test without trapping: none, or one descriptor
 ;; `xa-air-l-sacc-gk-ok-p` accepts.
-(def xa-air-l-sacc-rg-ok-p (rgs)
+(def- xa-air-l-sacc-rg-ok-p (rgs)
   (cond
     ((null rgs) t)
     ((not (pairp rgs)) nil)
@@ -2645,7 +2645,7 @@
 ;; (`xa-air-l-emit-one-retguard-nonopt`) both lower to the accessor's own return check: an `h.is`-testable kind, `int`
 ;; or `num`, a boxed or raw struct, an ADT, a `pvec`, a tuple, a typed length-indexed vector, a singleton symbol, or a
 ;; nullable or union of such descriptors. An untestable kind name stays excluded (the two forms would disagree).
-(def xa-air-l-sacc-gk-ok-p (gk)
+(def- xa-air-l-sacc-gk-ok-p (gk)
   (cond
     ((stringp gk) (or (xa-air-l-gk-int-p gk) (xa-air-l-kind-testable-p (xa-air-l-gk-expand gk))))
     ((not (pairp gk)) nil)
@@ -2655,7 +2655,7 @@
            (eq (car gk) 'pvec) (eq (car gk) 'tup) (xa-air-l-gk-tvec-p gk) (xa-air-l-gk-symlit-p gk)))))
 
 ;; True when every member of a union guard's (proper) member list passes `xa-air-l-sacc-gk-ok-p`.
-(def xa-air-l-sacc-gks-ok-p (ms)
+(def- xa-air-l-sacc-gks-ok-p (ms)
   (cond
     ((null ms) t)
     ((not (pairp ms)) nil)
@@ -2664,7 +2664,7 @@
 
 ;; Field slot `k` when the single-form body `body` of a one-parameter definition is `(vec-ref p k)` on its parameter
 ;; `p` (the builtin, unshadowed by a definition or the parameter of that name) with a fixnum literal `k`, else nil.
-(def xa-air-l-sacc-body-slot (params body fn-sigs)
+(def- xa-air-l-sacc-body-slot (params body fn-sigs)
   (if (or (not (pairp params)) (not (null (cdr params))) (not (pairp body)) (not (null (cdr body))))
     nil
     (let ((e (car body)))
@@ -2697,7 +2697,7 @@
       nil)))
 
 ;; Mark the signature of every inlinable boxed struct field accessor among `defs` with its descriptor.
-(def xa-air-l-sacc-sigs (defs fn-sigs cmod)
+(def- xa-air-l-sacc-sigs (defs fn-sigs cmod)
   (if (null defs)
     fn-sigs
     (let* ((e (xa-air-l-sacc-entry (car defs) fn-sigs cmod))
@@ -2711,7 +2711,7 @@
 
 ;; Add -O2 accessor descriptors to the `(fn-sigs defs)` scan result; unchanged without -O2 or types, and in
 ;; instrumented builds (`--trace`, `--profile`, `--check-contracts`), which keep every call as written.
-(def xa-air-l-sacc-apply (sd cmod)
+(def- xa-air-l-sacc-apply (sd cmod)
   (if (or (not (xa-cmod-o2-p cmod)) (null (xa-cmod-typtbl cmod)) (not (null (xa-cmod-trace-fn cmod)))
           (xa-cmod-no-typecheck-p cmod) (not (null (xa-cmod-xcmprof cmod))) (xa-cmod-contracts-p cmod))
     sd
@@ -2727,7 +2727,7 @@
     (if (null bt) sd (list (nth 0 sd) (xa-air-l-bce-defs (nth 1 sd) bt nil)))))
 
 ;; Rebuild every definition record that has a `bcetbl` entry.
-(def xa-air-l-bce-defs (defs bt acc)
+(def- xa-air-l-bce-defs (defs bt acc)
   (if (null defs)
     (reverse acc)
     (let* ((d (car defs))
@@ -2735,18 +2735,18 @@
       (xa-air-l-bce-defs (cdr defs) bt (cons (if (pairp ent) (xa-air-l-bce-def d ent) d) acc)))))
 
 ;; One definition record with its parameter specs (slot 1) extended by entry `(ge0s lelens eqls lenks)`.
-(def xa-air-l-bce-def (d ent)
+(def- xa-air-l-bce-def (d ent)
   (let ((groups (xa-air-l-bce-classes (nth 2 ent) nil)))
     (cons (nth 0 d) (cons (xa-air-l-bce-params (nth 1 d) (nth 0 ent) (nth 3 ent) groups nil) (cdr (cdr d))))))
 
 ;; Group the parameter names linked by equal-length pairs `prs` into disjoint, transitively closed classes.
-(def xa-air-l-bce-classes (prs groups)
+(def- xa-air-l-bce-classes (prs groups)
   (if (null prs)
     groups
     (xa-air-l-bce-classes (cdr prs) (xa-air-l-bce-link (car (car prs)) (cdr (car prs)) groups))))
 
 ;; Merge the classes of names `a` and `b`.
-(def xa-air-l-bce-link (a b groups)
+(def- xa-air-l-bce-link (a b groups)
   (let ((ga (xa-air-l-bce-group-of a groups))
         (gb (xa-air-l-bce-group-of b groups)))
     (if (and (not (null ga)) (equal ga gb))
@@ -2755,21 +2755,21 @@
         (xa-air-l-bce-drop-groups groups ga gb nil)))))
 
 ;; The class containing `nm`, else nil.
-(def xa-air-l-bce-group-of (nm groups)
+(def- xa-air-l-bce-group-of (nm groups)
   (cond
     ((null groups) nil)
     ((xa-air-h2l-bce-mem-p nm (car groups)) (car groups))
     (t (xa-air-l-bce-group-of nm (cdr groups)))))
 
 ;; `groups` without classes `ga` and `gb`.
-(def xa-air-l-bce-drop-groups (groups ga gb acc)
+(def- xa-air-l-bce-drop-groups (groups ga gb acc)
   (cond
     ((null groups) (reverse acc))
     ((or (equal (car groups) ga) (equal (car groups) gb)) (xa-air-l-bce-drop-groups (cdr groups) ga gb acc))
     (t (xa-air-l-bce-drop-groups (cdr groups) ga gb (cons (car groups) acc)))))
 
 ;; Index of the class containing `nm` in `groups`, else nil.
-(def xa-air-l-bce-group-idx (nm groups i)
+(def- xa-air-l-bce-group-idx (nm groups i)
   (cond
     ((null groups) nil)
     ((xa-air-h2l-bce-mem-p nm (car groups)) i)
@@ -2783,7 +2783,7 @@
     (t (xa-air-l-bce-assoc nm (cdr al)))))
 
 ;; Parameter specs `(name type facts)` with the facts of each name added.
-(def xa-air-l-bce-params (ps ge0s lenks groups acc)
+(def- xa-air-l-bce-params (ps ge0s lenks groups acc)
   (if (null ps)
     (reverse acc)
     (let* ((p (car ps))
@@ -2830,7 +2830,7 @@
 
 ;; Marks every definition of an `-O2` module for the AIR-L loop pass (field 14: `'acr-preempt` under preemptive ACR,
 ;; else `t`, wasm32 included via SIMD128); lowering turns it into function attributes.
-(def xa-air-l-loop-opt-apply (sd cmod)
+(def- xa-air-l-loop-opt-apply (sd cmod)
   (let* ((lo0 (and (xa-cmod-o2-p cmod) (if (xa-cmod-acr-preempt-p cmod) 'acr-preempt t)))
          (lo (if (and lo0 (xa-cmod-opt-size-p cmod)) (cons 'size lo0) lo0))
          (fast (equal (xa-cmod-fp-contract-key cmod) "fp-contract=fast")))
@@ -2839,7 +2839,7 @@
       sd)))
 
 ;; Tail-recursive definition loop of xa-air-l-loop-opt-apply.
-(def xa-air-l-loop-opt-defs (defs tag acc)
+(def- xa-air-l-loop-opt-defs (defs tag acc)
   (if (null defs)
     (reverse acc)
     (let ((d (car defs)))
@@ -2888,7 +2888,7 @@
             (xa-air-ok (xa-air-mk-mod mn data fns mattrs))))))))
 
 ;; Public API: lower module forms to AIR-H with a custom entry function name and pure-closure verification flag.
-(def xa-air-lower-mod-forms-opts (mod-name forms top-fn-name pure-clo-verified)
+(def- xa-air-lower-mod-forms-opts (mod-name forms top-fn-name pure-clo-verified)
   (xa-air-lower-mod-forms-ext mod-name forms top-fn-name pure-clo-verified nil))
 
 ;; Public API: lower module forms to AIR-H with a custom entry function name.
@@ -2896,7 +2896,7 @@
   (xa-air-lower-mod-forms-opts mod-name forms top-fn-name nil))
 
 ;; Public API: lower module forms to AIR-H using the default `xa_main` entry function name.
-(def xa-air-lower-forms (mod-name forms)
+(def- xa-air-lower-forms (mod-name forms)
   (xa-air-lower-mod-forms mod-name forms "xa_main"))
 
 ;; Public API: parse an ALIEN source string and lower it into an AIR-H module.

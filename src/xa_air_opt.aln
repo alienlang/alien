@@ -555,11 +555,11 @@
          (cons (car p) valord-rev) (fx+ vid 1) blkidx)))
     ((fx< i ni)
      (let* ((ins (vec-ref insts i))
-            (ds (xa-air-inst-dsts ins)))
+            (ds (if (vecp ins) (vec-ref ins 1) (nth 1 ins))))
        (if (null ds)
          (xa-air-opt-rebuild-u blocks b nb full-p blk-acc nil cur-b insts (fx+ i 1) ni nil nil nil valtbl valord-rev vid blkidx)
-         (let ((op (xa-air-inst-op ins))
-               (facts (xa-air-inst-facts ins))
+         (let ((op (if (vecp ins) (vec-ref ins 2) (nth 2 ins)))
+               (facts (if (vecp ins) (vec-ref ins 4) (nth 4 ins)))
                (d0 (car ds)))
            (if (null (cdr ds))
              (xa-air-opt-rebuild-u blocks b nb full-p blk-acc nil cur-b insts (fx+ i 1) ni nil nil nil
@@ -570,15 +570,16 @@
      (if full-p (list (xa-air-list-to-vec (reverse blk-acc)) valtbl (reverse valord-rev) blkidx) (list valtbl (reverse valord-rev))))
     (t
      (let* ((blk0 (vec-ref blocks b))
-            (bid (xa-air-blk-id blk0)))
+            (bv (vecp blk0))
+            (bid (if bv (vec-ref blk0 1) (nth 1 blk0))))
        (if (and (not full-p) (not (equal bid b)))
          nil
-         (let* ((bname (xa-air-blk-name blk0))
-                (bps (xa-air-blk-params blk0))
-                (is (xa-air-blk-insts blk0))
+         (let* ((bname (if bv (vec-ref blk0 2) (nth 2 blk0)))
+                (bps (if bv (vec-ref blk0 3) (nth 3 blk0)))
+                (is (if bv (vec-ref blk0 4) (nth 4 blk0)))
                 (nblk (if (or (not full-p) (fx= bid b))
                         blk0
-                        (xa-air-mk-blk b bname bps is (xa-air-blk-term blk0) (xa-air-blk-attrs blk0)))))
+                        (xa-air-mk-blk b bname bps is (if bv (vec-ref blk0 5) (nth 5 blk0)) (if bv (vec-ref blk0 6) (nth 6 blk0))))))
            (xa-air-opt-rebuild-u blocks (fx+ b 1) nb full-p
              (if full-p (cons nblk blk-acc) nil) bps b is 0 (vec-len is) nil nil nil
              valtbl valord-rev vid (if full-p (put blkidx bname b) blkidx))))))))
