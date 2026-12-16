@@ -823,6 +823,91 @@
                                (match (enc/webp-encode-vp8-u8 rgb 16384 1 3 75) ((res/Err _) 0) ((res/Ok _) 1))))))))
     (fx+ (fx+ f-lf f-u8-eq) (fx+ f-wide f-neg))))
 
+;; Fills 128x128 Gray8 image forcing non-skipped I16x16 -> skipped I4x4 (mb_skip_coeff=1) -> non-skipped I16x16 (Sol L1).
+(def- make-skip-i4-y2-loop! ((buf !u8-vec) (y i64) (x i64)) -> !u8-vec
+  (cond
+    ((fx>= y 128) buf)
+    ((fx>= x 128) (make-skip-i4-y2-loop! buf (fx+ y 1) 0))
+    (t
+     (let* ((mx (fxshr x 4))
+            (my (fxshr y 4))
+            (lx (fxand x 15))
+            (ly (fxand y 15))
+            (v
+              (cond
+                ((and (fx= my 0) (fx= mx 1)) (if (fx< lx 8) 24 232))
+                ((and (fx= my 1) (fx= mx 0))
+                 (if (fx< ly 8) (fx+ 24 (fxshl (fx- 15 lx) 1)) (fx- 232 (fxshl (fx- 15 lx) 1))))
+                ((and (fx= my 1) (fx= mx 1))
+                 (if (and (fx< ly 8) (fx< lx 8))
+                   24
+                   232))
+                ((and (fx= my 1) (fx= mx 2)) 60)
+                ((and (fx= my 2) (fx= mx 1)) 180)
+                (t 128))))
+       (make-skip-i4-y2-loop! (u8-vec-set buf (fx+ (fx* y 128) x) v) y (fx+ x 1))))))
+
+;; Scans Partition 0 rows for (I16 non-skip -> skipped I4x4 -> I16 non-skip) on row 1 and I16 non-skip below on row 2.
+(def- check-skip-i4-pattern ((bs str) (p0st !i64-vec) (hdr vd/Vp8Hdr) (t0 vd/Vp8Tables)
+                             (rb i64) (y i64) (mask i64)) -> i64
+  (if (fx>= y 3)
+    mask
+    (let* (((p1 !i64-vec) (vd/vp8-parse-intra-row-step! bs p0st hdr t0 rb))
+           (m1 (cond
+                 ((fx= y 1)
+                  (let* ((o0 rb) (o1 (fx+ rb 20)) (o2 (fx+ rb 40))
+                         (ok0 (and (fx= (i64-vec-ref p1 (fx+ o0 2)) 0) (fx= (i64-vec-ref p1 (fx+ o0 1)) 0)))
+                         (ok1 (and (fx= (i64-vec-ref p1 (fx+ o1 2)) 1) (fx= (i64-vec-ref p1 (fx+ o1 1)) 1)))
+                         (ok2 (and (fx= (i64-vec-ref p1 (fx+ o2 2)) 0) (fx= (i64-vec-ref p1 (fx+ o2 1)) 0))))
+                    (if (and ok0 ok1 ok2) (fxor mask 1) mask)))
+                 ((fx= y 2)
+                  (let* ((o1 (fx+ rb 20))
+                         (ok3 (and (fx= (i64-vec-ref p1 (fx+ o1 2)) 0) (fx= (i64-vec-ref p1 (fx+ o1 1)) 0))))
+                    (if ok3 (fxor mask 2) mask)))
+                 (t mask))))
+      (check-skip-i4-pattern bs p1 hdr t0 rb (fx+ y 1) m1))))
+
+;; Fills a 256x256 Gray8 frame with strided flat rows ((mb_y & 7) == 0) and high-contrast diagonal rows (P0 skip-prob guard).
+(def- make-strided-p0-loop! ((buf !u8-vec) (y i64) (x i64)) -> !u8-vec
+  (cond
+    ((fx>= y 256) buf)
+    ((fx>= x 256) (make-strided-p0-loop! buf (fx+ y 1) 0))
+    (t
+     (let ((v
+             (cond
+               ((fx= (fxand (fxshr y 4) 7) 0) 128)
+               ((fx< (fxand (fx+ x y) 7) 4) 24)
+               (t 232))))
+       (make-strided-p0-loop! (u8-vec-set buf (fx+ (fx* y 256) x) v) y (fx+ x 1))))))
+
+;; Verifies skipped-I4x4 Y2 nz bit-8 preservation (Sol L1) and skip-prob-aware Partition 0 headroom guard (H1).
+(def- test-skip-i4-and-p0-guard () -> i64
+  (let* ((sk-buf (make-skip-i4-y2-loop! (u8-vec-make (fx* 128 128) 128) 0 0))
+         (sk-im (match (img/image-make 128 128 1 8 sk-buf) ((res/Ok im) im) ((res/Err e) (error e))))
+         (f-sk-drift (check-prefilter-zero-drift sk-im 50))
+         (f-sk-pat
+           (match (enc/webp-encode-vp8 sk-im 50)
+             ((res/Err _) 1)
+             ((res/Ok bs)
+              (let ((vsz (read-u32le bs 16)))
+                (match (vd/vp8-parse-frame-hdr bs 20 (fx+ 20 vsz))
+                  ((res/Err _) 1)
+                  ((res/Ok pr)
+                   (let* ((hdr (car (car pr))) (t0 (cdr (car pr))) (st0 (cdr pr))
+                          (mw (vd/vp8hdr-mb-w hdr)) (rb (fx+ 11 (fxshl mw 2)))
+                          ((p0st !i64-vec) (vd/vp8-copy-i64! st0 0 (i64-vec-make (fx+ rb (fx* mw 20)) 0) 0 0 7)))
+                     (chk (fx= (check-skip-i4-pattern bs p0st hdr t0 rb 0 0) 3)))))))))
+         (p0-buf (make-strided-p0-loop! (u8-vec-make (fx* 256 256) 128) 0 0))
+         (p0-im (match (img/image-make 256 256 1 8 p0-buf) ((res/Ok im) im) ((res/Err e) (error e))))
+         (f-p0-drift (check-prefilter-zero-drift p0-im 75))
+         (f-p0-u8
+           (match (enc/webp-encode-vp8-u8 p0-buf 256 256 1 75)
+             ((res/Err _) 1)
+             ((res/Ok bs)
+              (let ((p0-len (fxshr (fxor (byte bs 20) (fxor (fxshl (byte bs 21) 8) (fxshl (byte bs 22) 16))) 5)))
+                (chk (and (fx> p0-len 0) (fx<= p0-len 524287))))))))
+    (fx+ (fx+ f-sk-drift f-sk-pat) (fx+ f-p0-drift f-p0-u8))))
+
 ;; Entry point: returns "MEDIA_WEBP_VP8_ENC_OK" on 0 failures, else errors with failure count.
 (def main () -> str
   (let* ((f1 (test-geom))
@@ -831,7 +916,7 @@
          (f4 (test-prefilter-drift-oracle))
          (f5 (fx+ (test-formats-and-cat) (test-adaptive-skip-and-odd-widths)))
          (f6 (fx+ (test-caps-and-negatives) (test-vp8-enc-entry-guards)))
-         (f7 (fx+ (test-i4x4-and-stripes) (test-lpf-and-u8-entrypoints)))
+         (f7 (fx+ (test-i4x4-and-stripes) (fx+ (test-lpf-and-u8-entrypoints) (test-skip-i4-and-p0-guard))))
          (tot (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f4) (fx+ f5 (fx+ f6 f7))))))
     (if (fx= tot 0)
       "MEDIA_WEBP_VP8_ENC_OK"
