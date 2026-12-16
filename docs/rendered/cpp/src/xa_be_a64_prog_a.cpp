@@ -695,7 +695,7 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
 }
 
 /// Return true when `tgt-desc` and `minos` statically guarantee optional ARMv8.0 / mandatory ARMv8.1 CRC32
-/// (macOS, iOS simulator, or iOS with `--minos >= 16`; iOS `< 16` includes A7/A8/A9 which lack CRC32).
+/// (macOS, iOS simulator, or iOS with `--minos >= 17`; iOS `< 17` includes A7/A8/A9 which lack CRC32).
 // local
 [[nodiscard]] AlVal xa_be_a64_static_crc32_p(auto tgt_desc, auto minos) {
   if (al_is_null(tgt_desc)) {
@@ -705,7 +705,7 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
     if (al_equal(os, "darwin") || al_equal(os, "ios-sim")) {
       return true;
     } else if (al_equal(os, "ios")) {
-      return (xa_be_a64_minos_major(minos) >= int64_t{16});
+      return (xa_be_a64_minos_major(minos) >= int64_t{17});
     } else {
       return nullptr;
     }

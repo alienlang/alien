@@ -2067,7 +2067,7 @@
          (r2 (if (pairp exps) (xa-be-wasm-exp-roots exps r1) r1))
          (r3a (if (get caps-in "uses-ffi-cleanup") (cons "rt_ffi_cleanup_unwind" r2) r2))
          (r3b (if (xa-tgt-impl-has-p r0 "rt_fbip_f64_vec_set") (cons "rt_wasm_fbip_f64_vec_set_slow" r3a) r3a))
-         (r3 (if (or (xa-tgt-impl-has-p r0 "rt_ffi_handle_take") (xa-tgt-impl-has-p r0 "rt_ffi_handle_new"))
+         (r3 (if (xa-tgt-impl-has-p r0 "rt_ffi_handle_take")
                (cons "rt_ffi_handle_poison_busy" r3b) r3b))
          (r4 (if (get caps-in "uses-arena")
                (xa-append-fast '("rt_arena_unwind_to_depth" "rt_w2p_wasm_arena_unwind" "rt_arena_enter"

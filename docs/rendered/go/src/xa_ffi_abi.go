@@ -814,7 +814,7 @@ func xaFfiTgtHasEbHostP(tgtDesc any) any {
 	return ((tgtDesc == nil) || ((!alTruthy(xaTgtWasmP(tgtDesc))) && (!alTruthy(xaTgtWin64AbiP(tgtDesc)))))
 }
 
-// Return the 18 logical C lifecycle export names (5 core + 13 R2 ext-bytes) with `--lib-prefix` applied.
+// Return the 19 logical C lifecycle export names (6 core + 13 R2 ext-bytes) with `--lib-prefix` applied.
 func xaFfiLifecycleNames(libPfx any) any {
 	return xaAppendFast(
 		xaFfiLifecycleNamesCore(libPfx),
@@ -836,7 +836,7 @@ func xaFfiLifecycleNames(libPfx any) any {
 	)
 }
 
-// Target-aware lifecycle export list: 18 names on POSIX native targets, 5 core names on Win64 and Wasm32.
+// Target-aware lifecycle export list: 19 names on POSIX native targets, 6 core names on Win64 and Wasm32.
 func xaFfiLifecycleNamesForTgt(libPfx any, tgtDesc any) any {
 	if alTruthy(xaFfiTgtHasEbHostP(tgtDesc)) {
 		return xaFfiLifecycleNames(libPfx)
@@ -2591,7 +2591,7 @@ func xaFfiEmitHeaderExt(exports any, externs any, libPfx any) any {
 	return xaFfiEmitHeaderForTgt(exports, externs, libPfx, nil)
 }
 
-// Emit a deterministic, C99/C++-compatible header declaring the 5 lifecycle exports and every `(export-c ...)` entry.
+// Emit a deterministic, C99/C++-compatible header declaring the 6 lifecycle exports and every `(export-c ...)` entry.
 func xaFfiEmitHeader(exports any, libPfx any) any {
 	return xaFfiEmitHeaderExt(exports, nil, libPfx)
 }

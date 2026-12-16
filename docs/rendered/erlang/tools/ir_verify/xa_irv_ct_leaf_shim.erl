@@ -1464,7 +1464,8 @@ xcl_shim_call_kind(Arch, Pol, Tnm) ->
                     true -> nil;
                     false -> case ((Tnm =:= "__xa_a64_tramp_tc_rest") andalso ((Sub =:= exit) orelse (Sub =:= 'catch-r'))) of
                         true -> 'tc-rest';
-                        false -> case ((Tnm =:= "rt_ffi_set_last_err_val") andalso ((Sub =:= 'catch-f') orelse (Sub =:= 'catch-r'))) of
+                        false -> case (((Tnm =:= "rt_ffi_set_last_err_val") orelse (Tnm =:= "rt_ffi_set_last_err_val_h")) andalso
+                            ((Sub =:= 'catch-f') orelse (Sub =:= 'catch-r'))) of
                             true -> 'cleanup-err';
                             false -> case ((Tnm =:= "rt_arena_unwind_to_depth") andalso ((Sub =:= 'catch-f') orelse (Sub =:= 'catch-r'))) of
                                 true -> 'cleanup-arena';
@@ -1505,7 +1506,7 @@ xcl_shim_call_kind(Arch, Pol, Tnm) ->
                                                                 true -> 'export-open';
                                                                 false -> export
                                                             end;
-                                                            false -> case (Tnm =:= "rt_ffi_set_last_err_val") of
+                                                            false -> case ((Tnm =:= "rt_ffi_set_last_err_val") orelse (Tnm =:= "rt_ffi_set_last_err_val_h")) of
                                                                 true -> 'cleanup-err';
                                                                 false -> case (Tnm =:= "rt_arena_unwind_to_depth") of
                                                                     true -> 'cleanup-arena';

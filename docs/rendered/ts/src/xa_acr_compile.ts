@@ -2559,11 +2559,15 @@ export function xaAcrCompileX64ObjTdFpc(forms: unknown, td: unknown, o2P: unknow
       const exps = (pairp(ffi) ? tail(ffi) : null);
       const cbs = xaFfiCollectCallbacks(cmod0b);
       const hasFfi = (al_bool((!(exps === null))) || (al_bool((!(exts === null))) || al_bool((!(cbs === null)))));
+      const htakeP = xaObjRefsUseHtakeP(uRefs, bcloFlbls);
       const extraRoots = xaAppendFast(
-        (pairp(exps) ? ["rt_lib_exit_maybe_trim"] : null),
+        (al_truthy(htakeP) ? ["rt_ffi_set_last_err_val_h"] : null),
         xaAppendFast(
-          (al_truthy(libP) ? xaFfiEbRtRoots() : null),
-          xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP, hasFfi, bcloFlbls))
+          (pairp(exps) ? ["rt_lib_exit_maybe_trim"] : null),
+          xaAppendFast(
+            (al_truthy(libP) ? xaFfiEbRtRoots() : null),
+            xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP, hasFfi, bcloFlbls))
+          )
         )
       );
       const rtPr = xaAirRtShakenModAndLblMapOpts(td1, null, extraRoots, null);
@@ -2591,12 +2595,18 @@ export function xaAcrCompileX64ObjTdFpc(forms: unknown, td: unknown, o2P: unknow
       const t2 = xaAirM4bTrampParSbIrTd(t1, true, true);
       const t3 = xaAcrX64ShaniTrampIr(t2, rtMod, optFns, userLfuncs);
       const trampIr = xaAcrX64AppendHwLeaves(xaAppendFast(xaAcrCGcRunGateX64(reverse(t3), null, null), tail(pswap)), rtMod);
-      const expIr = xaBeX64EmitExportCTrampsTd(exps, pfx, td1, fnLblMap, libP, userLfuncs, uIrs);
-      const cbIr = xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, null), td1, fnLblMap);
+      const expIr = xaObjX64UseErrH(
+        htakeP,
+        xaBeX64EmitExportCTrampsTd(exps, pfx, td1, fnLblMap, libP, userLfuncs, uIrs)
+      );
+      const cbIr = xaObjX64UseErrH(htakeP, xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, null), td1, fnLblMap));
       const saP = xaObjSaAnchorP(libP, exps, cbs);
       const cbEnterIr = (al_truthy(saP) ? xaObjX64StandaloneCbEnterIr(true) : null);
       const mainIr0 = (al_truthy(libP) ? null : xaBeX64EmitX64CMainTd(xaObjPickEntryLbl(fnLblMap), td1, nurseryBytes));
-      const entryIr = (al_truthy(libP) ? xaAcrLibShutdownGateX64(xaBeX64EmitLibLifecycleWrappersTd(pfx, td1), null) : (al_truthy(saP) ? xaObjX64SaAnchorMain(mainIr0, true) : mainIr0));
+      const entryIr = xaObjX64UseErrH(
+        htakeP,
+        (al_truthy(libP) ? xaAcrLibShutdownGateX64(xaBeX64EmitLibLifecycleWrappersTd(pfx, td1), null) : (al_truthy(saP) ? xaObjX64SaAnchorMain(mainIr0, true) : mainIr0))
+      );
       const codeAll = xaObjFlattenIrsRev(
         [
           entryIr,

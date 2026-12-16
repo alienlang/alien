@@ -893,7 +893,9 @@ private func xaAirRtW1sHofRoutinesPart04() -> Any? {
             "routine",
             "rt_w1s_fbip_vec_set_old",
             [["v", "val"], ["idx", "val"], ["val_v", "val"]],
-            "val",
+            "->",
+            ["val"],
+            ["attrs", "noguard"],
             [
                 "let",
                 [["wi", "i64", ["val->i64", "idx"]]],
@@ -911,29 +913,96 @@ private func xaAirRtW1sHofRoutinesPart04() -> Any? {
                     ["if", ["<", "i", 0], ["set!", "i", ["+", "i", "n"]]],
                     ["if", ["or", ["<", "i", 0], [">=", "i", "n"]], ["tailcall", "rt_prim_oob_val"]],
                     [
-                        "$x8",
+                        "let*",
                         [
-                            "slot",
-                            ["+", ["+", "obj", 16], ["shl", "i", 3]],
-                            "ow",
-                            ["load", "i64", ["i64->ptr", "slot"], 0],
-                            "otg",
-                            ["and", "ow", 7],
-                            "ns",
-                            ["tc-load", "nursery-start"]
+                            ["slot", "i64", ["+", ["+", "obj", 16], ["shl", "i", 3]]],
+                            ["ow", "i64", ["load", "i64", ["i64->ptr", "slot"], 0]],
+                            ["otg", "i64", ["and", "ow", 7]],
+                            ["nv", "i64", ["val->i64", "val_v"]]
                         ],
                         [
-                            "$x11",
+                            "if",
+                            ["u>=", ["-", "otg", 1], 6],
+                            ["progn", ["call-void", "rt_rem_slot", "slot", "nv"], ["ret", "v"]]
+                        ],
+                        [
+                            "let",
+                            [["ns", "i64", ["tc-load", "nursery-start"]]],
                             [
-                                "and",
-                                ["u<", ["-", "otg", 1], 6],
-                                ["u<", ["-", ["-", "ow", "otg"], "ns"], ["-", ["tc-load", "nursery-end"], "ns"]]
+                                "if",
+                                ["u<", ["-", ["-", "ow", "otg"], "ns"], ["-", ["tc-load", "nursery-end"], "ns"]],
+                                [
+                                    "progn",
+                                    ["store", "val", ["i64->ptr", "slot"], 0, "val_v"],
+                                    [
+                                        "impl",
+                                        ["static", ["progn"]],
+                                        ["windows", ["progn"]],
+                                        ["wasm32", ["progn"]],
+                                        [
+                                            "portable",
+                                            [
+                                                "if",
+                                                ["!=", "ow", "nv"],
+                                                [
+                                                    "let",
+                                                    [["ir", "i64", ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 73800]], 0]]],
+                                                    [
+                                                        "if",
+                                                        [
+                                                            "and",
+                                                            ["!=", ["shl", "ir", 16], 0],
+                                                            [
+                                                                "or",
+                                                                [">=", "ir", 0],
+                                                                ["and", ["==", "otg", 5], ["!=", ["and", "ir", -281474976710656], -9223372036854775808]]
+                                                            ]
+                                                        ],
+                                                        [
+                                                            "let",
+                                                            [["cvo", "i64", ["if", ["==", ["and", "nv", 7], 1], ["-", "nv", 1], 0]]],
+                                                            [
+                                                                "if",
+                                                                [
+                                                                    "not",
+                                                                    ["and", ["!=", "cvo", 0], ["or", ["==", ["load", "i64", ["i64->ptr", "cvo"], 8], "ow"], ["==", ["load", "i64", ["i64->ptr", "cvo"], 16], "ow"]]]
+                                                                ],
+                                                                [
+                                                                    "let*",
+                                                                    [["op", "ptr", ["i64->ptr", ["-", "ow", "otg"]]], ["psub", "i64", ["and", ["load", "i64", "op", 0], 248]]],
+                                                                    ["if", ["if", [">=", "ir", 0], ["!=", ["and", ["shr", 577282354, ["shr", "psub", 3]], 1], 0], ["or", ["==", "psub", 64], ["and", ["==", "psub", 168], ["u>=", ["load", "i64", "op", 8], 2048]], ["and", ["==", "psub", 104], ["u>=", ["load", "i64", "op", 8], 8192]]]], ["call-void", "rt_lib_drop_idle_if_ten", ["tc-load", "base"], "ow", "nv"]]
+                                                                ]
+                                                            ]
+                                                        ]
+                                                    ]
+                                                ]
+                                            ]
+                                        ]
+                                    ],
+                                    ["ret", "v"]
+                                ]
                             ],
-                            ["store", "val", ["i64->ptr", "slot"], 0, "val_v"],
+                            ["call-void", "rt_rem_slot", "slot", "nv"],
+                            [
+                                "impl",
+                                ["static", ["progn"]],
+                                ["windows", ["progn"]],
+                                ["wasm32", ["progn"]],
+                                [
+                                    "portable",
+                                    [
+                                        "if",
+                                        [
+                                            "and",
+                                            ["!=", "ow", "nv"],
+                                            ["!=", ["shl", ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 73800]], 0], 16], 0]
+                                        ],
+                                        ["call-void", "rt_lib_drop_idle_if_ten", ["tc-load", "base"], "ow", "nv"]
+                                    ]
+                                ]
+                            ],
                             ["ret", "v"]
-                        ],
-                        ["call-void", "rt_rem_slot", "slot", ["val->i64", "val_v"]],
-                        ["ret", "v"]
+                        ]
                     ]
                 ]
             ]

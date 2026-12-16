@@ -1341,7 +1341,7 @@ def xa_obj_fs_x64_ret_err(ret_ty, on_err, acc):
     else:
         return cons([21], cons([4, 0, v], acc))
 
-# Emit the 5 x86-64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
+# Emit the 6 core x86-64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
 # local
 def xa_obj_fs_x64_lifecycle(lib_pfx):
     pfx = (lib_pfx if stringp(lib_pfx) else "")
@@ -2344,7 +2344,7 @@ def xa_obj_fs_a64_ret_err(ret_ty, on_err, acc):
     else:
         return cons([sym("ret")], xa_be_a64_emit_imm64_onto(0, v, acc))
 
-# Emit the 5 AArch64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
+# Emit the 6 core AArch64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
 # local
 def xa_obj_fs_a64_lifecycle(lib_pfx):
     pfx = (lib_pfx if stringp(lib_pfx) else "")

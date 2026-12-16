@@ -116,7 +116,7 @@ xa_be_a64_emit_export_c_tramp(ExportDecl, LibPfx, TgtDesc) ->
         al_str(xa_ffi_exp_alien_fn(ExportDecl))
     ).
 
-%% Emit the 5 core C-ABI library lifecycle wrapper symbols (plus 13 R2 ext-bytes wrappers when `eb-p`) plus rt_lib_run_init_on_tc.
+%% Emit the 6 core C-ABI library lifecycle wrapper symbols (plus 13 R2 ext-bytes wrappers when `eb-p`) plus rt_lib_run_init_on_tc.
 xa_be_a64_emit_lib_lifecycle_wrappers_opt(LibPfx, EbP) ->
     Pfx = case is_list(LibPfx) of
         true -> LibPfx;
@@ -291,7 +291,7 @@ xa_be_a64_emit_run_trim_gc() ->
     end,
     lists:reverse(A).
 
-%% Compatibility wrapper emitting all 18 AArch64 `--lib` lifecycle wrappers (5 core + 13 ext-bytes).
+%% Compatibility wrapper emitting all 19 AArch64 `--lib` lifecycle wrappers (6 core + 13 ext-bytes).
 xa_be_a64_emit_lib_lifecycle_wrappers(LibPfx) ->
     xa_be_a64_emit_lib_lifecycle_wrappers_opt(LibPfx, true).
 

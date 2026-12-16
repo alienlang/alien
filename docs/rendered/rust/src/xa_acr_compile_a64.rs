@@ -1423,13 +1423,17 @@ pub fn xa_acr_compile_a64_obj_td_fpc(forms: Val, td: Val, o2_p: Val, preempt_p: 
             let exps = (if pairp(ffi) { tail(ffi) } else { None });
             let cbs = xa_ffi_collect_callbacks(cmod0b);
             let has_ffi = ((!exps.is_none()) || ((!exts.is_none()) || (!cbs.is_none())));
+            let htake_p = xa_obj_refs_use_htake_p(u_refs, bclo_flbls);
             let eb_roots = (if al_truthy(&(lib_p1)) { xa_ffi_eb_rt_roots() } else { None });
             let extra_roots = xa_obj_a64_darwin_main_roots(
                 apple_p,
                 lib_p1,
                 xa_append_fast(
-                    eb_roots,
-                    xa_append_fast(u_refs, xa_obj_rt_roots_for(cmod0c, lib_p1, has_ffi, bclo_flbls))
+                    (if al_truthy(&(htake_p)) { vec!["rt_ffi_set_last_err_val_h"] } else { None }),
+                    xa_append_fast(
+                        eb_roots,
+                        xa_append_fast(u_refs, xa_obj_rt_roots_for(cmod0c, lib_p1, has_ffi, bclo_flbls))
+                    )
                 )
             );
             let rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(td1, None, extra_roots, None);
@@ -1457,20 +1461,29 @@ pub fn xa_acr_compile_a64_obj_td_fpc(forms: Val, td: Val, o2_p: Val, preempt_p: 
                 xa_acr_a64_gc_run_gate(xa_obj_a64_rt_tramps(pthread_p, (if al_truthy(&(lib_p1)) { lib_p1 } else { has_ffi })), None, None),
                 tail(pswap)
             );
-            let exp_ir = xa_obj_a64_emit_tramps_indexed(
-                exps,
-                pfx,
-                td1,
-                fn_lbl_map,
-                lib_p1,
-                None,
-                xa_be_a64_use_lse_p(cmod0b),
-                None
+            let exp_ir = xa_obj_a64_use_err_h(
+                htake_p,
+                xa_obj_a64_emit_tramps_indexed(
+                    exps,
+                    pfx,
+                    td1,
+                    fn_lbl_map,
+                    lib_p1,
+                    None,
+                    xa_be_a64_use_lse_p(cmod0b),
+                    None
+                )
             );
-            let cb_ir = xa_be_a64_emit_callback_tramps_lse(cbs, lib_p1, td1, fn_lbl_map, xa_be_a64_use_lse_p(cmod0b));
+            let cb_ir = xa_obj_a64_use_err_h(
+                htake_p,
+                xa_be_a64_emit_callback_tramps_lse(cbs, lib_p1, td1, fn_lbl_map, xa_be_a64_use_lse_p(cmod0b))
+            );
             let sa_p = xa_obj_sa_anchor_p(lib_p1, exps, cbs);
             let main_ir0 = (if al_truthy(&(lib_p1)) { None } else { (if al_truthy(&(apple_p)) { xa_be_a64_emit_darwin_main_sized(xa_obj_pick_entry_lbl(fn_lbl_map), td1, nursery_bytes) } else { xa_be_a64_emit_linux_c_main(xa_obj_pick_entry_lbl(fn_lbl_map), nursery_bytes) }) });
-            let entry_ir = (if al_truthy(&(lib_p1)) { xa_acr_lib_shutdown_gate_a64(true, xa_be_a64_emit_lib_lifecycle_wrappers(pfx), None) } else { (if al_truthy(&(sa_p)) { xa_obj_a64_sa_anchor_main(main_ir0) } else { main_ir0 }) });
+            let entry_ir = xa_obj_a64_use_err_h(
+                htake_p,
+                (if al_truthy(&(lib_p1)) { xa_acr_lib_shutdown_gate_a64(true, xa_be_a64_emit_lib_lifecycle_wrappers(pfx), None) } else { (if al_truthy(&(sa_p)) { xa_obj_a64_sa_anchor_main(main_ir0) } else { main_ir0 }) })
+            );
             let code_all = xa_obj_flatten_irs_rev(
                 vec![
                     entry_ir,

@@ -343,13 +343,13 @@
            (f1 (fx+ f0 (report (and (fx= (car r-i1) 0) (fx= (car r-i2) 0)
                                     (fx> (len sha-i1) 0) (equal sha-i1 sha-i2)
                                     (macho-ar-aligned-p ios-a1)
-                                    (has-sub iplan "-mios-version-min=17.0"))
+                                    (has-sub iplan "-mios-version-min=16.0"))
                          "alien-link aarch64-apple-ios cold+warm SHA-256 parity + 8B-aligned Mach-O .a"
                          (cat "rc1=" (str (car r-i1)) " rc2=" (str (car r-i2)) " err=" (nth 2 r-i1) (nth 2 r-i2)))))
            (f2 (fx+ f1 (report (and (fx= (car r-s1) 0) (fx= (car r-s2) 0)
                                     (fx> (len sha-s1) 0) (equal sha-s1 sha-s2)
                                     (macho-ar-aligned-p sim-a1)
-                                    (has-sub splan "-mios-simulator-version-min=17.0"))
+                                    (has-sub splan "-mios-simulator-version-min=16.0"))
                          "alien-link aarch64-apple-ios-sim cold+warm SHA-256 parity + 8B-aligned Mach-O .a"
                          (cat "rc1=" (str (car r-s1)) " rc2=" (str (car r-s2)) " err=" (nth 2 r-s1) (nth 2 r-s2)))))
            (f3 (fx+ f2 (report (and (fx= (car r-w1) 0) (fx= (car r-w2) 0)

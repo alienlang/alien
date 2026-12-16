@@ -1429,20 +1429,20 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Extract the major version integer from a packed `major<<16|...` minos int or `"major.minor..."` string (default 17).
+/// Extract the major version integer from a packed `major<<16|...` minos int or `"major.minor..."` string (default 16).
 [[nodiscard]] AlVal xa_be_a64_minos_major(auto v) {
   if (al_is_null(v)) {
-    return int64_t{17};
+    return int64_t{16};
   } else if (al_is_int(v)) {
     if (v > int64_t{0}) {
       return al_shr(v, int64_t{16});
     } else {
-      return int64_t{17};
+      return int64_t{16};
     }
   } else if (al_is_str(v) && (al_len(v) > int64_t{0})) {
     return xa_be_a64_parse_major_loop(v, int64_t{0}, al_len(v), int64_t{0});
   } else {
-    return int64_t{17};
+    return int64_t{16};
   }
 }
 
@@ -1514,7 +1514,8 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Return true when `cmod` should emit ARMv8.1-A LSE atomics (explicit `--a64-lse`/`--no-a64-lse`, else auto on
-/// Darwin, iOS-sim, and iOS with `minos >= 16`; iOS `< 16` and Linux/Android default to ARMv8.0 LL/SC).
+/// Darwin, iOS-sim, and iOS with `minos >= 26` [A12+ floor matching Apple Clang]; iOS `< 26` [incl. default 16.0
+/// for A9 iPadOS 16 and 17/18 for A10/A10X iPadOS 17/18] and Linux/Android default to ARMv8.0 LL/SC).
 [[nodiscard]] AlVal xa_be_a64_use_lse_p(auto cmod) {
   if (al_is_null(cmod)) {
     return nullptr;
@@ -1534,7 +1535,7 @@ inline std::string al_string_downcase(std::string s) {
         if (al_equal(os, "darwin") || al_equal(os, "ios-sim")) {
           return true;
         } else if (al_equal(os, "ios")) {
-          return (xa_be_a64_minos_major(al_if(al_is_pair(mo), [&]() { return xa_nth_safe(int64_t{4}, mo); }, [&]() { return nullptr; })) >= int64_t{16});
+          return (xa_be_a64_minos_major(al_if(al_is_pair(mo), [&]() { return xa_nth_safe(int64_t{4}, mo); }, [&]() { return nullptr; })) >= int64_t{26});
         } else {
           return nullptr;
         }

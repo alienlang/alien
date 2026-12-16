@@ -2817,14 +2817,14 @@ private fun xalExtLinkPlanJson(target: String, outPath: String, objPath: String,
     val cmd = run {
         when {
             target == "aarch64-apple-ios" -> {
-                listOf("clang", "-arch", "arm64", "-mios-version-min=17.0", "-Wl,-dead_strip", outPath)
+                listOf("clang", "-arch", "arm64", "-mios-version-min=16.0", "-Wl,-dead_strip", outPath)
             }
             target == "aarch64-apple-ios-sim" -> {
                 listOf(
                     "clang",
                     "-arch",
                     "arm64",
-                    "-mios-simulator-version-min=17.0",
+                    "-mios-simulator-version-min=16.0",
                     "-Wl,-dead_strip",
                     outPath
                 )

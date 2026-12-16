@@ -1683,6 +1683,7 @@ xa_acr_compile_a64_obj_td_fpc(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryByt
                     HasFfi = ((not (Exps =:= nil orelse Exps =:= [])) orelse
                         (not (Exts =:= nil orelse Exts =:= [])) orelse
                         (not (Cbs =:= nil orelse Cbs =:= []))),
+                    HtakeP = xa_obj_refs_use_htake_p(URefs, BcloFlbls),
                     EbRoots = case al_truthy(LibP1) of
                         true -> xa_ffi_eb_rt_roots();
                         false -> nil
@@ -1691,8 +1692,14 @@ xa_acr_compile_a64_obj_td_fpc(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryByt
                         AppleP,
                         LibP1,
                         xa_append_fast(
-                            EbRoots,
-                            xa_append_fast(URefs, xa_obj_rt_roots_for(Cmod0c, LibP1, HasFfi, BcloFlbls))
+                            case al_truthy(HtakeP) of
+                                true -> ["rt_ffi_set_last_err_val_h"];
+                                false -> nil
+                            end,
+                            xa_append_fast(
+                                EbRoots,
+                                xa_append_fast(URefs, xa_obj_rt_roots_for(Cmod0c, LibP1, HasFfi, BcloFlbls))
+                            )
                         )
                     ),
                     RtPr = xa_air_rt_shaken_mod_and_lbl_map_opts(Td1, nil, ExtraRoots, nil),
@@ -1727,17 +1734,23 @@ xa_acr_compile_a64_obj_td_fpc(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryByt
                         ),
                         al_cdr(Pswap)
                     ),
-                    ExpIr = xa_obj_a64_emit_tramps_indexed(
-                        Exps,
-                        Pfx,
-                        Td1,
-                        FnLblMap,
-                        LibP1,
-                        nil,
-                        xa_be_a64_use_lse_p(Cmod0b),
-                        nil
+                    ExpIr = xa_obj_a64_use_err_h(
+                        HtakeP,
+                        xa_obj_a64_emit_tramps_indexed(
+                            Exps,
+                            Pfx,
+                            Td1,
+                            FnLblMap,
+                            LibP1,
+                            nil,
+                            xa_be_a64_use_lse_p(Cmod0b),
+                            nil
+                        )
                     ),
-                    CbIr = xa_be_a64_emit_callback_tramps_lse(Cbs, LibP1, Td1, FnLblMap, xa_be_a64_use_lse_p(Cmod0b)),
+                    CbIr = xa_obj_a64_use_err_h(
+                        HtakeP,
+                        xa_be_a64_emit_callback_tramps_lse(Cbs, LibP1, Td1, FnLblMap, xa_be_a64_use_lse_p(Cmod0b))
+                    ),
                     SaP = xa_obj_sa_anchor_p(LibP1, Exps, Cbs),
                     MainIr0 = case al_truthy(LibP1) of
                         true -> nil;
@@ -1746,13 +1759,16 @@ xa_acr_compile_a64_obj_td_fpc(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryByt
                             false -> xa_be_a64_emit_linux_c_main(xa_obj_pick_entry_lbl(FnLblMap), NurseryBytes)
                         end
                     end,
-                    EntryIr = case al_truthy(LibP1) of
-                        true -> xa_acr_lib_shutdown_gate_a64(true, xa_be_a64_emit_lib_lifecycle_wrappers(Pfx), nil);
-                        false -> case al_truthy(SaP) of
-                            true -> xa_obj_a64_sa_anchor_main(MainIr0);
-                            false -> MainIr0
+                    EntryIr = xa_obj_a64_use_err_h(
+                        HtakeP,
+                        case al_truthy(LibP1) of
+                            true -> xa_acr_lib_shutdown_gate_a64(true, xa_be_a64_emit_lib_lifecycle_wrappers(Pfx), nil);
+                            false -> case al_truthy(SaP) of
+                                true -> xa_obj_a64_sa_anchor_main(MainIr0);
+                                false -> MainIr0
+                            end
                         end
-                    end,
+                    ),
                     CodeAll = xa_obj_flatten_irs_rev(
                         [
                             EntryIr,

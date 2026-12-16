@@ -8654,14 +8654,7 @@ fun xaBeWasmBuildRtMode(td: Any?, lmod: Any?, cmod: Any?, dm: Any?, bcloFlbls: A
     val r2 = if (pairp(exps)) xaBeWasmExpRoots(exps, r1) else r1
     val r3a = if (capsIn["uses-ffi-cleanup"] != null) Pair("rt_ffi_cleanup_unwind", r2) else r2
     val r3b = if ((xaTgtImplHasP(r0, "rt_fbip_f64_vec_set")) != null) Pair("rt_wasm_fbip_f64_vec_set_slow", r3a) else r3a
-    val r3 = run {
-        if ((xaTgtImplHasP(r0, "rt_ffi_handle_take")) != null ||
-            (xaTgtImplHasP(r0, "rt_ffi_handle_new")) != null) {
-            Pair("rt_ffi_handle_poison_busy", r3b)
-        } else {
-            r3b
-        }
-    }
+    val r3 = if ((xaTgtImplHasP(r0, "rt_ffi_handle_take")) != null) Pair("rt_ffi_handle_poison_busy", r3b) else r3b
     val r4 = run {
         if (capsIn["uses-arena"] != null) {
             xaAppendFast(

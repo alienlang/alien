@@ -1692,9 +1692,13 @@ function xavRtI64UnboxP(tgt) {
                                                                                                                                                                       : (
                                                                                                                                                                         al_equal(tgt, "rt_ffi_set_last_err_val")
                                                                                                                                                                           ? true
-                                                                                                                                                                          : al_or(
-                                                                                                                                                                            (stringp(tgt) ? stringEqAt(tgt, 0n, "rt_ffi_val_to_") : null),
-                                                                                                                                                                            () => al_bool((xavAmirVecScratchSize(tgt) > 0n))
+                                                                                                                                                                          : (
+                                                                                                                                                                            al_equal(tgt, "rt_ffi_set_last_err_val_h")
+                                                                                                                                                                              ? true
+                                                                                                                                                                              : al_or(
+                                                                                                                                                                                (stringp(tgt) ? stringEqAt(tgt, 0n, "rt_ffi_val_to_") : null),
+                                                                                                                                                                                () => al_bool((xavAmirVecScratchSize(tgt) > 0n))
+                                                                                                                                                                              )
                                                                                                                                                                           )
                                                                                                                                                                       )
                                                                                                                                                                   )

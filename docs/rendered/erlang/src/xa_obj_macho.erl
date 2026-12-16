@@ -27,11 +27,11 @@ xa_macho_platform_id(Os) ->
         end
     end.
 
-%% Return the default LC_BUILD_VERSION minos value for an Apple OS (14.0.0 macOS, 17.0.0 iOS/iOS-sim).
+%% Return the default LC_BUILD_VERSION minos value for an Apple OS (14.0.0 macOS, 16.0.0 iOS/iOS-sim).
 xa_macho_default_minos(Os) ->
     case (Os =:= "darwin") of
         true -> xa_macho_pack_ver(14, 0, 0);
-        false -> xa_macho_pack_ver(17, 0, 0)
+        false -> xa_macho_pack_ver(16, 0, 0)
     end.
 
 %% Map an ObjBundle section symbol (text, rodata, data, bss) to its 1-based Mach-O section ordinal.

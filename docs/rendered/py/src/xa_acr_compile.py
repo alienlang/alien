@@ -2382,11 +2382,15 @@ def xa_acr_compile_x64_obj_td_fpc(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nu
                 al_bool((not (exps is None))) or
                 (al_bool((not (exts is None))) or al_bool((not (cbs is None))))
             )
+            htake_p = xa_obj_refs_use_htake_p(u_refs, bclo_flbls)
             extra_roots = xa_append_fast(
-                (["rt_lib_exit_maybe_trim"] if pairp(exps) else None),
+                (["rt_ffi_set_last_err_val_h"] if al_truthy(htake_p) else None),
                 xa_append_fast(
-                    (xa_ffi_eb_rt_roots() if al_truthy(lib_p) else None),
-                    xa_append_fast(u_refs, xa_obj_rt_roots_for(cmod0c, lib_p, has_ffi, bclo_flbls))
+                    (["rt_lib_exit_maybe_trim"] if pairp(exps) else None),
+                    xa_append_fast(
+                        (xa_ffi_eb_rt_roots() if al_truthy(lib_p) else None),
+                        xa_append_fast(u_refs, xa_obj_rt_roots_for(cmod0c, lib_p, has_ffi, bclo_flbls))
+                    )
                 )
             )
             rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(td1, None, extra_roots, None)
@@ -2414,8 +2418,14 @@ def xa_acr_compile_x64_obj_td_fpc(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nu
             t2 = xa_air_m4b_tramp_par_sb_ir_td(t1, True, True)
             t3 = xa_acr_x64_shani_tramp_ir(t2, rt_mod, opt_fns, user_lfuncs)
             tramp_ir = xa_acr_x64_append_hw_leaves(xa_append_fast(xa_acr_c_gc_run_gate_x64(reverse(t3), None, None), tail(pswap)), rt_mod)
-            exp_ir = xa_be_x64_emit_export_c_tramps_td(exps, pfx, td1, fn_lbl_map, lib_p, user_lfuncs, u_irs)
-            cb_ir = xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(cbs, None), td1, fn_lbl_map)
+            exp_ir = xa_obj_x64_use_err_h(
+                htake_p,
+                xa_be_x64_emit_export_c_tramps_td(exps, pfx, td1, fn_lbl_map, lib_p, user_lfuncs, u_irs)
+            )
+            cb_ir = xa_obj_x64_use_err_h(
+                htake_p,
+                xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(cbs, None), td1, fn_lbl_map)
+            )
             sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs)
             cb_enter_ir = (xa_obj_x64_standalone_cb_enter_ir(True) if al_truthy(sa_p) else None)
             main_ir0 = (
@@ -2423,7 +2433,10 @@ def xa_acr_compile_x64_obj_td_fpc(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nu
                 if al_truthy(lib_p)
                 else xa_be_x64_emit_x64_c_main_td(xa_obj_pick_entry_lbl(fn_lbl_map), td1, nursery_bytes)
             )
-            entry_ir = (xa_acr_lib_shutdown_gate_x64(xa_be_x64_emit_lib_lifecycle_wrappers_td(pfx, td1), None) if al_truthy(lib_p) else (xa_obj_x64_sa_anchor_main(main_ir0, True) if al_truthy(sa_p) else main_ir0))
+            entry_ir = xa_obj_x64_use_err_h(
+                htake_p,
+                (xa_acr_lib_shutdown_gate_x64(xa_be_x64_emit_lib_lifecycle_wrappers_td(pfx, td1), None) if al_truthy(lib_p) else (xa_obj_x64_sa_anchor_main(main_ir0, True) if al_truthy(sa_p) else main_ir0))
+            )
             code_all = xa_obj_flatten_irs_rev(
                 [
                     entry_ir,

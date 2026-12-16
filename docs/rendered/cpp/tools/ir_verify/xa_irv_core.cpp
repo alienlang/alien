@@ -2229,9 +2229,14 @@ template <typename K = AlVal, typename V = AlVal>
                                                                                                                                                                         al_equal(tgt, "rt_ffi_set_last_err_val"),
                                                                                                                                                                         [&]() -> AlVal {
                                                                                                                                                                           return al_or(
-                                                                                                                                                                            (al_is_str(tgt) && al_string_eq_at(tgt, int64_t{0}, "rt_ffi_val_to_")),
+                                                                                                                                                                            al_equal(tgt, "rt_ffi_set_last_err_val_h"),
                                                                                                                                                                             [&]() -> AlVal {
-                                                                                                                                                                              return (xav_amir_vec_scratch_size(tgt) > int64_t{0});
+                                                                                                                                                                              return al_or(
+                                                                                                                                                                                (al_is_str(tgt) && al_string_eq_at(tgt, int64_t{0}, "rt_ffi_val_to_")),
+                                                                                                                                                                                [&]() -> AlVal {
+                                                                                                                                                                                  return (xav_amir_vec_scratch_size(tgt) > int64_t{0});
+                                                                                                                                                                                }
+                                                                                                                                                                              );
                                                                                                                                                                             }
                                                                                                                                                                           );
                                                                                                                                                                         }

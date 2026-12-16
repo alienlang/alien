@@ -3160,9 +3160,9 @@ func xalExtEnsureObj(target string, topoIdxs []int64, fvec []any, ordHashes XalS
 func xalExtLinkPlanJson(target string, outPath string, objPath string, parseHits int64, parseMisses int64, objHit bool, dbgP bool) string {
 	cmd := func() any {
 		if alEqual(target, "aarch64-apple-ios") {
-			return []any{"clang", "-arch", "arm64", "-mios-version-min=17.0", "-Wl,-dead_strip", outPath}
+			return []any{"clang", "-arch", "arm64", "-mios-version-min=16.0", "-Wl,-dead_strip", outPath}
 		} else if alEqual(target, "aarch64-apple-ios-sim") {
-			return []any{"clang", "-arch", "arm64", "-mios-simulator-version-min=17.0", "-Wl,-dead_strip", outPath}
+			return []any{"clang", "-arch", "arm64", "-mios-simulator-version-min=16.0", "-Wl,-dead_strip", outPath}
 		} else if alTruthy(dbgP) {
 			return []any{
 				"lld-link",

@@ -1713,9 +1713,9 @@
 (def- xal-ext-link-plan-json ((target str) (out-path str) (obj-path str) (parse-hits i64) (parse-misses i64) (obj-hit bool) (dbg-p bool)) -> str
   (let* ((cmd (cond
                 ((equal target "aarch64-apple-ios")
-                 (list "clang" "-arch" "arm64" "-mios-version-min=17.0" "-Wl,-dead_strip" out-path))
+                 (list "clang" "-arch" "arm64" "-mios-version-min=16.0" "-Wl,-dead_strip" out-path))
                 ((equal target "aarch64-apple-ios-sim")
-                 (list "clang" "-arch" "arm64" "-mios-simulator-version-min=17.0" "-Wl,-dead_strip" out-path))
+                 (list "clang" "-arch" "arm64" "-mios-simulator-version-min=16.0" "-Wl,-dead_strip" out-path))
                 (dbg-p
                  (list "lld-link" "/nologo" "/debug:dwarf" "/subsystem:console" out-path "kernel32.lib" "ws2_32.lib" "bcrypt.lib" "libcmt.lib"))
                 (t

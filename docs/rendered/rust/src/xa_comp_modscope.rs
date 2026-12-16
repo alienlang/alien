@@ -1615,7 +1615,7 @@ fn xa_obj_fs_x64_ret_err(ret_ty: Val, on_err: Val, acc: Val) -> Val {
     }
 }
 
-/// Emit the 5 x86-64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
+/// Emit the 6 core x86-64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
 // local
 fn xa_obj_fs_x64_lifecycle(lib_pfx: Val) -> Val {
     let pfx = (if stringp(lib_pfx) { lib_pfx } else { "" });
@@ -2600,7 +2600,7 @@ fn xa_obj_fs_a64_ret_err(ret_ty: Val, on_err: Val, acc: Val) -> Val {
     }
 }
 
-/// Emit the 5 AArch64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
+/// Emit the 6 core AArch64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
 // local
 fn xa_obj_fs_a64_lifecycle(lib_pfx: Val) -> Val {
     let pfx = (if stringp(lib_pfx) { lib_pfx } else { "" });

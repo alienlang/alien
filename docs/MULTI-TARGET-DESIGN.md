@@ -100,15 +100,19 @@ Replace the 2-way ISA string with an explicit 8-slot target descriptor vector `x
 Added to `tools/xa_cli.aln`, `src/xa_comp_mod.aln`, and `src/xa_air_rt_w1_sys.aln`:
 
 - `--out-obj <path>`: Emit a standard relocatable `.o` file (ELF64 `ET_REL` on Linux, Mach-O `MH_OBJECT` on Apple) with zero external tools.
-- `--lib`: Library mode (valid only with `--out-obj`; implied on `aarch64-apple-ios*`). Omits `_start`/`_main`, keeps all internal symbols local, tree-shakes unused CLI/REPL routines, and exports only user `(export-c ...)` symbols plus the 5 lifecycle/ABI exports:
+- `--lib`: Library mode (valid only with `--out-obj`; implied on `aarch64-apple-ios*`). Omits `_start`/`_main`, keeps all internal symbols local, tree-shakes unused CLI/REPL routines, and exports only user `(export-c ...)` symbols plus the 6 core lifecycle/ABI exports (and 13 R2 `ext-bytes` host-mapping exports on hosted POSIX native targets unless shaken under `-Os` when `ext-bytes` is unused):
   - `<pfx>alien_abi_version(void) -> uint32_t` (returns `1`)
   - `<pfx>alien_lib_init(void) -> int32_t` (`0` = ok, `-1` = failed)
   - `<pfx>alien_lib_thread_detach(void) -> int32_t` (`0` = ok, `-1` = busy or TLS error)
+  - `<pfx>alien_lib_thread_trim(void) -> int64_t` (idle/memory-pressure hook: returns advised bytes `>= 0`, or `-1` if uninitialized, active, or OOM; on Win64 returns `-1` if uninitialized/active and `0` when idle):
+    - On POSIX/Apple, runs quiescent major GC when nursery or tenured growth exceeds `clamp(idle_live / 8, 64 KiB, 4 MiB)` or after tenured root drops, then advises unused pages past a 256 KiB warm floor.
+    - Wrapping a value in a retaining cons is a 0-GC no-op; direct drops of LOS, `>= 64 KiB` old-gen, `>= 64 KiB` `sbin`, `>= 64 KiB`/LOS-backed `ext-bytes` (different backing), and `>= 64 KiB` map/vec shrinks probe immediately.
+    - Opaque container updates back off exponentially up to every 32 trims until a profitable dirty probe, major GC, or allocation growth resets backoff.
   - `<pfx>alien_lib_shutdown(void) -> int32_t` (`0` = ok, `-1` = active attached threads remain)
   - `<pfx>alien_last_error(void) -> const char *` (NUL-terminated message or `NULL`)
-- `--lib-prefix <ident>`: Optional ASCII identifier matching `^[A-Za-z_][A-Za-z0-9_]*$` (default `""`). **Frozen scope**: applies **ONLY** to the 5 lifecycle exports above. User `(export-c "c_name" ...)` names and `(extern-c ...)` import names are **never** prefixed by `--lib-prefix` (users control their own C export symbol names explicitly).
-- `--emit-header <path>`: Emit a deterministic C99/C++-guarded `.h` file declaring the 5 prefixed lifecycle exports and every `(export-c ...)`.
-- `--minos <major.minor[.patch]>`: Override `LC_BUILD_VERSION.minos` on Apple targets (defaults: `14.0.0` macOS, `17.0.0` iOS / iOS Simulator).
+- `--lib-prefix <ident>`: Optional ASCII identifier matching `^[A-Za-z_][A-Za-z0-9_]*$` (default `""`). **Frozen scope**: applies **ONLY** to the emitted lifecycle exports (the 6 core exports on all targets plus the 13 hosted POSIX native R2 `ext-bytes` exports when not shaken under `-Os`). User `(export-c "c_name" ...)` names and `(extern-c ...)` import names are **never** prefixed by `--lib-prefix` (users control their own C export symbol names explicitly).
+- `--emit-header <path>`: Emit a deterministic C99/C++-guarded `.h` file declaring the prefixed lifecycle exports (6 core on all targets, plus the 13 hosted POSIX native R2 `ext-bytes` declarations) and every `(export-c ...)`. Note: under `--lib -Os` without `ext-bytes` usage, the object shakes the 13 `ext-bytes` definitions so host callers should only link those symbols when `ext-bytes` is enabled or compiled at `-O1`/`-O2`.
+- `--minos <major.minor[.patch]>`: Override `LC_BUILD_VERSION.minos` on Apple targets (defaults: `14.0.0` macOS, `16.0.0` iOS / iOS Simulator).
 - `--sdk-version <major.minor[.patch]>`: Optional `LC_BUILD_VERSION.sdk` on Apple targets (default **`0` = `n/a`**, matching `clang --target=arm64-apple-macos14.0`; never guessed from `minos`).
 - `--link-exe <path>` / `--link-shared <path>` / `--link-staticlib <path>` *(optional convenience in `alien` CLI only)*, with repeatable `--link-lib <name>` (`-l<name>`) and `--link-dir <dir>` (`-L<dir>`): emits a temp `.o` via `--out-obj` and runs host `cc` / `ar`. On Linux, `--link-exe` and `--link-shared` automatically pass `-pthread`. Fails cleanly if `cc`/`ar` is absent. Never invoked by `alien-compiler`.
 
@@ -231,7 +235,7 @@ Alien's source `i64` type enforces a **61-bit signed fixnum** guard (`[-2^60, 2^
 
 **Static validation (`src/xa_comp_caps.aln`):**
 1. Validate `--lib-prefix` (if non-empty) and every `export-c` / `extern-c` C name against `^[A-Za-z_][A-Za-z0-9_]*$`.
-2. Normalize final linker symbol names by applying target `sym-pfx` (`""` on Linux, `"_"` on Darwin) to: (a) user `export-c` names (unprefixed by `--lib-prefix`), (b) the 5 lifecycle exports (`<pfx>alien_{abi_version,lib_init,lib_thread_detach,lib_shutdown,last_error}`), (c) user `extern-c` names (unprefixed by `--lib-prefix`), and (d) reserved entry names (`main`, `_start`). Reject any collision across these sets.
+2. Normalize final linker symbol names by applying target `sym-pfx` (`""` on Linux, `"_"` on Darwin) to: (a) user `export-c` names (unprefixed by `--lib-prefix`), (b) the emitted lifecycle exports (the 6 core `<pfx>alien_{abi_version,lib_init,lib_thread_detach,lib_thread_trim,lib_shutdown,last_error}` on all targets plus the 13 `<pfx>alien_ext_bytes_*` exports on hosted POSIX native targets), (c) user `extern-c` names (unprefixed by `--lib-prefix`), and (d) reserved entry names (`main`, `_start`). Reject any collision across these sets.
 3. If two `extern-c` declarations reference the same C linker symbol name, their C signatures must match identically (else compile error).
 4. Register-only C ABI limit in v1: at most 6 GPR + 8 FPR params on x86-64, 8 GPR + 8 FPR params on AArch64 (reject stack-spilled C params cleanly at compile time).
 5. `export-c` target must be a defined, monomorphic, non-variadic top-level `def`/`def-` with no affine `!T` params, matching arity, and compatible types per §3.2.
@@ -339,7 +343,7 @@ Every `rt_pal_*` routine returns `>= 0` on success and a **canonical negative er
 - **CPU feature detection**:
   - Linux x86-64: keeps `CPUID + OSXSAVE + XGETBV` for AVX2/FMA and SHA-NI; detects `FSGSBASE` via **`getauxval(AT_HWCAP2) & 2`** (`HWCAP2_FSGSBASE`), never CPUID alone.
   - Linux AArch64: keeps `AT_HWCAP` LSE check (`getauxval(AT_HWCAP)` in `--lib` mode).
-  - Apple Silicon (`aarch64-apple-*`): NEON + FMA + ARMv8.1 LSE are baseline (`rt_has_avx2_fma = 1`, `rt_has_lse = 1`), and `x18` is strictly reserved (never allocated or touched by `xa_be_a64.aln`).
+  - Apple Silicon (`aarch64-apple-*`): NEON + FMA are baseline (`rt_has_avx2_fma = 1`), ARMv8.1 LSE is auto-enabled on macOS, iOS Simulator, and iOS `--minos >= 26` (iOS `< 26` defaults to ARMv8.0 LL/SC for A9/A9X and A10/A10X iPadOS compatibility), and `x18` is strictly reserved (never allocated or touched by `xa_be_a64.aln`).
 
 ---
 
@@ -446,7 +450,7 @@ Walk `cur_fp -> ... -> 0`, then iterate `seg = TC[70056]` (`while seg != 0`: wal
    - **Initialization (`rt_lib_ensure_init_locked`, called only while holding `rt_lib_lifecycle_lock`)**:
      - If `rt_lib_init_state == 1`, return `0`. If `rt_lib_init_state != 0` (`-1` or `-2`), return `-1`.
      - Runs under a non-unwinding catch boundary (Alien traps never escape!):
-       1. Detect CPU features (`CPUID+OSXSAVE+XGETBV` + `getauxval(AT_HWCAP2) & 2` on Linux x64; `getauxval(AT_HWCAP)` on Linux AArch64; baseline NEON+LSE on Apple Silicon).
+       1. Detect CPU features (`CPUID+OSXSAVE+XGETBV` + `getauxval(AT_HWCAP2) & 2` on Linux x64; `getauxval(AT_HWCAP)` on Linux AArch64; baseline NEON on Apple Silicon, with compile-time LSE auto-enabled on macOS, iOS Simulator, and iOS `--minos >= 26` and ARMv8.0 LL/SC on iOS `< 26`).
        2. On Darwin/iOS: initialize all 64 futex parking buckets via `_pthread_mutex_init`/`_pthread_cond_init` (on failure: destroy initialized buckets, write `rt_lib_init_errbuf`, `store.rel(rt_lib_init_state, -1)`, return `-1`).
        3. Allocate a temporary init TC (`non-main = 0`, nursery allocated **without** `rt_nur_rsv_base` so `rt_freeze_const_globals` ALWAYS bypasses zero-copy `rt_w1s_promote_init_prefix` and deep-copies into `rt_perm_alloc`).
        4. Install catch frame on temp init TC and run `xa_init_program`. If it traps: copy message to `rt_lib_init_errbuf`, free temp init TC/nursery + any perm slabs + Darwin buckets, `store.rel(rt_lib_init_state, -1)`, return `-1`.
@@ -536,7 +540,7 @@ New Stage-0 module **`src/xa_obj_elf.aln`** (`EM_X86_64=62` and `EM_AARCH64=183`
 1. Index `0`: `STN_UNDEF`.
 2. Indices `1..3`: `STT_SECTION` (`STB_LOCAL`) for `.text`, `.data`, `.bss`.
 3. Local symbols (`STB_LOCAL`): emitted deterministically for every entry in `ObjBundle.local-defs` (which MUST contain every internal label referenced by any `text-reloc` or `data-reloc`, plus the root-range anchors `rt_static_roots_start`/`_end`, `xa_const_globals_start`/`_end`, `xa_mut_globals_start`/`_end`, `xa_bss_base`, and internal function debug symbols with accurate `st_size`). Zero `SHN_COMMON` symbols ever emitted.
-4. Global defined symbols (`STB_GLOBAL`, `STV_DEFAULT`, starting at `sh_info`): in `--lib` mode, ONLY user `(export-c ...)` symbols (`STT_FUNC`) and the 5 lifecycle exports; in exe `.o` mode, `main` (`STT_FUNC`).
+4. Global defined symbols (`STB_GLOBAL`, `STV_DEFAULT`, starting at `sh_info`): in `--lib` mode, ONLY user `(export-c ...)` symbols (`STT_FUNC`) and the emitted lifecycle exports (6 core on all targets, plus 13 hosted POSIX native `ext-bytes` exports); in exe `.o` mode, `main` (`STT_FUNC`).
 5. Undefined external symbols (`STB_GLOBAL`, `SHN_UNDEF`, `STT_NOTYPE`): deduplicated sorted list of every `call.ext` / `call.ext.raw` symbol referenced.
 
 **Exact Relocation Rules (Fail-Closed Overflow & Bounds Checks):**

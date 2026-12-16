@@ -949,117 +949,115 @@ private fun xaAirRtW1sHofRoutinesPart03(): Any? {
 
 // Part 4 of the xa-air-rt-w1s-hof-routines Alien-S routine bundle: 3 routines.
 private fun xaAirRtW1sHofRoutinesPart04(): Any? {
-    return listOf(
+    return listOf(listOf(
+        "routine",
+        "rt_fbip_reverse",
+        listOf(listOf("lst", "val")),
+        "val",
         listOf(
-            "routine",
-            "rt_fbip_reverse",
-            listOf(listOf("lst", "val")),
-            "val",
+            "\$x9",
+            listOf("c0", listOf("val->i64", "lst")),
+            listOf("\$x12", listOf("and", listOf("-", "c0", 1L), 7L), listOf("ret", listOf(null))),
+            listOf("\$x16", listOf("==", listOf("tc-load", "sandbox"), 2L), "rt_b_reverse", "lst"),
             listOf(
                 "\$x9",
-                listOf("c0", listOf("val->i64", "lst")),
-                listOf("\$x12", listOf("and", listOf("-", "c0", 1L), 7L), listOf("ret", listOf(null))),
-                listOf("\$x16", listOf("==", listOf("tc-load", "sandbox"), 2L), "rt_b_reverse", "lst"),
+                listOf("c1", listOf("val->i64", listOf("load", "val", listOf("i64->ptr", "c0"), 15L))),
+                listOf("\$x14", listOf("==", "c1", 7L), "lst"),
                 listOf(
-                    "\$x9",
-                    listOf("c1", listOf("val->i64", listOf("load", "val", listOf("i64->ptr", "c0"), 15L))),
-                    listOf("\$x14", listOf("==", "c1", 7L), "lst"),
+                    "\$x8",
                     listOf(
-                        "\$x8",
+                        "ns",
+                        listOf("tc-load", "nursery-start"),
+                        "ne",
+                        listOf("tc-load", "nursery-end"),
+                        "ab",
+                        listOf("tc-load", "arena-base"),
+                        "lo",
+                        listOf("select", listOf("u<=", "ab", "ns"), "ns", "ab")
+                    ),
+                    listOf("\$x16", listOf("u>=", "lo", "ne"), "rt_w1s_rev_copy", "lst", listOf(null)),
+                    listOf(
+                        "\$x9",
+                        listOf("lo1", listOf("+", "lo", 1L), "span", listOf("-", "ne", "lo")),
                         listOf(
-                            "ns",
-                            listOf("tc-load", "nursery-start"),
-                            "ne",
-                            listOf("tc-load", "nursery-end"),
-                            "ab",
-                            listOf("tc-load", "arena-base"),
-                            "lo",
-                            listOf("select", listOf("u<=", "ab", "ns"), "ns", "ab")
+                            "\$x16",
+                            listOf("u>=", listOf("-", "c0", "lo1"), "span"),
+                            "rt_w1s_rev_copy",
+                            "lst",
+                            listOf(null)
                         ),
-                        listOf("\$x16", listOf("u>=", "lo", "ne"), "rt_w1s_rev_copy", "lst", listOf(null)),
+                        listOf("store", "ptr", listOf("i64->ptr", "c0"), 15L, listOf("i64->ptr", 7L)),
                         listOf(
                             "\$x9",
-                            listOf("lo1", listOf("+", "lo", 1L), "span", listOf("-", "ne", "lo")),
-                            listOf(
-                                "\$x16",
-                                listOf("u>=", listOf("-", "c0", "lo1"), "span"),
-                                "rt_w1s_rev_copy",
-                                "lst",
-                                listOf(null)
-                            ),
-                            listOf("store", "ptr", listOf("i64->ptr", "c0"), 15L, listOf("i64->ptr", 7L)),
+                            listOf("d1", listOf("-", "c1", "lo1")),
+                            listOf("\$x12", listOf("and", "d1", 7L), listOf("ret", "lst")),
+                            listOf("\$x16", listOf("u>=", "d1", "span"), "rt_w1s_rev_copy", listOf("i64->val", "c1"), "lst"),
                             listOf(
                                 "\$x9",
-                                listOf("d1", listOf("-", "c1", "lo1")),
-                                listOf("\$x12", listOf("and", "d1", 7L), listOf("ret", "lst")),
-                                listOf("\$x16", listOf("u>=", "d1", "span"), "rt_w1s_rev_copy", listOf("i64->val", "c1"), "lst"),
+                                listOf("c2", listOf("val->i64", listOf("load", "val", listOf("i64->ptr", "c1"), 15L))),
+                                listOf("store", "ptr", listOf("i64->ptr", "c1"), 15L, listOf("i64->ptr", "c0")),
+                                listOf("\$x14", listOf("==", "c2", 7L), listOf("i64->val", "c1")),
                                 listOf(
                                     "\$x9",
-                                    listOf("c2", listOf("val->i64", listOf("load", "val", listOf("i64->ptr", "c1"), 15L))),
-                                    listOf("store", "ptr", listOf("i64->ptr", "c1"), 15L, listOf("i64->ptr", "c0")),
-                                    listOf("\$x14", listOf("==", "c2", 7L), listOf("i64->val", "c1")),
+                                    listOf("d2", listOf("-", "c2", "lo1")),
+                                    listOf("\$x12", listOf("and", "d2", 7L), listOf("ret", listOf("i64->val", "c1"))),
                                     listOf(
-                                        "\$x9",
-                                        listOf("d2", listOf("-", "c2", "lo1")),
-                                        listOf("\$x12", listOf("and", "d2", 7L), listOf("ret", listOf("i64->val", "c1"))),
-                                        listOf(
-                                            "\$x16",
-                                            listOf("u>=", "d2", "span"),
-                                            "rt_w1s_rev_copy",
-                                            listOf("i64->val", "c2"),
-                                            listOf("i64->val", "c1")
-                                        ),
+                                        "\$x16",
+                                        listOf("u>=", "d2", "span"),
+                                        "rt_w1s_rev_copy",
+                                        listOf("i64->val", "c2"),
+                                        listOf("i64->val", "c1")
+                                    ),
+                                    listOf(
+                                        "let",
+                                        listOf(listOf("c3", "ptr", listOf("load", "ptr", listOf("i64->ptr", "c2"), 15L))),
+                                        listOf("store", "ptr", listOf("i64->ptr", "c2"), 15L, listOf("i64->ptr", "c1")),
+                                        listOf("\$x14", listOf("==", listOf("ptr->i64", "c3"), 7L), listOf("i64->val", "c2")),
                                         listOf(
                                             "let",
-                                            listOf(listOf("c3", "ptr", listOf("load", "ptr", listOf("i64->ptr", "c2"), 15L))),
-                                            listOf("store", "ptr", listOf("i64->ptr", "c2"), 15L, listOf("i64->ptr", "c1")),
-                                            listOf("\$x14", listOf("==", listOf("ptr->i64", "c3"), 7L), listOf("i64->val", "c2")),
+                                            listOf(listOf("cur", "ptr", "c3"), listOf("acc", "ptr", listOf("i64->ptr", "c2"))),
                                             listOf(
-                                                "let",
-                                                listOf(listOf("cur", "ptr", "c3"), listOf("acc", "ptr", listOf("i64->ptr", "c2"))),
+                                                "while",
+                                                listOf("==", 1L, 1L),
                                                 listOf(
-                                                    "while",
-                                                    listOf("==", 1L, 1L),
+                                                    "\$x9",
+                                                    listOf("da", listOf("-", listOf("ptr->i64", "cur"), "lo1")),
                                                     listOf(
-                                                        "\$x9",
-                                                        listOf("da", listOf("-", listOf("ptr->i64", "cur"), "lo1")),
+                                                        "\$x12",
+                                                        listOf("and", "da", 7L),
+                                                        listOf("ret", listOf("i64->val", listOf("ptr->i64", "acc")))
+                                                    ),
+                                                    listOf(
+                                                        "\$x16",
+                                                        listOf("u>=", "da", "span"),
+                                                        "rt_w1s_rev_copy",
+                                                        listOf("i64->val", listOf("ptr->i64", "cur")),
+                                                        listOf("i64->val", listOf("ptr->i64", "acc"))
+                                                    ),
+                                                    listOf(
+                                                        "let",
+                                                        listOf(listOf("ca", "ptr", listOf("load", "ptr", "cur", 15L))),
+                                                        listOf("store", "ptr", "cur", 15L, "acc"),
                                                         listOf(
-                                                            "\$x12",
-                                                            listOf("and", "da", 7L),
-                                                            listOf("ret", listOf("i64->val", listOf("ptr->i64", "acc")))
-                                                        ),
-                                                        listOf(
-                                                            "\$x16",
-                                                            listOf("u>=", "da", "span"),
-                                                            "rt_w1s_rev_copy",
-                                                            listOf("i64->val", listOf("ptr->i64", "cur")),
-                                                            listOf("i64->val", listOf("ptr->i64", "acc"))
-                                                        ),
-                                                        listOf(
-                                                            "let",
-                                                            listOf(listOf("ca", "ptr", listOf("load", "ptr", "cur", 15L))),
-                                                            listOf("store", "ptr", "cur", 15L, "acc"),
+                                                            "\$x9",
+                                                            listOf("db", listOf("-", listOf("ptr->i64", "ca"), "lo1")),
                                                             listOf(
-                                                                "\$x9",
-                                                                listOf("db", listOf("-", listOf("ptr->i64", "ca"), "lo1")),
-                                                                listOf(
-                                                                    "\$x12",
-                                                                    listOf("and", "db", 7L),
-                                                                    listOf("ret", listOf("i64->val", listOf("ptr->i64", "cur")))
-                                                                ),
-                                                                listOf(
-                                                                    "\$x16",
-                                                                    listOf("u>=", "db", "span"),
-                                                                    "rt_w1s_rev_copy",
-                                                                    listOf("i64->val", listOf("ptr->i64", "ca")),
-                                                                    listOf("i64->val", listOf("ptr->i64", "cur"))
-                                                                ),
-                                                                listOf(
-                                                                    "let",
-                                                                    listOf(listOf("cb", "ptr", listOf("load", "ptr", "ca", 15L))),
-                                                                    listOf("store", "ptr", "ca", 15L, "cur"),
-                                                                    listOf("\$x10", "acc", "ca", "cur", "cb")
-                                                                )
+                                                                "\$x12",
+                                                                listOf("and", "db", 7L),
+                                                                listOf("ret", listOf("i64->val", listOf("ptr->i64", "cur")))
+                                                            ),
+                                                            listOf(
+                                                                "\$x16",
+                                                                listOf("u>=", "db", "span"),
+                                                                "rt_w1s_rev_copy",
+                                                                listOf("i64->val", listOf("ptr->i64", "ca")),
+                                                                listOf("i64->val", listOf("ptr->i64", "cur"))
+                                                            ),
+                                                            listOf(
+                                                                "let",
+                                                                listOf(listOf("cb", "ptr", listOf("load", "ptr", "ca", 15L))),
+                                                                listOf("store", "ptr", "ca", 15L, "cur"),
+                                                                listOf("\$x10", "acc", "ca", "cur", "cb")
                                                             )
                                                         )
                                                     )
@@ -1073,150 +1071,241 @@ private fun xaAirRtW1sHofRoutinesPart04(): Any? {
                     )
                 )
             )
+        )
+    ), listOf(
+        "routine",
+        "rt_fbip_vec_set",
+        listOf(listOf("v", "val"), listOf("idx", "val"), listOf("val_v", "val")),
+        "val",
+        listOf(
+            "\$x16",
+            listOf("==", listOf("tc-load", "sandbox"), 2L),
+            "rt_b_vec_set",
+            "v",
+            "idx",
+            "val_v"
         ),
         listOf(
-            "routine",
-            "rt_fbip_vec_set",
-            listOf(listOf("v", "val"), listOf("idx", "val"), listOf("val_v", "val")),
-            "val",
-            listOf(
-                "\$x16",
-                listOf("==", listOf("tc-load", "sandbox"), 2L),
-                "rt_b_vec_set",
-                "v",
-                "idx",
-                "val_v"
-            ),
+            "\$x9",
+            listOf("wv", listOf("val->i64", "v"), "wi", listOf("val->i64", "idx")),
+            listOf("\$x16", listOf("!=", listOf("and", "wv", 7L), 5L), "rt_b_vec_set", "v", "idx", "val_v"),
             listOf(
                 "\$x9",
-                listOf("wv", listOf("val->i64", "v"), "wi", listOf("val->i64", "idx")),
-                listOf("\$x16", listOf("!=", listOf("and", "wv", 7L), 5L), "rt_b_vec_set", "v", "idx", "val_v"),
+                listOf("obj", listOf("-", "wv", 5L)),
                 listOf(
-                    "\$x9",
-                    listOf("obj", listOf("-", "wv", 5L)),
-                    listOf(
-                        "\$x16",
-                        listOf("!=", listOf("and", listOf("load", "i64", listOf("i64->ptr", "obj"), 0L), 248L), 104L),
-                        "rt_b_vec_set",
-                        "v",
-                        "idx",
-                        "val_v"
-                    ),
-                    listOf(
-                        "\$x8",
-                        listOf(
-                            "ns",
-                            listOf("tc-load", "nursery-start"),
-                            "ne",
-                            listOf("tc-load", "nursery-end"),
-                            "ab",
-                            listOf("tc-load", "arena-base"),
-                            "lo",
-                            listOf("if", listOf("u>", "ab", "ns"), "ab", "ns")
-                        ),
-                        listOf(
-                            "\$x11",
-                            listOf(
-                                "or",
-                                listOf("u>=", "lo", "ne"),
-                                listOf("u>=", listOf("-", "obj", "lo"), listOf("-", "ne", "lo"))
-                            ),
-                            listOf(
-                                "\$x16",
-                                listOf(
-                                    "and",
-                                    listOf("==", "ab", 0L),
-                                    listOf("==", listOf("tc-load", "arena-depth"), 0L),
-                                    listOf(
-                                        "or",
-                                        listOf("==", listOf("tc-load", "sandbox"), 0L),
-                                        listOf("==", listOf("tc-load", "sandbox"), 3L)
-                                    ),
-                                    listOf("u>=", "obj", listOf("tc-load", "old-start")),
-                                    listOf("u<", "obj", listOf("tc-load", "old-bump"))
-                                ),
-                                "rt_w1s_fbip_vec_set_old",
-                                "v",
-                                "idx",
-                                "val_v"
-                            ),
-                            listOf("tailcall", "rt_b_vec_set", "v", "idx", "val_v")
-                        ),
-                        listOf("if", listOf("!=", listOf("and", "wi", 7L), 0L), listOf("tailcall", "rt_prim_oob_val")),
-                        listOf(
-                            "\$x8",
-                            listOf("n", listOf("load", "i64", listOf("i64->ptr", "obj"), 8L), "i", listOf("sar", "wi", 3L)),
-                            listOf("if", listOf("<", "i", 0L), listOf("set!", "i", listOf("+", "i", "n"))),
-                            listOf(
-                                "if",
-                                listOf("or", listOf("<", "i", 0L), listOf(">=", "i", "n")),
-                                listOf("tailcall", "rt_prim_oob_val")
-                            ),
-                            listOf("storex", "val", listOf("i64->ptr", "obj"), "i", 8L, 16L, "val_v"),
-                            listOf("ret", "v")
-                        )
-                    )
-                )
-            )
-        ),
-        listOf(
-            "routine",
-            "rt_w1s_fbip_vec_set_old",
-            listOf(listOf("v", "val"), listOf("idx", "val"), listOf("val_v", "val")),
-            "val",
-            listOf(
-                "let",
-                listOf(listOf("wi", "i64", listOf("val->i64", "idx"))),
-                listOf("if", listOf("!=", listOf("and", "wi", 7L), 0L), listOf("tailcall", "rt_prim_oob_val")),
+                    "\$x16",
+                    listOf("!=", listOf("and", listOf("load", "i64", listOf("i64->ptr", "obj"), 0L), 248L), 104L),
+                    "rt_b_vec_set",
+                    "v",
+                    "idx",
+                    "val_v"
+                ),
                 listOf(
                     "\$x8",
                     listOf(
-                        "obj",
-                        listOf("-", listOf("val->i64", "v"), 5L),
-                        "n",
-                        listOf("load", "i64", listOf("i64->ptr", "obj"), 8L),
-                        "i",
-                        listOf("sar", "wi", 3L)
-                    ),
-                    listOf("if", listOf("<", "i", 0L), listOf("set!", "i", listOf("+", "i", "n"))),
-                    listOf(
-                        "if",
-                        listOf("or", listOf("<", "i", 0L), listOf(">=", "i", "n")),
-                        listOf("tailcall", "rt_prim_oob_val")
+                        "ns",
+                        listOf("tc-load", "nursery-start"),
+                        "ne",
+                        listOf("tc-load", "nursery-end"),
+                        "ab",
+                        listOf("tc-load", "arena-base"),
+                        "lo",
+                        listOf("if", listOf("u>", "ab", "ns"), "ab", "ns")
                     ),
                     listOf(
-                        "\$x8",
+                        "\$x11",
                         listOf(
-                            "slot",
-                            listOf("+", listOf("+", "obj", 16L), listOf("shl", "i", 3L)),
-                            "ow",
-                            listOf("load", "i64", listOf("i64->ptr", "slot"), 0L),
-                            "otg",
-                            listOf("and", "ow", 7L),
-                            "ns",
-                            listOf("tc-load", "nursery-start")
+                            "or",
+                            listOf("u>=", "lo", "ne"),
+                            listOf("u>=", listOf("-", "obj", "lo"), listOf("-", "ne", "lo"))
                         ),
                         listOf(
-                            "\$x11",
+                            "\$x16",
                             listOf(
                                 "and",
-                                listOf("u<", listOf("-", "otg", 1L), 6L),
+                                listOf("==", "ab", 0L),
+                                listOf("==", listOf("tc-load", "arena-depth"), 0L),
                                 listOf(
-                                    "u<",
-                                    listOf("-", listOf("-", "ow", "otg"), "ns"),
-                                    listOf("-", listOf("tc-load", "nursery-end"), "ns")
-                                )
+                                    "or",
+                                    listOf("==", listOf("tc-load", "sandbox"), 0L),
+                                    listOf("==", listOf("tc-load", "sandbox"), 3L)
+                                ),
+                                listOf("u>=", "obj", listOf("tc-load", "old-start")),
+                                listOf("u<", "obj", listOf("tc-load", "old-bump"))
                             ),
-                            listOf("store", "val", listOf("i64->ptr", "slot"), 0L, "val_v"),
-                            listOf("ret", "v")
+                            "rt_w1s_fbip_vec_set_old",
+                            "v",
+                            "idx",
+                            "val_v"
                         ),
-                        listOf("call-void", "rt_rem_slot", "slot", listOf("val->i64", "val_v")),
+                        listOf("tailcall", "rt_b_vec_set", "v", "idx", "val_v")
+                    ),
+                    listOf("if", listOf("!=", listOf("and", "wi", 7L), 0L), listOf("tailcall", "rt_prim_oob_val")),
+                    listOf(
+                        "\$x8",
+                        listOf("n", listOf("load", "i64", listOf("i64->ptr", "obj"), 8L), "i", listOf("sar", "wi", 3L)),
+                        listOf("if", listOf("<", "i", 0L), listOf("set!", "i", listOf("+", "i", "n"))),
+                        listOf(
+                            "if",
+                            listOf("or", listOf("<", "i", 0L), listOf(">=", "i", "n")),
+                            listOf("tailcall", "rt_prim_oob_val")
+                        ),
+                        listOf("storex", "val", listOf("i64->ptr", "obj"), "i", 8L, 16L, "val_v"),
                         listOf("ret", "v")
                     )
                 )
             )
         )
-    )
+    ), listOf(
+        "routine",
+        "rt_w1s_fbip_vec_set_old",
+        listOf(listOf("v", "val"), listOf("idx", "val"), listOf("val_v", "val")),
+        "->",
+        listOf("val"),
+        listOf("attrs", "noguard"),
+        listOf(
+            "let",
+            listOf(listOf("wi", "i64", listOf("val->i64", "idx"))),
+            listOf("if", listOf("!=", listOf("and", "wi", 7L), 0L), listOf("tailcall", "rt_prim_oob_val")),
+            listOf(
+                "\$x8",
+                listOf(
+                    "obj",
+                    listOf("-", listOf("val->i64", "v"), 5L),
+                    "n",
+                    listOf("load", "i64", listOf("i64->ptr", "obj"), 8L),
+                    "i",
+                    listOf("sar", "wi", 3L)
+                ),
+                listOf("if", listOf("<", "i", 0L), listOf("set!", "i", listOf("+", "i", "n"))),
+                listOf(
+                    "if",
+                    listOf("or", listOf("<", "i", 0L), listOf(">=", "i", "n")),
+                    listOf("tailcall", "rt_prim_oob_val")
+                ),
+                listOf(
+                    "let*",
+                    listOf(
+                        listOf("slot", "i64", listOf("+", listOf("+", "obj", 16L), listOf("shl", "i", 3L))),
+                        listOf("ow", "i64", listOf("load", "i64", listOf("i64->ptr", "slot"), 0L)),
+                        listOf("otg", "i64", listOf("and", "ow", 7L)),
+                        listOf("nv", "i64", listOf("val->i64", "val_v"))
+                    ),
+                    listOf(
+                        "if",
+                        listOf("u>=", listOf("-", "otg", 1L), 6L),
+                        listOf("progn", listOf("call-void", "rt_rem_slot", "slot", "nv"), listOf("ret", "v"))
+                    ),
+                    listOf(
+                        "let",
+                        listOf(listOf("ns", "i64", listOf("tc-load", "nursery-start"))),
+                        listOf(
+                            "if",
+                            listOf(
+                                "u<",
+                                listOf("-", listOf("-", "ow", "otg"), "ns"),
+                                listOf("-", listOf("tc-load", "nursery-end"), "ns")
+                            ),
+                            listOf(
+                                "progn",
+                                listOf("store", "val", listOf("i64->ptr", "slot"), 0L, "val_v"),
+                                listOf(
+                                    "impl",
+                                    listOf("static", listOf("progn")),
+                                    listOf("windows", listOf("progn")),
+                                    listOf("wasm32", listOf("progn")),
+                                    listOf(
+                                        "portable",
+                                        listOf(
+                                            "if",
+                                            listOf("!=", "ow", "nv"),
+                                            listOf(
+                                                "let",
+                                                listOf(
+                                                    listOf(
+                                                        "ir",
+                                                        "i64",
+                                                        listOf("load", "i64", listOf("i64->ptr", listOf("+", listOf("tc-load", "base"), 73800L)), 0L)
+                                                    )
+                                                ),
+                                                listOf(
+                                                    "if",
+                                                    listOf(
+                                                        "and",
+                                                        listOf("!=", listOf("shl", "ir", 16L), 0L),
+                                                        listOf(
+                                                            "or",
+                                                            listOf(">=", "ir", 0L),
+                                                            listOf(
+                                                                "and",
+                                                                listOf("==", "otg", 5L),
+                                                                listOf("!=", listOf("and", "ir", -281474976710656L), -9223372036854775808L)
+                                                            )
+                                                        )
+                                                    ),
+                                                    listOf(
+                                                        "let",
+                                                        listOf(
+                                                            listOf(
+                                                                "cvo",
+                                                                "i64",
+                                                                listOf("if", listOf("==", listOf("and", "nv", 7L), 1L), listOf("-", "nv", 1L), 0L)
+                                                            )
+                                                        ),
+                                                        listOf(
+                                                            "if",
+                                                            listOf(
+                                                                "not",
+                                                                listOf("and", listOf("!=", "cvo", 0L), listOf("or", listOf("==", listOf("load", "i64", listOf("i64->ptr", "cvo"), 8L), "ow"), listOf("==", listOf("load", "i64", listOf("i64->ptr", "cvo"), 16L), "ow")))
+                                                            ),
+                                                            listOf(
+                                                                "let*",
+                                                                listOf(listOf("op", "ptr", listOf("i64->ptr", listOf("-", "ow", "otg"))), listOf("psub", "i64", listOf("and", listOf("load", "i64", "op", 0L), 248L))),
+                                                                listOf("if", listOf("if", listOf(">=", "ir", 0L), listOf("!=", listOf("and", listOf("shr", 577282354L, listOf("shr", "psub", 3L)), 1L), 0L), listOf("or", listOf("==", "psub", 64L), listOf("and", listOf("==", "psub", 168L), listOf("u>=", listOf("load", "i64", "op", 8L), 2048L)), listOf("and", listOf("==", "psub", 104L), listOf("u>=", listOf("load", "i64", "op", 8L), 8192L)))), listOf("call-void", "rt_lib_drop_idle_if_ten", listOf("tc-load", "base"), "ow", "nv"))
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                ),
+                                listOf("ret", "v")
+                            )
+                        ),
+                        listOf("call-void", "rt_rem_slot", "slot", "nv"),
+                        listOf(
+                            "impl",
+                            listOf("static", listOf("progn")),
+                            listOf("windows", listOf("progn")),
+                            listOf("wasm32", listOf("progn")),
+                            listOf(
+                                "portable",
+                                listOf(
+                                    "if",
+                                    listOf(
+                                        "and",
+                                        listOf("!=", "ow", "nv"),
+                                        listOf(
+                                            "!=",
+                                            listOf(
+                                                "shl",
+                                                listOf("load", "i64", listOf("i64->ptr", listOf("+", listOf("tc-load", "base"), 73800L)), 0L),
+                                                16L
+                                            ),
+                                            0L
+                                        )
+                                    ),
+                                    listOf("call-void", "rt_lib_drop_idle_if_ten", listOf("tc-load", "base"), "ow", "nv")
+                                )
+                            )
+                        ),
+                        listOf("ret", "v")
+                    )
+                )
+            )
+        )
+    ))
 }
 
 // Part 5 of the xa-air-rt-w1s-hof-routines Alien-S routine bundle: compact `rt_apply_list_plain`.

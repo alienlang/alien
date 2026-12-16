@@ -2920,7 +2920,7 @@ fn xal_ext_ensure_obj(target: String, topo_idxs: Vec<i64>, fvec: Vec<Val>, ord_h
 /// Build deterministic JSON link plan sidecar for iOS, iOS-Sim, or Win64 cached static libraries.
 // local
 fn xal_ext_link_plan_json(target: String, out_path: String, obj_path: String, parse_hits: i64, parse_misses: i64, obj_hit: bool, dbg_p: bool) -> String {
-    let cmd = (if (target == "aarch64-apple-ios") { vec!["clang", "-arch", "arm64", "-mios-version-min=17.0", "-Wl,-dead_strip", out_path] } else { (if (target == "aarch64-apple-ios-sim") { vec!["clang", "-arch", "arm64", "-mios-simulator-version-min=17.0", "-Wl,-dead_strip", out_path] } else { (if al_truthy(&(dbg_p)) { vec![
+    let cmd = (if (target == "aarch64-apple-ios") { vec!["clang", "-arch", "arm64", "-mios-version-min=16.0", "-Wl,-dead_strip", out_path] } else { (if (target == "aarch64-apple-ios-sim") { vec!["clang", "-arch", "arm64", "-mios-simulator-version-min=16.0", "-Wl,-dead_strip", out_path] } else { (if al_truthy(&(dbg_p)) { vec![
         "lld-link",
         "/nologo",
         "/debug:dwarf",

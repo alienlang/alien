@@ -34,12 +34,12 @@ fun xaMachoPlatformId(os: Any?): Any? {
     }
 }
 
-// Return the default LC_BUILD_VERSION minos value for an Apple OS (14.0.0 macOS, 17.0.0 iOS/iOS-sim).
+// Return the default LC_BUILD_VERSION minos value for an Apple OS (14.0.0 macOS, 16.0.0 iOS/iOS-sim).
 fun xaMachoDefaultMinos(os: Any?): Any? {
     if (os == "darwin") {
         return xaMachoPackVer(14L, 0L, 0L)
     } else {
-        return xaMachoPackVer(17L, 0L, 0L)
+        return xaMachoPackVer(16L, 0L, 0L)
     }
 }
 

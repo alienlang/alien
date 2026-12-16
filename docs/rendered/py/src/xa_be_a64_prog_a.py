@@ -214,7 +214,7 @@ def xa_be_a64_sha256_k64_bytes():
     ], None)
 
 # Return true when `tgt-desc` and `minos` statically guarantee optional ARMv8.0 / mandatory ARMv8.1 CRC32
-# (macOS, iOS simulator, or iOS with `--minos >= 16`; iOS `< 16` includes A7/A8/A9 which lack CRC32).
+# (macOS, iOS simulator, or iOS with `--minos >= 17`; iOS `< 17` includes A7/A8/A9 which lack CRC32).
 # local
 def xa_be_a64_static_crc32_p(tgt_desc, minos):
     if (tgt_desc is None):
@@ -224,7 +224,7 @@ def xa_be_a64_static_crc32_p(tgt_desc, minos):
         if (al_equal(os, "darwin") or al_equal(os, "ios-sim")):
             return True
         elif al_equal(os, "ios"):
-            return al_bool((xa_be_a64_minos_major(minos) >= 16))
+            return al_bool((xa_be_a64_minos_major(minos) >= 17))
         else:
             return None
 

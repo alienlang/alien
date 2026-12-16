@@ -389,7 +389,7 @@ func xaBeA64Sha256K64Bytes() any {
 }
 
 // Return true when `tgt-desc` and `minos` statically guarantee optional ARMv8.0 / mandatory ARMv8.1 CRC32
-// (macOS, iOS simulator, or iOS with `--minos >= 16`; iOS `< 16` includes A7/A8/A9 which lack CRC32).
+// (macOS, iOS simulator, or iOS with `--minos >= 17`; iOS `< 17` includes A7/A8/A9 which lack CRC32).
 // local
 func xaBeA64StaticCrc32P(tgtDesc any, minos any) any {
 	if (tgtDesc == nil) {
@@ -399,7 +399,7 @@ func xaBeA64StaticCrc32P(tgtDesc any, minos any) any {
 		if (alEqual(os, "darwin") || alEqual(os, "ios-sim")) {
 			return true
 		} else if alEqual(os, "ios") {
-			return (xaBeA64MinosMajor(minos) >= 16)
+			return (xaBeA64MinosMajor(minos) >= 17)
 		} else {
 			return nil
 		}
