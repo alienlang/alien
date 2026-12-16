@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 97 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 98 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_tmpl_subst/3, xa_air_rt_tmpl_s1/3, xa_air_rt_tmpl_s2/4, xa_air_rt_tmpl_s3/5, xa_air_rt_tmpl_s4/6, xa_air_rt_w1d_byte_strs_rev/2, xa_air_rt_w1d_u32s_to_le_rev/2, xa_air_rt_w1d_u32s_to_le/1, xa_air_rt_w1d_crc32c_s8_bytes/0, xa_air_rt_w1d_mask8_bytes/0, xa_air_rt_w1d_u32s_to_u64_le_rev/2, xa_air_rt_w1d_u32s_to_u64_le/1, xa_air_rt_w1d_sha_round_form/3, xa_air_rt_w1d_sha_rounds_loop/5, xa_air_rt_w1d_sha256_block_routine/0, xa_air_rt_w1d_lut256_rev/3, xa_air_rt_w1d_splats32_rev/2, xa_air_rt_w1d_hmask_rev/2, xa_air_rt_w1d_rep_rev/3, xa_air_rt_w1d_concat/1, xa_air_rt_w1d_concat_rev/2, xa_air_rt_w1d_data/0, xa_air_rt_w1d_helper_routines/0, xa_air_rt_w1d_helper_routines_lazy/0, xa_air_rt_w1d_x64_ew_routine/11, xa_air_rt_w1d_x64_subst_off/2, xa_air_rt_w1d_x64_subst_sym/3, xa_air_rt_w1d_x64_subst_sym_list/3, xa_air_rt_w1d_x64_subst_walk/3, xa_air_rt_w1d_x64_ew_expand_one/1, xa_air_rt_w1d_x64_ew_routines/0, xa_air_rt_w1d_x64_ew_routines_lazy/0, xa_air_rt_w1d_a64_shared/0, xa_air_rt_w1d_share_x64_arms/3, xa_air_rt_w1d_name_count/3, xa_air_rt_w1d_all_once_p/2, xa_air_rt_w1d_has_arm_p/2, xa_air_rt_w1d_add_a64_arm/1, xa_air_rt_w1d_x64_simd_routines/0, xa_air_rt_w1d_x64_simd_routines_lazy/0, xa_air_rt_w1d_routines/0, xa_air_rt_w1d_routines_lazy/0]).
+-export([xa_air_rt_tmpl_subst/3, xa_air_rt_tmpl_s1/3, xa_air_rt_tmpl_s2/4, xa_air_rt_tmpl_s3/5, xa_air_rt_tmpl_s4/6, xa_air_rt_w1d_byte_strs_rev/2, xa_air_rt_w1d_u32s_to_le_rev/2, xa_air_rt_w1d_u32s_to_le/1, xa_air_rt_w1d_crc32c_s8_bytes/0, xa_air_rt_w1d_mask8_bytes/0, xa_air_rt_w1d_u32s_to_u64_le_rev/2, xa_air_rt_w1d_u32s_to_u64_le/1, xa_air_rt_w1d_sha_round_form/3, xa_air_rt_w1d_sha_rounds_loop/5, xa_air_rt_w1d_sha256_block_routine/0, xa_air_rt_w1d_lut256_rev/3, xa_air_rt_w1d_splats32_rev/2, xa_air_rt_w1d_hmask_rev/2, xa_air_rt_w1d_rep_rev/3, xa_air_rt_w1d_concat/1, xa_air_rt_w1d_concat_rev/2, xa_air_rt_w1d_msg_data/0, xa_air_rt_w1d_data/0, xa_air_rt_w1d_helper_routines/0, xa_air_rt_w1d_helper_routines_lazy/0, xa_air_rt_w1d_x64_ew_routine/11, xa_air_rt_w1d_x64_subst_off/2, xa_air_rt_w1d_x64_subst_sym/3, xa_air_rt_w1d_x64_subst_sym_list/3, xa_air_rt_w1d_x64_subst_walk/3, xa_air_rt_w1d_x64_ew_expand_one/1, xa_air_rt_w1d_x64_ew_routines/0, xa_air_rt_w1d_x64_ew_routines_lazy/0, xa_air_rt_w1d_a64_shared/0, xa_air_rt_w1d_share_x64_arms/3, xa_air_rt_w1d_name_count/3, xa_air_rt_w1d_all_once_p/2, xa_air_rt_w1d_has_arm_p/2, xa_air_rt_w1d_add_a64_arm/1, xa_air_rt_w1d_x64_simd_routines/0, xa_air_rt_w1d_x64_simd_routines_lazy/0, xa_air_rt_w1d_routines/0, xa_air_rt_w1d_routines_lazy/0]).
 
 %% Look up `key` in parallel lists `keys`/`vals`, returning `(t . val)` or `nil`.
 % local
@@ -27,58 +27,56 @@ xa_air_rt_tmpl_rev_push(Xs, Acc) ->
 % local
 xa_air_rt_tmpl_subst_loop(Mode, Xs, Keys, Vals, Acc, Stk) ->
     case (Mode =:= 1) of
-        true ->
-            case (Stk =:= nil orelse Stk =:= []) of
-                true -> Xs;
-                false ->
-                    Fr = al_car(Stk),
-                    xa_air_rt_tmpl_subst_loop(0, al_car(Fr), Keys, Vals, al_cons(Xs, al_cdr(Fr)), al_cdr(Stk))
-            end;
-        false ->
-            case (Xs =:= nil orelse Xs =:= []) of
-                true -> xa_air_rt_tmpl_subst_loop(1, lists:reverse(Acc), Keys, Vals, nil, Stk);
-                false -> case (not (is_list(Xs) andalso Xs =/= [])) of
-                    true -> Hit = case is_atom(Xs) of
-                        true -> xa_air_rt_tmpl_lookup(Xs, Keys, Vals);
-                        false -> nil
-                    end,
-                    Tail = case (Hit =:= nil orelse Hit =:= []) of
-                        true -> Xs;
-                        false -> al_cdr(Hit)
-                    end,
-                    xa_air_rt_tmpl_subst_loop(1, xa_air_rt_tmpl_rev_push(Acc, Tail), Keys, Vals, nil, Stk);
-                    false -> H = al_car(Xs),
-                    Tl = al_cdr(Xs),
-                    case ((is_list(H) andalso H =/= []) andalso
-                        (al_car(H) =:= '$@') andalso
-                        al_pairp(al_cdr(H)) andalso
-                        al_null(al_cdr(al_cdr(H)))) of
-                        true -> Hit_1 = xa_air_rt_tmpl_lookup(al_car(al_cdr(H)), Keys, Vals),
-                        case (Hit_1 =:= nil orelse Hit_1 =:= []) of
-                            true -> xa_air_rt_tmpl_subst_loop(0, Tl, Keys, Vals, al_cons(H, Acc), Stk);
-                            false -> xa_air_rt_tmpl_subst_loop(0, Tl, Keys, Vals, xa_air_rt_tmpl_rev_push(al_cdr(Hit_1), Acc), Stk)
-                        end;
-                        false -> case (is_list(H) andalso H =/= []) of
-                            true -> xa_air_rt_tmpl_subst_loop(0, H, Keys, Vals, nil, al_cons(al_cons(Tl, Acc), Stk));
-                            false -> case is_atom(H) of
-                                true -> Hit_2 = xa_air_rt_tmpl_lookup(H, Keys, Vals),
-                                xa_air_rt_tmpl_subst_loop(
-                                    0,
-                                    Tl,
-                                    Keys,
-                                    Vals,
-                                    al_cons(case (Hit_2 =:= nil orelse Hit_2 =:= []) of
-                                        true -> H;
-                                        false -> al_cdr(Hit_2)
-                                    end, Acc),
-                                    Stk
-                                );
-                                false -> xa_air_rt_tmpl_subst_loop(0, Tl, Keys, Vals, al_cons(H, Acc), Stk)
-                            end
+        true -> case (Stk =:= nil orelse Stk =:= []) of
+            true -> Xs;
+            false ->
+                Fr = al_car(Stk),
+                xa_air_rt_tmpl_subst_loop(0, al_car(Fr), Keys, Vals, al_cons(Xs, al_cdr(Fr)), al_cdr(Stk))
+        end;
+        false -> case (Xs =:= nil orelse Xs =:= []) of
+            true -> xa_air_rt_tmpl_subst_loop(1, lists:reverse(Acc), Keys, Vals, nil, Stk);
+            false -> case (not (is_list(Xs) andalso Xs =/= [])) of
+                true -> Hit = case is_atom(Xs) of
+                    true -> xa_air_rt_tmpl_lookup(Xs, Keys, Vals);
+                    false -> nil
+                end,
+                Tail = case (Hit =:= nil orelse Hit =:= []) of
+                    true -> Xs;
+                    false -> al_cdr(Hit)
+                end,
+                xa_air_rt_tmpl_subst_loop(1, xa_air_rt_tmpl_rev_push(Acc, Tail), Keys, Vals, nil, Stk);
+                false -> H = al_car(Xs),
+                Tl = al_cdr(Xs),
+                case ((is_list(H) andalso H =/= []) andalso
+                    (al_car(H) =:= '$@') andalso
+                    al_pairp(al_cdr(H)) andalso
+                    al_null(al_cdr(al_cdr(H)))) of
+                    true -> Hit_1 = xa_air_rt_tmpl_lookup(al_car(al_cdr(H)), Keys, Vals),
+                    case (Hit_1 =:= nil orelse Hit_1 =:= []) of
+                        true -> xa_air_rt_tmpl_subst_loop(0, Tl, Keys, Vals, al_cons(H, Acc), Stk);
+                        false -> xa_air_rt_tmpl_subst_loop(0, Tl, Keys, Vals, xa_air_rt_tmpl_rev_push(al_cdr(Hit_1), Acc), Stk)
+                    end;
+                    false -> case (is_list(H) andalso H =/= []) of
+                        true -> xa_air_rt_tmpl_subst_loop(0, H, Keys, Vals, nil, al_cons(al_cons(Tl, Acc), Stk));
+                        false -> case is_atom(H) of
+                            true -> Hit_2 = xa_air_rt_tmpl_lookup(H, Keys, Vals),
+                            xa_air_rt_tmpl_subst_loop(
+                                0,
+                                Tl,
+                                Keys,
+                                Vals,
+                                al_cons(case (Hit_2 =:= nil orelse Hit_2 =:= []) of
+                                    true -> H;
+                                    false -> al_cdr(Hit_2)
+                                end, Acc),
+                                Stk
+                            );
+                            false -> xa_air_rt_tmpl_subst_loop(0, Tl, Keys, Vals, al_cons(H, Acc), Stk)
                         end
                     end
                 end
             end
+        end
     end.
 
 %% Instantiate static quoted S-expression template `tmpl` by replacing symbols in `keys` with corresponding
@@ -354,114 +352,135 @@ xa_air_rt_w1d_sha_rounds_loop(Idx, N, IsSched, Stvars, Acc) ->
             xa_air_rt_w1d_sha_rounds_loop((Idx + 1), N, IsSched, Nst, al_cons(Frm, Acc))
     end.
 
-%% Constructs the noguard multi-block rt_w1d_sha256_blocks_scalar(st, blk, nblks) routine with 8x-unrolled
-%% 64-round compression over a stack-allocated 264-byte message schedule scratch buffer wiped once on exit.
+%% Constructs the noguard multi-block rt_w1d_sha256_blocks_scalar(st, blk, nblks) routine as a compact
+%% constant-time 64-round loop over a stack-allocated 256-byte message schedule wiped once on exit.
 xa_air_rt_w1d_sha256_block_routine() ->
-    Stvars = [a, b, c, d, e, f, g, h],
-    Stvars4 = [e, f, g, h, a, b, c, d],
-    R03 = xa_air_rt_w1d_sha_rounds_loop(0, 4, nil, Stvars, nil),
-    R47 = xa_air_rt_w1d_sha_rounds_loop(0, 4, nil, Stvars4, nil),
-    RSched8 = xa_air_rt_w1d_sha_rounds_loop(0, 8, true, Stvars, nil),
-    xa_air_rt_tmpl_s3(
+    [
+        routine,
+        "rt_w1d_sha256_blocks_scalar",
+        [[st, ptr], [blk, i64], [nblks, i64]],
+        '->',
+        nil,
+        [attrs, noguard, 'no-tc'],
+        ['if', ['<=', nblks, 0], [ret]],
         [
-            routine,
-            "rt_w1d_sha256_blocks_scalar",
-            [[st, ptr], [blk, i64], [nblks, i64]],
-            '->',
-            nil,
-            [attrs, noguard, 'no-tc'],
-            ['if', ['<=', nblks, 0], [ret]],
+            'let',
             [
-                'let',
+                [wbuf, ptr, [alloca, 256]],
+                [bp, ptr, ['i64->ptr', blk]],
+                [kptr, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_sha_k64"]]]],
+                [nrem, i64, nblks]
+            ],
+            [
+                while,
+                ['>', nrem, 0],
                 [
-                    [wbuf, ptr, [alloca, 256]],
-                    [stslot, ptr, [alloca, 8]],
-                    [bp, ptr, ['i64->ptr', blk]],
-                    [nrem, i64, nblks]
-                ],
-                [store, i64, stslot, 0, ['ptr->i64', st]],
-                [
-                    while,
-                    ['>', nrem, 0],
+                    'let',
+                    [[i, i64, 0]],
                     [
-                        'let*',
+                        while,
+                        ['<', i, 16],
+                        [store, i32, wbuf, [shl, ['and', i, 15], 2], [bswap32, [load, i32, bp, [shl, ['and', i, 15], 2]]]],
+                        ['set!', i, ['+', i, 1]]
+                    ],
+                    [
+                        while,
+                        ['<', i, 64],
                         [
-                            [stp0, ptr, ['i64->ptr', [load, i64, stslot, 0]]],
-                            [kptr, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_sha_k64"]]]],
-                            [wp, ptr, wbuf],
-                            [a, i64, [zext, i64, [load, i32, stp0, 0]]],
-                            [b, i64, [zext, i64, [load, i32, stp0, 4]]],
-                            [c, i64, [zext, i64, [load, i32, stp0, 8]]],
-                            [d, i64, [zext, i64, [load, i32, stp0, 12]]],
-                            [e, i64, [zext, i64, [load, i32, stp0, 16]]],
-                            [f, i64, [zext, i64, [load, i32, stp0, 20]]],
-                            [g, i64, [zext, i64, [load, i32, stp0, 24]]],
-                            [h, i64, [zext, i64, [load, i32, stp0, 28]]],
-                            [woff, i64, 0]
+                            'let*',
+                            [
+                                [x15, i64, [zext, i64, [load, i32, wbuf, [shl, ['and', ['-', i, 15], 63], 2]]]],
+                                [x2, i64, [zext, i64, [load, i32, wbuf, [shl, ['and', ['-', i, 2], 63], 2]]]],
+                                [s0, i64, ['xor', [rotr32, x15, 7], ['xor', [rotr32, x15, 18], [shr, x15, 3]]]],
+                                [s1, i64, ['xor', [rotr32, x2, 17], ['xor', [rotr32, x2, 19], [shr, x2, 10]]]],
+                                [
+                                    w0,
+                                    i64,
+                                    [
+                                        '+',
+                                        ['+', [zext, i64, [load, i32, wbuf, [shl, ['and', ['-', i, 16], 63], 2]]], s0],
+                                        ['+', [zext, i64, [load, i32, wbuf, [shl, ['and', ['-', i, 7], 63], 2]]], s1]
+                                    ]
+                                ]
+                            ],
+                            [store, i32, wbuf, [shl, ['and', i, 63], 2], [trunc, i32, w0]]
                         ],
-                        [
-                            progn,
-                            [
-                                while,
-                                ['<', woff, 64],
-                                [
-                                    progn,
-                                    ['set!', wp, ['ptr+', wbuf, woff]],
-                                    ['let' | '$x0'],
-                                    ['set!', wp, ['ptr+', wbuf, ['+', woff, 16]]],
-                                    ['set!', kptr, ['ptr+', kptr, 32]],
-                                    ['let' | '$x1'],
-                                    ['set!', bp, ['ptr+', bp, 32]],
-                                    ['set!', kptr, ['ptr+', kptr, 32]],
-                                    ['set!', woff, ['+', woff, 32]]
-                                ]
-                            ],
-                            ['set!', woff, 64],
-                            [
-                                while,
-                                ['<', woff, 256],
-                                [
-                                    progn,
-                                    ['set!', wp, ['ptr+', wbuf, woff]],
-                                    ['$@', '$x2'],
-                                    ['set!', kptr, ['ptr+', kptr, 64]],
-                                    ['set!', woff, ['+', woff, 32]]
-                                ]
-                            ],
-                            [
-                                'let',
-                                [[stp, ptr, ['i64->ptr', [load, i64, stslot, 0]]]],
-                                [store, i32, stp, 0, [trunc, i32, ['+', [zext, i64, [load, i32, stp, 0]], a]]],
-                                [store, i32, stp, 4, [trunc, i32, ['+', [zext, i64, [load, i32, stp, 4]], b]]],
-                                [store, i32, stp, 8, [trunc, i32, ['+', [zext, i64, [load, i32, stp, 8]], c]]],
-                                [store, i32, stp, 12, [trunc, i32, ['+', [zext, i64, [load, i32, stp, 12]], d]]],
-                                [store, i32, stp, 16, [trunc, i32, ['+', [zext, i64, [load, i32, stp, 16]], e]]],
-                                [store, i32, stp, 20, [trunc, i32, ['+', [zext, i64, [load, i32, stp, 20]], f]]],
-                                [store, i32, stp, 24, [trunc, i32, ['+', [zext, i64, [load, i32, stp, 24]], g]]],
-                                [store, i32, stp, 28, [trunc, i32, ['+', [zext, i64, [load, i32, stp, 28]], h]]]
-                            ],
-                            ['set!', nrem, ['-', nrem, 1]]
-                        ]
+                        ['set!', i, ['+', i, 1]]
                     ]
                 ],
                 [
                     'let',
-                    [[wbase, i64, ['ptr->i64', wbuf]], [wi, i64, 0]],
+                    [
+                        [a, i64, [zext, i64, [load, i32, st, 0]]],
+                        [b, i64, [zext, i64, [load, i32, st, 4]]],
+                        [c, i64, [zext, i64, [load, i32, st, 8]]],
+                        [d, i64, [zext, i64, [load, i32, st, 12]]],
+                        [e, i64, [zext, i64, [load, i32, st, 16]]],
+                        [f, i64, [zext, i64, [load, i32, st, 20]]],
+                        [g, i64, [zext, i64, [load, i32, st, 24]]],
+                        [h, i64, [zext, i64, [load, i32, st, 28]]],
+                        [r, i64, 0]
+                    ],
                     [
                         while,
-                        ['<', wi, 256],
-                        ['store-rel', i64, ['i64->ptr', ['+', wbase, wi]], 0, 0],
-                        ['set!', wi, ['+', wi, 8]]
-                    ]
+                        ['<', r, 64],
+                        [
+                            'let*',
+                            [
+                                [s1, i64, ['xor', [rotr32, e, 6], ['xor', [rotr32, e, 11], [rotr32, e, 25]]]],
+                                [ch, i64, ['xor', g, ['and', e, ['xor', f, g]]]],
+                                [
+                                    t1,
+                                    i64,
+                                    [
+                                        '+',
+                                        ['+', ['+', h, s1], ch],
+                                        [
+                                            '+',
+                                            [load, i64, kptr, [shl, ['and', r, 63], 3]],
+                                            [zext, i64, [load, i32, wbuf, [shl, ['and', r, 63], 2]]]
+                                        ]
+                                    ]
+                                ],
+                                [s0, i64, ['xor', [rotr32, a, 2], ['xor', [rotr32, a, 13], [rotr32, a, 22]]]],
+                                [maj, i64, ['or', ['and', a, b], ['and', c, ['or', a, b]]]]
+                            ],
+                            ['set!', h, g],
+                            ['set!', g, f],
+                            ['set!', f, e],
+                            ['set!', e, ['and', ['+', d, t1], 4294967295]],
+                            ['set!', d, c],
+                            ['set!', c, b],
+                            ['set!', b, a],
+                            ['set!', a, ['and', ['+', t1, ['+', s0, maj]], 4294967295]]
+                        ],
+                        ['set!', r, ['+', r, 1]]
+                    ],
+                    [store, i32, st, 0, [trunc, i32, ['+', [zext, i64, [load, i32, st, 0]], a]]],
+                    [store, i32, st, 4, [trunc, i32, ['+', [zext, i64, [load, i32, st, 4]], b]]],
+                    [store, i32, st, 8, [trunc, i32, ['+', [zext, i64, [load, i32, st, 8]], c]]],
+                    [store, i32, st, 12, [trunc, i32, ['+', [zext, i64, [load, i32, st, 12]], d]]],
+                    [store, i32, st, 16, [trunc, i32, ['+', [zext, i64, [load, i32, st, 16]], e]]],
+                    [store, i32, st, 20, [trunc, i32, ['+', [zext, i64, [load, i32, st, 20]], f]]],
+                    [store, i32, st, 24, [trunc, i32, ['+', [zext, i64, [load, i32, st, 24]], g]]],
+                    [store, i32, st, 28, [trunc, i32, ['+', [zext, i64, [load, i32, st, 28]], h]]]
                 ],
-                [fence]
-            ]
-        ],
-        ['$x0', '$x1', '$x2'],
-        al_cons([[q01, i64, [bswap64, [load, i64, bp, 0]]], [q23, i64, [bswap64, [load, i64, bp, 8]]]], R03),
-        al_cons([[q01, i64, [bswap64, [load, i64, bp, 16]]], [q23, i64, [bswap64, [load, i64, bp, 24]]]], R47),
-        RSched8
-    ).
+                ['set!', bp, ['ptr+', bp, 64]],
+                ['set!', nrem, ['-', nrem, 1]]
+            ],
+            [
+                'let',
+                [[wbase, i64, ['ptr->i64', wbuf]], [wi, i64, 0]],
+                [
+                    while,
+                    ['<', wi, 256],
+                    ['store-rel', i64, ['i64->ptr', ['+', wbase, wi]], 0, 0],
+                    ['set!', wi, ['+', wi, 8]]
+                ]
+            ],
+            [fence]
+        ]
+    ].
 
 %% Builds a 256-byte 0/1 classification LUT (whitespace or S-exp delimiters) in reverse countdown order.
 xa_air_rt_w1d_lut256_rev(I, Vals, Acc) ->
@@ -517,6 +536,13 @@ xa_air_rt_w1d_concat_rev(Rparts, Acc) ->
     end.
 
 %% Exports Wave 1 Data static (data ...) forms: canonical empty HAMT map, 256 single-byte strings,
+%% Static string/error/format messages shared by `xa-air-rt-w1d-data` and lazy MIR data selection.
+xa_air_rt_w1d_msg_data() ->
+    xa_air_rt_unpack_sdata(
+        "msg_not_map@Expected map\n~msg_not_slice@Expected slice\n~msg_depth@Maximum recursion depth exceeded\n~msg_i32_rng@i32 element out of range (expected -2147483648..2147483647)\n~msg_u8_rng@u8 element out of range (expected 0..255)\n~msg_f32add_len@f32-vec-add length mismatch\n~msg_i32add_len@i32-vec-add length mismatch\n~msg_nul@Path contains interior NUL byte\n~msg_map_odd@map expects even number of key/value arguments\n~fmt_map_pfx@#<map:~fmt_pid_pfx@#<pid:~fmt_fut@#<future>~fmt_f64v_pfx@#<f64-vec:~fmt_i64v_pfx@#<i64-vec:~fmt_f32v_pfx@#<f32-vec:~fmt_i32v_pfx@#<i32-vec:~fmt_u8v_pfx@#<u8-vec:~fmt_eb_pfx@#<ext-bytes len=~fmt_mb@#<mut-bytes>~msg_eb_nothash@ext-bytes: not-hashable\n~ef_strbuf@strbuf: expected builder, got ~fmt_gt@>~fmt_squote@'~fmt_dotch@.~fmt_bar@|~fmt_esc_nl@\\n~fmt_esc_tab@\\t~fmt_esc_cr@\\r~w1d_io@File I/O error\n",
+        nil
+    ).
+
 %% SHA-256 H0/K tables, scanner LUTs, and data-structure error/formatting strings.
 xa_air_rt_w1d_data() ->
     ShaKVals = [
@@ -663,42 +689,7 @@ xa_air_rt_w1d_data() ->
             xa_air_rt_w1d_mask8_bytes()
         ]
     ),
-    Strs = [
-        [data, "rt_d_msg_not_map", "string", "Expected map\n"],
-        [data, "rt_d_msg_not_slice", "string", "Expected slice\n"],
-        [data, "rt_d_msg_depth", "string", "Maximum recursion depth exceeded\n"],
-        [
-            data,
-            "rt_d_msg_i32_rng",
-            "string",
-            "i32 element out of range (expected -2147483648..2147483647)\n"
-        ],
-        [data, "rt_d_msg_u8_rng", "string", "u8 element out of range (expected 0..255)\n"],
-        [data, "rt_d_msg_f32add_len", "string", "f32-vec-add length mismatch\n"],
-        [data, "rt_d_msg_i32add_len", "string", "i32-vec-add length mismatch\n"],
-        [data, "rt_d_msg_nul", "string", "Path contains interior NUL byte\n"],
-        [data, "rt_d_msg_map_odd", "string", "map expects even number of key/value arguments\n"],
-        [data, "rt_d_fmt_map_pfx", "string", "#<map:"],
-        [data, "rt_d_fmt_pid_pfx", "string", "#<pid:"],
-        [data, "rt_d_fmt_fut", "string", "#<future>"],
-        [data, "rt_d_fmt_f64v_pfx", "string", "#<f64-vec:"],
-        [data, "rt_d_fmt_i64v_pfx", "string", "#<i64-vec:"],
-        [data, "rt_d_fmt_f32v_pfx", "string", "#<f32-vec:"],
-        [data, "rt_d_fmt_i32v_pfx", "string", "#<i32-vec:"],
-        [data, "rt_d_fmt_u8v_pfx", "string", "#<u8-vec:"],
-        [data, "rt_d_fmt_eb_pfx", "string", "#<ext-bytes len="],
-        [data, "rt_d_fmt_mb", "string", "#<mut-bytes>"],
-        [data, "rt_d_msg_eb_nothash", "string", "ext-bytes: not-hashable\n"],
-        [data, "rt_d_ef_strbuf", "string", "strbuf: expected builder, got "],
-        [data, "rt_d_fmt_gt", "string", ">"],
-        [data, "rt_d_fmt_squote", "string", "'"],
-        [data, "rt_d_fmt_dotch", "string", "."],
-        [data, "rt_d_fmt_bar", "string", "|"],
-        [data, "rt_d_fmt_esc_nl", "string", "\\n"],
-        [data, "rt_d_fmt_esc_tab", "string", "\\t"],
-        [data, "rt_d_fmt_esc_cr", "string", "\\r"],
-        [data, "rt_d_w1d_io", "string", "File I/O error\n"]
-    ],
+    Strs = xa_air_rt_w1d_msg_data(),
     xa_air_rt_w1d_concat(
         [
             RawTables,
@@ -2284,16 +2275,14 @@ xa_air_rt_w1d_simd_red_avx(Rname, DotP, F32P) ->
         false -> xa_air_rt_tmpl_s1([[p, '$x0'], [m, i64]], '$x0', Pt)
     end,
     PBinds = case al_truthy(DotP) of
-        true ->
-            case al_truthy(F32P) of
-                true -> [[ca, ptr, ['i64->ptr', pa]], [cb, ptr, ['i64->ptr', pb]]];
-                false -> [[ca, ptr, pa], [cb, ptr, pb]]
-            end;
-        false ->
-            case al_truthy(F32P) of
-                true -> [[cur, ptr, ['i64->ptr', p]]];
-                false -> [[cur, ptr, p]]
-            end
+        true -> case al_truthy(F32P) of
+            true -> [[ca, ptr, ['i64->ptr', pa]], [cb, ptr, ['i64->ptr', pb]]];
+            false -> [[ca, ptr, pa], [cb, ptr, pb]]
+        end;
+        false -> case al_truthy(F32P) of
+            true -> [[cur, ptr, ['i64->ptr', p]]];
+            false -> [[cur, ptr, p]]
+        end
     end,
     RBind = [
         case al_truthy(F32P) of
@@ -5130,7 +5119,7 @@ xa_air_rt_w1d_beam_with(BrRs, BsRs, CsRs) ->
 
 %% Internal helper assembling Wave 1 Data routines with caller-supplied eager or lazy groups.
 % local
-xa_air_rt_w1d_routines_with(HlpRs, MapRs, SliceRs, VecRs, PvecRs, U82dRs, SimdRs, BytesRs, BeamRs, CryptoRs, AeadRs) ->
+xa_air_rt_w1d_routines_with(HlpRs, MapRs, SliceRs, VecRs, PvecRs, U82dRs, SimdRs, BytesRs, BeamRs, CryptoRs, AeadRs, TailRs) ->
     _Th1 = HlpRs,
     _Th2 = xa_append_fast(MapRs, _Th1),
     _Th3 = xa_append_fast(SliceRs, _Th2),
@@ -5146,23 +5135,7 @@ xa_air_rt_w1d_routines_with(HlpRs, MapRs, SliceRs, VecRs, PvecRs, U82dRs, SimdRs
     _Th13 = xa_append_fast(CryptoRs, _Th12),
     _Th14 = xa_append_fast(xa_air_rt_w1d_poly_routines(), _Th13),
     _Th15 = xa_append_fast(AeadRs, _Th14),
-    xa_append_fast(
-        xa_append_fast(
-            xa_air_rt_w1d_blake2b_routines(),
-            xa_append_fast(
-                xa_air_rt_tmpl_s4(
-                    [['$@', '$x0'], ['$@', '$x1'], ['$@', '$x2'], ['$@', '$x3']],
-                    ['$x0', '$x1', '$x2', '$x3'],
-                    xa_air_rt_w1d_hmac_routines(),
-                    xa_air_rt_w1d_sha1_routines(),
-                    xa_air_rt_w1d_modexp_routines(),
-                    xa_air_rt_w1d_siv_routines()
-                ),
-                xa_air_rt_w1d_zc_crypto_routines()
-            )
-        ),
-        _Th15
-    ).
+    xa_append_fast(xa_append_fast(xa_air_rt_w1d_blake2b_routines(), TailRs), _Th15).
 
 %% Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering.
 xa_air_rt_w1d_routines() ->
@@ -5181,7 +5154,16 @@ xa_air_rt_w1d_routines() ->
             xa_air_rt_w1d_code_scan_routines()
         ),
         xa_air_rt_w1d_crypto_routines(),
-        xa_air_rt_w1d_aead_routines()
+        xa_air_rt_w1d_aead_routines(),
+        xa_air_rt_w1d_concat(
+            [
+                xa_air_rt_w1d_hmac_routines(),
+                xa_air_rt_w1d_sha1_routines(),
+                xa_air_rt_w1d_modexp_routines(),
+                xa_air_rt_w1d_siv_routines(),
+                xa_air_rt_w1d_zc_crypto_routines()
+            ]
+        )
     ).
 
 %% Lazy Wave 1 Data routines keeping compacted routine bodies unexpanded until actually reachable.
@@ -5201,7 +5183,16 @@ xa_air_rt_w1d_routines_lazy() ->
             xa_air_rt_w1d_code_scan_routines_lazy()
         ),
         xa_air_rt_w1d_crypto_routines_lazy(),
-        xa_air_rt_w1d_aead_routines_lazy()
+        xa_air_rt_w1d_aead_routines_lazy(),
+        xa_air_rt_w1d_concat(
+            [
+                xa_air_rt_w1d_hmac_routines_lazy(),
+                xa_air_rt_w1d_sha1_routines_lazy(),
+                xa_air_rt_w1d_modexp_routines(),
+                xa_air_rt_w1d_siv_routines_lazy(),
+                xa_air_rt_w1d_zc_crypto_routines_lazy()
+            ]
+        )
     ).
 
 %% Alien semantics helpers

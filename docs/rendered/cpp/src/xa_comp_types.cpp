@@ -2704,21 +2704,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           } else if (al_equal(argc, int64_t{3}) &&
             al_truthy(xa_str_in(hn, "ffi-f64-dot-ptr", "ffi-f64-dot-norm-ptr"))) {
             return "int";
-          } else if ((al_equal(argc, int64_t{4}) && al_equal(hn, "ffi-sha256")) ||
-            (al_equal(argc, int64_t{6}) &&
-              al_truthy(xa_str_in(hn, "ffi-hmac-sha256", "ffi-chacha20-hp-mask"))) ||
-            (al_equal(argc, int64_t{7}) && al_equal(hn, "ffi-chacha20-block")) ||
-            (al_equal(argc, int64_t{9}) && al_equal(hn, "ffi-chacha20-xor")) ||
-            (al_equal(argc, int64_t{12}) &&
-              al_truthy(xa_str_in(
-                hn,
-                "ffi-aes128-gcm-seal",
-                "ffi-aes128-gcm-open",
-                "ffi-aes256-gcm-seal",
-                "ffi-aes256-gcm-open",
-                "ffi-chacha20-poly1305-seal",
-                "ffi-chacha20-poly1305-open"
-              )))) {
+          } else if (al_truthy(xa_word_zc_ffi_argc_ok_p(hn, argc))) {
             return "int";
           } else if ((al_equal(hn, "fx-") && (al_equal(argc, int64_t{1}) || al_equal(argc, int64_t{2}))) ||
             (al_equal(argc, int64_t{2}) &&

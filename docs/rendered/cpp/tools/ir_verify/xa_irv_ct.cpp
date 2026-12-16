@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 235 fns, 0 structs | 4 effectful]
+// [Alien pure view (cpp) | 234 fns, 0 structs | 4 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4587,63 +4587,14 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// Value a runtime helper writes through its first argument (an element set, a strbuf push, an in-place vector
-/// transform or the in-place `strbuf-to-str` retag), or nil when it writes nothing through it.
-[[nodiscard]] AlVal xcb_rt_write_av(std::string name, std::vector<AlVal> args) {
-  const auto kind = xct_rt_kind(name);
-  if (al_equal(kind, "vset")) {
-    return xct_arg(args, int64_t{2});
-  } else if (al_equal(kind, "sbpush")) {
-    return xct_arg(args, int64_t{1});
-  } else if (al_truthy(xav_str_starts_with_p(name, "rt_fbip_")) &&
-    (al_equal(kind, "vntt") ||
-      al_equal(kind, "vpqmul") ||
-      al_equal(kind, "vecc") ||
-      al_equal(kind, "sbstr") ||
-      al_equal(kind, "sbpush-str") ||
-      al_equal(kind, "sbpush-slice") ||
-      al_equal(kind, "argon2-fill") ||
-      al_equal(kind, "sslot-seal-into") ||
-      al_equal(kind, "sslot-open-into") ||
-      al_equal(kind, "sslot-quic-seal") ||
-      al_equal(kind, "sslot-quic-open"))) {
-    return xct_sec();
-  } else {
-    return nullptr;
-  }
-}
-
-/// Record conservative stack/TCB write effects for `xcb-rt-write-av` helpers and all `rt_ffi_zc_*` kinds
-/// (`hash`/`cc7`/`cc9`/`aead`): restores AArch64 LR only on proven-disjoint ZC spans, else sets `unkwr`/`unkptr`/`unkst`.
+/// Record conservative stack/TCB write effects for `xcb-rt-write-av` helpers and all `rt_ffi_zc_*` kinds:
+/// preserves active stack slots on proven-disjoint ZC spans, else runs `xcb-unk-store` (invalidating `tcself` too).
 [[nodiscard]] std::tuple<AlVal, AlVal> xcb_rt_unk_write(XaiCfgMap c, auto st, std::string name, std::vector<AlVal> args, std::string where) {
   const auto kind = xct_rt_kind(name);
   const auto v = xcb_rt_write_av(name, args);
   const auto a0 = xct_arg(args, int64_t{0});
-  if (al_equal(kind, "zc-ffi-hash") ||
-    al_equal(kind, "zc-ffi-cc7") ||
-    al_equal(kind, "zc-ffi-cc9") ||
-    al_equal(kind, "zc-ffi-aead")) {
-    const auto d = xct_mk(true, int64_t{0}, int64_t{0}, nullptr, nullptr, xct_unk_rs(), nullptr);
-    const auto sp = xcb_cur_sp(c, st);
-    const auto has_tc = xav_list_any_p(
-      [=](auto a) -> bool {
-        return al_truthy(xca_tc_p(a));
-      },
-      args
-    );
-    const auto disj = al_and(
-      (!al_truthy(has_tc)),
-      [&]() -> AlVal {
-        return xcb_zc_ffi_disjoint_p(c, name, args);
-      }
-    );
-    const auto st2 = xcb_restore_a64_lr(c, st, xcb_drop_sv(xcb_taint_slots(st, sp, d)), sp, disj);
-    const auto c1 = al_if(al_truthy(disj), [&]() { return xcb_sticky(xcb_sticky(c, "unkptr", true), "unkstk", true); }, [&]() { return xcb_sticky(xcb_sticky(xcb_sticky(c, "unkwr", true), "unkptr", true), "unkst", true); });
-    if (al_truthy(has_tc)) {
-      return xcb_unk_store(xcb_tc_store_check(c1, nullptr, int64_t{8}, d, where), st2, d);
-    } else {
-      return std::make_tuple(c1, st2);
-    }
+  if (al_equal(kind, "zc-ffi")) {
+    return xcb_rt_zc_ffi_unk_write(c, st, name, args, where);
   } else if (al_is_null(v)) {
     return std::make_tuple(c, st);
   } else if (al_truthy(xca_tc_p(a0))) {
@@ -7373,6 +7324,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
             return k;
           } else if (al_is_pair(k) && al_eq(al_head(k), al_sym("span"))) {
             return al_cat(al_nth(int64_t{1}, k), "=", al_str(al_nth(int64_t{2}, k)));
+          } else if (al_is_pair(k) && al_eq(al_head(k), al_sym("fspan"))) {
+            return al_cat(al_nth(int64_t{1}, k), "@", al_str(al_nth(int64_t{2}, k)));
           } else {
             return "struct";
           }

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 35 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 37 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -264,6 +264,20 @@ template <typename T> inline int64_t al_int(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_int(*x) : 0;
   else { (void)x; return 0; }
 }
+template <typename T> inline std::string al_str(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_same_v<D, std::string>) return x;
+  else if constexpr (std::is_array_v<std::remove_reference_t<T>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<T>>>, char>) return std::string(x);
+  else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return x ? std::string(x) : std::string{};
+  else if constexpr (std::is_same_v<D, std::string_view>) return std::string(x);
+  else if constexpr (std::is_same_v<D, bool>) return x ? "t" : "nil";
+  else if constexpr (std::is_integral_v<D>) return std::to_string(static_cast<int64_t>(x));
+  else if constexpr (std::is_floating_point_v<D>) return std::to_string(static_cast<double>(x));
+  else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) return x.name;
+  else if constexpr (std::is_same_v<D, AlVal>) return x.is_int() ? std::to_string(x.iv) : (x.is_f64() ? std::to_string(x.fv) : (x.kind == AlVal::Kind::Bool ? std::string("t") : (x.is_null() ? std::string("nil") : x.sv)));
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_str(*x) : std::string("nil");
+  else { (void)x; return {}; }
+}
 template <typename C, typename I> inline auto al_at(const C& c, const I& idx) {
   using D = std::decay_t<C>;
   const int64_t raw = al_int(idx);
@@ -310,6 +324,11 @@ template <typename C, typename I1, typename I2> inline auto al_sub(const C& c, c
     return D(c.begin() + lo, c.begin() + hi);
   } else { (void)c; (void)lo0; (void)hi0; return AlVal{}; }
 }
+template <typename... Args> inline std::string al_cat(const Args&... args) {
+  std::string out;
+  (out.append(al_str(args)), ...);
+  return out;
+}
 inline AlVal al_quasiquote(AlVal x) { return x; }
 inline AlVal al_unquote(AlVal x) { return x; }
 template <typename C> inline auto al_reverse(const C& xs) {
@@ -321,6 +340,41 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   if (start < 0 || static_cast<std::size_t>(start) > s.size()) return -1;
   const auto pos = s.find(pat, static_cast<std::size_t>(start));
   return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);
+}
+
+/// Unpack `"lbl@msg~..."` into `(data lbl "string" msg)` forms prepended onto `tail` (saves static .data).
+// local
+[[nodiscard]] AlVal xa_air_rt_unpack_sdata_l(auto s, auto p, auto n, auto acc) {
+  if (p >= n) {
+    return acc;
+  } else {
+    const auto sep = al_string_find(s, "~", p);
+    const auto end = al_if((sep < int64_t{0}), [&]() { return n; }, [&]() { return sep; });
+    const auto atp = al_string_find(s, "@", p);
+    if ((atp < int64_t{0}) || (atp >= end)) {
+      throw std::runtime_error(al_str("xa-air-rt-unpack-sdata: malformed entry"));
+    } else {
+      return xa_air_rt_unpack_sdata_l(
+        s,
+        al_fx_add(end, int64_t{1}),
+        n,
+        al_cons(al_list(
+          al_sym("data"),
+          al_cat("rt_d_", al_sub(s, p, atp)),
+          "string",
+          al_sub(s, al_fx_add(atp, int64_t{1}), end)
+        ), acc)
+      );
+    }
+  }
+}
+
+/// Unpack `"lbl@msg~..."` into `(data lbl "string" msg)` forms in order followed by `tail`.
+[[nodiscard]] AlVal xa_air_rt_unpack_sdata(auto s, auto tail) {
+  return xa_append_fast(
+    al_reverse(xa_air_rt_unpack_sdata_l(s, int64_t{0}, al_len(s), nullptr)),
+    tail
+  );
 }
 
 /// Returns M4a core portable runtime static (data ...) forms: formatting tokens, type names, and error messages.

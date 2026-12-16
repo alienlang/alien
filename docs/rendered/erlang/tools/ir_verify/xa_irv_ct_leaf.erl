@@ -710,7 +710,10 @@ xcl_store_pol(St, Ea, W, V, Sp, Pol) ->
                     true ->
                         case al_truthy(Exact) of
                             true ->
-                                ((W =:= 8) andalso (V =:= 14) andalso (xcl_rv(St, 84) =:= 0));
+                                ((W =:= 8) andalso
+                                    (V =:= 14) andalso
+                                    (xcl_rv(St, 84) =:= 0) andalso
+                                    ((not (xcl_k(Sp) =:= 5)) orelse (al_wrap((Lo - xcl_splo(Sp))) > 32)));
                             false -> nil
                         end;
                     false -> nil
@@ -2181,7 +2184,14 @@ xcl_ret(Cx, I, St) ->
                 true ->
                     case (not al_null(al_at(Pol, 2))) of
                         true ->
-                            xav_str_ends_with_p(al_nth(2, al_at(Pol, 2)), "-open");
+                            begin
+                                Enm = al_nth(2, al_at(Pol, 2)),
+                                case xav_str_ends_with_p(Enm, "-open") of
+                                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                    _ ->
+                                        xav_str_ends_with_p(Enm, "-open-noclobb")
+                                end
+                            end;
                         false -> nil
                     end;
                 false -> nil
@@ -2590,7 +2600,8 @@ xcl_policy(Arch, Name) ->
                 ["rt_aead_hw_probe", 0, 0],
                 ["rt_sha512_hw_probe", 0, 0],
                 ["rt_pqc_hw_probe", 0, 0],
-                ["rt_aead_aes128_ecb_hw", 1, 0, [1, 2, 3, 4, 9]],
+                ["rt_aead_aes128_ecb_hw", 1, 0, [1, 2, 3, 4, 9, 14]],
+                ["rt_aead_aes256_ecb_hw", 1, 0, [1, 2, 3, 4, 5, 6, 7, 8, 9, 14]],
                 ["rt_aead_aes_ecb_hw", 1, 0, [1, 2, 3, 4, 5, 6, 7, 8, 9]],
                 ["rt_aead_aes128_cbcmac_hw", 1, 0, [1, 2, 3, 4, 9]],
                 ["rt_aead_aes128_ctr_hw", 1, 0, [1, 2, 3, 4, 9, 13, 14]],
@@ -2624,6 +2635,7 @@ xcl_policy(Arch, Name) ->
                 ["rt_sha512_hw_probe", 0, 0],
                 ["rt_pqc_hw_probe", 0, 0],
                 ["rt_aead_aes128_ecb_hw", 1, 0],
+                ["rt_aead_aes256_ecb_hw", 1, 0],
                 ["rt_aead_aes_ecb_hw", 1, 0],
                 ["rt_aead_aes128_cbcmac_hw", 1, 0],
                 ["rt_aead_aes128_ctr_hw", 1, 0],
@@ -2631,6 +2643,8 @@ xcl_policy(Arch, Name) ->
                 ["rt_aead_chacha20_xor_hw", 1, 0, [0, 1, 2, 6, 7, 8, 9, 10, 11, 80], 'cc-xor'],
                 ["rt_aead_aes128_gcm_hw", 1, 1],
                 ["rt_aead_aes256_gcm_hw", 1, 1],
+                ["rt_aead_aes128_gcm_fast_hw", 1, 1],
+                ["rt_aead_aes256_gcm_fast_hw", 1, 1],
                 ["rt_aead_chacha20_avx2", 1, 1],
                 ["rt_aead_chacha20_avx512", 1, 1],
                 ["rt_aead_aes256_gcm_siv_hw", 1, 1],
@@ -2690,6 +2704,7 @@ xcl_known_leaves(Arch) ->
                     "rt_sha512_hw_probe",
                     "rt_pqc_hw_probe",
                     "rt_aead_aes128_ecb_hw",
+                    "rt_aead_aes256_ecb_hw",
                     "rt_aead_aes_ecb_hw",
                     "rt_aead_aes128_cbcmac_hw",
                     "rt_aead_aes128_ctr_hw",
@@ -2712,6 +2727,7 @@ xcl_known_leaves(Arch) ->
                         "rt_sha512_hw_probe",
                         "rt_pqc_hw_probe",
                         "rt_aead_aes128_ecb_hw",
+                        "rt_aead_aes256_ecb_hw",
                         "rt_aead_aes_ecb_hw",
                         "rt_aead_aes128_cbcmac_hw",
                         "rt_aead_aes128_ctr_hw",
@@ -2719,6 +2735,8 @@ xcl_known_leaves(Arch) ->
                         "rt_aead_chacha20_xor_hw",
                         "rt_aead_aes128_gcm_hw",
                         "rt_aead_aes256_gcm_hw",
+                        "rt_aead_aes128_gcm_fast_hw",
+                        "rt_aead_aes256_gcm_fast_hw",
                         "rt_aead_chacha20_avx2",
                         "rt_aead_chacha20_avx512",
                         "rt_aead_aes256_gcm_siv_hw",

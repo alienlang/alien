@@ -653,6 +653,12 @@ private fun xaeEnvLookup(sym: String, lenv: XaeLenv, genv: List<Any?>): Any? {
             sym == "nil" -> {
                 return null
             }
+            xaeLazyPureBiP(sym) != null -> {
+                return xaeMakeBuiltin(sym)
+            }
+            (!(pairp(genv[7]) && genv[7].first == "pure-env") && xaeLazyFfiBiP(sym) != null) -> {
+                return xaeMakeBuiltin(sym)
+            }
             else -> {
                 val spec = xaeXatSpecLookup(sym, genv)
                 if (spec == null) {

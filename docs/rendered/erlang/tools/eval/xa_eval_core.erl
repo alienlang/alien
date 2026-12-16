@@ -663,10 +663,17 @@ xae_env_lookup(Sym, Lenv, Genv) ->
                     true -> true;
                     false -> case (Sym =:= nil) of
                         true -> nil;
-                        false -> Spec = xae_xat_spec_lookup(Sym, Genv),
-                        case (Spec =:= nil orelse Spec =:= []) of
-                            true -> xae_raise(("Unbound symbol: " ++ al_str(Sym)));
-                            false -> Spec
+                        false -> case al_truthy(xae_lazy_pure_bi_p(Sym)) of
+                            true -> xae_make_builtin(Sym);
+                            false -> case ((not (al_pairp(al_at(Genv, 7)) andalso (al_car(al_at(Genv, 7)) =:= 'pure-env'))) andalso
+                                al_truthy(xae_lazy_ffi_bi_p(Sym))) of
+                                true -> xae_make_builtin(Sym);
+                                false -> Spec = xae_xat_spec_lookup(Sym, Genv),
+                                case (Spec =:= nil orelse Spec =:= []) of
+                                    true -> xae_raise(("Unbound symbol: " ++ al_str(Sym)));
+                                    false -> Spec
+                                end
+                            end
                         end
                     end
                 end

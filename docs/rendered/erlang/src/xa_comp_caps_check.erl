@@ -1103,7 +1103,9 @@ xa_uq_ro_upd_idx(Hn, Argc) ->
                                 ))) orelse
                             ((Argc =:= 6) andalso al_truthy(xa_str_in(Hn, "u8-vec-lut256", "u8-vec-swizzle4"))) orelse
                             ((Argc =:= 5) andalso
-                                al_truthy(xa_str_in(Hn, "u8-vec-copy", "i32-vec-jpeg-idct8x8", "i32-vec-cms3-add")))) of
+                                al_truthy(xa_str_in(Hn, "u8-vec-copy", "i32-vec-jpeg-idct8x8", "i32-vec-cms3-add"))) orelse
+                            ((Argc =:= 4) andalso
+                                al_truthy(xa_str_in(Hn, "secret-slot-aes128-ecb-into", "secret-slot-aes256-ecb-into")))) of
                             true -> 0;
                             false -> case ((Argc =:= 7) andalso (Hn =:= "f32-vec-dot-rows")) of
                                 true -> 6;
@@ -1171,6 +1173,8 @@ xa_uq_ro_upd_borrows(Hn, Ro, Targ, Env) ->
             "i64-vec-jpeg-fdct8x8",
             "secret-slot-aead-seal-into",
             "secret-slot-aead-open-into",
+            "secret-slot-aes128-ecb-into",
+            "secret-slot-aes256-ecb-into",
             "secret-slot-quic-1rtt-seal-into",
             "secret-slot-quic-1rtt-open-into",
             "i32-vec-argon2-fill-block"

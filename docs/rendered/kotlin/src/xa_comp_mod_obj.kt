@@ -1708,6 +1708,7 @@ private fun xaObjX64TrampsShaken(tcR15P: Any?, androidP: Any?, win64P: Any?, ffi
             (xaSbHasP("rt_sha512_hw_probe", refM)) != null ||
             (xaSbHasP("rt_pqc_hw_probe", refM)) != null ||
             (xaSbHasP("rt_aead_aes128_ecb_hw", refM)) != null ||
+            (xaSbHasP("rt_aead_aes256_ecb_hw", refM)) != null ||
             (xaSbHasP("rt_aead_aes_ecb_hw", refM)) != null ||
             (xaSbHasP("rt_aead_aes128_cbcmac_hw", refM)) != null ||
             (xaSbHasP("rt_aead_aes128_ctr_hw", refM)) != null ||
@@ -1715,6 +1716,8 @@ private fun xaObjX64TrampsShaken(tcR15P: Any?, androidP: Any?, win64P: Any?, ffi
             (xaSbHasP("rt_aead_chacha20_xor_hw", refM)) != null ||
             (xaSbHasP("rt_aead_aes128_gcm_hw", refM)) != null ||
             (xaSbHasP("rt_aead_aes256_gcm_hw", refM)) != null ||
+            (xaSbHasP("rt_aead_aes128_gcm_fast_hw", refM)) != null ||
+            (xaSbHasP("rt_aead_aes256_gcm_fast_hw", refM)) != null ||
             (xaSbHasP("rt_aead_chacha20_avx2", refM)) != null ||
             (xaSbHasP("rt_aead_aes256_gcm_siv_hw", refM)) != null ||
             (xaSbHasP("rt_argon2_fill_block_avx2", refM)) != null))

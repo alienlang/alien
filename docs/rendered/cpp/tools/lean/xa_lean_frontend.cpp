@@ -1457,15 +1457,42 @@ template <typename A = AlVal>
       al_equal(s, "ffi-zeroize!") ||
       al_equal(s, "ffi-aes128-gcm-seal") ||
       al_equal(s, "ffi-aes128-gcm-open") ||
+      al_equal(s, "ffi-aes128-gcm-open-noclobb") ||
       al_equal(s, "ffi-aes256-gcm-seal") ||
       al_equal(s, "ffi-aes256-gcm-open") ||
+      al_equal(s, "ffi-aes256-gcm-open-noclobb") ||
       al_equal(s, "ffi-chacha20-poly1305-seal") ||
       al_equal(s, "ffi-chacha20-poly1305-open") ||
+      al_equal(s, "ffi-chacha20-poly1305-open-noclobb") ||
       al_equal(s, "ffi-sha256") ||
       al_equal(s, "ffi-hmac-sha256") ||
+      al_equal(s, "ffi-hmac-sha256-trunc") ||
+      al_equal(s, "ffi-aes128-ecb-block") ||
+      al_equal(s, "ffi-aes256-ecb-block") ||
       al_equal(s, "ffi-chacha20-block") ||
       al_equal(s, "ffi-chacha20-hp-mask") ||
       al_equal(s, "ffi-chacha20-xor") ||
+      al_equal(s, "ffi-aes128-ecb-ctx-init") ||
+      al_equal(s, "ffi-aes128-ecb-ctx-encrypt-block") ||
+      al_equal(s, "ffi-aes128-ecb-ctx-hp-mask") ||
+      al_equal(s, "ffi-aes128-ecb-ctx-wipe") ||
+      al_equal(s, "ffi-aes256-ecb-ctx-init") ||
+      al_equal(s, "ffi-aes256-ecb-ctx-encrypt-block") ||
+      al_equal(s, "ffi-aes256-ecb-ctx-hp-mask") ||
+      al_equal(s, "ffi-aes256-ecb-ctx-wipe") ||
+      al_equal(s, "ffi-aes128-gcm-ctx-init") ||
+      al_equal(s, "ffi-aes128-gcm-ctx-seal") ||
+      al_equal(s, "ffi-aes128-gcm-ctx-open") ||
+      al_equal(s, "ffi-aes128-gcm-ctx-open-noclobb") ||
+      al_equal(s, "ffi-aes128-gcm-ctx-wipe") ||
+      al_equal(s, "ffi-aes256-gcm-ctx-init") ||
+      al_equal(s, "ffi-aes256-gcm-ctx-seal") ||
+      al_equal(s, "ffi-aes256-gcm-ctx-open") ||
+      al_equal(s, "ffi-aes256-gcm-ctx-open-noclobb") ||
+      al_equal(s, "ffi-aes256-gcm-ctx-wipe") ||
+      al_equal(s, "ffi-hkdf-sha256-extract") ||
+      al_equal(s, "ffi-hkdf-sha256-expand") ||
+      al_equal(s, "ffi-hkdf-sha256-expand-label") ||
       al_equal(s, "sys-fd-read-ptr") ||
       al_equal(s, "sys-fd-read-exact-ptr") ||
       al_equal(s, "sys-fd-write-ptr") ||

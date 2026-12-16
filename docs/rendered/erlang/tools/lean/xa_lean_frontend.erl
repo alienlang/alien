@@ -802,15 +802,42 @@ xal_impure_op_p(Sym) ->
                 (S =:= "ffi-zeroize!") orelse
                 (S =:= "ffi-aes128-gcm-seal") orelse
                 (S =:= "ffi-aes128-gcm-open") orelse
+                (S =:= "ffi-aes128-gcm-open-noclobb") orelse
                 (S =:= "ffi-aes256-gcm-seal") orelse
                 (S =:= "ffi-aes256-gcm-open") orelse
+                (S =:= "ffi-aes256-gcm-open-noclobb") orelse
                 (S =:= "ffi-chacha20-poly1305-seal") orelse
                 (S =:= "ffi-chacha20-poly1305-open") orelse
+                (S =:= "ffi-chacha20-poly1305-open-noclobb") orelse
                 (S =:= "ffi-sha256") orelse
                 (S =:= "ffi-hmac-sha256") orelse
+                (S =:= "ffi-hmac-sha256-trunc") orelse
+                (S =:= "ffi-aes128-ecb-block") orelse
+                (S =:= "ffi-aes256-ecb-block") orelse
                 (S =:= "ffi-chacha20-block") orelse
                 (S =:= "ffi-chacha20-hp-mask") orelse
                 (S =:= "ffi-chacha20-xor") orelse
+                (S =:= "ffi-aes128-ecb-ctx-init") orelse
+                (S =:= "ffi-aes128-ecb-ctx-encrypt-block") orelse
+                (S =:= "ffi-aes128-ecb-ctx-hp-mask") orelse
+                (S =:= "ffi-aes128-ecb-ctx-wipe") orelse
+                (S =:= "ffi-aes256-ecb-ctx-init") orelse
+                (S =:= "ffi-aes256-ecb-ctx-encrypt-block") orelse
+                (S =:= "ffi-aes256-ecb-ctx-hp-mask") orelse
+                (S =:= "ffi-aes256-ecb-ctx-wipe") orelse
+                (S =:= "ffi-aes128-gcm-ctx-init") orelse
+                (S =:= "ffi-aes128-gcm-ctx-seal") orelse
+                (S =:= "ffi-aes128-gcm-ctx-open") orelse
+                (S =:= "ffi-aes128-gcm-ctx-open-noclobb") orelse
+                (S =:= "ffi-aes128-gcm-ctx-wipe") orelse
+                (S =:= "ffi-aes256-gcm-ctx-init") orelse
+                (S =:= "ffi-aes256-gcm-ctx-seal") orelse
+                (S =:= "ffi-aes256-gcm-ctx-open") orelse
+                (S =:= "ffi-aes256-gcm-ctx-open-noclobb") orelse
+                (S =:= "ffi-aes256-gcm-ctx-wipe") orelse
+                (S =:= "ffi-hkdf-sha256-extract") orelse
+                (S =:= "ffi-hkdf-sha256-expand") orelse
+                (S =:= "ffi-hkdf-sha256-expand-label") orelse
                 (S =:= "sys-fd-read-ptr") orelse
                 (S =:= "sys-fd-read-exact-ptr") orelse
                 (S =:= "sys-fd-write-ptr") orelse

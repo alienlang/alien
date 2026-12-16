@@ -235,7 +235,7 @@ hkdf_expand_loop(Hl, Bsz, Prk, Info, N, Done, I, Prev, Sb) ->
             end
     end.
 
-%% Expand up to 255 hash blocks as required by RFC 5869 (SHA-256 hl=32 or SHA-384 hl=48).
+%% Expand up to 255 hash blocks as required by RFC 5869 (stack-only native path for SHA-256, CT strbuf for SHA-384).
 % local
 % -spec hkdf_expand_h(integer(), string(), string(), integer()) -> string().
 hkdf_expand_h(Hl, Prk, Info, Length) ->
@@ -243,44 +243,58 @@ hkdf_expand_h(Hl, Prk, Info, Length) ->
         true -> error("Invalid HKDF hash length");
         false -> case ((Length < 0) orelse (Length > al_wrap((255 * Hl)))) of
             true -> error("Invalid HKDF output length");
-            false -> hkdf_expand_loop(Hl, Hl, Prk, Info, Length, 0, 1, "", strbuf_new(Length))
+            false -> case (Hl =:= 32) of
+                true -> bytes_hkdf_sha256_expand(Prk, Info, Length);
+                false -> hkdf_expand_loop(Hl, Hl, Prk, Info, Length, 0, 1, "", strbuf_new(Length))
+            end
         end
     end.
 
-%% Expand up to 255 SHA-256 blocks as required by RFC 5869.
+%% Expand up to 255 SHA-256 blocks as required by RFC 5869 (stack-only native kernel).
 % -spec hkdf_expand_impl(string(), string(), integer()) -> string().
 hkdf_expand_impl(Prk, Info, Length) ->
-    hkdf_expand_h(32, Prk, Info, Length).
+    case ((Length < 0) orelse (Length > 8160)) of
+        true -> error("Invalid HKDF output length");
+        false -> bytes_hkdf_sha256_expand(Prk, Info, Length)
+    end.
 
 %% Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding, with the hl-byte hash.
 % -spec hkdf_expand_label_h(integer(), string(), string(), string(), integer()) -> string().
 hkdf_expand_label_h(Hl, Secret, Label, Context, Length) ->
     case (not ((Hl =:= 32) orelse (Hl =:= 48))) of
         true -> error("Invalid HKDF hash length");
-        false ->
-            TlsLabel = ("tls13 " ++ Label),
-            case ((Label =:= "") orelse
-                (al_len(TlsLabel) > 255) orelse
-                (al_len(Context) > 255) orelse
-                (Length < 0) orelse
-                (Length > al_wrap((255 * Hl)))) of
-                true -> error("Invalid TLS HKDF label or length");
-                false ->
-                    Ib = strbuf_new(al_wrap((4 + al_wrap((al_len(TlsLabel) + al_len(Context)))))),
-                    Ib_1 = strbuf_push_byte_bang(Ib, ((Length bsr 8) band 255)),
-                    Ib_2 = strbuf_push_byte_bang(Ib_1, (Length band 255)),
-                    Ib_3 = strbuf_push_byte_bang(Ib_2, al_len(TlsLabel)),
-                    Ib_4 = strbuf_push_str_bang(Ib_3, TlsLabel),
-                    Ib_5 = strbuf_push_byte_bang(Ib_4, al_len(Context)),
-                    Ib_6 = strbuf_push_str_bang(Ib_5, Context),
-                    hkdf_expand_h(Hl, Secret, strbuf_to_str(Ib_6), Length)
+        false -> case ((Label =:= "") orelse
+            (al_len(Label) > 249) orelse
+            (al_len(Context) > 255) orelse
+            (Length < 0) orelse
+            (Length > al_wrap((255 * Hl)))) of
+            true -> error("Invalid TLS HKDF label or length");
+            false -> case (Hl =:= 32) of
+                true -> bytes_hkdf_sha256_expand_label(Secret, Label, Context, Length);
+                false -> TlsLabel = ("tls13 " ++ Label),
+                Ib = strbuf_new(al_wrap((4 + al_wrap((al_len(TlsLabel) + al_len(Context)))))),
+                Ib_1 = strbuf_push_byte_bang(Ib, ((Length bsr 8) band 255)),
+                Ib_2 = strbuf_push_byte_bang(Ib_1, (Length band 255)),
+                Ib_3 = strbuf_push_byte_bang(Ib_2, al_len(TlsLabel)),
+                Ib_4 = strbuf_push_str_bang(Ib_3, TlsLabel),
+                Ib_5 = strbuf_push_byte_bang(Ib_4, al_len(Context)),
+                Ib_6 = strbuf_push_str_bang(Ib_5, Context),
+                hkdf_expand_h(Hl, Secret, strbuf_to_str(Ib_6), Length)
             end
+        end
     end.
 
-%% Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding (SHA-256).
+%% Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding (SHA-256, zero intermediate allocs).
 % -spec hkdf_expand_label_impl(string(), string(), string(), integer()) -> string().
 hkdf_expand_label_impl(Secret, Label, Context, Length) ->
-    hkdf_expand_label_h(32, Secret, Label, Context, Length).
+    case ((Label =:= "") orelse
+        (al_len(Label) > 249) orelse
+        (al_len(Context) > 255) orelse
+        (Length < 0) orelse
+        (Length > 8160)) of
+        true -> error("Invalid TLS HKDF label or length");
+        false -> bytes_hkdf_sha256_expand_label(Secret, Label, Context, Length)
+    end.
 
 %% Derive-Secret(secret, label, messages) for the hl-byte hash.
 % -spec derive_secret_h(integer(), string(), string(), string()) -> string().

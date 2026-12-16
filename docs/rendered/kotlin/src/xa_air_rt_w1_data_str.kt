@@ -3294,123 +3294,12 @@ private fun xaAirRtW1dHmacSha256RawPiece1(): Any? {
             listOf("shani", "i64", listOf("call", "rt_w1d_sha256_hw_flag"))
         ),
         listOf(
-            "if",
-            listOf("==", "klen", 32L),
-            listOf(
-                "let*",
-                listOf(
-                    listOf("kptr", "ptr", listOf("i64->ptr", "kp")),
-                    listOf("k0", "i64", listOf("load", "i64", "kptr", 0L)),
-                    listOf("k1", "i64", listOf("load", "i64", "kptr", 8L)),
-                    listOf("k2", "i64", listOf("load", "i64", "kptr", 16L)),
-                    listOf("k3", "i64", listOf("load", "i64", "kptr", 24L)),
-                    listOf("hcp", "ptr", listOf("i64->ptr", listOf("val->i64", listOf("data", "rt_d_hmac_consts")))),
-                    listOf("ip16", listOf("vec", "i8", 16L), listOf("vload", listOf("vec", "i8", 16L), "hcp", 0L)),
-                    listOf("op16", listOf("vec", "i8", 16L), listOf("vload", listOf("vec", "i8", 16L), "hcp", 16L))
-                ),
-                listOf("store", "i64", "scratch", 32L, listOf("xor", "k0", 3906369333256140342L)),
-                listOf("store", "i64", "scratch", 40L, listOf("xor", "k1", 3906369333256140342L)),
-                listOf("store", "i64", "scratch", 48L, listOf("xor", "k2", 3906369333256140342L)),
-                listOf("store", "i64", "scratch", 56L, listOf("xor", "k3", 3906369333256140342L)),
-                listOf("vstore", listOf("vec", "i8", 16L), "scratch", 64L, "ip16"),
-                listOf("vstore", listOf("vec", "i8", 16L), "scratch", 80L, "ip16"),
-                listOf("store", "i64", "scratch", 160L, listOf("xor", "k0", 6655295901103053916L)),
-                listOf("store", "i64", "scratch", 168L, listOf("xor", "k1", 6655295901103053916L)),
-                listOf("store", "i64", "scratch", 176L, listOf("xor", "k2", 6655295901103053916L)),
-                listOf("store", "i64", "scratch", 184L, listOf("xor", "k3", 6655295901103053916L)),
-                listOf("vstore", listOf("vec", "i8", 16L), "scratch", 192L, "op16"),
-                listOf("vstore", listOf("vec", "i8", 16L), "scratch", 208L, "op16")
-            ),
-            listOf(
-                "if",
-                listOf("u>", "klen", 64L),
-                listOf(
-                    "progn",
-                    listOf(
-                        "call-void",
-                        "rt_sha256_raw",
-                        "kp",
-                        "klen",
-                        listOf("+", listOf("ptr->i64", "scratch"), 32L)
-                    ),
-                    listOf(
-                        "let",
-                        listOf(
-                            listOf("k0", "i64", listOf("load", "i64", "scratch", 32L)),
-                            listOf("k1", "i64", listOf("load", "i64", "scratch", 40L)),
-                            listOf("k2", "i64", listOf("load", "i64", "scratch", 48L)),
-                            listOf("k3", "i64", listOf("load", "i64", "scratch", 56L)),
-                            listOf("hcp", "ptr", listOf("i64->ptr", listOf("val->i64", listOf("data", "rt_d_hmac_consts"))))
-                        ),
-                        listOf("store", "i64", "scratch", 32L, listOf("xor", "k0", 3906369333256140342L)),
-                        listOf("store", "i64", "scratch", 40L, listOf("xor", "k1", 3906369333256140342L)),
-                        listOf("store", "i64", "scratch", 48L, listOf("xor", "k2", 3906369333256140342L)),
-                        listOf("store", "i64", "scratch", 56L, listOf("xor", "k3", 3906369333256140342L)),
-                        listOf(
-                            "let",
-                            listOf(
-                                listOf("ip16", listOf("vec", "i8", 16L), listOf("vload", listOf("vec", "i8", 16L), "hcp", 0L)),
-                                listOf("op16", listOf("vec", "i8", 16L), listOf("vload", listOf("vec", "i8", 16L), "hcp", 16L))
-                            ),
-                            listOf("vstore", listOf("vec", "i8", 16L), "scratch", 64L, "ip16"),
-                            listOf("vstore", listOf("vec", "i8", 16L), "scratch", 80L, "ip16"),
-                            listOf("store", "i64", "scratch", 160L, listOf("xor", "k0", 6655295901103053916L)),
-                            listOf("store", "i64", "scratch", 168L, listOf("xor", "k1", 6655295901103053916L)),
-                            listOf("store", "i64", "scratch", 176L, listOf("xor", "k2", 6655295901103053916L)),
-                            listOf("store", "i64", "scratch", 184L, listOf("xor", "k3", 6655295901103053916L)),
-                            listOf("vstore", listOf("vec", "i8", 16L), "scratch", 192L, "op16"),
-                            listOf("vstore", listOf("vec", "i8", 16L), "scratch", 208L, "op16")
-                        )
-                    )
-                ),
-                listOf(
-                    "let",
-                    listOf(
-                        listOf("kptr", "ptr", listOf("i64->ptr", "kp")),
-                        listOf("ipad", "ptr", listOf("ptr+", "scratch", 32L)),
-                        listOf("opad", "ptr", listOf("ptr+", "scratch", 160L)),
-                        listOf("k8", "i64", listOf("and", "klen", -8L)),
-                        listOf("i", "i64", 0L)
-                    ),
-                    listOf(
-                        "while",
-                        listOf("<", "i", "k8"),
-                        listOf("store", "i64", "ipad", "i", listOf("load", "i64", "kptr", "i")),
-                        listOf("set!", "i", listOf("+", "i", 8L))
-                    ),
-                    listOf(
-                        "let",
-                        listOf(listOf("z", "i64", "i")),
-                        listOf(
-                            "while",
-                            listOf("<", "z", 64L),
-                            listOf("store", "i64", "ipad", "z", 0L),
-                            listOf("set!", "z", listOf("+", "z", 8L))
-                        )
-                    ),
-                    listOf(
-                        "while",
-                        listOf("<", "i", "klen"),
-                        listOf("store", "i8", "ipad", "i", listOf("load", "i8", "kptr", "i")),
-                        listOf("set!", "i", listOf("+", "i", 1L))
-                    ),
-                    listOf(
-                        "let",
-                        listOf(listOf("j", "i64", 0L)),
-                        listOf(
-                            "while",
-                            listOf("<", "j", 8L),
-                            listOf(
-                                "let",
-                                listOf(listOf("kw", "i64", listOf("loadx", "i64", "ipad", "j", 8L, 0L))),
-                                listOf("storex", "i64", "ipad", "j", 8L, 0L, listOf("xor", "kw", 3906369333256140342L)),
-                                listOf("storex", "i64", "opad", "j", 8L, 0L, listOf("xor", "kw", 6655295901103053916L))
-                            ),
-                            listOf("set!", "j", listOf("+", "j", 1L))
-                        )
-                    )
-                )
-            )
+            "call-void",
+            "rt_w1d_hmac_init_pads",
+            "kp",
+            "klen",
+            listOf("ptr+", "scratch", 32L),
+            listOf("ptr+", "scratch", 160L)
         ),
         listOf(
             "let",

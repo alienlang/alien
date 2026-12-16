@@ -78,6 +78,10 @@
 
 (def- xa-simd-punpcklqdq (acc dst src) (xa-aead-sse2 acc 108 dst src))
 (def- xa-simd-paddd (acc dst src) (xa-aead-sse2 acc 254 dst src))
+;; Emit legacy SSE2 packed byte shift right `psrldq dst, imm` (`66 [REX.B] 0F 73 /3 ib`).
+(def- xa-simd-psrldq (acc dst imm)
+  (xa-aead-emit-bytes acc
+    (append (if (>= dst 8) '(102 65 15) '(102 15)) (list 115 (xa-md-modrm 3 dst) imm))))
 
 (def- xa-simd-mulx (acc hi lo src)
   (xa-aead-emit-bytes acc
@@ -2078,15 +2082,49 @@
                (label ".Lactr_dn") (xor-rr 9 9) (pxor-xx 1 1))))
     (xa-asm (xa-simd-zero-xmms (xa-simd-wipe16 a9 0 15) 0) (add-ri 4 248) (xor-rr 0 0) (ret))))
 
-;; True when any AES block-mode or SIMD ChaCha20 builtin is present in `rt-names`.
+;; True when any AES block-mode, pre-expanded ECB/GCM ctx, or SIMD ChaCha20 builtin is present in `rt-names`.
 (def xa-rt-aead-simd-needed-p (rt-names)
-  (xa-aead-any-rt-p
-    '("rt_b_bytes_aes256_ecb_block" "rt_b_bytes_aes128_ecb_decrypt_block" "rt_b_bytes_aes256_ecb_decrypt_block"
-      "rt_b_bytes_aes128_cbc_mac" "rt_b_bytes_aes128_ctr32be" "rt_b_bytes_chacha20_block" "rt_b_bytes_chacha20_xor"
-      "rt_zc_chacha20_block_raw" "rt_zc_chacha20_hp_mask_raw" "rt_zc_chacha20_xor_raw"
-      "rt_b_secret_slot_quic_1rtt_seal_into" "rt_fbip_secret_slot_quic_1rtt_seal_into"
-      "rt_b_secret_slot_quic_1rtt_open_into" "rt_fbip_secret_slot_quic_1rtt_open_into")
-    rt-names))
+  (or (not (null (xa-sb-has-p "rt_b_bytes_aes256_ecb_block" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_bytes_aes128_ecb_decrypt_block" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_bytes_aes256_ecb_decrypt_block" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_bytes_aes128_cbc_mac" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_bytes_aes128_ctr32be" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_bytes_chacha20_block" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_bytes_chacha20_xor" rt-names)))
+      (not (null (xa-sb-has-p "rt_zc_chacha20_block_raw" rt-names)))
+      (not (null (xa-sb-has-p "rt_zc_chacha20_hp_mask_raw" rt-names)))
+      (not (null (xa-sb-has-p "rt_zc_chacha20_xor_raw" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_secret_slot_aes256_ecb" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_secret_slot_aes128_ecb_into" rt-names)))
+      (not (null (xa-sb-has-p "rt_fbip_secret_slot_aes128_ecb_into" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_secret_slot_aes256_ecb_into" rt-names)))
+      (not (null (xa-sb-has-p "rt_fbip_secret_slot_aes256_ecb_into" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_secret_slot_quic_1rtt_seal_into" rt-names)))
+      (not (null (xa-sb-has-p "rt_fbip_secret_slot_quic_1rtt_seal_into" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_secret_slot_quic_1rtt_open_into" rt-names)))
+      (not (null (xa-sb-has-p "rt_fbip_secret_slot_quic_1rtt_open_into" rt-names)))
+      (not (null (xa-sb-has-p "rt_ffi_zc_aes128_ecb_ctx_init" rt-names)))
+      (not (null (xa-sb-has-p "rt_ffi_zc_aes128_ecb_ctx_encrypt_block" rt-names)))
+      (not (null (xa-sb-has-p "rt_ffi_zc_aes128_ecb_ctx_hp_mask" rt-names)))
+      (not (null (xa-sb-has-p "rt_ffi_zc_aes256_ecb_ctx_init" rt-names)))
+      (not (null (xa-sb-has-p "rt_ffi_zc_aes256_ecb_ctx_encrypt_block" rt-names)))
+      (not (null (xa-sb-has-p "rt_ffi_zc_aes256_ecb_ctx_hp_mask" rt-names)))
+      (not (null (xa-sb-has-p "rt_ffi_zc_aes256_ecb_block" rt-names)))
+      (not (null (xa-sb-has-p "rt_zc_aes256_ecb_block_raw" rt-names)))
+      (not (null (xa-sb-has-p "rt_ffi_zc_aes128_gcm_ctx_init" rt-names)))
+      (not (null (xa-sb-has-p "rt_ffi_zc_aes128_gcm_ctx_seal" rt-names)))
+      (not (null (xa-sb-has-p "rt_ffi_zc_aes128_gcm_ctx_open" rt-names)))
+      (not (null (xa-sb-has-p "rt_ffi_zc_aes128_gcm_ctx_open_noclobb" rt-names)))
+      (not (null (xa-sb-has-p "rt_ffi_zc_aes256_gcm_ctx_init" rt-names)))
+      (not (null (xa-sb-has-p "rt_ffi_zc_aes256_gcm_ctx_seal" rt-names)))
+      (not (null (xa-sb-has-p "rt_ffi_zc_aes256_gcm_ctx_open" rt-names)))
+      (not (null (xa-sb-has-p "rt_ffi_zc_aes256_gcm_ctx_open_noclobb" rt-names)))
+      (not (null (xa-sb-has-p "rt_zc_aes128_gcm_ctx_seal_ctx" rt-names)))
+      (not (null (xa-sb-has-p "rt_zc_aes128_gcm_ctx_open_ctx" rt-names)))
+      (not (null (xa-sb-has-p "rt_zc_aes128_gcm_ctx_open_noclobb_ctx" rt-names)))
+      (not (null (xa-sb-has-p "rt_zc_aes256_gcm_ctx_seal_ctx" rt-names)))
+      (not (null (xa-sb-has-p "rt_zc_aes256_gcm_ctx_open_ctx" rt-names)))
+      (not (null (xa-sb-has-p "rt_zc_aes256_gcm_ctx_open_noclobb_ctx" rt-names)))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 7c. Constant-time SIMD ChaCha20 1-block & multi-block XOR leaves
@@ -2352,6 +2390,233 @@
          (a8 (xa-asm (xa-simd-xst64 (xa-simd-xst64 (xa-simd-xst64 (xa-simd-xst64 a7 4 0 0) 4 16 0) 4 32 0) 4 48 0)
                (add-ri 4 72) (xor-rr 0 0) (xor-rr 2 2) (xor-rr 8 8) (xor-rr 9 9) (xor-rr 10 10) (mov-ri 0 1) (ret))))
     (xa-simd-ccx-avx2 (xa-simd-ccx-v512-z (xa-simd-ccx-v512-x4 a8)))))
+;;; ----------------------------------------------------------------------------
+;;; 7d. Pre-expanded AES-256-ECB & fast small-payload AES-GCM cache-HIT leaves
+;;; ----------------------------------------------------------------------------
+
+;; Apply AES rounds to `blk` reading round keys directly from `[base + off..last]` (clobbers xmm15).
+(def- xa-simd-enc1-base-lp (acc base blk off last)
+  (let* ((a0 (xa-asm acc (movdqu-xm 15 base off)))
+         (a1 (if (= off last) (xa-aead-aesenclast a0 blk 15) (xa-aead-aesenc a0 blk 15))))
+    (if (= off last) a1 (xa-simd-enc1-base-lp a1 base blk (+ off 16) last))))
+
+;; Encrypt 1 block in `blk` with `nr` rounds reading round keys directly from `[base + 64..64+16*nr]`.
+(def- xa-simd-enc1-base (acc base blk nr)
+  (xa-simd-enc1-base-lp (xa-asm acc (movdqu-xm 15 base 64) (pxor-xx blk 15)) base blk 80 (+ 64 (* nr 16))))
+
+;; Apply `nr` AES encryption rounds to 4 blocks in `xmm0..xmm3` reading round keys from `[base + off..last]`.
+(def- xa-simd-enc4-base-lp (acc base off last)
+  (let* ((a0 (xa-asm acc (movdqu-xm 15 base off)))
+         (a1 (if (= off last)
+               (xa-aead-aesenclast (xa-aead-aesenclast (xa-aead-aesenclast (xa-aead-aesenclast a0 0 15) 1 15) 2 15) 3 15)
+               (xa-aead-aesenc (xa-aead-aesenc (xa-aead-aesenc (xa-aead-aesenc a0 0 15) 1 15) 2 15) 3 15))))
+    (if (= off last) a1 (xa-simd-enc4-base-lp a1 base (+ off 16) last))))
+
+;; Encrypt 4 blocks in `xmm0..xmm3` with `nr` rounds reading round keys directly from `[base + 64..]`.
+(def- xa-simd-enc4-base (acc base nr)
+  (xa-simd-enc4-base-lp
+    (xa-asm acc (movdqu-xm 15 base 64) (pxor-xx 0 15) (pxor-xx 1 15) (pxor-xx 2 15) (pxor-xx 3 15))
+    base 80 (+ 64 (* nr 16))))
+
+;; Emit `rt_aead_aes256_ecb_hw(rdi=ctx) -> 0`: ctx = {key_ptr, in_ptr, out_ptr, cache_ptr, cache_mode}.
+;; cache_mode: 0 uncached, 1 populate+enc, 2 frameless 16B HIT, 3 init-only, 6 frameless 5B QUIC HP mask HIT.
+(def- xa-rt-aead-aes256-ecb-onto (acc)
+  (let* ((a0 (xa-asm acc
+               (label "rt_aead_aes256_ecb_hw")
+               (mov-rr 8 7) (mov-rm 0 8 32) (cmp-ri 0 2) (jcc "e" ".Le256_hit")
+               (cmp-ri 0 6) (jcc "ne" ".Le256_slow")
+               (label ".Le256_hit")
+               (mov-rm 10 8 24) (mov-rm 6 8 8) (mov-rm 2 8 16)
+               (movdqu-xm 3 6 0)))
+         (a1 (xa-asm (xa-simd-enc1-base a0 10 3 14)
+               (cmp-ri 0 6) (jcc "e" ".Le256_hp5")
+               (movdqu-mx 2 0 3) (pxor-xx 3 3) (pxor-xx 15 15) (xor-rr 0 0) (ret)
+               (label ".Le256_hp5")
+               (movq-rx 0 3) (mov-mr32 2 0 0) (shr-ri 0 32) (mov-mr8 2 4 0)
+               (pxor-xx 3 3) (pxor-xx 15 15) (xor-rr 0 0) (ret)
+               (label ".Le256_slow") (sub-ri 4 248) (mov-rm 6 8 0)))
+         (a2 (xa-asm (xa-simd-aes256-expand a1 6 0) (mov-rm 0 8 32) (test-ri 0 1) (jcc "e" ".Le256_enc") (mov-rm 10 8 24)))
+         (a3 (xa-asm (xa-aead-gcm-copy16 a2 10 64 4 0 15) (cmp-ri 0 3) (jcc "e" ".Le256_wipe")
+               (label ".Le256_enc") (mov-rm 6 8 8) (movdqu-xm 3 6 0)))
+         (a4 (xa-simd-enc1-nr a3 3 14)))
+    (xa-asm (xa-simd-zero-xmms (xa-simd-wipe16 (xa-asm a4 (mov-rm 2 8 16) (movdqu-mx 2 0 3) (label ".Le256_wipe") (pxor-xx 1 1)) 0 15) 0)
+      (add-ri 4 248) (xor-rr 0 0) (ret))))
+
+;; Fold accumulated Karatsuba middle `xmm14` into `[xmm13:xmm12]` and reduce modulo `xmm7` into `xmm10`.
+(def- xa-simd-gf-fold (acc)
+  (let* ((a0 (xa-asm acc (pxor-xx 14 12) (pxor-xx 14 13) (movdqa-xx 15 14)))
+         (a1 (xa-asm (xa-aead-pslldq a0 15 8) (pxor-xx 12 15)))
+         (a2 (xa-asm (xa-simd-psrldq a1 14 8) (pxor-xx 13 14))))
+    (xa-simd-pv-red a2 10 12 13 14)))
+
+;; Single-block GHASH multiply-reduce `xmm10 = ghash_mul(xmm10, xmm8=H1, xmm9=H1_k, xmm7=poly)`.
+(def- xa-simd-gf-mul1 (acc)
+  (let* ((a0 (xa-asm acc (movdqa-xx 12 10) (movdqa-xx 13 10) (pshufd-xxi 14 10 78) (pxor-xx 14 10)))
+         (a1 (xa-aead-pclmul (xa-aead-pclmul (xa-aead-pclmul a0 12 8 0) 13 8 17) 14 9 0)))
+    (xa-simd-gf-fold a1)))
+
+;; Accumulate Karatsuba product of block `b` against `H` (`[r10+hoff]` or `xmm8`) and `Hk` (`[r10+koff]` or `xmm9`).
+(def- xa-simd-gf-acc1 (acc b hoff koff init)
+  (let* ((a0 (if (>= hoff 0) (xa-asm acc (movdqu-xm 15 10 hoff)) acc))
+         (hr (if (>= hoff 0) 15 8))
+         (a1 (if init
+               (xa-aead-pclmul (xa-aead-pclmul (xa-asm a0 (movdqa-xx 12 b) (movdqa-xx 13 b)) 12 hr 0) 13 hr 17)
+               (let* ((t0 (xa-aead-pclmul (xa-asm a0 (movdqa-xx 4 b)) 4 hr 0))
+                      (t1 (xa-asm t0 (pxor-xx 12 4) (movdqa-xx 4 b))))
+                 (xa-asm (xa-aead-pclmul t1 4 hr 17) (pxor-xx 13 4)))))
+         (a2 (if (>= koff 0) (xa-asm a1 (movdqu-xm 15 10 koff)) a1))
+         (kr (if (>= koff 0) 15 9)))
+    (if init
+      (xa-aead-pclmul (xa-asm a2 (pshufd-xxi 14 b 78) (pxor-xx 14 b)) 14 kr 0)
+      (xa-asm (xa-aead-pclmul (xa-asm a2 (pshufd-xxi 4 b 78) (pxor-xx 4 b)) 4 kr 0) (pxor-xx 14 4)))))
+
+;; 4-block aggregated Karatsuba GHASH of `xmm0..xmm3` reading H^2..4 / H^2..4_k directly from `[r10+320..447]`.
+(def- xa-simd-gf-ghash4 (acc)
+  (let* ((a0 (xa-asm acc (pshufb-xx 0 6) (pxor-xx 0 10) (pshufb-xx 1 6) (pshufb-xx 2 6) (pshufb-xx 3 6)))
+         (a1 (xa-simd-gf-acc1 a0 0 368 432 t))
+         (a2 (xa-simd-gf-acc1 a1 1 352 416 nil))
+         (a3 (xa-simd-gf-acc1 a2 2 336 400 nil)))
+    (xa-simd-gf-fold (xa-simd-gf-acc1 a3 3 -1 -1 nil))))
+
+;; Setup for fast cache-HIT GCM leaf (40B+16B = 56B frame): constants, J0, E(K,J0) in xmm5, and AAD GHASH.
+(def- xa-simd-gcm-fast-setup (acc nr p)
+  (let* ((a0 (xa-aead-store-u32s (xa-asm acc (sub-ri 4 56) (mov-rr 8 7) (mov-rm 10 8 88))
+               0 32 '(1 0 0 0)))
+         (a1 (xa-asm (xa-aead-store-u32s a0 0 0 '(202182159 134810123 67438087 66051)) (movdqu-xm 6 4 0)))
+         (a2 (xa-asm (xa-aead-store-u32s a1 0 0 '(0 3254779904 0 0)) (movdqu-xm 7 4 0)
+               (movdqu-xm 8 10 320) (movdqu-xm 9 10 384)
+               (mov-rm 6 8 8) (mov-rm 0 6 0) (mov-mr 4 0 0) (mov-rm32 0 6 8) (mov-mr32 4 8 0)
+               (mov-ri 0 16777216) (mov-mr32 4 12 0) (movdqu-xm 11 4 0) (movdqa-xx 5 11)))
+         (a3 (xa-asm (xa-simd-enc1-base a2 10 5 nr) (pshufb-xx 11 6) (pxor-xx 10 10)
+               (mov-rm 6 8 16) (mov-rm 1 8 24)
+               (label (cat p "_alp")) (cmp-ri 1 16) (jcc "b" (cat p "_arem"))
+               (movdqu-xm 0 6 0) (pshufb-xx 0 6) (pxor-xx 10 0)))
+         (a4 (xa-asm (xa-simd-gf-mul1 a3) (add-ri 6 16) (sub-ri 1 16) (jmp (cat p "_alp"))
+               (label (cat p "_arem")) (cmp-ri 1 0) (jcc "e" (cat p "_adn"))
+               (pxor-xx 0 0) (movdqu-mx 4 0 0) (xor-rr 7 7)
+               (label (cat p "_acp")) (movzx-rm8 0 6 0) (mov-rr 11 4) (add-rr 11 7) (mov-mr8 11 0 0)
+               (add-ri 6 1) (add-ri 7 1) (cmp-rr 7 1) (jcc "b" (cat p "_acp"))
+               (movdqu-xm 0 4 0) (pshufb-xx 0 6) (pxor-xx 10 0))))
+    (xa-asm (xa-simd-gf-mul1 a4) (label (cat p "_adn")))))
+
+;; Emit verify-only GHASH over `in[0..in_len)` for fast cache-HIT GCM leaf (`isdec == 2`, zero writes to `out`).
+(def- xa-simd-gcm-fast-nc-gh (acc p)
+  (let* ((a0 (xa-asm acc
+               (label (cat p "_nc_g4")) (cmp-ri 1 64) (jcc "b" (cat p "_nc_g1"))
+               (movdqu-xm 0 6 0) (movdqu-xm 1 6 16) (movdqu-xm 2 6 32) (movdqu-xm 3 6 48)))
+         (a1 (xa-asm (xa-simd-gf-ghash4 a0) (add-ri 6 64) (sub-ri 1 64) (jmp (cat p "_nc_g4"))
+               (label (cat p "_nc_g1")) (cmp-ri 1 16) (jcc "b" (cat p "_nc_gr"))
+               (movdqu-xm 0 6 0) (pshufb-xx 0 6) (pxor-xx 10 0)))
+         (a2 (xa-asm (xa-simd-gf-mul1 a1) (add-ri 6 16) (sub-ri 1 16) (jmp (cat p "_nc_g1"))
+               (label (cat p "_nc_gr")) (cmp-ri 1 0) (jcc "e" (cat p "_len"))
+               (pxor-xx 0 0) (movdqu-mx 4 16 0) (xor-rr 7 7)
+               (label (cat p "_nc_cp")) (movzx-rm8 0 6 0) (mov-rr 11 4) (add-ri 11 16) (add-rr 11 7) (mov-mr8 11 0 0)
+               (add-ri 6 1) (add-ri 7 1) (cmp-rr 7 1) (jcc "b" (cat p "_nc_cp"))
+               (movdqu-xm 0 4 16) (pshufb-xx 0 6) (pxor-xx 10 0))))
+    (xa-asm (xa-simd-gf-mul1 a2) (jmp (cat p "_len")))))
+
+;; Emit post-verify pure CTR decryption `in -> out` for fast cache-HIT GCM leaf (`isdec == 2`, `r8=ctx`, `r10=cache_ptr`).
+(def- xa-simd-gcm-fast-nc-ctr (acc nr p)
+  (let* ((a0 (xa-asm acc
+               (mov-rm 6 8 32) (mov-rm 1 8 40) (mov-rm 2 8 48)
+               (label (cat p "_ncc4")) (cmp-ri 1 64) (jcc "b" (cat p "_ncc1"))
+               (movdqu-xm 12 4 32)
+               (paddd-xx 11 12) (movdqa-xx 0 11) (pshufb-xx 0 6)
+               (paddd-xx 11 12) (movdqa-xx 1 11) (pshufb-xx 1 6)
+               (paddd-xx 11 12) (movdqa-xx 2 11) (pshufb-xx 2 6)
+               (paddd-xx 11 12) (movdqa-xx 3 11) (pshufb-xx 3 6)))
+         (a1 (xa-asm (xa-simd-enc4-base a0 10 nr)
+               (movdqu-xm 4 6 0) (pxor-xx 0 4) (movdqu-mx 2 0 0)
+               (movdqu-xm 4 6 16) (pxor-xx 1 4) (movdqu-mx 2 16 1)
+               (movdqu-xm 4 6 32) (pxor-xx 2 4) (movdqu-mx 2 32 2)
+               (movdqu-xm 4 6 48) (pxor-xx 3 4) (movdqu-mx 2 48 3)
+               (add-ri 6 64) (add-ri 2 64) (sub-ri 1 64) (jmp (cat p "_ncc4"))
+               (label (cat p "_ncc1")) (cmp-ri 1 16) (jcc "b" (cat p "_nccr"))
+               (movdqu-xm 12 4 32) (paddd-xx 11 12) (movdqa-xx 0 11) (pshufb-xx 0 6)))
+         (a2 (xa-asm (xa-simd-enc1-base a1 10 0 nr)
+               (movdqu-xm 4 6 0) (pxor-xx 0 4) (movdqu-mx 2 0 0)
+               (add-ri 6 16) (add-ri 2 16) (sub-ri 1 16) (jmp (cat p "_ncc1"))
+               (label (cat p "_nccr")) (cmp-ri 1 0) (jcc "e" (cat p "_ok"))
+               (movdqu-xm 12 4 32) (paddd-xx 11 12) (movdqa-xx 0 11) (pshufb-xx 0 6))))
+    (xa-asm (xa-simd-enc1-base a2 10 0 nr)
+      (movdqu-mx 4 0 0) (xor-rr 7 7)
+      (label (cat p "_nccrl"))
+      (movzx-rm8 0 6 0) (mov-rr 11 4) (add-rr 11 7) (movzx-rm8 11 11 0)
+      (xor-rr 11 0) (mov-mr8 2 0 11)
+      (add-ri 6 1) (add-ri 2 1) (add-ri 7 1) (cmp-rr 7 1) (jcc "b" (cat p "_nccrl")))))
+
+;; Emit 4-block + 1-block + partial-tail CTR + GHASH body for fast cache-HIT GCM leaf (`r8=ctx, r10=cache_ptr`).
+;; Dispatches `isdec == 2` to verify-only GHASH (`_nc_g4`) leaving `out` untouched on tag mismatch.
+(def- xa-simd-gcm-fast-body (acc nr p)
+  (let* ((a0 (xa-asm acc (mov-rm 6 8 32) (mov-rm 1 8 40) (mov-rm 2 8 48) (mov-rm 9 8 64)
+               (cmp-ri 9 2) (jcc "e" (cat p "_nc_g4"))
+               (label (cat p "_b4")) (cmp-ri 1 64) (jcc "b" (cat p "_b1"))
+               (movdqu-xm 12 4 32)
+               (paddd-xx 11 12) (movdqa-xx 0 11) (pshufb-xx 0 6)
+               (paddd-xx 11 12) (movdqa-xx 1 11) (pshufb-xx 1 6)
+               (paddd-xx 11 12) (movdqa-xx 2 11) (pshufb-xx 2 6)
+               (paddd-xx 11 12) (movdqa-xx 3 11) (pshufb-xx 3 6)))
+         (a1 (xa-asm (xa-simd-enc4-base a0 10 nr)
+               (movdqu-xm 4 6 0) (pxor-xx 0 4) (movdqu-mx 2 0 0)
+               (movdqu-xm 12 6 16) (pxor-xx 1 12) (movdqu-mx 2 16 1)
+               (movdqu-xm 13 6 32) (pxor-xx 2 13) (movdqu-mx 2 32 2)
+               (movdqu-xm 14 6 48) (pxor-xx 3 14) (movdqu-mx 2 48 3)
+               (cmp-ri 9 0) (jcc "e" (cat p "_b4h"))
+               (movdqa-xx 0 4) (movdqa-xx 1 12) (movdqa-xx 2 13) (movdqa-xx 3 14)
+               (label (cat p "_b4h"))))
+         (a2 (xa-asm (xa-simd-gf-ghash4 a1) (add-ri 6 64) (add-ri 2 64) (sub-ri 1 64) (jmp (cat p "_b4"))
+               (label (cat p "_b1")) (cmp-ri 1 16) (jcc "b" (cat p "_rem"))
+               (movdqu-xm 12 4 32) (paddd-xx 11 12) (movdqa-xx 0 11) (pshufb-xx 0 6)))
+         (a3 (xa-asm (xa-simd-enc1-base a2 10 0 nr)
+               (movdqu-xm 4 6 0) (pxor-xx 0 4) (movdqu-mx 2 0 0)
+               (cmp-ri 9 0) (jcc "e" (cat p "_b1h")) (movdqa-xx 0 4) (label (cat p "_b1h"))
+               (pshufb-xx 0 6) (pxor-xx 10 0)))
+         (a4 (xa-asm (xa-simd-gf-mul1 a3) (add-ri 6 16) (add-ri 2 16) (sub-ri 1 16) (jmp (cat p "_b1"))
+               (label (cat p "_rem")) (cmp-ri 1 0) (jcc "e" (cat p "_len"))
+               (movdqu-xm 12 4 32) (paddd-xx 11 12) (movdqa-xx 0 11) (pshufb-xx 0 6)))
+         (a5 (xa-asm (xa-simd-enc1-base a4 10 0 nr)
+               (movdqu-mx 4 0 0) (pxor-xx 1 1) (movdqu-mx 4 16 1) (xor-rr 7 7)
+               (label (cat p "_rlp"))
+               (movzx-rm8 0 6 0) (mov-rr 11 4) (add-rr 11 7) (movzx-rm8 11 11 0)
+               (xor-rr 11 0) (mov-mr8 2 0 11)
+               (cmp-ri 9 0) (cmovcc "ne" 11 0)
+               (mov-rr 0 4) (add-ri 0 16) (add-rr 0 7) (mov-mr8 0 0 11)
+               (add-ri 6 1) (add-ri 2 1) (add-ri 7 1) (cmp-rr 7 1) (jcc "b" (cat p "_rlp"))
+               (movdqu-xm 0 4 16) (pshufb-xx 0 6) (pxor-xx 10 0))))
+    (xa-simd-gcm-fast-nc-gh (xa-asm (xa-simd-gf-mul1 a5) (jmp (cat p "_len"))) p)))
+
+;; Emit fast small-payload cache-HIT AES-GCM leaf `name` (`nr` = 10 or 14, 56B frame, zero rk/H copies, zero vzeroupper).
+;; Supports `isdec` = 0 (seal), 1 (fused open, wipes `out` on fail), 2 (verify-first open, leaves `out` untouched on fail).
+(def- xa-rt-aead-gcm-fast-onto (acc nr name p)
+  (let* ((a0 (xa-simd-gcm-fast-body (xa-simd-gcm-fast-setup (xa-asm acc (label name)) nr p) nr p))
+         (a1 (xa-asm a0
+               (label (cat p "_len"))
+               (mov-rm 0 8 40) (shl-ri 0 3) (mov-mr 4 0 0)
+               (mov-rm 0 8 24) (shl-ri 0 3) (mov-mr 4 8 0)
+               (movdqu-xm 0 4 0) (pxor-xx 10 0)))
+         (a2 (xa-asm (xa-simd-gf-mul1 a1)
+               (pshufb-xx 10 6) (pxor-xx 10 5)
+               (mov-rm 2 8 56) (cmp-ri 9 0) (jcc "e" (cat p "_st"))
+               (movdqu-xm 0 2 0) (pxor-xx 10 0) (movdqu-mx 4 0 10)
+               (mov-rm 0 4 0) (mov-rm 2 4 8) (or-rr 0 2) (jcc "e" (cat p "_tok"))
+               (cmp-ri 9 2) (jcc "e" (cat p "_fnw"))
+               (mov-rm 1 8 40) (mov-rm 7 8 48) (xor-rr 0 0)
+               (ascii (xa-md-bytes-loop '(243 170) nil))
+               (label (cat p "_fnw")) (xor-rr 0 0) (jmp (cat p "_ex"))
+               (label (cat p "_st")) (movdqu-mx 2 0 10) (jmp (cat p "_ok"))
+               (label (cat p "_tok")) (cmp-ri 9 2) (jcc "ne" (cat p "_ok"))))
+         (a3 (xa-asm (xa-simd-gcm-fast-nc-ctr a2 nr p)
+               (label (cat p "_ok")) (mov-ri 0 1)
+               (label (cat p "_ex")) (xor-rr 2 2) (xor-rr 11 11) (pxor-xx 1 1))))
+    (xa-asm (xa-simd-zero-xmms (xa-simd-wipe16 a3 0 3) 0) (add-ri 4 56) (ret))))
+
+;; Emit `rt_aead_aes128_gcm_fast_hw` (10 rounds, cache_mode == 2 small-payload fast path; requires nlen=12, trailer=0).
+(def- xa-rt-aead-gcm128-fast-onto (acc)
+  (xa-rt-aead-gcm-fast-onto acc 10 "rt_aead_aes128_gcm_fast_hw" ".Lg128f"))
+
+;; Emit `rt_aead_aes256_gcm_fast_hw` (14 rounds, cache_mode == 2 small-payload fast path; requires nlen=12, trailer=0).
+(def- xa-rt-aead-gcm256-fast-onto (acc)
+  (xa-rt-aead-gcm-fast-onto acc 14 "rt_aead_aes256_gcm_fast_hw" ".Lg256f"))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 8. Top-level emitter for SIMD crypto leaves
@@ -2369,6 +2634,9 @@
       xa-rt-argon2-avx512-onto
       xa-rt-argon2-avx2-onto
       xa-rt-aead-aes-ecb-onto
+      xa-rt-aead-aes256-ecb-onto
+      xa-rt-aead-gcm128-fast-onto
+      xa-rt-aead-gcm256-fast-onto
       xa-rt-aead-aes128-cbcmac-onto
       xa-rt-aead-aes128-ctr-onto
       xa-rt-aead-chacha20-block-onto

@@ -2187,20 +2187,7 @@ xa_typ_builtin_arg_type(Hn, Argc, Idx) ->
                     true -> 1;
                     false -> case ((Argc =:= 3) andalso al_truthy(xa_str_in(Hn, "ffi-f64-dot-ptr", "ffi-f64-dot-norm-ptr"))) of
                         true -> "int";
-                        false -> case (((Argc =:= 4) andalso (Hn =:= "ffi-sha256")) orelse
-                            ((Argc =:= 6) andalso al_truthy(xa_str_in(Hn, "ffi-hmac-sha256", "ffi-chacha20-hp-mask"))) orelse
-                            ((Argc =:= 7) andalso (Hn =:= "ffi-chacha20-block")) orelse
-                            ((Argc =:= 9) andalso (Hn =:= "ffi-chacha20-xor")) orelse
-                            ((Argc =:= 12) andalso
-                                al_truthy(xa_str_in(
-                                    Hn,
-                                    "ffi-aes128-gcm-seal",
-                                    "ffi-aes128-gcm-open",
-                                    "ffi-aes256-gcm-seal",
-                                    "ffi-aes256-gcm-open",
-                                    "ffi-chacha20-poly1305-seal",
-                                    "ffi-chacha20-poly1305-open"
-                                )))) of
+                        false -> case al_truthy(xa_word_zc_ffi_argc_ok_p(Hn, Argc)) of
                             true -> "int";
                             false -> case (((Hn =:= "fx-") andalso ((Argc =:= 1) orelse (Argc =:= 2))) orelse
                                 ((Argc =:= 2) andalso

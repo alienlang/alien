@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 235 fns, 0 structs | 4 effectful]
+// [Alien pure view (js) | 234 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3290,67 +3290,16 @@ function xcbRtSelfCheck(c, st, name, idx) {
 }
 
 /**
- * Value a runtime helper writes through its first argument (an element set, a strbuf push, an in-place vector
- * transform or the in-place `strbuf-to-str` retag), or nil when it writes nothing through it.
- */
-/** @param {string} name @param {readonly unknown[]} args */
-function xcbRtWriteAv(name, args) {
-  const kind = xctRtKind(name);
-  if (al_equal(kind, "vset")) {
-    return xctArg(args, 2n);
-  } else if (al_equal(kind, "sbpush")) {
-    return xctArg(args, 1n);
-  } else if ((al_truthy(xavStrStartsWithP(name, "rt_fbip_")) &&
-    (al_equal(kind, "vntt") ||
-      al_equal(kind, "vpqmul") ||
-      al_equal(kind, "vecc") ||
-      al_equal(kind, "sbstr") ||
-      al_equal(kind, "sbpush-str") ||
-      al_equal(kind, "sbpush-slice") ||
-      al_equal(kind, "argon2-fill") ||
-      al_equal(kind, "sslot-seal-into") ||
-      al_equal(kind, "sslot-open-into") ||
-      al_equal(kind, "sslot-quic-seal") ||
-      al_equal(kind, "sslot-quic-open")))) {
-    return xctSec();
-  } else {
-    return null;
-  }
-}
-
-/**
- * Record conservative stack/TCB write effects for `xcb-rt-write-av` helpers and all `rt_ffi_zc_*` kinds
- * (`hash`/`cc7`/`cc9`/`aead`): restores AArch64 LR only on proven-disjoint ZC spans, else sets `unkwr`/`unkptr`/`unkst`.
+ * Record conservative stack/TCB write effects for `xcb-rt-write-av` helpers and all `rt_ffi_zc_*` kinds:
+ * preserves active stack slots on proven-disjoint ZC spans, else runs `xcb-unk-store` (invalidating `tcself` too).
  */
 /** @param {XaiCfgMap} c @param {string} name @param {readonly unknown[]} args @param {string} where */
 function xcbRtUnkWrite(c, st, name, args, where) {
   const kind = xctRtKind(name);
   const v = xcbRtWriteAv(name, args);
   const a0 = xctArg(args, 0n);
-  if ((al_equal(kind, "zc-ffi-hash") ||
-    al_equal(kind, "zc-ffi-cc7") ||
-    al_equal(kind, "zc-ffi-cc9") ||
-    al_equal(kind, "zc-ffi-aead"))) {
-    const d = xctMk(true, 0n, 0n, null, null, xctUnkRs(), null);
-    const sp = xcbCurSp(c, st);
-    const hasTc = xavListAnyP(
-      ((a) => {
-        return xcaTcP(a);
-      }),
-      args
-    );
-    const disj = ((!al_truthy(hasTc)) ? xcbZcFfiDisjointP(c, name, args) : null);
-    const st2 = xcbRestoreA64Lr(c, st, xcbDropSv(xcbTaintSlots(st, sp, d)), sp, disj);
-    const c1 = (
-      al_truthy(disj)
-        ? xcbSticky(xcbSticky(c, "unkptr", true), "unkstk", true)
-        : xcbSticky(xcbSticky(xcbSticky(c, "unkwr", true), "unkptr", true), "unkst", true)
-    );
-    if (al_truthy(hasTc)) {
-      return xcbUnkStore(xcbTcStoreCheck(c1, null, 8n, d, where), st2, d);
-    } else {
-      return [c1, st2];
-    }
+  if (al_equal(kind, "zc-ffi")) {
+    return xcbRtZcFfiUnkWrite(c, st, name, args, where);
   } else if ((v === null)) {
     return [c, st];
   } else if (al_truthy(xcaTcP(a0))) {
@@ -5960,7 +5909,7 @@ function xcbSecretDesc(idxs, ovr) {
           ((acc, i) => {
             const k = (ovr.get(i) ?? null);
             return cons(
-              ("#" + al_str(i) + ":" + ((k === null) ? "auto" : (stringp(k) ? k : ((pairp(k) && al_eq(head(k), sym("span"))) ? (nth(1n, k) + "=" + al_str(nth(2n, k))) : "struct")))),
+              ("#" + al_str(i) + ":" + ((k === null) ? "auto" : (stringp(k) ? k : ((pairp(k) && al_eq(head(k), sym("span"))) ? (nth(1n, k) + "=" + al_str(nth(2n, k))) : ((pairp(k) && al_eq(head(k), sym("fspan"))) ? (nth(1n, k) + "@" + al_str(nth(2n, k))) : "struct"))))),
               acc
             );
           }),

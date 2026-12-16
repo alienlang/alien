@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 115 fns, 3 structs | 0 effectful]
+# [Alien pure view (python) | 119 fns, 3 structs | 0 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -42,7 +42,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_quic_crypto
 
-# export: cipher-aes-128-gcm, cipher-aes-256-gcm, cipher-chacha20-poly1305, group-x25519, group-x25519-mlkem768, kex-pq-flag, kex-pq-only-flag, kex-classic-flag, aes128-ecb-block, aes256-ecb-block, aes128-hp-mask, aes256-hp-mask, quic-hp-mask, quic-hp-mask-for, quic-aead-encrypt, quic-aead-decrypt, quic-aead-seal, quic-aead-open, quic-key-len, quic-packet-keys, quic-ku-secret, quic-next-app-secret, quic-aead-conf-limit, quic-aead-integ-limit, quic-hkdf-label, quic-suite-for-key, quic-secret-len-ok, quic-transcript-hash, unprotect-raw-any-for, qslotkeys, make-qslotkeys, qslotkeys-cipher, qslotkeys-sec-slot, qslotkeys-key-slot, qslotkeys-iv, qslotkeys-hp-slot, quic-slot-keys-from-secret, quic-slot-ku-next!, quic-slot-aead-seal, quic-slot-aead-open, quic-slot-aes128-hp, quic-slot-keys-wipe!, unmaskedshort, make-unmaskedshort, unmaskedshort-pn, unmaskedshort-hdr, unmaskedshort-ct-off, unmaskedshort-b0, unmask-short-cipher, open-short-unmasked, unmask-short-slot-cipher, open-short-slot-unmasked, protect-short-slot-cipher, protect-short-raw, protect-long-raw, unprotect-raw, unprotect-raw-any, protect-short-cipher, protect-long-cipher, unprotect-cipher, quic-hybrid-client-share, quic-srv-kex, quic-cli-kex, quic-build-ch, quic-ed25519-cert, quic-mldsa-cert, quic-mldsa-id-blob, quic-id-mldsa-level, quic-server-cert, quic-server-scheme, quic-server-cv, tlschparsed, make-tlschparsed, tlschparsed-session-id, tlschparsed-cipher, tlschparsed-peer-pub, tlschparsed-alpn, tlschparsed-tp, tlschparsed-err, tls-build-ch, tls-parse-ch, tls-build-sh, tls-parse-sh, tls-build-ee, tls-parse-ee, tls-build-cert, tls-parse-cert, tls-build-cv, tls-parse-cv, sig-ed25519, sig-mldsa-for-key, tls-parse-cert-key, tls-build-cv-scheme, tls-ch-sig-offered, quic-cv-verify
+# export: cipher-aes-128-gcm, cipher-aes-256-gcm, cipher-chacha20-poly1305, group-x25519, group-x25519-mlkem768, kex-pq-flag, kex-pq-only-flag, kex-classic-flag, aes128-ecb-block, aes256-ecb-block, aes128-hp-mask, aes256-hp-mask, quic-hp-mask, quic-hp-mask-for, quic-aead-encrypt, quic-aead-decrypt, quic-aead-seal, quic-aead-open, quic-key-len, quic-packet-keys, quic-ku-secret, quic-next-app-secret, quic-aead-conf-limit, quic-aead-integ-limit, quic-hkdf-label, quic-suite-for-key, quic-secret-len-ok, quic-transcript-hash, unprotect-raw-any-for, qslotkeys, make-qslotkeys, qslotkeys-cipher, qslotkeys-sec-slot, qslotkeys-key-slot, qslotkeys-iv, qslotkeys-hp-slot, quic-slot-keys-from-secret, quic-slot-ku-next!, quic-slot-aead-seal, quic-slot-aead-open, quic-slot-aes128-hp, quic-slot-aes256-hp, quic-slot-aes128-hp-into, quic-slot-aes256-hp-into, quic-slot-aes128-hp-mask5, quic-slot-keys-wipe!, unmaskedshort, make-unmaskedshort, unmaskedshort-pn, unmaskedshort-hdr, unmaskedshort-ct-off, unmaskedshort-b0, unmask-short-cipher, open-short-unmasked, unmask-short-slot-cipher, open-short-slot-unmasked, protect-short-slot-cipher, protect-short-raw, protect-long-raw, unprotect-raw, unprotect-raw-any, protect-short-cipher, protect-long-cipher, unprotect-cipher, quic-hybrid-client-share, quic-srv-kex, quic-cli-kex, quic-build-ch, quic-ed25519-cert, quic-mldsa-cert, quic-mldsa-id-blob, quic-id-mldsa-level, quic-server-cert, quic-server-scheme, quic-server-cv, tlschparsed, make-tlschparsed, tlschparsed-session-id, tlschparsed-cipher, tlschparsed-peer-pub, tlschparsed-alpn, tlschparsed-tp, tlschparsed-err, tls-build-ch, tls-parse-ch, tls-build-sh, tls-parse-sh, tls-build-ee, tls-parse-ee, tls-build-cert, tls-parse-cert, tls-build-cv, tls-parse-cv, sig-ed25519, sig-mldsa-for-key, tls-parse-cert-key, tls-build-cv-scheme, tls-ch-sig-offered, quic-cv-verify
 
 import acr_tls as tls
 
@@ -331,6 +331,24 @@ def acr_quic_crypto__quic_slot_aead_open(sk: AcrQuicCrypto__QSlotKeys, nonce: st
 def acr_quic_crypto__quic_slot_aes128_hp(sk: AcrQuicCrypto__QSlotKeys, sample: str) -> str:
     return al_sub((secret_slot_aes128_ecb(acr_quic_crypto__qslotkeys_hp_slot(sk), sample)), 0, 5)
 
+# Compute 5-byte AES-256-ECB QUIC header protection mask directly from QSlotKeys hp-slot.
+def acr_quic_crypto__quic_slot_aes256_hp(sk: AcrQuicCrypto__QSlotKeys, sample: str) -> str:
+    return al_sub((secret_slot_aes256_ecb(acr_quic_crypto__qslotkeys_hp_slot(sk), sample)), 0, 5)
+
+# Zero-allocation 40-bit QUIC header protection mask fixnum from `pkt[off..off+16)` via AES-128-ECB hp-slot.
+def acr_quic_crypto__quic_slot_aes128_hp_mask5(sk: AcrQuicCrypto__QSlotKeys, pkt: str, off: int) -> int:
+    return secret_slot_aes128_hp_mask5(acr_quic_crypto__qslotkeys_hp_slot(sk), pkt, off)
+
+# Zero-allocation FBIP 5-byte AES-128-ECB QUIC header protection mask into `dst[0..5)`.
+# !unique: dst: !u8-vec, -> !u8-vec
+def acr_quic_crypto__quic_slot_aes128_hp_into(sk: AcrQuicCrypto__QSlotKeys, dst: list[int], sample: list[int]) -> list[int]:
+    return secret_slot_aes128_ecb_into(dst, acr_quic_crypto__qslotkeys_hp_slot(sk), sample, 5)
+
+# Zero-allocation FBIP 5-byte AES-256-ECB QUIC header protection mask into `dst[0..5)`.
+# !unique: dst: !u8-vec, -> !u8-vec
+def acr_quic_crypto__quic_slot_aes256_hp_into(sk: AcrQuicCrypto__QSlotKeys, dst: list[int], sample: list[int]) -> list[int]:
+    return secret_slot_aes256_ecb_into(dst, acr_quic_crypto__qslotkeys_hp_slot(sk), sample, 5)
+
 # Deterministically zeroize (store-rel + fence) all SecretSlots in QSlotKeys.
 def acr_quic_crypto__quic_slot_keys_wipe_bang(sk: AcrQuicCrypto__QSlotKeys) -> bool:
     _1 = (
@@ -437,12 +455,16 @@ def acr_quic_crypto__hp_mask_slot_or_bytes(cipher: int, hp_slot: int, hp: str, s
         (hp_slot > 0) and
         al_truthy(secret_slot_live_p(hp_slot))):
         return al_sub((secret_slot_aes128_ecb(hp_slot, sample)), 0, 5)
+    elif (al_num_eq(cipher, acr_quic_crypto__cipher_aes_256_gcm()) and
+        (hp_slot > 0) and
+        al_truthy(secret_slot_live_p(hp_slot))):
+        return al_sub((secret_slot_aes256_ecb(hp_slot, sample)), 0, 5)
     elif al_num_eq(al_len(hp), acr_quic_crypto__quic_key_len(cipher)):
         return acr_quic_crypto__quic_hp_mask_for(cipher, hp, sample)
     else:
         return None
 
-# Remove RFC 9001 header protection from a 1-RTT short header using SecretSlot hp-slot (AES-128) or hp bytes.
+# Remove RFC 9001 header protection from a 1-RTT short header using SecretSlot hp-slot (AES-128/256) or hp bytes.
 def acr_quic_crypto__unmask_short_slot_cipher(cipher: int, pkt: str, pnoff: int, end: int, hp_slot: int, hp: str, largest: int) -> AcrQuicCrypto__UnmaskedShort | None:
     if ((not (al_num_eq(cipher, acr_quic_crypto__cipher_aes_128_gcm()) or
             al_num_eq(cipher, acr_quic_crypto__cipher_aes_256_gcm()) or
@@ -452,6 +474,21 @@ def acr_quic_crypto__unmask_short_slot_cipher(cipher: int, pkt: str, pnoff: int,
         (end > al_len(pkt)) or
         (not al_num_eq((al_at(pkt, 0) & 128), 0))):
         return None
+    elif (al_num_eq(cipher, acr_quic_crypto__cipher_aes_128_gcm()) and
+        (hp_slot > 0) and
+        al_truthy(secret_slot_live_p(hp_slot))):
+        m5 = secret_slot_aes128_hp_mask5(hp_slot, pkt, al_wrap((pnoff + 4)))
+        b0 = (al_at(pkt, 0) ^ (m5 & 31))
+        pnlen = al_wrap(((b0 & 3) + 1))
+        p0 = (al_at(pkt, pnoff) ^ ((m5 >> 8) & 255))
+        p1 = ((al_at(pkt, al_wrap((pnoff + 1))) ^ ((m5 >> 16) & 255)) if (pnlen >= 2) else 0)
+        p2 = ((al_at(pkt, al_wrap((pnoff + 2))) ^ ((m5 >> 24) & 255)) if (pnlen >= 3) else 0)
+        p3 = ((al_at(pkt, al_wrap((pnoff + 3))) ^ ((m5 >> 32) & 255)) if (pnlen >= 4) else 0)
+        pnraw = (w.b1(p0) if al_num_eq(pnlen, 1) else ((w.b1(p0) + w.b1(p1)) if al_num_eq(pnlen, 2) else ((w.b1(p0) + w.b1(p1) + w.b1(p2)) if al_num_eq(pnlen, 3) else (w.b1(p0) + w.b1(p1) + w.b1(p2) + w.b1(p3)))))
+        pn_be = (p0 if al_num_eq(pnlen, 1) else ((al_wrap((p0 << 8)) | p1) if al_num_eq(pnlen, 2) else ((al_wrap((p0 << 16)) | (al_wrap((p1 << 8)) | p2)) if al_num_eq(pnlen, 3) else (al_wrap((p0 << 24)) | (al_wrap((p1 << 16)) | (al_wrap((p2 << 8)) | p3))))))
+        pn = w.pn_decode(largest, pn_be, al_wrap((8 * pnlen)))
+        hdr = (w.b1(b0) + al_sub(pkt, 1, pnoff) + pnraw)
+        return acr_quic_crypto__make_unmaskedshort(pn, hdr, al_wrap((pnoff + pnlen)), b0)
     else:
         mask = acr_quic_crypto__hp_mask_slot_or_bytes(cipher, hp_slot, hp, al_sub(pkt, al_wrap((pnoff + 4)), al_wrap((pnoff + 20))))
         if (mask is None):

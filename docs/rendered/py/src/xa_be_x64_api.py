@@ -1702,37 +1702,79 @@ def xa_be_x64_rmw_op(ins, w):
 # store or call, so delaying the load past them changes nothing.
 # local
 def xa_be_x64_rmw_pure_p(ins):
-    return xa_air_rt_in_list_p(
-        str(xa_air_inst_op(ins)),
-        [
-            "l.add",
-            "l.sub",
-            "l.mul",
-            "l.and",
-            "l.or",
-            "l.xor",
-            "l.shl",
-            "l.shr",
-            "l.sar",
-            "l.not",
-            "l.neg",
-            "l.ctz",
-            "l.clz",
-            "l.popcnt",
-            "l.eq",
-            "l.ne",
-            "l.lt",
-            "l.le",
-            "l.gt",
-            "l.ge",
-            "l.ult",
-            "l.ule",
-            "l.ugt",
-            "l.uge",
-            "l.zext",
-            "l.sext",
-            "l.trunc"
-        ]
+    op = str(xa_air_inst_op(ins))
+    return (
+        al_equal(op, "l.add") or
+        (
+            al_equal(op, "l.sub") or
+            (
+                al_equal(op, "l.mul") or
+                (
+                    al_equal(op, "l.and") or
+                    (
+                        al_equal(op, "l.or") or
+                        (
+                            al_equal(op, "l.xor") or
+                            (
+                                al_equal(op, "l.shl") or
+                                (
+                                    al_equal(op, "l.shr") or
+                                    (
+                                        al_equal(op, "l.sar") or
+                                        (
+                                            al_equal(op, "l.not") or
+                                            (
+                                                al_equal(op, "l.neg") or
+                                                (
+                                                    al_equal(op, "l.ctz") or
+                                                    (
+                                                        al_equal(op, "l.clz") or
+                                                        (
+                                                            al_equal(op, "l.popcnt") or
+                                                            (
+                                                                al_equal(op, "l.eq") or
+                                                                (
+                                                                    al_equal(op, "l.ne") or
+                                                                    (
+                                                                        al_equal(op, "l.lt") or
+                                                                        (
+                                                                            al_equal(op, "l.le") or
+                                                                            (
+                                                                                al_equal(op, "l.gt") or
+                                                                                (
+                                                                                    al_equal(op, "l.ge") or
+                                                                                    (
+                                                                                        al_equal(op, "l.ult") or
+                                                                                        (
+                                                                                            al_equal(op, "l.ule") or
+                                                                                            (
+                                                                                                al_equal(op, "l.ugt") or
+                                                                                                (
+                                                                                                    al_equal(op, "l.uge") or
+                                                                                                    (al_equal(op, "l.zext") or (al_equal(op, "l.sext") or al_equal(op, "l.trunc")))
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
     )
 
 # Index of the combine using w within the next `fuel` instructions after i (all pure until then), or -1.

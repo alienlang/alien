@@ -382,13 +382,33 @@
       ((fx= k 90) (list 49 (xa-air-m4b-tmpl-num s (fx+ i 2) j)))
       (t (xa-air-m4b-tmpl-corrupt)))))
 
+;; Emit consecutive 8-byte little-endian signed i64 words from raw byte string `b[p..n)` as `(46 v)` data items.
+(def- xa-air-m4b-tmpl-emit-qs (b p n mod)
+  (if (fx>= p n)
+    mod
+    (let* ((lo (+ (char-code-at b p)
+                  (* 256 (+ (char-code-at b (fx+ p 1))
+                            (* 256 (+ (char-code-at b (fx+ p 2))
+                                      (* 256 (char-code-at b (fx+ p 3)))))))))
+           (b7 (char-code-at b (fx+ p 7)))
+           (hi (+ (char-code-at b (fx+ p 4))
+                  (* 256 (+ (char-code-at b (fx+ p 5))
+                            (* 256 (+ (char-code-at b (fx+ p 6))
+                                      (* 256 (if (fx>= b7 128) (fx- b7 256) b7)))))))))
+      (xa-air-m4b-tmpl-emit-qs b (fx+ p 8) n (xa-cmod-emit-data (list 46 (+ lo (* hi 4294967296))) mod)))))
+
 ;; Append a record's static data items to the module in order, as the live compile does. Returns (i . mod).
 (def xa-air-m4b-tmpl-data (lut s i end dict labels mod)
   (if (or (fx>= i end) (not (fx= (char-code-at s i) 46)))
     (cons i mod)
     (let ((j (xa-air-m4b-tmpl-tok-end s i end)))
-      (xa-air-m4b-tmpl-data lut s (fx+ j 1) end dict labels
-        (xa-cmod-emit-data (xa-air-m4b-tmpl-data-ins lut s i j dict labels) mod)))))
+      (if (and (fx< (fx+ i 1) j) (fx= (char-code-at s (fx+ i 1)) 81))
+        (let ((b (xa-air-m4b-tmpl-bytes lut s (fx+ i 2) j)))
+          (if (not (fx= (fxand (len b) 7) 0))
+            (xa-air-m4b-tmpl-corrupt)
+            (xa-air-m4b-tmpl-data lut s (fx+ j 1) end dict labels (xa-air-m4b-tmpl-emit-qs b 0 (len b) mod))))
+        (xa-air-m4b-tmpl-data lut s (fx+ j 1) end dict labels
+          (xa-cmod-emit-data (xa-air-m4b-tmpl-data-ins lut s i j dict labels) mod))))))
 
 ;; Locate the end of the optional dependency token at record offset i.
 (def xa-air-m4b-tmpl-skip-deps (s i end)

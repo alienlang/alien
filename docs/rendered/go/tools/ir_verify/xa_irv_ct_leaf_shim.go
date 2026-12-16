@@ -190,7 +190,7 @@ func alDel(m any, k any) map[any]any {
 	return out
 }
 
-// Table of the 11 zero-copy C-ABI crypto exports: (c-sym fast-rt alien-export nargs).
+// Table of all 38 zero-copy C-ABI crypto exports: (c-sym fast-rt alien-export nargs).
 func xclShimOps() any {
 	return []any{
 		[]any{
@@ -206,6 +206,12 @@ func xclShimOps() any {
 			12,
 		},
 		[]any{
+			"alien_aes128_gcm_open_noclobb",
+			"rt_zc_aes128_gcm_open_noclobb_ctx",
+			"crypto_cabi/alien-aes128-gcm-open-noclobb",
+			12,
+		},
+		[]any{
 			"alien_aes256_gcm_seal",
 			"rt_zc_aes256_gcm_seal_ctx",
 			"crypto_cabi/alien-aes256-gcm-seal",
@@ -215,6 +221,12 @@ func xclShimOps() any {
 			"alien_aes256_gcm_open",
 			"rt_zc_aes256_gcm_open_ctx",
 			"crypto_cabi/alien-aes256-gcm-open",
+			12,
+		},
+		[]any{
+			"alien_aes256_gcm_open_noclobb",
+			"rt_zc_aes256_gcm_open_noclobb_ctx",
+			"crypto_cabi/alien-aes256-gcm-open-noclobb",
 			12,
 		},
 		[]any{
@@ -229,8 +241,32 @@ func xclShimOps() any {
 			"crypto_cabi/alien-chacha20-poly1305-open",
 			12,
 		},
+		[]any{
+			"alien_chacha20_poly1305_open_noclobb",
+			"rt_zc_chacha20_poly1305_open_noclobb_ctx",
+			"crypto_cabi/alien-chacha20-poly1305-open-noclobb",
+			12,
+		},
 		[]any{"alien_sha256", "rt_zc_sha256_raw", "crypto_cabi/alien-sha256", 4},
 		[]any{"alien_hmac_sha256", "rt_zc_hmac_sha256_raw", "crypto_cabi/alien-hmac-sha256", 6},
+		[]any{
+			"alien_hmac_sha256_trunc",
+			"rt_zc_hmac_sha256_trunc_raw",
+			"crypto_cabi/alien-hmac-sha256-trunc",
+			6,
+		},
+		[]any{
+			"alien_aes128_ecb_block",
+			"rt_zc_aes128_ecb_block_raw",
+			"crypto_cabi/alien-aes128-ecb-block",
+			6,
+		},
+		[]any{
+			"alien_aes256_ecb_block",
+			"rt_zc_aes256_ecb_block_raw",
+			"crypto_cabi/alien-aes256-ecb-block",
+			6,
+		},
 		[]any{"alien_chacha20_block", "rt_zc_chacha20_block_raw", "crypto_cabi/alien-chacha20-block", 7},
 		[]any{
 			"alien_chacha20_hp_mask",
@@ -239,6 +275,132 @@ func xclShimOps() any {
 			6,
 		},
 		[]any{"alien_chacha20_xor", "rt_zc_chacha20_xor_raw", "crypto_cabi/alien-chacha20-xor", 9},
+		[]any{
+			"alien_aes128_ecb_ctx_init",
+			"rt_zc_aes128_ecb_ctx_init",
+			"crypto_cabi/alien-aes128-ecb-ctx-init",
+			3,
+		},
+		[]any{
+			"alien_aes128_ecb_ctx_encrypt_block",
+			"rt_zc_aes128_ecb_ctx_encrypt_block",
+			"crypto_cabi/alien-aes128-ecb-ctx-encrypt-block",
+			5,
+		},
+		[]any{
+			"alien_aes128_ecb_ctx_hp_mask",
+			"rt_zc_aes128_ecb_ctx_hp_mask",
+			"crypto_cabi/alien-aes128-ecb-ctx-hp-mask",
+			5,
+		},
+		[]any{
+			"alien_aes128_ecb_ctx_wipe",
+			"rt_zc_aes128_ecb_ctx_wipe",
+			"crypto_cabi/alien-aes128-ecb-ctx-wipe",
+			1,
+		},
+		[]any{
+			"alien_aes256_ecb_ctx_init",
+			"rt_zc_aes256_ecb_ctx_init",
+			"crypto_cabi/alien-aes256-ecb-ctx-init",
+			3,
+		},
+		[]any{
+			"alien_aes256_ecb_ctx_encrypt_block",
+			"rt_zc_aes256_ecb_ctx_encrypt_block",
+			"crypto_cabi/alien-aes256-ecb-ctx-encrypt-block",
+			5,
+		},
+		[]any{
+			"alien_aes256_ecb_ctx_hp_mask",
+			"rt_zc_aes256_ecb_ctx_hp_mask",
+			"crypto_cabi/alien-aes256-ecb-ctx-hp-mask",
+			5,
+		},
+		[]any{
+			"alien_aes256_ecb_ctx_wipe",
+			"rt_zc_aes256_ecb_ctx_wipe",
+			"crypto_cabi/alien-aes256-ecb-ctx-wipe",
+			1,
+		},
+		[]any{
+			"alien_aes128_gcm_ctx_init",
+			"rt_zc_aes128_gcm_ctx_init",
+			"crypto_cabi/alien-aes128-gcm-ctx-init",
+			3,
+		},
+		[]any{
+			"alien_aes128_gcm_ctx_seal",
+			"rt_zc_aes128_gcm_ctx_seal_ctx",
+			"crypto_cabi/alien-aes128-gcm-ctx-seal",
+			11,
+		},
+		[]any{
+			"alien_aes128_gcm_ctx_open",
+			"rt_zc_aes128_gcm_ctx_open_ctx",
+			"crypto_cabi/alien-aes128-gcm-ctx-open",
+			11,
+		},
+		[]any{
+			"alien_aes128_gcm_ctx_open_noclobb",
+			"rt_zc_aes128_gcm_ctx_open_noclobb_ctx",
+			"crypto_cabi/alien-aes128-gcm-ctx-open-noclobb",
+			11,
+		},
+		[]any{
+			"alien_aes128_gcm_ctx_wipe",
+			"rt_zc_aes128_gcm_ctx_wipe",
+			"crypto_cabi/alien-aes128-gcm-ctx-wipe",
+			1,
+		},
+		[]any{
+			"alien_aes256_gcm_ctx_init",
+			"rt_zc_aes256_gcm_ctx_init",
+			"crypto_cabi/alien-aes256-gcm-ctx-init",
+			3,
+		},
+		[]any{
+			"alien_aes256_gcm_ctx_seal",
+			"rt_zc_aes256_gcm_ctx_seal_ctx",
+			"crypto_cabi/alien-aes256-gcm-ctx-seal",
+			11,
+		},
+		[]any{
+			"alien_aes256_gcm_ctx_open",
+			"rt_zc_aes256_gcm_ctx_open_ctx",
+			"crypto_cabi/alien-aes256-gcm-ctx-open",
+			11,
+		},
+		[]any{
+			"alien_aes256_gcm_ctx_open_noclobb",
+			"rt_zc_aes256_gcm_ctx_open_noclobb_ctx",
+			"crypto_cabi/alien-aes256-gcm-ctx-open-noclobb",
+			11,
+		},
+		[]any{
+			"alien_aes256_gcm_ctx_wipe",
+			"rt_zc_aes256_gcm_ctx_wipe",
+			"crypto_cabi/alien-aes256-gcm-ctx-wipe",
+			1,
+		},
+		[]any{
+			"alien_hkdf_sha256_extract",
+			"rt_zc_hkdf_sha256_extract_raw",
+			"crypto_cabi/alien-hkdf-sha256-extract",
+			6,
+		},
+		[]any{
+			"alien_hkdf_sha256_expand",
+			"rt_zc_hkdf_sha256_expand_raw",
+			"crypto_cabi/alien-hkdf-sha256-expand",
+			6,
+		},
+		[]any{
+			"alien_hkdf_sha256_expand_label",
+			"rt_zc_hkdf_sha256_expand_label_raw",
+			"crypto_cabi/alien-hkdf-sha256-expand-label",
+			8,
+		},
 	}
 }
 
@@ -1335,7 +1497,7 @@ func xclShimRelaLoop(relas any, textIdx int64, im any, om any, n int64, addr int
 	}
 }
 
-// Arity (`nargs` in {4, 6, 7, 9, 12}) of a fast or slow C-ABI crypto shim policy `pol`, or 0.
+// Arity (`nargs` in {1, 3, 4, 5, 6, 7, 8, 9, 11, 12}) of a fast or slow C-ABI crypto shim policy `pol`, or 0.
 func xclShimNargs(pol any) int64 {
 	pk := alAt(pol, 0)
 	if (((pk == 5) || (pk == 6)) && (alLen(pol) > 2) && (!(alAt(pol, 2) == nil))) {
@@ -1434,7 +1596,7 @@ func xclShimCallKind(arch string, pol any, tnm any) any {
 	} else if alEqual(tnm, "rt_ffi_val_to_i64") {
 		return alSym("ffi-unbox")
 	} else if ((!(row == nil)) && alEqual(tnm, nth(2, row))) {
-		if alTruthy(xavStrEndsWithP(tnm, "-open")) {
+		if (alTruthy(xavStrEndsWithP(tnm, "-open")) || alTruthy(xavStrEndsWithP(tnm, "-open-noclobb"))) {
 			return alSym("export-open")
 		} else {
 			return alSym("export")
@@ -1592,15 +1754,33 @@ func xclShimKillBelowSp(st any, spOk bool, spOff int64) any {
 	return []any{alAt(st, 0), cm1}
 }
 
-// Exact argument register keys read by a C-ABI export (`nargs` in {4, 6, 7, 9, 12} -> 4/6/7/8 AArch64 or 4/6 x64 reg args).
+// Exact argument register keys read by a C-ABI export (`nargs` in {1, 3, 4, 5, 6, 7, 8, 9, 11, 12}).
 // local
 func xclShimExportArgRegs(a64 bool, pol any) any {
 	na := xclShimNargs(pol)
-	if (na == 4) {
+	if (na == 1) {
+		if alTruthy(a64) {
+			return []any{0}
+		} else {
+			return []any{7}
+		}
+	} else if (na == 3) {
+		if alTruthy(a64) {
+			return []any{0, 1, 2}
+		} else {
+			return []any{7, 6, 2}
+		}
+	} else if (na == 4) {
 		if alTruthy(a64) {
 			return []any{0, 1, 2, 3}
 		} else {
 			return []any{7, 6, 2, 1}
+		}
+	} else if (na == 5) {
+		if alTruthy(a64) {
+			return []any{0, 1, 2, 3, 4}
+		} else {
+			return []any{7, 6, 2, 1, 8}
 		}
 	} else if (na == 6) {
 		if alTruthy(a64) {
@@ -1720,25 +1900,10 @@ func xclShimStepCall(st any, ins any, cx any) any {
 								return alAnd(
 									spOk,
 									func() any {
-										return alAnd(
-											(lo >= spOff),
-											func() any {
-												return alAnd(
-													(alWrap((lo + csz)) <= 0),
-													func() any {
-														return alAnd(
-															((lo & 3) == 0),
-															func() any {
-																return func() any {
-																	cj := xclCjoinRange(stK, xclCkey(lo), xclCkey(alWrap((lo + alWrap((csz - 1))))), 1)
-																	return ((!(cj == 2)) && (!(cj == 15)) && (!alTruthy(xclVerdictP(cj))))
-																}()
-															},
-														)
-													},
-												)
-											},
-										)
+										return ((lo >= spOff) &&
+											(alWrap((lo + csz)) <= 0) &&
+											((lo & 3) == 0) &&
+											(xclK(xclCjoinRange(stK, xclCkey(lo), xclCkey(alWrap((lo + alWrap((csz - 1))))), 1)) == 1))
 									},
 								)
 							},
@@ -1747,11 +1912,12 @@ func xclShimStepCall(st any, ins any, cx any) any {
 				)
 			},
 		)
-		e1 := func() any { if alTruthy(ctxOk) { return e0 }; return alCons(alCat("untracked, out-of-frame, or uninitialized/secret ", alStr(csz), "B ctx passed to rt_zc_*"), e0) }()
+		e1 := func() any { if alTruthy(ctxOk) { return e0 }; return alCons(alCat("untracked, out-of-frame, frame-aliasing, or uninitialized/secret ", alStr(csz), "B ctx passed to rt_zc_*"), e0) }()
 		rv := func() any {
 			if ((alLen(pol) > 2) &&
 				(!(alAt(pol, 2) == nil)) &&
-				alTruthy(xavStrEndsWithP(nth(2, alAt(pol, 2)), "-open"))) {
+				(alTruthy(xavStrEndsWithP(nth(2, alAt(pol, 2)), "-open")) ||
+					alTruthy(xavStrEndsWithP(nth(2, alAt(pol, 2)), "-open-noclobb")))) {
 				return 22
 			} else {
 				return 1

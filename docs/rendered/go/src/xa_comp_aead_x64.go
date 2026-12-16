@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 258 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 260 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -779,7 +779,7 @@ func xaAeadEnc1BaseLoop(acc any, base any, blk any, off any, last any) any {
 }
 
 // Emit `rt_aead_aes128_ecb_hw(rdi=ctx) -> 0`: ctx = {key_ptr, in_ptr, out_ptr, cache_ptr, cache_mode}.
-// On cache HIT (cache_mode == 2), encrypts directly from `[cache_ptr + 64..224]` with zero stack frame or key expansion.
+// cache_mode: 0 uncached, 1 populate+enc, 2 frameless 16B HIT, 3 init-only, 6 frameless 5B QUIC HP mask HIT.
 // local
 func xaRtAeadEcbOnto(acc any) any {
 	a0 := xaAsm(
@@ -788,7 +788,10 @@ func xaRtAeadEcbOnto(acc any) any {
 		movRr(8, 7),
 		movRm(0, 8, 32),
 		cmpRi(0, 2),
+		jcc("e", ".Lecb_hit"),
+		cmpRi(0, 6),
 		jcc("ne", ".Lecb_slow"),
+		label(".Lecb_hit"),
 		movRm(10, 8, 24),
 		movRm(6, 8, 8),
 		movRm(2, 8, 16),
@@ -798,7 +801,18 @@ func xaRtAeadEcbOnto(acc any) any {
 	)
 	a1 := xaAsm(
 		xaAeadEnc1BaseLoop(a0, 10, 3, 80, 224),
+		cmpRi(0, 6),
+		jcc("e", ".Lecb_hp5"),
 		movdquMx(2, 0, 3),
+		pxorXx(3, 3),
+		pxorXx(15, 15),
+		xorRr(0, 0),
+		ret(),
+		label(".Lecb_hp5"),
+		movqRx(0, 3),
+		movMr32(2, 0, 0),
+		shrRi(0, 32),
+		movMr8(2, 4, 0),
 		pxorXx(3, 3),
 		pxorXx(15, 15),
 		xorRr(0, 0),
@@ -810,12 +824,14 @@ func xaRtAeadEcbOnto(acc any) any {
 	a2 := xaAsm(
 		xaAeadAes128ExpandOnto(a1),
 		movRm(0, 8, 32),
-		cmpRi(0, 1),
-		jcc("ne", ".Lecb_enc"),
+		testRi(0, 1),
+		jcc("e", ".Lecb_enc"),
 		movRm(10, 8, 24),
 	)
 	a3 := xaAsm(
 		xaAeadGcmCopy16(a2, 10, 64, 4, 0, 11),
+		cmpRi(0, 3),
+		jcc("e", ".Lecb_wipe"),
 		label(".Lecb_enc"),
 		movRm(6, 8, 8),
 		movdquXm(3, 6, 0),
@@ -823,7 +839,11 @@ func xaRtAeadEcbOnto(acc any) any {
 	a4 := xaAeadEnc1(a3, 3, 10)
 	return xaAsm(
 		xaAeadZeroXmms(
-			xaAeadWipe16(xaAsm(a4, movRm(2, 8, 16), movdquMx(2, 0, 3), pxorXx(1, 1)), 0, 11),
+			xaAeadWipe16(
+				xaAsm(a4, movRm(2, 8, 16), movdquMx(2, 0, 3), label(".Lecb_wipe"), pxorXx(1, 1)),
+				0,
+				11,
+			),
 			0,
 		),
 		addRi(4, 184),
@@ -1975,7 +1995,7 @@ func xaAeadGcmKeySetup(acc any, nr any, p any) any {
 		nr,
 		p,
 	)
-	a4 := xaAsm(a3, movRm(0, 8, 96), cmpRi(0, 1), jcc("ne", alCat(p, "_sj0")), movRm(10, 8, 88))
+	a4 := xaAsm(a3, movRm(0, 8, 96), testRi(0, 1), jcc("e", alCat(p, "_sj0")), movRm(10, 8, 88))
 	a5 := xaAeadGcmCopy16(xaAeadGcmCopy16(a4, 10, 64, 4, 0, (nr + 1)), 10, 320, 4, 320, 8)
 	a6 := xaAsm(
 		a5,
@@ -1984,11 +2004,11 @@ func xaAeadGcmKeySetup(acc any, nr any, p any) any {
 		jcc("ne", alCat(p, "_cmz")),
 		andRi(0, 72),
 		cmpRi(0, 8),
-		jcc("ne", alCat(p, "_sj0")),
+		jcc("ne", alCat(p, "_cmdone")),
 	)
 	a7 := xaAsm(
 		xaAeadGcmCopy16(a6, 10, 1472, 4, 928, 8),
-		jmp(alCat(p, "_sj0")),
+		jmp(alCat(p, "_cmdone")),
 		label(alCat(p, "_cmz")),
 		vzeroupper(),
 		movdquMx(4, 1536, 6),
@@ -2002,6 +2022,10 @@ func xaAeadGcmKeySetup(acc any, nr any, p any) any {
 		movdquXm(7, 4, 1472),
 		movdquXm(8, 4, 320),
 		movdquXm(9, 4, 384),
+		label(alCat(p, "_cmdone")),
+		movRm(0, 8, 96),
+		cmpRi(0, 3),
+		jcc("e", alCat(p, "_success")),
 		jmp(alCat(p, "_sj0")),
 		label(alCat(p, "_chit")),
 		movRm(10, 8, 88),
@@ -2010,6 +2034,9 @@ func xaAeadGcmKeySetup(acc any, nr any, p any) any {
 		xaAeadGcmCopy16(a9, 4, 0, 10, 64, (nr + 1)),
 		movdquXm(8, 10, 320),
 		movdquXm(9, 10, 384),
+		movRm(0, 8, 64),
+		cmpRi(0, 2),
+		jcc("e", alCat(p, "_ch4")),
 		movRm(0, 8, 72),
 		testRi(0, 64),
 		jcc("e", alCat(p, "_ch4")),
@@ -2110,9 +2137,249 @@ func xaAeadZwipeFrame(acc any, off any, n any) any {
 	}
 }
 
-// Emit AES-NI/PCLMULQDQ GCM `name` with `nr` rounds and local label prefix `p`, one pass over the payload. Seal
-// writes the tag; open hashes the ciphertext while decrypting, compares the tag in constant time and wipes the output
-// on mismatch. Return 1 on success, 0 on tag mismatch.
+// Emit verify-only GHASH over `in[0..in_len)` for `isdec == 2` (zero writes to `out`, preserves `r9` & `xmm11`).
+// Uses 32/16-block AVX-512 VPCLMULQDQ Karatsuba GHASH when flags bit 6 is set and `in_len >= 256`, then 4-way/1-way tail.
+// local
+func xaAeadGcmNcGhOnto(acc any, nr any, p any) any {
+	az0 := xaAsm(
+		acc,
+		label(alCat(p, "_nc_gh")),
+		movRm(0, 8, 72),
+		testRi(0, 64),
+		jcc("e", alCat(p, "_nc_g4")),
+		cmpRi(1, 256),
+		jcc("b", alCat(p, "_nc_g4")),
+		vzeroupper(),
+	)
+	az1 := xaAsm(
+		xaAeadZsetup(az0, nr, alCat(p, "_ng")),
+		label(alCat(p, "_ng32")),
+		cmpRi(1, 512),
+		jcc("b", alCat(p, "_ng16")),
+	)
+	az2 := xaAeadZghashPart(
+		xaAeadZld(xaAeadZld(xaAeadZld(xaAeadZld(az1, 4, 6, 0), 5, 6, 64), 6, 6, 128), 7, 6, 192),
+		nr,
+		1216,
+		704,
+		true,
+		true,
+		nil,
+	)
+	az3 := xaAsm(
+		xaAeadZghashPart(
+			xaAeadZld(xaAeadZld(xaAeadZld(xaAeadZld(az2, 4, 6, 256), 5, 6, 320), 6, 6, 384), 7, 6, 448),
+			nr,
+			960,
+			448,
+			nil,
+			nil,
+			true,
+		),
+		addRi(6, 512),
+		subRi(1, 512),
+		jmp(alCat(p, "_ng32")),
+		label(alCat(p, "_ng16")),
+		cmpRi(1, 256),
+		jcc("b", alCat(p, "_ngx")),
+	)
+	az4 := xaAsm(
+		xaAeadZghashPart(
+			xaAeadZld(xaAeadZld(xaAeadZld(xaAeadZld(az3, 4, 6, 0), 5, 6, 64), 6, 6, 128), 7, 6, 192),
+			nr,
+			960,
+			448,
+			true,
+			true,
+			true,
+		),
+		addRi(6, 256),
+		subRi(1, 256),
+		label(alCat(p, "_ngx")),
+	)
+	a0 := xaAsm(
+		xaAeadZexit(az4),
+		label(alCat(p, "_nc_g4")),
+		cmpRi(1, 64),
+		jcc("b", alCat(p, "_nc_g1")),
+		movdquXm(0, 6, 0),
+		movdquXm(1, 6, 16),
+		movdquXm(2, 6, 32),
+		movdquXm(3, 6, 48),
+	)
+	a1 := xaAsm(
+		xaAeadGhash4(a0),
+		addRi(6, 64),
+		subRi(1, 64),
+		jmp(alCat(p, "_nc_g4")),
+		label(alCat(p, "_nc_g1")),
+		cmpRi(1, 16),
+		jcc("b", alCat(p, "_nc_gr")),
+		movdquXm(0, 6, 0),
+	)
+	a2 := xaAsm(
+		xaAeadGhashBlock(a1, 0),
+		addRi(6, 16),
+		subRi(1, 16),
+		jmp(alCat(p, "_nc_g1")),
+		label(alCat(p, "_nc_gr")),
+		cmpRi(1, 0),
+		jcc("e", alCat(p, "_payload_done")),
+	)
+	return xaAsm(xaAeadGhashPartial(a2, alCat(p, "_ncg"), nil), jmp(alCat(p, "_payload_done")))
+}
+
+// Emit post-verify pure AES-CTR decryption `in -> out` for `isdec == 2` (`r8=ctx`, `xmm11`=swapped `J0`, `rk` at `[rsp+0]`).
+// Uses 16-block 512-bit VAES CTR when flags bit 6 is set and `in_len >= 256`, then 4-way/1-way AES-NI tail.
+// local
+func xaAeadGcmNcCtrOnto(acc any, nr any, p any) any {
+	az0 := xaAsm(
+		acc,
+		movRm(8, 4, 272),
+		movRm(6, 8, 32),
+		movRm(1, 8, 40),
+		movRm(2, 8, 48),
+		movRm(0, 8, 72),
+		testRi(0, 64),
+		jcc("e", alCat(p, "_ncc4")),
+		cmpRi(1, 256),
+		jcc("b", alCat(p, "_ncc4")),
+		vzeroupper(),
+	)
+	az1 := xaAeadVxm(
+		xaAeadVxm(
+			xaAeadVxm(xaAeadVxm(az0, 0, 1, 1, 11, 254, 0, 4, 304, -1), 0, 1, 1, 0, 254, 1, 4, 304, -1),
+			0,
+			1,
+			1,
+			1,
+			254,
+			2,
+			4,
+			304,
+			-1,
+		),
+		0,
+		1,
+		1,
+		2,
+		254,
+		3,
+		4,
+		304,
+		-1,
+	)
+	az2 := xaAeadEv(
+		xaAeadEv(xaAeadEv(az1, 2, 1, 3, 0, 0, 56, 13, 1, 1), 2, 1, 3, 0, 13, 56, 13, 2, 2),
+		2,
+		1,
+		3,
+		0,
+		13,
+		56,
+		13,
+		3,
+		3,
+	)
+	az3 := xaAeadZbcast(
+		xaAeadStoreU32s(
+			xaAeadZrkLoop(xaAeadZbcast(xaAsm(az2, movdquMx(4, 1536, 6)), 31, 1536), 4, 0, 0, nr),
+			0,
+			256,
+			[]any{4, 0, 0, 0},
+		),
+		15,
+		256,
+	)
+	az4 := xaAsm(
+		xaAeadZstep(xaAsm(az3, label(alCat(p, "_nzc"))), nr, nil, []any{0, 1, 2, 3}),
+		cmpRi(1, 256),
+		jcc("ae", alCat(p, "_nzc")),
+	)
+	a0 := xaAsm(
+		xaAeadZexit(az4),
+		label(alCat(p, "_ncc4")),
+		cmpRi(1, 64),
+		jcc("b", alCat(p, "_ncc1")),
+		movdquXm(12, 4, 304),
+		padddXx(11, 12),
+		movdqaXx(0, 11),
+		pshufbXx(0, 6),
+		padddXx(11, 12),
+		movdqaXx(1, 11),
+		pshufbXx(1, 6),
+		padddXx(11, 12),
+		movdqaXx(2, 11),
+		pshufbXx(2, 6),
+		padddXx(11, 12),
+		movdqaXx(3, 11),
+		pshufbXx(3, 6),
+	)
+	a1 := xaAsm(
+		xaAeadEnc4(a0, nr),
+		movdquXm(4, 6, 0),
+		pxorXx(0, 4),
+		movdquMx(2, 0, 0),
+		movdquXm(4, 6, 16),
+		pxorXx(1, 4),
+		movdquMx(2, 16, 1),
+		movdquXm(4, 6, 32),
+		pxorXx(2, 4),
+		movdquMx(2, 32, 2),
+		movdquXm(4, 6, 48),
+		pxorXx(3, 4),
+		movdquMx(2, 48, 3),
+		addRi(6, 64),
+		addRi(2, 64),
+		subRi(1, 64),
+		jmp(alCat(p, "_ncc4")),
+		label(alCat(p, "_ncc1")),
+		cmpRi(1, 16),
+		jcc("b", alCat(p, "_nccr")),
+		movdquXm(12, 4, 304),
+		padddXx(11, 12),
+		movdqaXx(0, 11),
+		pshufbXx(0, 6),
+	)
+	a2 := xaAsm(
+		xaAeadEnc1(a1, 0, nr),
+		movdquXm(4, 6, 0),
+		pxorXx(0, 4),
+		movdquMx(2, 0, 0),
+		addRi(6, 16),
+		addRi(2, 16),
+		subRi(1, 16),
+		jmp(alCat(p, "_ncc1")),
+		label(alCat(p, "_nccr")),
+		cmpRi(1, 0),
+		jcc("e", alCat(p, "_success")),
+		movdquXm(12, 4, 304),
+		padddXx(11, 12),
+		movdqaXx(0, 11),
+		pshufbXx(0, 6),
+	)
+	return xaAsm(
+		xaAeadEnc1(a2, 0, nr),
+		movdquMx(4, 256, 0),
+		xorRr(10, 10),
+		label(alCat(p, "_nccrl")),
+		movzxRm8(0, 6, 0),
+		movRr(11, 4),
+		addRi(11, 256),
+		addRr(11, 10),
+		movzxRm8(8, 11, 0),
+		xorRr(8, 0),
+		movMr8(2, 0, 8),
+		addRi(6, 1),
+		addRi(2, 1),
+		addRi(10, 1),
+		cmpRr(10, 1),
+		jcc("b", alCat(p, "_nccrl")),
+	)
+}
+
+// Emit AES-NI/PCLMULQDQ GCM `name` with `nr` rounds and local label prefix `p`. `isdec` = 0 seal, 1 fused open
+// (wipes `out` on mismatch), 2 verify-first open (zero writes to `out` on mismatch). Returns 1 on success, 0 on fail.
 // local
 func xaRtAeadGcmOnto(acc any, nr any, name any, p any) any {
 	a0 := xaAsm(acc, label(name), subRi(4, 1600), movMr(4, 272, 7))
@@ -2123,9 +2390,18 @@ func xaRtAeadGcmOnto(acc any, nr any, name any, p any) any {
 		movRm(1, 8, 40),
 		movRm(2, 8, 48),
 		movRm(9, 8, 64),
+		cmpRi(9, 2),
+		jcc("e", alCat(p, "_nc_gh")),
 	)
-	a13 := xaAeadGcmTailOnto(
-		xaAeadGcmBulk4Onto(xaAeadVaesCtr(xaAeadZaesCtr(a11, nr, p), nr, p), nr, p),
+	a13 := xaAeadGcmNcGhOnto(
+		xaAsm(
+			xaAeadGcmTailOnto(
+				xaAeadGcmBulk4Onto(xaAeadVaesCtr(xaAeadZaesCtr(a11, nr, p), nr, p), nr, p),
+				nr,
+				p,
+			),
+			jmp(alCat(p, "_payload_done")),
+		),
 		nr,
 		p,
 	)
@@ -2164,21 +2440,32 @@ func xaRtAeadGcmOnto(acc any, nr any, name any, p any) any {
 		movRm(0, 4, 256),
 		movRm(2, 4, 264),
 		orRr(0, 2),
-		jcc("e", alCat(p, "_success")),
+		jcc("e", alCat(p, "_tag_ok")),
+		cmpRi(9, 2),
+		jcc("e", alCat(p, "_fail_nw")),
 		movRm(1, 8, 40),
 		movRm(7, 8, 48),
 		xorRr(0, 0),
 		ascii(xaMdBytesLoop([]any{243, 170}, nil)),
+		label(alCat(p, "_fail_nw")),
 		xorRr(0, 0),
 		jmp(alCat(p, "_exit")),
 		label(alCat(p, "_store_tag")),
 		movdquMx(2, 0, 10),
+		jmp(alCat(p, "_success")),
+		label(alCat(p, "_tag_ok")),
+		cmpRi(9, 2),
+		jcc("ne", alCat(p, "_success")),
+	)
+	a17 := xaAsm(
+		xaAeadGcmNcCtrOnto(a16, nr, p),
 		label(alCat(p, "_success")),
 		movRi(0, 1),
 		label(alCat(p, "_exit")),
+		xorRr(2, 2),
 		movRm(8, 4, 272),
 	)
-	return xaAsm(xaAeadGcmWipeAny(a16, p), addRi(4, 1600), ret())
+	return xaAsm(xaAeadGcmWipeAny(a17, p), addRi(4, 1600), ret())
 }
 
 // Emit the AES-128-GCM leaf `rt_aead_aes128_gcm_hw` (10 rounds).
@@ -4313,47 +4600,184 @@ func xaAeadAnyRtP(names any, rtNames any) any {
 // True when any AEAD runtime entry is present in the shaken runtime routine set `rt-names`.
 func xaRtAeadNeededP(rtNames any) any {
 	return alOr(
-		xaAeadAnyRtP(
-			[]any{
-				"rt_b_bytes_aes128_ecb_block",
-				"rt_b_bytes_aes128_gcm_seal",
-				"rt_b_bytes_aes128_gcm_open",
-				"rt_b_bytes_aes256_gcm_seal",
-				"rt_b_bytes_aes256_gcm_open",
-				"rt_b_bytes_aes128_gcm_seal_iv",
-				"rt_b_bytes_aes128_gcm_open_iv",
-				"rt_b_bytes_aes256_gcm_seal_iv",
-				"rt_b_bytes_aes256_gcm_open_iv",
-				"rt_b_bytes_chacha20_poly1305_seal",
-				"rt_b_bytes_chacha20_poly1305_open",
-				"rt_b_bytes_aes256_gcm_siv_seal",
-				"rt_b_bytes_aes256_gcm_siv_open",
-				"rt_b_secret_slot_aead_seal",
-				"rt_b_secret_slot_aead_open",
-				"rt_b_secret_slot_aead_seal_into",
-				"rt_fbip_secret_slot_aead_seal_into",
-				"rt_b_secret_slot_aead_open_into",
-				"rt_fbip_secret_slot_aead_open_into",
-				"rt_b_secret_slot_tls13_seal",
-				"rt_b_secret_slot_tls13_open",
-				"rt_b_secret_slot_quic_1rtt_seal_into",
-				"rt_fbip_secret_slot_quic_1rtt_seal_into",
-				"rt_b_secret_slot_quic_1rtt_open_into",
-				"rt_fbip_secret_slot_quic_1rtt_open_into",
-				"rt_b_secret_slot_aes128_ecb",
-				"rt_b_secret_slot_hmac_into",
-				"rt_b_secret_slot_hkdf_expand",
-				"rt_b_bytes_sha512",
-				"rt_b_bytes_sha384",
-				"rt_b_i32_vec_argon2_fill_block",
-				"rt_fbip_i32_vec_argon2_fill_block",
-				"rt_w1d_aead_hw_flags",
-				"rt_w1d_pqc_hw_flags",
-			},
-			rtNames,
-		),
+		(!(xaSbHasP("rt_w1d_aead_hw_flags", rtNames) == nil)),
 		func() any {
-			return xaRtAeadSimdNeededP(rtNames)
+			return alOr(
+				(!(xaSbHasP("rt_w1d_pqc_hw_flags", rtNames) == nil)),
+				func() any {
+					return alOr(
+						(!(xaSbHasP("rt_b_bytes_aes128_ecb_block", rtNames) == nil)),
+						func() any {
+							return alOr(
+								(!(xaSbHasP("rt_b_bytes_aes128_gcm_seal", rtNames) == nil)),
+								func() any {
+									return alOr(
+										(!(xaSbHasP("rt_b_bytes_aes128_gcm_open", rtNames) == nil)),
+										func() any {
+											return alOr(
+												(!(xaSbHasP("rt_b_bytes_aes256_gcm_seal", rtNames) == nil)),
+												func() any {
+													return alOr(
+														(!(xaSbHasP("rt_b_bytes_aes256_gcm_open", rtNames) == nil)),
+														func() any {
+															return alOr(
+																(!(xaSbHasP("rt_b_bytes_aes128_gcm_seal_iv", rtNames) == nil)),
+																func() any {
+																	return alOr(
+																		(!(xaSbHasP("rt_b_bytes_aes128_gcm_open_iv", rtNames) == nil)),
+																		func() any {
+																			return alOr(
+																				(!(xaSbHasP("rt_b_bytes_aes256_gcm_seal_iv", rtNames) == nil)),
+																				func() any {
+																					return alOr(
+																						(!(xaSbHasP("rt_b_bytes_aes256_gcm_open_iv", rtNames) == nil)),
+																						func() any {
+																							return alOr(
+																								(!(xaSbHasP("rt_b_bytes_chacha20_poly1305_seal", rtNames) == nil)),
+																								func() any {
+																									return alOr(
+																										(!(xaSbHasP("rt_b_bytes_chacha20_poly1305_open", rtNames) == nil)),
+																										func() any {
+																											return alOr(
+																												(!(xaSbHasP("rt_b_bytes_aes256_gcm_siv_seal", rtNames) == nil)),
+																												func() any {
+																													return alOr(
+																														(!(xaSbHasP("rt_b_bytes_aes256_gcm_siv_open", rtNames) == nil)),
+																														func() any {
+																															return alOr(
+																																(!(xaSbHasP("rt_b_secret_slot_aead_seal", rtNames) == nil)),
+																																func() any {
+																																	return alOr(
+																																		(!(xaSbHasP("rt_b_secret_slot_aead_open", rtNames) == nil)),
+																																		func() any {
+																																			return alOr(
+																																				(!(xaSbHasP("rt_b_secret_slot_aead_seal_into", rtNames) == nil)),
+																																				func() any {
+																																					return alOr(
+																																						(!(xaSbHasP("rt_fbip_secret_slot_aead_seal_into", rtNames) == nil)),
+																																						func() any {
+																																							return alOr(
+																																								(!(xaSbHasP("rt_b_secret_slot_aead_open_into", rtNames) == nil)),
+																																								func() any {
+																																									return alOr(
+																																										(!(xaSbHasP("rt_fbip_secret_slot_aead_open_into", rtNames) == nil)),
+																																										func() any {
+																																											return alOr(
+																																												(!(xaSbHasP("rt_b_secret_slot_tls13_seal", rtNames) == nil)),
+																																												func() any {
+																																													return alOr(
+																																														(!(xaSbHasP("rt_b_secret_slot_tls13_open", rtNames) == nil)),
+																																														func() any {
+																																															return alOr(
+																																																(!(xaSbHasP("rt_b_secret_slot_quic_1rtt_seal_into", rtNames) == nil)),
+																																																func() any {
+																																																	return alOr(
+																																																		(!(xaSbHasP("rt_fbip_secret_slot_quic_1rtt_seal_into", rtNames) == nil)),
+																																																		func() any {
+																																																			return alOr(
+																																																				(!(xaSbHasP("rt_b_secret_slot_quic_1rtt_open_into", rtNames) == nil)),
+																																																				func() any {
+																																																					return alOr(
+																																																						(!(xaSbHasP("rt_fbip_secret_slot_quic_1rtt_open_into", rtNames) == nil)),
+																																																						func() any {
+																																																							return alOr(
+																																																								(!(xaSbHasP("rt_b_secret_slot_aes128_ecb", rtNames) == nil)),
+																																																								func() any {
+																																																									return alOr(
+																																																										(!(xaSbHasP("rt_b_secret_slot_aes128_ecb_u64", rtNames) == nil)),
+																																																										func() any {
+																																																											return alOr(
+																																																												(!(xaSbHasP("rt_b_secret_slot_aes128_hp_mask5", rtNames) == nil)),
+																																																												func() any {
+																																																													return alOr(
+																																																														(!(xaSbHasP("rt_b_secret_slot_hmac_into", rtNames) == nil)),
+																																																														func() any {
+																																																															return alOr(
+																																																																(!(xaSbHasP("rt_b_secret_slot_hkdf_expand", rtNames) == nil)),
+																																																																func() any {
+																																																																	return alOr(
+																																																																		(!(xaSbHasP("rt_b_bytes_sha512", rtNames) == nil)),
+																																																																		func() any {
+																																																																			return alOr(
+																																																																				(!(xaSbHasP("rt_b_bytes_sha384", rtNames) == nil)),
+																																																																				func() any {
+																																																																					return alOr(
+																																																																						(!(xaSbHasP("rt_b_i32_vec_argon2_fill_block", rtNames) == nil)),
+																																																																						func() any {
+																																																																							return alOr(
+																																																																								(!(xaSbHasP("rt_fbip_i32_vec_argon2_fill_block", rtNames) == nil)),
+																																																																								func() any {
+																																																																									return xaRtAeadSimdNeededP(rtNames)
+																																																																								},
+																																																																							)
+																																																																						},
+																																																																					)
+																																																																				},
+																																																																			)
+																																																																		},
+																																																																	)
+																																																																},
+																																																															)
+																																																														},
+																																																													)
+																																																												},
+																																																											)
+																																																										},
+																																																									)
+																																																								},
+																																																							)
+																																																						},
+																																																					)
+																																																				},
+																																																			)
+																																																		},
+																																																	)
+																																																},
+																																															)
+																																														},
+																																													)
+																																												},
+																																											)
+																																										},
+																																									)
+																																								},
+																																							)
+																																						},
+																																					)
+																																				},
+																																			)
+																																		},
+																																	)
+																																},
+																															)
+																														},
+																													)
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
 		},
 	)
 }

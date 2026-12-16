@@ -940,7 +940,7 @@ private fun xaAirIpaSvnmLocalInstsOkP(insts: Any?, i: Long, n: Long, mvM: Any?, 
             }
             op == "call.rt" -> {
                 val rtn = if (pairp(args) && xaAirVOpTag(args.first) == "imm-sym") xaAirVOpArg1(args.first).toString() else ""
-                if (!(rtn == "") && (xaBeX64PeepRtSvP(rtn) != null || rtM.containsKey(rtn))) {
+                if (!(rtn == "") && (xaAirIpaSvnmX64RtOkP(rtn, rtM)) != null) {
                     return xaAirIpaSvnmLocalInstsOkP(insts, i + 1L, n, mvM, rtM)
                 } else {
                     return null

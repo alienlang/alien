@@ -1950,37 +1950,76 @@ fn xa_be_x64_rmw_op(ins: Val, w: Val) -> Val {
 /// store or call, so delaying the load past them changes nothing.
 // local
 fn xa_be_x64_rmw_pure_p(ins: Val) -> Val {
-    xa_air_rt_in_list_p(
-        xa_air_inst_op(ins).to_string(),
-        vec![
-            "l.add",
-            "l.sub",
-            "l.mul",
-            "l.and",
-            "l.or",
-            "l.xor",
-            "l.shl",
-            "l.shr",
-            "l.sar",
-            "l.not",
-            "l.neg",
-            "l.ctz",
-            "l.clz",
-            "l.popcnt",
-            "l.eq",
-            "l.ne",
-            "l.lt",
-            "l.le",
-            "l.gt",
-            "l.ge",
-            "l.ult",
-            "l.ule",
-            "l.ugt",
-            "l.uge",
-            "l.zext",
-            "l.sext",
-            "l.trunc"
-        ]
+    let op = xa_air_inst_op(ins).to_string();
+    (
+        (op == "l.add") ||
+        (
+            (op == "l.sub") ||
+            (
+                (op == "l.mul") ||
+                (
+                    (op == "l.and") ||
+                    (
+                        (op == "l.or") ||
+                        (
+                            (op == "l.xor") ||
+                            (
+                                (op == "l.shl") ||
+                                (
+                                    (op == "l.shr") ||
+                                    (
+                                        (op == "l.sar") ||
+                                        (
+                                            (op == "l.not") ||
+                                            (
+                                                (op == "l.neg") ||
+                                                (
+                                                    (op == "l.ctz") ||
+                                                    (
+                                                        (op == "l.clz") ||
+                                                        (
+                                                            (op == "l.popcnt") ||
+                                                            (
+                                                                (op == "l.eq") ||
+                                                                (
+                                                                    (op == "l.ne") ||
+                                                                    (
+                                                                        (op == "l.lt") ||
+                                                                        (
+                                                                            (op == "l.le") ||
+                                                                            (
+                                                                                (op == "l.gt") ||
+                                                                                (
+                                                                                    (op == "l.ge") ||
+                                                                                    (
+                                                                                        (op == "l.ult") ||
+                                                                                        (
+                                                                                            (op == "l.ule") ||
+                                                                                            (
+                                                                                                (op == "l.ugt") ||
+                                                                                                ((op == "l.uge") || ((op == "l.zext") || ((op == "l.sext") || (op == "l.trunc"))))
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
     )
 }
 

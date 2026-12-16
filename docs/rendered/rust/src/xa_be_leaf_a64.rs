@@ -2794,19 +2794,24 @@ pub fn xa_be_a64_leaf_emit_tramp3(c_sym: Val, params0: Val, cl: Val, general: Va
     xa_rev_prepend(entry, xa_append_fast(cl[1], cons(vec![sym("lbl"), slow], tail(general))))
 }
 
-/// Build AArch64 `xa_lf_fast_<c-sym>` MIR: tail branch (<= 6 args) or framed packer for 7 (64B), 9 (80B), 12 (96B).
+/// Build AArch64 `xa_lf_fast_<c-sym>` MIR: tail branch (<= 6 args) or framed packer for 7/8 (64B), 9 (80B), 11/12 (96B).
 // local
 fn xa_be_a64_leaf_zc_fast_body(c_sym: Val, rt_zc_sym: Val, nparams: Val) -> Val {
     if (nparams <= 6) {
         vec![vec![sym("lbl"), xa_be_leaf_fast_lbl(c_sym)], vec![sym("b"), rt_zc_sym]]
     } else {
-        let fsz = (if (nparams == 7) { 64 } else { (if (nparams == 9) { 80 } else { 96 }) });
+        let fsz = (if ((nparams == 7) || (nparams == 8)) { 64 } else { (if (nparams == 9) { 80 } else { 96 }) });
         let d = xa_be_leaf_mk_desc("aarch64", "aapcs64", true, None, None, fsz, None);
         let pack = (if (nparams == 7) { vec![
             vec![sym("stp-off"), 0, 1, 31, 0],
             vec![sym("stp-off"), 2, 3, 31, 2],
             vec![sym("stp-off"), 4, 5, 31, 4],
             vec![sym("str-x"), 6, 31, 48]
+        ] } else { (if (nparams == 8) { vec![
+            vec![sym("stp-off"), 0, 1, 31, 0],
+            vec![sym("stp-off"), 2, 3, 31, 2],
+            vec![sym("stp-off"), 4, 5, 31, 4],
+            vec![sym("stp-off"), 6, 7, 31, 6]
         ] } else { (if (nparams == 9) { vec![
             vec![sym("stp-off"), 0, 1, 31, 0],
             vec![sym("stp-off"), 2, 3, 31, 2],
@@ -2814,6 +2819,15 @@ fn xa_be_a64_leaf_zc_fast_body(c_sym: Val, rt_zc_sym: Val, nparams: Val) -> Val 
             vec![sym("stp-off"), 6, 7, 31, 6],
             vec![sym("ldr-x"), 9, 29, 16],
             vec![sym("str-x"), 9, 31, 64]
+        ] } else { (if (nparams == 11) { vec![
+            vec![sym("stp-off"), 0, 1, 31, 0],
+            vec![sym("stp-off"), 2, 3, 31, 2],
+            vec![sym("stp-off"), 4, 5, 31, 4],
+            vec![sym("stp-off"), 6, 7, 31, 6],
+            vec![sym("ldp-off"), 9, 10, 29, 2],
+            vec![sym("ldr-x"), 11, 29, 32],
+            vec![sym("stp-off"), 9, 10, 31, 8],
+            vec![sym("stp-off"), 11, 31, 31, 10]
         ] } else { vec![
             vec![sym("stp-off"), 0, 1, 31, 0],
             vec![sym("stp-off"), 2, 3, 31, 2],
@@ -2823,7 +2837,7 @@ fn xa_be_a64_leaf_zc_fast_body(c_sym: Val, rt_zc_sym: Val, nparams: Val) -> Val 
             vec![sym("ldp-off"), 11, 12, 29, 4],
             vec![sym("stp-off"), 9, 10, 31, 8],
             vec![sym("stp-off"), 11, 12, 31, 10]
-        ] }) });
+        ] }) }) }) });
         cons(
             vec![sym("lbl"), xa_be_leaf_fast_lbl(c_sym)],
             xa_append_fast(

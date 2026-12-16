@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 66 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 67 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -570,13 +570,35 @@ export function xaAirM4bTmplDataIns(lut: unknown, s: unknown, i: unknown, j: unk
   }
 }
 
+/** Emit consecutive 8-byte little-endian signed i64 words from raw byte string `b[p..n)` as `(46 v)` data items. */
+// local
+function xaAirM4bTmplEmitQs(b: unknown, p: unknown, n: unknown, mod: unknown): unknown {
+  if ((p >= n)) {
+    return mod;
+  } else {
+    const lo = (al_at(b, p) + (256n * (al_at(b, al_wrap((p + 1n))) + (256n * (al_at(b, al_wrap((p + 2n))) + (256n * al_at(b, al_wrap((p + 3n)))))))));
+    const b7 = al_at(b, al_wrap((p + 7n)));
+    const hi = (al_at(b, al_wrap((p + 4n))) + (256n * (al_at(b, al_wrap((p + 5n))) + (256n * (al_at(b, al_wrap((p + 6n))) + (256n * ((b7 >= 128n) ? al_wrap((b7 - 256n)) : b7)))))));
+    return xaAirM4bTmplEmitQs(b, al_wrap((p + 8n)), n, xaCmodEmitData([46n, (lo + (hi * 4294967296n))], mod));
+  }
+}
+
 /** Append a record's static data items to the module in order, as the live compile does. Returns (i . mod). */
 export function xaAirM4bTmplData(lut: unknown, s: unknown, i: unknown, end: unknown, dict_2: unknown, labels: unknown, mod: unknown): unknown {
   if (((i >= end) || (!(al_at(s, i) === 46n)))) {
     return cons(i, mod);
   } else {
     const j = xaAirM4bTmplTokEnd(s, i, end);
-    return xaAirM4bTmplData(lut, s, al_wrap((j + 1n)), end, dict_2, labels, xaCmodEmitData(xaAirM4bTmplDataIns(lut, s, i, j, dict_2, labels), mod));
+    if (((al_wrap((i + 1n)) < j) && (al_at(s, al_wrap((i + 1n))) === 81n))) {
+      const b = xaAirM4bTmplBytes(lut, s, al_wrap((i + 2n)), j);
+      if ((!((al_len(b) & 7n) === 0n))) {
+        return xaAirM4bTmplCorrupt();
+      } else {
+        return xaAirM4bTmplData(lut, s, al_wrap((j + 1n)), end, dict_2, labels, xaAirM4bTmplEmitQs(b, 0n, al_len(b), mod));
+      }
+    } else {
+      return xaAirM4bTmplData(lut, s, al_wrap((j + 1n)), end, dict_2, labels, xaCmodEmitData(xaAirM4bTmplDataIns(lut, s, i, j, dict_2, labels), mod));
+    }
   }
 }
 

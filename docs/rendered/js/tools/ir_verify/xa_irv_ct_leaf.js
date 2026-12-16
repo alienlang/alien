@@ -709,7 +709,16 @@ function xclStorePol(st, ea, w, v, sp, pol) {
         (pk === 6n)
           ? (
             al_truthy(exact)
-              ? (al_bool((w === 8n)) && (al_bool((v === 14n)) && al_bool((xclRv(st, 84n) === 0n))))
+              ? (
+                al_bool((w === 8n)) &&
+                (
+                  al_bool((v === 14n)) &&
+                  (
+                    al_bool((xclRv(st, 84n) === 0n)) &&
+                    (al_bool((!(xclK(sp) === 5n))) || al_bool((al_wrap((lo - xclSplo(sp))) > 32n)))
+                  )
+                )
+              )
               : null
           )
           : null
@@ -1794,7 +1803,14 @@ function xclRet(cx, i, st) {
     ((pk === 5n) || (pk === 6n))
       ? (
         (al_len(pol) > 2n)
-          ? ((!(al_at(pol, 2n) === null)) ? xavStrEndsWithP(nth(2n, al_at(pol, 2n)), "-open") : null)
+          ? (
+            (!(al_at(pol, 2n) === null))
+              ? (() => {
+                const enm = nth(2n, al_at(pol, 2n));
+                return al_or(xavStrEndsWithP(enm, "-open"), () => xavStrEndsWithP(enm, "-open-noclobb"));
+              })()
+              : null
+          )
           : null
       )
       : null
@@ -2060,7 +2076,8 @@ function xclPolicy(arch, name) {
         ["rt_aead_hw_probe", 0n, 0n],
         ["rt_sha512_hw_probe", 0n, 0n],
         ["rt_pqc_hw_probe", 0n, 0n],
-        ["rt_aead_aes128_ecb_hw", 1n, 0n, [1n, 2n, 3n, 4n, 9n]],
+        ["rt_aead_aes128_ecb_hw", 1n, 0n, [1n, 2n, 3n, 4n, 9n, 14n]],
+        ["rt_aead_aes256_ecb_hw", 1n, 0n, [1n, 2n, 3n, 4n, 5n, 6n, 7n, 8n, 9n, 14n]],
         ["rt_aead_aes_ecb_hw", 1n, 0n, [1n, 2n, 3n, 4n, 5n, 6n, 7n, 8n, 9n]],
         ["rt_aead_aes128_cbcmac_hw", 1n, 0n, [1n, 2n, 3n, 4n, 9n]],
         ["rt_aead_aes128_ctr_hw", 1n, 0n, [1n, 2n, 3n, 4n, 9n, 13n, 14n]],
@@ -2093,6 +2110,7 @@ function xclPolicy(arch, name) {
         ["rt_sha512_hw_probe", 0n, 0n],
         ["rt_pqc_hw_probe", 0n, 0n],
         ["rt_aead_aes128_ecb_hw", 1n, 0n],
+        ["rt_aead_aes256_ecb_hw", 1n, 0n],
         ["rt_aead_aes_ecb_hw", 1n, 0n],
         ["rt_aead_aes128_cbcmac_hw", 1n, 0n],
         ["rt_aead_aes128_ctr_hw", 1n, 0n],
@@ -2100,6 +2118,8 @@ function xclPolicy(arch, name) {
         ["rt_aead_chacha20_xor_hw", 1n, 0n, [0n, 1n, 2n, 6n, 7n, 8n, 9n, 10n, 11n, 80n], sym("cc-xor")],
         ["rt_aead_aes128_gcm_hw", 1n, 1n],
         ["rt_aead_aes256_gcm_hw", 1n, 1n],
+        ["rt_aead_aes128_gcm_fast_hw", 1n, 1n],
+        ["rt_aead_aes256_gcm_fast_hw", 1n, 1n],
         ["rt_aead_chacha20_avx2", 1n, 1n],
         ["rt_aead_chacha20_avx512", 1n, 1n],
         ["rt_aead_aes256_gcm_siv_hw", 1n, 1n],
@@ -2162,6 +2182,7 @@ function xclKnownLeaves(arch) {
           "rt_sha512_hw_probe",
           "rt_pqc_hw_probe",
           "rt_aead_aes128_ecb_hw",
+          "rt_aead_aes256_ecb_hw",
           "rt_aead_aes_ecb_hw",
           "rt_aead_aes128_cbcmac_hw",
           "rt_aead_aes128_ctr_hw",
@@ -2183,6 +2204,7 @@ function xclKnownLeaves(arch) {
             "rt_sha512_hw_probe",
             "rt_pqc_hw_probe",
             "rt_aead_aes128_ecb_hw",
+            "rt_aead_aes256_ecb_hw",
             "rt_aead_aes_ecb_hw",
             "rt_aead_aes128_cbcmac_hw",
             "rt_aead_aes128_ctr_hw",
@@ -2190,6 +2212,8 @@ function xclKnownLeaves(arch) {
             "rt_aead_chacha20_xor_hw",
             "rt_aead_aes128_gcm_hw",
             "rt_aead_aes256_gcm_hw",
+            "rt_aead_aes128_gcm_fast_hw",
+            "rt_aead_aes256_gcm_fast_hw",
             "rt_aead_chacha20_avx2",
             "rt_aead_chacha20_avx512",
             "rt_aead_aes256_gcm_siv_hw",

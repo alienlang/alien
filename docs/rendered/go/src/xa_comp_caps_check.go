@@ -1214,7 +1214,9 @@ func xaUqRoUpdIdx(hn any, argc any) any {
 			))) ||
 		(alEqual(argc, 6) && alTruthy(xaStrIn(hn, "u8-vec-lut256", "u8-vec-swizzle4"))) ||
 		(alEqual(argc, 5) &&
-			alTruthy(xaStrIn(hn, "u8-vec-copy", "i32-vec-jpeg-idct8x8", "i32-vec-cms3-add")))) {
+			alTruthy(xaStrIn(hn, "u8-vec-copy", "i32-vec-jpeg-idct8x8", "i32-vec-cms3-add"))) ||
+		(alEqual(argc, 4) &&
+			alTruthy(xaStrIn(hn, "secret-slot-aes128-ecb-into", "secret-slot-aes256-ecb-into")))) {
 		return 0
 	} else if (alEqual(argc, 7) && alEqual(hn, "f32-vec-dot-rows")) {
 		return 6
@@ -1278,6 +1280,8 @@ func xaUqRoUpdBorrows(hn any, ro any, targ any, env any) any {
 			"i64-vec-jpeg-fdct8x8",
 			"secret-slot-aead-seal-into",
 			"secret-slot-aead-open-into",
+			"secret-slot-aes128-ecb-into",
+			"secret-slot-aes256-ecb-into",
 			"secret-slot-quic-1rtt-seal-into",
 			"secret-slot-quic-1rtt-open-into",
 			"i32-vec-argon2-fill-block",

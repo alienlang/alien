@@ -237,50 +237,64 @@ enum AcrTlsCrypto {
         }
     }
 
-    /// Expand up to 255 hash blocks as required by RFC 5869 (SHA-256 hl=32 or SHA-384 hl=48).
+    /// Expand up to 255 hash blocks as required by RFC 5869 (stack-only native path for SHA-256, CT strbuf for SHA-384).
     private static func hkdfExpandH(_ hl: Int64, _ prk: String, _ info: String, _ length: Int64) -> String {
         if !(hl == 32 || hl == 48) {
             fatalError("Invalid HKDF hash length")
         } else if (length < 0 || length > (255 * hl)) {
             fatalError("Invalid HKDF output length")
+        } else if hl == 32 {
+            return bytesHkdfSha256Expand(prk, info, length)
         } else {
             return hkdfExpandLoop(hl, hl, prk, info, length, 0, 1, "", strbufNew(length))
         }
     }
 
-    /// Expand up to 255 SHA-256 blocks as required by RFC 5869.
+    /// Expand up to 255 SHA-256 blocks as required by RFC 5869 (stack-only native kernel).
     static func hkdfExpandImpl(_ prk: String, _ info: String, _ length: Int64) -> String {
-        return hkdfExpandH(32, prk, info, length)
+        if (length < 0 || length > 8160) {
+            fatalError("Invalid HKDF output length")
+        } else {
+            return bytesHkdfSha256Expand(prk, info, length)
+        }
     }
 
     /// Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding, with the hl-byte hash.
     static func hkdfExpandLabelH(_ hl: Int64, _ secret: String, _ label: String, _ context: String, _ length: Int64) -> String {
         if !(hl == 32 || hl == 48) {
             fatalError("Invalid HKDF hash length")
+        } else if (label == "" ||
+            Int64(label.count) > 249 ||
+            Int64(context.count) > 255 ||
+            length < 0 ||
+            length > (255 * hl)) {
+            fatalError("Invalid TLS HKDF label or length")
+        } else if hl == 32 {
+            return bytesHkdfSha256ExpandLabel(secret, label, context, length)
         } else {
             let tlsLabel = "tls13 " + label
-            if (label == "" ||
-                Int64(tlsLabel.count) > 255 ||
-                Int64(context.count) > 255 ||
-                length < 0 ||
-                length > (255 * hl)) {
-                fatalError("Invalid TLS HKDF label or length")
-            } else {
-                let ib: Strbuf = strbufNew(4 + (Int64(tlsLabel.count) + Int64(context.count))) // !unique
-                let ib_2: Strbuf = strbufPushByteBang(ib, (length >> 8) & 255) // !unique
-                let ib_3: Strbuf = strbufPushByteBang(ib_2, length & 255) // !unique
-                let ib_4: Strbuf = strbufPushByteBang(ib_3, Int64(tlsLabel.count)) // !unique
-                let ib_5: Strbuf = strbufPushStrBang(ib_4, tlsLabel) // !unique
-                let ib_6: Strbuf = strbufPushByteBang(ib_5, Int64(context.count)) // !unique
-                let ib_7: Strbuf = strbufPushStrBang(ib_6, context) // !unique
-                return hkdfExpandH(hl, secret, strbufToStr(ib_7), length)
-            }
+            let ib: Strbuf = strbufNew(4 + (Int64(tlsLabel.count) + Int64(context.count))) // !unique
+            let ib_2: Strbuf = strbufPushByteBang(ib, (length >> 8) & 255) // !unique
+            let ib_3: Strbuf = strbufPushByteBang(ib_2, length & 255) // !unique
+            let ib_4: Strbuf = strbufPushByteBang(ib_3, Int64(tlsLabel.count)) // !unique
+            let ib_5: Strbuf = strbufPushStrBang(ib_4, tlsLabel) // !unique
+            let ib_6: Strbuf = strbufPushByteBang(ib_5, Int64(context.count)) // !unique
+            let ib_7: Strbuf = strbufPushStrBang(ib_6, context) // !unique
+            return hkdfExpandH(hl, secret, strbufToStr(ib_7), length)
         }
     }
 
-    /// Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding (SHA-256).
+    /// Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding (SHA-256, zero intermediate allocs).
     static func hkdfExpandLabelImpl(_ secret: String, _ label: String, _ context: String, _ length: Int64) -> String {
-        return hkdfExpandLabelH(32, secret, label, context, length)
+        if (label == "" ||
+            Int64(label.count) > 249 ||
+            Int64(context.count) > 255 ||
+            length < 0 ||
+            length > 8160) {
+            fatalError("Invalid TLS HKDF label or length")
+        } else {
+            return bytesHkdfSha256ExpandLabel(secret, label, context, length)
+        }
     }
 
     /// Derive-Secret(secret, label, messages) for the hl-byte hash.

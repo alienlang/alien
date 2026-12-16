@@ -1,38 +1,24 @@
 % [Alien pure view (erlang) | 91 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w1d_aead_data/0, xa_air_rt_w1d_keccak_data/0, xa_air_rt_w1d_aes_bp_sbox/4, xa_air_rt_w1d_aes_sr/1, xa_air_rt_w1d_aes_isr/1, xa_air_rt_w1d_aes_rr1/1, xa_air_rt_w1d_aes_rr2/1, xa_air_rt_w1d_kk_rc_halves/0, xa_air_rt_w1d_kk_rc_bytes/2, xa_air_rt_w1d_kk_rho/0, xa_air_rt_w1d_kk_v/2, xa_air_rt_w1d_kk_rotl/2, xa_air_rt_w1d_kk_loads/2, xa_air_rt_w1d_kk_stores/2, xa_air_rt_w1d_kk_theta/3, xa_air_rt_w1d_kk_rhopi/3, xa_air_rt_w1d_kk_chi/2, xa_air_rt_w1d_keccak_f1600_routine/0, xa_air_rt_w1d_keccak_routines/0, xa_air_rt_w1d_pq_mldsa_zetas/0, xa_air_rt_w1d_pq_mlkem_zetas/0, xa_air_rt_w1d_pq_i32_bytes/2, xa_air_rt_w1d_pq_aux4/5, xa_air_rt_w1d_pq_zs/3, xa_air_rt_w1d_pq_aux_tbl/5, xa_air_rt_w1d_pq_aux_vals/0, xa_air_rt_w1d_pq_mul_zetas/3, xa_air_rt_w1d_pq_data/0, xa_air_rt_w1d_pq_ntt_routines/0, xa_air_rt_w1d_sha512_k_halves/0, xa_air_rt_w1d_sha512_iv_halves/0, xa_air_rt_w1d_sha384_iv_halves/0, xa_air_rt_w1d_sha512_data/0, xa_air_rt_w1d_rotr64/2, xa_air_rt_w1d_sha512_round_form/2, xa_air_rt_w1d_sha512_rounds/3, xa_air_rt_w1d_sha512_block_routine/0, xa_air_rt_w1d_sha512_routines/0, xa_air_rt_w1d_ecc_data/0, xa_air_rt_w1d_ecc_routines/0, xa_air_rt_w1d_aead_stubs_for/1, xa_air_rt_w1d_aead_nonx64_stubs/0, xa_air_rt_w1d_aead_a64_stubs/0, xa_air_rt_w1d_aead_routines/0, xa_air_rt_w1d_aead_routines_lazy/0]).
+-export([xa_air_rt_w1d_aead_base_data/0, xa_air_rt_w1d_aead_data/0, xa_air_rt_w1d_keccak_data/0, xa_air_rt_w1d_aes_bp_sbox/4, xa_air_rt_w1d_aes_sr/1, xa_air_rt_w1d_aes_isr/1, xa_air_rt_w1d_aes_rr1/1, xa_air_rt_w1d_aes_rr2/1, xa_air_rt_w1d_kk_rc_halves/0, xa_air_rt_w1d_kk_rc_bytes/2, xa_air_rt_w1d_kk_rho/0, xa_air_rt_w1d_kk_v/2, xa_air_rt_w1d_kk_rotl/2, xa_air_rt_w1d_kk_loads/2, xa_air_rt_w1d_kk_stores/2, xa_air_rt_w1d_kk_theta/3, xa_air_rt_w1d_kk_rhopi/3, xa_air_rt_w1d_kk_chi/2, xa_air_rt_w1d_keccak_f1600_routine/0, xa_air_rt_w1d_keccak_routines/0, xa_air_rt_w1d_pq_mldsa_zetas/0, xa_air_rt_w1d_pq_mlkem_zetas/0, xa_air_rt_w1d_pq_i32_bytes/2, xa_air_rt_w1d_pq_aux4/5, xa_air_rt_w1d_pq_zs/3, xa_air_rt_w1d_pq_aux_tbl/5, xa_air_rt_w1d_pq_aux_vals/0, xa_air_rt_w1d_pq_mul_zetas/3, xa_air_rt_w1d_pq_data/0, xa_air_rt_w1d_pq_ntt_routines/0, xa_air_rt_w1d_sha512_k_halves/0, xa_air_rt_w1d_sha512_iv_halves/0, xa_air_rt_w1d_sha384_iv_halves/0, xa_air_rt_w1d_sha512_data/0, xa_air_rt_w1d_rotr64/2, xa_air_rt_w1d_sha512_block_routine/0, xa_air_rt_w1d_sha512_routines/0, xa_air_rt_w1d_ecc_data/0, xa_air_rt_w1d_ecc_routines/0, xa_air_rt_w1d_aead_stubs_for/1, xa_air_rt_w1d_aead_nonx64_stubs/0, xa_air_rt_w1d_aead_a64_stubs/0, xa_air_rt_w1d_aead_routines/0, xa_air_rt_w1d_aead_routines_lazy/0]).
 
 %% Data definitions for AEAD, Keccak and SHA-512: lazy CPUID flag words, public AES Rcon, Keccak iota constants,
 %% SHA-512 round constants and initial values, and error strings.
+%% Core AEAD/AES-ECB/CBC/CTR static data shared by `xa-air-rt-w1d-aead-data` and lazy MIR data selection.
+xa_air_rt_w1d_aead_base_data() ->
+    Da0 = [[data, "rt_d_aead_hw_flags", "raw", [0, 0, 0, 0, 0, 0, 0, 0]]],
+    Ds1 = "rt_d_aead_no_hw\tALIEN_NO_HW_AEAD|rt_d_a64_sha2\tALIEN_A64_SHA2|",
+    Da1 = xa_air_rt_parse_str_data_rev(Ds1, 0, al_len(Ds1), Da0),
+    Da2 = al_cons([data, "rt_d_sha_hw_probed", "raw", [0, 0, 0, 0, 0, 0, 0, 0]], Da1),
+    Ds3 = "rt_d_aead_bad_key\tAEAD: invalid key length\n|rt_d_aead_bad_nonce\tAEAD: invalid nonce length\n|rt_d_aead_bad_blk\tAES-128-ECB: block must be 16 bytes\n|rt_d_aes256_ecb_bad_key\tAES-256-ECB: key must be 32 bytes\n|rt_d_aes256_ecb_bad_blk\tAES-256-ECB: block must be 16 bytes\n|rt_d_aes128_dec_bad_key\tAES-128-ECB-decrypt: key must be 16 bytes\n|rt_d_aes128_dec_bad_blk\tAES-128-ECB-decrypt: block must be 16 bytes\n|rt_d_aes256_dec_bad_key\tAES-256-ECB-decrypt: key must be 32 bytes\n|rt_d_aes256_dec_bad_blk\tAES-256-ECB-decrypt: block must be 16 bytes\n|rt_d_aes128_cbc_bad_key\tAES-128-CBC-MAC: key must be 16 bytes\n|rt_d_aes128_cbc_bad_iv\tAES-128-CBC-MAC: iv must be 16 bytes\n|rt_d_aes128_cbc_bad_blks\tAES-128-CBC-MAC: blocks length must be a multiple of 16 bytes\n|rt_d_aes128_ctr_bad_key\tAES-128-CTR32BE: key must be 16 bytes\n|rt_d_aes128_ctr_bad_iv\tAES-128-CTR32BE: iv must be 16 bytes\n|rt_d_aead_too_long\tAEAD: plaintext exceeds the per-nonce length limit\n|",
+    _Th1 = Da2,
+    _Th2 = xa_air_rt_parse_str_data_rev(Ds3, 0, al_len(Ds3), _Th1),
+    _Th3 = al_cons([data, "rt_d_aes_rcon", "raw", [1, 2, 4, 8, 16, 32, 64, 128, 27, 54, 0, 0, 0, 0, 0, 0]], _Th2),
+    lists:reverse(_Th3).
+
 xa_air_rt_w1d_aead_data() ->
     xa_append_fast(
-        [
-            [data, "rt_d_aead_hw_flags", "raw", [0, 0, 0, 0, 0, 0, 0, 0]],
-            [data, "rt_d_aead_no_hw", "string", "ALIEN_NO_HW_AEAD"],
-            [data, "rt_d_a64_sha2", "string", "ALIEN_A64_SHA2"],
-            [data, "rt_d_sha_hw_probed", "raw", [0, 0, 0, 0, 0, 0, 0, 0]],
-            [data, "rt_d_aead_bad_key", "string", "AEAD: invalid key length\n"],
-            [data, "rt_d_aead_bad_nonce", "string", "AEAD: invalid nonce length\n"],
-            [data, "rt_d_aead_bad_blk", "string", "AES-128-ECB: block must be 16 bytes\n"],
-            [data, "rt_d_aes256_ecb_bad_key", "string", "AES-256-ECB: key must be 32 bytes\n"],
-            [data, "rt_d_aes256_ecb_bad_blk", "string", "AES-256-ECB: block must be 16 bytes\n"],
-            [data, "rt_d_aes128_dec_bad_key", "string", "AES-128-ECB-decrypt: key must be 16 bytes\n"],
-            [data, "rt_d_aes128_dec_bad_blk", "string", "AES-128-ECB-decrypt: block must be 16 bytes\n"],
-            [data, "rt_d_aes256_dec_bad_key", "string", "AES-256-ECB-decrypt: key must be 32 bytes\n"],
-            [data, "rt_d_aes256_dec_bad_blk", "string", "AES-256-ECB-decrypt: block must be 16 bytes\n"],
-            [data, "rt_d_aes128_cbc_bad_key", "string", "AES-128-CBC-MAC: key must be 16 bytes\n"],
-            [data, "rt_d_aes128_cbc_bad_iv", "string", "AES-128-CBC-MAC: iv must be 16 bytes\n"],
-            [
-                data,
-                "rt_d_aes128_cbc_bad_blks",
-                "string",
-                "AES-128-CBC-MAC: blocks length must be a multiple of 16 bytes\n"
-            ],
-            [data, "rt_d_aes128_ctr_bad_key", "string", "AES-128-CTR32BE: key must be 16 bytes\n"],
-            [data, "rt_d_aes128_ctr_bad_iv", "string", "AES-128-CTR32BE: iv must be 16 bytes\n"],
-            [data, "rt_d_aead_too_long", "string", "AEAD: plaintext exceeds the per-nonce length limit\n"],
-            [data, "rt_d_aes_rcon", "raw", [1, 2, 4, 8, 16, 32, 64, 128, 27, 54, 0, 0, 0, 0, 0, 0]]
-        ],
+        xa_air_rt_w1d_aead_base_data(),
         xa_append_fast(
             xa_air_rt_w1d_keccak_data(),
             xa_append_fast(
@@ -278,6 +264,47 @@ xa_air_rt_w1d_aes_rr1(P) ->
 xa_air_rt_w1d_aes_rr2(P) ->
     ['or', ['and', [shr, P, 8], 71777214294589695], ['and', [shl, P, 8], -71777214294589696]].
 
+%% Shared constant-time bitsliced Boyar-Peralta AES S-box over 8 bit-planes in `pl[0..56]` with XNOR mask `m`.
+% local
+xa_air_rt_w1d_aes_bp_sbox_routine() ->
+    [
+        routine,
+        "rt_w1d_aes_bp_sbox_planes",
+        [[pl, ptr], [m, i64]],
+        '->',
+        nil,
+        [attrs, noguard, 'no-tc', noinline],
+        [
+            'let',
+            [
+                [p0, i64, [load, i64, pl, 0]],
+                [p1, i64, [load, i64, pl, 8]],
+                [p2, i64, [load, i64, pl, 16]],
+                [p3, i64, [load, i64, pl, 24]],
+                [p4, i64, [load, i64, pl, 32]],
+                [p5, i64, [load, i64, pl, 40]],
+                [p6, i64, [load, i64, pl, 48]],
+                [p7, i64, [load, i64, pl, 56]]
+            ],
+            xa_air_rt_w1d_aes_bp_sbox(
+                m,
+                [p0, p1, p2, p3, p4, p5, p6, p7],
+                [s0, s1, s2, s3, s4, s5, s6, s7],
+                [
+                    progn,
+                    [store, i64, pl, 0, s0],
+                    [store, i64, pl, 8, s1],
+                    [store, i64, pl, 16, s2],
+                    [store, i64, pl, 24, s3],
+                    [store, i64, pl, 32, s4],
+                    [store, i64, pl, 40, s5],
+                    [store, i64, pl, 48, s6],
+                    [store, i64, pl, 56, s7]
+                ]
+            )
+        ]
+    ].
+
 %% Generated routine `rt_w1d_aes_sub_bytes(x)`: constant-time bitsliced Boyar-Peralta S-box over 8 byte lanes.
 % local
 xa_air_rt_w1d_aes_sub_bytes_routine() ->
@@ -289,31 +316,50 @@ xa_air_rt_w1d_aes_sub_bytes_routine() ->
         [i64],
         [attrs, noguard, 'no-tc'],
         [
-            'let*',
+            'let',
+            [[pl, ptr, [alloca, 64]], [m, i64, 72340172838076673]],
             [
-                [m, i64, 72340172838076673],
-                [p0, i64, ['and', x, m]],
-                [p1, i64, ['and', [shr, x, 1], m]],
-                [p2, i64, ['and', [shr, x, 2], m]],
-                [p3, i64, ['and', [shr, x, 3], m]],
-                [p4, i64, ['and', [shr, x, 4], m]],
-                [p5, i64, ['and', [shr, x, 5], m]],
-                [p6, i64, ['and', [shr, x, 6], m]],
-                [p7, i64, ['and', [shr, x, 7], m]]
+                '$x3',
+                pl,
+                0,
+                ['and', x, m],
+                8,
+                ['and', [shr, x, 1], m],
+                16,
+                ['and', [shr, x, 2], m],
+                24,
+                ['and', [shr, x, 3], m],
+                32,
+                ['and', [shr, x, 4], m],
+                40,
+                ['and', [shr, x, 5], m],
+                48,
+                ['and', [shr, x, 6], m],
+                56,
+                ['and', [shr, x, 7], m]
             ],
-            xa_air_rt_w1d_aes_bp_sbox(
-                m,
-                [p0, p1, p2, p3, p4, p5, p6, p7],
-                [s0, s1, s2, s3, s4, s5, s6, s7],
+            ['call-void', "rt_w1d_aes_bp_sbox_planes", pl, m],
+            [
+                '$x9',
                 [
-                    ret,
+                    res,
                     [
                         'or',
-                        ['or', ['or', s0, [shl, s1, 1]], ['or', [shl, s2, 2], [shl, s3, 3]]],
-                        ['or', ['or', [shl, s4, 4], [shl, s5, 5]], ['or', [shl, s6, 6], [shl, s7, 7]]]
+                        [
+                            'or',
+                            ['or', [load, i64, pl, 0], [shl, [load, i64, pl, 8], 1]],
+                            ['or', [shl, [load, i64, pl, 16], 2], [shl, [load, i64, pl, 24], 3]]
+                        ],
+                        [
+                            'or',
+                            ['or', [shl, [load, i64, pl, 32], 4], [shl, [load, i64, pl, 40], 5]],
+                            ['or', [shl, [load, i64, pl, 48], 6], [shl, [load, i64, pl, 56], 7]]
+                        ]
                     ]
-                ]
-            )
+                ],
+                ['call-void', "rt_w1d_aead_zero_buf", pl, 64],
+                [ret, res]
+            ]
         ]
     ].
 
@@ -329,143 +375,146 @@ xa_air_rt_w1d_aes_enc_planes_routine() ->
         [attrs, noguard, 'no-tc'],
         [
             'let',
-            [
-                [p0, i64, ['xor', [load, i64, pl, 0], [load, i64, rkp, 0]]],
-                [p1, i64, ['xor', [load, i64, pl, 8], [load, i64, rkp, 8]]],
-                [p2, i64, ['xor', [load, i64, pl, 16], [load, i64, rkp, 16]]],
-                [p3, i64, ['xor', [load, i64, pl, 24], [load, i64, rkp, 24]]],
-                [p4, i64, ['xor', [load, i64, pl, 32], [load, i64, rkp, 32]]],
-                [p5, i64, ['xor', [load, i64, pl, 40], [load, i64, rkp, 40]]],
-                [p6, i64, ['xor', [load, i64, pl, 48], [load, i64, rkp, 48]]],
-                [p7, i64, ['xor', [load, i64, pl, 56], [load, i64, rkp, 56]]],
-                [r, i64, 1]
-            ],
+            [[r, i64, 1]],
+            [store, i64, pl, 0, ['xor', [load, i64, pl, 0], [load, i64, rkp, 0]]],
+            [store, i64, pl, 8, ['xor', [load, i64, pl, 8], [load, i64, rkp, 8]]],
+            [store, i64, pl, 16, ['xor', [load, i64, pl, 16], [load, i64, rkp, 16]]],
+            [store, i64, pl, 24, ['xor', [load, i64, pl, 24], [load, i64, rkp, 24]]],
+            [store, i64, pl, 32, ['xor', [load, i64, pl, 32], [load, i64, rkp, 32]]],
+            [store, i64, pl, 40, ['xor', [load, i64, pl, 40], [load, i64, rkp, 40]]],
+            [store, i64, pl, 48, ['xor', [load, i64, pl, 48], [load, i64, rkp, 48]]],
+            [store, i64, pl, 56, ['xor', [load, i64, pl, 56], [load, i64, rkp, 56]]],
             [
                 while,
                 ['<=', r, nr],
+                ['call-void', "rt_w1d_aes_bp_sbox_planes", pl, -1],
                 [
-                    'let',
-                    [[ro, i64, [shl, r, 6]]],
-                    xa_air_rt_w1d_aes_bp_sbox(
-                        -1,
-                        [p0, p1, p2, p3, p4, p5, p6, p7],
-                        [s0, s1, s2, s3, s4, s5, s6, s7],
+                    'let*',
+                    [
+                        [ro, i64, [shl, r, 6]],
+                        [u0, i64, xa_air_rt_w1d_aes_sr([load, i64, pl, 0])],
+                        [u1, i64, xa_air_rt_w1d_aes_sr([load, i64, pl, 8])],
+                        [u2, i64, xa_air_rt_w1d_aes_sr([load, i64, pl, 16])],
+                        [u3, i64, xa_air_rt_w1d_aes_sr([load, i64, pl, 24])],
+                        [u4, i64, xa_air_rt_w1d_aes_sr([load, i64, pl, 32])],
+                        [u5, i64, xa_air_rt_w1d_aes_sr([load, i64, pl, 40])],
+                        [u6, i64, xa_air_rt_w1d_aes_sr([load, i64, pl, 48])],
+                        [u7, i64, xa_air_rt_w1d_aes_sr([load, i64, pl, 56])]
+                    ],
+                    [
+                        'if',
+                        ['<', r, nr],
                         [
                             'let*',
                             [
-                                [u0, i64, xa_air_rt_w1d_aes_sr(s0)],
-                                [u1, i64, xa_air_rt_w1d_aes_sr(s1)],
-                                [u2, i64, xa_air_rt_w1d_aes_sr(s2)],
-                                [u3, i64, xa_air_rt_w1d_aes_sr(s3)],
-                                [u4, i64, xa_air_rt_w1d_aes_sr(s4)],
-                                [u5, i64, xa_air_rt_w1d_aes_sr(s5)],
-                                [u6, i64, xa_air_rt_w1d_aes_sr(s6)],
-                                [u7, i64, xa_air_rt_w1d_aes_sr(s7)]
+                                [v0, i64, xa_air_rt_w1d_aes_rr1(u0)],
+                                [v1, i64, xa_air_rt_w1d_aes_rr1(u1)],
+                                [v2, i64, xa_air_rt_w1d_aes_rr1(u2)],
+                                [v3, i64, xa_air_rt_w1d_aes_rr1(u3)],
+                                [v4, i64, xa_air_rt_w1d_aes_rr1(u4)],
+                                [v5, i64, xa_air_rt_w1d_aes_rr1(u5)],
+                                [v6, i64, xa_air_rt_w1d_aes_rr1(u6)],
+                                [v7, i64, xa_air_rt_w1d_aes_rr1(u7)],
+                                [t0, i64, ['xor', u0, v0]],
+                                [t1, i64, ['xor', u1, v1]],
+                                [t2, i64, ['xor', u2, v2]],
+                                [t3, i64, ['xor', u3, v3]],
+                                [t4, i64, ['xor', u4, v4]],
+                                [t5, i64, ['xor', u5, v5]],
+                                [t6, i64, ['xor', u6, v6]],
+                                [t7, i64, ['xor', u7, v7]]
                             ],
                             [
-                                'if',
-                                ['<', r, nr],
+                                store,
+                                i64,
+                                pl,
+                                0,
+                                ['xor', ['xor', t7, v0], ['xor', xa_air_rt_w1d_aes_rr2(t0), [load, i64, rkp, ro]]]
+                            ],
+                            [
+                                store,
+                                i64,
+                                pl,
+                                8,
                                 [
-                                    'let*',
-                                    [
-                                        [v0, i64, xa_air_rt_w1d_aes_rr1(u0)],
-                                        [v1, i64, xa_air_rt_w1d_aes_rr1(u1)],
-                                        [v2, i64, xa_air_rt_w1d_aes_rr1(u2)],
-                                        [v3, i64, xa_air_rt_w1d_aes_rr1(u3)],
-                                        [v4, i64, xa_air_rt_w1d_aes_rr1(u4)],
-                                        [v5, i64, xa_air_rt_w1d_aes_rr1(u5)],
-                                        [v6, i64, xa_air_rt_w1d_aes_rr1(u6)],
-                                        [v7, i64, xa_air_rt_w1d_aes_rr1(u7)],
-                                        [t0, i64, ['xor', u0, v0]],
-                                        [t1, i64, ['xor', u1, v1]],
-                                        [t2, i64, ['xor', u2, v2]],
-                                        [t3, i64, ['xor', u3, v3]],
-                                        [t4, i64, ['xor', u4, v4]],
-                                        [t5, i64, ['xor', u5, v5]],
-                                        [t6, i64, ['xor', u6, v6]],
-                                        [t7, i64, ['xor', u7, v7]]
-                                    ],
-                                    ['set!', p0, ['xor', ['xor', t7, v0], ['xor', xa_air_rt_w1d_aes_rr2(t0), [load, i64, rkp, ro]]]],
-                                    [
-                                        'set!',
-                                        p1,
-                                        [
-                                            'xor',
-                                            ['xor', ['xor', t0, t7], v1],
-                                            ['xor', xa_air_rt_w1d_aes_rr2(t1), [load, i64, rkp, ['+', ro, 8]]]
-                                        ]
-                                    ],
-                                    [
-                                        'set!',
-                                        p2,
-                                        ['xor', ['xor', t1, v2], ['xor', xa_air_rt_w1d_aes_rr2(t2), [load, i64, rkp, ['+', ro, 16]]]]
-                                    ],
-                                    [
-                                        'set!',
-                                        p3,
-                                        [
-                                            'xor',
-                                            ['xor', ['xor', t2, t7], v3],
-                                            ['xor', xa_air_rt_w1d_aes_rr2(t3), [load, i64, rkp, ['+', ro, 24]]]
-                                        ]
-                                    ],
-                                    [
-                                        'set!',
-                                        p4,
-                                        [
-                                            'xor',
-                                            ['xor', ['xor', t3, t7], v4],
-                                            ['xor', xa_air_rt_w1d_aes_rr2(t4), [load, i64, rkp, ['+', ro, 32]]]
-                                        ]
-                                    ],
-                                    [
-                                        'set!',
-                                        p5,
-                                        ['xor', ['xor', t4, v5], ['xor', xa_air_rt_w1d_aes_rr2(t5), [load, i64, rkp, ['+', ro, 40]]]]
-                                    ],
-                                    [
-                                        'set!',
-                                        p6,
-                                        ['xor', ['xor', t5, v6], ['xor', xa_air_rt_w1d_aes_rr2(t6), [load, i64, rkp, ['+', ro, 48]]]]
-                                    ],
-                                    [
-                                        'set!',
-                                        p7,
-                                        ['xor', ['xor', t6, v7], ['xor', xa_air_rt_w1d_aes_rr2(t7), [load, i64, rkp, ['+', ro, 56]]]]
-                                    ]
-                                ],
-                                [
-                                    progn,
-                                    ['set!', p0, ['xor', u0, [load, i64, rkp, ro]]],
-                                    ['set!', p1, ['xor', u1, [load, i64, rkp, ['+', ro, 8]]]],
-                                    ['set!', p2, ['xor', u2, [load, i64, rkp, ['+', ro, 16]]]],
-                                    ['set!', p3, ['xor', u3, [load, i64, rkp, ['+', ro, 24]]]],
-                                    ['set!', p4, ['xor', u4, [load, i64, rkp, ['+', ro, 32]]]],
-                                    ['set!', p5, ['xor', u5, [load, i64, rkp, ['+', ro, 40]]]],
-                                    ['set!', p6, ['xor', u6, [load, i64, rkp, ['+', ro, 48]]]],
-                                    ['set!', p7, ['xor', u7, [load, i64, rkp, ['+', ro, 56]]]]
+                                    'xor',
+                                    ['xor', ['xor', t0, t7], v1],
+                                    ['xor', xa_air_rt_w1d_aes_rr2(t1), [load, i64, rkp, ['+', ro, 8]]]
                                 ]
+                            ],
+                            [
+                                store,
+                                i64,
+                                pl,
+                                16,
+                                ['xor', ['xor', t1, v2], ['xor', xa_air_rt_w1d_aes_rr2(t2), [load, i64, rkp, ['+', ro, 16]]]]
+                            ],
+                            [
+                                store,
+                                i64,
+                                pl,
+                                24,
+                                [
+                                    'xor',
+                                    ['xor', ['xor', t2, t7], v3],
+                                    ['xor', xa_air_rt_w1d_aes_rr2(t3), [load, i64, rkp, ['+', ro, 24]]]
+                                ]
+                            ],
+                            [
+                                store,
+                                i64,
+                                pl,
+                                32,
+                                [
+                                    'xor',
+                                    ['xor', ['xor', t3, t7], v4],
+                                    ['xor', xa_air_rt_w1d_aes_rr2(t4), [load, i64, rkp, ['+', ro, 32]]]
+                                ]
+                            ],
+                            [
+                                store,
+                                i64,
+                                pl,
+                                40,
+                                ['xor', ['xor', t4, v5], ['xor', xa_air_rt_w1d_aes_rr2(t5), [load, i64, rkp, ['+', ro, 40]]]]
+                            ],
+                            [
+                                store,
+                                i64,
+                                pl,
+                                48,
+                                ['xor', ['xor', t5, v6], ['xor', xa_air_rt_w1d_aes_rr2(t6), [load, i64, rkp, ['+', ro, 48]]]]
+                            ],
+                            [
+                                store,
+                                i64,
+                                pl,
+                                56,
+                                ['xor', ['xor', t6, v7], ['xor', xa_air_rt_w1d_aes_rr2(t7), [load, i64, rkp, ['+', ro, 56]]]]
                             ]
+                        ],
+                        [
+                            progn,
+                            [store, i64, pl, 0, ['xor', u0, [load, i64, rkp, ro]]],
+                            [store, i64, pl, 8, ['xor', u1, [load, i64, rkp, ['+', ro, 8]]]],
+                            [store, i64, pl, 16, ['xor', u2, [load, i64, rkp, ['+', ro, 16]]]],
+                            [store, i64, pl, 24, ['xor', u3, [load, i64, rkp, ['+', ro, 24]]]],
+                            [store, i64, pl, 32, ['xor', u4, [load, i64, rkp, ['+', ro, 32]]]],
+                            [store, i64, pl, 40, ['xor', u5, [load, i64, rkp, ['+', ro, 40]]]],
+                            [store, i64, pl, 48, ['xor', u6, [load, i64, rkp, ['+', ro, 48]]]],
+                            [store, i64, pl, 56, ['xor', u7, [load, i64, rkp, ['+', ro, 56]]]]
                         ]
-                    ),
-                    ['set!', r, ['+', r, 1]]
-                ]
-            ],
-            [store, i64, pl, 0, p0],
-            [store, i64, pl, 8, p1],
-            [store, i64, pl, 16, p2],
-            [store, i64, pl, 24, p3],
-            [store, i64, pl, 32, p4],
-            [store, i64, pl, 40, p5],
-            [store, i64, pl, 48, p6],
-            [store, i64, pl, 56, p7]
+                    ]
+                ],
+                ['set!', r, ['+', r, 1]]
+            ]
         ]
     ].
 
 %% Portable constant-time bitsliced AES-128/256 key expansion, plane pack/unpack, and single-block encryption.
 % local
 xa_air_rt_w1d_aead_aes_sw() ->
-    [xa_air_rt_w1d_aes_sub_bytes_routine() | al_cons(xa_air_rt_w1d_aes_enc_planes_routine(), [
+    [xa_air_rt_w1d_aes_bp_sbox_routine() | [xa_air_rt_w1d_aes_sub_bytes_routine() | al_cons(xa_air_rt_w1d_aes_enc_planes_routine(), [
     [
         routine,
         "rt_w1d_aes_zero_regs",
@@ -474,22 +523,36 @@ xa_air_rt_w1d_aead_aes_sw() ->
         [i64],
         [attrs, noguard, 'no-tc', noinline],
         [
-            'let*',
+            '$x8',
             [
-                [v0, i64, ['load-acq', i64, z, 0]],
-                [v1, i64, ['load-acq', i64, z, 8]],
-                [v2, i64, ['load-acq', i64, z, 16]],
-                [v3, i64, ['load-acq', i64, z, 24]],
-                [v4, i64, ['load-acq', i64, z, 32]],
-                [v5, i64, ['load-acq', i64, z, 40]],
-                [v6, i64, ['load-acq', i64, z, 48]],
-                [v7, i64, ['load-acq', i64, z, 56]],
-                [v8, i64, ['load-acq', i64, z, 64]],
-                [v9, i64, ['load-acq', i64, z, 72]],
-                [v10, i64, ['load-acq', i64, z, 80]],
-                [v11, i64, ['load-acq', i64, z, 88]],
-                [v12, i64, ['load-acq', i64, z, 96]],
-                [v13, i64, ['load-acq', i64, z, 104]]
+                v0,
+                ['load-acq', i64, z, 0],
+                v1,
+                ['load-acq', i64, z, 8],
+                v2,
+                ['load-acq', i64, z, 16],
+                v3,
+                ['load-acq', i64, z, 24],
+                v4,
+                ['load-acq', i64, z, 32],
+                v5,
+                ['load-acq', i64, z, 40],
+                v6,
+                ['load-acq', i64, z, 48],
+                v7,
+                ['load-acq', i64, z, 56],
+                v8,
+                ['load-acq', i64, z, 64],
+                v9,
+                ['load-acq', i64, z, 72],
+                v10,
+                ['load-acq', i64, z, 80],
+                v11,
+                ['load-acq', i64, z, 88],
+                v12,
+                ['load-acq', i64, z, 96],
+                v13,
+                ['load-acq', i64, z, 104]
             ],
             [
                 ret,
@@ -512,7 +575,7 @@ xa_air_rt_w1d_aead_aes_sw() ->
             'let',
             [[buf, ptr, [alloca, 3072]]],
             ['call-void', "rt_w1d_aead_zero_buf", buf, 3072],
-            ['let', [[z, i64, [call, "rt_w1d_aes_zero_regs", buf]]], ['set!', z, z]]
+            ['$x9', [z, [call, "rt_w1d_aes_zero_regs", buf]], ['set!', z, z]]
         ]
     ],
     [
@@ -527,20 +590,28 @@ xa_air_rt_w1d_aead_aes_sw() ->
             [[rc, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_aes_rcon"]]]]],
             [memcpy, rk, ['i64->ptr', kp], 16],
             [
-                'let',
-                [[r, i64, 0]],
+                '$x9',
+                [r, 0],
                 [
                     while,
                     ['<', r, 10],
                     [
                         'let*',
                         [
-                            [po, i64, ['*', r, 16]],
-                            [no, i64, ['+', po, 16]],
-                            [word, i64, [zext, i64, [load, i32, rk, ['+', po, 12]]]],
-                            [rot, i64, ['or', [shr, word, 8], [shl, word, 24]]],
-                            [sb, i64, [call, "rt_w1d_aes_sub_bytes", rot]],
-                            [first, i32, [trunc, i32, ['xor', sb, [zext, i64, [load, i8, rc, r]]]]],
+                            [
+                                '$x2',
+                                po,
+                                ['*', r, 16],
+                                no,
+                                ['+', po, 16],
+                                word,
+                                [zext, i64, [load, i32, rk, ['+', po, 12]]],
+                                rot,
+                                ['or', [shr, word, 8], [shl, word, 24]],
+                                sb,
+                                [call, "rt_w1d_aes_sub_bytes", rot]
+                            ],
+                            [first, i32, [trunc, i32, ['xor', sb, ['$x5', rc, r]]]],
                             [w0, i32, [trunc, i32, ['xor', [zext, i64, [load, i32, rk, po]], [zext, i64, first]]]],
                             [w1, i32, [trunc, i32, ['xor', [zext, i64, [load, i32, rk, ['+', po, 4]]], [zext, i64, w0]]]],
                             [w2, i32, [trunc, i32, ['xor', [zext, i64, [load, i32, rk, ['+', po, 8]]], [zext, i64, w1]]]],
@@ -551,7 +622,7 @@ xa_air_rt_w1d_aead_aes_sw() ->
                         [store, i32, rk, ['+', no, 8], w2],
                         [store, i32, rk, ['+', no, 12], w3]
                     ],
-                    ['set!', r, ['+', r, 1]]
+                    ['$x23', r, 1]
                 ]
             ]
         ]
@@ -568,26 +639,26 @@ xa_air_rt_w1d_aead_aes_sw() ->
             [[rc, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_aes_rcon"]]]]],
             [memcpy, rk, ['i64->ptr', kp], 32],
             [
-                'let',
-                [[i, i64, 8]],
+                '$x9',
+                [i, 8],
                 [
                     while,
                     ['<', i, 60],
                     [
-                        'let*',
+                        '$x8',
                         [
-                            [prev, i64, [zext, i64, [load, i32, rk, ['*', ['-', i, 1], 4]]]],
-                            [m, i64, ['and', i, 7]],
-                            [rot, i64, ['or', [shr, prev, 8], [shl, prev, 24]]],
+                            prev,
+                            [zext, i64, [load, i32, rk, ['*', ['-', i, 1], 4]]],
+                            m,
+                            ['and', i, 7],
+                            rot,
+                            ['or', [shr, prev, 8], [shl, prev, 24]],
+                            tw,
                             [
-                                tw,
-                                i64,
-                                [
-                                    'if',
-                                    ['==', m, 0],
-                                    ['xor', [call, "rt_w1d_aes_sub_bytes", rot], [zext, i64, [load, i8, rc, ['-', [shr, i, 3], 1]]]],
-                                    ['if', ['==', m, 4], [call, "rt_w1d_aes_sub_bytes", prev], prev]
-                                ]
+                                '$x13',
+                                m,
+                                ['xor', [call, "rt_w1d_aes_sub_bytes", rot], ['$x5', rc, ['-', [shr, i, 3], 1]]],
+                                ['if', ['==', m, 4], [call, "rt_w1d_aes_sub_bytes", prev], prev]
                             ]
                         ],
                         [
@@ -598,7 +669,7 @@ xa_air_rt_w1d_aead_aes_sw() ->
                             [trunc, i32, ['xor', [zext, i64, [load, i32, rk, ['*', ['-', i, 8], 4]]], tw]]
                         ]
                     ],
-                    ['set!', i, ['+', i, 1]]
+                    ['$x23', i, 1]
                 ]
             ]
         ]
@@ -614,77 +685,83 @@ xa_air_rt_w1d_aead_aes_sw() ->
             'let*',
             [
                 [p, ptr, ['i64->ptr', bp]],
-                [w0, i64, [zext, i64, [load, i32, p, 0]]],
-                [w1, i64, [zext, i64, [load, i32, p, 4]]],
-                [w2, i64, [zext, i64, [load, i32, p, 8]]],
-                [w3, i64, [zext, i64, [load, i32, p, 12]]],
-                [m, i64, 16843009],
-                [k, i64, 0]
+                [
+                    '$x2',
+                    w0,
+                    [zext, i64, [load, i32, p, 0]],
+                    w1,
+                    [zext, i64, [load, i32, p, 4]],
+                    w2,
+                    [zext, i64, [load, i32, p, 8]],
+                    w3,
+                    [zext, i64, [load, i32, p, 12]],
+                    m,
+                    16843009,
+                    k,
+                    0
+                ]
             ],
             [
                 while,
                 ['<', k, 8],
                 [
-                    'let*',
+                    '$x8',
                     [
+                        x,
                         [
-                            x,
-                            i64,
-                            [
-                                'or',
-                                ['or', ['and', [shr, w0, k], m], [shl, ['and', [shr, w1, k], m], 1]],
-                                ['or', [shl, ['and', [shr, w2, k], m], 2], [shl, ['and', [shr, w3, k], m], 3]]
-                            ]
+                            'or',
+                            ['or', ['and', [shr, w0, k], m], [shl, ['and', [shr, w1, k], m], 1]],
+                            ['or', [shl, ['and', [shr, w2, k], m], 2], [shl, ['and', [shr, w3, k], m], 3]]
                         ],
-                        [y, i64, ['and', ['or', x, [shr, x, 4]], 16711935]],
-                        [g, i64, ['and', ['or', y, [shr, y, 8]], 65535]],
-                        [o, i64, [shl, k, 3]]
+                        y,
+                        ['and', ['or', x, [shr, x, 4]], 16711935],
+                        g,
+                        ['and', ['or', y, [shr, y, 8]], 65535],
+                        o,
+                        [shl, k, 3]
                     ],
-                    [
-                        'if',
-                        ['==', sh, 0],
-                        [store, i64, pl, o, g],
-                        [store, i64, pl, o, ['or', [load, i64, pl, o], [shl, g, sh]]]
-                    ]
+                    ['$x13', sh, [store, i64, pl, o, g], [store, i64, pl, o, ['or', [load, i64, pl, o], [shl, g, sh]]]]
                 ],
-                ['set!', k, ['+', k, 1]]
+                ['$x23', k, 1]
             ]
         ]
     ],
     [
         routine,
         "rt_w1d_aes_unpack1",
-        [[pl, ptr], [sh, i64], [op, i64]],
+        [[pl, ptr], ['$x7', sh, op]],
         '->',
         nil,
         [attrs, noguard, 'no-tc'],
         [
             'let',
-            [
-                [dst, ptr, ['i64->ptr', op]],
-                [w0, i64, 0],
-                [w1, i64, 0],
-                [w2, i64, 0],
-                [w3, i64, 0],
-                [m, i64, 16843009],
-                [k, i64, 0]
-            ],
+            [[dst, ptr, ['i64->ptr', op]], ['$x2', w0, 0, w1, 0, w2, 0, w3, 0, m, 16843009, k, 0]],
             [
                 while,
                 ['<', k, 8],
                 [
-                    'let*',
+                    '$x8',
                     [
-                        [p, i64, ['and', [shr, [load, i64, pl, [shl, k, 3]], sh], 65535]],
-                        [u, i64, ['or', ['and', p, 255], [shl, ['and', p, 65280], 8]]],
-                        [x, i64, ['or', ['and', u, 983055], [shl, ['and', u, 15728880], 4]]]
+                        p,
+                        ['and', [shr, [load, i64, pl, [shl, k, 3]], sh], 65535],
+                        u,
+                        ['or', ['and', p, 255], [shl, ['and', p, 65280], 8]],
+                        x,
+                        ['or', ['and', u, 983055], [shl, ['and', u, 15728880], 4]]
                     ],
-                    ['set!', w0, ['or', w0, [shl, ['and', x, m], k]]],
-                    ['set!', w1, ['or', w1, [shl, ['and', [shr, x, 1], m], k]]],
-                    ['set!', w2, ['or', w2, [shl, ['and', [shr, x, 2], m], k]]],
-                    ['set!', w3, ['or', w3, [shl, ['and', [shr, x, 3], m], k]]]
+                    [
+                        '$x10',
+                        w0,
+                        ['or', w0, [shl, ['and', x, m], k]],
+                        w1,
+                        ['or', w1, [shl, ['and', [shr, x, 1], m], k]],
+                        w2,
+                        ['or', w2, [shl, ['and', [shr, x, 2], m], k]],
+                        w3,
+                        ['or', w3, [shl, ['and', [shr, x, 3], m], k]]
+                    ]
                 ],
-                ['set!', k, ['+', k, 1]]
+                ['$x23', k, 1]
             ],
             [store, i32, dst, 0, [trunc, i32, w0]],
             [store, i32, dst, 4, [trunc, i32, w1]],
@@ -700,53 +777,59 @@ xa_air_rt_w1d_aead_aes_sw() ->
         nil,
         [attrs, noguard, 'no-tc'],
         [
-            'let',
-            [[r, i64, 0], [m, i64, 16843009]],
+            '$x9',
+            [r, 0, m, 16843009],
             [
                 while,
                 ['<=', r, nr],
                 [
-                    'let*',
+                    '$x8',
                     [
-                        [rp, i64, [shl, r, 4]],
-                        [dp, i64, [shl, r, 6]],
-                        [w0, i64, [zext, i64, [load, i32, rk, rp]]],
-                        [w1, i64, [zext, i64, [load, i32, rk, ['+', rp, 4]]]],
-                        [w2, i64, [zext, i64, [load, i32, rk, ['+', rp, 8]]]],
-                        [w3, i64, [zext, i64, [load, i32, rk, ['+', rp, 12]]]],
-                        [k, i64, 0]
+                        rp,
+                        [shl, r, 4],
+                        dp,
+                        [shl, r, 6],
+                        w0,
+                        [zext, i64, [load, i32, rk, rp]],
+                        w1,
+                        [zext, i64, [load, i32, rk, ['+', rp, 4]]],
+                        w2,
+                        [zext, i64, [load, i32, rk, ['+', rp, 8]]],
+                        w3,
+                        [zext, i64, [load, i32, rk, ['+', rp, 12]]],
+                        k,
+                        0
                     ],
                     [
                         while,
                         ['<', k, 8],
                         [
-                            'let*',
+                            '$x8',
                             [
+                                x,
                                 [
-                                    x,
-                                    i64,
-                                    [
-                                        'or',
-                                        ['or', ['and', [shr, w0, k], m], [shl, ['and', [shr, w1, k], m], 1]],
-                                        ['or', [shl, ['and', [shr, w2, k], m], 2], [shl, ['and', [shr, w3, k], m], 3]]
-                                    ]
+                                    'or',
+                                    ['or', ['and', [shr, w0, k], m], [shl, ['and', [shr, w1, k], m], 1]],
+                                    ['or', [shl, ['and', [shr, w2, k], m], 2], [shl, ['and', [shr, w3, k], m], 3]]
                                 ],
-                                [y, i64, ['and', ['or', x, [shr, x, 4]], 16711935]],
-                                [g, i64, ['and', ['or', y, [shr, y, 8]], 65535]]
+                                y,
+                                ['and', ['or', x, [shr, x, 4]], 16711935],
+                                g,
+                                ['and', ['or', y, [shr, y, 8]], 65535]
                             ],
                             [store, i64, rkp, ['+', dp, [shl, k, 3]], ['*', g, 281479271743489]]
                         ],
-                        ['set!', k, ['+', k, 1]]
+                        ['$x23', k, 1]
                     ]
                 ],
-                ['set!', r, ['+', r, 1]]
+                ['$x23', r, 1]
             ]
         ]
     ],
     [
         routine,
         "rt_w1d_aes_enc_sw",
-        [[rk, ptr], [nr, i64], [inp, i64], [outp, i64]],
+        [[rk, ptr], ['$x7', nr, inp, outp]],
         '->',
         nil,
         [attrs, noguard, 'no-tc'],
@@ -764,7 +847,7 @@ xa_air_rt_w1d_aead_aes_sw() ->
     [
         routine,
         "rt_w1d_aes_ecb_enc_sw_run",
-        [[kp, i64], [nr, i64], [bp, i64], [op, i64]],
+        [['$x7', kp, nr, bp, op]],
         '->',
         nil,
         [attrs, noguard, 'no-tc', noinline],
@@ -781,7 +864,7 @@ xa_air_rt_w1d_aead_aes_sw() ->
             ['call-void', "rt_w1d_aead_zero_buf", rk, 240]
         ]
     ]
-])].
+])]].
 
 %% Portable GHASH helpers and buffer wipe (`rt_w1d_ghash_mul_sw`, `rt_w1d_ghash_update_sw`, `rt_w1d_gcm_tag_sw`, `rt_w1d_aead_zero_buf`).
 % local
@@ -938,69 +1021,49 @@ xa_air_rt_w1d_aead_gcm_sw() ->
     [
         [
             routine,
-            "rt_w1d_aes_gcm_sw_inner",
-            [[ctx, ptr], [nr, i64]],
+            "rt_w1d_aes_gcm_sw_core",
+            [[rkp, ptr], [h, ptr], [ctx, ptr], [nr, i64]],
             '->',
             [i64],
             [attrs, noguard, 'no-tc', noinline],
             [
                 'let*',
                 [
-                    [
-                        '$x2',
-                        kp,
-                        [load, i64, ctx, 0],
-                        np,
-                        [load, i64, ctx, 8],
-                        ap,
-                        [load, i64, ctx, 16],
-                        alen,
-                        [load, i64, ctx, 24],
-                        inp,
-                        [load, i64, ctx, 32],
-                        ilen,
-                        [load, i64, ctx, 40],
-                        outp,
-                        [load, i64, ctx, 48],
-                        tagp,
-                        [load, i64, ctx, 56],
-                        isdec,
-                        [load, i64, ctx, 64],
-                        nlen,
-                        [load, i64, ctx, 80]
-                    ],
-                    [rk, ptr, [alloca, 240]],
-                    [hraw, ptr, [alloca, 16]],
-                    [h, ptr, [alloca, 16]],
+                    [np, i64, [load, i64, ctx, 8]],
+                    [ap, i64, [load, i64, ctx, 16]],
+                    [alen, i64, [load, i64, ctx, 24]],
+                    [inp, i64, [load, i64, ctx, 32]],
+                    [ilen, i64, [load, i64, ctx, 40]],
+                    [outp, i64, [load, i64, ctx, 48]],
+                    [tagp, i64, [load, i64, ctx, 56]],
+                    [isdec, i64, [load, i64, ctx, 64]],
+                    [nlen, i64, [load, i64, ctx, 80]],
                     [x, ptr, [alloca, 16]],
                     [j0, ptr, [alloca, 16]],
                     [ej0, ptr, [alloca, 16]],
-                    [ks, ptr, [alloca, 16]]
+                    [ks, ptr, [alloca, 16]],
+                    [pl, ptr, [alloca, 64]]
                 ],
-                [
-                    'if',
-                    ['==', nr, 14],
-                    ['call-void', "rt_w1d_aes256_expand_sw", kp, rk],
-                    ['call-void', "rt_w1d_aes128_expand_sw", kp, rk]
-                ],
-                ['$x3', hraw, 0, 0, 8, 0],
-                ['call-void', "rt_w1d_aes_enc_sw", rk, nr, ['ptr->i64', hraw], ['ptr->i64', hraw]],
-                ['$x3', h, 0, [bswap64, [load, i64, hraw, 0]], 8, [bswap64, [load, i64, hraw, 8]]],
                 [
                     'if',
                     ['==', nlen, 12],
                     [progn, [memcpy, j0, ['i64->ptr', np], 12], [store, i32, j0, 12, [bswap32, [trunc, i32, 1]]]],
                     [
                         progn,
-                        ['$x3', x, 0, 0, 8, 0],
+                        [store, i64, x, 0, 0],
+                        [store, i64, x, 8, 0],
                         ['call-void', "rt_w1d_ghash_update_sw", x, h, np, nlen],
                         [store, i64, x, 8, ['xor', [load, i64, x, 8], [shl, nlen, 3]]],
                         ['call-void', "rt_w1d_ghash_mul_sw", x, h],
-                        ['$x3', j0, 0, [bswap64, [load, i64, x, 0]], 8, [bswap64, [load, i64, x, 8]]]
+                        [store, i64, j0, 0, [bswap64, [load, i64, x, 0]]],
+                        [store, i64, j0, 8, [bswap64, [load, i64, x, 8]]]
                     ]
                 ],
-                ['call-void', "rt_w1d_aes_enc_sw", rk, nr, ['ptr->i64', j0], ['ptr->i64', ej0]],
-                ['$x3', x, 0, 0, 8, 0],
+                ['call-void', "rt_w1d_aes_pack1", ['ptr->i64', j0], pl, 0],
+                ['call-void', "rt_w1d_aes_enc_planes", rkp, nr, pl],
+                ['call-void', "rt_w1d_aes_unpack1", pl, 0, ['ptr->i64', ej0]],
+                [store, i64, x, 0, 0],
+                [store, i64, x, 8, 0],
                 ['call-void', "rt_w1d_ghash_update_sw", x, h, ap, alen],
                 [
                     'let',
@@ -1018,24 +1081,24 @@ xa_air_rt_w1d_aead_gcm_sw() ->
                         ]
                     ],
                     [
-                        '$x9',
+                        'let',
                         [
-                            mask,
-                            ['-', 0, ok],
-                            ctr,
-                            ['and', ['+', [zext, i64, [bswap32, [load, i32, j0, 12]]], 1], 4294967295],
-                            pos,
-                            0
+                            [mask, i64, ['-', 0, ok]],
+                            [keep, i64, ['if', ['==', isdec, 2], ['xor', ['-', 0, ok], -1], 0]],
+                            [ctr, i64, ['and', ['+', [zext, i64, [bswap32, [load, i32, j0, 12]]], 1], 4294967295]],
+                            [pos, i64, 0]
                         ],
                         [
                             while,
                             ['<', pos, ilen],
                             [store, i32, j0, 12, [bswap32, [trunc, i32, ctr]]],
                             ['set!', ctr, ['and', ['+', ctr, 1], 4294967295]],
-                            ['call-void', "rt_w1d_aes_enc_sw", rk, nr, ['ptr->i64', j0], ['ptr->i64', ks]],
+                            ['call-void', "rt_w1d_aes_pack1", ['ptr->i64', j0], pl, 0],
+                            ['call-void', "rt_w1d_aes_enc_planes", rkp, nr, pl],
+                            ['call-void', "rt_w1d_aes_unpack1", pl, 0, ['ptr->i64', ks]],
                             [
-                                '$x9',
-                                ['rem', ['-', ilen, pos]],
+                                'let',
+                                [['rem', i64, ['-', ilen, pos]]],
                                 [
                                     'if',
                                     ['>=', 'rem', 16],
@@ -1043,12 +1106,26 @@ xa_air_rt_w1d_aead_gcm_sw() ->
                                         'let',
                                         [[ip, ptr, ['i64->ptr', ['+', inp, pos]]], [op, ptr, ['i64->ptr', ['+', outp, pos]]]],
                                         [
-                                            '$x3',
+                                            store,
+                                            i64,
                                             op,
                                             0,
-                                            ['and', ['xor', [load, i64, ip, 0], [load, i64, ks, 0]], mask],
+                                            [
+                                                'or',
+                                                ['and', ['xor', [load, i64, ip, 0], [load, i64, ks, 0]], mask],
+                                                ['and', [load, i64, op, 0], keep]
+                                            ]
+                                        ],
+                                        [
+                                            store,
+                                            i64,
+                                            op,
                                             8,
-                                            ['and', ['xor', [load, i64, ip, 8], [load, i64, ks, 8]], mask]
+                                            [
+                                                'or',
+                                                ['and', ['xor', [load, i64, ip, 8], [load, i64, ks, 8]], mask],
+                                                ['and', [load, i64, op, 8], keep]
+                                            ]
                                         ],
                                         ['set!', pos, ['+', pos, 16]]
                                     ],
@@ -1059,14 +1136,24 @@ xa_air_rt_w1d_aead_gcm_sw() ->
                                             while,
                                             ['<', k, 'rem'],
                                             [
-                                                '$x4',
-                                                ['i64->ptr', ['+', outp, ['+', pos, k]]],
-                                                0,
+                                                'let*',
                                                 [
-                                                    'and',
-                                                    ['xor', ['$x5', ['i64->ptr', ['+', inp, ['+', pos, k]]], 0], [zext, i64, [load, i8, ks, k]]],
-                                                    mask
-                                                ]
+                                                    [opk, ptr, ['i64->ptr', ['+', outp, ['+', pos, k]]]],
+                                                    [
+                                                        ptb,
+                                                        i64,
+                                                        [
+                                                            'and',
+                                                            [
+                                                                'xor',
+                                                                [zext, i64, [load, i8, ['i64->ptr', ['+', inp, ['+', pos, k]]], 0]],
+                                                                [zext, i64, [load, i8, ks, k]]
+                                                            ],
+                                                            mask
+                                                        ]
+                                                    ]
+                                                ],
+                                                [store, i8, opk, 0, [trunc, i8, ['or', ptb, ['and', [zext, i64, [load, i8, opk, 0]], keep]]]]
                                             ],
                                             ['set!', k, ['+', k, 1]]
                                         ],
@@ -1078,18 +1165,62 @@ xa_air_rt_w1d_aead_gcm_sw() ->
                     ],
                     ['if', ['and', ['!=', isdec, 0], ['>', ilen, 0]], [fence]],
                     [
-                        '$x11',
+                        'if',
                         ['==', isdec, 0],
-                        ['call-void', "rt_w1d_ghash_update_sw", x, h, outp, ilen],
-                        ['call-void', "rt_w1d_gcm_tag_sw", x, h, ej0, alen, ilen, ['i64->ptr', tagp]]
+                        [
+                            progn,
+                            ['call-void', "rt_w1d_ghash_update_sw", x, h, outp, ilen],
+                            ['call-void', "rt_w1d_gcm_tag_sw", x, h, ej0, alen, ilen, ['i64->ptr', tagp]]
+                        ]
                     ],
-                    ['call-void', "rt_w1d_aead_zero_buf", rk, 240],
-                    ['call-void', "rt_w1d_aead_zero_buf", hraw, 16],
-                    ['call-void', "rt_w1d_aead_zero_buf", h, 16],
+                    ['call-void', "rt_w1d_aead_zero_buf", pl, 64],
+                    ['call-void', "rt_w1d_aead_zero_buf", x, 16],
                     ['call-void', "rt_w1d_aead_zero_buf", j0, 16],
                     ['call-void', "rt_w1d_aead_zero_buf", ej0, 16],
                     ['call-void', "rt_w1d_aead_zero_buf", ks, 16],
-                    ['call-void', "rt_w1d_aead_zero_buf", x, 16],
+                    [ret, ok]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_aes_gcm_sw_inner",
+            [[ctx, ptr], [nr, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc', noinline],
+            [
+                'let',
+                [
+                    [kp, i64, [load, i64, ctx, 0]],
+                    [rk, ptr, [alloca, 240]],
+                    [rkp, ptr, [alloca, 960]],
+                    [pl, ptr, [alloca, 64]],
+                    [hraw, ptr, [alloca, 16]],
+                    [h, ptr, [alloca, 16]]
+                ],
+                [
+                    'if',
+                    ['==', nr, 14],
+                    ['call-void', "rt_w1d_aes256_expand_sw", kp, rk],
+                    ['call-void', "rt_w1d_aes128_expand_sw", kp, rk]
+                ],
+                ['call-void', "rt_w1d_aes_pack_rk", rk, nr, rkp],
+                [store, i64, hraw, 0, 0],
+                [store, i64, hraw, 8, 0],
+                ['call-void', "rt_w1d_aes_pack1", ['ptr->i64', hraw], pl, 0],
+                ['call-void', "rt_w1d_aes_enc_planes", rkp, nr, pl],
+                ['call-void', "rt_w1d_aes_unpack1", pl, 0, ['ptr->i64', hraw]],
+                [store, i64, h, 0, [bswap64, [load, i64, hraw, 0]]],
+                [store, i64, h, 8, [bswap64, [load, i64, hraw, 8]]],
+                [
+                    'let',
+                    [[ok, i64, [call, "rt_w1d_aes_gcm_sw_core", rkp, h, ctx, nr]]],
+                    ['call-void', "rt_w1d_aead_zero_buf", rk, 240],
+                    ['call-void', "rt_w1d_aead_zero_buf", rkp, 960],
+                    ['call-void', "rt_w1d_aead_zero_buf", pl, 64],
+                    ['call-void', "rt_w1d_aead_zero_buf", hraw, 16],
+                    ['call-void', "rt_w1d_aead_zero_buf", h, 16],
                     [ret, ok]
                 ]
             ]
@@ -1158,7 +1289,8 @@ xa_air_rt_w1d_cc_ff(Xs, Ss, I, Acc) ->
             )
     end.
 
-%% Build `rt_w1d_chacha20_xor_sw` (`open-p = nil`) or branchless masked `rt_w1d_chacha20_xor_open_sw` (`open-p = t`).
+%% Build `rt_w1d_chacha20_xor_sw` (`open-p = nil`) or branchless masked `rt_w1d_chacha20_xor_open_sw` (`open-p = t`,
+%% where `mask` = `-1` writes plaintext, `0` zeroes `outp`, `1` preserves `outp` untouched for verify-first `noclobb`).
 % local
 xa_air_rt_w1d_cc_xor_one(OpenP) ->
     W64 = ['xor', [load, i64, ['i64->ptr', ['+', inp, ['+', pos, j]]], 0], [load, i64, ks, j]],
@@ -1168,14 +1300,19 @@ xa_air_rt_w1d_cc_xor_one(OpenP) ->
         [zext, i8, [load, i8, ks, k]]
     ],
     V64 = case al_truthy(OpenP) of
-        true -> ['and', W64, mask];
+        true -> ['or', ['and', W64, m], ['and', [load, i64, ['i64->ptr', ['+', outp, ['+', pos, j]]], 0], keep]];
         false -> W64
     end,
     V8 = [
         trunc,
         i8,
         case al_truthy(OpenP) of
-            true -> ['and', W8, mask];
+            true ->
+                [
+                    'or',
+                    ['and', W8, m],
+                    ['and', [zext, i64, [load, i8, ['i64->ptr', ['+', outp, ['+', pos, k]]], 0]], keep]
+                ];
             false -> W8
         end
     ],
@@ -1196,8 +1333,15 @@ xa_air_rt_w1d_cc_xor_one(OpenP) ->
         '->',
         nil,
         [attrs, noguard, 'no-tc'],
-        ['let' | [case al_truthy(OpenP) of
-            true -> [[ks, ptr, [alloca, 64]], [ctr, i64, 1], [pos, i64, 0]];
+        ['let*' | [case al_truthy(OpenP) of
+            true ->
+                [
+                    [ks, ptr, [alloca, 64]],
+                    [m, i64, [sar, mask, 63]],
+                    [keep, i64, ['and', ['xor', m, -1], ['-', 0, ['and', mask, 1]]]],
+                    [ctr, i64, 1],
+                    [pos, i64, 0]
+                ];
             false -> [[ks, ptr, [alloca, 64]], [pos, i64, 0]]
         end | al_cons([
             while,
@@ -1312,7 +1456,7 @@ xa_air_rt_w1d_aead_poly1305() ->
         [
             routine,
             "rt_w1d_poly1305_blk",
-            [[st, ptr], [bp, i64], [hibit, i64]],
+            [[st, ptr], ['$x7', bp, hibit]],
             '->',
             nil,
             [attrs, noguard, 'no-tc'],
@@ -1320,99 +1464,97 @@ xa_air_rt_w1d_aead_poly1305() ->
                 'let*',
                 [
                     [p, ptr, ['i64->ptr', bp]],
-                    [t0, i64, [zext, i64, [load, i32, p, 0]]],
-                    [t1, i64, [zext, i64, [load, i32, p, 4]]],
-                    [t2, i64, [zext, i64, [load, i32, p, 8]]],
-                    [t3, i64, [zext, i64, [load, i32, p, 12]]],
-                    [h0, i64, ['+', [load, i64, st, 0], ['and', t0, 67108863]]],
-                    [h1, i64, ['+', [load, i64, st, 8], ['and', ['or', [shr, t0, 26], [shl, t1, 6]], 67108863]]],
-                    [h2, i64, ['+', [load, i64, st, 16], ['and', ['or', [shr, t1, 20], [shl, t2, 12]], 67108863]]],
-                    [h3, i64, ['+', [load, i64, st, 24], ['and', ['or', [shr, t2, 14], [shl, t3, 18]], 67108863]]],
-                    [h4, i64, ['+', [load, i64, st, 32], ['or', [shr, t3, 8], hibit]]],
-                    [r0, i64, [load, i64, st, 40]],
-                    [r1, i64, [load, i64, st, 48]],
-                    [r2, i64, [load, i64, st, 56]],
-                    [r3, i64, [load, i64, st, 64]],
-                    [r4, i64, [load, i64, st, 72]],
-                    [s1, i64, [load, i64, st, 80]],
-                    [s2, i64, [load, i64, st, 88]],
-                    [s3, i64, [load, i64, st, 96]],
-                    [s4, i64, [load, i64, st, 104]],
                     [
+                        '$x2',
+                        t0,
+                        [zext, i64, [load, i32, p, 0]],
+                        t1,
+                        [zext, i64, [load, i32, p, 4]],
+                        t2,
+                        [zext, i64, [load, i32, p, 8]],
+                        t3,
+                        [zext, i64, [load, i32, p, 12]],
+                        h0,
+                        ['+', [load, i64, st, 0], ['and', t0, 67108863]],
+                        h1,
+                        ['+', [load, i64, st, 8], ['and', ['or', [shr, t0, 26], [shl, t1, 6]], 67108863]],
+                        h2,
+                        ['+', [load, i64, st, 16], ['and', ['or', [shr, t1, 20], [shl, t2, 12]], 67108863]],
+                        h3,
+                        ['+', [load, i64, st, 24], ['and', ['or', [shr, t2, 14], [shl, t3, 18]], 67108863]],
+                        h4,
+                        ['+', [load, i64, st, 32], ['or', [shr, t3, 8], hibit]],
+                        r0,
+                        [load, i64, st, 40],
+                        r1,
+                        [load, i64, st, 48],
+                        r2,
+                        [load, i64, st, 56],
+                        r3,
+                        [load, i64, st, 64],
+                        r4,
+                        [load, i64, st, 72],
+                        s1,
+                        [load, i64, st, 80],
+                        s2,
+                        [load, i64, st, 88],
+                        s3,
+                        [load, i64, st, 96],
+                        s4,
+                        [load, i64, st, 104],
                         d0,
-                        i64,
                         [
                             '+',
                             ['+', ['*', h0, r0], ['*', h1, s4]],
                             ['+', ['+', ['*', h2, s3], ['*', h3, s2]], ['*', h4, s1]]
-                        ]
-                    ],
-                    [
+                        ],
                         d1,
-                        i64,
                         [
                             '+',
                             ['+', ['*', h0, r1], ['*', h1, r0]],
                             ['+', ['+', ['*', h2, s4], ['*', h3, s3]], ['*', h4, s2]]
-                        ]
-                    ],
-                    [
+                        ],
                         d2,
-                        i64,
                         [
                             '+',
                             ['+', ['*', h0, r2], ['*', h1, r1]],
                             ['+', ['+', ['*', h2, r0], ['*', h3, s4]], ['*', h4, s3]]
-                        ]
-                    ],
-                    [
+                        ],
                         d3,
-                        i64,
                         [
                             '+',
                             ['+', ['*', h0, r3], ['*', h1, r2]],
                             ['+', ['+', ['*', h2, r1], ['*', h3, r0]], ['*', h4, s4]]
-                        ]
-                    ],
-                    [
+                        ],
                         d4,
-                        i64,
                         [
                             '+',
                             ['+', ['*', h0, r4], ['*', h1, r3]],
                             ['+', ['+', ['*', h2, r2], ['*', h3, r1]], ['*', h4, r0]]
-                        ]
-                    ],
-                    [c, i64, [shr, d0, 26]]
+                        ],
+                        c,
+                        [shr, d0, 26]
+                    ]
                 ],
                 ['set!', h0, ['and', d0, 67108863]],
-                ['set!', d1, ['+', d1, c]],
-                ['set!', c, [shr, d1, 26]],
-                ['set!', h1, ['and', d1, 67108863]],
-                ['set!', d2, ['+', d2, c]],
-                ['set!', c, [shr, d2, 26]],
-                ['set!', h2, ['and', d2, 67108863]],
-                ['set!', d3, ['+', d3, c]],
-                ['set!', c, [shr, d3, 26]],
-                ['set!', h3, ['and', d3, 67108863]],
-                ['set!', d4, ['+', d4, c]],
-                ['set!', c, [shr, d4, 26]],
-                ['set!', h4, ['and', d4, 67108863]],
-                ['set!', h0, ['+', h0, ['*', c, 5]]],
-                ['set!', c, [shr, h0, 26]],
-                ['set!', h0, ['and', h0, 67108863]],
-                ['set!', h1, ['+', h1, c]],
-                [store, i64, st, 0, h0],
-                [store, i64, st, 8, h1],
-                [store, i64, st, 16, h2],
-                [store, i64, st, 24, h3],
-                [store, i64, st, 32, h4]
+                ['$x23', d1, c],
+                ['$x10', c, [shr, d1, 26], h1, ['and', d1, 67108863]],
+                ['$x23', d2, c],
+                ['$x10', c, [shr, d2, 26], h2, ['and', d2, 67108863]],
+                ['$x23', d3, c],
+                ['$x10', c, [shr, d3, 26], h3, ['and', d3, 67108863]],
+                ['$x23', d4, c],
+                ['$x10', c, [shr, d4, 26], h4, ['and', d4, 67108863]],
+                ['$x23', h0, ['*', c, 5]],
+                ['$x10', c, [shr, h0, 26], h0, ['and', h0, 67108863]],
+                ['$x23', h1, c],
+                ['$x3', st, 0, h0, 8, h1, 16, h2, 24, h3, 32, h4]
             ]
         ],
         [
             routine,
             "rt_w1d_poly1305_padded",
-            [[st, ptr], [bp, i64], [blen, i64]],
+            [[st, ptr], ['$x7', bp, blen]],
             '->',
             nil,
             [attrs, noguard, 'no-tc'],
@@ -1423,7 +1565,7 @@ xa_air_rt_w1d_aead_poly1305() ->
                     while,
                     ['<=', ['+', pos, 16], blen],
                     ['call-void', "rt_w1d_poly1305_blk", st, ['+', bp, pos], 16777216],
-                    ['set!', pos, ['+', pos, 16]]
+                    ['$x23', pos, 16]
                 ],
                 [
                     'if',
@@ -1431,9 +1573,8 @@ xa_air_rt_w1d_aead_poly1305() ->
                     [
                         'let',
                         [['rem', i64, ['and', ['-', blen, pos], 15]], [sp, ptr, ['i64->ptr', ['+', bp, pos]]], [i, i64, 0]],
-                        [store, i64, tmp, 0, 0],
-                        [store, i64, tmp, 8, 0],
-                        [while, ['<', i, 'rem'], [store, i8, tmp, i, [load, i8, sp, i]], ['set!', i, ['+', i, 1]]],
+                        ['$x3', tmp, 0, 0, 8, 0],
+                        [while, ['<', i, 'rem'], [store, i8, tmp, i, [load, i8, sp, i]], ['$x23', i, 1]],
                         ['call-void', "rt_w1d_poly1305_blk", st, ['ptr->i64', tmp], 16777216]
                     ]
                 ]
@@ -1442,7 +1583,7 @@ xa_air_rt_w1d_aead_poly1305() ->
         [
             routine,
             "rt_w1d_poly1305_aead",
-            [[otk, ptr], [ap, i64], [alen, i64], [cp, i64], [clen, i64], [tagp, i64]],
+            [[otk, ptr], ['$x7', ap, alen, cp, clen, tagp]],
             '->',
             nil,
             [attrs, noguard, 'no-tc'],
@@ -1451,104 +1592,149 @@ xa_air_rt_w1d_aead_poly1305() ->
                 [
                     [st, ptr, [alloca, 128]],
                     [lb, ptr, [alloca, 16]],
-                    [t0, i64, ['and', [zext, i64, [load, i32, otk, 0]], 268435455]],
-                    [t1, i64, ['and', [zext, i64, [load, i32, otk, 4]], 268435452]],
-                    [t2, i64, ['and', [zext, i64, [load, i32, otk, 8]], 268435452]],
-                    [t3, i64, ['and', [zext, i64, [load, i32, otk, 12]], 268435452]],
-                    [r0, i64, ['and', t0, 67108863]],
-                    [r1, i64, ['and', ['or', [shr, t0, 26], [shl, t1, 6]], 67108863]],
-                    [r2, i64, ['and', ['or', [shr, t1, 20], [shl, t2, 12]], 67108863]],
-                    [r3, i64, ['and', ['or', [shr, t2, 14], [shl, t3, 18]], 67108863]],
-                    [r4, i64, [shr, t3, 8]]
+                    [
+                        '$x2',
+                        t0,
+                        ['and', [zext, i64, [load, i32, otk, 0]], 268435455],
+                        t1,
+                        ['and', [zext, i64, [load, i32, otk, 4]], 268435452],
+                        t2,
+                        ['and', [zext, i64, [load, i32, otk, 8]], 268435452],
+                        t3,
+                        ['and', [zext, i64, [load, i32, otk, 12]], 268435452],
+                        r0,
+                        ['and', t0, 67108863],
+                        r1,
+                        ['and', ['or', [shr, t0, 26], [shl, t1, 6]], 67108863],
+                        r2,
+                        ['and', ['or', [shr, t1, 20], [shl, t2, 12]], 67108863],
+                        r3,
+                        ['and', ['or', [shr, t2, 14], [shl, t3, 18]], 67108863],
+                        r4,
+                        [shr, t3, 8]
+                    ]
                 ],
-                [store, i64, st, 0, 0],
-                [store, i64, st, 8, 0],
-                [store, i64, st, 16, 0],
-                [store, i64, st, 24, 0],
-                [store, i64, st, 32, 0],
-                [store, i64, st, 40, r0],
-                [store, i64, st, 48, r1],
-                [store, i64, st, 56, r2],
-                [store, i64, st, 64, r3],
-                [store, i64, st, 72, r4],
-                [store, i64, st, 80, ['*', r1, 5]],
-                [store, i64, st, 88, ['*', r2, 5]],
-                [store, i64, st, 96, ['*', r3, 5]],
-                [store, i64, st, 104, ['*', r4, 5]],
+                [
+                    '$x3',
+                    st,
+                    0,
+                    0,
+                    8,
+                    0,
+                    16,
+                    0,
+                    24,
+                    0,
+                    32,
+                    0,
+                    40,
+                    r0,
+                    48,
+                    r1,
+                    56,
+                    r2,
+                    64,
+                    r3,
+                    72,
+                    r4,
+                    80,
+                    ['*', r1, 5],
+                    88,
+                    ['*', r2, 5],
+                    96,
+                    ['*', r3, 5],
+                    104,
+                    ['*', r4, 5]
+                ],
                 ['call-void', "rt_w1d_poly1305_padded", st, ap, alen],
                 ['call-void', "rt_w1d_poly1305_padded", st, cp, clen],
-                [store, i64, lb, 0, alen],
-                [store, i64, lb, 8, clen],
+                ['$x3', lb, 0, alen, 8, clen],
                 ['call-void', "rt_w1d_poly1305_blk", st, ['ptr->i64', lb], 16777216],
                 [
-                    'let*',
+                    '$x8',
                     [
-                        [h0, i64, [load, i64, st, 0]],
-                        [h1, i64, [load, i64, st, 8]],
-                        [h2, i64, [load, i64, st, 16]],
-                        [h3, i64, [load, i64, st, 24]],
-                        [h4, i64, [load, i64, st, 32]],
-                        [c, i64, [shr, h1, 26]]
+                        h0,
+                        [load, i64, st, 0],
+                        h1,
+                        [load, i64, st, 8],
+                        h2,
+                        [load, i64, st, 16],
+                        h3,
+                        [load, i64, st, 24],
+                        h4,
+                        [load, i64, st, 32],
+                        c,
+                        [shr, h1, 26]
                     ],
                     ['set!', h1, ['and', h1, 67108863]],
-                    ['set!', h2, ['+', h2, c]],
-                    ['set!', c, [shr, h2, 26]],
-                    ['set!', h2, ['and', h2, 67108863]],
-                    ['set!', h3, ['+', h3, c]],
-                    ['set!', c, [shr, h3, 26]],
-                    ['set!', h3, ['and', h3, 67108863]],
-                    ['set!', h4, ['+', h4, c]],
-                    ['set!', c, [shr, h4, 26]],
-                    ['set!', h4, ['and', h4, 67108863]],
-                    ['set!', h0, ['+', h0, ['*', c, 5]]],
-                    ['set!', c, [shr, h0, 26]],
-                    ['set!', h0, ['and', h0, 67108863]],
-                    ['set!', h1, ['+', h1, c]],
+                    ['$x23', h2, c],
+                    ['$x10', c, [shr, h2, 26], h2, ['and', h2, 67108863]],
+                    ['$x23', h3, c],
+                    ['$x10', c, [shr, h3, 26], h3, ['and', h3, 67108863]],
+                    ['$x23', h4, c],
+                    ['$x10', c, [shr, h4, 26], h4, ['and', h4, 67108863]],
+                    ['$x23', h0, ['*', c, 5]],
+                    ['$x10', c, [shr, h0, 26], h0, ['and', h0, 67108863]],
+                    ['$x23', h1, c],
                     [
-                        'let*',
+                        '$x8',
                         [
-                            [g0, i64, ['+', h0, 5]],
-                            [gc, i64, [shr, g0, 26]],
-                            [g1, i64, ['+', h1, gc]],
-                            [gc1, i64, [shr, g1, 26]],
-                            [g2, i64, ['+', h2, gc1]],
-                            [gc2, i64, [shr, g2, 26]],
-                            [g3, i64, ['+', h3, gc2]],
-                            [gc3, i64, [shr, g3, 26]],
-                            [g4, i64, ['-', ['+', h4, gc3], 67108864]],
-                            [mask, i64, ['-', [shr, g4, 63], 1]],
-                            [nmask, i64, ['xor', mask, -1]]
+                            g0,
+                            ['+', h0, 5],
+                            gc,
+                            [shr, g0, 26],
+                            g1,
+                            ['+', h1, gc],
+                            gc1,
+                            [shr, g1, 26],
+                            g2,
+                            ['+', h2, gc1],
+                            gc2,
+                            [shr, g2, 26],
+                            g3,
+                            ['+', h3, gc2],
+                            gc3,
+                            [shr, g3, 26],
+                            g4,
+                            ['-', ['+', h4, gc3], 67108864],
+                            mask,
+                            ['-', [shr, g4, 63], 1],
+                            nmask,
+                            ['xor', mask, -1]
                         ],
-                        ['set!', h0, ['or', ['and', h0, nmask], ['and', g0, ['and', mask, 67108863]]]],
-                        ['set!', h1, ['or', ['and', h1, nmask], ['and', g1, ['and', mask, 67108863]]]],
-                        ['set!', h2, ['or', ['and', h2, nmask], ['and', g2, ['and', mask, 67108863]]]],
-                        ['set!', h3, ['or', ['and', h3, nmask], ['and', g3, ['and', mask, 67108863]]]],
-                        ['set!', h4, ['or', ['and', h4, nmask], ['and', g4, mask]]],
+                        [
+                            '$x10',
+                            h0,
+                            ['or', ['and', h0, nmask], ['and', g0, ['and', mask, 67108863]]],
+                            h1,
+                            ['or', ['and', h1, nmask], ['and', g1, ['and', mask, 67108863]]],
+                            h2,
+                            ['or', ['and', h2, nmask], ['and', g2, ['and', mask, 67108863]]],
+                            h3,
+                            ['or', ['and', h3, nmask], ['and', g3, ['and', mask, 67108863]]],
+                            h4,
+                            ['or', ['and', h4, nmask], ['and', g4, mask]]
+                        ],
                         [
                             'let*',
                             [
-                                [f0, i64, ['+', ['and', ['or', h0, [shl, h1, 26]], 4294967295], [zext, i64, [load, i32, otk, 16]]]],
                                 [
+                                    '$x2',
+                                    f0,
+                                    ['+', ['and', ['or', h0, [shl, h1, 26]], 4294967295], [zext, i64, [load, i32, otk, 16]]],
                                     f1,
-                                    i64,
                                     [
                                         '+',
                                         ['+', ['and', ['or', [shr, h1, 6], [shl, h2, 20]], 4294967295], [zext, i64, [load, i32, otk, 20]]],
                                         [shr, f0, 32]
-                                    ]
-                                ],
-                                [
+                                    ],
                                     f2,
-                                    i64,
                                     [
                                         '+',
                                         ['+', ['and', ['or', [shr, h2, 12], [shl, h3, 14]], 4294967295], [zext, i64, [load, i32, otk, 24]]],
                                         [shr, f1, 32]
-                                    ]
-                                ],
-                                [
+                                    ],
                                     f3,
-                                    i64,
                                     [
                                         '+',
                                         ['+', ['and', ['or', [shr, h3, 18], [shl, h4, 8]], 4294967295], [zext, i64, [load, i32, otk, 28]]],
@@ -2045,40 +2231,48 @@ xa_air_rt_w1d_aead_cc_builtins() ->
             [
                 routine,
                 "rt_w1d_cc_aead_hw",
-                [[ctx, ptr], [inp, i64], [ilen, i64], [outp, i64], [isdec, i64]],
+                [[ctx, ptr], ['$x7', inp, ilen, outp, isdec]],
                 '->',
                 [i64],
                 [attrs, noguard, 'no-tc'],
-                [store, i64, ctx, 32, inp],
-                [store, i64, ctx, 40, ilen],
-                [store, i64, ctx, 48, outp],
-                [store, i64, ctx, 56, ['if', ['==', isdec, 0], ['+', outp, ilen], ['+', inp, ilen]]],
-                [store, i64, ctx, 64, isdec],
-                [store, i64, ctx, 72, 0],
                 [
-                    'let',
-                    [[fl, i64, [call, "rt_w1d_aead_hw_flags"]], [rc, i64, -1]],
+                    '$x3',
+                    ctx,
+                    32,
+                    inp,
+                    40,
+                    ilen,
+                    48,
+                    outp,
+                    56,
+                    ['$x13', isdec, ['+', outp, ilen], ['+', inp, ilen]],
+                    64,
+                    isdec,
+                    72,
+                    0
+                ],
+                [
+                    '$x9',
+                    [fl, [call, "rt_w1d_aead_hw_flags"], rc, -1],
                     [store, i64, ctx, 80, fl],
                     [
-                        'if',
+                        '$x15',
                         ['and', ['!=', ['and', fl, 16], 0], ['>', ilen, 512]],
-                        ['set!', rc, [call, "rt_aead_chacha20_avx512", ['ptr->i64', ctx]]]
+                        rc,
+                        [call, "rt_aead_chacha20_avx512", ['ptr->i64', ctx]]
                     ],
-                    ['if', ['<', rc, 0], ['set!', rc, [call, "rt_aead_chacha20_avx2", ['ptr->i64', ctx]]]],
+                    ['$x15', ['<', rc, 0], rc, [call, "rt_aead_chacha20_avx2", ['ptr->i64', ctx]]],
                     [ret, rc]
                 ]
             ],
             [
                 routine,
                 "rt_w1d_cc_ctx_init",
-                [[ctx, ptr], [kp, i64], [np, i64], [ap, i64], [alen, i64]],
+                [[ctx, ptr], ['$x7', kp, np, ap, alen]],
                 '->',
                 nil,
                 [attrs, noguard, 'no-tc'],
-                [store, i64, ctx, 0, kp],
-                [store, i64, ctx, 8, np],
-                [store, i64, ctx, 16, ap],
-                [store, i64, ctx, 24, alen]
+                ['$x3', ctx, 0, kp, 8, np, 16, ap, 24, alen]
             ]
         ],
         [
@@ -4287,70 +4481,9 @@ xa_air_rt_w1d_sha512_data() ->
 xa_air_rt_w1d_rotr64(X, N) ->
     ['or', [shr, X, N], [shl, X, (64 - N)]].
 
-%% One unrolled SHA-512 round at position `idx` (0..7) over rotating state vars `sv` (a..h), reading pre-expanded `wp` and `kpp`.
-xa_air_rt_w1d_sha512_round_form(Idx, Sv) ->
-    Va = al_nth(0, Sv),
-    Vb = al_nth(1, Sv),
-    Vc = al_nth(2, Sv),
-    Vd = al_nth(3, Sv),
-    Ve = al_nth(4, Sv),
-    Vf = al_nth(5, Sv),
-    Vg = al_nth(6, Sv),
-    Vh = al_nth(7, Sv),
-    [
-        'let*',
-        [
-            [
-                t1,
-                i64,
-                [
-                    '+',
-                    Vh,
-                    ['xor', xa_air_rt_w1d_rotr64(Ve, 14), xa_air_rt_w1d_rotr64(Ve, 18), xa_air_rt_w1d_rotr64(Ve, 41)],
-                    ['xor', Vg, ['and', Ve, ['xor', Vf, Vg]]],
-                    [load, i64, kpp, (Idx * 8)],
-                    [load, i64, wp, (Idx * 8)]
-                ]
-            ]
-        ],
-        ['set!', Vd, ['+', Vd, t1]],
-        [
-            'set!',
-            Vh,
-            [
-                '+',
-                t1,
-                ['xor', xa_air_rt_w1d_rotr64(Va, 28), xa_air_rt_w1d_rotr64(Va, 34), xa_air_rt_w1d_rotr64(Va, 39)],
-                ['or', ['and', Va, Vb], ['and', Vc, ['or', Va, Vb]]]
-            ]
-        ]
-    ].
-
-%% 8 consecutive SHA-512 round forms from position `idx`, rotating the state variable names each round.
-xa_air_rt_w1d_sha512_rounds(Idx, Sv, Acc) ->
-    case (Idx >= 8) of
-        true -> lists:reverse(Acc);
-        false ->
-            xa_air_rt_w1d_sha512_rounds(
-                (Idx + 1),
-                [
-                    al_nth(7, Sv),
-                    al_nth(0, Sv),
-                    al_nth(1, Sv),
-                    al_nth(2, Sv),
-                    al_nth(3, Sv),
-                    al_nth(4, Sv),
-                    al_nth(5, Sv),
-                    al_nth(6, Sv)
-                ],
-                al_cons(xa_air_rt_w1d_sha512_round_form(Idx, Sv), Acc)
-            )
-    end.
-
 %% Portable `rt_w1d_sha512_block_sw(st, blk, kp)`: expands W[0..79] into a wiped 640-byte stack schedule, then runs
-%% 10 x 8 rotating rounds with the round constants at `kp`.
+%% a compact 80-round constant-time loop with round constants at `kp`.
 xa_air_rt_w1d_sha512_block_routine() ->
-    Sv = [a, b, c, d, e, f, g, h],
     [
         routine,
         "rt_w1d_sha512_block_sw",
@@ -4411,11 +4544,40 @@ xa_air_rt_w1d_sha512_block_routine() ->
                 while,
                 ['<', woff, 640],
                 [
-                    'let',
-                    [[wp, ptr, ['ptr+', wbuf, woff]], [kpp, ptr, ['ptr+', kp, woff]]],
-                    al_cons(progn, xa_air_rt_w1d_sha512_rounds(0, Sv, nil)),
-                    ['set!', woff, ['+', woff, 64]]
-                ]
+                    'let*',
+                    [
+                        [
+                            t1,
+                            i64,
+                            [
+                                '+',
+                                h,
+                                ['xor', xa_air_rt_w1d_rotr64(e, 14), xa_air_rt_w1d_rotr64(e, 18), xa_air_rt_w1d_rotr64(e, 41)],
+                                ['xor', g, ['and', e, ['xor', f, g]]],
+                                [load, i64, ['ptr+', kp, woff], 0],
+                                [load, i64, ['ptr+', wbuf, woff], 0]
+                            ]
+                        ],
+                        [
+                            t2,
+                            i64,
+                            [
+                                '+',
+                                ['xor', xa_air_rt_w1d_rotr64(a, 28), xa_air_rt_w1d_rotr64(a, 34), xa_air_rt_w1d_rotr64(a, 39)],
+                                ['or', ['and', a, b], ['and', c, ['or', a, b]]]
+                            ]
+                        ]
+                    ],
+                    ['set!', h, g],
+                    ['set!', g, f],
+                    ['set!', f, e],
+                    ['set!', e, ['+', d, t1]],
+                    ['set!', d, c],
+                    ['set!', c, b],
+                    ['set!', b, a],
+                    ['set!', a, ['+', t1, t2]]
+                ],
+                ['set!', woff, ['+', woff, 8]]
             ],
             [store, i64, st, 0, ['+', [load, i64, st, 0], a]],
             [store, i64, st, 8, ['+', [load, i64, st, 8], b]],
@@ -5406,7 +5568,7 @@ xa_air_rt_w1d_ecc_pt_sw() ->
         [
             routine,
             "rt_w1d_ecc_p256_dbl_sw",
-            [[pp, i64], [cnt, i64]],
+            [['$x7', pp, cnt]],
             '->',
             nil,
             [attrs, noguard],
@@ -5414,18 +5576,33 @@ xa_air_rt_w1d_ecc_pt_sw() ->
                 'let*',
                 [
                     [st, ptr, [alloca, 288]],
-                    [t0, i64, ['ptr->i64', st]],
-                    [t1, i64, ['+', t0, 32]],
-                    [t2, i64, ['+', t0, 64]],
-                    [t3, i64, ['+', t0, 96]],
-                    [t4, i64, ['+', t0, 128]],
-                    [t5, i64, ['+', t0, 160]],
-                    [t6, i64, ['+', t0, 192]],
-                    [tp, i64, ['+', t0, 224]],
-                    [px, i64, pp],
-                    [py, i64, ['+', pp, 32]],
-                    [pz, i64, ['+', pp, 64]],
-                    [i, i64, 0]
+                    [
+                        '$x2',
+                        t0,
+                        ['ptr->i64', st],
+                        t1,
+                        ['+', t0, 32],
+                        t2,
+                        ['+', t0, 64],
+                        t3,
+                        ['+', t0, 96],
+                        t4,
+                        ['+', t0, 128],
+                        t5,
+                        ['+', t0, 160],
+                        t6,
+                        ['+', t0, 192],
+                        tp,
+                        ['+', t0, 224],
+                        px,
+                        pp,
+                        py,
+                        ['+', pp, 32],
+                        pz,
+                        ['+', pp, 64],
+                        i,
+                        0
+                    ]
                 ],
                 [
                     while,
@@ -5452,7 +5629,7 @@ xa_air_rt_w1d_ecc_pt_sw() ->
                     ['call-void', "rt_w1d_ecc_add", t6, t6, t6, 1],
                     ['call-void', "rt_w1d_ecc_add", t6, t6, t6, 1],
                     ['call-void', "rt_w1d_ecc_sub", py, t5, t6, 1],
-                    ['set!', i, ['+', i, 1]]
+                    ['$x23', i, 1]
                 ],
                 [memset, st, 0, 288]
             ]
@@ -5460,7 +5637,7 @@ xa_air_rt_w1d_ecc_pt_sw() ->
         [
             routine,
             "rt_w1d_ecc_p256_madd_sw",
-            [[pp, i64], [qp, i64], [neg, i64], [out_r, i64]],
+            [['$x7', pp, qp, neg, out_r]],
             '->',
             nil,
             [attrs, noguard],
@@ -5468,22 +5645,41 @@ xa_air_rt_w1d_ecc_pt_sw() ->
                 'let*',
                 [
                     [st, ptr, [alloca, 352]],
-                    [t0, i64, ['ptr->i64', st]],
-                    [t1, i64, ['+', t0, 32]],
-                    [t2, i64, ['+', t0, 64]],
-                    [t3, i64, ['+', t0, 96]],
-                    [t4, i64, ['+', t0, 128]],
-                    [t5, i64, ['+', t0, 160]],
-                    [t6, i64, ['+', t0, 192]],
-                    [qye, i64, ['+', t0, 224]],
-                    [z0, i64, ['+', t0, 256]],
-                    [tp, i64, ['+', t0, 288]],
-                    [px, i64, pp],
-                    [py, i64, ['+', pp, 32]],
-                    [pz, i64, ['+', pp, 64]],
-                    [qx, i64, qp],
-                    [qy, i64, ['+', qp, 32]],
-                    [m, i64, ['-', 0, ['and', neg, 1]]]
+                    [
+                        '$x2',
+                        t0,
+                        ['ptr->i64', st],
+                        t1,
+                        ['+', t0, 32],
+                        t2,
+                        ['+', t0, 64],
+                        t3,
+                        ['+', t0, 96],
+                        t4,
+                        ['+', t0, 128],
+                        t5,
+                        ['+', t0, 160],
+                        t6,
+                        ['+', t0, 192],
+                        qye,
+                        ['+', t0, 224],
+                        z0,
+                        ['+', t0, 256],
+                        tp,
+                        ['+', t0, 288],
+                        px,
+                        pp,
+                        py,
+                        ['+', pp, 32],
+                        pz,
+                        ['+', pp, 64],
+                        qx,
+                        qp,
+                        qy,
+                        ['+', qp, 32],
+                        m,
+                        ['-', 0, ['and', neg, 1]]
+                    ]
                 ],
                 [memset, ['i64->ptr', z0], 0, 32],
                 ['call-void', "rt_w1d_ecc_sub", t0, z0, qy, 1],
@@ -5496,18 +5692,8 @@ xa_air_rt_w1d_ecc_pt_sw() ->
                 ['call-void', "rt_w1d_ecc_sub", t0, t1, px, 1],
                 ['call-void', "rt_w1d_ecc_sub", t1, t2, py, 1],
                 [
-                    'let',
-                    [
-                        [
-                            rnz,
-                            i64,
-                            [
-                                'or',
-                                ['or', [load, i64, ['i64->ptr', t1], 0], [load, i64, ['i64->ptr', t1], 8]],
-                                ['or', [load, i64, ['i64->ptr', t1], 16], [load, i64, ['i64->ptr', t1], 24]]
-                            ]
-                        ]
-                    ],
+                    '$x9',
+                    [rnz, ['or', ['or', ['$x6', t1, 0], ['$x6', t1, 8]], ['or', ['$x6', t1, 16], ['$x6', t1, 24]]]],
                     ['call-void', "rt_w1d_ecc_sqr", t2, t0, 1, 1, tp],
                     ['call-void', "rt_w1d_ecc_mul", t3, t0, t2, 1, tp],
                     ['call-void', "rt_w1d_ecc_mul", t4, px, t2, 1, tp],
@@ -5521,19 +5707,14 @@ xa_air_rt_w1d_ecc_pt_sw() ->
                     ['call-void', "rt_w1d_ecc_sub", py, t5, t6, 1],
                     ['call-void', "rt_w1d_ecc_mul", pz, pz, t0, 1, tp],
                     [
-                        'let*',
+                        '$x8',
                         [
-                            [
-                                znz,
-                                i64,
-                                [
-                                    'or',
-                                    ['or', [load, i64, ['i64->ptr', pz], 0], [load, i64, ['i64->ptr', pz], 8]],
-                                    ['or', [load, i64, ['i64->ptr', pz], 16], [load, i64, ['i64->ptr', pz], 24]]
-                                ]
-                            ],
-                            [zz, i64, ['xor', [shr, ['or', znz, ['-', 0, znz]], 63], 1]],
-                            [rz, i64, ['xor', [shr, ['or', rnz, ['-', 0, rnz]], 63], 1]]
+                            znz,
+                            ['or', ['or', ['$x6', pz, 0], ['$x6', pz, 8]], ['or', ['$x6', pz, 16], ['$x6', pz, 24]]],
+                            zz,
+                            ['xor', [shr, ['or', znz, ['-', 0, znz]], 63], 1],
+                            rz,
+                            ['xor', [shr, ['or', rnz, ['-', 0, rnz]], 63], 1]
                         ],
                         [store, i64, ['i64->ptr', out_r], 0, ['or', zz, [shl, rz, 1]]]
                     ]
@@ -5544,7 +5725,7 @@ xa_air_rt_w1d_ecc_pt_sw() ->
         [
             routine,
             "rt_w1d_ecc_ed_dbl_sw",
-            [[pp, i64], [cnt, i64], [want_t, i64]],
+            [['$x7', pp, cnt, want_t]],
             '->',
             nil,
             [attrs, noguard],
@@ -5552,19 +5733,35 @@ xa_air_rt_w1d_ecc_pt_sw() ->
                 'let*',
                 [
                     [st, ptr, [alloca, 288]],
-                    [ta, i64, ['ptr->i64', st]],
-                    [tb, i64, ['+', ta, 32]],
-                    [tc, i64, ['+', ta, 64]],
-                    [te, i64, ['+', ta, 96]],
-                    [tf, i64, ['+', ta, 128]],
-                    [tg, i64, ['+', ta, 160]],
-                    [th, i64, ['+', ta, 192]],
-                    [tp, i64, ['+', ta, 224]],
-                    [px, i64, pp],
-                    [py, i64, ['+', pp, 32]],
-                    [pz, i64, ['+', pp, 64]],
-                    [pt, i64, ['+', pp, 96]],
-                    [i, i64, 0]
+                    [
+                        '$x2',
+                        ta,
+                        ['ptr->i64', st],
+                        tb,
+                        ['+', ta, 32],
+                        tc,
+                        ['+', ta, 64],
+                        te,
+                        ['+', ta, 96],
+                        tf,
+                        ['+', ta, 128],
+                        tg,
+                        ['+', ta, 160],
+                        th,
+                        ['+', ta, 192],
+                        tp,
+                        ['+', ta, 224],
+                        px,
+                        pp,
+                        py,
+                        ['+', pp, 32],
+                        pz,
+                        ['+', pp, 64],
+                        pt,
+                        ['+', pp, 96],
+                        i,
+                        0
+                    ]
                 ],
                 [
                     while,
@@ -5582,16 +5779,16 @@ xa_air_rt_w1d_ecc_pt_sw() ->
                     ['call-void', "rt_w1d_ecc_mul", px, te, tf, 0, tp],
                     ['call-void', "rt_w1d_ecc_mul", py, tg, th, 0, tp],
                     ['call-void', "rt_w1d_ecc_mul", pz, tf, tg, 0, tp],
-                    ['set!', i, ['+', i, 1]]
+                    ['$x23', i, 1]
                 ],
-                ['if', ['!=', want_t, 0], ['call-void', "rt_w1d_ecc_mul", pt, te, th, 0, tp]],
+                ['$x12', want_t, ['call-void', "rt_w1d_ecc_mul", pt, te, th, 0, tp]],
                 [memset, st, 0, 288]
             ]
         ],
         [
             routine,
             "rt_w1d_ecc_ed_add_sw",
-            [[pp, i64], [qp, i64], [neg, i64], [flags, i64]],
+            [['$x7', pp, qp, neg, flags]],
             '->',
             nil,
             [attrs, noguard],
@@ -5599,22 +5796,41 @@ xa_air_rt_w1d_ecc_pt_sw() ->
                 'let*',
                 [
                     [st, ptr, [alloca, 384]],
-                    [ta, i64, ['ptr->i64', st]],
-                    [tb, i64, ['+', ta, 32]],
-                    [tc, i64, ['+', ta, 64]],
-                    [td, i64, ['+', ta, 96]],
-                    [te, i64, ['+', ta, 128]],
-                    [tf, i64, ['+', ta, 160]],
-                    [tg, i64, ['+', ta, 192]],
-                    [th, i64, ['+', ta, 224]],
-                    [q0, i64, ['+', ta, 256]],
-                    [q1, i64, ['+', ta, 288]],
-                    [tp, i64, ['+', ta, 320]],
-                    [px, i64, pp],
-                    [py, i64, ['+', pp, 32]],
-                    [pz, i64, ['+', pp, 64]],
-                    [pt, i64, ['+', pp, 96]],
-                    [m, i64, ['-', 0, ['and', neg, 1]]]
+                    [
+                        '$x2',
+                        ta,
+                        ['ptr->i64', st],
+                        tb,
+                        ['+', ta, 32],
+                        tc,
+                        ['+', ta, 64],
+                        td,
+                        ['+', ta, 96],
+                        te,
+                        ['+', ta, 128],
+                        tf,
+                        ['+', ta, 160],
+                        tg,
+                        ['+', ta, 192],
+                        th,
+                        ['+', ta, 224],
+                        q0,
+                        ['+', ta, 256],
+                        q1,
+                        ['+', ta, 288],
+                        tp,
+                        ['+', ta, 320],
+                        px,
+                        pp,
+                        py,
+                        ['+', pp, 32],
+                        pz,
+                        ['+', pp, 64],
+                        pt,
+                        ['+', pp, 96],
+                        m,
+                        ['-', 0, ['and', neg, 1]]
+                    ]
                 ],
                 [memcpy, ['i64->ptr', q0], ['i64->ptr', qp], 32],
                 [memcpy, ['i64->ptr', q1], ['i64->ptr', ['+', qp, 32]], 32],
@@ -5624,8 +5840,8 @@ xa_air_rt_w1d_ecc_pt_sw() ->
                 ['call-void', "rt_w1d_ecc_mul", ta, ta, q1, 0, tp],
                 ['call-void', "rt_w1d_ecc_mul", tb, tb, q0, 0, tp],
                 [
-                    'if',
-                    ['!=', ['and', flags, 2], 0],
+                    '$x12',
+                    ['and', flags, 2],
                     [
                         progn,
                         ['call-void', "rt_w1d_ecc_mul", tc, pt, ['+', qp, 96], 0, tp],
@@ -5645,7 +5861,7 @@ xa_air_rt_w1d_ecc_pt_sw() ->
                 ['call-void', "rt_w1d_ecc_mul", px, te, tf, 0, tp],
                 ['call-void', "rt_w1d_ecc_mul", py, tg, th, 0, tp],
                 ['call-void', "rt_w1d_ecc_mul", pz, tf, tg, 0, tp],
-                ['if', ['!=', ['and', flags, 1], 0], ['call-void', "rt_w1d_ecc_mul", pt, te, th, 0, tp]],
+                ['$x12', ['and', flags, 1], ['call-void', "rt_w1d_ecc_mul", pt, te, th, 0, tp]],
                 [memset, st, 0, 384]
             ]
         ]
@@ -5922,43 +6138,64 @@ xa_air_rt_w1d_ecc_inv_pub() ->
             nil,
             [attrs, noguard],
             [
-                'let*',
+                '$x8',
                 [
-                    [x0, i64, [load, i64, p, 0]],
-                    [x1, i64, [load, i64, p, 8]],
-                    [x2, i64, [load, i64, p, 16]],
-                    [x3, i64, [load, i64, p, 24]],
-                    [odd, i64, ['and', x0, 1]],
-                    [r0, i64, ['or', [shr, x0, 1], [shl, x1, 63]]],
-                    [r1, i64, ['or', [shr, x1, 1], [shl, x2, 63]]],
-                    [r2, i64, ['or', [shr, x2, 1], [shl, x3, 63]]],
-                    [r3, i64, [shr, x3, 1]]
+                    x0,
+                    [load, i64, p, 0],
+                    x1,
+                    [load, i64, p, 8],
+                    x2,
+                    [load, i64, p, 16],
+                    x3,
+                    [load, i64, p, 24],
+                    odd,
+                    ['and', x0, 1],
+                    r0,
+                    ['or', [shr, x0, 1], [shl, x1, 63]],
+                    r1,
+                    ['or', [shr, x1, 1], [shl, x2, 63]],
+                    r2,
+                    ['or', [shr, x2, 1], [shl, x3, 63]],
+                    r3,
+                    [shr, x3, 1]
                 ],
                 [
-                    'if',
-                    ['!=', odd, 0],
+                    '$x12',
+                    odd,
                     [
-                        'let*',
+                        '$x8',
                         [
-                            [t0, i64, ['+', r0, ['or', [shl, 2044519777, 32], 2117178025]]],
-                            [c0, i64, [select, ['u<', t0, r0], 1, 0]],
-                            [t1a, i64, ['+', r1, ['or', [shl, 3732110678, 32], 3549155138]]],
-                            [t1, i64, ['+', t1a, c0]],
-                            [c1, i64, ['or', [select, ['u<', t1a, r1], 1, 0], [select, ['u<', t1, c0], 1, 0]]],
-                            [t2a, i64, ['+', r2, [shr, -1, 1]]],
-                            [t2, i64, ['+', t2a, c1]],
-                            [c2, i64, ['or', [select, ['u<', t2a, r2], 1, 0], [select, ['u<', t2, c1], 1, 0]]]
+                            t0,
+                            ['+', r0, ['or', [shl, 2044519777, 32], 2117178025]],
+                            c0,
+                            ['$x25', ['u<', t0, r0]],
+                            t1a,
+                            ['+', r1, ['or', [shl, 3732110678, 32], 3549155138]],
+                            t1,
+                            ['+', t1a, c0],
+                            c1,
+                            ['or', ['$x25', ['u<', t1a, r1]], ['$x25', ['u<', t1, c0]]],
+                            t2a,
+                            ['+', r2, [shr, -1, 1]],
+                            t2,
+                            ['+', t2a, c1],
+                            c2,
+                            ['or', ['$x25', ['u<', t2a, r2]], ['$x25', ['u<', t2, c1]]]
                         ],
-                        ['set!', r0, t0],
-                        ['set!', r1, t1],
-                        ['set!', r2, t2],
-                        ['set!', r3, ['+', ['+', r3, ['or', [shl, 2147483647, 32], 2147483648]], c2]]
+                        [
+                            '$x10',
+                            r0,
+                            t0,
+                            r1,
+                            t1,
+                            r2,
+                            t2,
+                            r3,
+                            ['+', ['+', r3, ['or', [shl, 2147483647, 32], 2147483648]], c2]
+                        ]
                     ]
                 ],
-                [store, i64, p, 0, r0],
-                [store, i64, p, 8, r1],
-                [store, i64, p, 16, r2],
-                [store, i64, p, 24, r3]
+                ['$x3', p, 0, r0, 8, r1, 16, r2, 24, r3]
             ]
         ],
         [
@@ -5969,59 +6206,80 @@ xa_air_rt_w1d_ecc_inv_pub() ->
             nil,
             [attrs, noguard],
             [
-                'let*',
+                '$x8',
                 [
-                    [a0, i64, [load, i64, a, 0]],
-                    [a1, i64, [load, i64, a, 8]],
-                    [a2, i64, [load, i64, a, 16]],
-                    [a3, i64, [load, i64, a, 24]],
-                    [b0, i64, [load, i64, b, 0]],
-                    [b1, i64, [load, i64, b, 8]],
-                    [b2, i64, [load, i64, b, 16]],
-                    [b3, i64, [load, i64, b, 24]],
-                    [e0, i64, [select, ['u<', a0, b0], 1, 0]],
-                    [r0, i64, ['-', a0, b0]],
-                    [r1a, i64, ['-', a1, b1]],
-                    [e1, i64, ['or', [select, ['u<', a1, b1], 1, 0], [select, ['u<', r1a, e0], 1, 0]]],
-                    [r1, i64, ['-', r1a, e0]],
-                    [r2a, i64, ['-', a2, b2]],
-                    [e2, i64, ['or', [select, ['u<', a2, b2], 1, 0], [select, ['u<', r2a, e1], 1, 0]]],
-                    [r2, i64, ['-', r2a, e1]],
-                    [r3a, i64, ['-', a3, b3]],
-                    [e3, i64, ['or', [select, ['u<', a3, b3], 1, 0], [select, ['u<', r3a, e2], 1, 0]]],
-                    [r3, i64, ['-', r3a, e2]]
+                    a0,
+                    [load, i64, a, 0],
+                    a1,
+                    [load, i64, a, 8],
+                    a2,
+                    [load, i64, a, 16],
+                    a3,
+                    [load, i64, a, 24],
+                    b0,
+                    [load, i64, b, 0],
+                    b1,
+                    [load, i64, b, 8],
+                    b2,
+                    [load, i64, b, 16],
+                    b3,
+                    [load, i64, b, 24],
+                    e0,
+                    ['$x25', ['u<', a0, b0]],
+                    r0,
+                    ['-', a0, b0],
+                    r1a,
+                    ['-', a1, b1],
+                    e1,
+                    ['or', ['$x25', ['u<', a1, b1]], ['$x25', ['u<', r1a, e0]]],
+                    r1,
+                    ['-', r1a, e0],
+                    r2a,
+                    ['-', a2, b2],
+                    e2,
+                    ['or', ['$x25', ['u<', a2, b2]], ['$x25', ['u<', r2a, e1]]],
+                    r2,
+                    ['-', r2a, e1],
+                    r3a,
+                    ['-', a3, b3],
+                    e3,
+                    ['or', ['$x25', ['u<', a3, b3]], ['$x25', ['u<', r3a, e2]]],
+                    r3,
+                    ['-', r3a, e2]
                 ],
                 [
-                    'if',
-                    ['!=', e3, 0],
+                    '$x12',
+                    e3,
                     [
-                        'let*',
+                        '$x8',
                         [
-                            [t0, i64, ['+', r0, ['or', [shl, 4089039554, 32], 4234356049]]],
-                            [c0, i64, [select, ['u<', t0, r0], 1, 0]],
-                            [t1a, i64, ['+', r1, ['or', [shl, 3169254061, 32], 2803342980]]],
-                            [t1, i64, ['+', t1a, c0]],
-                            [c1, i64, ['or', [select, ['u<', t1a, r1], 1, 0], [select, ['u<', t1, c0], 1, 0]]],
-                            [t2a, i64, ['+', r2, -1]],
-                            [t2, i64, ['+', t2a, c1]],
-                            [c2, i64, ['or', [select, ['u<', t2a, r2], 1, 0], [select, ['u<', t2, c1], 1, 0]]]
+                            t0,
+                            ['+', r0, ['or', [shl, 4089039554, 32], 4234356049]],
+                            c0,
+                            ['$x25', ['u<', t0, r0]],
+                            t1a,
+                            ['+', r1, ['or', [shl, 3169254061, 32], 2803342980]],
+                            t1,
+                            ['+', t1a, c0],
+                            c1,
+                            ['or', ['$x25', ['u<', t1a, r1]], ['$x25', ['u<', t1, c0]]],
+                            t2a,
+                            ['+', r2, -1],
+                            t2,
+                            ['+', t2a, c1],
+                            c2,
+                            ['or', ['$x25', ['u<', t2a, r2]], ['$x25', ['u<', t2, c1]]]
                         ],
-                        ['set!', r0, t0],
-                        ['set!', r1, t1],
-                        ['set!', r2, t2],
-                        ['set!', r3, ['+', ['+', r3, -4294967296], c2]]
+                        ['$x10', r0, t0, r1, t1, r2, t2, r3, ['+', ['+', r3, -4294967296], c2]]
                     ]
                 ],
-                [store, i64, a, 0, r0],
-                [store, i64, a, 8, r1],
-                [store, i64, a, 16, r2],
-                [store, i64, a, 24, r3]
+                ['$x3', a, 0, r0, 8, r1, 16, r2, 24, r3]
             ]
         ],
         [
             routine,
             "rt_w1d_ecc_inv_n_pub",
-            [[dp, i64], [ap, i64]],
+            [['$x7', dp, ap]],
             '->',
             nil,
             [attrs, noguard],
@@ -6033,25 +6291,41 @@ xa_air_rt_w1d_ecc_inv_pub() ->
                     [yp, ptr, ['ptr+', xy, 32]],
                     [s, ptr, ['i64->ptr', ap]],
                     [dst, ptr, ['i64->ptr', dp]],
-                    [a0, i64, [load, i64, s, 0]],
-                    [a1, i64, [load, i64, s, 8]],
-                    [a2, i64, [load, i64, s, 16]],
-                    [a3, i64, [load, i64, s, 24]],
-                    [a4, i64, [load, i64, s, 32]],
-                    [u0, i64, ['or', a0, [shl, a1, 52]]],
-                    [u1, i64, ['or', [shr, a1, 12], [shl, a2, 40]]],
-                    [u2, i64, ['or', [shr, a2, 24], [shl, a3, 28]]],
-                    [u3, i64, ['or', [shr, a3, 36], [shl, a4, 16]]],
-                    [v0, i64, ['or', [shl, 4089039554, 32], 4234356049]],
-                    [v1, i64, ['or', [shl, 3169254061, 32], 2803342980]],
-                    [v2, i64, -1],
-                    [v3, i64, -4294967296]
+                    [
+                        '$x2',
+                        a0,
+                        [load, i64, s, 0],
+                        a1,
+                        [load, i64, s, 8],
+                        a2,
+                        [load, i64, s, 16],
+                        a3,
+                        [load, i64, s, 24],
+                        a4,
+                        [load, i64, s, 32],
+                        u0,
+                        ['or', a0, [shl, a1, 52]],
+                        u1,
+                        ['or', [shr, a1, 12], [shl, a2, 40]],
+                        u2,
+                        ['or', [shr, a2, 24], [shl, a3, 28]],
+                        u3,
+                        ['or', [shr, a3, 36], [shl, a4, 16]],
+                        v0,
+                        ['or', [shl, 4089039554, 32], 4234356049],
+                        v1,
+                        ['or', [shl, 3169254061, 32], 2803342980],
+                        v2,
+                        -1,
+                        v3,
+                        -4294967296
+                    ]
                 ],
                 [memset, xy, 0, 64],
                 [store, i64, xp, 0, 1],
                 [
-                    'if',
-                    ['!=', ['or', u0, ['or', u1, ['or', u2, u3]]], 0],
+                    '$x12',
+                    ['or', u0, ['or', u1, ['or', u2, u3]]],
                     [
                         while,
                         [
@@ -6070,77 +6344,98 @@ xa_air_rt_w1d_ecc_inv_pub() ->
                         [
                             while,
                             ['and', ['==', ['and', u0, 1], 0], ['!=', ['or', u0, ['or', u1, ['or', u2, u3]]], 0]],
-                            ['set!', u0, ['or', [shr, u0, 1], [shl, u1, 63]]],
-                            ['set!', u1, ['or', [shr, u1, 1], [shl, u2, 63]]],
-                            ['set!', u2, ['or', [shr, u2, 1], [shl, u3, 63]]],
-                            ['set!', u3, [shr, u3, 1]],
+                            [
+                                '$x10',
+                                u0,
+                                ['or', [shr, u0, 1], [shl, u1, 63]],
+                                u1,
+                                ['or', [shr, u1, 1], [shl, u2, 63]],
+                                u2,
+                                ['or', [shr, u2, 1], [shl, u3, 63]],
+                                u3,
+                                [shr, u3, 1]
+                            ],
                             ['call-void', "rt_w1d_ecc_halve_n", xp]
                         ],
                         [
                             while,
                             ['and', ['==', ['and', v0, 1], 0], ['!=', ['or', v0, ['or', v1, ['or', v2, v3]]], 0]],
-                            ['set!', v0, ['or', [shr, v0, 1], [shl, v1, 63]]],
-                            ['set!', v1, ['or', [shr, v1, 1], [shl, v2, 63]]],
-                            ['set!', v2, ['or', [shr, v2, 1], [shl, v3, 63]]],
-                            ['set!', v3, [shr, v3, 1]],
+                            [
+                                '$x10',
+                                v0,
+                                ['or', [shr, v0, 1], [shl, v1, 63]],
+                                v1,
+                                ['or', [shr, v1, 1], [shl, v2, 63]],
+                                v2,
+                                ['or', [shr, v2, 1], [shl, v3, 63]],
+                                v3,
+                                [shr, v3, 1]
+                            ],
                             ['call-void', "rt_w1d_ecc_halve_n", yp]
                         ],
                         [
-                            'let',
+                            '$x9',
                             [
+                                ge,
                                 [
-                                    ge,
-                                    i64,
+                                    select,
+                                    ['!=', u3, v3],
+                                    ['$x25', ['u>', u3, v3]],
                                     [
                                         select,
-                                        ['!=', u3, v3],
-                                        [select, ['u>', u3, v3], 1, 0],
-                                        [
-                                            select,
-                                            ['!=', u2, v2],
-                                            [select, ['u>', u2, v2], 1, 0],
-                                            [select, ['!=', u1, v1], [select, ['u>', u1, v1], 1, 0], [select, ['u>=', u0, v0], 1, 0]]
-                                        ]
+                                        ['!=', u2, v2],
+                                        ['$x25', ['u>', u2, v2]],
+                                        [select, ['!=', u1, v1], ['$x25', ['u>', u1, v1]], ['$x25', ['u>=', u0, v0]]]
                                     ]
                                 ]
                             ],
                             [
-                                'if',
-                                ['!=', ge, 0],
+                                '$x12',
+                                ge,
                                 [
-                                    'let*',
+                                    '$x8',
                                     [
-                                        [b0, i64, [select, ['u<', u0, v0], 1, 0]],
-                                        [d0, i64, ['-', u0, v0]],
-                                        [d1a, i64, ['-', u1, v1]],
-                                        [b1, i64, ['or', [select, ['u<', u1, v1], 1, 0], [select, ['u<', d1a, b0], 1, 0]]],
-                                        [d1, i64, ['-', d1a, b0]],
-                                        [d2a, i64, ['-', u2, v2]],
-                                        [b2, i64, ['or', [select, ['u<', u2, v2], 1, 0], [select, ['u<', d2a, b1], 1, 0]]],
-                                        [d2, i64, ['-', d2a, b1]]
+                                        b0,
+                                        ['$x25', ['u<', u0, v0]],
+                                        d0,
+                                        ['-', u0, v0],
+                                        d1a,
+                                        ['-', u1, v1],
+                                        b1,
+                                        ['or', ['$x25', ['u<', u1, v1]], ['$x25', ['u<', d1a, b0]]],
+                                        d1,
+                                        ['-', d1a, b0],
+                                        d2a,
+                                        ['-', u2, v2],
+                                        b2,
+                                        ['or', ['$x25', ['u<', u2, v2]], ['$x25', ['u<', d2a, b1]]],
+                                        d2,
+                                        ['-', d2a, b1]
                                     ],
-                                    ['set!', u0, d0],
-                                    ['set!', u1, d1],
-                                    ['set!', u2, d2],
-                                    ['set!', u3, ['-', ['-', u3, v3], b2]],
+                                    ['$x10', u0, d0, u1, d1, u2, d2, u3, ['-', ['-', u3, v3], b2]],
                                     ['call-void', "rt_w1d_ecc_sub_n", xp, yp]
                                 ],
                                 [
-                                    'let*',
+                                    '$x8',
                                     [
-                                        [b0, i64, [select, ['u<', v0, u0], 1, 0]],
-                                        [d0, i64, ['-', v0, u0]],
-                                        [d1a, i64, ['-', v1, u1]],
-                                        [b1, i64, ['or', [select, ['u<', v1, u1], 1, 0], [select, ['u<', d1a, b0], 1, 0]]],
-                                        [d1, i64, ['-', d1a, b0]],
-                                        [d2a, i64, ['-', v2, u2]],
-                                        [b2, i64, ['or', [select, ['u<', v2, u2], 1, 0], [select, ['u<', d2a, b1], 1, 0]]],
-                                        [d2, i64, ['-', d2a, b1]]
+                                        b0,
+                                        ['$x25', ['u<', v0, u0]],
+                                        d0,
+                                        ['-', v0, u0],
+                                        d1a,
+                                        ['-', v1, u1],
+                                        b1,
+                                        ['or', ['$x25', ['u<', v1, u1]], ['$x25', ['u<', d1a, b0]]],
+                                        d1,
+                                        ['-', d1a, b0],
+                                        d2a,
+                                        ['-', v2, u2],
+                                        b2,
+                                        ['or', ['$x25', ['u<', v2, u2]], ['$x25', ['u<', d2a, b1]]],
+                                        d2,
+                                        ['-', d2a, b1]
                                     ],
-                                    ['set!', v0, d0],
-                                    ['set!', v1, d1],
-                                    ['set!', v2, d2],
-                                    ['set!', v3, ['-', ['-', v3, u3], b2]],
+                                    ['$x10', v0, d0, v1, d1, v2, d2, v3, ['-', ['-', v3, u3], b2]],
                                     ['call-void', "rt_w1d_ecc_sub_n", yp, xp]
                                 ]
                             ]
@@ -6151,17 +6446,34 @@ xa_air_rt_w1d_ecc_inv_pub() ->
                     'let*',
                     [
                         [rp, ptr, [select, ['and', ['==', u0, 1], ['==', ['or', u1, ['or', u2, u3]], 0]], xp, yp]],
-                        [r0, i64, [load, i64, rp, 0]],
-                        [r1, i64, [load, i64, rp, 8]],
-                        [r2, i64, [load, i64, rp, 16]],
-                        [r3, i64, [load, i64, rp, 24]],
-                        [m52, i64, 4503599627370495]
+                        [
+                            '$x2',
+                            r0,
+                            [load, i64, rp, 0],
+                            r1,
+                            [load, i64, rp, 8],
+                            r2,
+                            [load, i64, rp, 16],
+                            r3,
+                            [load, i64, rp, 24],
+                            m52,
+                            4503599627370495
+                        ]
                     ],
-                    [store, i64, dst, 0, ['and', r0, m52]],
-                    [store, i64, dst, 8, ['and', ['or', [shr, r0, 52], [shl, r1, 12]], m52]],
-                    [store, i64, dst, 16, ['and', ['or', [shr, r1, 40], [shl, r2, 24]], m52]],
-                    [store, i64, dst, 24, ['and', ['or', [shr, r2, 28], [shl, r3, 36]], m52]],
-                    [store, i64, dst, 32, [shr, r3, 16]]
+                    [
+                        '$x3',
+                        dst,
+                        0,
+                        ['and', r0, m52],
+                        8,
+                        ['and', ['or', [shr, r0, 52], [shl, r1, 12]], m52],
+                        16,
+                        ['and', ['or', [shr, r1, 40], [shl, r2, 24]], m52],
+                        24,
+                        ['and', ['or', [shr, r2, 28], [shl, r3, 36]], m52],
+                        32,
+                        [shr, r3, 16]
+                    ]
                 ]
             ]
         ]
@@ -6735,6 +7047,12 @@ al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_len(nil) -> 0;
+al_len({al_vec, L}) -> length(L);
+al_len(M) when is_map(M) -> map_size(M);
+al_len(L) when is_list(L) -> length(L);
+al_len(B) when is_binary(B) -> byte_size(B).
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of

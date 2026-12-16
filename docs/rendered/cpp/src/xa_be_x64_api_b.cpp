@@ -1571,7 +1571,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       }
     } else if (al_equal(op, "call.rt")) {
       const auto rtn = al_if((al_is_pair(args) && al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-sym"))), [&]() { return al_str(xa_air_v_op_arg1(al_head(args))); }, [&]() { return ""; });
-      if ((!(al_equal(rtn, ""))) && (al_truthy(xa_be_x64_peep_rt_sv_p(rtn)) || al_has(rt_m, rtn))) {
+      if ((!(al_equal(rtn, ""))) && al_truthy(xa_air_ipa_svnm_x64_rt_ok_p(rtn, rt_m))) {
         return xa_air_ipa_svnm_local_insts_ok_p(insts, al_fx_add(i, int64_t{1}), n, mv_m, rt_m);
       } else {
         return false;

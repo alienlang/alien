@@ -4473,25 +4473,26 @@ xa_be_x64_leaf_epi_pops_p(Code, P, Pushes, Alloc) ->
 
 %% Map boxed `!ffi` zero-copy crypto runtime label `rtn` (with exact arity `n`) to its `no-tc` kernel label, or nil.
 xa_be_leaf_zc_rt_target(Rtn, N) ->
-    Hit = assoc(
-        Rtn,
-        [
-            ["rt_ffi_zc_sha256", 4 | "rt_zc_sha256_raw"],
-            ["rt_ffi_zc_hmac_sha256", 6 | "rt_zc_hmac_sha256_raw"],
-            ["rt_ffi_zc_chacha20_hp_mask", 6 | "rt_zc_chacha20_hp_mask_raw"],
-            ["rt_ffi_zc_chacha20_block", 7 | "rt_zc_chacha20_block_raw"],
-            ["rt_ffi_zc_chacha20_xor", 9 | "rt_zc_chacha20_xor_raw"],
-            ["rt_ffi_zc_aes128_gcm_seal", 12 | "rt_zc_aes128_gcm_seal_ctx"],
-            ["rt_ffi_zc_aes128_gcm_open", 12 | "rt_zc_aes128_gcm_open_ctx"],
-            ["rt_ffi_zc_aes256_gcm_seal", 12 | "rt_zc_aes256_gcm_seal_ctx"],
-            ["rt_ffi_zc_aes256_gcm_open", 12 | "rt_zc_aes256_gcm_open_ctx"],
-            ["rt_ffi_zc_chacha20_poly1305_seal", 12 | "rt_zc_chacha20_poly1305_seal_ctx"],
-            ["rt_ffi_zc_chacha20_poly1305_open", 12 | "rt_zc_chacha20_poly1305_open_ctx"]
-        ]
-    ),
-    case ((is_list(Hit) andalso Hit =/= []) andalso (al_car(al_cdr(Hit)) =:= N)) of
-        true -> al_cdr(al_cdr(Hit));
-        false -> nil
+    case ((not is_list(Rtn)) orelse
+        (al_len(Rtn) < 16) orelse
+        (not al_truthy(string_eq_at(Rtn, 0, "rt_ffi_zc_")))) of
+        true -> nil;
+        false ->
+            Stem = al_sub(Rtn, 10, al_len(Rtn)),
+            C = xa_kv_code(
+                Stem,
+                " sha256:4 hmac_sha256:6 hmac_sha256_trunc:6 aes128_ecb_block:6 aes256_ecb_block:6 chacha20_hp_mask:6 chacha20_block:7 chacha20_xor:9 hkdf_sha256_extract:6 hkdf_sha256_expand:6 hkdf_sha256_expand_label:8 aes128_gcm_seal:< aes128_gcm_open:< aes128_gcm_open_noclobb:< aes256_gcm_seal:< aes256_gcm_open:< aes256_gcm_open_noclobb:< chacha20_poly1305_seal:< chacha20_poly1305_open:< chacha20_poly1305_open_noclobb:< aes128_gcm_ctx_seal:; aes128_gcm_ctx_open:; aes128_gcm_ctx_open_noclobb:; aes256_gcm_ctx_seal:; aes256_gcm_ctx_open:; aes256_gcm_ctx_open_noclobb:; aes128_ecb_ctx_init:3 aes128_ecb_ctx_encrypt_block:5 aes128_ecb_ctx_hp_mask:5 aes128_ecb_ctx_wipe:1 aes256_ecb_ctx_init:3 aes256_ecb_ctx_encrypt_block:5 aes256_ecb_ctx_hp_mask:5 aes256_ecb_ctx_wipe:1 aes128_gcm_ctx_init:3 aes128_gcm_ctx_wipe:1 aes256_gcm_ctx_init:3 aes256_gcm_ctx_wipe:1 "
+            ),
+            case ((C =:= 0) orelse (not (al_wrap((C - 48)) =:= N))) of
+                true -> nil;
+                false -> case ((N =:= 11) orelse (N =:= 12)) of
+                    true -> ("rt_zc_" ++ Stem ++ "_ctx");
+                    false -> case ((N =:= 1) orelse (N =:= 3) orelse (N =:= 5)) of
+                        true -> ("rt_zc_" ++ Stem);
+                        false -> ("rt_zc_" ++ Stem ++ "_raw")
+                    end
+                end
+            end
     end.
 
 %% True when `params` is a list of alternating `(c-ptr, i64)` pairs.
@@ -4507,37 +4508,47 @@ xa_be_leaf_zc_pairs_ok_p(Params) ->
         end
     end.
 
-%% True when `params` matches the exact zero-copy C-ABI parameter layout for `nparams` (4/6/12 pairs, or 7/9 with counter).
+%% True when `params` matches the exact zero-copy C-ABI parameter layout for `nparams` (4/6/8/12 pairs, 1/3/5/11 ctx+pairs, or 7/9 counter).
 % local
 xa_be_leaf_zc_params_ok_p(Params, Nparams) ->
     case ((Nparams =:= 7) orelse (Nparams =:= 9)) of
-        true ->
-            case (is_list(Params) andalso Params =/= []) of
+        true -> case (is_list(Params) andalso Params =/= []) of
+            true ->
+                case al_pairp(al_cdr(Params)) of
+                    true ->
+                        case al_pairp(al_cdr(al_cdr(Params))) of
+                            true ->
+                                case (xa_be_x64_param_fty(al_car(Params)) =:= "c-ptr") of
+                                    true ->
+                                        case (xa_be_x64_param_fty(al_car(al_cdr(Params))) =:= "i64") of
+                                            true ->
+                                                case (xa_be_x64_param_fty(al_nth(2, Params)) =:= "i64") of
+                                                    true ->
+                                                        xa_be_leaf_zc_pairs_ok_p(al_cdr(al_cdr(al_cdr(Params))));
+                                                    false -> nil
+                                                end;
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end;
+                    false -> nil
+                end;
+            false -> nil
+        end;
+        false -> case ((Nparams band 1) =:= 1) of
+            true -> case (is_list(Params) andalso Params =/= []) of
                 true ->
-                    case al_pairp(al_cdr(Params)) of
+                    case (xa_be_x64_param_fty(al_car(Params)) =:= "c-ptr") of
                         true ->
-                            case al_pairp(al_cdr(al_cdr(Params))) of
-                                true ->
-                                    case (xa_be_x64_param_fty(al_car(Params)) =:= "c-ptr") of
-                                        true ->
-                                            case (xa_be_x64_param_fty(al_car(al_cdr(Params))) =:= "i64") of
-                                                true ->
-                                                    case (xa_be_x64_param_fty(al_nth(2, Params)) =:= "i64") of
-                                                        true ->
-                                                            xa_be_leaf_zc_pairs_ok_p(al_cdr(al_cdr(al_cdr(Params))));
-                                                        false -> nil
-                                                    end;
-                                                false -> nil
-                                            end;
-                                        false -> nil
-                                    end;
-                                false -> nil
-                            end;
+                            xa_be_leaf_zc_pairs_ok_p(al_cdr(Params));
                         false -> nil
                     end;
                 false -> nil
             end;
-        false -> xa_be_leaf_zc_pairs_ok_p(Params)
+            false -> xa_be_leaf_zc_pairs_ok_p(Params)
+        end
     end.
 
 %% Build name -> block map for AIR-L function blocks `blks` from index `i` to `nb`.
@@ -4802,11 +4813,7 @@ xa_be_leaf_zc_crypto_match(D, Flbl, Idx) ->
     Nparams = xa_list_len(Params),
     RetTy = al_str(xa_ffi_exp_ret(D)),
     case (not ((is_list(Hit) andalso Hit =/= []) andalso
-        ((Nparams =:= 4) orelse
-            (Nparams =:= 6) orelse
-            (Nparams =:= 7) orelse
-            (Nparams =:= 9) orelse
-            (Nparams =:= 12)) andalso
+        al_truthy(xa_be_x64_leaf_in_p(Nparams, [1, 3, 4, 5, 6, 7, 8, 9, 11, 12])) andalso
         ((RetTy =:= "i64") orelse (RetTy =:= "int")) andalso
         al_truthy(xa_be_leaf_zc_params_ok_p(Params, Nparams)) andalso
         (string:lowercase(al_str(xa_air_fn_name(al_car(Hit)))) =:= string:lowercase(al_str(xa_ffi_exp_alien_fn(D)))))) of
@@ -4842,13 +4849,13 @@ xa_be_leaf_zc_crypto_match(D, Flbl, Idx) ->
             end
     end.
 
-%% Build SysV x86-64 `xa_lf_fast_<c-sym>` MIR: tail jump (<= 6 args) or framed stack packer for 7 (64B), 9 (80B), 12 (96B).
+%% Build SysV x86-64 `xa_lf_fast_<c-sym>` MIR: tail jump (<= 6 args) or framed stack packer for 7/8 (64B), 9 (80B), 11/12 (96B).
 % local
 xa_be_x64_leaf_zc_fast_body(CSym, RtZcSym, Nparams) ->
     case (Nparams =< 6) of
         true -> [[0, xa_be_leaf_fast_lbl(CSym)], [7, RtZcSym]];
         false ->
-            Fsz = case (Nparams =:= 7) of
+            Fsz = case ((Nparams =:= 7) orelse (Nparams =:= 8)) of
                 true -> 64;
                 false -> case (Nparams =:= 9) of
                     true -> 80;
@@ -4867,22 +4874,41 @@ xa_be_x64_leaf_zc_fast_body(CSym, RtZcSym, Nparams) ->
             ],
             PackStk = case (Nparams =:= 7) of
                 true -> [[2, 0, 5, 16], [3, 5, -16, 0]];
-                false -> case (Nparams =:= 9) of
-                    true -> [[2, 0, 5, 16], [2, 10, 5, 24], [3, 5, -32, 0], [3, 5, -24, 10], [2, 0, 5, 32], [3, 5, -16, 0]];
-                    false -> [
-                        [2, 0, 5, 16],
-                        [2, 10, 5, 24],
-                        [3, 5, -48, 0],
-                        [3, 5, -40, 10],
-                        [2, 0, 5, 32],
-                        [2, 10, 5, 40],
-                        [3, 5, -32, 0],
-                        [3, 5, -24, 10],
-                        [2, 0, 5, 48],
-                        [2, 10, 5, 56],
-                        [3, 5, -16, 0],
-                        [3, 5, -8, 10]
-                    ]
+                false -> case (Nparams =:= 8) of
+                    true -> [[2, 0, 5, 16], [2, 10, 5, 24], [3, 5, -16, 0], [3, 5, -8, 10]];
+                    false -> case (Nparams =:= 9) of
+                        true -> [[2, 0, 5, 16], [2, 10, 5, 24], [3, 5, -32, 0], [3, 5, -24, 10], [2, 0, 5, 32], [3, 5, -16, 0]];
+                        false -> case (Nparams =:= 11) of
+                            true -> [
+                                [2, 0, 5, 16],
+                                [2, 10, 5, 24],
+                                [3, 5, -48, 0],
+                                [3, 5, -40, 10],
+                                [2, 0, 5, 32],
+                                [2, 10, 5, 40],
+                                [3, 5, -32, 0],
+                                [3, 5, -24, 10],
+                                [2, 0, 5, 48],
+                                [27, 10, 10],
+                                [3, 5, -16, 0],
+                                [3, 5, -8, 10]
+                            ];
+                            false -> [
+                                [2, 0, 5, 16],
+                                [2, 10, 5, 24],
+                                [3, 5, -48, 0],
+                                [3, 5, -40, 10],
+                                [2, 0, 5, 32],
+                                [2, 10, 5, 40],
+                                [3, 5, -32, 0],
+                                [3, 5, -24, 10],
+                                [2, 0, 5, 48],
+                                [2, 10, 5, 56],
+                                [3, 5, -16, 0],
+                                [3, 5, -8, 10]
+                            ]
+                        end
+                    end
                 end
             end,
             al_cons([0, xa_be_leaf_fast_lbl(CSym)], xa_append_fast(
@@ -4969,6 +4995,9 @@ al_len({al_vec, L}) -> length(L);
 al_len(M) when is_map(M) -> map_size(M);
 al_len(L) when is_list(L) -> length(L);
 al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of

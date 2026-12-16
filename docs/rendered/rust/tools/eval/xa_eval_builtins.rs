@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 180 fns, 0 structs | 12 effectful]
+// [Alien pure view (rust) | 192 fns, 0 structs | 12 effectful]
 // effects: spawn=1
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
@@ -1033,6 +1033,102 @@ pub fn xae_b_bytes_chacha20_xor(args: Val, genv: Val) -> Val {
         xae_raise("bytes-chacha20-xor expects 4 arguments");
     }
     bytes_chacha20_xor(nth(0, args), nth(1, args), nth(2, args), nth(3, args))
+}
+
+/// Builtin handler for RFC 5869 bytes-hkdf-sha256-expand(prk, info, length).
+pub fn xae_b_bytes_hkdf_sha256_expand(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 3)) {
+        xae_raise("bytes-hkdf-sha256-expand expects 3 arguments");
+    }
+    bytes_hkdf_sha256_expand(nth(0, args), nth(1, args), nth(2, args))
+}
+
+/// Builtin handler for RFC 8446 bytes-hkdf-sha256-expand-label(secret, label, ctx, length).
+pub fn xae_b_bytes_hkdf_sha256_expand_label(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 4)) {
+        xae_raise("bytes-hkdf-sha256-expand-label expects 4 arguments");
+    }
+    bytes_hkdf_sha256_expand_label(nth(0, args), nth(1, args), nth(2, args), nth(3, args))
+}
+
+/// Builtin handler for secret-slot-from-bytes(bytes).
+pub fn xae_b_secret_slot_from_bytes(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 1)) {
+        xae_raise("secret-slot-from-bytes expects 1 argument");
+    }
+    secret_slot_from_bytes(nth(0, args))
+}
+
+/// Builtin handler for secret-slot-len(slot).
+pub fn xae_b_secret_slot_len(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 1)) {
+        xae_raise("secret-slot-len expects 1 argument");
+    }
+    secret_slot_len(nth(0, args))
+}
+
+/// Builtin handler for secret-slot-live-p(slot).
+pub fn xae_b_secret_slot_live_p(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 1)) {
+        xae_raise("secret-slot-live-p expects 1 argument");
+    }
+    secret_slot_live_p(nth(0, args))
+}
+
+/// Builtin handler for secret-slot-wipe!(slot).
+pub fn xae_b_secret_slot_wipe(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 1)) {
+        xae_raise("secret-slot-wipe! expects 1 argument");
+    }
+    secret_slot_wipe_bang(nth(0, args))
+}
+
+/// Builtin handler for secret-slot-aes128-ecb(slot, blk16).
+pub fn xae_b_secret_slot_aes128_ecb(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 2)) {
+        xae_raise("secret-slot-aes128-ecb expects 2 arguments");
+    }
+    secret_slot_aes128_ecb(nth(0, args), nth(1, args))
+}
+
+/// Builtin handler for secret-slot-aes256-ecb(slot, blk16).
+pub fn xae_b_secret_slot_aes256_ecb(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 2)) {
+        xae_raise("secret-slot-aes256-ecb expects 2 arguments");
+    }
+    secret_slot_aes256_ecb(nth(0, args), nth(1, args))
+}
+
+/// Builtin handler for secret-slot-aes128-ecb-into(dst, slot, src, src-off).
+pub fn xae_b_secret_slot_aes128_ecb_into(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 4)) {
+        xae_raise("secret-slot-aes128-ecb-into expects 4 arguments");
+    }
+    secret_slot_aes128_ecb_into(nth(0, args), nth(1, args), nth(2, args), nth(3, args))
+}
+
+/// Builtin handler for secret-slot-aes256-ecb-into(dst, slot, src, src-off).
+pub fn xae_b_secret_slot_aes256_ecb_into(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 4)) {
+        xae_raise("secret-slot-aes256-ecb-into expects 4 arguments");
+    }
+    secret_slot_aes256_ecb_into(nth(0, args), nth(1, args), nth(2, args), nth(3, args))
+}
+
+/// Builtin handler for secret-slot-aes128-ecb-u64(slot, src, off).
+pub fn xae_b_secret_slot_aes128_ecb_u64(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 3)) {
+        xae_raise("secret-slot-aes128-ecb-u64 expects 3 arguments");
+    }
+    secret_slot_aes128_ecb_u64(nth(0, args), nth(1, args), nth(2, args))
+}
+
+/// Builtin handler for secret-slot-aes128-hp-mask5(slot, src, off).
+pub fn xae_b_secret_slot_aes128_hp_mask5(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 3)) {
+        xae_raise("secret-slot-aes128-hp-mask5 expects 3 arguments");
+    }
+    secret_slot_aes128_hp_mask5(nth(0, args), nth(1, args), nth(2, args))
 }
 
 /// Builtin handler for symbol-to-string mapping nil to "nil" and rejecting non-symbols with Runtime type error.
