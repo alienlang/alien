@@ -743,21 +743,28 @@
         (t
          (res/Ok (make-sixloreasmtable nil rf-ep ifc-ep))))))
 
+  ;; Saturating non-negative millisecond addition (prevents 61-bit fixnum wraparound).
+  (def- sat-add-ms ((base-ms i64) (delta-ms i64)) -> i64
+    (let ((hi 1152921504606846975))
+      (cond ((fx<= delta-ms 0) base-ms)
+            ((fx> base-ms (fx- hi delta-ms)) hi)
+            (t (fx+ base-ms delta-ms)))))
+
   ;; Return true iff any slot in slots has exceeded its 10,000 ms TTL at now-ms.
   (def- slots-any-expired-p ((slots (list SixLoFragSlot)) (now-ms i64)) -> bool
     (cond
       ((null slots) nil)
-      ((fx> now-ms (fx+ (sixlofragslot-created-ms (car slots)) (WPAN-6LO-SLOT-TTL-MS)))
+      ((fx> now-ms (sat-add-ms (sixlofragslot-created-ms (car slots)) (WPAN-6LO-SLOT-TTL-MS)))
        t)
       (t (slots-any-expired-p (cdr slots) now-ms))))
 
-  ;; Filter out expired reassembly slots where now-ms > created-ms + WPAN-6LO-SLOT-TTL-MS.
+  ;; Filter out expired reassembly slots where now-ms > sat_add(created-ms, WPAN-6LO-SLOT-TTL-MS).
   (def- sweep-slots-loop ((slots (list SixLoFragSlot)) (now-ms i64) (acc (list SixLoFragSlot)))
       -> (list SixLoFragSlot)
     (if (null slots)
       (reverse acc)
       (let* ((slot (car slots))
-             (exp-ms (fx+ (sixlofragslot-created-ms slot) (WPAN-6LO-SLOT-TTL-MS))))
+             (exp-ms (sat-add-ms (sixlofragslot-created-ms slot) (WPAN-6LO-SLOT-TTL-MS))))
         (if (fx> now-ms exp-ms)
           (sweep-slots-loop (cdr slots) now-ms acc)
           (sweep-slots-loop (cdr slots) now-ms (cons slot acc))))))

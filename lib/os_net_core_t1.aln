@@ -855,7 +855,7 @@
                                           (cs/oprecord-payload-delivered op) ""
                                           handle handle-gen nil))
                       (t (cs/netcallresult-outcome cr))))
-                  (dl (fx+ now-ms (fx+ (t1endpointslot-drain-bound-ms ep) (ifc/TUPLE-HOLD-MS))))
+                  (dl (sat-add-ms (sat-add-ms now-ms (t1endpointslot-drain-bound-ms ep)) (ifc/TUPLE-HOLD-MS)))
                   (nb (if (fx> dl (t1endpointslot-next-open-not-before ep))
                         dl
                         (t1endpointslot-next-open-not-before ep)))
@@ -874,6 +874,13 @@
                                      rxh2 (t1state-next-ip-id t1-pre))))
              (make-t1callresult "" st1 t1b out "" nil)))))))
 
+  ;; Saturating non-negative millisecond addition (prevents 61-bit fixnum wraparound).
+  (def- sat-add-ms ((base-ms i64) (delta-ms i64)) -> i64
+    (let ((hi 1152921504606846975))
+      (cond ((fx<= delta-ms 0) base-ms)
+            ((fx> base-ms (fx- hi delta-ms)) hi)
+            (t (fx+ base-ms delta-ms)))))
+
   ;; Account for a TX completion on T1; returns TX credit and moves monotone next_open_not_before if closed.
   (def net-t1-tx-complete ((t1 T1State) (ep-idx i64) (is-arp bool) (now-ms i64)) -> T1State
     (let* ((cr2 (if (fx< (t1state-tx-free-credits t1) (T1-TX-CREDITS-MAX))
@@ -885,7 +892,7 @@
                           (rem (if (fx> (t1endpointslot-outstanding-posts ep) 0)
                                  (fx- (t1endpointslot-outstanding-posts ep) 1)
                                  0))
-                          (dl (fx+ now-ms (fx+ (t1endpointslot-drain-bound-ms ep) (ifc/TUPLE-HOLD-MS))))
+                          (dl (sat-add-ms (sat-add-ms now-ms (t1endpointslot-drain-bound-ms ep)) (ifc/TUPLE-HOLD-MS)))
                           (nb (if (and (not (t1endpointslot-in-use ep))
                                        (fx> dl (t1endpointslot-next-open-not-before ep)))
                                 dl

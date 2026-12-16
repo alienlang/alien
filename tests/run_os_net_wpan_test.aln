@@ -627,7 +627,19 @@
          (ok (chk (and (not (null unfrag-pkt)) (fx= (len unfrag-pkt) 49)
                        (equal (sub unfrag-pkt 8 24) ip-a)
                        (err-has-p unfrag-spoof "peer_src_ipv6_mismatch"))
-                  "M5: unfragmented IPHC (011xxxxx) ingests via wpan-6lo-ingest-frag with src binding" ok)))
+                  "M5: unfragmented IPHC (011xxxxx) ingests via wpan-6lo-ingest-frag with src binding" ok))
+         ;; 61-bit sweep saturation: near-FIXNUM_MAX created-ms must not wrap negative and evict live slots.
+         (hi 1152921504606846900)
+         (sl-hi (wpan/make-sixlofragslot "" 1 1 1 ext-a dst-e 1 77 64 hi t nil nil nil 48))
+         (sl-old (wpan/make-sixlofragslot "" 1 1 1 ext-b dst-e 1 78 64 1000 t nil nil nil 48))
+         (tbl-one (wpan/make-sixloreasmtable (list sl-hi) 1 1))
+         (sw-one (wpan/wpan-6lo-sweep-expired tbl-one hi))
+         (sw-mix (wpan/wpan-6lo-sweep-expired (wpan/make-sixloreasmtable (list sl-old sl-hi) 1 1) hi))
+         (ok (chk (and (eq sw-one tbl-one)
+                       (fx= (len (wpan/sixloreasmtable-slots sw-one)) 1)
+                       (fx= (len (wpan/sixloreasmtable-slots sw-mix)) 1)
+                       (fx= (wpan/sixlofragslot-dgram-tag (car (wpan/sixloreasmtable-slots sw-mix))) 77))
+                  "wpan-6lo-sweep-expired saturates 61-bit TTL without evicting near-FIXNUM_MAX live slots" ok)))
     ok))
 
 ;; Verify os_net_ipv6 static-peer helpers, M4 persistent NdpCache rate limits & src verify, and SSRF.
