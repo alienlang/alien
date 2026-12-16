@@ -694,6 +694,131 @@
       ((res/Ok bs) (any-err-has-p (au/audit-x64-coff p bs) "exceeds non-process cap 256"))
       (_ nil))))
 
+;; Append one 40-byte COFF section header onto `sb`.
+(def- push-one-coff-sec ((sb !strbuf) (nm str) (rsz i64) (rptr i64) (relp i64) (nrel i64) (ch i64)) -> !strbuf
+  (let* (((s1 !strbuf) (push-rep-b (strbuf-push-str! sb nm) 0 (fx- 8 (len nm))))
+         ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s1 0) 0))
+         ((s3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s2 rsz) rptr))
+         ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s3 relp) 0))
+         ((s5 !strbuf) (strbuf-push-u16! (strbuf-push-u16! s4 nrel) 0)))
+    (strbuf-push-u32! s5 ch)))
+
+;; Build a minimal valid x64 COFF object containing .text/.rdata/.pdata/.xdata plus one or two .bss sections
+;; (IMAGE_SCN_CNT_UNINITIALIZED_DATA, PointerToRawData=0, SizeOfRawData=bss-sz) and an optional .bss relocation.
+(def- mk-bss-coff ((bss-sz i64) (two-bss bool) (bss-rel bool)) -> str
+  (let* ((nsec (if two-bss 6 5))
+         (text-off (fx+ 20 (fx* nsec 40)))
+         (rel-off (fx+ text-off 4))
+         (rel-bytes (if bss-rel 10 0))
+         (sym-off (fx+ rel-off rel-bytes))
+         (str-off (fx+ sym-off 18))
+         (tot (fx+ str-off 4))
+         ((s0 !strbuf) (strbuf-new tot))
+         ((s1 !strbuf) (strbuf-push-u16! (strbuf-push-u16! s0 34404) nsec))
+         ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s1 0) sym-off) 1))
+         ((s3 !strbuf) (strbuf-push-u16! (strbuf-push-u16! s2 0) 0))
+         ((s4 !strbuf) (push-one-coff-sec s3 ".text" 4 text-off 0 0 1610612768))
+         ((s5 !strbuf) (push-one-coff-sec s4 ".rdata" 0 0 0 0 1073741888))
+         ((s6 !strbuf) (push-one-coff-sec s5 ".pdata" 0 0 0 0 1073741888))
+         ((s7 !strbuf) (push-one-coff-sec s6 ".xdata" 0 0 0 0 1073741888))
+         ((s8 !strbuf) (push-one-coff-sec s7 ".bss" bss-sz 0 (if bss-rel rel-off 0) (if bss-rel 1 0) 3221225600))
+         ((s9 !strbuf) (if two-bss (push-one-coff-sec s8 ".bss$2" bss-sz 0 0 0 3221225600) s8))
+         ;; .text body: 3x nop + ret
+         ((s10 !strbuf) (strbuf-push-u32! s9 3281031312))
+         ;; Optional 10-byte COFF relocation targeting .bss offset 0 -> sym 0
+         ((s11 !strbuf) (if bss-rel (strbuf-push-u16! (strbuf-push-u32! (strbuf-push-u32! s10 0) 0) 4) s10))
+         ;; 1 symbol "foo" in sec 1 (.text)
+         ((s12 !strbuf) (push-rep-b (strbuf-push-str! s11 "foo") 0 5))
+         ((s13 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-u16!
+                          (strbuf-push-u16! (strbuf-push-u32! s12 0) 1) 32) 2) 0)))
+    (strbuf-to-str (strbuf-push-u32! s13 4))))
+
+;; Build a minimal x64 COFF object with a 5th custom section `.sec5` for header-overlap and `is-bss` sub-clause pins.
+;; When `rptr < 0`, `.sec5` points directly at `payload` immediately after `.text` (`>= 20 + 40 * nsec`).
+(def- mk-sec-edge-coff ((rsz i64) (rptr i64) (ch i64) (payload str)) -> str
+  (let* ((nsec 5)
+         (text-off (fx+ 20 (fx* nsec 40)))
+         (pay-off (fx+ text-off 4))
+         (sec-rptr (if (fx< rptr 0) pay-off rptr))
+         (sym-off (fx+ pay-off (len payload)))
+         (str-off (fx+ sym-off 18))
+         (tot (fx+ str-off 4))
+         ((s0 !strbuf) (strbuf-new tot))
+         ((s1 !strbuf) (strbuf-push-u16! (strbuf-push-u16! s0 34404) nsec))
+         ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s1 0) sym-off) 1))
+         ((s3 !strbuf) (strbuf-push-u16! (strbuf-push-u16! s2 0) 0))
+         ((s4 !strbuf) (push-one-coff-sec s3 ".text" 4 text-off 0 0 1610612768))
+         ((s5 !strbuf) (push-one-coff-sec s4 ".rdata" 0 0 0 0 1073741888))
+         ((s6 !strbuf) (push-one-coff-sec s5 ".pdata" 0 0 0 0 1073741888))
+         ((s7 !strbuf) (push-one-coff-sec s6 ".xdata" 0 0 0 0 1073741888))
+         ((s8 !strbuf) (push-one-coff-sec s7 ".sec5" rsz sec-rptr 0 0 ch))
+         ((s9 !strbuf) (strbuf-push-str! (strbuf-push-u32! s8 3281031312) payload))
+         ((s10 !strbuf) (push-rep-b (strbuf-push-str! s9 "foo") 0 5))
+         ((s11 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-u16!
+                          (strbuf-push-u16! (strbuf-push-u32! s10 0) 1) 32) 2) 0)))
+    (strbuf-to-str (strbuf-push-u32! s11 4))))
+
+;; Locate a decoded COFF section by exact name.
+(def- find-coff-sec ((secs (list cd/CoffDecSec)) (nm str)) -> (? cd/CoffDecSec)
+  (cond ((null secs) nil)
+        ((equal (cd/CoffDecSec-name (car secs)) nm) (car secs))
+        (t (find-coff-sec (cdr secs) nm))))
+
+;; True when `decode-x64-coff` rejects `bs` as overlapping COFF headers.
+(def- coff-err-hdr-ov? ((bs str)) -> bool
+  (match (cd/decode-x64-coff bs)
+    ((res/Err m) (fx>= (string-find m "overlapping section raw data (COFF headers)" 0) 0))
+    (_ nil)))
+
+;; True when `decode-x64-coff` decodes `.sec5` with exact data bytes `want`.
+(def- coff-sec5-data-eq? ((bs str) (want str)) -> bool
+  (match (cd/decode-x64-coff bs)
+    ((res/Ok o)
+     (if-some (sc (find-coff-sec (cd/coffdecobj-secs o) ".sec5"))
+       (and (fx= (len (cd/coffdecsec-data sc)) (len want))
+            (equal (cd/coffdecsec-data sc) want))
+       nil))
+    (_ nil)))
+
+;; Verify `decode-x64-coff` decodes uninitialized `.bss` sections (`PointerToRawData == 0`, `SizeOfRawData > 0`)
+;; with empty file-backed data, rejects header-overlapping raw sections, and enforces every `is-bss` sub-clause.
+(def- t-coff-bss-sections () -> bool
+  (let* ((ok-small (match (cd/decode-x64-coff (mk-bss-coff 16 nil nil))
+                     ((res/Ok o)
+                      (if-some (bs (find-coff-sec (cd/coffdecobj-secs o) ".bss"))
+                        (and (fx= (cd/coffdecsec-raw-sz bs) 16)
+                             (fx= (cd/coffdecsec-raw-ptr bs) 0)
+                             (fx= (len (cd/coffdecsec-data bs)) 0))
+                        nil))
+                     (_ nil)))
+         (ok-large (match (cd/decode-x64-coff (mk-bss-coff 4096 nil nil))
+                     ((res/Ok o)
+                      (if-some (bs (find-coff-sec (cd/coffdecobj-secs o) ".bss"))
+                        (and (fx= (cd/coffdecsec-raw-sz bs) 4096)
+                             (fx= (len (cd/coffdecsec-data bs)) 0))
+                        nil))
+                     (_ nil)))
+         (ok-two (match (cd/decode-x64-coff (mk-bss-coff 32 t nil))
+                   ((res/Ok o)
+                    (and (not (null (find-coff-sec (cd/coffdecobj-secs o) ".bss")))
+                         (not (null (find-coff-sec (cd/coffdecobj-secs o) ".bss$2")))))
+                   (_ nil)))
+         (ok-rel (match (cd/decode-x64-coff (mk-bss-coff 16 nil t))
+                   ((res/Err m) (fx>= (string-find m "relocation vaddr out of section bounds" 0) 0))
+                   (_ nil)))
+         ;; Non-.bss sections pointing into COFF file or section headers (`rptr == 0` or `rptr < 20 + 40*nsec`).
+         (ok-hdr0 (coff-err-hdr-ov? (mk-sec-edge-coff 16 0 3221225536 "")))
+         (ok-hdr20 (coff-err-hdr-ov? (mk-sec-edge-coff 4 20 3221225536 "")))
+         (ok-hdr216 (coff-err-hdr-ov? (mk-sec-edge-coff 4 216 3221225536 "")))
+         ;; `is-bss` sub-clause pins: (a) UNINIT with real `rptr`, (b) hybrid `0x80|0x40` & `0x80|0x20`, (c) `ch == 0`.
+         (ok-uninit-raw (coff-sec5-data-eq? (mk-sec-edge-coff 4 -1 3221225600 "ABCD") "ABCD"))
+         (ok-hyb-raw (coff-sec5-data-eq? (mk-sec-edge-coff 4 -1 3221225664 "WXYZ") "WXYZ"))
+         (ok-hyb-40-z (coff-err-hdr-ov? (mk-sec-edge-coff 16 0 3221225664 "")))
+         (ok-hyb-20-z (coff-err-hdr-ov? (mk-sec-edge-coff 16 0 3221225632 "")))
+         (ok-ch0-z (coff-err-hdr-ov? (mk-sec-edge-coff 16 0 0 ""))))
+    (and ok-small ok-large ok-two ok-rel ok-hdr0 ok-hdr20 ok-hdr216
+         ok-uninit-raw ok-hyb-raw ok-hyb-40-z ok-hyb-20-z ok-ch0-z)))
+
 ;; Entry point: run positive audits, unwind walker, all negative mutants, bomb guards, and optional `lld-link` cross-link.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((r1 (if (t-positive-audits) 0 (progn (print-err "[FAIL] x64_coff_test: positive audits") 1)))
@@ -703,5 +828,6 @@
          (r3c (if (t-coff-bomb-guards) 0 (progn (print-err "[FAIL] x64_coff_test: COFF alloc/O(N^2) bomb guards") 1)))
          (r3d (if (t-coff-audit-linear-guards) 0 (progn (print-err "[FAIL] x64_coff_test: COFF linear audit guards") 1)))
          (r3e (if (t-coff-nonproc-be-cap) 0 (progn (print-err "[FAIL] x64_coff_test: COFF non-process back-edge cap") 1)))
+         (r3f (if (t-coff-bss-sections) 0 (progn (print-err "[FAIL] x64_coff_test: COFF .bss uninitialized section handling") 1)))
          (r4 (t-optional-lld-link)))
-    (fx+ r1 (fx+ r2 (fx+ r3 (fx+ r3b (fx+ r3c (fx+ r3d (fx+ r3e r4)))))))))
+    (fx+ r1 (fx+ r2 (fx+ r3 (fx+ r3b (fx+ r3c (fx+ r3d (fx+ r3e (fx+ r3f r4))))))))))

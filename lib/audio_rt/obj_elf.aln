@@ -627,6 +627,8 @@
               ((or (fx< fl 0) (fx< of 0) (fx< sz 0) (fx< al 0)
                    (and (not (fx= st 8)) (> (+ of-u sz-u) rlen)))
                (res/Err "ELF section extent out of file bounds"))
+              ((and (fx= st 8) (not (fx= (fxand fl 2) 0)) (fx= (fxand fl 1) 0))
+               (res/Err "ELF read-only SHT_NOBITS section not supported"))
               ((and alloc-pb (or (fx> ntot rlen) (lk-span-overlaps of (fx+ of sz) spans)))
                (res/Err "ELF overlapping allocatable section bytes"))
               (t
@@ -663,7 +665,7 @@
     (if (null ss) (reverse acc)
       (let* ((s (car ss)) (fl (lksec-flags s)) (alloc (not (fx= (fxand fl 2) 0)))
              (wr (not (fx= (fxand fl 1) 0))) (nb (fx= (lksec-stype s) 8))
-             (keep (and alloc (cond ((fx= bk 0) (not wr)) ((fx= bk 1) (and wr (not nb))) (t (and wr nb))))))
+             (keep (and alloc (cond ((fx= bk 0) (and (not wr) (not nb))) ((fx= bk 1) (and wr (not nb))) (t (and wr nb))))))
         (lk-filter-bk (cdr ss) bk (if keep (cons s acc) acc)))))
 
   ;; Assign virtual addresses and file offsets for one load bucket.
@@ -723,12 +725,14 @@
       (let ((s (car ss)))
         (if (not (fx= (lksec-stype s) 2))
           (lk-collect-globals (cdr ss) all pm gm)
-          (let* ((str-sec (lk-find-sec all (lksec-oi s) (lksec-link s)))
-                 (strtab (if (null str-sec) "" (sub (lksec-raw str-sec) (lksec-off str-sec) (fx+ (lksec-off str-sec) (lksec-sz str-sec))))))
-            (match (lk-scan-symtab (lksec-oi s) (lksec-raw s) (lksec-off s) (fx/ (lksec-sz s) 24) 0
-                                   strtab (lk-sc-new (len strtab)) pm gm)
-              ((res/Err m) (res/Err m))
-              ((res/Ok gm2) (lk-collect-globals (cdr ss) all pm gm2))))))))
+          (let ((str-sec (lk-find-sec all (lksec-oi s) (lksec-link s))))
+            (if (or (null str-sec) (not (fx= (lksec-stype str-sec) 3)))
+              (res/Err "invalid symtab string table section")
+              (let ((strtab (sub (lksec-raw str-sec) (lksec-off str-sec) (fx+ (lksec-off str-sec) (lksec-sz str-sec)))))
+                (match (lk-scan-symtab (lksec-oi s) (lksec-raw s) (lksec-off s) (fx/ (lksec-sz s) 24) 0
+                                       strtab (lk-sc-new (len strtab)) pm gm)
+                  ((res/Err m) (res/Err m))
+                  ((res/Ok gm2) (lk-collect-globals (cdr ss) all pm gm2))))))))))
 
   ;; Resolve checked symbol index `symi` in object `oi` to `(addr . updated-cache)`, or `(-1 . sc)` if unresolved.
   (def- lk-resolve-sym ((oi i64) (symtab LkSec) (strtab str) (sc LkStrCache) (symi i64) (pm (map str LkPlaced))
@@ -894,7 +898,10 @@
                   (str-sec (if (null sym-sec) nil (lk-find-sec all (lksec-oi rs) (lksec-link sym-sec)))))
              (cond
                ((fx> ntot (LK-MAX-RELOCS)) (res/Err "total relocation count exceeds linker limit"))
-               ((or (null sym-sec) (null str-sec)) (res/Err "missing symtab/strtab"))
+               ((and (lkplaced-nobits tpl) (fx> nr 0)) (res/Err "relocation targets SHT_NOBITS section"))
+               ((or (null sym-sec) (not (fx= (lksec-stype sym-sec) 2))
+                    (null str-sec) (not (fx= (lksec-stype str-sec) 3)))
+                (res/Err "missing or invalid symtab/strtab"))
                (t
                 (let ((strtab (sub (lksec-raw str-sec) (lksec-off str-sec) (fx+ (lksec-off str-sec) (lksec-sz str-sec)))))
                   (match (lk-plan-rela raw-img (lksec-raw rs) (lksec-off rs) nr 0
