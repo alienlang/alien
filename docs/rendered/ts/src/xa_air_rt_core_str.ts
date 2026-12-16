@@ -3999,10 +3999,43 @@ function xaAirRtCoreVecIoPart3(): unknown {
   ];
 }
 
-/** Core vector, formatting and printing routines rt_b_error through rt_prof_write_u00xx (part 4 of 5 of xa-air-rt-core-vec-io-routines). */
+/** Core vector, formatting and printing routines rt_b_error_str through rt_prof_write_u00xx (part 4 of 5 of xa-air-rt-core-vec-io-routines). */
 // local
 function xaAirRtCoreVecIoPart4(): unknown {
   return [
+    [
+      sym("routine"),
+      "rt_b_error_str",
+      [[sym("msg"), sym("val")]],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard"), sym("noreturn")],
+      [
+        sym("if"),
+        [sym("!="), [sym("and"), [sym("val->i64"), sym("msg")], 7n], 2n],
+        [sym("set!"), sym("msg"), [sym("data"), "rt_d_msg_error"]]
+      ],
+      [
+        sym("if"),
+        [
+          sym("or"),
+          [sym("!="), [sym("tc-load"), sym("sandbox")], 0n],
+          [
+            sym("!="),
+            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 63392n]], 0n],
+            0n
+          ]
+        ],
+        [sym("tailcall"), "rt_fatal_str", sym("msg")]
+      ],
+      [sym("call-void"), "rt_restore_heap_regs"],
+      [sym("call-void"), "rt_write_cstr", 2n, [sym("data"), "rt_d_err_pfx"]],
+      [sym("call-void"), "rt_write_cstr", 2n, sym("msg")],
+      [sym("call-void"), "rt_write_cstr", 2n, [sym("data"), "rt_d_nl"]],
+      [sym("call-void"), "rt_print_backtrace"],
+      [sym("sys-void"), sym("exit_group"), 1n],
+      [sym("ret")]
+    ],
     [
       sym("routine"),
       "rt_b_error",

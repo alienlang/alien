@@ -1007,7 +1007,13 @@ def xa_be_a64_tc_ovf_noreturn_p(lbl):
                                         al_equal(lbl, "rt_sb_stack_err") or
                                         (
                                             al_equal(lbl, "rt_sandbox_fuel_err") or
-                                            (al_equal(lbl, "rt_gc_oom") or (al_equal(lbl, "rt_fatal_str") or al_equal(lbl, "rt_b_error")))
+                                            (
+                                                al_equal(lbl, "rt_gc_oom") or
+                                                (
+                                                    al_equal(lbl, "rt_fatal_str") or
+                                                    (al_equal(lbl, "rt_b_error") or al_equal(lbl, "rt_b_error_str"))
+                                                )
+                                            )
                                         )
                                     )
                                 )

@@ -1167,7 +1167,8 @@ private func xaBeA64TcOvfNoreturnP(_ lbl: Any?) -> Any? {
             lbl == "rt_sandbox_fuel_err" ||
             lbl == "rt_gc_oom" ||
             lbl == "rt_fatal_str" ||
-            lbl == "rt_b_error"))
+            lbl == "rt_b_error" ||
+            lbl == "rt_b_error_str"))
 }
 
 /// True when `ins` touches `x28` (reg 28) outside safe `[x28 + off]` loads, `[x28 + off<512]` stores, or noreturn `bl`.

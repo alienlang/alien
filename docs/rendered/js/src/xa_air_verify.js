@@ -3459,10 +3459,13 @@ function xaAirVRtTaggedValNameP(cname) {
     (
       al_bool((!(al_equal(cname, "rt_b_error")))) &&
       (
-        al_equal(cname, "rt_call_clo") ||
+        al_bool((!(al_equal(cname, "rt_b_error_str")))) &&
         (
-          al_equal(cname, "rt_call_clo_vec") ||
-          (al_bool((al_len(cname) >= 5n)) && al_equal(al_sub(cname, 0n, 5n), "rt_b_"))
+          al_equal(cname, "rt_call_clo") ||
+          (
+            al_equal(cname, "rt_call_clo_vec") ||
+            (al_bool((al_len(cname) >= 5n)) && al_equal(al_sub(cname, 0n, 5n), "rt_b_"))
+          )
         )
       )
     )

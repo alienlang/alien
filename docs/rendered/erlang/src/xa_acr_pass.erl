@@ -2264,6 +2264,7 @@ xa_acr_cfg_known_trap_p(Lbl) ->
                                                 (Lbl =:= "rt_sb_cap_err") orelse
                                                 (Lbl =:= "rt_sandbox_fuel_err") orelse
                                                 (Lbl =:= "rt_b_error") orelse
+                                                (Lbl =:= "rt_b_error_str") orelse
                                                 (Lbl =:= "rt_unwind_return"))
                                     end
                             end

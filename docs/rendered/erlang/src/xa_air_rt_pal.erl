@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 50 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 51 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_pal_open_flag_bit/1, xa_air_rt_pal_zeros/2, xa_air_rt_pal_concat_rev/2, xa_air_rt_pal_concat/1, xa_air_rt_pal_u64_bytes/3, xa_air_rt_pal_u64s_bytes/2, xa_air_rt_pal_data/0, xa_air_rt_pal_ext_names_loop/2, xa_air_rt_pal_import_names/0, xa_air_rt_pal_core_routines/0, xa_air_rt_pal_sync_net_routines/0, xa_air_rt_pal_compat_routines/0, xa_air_rt_pal_a64_pthread_tramp_ir/0, xa_air_rt_pal_x64_pthread_tramp_ir/0, xa_air_rt_pal_drop_fallback_tramp/2, xa_air_rt_pal_sys_routines/0, xa_air_rt_pal_routines/0, xa_air_rt_pal_routines_lazy/0]).
 
@@ -121,6 +121,7 @@ xa_air_rt_pal_data() ->
         [data, "rt_d_mb_revoked", "string", "mut-bytes: slice revoked after export-c return\n"],
         [data, "rt_d_mb_wrong_thr", "string", "mut-bytes: wrong thread\n"],
         [data, "rt_d_mb_cap", "string", "c-mut-bytes: too many active borrowed slices (max 64)\n"],
+        [data, "rt_d_mb_ro", "string", "c-bytes-view: read-only view cannot be mutated\n"],
         [data, "rt_d_ffi_bmi2_flags", "raw", [0, 0, 0, 0, 0, 0, 0, 0]],
         [data, "rt_d_lib_pagesz", "raw", [0, 0, 0, 0, 0, 0, 0, 0]],
         [data, "rt_d_pal_main_stk_top", "raw", [0, 0, 0, 0, 0, 0, 0, 0]],
@@ -4073,12 +4074,84 @@ xa_air_rt_pal_drop_fallback_tramp(Fns, Acc) ->
         end
     end.
 
+%% Read-only `c-bytes-view` marshaler and reader resolver (shares the 64-slot TC LIFO revocation stack with `mut-bytes`).
+% local
+xa_air_rt_pal_bytes_view_core() ->
+    [
+        [
+            routine,
+            "rt_ffi_cbytes_view_to_val",
+            [[p, i64], [n, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let*',
+                [[v, val, [call, "rt_ffi_cmutbytes_to_val", p, n]], [w, i64, ['val->i64', v]]],
+                [
+                    'if',
+                    ['==', ['and', w, 7], 5],
+                    ['let', [[op, ptr, ['i64->ptr', ['-', w, 5]]]], [store, i64, op, 8, ['or', [load, i64, op, 8], 64]]]
+                ],
+                [ret, v]
+            ]
+        ],
+        [
+            routine,
+            "rt_mut_bytes_resolve_ro",
+            [[v, val]],
+            '->',
+            [i64, i64],
+            [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [progn, ['call-void', "rt_sb_cap_err"], [ret, 0, 0]]],
+            [
+                'let',
+                [[w, i64, ['val->i64', v]]],
+                ['if', ['!=', ['and', w, 7], 5], [progn, ['call-void', "rt_err_type"], [ret, 0, 0]]],
+                [
+                    'let*',
+                    [[op, ptr, ['i64->ptr', ['-', w, 5]]], [sub, i64, ['and', [load, i64, op, 0], 248]]],
+                    ['if', ['!=', sub, 96], [progn, ['call-void', "rt_err_type"], [ret, 0, 0]]],
+                    [
+                        'let',
+                        [
+                            [raw_idx, i64, [load, i64, op, 8]],
+                            [gen, i64, [load, i64, op, 16]],
+                            [otc, i64, [load, i64, op, 24]],
+                            [tc, i64, ['tc-load', base]]
+                        ],
+                        [
+                            'if',
+                            ['!=', otc, tc],
+                            [progn, ['call-void', "rt_fatal_str", [data, "rt_d_mb_wrong_thr"]], [ret, 0, 0]]
+                        ],
+                        [
+                            'if',
+                            ['or', ['==', gen, 0], ['u>=', raw_idx, 128]],
+                            [progn, ['call-void', "rt_fatal_str", [data, "rt_d_mb_revoked"]], [ret, 0, 0]]
+                        ],
+                        [
+                            'let',
+                            [[sp, ptr, ['i64->ptr', ['+', ['+', tc, 74240], ['*', ['and', raw_idx, 63], 48]]]]],
+                            [
+                                'if',
+                                ['!=', [load, i64, sp, 16], gen],
+                                [progn, ['call-void', "rt_fatal_str", [data, "rt_d_mb_revoked"]], [ret, 0, 0]]
+                            ],
+                            [ret, [load, i64, sp, 24], [load, i64, sp, 32]]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
 %% Zero-copy borrowed mutable output slice (`c-mut-bytes` -> `mut-bytes`, subtag 96) with LIFO TC revocation.
 %% Slot table at TC+74240..77311 (64 x 48B): {prev_cleanup @0, sz=1 @8, gen @16, base @24, len @32, idx @40};
 %% current stack depth at TC+74224. Automatically revoked on export-c return/trap via TC[70064] (ffi-cleanup-top).
 % local
 xa_air_rt_pal_mut_bytes_core() ->
-    xa_append_fast(
+    xa_append_fast(xa_air_rt_pal_bytes_view_core(), xa_append_fast(
         [
             [
                 routine,
@@ -4225,6 +4298,11 @@ xa_air_rt_pal_mut_bytes_core() ->
                             ],
                             [
                                 'if',
+                                ['!=', ['and', sidx, 64], 0],
+                                [progn, ['call-void', "rt_fatal_str", [data, "rt_d_mb_ro"]], [ret, 0, 0]]
+                            ],
+                            [
+                                'if',
                                 ['or', ['==', gen, 0], ['u>=', sidx, 64]],
                                 [progn, ['call-void', "rt_fatal_str", [data, "rt_d_mb_revoked"]], [ret, 0, 0]]
                             ],
@@ -4274,7 +4352,7 @@ xa_air_rt_pal_mut_bytes_core() ->
                 [
                     'let-mv',
                     [[base, i64], [blen, i64]],
-                    [call, "rt_mut_bytes_resolve", v],
+                    [call, "rt_mut_bytes_resolve_ro", v],
                     [ret, ['i64->val', [shl, blen, 3]]]
                 ]
             ]
@@ -4295,7 +4373,7 @@ xa_air_rt_pal_mut_bytes_core() ->
                         [
                             'let-mv',
                             [[base, i64], [blen, i64]],
-                            [call, "rt_mut_bytes_resolve", v],
+                            [call, "rt_mut_bytes_resolve_ro", v],
                             [
                                 'let',
                                 [[off, i64, [sar, ow, 3]]],
@@ -4331,7 +4409,7 @@ xa_air_rt_pal_mut_bytes_core() ->
                         [
                             'let-mv',
                             [[base, i64], [blen, i64]],
-                            [call, "rt_mut_bytes_resolve", v],
+                            [call, "rt_mut_bytes_resolve_ro", v],
                             [
                                 'let',
                                 [[off, i64, [sar, ow, 3]]],
@@ -4347,7 +4425,7 @@ xa_air_rt_pal_mut_bytes_core() ->
                 ]
             ]
         )
-    ).
+    )).
 
 %% Checked LE byte/u16/u32/i64 writers and bulk fill/copy on `mut-bytes` (zero heap allocation, nogc).
 % local
@@ -4487,7 +4565,7 @@ xa_air_rt_pal_mut_bytes_write() ->
                         'let',
                         [[sub, i64, ['and', [load, i64, ['i64->ptr', ['-', sw, 5]], 0], 248]]],
                         ['if', ['==', sub, 248], [ret, ['+', ['-', sw, 5], 16], [load, i64, ['i64->ptr', ['-', sw, 5]], 8]]],
-                        ['if', ['==', sub, 96], [tailcall, "rt_mut_bytes_resolve", src]],
+                        ['if', ['==', sub, 96], [tailcall, "rt_mut_bytes_resolve_ro", src]],
                         ['if', ['==', sub, 64], [tailcall, "rt_ext_bytes_resolve", src]]
                     ]
                 ],

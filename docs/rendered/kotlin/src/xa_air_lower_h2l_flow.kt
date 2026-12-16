@@ -2545,7 +2545,7 @@ fun xaAirH2lFpMatVt(ps: Any?, subst: Any?, valtbl: Any?): Any? {
 fun xaAirH2lBlksLoopTerm(blocks: Any?, b: Any?, nb: Any?, valtbl: Any?, bvt: Any?, fp: Any?, up: Any?, seed: Any?, insts: Any?, term: Any?, st1: Any?, st: Any?): Any? {
     val st2 = xaAirH2lVsLeave(b, xaAirH2lInstsLoop(insts, 0L, insts.size, bvt, blocks, st1))
     val sub2 = xaAirH2lStSubst(st2)
-    val nterm = run {
+    val nterm0 = run {
         when {
             term == null -> {
                 null
@@ -2564,6 +2564,7 @@ fun xaAirH2lBlksLoopTerm(blocks: Any?, b: Any?, nb: Any?, valtbl: Any?, bvt: Any
             }
         }
     }
+    val errPr = xaAirH2lMaybeErrorStrTerm(term, nterm0, bvt, blocks, st2)
     return xaAirH2lBlksLoop(
         blocks,
         b + 1L,
@@ -2572,7 +2573,10 @@ fun xaAirH2lBlksLoopTerm(blocks: Any?, b: Any?, nb: Any?, valtbl: Any?, bvt: Any
         fp,
         up,
         seed,
-        xaAirH2lStSetSubst(xaWordU64CloseBoth(nterm, fp, up, valtbl, blocks, st2), xaAirH2lStSubst(st))
+        xaAirH2lStSetSubst(
+            xaWordU64CloseBoth(errPr.first, fp, up, valtbl, blocks, errPr.second),
+            xaAirH2lStSubst(st)
+        )
     )
 }
 
@@ -5535,13 +5539,17 @@ fun xaAirH2lFnCore(fn: Any?, fnBase: Any?, dataMap: Any?): Any? {
     val fattrs = xaAirFnAttrs(fn)
     val szP = ((xaAirVHasAttrP(fattrs, "opt-size")) != null ||
         (xaAirVHasAttrP(fattrs, "wasm-compact")) != null)
+    val wasmP = xaAirVHasAttrP(fattrs, "tgt-wasm")
     val o2P = run {
         when {
-            (szP != null && (xaAirVHasAttrP(fattrs, "tgt-wasm")) != null) -> {
+            (szP != null && wasmP != null) -> {
                 "size-wasm"
             }
             szP != null -> {
                 "size"
+            }
+            (wasmP != null && (xaAirVHasAttrP(fattrs, "loop-opt")) != null) -> {
+                "o2-wasm"
             }
             (xaAirVHasAttrP(fattrs, "loop-opt")) != null -> {
                 true

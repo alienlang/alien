@@ -145,8 +145,8 @@
        (and (stringp nm)
             (or (equal nm "rt_ext_bytes_from_str") (equal nm "rt_clo_ext_bytes_from_str")
                 (equal nm "rt_ffi_ext_bytes_wrap") (equal nm "rt_clo_ffi_ext_bytes_wrap")
-                (equal nm "rt_ffi_cmutbytes_to_val") (equal nm "rt_b_ext_bytes_from_str")
-                (equal nm "rt_lib_ext_bytes_register"))))
+                (equal nm "rt_ffi_cmutbytes_to_val") (equal nm "rt_ffi_cbytes_view_to_val")
+                (equal nm "rt_b_ext_bytes_from_str") (equal nm "rt_lib_ext_bytes_register"))))
      t)
     (t (xa-air-rt-refs-use-eb-p (cdr refs)))))
 

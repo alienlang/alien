@@ -232,6 +232,7 @@ private func xaAcrA64KnownTrapP(_ lbl: Any?) -> Any? {
             lbl == "rt_sb_cap_err" ||
             lbl == "rt_sandbox_fuel_err" ||
             lbl == "rt_b_error" ||
+            lbl == "rt_b_error_str" ||
             lbl == "rt_unwind_return"))
 }
 

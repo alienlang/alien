@@ -223,6 +223,7 @@ xa_air_rt_refs_use_eb_p(Refs) ->
                     (Nm =:= "rt_ffi_ext_bytes_wrap") orelse
                     (Nm =:= "rt_clo_ffi_ext_bytes_wrap") orelse
                     (Nm =:= "rt_ffi_cmutbytes_to_val") orelse
+                    (Nm =:= "rt_ffi_cbytes_view_to_val") orelse
                     (Nm =:= "rt_b_ext_bytes_from_str") orelse
                     (Nm =:= "rt_lib_ext_bytes_register")))
         end) of

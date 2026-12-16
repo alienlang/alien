@@ -1791,7 +1791,11 @@ function xaBeA64LowerTermG2(st: unknown, bid: unknown, airFn: unknown, opstr: un
       return xaBeA64EmitTrapCall(xaBeA64TrapLabel(kind), fr, st);
     }
   } else if (al_equal(opstr, "unreachable")) {
-    return xaBeA64EmitTrapCall("rt_err_type", fr, st);
+    if ((pairp(head(st)) && al_equal(head(head(st)), [sym("bl"), "rt_b_error_str"]))) {
+      return xaBeA64Emit([sym("brk"), 0n], st);
+    } else {
+      return xaBeA64EmitTrapCall("rt_err_type", fr, st);
+    }
   } else {
     throw new Error(("Unknown AIR terminator in xa_be_a64: " + opstr));
   }

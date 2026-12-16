@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 213 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 212 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -5360,68 +5360,6 @@ def xa_air_dt_unsafe_p(blks, bi: int, nb: int):
             return True
         else:
             return xa_air_dt_unsafe_p(blks, al_wrap((bi + 1)), nb)
-
-# Canonical signature key for a pure cold trap block `b` (0-param trap/unreachable/const-user-err, or 1-val-param i64 trap).
-# local
-def xa_air_dt_blk_key(b):
-    ps = xa_air_blk_params(b)
-    is_ = xa_air_blk_insts(b)
-    ni = (al_len(is_) if vecp(is_) else 0)
-    tm = xa_air_blk_term(b)
-    if (tm is None):
-        return None
-    else:
-        top = str(xa_air_term_op(tm))
-        ta = xa_air_term_args(tm)
-        if (ps is None):
-            if (al_num_eq(ni, 0) and al_equal(top, "unreachable")):
-                return "unr"
-            elif (al_num_eq(ni, 0) and
-                al_equal(top, "trap") and
-                al_num_eq(xa_list_len(ta), 1) and
-                al_eq(xa_air_v_op_tag(head(ta)), sym("imm-sym"))):
-                return ("t0:" + str(xa_air_v_op_arg1(head(ta))))
-            elif (al_num_eq(ni, 0) and
-                al_equal(top, "trap") and
-                al_num_eq(xa_list_len(ta), 2) and
-                al_eq(xa_air_v_op_tag(head(ta)), sym("imm-sym")) and
-                al_equal(str(xa_air_v_op_arg1(head(ta))), "user") and
-                al_eq(xa_air_v_op_tag(nth(1, ta)), sym("imm-data"))):
-                return ("u1:" + str(xa_air_v_op_arg1(nth(1, ta))))
-            elif (al_num_eq(ni, 1) and
-                al_equal(top, "trap") and
-                al_num_eq(xa_list_len(ta), 2) and
-                al_eq(xa_air_v_op_tag(head(ta)), sym("imm-sym")) and
-                al_equal(str(xa_air_v_op_arg1(head(ta))), "user") and
-                al_eq(xa_air_v_op_tag(nth(1, ta)), sym("var"))):
-                i0 = is_[0]
-                ds = xa_air_inst_dsts(i0)
-                ia = xa_air_inst_args(i0)
-                if (al_equal(str(xa_air_inst_op(i0)), "h.const") and
-                    pairp(ds) and
-                    (tail(ds) is None) and
-                    al_equal(nth(0, head(ds)), xa_air_v_op_arg1(nth(1, ta))) and
-                    al_num_eq(xa_list_len(ia), 1) and
-                    al_eq(xa_air_v_op_tag(head(ia)), sym("imm-data"))):
-                    return ("u1:" + str(xa_air_v_op_arg1(head(ia))))
-                else:
-                    return None
-            else:
-                return None
-        elif (pairp(ps) and
-            (tail(ps) is None) and
-            al_equal(str(nth(1, head(ps))), "val") and
-            (xa_air_v_param_facts(head(ps)) is None) and
-            al_num_eq(ni, 0) and
-            al_equal(top, "trap") and
-            al_num_eq(xa_list_len(ta), 2) and
-            al_eq(xa_air_v_op_tag(head(ta)), sym("imm-sym")) and
-            al_equal(str(xa_air_v_op_arg1(head(ta))), "i64") and
-            al_eq(xa_air_v_op_tag(nth(1, ta)), sym("var")) and
-            al_equal(xa_air_v_op_arg1(nth(1, ta)), nth(0, head(ps)))):
-            return "i64p"
-        else:
-            return None
 
 # Build redirect map `dup-bname -> canon-bname` scanning `blks` backward so highest-index cold copy stays canonical.
 # local

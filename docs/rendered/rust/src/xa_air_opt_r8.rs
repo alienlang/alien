@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 213 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 212 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -6086,73 +6086,6 @@ pub fn xa_air_dt_unsafe_p(blks: Val, bi: i64, nb: i64) -> Val {
             true
         } else {
             xa_air_dt_unsafe_p(blks, al_wrap((bi + 1)), nb)
-        }
-    }
-}
-
-/// Canonical signature key for a pure cold trap block `b` (0-param trap/unreachable/const-user-err, or 1-val-param i64 trap).
-// local
-fn xa_air_dt_blk_key(b: Val) -> Val {
-    let ps = xa_air_blk_params(b);
-    let is = xa_air_blk_insts(b);
-    let ni = (if vecp(is) { is.len() } else { 0 });
-    let tm = xa_air_blk_term(b);
-    if tm.is_none() {
-        None
-    } else {
-        let top = xa_air_term_op(tm).to_string();
-        let ta = xa_air_term_args(tm);
-        if ps.is_none() {
-            if ((ni == 0) && (top == "unreachable")) {
-                "unr"
-            } else if ((ni == 0) &&
-                (top == "trap") &&
-                (xa_list_len(ta) == 1) &&
-                al_eq(xa_air_v_op_tag(head(ta)), sym("imm-sym"))) {
-                concat("t0:", xa_air_v_op_arg1(head(ta)).to_string())
-            } else if ((ni == 0) &&
-                (top == "trap") &&
-                (xa_list_len(ta) == 2) &&
-                al_eq(xa_air_v_op_tag(head(ta)), sym("imm-sym")) &&
-                (xa_air_v_op_arg1(head(ta)).to_string() == "user") &&
-                al_eq(xa_air_v_op_tag(nth(1, ta)), sym("imm-data"))) {
-                concat("u1:", (xa_air_v_op_arg1(nth(1, ta))).to_string())
-            } else if ((ni == 1) &&
-                (top == "trap") &&
-                (xa_list_len(ta) == 2) &&
-                al_eq(xa_air_v_op_tag(head(ta)), sym("imm-sym")) &&
-                (xa_air_v_op_arg1(head(ta)).to_string() == "user") &&
-                al_eq(xa_air_v_op_tag(nth(1, ta)), sym("var"))) {
-                let i0 = is[0];
-                let ds = xa_air_inst_dsts(i0);
-                let ia = xa_air_inst_args(i0);
-                if ((xa_air_inst_op(i0).to_string() == "h.const") &&
-                    pairp(ds) &&
-                    tail(ds).is_none() &&
-                    (nth(0, head(ds)) == xa_air_v_op_arg1(nth(1, ta))) &&
-                    (xa_list_len(ia) == 1) &&
-                    al_eq(xa_air_v_op_tag(head(ia)), sym("imm-data"))) {
-                    concat("u1:", xa_air_v_op_arg1(head(ia)).to_string())
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else if (pairp(ps) &&
-            tail(ps).is_none() &&
-            ((nth(1, head(ps))).to_string() == "val") &&
-            xa_air_v_param_facts(head(ps)).is_none() &&
-            (ni == 0) &&
-            (top == "trap") &&
-            (xa_list_len(ta) == 2) &&
-            al_eq(xa_air_v_op_tag(head(ta)), sym("imm-sym")) &&
-            (xa_air_v_op_arg1(head(ta)).to_string() == "i64") &&
-            al_eq(xa_air_v_op_tag(nth(1, ta)), sym("var")) &&
-            (xa_air_v_op_arg1(nth(1, ta)) == nth(0, head(ps)))) {
-            "i64p"
-        } else {
-            None
         }
     }
 }

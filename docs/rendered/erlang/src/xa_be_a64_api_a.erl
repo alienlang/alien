@@ -1191,7 +1191,8 @@ xa_be_a64_tc_ovf_noreturn_p(Lbl) ->
             (Lbl =:= "rt_sandbox_fuel_err") orelse
             (Lbl =:= "rt_gc_oom") orelse
             (Lbl =:= "rt_fatal_str") orelse
-            (Lbl =:= "rt_b_error"))).
+            (Lbl =:= "rt_b_error") orelse
+            (Lbl =:= "rt_b_error_str"))).
 
 %% True when `ins` touches `x28` (reg 28) outside safe `[x28 + off]` loads, `[x28 + off<512]` stores, or noreturn `bl`.
 % local

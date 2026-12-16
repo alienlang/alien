@@ -2312,6 +2312,7 @@ fun xavAmirIpraNoreturnP(tgt: String): Boolean {
         tgt == "rt_gc_oom" ||
         tgt == "rt_fatal" ||
         tgt == "rt_fatal_str" ||
+        tgt == "rt_b_error_str" ||
         tgt == "rt_err_pair" ||
         tgt == "rt_err_pair_val" ||
         tgt == "rt_err_not_num" ||
@@ -2895,6 +2896,7 @@ private fun xavAmirInstsNoTcP(insts: List<Any?>): Boolean {
                 (stringp(tgt) &&
                     (tgt == "rt_unwind_return" ||
                         tgt == "rt_b_error" ||
+                        tgt == "rt_b_error_str" ||
                         tgt == "rt_b_error_sb" ||
                         (stringEqAt(tgt, 0L, "rt_sb_")) != null ||
                         (stringEqAt(tgt, 0L, "rt_sandbox_")) != null ||

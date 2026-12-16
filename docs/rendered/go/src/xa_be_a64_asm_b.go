@@ -1679,6 +1679,7 @@ func xaBeA64PeepTrapBlOkP(lbl any) any {
 								xaBeA64StrPfxP(lbl, "rt_err_"),
 								func() any {
 									return (alEqual(lbl, "rt_b_error") ||
+										alEqual(lbl, "rt_b_error_str") ||
 										alEqual(lbl, "rt_fatal_str") ||
 										alEqual(lbl, "rt_fx_ovf") ||
 										alEqual(lbl, "rt_type_err") ||

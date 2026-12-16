@@ -943,12 +943,12 @@
                       (cons (list 9 "rt_ffi_cstr_to_val"))))
                 (a2 (if last-reg-p (cons (list 1 dst-reg 0) a1) (cons (list 3 5 gc-off 0) a1))))
            (xa-be-x64-tramp-marshal-args-sysv-go rest (fx+ idx 1) ngi nfi nso outer-off c-sym nil a2)))
-        ((or (equal fty "c-bytes") (equal fty "c-mut-bytes"))
+        ((or (equal fty "c-bytes") (equal fty "c-bytes-view") (equal fty "c-mut-bytes"))
          (let* ((len-in-stk (fx>= ngi 6))
                 (len-off (if len-in-stk (fx+ 208 nso) (fx* ngi 8)))
                 (ngi2 (if len-in-stk ngi (fx+ ngi 1)))
                 (nso2 (if len-in-stk (fx+ nso 8) nso))
-                (rt-fn (if (equal fty "c-mut-bytes") "rt_ffi_cmutbytes_to_val" "rt_ffi_cbytes_to_val"))
+                (rt-fn (cond ((equal fty "c-mut-bytes") "rt_ffi_cmutbytes_to_val") ((equal fty "c-bytes-view") "rt_ffi_cbytes_view_to_val") (t "rt_ffi_cbytes_to_val")))
                 (a1 (->> a0
                       (cons (list 2 7 10 src-off))
                       (cons (list 2 6 10 len-off))
@@ -1002,9 +1002,9 @@
         ((equal fty "c-str")
          (->> a0 (cons (list 2 7 10 src-off)) (cons (list 9 "rt_ffi_cstr_to_val")) (cons (list 3 5 gc-off 0))
            (xa-be-x64-tramp-marshal-args-win64-at (cdr params) (fx+ idx 1) (fx+ slot 1) outer-off)))
-        ((or (equal fty "c-bytes") (equal fty "c-mut-bytes"))
+        ((or (equal fty "c-bytes") (equal fty "c-bytes-view") (equal fty "c-mut-bytes"))
          (let ((len-off (xa-be-x64-win64-slot-off (fx+ slot 1) nil))
-               (rt-fn (if (equal fty "c-mut-bytes") "rt_ffi_cmutbytes_to_val" "rt_ffi_cbytes_to_val")))
+               (rt-fn (cond ((equal fty "c-mut-bytes") "rt_ffi_cmutbytes_to_val") ((equal fty "c-bytes-view") "rt_ffi_cbytes_view_to_val") (t "rt_ffi_cbytes_to_val"))))
            (->> a0 (cons (list 2 7 10 src-off)) (cons (list 2 6 10 len-off)) (cons (list 9 rt-fn))
              (cons (list 3 5 gc-off 0))
              (xa-be-x64-tramp-marshal-args-win64-at (cdr params) (fx+ idx 1) (fx+ slot 2) outer-off))))
@@ -1697,7 +1697,7 @@
     (let ((fty (xa-be-x64-param-fty (car params))))
       (cond
         ((or (equal fty "f64") (equal fty "f32")) (xa-be-x64-count-param-tys (cdr params) ng (fx+ nf 1)))
-        ((or (equal fty "c-bytes") (equal fty "c-mut-bytes")) (xa-be-x64-count-param-tys (cdr params) (fx+ ng 2) nf))
+        ((or (equal fty "c-bytes") (equal fty "c-bytes-view") (equal fty "c-mut-bytes")) (xa-be-x64-count-param-tys (cdr params) (fx+ ng 2) nf))
         (t (xa-be-x64-count-param-tys (cdr params) (fx+ ng 1) nf))))))
 
 ;; Emit x86-64 export-c trampoline IR with optional shared-helper outlining (`out-p`).

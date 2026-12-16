@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 50 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 51 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -143,6 +143,7 @@ pub fn xa_air_rt_pal_data() -> Val {
             "string",
             "c-mut-bytes: too many active borrowed slices (max 64)\n"
         ],
+        vec![sym("data"), "rt_d_mb_ro", "string", "c-bytes-view: read-only view cannot be mutated\n"],
         vec![sym("data"), "rt_d_ffi_bmi2_flags", "raw", vec![0, 0, 0, 0, 0, 0, 0, 0]],
         vec![sym("data"), "rt_d_lib_pagesz", "raw", vec![0, 0, 0, 0, 0, 0, 0, 0]],
         vec![sym("data"), "rt_d_pal_main_stk_top", "raw", vec![0, 0, 0, 0, 0, 0, 0, 0]],
@@ -6284,12 +6285,142 @@ pub fn xa_air_rt_pal_drop_fallback_tramp(fns: Val, acc: Val) -> Val {
     }
 }
 
+/// Read-only `c-bytes-view` marshaler and reader resolver (shares the 64-slot TC LIFO revocation stack with `mut-bytes`).
+// local
+fn xa_air_rt_pal_bytes_view_core() -> Val {
+    vec![
+        vec![
+            sym("routine"),
+            "rt_ffi_cbytes_view_to_val",
+            vec![vec![sym("p"), sym("i64")], vec![sym("n"), sym("i64")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("v"), sym("val"), vec![sym("call"), "rt_ffi_cmutbytes_to_val", sym("p"), sym("n")]],
+                    vec![sym("w"), sym("i64"), vec![sym("val->i64"), sym("v")]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), vec![sym("and"), sym("w"), 7], 5],
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("op"), sym("ptr"), vec![sym("i64->ptr"), vec![sym("-"), sym("w"), 5]]]],
+                        vec![
+                            sym("store"),
+                            sym("i64"),
+                            sym("op"),
+                            8,
+                            vec![sym("or"), vec![sym("load"), sym("i64"), sym("op"), 8], 64]
+                        ]
+                    ]
+                ],
+                vec![sym("ret"), sym("v")]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_mut_bytes_resolve_ro",
+            vec![vec![sym("v"), sym("val")]],
+            sym("->"),
+            vec![sym("i64"), sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![sym("progn"), vec![sym("call-void"), "rt_sb_cap_err"], vec![sym("ret"), 0, 0]]
+            ],
+            vec![
+                sym("let"),
+                vec![vec![sym("w"), sym("i64"), vec![sym("val->i64"), sym("v")]]],
+                vec![
+                    sym("if"),
+                    vec![sym("!="), vec![sym("and"), sym("w"), 7], 5],
+                    vec![sym("progn"), vec![sym("call-void"), "rt_err_type"], vec![sym("ret"), 0, 0]]
+                ],
+                vec![
+                    sym("let*"),
+                    vec![
+                        vec![sym("op"), sym("ptr"), vec![sym("i64->ptr"), vec![sym("-"), sym("w"), 5]]],
+                        vec![sym("sub"), sym("i64"), vec![sym("and"), vec![sym("load"), sym("i64"), sym("op"), 0], 248]]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("!="), sym("sub"), 96],
+                        vec![sym("progn"), vec![sym("call-void"), "rt_err_type"], vec![sym("ret"), 0, 0]]
+                    ],
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![sym("raw_idx"), sym("i64"), vec![sym("load"), sym("i64"), sym("op"), 8]],
+                            vec![sym("gen"), sym("i64"), vec![sym("load"), sym("i64"), sym("op"), 16]],
+                            vec![sym("otc"), sym("i64"), vec![sym("load"), sym("i64"), sym("op"), 24]],
+                            vec![sym("tc"), sym("i64"), vec![sym("tc-load"), sym("base")]]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("!="), sym("otc"), sym("tc")],
+                            vec![
+                                sym("progn"),
+                                vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "rt_d_mb_wrong_thr"]],
+                                vec![sym("ret"), 0, 0]
+                            ]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("or"), vec![sym("=="), sym("gen"), 0], vec![sym("u>="), sym("raw_idx"), 128]],
+                            vec![
+                                sym("progn"),
+                                vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "rt_d_mb_revoked"]],
+                                vec![sym("ret"), 0, 0]
+                            ]
+                        ],
+                        vec![
+                            sym("let"),
+                            vec![
+                                vec![
+                                    sym("sp"),
+                                    sym("ptr"),
+                                    vec![
+                                        sym("i64->ptr"),
+                                        vec![
+                                            sym("+"),
+                                            vec![sym("+"), sym("tc"), 74240],
+                                            vec![sym("*"), vec![sym("and"), sym("raw_idx"), 63], 48]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            vec![
+                                sym("if"),
+                                vec![sym("!="), vec![sym("load"), sym("i64"), sym("sp"), 16], sym("gen")],
+                                vec![
+                                    sym("progn"),
+                                    vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "rt_d_mb_revoked"]],
+                                    vec![sym("ret"), 0, 0]
+                                ]
+                            ],
+                            vec![
+                                sym("ret"),
+                                vec![sym("load"), sym("i64"), sym("sp"), 24],
+                                vec![sym("load"), sym("i64"), sym("sp"), 32]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ]
+}
+
 /// Zero-copy borrowed mutable output slice (`c-mut-bytes` -> `mut-bytes`, subtag 96) with LIFO TC revocation.
 /// Slot table at TC+74240..77311 (64 x 48B): {prev_cleanup @0, sz=1 @8, gen @16, base @24, len @32, idx @40};
 /// current stack depth at TC+74224. Automatically revoked on export-c return/trap via TC[70064] (ffi-cleanup-top).
 // local
 fn xa_air_rt_pal_mut_bytes_core() -> Val {
-    xa_append_fast(vec![
+    xa_append_fast(xa_air_rt_pal_bytes_view_core(), xa_append_fast(vec![
         vec![
             sym("routine"),
             "rt_ffi_cmutbytes_to_val",
@@ -6533,6 +6664,15 @@ fn xa_air_rt_pal_mut_bytes_core() -> Val {
                         ],
                         vec![
                             sym("if"),
+                            vec![sym("!="), vec![sym("and"), sym("sidx"), 64], 0],
+                            vec![
+                                sym("progn"),
+                                vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "rt_d_mb_ro"]],
+                                vec![sym("ret"), 0, 0]
+                            ]
+                        ],
+                        vec![
+                            sym("if"),
                             vec![sym("or"), vec![sym("=="), sym("gen"), 0], vec![sym("u>="), sym("sidx"), 64]],
                             vec![
                                 sym("progn"),
@@ -6614,7 +6754,7 @@ fn xa_air_rt_pal_mut_bytes_core() -> Val {
             vec![
                 sym("let-mv"),
                 vec![vec![sym("base"), sym("i64")], vec![sym("blen"), sym("i64")]],
-                vec![sym("call"), "rt_mut_bytes_resolve", sym("v")],
+                vec![sym("call"), "rt_mut_bytes_resolve_ro", sym("v")],
                 vec![sym("ret"), vec![sym("i64->val"), vec![sym("shl"), sym("blen"), 3]]]
             ]
         ]
@@ -6638,7 +6778,7 @@ fn xa_air_rt_pal_mut_bytes_core() -> Val {
                     vec![
                         sym("let-mv"),
                         vec![vec![sym("base"), sym("i64")], vec![sym("blen"), sym("i64")]],
-                        vec![sym("call"), "rt_mut_bytes_resolve", sym("v")],
+                        vec![sym("call"), "rt_mut_bytes_resolve_ro", sym("v")],
                         vec![
                             sym("let"),
                             vec![vec![sym("off"), sym("i64"), vec![sym("sar"), sym("ow"), 3]]],
@@ -6697,7 +6837,7 @@ fn xa_air_rt_pal_mut_bytes_core() -> Val {
                     vec![
                         sym("let-mv"),
                         vec![vec![sym("base"), sym("i64")], vec![sym("blen"), sym("i64")]],
-                        vec![sym("call"), "rt_mut_bytes_resolve", sym("v")],
+                        vec![sym("call"), "rt_mut_bytes_resolve_ro", sym("v")],
                         vec![
                             sym("let"),
                             vec![vec![sym("off"), sym("i64"), vec![sym("sar"), sym("ow"), 3]]],
@@ -6721,7 +6861,7 @@ fn xa_air_rt_pal_mut_bytes_core() -> Val {
                 ]
             ]
         ]
-    ))
+    )))
 }
 
 /// Checked LE byte/u16/u32/i64 writers and bulk fill/copy on `mut-bytes` (zero heap allocation, nogc).
@@ -6947,7 +7087,7 @@ fn xa_air_rt_pal_mut_bytes_write() -> Val {
                     vec![
                         sym("if"),
                         vec![sym("=="), sym("sub"), 96],
-                        vec![sym("tailcall"), "rt_mut_bytes_resolve", sym("src")]
+                        vec![sym("tailcall"), "rt_mut_bytes_resolve_ro", sym("src")]
                     ],
                     vec![
                         sym("if"),

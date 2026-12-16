@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 241 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 242 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4900,6 +4900,52 @@ pub fn xa_air_r2u_rounds(fn_: Val, rem: i64) -> Val {
                 xa_air_r2u_rounds(r, al_wrap((rem - 1)))
             }
         }
+    }
+}
+
+/// Specialize a 1-arg string `trap "user"` directly to `call.rt rt_b_error_str` + `unreachable`,
+/// avoiding argv stack staging, GC-slot scrubbing, and pulling `rt_b_error` / `rt_b_format_sexp`.
+pub fn xa_air_h2l_maybe_error_str_term(orig_term: Val, nterm: Val, valtbl: Val, blocks: Val, st2: Val) -> Val {
+    let op0 = (if nterm.is_none() { None } else { xa_air_term_op(nterm) });
+    let top = (if op0.is_none() { "" } else { op0.to_string() });
+    let targs = (if nterm.is_none() { None } else { xa_air_term_args(nterm) });
+    if ((al_truthy(&(xa_air_h2l_st_sz_p(st2))) || al_truthy(&(xa_air_h2l_st_o2_p(st2)))) &&
+        (!al_truthy(&(xa_air_h2l_st_wasm_p(st2)))) &&
+        (top == "trap") &&
+        pairp(targs) &&
+        pairp(tail(targs)) &&
+        tail(tail(targs)).is_none() &&
+        al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym")) &&
+        (xa_air_v_op_arg1(head(targs)).to_string() == "user") &&
+        al_truthy(&({
+            let kmap = xa_air_h2l_st_kmap(st2);
+            let otargs = (if orig_term.is_none() { None } else { xa_air_term_args(orig_term) });
+            let k0 = if (pairp(otargs) && pairp(tail(otargs))) {
+                xa_air_h2l_op_known_kind(nth(1, otargs), kmap, valtbl, blocks)
+            } else {
+                None
+            };
+            let k1 = xa_air_h2l_op_known_kind(nth(1, targs), kmap, valtbl, blocks);
+            (
+                (stringp(k0) && (xa_air_h2l_norm_kind(k0) == "string")) ||
+                (stringp(k1) && (xa_air_h2l_norm_kind(k1) == "string"))
+            )
+        }))) {
+        let src = xa_air_term_src(nterm);
+        let st3 = xa_air_h2l_emit_inst(
+            xa_air_mk_inst(
+                None,
+                "call.rt",
+                vec![vec![sym("imm-sym"), "rt_b_error_str"], nth(1, targs)],
+                None,
+                src,
+                None
+            ),
+            st2
+        );
+        cons(xa_air_mk_term("unreachable", None, src, None), st3)
+    } else {
+        cons(nterm, st2)
     }
 }
 

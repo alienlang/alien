@@ -3012,6 +3012,14 @@ fun xrtMtMlJobs(cfg: Any?): Any? {
             180L
         ),
         xrtCmdJob(
+            "c-bytes-view",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/c_bytes_view_test.aln", null),
+            env,
+            wd,
+            180L
+        ),
+        xrtCmdJob(
             "a64-branch-mulovf-pairing",
             "",
             xrtAlnScript(repo, "tests/multi_target/a64_branch_mulovf_pairing_test.aln", null),

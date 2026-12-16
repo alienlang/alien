@@ -1985,7 +1985,11 @@ func xaBeA64LowerTermG2(st any, bid any, airFn any, opstr any, args any, dataMap
 			return xaBeA64EmitTrapCall(xaBeA64TrapLabel(kind), fr, st)
 		}
 	} else if alEqual(opstr, "unreachable") {
-		return xaBeA64EmitTrapCall("rt_err_type", fr, st)
+		if (pairp(alHead(st)) && alEqual(alHead(alHead(st)), []any{alSym("bl"), "rt_b_error_str"})) {
+			return xaBeA64Emit([]any{alSym("brk"), 0}, st)
+		} else {
+			return xaBeA64EmitTrapCall("rt_err_type", fr, st)
+		}
 	} else {
 		panic(alCat("Unknown AIR terminator in xa_be_a64: ", opstr))
 	}

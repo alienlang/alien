@@ -2150,7 +2150,7 @@ func xaAirH2lFpMatVt(_ ps: Any?, _ subst: Any?, _ valtbl: Any?) -> Any? {
 func xaAirH2lBlksLoopTerm(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ valtbl: Any?, _ bvt: Any?, _ fp: Any?, _ up: Any?, _ seed: Any?, _ insts: Any?, _ term: Any?, _ st1: Any?, _ st: Any?) -> Any? {
     let st2 = xaAirH2lVsLeave(b, xaAirH2lInstsLoop(insts, 0, Int64(insts.count), bvt, blocks, st1))
     let sub2 = xaAirH2lStSubst(st2)
-    let nterm = ({
+    let nterm0 = ({
         if term == nil {
             return nil
         } else if Int64(sub2.count) == 0 {
@@ -2165,6 +2165,7 @@ func xaAirH2lBlksLoopTerm(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ valtbl: Any?,
             }
         }
     }())
+    let errPr = xaAirH2lMaybeErrorStrTerm(term, nterm0, bvt, blocks, st2)
     return xaAirH2lBlksLoop(
         blocks,
         b + 1,
@@ -2173,7 +2174,10 @@ func xaAirH2lBlksLoopTerm(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ valtbl: Any?,
         fp,
         up,
         seed,
-        xaAirH2lStSetSubst(xaWordU64CloseBoth(nterm, fp, up, valtbl, blocks, st2), xaAirH2lStSubst(st))
+        xaAirH2lStSetSubst(
+            xaWordU64CloseBoth(errPr.0, fp, up, valtbl, blocks, errPr.1),
+            xaAirH2lStSubst(st)
+        )
     )
 }
 
@@ -4705,11 +4709,14 @@ func xaAirH2lFnCore(_ fn: Any?, _ fnBase: Any?, _ dataMap: Any?) -> Any? {
     let elideM = ((nth(1, finfo)) == nil ? em0 : xaAirH2lF64ElideSet(blocks, nb, valtbl, subst0, kmap1, conv0, bpm, finfo, nth(4, fsel)))
     let fattrs = xaAirFnAttrs(fn)
     let szP = ((xaAirVHasAttrP(fattrs, "opt-size")) != nil || (xaAirVHasAttrP(fattrs, "wasm-compact")) != nil)
+    let wasmP = xaAirVHasAttrP(fattrs, "tgt-wasm")
     let o2P = ({
-        if (szP != nil && (xaAirVHasAttrP(fattrs, "tgt-wasm")) != nil) {
+        if (szP != nil && wasmP != nil) {
             return "size-wasm"
         } else if szP != nil {
             return "size"
+        } else if (wasmP != nil && (xaAirVHasAttrP(fattrs, "loop-opt")) != nil) {
+            return "o2-wasm"
         } else if (xaAirVHasAttrP(fattrs, "loop-opt")) != nil {
             return true
         } else {

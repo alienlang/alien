@@ -2948,8 +2948,8 @@
   (if (null ps)
     acc
     (let ((ty (str (cdr (car ps)))))
-      (if (or (equal ty "c-bytes") (equal ty "c-mut-bytes"))
-        (let* ((rfn (if (equal ty "c-mut-bytes") "rt_ffi_cmutbytes_to_val" "rt_ffi_cbytes_to_val"))
+      (if (or (equal ty "c-bytes") (equal ty "c-bytes-view") (equal ty "c-mut-bytes"))
+        (let* ((rfn (cond ((equal ty "c-mut-bytes") "rt_ffi_cmutbytes_to_val") ((equal ty "c-bytes-view") "rt_ffi_cbytes_view_to_val") (t "rt_ffi_cbytes_to_val")))
                (push (xa-be-wasm-asm nil (lget li) (op 173) (lget (fx+ li 1)) (op 173) (call-fn rfn mc))))
           (xa-be-wasm-exp-params-at (cdr ps) (fx+ si 1) (fx+ li 2) fx mc
             (xa-be-wasm-slot-put si push fx acc)))
@@ -2965,6 +2965,6 @@
   (if (null ps)
     (reverse acc)
     (let ((ty (str (cdr (car ps)))))
-      (if (or (equal ty "c-bytes") (equal ty "c-mut-bytes"))
+      (if (or (equal ty "c-bytes") (equal ty "c-bytes-view") (equal ty "c-mut-bytes"))
         (xa-be-wasm-ffi-pvts (cdr ps) (cons 127 (cons 127 acc)))
         (xa-be-wasm-ffi-pvts (cdr ps) (cons (xa-be-wasm-ffi-vt ty) acc))))))

@@ -2759,7 +2759,12 @@ inline std::string al_string_downcase(std::string s) {
       return xa_be_a64_emit_trap_call(xa_be_a64_trap_label(kind), fr, st);
     }
   } else if (al_equal(opstr, "unreachable")) {
-    return xa_be_a64_emit_trap_call("rt_err_type", fr, st);
+    if (al_is_pair(al_head(st)) &&
+      al_equal(al_head(al_head(st)), sexp(al_sym("bl"), "rt_b_error_str"))) {
+      return xa_be_a64_emit(sexp(al_sym("brk"), int64_t{0}), st);
+    } else {
+      return xa_be_a64_emit_trap_call("rt_err_type", fr, st);
+    }
   } else {
     throw std::runtime_error(al_str(al_cat("Unknown AIR terminator in xa_be_a64: ", opstr)));
   }

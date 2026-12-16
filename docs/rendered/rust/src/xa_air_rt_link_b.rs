@@ -368,7 +368,10 @@ fn xa_air_rt_refs_use_eb_p(refs: Val) -> Val {
                             (nm == "rt_clo_ffi_ext_bytes_wrap") ||
                             (
                                 (nm == "rt_ffi_cmutbytes_to_val") ||
-                                ((nm == "rt_b_ext_bytes_from_str") || (nm == "rt_lib_ext_bytes_register"))
+                                (
+                                    (nm == "rt_ffi_cbytes_view_to_val") ||
+                                    ((nm == "rt_b_ext_bytes_from_str") || (nm == "rt_lib_ext_bytes_register"))
+                                )
                             )
                         )
                     )

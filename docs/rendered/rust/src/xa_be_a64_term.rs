@@ -1806,7 +1806,11 @@ fn xa_be_a64_lower_term_g2(st: Val, bid: Val, air_fn: Val, opstr: Val, args: Val
             xa_be_a64_emit_trap_call(xa_be_a64_trap_label(kind), fr, st)
         }
     } else if (opstr == "unreachable") {
-        xa_be_a64_emit_trap_call("rt_err_type", fr, st)
+        if (pairp(head(st)) && (head(head(st)) == vec![sym("bl"), "rt_b_error_str"])) {
+            xa_be_a64_emit(vec![sym("brk"), 0], st)
+        } else {
+            xa_be_a64_emit_trap_call("rt_err_type", fr, st)
+        }
     } else {
         panic!("{}", concat("Unknown AIR terminator in xa_be_a64: ", opstr));
     }
