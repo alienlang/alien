@@ -450,6 +450,10 @@ inline std::string al_string_downcase(std::string s) {
   for (char& c : s) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32); }
   return s;
 }
+inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string& pat) {
+  if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;
+  return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
+}
 
 [[nodiscard]] AlVal xa_sb_check_qq_loop(auto qstk, auto astk, auto nodes, auto qcnt);
 [[nodiscard]] AlVal xa_sb_ast_loop(auto stk, auto nodes, auto ormult);
@@ -1821,7 +1825,7 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_fev_bi_arity_ok_p(auto hn, auto argc) {
   const auto xar_case_k = xa_kv_code(
     hn,
-    " list:* append:* cat:* string-append:* car:1 cdr:1 caar:1 cadr:1 cdar:1 cddr:1 reverse:1 null:1 not:1 pairp:1 symbolp:1 stringp:1 numberp:1 f64p:1 vecp:1 str:1 symbol-to-string:1 sym:1 string-to-symbol:1 string-downcase:1 len:1 length:1 string-length:1 bytes-concat:1 bytes-byte:1 bytes-u32:1 format-sexp:1 error:1 __xam_spl:1 xa-std-proper-list-p:1 cons:2 nth:2 eq:2 equal:2 member:2 assoc:2 char-code-at:2 at:2 byte:2 fx+:2 fx-:2 fx*:2 fx/:2 fxmod:2 fx=:2 fx<:2 fx>:2 fx<=:2 fx>=:2 -:2 /:2 mod:2 =:2 <:2 >:2 <=:2 >=:2 __xam_mg:2 __xam_len:2 __xam_drop:2 +:+ *:+ sub:3 substring:3 string-find:3 string-eq-at:3 "
+    " list:* __xa_b_list:* append:* __xa_b_append:* cat:* __xa_b_cat:* string-append:* car:1 cdr:1 caar:1 cadr:1 cdar:1 cddr:1 reverse:1 null:1 not:1 pairp:1 symbolp:1 stringp:1 numberp:1 f64p:1 vecp:1 str:1 symbol-to-string:1 sym:1 string-to-symbol:1 string-downcase:1 len:1 length:1 string-length:1 bytes-concat:1 bytes-byte:1 bytes-u32:1 format-sexp:1 __xa_b_format-sexp:1 error:1 __xa_b_error:1 __xam_spl:1 xa-std-proper-list-p:1 cons:2 __xa_b_cons:2 nth:2 eq:2 equal:2 member:2 assoc:2 char-code-at:2 at:2 byte:2 fx+:2 fx-:2 fx*:2 fx/:2 fxmod:2 fx=:2 fx<:2 fx>:2 fx<=:2 fx>=:2 -:2 /:2 mod:2 =:2 <:2 >:2 <=:2 >=:2 __xam_mg:2 __xam_len:2 __xam_drop:2 +:+ *:+ sub:3 substring:3 string-find:3 string-eq-at:3 "
   );
   if (al_is_int(xar_case_k)) {
     switch (al_int(xar_case_k)) {
@@ -2085,6 +2089,10 @@ inline std::string al_string_downcase(std::string s) {
       } else {
         return nullptr;
       }
+    } else if ((al_len(hn) > int64_t{7}) &&
+      al_string_eq_at(hn, int64_t{0}, "__xa_b_") &&
+      al_truthy(xa_fev_bi_arity_ok_p(hn, xa_fev_plen(args, int64_t{0})))) {
+      return xa_fev_prep_list(args, lex, harity, al_cons(al_list(int64_t{1}, hd), kstk));
     } else if (al_has(lex, hn)) {
       return xa_fev_prep_list(args, lex, harity, al_cons(al_list(int64_t{1}, hd), kstk));
     } else if (al_has(harity, hn)) {
@@ -2685,9 +2693,10 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Static type check + result type for builtin `hn` applied to `atys`; returns type string or `nil` on mismatch.
+/// Static type check + result type for builtin `hn0` applied to `atys`; strips `__xa_b_` prefix emitted by `xa-qq-expand-args`.
 // local
-[[nodiscard]] AlVal xa_fev_bi_tchk(auto hn, auto atys) {
+[[nodiscard]] AlVal xa_fev_bi_tchk(auto hn0, auto atys) {
+  const auto hn = al_if(((al_len(hn0) > int64_t{7}) && al_string_eq_at(hn0, int64_t{0}, "__xa_b_")), [&]() { return al_sub(hn0, int64_t{7}, al_len(hn0)); }, [&]() { return hn0; });
   if (al_equal(hn, "error")) {
     return "bot";
   } else if (al_truthy(xa_str_in(hn, "cat", "string-append", "string-downcase"))) {
@@ -3965,7 +3974,18 @@ inline std::string al_string_downcase(std::string s) {
 /// Apply evaluated call `(hd . vals)` to a lexical closure, helper in `fn-map`, or pure builtin with tail-call frame reuse.
 // local
 [[nodiscard]] AlVal xa_fev_apply_call(auto hd, auto vals, auto env, auto fn_map, auto fuel, auto mem, auto depth, auto kstk) {
-  const auto ehit = xa_fev_env_find(hd, env);
+  const auto ehit = [&]() -> AlVal {
+    if (al_eq(hd, al_sym("__xa_b_list")) ||
+      al_eq(hd, al_sym("__xa_b_append")) ||
+      al_eq(hd, al_sym("__xa_b_cons")) ||
+      al_eq(hd, al_sym("__xa_b_cat")) ||
+      al_eq(hd, al_sym("__xa_b_format-sexp")) ||
+      al_eq(hd, al_sym("__xa_b_error"))) {
+      return nullptr;
+    } else {
+      return xa_fev_env_find(hd, env);
+    }
+  }();
   if (!al_is_null(ehit)) {
     const auto clo = al_tail(ehit);
     if (!al_truthy(xa_fev_clo_p(clo))) {

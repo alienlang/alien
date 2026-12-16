@@ -1023,7 +1023,7 @@ def xa_fev_thread_loop(cur, steps):
 def xa_fev_bi_arity_ok_p(hn, argc):
     __xar_case_k = xa_kv_code(
     hn,
-    " list:* append:* cat:* string-append:* car:1 cdr:1 caar:1 cadr:1 cdar:1 cddr:1 reverse:1 null:1 not:1 pairp:1 symbolp:1 stringp:1 numberp:1 f64p:1 vecp:1 str:1 symbol-to-string:1 sym:1 string-to-symbol:1 string-downcase:1 len:1 length:1 string-length:1 bytes-concat:1 bytes-byte:1 bytes-u32:1 format-sexp:1 error:1 __xam_spl:1 xa-std-proper-list-p:1 cons:2 nth:2 eq:2 equal:2 member:2 assoc:2 char-code-at:2 at:2 byte:2 fx+:2 fx-:2 fx*:2 fx/:2 fxmod:2 fx=:2 fx<:2 fx>:2 fx<=:2 fx>=:2 -:2 /:2 mod:2 =:2 <:2 >:2 <=:2 >=:2 __xam_mg:2 __xam_len:2 __xam_drop:2 +:+ *:+ sub:3 substring:3 string-find:3 string-eq-at:3 "
+    " list:* __xa_b_list:* append:* __xa_b_append:* cat:* __xa_b_cat:* string-append:* car:1 cdr:1 caar:1 cadr:1 cdar:1 cddr:1 reverse:1 null:1 not:1 pairp:1 symbolp:1 stringp:1 numberp:1 f64p:1 vecp:1 str:1 symbol-to-string:1 sym:1 string-to-symbol:1 string-downcase:1 len:1 length:1 string-length:1 bytes-concat:1 bytes-byte:1 bytes-u32:1 format-sexp:1 __xa_b_format-sexp:1 error:1 __xa_b_error:1 __xam_spl:1 xa-std-proper-list-p:1 cons:2 __xa_b_cons:2 nth:2 eq:2 equal:2 member:2 assoc:2 char-code-at:2 at:2 byte:2 fx+:2 fx-:2 fx*:2 fx/:2 fxmod:2 fx=:2 fx<:2 fx>:2 fx<=:2 fx>=:2 -:2 /:2 mod:2 =:2 <:2 >:2 <=:2 >=:2 __xam_mg:2 __xam_len:2 __xam_drop:2 +:+ *:+ sub:3 substring:3 string-find:3 string-eq-at:3 "
 )
     if al_equal(__xar_case_k, 42):
         return True
@@ -1207,6 +1207,10 @@ def xa_fev_prep_ev(e, lex, harity, kstk):
                     return xa_fev_prep_ev(b0, xa_fev_shadow_names(pnames, lex), harity, cons([7, hd, pnames], kstk))
             else:
                 return None
+        elif ((al_len(hn) > 7) and
+            al_truthy(string_eq_at(hn, 0, "__xa_b_")) and
+            al_truthy(xa_fev_bi_arity_ok_p(hn, xa_fev_plen(args, 0)))):
+            return xa_fev_prep_list(args, lex, harity, cons([1, hd], kstk))
         elif (hn in lex):
             return xa_fev_prep_list(args, lex, harity, cons([1, hd], kstk))
         elif (hn in harity):
@@ -1638,9 +1642,14 @@ def xa_fev_bi_list_acc(hn, ty):
     else:
         return None
 
-# Static type check + result type for builtin `hn` applied to `atys`; returns type string or `nil` on mismatch.
+# Static type check + result type for builtin `hn0` applied to `atys`; strips `__xa_b_` prefix emitted by `xa-qq-expand-args`.
 # local
-def xa_fev_bi_tchk(hn, atys):
+def xa_fev_bi_tchk(hn0, atys):
+    hn = (
+        al_sub(hn0, 7, al_len(hn0))
+        if ((al_len(hn0) > 7) and al_truthy(string_eq_at(hn0, 0, "__xa_b_")))
+        else hn0
+    )
     if al_equal(hn, "error"):
         return "bot"
     elif al_truthy(xa_str_in(hn, "cat", "string-append", "string-downcase")):
@@ -2383,7 +2392,16 @@ def xa_fev_bind_cargs(pnames, vals, env):
 # Apply evaluated call `(hd . vals)` to a lexical closure, helper in `fn-map`, or pure builtin with tail-call frame reuse.
 # local
 def xa_fev_apply_call(hd, vals, env, fn_map, fuel, mem, depth, kstk):
-    ehit = xa_fev_env_find(hd, env)
+    ehit = (
+        None
+        if (al_eq(hd, sym("__xa_b_list")) or
+            al_eq(hd, sym("__xa_b_append")) or
+            al_eq(hd, sym("__xa_b_cons")) or
+            al_eq(hd, sym("__xa_b_cat")) or
+            al_eq(hd, sym("__xa_b_format-sexp")) or
+            al_eq(hd, sym("__xa_b_error")))
+        else xa_fev_env_find(hd, env)
+    )
     if (not (ehit is None)):
         clo = tail(ehit)
         if (not al_truthy(xa_fev_clo_p(clo))):

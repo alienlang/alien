@@ -3178,22 +3178,28 @@ template <typename C> inline auto al_tail(const C& xs) {
           al_sym("last_idx"),
           sexp(al_sym("-"), al_sym("nlen"), int64_t{1}),
           al_sym("mm"),
-          al_sym("m_in")
+          al_sym("m_in"),
+          al_sym("work"),
+          int64_t{0},
+          al_sym("wlim"),
+          sexp(
+            al_sym("select"),
+            sexp(al_sym(">="), al_sym("step"), int64_t{16}),
+            sexp(al_sym("shl"), al_sym("step"), int64_t{2}),
+            int64_t{256}
+          )
         ),
         sexp(
           al_sym("while"),
           sexp(al_sym("!="), al_sym("mm"), int64_t{0}),
           sexp(
-            al_sym("let"),
+            al_sym("let*"),
             sexp(
+              sexp(al_sym("off"), al_sym("i64"), sexp(al_sym("ctz"), al_sym("mm"))),
               sexp(
                 al_sym("cand"),
                 al_sym("ptr"),
-                sexp(
-                  al_sym("ptr+"),
-                  al_sym("hp"),
-                  sexp(al_sym("+"), al_sym("pos"), sexp(al_sym("ctz"), al_sym("mm")))
-                )
+                sexp(al_sym("ptr+"), al_sym("hp"), sexp(al_sym("+"), al_sym("pos"), al_sym("off")))
               ),
               sexp(al_sym("j"), al_sym("i64"), int64_t{1})
             ),
@@ -3242,16 +3248,19 @@ template <typename C> inline auto al_tail(const C& xs) {
               sexp(al_sym("=="), al_sym("j"), al_sym("last_idx")),
               sexp(
                 al_sym("fix-word"),
-                sexp(
-                  al_sym("shl"),
-                  sexp(
-                    al_sym("-"),
-                    sexp(al_sym("ptr->i64"), al_sym("cand")),
-                    sexp(al_sym("ptr->i64"), al_sym("hp"))
-                  ),
-                  int64_t{3}
-                )
+                sexp(al_sym("shl"), sexp(al_sym("+"), al_sym("pos"), al_sym("off")), int64_t{3})
               )
+            ),
+            sexp(al_sym("set!"), al_sym("work"), sexp(al_sym("+"), al_sym("work"), al_sym("j"))),
+            sexp(
+              al_sym("$x16"),
+              sexp(al_sym(">"), al_sym("work"), al_sym("wlim")),
+              "rt_w1d_sfind_twoway",
+              al_sym("hp"),
+              al_sym("np"),
+              sexp(al_sym("+"), sexp(al_sym("+"), al_sym("pos"), al_sym("off")), int64_t{1}),
+              al_sym("lim"),
+              al_sym("nlen")
             )
           ),
           sexp(
@@ -3362,6 +3371,16 @@ template <typename C> inline auto al_tail(const C& xs) {
               ),
               sexp(
                 al_sym("portable"),
+                sexp(
+                  al_sym("$x16"),
+                  sexp(al_sym(">="), al_sym("span"), int64_t{7}),
+                  "rt_w1d_sfind_swar",
+                  al_sym("hp"),
+                  al_sym("np"),
+                  al_sym("nxt"),
+                  al_sym("lim"),
+                  al_sym("nlen")
+                ),
                 sexp(
                   al_sym("tailcall"),
                   "rt_w1d_sfind_tail",
@@ -4386,7 +4405,9 @@ template <typename C> inline auto al_tail(const C& xs) {
         al_sym("swar_lim"),
         sexp(al_sym("-"), al_sym("lim"), int64_t{7}),
         al_sym("pos"),
-        al_sym("si")
+        al_sym("si"),
+        al_sym("work"),
+        int64_t{0}
       ),
       sexp(
         al_sym("while"),
@@ -4536,6 +4557,26 @@ template <typename C> inline auto al_tail(const C& xs) {
                           al_sym("ret"),
                           sexp(al_sym("fix-word"), sexp(al_sym("shl"), al_sym("cand"), int64_t{3}))
                         )
+                      ),
+                      sexp(al_sym("set!"), al_sym("work"), sexp(al_sym("+"), al_sym("work"), al_sym("k"))),
+                      sexp(
+                        al_sym("$x16"),
+                        sexp(
+                          al_sym(">"),
+                          al_sym("work"),
+                          sexp(
+                            al_sym("select"),
+                            sexp(al_sym(">"), sexp(al_sym("-"), al_sym("pos"), al_sym("si")), int64_t{64}),
+                            sexp(al_sym("shl"), sexp(al_sym("-"), al_sym("pos"), al_sym("si")), int64_t{2}),
+                            int64_t{256}
+                          )
+                        ),
+                        "rt_w1d_sfind_twoway",
+                        al_sym("hp"),
+                        al_sym("np"),
+                        sexp(al_sym("+"), al_sym("cand"), int64_t{1}),
+                        al_sym("lim"),
+                        al_sym("nlen")
                       )
                     )
                   )

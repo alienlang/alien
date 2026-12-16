@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 43 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 44 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1d_poly_routines/0, xa_air_rt_w1d_beam_sort/0, xa_air_rt_w1d_beam_pub/0, xa_air_rt_w1d_beam_step/0]).
 
@@ -5153,6 +5153,189 @@ xa_air_rt_w1d_poly_part_20() ->
         ]
     ]].
 
+%% Part 21 of the Group G polymorphic routine bundle: Crochemore-Perrin Two-Way substring search fallback
+%% (`rt_w1d_sfind_twoway`, placed here so data_str stays well below the 3000 LOC shard cap).
+% local
+xa_air_rt_w1d_poly_part_21() ->
+    [
+        [
+            routine,
+            "rt_w1d_sfind_twoway",
+            [[hp, ptr], [np, ptr], [si, i64], [lim, i64], [nlen, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            ['if', ['>', si, lim], [ret, ['i64->val', -8]]],
+            [
+                'let',
+                [[ell, i64, -1], [per, i64, 1], [pass, i64, 0]],
+                [
+                    while,
+                    ['<', pass, 2],
+                    [
+                        'let',
+                        [
+                            [mask, i64, [select, ['!=', pass, 0], 255, 0]],
+                            [ms, i64, -1],
+                            [j, i64, 0],
+                            [k, i64, 1],
+                            [p, i64, 1]
+                        ],
+                        [
+                            while,
+                            ['<', ['+', j, k], nlen],
+                            [
+                                'let',
+                                [
+                                    [a, i64, ['xor', [zext, i64, [load, i8, np, ['+', j, k]]], mask]],
+                                    [b, i64, ['xor', [zext, i64, [load, i8, np, ['+', ms, k]]], mask]]
+                                ],
+                                [
+                                    'if',
+                                    ['<', a, b],
+                                    [progn, ['set!', j, ['+', j, k]], ['set!', k, 1], ['set!', p, ['-', j, ms]]],
+                                    [
+                                        'if',
+                                        ['==', a, b],
+                                        ['if', ['!=', k, p], ['set!', k, ['+', k, 1]], [progn, ['set!', j, ['+', j, p]], ['set!', k, 1]]],
+                                        [progn, ['set!', ms, j], ['set!', j, ['+', ms, 1]], ['set!', k, 1], ['set!', p, 1]]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        ['if', ['>', ['+', ms, 1], ell], [progn, ['set!', ell, ['+', ms, 1]], ['set!', per, p]]]
+                    ],
+                    ['set!', pass, ['+', pass, 1]]
+                ],
+                [
+                    'let*',
+                    [
+                        [span, i64, [select, ['>', [shl, nlen, 3], 4096], [shl, nlen, 3], 4096]],
+                        [wlim, i64, ['if', ['<=', ['-', lim, si], span], lim, ['+', si, span]]],
+                        [periodic, i64, 0],
+                        [pos, i64, si]
+                    ],
+                    [
+                        impl,
+                        ['x86-64', ['set!', wlim, wlim]],
+                        [aarch64, ['set!', wlim, wlim]],
+                        [
+                            portable,
+                            ['if', ['>', si, span], ['set!', wlim, ['if', ['<=', ['-', lim, si], si], lim, ['+', si, si]]]]
+                        ]
+                    ],
+                    [
+                        'if',
+                        ['<', ell, per],
+                        [
+                            'let',
+                            [[c, i64, 0]],
+                            [
+                                while,
+                                [
+                                    'and',
+                                    ['<', c, ell],
+                                    ['==', [zext, i64, [load, i8, np, c]], [zext, i64, [load, i8, np, ['+', per, c]]]]
+                                ],
+                                ['set!', c, ['+', c, 1]]
+                            ],
+                            ['if', ['==', c, ell], ['set!', periodic, 1]]
+                        ]
+                    ],
+                    [
+                        'if',
+                        ['!=', periodic, 0],
+                        [
+                            'let',
+                            [[mem, i64, 0]],
+                            [
+                                while,
+                                ['<=', pos, wlim],
+                                [
+                                    'let',
+                                    [[i, i64, [select, ['>', ell, mem], ell, mem]]],
+                                    [
+                                        while,
+                                        [
+                                            'and',
+                                            ['<', i, nlen],
+                                            ['==', [zext, i64, [load, i8, hp, ['+', pos, i]]], [zext, i64, [load, i8, np, i]]]
+                                        ],
+                                        ['set!', i, ['+', i, 1]]
+                                    ],
+                                    [
+                                        'if',
+                                        ['<', i, nlen],
+                                        [progn, ['set!', pos, ['+', pos, ['+', ['-', i, ell], 1]]], ['set!', mem, 0]],
+                                        [
+                                            'let',
+                                            [[j, i64, ['-', ell, 1]]],
+                                            [
+                                                while,
+                                                [
+                                                    'and',
+                                                    ['>=', j, mem],
+                                                    ['==', [zext, i64, [load, i8, hp, ['+', pos, j]]], [zext, i64, [load, i8, np, j]]]
+                                                ],
+                                                ['set!', j, ['-', j, 1]]
+                                            ],
+                                            ['if', ['<', j, mem], [ret, ['fix-word', [shl, pos, 3]]]],
+                                            ['set!', pos, ['+', pos, per]],
+                                            ['set!', mem, ['-', nlen, per]]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        [
+                            'let',
+                            [[q, i64, ['+', [select, ['>', ell, ['-', nlen, ell]], ell, ['-', nlen, ell]], 1]]],
+                            [
+                                while,
+                                ['<=', pos, wlim],
+                                [
+                                    'let',
+                                    [[i, i64, ell]],
+                                    [
+                                        while,
+                                        [
+                                            'and',
+                                            ['<', i, nlen],
+                                            ['==', [zext, i64, [load, i8, hp, ['+', pos, i]]], [zext, i64, [load, i8, np, i]]]
+                                        ],
+                                        ['set!', i, ['+', i, 1]]
+                                    ],
+                                    [
+                                        'if',
+                                        ['<', i, nlen],
+                                        ['set!', pos, ['+', pos, ['+', ['-', i, ell], 1]]],
+                                        [
+                                            'let',
+                                            [[j, i64, ['-', ell, 1]]],
+                                            [
+                                                while,
+                                                [
+                                                    'and',
+                                                    ['>=', j, 0],
+                                                    ['==', [zext, i64, [load, i8, hp, ['+', pos, j]]], [zext, i64, [load, i8, np, j]]]
+                                                ],
+                                                ['set!', j, ['-', j, 1]]
+                                            ],
+                                            ['if', ['<', j, 0], [ret, ['fix-word', [shl, pos, 3]]]],
+                                            ['set!', pos, ['+', pos, q]]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ],
+                    ['if', ['<', wlim, lim], [tailcall, "rt_w1d_sfind_verify_resume", hp, np, pos, lim, nlen, 0, 0]],
+                    [ret, ['i64->val', -8]]
+                ]
+            ]
+        ]
+    ].
+
 %% Returns Wave 1 Data upgraded polymorphic routines (equal, len, at, put, format-sexp, str, sym)
 %% that override M4a core stubs to handle maps, slices, packed vectors, and BigInts.
 xa_air_rt_w1d_poly_routines() ->
@@ -5177,7 +5360,8 @@ xa_air_rt_w1d_poly_routines() ->
             xa_air_rt_w1d_poly_part_17(),
             xa_air_rt_w1d_poly_part_18(),
             xa_air_rt_w1d_poly_part_19(),
-            xa_air_rt_w1d_poly_part_20()
+            xa_air_rt_w1d_poly_part_20(),
+            xa_air_rt_w1d_poly_part_21()
         ]
     ).
 
@@ -5275,6 +5459,69 @@ xa_air_rt_w1d_beam_sort() ->
         ],
         [
             routine,
+            "rt_w1d_pairs_select_heap",
+            [[h, i64], [n, i64], [m, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[j, i64, ['-', [shr, m, 1], 1]]],
+                [
+                    while,
+                    ['>=', j, 0],
+                    [
+                        'call-void',
+                        "rt_w1d_heap_down_max",
+                        h,
+                        m,
+                        j,
+                        [loadx, f64, ['i64->ptr', h], j, 16, 0],
+                        [loadx, f64, ['i64->ptr', h], j, 16, 8],
+                        0
+                    ],
+                    ['set!', j, ['-', j, 1]]
+                ],
+                [
+                    'let',
+                    [[true, i64, m]],
+                    [
+                        while,
+                        ['<', true, n],
+                        [
+                            'let',
+                            [[tk, f64, [loadx, f64, ['i64->ptr', h], true, 16, 0]], [rk, f64, [load, f64, ['i64->ptr', h], 0]]],
+                            [
+                                'if',
+                                ['f<', tk, rk],
+                                [
+                                    'let',
+                                    [[tp, f64, [loadx, f64, ['i64->ptr', h], true, 16, 8]]],
+                                    [storex, f64, ['i64->ptr', h], true, 16, 0, rk],
+                                    [storex, f64, ['i64->ptr', h], true, 16, 8, [load, f64, ['i64->ptr', h], 8]],
+                                    ['call-void', "rt_w1d_heap_down_max", h, m, 0, tk, tp, 0]
+                                ],
+                                ['if', ['not', ['f<', rk, tk]], [ret, 0]]
+                            ]
+                        ],
+                        ['set!', true, ['+', true, 1]]
+                    ]
+                ],
+                [
+                    'call-void',
+                    "rt_w1d_heap_down_max",
+                    h,
+                    m,
+                    0,
+                    [load, f64, ['i64->ptr', h], 0],
+                    [load, f64, ['i64->ptr', h], 8],
+                    ['-', m, 1]
+                ],
+                [ret, 1]
+            ]
+        ],
+        [
+            routine,
             "rt_w1d_beam_sort_run",
             [[ws, i64], [b, i64], [m, i64]],
             '->',
@@ -5288,14 +5535,44 @@ xa_air_rt_w1d_beam_sort() ->
                     [rn0, i64, ['f64->i64', [loadx, f64, sp, b, 8, 24]]],
                     [rn, i64, [select, ['and', ['>=', rn0, 0], ['<=', rn0, k]], rn0, k]],
                     [rb, i64, ['+', ['+', ws, 11], [shl, ['+', b, 4], 3]]],
-                    [sel, i64, [select, ['and', ['>', m, 0], ['<=', [shl, m, 2], k]], 1, 0]],
-                    [o, i64, [call, "rt_w1d_pairs_order", rb, rn, ['-', 1, sel]]],
+                    [want_sel, i64, [select, ['and', ['>', m, 0], ['<=', [shl, m, 2], k]], 1, 0]],
+                    [
+                        use_ins,
+                        i64,
+                        [
+                            select,
+                            [
+                                'and',
+                                ['!=', want_sel, 0],
+                                ['or', ['<=', m, 16], ['and', ['<=', m, 1024], ['<=', ['*', m, rn], 1024]]]
+                            ],
+                            1,
+                            0
+                        ]
+                    ],
+                    [use_heap, i64, [select, ['and', ['!=', want_sel, 0], ['==', use_ins, 0], ['<', m, rn]], 1, 0]],
+                    [
+                        o,
+                        i64,
+                        [
+                            call,
+                            "rt_w1d_pairs_order",
+                            rb,
+                            rn,
+                            [select, ['or', ['!=', use_ins, 0], ['!=', use_heap, 0]], 0, 1]
+                        ]
+                    ],
                     [j, i64, ['-', [shr, rn, 1], 1]]
                 ],
-                ['if', ['or', ['==', o, 2], ['!=', sel, 0]], ['call-void', "rt_w1d_pairs_reverse", rb, rn]],
+                ['if', ['or', ['==', o, 2], ['!=', use_ins, 0]], ['call-void', "rt_w1d_pairs_reverse", rb, rn]],
                 [
                     'if',
-                    ['or', ['==', o, 2], ['and', ['!=', sel, 0], ['!=', [call, "rt_w1d_pairs_select", rb, rn, m], 0]]],
+                    [
+                        'or',
+                        ['==', o, 2],
+                        ['and', ['!=', use_ins, 0], ['!=', [call, "rt_w1d_pairs_select", rb, rn, m], 0]],
+                        ['and', ['!=', use_heap, 0], ['!=', [call, "rt_w1d_pairs_select_heap", rb, rn, m], 0]]
+                    ],
                     [ret]
                 ],
                 [

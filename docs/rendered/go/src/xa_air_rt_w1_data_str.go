@@ -2542,21 +2542,32 @@ func xaAirRtW1dSlicePart05() any {
 			alSym("val"),
 			[]any{
 				alSym("$x9"),
-				[]any{alSym("last_idx"), []any{alSym("-"), alSym("nlen"), 1}, alSym("mm"), alSym("m_in")},
+				[]any{
+					alSym("last_idx"),
+					[]any{alSym("-"), alSym("nlen"), 1},
+					alSym("mm"),
+					alSym("m_in"),
+					alSym("work"),
+					0,
+					alSym("wlim"),
+					[]any{
+						alSym("select"),
+						[]any{alSym(">="), alSym("step"), 16},
+						[]any{alSym("shl"), alSym("step"), 2},
+						256,
+					},
+				},
 				[]any{
 					alSym("while"),
 					[]any{alSym("!="), alSym("mm"), 0},
 					[]any{
-						alSym("let"),
+						alSym("let*"),
 						[]any{
+							[]any{alSym("off"), alSym("i64"), []any{alSym("ctz"), alSym("mm")}},
 							[]any{
 								alSym("cand"),
 								alSym("ptr"),
-								[]any{
-									alSym("ptr+"),
-									alSym("hp"),
-									[]any{alSym("+"), alSym("pos"), []any{alSym("ctz"), alSym("mm")}},
-								},
+								[]any{alSym("ptr+"), alSym("hp"), []any{alSym("+"), alSym("pos"), alSym("off")}},
 							},
 							[]any{alSym("j"), alSym("i64"), 1},
 						},
@@ -2603,18 +2614,18 @@ func xaAirRtW1dSlicePart05() any {
 						[]any{
 							alSym("$x14"),
 							[]any{alSym("=="), alSym("j"), alSym("last_idx")},
-							[]any{
-								alSym("fix-word"),
-								[]any{
-									alSym("shl"),
-									[]any{
-										alSym("-"),
-										[]any{alSym("ptr->i64"), alSym("cand")},
-										[]any{alSym("ptr->i64"), alSym("hp")},
-									},
-									3,
-								},
-							},
+							[]any{alSym("fix-word"), []any{alSym("shl"), []any{alSym("+"), alSym("pos"), alSym("off")}, 3}},
+						},
+						[]any{alSym("set!"), alSym("work"), []any{alSym("+"), alSym("work"), alSym("j")}},
+						[]any{
+							alSym("$x16"),
+							[]any{alSym(">"), alSym("work"), alSym("wlim")},
+							"rt_w1d_sfind_twoway",
+							alSym("hp"),
+							alSym("np"),
+							[]any{alSym("+"), []any{alSym("+"), alSym("pos"), alSym("off")}, 1},
+							alSym("lim"),
+							alSym("nlen"),
 						},
 					},
 					[]any{
@@ -2725,6 +2736,16 @@ func xaAirRtW1dSlicePart05() any {
 							},
 							[]any{
 								alSym("portable"),
+								[]any{
+									alSym("$x16"),
+									[]any{alSym(">="), alSym("span"), 7},
+									"rt_w1d_sfind_swar",
+									alSym("hp"),
+									alSym("np"),
+									alSym("nxt"),
+									alSym("lim"),
+									alSym("nlen"),
+								},
 								[]any{
 									alSym("tailcall"),
 									"rt_w1d_sfind_tail",
@@ -3618,6 +3639,8 @@ func xaAirRtW1dSlicePart06b() any {
 					[]any{alSym("-"), alSym("lim"), 7},
 					alSym("pos"),
 					alSym("si"),
+					alSym("work"),
+					0,
 				},
 				[]any{
 					alSym("while"),
@@ -3744,6 +3767,26 @@ func xaAirRtW1dSlicePart06b() any {
 													alSym("if"),
 													[]any{alSym("!="), alSym("ok"), 0},
 													[]any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), alSym("cand"), 3}}},
+												},
+												[]any{alSym("set!"), alSym("work"), []any{alSym("+"), alSym("work"), alSym("k")}},
+												[]any{
+													alSym("$x16"),
+													[]any{
+														alSym(">"),
+														alSym("work"),
+														[]any{
+															alSym("select"),
+															[]any{alSym(">"), []any{alSym("-"), alSym("pos"), alSym("si")}, 64},
+															[]any{alSym("shl"), []any{alSym("-"), alSym("pos"), alSym("si")}, 2},
+															256,
+														},
+													},
+													"rt_w1d_sfind_twoway",
+													alSym("hp"),
+													alSym("np"),
+													[]any{alSym("+"), alSym("cand"), 1},
+													alSym("lim"),
+													alSym("nlen"),
 												},
 											},
 										},
