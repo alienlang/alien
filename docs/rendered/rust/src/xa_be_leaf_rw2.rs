@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 300 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 308 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2045,6 +2045,141 @@ pub fn xa_be_leaf_rw_f64_retype(ref_: Val, ks: Val) -> Val {
     }
 }
 
+/// Build hash set of `qs` and deduplicated set of blocks in `useb` across `qs` in O(Q + sum |useb[q]|).
+// local
+fn xa_be_leaf_rw_f64_cl_prep(useb: Val, qs: Val, qset: Val, bset: Val) -> Val {
+    if qs.is_none() {
+        cons(qset, bset)
+    } else {
+        let bm = useb.get(head(qs));
+        xa_be_leaf_rw_f64_cl_prep(useb, tail(qs), map_put(qset, head(qs), true), xa_be_leaf_rw_f64_cl_add_blks((if mapp(bm) { map_keys(bm) } else { bm }), bset))
+    }
+}
+
+/// Insert block names `bs` into deduplicated hash set `bset`.
+// local
+fn xa_be_leaf_rw_f64_cl_add_blks(bs: Val, bset: Val) -> Val {
+    if bs.is_none() {
+        bset
+    } else {
+        xa_be_leaf_rw_f64_cl_add_blks(tail(bs), (if bset.contains_key(head(bs)) { bset } else { map_put(bset, head(bs), true) }))
+    }
+}
+
+/// True when operand `op` is a variable present in hash set `qset`.
+// local
+fn xa_be_leaf_rw_f64_op_in_p(op: Val, qset: Val) -> Val {
+    (pairp(op) && (al_eq(head(op), sym("var")) && qset.contains_key(nth(1, op))))
+}
+
+/// True when any operand in `ops` is a variable present in `qset`.
+// local
+fn xa_be_leaf_rw_f64_any_in_p(ops: Val, qset: Val) -> Val {
+    if ops.is_none() {
+        None
+    } else if al_truthy(&(xa_be_leaf_rw_f64_op_in_p(head(ops), qset))) {
+        true
+    } else {
+        xa_be_leaf_rw_f64_any_in_p(tail(ops), qset)
+    }
+}
+
+/// True when instruction `i` keeps no forbidden old-`val` read of any carrier in `qset` (admitting raw `f64` value
+/// operands of `l.store`/`l.storex` and `rt_ffi_write_f{32,64}_u`, never base pointers or `l.val.bits`/`h.refine`/`l.load`).
+// local
+fn xa_be_leaf_rw_f64_inst_ok_p(i: Val, qset: Val) -> Val {
+    let o = xa_be_leaf_rw_op(i);
+    let as_ = xa_air_inst_args(i);
+    if ((o == "l.val.bits") || (o == "h.refine") || (o == "l.load") || (o == "l.loadx")) {
+        (!(al_truthy(&(xa_be_leaf_rw_f64_any_in_p(as_, qset)))))
+    } else if (o == "l.store") {
+        if (!(al_truthy(&(xa_be_leaf_rw_f64_any_in_p(as_, qset))))) {
+            true
+        } else {
+            if (xa_list_len(as_) == 4) {
+                if al_truthy(&(xa_be_leaf_op_ty_p(nth(0, as_), "f64"))) {
+                    (!(al_truthy(&(xa_be_leaf_rw_f64_op_in_p(nth(1, as_), qset)))))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    } else if (o == "l.storex") {
+        if (!(al_truthy(&(xa_be_leaf_rw_f64_any_in_p(as_, qset))))) {
+            true
+        } else {
+            if (xa_list_len(as_) == 6) {
+                if al_truthy(&(xa_be_leaf_op_ty_p(nth(0, as_), "f64"))) {
+                    (
+                        (!(al_truthy(&(xa_be_leaf_rw_f64_op_in_p(nth(1, as_), qset))))) &&
+                        (!(al_truthy(&(xa_be_leaf_rw_f64_op_in_p(nth(2, as_), qset)))))
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    } else if (o == "call.rt") {
+        if (!(al_truthy(&(xa_be_leaf_rw_f64_any_in_p(as_, qset))))) {
+            true
+        } else {
+            {
+                let rs = xa_be_leaf_rw_rt_sym(i);
+                (
+                    ((rs == "rt_ffi_write_f64_u") || (rs == "rt_ffi_write_f32_u")) &&
+                    (
+                        (xa_list_len(as_) == 4) &&
+                        (
+                            (!(al_truthy(&(xa_be_leaf_rw_f64_op_in_p(nth(1, as_), qset))))) &&
+                            (!(al_truthy(&(xa_be_leaf_rw_f64_op_in_p(nth(2, as_), qset)))))
+                        )
+                    )
+                )
+            }
+        }
+    } else {
+        true
+    }
+}
+
+/// Scan instructions `is` of one block once in O(|is|).
+// local
+fn xa_be_leaf_rw_f64_is_ok_p(is: Val, qset: Val) -> Val {
+    if is.is_none() {
+        true
+    } else if (!(al_truthy(&(xa_be_leaf_rw_f64_inst_ok_p(head(is), qset))))) {
+        None
+    } else {
+        xa_be_leaf_rw_f64_is_ok_p(tail(is), qset)
+    }
+}
+
+/// Scan each deduplicated block in `bs` once in O(sum_{b in bs} |insts(b)|).
+// local
+fn xa_be_leaf_rw_f64_bs_ok_p(ref_: Val, bs: Val, qset: Val) -> Val {
+    if bs.is_none() {
+        true
+    } else if (!(al_truthy(&(xa_be_leaf_rw_f64_is_ok_p(xa_be_leaf_rb_insts(xa_be_leaf_rw_blk(ref_, head(bs))), qset))))) {
+        None
+    } else {
+        xa_be_leaf_rw_f64_bs_ok_p(ref_, tail(bs), qset)
+    }
+}
+
+/// True when no retyped `raw-f64` carrier in `qs` keeps an old-`val` read, in O(Q + sum_{b in bset} |insts(b)|).
+pub fn xa_be_leaf_rw_f64_closure_empty_p(ref_: Val, qs: Val) -> Val {
+    if qs.is_none() {
+        true
+    } else {
+        let p = xa_be_leaf_rw_f64_cl_prep(ref_.get("useb"), qs, HashMap::new(), HashMap::new());
+        xa_be_leaf_rw_f64_bs_ok_p(ref_, map_keys(tail(p)), head(p))
+    }
+}
+
 /// Joint `raw-f64` R11 batch over the pending `f64` parameters FP (or, with FP empty, a pure R5f transaction) together
 /// with every fresh box and every value they promote: fold the provenance-true checks, remove the false-edge blocks
 /// under (a), require the whole use closure to be admitted, then apply; all-or-nothing. The admission is recomputed on
@@ -2078,7 +2213,7 @@ pub fn xa_be_leaf_rw_f64_tx_with(ref_: Val, fpend: Val, rule: Val, inc_f64s: Val
             sym("fail")
         } else {
             let r2 = xa_be_leaf_rw_f64_apply(r1, adm1, trues1, xa_be_leaf_rw_boxes_opt(r1, inc_f64s), rule);
-            if ((!(al_truthy(&(xa_be_leaf_rw_closure_empty_p(r2, xa_be_leaf_rw_f64_live(r2, map_keys(adm1))))))) ||
+            if ((!(al_truthy(&(xa_be_leaf_rw_f64_closure_empty_p(r2, xa_be_leaf_rw_f64_live(r2, map_keys(adm1))))))) ||
                 (!(al_truthy(&(xa_be_leaf_rw_boxes_gone_p(r2, boxes)))))) {
                 sym("fail")
             } else {

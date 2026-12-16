@@ -1632,23 +1632,31 @@ export function xavRtI64UnboxP(tgt: unknown): unknown {
                                                                                                                                             al_equal(tgt, "rt_ffi_f64_dot_ptr_u")
                                                                                                                                               ? true
                                                                                                                                               : (
-                                                                                                                                                al_equal(tgt, "rt_ffi_cleanup_pop_one")
+                                                                                                                                                al_equal(tgt, "rt_ffi_read_f64_u")
                                                                                                                                                   ? true
                                                                                                                                                   : (
-                                                                                                                                                    al_equal(tgt, "rt_ffi_cleanup_unwind")
+                                                                                                                                                    al_equal(tgt, "rt_ffi_read_f32_u")
                                                                                                                                                       ? true
                                                                                                                                                       : (
-                                                                                                                                                        al_equal(tgt, "rt_ffi_set_last_err")
+                                                                                                                                                        al_equal(tgt, "rt_ffi_cleanup_pop_one")
                                                                                                                                                           ? true
                                                                                                                                                           : (
-                                                                                                                                                            al_equal(tgt, "rt_ffi_clear_last_err")
+                                                                                                                                                            al_equal(tgt, "rt_ffi_cleanup_unwind")
                                                                                                                                                               ? true
                                                                                                                                                               : (
-                                                                                                                                                                al_equal(tgt, "rt_ffi_set_last_err_val")
+                                                                                                                                                                al_equal(tgt, "rt_ffi_set_last_err")
                                                                                                                                                                   ? true
-                                                                                                                                                                  : al_or(
-                                                                                                                                                                    (stringp(tgt) ? stringEqAt(tgt, 0n, "rt_ffi_val_to_") : null),
-                                                                                                                                                                    () => al_bool((xavAmirVecScratchSize(tgt) > 0n))
+                                                                                                                                                                  : (
+                                                                                                                                                                    al_equal(tgt, "rt_ffi_clear_last_err")
+                                                                                                                                                                      ? true
+                                                                                                                                                                      : (
+                                                                                                                                                                        al_equal(tgt, "rt_ffi_set_last_err_val")
+                                                                                                                                                                          ? true
+                                                                                                                                                                          : al_or(
+                                                                                                                                                                            (stringp(tgt) ? stringEqAt(tgt, 0n, "rt_ffi_val_to_") : null),
+                                                                                                                                                                            () => al_bool((xavAmirVecScratchSize(tgt) > 0n))
+                                                                                                                                                                          )
+                                                                                                                                                                      )
                                                                                                                                                                   )
                                                                                                                                                               )
                                                                                                                                                           )
@@ -1879,6 +1887,11 @@ export function xavRtStrictNoallocSet(): XaiStrSet {
     "rt_ffi_write_i64",
     "rt_ffi_write_f64",
     "rt_ffi_write_f32",
+    "rt_ffi_read_f64_u",
+    "rt_ffi_read_f32_u",
+    "rt_ffi_write_f64_u",
+    "rt_ffi_write_f32_u",
+    "rt_ffi_err_int_ovf",
     "rt_ffi_read_u32_be",
     "rt_ffi_write_u32_be",
     "rt_ffi_write_u64_be",

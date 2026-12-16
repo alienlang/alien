@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 300 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 308 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2284,6 +2284,151 @@ func xaBeLeafRwF64Retype(ref any, ks any) any {
 	}
 }
 
+// Build hash set of `qs` and deduplicated set of blocks in `useb` across `qs` in O(Q + sum |useb[q]|).
+// local
+func xaBeLeafRwF64ClPrep(useb any, qs any, qset any, bset any) any {
+	if (qs == nil) {
+		return alCons(qset, bset)
+	} else {
+		bm := alGet(useb, alHead(qs))
+		return xaBeLeafRwF64ClPrep(
+			useb,
+			alTail(qs),
+			alPut(qset, alHead(qs), true),
+			xaBeLeafRwF64ClAddBlks(func() any { if mapp(bm) { return mapKeys(bm) }; return bm }(), bset),
+		)
+	}
+}
+
+// Insert block names `bs` into deduplicated hash set `bset`.
+// local
+func xaBeLeafRwF64ClAddBlks(bs any, bset any) any {
+	if (bs == nil) {
+		return bset
+	} else {
+		return xaBeLeafRwF64ClAddBlks(
+			alTail(bs),
+			func() any { if alHas(bset, alHead(bs)) { return bset }; return alPut(bset, alHead(bs), true) }(),
+		)
+	}
+}
+
+// True when operand `op` is a variable present in hash set `qset`.
+// local
+func xaBeLeafRwF64OpInP(op any, qset any) any {
+	return (pairp(op) && alEq(alHead(op), alSym("var")) && alHas(qset, nth(1, op)))
+}
+
+// True when any operand in `ops` is a variable present in `qset`.
+// local
+func xaBeLeafRwF64AnyInP(ops any, qset any) any {
+	if (ops == nil) {
+		return nil
+	} else if alTruthy(xaBeLeafRwF64OpInP(alHead(ops), qset)) {
+		return true
+	} else {
+		return xaBeLeafRwF64AnyInP(alTail(ops), qset)
+	}
+}
+
+// True when instruction `i` keeps no forbidden old-`val` read of any carrier in `qset` (admitting raw `f64` value
+// operands of `l.store`/`l.storex` and `rt_ffi_write_f{32,64}_u`, never base pointers or `l.val.bits`/`h.refine`/`l.load`).
+// local
+func xaBeLeafRwF64InstOkP(i any, qset any) any {
+	o := xaBeLeafRwOp(i)
+	as := xaAirInstArgs(i)
+	if (alEqual(o, "l.val.bits") ||
+		alEqual(o, "h.refine") ||
+		alEqual(o, "l.load") ||
+		alEqual(o, "l.loadx")) {
+		return (!(alTruthy(xaBeLeafRwF64AnyInP(as, qset))))
+	} else if alEqual(o, "l.store") {
+		return alOr(
+			(!(alTruthy(xaBeLeafRwF64AnyInP(as, qset)))),
+			func() any {
+				return alAnd(
+					(xaListLen(as) == 4),
+					func() any {
+						return alAnd(
+							xaBeLeafOpTyP(nth(0, as), "f64"),
+							func() any {
+								return (!(alTruthy(xaBeLeafRwF64OpInP(nth(1, as), qset))))
+							},
+						)
+					},
+				)
+			},
+		)
+	} else if alEqual(o, "l.storex") {
+		return alOr(
+			(!(alTruthy(xaBeLeafRwF64AnyInP(as, qset)))),
+			func() any {
+				return alAnd(
+					(xaListLen(as) == 6),
+					func() any {
+						return alAnd(
+							xaBeLeafOpTyP(nth(0, as), "f64"),
+							func() any {
+								return ((!(alTruthy(xaBeLeafRwF64OpInP(nth(1, as), qset)))) &&
+									(!(alTruthy(xaBeLeafRwF64OpInP(nth(2, as), qset)))))
+							},
+						)
+					},
+				)
+			},
+		)
+	} else if alEqual(o, "call.rt") {
+		return alOr(
+			(!(alTruthy(xaBeLeafRwF64AnyInP(as, qset)))),
+			func() any {
+				return func() any {
+					rs := xaBeLeafRwRtSym(i)
+					return ((alEqual(rs, "rt_ffi_write_f64_u") || alEqual(rs, "rt_ffi_write_f32_u")) &&
+						(xaListLen(as) == 4) &&
+						(!(alTruthy(xaBeLeafRwF64OpInP(nth(1, as), qset)))) &&
+						(!(alTruthy(xaBeLeafRwF64OpInP(nth(2, as), qset)))))
+				}()
+			},
+		)
+	} else {
+		return true
+	}
+}
+
+// Scan instructions `is` of one block once in O(|is|).
+// local
+func xaBeLeafRwF64IsOkP(is any, qset any) any {
+	if (is == nil) {
+		return true
+	} else if (!(alTruthy(xaBeLeafRwF64InstOkP(alHead(is), qset)))) {
+		return nil
+	} else {
+		return xaBeLeafRwF64IsOkP(alTail(is), qset)
+	}
+}
+
+// Scan each deduplicated block in `bs` once in O(sum_{b in bs} |insts(b)|).
+// local
+func xaBeLeafRwF64BsOkP(ref any, bs any, qset any) any {
+	if (bs == nil) {
+		return true
+	} else if (!(alTruthy(xaBeLeafRwF64IsOkP(xaBeLeafRbInsts(xaBeLeafRwBlk(ref, alHead(bs))), qset)))) {
+		return nil
+	} else {
+		return xaBeLeafRwF64BsOkP(ref, alTail(bs), qset)
+	}
+}
+
+// True when no retyped `raw-f64` carrier in `qs` keeps an old-`val` read, in O(Q + sum_{b in bset} |insts(b)|).
+func xaBeLeafRwF64ClosureEmptyP(ref any, qs any) any {
+	if (qs == nil) {
+		return true
+	} else {
+		p := xaBeLeafRwF64ClPrep(alGet(ref, "useb"), qs, map[any]any{}, map[any]any{})
+		return xaBeLeafRwF64BsOkP(ref, mapKeys(alTail(p)), alHead(p))
+	}
+}
+
 // Joint `raw-f64` R11 batch over the pending `f64` parameters FP (or, with FP empty, a pure R5f transaction) together
 // with every fresh box and every value they promote: fold the provenance-true checks, remove the false-edge blocks
 // under (a), require the whole use closure to be admitted, then apply; all-or-nothing. The admission is recomputed on
@@ -2317,7 +2462,7 @@ func xaBeLeafRwF64TxWith(ref any, fpend any, rule any, incF64s any) any {
 			return alSym("fail")
 		} else {
 			r2 := xaBeLeafRwF64Apply(r1, adm1, trues1, xaBeLeafRwBoxesOpt(r1, incF64s), rule)
-			if ((!(alTruthy(xaBeLeafRwClosureEmptyP(r2, xaBeLeafRwF64Live(r2, mapKeys(adm1)))))) ||
+			if ((!(alTruthy(xaBeLeafRwF64ClosureEmptyP(r2, xaBeLeafRwF64Live(r2, mapKeys(adm1)))))) ||
 				(!(alTruthy(xaBeLeafRwBoxesGoneP(r2, boxes))))) {
 				return alSym("fail")
 			} else {

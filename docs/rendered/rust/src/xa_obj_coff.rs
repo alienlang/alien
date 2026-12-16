@@ -1649,7 +1649,7 @@ pub fn xa_be_x64_leaf_pure_def_p(ins: Val, r: Val) -> Val {
         None
     } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![4, 16, 80]))) {
         true
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![1, 2, 14, 38, 56, 77, 135, 143, 245]))) {
+    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![1, 2, 14, 38, 56, 77, 135, 143, 245, 261]))) {
         (!(nth(2, ins) == r))
     } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![40, 42, 44, 120, 148, 187, 246, 247]))) {
         ((!(nth(2, ins) == r)) && (!(nth(3, ins) == r)))

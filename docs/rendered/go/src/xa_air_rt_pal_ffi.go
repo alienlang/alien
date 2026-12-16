@@ -2316,19 +2316,156 @@ func xaAirRtPalFfiExpand(forms any) any {
 	}
 }
 
-// Build scalar FFI read/write routines from a quoted spec table `((r|w name sz fast slow) ...)`.
+// Build scalar FFI read/write routines from a quoted spec table `((r|w|ru|wu name sz fast slow) ...)`.
 // local
 func xaAirRtPalFfiScalarList(specs any, acc any) any {
 	if (specs == nil) {
 		return reverse(acc)
 	} else {
 		sp := alHead(specs)
+		kd := alHead(sp)
 		tmpl := func() any {
-			if alEq(alHead(sp), alSym("r")) {
+			if alEq(kd, alSym("r")) {
 				return []any{
 					alSym("routine"),
 					alSym("__nm__"),
 					[]any{[]any{alSym("pv"), alSym("val")}, []any{alSym("offv"), alSym("val")}},
+					alSym("->"),
+					[]any{alSym("val")},
+					[]any{alSym("attrs"), alSym("noguard")},
+					alSym("__sb__"),
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{alSym("wp"), alSym("i64"), []any{alSym("val->i64"), alSym("pv")}},
+							[]any{alSym("wo"), alSym("i64"), []any{alSym("val->i64"), alSym("offv")}},
+						},
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("and"),
+								[]any{alSym("=="), []any{alSym("and"), []any{alSym("or"), alSym("wp"), alSym("wo")}, 7}, 0},
+								[]any{alSym(">"), alSym("wp"), 0},
+							},
+							[]any{
+								alSym("let"),
+								[]any{[]any{alSym("sum"), alSym("i64"), []any{alSym("+"), alSym("wp"), alSym("wo")}}},
+								[]any{
+									alSym("if"),
+									[]any{
+										alSym("and"),
+										[]any{alSym(">"), alSym("sum"), 0},
+										[]any{
+											alSym("if"),
+											[]any{alSym(">="), alSym("wo"), 0},
+											[]any{alSym(">="), alSym("sum"), alSym("wp")},
+											[]any{alSym("<="), alSym("sum"), alSym("wp")},
+										},
+									},
+									alSym("__fast__"),
+								},
+							},
+						},
+					},
+					[]any{
+						alSym("let*"),
+						[]any{
+							[]any{alSym("p"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_u64", alSym("pv")}},
+							[]any{alSym("off"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("offv")}},
+							[]any{
+								alSym("addr"),
+								alSym("i64"),
+								[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("p"), alSym("off")},
+							},
+						},
+						[]any{alSym("if"), []any{alSym("=="), alSym("addr"), 0}, alSym("__nul__")},
+						[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("addr"), alSym("__sz__")},
+						alSym("__slow__"),
+					},
+				}
+			} else if alEq(kd, alSym("ru")) {
+				return []any{
+					alSym("routine"),
+					alSym("__nm__"),
+					[]any{[]any{alSym("pv"), alSym("val")}, []any{alSym("offv"), alSym("val")}},
+					alSym("->"),
+					[]any{alSym("f64")},
+					[]any{alSym("attrs"), alSym("noguard")},
+					[]any{
+						alSym("if"),
+						[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+						[]any{
+							alSym("progn"),
+							[]any{alSym("call-void"), "rt_ffi_sb_cap_val"},
+							[]any{alSym("ret"), []any{alSym("f"), 0.0}},
+						},
+					},
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{alSym("wp"), alSym("i64"), []any{alSym("val->i64"), alSym("pv")}},
+							[]any{alSym("wo"), alSym("i64"), []any{alSym("val->i64"), alSym("offv")}},
+						},
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("and"),
+								[]any{alSym("=="), []any{alSym("and"), []any{alSym("or"), alSym("wp"), alSym("wo")}, 7}, 0},
+								[]any{alSym(">"), alSym("wp"), 0},
+							},
+							[]any{
+								alSym("let"),
+								[]any{[]any{alSym("sum"), alSym("i64"), []any{alSym("+"), alSym("wp"), alSym("wo")}}},
+								[]any{
+									alSym("if"),
+									[]any{
+										alSym("and"),
+										[]any{alSym(">"), alSym("sum"), 0},
+										[]any{
+											alSym("if"),
+											[]any{alSym(">="), alSym("wo"), 0},
+											[]any{alSym(">="), alSym("sum"), alSym("wp")},
+											[]any{alSym("<="), alSym("sum"), alSym("wp")},
+										},
+									},
+									alSym("__fast__"),
+								},
+							},
+						},
+					},
+					[]any{
+						alSym("let*"),
+						[]any{
+							[]any{alSym("p"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_u64", alSym("pv")}},
+							[]any{alSym("off"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("offv")}},
+							[]any{
+								alSym("addr"),
+								alSym("i64"),
+								[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("p"), alSym("off")},
+							},
+						},
+						[]any{
+							alSym("if"),
+							[]any{alSym("=="), alSym("addr"), 0},
+							[]any{
+								alSym("progn"),
+								[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_null_ptr"}},
+								[]any{alSym("ret"), []any{alSym("f"), 0.0}},
+							},
+						},
+						[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("addr"), alSym("__sz__")},
+						alSym("__slow__"),
+					},
+				}
+			} else if alEq(kd, alSym("wu")) {
+				return []any{
+					alSym("routine"),
+					alSym("__nm__"),
+					[]any{
+						[]any{alSym("pv"), alSym("val")},
+						[]any{alSym("offv"), alSym("val")},
+						[]any{alSym("x"), alSym("f64")},
+					},
 					alSym("->"),
 					[]any{alSym("val")},
 					[]any{alSym("attrs"), alSym("noguard")},
@@ -2716,12 +2853,11 @@ func xaAirRtPalFfiWideScalars() any {
 			},
 		},
 		[]any{
-			alSym("r"),
-			"rt_ffi_read_f64",
+			alSym("ru"),
+			"rt_ffi_read_f64_u",
 			8,
 			[]any{
-				alSym("tailcall"),
-				"rt_f64_box",
+				alSym("ret"),
 				[]any{
 					alSym("load"),
 					alSym("f64"),
@@ -2730,15 +2866,29 @@ func xaAirRtPalFfiWideScalars() any {
 				},
 			},
 			[]any{
-				alSym("let"),
+				alSym("ret"),
+				[]any{alSym("load"), alSym("f64"), []any{alSym("i64->ptr"), alSym("addr")}, 0},
+			},
+		},
+		[]any{
+			alSym("wu"),
+			"rt_ffi_write_f64_u",
+			8,
+			[]any{
+				alSym("progn"),
 				[]any{
-					[]any{
-						alSym("x"),
-						alSym("f64"),
-						[]any{alSym("load"), alSym("f64"), []any{alSym("i64->ptr"), alSym("addr")}, 0},
-					},
+					alSym("store"),
+					alSym("f64"),
+					[]any{alSym("i64->ptr"), []any{alSym("sar"), alSym("sum"), 3}},
+					0,
+					alSym("x"),
 				},
-				[]any{alSym("tailcall"), "rt_f64_box", alSym("x")},
+				[]any{alSym("ret"), []any{nil}},
+			},
+			[]any{
+				alSym("progn"),
+				[]any{alSym("store"), alSym("f64"), []any{alSym("i64->ptr"), alSym("addr")}, 0, alSym("x")},
+				[]any{alSym("ret"), []any{nil}},
 			},
 		},
 		[]any{
@@ -3182,7 +3332,31 @@ func xaAirRtPalFfiWideScalars() any {
 				[]any{alSym("ret"), []any{nil}},
 			},
 		},
-	}, nil)
+	}, []any{
+		[]any{
+			alSym("routine"),
+			"rt_ffi_read_f64",
+			[]any{[]any{alSym("pv"), alSym("val")}, []any{alSym("offv"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("tailcall"),
+				"rt_f64_box",
+				[]any{alSym("call"), "rt_ffi_read_f64_u", alSym("pv"), alSym("offv")},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_ffi_err_int_ovf",
+			nil,
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_int_ovf"}},
+			[]any{alSym("ret"), []any{nil}},
+		},
+	})
 }
 
 // Secret key storage outside the moving GC heap: a page-aligned anonymous mapping excluded from core dumps and
@@ -11045,12 +11219,11 @@ func xaAirRtPalFfiWriteI64DecRoutines() any {
 func xaAirRtPalFfiBeF32Routines() any {
 	return xaAirRtPalFfiScalarList([]any{
 		[]any{
-			alSym("r"),
-			"rt_ffi_read_f32",
+			alSym("ru"),
+			"rt_ffi_read_f32_u",
 			4,
 			[]any{
-				alSym("tailcall"),
-				"rt_f64_box",
+				alSym("ret"),
 				[]any{
 					alSym("f32->f64"),
 					[]any{
@@ -11062,12 +11235,38 @@ func xaAirRtPalFfiBeF32Routines() any {
 				},
 			},
 			[]any{
-				alSym("tailcall"),
-				"rt_f64_box",
+				alSym("ret"),
 				[]any{
 					alSym("f32->f64"),
 					[]any{alSym("load"), alSym("f32"), []any{alSym("i64->ptr"), alSym("addr")}, 0},
 				},
+			},
+		},
+		[]any{
+			alSym("wu"),
+			"rt_ffi_write_f32_u",
+			4,
+			[]any{
+				alSym("progn"),
+				[]any{
+					alSym("store"),
+					alSym("f32"),
+					[]any{alSym("i64->ptr"), []any{alSym("sar"), alSym("sum"), 3}},
+					0,
+					[]any{alSym("f64->f32"), alSym("x")},
+				},
+				[]any{alSym("ret"), []any{nil}},
+			},
+			[]any{
+				alSym("progn"),
+				[]any{
+					alSym("store"),
+					alSym("f32"),
+					[]any{alSym("i64->ptr"), alSym("addr")},
+					0,
+					[]any{alSym("f64->f32"), alSym("x")},
+				},
+				[]any{alSym("ret"), []any{nil}},
 			},
 		},
 		[]any{
@@ -11387,7 +11586,21 @@ func xaAirRtPalFfiBeF32Routines() any {
 				[]any{alSym("ret"), []any{nil}},
 			},
 		},
-	}, nil)
+	}, []any{
+		[]any{
+			alSym("routine"),
+			"rt_ffi_read_f32",
+			[]any{[]any{alSym("pv"), alSym("val")}, []any{alSym("offv"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("tailcall"),
+				"rt_f64_box",
+				[]any{alSym("call"), "rt_ffi_read_f32_u", alSym("pv"), alSym("offv")},
+			},
+		},
+	})
 }
 
 // Scan routines for foreign-memory JSON parsing, copy-at, memeq, and LEB128/ZigZag codecs.

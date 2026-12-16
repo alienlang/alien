@@ -1106,52 +1106,18 @@ xa_air_l_emit_ffi_scalar(RtName, Vnames, St) ->
                 ),
                 xa_air_l_emit_ffi_cold_join(RtName, Vnames, BCold, BJoin, Stf);
                 false -> case ((RtName =:= "rt_ffi_read_i64") orelse (RtName =:= "rt_ffi_read_i64_fx")) of
-                    true -> Gr_1 = xa_air_l_emit_ffi_addr_guard(Wp, Base, Offv, nil, BCold, St0),
-                    Bo = xa_air_l_emit_ffi_base_off(al_nth(1, Gr_1), al_nth(2, Gr_1), al_nth(3, Gr_1)),
-                    Raw = xa_air_l_emit1(
-                        "ffv",
-                        "i64",
-                        "l.loadx",
-                        [['imm-type', "i64"], [var, al_nth(0, Bo)], [var, al_nth(1, Bo)], ['imm-i', 1], ['imm-i', 0]],
-                        al_nth(2, Bo)
-                    ),
-                    Sh = xa_air_l_emit1("ffh", "i64", "l.shl", [[var, al_car(Raw)], ['imm-i', 3]], al_cdr(Raw)),
-                    Chk = xa_air_l_emit1("ffk", "i64", "l.sar", [[var, al_car(Sh)], ['imm-i', 3]], al_cdr(Sh)),
-                    Fits = xa_air_l_emit1("ffq", "b1", "l.eq", [[var, al_car(Chk)], [var, al_car(Raw)]], al_cdr(Chk)),
-                    Bok = xa_air_l_fresh_blk("ffok_", al_cdr(Fits)),
-                    St1 = xa_air_l_close_blk(
-                        xa_air_mk_term(
-                            "br",
-                            [[var, al_car(Fits)], ['blk-ref', al_car(Bok), nil], ['blk-ref', BCold, nil]],
-                            nil,
-                            nil
-                        ),
-                        al_cdr(Bok)
-                    ),
-                    Fwr_1 = xa_air_l_emit1_attrs(
-                        "ffx",
-                        "val",
-                        "l.fix.word",
-                        [[var, al_car(Sh)]],
-                        [["tag0", true]],
-                        xa_air_l_open_blk(al_car(Bok), nil, nil, St1)
-                    ),
-                    Stf_1 = xa_air_l_close_blk(
-                        xa_air_mk_term("jump", [['blk-ref', BJoin, [[var, al_car(Fwr_1)]]]], nil, nil),
-                        al_cdr(Fwr_1)
-                    ),
-                    xa_air_l_emit_ffi_cold_join(RtName, Vnames, BCold, BJoin, Stf_1);
+                    true -> xa_air_l_emit_ffi_i64_read(RtName, Wp, Base, Offv, Vnames, BCold, BJoin, St0);
                     false -> case (RtName =:= "rt_ffi_write_i64") of
-                        true -> Gr_2 = xa_air_l_emit_ffi_addr_guard(Wp, Base, Offv, nil, BCold, St0),
-                        Vr = xa_air_l_emit_ffi_val_guard(al_nth(2, Vnames), nil, BCold, al_nth(3, Gr_2)),
-                        Bo_1 = xa_air_l_emit_ffi_base_off(al_nth(1, Gr_2), al_nth(2, Gr_2), al_cdr(Vr)),
-                        Iv = xa_air_l_emit1("ffi", "i64", "l.sar", [[var, al_car(Vr)], ['imm-i', 3]], al_nth(2, Bo_1)),
+                        true -> Gr_1 = xa_air_l_emit_ffi_addr_guard(Wp, Base, Offv, nil, BCold, St0),
+                        Vr = xa_air_l_emit_ffi_val_guard(al_nth(2, Vnames), nil, BCold, al_nth(3, Gr_1)),
+                        Bo = xa_air_l_emit_ffi_base_off(al_nth(1, Gr_1), al_nth(2, Gr_1), al_cdr(Vr)),
+                        Iv = xa_air_l_emit1("ffi", "i64", "l.sar", [[var, al_car(Vr)], ['imm-i', 3]], al_nth(2, Bo)),
                         Sts = xa_air_l_emit_0(
                             "l.storex",
                             [
                                 ['imm-type', "i64"],
-                                [var, al_nth(0, Bo_1)],
-                                [var, al_nth(1, Bo_1)],
+                                [var, al_nth(0, Bo)],
+                                [var, al_nth(1, Bo)],
                                 ['imm-i', 1],
                                 ['imm-i', 0],
                                 [var, al_car(Iv)]
@@ -1159,47 +1125,40 @@ xa_air_l_emit_ffi_scalar(RtName, Vnames, St) ->
                             al_cdr(Iv)
                         ),
                         Nr = xa_air_l_emit_nil(Sts),
-                        Stf_2 = xa_air_l_close_blk(
+                        Stf_1 = xa_air_l_close_blk(
                             xa_air_mk_term("jump", [['blk-ref', BJoin, [[var, al_car(Nr)]]]], nil, nil),
                             al_cdr(Nr)
                         ),
-                        xa_air_l_emit_ffi_cold_join(RtName, Vnames, BCold, BJoin, Stf_2);
+                        xa_air_l_emit_ffi_cold_join(RtName, Vnames, BCold, BJoin, Stf_1);
                         false -> case (RtName =:= "rt_ffi_read_u8") of
-                            true -> Gr_3 = xa_air_l_emit_ffi_addr_guard(Wp, Base, Offv, nil, BCold, St0),
-                            Bo_2 = xa_air_l_emit_ffi_base_off(al_nth(1, Gr_3), al_nth(2, Gr_3), al_nth(3, Gr_3)),
+                            true -> Gr_2 = xa_air_l_emit_ffi_addr_guard(Wp, Base, Offv, nil, BCold, St0),
+                            Bo_1 = xa_air_l_emit_ffi_base_off(al_nth(1, Gr_2), al_nth(2, Gr_2), al_nth(3, Gr_2)),
                             Br = xa_air_l_emit1(
                                 "ffb",
                                 "i8",
                                 "l.loadx",
-                                [['imm-type', "i8"], [var, al_nth(0, Bo_2)], [var, al_nth(1, Bo_2)], ['imm-i', 1], ['imm-i', 0]],
-                                al_nth(2, Bo_2)
+                                [['imm-type', "i8"], [var, al_nth(0, Bo_1)], [var, al_nth(1, Bo_1)], ['imm-i', 1], ['imm-i', 0]],
+                                al_nth(2, Bo_1)
                             ),
                             Zr = xa_air_l_emit1("ffz", "i64", "l.zext", [['imm-type', "i64"], [var, al_car(Br)]], al_cdr(Br)),
-                            Sh_1 = xa_air_l_emit1("ffh", "i64", "l.shl", [[var, al_car(Zr)], ['imm-i', 3]], al_cdr(Zr)),
-                            Fwr_2 = xa_air_l_emit1_attrs(
-                                "ffx",
-                                "val",
-                                "l.fix.word",
-                                [[var, al_car(Sh_1)]],
-                                [["tag0", true]],
-                                al_cdr(Sh_1)
+                            Sh = xa_air_l_emit1("ffh", "i64", "l.shl", [[var, al_car(Zr)], ['imm-i', 3]], al_cdr(Zr)),
+                            Fwr_1 = xa_air_l_emit1_attrs("ffx", "val", "l.fix.word", [[var, al_car(Sh)]], [["tag0", true]], al_cdr(Sh)),
+                            Stf_2 = xa_air_l_close_blk(
+                                xa_air_mk_term("jump", [['blk-ref', BJoin, [[var, al_car(Fwr_1)]]]], nil, nil),
+                                al_cdr(Fwr_1)
                             ),
-                            Stf_3 = xa_air_l_close_blk(
-                                xa_air_mk_term("jump", [['blk-ref', BJoin, [[var, al_car(Fwr_2)]]]], nil, nil),
-                                al_cdr(Fwr_2)
-                            ),
-                            xa_air_l_emit_ffi_cold_join(RtName, Vnames, BCold, BJoin, Stf_3);
-                            false -> Gr_4 = xa_air_l_emit_ffi_addr_guard(Wp, Base, Offv, nil, BCold, St0),
-                            Vr_1 = xa_air_l_emit_ffi_val_guard(al_nth(2, Vnames), true, BCold, al_nth(3, Gr_4)),
-                            Bo_3 = xa_air_l_emit_ffi_base_off(al_nth(1, Gr_4), al_nth(2, Gr_4), al_cdr(Vr_1)),
-                            Iv_1 = xa_air_l_emit1("ffi", "i64", "l.shr", [[var, al_car(Vr_1)], ['imm-i', 3]], al_nth(2, Bo_3)),
+                            xa_air_l_emit_ffi_cold_join(RtName, Vnames, BCold, BJoin, Stf_2);
+                            false -> Gr_3 = xa_air_l_emit_ffi_addr_guard(Wp, Base, Offv, nil, BCold, St0),
+                            Vr_1 = xa_air_l_emit_ffi_val_guard(al_nth(2, Vnames), true, BCold, al_nth(3, Gr_3)),
+                            Bo_2 = xa_air_l_emit_ffi_base_off(al_nth(1, Gr_3), al_nth(2, Gr_3), al_cdr(Vr_1)),
+                            Iv_1 = xa_air_l_emit1("ffi", "i64", "l.shr", [[var, al_car(Vr_1)], ['imm-i', 3]], al_nth(2, Bo_2)),
                             Bv = xa_air_l_emit1("ffb", "i8", "l.trunc", [['imm-type', "i8"], [var, al_car(Iv_1)]], al_cdr(Iv_1)),
                             Sts_1 = xa_air_l_emit_0(
                                 "l.storex",
                                 [
                                     ['imm-type', "i8"],
-                                    [var, al_nth(0, Bo_3)],
-                                    [var, al_nth(1, Bo_3)],
+                                    [var, al_nth(0, Bo_2)],
+                                    [var, al_nth(1, Bo_2)],
                                     ['imm-i', 1],
                                     ['imm-i', 0],
                                     [var, al_car(Bv)]
@@ -1207,11 +1166,11 @@ xa_air_l_emit_ffi_scalar(RtName, Vnames, St) ->
                                 al_cdr(Bv)
                             ),
                             Nr_1 = xa_air_l_emit_nil(Sts_1),
-                            Stf_4 = xa_air_l_close_blk(
+                            Stf_3 = xa_air_l_close_blk(
                                 xa_air_mk_term("jump", [['blk-ref', BJoin, [[var, al_car(Nr_1)]]]], nil, nil),
                                 al_cdr(Nr_1)
                             ),
-                            xa_air_l_emit_ffi_cold_join(RtName, Vnames, BCold, BJoin, Stf_4)
+                            xa_air_l_emit_ffi_cold_join(RtName, Vnames, BCold, BJoin, Stf_3)
                         end
                     end
                 end

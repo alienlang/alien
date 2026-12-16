@@ -2171,20 +2171,23 @@ def xa_be_leaf_rw_r8e_blk_ok_p(ref, b):
                                                             (
                                                                 al_equal(rs, "rt_ffi_trap_msg") or
                                                                 (
-                                                                    al_equal(rs, "rt_ffi_sb_cap_val") or
+                                                                    al_equal(rs, "rt_ffi_err_int_ovf") or
                                                                     (
-                                                                        al_equal(rs, "rt_ffi_sb_cap_i64") or
+                                                                        al_equal(rs, "rt_ffi_sb_cap_val") or
                                                                         (
-                                                                            al_equal(rs, "rt_w1d_err_not_num_val") or
+                                                                            al_equal(rs, "rt_ffi_sb_cap_i64") or
                                                                             (
-                                                                                al_equal(rs, "rt_w1d_err_vsz_val") or
+                                                                                al_equal(rs, "rt_w1d_err_not_num_val") or
                                                                                 (
-                                                                                    al_equal(rs, "rt_w1d_err_not_i32v_val") or
+                                                                                    al_equal(rs, "rt_w1d_err_vsz_val") or
                                                                                     (
-                                                                                        al_equal(rs, "rt_w1d_err_not_i64v_val") or
+                                                                                        al_equal(rs, "rt_w1d_err_not_i32v_val") or
                                                                                         (
-                                                                                            al_equal(rs, "rt_w1d_err_not_u8v_val") or
-                                                                                            (al_equal(rs, "rt_w1d_err_not_f64v_val") or al_equal(rs, "rt_w1d_err_i32_rng_val"))
+                                                                                            al_equal(rs, "rt_w1d_err_not_i64v_val") or
+                                                                                            (
+                                                                                                al_equal(rs, "rt_w1d_err_not_u8v_val") or
+                                                                                                (al_equal(rs, "rt_w1d_err_not_f64v_val") or al_equal(rs, "rt_w1d_err_i32_rng_val"))
+                                                                                            )
                                                                                         )
                                                                                     )
                                                                                 )
@@ -2269,20 +2272,32 @@ def xa_be_leaf_rw_scalar_ffi_fb_p(rs):
                                                 (
                                                     al_equal(rs, "rt_ffi_read_f64") or
                                                     (
-                                                        al_equal(rs, "rt_ffi_write_u8") or
+                                                        al_equal(rs, "rt_ffi_read_f32_u") or
                                                         (
-                                                            al_equal(rs, "rt_ffi_write_u16") or
+                                                            al_equal(rs, "rt_ffi_read_f64_u") or
                                                             (
-                                                                al_equal(rs, "rt_ffi_write_i32") or
+                                                                al_equal(rs, "rt_ffi_write_u8") or
                                                                 (
-                                                                    al_equal(rs, "rt_ffi_write_u32_be") or
+                                                                    al_equal(rs, "rt_ffi_write_u16") or
                                                                     (
-                                                                        al_equal(rs, "rt_ffi_write_i64") or
+                                                                        al_equal(rs, "rt_ffi_write_i32") or
                                                                         (
-                                                                            al_equal(rs, "rt_ffi_write_u64_be") or
+                                                                            al_equal(rs, "rt_ffi_write_u32_be") or
                                                                             (
-                                                                                al_equal(rs, "rt_ffi_write_f32") or
-                                                                                (al_equal(rs, "rt_ffi_write_f64") or al_equal(rs, "rt_ffi_ptr_add"))
+                                                                                al_equal(rs, "rt_ffi_write_i64") or
+                                                                                (
+                                                                                    al_equal(rs, "rt_ffi_write_u64_be") or
+                                                                                    (
+                                                                                        al_equal(rs, "rt_ffi_write_f32") or
+                                                                                        (
+                                                                                            al_equal(rs, "rt_ffi_write_f64") or
+                                                                                            (
+                                                                                                al_equal(rs, "rt_ffi_write_f32_u") or
+                                                                                                (al_equal(rs, "rt_ffi_write_f64_u") or al_equal(rs, "rt_ffi_ptr_add"))
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
                                                                             )
                                                                         )
                                                                     )
@@ -2578,17 +2593,9 @@ def xa_be_leaf_rw_r17_eis(p, env, ss, acc):
                 else (lambda __xar_k: ("val" if al_equal(__xar_k, sym("fw")) or al_equal(__xar_k, sym("hc")) or al_equal(__xar_k, sym("crt")) else ("ptr" if al_equal(__xar_k, sym("i2p")) else ("i8" if al_equal(__xar_k, sym("t8")) or al_equal(__xar_k, sym("ld8")) else ("i32" if al_equal(__xar_k, sym("ld32")) else ("b1" if al_equal(__xar_k, sym("==")) or al_equal(__xar_k, sym("!=")) or al_equal(__xar_k, sym("<")) or al_equal(__xar_k, sym("<=")) or al_equal(__xar_k, sym(">")) or al_equal(__xar_k, sym(">=")) or al_equal(__xar_k, sym("u<")) or al_equal(__xar_k, sym("u<=")) or al_equal(__xar_k, sym("u>")) or al_equal(__xar_k, sym("u>=")) else "i64"))))))(so)
             )
             eas0 = xa_be_leaf_rw_r17_eas(p, env, (tail(tail(s)) if al_truthy(mop) else tail(tail(tail(s)))), None)
-            eas = (
-                xa_append_fast(eas0, [[sym("imm-i"), 1], [sym("imm-i"), 0]])
-                if (al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("ld8")) or al_equal(__xar_k, sym("ld32")) or al_equal(__xar_k, sym("ld64")) else None))(so)) and
-                    al_num_eq(xa_list_len(eas0), 2))
-                else (
-                    [nth(0, eas0), nth(1, eas0), [sym("imm-i"), 1], [sym("imm-i"), 0], nth(2, eas0)]
-                    if (al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("st8")) or al_equal(__xar_k, sym("st64")) else None))(so)) and
-                        al_num_eq(xa_list_len(eas0), 3))
-                    else eas0
-                )
-            )
+            eas = (xa_append_fast(eas0, [[sym("imm-i"), 1], [sym("imm-i"), 0]]) if (al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("ld8")) or al_equal(__xar_k, sym("ld32")) or al_equal(__xar_k, sym("ld64")) else None))(so)) and
+                al_num_eq(xa_list_len(eas0), 2)) else ([nth(0, eas0), nth(1, eas0), [sym("imm-i"), 1], [sym("imm-i"), 0], nth(2, eas0)] if (al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("st8")) or al_equal(__xar_k, sym("st64")) else None))(so)) and
+                al_num_eq(xa_list_len(eas0), 3)) else eas0))
             as_ = (lambda __xar_k: (cons([sym("imm-type"), "i64"], eas) if al_equal(__xar_k, sym("z64")) or al_equal(__xar_k, sym("ld64")) or al_equal(__xar_k, sym("st64")) or al_equal(__xar_k, sym("st64m")) else (cons([sym("imm-type"), "i32"], eas) if al_equal(__xar_k, sym("ld32")) else (cons([sym("imm-type"), "i8"], eas) if al_equal(__xar_k, sym("t8")) or al_equal(__xar_k, sym("ld8")) or al_equal(__xar_k, sym("st8")) else eas))))(so)
             return xa_be_leaf_rw_r17_eis(p, env, tail(ss), cons(
                 (xa_air_mk_inst(None, op, as_, None, None, None) if (d is None) else (xa_air_mk_inst([[(p + str(d)), "ptr"]], op, as_, None, None, [["cap", "ffi"]]) if al_equal(op, "l.i64.to.ptr") else xa_be_leaf_rw_mk((p + str(d)), ty, op, as_))),

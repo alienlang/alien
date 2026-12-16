@@ -2472,6 +2472,8 @@
       (equal nm "rt_ffi_read_u32") (equal nm "rt_ffi_write_i32")
       (equal nm "rt_ffi_read_u16") (equal nm "rt_ffi_write_u16")
       (equal nm "rt_ffi_write_i64") (equal nm "rt_ffi_write_f64") (equal nm "rt_ffi_write_f32")
+      (equal nm "rt_ffi_read_f64_u") (equal nm "rt_ffi_read_f32_u")
+      (equal nm "rt_ffi_write_f64_u") (equal nm "rt_ffi_write_f32_u") (equal nm "rt_ffi_err_int_ovf")
       (equal nm "rt_ffi_read_u32_be") (equal nm "rt_ffi_write_u32_be") (equal nm "rt_ffi_write_u64_be")
       (equal nm "rt_ffi_f64_dot_ptr_u")
       (equal nm "rt_ffi_scan_copy_json_str") (equal nm "rt_ffi_parse_i64_to")

@@ -2913,7 +2913,7 @@ pub fn xa_pass1_loop(insts: Val, pos: Val, vbase: Val, tbl: Val) -> Val {
         let op = head(ins);
         match op {
             0 => {
-                xa_pass1_loop(rest, pos, vbase, xa_lbl_put(head(tail(ins)), al_wrap((vbase + pos)), tbl))
+                xa_pass1_loop(rest, pos, vbase, xa_lbl_put_strict(head(tail(ins)), al_wrap((vbase + pos)), tbl))
             }
             46 | 47 => {
                 xa_pass1_loop(rest, al_wrap((pos + 8)), vbase, tbl)
@@ -3119,7 +3119,7 @@ fn xa_pass1_align_loop(insts: Val, pos: Val, vbase: Val, acnt: Val, tbl: Val) ->
         let ins = head(insts);
         let op = head(ins);
         if (op == 0) {
-            xa_pass1_align_loop(tail(insts), pos, vbase, acnt, xa_lbl_put(nth(1, ins), cons(al_wrap((vbase + pos)), acnt), tbl))
+            xa_pass1_align_loop(tail(insts), pos, vbase, acnt, xa_lbl_put_strict(nth(1, ins), cons(al_wrap((vbase + pos)), acnt), tbl))
         } else {
             let sz = xa_inst_size(ins, pos);
             if ((op == 51) || (op == 50)) {
@@ -3165,7 +3165,7 @@ fn xa_relax_pass1_loop(insts: Val, oldp: Val, newp: Val, vbase: Val, acnt: Val, 
         let ins = head(insts);
         let op = head(ins);
         if (op == 0) {
-            xa_relax_pass1_loop(tail(insts), oldp, newp, vbase, acnt, tbla, xa_lbl_put(nth(1, ins), al_wrap((vbase + newp)), tbl1), cons(ins, acc))
+            xa_relax_pass1_loop(tail(insts), oldp, newp, vbase, acnt, tbla, xa_lbl_put_strict(nth(1, ins), al_wrap((vbase + newp)), tbl1), cons(ins, acc))
         } else if (op == 51) {
             xa_relax_p1_align16(ins, tail(insts), oldp, newp, vbase, acnt, tbla, tbl1, acc)
         } else if (op == 50) {
@@ -3566,9 +3566,9 @@ pub fn xa_apply_evts_nobr(fevts: Val, vbase: Val, usemap: Val, gtbl: Val, ltbl: 
             let pos = (if pairp(pa) { head(pa) } else { (pa >> 20) });
             let addr = al_wrap((vbase + pos));
             if numberp(lbl) {
-                xa_apply_evts_nobr(tail(fevts), vbase, usemap, gtbl, (if al_truthy(&(usemap)) { map_put(ltbl, lbl, addr) } else { cons(cons(lbl, addr), ltbl) }))
+                xa_apply_evts_nobr(tail(fevts), vbase, usemap, gtbl, xa_lbl_local_put_strict(lbl, addr, usemap, ltbl))
             } else {
-                xa_apply_evts_nobr(tail(fevts), vbase, usemap, map_put((if gtbl.is_none() { HashMap::new() } else { gtbl }), lbl, addr), ltbl)
+                xa_apply_evts_nobr(tail(fevts), vbase, usemap, xa_lbl_put_strict(lbl, addr, gtbl), ltbl)
             }
         } else {
             xa_apply_evts_nobr(tail(fevts), vbase, usemap, gtbl, ltbl)
@@ -3600,9 +3600,9 @@ pub fn xa_relax_fn_events(evts: Val, newp: Val, vbase: Val, tbla: Val, usemap: V
                 0 => {
                     let addr = al_wrap((vbase + p0));
                     if numberp(lbl) {
-                        xa_relax_fn_events(rest, p0, vbase, tbla, usemap, gtbl, (if al_truthy(&(usemap)) { map_put(ltbl, lbl, addr) } else { cons(cons(lbl, addr), ltbl) }), brflags)
+                        xa_relax_fn_events(rest, p0, vbase, tbla, usemap, gtbl, xa_lbl_local_put_strict(lbl, addr, usemap, ltbl), brflags)
                     } else {
-                        xa_relax_fn_events(rest, p0, vbase, tbla, usemap, map_put((if gtbl.is_none() { HashMap::new() } else { gtbl }), lbl, addr), ltbl, brflags)
+                        xa_relax_fn_events(rest, p0, vbase, tbla, usemap, xa_lbl_put_strict(lbl, addr, gtbl), ltbl, brflags)
                     }
                 }
                 5 => {

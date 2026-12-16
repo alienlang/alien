@@ -2856,3 +2856,129 @@
     ((equal s "Match error: corrupted ADT arity") "match_arity")
     ((equal s "Match failure") "match_fail")
     (t nil)))
+
+;; Map generic AIR-H arithmetic ops (`h.add`/`h.sub`/`h.mul`/`h.div`) to raw AIR-L `f64` opcodes when both operands
+;; are proven `f64` (runtime `rt_{add,sub,mul,div}2` and `rt_*2_fold` all dispatch two `f64`s straight to `f64` ops).
+(def xa-air-h2l-gen-f64-lop (op)
+  (cond
+    ((equal op "h.add") "l.fadd")
+    ((equal op "h.sub") "l.fsub")
+    ((equal op "h.mul") "l.fmul")
+    ((equal op "h.div") "l.fdiv")
+    (t nil)))
+
+;; Map generic AIR-H comparison ops (`h.lt`/`h.gt`/`h.num.eq`) to ordered IEEE-754 `l.fcmp` predicates when both
+;; operands are proven `f64` (never `h.le`/`h.ge`, whose `rt_cmp_i` intentionally rejects `f64`).
+(def xa-air-h2l-gen-f64-cpred (op)
+  (cond
+    ((equal op "h.lt") "olt")
+    ((equal op "h.gt") "ogt")
+    ((equal op "h.num.eq") "oeq")
+    (t nil)))
+
+;; Lower a generic comparison (`h.lt`/`h.gt`/`h.num.eq`) on two proven-`f64` operands directly to `(l.fcmp pred fa fb)`.
+(def xa-air-h2l-emit-gen-f64-cmp (cpred a-op b-op dst st)
+  (let* ((src (xa-air-h2l-st-src st))
+         (ar (xa-air-h2l-unbox-f64-chk a-op t nil src st))
+         (br (xa-air-h2l-unbox-f64-chk b-op t nil src (cdr ar))))
+    (xa-air-h2l-emit-dst dst "b1" "l.fcmp"
+      (list (list 'imm-sym cpred) (list 'var (car ar)) (list 'var (car br))) nil (cdr br))))
+
+;; Shortlist box producers before edge kind propagation. An immediate runtime callee cannot change under SSA substitution.
+(def xa-air-h2l-f64-site-p (op args)
+  (or (equal op "h.f64.box")
+      (not (null (xa-air-h2l-gen-f64-lop op)))
+      (and (equal op "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+           (let ((callee (str (xa-air-v-op-arg1 (car args)))))
+             (or (equal callee "rt_b_at") (equal callee "rt_b_f32_vec_ref") (string-eq-at callee 0 "rt_b_f64")
+                 (equal callee "rt_b_bits_to_f64")
+                 (equal callee "rt_ffi_read_f64") (equal callee "rt_ffi_read_f32") (equal callee "rt_ffi_f64_dot_ptr")
+                 (xa-word-rt-f64-p callee))))))
+
+;; Boxes of raw f64 parameters may unbox from their dominating parameter in every block.
+(def xa-air-h2l-pbox-add (op dst args valtbl pbox)
+  (if (and (equal op "h.f64.box") (pairp args) (null (cdr args)) (eq (xa-air-v-op-tag (car args)) 'var))
+    (let* ((name (xa-air-v-op-arg1 (car args)))
+           (ve (xa-air-v-val-entry name valtbl)))
+      (if (and (not (null ve)) (equal (str (nth 1 ve)) "f64") (equal (str (nth 5 ve)) "param"))
+        (put pbox dst name)
+        pbox))
+    pbox))
+
+;; Map generic binary arithmetic AIR-H ops (`h.add`/`h.sub`/`h.mul`/`h.div`) to their exact `f64` runtime fallback name.
+(def xa-air-h2l-gen-f64-rt (op)
+  (cond
+    ((equal op "h.add") "rt_b_f64_add")
+    ((equal op "h.sub") "rt_b_f64_sub")
+    ((equal op "h.mul") "rt_b_f64_mul")
+    ((equal op "h.div") "rt_b_f64_div")
+    (t "rt_b_f64_add")))
+
+;; True when any key in `ks` maps to `"f64"` in multi-predecessor inferred map `pk`.
+(def xa-air-h2l-mp-has-f64-p (ks pk)
+  (cond
+    ((null ks) nil)
+    ((equal (xa-sb-get-val (car ks) pk) "f64") t)
+    (t (xa-air-h2l-mp-has-f64-p (cdr ks) pk))))
+
+;; Propagate `"f64"` kinds through generic `h.add`/`h.sub`/`h.mul`/`h.div` after multi-predecessor block-param inference
+;; adds new `"f64"` join/loop params (one linear forward pass over `blocks[b..nb)`).
+(def xa-air-h2l-prop-gen-f64-blks (blocks b nb kmap)
+  (if (fx>= b nb)
+    kmap
+    (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
+      (xa-air-h2l-prop-gen-f64-blks blocks (fx+ b 1) nb
+        (xa-air-h2l-prop-gen-f64-is insts 0 (vec-len insts) kmap)))))
+;; Scan instructions `insts[i..n)` of one block, adding `"f64"` to `kmap` for generic binary ops on two `"f64"` operands.
+(def- xa-air-h2l-prop-gen-f64-is (insts i n kmap)
+  (if (fx>= i n)
+    kmap
+    (let* ((ins (vec-ref insts i))
+           (op (str (xa-air-inst-op ins)))
+           (dsts (xa-air-inst-dsts ins))
+           (args (xa-air-inst-args ins))
+           (nk (if (and (pairp dsts) (null (cdr dsts)) (not (null (xa-air-h2l-gen-f64-lop op)))
+                        (pairp args) (pairp (cdr args))
+                        (null (xa-sb-get-val (nth 0 (car dsts)) kmap))
+                        (xa-air-h2l-op-is-kind-p (nth 0 args) kmap "f64")
+                        (xa-air-h2l-op-is-kind-p (nth 1 args) kmap "f64"))
+                 (xa-sb-put (nth 0 (car dsts)) "f64" kmap)
+                 kmap)))
+      (xa-air-h2l-prop-gen-f64-is insts (fx+ i 1) n nk))))
+
+;; Lower `rt_ffi_read_i64` / `rt_ffi_read_i64_fx` inline with a dedicated post-load overflow block (`rt_i64_to_val` for
+;; BigInt boxing on `ffi-read-i64`; terminal `rt_ffi_err_int_ovf` trap on `ffi-read-i64-fx`), keeping `b-cold` strictly
+;; pre-load so loop versioning drops it and C-ABI leaf compilation qualifies both reads.
+(def xa-air-l-emit-ffi-i64-read (rt-name wp base offv vnames b-cold b-join st0)
+  (let* ((fx-p (equal rt-name "rt_ffi_read_i64_fx"))
+         (gr (xa-air-l-emit-ffi-addr-guard wp base offv nil b-cold st0))
+         (bo (xa-air-l-emit-ffi-base-off (nth 1 gr) (nth 2 gr) (nth 3 gr)))
+         (raw (xa-air-l-emit1 "ffv" "i64" "l.loadx"
+                (list (list 'imm-type "i64") (list 'var (nth 0 bo)) (list 'var (nth 1 bo))
+                      (list 'imm-i 1) (list 'imm-i 0)) (nth 2 bo)))
+         (sh (xa-air-l-emit1 "ffh" "i64" "l.shl" (list (list 'var (car raw)) (list 'imm-i 3)) (cdr raw)))
+         (chk (xa-air-l-emit1 "ffk" "i64" "l.sar" (list (list 'var (car sh)) (list 'imm-i 3)) (cdr sh)))
+         (fits (xa-air-l-emit1 "ffq" "b1" "l.eq" (list (list 'var (car chk)) (list 'var (car raw))) (cdr chk)))
+         (bok (xa-air-l-fresh-blk "ffok_" (cdr fits)))
+         (bov (xa-air-l-fresh-blk (if fx-p "ffov_" "ffbg_") (cdr bok)))
+         (st1 (xa-air-l-close-blk
+                (xa-air-mk-term "br"
+                  (list (list 'var (car fits)) (list 'blk-ref (car bok) nil) (list 'blk-ref (car bov) nil))
+                  nil nil)
+                (cdr bov)))
+         (fwr (xa-air-l-emit1-attrs "ffx" "val" "l.fix.word"
+                (list (list 'var (car sh))) (list (list "tag0" t))
+                (xa-air-l-open-blk (car bok) nil nil st1)))
+         (st2 (xa-air-l-close-blk
+                (xa-air-mk-term "jump" (list (list 'blk-ref b-join (list (list 'var (car fwr))))) nil nil) (cdr fwr)))
+         (st3 (xa-air-l-open-blk (car bov) nil (list "cold") st2))
+         (stf (if fx-p
+                (let ((tr (xa-air-l-emit1-attrs "ffo" "val" "call.rt"
+                            (list (list 'imm-sym "rt_ffi_err_int_ovf")) (list (list "cap" "ffi")) st3)))
+                  (xa-air-l-close-blk (xa-air-mk-term "trap" (list (list 'imm-sym "type")) nil nil) (cdr tr)))
+                (let ((br (xa-air-l-emit1 "ffb" "val" "call.rt"
+                            (list (list 'imm-sym "rt_i64_to_val") (list 'var (car raw))) st3)))
+                  (xa-air-l-close-blk
+                    (xa-air-mk-term "jump" (list (list 'blk-ref b-join (list (list 'var (car br))))) nil nil)
+                    (cdr br))))))
+    (xa-air-l-emit-ffi-cold-join rt-name vnames b-cold b-join stf)))

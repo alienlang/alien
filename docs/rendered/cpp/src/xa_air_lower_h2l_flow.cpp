@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 229 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 227 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -574,69 +574,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Shortlist box producers before edge kind propagation. An immediate runtime callee cannot change under SSA substitution.
-[[nodiscard]] AlVal xa_air_h2l_f64_site_p(auto op, auto args) {
-  return al_or(
-    al_equal(op, "h.f64.box"),
-    [&]() -> AlVal {
-      return al_and(
-        al_equal(op, "call.rt"),
-        [&]() -> AlVal {
-          return al_and(
-            al_is_pair(args),
-            [&]() -> AlVal {
-              return al_and(
-                al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-sym")),
-                [&]() -> AlVal {
-                  return [&]() -> AlVal {
-                    const auto callee = al_str(xa_air_v_op_arg1(al_head(args)));
-                    return al_or(
-                      al_equal(callee, "rt_b_at"),
-                      [&]() -> AlVal {
-                        return al_or(
-                          al_equal(callee, "rt_b_f32_vec_ref"),
-                          [&]() -> AlVal {
-                            return al_or(
-                              al_string_eq_at(callee, int64_t{0}, "rt_b_f64"),
-                              [&]() -> AlVal {
-                                return al_or(
-                                  al_equal(callee, "rt_b_bits_to_f64"),
-                                  [&]() -> AlVal {
-                                    return al_or(
-                                      al_equal(callee, "rt_ffi_read_f64"),
-                                      [&]() -> AlVal {
-                                        return al_or(
-                                          al_equal(callee, "rt_ffi_read_f32"),
-                                          [&]() -> AlVal {
-                                            return al_or(
-                                              al_equal(callee, "rt_ffi_f64_dot_ptr"),
-                                              [&]() -> AlVal {
-                                                return xa_word_rt_f64_p(callee);
-                                              }
-                                            );
-                                          }
-                                        );
-                                      }
-                                    );
-                                  }
-                                );
-                              }
-                            );
-                          }
-                        );
-                      }
-                    );
-                  }();
-                }
-              );
-            }
-          );
-        }
-      );
-    }
-  );
-}
-
 /// Propagate known kinds (fixnum immediates or typed variables) from a single predecessor's branch
 /// arguments to target block parameters.
 // local
@@ -1100,7 +1037,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       AlMap{},
       al_fx_add(al_fx_mul(int64_t{4}, al_len(cset)), int64_t{4})
     );
-    return xa_air_h2l_mp_merge(al_map_keys(pk), pk, kind_map);
+    const auto pks = al_map_keys(pk);
+    const auto km1 = xa_air_h2l_mp_merge(pks, pk, kind_map);
+    if ((!(al_eq(km1, kind_map))) && al_truthy(xa_air_h2l_mp_has_f64_p(pks, pk))) {
+      return xa_air_h2l_prop_gen_f64_blks(blocks, int64_t{0}, nb, km1);
+    } else {
+      return km1;
+    }
   }
 }
 
@@ -1116,6 +1059,19 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_equal(xa_air_v_op_type(al_nth(int64_t{0}, args), valtbl), "val") &&
     al_equal(xa_air_v_param_type(al_head(dsts)), "f64")) {
     return al_sym("unbox");
+  } else if ((xa_list_len(args) == int64_t{2}) &&
+    al_is_pair(dsts) &&
+    al_is_null(al_tail(dsts)) &&
+    al_equal(xa_air_v_op_type(al_nth(int64_t{0}, args), valtbl), "val") &&
+    al_equal(xa_air_v_op_type(al_nth(int64_t{1}, args), valtbl), "val") &&
+    (((!al_is_null(xa_air_h2l_gen_f64_lop(op))) &&
+        al_truthy([&]() -> AlVal {
+          const auto d0ty = xa_air_v_param_type(al_head(dsts));
+          return (al_is_null(d0ty) || al_equal(d0ty, "val"));
+        }())) ||
+      ((!al_is_null(xa_air_h2l_gen_f64_cpred(op))) &&
+        al_equal(xa_air_v_param_type(al_head(dsts)), "b1")))) {
+    return al_sym("gbin");
   } else if (al_equal(op, "call.rt") &&
     al_is_pair(dsts) &&
     al_is_null(al_tail(dsts)) &&
@@ -1189,6 +1145,27 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       (al_is_null(d0ty) || al_equal(d0ty, "val")) &&
       al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, args)), al_sym("var"))) {
       return true;
+    } else if ((!al_is_null(xa_air_h2l_gen_f64_lop(op))) &&
+      (xa_list_len(args) == int64_t{2}) &&
+      (al_is_null(d0ty) || al_equal(d0ty, "val")) &&
+      al_equal(xa_air_v_op_type(al_nth(int64_t{0}, args), valtbl), "val") &&
+      al_equal(xa_air_v_op_type(al_nth(int64_t{1}, args), valtbl), "val")) {
+      return al_and(
+        al_or(
+          xa_air_h2l_op_is_kind_p(al_nth(int64_t{0}, orig_args), kmap, "f64"),
+          [&]() -> AlVal {
+            return xa_air_h2l_op_is_kind_p(al_nth(int64_t{0}, args), kmap, "f64");
+          }
+        ),
+        [&]() -> AlVal {
+          return al_or(
+            xa_air_h2l_op_is_kind_p(al_nth(int64_t{1}, orig_args), kmap, "f64"),
+            [&]() -> AlVal {
+              return xa_air_h2l_op_is_kind_p(al_nth(int64_t{1}, args), kmap, "f64");
+            }
+          );
+        }
+      );
     } else if (al_equal(op, "call.rt") &&
       (al_is_null(d0ty) || al_equal(d0ty, "val")) &&
       al_is_pair(args) &&
@@ -1250,27 +1227,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else {
       return nullptr;
     }
-  }
-}
-
-/// Boxes of raw f64 parameters may unbox from their dominating parameter in every block.
-// local
-[[nodiscard]] AlVal xa_air_h2l_pbox_add(auto op, auto dst, auto args, auto valtbl, auto pbox) {
-  if (al_equal(op, "h.f64.box") &&
-    al_is_pair(args) &&
-    al_is_null(al_tail(args)) &&
-    al_eq(xa_air_v_op_tag(al_head(args)), al_sym("var"))) {
-    const auto name = xa_air_v_op_arg1(al_head(args));
-    const auto ve = xa_air_v_val_entry(name, valtbl);
-    if ((!al_is_null(ve)) &&
-      al_equal(al_str(al_nth(int64_t{1}, ve)), "f64") &&
-      al_equal(al_str(al_nth(int64_t{5}, ve)), "param")) {
-      return al_put(pbox, dst, name);
-    } else {
-      return pbox;
-    }
-  } else {
-    return pbox;
   }
 }
 
@@ -1517,6 +1473,31 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           b,
           al_nth(int64_t{1}, args),
           al_nth(int64_t{1}, orig_args),
+          true,
+          def_blk,
+          kmap,
+          pbox,
+          mb1
+        );
+      } else if (al_eq(ckind, al_sym("gbin"))) {
+        const auto mb1 = xa_air_h2l_mark_f64_arg(
+          al_nth(int64_t{0}, args),
+          al_nth(int64_t{0}, orig_args),
+          b,
+          al_nth(int64_t{1}, args),
+          al_nth(int64_t{1}, orig_args),
+          true,
+          def_blk,
+          kmap,
+          pbox,
+          must_box
+        );
+        return xa_air_h2l_mark_f64_arg(
+          al_nth(int64_t{1}, args),
+          al_nth(int64_t{1}, orig_args),
+          b,
+          al_nth(int64_t{0}, args),
+          al_nth(int64_t{0}, orig_args),
           true,
           def_blk,
           kmap,
@@ -2048,6 +2029,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           kmap
         ))) {
         return al_sym("skip");
+      } else if (al_equal(op, "call.rt") &&
+        al_is_pair(xa_air_inst_dsts(ins)) &&
+        al_is_null(xa_air_v_get_attr(xa_air_inst_attrs(ins), "cap")) &&
+        al_truthy(xa_air_h2l_fma_inline_p(xa_air_v_callee_name(args), args, orig_args, kmap))) {
+        return al_sym("skip");
       } else if (!(al_equal(op, "h.refine"))) {
         return xa_air_h2l_is_f64_consumer_op_p(
           op,
@@ -2074,6 +2060,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           cands,
           bad
         );
+      } else if (al_eq(ck, al_sym("f64-push"))) {
+        return xa_air_h2l_fp_bad_ops(al_list(al_nth(int64_t{1}, args)), cands, bad);
       } else if (al_eq(ck, al_sym("f64-sc1")) || al_eq(ck, al_sym("f64-sc2"))) {
         return xa_air_h2l_fp_bad_ops(xa_air_h2l_f64v_sc_rest(ck, args), cands, bad);
       } else if (al_eq(ck, al_sym("bin"))) {
@@ -2087,6 +2075,22 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             al_nth(int64_t{1}, args),
             al_nth(int64_t{2}, args),
             al_nth(int64_t{2}, orig_args),
+            cands,
+            kmap,
+            bad
+          )
+        );
+      } else if (al_eq(ck, al_sym("gbin"))) {
+        return xa_air_h2l_fp_bin_opnd(
+          al_nth(int64_t{1}, args),
+          al_nth(int64_t{0}, args),
+          al_nth(int64_t{0}, orig_args),
+          cands,
+          kmap,
+          xa_air_h2l_fp_bin_opnd(
+            al_nth(int64_t{0}, args),
+            al_nth(int64_t{1}, args),
+            al_nth(int64_t{1}, orig_args),
             cands,
             kmap,
             bad

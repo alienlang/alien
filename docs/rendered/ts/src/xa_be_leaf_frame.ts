@@ -1202,6 +1202,7 @@ export function xaBeX64LeafMirMemRegs(ins: unknown, op: unknown, rmask: unknown,
     case 135n:
     case 143n:
     case 245n:
+    case 261n:
     {
       if (al_truthy(xaBeX64LeafI32P(nth(3n, ins)))) {
         return xaBeX64LeafRbits(ins, [1n, 2n], rmask, 0n);
@@ -1889,6 +1890,7 @@ export function xaBeLeafPromoStep(ins: unknown, isa: unknown, scratch: unknown):
           case 245n:
           case 246n:
           case 247n:
+          case 261n:
           case 266n:
           {
             if (al_equal(nth(1n, ins), scratch)) {
@@ -2659,6 +2661,7 @@ export function xaBeLeafX64MemSz(op: unknown): unknown {
     case 114n:
     case 115n:
     case 197n:
+    case 261n:
     {
       return 4n;
     }
@@ -2782,6 +2785,7 @@ export function xaBeLeafProvStepX64(ins: unknown, pt: unknown, ffiP: unknown, al
       case 135n:
       case 143n:
       case 245n:
+      case 261n:
       case 95n:
       case 114n:
       {

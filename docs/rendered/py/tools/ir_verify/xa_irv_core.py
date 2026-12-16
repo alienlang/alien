@@ -1328,22 +1328,30 @@ def xav_rt_i64_unbox_p(tgt):
                                                                                                                                                 if al_equal(tgt, "rt_ffi_f64_dot_ptr_u")
                                                                                                                                                 else (
                                                                                                                                                     True
-                                                                                                                                                    if al_equal(tgt, "rt_ffi_cleanup_pop_one")
+                                                                                                                                                    if al_equal(tgt, "rt_ffi_read_f64_u")
                                                                                                                                                     else (
                                                                                                                                                         True
-                                                                                                                                                        if al_equal(tgt, "rt_ffi_cleanup_unwind")
+                                                                                                                                                        if al_equal(tgt, "rt_ffi_read_f32_u")
                                                                                                                                                         else (
                                                                                                                                                             True
-                                                                                                                                                            if al_equal(tgt, "rt_ffi_set_last_err")
+                                                                                                                                                            if al_equal(tgt, "rt_ffi_cleanup_pop_one")
                                                                                                                                                             else (
                                                                                                                                                                 True
-                                                                                                                                                                if al_equal(tgt, "rt_ffi_clear_last_err")
+                                                                                                                                                                if al_equal(tgt, "rt_ffi_cleanup_unwind")
                                                                                                                                                                 else (
                                                                                                                                                                     True
-                                                                                                                                                                    if al_equal(tgt, "rt_ffi_set_last_err_val")
-                                                                                                                                                                    else al_or(
-                                                                                                                                                                        (string_eq_at(tgt, 0, "rt_ffi_val_to_") if stringp(tgt) else None),
-                                                                                                                                                                        lambda: al_bool((xav_amir_vec_scratch_size(tgt) > 0))
+                                                                                                                                                                    if al_equal(tgt, "rt_ffi_set_last_err")
+                                                                                                                                                                    else (
+                                                                                                                                                                        True
+                                                                                                                                                                        if al_equal(tgt, "rt_ffi_clear_last_err")
+                                                                                                                                                                        else (
+                                                                                                                                                                            True
+                                                                                                                                                                            if al_equal(tgt, "rt_ffi_set_last_err_val")
+                                                                                                                                                                            else al_or(
+                                                                                                                                                                                (string_eq_at(tgt, 0, "rt_ffi_val_to_") if stringp(tgt) else None),
+                                                                                                                                                                                lambda: al_bool((xav_amir_vec_scratch_size(tgt) > 0))
+                                                                                                                                                                            )
+                                                                                                                                                                        )
                                                                                                                                                                     )
                                                                                                                                                                 )
                                                                                                                                                             )
@@ -1573,6 +1581,11 @@ def xav_rt_strict_noalloc_set() -> XaiStrSet:
         "rt_ffi_write_i64",
         "rt_ffi_write_f64",
         "rt_ffi_write_f32",
+        "rt_ffi_read_f64_u",
+        "rt_ffi_read_f32_u",
+        "rt_ffi_write_f64_u",
+        "rt_ffi_write_f32_u",
+        "rt_ffi_err_int_ovf",
         "rt_ffi_read_u32_be",
         "rt_ffi_write_u32_be",
         "rt_ffi_write_u64_be",

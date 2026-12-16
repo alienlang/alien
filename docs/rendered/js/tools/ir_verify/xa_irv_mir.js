@@ -4546,7 +4546,20 @@ function xavAmirRawLoadP(ins, st, rcFrame, aux1) {
  */
 /** @returns {boolean} */
 function xavRtFxRetP(tgt) {
-  if ((!(stringp(tgt) && (al_len(tgt) >= 8n) && al_truthy(stringEqAt(tgt, 0n, "rt_b_"))))) {
+  if ((!(stringp(tgt) && (al_len(tgt) >= 8n)))) {
+    return null;
+  } else if (al_truthy(stringEqAt(tgt, 0n, "rt_ffi_"))) {
+    return (
+      al_equal(tgt, "rt_ffi_read_i64_fx") ||
+      (
+        al_equal(tgt, "rt_ffi_read_u8") ||
+        (
+          al_equal(tgt, "rt_ffi_read_i32") ||
+          (al_equal(tgt, "rt_ffi_read_u32") || al_equal(tgt, "rt_ffi_read_u32_be"))
+        )
+      )
+    );
+  } else if ((!(al_truthy(stringEqAt(tgt, 0n, "rt_b_"))))) {
     return null;
   } else {
     switch (al_at(tgt, 5n)) {

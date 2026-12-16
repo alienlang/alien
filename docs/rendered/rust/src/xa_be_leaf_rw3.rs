@@ -37,7 +37,11 @@ pub fn xa_be_leaf_rw_r3_cold_call(ref_: Val, cb: Val) -> Val {
     } else {
         None
     };
-    if (pairp(ci) && tail(ci).is_none() && (xa_list_len(xa_air_inst_args(head(ci))) == 3)) {
+    if (pairp(ci) &&
+        tail(ci).is_none() &&
+        ((xa_list_len(xa_air_inst_args(head(ci))) == 3) ||
+            ((xa_list_len(xa_air_inst_args(head(ci))) == 2) &&
+                (xa_be_leaf_rw_rt_sym(head(ci)) == "rt_i64_to_val")))) {
         head(ci)
     } else if (pairp(ci) && pairp(tail(ci)) && tail(tail(ci)).is_none()) {
         let c0 = head(ci);
@@ -138,7 +142,7 @@ pub fn xa_be_leaf_rw_r3_match(ref_: Val, jn: Val) -> Val {
     };
     if (al_truthy(&(ln)) &&
         al_truthy(&(call)) &&
-        ((sym_2 == "rt_ffi_read_i64") || (sym_2 == "rt_ffi_read_u64_be")) &&
+        ((sym_2 == "rt_ffi_read_i64") || (sym_2 == "rt_ffi_read_u64_be") || (sym_2 == "rt_i64_to_val")) &&
         al_truthy(&(xa_be_leaf_rw_single_entry_p(ref_, on, ln, 1))) &&
         al_truthy(&(xa_be_leaf_rw_single_entry_p(ref_, cn, ln, 2))) &&
         (xa_be_leaf_rw_jump_tgt(xa_be_leaf_rb_term(cb), xa_be_leaf_rw_d0(call)) == jn)) {
@@ -150,7 +154,8 @@ pub fn xa_be_leaf_rw_r3_match(ref_: Val, jn: Val) -> Val {
 
 /// Match the load block ln, the exact pure `ffok_` arm on, the fits test and the load/address/endian flow.
 pub fn xa_be_leaf_rw_r3_match_load(ref_: Val, jn: Val, ln: Val, on: Val, cn: Val, sym_2: Val, call: Val) -> Val {
-    let signed_p = (sym_2 == "rt_ffi_read_i64");
+    let box_p = (sym_2 == "rt_i64_to_val");
+    let signed_p = (if al_truthy(&(box_p)) { box_p } else { (sym_2 == "rt_ffi_read_i64") });
     let lb = xa_be_leaf_rw_blk(ref_, ln);
     let lta = xa_air_term_args(xa_be_leaf_rb_term(lb));
     let fits = (if (xa_be_leaf_rw_top(lb) == "br") { xa_be_leaf_rw_vname(head(lta)) } else { None });
@@ -168,6 +173,11 @@ pub fn xa_be_leaf_rw_r3_match_load(ref_: Val, jn: Val, ln: Val, on: Val, cn: Val
             None
         }
     } }) });
+    let box_ok = if (!al_truthy(&(box_p))) {
+        true
+    } else {
+        (if al_truthy(&(w)) { xa_be_leaf_rw_var_p(xa_be_leaf_rw_arg(call, 1), w) } else { None })
+    };
     let u64_arm_ok = if al_truthy(&(signed_p)) {
         signed_p
     } else {
@@ -176,12 +186,23 @@ pub fn xa_be_leaf_rw_r3_match_load(ref_: Val, jn: Val, ln: Val, on: Val, cn: Val
     if (al_truthy(&(x)) &&
         al_truthy(&(w)) &&
         al_truthy(&(ld)) &&
+        al_truthy(&(box_ok)) &&
         al_truthy(&(u64_arm_ok)) &&
         al_truthy(&(xa_be_leaf_rw_jump_tgt(xa_be_leaf_rb_term(ob), x))) &&
         (xa_be_leaf_rw_jump_tgt(xa_be_leaf_rb_term(ob), x) == jn) &&
         (nth(2, nth(1, lta))).is_none() &&
         (nth(2, nth(2, lta))).is_none()) {
-        vec![ln, on, cn, sym_2, w, ld, fits, xa_be_leaf_rw_arg(call, 1), xa_be_leaf_rw_arg(call, 2)]
+        vec![
+            ln,
+            on,
+            cn,
+            (if al_truthy(&(box_p)) { "rt_ffi_read_i64" } else { sym_2 }),
+            w,
+            ld,
+            fits,
+            (if al_truthy(&(box_p)) { sym("raw-box") } else { xa_be_leaf_rw_arg(call, 1) }),
+            (if al_truthy(&(box_p)) { None } else { xa_be_leaf_rw_arg(call, 2) })
+        ]
     } else {
         None
     }
@@ -423,11 +444,18 @@ pub fn xa_be_leaf_rw_addr_safe_p(ref_: Val, an: Val, lbn: Val, ad: Val, pv: Val,
     }
 }
 
-/// Nontrapping-read proof (N1)-(N3) at the load block (N0 is Invariant I1).
+/// Nontrapping-read proof (N1)-(N3) at the load block (N0 is Invariant I1). When the cold arm is a pure
+/// `rt_i64_to_val(w)` boxing of the already-loaded word (`'raw-box`), no memory re-read occurs and verifying the
+/// FFI load provenance is sufficient.
 pub fn xa_be_leaf_rw_r3_safe_p(ref_: Val, an: Val, m: Val) -> Val {
     let ld = nth(5, m);
-    let lbn = head(xa_be_leaf_rw_def(ref_, ld));
-    xa_be_leaf_rw_addr_safe_p(ref_, an, lbn, xa_be_leaf_rw_load_addr(ref_, ld), nth(7, m), nth(8, m))
+    let ad = xa_be_leaf_rw_load_addr(ref_, ld);
+    if al_eq(nth(7, m), sym("raw-box")) {
+        (!ad.is_none())
+    } else {
+        let lbn = head(xa_be_leaf_rw_def(ref_, ld));
+        xa_be_leaf_rw_addr_safe_p(ref_, an, lbn, ad, nth(7, m), nth(8, m))
+    }
 }
 
 /// True when some `(= s (l.add a b))` with a congruent to the base word and b congruent to the offset word (or the

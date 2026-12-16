@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 215 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 212 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1080,7 +1080,7 @@ func xaAirOptLSbposRtGatedP(rtn any) any {
 				func() any {
 					return xaSetHas(
 						rtn,
-						" rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_read_u64 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_f64_dot_ptr_u rt_ffi_parse_f64_to rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec ",
+						" rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_read_u64 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_read_f64_u rt_ffi_write_f64_u rt_ffi_read_f32_u rt_ffi_write_f32_u rt_ffi_f64_dot_ptr_u rt_ffi_parse_f64_to rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec ",
 					)
 				},
 			)
@@ -1098,7 +1098,7 @@ func xaAirOptLSbposRtPureP(rtn any) any {
 				func() any {
 					return xaSetHas(
 						rtn,
-						" rt_b_bytes_find_json_special rt_b_bytes_skip_json_ws rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_find_html_special rt_b_bytes_u32_at rt_b_string_eq_at rt_b_str_eq rt_b_char_code_at rt_add2 rt_sub2 rt_mul2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_b_lt rt_b_le rt_b_gt rt_b_ge rt_b_eq rt_f64_unbox ",
+						" rt_b_bytes_find_json_special rt_b_bytes_skip_json_ws rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_find_html_special rt_b_bytes_u32_at rt_b_string_eq_at rt_b_str_eq rt_b_char_code_at rt_add2 rt_sub2 rt_mul2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_b_lt rt_b_le rt_b_gt rt_b_ge rt_b_eq rt_f64_unbox rt_i64_to_val ",
 					)
 				},
 			)
@@ -1122,7 +1122,10 @@ func xaAirOptLSbposSafeOpP(op any) any {
 		} else if (!(c0 == 108)) {
 			return nil
 		} else if (c2 == 97) {
-			return (alEqual(op, "l.add") || alEqual(op, "l.add.ovf") || alEqual(op, "l.and"))
+			return (alEqual(op, "l.add") ||
+				alEqual(op, "l.add.ovf") ||
+				alEqual(op, "l.and") ||
+				alEqual(op, "l.alloc"))
 		} else if (c2 == 98) {
 			return (alEqual(op, "l.bits.f64") || alEqual(op, "l.bitcast") || alEqual(op, "l.bswap"))
 		} else if (c2 == 99) {
@@ -1280,19 +1283,16 @@ func xaAirOptLSbposNthVarName(args any, k any) any {
 }
 
 // Empty delete-safe LCA persistent-log boolean set `(vec map log depth)`.
-// local
 func xaAirOptLSbposSetEmpty() any {
 	return []any{map[any]any{}, nil, 0}
 }
 
 // Tests membership of `k` in either a plain map or a persistent-log set.
-// local
 func xaAirOptLSbposSetHasP(ps any, k any) any {
 	return alHas(func() any { if mapp(ps) { return ps }; return alVecRef(ps, 0) }(), k)
 }
 
 // Adds `k -> t` to a plain map or persistent-log set, preserving identity when already present.
-// local
 func xaAirOptLSbposSetPut(ps any, k any) any {
 	if mapp(ps) {
 		return alPut(ps, k, true)
@@ -1308,7 +1308,6 @@ func xaAirOptLSbposSetPut(ps any, k any) any {
 }
 
 // Removes `k` from a persistent-log set (or plain map), recording a log step for delete-safe LCA meets.
-// local
 func xaAirOptLSbposSetDel(ps any, k any) any {
 	if mapp(ps) {
 		if alHas(ps, k) {
@@ -1365,7 +1364,7 @@ func xaAirOptLSbposRtNzArgs(rtn any, args any, zeroM any, nzM any) any {
 		alTruthy(stringEqAt(rtn, 0, "rt_ffi_")) &&
 		alTruthy(xaSetHas(
 			rtn,
-			" rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_read_u64 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec rt_ffi_ptr_add ",
+			" rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_read_u64 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_read_f64_u rt_ffi_write_f64_u rt_ffi_read_f32_u rt_ffi_write_f32_u rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec rt_ffi_ptr_add ",
 		))) {
 		return xaAirOptLSbposSetPut(nzM, p1)
 	} else {
@@ -1534,8 +1533,8 @@ func xaAirOptLSbposInitFixVParams(params any, acc any) any {
 
 // Unified in-place `!map` prescan over reachable blocks in RPO order, tracking `has-cand` and `has-sb` (`l.tc.load sandbox`).
 // local
-// !unique: zeroM: !map, vbM: !map, a7M: !map, fixM: !map, nfixM: !map, gt0M: !map
-func xaAirOptLSbposPrescanU(rpo any, blocks []any, insts any, i int64, ni int64, hasCand any, hasSb any, zeroM map[any]any, vbM map[any]any, a7M map[any]any, fixM map[any]any, nfixM map[any]any, gt0M map[any]any) any {
+// !unique: zeroM: !map, vbM: !map, a7M: !map, fixM: !map, nfixM: !map, gt0M: !map, bgM: !map
+func xaAirOptLSbposPrescanU(rpo any, blocks []any, insts any, i int64, ni int64, hasCand any, hasSb any, zeroM map[any]any, vbM map[any]any, a7M map[any]any, fixM map[any]any, nfixM map[any]any, gt0M map[any]any, bgM map[any]any) any {
 	if (i < ni) {
 		ins := alVecRef(insts, i)
 		op0 := xaAirInstOp(ins)
@@ -1564,6 +1563,7 @@ func xaAirOptLSbposPrescanU(rpo any, blocks []any, insts any, i int64, ni int64,
 				fixM,
 				nfixM,
 				gt0M,
+				bgM,
 			)
 		} else if (!(c0 == 108)) {
 			return xaAirOptLSbposPrescanU(
@@ -1580,6 +1580,7 @@ func xaAirOptLSbposPrescanU(rpo any, blocks []any, insts any, i int64, ni int64,
 				fixM,
 				nfixM,
 				gt0M,
+				bgM,
 			)
 		} else {
 			__xar_case_k := alAt(op, 2)
@@ -1602,6 +1603,7 @@ func xaAirOptLSbposPrescanU(rpo any, blocks []any, insts any, i int64, ni int64,
 					fixM,
 					nfixM,
 					gt0M,
+					bgM,
 				)
 			case 97:
 				dsts := func() any { if ((olen == 5) && (alLen(vbM) > 0) && alEqual(op, "l.and")) { return xaAirInstDsts(ins) }; return nil }()
@@ -1621,18 +1623,22 @@ func xaAirOptLSbposPrescanU(rpo any, blocks []any, insts any, i int64, ni int64,
 					fixM,
 					nfixM,
 					gt0M,
+					bgM,
 				)
 			case 101:
 				dsts := func() any { if ((olen == 4) && (alLen(a7M) > 0) && alEqual(op, "l.eq")) { return xaAirInstDsts(ins) }; return nil }()
-				ev := func() any { if (pairp(dsts) && (alTail(dsts) == nil)) { return xaAirOptLSbposVarImm(xaAirInstArgs(ins), 0) }; return nil }()
+				args := func() any { if (pairp(dsts) && (alTail(dsts) == nil)) { return xaAirInstArgs(ins) }; return nil }()
+				ev := func() any { if (args == nil) { return nil }; return xaAirOptLSbposVarImm(args, 0) }()
 				fv := func() any { if (ev == nil) { return nil }; return alGet(a7M, ev) }()
+				e6 := func() any { if ((!(args == nil)) && (ev == nil)) { return xaAirOptLSbposVarImm(args, 6) }; return nil }()
+				bv := func() any { if (e6 == nil) { return nil }; return alGet(a7M, e6) }()
 				return xaAirOptLSbposPrescanU(
 					rpo,
 					blocks,
 					insts,
 					i1,
 					ni,
-					alOr(hasCand, func() any { return (!(fv == nil)) }),
+					alOr(hasCand, func() any { return ((!(fv == nil)) || (!(bv == nil))) }),
 					hasSb,
 					zeroM,
 					vbM,
@@ -1640,6 +1646,7 @@ func xaAirOptLSbposPrescanU(rpo any, blocks []any, insts any, i int64, ni int64,
 					func() any { if (fv == nil) { return fixM }; return alPut(fixM, xaAirVDstName(alHead(dsts)), fv) }(),
 					nfixM,
 					gt0M,
+					func() any { if (bv == nil) { return bgM }; return alPut(bgM, xaAirVDstName(alHead(dsts)), bv) }(),
 				)
 			case 110:
 				dsts := func() any { if ((olen == 4) && (alLen(a7M) > 0) && alEqual(op, "l.ne")) { return xaAirInstDsts(ins) }; return nil }()
@@ -1659,6 +1666,7 @@ func xaAirOptLSbposPrescanU(rpo any, blocks []any, insts any, i int64, ni int64,
 					fixM,
 					func() any { if (nfv == nil) { return nfixM }; return alPut(nfixM, xaAirVDstName(alHead(dsts)), nfv) }(),
 					gt0M,
+					bgM,
 				)
 			case 103, 108:
 				dsts := func() any { if (olen == 4) { return xaAirInstDsts(ins) }; return nil }()
@@ -1677,6 +1685,7 @@ func xaAirOptLSbposPrescanU(rpo any, blocks []any, insts any, i int64, ni int64,
 					fixM,
 					nfixM,
 					func() any { if (gv == nil) { return gt0M }; return alPut(gt0M, xaAirVDstName(alHead(dsts)), gv) }(),
+					bgM,
 				)
 			case 116:
 				sh := alAnd(
@@ -1699,6 +1708,7 @@ func xaAirOptLSbposPrescanU(rpo any, blocks []any, insts any, i int64, ni int64,
 					fixM,
 					nfixM,
 					gt0M,
+					bgM,
 				)
 			default:
 				return xaAirOptLSbposPrescanU(
@@ -1715,11 +1725,12 @@ func xaAirOptLSbposPrescanU(rpo any, blocks []any, insts any, i int64, ni int64,
 					fixM,
 					nfixM,
 					gt0M,
+					bgM,
 				)
 			}
 		}
 	} else if (rpo == nil) {
-		return []any{hasCand, zeroM, vbM, fixM, nfixM, gt0M, hasSb}
+		return []any{hasCand, zeroM, vbM, fixM, nfixM, gt0M, hasSb, bgM}
 	} else {
 		nis := xaAirBlkInsts(alVecRef(blocks, alHead(rpo)))
 		return xaAirOptLSbposPrescanU(
@@ -1736,6 +1747,7 @@ func xaAirOptLSbposPrescanU(rpo any, blocks []any, insts any, i int64, ni int64,
 			fixM,
 			nfixM,
 			gt0M,
+			bgM,
 		)
 	}
 }
@@ -1750,6 +1762,7 @@ func xaAirOptLSbposPrescanRpo(rpo any, blocks any, hasCand any, zeroM any, vbM a
 		0,
 		hasCand,
 		nil,
+		map[any]any{},
 		map[any]any{},
 		map[any]any{},
 		map[any]any{},
@@ -1908,7 +1921,7 @@ func xaAirOptLSbposMapEqP(ps1 any, ps2 any) any {
 	)
 }
 
-// Lattice meet of two dataflow states (`'top` is the identity element).
+// Lattice meet of two 7-slot sbpos dataflow states `(sb pos-m pos-v nz-v fix-v int-v bg-v)` (`'top` is identity).
 func xaAirOptLSbposMeet(s1 any, s2 any) any {
 	if (alEq(s1, alSym("top")) || alEq(s1, s2)) {
 		return s2
@@ -1921,11 +1934,13 @@ func xaAirOptLSbposMeet(s1 any, s2 any) any {
 			xaAirOptLSbposMapInter(nth(2, s1), nth(2, s2)),
 			xaAirOptLSbposMapInter(nth(3, s1), nth(3, s2)),
 			xaAirOptLSbposMapInter(nth(4, s1), nth(4, s2)),
+			xaAirOptLSbposMapInter(nth(5, s1), nth(5, s2)),
+			xaAirOptLSbposMapInter(nth(6, s1), nth(6, s2)),
 		}
 	}
 }
 
-// Exact structural equality on two concrete dataflow states (for fixpoint convergence).
+// Exact structural equality on two concrete 7-slot sbpos dataflow states (for fixpoint convergence).
 func xaAirOptLSbposStateEqP(s1 any, s2 any) any {
 	if alEq(s1, s2) {
 		return true
@@ -1944,7 +1959,17 @@ func xaAirOptLSbposStateEqP(s1 any, s2 any) any {
 								return alAnd(
 									xaAirOptLSbposMapEqP(nth(3, s1), nth(3, s2)),
 									func() any {
-										return xaAirOptLSbposMapEqP(nth(4, s1), nth(4, s2))
+										return alAnd(
+											xaAirOptLSbposMapEqP(nth(4, s1), nth(4, s2)),
+											func() any {
+												return alAnd(
+													xaAirOptLSbposMapEqP(nth(5, s1), nth(5, s2)),
+													func() any {
+														return xaAirOptLSbposMapEqP(nth(6, s1), nth(6, s2))
+													},
+												)
+											},
+										)
 									},
 								)
 							},
@@ -1956,10 +1981,27 @@ func xaAirOptLSbposStateEqP(s1 any, s2 any) any {
 	}
 }
 
-// Transfers `(sb-not2 pos-m pos-v nz-v fix-v)` plus intra-block `sb-loads`/`sb-eq2s` across one block's instructions.
-func xaAirOptLSbposXferInsts(insts any, i any, n any, sb any, posM any, posV any, nzV any, fixV any, sbLoads any, sbEq2s any, zeroM any) any {
+// Conservatively clears all `bparams` from `st`'s `fix-v`/`int-v`/`bg-v` when no matching edge-argument list exists.
+func xaAirOptLSbposClearEdgeParams(st any, bparams any) any {
+	if (bparams == nil) {
+		return st
+	} else {
+		return []any{
+			nth(0, st),
+			nth(1, st),
+			nth(2, st),
+			nth(3, st),
+			xaAirOptLSbposDelParams(bparams, nth(4, st)),
+			xaAirOptLSbposDelParams(bparams, nth(5, st)),
+			xaAirOptLSbposDelParams(bparams, nth(6, st)),
+		}
+	}
+}
+
+// Transfers `(sb-not2 pos-m pos-v nz-v fix-v int-v bg-v)` plus intra-block `sb-loads`/`sb-eq2s` across one block.
+func xaAirOptLSbposXferInsts(insts any, i any, n any, sb any, posM any, posV any, nzV any, fixV any, intV any, bgV any, sbLoads any, sbEq2s any, zeroM any) any {
 	if (i >= n) {
-		return alCons([]any{sb, posM, posV, nzV, fixV}, sbEq2s)
+		return alCons([]any{sb, posM, posV, nzV, fixV, intV, bgV}, sbEq2s)
 	} else {
 		ins := alVecRef(insts, i)
 		op0 := xaAirInstOp(ins)
@@ -1968,7 +2010,9 @@ func xaAirOptLSbposXferInsts(insts any, i any, n any, sb any, posM any, posV any
 		d0 := func() any { if (pairp(dsts) && (alTail(dsts) == nil)) { return xaAirVDstName(alHead(dsts)) }; return nil }()
 		args := xaAirInstArgs(ins)
 		attrs := xaAirInstAttrs(ins)
-		fixV_2 := func() any { if ((!(d0 == nil)) && alTruthy(xaAirOptLSbposDefAddsFixP(op, ins, fixV))) { return xaAirOptLSbposSetPut(fixV, d0) }; return fixV }()
+		addFx := alAnd((!(d0 == nil)), func() any { return xaAirOptLSbposDefAddsFixP(op, ins, fixV) })
+		fixV_2 := func() any { if alTruthy(addFx) { return xaAirOptLSbposSetPut(fixV, d0) }; return fixV }()
+		intV_2 := func() any { if alTruthy(addFx) { return xaAirOptLSbposSetPut(intV, d0) }; return intV }()
 		if ((!(d0 == nil)) &&
 			alEqual(op, "call.rt") &&
 			pairp(args) &&
@@ -1985,6 +2029,8 @@ func xaAirOptLSbposXferInsts(insts any, i any, n any, sb any, posM any, posV any
 					posV,
 					nz1,
 					fixV_2,
+					intV_2,
+					bgV,
 					sbLoads,
 					sbEq2s,
 					zeroM,
@@ -1999,6 +2045,8 @@ func xaAirOptLSbposXferInsts(insts any, i any, n any, sb any, posM any, posV any
 					posV,
 					nz1,
 					fixV_2,
+					intV_2,
+					bgV,
 					sbLoads,
 					sbEq2s,
 					zeroM,
@@ -2013,6 +2061,8 @@ func xaAirOptLSbposXferInsts(insts any, i any, n any, sb any, posM any, posV any
 					posV,
 					nz1,
 					fixV_2,
+					intV_2,
+					bgV,
 					map[any]any{},
 					map[any]any{},
 					zeroM,
@@ -2028,6 +2078,8 @@ func xaAirOptLSbposXferInsts(insts any, i any, n any, sb any, posM any, posV any
 				posV,
 				nzV,
 				fixV_2,
+				intV_2,
+				bgV,
 				alPut(sbLoads, d0, true),
 				sbEq2s,
 				zeroM,
@@ -2044,6 +2096,8 @@ func xaAirOptLSbposXferInsts(insts any, i any, n any, sb any, posM any, posV any
 				posV,
 				nzV,
 				fixV_2,
+				intV_2,
+				bgV,
 				sbLoads,
 				eq1,
 				zeroM,
@@ -2058,6 +2112,8 @@ func xaAirOptLSbposXferInsts(insts any, i any, n any, sb any, posM any, posV any
 				posV,
 				nzV,
 				fixV_2,
+				intV_2,
+				bgV,
 				sbLoads,
 				sbEq2s,
 				zeroM,
@@ -2072,6 +2128,8 @@ func xaAirOptLSbposXferInsts(insts any, i any, n any, sb any, posM any, posV any
 				posV,
 				nzV,
 				fixV_2,
+				intV_2,
+				bgV,
 				map[any]any{},
 				map[any]any{},
 				zeroM,
@@ -2089,87 +2147,6 @@ func xaAirOptLSbposDelParams(params any, fixV any) any {
 			alTail(params),
 			xaAirOptLSbposSetDel(fixV, xaAirVParamName(alHead(params))),
 		)
-	}
-}
-
-// Simultaneously binds `params` from incoming `eargs` against snapshot `old-fix`, setting proven-fix params and
-// clearing non-fix params so backedges cannot retain stale loop-header facts from prior fixpoint iterations.
-func xaAirOptLSbposBindParamsLoop(params any, eargs any, oldFix any, curFix any) any {
-	if (params == nil) {
-		return curFix
-	} else {
-		p := alHead(params)
-		pn := xaAirVParamName(p)
-		pt := xaAirVParamType(p)
-		ok := alOr(
-			xaAirVHasFactP(xaAirVParamFacts(p), "fix"),
-			func() any {
-				return xaAirOptLSbposOpIsFixP(alHead(eargs), pt, oldFix)
-			},
-		)
-		nf := func() any { if alTruthy(ok) { return xaAirOptLSbposSetPut(curFix, pn) }; return xaAirOptLSbposSetDel(curFix, pn) }()
-		return xaAirOptLSbposBindParamsLoop(alTail(params), alTail(eargs), oldFix, nf)
-	}
-}
-
-// Applies incoming edge argument list `eargs` to target block parameters `bparams` on state `st`.
-func xaAirOptLSbposWithEdgeParams(st any, bparams any, eargs any) any {
-	if (bparams == nil) {
-		return st
-	} else {
-		oldFx := nth(4, st)
-		newFx := func() any { if (xaListLen(bparams) == xaListLen(eargs)) { return xaAirOptLSbposBindParamsLoop(bparams, eargs, oldFx, oldFx) }; return xaAirOptLSbposDelParams(bparams, oldFx) }()
-		return []any{nth(0, st), nth(1, st), nth(2, st), nth(3, st), newFx}
-	}
-}
-
-// Conservatively clears all `bparams` from `st`'s `fix-v` when no matching edge-argument list is available.
-func xaAirOptLSbposClearEdgeParams(st any, bparams any) any {
-	if (bparams == nil) {
-		return st
-	} else {
-		return []any{
-			nth(0, st),
-			nth(1, st),
-			nth(2, st),
-			nth(3, st),
-			xaAirOptLSbposDelParams(bparams, nth(4, st)),
-		}
-	}
-}
-
-// Refines a `br` predecessor's exit state for its true (`is-true-p=t`) or false arm when `bt != bf`.
-func xaAirOptLSbposBrArmState(outPair any, cOp any, isTrueP any, bt any, bf any, info any) any {
-	st := alHead(outPair)
-	sbEq2s := alTail(outPair)
-	if ((!(alEq(xaAirVOpTag(cOp), alSym("var")))) || (bt == nil) || (bf == nil) || (bt == bf)) {
-		return st
-	} else {
-		cn := xaAirVOpArg1(cOp)
-		sb := nth(0, st)
-		posM := nth(1, st)
-		posV := nth(2, st)
-		nzV := nth(3, st)
-		fixV := nth(4, st)
-		vbM := nth(2, info)
-		fixM := nth(3, info)
-		gt0M := nth(5, info)
-		if (!alTruthy(isTrueP)) {
-			if alHas(sbEq2s, cn) {
-				return []any{true, posM, posV, nzV, fixV}
-			} else {
-				return st
-			}
-		} else {
-			gv := alGet(gt0M, cn)
-			gp := func() any { if (gv == nil) { return nil }; return alGet(vbM, gv) }()
-			pos1 := func() any { if (gv == nil) { return posM }; return xaAirOptLSbposSetPut(posM, gv) }()
-			pv1 := func() any { if (gp == nil) { return posV }; return xaAirOptLSbposSetPut(posV, gp) }()
-			nz1 := func() any { if (gp == nil) { return nzV }; return xaAirOptLSbposSetPut(nzV, gp) }()
-			fp := alGet(fixM, cn)
-			fx1 := func() any { if (fp == nil) { return fixV }; return xaAirOptLSbposSetPut(fixV, fp) }()
-			return []any{sb, pos1, pv1, nz1, fx1}
-		}
 	}
 }
 
@@ -2307,7 +2284,7 @@ func xaAirOptLSbposMeetPreds(ps any, dstB any, bparams any, blocks any, outM any
 // immutable parameter facts hold on every reachable block including handlers.
 func xaAirOptLSbposBotInit(initFixV any) any {
 	e := xaAirOptLSbposSetEmpty()
-	return []any{nil, e, e, e, initFixV}
+	return []any{nil, e, e, e, initFixV, initFixV, e}
 }
 
 // Fast transfer over one block when `has-sb == nil` and `gt0-m` is empty: only tracks `fix-v` additions (zero map allocs).
@@ -2409,18 +2386,20 @@ func xaAirOptLSbposFixU(iter any, maxIter any, fullRpo any, rpo any, blocks any,
 					nth(2, stIn0),
 					nth(3, stIn0),
 					xaAirOptLSbposInitFixVParams(bparams, nth(4, stIn0)),
+					xaAirOptLSbposInitFixVParams(bparams, nth(5, stIn0)),
+					nth(6, stIn0),
 				}
 			}
 		}()
 		prevIn := alGet(inM, b)
 		bchg := ((prevIn == nil) || (!(alTruthy(xaAirOptLSbposStateEqP(prevIn, stIn)))))
 		insts := xaAirBlkInsts(alVecRef(blocks, b))
-		fixOnly := ((!(alTruthy(nth(6, info)))) && (alLen(nth(5, info)) == 0))
+		fixOnly := ((!(alTruthy(nth(6, info)))) && (alLen(nth(5, info)) == 0) && (alLen(nth(7, info)) == 0))
 		outPair := func() any {
 			if (alTruthy(bchg) || (alGet(outM, b) == nil)) {
 				if alTruthy(fixOnly) {
 					fx1 := xaAirOptLSbposXferFixOnly(insts, 0, alLen(insts), nth(4, stIn))
-					return alCons(func() any { if alEq(fx1, nth(4, stIn)) { return stIn }; return []any{nil, nth(1, stIn), nth(2, stIn), nth(3, stIn), fx1} }(), map[any]any{})
+					return alCons(func() any { if alEq(fx1, nth(4, stIn)) { return stIn }; return []any{nil, nth(1, stIn), nth(2, stIn), nth(3, stIn), fx1, fx1, nth(6, stIn)} }(), map[any]any{})
 				} else {
 					return xaAirOptLSbposXferInsts(
 						insts,
@@ -2431,6 +2410,8 @@ func xaAirOptLSbposFixU(iter any, maxIter any, fullRpo any, rpo any, blocks any,
 						nth(2, stIn),
 						nth(3, stIn),
 						nth(4, stIn),
+						nth(5, stIn),
+						nth(6, stIn),
 						map[any]any{},
 						map[any]any{},
 						nth(1, info),
@@ -2494,7 +2475,7 @@ func xaAirOptLSbposPosProvenP(v any, posM any, posV any, nzV any, fixV any, vbM 
 }
 
 // Rewrites one block's instructions using the converged entry state, folding proven `sandbox == 2` and `v > 0` tests.
-func xaAirOptLSbposRwInsts(insts any, i any, n any, sb any, posM any, posV any, nzV any, fixV any, sbLoads any, info any, foldedB1 any, acc any, chg any) any {
+func xaAirOptLSbposRwInsts(insts any, i any, n any, sb any, posM any, posV any, nzV any, fixV any, bgV any, sbLoads any, info any, foldedB1 any, acc any, chg any) any {
 	if (i >= n) {
 		return []any{
 			func() any { if alTruthy(chg) { return xaAirListToVec(reverse(acc)) }; return insts }(),
@@ -2530,6 +2511,7 @@ func xaAirOptLSbposRwInsts(insts any, i any, n any, sb any, posM any, posV any, 
 				posV,
 				nzV,
 				fixV_2,
+				bgV,
 				sbLoads,
 				info,
 				alPut(foldedB1, d0, alSym("false")),
@@ -2557,6 +2539,7 @@ func xaAirOptLSbposRwInsts(insts any, i any, n any, sb any, posM any, posV any, 
 				posV,
 				nzV,
 				fixV_2,
+				bgV,
 				sbLoads,
 				info,
 				alPut(foldedB1, d0, alSym("true")),
@@ -2580,6 +2563,7 @@ func xaAirOptLSbposRwInsts(insts any, i any, n any, sb any, posM any, posV any, 
 				posV,
 				nzV,
 				fixV_2,
+				bgV,
 				sbLoads,
 				info,
 				alPut(foldedB1, d0, alSym("true")),
@@ -2603,9 +2587,34 @@ func xaAirOptLSbposRwInsts(insts any, i any, n any, sb any, posM any, posV any, 
 				posV,
 				nzV,
 				fixV_2,
+				bgV,
 				sbLoads,
 				info,
 				alPut(foldedB1, d0, alSym("false")),
+				alCons(nins, acc0),
+				true,
+			)
+		} else if ((!(d0 == nil)) &&
+			alTruthy(func() any {
+				bv := alGet(nth(7, info), d0)
+				return ((!(bv == nil)) && (alHas(bgV, bv) || alHas(fixV_2, bv)))
+			}())) {
+			isBg := alHas(bgV, alGet(nth(7, info), d0))
+			acc0 := func() any { if alTruthy(chg) { return acc }; return xaAirOptGvnPrefix(insts, 0, i, nil) }()
+			nins := xaAirOptLB1FoldInst(dsts, xaAirInstSrc(ins), attrs, isBg)
+			return xaAirOptLSbposRwInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				sb,
+				posM,
+				posV,
+				nzV,
+				fixV_2,
+				bgV,
+				sbLoads,
+				info,
+				alPut(foldedB1, d0, func() any { if alTruthy(isBg) { return alSym("true") }; return alSym("false") }()),
 				alCons(nins, acc0),
 				true,
 			)
@@ -2634,6 +2643,7 @@ func xaAirOptLSbposRwInsts(insts any, i any, n any, sb any, posM any, posV any, 
 				posV,
 				nz1,
 				fixV_2,
+				bgV,
 				sl1,
 				info,
 				foldedB1,
@@ -2650,6 +2660,7 @@ func xaAirOptLSbposRwInsts(insts any, i any, n any, sb any, posM any, posV any, 
 				posV,
 				nzV,
 				fixV_2,
+				bgV,
 				alPut(sbLoads, d0, true),
 				info,
 				foldedB1,
@@ -2666,6 +2677,7 @@ func xaAirOptLSbposRwInsts(insts any, i any, n any, sb any, posM any, posV any, 
 				posV,
 				nzV,
 				fixV_2,
+				bgV,
 				sbLoads,
 				info,
 				foldedB1,
@@ -2682,6 +2694,7 @@ func xaAirOptLSbposRwInsts(insts any, i any, n any, sb any, posM any, posV any, 
 				posV,
 				nzV,
 				fixV_2,
+				bgV,
 				map[any]any{},
 				info,
 				foldedB1,
@@ -2710,6 +2723,7 @@ func xaAirOptLSbposRwRpo(rpo any, blocks any, inM any, info any, foldedB1 any, b
 			alVecRef(nth(2, st), 0),
 			alVecRef(nth(3, st), 0),
 			alVecRef(nth(4, st), 0),
+			alVecRef(nth(6, st), 0),
 			map[any]any{},
 			info,
 			foldedB1,

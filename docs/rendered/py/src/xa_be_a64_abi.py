@@ -716,7 +716,9 @@ def xa_be_a64_rt_fixed_arity_1_g2(rt_name):
             al_equal(rt_name, "rt_b_i32_vec_make") or
             al_equal(rt_name, "rt_b_i64_vec_make") or
             al_equal(rt_name, "rt_ffi_handle_set") or
-            al_equal(rt_name, "rt_ffi_handle_put")):
+            al_equal(rt_name, "rt_ffi_handle_put") or
+            al_equal(rt_name, "rt_ffi_read_f64_u") or
+            al_equal(rt_name, "rt_ffi_read_f32_u")):
             return 2
         elif (al_equal(rt_name, "rt_b_f64_vec_axpy") or
             al_equal(rt_name, "rt_b_node_connect") or
@@ -725,7 +727,9 @@ def xa_be_a64_rt_fixed_arity_1_g2(rt_name):
         else:
             return -1
     elif al_equal(__xar_case_k, 18):
-        if (al_equal(rt_name, "rt_b_print_err_str") or
+        if al_equal(rt_name, "rt_ffi_err_int_ovf"):
+            return 0
+        elif (al_equal(rt_name, "rt_b_print_err_str") or
             al_equal(rt_name, "rt_b_recv_deadline") or
             al_equal(rt_name, "rt_b_recv_mbox_raw") or
             al_equal(rt_name, "rt_b_string_length") or
@@ -738,7 +742,9 @@ def xa_be_a64_rt_fixed_arity_1_g2(rt_name):
             al_equal(rt_name, "rt_b_f32_vec_scale") or
             al_equal(rt_name, "rt_b_f64_vec_scale") or
             al_equal(rt_name, "rt_b_write_elf_raw") or
-            al_equal(rt_name, "rt_b_f64_vec_dot_u")):
+            al_equal(rt_name, "rt_b_f64_vec_dot_u") or
+            al_equal(rt_name, "rt_ffi_write_f64_u") or
+            al_equal(rt_name, "rt_ffi_write_f32_u")):
             return 2
         elif al_equal(rt_name, "rt_b_shm_ring_call"):
             return 3

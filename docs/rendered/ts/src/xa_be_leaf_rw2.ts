@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 300 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 308 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2074,6 +2074,146 @@ export function xaBeLeafRwF64Retype(ref: unknown, ks: unknown): unknown {
   }
 }
 
+/** Build hash set of `qs` and deduplicated set of blocks in `useb` across `qs` in O(Q + sum |useb[q]|). */
+// local
+function xaBeLeafRwF64ClPrep(useb: unknown, qs: unknown, qset: unknown, bset: unknown): unknown {
+  if ((qs === null)) {
+    return cons(qset, bset);
+  } else {
+    const bm = (useb.get(head(qs)) ?? null);
+    return xaBeLeafRwF64ClPrep(useb, tail(qs), mapPut(qset, head(qs), true), xaBeLeafRwF64ClAddBlks((mapp(bm) ? mapKeys(bm) : bm), bset));
+  }
+}
+
+/** Insert block names `bs` into deduplicated hash set `bset`. */
+// local
+function xaBeLeafRwF64ClAddBlks(bs: unknown, bset: unknown): unknown {
+  if ((bs === null)) {
+    return bset;
+  } else {
+    return xaBeLeafRwF64ClAddBlks(tail(bs), (bset.has(head(bs)) ? bset : mapPut(bset, head(bs), true)));
+  }
+}
+
+/** True when operand `op` is a variable present in hash set `qset`. */
+// local
+function xaBeLeafRwF64OpInP(op: unknown, qset: unknown): unknown {
+  return (pairp(op) && (al_eq(head(op), sym("var")) && al_bool(qset.has(nth(1n, op)))));
+}
+
+/** True when any operand in `ops` is a variable present in `qset`. */
+// local
+function xaBeLeafRwF64AnyInP(ops: unknown, qset: unknown): unknown {
+  if ((ops === null)) {
+    return null;
+  } else if (al_truthy(xaBeLeafRwF64OpInP(head(ops), qset))) {
+    return true;
+  } else {
+    return xaBeLeafRwF64AnyInP(tail(ops), qset);
+  }
+}
+
+/**
+ * True when instruction `i` keeps no forbidden old-`val` read of any carrier in `qset` (admitting raw `f64` value
+ * operands of `l.store`/`l.storex` and `rt_ffi_write_f{32,64}_u`, never base pointers or `l.val.bits`/`h.refine`/`l.load`).
+ */
+// local
+function xaBeLeafRwF64InstOkP(i: unknown, qset: unknown): unknown {
+  const o = xaBeLeafRwOp(i);
+  const as = xaAirInstArgs(i);
+  if ((al_equal(o, "l.val.bits") ||
+    al_equal(o, "h.refine") ||
+    al_equal(o, "l.load") ||
+    al_equal(o, "l.loadx"))) {
+    return al_bool((!(al_truthy(xaBeLeafRwF64AnyInP(as, qset)))));
+  } else if (al_equal(o, "l.store")) {
+    return (
+      (!(al_truthy(xaBeLeafRwF64AnyInP(as, qset))))
+        ? true
+        : (
+          (xaListLen(as) === 4n)
+            ? (
+              al_truthy(xaBeLeafOpTyP(nth(0n, as), "f64"))
+                ? al_bool((!(al_truthy(xaBeLeafRwF64OpInP(nth(1n, as), qset)))))
+                : null
+            )
+            : null
+        )
+    );
+  } else if (al_equal(o, "l.storex")) {
+    return (
+      (!(al_truthy(xaBeLeafRwF64AnyInP(as, qset))))
+        ? true
+        : (
+          (xaListLen(as) === 6n)
+            ? (
+              al_truthy(xaBeLeafOpTyP(nth(0n, as), "f64"))
+                ? (
+                  al_bool((!(al_truthy(xaBeLeafRwF64OpInP(nth(1n, as), qset))))) &&
+                  al_bool((!(al_truthy(xaBeLeafRwF64OpInP(nth(2n, as), qset)))))
+                )
+                : null
+            )
+            : null
+        )
+    );
+  } else if (al_equal(o, "call.rt")) {
+    return (
+      (!(al_truthy(xaBeLeafRwF64AnyInP(as, qset))))
+        ? true
+        : (() => {
+          const rs = xaBeLeafRwRtSym(i);
+          return (
+            (al_equal(rs, "rt_ffi_write_f64_u") || al_equal(rs, "rt_ffi_write_f32_u")) &&
+            (
+              al_bool((xaListLen(as) === 4n)) &&
+              (
+                al_bool((!(al_truthy(xaBeLeafRwF64OpInP(nth(1n, as), qset))))) &&
+                al_bool((!(al_truthy(xaBeLeafRwF64OpInP(nth(2n, as), qset)))))
+              )
+            )
+          );
+        })()
+    );
+  } else {
+    return true;
+  }
+}
+
+/** Scan instructions `is` of one block once in O(|is|). */
+// local
+function xaBeLeafRwF64IsOkP(is: unknown, qset: unknown): unknown {
+  if ((is === null)) {
+    return true;
+  } else if ((!(al_truthy(xaBeLeafRwF64InstOkP(head(is), qset))))) {
+    return null;
+  } else {
+    return xaBeLeafRwF64IsOkP(tail(is), qset);
+  }
+}
+
+/** Scan each deduplicated block in `bs` once in O(sum_{b in bs} |insts(b)|). */
+// local
+function xaBeLeafRwF64BsOkP(ref: unknown, bs: unknown, qset: unknown): unknown {
+  if ((bs === null)) {
+    return true;
+  } else if ((!(al_truthy(xaBeLeafRwF64IsOkP(xaBeLeafRbInsts(xaBeLeafRwBlk(ref, head(bs))), qset))))) {
+    return null;
+  } else {
+    return xaBeLeafRwF64BsOkP(ref, tail(bs), qset);
+  }
+}
+
+/** True when no retyped `raw-f64` carrier in `qs` keeps an old-`val` read, in O(Q + sum_{b in bset} |insts(b)|). */
+export function xaBeLeafRwF64ClosureEmptyP(ref: unknown, qs: unknown): unknown {
+  if ((qs === null)) {
+    return true;
+  } else {
+    const p = xaBeLeafRwF64ClPrep((ref.get("useb") ?? null), qs, new Map(), new Map());
+    return xaBeLeafRwF64BsOkP(ref, mapKeys(tail(p)), head(p));
+  }
+}
+
 /**
  * Joint `raw-f64` R11 batch over the pending `f64` parameters FP (or, with FP empty, a pure R5f transaction) together
  * with every fresh box and every value they promote: fold the provenance-true checks, remove the false-edge blocks
@@ -2109,7 +2249,7 @@ export function xaBeLeafRwF64TxWith(ref: unknown, fpend: unknown, rule: unknown,
       return sym("fail");
     } else {
       const r2 = xaBeLeafRwF64Apply(r1, adm1, trues1, xaBeLeafRwBoxesOpt(r1, incF64s), rule);
-      if (((!(al_truthy(xaBeLeafRwClosureEmptyP(r2, xaBeLeafRwF64Live(r2, mapKeys(adm1)))))) ||
+      if (((!(al_truthy(xaBeLeafRwF64ClosureEmptyP(r2, xaBeLeafRwF64Live(r2, mapKeys(adm1)))))) ||
         (!(al_truthy(xaBeLeafRwBoxesGoneP(r2, boxes)))))) {
         return sym("fail");
       } else {

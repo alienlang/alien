@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 229 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 227 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -28,53 +28,6 @@ fn xa_air_h2l_reserve_params(ps: Val, used: Val) -> Val {
     } else {
         let name = head(head(ps));
         xa_air_h2l_reserve_params(tail(ps), (if used.contains_key(name) { used } else { xa_sb_put(name, true, used) }))
-    }
-}
-
-/// Shortlist box producers before edge kind propagation. An immediate runtime callee cannot change under SSA substitution.
-pub fn xa_air_h2l_f64_site_p(op: Val, args: Val) -> Val {
-    if (op == "h.f64.box") {
-        true
-    } else {
-        if (op == "call.rt") {
-            if pairp(args) {
-                if al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) {
-                    {
-                        let callee = xa_air_v_op_arg1(head(args)).to_string();
-                        if (callee == "rt_b_at") {
-                            true
-                        } else {
-                            if (callee == "rt_b_f32_vec_ref") {
-                                true
-                            } else {
-                                al_or(
-                                    string_eq_at(callee, 0, "rt_b_f64"),
-                                    || if (callee == "rt_b_bits_to_f64") {
-                                        true
-                                    } else {
-                                        if (callee == "rt_ffi_read_f64") {
-                                            true
-                                        } else {
-                                            if (callee == "rt_ffi_read_f32") {
-                                                true
-                                            } else {
-                                                (if (callee == "rt_ffi_f64_dot_ptr") { true } else { xa_word_rt_f64_p(callee) })
-                                            }
-                                        }
-                                    }
-                                )
-                            }
-                        }
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
     }
 }
 
@@ -442,7 +395,13 @@ fn xa_air_h2l_prop_multi_pred(blocks: Val, nb: Val, sc: Val, kind_map: Val) -> V
         kind_map
     } else {
         let pk = xa_air_h2l_mp_fix(cands, kind_map, cset, HashMap::new(), al_wrap((al_wrap((4 * cset.len())) + 4)));
-        xa_air_h2l_mp_merge(map_keys(pk), pk, kind_map)
+        let pks = map_keys(pk);
+        let km1 = xa_air_h2l_mp_merge(pks, pk, kind_map);
+        if ((!(al_eq(km1, kind_map))) && al_truthy(&(xa_air_h2l_mp_has_f64_p(pks, pk)))) {
+            xa_air_h2l_prop_gen_f64_blks(blocks, 0, nb, km1)
+        } else {
+            km1
+        }
     }
 }
 
@@ -458,6 +417,18 @@ fn xa_air_h2l_is_f64_consumer_op_p(op: Val, args: Val, dsts: Val, attrs: Val, va
         (xa_air_v_op_type(nth(0, args), valtbl) == "val") &&
         (xa_air_v_param_type(head(dsts)) == "f64")) {
         sym("unbox")
+    } else if ((xa_list_len(args) == 2) &&
+        pairp(dsts) &&
+        tail(dsts).is_none() &&
+        (xa_air_v_op_type(nth(0, args), valtbl) == "val") &&
+        (xa_air_v_op_type(nth(1, args), valtbl) == "val") &&
+        (((!xa_air_h2l_gen_f64_lop(op).is_none()) &&
+                al_truthy(&({
+                    let d0ty = xa_air_v_param_type(head(dsts));
+                    (d0ty.is_none() || (d0ty == "val"))
+                }))) ||
+            ((!xa_air_h2l_gen_f64_cpred(op).is_none()) && (xa_air_v_param_type(head(dsts)) == "b1")))) {
+        sym("gbin")
     } else if ((op == "call.rt") &&
         pairp(dsts) &&
         tail(dsts).is_none() &&
@@ -530,6 +501,22 @@ fn xa_air_h2l_is_f64_box_cand_p(op: Val, args: Val, orig_args: Val, dsts: Val, a
             (d0ty.is_none() || (d0ty == "val")) &&
             al_eq(xa_air_v_op_tag(nth(0, args)), sym("var"))) {
             true
+        } else if ((!xa_air_h2l_gen_f64_lop(op).is_none()) &&
+            (xa_list_len(args) == 2) &&
+            (d0ty.is_none() || (d0ty == "val")) &&
+            (xa_air_v_op_type(nth(0, args), valtbl) == "val") &&
+            (xa_air_v_op_type(nth(1, args), valtbl) == "val")) {
+            if al_truthy(&(al_or(
+                    xa_air_h2l_op_is_kind_p(nth(0, orig_args), kmap, "f64"),
+                    || xa_air_h2l_op_is_kind_p(nth(0, args), kmap, "f64")
+                ))) {
+                al_or(
+                    xa_air_h2l_op_is_kind_p(nth(1, orig_args), kmap, "f64"),
+                    || xa_air_h2l_op_is_kind_p(nth(1, args), kmap, "f64")
+                )
+            } else {
+                None
+            }
         } else if ((op == "call.rt") &&
             (d0ty.is_none() || (d0ty == "val")) &&
             pairp(args) &&
@@ -584,27 +571,6 @@ fn xa_air_h2l_is_f64_box_cand_p(op: Val, args: Val, orig_args: Val, dsts: Val, a
         } else {
             None
         }
-    }
-}
-
-/// Boxes of raw f64 parameters may unbox from their dominating parameter in every block.
-// local
-fn xa_air_h2l_pbox_add(op: Val, dst: Val, args: Val, valtbl: Val, pbox: Val) -> Val {
-    if ((op == "h.f64.box") &&
-        pairp(args) &&
-        tail(args).is_none() &&
-        al_eq(xa_air_v_op_tag(head(args)), sym("var"))) {
-        let name = xa_air_v_op_arg1(head(args));
-        let ve = xa_air_v_val_entry(name, valtbl);
-        if ((!ve.is_none()) &&
-            ((nth(1, ve)).to_string() == "f64") &&
-            ((nth(5, ve)).to_string() == "param")) {
-            map_put(pbox, dst, name)
-        } else {
-            pbox
-        }
-    } else {
-        pbox
     }
 }
 
@@ -710,7 +676,10 @@ fn xa_air_h2l_scan_f64_uses_insts(insts: Val, i: Val, n: Val, b: Val, valtbl: Va
         } } else { (if al_eq(ckind, sym("fma")) { xa_air_h2l_mark_fma_args(tail(args), tail(orig_args), b, def_blk, kmap, pbox, must_box) } else { (if al_eq(ckind, sym("bin")) { {
             let mb1 = xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, nth(2, args), nth(2, orig_args), true, def_blk, kmap, pbox, must_box);
             xa_air_h2l_mark_f64_arg(nth(2, args), nth(2, orig_args), b, nth(1, args), nth(1, orig_args), true, def_blk, kmap, pbox, mb1)
-        } } else { xa_air_h2l_mark_vars_stk(orig_args, subst, must_box) }) }) }) }) }) }) }) }) });
+        } } else { (if al_eq(ckind, sym("gbin")) { {
+            let mb1 = xa_air_h2l_mark_f64_arg(nth(0, args), nth(0, orig_args), b, nth(1, args), nth(1, orig_args), true, def_blk, kmap, pbox, must_box);
+            xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, nth(0, args), nth(0, orig_args), true, def_blk, kmap, pbox, mb1)
+        } } else { xa_air_h2l_mark_vars_stk(orig_args, subst, must_box) }) }) }) }) }) }) }) }) }) });
         xa_air_h2l_scan_f64_uses_insts(insts, al_wrap((i + 1)), n, b, valtbl, subst, def_blk, kmap, pbox, nmb)
     }
 }
@@ -1046,11 +1015,14 @@ fn xa_air_h2l_fp_scan_insts(insts: Val, i: Val, n: Val, subst: Val, valtbl: Val,
         let orig_args = xa_air_inst_args(ins);
         let args = xa_air_h2l_subst_ops(orig_args, subst);
         let ck = (if ((op == "h.check") &&
-            al_truthy(&(xa_air_h2l_check_known_p(xa_air_v_op_arg1(nth(0, args)), nth(1, args), kmap)))) { sym("skip") } else { (if (!(op == "h.refine")) { xa_air_h2l_is_f64_consumer_op_p(op, args, xa_air_inst_dsts(ins), xa_air_inst_attrs(ins), valtbl) } else { (if al_truthy(&(xa_air_h2l_refine_narrows_p(orig_args, kmap))) { None } else { sym("skip") }) }) });
+            al_truthy(&(xa_air_h2l_check_known_p(xa_air_v_op_arg1(nth(0, args)), nth(1, args), kmap)))) { sym("skip") } else { (if ((op == "call.rt") &&
+            pairp(xa_air_inst_dsts(ins)) &&
+            (xa_air_v_get_attr(xa_air_inst_attrs(ins), "cap")).is_none() &&
+            al_truthy(&(xa_air_h2l_fma_inline_p(xa_air_v_callee_name(args), args, orig_args, kmap)))) { sym("skip") } else { (if (!(op == "h.refine")) { xa_air_h2l_is_f64_consumer_op_p(op, args, xa_air_inst_dsts(ins), xa_air_inst_attrs(ins), valtbl) } else { (if al_truthy(&(xa_air_h2l_refine_narrows_p(orig_args, kmap))) { None } else { sym("skip") }) }) }) });
         let nbad = (if (al_eq(ck, sym("skip")) ||
             al_eq(ck, sym("unbox")) ||
             al_eq(ck, sym("sqrt")) ||
-            al_eq(ck, sym("f64-to-str"))) { bad } else { (if al_eq(ck, sym("f64-set")) { xa_air_h2l_fp_bad_ops(vec![nth(1, args), nth(2, args)], cands, bad) } else { (if (al_eq(ck, sym("f64-sc1")) || al_eq(ck, sym("f64-sc2"))) { xa_air_h2l_fp_bad_ops(xa_air_h2l_f64v_sc_rest(ck, args), cands, bad) } else { (if al_eq(ck, sym("bin")) { xa_air_h2l_fp_bin_opnd(nth(2, args), nth(1, args), nth(1, orig_args), cands, kmap, xa_air_h2l_fp_bin_opnd(nth(1, args), nth(2, args), nth(2, orig_args), cands, kmap, bad)) } else { xa_air_h2l_fp_bad_ops(args, cands, bad) }) }) }) });
+            al_eq(ck, sym("f64-to-str"))) { bad } else { (if al_eq(ck, sym("f64-set")) { xa_air_h2l_fp_bad_ops(vec![nth(1, args), nth(2, args)], cands, bad) } else { (if al_eq(ck, sym("f64-push")) { xa_air_h2l_fp_bad_ops(vec![nth(1, args)], cands, bad) } else { (if (al_eq(ck, sym("f64-sc1")) || al_eq(ck, sym("f64-sc2"))) { xa_air_h2l_fp_bad_ops(xa_air_h2l_f64v_sc_rest(ck, args), cands, bad) } else { (if al_eq(ck, sym("bin")) { xa_air_h2l_fp_bin_opnd(nth(2, args), nth(1, args), nth(1, orig_args), cands, kmap, xa_air_h2l_fp_bin_opnd(nth(1, args), nth(2, args), nth(2, orig_args), cands, kmap, bad)) } else { (if al_eq(ck, sym("gbin")) { xa_air_h2l_fp_bin_opnd(nth(1, args), nth(0, args), nth(0, orig_args), cands, kmap, xa_air_h2l_fp_bin_opnd(nth(0, args), nth(1, args), nth(1, orig_args), cands, kmap, bad)) } else { xa_air_h2l_fp_bad_ops(args, cands, bad) }) }) }) }) }) });
         xa_air_h2l_fp_scan_insts(insts, al_wrap((i + 1)), n, subst, valtbl, cands, kmap, nbad)
     }
 }

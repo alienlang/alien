@@ -3521,50 +3521,63 @@ fun xavAmirRawLoadP(ins: List<Any?>, st: XaiAmirSt, rcFrame: Boolean, aux1: Long
 // Runtime helpers proven to always return a tagged 61-bit fixnum (low 3 bits == 0, never nil, pointer, or BigInt),
 // so AIR MIR sets `aux.fx` on `rax` after calling them (allowing `imul` by an odd immediate to stay tagged).
 fun xavRtFxRetP(tgt: Any?): Boolean {
-    if (!(stringp(tgt) && tgt.size >= 8L && (stringEqAt(tgt, 0L, "rt_b_")) != null)) {
-        return null
-    } else {
-        when (tgt[5]) {
-            99L -> {
-                return tgt == "rt_b_char_code_at"
-            }
-            102L -> {
-                return (tgt == "rt_b_f64_vec_len" ||
-                    tgt == "rt_b_f32_vec_len" ||
-                    tgt == "rt_b_fx_add" ||
-                    tgt == "rt_b_fx_sub" ||
-                    tgt == "rt_b_fx_mul" ||
-                    tgt == "rt_b_fx_div" ||
-                    tgt == "rt_b_fx_mod" ||
-                    tgt == "rt_b_fxand" ||
-                    tgt == "rt_b_fxor" ||
-                    tgt == "rt_b_fxxor" ||
-                    tgt == "rt_b_fxshl" ||
-                    tgt == "rt_b_fxshr")
-            }
-            105L -> {
-                return (tgt == "rt_b_i64_vec_len" || tgt == "rt_b_i32_vec_len" || tgt == "rt_b_i32_vec_ref")
-            }
-            108L -> {
-                return (tgt == "rt_b_len" || tgt == "rt_b_length")
-            }
-            109L -> {
-                return tgt == "rt_b_map_len"
-            }
-            112L -> {
-                return tgt == "rt_b_pvec_len"
-            }
-            115L -> {
-                return (tgt == "rt_b_string_length" || tgt == "rt_b_slice_len" || tgt == "rt_b_slice_ref")
-            }
-            117L -> {
-                return (tgt == "rt_b_u8_vec_len" || tgt == "rt_b_u8_vec_ref")
-            }
-            118L -> {
-                return tgt == "rt_b_vec_len"
-            }
-            else -> {
-                return null
+    when {
+        !(stringp(tgt) && tgt.size >= 8L) -> {
+            return null
+        }
+        (stringEqAt(tgt, 0L, "rt_ffi_")) != null -> {
+            return (tgt == "rt_ffi_read_i64_fx" ||
+                tgt == "rt_ffi_read_u8" ||
+                tgt == "rt_ffi_read_i32" ||
+                tgt == "rt_ffi_read_u32" ||
+                tgt == "rt_ffi_read_u32_be")
+        }
+        !((stringEqAt(tgt, 0L, "rt_b_")) != null) -> {
+            return null
+        }
+        else -> {
+            when (tgt[5]) {
+                99L -> {
+                    return tgt == "rt_b_char_code_at"
+                }
+                102L -> {
+                    return (tgt == "rt_b_f64_vec_len" ||
+                        tgt == "rt_b_f32_vec_len" ||
+                        tgt == "rt_b_fx_add" ||
+                        tgt == "rt_b_fx_sub" ||
+                        tgt == "rt_b_fx_mul" ||
+                        tgt == "rt_b_fx_div" ||
+                        tgt == "rt_b_fx_mod" ||
+                        tgt == "rt_b_fxand" ||
+                        tgt == "rt_b_fxor" ||
+                        tgt == "rt_b_fxxor" ||
+                        tgt == "rt_b_fxshl" ||
+                        tgt == "rt_b_fxshr")
+                }
+                105L -> {
+                    return (tgt == "rt_b_i64_vec_len" || tgt == "rt_b_i32_vec_len" || tgt == "rt_b_i32_vec_ref")
+                }
+                108L -> {
+                    return (tgt == "rt_b_len" || tgt == "rt_b_length")
+                }
+                109L -> {
+                    return tgt == "rt_b_map_len"
+                }
+                112L -> {
+                    return tgt == "rt_b_pvec_len"
+                }
+                115L -> {
+                    return (tgt == "rt_b_string_length" || tgt == "rt_b_slice_len" || tgt == "rt_b_slice_ref")
+                }
+                117L -> {
+                    return (tgt == "rt_b_u8_vec_len" || tgt == "rt_b_u8_vec_ref")
+                }
+                118L -> {
+                    return tgt == "rt_b_vec_len"
+                }
+                else -> {
+                    return null
+                }
             }
         }
     }

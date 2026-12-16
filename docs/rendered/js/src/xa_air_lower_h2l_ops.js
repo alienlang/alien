@@ -638,13 +638,8 @@ function xaAirH2lEmitFfiF64Read(f32P, args, origArgs, valtbl, blocks, kmap, dst,
   const s1 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(head(join), [head(fr)], src), tail(fr));
   const s2 = xaAirH2lOpenBlk(fail, null, ["cold"], s1);
   const cattrs = ((attrs === null) ? [["cap", "ffi"]] : attrs);
-  const cv = xaAirH2lEmitFreshAttrs("val", "call.rt", args, cattrs, s2);
-  const uv = xaAirH2lEmitFresh(
-    "f64",
-    "call.rt",
-    [[sym("imm-sym"), "rt_f64_unbox"], [sym("var"), head(cv)]],
-    tail(cv)
-  );
+  const uargs = cons([sym("imm-sym"), (al_truthy(f32P) ? "rt_ffi_read_f32_u" : "rt_ffi_read_f64_u")], tail(args));
+  const uv = xaAirH2lEmitFreshAttrs("f64", "call.rt", uargs, cattrs, s2);
   const s3 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(head(join), [head(uv)], src), tail(uv));
   const fvr = xaAirH2lFreshVal(s3);
   const s4 = xaAirH2lOpenBlk(head(join), [[head(fvr), "f64", null]], null, tail(fvr));
@@ -659,8 +654,15 @@ function xaAirH2lEmitFfiF64Read(f32P, args, origArgs, valtbl, blocks, kmap, dst,
 function xaAirH2lEmitFfiF64Write(f32P, args, origArgs, valtbl, blocks, kmap, dst, attrs, st0) {
   const xOp = nth(3n, args);
   const uvX = xaAirH2lLookupUnboxedF64(xOp, st0);
+  const kx = ((!(uvX === null)) ? true : xaAirH2lArgKindP(3n, null, origArgs, args, kmap, "f64"));
   const src = xaAirH2lStSrc(st0);
-  const slow = xaAirH2lFreshBlk(st0);
+  const preFr = (
+    (al_truthy(kx) && (uvX === null))
+      ? xaAirH2lUnboxF64Chk(xOp, true, null, src, st0)
+      : cons(uvX, st0)
+  );
+  const fval = head(preFr);
+  const slow = xaAirH2lFreshBlk(tail(preFr));
   const fail = head(slow);
   const join = xaAirH2lFreshBlk(tail(slow));
   const sbm = xaAirH2lEmitFresh(
@@ -679,8 +681,11 @@ function xaAirH2lEmitFfiF64Write(f32P, args, origArgs, valtbl, blocks, kmap, dst
   const kp = xaAirH2lArgFixP(1n, null, origArgs, args, kmap, valtbl, blocks);
   const koff = xaAirH2lArgFixP(2n, null, origArgs, args, kmap, valtbl, blocks);
   const bo = xaAirH2lEmitFfiBaseOff(nth(1n, args), nth(2n, args), kp, koff, fail, src, s0);
-  const kx = ((!(uvX === null)) ? true : xaAirH2lArgKindP(3n, null, origArgs, args, kmap, "f64"));
-  const fr = xaAirH2lUnboxF64Chk(xOp, kx, fail, src, nth(2n, bo));
+  const fr = (
+    (!(fval === null))
+      ? cons(fval, nth(2n, bo))
+      : xaAirH2lUnboxF64Chk(xOp, null, fail, src, nth(2n, bo))
+  );
   const lane = (
     al_truthy(f32P)
       ? xaAirH2lEmitFresh("f32", "l.cvt.f32.f64", [[sym("var"), head(fr)]], tail(fr))
@@ -707,17 +712,19 @@ function xaAirH2lEmitFfiF64Write(f32P, args, origArgs, valtbl, blocks, kmap, dst
   const s3 = xaAirH2lOpenBlk(fail, null, ["cold"], s2);
   const cattrs = ((attrs === null) ? [["cap", "ffi"]] : attrs);
   const ret = (
-    (!(uvX === null))
-      ? (() => {
-        const bx = xaAirH2lBoxF64To(uvX, null, null, null, s3);
-        return xaAirH2lEmitFreshAttrs(
-          "val",
-          "call.rt",
-          [nth(0n, args), nth(1n, args), nth(2n, args), [sym("var"), head(bx)]],
-          cattrs,
-          tail(bx)
-        );
-      })()
+    (!(fval === null))
+      ? xaAirH2lEmitFreshAttrs(
+        "val",
+        "call.rt",
+        [
+          [sym("imm-sym"), (al_truthy(f32P) ? "rt_ffi_write_f32_u" : "rt_ffi_write_f64_u")],
+          nth(1n, args),
+          nth(2n, args),
+          [sym("var"), fval]
+        ],
+        cattrs,
+        s3
+      )
       : xaAirH2lEmitFreshAttrs("val", "call.rt", args, cattrs, s3)
   );
   const s4 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(head(join), [head(ret)], src), tail(ret));
@@ -4704,9 +4711,24 @@ function xaAirH2lLowerRtCall(ins, dsts, origArgs, args, facts, src, attrs, valtb
 // local
 function xaAirH2lLowerArithOrRt(ins, op, dsts, origArgs, args, facts, src, attrs, valtbl, blocks, st0, kmap, dst, hasA0, hasA1, ak0, ak1) {
   const fxP = stringEqAt(op, 0n, "h.fx.");
+  const gfl = (al_truthy(fxP) ? null : xaAirH2lGenF64Lop(op));
+  const gfc = (al_truthy(fxP) ? null : xaAirH2lGenF64Cpred(op));
   const gai = (al_truthy(fxP) ? null : xaAirH2lGenArithInfoAttrs(op, attrs));
   const gci = (al_truthy(fxP) ? null : xaAirH2lGenCmpInfo(op));
-  if (((al_truthy(fxP) &&
+  if ((((!(gfl === null)) || (!(gfc === null))) &&
+    al_truthy(hasA0) &&
+    al_truthy(hasA1) &&
+    (!(dst === null)) &&
+    ((!(xaAirH2lLookupUnboxedF64(nth(0n, args), st0) === null)) ||
+      al_truthy(xaAirH2lArgKindP(0n, ak0, origArgs, args, kmap, "f64"))) &&
+    ((!(xaAirH2lLookupUnboxedF64(nth(1n, args), st0) === null)) ||
+      al_truthy(xaAirH2lArgKindP(1n, ak1, origArgs, args, kmap, "f64"))))) {
+    if ((!(gfl === null))) {
+      return xaAirH2lEmitF64Bin(gfl, xaAirH2lGenF64Rt(op), nth(0n, args), nth(1n, args), true, true, dst, facts, null, st0);
+    } else {
+      return xaAirH2lEmitGenF64Cmp(gfc, nth(0n, args), nth(1n, args), dst, st0);
+    }
+  } else if (((al_truthy(fxP) &&
       ((!(xaAirH2lFxBinLOp(op) === null)) ||
         (!(xaAirH2lFxCmpLOp(op) === null)) ||
         al_equal(op, "h.fx.mul") ||
@@ -4812,7 +4834,8 @@ function xaAirH2lInstSlow(ins, op, dsts, origArgs, args, facts, src, attrs, valt
     return xaAirH2lLowerMapGetOp(origArgs, args, valtbl, blocks, st0, kmap, dst, hasA1, ak1);
   } else if ((al_equal(op, "h.f64.box") &&
     (xaListLen(args) === 1n) &&
-    al_equal(xaAirVOpType(nth(0n, args), valtbl), "f64") &&
+    (al_equal(xaAirVOpType(nth(0n, args), valtbl), "f64") ||
+      (pairp(origArgs) && al_equal(xaAirVOpType(nth(0n, origArgs), valtbl), "f64"))) &&
     ((d0ty === null) || al_equal(d0ty, "val")))) {
     return xaAirH2lLowerF64BoxOp(dsts, args, facts, attrs, st0, dst);
   } else if ((al_equal(op, "h.f64.unbox") &&

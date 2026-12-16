@@ -1347,6 +1347,8 @@ func xavRtI64UnboxP(_ tgt: Any?) -> Any? {
         tgt == "rt_arena_exit_mv" ||
         tgt == "rt_sandbox_tick" ||
         tgt == "rt_ffi_f64_dot_ptr_u" ||
+        tgt == "rt_ffi_read_f64_u" ||
+        tgt == "rt_ffi_read_f32_u" ||
         tgt == "rt_ffi_cleanup_pop_one" ||
         tgt == "rt_ffi_cleanup_unwind" ||
         tgt == "rt_ffi_set_last_err" ||
@@ -1544,6 +1546,11 @@ func xavRtStrictNoallocSet() -> XaiStrSet {
             "rt_ffi_write_i64",
             "rt_ffi_write_f64",
             "rt_ffi_write_f32",
+            "rt_ffi_read_f64_u",
+            "rt_ffi_read_f32_u",
+            "rt_ffi_write_f64_u",
+            "rt_ffi_write_f32_u",
+            "rt_ffi_err_int_ovf",
             "rt_ffi_read_u32_be",
             "rt_ffi_write_u32_be",
             "rt_ffi_write_u64_be",

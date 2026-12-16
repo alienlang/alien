@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 232 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 233 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4357,26 +4357,49 @@ pub fn xa_x64_media_leaf_ir(fname: Val) -> Val {
     }
 }
 
-/// Shift every numeric local label (0=label, 5=jcc, 7=jmp) in a media leaf IR by `base` so labels stay unique across chunks.
+/// Validate numeric local label `n` lies inside `[0, lim)` for `x64-hw-leaf` `fname` and shift by `base`.
 // local
-fn xa_md_rebase_lbls(ir: Val, base: Val, acc: Val) -> Val {
+fn xa_md_rebase_num(n: Val, base: Val, lim: Val, fname: Val) -> Val {
+    if ((n < 0) || (n >= lim)) {
+        panic!("{}", concat("xa-x64-compile-media-leaf: label ", concat(n.to_string(), concat(" out of reserved range in ", fname))));
+    } else {
+        al_wrap((base + n))
+    }
+}
+
+/// Shift every numeric local label (0=label, 5=jcc, 6=jcc-s, 7=jmp, 8=jmp-s, 9=call) in a media leaf IR by `base`,
+/// rejecting out-of-range numeric labels (`[0, lim)`) and duplicate label definitions inside the leaf.
+pub fn xa_md_rebase_lbls(ir: Val, base: Val, lim: Val, fname: Val, seen: Val, acc: Val) -> Val {
     if ir.is_none() {
         reverse(acc)
     } else {
         let ins = head(ir);
         let op = head(ins);
-        let ni = (if (((op == 0) || (op == 7)) && numberp(nth(1, ins))) { vec![op, al_wrap((base + nth(1, ins)))] } else { (if ((op == 5) && numberp(nth(2, ins))) { vec![op, nth(1, ins), al_wrap((base + nth(2, ins)))] } else { ins }) });
-        xa_md_rebase_lbls(tail(ir), base, cons(ni, acc))
+        let seen1 = if (op == 0) {
+            {
+                let lbl = nth(1, ins);
+                if ((!seen.is_none()) && seen.contains_key(lbl)) {
+                    panic!("{}", concat("xa-x64-compile-media-leaf: duplicate label ", concat(lbl.to_string(), concat(" in ", fname))));
+                } else {
+                    map_put((if seen.is_none() { HashMap::new() } else { seen }), lbl, true)
+                }
+            }
+        } else {
+            seen
+        };
+        let ni = (if (((op == 0) || (op == 7) || (op == 8) || (op == 9)) && numberp(nth(1, ins))) { vec![op, xa_md_rebase_num(nth(1, ins), base, lim, fname)] } else { (if (((op == 5) || (op == 6)) && numberp(nth(2, ins))) { vec![op, nth(1, ins), xa_md_rebase_num(nth(2, ins), base, lim, fname)] } else { ins }) });
+        xa_md_rebase_lbls(tail(ir), base, lim, fname, seen1, cons(ni, acc))
     }
 }
 
 /// Compile one `x64-hw-leaf` media routine, reserving 2048 unique numeric labels in `cmod` so XAO and .o bundles never collide.
 pub fn xa_x64_compile_media_leaf(fname: Val, cmod: Val) -> Val {
-    let bl = xa_be_x64_reserve_blk_lbls(2048, cmod);
+    let lim = 2048;
+    let bl = xa_be_x64_reserve_blk_lbls(lim, cmod);
     let base = head(bl);
     let cmod2 = tail(bl);
     let cmod3 = (if (fname == "rt_r5_vp8_lpf_hw") { xa_r5x_vp8_p4_shuf_data(cmod2) } else { cmod2 });
-    let ir = xa_md_rebase_lbls(xa_x64_media_leaf_ir(fname), base, None);
+    let ir = xa_md_rebase_lbls(xa_x64_media_leaf_ir(fname), base, lim, fname, HashMap::new(), None);
     xa_air_ok(vec![ir, cmod3, vec![0, 0, 0, sym("fast"), vec![None, 0, true, 0]]])
 }
 

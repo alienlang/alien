@@ -2236,6 +2236,12 @@ func xaAirH2lInstKind(op any, args any, facts any, kindMap any, dataMap any) any
 		return "vec"
 	} else if alEqual(op, "h.f64.box") {
 		return "f64"
+	} else if ((!(xaAirH2lGenF64Lop(op) == nil)) &&
+		pairp(args) &&
+		pairp(alTail(args)) &&
+		alTruthy(xaAirH2lOpIsKindP(nth(0, args), kindMap, "f64")) &&
+		alTruthy(xaAirH2lOpIsKindP(nth(1, args), kindMap, "f64"))) {
+		return "f64"
 	} else if (alEqual(op, "h.map.put") || alEqual(op, "h.map.put.reuse")) {
 		return "map"
 	} else if ((alTruthy(stringEqAt(op, 0, "h.fx.")) &&
@@ -2459,11 +2465,12 @@ func xaAirH2lEmitIs(kind any, xOp any, dstOpt any, st any) any {
 				st,
 			))
 		}
-	} else if (alEq(alHead(spec), alSym("number")) &&
-		(alEqual(known, "fix") ||
-			alEqual(known, "bigint") ||
-			alEqual(known, "f64") ||
-			alEqual(known, "number"))) {
+	} else if (alEqual(known, kind) ||
+		(alEq(alHead(spec), alSym("number")) &&
+			(alEqual(known, "fix") ||
+				alEqual(known, "bigint") ||
+				alEqual(known, "f64") ||
+				alEqual(known, "number")))) {
 		if (dstOpt == nil) {
 			return xaAirH2lEmitFresh("b1", "l.eq", []any{[]any{alSym("imm-i"), 0}, []any{alSym("imm-i"), 0}}, st)
 		} else {

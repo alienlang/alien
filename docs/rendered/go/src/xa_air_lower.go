@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 245 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 255 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5401,5 +5401,318 @@ func xaAirLConstTrapKind(s any) any {
 	} else {
 		return nil
 	}
+}
+
+// Map generic AIR-H arithmetic ops (`h.add`/`h.sub`/`h.mul`/`h.div`) to raw AIR-L `f64` opcodes when both operands
+// are proven `f64` (runtime `rt_{add,sub,mul,div}2` and `rt_*2_fold` all dispatch two `f64`s straight to `f64` ops).
+func xaAirH2lGenF64Lop(op any) any {
+	if alEqual(op, "h.add") {
+		return "l.fadd"
+	} else if alEqual(op, "h.sub") {
+		return "l.fsub"
+	} else if alEqual(op, "h.mul") {
+		return "l.fmul"
+	} else if alEqual(op, "h.div") {
+		return "l.fdiv"
+	} else {
+		return nil
+	}
+}
+
+// Map generic AIR-H comparison ops (`h.lt`/`h.gt`/`h.num.eq`) to ordered IEEE-754 `l.fcmp` predicates when both
+// operands are proven `f64` (never `h.le`/`h.ge`, whose `rt_cmp_i` intentionally rejects `f64`).
+func xaAirH2lGenF64Cpred(op any) any {
+	if alEqual(op, "h.lt") {
+		return "olt"
+	} else if alEqual(op, "h.gt") {
+		return "ogt"
+	} else if alEqual(op, "h.num.eq") {
+		return "oeq"
+	} else {
+		return nil
+	}
+}
+
+// Lower a generic comparison (`h.lt`/`h.gt`/`h.num.eq`) on two proven-`f64` operands directly to `(l.fcmp pred fa fb)`.
+func xaAirH2lEmitGenF64Cmp(cpred any, aOp any, bOp any, dst any, st any) any {
+	src := xaAirH2lStSrc(st)
+	ar := xaAirH2lUnboxF64Chk(aOp, true, nil, src, st)
+	br := xaAirH2lUnboxF64Chk(bOp, true, nil, src, alTail(ar))
+	return xaAirH2lEmitDst(
+		dst,
+		"b1",
+		"l.fcmp",
+		[]any{
+			[]any{alSym("imm-sym"), cpred},
+			[]any{alSym("var"), alHead(ar)},
+			[]any{alSym("var"), alHead(br)},
+		},
+		nil,
+		alTail(br),
+	)
+}
+
+// Shortlist box producers before edge kind propagation. An immediate runtime callee cannot change under SSA substitution.
+func xaAirH2lF64SiteP(op any, args any) any {
+	return alOr(
+		alEqual(op, "h.f64.box"),
+		func() any {
+			return alOr(
+				(!(xaAirH2lGenF64Lop(op) == nil)),
+				func() any {
+					return alAnd(
+						alEqual(op, "call.rt"),
+						func() any {
+							return alAnd(
+								pairp(args),
+								func() any {
+									return alAnd(
+										alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")),
+										func() any {
+											return func() any {
+												callee := alStr(xaAirVOpArg1(alHead(args)))
+												return alOr(
+													alEqual(callee, "rt_b_at"),
+													func() any {
+														return alOr(
+															alEqual(callee, "rt_b_f32_vec_ref"),
+															func() any {
+																return alOr(
+																	stringEqAt(callee, 0, "rt_b_f64"),
+																	func() any {
+																		return alOr(
+																			alEqual(callee, "rt_b_bits_to_f64"),
+																			func() any {
+																				return alOr(
+																					alEqual(callee, "rt_ffi_read_f64"),
+																					func() any {
+																						return alOr(
+																							alEqual(callee, "rt_ffi_read_f32"),
+																							func() any {
+																								return alOr(alEqual(callee, "rt_ffi_f64_dot_ptr"), func() any { return xaWordRtF64P(callee) })
+																							},
+																						)
+																					},
+																				)
+																			},
+																		)
+																	},
+																)
+															},
+														)
+													},
+												)
+											}()
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Boxes of raw f64 parameters may unbox from their dominating parameter in every block.
+func xaAirH2lPboxAdd(op any, dst any, args any, valtbl any, pbox any) any {
+	if (alEqual(op, "h.f64.box") &&
+		pairp(args) &&
+		(alTail(args) == nil) &&
+		alEq(xaAirVOpTag(alHead(args)), alSym("var"))) {
+		name := xaAirVOpArg1(alHead(args))
+		ve := xaAirVValEntry(name, valtbl)
+		if ((!(ve == nil)) && alEqual(alStr(nth(1, ve)), "f64") && alEqual(alStr(nth(5, ve)), "param")) {
+			return alPut(pbox, dst, name)
+		} else {
+			return pbox
+		}
+	} else {
+		return pbox
+	}
+}
+
+// Map generic binary arithmetic AIR-H ops (`h.add`/`h.sub`/`h.mul`/`h.div`) to their exact `f64` runtime fallback name.
+func xaAirH2lGenF64Rt(op any) any {
+	if alEqual(op, "h.add") {
+		return "rt_b_f64_add"
+	} else if alEqual(op, "h.sub") {
+		return "rt_b_f64_sub"
+	} else if alEqual(op, "h.mul") {
+		return "rt_b_f64_mul"
+	} else if alEqual(op, "h.div") {
+		return "rt_b_f64_div"
+	} else {
+		return "rt_b_f64_add"
+	}
+}
+
+// True when any key in `ks` maps to `"f64"` in multi-predecessor inferred map `pk`.
+func xaAirH2lMpHasF64P(ks any, pk any) any {
+	if (ks == nil) {
+		return nil
+	} else if alEqual(xaSbGetVal(alHead(ks), pk), "f64") {
+		return true
+	} else {
+		return xaAirH2lMpHasF64P(alTail(ks), pk)
+	}
+}
+
+// Propagate `"f64"` kinds through generic `h.add`/`h.sub`/`h.mul`/`h.div` after multi-predecessor block-param inference
+// adds new `"f64"` join/loop params (one linear forward pass over `blocks[b..nb)`).
+func xaAirH2lPropGenF64Blks(blocks any, b any, nb any, kmap any) any {
+	if (b >= nb) {
+		return kmap
+	} else {
+		insts := xaAirBlkInsts(alVecRef(blocks, b))
+		return xaAirH2lPropGenF64Blks(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			xaAirH2lPropGenF64Is(insts, 0, alLen(insts), kmap),
+		)
+	}
+}
+
+// Scan instructions `insts[i..n)` of one block, adding `"f64"` to `kmap` for generic binary ops on two `"f64"` operands.
+// local
+func xaAirH2lPropGenF64Is(insts any, i any, n any, kmap any) any {
+	if (i >= n) {
+		return kmap
+	} else {
+		ins := alVecRef(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		dsts := xaAirInstDsts(ins)
+		args := xaAirInstArgs(ins)
+		nk := func() any {
+			if (pairp(dsts) &&
+				(alTail(dsts) == nil) &&
+				(!(xaAirH2lGenF64Lop(op) == nil)) &&
+				pairp(args) &&
+				pairp(alTail(args)) &&
+				(xaSbGetVal(nth(0, alHead(dsts)), kmap) == nil) &&
+				alTruthy(xaAirH2lOpIsKindP(nth(0, args), kmap, "f64")) &&
+				alTruthy(xaAirH2lOpIsKindP(nth(1, args), kmap, "f64"))) {
+				return xaSbPut(nth(0, alHead(dsts)), "f64", kmap)
+			} else {
+				return kmap
+			}
+		}()
+		return xaAirH2lPropGenF64Is(insts, alWrap((i + 1)), n, nk)
+	}
+}
+
+// Lower `rt_ffi_read_i64` / `rt_ffi_read_i64_fx` inline with a dedicated post-load overflow block (`rt_i64_to_val` for
+// BigInt boxing on `ffi-read-i64`; terminal `rt_ffi_err_int_ovf` trap on `ffi-read-i64-fx`), keeping `b-cold` strictly
+// pre-load so loop versioning drops it and C-ABI leaf compilation qualifies both reads.
+func xaAirLEmitFfiI64Read(rtName any, wp any, base any, offv any, vnames any, bCold any, bJoin any, st0 any) any {
+	fxP := alEqual(rtName, "rt_ffi_read_i64_fx")
+	gr := xaAirLEmitFfiAddrGuard(wp, base, offv, nil, bCold, st0)
+	bo := xaAirLEmitFfiBaseOff(nth(1, gr), nth(2, gr), nth(3, gr))
+	raw := xaAirLEmit1(
+		"ffv",
+		"i64",
+		"l.loadx",
+		[]any{
+			[]any{alSym("imm-type"), "i64"},
+			[]any{alSym("var"), nth(0, bo)},
+			[]any{alSym("var"), nth(1, bo)},
+			[]any{alSym("imm-i"), 1},
+			[]any{alSym("imm-i"), 0},
+		},
+		nth(2, bo),
+	)
+	sh := xaAirLEmit1(
+		"ffh",
+		"i64",
+		"l.shl",
+		[]any{[]any{alSym("var"), alHead(raw)}, []any{alSym("imm-i"), 3}},
+		alTail(raw),
+	)
+	chk := xaAirLEmit1(
+		"ffk",
+		"i64",
+		"l.sar",
+		[]any{[]any{alSym("var"), alHead(sh)}, []any{alSym("imm-i"), 3}},
+		alTail(sh),
+	)
+	fits := xaAirLEmit1(
+		"ffq",
+		"b1",
+		"l.eq",
+		[]any{[]any{alSym("var"), alHead(chk)}, []any{alSym("var"), alHead(raw)}},
+		alTail(chk),
+	)
+	bok := xaAirLFreshBlk("ffok_", alTail(fits))
+	bov := xaAirLFreshBlk(
+		func() any { if alTruthy(fxP) { return "ffov_" }; return "ffbg_" }(),
+		alTail(bok),
+	)
+	st1 := xaAirLCloseBlk(
+		xaAirMkTerm(
+			"br",
+			[]any{
+				[]any{alSym("var"), alHead(fits)},
+				[]any{alSym("blk-ref"), alHead(bok), nil},
+				[]any{alSym("blk-ref"), alHead(bov), nil},
+			},
+			nil,
+			nil,
+		),
+		alTail(bov),
+	)
+	fwr := xaAirLEmit1Attrs(
+		"ffx",
+		"val",
+		"l.fix.word",
+		[]any{[]any{alSym("var"), alHead(sh)}},
+		[]any{[]any{"tag0", true}},
+		xaAirLOpenBlk(alHead(bok), nil, nil, st1),
+	)
+	st2 := xaAirLCloseBlk(
+		xaAirMkTerm(
+			"jump",
+			[]any{[]any{alSym("blk-ref"), bJoin, []any{[]any{alSym("var"), alHead(fwr)}}}},
+			nil,
+			nil,
+		),
+		alTail(fwr),
+	)
+	st3 := xaAirLOpenBlk(alHead(bov), nil, []any{"cold"}, st2)
+	stf := func() any {
+		if alTruthy(fxP) {
+			tr := xaAirLEmit1Attrs(
+				"ffo",
+				"val",
+				"call.rt",
+				[]any{[]any{alSym("imm-sym"), "rt_ffi_err_int_ovf"}},
+				[]any{[]any{"cap", "ffi"}},
+				st3,
+			)
+			return xaAirLCloseBlk(
+				xaAirMkTerm("trap", []any{[]any{alSym("imm-sym"), "type"}}, nil, nil),
+				alTail(tr),
+			)
+		} else {
+			br := xaAirLEmit1(
+				"ffb",
+				"val",
+				"call.rt",
+				[]any{[]any{alSym("imm-sym"), "rt_i64_to_val"}, []any{alSym("var"), alHead(raw)}},
+				st3,
+			)
+			return xaAirLCloseBlk(
+				xaAirMkTerm(
+					"jump",
+					[]any{[]any{alSym("blk-ref"), bJoin, []any{[]any{alSym("var"), alHead(br)}}}},
+					nil,
+					nil,
+				),
+				alTail(br),
+			)
+		}
+	}()
+	return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf)
 }
 

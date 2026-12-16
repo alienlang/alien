@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 156 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 164 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4443,6 +4443,107 @@ pub fn xa_air_lower_mod_forms_ext(mod_name: Val, forms0: Val, top_fn_name: Val, 
                 xa_air_ok(xa_air_mk_mod(mn, data, fns, mattrs))
             }
         }
+    }
+}
+
+/// Build hash set of all string names in `names` in O(|names|).
+pub fn xa_air_l_dual_name_set(names: Val, acc: Val) -> Val {
+    if (!pairp(names)) {
+        acc
+    } else {
+        xa_air_l_dual_name_set(tail(names), (if stringp(head(names)) { xa_sb_put(head(names), true, acc) } else { acc }))
+    }
+}
+
+/// Read integer counter for key `k` from map `m` (0 when absent).
+pub fn xa_air_l_dual_cnt_get(m: Val, k: Val) -> Val {
+    let v = xa_sb_get_val(k, m);
+    if v.is_none() {
+        0
+    } else {
+        v
+    }
+}
+
+/// Increment integer counter for key `k` in map `m` by 1.
+pub fn xa_air_l_dual_cnt_inc(m: Val, k: Val) -> Val {
+    xa_sb_put(k, al_wrap((xa_air_l_dual_cnt_get(m, k) + 1)), m)
+}
+
+/// Increment `safe` counters for arguments in `xs` (from index `i`) that are target symbols at indices in map `ps` (O(1) per arg).
+pub fn xa_air_l_dual_count_safe_args(xs: Val, targets: Val, ps: Val, i: Val, safe: Val) -> Val {
+    if (!pairp(xs)) {
+        safe
+    } else {
+        let a = head(xs);
+        let nm = (if (symbolp(a) && (!a.is_none())) { symbol_to_string(a) } else { None });
+        let ns = if (stringp(nm) && al_truthy(&(xa_sb_has_p(nm, targets))) && ps.contains_key(i)) {
+            xa_air_l_dual_cnt_inc(safe, nm)
+        } else {
+            safe
+        };
+        xa_air_l_dual_count_safe_args(tail(xs), targets, ps, al_wrap((i + 1)), ns)
+    }
+}
+
+/// Increment `m` counters for every argument in `xs` that is a symbol in `targets`.
+pub fn xa_air_l_dual_count_all_args(xs: Val, targets: Val, m: Val) -> Val {
+    if (!pairp(xs)) {
+        m
+    } else {
+        let a = head(xs);
+        let nm = (if (symbolp(a) && (!a.is_none())) { symbol_to_string(a) } else { None });
+        xa_air_l_dual_count_all_args(tail(xs), targets, if (stringp(nm) && al_truthy(&(xa_sb_has_p(nm, targets)))) {
+            xa_air_l_dual_cnt_inc(m, nm)
+        } else {
+            m
+        })
+    }
+}
+
+/// Collect pattern variable names from `match` clauses `cs` into `acc`.
+// local
+fn xa_air_l_dual_match_binders(cs: Val, acc: Val) -> Val {
+    if (!pairp(cs)) {
+        acc
+    } else {
+        let c = head(cs);
+        xa_air_l_dual_match_binders(tail(cs), (if pairp(c) { xa_air_l_dual_pat_binders(vec![head(c)], acc) } else { acc }))
+    }
+}
+
+/// Collect identifier symbols appearing in `match` pattern worklist `stk` into `acc`.
+// local
+fn xa_air_l_dual_pat_binders(stk: Val, acc: Val) -> Val {
+    if stk.is_none() {
+        acc
+    } else if pairp(head(stk)) {
+        let p = head(stk);
+        xa_air_l_dual_pat_binders(if (symbolp(head(p)) && (symbol_to_string(head(p)) == "quote")) {
+            tail(stk)
+        } else {
+            xa_air_l_rcc_push_all(tail(p), tail(stk))
+        }, acc)
+    } else if (symbolp(head(stk)) && (!head(stk).is_none())) {
+        let s = symbol_to_string(head(stk));
+        xa_air_l_dual_pat_binders(tail(stk), (if (s == "_") { acc } else { xa_sb_put(s, true, acc) }))
+    } else {
+        xa_air_l_dual_pat_binders(tail(stk), acc)
+    }
+}
+
+/// Collect every name bound by `let`/`let*`/`mv-let`/`bind`/`lambda`/`match` anywhere in `stk` into `acc` in O(|stk|).
+pub fn xa_air_l_dual_collect_binders(stk: Val, acc: Val) -> Val {
+    if stk.is_none() {
+        acc
+    } else if (!pairp(head(stk))) {
+        xa_air_l_dual_collect_binders(tail(stk), acc)
+    } else {
+        let e = head(stk);
+        let h = (if (symbolp(head(e)) && (!head(e).is_none())) { symbol_to_string(head(e)) } else { "" });
+        let acc1 = (if (((h == "let") || (h == "let*") || (h == "mv-let") || (h == "bind") || (h == "lambda")) &&
+            pairp(tail(e))) { xa_air_l_dual_bind_names(nth(1, e), acc) } else { (if ((h == "match") && pairp(tail(e))) { xa_air_l_dual_match_binders(tail(tail(e)), acc) } else { acc }) });
+        xa_air_l_dual_collect_binders(xa_air_l_rcc_push_all(e, tail(stk)), acc1)
     }
 }
 

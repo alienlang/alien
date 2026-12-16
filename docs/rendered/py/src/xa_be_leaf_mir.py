@@ -39,7 +39,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 def xa_be_x64_leaf_flags_may_write_p(ins):
     op = (head(ins) if pairp(ins) else None)
     return al_bool((not (numberp(op) and
-        al_truthy((lambda __xar_k: (True if al_equal(__xar_k, 1) or al_equal(__xar_k, 2) or al_equal(__xar_k, 3) or al_equal(__xar_k, 4) or al_equal(__xar_k, 14) or al_equal(__xar_k, 15) or al_equal(__xar_k, 16) or al_equal(__xar_k, 38) or al_equal(__xar_k, 39) or al_equal(__xar_k, 40) or al_equal(__xar_k, 41) or al_equal(__xar_k, 42) or al_equal(__xar_k, 43) or al_equal(__xar_k, 44) or al_equal(__xar_k, 45) or al_equal(__xar_k, 51) or al_equal(__xar_k, 52) or al_equal(__xar_k, 56) or al_equal(__xar_k, 62) or al_equal(__xar_k, 76) or al_equal(__xar_k, 79) or al_equal(__xar_k, 80) or al_equal(__xar_k, 94) or al_equal(__xar_k, 95) or al_equal(__xar_k, 96) or al_equal(__xar_k, 114) or al_equal(__xar_k, 115) or al_equal(__xar_k, 120) or al_equal(__xar_k, 135) or al_equal(__xar_k, 136) or al_equal(__xar_k, 138) or al_equal(__xar_k, 140) or al_equal(__xar_k, 141) or al_equal(__xar_k, 142) or al_equal(__xar_k, 143) or al_equal(__xar_k, 144) or al_equal(__xar_k, 145) or al_equal(__xar_k, 148) or al_equal(__xar_k, 187) or al_equal(__xar_k, 188) or al_equal(__xar_k, 196) or al_equal(__xar_k, 197) or al_equal(__xar_k, 207) or al_equal(__xar_k, 245) or al_equal(__xar_k, 246) or al_equal(__xar_k, 247) or al_equal(__xar_k, 248) else None))(op)))))
+        al_truthy((lambda __xar_k: (True if al_equal(__xar_k, 1) or al_equal(__xar_k, 2) or al_equal(__xar_k, 3) or al_equal(__xar_k, 4) or al_equal(__xar_k, 14) or al_equal(__xar_k, 15) or al_equal(__xar_k, 16) or al_equal(__xar_k, 38) or al_equal(__xar_k, 39) or al_equal(__xar_k, 40) or al_equal(__xar_k, 41) or al_equal(__xar_k, 42) or al_equal(__xar_k, 43) or al_equal(__xar_k, 44) or al_equal(__xar_k, 45) or al_equal(__xar_k, 51) or al_equal(__xar_k, 52) or al_equal(__xar_k, 56) or al_equal(__xar_k, 62) or al_equal(__xar_k, 76) or al_equal(__xar_k, 79) or al_equal(__xar_k, 80) or al_equal(__xar_k, 94) or al_equal(__xar_k, 95) or al_equal(__xar_k, 96) or al_equal(__xar_k, 114) or al_equal(__xar_k, 115) or al_equal(__xar_k, 120) or al_equal(__xar_k, 135) or al_equal(__xar_k, 136) or al_equal(__xar_k, 138) or al_equal(__xar_k, 140) or al_equal(__xar_k, 141) or al_equal(__xar_k, 142) or al_equal(__xar_k, 143) or al_equal(__xar_k, 144) or al_equal(__xar_k, 145) or al_equal(__xar_k, 148) or al_equal(__xar_k, 187) or al_equal(__xar_k, 188) or al_equal(__xar_k, 196) or al_equal(__xar_k, 197) or al_equal(__xar_k, 207) or al_equal(__xar_k, 245) or al_equal(__xar_k, 246) or al_equal(__xar_k, 247) or al_equal(__xar_k, 248) or al_equal(__xar_k, 261) else None))(op)))))
 
 # May AArch64 MIR instruction ins write OR leave undefined any NZCV bit? Explicit non-writer allowlist (literal
 # opcode names, never a suffix match); `adds-*`, `subs-*`, `cmp-*`, `cmn-*`, `tst-*` (including `tst-bm` and
@@ -521,7 +521,7 @@ def xa_be_leaf_x64_rbp_mem(ins):
     op = (head(ins) if pairp(ins) else None)
     if (not numberp(op)):
         return None
-    elif (al_truthy(xa_be_x64_leaf_in_p(op, [2, 38, 95, 114, 135, 143, 245])) and
+    elif (al_truthy(xa_be_x64_leaf_in_p(op, [2, 38, 95, 114, 135, 143, 245, 261])) and
         al_equal(nth(2, ins), 5)):
         return cons(sym("load"), nth(3, ins))
     elif (al_truthy(xa_be_x64_leaf_in_p(op, [3, 39, 96, 115, 136, 142, 144])) and
@@ -1024,7 +1024,7 @@ def xa_be_leaf_pre_prov_mem_p(ins, isa, pt):
         if al_equal(isa, "x86-64"):
             return (
                 (
-                    (lambda __xar_k: ((lambda a: (pairp(a) and al_eq(head(a), sym("al"))))(pt.get(nth(2, ins))) if al_equal(__xar_k, 2) or al_equal(__xar_k, 38) or al_equal(__xar_k, 135) or al_equal(__xar_k, 143) or al_equal(__xar_k, 245) else ((
+                    (lambda __xar_k: ((lambda a: (pairp(a) and al_eq(head(a), sym("al"))))(pt.get(nth(2, ins))) if al_equal(__xar_k, 2) or al_equal(__xar_k, 38) or al_equal(__xar_k, 135) or al_equal(__xar_k, 143) or al_equal(__xar_k, 245) or al_equal(__xar_k, 261) else ((
                         lambda a, b:
                             (
                                 (pairp(a) and (al_eq(head(a), sym("al")) and (pairp(b) and al_eq(head(b), sym("k"))))) or
@@ -1067,7 +1067,7 @@ def xa_be_leaf_pre_ro_load_p(ins, isa):
         (
             (
                 (
-                    (lambda __xar_k: (True if al_equal(__xar_k, 2) or al_equal(__xar_k, 38) or al_equal(__xar_k, 40) or al_equal(__xar_k, 42) or al_equal(__xar_k, 44) or al_equal(__xar_k, 120) or al_equal(__xar_k, 135) or al_equal(__xar_k, 143) or al_equal(__xar_k, 187) or al_equal(__xar_k, 245) or al_equal(__xar_k, 246) or al_equal(__xar_k, 247) else None))(head(ins))
+                    (lambda __xar_k: (True if al_equal(__xar_k, 2) or al_equal(__xar_k, 38) or al_equal(__xar_k, 40) or al_equal(__xar_k, 42) or al_equal(__xar_k, 44) or al_equal(__xar_k, 120) or al_equal(__xar_k, 135) or al_equal(__xar_k, 143) or al_equal(__xar_k, 187) or al_equal(__xar_k, 245) or al_equal(__xar_k, 246) or al_equal(__xar_k, 247) or al_equal(__xar_k, 261) else None))(head(ins))
                     if (not al_truthy(xa_be_leaf_x64_touches_fp_sp_p(ins)))
                     else None
                 )
@@ -1411,7 +1411,7 @@ def xa_be_x64_leaf_writes_p(ins, r):
             return al_bool(al_num_eq(r, 2))
         elif al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 140) or al_equal(__xar_case_k, 145):
             return al_equal(nth(2, ins), r)
-        elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 183) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 189) or al_equal(__xar_case_k, 207) or al_equal(__xar_case_k, 245) or al_equal(__xar_case_k, 246) or al_equal(__xar_case_k, 247) or al_equal(__xar_case_k, 266):
+        elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 183) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 189) or al_equal(__xar_case_k, 207) or al_equal(__xar_case_k, 245) or al_equal(__xar_case_k, 246) or al_equal(__xar_case_k, 247) or al_equal(__xar_case_k, 261) or al_equal(__xar_case_k, 266):
             return al_equal(nth(1, ins), r)
         else:
             return True
@@ -2250,7 +2250,7 @@ def xa_be_x64_leaf_rdx_kill_p(ins):
         return al_equal(nth(1, ins), 2)
     elif al_truthy(xa_be_x64_leaf_in_p(op, [24, 27, 163])):
         return (al_equal(nth(1, ins), 2) and al_equal(nth(2, ins), 2))
-    elif al_truthy(xa_be_x64_leaf_in_p(op, [1, 2, 14, 38, 56, 69, 77, 135, 143, 245])):
+    elif al_truthy(xa_be_x64_leaf_in_p(op, [1, 2, 14, 38, 56, 69, 77, 135, 143, 245, 261])):
         return (al_equal(nth(1, ins), 2) and al_bool((not al_equal(nth(2, ins), 2))))
     elif al_truthy(xa_be_x64_leaf_in_p(op, [40, 42, 44, 120, 148, 187, 246, 247])):
         return (

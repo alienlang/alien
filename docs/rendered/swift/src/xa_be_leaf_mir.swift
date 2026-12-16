@@ -9,7 +9,7 @@ func xaBeX64LeafFlagsMayWriteP(_ ins: Any?) -> Any? {
     return !(numberp(op) &&
         ({
             switch op {
-            case 1, 2, 3, 4, 14, 15, 16, 38, 39, 40, 41, 42, 43, 44, 45, 51, 52, 56, 62, 76, 79, 80, 94, 95, 96, 114, 115, 120, 135, 136, 138, 140, 141, 142, 143, 144, 145, 148, 187, 188, 196, 197, 207, 245, 246, 247, 248:
+            case 1, 2, 3, 4, 14, 15, 16, 38, 39, 40, 41, 42, 43, 44, 45, 51, 52, 56, 62, 76, 79, 80, 94, 95, 96, 114, 115, 120, 135, 136, 138, 140, 141, 142, 143, 144, 145, 148, 187, 188, 196, 197, 207, 245, 246, 247, 248, 261:
                 return true
             default:
                 return nil
@@ -441,7 +441,7 @@ func xaBeLeafX64RbpMem(_ ins: Any?) -> Any? {
     let op = (pairp(ins) ? ins.0 : nil)
     if !numberp(op) {
         return nil
-    } else if ((xaBeX64LeafInP(op, [2, 38, 95, 114, 135, 143, 245])) != nil && nth(2, ins) == 5) {
+    } else if ((xaBeX64LeafInP(op, [2, 38, 95, 114, 135, 143, 245, 261])) != nil && nth(2, ins) == 5) {
         return ("load", nth(3, ins))
     } else if ((xaBeX64LeafInP(op, [3, 39, 96, 115, 136, 142, 144])) != nil && nth(1, ins) == 5) {
         return ("store", nth(2, ins))
@@ -990,7 +990,7 @@ func xaBeLeafPreProvMemP(_ ins: Any?, _ isa: Any?, _ pt: Any?) -> Any? {
                 !(xaBeLeafX64TouchesFpSpP(ins) != nil) &&
                 ({
                     switch op {
-                    case 2, 38, 135, 143, 245:
+                    case 2, 38, 135, 143, 245, 261:
                         let a = pt[nth(2, ins)]
                         return (pairp(a) && a.0 == "al")
                     case 40, 42, 44, 120, 187, 246, 247:
@@ -1044,7 +1044,7 @@ func xaBeLeafPreRoLoadP(_ ins: Any?, _ isa: Any?) -> Any? {
                     !(xaBeLeafX64TouchesFpSpP(ins) != nil) &&
                     ({
                         switch ins.0 {
-                        case 2, 38, 40, 42, 44, 120, 135, 143, 187, 245, 246, 247:
+                        case 2, 38, 40, 42, 44, 120, 135, 143, 187, 245, 246, 247, 261:
                             return true
                         default:
                             return nil
@@ -1318,7 +1318,7 @@ func xaBeX64LeafWritesP(_ ins: Any?, _ r: Any?) -> Any? {
             return r == 2
         case 76, 140, 145:
             return nth(2, ins) == r
-        case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 77, 78, 80, 120, 135, 137, 138, 139, 141, 143, 148, 163, 183, 187, 189, 207, 245, 246, 247, 266:
+        case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 77, 78, 80, 120, 135, 137, 138, 139, 141, 143, 148, 163, 183, 187, 189, 207, 245, 246, 247, 261, 266:
             return nth(1, ins) == r
         default:
             return true
@@ -2181,7 +2181,7 @@ func xaBeX64LeafRdxKillP(_ ins: Any?) -> Any? {
         return nth(1, ins) == 2
     } else if (xaBeX64LeafInP(op, [24, 27, 163])) != nil {
         return (nth(1, ins) == 2 && nth(2, ins) == 2)
-    } else if (xaBeX64LeafInP(op, [1, 2, 14, 38, 56, 69, 77, 135, 143, 245])) != nil {
+    } else if (xaBeX64LeafInP(op, [1, 2, 14, 38, 56, 69, 77, 135, 143, 245, 261])) != nil {
         return (nth(1, ins) == 2 && !(nth(2, ins) == 2))
     } else if (xaBeX64LeafInP(op, [40, 42, 44, 120, 148, 187, 246, 247])) != nil {
         return (nth(1, ins) == 2 && !(nth(2, ins) == 2) && !(nth(3, ins) == 2))

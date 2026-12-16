@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 232 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 233 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4085,24 +4085,46 @@ def xa_x64_media_leaf_ir(fname):
     else:
         raise RuntimeError(("xa-x64-media-leaf-ir: unknown x64-hw-leaf " + fname))
 
-# Shift every numeric local label (0=label, 5=jcc, 7=jmp) in a media leaf IR by `base` so labels stay unique across chunks.
+# Validate numeric local label `n` lies inside `[0, lim)` for `x64-hw-leaf` `fname` and shift by `base`.
 # local
-def xa_md_rebase_lbls(ir, base, acc):
+def xa_md_rebase_num(n, base, lim, fname):
+    if ((n < 0) or (n >= lim)):
+        raise RuntimeError(("xa-x64-compile-media-leaf: label " + (str(n) + (" out of reserved range in " + fname))))
+    else:
+        return al_wrap((base + n))
+
+# Shift every numeric local label (0=label, 5=jcc, 6=jcc-s, 7=jmp, 8=jmp-s, 9=call) in a media leaf IR by `base`,
+# rejecting out-of-range numeric labels (`[0, lim)`) and duplicate label definitions inside the leaf.
+def xa_md_rebase_lbls(ir, base, lim, fname, seen, acc):
     if (ir is None):
         return reverse(acc)
     else:
         ins = head(ir)
         op = head(ins)
-        ni = ([op, al_wrap((base + nth(1, ins)))] if ((al_num_eq(op, 0) or al_num_eq(op, 7)) and numberp(nth(1, ins))) else ([op, nth(1, ins), al_wrap((base + nth(2, ins)))] if (al_num_eq(op, 5) and numberp(nth(2, ins))) else ins))
-        return xa_md_rebase_lbls(tail(ir), base, cons(ni, acc))
+        seen1 = (
+            (
+                lambda lbl:
+                    (
+                        raise_err(("xa-x64-compile-media-leaf: duplicate label " + (str(lbl) + (" in " + fname))))
+                        if ((not (seen is None)) and (lbl in seen))
+                        else map_put(({} if (seen is None) else seen), lbl, True)
+                    )
+            )(nth(1, ins))
+            if al_num_eq(op, 0)
+            else seen
+        )
+        ni = ([op, xa_md_rebase_num(nth(1, ins), base, lim, fname)] if ((al_num_eq(op, 0) or al_num_eq(op, 7) or al_num_eq(op, 8) or al_num_eq(op, 9)) and
+            numberp(nth(1, ins))) else ([op, nth(1, ins), xa_md_rebase_num(nth(2, ins), base, lim, fname)] if ((al_num_eq(op, 5) or al_num_eq(op, 6)) and numberp(nth(2, ins))) else ins))
+        return xa_md_rebase_lbls(tail(ir), base, lim, fname, seen1, cons(ni, acc))
 
 # Compile one `x64-hw-leaf` media routine, reserving 2048 unique numeric labels in `cmod` so XAO and .o bundles never collide.
 def xa_x64_compile_media_leaf(fname, cmod):
-    bl = xa_be_x64_reserve_blk_lbls(2048, cmod)
+    lim = 2048
+    bl = xa_be_x64_reserve_blk_lbls(lim, cmod)
     base = head(bl)
     cmod2 = tail(bl)
     cmod3 = (xa_r5x_vp8_p4_shuf_data(cmod2) if al_equal(fname, "rt_r5_vp8_lpf_hw") else cmod2)
-    ir = xa_md_rebase_lbls(xa_x64_media_leaf_ir(fname), base, None)
+    ir = xa_md_rebase_lbls(xa_x64_media_leaf_ir(fname), base, lim, fname, {}, None)
     return xa_air_ok([ir, cmod3, [0, 0, 0, sym("fast"), [None, 0, True, 0]]])
 
 # Emit one 4-round Intel SHA-NI SHA-1 group g (0..19) with interleaved message-schedule expansion onto reversed acc.

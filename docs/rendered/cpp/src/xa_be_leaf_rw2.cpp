@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 300 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 308 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -530,6 +530,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_be_leaf_rw_box_insts(auto ref, auto bn, auto is);
 [[nodiscard]] AlVal xa_be_leaf_rw_del_insts(auto ref, auto bn, auto is);
 [[nodiscard]] AlVal xa_be_leaf_rw_f64_retype(auto ref, auto ks);
+[[nodiscard]] AlVal xa_be_leaf_rw_f64_cl_add_blks(auto bs, auto bset);
 [[nodiscard]] AlVal xa_be_leaf_rw_f64_tx_with(auto ref, auto fpend, auto rule, auto inc_f64s);
 [[nodiscard]] AlVal xa_be_leaf_rw_adm_sub_p(auto adm, auto adm1, auto ks);
 [[nodiscard]] AlVal xa_be_leaf_rw_f64_live(auto ref, auto ks);
@@ -3039,6 +3040,159 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
+/// Build hash set of `qs` and deduplicated set of blocks in `useb` across `qs` in O(Q + sum |useb[q]|).
+// local
+[[nodiscard]] AlVal xa_be_leaf_rw_f64_cl_prep(auto useb, auto qs, auto qset, auto bset) {
+  if (al_is_null(qs)) {
+    return al_cons(qset, bset);
+  } else {
+    const auto bm = al_get(useb, al_head(qs));
+    return xa_be_leaf_rw_f64_cl_prep(
+      useb,
+      al_tail(qs),
+      al_put(qset, al_head(qs), true),
+      xa_be_leaf_rw_f64_cl_add_blks(
+        al_if(al_is_map(bm), [&]() { return al_map_keys(bm); }, [&]() { return bm; }),
+        bset
+      )
+    );
+  }
+}
+
+/// Insert block names `bs` into deduplicated hash set `bset`.
+// local
+[[nodiscard]] AlVal xa_be_leaf_rw_f64_cl_add_blks(auto bs, auto bset) {
+  if (al_is_null(bs)) {
+    return bset;
+  } else {
+    return xa_be_leaf_rw_f64_cl_add_blks(
+      al_tail(bs),
+      al_if(al_has(bset, al_head(bs)), [&]() { return bset; }, [&]() { return al_put(bset, al_head(bs), true); })
+    );
+  }
+}
+
+/// True when operand `op` is a variable present in hash set `qset`.
+// local
+[[nodiscard]] AlVal xa_be_leaf_rw_f64_op_in_p(auto op, auto qset) {
+  return (al_is_pair(op) &&
+    al_eq(al_head(op), al_sym("var")) &&
+    al_has(qset, al_nth(int64_t{1}, op)));
+}
+
+/// True when any operand in `ops` is a variable present in `qset`.
+// local
+[[nodiscard]] AlVal xa_be_leaf_rw_f64_any_in_p(auto ops, auto qset) {
+  if (al_is_null(ops)) {
+    return nullptr;
+  } else if (al_truthy(xa_be_leaf_rw_f64_op_in_p(al_head(ops), qset))) {
+    return true;
+  } else {
+    return xa_be_leaf_rw_f64_any_in_p(al_tail(ops), qset);
+  }
+}
+
+/// True when instruction `i` keeps no forbidden old-`val` read of any carrier in `qset` (admitting raw `f64` value
+/// operands of `l.store`/`l.storex` and `rt_ffi_write_f{32,64}_u`, never base pointers or `l.val.bits`/`h.refine`/`l.load`).
+// local
+[[nodiscard]] AlVal xa_be_leaf_rw_f64_inst_ok_p(auto i, auto qset) {
+  const auto o = xa_be_leaf_rw_op(i);
+  const auto as = xa_air_inst_args(i);
+  if (al_equal(o, "l.val.bits") ||
+    al_equal(o, "h.refine") ||
+    al_equal(o, "l.load") ||
+    al_equal(o, "l.loadx")) {
+    return (!(al_truthy(xa_be_leaf_rw_f64_any_in_p(as, qset))));
+  } else if (al_equal(o, "l.store")) {
+    return al_or(
+      (!(al_truthy(xa_be_leaf_rw_f64_any_in_p(as, qset)))),
+      [&]() -> AlVal {
+        return al_and(
+          (xa_list_len(as) == int64_t{4}),
+          [&]() -> AlVal {
+            return al_and(
+              xa_be_leaf_op_ty_p(al_nth(int64_t{0}, as), "f64"),
+              [&]() -> AlVal {
+                return (!(al_truthy(xa_be_leaf_rw_f64_op_in_p(al_nth(int64_t{1}, as), qset))));
+              }
+            );
+          }
+        );
+      }
+    );
+  } else if (al_equal(o, "l.storex")) {
+    return al_or(
+      (!(al_truthy(xa_be_leaf_rw_f64_any_in_p(as, qset)))),
+      [&]() -> AlVal {
+        return al_and(
+          (xa_list_len(as) == int64_t{6}),
+          [&]() -> AlVal {
+            return al_and(
+              xa_be_leaf_op_ty_p(al_nth(int64_t{0}, as), "f64"),
+              [&]() -> AlVal {
+                return ((!(al_truthy(xa_be_leaf_rw_f64_op_in_p(al_nth(int64_t{1}, as), qset)))) &&
+                  (!(al_truthy(xa_be_leaf_rw_f64_op_in_p(al_nth(int64_t{2}, as), qset)))));
+              }
+            );
+          }
+        );
+      }
+    );
+  } else if (al_equal(o, "call.rt")) {
+    return al_or(
+      (!(al_truthy(xa_be_leaf_rw_f64_any_in_p(as, qset)))),
+      [&]() -> AlVal {
+        return [&]() -> AlVal {
+          const auto rs = xa_be_leaf_rw_rt_sym(i);
+          return ((al_equal(rs, "rt_ffi_write_f64_u") || al_equal(rs, "rt_ffi_write_f32_u")) &&
+            (xa_list_len(as) == int64_t{4}) &&
+            (!(al_truthy(xa_be_leaf_rw_f64_op_in_p(al_nth(int64_t{1}, as), qset)))) &&
+            (!(al_truthy(xa_be_leaf_rw_f64_op_in_p(al_nth(int64_t{2}, as), qset)))));
+        }();
+      }
+    );
+  } else {
+    return true;
+  }
+}
+
+/// Scan instructions `is` of one block once in O(|is|).
+// local
+[[nodiscard]] AlVal xa_be_leaf_rw_f64_is_ok_p(auto is, auto qset) {
+  if (al_is_null(is)) {
+    return true;
+  } else if (!(al_truthy(xa_be_leaf_rw_f64_inst_ok_p(al_head(is), qset)))) {
+    return nullptr;
+  } else {
+    return xa_be_leaf_rw_f64_is_ok_p(al_tail(is), qset);
+  }
+}
+
+/// Scan each deduplicated block in `bs` once in O(sum_{b in bs} |insts(b)|).
+// local
+[[nodiscard]] AlVal xa_be_leaf_rw_f64_bs_ok_p(auto ref, auto bs, auto qset) {
+  if (al_is_null(bs)) {
+    return true;
+  } else if (!(al_truthy(xa_be_leaf_rw_f64_is_ok_p(
+    xa_be_leaf_rb_insts(xa_be_leaf_rw_blk(ref, al_head(bs))),
+    qset
+  )))) {
+    return nullptr;
+  } else {
+    return xa_be_leaf_rw_f64_bs_ok_p(ref, al_tail(bs), qset);
+  }
+}
+
+/// True when no retyped `raw-f64` carrier in `qs` keeps an old-`val` read, in O(Q + sum_{b in bset} |insts(b)|).
+[[nodiscard]] AlVal xa_be_leaf_rw_f64_closure_empty_p(auto ref, auto qs) {
+  if (al_is_null(qs)) {
+    return true;
+  } else {
+    const auto p = xa_be_leaf_rw_f64_cl_prep(al_get(ref, "useb"), qs, AlMap{}, AlMap{});
+    return xa_be_leaf_rw_f64_bs_ok_p(ref, al_map_keys(al_tail(p)), al_head(p));
+  }
+}
+
 /// Joint `raw-f64` R11 batch over the pending `f64` parameters FP (or, with FP empty, a pure R5f transaction) together
 /// with every fresh box and every value they promote: fold the provenance-true checks, remove the false-edge blocks
 /// under (a), require the whole use closure to be admitted, then apply; all-or-nothing. The admission is recomputed on
@@ -3072,7 +3226,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       return al_sym("fail");
     } else {
       const auto r2 = xa_be_leaf_rw_f64_apply(r1, adm1, trues1, xa_be_leaf_rw_boxes_opt(r1, inc_f64s), rule);
-      if ((!(al_truthy(xa_be_leaf_rw_closure_empty_p(r2, xa_be_leaf_rw_f64_live(r2, al_map_keys(adm1)))))) ||
+      if ((!(al_truthy(xa_be_leaf_rw_f64_closure_empty_p(r2, xa_be_leaf_rw_f64_live(r2, al_map_keys(adm1)))))) ||
         (!(al_truthy(xa_be_leaf_rw_boxes_gone_p(r2, boxes))))) {
         return al_sym("fail");
       } else {

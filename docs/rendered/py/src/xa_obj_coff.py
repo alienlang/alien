@@ -1553,7 +1553,7 @@ def xa_be_x64_leaf_pure_def_p(ins, r):
         return None
     elif al_truthy(xa_be_x64_leaf_in_p(op, [4, 16, 80])):
         return True
-    elif al_truthy(xa_be_x64_leaf_in_p(op, [1, 2, 14, 38, 56, 77, 135, 143, 245])):
+    elif al_truthy(xa_be_x64_leaf_in_p(op, [1, 2, 14, 38, 56, 77, 135, 143, 245, 261])):
         return al_bool((not al_equal(nth(2, ins), r)))
     elif al_truthy(xa_be_x64_leaf_in_p(op, [40, 42, 44, 120, 148, 187, 246, 247])):
         return (al_bool((not al_equal(nth(2, ins), r))) and al_bool((not al_equal(nth(3, ins), r))))

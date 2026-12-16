@@ -1845,7 +1845,7 @@ xa_be_x64_leaf_pure_def_p(Ins, R) ->
             true -> nil;
             false -> case al_truthy(xa_be_x64_leaf_in_p(Op, [4, 16, 80])) of
                 true -> true;
-                false -> case al_truthy(xa_be_x64_leaf_in_p(Op, [1, 2, 14, 38, 56, 77, 135, 143, 245])) of
+                false -> case al_truthy(xa_be_x64_leaf_in_p(Op, [1, 2, 14, 38, 56, 77, 135, 143, 245, 261])) of
                     true -> (not (al_nth(2, Ins) =:= R));
                     false -> case al_truthy(xa_be_x64_leaf_in_p(Op, [40, 42, 44, 120, 148, 187, 246, 247])) of
                         true -> ((not (al_nth(2, Ins) =:= R)) andalso (not (al_nth(3, Ins) =:= R)));
