@@ -1941,6 +1941,11 @@ func xctRtKind(name string) any {
 	} else if (alEqual(name, "rt_b_bytes_hkdf_sha256_expand") ||
 		alEqual(name, "rt_b_bytes_hkdf_sha256_expand_label")) {
 		return "hkdf"
+	} else if (alEqual(name, "rt_b_bytes_hmac_sha384_init") ||
+		alEqual(name, "rt_b_bytes_hmac_sha384_mac") ||
+		alEqual(name, "rt_b_bytes_aes128_ccm_star_seal") ||
+		alEqual(name, "rt_b_bytes_aes128_ccm_star_open")) {
+		return "wl-crypto"
 	} else if alEqual(name, "rt_b_bytes_sha256_from_midstate") {
 		return "sha256-mid"
 	} else if (alEqual(name, "rt_b_bytes_blake2b") || alEqual(name, "rt_b_bytes_blake2b_param")) {

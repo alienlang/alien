@@ -1375,6 +1375,7 @@ private fun xavAmirRtArityBLo(nm: String, c5: Long): Long {
                     nm == "rt_b_bytes_sha384" ||
                     nm == "rt_b_bytes_sha1" ||
                     nm == "rt_b_bytes_hmac_sha256_init" ||
+                    nm == "rt_b_bytes_hmac_sha384_init" ||
                     nm == "rt_b_bytes_sha256_midstate" ||
                     nm == "rt_b_bytes_keccak_f1600_4x") -> {
                     return 1L
@@ -1398,7 +1399,8 @@ private fun xavAmirRtArityBLo(nm: String, c5: Long): Long {
                     nm == "rt_b_bytes_aes128_ecb_decrypt_block" ||
                     nm == "rt_b_bytes_aes256_ecb_decrypt_block" ||
                     nm == "rt_b_bytes_hmac_sha1" ||
-                    nm == "rt_b_bytes_hmac_sha256_mac") -> {
+                    nm == "rt_b_bytes_hmac_sha256_mac" ||
+                    nm == "rt_b_bytes_hmac_sha384_mac") -> {
                     return 2L
                 }
                 (nm == "rt_b_bytes_patch_u32" ||
@@ -1444,7 +1446,10 @@ private fun xavAmirRtArityBLo(nm: String, c5: Long): Long {
                     nm == "rt_b_bytes_hkdf_sha256_expand_label") -> {
                     return 4L
                 }
-                (nm == "rt_b_bytes_blake2b_param" || nm == "rt_b_bytes_sha256_from_midstate") -> {
+                (nm == "rt_b_bytes_blake2b_param" ||
+                    nm == "rt_b_bytes_sha256_from_midstate" ||
+                    nm == "rt_b_bytes_aes128_ccm_star_seal" ||
+                    nm == "rt_b_bytes_aes128_ccm_star_open") -> {
                     return 5L
                 }
                 else -> {

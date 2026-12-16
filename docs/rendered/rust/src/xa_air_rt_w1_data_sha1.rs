@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 13 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 17 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -915,273 +915,208 @@ fn xa_air_rt_w1d_aes_dec_planes_routine() -> Val {
             vec![sym("load"), sym("i64"), sym("pl"), 56],
             vec![sym("load"), sym("i64"), sym("rkp"), vec![sym("+"), sym("top"), 56]]
         ]
-    ], vec![sym("while"), vec![sym(">="), sym("r"), 0], vec![sym("let*"), vec![
-        vec![sym("ro"), sym("i64"), vec![sym("shl"), sym("r"), 6]],
-        vec![sym("q0"), sym("i64"), xa_air_rt_w1d_aes_isr(vec![sym("load"), sym("i64"), sym("pl"), 0])],
-        vec![sym("q1"), sym("i64"), xa_air_rt_w1d_aes_isr(vec![sym("load"), sym("i64"), sym("pl"), 8])],
-        vec![sym("q2"), sym("i64"), xa_air_rt_w1d_aes_isr(vec![sym("load"), sym("i64"), sym("pl"), 16])],
-        vec![sym("q3"), sym("i64"), xa_air_rt_w1d_aes_isr(vec![sym("load"), sym("i64"), sym("pl"), 24])],
-        vec![sym("q4"), sym("i64"), xa_air_rt_w1d_aes_isr(vec![sym("load"), sym("i64"), sym("pl"), 32])],
-        vec![sym("q5"), sym("i64"), xa_air_rt_w1d_aes_isr(vec![sym("load"), sym("i64"), sym("pl"), 40])],
-        vec![sym("q6"), sym("i64"), xa_air_rt_w1d_aes_isr(vec![sym("load"), sym("i64"), sym("pl"), 48])],
-        vec![sym("q7"), sym("i64"), xa_air_rt_w1d_aes_isr(vec![sym("load"), sym("i64"), sym("pl"), 56])]
-    ], vec![
-        sym("store"),
-        sym("i64"),
-        sym("pl"),
-        0,
-        vec![sym("xor"), vec![sym("xor"), sym("q7"), sym("q5")], vec![sym("xor"), sym("q2"), -1]]
-    ], vec![
-        sym("store"),
-        sym("i64"),
-        sym("pl"),
-        8,
-        vec![sym("xor"), vec![sym("xor"), sym("q0"), sym("q6")], sym("q3")]
-    ], vec![
-        sym("store"),
-        sym("i64"),
-        sym("pl"),
-        16,
-        vec![sym("xor"), vec![sym("xor"), sym("q1"), sym("q7")], vec![sym("xor"), sym("q4"), -1]]
-    ], vec![
-        sym("store"),
-        sym("i64"),
-        sym("pl"),
-        24,
-        vec![sym("xor"), vec![sym("xor"), sym("q2"), sym("q0")], sym("q5")]
-    ], vec![
-        sym("store"),
-        sym("i64"),
-        sym("pl"),
-        32,
-        vec![sym("xor"), vec![sym("xor"), sym("q3"), sym("q1")], sym("q6")]
-    ], vec![
-        sym("store"),
-        sym("i64"),
-        sym("pl"),
-        40,
-        vec![sym("xor"), vec![sym("xor"), sym("q4"), sym("q2")], sym("q7")]
-    ], vec![
-        sym("store"),
-        sym("i64"),
-        sym("pl"),
-        48,
-        vec![sym("xor"), vec![sym("xor"), sym("q5"), sym("q3")], sym("q0")]
-    ], vec![
-        sym("store"),
-        sym("i64"),
-        sym("pl"),
-        56,
-        vec![sym("xor"), vec![sym("xor"), sym("q6"), sym("q4")], sym("q1")]
-    ], vec![sym("call-void"), "rt_w1d_aes_bp_sbox_planes", sym("pl"), -1], vec![
+    ], vec![sym("while"), vec![sym(">="), sym("r"), 0], vec![
         sym("let*"),
+        cons(
+            vec![sym("ro"), sym("i64"), vec![sym("shl"), sym("r"), 6]],
+            xa_air_rt_w1d_aes_plane_binds("q", 1, 0, None)
+        ),
         vec![
-            vec![sym("s0"), sym("i64"), vec![sym("load"), sym("i64"), sym("pl"), 0]],
-            vec![sym("s1"), sym("i64"), vec![sym("load"), sym("i64"), sym("pl"), 8]],
-            vec![sym("s2"), sym("i64"), vec![sym("load"), sym("i64"), sym("pl"), 16]],
-            vec![sym("s3"), sym("i64"), vec![sym("load"), sym("i64"), sym("pl"), 24]],
-            vec![sym("s4"), sym("i64"), vec![sym("load"), sym("i64"), sym("pl"), 32]],
-            vec![sym("s5"), sym("i64"), vec![sym("load"), sym("i64"), sym("pl"), 40]],
-            vec![sym("s6"), sym("i64"), vec![sym("load"), sym("i64"), sym("pl"), 48]],
-            vec![sym("s7"), sym("i64"), vec![sym("load"), sym("i64"), sym("pl"), 56]],
-            vec![
-                sym("c0"),
-                sym("i64"),
-                vec![
-                    sym("xor"),
-                    vec![sym("xor"), vec![sym("xor"), sym("s7"), sym("s5")], vec![sym("xor"), sym("s2"), -1]],
-                    vec![sym("load"), sym("i64"), sym("rkp"), sym("ro")]
-                ]
-            ],
-            vec![
-                sym("c1"),
-                sym("i64"),
-                vec![
-                    sym("xor"),
-                    vec![sym("xor"), vec![sym("xor"), sym("s0"), sym("s6")], sym("s3")],
-                    vec![sym("load"), sym("i64"), sym("rkp"), vec![sym("+"), sym("ro"), 8]]
-                ]
-            ],
-            vec![
-                sym("c2"),
-                sym("i64"),
-                vec![
-                    sym("xor"),
-                    vec![sym("xor"), vec![sym("xor"), sym("s1"), sym("s7")], vec![sym("xor"), sym("s4"), -1]],
-                    vec![sym("load"), sym("i64"), sym("rkp"), vec![sym("+"), sym("ro"), 16]]
-                ]
-            ],
-            vec![
-                sym("c3"),
-                sym("i64"),
-                vec![
-                    sym("xor"),
-                    vec![sym("xor"), vec![sym("xor"), sym("s2"), sym("s0")], sym("s5")],
-                    vec![sym("load"), sym("i64"), sym("rkp"), vec![sym("+"), sym("ro"), 24]]
-                ]
-            ],
-            vec![
-                sym("c4"),
-                sym("i64"),
-                vec![
-                    sym("xor"),
-                    vec![sym("xor"), vec![sym("xor"), sym("s3"), sym("s1")], sym("s6")],
-                    vec![sym("load"), sym("i64"), sym("rkp"), vec![sym("+"), sym("ro"), 32]]
-                ]
-            ],
-            vec![
-                sym("c5"),
-                sym("i64"),
-                vec![
-                    sym("xor"),
-                    vec![sym("xor"), vec![sym("xor"), sym("s4"), sym("s2")], sym("s7")],
-                    vec![sym("load"), sym("i64"), sym("rkp"), vec![sym("+"), sym("ro"), 40]]
-                ]
-            ],
-            vec![
-                sym("c6"),
-                sym("i64"),
-                vec![
-                    sym("xor"),
-                    vec![sym("xor"), vec![sym("xor"), sym("s5"), sym("s3")], sym("s0")],
-                    vec![sym("load"), sym("i64"), sym("rkp"), vec![sym("+"), sym("ro"), 48]]
-                ]
-            ],
-            vec![
-                sym("c7"),
-                sym("i64"),
-                vec![
-                    sym("xor"),
-                    vec![sym("xor"), vec![sym("xor"), sym("s6"), sym("s4")], sym("s1")],
-                    vec![sym("load"), sym("i64"), sym("rkp"), vec![sym("+"), sym("ro"), 56]]
-                ]
-            ]
+            sym("store"),
+            sym("i64"),
+            sym("pl"),
+            0,
+            vec![sym("xor"), vec![sym("xor"), sym("q7"), sym("q5")], vec![sym("xor"), sym("q2"), -1]]
         ],
         vec![
-            sym("if"),
-            vec![sym(">"), sym("r"), 0],
+            sym("store"),
+            sym("i64"),
+            sym("pl"),
+            8,
+            vec![sym("xor"), vec![sym("xor"), sym("q0"), sym("q6")], sym("q3")]
+        ],
+        vec![
+            sym("store"),
+            sym("i64"),
+            sym("pl"),
+            16,
+            vec![sym("xor"), vec![sym("xor"), sym("q1"), sym("q7")], vec![sym("xor"), sym("q4"), -1]]
+        ],
+        vec![
+            sym("store"),
+            sym("i64"),
+            sym("pl"),
+            24,
+            vec![sym("xor"), vec![sym("xor"), sym("q2"), sym("q0")], sym("q5")]
+        ],
+        vec![
+            sym("store"),
+            sym("i64"),
+            sym("pl"),
+            32,
+            vec![sym("xor"), vec![sym("xor"), sym("q3"), sym("q1")], sym("q6")]
+        ],
+        vec![
+            sym("store"),
+            sym("i64"),
+            sym("pl"),
+            40,
+            vec![sym("xor"), vec![sym("xor"), sym("q4"), sym("q2")], sym("q7")]
+        ],
+        vec![
+            sym("store"),
+            sym("i64"),
+            sym("pl"),
+            48,
+            vec![sym("xor"), vec![sym("xor"), sym("q5"), sym("q3")], sym("q0")]
+        ],
+        vec![
+            sym("store"),
+            sym("i64"),
+            sym("pl"),
+            56,
+            vec![sym("xor"), vec![sym("xor"), sym("q6"), sym("q4")], sym("q1")]
+        ],
+        vec![sym("call-void"), "rt_w1d_aes_bp_sbox_planes", sym("pl"), -1],
+        vec![
+            sym("let*"),
             vec![
-                sym("let*"),
+                vec![sym("s0"), sym("i64"), vec![sym("load"), sym("i64"), sym("pl"), 0]],
+                vec![sym("s1"), sym("i64"), vec![sym("load"), sym("i64"), sym("pl"), 8]],
+                vec![sym("s2"), sym("i64"), vec![sym("load"), sym("i64"), sym("pl"), 16]],
+                vec![sym("s3"), sym("i64"), vec![sym("load"), sym("i64"), sym("pl"), 24]],
+                vec![sym("s4"), sym("i64"), vec![sym("load"), sym("i64"), sym("pl"), 32]],
+                vec![sym("s5"), sym("i64"), vec![sym("load"), sym("i64"), sym("pl"), 40]],
+                vec![sym("s6"), sym("i64"), vec![sym("load"), sym("i64"), sym("pl"), 48]],
+                vec![sym("s7"), sym("i64"), vec![sym("load"), sym("i64"), sym("pl"), 56]],
                 vec![
-                    vec![sym("d0"), sym("i64"), vec![sym("xor"), sym("c0"), xa_air_rt_w1d_aes_rr2(sym("c0"))]],
-                    vec![sym("d1"), sym("i64"), vec![sym("xor"), sym("c1"), xa_air_rt_w1d_aes_rr2(sym("c1"))]],
-                    vec![sym("d2"), sym("i64"), vec![sym("xor"), sym("c2"), xa_air_rt_w1d_aes_rr2(sym("c2"))]],
-                    vec![sym("d3"), sym("i64"), vec![sym("xor"), sym("c3"), xa_air_rt_w1d_aes_rr2(sym("c3"))]],
-                    vec![sym("d4"), sym("i64"), vec![sym("xor"), sym("c4"), xa_air_rt_w1d_aes_rr2(sym("c4"))]],
-                    vec![sym("d5"), sym("i64"), vec![sym("xor"), sym("c5"), xa_air_rt_w1d_aes_rr2(sym("c5"))]],
-                    vec![sym("d6"), sym("i64"), vec![sym("xor"), sym("c6"), xa_air_rt_w1d_aes_rr2(sym("c6"))]],
-                    vec![sym("d7"), sym("i64"), vec![sym("xor"), sym("c7"), xa_air_rt_w1d_aes_rr2(sym("c7"))]],
-                    vec![sym("b0"), sym("i64"), vec![sym("xor"), sym("c0"), sym("d6")]],
-                    vec![sym("b1"), sym("i64"), vec![sym("xor"), sym("c1"), vec![sym("xor"), sym("d7"), sym("d6")]]],
-                    vec![sym("b2"), sym("i64"), vec![sym("xor"), sym("c2"), vec![sym("xor"), sym("d0"), sym("d7")]]],
-                    vec![sym("b3"), sym("i64"), vec![sym("xor"), sym("c3"), vec![sym("xor"), sym("d1"), sym("d6")]]],
-                    vec![
-                        sym("b4"),
-                        sym("i64"),
-                        vec![sym("xor"), sym("c4"), vec![sym("xor"), vec![sym("xor"), sym("d2"), sym("d7")], sym("d6")]]
-                    ],
-                    vec![sym("b5"), sym("i64"), vec![sym("xor"), sym("c5"), vec![sym("xor"), sym("d3"), sym("d7")]]],
-                    vec![sym("b6"), sym("i64"), vec![sym("xor"), sym("c6"), sym("d4")]],
-                    vec![sym("b7"), sym("i64"), vec![sym("xor"), sym("c7"), sym("d5")]],
-                    vec![sym("v0"), sym("i64"), xa_air_rt_w1d_aes_rr1(sym("b0"))],
-                    vec![sym("v1"), sym("i64"), xa_air_rt_w1d_aes_rr1(sym("b1"))],
-                    vec![sym("v2"), sym("i64"), xa_air_rt_w1d_aes_rr1(sym("b2"))],
-                    vec![sym("v3"), sym("i64"), xa_air_rt_w1d_aes_rr1(sym("b3"))],
-                    vec![sym("v4"), sym("i64"), xa_air_rt_w1d_aes_rr1(sym("b4"))],
-                    vec![sym("v5"), sym("i64"), xa_air_rt_w1d_aes_rr1(sym("b5"))],
-                    vec![sym("v6"), sym("i64"), xa_air_rt_w1d_aes_rr1(sym("b6"))],
-                    vec![sym("v7"), sym("i64"), xa_air_rt_w1d_aes_rr1(sym("b7"))],
-                    vec![sym("t0"), sym("i64"), vec![sym("xor"), sym("b0"), sym("v0")]],
-                    vec![sym("t1"), sym("i64"), vec![sym("xor"), sym("b1"), sym("v1")]],
-                    vec![sym("t2"), sym("i64"), vec![sym("xor"), sym("b2"), sym("v2")]],
-                    vec![sym("t3"), sym("i64"), vec![sym("xor"), sym("b3"), sym("v3")]],
-                    vec![sym("t4"), sym("i64"), vec![sym("xor"), sym("b4"), sym("v4")]],
-                    vec![sym("t5"), sym("i64"), vec![sym("xor"), sym("b5"), sym("v5")]],
-                    vec![sym("t6"), sym("i64"), vec![sym("xor"), sym("b6"), sym("v6")]],
-                    vec![sym("t7"), sym("i64"), vec![sym("xor"), sym("b7"), sym("v7")]]
-                ],
-                vec![
-                    sym("store"),
+                    sym("c0"),
                     sym("i64"),
-                    sym("pl"),
-                    0,
-                    vec![sym("xor"), vec![sym("xor"), sym("t7"), sym("v0")], xa_air_rt_w1d_aes_rr2(sym("t0"))]
-                ],
-                vec![
-                    sym("store"),
-                    sym("i64"),
-                    sym("pl"),
-                    8,
                     vec![
                         sym("xor"),
-                        vec![sym("xor"), vec![sym("xor"), sym("t0"), sym("t7")], sym("v1")],
-                        xa_air_rt_w1d_aes_rr2(sym("t1"))
+                        vec![sym("xor"), vec![sym("xor"), sym("s7"), sym("s5")], vec![sym("xor"), sym("s2"), -1]],
+                        vec![sym("load"), sym("i64"), sym("rkp"), sym("ro")]
                     ]
                 ],
                 vec![
-                    sym("store"),
+                    sym("c1"),
                     sym("i64"),
-                    sym("pl"),
-                    16,
-                    vec![sym("xor"), vec![sym("xor"), sym("t1"), sym("v2")], xa_air_rt_w1d_aes_rr2(sym("t2"))]
-                ],
-                vec![
-                    sym("store"),
-                    sym("i64"),
-                    sym("pl"),
-                    24,
                     vec![
                         sym("xor"),
-                        vec![sym("xor"), vec![sym("xor"), sym("t2"), sym("t7")], sym("v3")],
-                        xa_air_rt_w1d_aes_rr2(sym("t3"))
+                        vec![sym("xor"), vec![sym("xor"), sym("s0"), sym("s6")], sym("s3")],
+                        vec![sym("load"), sym("i64"), sym("rkp"), vec![sym("+"), sym("ro"), 8]]
                     ]
                 ],
                 vec![
-                    sym("store"),
+                    sym("c2"),
                     sym("i64"),
-                    sym("pl"),
-                    32,
                     vec![
                         sym("xor"),
-                        vec![sym("xor"), vec![sym("xor"), sym("t3"), sym("t7")], sym("v4")],
-                        xa_air_rt_w1d_aes_rr2(sym("t4"))
+                        vec![sym("xor"), vec![sym("xor"), sym("s1"), sym("s7")], vec![sym("xor"), sym("s4"), -1]],
+                        vec![sym("load"), sym("i64"), sym("rkp"), vec![sym("+"), sym("ro"), 16]]
                     ]
                 ],
                 vec![
-                    sym("store"),
+                    sym("c3"),
                     sym("i64"),
-                    sym("pl"),
-                    40,
-                    vec![sym("xor"), vec![sym("xor"), sym("t4"), sym("v5")], xa_air_rt_w1d_aes_rr2(sym("t5"))]
+                    vec![
+                        sym("xor"),
+                        vec![sym("xor"), vec![sym("xor"), sym("s2"), sym("s0")], sym("s5")],
+                        vec![sym("load"), sym("i64"), sym("rkp"), vec![sym("+"), sym("ro"), 24]]
+                    ]
                 ],
                 vec![
-                    sym("store"),
+                    sym("c4"),
                     sym("i64"),
-                    sym("pl"),
-                    48,
-                    vec![sym("xor"), vec![sym("xor"), sym("t5"), sym("v6")], xa_air_rt_w1d_aes_rr2(sym("t6"))]
+                    vec![
+                        sym("xor"),
+                        vec![sym("xor"), vec![sym("xor"), sym("s3"), sym("s1")], sym("s6")],
+                        vec![sym("load"), sym("i64"), sym("rkp"), vec![sym("+"), sym("ro"), 32]]
+                    ]
                 ],
                 vec![
-                    sym("store"),
+                    sym("c5"),
                     sym("i64"),
-                    sym("pl"),
-                    56,
-                    vec![sym("xor"), vec![sym("xor"), sym("t6"), sym("v7")], xa_air_rt_w1d_aes_rr2(sym("t7"))]
+                    vec![
+                        sym("xor"),
+                        vec![sym("xor"), vec![sym("xor"), sym("s4"), sym("s2")], sym("s7")],
+                        vec![sym("load"), sym("i64"), sym("rkp"), vec![sym("+"), sym("ro"), 40]]
+                    ]
+                ],
+                vec![
+                    sym("c6"),
+                    sym("i64"),
+                    vec![
+                        sym("xor"),
+                        vec![sym("xor"), vec![sym("xor"), sym("s5"), sym("s3")], sym("s0")],
+                        vec![sym("load"), sym("i64"), sym("rkp"), vec![sym("+"), sym("ro"), 48]]
+                    ]
+                ],
+                vec![
+                    sym("c7"),
+                    sym("i64"),
+                    vec![
+                        sym("xor"),
+                        vec![sym("xor"), vec![sym("xor"), sym("s6"), sym("s4")], sym("s1")],
+                        vec![sym("load"), sym("i64"), sym("rkp"), vec![sym("+"), sym("ro"), 56]]
+                    ]
                 ]
             ],
             vec![
-                sym("progn"),
-                vec![sym("store"), sym("i64"), sym("pl"), 0, sym("c0")],
-                vec![sym("store"), sym("i64"), sym("pl"), 8, sym("c1")],
-                vec![sym("store"), sym("i64"), sym("pl"), 16, sym("c2")],
-                vec![sym("store"), sym("i64"), sym("pl"), 24, sym("c3")],
-                vec![sym("store"), sym("i64"), sym("pl"), 32, sym("c4")],
-                vec![sym("store"), sym("i64"), sym("pl"), 40, sym("c5")],
-                vec![sym("store"), sym("i64"), sym("pl"), 48, sym("c6")],
-                vec![sym("store"), sym("i64"), sym("pl"), 56, sym("c7")]
+                sym("if"),
+                vec![sym(">"), sym("r"), 0],
+                cons(
+                    sym("let*"),
+                    cons(
+                        xa_append_fast(
+                            xa_air_rt_w1d_aes_plane_binds("d", 4, 0, None),
+                            xa_append_fast(
+                                vec![
+                                    vec![sym("b0"), sym("i64"), vec![sym("xor"), sym("c0"), sym("d6")]],
+                                    vec![sym("b1"), sym("i64"), vec![sym("xor"), sym("c1"), vec![sym("xor"), sym("d7"), sym("d6")]]],
+                                    vec![sym("b2"), sym("i64"), vec![sym("xor"), sym("c2"), vec![sym("xor"), sym("d0"), sym("d7")]]],
+                                    vec![sym("b3"), sym("i64"), vec![sym("xor"), sym("c3"), vec![sym("xor"), sym("d1"), sym("d6")]]],
+                                    vec![
+                                        sym("b4"),
+                                        sym("i64"),
+                                        vec![sym("xor"), sym("c4"), vec![sym("xor"), vec![sym("xor"), sym("d2"), sym("d7")], sym("d6")]]
+                                    ],
+                                    vec![sym("b5"), sym("i64"), vec![sym("xor"), sym("c5"), vec![sym("xor"), sym("d3"), sym("d7")]]],
+                                    vec![sym("b6"), sym("i64"), vec![sym("xor"), sym("c6"), sym("d4")]],
+                                    vec![sym("b7"), sym("i64"), vec![sym("xor"), sym("c7"), sym("d5")]]
+                                ],
+                                xa_append_fast(
+                                    xa_air_rt_w1d_aes_plane_binds("v", 3, 0, None),
+                                    vec![
+                                        vec![sym("t0"), sym("i64"), vec![sym("xor"), sym("b0"), sym("v0")]],
+                                        vec![sym("t1"), sym("i64"), vec![sym("xor"), sym("b1"), sym("v1")]],
+                                        vec![sym("t2"), sym("i64"), vec![sym("xor"), sym("b2"), sym("v2")]],
+                                        vec![sym("t3"), sym("i64"), vec![sym("xor"), sym("b3"), sym("v3")]],
+                                        vec![sym("t4"), sym("i64"), vec![sym("xor"), sym("b4"), sym("v4")]],
+                                        vec![sym("t5"), sym("i64"), vec![sym("xor"), sym("b5"), sym("v5")]],
+                                        vec![sym("t6"), sym("i64"), vec![sym("xor"), sym("b6"), sym("v6")]],
+                                        vec![sym("t7"), sym("i64"), vec![sym("xor"), sym("b7"), sym("v7")]]
+                                    ]
+                                )
+                            )
+                        ),
+                        xa_air_rt_w1d_aes_mc_stores(None, 0, None)
+                    )
+                ),
+                vec![
+                    sym("progn"),
+                    vec![sym("store"), sym("i64"), sym("pl"), 0, sym("c0")],
+                    vec![sym("store"), sym("i64"), sym("pl"), 8, sym("c1")],
+                    vec![sym("store"), sym("i64"), sym("pl"), 16, sym("c2")],
+                    vec![sym("store"), sym("i64"), sym("pl"), 24, sym("c3")],
+                    vec![sym("store"), sym("i64"), sym("pl"), 32, sym("c4")],
+                    vec![sym("store"), sym("i64"), sym("pl"), 40, sym("c5")],
+                    vec![sym("store"), sym("i64"), sym("pl"), 48, sym("c6")],
+                    vec![sym("store"), sym("i64"), sym("pl"), 56, sym("c7")]
+                ]
             ]
         ]
-    ]], vec![sym("set!"), sym("r"), vec![sym("-"), sym("r"), 1]]]]]
+    ], vec![sym("set!"), sym("r"), vec![sym("-"), sym("r"), 1]]]]]
 }
 
 /// Portable constant-time bitsliced AES-128/256 inverse block cipher and ECB builtins.
@@ -1803,233 +1738,195 @@ fn xa_air_rt_w1d_aes_mode_builtins() -> Val {
     ]
 }
 
-/// Variable-base 4-bit odd-signed-window P-256 scalar multiplication helper for `i64-vec-ecc` op 16 (e=1).
+/// Readable lazy Alien-S v2 specs (part 1: error trap, AES block helper, feed, and CBC-MAC core) for AES-128-CCM*.
 // local
-fn xa_air_rt_w1d_ecc_vmul_routine() -> Val {
-    vec![vec![
-        sym("routine"),
-        "rt_w1d_ecc_p256_vmul",
-        vec![vec![sym("$x7"), sym("sb"), sym("kp"), sym("hw")]],
-        sym("->"),
-        None,
-        vec![sym("attrs"), sym("noguard")],
+fn xa_air_rt_w1d_aes_ccm_core_specs() -> Val {
+    vec![
         vec![
-            sym("let*"),
+            "rt_w1d_ccm_bad",
+            None,
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard"), sym("noreturn")],
+            "(routine \"rt_w1d_ccm_bad\" () -> (val) (attrs noguard noreturn)\n        (call-void \"rt_fatal_str\" (data \"rt_d_aes128_ccm_bad\")) (ret (nil)))"
+        ],
+        vec![
+            "rt_w1d_ccm_aes",
             vec![
-                vec![sym("k"), sym("ptr"), vec![sym("i64->ptr"), sym("kp")]],
-                vec![
-                    sym("$x2"),
-                    sym("k0"),
-                    vec![sym("load"), sym("i64"), sym("k"), 0],
-                    sym("k1"),
-                    vec![sym("load"), sym("i64"), sym("k"), 8],
-                    sym("k2"),
-                    vec![sym("load"), sym("i64"), sym("k"), 16],
-                    sym("k3"),
-                    vec![sym("load"), sym("i64"), sym("k"), 24],
-                    sym("k4"),
-                    vec![sym("load"), sym("i64"), sym("k"), 32],
-                    sym("w0"),
-                    vec![sym("or"), sym("k0"), vec![sym("shl"), sym("k1"), 52]],
-                    sym("w1"),
-                    vec![sym("or"), vec![sym("shr"), sym("k1"), 12], vec![sym("shl"), sym("k2"), 40]],
-                    sym("w2"),
-                    vec![sym("or"), vec![sym("shr"), sym("k2"), 24], vec![sym("shl"), sym("k3"), 28]],
-                    sym("w3"),
-                    vec![sym("or"), vec![sym("shr"), sym("k3"), 36], vec![sym("shl"), sym("k4"), 16]]
-                ],
-                vec![sym("qt"), sym("ptr"), vec![sym("alloca"), 512]],
-                vec![sym("qti"), sym("i64"), vec![sym("ptr->i64"), sym("qt")]],
-                vec![sym("u"), sym("ptr"), vec![sym("alloca"), 32]],
-                vec![sym("z0"), sym("ptr"), vec![sym("alloca"), 32]],
-                vec![sym("ny"), sym("ptr"), vec![sym("alloca"), 32]],
-                vec![
-                    sym("$x2"),
-                    sym("z0i"),
-                    vec![sym("ptr->i64"), sym("z0")],
-                    sym("nyi"),
-                    vec![sym("ptr->i64"), sym("ny")],
-                    sym("m"),
-                    0
-                ]
+                vec![sym("kp"), sym("i64")],
+                vec![sym("ivp"), sym("i64")],
+                vec![sym("dp"), sym("i64")],
+                vec![sym("n"), sym("i64")],
+                vec![sym("op"), sym("i64")],
+                vec![sym("fl"), sym("i64")]
             ],
+            None,
+            vec![sym("attrs"), sym("noguard")],
+            "(routine \"rt_w1d_ccm_aes\" ((kp i64) (ivp i64) (dp i64) (n i64) (op i64) (fl i64)) -> () (attrs noguard)\n        (if (<= n 0) (ret))\n        (if (< op 0)\n          (if (!= (and fl 2) 0)\n            (let ((ctx ptr (alloca 40)))\n              (store i64 ctx 0 kp) (store i64 ctx 8 ivp) (store i64 ctx 16 dp) (store i64 ctx 24 n) (store i64 ctx 32 ivp)\n              (call \"rt_aead_aes128_cbcmac_hw\" (ptr->i64 ctx)))\n            (call-void \"rt_w1d_aes_cbcmac_sw_run\" kp dp (shl n 4) ivp))\n          (if (!= (and fl 2) 0)\n            (let ((ctx ptr (alloca 40)))\n              (store i64 ctx 0 kp) (store i64 ctx 8 ivp) (store i64 ctx 16 dp) (store i64 ctx 24 n) (store i64 ctx 32 op)\n              (call \"rt_aead_aes128_ctr_hw\" (ptr->i64 ctx)))\n            (call-void \"rt_w1d_aes_ctr_sw_run\" kp ivp dp n op))))"
+        ],
+        vec![
+            "rt_w1d_ccm_feed",
             vec![
-                sym("while"),
-                vec![sym("<"), sym("m"), 8],
-                vec![
-                    sym("memcpy"),
-                    vec![sym("ptr+"), sym("qt"), vec![sym("shl"), sym("m"), 6]],
-                    vec![sym("i64->ptr"), vec![sym("+"), vec![sym("+"), sym("sb"), 800], vec![sym("*"), sym("m"), 96]]],
-                    64
-                ],
-                vec![sym("$x23"), sym("m"), 1]
+                vec![sym("kp"), sym("i64")],
+                vec![sym("out16"), sym("i64")],
+                vec![sym("bp"), sym("i64")],
+                vec![sym("len"), sym("i64")],
+                vec![sym("fl"), sym("i64")]
             ],
-            vec![
-                sym("$x3"),
-                sym("u"),
-                0,
-                vec![sym("or"), vec![sym("shr"), sym("w0"), 1], vec![sym("shl"), sym("w1"), 63]],
-                8,
-                vec![sym("or"), vec![sym("shr"), sym("w1"), 1], vec![sym("shl"), sym("w2"), 63]],
-                16,
-                vec![sym("or"), vec![sym("shr"), sym("w2"), 1], vec![sym("shl"), sym("w3"), 63]],
-                24,
-                vec![sym("shr"), sym("w3"), 1]
-            ],
-            vec![sym("memset"), sym("z0"), 0, 32],
-            vec![
-                sym("$x9"),
-                vec![
-                    sym("idx63"),
-                    vec![sym("and"), vec![sym("shr"), vec![sym("load"), sym("i64"), sym("u"), 24], 60], 7]
-                ],
-                vec![
-                    sym("$x12"),
-                    sym("hw"),
-                    vec![sym("call-void"), "rt_ecc_lookup_hw", sym("sb"), sym("qti"), 2, 8, sym("idx63")],
-                    vec![sym("call-void"), "rt_w1d_ecc_lookup", sym("sb"), sym("qti"), 8, 8, sym("idx63")]
-                ],
-                vec![
-                    sym("memcpy"),
-                    vec![sym("i64->ptr"), vec![sym("+"), sym("sb"), 64]],
-                    vec![sym("i64->ptr"), vec![sym("+"), sym("sb"), 672]],
-                    32
-                ]
-            ],
-            vec![
-                sym("$x9"),
-                vec![sym("j"), 62],
-                vec![
-                    sym("while"),
-                    vec![sym(">="), sym("j"), 1],
-                    vec![
-                        sym("$x8"),
-                        vec![
-                            sym("wj"),
-                            vec![sym("load"), sym("i64"), sym("u"), vec![sym("shl"), vec![sym("shr"), sym("j"), 4], 3]],
-                            sym("vj"),
-                            vec![
-                                sym("and"),
-                                vec![sym("shr"), sym("wj"), vec![sym("shl"), vec![sym("and"), sym("j"), 15], 2]],
-                                15
-                            ],
-                            sym("neg"),
-                            vec![sym("xor"), vec![sym("shr"), sym("vj"), 3], 1],
-                            sym("idx"),
-                            vec![sym("and"), vec![sym("xor"), sym("vj"), vec![sym("-"), 0, sym("neg")]], 7]
-                        ],
-                        vec![
-                            sym("$x12"),
-                            sym("hw"),
-                            vec![
-                                sym("progn"),
-                                vec![sym("call-void"), "rt_p256_dbl_hw", sym("sb"), 4],
-                                vec![
-                                    sym("call-void"),
-                                    "rt_ecc_lookup_hw",
-                                    vec![sym("+"), sym("sb"), 96],
-                                    sym("qti"),
-                                    2,
-                                    8,
-                                    sym("idx")
-                                ],
-                                vec![
-                                    sym("call-void"),
-                                    "rt_p256_madd_hw",
-                                    sym("sb"),
-                                    vec![sym("+"), sym("sb"), 96],
-                                    sym("neg"),
-                                    vec![sym("+"), sym("sb"), 320]
-                                ]
-                            ],
-                            vec![
-                                sym("progn"),
-                                vec![sym("call-void"), "rt_w1d_ecc_p256_dbl_sw", sym("sb"), 4],
-                                vec![
-                                    sym("call-void"),
-                                    "rt_w1d_ecc_lookup",
-                                    vec![sym("+"), sym("sb"), 96],
-                                    sym("qti"),
-                                    8,
-                                    8,
-                                    sym("idx")
-                                ],
-                                vec![
-                                    sym("call-void"),
-                                    "rt_w1d_ecc_p256_madd_sw",
-                                    sym("sb"),
-                                    vec![sym("+"), sym("sb"), 96],
-                                    sym("neg"),
-                                    vec![sym("+"), sym("sb"), 320]
-                                ]
-                            ]
-                        ]
-                    ],
-                    vec![sym("$x24"), sym("j"), 1]
-                ]
-            ],
-            vec![
-                sym("$x8"),
-                vec![
-                    sym("v0"),
-                    vec![sym("and"), vec![sym("load"), sym("i64"), sym("u"), 0], 15],
-                    sym("neg0"),
-                    vec![sym("xor"), vec![sym("shr"), sym("v0"), 3], 1],
-                    sym("idx0"),
-                    vec![sym("and"), vec![sym("xor"), sym("v0"), vec![sym("-"), 0, sym("neg0")]], 7]
-                ],
-                vec![
-                    sym("$x12"),
-                    sym("hw"),
-                    vec![
-                        sym("progn"),
-                        vec![sym("call-void"), "rt_p256_dbl_hw", sym("sb"), 4],
-                        vec![
-                            sym("call-void"),
-                            "rt_ecc_lookup_hw",
-                            vec![sym("+"), sym("sb"), 192],
-                            sym("qti"),
-                            2,
-                            8,
-                            sym("idx0")
-                        ],
-                        vec![sym("call-void"), "rt_p256_sub_hw", sym("nyi"), sym("z0i"), vec![sym("+"), sym("sb"), 224]]
-                    ],
-                    vec![
-                        sym("progn"),
-                        vec![sym("call-void"), "rt_w1d_ecc_p256_dbl_sw", sym("sb"), 4],
-                        vec![
-                            sym("call-void"),
-                            "rt_w1d_ecc_lookup",
-                            vec![sym("+"), sym("sb"), 192],
-                            sym("qti"),
-                            8,
-                            8,
-                            sym("idx0")
-                        ],
-                        vec![sym("call-void"), "rt_w1d_ecc_sub", sym("nyi"), sym("z0i"), vec![sym("+"), sym("sb"), 224], 1]
-                    ]
-                ],
-                vec![
-                    sym("call-void"),
-                    "rt_w1d_ecc_cmov",
-                    vec![sym("+"), sym("sb"), 224],
-                    sym("nyi"),
-                    4,
-                    vec![sym("-"), 0, sym("neg0")]
-                ],
-                vec![
-                    sym("memcpy"),
-                    vec![sym("i64->ptr"), vec![sym("+"), sym("sb"), 256]],
-                    vec![sym("i64->ptr"), vec![sym("+"), sym("sb"), 672]],
-                    32
-                ]
-            ],
-            vec![sym("call-void"), "rt_w1d_aead_zero_buf", sym("qt"), 512],
-            vec![sym("call-void"), "rt_w1d_aead_zero_buf", sym("u"), 32],
-            vec![sym("call-void"), "rt_w1d_aead_zero_buf", sym("ny"), 32]
+            None,
+            vec![sym("attrs"), sym("noguard")],
+            "(routine \"rt_w1d_ccm_feed\" ((kp i64) (out16 i64) (bp i64) (len i64) (fl i64)) -> () (attrs noguard)\n        (let* ((nf i64 (shr len 4)) (tl i64 (and len 15)))\n          (if (> nf 0) (call-void \"rt_w1d_ccm_aes\" kp out16 bp nf -1 fl))\n          (if (> tl 0)\n            (let ((buf ptr (alloca 16)))\n              (store i64 buf 0 0) (store i64 buf 8 0)\n              (memcpy buf (i64->ptr (+ bp (shl nf 4))) tl)\n              (call-void \"rt_w1d_ccm_aes\" kp out16 (ptr->i64 buf) 1 -1 fl)\n              (call-void \"rt_w1d_aead_zero_buf\" buf 16)))))"
+        ],
+        vec![
+            "rt_w1d_ccm_mac",
+            vec![vec![sym("args"), sym("ptr")], vec![sym("out16"), sym("i64")], vec![sym("fl"), sym("i64")]],
+            None,
+            vec![sym("attrs"), sym("noguard")],
+            "(routine \"rt_w1d_ccm_mac\" ((args ptr) (out16 i64) (fl i64)) -> () (attrs noguard)\n        (let* ((kp i64 (load i64 args 0)) (np i64 (load i64 args 8)) (nlen i64 (load i64 args 16))\n               (ap i64 (load i64 args 24)) (alen i64 (load i64 args 32))\n               (pp i64 (load i64 args 40)) (plen i64 (load i64 args 48)) (tlen i64 (load i64 args 56))\n               (lval i64 (- 15 nlen)) (k i64 0)\n               (buf ptr (alloca 16)) (bi i64 (ptr->i64 buf)))\n          (store i64 (i64->ptr out16) 0 0) (store i64 (i64->ptr out16) 8 0)\n          (store i64 buf 0 0) (store i64 buf 8 0)\n          (store i8 buf 0 (trunc i8 (or (if (> alen 0) 64 0) (or (shl (shr (- tlen 2) 1) 3) (- lval 1)))))\n          (memcpy (ptr+ buf 1) (i64->ptr np) nlen)\n          (while (< k lval)\n            (store i8 buf (- 15 k) (trunc i8 (and (shr plen (shl k 3)) 255)))\n            (set! k (+ k 1)))\n          (call-void \"rt_w1d_ccm_aes\" kp out16 bi 1 -1 fl)\n          (if (> alen 0)\n            (let* ((hlen i64 (if (< alen 65280) 2 (if (< alen 4294967296) 6 10)))\n                   (take i64 (if (< (- 16 hlen) alen) (- 16 hlen) alen)))\n              (store i64 buf 0 0) (store i64 buf 8 0)\n              (if (== hlen 2)\n                (progn\n                  (store i8 buf 0 (trunc i8 (and (shr alen 8) 255)))\n                  (store i8 buf 1 (trunc i8 (and alen 255))))\n                (if (== hlen 6)\n                  (progn\n                    (store i8 buf 0 (trunc i8 255)) (store i8 buf 1 (trunc i8 254))\n                    (store i32 buf 2 (bswap32 (trunc i32 alen))))\n                  (progn\n                    (store i8 buf 0 (trunc i8 255)) (store i8 buf 1 (trunc i8 255))\n                    (store i64 buf 2 (bswap64 alen)))))\n              (memcpy (ptr+ buf hlen) (i64->ptr ap) take)\n              (call-void \"rt_w1d_ccm_aes\" kp out16 bi 1 -1 fl)\n              (if (> alen take) (call-void \"rt_w1d_ccm_feed\" kp out16 (+ ap take) (- alen take) fl))))\n          (call-void \"rt_w1d_ccm_feed\" kp out16 pp plen fl)\n          (call-void \"rt_w1d_aead_zero_buf\" buf 16)))"
         ]
-    ]]
+    ]
+}
+
+/// Readable lazy Alien-S v2 specs (part 2: fused x86-64 / portable driver and builtin entry) for AES-128-CCM*.
+// local
+fn xa_air_rt_w1d_aes_ccm_run_specs() -> Val {
+    vec![
+        vec![
+            "rt_w1d_ccm_mask_out",
+            vec![vec![sym("op"), sym("i64")], vec![sym("plen"), sym("i64")], vec![sym("ok"), sym("i64")]],
+            None,
+            vec![sym("attrs"), sym("noguard")],
+            "(routine \"rt_w1d_ccm_mask_out\" ((op i64) (plen i64) (ok i64)) -> () (attrs noguard)\n        (let* ((mask i64 (- 0 ok)) (n8 i64 (and plen -8)) (i i64 0))\n          (while (< i n8)\n            (let ((p ptr (i64->ptr (+ op i))))\n              (store i64 p 0 (and (load i64 p 0) mask)))\n            (set! i (+ i 8)))\n          (while (< i plen)\n            (let ((p ptr (i64->ptr (+ op i))))\n              (store i8 p 0 (trunc i8 (and (zext i64 (load i8 p 0)) mask))))\n            (set! i (+ i 1)))))"
+        ],
+        vec![
+            "rt_w1d_ccm_run",
+            vec![vec![sym("args"), sym("ptr")], vec![sym("op"), sym("i64")], vec![sym("is_open"), sym("i64")]],
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            "(routine \"rt_w1d_ccm_run\" ((args ptr) (op i64) (is_open i64)) -> (i64) (attrs noguard)\n        (let* ((f0 i64 (load-acq i64 (i64->ptr (val->i64 (data \"rt_d_aead_hw_flags\"))) 0))\n               (fl i64 (if (!= f0 0) f0 (call \"rt_w1d_aead_hw_flags\")))\n               (kp i64 (load i64 args 0)) (np i64 (load i64 args 8)) (nlen i64 (load i64 args 16))\n               (ap i64 (load i64 args 24)) (alen i64 (load i64 args 32))\n               (pp i64 (load i64 args 40)) (plen i64 (load i64 args 48)) (tlen i64 (load i64 args 56))\n               (lval i64 (- 15 nlen)) (ok i64 1)\n               (st ptr (alloca 48)) (a0 ptr st) (tm ptr (ptr+ st 16)) (s0 ptr (ptr+ st 32)))\n          (store i64 a0 0 0) (store i64 a0 8 0)\n          (store i8 a0 0 (trunc i8 (- lval 1)))\n          (memcpy (ptr+ a0 1) (i64->ptr np) nlen)\n          (impl\n            (x86-64\n              (if (and (!= (and fl 2) 0) (> tlen 0) (<= alen 240))\n                (let* ((hdr ptr (alloca 272)) (ctx ptr (alloca 72))\n                       (bpos i64 (if (> alen 0) (and (+ (+ 18 alen) 15) -16) 16)))\n                  (store i8 hdr 0 (trunc i8 (or (if (> alen 0) 64 0) (or (shl (shr (- tlen 2) 1) 3) (- lval 1)))))\n                  (memcpy (ptr+ hdr 1) (i64->ptr np) nlen)\n                  (let ((k i64 0))\n                    (while (< k lval)\n                      (store i8 hdr (- 15 k) (trunc i8 (and (shr plen (shl k 3)) 255)))\n                      (set! k (+ k 1))))\n                  (if (> alen 0)\n                    (progn\n                      (store i8 hdr 16 (trunc i8 (and (shr alen 8) 255)))\n                      (store i8 hdr 17 (trunc i8 (and alen 255)))\n                      (memcpy (ptr+ hdr 18) (i64->ptr ap) alen)\n                      (let ((pa i64 (- bpos (+ 18 alen))))\n                        (if (> pa 0) (memset (ptr+ hdr (+ 18 alen)) (trunc i8 0) pa)))))\n                  (store i64 ctx 0 kp) (store i64 ctx 8 (ptr->i64 a0)) (store i64 ctx 16 (ptr->i64 hdr))\n                  (store i64 ctx 24 (if (== is_open 0) -1 -2)) (store i64 ctx 32 (shr bpos 4))\n                  (store i64 ctx 40 pp) (store i64 ctx 48 plen) (store i64 ctx 56 op) (store i64 ctx 64 (ptr->i64 tm))\n                  (call \"rt_aead_aes128_cbcmac_hw\" (ptr->i64 ctx))\n                  (if (== is_open 0)\n                    (memcpy (i64->ptr (+ op plen)) tm tlen)\n                    (let ((diff i64 0) (i i64 0))\n                      (if (== tlen 8)\n                        (set! diff (xor (load i64 tm 0) (load i64 (i64->ptr (+ pp plen)) 0)))\n                        (while (< i tlen)\n                          (set! diff (or diff (xor (zext i64 (load i8 tm i))\n                                                   (zext i64 (load i8 (i64->ptr (+ pp (+ plen i))) 0)))))\n                          (set! i (+ i 1))))\n                      (set! ok (select (== diff 0) 1 0))\n                      (call-void \"rt_w1d_ccm_mask_out\" op plen ok)))\n                  (call-void \"rt_w1d_aead_zero_buf\" hdr bpos)\n                  (call-void \"rt_w1d_aead_zero_buf\" st 32)\n                  (ret ok))))\n            (portable (progn)))\n          (if (== tlen 0)\n            (progn\n              (store i8 a0 15 (trunc i8 1))\n              (call-void \"rt_w1d_ccm_aes\" kp (ptr->i64 a0) pp plen op fl))\n            (progn\n              (store i64 s0 0 0) (store i64 s0 8 0)\n              (call-void \"rt_w1d_ccm_aes\" kp (ptr->i64 a0) (ptr->i64 s0) 16 (ptr->i64 s0) fl)\n              (store i8 a0 15 (trunc i8 1))\n              (if (== is_open 0)\n                (progn\n                  (call-void \"rt_w1d_ccm_mac\" args (ptr->i64 tm) fl)\n                  (call-void \"rt_w1d_ccm_aes\" kp (ptr->i64 a0) pp plen op fl)\n                  (let ((i i64 0))\n                    (while (< i tlen)\n                      (store i8 (i64->ptr (+ op (+ plen i))) 0\n                        (trunc i8 (xor (zext i64 (load i8 tm i)) (zext i64 (load i8 s0 i)))))\n                      (set! i (+ i 1)))))\n                (progn\n                  (call-void \"rt_w1d_ccm_aes\" kp (ptr->i64 a0) pp plen op fl)\n                  (store i64 args 40 op)\n                  (call-void \"rt_w1d_ccm_mac\" args (ptr->i64 tm) fl)\n                  (let ((diff i64 0) (i i64 0))\n                    (while (< i tlen)\n                      (set! diff (or diff (xor (xor (zext i64 (load i8 tm i)) (zext i64 (load i8 s0 i)))\n                                               (zext i64 (load i8 (i64->ptr (+ pp (+ plen i))) 0)))))\n                      (set! i (+ i 1)))\n                    (set! ok (select (== diff 0) 1 0))\n                    (call-void \"rt_w1d_ccm_mask_out\" op plen ok))))))\n          (call-void \"rt_w1d_aead_zero_buf\" st 48)\n          (if (== (and fl 2) 0) (call-void \"rt_w1d_aes_scrub_stack\"))\n          (ret ok)))"
+        ],
+        vec![
+            "rt_w1d_ccm_entry",
+            vec![
+                vec![sym("is_open"), sym("i64")],
+                vec![sym("key"), sym("val")],
+                vec![sym("nonce"), sym("val")],
+                vec![sym("aad"), sym("val")],
+                vec![sym("data"), sym("val")],
+                vec![sym("tlenv"), sym("val")]
+            ],
+            vec![sym("val")],
+            None,
+            "(routine \"rt_w1d_ccm_entry\" ((is_open i64) (key val) (nonce val) (aad val) (data val) (tlenv val)) -> (val)\n        (let ((wk i64 (val->i64 key)) (wn i64 (val->i64 nonce)) (wa i64 (val->i64 aad))\n              (wd i64 (val->i64 data)) (wt i64 (val->i64 tlenv)))\n          (if (or (!= (and wk 7) 2) (or (!= (and wn 7) 2) (or (!= (and wa 7) 2) (!= (and wd 7) 2))))\n            (tailcall \"rt_w1d_err_not_str_val\"))\n          (if (!= (and wt 7) 0) (tailcall \"rt_w1d_err_not_num_val\"))\n          (let* ((ok i64 (- wk 2)) (on i64 (- wn 2)) (oa i64 (- wa 2)) (od i64 (- wd 2))\n                 (klen i64 (load i64 (i64->ptr ok) 8)) (nlen i64 (load i64 (i64->ptr on) 8))\n                 (alen i64 (load i64 (i64->ptr oa) 8)) (dlen i64 (load i64 (i64->ptr od) 8)) (tlen i64 (sar wt 3)))\n            (if (or (!= klen 16) (< nlen 7) (> nlen 13)\n                    (and (!= tlen 0) (or (< tlen 4) (> tlen 16) (!= (and tlen 1) 0))))\n              (tailcall \"rt_w1d_ccm_bad\"))\n            (if (and (!= is_open 0) (< dlen tlen)) (ret (nil)))\n            (let* ((plen i64 (if (== is_open 0) dlen (- dlen tlen)))\n                   (lval i64 (- 15 nlen))\n                   (out_len i64 (if (== is_open 0) (+ plen tlen) plen)))\n              (if (or (< plen 0) (> plen (- 268435456 tlen))\n                      (and (== lval 2) (>= plen 65536))\n                      (and (== lval 3) (>= plen 16777216)))\n                (tailcall \"rt_w1d_ccm_bad\"))\n              (let* ((totb i64 (and (+ out_len 24) -8)) (hp0 i64 (hp-get)) (lim i64 (hl-get)) (nxt i64 (+ hp0 totb))\n                     (fast i64 (select (or (> out_len 256) (== (tc-load sandbox) 2) (!= (tc-load arena-depth) 0)\n                                           (u< nxt hp0) (u> nxt lim)) 0 1)))\n                (let ((out val (nil)))\n                  (if (!= fast 0)\n                    (progn\n                      (hp-set nxt)\n                      (store i64 (i64->ptr hp0) 0 (or (shl totb 8) 16))\n                      (store i64 (i64->ptr hp0) 8 out_len)\n                      (store i64 (i64->ptr hp0) (- totb 8) 0)\n                      (set! out (i64->val (or hp0 2))))\n                    (progn\n                      (if (== (tc-load sandbox) 2)\n                        (call-void \"rt_w1d_sb_charge\" (+ 3 (shr (+ alen (shl plen 1)) 4))))\n                      (set! out (call \"rt_str_alloc_any\" out_len))))\n                  (let* ((args ptr (alloca 64))\n                         (ok2 i64 (- (val->i64 key) 2)) (on2 i64 (- (val->i64 nonce) 2))\n                         (oa2 i64 (- (val->i64 aad) 2)) (od2 i64 (- (val->i64 data) 2)) (oo i64 (- (val->i64 out) 2)))\n                    (store i64 args 0 (+ ok2 16)) (store i64 args 8 (+ on2 16)) (store i64 args 16 nlen)\n                    (store i64 args 24 (+ oa2 16)) (store i64 args 32 alen)\n                    (store i64 args 40 (+ od2 16)) (store i64 args 48 plen) (store i64 args 56 tlen)\n                    (let ((rc i64 (call \"rt_w1d_ccm_run\" args (+ oo 16) is_open)))\n                      (ret (i64->val (select (== rc 1) (val->i64 out) 7)))))))))))"
+        ]
+    ]
+}
+
+/// Thin builtin entry wrappers for `bytes-aes128-ccm-star-{seal,open}` forwarding to `rt_w1d_ccm_entry`.
+// local
+fn xa_air_rt_w1d_aes_ccm_entries() -> Val {
+    vec![
+        vec![
+            sym("routine"),
+            "rt_b_bytes_aes128_ccm_star_seal",
+            vec![
+                vec![sym("key"), sym("val")],
+                vec![sym("nonce"), sym("val")],
+                vec![sym("aad"), sym("val")],
+                vec![sym("pt"), sym("val")],
+                vec![sym("tlen"), sym("val")]
+            ],
+            sym("->"),
+            vec![sym("val")],
+            vec![
+                sym("tailcall"),
+                "rt_w1d_ccm_entry",
+                0,
+                sym("key"),
+                sym("nonce"),
+                sym("aad"),
+                sym("pt"),
+                sym("tlen")
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_b_bytes_aes128_ccm_star_open",
+            vec![
+                vec![sym("key"), sym("val")],
+                vec![sym("nonce"), sym("val")],
+                vec![sym("aad"), sym("val")],
+                vec![sym("ct"), sym("val")],
+                vec![sym("tlen"), sym("val")]
+            ],
+            sym("->"),
+            vec![sym("val")],
+            vec![
+                sym("tailcall"),
+                "rt_w1d_ccm_entry",
+                1,
+                sym("key"),
+                sym("nonce"),
+                sym("aad"),
+                sym("ct"),
+                sym("tlen")
+            ]
+        ]
+    ]
+}
+
+/// Readable lazy Alien-S v2 specs (part 1): original 4-bit op 16 `rt_w1d_ecc_p256_vmul`, field dispatch `rt_w1d_p256_op`,
+/// and dedicated op 27 `rt_w1d_p256_inv` (x86-64 half-delta safegcd or portable 12-mul addition chain).
+// local
+fn xa_air_rt_w1d_ecc_vmul4_inv_specs() -> Val {
+    vec![
+        vec![
+            "rt_w1d_ecc_p256_vmul",
+            vec![vec![sym("sb"), sym("i64")], vec![sym("kp"), sym("i64")], vec![sym("hw"), sym("i64")]],
+            None,
+            vec![sym("attrs"), sym("noguard")],
+            "(routine \"rt_w1d_ecc_p256_vmul\" ((sb i64) (kp i64) (hw i64)) -> () (attrs noguard)\n        (let* ((k ptr (i64->ptr kp))\n               (k0 i64 (load i64 k 0)) (k1 i64 (load i64 k 8)) (k2 i64 (load i64 k 16))\n               (k3 i64 (load i64 k 24)) (k4 i64 (load i64 k 32))\n               (w0 i64 (or k0 (shl k1 52))) (w1 i64 (or (shr k1 12) (shl k2 40)))\n               (w2 i64 (or (shr k2 24) (shl k3 28))) (w3 i64 (or (shr k3 36) (shl k4 16)))\n               (qt ptr (alloca 512)) (qti i64 (ptr->i64 qt)) (u ptr (alloca 32))\n               (z0 ptr (alloca 32)) (ny ptr (alloca 32))\n               (z0i i64 (ptr->i64 z0)) (nyi i64 (ptr->i64 ny)) (m i64 0))\n          (while (< m 8)\n            (memcpy (ptr+ qt (shl m 6)) (i64->ptr (+ (+ sb 800) (* m 96))) 64)\n            (set! m (+ m 1)))\n          (store i64 u 0 (or (shr w0 1) (shl w1 63)))\n          (store i64 u 8 (or (shr w1 1) (shl w2 63)))\n          (store i64 u 16 (or (shr w2 1) (shl w3 63)))\n          (store i64 u 24 (shr w3 1))\n          (memset z0 (trunc i8 0) 32)\n          (let ((idx63 i64 (and (shr (load i64 u 24) 60) 7)))\n            (if (!= hw 0)\n              (call-void \"rt_ecc_lookup_hw\" sb qti 2 8 idx63)\n              (call-void \"rt_w1d_ecc_lookup\" sb qti 8 8 idx63))\n            (memcpy (i64->ptr (+ sb 64)) (i64->ptr (+ sb 672)) 32))\n          (let ((j i64 62))\n            (while (>= j 1)\n              (let* ((wj i64 (load i64 u (shl (shr j 4) 3)))\n                     (vj i64 (and (shr wj (shl (and j 15) 2)) 15))\n                     (neg i64 (xor (shr vj 3) 1))\n                     (idx i64 (and (xor vj (- 0 neg)) 7)))\n                (if (!= hw 0)\n                  (progn\n                    (call-void \"rt_p256_dbl_hw\" sb 4)\n                    (call-void \"rt_ecc_lookup_hw\" (+ sb 96) qti 2 8 idx)\n                    (call-void \"rt_p256_madd_hw\" sb (+ sb 96) neg (+ sb 320)))\n                  (progn\n                    (call-void \"rt_w1d_ecc_p256_dbl_sw\" sb 4)\n                    (call-void \"rt_w1d_ecc_lookup\" (+ sb 96) qti 8 8 idx)\n                    (call-void \"rt_w1d_ecc_p256_madd_sw\" sb (+ sb 96) neg (+ sb 320)))))\n              (set! j (- j 1))))\n          (let* ((v0 i64 (and (load i64 u 0) 15)) (neg0 i64 (xor (shr v0 3) 1))\n                 (idx0 i64 (and (xor v0 (- 0 neg0)) 7)))\n            (if (!= hw 0)\n              (progn\n                (call-void \"rt_p256_dbl_hw\" sb 4)\n                (call-void \"rt_ecc_lookup_hw\" (+ sb 192) qti 2 8 idx0)\n                (call-void \"rt_p256_sub_hw\" nyi z0i (+ sb 224)))\n              (progn\n                (call-void \"rt_w1d_ecc_p256_dbl_sw\" sb 4)\n                (call-void \"rt_w1d_ecc_lookup\" (+ sb 192) qti 8 8 idx0)\n                (call-void \"rt_w1d_ecc_sub\" nyi z0i (+ sb 224) 1)))\n            (call-void \"rt_w1d_ecc_cmov\" (+ sb 224) nyi 4 (- 0 neg0))\n            (memcpy (i64->ptr (+ sb 256)) (i64->ptr (+ sb 672)) 32))\n          (call-void \"rt_w1d_aead_zero_buf\" qt 512)\n          (call-void \"rt_w1d_aead_zero_buf\" u 32)\n          (call-void \"rt_w1d_aead_zero_buf\" ny 32)))"
+        ],
+        vec![
+            "rt_w1d_p256_op",
+            vec![
+                vec![sym("k"), sym("i64")],
+                vec![sym("d"), sym("i64")],
+                vec![sym("a"), sym("i64")],
+                vec![sym("b"), sym("i64")],
+                vec![sym("hw"), sym("i64")],
+                vec![sym("tp"), sym("i64")]
+            ],
+            None,
+            vec![sym("attrs"), sym("noguard")],
+            "(routine \"rt_w1d_p256_op\" ((k i64) (d i64) (a i64) (b i64) (hw i64) (tp i64)) -> () (attrs noguard)\n        (if (== k 0)\n          (if (!= hw 0) (call-void \"rt_p256_mont_mul_hw\" d a b) (call-void \"rt_w1d_ecc_mul\" d a b 1 tp))\n          (if (== k 1)\n            (if (!= hw 0) (call-void \"rt_p256_mont_sq_hw\" d a b) (call-void \"rt_w1d_ecc_sqr\" d a b 1 tp))\n            (if (== k 2)\n              (if (!= hw 0) (call-void \"rt_p256_add_hw\" d a b) (call-void \"rt_w1d_ecc_add\" d a b 1))\n              (if (!= hw 0) (call-void \"rt_p256_sub_hw\" d a b) (call-void \"rt_w1d_ecc_sub\" d a b 1))))))"
+        ],
+        vec![
+            "rt_w1d_p256_inv",
+            vec![
+                vec![sym("dp"), sym("i64")],
+                vec![sym("ap"), sym("i64")],
+                vec![sym("hw"), sym("i64")],
+                vec![sym("tp"), sym("i64")]
+            ],
+            None,
+            vec![sym("attrs"), sym("noguard")],
+            "(routine \"rt_w1d_p256_inv\" ((dp i64) (ap i64) (hw i64) (tp i64)) -> () (attrs noguard)\n        (if (!= hw 0) (progn (call-void \"rt_p256_mont_sq_hw\" dp ap 0) (ret)))\n        (let* ((t ptr (alloca 192))\n               (i0 i64 (ptr->i64 t)) (i1 i64 (+ i0 32)) (i2 i64 (+ i0 64))\n               (i3 i64 (+ i0 96)) (i4 i64 (+ i0 128)) (ai i64 (+ i0 160)))\n          (memcpy (i64->ptr ai) (i64->ptr ap) 32)\n          (call-void \"rt_w1d_ecc_sqr\" i0 ai 1 1 tp) (call-void \"rt_w1d_ecc_mul\" i0 i0 ai 1 tp)\n          (call-void \"rt_w1d_ecc_sqr\" i1 i0 1 1 tp) (call-void \"rt_w1d_ecc_mul\" i1 i1 ai 1 tp)\n          (call-void \"rt_w1d_ecc_sqr\" i2 i1 3 1 tp) (call-void \"rt_w1d_ecc_mul\" i2 i2 i1 1 tp)\n          (call-void \"rt_w1d_ecc_sqr\" i3 i2 6 1 tp) (call-void \"rt_w1d_ecc_mul\" i3 i3 i2 1 tp)\n          (call-void \"rt_w1d_ecc_sqr\" i2 i3 3 1 tp) (call-void \"rt_w1d_ecc_mul\" i2 i2 i1 1 tp)\n          (call-void \"rt_w1d_ecc_sqr\" i3 i2 15 1 tp) (call-void \"rt_w1d_ecc_mul\" i3 i3 i2 1 tp)\n          (call-void \"rt_w1d_ecc_sqr\" i4 i3 2 1 tp) (call-void \"rt_w1d_ecc_mul\" i4 i4 i0 1 tp)\n          (call-void \"rt_w1d_ecc_sqr\" i0 i4 32 1 tp) (call-void \"rt_w1d_ecc_mul\" i0 i0 ai 1 tp)\n          (call-void \"rt_w1d_ecc_sqr\" i0 i0 128 1 tp) (call-void \"rt_w1d_ecc_mul\" i0 i0 i4 1 tp)\n          (call-void \"rt_w1d_ecc_sqr\" i0 i0 32 1 tp) (call-void \"rt_w1d_ecc_mul\" i0 i0 i4 1 tp)\n          (call-void \"rt_w1d_ecc_sqr\" i0 i0 30 1 tp) (call-void \"rt_w1d_ecc_mul\" i0 i0 i3 1 tp)\n          (call-void \"rt_w1d_ecc_sqr\" i0 i0 2 1 tp) (call-void \"rt_w1d_ecc_mul\" i1 i0 ai 1 tp)\n          (memcpy (i64->ptr dp) (i64->ptr i1) 32)\n          (call-void \"rt_w1d_aead_zero_buf\" t 192)))"
+        ]
+    ]
+}
+
+/// Readable lazy Alien-S v2 specs (part 2): dedicated op 26 `rt_w1d_ecc_p256_vmul5` (5-bit 16-entry affine multiply).
+// local
+fn xa_air_rt_w1d_ecc_vmul5_specs() -> Val {
+    vec![
+        vec![
+            "rt_w1d_ecc_p256_vmul5",
+            vec![vec![sym("sb"), sym("i64")], vec![sym("kp"), sym("i64")], vec![sym("hw"), sym("i64")]],
+            None,
+            vec![sym("attrs"), sym("noguard")],
+            "(routine \"rt_w1d_ecc_p256_vmul5\" ((sb i64) (kp i64) (hw i64)) -> () (attrs noguard)\n        (let* ((buf ptr (alloca 2144))\n               (qti i64 (ptr->i64 buf)) (hsi i64 (+ qti 1024)) (sci i64 (+ qti 1504))\n               (p0x i64 sci) (p0y i64 (+ sci 32)) (p2x i64 (+ sci 64)) (p2y i64 (+ sci 96))\n               (zacc i64 (+ sci 128)) (zinv i64 (+ sci 160))\n               (t0 i64 (+ sci 192)) (t1 i64 (+ sci 224)) (t2 i64 (+ sci 256))\n               (t3 i64 (+ sci 288)) (t4 i64 (+ sci 320)) (t5 i64 (+ sci 352))\n               (tp i64 (+ sci 384)) (ui i64 (+ sci 448)) (z0i i64 (+ sci 480))\n               (nyi i64 (+ sci 512)) (qpi i64 (+ sci 544)) (stp i64 (+ sci 608))\n               (c1 i64 (+ sb 672)) (qx0 i64 (+ sb 800)) (qy0 i64 (+ sb 832)) (i i64 1))\n          (memcpy buf (i64->ptr qx0) 64)\n          (call-void \"rt_w1d_p256_op\" 2 zacc qy0 qy0 hw tp)\n          (call-void \"rt_w1d_p256_op\" 1 t0 qy0 1 hw tp)\n          (call-void \"rt_w1d_p256_op\" 0 t1 qx0 t0 hw tp)\n          (call-void \"rt_w1d_p256_op\" 2 t1 t1 t1 hw tp)\n          (call-void \"rt_w1d_p256_op\" 2 p0x t1 t1 hw tp)\n          (call-void \"rt_w1d_p256_op\" 3 t2 qx0 c1 hw tp)\n          (call-void \"rt_w1d_p256_op\" 2 t3 qx0 c1 hw tp)\n          (call-void \"rt_w1d_p256_op\" 0 t2 t2 t3 hw tp)\n          (call-void \"rt_w1d_p256_op\" 2 t3 t2 t2 hw tp)\n          (call-void \"rt_w1d_p256_op\" 2 t2 t3 t2 hw tp)\n          (call-void \"rt_w1d_p256_op\" 1 t3 t2 1 hw tp)\n          (call-void \"rt_w1d_p256_op\" 2 t4 p0x p0x hw tp)\n          (call-void \"rt_w1d_p256_op\" 3 p2x t3 t4 hw tp)\n          (call-void \"rt_w1d_p256_op\" 1 t3 t0 1 hw tp)\n          (call-void \"rt_w1d_p256_op\" 2 t3 t3 t3 hw tp)\n          (call-void \"rt_w1d_p256_op\" 2 t3 t3 t3 hw tp)\n          (call-void \"rt_w1d_p256_op\" 2 p0y t3 t3 hw tp)\n          (call-void \"rt_w1d_p256_op\" 3 t3 p0x p2x hw tp)\n          (call-void \"rt_w1d_p256_op\" 0 t3 t2 t3 hw tp)\n          (call-void \"rt_w1d_p256_op\" 3 p2y t3 p0y hw tp)\n          (while (< i 16)\n            (let* ((px i64 (if (== i 1) p0x (+ qti (shl (- i 1) 6)))) (py i64 (+ px 32))\n                   (qi i64 (+ qti (shl i 6))) (qyi i64 (+ qi 32)) (hi i64 (+ hsi (shl (- i 1) 5))))\n              (call-void \"rt_w1d_p256_op\" 3 hi p2x px hw tp)\n              (call-void \"rt_w1d_p256_op\" 1 t0 hi 1 hw tp)\n              (call-void \"rt_w1d_p256_op\" 0 t1 px t0 hw tp)\n              (call-void \"rt_w1d_p256_op\" 0 p2x p2x t0 hw tp)\n              (call-void \"rt_w1d_p256_op\" 3 t2 p2x t1 hw tp)\n              (call-void \"rt_w1d_p256_op\" 3 t4 p2y py hw tp)\n              (call-void \"rt_w1d_p256_op\" 0 t3 py t2 hw tp)\n              (if (< i 15) (call-void \"rt_w1d_p256_op\" 0 p2y p2y t2 hw tp))\n              (call-void \"rt_w1d_p256_op\" 1 t5 t4 1 hw tp)\n              (call-void \"rt_w1d_p256_op\" 3 t5 t5 t1 hw tp)\n              (call-void \"rt_w1d_p256_op\" 3 qi t5 p2x hw tp)\n              (call-void \"rt_w1d_p256_op\" 3 t5 t1 qi hw tp)\n              (call-void \"rt_w1d_p256_op\" 0 t5 t4 t5 hw tp)\n              (call-void \"rt_w1d_p256_op\" 3 qyi t5 t3 hw tp)\n              (call-void \"rt_w1d_p256_op\" 0 zacc zacc hi hw tp))\n            (set! i (+ i 1)))\n          (call-void \"rt_w1d_p256_inv\" zinv zacc hw tp)\n          (set! i 15)\n          (while (>= i 1)\n            (let* ((qi i64 (+ qti (shl i 6))) (qyi i64 (+ qi 32)))\n              (call-void \"rt_w1d_p256_op\" 1 t0 zinv 1 hw tp)\n              (call-void \"rt_w1d_p256_op\" 0 t1 t0 zinv hw tp)\n              (call-void \"rt_w1d_p256_op\" 0 qi qi t0 hw tp)\n              (call-void \"rt_w1d_p256_op\" 0 qyi qyi t1 hw tp)\n              (if (> i 1) (call-void \"rt_w1d_p256_op\" 0 zinv zinv (+ hsi (shl (- i 1) 5)) hw tp)))\n            (set! i (- i 1)))\n          (let* ((k ptr (i64->ptr kp)) (u ptr (i64->ptr ui))\n                 (k0 i64 (load i64 k 0)) (k1 i64 (load i64 k 8)) (k2 i64 (load i64 k 16))\n                 (k3 i64 (load i64 k 24)) (k4 i64 (load i64 k 32))\n                 (w0 i64 (or k0 (shl k1 52))) (w1 i64 (or (shr k1 12) (shl k2 40)))\n                 (w2 i64 (or (shr k2 24) (shl k3 28))) (w3 i64 (or (shr k3 36) (shl k4 16))))\n            (store i64 u 0 (or (shr w0 1) (shl w1 63)))\n            (store i64 u 8 (or (shr w1 1) (shl w2 63)))\n            (store i64 u 16 (or (shr w2 1) (shl w3 63)))\n            (store i64 u 24 (shr w3 1))\n            (memset (i64->ptr z0i) (trunc i8 0) 32)\n            (memcpy (i64->ptr sb) buf 64)\n            (memcpy (i64->ptr (+ sb 64)) (i64->ptr c1) 32)\n            (let ((j i64 50))\n              (while (>= j 1)\n                (let* ((bit i64 (* j 5)) (wi i64 (shr bit 6)) (bo i64 (and bit 63))\n                       (lo i64 (load i64 u (shl wi 3)))\n                       (vj i64 (and (if (<= bo 59)\n                                      (shr lo bo)\n                                      (or (shr lo bo) (shl (load i64 u (shl (+ wi 1) 3)) (- 64 bo))))\n                                    31))\n                       (neg i64 (xor (shr vj 4) 1))\n                       (idx i64 (and (xor vj (- 0 neg)) 15)))\n                  (if (!= hw 0)\n                    (progn\n                      (call-void \"rt_p256_dbl_hw\" sb 5)\n                      (call-void \"rt_ecc_lookup_hw\" qpi qti 2 16 idx)\n                      (call-void \"rt_p256_madd_hw\" sb qpi neg stp))\n                    (progn\n                      (call-void \"rt_w1d_ecc_p256_dbl_sw\" sb 5)\n                      (call-void \"rt_w1d_ecc_lookup\" qpi qti 8 16 idx)\n                      (call-void \"rt_w1d_ecc_p256_madd_sw\" sb qpi neg stp))))\n                (set! j (- j 1))))\n            (let* ((v0 i64 (and (load i64 u 0) 31)) (neg0 i64 (xor (shr v0 4) 1))\n                   (idx0 i64 (and (xor v0 (- 0 neg0)) 15)))\n              (if (!= hw 0)\n                (progn\n                  (call-void \"rt_p256_dbl_hw\" sb 5)\n                  (call-void \"rt_ecc_lookup_hw\" (+ sb 192) qti 2 16 idx0)\n                  (call-void \"rt_p256_sub_hw\" nyi z0i (+ sb 224)))\n                (progn\n                  (call-void \"rt_w1d_ecc_p256_dbl_sw\" sb 5)\n                  (call-void \"rt_w1d_ecc_lookup\" (+ sb 192) qti 8 16 idx0)\n                  (call-void \"rt_w1d_ecc_sub\" nyi z0i (+ sb 224) 1)))\n              (call-void \"rt_w1d_ecc_cmov\" (+ sb 224) nyi 4 (- 0 neg0))\n              (memcpy (i64->ptr (+ sb 256)) (i64->ptr c1) 32)))\n          (call-void \"rt_w1d_aead_zero_buf\" buf 2144)))"
+        ]
+    ]
 }
 
 /// Target stubs for the AES ECB/CBC-MAC/CTR, fast cache-HIT GCM, and SIMD ChaCha20 leaves (`a64-p` selects `a64-aead-hw`).
@@ -2198,20 +2095,44 @@ fn xa_air_rt_w1d_sha1_raw() -> Val {
                 xa_air_rt_w1d_hmac_sha1_routines(),
                 xa_append_fast(
                     xa_air_rt_w1d_aes_blk_sw(),
-                    xa_append_fast(xa_air_rt_w1d_aes_mode_builtins(), xa_air_rt_w1d_ecc_vmul_routine())
+                    xa_append_fast(xa_air_rt_w1d_aes_mode_builtins(), xa_air_rt_w1d_aes_ccm_entries())
                 )
             )
         )
     )
 }
 
-/// Complete SHA-1, HMAC-SHA1, and AES block-mode routine list merged into `xa-air-rt-w1d-routines` (eagerly expanded).
+/// Complete SHA-1, HMAC-SHA1, AES block-mode/CCM*, and P-256 ECC routine list merged into `xa-air-rt-w1d-routines` (eagerly expanded).
 pub fn xa_air_rt_w1d_sha1_routines() -> Val {
-    xa_air_rt_w1n_expand_list(xa_air_rt_w1d_sha1_raw(), None, xa_air_rt_w1n_stmpl(), None)
+    xa_append_fast(
+        xa_air_rt_w1n_expand_list(xa_air_rt_w1d_sha1_raw(), None, xa_air_rt_w1n_stmpl(), None),
+        xa_append_fast(
+            xa_air_rt_w1d_parse_one_loop(xa_air_rt_w1d_aes_ccm_core_specs(), None),
+            xa_append_fast(
+                xa_air_rt_w1d_parse_one_loop(xa_air_rt_w1d_aes_ccm_run_specs(), None),
+                xa_append_fast(
+                    xa_air_rt_w1d_parse_one_loop(xa_air_rt_w1d_ecc_vmul4_inv_specs(), None),
+                    xa_air_rt_w1d_parse_one_loop(xa_air_rt_w1d_ecc_vmul5_specs(), None)
+                )
+            )
+        )
+    )
 }
 
-/// Lazy SHA-1, HMAC-SHA1, and AES block-mode routine list merged into `xa-air-rt-w1d-routines-lazy` (expanded on demand).
+/// Lazy SHA-1, HMAC-SHA1, AES block-mode/CCM*, and P-256 ECC routine list merged into `xa-air-rt-w1d-routines-lazy` (expanded on demand).
 pub fn xa_air_rt_w1d_sha1_routines_lazy() -> Val {
-    xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_sha1_raw(), sym("w2p"), None, None)
+    xa_append_fast(
+        xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_sha1_raw(), sym("w2p"), None, None),
+        xa_append_fast(
+            xa_air_rt_w1d_parse_one_lazy_loop(xa_air_rt_w1d_aes_ccm_core_specs(), None),
+            xa_append_fast(
+                xa_air_rt_w1d_parse_one_lazy_loop(xa_air_rt_w1d_aes_ccm_run_specs(), None),
+                xa_append_fast(
+                    xa_air_rt_w1d_parse_one_lazy_loop(xa_air_rt_w1d_ecc_vmul4_inv_specs(), None),
+                    xa_air_rt_w1d_parse_one_lazy_loop(xa_air_rt_w1d_ecc_vmul5_specs(), None)
+                )
+            )
+        )
+    )
 }
 

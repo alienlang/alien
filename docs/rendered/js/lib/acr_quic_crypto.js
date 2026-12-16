@@ -571,8 +571,9 @@ function acr_quic_crypto__unmaskShortCipher(cipher, pkt, pnoff, end, hp, largest
       (cipher === acr_quic_crypto__cipherChacha20Poly1305()))) ||
     (!(al_len(hp) === klen)) ||
     (pnoff < 1n) ||
-    (al_wrap((pnoff + 20n)) > end) ||
     (end > al_len(pkt)) ||
+    (end < 20n) ||
+    (pnoff > al_wrap((end - 20n))) ||
     (!((al_at(pkt, 0n) & 128n) === 0n)))) {
     return null;
   } else {
@@ -623,8 +624,9 @@ function acr_quic_crypto__unmaskShortSlotCipher(cipher, pkt, pnoff, end, hpSlot,
       (cipher === acr_quic_crypto__cipherAes256Gcm()) ||
       (cipher === acr_quic_crypto__cipherChacha20Poly1305()))) ||
     (pnoff < 1n) ||
-    (al_wrap((pnoff + 20n)) > end) ||
     (end > al_len(pkt)) ||
+    (end < 20n) ||
+    (pnoff > al_wrap((end - 20n))) ||
     (!((al_at(pkt, 0n) & 128n) === 0n)))) {
     return null;
   } else if (((cipher === acr_quic_crypto__cipherAes128Gcm()) &&
@@ -766,8 +768,14 @@ function acr_quic_crypto__unprotectArgsOk(cipher, pkt, pnoff, end, long, key, iv
           (
             al_bool((pnoff >= 1n)) &&
             (
-              al_bool((al_wrap((pnoff + 20n)) <= end)) &&
-              (al_bool((end <= al_len(pkt))) && al_eq(long, al_bool((!((al_at(pkt, 0n) & 128n) === 0n)))))
+              al_bool((end <= al_len(pkt))) &&
+              (
+                al_bool((end >= 20n)) &&
+                (
+                  al_bool((pnoff <= al_wrap((end - 20n)))) &&
+                  al_eq(long, al_bool((!((al_at(pkt, 0n) & 128n) === 0n))))
+                )
+              )
             )
           )
         )

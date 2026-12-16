@@ -29,13 +29,13 @@
 (def- xa-air-rt-w1d-b2b-sigma-row-bytes (row acc)
   (if (null row) acc (xa-air-rt-w1d-b2b-sigma-row-bytes (cdr row) (cons (fxshl (car row) 3) acc))))
 
-;; Flatten all 12 RFC 7693 SIGMA rows into a 192-byte byte-offset table for `.rodata` (appended after IV at `iv+64`).
+;; Flatten all 10 RFC 7693 SIGMA rows into a 160-byte byte-offset table for `.rodata` (appended after IV at `iv+64`).
 (def- xa-air-rt-w1d-b2b-sigma-bytes (rows acc)
   (if (null rows)
     (reverse acc)
     (xa-air-rt-w1d-b2b-sigma-bytes (cdr rows) (xa-air-rt-w1d-b2b-sigma-row-bytes (car rows) acc))))
 
-;; Static BLAKE2b and Argon2 data: 64-byte LE IV + 192-byte SIGMA byte-offset table at `iv+64`, and error messages.
+;; Static BLAKE2b and Argon2 data: 64-byte LE IV + 160-byte SIGMA byte-offset table at `iv+64`, and error messages.
 (def xa-air-rt-w1d-blake2b-data ()
   (list
     (list 'data "rt_d_blake2b_iv" "raw"
@@ -47,7 +47,7 @@
     '(data "rt_d_argon2_bad" "string"
        "i32-vec-argon2-fill-block: invalid block vector, offset, or xor flag\n")))
 
-;; RFC 7693 Section 2.7 message-word permutation rows for rounds 0..11 (rows 10 and 11 repeat 0 and 1).
+;; RFC 7693 Section 2.7 message-word permutation rows 0..9 (rounds 10 and 11 wrap to rows 0 and 1 in the loop).
 (def- xa-air-rt-w1d-b2b-sigma ()
   '((0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)
     (14 10 4 8 9 15 13 6 1 12 0 2 11 7 5 3)
@@ -58,9 +58,7 @@
     (12 5 1 15 14 13 4 10 0 7 6 3 9 2 8 11)
     (13 11 7 14 12 1 3 9 5 0 15 4 8 6 2 10)
     (6 15 14 9 11 3 0 8 12 2 13 7 1 4 10 5)
-    (10 2 8 4 7 6 1 5 15 11 9 14 3 12 13 0)
-    (0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)
-    (14 10 4 8 9 15 13 6 1 12 0 2 11 7 5 3)))
+    (10 2 8 4 7 6 1 5 15 11 9 14 3 12 13 0)))
 
 ;; Emit one RFC 7693 G(v, a, b, c, d, m[sig[jx]], m[sig[jy]]) quarter-round indexed by public round row `sp`.
 (def- xa-air-rt-w1d-b2b-g (va vb vc vd jx jy)
@@ -117,8 +115,8 @@
           (v15 i64 (load i64 iv 56)))
         (list 'while '(< r 12)
           (cons 'progn body)
-          '(set! sp (ptr+ sp 16))
-          '(set! r (+ r 1)))
+          '(set! r (+ r 1))
+          '(set! sp (ptr+ iv (+ 64 (shl (select (< r 10) r (- r 10)) 4)))))
         '(store i64 st 0 (xor (load i64 st 0) (xor v0 v8)))
         '(store i64 st 8 (xor (load i64 st 8) (xor v1 v9)))
         '(store i64 st 16 (xor (load i64 st 16) (xor v2 v10)))

@@ -1934,6 +1934,11 @@ export function xctRtKind(name: string): unknown {
   } else if ((al_equal(name, "rt_b_bytes_hkdf_sha256_expand") ||
     al_equal(name, "rt_b_bytes_hkdf_sha256_expand_label"))) {
     return "hkdf";
+  } else if ((al_equal(name, "rt_b_bytes_hmac_sha384_init") ||
+    al_equal(name, "rt_b_bytes_hmac_sha384_mac") ||
+    al_equal(name, "rt_b_bytes_aes128_ccm_star_seal") ||
+    al_equal(name, "rt_b_bytes_aes128_ccm_star_open"))) {
+    return "wl-crypto";
   } else if (al_equal(name, "rt_b_bytes_sha256_from_midstate")) {
     return "sha256-mid";
   } else if ((al_equal(name, "rt_b_bytes_blake2b") || al_equal(name, "rt_b_bytes_blake2b_param"))) {

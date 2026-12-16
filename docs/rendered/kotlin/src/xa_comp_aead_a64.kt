@@ -824,9 +824,10 @@ private fun xaA64aeCbcmacIr(lbl: Any?): Any? {
         val __th_4 = xaA64C4("ldr-x", 12L, 15L, 16L, __th_3)
         val __th_5 = xaA64C4("ldr-x", 13L, 15L, 24L, __th_4)
         val __th_6 = xaA64C2("lbl", ".La_cm_lp", __th_5)
-        val __th_7 = xaA64C3("cbz", 13L, ".La_cm_dn", __th_6)
-        val __th_8 = xaA64C4("ldr-q", 1L, 12L, 0L, __th_7)
-        xaA64C4("v-eor", 0L, 0L, 1L, __th_8)
+        val __th_7 = xaA64C3("cmp-i", 13L, 0L, __th_6)
+        val __th_8 = xaA64C3("bcond", "le", ".La_cm_dn", __th_7)
+        val __th_9 = xaA64C4("ldr-q", 1L, 12L, 0L, __th_8)
+        xaA64C4("v-eor", 0L, 0L, 1L, __th_9)
     }
     return reverse(
         run {

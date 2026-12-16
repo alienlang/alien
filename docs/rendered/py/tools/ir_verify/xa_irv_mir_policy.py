@@ -1465,6 +1465,7 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bytes_sha384") or
             al_equal(nm, "rt_b_bytes_sha1") or
             al_equal(nm, "rt_b_bytes_hmac_sha256_init") or
+            al_equal(nm, "rt_b_bytes_hmac_sha384_init") or
             al_equal(nm, "rt_b_bytes_sha256_midstate") or
             al_equal(nm, "rt_b_bytes_keccak_f1600_4x")):
             return 1
@@ -1487,7 +1488,8 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bytes_aes128_ecb_decrypt_block") or
             al_equal(nm, "rt_b_bytes_aes256_ecb_decrypt_block") or
             al_equal(nm, "rt_b_bytes_hmac_sha1") or
-            al_equal(nm, "rt_b_bytes_hmac_sha256_mac")):
+            al_equal(nm, "rt_b_bytes_hmac_sha256_mac") or
+            al_equal(nm, "rt_b_bytes_hmac_sha384_mac")):
             return 2
         elif (al_equal(nm, "rt_b_bytes_patch_u32") or
             al_equal(nm, "rt_b_bytes_write_file") or
@@ -1530,7 +1532,10 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bytes_sha256_slice") or
             al_equal(nm, "rt_b_bytes_hkdf_sha256_expand_label")):
             return 4
-        elif (al_equal(nm, "rt_b_bytes_blake2b_param") or al_equal(nm, "rt_b_bytes_sha256_from_midstate")):
+        elif (al_equal(nm, "rt_b_bytes_blake2b_param") or
+            al_equal(nm, "rt_b_bytes_sha256_from_midstate") or
+            al_equal(nm, "rt_b_bytes_aes128_ccm_star_seal") or
+            al_equal(nm, "rt_b_bytes_aes128_ccm_star_open")):
             return 5
         else:
             return -1

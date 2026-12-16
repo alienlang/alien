@@ -36,16 +36,6 @@
   ;; Return the static 16-byte all-zero block.
   (def- zero16 () -> str (wl-rep-lit 16 0))
 
-  ;; Return the static 128-byte HMAC-SHA-384 ipad pad literal (0x36 repeated).
-  (def- ipad128 () -> str (wl-rep-lit 128 54))
-
-  ;; Return the static 128-byte HMAC-SHA-384 opad pad literal (0x5c repeated).
-  (def- opad128 () -> str (wl-rep-lit 128 92))
-
-  ;; Swap byte order of an unsigned 16-bit word (big-endian <-> little-endian u16).
-  (def- u16-bswap ((v i64)) -> i64
-    (fxor (fxshl (fxand v 255) 8) (fxand (fxshr v 8) 255)))
-
   ;; Swap byte order of an unsigned 32-bit word (big-endian <-> little-endian u32).
   (def- u32-bswap ((v i64)) -> i64
     (fxor (fxor (fxshl (fxand v 255) 24) (fxshl (fxand v 65280) 8))
@@ -80,16 +70,6 @@
            ((sb !strbuf) (strbuf-push-byte! sb (fxand v 255)))
            ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 8) 255))))
       (strbuf-to-str sb)))
-
-  ;; Push n big-endian bytes of non-negative integer v into sb, from shift sh down to 0.
-  (def- push-be-loop ((sb !strbuf) (v i64) (sh i64)) -> !strbuf
-    (if (fx< sh 0)
-      sb
-      (push-be-loop (strbuf-push-byte! sb (fxand (fxshr v sh) 255)) v (fx- sh 8))))
-
-  ;; Encode non-negative integer v as n big-endian bytes (n in 1..8).
-  (def- encode-be ((v i64) (n i64)) -> str
-    (strbuf-to-str (push-be-loop (strbuf-new n) v (fx* (fx- n 1) 8))))
 
   ;; Read an unsigned 32-bit big-endian integer from s at offset off.
   (def- u32-be-at ((s str) (off i64)) -> i64
@@ -402,170 +382,6 @@
          (fx<= pt-len (fx- max-ct tag-len))
          (ccm-len-fits pt-len l-val)))
 
-  ;; Build the 16-byte CCM* initial counter block A_0 = (L-1) || nonce || 0^L without byte loops.
-  (def- ccm-a0 ((nonce str) (l-val i64)) -> str
-    (let* (((sb !strbuf) (strbuf-push-byte! (strbuf-new 16) (fx- l-val 1)))
-           ((sb !strbuf) (strbuf-push-str! sb nonce)))
-      (if (fx= l-val 2)
-        (strbuf-to-str (strbuf-push-u16! sb 0))
-        (strbuf-to-str (strbuf-push-slice! sb (zero16) 0 l-val)))))
-
-  ;; Build a 16-byte CCM* counter block A_i = (L-1) || nonce || be_L(ctr) in one strbuf allocation.
-  (def- ccm-counter-block ((nonce str) (l-val i64) (ctr i64)) -> str
-    (let* (((sb !strbuf) (strbuf-push-byte! (strbuf-new 16) (fx- l-val 1)))
-           ((sb !strbuf) (strbuf-push-str! sb nonce)))
-      (strbuf-to-str (push-be-loop sb ctr (fx* (fx- l-val 1) 8)))))
-
-  ;; Append 0..15 zero padding bytes to sb in one slice copy (zero byte loop).
-  (def- ccm-push-zero-pad! ((sb !strbuf) (pad i64)) -> !strbuf
-    (if (fx= pad 0) sb (strbuf-push-slice! sb (zero16) 0 pad)))
-
-  ;; Append the 16-byte CCM* initial CBC-MAC block B_0 directly into sb (pt-len <= 256 MiB < 2^32).
-  (def- ccm-push-b0! ((sb !strbuf) (nonce str) (l-val i64) (has-aad bool) (tag-len i64) (pt-len i64)) -> !strbuf
-    (let* ((adata-bit (if has-aad 64 0))
-           (m-prime (if (fx= tag-len 0) 0 (fxshr (fx- tag-len 2) 1)))
-           (flags (fxor adata-bit (fxor (fxshl m-prime 3) (fx- l-val 1))))
-           ((sb !strbuf) (strbuf-push-str! (strbuf-push-byte! sb flags) nonce)))
-      (cond
-        ((fx= l-val 2) (strbuf-push-u16! sb (u16-bswap pt-len)))
-        ((fx= l-val 3) (strbuf-push-u16! (strbuf-push-byte! sb (fxand (fxshr pt-len 16) 255)) (u16-bswap pt-len)))
-        ((fx= l-val 4) (strbuf-push-u32! sb (u32-bswap pt-len)))
-        (t (strbuf-push-u32! (strbuf-push-slice! sb (zero16) 0 (fx- l-val 4)) (u32-bswap pt-len))))))
-
-  ;; Byte length of the RFC 3610 AAD length header for non-empty AAD.
-  (def- ccm-aad-hdr-len ((aad-len i64)) -> i64
-    (cond ((fx< aad-len 65280) 2) ((fx< aad-len 4294967296) 6) (t 10)))
-
-  ;; Append RFC 3610 AAD length prefix for aad-len bytes (header length hlen in {2, 6, 10}) into sb.
-  (def- ccm-push-aad-hdr! ((sb !strbuf) (aad-len i64) (hlen i64)) -> !strbuf
-    (cond
-      ((fx= hlen 2) (strbuf-push-u16! sb (u16-bswap aad-len)))
-      ((fx= hlen 6)
-       (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-byte! sb 255) 254) (u32-bswap aad-len)))
-      (t (push-be-loop (strbuf-push-byte! (strbuf-push-byte! sb 255) 255) aad-len 56))))
-
-  ;; Append RFC 3610 AAD length header, AAD bytes, and trailing zero padding to a 16-byte boundary.
-  (def- ccm-push-aad! ((sb !strbuf) (aad str) (aad-len i64)) -> !strbuf
-    (let* ((hlen (ccm-aad-hdr-len aad-len))
-           ((sb !strbuf) (ccm-push-aad-hdr! sb aad-len hlen))
-           ((sb !strbuf) (strbuf-push-str! sb aad))
-           (pad (fxand (fx- 16 (fxand (fx+ hlen aad-len) 15)) 15)))
-      (ccm-push-zero-pad! sb pad)))
-
-  ;; Chain AES-128 CBC-MAC over data[off..end) in bounded 64 KiB chunks, zero-padding only the final chunk to 16 B.
-  (def- ccm-cbc-mac-feed ((key16 str) (mac str) (data str) (off i64) (end i64)) -> str
-    (if (fx>= off end)
-      mac
-      (let* ((rem (fx- end off))
-             (take (if (fx> rem 65536) 65536 rem))
-             (pad (fxand (fx- 16 (fxand take 15)) 15))
-             ((sb !strbuf) (strbuf-new (fx+ take pad)))
-             ((sb !strbuf) (strbuf-push-slice! sb data off (fx+ off take)))
-             ((sb !strbuf) (ccm-push-zero-pad! sb pad)))
-        (ccm-cbc-mac-feed key16 (bytes-aes128-cbc-mac key16 mac (strbuf-to-str sb)) data (fx+ off take) end))))
-
-  ;; Chain AES-128 CBC-MAC over non-empty RFC 3610 formatted AAD (header || aad || zero-pad) in bounded 64 KiB chunks.
-  (def- ccm-cbc-mac-aad ((key16 str) (mac str) (aad str) (alen i64)) -> str
-    (let* ((hlen (ccm-aad-hdr-len alen))
-           (cap0 (fx- 65536 hlen))
-           (first (if (fx> alen cap0) cap0 alen))
-           (pad0 (fxand (fx- 16 (fxand (fx+ hlen first) 15)) 15))
-           ((sb !strbuf) (ccm-push-aad-hdr! (strbuf-new (fx+ (fx+ hlen first) pad0)) alen hlen))
-           ((sb !strbuf) (strbuf-push-slice! sb aad 0 first))
-           ((sb !strbuf) (ccm-push-zero-pad! sb pad0))
-           (mac1 (bytes-aes128-cbc-mac key16 mac (strbuf-to-str sb))))
-      (ccm-cbc-mac-feed key16 mac1 aad first alen)))
-
-  ;; Straight-line fast-path CBC-MAC for L=2 (13-byte nonce), 1 <= alen < 65280, plen > 0, total <= 65536 B.
-  ;; Keeps arity at 6 (zero TCB arg spills) and avoids any `if` merge on `!strbuf` so every push stays FBIP.
-  (def- ccm-cbc-mac-l2 ((key16 str) (nonce str) (aad str) (pt str) (pt-off i64) (tag-len i64)) -> str
-    (let* ((alen (len aad))
-           (plen (fx- (len pt) pt-off))
-           (a-tot (fxand (fx+ (fx+ 2 alen) 15) -16))
-           (p-tot (fxand (fx+ plen 15) -16))
-           (apad (fxand (fx- 16 (fxand (fx+ 2 alen) 15)) 15))
-           (ppad (fxand (fx- 16 (fxand plen 15)) 15))
-           (flags (fxor 64 (fxor (fxshl (fxshr (fx- tag-len 2) 1) 3) 1)))
-           ((sb !strbuf) (strbuf-push-byte! (strbuf-new (fx+ 16 (fx+ a-tot p-tot))) flags))
-           ((sb !strbuf) (strbuf-push-str! sb nonce))
-           ((sb !strbuf) (strbuf-push-u32! sb (fxor (u16-bswap plen) (fxshl (u16-bswap alen) 16))))
-           ((sb !strbuf) (strbuf-push-str! sb aad))
-           ((sb !strbuf) (strbuf-push-slice! sb (zero16) 0 apad))
-           ((sb !strbuf) (strbuf-push-slice! sb pt pt-off (fx+ pt-off plen))))
-      (if (fx= ppad 0)
-        (bytes-aes128-cbc-mac key16 (zero16) (strbuf-to-str sb))
-        (bytes-aes128-cbc-mac key16 (zero16) (strbuf-to-str (strbuf-push-slice! sb (zero16) 0 ppad))))))
-
-  ;; Compute the full 16-byte unencrypted CCM* CBC-MAC over B_0, padded AAD, and padded pt[pt-off..len(pt)).
-  ;; Keeps arity at 6 (zero TCB spills), uses a single <= 64 KiB buffer for small packets, and streams 64 KiB chunks above.
-  (def- ccm-cbc-mac16-at ((key16 str) (nonce str) (aad str) (pt str) (pt-off i64) (tag-len i64)) -> str
-    (let* ((l-val (fx- 15 (len nonce)))
-           (alen (len aad))
-           (plen (fx- (len pt) pt-off)))
-      (if (and (fx<= alen 65504) (fx<= plen 65504))
-        (let* ((a-tot (if (fx= alen 0) 0 (fxand (fx+ (fx+ (ccm-aad-hdr-len alen) alen) 15) -16)))
-               (p-tot (if (fx= plen 0) 0 (fxand (fx+ plen 15) -16)))
-               (tot (fx+ 16 (fx+ a-tot p-tot))))
-          (cond
-            ((fx> tot 65536)
-             (let* ((b0 (strbuf-to-str (ccm-push-b0! (strbuf-new 16) nonce l-val (fx> alen 0) tag-len plen)))
-                    (m0 (bytes-aes128-cbc-mac key16 (zero16) b0))
-                    (m1 (if (fx= alen 0) m0 (ccm-cbc-mac-aad key16 m0 aad alen))))
-               (if (fx= plen 0) m1 (ccm-cbc-mac-feed key16 m1 pt pt-off (fx+ pt-off plen)))))
-            ((and (fx= l-val 2) (fx> alen 0) (fx< alen 65280) (fx> plen 0))
-             (ccm-cbc-mac-l2 key16 nonce aad pt pt-off tag-len))
-            (t
-             (let* (((sb !strbuf) (ccm-push-b0! (strbuf-new tot) nonce l-val (fx> alen 0) tag-len plen))
-                    ((sb !strbuf) (if (fx= alen 0) sb (ccm-push-aad! sb aad alen)))
-                    ((sb !strbuf)
-                     (if (fx= plen 0)
-                       sb
-                       (ccm-push-zero-pad! (strbuf-push-slice! sb pt pt-off (fx+ pt-off plen))
-                                           (fxand (fx- 16 (fxand plen 15)) 15)))))
-               (bytes-aes128-cbc-mac key16 (zero16) (strbuf-to-str sb))))))
-        (let* ((b0 (strbuf-to-str (ccm-push-b0! (strbuf-new 16) nonce l-val (fx> alen 0) tag-len plen)))
-               (m0 (bytes-aes128-cbc-mac key16 (zero16) b0))
-               (m1 (if (fx= alen 0) m0 (ccm-cbc-mac-aad key16 m0 aad alen))))
-          (if (fx= plen 0) m1 (ccm-cbc-mac-feed key16 m1 pt pt-off (fx+ pt-off plen)))))))
-
-  ;; Word-wise constant-time XOR of a[i..tlen) and b[i..tlen) into sb (tlen is even in 4..16).
-  (def- ccm-xor-tag-loop ((sb !strbuf) (a str) (b str) (i i64) (tlen i64)) -> str
-    (cond
-      ((fx<= (fx+ i 4) tlen)
-       (ccm-xor-tag-loop (strbuf-push-u32! sb (fxxor (bytes-u32-at a i) (bytes-u32-at b i))) a b (fx+ i 4) tlen))
-      ((fx<= (fx+ i 2) tlen)
-       (ccm-xor-tag-loop (strbuf-push-u16! sb (fxxor (bytes-u16-at a i) (bytes-u16-at b i))) a b (fx+ i 2) tlen))
-      (t (strbuf-to-str sb))))
-
-  ;; Constant-time prefix equality check of a[0..tlen) vs b[0..tlen) without slicing (tlen in 4..16 even).
-  (def- ccm-tag-eq-head-loop ((a str) (b str) (i i64) (tlen i64) (diff i64)) -> bool
-    (cond
-      ((fx<= (fx+ i 4) tlen)
-       (ccm-tag-eq-head-loop a b (fx+ i 4) tlen (fxor diff (fxxor (bytes-u32-at a i) (bytes-u32-at b i)))))
-      ((fx<= (fx+ i 2) tlen)
-       (ccm-tag-eq-head-loop a b (fx+ i 2) tlen (fxor diff (fxxor (bytes-u16-at a i) (bytes-u16-at b i)))))
-      (t (fx= diff 0))))
-
-  ;; Constant-time prefix equality check of a[0..tlen) vs b[0..tlen) with straight-line 8-byte fast path.
-  ;; ct-check: 0s,1s
-  (def- ccm-tag-eq-head ((a str) (b str) (tlen i64)) -> bool
-    (if (fx= tlen 8)
-      (fx= (fxor (fxxor (bytes-u32-at a 0) (bytes-u32-at b 0))
-                 (fxxor (bytes-u32-at a 4) (bytes-u32-at b 4))) 0)
-      (ccm-tag-eq-head-loop a b 0 tlen 0)))
-
-  ;; Constant-time check that (a[0..tlen) XOR b[0..tlen)) equals c[c-off..c-off+tlen) without allocating.
-  ;; ct-check: 0s,1s,2s
-  (def- ccm-xor-eq-at ((a str) (b str) (c str) (c-off i64) (i i64) (tlen i64) (diff i64)) -> bool
-    (cond
-      ((fx<= (fx+ i 4) tlen)
-       (ccm-xor-eq-at a b c c-off (fx+ i 4) tlen
-         (fxor diff (fxxor (fxxor (bytes-u32-at a i) (bytes-u32-at b i)) (bytes-u32-at c (fx+ c-off i))))))
-      ((fx<= (fx+ i 2) tlen)
-       (ccm-xor-eq-at a b c c-off (fx+ i 2) tlen
-         (fxor diff (fxxor (fxxor (bytes-u16-at a i) (bytes-u16-at b i)) (bytes-u16-at c (fx+ c-off i))))))
-      (t (fx= diff 0))))
-
   ;; Encrypt and authenticate plaintext with RFC 3610 / IEEE 802.15.4 AES-128-CCM*.
   ;; Supports ciphertexts (len(pt) + tag-len) up to CCM-STAR-MAX-CT-LEN (256 MiB) and returns Err above it.
   ;; Note: tag-len = 0 selects IEEE 802.15.4 encryption-only mode (no integrity over AAD or plaintext).
@@ -581,35 +397,13 @@
         ((not (ccm-len-fits plen l-val)) (res/Err "crypto_wl: ccm* plaintext exceeds 2^(8*L)-1"))
         ((fx> plen (fx- (CCM-STAR-MAX-CT-LEN) tag-len))
          (res/Err "crypto_wl: ccm* ciphertext exceeds 256 MiB limit"))
-        ((fx= tag-len 0)
-         (res/Ok (bytes-aes128-ctr32be key16 (ccm-counter-block nonce l-val 1) pt)))
-        ((and (fx> plen 0) (fx<= plen 65536))
-         ;; Single-pass CTR starting at A_0 encrypts (T_mac ^ S_0) in block 0 and pt in blocks 1..k.
-         (let* ((t-mac (ccm-cbc-mac16-at key16 nonce aad pt 0 tag-len))
-                (enc (bytes-aes128-ctr32be key16 (ccm-a0 nonce l-val) (cat t-mac pt)))
-                ((outb !strbuf) (strbuf-push-slice! (strbuf-new (fx+ plen tag-len)) enc 16 (fx+ 16 plen))))
-           (res/Ok (strbuf-to-str (strbuf-push-slice! outb enc 0 tag-len)))))
-        (t
-         (let* ((s0 (bytes-aes128-ecb-block key16 (ccm-a0 nonce l-val)))
-                (t-mac (ccm-cbc-mac16-at key16 nonce aad pt 0 tag-len))
-                (u-tag (ccm-xor-tag-loop (strbuf-new tag-len) t-mac s0 0 tag-len)))
-           (if (fx= plen 0)
-             (res/Ok u-tag)
-             (let ((ct-body (bytes-aes128-ctr32be key16 (ccm-counter-block nonce l-val 1) pt))
-                   (out-len (fx+ plen tag-len)))
-               (res/Ok
-                 (if (fx<= out-len 67108864)
-                   (cat ct-body u-tag)
-                   (strbuf-to-str (strbuf-push-str! (strbuf-push-str! (strbuf-new out-len) ct-body) u-tag)))))))))))
+        (t (res/Ok (bytes-aes128-ccm-star-seal key16 nonce aad pt tag-len))))))
 
-  ;; Build the single-pass CTR input (ct[pt-len..clen) || 0^(16-tag-len) || ct[0..pt-len)) straight-line.
-  (def- ccm-open-fused-in ((ct str) (pt-len i64) (clen i64) (tag-len i64)) -> str
-    (if (fx= tag-len 16)
-      (let* (((sb !strbuf) (strbuf-push-slice! (strbuf-new (fx+ 16 pt-len)) ct pt-len clen)))
-        (strbuf-to-str (strbuf-push-slice! sb ct 0 pt-len)))
-      (let* (((sb !strbuf) (strbuf-push-slice! (strbuf-new (fx+ 16 pt-len)) ct pt-len clen))
-             ((sb !strbuf) (strbuf-push-slice! sb (zero16) 0 (fx- 16 tag-len))))
-        (strbuf-to-str (strbuf-push-slice! sb ct 0 pt-len)))))
+  ;; Constant-time RFC 3610 / IEEE 802.15.4 AES-128-CCM* open core returning raw `str | nil` (`nil` on tag mismatch)
+  ;; without branching on the authentication verdict; checked by `--ct-check-all` on both x86-64 and AArch64.
+  ;; ct-check: 0s,3s
+  (def- ccm-star-open-core ((key16 str) (nonce str) (aad str) (ct str) (tag-len i64)) -> any
+    (bytes-aes128-ccm-star-open key16 nonce aad ct tag-len))
 
   ;; Decrypt and verify ciphertext with RFC 3610 / IEEE 802.15.4 AES-128-CCM* (zero plaintext on tag error).
   ;; Supports ciphertexts up to CCM-STAR-MAX-CT-LEN (256 MiB) and returns Err above it.
@@ -629,24 +423,9 @@
              ((not (ccm-len-fits pt-len l-val)) (res/Err "crypto_wl: ccm* ciphertext exceeds 2^(8*L)-1"))
              ((fx> clen (CCM-STAR-MAX-CT-LEN))
               (res/Err "crypto_wl: ccm* ciphertext exceeds 256 MiB limit"))
-             ((fx= tag-len 0)
-              (res/Ok (bytes-aes128-ctr32be key16 (ccm-counter-block nonce l-val 1) ct)))
-             ((and (fx> pt-len 0) (fx<= pt-len 65536))
-              ;; Single-pass CTR starting at A_0 recovers expected T_mac in block 0 and pt in blocks 1..k.
-              (let* ((dec (bytes-aes128-ctr32be key16 (ccm-a0 nonce l-val)
-                                                (ccm-open-fused-in ct pt-len clen tag-len)))
-                     (t-mac (ccm-cbc-mac16-at key16 nonce aad dec 16 tag-len)))
-                (if (ccm-tag-eq-head t-mac dec tag-len)
-                  (res/Ok (ct-slice-fast dec 16 (fx+ 16 pt-len)))
-                  (res/Err "crypto_wl: ccm* authentication failed"))))
              (t
-              (let* ((s0 (bytes-aes128-ecb-block key16 (ccm-a0 nonce l-val)))
-                     (pt (if (fx= pt-len 0)
-                           ""
-                           (bytes-aes128-ctr32be key16 (ccm-counter-block nonce l-val 1)
-                                                 (ct-slice-fast ct 0 pt-len))))
-                     (t-mac (ccm-cbc-mac16-at key16 nonce aad pt 0 tag-len)))
-                (if (ccm-xor-eq-at t-mac s0 ct pt-len 0 tag-len 0)
+              (let ((pt (ccm-star-open-core key16 nonce aad ct tag-len)))
+                (if (stringp pt)
                   (res/Ok pt)
                   (res/Err "crypto_wl: ccm* authentication failed"))))))))))
 
@@ -783,71 +562,30 @@
   ;; 7. RFC 2104 HMAC-SHA-384, RFC 5869 HKDF-SHA-384 & IEEE 802.11 KDFs
   ;; ==========================================================================
 
-  ;; Precomputed RFC 2104 HMAC-SHA-384 key context holding the 128-byte ipad and opad blocks.
-  ;; Lifecycle: ipad and opad live in immutable GC strings with no in-place wipe API; callers requiring
+  ;; Precomputed RFC 2104 HMAC-SHA-384 key context holding the 128-byte ipad||opad SHA-384 midstate.
+  ;; Lifecycle: midstate lives in an immutable GC string with no in-place wipe API; callers requiring
   ;; mlock/zeroize-on-drop should hold keys in SecretBuf via lib/os_net_wl_crypto_port.aln.
-  (struct HmacSha384Key (ipad str) (opad str))
+  (struct HmacSha384Key (state str))
 
-  ;; Append k[i..n) XORed with repeated constant byte mask (m32 = 4 copies, m8 = 1 copy) directly into sb.
-  (def- push-xor-const-u32! ((sb !strbuf) (k str) (i i64) (n i64) (m32 i64) (m8 i64)) -> !strbuf
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (push-xor-const-u32! (strbuf-push-u32! sb (fxxor (bytes-u32-at k i) m32)) k (fx+ i 4) n m32 m8))
-      ((fx< i n)
-       (push-xor-const-u32! (strbuf-push-byte! sb (fxxor (byte k i) m8)) k (fx+ i 1) n m32 m8))
-      (t sb)))
-
-  ;; Build a 128-byte padded HMAC block (k-raw XOR mask || pad128[0..128-klen)) with zero intermediate allocations.
-  (def- hmac384-pad-block ((k-raw str) (klen i64) (m32 i64) (m8 i64) (pad128 str)) -> str
-    (let* ((rem (fx- 128 klen))
-           ((sb !strbuf) (push-xor-const-u32! (strbuf-new 128) k-raw 0 klen m32 m8)))
-      (if (fx= rem 0)
-        (strbuf-to-str sb)
-        (strbuf-to-str (strbuf-push-slice! sb pad128 0 rem)))))
-
-  ;; Initialize a reusable RFC 2104 HMAC-SHA-384 key context (precomputes 128-byte ipad and opad blocks once).
-  ;; Key pads stay in immutable GC memory until collected; see HmacSha384Key for lifecycle guidance.
+  ;; Initialize a reusable RFC 2104 HMAC-SHA-384 key context (precomputes 128-byte ipad||opad SHA-384 midstate once).
+  ;; Key midstates stay in immutable GC memory until collected; see HmacSha384Key for lifecycle guidance.
   ;; ct-check: 0s
   (def hmac-sha384-init ((key str)) -> HmacSha384Key
-    (let* ((k-raw (if (fx> (len key) 128) (bytes-sha384 key) key))
-           (klen (len k-raw))
-           (ipad (hmac384-pad-block k-raw klen 909522486 54 (ipad128)))
-           (opad (hmac384-pad-block k-raw klen 1549556828 92 (opad128))))
-      (make-hmacsha384key ipad opad)))
-
-  ;; Raw 48-byte RFC 2104 HMAC-SHA-384 core over validated 128-byte ipad and opad blocks.
-  ;; Assembles the inner frame with strbuf so messages above cat's 64 MiB limit succeed up to 256 MiB - 128 B.
-  (def- hmac-sha384-mac-raw ((ipad str) (opad str) (msg str)) -> str
-    (let* (((sb !strbuf) (strbuf-push-str! (strbuf-new (fx+ 128 (len msg))) ipad))
-           (inner (bytes-sha384 (strbuf-to-str (strbuf-push-str! sb msg))))
-           ((sb2 !strbuf) (strbuf-push-str! (strbuf-new 176) opad)))
-      (bytes-sha384 (strbuf-to-str (strbuf-push-str! sb2 inner)))))
+    (make-hmacsha384key (bytes-hmac-sha384-init key)))
 
   ;; Compute the 48-byte RFC 2104 HMAC-SHA-384 MAC of msg using a precomputed HmacSha384Key context.
-  ;; Re-validates 128-byte ipad/opad lengths so forged struct instances return Err instead of wrong MACs.
-  ;; ct-check: 0[ss],1s
+  ;; Validates the 128-byte midstate length before invoking the native builtin so forged structs return Err cleanly.
+  ;; ct-check: 0[s],1s
   (def hmac-sha384-mac ((hk HmacSha384Key) (msg str)) -> (res/Result str str)
-    (let ((ipad (hmacsha384key-ipad hk))
-          (opad (hmacsha384key-opad hk)))
-      (if (not (and (fx= (len ipad) 128) (fx= (len opad) 128)))
-        (res/Err "crypto_wl: hmac-sha384-mac requires 128-byte ipad and opad")
-        (res/Ok (hmac-sha384-mac-raw ipad opad msg)))))
-
-  ;; Build (k-raw XOR mask || pad128[0..128-klen) || tail) in one strbuf without intermediate ipad/opad strings.
-  (def- hmac384-frame ((k-raw str) (klen i64) (m32 i64) (m8 i64) (pad128 str) (tail str)) -> str
-    (let* ((rem (fx- 128 klen))
-           ((sb !strbuf) (push-xor-const-u32! (strbuf-new (fx+ 128 (len tail))) k-raw 0 klen m32 m8)))
-      (if (fx= rem 0)
-        (strbuf-to-str (strbuf-push-str! sb tail))
-        (strbuf-to-str (strbuf-push-str! (strbuf-push-slice! sb pad128 0 rem) tail)))))
+    (let ((st (hmacsha384key-state hk)))
+      (if (not (fx= (len st) 128))
+        (res/Err "crypto_wl: hmac-sha384-mac requires a 128-byte midstate")
+        (res/Ok (bytes-hmac-sha384-mac st msg)))))
 
   ;; Compute the 48-byte RFC 2104 / RFC 4231 HMAC-SHA-384 MAC of msg under key (128-byte block).
   ;; ct-check: 0s,1s
   (def hmac-sha384 ((key str) (msg str)) -> str
-    (let* ((k-raw (if (fx> (len key) 128) (bytes-sha384 key) key))
-           (klen (len k-raw))
-           (inner (bytes-sha384 (hmac384-frame k-raw klen 909522486 54 (ipad128) msg))))
-      (bytes-sha384 (hmac384-frame k-raw klen 1549556828 92 (opad128) inner))))
+    (bytes-hmac-sha384-mac (bytes-hmac-sha384-init key) msg))
 
   ;; Perform RFC 5869 HKDF-Extract with SHA-384 (empty salt defaults to 48 zero bytes).
   ;; ct-check: 0s,1s
@@ -858,8 +596,7 @@
   (def- hkdf-sha384-loop ((hk HmacSha384Key) (info str) (n i64) (i i64) (prev str) (acc (list str))) -> str
     (if (fx> i n)
       (bytes-concat (reverse acc))
-      (let ((blk (hmac-sha384-mac-raw (hmacsha384key-ipad hk) (hmacsha384key-opad hk)
-                                      (cat prev info (bytes-byte i)))))
+      (let ((blk (bytes-hmac-sha384-mac (hmacsha384key-state hk) (cat prev info (bytes-byte i)))))
         (hkdf-sha384-loop hk info n (fx+ i 1) blk (cons blk acc)))))
 
   ;; Perform RFC 5869 HKDF-Expand with SHA-384, requiring PRK >= 48 bytes and 0 <= length <= 255 * 48.
@@ -911,8 +648,7 @@
   (def- kdf384-loop ((hk HmacSha384Key) (body str) (iters i64) (i i64) (acc (list str))) -> str
     (if (fx> i iters)
       (bytes-concat (reverse acc))
-      (let ((blk (hmac-sha384-mac-raw (hmacsha384key-ipad hk) (hmacsha384key-opad hk)
-                                      (cat (u16-le i) body))))
+      (let ((blk (bytes-hmac-sha384-mac (hmacsha384key-state hk) (cat (u16-le i) body))))
         (kdf384-loop hk body iters (fx+ i 1) (cons blk acc)))))
 
   ;; IEEE 802.11-2020 12.7.1.7.2 KDF-SHA-384 producing out-bits bits (multiple of 8, 8..4096).

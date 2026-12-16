@@ -1434,6 +1434,7 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_bytes_sha384") ||
 			alEqual(nm, "rt_b_bytes_sha1") ||
 			alEqual(nm, "rt_b_bytes_hmac_sha256_init") ||
+			alEqual(nm, "rt_b_bytes_hmac_sha384_init") ||
 			alEqual(nm, "rt_b_bytes_sha256_midstate") ||
 			alEqual(nm, "rt_b_bytes_keccak_f1600_4x")) {
 			return 1
@@ -1456,7 +1457,8 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_bytes_aes128_ecb_decrypt_block") ||
 			alEqual(nm, "rt_b_bytes_aes256_ecb_decrypt_block") ||
 			alEqual(nm, "rt_b_bytes_hmac_sha1") ||
-			alEqual(nm, "rt_b_bytes_hmac_sha256_mac")) {
+			alEqual(nm, "rt_b_bytes_hmac_sha256_mac") ||
+			alEqual(nm, "rt_b_bytes_hmac_sha384_mac")) {
 			return 2
 		} else if (alEqual(nm, "rt_b_bytes_patch_u32") ||
 			alEqual(nm, "rt_b_bytes_write_file") ||
@@ -1499,7 +1501,10 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_bytes_sha256_slice") ||
 			alEqual(nm, "rt_b_bytes_hkdf_sha256_expand_label")) {
 			return 4
-		} else if (alEqual(nm, "rt_b_bytes_blake2b_param") || alEqual(nm, "rt_b_bytes_sha256_from_midstate")) {
+		} else if (alEqual(nm, "rt_b_bytes_blake2b_param") ||
+			alEqual(nm, "rt_b_bytes_sha256_from_midstate") ||
+			alEqual(nm, "rt_b_bytes_aes128_ccm_star_seal") ||
+			alEqual(nm, "rt_b_bytes_aes128_ccm_star_open")) {
 			return 5
 		} else {
 			return -1

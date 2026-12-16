@@ -1675,6 +1675,7 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_bytes_sha384") ||
                 (nm == "rt_b_bytes_sha1") ||
                 (nm == "rt_b_bytes_hmac_sha256_init") ||
+                (nm == "rt_b_bytes_hmac_sha384_init") ||
                 (nm == "rt_b_bytes_sha256_midstate") ||
                 (nm == "rt_b_bytes_keccak_f1600_4x")) {
                 1
@@ -1697,7 +1698,8 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_bytes_aes128_ecb_decrypt_block") ||
                 (nm == "rt_b_bytes_aes256_ecb_decrypt_block") ||
                 (nm == "rt_b_bytes_hmac_sha1") ||
-                (nm == "rt_b_bytes_hmac_sha256_mac")) {
+                (nm == "rt_b_bytes_hmac_sha256_mac") ||
+                (nm == "rt_b_bytes_hmac_sha384_mac")) {
                 2
             } else if ((nm == "rt_b_bytes_patch_u32") ||
                 (nm == "rt_b_bytes_write_file") ||
@@ -1740,7 +1742,10 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_bytes_sha256_slice") ||
                 (nm == "rt_b_bytes_hkdf_sha256_expand_label")) {
                 4
-            } else if ((nm == "rt_b_bytes_blake2b_param") || (nm == "rt_b_bytes_sha256_from_midstate")) {
+            } else if ((nm == "rt_b_bytes_blake2b_param") ||
+                (nm == "rt_b_bytes_sha256_from_midstate") ||
+                (nm == "rt_b_bytes_aes128_ccm_star_seal") ||
+                (nm == "rt_b_bytes_aes128_ccm_star_open")) {
                 5
             } else {
                 -1

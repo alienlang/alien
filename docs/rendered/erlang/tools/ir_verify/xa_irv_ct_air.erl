@@ -2127,119 +2127,125 @@ xct_rt_kind(Name) ->
                                                 false -> case ((Name =:= "rt_b_bytes_hkdf_sha256_expand") orelse
                                                     (Name =:= "rt_b_bytes_hkdf_sha256_expand_label")) of
                                                     true -> "hkdf";
-                                                    false -> case (Name =:= "rt_b_bytes_sha256_from_midstate") of
-                                                        true -> "sha256-mid";
-                                                        false -> case ((Name =:= "rt_b_bytes_blake2b") orelse (Name =:= "rt_b_bytes_blake2b_param")) of
-                                                            true -> "blake2b";
-                                                            false -> case ((Name =:= "rt_b_bytes_aes128_ecb_block") orelse
-                                                                (Name =:= "rt_b_bytes_aes256_ecb_block") orelse
-                                                                (Name =:= "rt_b_bytes_aes128_ecb_decrypt_block") orelse
-                                                                (Name =:= "rt_b_bytes_aes256_ecb_decrypt_block")) of
-                                                                true -> "aead-ecb";
-                                                                false -> case (Name =:= "rt_b_bytes_aes128_cbc_mac") of
-                                                                    true -> "aead-cbcmac";
-                                                                    false -> case (Name =:= "rt_b_bytes_aes128_ctr32be") of
-                                                                        true -> "aead-ctr";
-                                                                        false -> case (Name =:= "rt_b_bytes_chacha20_block") of
-                                                                            true -> "cc-blk";
-                                                                            false -> case (Name =:= "rt_b_bytes_chacha20_xor") of
-                                                                                true -> "cc-xor";
-                                                                                false -> case ((Name =:= "rt_b_bytes_aes128_gcm_seal") orelse
-                                                                                    (Name =:= "rt_b_bytes_aes256_gcm_seal") orelse
-                                                                                    (Name =:= "rt_b_bytes_aes128_gcm_seal_iv") orelse
-                                                                                    (Name =:= "rt_b_bytes_aes256_gcm_seal_iv") orelse
-                                                                                    (Name =:= "rt_b_bytes_chacha20_poly1305_seal") orelse
-                                                                                    (Name =:= "rt_b_bytes_aes256_gcm_siv_seal")) of
-                                                                                    true -> "aead-seal";
-                                                                                    false -> case ((Name =:= "rt_b_bytes_aes128_gcm_open") orelse
-                                                                                        (Name =:= "rt_b_bytes_aes256_gcm_open") orelse
-                                                                                        (Name =:= "rt_b_bytes_aes128_gcm_open_iv") orelse
-                                                                                        (Name =:= "rt_b_bytes_aes256_gcm_open_iv") orelse
-                                                                                        (Name =:= "rt_b_bytes_chacha20_poly1305_open") orelse
-                                                                                        (Name =:= "rt_b_bytes_aes256_gcm_siv_open")) of
-                                                                                        true -> "aead-open";
-                                                                                        false -> case ((Name =:= "rt_b_secret_slot_aead_seal_into") orelse
-                                                                                            (Name =:= "rt_fbip_secret_slot_aead_seal_into")) of
-                                                                                            true -> "sslot-seal-into";
-                                                                                            false -> case ((Name =:= "rt_b_secret_slot_aead_open_into") orelse
-                                                                                                (Name =:= "rt_fbip_secret_slot_aead_open_into")) of
-                                                                                                true -> "sslot-open-into";
-                                                                                                false -> case ((Name =:= "rt_b_secret_slot_aes128_ecb") orelse (Name =:= "rt_b_secret_slot_aes256_ecb")) of
-                                                                                                    true -> "sslot-ecb";
-                                                                                                    false -> case (Name =:= "rt_b_secret_slot_aes128_hp_mask5") of
-                                                                                                        true -> "sslot-ecb-word";
-                                                                                                        false -> case ((Name =:= "rt_b_secret_slot_aes128_ecb_into") orelse
-                                                                                                            (Name =:= "rt_fbip_secret_slot_aes128_ecb_into") orelse
-                                                                                                            (Name =:= "rt_b_secret_slot_aes256_ecb_into") orelse
-                                                                                                            (Name =:= "rt_fbip_secret_slot_aes256_ecb_into")) of
-                                                                                                            true -> "sslot-ecb-into";
-                                                                                                            false -> case ((Name =:= "rt_b_secret_slot_quic_1rtt_seal_into") orelse
-                                                                                                                (Name =:= "rt_fbip_secret_slot_quic_1rtt_seal_into")) of
-                                                                                                                true -> "sslot-quic-seal";
-                                                                                                                false -> case ((Name =:= "rt_b_secret_slot_quic_1rtt_open_into") orelse
-                                                                                                                    (Name =:= "rt_fbip_secret_slot_quic_1rtt_open_into")) of
-                                                                                                                    true -> "sslot-quic-open";
-                                                                                                                    false -> case (Name =:= "rt_b_secret_slot_tls13_seal") of
-                                                                                                                        true -> "sslot-tls13-seal";
-                                                                                                                        false -> case (Name =:= "rt_b_secret_slot_tls13_open") of
-                                                                                                                            true -> "sslot-tls13-open";
-                                                                                                                            false -> case ((Name =:= "rt_b_i32_vec_argon2_fill_block") orelse
-                                                                                                                                (Name =:= "rt_fbip_i32_vec_argon2_fill_block")) of
-                                                                                                                                true -> "argon2-fill";
-                                                                                                                                false -> case (Name =:= "rt_b_bytes_modexp_ct") of
-                                                                                                                                    true -> "modexp";
-                                                                                                                                    false -> case (Name =:= "rt_b_strbuf_new") of
-                                                                                                                                        true -> "sbnew";
-                                                                                                                                        false -> case (Name =:= "rt_alloc") of
-                                                                                                                                            true -> "alloc";
-                                                                                                                                            false -> case ((Name =:= "rt_fbip_strbuf_push_u56") orelse
-                                                                                                                                                (Name =:= "rt_fbip_strbuf_push_u32") orelse
-                                                                                                                                                (Name =:= "rt_fbip_strbuf_push_u16") orelse
-                                                                                                                                                (Name =:= "rt_fbip_strbuf_push_byte")) of
-                                                                                                                                                true -> "sbpush";
-                                                                                                                                                false -> case ((Name =:= "rt_b_strbuf_push_str") orelse (Name =:= "rt_fbip_strbuf_push_str")) of
-                                                                                                                                                    true -> "sbpush-str";
-                                                                                                                                                    false -> case ((Name =:= "rt_b_strbuf_push_slice") orelse (Name =:= "rt_fbip_strbuf_push_slice")) of
-                                                                                                                                                        true -> "sbpush-slice";
-                                                                                                                                                        false -> case ((Name =:= "rt_b_strbuf_to_str") orelse (Name =:= "rt_fbip_strbuf_to_str")) of
-                                                                                                                                                            true -> "sbstr";
-                                                                                                                                                            false -> case ((Name =:= "rt_str_append2") orelse (Name =:= "rt_b_substring")) of
-                                                                                                                                                                true -> "strcopy";
-                                                                                                                                                                false -> case (Name =:= "rt_b_bytes_patch_u32") of
-                                                                                                                                                                    true -> "patch32";
-                                                                                                                                                                    false -> case ((Name =:= "rt_w1d_vec_writable") orelse
-                                                                                                                                                                        (Name =:= "rt_w1d_strbuf_writable") orelse
-                                                                                                                                                                        (Name =:= "rt_w1d_in_nursery") orelse
-                                                                                                                                                                        (Name =:= "rt_w1d_hash_seed")) of
-                                                                                                                                                                        true -> "meta0";
-                                                                                                                                                                        false -> case (Name =:= "rt_b_fxmulhi") of
-                                                                                                                                                                            true -> "mulhi";
-                                                                                                                                                                            false -> case (Name =:= "rt_val_to_raw_i64") of
-                                                                                                                                                                                true -> "unbox";
-                                                                                                                                                                                false -> case (Name =:= "rt_i64_to_val") of
-                                                                                                                                                                                    true -> "box";
-                                                                                                                                                                                    false -> case (Name =:= "rt_aead_hw_probe") of
-                                                                                                                                                                                        true -> "hw-probe";
-                                                                                                                                                                                        false -> case ((Name =:= "rt_aead_aes128_ecb_hw") orelse (Name =:= "rt_aead_aes256_ecb_hw")) of
-                                                                                                                                                                                            true -> "zc-ecb-hw";
-                                                                                                                                                                                            false -> case ((Name =:= "rt_aead_aes128_gcm_hw") orelse
-                                                                                                                                                                                                (Name =:= "rt_aead_aes256_gcm_hw") orelse
-                                                                                                                                                                                                (Name =:= "rt_aead_aes128_gcm_fast_hw") orelse
-                                                                                                                                                                                                (Name =:= "rt_aead_aes256_gcm_fast_hw")) of
-                                                                                                                                                                                                true -> "zc-gcm-hw";
-                                                                                                                                                                                                false -> case ((Name =:= "rt_aead_chacha20_avx2") orelse (Name =:= "rt_aead_chacha20_avx512")) of
-                                                                                                                                                                                                    true -> "zc-cc-hw";
-                                                                                                                                                                                                    false -> case (Name =:= "rt_aead_chacha20_block_hw") of
-                                                                                                                                                                                                        true -> "zc-cc-blk-hw";
-                                                                                                                                                                                                        false -> case (Name =:= "rt_aead_chacha20_xor_hw") of
-                                                                                                                                                                                                            true -> "zc-cc-xor-hw";
-                                                                                                                                                                                                            false -> case (Name =:= "rt_sha256_blocks_shani") of
-                                                                                                                                                                                                                true -> "zc-shani";
-                                                                                                                                                                                                                false -> case al_truthy(xav_rt_ffi_zc_public_p(Name)) of
-                                                                                                                                                                                                                    true -> "zc-ffi";
-                                                                                                                                                                                                                    false -> case al_truthy(xct_rt_abort_p(Name)) of
-                                                                                                                                                                                                                        true -> "abort";
-                                                                                                                                                                                                                        false -> nil
+                                                    false -> case ((Name =:= "rt_b_bytes_hmac_sha384_init") orelse
+                                                        (Name =:= "rt_b_bytes_hmac_sha384_mac") orelse
+                                                        (Name =:= "rt_b_bytes_aes128_ccm_star_seal") orelse
+                                                        (Name =:= "rt_b_bytes_aes128_ccm_star_open")) of
+                                                        true -> "wl-crypto";
+                                                        false -> case (Name =:= "rt_b_bytes_sha256_from_midstate") of
+                                                            true -> "sha256-mid";
+                                                            false -> case ((Name =:= "rt_b_bytes_blake2b") orelse (Name =:= "rt_b_bytes_blake2b_param")) of
+                                                                true -> "blake2b";
+                                                                false -> case ((Name =:= "rt_b_bytes_aes128_ecb_block") orelse
+                                                                    (Name =:= "rt_b_bytes_aes256_ecb_block") orelse
+                                                                    (Name =:= "rt_b_bytes_aes128_ecb_decrypt_block") orelse
+                                                                    (Name =:= "rt_b_bytes_aes256_ecb_decrypt_block")) of
+                                                                    true -> "aead-ecb";
+                                                                    false -> case (Name =:= "rt_b_bytes_aes128_cbc_mac") of
+                                                                        true -> "aead-cbcmac";
+                                                                        false -> case (Name =:= "rt_b_bytes_aes128_ctr32be") of
+                                                                            true -> "aead-ctr";
+                                                                            false -> case (Name =:= "rt_b_bytes_chacha20_block") of
+                                                                                true -> "cc-blk";
+                                                                                false -> case (Name =:= "rt_b_bytes_chacha20_xor") of
+                                                                                    true -> "cc-xor";
+                                                                                    false -> case ((Name =:= "rt_b_bytes_aes128_gcm_seal") orelse
+                                                                                        (Name =:= "rt_b_bytes_aes256_gcm_seal") orelse
+                                                                                        (Name =:= "rt_b_bytes_aes128_gcm_seal_iv") orelse
+                                                                                        (Name =:= "rt_b_bytes_aes256_gcm_seal_iv") orelse
+                                                                                        (Name =:= "rt_b_bytes_chacha20_poly1305_seal") orelse
+                                                                                        (Name =:= "rt_b_bytes_aes256_gcm_siv_seal")) of
+                                                                                        true -> "aead-seal";
+                                                                                        false -> case ((Name =:= "rt_b_bytes_aes128_gcm_open") orelse
+                                                                                            (Name =:= "rt_b_bytes_aes256_gcm_open") orelse
+                                                                                            (Name =:= "rt_b_bytes_aes128_gcm_open_iv") orelse
+                                                                                            (Name =:= "rt_b_bytes_aes256_gcm_open_iv") orelse
+                                                                                            (Name =:= "rt_b_bytes_chacha20_poly1305_open") orelse
+                                                                                            (Name =:= "rt_b_bytes_aes256_gcm_siv_open")) of
+                                                                                            true -> "aead-open";
+                                                                                            false -> case ((Name =:= "rt_b_secret_slot_aead_seal_into") orelse
+                                                                                                (Name =:= "rt_fbip_secret_slot_aead_seal_into")) of
+                                                                                                true -> "sslot-seal-into";
+                                                                                                false -> case ((Name =:= "rt_b_secret_slot_aead_open_into") orelse
+                                                                                                    (Name =:= "rt_fbip_secret_slot_aead_open_into")) of
+                                                                                                    true -> "sslot-open-into";
+                                                                                                    false -> case ((Name =:= "rt_b_secret_slot_aes128_ecb") orelse (Name =:= "rt_b_secret_slot_aes256_ecb")) of
+                                                                                                        true -> "sslot-ecb";
+                                                                                                        false -> case (Name =:= "rt_b_secret_slot_aes128_hp_mask5") of
+                                                                                                            true -> "sslot-ecb-word";
+                                                                                                            false -> case ((Name =:= "rt_b_secret_slot_aes128_ecb_into") orelse
+                                                                                                                (Name =:= "rt_fbip_secret_slot_aes128_ecb_into") orelse
+                                                                                                                (Name =:= "rt_b_secret_slot_aes256_ecb_into") orelse
+                                                                                                                (Name =:= "rt_fbip_secret_slot_aes256_ecb_into")) of
+                                                                                                                true -> "sslot-ecb-into";
+                                                                                                                false -> case ((Name =:= "rt_b_secret_slot_quic_1rtt_seal_into") orelse
+                                                                                                                    (Name =:= "rt_fbip_secret_slot_quic_1rtt_seal_into")) of
+                                                                                                                    true -> "sslot-quic-seal";
+                                                                                                                    false -> case ((Name =:= "rt_b_secret_slot_quic_1rtt_open_into") orelse
+                                                                                                                        (Name =:= "rt_fbip_secret_slot_quic_1rtt_open_into")) of
+                                                                                                                        true -> "sslot-quic-open";
+                                                                                                                        false -> case (Name =:= "rt_b_secret_slot_tls13_seal") of
+                                                                                                                            true -> "sslot-tls13-seal";
+                                                                                                                            false -> case (Name =:= "rt_b_secret_slot_tls13_open") of
+                                                                                                                                true -> "sslot-tls13-open";
+                                                                                                                                false -> case ((Name =:= "rt_b_i32_vec_argon2_fill_block") orelse
+                                                                                                                                    (Name =:= "rt_fbip_i32_vec_argon2_fill_block")) of
+                                                                                                                                    true -> "argon2-fill";
+                                                                                                                                    false -> case (Name =:= "rt_b_bytes_modexp_ct") of
+                                                                                                                                        true -> "modexp";
+                                                                                                                                        false -> case (Name =:= "rt_b_strbuf_new") of
+                                                                                                                                            true -> "sbnew";
+                                                                                                                                            false -> case (Name =:= "rt_alloc") of
+                                                                                                                                                true -> "alloc";
+                                                                                                                                                false -> case ((Name =:= "rt_fbip_strbuf_push_u56") orelse
+                                                                                                                                                    (Name =:= "rt_fbip_strbuf_push_u32") orelse
+                                                                                                                                                    (Name =:= "rt_fbip_strbuf_push_u16") orelse
+                                                                                                                                                    (Name =:= "rt_fbip_strbuf_push_byte")) of
+                                                                                                                                                    true -> "sbpush";
+                                                                                                                                                    false -> case ((Name =:= "rt_b_strbuf_push_str") orelse (Name =:= "rt_fbip_strbuf_push_str")) of
+                                                                                                                                                        true -> "sbpush-str";
+                                                                                                                                                        false -> case ((Name =:= "rt_b_strbuf_push_slice") orelse (Name =:= "rt_fbip_strbuf_push_slice")) of
+                                                                                                                                                            true -> "sbpush-slice";
+                                                                                                                                                            false -> case ((Name =:= "rt_b_strbuf_to_str") orelse (Name =:= "rt_fbip_strbuf_to_str")) of
+                                                                                                                                                                true -> "sbstr";
+                                                                                                                                                                false -> case ((Name =:= "rt_str_append2") orelse (Name =:= "rt_b_substring")) of
+                                                                                                                                                                    true -> "strcopy";
+                                                                                                                                                                    false -> case (Name =:= "rt_b_bytes_patch_u32") of
+                                                                                                                                                                        true -> "patch32";
+                                                                                                                                                                        false -> case ((Name =:= "rt_w1d_vec_writable") orelse
+                                                                                                                                                                            (Name =:= "rt_w1d_strbuf_writable") orelse
+                                                                                                                                                                            (Name =:= "rt_w1d_in_nursery") orelse
+                                                                                                                                                                            (Name =:= "rt_w1d_hash_seed")) of
+                                                                                                                                                                            true -> "meta0";
+                                                                                                                                                                            false -> case (Name =:= "rt_b_fxmulhi") of
+                                                                                                                                                                                true -> "mulhi";
+                                                                                                                                                                                false -> case (Name =:= "rt_val_to_raw_i64") of
+                                                                                                                                                                                    true -> "unbox";
+                                                                                                                                                                                    false -> case (Name =:= "rt_i64_to_val") of
+                                                                                                                                                                                        true -> "box";
+                                                                                                                                                                                        false -> case (Name =:= "rt_aead_hw_probe") of
+                                                                                                                                                                                            true -> "hw-probe";
+                                                                                                                                                                                            false -> case ((Name =:= "rt_aead_aes128_ecb_hw") orelse (Name =:= "rt_aead_aes256_ecb_hw")) of
+                                                                                                                                                                                                true -> "zc-ecb-hw";
+                                                                                                                                                                                                false -> case ((Name =:= "rt_aead_aes128_gcm_hw") orelse
+                                                                                                                                                                                                    (Name =:= "rt_aead_aes256_gcm_hw") orelse
+                                                                                                                                                                                                    (Name =:= "rt_aead_aes128_gcm_fast_hw") orelse
+                                                                                                                                                                                                    (Name =:= "rt_aead_aes256_gcm_fast_hw")) of
+                                                                                                                                                                                                    true -> "zc-gcm-hw";
+                                                                                                                                                                                                    false -> case ((Name =:= "rt_aead_chacha20_avx2") orelse (Name =:= "rt_aead_chacha20_avx512")) of
+                                                                                                                                                                                                        true -> "zc-cc-hw";
+                                                                                                                                                                                                        false -> case (Name =:= "rt_aead_chacha20_block_hw") of
+                                                                                                                                                                                                            true -> "zc-cc-blk-hw";
+                                                                                                                                                                                                            false -> case (Name =:= "rt_aead_chacha20_xor_hw") of
+                                                                                                                                                                                                                true -> "zc-cc-xor-hw";
+                                                                                                                                                                                                                false -> case (Name =:= "rt_sha256_blocks_shani") of
+                                                                                                                                                                                                                    true -> "zc-shani";
+                                                                                                                                                                                                                    false -> case al_truthy(xav_rt_ffi_zc_public_p(Name)) of
+                                                                                                                                                                                                                        true -> "zc-ffi";
+                                                                                                                                                                                                                        false -> case al_truthy(xct_rt_abort_p(Name)) of
+                                                                                                                                                                                                                            true -> "abort";
+                                                                                                                                                                                                                            false -> nil
+                                                                                                                                                                                                                        end
                                                                                                                                                                                                                     end
                                                                                                                                                                                                                 end
                                                                                                                                                                                                             end

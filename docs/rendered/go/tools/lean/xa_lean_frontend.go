@@ -1047,6 +1047,10 @@ func xalImpureOpP(sym any) any {
 			alEqual(s, "ffi-hkdf-sha256-extract") ||
 			alEqual(s, "ffi-hkdf-sha256-expand") ||
 			alEqual(s, "ffi-hkdf-sha256-expand-label") ||
+			alEqual(s, "bytes-hmac-sha384-init") ||
+			alEqual(s, "bytes-hmac-sha384-mac") ||
+			alEqual(s, "bytes-aes128-ccm-star-seal") ||
+			alEqual(s, "bytes-aes128-ccm-star-open") ||
 			alEqual(s, "sys-fd-read-ptr") ||
 			alEqual(s, "sys-fd-read-exact-ptr") ||
 			alEqual(s, "sys-fd-write-ptr") ||

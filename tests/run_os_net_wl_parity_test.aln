@@ -129,15 +129,15 @@
          (wl-probe (cat "\n  (def wl-forged-key-check () -> bool\n"
                         "    (let* ((m \"0123456789abcdef\")\n"
                         "           (ec \"crypto_wl: aes128-cmac-mac requires a 16-byte key\")\n"
-                        "           (eh \"crypto_wl: hmac-sha384-mac requires 128-byte ipad and opad\")\n"
+                        "           (eh \"crypto_wl: hmac-sha384-mac requires a 128-byte midstate\")\n"
                         "           (chk-err (lambda ((r (res/Result str str)) (w str)) -> bool\n"
                         "                      (match r ((res/Err e) (equal e w)) ((res/Ok _) nil)))))\n"
                         "      (and (funcall chk-err (aes128-cmac-mac (make-aes128cmackey \"x\" 0 0 0 0 0 0 0 0) m) ec)\n"
                         "           (funcall chk-err (aes128-cmac-mac (make-aes128cmackey (zero-bytes 17) 0 0 0 0 0 0 0 0) m) ec)\n"
                         "           (funcall chk-err (aes128-cmac-mac (make-aes128cmackey \"\" 0 0 0 0 0 0 0 0) \"\") ec)\n"
-                        "           (funcall chk-err (hmac-sha384-mac (make-hmacsha384key \"short\" (opad128)) m) eh)\n"
-                        "           (funcall chk-err (hmac-sha384-mac (make-hmacsha384key (ipad128) \"short\") m) eh)\n"
-                        "           (funcall chk-err (hmac-sha384-mac (make-hmacsha384key (cat (ipad128) \"x\") (opad128)) m) eh))))\n"))
+                        "           (funcall chk-err (hmac-sha384-mac (make-hmacsha384key \"short\") m) eh)\n"
+                        "           (funcall chk-err (hmac-sha384-mac (make-hmacsha384key \"\") m) eh)\n"
+                        "           (funcall chk-err (hmac-sha384-mac (make-hmacsha384key (zero-bytes 129)) m) eh))))\n"))
          (wl-mod (cat (sub wl-src 0 (fx+ wl-epos (fx- (len wl-exp) 1))) " wl-forged-key-check)"
                       (sub wl-src (fx+ wl-epos (len wl-exp)) wl-end) wl-probe ")\n"))
          (ecc-src0 (read-file "lib/crypto_wl_ecc.aln"))

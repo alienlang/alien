@@ -1115,6 +1115,10 @@ xan_impure_op_p(Sym) ->
                 (S =:= "ffi-hkdf-sha256-extract") orelse
                 (S =:= "ffi-hkdf-sha256-expand") orelse
                 (S =:= "ffi-hkdf-sha256-expand-label") orelse
+                (S =:= "bytes-hmac-sha384-init") orelse
+                (S =:= "bytes-hmac-sha384-mac") orelse
+                (S =:= "bytes-aes128-ccm-star-seal") orelse
+                (S =:= "bytes-aes128-ccm-star-open") orelse
                 (S =:= "ffi-ext-bytes-wrap") orelse
                 (S =:= "mut-bytes-set-u8!") orelse
                 (S =:= "mut-bytes-set-u16!") orelse

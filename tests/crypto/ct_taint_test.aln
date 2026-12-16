@@ -1881,17 +1881,20 @@
        "    (progn (print (wl/aes128-ccm-star-seal k16 n12 \"\" k16 8))\n"
        "           (print (wl/aes128-ccm-star-open k16 n12 \"\" k16 8))\n"
        "           (print (ecc/p256-ecdh k32 p256)) (print (ecc/p256-point-mul k32 p256))\n"
+       "           (print (ecc/p256-point-add p256 p256))\n"
        "           (print (ecc/p256-sswu-map k32)) (print (ecc/sae-h2e-derive-pt-p256 \"pw\" \"ssid\" \"id\"))\n"
        "           (print (ecc/p384-ecdh k p)) (print (ecc/p384-public-key k))\n"
-       "           (print (ecc/p384-point-mul k p)) (print (ecc/p384-sswu-map k))\n"
+       "           (print (ecc/p384-point-mul k p)) (print (ecc/p384-point-add p p)) (print (ecc/p384-sswu-map k))\n"
        "           (print (ecc/sae-ext-derive-pt-p384 \"pw\" \"ssid\" \"id\")) 0)))\n"))
 
 ;; P-256, P-384 wireless ECC and wireless CCM*/ct-slice-fast CT kernels that must PASS both levels on both targets.
 (def- p384-pass-specs () -> (list str)
-  (list "crypto_wl/ct-slice-fast:0s" "crypto_wl/aes128-ccm-star-seal:0s,3s"
+  (list "crypto_wl/ct-slice-fast:0s" "crypto_wl/aes128-ccm-star-seal:0s,3s" "crypto_wl/ccm-star-open-core:0s,3s"
         "crypto_wl_ecc/p256-vm-mul-x:0v,1s" "crypto_wl_ecc/p256-vm-mul-xy:0v,1s"
+        "crypto_wl_ecc/p256-point-add-vm:0s,1s"
         "crypto_wl_ecc/p256-sswu-limbs:0x,1x,2x,3x,4x" "crypto_wl_ecc/p256-reduce-be48:0s"
         "crypto_wl_ecc/p384-ecdh-vm:0s,1s" "crypto_wl_ecc/p384-point-mul-vm:0s,1s"
+        "crypto_wl_ecc/p384-point-add-vm:0s,1s"
         "crypto_wl_ecc/p384-base-mul-vm:0s" "crypto_wl_ecc/p384-sswu-vm:0s"
         "crypto_wl_ecc/p384-reduce-be72:0s" "crypto_wl_ecc/p384-scalar-ok-bit:0s"
         "crypto_wl_ecc/p384-be48-zero-mask:0s" "crypto_wl_ecc/p384-be48-lt-n:0s"

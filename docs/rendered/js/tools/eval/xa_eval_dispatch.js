@@ -959,6 +959,22 @@ function xaeDispatchPure1(bname, argVals, genv) {
     {
       return xaeBBytesHkdfSha256ExpandLabel(argVals, genv);
     }
+    case sym("bytes-hmac-sha384-init"):
+    {
+      return xaeBBytesHmacSha384Init(argVals, genv);
+    }
+    case sym("bytes-hmac-sha384-mac"):
+    {
+      return xaeBBytesHmacSha384Mac(argVals, genv);
+    }
+    case sym("bytes-aes128-ccm-star-seal"):
+    {
+      return xaeBBytesAes128CcmStarSeal(argVals, genv);
+    }
+    case sym("bytes-aes128-ccm-star-open"):
+    {
+      return xaeBBytesAes128CcmStarOpen(argVals, genv);
+    }
     case sym("secret-slot-from-bytes"):
     {
       return xaeBSecretSlotFromBytes(argVals, genv);
@@ -1565,6 +1581,10 @@ function xaeDispatchBuiltinGo(bname, argVals, genv) {
     case sym("bytes-chacha20-xor"):
     case sym("bytes-hkdf-sha256-expand"):
     case sym("bytes-hkdf-sha256-expand-label"):
+    case sym("bytes-hmac-sha384-init"):
+    case sym("bytes-hmac-sha384-mac"):
+    case sym("bytes-aes128-ccm-star-seal"):
+    case sym("bytes-aes128-ccm-star-open"):
     case sym("secret-slot-from-bytes"):
     case sym("secret-slot-len"):
     case sym("secret-slot-live-p"):
@@ -1604,6 +1624,10 @@ function xaeLazyPureBiP(sym_2) {
   switch (sym_2) {
     case sym("bytes-hkdf-sha256-expand"):
     case sym("bytes-hkdf-sha256-expand-label"):
+    case sym("bytes-hmac-sha384-init"):
+    case sym("bytes-hmac-sha384-mac"):
+    case sym("bytes-aes128-ccm-star-seal"):
+    case sym("bytes-aes128-ccm-star-open"):
     case sym("secret-slot-from-bytes"):
     case sym("secret-slot-len"):
     case sym("secret-slot-live-p"):

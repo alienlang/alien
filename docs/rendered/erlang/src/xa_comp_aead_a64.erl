@@ -845,9 +845,10 @@ xa_a64ae_cbcmac_ir(Lbl) ->
         _Th4 = xa_a64_c4('ldr-x', 12, 15, 16, _Th3_1),
         _Th5 = xa_a64_c4('ldr-x', 13, 15, 24, _Th4),
         _Th6 = xa_a64_c2(lbl, ".La_cm_lp", _Th5),
-        _Th7 = xa_a64_c3(cbz, 13, ".La_cm_dn", _Th6),
-        _Th8 = xa_a64_c4('ldr-q', 1, 12, 0, _Th7),
-        xa_a64_c4('v-eor', 0, 0, 1, _Th8)
+        _Th7 = xa_a64_c3('cmp-i', 13, 0, _Th6),
+        _Th8 = xa_a64_c3(bcond, "le", ".La_cm_dn", _Th7),
+        _Th9 = xa_a64_c4('ldr-q', 1, 12, 0, _Th8),
+        xa_a64_c4('v-eor', 0, 0, 1, _Th9)
     end,
     lists:reverse(begin
     _Th1_2 = xa_a64ae_enc1(A1, 0, 10),
@@ -858,8 +859,8 @@ xa_a64ae_cbcmac_ir(Lbl) ->
     _Th6_1 = xa_a64_c4('ldr-x', 13, 15, 32, _Th5_1),
     _Th7_1 = xa_a64_c4('str-q', 0, 13, 0, _Th6_1),
     _Th8_1 = xa_a64ae_wipe_tail(176, _Th7_1),
-    _Th9 = xa_a64ae_zero_gprs([1, 2, 3, 4, 9], _Th8_1),
-    _Th10 = xa_a64_c4('add-i', 31, 31, 176, _Th9),
+    _Th9_1 = xa_a64ae_zero_gprs([1, 2, 3, 4, 9], _Th8_1),
+    _Th10 = xa_a64_c4('add-i', 31, 31, 176, _Th9_1),
     _Th11 = xa_a64_c4(movz, 0, 0, 0, _Th10),
     xa_a64_c1(ret, _Th11)
 end).
