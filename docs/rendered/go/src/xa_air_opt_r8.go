@@ -6458,19 +6458,14 @@ func xaAirRtSSum3Stmt(s any, a any, b any, c any, bnd any, st any) any {
 					alCons(0, alCons(alStr(alHead(alHead(bs))), cs)),
 				)
 				if (pairp(r) && numberp(alHead(r))) {
-					return alCons(alHead(r), alCons(sn, alTail(alTail(r))))
+					return alCons(alHead(r), alCons(nil, alTail(alTail(r))))
 				} else if alEq(r, alSym("exit")) {
 					return alSym("exit")
 				} else {
 					return alSym("bad")
 				}
 			} else {
-				r := xaAirRtSSum3Stmts(alTail(alTail(s)), a, b, c, bnd, st)
-				if (pairp(r) && numberp(alHead(r))) {
-					return alCons(alHead(r), alCons(sn, alTail(alTail(r))))
-				} else {
-					return r
-				}
+				return xaAirRtSSum3Stmts(alTail(alTail(s)), a, b, c, bnd, st)
 			}
 		} else if (alEq(op, alSym("while")) && (n >= 3)) {
 			if ((!(sn == nil)) &&

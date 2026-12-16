@@ -5333,19 +5333,14 @@ function xaAirRtSSum3Stmt(s: unknown, a: unknown, b: unknown, c: unknown, bnd: u
         al_equal(d, 0n))) {
         const r = xaAirRtSSum3Stmts(tail(tail(s)), a, b, c, bnd, cons(0n, cons(al_str(head(head(bs))), cs)));
         if ((pairp(r) && numberp(head(r)))) {
-          return cons(head(r), cons(sn, tail(tail(r))));
+          return cons(head(r), cons(null, tail(tail(r))));
         } else if (al_eq(r, sym("exit"))) {
           return sym("exit");
         } else {
           return sym("bad");
         }
       } else {
-        const r = xaAirRtSSum3Stmts(tail(tail(s)), a, b, c, bnd, st);
-        if ((pairp(r) && numberp(head(r)))) {
-          return cons(head(r), cons(sn, tail(tail(r))));
-        } else {
-          return r;
-        }
+        return xaAirRtSSum3Stmts(tail(tail(s)), a, b, c, bnd, st);
       }
     } else if ((al_eq(op, sym("while")) && (n >= 3n))) {
       if (((!(sn === null)) &&

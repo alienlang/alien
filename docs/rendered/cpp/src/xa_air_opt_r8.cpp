@@ -7604,19 +7604,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           al_cons(int64_t{0}, al_cons(al_str(al_head(al_head(bs))), cs))
         );
         if (al_is_pair(r) && al_is_int(al_head(r))) {
-          return al_cons(al_head(r), al_cons(sn, al_tail(al_tail(r))));
+          return al_cons(al_head(r), al_cons(nullptr, al_tail(al_tail(r))));
         } else if (al_eq(r, al_sym("exit"))) {
           return al_sym("exit");
         } else {
           return al_sym("bad");
         }
       } else {
-        const auto r = xa_air_rt_s_sum3_stmts(al_tail(al_tail(s)), a, b, c, bnd, st);
-        if (al_is_pair(r) && al_is_int(al_head(r))) {
-          return al_cons(al_head(r), al_cons(sn, al_tail(al_tail(r))));
-        } else {
-          return r;
-        }
+        return xa_air_rt_s_sum3_stmts(al_tail(al_tail(s)), a, b, c, bnd, st);
       }
     } else if (al_eq(op, al_sym("while")) && (n >= int64_t{3})) {
       if ((!al_is_null(sn)) &&
