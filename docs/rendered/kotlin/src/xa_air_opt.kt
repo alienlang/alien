@@ -2752,28 +2752,10 @@ fun xaAirOptLDpSrngEdgeShl(cinfo: Any?, pol: Any?, valtbl: Any?, ptrM: Any?, srn
 // Plain `rt_{fbip,b}_vec_set` are excluded because `rt_vec_set_raw` converts raw structs (subtags 120/152) to subtag 104.
 fun xaAirOptDpLenPresRtP(rtn: Any?): Any? {
     return (stringp(rtn) &&
-        (rtn == "rt_fbip_u8_vec_set" ||
-            rtn == "rt_b_u8_vec_set" ||
-            rtn == "rt_fbip_u8_vec_set_u16" ||
-            rtn == "rt_b_u8_vec_set_u16" ||
-            rtn == "rt_fbip_u8_vec_set_u32" ||
-            rtn == "rt_b_u8_vec_set_u32" ||
-            rtn == "rt_fbip_u8_vec_set_u56" ||
-            rtn == "rt_b_u8_vec_set_u56" ||
-            rtn == "rt_fbip_u8_vec_copy" ||
-            rtn == "rt_b_u8_vec_copy" ||
-            rtn == "rt_fbip_u8_vec_fill" ||
-            rtn == "rt_b_u8_vec_fill" ||
-            rtn == "rt_fbip_u8_vec_copy_str" ||
-            rtn == "rt_b_u8_vec_copy_str" ||
-            rtn == "rt_fbip_i64_vec_set" ||
-            rtn == "rt_b_i64_vec_set" ||
-            rtn == "rt_fbip_f64_vec_set" ||
-            rtn == "rt_b_f64_vec_set" ||
-            rtn == "rt_fbip_i32_vec_set" ||
-            rtn == "rt_b_i32_vec_set" ||
-            rtn == "rt_fbip_f32_vec_set" ||
-            rtn == "rt_b_f32_vec_set"))
+        (xaSetHas(
+            rtn,
+            " rt_fbip_u8_vec_set rt_b_u8_vec_set rt_fbip_u8_vec_set_u16 rt_b_u8_vec_set_u16 rt_fbip_u8_vec_set_u32 rt_b_u8_vec_set_u32 rt_fbip_u8_vec_set_u56 rt_b_u8_vec_set_u56 rt_fbip_u8_vec_copy rt_b_u8_vec_copy rt_fbip_u8_vec_fill rt_b_u8_vec_fill rt_fbip_u8_vec_copy_str rt_b_u8_vec_copy_str rt_fbip_i64_vec_set rt_b_i64_vec_set rt_fbip_f64_vec_set rt_b_f64_vec_set rt_fbip_i32_vec_set rt_b_i32_vec_set rt_fbip_f32_vec_set rt_b_f32_vec_set "
+        )) != null)
 }
 
 // Resolve `v` through `ref:` in `pm` (returns `v` when absent).
@@ -3800,22 +3782,10 @@ private fun xaAirSbbPureSliceP(insts: List<Any?>, i: Long, n: Long, forbid: Any?
         val `as` = xaAirInstArgs(ins)
         val okOp = run {
             when {
-                (op == "l.add" ||
-                    op == "l.sub" ||
-                    op == "l.mul" ||
-                    op == "l.and" ||
-                    op == "l.or" ||
-                    op == "l.xor" ||
-                    op == "l.shl" ||
-                    op == "l.shr" ||
-                    op == "l.sar" ||
-                    op == "l.zext" ||
-                    op == "l.sext" ||
-                    op == "l.trunc" ||
-                    op == "l.bswap" ||
-                    op == "l.val.bits" ||
-                    op == "l.fix.word" ||
-                    op == "h.const") -> {
+                (xaSetHas(
+                    op,
+                    " l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.zext l.sext l.trunc l.bswap l.val.bits l.fix.word h.const "
+                )) != null -> {
                     true
                 }
                 (op == "l.loadx" &&

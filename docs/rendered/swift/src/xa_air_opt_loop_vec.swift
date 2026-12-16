@@ -4629,25 +4629,30 @@ func xaAirOptLvTryLoop(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: Any?) -> Any? {
                             return xaAirOptLvSTry(fn, fx, lp, iv)
                         }
                     } else {
-                        let s5 = (closedTrap != nil ? xaAirOptLvMatchIntMm(lp, iv, fx) : nil)
-                        if s5 != nil {
-                            return xaAirOptLvEmitIntMm(fn, fx, lp, iv, s5)
+                        let s4b = (closed != nil ? xaAirOptLvTryU8Mred(fn, fx, lp, iv) : nil)
+                        if s4b != nil {
+                            return s4b
                         } else {
-                            let s6 = (closed != nil ? xaAirOptLvMatchFltMm(lp, iv, fx) : nil)
-                            if s6 != nil {
-                                return xaAirOptLvEmitFltMm(fn, fx, lp, iv, s6)
+                            let s5 = (closedTrap != nil ? xaAirOptLvMatchIntMm(lp, iv, fx) : nil)
+                            if s5 != nil {
+                                return xaAirOptLvEmitIntMm(fn, fx, lp, iv, s5)
                             } else {
-                                let s6b = (closed != nil ? xaAirOptLvTryF64Red(fn, fx, lp, iv) : nil)
-                                if s6b != nil {
-                                    return s6b
+                                let s6 = (closed != nil ? xaAirOptLvMatchFltMm(lp, iv, fx) : nil)
+                                if s6 != nil {
+                                    return xaAirOptLvEmitFltMm(fn, fx, lp, iv, s6)
                                 } else {
-                                    let s7 = ((closed != nil && !(noMap != nil)) ? xaAirOptLvMatchMap(lp, iv, fx) : nil)
-                                    if s7 != nil {
-                                        return xaAirOptLvEmitMap(fn, fx, lp, iv, s7)
-                                    } else if noMap != nil {
-                                        return nil
+                                    let s6b = (closed != nil ? xaAirOptLvTryF64Red(fn, fx, lp, iv) : nil)
+                                    if s6b != nil {
+                                        return s6b
                                     } else {
-                                        return xaAirOptLvSTry(fn, fx, lp, iv)
+                                        let s7 = ((closed != nil && !(noMap != nil)) ? xaAirOptLvMatchMap(lp, iv, fx) : nil)
+                                        if s7 != nil {
+                                            return xaAirOptLvEmitMap(fn, fx, lp, iv, s7)
+                                        } else if noMap != nil {
+                                            return nil
+                                        } else {
+                                            return xaAirOptLvSTry(fn, fx, lp, iv)
+                                        }
                                     }
                                 }
                             }

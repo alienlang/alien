@@ -4213,24 +4213,10 @@ function xaAirM4bO1TrapfreeInstsP(insts: unknown, i: unknown, n: unknown, vt: un
     const ins = al_vec_ref(insts, i);
     const op = al_str(xaAirInstOp(ins));
     const args = xaAirInstArgs(ins);
-    const ok = ((al_equal(op, "h.const") ||
-      al_equal(op, "h.f64.box") ||
-      al_equal(op, "h.null?") ||
-      al_equal(op, "h.truthy?") ||
-      al_equal(op, "h.eq") ||
-      al_equal(op, "h.fx.add") ||
-      al_equal(op, "h.fx.sub") ||
-      al_equal(op, "h.fx.mul") ||
-      al_equal(op, "h.fx.and") ||
-      al_equal(op, "h.fx.or") ||
-      al_equal(op, "h.fx.xor") ||
-      al_equal(op, "h.fx.shl") ||
-      al_equal(op, "h.fx.shr") ||
-      al_equal(op, "h.fx.lt") ||
-      al_equal(op, "h.fx.le") ||
-      al_equal(op, "h.fx.gt") ||
-      al_equal(op, "h.fx.ge") ||
-      al_equal(op, "h.fx.eq")) ? true : ((al_equal(op, "h.f64.unbox") && pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("var"))) ? (() => {
+    const ok = (al_truthy(xaSetHas(
+      op,
+      " h.const h.f64.box h.null? h.truthy? h.eq h.fx.add h.fx.sub h.fx.mul h.fx.and h.fx.or h.fx.xor h.fx.shl h.fx.shr h.fx.lt h.fx.le h.fx.gt h.fx.ge h.fx.eq "
+    )) ? true : ((al_equal(op, "h.f64.unbox") && pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("var"))) ? (() => {
       const v = xaAirVOpArg1(head(args));
       const ve = (vt.get(v) ?? null);
       const dop = ((ve === null) ? "" : nth(5n, ve));
@@ -4246,40 +4232,10 @@ function xaAirM4bO1TrapfreeInstsP(insts: unknown, i: unknown, n: unknown, vt: un
     })() : ((al_equal(op, "l.load") &&
       (xaListLen(args) === 3n) &&
       al_eq(xaAirVOpTag(nth(1n, args)), sym("var")) &&
-      al_equal(xaAirVOpArg1(nth(1n, args)), "__xa_sv")) ? true : ((al_equal(op, "call.rt") && pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym"))) ? (() => {
-      const rtn = al_str(xaAirVOpArg1(head(args)));
-      return (
-        al_equal(rtn, "rt_b_f64_add") ||
-        (
-          al_equal(rtn, "rt_b_f64_sub") ||
-          (
-            al_equal(rtn, "rt_b_f64_mul") ||
-            (
-              al_equal(rtn, "rt_b_f64_div") ||
-              (
-                al_equal(rtn, "rt_b_f64_sqrt") ||
-                (
-                  al_equal(rtn, "rt_b_f64_floor") ||
-                  (
-                    al_equal(rtn, "rt_b_f64_ceil") ||
-                    (
-                      al_equal(rtn, "rt_b_f64_trunc") ||
-                      (
-                        al_equal(rtn, "rt_b_f64_lt") ||
-                        (
-                          al_equal(rtn, "rt_b_f64_gt") ||
-                          (al_equal(rtn, "rt_b_f64_eq") || (al_equal(rtn, "rt_b_null") || al_equal(rtn, "rt_b_eq")))
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      );
-    })() : null))));
+      al_equal(xaAirVOpArg1(nth(1n, args)), "__xa_sv")) ? true : ((al_equal(op, "call.rt") && pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym"))) ? xaSetHas(
+      al_str(xaAirVOpArg1(head(args))),
+      " rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_null rt_b_eq "
+    ) : null))));
     if (al_truthy(ok)) {
       return xaAirM4bO1TrapfreeInstsP(insts, al_wrap((i + 1n)), n, vt);
     } else {

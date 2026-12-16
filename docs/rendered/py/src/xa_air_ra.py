@@ -1293,203 +1293,23 @@ def xa_air_ra_bridge_blk_param_vids_loop(blocks, i, n, vmap, acc):
 
 # Classifies high-level AIR heap/runtime ops that may trigger GC and therefore act as safepoints.
 def xa_air_ra_bridge_is_h_gc_op_p(opstr):
-    return (
-        al_equal(opstr, "h.cons") or
-        (
-            al_equal(opstr, "h.vec.new") or
-            (
-                al_equal(opstr, "h.vec.set") or
-                (
-                    al_equal(opstr, "h.vec.set.reuse") or
-                    (
-                        al_equal(opstr, "h.map.put") or
-                        (
-                            al_equal(opstr, "h.map.put.reuse") or
-                            (
-                                al_equal(opstr, "h.rev.reuse") or
-                                (
-                                    al_equal(opstr, "h.str.cat") or
-                                    (
-                                        al_equal(opstr, "h.struct.new") or
-                                        (
-                                            al_equal(opstr, "h.clo.new") or
-                                            (
-                                                al_equal(opstr, "h.f64.box") or
-                                                (
-                                                    al_equal(opstr, "h.add") or
-                                                    (
-                                                        al_equal(opstr, "h.sub") or
-                                                        (
-                                                            al_equal(opstr, "h.mul") or
-                                                            (
-                                                                al_equal(opstr, "h.div") or
-                                                                (
-                                                                    al_equal(opstr, "h.mod") or
-                                                                    (
-                                                                        al_equal(opstr, "h.equal") or
-                                                                        (
-                                                                            al_equal(opstr, "l.alloc") or
-                                                                            (
-                                                                                al_equal(opstr, "l.alloc.fill") or
-                                                                                (
-                                                                                    al_equal(opstr, "h.car") or
-                                                                                    (
-                                                                                        al_equal(opstr, "h.cdr") or
-                                                                                        (
-                                                                                            al_equal(opstr, "h.vec.ref") or
-                                                                                            (al_equal(opstr, "h.map.get") or al_equal(opstr, "h.catch.exit"))
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    return xa_set_has(
+        opstr,
+        " h.cons h.vec.new h.vec.set h.vec.set.reuse h.map.put h.map.put.reuse h.rev.reuse h.str.cat h.struct.new h.clo.new h.f64.box h.add h.sub h.mul h.div h.mod h.equal l.alloc l.alloc.fill h.car h.cdr h.vec.ref h.map.get h.catch.exit "
     )
 
 # Classifies AIR comparison and overflow-arithmetic ops that define hardware condition flags.
 def xa_air_ra_bridge_is_flag_def_op_p(opstr):
-    return (
-        al_equal(opstr, "l.add.ovf") or
-        (
-            al_equal(opstr, "l.sub.ovf") or
-            (
-                al_equal(opstr, "l.mul.ovf") or
-                (
-                    al_equal(opstr, "l.add.c") or
-                    (
-                        al_equal(opstr, "l.sub.c") or
-                        (
-                            al_equal(opstr, "l.eq") or
-                            (
-                                al_equal(opstr, "l.ne") or
-                                (
-                                    al_equal(opstr, "l.lt") or
-                                    (
-                                        al_equal(opstr, "l.le") or
-                                        (
-                                            al_equal(opstr, "l.gt") or
-                                            (
-                                                al_equal(opstr, "l.ge") or
-                                                (
-                                                    al_equal(opstr, "l.ult") or
-                                                    (
-                                                        al_equal(opstr, "l.ule") or
-                                                        (
-                                                            al_equal(opstr, "l.ugt") or
-                                                            (
-                                                                al_equal(opstr, "l.uge") or
-                                                                (
-                                                                    al_equal(opstr, "l.fcmp") or
-                                                                    (
-                                                                        al_equal(opstr, "h.is") or
-                                                                        (
-                                                                            al_equal(opstr, "h.null?") or
-                                                                            (
-                                                                                al_equal(opstr, "h.lt") or
-                                                                                (
-                                                                                    al_equal(opstr, "h.le") or
-                                                                                    (
-                                                                                        al_equal(opstr, "h.gt") or
-                                                                                        (al_equal(opstr, "h.ge") or (al_equal(opstr, "h.eq") or al_equal(opstr, "h.ne")))
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    return xa_set_has(
+        opstr,
+        " l.add.ovf l.sub.ovf l.mul.ovf l.add.c l.sub.c l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.fcmp h.is h.null? h.lt h.le h.gt h.ge h.eq h.ne "
     )
 
 # Classifies AIR binary ops lowered to destructive two-address x86-64 instructions needing a tied def.
 def xa_air_ra_bridge_is_x64_2addr_p(opstr):
-    return (
-        al_equal(opstr, "l.add") or
-        (
-            al_equal(opstr, "l.sub") or
-            (
-                al_equal(opstr, "l.and") or
-                (
-                    al_equal(opstr, "l.or") or
-                    (
-                        al_equal(opstr, "l.xor") or
-                        (
-                            al_equal(opstr, "l.shl") or
-                            (
-                                al_equal(opstr, "l.shr") or
-                                (
-                                    al_equal(opstr, "l.sar") or
-                                    (
-                                        al_equal(opstr, "l.add.ovf") or
-                                        (
-                                            al_equal(opstr, "l.sub.ovf") or
-                                            (
-                                                al_equal(opstr, "l.add.c") or
-                                                (
-                                                    al_equal(opstr, "l.sub.c") or
-                                                    (
-                                                        al_equal(opstr, "h.fx.add") or
-                                                        (
-                                                            al_equal(opstr, "h.fx.sub") or
-                                                            (
-                                                                al_equal(opstr, "h.fx.and") or
-                                                                (
-                                                                    al_equal(opstr, "h.fx.or") or
-                                                                    (
-                                                                        al_equal(opstr, "h.fx.xor") or
-                                                                        (
-                                                                            al_equal(opstr, "l.fadd") or
-                                                                            (
-                                                                                al_equal(opstr, "l.fsub") or
-                                                                                (
-                                                                                    al_equal(opstr, "l.fmul") or
-                                                                                    (al_equal(opstr, "l.fdiv") or (al_equal(opstr, "l.fmin") or al_equal(opstr, "l.fmax")))
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    return xa_set_has(
+        opstr,
+        " l.add l.sub l.and l.or l.xor l.shl l.shr l.sar l.add.ovf l.sub.ovf l.add.c l.sub.c h.fx.add h.fx.sub h.fx.and h.fx.or h.fx.xor l.fadd l.fsub l.fmul l.fdiv l.fmin l.fmax "
     )
 
 # Resolves an AIR instruction's destination names to their MIR vreg IDs.

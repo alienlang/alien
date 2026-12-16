@@ -5988,24 +5988,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto op = al_str(xa_air_inst_op(ins));
     const auto args = xa_air_inst_args(ins);
     const auto ok = [&]() -> AlVal {
-      if (al_equal(op, "h.const") ||
-        al_equal(op, "h.f64.box") ||
-        al_equal(op, "h.null?") ||
-        al_equal(op, "h.truthy?") ||
-        al_equal(op, "h.eq") ||
-        al_equal(op, "h.fx.add") ||
-        al_equal(op, "h.fx.sub") ||
-        al_equal(op, "h.fx.mul") ||
-        al_equal(op, "h.fx.and") ||
-        al_equal(op, "h.fx.or") ||
-        al_equal(op, "h.fx.xor") ||
-        al_equal(op, "h.fx.shl") ||
-        al_equal(op, "h.fx.shr") ||
-        al_equal(op, "h.fx.lt") ||
-        al_equal(op, "h.fx.le") ||
-        al_equal(op, "h.fx.gt") ||
-        al_equal(op, "h.fx.ge") ||
-        al_equal(op, "h.fx.eq")) {
+      if (al_truthy(xa_set_has(
+        op,
+        " h.const h.f64.box h.null? h.truthy? h.eq h.fx.add h.fx.sub h.fx.mul h.fx.and h.fx.or h.fx.xor h.fx.shl h.fx.shr h.fx.lt h.fx.le h.fx.gt h.fx.ge h.fx.eq "
+      ))) {
         return true;
       } else if (al_equal(op, "h.f64.unbox") &&
         al_is_pair(args) &&
@@ -6035,20 +6021,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       } else if (al_equal(op, "call.rt") &&
         al_is_pair(args) &&
         al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-sym"))) {
-        const auto rtn = al_str(xa_air_v_op_arg1(al_head(args)));
-        return (al_equal(rtn, "rt_b_f64_add") ||
-          al_equal(rtn, "rt_b_f64_sub") ||
-          al_equal(rtn, "rt_b_f64_mul") ||
-          al_equal(rtn, "rt_b_f64_div") ||
-          al_equal(rtn, "rt_b_f64_sqrt") ||
-          al_equal(rtn, "rt_b_f64_floor") ||
-          al_equal(rtn, "rt_b_f64_ceil") ||
-          al_equal(rtn, "rt_b_f64_trunc") ||
-          al_equal(rtn, "rt_b_f64_lt") ||
-          al_equal(rtn, "rt_b_f64_gt") ||
-          al_equal(rtn, "rt_b_f64_eq") ||
-          al_equal(rtn, "rt_b_null") ||
-          al_equal(rtn, "rt_b_eq"));
+        return xa_set_has(
+          al_str(xa_air_v_op_arg1(al_head(args))),
+          " rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_null rt_b_eq "
+        );
       } else {
         return nullptr;
       }

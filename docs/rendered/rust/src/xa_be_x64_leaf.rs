@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 233 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 234 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -5429,6 +5429,23 @@ fn xa_be_x64_sdot_i8_half(unpack: Val, a: Val, b: Val, st: Val) -> Val {
     xa_be_x64_emit(vec![217, a, b], __th_5)
 }
 
+/// Regroup four signed-byte squares per output lane when `a == b`, unpacking each half once (saves 4 SSE2 ops).
+// local
+fn xa_be_x64_sdot_i8_sq(a: Val, hi_a: Val, tmp: Val, st: Val) -> Val {
+    let __th_1 = st;
+    let __th_2 = xa_be_x64_emit(vec![152, hi_a, a], __th_1);
+    let __th_3 = xa_be_x64_emit(vec![218, a, a], __th_2);
+    let __th_4 = xa_be_x64_emit(vec![220, a, 8], __th_3);
+    let __th_5 = xa_be_x64_emit(vec![217, a, a], __th_4);
+    let __th_6 = xa_be_x64_emit(vec![219, hi_a, hi_a], __th_5);
+    let __th_7 = xa_be_x64_emit(vec![220, hi_a, 8], __th_6);
+    let __th_8 = xa_be_x64_emit(vec![217, hi_a, hi_a], __th_7);
+    let __th_9 = xa_be_x64_emit(vec![152, tmp, a], __th_8);
+    let __th_10 = xa_be_x64_emit(vec![221, tmp, hi_a, 136], __th_9);
+    let __th_11 = xa_be_x64_emit(vec![221, a, hi_a, 221], __th_10);
+    xa_be_x64_emit(vec![154, a, tmp], __th_11)
+}
+
 /// Regroup four signed-byte products per output lane using two cross-register shuffles.
 // local
 fn xa_be_x64_sdot_i8(a: Val, b: Val, hi_a: Val, hi_b: Val, st: Val) -> Val {
@@ -5528,6 +5545,7 @@ pub fn xa_be_x64_emit_vsdot(dst: Val, args: Val, valtbl: Val, lm: Val, vm: Val, 
         65535
     };
     let pool = vec![15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0];
+    let sq_p = (if al_truthy(&(i8_p)) { (a == b) } else { None });
     let ra = xa_be_x64_sdot_pick(pool, avoid, used);
     let rb = xa_be_x64_sdot_pick(pool, cons(ra, avoid), used);
     let ha = if al_truthy(&(i8_p)) {
@@ -5535,12 +5553,12 @@ pub fn xa_be_x64_emit_vsdot(dst: Val, args: Val, valtbl: Val, lm: Val, vm: Val, 
     } else {
         None
     };
-    let hb = if al_truthy(&(i8_p)) {
+    let hb = if (al_truthy(&(i8_p)) && (!al_truthy(&(sq_p)))) {
         xa_be_x64_sdot_pick(pool, cons(ha, cons(rb, cons(ra, avoid))), used)
     } else {
         None
     };
-    let temps = (if al_truthy(&(i8_p)) { vec![ra, rb, ha, hb] } else { vec![ra, rb] });
+    let temps = (if al_truthy(&(sq_p)) { vec![ra, rb, ha] } else { (if al_truthy(&(i8_p)) { vec![ra, rb, ha, hb] } else { vec![ra, rb] }) });
     let saves = xa_be_x64_sdot_saves(temps, free15, used, None);
     let nb = al_wrap((xa_list_len(saves) * 16));
     let s00 = if (nb > 0) {
@@ -5552,16 +5570,16 @@ pub fn xa_be_x64_emit_vsdot(dst: Val, args: Val, valtbl: Val, lm: Val, vm: Val, 
     } else {
         st
     };
-    let s0 = {
-        let __th_1 = s00;
-        let __th_2 = xa_be_x64_load_op_xmm(a, ra, lm, vm, fr, dm, __th_1);
-        xa_be_x64_load_op_xmm(b, rb, lm, vm, fr, dm, __th_2)
-    };
-    let s1 = if al_truthy(&(i8_p)) {
-        xa_be_x64_sdot_i8(ra, rb, ha, hb, s0)
+    let s0 = if al_truthy(&(sq_p)) {
+        xa_be_x64_load_op_xmm(a, ra, lm, vm, fr, dm, s00)
     } else {
-        xa_be_x64_emit(vec![217, ra, rb], s0)
+        {
+            let __th_1 = s00;
+            let __th_2 = xa_be_x64_load_op_xmm(a, ra, lm, vm, fr, dm, __th_1);
+            xa_be_x64_load_op_xmm(b, rb, lm, vm, fr, dm, __th_2)
+        }
     };
+    let s1 = (if al_truthy(&(sq_p)) { xa_be_x64_sdot_i8_sq(ra, ha, rb, s0) } else { (if al_truthy(&(i8_p)) { xa_be_x64_sdot_i8(ra, rb, ha, hb, s0) } else { xa_be_x64_emit(vec![217, ra, rb], s0) }) });
     let s2 = {
         let __th_1 = s1;
         let __th_2 = xa_be_x64_load_op_xmm(acc, rb, lm, vm, fr, dm, __th_1);

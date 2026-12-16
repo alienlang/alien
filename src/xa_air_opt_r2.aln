@@ -45,9 +45,7 @@
 
 ;; Non-safepoint non-call ops that only need their own operand deps flushed (everything else flushes all pending defs).
 (def- xa-air-r2ss-no-barrier-p (op)
-  (or (equal op "l.storex") (equal op "l.store") (equal op "l.loadx") (equal op "l.load")
-      (equal op "l.trunc") (equal op "l.sext") (equal op "l.zext") (equal op "l.mul")
-      (equal op "l.and") (equal op "l.or") (equal op "l.xor") (equal op "l.shl") (equal op "l.sar")))
+  (xa-set-has op " l.storex l.store l.loadx l.load l.trunc l.sext l.zext l.mul l.and l.or l.xor l.shl l.sar "))
 
 ;; Sink pure `i64`/`b1` defs right before their first use in the same block; flush all pending defs at any call/safepoint.
 ;; Fail-closed: if the worklist fuel ever runs out (unreachable on acyclic SSA), return original `insts` unchanged.
@@ -1815,12 +1813,7 @@
         (t (xa-air-r2u64-find-slot (cdr args) vn (fx+ idx 1)))))
 ;; True for strictly non-trapping, non-writing, non-calling AIR-L ops allowed along trap-int paths.
 (def xa-air-r2u64-pure-op-p (op)
-  (or (equal op "l.add") (equal op "l.sub") (equal op "l.mul") (equal op "l.and") (equal op "l.or") (equal op "l.xor")
-      (equal op "l.shl") (equal op "l.shr") (equal op "l.sar") (equal op "l.neg") (equal op "l.not") (equal op "l.eq")
-      (equal op "l.ne") (equal op "l.lt") (equal op "l.le") (equal op "l.gt") (equal op "l.ge") (equal op "l.ult")
-      (equal op "l.ule") (equal op "l.ugt") (equal op "l.uge") (equal op "l.select") (equal op "l.copy")
-      (equal op "l.val.bits") (equal op "l.fix.word") (equal op "l.sext") (equal op "l.zext") (equal op "l.trunc")
-      (equal op "h.const") (equal op "l.load") (equal op "l.loadx") (equal op "l.mul.ovf")))
+  (xa-set-has op " l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.neg l.not l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.copy l.val.bits l.fix.word l.sext l.zext l.trunc h.const l.load l.loadx l.mul.ovf "))
 ;; True for pure non-load ops allowed inside a cold `rt_b_i64_vec_ref` block before/after the call.
 (def- xa-air-r2u64-cold-aux-p (op)
   (or (equal op "l.add") (equal op "l.sub") (equal op "l.shl") (equal op "l.sar") (equal op "l.and")

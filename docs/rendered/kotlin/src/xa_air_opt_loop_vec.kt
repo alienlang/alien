@@ -5769,28 +5769,33 @@ fun xaAirOptLvTryLoop(fn: Any?, fx: Any?, lp: Any?, iv: Any?): Any? {
                                 }
                             }
                         } else {
-                            val s5 = if (closedTrap != null) xaAirOptLvMatchIntMm(lp, iv, fx) else null
-                            if (s5 != null) {
-                                return xaAirOptLvEmitIntMm(fn, fx, lp, iv, s5)
+                            val s4b = if (closed != null) xaAirOptLvTryU8Mred(fn, fx, lp, iv) else null
+                            if (s4b != null) {
+                                return s4b
                             } else {
-                                val s6 = if (closed != null) xaAirOptLvMatchFltMm(lp, iv, fx) else null
-                                if (s6 != null) {
-                                    return xaAirOptLvEmitFltMm(fn, fx, lp, iv, s6)
+                                val s5 = if (closedTrap != null) xaAirOptLvMatchIntMm(lp, iv, fx) else null
+                                if (s5 != null) {
+                                    return xaAirOptLvEmitIntMm(fn, fx, lp, iv, s5)
                                 } else {
-                                    val s6b = if (closed != null) xaAirOptLvTryF64Red(fn, fx, lp, iv) else null
-                                    if (s6b != null) {
-                                        return s6b
+                                    val s6 = if (closed != null) xaAirOptLvMatchFltMm(lp, iv, fx) else null
+                                    if (s6 != null) {
+                                        return xaAirOptLvEmitFltMm(fn, fx, lp, iv, s6)
                                     } else {
-                                        val s7 = if (closed != null && !(noMap != null)) xaAirOptLvMatchMap(lp, iv, fx) else null
-                                        when {
-                                            s7 != null -> {
-                                                return xaAirOptLvEmitMap(fn, fx, lp, iv, s7)
-                                            }
-                                            noMap != null -> {
-                                                return null
-                                            }
-                                            else -> {
-                                                return xaAirOptLvSTry(fn, fx, lp, iv)
+                                        val s6b = if (closed != null) xaAirOptLvTryF64Red(fn, fx, lp, iv) else null
+                                        if (s6b != null) {
+                                            return s6b
+                                        } else {
+                                            val s7 = if (closed != null && !(noMap != null)) xaAirOptLvMatchMap(lp, iv, fx) else null
+                                            when {
+                                                s7 != null -> {
+                                                    return xaAirOptLvEmitMap(fn, fx, lp, iv, s7)
+                                                }
+                                                noMap != null -> {
+                                                    return null
+                                                }
+                                                else -> {
+                                                    return xaAirOptLvSTry(fn, fx, lp, iv)
+                                                }
                                             }
                                         }
                                     }

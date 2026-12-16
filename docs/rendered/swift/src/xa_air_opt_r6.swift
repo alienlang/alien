@@ -82,30 +82,10 @@ func xaAirR9bmEmit(_ x: Any?, _ mAll: Int64, _ lut: Int64, _ vt: Any?) -> Any? {
 }
 
 private func xaAirR9tdPureOpP(_ op: Any?) -> Any? {
-    return (op == "l.add" ||
-        op == "l.sub" ||
-        op == "l.shl" ||
-        op == "l.shr" ||
-        op == "l.sar" ||
-        op == "l.and" ||
-        op == "l.or" ||
-        op == "l.xor" ||
-        op == "l.sext" ||
-        op == "l.zext" ||
-        op == "l.trunc" ||
-        op == "l.val.bits" ||
-        op == "l.fix.word" ||
-        op == "l.eq" ||
-        op == "l.ne" ||
-        op == "l.lt" ||
-        op == "l.le" ||
-        op == "l.gt" ||
-        op == "l.ge" ||
-        op == "l.ult" ||
-        op == "l.ule" ||
-        op == "l.ugt" ||
-        op == "l.uge" ||
-        op == "l.select")
+    return xaSetHas(
+        op,
+        " l.add l.sub l.shl l.shr l.sar l.and l.or l.xor l.sext l.zext l.trunc l.val.bits l.fix.word l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select "
+    )
 }
 
 private func xaAirR9tdInstsOkP(_ iv: [Any], _ i: Int64, _ n: Int64) -> Any? {
@@ -5825,7 +5805,8 @@ func xaAirOptR6PostFn(_ fn: Any?) -> Any? {
             }
         }
     }())
-    let f3 = (wasmP != nil ? f2 : xaAirOptR9TailDupFn(f2))
+    let f2b = xaAirOptU8TreeUnboxFn(f2)
+    let f3 = (wasmP != nil ? f2b : xaAirOptR9TailDupFn(f2b))
     let f3b = ((wasmP != nil || a64P != nil) ? f3 : xaAirOptR11I32SextShlFn(f3))
     if (wasmP != nil || a64P != nil) {
         return f3b

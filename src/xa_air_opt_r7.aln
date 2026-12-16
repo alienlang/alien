@@ -177,13 +177,7 @@
 (def- xa-air-r16ds-pure-or-load-p (ins) -> bool
   (and (null (xa-air-inst-facts ins)) (null (xa-air-inst-attrs ins))
        (let ((op (str (xa-air-inst-op ins))))
-         (or (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul") (equal op "l.fdiv")
-             (equal op "l.fsqrt") (equal op "l.fneg") (equal op "l.fabs") (equal op "l.bitcast")
-             (equal op "l.load") (equal op "v.load") (equal op "v.add") (equal op "v.sub")
-             (equal op "v.mul") (equal op "v.div") (equal op "v.sqrt") (equal op "v.broadcast")
-             (equal op "v.pack") (equal op "v.packh") (equal op "v.extract") (equal op "l.add") (equal op "l.sub")
-             (equal op "l.mul") (equal op "l.sext") (equal op "l.zext") (equal op "l.trunc")
-             (equal op "h.const")))))
+         (xa-set-has op " l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.fneg l.fabs l.bitcast l.load v.load v.add v.sub v.mul v.div v.sqrt v.broadcast v.pack v.packh v.extract l.add l.sub l.mul l.sext l.zext l.trunc h.const "))))
 
 ;; Recursively collect all SSA `var` names referenced anywhere in operand list `as`, descending into
 ;; composite CFG edge operands (`blk-ref` argument lists and `sw-arm` target refs) so `ext-m` never misses
@@ -1455,11 +1449,7 @@
                              (eq (xa-air-v-op-tag (nth 3 as)) 'var) (equal (str (xa-air-v-op-type (nth 3 as) vt)) "i32"))
                       (cons (list bstr nil off (nth 3 as)) e1) e1)))
            (xa-air-r17sf-fwd-iv iv (fx+ i 1) n cur vt nn-m def-m idom blks nb e2 sub-m (cons ins acc) chg)))
-        ((or (equal op "l.load") (equal op "l.val.bits") (equal op "l.fix.word") (equal op "l.bitcast")
-             (equal op "l.add") (equal op "l.sub") (equal op "l.mul") (equal op "l.sar") (equal op "l.shl")
-             (equal op "l.sext") (equal op "l.zext") (equal op "l.trunc") (equal op "l.and") (equal op "l.or")
-             (equal op "l.xor") (equal op "l.eq") (equal op "l.ne") (equal op "l.lt") (equal op "l.le")
-             (equal op "l.gt") (equal op "l.ge") (equal op "l.ult") (equal op "l.ule") (equal op "l.select") (equal op "h.const"))
+        ((xa-set-has op " l.load l.val.bits l.fix.word l.bitcast l.add l.sub l.mul l.sar l.shl l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.select h.const ")
          (xa-air-r17sf-fwd-iv iv (fx+ i 1) n cur vt nn-m def-m idom blks nb ents sub-m (cons ins acc) chg))
         (t (xa-air-r17sf-fwd-iv iv (fx+ i 1) n cur vt nn-m def-m idom blks nb nil sub-m (cons ins acc) chg))))))
 

@@ -2644,40 +2644,10 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// macro-template flow.
 // local
 [[nodiscard]] AlVal xa_mfl_consume_p(auto hn) {
-  return (al_equal(hn, "equal") ||
-    al_equal(hn, "eq") ||
-    al_equal(hn, "null") ||
-    al_equal(hn, "not") ||
-    al_equal(hn, "pairp") ||
-    al_equal(hn, "symbolp") ||
-    al_equal(hn, "numberp") ||
-    al_equal(hn, "stringp") ||
-    al_equal(hn, "atom") ||
-    al_equal(hn, "length") ||
-    al_equal(hn, "len") ||
-    al_equal(hn, "has") ||
-    al_equal(hn, "map-has") ||
-    al_equal(hn, "str") ||
-    al_equal(hn, "cat") ||
-    al_equal(hn, "format-sexp") ||
-    al_equal(hn, "error") ||
-    al_equal(hn, "=") ||
-    al_equal(hn, "<") ||
-    al_equal(hn, ">") ||
-    al_equal(hn, "<=") ||
-    al_equal(hn, ">=") ||
-    al_equal(hn, "+") ||
-    al_equal(hn, "-") ||
-    al_equal(hn, "*") ||
-    al_equal(hn, "/") ||
-    al_equal(hn, "mod") ||
-    al_equal(hn, "fx=") ||
-    al_equal(hn, "fx<") ||
-    al_equal(hn, "fx>") ||
-    al_equal(hn, "fx<=") ||
-    al_equal(hn, "fx>=") ||
-    al_equal(hn, "fx+") ||
-    al_equal(hn, "fx-"));
+  return xa_set_has(
+    hn,
+    " equal eq null not pairp symbolp numberp stringp atom length len has map-has str cat format-sexp error = < > <= >= + - * / mod fx= fx< fx> fx<= fx>= fx+ fx- "
+  );
 }
 
 /// results are (parts of) their arguments: the arguments flow when the call's value does
@@ -4217,18 +4187,10 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     return xa_mtp_list(f, sc, mlex, env, tpset);
   } else {
     const auto hn = al_string_downcase(al_str(al_head(f)));
-    if (al_equal(hn, "quote") ||
-      al_equal(hn, "__xa_vec_lit") ||
-      al_equal(hn, "quasiquote") ||
-      al_equal(hn, "unquote") ||
-      al_equal(hn, "unquote-splicing") ||
-      al_equal(hn, "struct") ||
-      al_equal(hn, "defstruct") ||
-      al_equal(hn, "data") ||
-      al_equal(hn, "type") ||
-      al_equal(hn, "module") ||
-      al_equal(hn, "import") ||
-      al_equal(hn, "export")) {
+    if (al_truthy(xa_set_has(
+      hn,
+      " quote __xa_vec_lit quasiquote unquote unquote-splicing struct defstruct data type module import export "
+    ))) {
       return xa_mtp_opaque(f, mlex, env);
     } else if (al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let")) {
       return xa_mtp_let(f, sc, mlex, env, tpset);
@@ -4601,27 +4563,10 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
           env,
           al_cons(al_list(int64_t{1}, al_list(hd)), kstk)
         );
-      } else if (al_equal(hn, "if") ||
-        al_equal(hn, "and") ||
-        al_equal(hn, "or") ||
-        al_equal(hn, "progn") ||
-        al_equal(hn, "__xa_while") ||
-        al_equal(hn, "catch-return") ||
-        al_equal(hn, "return-val") ||
-        al_equal(hn, "values") ||
-        al_equal(hn, "with-arena") ||
-        al_equal(hn, "let") ||
-        al_equal(hn, "let*") ||
-        al_equal(hn, "par-let") ||
-        al_equal(hn, "mv-let") ||
-        al_equal(hn, "bind") ||
-        al_equal(hn, "lambda") ||
-        al_equal(hn, "case") ||
-        al_equal(hn, "cond") ||
-        al_equal(hn, "match") ||
-        al_equal(hn, "recv-match") ||
-        al_equal(hn, "future") ||
-        al_equal(hn, "->>")) {
+      } else if (al_truthy(xa_set_has(
+        hn,
+        " if and or progn __xa_while catch-return return-val values with-arena let let* par-let mv-let bind lambda case cond match recv-match future ->> "
+      ))) {
         return xa_mod_rw_expr_list(args, lex, env, al_cons(al_list(int64_t{1}, al_list(hd)), kstk));
       } else if (al_equal(hn, "pack-dyn") && al_is_pair(args)) {
         return xa_mod_rw_expr_list(

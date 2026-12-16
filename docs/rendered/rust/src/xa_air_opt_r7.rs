@@ -582,72 +582,9 @@ fn xa_air_r16ds_pure_or_load_p(ins: Val) -> bool {
         if xa_air_inst_attrs(ins).is_none() {
             {
                 let op = xa_air_inst_op(ins).to_string();
-                (
-                    (op == "l.fadd") ||
-                    (
-                        (op == "l.fsub") ||
-                        (
-                            (op == "l.fmul") ||
-                            (
-                                (op == "l.fdiv") ||
-                                (
-                                    (op == "l.fsqrt") ||
-                                    (
-                                        (op == "l.fneg") ||
-                                        (
-                                            (op == "l.fabs") ||
-                                            (
-                                                (op == "l.bitcast") ||
-                                                (
-                                                    (op == "l.load") ||
-                                                    (
-                                                        (op == "v.load") ||
-                                                        (
-                                                            (op == "v.add") ||
-                                                            (
-                                                                (op == "v.sub") ||
-                                                                (
-                                                                    (op == "v.mul") ||
-                                                                    (
-                                                                        (op == "v.div") ||
-                                                                        (
-                                                                            (op == "v.sqrt") ||
-                                                                            (
-                                                                                (op == "v.broadcast") ||
-                                                                                (
-                                                                                    (op == "v.pack") ||
-                                                                                    (
-                                                                                        (op == "v.packh") ||
-                                                                                        (
-                                                                                            (op == "v.extract") ||
-                                                                                            (
-                                                                                                (op == "l.add") ||
-                                                                                                (
-                                                                                                    (op == "l.sub") ||
-                                                                                                    (
-                                                                                                        (op == "l.mul") ||
-                                                                                                        ((op == "l.sext") || ((op == "l.zext") || ((op == "l.trunc") || (op == "h.const"))))
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
+                xa_set_has(
+                    op,
+                    " l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.fneg l.fabs l.bitcast l.load v.load v.add v.sub v.mul v.div v.sqrt v.broadcast v.pack v.packh v.extract l.add l.sub l.mul l.sext l.zext l.trunc h.const "
                 )
             }
         } else {
@@ -3437,31 +3374,10 @@ fn xa_air_r17sf_fwd_iv(iv: Vec<Val>, i: i64, n: i64, cur: i64, vt: Val, nn_m: Va
                 e1
             };
             xa_air_r17sf_fwd_iv(iv, al_wrap((i + 1)), n, cur, vt, nn_m, def_m, idom, blks, nb, e2, sub_m, cons(ins, acc), chg)
-        } else if ((op == "l.load") ||
-            (op == "l.val.bits") ||
-            (op == "l.fix.word") ||
-            (op == "l.bitcast") ||
-            (op == "l.add") ||
-            (op == "l.sub") ||
-            (op == "l.mul") ||
-            (op == "l.sar") ||
-            (op == "l.shl") ||
-            (op == "l.sext") ||
-            (op == "l.zext") ||
-            (op == "l.trunc") ||
-            (op == "l.and") ||
-            (op == "l.or") ||
-            (op == "l.xor") ||
-            (op == "l.eq") ||
-            (op == "l.ne") ||
-            (op == "l.lt") ||
-            (op == "l.le") ||
-            (op == "l.gt") ||
-            (op == "l.ge") ||
-            (op == "l.ult") ||
-            (op == "l.ule") ||
-            (op == "l.select") ||
-            (op == "h.const")) {
+        } else if al_truthy(&(xa_set_has(
+            op,
+            " l.load l.val.bits l.fix.word l.bitcast l.add l.sub l.mul l.sar l.shl l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.select h.const "
+        ))) {
             xa_air_r17sf_fwd_iv(iv, al_wrap((i + 1)), n, cur, vt, nn_m, def_m, idom, blks, nb, ents, sub_m, cons(ins, acc), chg)
         } else {
             xa_air_r17sf_fwd_iv(iv, al_wrap((i + 1)), n, cur, vt, nn_m, def_m, idom, blks, nb, None, sub_m, cons(ins, acc), chg)

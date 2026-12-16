@@ -72,11 +72,7 @@
 ;; ============================================================================
 
 (def- xa-air-r9td-pure-op-p (op)
-  (or (equal op "l.add") (equal op "l.sub") (equal op "l.shl") (equal op "l.shr") (equal op "l.sar")
-      (equal op "l.and") (equal op "l.or") (equal op "l.xor") (equal op "l.sext") (equal op "l.zext")
-      (equal op "l.trunc") (equal op "l.val.bits") (equal op "l.fix.word")
-      (equal op "l.eq") (equal op "l.ne") (equal op "l.lt") (equal op "l.le") (equal op "l.gt") (equal op "l.ge")
-      (equal op "l.ult") (equal op "l.ule") (equal op "l.ugt") (equal op "l.uge") (equal op "l.select")))
+  (xa-set-has op " l.add l.sub l.shl l.shr l.sar l.and l.or l.xor l.sext l.zext l.trunc l.val.bits l.fix.word l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select "))
 
 (def- xa-air-r9td-insts-ok-p ((iv vec) (i i64) (n i64))
   (if (fx>= i n) t
@@ -2853,7 +2849,8 @@
                  (if (xa-air-r6-has-fma-p b2 0 (vec-len b2) nil nil) (xa-air-opt-r1-sar3-fn-ex f2a t) f2a))))
          ;; `r9-tail-dup` is portable across native ISAs (x86-64/AArch64) and skipped on structured-CFG Wasm32;
          ;; `r11-i32-sext-shl` and `r9-loadx-fast` target x86-64 addressing modes only.
-         (f3 (if wasm-p f2 (xa-air-opt-r9-tail-dup-fn f2)))
+         (f2b (xa-air-opt-u8-tree-unbox-fn f2))
+         (f3 (if wasm-p f2b (xa-air-opt-r9-tail-dup-fn f2b)))
          (f3b (if (or wasm-p a64-p) f3 (xa-air-opt-r11-i32-sext-shl-fn f3))))
     (if (or wasm-p a64-p) f3b (xa-air-opt-r9-loadx-fast-fn f3b))))
 

@@ -149,30 +149,10 @@ fun xaAirR9bmEmit(x: Any?, mAll: Long, lut: Long, vt: Any?): Any? {
 }
 
 private fun xaAirR9tdPureOpP(op: Any?): Any? {
-    return (op == "l.add" ||
-        op == "l.sub" ||
-        op == "l.shl" ||
-        op == "l.shr" ||
-        op == "l.sar" ||
-        op == "l.and" ||
-        op == "l.or" ||
-        op == "l.xor" ||
-        op == "l.sext" ||
-        op == "l.zext" ||
-        op == "l.trunc" ||
-        op == "l.val.bits" ||
-        op == "l.fix.word" ||
-        op == "l.eq" ||
-        op == "l.ne" ||
-        op == "l.lt" ||
-        op == "l.le" ||
-        op == "l.gt" ||
-        op == "l.ge" ||
-        op == "l.ult" ||
-        op == "l.ule" ||
-        op == "l.ugt" ||
-        op == "l.uge" ||
-        op == "l.select")
+    return xaSetHas(
+        op,
+        " l.add l.sub l.shl l.shr l.sar l.and l.or l.xor l.sext l.zext l.trunc l.val.bits l.fix.word l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select "
+    )
 }
 
 private fun xaAirR9tdInstsOkP(iv: List<Any?>, i: Long, n: Long): Any? {
@@ -6318,7 +6298,8 @@ fun xaAirOptR6PostFn(fn: Any?): Any? {
             }
         }
     }
-    val f3 = if (wasmP != null) f2 else xaAirOptR9TailDupFn(f2)
+    val f2b = xaAirOptU8TreeUnboxFn(f2)
+    val f3 = if (wasmP != null) f2b else xaAirOptR9TailDupFn(f2b)
     val f3b = if (wasmP != null || a64P != null) f3 else xaAirOptR11I32SextShlFn(f3)
     if (wasmP != null || a64P != null) {
         return f3b

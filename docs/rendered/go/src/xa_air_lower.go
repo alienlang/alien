@@ -1948,40 +1948,10 @@ func xaAirLLetBindName(b any) any {
 
 // Recognize special forms that are lowered structurally rather than called as ordinary functions or `->>` steps.
 func xaAirLSpecialFormP(hn any) any {
-	return (alEqual(hn, "quote") ||
-		alEqual(hn, "__xa_vec_lit") ||
-		alEqual(hn, "__xa_uniq") ||
-		alEqual(hn, "__xa_while") ||
-		alEqual(hn, "__xa_setq") ||
-		alEqual(hn, "__xa_raw_f64_struct") ||
-		alEqual(hn, "__xa_raw_f64_ref") ||
-		alEqual(hn, "__xa_raw_i64_struct") ||
-		alEqual(hn, "__xa_raw_i64_ref") ||
-		alEqual(hn, "__xa_plain_vec_p") ||
-		alEqual(hn, "__xa_raw_f64_struct_p") ||
-		alEqual(hn, "__xa_raw_i64_struct_p") ||
-		alEqual(hn, "__xa_lam_ret") ||
-		alEqual(hn, "lambda") ||
-		alEqual(hn, "->>") ||
-		alEqual(hn, "progn") ||
-		alEqual(hn, "let") ||
-		alEqual(hn, "let*") ||
-		alEqual(hn, "if") ||
-		alEqual(hn, "cond") ||
-		alEqual(hn, "case") ||
-		alEqual(hn, "and") ||
-		alEqual(hn, "or") ||
-		alEqual(hn, "values") ||
-		alEqual(hn, "mv-let") ||
-		alEqual(hn, "bind") ||
-		alEqual(hn, "with-arena") ||
-		alEqual(hn, "catch-return") ||
-		alEqual(hn, "return-val") ||
-		alEqual(hn, "def") ||
-		alEqual(hn, "def-") ||
-		alEqual(hn, "defun") ||
-		alEqual(hn, "defun-local") ||
-		alEqual(hn, "export"))
+	return xaSetHas(
+		hn,
+		" quote __xa_vec_lit __xa_uniq __xa_while __xa_setq __xa_raw_f64_struct __xa_raw_f64_ref __xa_raw_i64_struct __xa_raw_i64_ref __xa_plain_vec_p __xa_raw_f64_struct_p __xa_raw_i64_struct_p __xa_lam_ret lambda ->> progn let let* if cond case and or values mv-let bind with-arena catch-return return-val def def- defun defun-local export ",
+	)
 }
 
 // Push every expression in a list onto the return-count analysis worklist with the same mode and environment.
@@ -3134,20 +3104,10 @@ func xaAirLExactMvLoop(stk any, n any, fnRetMap any, sigs any, exactM any) any {
 		} else {
 			hn := alStr(alHead(e))
 			args := alTail(e)
-			if (alEqual(hn, "quote") ||
-				alEqual(hn, "lambda") ||
-				alEqual(hn, "values") ||
-				alEqual(hn, "__xa_vec_lit") ||
-				alEqual(hn, "__xa_while") ||
-				alEqual(hn, "__xa_setq") ||
-				alEqual(hn, "__xa_raw_f64_struct") ||
-				alEqual(hn, "__xa_raw_f64_ref") ||
-				alEqual(hn, "__xa_raw_i64_struct") ||
-				alEqual(hn, "__xa_raw_i64_ref") ||
-				alEqual(hn, "__xa_plain_vec_p") ||
-				alEqual(hn, "__xa_raw_f64_struct_p") ||
-				alEqual(hn, "__xa_raw_i64_struct_p") ||
-				alEqual(hn, "__xa_lam_ret")) {
+			if alTruthy(xaSetHas(
+				hn,
+				" quote lambda values __xa_vec_lit __xa_while __xa_setq __xa_raw_f64_struct __xa_raw_f64_ref __xa_raw_i64_struct __xa_raw_i64_ref __xa_plain_vec_p __xa_raw_f64_struct_p __xa_raw_i64_struct_p __xa_lam_ret ",
+			)) {
 				return xaAirLExactMvLoop(rem, n, fnRetMap, sigs, exactM)
 			} else if alEqual(hn, "__xa_uniq") {
 				return xaAirLExactMvLoop(

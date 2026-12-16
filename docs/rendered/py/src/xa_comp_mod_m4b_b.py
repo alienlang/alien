@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 198 fns, 0 structs | 27 effectful]
+# [Alien pure view (python) | 201 fns, 0 structs | 27 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3798,11 +3798,31 @@ def xa_air_opt_l_cks_set(cks, vmap, fx, acc):
         iv = (mv if stringp(mv) else (xa_air_v_op_arg1(mv) if (pairp(mv) and al_eq(xa_air_v_op_tag(mv), sym("var"))) else None))
         return xa_air_opt_l_cks_set(tail(cks), vmap, fx, (map_put(acc, iv, True) if stringp(iv) else acc))
 
-# Record constant multiple-of-8 `l.add`/`l.sub` offsets across cloned instructions `insts[i..n)` into `am`.
+# Lexicographic `a > b` comparator local to this compiler unit for canonical pair keys.
 # local
-def xa_air_opt_l_cks_add_insts(insts: list[Any], i: int, n: int, am):
+def xa_air_opt_l_cks_str_gt(a: str, b: str, i: int, na: int, nb: int) -> bool:
+    if (i >= na):
+        return None
+    elif (i >= nb):
+        return True
+    elif al_num_eq(al_at(a, i), al_at(b, i)):
+        return xa_air_opt_l_cks_str_gt(a, b, al_wrap((i + 1)), na, nb)
+    else:
+        return al_bool((al_at(a, i) > al_at(b, i)))
+
+# Canonical collision-free commutative key for `(l.add ra rb)` root pairs.
+# local
+def xa_air_opt_l_cks_pair_key(a: str, b: str) -> str:
+    if al_truthy(xa_air_opt_l_cks_str_gt(a, b, 0, al_len(a), al_len(b))):
+        return ("P" + (str(al_len(b)) + (":" + (b + (":" + a)))))
+    else:
+        return ("P" + (str(al_len(a)) + (":" + (a + (":" + b)))))
+
+# Record constant multiple-of-8 `l.add`/`l.sub` offsets into `am` and var+var `l.add` pairs into `a2m`.
+# local
+def xa_air_opt_l_cks_add_insts(insts: list[Any], i: int, n: int, am, a2m):
     if (i >= n):
-        return am
+        return cons(am, a2m)
     else:
         ins = al_vec_ref(insts, i)
         op = xa_air_opt_licm_opstr(xa_air_inst_op(ins))
@@ -3821,28 +3841,19 @@ def xa_air_opt_l_cks_add_insts(insts: list[Any], i: int, n: int, am):
                 )
             )
         )
-        pair = (
-            None
-            if (not al_truthy(ok))
-            else (
-                lambda a0, a1:
-                    (cons(xa_air_v_op_arg1(a0), xa_air_v_op_arg1(a1)) if (al_equal(op, "l.add") and
-                        al_eq(xa_air_v_op_tag(a0), sym("var")) and
-                        al_eq(xa_air_v_op_tag(a1), sym("imm-i"))) else (cons(xa_air_v_op_arg1(a1), xa_air_v_op_arg1(a0)) if (al_equal(op, "l.add") and
-                        al_eq(xa_air_v_op_tag(a0), sym("imm-i")) and
-                        al_eq(xa_air_v_op_tag(a1), sym("var"))) else ((
-                        lambda k:
-                            (
-                                cons(xa_air_v_op_arg1(a0), (0 - k))
-                                if (numberp(k) and (not f64p(k)) and al_truthy(xa_air_l_fixnum_fits(k)))
-                                else None
-                            )
-                    )(xa_air_v_op_arg1(a1)) if (al_equal(op, "l.sub") and
-                        al_eq(xa_air_v_op_tag(a0), sym("var")) and
-                        al_eq(xa_air_v_op_tag(a1), sym("imm-i"))) else None)))
-            )(nth(0, as_), nth(1, as_))
-        )
-        return xa_air_opt_l_cks_add_insts(insts, al_wrap((i + 1)), n, (
+        a0 = (nth(0, as_) if al_truthy(ok) else None)
+        a1 = (nth(1, as_) if al_truthy(ok) else None)
+        t0 = (xa_air_v_op_tag(a0) if al_truthy(ok) else None)
+        t1 = (xa_air_v_op_tag(a1) if al_truthy(ok) else None)
+        pair = (None if (not al_truthy(ok)) else (cons(xa_air_v_op_arg1(a0), xa_air_v_op_arg1(a1)) if (al_equal(op, "l.add") and al_eq(t0, sym("var")) and al_eq(t1, sym("imm-i"))) else (cons(xa_air_v_op_arg1(a1), xa_air_v_op_arg1(a0)) if (al_equal(op, "l.add") and al_eq(t0, sym("imm-i")) and al_eq(t1, sym("var"))) else ((
+            lambda k:
+                (
+                    cons(xa_air_v_op_arg1(a0), (0 - k))
+                    if (numberp(k) and (not f64p(k)) and al_truthy(xa_air_l_fixnum_fits(k)))
+                    else None
+                )
+        )(xa_air_v_op_arg1(a1)) if (al_equal(op, "l.sub") and al_eq(t0, sym("var")) and al_eq(t1, sym("imm-i"))) else None))))
+        am1 = (
             map_put(am, xa_air_v_dst_name(head(ds)), pair)
             if (pairp(pair) and
                 numberp(tail(pair)) and
@@ -3852,34 +3863,59 @@ def xa_air_opt_l_cks_add_insts(insts: list[Any], i: int, n: int, am):
                 (tail(pair) >= -32768) and
                 (tail(pair) <= 32768))
             else am
-        ))
+        )
+        a2m1 = (
+            map_put(a2m, xa_air_v_dst_name(head(ds)), cons(xa_air_v_op_arg1(a0), xa_air_v_op_arg1(a1)))
+            if (al_truthy(ok) and al_equal(op, "l.add") and al_eq(t0, sym("var")) and al_eq(t1, sym("var")))
+            else a2m
+        )
+        return xa_air_opt_l_cks_add_insts(insts, al_wrap((i + 1)), n, am1, a2m1)
 
-# Build block-name map and cloned `l.add`/`l.sub` offset map across `cblks`.
+# Build block-name map, `l.add`/`l.sub` offset map `am`, and var+var `l.add` map `a2m` across `cblks`.
 # local
-def xa_air_opt_l_cks_maps(cblks, bm, am):
+def xa_air_opt_l_cks_maps(cblks, bm, am, a2m):
     if (cblks is None):
-        return cons(bm, am)
+        return [bm, am, a2m]
     else:
         blk = head(cblks)
         ins = xa_air_blk_insts(blk)
-        return xa_air_opt_l_cks_maps(tail(cblks), map_put(bm, xa_air_blk_name(blk), blk), xa_air_opt_l_cks_add_insts(ins, 0, al_len(ins), am))
+        r = xa_air_opt_l_cks_add_insts(ins, 0, al_len(ins), am, a2m)
+        return xa_air_opt_l_cks_maps(tail(cblks), map_put(bm, xa_air_blk_name(blk), blk), head(r), tail(r))
 
-# Resolve SSA variable `vn` through `am` up to `fuel` hops, returning `(root . k)` with `|8*k| <= 32768`.
+# Chase constant-offset `am` hops from `vn` returning `(base . byte-off)` with `|byte-off| <= 32768`.
 # local
-def xa_air_opt_l_cks_resolve(vn, am, off: int, fuel: int):
+def xa_air_opt_l_cks_chase(vn, am, off: int, fuel: int):
     hit = (am.get(vn) if (fuel > 0) else None)
     if (hit is None):
-        return cons(vn, al_div(off, 8))
+        return cons(vn, off)
     else:
         ns = (off + tail(hit))
         if ((ns >= -32768) and (ns <= 32768)):
-            return xa_air_opt_l_cks_resolve(head(hit), am, ns, al_wrap((fuel - 1)))
+            return xa_air_opt_l_cks_chase(head(hit), am, ns, al_wrap((fuel - 1)))
         else:
-            return cons(vn, al_div(off, 8))
+            return cons(vn, off)
+
+# Resolve SSA variable `vn` through `am` and commutative var+var `a2m` into `(root-key . k)` with `|8*k| <= 32768`.
+# local
+def xa_air_opt_l_cks_resolve(vn, am, a2m):
+    c0 = xa_air_opt_l_cks_chase(vn, am, 0, 8)
+    v0 = head(c0)
+    o0 = tail(c0)
+    p2 = a2m.get(v0)
+    if (p2 is None):
+        return cons(v0, al_div(o0, 8))
+    else:
+        ca = xa_air_opt_l_cks_chase(head(p2), am, 0, 8)
+        cb = xa_air_opt_l_cks_chase(tail(p2), am, 0, 8)
+        ns = (o0 + (tail(ca) + tail(cb)))
+        if ((ns >= -32768) and (ns <= 32768)):
+            return cons(xa_air_opt_l_cks_pair_key(head(ca), head(cb)), al_div(ns, 8))
+        else:
+            return cons(v0, al_div(o0, 8))
 
 # Collect proven `(k_lo . k_hi)` intervals per `root` across `ck-set` `l.sar(_, 3)` defs in `insts[i..n)`.
 # local
-def xa_air_opt_l_cks_bnds_insts(insts: list[Any], i: int, n: int, ck_set, am, bm):
+def xa_air_opt_l_cks_bnds_insts(insts: list[Any], i: int, n: int, ck_set, am, a2m, bm):
     if (i >= n):
         return bm
     else:
@@ -3919,9 +3955,9 @@ def xa_air_opt_l_cks_bnds_insts(insts: list[Any], i: int, n: int, ck_set, am, bm
             )
         )
         if (not al_truthy(ok)):
-            return xa_air_opt_l_cks_bnds_insts(insts, al_wrap((i + 1)), n, ck_set, am, bm)
+            return xa_air_opt_l_cks_bnds_insts(insts, al_wrap((i + 1)), n, ck_set, am, a2m, bm)
         else:
-            rk = xa_air_opt_l_cks_resolve(xa_air_v_op_arg1(nth(0, as_)), am, 0, 8)
+            rk = xa_air_opt_l_cks_resolve(xa_air_v_op_arg1(nth(0, as_)), am, a2m)
             rt = head(rk)
             k = tail(rk)
             prev = bm.get(rt)
@@ -3930,23 +3966,23 @@ def xa_air_opt_l_cks_bnds_insts(insts: list[Any], i: int, n: int, ck_set, am, bm
                 if (prev is None)
                 else cons((k if (k < head(prev)) else head(prev)), (k if (k > tail(prev)) else tail(prev)))
             )
-            return xa_air_opt_l_cks_bnds_insts(insts, al_wrap((i + 1)), n, ck_set, am, map_put(bm, rt, nb))
+            return xa_air_opt_l_cks_bnds_insts(insts, al_wrap((i + 1)), n, ck_set, am, a2m, map_put(bm, rt, nb))
 
 # Collect proven `(k_lo . k_hi)` intervals per `root` across all blocks of `cblks`.
 # local
-def xa_air_opt_l_cks_bnds(cblks, ck_set, am, bm):
+def xa_air_opt_l_cks_bnds(cblks, ck_set, am, a2m, bm):
     if (cblks is None):
         return bm
     else:
         ins = xa_air_blk_insts(head(cblks))
-        return xa_air_opt_l_cks_bnds(tail(cblks), ck_set, am, xa_air_opt_l_cks_bnds_insts(ins, 0, al_len(ins), ck_set, am, bm))
+        return xa_air_opt_l_cks_bnds(tail(cblks), ck_set, am, a2m, xa_air_opt_l_cks_bnds_insts(ins, 0, al_len(ins), ck_set, am, a2m, bm))
 
 # Rewrite any `(l.sar (l.add root 8*k) 3)` in `insts[i..n)` whose `k` lies inside a proven `[k_lo, k_hi]` interval
 # (`k_hi - k_lo <= 4096`) of `bnds` to `(l.add v0 (- k k0))`.
 # Soundness: `d1` proved `s_lo, s_hi in [0, INT64_MAX]` with `s_hi = s_lo + 8*(k_hi - k_lo)`, so every `k in [k_lo, k_hi]`
 # satisfies `0 <= s_lo <= root + 8*k <= s_hi <= INT64_MAX` with zero signed 64-bit wraparound possible.
 # local
-def xa_air_opt_l_cks_rw_insts(insts: list[Any], i: int, n: int, bnds, am, base_m, acc, chg):
+def xa_air_opt_l_cks_rw_insts(insts: list[Any], i: int, n: int, bnds, am, a2m, base_m, acc, chg):
     if (i >= n):
         return [(xa_air_list_to_vec(reverse(acc)) if al_truthy(chg) else insts), base_m, chg]
     else:
@@ -3983,10 +4019,10 @@ def xa_air_opt_l_cks_rw_insts(insts: list[Any], i: int, n: int, bnds, am, base_m
             )
         )
         if (not al_truthy(ok)):
-            return xa_air_opt_l_cks_rw_insts(insts, al_wrap((i + 1)), n, bnds, am, base_m, (cons(ins, acc) if al_truthy(chg) else acc), chg)
+            return xa_air_opt_l_cks_rw_insts(insts, al_wrap((i + 1)), n, bnds, am, a2m, base_m, (cons(ins, acc) if al_truthy(chg) else acc), chg)
         else:
             dn = xa_air_v_dst_name(head(ds))
-            rk = xa_air_opt_l_cks_resolve(xa_air_v_op_arg1(nth(0, as_)), am, 0, 8)
+            rk = xa_air_opt_l_cks_resolve(xa_air_v_op_arg1(nth(0, as_)), am, a2m)
             rt = head(rk)
             k = tail(rk)
             iv = bnds.get(rt)
@@ -4001,11 +4037,11 @@ def xa_air_opt_l_cks_rw_insts(insts: list[Any], i: int, n: int, bnds, am, base_m
                 )
             )
             if (not al_truthy(in_iv)):
-                return xa_air_opt_l_cks_rw_insts(insts, al_wrap((i + 1)), n, bnds, am, base_m, (cons(ins, acc) if al_truthy(chg) else acc), chg)
+                return xa_air_opt_l_cks_rw_insts(insts, al_wrap((i + 1)), n, bnds, am, a2m, base_m, (cons(ins, acc) if al_truthy(chg) else acc), chg)
             else:
                 prev = base_m.get(rt)
                 if (prev is None):
-                    return xa_air_opt_l_cks_rw_insts(insts, al_wrap((i + 1)), n, bnds, am, map_put(base_m, rt, cons(dn, k)), (cons(ins, acc) if al_truthy(chg) else acc), chg)
+                    return xa_air_opt_l_cks_rw_insts(insts, al_wrap((i + 1)), n, bnds, am, a2m, map_put(base_m, rt, cons(dn, k)), (cons(ins, acc) if al_truthy(chg) else acc), chg)
                 else:
                     diff = (k - tail(prev))
                     nins = xa_air_mk_inst(
@@ -4016,7 +4052,7 @@ def xa_air_opt_l_cks_rw_insts(insts: list[Any], i: int, n: int, bnds, am, base_m
                         xa_air_inst_src(ins),
                         xa_air_inst_attrs(ins)
                     )
-                    return xa_air_opt_l_cks_rw_insts(insts, al_wrap((i + 1)), n, bnds, am, base_m, cons(nins, (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None))), True)
+                    return xa_air_opt_l_cks_rw_insts(insts, al_wrap((i + 1)), n, bnds, am, a2m, base_m, cons(nins, (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None))), True)
 
 # Partition `cblks` putting block named `fh` first so `xa-air-opt-blks-pri` roots dominators at `fh` (block 0).
 # local
@@ -4042,7 +4078,7 @@ def xa_air_opt_l_cks_bidx(cvec: list[Any], i: int, n: int, m):
 # Walk `rpo` inheriting dominating `base-m` from each block's immediate dominator (`idom`), rewriting ONLY blocks
 # dominated by the loop guard's continuing arm `cg` (never pre-guard header blocks where `iv == limit`).
 # local
-def xa_air_opt_l_cks_rpo(rpo, cvec: list[Any], idom, cg: int, bnds, am, obm, rwm):
+def xa_air_opt_l_cks_rpo(rpo, cvec: list[Any], idom, cg: int, bnds, am, a2m, obm, rwm):
     if (rpo is None):
         return rwm
     else:
@@ -4054,9 +4090,9 @@ def xa_air_opt_l_cks_rpo(rpo, cvec: list[Any], idom, cg: int, bnds, am, obm, rwm
         ibm0 = (None if (par is None) else obm.get(par))
         ibm = ({} if (ibm0 is None) else ibm0)
         if (not al_truthy(xa_air_v_dom_p(cg, b, idom))):
-            return xa_air_opt_l_cks_rpo(tail(rpo), cvec, idom, cg, bnds, am, map_put(obm, b, ibm), rwm)
+            return xa_air_opt_l_cks_rpo(tail(rpo), cvec, idom, cg, bnds, am, a2m, map_put(obm, b, ibm), rwm)
         else:
-            r = xa_air_opt_l_cks_rw_insts(ins, 0, al_len(ins), bnds, am, ibm, None, None)
+            r = xa_air_opt_l_cks_rw_insts(ins, 0, al_len(ins), bnds, am, a2m, ibm, None, None)
             rwm1 = (
                 map_put(rwm, bn, xa_air_mk_blk(
                     xa_air_blk_id(blk),
@@ -4069,7 +4105,7 @@ def xa_air_opt_l_cks_rpo(rpo, cvec: list[Any], idom, cg: int, bnds, am, obm, rwm
                 if al_truthy(nth(2, r))
                 else rwm
             )
-            return xa_air_opt_l_cks_rpo(tail(rpo), cvec, idom, cg, bnds, am, map_put(obm, b, nth(1, r)), rwm1)
+            return xa_air_opt_l_cks_rpo(tail(rpo), cvec, idom, cg, bnds, am, a2m, map_put(obm, b, nth(1, r)), rwm1)
 
 # Replace rewritten blocks in `cblks` preserving original block order.
 # local
@@ -4088,9 +4124,10 @@ def xa_air_opt_loop_fold_cks_sar(cblks, fh, cgn, cks, vmap, fx):
     if ((al_len(ck_set) < 2) or (not stringp(cgn))):
         return cblks
     else:
-        ms = xa_air_opt_l_cks_maps(cblks, {}, {})
-        am = tail(ms)
-        bnds = xa_air_opt_l_cks_bnds(cblks, ck_set, am, {})
+        ms = xa_air_opt_l_cks_maps(cblks, {}, {}, {})
+        am = nth(1, ms)
+        a2m = nth(2, ms)
+        bnds = xa_air_opt_l_cks_bnds(cblks, ck_set, am, a2m, {})
         ord = (None if al_num_eq(al_len(bnds), 0) else xa_air_opt_l_cks_fh0(cblks, fh, None, None))
         if (ord is None):
             return cblks
@@ -4102,7 +4139,7 @@ def xa_air_opt_loop_fold_cks_sar(cblks, fh, cgn, cks, vmap, fx):
                 return cblks
             else:
                 pri = xa_air_opt_blks_pri(cvec, cidx)
-                rwm = xa_air_opt_l_cks_rpo(nth(1, pri), cvec, nth(2, pri), cg, bnds, am, {}, {})
+                rwm = xa_air_opt_l_cks_rpo(nth(1, pri), cvec, nth(2, pri), cg, bnds, am, a2m, {}, {})
                 if al_num_eq(al_len(rwm), 0):
                     return cblks
                 else:

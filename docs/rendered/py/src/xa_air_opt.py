@@ -2001,68 +2001,12 @@ def xa_air_opt_l_dp_srng_edge_shl(cinfo, pol, valtbl, ptr_m, srng):
 # Plain `rt_{fbip,b}_vec_set` are excluded because `rt_vec_set_raw` converts raw structs (subtags 120/152) to subtag 104.
 def xa_air_opt_dp_len_pres_rt_p(rtn):
     return (
-        stringp(rtn) and
-        (
-            al_equal(rtn, "rt_fbip_u8_vec_set") or
-            (
-                al_equal(rtn, "rt_b_u8_vec_set") or
-                (
-                    al_equal(rtn, "rt_fbip_u8_vec_set_u16") or
-                    (
-                        al_equal(rtn, "rt_b_u8_vec_set_u16") or
-                        (
-                            al_equal(rtn, "rt_fbip_u8_vec_set_u32") or
-                            (
-                                al_equal(rtn, "rt_b_u8_vec_set_u32") or
-                                (
-                                    al_equal(rtn, "rt_fbip_u8_vec_set_u56") or
-                                    (
-                                        al_equal(rtn, "rt_b_u8_vec_set_u56") or
-                                        (
-                                            al_equal(rtn, "rt_fbip_u8_vec_copy") or
-                                            (
-                                                al_equal(rtn, "rt_b_u8_vec_copy") or
-                                                (
-                                                    al_equal(rtn, "rt_fbip_u8_vec_fill") or
-                                                    (
-                                                        al_equal(rtn, "rt_b_u8_vec_fill") or
-                                                        (
-                                                            al_equal(rtn, "rt_fbip_u8_vec_copy_str") or
-                                                            (
-                                                                al_equal(rtn, "rt_b_u8_vec_copy_str") or
-                                                                (
-                                                                    al_equal(rtn, "rt_fbip_i64_vec_set") or
-                                                                    (
-                                                                        al_equal(rtn, "rt_b_i64_vec_set") or
-                                                                        (
-                                                                            al_equal(rtn, "rt_fbip_f64_vec_set") or
-                                                                            (
-                                                                                al_equal(rtn, "rt_b_f64_vec_set") or
-                                                                                (
-                                                                                    al_equal(rtn, "rt_fbip_i32_vec_set") or
-                                                                                    (
-                                                                                        al_equal(rtn, "rt_b_i32_vec_set") or
-                                                                                        (al_equal(rtn, "rt_fbip_f32_vec_set") or al_equal(rtn, "rt_b_f32_vec_set"))
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
+        xa_set_has(
+            rtn,
+            " rt_fbip_u8_vec_set rt_b_u8_vec_set rt_fbip_u8_vec_set_u16 rt_b_u8_vec_set_u16 rt_fbip_u8_vec_set_u32 rt_b_u8_vec_set_u32 rt_fbip_u8_vec_set_u56 rt_b_u8_vec_set_u56 rt_fbip_u8_vec_copy rt_b_u8_vec_copy rt_fbip_u8_vec_fill rt_b_u8_vec_fill rt_fbip_u8_vec_copy_str rt_b_u8_vec_copy_str rt_fbip_i64_vec_set rt_b_i64_vec_set rt_fbip_f64_vec_set rt_b_f64_vec_set rt_fbip_i32_vec_set rt_b_i32_vec_set rt_fbip_f32_vec_set rt_b_f32_vec_set "
         )
+        if stringp(rtn)
+        else None
     )
 
 # Resolve `v` through `ref:` in `pm` (returns `v` when absent).
@@ -2964,22 +2908,10 @@ def xa_air_sbb_pure_slice_p(insts: list[Any], i: int, n: int, forbid, valtbl):
         ins = al_vec_ref(insts, i)
         op = str(xa_air_inst_op(ins))
         as_ = xa_air_inst_args(ins)
-        ok_op = (True if (al_equal(op, "l.add") or
-            al_equal(op, "l.sub") or
-            al_equal(op, "l.mul") or
-            al_equal(op, "l.and") or
-            al_equal(op, "l.or") or
-            al_equal(op, "l.xor") or
-            al_equal(op, "l.shl") or
-            al_equal(op, "l.shr") or
-            al_equal(op, "l.sar") or
-            al_equal(op, "l.zext") or
-            al_equal(op, "l.sext") or
-            al_equal(op, "l.trunc") or
-            al_equal(op, "l.bswap") or
-            al_equal(op, "l.val.bits") or
-            al_equal(op, "l.fix.word") or
-            al_equal(op, "h.const")) else (True if (al_equal(op, "l.loadx") and
+        ok_op = (True if al_truthy(xa_set_has(
+            op,
+            " l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.zext l.sext l.trunc l.bswap l.val.bits l.fix.word h.const "
+        )) else (True if (al_equal(op, "l.loadx") and
             pairp(as_) and
             pairp(tail(as_)) and
             al_eq(xa_air_v_op_tag(nth(1, as_)), sym("var")) and

@@ -698,39 +698,18 @@ xa_air_parse_op_list_loop(Xs, Acc) ->
 
 %% Identifies memory and atomic ops whose first argument is a type token rather than a regular operand.
 xa_air_op_takes_type0_p(Op) ->
-    ((Op =:= "l.load") orelse
-        (Op =:= "l.load.imm") orelse
-        (Op =:= "l.load.vol") orelse
-        (Op =:= "l.store") orelse
-        (Op =:= "l.store.vol") orelse
-        (Op =:= "l.loadx") orelse
-        (Op =:= "l.storex") orelse
-        (Op =:= "l.load.acq") orelse
-        (Op =:= "l.load.sc") orelse
-        (Op =:= "l.store.rel") orelse
-        (Op =:= "l.store.sc") orelse
-        (Op =:= "l.cas") orelse
-        (Op =:= "l.xchg") orelse
-        (Op =:= "l.xadd") orelse
-        (Op =:= "v.load") orelse
-        (Op =:= "v.store")).
+    xa_set_has(
+        Op,
+        " l.load l.load.imm l.load.vol l.store l.store.vol l.loadx l.storex l.load.acq l.load.sc l.store.rel l.store.sc l.cas l.xchg l.xadd v.load v.store "
+    ).
 
 %% Identifies call, trap, syscall, and symbol ops whose first argument is a bare symbol name.
 % local
 xa_air_op_takes_sym0_p(Op) ->
-    ((Op =:= "call") orelse
-        (Op =:= "call.u") orelse
-        (Op =:= "call.rt") orelse
-        (Op =:= "call.ext") orelse
-        (Op =:= "call.ext.raw") orelse
-        (Op =:= "tailcall") orelse
-        (Op =:= "tailcall.u") orelse
-        (Op =:= "tailcall.rt") orelse
-        (Op =:= "h.clo.new") orelse
-        (Op =:= "l.cpu.has") orelse
-        (Op =:= "l.sys") orelse
-        (Op =:= "l.sym.addr") orelse
-        (Op =:= "trap")).
+    xa_set_has(
+        Op,
+        " call call.u call.rt call.ext call.ext.raw tailcall tailcall.u tailcall.rt h.clo.new l.cpu.has l.sys l.sym.addr trap "
+    ).
 
 %% Identifies guard ops (h.is, h.check) whose first argument is a runtime kind tag.
 % local
@@ -3313,32 +3292,10 @@ xa_air_wproof_fmt_entry(Es, Acc) ->
 % -spec xa_air_v_fcmp_pred_ok_p(any()) -> boolean().
 xa_air_v_fcmp_pred_ok_p(Pred) ->
     P = string:lowercase(al_str(Pred)),
-    ((P =:= "eq") orelse
-        (P =:= "ne") orelse
-        (P =:= "lt") orelse
-        (P =:= "le") orelse
-        (P =:= "gt") orelse
-        (P =:= "ge") orelse
-        (P =:= "oeq") orelse
-        (P =:= "one") orelse
-        (P =:= "olt") orelse
-        (P =:= "ole") orelse
-        (P =:= "ogt") orelse
-        (P =:= "oge") orelse
-        (P =:= "ueq") orelse
-        (P =:= "une") orelse
-        (P =:= "ult") orelse
-        (P =:= "ule") orelse
-        (P =:= "ugt") orelse
-        (P =:= "uge") orelse
-        (P =:= "ord") orelse
-        (P =:= "uno") orelse
-        (P =:= "==") orelse
-        (P =:= "!=") orelse
-        (P =:= "<") orelse
-        (P =:= "<=") orelse
-        (P =:= ">") orelse
-        (P =:= ">=")).
+    xa_set_has(
+        P,
+        " eq ne lt le gt ge oeq one olt ole ogt oge ueq une ult ule ugt uge ord uno == != < <= > >= "
+    ).
 
 %% Validate optional `scale` and `off` operands of `l.loadx` (`has-val-p` nil) / `l.storex` (`has-val-p` t) are i64.
 xa_air_v_check_idx_tail(Rem, HasValP, Valtbl, FnName, BlkName, Src, Opstr, Errs) ->
@@ -4192,48 +4149,10 @@ xa_air_r2m_fwd_insts(Insts, I, N, Vt, Ents, SubM, Acc, Chg) ->
                             xa_air_r2m_fwd_insts(Insts, al_wrap((I + 1)), N, Vt, E1_2, SubM, al_cons(Ins, Acc), Chg)
                         end
                     end;
-                    false -> case ((Op =:= "l.loadx") orelse
-                        (Op =:= "l.val.bits") orelse
-                        (Op =:= "l.fix.word") orelse
-                        (Op =:= "l.bitcast") orelse
-                        (Op =:= "l.fadd") orelse
-                        (Op =:= "l.fsub") orelse
-                        (Op =:= "l.fmul") orelse
-                        (Op =:= "l.fdiv") orelse
-                        (Op =:= "l.fsqrt") orelse
-                        (Op =:= "l.ffloor") orelse
-                        (Op =:= "l.fceil") orelse
-                        (Op =:= "l.ftrunc") orelse
-                        (Op =:= "v.add") orelse
-                        (Op =:= "v.sub") orelse
-                        (Op =:= "v.mul") orelse
-                        (Op =:= "v.div") orelse
-                        (Op =:= "v.sqrt") orelse
-                        (Op =:= "v.broadcast") orelse
-                        (Op =:= "v.pack") orelse
-                        (Op =:= "v.packh") orelse
-                        (Op =:= "v.extract") orelse
-                        (Op =:= "l.add") orelse
-                        (Op =:= "l.sub") orelse
-                        (Op =:= "l.mul") orelse
-                        (Op =:= "l.sar") orelse
-                        (Op =:= "l.shl") orelse
-                        (Op =:= "l.sext") orelse
-                        (Op =:= "l.zext") orelse
-                        (Op =:= "l.trunc") orelse
-                        (Op =:= "l.and") orelse
-                        (Op =:= "l.or") orelse
-                        (Op =:= "l.xor") orelse
-                        (Op =:= "l.eq") orelse
-                        (Op =:= "l.ne") orelse
-                        (Op =:= "l.lt") orelse
-                        (Op =:= "l.le") orelse
-                        (Op =:= "l.gt") orelse
-                        (Op =:= "l.ge") orelse
-                        (Op =:= "l.ult") orelse
-                        (Op =:= "l.ule") orelse
-                        (Op =:= "l.select") orelse
-                        (Op =:= "h.const")) of
+                    false -> case al_truthy(xa_set_has(
+                        Op,
+                        " l.loadx l.val.bits l.fix.word l.bitcast l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc v.add v.sub v.mul v.div v.sqrt v.broadcast v.pack v.packh v.extract l.add l.sub l.mul l.sar l.shl l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.select h.const "
+                    )) of
                         true -> xa_air_r2m_fwd_insts(Insts, al_wrap((I + 1)), N, Vt, Ents, SubM, al_cons(Ins, Acc), Chg);
                         false -> xa_air_r2m_fwd_insts(Insts, al_wrap((I + 1)), N, Vt, nil, SubM, al_cons(Ins, Acc), Chg)
                     end
@@ -4302,47 +4221,10 @@ end, Chg);
                         al_cons(Ins, Acc),
                         Chg
                     );
-                    false -> case ((Op =:= "l.val.bits") orelse
-                        (Op =:= "l.fix.word") orelse
-                        (Op =:= "l.bitcast") orelse
-                        (Op =:= "l.fadd") orelse
-                        (Op =:= "l.fsub") orelse
-                        (Op =:= "l.fmul") orelse
-                        (Op =:= "l.fdiv") orelse
-                        (Op =:= "l.fsqrt") orelse
-                        (Op =:= "l.ffloor") orelse
-                        (Op =:= "l.fceil") orelse
-                        (Op =:= "l.ftrunc") orelse
-                        (Op =:= "v.add") orelse
-                        (Op =:= "v.sub") orelse
-                        (Op =:= "v.mul") orelse
-                        (Op =:= "v.div") orelse
-                        (Op =:= "v.sqrt") orelse
-                        (Op =:= "v.broadcast") orelse
-                        (Op =:= "v.pack") orelse
-                        (Op =:= "v.packh") orelse
-                        (Op =:= "v.extract") orelse
-                        (Op =:= "l.add") orelse
-                        (Op =:= "l.sub") orelse
-                        (Op =:= "l.mul") orelse
-                        (Op =:= "l.sar") orelse
-                        (Op =:= "l.shl") orelse
-                        (Op =:= "l.sext") orelse
-                        (Op =:= "l.zext") orelse
-                        (Op =:= "l.trunc") orelse
-                        (Op =:= "l.and") orelse
-                        (Op =:= "l.or") orelse
-                        (Op =:= "l.xor") orelse
-                        (Op =:= "l.eq") orelse
-                        (Op =:= "l.ne") orelse
-                        (Op =:= "l.lt") orelse
-                        (Op =:= "l.le") orelse
-                        (Op =:= "l.gt") orelse
-                        (Op =:= "l.ge") orelse
-                        (Op =:= "l.ult") orelse
-                        (Op =:= "l.ule") orelse
-                        (Op =:= "l.select") orelse
-                        (Op =:= "h.const")) of
+                    false -> case al_truthy(xa_set_has(
+                        Op,
+                        " l.val.bits l.fix.word l.bitcast l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc v.add v.sub v.mul v.div v.sqrt v.broadcast v.pack v.packh v.extract l.add l.sub l.mul l.sar l.shl l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.select h.const "
+                    )) of
                         true -> xa_air_r2m_dse_insts(Insts, al_wrap((I - 1)), LiveSt, al_cons(Ins, Acc), Chg);
                         false -> xa_air_r2m_dse_insts(Insts, al_wrap((I - 1)), nil, al_cons(Ins, Acc), Chg)
                     end

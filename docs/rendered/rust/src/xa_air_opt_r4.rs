@@ -1716,72 +1716,9 @@ fn xa_air_r4sp_reducible_p(bids: Val, hbid: i64, lset: Val, preds_m: Val, idom: 
 /// Strict allowlist of pure non-memory ops allowed inside a scalar-promoted natural loop.
 // local
 fn xa_air_r4sp_pure_op_p(op: String) -> Val {
-    (
-        (op == "l.add") ||
-        (
-            (op == "l.sub") ||
-            (
-                (op == "l.mul") ||
-                (
-                    (op == "l.and") ||
-                    (
-                        (op == "l.or") ||
-                        (
-                            (op == "l.xor") ||
-                            (
-                                (op == "l.shl") ||
-                                (
-                                    (op == "l.shr") ||
-                                    (
-                                        (op == "l.sar") ||
-                                        (
-                                            (op == "l.sext") ||
-                                            (
-                                                (op == "l.zext") ||
-                                                (
-                                                    (op == "l.trunc") ||
-                                                    (
-                                                        (op == "l.eq") ||
-                                                        (
-                                                            (op == "l.ne") ||
-                                                            (
-                                                                (op == "l.lt") ||
-                                                                (
-                                                                    (op == "l.le") ||
-                                                                    (
-                                                                        (op == "l.gt") ||
-                                                                        (
-                                                                            (op == "l.ge") ||
-                                                                            (
-                                                                                (op == "l.ult") ||
-                                                                                (
-                                                                                    (op == "l.ule") ||
-                                                                                    (
-                                                                                        (op == "l.ugt") ||
-                                                                                        (
-                                                                                            (op == "l.uge") ||
-                                                                                            ((op == "l.select") || ((op == "l.val.bits") || ((op == "l.fix.word") || (op == "h.const"))))
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    xa_set_has(
+        op,
+        " l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.sext l.zext l.trunc l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.val.bits l.fix.word h.const "
     )
 }
 
@@ -4202,87 +4139,9 @@ fn xa_air_r4sc_safe_vb_use_p(ins: Val) -> Val {
 /// by `all-init-stores-p` to fresh `uc[p]==3` cons initialization stores only!).
 // local
 fn xa_air_r4sc_pure_op_p(op: String) -> Val {
-    (
-        (op == "l.alloc") ||
-        (
-            (op == "l.load") ||
-            (
-                (op == "l.loadx") ||
-                (
-                    (op == "l.tag") ||
-                    (
-                        (op == "l.untag") ||
-                        (
-                            (op == "l.val.bits") ||
-                            (
-                                (op == "l.fix.word") ||
-                                (
-                                    (op == "h.const") ||
-                                    (
-                                        (op == "l.select") ||
-                                        (
-                                            (op == "l.add") ||
-                                            (
-                                                (op == "l.sub") ||
-                                                (
-                                                    (op == "l.mul") ||
-                                                    (
-                                                        (op == "l.and") ||
-                                                        (
-                                                            (op == "l.or") ||
-                                                            (
-                                                                (op == "l.xor") ||
-                                                                (
-                                                                    (op == "l.shl") ||
-                                                                    (
-                                                                        (op == "l.shr") ||
-                                                                        (
-                                                                            (op == "l.sar") ||
-                                                                            (
-                                                                                (op == "l.sext") ||
-                                                                                (
-                                                                                    (op == "l.zext") ||
-                                                                                    (
-                                                                                        (op == "l.trunc") ||
-                                                                                        (
-                                                                                            (op == "l.eq") ||
-                                                                                            (
-                                                                                                (op == "l.ne") ||
-                                                                                                (
-                                                                                                    (op == "l.lt") ||
-                                                                                                    (
-                                                                                                        (op == "l.le") ||
-                                                                                                        (
-                                                                                                            (op == "l.gt") ||
-                                                                                                            (
-                                                                                                                (op == "l.ge") ||
-                                                                                                                ((op == "l.ult") || ((op == "l.ule") || ((op == "l.ugt") || (op == "l.uge"))))
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    xa_set_has(
+        op,
+        " l.alloc l.load l.loadx l.tag l.untag l.val.bits l.fix.word h.const l.select l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.sext l.zext l.trunc l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge "
     )
 }
 

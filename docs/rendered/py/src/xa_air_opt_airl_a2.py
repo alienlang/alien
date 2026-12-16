@@ -782,167 +782,22 @@ def xa_air_opt_l_sbpos_rt_pure_p(rtn):
 
 # Allowlist of non-call AIR-L/AIR-H instructions that cannot mutate TC[sandbox] (all stores/calls clear by default).
 def xa_air_opt_l_sbpos_safe_op_p(op):
-    if (al_len(op) < 3):
-        return None
-    else:
-        c0 = al_at(op, 0)
-        c2 = al_at(op, 2)
-        if al_num_eq(c0, 104):
-            return (
-                al_equal(op, "h.const") or
-                (
-                    al_equal(op, "h.refine") or
-                    (al_equal(op, "h.check") or (al_equal(op, "h.is") or al_equal(op, "h.copy")))
+    return (
+        (
+            (
+                xa_set_has(
+                    op,
+                    " h.const h.refine h.check h.is h.copy l.add l.add.ovf l.and l.alloc l.bits.f64 l.bitcast l.bswap l.copy l.clz l.ctz l.cvt.f64.f32 l.cvt.f32.f64 l.cvt.f64.i64 l.cvt.i64.f64 l.eq l.fix.word l.fadd l.fsub l.fmul l.fdiv l.feq l.flt l.fle l.fgt l.fge l.fne l.f64.to.i64 l.f64.bits l.fmin l.fmax l.fcmp l.fsqrt l.ffloor l.fceil l.ftrunc l.fma l.fmsub l.gt l.ge l.i64.to.ptr l.i64.to.f64 l.load l.loadx l.load.imm l.lt l.le l.mul l.mul.ovf l.memcpy l.ne l.neg l.not l.nop l.or l.ptr.to.i64 l.popcnt l.sub l.sub.ovf l.shl l.shr l.sar l.select l.sext l.store l.storex l.tag l.tc.load l.trunc l.untag l.ult l.ule l.ugt l.uge l.val.bits l.xor l.zext "
                 )
+                if al_truthy((lambda c0: (al_bool(al_num_eq(c0, 108)) or al_bool(al_num_eq(c0, 104))))(al_at(op, 0)))
+                else None
             )
-        elif (not al_num_eq(c0, 108)):
-            return None
-        elif al_num_eq(c2, 97):
-            return (
-                al_equal(op, "l.add") or
-                (al_equal(op, "l.add.ovf") or (al_equal(op, "l.and") or al_equal(op, "l.alloc")))
-            )
-        elif al_num_eq(c2, 98):
-            return (al_equal(op, "l.bits.f64") or (al_equal(op, "l.bitcast") or al_equal(op, "l.bswap")))
-        elif al_num_eq(c2, 99):
-            return (
-                al_equal(op, "l.copy") or
-                (
-                    al_equal(op, "l.clz") or
-                    (
-                        al_equal(op, "l.ctz") or
-                        (
-                            al_equal(op, "l.cvt.f64.f32") or
-                            (
-                                al_equal(op, "l.cvt.f32.f64") or
-                                (al_equal(op, "l.cvt.f64.i64") or al_equal(op, "l.cvt.i64.f64"))
-                            )
-                        )
-                    )
-                )
-            )
-        elif al_num_eq(c2, 101):
-            return al_equal(op, "l.eq")
-        elif al_num_eq(c2, 102):
-            return (
-                al_equal(op, "l.fix.word") or
-                (
-                    al_equal(op, "l.fadd") or
-                    (
-                        al_equal(op, "l.fsub") or
-                        (
-                            al_equal(op, "l.fmul") or
-                            (
-                                al_equal(op, "l.fdiv") or
-                                (
-                                    al_equal(op, "l.feq") or
-                                    (
-                                        al_equal(op, "l.flt") or
-                                        (
-                                            al_equal(op, "l.fle") or
-                                            (
-                                                al_equal(op, "l.fgt") or
-                                                (
-                                                    al_equal(op, "l.fge") or
-                                                    (
-                                                        al_equal(op, "l.fne") or
-                                                        (
-                                                            al_equal(op, "l.f64.to.i64") or
-                                                            (
-                                                                al_equal(op, "l.f64.bits") or
-                                                                (
-                                                                    al_equal(op, "l.fmin") or
-                                                                    (
-                                                                        al_equal(op, "l.fmax") or
-                                                                        (
-                                                                            al_equal(op, "l.fcmp") or
-                                                                            (
-                                                                                al_equal(op, "l.fsqrt") or
-                                                                                (
-                                                                                    al_equal(op, "l.ffloor") or
-                                                                                    (
-                                                                                        al_equal(op, "l.fceil") or
-                                                                                        (al_equal(op, "l.ftrunc") or (al_equal(op, "l.fma") or al_equal(op, "l.fmsub")))
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        elif al_num_eq(c2, 103):
-            return (al_equal(op, "l.gt") or al_equal(op, "l.ge"))
-        elif al_num_eq(c2, 105):
-            return (al_equal(op, "l.i64.to.ptr") or al_equal(op, "l.i64.to.f64"))
-        elif al_num_eq(c2, 108):
-            return (
-                al_equal(op, "l.load") or
-                (
-                    al_equal(op, "l.loadx") or
-                    (al_equal(op, "l.load.imm") or (al_equal(op, "l.lt") or al_equal(op, "l.le")))
-                )
-            )
-        elif al_num_eq(c2, 109):
-            return (al_equal(op, "l.mul") or (al_equal(op, "l.mul.ovf") or al_equal(op, "l.memcpy")))
-        elif al_num_eq(c2, 110):
-            return (
-                al_equal(op, "l.ne") or
-                (al_equal(op, "l.neg") or (al_equal(op, "l.not") or al_equal(op, "l.nop")))
-            )
-        elif al_num_eq(c2, 111):
-            return al_equal(op, "l.or")
-        elif al_num_eq(c2, 112):
-            return (al_equal(op, "l.ptr.to.i64") or al_equal(op, "l.popcnt"))
-        elif al_num_eq(c2, 115):
-            return (
-                al_equal(op, "l.sub") or
-                (
-                    al_equal(op, "l.sub.ovf") or
-                    (
-                        al_equal(op, "l.shl") or
-                        (
-                            al_equal(op, "l.shr") or
-                            (
-                                al_equal(op, "l.sar") or
-                                (
-                                    al_equal(op, "l.select") or
-                                    (al_equal(op, "l.sext") or (al_equal(op, "l.store") or al_equal(op, "l.storex")))
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        elif al_num_eq(c2, 116):
-            return (al_equal(op, "l.tag") or (al_equal(op, "l.tc.load") or al_equal(op, "l.trunc")))
-        elif al_num_eq(c2, 117):
-            return (
-                al_equal(op, "l.untag") or
-                (
-                    al_equal(op, "l.ult") or
-                    (al_equal(op, "l.ule") or (al_equal(op, "l.ugt") or al_equal(op, "l.uge")))
-                )
-            )
-        elif al_num_eq(c2, 118):
-            return al_equal(op, "l.val.bits")
-        elif al_num_eq(c2, 120):
-            return al_equal(op, "l.xor")
-        elif al_num_eq(c2, 122):
-            return al_equal(op, "l.zext")
-        else:
-            return None
+            if (al_len(op) >= 3)
+            else None
+        )
+        if stringp(op)
+        else None
+    )
 
 # True when an instruction is a canonical unindexed `(l.tc.load (type i64) (sym sandbox))` with no special attrs.
 def xa_air_opt_l_sbpos_tc_sb_p(op, args, attrs):

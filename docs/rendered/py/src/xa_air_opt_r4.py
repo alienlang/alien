@@ -1581,75 +1581,9 @@ def xa_air_r4sp_reducible_p(bids, hbid: int, lset, preds_m, idom, nb: int):
 # Strict allowlist of pure non-memory ops allowed inside a scalar-promoted natural loop.
 # local
 def xa_air_r4sp_pure_op_p(op: str):
-    return (
-        al_equal(op, "l.add") or
-        (
-            al_equal(op, "l.sub") or
-            (
-                al_equal(op, "l.mul") or
-                (
-                    al_equal(op, "l.and") or
-                    (
-                        al_equal(op, "l.or") or
-                        (
-                            al_equal(op, "l.xor") or
-                            (
-                                al_equal(op, "l.shl") or
-                                (
-                                    al_equal(op, "l.shr") or
-                                    (
-                                        al_equal(op, "l.sar") or
-                                        (
-                                            al_equal(op, "l.sext") or
-                                            (
-                                                al_equal(op, "l.zext") or
-                                                (
-                                                    al_equal(op, "l.trunc") or
-                                                    (
-                                                        al_equal(op, "l.eq") or
-                                                        (
-                                                            al_equal(op, "l.ne") or
-                                                            (
-                                                                al_equal(op, "l.lt") or
-                                                                (
-                                                                    al_equal(op, "l.le") or
-                                                                    (
-                                                                        al_equal(op, "l.gt") or
-                                                                        (
-                                                                            al_equal(op, "l.ge") or
-                                                                            (
-                                                                                al_equal(op, "l.ult") or
-                                                                                (
-                                                                                    al_equal(op, "l.ule") or
-                                                                                    (
-                                                                                        al_equal(op, "l.ugt") or
-                                                                                        (
-                                                                                            al_equal(op, "l.uge") or
-                                                                                            (
-                                                                                                al_equal(op, "l.select") or
-                                                                                                (al_equal(op, "l.val.bits") or (al_equal(op, "l.fix.word") or al_equal(op, "h.const")))
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    return xa_set_has(
+        op,
+        " l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.sext l.zext l.trunc l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.val.bits l.fix.word h.const "
     )
 
 # local
@@ -3806,90 +3740,9 @@ def xa_air_r4sc_safe_vb_use_p(ins):
 # by `all-init-stores-p` to fresh `uc[p]==3` cons initialization stores only!).
 # local
 def xa_air_r4sc_pure_op_p(op: str):
-    return (
-        al_equal(op, "l.alloc") or
-        (
-            al_equal(op, "l.load") or
-            (
-                al_equal(op, "l.loadx") or
-                (
-                    al_equal(op, "l.tag") or
-                    (
-                        al_equal(op, "l.untag") or
-                        (
-                            al_equal(op, "l.val.bits") or
-                            (
-                                al_equal(op, "l.fix.word") or
-                                (
-                                    al_equal(op, "h.const") or
-                                    (
-                                        al_equal(op, "l.select") or
-                                        (
-                                            al_equal(op, "l.add") or
-                                            (
-                                                al_equal(op, "l.sub") or
-                                                (
-                                                    al_equal(op, "l.mul") or
-                                                    (
-                                                        al_equal(op, "l.and") or
-                                                        (
-                                                            al_equal(op, "l.or") or
-                                                            (
-                                                                al_equal(op, "l.xor") or
-                                                                (
-                                                                    al_equal(op, "l.shl") or
-                                                                    (
-                                                                        al_equal(op, "l.shr") or
-                                                                        (
-                                                                            al_equal(op, "l.sar") or
-                                                                            (
-                                                                                al_equal(op, "l.sext") or
-                                                                                (
-                                                                                    al_equal(op, "l.zext") or
-                                                                                    (
-                                                                                        al_equal(op, "l.trunc") or
-                                                                                        (
-                                                                                            al_equal(op, "l.eq") or
-                                                                                            (
-                                                                                                al_equal(op, "l.ne") or
-                                                                                                (
-                                                                                                    al_equal(op, "l.lt") or
-                                                                                                    (
-                                                                                                        al_equal(op, "l.le") or
-                                                                                                        (
-                                                                                                            al_equal(op, "l.gt") or
-                                                                                                            (
-                                                                                                                al_equal(op, "l.ge") or
-                                                                                                                (
-                                                                                                                    al_equal(op, "l.ult") or
-                                                                                                                    (al_equal(op, "l.ule") or (al_equal(op, "l.ugt") or al_equal(op, "l.uge")))
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    return xa_set_has(
+        op,
+        " l.alloc l.load l.loadx l.tag l.untag l.val.bits l.fix.word h.const l.select l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.sext l.zext l.trunc l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge "
     )
 
 # local

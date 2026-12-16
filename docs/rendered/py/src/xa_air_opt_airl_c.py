@@ -1402,69 +1402,9 @@ def xa_air_opt_l_sl_mod_sweep(fns, cands, acc, chg):
 # True when AIR-L opcode string `op` is a safe `nogc` memory/FP/ALU op allowed inside spliced loops.
 # local
 def xa_air_opt_l_sl_mem_op_p(op):
-    return (
-        al_equal(op, "l.load") or
-        (
-            al_equal(op, "l.loadx") or
-            (
-                al_equal(op, "l.store") or
-                (
-                    al_equal(op, "l.storex") or
-                    (
-                        al_equal(op, "l.fadd") or
-                        (
-                            al_equal(op, "l.fsub") or
-                            (
-                                al_equal(op, "l.fmul") or
-                                (
-                                    al_equal(op, "l.fdiv") or
-                                    (
-                                        al_equal(op, "l.fsqrt") or
-                                        (
-                                            al_equal(op, "l.ffloor") or
-                                            (
-                                                al_equal(op, "l.fceil") or
-                                                (
-                                                    al_equal(op, "l.ftrunc") or
-                                                    (
-                                                        al_equal(op, "l.fma") or
-                                                        (
-                                                            al_equal(op, "l.fmsub") or
-                                                            (
-                                                                al_equal(op, "l.fmin") or
-                                                                (
-                                                                    al_equal(op, "l.fmax") or
-                                                                    (
-                                                                        al_equal(op, "l.fcmp") or
-                                                                        (
-                                                                            al_equal(op, "l.bitcast") or
-                                                                            (
-                                                                                al_equal(op, "l.cvt.f64.i64") or
-                                                                                (
-                                                                                    al_equal(op, "l.cvt.i64.f64") or
-                                                                                    (
-                                                                                        al_equal(op, "l.add.ovf") or
-                                                                                        (al_equal(op, "l.sub.ovf") or (al_equal(op, "l.umulh") or al_equal(op, "l.mulh")))
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    return xa_set_has(
+        op,
+        " l.load l.loadx l.store l.storex l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc l.fma l.fmsub l.fmin l.fmax l.fcmp l.bitcast l.cvt.f64.i64 l.cvt.i64.f64 l.add.ovf l.sub.ovf l.umulh l.mulh "
     )
 
 # Build unique-predecessor map `tid -> pred-bid` (or `-1` if multi-pred) for dominating-guard range tightening.
@@ -2275,81 +2215,9 @@ def xa_air_opt_l_inline_straight_mod(fns):
 # Whitelist of pure, trap-free, cheap scalar ALU opcodes safe to speculate across a branch into `l.select`.
 # local
 def xa_air_opt_l_ic_op_ok_p(op):
-    return (
-        al_equal(op, "h.const") or
-        (
-            al_equal(op, "l.val.bits") or
-            (
-                al_equal(op, "l.fix.word") or
-                (
-                    al_equal(op, "l.select") or
-                    (
-                        al_equal(op, "l.add") or
-                        (
-                            al_equal(op, "l.sub") or
-                            (
-                                al_equal(op, "l.mul") or
-                                (
-                                    al_equal(op, "l.and") or
-                                    (
-                                        al_equal(op, "l.or") or
-                                        (
-                                            al_equal(op, "l.xor") or
-                                            (
-                                                al_equal(op, "l.shl") or
-                                                (
-                                                    al_equal(op, "l.shr") or
-                                                    (
-                                                        al_equal(op, "l.sar") or
-                                                        (
-                                                            al_equal(op, "l.neg") or
-                                                            (
-                                                                al_equal(op, "l.not") or
-                                                                (
-                                                                    al_equal(op, "l.eq") or
-                                                                    (
-                                                                        al_equal(op, "l.ne") or
-                                                                        (
-                                                                            al_equal(op, "l.lt") or
-                                                                            (
-                                                                                al_equal(op, "l.le") or
-                                                                                (
-                                                                                    al_equal(op, "l.gt") or
-                                                                                    (
-                                                                                        al_equal(op, "l.ge") or
-                                                                                        (
-                                                                                            al_equal(op, "l.ult") or
-                                                                                            (
-                                                                                                al_equal(op, "l.ule") or
-                                                                                                (
-                                                                                                    al_equal(op, "l.ugt") or
-                                                                                                    (
-                                                                                                        al_equal(op, "l.uge") or
-                                                                                                        (al_equal(op, "l.zext") or (al_equal(op, "l.sext") or al_equal(op, "l.trunc")))
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    return xa_set_has(
+        op,
+        " h.const l.val.bits l.fix.word l.select l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.neg l.not l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.zext l.sext l.trunc "
     )
 
 # Scalar value types accepted by `l.select` across x86-64, AArch64, and Wasm32 backends.

@@ -906,169 +906,25 @@ export function xaAirOptLSbposRtPureP(rtn: unknown): unknown {
 
 /** Allowlist of non-call AIR-L/AIR-H instructions that cannot mutate TC[sandbox] (all stores/calls clear by default). */
 export function xaAirOptLSbposSafeOpP(op: unknown): unknown {
-  if ((al_len(op) < 3n)) {
-    return null;
-  } else {
-    const c0 = al_at(op, 0n);
-    const c2 = al_at(op, 2n);
-    if ((c0 === 104n)) {
-      return (
-        al_equal(op, "h.const") ||
-        (
-          al_equal(op, "h.refine") ||
-          (al_equal(op, "h.check") || (al_equal(op, "h.is") || al_equal(op, "h.copy")))
-        )
-      );
-    } else if ((!(c0 === 108n))) {
-      return null;
-    } else if ((c2 === 97n)) {
-      return (
-        al_equal(op, "l.add") ||
-        (al_equal(op, "l.add.ovf") || (al_equal(op, "l.and") || al_equal(op, "l.alloc")))
-      );
-    } else if ((c2 === 98n)) {
-      return (al_equal(op, "l.bits.f64") || (al_equal(op, "l.bitcast") || al_equal(op, "l.bswap")));
-    } else if ((c2 === 99n)) {
-      return (
-        al_equal(op, "l.copy") ||
-        (
-          al_equal(op, "l.clz") ||
-          (
-            al_equal(op, "l.ctz") ||
-            (
-              al_equal(op, "l.cvt.f64.f32") ||
-              (
-                al_equal(op, "l.cvt.f32.f64") ||
-                (al_equal(op, "l.cvt.f64.i64") || al_equal(op, "l.cvt.i64.f64"))
+  return (
+    stringp(op)
+      ? (
+        (al_len(op) >= 3n)
+          ? (
+            al_truthy((() => {
+              const c0 = al_at(op, 0n);
+              return (al_bool((c0 === 108n)) || al_bool((c0 === 104n)));
+            })())
+              ? xaSetHas(
+                op,
+                " h.const h.refine h.check h.is h.copy l.add l.add.ovf l.and l.alloc l.bits.f64 l.bitcast l.bswap l.copy l.clz l.ctz l.cvt.f64.f32 l.cvt.f32.f64 l.cvt.f64.i64 l.cvt.i64.f64 l.eq l.fix.word l.fadd l.fsub l.fmul l.fdiv l.feq l.flt l.fle l.fgt l.fge l.fne l.f64.to.i64 l.f64.bits l.fmin l.fmax l.fcmp l.fsqrt l.ffloor l.fceil l.ftrunc l.fma l.fmsub l.gt l.ge l.i64.to.ptr l.i64.to.f64 l.load l.loadx l.load.imm l.lt l.le l.mul l.mul.ovf l.memcpy l.ne l.neg l.not l.nop l.or l.ptr.to.i64 l.popcnt l.sub l.sub.ovf l.shl l.shr l.sar l.select l.sext l.store l.storex l.tag l.tc.load l.trunc l.untag l.ult l.ule l.ugt l.uge l.val.bits l.xor l.zext "
               )
-            )
+              : null
           )
-        )
-      );
-    } else if ((c2 === 101n)) {
-      return al_equal(op, "l.eq");
-    } else if ((c2 === 102n)) {
-      return (
-        al_equal(op, "l.fix.word") ||
-        (
-          al_equal(op, "l.fadd") ||
-          (
-            al_equal(op, "l.fsub") ||
-            (
-              al_equal(op, "l.fmul") ||
-              (
-                al_equal(op, "l.fdiv") ||
-                (
-                  al_equal(op, "l.feq") ||
-                  (
-                    al_equal(op, "l.flt") ||
-                    (
-                      al_equal(op, "l.fle") ||
-                      (
-                        al_equal(op, "l.fgt") ||
-                        (
-                          al_equal(op, "l.fge") ||
-                          (
-                            al_equal(op, "l.fne") ||
-                            (
-                              al_equal(op, "l.f64.to.i64") ||
-                              (
-                                al_equal(op, "l.f64.bits") ||
-                                (
-                                  al_equal(op, "l.fmin") ||
-                                  (
-                                    al_equal(op, "l.fmax") ||
-                                    (
-                                      al_equal(op, "l.fcmp") ||
-                                      (
-                                        al_equal(op, "l.fsqrt") ||
-                                        (
-                                          al_equal(op, "l.ffloor") ||
-                                          (
-                                            al_equal(op, "l.fceil") ||
-                                            (al_equal(op, "l.ftrunc") || (al_equal(op, "l.fma") || al_equal(op, "l.fmsub")))
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      );
-    } else if ((c2 === 103n)) {
-      return (al_equal(op, "l.gt") || al_equal(op, "l.ge"));
-    } else if ((c2 === 105n)) {
-      return (al_equal(op, "l.i64.to.ptr") || al_equal(op, "l.i64.to.f64"));
-    } else if ((c2 === 108n)) {
-      return (
-        al_equal(op, "l.load") ||
-        (
-          al_equal(op, "l.loadx") ||
-          (al_equal(op, "l.load.imm") || (al_equal(op, "l.lt") || al_equal(op, "l.le")))
-        )
-      );
-    } else if ((c2 === 109n)) {
-      return (al_equal(op, "l.mul") || (al_equal(op, "l.mul.ovf") || al_equal(op, "l.memcpy")));
-    } else if ((c2 === 110n)) {
-      return (
-        al_equal(op, "l.ne") ||
-        (al_equal(op, "l.neg") || (al_equal(op, "l.not") || al_equal(op, "l.nop")))
-      );
-    } else if ((c2 === 111n)) {
-      return al_equal(op, "l.or");
-    } else if ((c2 === 112n)) {
-      return (al_equal(op, "l.ptr.to.i64") || al_equal(op, "l.popcnt"));
-    } else if ((c2 === 115n)) {
-      return (
-        al_equal(op, "l.sub") ||
-        (
-          al_equal(op, "l.sub.ovf") ||
-          (
-            al_equal(op, "l.shl") ||
-            (
-              al_equal(op, "l.shr") ||
-              (
-                al_equal(op, "l.sar") ||
-                (
-                  al_equal(op, "l.select") ||
-                  (al_equal(op, "l.sext") || (al_equal(op, "l.store") || al_equal(op, "l.storex")))
-                )
-              )
-            )
-          )
-        )
-      );
-    } else if ((c2 === 116n)) {
-      return (al_equal(op, "l.tag") || (al_equal(op, "l.tc.load") || al_equal(op, "l.trunc")));
-    } else if ((c2 === 117n)) {
-      return (
-        al_equal(op, "l.untag") ||
-        (
-          al_equal(op, "l.ult") ||
-          (al_equal(op, "l.ule") || (al_equal(op, "l.ugt") || al_equal(op, "l.uge")))
-        )
-      );
-    } else if ((c2 === 118n)) {
-      return al_equal(op, "l.val.bits");
-    } else if ((c2 === 120n)) {
-      return al_equal(op, "l.xor");
-    } else if ((c2 === 122n)) {
-      return al_equal(op, "l.zext");
-    } else {
-      return null;
-    }
-  }
+          : null
+      )
+      : null
+  );
 }
 
 /** True when an instruction is a canonical unindexed `(l.tc.load (type i64) (sym sandbox))` with no special attrs. */

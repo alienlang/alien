@@ -142,19 +142,10 @@ xa_air_r2ss_pure_sink_p(Op, Dty) ->
 %% Non-safepoint non-call ops that only need their own operand deps flushed (everything else flushes all pending defs).
 % local
 xa_air_r2ss_no_barrier_p(Op) ->
-    ((Op =:= "l.storex") orelse
-        (Op =:= "l.store") orelse
-        (Op =:= "l.loadx") orelse
-        (Op =:= "l.load") orelse
-        (Op =:= "l.trunc") orelse
-        (Op =:= "l.sext") orelse
-        (Op =:= "l.zext") orelse
-        (Op =:= "l.mul") orelse
-        (Op =:= "l.and") orelse
-        (Op =:= "l.or") orelse
-        (Op =:= "l.xor") orelse
-        (Op =:= "l.shl") orelse
-        (Op =:= "l.sar")).
+    xa_set_has(
+        Op,
+        " l.storex l.store l.loadx l.load l.trunc l.sext l.zext l.mul l.and l.or l.xor l.shl l.sar "
+    ).
 
 %% Sink pure `i64`/`b1` defs right before their first use in the same block; flush all pending defs at any call/safepoint.
 %% Fail-closed: if the worklist fuel ever runs out (unreachable on acyclic SSA), return original `insts` unchanged.
@@ -5477,38 +5468,10 @@ xa_air_r2u64_find_slot(Args, Vn, Idx) ->
 
 %% True for strictly non-trapping, non-writing, non-calling AIR-L ops allowed along trap-int paths.
 xa_air_r2u64_pure_op_p(Op) ->
-    ((Op =:= "l.add") orelse
-        (Op =:= "l.sub") orelse
-        (Op =:= "l.mul") orelse
-        (Op =:= "l.and") orelse
-        (Op =:= "l.or") orelse
-        (Op =:= "l.xor") orelse
-        (Op =:= "l.shl") orelse
-        (Op =:= "l.shr") orelse
-        (Op =:= "l.sar") orelse
-        (Op =:= "l.neg") orelse
-        (Op =:= "l.not") orelse
-        (Op =:= "l.eq") orelse
-        (Op =:= "l.ne") orelse
-        (Op =:= "l.lt") orelse
-        (Op =:= "l.le") orelse
-        (Op =:= "l.gt") orelse
-        (Op =:= "l.ge") orelse
-        (Op =:= "l.ult") orelse
-        (Op =:= "l.ule") orelse
-        (Op =:= "l.ugt") orelse
-        (Op =:= "l.uge") orelse
-        (Op =:= "l.select") orelse
-        (Op =:= "l.copy") orelse
-        (Op =:= "l.val.bits") orelse
-        (Op =:= "l.fix.word") orelse
-        (Op =:= "l.sext") orelse
-        (Op =:= "l.zext") orelse
-        (Op =:= "l.trunc") orelse
-        (Op =:= "h.const") orelse
-        (Op =:= "l.load") orelse
-        (Op =:= "l.loadx") orelse
-        (Op =:= "l.mul.ovf")).
+    xa_set_has(
+        Op,
+        " l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.neg l.not l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.copy l.val.bits l.fix.word l.sext l.zext l.trunc h.const l.load l.loadx l.mul.ovf "
+    ).
 
 %% True for pure non-load ops allowed inside a cold `rt_b_i64_vec_ref` block before/after the call.
 % local

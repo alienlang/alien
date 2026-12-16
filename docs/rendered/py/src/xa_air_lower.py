@@ -1519,99 +1519,9 @@ def xa_air_l_let_bind_name(b):
 
 # Recognize special forms that are lowered structurally rather than called as ordinary functions or `->>` steps.
 def xa_air_l_special_form_p(hn):
-    return (
-        al_equal(hn, "quote") or
-        (
-            al_equal(hn, "__xa_vec_lit") or
-            (
-                al_equal(hn, "__xa_uniq") or
-                (
-                    al_equal(hn, "__xa_while") or
-                    (
-                        al_equal(hn, "__xa_setq") or
-                        (
-                            al_equal(hn, "__xa_raw_f64_struct") or
-                            (
-                                al_equal(hn, "__xa_raw_f64_ref") or
-                                (
-                                    al_equal(hn, "__xa_raw_i64_struct") or
-                                    (
-                                        al_equal(hn, "__xa_raw_i64_ref") or
-                                        (
-                                            al_equal(hn, "__xa_plain_vec_p") or
-                                            (
-                                                al_equal(hn, "__xa_raw_f64_struct_p") or
-                                                (
-                                                    al_equal(hn, "__xa_raw_i64_struct_p") or
-                                                    (
-                                                        al_equal(hn, "__xa_lam_ret") or
-                                                        (
-                                                            al_equal(hn, "lambda") or
-                                                            (
-                                                                al_equal(hn, "->>") or
-                                                                (
-                                                                    al_equal(hn, "progn") or
-                                                                    (
-                                                                        al_equal(hn, "let") or
-                                                                        (
-                                                                            al_equal(hn, "let*") or
-                                                                            (
-                                                                                al_equal(hn, "if") or
-                                                                                (
-                                                                                    al_equal(hn, "cond") or
-                                                                                    (
-                                                                                        al_equal(hn, "case") or
-                                                                                        (
-                                                                                            al_equal(hn, "and") or
-                                                                                            (
-                                                                                                al_equal(hn, "or") or
-                                                                                                (
-                                                                                                    al_equal(hn, "values") or
-                                                                                                    (
-                                                                                                        al_equal(hn, "mv-let") or
-                                                                                                        (
-                                                                                                            al_equal(hn, "bind") or
-                                                                                                            (
-                                                                                                                al_equal(hn, "with-arena") or
-                                                                                                                (
-                                                                                                                    al_equal(hn, "catch-return") or
-                                                                                                                    (
-                                                                                                                        al_equal(hn, "return-val") or
-                                                                                                                        (
-                                                                                                                            al_equal(hn, "def") or
-                                                                                                                            (
-                                                                                                                                al_equal(hn, "def-") or
-                                                                                                                                (al_equal(hn, "defun") or (al_equal(hn, "defun-local") or al_equal(hn, "export")))
-                                                                                                                            )
-                                                                                                                        )
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    return xa_set_has(
+        hn,
+        " quote __xa_vec_lit __xa_uniq __xa_while __xa_setq __xa_raw_f64_struct __xa_raw_f64_ref __xa_raw_i64_struct __xa_raw_i64_ref __xa_plain_vec_p __xa_raw_f64_struct_p __xa_raw_i64_struct_p __xa_lam_ret lambda ->> progn let let* if cond case and or values mv-let bind with-arena catch-return return-val def def- defun defun-local export "
     )
 
 # Push every expression in a list onto the return-count analysis worklist with the same mode and environment.
@@ -2528,20 +2438,10 @@ def xa_air_l_exact_mv_loop(stk, n, fn_ret_map, sigs, exact_m):
         else:
             hn = symbol_to_string(head(e))
             args = tail(e)
-            if (al_equal(hn, "quote") or
-                al_equal(hn, "lambda") or
-                al_equal(hn, "values") or
-                al_equal(hn, "__xa_vec_lit") or
-                al_equal(hn, "__xa_while") or
-                al_equal(hn, "__xa_setq") or
-                al_equal(hn, "__xa_raw_f64_struct") or
-                al_equal(hn, "__xa_raw_f64_ref") or
-                al_equal(hn, "__xa_raw_i64_struct") or
-                al_equal(hn, "__xa_raw_i64_ref") or
-                al_equal(hn, "__xa_plain_vec_p") or
-                al_equal(hn, "__xa_raw_f64_struct_p") or
-                al_equal(hn, "__xa_raw_i64_struct_p") or
-                al_equal(hn, "__xa_lam_ret")):
+            if al_truthy(xa_set_has(
+                hn,
+                " quote lambda values __xa_vec_lit __xa_while __xa_setq __xa_raw_f64_struct __xa_raw_f64_ref __xa_raw_i64_struct __xa_raw_i64_ref __xa_plain_vec_p __xa_raw_f64_struct_p __xa_raw_i64_struct_p __xa_lam_ret "
+            )):
                 return xa_air_l_exact_mv_loop(rem, n, fn_ret_map, sigs, exact_m)
             elif al_equal(hn, "__xa_uniq"):
                 return xa_air_l_exact_mv_loop((cons([sym("tail"), nth(1, args), env, None], rem) if pairp(tail(args)) else rem), n, fn_ret_map, sigs, exact_m)

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 233 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 234 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5558,6 +5558,23 @@ function xaBeX64SdotI8Half(unpack, a, b, st) {
   return xaBeX64Emit([217n, a, b], __th_5);
 }
 
+/** Regroup four signed-byte squares per output lane when `a == b`, unpacking each half once (saves 4 SSE2 ops). */
+// local
+function xaBeX64SdotI8Sq(a, hiA, tmp, st) {
+  const __th_1 = st;
+  const __th_2 = xaBeX64Emit([152n, hiA, a], __th_1);
+  const __th_3 = xaBeX64Emit([218n, a, a], __th_2);
+  const __th_4 = xaBeX64Emit([220n, a, 8n], __th_3);
+  const __th_5 = xaBeX64Emit([217n, a, a], __th_4);
+  const __th_6 = xaBeX64Emit([219n, hiA, hiA], __th_5);
+  const __th_7 = xaBeX64Emit([220n, hiA, 8n], __th_6);
+  const __th_8 = xaBeX64Emit([217n, hiA, hiA], __th_7);
+  const __th_9 = xaBeX64Emit([152n, tmp, a], __th_8);
+  const __th_10 = xaBeX64Emit([221n, tmp, hiA, 136n], __th_9);
+  const __th_11 = xaBeX64Emit([221n, a, hiA, 221n], __th_10);
+  return xaBeX64Emit([154n, a, tmp], __th_11);
+}
+
 /** Regroup four signed-byte products per output lane using two cross-register shuffles. */
 // local
 function xaBeX64SdotI8(a, b, hiA, hiB, st) {
@@ -5657,11 +5674,16 @@ function xaBeX64EmitVsdot(dst, args, valtbl, lm, vm, fr, dm, st) {
   const xm = al_at(fr, 25n);
   const used = (al_truthy(free15) ? xaBeX64SdotUsedXmms(xm, 0n, (vecp(xm) ? al_len(xm) : 0n), 0n) : 65535n);
   const pool = [15n, 14n, 13n, 12n, 11n, 10n, 9n, 8n, 7n, 6n, 5n, 4n, 3n, 2n, 1n, 0n];
+  const sqP = (al_truthy(i8P) ? al_equal(a, b) : null);
   const ra = xaBeX64SdotPick(pool, avoid, used);
   const rb = xaBeX64SdotPick(pool, cons(ra, avoid), used);
   const ha = (al_truthy(i8P) ? xaBeX64SdotPick(pool, cons(rb, cons(ra, avoid)), used) : null);
-  const hb = (al_truthy(i8P) ? xaBeX64SdotPick(pool, cons(ha, cons(rb, cons(ra, avoid))), used) : null);
-  const temps = (al_truthy(i8P) ? [ra, rb, ha, hb] : [ra, rb]);
+  const hb = (
+    (al_truthy(i8P) && (!al_truthy(sqP)))
+      ? xaBeX64SdotPick(pool, cons(ha, cons(rb, cons(ra, avoid))), used)
+      : null
+  );
+  const temps = (al_truthy(sqP) ? [ra, rb, ha] : (al_truthy(i8P) ? [ra, rb, ha, hb] : [ra, rb]));
   const saves = xaBeX64SdotSaves(temps, free15, used, null);
   const nb = al_wrap((xaListLen(saves) * 16n));
   const s00 = (
@@ -5673,12 +5695,16 @@ function xaBeX64EmitVsdot(dst, args, valtbl, lm, vm, fr, dm, st) {
       })()
       : st
   );
-  const s0 = (() => {
-    const __th_1 = s00;
-    const __th_2 = xaBeX64LoadOpXmm(a, ra, lm, vm, fr, dm, __th_1);
-    return xaBeX64LoadOpXmm(b, rb, lm, vm, fr, dm, __th_2);
-  })();
-  const s1 = (al_truthy(i8P) ? xaBeX64SdotI8(ra, rb, ha, hb, s0) : xaBeX64Emit([217n, ra, rb], s0));
+  const s0 = (
+    al_truthy(sqP)
+      ? xaBeX64LoadOpXmm(a, ra, lm, vm, fr, dm, s00)
+      : (() => {
+        const __th_1 = s00;
+        const __th_2 = xaBeX64LoadOpXmm(a, ra, lm, vm, fr, dm, __th_1);
+        return xaBeX64LoadOpXmm(b, rb, lm, vm, fr, dm, __th_2);
+      })()
+  );
+  const s1 = (al_truthy(sqP) ? xaBeX64SdotI8Sq(ra, ha, rb, s0) : (al_truthy(i8P) ? xaBeX64SdotI8(ra, rb, ha, hb, s0) : xaBeX64Emit([217n, ra, rb], s0)));
   const s2 = (() => {
     const __th_1 = s1;
     const __th_2 = xaBeX64LoadOpXmm(acc, rb, lm, vm, fr, dm, __th_1);

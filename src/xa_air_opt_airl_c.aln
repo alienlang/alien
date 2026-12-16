@@ -967,11 +967,7 @@
 
 ;; True when AIR-L opcode string `op` is a safe `nogc` memory/FP/ALU op allowed inside spliced loops.
 (def- xa-air-opt-l-sl-mem-op-p (op)
-  (or (equal op "l.load") (equal op "l.loadx") (equal op "l.store") (equal op "l.storex")
-      (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul") (equal op "l.fdiv")
-      (equal op "l.fsqrt") (equal op "l.ffloor") (equal op "l.fceil") (equal op "l.ftrunc") (equal op "l.fma") (equal op "l.fmsub") (equal op "l.fmin") (equal op "l.fmax")
-      (equal op "l.fcmp") (equal op "l.bitcast") (equal op "l.cvt.f64.i64") (equal op "l.cvt.i64.f64")
-      (equal op "l.add.ovf") (equal op "l.sub.ovf") (equal op "l.umulh") (equal op "l.mulh")))
+  (xa-set-has op " l.load l.loadx l.store l.storex l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc l.fma l.fmsub l.fmin l.fmax l.fcmp l.bitcast l.cvt.f64.i64 l.cvt.i64.f64 l.add.ovf l.sub.ovf l.umulh l.mulh "))
 
 ;; Build unique-predecessor map `tid -> pred-bid` (or `-1` if multi-pred) for dominating-guard range tightening.
 ;; Sound because callers with handlers or catch/arena regions are rejected by `xa-air-opt-l-sl-tail-loop-fn`.
@@ -1522,15 +1518,7 @@
 
 ;; Whitelist of pure, trap-free, cheap scalar ALU opcodes safe to speculate across a branch into `l.select`.
 (def- xa-air-opt-l-ic-op-ok-p (op)
-  (or (equal op "h.const") (equal op "l.val.bits") (equal op "l.fix.word") (equal op "l.select")
-      (equal op "l.add") (equal op "l.sub") (equal op "l.mul")
-      (equal op "l.and") (equal op "l.or") (equal op "l.xor")
-      (equal op "l.shl") (equal op "l.shr") (equal op "l.sar")
-      (equal op "l.neg") (equal op "l.not")
-      (equal op "l.eq") (equal op "l.ne") (equal op "l.lt") (equal op "l.le")
-      (equal op "l.gt") (equal op "l.ge") (equal op "l.ult") (equal op "l.ule")
-      (equal op "l.ugt") (equal op "l.uge")
-      (equal op "l.zext") (equal op "l.sext") (equal op "l.trunc")))
+  (xa-set-has op " h.const l.val.bits l.fix.word l.select l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.neg l.not l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.zext l.sext l.trunc "))
 
 ;; Scalar value types accepted by `l.select` across x86-64, AArch64, and Wasm32 backends.
 (def- xa-air-opt-l-ic-sel-ty-p (ty)

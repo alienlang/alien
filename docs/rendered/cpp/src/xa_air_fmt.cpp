@@ -1211,40 +1211,19 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Identifies memory and atomic ops whose first argument is a type token rather than a regular operand.
 [[nodiscard]] AlVal xa_air_op_takes_type0_p(auto op) {
-  return (al_equal(op, "l.load") ||
-    al_equal(op, "l.load.imm") ||
-    al_equal(op, "l.load.vol") ||
-    al_equal(op, "l.store") ||
-    al_equal(op, "l.store.vol") ||
-    al_equal(op, "l.loadx") ||
-    al_equal(op, "l.storex") ||
-    al_equal(op, "l.load.acq") ||
-    al_equal(op, "l.load.sc") ||
-    al_equal(op, "l.store.rel") ||
-    al_equal(op, "l.store.sc") ||
-    al_equal(op, "l.cas") ||
-    al_equal(op, "l.xchg") ||
-    al_equal(op, "l.xadd") ||
-    al_equal(op, "v.load") ||
-    al_equal(op, "v.store"));
+  return xa_set_has(
+    op,
+    " l.load l.load.imm l.load.vol l.store l.store.vol l.loadx l.storex l.load.acq l.load.sc l.store.rel l.store.sc l.cas l.xchg l.xadd v.load v.store "
+  );
 }
 
 /// Identifies call, trap, syscall, and symbol ops whose first argument is a bare symbol name.
 // local
 [[nodiscard]] AlVal xa_air_op_takes_sym0_p(auto op) {
-  return (al_equal(op, "call") ||
-    al_equal(op, "call.u") ||
-    al_equal(op, "call.rt") ||
-    al_equal(op, "call.ext") ||
-    al_equal(op, "call.ext.raw") ||
-    al_equal(op, "tailcall") ||
-    al_equal(op, "tailcall.u") ||
-    al_equal(op, "tailcall.rt") ||
-    al_equal(op, "h.clo.new") ||
-    al_equal(op, "l.cpu.has") ||
-    al_equal(op, "l.sys") ||
-    al_equal(op, "l.sym.addr") ||
-    al_equal(op, "trap"));
+  return xa_set_has(
+    op,
+    " call call.u call.rt call.ext call.ext.raw tailcall tailcall.u tailcall.rt h.clo.new l.cpu.has l.sys l.sym.addr trap "
+  );
 }
 
 /// Identifies guard ops (h.is, h.check) whose first argument is a runtime kind tag.
@@ -3999,32 +3978,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 // local
 [[nodiscard]] bool xa_air_v_fcmp_pred_ok_p(auto pred) {
   const auto p = al_string_downcase(al_str(pred));
-  return (al_equal(p, "eq") ||
-    al_equal(p, "ne") ||
-    al_equal(p, "lt") ||
-    al_equal(p, "le") ||
-    al_equal(p, "gt") ||
-    al_equal(p, "ge") ||
-    al_equal(p, "oeq") ||
-    al_equal(p, "one") ||
-    al_equal(p, "olt") ||
-    al_equal(p, "ole") ||
-    al_equal(p, "ogt") ||
-    al_equal(p, "oge") ||
-    al_equal(p, "ueq") ||
-    al_equal(p, "une") ||
-    al_equal(p, "ult") ||
-    al_equal(p, "ule") ||
-    al_equal(p, "ugt") ||
-    al_equal(p, "uge") ||
-    al_equal(p, "ord") ||
-    al_equal(p, "uno") ||
-    al_equal(p, "==") ||
-    al_equal(p, "!=") ||
-    al_equal(p, "<") ||
-    al_equal(p, "<=") ||
-    al_equal(p, ">") ||
-    al_equal(p, ">="));
+  return al_truthy(xa_set_has(
+    p,
+    " eq ne lt le gt ge oeq one olt ole ogt oge ueq une ult ule ugt uge ord uno == != < <= > >= "
+  ));
 }
 
 /// Validate optional `scale` and `off` operands of `l.loadx` (`has-val-p` nil) / `l.storex` (`has-val-p` t) are i64.
@@ -4984,48 +4941,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           chg
         );
       }
-    } else if (al_equal(op, "l.loadx") ||
-      al_equal(op, "l.val.bits") ||
-      al_equal(op, "l.fix.word") ||
-      al_equal(op, "l.bitcast") ||
-      al_equal(op, "l.fadd") ||
-      al_equal(op, "l.fsub") ||
-      al_equal(op, "l.fmul") ||
-      al_equal(op, "l.fdiv") ||
-      al_equal(op, "l.fsqrt") ||
-      al_equal(op, "l.ffloor") ||
-      al_equal(op, "l.fceil") ||
-      al_equal(op, "l.ftrunc") ||
-      al_equal(op, "v.add") ||
-      al_equal(op, "v.sub") ||
-      al_equal(op, "v.mul") ||
-      al_equal(op, "v.div") ||
-      al_equal(op, "v.sqrt") ||
-      al_equal(op, "v.broadcast") ||
-      al_equal(op, "v.pack") ||
-      al_equal(op, "v.packh") ||
-      al_equal(op, "v.extract") ||
-      al_equal(op, "l.add") ||
-      al_equal(op, "l.sub") ||
-      al_equal(op, "l.mul") ||
-      al_equal(op, "l.sar") ||
-      al_equal(op, "l.shl") ||
-      al_equal(op, "l.sext") ||
-      al_equal(op, "l.zext") ||
-      al_equal(op, "l.trunc") ||
-      al_equal(op, "l.and") ||
-      al_equal(op, "l.or") ||
-      al_equal(op, "l.xor") ||
-      al_equal(op, "l.eq") ||
-      al_equal(op, "l.ne") ||
-      al_equal(op, "l.lt") ||
-      al_equal(op, "l.le") ||
-      al_equal(op, "l.gt") ||
-      al_equal(op, "l.ge") ||
-      al_equal(op, "l.ult") ||
-      al_equal(op, "l.ule") ||
-      al_equal(op, "l.select") ||
-      al_equal(op, "h.const")) {
+    } else if (al_truthy(xa_set_has(
+      op,
+      " l.loadx l.val.bits l.fix.word l.bitcast l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc v.add v.sub v.mul v.div v.sqrt v.broadcast v.pack v.packh v.extract l.add l.sub l.mul l.sar l.shl l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.select h.const "
+    ))) {
       return xa_air_r2m_fwd_insts(
         insts,
         al_fx_add(i, int64_t{1}),
@@ -5104,47 +5023,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_cons(ins, acc),
         chg
       );
-    } else if (al_equal(op, "l.val.bits") ||
-      al_equal(op, "l.fix.word") ||
-      al_equal(op, "l.bitcast") ||
-      al_equal(op, "l.fadd") ||
-      al_equal(op, "l.fsub") ||
-      al_equal(op, "l.fmul") ||
-      al_equal(op, "l.fdiv") ||
-      al_equal(op, "l.fsqrt") ||
-      al_equal(op, "l.ffloor") ||
-      al_equal(op, "l.fceil") ||
-      al_equal(op, "l.ftrunc") ||
-      al_equal(op, "v.add") ||
-      al_equal(op, "v.sub") ||
-      al_equal(op, "v.mul") ||
-      al_equal(op, "v.div") ||
-      al_equal(op, "v.sqrt") ||
-      al_equal(op, "v.broadcast") ||
-      al_equal(op, "v.pack") ||
-      al_equal(op, "v.packh") ||
-      al_equal(op, "v.extract") ||
-      al_equal(op, "l.add") ||
-      al_equal(op, "l.sub") ||
-      al_equal(op, "l.mul") ||
-      al_equal(op, "l.sar") ||
-      al_equal(op, "l.shl") ||
-      al_equal(op, "l.sext") ||
-      al_equal(op, "l.zext") ||
-      al_equal(op, "l.trunc") ||
-      al_equal(op, "l.and") ||
-      al_equal(op, "l.or") ||
-      al_equal(op, "l.xor") ||
-      al_equal(op, "l.eq") ||
-      al_equal(op, "l.ne") ||
-      al_equal(op, "l.lt") ||
-      al_equal(op, "l.le") ||
-      al_equal(op, "l.gt") ||
-      al_equal(op, "l.ge") ||
-      al_equal(op, "l.ult") ||
-      al_equal(op, "l.ule") ||
-      al_equal(op, "l.select") ||
-      al_equal(op, "h.const")) {
+    } else if (al_truthy(xa_set_has(
+      op,
+      " l.val.bits l.fix.word l.bitcast l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc v.add v.sub v.mul v.div v.sqrt v.broadcast v.pack v.packh v.extract l.add l.sub l.mul l.sar l.shl l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.select h.const "
+    ))) {
       return xa_air_r2m_dse_insts(insts, al_fx_sub(i, int64_t{1}), live_st, al_cons(ins, acc), chg);
     } else {
       return xa_air_r2m_dse_insts(insts, al_fx_sub(i, int64_t{1}), nullptr, al_cons(ins, acc), chg);
