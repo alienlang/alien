@@ -12163,9 +12163,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
-/// Internal helper assembling Wave 1 Data routines with caller-supplied bytes routine group (eager or lazy).
+/// Internal helper assembling Wave 1 Data routines with caller-supplied bytes and AEAD groups (eager or lazy).
 // local
-[[nodiscard]] AlVal xa_air_rt_w1d_routines_with(auto bytes_rs) {
+[[nodiscard]] AlVal xa_air_rt_w1d_routines_with(auto bytes_rs, auto aead_rs) {
   [[maybe_unused]] const auto _x_th_1 = xa_air_rt_w1d_helper_routines();
   [[maybe_unused]] const auto _x_th_2 = xa_append_fast(xa_air_rt_w1d_map_routines(), _x_th_1);
   [[maybe_unused]] const auto _x_th_3 = xa_append_fast(xa_air_rt_w1d_slice_routines(), _x_th_2);
@@ -12180,7 +12180,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   [[maybe_unused]] const auto _x_th_12 = xa_append_fast(xa_air_rt_w1d_rng(), _x_th_11);
   [[maybe_unused]] const auto _x_th_13 = xa_append_fast(xa_air_rt_w1d_crypto_routines(), _x_th_12);
   [[maybe_unused]] const auto _x_th_14 = xa_append_fast(xa_air_rt_w1d_poly_routines(), _x_th_13);
-  [[maybe_unused]] const auto _x_th_15 = xa_append_fast(xa_air_rt_w1d_aead_routines(), _x_th_14);
+  [[maybe_unused]] const auto _x_th_15 = xa_append_fast(aead_rs, _x_th_14);
   return xa_append_fast(
     xa_append_fast(
       xa_air_rt_w1d_blake2b_routines(),
@@ -12207,11 +12207,17 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering.
 [[nodiscard]] AlVal xa_air_rt_w1d_routines() {
-  return xa_air_rt_w1d_routines_with(xa_air_rt_w1d_bytes_routines());
+  return xa_air_rt_w1d_routines_with(
+    xa_air_rt_w1d_bytes_routines(),
+    xa_air_rt_w1d_aead_routines()
+  );
 }
 
-/// Lazy Wave 1 Data routines keeping Group E bytes routines unexpanded until actually reachable.
+/// Lazy Wave 1 Data routines keeping Group E bytes and AEAD routine bodies unexpanded until actually reachable.
 [[nodiscard]] AlVal xa_air_rt_w1d_routines_lazy() {
-  return xa_air_rt_w1d_routines_with(xa_air_rt_w1d_bytes_routines_lazy());
+  return xa_air_rt_w1d_routines_with(
+    xa_air_rt_w1d_bytes_routines_lazy(),
+    xa_air_rt_w1d_aead_routines_lazy()
+  );
 }
 
