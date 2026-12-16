@@ -28,17 +28,20 @@ xav_amir_rt_use_mask(Tgt) ->
             true -> 192;
             false -> case (Tgt =:= "rt_unwind_return") of
                 true -> 128;
-                false -> case al_truthy(xav_trap_label_p(Tgt)) of
-                    true -> 0;
-                    false -> case (Tgt =:= "rt_tail_guard") of
-                        true -> 4039;
-                        false -> case (Tgt =:= "rt_tail_guard_chk") of
-                            true -> 2049;
-                            false -> case (Tgt =:= "rt_x64_wr_slow") of
-                                true -> 1024;
-                                false -> case (Tgt =:= "rt_alloc_clo") of
-                                    true -> 198;
-                                    false -> xav_amir_arity_mask(xav_amir_rt_arity(Tgt))
+                false -> case ((Tgt =:= "rt_err_i64_val") orelse (Tgt =:= "rt_err_val")) of
+                    true -> 128;
+                    false -> case al_truthy(xav_trap_label_p(Tgt)) of
+                        true -> 0;
+                        false -> case (Tgt =:= "rt_tail_guard") of
+                            true -> 4039;
+                            false -> case (Tgt =:= "rt_tail_guard_chk") of
+                                true -> 2049;
+                                false -> case (Tgt =:= "rt_x64_wr_slow") of
+                                    true -> 1024;
+                                    false -> case (Tgt =:= "rt_alloc_clo") of
+                                        true -> 198;
+                                        false -> xav_amir_arity_mask(xav_amir_rt_arity(Tgt))
+                                    end
                                 end
                             end
                         end

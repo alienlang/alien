@@ -172,7 +172,7 @@ def xa_air_rt_add_tramp_flat(s, i: int, n: int, m):
         return xa_air_rt_add_tramp_flat(s, al_wrap((sp + 1)), n, xa_sb_put(nm, [nm, None, ar], m))
 
 def xa_air_rt_add_tramp_lbls(m):
-    s = "rt_gc_entry:0 rt_call_clo:3 rt_call_clo_vec:2 rt_b_xa_try:1 rt_unwind_return:1 rt_clone_thread:4 rt_jit_invoke_tramp:7 rt_sb_longjmp:1 rt_lib_run_init_on_tc:1 xa_init_program:0 rt_sha256_blocks_shani:3 rt_crc32c_hw:3 rt_x64_detect_avx2_fma:0 rt_x64_detect_avx512vl_dq:0 rt_x64_detect_sse41:0 rt_x64_detect_sha_ni:0 rt_aead_hw_probe:1 rt_aead_aes128_ecb_hw:1 rt_aead_aes256_ecb_hw:1 rt_aead_aes_ecb_hw:1 rt_aead_aes128_cbcmac_hw:1 rt_aead_aes128_ctr_hw:1 rt_aead_chacha20_block_hw:1 rt_aead_chacha20_xor_hw:1 rt_aead_aes128_gcm_hw:1 rt_aead_aes256_gcm_hw:1 rt_aead_aes128_gcm_fast_hw:1 rt_aead_aes256_gcm_fast_hw:1 rt_aead_chacha20_avx2:1 rt_aead_chacha20_avx512:1 rt_aead_aes256_gcm_siv_hw:1 rt_argon2_fill_block_avx512:4 rt_argon2_fill_block_avx2:4 rt_sha512_hw_probe:1 rt_sha512_blocks_hw:4 rt_sha512_blocks_avx512:4 rt_pqc_hw_probe:1 rt_keccak4x_hw:2 rt_keccak1x_hw:2 rt_keccak1x_avx512:2 rt_keccak1x_absorb_avx512:5 rt_pqmul_avx2:6 rt_ntt_avx2:4 rt_ecc_hw_probe:1 rt_fe25519_mul_hw:3 rt_fe25519_sq_hw:3 rt_p256_mont_mul_hw:3 rt_p256_mont_sq_hw:3 rt_fe25519_add_hw:3 rt_fe25519_sub_hw:3 rt_p256_add_hw:3 rt_p256_sub_hw:3 rt_p256_dbl_hw:2 rt_p256_madd_hw:4 rt_fe25519_ed_dbl_hw:3 rt_fe25519_ed_add_hw:4 rt_ecc_lookup_hw:5 rt_p384_mont_mul_hw:3 rt_p384_mont_sq_hw:3 rt_p384_add_hw:3 rt_p384_sub_hw:3 rt_p384_lookup_hw:4 rt_modexp_hw_probe:1 rt_mont_mul_hw:6 rt_mont_sqr_hw:6 rt_mont_gather_hw:4 rt_mont_rmodn_hw:4 rt_ffi_bmi2_probe:1 rt_ffi_leb128_dec_bmi2:5 rt_ffi_leb128_enc_bmi2:5 "
+    s = "rt_gc_entry:0 rt_call_clo:3 rt_call_clo_vec:2 rt_b_xa_try:1 rt_unwind_return:1 rt_clone_thread:4 rt_jit_invoke_tramp:7 rt_sb_longjmp:1 rt_lib_run_init_on_tc:1 rt_lib_run_trim_gc_on_tc:1 xa_init_program:0 rt_sha256_blocks_shani:3 rt_crc32c_hw:3 rt_x64_detect_avx2_fma:0 rt_x64_detect_avx512vl_dq:0 rt_x64_detect_sse41:0 rt_x64_detect_sha_ni:0 rt_aead_hw_probe:1 rt_aead_aes128_ecb_hw:1 rt_aead_aes256_ecb_hw:1 rt_aead_aes_ecb_hw:1 rt_aead_aes128_cbcmac_hw:1 rt_aead_aes128_ctr_hw:1 rt_aead_chacha20_block_hw:1 rt_aead_chacha20_xor_hw:1 rt_aead_aes128_gcm_hw:1 rt_aead_aes256_gcm_hw:1 rt_aead_aes128_gcm_fast_hw:1 rt_aead_aes256_gcm_fast_hw:1 rt_aead_chacha20_avx2:1 rt_aead_chacha20_avx512:1 rt_aead_aes256_gcm_siv_hw:1 rt_argon2_fill_block_avx512:4 rt_argon2_fill_block_avx2:4 rt_sha512_hw_probe:1 rt_sha512_blocks_hw:4 rt_sha512_blocks_avx512:4 rt_pqc_hw_probe:1 rt_keccak4x_hw:2 rt_keccak1x_hw:2 rt_keccak1x_avx512:2 rt_keccak1x_absorb_avx512:5 rt_pqmul_avx2:6 rt_ntt_avx2:4 rt_ecc_hw_probe:1 rt_fe25519_mul_hw:3 rt_fe25519_sq_hw:3 rt_p256_mont_mul_hw:3 rt_p256_mont_sq_hw:3 rt_fe25519_add_hw:3 rt_fe25519_sub_hw:3 rt_p256_add_hw:3 rt_p256_sub_hw:3 rt_p256_dbl_hw:2 rt_p256_madd_hw:4 rt_fe25519_ed_dbl_hw:3 rt_fe25519_ed_add_hw:4 rt_ecc_lookup_hw:5 rt_p384_mont_mul_hw:3 rt_p384_mont_sq_hw:3 rt_p384_add_hw:3 rt_p384_sub_hw:3 rt_p384_lookup_hw:4 rt_modexp_hw_probe:1 rt_mont_mul_hw:6 rt_mont_sqr_hw:6 rt_mont_gather_hw:4 rt_mont_rmodn_hw:4 rt_ffi_bmi2_probe:1 rt_ffi_leb128_dec_bmi2:5 rt_ffi_leb128_enc_bmi2:5 "
     return xa_air_rt_add_tramp_flat(s, 0, al_len(s), m)
 
 # True when `target` (string or target descriptor) uses x86-64 SysV ABI (where hand-assembled AEAD/ECC/ModExp HW leaves are linked).
@@ -580,6 +580,10 @@ def xa_air_rt_trap_label(kind):
         return "rt_sandbox_fuel_err"
     elif al_equal(kind, "oom"):
         return "rt_gc_oom"
+    elif al_equal(kind, "match_arity"):
+        return "rt_err_match_arity"
+    elif al_equal(kind, "match_fail"):
+        return "rt_err_match_fail"
     else:
         return "rt_err_type"
 
@@ -816,7 +820,14 @@ def xa_air_rt_shake_fn_refs_term(tm, acc):
             if pairp(args):
                 k0 = xa_air_v_op_arg1(head(args))
                 kind = (k0 if stringp(k0) else str(k0))
-                return cons(("rt_b_error" if al_equal(kind, "user") else xa_air_rt_trap_label(kind)), acc)
+                return cons(
+                    (
+                        ("rt_err_val" if al_num_eq(xa_list_len(args), 2) else "rt_b_error")
+                        if al_equal(kind, "user")
+                        else xa_air_rt_trap_label(kind)
+                    ),
+                    acc
+                )
             else:
                 return acc
         elif al_equal(op, "unreachable"):
@@ -1243,7 +1254,14 @@ def xa_air_rt_raw_scan_body(stk, target, bclo_tbl, acc):
                 return xa_air_rt_raw_scan_body(rem, target, bclo_tbl, acc_2)
             elif al_equal(hd, "trap"):
                 kind = xa_air_rt_kw_str(nth(1, form))
-                return xa_air_rt_raw_scan_body(rem, target, bclo_tbl, cons(("rt_b_error" if al_equal(kind, "user") else xa_air_rt_trap_label(kind)), acc_2))
+                return xa_air_rt_raw_scan_body(rem, target, bclo_tbl, cons(
+                    (
+                        ("rt_err_val" if al_num_eq(xa_list_len(form), 3) else "rt_b_error")
+                        if al_equal(kind, "user")
+                        else xa_air_rt_trap_label(kind)
+                    ),
+                    acc_2
+                ))
             else:
                 return xa_air_rt_raw_scan_body(xa_obj_wasm_bs(tail(form), rem), target, bclo_tbl, acc_2)
 
@@ -1266,7 +1284,11 @@ def xa_air_rt_raw_build_maps_and_lbls(forms, body_m, alias_m, sigs, err_acc, lbl
             sigs1 = xa_sb_put(nm, rets, sigs)
             err1 = (
                 cons(nm, err_acc)
-                if ((al_len(nm) >= 7) and al_equal(al_sub(nm, 0, 7), "rt_err_"))
+                if ((al_len(nm) >= 7) and
+                    al_equal(al_sub(nm, 0, 7), "rt_err_") and
+                    (not al_equal(nm, "rt_err_val")) and
+                    (not al_equal(nm, "rt_err_match_arity")) and
+                    (not al_equal(nm, "rt_err_match_fail")))
                 else err_acc
             )
             lbl_m1 = xa_air_rt_reg_entry_aliases(attrs, arity, xa_sb_put(nm, [nm, None, arity], lbl_m))

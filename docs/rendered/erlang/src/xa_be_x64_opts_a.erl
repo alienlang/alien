@@ -38,7 +38,9 @@ xa_be_x64_lv_call_use_mask(Tgt, CallArityM) ->
                             (Tgt =:= "rt_gc_oom") orelse
                             (Tgt =:= "rt_sandbox_fuel_err") orelse
                             (Tgt =:= "rt_sb_stack_err") orelse
-                            (Tgt =:= "rt_err_catch_depth")) of
+                            (Tgt =:= "rt_err_catch_depth") orelse
+                            (Tgt =:= "rt_err_match_arity") orelse
+                            (Tgt =:= "rt_err_match_fail")) of
                             true -> 12336;
                             false -> case (Tgt =:= "rt_fatal_str") of
                                 true -> 13488;
@@ -47,6 +49,7 @@ xa_be_x64_lv_call_use_mask(Tgt, CallArityM) ->
                                     false -> case ((Tgt =:= "rt_err_type") orelse
                                         (Tgt =:= "rt_err_pair") orelse
                                         (Tgt =:= "rt_err_not_num") orelse
+                                        (Tgt =:= "rt_err_val") orelse
                                         (Tgt =:= "rt_err_i64_val") orelse
                                         (Tgt =:= "rt_err_arity") orelse
                                         (Tgt =:= "rt_err_i64raw_ovf") orelse

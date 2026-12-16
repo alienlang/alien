@@ -2680,7 +2680,14 @@ def xav_x64_lower_edges() -> list[Any]:
         ["trap", sym("stack"), [sym("add"), [sym("call"), "rt_sb_stack_err"]], [sym("remove")]],
         ["trap", sym("fuel"), [sym("add"), [sym("call"), "rt_sandbox_fuel_err"]], [sym("remove")]],
         ["trap", sym("oom"), [sym("add"), [sym("call"), "rt_gc_oom"]], [sym("remove")]],
-        ["trap", sym("user"), [sym("add"), [sym("call"), "rt_b_error"]], [sym("remove")]],
+        ["trap", sym("match_arity"), [sym("add"), [sym("call"), "rt_err_match_arity"]], [sym("remove")]],
+        ["trap", sym("match_fail"), [sym("add"), [sym("call"), "rt_err_match_fail"]], [sym("remove")]],
+        [
+            "trap",
+            sym("user"),
+            [sym("add"), [sym("call"), "rt_b_error"], [sym("call"), "rt_err_val"]],
+            [sym("remove")]
+        ],
         ["unreachable", sym("always"), [sym("add"), [sym("call"), "rt_err_type"]], [sym("remove")]],
         ["h.catch-ret", sym("values-0-1"), [sym("add"), [sym("tail"), "rt_unwind_return"]], [sym("remove")]],
         [

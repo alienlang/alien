@@ -674,6 +674,7 @@
                      (xa-air-rt-in-list-p "rt_clo_cli_args" bclo-refs0))
                (fxor m5 128) m5))
          (sblj-p (or try-p (xa-sb-has-p "rt_fatal_str" rt-kept) (xa-sb-has-p "rt_b_error" rt-kept)
+                     (xa-sb-has-p "rt_err_val" rt-kept)
                      (xa-sb-has-p "rt_w2s_error_uncaught" rt-kept) (xa-sb-has-p "rt_sb_longjmp" rt-kept)
                      (xa-sb-has-p "rt_jit_invoke_tramp" rt-kept) (xa-sb-has-p "rt_w2p_actor_catch" rt-kept)))
          (m7 (if sblj-p (fxor m6 256) m6))

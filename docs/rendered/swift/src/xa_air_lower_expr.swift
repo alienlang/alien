@@ -437,7 +437,13 @@ func xaAirLEvalCallPlanned(_ hd: Any?, _ hn: Any?, _ argc: Any?, _ args: Any?, _
             let plan = pr.1
             let tag = nth(0, plan)
             let data = nth(1, plan)
-            if tag == "call-clo-sym" {
+            if (tag == "prim-error" && argc == 1 && stringp(args.0) && xaAirLConstTrapKind(args.0) != nil) {
+                return xaAirLCont(
+                    ["term"],
+                    kstk,
+                    xaAirLCloseBlk(xaAirMkTerm("trap", [["imm-sym", xaAirLConstTrapKind(args.0)]], nil, nil), st)
+                )
+            } else if tag == "call-clo-sym" {
                 return xaAirLEvalArgs((hd, args), env, "call-clo", data, kstk, st)
             } else if (tag == "prim-call-rt" &&
                 nth(0, data) == "rt_b_funcall" &&

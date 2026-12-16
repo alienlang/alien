@@ -979,12 +979,15 @@ def xa_air_m4b_tramp_mask_from_kept(cli_main_p, rt_kept, u_refs, bclo_refs0):
             lambda: al_or(
                 xa_sb_has_p("rt_b_error", rt_kept),
                 lambda: al_or(
-                    xa_sb_has_p("rt_w2s_error_uncaught", rt_kept),
+                    xa_sb_has_p("rt_err_val", rt_kept),
                     lambda: al_or(
-                        xa_sb_has_p("rt_sb_longjmp", rt_kept),
+                        xa_sb_has_p("rt_w2s_error_uncaught", rt_kept),
                         lambda: al_or(
-                            xa_sb_has_p("rt_jit_invoke_tramp", rt_kept),
-                            lambda: xa_sb_has_p("rt_w2p_actor_catch", rt_kept)
+                            xa_sb_has_p("rt_sb_longjmp", rt_kept),
+                            lambda: al_or(
+                                xa_sb_has_p("rt_jit_invoke_tramp", rt_kept),
+                                lambda: xa_sb_has_p("rt_w2p_actor_catch", rt_kept)
+                            )
                         )
                     )
                 )

@@ -2825,18 +2825,24 @@ def xa_be_a64_compact_exit_trap_p(tgt):
                             (
                                 al_equal(tgt, "rt_err_type") or
                                 (
-                                    al_equal(tgt, "rt_err_pair") or
+                                    al_equal(tgt, "rt_err_match_arity") or
                                     (
-                                        al_equal(tgt, "rt_err_not_num") or
+                                        al_equal(tgt, "rt_err_match_fail") or
                                         (
-                                            al_equal(tgt, "rt_err_i64_val") or
+                                            al_equal(tgt, "rt_err_pair") or
                                             (
-                                                al_equal(tgt, "rt_err_arity") or
+                                                al_equal(tgt, "rt_err_not_num") or
                                                 (
-                                                    al_equal(tgt, "rt_sb_stack_err") or
+                                                    al_equal(tgt, "rt_err_i64_val") or
                                                     (
-                                                        al_equal(tgt, "rt_sb_cap_err") or
-                                                        (al_equal(tgt, "rt_sandbox_fuel_err") or al_equal(tgt, "rt_gc_oom"))
+                                                        al_equal(tgt, "rt_err_arity") or
+                                                        (
+                                                            al_equal(tgt, "rt_sb_stack_err") or
+                                                            (
+                                                                al_equal(tgt, "rt_sb_cap_err") or
+                                                                (al_equal(tgt, "rt_sandbox_fuel_err") or al_equal(tgt, "rt_gc_oom"))
+                                                            )
+                                                        )
                                                     )
                                                 )
                                             )
@@ -3509,10 +3515,15 @@ def xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast
         ir_thr = xa_be_a64_peep_thread_jmps_late(ir_scm, bp_lbls)
         has_vol = xa_be_a64_fn_has_vol_p(blks, 0, nblks)
         ir_post = (ir_thr if al_truthy(isr_p) else xa_be_a64_peep_post(ir_thr))
-        ir_pair = (
+        ir_sprel = (
             ir_post
+            if (al_truthy(isr_p) or al_truthy(leaf_cabi_p) or al_truthy(ev_p))
+            else xa_be_a64_sp_rel_deep_slots(ir_post, fr)
+        )
+        ir_pair = (
+            ir_sprel
             if al_truthy(leaf_cabi_p)
-            else xa_be_a64_peep_pair_ldst_bp(ir_post, (has_vol if al_truthy(has_vol) else isr_p), bp_lbls)
+            else xa_be_a64_peep_pair_ldst_bp(ir_sprel, (has_vol if al_truthy(has_vol) else isr_p), bp_lbls)
         )
         ir_relo = (ir_pair if al_truthy(isr_p) else xa_be_a64_peep_final_reloads(ir_pair, safe_slot_min, None))
         no_tc_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "no-tc")
@@ -3545,7 +3556,15 @@ def xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast
             if (al_truthy(isr_p) or al_truthy(leaf_cabi_p))
             else xa_be_a64_compact_raw_frame(ir_pp, no_tc_p, noguard_p, xa_be_a64_fr_counted_p(fr), has_fp, ipra_lbl_m)
         )
-        ir_list = (ir_list0 if al_truthy(isr_p) else xa_be_a64_peep_strip_ft_b(ir_list0))
+        ir_dts = (
+            ir_list0
+            if (al_truthy(isr_p) or
+                al_truthy(leaf_cabi_p) or
+                al_truthy(ev_p) or
+                al_truthy(xa_air_dt_unsafe_p(blks, 0, nblks)))
+            else xa_be_a64_dedup_trap_stubs(ir_list0)
+        )
+        ir_list = (ir_dts if al_truthy(isr_p) else xa_be_a64_peep_strip_ft_b(ir_dts))
         min_guard = (0 if al_truthy(xa_be_a64_fr_frameless_p(fr)) else al_wrap((tot_bytes + 16)))
         chk = (
             xa_be_a64_check_ir_full(ir_list, xa_be_a64_fr_counted_p(fr), n_gc_slots, noguard_p, min_guard)

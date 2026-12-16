@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 252 fns, 0 structs | 1 effectful]
+// [Alien pure view (cpp) | 255 fns, 0 structs | 1 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1138,6 +1138,79 @@ inline std::string al_string_downcase(std::string s) {
       return xa_be_wasm_resolve_body(al_tail(rev), amap, thunks, xa_obj_wasm_bs(bs, out));
     } else {
       return xa_be_wasm_resolve_body(al_tail(rev), amap, thunks, al_cons(x, out));
+    }
+  }
+}
+
+/// Like `xa-be-wasm-resolve-body`, additionally folding `(0 3 41 (a32 lbl 0))` loads of promoted globals in `promo-m`
+/// into 2-byte `(global.get gidx)` instructions.
+[[nodiscard]] AlVal xa_be_wasm_resolve_body_promo(auto rev, auto amap, auto thunks, auto promo_m, auto out) {
+  if (al_is_null(rev)) {
+    return out;
+  } else if (al_is_null(promo_m)) {
+    return xa_be_wasm_resolve_body(rev, amap, thunks, out);
+  } else if (al_equal(al_head(rev), int64_t{0}) &&
+    al_is_pair(al_tail(rev)) &&
+    al_equal(al_head(al_tail(rev)), int64_t{3}) &&
+    al_is_pair(al_tail(al_tail(rev))) &&
+    al_equal(al_nth(int64_t{2}, rev), int64_t{41}) &&
+    al_is_pair(al_tail(al_tail(al_tail(rev)))) &&
+    al_truthy([&]() -> AlVal {
+      const auto a3 = al_nth(int64_t{3}, rev);
+      return (al_is_pair(a3) &&
+        al_eq(al_head(a3), al_sym("a32")) &&
+        al_equal(al_nth(int64_t{2}, a3), int64_t{0}) &&
+        al_has(promo_m, al_nth(int64_t{1}, a3)));
+    }())) {
+    const auto g = al_get(promo_m, al_nth(int64_t{1}, al_nth(int64_t{3}, rev)));
+    return xa_be_wasm_resolve_body_promo(
+      al_tail(al_tail(al_tail(al_tail(rev)))),
+      amap,
+      thunks,
+      promo_m,
+      xa_obj_wasm_bs(xa_obj_wasm_global_get(g, nullptr), out)
+    );
+  } else {
+    const auto x = al_head(rev);
+    if (al_is_pair(x) && (al_eq(al_head(x), al_sym("a64")) || al_eq(al_head(x), al_sym("a32")))) {
+      const auto lbl = al_nth(int64_t{1}, x);
+      const auto a = al_get(amap, lbl);
+      (void)([&]() -> AlVal {
+        if (al_is_null(a)) {
+          throw std::runtime_error(al_str(al_cat("xa-be-wasm: unresolved data label ", al_str(lbl))));
+        } else {
+          return true;
+        }
+      }());
+      const auto v = (a + al_nth(int64_t{2}, x));
+      const auto bs = al_if(al_eq(al_head(x), al_sym("a64")), [&]() { return xa_obj_wasm_i64_const(v, nullptr); }, [&]() { return xa_obj_wasm_i32_const(v, nullptr); });
+      return xa_be_wasm_resolve_body_promo(
+        al_tail(rev),
+        amap,
+        thunks,
+        promo_m,
+        xa_obj_wasm_bs(bs, out)
+      );
+    } else if (al_is_pair(x) && al_eq(al_head(x), al_sym("tslot"))) {
+      const auto fnm = al_nth(int64_t{1}, x);
+      const auto sl = al_if(al_is_null(thunks), [&]() { return nullptr; }, [&]() { return al_get(thunks, fnm); });
+      (void)([&]() -> AlVal {
+        if (al_is_null(sl)) {
+          throw std::runtime_error(al_str(al_cat("xa-be-wasm: unresolved thunk slot ", al_str(fnm))));
+        } else {
+          return true;
+        }
+      }());
+      const auto bs = xa_obj_wasm_i64_const(sl, nullptr);
+      return xa_be_wasm_resolve_body_promo(
+        al_tail(rev),
+        amap,
+        thunks,
+        promo_m,
+        xa_obj_wasm_bs(bs, out)
+      );
+    } else {
+      return xa_be_wasm_resolve_body_promo(al_tail(rev), amap, thunks, promo_m, al_cons(x, out));
     }
   }
 }
@@ -3643,7 +3716,7 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_be_wasm_stub_specs() {
   return xa_append_fast(
     xa_be_wasm_compact_specs(),
-    xa_be_wasm_parse_stubs_str("rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:-:- __wasm_host_enter_nest:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- rt_wasm_shadow_avail:-:6 ")
+    xa_be_wasm_parse_stubs_str("rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_lib_run_trim_gc_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:-:- __wasm_host_enter_nest:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- rt_wasm_shadow_avail:-:6 ")
   );
 }
 
@@ -3885,7 +3958,7 @@ inline std::string al_string_downcase(std::string s) {
       )
     )),
     "rt_call_clo_vec"(xa_be_wasm_call_vector_body(mc)),
-    ("rt_sha256_blocks_shani"("rt_sb_longjmp", "rt_jit_invoke_tramp", "rt_lib_run_init_on_tc"))(al_list(nullptr, xa_obj_wasm_unreachable(nullptr))),
+    ("rt_sha256_blocks_shani"("rt_sb_longjmp", "rt_jit_invoke_tramp", "rt_lib_run_init_on_tc", "rt_lib_run_trim_gc_on_tc"))(al_list(nullptr, xa_obj_wasm_unreachable(nullptr))),
     "rt_crc32c_hw"(al_list(nullptr, xa_obj_wasm_i64_const(int64_t{0}, nullptr))),
     "rt_clone_thread"(al_list(nullptr, xa_obj_wasm_i64_const(int64_t{-38}, nullptr))),
     "rt_wasm_memory_size"(al_list(
@@ -5720,6 +5793,7 @@ inline std::string al_string_downcase(std::string s) {
     i64(int64_t{0}),
     i64(xa_be_wasm_mg(mc, "nursery")),
     call_fn("rt_init_main_tc", mc),
+    xa_be_wasm_emit_promo_inits(al_get(mc, "promo-rt")),
     xa_be_wasm_init_call_prog(mc),
     xa_be_wasm_init_gc_stress(mc),
     i32(int64_t{2}),
@@ -7159,6 +7233,22 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
+/// Dispatch Wasm32 function shaking, compact ordering, and `--wasm-compact --wasm-strip` 2-pass ICF.
+// local
+[[nodiscard]] AlVal xa_be_wasm_shake_dispatch(auto fs, auto nimp, auto shk_roots, auto exp_fidxs, auto all_nms, auto dbg, auto mc) {
+  if ((!al_is_null(dbg)) && al_truthy(xa_be_wasm_o(mc, "compact"))) {
+    return xa_be_wasm_shake_compact_dbg(fs, nimp, shk_roots, all_nms);
+  } else if (!al_is_null(dbg)) {
+    return xa_obj_wasm_pp_shake_dbg(fs, nimp, shk_roots);
+  } else if (al_truthy(xa_be_wasm_o(mc, "compact")) && al_truthy(xa_be_wasm_o(mc, "strip"))) {
+    return xa_be_wasm_shake_compact_icf(fs, nimp, shk_roots, exp_fidxs, all_nms);
+  } else if (al_truthy(xa_be_wasm_o(mc, "compact"))) {
+    return xa_be_wasm_shake_compact(fs, nimp, shk_roots, all_nms);
+  } else {
+    return xa_obj_wasm_pp_shake(fs, nimp, shk_roots);
+  }
+}
+
 /// Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`) and `check-p` (`--verify-ir`).
 /// Lowering marks modules with validated extern-c imports privileged for FFI.
 // effects: (!fs-ro !exec !try)
@@ -7323,11 +7413,9 @@ inline std::string al_string_downcase(std::string s) {
   const auto co = xa_be_wasm_compile_fns_par(own_fns, rt_dm, rt_lbl_map, true, al_tail(cr));
   const auto mc2 = al_tail(co);
   const auto stubs = xa_be_wasm_stub_recs(stub_specs, mc2, nullptr);
-  const auto gi = xa_be_wasm_gen_init_program_diet(
-    top_fn,
-    xa_append_fast(al_head(cu), xa_append_fast(al_head(cr), al_head(co))),
-    mc2
-  );
+  const auto all_pre_air = xa_append_fast(al_head(cu), xa_append_fast(al_head(cr), al_head(co)));
+  const auto mc2p = xa_be_wasm_build_promo_plan(xa_append_fast(stubs, all_pre_air), mc2);
+  const auto gi = xa_be_wasm_gen_init_program_diet(top_fn, all_pre_air, mc2p);
   const auto mc3 = al_tail(gi);
   const auto rti = xa_be_wasm_gen_rt_init(mc3);
   const auto exp_recs = xa_be_wasm_gen_exports(
@@ -7395,17 +7483,15 @@ inline std::string al_string_downcase(std::string s) {
   const auto dbg = xa_be_wasm_o(mc6, "dbg");
   const auto shk_roots = xa_append_fast(tslots, root_fidxs);
   const auto all_nms = xa_append_fast(xa_be_wasm_import_names(imports, nullptr), al_nth(int64_t{2}, fin));
-  const auto shk = [&]() -> AlVal {
-    if ((!al_is_null(dbg)) && al_truthy(xa_be_wasm_o(mc6, "compact"))) {
-      return xa_be_wasm_shake_compact_dbg(al_nth(int64_t{0}, fin), nimp, shk_roots, all_nms);
-    } else if (!al_is_null(dbg)) {
-      return xa_obj_wasm_pp_shake_dbg(al_nth(int64_t{0}, fin), nimp, shk_roots);
-    } else if (al_truthy(xa_be_wasm_o(mc6, "compact"))) {
-      return xa_be_wasm_shake_compact(al_nth(int64_t{0}, fin), nimp, shk_roots, all_nms);
-    } else {
-      return xa_obj_wasm_pp_shake(al_nth(int64_t{0}, fin), nimp, shk_roots);
-    }
-  }();
+  const auto shk = xa_be_wasm_shake_dispatch(
+    al_nth(int64_t{0}, fin),
+    nimp,
+    shk_roots,
+    exp_fidxs,
+    all_nms,
+    dbg,
+    mc6
+  );
   const auto shk_fns = al_head(shk);
   const auto remap = al_if(al_is_null(dbg), [&]() { return al_tail(shk); }, [&]() { return al_nth(int64_t{1}, shk); });
   const auto dbg_rows = al_if(al_is_null(dbg), [&]() { return nullptr; }, [&]() { return al_nth(int64_t{2}, shk); });
@@ -7502,6 +7588,19 @@ inline std::string al_string_downcase(std::string s) {
   return al_list(int64_t{127}, true, al_reverse(xa_obj_wasm_i32_const(v, nullptr)));
 }
 
+/// Append `n` mutable i64 zero globals for `--wasm-compact` promoted constant slots.
+// local
+[[nodiscard]] AlVal xa_be_wasm_promo_g64s(auto n, auto acc) {
+  if (n <= int64_t{0}) {
+    return acc;
+  } else {
+    return xa_be_wasm_promo_g64s(
+      al_fx_sub(n, int64_t{1}),
+      al_cons(xa_be_wasm_g64(int64_t{0}), acc)
+    );
+  }
+}
+
 /// Global declarations (indices match xa-be-wasm-g-*).
 [[nodiscard]] AlVal xa_be_wasm_globals(auto memlim, auto ffi_base, auto ffi_limit, auto mc) {
   const auto base = al_list(
@@ -7535,17 +7634,25 @@ inline std::string al_string_downcase(std::string s) {
     xa_be_wasm_g64(int64_t{0})
   );
   const auto g1 = al_if(al_truthy(xa_be_wasm_has_tg_p(mc)), [&]() { return al_append(base, al_list(xa_be_wasm_g64(int64_t{0}), xa_be_wasm_g64(int64_t{0}))); }, [&]() { return base; });
-  if (al_truthy(xa_be_wasm_has_imp_p(mc))) {
-    return al_append(g1, al_list(
-      xa_be_wasm_g32(al_div((memlim + int64_t{4096}), int64_t{65536})),
-      xa_be_wasm_g64(int64_t{0}),
-      xa_be_wasm_g64(int64_t{0}),
-      xa_be_wasm_g64(int64_t{0}),
-      xa_be_wasm_g64(int64_t{0}),
-      xa_be_wasm_g64(int64_t{0})
-    ));
+  const auto g2 = [&]() -> AlVal {
+    if (al_truthy(xa_be_wasm_has_imp_p(mc))) {
+      return al_append(g1, al_list(
+        xa_be_wasm_g32(al_div((memlim + int64_t{4096}), int64_t{65536})),
+        xa_be_wasm_g64(int64_t{0}),
+        xa_be_wasm_g64(int64_t{0}),
+        xa_be_wasm_g64(int64_t{0}),
+        xa_be_wasm_g64(int64_t{0}),
+        xa_be_wasm_g64(int64_t{0})
+      ));
+    } else {
+      return g1;
+    }
+  }();
+  const auto pn = al_get(mc, "promo-n");
+  if (al_is_int(pn) && (pn > int64_t{0})) {
+    return al_append(g2, xa_be_wasm_promo_g64s(pn, nullptr));
   } else {
-    return g1;
+    return g2;
   }
 }
 

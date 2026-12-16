@@ -3748,23 +3748,27 @@ private func xaAirRtW1sLosRoutines() -> Any? {
                                             "if",
                                             ["!=", "m", 0],
                                             [
-                                                "if",
-                                                ["==", ["call", "rt_w1s_los_reg", "tc", "m", "totb", 1], 0],
+                                                "let",
+                                                [["mp", "ptr", ["i64->ptr", "m"]]],
+                                                ["store", "i64", "mp", 0, "bytes"],
                                                 [
-                                                    "impl",
-                                                    ["apple", ["call-void", "rt_pal_munmap_raw", "m", "bytes"]],
-                                                    ["portable", ["sys-void", "munmap", "m", "bytes"]]
-                                                ],
-                                                [
-                                                    "let",
-                                                    [["mp", "ptr", ["i64->ptr", "m"]], ["nobj", "i64", ["+", "m", 16]]],
-                                                    ["store", "i64", "mp", 0, "bytes"],
-                                                    ["store", "i64", "mp", 8, 1],
-                                                    ["store", "i64", "mp", 16, ["or", "chdr", 4]],
-                                                    ["memcpy", ["i64->ptr", ["+", "m", 24]], ["i64->ptr", ["+", "op_i", 8]], ["-", "totb", 8]],
-                                                    ["store", "i64", "mp", ["+", "totb", 16], 0],
-                                                    ["store", "i64", ["i64->ptr", "op_i"], 0, ["or", "nobj", 1]],
-                                                    ["set!", "out", ["or", "nobj", "tg"]]
+                                                    "if",
+                                                    ["==", ["call", "rt_w1s_los_reg", "tc", "m", "totb", 1], 0],
+                                                    [
+                                                        "impl",
+                                                        ["apple", ["call-void", "rt_pal_munmap_raw", "m", "bytes"]],
+                                                        ["portable", ["sys-void", "munmap", "m", "bytes"]]
+                                                    ],
+                                                    [
+                                                        "let",
+                                                        [["nobj", "i64", ["+", "m", 16]]],
+                                                        ["store", "i64", "mp", 8, 1],
+                                                        ["store", "i64", "mp", 16, ["or", "chdr", 4]],
+                                                        ["memcpy", ["i64->ptr", ["+", "m", 24]], ["i64->ptr", ["+", "op_i", 8]], ["-", "totb", 8]],
+                                                        ["store", "i64", "mp", ["+", "totb", 16], 0],
+                                                        ["store", "i64", ["i64->ptr", "op_i"], 0, ["or", "nobj", 1]],
+                                                        ["set!", "out", ["or", "nobj", "tg"]]
+                                                    ]
                                                 ]
                                             ]
                                         ]
@@ -3804,6 +3808,7 @@ private func xaAirRtW1sLosRoutines() -> Any? {
             ["attrs", "noguard", "no-tc"],
             ["store", "i64", ["i64->ptr", ["+", "tc", 69704]], 0, 0],
             ["store", "i64", ["i64->ptr", ["+", "tc", 69712]], 0, 0],
+            ["store", "i64", ["i64->ptr", ["+", "tc", 69992]], 0, 0],
             [
                 "let",
                 [["tab", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 69648]], 0]]],

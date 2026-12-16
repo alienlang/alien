@@ -203,7 +203,15 @@ function xaBeWasmDataConst(lbl, boxed, fx, mc, acc) {
   const dm = (fx.get("dm") ?? null);
   const entry = ((dm === null) ? null : (dm.get(lbl) ?? null));
   if ((entry === null)) {
-    throw new Error(("unsupported on wasm32: unresolved AIR data label " + al_str(lbl)));
+    if (al_equal(lbl, "rt_d_msg_match_arity")) {
+      return xaBeWasmStrConst("Match error: corrupted ADT arity", mc, acc);
+    } else if (al_equal(lbl, "rt_d_msg_match_fail")) {
+      return xaBeWasmStrConst("Match failure", mc, acc);
+    } else if (al_equal(lbl, "rt_d_msg_type")) {
+      return xaBeWasmStrConst("Runtime type error\n", mc, acc);
+    } else {
+      throw new Error(("unsupported on wasm32: unresolved AIR data label " + al_str(lbl)));
+    }
   } else {
     const kind = nth(0n, entry);
     const payload = nth(1n, entry);
@@ -3811,7 +3819,7 @@ function xaBeWasmPcpSinkSet(pRev, after, np, gcnt, stubM, acc) {
 
 /** Single pass of extended post-coloring peepholes over forward `(loc/call/dbg/byte)` stream `xs`. */
 // local
-function xaBeWasmPcpExtPass(xs, np, gcnt, stubM, cstk, acc, chg) {
+function xaBeWasmPcpExtPass(xs, np, gcnt, stubM, compactP, cstk, acc, chg) {
   if ((xs === null)) {
     return cons(acc, chg);
   } else {
@@ -3828,12 +3836,12 @@ function xaBeWasmPcpExtPass(xs, np, gcnt, stubM, cstk, acc, chg) {
           )
         ) : null)));
         if ((!(m === null))) {
-          return xaBeWasmPcpExtPass(head(m), np, gcnt, stubM, cstk, tail(m), true);
+          return xaBeWasmPcpExtPass(head(m), np, gcnt, stubM, compactP, cstk, tail(m), true);
         } else {
-          return xaBeWasmPcpExtPass(tail(xs), np, gcnt, stubM, cstk, cons(x, acc), chg);
+          return xaBeWasmPcpExtPass(tail(xs), np, gcnt, stubM, compactP, cstk, cons(x, acc), chg);
         }
       } else {
-        return xaBeWasmPcpExtPass(tail(xs), np, gcnt, stubM, cstk, cons(x, acc), chg);
+        return xaBeWasmPcpExtPass(tail(xs), np, gcnt, stubM, compactP, cstk, cons(x, acc), chg);
       }
     } else if (((x === 65n) || (x === 66n))) {
       const cp0 = xaObjWasmPpCopyImm(x, tail(xs), [x]);
@@ -3848,51 +3856,63 @@ function xaBeWasmPcpExtPass(xs, np, gcnt, stubM, cstk, acc, chg) {
         )
       );
       if ((!(m === null))) {
-        return xaBeWasmPcpExtPass(head(m), np, gcnt, stubM, cstk, tail(m), true);
+        return xaBeWasmPcpExtPass(head(m), np, gcnt, stubM, compactP, cstk, tail(m), true);
       } else {
-        return xaBeWasmPcpExtPass(head(cp0), np, gcnt, stubM, cstk, xaObjWasmBs(reverse(tail(cp0)), acc), chg);
+        return xaBeWasmPcpExtPass(head(cp0), np, gcnt, stubM, compactP, cstk, xaObjWasmBs(reverse(tail(cp0)), acc), chg);
       }
     } else if ((x === 69n)) {
       const m = xaBeWasmPcpEqz(tail(xs), cstk, acc);
       if ((!(m === null))) {
-        return xaBeWasmPcpExtPass(head(m), np, gcnt, stubM, cstk, tail(m), true);
+        return xaBeWasmPcpExtPass(head(m), np, gcnt, stubM, compactP, cstk, tail(m), true);
       } else {
-        return xaBeWasmPcpExtPass(tail(xs), np, gcnt, stubM, cstk, cons(69n, acc), chg);
+        return xaBeWasmPcpExtPass(tail(xs), np, gcnt, stubM, compactP, cstk, cons(69n, acc), chg);
       }
     } else if ((x === 167n)) {
       const m = xaBeWasmPeepWrapExt(tail(xs), acc);
       if ((!(m === null))) {
-        return xaBeWasmPcpExtPass(nth(0n, m), np, gcnt, stubM, cstk, nth(2n, m), true);
+        return xaBeWasmPcpExtPass(nth(0n, m), np, gcnt, stubM, compactP, cstk, nth(2n, m), true);
       } else {
-        return xaBeWasmPcpExtPass(tail(xs), np, gcnt, stubM, cstk, cons(167n, acc), chg);
+        return xaBeWasmPcpExtPass(tail(xs), np, gcnt, stubM, compactP, cstk, cons(167n, acc), chg);
+      }
+    } else if ((al_truthy(compactP) &&
+      (x === 15n) &&
+      (cstk === null) &&
+      (xaBeWasmPcpNext(tail(xs), null) === null))) {
+      return xaBeWasmPcpExtPass(tail(xs), np, gcnt, stubM, compactP, cstk, acc, true);
+    } else if ((x === 5n)) {
+      const nx = ((pairp(cstk) && (head(cstk) === 3n)) ? xaBeWasmPcpNext(tail(xs), null) : null);
+      if (((!(nx === null)) && (!pairp(head(head(nx)))) && (head(head(nx)) === 11n))) {
+        return xaBeWasmPcpExtPass(head(nx), np, gcnt, stubM, compactP, cstk, xaObjWasmBs(reverse(tail(nx)), acc), true);
+      } else {
+        return xaBeWasmPcpExtPass(tail(xs), np, gcnt, stubM, compactP, cstk, cons(5n, acc), chg);
       }
     } else {
       const cp = xaObjWasmPpCopyImm(x, tail(xs), cons(x, acc));
-      const cstk2 = ((x === 2n) ? cons(((pairp(tail(xs)) && (!pairp(head(tail(xs)))) && (head(tail(xs)) === 64n)) ? 0n : 2n), cstk) : ((x === 3n) ? cons(((pairp(tail(xs)) && (!pairp(head(tail(xs)))) && (head(tail(xs)) === 64n)) ? 1n : 2n), cstk) : (((x === 4n) || (x === 6n)) ? cons(2n, cstk) : (((x === 11n) || (x === 24n)) ? (pairp(cstk) ? tail(cstk) : null) : cstk))));
-      return xaBeWasmPcpExtPass(head(cp), np, gcnt, stubM, cstk2, tail(cp), chg);
+      const cstk2 = ((x === 2n) ? cons(((pairp(tail(xs)) && (!pairp(head(tail(xs)))) && (head(tail(xs)) === 64n)) ? 0n : 2n), cstk) : ((x === 3n) ? cons(((pairp(tail(xs)) && (!pairp(head(tail(xs)))) && (head(tail(xs)) === 64n)) ? 1n : 2n), cstk) : ((x === 4n) ? cons(((pairp(tail(xs)) && (!pairp(head(tail(xs)))) && (head(tail(xs)) === 64n)) ? 3n : 2n), cstk) : ((x === 6n) ? cons(2n, cstk) : (((x === 11n) || (x === 24n)) ? (pairp(cstk) ? tail(cstk) : null) : cstk)))));
+      return xaBeWasmPcpExtPass(head(cp), np, gcnt, stubM, compactP, cstk2, tail(cp), chg);
     }
   }
 }
 
 /** Fixpoint driver for extended post-coloring peepholes on reversed `crev`. */
 // local
-function xaBeWasmPcpExtFix(crev, np, stubM, fuel) {
+function xaBeWasmPcpExtFix(crev, np, stubM, compactP, fuel) {
   if ((fuel <= 0n)) {
     return crev;
   } else {
     const fwd = reverse(crev);
     const gcnt = xaBeWasmPcpGcnt(fwd, new Map());
-    const r = xaBeWasmPcpExtPass(fwd, np, gcnt, stubM, null, null, null);
+    const r = xaBeWasmPcpExtPass(fwd, np, gcnt, stubM, compactP, null, null, null);
     if ((!al_truthy(tail(r)))) {
       return head(r);
     } else {
-      return xaBeWasmPcpExtFix(xaBeWasmPostColorPeep(head(r)), np, stubM, al_wrap((fuel - 1n)));
+      return xaBeWasmPcpExtFix(xaBeWasmPostColorPeep(head(r)), np, stubM, compactP, al_wrap((fuel - 1n)));
     }
   }
 }
 
-/** Run extended post-coloring peepholes (tee-set-get, duplicate const/get stores, generalized spg, i64ne0) on `crev`. */
-function xaBeWasmPcpExt(crev, np, stubM) {
-  return xaBeWasmPcpExtFix(crev, np, stubM, 4n);
+/** Run extended post-coloring peepholes (tee-set-get, duplicate const/get stores, generalized spg, i64ne0, tail-ret) on `crev`. */
+function xaBeWasmPcpExt(crev, np, stubM, compactP) {
+  return xaBeWasmPcpExtFix(crev, np, stubM, compactP, 4n);
 }
 

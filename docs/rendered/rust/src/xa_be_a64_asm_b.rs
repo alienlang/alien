@@ -1582,8 +1582,7 @@ fn xa_be_a64_peep_ctop_store_p(ins: Val) -> Val {
 }
 
 /// True when `xs` writes the TC catch-record top `[x28 + 208]`, disabling trap deduplication across handler depths.
-// local
-fn xa_be_a64_peep_has_catch_top_p(xs: Val) -> Val {
+pub fn xa_be_a64_peep_has_catch_top_p(xs: Val) -> Val {
     if xs.is_none() {
         None
     } else if al_truthy(&(xa_be_a64_peep_ctop_store_p(head(xs)))) {
@@ -3319,20 +3318,29 @@ pub fn xa_be_a64_peep_noreturn_trap_p(lbl: Val) -> Val {
                             (
                                 (lbl == "rt_err_type") ||
                                 (
-                                    (lbl == "rt_err_pair") ||
+                                    (lbl == "rt_err_match_arity") ||
                                     (
-                                        (lbl == "rt_err_not_num") ||
+                                        (lbl == "rt_err_match_fail") ||
                                         (
-                                            (lbl == "rt_err_i64_val") ||
+                                            (lbl == "rt_err_val") ||
                                             (
-                                                (lbl == "rt_prim_oob") ||
+                                                (lbl == "rt_err_pair") ||
                                                 (
-                                                    (lbl == "rt_div_zero") ||
+                                                    (lbl == "rt_err_not_num") ||
                                                     (
-                                                        (lbl == "rt_err_arity") ||
+                                                        (lbl == "rt_err_i64_val") ||
                                                         (
-                                                            (lbl == "rt_err_i64raw_ovf") ||
-                                                            ((lbl == "rt_sb_cap_err") || ((lbl == "rt_gc_oom") || (lbl == "rt_err_catch_depth")))
+                                                            (lbl == "rt_prim_oob") ||
+                                                            (
+                                                                (lbl == "rt_div_zero") ||
+                                                                (
+                                                                    (lbl == "rt_err_arity") ||
+                                                                    (
+                                                                        (lbl == "rt_err_i64raw_ovf") ||
+                                                                        ((lbl == "rt_sb_cap_err") || ((lbl == "rt_gc_oom") || (lbl == "rt_err_catch_depth")))
+                                                                    )
+                                                                )
+                                                            )
                                                         )
                                                     )
                                                 )

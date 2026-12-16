@@ -2788,6 +2788,8 @@ func xaBeX64ZeroArgTrapP(tgt any) any {
 			alEqual(tgt, "rt_err_i64raw_ovf") ||
 			alEqual(tgt, "rt_sb_cap_err") ||
 			alEqual(tgt, "rt_sb_stack_err") ||
+			alEqual(tgt, "rt_err_match_arity") ||
+			alEqual(tgt, "rt_err_match_fail") ||
 			alEqual(tgt, "rt_sandbox_fuel_err") ||
 			alEqual(tgt, "rt_gc_oom")))
 }

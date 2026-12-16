@@ -446,7 +446,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     ),
     a0
   );
-  const auto s2 = "rt_d_empty\t|rt_d_quote\t\"|rt_d_esc_q\t\\\"|rt_d_esc_bs\t\\\\|rt_d_clo_str\t#<fn>|rt_d_f64_str\t#<f64>|rt_d_big_str\t#<bigint>|rt_d_obj_str\t#<obj>|rt_d_msg_pair\tExpected pair\n|rt_d_msg_not_num\tExpected integer\n|rt_d_msg_not_str\tExpected string\n|rt_d_msg_not_vec\tExpected vector\n|rt_d_msg_div_zero\tDivision by zero\n|rt_d_msg_oob\tIndex out of bounds\n|rt_d_msg_str_big\tString length limit exceeded (limit 67108864 bytes)\n|rt_d_msg_arity\tArity mismatch\n|rt_d_msg_notfn\tNot callable\n|rt_d_msg_gc_oom\tOut of memory: heap size limit exceeded or cannot map more heap\n|rt_d_msg_stk_ovf\tStack overflow\n|rt_d_msg_append_arg\tappend expects lists, got |rt_d_type_nil\tnil|rt_d_type_int\tinteger|rt_d_type_pair\tpair|rt_d_type_str\tstring|rt_d_type_sym\tsymbol|rt_d_type_fn\tfunction|rt_d_type_obj\tobject|rt_d_type_vec\tvec|rt_d_type_f32v\tf32-vec|rt_d_type_i64v\ti64-vec|rt_d_type_map\tmap|rt_d_type_i32v\ti32-vec|rt_d_type_slice\tslice|rt_d_type_strbuf\tstrbuf|rt_d_type_eb\text-bytes|rt_d_type_mb\tmut-bytes|rt_d_type_f64\tf64|rt_d_type_u8v\tu8-vec|rt_d_type_f64v\tf64-vec|rt_d_type_pid\tpid|rt_d_type_struct\tstruct|rt_d_msg_user\tRuntime error|rt_d_msg_error\terror|rt_d_msg_type\tRuntime type error\n|rt_d_msg_i64raw_ovf\ti64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)\n|rt_d_msg_i64ovf\ti64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)\n|rt_d_msg_i64ty_pair\tType error: expected i64, got pair\n|rt_d_msg_i64ty_str\tType error: expected i64, got string\n|rt_d_msg_i64ty_sym\tType error: expected i64, got symbol\n|rt_d_msg_i64ty_fn\tType error: expected i64, got function\n|rt_d_msg_i64ty_vec\tType error: expected i64, got vec\n|rt_d_msg_i64ty_f32v\tType error: expected i64, got f32-vec\n|rt_d_msg_i64ty_i64v\tType error: expected i64, got i64-vec\n|rt_d_msg_i64ty_map\tType error: expected i64, got map\n|rt_d_msg_i64ty_i32v\tType error: expected i64, got i32-vec\n|rt_d_msg_i64ty_slice\tType error: expected i64, got slice\n|rt_d_msg_i64ty_f64\tType error: expected i64, got f64\n|rt_d_msg_i64ty_u8v\tType error: expected i64, got u8-vec\n|rt_d_msg_i64ty_f64v\tType error: expected i64, got f64-vec\n|rt_d_msg_i64ty_pid\tType error: expected i64, got pid\n|rt_d_msg_i64ty_struct\tType error: expected i64, got struct\n|rt_d_msg_i64ty_obj\tType error: expected i64, got object\n|rt_d_msg_i64ty_nil\tType error: expected i64, got nil\n|rt_d_msg_i64ty_int\tType error: expected i64, got integer\n|rt_d_ar_pfx\tArity mismatch: |rt_d_ar_expects\t expects |rt_d_ar_arg\t argument|rt_d_ar_s\ts|rt_d_ar_got\t, got |rt_d_msg_sb_cap\tCapability violation|rt_d_msg_fuel\tSandbox fuel exhausted|rt_d_msg_catch_depth\tCatch-return nesting depth exceeded|rt_d_efs_sapp\tstring-append expects strings, got |rt_d_ef_len\tlen expects str, vec, map, slice, or list, got |rt_d_ef_at\tat expects str, list, vec, typed vec, or slice, got |rt_d_ef_put\tput expects vec, typed vec, f64-vec, or map, got |rt_d_ef_int\tint expects integer, str, or f64, got |rt_d_ef_sym\tsym expects str, sym, or slice, got |rt_d_ef_vref\tvec-ref expects vec, got |rt_d_ef_vset\tvec-set expects vec, got |rt_d_ef_f64\texpected an f64 value, got |rt_d_ef_f64v\tf64-vec operation expects an f64-vec, got |rt_d_ef_f32v\tf32-vec operation expects an f32-vec, got |rt_d_ef_i32v\ti32-vec operation expects an i32-vec, got |rt_d_ef_u8v\tu8-vec operation expects a u8-vec, got |rt_d_ef_i64v\ti64-vec operation expects an i64-vec, got |rt_d_ef_aplist\tapply expects a proper list as its last argument, got |rt_d_ef_vsz1\tVector size out of range (valid sizes are 0 to |rt_d_ef_vsz2\t elements)\n|rt_d_ef_vsz_33m\tVector size out of range (valid sizes are 0 to 33554432 elements)\n|rt_d_ef_vsz_134m\tVector size out of range (valid sizes are 0 to 134217724 elements)\n|rt_d_ef_vsz_268m\tVector size out of range (valid sizes are 0 to 268435456 elements)\n|rt_d_prof_hdr\tPROFILE_TOP:\n|rt_d_prof_at\t  at |rt_d_prof_calls\t calls=|rt_d_prof_cyc\t cycles=|rt_d_profj_hdr\t{\"profile\":[|rt_d_profj_fn\t{\"fn\":\"|rt_d_profj_calls\t\",\"calls\":|rt_d_profj_cyc\t,\"cycles\":|rt_d_profj_rbrace\t}|rt_d_profj_comma\t,|rt_d_profj_end\t]}\n|rt_d_profj_esc_q\t\\\"|rt_d_profj_esc_bs\t\\\\|rt_d_profj_ufffd\t\\ufffd|rt_d_env_profjson\tALIEN_PROFILE_JSON=|rt_d_env_gcstats\tALIEN_GC_STATS=|rt_d_env_noavx2\tALIEN_NO_AVX2=|";
+  const auto s2 = "rt_d_empty\t|rt_d_quote\t\"|rt_d_esc_q\t\\\"|rt_d_esc_bs\t\\\\|rt_d_clo_str\t#<fn>|rt_d_f64_str\t#<f64>|rt_d_big_str\t#<bigint>|rt_d_obj_str\t#<obj>|rt_d_msg_pair\tExpected pair\n|rt_d_msg_not_num\tExpected integer\n|rt_d_msg_not_str\tExpected string\n|rt_d_msg_not_vec\tExpected vector\n|rt_d_msg_div_zero\tDivision by zero\n|rt_d_msg_oob\tIndex out of bounds\n|rt_d_msg_str_big\tString length limit exceeded (limit 67108864 bytes)\n|rt_d_msg_arity\tArity mismatch\n|rt_d_msg_notfn\tNot callable\n|rt_d_msg_gc_oom\tOut of memory: heap size limit exceeded or cannot map more heap\n|rt_d_msg_stk_ovf\tStack overflow\n|rt_d_msg_append_arg\tappend expects lists, got |rt_d_type_nil\tnil|rt_d_type_int\tinteger|rt_d_type_pair\tpair|rt_d_type_str\tstring|rt_d_type_sym\tsymbol|rt_d_type_fn\tfunction|rt_d_type_obj\tobject|rt_d_type_vec\tvec|rt_d_type_f32v\tf32-vec|rt_d_type_i64v\ti64-vec|rt_d_type_map\tmap|rt_d_type_i32v\ti32-vec|rt_d_type_slice\tslice|rt_d_type_strbuf\tstrbuf|rt_d_type_eb\text-bytes|rt_d_type_mb\tmut-bytes|rt_d_type_f64\tf64|rt_d_type_u8v\tu8-vec|rt_d_type_f64v\tf64-vec|rt_d_type_pid\tpid|rt_d_type_struct\tstruct|rt_d_msg_user\tRuntime error|rt_d_msg_error\terror|rt_d_msg_type\tRuntime type error\n|rt_d_msg_match_arity\tMatch error: corrupted ADT arity|rt_d_msg_match_fail\tMatch failure|rt_d_msg_i64raw_ovf\ti64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)\n|rt_d_msg_i64ovf\ti64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)\n|rt_d_msg_i64ty_pair\tType error: expected i64, got pair\n|rt_d_msg_i64ty_str\tType error: expected i64, got string\n|rt_d_msg_i64ty_sym\tType error: expected i64, got symbol\n|rt_d_msg_i64ty_fn\tType error: expected i64, got function\n|rt_d_msg_i64ty_vec\tType error: expected i64, got vec\n|rt_d_msg_i64ty_f32v\tType error: expected i64, got f32-vec\n|rt_d_msg_i64ty_i64v\tType error: expected i64, got i64-vec\n|rt_d_msg_i64ty_map\tType error: expected i64, got map\n|rt_d_msg_i64ty_i32v\tType error: expected i64, got i32-vec\n|rt_d_msg_i64ty_slice\tType error: expected i64, got slice\n|rt_d_msg_i64ty_f64\tType error: expected i64, got f64\n|rt_d_msg_i64ty_u8v\tType error: expected i64, got u8-vec\n|rt_d_msg_i64ty_f64v\tType error: expected i64, got f64-vec\n|rt_d_msg_i64ty_pid\tType error: expected i64, got pid\n|rt_d_msg_i64ty_struct\tType error: expected i64, got struct\n|rt_d_msg_i64ty_obj\tType error: expected i64, got object\n|rt_d_msg_i64ty_nil\tType error: expected i64, got nil\n|rt_d_msg_i64ty_int\tType error: expected i64, got integer\n|rt_d_ar_pfx\tArity mismatch: |rt_d_ar_expects\t expects |rt_d_ar_arg\t argument|rt_d_ar_s\ts|rt_d_ar_got\t, got |rt_d_msg_sb_cap\tCapability violation|rt_d_msg_fuel\tSandbox fuel exhausted|rt_d_msg_catch_depth\tCatch-return nesting depth exceeded|rt_d_efs_sapp\tstring-append expects strings, got |rt_d_ef_len\tlen expects str, vec, map, slice, or list, got |rt_d_ef_at\tat expects str, list, vec, typed vec, or slice, got |rt_d_ef_put\tput expects vec, typed vec, f64-vec, or map, got |rt_d_ef_int\tint expects integer, str, or f64, got |rt_d_ef_sym\tsym expects str, sym, or slice, got |rt_d_ef_vref\tvec-ref expects vec, got |rt_d_ef_vset\tvec-set expects vec, got |rt_d_ef_f64\texpected an f64 value, got |rt_d_ef_f64v\tf64-vec operation expects an f64-vec, got |rt_d_ef_f32v\tf32-vec operation expects an f32-vec, got |rt_d_ef_i32v\ti32-vec operation expects an i32-vec, got |rt_d_ef_u8v\tu8-vec operation expects a u8-vec, got |rt_d_ef_i64v\ti64-vec operation expects an i64-vec, got |rt_d_ef_aplist\tapply expects a proper list as its last argument, got |rt_d_ef_vsz1\tVector size out of range (valid sizes are 0 to |rt_d_ef_vsz2\t elements)\n|rt_d_ef_vsz_33m\tVector size out of range (valid sizes are 0 to 33554432 elements)\n|rt_d_ef_vsz_134m\tVector size out of range (valid sizes are 0 to 134217724 elements)\n|rt_d_ef_vsz_268m\tVector size out of range (valid sizes are 0 to 268435456 elements)\n|rt_d_prof_hdr\tPROFILE_TOP:\n|rt_d_prof_at\t  at |rt_d_prof_calls\t calls=|rt_d_prof_cyc\t cycles=|rt_d_profj_hdr\t{\"profile\":[|rt_d_profj_fn\t{\"fn\":\"|rt_d_profj_calls\t\",\"calls\":|rt_d_profj_cyc\t,\"cycles\":|rt_d_profj_rbrace\t}|rt_d_profj_comma\t,|rt_d_profj_end\t]}\n|rt_d_profj_esc_q\t\\\"|rt_d_profj_esc_bs\t\\\\|rt_d_profj_ufffd\t\\ufffd|rt_d_env_profjson\tALIEN_PROFILE_JSON=|rt_d_env_gcstats\tALIEN_GC_STATS=|rt_d_env_noavx2\tALIEN_NO_AVX2=|";
   const auto a2 = xa_air_rt_parse_str_data_rev(s2, int64_t{0}, al_len(s2), a1);
   return al_reverse(a2);
 }
@@ -1244,8 +1244,8 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     )
   ), sexp(
     al_sym("routine"),
-    "rt_fatal_str",
-    sexp(sexp(al_sym("msg"), al_sym("val"))),
+    "rt_fatal_str_ex",
+    sexp(sexp(al_sym("msg"), al_sym("val")), sexp(al_sym("force_nl"), al_sym("i64"))),
     al_sym("->"),
     nullptr,
     sexp(al_sym("attrs"), al_sym("noguard"), al_sym("noreturn")),
@@ -1257,10 +1257,23 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       sexp(al_sym("data"), "rt_d_err_pfx")
     ),
     sexp(al_sym("call-void"), "rt_write_cstr", int64_t{2}, al_sym("msg")),
-    sexp(al_sym("call-void"), "rt_fatal_nl", al_sym("msg")),
+    sexp(
+      al_sym("if"),
+      sexp(al_sym("!="), al_sym("force_nl"), int64_t{0}),
+      sexp(al_sym("call-void"), "rt_write_cstr", int64_t{2}, sexp(al_sym("data"), "rt_d_nl")),
+      sexp(al_sym("call-void"), "rt_fatal_nl", al_sym("msg"))
+    ),
     sexp(al_sym("call-void"), "rt_print_backtrace"),
     sexp(al_sym("sys-void"), al_sym("exit_group"), int64_t{1}),
     sexp(al_sym("ret"))
+  ), sexp(
+    al_sym("routine"),
+    "rt_fatal_str",
+    sexp(sexp(al_sym("msg"), al_sym("val"))),
+    al_sym("->"),
+    nullptr,
+    sexp(al_sym("attrs"), al_sym("noguard"), al_sym("noreturn")),
+    sexp(al_sym("tailcall"), "rt_fatal_str_ex", al_sym("msg"), int64_t{0})
   ), sexp(
     al_sym("routine"),
     "rt_fatal_str_plain",
@@ -1268,18 +1281,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     al_sym("->"),
     nullptr,
     sexp(al_sym("attrs"), al_sym("noguard"), al_sym("noreturn")),
-    sexp(al_sym("call-void"), "rt_restore_heap_regs"),
-    sexp(
-      al_sym("call-void"),
-      "rt_write_cstr",
-      int64_t{2},
-      sexp(al_sym("data"), "rt_d_err_pfx")
-    ),
-    sexp(al_sym("call-void"), "rt_write_cstr", int64_t{2}, al_sym("msg")),
-    sexp(al_sym("call-void"), "rt_fatal_nl", al_sym("msg")),
-    sexp(al_sym("call-void"), "rt_print_backtrace"),
-    sexp(al_sym("sys-void"), al_sym("exit_group"), int64_t{1}),
-    sexp(al_sym("ret"))
+    sexp(al_sym("tailcall"), "rt_fatal_str_ex", al_sym("msg"), int64_t{0})
   ), sexp(
     al_sym("routine"),
     "rt_freeze_noop",
@@ -1562,6 +1564,8 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       sexp(al_sym("routine"), "rt_err_user", "rt_d_msg_user"),
       sexp(al_sym("routine"), "rt_err_type", "rt_d_msg_type"),
       sexp(al_sym("routine"), "rt_err_type_val", al_sym("val"), "rt_err_type"),
+      sexp(al_sym("routine"), "rt_err_match_arity", "rt_d_msg_match_arity"),
+      sexp(al_sym("routine"), "rt_err_match_fail", "rt_d_msg_match_fail"),
       sexp(al_sym("routine"), "rt_err_not_str_val", al_sym("val"), "rt_err_not_str"),
       sexp(al_sym("routine"), "rt_err_not_num_val", al_sym("val"), "rt_err_not_num"),
       sexp(al_sym("routine"), "rt_err_i64raw_ovf", "rt_d_msg_i64raw_ovf")

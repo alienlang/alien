@@ -7194,6 +7194,71 @@ private fun xavA64NegSaOcBcsFtCases(cStr: List<Any?>): List<Any?> {
                 null
             ),
             "forbidden store through static code/data label address x0"
+        ),
+        listOf(
+            "a64-neg-s7-err-val-fp",
+            true,
+            xavA64Dump(
+                "xfn_s7_a64_errv",
+                listOf(
+                    listOf("lbl", "xfn_s7_a64_errv"),
+                    listOf("stp-pre", 29L, 30L, 31L, -2L),
+                    listOf("mov-rr", 29L, 31L),
+                    listOf("mov-rr", 0L, 29L),
+                    listOf("bl", "rt_err_val"),
+                    listOf("brk", 0L)
+                )
+            ),
+            "frame/stack/TC pointer"
+        ),
+        listOf(
+            "a64-neg-s7-err-val-forged-imm",
+            true,
+            xavA64Dump(
+                "xfn_s7_a64_errv_imm",
+                listOf(
+                    listOf("lbl", "xfn_s7_a64_errv_imm"),
+                    listOf("stp-pre", 29L, 30L, 31L, -2L),
+                    listOf("mov-rr", 29L, 31L),
+                    listOf("movz", 0L, 4098L, 0L),
+                    listOf("bl", "rt_err_val"),
+                    listOf("brk", 0L)
+                )
+            ),
+            "forged"
+        ),
+        listOf(
+            "a64-neg-s7-err-val-tail-raw",
+            true,
+            xavA64Dump(
+                "xfn_s7_a64_errv_tail",
+                listOf(
+                    listOf("lbl", "xfn_s7_a64_errv_tail"),
+                    listOf("stp-pre", 29L, 30L, 31L, -2L),
+                    listOf("mov-rr", 29L, 31L),
+                    listOf("add-i", 0L, 0L, 2L),
+                    listOf("mov-rr", 31L, 29L),
+                    listOf("ldp-post", 29L, 30L, 31L, 2L),
+                    listOf("b", "rt_err_val")
+                )
+            ),
+            "raw/forged"
+        ),
+        listOf(
+            "a64-neg-s7-err-val-imm-3",
+            true,
+            xavA64Dump(
+                "xfn_s7_a64_errv_imm3",
+                listOf(
+                    listOf("lbl", "xfn_s7_a64_errv_imm3"),
+                    listOf("stp-pre", 29L, 30L, 31L, -2L),
+                    listOf("mov-rr", 29L, 31L),
+                    listOf("movz", 0L, 3L, 0L),
+                    listOf("bl", "rt_err_val"),
+                    listOf("brk", 0L)
+                )
+            ),
+            "forged"
         )
     )
 }

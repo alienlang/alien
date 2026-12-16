@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 84 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 86 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -15,6 +15,7 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -688,30 +689,15 @@ fn xa_be_x64_os_da_inst_p(ins: Val) -> Val {
     }
 }
 
-/// True when any successor in `ss` of block `b` (RPO number `rb`) forms an irreducible retreating edge.
+/// True when any block in `blocks[b..nb)` has a retreating CFG edge (scanning body `h.case`/`h.catch.enter` when `scan-p`).
 // local
-fn xa_be_x64_os_da_irred_s(ss: Val, b: Val, rb: Val, rn: Val, idom: Val) -> Val {
-    if ss.is_none() {
+fn xa_air_os_da_has_retreat_p(blocks: Val, b: i64, nb: i64, blkidx: Val, scan_p: Val) -> Val {
+    if (b >= nb) {
         None
-    } else if al_truthy(&({
-        let rs = rn.get(head(ss));
-        ((!rs.is_none()) && ((rs <= rb) && (!(al_truthy(&(xa_air_v_dom_p(head(ss), b, idom)))))))
-    })) {
+    } else if al_truthy(&(xa_air_opt_licm_any_le_p(xa_air_opt_blk_succs_opt(al_vec_ref(blocks, b), blkidx, scan_p), b))) {
         true
     } else {
-        xa_be_x64_os_da_irred_s(tail(ss), b, rb, rn, idom)
-    }
-}
-
-/// True when any reachable block in `rpo` has a non-dominating retreating edge (irreducible cycle).
-// local
-fn xa_be_x64_os_da_irred_p(rpo: Val, blks: Val, blkidx: Val, rn: Val, idom: Val) -> Val {
-    if rpo.is_none() {
-        None
-    } else if al_truthy(&(xa_be_x64_os_da_irred_s(xa_air_opt_blk_succs_opt(al_vec_ref(blks, head(rpo)), blkidx, None), head(rpo), rn.get(head(rpo)), rn, idom))) {
-        true
-    } else {
-        xa_be_x64_os_da_irred_p(tail(rpo), blks, blkidx, rn, idom)
+        xa_air_os_da_has_retreat_p(blocks, al_wrap((b + 1)), nb, blkidx, scan_p)
     }
 }
 
@@ -725,14 +711,109 @@ fn xa_be_x64_os_da_union(ks: Val, acc: Val) -> Val {
     }
 }
 
-/// Compute the union of all natural loop bodies using a fresh visited map per header.
+/// Clear `onstk[w] = 0` for all nodes `w` on Tarjan stack `tstk` down through `u`, returning updated `!i64-vec`.
 // local
-fn xa_be_x64_os_da_loop_set(hdrs: Val, hm: Val, preds_m: Val, rn: Val, acc: Val) -> Val {
-    if hdrs.is_none() {
-        acc
+// !unique: onstk: !i64-vec, -> !i64-vec
+fn xa_air_os_da_scc_clr_onstk(u: Val, tstk: Val, onstk: Vec<i64>) -> Vec<i64> {
+    let w = head(tstk);
+    let os1: Vec<i64> = i64_vec_set(onstk, w, 0); // !unique
+    if (w == u) {
+        os1
     } else {
-        let body = xa_air_opt_licm_body_wl(hm.get(head(hdrs)), map_put(HashMap::new(), head(hdrs), true), preds_m, rn);
-        xa_be_x64_os_da_loop_set(tail(hdrs), hm, preds_m, rn, xa_be_x64_os_da_union(map_keys(body), acc))
+        xa_air_os_da_scc_clr_onstk(u, tail(tstk), os1)
+    }
+}
+
+/// Pop Tarjan stack `tstk` through `u`, returning `(cons rest-tstk cycle-members-or-nil)` (`sz >= 2`).
+// local
+fn xa_air_os_da_scc_pop(u: Val, tstk: Val, comp: Val, sz: Val) -> Val {
+    let w = head(tstk);
+    let ts1 = tail(tstk);
+    let c1 = cons(w, comp);
+    let s1 = al_wrap((sz + 1));
+    if (w == u) {
+        cons(ts1, (if (s1 >= 2) { c1 } else { None }))
+    } else {
+        xa_air_os_da_scc_pop(u, ts1, c1, s1)
+    }
+}
+
+/// Iterative Tarjan SCC DFS over `blocks[0..nb)` using complete `xa-air-opt-blk-succs-opt` edges (covering `switch`,
+/// `h.case`, and `h.catch.enter`); marks every block on any cycle (SCC size >= 2 or self-loop) in `lset` in O(B+E).
+// local
+// !unique: disc: !i64-vec, low: !i64-vec, onstk: !i64-vec
+fn xa_air_os_da_scc_dfs(blocks: Val, nb: Val, blkidx: Val, scan_p: Val, dfs: Val, tstk: Val, disc: Vec<i64>, low: Vec<i64>, onstk: Vec<i64>, timer: Val, lset: Val, next_r: Val) -> Val {
+    if dfs.is_none() {
+        if (next_r >= nb) {
+            lset
+        } else if (al_vec_ref(disc, next_r) >= 0) {
+            xa_air_os_da_scc_dfs(blocks, nb, blkidx, scan_p, None, tstk, disc, low, onstk, timer, lset, al_wrap((next_r + 1)))
+        } else {
+            let d1: Vec<i64> = i64_vec_set(disc, next_r, timer); // !unique
+            let l1: Vec<i64> = i64_vec_set(low, next_r, timer); // !unique
+            let o1: Vec<i64> = i64_vec_set(onstk, next_r, 1); // !unique
+            let ss = xa_air_opt_blk_succs_opt(al_vec_ref(blocks, next_r), blkidx, scan_p);
+            xa_air_os_da_scc_dfs(blocks, nb, blkidx, scan_p, vec![cons(next_r, ss)], cons(next_r, tstk), d1, l1, o1, al_wrap((timer + 1)), lset, al_wrap((next_r + 1)))
+        }
+    } else {
+        let fr = head(dfs);
+        let u = head(fr);
+        let ss = tail(fr);
+        if ss.is_none() {
+            let du = al_vec_ref(disc, u);
+            let lu = al_vec_ref(low, u);
+            let dfs1 = tail(dfs);
+            let low1: Vec<i64> = if dfs1.is_none() {
+                low
+            } else {
+                {
+                    let p = head(head(dfs1));
+                    let lp = al_vec_ref(low, p);
+                    if (lu < lp) {
+                        i64_vec_set(low, p, lu)
+                    } else {
+                        low
+                    }
+                }
+            }; // !unique
+            if (lu == du) {
+                let o1: Vec<i64> = xa_air_os_da_scc_clr_onstk(u, tstk, onstk); // !unique
+                let pr = xa_air_os_da_scc_pop(u, tstk, None, 0);
+                let ls1 = (if tail(pr).is_none() { lset } else { xa_be_x64_os_da_union(tail(pr), lset) });
+                xa_air_os_da_scc_dfs(blocks, nb, blkidx, scan_p, dfs1, head(pr), disc, low1, o1, timer, ls1, next_r)
+            } else {
+                xa_air_os_da_scc_dfs(blocks, nb, blkidx, scan_p, dfs1, tstk, disc, low1, onstk, timer, lset, next_r)
+            }
+        } else {
+            let v = head(ss);
+            let ss1 = tail(ss);
+            let ls1 = (if (v == u) { map_put(lset, u, true) } else { lset });
+            let dv = al_vec_ref(disc, v);
+            if (dv < 0) {
+                let d1: Vec<i64> = i64_vec_set(disc, v, timer); // !unique
+                let l1: Vec<i64> = i64_vec_set(low, v, timer); // !unique
+                let o1: Vec<i64> = i64_vec_set(onstk, v, 1); // !unique
+                let vss = xa_air_opt_blk_succs_opt(al_vec_ref(blocks, v), blkidx, scan_p);
+                xa_air_os_da_scc_dfs(blocks, nb, blkidx, scan_p, cons(cons(v, vss), cons(cons(u, ss1), tail(dfs))), cons(v, tstk), d1, l1, o1, al_wrap((timer + 1)), ls1, next_r)
+            } else if (al_vec_ref(onstk, v) == 1) {
+                let lu = al_vec_ref(low, u);
+                let l1: Vec<i64> = (if (dv < lu) { i64_vec_set(low, u, dv) } else { low }); // !unique
+                xa_air_os_da_scc_dfs(blocks, nb, blkidx, scan_p, cons(cons(u, ss1), tail(dfs)), tstk, disc, l1, onstk, timer, ls1, next_r)
+            } else {
+                xa_air_os_da_scc_dfs(blocks, nb, blkidx, scan_p, cons(cons(u, ss1), tail(dfs)), tstk, disc, low, onstk, timer, ls1, next_r)
+            }
+        }
+    }
+}
+
+/// Shared `-Os` loop-block set for `alloc-direct` (AArch64 and x86-64): walks `switch`, `h.case`, and `h.catch.enter`
+/// edges via O(B+E) iterative Tarjan SCC so nested, `h.case`, and irreducible cycles are all classified accurately.
+pub fn xa_air_os_da_loop_set_ex(blocks: Val, nb: Val, blkidx: Val) -> Val {
+    let scan_p = al_or(xa_air_opt_has_handler_p(blocks, 0, nb), || xa_air_opt_l_ic_has_hcase_p(blocks, 0, nb));
+    if (!(al_truthy(&(xa_air_os_da_has_retreat_p(blocks, 0, nb, blkidx, scan_p))))) {
+        HashMap::new()
+    } else {
+        xa_air_os_da_scc_dfs(blocks, nb, blkidx, scan_p, None, None, vec![-1; (nb) as usize], vec![0; (nb) as usize], vec![0; (nb) as usize], 0, HashMap::new(), 0)
     }
 }
 
@@ -793,7 +874,7 @@ fn xa_be_x64_os_da_rw_blks(blks: Val, i: i64, nb: i64, lset: Val, acc: Val, chg:
 }
 
 /// Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under x86-64 `-Os`
-/// (bails on handlers, `h.case`, or irreducible cycles).
+/// (walks `switch`, `h.case`, and `h.catch.enter` edges; bails only on irreducible cycles).
 pub fn xa_be_x64_mark_os_direct_allocs(fn_: Val) -> Val {
     let at = xa_air_fn_attrs(fn_);
     let blocks = xa_air_fn_blocks(fn_);
@@ -805,27 +886,7 @@ pub fn xa_be_x64_mark_os_direct_allocs(fn_: Val) -> Val {
         al_truthy(&(xa_air_v_has_attr_p(at, "isr")))) {
         fn_
     } else {
-        let lset = if (!(al_truthy(&(xa_air_opt_licm_has_retreat_p(blocks, 0, nb, blkidx))))) {
-            HashMap::new()
-        } else {
-            if (al_truthy(&(xa_air_opt_has_handler_p(blocks, 0, nb))) ||
-                    al_truthy(&(xa_air_opt_rpo_has_hcase_p(xa_air_opt_licm_iota(0, nb, None), blocks)))) {
-                None
-            } else {
-                {
-                    let pri = xa_air_opt_blks_pri(blocks, blkidx);
-                    let rpo = nth(1, pri);
-                    let idom = nth(2, pri);
-                    let rn = xa_air_opt_build_rpo_num(rpo, 0, HashMap::new());
-                    let hm = xa_air_opt_licm_backedges(rpo, blocks, blkidx, idom, HashMap::new());
-                    if al_truthy(&(xa_be_x64_os_da_irred_p(rpo, blocks, blkidx, rn, idom))) {
-                        None
-                    } else {
-                        xa_be_x64_os_da_loop_set(map_keys(hm), hm, nth(0, pri), rn, HashMap::new())
-                    }
-                }
-            }
-        };
+        let lset = xa_air_os_da_loop_set_ex(blocks, nb, blkidx);
         if lset.is_none() {
             fn_
         } else {

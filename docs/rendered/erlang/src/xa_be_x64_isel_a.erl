@@ -3028,6 +3028,8 @@ xa_be_x64_zero_arg_trap_p(Tgt) ->
             (Tgt =:= "rt_err_i64raw_ovf") orelse
             (Tgt =:= "rt_sb_cap_err") orelse
             (Tgt =:= "rt_sb_stack_err") orelse
+            (Tgt =:= "rt_err_match_arity") orelse
+            (Tgt =:= "rt_err_match_fail") orelse
             (Tgt =:= "rt_sandbox_fuel_err") orelse
             (Tgt =:= "rt_gc_oom"))).
 

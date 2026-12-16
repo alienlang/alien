@@ -835,6 +835,7 @@ private fun xaBeWasmDietSymCore(embP: Any?): Any? {
 
 // Compact single-threaded Wasm32 symbol string/range entrypoints and startup blob initializers.
 private fun xaBeWasmDietSymRoutines(hasCstrNum: Any?, embP: Any?): Any? {
+    val bmask = if (embP != null) 511L else 16383L
     val tail = listOf(
         listOf(
             "routine",
@@ -1023,25 +1024,144 @@ private fun xaBeWasmDietSymRoutines(hasCstrNum: Any?, embP: Any?): Any? {
             null,
             listOf(
                 "let",
-                listOf(listOf("i", "i64", 0L), listOf("p", "i64", "blob")),
+                listOf(listOf("i", "i64", 0L), listOf("p", "i64", "blob"), listOf("tot", "i64", 0L)),
                 listOf(
                     "while",
                     listOf("<", "i", "cnt"),
                     listOf(
-                        "let*",
+                        "let",
+                        listOf(listOf("n", "i64", listOf("zext", "i64", listOf("load", "i32", listOf("i64->ptr", "p"), 0L)))),
                         listOf(
-                            listOf("n", "i64", listOf("zext", "i64", listOf("load", "i32", listOf("i64->ptr", "p"), 0L))),
-                            listOf("sv", "val", listOf("call", "rt_intern_buf_ptr", listOf("+", "p", 4L), "n"))
-                        ),
-                        listOf(
-                            "store",
-                            "val",
-                            listOf("i64->ptr", listOf("+", "slots", listOf("shl", "i", 3L))),
-                            0L,
-                            "sv"
+                            "set!",
+                            "tot",
+                            listOf("+", "tot", listOf("+", 32L, listOf("and", listOf("+", "n", 24L), -8L)))
                         ),
                         listOf("set!", "p", listOf("+", listOf("+", "p", 4L), "n")),
                         listOf("set!", "i", listOf("+", "i", 1L))
+                    )
+                ),
+                listOf("if", listOf("<=", "tot", 0L), listOf("ret")),
+                listOf(
+                    "let",
+                    listOf(listOf("cur", "i64", listOf("sys", "mmap", 0L, "tot", 3L, 34L, -1L, 0L))),
+                    listOf(
+                        "if",
+                        listOf("or", listOf("<=", "cur", 0L), listOf("u>", "cur", -4096L)),
+                        listOf("call-void", "rt_pal_exit", 1L)
+                    ),
+                    listOf("set!", "i", 0L),
+                    listOf("set!", "p", "blob"),
+                    listOf(
+                        "while",
+                        listOf("<", "i", "cnt"),
+                        listOf(
+                            "let*",
+                            listOf(
+                                listOf("n", "i64", listOf("zext", "i64", listOf("load", "i32", listOf("i64->ptr", "p"), 0L))),
+                                listOf("src", "i64", listOf("+", "p", 4L))
+                            ),
+                            listOf(
+                                "if",
+                                listOf(
+                                    "and",
+                                    listOf("==", "n", 1L),
+                                    listOf(
+                                        "==",
+                                        listOf("or", listOf("zext", "i64", listOf("load", "i8", listOf("i64->ptr", "src"), 0L)), 32L),
+                                        116L
+                                    )
+                                ),
+                                listOf(
+                                    "store",
+                                    "val",
+                                    listOf("i64->ptr", listOf("+", "slots", listOf("shl", "i", 3L))),
+                                    0L,
+                                    listOf("load", "val", listOf("i64->ptr", listOf("sym-addr", "rt_val_t")), 0L)
+                                ),
+                                listOf(
+                                    "let",
+                                    listOf(
+                                        listOf("h", "i64", listOf("call", "rt_wasm_sym_hash", "src", "n")),
+                                        listOf(
+                                            "nm",
+                                            "val",
+                                            listOf("load", "val", listOf("i64->ptr", listOf("sym-addr", "rt_val_empty_str")), 0L)
+                                        )
+                                    ),
+                                    listOf(
+                                        "if",
+                                        listOf(">", "n", 0L),
+                                        listOf(
+                                            "let",
+                                            listOf(
+                                                listOf("st_sz", "i64", listOf("and", listOf("+", "n", 24L), -8L)),
+                                                listOf("sp", "ptr", listOf("i64->ptr", "cur")),
+                                                listOf("k", "i64", 0L)
+                                            ),
+                                            listOf("store", "i64", "sp", 0L, listOf("or", listOf("shl", "st_sz", 8L), 16L)),
+                                            listOf("store", "i64", "sp", 8L, "n"),
+                                            listOf(
+                                                "while",
+                                                listOf("<", "k", "n"),
+                                                listOf(
+                                                    "let*",
+                                                    listOf(
+                                                        listOf("c0", "i64", listOf("zext", "i64", listOf("load", "i8", listOf("i64->ptr", "src"), "k"))),
+                                                        listOf(
+                                                            "c",
+                                                            "i64",
+                                                            listOf(
+                                                                "if",
+                                                                listOf("and", listOf(">=", "c0", 65L), listOf("<=", "c0", 90L)),
+                                                                listOf("+", "c0", 32L),
+                                                                "c0"
+                                                            )
+                                                        )
+                                                    ),
+                                                    listOf("store", "i8", "sp", listOf("+", 16L, "k"), listOf("trunc", "i8", "c")),
+                                                    listOf("set!", "k", listOf("+", "k", 1L))
+                                                )
+                                            ),
+                                            listOf("store", "i8", "sp", listOf("+", 16L, "n"), listOf("trunc", "i8", 0L)),
+                                            listOf("set!", "nm", listOf("i64->val", listOf("or", "cur", 2L))),
+                                            listOf("set!", "cur", listOf("+", "cur", "st_sz"))
+                                        )
+                                    ),
+                                    listOf(
+                                        "let*",
+                                        listOf(
+                                            listOf("sym_p", "i64", "cur"),
+                                            listOf("yp", "ptr", listOf("i64->ptr", "sym_p")),
+                                            listOf(
+                                                "slot_a",
+                                                "i64",
+                                                listOf(
+                                                    "+",
+                                                    listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_sym_buckets")), 0L),
+                                                    listOf("shl", listOf("and", "h", bmask), 3L)
+                                                )
+                                            ),
+                                            listOf("head", "i64", listOf("load", "i64", listOf("i64->ptr", "slot_a"), 0L))
+                                        ),
+                                        listOf("set!", "cur", listOf("+", "cur", 32L)),
+                                        listOf("store", "i64", "yp", 0L, 8216L),
+                                        listOf("store", "val", "yp", 8L, "nm"),
+                                        listOf("store", "i64", "yp", 16L, "h"),
+                                        listOf("store", "i64", "yp", 24L, "head"),
+                                        listOf("store", "i64", listOf("i64->ptr", "slot_a"), 0L, "sym_p"),
+                                        listOf(
+                                            "store",
+                                            "val",
+                                            listOf("i64->ptr", listOf("+", "slots", listOf("shl", "i", 3L))),
+                                            0L,
+                                            listOf("i64->val", listOf("or", "sym_p", 3L))
+                                        )
+                                    )
+                                )
+                            ),
+                            listOf("set!", "p", listOf("+", "src", "n")),
+                            listOf("set!", "i", listOf("+", "i", 1L))
+                        )
                     )
                 )
             )
@@ -1093,6 +1213,7 @@ private fun xaBeWasmDietSymRoutines(hasCstrNum: Any?, embP: Any?): Any? {
 // skips unused nursery mmap when `uses-heap` is nil, and skips high-TC (>4 KiB) FFI slots in compact-TC / MCU mode.
 private fun xaBeWasmDietInitTcRoutine(usesSyms: Any?, usesHeap: Any?, cmemP: Any?, embP: Any?): Any? {
     val sbSz = if (embP != null) 4096L else 135168L
+    val bmask = if (embP != null) 511L else 16383L
     return xaAppendFast(
         listOf(
             "routine",
@@ -1181,23 +1302,47 @@ private fun xaBeWasmDietInitTcRoutine(usesSyms: Any?, usesHeap: Any?, cmemP: Any
                                 listOf("or", listOf("<=", "tab", 0L), listOf("u>", "tab", -4096L)),
                                 listOf("call-void", "rt_pal_exit", 1L)
                             ),
-                            listOf("store", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_sym_buckets")), 0L, "tab")
-                        ),
-                        listOf(
-                            "let",
+                            listOf("store", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_sym_buckets")), 0L, "tab"),
                             listOf(
+                                "let*",
                                 listOf(
-                                    "tv",
-                                    "val",
                                     listOf(
-                                        "call",
-                                        "rt_intern_buf_ptr",
-                                        listOf("+", listOf("sym-addr", "rt_wasm_static_str_t"), 16L),
-                                        1L
-                                    )
+                                        "h",
+                                        "i64",
+                                        listOf(
+                                            "call",
+                                            "rt_wasm_sym_hash",
+                                            listOf("+", listOf("sym-addr", "rt_wasm_static_str_t"), 16L),
+                                            1L
+                                        )
+                                    ),
+                                    listOf("st", "ptr", listOf("i64->ptr", listOf("sym-addr", "rt_wasm_static_sym_t")))
+                                ),
+                                listOf("store", "i64", "st", 0L, 8216L),
+                                listOf(
+                                    "store",
+                                    "val",
+                                    "st",
+                                    8L,
+                                    listOf("i64->val", listOf("+", listOf("sym-addr", "rt_wasm_static_str_t"), 2L))
+                                ),
+                                listOf("store", "i64", "st", 16L, "h"),
+                                listOf("store", "i64", "st", 24L, 0L),
+                                listOf(
+                                    "store",
+                                    "i64",
+                                    listOf("i64->ptr", listOf("+", "tab", listOf("shl", listOf("and", "h", bmask), 3L))),
+                                    0L,
+                                    listOf("ptr->i64", "st")
+                                ),
+                                listOf(
+                                    "store",
+                                    "i64",
+                                    listOf("i64->ptr", listOf("sym-addr", "rt_val_t")),
+                                    0L,
+                                    listOf("+", listOf("ptr->i64", "st"), 3L)
                                 )
-                            ),
-                            listOf("store", "val", listOf("i64->ptr", listOf("sym-addr", "rt_val_t")), 0L, "tv")
+                            )
                         )
                     )
                 } else {
@@ -1610,6 +1755,35 @@ private fun xaBeWasmDietErrorRoutines(): Any? {
             listOf("call-void", "rt_restore_heap_regs"),
             listOf("call-void", "rt_write_cstr", 2L, listOf("data", "rt_d_err_pfx")),
             listOf("call-void", "rt_write_cstr", 2L, "msg"),
+            listOf("call-void", "rt_write_cstr", 2L, listOf("data", "rt_d_nl")),
+            listOf("sys-void", "exit_group", 1L),
+            listOf("ret")
+        ),
+        listOf(
+            "routine",
+            "rt_err_val",
+            listOf(listOf("a", "val")),
+            "->",
+            null,
+            listOf("attrs", "noguard", "noreturn"),
+            listOf("call-void", "rt_restore_heap_regs"),
+            listOf("call-void", "rt_write_cstr", 2L, listOf("data", "rt_d_err_pfx")),
+            listOf(
+                "let",
+                listOf(
+                    listOf(
+                        "s",
+                        "val",
+                        listOf(
+                            "if",
+                            listOf("==", listOf("and", listOf("val->i64", "a"), 7L), 2L),
+                            "a",
+                            listOf("call", "rt_b_format_sexp", "a")
+                        )
+                    )
+                ),
+                listOf("call-void", "rt_write_cstr", 2L, "s")
+            ),
             listOf("call-void", "rt_write_cstr", 2L, listOf("data", "rt_d_nl")),
             listOf("sys-void", "exit_group", 1L),
             listOf("ret")
@@ -7805,7 +7979,11 @@ private fun xaBeWasmRootBlks(blks: Any?, bi: Any?, nb: Any?, dm: Any?, acc: Any?
                     Pair(run {
                         when {
                             k == "user" -> {
-                                "rt_b_error"
+                                if (xaListLen(targs) == 2L) {
+                                    "rt_err_val"
+                                } else {
+                                    "rt_b_error"
+                                }
                             }
                             k == "user_str" -> {
                                 "rt_wasm_error_str"

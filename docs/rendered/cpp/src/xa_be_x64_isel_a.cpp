@@ -3658,6 +3658,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_equal(tgt, "rt_err_i64raw_ovf") ||
       al_equal(tgt, "rt_sb_cap_err") ||
       al_equal(tgt, "rt_sb_stack_err") ||
+      al_equal(tgt, "rt_err_match_arity") ||
+      al_equal(tgt, "rt_err_match_fail") ||
       al_equal(tgt, "rt_sandbox_fuel_err") ||
       al_equal(tgt, "rt_gc_oom")));
 }

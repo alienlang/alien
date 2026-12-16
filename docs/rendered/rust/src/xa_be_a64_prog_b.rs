@@ -1692,10 +1692,11 @@ pub fn xa_be_a64_compile_jit_from_cmod(cmod0: Val, symalist: Val, jitvbase: Val)
     let ipr = xa_be_a64_init_program_ir_as("xa_init_program", None, cmod0c, top_fn, fn_lbl_map);
     let modf = head(ipr);
     let init_ir = tail(ipr);
-    let code_forms = reverse(xa_air_rt_pal_concat_rev(top_irs, xa_rev_prepend(init_ir, xa_air_rt_pal_concat_rev(u_irs, None))));
-    let udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(modf), None);
+    let code_forms0 = reverse(xa_air_rt_pal_concat_rev(top_irs, xa_rev_prepend(init_ir, xa_air_rt_pal_concat_rev(u_irs, None))));
+    let udata0 = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(modf), None);
     let ext_tbl = xa_o2_fwd_alist_to_map(symalist, HashMap::new());
-    xa_be_a64_emit_jit(code_forms, udata, ext_tbl, jitvbase)
+    let bp = xa_be_a64_jit_boot_trap_patch(code_forms0, udata0, ext_tbl);
+    xa_be_a64_emit_jit(head(bp), tail(bp), ext_tbl, jitvbase)
 }
 
 /// Compile raw Alien AST forms (with macro/std expansion and type inference) into an in-process AArch64 JIT image.

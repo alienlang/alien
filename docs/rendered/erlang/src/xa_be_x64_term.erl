@@ -2435,6 +2435,8 @@ xa_be_x64_trap_label(Kind) ->
         "stack" -> "rt_sb_stack_err";
         "fuel" -> "rt_sandbox_fuel_err";
         "oom" -> "rt_gc_oom";
+        "match_arity" -> "rt_err_match_arity";
+        "match_fail" -> "rt_err_match_fail";
         _ -> "rt_err_type"
     end.
 
@@ -2694,40 +2696,12 @@ xa_be_x64_lower_term_trap(Bid, Args, AirFn, LocMap, Vmap, Fr, DataMap, St) ->
             St
         );
         false -> case (Kind =:= "user") of
-            true -> Targs = al_cdr(Args),
-            Argc = xa_list_len(Targs),
-            St1 = xa_be_x64_stage_argv_loop(Targs, 0, Argc, Fr, LocMap, Vmap, DataMap, St),
-            St2 = case ((Argc > 0) andalso
-                al_truthy(xa_be_x64_fr_counted_p(Fr)) andalso
-                al_truthy(xa_cmod_o2_p(al_nth(2, St1))) andalso
-                (xa_be_x64_fr_n_tot(Fr) =< 50) andalso
-                al_truthy(begin
-                    Fblks = xa_air_fn_blocks(AirFn),
-                    (not al_truthy(xa_air_ra_blocks_have_handler_p(Fblks, 0, xa_air_v_nblks(Fblks))))
-                end)) of
-                true ->
-                    xa_be_x64_emit_nil_gc_range(
-                        xa_list_len(xa_be_x64_fr_saved_roots(Fr)),
-                        xa_be_x64_fr_stage_start(Fr),
-                        St1
-                    );
-                false -> St1
-            end,
-            _Th1 = St2,
-            _Th2 = xa_be_x64_emit([4, 7, Argc], _Th1),
-            _Th3 = xa_be_x64_emit(
-                case (Argc =:= 0) of
-                    true -> [4, 6, 0];
-                    false -> [14, 6, 5, xa_be_x64_stage_argv_off(Fr, Argc)]
-                end,
-                _Th2
-            ),
-            xa_be_x64_emit_trap_call("rt_b_error", Fr, _Th3);
+            true -> xa_be_x64_lower_term_trap_user(al_cdr(Args), AirFn, LocMap, Vmap, Fr, DataMap, St);
             false -> case ((Kind =:= "i64") andalso al_pairp(al_cdr(Args))) of
-                true -> _Th1_1 = St,
-                _Th2_1 = xa_be_x64_load_op_gpr(al_nth(1, Args), 7, LocMap, Vmap, Fr, nil, DataMap, _Th1_1),
-                _Th3_1 = xa_be_x64_emit([1, 6, 7], _Th2_1),
-                xa_be_x64_emit_trap_call(xa_be_x64_trap_label(Kind), Fr, _Th3_1);
+                true -> _Th1 = St,
+                _Th2 = xa_be_x64_load_op_gpr(al_nth(1, Args), 7, LocMap, Vmap, Fr, nil, DataMap, _Th1),
+                _Th3 = xa_be_x64_emit([1, 6, 7], _Th2),
+                xa_be_x64_emit_trap_call(xa_be_x64_trap_label(Kind), Fr, _Th3);
                 false -> xa_be_x64_emit_trap_call(xa_be_x64_trap_label(Kind), Fr, St)
             end
         end

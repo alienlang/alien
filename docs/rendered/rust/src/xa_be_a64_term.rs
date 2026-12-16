@@ -1598,6 +1598,10 @@ pub fn xa_be_a64_trap_label(kind: Val) -> Val {
         "rt_sandbox_fuel_err"
     } else if (kind == "oom") {
         "rt_gc_oom"
+    } else if (kind == "match_arity") {
+        "rt_err_match_arity"
+    } else if (kind == "match_fail") {
+        "rt_err_match_fail"
     } else {
         "rt_err_type"
     }
@@ -1793,11 +1797,17 @@ fn xa_be_a64_lower_term_g2(st: Val, bid: Val, air_fn: Val, opstr: Val, args: Val
         } else if (kind == "user") {
             let targs = tail(args);
             let argc = xa_list_len(targs);
-            let __th_1 = st;
-            let __th_2 = xa_be_a64_stage_argv_loop(targs, 0, argc, fr, loc_map, vmap, data_map, __th_1);
-            let __th_3 = xa_be_a64_emit_imm64(0, argc, __th_2);
-            let __th_4 = xa_be_a64_emit_argv_ptr(1, argc, fr, __th_3);
-            xa_be_a64_emit_trap_call("rt_b_error", fr, __th_4)
+            if (argc == 1) {
+                let __th_1 = st;
+                let __th_2 = xa_be_a64_load_op_gpr(head(targs), 0, loc_map, vmap, fr, true, data_map, __th_1);
+                xa_be_a64_emit_trap_call("rt_err_val", fr, __th_2)
+            } else {
+                let __th_1 = st;
+                let __th_2 = xa_be_a64_stage_argv_loop(targs, 0, argc, fr, loc_map, vmap, data_map, __th_1);
+                let __th_3 = xa_be_a64_emit_imm64(0, argc, __th_2);
+                let __th_4 = xa_be_a64_emit_argv_ptr(1, argc, fr, __th_3);
+                xa_be_a64_emit_trap_call("rt_b_error", fr, __th_4)
+            }
         } else if ((kind == "i64") && pairp(tail(args))) {
             let __th_1 = st;
             let __th_2 = xa_be_a64_load_op_gpr(nth(1, args), 0, loc_map, vmap, fr, None, data_map, __th_1);

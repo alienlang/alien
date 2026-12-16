@@ -184,7 +184,15 @@ pub fn xa_be_wasm_data_const(lbl: Val, boxed: Val, fx: Val, mc: Val, acc: Val) -
     let dm = fx.get("dm");
     let entry = (if dm.is_none() { None } else { dm.get(lbl) });
     if entry.is_none() {
-        panic!("{}", concat("unsupported on wasm32: unresolved AIR data label ", lbl.to_string()));
+        if (lbl == "rt_d_msg_match_arity") {
+            xa_be_wasm_str_const("Match error: corrupted ADT arity", mc, acc)
+        } else if (lbl == "rt_d_msg_match_fail") {
+            xa_be_wasm_str_const("Match failure", mc, acc)
+        } else if (lbl == "rt_d_msg_type") {
+            xa_be_wasm_str_const("Runtime type error\n", mc, acc)
+        } else {
+            panic!("{}", concat("unsupported on wasm32: unresolved AIR data label ", lbl.to_string()));
+        }
     } else {
         let kind = nth(0, entry);
         let payload = nth(1, entry);
@@ -3854,7 +3862,7 @@ fn xa_be_wasm_pcp_sink_set(p_rev: Val, after: Val, np: Val, gcnt: Val, stub_m: V
 
 /// Single pass of extended post-coloring peepholes over forward `(loc/call/dbg/byte)` stream `xs`.
 // local
-fn xa_be_wasm_pcp_ext_pass(xs: Val, np: Val, gcnt: Val, stub_m: Val, cstk: Val, acc: Val, chg: Val) -> Val {
+fn xa_be_wasm_pcp_ext_pass(xs: Val, np: Val, gcnt: Val, stub_m: Val, compact_p: Val, cstk: Val, acc: Val, chg: Val) -> Val {
     if xs.is_none() {
         cons(acc, chg)
     } else {
@@ -3871,12 +3879,12 @@ fn xa_be_wasm_pcp_ext_pass(xs: Val, np: Val, gcnt: Val, stub_m: Val, cstk: Val, 
                     )
                 ) } else { None }) }) });
                 if (!m.is_none()) {
-                    xa_be_wasm_pcp_ext_pass(head(m), np, gcnt, stub_m, cstk, tail(m), true)
+                    xa_be_wasm_pcp_ext_pass(head(m), np, gcnt, stub_m, compact_p, cstk, tail(m), true)
                 } else {
-                    xa_be_wasm_pcp_ext_pass(tail(xs), np, gcnt, stub_m, cstk, cons(x, acc), chg)
+                    xa_be_wasm_pcp_ext_pass(tail(xs), np, gcnt, stub_m, compact_p, cstk, cons(x, acc), chg)
                 }
             } else {
-                xa_be_wasm_pcp_ext_pass(tail(xs), np, gcnt, stub_m, cstk, cons(x, acc), chg)
+                xa_be_wasm_pcp_ext_pass(tail(xs), np, gcnt, stub_m, compact_p, cstk, cons(x, acc), chg)
             }
         } else if ((x == 65) || (x == 66)) {
             let cp0 = xa_obj_wasm_pp_copy_imm(x, tail(xs), vec![x]);
@@ -3891,23 +3899,35 @@ fn xa_be_wasm_pcp_ext_pass(xs: Val, np: Val, gcnt: Val, stub_m: Val, cstk: Val, 
                 )
             );
             if (!m.is_none()) {
-                xa_be_wasm_pcp_ext_pass(head(m), np, gcnt, stub_m, cstk, tail(m), true)
+                xa_be_wasm_pcp_ext_pass(head(m), np, gcnt, stub_m, compact_p, cstk, tail(m), true)
             } else {
-                xa_be_wasm_pcp_ext_pass(head(cp0), np, gcnt, stub_m, cstk, xa_obj_wasm_bs(reverse(tail(cp0)), acc), chg)
+                xa_be_wasm_pcp_ext_pass(head(cp0), np, gcnt, stub_m, compact_p, cstk, xa_obj_wasm_bs(reverse(tail(cp0)), acc), chg)
             }
         } else if (x == 69) {
             let m = xa_be_wasm_pcp_eqz(tail(xs), cstk, acc);
             if (!m.is_none()) {
-                xa_be_wasm_pcp_ext_pass(head(m), np, gcnt, stub_m, cstk, tail(m), true)
+                xa_be_wasm_pcp_ext_pass(head(m), np, gcnt, stub_m, compact_p, cstk, tail(m), true)
             } else {
-                xa_be_wasm_pcp_ext_pass(tail(xs), np, gcnt, stub_m, cstk, cons(69, acc), chg)
+                xa_be_wasm_pcp_ext_pass(tail(xs), np, gcnt, stub_m, compact_p, cstk, cons(69, acc), chg)
             }
         } else if (x == 167) {
             let m = xa_be_wasm_peep_wrap_ext(tail(xs), acc);
             if (!m.is_none()) {
-                xa_be_wasm_pcp_ext_pass(nth(0, m), np, gcnt, stub_m, cstk, nth(2, m), true)
+                xa_be_wasm_pcp_ext_pass(nth(0, m), np, gcnt, stub_m, compact_p, cstk, nth(2, m), true)
             } else {
-                xa_be_wasm_pcp_ext_pass(tail(xs), np, gcnt, stub_m, cstk, cons(167, acc), chg)
+                xa_be_wasm_pcp_ext_pass(tail(xs), np, gcnt, stub_m, compact_p, cstk, cons(167, acc), chg)
+            }
+        } else if (al_truthy(&(compact_p)) &&
+            (x == 15) &&
+            cstk.is_none() &&
+            (xa_be_wasm_pcp_next(tail(xs), None)).is_none()) {
+            xa_be_wasm_pcp_ext_pass(tail(xs), np, gcnt, stub_m, compact_p, cstk, acc, true)
+        } else if (x == 5) {
+            let nx = (if (pairp(cstk) && (head(cstk) == 3)) { xa_be_wasm_pcp_next(tail(xs), None) } else { None });
+            if ((!nx.is_none()) && (!pairp(head(head(nx)))) && (head(head(nx)) == 11)) {
+                xa_be_wasm_pcp_ext_pass(head(nx), np, gcnt, stub_m, compact_p, cstk, xa_obj_wasm_bs(reverse(tail(nx)), acc), true)
+            } else {
+                xa_be_wasm_pcp_ext_pass(tail(xs), np, gcnt, stub_m, compact_p, cstk, cons(5, acc), chg)
             }
         } else {
             let cp = xa_obj_wasm_pp_copy_imm(x, tail(xs), cons(x, acc));
@@ -3917,31 +3937,34 @@ fn xa_be_wasm_pcp_ext_pass(xs: Val, np: Val, gcnt: Val, stub_m: Val, cstk: Val, 
             ) } else { (if (x == 3) { cons(
                 (if (pairp(tail(xs)) && (!pairp(head(tail(xs)))) && (head(tail(xs)) == 64)) { 1 } else { 2 }),
                 cstk
-            ) } else { (if ((x == 4) || (x == 6)) { cons(2, cstk) } else { (if ((x == 11) || (x == 24)) { (if pairp(cstk) { tail(cstk) } else { None }) } else { cstk }) }) }) });
-            xa_be_wasm_pcp_ext_pass(head(cp), np, gcnt, stub_m, cstk2, tail(cp), chg)
+            ) } else { (if (x == 4) { cons(
+                (if (pairp(tail(xs)) && (!pairp(head(tail(xs)))) && (head(tail(xs)) == 64)) { 3 } else { 2 }),
+                cstk
+            ) } else { (if (x == 6) { cons(2, cstk) } else { (if ((x == 11) || (x == 24)) { (if pairp(cstk) { tail(cstk) } else { None }) } else { cstk }) }) }) }) });
+            xa_be_wasm_pcp_ext_pass(head(cp), np, gcnt, stub_m, compact_p, cstk2, tail(cp), chg)
         }
     }
 }
 
 /// Fixpoint driver for extended post-coloring peepholes on reversed `crev`.
 // local
-fn xa_be_wasm_pcp_ext_fix(crev: Val, np: Val, stub_m: Val, fuel: Val) -> Val {
+fn xa_be_wasm_pcp_ext_fix(crev: Val, np: Val, stub_m: Val, compact_p: Val, fuel: Val) -> Val {
     if (fuel <= 0) {
         crev
     } else {
         let fwd = reverse(crev);
         let gcnt = xa_be_wasm_pcp_gcnt(fwd, HashMap::new());
-        let r = xa_be_wasm_pcp_ext_pass(fwd, np, gcnt, stub_m, None, None, None);
+        let r = xa_be_wasm_pcp_ext_pass(fwd, np, gcnt, stub_m, compact_p, None, None, None);
         if (!al_truthy(&(tail(r)))) {
             head(r)
         } else {
-            xa_be_wasm_pcp_ext_fix(xa_be_wasm_post_color_peep(head(r)), np, stub_m, al_wrap((fuel - 1)))
+            xa_be_wasm_pcp_ext_fix(xa_be_wasm_post_color_peep(head(r)), np, stub_m, compact_p, al_wrap((fuel - 1)))
         }
     }
 }
 
-/// Run extended post-coloring peepholes (tee-set-get, duplicate const/get stores, generalized spg, i64ne0) on `crev`.
-pub fn xa_be_wasm_pcp_ext(crev: Val, np: Val, stub_m: Val) -> Val {
-    xa_be_wasm_pcp_ext_fix(crev, np, stub_m, 4)
+/// Run extended post-coloring peepholes (tee-set-get, duplicate const/get stores, generalized spg, i64ne0, tail-ret) on `crev`.
+pub fn xa_be_wasm_pcp_ext(crev: Val, np: Val, stub_m: Val, compact_p: Val) -> Val {
+    xa_be_wasm_pcp_ext_fix(crev, np, stub_m, compact_p, 4)
 }
 

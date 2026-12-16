@@ -19,6 +19,7 @@
     ((equal tgt "rt_call_clo") 196)
     ((xav-rt-variadic-name-p tgt) 192)
     ((equal tgt "rt_unwind_return") 128)
+    ((or (equal tgt "rt_err_i64_val") (equal tgt "rt_err_val")) 128)
     ((xav-trap-label-p tgt) 0)
     ((equal tgt "rt_tail_guard") 4039)
     ((equal tgt "rt_tail_guard_chk") 2049)

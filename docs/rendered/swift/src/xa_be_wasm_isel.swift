@@ -190,7 +190,15 @@ func xaBeWasmDataConst(_ lbl: Any?, _ boxed: Any?, _ fx: Any?, _ mc: Any?, _ acc
     let dm = fx["dm"]
     let entry = (dm == nil ? nil : dm[lbl])
     if entry == nil {
-        fatalError("unsupported on wasm32: unresolved AIR data label " + String(lbl))
+        if lbl == "rt_d_msg_match_arity" {
+            return xaBeWasmStrConst("Match error: corrupted ADT arity", mc, acc)
+        } else if lbl == "rt_d_msg_match_fail" {
+            return xaBeWasmStrConst("Match failure", mc, acc)
+        } else if lbl == "rt_d_msg_type" {
+            return xaBeWasmStrConst("Runtime type error\n", mc, acc)
+        } else {
+            fatalError("unsupported on wasm32: unresolved AIR data label " + String(lbl))
+        }
     } else {
         let kind = nth(0, entry)
         let payload = nth(1, entry)
@@ -3707,7 +3715,7 @@ private func xaBeWasmPcpSinkSet(_ pRev: Any?, _ after: Any?, _ np: Any?, _ gcnt:
 }
 
 /// Single pass of extended post-coloring peepholes over forward `(loc/call/dbg/byte)` stream `xs`.
-private func xaBeWasmPcpExtPass(_ xs: Any?, _ np: Any?, _ gcnt: Any?, _ stubM: Any?, _ cstk: Any?, _ acc: Any?, _ chg: Any?) -> Any? {
+private func xaBeWasmPcpExtPass(_ xs: Any?, _ np: Any?, _ gcnt: Any?, _ stubM: Any?, _ compactP: Any?, _ cstk: Any?, _ acc: Any?, _ chg: Any?) -> Any? {
     if xs == nil {
         return (acc, chg)
     } else {
@@ -3730,12 +3738,12 @@ private func xaBeWasmPcpExtPass(_ xs: Any?, _ np: Any?, _ gcnt: Any?, _ stubM: A
                     }
                 }())
                 if m != nil {
-                    return xaBeWasmPcpExtPass(m.0, np, gcnt, stubM, cstk, m.1, true)
+                    return xaBeWasmPcpExtPass(m.0, np, gcnt, stubM, compactP, cstk, m.1, true)
                 } else {
-                    return xaBeWasmPcpExtPass(xs.1, np, gcnt, stubM, cstk, (x, acc), chg)
+                    return xaBeWasmPcpExtPass(xs.1, np, gcnt, stubM, compactP, cstk, (x, acc), chg)
                 }
             } else {
-                return xaBeWasmPcpExtPass(xs.1, np, gcnt, stubM, cstk, (x, acc), chg)
+                return xaBeWasmPcpExtPass(xs.1, np, gcnt, stubM, compactP, cstk, (x, acc), chg)
             }
         } else if (x == 65 || x == 66) {
             let cp0 = xaObjWasmPpCopyImm(x, xs.1, [x])
@@ -3744,23 +3752,41 @@ private func xaBeWasmPcpExtPass(_ xs: Any?, _ np: Any?, _ gcnt: Any?, _ stubM: A
                 (xaBeWasmPcpSinkSet(cp0.1, cp0.0, np, gcnt, stubM, acc)) != nil ||
                 (xaBeWasmPcpSink2(cp0.1, cp0.0, np, gcnt, stubM, acc)) != nil)
             if m != nil {
-                return xaBeWasmPcpExtPass(m.0, np, gcnt, stubM, cstk, m.1, true)
+                return xaBeWasmPcpExtPass(m.0, np, gcnt, stubM, compactP, cstk, m.1, true)
             } else {
-                return xaBeWasmPcpExtPass(cp0.0, np, gcnt, stubM, cstk, xaObjWasmBs(reverse(cp0.1), acc), chg)
+                return xaBeWasmPcpExtPass(
+                    cp0.0,
+                    np,
+                    gcnt,
+                    stubM,
+                    compactP,
+                    cstk,
+                    xaObjWasmBs(reverse(cp0.1), acc),
+                    chg
+                )
             }
         } else if x == 69 {
             let m = xaBeWasmPcpEqz(xs.1, cstk, acc)
             if m != nil {
-                return xaBeWasmPcpExtPass(m.0, np, gcnt, stubM, cstk, m.1, true)
+                return xaBeWasmPcpExtPass(m.0, np, gcnt, stubM, compactP, cstk, m.1, true)
             } else {
-                return xaBeWasmPcpExtPass(xs.1, np, gcnt, stubM, cstk, (69, acc), chg)
+                return xaBeWasmPcpExtPass(xs.1, np, gcnt, stubM, compactP, cstk, (69, acc), chg)
             }
         } else if x == 167 {
             let m = xaBeWasmPeepWrapExt(xs.1, acc)
             if m != nil {
-                return xaBeWasmPcpExtPass(nth(0, m), np, gcnt, stubM, cstk, nth(2, m), true)
+                return xaBeWasmPcpExtPass(nth(0, m), np, gcnt, stubM, compactP, cstk, nth(2, m), true)
             } else {
-                return xaBeWasmPcpExtPass(xs.1, np, gcnt, stubM, cstk, (167, acc), chg)
+                return xaBeWasmPcpExtPass(xs.1, np, gcnt, stubM, compactP, cstk, (167, acc), chg)
+            }
+        } else if (compactP != nil && x == 15 && cstk == nil && (xaBeWasmPcpNext(xs.1, nil)) == nil) {
+            return xaBeWasmPcpExtPass(xs.1, np, gcnt, stubM, compactP, cstk, acc, true)
+        } else if x == 5 {
+            let nx = ((pairp(cstk) && cstk.0 == 3) ? xaBeWasmPcpNext(xs.1, nil) : nil)
+            if (nx != nil && !pairp(nx.0.0) && nx.0.0 == 11) {
+                return xaBeWasmPcpExtPass(nx.0, np, gcnt, stubM, compactP, cstk, xaObjWasmBs(reverse(nx.1), acc), true)
+            } else {
+                return xaBeWasmPcpExtPass(xs.1, np, gcnt, stubM, compactP, cstk, (5, acc), chg)
             }
         } else {
             let cp = xaObjWasmPpCopyImm(x, xs.1, (x, acc))
@@ -3769,7 +3795,9 @@ private func xaBeWasmPcpExtPass(_ xs: Any?, _ np: Any?, _ gcnt: Any?, _ stubM: A
                     return (((pairp(xs.1) && !pairp(cadr(xs)) && cadr(xs) == 64) ? 0 : 2), cstk)
                 } else if x == 3 {
                     return (((pairp(xs.1) && !pairp(cadr(xs)) && cadr(xs) == 64) ? 1 : 2), cstk)
-                } else if (x == 4 || x == 6) {
+                } else if x == 4 {
+                    return (((pairp(xs.1) && !pairp(cadr(xs)) && cadr(xs) == 64) ? 3 : 2), cstk)
+                } else if x == 6 {
                     return (2, cstk)
                 } else if (x == 11 || x == 24) {
                     if pairp(cstk) {
@@ -3781,29 +3809,29 @@ private func xaBeWasmPcpExtPass(_ xs: Any?, _ np: Any?, _ gcnt: Any?, _ stubM: A
                     return cstk
                 }
             }())
-            return xaBeWasmPcpExtPass(cp.0, np, gcnt, stubM, cstk2, cp.1, chg)
+            return xaBeWasmPcpExtPass(cp.0, np, gcnt, stubM, compactP, cstk2, cp.1, chg)
         }
     }
 }
 
 /// Fixpoint driver for extended post-coloring peepholes on reversed `crev`.
-private func xaBeWasmPcpExtFix(_ crev: Any?, _ np: Any?, _ stubM: Any?, _ fuel: Any?) -> Any? {
+private func xaBeWasmPcpExtFix(_ crev: Any?, _ np: Any?, _ stubM: Any?, _ compactP: Any?, _ fuel: Any?) -> Any? {
     if fuel <= 0 {
         return crev
     } else {
         let fwd = reverse(crev)
         let gcnt = xaBeWasmPcpGcnt(fwd, [:])
-        let r = xaBeWasmPcpExtPass(fwd, np, gcnt, stubM, nil, nil, nil)
+        let r = xaBeWasmPcpExtPass(fwd, np, gcnt, stubM, compactP, nil, nil, nil)
         if !(r.1 != nil) {
             return r.0
         } else {
-            return xaBeWasmPcpExtFix(xaBeWasmPostColorPeep(r.0), np, stubM, fuel - 1)
+            return xaBeWasmPcpExtFix(xaBeWasmPostColorPeep(r.0), np, stubM, compactP, fuel - 1)
         }
     }
 }
 
-/// Run extended post-coloring peepholes (tee-set-get, duplicate const/get stores, generalized spg, i64ne0) on `crev`.
-func xaBeWasmPcpExt(_ crev: Any?, _ np: Any?, _ stubM: Any?) -> Any? {
-    return xaBeWasmPcpExtFix(crev, np, stubM, 4)
+/// Run extended post-coloring peepholes (tee-set-get, duplicate const/get stores, generalized spg, i64ne0, tail-ret) on `crev`.
+func xaBeWasmPcpExt(_ crev: Any?, _ np: Any?, _ stubM: Any?, _ compactP: Any?) -> Any? {
+    return xaBeWasmPcpExtFix(crev, np, stubM, compactP, 4)
 }
 

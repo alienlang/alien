@@ -2398,6 +2398,9 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
       al_equal(name, "rt_err_user") ||
       al_equal(name, "rt_err_type") ||
       al_equal(name, "rt_err_type_val") ||
+      al_equal(name, "rt_err_match_arity") ||
+      al_equal(name, "rt_err_match_fail") ||
+      al_equal(name, "rt_err_val") ||
       al_equal(name, "rt_err_i64raw_ovf") ||
       al_equal(name, "rt_err_i64_val") ||
       al_equal(name, "rt_err_catch_depth") ||

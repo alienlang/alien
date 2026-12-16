@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 244 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 245 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4934,6 +4934,21 @@ function xaAirH2lEmitGenCmp(info, aOp, bOp, dst, aFix, bFix, aConst, bConst, val
       const st6 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(scr)], src), tail(scr));
       return xaAirH2lOpenBlk(jblk, [[dst, "b1", null]], null, st6);
     }
+  }
+}
+
+/**
+ * Map compiler-emitted constant error messages to zero-arg AIR trap kinds with exact xa-try and stderr parity.
+ * Note: `"Runtime type error\n"` is NOT mapped here because user `(error "Runtime type error\n")` appends a
+ * second newline on uncaught stderr, whereas compiler type guards emit `(trap (sym type))` directly.
+ */
+function xaAirLConstTrapKind(s) {
+  if (al_equal(s, "Match error: corrupted ADT arity")) {
+    return "match_arity";
+  } else if (al_equal(s, "Match failure")) {
+    return "match_fail";
+  } else {
+    return null;
   }
 }
 

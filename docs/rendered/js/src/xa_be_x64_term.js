@@ -2185,6 +2185,14 @@ function xaBeX64TrapLabel(kind) {
     {
       return "rt_gc_oom";
     }
+    case "match_arity":
+    {
+      return "rt_err_match_arity";
+    }
+    case "match_fail":
+    {
+      return "rt_err_match_fail";
+    }
     default:
     {
       return "rt_err_type";
@@ -2415,25 +2423,7 @@ function xaBeX64LowerTermTrap(bid, args, airFn, locMap, vmap, fr, dataMap, st) {
   if (al_equal(kind, "leaf_bail")) {
     return xaBeX64LeafBailLower(dataMap, xaAirBlkName(xaAirVBlkAt(xaAirFnBlocks(airFn), bid)), st);
   } else if (al_equal(kind, "user")) {
-    const targs = tail(args);
-    const argc = xaListLen(targs);
-    const st1 = xaBeX64StageArgvLoop(targs, 0n, argc, fr, locMap, vmap, dataMap, st);
-    const st2 = (
-      ((argc > 0n) &&
-        al_truthy(xaBeX64FrCountedP(fr)) &&
-        al_truthy(xaCmodO2P(nth(2n, st1))) &&
-        (xaBeX64FrNTot(fr) <= 50n) &&
-        al_truthy((() => {
-          const fblks = xaAirFnBlocks(airFn);
-          return al_bool((!(al_truthy(xaAirRaBlocksHaveHandlerP(fblks, 0n, xaAirVNblks(fblks))))));
-        })()))
-        ? xaBeX64EmitNilGcRange(xaListLen(xaBeX64FrSavedRoots(fr)), xaBeX64FrStageStart(fr), st1)
-        : st1
-    );
-    const __th_1 = st2;
-    const __th_2 = xaBeX64Emit([4n, 7n, argc], __th_1);
-    const __th_3 = xaBeX64Emit(((argc === 0n) ? [4n, 6n, 0n] : [14n, 6n, 5n, xaBeX64StageArgvOff(fr, argc)]), __th_2);
-    return xaBeX64EmitTrapCall("rt_b_error", fr, __th_3);
+    return xaBeX64LowerTermTrapUser(tail(args), airFn, locMap, vmap, fr, dataMap, st);
   } else if ((al_equal(kind, "i64") && pairp(tail(args)))) {
     const __th_1 = st;
     const __th_2 = xaBeX64LoadOpGpr(nth(1n, args), 7n, locMap, vmap, fr, null, dataMap, __th_1);

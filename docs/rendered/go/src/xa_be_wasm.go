@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 252 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 255 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -697,6 +697,55 @@ func xaBeWasmResolveBody(rev any, amap any, thunks any, out any) any {
 			return xaBeWasmResolveBody(alTail(rev), amap, thunks, xaObjWasmBs(bs, out))
 		} else {
 			return xaBeWasmResolveBody(alTail(rev), amap, thunks, alCons(x, out))
+		}
+	}
+}
+
+// Like `xa-be-wasm-resolve-body`, additionally folding `(0 3 41 (a32 lbl 0))` loads of promoted globals in `promo-m`
+// into 2-byte `(global.get gidx)` instructions.
+func xaBeWasmResolveBodyPromo(rev any, amap any, thunks any, promoM any, out any) any {
+	if (rev == nil) {
+		return out
+	} else if (promoM == nil) {
+		return xaBeWasmResolveBody(rev, amap, thunks, out)
+	} else if (alEqual(alHead(rev), 0) &&
+		pairp(alTail(rev)) &&
+		alEqual(alHead(alTail(rev)), 3) &&
+		pairp(alTail(alTail(rev))) &&
+		alEqual(nth(2, rev), 41) &&
+		pairp(alTail(alTail(alTail(rev)))) &&
+		alTruthy(func() any {
+			a3 := nth(3, rev)
+			return (pairp(a3) &&
+				alEq(alHead(a3), alSym("a32")) &&
+				alEqual(nth(2, a3), 0) &&
+				alHas(promoM, nth(1, a3)))
+		}())) {
+		g := alGet(promoM, nth(1, nth(3, rev)))
+		return xaBeWasmResolveBodyPromo(
+			alTail(alTail(alTail(alTail(rev)))),
+			amap,
+			thunks,
+			promoM,
+			xaObjWasmBs(xaObjWasmGlobalGet(g, nil), out),
+		)
+	} else {
+		x := alHead(rev)
+		if (pairp(x) && (alEq(alHead(x), alSym("a64")) || alEq(alHead(x), alSym("a32")))) {
+			lbl := nth(1, x)
+			a := alGet(amap, lbl)
+			_ = func() any { if (a == nil) { return func() any { panic(alCat("xa-be-wasm: unresolved data label ", alStr(lbl))) }() }; return true }()
+			v := (a + nth(2, x))
+			bs := func() any { if alEq(alHead(x), alSym("a64")) { return xaObjWasmI64Const(v, nil) }; return xaObjWasmI32Const(v, nil) }()
+			return xaBeWasmResolveBodyPromo(alTail(rev), amap, thunks, promoM, xaObjWasmBs(bs, out))
+		} else if (pairp(x) && alEq(alHead(x), alSym("tslot"))) {
+			fnm := nth(1, x)
+			sl := func() any { if (thunks == nil) { return nil }; return alGet(thunks, fnm) }()
+			_ = func() any { if (sl == nil) { return func() any { panic(alCat("xa-be-wasm: unresolved thunk slot ", alStr(fnm))) }() }; return true }()
+			bs := xaObjWasmI64Const(sl, nil)
+			return xaBeWasmResolveBodyPromo(alTail(rev), amap, thunks, promoM, xaObjWasmBs(bs, out))
+		} else {
+			return xaBeWasmResolveBodyPromo(alTail(rev), amap, thunks, promoM, alCons(x, out))
 		}
 	}
 }
@@ -2744,7 +2793,7 @@ func xaBeWasmCompactSpecs() any {
 func xaBeWasmStubSpecs() any {
 	return xaAppendFast(
 		xaBeWasmCompactSpecs(),
-		xaBeWasmParseStubsStr("rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:-:- __wasm_host_enter_nest:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- rt_wasm_shadow_avail:-:6 "),
+		xaBeWasmParseStubsStr("rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_lib_run_trim_gc_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:-:- __wasm_host_enter_nest:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- rt_wasm_shadow_avail:-:6 "),
 	)
 }
 
@@ -2972,7 +3021,12 @@ func xaBeWasmStubBody(nm any, mc any) any {
 			},
 		),
 		"rt_call_clo_vec"(xaBeWasmCallVectorBody(mc)),
-		("rt_sha256_blocks_shani"("rt_sb_longjmp", "rt_jit_invoke_tramp", "rt_lib_run_init_on_tc"))([]any{nil, xaObjWasmUnreachable(nil)}),
+		"rt_sha256_blocks_shani"(
+			"rt_sb_longjmp",
+			"rt_jit_invoke_tramp",
+			"rt_lib_run_init_on_tc",
+			"rt_lib_run_trim_gc_on_tc",
+		)([]any{nil, xaObjWasmUnreachable(nil)}),
 		"rt_crc32c_hw"([]any{nil, xaObjWasmI64Const(0, nil)}),
 		"rt_clone_thread"([]any{nil, xaObjWasmI64Const(-38, nil)}),
 		"rt_wasm_memory_size"([]any{[]any{126}, xaBeWasmAsm(nil, msize(), op(173), ltee(0), xaBeWasmSyncMemlim(mc), lget(0))}),
@@ -4586,6 +4640,7 @@ func xaBeWasmGenRtInit(mc any) any {
 		i64(0),
 		i64(xaBeWasmMg(mc, "nursery")),
 		callFn("rt_init_main_tc", mc),
+		xaBeWasmEmitPromoInits(alGet(mc, "promo-rt")),
 		xaBeWasmInitCallProg(mc),
 		xaBeWasmInitGcStress(mc),
 		i32(2),
@@ -5752,6 +5807,22 @@ func xaBeWasmPrepUserLmod(lmod any, cmod any, topFn any, fnLblMap any, libP any,
 	}
 }
 
+// Dispatch Wasm32 function shaking, compact ordering, and `--wasm-compact --wasm-strip` 2-pass ICF.
+// local
+func xaBeWasmShakeDispatch(fs any, nimp any, shkRoots any, expFidxs any, allNms any, dbg any, mc any) any {
+	if ((!(dbg == nil)) && alTruthy(xaBeWasmO(mc, "compact"))) {
+		return xaBeWasmShakeCompactDbg(fs, nimp, shkRoots, allNms)
+	} else if (!(dbg == nil)) {
+		return xaObjWasmPpShakeDbg(fs, nimp, shkRoots)
+	} else if (alTruthy(xaBeWasmO(mc, "compact")) && alTruthy(xaBeWasmO(mc, "strip"))) {
+		return xaBeWasmShakeCompactIcf(fs, nimp, shkRoots, expFidxs, allNms)
+	} else if alTruthy(xaBeWasmO(mc, "compact")) {
+		return xaBeWasmShakeCompact(fs, nimp, shkRoots, allNms)
+	} else {
+		return xaObjWasmPpShake(fs, nimp, shkRoots)
+	}
+}
+
 // Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`) and `check-p` (`--verify-ir`).
 // Lowering marks modules with validated extern-c imports privileged for FFI.
 // !caps: (!fs-ro !exec !try)
@@ -5887,11 +5958,9 @@ func xaBeWasmCompileModOptsV(cmod any, lmod any, topFn any, fnLblMap any, dataMa
 	co := xaBeWasmCompileFnsPar(ownFns, rtDm, rtLblMap, true, alTail(cr))
 	mc2 := alTail(co)
 	stubs := xaBeWasmStubRecs(stubSpecs, mc2, nil)
-	gi := xaBeWasmGenInitProgramDiet(
-		topFn,
-		xaAppendFast(alHead(cu), xaAppendFast(alHead(cr), alHead(co))),
-		mc2,
-	)
+	allPreAir := xaAppendFast(alHead(cu), xaAppendFast(alHead(cr), alHead(co)))
+	mc2p := xaBeWasmBuildPromoPlan(xaAppendFast(stubs, allPreAir), mc2)
+	gi := xaBeWasmGenInitProgramDiet(topFn, allPreAir, mc2p)
 	mc3 := alTail(gi)
 	rti := xaBeWasmGenRtInit(mc3)
 	expRecs := xaBeWasmGenExports(
@@ -5944,17 +6013,7 @@ func xaBeWasmCompileModOptsV(cmod any, lmod any, topFn any, fnLblMap any, dataMa
 	dbg := xaBeWasmO(mc6, "dbg")
 	shkRoots := xaAppendFast(tslots, rootFidxs)
 	allNms := xaAppendFast(xaBeWasmImportNames(imports, nil), nth(2, fin))
-	shk := func() any {
-		if ((!(dbg == nil)) && alTruthy(xaBeWasmO(mc6, "compact"))) {
-			return xaBeWasmShakeCompactDbg(nth(0, fin), nimp, shkRoots, allNms)
-		} else if (!(dbg == nil)) {
-			return xaObjWasmPpShakeDbg(nth(0, fin), nimp, shkRoots)
-		} else if alTruthy(xaBeWasmO(mc6, "compact")) {
-			return xaBeWasmShakeCompact(nth(0, fin), nimp, shkRoots, allNms)
-		} else {
-			return xaObjWasmPpShake(nth(0, fin), nimp, shkRoots)
-		}
-	}()
+	shk := xaBeWasmShakeDispatch(nth(0, fin), nimp, shkRoots, expFidxs, allNms, dbg, mc6)
 	shkFns := alHead(shk)
 	remap := func() any { if (dbg == nil) { return alTail(shk) }; return nth(1, shk) }()
 	dbgRows := func() any { if (dbg == nil) { return nil }; return nth(2, shk) }()
@@ -6039,6 +6098,16 @@ func xaBeWasmG32(v any) any {
 	return []any{127, true, reverse(xaObjWasmI32Const(v, nil))}
 }
 
+// Append `n` mutable i64 zero globals for `--wasm-compact` promoted constant slots.
+// local
+func xaBeWasmPromoG64s(n any, acc any) any {
+	if (n <= 0) {
+		return acc
+	} else {
+		return xaBeWasmPromoG64s(alWrap((n - 1)), alCons(xaBeWasmG64(0), acc))
+	}
+}
+
 // Global declarations (indices match xa-be-wasm-g-*).
 func xaBeWasmGlobals(memlim any, ffiBase any, ffiLimit any, mc any) any {
 	base := []any{
@@ -6072,20 +6141,28 @@ func xaBeWasmGlobals(memlim any, ffiBase any, ffiLimit any, mc any) any {
 		xaBeWasmG64(0),
 	}
 	g1 := func() any { if alTruthy(xaBeWasmHasTgP(mc)) { return append(base, []any{xaBeWasmG64(0), xaBeWasmG64(0)}) }; return base }()
-	if alTruthy(xaBeWasmHasImpP(mc)) {
-		return append(
-			g1,
-			[]any{
-				xaBeWasmG32(alDiv((memlim + 4096), 65536)),
-				xaBeWasmG64(0),
-				xaBeWasmG64(0),
-				xaBeWasmG64(0),
-				xaBeWasmG64(0),
-				xaBeWasmG64(0),
-			},
-		)
+	g2 := func() any {
+		if alTruthy(xaBeWasmHasImpP(mc)) {
+			return append(
+				g1,
+				[]any{
+					xaBeWasmG32(alDiv((memlim + 4096), 65536)),
+					xaBeWasmG64(0),
+					xaBeWasmG64(0),
+					xaBeWasmG64(0),
+					xaBeWasmG64(0),
+					xaBeWasmG64(0),
+				},
+			)
+		} else {
+			return g1
+		}
+	}()
+	pn := alGet(mc, "promo-n")
+	if (numberp(pn) && (pn > 0)) {
+		return append(g2, xaBeWasmPromoG64s(pn, nil))
 	} else {
-		return g1
+		return g2
 	}
 }
 

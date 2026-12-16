@@ -1,5 +1,6 @@
-// [Alien pure view (rust) | 149 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 155 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1555,14 +1556,18 @@ pub fn xa_be_a64_strip_sv_nomv(ir: Val, air_fn: Val) -> Val {
     }
 }
 
-/// True when `fn` omits return `mv_count = 0` clears (`raw-mv`, `sv-nomv`, `sv-nomv-a64`, or `sv-clean-x64`), so it must not enter `sv-m`.
+/// True when `fn` omits return `mv_count = 0` clears (`raw-mv`, `no-tc`, `sv-nomv`, `sv-nomv-a64`, or `sv-clean-x64`),
+/// so callers must not assume `gs:[224] == 0` on return.
 pub fn xa_air_fn_no_sv_clear_p(fn_: Val) -> Val {
     let attrs = xa_air_fn_attrs(fn_);
     al_or(
         xa_air_int_fn_raw_mv_p(fn_),
         || al_or(
-            xa_air_v_has_attr_p(attrs, "sv-nomv"),
-            || al_or(xa_air_v_has_attr_p(attrs, "sv-nomv-a64"), || xa_air_v_has_attr_p(attrs, "sv-clean-x64"))
+            xa_air_v_has_attr_p(attrs, "no-tc"),
+            || al_or(
+                xa_air_v_has_attr_p(attrs, "sv-nomv"),
+                || al_or(xa_air_v_has_attr_p(attrs, "sv-nomv-a64"), || xa_air_v_has_attr_p(attrs, "sv-clean-x64"))
+            )
         )
     )
 }
@@ -4584,6 +4589,202 @@ pub fn xa_be_a64_neon_f32_quiet_fn(fn_: Val) -> Val {
         let preds_m = (if pri.is_none() { HashMap::new() } else { nth(0, pri) });
         let bmap = xa_be_a64_fq_apply(bids, blocks, preds_m, vqm, xa_air_fn_valtbl(fn_), HashMap::new(), HashMap::new(), HashMap::new());
         xa_air_opt_rebuild_fn(fn_, xa_air_list_to_vec(xa_be_a64_w256_out_blks(blocks, bmap, 0, nb, None)))
+    }
+}
+
+/// True when `tgt` is a zero-argument noreturn AArch64 runtime trap symbol safe for per-function cold stub dedup.
+pub fn xa_be_a64_zero_arg_trap_p(tgt: Val) -> Val {
+    (
+        stringp(tgt) &&
+        (
+            (tgt == "rt_err_type") ||
+            (
+                (tgt == "rt_err_pair") ||
+                (
+                    (tgt == "rt_err_not_num") ||
+                    (
+                        (tgt == "rt_err_not_str") ||
+                        (
+                            (tgt == "rt_err_not_vec") ||
+                            (
+                                (tgt == "rt_err_notfn") ||
+                                (
+                                    (tgt == "rt_prim_oob") ||
+                                    (
+                                        (tgt == "rt_div_zero") ||
+                                        (
+                                            (tgt == "rt_err_arity") ||
+                                            (
+                                                (tgt == "rt_err_i64raw_ovf") ||
+                                                (
+                                                    (tgt == "rt_sb_cap_err") ||
+                                                    (
+                                                        (tgt == "rt_sb_stack_err") ||
+                                                        (
+                                                            (tgt == "rt_err_match_arity") ||
+                                                            ((tgt == "rt_err_match_fail") || ((tgt == "rt_sandbox_fuel_err") || (tgt == "rt_gc_oom")))
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// True when `ins` is a dead pure caller-saved scratch move into `x0..x17` before a 0-arg noreturn trap.
+// local
+fn xa_be_a64_dts_dead_arg_p(ins: Val) -> Val {
+    let op = head(ins);
+    (
+        (
+            al_eq(op, sym("mov-rr")) ||
+            (al_eq(op, sym("movz")) || (al_eq(op, sym("movn")) || al_eq(op, sym("movk"))))
+        ) &&
+        (numberp(nth(1, ins)) && ((nth(1, ins) >= 0) && (nth(1, ins) <= 17)))
+    )
+}
+
+/// Match `[0..6 dead x0..x17 moves] + [(stp-pre 29 30 31 -2) (mov-rr 29 31)] + (bl zero-arg-trap) + (brk 0)` at `xs`;
+/// returns `(list key clean-body rest-after-brk had-dead-p)` or nil.
+// local
+fn xa_be_a64_dts_match(xs: Val, n: Val) -> Val {
+    if (xs.is_none() || (n > 6)) {
+        None
+    } else if (al_eq(head(head(xs)), sym("bl")) &&
+        al_truthy(&(xa_be_a64_zero_arg_trap_p(nth(1, head(xs))))) &&
+        pairp(tail(xs)) &&
+        (head(tail(xs)) == vec![sym("brk"), 0])) {
+        vec![concat("t:", nth(1, head(xs))), vec![head(xs), vec![sym("brk"), 0]], tail(tail(xs)), (n > 0)]
+    } else if ((head(xs) == vec![sym("stp-pre"), 29, 30, 31, -2]) &&
+        pairp(tail(xs)) &&
+        (head(tail(xs)) == vec![sym("mov-rr"), 29, 31]) &&
+        pairp(tail(tail(xs))) &&
+        al_eq(head(nth(2, xs)), sym("bl")) &&
+        al_truthy(&(xa_be_a64_zero_arg_trap_p(nth(1, nth(2, xs))))) &&
+        pairp(tail(tail(tail(xs)))) &&
+        (nth(3, xs) == vec![sym("brk"), 0])) {
+        vec![
+            concat("ft:", nth(1, nth(2, xs))),
+            vec![
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                nth(2, xs),
+                vec![sym("brk"), 0]
+            ],
+            tail(tail(tail(tail(xs)))),
+            (n > 0)
+        ]
+    } else if al_truthy(&(xa_be_a64_dts_dead_arg_p(head(xs)))) {
+        xa_be_a64_dts_match(tail(xs), al_wrap((n + 1)))
+    } else {
+        None
+    }
+}
+
+/// Scan `xs` for duplicate or dead-arg-prefixed unreachable-by-fallthrough local-labeled 0-arg cold trap stubs;
+/// returns `(cons dup-m clean-m)` where `dup-m` maps `L_dup -> L_canon` and `clean-m` marks canonical stubs to strip.
+// local
+fn xa_be_a64_dts_scan(xs: Val, prev_nf: Val, nonbr_m: Val, seen: Val, dup_m: Val, clean_m: Val) -> Val {
+    if xs.is_none() {
+        cons(dup_m, clean_m)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let r1 = tail(xs);
+        if (al_truthy(&(prev_nf)) &&
+            al_eq(op, sym("lbl")) &&
+            al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(1, ins)))) &&
+            (!(nonbr_m.contains_key(nth(1, ins))))) {
+            let mt = xa_be_a64_dts_match(r1, 0);
+            if mt.is_none() {
+                xa_be_a64_dts_scan(r1, None, nonbr_m, seen, dup_m, clean_m)
+            } else {
+                let lbl = nth(1, ins);
+                let c = seen.get(nth(0, mt));
+                if c.is_none() {
+                    xa_be_a64_dts_scan(nth(2, mt), true, nonbr_m, map_put(seen, nth(0, mt), lbl), dup_m, (if al_truthy(&(nth(3, mt))) { map_put(clean_m, lbl, nth(1, mt)) } else { clean_m }))
+                } else {
+                    xa_be_a64_dts_scan(nth(2, mt), true, nonbr_m, seen, map_put(dup_m, lbl, c), clean_m)
+                }
+            }
+        } else {
+            xa_be_a64_dts_scan(r1, (
+                al_eq(op, sym("b")) ||
+                (al_eq(op, sym("b-far")) || (al_eq(op, sym("ret")) || al_eq(op, sym("brk"))))
+            ), nonbr_m, seen, dup_m, clean_m)
+        }
+    }
+}
+
+/// Rewrite branch targets via `dup-m`, drop duplicate 0-arg trap stubs, and strip dead arg moves on canonical stubs.
+// local
+fn xa_be_a64_dts_rw(xs: Val, dup_m: Val, clean_m: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let r1 = tail(xs);
+        if (al_eq(op, sym("lbl")) && dup_m.contains_key(nth(1, ins))) {
+            let mt = xa_be_a64_dts_match(r1, 0);
+            if mt.is_none() {
+                xa_be_a64_dts_rw(r1, dup_m, clean_m, cons(ins, acc))
+            } else {
+                xa_be_a64_dts_rw(nth(2, mt), dup_m, clean_m, acc)
+            }
+        } else if (al_eq(op, sym("lbl")) && clean_m.contains_key(nth(1, ins))) {
+            let mt = xa_be_a64_dts_match(r1, 0);
+            if mt.is_none() {
+                xa_be_a64_dts_rw(r1, dup_m, clean_m, cons(ins, acc))
+            } else {
+                xa_be_a64_dts_rw(nth(2, mt), dup_m, clean_m, xa_rev_prepend(nth(1, mt), cons(ins, acc)))
+            }
+        } else if (al_eq(op, sym("b")) || al_eq(op, sym("b-far"))) {
+            let h = dup_m.get(nth(1, ins));
+            xa_be_a64_dts_rw(r1, dup_m, clean_m, cons((if h.is_none() { ins } else { vec![op, h] }), acc))
+        } else if (al_eq(op, sym("bcond")) ||
+            al_eq(op, sym("bcond-far")) ||
+            al_eq(op, sym("cbz")) ||
+            al_eq(op, sym("cbz-far")) ||
+            al_eq(op, sym("cbnz")) ||
+            al_eq(op, sym("cbnz-far"))) {
+            let h = dup_m.get(nth(2, ins));
+            xa_be_a64_dts_rw(r1, dup_m, clean_m, cons((if h.is_none() { ins } else { vec![op, nth(1, ins), h] }), acc))
+        } else if (al_eq(op, sym("tbz")) ||
+            al_eq(op, sym("tbz-far")) ||
+            al_eq(op, sym("tbnz")) ||
+            al_eq(op, sym("tbnz-far"))) {
+            let h = dup_m.get(nth(3, ins));
+            xa_be_a64_dts_rw(r1, dup_m, clean_m, cons((if h.is_none() { ins } else { vec![op, nth(1, ins), nth(2, ins), h] }), acc))
+        } else {
+            xa_be_a64_dts_rw(r1, dup_m, clean_m, cons(ins, acc))
+        }
+    }
+}
+
+/// Late AArch64 MIR trap-stub deduplication (after shrink-wrap / post-peep): strips dead caller-saved arg setup moves
+/// before 0-arg noreturn traps and folds duplicate cold stubs per handler-free function.
+pub fn xa_be_a64_dedup_trap_stubs(ir: Val) -> Val {
+    if (ir.is_none() ||
+        (xa_be_a64_ir_count_op_loop(ir, sym("brk"), 0) < 2) ||
+        al_truthy(&(xa_be_a64_peep_has_catch_top_p(ir)))) {
+        ir
+    } else {
+        let nonbr_m = xa_be_a64_peep_trap_nonbr_refs(ir, HashMap::new());
+        let sc = xa_be_a64_dts_scan(ir, None, nonbr_m, HashMap::new(), HashMap::new(), HashMap::new());
+        if ((head(sc).len() == 0) && (tail(sc).len() == 0)) {
+            ir
+        } else {
+            xa_be_a64_dts_rw(ir, head(sc), tail(sc), None)
+        }
     }
 }
 

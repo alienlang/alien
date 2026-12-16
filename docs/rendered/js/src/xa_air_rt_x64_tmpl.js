@@ -756,7 +756,15 @@ function xaAirM4bTmplErrRoots(names, acc) {
   if ((names === null)) {
     return acc;
   } else {
-    return xaAirM4bTmplErrRoots(tail(names), (al_truthy(stringEqAt(head(names), 0n, "rt_err_")) ? cons(head(names), acc) : acc));
+    const nm = head(names);
+    return xaAirM4bTmplErrRoots(tail(names), (
+      (al_truthy(stringEqAt(nm, 0n, "rt_err_")) &&
+        (!(al_equal(nm, "rt_err_val"))) &&
+        (!(al_equal(nm, "rt_err_match_arity"))) &&
+        (!(al_equal(nm, "rt_err_match_fail"))))
+        ? cons(nm, acc)
+        : acc
+    ));
   }
 }
 

@@ -5983,6 +5983,30 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
       al_list(int64_t{19}, int64_t{5}),
       al_list(int64_t{7}, "rt_tail_guard")
     ),
+    xav_amir_neg(
+      "air-mir-neg-s7-err-val-raw",
+      "xfn_s7_506",
+      int64_t{0},
+      true,
+      al_list(int64_t{0}, "xfn_s7_506"),
+      al_list(int64_t{18}, int64_t{5}),
+      al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+      al_list(int64_t{20}, int64_t{0}),
+      al_list(int64_t{4}, int64_t{7}, int64_t{4194309}),
+      al_list(int64_t{9}, "rt_err_val")
+    ),
+    xav_amir_neg(
+      "air-mir-neg-s7-err-val-tc",
+      "xfn_s7_507",
+      int64_t{0},
+      true,
+      al_list(int64_t{0}, "xfn_s7_507"),
+      al_list(int64_t{18}, int64_t{5}),
+      al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+      al_list(int64_t{20}, int64_t{0}),
+      al_list(int64_t{70}, int64_t{7}, int64_t{0}),
+      al_list(int64_t{9}, "rt_err_val")
+    ),
   };
 }
 

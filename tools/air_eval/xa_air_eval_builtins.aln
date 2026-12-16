@@ -2300,7 +2300,14 @@
            (if (pairp args) (xaire-eval-ops (cdr args) env mdata vt) (values t nil))
            (cond
              ((null ok) (values nil rvals))
-             ((null rvals) (values nil (list 'trap kind kind)))
+             ((null rvals)
+              (values nil
+                (list 'trap kind
+                  (cond
+                    ((equal kind "match_arity") "Match error: corrupted ADT arity")
+                    ((equal kind "match_fail") "Match failure")
+                    ((equal kind "type") "Runtime type error\n")
+                    (t kind)))))
              (t
               (bind (okf parts) (xaire-fmt-trap-vals rvals dgen mem nil)
                 (if (null okf)

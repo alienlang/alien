@@ -4866,11 +4866,11 @@ func xavA64GcBset(m int64, r int64, on bool) int64 {
 	}
 }
 
-// True when 64-bit constant `v` is GC-safe (fixnum `(v & 7) == 0`, `t` 3, or `nil` 7).
+// True when 64-bit constant `v` is GC-safe (fixnum `(v & 7) == 0` or `nil` 7; native `t` is loaded from `rt_val_t`).
 // local
 func xavA64GcConstTagP(v int64) bool {
 	tg := (v & 7)
-	return ((tg == 0) || (v == 3) || (v == 7))
+	return ((tg == 0) || (v == 7))
 }
 
 // True when `(and-bm rd rn immr imms)` clears low 3 bits (`1 <= immr <= 61` and `imms < immr`, e.g. `-8` = 61/60).
@@ -5278,7 +5278,9 @@ func xavA64GcStepCall(ins []any, st []any, metaNgc int64, sn XaiStrSet, ln XaiSt
 	badRr := func() any { if alTruthy(isGc) { return xavA64GcBadRootreg(19, rr) }; return -1 }()
 	badCs := func() any { if alTruthy(isGc) { return xavA64GcBadCsroot(19, cd, csl, gcLo) }; return -1 }()
 	tname := func() any { if stringp(tgt) { return tgt }; return "<indirect>" }()
-	if (alTruthy(isGc) && alTruthy(needHdr) && ((!alTruthy(fr)) || (hn < 0))) {
+	if alTruthy(xavA64GcErrValBadP(tgt, st)) {
+		return nil, st, alCat(fnName, "@", alStr(idx), ": R1 violation: raw/forged value in x0 at call ", tname)
+	} else if (alTruthy(isGc) && alTruthy(needHdr) && ((!alTruthy(fr)) || (hn < 0))) {
 		return nil, st, alCat(fnName, "@", alStr(idx), ": R4 violation: GC-capable call ", tname, " without counted frame header [x29-8]")
 	} else if (alTruthy(isGc) && (metaNgc > 0) && (hn < metaNgc)) {
 		return nil, st, alCat(fnName, "@", alStr(idx), ": R4 violation: GC frame header count N=", alStr(hn), " < required ", alStr(metaNgc))
@@ -7030,7 +7032,11 @@ func xavA64GcStepBlk(imap []any, i int64, lim int64, st []any, metaNgc int64, sn
 			stringp(xavI1(ins)) &&
 			alTruthy(xavA64TrapLblP(xavI1(ins))) &&
 			alTruthy(nextBrk)) {
-			return true, st, "", true
+			if alTruthy(xavA64GcErrValBadP(xavI1(ins), st)) {
+				return nil, st, alCat(fnName, "@", alStr(i), ": R1 violation: raw/forged value in x0 at call ", xavI1(ins)), true
+			} else {
+				return true, st, "", true
+			}
 		} else {
 			ok, nst, msg := xavA64GcStepInst(ins, st, metaNgc, sn, ln, lf, fnName, i)
 			if (!alTruthy(ok)) {
@@ -7350,7 +7356,8 @@ func xavA64GcWl(wl []any, inM map[any]any, bmap []any, imap []any, l2b XaiStrInt
 				lim,
 			)
 		} else if alEq(top, alSym("b")) {
-			ti := alMapGetOr(l2b, xavLblKey(xavI1(lastIns)), -1)
+			btgt := xavI1(lastIns)
+			ti := alMapGetOr(l2b, xavLblKey(btgt), -1)
 			if (ti >= 0) {
 				w1, m1 := xavA64GcPush(ti, st1, rest, inM)
 				return xavA64GcWl(
@@ -7368,6 +7375,8 @@ func xavA64GcWl(wl []any, inM map[any]any, bmap []any, imap []any, l2b XaiStrInt
 					alWrap((steps + 1)),
 					lim,
 				)
+			} else if alTruthy(xavA64GcErrValBadP(btgt, st1)) {
+				return nil, alCat(fnName, "@", alStr(lastI), ": R1 violation: raw/forged value in x0 at tail call ", btgt)
 			} else {
 				return xavA64GcWl(
 					rest,
@@ -7448,23 +7457,27 @@ func xavA64GcWl(wl []any, inM map[any]any, bmap []any, imap []any, l2b XaiStrInt
 				xavI1(lastIns),
 				nil,
 			)
-			w1, m1 := func() any { if (ti >= 0) { return xavA64GcPush(ti, stT, rest, inM) }; return alValues(rest, inM) }()
-			w2, m2 := func() any { if (alWrap((bi + 1)) < alLen(bmap)) { return xavA64GcPush(alWrap((bi + 1)), stF, w1, m1) }; return alValues(w1, m1) }()
-			return xavA64GcWl(
-				w2,
-				m2,
-				bmap,
-				imap,
-				l2b,
-				jtbls,
-				metaNgc,
-				sn,
-				ln,
-				lf,
-				fnName,
-				alWrap((steps + 1)),
-				lim,
-			)
+			if ((ti < 0) && alTruthy(xavA64GcErrValBadP(tgt, stT))) {
+				return nil, alCat(fnName, "@", alStr(lastI), ": R1 violation: raw/forged value in x0 at branch ", tgt)
+			} else {
+				w1, m1 := func() any { if (ti >= 0) { return xavA64GcPush(ti, stT, rest, inM) }; return alValues(rest, inM) }()
+				w2, m2 := func() any { if (alWrap((bi + 1)) < alLen(bmap)) { return xavA64GcPush(alWrap((bi + 1)), stF, w1, m1) }; return alValues(w1, m1) }()
+				return xavA64GcWl(
+					w2,
+					m2,
+					bmap,
+					imap,
+					l2b,
+					jtbls,
+					metaNgc,
+					sn,
+					ln,
+					lf,
+					fnName,
+					alWrap((steps + 1)),
+					lim,
+				)
+			}
 		}
 	}
 }

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 160 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -550,6 +550,16 @@ func xaBeX64MvDeadInBlkP(revInsts any, live any, lblToBid any, liveInM any, svM 
 	}
 }
 
+// Eliminate redundant `(150 224 0)` (`mov gs:[224], 0`) MV-marker clears via full-CFG forward known-zero dataflow
+// whenever every incoming path already zeroed `gs:[224]` (via an earlier clear or single-value callee in `sv-m`).
+func xaBeX64MvFwdElim(ir any, ref0 any, svM any) any {
+	if ((ir == nil) || (!(alTruthy(xaBeX64MvFwdPrescan(ir, svM, 0, nil))))) {
+		return ir
+	} else {
+		return xaBeX64MvFwdRun(ir, ref0, svM)
+	}
+}
+
 // Eliminate dead `(150 224 0)` (`mov gs:[224], 0`) MV-marker clears in framed, catch-free functions whenever every
 // path overwrites `gs:[224]` before any MV read, runtime/indirect call, tailcall, or return. Returns `ir` itself when no
 // clear can go (every clear provably read on its straight-line path, or none dead after the CFG solve).
@@ -627,7 +637,8 @@ func xaBeX64PeepholeSvEx(irList any, fr any, hasJtblP any, hasFpGetP any, cmodIn
 		p2o := xaBeX64OvfUndo(p2, callArityM, mvRetP)
 		p3 := xaBeX64PostLvBrClean(p2o, ref0, coldFirst, xaBeX64FrCountedP(fr))
 		p3h := xaBeX64SteadyPeep(p3, fr, hasFpGetP, callArityM, safeSlotMin, cmodOut)
-		p4 := xaBeX64DeadMvClear(p3h, fr, svM)
+		p4a := xaBeX64MvFwdElim(p3h, ref0, svM)
+		p4 := xaBeX64DeadMvClear(p4a, fr, svM)
 		p4x := xaBeX64FwdImmOvfStores(xaBeX64XsPeep(p4, fr, hasFpGetP, safeSlotMin), safeSlotMin)
 		p4n := xaBeX64DropNoopTmpsave(p4x, fr, safeSlotMin, hasFpGetP)
 		return xaBeX64DeadSlotStores(p4n, fr, safeSlotMin, hasFpGetP)

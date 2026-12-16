@@ -252,6 +252,8 @@ func xavAmirRtUseMask(tgt string) int64 {
 		return 192
 	} else if alEqual(tgt, "rt_unwind_return") {
 		return 128
+	} else if (alEqual(tgt, "rt_err_i64_val") || alEqual(tgt, "rt_err_val")) {
+		return 128
 	} else if alTruthy(xavTrapLabelP(tgt)) {
 		return 0
 	} else if alEqual(tgt, "rt_tail_guard") {

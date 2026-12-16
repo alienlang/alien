@@ -974,7 +974,12 @@ func xaBeX64TermStageNeed(_ term: Any?) -> Any? {
             }
         } else if op == "trap" {
             if (pairp(args) && String(xaAirVOpArg1(args.0)) == "user") {
-                return xaBeX64Max2(0, xaListLen(args) - 1)
+                let na = xaListLen(args) - 1
+                if na == 1 {
+                    return 0
+                } else {
+                    return xaBeX64Max2(0, na)
+                }
             } else {
                 return 0
             }

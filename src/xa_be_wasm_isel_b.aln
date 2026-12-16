@@ -42,6 +42,7 @@
 ;; True when runtime callee `nm` is a non-recursive fatal error leaf (bounded one-shot exit depth, safe for `noframe-nat`).
 (def- xa-be-wasm-nf-fatal-rt-p (nm)
   (or (equal nm "rt_err_i64_val") (equal nm "rt_err_not_num") (equal nm "rt_err_type")
+      (equal nm "rt_err_match_arity") (equal nm "rt_err_match_fail")
       (equal nm "rt_err_pair") (equal nm "rt_wasm_error_str") (equal nm "rt_b_error_str")))
 
 ;; Scan instructions of one block for acyclic bounded-depth `noframe-nat` analysis: tracks `(all-bad all-cs hot-bad hot-cs)`.
@@ -558,15 +559,19 @@
        (let ((kind (str (xa-air-v-op-arg1 (car args)))))
          (cond
            ((equal kind "user")
-            (let* ((targs (cdr args))
-                   (r (xa-be-wasm-stage targs 0 fx mc acc)))
-              (cons (->> (car r)
-                      (xa-obj-wasm-i64-const (xa-list-len targs))
-                      (xa-be-wasm-argv32 fx)
-                      (xa-obj-wasm-op 173)
-                      (xa-obj-wasm-call (nth 0 (xa-be-wasm-fn-info "rt_b_error" (cdr r))))
-                      (xa-obj-wasm-unreachable))
-                    (cdr r))))
+            (let ((targs (cdr args)))
+              (if (fx= (xa-list-len targs) 1)
+                (let ((r (xa-be-wasm-ops targs '(126) fx mc acc)))
+                  (cons (xa-obj-wasm-unreachable (xa-obj-wasm-call (nth 0 (xa-be-wasm-fn-info "rt_err_val" (cdr r))) (car r)))
+                        (cdr r)))
+                (let ((r (xa-be-wasm-stage targs 0 fx mc acc)))
+                  (cons (->> (car r)
+                          (xa-obj-wasm-i64-const (xa-list-len targs))
+                          (xa-be-wasm-argv32 fx)
+                          (xa-obj-wasm-op 173)
+                          (xa-obj-wasm-call (nth 0 (xa-be-wasm-fn-info "rt_b_error" (cdr r))))
+                          (xa-obj-wasm-unreachable))
+                        (cdr r))))))
            (t
             (let* ((fnm (xa-be-wasm-trap-fn kind))
                    (info (xa-be-wasm-fn-info fnm mc))
@@ -836,7 +841,8 @@
         ((equal op "tailcall.clo") (fx- (xa-list-len args) 1))
         ((or (equal op "tailcall.rt") (equal op "tailcall") (equal op "tailcall.u"))
          (if (xa-be-wasm-variadic-p (xa-air-v-callee-name args) mc) (fx- (xa-list-len args) 1) 0))
-        ((and (equal op "trap") (equal (str (xa-air-v-op-arg1 (car args))) "user")) (fx- (xa-list-len args) 1))
+        ((and (equal op "trap") (equal (str (xa-air-v-op-arg1 (car args))) "user"))
+         (let ((na (fx- (xa-list-len args) 1))) (if (fx= na 1) 0 na)))
         (t 0)))))
 
 ;; True when terminator `tm` lowers to a Wasm `call`/`call_indirect` (not `return_call*`) that keeps the caller's

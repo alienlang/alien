@@ -2388,6 +2388,8 @@ func xavAmirIpraNoreturnP(tgt string) bool {
 		alEqual(tgt, "rt_err_notfn") ||
 		alEqual(tgt, "rt_err_type") ||
 		alEqual(tgt, "rt_err_type_val") ||
+		alEqual(tgt, "rt_err_match_arity") ||
+		alEqual(tgt, "rt_err_match_fail") ||
 		alEqual(tgt, "rt_err_i64raw_ovf") ||
 		alEqual(tgt, "rt_err_not_map") ||
 		alEqual(tgt, "rt_err_not_slice") ||

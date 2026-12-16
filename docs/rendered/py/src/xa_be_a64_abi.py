@@ -1172,7 +1172,11 @@ def xa_be_a64_term_stage_need(term):
                 return 0
         elif al_equal(op, "trap"):
             if (pairp(args) and al_equal(str(xa_air_v_op_arg1(head(args))), "user")):
-                return xa_be_a64_max2(0, al_wrap((xa_list_len(args) - 1)))
+                na = al_wrap((xa_list_len(args) - 1))
+                if al_num_eq(na, 1):
+                    return 0
+                else:
+                    return xa_be_a64_max2(0, na)
             else:
                 return 0
         else:
@@ -3145,14 +3149,18 @@ def xa_be_a64_mir_blocks_loop_scan(i, n, menv, blk_acc, bflags, cs_acc, sc):
                             ))
                 )((xa_be_a64_max2(0, al_wrap((xa_list_len(tm_args) - 1))) if al_truthy(var_trt_p) else 0))
         )(xa_air_v_callee_name(tm_args)) if al_equal(tm_op, "tailcall.rt") else sc1))) if al_truthy(tcall_p) else ((
-            lambda tneed:
-                [
-                    xa_be_a64_max2(nth(0, sc1), tneed),
-                    True,
-                    nth(2, sc1),
-                    xa_be_a64_call_use_put(nth(3, sc1), "rt_b_error", 3)
-                ]
-        )(xa_be_a64_max2(0, al_wrap((xa_list_len(tm_args) - 1)))) if al_truthy(user_trap_p) else ([nth(0, sc1), True, nth(2, sc1), xa_be_a64_call_use_put(nth(3, sc1), "rt_arena_unwind_to", 3)] if al_truthy(cret_p) else sc1)))
+            lambda na:
+                (
+                    [nth(0, sc1), True, nth(2, sc1), xa_be_a64_call_use_put(nth(3, sc1), "rt_err_val", 1)]
+                    if al_num_eq(na, 1)
+                    else [
+                        xa_be_a64_max2(nth(0, sc1), xa_be_a64_max2(0, na)),
+                        True,
+                        nth(2, sc1),
+                        xa_be_a64_call_use_put(nth(3, sc1), "rt_b_error", 3)
+                    ]
+                )
+        )(al_wrap((xa_list_len(tm_args) - 1))) if al_truthy(user_trap_p) else ([nth(0, sc1), True, nth(2, sc1), xa_be_a64_call_use_put(nth(3, sc1), "rt_arena_unwind_to", 3)] if al_truthy(cret_p) else sc1)))
         mblk = (
             xa_air_ra_mk_mblk_hc(i, bname, cold_p, handler_p, params, minsts, succs, ecs, ce_targets)
             if (abn_succs is None)

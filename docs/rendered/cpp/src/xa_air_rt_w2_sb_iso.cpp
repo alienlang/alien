@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 24 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 25 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1103,17 +1103,7 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
         )
       )
     ),
-    sexp(
-      al_sym("call-void"),
-      "rt_write_cstr",
-      int64_t{2},
-      sexp(al_sym("data"), "rt_d_err_pfx")
-    ),
-    sexp(al_sym("call-void"), "rt_write_cstr", int64_t{2}, al_sym("msg")),
-    sexp(al_sym("call-void"), "rt_fatal_nl", al_sym("msg")),
-    sexp(al_sym("call-void"), "rt_print_backtrace"),
-    sexp(al_sym("sys-void"), al_sym("exit_group"), int64_t{1}),
-    sexp(al_sym("ret"))
+    sexp(al_sym("tailcall"), "rt_fatal_str_ex", al_sym("msg"), int64_t{0})
   ), sexp(
     al_sym("routine"),
     "rt_b_error",
@@ -8326,10 +8316,141 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
   ));
 }
 
+/// Single-argument user error trap preserving sandbox `sb == 2` scrubbing, actor catch, and exact newline parity.
+// local
+[[nodiscard]] AlVal xa_air_rt_w2s_guard_g_2b() {
+  return sexp(
+    sexp(
+      al_sym("routine"),
+      "rt_err_val",
+      sexp(sexp(al_sym("msg"), al_sym("val"))),
+      al_sym("->"),
+      nullptr,
+      sexp(al_sym("attrs"), al_sym("noguard"), al_sym("noreturn")),
+      sexp(al_sym("call-void"), "rt_restore_heap_regs"),
+      sexp(
+        al_sym("let"),
+        sexp(sexp(al_sym("sb"), al_sym("i64"), sexp(al_sym("tc-load"), al_sym("sandbox")))),
+        sexp(
+          al_sym("if"),
+          sexp(al_sym("=="), al_sym("sb"), int64_t{0}),
+          sexp(
+            al_sym("progn"),
+            sexp(
+              al_sym("$x9"),
+              sexp(
+                al_sym("act_catch"),
+                sexp(al_sym("$x6"), sexp(al_sym("tc-load"), al_sym("base")), int64_t{63392})
+              ),
+              sexp(al_sym("call-void"), "rt_w2s_jev_memo_end"),
+              sexp(
+                al_sym("$x12"),
+                al_sym("act_catch"),
+                sexp(
+                  al_sym("let"),
+                  sexp(
+                    sexp(
+                      al_sym("emsg"),
+                      al_sym("val"),
+                      sexp(al_sym("call"), "rt_w2s_error_part", al_sym("msg"))
+                    ),
+                    sexp(al_sym("av"), al_sym("ptr"), sexp(al_sym("alloca"), int64_t{8}))
+                  ),
+                  sexp(al_sym("store"), al_sym("val"), al_sym("av"), int64_t{0}, al_sym("emsg")),
+                  sexp(
+                    al_sym("let"),
+                    sexp(
+                      sexp(
+                        al_sym("_ign"),
+                        al_sym("val"),
+                        sexp(
+                          al_sym("call-rt"),
+                          "rt_jit_invoke_tramp",
+                          al_sym("act_catch"),
+                          int64_t{1},
+                          sexp(al_sym("ptr->i64"), al_sym("av")),
+                          int64_t{0},
+                          int64_t{0},
+                          int64_t{0},
+                          int64_t{0}
+                        )
+                      )
+                    ),
+                    sexp(al_sym("sys-void"), al_sym("exit_group"), int64_t{1}),
+                    sexp(al_sym("ret"))
+                  )
+                )
+              )
+            ),
+            sexp(
+              al_sym("call-void"),
+              "rt_write_cstr",
+              int64_t{2},
+              sexp(al_sym("data"), "rt_d_err_pfx")
+            ),
+            sexp(
+              al_sym("if"),
+              sexp(
+                al_sym("=="),
+                sexp(al_sym("and"), sexp(al_sym("val->i64"), al_sym("msg")), int64_t{7}),
+                int64_t{2}
+              ),
+              sexp(al_sym("call-void"), "rt_write_cstr", int64_t{2}, al_sym("msg")),
+              sexp(
+                al_sym("let"),
+                sexp(
+                  sexp(
+                    al_sym("s"),
+                    al_sym("val"),
+                    sexp(al_sym("call"), "rt_b_format_sexp", al_sym("msg"))
+                  )
+                ),
+                sexp(al_sym("call-void"), "rt_write_cstr", int64_t{2}, al_sym("s"))
+              )
+            ),
+            sexp(al_sym("call-void"), "rt_write_cstr", int64_t{2}, sexp(al_sym("data"), "rt_d_nl")),
+            sexp(al_sym("call-void"), "rt_print_backtrace"),
+            sexp(al_sym("sys-void"), al_sym("exit_group"), int64_t{1}),
+            sexp(al_sym("ret"))
+          )
+        ),
+        sexp(
+          al_sym("let"),
+          sexp(
+            sexp(
+              al_sym("tg"),
+              al_sym("i64"),
+              sexp(al_sym("and"), sexp(al_sym("val->i64"), al_sym("msg")), int64_t{7})
+            )
+          ),
+          sexp(
+            al_sym("if"),
+            sexp(al_sym("=="), al_sym("tg"), int64_t{2}),
+            sexp(al_sym("tailcall"), "rt_fatal_str", al_sym("msg"))
+          ),
+          sexp(
+            al_sym("$x16"),
+            sexp(
+              al_sym("and"),
+              sexp(al_sym("=="), al_sym("sb"), int64_t{2}),
+              sexp(al_sym("!="), al_sym("tg"), int64_t{0}),
+              sexp(al_sym("!="), al_sym("tg"), int64_t{3}),
+              sexp(al_sym("!="), al_sym("tg"), int64_t{7})
+            ),
+            "rt_fatal_str",
+            sexp(al_sym("data"), "rt_d_w2s_msg_sb_err")
+          ),
+          sexp(al_sym("tailcall"), "rt_w2s_error_format", al_sym("msg"))
+        )
+      )
+    )
+  );
+}
+
 /// Raw compact guard routine group for w2_sb_iso.
 // local
 [[nodiscard]] AlVal xa_air_rt_w2s_guard_raw() {
-  return al_append(xa_air_rt_w2s_guard_g_1(), al_append(xa_air_rt_w2s_guard_g_2(), al_append(xa_air_rt_w2s_guard_g_3(), xa_air_rt_w2s_guard_g_4())));
+  return al_append(xa_air_rt_w2s_guard_g_1(), al_append(xa_air_rt_w2s_guard_g_2(), al_append(xa_air_rt_w2s_guard_g_2b(), al_append(xa_air_rt_w2s_guard_g_3(), xa_air_rt_w2s_guard_g_4()))));
 }
 
 /// Raw compact JEV routine group for w2_sb_iso.

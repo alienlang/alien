@@ -538,7 +538,8 @@
              0)))
         ((equal op "trap")
          (if (and (pairp args) (equal (str (xa-air-v-op-arg1 (car args))) "user"))
-           (xa-be-a64-max2 0 (fx- (xa-list-len args) 1))
+           (let ((na (fx- (xa-list-len args) 1)))
+             (if (fx= na 1) 0 (xa-be-a64-max2 0 na)))
            0))
         (t 0)))))
 
@@ -1992,9 +1993,12 @@
                         (list (xa-be-a64-max2 (nth 0 sc1) tneed) t (nth 2 sc1) cm2)))
                      (t sc1)))
                   (user-trap-p
-                   (let ((tneed (xa-be-a64-max2 0 (fx- (xa-list-len tm-args) 1))))
-                     (list (xa-be-a64-max2 (nth 0 sc1) tneed) t (nth 2 sc1)
-                       (xa-be-a64-call-use-put (nth 3 sc1) "rt_b_error" 3))))
+                   (let ((na (fx- (xa-list-len tm-args) 1)))
+                     (if (fx= na 1)
+                       (list (nth 0 sc1) t (nth 2 sc1)
+                         (xa-be-a64-call-use-put (nth 3 sc1) "rt_err_val" 1))
+                       (list (xa-be-a64-max2 (nth 0 sc1) (xa-be-a64-max2 0 na)) t (nth 2 sc1)
+                         (xa-be-a64-call-use-put (nth 3 sc1) "rt_b_error" 3)))))
                   (cret-p
                    (list (nth 0 sc1) t (nth 2 sc1) (xa-be-a64-call-use-put (nth 3 sc1) "rt_arena_unwind_to" 3)))
                   (t sc1)))
