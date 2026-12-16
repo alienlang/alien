@@ -1546,8 +1546,10 @@ def xa_be_leaf_prov_idx_ok_p(pt, tb, ti, disp, sc, sz, store_p, ffi_p):
         return None
     elif (al_truthy(xa_be_leaf_prov_tracked_p(tb)) and al_truthy(xa_be_leaf_prov_tracked_p(ti))):
         return None
-    elif (al_eq(tb, sym("ro")) or al_eq(ti, sym("ro"))):
+    elif al_eq(tb, sym("ro")):
         return al_bool((not al_truthy(store_p)))
+    elif al_eq(ti, sym("ro")):
+        return (al_bool((not al_truthy(store_p))) and al_bool(al_num_eq(sc, 1)))
     elif (pairp(tb) and al_eq(head(tb), sym("al"))):
         d = nth(1, tb)
         rem = nth(2, tb)
@@ -1646,8 +1648,13 @@ def xa_be_leaf_prov_comb(t1, t2, disp, sc):
         return sym("bad-al")
     elif (al_truthy(xa_be_leaf_prov_tracked_p(t1)) and al_truthy(xa_be_leaf_prov_tracked_p(t2))):
         return sym("bad-al")
-    elif (al_eq(t1, sym("ro")) or al_eq(t2, sym("ro"))):
+    elif al_eq(t1, sym("ro")):
         return sym("ro")
+    elif al_eq(t2, sym("ro")):
+        if al_num_eq(sc, 1):
+            return sym("ro")
+        else:
+            return sym("bad-al")
     elif (pairp(t1) and al_eq(head(t1), sym("al"))):
         if (pairp(t2) and al_eq(head(t2), sym("k"))):
             return xa_be_leaf_prov_off(t1, (disp + (tail(t2) * sc)))
@@ -1806,6 +1813,11 @@ def xa_be_leaf_prov_step_x64(ins, pt, ffi_p, al_sz, hi):
     op = (head(ins) if pairp(ins) else None)
     if (not numberp(op)):
         return pt
+    elif al_num_eq(op, 21):
+        if al_truthy(xa_be_leaf_prov_tracked_p(pt.get(0))):
+            return sym("fail")
+        else:
+            return pt
     elif ((al_num_eq(op, 2) or al_num_eq(op, 95)) and
         al_equal(nth(2, ins), 5) and
         numberp(nth(3, ins)) and
@@ -1832,7 +1844,8 @@ def xa_be_leaf_prov_step_x64(ins, pt, ffi_p, al_sz, hi):
             return xa_be_leaf_prov_set(pt, nth(1, ins), None)
     elif al_num_eq(op, 4):
         return xa_be_leaf_prov_set(pt, nth(1, ins), (cons(sym("k"), nth(2, ins)) if (numberp(nth(2, ins)) and (not f64p(nth(2, ins)))) else None))
-    elif ((al_num_eq(op, 27) or al_num_eq(op, 24)) and al_equal(nth(1, ins), nth(2, ins))):
+    elif ((al_num_eq(op, 27) or al_num_eq(op, 24) or al_num_eq(op, 163)) and
+        al_equal(nth(1, ins), nth(2, ins))):
         return xa_be_leaf_prov_set(pt, nth(1, ins), cons(sym("k"), 0))
     elif (al_num_eq(op, 79) or al_num_eq(op, 92)):
         if al_truthy(xa_be_leaf_prov_tracked_p(pt.get(nth(2, ins)))):
@@ -1843,7 +1856,7 @@ def xa_be_leaf_prov_step_x64(ins, pt, ffi_p, al_sz, hi):
         return xa_be_leaf_prov_set(pt, nth(1, ins), sym("ro"))
     elif (al_num_eq(op, 14) and al_equal(nth(2, ins), 5)):
         d = nth(3, ins)
-        r0 = al_wrap((hi - d))
+        r0 = (al_wrap((hi - d)) if (numberp(d) and (d < 0)) else 0)
         rem = (al_sz if (al_sz < r0) else r0)
         if (rem < 1):
             return sym("fail")
@@ -1903,7 +1916,12 @@ def xa_be_leaf_prov_step_x64(ins, pt, ffi_p, al_sz, hi):
 # Single-instruction provenance transfer for AArch64 MIR.
 def xa_be_leaf_prov_step_a64(ins, pt, ffi_p, al_sz, hi, ra_s):
     op = (head(ins) if pairp(ins) else None)
-    if ((al_eq(op, sym("ldur-x")) or al_eq(op, sym("ldur-d"))) and
+    if al_eq(op, sym("ret")):
+        if al_truthy(xa_be_leaf_prov_tracked_p(pt.get(0))):
+            return sym("fail")
+        else:
+            return pt
+    elif ((al_eq(op, sym("ldur-x")) or al_eq(op, sym("ldur-d"))) and
         al_equal(nth(2, ins), 29) and
         (nth(3, ins) < 0)):
         sv = pt.get(nth(3, ins))
@@ -1918,15 +1936,23 @@ def xa_be_leaf_prov_step_a64(ins, pt, ffi_p, al_sz, hi, ra_s):
         (nth(3, ins) < 0)):
         return xa_be_leaf_prov_set(pt, nth(3, ins), (pt.get(nth(1, ins)) if al_eq(op, sym("stur-x")) else None))
     elif ((al_eq(op, sym("ldr-x")) or al_eq(op, sym("ldr-d"))) and al_equal(nth(2, ins), 31)):
-        sv = pt.get(al_wrap((nth(3, ins) - ra_s)))
-        if al_eq(op, sym("ldr-x")):
-            return xa_be_leaf_prov_set(pt, nth(1, ins), sv)
-        elif al_truthy(xa_be_leaf_prov_tracked_p(sv)):
+        off = (al_wrap((nth(3, ins) - ra_s)) if ((ra_s > 256) and numberp(nth(3, ins))) else 0)
+        if (off >= 0):
             return sym("fail")
         else:
-            return pt
+            sv = pt.get(off)
+            if al_eq(op, sym("ldr-x")):
+                return xa_be_leaf_prov_set(pt, nth(1, ins), sv)
+            elif al_truthy(xa_be_leaf_prov_tracked_p(sv)):
+                return sym("fail")
+            else:
+                return pt
     elif ((al_eq(op, sym("str-x")) or al_eq(op, sym("str-d"))) and al_equal(nth(2, ins), 31)):
-        return xa_be_leaf_prov_set(pt, al_wrap((nth(3, ins) - ra_s)), (pt.get(nth(1, ins)) if al_eq(op, sym("str-x")) else None))
+        off = (al_wrap((nth(3, ins) - ra_s)) if ((ra_s > 256) and numberp(nth(3, ins))) else 0)
+        if (off >= 0):
+            return sym("fail")
+        else:
+            return xa_be_leaf_prov_set(pt, off, (pt.get(nth(1, ins)) if al_eq(op, sym("str-x")) else None))
     elif ((al_eq(op, sym("ldr-x")) or
             al_eq(op, sym("ldr-w")) or
             al_eq(op, sym("ldrsw-x")) or
@@ -1945,8 +1971,8 @@ def xa_be_leaf_prov_step_a64(ins, pt, ffi_p, al_sz, hi, ra_s):
     elif al_eq(op, sym("adr-lbl-add")):
         return xa_be_leaf_prov_set(pt, nth(1, ins), sym("ro"))
     elif (al_eq(op, sym("sub-i")) and al_equal(nth(2, ins), 29)):
-        d = al_wrap((0 - nth(3, ins)))
-        r0 = al_wrap((hi - d))
+        d = (al_wrap((0 - nth(3, ins))) if (numberp(nth(3, ins)) and (nth(3, ins) > 0)) else 0)
+        r0 = (al_wrap((hi - d)) if (d < 0) else 0)
         rem = (al_sz if (al_sz < r0) else r0)
         if (rem < 1):
             return sym("fail")

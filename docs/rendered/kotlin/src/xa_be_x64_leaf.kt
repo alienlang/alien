@@ -681,8 +681,8 @@ fun xaBeX64LeafReadsRegP(ins: Any?, r: Any?): Any? {
         (xaBeX64LeafInP(
             op,
             listOf(
-                0L, 4L, 5L, 6L, 7L, 8L, 16L, 51L, 80L, 83L, 86L, 87L, 88L, 89L, 90L, 91L,
-                94L, 116L, 117L, 152L, 168L, 184L, 185L, 191L, 267L, 195L
+                0L, 4L, 5L, 6L, 7L, 8L, 15L, 16L, 51L, 80L, 83L, 86L, 87L, 88L, 89L, 90L,
+                91L, 94L, 116L, 117L, 152L, 168L, 184L, 185L, 191L, 267L, 195L
             )
         )) != null -> {
             return null
