@@ -55,13 +55,75 @@
     (expires-ms i64)
     (no-store bool))
 
-  ;; Bounded FIFO origin-partitioned HTTP cache.
-  (struct HttpCache
-    (entries (map str CacheEntry))
-    (order (list str))
-    (bytes i64)
-    (max-entries i64)
-    (max-bytes i64))
+  ;; Bounded FIFO origin-partitioned HTTP cache backed by a generation-tagged Okasaki queue (O(1) amortized).
+  (data HttpCache
+    (HttpCacheImpl
+      (entries (map str CacheEntry))
+      (key-gen (map str i64))
+      (q-front (list (pair i64 str)))
+      (q-back (list (pair i64 str)))
+      (q-len i64)
+      (next-gen i64)
+      (bytes i64)
+      (max-entries i64)
+      (max-bytes i64)))
+
+  ;; Build initial (key-gen, q-front, next-gen) from an explicit FIFO key list.
+  (def- build-cache-order ((ks (list str)) (gen i64) (kg (map str i64))
+                           (acc (list (pair i64 str)))) -> (tuple (map str i64) (list (pair i64 str)) i64)
+    (if (null ks)
+      (vec kg (reverse acc) gen)
+      (let ((k (car ks)))
+        (build-cache-order (cdr ks) (fx+ gen 1) (put kg k gen) (cons (cons gen k) acc)))))
+
+  ;; Collect live (gen . key) pairs in FIFO order, skipping overwritten or evicted tombstones.
+  (def- filter-live-q ((qs (list (pair i64 str))) (es (map str CacheEntry)) (kg (map str i64))
+                       (acc (list (pair i64 str)))) -> (list (pair i64 str))
+    (if (null qs)
+      acc
+      (let* ((pr (car qs)) (g (car pr)) (k (cdr pr)))
+        (if (and (has es k) (fx= (get-or kg k -1) g))
+          (filter-live-q (cdr qs) es kg (cons pr acc))
+          (filter-live-q (cdr qs) es kg acc)))))
+
+  ;; Extract live key strings from a filtered (gen . key) list into oldest-to-newest FIFO order.
+  (def- q-pairs-keys ((qs (list (pair i64 str))) (acc (list str))) -> (list str)
+    (if (null qs) acc (q-pairs-keys (cdr qs) (cons (cdr (car qs)) acc))))
+
+  ;; Construct an HttpCache from explicit entries, FIFO key order, byte total, and capacity caps.
+  (def make-httpcache ((entries (map str CacheEntry)) (order (list str)) (bytes i64)
+                       (max-entries i64) (max-bytes i64)) -> HttpCache
+    (if (null order)
+      (HttpCacheImpl entries (map) nil nil 0 0 bytes max-entries max-bytes)
+      (let ((bo (build-cache-order order 0 (map) nil)))
+        (HttpCacheImpl entries (at bo 0) (at bo 1) nil (at bo 2) (at bo 2) bytes max-entries max-bytes))))
+
+  ;; Polymorphic predicate returning true iff `x` is an HttpCache value.
+  (def (httpcache-p a) ((x a)) -> bool (httpcacheimpl-p x))
+
+  ;; Return the cached response entry map keyed by (top-origin, url, accept).
+  (def httpcache-entries ((c HttpCache)) -> (map str CacheEntry)
+    (match c ((HttpCacheImpl es _ _ _ _ _ _ _ _) es)))
+
+  ;; Return live cache keys in deduplicated oldest-to-newest FIFO order.
+  (def httpcache-order ((c HttpCache)) -> (list str)
+    (match c
+      ((HttpCacheImpl es kg qf qb _ _ _ _ _)
+       (let* ((a1 (filter-live-q qf es kg nil))
+              (a2 (filter-live-q (reverse qb) es kg a1)))
+         (q-pairs-keys a2 nil)))))
+
+  ;; Return total cached response body bytes currently stored.
+  (def httpcache-bytes ((c HttpCache)) -> i64
+    (match c ((HttpCacheImpl _ _ _ _ _ _ b _ _) b)))
+
+  ;; Return maximum entry capacity configured on this HttpCache.
+  (def httpcache-max-entries ((c HttpCache)) -> i64
+    (match c ((HttpCacheImpl _ _ _ _ _ _ _ me _) me)))
+
+  ;; Return maximum aggregate byte capacity configured on this HttpCache.
+  (def httpcache-max-bytes ((c HttpCache)) -> i64
+    (match c ((HttpCacheImpl _ _ _ _ _ _ _ _ mb) mb)))
 
   ;; First-party partitioned cookie record (always scoped to top-level origin tuple; expires-ms=0 means session).
   (struct CookieEntry
@@ -339,67 +401,84 @@
               (list (cons "If-None-Match" et))
               nil))))))
 
-  ;; Remove all occurrences of `key` from FIFO `order` list (prevents duplicate keys & premature eviction on overwrite!).
-  (def- remove-key-go ((xs (list str)) (k str) (acc (list str))) -> (list str)
+  ;; Compact stale tombstone entries from the Okasaki queue when dead entries exceed live entries.
+  (def- cache-compact-q ((es (map str CacheEntry)) (kg (map str i64)) (qf (list (pair i64 str)))
+                          (qb (list (pair i64 str))) (qlen i64) (ngen i64)
+                          (bytes i64) (max-e i64) (max-b i64)) -> HttpCache
+    (if (fx<= qlen (fx* 2 (fx+ (len es) 16)))
+      (HttpCacheImpl es kg qf qb qlen ngen bytes max-e max-b)
+      (let* ((a1 (filter-live-q qf es kg nil))
+             (a2 (filter-live-q (reverse qb) es kg a1))
+             (qf1 (reverse a2)))
+        (HttpCacheImpl es kg qf1 nil (len qf1) ngen bytes max-e max-b))))
+
+  ;; Evict oldest live FIFO entries in O(1) amortized until `count < max-e` and `bytes + add-bytes <= max-b`.
+  (def- cache-evict ((es (map str CacheEntry)) (kg (map str i64)) (qf (list (pair i64 str)))
+                     (qb (list (pair i64 str))) (qlen i64) (bytes i64)
+                     (add-bytes i64) (max-e i64) (max-b i64))
+      -> (tuple (map str CacheEntry) (map str i64) (list (pair i64 str)) (list (pair i64 str)) i64 i64)
     (cond
-      ((null xs) (reverse acc))
-      ((equal (car xs) k) (remove-key-go (cdr xs) k acc))
-      (t (remove-key-go (cdr xs) k (cons (car xs) acc)))))
+      ((and (fx< (len es) max-e) (fx<= (fx+ bytes add-bytes) max-b))
+       (vec es kg qf qb qlen bytes))
+      ((null qf)
+       (if (null qb)
+         (vec es kg nil nil 0 bytes)
+         (cache-evict es kg (reverse qb) nil qlen bytes add-bytes max-e max-b)))
+      (t
+       (let* ((pr (car qf))
+              (g (car pr))
+              (old-k (cdr pr))
+              (qf1 (cdr qf))
+              (ql1 (if (fx> qlen 0) (fx- qlen 1) 0)))
+         (if (and (has es old-k) (fx= (get-or kg old-k -1) g))
+           (let* ((old-e (get es old-k))
+                  (nb (fx- bytes (len (cacheentry-body old-e)))))
+             (cache-evict (del es old-k) (del kg old-k) qf1 qb ql1 (if (fx< nb 0) 0 nb) add-bytes max-e max-b))
+           (cache-evict es kg qf1 qb ql1 bytes add-bytes max-e max-b))))))
 
-  ;; Evict oldest FIFO entries until `count < max-entries` and `bytes + add-bytes <= max-bytes`.
-  (def- cache-evict ((es (map str CacheEntry)) (ord (list str)) (bytes i64)
-                     (add-bytes i64) (max-e i64) (max-b i64)) -> (tuple (map str CacheEntry) (list str) i64)
-    (if (or (null ord) (and (fx< (len es) max-e) (fx<= (fx+ bytes add-bytes) max-b)))
-      (vec es ord bytes)
-      (let* ((old-k (car ord))
-             (rem-ord (cdr ord)))
-        (if (has es old-k)
-          (let* ((old-e (get es old-k))
-                 (nb (fx- bytes (len (cacheentry-body old-e)))))
-            (cache-evict (del es old-k) rem-ord (if (fx< nb 0) 0 nb) add-bytes max-e max-b))
-          (cache-evict es rem-ord bytes add-bytes max-e max-b)))))
-
-  ;; Evict a single key `k` from `c` if present (used when a `no-store`/`private` response supersedes a cached entry).
+  ;; Evict a single key `k` from `c` in O(1) amortized (used when a `no-store`/`private` response supersedes a cached entry).
   (def- cache-evict-key ((c HttpCache) (k str)) -> HttpCache
-    (let ((es0 (httpcache-entries c)))
-      (if (not (has es0 k))
-        c
-        (let ((b0 (fx- (httpcache-bytes c) (len (cacheentry-body (get es0 k))))))
-          (make-httpcache (del es0 k) (remove-key-go (httpcache-order c) k nil)
-            (if (fx< b0 0) 0 b0) (httpcache-max-entries c) (httpcache-max-bytes c))))))
+    (match c
+      ((HttpCacheImpl es0 kg0 qf0 qb0 ql0 ng0 bytes0 max-e max-b)
+       (if (not (has es0 k))
+         c
+         (let ((b0 (fx- bytes0 (len (cacheentry-body (get es0 k))))))
+           (cache-compact-q (del es0 k) (del kg0 k) qf0 qb0 ql0 ng0 (if (fx< b0 0) 0 b0) max-e max-b))))))
 
-  ;; Insert a cacheable response strictly partitioned by `(top-origin, canonical-url, accept)`.
+  ;; Insert a cacheable response strictly partitioned by `(top-origin, canonical-url, accept)` in O(1) amortized.
   ;; Opaque top-origins are never cached; `no-store`/`private` evicts any existing entry; `no-cache` forces stale storage
-  ;; (ETag revalidation only); overwrites deduplicate `order`; expiry saturates to prevent 61-bit wraparound.
+  ;; (ETag revalidation only); overwrites lazily tombstone stale queue slots; expiry saturates to prevent 61-bit wraparound.
   (def http-cache-put ((c HttpCache) (top-origin u/Origin) (canonical-url str) (accept str)
                        (status i64) (content-type str) (etag str) (cache-ctrl str)
                        (body str) (now-ms i64)) -> HttpCache
     (if (u/origin-opaque top-origin)
       c
       (bind ((raw-age i64) (no-store? bool) (no-cache? bool)) (scan-cc-all cache-ctrl 0 (len cache-ctrl) 0 nil nil nil nil)
-        (if no-store?
-          (if (null (httpcache-order c)) c (cache-evict-key c (http-cache-key top-origin canonical-url accept)))
-          (let ((max-age (if no-cache? 0 raw-age))
-                (blen (len body)))
-            (if (or (and (fx<= max-age 0) (fx= (len etag) 0))
-                    (fx> blen (httpcache-max-bytes c))
-                    (has-ctl-bytes? etag 0 (len etag)))
-              c
-              (let* ((k (http-cache-key top-origin canonical-url accept))
-                     (es0 (httpcache-entries c))
-                     (existed? (has es0 k))
-                     (b0 (if existed? (fx- (httpcache-bytes c) (len (cacheentry-body (get es0 k)))) (httpcache-bytes c)))
-                     (es1 (if existed? (del es0 k) es0))
-                     (ord0 (if existed? (remove-key-go (httpcache-order c) k nil) (httpcache-order c)))
-                     (ev (cache-evict es1 ord0 (if (fx< b0 0) 0 b0) blen
-                           (httpcache-max-entries c) (httpcache-max-bytes c)))
-                     (exp-ms (if (fx<= max-age 0)
-                               (if (fx< now-ms 0) now-ms 0)
-                               (sat-add-ms now-ms (fx* max-age 1000))))
-                     (ce (make-cacheentry k (orig-key top-origin) canonical-url accept status
-                           content-type etag body exp-ms nil)))
-                (make-httpcache (put (at ev 0) k ce) (append (at ev 1) (list k)) (fx+ (at ev 2) blen)
-                  (httpcache-max-entries c) (httpcache-max-bytes c)))))))))
+        (match c
+          ((HttpCacheImpl es0 kg0 qf0 qb0 ql0 ng0 bytes0 max-e max-b)
+           (if no-store?
+             (if (fx= (len es0) 0) c (cache-evict-key c (http-cache-key top-origin canonical-url accept)))
+             (let ((max-age (if no-cache? 0 raw-age))
+                   (blen (len body)))
+               (if (or (and (fx<= max-age 0) (fx= (len etag) 0))
+                       (fx> blen max-b)
+                       (has-ctl-bytes? etag 0 (len etag)))
+                 c
+                 (let* ((k (http-cache-key top-origin canonical-url accept))
+                        (existed? (has es0 k))
+                        (b0 (if existed? (fx- bytes0 (len (cacheentry-body (get es0 k)))) bytes0))
+                        (es1 (if existed? (del es0 k) es0))
+                        (kg1 (if existed? (del kg0 k) kg0))
+                        (ev (cache-evict es1 kg1 qf0 qb0 ql0 (if (fx< b0 0) 0 b0) blen max-e max-b))
+                        (exp-ms (if (fx<= max-age 0)
+                                  (if (fx< now-ms 0) now-ms 0)
+                                  (sat-add-ms now-ms (fx* max-age 1000))))
+                        (ce (make-cacheentry k (orig-key top-origin) canonical-url accept status
+                              content-type etag body exp-ms nil))
+                        (g ng0))
+                   (cache-compact-q (put (at ev 0) k ce) (put (at ev 1) k g)
+                     (at ev 2) (cons (cons g k) (at ev 3)) (fx+ (at ev 4) 1) (fx+ g 1)
+                     (fx+ (at ev 5) blen) max-e max-b))))))))))
 
   ;; --- Strict First-Party Partitioned Cookie Jar (ZERO Third-Party Cookies!) ---
 

@@ -1492,7 +1492,7 @@
       (match (vec-seg-encode-checked vs)
         ((res/Ok s) s)
         ((res/Err _) (error "vec-seg-encode: corrupt mapped sidecar")))
-      (let* ((pks (sort-i64-asc (map-keys (vecsidecar-pk-map vs))))
+      (let* ((pks (map-keys (vecsidecar-pk-map vs)))
              (cnt (vecsidecar-live-count vs))
              (dim (vecsidecar-dim vs))
              (rw (padded-row-width dim))

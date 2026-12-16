@@ -1235,23 +1235,31 @@
   (def css-resolve-var ((val str) (vars (map str str))) -> str
     (resolve-css-var val vars 0))
 
-  ;; Compact packed table of 56 named CSS colors ("name:RRGGBBAA;" -- eliminates 12 KB of cond branches).
-  (def- named-color-tab () -> str
-    ";black:000000ff;white:ffffffff;red:ff0000ff;green:008000ff;blue:0000ffff;transparent:00000000;gray:808080ff;grey:808080ff;silver:c0c0c0ff;yellow:ffff00ff;orange:ffa500ff;purple:800080ff;navy:000080ff;teal:008080ff;maroon:800000ff;olive:808000ff;lime:00ff00ff;aqua:00ffffff;cyan:00ffffff;fuchsia:ff00ffff;magenta:ff00ffff;pink:ffc0cbff;brown:a52a2aff;gold:ffd700ff;indigo:4b0082ff;violet:ee82eeff;darkgray:a9a9a9ff;darkgrey:a9a9a9ff;lightgray:d3d3d3ff;lightgrey:d3d3d3ff;whitesmoke:f5f5f5ff;gainsboro:dcdcdcff;crimson:dc143cff;tomato:ff6347ff;coral:ff7f50ff;salmon:fa8072ff;darkblue:00008bff;darkgreen:006400ff;darkred:8b0000ff;steelblue:4682b4ff;royalblue:4169e1ff;dodgerblue:1e90ffff;skyblue:87ceebff;slategray:708090ff;dimgray:696969ff;beige:f5f5dcff;ivory:fffff0ff;linen:faf0e6ff;lavender:e6e6faff;orchid:da70d6ff;tan:d2b48cff;khaki:f0e68cff;chocolate:d2691eff;firebrick:b22222ff;seagreen:2e8b57ff;")
-
-  (def- find-named-hex ((tab str) (tn i64) (key str) (kn i64) (i i64)) -> i64
-    (cond
-      ((fx> (fx+ i (fx+ kn 9)) tn) -1)
-      ((and (fx= (byte tab i) 59) (string-eq-at tab (fx+ i 1) key) (fx= (byte tab (fx+ i (fx+ kn 1))) 58))
-       (let ((h0 (fx+ i (fx+ kn 2)))) (hex-val tab h0 (fx+ h0 8) 0)))
-      (t
-       (let ((nx (find-b tab (fx+ i 1) tn 59)))
-         (if (fx< nx 0) -1 (find-named-hex tab tn key kn nx))))))
-
-  ;; Packed 0xRRGGBBAA of an extended named CSS color, or -1.
+  ;; Packed 0xRRGGBBAA of a named CSS color via O(1) first-byte jump table, or -1.
   (def- named-color ((s str)) -> i64
     (let ((n (len s)))
-      (if (or (fx< n 3) (fx> n 12)) -1 (let ((tab (named-color-tab))) (find-named-hex tab (len tab) s n 0)))))
+      (if (or (fx< n 3) (fx> n 11)) -1
+        (case (byte s 0)
+          (97 (if (equal s "aqua") 16777215 -1))
+          (98 (cond ((equal s "black") 255) ((equal s "blue") 65535) ((equal s "brown") 2771004159) ((equal s "beige") 4126530815) (t -1)))
+          (99 (cond ((equal s "cyan") 16777215) ((equal s "crimson") 3692313855) ((equal s "coral") 4286533887) ((equal s "chocolate") 3530104575) (t -1)))
+          (100 (cond ((equal s "darkgray") 2846468607) ((equal s "darkgrey") 2846468607) ((equal s "darkblue") 35839) ((equal s "darkgreen") 6553855) ((equal s "darkred") 2332033279) ((equal s "dodgerblue") 512819199) ((equal s "dimgray") 1768516095) (t -1)))
+          (102 (cond ((equal s "fuchsia") 4278255615) ((equal s "firebrick") 2988581631) (t -1)))
+          (103 (cond ((equal s "green") 8388863) ((equal s "gray") 2155905279) ((equal s "grey") 2155905279) ((equal s "gold") 4292280575) ((equal s "gainsboro") 3705462015) (t -1)))
+          (105 (cond ((equal s "indigo") 1258324735) ((equal s "ivory") 4294963455) (t -1)))
+          (107 (if (equal s "khaki") 4041641215 -1))
+          (108 (cond ((equal s "lime") 16711935) ((equal s "lightgray") 3553874943) ((equal s "lightgrey") 3553874943) ((equal s "linen") 4210091775) ((equal s "lavender") 3873897215) (t -1)))
+          (109 (cond ((equal s "maroon") 2147483903) ((equal s "magenta") 4278255615) (t -1)))
+          (110 (if (equal s "navy") 33023 -1))
+          (111 (cond ((equal s "orange") 4289003775) ((equal s "olive") 2155872511) ((equal s "orchid") 3664828159) (t -1)))
+          (112 (cond ((equal s "purple") 2147516671) ((equal s "pink") 4290825215) (t -1)))
+          (114 (cond ((equal s "red") 4278190335) ((equal s "royalblue") 1097458175) (t -1)))
+          (115 (cond ((equal s "silver") 3233857791) ((equal s "salmon") 4202722047) ((equal s "steelblue") 1182971135) ((equal s "skyblue") 2278484991) ((equal s "slategray") 1887473919) ((equal s "seagreen") 780883967) (t -1)))
+          (116 (cond ((equal s "transparent") 0) ((equal s "teal") 8421631) ((equal s "tomato") 4284696575) ((equal s "tan") 3535047935) (t -1)))
+          (118 (if (equal s "violet") 4001558271 -1))
+          (119 (cond ((equal s "white") 4294967295) ((equal s "whitesmoke") 4126537215) (t -1)))
+          (121 (if (equal s "yellow") 4294902015 -1))
+          (else -1)))))
 
   ;; Clamp to [0, 255].
   (def- c255 ((x i64)) -> i64 (cond ((fx< x 0) 0) ((fx> x 255) 255) (t x)))

@@ -276,12 +276,49 @@
     (type DwType)
     (nullable bool))
 
-  ;; Canonical immutable table schema with precomputed u60 schema_hash.
-  (struct DwSchema
+  ;; Internal backing representation for DwSchema with O(1) column-name index map.
+  (struct DwSchemaRep
     (name str)
     (cols (pvec DwColDef))
     (pk-cols (pvec i64))
-    (hash i64))
+    (hash i64)
+    (col-idx (map str i64)))
+
+  ;; Canonical immutable table schema with precomputed u60 schema_hash and O(1) column lookup.
+  (type DwSchema DwSchemaRep)
+
+  ;; Build name -> first-occurrence 0-based column index map for cols[i..n).
+  (def- build-col-idx-loop ((cols (pvec DwColDef)) (i i64) (n i64) (acc (!map str i64))) -> (map str i64)
+    (if (fx>= i n)
+      acc
+      (let ((nm (dwcoldef-name (pvec-ref cols i))))
+        (build-col-idx-loop cols (fx+ i 1) n (if (has acc nm) acc (put acc nm i))))))
+
+  ;; Construct a DwSchema from raw fields, populating the O(1) column-name index map.
+  (def make-dwschema ((name str) (cols (pvec DwColDef)) (pk-cols (pvec i64)) (hash i64)) -> DwSchema
+    (let ((n (pvec-len cols)))
+      (make-dwschemarep name cols pk-cols hash
+                        (if (fx= n 0) (map) (build-col-idx-loop cols 0 n (map))))))
+
+  ;; Return true iff x is a DwSchema instance.
+  (def (dwschema-p a) ((x a)) -> bool
+    (dwschemarep-p x))
+
+  ;; Return table name of schema sc.
+  (def dwschema-name ((sc DwSchema)) -> str
+    (dwschemarep-name sc))
+
+  ;; Return ordered column definitions of schema sc.
+  (def dwschema-cols ((sc DwSchema)) -> (pvec DwColDef)
+    (dwschemarep-cols sc))
+
+  ;; Return primary key column index vector of schema sc.
+  (def dwschema-pk-cols ((sc DwSchema)) -> (pvec i64)
+    (dwschemarep-pk-cols sc))
+
+  ;; Return precomputed canonical u60 schema hash of schema sc.
+  (def dwschema-hash ((sc DwSchema)) -> i64
+    (dwschemarep-hash sc))
 
   ;; Execution resource, determinism, and nursery-budget configuration.
   (struct DwExecConfig
@@ -393,39 +430,41 @@
            (digest (sha256 payload)))
       (u60-from-le8 digest 0)))
 
-  ;; Validate all column definitions (unique non-empty names, valid Dec64 scale 0..9, FixedF32 dim > 0).
-  (def- validate-cols-loop ((cols (pvec DwColDef)) (i i64) (n i64) (seen (map str bool))) -> (res/Result bool DwErr)
+  ;; Validate all column definitions (unique non-empty names, valid Dec64 scale 0..9, FixedF32 dim > 0)
+  ;; and return the populated O(1) column-name -> index map.
+  (def- validate-cols-loop ((cols (pvec DwColDef)) (i i64) (n i64) (seen (!map str i64)))
+      -> (res/Result (map str i64) DwErr)
     (if (fx>= i n)
-      (res/Ok t)
+      (res/Ok seen)
       (let* ((c (pvec-ref cols i))
              (nm (dwcoldef-name c))
              (ty (dwcoldef-type c)))
         (cond
           ((or (fx= (len nm) 0) (fx> (len nm) 128))
            (res/Err (DwErrInvalidArg "column name length must be in 1..128")))
-          ((map-has seen nm) (res/Err (DwErrInvalidArg (cat "duplicate column: " nm))))
+          ((has seen nm) (res/Err (DwErrInvalidArg (cat "duplicate column: " nm))))
           ((match ty ((DwDec64 sc) (or (fx< sc 0) (fx> sc 9))) (_ nil))
            (res/Err (DwErrInvalidArg (cat "Dec64 scale outside 0..9: " nm))))
           ((match ty ((DwFixedF32 d) (or (fx<= d 0) (fx> d 16384))) (_ nil))
            (res/Err (DwErrInvalidArg (cat "DwFixedF32 dim outside 1..16384: " nm))))
-          (t (validate-cols-loop cols (fx+ i 1) n (map-put seen nm t)))))))
+          (t (validate-cols-loop cols (fx+ i 1) n (put seen nm i)))))))
 
   ;; Validate PK column indices are in [0..ncols), distinct, NotNull, and scalar PK-eligible!
-  (def- validate-pks-loop ((cols (pvec DwColDef)) (pks (pvec i64)) (i i64) (n i64) (ncols i64) (seen (map i64 bool)))
+  (def- validate-pks-loop ((cols (pvec DwColDef)) (pks (pvec i64)) (i i64) (n i64) (ncols i64) (seen (!map i64 bool)))
                           -> (res/Result bool DwErr)
     (if (fx>= i n)
       (res/Ok t)
       (let ((idx (pvec-ref pks i)))
         (cond
           ((or (fx< idx 0) (fx>= idx ncols)) (res/Err (DwErrInvalidArg "PK column index out of bounds")))
-          ((map-has seen idx) (res/Err (DwErrInvalidArg "duplicate PK column index")))
+          ((has seen idx) (res/Err (DwErrInvalidArg "duplicate PK column index")))
           ((dwcoldef-nullable (pvec-ref cols idx))
            (res/Err (DwErrInvalidArg "PK column must be NotNull")))
           ((not (dw-type-sbbf-ok-p (dwcoldef-type (pvec-ref cols idx))))
            (res/Err (DwErrInvalidArg "composite ML column type forbidden in PK")))
-          (t (validate-pks-loop cols pks (fx+ i 1) n ncols (map-put seen idx t)))))))
+          (t (validate-pks-loop cols pks (fx+ i 1) n ncols (put seen idx t)))))))
 
-  ;; Construct and validate a DwSchema with canonical u60 schema_hash.
+  ;; Construct and validate a DwSchema with canonical u60 schema_hash and O(1) column-name index.
   (def dw-make-schema ((name str) (cols (pvec DwColDef)) (pk-cols (pvec i64))) -> (res/Result DwSchema DwErr)
     (let ((ncols (pvec-len cols)))
       (cond
@@ -434,25 +473,17 @@
         ((or (fx<= ncols 0) (fx> ncols 1024))
          (res/Err (DwErrInvalidArg "column count must be in 1..1024")))
         (t
-         (match (validate-cols-loop cols 0 ncols (make-map))
+         (match (validate-cols-loop cols 0 ncols (map))
            ((res/Err e) (res/Err e))
-           ((res/Ok _)
-            (match (validate-pks-loop cols pk-cols 0 (pvec-len pk-cols) ncols (make-map))
+           ((res/Ok col-idx)
+            (match (validate-pks-loop cols pk-cols 0 (pvec-len pk-cols) ncols (map))
               ((res/Err e) (res/Err e))
               ((res/Ok _)
-               (res/Ok (make-dwschema name cols pk-cols (compute-schema-hash name cols pk-cols)))))))))))
+               (res/Ok (make-dwschemarep name cols pk-cols (compute-schema-hash name cols pk-cols) col-idx))))))))))
 
-  ;; Find 0-based column index by name in schema, or -1 if absent.
-  (def- find-col-loop ((cols (pvec DwColDef)) (nm str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx>= i n) -1)
-      ((equal (dwcoldef-name (pvec-ref cols i)) nm) i)
-      (t (find-col-loop cols nm (fx+ i 1) n))))
-
-  ;; Return 0-based column index matching name in schema, or -1 if not found.
+  ;; Return 0-based column index matching name in schema in O(1), or -1 if not found.
   (def dw-schema-col-idx ((sc DwSchema) (nm str)) -> i64
-    (let ((cols (dwschema-cols sc)))
-      (find-col-loop cols nm 0 (pvec-len cols))))
+    (map-get-or (dwschemarep-col-idx sc) nm -1))
 
   ;; Return number of columns in schema sc.
   (def dw-schema-col-count ((sc DwSchema)) -> i64

@@ -458,7 +458,7 @@
 
   ;; Do not recycle a socket while a worker may still be using it, even on shutdown.
   (def- alnr-shutdown-drain ((am (map (pid sym) i64))) -> bool (!io !actors)
-    (if (null (map-keys am))
+    (if (fx= (len am) 0)
       t
       (recv-match
         ((list 'down from _reason) (alnr-shutdown-drain (alnr-reap-conn am from))))))

@@ -66,7 +66,7 @@
 
   ;; Enforces exact fields, including rejection of unrecognized optional semantics.
   (def- keys ((m Obj) (ks (list str))) -> bool
-    (and (need (= (len (map-keys m)) (len ks)) "unexpected object fields")
+    (and (need (= (len m) (len ks)) "unexpected object fields")
          (keys-present m ks)))
 
   ;; Fails at the first missing required field.
@@ -230,7 +230,7 @@
 
   ;; Checks exact name, dtype and shape agreement before a payload can reach the daemon.
   (def- matching ((ds (list Desc)) (bs Blobs)) -> bool
-    (and (need (fx= (len ds) (len (map-keys bs))) "unexpected safetensors tensor count")
+    (and (need (fx= (len ds) (len bs)) "unexpected safetensors tensor count")
          (matching-names ds bs)))
 
   ;; Binds each declared value to its verified safetensors payload.

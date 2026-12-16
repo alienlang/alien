@@ -424,10 +424,10 @@
                (cons 'err "dataloader-open: dataset shards contain zero batches")
                (let* ((s0 (at svec 0))
                       (dcols (if (null dense-cols)
-                               (s/sort-strings (map-keys (mdata/alndatashard-dense-meta s0)))
+                               (map-keys (mdata/alndatashard-dense-meta s0))
                                dense-cols))
                       (jcols (if (null jagged-cols)
-                               (s/sort-strings (map-keys (mdata/alndatashard-jagged-meta s0)))
+                               (map-keys (mdata/alndatashard-jagged-meta s0))
                                jagged-cols))
                       (base (make-alndataloader svec dcols jcols batch-size seed
                                                 shuffle-p drop-last-p prefetch-depth
@@ -642,7 +642,7 @@
 
   ;; Downloads parameter map params to pure host Tensors (no-op if already host tensors).
   (def trainer-download-params! ((sess rt/RtSession) (params (map str ten/Tensor))) -> (pair sym any) (!io !fs !fs-ro !net !try)
-    (download-tensor-map-loop! sess (s/sort-strings (map-keys params)) params (map)))
+    (download-tensor-map-loop! sess (map-keys params) params (map)))
 
   ;; Downloads AdamState moment maps to pure host Tensors.
   (def trainer-download-opt-state! ((sess rt/RtSession) (opt-state opt/AdamState)) -> (pair sym any) (!io !fs !fs-ro !net !try)
@@ -670,7 +670,7 @@
     (let ((vc (tc/trainer-cfg-validate cfg)))
       (if (eq (car vc) 'err)
         vc
-        (let* ((ks (s/sort-strings (map-keys init-params)))
+        (let* ((ks (map-keys init-params))
                (up (upload-tensor-map-loop! sess ks init-params (map) nil)))
           (if (eq (car up) 'err)
             up
@@ -896,7 +896,7 @@
              (wd (traineroptimcfg-weight-decay opt-cfg))
              (why (opt/adamw-step-error (opt/adamstate-step opt-state) lr b1 b2 eps wd))
              (scale-before (if is-fp16 (mprec/gradscaler-scale scaler) 1.0))
-             (pkeys (s/sort-strings (map-keys params)))
+             (pkeys (map-keys params))
              (n-params (length pkeys))
              (n-micro (length batches))
              (acc0 (tc/grad-accum-reset (trainerstate-accum state)))
@@ -1286,7 +1286,7 @@
   ;; Rejects resuming init-params' model from a checkpoint of a different architecture (strict state-dict
   ;; semantics), checking parameters and both AdamW moment trees before anything is uploaded.
   (def- check-ckpt-matches-model ((lc LoadedCkpt) (init-params (map str ten/Tensor))) -> (pair sym any)
-    (let* ((ks (s/sort-strings (map-keys init-params)))
+    (let* ((ks (map-keys init-params))
            (want-opt (opt/adamw-init init-params))
            (got-opt (loadedckpt-opt-state lc))
            (pr (check-ckpt-schema-loop "parameters" ks init-params (loadedckpt-params lc))))
@@ -1468,7 +1468,7 @@
   (def- restore-state-from-ckpt! ((sess rt/RtSession) (cfg tc/TrainerCfg)
                                   (lc LoadedCkpt)) -> (pair sym any) (!io !fs !fs-ro !net !try)
     (let* ((params-h (loadedckpt-params lc))
-           (ks (s/sort-strings (map-keys params-h)))
+           (ks (map-keys params-h))
            (up (upload-tensor-map-loop! sess ks params-h (map) nil)))
       (if (eq (car up) 'err)
         up

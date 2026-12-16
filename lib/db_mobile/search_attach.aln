@@ -1379,7 +1379,7 @@
               (not (fx= (searchsegview-seg-id v) (searchdelrec-target-seg-id dr)))
               (not (fx= (searchsegview-doc-count v) (searchdelrec-doc-count dr)))
               (if (fx= dcnt 0)
-                (not (fx= (len (map-keys adj-m)) 0))
+                (not (fx= (len adj-m) 0))
                 (let ((del-m (mseg-del-loop dr 0 (searchdelrec-doc-count dr) (map))))
                   (not (search-seg-view-check-del-complete v del-m adj-m dcnt (map-keys adj-m))))))
         (res/Err (SsegBadDel))
@@ -1474,7 +1474,7 @@
   (def mseg-live-count ((att SearchSegAttached) (ov-del (map i64 bool))) -> i64
     (let ((nd (searchsegview-doc-count (searchsegattached-view att)))
           (base-d (searchdelrec-deleted-count (searchsegattached-del att)))
-          (ov-d (len (map-keys ov-del))))
+          (ov-d (len ov-del)))
       (fx- nd (fx+ base-d ov-d))))
 
   ;; O(log(T/16)) live document frequency for exact term tm on a SegMapped entry.
@@ -1654,7 +1654,7 @@
              (pkm (mseg-add-range-take-k att ov-del v (searchsegview-raw v) (searchsegview-postings-off v)
                                          (searchsegview-doc-count v) nf (fx- (fxshl 1 nf) 1)
                                          (car rng) (cdr rng) k (map)))
-             (ks (su/sort-i64 (map-keys pkm))))
+             (ks (map-keys pkm)))
         (su/take-i64 ks k nil))))
 
   ;; Materialize full deleted-ordinal map merging ADMD bitmap + overlay deletes (100% tail-recursive).

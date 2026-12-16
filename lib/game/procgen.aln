@@ -20,35 +20,35 @@
       (let ((k (idx x y)))
         (and (fx< k (len cells)) (fx= (u8-vec-ref cells k) 0)))))
 
-  ;; Build outer border walls (1) and interior rooms/pillars, carving a guaranteed snake corridor
-  ;; from start (1, 15) to warp portal (9, 1) plus cross-lanes so every sector is 100% connected.
-  (def- fill-border ((c u8-vec) (i i64)) -> u8-vec
+  ;; Build outer border walls (1) in-place into affine !u8-vec c.
+  (def- fill-border ((c !u8-vec) (i i64)) -> !u8-vec
     (if (fx>= i 187) c
       (let* ((x (fxmod i 11)) (y (fx/ i 11))
              (wall (if (or (fx= x 0) (fx= x 10) (fx= y 0) (fx= y 16)) 1 0)))
         (fill-border (u8-vec-set c i wall) (fx+ i 1)))))
 
-  (def- scatter-pillars ((c u8-vec) (i i64) (rng i64) (density i64)) -> (values u8-vec i64)
-    (if (fx>= i 187) (values c rng)
-      (let* ((x (fxmod i 11)) (y (fx/ i 11)))
-        (if (or (fx<= x 1) (fx>= x 9) (fx<= y 1) (fx>= y 15))
-          (scatter-pillars c (fx+ i 1) rng density)
-          ;; Keep alternating corridor rows/cols mostly navigable for snappy dash gameplay
-          (let* ((r1 (gcore/ag-rng-next rng))
-                 (roll (fxmod r1 100))
-                 (on-grid (and (fx= (fxand x 1) 0) (fx= (fxand y 1) 0)))
-                 (blk (or (and on-grid (fx< roll (fx+ density 35)))
-                          (and (not on-grid) (fx< roll density)))))
-            (scatter-pillars (if blk (u8-vec-set c i 1) c) (fx+ i 1) r1 density))))))
-
-  ;; Carve guaranteed open lane along x=1, y=15, x=9, y=1 and center cross x=5, y=8
-  (def- carve-spine ((c u8-vec) (i i64)) -> u8-vec
+  ;; Carve guaranteed open lane along x=1, y=15, x=9, y=1 and center cross x=5, y=8 in-place.
+  (def- carve-spine ((c !u8-vec) (i i64)) -> u8-vec
     (if (fx>= i 187) c
       (let ((x (fxmod i 11)) (y (fx/ i 11)))
         (if (and (fx> x 0) (fx< x 10) (fx> y 0) (fx< y 16)
                  (or (fx= x 1) (fx= x 9) (fx= x 5) (fx= y 1) (fx= y 8) (fx= y 15)))
           (carve-spine (u8-vec-set c i 0) (fx+ i 1))
           (carve-spine c (fx+ i 1))))))
+
+  ;; Scatter interior crystal pillars in-place and carve the guaranteed spine before freezing.
+  (def- scatter-and-carve ((c !u8-vec) (i i64) (rng i64) (density i64)) -> (values u8-vec i64)
+    (if (fx>= i 187) (values (carve-spine c 0) rng)
+      (let* ((x (fxmod i 11)) (y (fx/ i 11)))
+        (if (or (fx<= x 1) (fx>= x 9) (fx<= y 1) (fx>= y 15))
+          (scatter-and-carve c (fx+ i 1) rng density)
+          ;; Keep alternating corridor rows/cols mostly navigable for snappy dash gameplay
+          (let* ((r1 (gcore/ag-rng-next rng))
+                 (roll (fxmod r1 100))
+                 (on-grid (and (fx= (fxand x 1) 0) (fx= (fxand y 1) 0)))
+                 (blk (or (and on-grid (fx< roll (fx+ density 35)))
+                          (and (not on-grid) (fx< roll density)))))
+            (scatter-and-carve (if blk (u8-vec-set c i 1) c) (fx+ i 1) r1 density))))))
 
   ;; Explicit 32-bit unsigned wrapping multiply `(a * b) mod 2^32` via 16-bit halves.
   (def- u32-mul ((a i64) (b i64)) -> i64
@@ -71,12 +71,10 @@
            (s0 (fxand (fxxor (fxand seed 4294967295) (u32-mul sector-num 2654435761)) 4294967295))
            (r0 (if (fx= s0 0) 2463534242 s0))
            (density (let ((d (fx+ 14 (fx* sec-cl 2)))) (if (fx> d 34) 34 d)))
-           (c0 (fill-border (u8-vec-make 187 0) 0)))
-      (mv-let (c1 r1) (scatter-pillars c0 0 r0 density)
-        (let* ((c2 (carve-spine c1 0))
-               ;; Verify connectivity using exact shortest-path BFS
-               (ok (gp/grid-bfs-reachable? 11 17 c2 1 15 9 1)))
-          (values (if ok c2 (carve-spine c0 0)) r1)))))
+           ((c0 !u8-vec) (fill-border (u8-vec-make 187 0) 0)))
+      (mv-let (c2 r1) (scatter-and-carve c0 0 r0 density)
+        (let ((ok (gp/grid-bfs-reachable? 11 17 c2 1 15 9 1)))
+          (values (if ok c2 (carve-spine (fill-border (u8-vec-make 187 0) 0) 0)) r1)))))
 
   ;; Compute next cardinal step (dx, dy) from (sx, sy) toward (tx, ty) using exact shortest-path BFS.
   (def procgen-next-step ((cells u8-vec) (sx i64) (sy i64) (tx i64) (ty i64)) -> (values i64 i64)

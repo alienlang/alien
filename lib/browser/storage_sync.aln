@@ -28,7 +28,6 @@
   (import browser.verify_sec :as vs)
   (import db.types :as dbt)
   (import db_mobile.validate :as val)
-  (import db_mobile.codec :as cd)
   (import db_mobile.registers :as rg)
   (import db_mobile.sync_tree :as ft)
   (import db_mobile.sync :as sy)
@@ -479,7 +478,7 @@
            (tbls (sy/syncreplica-tables rep)))
       (if (not (has tbls (TID-BOOKMARKS)))
         nil
-        (let ((pks (cd/sort-i64 (map-keys (sy/synctable-cell-rows (get tbls (TID-BOOKMARKS)))) nil)))
+        (let ((pks (map-keys (sy/synctable-cell-rows (get tbls (TID-BOOKMARKS))))))
           (export-bms-loop rep pks nil)))))
 
   ;; Saturating addition capped at 1,000,000 for verified wire-count bounds.

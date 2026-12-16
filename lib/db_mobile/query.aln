@@ -501,9 +501,9 @@
   ;; Precharged Access Path & Filter Execution (100% Tail-Recursive)
   ;; ---------------------------------------------------------------------------
 
-  ;; Integer ceil(log2(max(1, n))) for O(n log n) sort work estimation (100% tail-recursive).
+  ;; Integer ceil(log2(max(1, n))) + acc in O(1) via hardware i64-clz.
   (def- ceil-log2 ((n i64) (acc i64)) -> i64
-    (if (fx<= n 1) acc (ceil-log2 (fx/ (fx+ n 1) 2) (fx+ acc 1))))
+    (if (fx<= n 1) acc (fx+ acc (fx- 64 (i64-clz (fx- n 1))))))
 
   ;; Safe check: if lo <= hi and (hi - lo + 1) <= max-span without 61-bit overflow, return exact span >= 1, else -1.
   (def narrow-span-or-neg ((lo i64) (hi i64) (max-span i64)) -> i64
@@ -721,7 +721,7 @@
                        (vv/make-vblkresult vc nil nil (res/Err (QryWorkLimit))))
                       (t (let ((rmap (en/tablesnap-all-delta-rows ts)))
                            (vv/make-vblkresult vc nil nil
-                             (match (range-pks-loop (sort-i64-fast (map-keys rmap)) lo hi cap 0 nil)
+                             (match (range-pks-loop (map-keys rmap) lo hi cap 0 nil)
                                ((res/Err e) (res/Err e))
                                ((res/Ok pks) (res/Ok (cons (filter-pks-loop pks rmap pred nil)
                                                            (cons tot-w tot-h)))))))))))))))
@@ -753,7 +753,7 @@
                         ((res/Err _) (vv/make-vblkresult (vv/vblkresult-vcache rm) (vv/vblkresult-dirty rm)
                                                          (vv/vblkresult-corrupt-id rm) (res/Err (QryBadPayload))))
                         ((res/Ok rmap)
-                         (let ((pks (sort-i64-fast (map-keys rmap))))
+                         (let ((pks (map-keys rmap)))
                            (vv/make-vblkresult (vv/vblkresult-vcache rm) (vv/vblkresult-dirty rm) nil
                                                (res/Ok (cons (filter-pks-loop pks rmap pred nil)
                                                              (cons tot-w tot-h)))))))))))))))))

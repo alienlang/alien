@@ -941,62 +941,130 @@
           (list 'oom nil c2)
           (list 'ok (take (get c2 'free) n) (put (put c2 'free (drop (get c2 'free) n)) 'nfree (fx- (get c2 'nfree) n)))))))
 
-  ;; Evicts up to need blocks (leaves first, LRU order; parents become leaves and are considered next round).
-  (def- rx-evict ((c any) (need i64)) -> any
-    (if (fx<= need 0)
-      c
-      (let ((cands (rx-candidates c)))
-        (if (null cands) c (rx-evict (rx-evict-list c (take cands need)) (fx- need (imin need (length cands))))))))
+  ;; True iff radix node nd is an unreferenced, ready leaf eligible for LRU eviction.
+  (def- rx-evictable-p ((nd any)) -> bool
+    (and (fx= (get nd 'ref) 0) (fx= (get nd 'nchild) 0) (get nd 'ready)))
 
-  ;; Lexicographic order on (last-clock . node-id) without 61-bit shift wraparound.
-  (def- rx-pair-le-p ((a (pair i64 i64)) (b (pair i64 i64))) -> bool
-    (if (fx= (car a) (car b)) (fx<= (cdr a) (cdr b)) (fx< (car a) (car b))))
+  ;; Strict lexicographic order on (last-clock, node-id) without 61-bit shift wraparound.
+  (def- rx-key-lt-p ((t1 i64) (id1 i64) (t2 i64) (id2 i64)) -> bool
+    (or (fx< t1 t2) (and (fx= t1 t2) (fx< id1 id2))))
 
-  ;; Splits (last . id) pairs into two halves for merge sort.
-  (def- rx-split-pairs ((xs (list (pair i64 i64))) (a (list (pair i64 i64))) (b (list (pair i64 i64))))
-    -> (pair (list (pair i64 i64)) (list (pair i64 i64)))
-    (if (null xs) (cons a b) (rx-split-pairs (cdr xs) b (cons (car xs) a))))
+  ;; Finds the single oldest evictable leaf directly via map-fold without sorting keys or allocating a heap.
+  (def- rx-find-min-leaf ((nodes any)) -> i64
+    (car (map-fold
+           (lambda ((best (pair i64 i64)) (id i64) (nd any)) -> (pair i64 i64)
+             (if (rx-evictable-p nd)
+               (let ((lk (get nd 'last))
+                     (bid (car best)))
+                 (if (or (fx< bid 0) (rx-key-lt-p lk id (cdr best) bid))
+                   (cons id lk)
+                   best))
+               best))
+           (cons -1 0) nodes)))
 
-  ;; Reverses acc onto tail in O(1) stack.
-  (def- rx-rev-pairs ((acc (list (pair i64 i64))) (tail (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (if (null acc) tail (rx-rev-pairs (cdr acc) (cons (car acc) tail))))
+  ;; Collects initial evictable (last . id) pairs and count directly via map-fold (no map-keys sort).
+  (def- rx-collect-leaves ((nodes any)) -> (pair (list (pair i64 i64)) i64)
+    (map-fold
+      (lambda ((acc (pair (list (pair i64 i64)) i64)) (id i64) (nd any)) -> (pair (list (pair i64 i64)) i64)
+        (if (rx-evictable-p nd)
+          (cons (cons (cons (get nd 'last) id) (car acc)) (fx+ (cdr acc) 1))
+          acc))
+      (cons nil 0) nodes))
 
-  ;; Merges two sorted (last . id) lists in O(1) stack.
-  (def- rx-merge-pairs ((a (list (pair i64 i64))) (b (list (pair i64 i64))) (acc (list (pair i64 i64))))
-    -> (list (pair i64 i64))
+  ;; Fills packed min-heap buffer h[2*i]=last, h[2*i+1]=id from collected leaf pairs.
+  (def- rx-heap-fill ((xs (list (pair i64 i64))) (h !i64-vec) (i i64)) -> !i64-vec
+    (if (null xs)
+      h
+      (let* ((pr (car xs))
+             (p (fxshl i 1))
+             ((h1 !i64-vec) (i64-vec-set (i64-vec-set h p (car pr)) (fx+ p 1) (cdr pr))))
+        (rx-heap-fill (cdr xs) h1 (fx+ i 1)))))
+
+  ;; Sifts node i down in packed min-heap h[0..2*sz) ordered by (last, id).
+  (def- rx-heap-sift-down ((h !i64-vec) (sz i64) (i i64)) -> !i64-vec
+    (let ((l (fx+ (fxshl i 1) 1)))
+      (if (fx>= l sz)
+        h
+        (let* ((r (fx+ l 1))
+               (pi (fxshl i 1))
+               (pl (fxshl l 1))
+               (ti (i64-vec-ref h pi))
+               (ei (i64-vec-ref h (fx+ pi 1)))
+               (tl (i64-vec-ref h pl))
+               (el (i64-vec-ref h (fx+ pl 1)))
+               (m1 (if (rx-key-lt-p tl el ti ei) l i))
+               (tm1 (if (fx= m1 l) tl ti))
+               (em1 (if (fx= m1 l) el ei))
+               (m2 (if (fx< r sz)
+                     (let* ((pr (fxshl r 1))
+                            (tr (i64-vec-ref h pr))
+                            (er (i64-vec-ref h (fx+ pr 1))))
+                       (if (rx-key-lt-p tr er tm1 em1) r m1))
+                     m1)))
+          (if (fx= m2 i)
+            h
+            (let* ((pm (fxshl m2 1))
+                   (tm (i64-vec-ref h pm))
+                   (em (i64-vec-ref h (fx+ pm 1)))
+                   ((h1 !i64-vec) (i64-vec-set (i64-vec-set h pi tm) (fx+ pi 1) em))
+                   ((h2 !i64-vec) (i64-vec-set (i64-vec-set h1 pm ti) (fx+ pm 1) ei)))
+              (rx-heap-sift-down h2 sz m2)))))))
+
+  ;; Builds packed min-heap h[0..2*sz) bottom-up in O(sz) time.
+  (def- rx-heap-build ((h !i64-vec) (sz i64) (i i64)) -> !i64-vec
+    (if (fx< i 0)
+      h
+      (let (((h1 !i64-vec) (rx-heap-sift-down h sz i)))
+        (rx-heap-build h1 sz (fx- i 1)))))
+
+  ;; Evicts wave-by-wave from current leaf min-heap h[0..sz), deferring newly uncovered parents to next wave.
+  ;; Invariant: each uncovered parent comes from a distinct popped leaf, so w-cnt <= initial_sz and h is reused in place.
+  (def- rx-evict-heap ((c any) (need i64) (h !i64-vec) (sz i64)
+                       (w-ps (list (pair i64 i64))) (w-cnt i64)) -> any
     (cond
-      ((null a) (rx-rev-pairs acc b))
-      ((null b) (rx-rev-pairs acc a))
-      ((rx-pair-le-p (car a) (car b)) (rx-merge-pairs (cdr a) b (cons (car a) acc)))
-      (t (rx-merge-pairs a (cdr b) (cons (car b) acc)))))
+      ((fx<= need 0) c)
+      ((fx<= sz 0)
+       (if (fx<= w-cnt 0)
+         c
+         (let* (((h0 !i64-vec) (rx-heap-fill w-ps h 0))
+                ((h1 !i64-vec) (rx-heap-build h0 w-cnt (fx- (fxshr w-cnt 1) 1))))
+           (rx-evict-heap c need h1 w-cnt nil 0))))
+      (t
+       (let* ((vid (i64-vec-ref h 1))
+              (nd (rx-node c vid))
+              (pid (get nd 'parent))
+              (c1 (put (rx-remove c vid) 'evictions (fx+ (get c 'evictions) 1)))
+              (pn (if (and (fx> need 1) (fx> pid 0)) (rx-node c1 pid) nil))
+              (has-p (and (not (null pn)) (rx-evictable-p pn)))
+              (w-ps1 (if has-p (cons (cons (get pn 'last) pid) w-ps) w-ps))
+              (w-cnt1 (if has-p (fx+ w-cnt 1) w-cnt))
+              (nsz (fx- sz 1)))
+         (cond
+           ((fx= need 1) c1)
+           ((fx<= nsz 0) (rx-evict-heap c1 (fx- need 1) h 0 w-ps1 w-cnt1))
+           (t
+            (let* ((last-p (fxshl nsz 1))
+                   (lt (i64-vec-ref h last-p))
+                   (le (i64-vec-ref h (fx+ last-p 1)))
+                   ((h1 !i64-vec) (i64-vec-set (i64-vec-set h 0 lt) 1 le))
+                   ((h2 !i64-vec) (rx-heap-sift-down h1 nsz 0)))
+              (rx-evict-heap c1 (fx- need 1) h2 nsz w-ps1 w-cnt1))))))))
 
-  ;; Sorts (last . id) pairs ascending by last use, breaking ties by node id.
-  (def- rx-sort-pairs ((xs (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (if (or (null xs) (null (cdr xs)))
-      xs
-      (let ((h (rx-split-pairs xs nil nil)))
-        (rx-merge-pairs (rx-sort-pairs (car h)) (rx-sort-pairs (cdr h)) nil))))
-
-  ;; Unreferenced ready leaves sorted by last use.
-  (def- rx-candidates ((c any)) -> (list i64)
-    (let* ((nodes (get c 'nodes)) (ks (rx-cand-go nodes (map-keys nodes) nil)))
-      (rx-unpack (rx-sort-pairs ks) nil)))
-  ;; Collects (last . id) of every evictable node.
-  (def- rx-cand-go ((nodes any) (ids (list any)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (if (null ids)
-      acc
-      (let ((nd (get nodes (car ids))))
-        (rx-cand-go nodes (cdr ids)
-                    (if (and (fx= (get nd 'ref) 0) (fx= (get nd 'nchild) 0) (get nd 'ready))
-                      (cons (cons (get nd 'last) (car ids)) acc)
-                      acc)))))
-  ;; Node ids of sorted (last . id) pairs.
-  (def- rx-unpack ((ks (list (pair i64 i64))) (acc (list i64))) -> (list i64)
-    (if (null ks) (reverse acc) (rx-unpack (cdr ks) (cons (cdr (car ks)) acc))))
-
-  ;; Removes nodes (no children) and frees their blocks.
-  (def- rx-evict-list ((c any) (ids (list i64))) -> any
-    (if (null ids) c (rx-evict-list (put (rx-remove c (car ids)) 'evictions (fx+ (get c 'evictions) 1)) (cdr ids))))
+  ;; Evicts up to need blocks in O(N + K log L) via wave-by-wave LRU min-heap preserving exact frontier order.
+  (def- rx-evict ((c any) (need i64)) -> any
+    (cond
+      ((fx<= need 0) c)
+      ((fx= need 1)
+       (let ((vid (rx-find-min-leaf (get c 'nodes))))
+         (if (fx< vid 0) c (put (rx-remove c vid) 'evictions (fx+ (get c 'evictions) 1)))))
+      (t
+       (let* ((pr (rx-collect-leaves (get c 'nodes)))
+              (cnt (cdr pr)))
+         (if (fx<= cnt 0)
+           c
+           (let* (((h0 !i64-vec) (rx-heap-fill (car pr) (i64-vec-make (fxshl cnt 1) 0) 0))
+                  ((h1 !i64-vec) (rx-heap-build h0 cnt (fx- (fxshr cnt 1) 1))))
+             (rx-evict-heap c need h1 cnt nil 0)))))))
 
   ;; Unlinks leaf node id and frees its block, failing closed on missing node or non-leaf.
   (def- rx-remove ((c any) (id i64)) -> any
@@ -1045,10 +1113,9 @@
   (def rx-drop ((c any) (id i64)) -> any
     (rx-remove c id))
 
-  ;; Evicts every unreferenced block (leak checks and cache flushes).
+  ;; Evicts every unreferenced block in O(N + K log L) via incremental min-heap (leak checks and cache flushes).
   (def rx-evict-all ((c any)) -> any
-    (let ((cands (rx-candidates c)))
-      (if (null cands) c (rx-evict-all (rx-evict-list c cands)))))
+    (rx-evict c (rx-node-count c)))
 
   ;; (free nodes referenced-nodes pending-nodes evictions).
   (def rx-stats ((c any)) -> (list i64)
@@ -1230,7 +1297,7 @@
 
   ;; Ensures sequence id has a block for position pos, preempting the newest other running sequence on OOM (never one
   ;; of the plan's sequences): ('ok s) or ('preempted s) when id itself had to yield (or reached max-ctx).
-  (def- ensure-block! ((sess rt/RtSession) (s any) (id any) (pos i64) (plan (list any))) -> (list any) (!io !net !try)
+  (def- ensure-block! ((sess rt/RtSession) (s any) (id any) (pos i64) (planned map)) -> (list any) (!io !net !try)
     (let ((sq (seq s id))
           (pmax (get (get s 'e) 'max-ctx)))
       (cond
@@ -1243,40 +1310,39 @@
                     (sq2 (put (put sq 'blocks blocks) 'nb (fx+ (get sq 'nb) 1))))
                (sv-set-row! sess (get s 'e) (get sq 'row) (pv-slice blocks 0 (get sq2 'nb)))
                (list 'ok (put (seq-put s sq2) 'cache (nth 2 al))))
-             (let ((victim (pick-victim (reverse (get s 'running)) id (plan-ids plan nil))))
+             (let ((victim (pick-victim (reverse (get s 'running)) id planned)))
                (if (null victim)
                  (list 'preempted (retire (put s 'cache (nth 2 al)) id 'preempt 0))
-                 (ensure-block! sess (retire (put s 'cache (nth 2 al)) victim 'preempt 0) id pos plan)))))))))
-  ;; Newest running sequence that is neither id nor already planned this step.
-  (def- pick-victim ((rs (list any)) (id any) (planned (list any))) -> any
+                 (ensure-block! sess (retire (put s 'cache (nth 2 al)) victim 'preempt 0) id pos planned)))))))))
+
+  ;; Newest running sequence that is neither id nor already planned this step (O(1) map membership).
+  (def- pick-victim ((rs (list any)) (id any) (planned map)) -> any
     (cond ((null rs) nil)
-          ((or (equal (car rs) id) (fx>= (index-of planned (car rs) 0) 0)) (pick-victim (cdr rs) id planned))
+          ((or (equal (car rs) id) (has planned (car rs))) (pick-victim (cdr rs) id planned))
           (t (car rs))))
 
-  ;; Plans decode tokens (1 each) for decoding sequences: (s plan budget).
-  (def- plan-decode! ((sess rt/RtSession) (s any) (ids (list any)) (plan (list any)) (budget i64)) -> (list any) (!io !net !try)
+  ;; Plans decode tokens (1 each) for decoding sequences, threading planned membership set: (s plan budget planned).
+  (def- plan-decode! ((sess rt/RtSession) (s any) (ids (list any)) (plan (list any)) (planned map) (budget i64))
+    -> (list any) (!io !net !try)
     (if (or (null ids) (fx<= budget 0))
-      (list s plan budget)
+      (list s plan budget planned)
       (let ((sq (seq s (car ids))))
         (if (or (null sq) (not (eq (get sq 'state) 'running)) (not (fx= (fx- (get sq 'len) (get sq 'ncomp)) 1)))
-          (plan-decode! sess s (cdr ids) plan budget)
-          (let ((r (ensure-block! sess s (car ids) (fx- (get sq 'len) 1) plan)))
+          (plan-decode! sess s (cdr ids) plan planned budget)
+          (let ((r (ensure-block! sess s (car ids) (fx- (get sq 'len) 1) planned)))
             (if (eq (nth 0 r) 'ok)
-              (plan-decode! sess (nth 1 r) (cdr ids) (cons (list (car ids) 1) plan) (fx- budget 1))
-              (plan-decode! sess (nth 1 r) (cdr ids) plan budget)))))))
-  ;; Sequence ids of a plan.
-  (def- plan-ids ((plan (list any)) (acc (list any))) -> (list any)
-    (if (null plan) acc (plan-ids (cdr plan) (cons (car (car plan)) acc))))
+              (plan-decode! sess (nth 1 r) (cdr ids) (cons (list (car ids) 1) plan) (put planned (car ids) t) (fx- budget 1))
+              (plan-decode! sess (nth 1 r) (cdr ids) plan planned budget)))))))
 
-  ;; Plans prefill chunks of running sequences: (s plan budget).
-  (def- plan-prefill ((s any) (ids (list any)) (plan (list any)) (budget i64)) -> (list any)
+  ;; Plans prefill chunks of running sequences in O(R) using threaded planned membership set: (s plan budget).
+  (def- plan-prefill ((s any) (ids (list any)) (plan (list any)) (planned map) (budget i64)) -> (list any)
     (if (or (null ids) (fx<= budget 0))
       (list s plan budget)
       (let* ((sq (seq s (car ids))) (rem (fx- (get sq 'len) (get sq 'ncomp))))
-        (if (and (eq (get sq 'state) 'running) (fx> rem 1) (fx< (index-of (plan-ids plan nil) (car ids) 0) 0))
+        (if (and (eq (get sq 'state) 'running) (fx> rem 1) (not (has planned (car ids))))
           (let ((ch (imin rem (imin budget (get s 'chunk)))))
-            (plan-prefill s (cdr ids) (cons (list (car ids) ch) plan) (fx- budget ch)))
-          (plan-prefill s (cdr ids) plan budget)))))
+            (plan-prefill s (cdr ids) (cons (list (car ids) ch) plan) (put planned (car ids) t) (fx- budget ch)))
+          (plan-prefill s (cdr ids) plan planned budget)))))
 
   ;; Admits waiting requests in FIFO order while rows, blocks and budget remain (requests waiting on an in-flight
   ;; prefix are skipped): (s plan budget).
@@ -1367,15 +1433,15 @@
                'step-ns (cons (list (fx- t1 t0) (length plan) (isum (plan-chunks plan nil) 0)) (get s4 'step-ns)))))))
   ;; Decode-first plan: one token per decoding sequence, then prefill chunks, then admissions: (s plan budget).
   (def- plan-decode-first! ((sess rt/RtSession) (s any)) -> (list any) (!io !net !try)
-    (let* ((d (plan-decode! sess s (get s 'running) nil (get s 'budget)))
-           (p (plan-prefill (nth 0 d) (get (nth 0 d) 'running) (nth 1 d) (nth 2 d))))
+    (let* ((d (plan-decode! sess s (get s 'running) nil (map) (get s 'budget)))
+           (p (plan-prefill (nth 0 d) (get (nth 0 d) 'running) (nth 1 d) (nth 3 d) (nth 2 d))))
       (plan-admit! sess (nth 0 p) (get (nth 0 p) 'waiting) (nth 1 p) (nth 2 p))))
   ;; Prefill-only plan while requests wait (prefill chunks, then admissions): (s plan budget) with 'pf-run advanced, or
   ;; nil when there is no prefill work (the step falls back to decode-first).
   (def- plan-prefill-first! ((sess rt/RtSession) (s any)) -> any (!io !net !try)
     (if (null (get s 'waiting))
       nil
-      (let* ((p (plan-prefill s (get s 'running) nil (get s 'budget)))
+      (let* ((p (plan-prefill s (get s 'running) nil (map) (get s 'budget)))
              (a (plan-admit! sess (nth 0 p) (get (nth 0 p) 'waiting) (nth 1 p) (nth 2 p))))
         (if (null (nth 1 a)) nil (list (put (nth 0 a) 'pf-run (fx+ (get (nth 0 a) 'pf-run) 1)) (nth 1 a) (nth 2 a))))))
   ;; Chunk sizes of a plan.
