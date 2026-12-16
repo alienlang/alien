@@ -1844,14 +1844,10 @@ private fun xatR2TcOverlapCheck(root: Any?): Any? {
         airS.length == 0L -> {
             return null
         }
-        !((xatContains(airS, "\"ext-bytes-owner-id\"")) != null &&
-            (xatContains(airS, "(73728 nil)")) != null &&
-            (xatContains(airS, "\"ext-bytes-tab-ptr\"")) != null &&
-            (xatContains(airS, "(73736 nil)")) != null &&
-            (xatContains(airS, "\"ext-bytes-tab-cap\"")) != null &&
-            (xatContains(airS, "(73744 nil)")) != null &&
-            (xatContains(airS, "\"ext-bytes-live-cnt\"")) != null &&
-            (xatContains(airS, "(73752 nil)")) != null) -> {
+        !((xatContains(airS, "ext-bytes-owner-id:73728 ")) != null &&
+            (xatContains(airS, "ext-bytes-tab-ptr:73736 ")) != null &&
+            (xatContains(airS, "ext-bytes-tab-cap:73744 ")) != null &&
+            (xatContains(airS, "ext-bytes-live-cnt:73752 ")) != null) -> {
             return "src/xa_air.aln: missing ext-bytes TC+73728..73759 named slot definitions"
         }
         else -> {

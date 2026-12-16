@@ -1403,50 +1403,19 @@ func xaAirLPadValsLoop(_ vns: Any?, _ targetN: Any?, _ st: Any?, _ acc: Any?) ->
 /// Map a canonical lowercase type annotation name (e.g. `i64`, `str`, `fn`) to its AIR runtime guard kind.
 func xaAirLGuardKindSym(_ s: Any?) -> Any? {
     let low = stringDowncase(s)
-    if (low == "i64" || low == "fixnum" || low == "fix") {
-        return "fix"
-    } else if (low == "int" || low == "integer") {
-        return "int"
-    } else if (low == "num" || low == "number") {
-        return "number"
-    } else if (low == "str" || low == "string") {
-        return "string"
-    } else if (low == "sym" || low == "symbol") {
-        return "symbol"
-    } else if (low == "vec" || low == "vector") {
-        return "vec"
-    } else if low == "map" {
-        return "map"
-    } else if low == "pair" {
-        return "pair"
-    } else if low == "list" {
-        return "list"
-    } else if (low == "f64" || low == "float") {
-        return "f64"
-    } else if low == "pid" {
-        return "pid"
-    } else if low == "slice" {
-        return "slice"
-    } else if low == "strbuf" {
-        return "strbuf"
-    } else if (low == "ext-bytes" || low == "mut-bytes") {
-        return low
-    } else if (low == "closure" || low == "fn" || low == "function") {
-        return "closure"
-    } else if (low == "f64-vec" ||
-        low == "i64-vec" ||
-        low == "f32-vec" ||
-        low == "i32-vec" ||
-        low == "u8-vec" ||
-        low == "bigint" ||
-        low == "future" ||
-        low == "cell" ||
-        low == "hnode" ||
-        low == "raw-f64-struct" ||
-        low == "raw-i64-struct") {
+    if (xaSetHas(
+        low,
+        " map pair list pid slice strbuf ext-bytes mut-bytes f64-vec i64-vec f32-vec i32-vec u8-vec bigint future cell hnode raw-f64-struct raw-i64-struct int number string symbol vec f64 closure fix "
+    )) != nil {
         return low
     } else {
-        return nil
+        let tbl = " i64:fix fixnum:fix integer:int num:number str:string sym:symbol vector:vec float:f64 fn:closure function:closure "
+        let p0 = xaKvPos(low, tbl)
+        if p0 < 0 {
+            return nil
+        } else {
+            return sub(tbl, p0, stringFind(tbl, " ", p0))
+        }
     }
 }
 

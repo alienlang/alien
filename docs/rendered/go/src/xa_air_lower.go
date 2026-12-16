@@ -1650,50 +1650,19 @@ func xaAirLPadValsLoop(vns any, targetN any, st any, acc any) any {
 // Map a canonical lowercase type annotation name (e.g. `i64`, `str`, `fn`) to its AIR runtime guard kind.
 func xaAirLGuardKindSym(s any) any {
 	low := stringDowncase(s)
-	if (alEqual(low, "i64") || alEqual(low, "fixnum") || alEqual(low, "fix")) {
-		return "fix"
-	} else if (alEqual(low, "int") || alEqual(low, "integer")) {
-		return "int"
-	} else if (alEqual(low, "num") || alEqual(low, "number")) {
-		return "number"
-	} else if (alEqual(low, "str") || alEqual(low, "string")) {
-		return "string"
-	} else if (alEqual(low, "sym") || alEqual(low, "symbol")) {
-		return "symbol"
-	} else if (alEqual(low, "vec") || alEqual(low, "vector")) {
-		return "vec"
-	} else if alEqual(low, "map") {
-		return "map"
-	} else if alEqual(low, "pair") {
-		return "pair"
-	} else if alEqual(low, "list") {
-		return "list"
-	} else if (alEqual(low, "f64") || alEqual(low, "float")) {
-		return "f64"
-	} else if alEqual(low, "pid") {
-		return "pid"
-	} else if alEqual(low, "slice") {
-		return "slice"
-	} else if alEqual(low, "strbuf") {
-		return "strbuf"
-	} else if (alEqual(low, "ext-bytes") || alEqual(low, "mut-bytes")) {
-		return low
-	} else if (alEqual(low, "closure") || alEqual(low, "fn") || alEqual(low, "function")) {
-		return "closure"
-	} else if (alEqual(low, "f64-vec") ||
-		alEqual(low, "i64-vec") ||
-		alEqual(low, "f32-vec") ||
-		alEqual(low, "i32-vec") ||
-		alEqual(low, "u8-vec") ||
-		alEqual(low, "bigint") ||
-		alEqual(low, "future") ||
-		alEqual(low, "cell") ||
-		alEqual(low, "hnode") ||
-		alEqual(low, "raw-f64-struct") ||
-		alEqual(low, "raw-i64-struct")) {
+	if alTruthy(xaSetHas(
+		low,
+		" map pair list pid slice strbuf ext-bytes mut-bytes f64-vec i64-vec f32-vec i32-vec u8-vec bigint future cell hnode raw-f64-struct raw-i64-struct int number string symbol vec f64 closure fix ",
+	)) {
 		return low
 	} else {
-		return nil
+		tbl := " i64:fix fixnum:fix integer:int num:number str:string sym:symbol vector:vec float:f64 fn:closure function:closure "
+		p0 := xaKvPos(low, tbl)
+		if (p0 < 0) {
+			return nil
+		} else {
+			return alSub(tbl, p0, stringFind(tbl, " ", p0))
+		}
 	}
 }
 
