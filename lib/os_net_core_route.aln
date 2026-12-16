@@ -80,12 +80,14 @@
     (source-kind i64) (resolver-id i64) (ifc-id i64) (ifc-epoch i64)
     (query-net-ep i64) (expires-ms i64) (op-id i64) (hop-seq i64) (s3-res-id i64))
 
-  ;; Compute receipt-time capped expiry ans_recv_ms + min(raw_ttl_s, 300) * 1000 (0 when raw_ttl_s <= 0).
+  ;; Compute receipt-time capped expiry ans_recv_ms + min(raw_ttl_s, 300) * 1000, saturating at 61-bit FIXNUM_MAX.
   (def os-net-dns-capped-expiry-ms ((ans-recv-ms i64) (raw-ttl-s i64)) -> i64
     (if (fx<= raw-ttl-s 0)
       0
-      (let ((capped (if (fx> raw-ttl-s 300) 300 raw-ttl-s)))
-        (fx+ ans-recv-ms (fx* capped 1000)))))
+      (let* ((hi 1152921504606846975)
+             (capped (if (fx> raw-ttl-s 300) 300 raw-ttl-s))
+             (delta (fx* capped 1000)))
+        (if (fx> ans-recv-ms (fx- hi delta)) hi (fx+ ans-recv-ms delta)))))
 
   ;; Recursive fold computing (joint_expires_ms . any_zero_ttl) over (ans_recv_ms . raw_ttl_s) pairs.
   (def- joint-expiry-loop ((ps (list (pair i64 i64))) (has-pos bool) (min-exp i64)
