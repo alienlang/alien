@@ -161,7 +161,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
     - **1.43x** matched-arm geomean vs the fastest C/asm library across all 23 image rows (**1.92x** **`libpng 1.6`**, **1.43x** **`libwebp 1.6`**, **1.21x** **`libjpeg-turbo 3.1`** AVX2, and **1.09x-1.78x** **`Wuffs`**)
   - **Real-Time Audio DSP ([Guide](docs/AUDIO-DSP.md) · [Live DSP Studio](https://alienlang.github.io/alien/audio/)):**
     - Zero-allocation AVX2/NEON/Wasm32 SIMD128 DSP compiler covering synths, FX, RNNoise, voice AEC3, and RFC 6716 Opus (**248** Lean 4 proofs)
-    - **1.73x** geomean faster than **`JUCE 8.0.6`**, **8.58x** **`WebRTC 1.3`** AEC3, **1.05x-3.75x** **`xiph/rnnoise`**, and **1.26x-6.29x** **`libopus 1.5.2`** AVX2 with 0-ULP parity
+    - **1.73x** geomean faster than **`JUCE 8.0.6`**, **8.58x** **`WebRTC 1.3`** AEC3, **1.05x-3.75x** **`xiph/rnnoise`**, and **2.18x-5.00x** **`libopus 1.5.2`** AVX2 with 0-ULP parity
   - **Codecs, Unicode, Search & Analytics ([`bench/xlang/`](bench/xlang/README.md) · [`bench/search/`](bench/search/README.md) · [`bench/parquet/`](bench/parquet/README.md)):**
     - Beats C `-O3` and Go on JSON, Regex, CSV, DEFLATE, YAML/TOML/XML, Protobuf/CBOR, and Bzip2/XZ, plus **2.10x** geomean faster than C **`libicu`** on Unicode 16.0
     - Beats **`PyArrow`** (`1.50x-2.23x` 8-core Parquet), **`SQLite3 FTS5`** (`151x` BM25 query), **`libarchive`** (`1.89x` TAR, `3.62x` ZIP), and C/Rust on HNSW vector search (**1.55x-2.35x**)
@@ -191,7 +191,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 - **Named production library baselines:**
   - **OpenSSL `3.5.9`** (Crypto, PQC, TLS 1.3 & QUIC, `27` workloads): **1.54x** geomean
   - **`libjpeg-turbo 3.1` / `libpng 1.6` / `libwebp 1.6` / `Wuffs`** (`23` image rows vs fastest rival): **1.43x** geomean (**1.92x** `libpng`, **1.43x** `libwebp`, **1.21x** `libjpeg-turbo` AVX2, **1.09x-1.78x** `Wuffs`)
-  - **`JUCE 8.0.6`** (Apple M4 Pro Audio DSP, `4` graphs): **1.73x** geomean (plus **8.58x** `WebRTC 1.3` AEC3, **1.05x-3.75x** `xiph/rnnoise`, **1.26x-6.29x** `libopus 1.5.2`)
+  - **`JUCE 8.0.6`** (Apple M4 Pro Audio DSP, `4` graphs): **1.73x** geomean (plus **8.58x** `WebRTC 1.3` AEC3, **1.05x-3.75x** `xiph/rnnoise`, **2.18x-5.00x** `libopus 1.5.2`)
   - **C `libicu`** (Unicode 16.0, `6` ops): **2.10x** geomean
   - Plus **`PyArrow`** (`1.50x-2.23x` 8c Parquet), **`SQLite3 FTS5`** (`151x` BM25 query), and **`libarchive`** (`1.89x` TAR, `3.62x` ZIP)
 
