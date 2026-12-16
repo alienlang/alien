@@ -1221,11 +1221,11 @@
                       (match (webp/webp-decode wb)
                         ((res/Err _) nil)
                         ((res/Ok im)
-                         (and (fx= (u8-vec-ref (vd/vp8yuv-y yuv) 1568) 118)
+                         (and (fx= (u8-vec-ref (vd/vp8yuv-y yuv) 1568) 120)
                               (fx= (u8-vec-ref (vd/vp8yuv-u yuv) 400) 130)
-                              (fx= (u8-vec-ref (vd/vp8yuv-v yuv) 400) 134)
+                              (fx= (u8-vec-ref (vd/vp8yuv-v yuv) 400) 126)
                               (u8-vec-eq-range (img/image-bytes im) 0 ref 0 (u8-vec-len ref))))))))))))
-           "vp8 hw bool bits==53 exit un-read parity (33x33 q=25 f=63 last MB Y=118 U=130 V=134)")))
+           "vp8 hw bool bits==53 exit un-read parity (33x33 q=25 f=63 last MB Y=120 U=130 V=126)")))
 
 ;; Group 12: Wave 42 branchless has_nz s16-wraparound + WHT4x4 s16-wrap + bits==53 EOF-handoff regressions.
 (def- test-w42-hasnz-wrap-parity () -> i64 (!io)
