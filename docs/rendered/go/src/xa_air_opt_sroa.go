@@ -6766,7 +6766,8 @@ func xaAirUiv2ApplyHdr(fn any, blocks []any, hbid int64, hname any, bodyKs any, 
 	tmM := nth(1, er)
 	tid0 := nth(2, er)
 	preB := alGet(idom, hbid)
-	hiv := xaAirBlkInsts(alVecRef(blocks, hbid))
+	hblk := alVecRef(blocks, hbid)
+	hiv := xaAirBlkInsts(hblk)
 	hr := func() any {
 		if ((!(bodyKs == nil)) && (!(preB == nil)) && (!(preB == hbid))) {
 			return xaAirUiv2HoistInvFix(
@@ -6778,6 +6779,7 @@ func xaAirUiv2ApplyHdr(fn any, blocks []any, hbid int64, hname any, bodyKs any, 
 				valtbl,
 				idom,
 				shlByP,
+				xaAirUiv2CollectFixOps(hiv, 0, alLen(hiv), map[any]any{}),
 				tid0,
 				nil,
 				map[any]any{},
@@ -6787,9 +6789,50 @@ func xaAirUiv2ApplyHdr(fn any, blocks []any, hbid int64, hname any, bodyKs any, 
 			return []any{nil, map[any]any{}, map[any]any{}, tid0}
 		}
 	}()
-	addM := func() any { if (nth(0, hr) == nil) { return addM0 }; return alPut(addM0, preB, xaAppendFast(alGet(addM0, preB), reverse(nth(0, hr)))) }()
+	hc := func() any {
+		if ((!(bodyKs == nil)) && (!(preB == nil)) && (!(preB == hbid))) {
+			return xaAirUiv2HoistInvCmp(
+				hiv,
+				0,
+				alLen(hiv),
+				preB,
+				hbid,
+				valtbl,
+				idom,
+				shlByP,
+				nth(3, hr),
+				nth(0, hr),
+				map[any]any{},
+				nth(1, hr),
+			)
+		} else {
+			return []any{nth(0, hr), map[any]any{}, nth(3, hr)}
+		}
+	}()
+	hsub := nth(1, hc)
+	blks0 := func() any {
+		if (alLen(hsub) == 0) {
+			return blocks
+		} else {
+			return xaAirR2ApplyEdits(
+				blocks,
+				0,
+				nb,
+				alPut(map[any]any{}, hbid, xaAirMkBlk(
+					hbid,
+					xaAirBlkName(hblk),
+					xaAirBlkParams(hblk),
+					xaAirUiv2SubHiv(hiv, 0, alLen(hiv), hsub, nil),
+					xaAirBlkTerm(hblk),
+					xaAirBlkAttrs(hblk),
+				)),
+				nil,
+			)
+		}
+	}()
+	addM := func() any { if (nth(0, hc) == nil) { return addM0 }; return alPut(addM0, preB, xaAppendFast(alGet(addM0, preB), reverse(nth(0, hc)))) }()
 	br := xaAirUiv2RwBlks(
-		blocks,
+		blks0,
 		0,
 		nb,
 		hbid,
@@ -6800,7 +6843,7 @@ func xaAirUiv2ApplyHdr(fn any, blocks []any, hbid int64, hname any, bodyKs any, 
 		addM,
 		tmM,
 		valtbl,
-		nth(3, hr),
+		nth(2, hc),
 		nth(1, hr),
 		nil,
 	)
@@ -6810,9 +6853,9 @@ func xaAirUiv2ApplyHdr(fn any, blocks []any, hbid int64, hname any, bodyKs any, 
 	return alCons(xaAirOptRebuildFnBi(fn, bv, xaAirFnBlkidx(fn)), f601)
 }
 
-// Hoists loop-invariant `(l.val.bits q)` (`q` a dominating `val (fix)`) from `H` to `pre-b` for cmp untagging.
+// Hoists loop-invariant `(l.val.bits q)` (`q` a dominating `val (fix)` or `(attr k0/k1 "fix")` operand) from `H` to `pre-b`.
 // local
-func xaAirUiv2HoistInvFix(iv []any, i int64, n int64, preB int64, hbid int64, valtbl any, idom any, shlByP any, tid int64, adds any, sub any, qseen any) any {
+func xaAirUiv2HoistInvFix(iv []any, i int64, n int64, preB int64, hbid int64, valtbl any, idom any, shlByP any, fixOps any, tid int64, adds any, sub any, qseen any) any {
 	if (i >= n) {
 		return []any{adds, sub, qseen, tid}
 	} else {
@@ -6837,6 +6880,7 @@ func xaAirUiv2HoistInvFix(iv []any, i int64, n int64, preB int64, hbid int64, va
 				valtbl,
 				idom,
 				shlByP,
+				fixOps,
 				tid,
 				adds,
 				sub,
@@ -6856,22 +6900,27 @@ func xaAirUiv2HoistInvFix(iv []any, i int64, n int64, preB int64, hbid int64, va
 					valtbl,
 					idom,
 					shlByP,
+					fixOps,
 					tid,
 					adds,
 					alPut(sub, dn, []any{alSym("var"), prev}),
 					qseen,
 				)
 			} else {
-				qfs := xaAirVValFacts(qn, valtbl)
 				qe := xaAirVValEntry(qn, valtbl)
 				qdef := func() any { if pairp(qe) { return nth(3, qe) }; return nil }()
 				inv := alAnd(
-					xaAirVHasFactP(qfs, "fix"),
+					numberp(qdef),
 					func() any {
 						return alAnd(
-							numberp(qdef),
+							(!(qdef == hbid)),
 							func() any {
-								return alAnd((!(qdef == hbid)), func() any { return xaAirVDomP(qdef, preB, idom) })
+								return alAnd(
+									xaAirVDomP(qdef, preB, idom),
+									func() any {
+										return alOr(alHas(fixOps, dn), func() any { return xaAirVHasFactP(xaAirVValFacts(qn, valtbl), "fix") })
+									},
+								)
 							},
 						)
 					},
@@ -6886,6 +6935,7 @@ func xaAirUiv2HoistInvFix(iv []any, i int64, n int64, preB int64, hbid int64, va
 						valtbl,
 						idom,
 						shlByP,
+						fixOps,
 						tid,
 						adds,
 						sub,
@@ -6931,6 +6981,7 @@ func xaAirUiv2HoistInvFix(iv []any, i int64, n int64, preB int64, hbid int64, va
 						valtbl,
 						idom,
 						shlByP,
+						fixOps,
 						alTail(f3),
 						alCons(i3, alCons(i2, alCons(i1, adds))),
 						alPut(sub, dn, []any{alSym("var"), sn}),

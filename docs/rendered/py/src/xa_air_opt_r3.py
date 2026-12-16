@@ -8249,6 +8249,10 @@ def xa_air_r3mb_ver_hdrs(hdrs, fn, blocks: list[Any], nb: int, preds_m, hm, bi, 
                 (not al_num_eq(head(outs), h)) and
                 al_truthy(xa_air_v_has_attr_p(hat, "loop-header")) and
                 (not al_truthy(xa_air_v_has_attr_p(hat, "r3mlb-done"))) and
+                (not al_truthy(xa_air_v_has_attr_p(hat, "lv-bce-fh"))) and
+                (not al_truthy(xa_air_v_has_attr_p(hat, "lv-wfh"))) and
+                (not ((hnm + "_lf0") in bi)) and
+                (not ((hnm + "_lve0") in bi)) and
                 (not al_truthy(xa_air_v_has_attr_p(hat, "cold"))) and
                 (not al_truthy(xa_air_v_has_attr_p(hat, "handler"))) and
                 (not (hnm in it)) and

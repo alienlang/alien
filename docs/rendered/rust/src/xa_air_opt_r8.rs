@@ -1125,7 +1125,7 @@ fn xa_air_r1_ovf_walk(wl: Val, tid: i64, def_m: Val, vt: Val, ovf_m: Val) -> Val
     }
 }
 
-/// Collect single-pred signed `l.lt` branch facts (`x -> (list (tid . y) ...)`) and overflow guards into `(lt-m . ovf-m)`.
+/// Collect single-pred signed `<` facts from `l.lt`/`l.gt` (true arm) and `l.ge`/`l.le` (false arm), plus overflow guards.
 pub fn xa_air_r1_collect_lt(blocks: Vec<Val>, b: i64, nb: i64, blkidx: Val, pred_cnt: Val, def_m: Val, vt: Val, m8_m: Val, sw_m: Val, lt_m: Val, ovf_m: Val) -> Val {
     if (b >= nb) {
         cons(lt_m, ovf_m)
@@ -1140,36 +1140,40 @@ pub fn xa_air_r1_collect_lt(blocks: Vec<Val>, b: i64, nb: i64, blkidx: Val, pred
                 (xa_list_len(tas) == 3) &&
                 (
                     al_eq(xa_air_v_op_tag(nth(0, tas)), sym("var")) &&
-                    al_eq(xa_air_v_op_tag(nth(1, tas)), sym("blk-ref"))
+                    (
+                        al_eq(xa_air_v_op_tag(nth(1, tas)), sym("blk-ref")) &&
+                        al_eq(xa_air_v_op_tag(nth(2, tas)), sym("blk-ref"))
+                    )
                 )
             );
             let tid = (if al_truthy(&(ok)) { blkidx.get(xa_air_v_op_arg1(nth(1, tas))) } else { None });
-            if (tid.is_none() || (!(pred_cnt.get(tid) == 1))) {
+            let fid = (if al_truthy(&(ok)) { blkidx.get(xa_air_v_op_arg1(nth(2, tas))) } else { None });
+            let t_ok = ((!tid.is_none()) && (pred_cnt.get(tid) == 1));
+            let f_ok = ((!fid.is_none()) && (pred_cnt.get(fid) == 1));
+            if ((!al_truthy(&(t_ok))) && (!al_truthy(&(f_ok)))) {
                 xa_air_r1_collect_lt(blocks, al_wrap((b + 1)), nb, blkidx, pred_cnt, def_m, vt, m8_m, sw_m, lt_m, ovf_m)
             } else {
                 let cn = xa_air_v_op_arg1(nth(0, tas));
                 let ci = def_m.get(cn);
-                let ovf1 = xa_air_r1_ovf_walk(vec![cons(cn, 10)], tid, def_m, vt, ovf_m);
-                let lt1 = if ((!ci.is_none()) &&
-                        (xa_air_inst_op(ci).to_string() == "l.lt") &&
-                        (xa_list_len(xa_air_inst_args(ci)) == 2) &&
-                        al_eq(xa_air_v_op_tag(nth(0, xa_air_inst_args(ci))), sym("var")) &&
-                        al_eq(xa_air_v_op_tag(nth(1, xa_air_inst_args(ci))), sym("var"))) {
-                    {
-                        let vx = xa_air_v_op_arg1(nth(0, xa_air_inst_args(ci)));
-                        let vy = xa_air_v_op_arg1(nth(1, xa_air_inst_args(ci)));
-                        if (((xa_air_v_val_type(vx, vt)).to_string() == "i64") &&
-                            ((xa_air_v_val_type(vy, vt)).to_string() == "i64") &&
-                            (m8_m.contains_key(vy) || (xa_air_r1_op_sw(vec![sym("var"), vy], sw_m) <= 61))) {
-                            map_put(lt_m, vx, cons(cons(tid, vy), lt_m.get(vx)))
-                        } else {
-                            lt_m
-                        }
-                    }
+                let ovf1 = if al_truthy(&(t_ok)) {
+                    xa_air_r1_ovf_walk(vec![cons(cn, 10)], tid, def_m, vt, ovf_m)
+                } else {
+                    ovf_m
+                };
+                let cop = (if ci.is_none() { "" } else { xa_air_inst_op(ci).to_string() });
+                let cas = (if ci.is_none() { None } else { xa_air_inst_args(ci) });
+                let cat = (if ci.is_none() { None } else { xa_air_inst_attrs(ci) });
+                let lt1 = if (al_truthy(&(t_ok)) && (xa_list_len(cas) == 2) && ((cop == "l.lt") || (cop == "l.gt"))) {
+                    xa_air_r1_lt_rec(cop, nth(0, cas), nth(1, cas), cat, tid, vt, m8_m, sw_m, lt_m)
                 } else {
                     lt_m
                 };
-                xa_air_r1_collect_lt(blocks, al_wrap((b + 1)), nb, blkidx, pred_cnt, def_m, vt, m8_m, sw_m, lt1, ovf1)
+                let lt2 = if (al_truthy(&(f_ok)) && (xa_list_len(cas) == 2) && ((cop == "l.ge") || (cop == "l.le"))) {
+                    xa_air_r1_lt_rec(cop, nth(0, cas), nth(1, cas), cat, fid, vt, m8_m, sw_m, lt1)
+                } else {
+                    lt1
+                };
+                xa_air_r1_collect_lt(blocks, al_wrap((b + 1)), nb, blkidx, pred_cnt, def_m, vt, m8_m, sw_m, lt2, ovf1)
             }
         }
     }
@@ -1223,7 +1227,7 @@ fn xa_air_r1_yh_scan(es: Val, b: i64, def_m: Val, ovf_m: Val, idom: Val, nb: i64
     }
 }
 
-/// True when `v` has a dominating `(l.lt v y)` at block `b` with proven signed headroom `>= k`.
+/// True when `v` has a dominating signed `v < y` at block `b` with proven signed headroom `>= k`.
 /// On raw path (`raw-p` true), require `sw(y) <= 61` (never accept `m8-m`-only tagged bounds).
 pub fn xa_air_r1_lt_ok_p(es: Val, k: i64, b: i64, raw_p: Val, sw_m: Val, def_m: Val, ovf_m: Val, idom: Val, nb: i64) -> Val {
     if es.is_none() {
@@ -1231,16 +1235,20 @@ pub fn xa_air_r1_lt_ok_p(es: Val, k: i64, b: i64, raw_p: Val, sw_m: Val, def_m: 
     } else if al_truthy(&({
         let vy = tail(head(es));
         if al_truthy(&(xa_air_r1_dom_p(head(head(es)), b, idom, nb))) {
-            (
-                ((!al_truthy(&(raw_p))) || (xa_air_r1_op_sw(vec![sym("var"), vy], sw_m) <= 61)) &&
+            if (pairp(vy) && al_eq(head(vy), sym("imm"))) {
+                xa_air_r1_lt_imm_ok_p(tail(vy), k, raw_p)
+            } else {
                 (
-                    (k == 1) ||
+                    ((!al_truthy(&(raw_p))) || (xa_air_r1_op_sw(vec![sym("var"), vy], sw_m) <= 61)) &&
                     (
-                        ((!al_truthy(&(raw_p))) && (xa_air_r1_op_sw(vec![sym("var"), vy], sw_m) <= 61)) ||
-                        (xa_air_r1_y_headroom(vy, b, raw_p, def_m, ovf_m, idom, nb, 3) >= k)
+                        (k == 1) ||
+                        (
+                            ((!al_truthy(&(raw_p))) && (xa_air_r1_op_sw(vec![sym("var"), vy], sw_m) <= 61)) ||
+                            (xa_air_r1_y_headroom(vy, b, raw_p, def_m, ovf_m, idom, nb, 3) >= k)
+                        )
                     )
                 )
-            )
+            }
         } else {
             None
         }

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 202 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 201 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -6811,6 +6811,7 @@ func xaAirOptSfInsts(insts []any, i int64, n int64, valtbl any, usesM any, sar3M
 				op,
 				func() any { if (nargs == nil) { return a0 }; return nth(0, nargs) }(),
 				func() any { if (nargs == nil) { return a1 }; return nth(1, nargs) }(),
+				func() any { if (nargs == nil) { return attrs }; return nil }(),
 			})
 			if (!(nargs == nil)) {
 				nins := xaAirMkInst(dsts, op, nargs, facts, xaAirInstSrc(ins), nil)
@@ -6881,42 +6882,6 @@ func xaAirOptSfInsts(insts []any, i int64, n int64, valtbl any, usesM any, sar3M
 	}
 }
 
-// Derive `(lt-m . ge0-m)` refinements along single-pred edge `from -> tgt` of `br c T F`.
-// local
-func xaAirOptSfEdgeLt(ci any, pol any, ltM any, ge0M any, f61 any, lenM any, akM any) any {
-	if (!pairp(ci)) {
-		return alCons(ltM, ge0M)
-	} else {
-		op0 := nth(0, ci)
-		op := func() any { if alTruthy(pol) { return op0 }; return xaAirOptLDpNegCmp(op0) }()
-		a := nth(1, ci)
-		b := nth(2, ci)
-		av := func() any { if alEq(xaAirVOpTag(a), alSym("var")) { return xaAirVOpArg1(a) }; return nil }()
-		bv := func() any { if alEq(xaAirVOpTag(b), alSym("var")) { return xaAirVOpArg1(b) }; return nil }()
-		if (alEqual(op, "l.lt") && (!(av == nil)) && (!(bv == nil)) && alHas(f61, av) && alHas(f61, bv)) {
-			lt1 := func() any { if (alHas(ltM, av) && (alGet(ltM, av) >= 1)) { return ltM }; return alPut(ltM, av, 1) }()
-			g1 := func() any { if alHas(ge0M, av) { return alPut(ge0M, bv, true) }; return ge0M }()
-			return alCons(lt1, g1)
-		} else if (alEqual(op, "l.gt") && (!(av == nil)) && (!(bv == nil)) && alHas(f61, av) && alHas(f61, bv)) {
-			lt1 := func() any { if (alHas(ltM, bv) && (alGet(ltM, bv) >= 1)) { return ltM }; return alPut(ltM, bv, 1) }()
-			g1 := func() any { if alHas(ge0M, bv) { return alPut(ge0M, av, true) }; return ge0M }()
-			return alCons(lt1, g1)
-		} else if (alEqual(op, "l.ult") && (!(av == nil)) && (!(bv == nil)) && alHas(lenM, bv)) {
-			lt1 := func() any { if (alHas(ltM, av) && (alGet(ltM, av) >= 1)) { return ltM }; return alPut(ltM, av, 1) }()
-			g1 := alPut(ge0M, av, true)
-			ak := alGet(akM, av)
-			if (pairp(ak) && alHas(f61, alHead(ak))) {
-				mx := alWrap((alTail(ak) + 1))
-				return alCons(func() any { if (alHas(lt1, alHead(ak)) && (alGet(lt1, alHead(ak)) >= mx)) { return lt1 }; return alPut(lt1, alHead(ak), mx) }(), g1)
-			} else {
-				return alCons(lt1, g1)
-			}
-		} else {
-			return alCons(ltM, ge0M)
-		}
-	}
-}
-
 // Dominator-tree RPO walk applying cross-block shift factoring and collecting edits + deferred substitutions.
 // local
 func xaAirOptSfRpo(rpo any, blocks []any, blkidx any, idom any, predCnt any, valtbl any, usesM any, sar3M any, f60Seed any, nomv any, instTgts any, incM any, stEm any, edgeM any, subst any, tid int64, edits any) any {
@@ -6941,7 +6906,17 @@ func xaAirOptSfRpo(rpo any, blocks []any, blkidx any, idom any, predCnt any, val
 				return nil
 			}
 		}()
-		shlOk := alOr(nomv, func() any { return alEqual(alGet(predCnt, b), 1) })
+		shlOk := alOr(
+			nomv,
+			func() any {
+				return alOr(
+					alEqual(alGet(predCnt, b), 1),
+					func() any {
+						return xaAirVHasAttrP(xaAirBlkAttrs(blk), "lv-bce-fh")
+					},
+				)
+			},
+		)
 		shl0 := func() any { if (alTruthy(shlOk) && pairp(inh)) { return nth(0, inh) }; return map[any]any{} }()
 		f61a := func() any { if pairp(inh) { return nth(1, inh) }; return f60Seed }()
 		f60a := func() any { if pairp(inh) { return nth(2, inh) }; return f60Seed }()
@@ -6989,8 +6964,8 @@ func xaAirOptSfRpo(rpo any, blocks []any, blkidx any, idom any, predCnt any, val
 				fbn := func() any { if alEq(xaAirVOpTag(nth(2, tas)), alSym("blk-ref")) { return alStr(xaAirVOpArg1(nth(2, tas))) }; return nil }()
 				tbi := func() any { if (tbn == nil) { return nil }; return alGet(blkidx, tbn) }()
 				fbi := func() any { if (fbn == nil) { return nil }; return alGet(blkidx, fbn) }()
-				pt := xaAirOptSfEdgeLt(ci, true, nth(7, r), nth(8, r), nth(5, r), nth(10, r), nth(11, r))
-				pf := xaAirOptSfEdgeLt(ci, nil, nth(7, r), nth(8, r), nth(5, r), nth(10, r), nth(11, r))
+				pt := xaAirOptSfEdgeLtEx(ci, true, nth(7, r), nth(8, r), nth(5, r), nth(4, r), nth(10, r), nth(11, r))
+				pf := xaAirOptSfEdgeLtEx(ci, nil, nth(7, r), nth(8, r), nth(5, r), nth(4, r), nth(10, r), nth(11, r))
 				tNegOk := alAnd(
 					(!(tbi == nil)),
 					func() any {

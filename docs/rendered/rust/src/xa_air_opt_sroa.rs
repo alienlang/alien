@@ -5564,27 +5564,65 @@ fn xa_air_uiv2_apply_hdr(fn_: Val, blocks: Vec<Val>, hbid: i64, hname: Val, body
     let tm_m = nth(1, er);
     let tid0 = nth(2, er);
     let pre_b = idom.get(hbid);
-    let hiv = xa_air_blk_insts(al_vec_ref(blocks, hbid));
+    let hblk = al_vec_ref(blocks, hbid);
+    let hiv = xa_air_blk_insts(hblk);
     let hr = if ((!body_ks.is_none()) && (!pre_b.is_none()) && (!(pre_b == hbid))) {
-        xa_air_uiv2_hoist_inv_fix(hiv, 0, hiv.len(), pre_b, hbid, valtbl, idom, shl_by_p, tid0, None, HashMap::new(), HashMap::new())
+        xa_air_uiv2_hoist_inv_fix(hiv, 0, hiv.len(), pre_b, hbid, valtbl, idom, shl_by_p, xa_air_uiv2_collect_fix_ops(hiv, 0, hiv.len(), HashMap::new()), tid0, None, HashMap::new(), HashMap::new())
     } else {
         vec![None, HashMap::new(), HashMap::new(), tid0]
     };
-    let add_m = if (nth(0, hr)).is_none() {
+    let hc = if ((!body_ks.is_none()) && (!pre_b.is_none()) && (!(pre_b == hbid))) {
+        xa_air_uiv2_hoist_inv_cmp(
+            hiv,
+            0,
+            hiv.len(),
+            pre_b,
+            hbid,
+            valtbl,
+            idom,
+            shl_by_p,
+            nth(3, hr),
+            nth(0, hr),
+            HashMap::new(),
+            nth(1, hr)
+        )
+    } else {
+        vec![nth(0, hr), HashMap::new(), nth(3, hr)]
+    };
+    let hsub = nth(1, hc);
+    let blks0 = if (hsub.len() == 0) {
+        blocks
+    } else {
+        xa_air_r2_apply_edits(
+            blocks,
+            0,
+            nb,
+            map_put(HashMap::new(), hbid, xa_air_mk_blk(
+                hbid,
+                xa_air_blk_name(hblk),
+                xa_air_blk_params(hblk),
+                xa_air_uiv2_sub_hiv(hiv, 0, hiv.len(), hsub, None),
+                xa_air_blk_term(hblk),
+                xa_air_blk_attrs(hblk)
+            )),
+            None
+        )
+    };
+    let add_m = if (nth(0, hc)).is_none() {
         add_m0
     } else {
-        map_put(add_m0, pre_b, xa_append_fast(add_m0.get(pre_b), reverse(nth(0, hr))))
+        map_put(add_m0, pre_b, xa_append_fast(add_m0.get(pre_b), reverse(nth(0, hc))))
     };
-    let br = xa_air_uiv2_rw_blks(blocks, 0, nb, hbid, sel_pos, sel_nm, shl_by_p, prep, add_m, tm_m, valtbl, nth(3, hr), nth(1, hr), None);
+    let br = xa_air_uiv2_rw_blks(blks0, 0, nb, hbid, sel_pos, sel_nm, shl_by_p, prep, add_m, tm_m, valtbl, nth(2, hc), nth(1, hr), None);
     let bv0 = head(br);
     let sub = tail(br);
     let bv = (if (sub.len() == 0) { bv0 } else { xa_air_opt_apply_subst_blks(bv0, 0, nb, sub, None) });
     cons(xa_air_opt_rebuild_fn_bi(fn_, bv, xa_air_fn_blkidx(fn_)), f60_1)
 }
 
-/// Hoists loop-invariant `(l.val.bits q)` (`q` a dominating `val (fix)`) from `H` to `pre-b` for cmp untagging.
+/// Hoists loop-invariant `(l.val.bits q)` (`q` a dominating `val (fix)` or `(attr k0/k1 "fix")` operand) from `H` to `pre-b`.
 // local
-fn xa_air_uiv2_hoist_inv_fix(iv: Vec<Val>, i: i64, n: i64, pre_b: i64, hbid: i64, valtbl: Val, idom: Val, shl_by_p: Val, tid: i64, adds: Val, sub: Val, qseen: Val) -> Val {
+fn xa_air_uiv2_hoist_inv_fix(iv: Vec<Val>, i: i64, n: i64, pre_b: i64, hbid: i64, valtbl: Val, idom: Val, shl_by_p: Val, fix_ops: Val, tid: i64, adds: Val, sub: Val, qseen: Val) -> Val {
     if (i >= n) {
         vec![adds, sub, qseen, tid]
     } else {
@@ -5612,20 +5650,27 @@ fn xa_air_uiv2_hoist_inv_fix(iv: Vec<Val>, i: i64, n: i64, pre_b: i64, hbid: i64
             )
         );
         if (!al_truthy(&(ok))) {
-            xa_air_uiv2_hoist_inv_fix(iv, al_wrap((i + 1)), n, pre_b, hbid, valtbl, idom, shl_by_p, tid, adds, sub, qseen)
+            xa_air_uiv2_hoist_inv_fix(iv, al_wrap((i + 1)), n, pre_b, hbid, valtbl, idom, shl_by_p, fix_ops, tid, adds, sub, qseen)
         } else {
             let qn = xa_air_v_op_arg1(head(as_));
             let dn = xa_air_v_dst_name(head(ds));
             let prev = qseen.get(qn);
             if (!prev.is_none()) {
-                xa_air_uiv2_hoist_inv_fix(iv, al_wrap((i + 1)), n, pre_b, hbid, valtbl, idom, shl_by_p, tid, adds, map_put(sub, dn, vec![sym("var"), prev]), qseen)
+                xa_air_uiv2_hoist_inv_fix(iv, al_wrap((i + 1)), n, pre_b, hbid, valtbl, idom, shl_by_p, fix_ops, tid, adds, map_put(sub, dn, vec![sym("var"), prev]), qseen)
             } else {
-                let qfs = xa_air_v_val_facts(qn, valtbl);
                 let qe = xa_air_v_val_entry(qn, valtbl);
                 let qdef = (if pairp(qe) { nth(3, qe) } else { None });
-                let inv = if al_truthy(&(xa_air_v_has_fact_p(qfs, "fix"))) {
-                    if numberp(qdef) {
-                        (if (!(qdef == hbid)) { xa_air_v_dom_p(qdef, pre_b, idom) } else { None })
+                let inv = if numberp(qdef) {
+                    if (!(qdef == hbid)) {
+                        if al_truthy(&(xa_air_v_dom_p(qdef, pre_b, idom))) {
+                            if fix_ops.contains_key(dn) {
+                                true
+                            } else {
+                                xa_air_v_has_fact_p(xa_air_v_val_facts(qn, valtbl), "fix")
+                            }
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
@@ -5633,7 +5678,7 @@ fn xa_air_uiv2_hoist_inv_fix(iv: Vec<Val>, i: i64, n: i64, pre_b: i64, hbid: i64
                     None
                 };
                 if (!al_truthy(&(inv))) {
-                    xa_air_uiv2_hoist_inv_fix(iv, al_wrap((i + 1)), n, pre_b, hbid, valtbl, idom, shl_by_p, tid, adds, sub, qseen)
+                    xa_air_uiv2_hoist_inv_fix(iv, al_wrap((i + 1)), n, pre_b, hbid, valtbl, idom, shl_by_p, fix_ops, tid, adds, sub, qseen)
                 } else {
                     let f1 = xa_air_opt_fresh_var("uiv2ib_", tid, valtbl);
                     let bn = head(f1);
@@ -5658,7 +5703,7 @@ fn xa_air_uiv2_hoist_inv_fix(iv: Vec<Val>, i: i64, n: i64, pre_b: i64, hbid: i64
                         None,
                         None
                     );
-                    xa_air_uiv2_hoist_inv_fix(iv, al_wrap((i + 1)), n, pre_b, hbid, valtbl, idom, shl_by_p, tail(f3), cons(i3, cons(i2, cons(i1, adds))), map_put(sub, dn, vec![sym("var"), sn]), map_put(qseen, qn, sn))
+                    xa_air_uiv2_hoist_inv_fix(iv, al_wrap((i + 1)), n, pre_b, hbid, valtbl, idom, shl_by_p, fix_ops, tail(f3), cons(i3, cons(i2, cons(i1, adds))), map_put(sub, dn, vec![sym("var"), sn]), map_put(qseen, qn, sn))
                 }
             }
         }

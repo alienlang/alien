@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 144 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 148 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_a64_sw_rewrite_pfx/11, xa_be_a64_sw_dead_lbls/6, xa_be_a64_sw_drop_dead_exits/4, xa_be_a64_sw_scan_pure_loop/6, xa_be_a64_sw_find_lbl_tail/2, xa_be_a64_sw_classify_loop_tgts/9, xa_be_a64_sw_alloc_lbl_map/4, xa_be_a64_sw_clone_loop_insns/3, xa_be_a64_sw_emit_loop_exits/6, xa_be_a64_sw_emit_loop_frs/4, xa_be_a64_sw_try_pure_loop/7, xa_be_a64_tco_fn_ok_p/3, xa_be_a64_tco_match_epi/5, xa_be_a64_tco_collect_epis/2, xa_be_a64_tco_rewrite/4, xa_be_a64_peep_sibling_tco/4, xa_be_a64_ccsw_cold_callee_p/1, xa_be_a64_ccsw_reads_flags_p/1, xa_be_a64_ccsw_setup_ok_p/4, xa_be_a64_ccsw_parse_cold_blk/8, xa_be_a64_ccsw_match_hot_epi/2, xa_be_a64_ccsw_partition/5, xa_be_a64_ccsw_rt_arg_mask/1, xa_be_a64_ccsw_items_mask/3, xa_be_a64_ccsw_insns_mask/3, xa_be_a64_ccsw_entry_copies/2, xa_be_a64_ccsw_cs_list/3, xa_be_a64_ccsw_assign/5, xa_be_a64_ccsw_solve_cold_lives/6, xa_be_a64_ccsw_find_bl_live/3, xa_be_a64_ccsw_extract_bl_lives/7, xa_be_a64_ccsw_cold_lbl_set/2, xa_be_a64_ccsw_slot_pairs/5, xa_be_a64_ccsw_emit_saves/2, xa_be_a64_ccsw_emit_loads/2, xa_be_a64_ccsw_emit_nils/3, xa_be_a64_ccsw_subst_list/3, xa_be_a64_ccsw_emit_bridge_a/7, xa_be_a64_ccsw_bl/2, xa_be_a64_ccsw_emit_items/9, xa_be_a64_cold_call_sw_ex/7, xa_be_a64_shrink_wrap/5, xa_be_a64_jtbl_reg_bref/5, xa_be_a64_jtbl_reg_arms/5, xa_be_a64_collect_jtbl_blks/7, xa_be_a64_find_shared_epi/7, xa_be_a64_emit_fn_body_ex/17, xa_be_a64_sv_scan_blks/5, xa_be_a64_sv_init_loop/4, xa_be_a64_compute_sv_lbls/2, xa_be_a64_peep_sink_cold_mov/1, xa_be_a64_peep_final_reloads/3, xa_be_a64_pp_dead_after_p/9, xa_be_a64_compact_exit_trap_p/1, xa_be_a64_ra_remat_nhr_ipra/8, xa_be_a64_compile_fn_with_tgt_sv_nhr_ipra/10, xa_be_a64_compile_fn_ev/7, xa_be_a64_compile_fn_with_tgt_sv_nhr/9, xa_be_a64_compile_fn_with_tgt_ipra/9, xa_be_a64_compile_fn_with_tgt_sv/8, xa_be_a64_compile_fn_with_tgt/7, xa_be_a64_compile_fn_opts/6, xa_be_a64_compile_mod_loop_with_tgt/8, xa_be_a64_compile_mod_loop_opts/7, xa_be_a64_cmod_chunk_init/2, xa_be_a64_cmod_merge_final/10, xa_be_a64_par_take_drop/3, xa_be_a64_par_merge_intern/2, xa_be_a64_par_split_tasks_sv/14, xa_be_a64_par_split_tasks/13, xa_be_a64_par_compile_chunk/1, xa_be_a64_par_merge_res/14, xa_be_a64_ev_has_body_lbl_p/5, xa_be_a64_ev_sw_join_scan/4, xa_be_a64_ev_sw_join_p/3, xa_be_a64_ev_last_dup_loop/4, xa_be_a64_ev_hot_blks/4]).
 
@@ -823,7 +823,7 @@ xa_be_a64_ccsw_cold_callee_p(Lbl) ->
                                         true ->
                                             xa_set_has(
                                                 Lbl,
-                                                " rt_b_char_code_at rt_b_vec_ref rt_b_string_ref rt_alloc rt_alloc_slow rt_alloc_big rt_add2 rt_sub2 rt_mul2 rt_div2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_mod2 rt_neg rt_cmp rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_at rt_rem_slot rt_b_bytes_skip_ws rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_error rt_b_error_str "
+                                                " rt_b_char_code_at rt_b_vec_ref rt_b_string_ref rt_alloc rt_alloc_slow rt_alloc_big rt_add2 rt_sub2 rt_mul2 rt_div2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_mod2 rt_neg rt_cmp rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_at rt_rem_slot rt_b_bytes_skip_ws rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_find_html_special rt_b_error rt_b_error_str rt_i64_to_val rt_u64_to_val rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_read_u32_be rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_read_u64_be rt_ffi_write_i32 rt_ffi_write_i64 rt_ffi_write_u32_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_read_f32 rt_ffi_write_f64 rt_ffi_write_f32 rt_ffi_ptr_add rt_ffi_crc32 rt_ffi_crc32c "
                                             );
                                         false -> nil
                                     end;
@@ -834,6 +834,72 @@ xa_be_a64_ccsw_cold_callee_p(Lbl) ->
                 false -> nil
             end;
         false -> nil
+    end.
+
+%% True when `ins` is a local-target conditional branch (`bcond`/`cbz`/`cbnz`/`tbz`/`tbnz`) safe after bridge teardown.
+% local
+xa_be_a64_ccsw_local_cbr_p(Ins) ->
+    Op = al_car(Ins),
+    case (Op =:= bcond) of
+        true -> xa_be_x64_peep_local_lbl_p(al_nth(2, Ins));
+        false -> case ((Op =:= cbz) orelse (Op =:= cbnz)) of
+            true -> case (al_nth(1, Ins) >= 0) of
+                true ->
+                    case (al_nth(1, Ins) < 29) of
+                        true ->
+                            xa_be_x64_peep_local_lbl_p(al_nth(2, Ins));
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+            false -> case ((Op =:= tbz) orelse (Op =:= tbnz)) of
+                true -> case (al_nth(1, Ins) >= 0) of
+                    true ->
+                        case (al_nth(1, Ins) < 29) of
+                            true ->
+                                xa_be_x64_peep_local_lbl_p(al_nth(3, Ins));
+                            false -> nil
+                        end;
+                    false -> nil
+                end;
+                false -> nil
+            end
+        end
+    end.
+
+%% Parse the fallthrough tail after a post-call local conditional branch (`0..4` pure non-fp/sp/lr insns ending in a
+%% local `b` or canonical framed epilogue), returning `(cons (cons 'br2 tail-insns) rest-after)` or nil.
+% local
+xa_be_a64_ccsw_parse_br2(Cbr, Xs, Post2Rev, M) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse (M > 4)) of
+        true -> nil;
+        false ->
+            Ins = al_car(Xs),
+            Op = al_car(Ins),
+            R1 = al_cdr(Xs),
+            case ((Op =:= b) andalso al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(1, Ins)))) of
+                true -> al_cons([br2 | al_cons(Cbr, lists:reverse(al_cons(Ins, Post2Rev)))], R1);
+                false -> case al_truthy(xa_be_a64_rcs_uses_fp_sp_lr_p(Ins)) of
+                    true -> Ep = xa_be_a64_ccsw_match_hot_epi(Xs, 0),
+                    case (Ep =:= nil orelse Ep =:= []) of
+                        true -> nil;
+                        false -> al_cons([br2 | al_cons(Cbr, lists:reverse(al_cons(al_car(Ep), Post2Rev)))], al_cdr(Ep))
+                    end;
+                    false -> case al_truthy(case Op of
+                        AlCase_1 when AlCase_1 =:= lbl; AlCase_1 =:= bl; AlCase_1 =:= blr; AlCase_1 =:= br; AlCase_1 =:= b; AlCase_1 =:= 'b-far'; AlCase_1 =:= bcond; AlCase_1 =:= 'bcond-far'; AlCase_1 =:= cbz; AlCase_1 =:= 'cbz-far'; AlCase_1 =:= cbnz; AlCase_1 =:= 'cbnz-far'; AlCase_1 =:= tbz; AlCase_1 =:= 'tbz-far'; AlCase_1 =:= tbnz; AlCase_1 =:= 'tbnz-far'; AlCase_1 =:= ret; AlCase_1 =:= brk; AlCase_1 =:= svc; AlCase_1 =:= 'stp-pre'; AlCase_1 =:= 'ldp-post' -> true;
+                        _ -> nil
+                    end) of
+                        true -> nil;
+                        false -> case (not al_truthy(xa_be_a64_rcs_known_op_p(Op))) of
+                            true -> nil;
+                            false -> case ((Op =:= 'adr-lbl') andalso al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(2, Ins)))) of
+                                true -> nil;
+                                false -> xa_be_a64_ccsw_parse_br2(Cbr, R1, al_cons(Ins, Post2Rev), al_wrap((M + 1)))
+                            end
+                        end
+                    end
+                end
+            end
     end.
 
 %% True if `ins` reads NZCV flags (delegates to shared `xa-be-a64-peep-flag-reader-p`).
@@ -912,97 +978,115 @@ xa_be_a64_ccsw_parse_cold_blk(Lbl, Xs, SeenBl, SetupRev, Callee, PostRev, UsesFp
                         (Op =:= b) andalso
                         al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(1, Ins)))) of
                         true -> [cold, Lbl, SetupRev, al_nth(1, Callee), lists:reverse(PostRev), Ins, UsesFp, R1, Callee];
-                        false -> case (al_truthy(SeenBl) andalso
-                            (Ins =:= ['mov-rr', 31, 29]) andalso
-                            (is_list(R1) andalso R1 =/= []) andalso
-                            (al_car(R1) =:= ['ldp-post', 29, 30, 31, 2]) andalso
-                            al_pairp(al_cdr(R1)) andalso
-                            ((al_car(al_nth(1, R1)) =:= ret) orelse
-                                ((al_car(al_nth(1, R1)) =:= b) andalso
-                                    (not al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(1, al_nth(1, R1)))))))) of
-                            true -> [
-                                cold,
-                                Lbl,
-                                SetupRev,
-                                al_nth(1, Callee),
-                                lists:reverse(PostRev),
-                                al_nth(1, R1),
-                                UsesFp,
-                                al_cdr(al_cdr(R1)),
-                                Callee
-                            ];
-                            false -> case al_truthy(case Op of
-                                AlCase_1 when AlCase_1 =:= bl; AlCase_1 =:= blr; AlCase_1 =:= br; AlCase_1 =:= b; AlCase_1 =:= 'b-far'; AlCase_1 =:= bcond; AlCase_1 =:= 'bcond-far'; AlCase_1 =:= cbz; AlCase_1 =:= 'cbz-far'; AlCase_1 =:= cbnz; AlCase_1 =:= 'cbnz-far'; AlCase_1 =:= tbz; AlCase_1 =:= 'tbz-far'; AlCase_1 =:= tbnz; AlCase_1 =:= 'tbnz-far'; AlCase_1 =:= ret; AlCase_1 =:= brk; AlCase_1 =:= svc; AlCase_1 =:= 'stp-pre'; AlCase_1 =:= 'ldp-post' -> true;
-                                _ -> nil
-                            end) of
+                        false -> case (al_truthy(SeenBl) andalso al_truthy(xa_be_a64_ccsw_local_cbr_p(Ins))) of
+                            true -> Br2 = xa_be_a64_ccsw_parse_br2(Ins, R1, nil, 0),
+                            case (Br2 =:= nil orelse Br2 =:= []) of
                                 true -> nil;
-                                false -> case (not al_truthy(xa_be_a64_rcs_known_op_p(Op))) of
+                                false ->
+                                    [
+                                        cold,
+                                        Lbl,
+                                        SetupRev,
+                                        al_nth(1, Callee),
+                                        lists:reverse(PostRev),
+                                        al_car(Br2),
+                                        UsesFp,
+                                        al_cdr(Br2),
+                                        Callee
+                                    ]
+                            end;
+                            false -> case (al_truthy(SeenBl) andalso
+                                (Ins =:= ['mov-rr', 31, 29]) andalso
+                                (is_list(R1) andalso R1 =/= []) andalso
+                                (al_car(R1) =:= ['ldp-post', 29, 30, 31, 2]) andalso
+                                al_pairp(al_cdr(R1)) andalso
+                                ((al_car(al_nth(1, R1)) =:= ret) orelse
+                                    ((al_car(al_nth(1, R1)) =:= b) andalso
+                                        (not al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(1, al_nth(1, R1)))))))) of
+                                true -> [
+                                    cold,
+                                    Lbl,
+                                    SetupRev,
+                                    al_nth(1, Callee),
+                                    lists:reverse(PostRev),
+                                    al_nth(1, R1),
+                                    UsesFp,
+                                    al_cdr(al_cdr(R1)),
+                                    Callee
+                                ];
+                                false -> case al_truthy(case Op of
+                                    AlCase_1 when AlCase_1 =:= bl; AlCase_1 =:= blr; AlCase_1 =:= br; AlCase_1 =:= b; AlCase_1 =:= 'b-far'; AlCase_1 =:= bcond; AlCase_1 =:= 'bcond-far'; AlCase_1 =:= cbz; AlCase_1 =:= 'cbz-far'; AlCase_1 =:= cbnz; AlCase_1 =:= 'cbnz-far'; AlCase_1 =:= tbz; AlCase_1 =:= 'tbz-far'; AlCase_1 =:= tbnz; AlCase_1 =:= 'tbnz-far'; AlCase_1 =:= ret; AlCase_1 =:= brk; AlCase_1 =:= svc; AlCase_1 =:= 'stp-pre'; AlCase_1 =:= 'ldp-post' -> true;
+                                    _ -> nil
+                                end) of
                                     true -> nil;
-                                    false -> case ((Op =:= 'adr-lbl') andalso al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(2, Ins)))) of
+                                    false -> case (not al_truthy(xa_be_a64_rcs_known_op_p(Op))) of
                                         true -> nil;
-                                        false -> case (al_truthy(SeenBl) andalso
-                                            (Op =:= 'ldur-x') andalso
-                                            (al_nth(2, Ins) =:= 29) andalso
-                                            (al_nth(1, Ins) >= 19) andalso
-                                            (al_nth(1, Ins) =< 25)) of
-                                            true -> xa_be_a64_ccsw_parse_cold_blk(Lbl, R1, true, SetupRev, Callee, PostRev, UsesFp, al_wrap((K + 1)));
+                                        false -> case ((Op =:= 'adr-lbl') andalso al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(2, Ins)))) of
+                                            true -> nil;
                                             false -> case (al_truthy(SeenBl) andalso
-                                                (Op =:= 'ldp-off') andalso
-                                                (al_nth(3, Ins) =:= 29) andalso
+                                                (Op =:= 'ldur-x') andalso
+                                                (al_nth(2, Ins) =:= 29) andalso
                                                 (al_nth(1, Ins) >= 19) andalso
-                                                (al_nth(1, Ins) =< 25) andalso
-                                                (al_nth(2, Ins) >= 19) andalso
-                                                (al_nth(2, Ins) =< 25)) of
+                                                (al_nth(1, Ins) =< 25)) of
                                                 true -> xa_be_a64_ccsw_parse_cold_blk(Lbl, R1, true, SetupRev, Callee, PostRev, UsesFp, al_wrap((K + 1)));
-                                                false -> case al_truthy(xa_be_a64_rcs_uses_fp_sp_lr_p(Ins)) of
-                                                    true -> case ((((Op =:= 'stur-x') orelse (Op =:= 'ldur-x')) andalso
-                                                            (al_nth(2, Ins) =:= 29) andalso
-                                                            (al_nth(3, Ins) < -8) andalso
-                                                            (al_nth(1, Ins) < 29)) orelse
-                                                        (((Op =:= 'stp-off') orelse (Op =:= 'ldp-off')) andalso
-                                                            (al_nth(3, Ins) =:= 29) andalso
-                                                            (al_nth(4, Ins) < -1) andalso
-                                                            (al_nth(1, Ins) < 29) andalso
-                                                            (al_nth(2, Ins) < 29))) of
-                                                        true ->
-                                                            xa_be_a64_ccsw_parse_cold_blk(
-                                                                Lbl,
-                                                                R1,
-                                                                SeenBl,
-                                                                case al_truthy(SeenBl) of
-                                                                    true -> SetupRev;
-                                                                    false -> al_cons(Ins, SetupRev)
-                                                                end,
-                                                                Callee,
-                                                                case al_truthy(SeenBl) of
-                                                                    true -> al_cons(Ins, PostRev);
-                                                                    false -> PostRev
-                                                                end,
-                                                                true,
-                                                                al_wrap((K + 1))
-                                                            );
-                                                        false -> nil
-                                                    end;
-                                                    false -> case ((not al_truthy(SeenBl)) andalso
-                                                        (not (((xa_be_a64_peep_live_ud(Ins, 0, 0, nil) bsr 29) band 66584576) =:= 0))) of
-                                                        true -> nil;
-                                                        false ->
-                                                            xa_be_a64_ccsw_parse_cold_blk(
-                                                                Lbl,
-                                                                R1,
-                                                                SeenBl,
-                                                                case al_truthy(SeenBl) of
-                                                                    true -> SetupRev;
-                                                                    false -> al_cons(Ins, SetupRev)
-                                                                end,
-                                                                Callee,
-                                                                case al_truthy(SeenBl) of
-                                                                    true -> al_cons(Ins, PostRev);
-                                                                    false -> PostRev
-                                                                end,
-                                                                UsesFp,
-                                                                al_wrap((K + 1))
-                                                            )
+                                                false -> case (al_truthy(SeenBl) andalso
+                                                    (Op =:= 'ldp-off') andalso
+                                                    (al_nth(3, Ins) =:= 29) andalso
+                                                    (al_nth(1, Ins) >= 19) andalso
+                                                    (al_nth(1, Ins) =< 25) andalso
+                                                    (al_nth(2, Ins) >= 19) andalso
+                                                    (al_nth(2, Ins) =< 25)) of
+                                                    true -> xa_be_a64_ccsw_parse_cold_blk(Lbl, R1, true, SetupRev, Callee, PostRev, UsesFp, al_wrap((K + 1)));
+                                                    false -> case al_truthy(xa_be_a64_rcs_uses_fp_sp_lr_p(Ins)) of
+                                                        true -> case ((((Op =:= 'stur-x') orelse (Op =:= 'ldur-x')) andalso
+                                                                (al_nth(2, Ins) =:= 29) andalso
+                                                                (al_nth(3, Ins) < -8) andalso
+                                                                (al_nth(1, Ins) < 29)) orelse
+                                                            (((Op =:= 'stp-off') orelse (Op =:= 'ldp-off')) andalso
+                                                                (al_nth(3, Ins) =:= 29) andalso
+                                                                (al_nth(4, Ins) < -1) andalso
+                                                                (al_nth(1, Ins) < 29) andalso
+                                                                (al_nth(2, Ins) < 29))) of
+                                                            true ->
+                                                                xa_be_a64_ccsw_parse_cold_blk(
+                                                                    Lbl,
+                                                                    R1,
+                                                                    SeenBl,
+                                                                    case al_truthy(SeenBl) of
+                                                                        true -> SetupRev;
+                                                                        false -> al_cons(Ins, SetupRev)
+                                                                    end,
+                                                                    Callee,
+                                                                    case al_truthy(SeenBl) of
+                                                                        true -> al_cons(Ins, PostRev);
+                                                                        false -> PostRev
+                                                                    end,
+                                                                    true,
+                                                                    al_wrap((K + 1))
+                                                                );
+                                                            false -> nil
+                                                        end;
+                                                        false -> case ((not al_truthy(SeenBl)) andalso
+                                                            (not (((xa_be_a64_peep_live_ud(Ins, 0, 0, nil) bsr 29) band 66584576) =:= 0))) of
+                                                            true -> nil;
+                                                            false ->
+                                                                xa_be_a64_ccsw_parse_cold_blk(
+                                                                    Lbl,
+                                                                    R1,
+                                                                    SeenBl,
+                                                                    case al_truthy(SeenBl) of
+                                                                        true -> SetupRev;
+                                                                        false -> al_cons(Ins, SetupRev)
+                                                                    end,
+                                                                    Callee,
+                                                                    case al_truthy(SeenBl) of
+                                                                        true -> al_cons(Ins, PostRev);
+                                                                        false -> PostRev
+                                                                    end,
+                                                                    UsesFp,
+                                                                    al_wrap((K + 1))
+                                                                )
+                                                        end
                                                     end
                                                 end
                                             end
@@ -1123,14 +1207,32 @@ xa_be_a64_ccsw_partition(Xs, PrevTerm, NCold, AnyFp, Acc) ->
 xa_be_a64_ccsw_rt_arg_mask(Lbl) ->
     V = xa_kv_uint(
         Lbl,
-        " rt_neg:1 rt_b_char_code_at:3 rt_b_vec_ref:3 rt_b_string_ref:3 rt_add2:3 rt_sub2:3 rt_mul2:3 rt_div2:3 rt_mod2:3 rt_add2_fold:3 rt_sub2_fold:3 rt_mul2_fold:3 rt_cmp:3 rt_b_lt:3 rt_b_gt:3 rt_b_le:3 rt_b_ge:3 rt_b_num_eq:3 rt_b_at:3 rt_b_bytes_skip_ws:7 rt_b_bytes_scan_atom:7 rt_b_bytes_find_byte:15 "
+        " rt_neg:1 rt_i64_to_val:1 rt_u64_to_val:1 rt_b_char_code_at:3 rt_b_vec_ref:3 rt_b_string_ref:3 rt_add2:3 rt_sub2:3 rt_mul2:3 rt_div2:3 rt_mod2:3 rt_add2_fold:3 rt_sub2_fold:3 rt_mul2_fold:3 rt_cmp:3 rt_b_lt:3 rt_b_gt:3 rt_b_le:3 rt_b_ge:3 rt_b_num_eq:3 rt_b_at:3 rt_b_bytes_find_html_special:3 rt_ffi_read_u8:3 rt_ffi_read_i32:3 rt_ffi_read_u32:3 rt_ffi_read_u32_be:3 rt_ffi_read_i64:3 rt_ffi_read_i64_fx:3 rt_ffi_read_u64_be:3 rt_ffi_read_f64:3 rt_ffi_read_f32:3 rt_ffi_ptr_add:3 rt_ffi_crc32c:3 rt_b_bytes_skip_ws:7 rt_b_bytes_scan_atom:7 rt_ffi_write_u8:7 rt_ffi_write_i32:7 rt_ffi_write_i64:7 rt_ffi_write_u32_be:7 rt_ffi_write_u64_be:7 rt_ffi_write_f64:7 rt_ffi_write_f32:7 rt_ffi_crc32:7 rt_b_bytes_find_byte:15 rt_b_bytes_find_byte_in:15 "
     ),
     case (V >= 0) of
         true -> V;
         false -> 255
     end.
 
-%% Collect the 29-bit mask of all GPRs touched across partitioned items (including call argument masks for cold `bl`s).
+%% Return external callee argument GPR bitmask for `(b ext_lbl)` tail calls, else 0.
+% local
+xa_be_a64_ccsw_ext_b_mask(Ins, CallUseM) ->
+    case ((al_car(Ins) =:= b) andalso (not al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(1, Ins))))) of
+        true ->
+            Tgt = al_nth(1, Ins),
+            case ((not (CallUseM =:= nil orelse CallUseM =:= [])) andalso maps:is_key(Tgt, CallUseM)) of
+                true ->
+                    V = maps:get(Tgt, CallUseM, nil),
+                    case (is_list(V) andalso V =/= []) of
+                        true -> al_car(V);
+                        false -> V
+                    end;
+                false -> xa_be_a64_ccsw_rt_arg_mask(Tgt)
+            end;
+        false -> 0
+    end.
+
+%% Collect the 29-bit mask of all GPRs touched across partitioned items (including call and tail-call argument masks).
 xa_be_a64_ccsw_items_mask(Items, CallUseM, Mask) ->
     case (Items =:= nil orelse Items =:= []) of
         true -> Mask;
@@ -1152,21 +1254,27 @@ xa_be_a64_ccsw_items_mask(Items, CallUseM, Mask) ->
                         false -> xa_be_a64_ccsw_rt_arg_mask(al_nth(3, It))
                     end,
                     M2 = xa_be_a64_ccsw_insns_mask(al_nth(4, It), CallUseM, (M1_1 bor (Cm bor 1))),
-                    xa_be_a64_ccsw_items_mask(al_cdr(Items), CallUseM, M2);
+                    Tm = al_nth(5, It),
+                    M3 = case ((is_list(Tm) andalso Tm =/= []) andalso (al_car(Tm) =:= br2)) of
+                        true -> xa_be_a64_ccsw_insns_mask(al_cdr(Tm), CallUseM, M2);
+                        false -> (M2 bor xa_be_a64_ccsw_ext_b_mask(Tm, CallUseM))
+                    end,
+                    xa_be_a64_ccsw_items_mask(al_cdr(Items), CallUseM, M3);
                     false -> Ud = xa_be_a64_peep_live_ud(It, 0, 0, CallUseM),
-                    M1_2 = (Mask bor ((Ud band 536870911) bor (Ud bsr 29))),
+                    M1_2 = (Mask bor ((Ud band 536870911) bor ((Ud bsr 29) bor xa_be_a64_ccsw_ext_b_mask(It, CallUseM)))),
                     xa_be_a64_ccsw_items_mask(al_cdr(Items), CallUseM, M1_2)
                 end
             end
     end.
 
-%% Accumulate 29-bit touched GPR mask over a flat instruction list.
+%% Accumulate 29-bit touched GPR mask over a flat instruction list (including external tail-call argument masks).
 xa_be_a64_ccsw_insns_mask(Xs, CallUseM, Mask) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Mask;
         false ->
-            Ud = xa_be_a64_peep_live_ud(al_car(Xs), 0, 0, CallUseM),
-            M1 = (Mask bor ((Ud band 536870911) bor (Ud bsr 29))),
+            Ins = al_car(Xs),
+            Ud = xa_be_a64_peep_live_ud(Ins, 0, 0, CallUseM),
+            M1 = (Mask bor ((Ud band 536870911) bor ((Ud bsr 29) bor xa_be_a64_ccsw_ext_b_mask(Ins, CallUseM)))),
             xa_be_a64_ccsw_insns_mask(al_cdr(Xs), CallUseM, M1)
     end.
 
@@ -1410,14 +1518,14 @@ xa_be_a64_ccsw_emit_loads(Pairs, Acc) ->
             xa_be_a64_ccsw_emit_loads(al_cdr(Pairs), al_cons(['ldur-x', al_car(P), 29, al_cdr(P)], Acc))
     end.
 
-%% Emit `k` nil initializations `(stur-x 16 29 off)` starting at `off` (stepping by -8) onto reversed `acc`.
+%% Emit `k` nil initializations `(stur-x 16 29 off)` ascending by +8 from `off` (deepest slot up to -16) onto reversed `acc`.
 xa_be_a64_ccsw_emit_nils(K, Off, Acc) ->
     case (K =< 0) of
         true -> Acc;
         false ->
             xa_be_a64_ccsw_emit_nils(
                 al_wrap((K - 1)),
-                al_wrap((Off - 8)),
+                al_wrap((Off + 8)),
                 al_cons(['stur-x', 16, 29, Off], Acc)
             )
     end.
@@ -1438,6 +1546,18 @@ xa_be_a64_ccsw_subst_list(Xs, RemapM, Acc) ->
             )
     end.
 
+%% Emit a cold bridge terminator (single `b`/`ret` or `'br2` conditional branch + pure tail) onto reversed `acc`.
+% local
+xa_be_a64_ccsw_emit_term(Term, RemapM, Acc) ->
+    case ((is_list(Term) andalso Term =/= []) andalso (al_car(Term) =:= br2)) of
+        true ->
+            case (al_len(RemapM) =:= 0) of
+                true -> xa_rev_prepend(al_cdr(Term), Acc);
+                false -> xa_be_a64_ccsw_subst_list(al_cdr(Term), RemapM, Acc)
+            end;
+        false -> al_cons(Term, Acc)
+    end.
+
 %% Emit one Case-A cold-call bridge block (with counted GC header/nil-fills when `counted-p`) onto reversed `acc`.
 xa_be_a64_ccsw_emit_bridge_a(Cb, Fr, CsGc, CsRaw, RemapM, LiveAfter, Acc) ->
     Lbl = al_nth(1, Cb),
@@ -1455,35 +1575,40 @@ xa_be_a64_ccsw_emit_bridge_a(Cb, Fr, CsGc, CsRaw, RemapM, LiveAfter, Acc) ->
         false -> al_cons(nil, -16)
     end,
     GcSaves = al_car(GcPr),
-    NGcUsed = xa_list_len(GcSaves),
-    NNil = case al_truthy(CountedP) of
-        true -> al_wrap((NTot - NGcUsed));
-        false -> 0
-    end,
-    RawOff0 = al_wrap((-16 - al_wrap((8 * NTot)))),
+    PadRaw = ((NTot =:= 1) andalso
+        (GcSaves =:= nil orelse GcSaves =:= []) andalso
+        (not (CsRaw =:= nil orelse CsRaw =:= []))),
+    RawOff0 = al_wrap((case al_truthy(PadRaw) of
+    true -> -24;
+    false -> -16
+end - al_wrap((8 * NTot)))),
     RawPr = xa_be_a64_ccsw_slot_pairs(CsRaw, LiveAfter, RemapM, RawOff0, nil),
     RawSaves = al_car(RawPr),
-    TotSlots = al_wrap((NTot + xa_list_len(RawSaves))),
+    TotSlots = al_wrap((NTot + al_wrap((case al_truthy(PadRaw) of
+    true -> 1;
+    false -> 0
+end + xa_list_len(RawSaves))))),
     FrameSz = xa_be_a64_align_up(al_wrap((8 + al_wrap((8 * TotSlots)))), 16),
     A0 = [['sub-i', 31, 31, FrameSz] | [['mov-rr', 29, 31] | [['stp-pre', 29, 30, 31, -2] | al_cons([lbl, Lbl], Acc)]]],
-    A1 = case (NTot > 0) of
-        true -> [['stur-x', 16, 29, -8] | al_cons([movz, 16, NTot, 0], A0)];
+    _Th1 = case (NTot > 0) of
+        true ->
+            xa_be_a64_ccsw_emit_nils(
+                NTot,
+                al_wrap((-8 * al_wrap((NTot + 1)))),
+                [[movz, 16, 7, 0] | [['stur-x', 16, 29, -8] | al_cons([movz, 16, NTot, 0], A0)]]
+            );
         false -> al_cons(['stur-x', 31, 29, -8], A0)
     end,
-    A2 = xa_be_a64_ccsw_emit_saves(GcSaves, A1),
-    _Th1 = case (NNil > 0) of
-        true -> xa_be_a64_ccsw_emit_nils(NNil, al_cdr(GcPr), al_cons([movz, 16, 7, 0], A2));
-        false -> A2
-    end,
-    _Th2 = xa_be_a64_ccsw_emit_saves(RawSaves, _Th1),
-    _Th3 = xa_be_a64_ccsw_subst_list(Setup, RemapM, _Th2),
-    _Th4 = al_cons(xa_be_a64_ccsw_bl(Cb, 8), _Th3),
-    _Th5 = xa_be_a64_ccsw_emit_loads(GcSaves, _Th4),
-    _Th6 = xa_be_a64_ccsw_emit_loads(RawSaves, _Th5),
-    _Th7 = xa_be_a64_ccsw_subst_list(Post, RemapM, _Th6),
-    _Th8 = al_cons(['mov-rr', 31, 29], _Th7),
-    _Th9 = al_cons(['ldp-post', 29, 30, 31, 2], _Th8),
-    al_cons(Term, _Th9).
+    _Th2 = xa_be_a64_ccsw_emit_saves(GcSaves, _Th1),
+    _Th3 = xa_be_a64_ccsw_emit_saves(RawSaves, _Th2),
+    _Th4 = xa_be_a64_ccsw_subst_list(Setup, RemapM, _Th3),
+    _Th5 = al_cons(xa_be_a64_ccsw_bl(Cb, 8), _Th4),
+    _Th6 = xa_be_a64_ccsw_emit_loads(GcSaves, _Th5),
+    _Th7 = xa_be_a64_ccsw_emit_loads(RawSaves, _Th6),
+    _Th8 = xa_be_a64_ccsw_subst_list(Post, RemapM, _Th7),
+    _Th9 = al_cons(['mov-rr', 31, 29], _Th8),
+    _Th10 = al_cons(['ldp-post', 29, 30, 31, 2], _Th9),
+    xa_be_a64_ccsw_emit_term(Term, RemapM, _Th10).
 
 %% The call instruction of cold-block spec `cb`: its original object (element `k`) when kept, else a fresh
 %% `bl callee` (the dump evidence binds calls by object identity).
@@ -1515,7 +1640,11 @@ xa_be_a64_ccsw_emit_items(Items, Fr, Pro, AnyFp, CsGc, CsRaw, RemapM, ColdLiveM,
                             A1_1 = xa_rev_prepend(al_nth(2, It), A0_1),
                             A2 = al_cons(xa_be_a64_ccsw_bl(It, 8), A1_1),
                             A3 = xa_rev_prepend(al_nth(4, It), A2),
-                            A4 = [al_nth(5, It) | [['ldp-post', 29, 30, 31, 2] | al_cons(['mov-rr', 31, 29], A3)]],
+                            A4 = xa_be_a64_ccsw_emit_term(
+                                al_nth(5, It),
+                                RemapM,
+                                [['ldp-post', 29, 30, 31, 2] | al_cons(['mov-rr', 31, 29], A3)]
+                            ),
                             xa_be_a64_ccsw_emit_items(al_cdr(Items), Fr, Pro, AnyFp, CsGc, CsRaw, RemapM, ColdLiveM, A4);
                         false ->
                             A1_2 = xa_be_a64_ccsw_emit_bridge_a(

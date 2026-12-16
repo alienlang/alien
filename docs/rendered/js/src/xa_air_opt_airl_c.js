@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 188 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 189 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5009,14 +5009,14 @@ function xaAirOptLAfEqWalk(nid, scrut, blks, blkidx, ic, fdef, valtbl, ublk, key
       (!(al_equal(nth(0n, eb), scrut))) ||
       keys.has(nth(1n, eb)) ||
       (!(nth(2n, nth(2n, eb)) === null)) ||
-      (!(nth(2n, nth(3n, eb)) === null)))) {
+      al_truthy(xaAirUiv2OpsHasP(nth(2n, nth(3n, eb)), nth(4n, eb))))) {
       return [arms, cids, [sym("blk-ref"), xaAirBlkName(blk), null]];
     } else {
       const nref = nth(3n, eb);
       const arms1 = cons(cons(nth(1n, eb), nth(2n, eb)), arms);
       const cids1 = mapPut(cids, nid, true);
       const keys1 = mapPut(keys, nth(1n, eb), true);
-      const nxt = (blkidx.get(nth(1n, nref)) ?? null);
+      const nxt = ((nth(2n, nref) === null) ? (blkidx.get(nth(1n, nref)) ?? null) : null);
       if ((nxt === null)) {
         return [arms1, cids1, nref];
       } else {
@@ -5178,7 +5178,7 @@ function xaAirOptLAfBtWl(wl, scrut, dref, src, nbid, vk, bk, vt, blkidx, vused, 
   }
 }
 
-/** Try 4A.5 balanced binary search tree conversion on linear `>= 5`-arm `l.eq` chain rooted at `b`. */
+/** Try 4A.5 bitmask fold (`>= 3`-arm same-target `span < 64`) or balanced binary tree (`>= 5`-arm) on `l.eq` chain rooted at `b`. */
 // local
 function xaAirOptLAfBsearchScan(blks, b, nb, blkidx, ic, fdef, vt, ublk) {
   if ((b >= nb)) {
@@ -5197,8 +5197,14 @@ function xaAirOptLAfBsearchScan(blks, b, nb, blkidx, ic, fdef, vt, ublk) {
         const arms = nth(0n, wk);
         const cids = nth(1n, wk);
         const dref = nth(2n, wk);
-        if (((xaListLen(arms) >= 5n) && al_truthy(xaAirOptLAfTargetsSafeP(arms, dref, cids, blkidx)))) {
-          return [b, nth(0n, eb), xaAirOptLAfSortArms(arms, null), dref];
+        const na = xaListLen(arms);
+        const safe = ((na >= 3n) ? xaAirOptLAfTargetsSafeP(arms, dref, cids, blkidx) : null);
+        const sarms = (al_truthy(safe) ? xaAirOptLAfSortArms(arms, null) : null);
+        const bm = (al_truthy(safe) ? xaAirOptLAfBmaskInfo(sarms, dref, nth(0n, eb), fdef, vt) : null);
+        if ((!(bm === null))) {
+          return [b, nth(0n, eb), sarms, dref, bm];
+        } else if ((al_truthy(safe) && (na >= 5n))) {
+          return [b, nth(0n, eb), sarms, dref, null];
         } else {
           return xaAirOptLAfBsearchScan(blks, al_wrap((b + 1n)), nb, blkidx, ic, fdef, vt, ublk);
         }
@@ -5207,11 +5213,13 @@ function xaAirOptLAfBsearchScan(blks, b, nb, blkidx, ic, fdef, vt, ublk) {
   }
 }
 
+/** Iterate 4A.5 bitmask / binary-tree chain lowering up to `left` hits per function. */
 // local
-function xaAirOptLAfBsearchFn(fn) {
+/** @param {bigint} left */
+function xaAirOptLAfBsearchIter(fn, left) {
   const blks = xaAirFnBlocks(fn);
   const nb = al_len(blks);
-  if ((nb < 6n)) {
+  if (((left <= 0n) || (nb < 4n))) {
     return fn;
   } else {
     const bi = xaAirFnBlkidx(fn);
@@ -5225,7 +5233,18 @@ function xaAirOptLAfBsearchFn(fn) {
     } else {
       const b0 = nth(0n, hit);
       const blk = al_vec_ref(blks, b0);
-      const bt = xaAirOptLAfBtWl([[true, b0, xaAirBlkName(blk), nth(2n, hit)]], nth(1n, hit), nth(3n, hit), xaAirTermSrc(xaAirBlkTerm(blk)), nb, 0n, 0n, vt, bi, new Map(), new Map(), null, null, null);
+      const src = xaAirTermSrc(xaAirBlkTerm(blk));
+      const bm = nth(4n, hit);
+      const fa = xaAirFnAttrs(fn);
+      const x64P = (
+        al_bool((!(al_truthy(xaAirVHasAttrP(fa, "tgt-a64"))))) &&
+        al_bool((!(al_truthy(xaAirVHasAttrP(fa, "tgt-wasm")))))
+      );
+      const bt = (
+        (!(bm === null))
+          ? xaAirOptLAfBmaskEmit(nth(1n, hit), bm, nth(3n, hit), src, vt, bi, nb, x64P)
+          : xaAirOptLAfBtWl([[true, b0, xaAirBlkName(blk), nth(2n, hit)]], nth(1n, hit), nth(3n, hit), src, nb, 0n, 0n, vt, bi, new Map(), new Map(), null, null, null)
+      );
       const bi0 = xaAirBlkInsts(blk);
       const ni0 = xaAirListToVec(xaAppendFast(reverse(xaAirLSmallVecPush(bi0, 0n, al_len(bi0), null)), nth(0n, bt)));
       const nblk0 = xaAirMkBlk(
@@ -5237,10 +5256,21 @@ function xaAirOptLAfBsearchFn(fn) {
         xaAirBlkAttrs(blk)
       );
       const base = xaAirOptHMergeBlks(blks, 0n, nb, mapPut(new Map(), b0, nblk0), null);
-      const allB = xaAirListToVec(xaAppendFast(reverse(xaAirLSmallVecPush(base, 0n, al_len(base), null)), reverse(nth(2n, bt))));
-      return xaAirOptDceFn(xaAirOptPruneUnreachable(xaAirOptRebuildFn(fn, allB)));
+      const allB = (
+        (nth(2n, bt) === null)
+          ? base
+          : xaAirListToVec(xaAppendFast(reverse(xaAirLSmallVecPush(base, 0n, al_len(base), null)), reverse(nth(2n, bt))))
+      );
+      const fn1 = xaAirOptDceFn(xaAirOptPruneUnreachable(xaAirOptRebuildFn(fn, allB)));
+      return xaAirOptLAfBsearchIter(fn1, al_wrap((left - 1n)));
     }
   }
+}
+
+/** Entry point for 4A.5 bitmask and binary-tree `l.eq` chain lowering. */
+// local
+function xaAirOptLAfBsearchFn(fn) {
+  return xaAirOptLAfBsearchIter(fn, 8n);
 }
 
 /** Sink single-use `br` comparison `cn` to the end of `blk` past pure intervening instructions (restores cmp+jcc fusion). */

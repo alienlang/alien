@@ -12804,6 +12804,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         (!(al_head(outs) == h)) &&
         al_truthy(xa_air_v_has_attr_p(hat, "loop-header")) &&
         (!(al_truthy(xa_air_v_has_attr_p(hat, "r3mlb-done")))) &&
+        (!(al_truthy(xa_air_v_has_attr_p(hat, "lv-bce-fh")))) &&
+        (!(al_truthy(xa_air_v_has_attr_p(hat, "lv-wfh")))) &&
+        (!(al_has(bi, al_cat(hnm, "_lf0")))) &&
+        (!(al_has(bi, al_cat(hnm, "_lve0")))) &&
         (!(al_truthy(xa_air_v_has_attr_p(hat, "cold")))) &&
         (!(al_truthy(xa_air_v_has_attr_p(hat, "handler")))) &&
         (!(al_has(it, hnm))) &&

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 109 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 116 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_sba_du/4, xa_sba_s/2, xa_be_a64_pair_gap1_store/2, xa_be_a64_pp_re_pair/3, xa_be_a64_pp_fold_shift_pub/8, xa_be_a64_pp_ext_rule/8, xa_be_a64_pp_try_cset_gap/8, xa_be_a64_pp_val_cse/1, xa_be_a64_pp_fwd_fp_reloads/2, xa_be_a64_lh_regoff_op_p/1, xa_be_a64_lh_regoff_st_p/1, xa_be_a64_lh_jmp_tgt/1, xa_be_a64_lh_live_at/3, xa_be_a64_lh_index_pub/5, xa_be_a64_pp_hoist_base_off/6, xa_be_a64_pp_hoist_arg_base/6, xa_be_a64_peep_fold_csel_fuse3/3]).
 
@@ -2839,26 +2839,6 @@ xa_be_a64_lh_index(V, I, N, Lpos, Jcnt) ->
             end
     end.
 
-%% Find the last backedge index `j > h` targeting `lbl`, or -1.
-% local
-% -spec xa_be_a64_lh_last_be(any(), integer(), integer(), any(), integer()) -> any().
-xa_be_a64_lh_last_be(V, I, N, Lbl, Best) ->
-    case (I >= N) of
-        true -> Best;
-        false ->
-            Tgt = xa_be_a64_lh_jmp_tgt(al_at(V, I)),
-            xa_be_a64_lh_last_be(
-                V,
-                al_wrap((I + 1)),
-                N,
-                Lbl,
-                case (Tgt =:= Lbl) of
-                    true -> I;
-                    false -> Best
-                end
-            )
-    end.
-
 %% Return live-in GPR bitmask at label `lbl` using `lbl-m` and `lin-m` (dense `i64-vec` or map), failing closed to all-live.
 xa_be_a64_lh_live_at(Lbl, LblM, LinM) ->
     case (not maps:is_key(Lbl, LblM)) of
@@ -2881,39 +2861,250 @@ xa_be_a64_lh_live_at(Lbl, LblM, LinM) ->
 xa_be_a64_lh_index_pub(V, I, N, Lpos, Jcnt) ->
     xa_be_a64_lh_index(V, I, N, Lpos, Jcnt).
 
-%% Scan natural loop slice `v[h..be]`: verify call-free, single-entry (or pure cold diamonds), collect `(def-m touch-m exit-live cands)`.
+%% Partition `[h..be]` into basic blocks and return `(cons p2b cyc-blks)` where `cyc-blks` is the set of block ids
+%% in `[h..be]` that can reach any branch targeting `hlbl`, or nil if `[h..be]` exceeds 64 blocks.
 % local
-% -spec xa_be_a64_lh_scan_loop(any(), integer(), integer(), integer(), integer(), any(), any(), any(), any(), any(), any(), any(), any(), integer(), integer(), integer(), any(), any(), any()) -> any().
-xa_be_a64_lh_scan_loop(V, I, H, Be, N, Lpos, Jcnt, Jsrc, LblM, LinM, CallUseM, SingleRetP, RawMvP, DefM, TchM, ExM, InJcnt, Llist, Cands) ->
+% -spec xa_be_a64_lh_split_slice(any(), integer(), integer(), integer(), integer(), any(), any()) -> any().
+xa_be_a64_lh_split_slice(V, I, Be, Bid, Bstart, P2b, Bends) ->
+    case (Bid > 64) of
+        true -> nil;
+        false -> case (I > Be) of
+            true -> case (Bstart =< Be) of
+                true -> al_cons(P2b, al_put(Bends, Bid, al_cons(Bstart, Be)));
+                false -> al_cons(P2b, Bends)
+            end;
+            false -> Op = al_car(al_at(V, I)),
+            IsLbl = (Op =:= lbl),
+            IsEnd = case Op of
+                AlCase_1 when AlCase_1 =:= b; AlCase_1 =:= 'b-far'; AlCase_1 =:= bcond; AlCase_1 =:= 'bcond-far'; AlCase_1 =:= cbz; AlCase_1 =:= 'cbz-far'; AlCase_1 =:= cbnz; AlCase_1 =:= 'cbnz-far'; AlCase_1 =:= tbz; AlCase_1 =:= 'tbz-far'; AlCase_1 =:= tbnz; AlCase_1 =:= 'tbnz-far'; AlCase_1 =:= ret; AlCase_1 =:= br; AlCase_1 =:= brk -> true;
+                _ -> nil
+            end,
+            case (al_truthy(IsLbl) andalso (I > Bstart)) of
+                true -> xa_be_a64_lh_split_slice(
+                    V,
+                    I,
+                    Be,
+                    al_wrap((Bid + 1)),
+                    I,
+                    P2b,
+                    al_put(Bends, Bid, al_cons(Bstart, al_wrap((I - 1))))
+                );
+                false -> case al_truthy(IsEnd) of
+                    true -> xa_be_a64_lh_split_slice(
+                        V,
+                        al_wrap((I + 1)),
+                        Be,
+                        al_wrap((Bid + 1)),
+                        al_wrap((I + 1)),
+                        al_put(P2b, I, Bid),
+                        al_put(Bends, Bid, al_cons(Bstart, I))
+                    );
+                    false -> xa_be_a64_lh_split_slice(V, al_wrap((I + 1)), Be, Bid, Bstart, al_put(P2b, I, Bid), Bends)
+                end
+            end
+        end
+    end.
+
+%% Build reverse intra-slice CFG edges `preds-m` (`tbid -> list of pred bids`) and seed worklist of blocks targeting `hlbl`.
+% local
+% -spec xa_be_a64_lh_slice_preds(any(), integer(), integer(), integer(), integer(), any(), any(), any(), any(), any(), any()) -> any().
+xa_be_a64_lh_slice_preds(V, Bid, Nb, H, Be, Hlbl, Lpos, P2b, Bends, PredsM, Wl) ->
+    case (Bid >= Nb) of
+        true -> al_cons(PredsM, Wl);
+        false ->
+            Rg = maps:get(Bid, Bends, nil),
+            E = al_cdr(Rg),
+            Ins = al_at(V, E),
+            Op = al_car(Ins),
+            Uncond = case Op of
+                AlCase_1 when AlCase_1 =:= b; AlCase_1 =:= 'b-far'; AlCase_1 =:= ret; AlCase_1 =:= br; AlCase_1 =:= brk -> true;
+                _ -> nil
+            end,
+            P1 = case ((not al_truthy(Uncond)) andalso (al_wrap((Bid + 1)) < Nb)) of
+                true ->
+                    al_put(PredsM, al_wrap((Bid + 1)), al_cons(Bid, case maps:is_key(al_wrap((Bid + 1)), PredsM) of
+    true -> maps:get(al_wrap((Bid + 1)), PredsM, nil);
+    false -> nil
+end));
+                false -> PredsM
+            end,
+            Tgt = xa_be_a64_lh_jmp_tgt(Ins),
+            Tpos = case ((not (Tgt =:= nil orelse Tgt =:= [])) andalso maps:is_key(Tgt, Lpos)) of
+                true -> maps:get(Tgt, Lpos, nil);
+                false -> -1
+            end,
+            InT = ((Tpos >= H) andalso (Tpos =< Be)),
+            P2 = case al_truthy(InT) of
+                true ->
+                    Tb = maps:get(Tpos, P2b, nil),
+                    al_put(P1, Tb, al_cons(Bid, case maps:is_key(Tb, P1) of
+    true -> maps:get(Tb, P1, nil);
+    false -> nil
+end));
+                false -> P1
+            end,
+            Wl1 = case (Tgt =:= Hlbl) of
+                true -> al_cons(Bid, Wl);
+                false -> Wl
+            end,
+            xa_be_a64_lh_slice_preds(V, al_wrap((Bid + 1)), Nb, H, Be, Hlbl, Lpos, P2b, Bends, P2, Wl1)
+    end.
+
+%% Backward BFS over intra-slice predecessors returning set of block ids that can reach a backedge to `hlbl`.
+% local
+xa_be_a64_lh_cyc_bfs(Wl, PredsM, Seen) ->
+    case (Wl =:= nil orelse Wl =:= []) of
+        true -> Seen;
+        false ->
+            B = al_car(Wl),
+            case maps:is_key(B, Seen) of
+                true -> xa_be_a64_lh_cyc_bfs(al_cdr(Wl), PredsM, Seen);
+                false ->
+                    xa_be_a64_lh_cyc_bfs(
+                        xa_append_fast(
+                            case maps:is_key(B, PredsM) of
+                                true -> maps:get(B, PredsM, nil);
+                                false -> nil
+                            end,
+                            al_cdr(Wl)
+                        ),
+                        PredsM,
+                        al_put(Seen, B, true)
+                    )
+            end
+    end.
+
+%% Compute `(cons p2b cyc-blks)` for `[h..be]` so early-exit-only `ret` blocks do not poison loop-cycle `def-m`.
+% local
+% -spec xa_be_a64_lh_cycle_info(any(), integer(), integer(), any(), any()) -> any().
+xa_be_a64_lh_cycle_info(V, H, Be, Hlbl, Lpos) ->
+    Sp = xa_be_a64_lh_split_slice(V, H, Be, 0, H, #{}, #{}),
+    case (Sp =:= nil orelse Sp =:= []) of
+        true -> nil;
+        false ->
+            P2b = al_car(Sp),
+            Bends = al_cdr(Sp),
+            Nb = al_len(Bends),
+            Pr = xa_be_a64_lh_slice_preds(V, 0, Nb, H, Be, Hlbl, Lpos, P2b, Bends, #{}, nil),
+            al_cons(P2b, xa_be_a64_lh_cyc_bfs(al_cdr(Pr), al_car(Pr), #{}))
+    end.
+
+%% True when every label in `llist` receives 100% of its jumps from inside `[h..be]`, except optional `ex-lbl` which has +1.
+% local
+xa_be_a64_lh_entries_ok_p(Llist, Jcnt, InJcnt, ExLbl) ->
+    case (Llist =:= nil orelse Llist =:= []) of
+        true -> true;
+        false -> case al_truthy(begin
+            L = al_car(Llist),
+            Tot = case maps:is_key(L, Jcnt) of
+                true -> maps:get(L, Jcnt, nil);
+                false -> 0
+            end,
+            In = case maps:is_key(L, InJcnt) of
+                true -> maps:get(L, InJcnt, nil);
+                false -> 0
+            end,
+            Want = case ((not (ExLbl =:= nil orelse ExLbl =:= [])) andalso (L =:= ExLbl)) of
+                true -> al_wrap((In + 1));
+                false -> In
+            end,
+            (Tot =:= Want)
+        end) of
+            true -> xa_be_a64_lh_entries_ok_p(al_cdr(Llist), Jcnt, InJcnt, ExLbl);
+            false -> nil
+        end
+    end.
+
+%% Find the unique jump index in `xs` outside `[h..be]`, or -1.
+% local
+% -spec xa_be_a64_lh_find_out_jsrc(any(), integer(), integer(), integer()) -> any().
+xa_be_a64_lh_find_out_jsrc(Xs, H, Be, Found) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Found;
+        false ->
+            P = al_car(Xs),
+            case ((P >= H) andalso (P =< Be)) of
+                true -> xa_be_a64_lh_find_out_jsrc(al_cdr(Xs), H, Be, Found);
+                false -> case (Found >= 0) of
+                    true -> -1;
+                    false -> xa_be_a64_lh_find_out_jsrc(al_cdr(Xs), H, Be, P)
+                end
+            end
+    end.
+
+%% Scan natural loop slice `v[h..be]`: verify call-free, allow early-exit `ret` blocks outside the cycle,
+%% verify single-entry (fallthrough, rotated `b L_test`, single outside jump, or pure cold diamonds),
+%% and return `(list def-m touch-m exit-live cands)` (using `all-def-m` whenever the cold-diamond fallback is taken).
+% local
+% -spec xa_be_a64_lh_scan_loop(any(), integer(), integer(), integer(), integer(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), integer(), integer(), integer(), integer(), any(), any(), any()) -> any().
+xa_be_a64_lh_scan_loop(V, I, H, Be, N, Lpos, Jcnt, Jsrc, LblM, LinM, CallUseM, SingleRetP, RawMvP, P2b, CycM, ExLbl, AllowCd, DefM, AllDefM, TchM, ExM, InJcnt, Llist, Cands) ->
     case (I > Be) of
         true ->
             case (not (is_list(Cands) andalso Cands =/= [])) of
                 true -> nil;
-                false -> case al_truthy(xa_be_a64_lh_single_entry_p(Llist, Jcnt, InJcnt)) of
+                false -> case al_truthy(xa_be_a64_lh_entries_ok_p(Llist, Jcnt, InJcnt, ExLbl)) of
                     true -> [DefM, TchM, ExM, Cands];
-                    false -> Cd = xa_be_a64_lh_check_entries(V, Llist, N, H, Be, Jcnt, Jsrc, LblM, LinM, 0, 0, 0),
-                    case (Cd =:= nil orelse Cd =:= []) of
-                        true -> nil;
-                        false ->
-                            [
-                                (DefM bor al_nth(1, Cd)),
-                                (TchM bor (al_nth(0, Cd) bor al_nth(1, Cd))),
-                                (ExM bor al_nth(2, Cd)),
-                                Cands
-                            ]
+                    false -> case al_truthy(AllowCd) of
+                        true -> Cd = xa_be_a64_lh_check_entries(V, Llist, N, H, Be, Jcnt, Jsrc, LblM, LinM, 0, 0, 0),
+                        case (Cd =:= nil orelse Cd =:= []) of
+                            true -> nil;
+                            false ->
+                                [
+                                    (AllDefM bor al_nth(1, Cd)),
+                                    (TchM bor (al_nth(0, Cd) bor al_nth(1, Cd))),
+                                    (ExM bor al_nth(2, Cd)),
+                                    Cands
+                                ]
+                        end;
+                        false -> nil
                     end
                 end
             end;
         false ->
             Ins = al_at(V, I),
             Op = al_car(Ins),
+            InCyc = maps:is_key(maps:get(I, P2b, nil), CycM),
             case al_truthy(case Op of
-                AlCase_1 when AlCase_1 =:= bl; AlCase_1 =:= blr; AlCase_1 =:= svc; AlCase_1 =:= brk; AlCase_1 =:= br; AlCase_1 =:= ret; AlCase_1 =:= 'adr-lbl'; AlCase_1 =:= 'adr-lbl-add'; AlCase_1 =:= 'adr-ldr-x'; AlCase_1 =:= 'adr-str-x'; AlCase_1 =:= 'b-far' -> true;
+                AlCase_1 when AlCase_1 =:= bl; AlCase_1 =:= blr; AlCase_1 =:= svc; AlCase_1 =:= brk; AlCase_1 =:= br; AlCase_1 =:= 'adr-lbl'; AlCase_1 =:= 'adr-lbl-add'; AlCase_1 =:= 'adr-ldr-x'; AlCase_1 =:= 'adr-str-x'; AlCase_1 =:= 'b-far' -> true;
                 _ -> nil
             end) of
                 true -> nil;
-                false ->
-                    Ud = xa_be_a64_peep_live_ud(Ins, 0, 0, nil),
+                false -> case (Op =:= ret) of
+                    true -> case al_truthy(InCyc) of
+                        true -> nil;
+                        false ->
+                            Rl = case (al_truthy(SingleRetP) andalso (not al_truthy(RawMvP))) of
+                                true -> 1;
+                                false -> 255
+                            end,
+                            xa_be_a64_lh_scan_loop(
+                                V,
+                                al_wrap((I + 1)),
+                                H,
+                                Be,
+                                N,
+                                Lpos,
+                                Jcnt,
+                                Jsrc,
+                                LblM,
+                                LinM,
+                                CallUseM,
+                                SingleRetP,
+                                RawMvP,
+                                P2b,
+                                CycM,
+                                ExLbl,
+                                AllowCd,
+                                DefM,
+                                AllDefM,
+                                TchM,
+                                (ExM bor Rl),
+                                InJcnt,
+                                Llist,
+                                Cands
+                            )
+                    end;
+                    false -> Ud = xa_be_a64_peep_live_ud(Ins, 0, 0, nil),
                     U = (Ud band 536870911),
                     D0 = (Ud bsr 29),
                     D = case ((Op =:= movk) andalso (al_nth(1, Ins) < 29)) of
@@ -2923,7 +3114,11 @@ xa_be_a64_lh_scan_loop(V, I, H, Be, N, Lpos, Jcnt, Jsrc, LblM, LinM, CallUseM, S
                     case (Ud =:= 536870911) of
                         true -> nil;
                         false ->
-                            Dm1 = (DefM bor D),
+                            Dm1 = case al_truthy(InCyc) of
+                                true -> (DefM bor D);
+                                false -> DefM
+                            end,
+                            Adm1 = (AllDefM bor D),
                             Tm1 = (TchM bor (U bor D)),
                             Ll1 = case (Op =:= lbl) of
                                 true -> al_cons(al_car(al_cdr(Ins)), Llist);
@@ -2947,7 +3142,8 @@ end + 1)));
                                 true -> (ExM bor xa_be_a64_lh_live_at(Tgt, LblM, LinM));
                                 false -> ExM
                             end,
-                            C1 = case (((Op =:= 'add-i') orelse (Op =:= 'sub-i')) andalso
+                            C1 = case (al_truthy(InCyc) andalso
+                                ((Op =:= 'add-i') orelse (Op =:= 'sub-i')) andalso
                                 (al_nth(1, Ins) =:= 16) andalso
                                 (al_nth(2, Ins) < 29) andalso
                                 (not (al_nth(2, Ins) =:= 16)) andalso
@@ -3009,7 +3205,12 @@ end + 1)));
                                 CallUseM,
                                 SingleRetP,
                                 RawMvP,
+                                P2b,
+                                CycM,
+                                ExLbl,
+                                AllowCd,
                                 Dm1,
+                                Adm1,
                                 Tm1,
                                 Ex1,
                                 Ij1,
@@ -3017,33 +3218,14 @@ end + 1)));
                                 C1
                             )
                     end
+                end
             end
-    end.
-
-%% True when every label inside `[h..be]` receives 100% of its incoming jumps from inside `[h..be]` (single-entry loop).
-% local
-xa_be_a64_lh_single_entry_p(Llist, Jcnt, InJcnt) ->
-    case (Llist =:= nil orelse Llist =:= []) of
-        true -> true;
-        false -> case al_truthy(begin
-            L = al_car(Llist),
-            (case maps:is_key(L, Jcnt) of
-            true -> maps:get(L, Jcnt, nil);
-            false -> 0
-        end =:= case maps:is_key(L, InJcnt) of
-            true -> maps:get(L, InJcnt, nil);
-            false -> 0
-        end)
-        end) of
-            true -> xa_be_a64_lh_single_entry_p(al_cdr(Llist), Jcnt, InJcnt);
-            false -> nil
-        end
     end.
 
 %% Build `(key -> reg)` and preheader insns for loop-invariant `(op base disp)` pairs using dead caller-saved GPRs.
 % local
-% -spec xa_be_a64_lh_assign(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), integer(), integer(), any(), any()) -> any().
-xa_be_a64_lh_assign(Cands, DefM, HLin, BusyM, Tail, LblM, LinM, CallUseM, SingleRetP, RawMvP, R, Lim, Km, Pins) ->
+% -spec xa_be_a64_lh_assign(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), integer(), integer(), any(), any()) -> any().
+xa_be_a64_lh_assign(Cands, DefM, HLin, BusyM, Tail, Jtail, LblM, LinM, CallUseM, SingleRetP, RawMvP, R, Lim, Km, Pins) ->
     case ((Cands =:= nil orelse Cands =:= []) orelse (Lim =< 0) orelse (R >= 16)) of
         true -> al_cons(Km, lists:reverse(Pins));
         false -> C = al_car(Cands),
@@ -3063,6 +3245,7 @@ end ++ (al_str(Base) ++ (":" ++ al_str(Disp)))),
                 HLin,
                 BusyM,
                 Tail,
+                Jtail,
                 LblM,
                 LinM,
                 CallUseM,
@@ -3073,7 +3256,7 @@ end ++ (al_str(Base) ++ (":" ++ al_str(Disp)))),
                 Km,
                 Pins
             );
-            false -> Fr = xa_be_a64_lh_find_free(R, BusyM, Tail, LblM, LinM, CallUseM, SingleRetP, RawMvP),
+            false -> Fr = xa_be_a64_lh_find_free(R, BusyM, Tail, Jtail, LblM, LinM, CallUseM, SingleRetP, RawMvP),
             case (Fr < 0) of
                 true -> al_cons(Km, lists:reverse(Pins));
                 false ->
@@ -3083,6 +3266,7 @@ end ++ (al_str(Base) ++ (":" ++ al_str(Disp)))),
                         HLin,
                         (BusyM bor al_wrap((1 bsl (Fr band 63)))),
                         Tail,
+                        Jtail,
                         LblM,
                         LinM,
                         CallUseM,
@@ -3097,77 +3281,129 @@ end ++ (al_str(Base) ++ (":" ++ al_str(Disp)))),
         end
     end.
 
-%% Find next free caller-saved GPR `r in [r0..15]` not in `busy-m` and proven dead at loop fallthrough `tail`.
+%% Find next free caller-saved GPR `r in [r0..15]` not in `busy-m` and proven dead at loop fallthrough `tail` and `jtail`.
 % local
-% -spec xa_be_a64_lh_find_free(integer(), integer(), any(), any(), any(), any(), any(), any()) -> any().
-xa_be_a64_lh_find_free(R, BusyM, Tail, LblM, LinM, CallUseM, SingleRetP, RawMvP) ->
+% -spec xa_be_a64_lh_find_free(integer(), integer(), any(), any(), any(), any(), any(), any(), any()) -> any().
+xa_be_a64_lh_find_free(R, BusyM, Tail, Jtail, LblM, LinM, CallUseM, SingleRetP, RawMvP) ->
     case (R >= 16) of
         true -> -1;
         false -> case (((BusyM band al_wrap((1 bsl (R band 63)))) =:= 0) andalso
             ((Tail =:= nil orelse Tail =:= []) orelse
-                al_truthy(xa_be_a64_pp_dead_after_p(R, Tail, LblM, LinM, CallUseM, SingleRetP, SingleRetP, RawMvP, 32)))) of
+                al_truthy(xa_be_a64_pp_dead_after_p(R, Tail, LblM, LinM, CallUseM, SingleRetP, SingleRetP, RawMvP, 32))) andalso
+            ((Jtail =:= nil orelse Jtail =:= []) orelse
+                al_truthy(xa_be_a64_pp_dead_after_p(R, Jtail, LblM, LinM, CallUseM, SingleRetP, SingleRetP, RawMvP, 32)))) of
             true -> R;
-            false -> xa_be_a64_lh_find_free(al_wrap((R + 1)), BusyM, Tail, LblM, LinM, CallUseM, SingleRetP, RawMvP)
+            false -> xa_be_a64_lh_find_free(
+                al_wrap((R + 1)),
+                BusyM,
+                Tail,
+                Jtail,
+                LblM,
+                LinM,
+                CallUseM,
+                SingleRetP,
+                RawMvP
+            )
         end
     end.
 
-%% Rewrite loop slice `v[i..be]` replacing hoisted `(add-i/sub-i 16 base disp); (ldr/str-r* rt 16 rm sbit)` in `pos-m` with `xT`.
+%% Record `(cand-pos -> hoisted-reg)` entries in `rw-m` for all candidates whose key was assigned in `km`.
 % local
-% -spec xa_be_a64_lh_rw_slice(any(), integer(), integer(), any(), any(), any()) -> any().
-xa_be_a64_lh_rw_slice(V, I, Be, Km, PosM, Acc) ->
-    case (I > Be) of
-        true -> Acc;
+xa_be_a64_lh_record_rw(Cands, Km, RwM) ->
+    case (Cands =:= nil orelse Cands =:= []) of
+        true -> RwM;
         false ->
-            Ins = al_at(V, I),
-            Op = al_car(Ins),
-            case (maps:is_key(I, PosM) andalso (I < Be)) of
-                true ->
-                    K = (case (Op =:= 'add-i') of
+            C = al_car(Cands),
+            K = (case (al_nth(1, C) =:= 'add-i') of
     true -> "+";
     false -> "-"
-end ++ (al_str(al_nth(2, Ins)) ++ (":" ++ al_str(al_nth(3, Ins))))),
-                    Nx = al_at(V, al_wrap((I + 1))),
-                    case maps:is_key(K, Km) of
-                        true ->
-                            xa_be_a64_lh_rw_slice(
-                                V,
-                                al_wrap((I + 2)),
-                                Be,
-                                Km,
-                                PosM,
-                                al_cons([al_car(Nx), al_nth(1, Nx), maps:get(K, Km, nil), al_nth(3, Nx), al_nth(4, Nx)], Acc)
-                            );
-                        false -> xa_be_a64_lh_rw_slice(V, al_wrap((I + 1)), Be, Km, PosM, al_cons(Ins, Acc))
-                    end;
-                false -> xa_be_a64_lh_rw_slice(V, al_wrap((I + 1)), Be, Km, PosM, al_cons(Ins, Acc))
-            end
+end ++ (al_str(al_nth(2, C)) ++ (":" ++ al_str(al_nth(3, C))))),
+            xa_be_a64_lh_record_rw(
+                al_cdr(Cands),
+                Km,
+                case maps:is_key(K, Km) of
+                    true -> al_put(RwM, al_nth(0, C), maps:get(K, Km, nil));
+                    false -> RwM
+                end
+            )
     end.
 
-%% Walk AArch64 IR vector `v`, hoisting loop-invariant `add/sub x16, base, #disp` out of call-free single-entry loops.
+%% Classify loop entry shape for header `i` (`(lbl lbl)`) with backedge `be`: returns `(list ins-pos entry-lbl ex-lbl allow-cd jpos)` or nil.
 % local
-% -spec xa_be_a64_lh_walk(any(), integer(), integer(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) -> any().
-xa_be_a64_lh_walk(V, I, N, Lpos, Jcnt, Jsrc, LblM, LinM, CallUseM, SingleRetP, RawMvP, Acc, Chg) ->
-    case (I >= N) of
-        true ->
-            case al_truthy(Chg) of
-                true -> lists:reverse(Acc);
+% -spec xa_be_a64_lh_entry_plan(any(), integer(), integer(), integer(), any(), any(), any()) -> any().
+xa_be_a64_lh_entry_plan(V, I, Be, MinPos, Lbl, Lpos, Jsrc) ->
+    Prev = al_at(V, al_wrap((I - 1))),
+    Pop = al_car(Prev),
+    PrevUncond = case Pop of
+        AlCase_1 when AlCase_1 =:= b; AlCase_1 =:= 'b-far'; AlCase_1 =:= ret; AlCase_1 =:= br; AlCase_1 =:= brk -> true;
+        _ -> nil
+    end,
+    case (not al_truthy(PrevUncond)) of
+        true -> [I, Lbl, nil, true, -1];
+        false -> case ((Pop =:= b) andalso
+            maps:is_key(al_car(al_cdr(Prev)), Lpos) andalso
+            al_truthy(begin
+                Tp = maps:get(al_car(al_cdr(Prev)), Lpos, nil),
+                ((Tp > I) andalso (Tp =< Be))
+            end) andalso
+            (al_wrap((I - 1)) >= MinPos)) of
+            true -> [al_wrap((I - 1)), al_car(al_cdr(Prev)), al_car(al_cdr(Prev)), nil, -1];
+            false -> Jp = case maps:is_key(Lbl, Jsrc) of
+                true -> xa_be_a64_lh_find_out_jsrc(maps:get(Lbl, Jsrc, nil), I, Be, -1);
+                false -> -1
+            end,
+            case ((Jp >= MinPos) andalso (Jp < I)) of
+                true -> [Jp, Lbl, Lbl, nil, Jp];
                 false -> nil
-            end;
+            end
+        end
+    end.
+
+%% Find the maximum backedge jump index `p > h` from pre-indexed jump source list `xs`, or -1 in O(deg(lbl)).
+% local
+% -spec xa_be_a64_lh_max_be(any(), integer(), integer()) -> any().
+xa_be_a64_lh_max_be(Xs, H, Best) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Best;
+        false ->
+            P = al_car(Xs),
+            xa_be_a64_lh_max_be(
+                al_cdr(Xs),
+                H,
+                case ((P > H) andalso (P > Best)) of
+                    true -> P;
+                    false -> Best
+                end
+            )
+    end.
+
+%% Walk AArch64 IR vector `v`, planning hoisted `(ins-pos -> pins)` and `(cand-pos -> reg)` rewrites for single-entry loops.
+% local
+% -spec xa_be_a64_lh_walk(any(), integer(), integer(), integer(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) -> any().
+xa_be_a64_lh_walk(V, I, N, MinPos, Lpos, Jcnt, Jsrc, LblM, LinM, CallUseM, SingleRetP, RawMvP, PreM, RwM) ->
+    case (I >= N) of
+        true -> al_cons(PreM, RwM);
         false ->
             Ins = al_at(V, I),
             Op = al_car(Ins),
-            case ((Op =:= lbl) andalso
-                (I > 0) andalso
-                maps:is_key(al_car(al_cdr(Ins)), Jcnt) andalso
-                (not al_truthy(case al_car(al_at(V, al_wrap((I - 1)))) of
-                    AlCase_1 when AlCase_1 =:= b; AlCase_1 =:= 'b-far'; AlCase_1 =:= ret; AlCase_1 =:= br; AlCase_1 =:= brk -> true;
-                    _ -> nil
-                end))) of
+            case ((Op =:= lbl) andalso (I > 0) andalso maps:is_key(al_car(al_cdr(Ins)), Jcnt)) of
                 true ->
                     Lbl = al_car(al_cdr(Ins)),
-                    Be = xa_be_a64_lh_last_be(V, al_wrap((I + 1)), N, Lbl, -1),
-                    Sc = case (Be > I) of
-                        true ->
+                    Be = case maps:is_key(Lbl, Jsrc) of
+                        true -> xa_be_a64_lh_max_be(maps:get(Lbl, Jsrc, nil), I, -1);
+                        false -> -1
+                    end,
+                    Ep = case (Be > I) of
+                        true -> xa_be_a64_lh_entry_plan(V, I, Be, MinPos, Lbl, Lpos, Jsrc);
+                        false -> nil
+                    end,
+                    Ci = case (Ep =:= nil orelse Ep =:= []) of
+                        true -> nil;
+                        false -> xa_be_a64_lh_cycle_info(V, I, Be, Lbl, Lpos)
+                    end,
+                    Sc = case (Ci =:= nil orelse Ci =:= []) of
+                        true -> nil;
+                        false ->
                             xa_be_a64_lh_scan_loop(
                                 V,
                                 I,
@@ -3182,14 +3418,18 @@ xa_be_a64_lh_walk(V, I, N, Lpos, Jcnt, Jsrc, LblM, LinM, CallUseM, SingleRetP, R
                                 CallUseM,
                                 SingleRetP,
                                 RawMvP,
+                                al_car(Ci),
+                                al_cdr(Ci),
+                                al_nth(2, Ep),
+                                al_nth(3, Ep),
+                                0,
                                 0,
                                 0,
                                 0,
                                 #{},
                                 nil,
                                 nil
-                            );
-                        false -> nil
+                            )
                     end,
                     case (Sc =:= nil orelse Sc =:= []) of
                         true ->
@@ -3197,6 +3437,7 @@ xa_be_a64_lh_walk(V, I, N, Lpos, Jcnt, Jsrc, LblM, LinM, CallUseM, SingleRetP, R
                                 V,
                                 al_wrap((I + 1)),
                                 N,
+                                MinPos,
                                 Lpos,
                                 Jcnt,
                                 Jsrc,
@@ -3205,16 +3446,23 @@ xa_be_a64_lh_walk(V, I, N, Lpos, Jcnt, Jsrc, LblM, LinM, CallUseM, SingleRetP, R
                                 CallUseM,
                                 SingleRetP,
                                 RawMvP,
-                                al_cons(Ins, Acc),
-                                Chg
+                                PreM,
+                                RwM
                             );
                         false ->
+                            InsPos = al_nth(0, Ep),
+                            EntryLbl = al_nth(1, Ep),
+                            Jpos = al_nth(4, Ep),
                             DefM = al_nth(0, Sc),
                             TchM = al_nth(1, Sc),
                             ExM = al_nth(2, Sc),
                             Cands = al_nth(3, Sc),
-                            HLin = xa_be_a64_lh_live_at(Lbl, LblM, LinM),
-                            BusyM = (HLin bor (TchM bor ExM)),
+                            HLin = xa_be_a64_lh_live_at(EntryLbl, LblM, LinM),
+                            Ju = case (Jpos >= 0) of
+                                true -> (xa_be_a64_peep_live_ud(al_at(V, Jpos), 0, 0, nil) band 536870911);
+                                false -> 0
+                            end,
+                            BusyM = (HLin bor (TchM bor (ExM bor Ju))),
                             FtP = (not (al_car(al_at(V, Be)) =:= b)),
                             Tail = case (al_truthy(FtP) andalso (al_wrap((Be + 1)) < N)) of
                                 true ->
@@ -3229,12 +3477,26 @@ xa_be_a64_lh_walk(V, I, N, Lpos, Jcnt, Jsrc, LblM, LinM, CallUseM, SingleRetP, R
                                     );
                                 false -> nil
                             end,
+                            Jtail = case ((Jpos >= 0) andalso (not (al_car(al_at(V, Jpos)) =:= b)) andalso (al_wrap((Jpos + 1)) < N)) of
+                                true ->
+                                    xa_air_opt_lv_vec_to_list(
+                                        V,
+                                        al_wrap((Jpos + 1)),
+                                        case (al_wrap((Jpos + 36)) < N) of
+                                            true -> al_wrap((Jpos + 36));
+                                            false -> N
+                                        end,
+                                        nil
+                                    );
+                                false -> nil
+                            end,
                             As = xa_be_a64_lh_assign(
                                 lists:reverse(Cands),
                                 DefM,
                                 HLin,
                                 BusyM,
                                 Tail,
+                                Jtail,
                                 LblM,
                                 LinM,
                                 CallUseM,
@@ -3247,12 +3509,13 @@ xa_be_a64_lh_walk(V, I, N, Lpos, Jcnt, Jsrc, LblM, LinM, CallUseM, SingleRetP, R
                             ),
                             Km = al_car(As),
                             Pins = al_cdr(As),
-                            case (Pins =:= nil orelse Pins =:= []) of
+                            case ((Pins =:= nil orelse Pins =:= []) orelse maps:is_key(InsPos, PreM)) of
                                 true ->
                                     xa_be_a64_lh_walk(
                                         V,
                                         al_wrap((I + 1)),
                                         N,
+                                        MinPos,
                                         Lpos,
                                         Jcnt,
                                         Jsrc,
@@ -3261,16 +3524,15 @@ xa_be_a64_lh_walk(V, I, N, Lpos, Jcnt, Jsrc, LblM, LinM, CallUseM, SingleRetP, R
                                         CallUseM,
                                         SingleRetP,
                                         RawMvP,
-                                        al_cons(Ins, Acc),
-                                        Chg
+                                        PreM,
+                                        RwM
                                     );
                                 false ->
-                                    Acc1 = xa_rev_prepend(Pins, Acc),
-                                    Acc2 = xa_be_a64_lh_rw_slice(V, I, Be, Km, xa_air_sroa_defs_dsts(Cands, #{}), Acc1),
                                     xa_be_a64_lh_walk(
                                         V,
                                         al_wrap((Be + 1)),
                                         N,
+                                        al_wrap((Be + 1)),
                                         Lpos,
                                         Jcnt,
                                         Jsrc,
@@ -3279,8 +3541,8 @@ xa_be_a64_lh_walk(V, I, N, Lpos, Jcnt, Jsrc, LblM, LinM, CallUseM, SingleRetP, R
                                         CallUseM,
                                         SingleRetP,
                                         RawMvP,
-                                        Acc2,
-                                        true
+                                        al_put(PreM, InsPos, Pins),
+                                        xa_be_a64_lh_record_rw(Cands, Km, RwM)
                                     )
                             end
                     end;
@@ -3289,6 +3551,7 @@ xa_be_a64_lh_walk(V, I, N, Lpos, Jcnt, Jsrc, LblM, LinM, CallUseM, SingleRetP, R
                         V,
                         al_wrap((I + 1)),
                         N,
+                        MinPos,
                         Lpos,
                         Jcnt,
                         Jsrc,
@@ -3297,9 +3560,35 @@ xa_be_a64_lh_walk(V, I, N, Lpos, Jcnt, Jsrc, LblM, LinM, CallUseM, SingleRetP, R
                         CallUseM,
                         SingleRetP,
                         RawMvP,
-                        al_cons(Ins, Acc),
-                        Chg
+                        PreM,
+                        RwM
                     )
+            end
+    end.
+
+%% Emit rewritten AArch64 IR inserting hoisted `pre-m[i]` insns before `v[i]` and rewriting `rw-m[i]` loads/stores.
+% local
+% -spec xa_be_a64_lh_apply(any(), integer(), integer(), any(), any(), any()) -> any().
+xa_be_a64_lh_apply(V, I, N, PreM, RwM, Acc) ->
+    case (I >= N) of
+        true -> lists:reverse(Acc);
+        false ->
+            Acc1 = case maps:is_key(I, PreM) of
+                true -> xa_rev_prepend(maps:get(I, PreM, nil), Acc);
+                false -> Acc
+            end,
+            case (maps:is_key(I, RwM) andalso (al_wrap((I + 1)) < N)) of
+                true ->
+                    Nx = al_at(V, al_wrap((I + 1))),
+                    xa_be_a64_lh_apply(
+                        V,
+                        al_wrap((I + 2)),
+                        N,
+                        PreM,
+                        RwM,
+                        al_cons([al_car(Nx), al_nth(1, Nx), maps:get(I, RwM, nil), al_nth(3, Nx), al_nth(4, Nx)], Acc1)
+                    );
+                false -> xa_be_a64_lh_apply(V, al_wrap((I + 1)), N, PreM, RwM, al_cons(al_at(V, I), Acc1))
             end
     end.
 
@@ -3312,10 +3601,11 @@ xa_be_a64_pp_hoist_base_off(Ir, LblM, LinM, CallUseM, SingleRetP, RawMvP) ->
         false ->
             Ix = xa_be_a64_lh_index(V, 0, N, #{}, #{}),
             Jsrc = xa_be_a64_cd_jsrc(V, 0, N, #{}),
-            Rw = xa_be_a64_lh_walk(
+            Pl = xa_be_a64_lh_walk(
                 V,
                 0,
                 N,
+                0,
                 al_car(Ix),
                 al_cdr(Ix),
                 Jsrc,
@@ -3324,12 +3614,12 @@ xa_be_a64_pp_hoist_base_off(Ir, LblM, LinM, CallUseM, SingleRetP, RawMvP) ->
                 CallUseM,
                 SingleRetP,
                 RawMvP,
-                nil,
-                nil
+                #{},
+                #{}
             ),
-            case (Rw =:= nil orelse Rw =:= []) of
+            case (al_len(al_car(Pl)) =:= 0) of
                 true -> Ir;
-                false -> Rw
+                false -> xa_be_a64_lh_apply(V, 0, N, al_car(Pl), al_cdr(Pl), nil)
             end
     end.
 
