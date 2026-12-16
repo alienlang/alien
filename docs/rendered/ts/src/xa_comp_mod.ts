@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 163 fns, 0 structs | 5 effectful]
+// [Alien pure view (ts) | 164 fns, 0 structs | 5 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -735,7 +735,7 @@ export function xaInitSymsBuf(symord: unknown, objpfx: unknown, buf: unknown): u
     const n = xaListLen(symord);
     const id0 = al_str(head(head(symord)));
     const slbl0 = ((al_len(objpfx) === 0n) ? ("xsym_" + id0) : xaCat3(objpfx, "xsym_", id0));
-    const nlbl0 = ((al_len(objpfx) === 0n) ? ("xsymn_" + id0) : xaCat3(objpfx, "xsymn_", id0));
+    const plbl0 = ((al_len(objpfx) === 0n) ? ("xsymp_" + id0) : xaCat3(objpfx, "xsymp_", id0));
     const lLp = (".Lsi_lp_" + objpfx);
     const lDn = (".Lsi_dn_" + objpfx);
     return xaAsm(
@@ -745,11 +745,12 @@ export function xaInitSymsBuf(symord: unknown, objpfx: unknown, buf: unknown): u
       label(lLp),
       cmpRi(3n, al_wrap((n * 8n))),
       jcc("ae", lDn),
-      leaRip(7n, nlbl0),
+      leaRip(7n, plbl0),
       movRr(10n, 14n),
       shrRi(10n, 3n),
       addRr(7n, 10n),
-      movzxRm8(6n, 7n, -1n),
+      movzxRm8(6n, 7n, 0n),
+      addRi(7n, 1n),
       leaRm(11n, 6n, 2n),
       shlRi(11n, 3n),
       addRr(14n, 11n),
@@ -1382,7 +1383,9 @@ export function xaEmitDataSymstrs(symord: unknown, mod: unknown, acc: unknown): 
   if ((symord === null)) {
     return acc;
   } else {
-    return xaEmitDataSymstrsLoop(symord, mod, xaInitSymsLoopP(symord), acc);
+    const pfxP = xaInitSymsLoopP(symord);
+    const acc1 = (al_truthy(pfxP) ? xaAsm(acc, label(xaObjSym("xsymp_", head(head(symord)), mod))) : acc);
+    return xaEmitDataSymstrsLoop(symord, mod, pfxP, acc1);
   }
 }
 
@@ -1886,21 +1889,12 @@ export function xaAirPoolRawData(xs: unknown): unknown {
   }
 }
 
-/** Emit the shared user `.data` globals, strings, and constant-pool prefix (through `d8b`) for `mod`. */
+/** Emit immutable constant pools (`symstrs`, `bigstrs`, `strs`, `xcmdata`) for `mod` ahead of mutable user globals. */
 // local
 function xaEmitUserDataPrefix(mod: unknown, poolP: unknown): unknown {
   const rbigs = reverse(xaCmodXcmbigord(mod));
   const rsyms = reverse(xaCmodXcmsymord(mod));
-  const d0 = xaAsm(null, label("xa_user_globals_start"), label("xa_const_globals_start"));
-  const d4 = (() => {
-    const __th_1 = d0;
-    const __th_2 = xaEmitDataBigslots(rbigs, mod, __th_1);
-    const __th_3 = xaEmitDataQuoslots(reverse(xaCmodXcmquos(mod)), mod, __th_2);
-    return xaEmitDataSymslots(rsyms, mod, __th_3);
-  })();
-  const d4d = xaEmitDataGlobs(reverse(xaCmodXcmglobord(mod)), mod, xaAsm(d4, label("xa_const_globals_end"), label("xa_mut_globals_start")));
-  const d5 = xaAsm(d4d, label("xa_mut_globals_end"), label("xa_user_globals_end"));
-  const __th_1 = d5;
+  const __th_1 = null;
   const __th_2 = xaEmitDataSymstrs(rsyms, mod, __th_1);
   const __th_3 = xaEmitDataBigstrs(rbigs, mod, __th_2);
   const __th_4 = xaEmitDataStrs(reverse(xaCmodXcmstrord(mod)), mod, __th_3);
@@ -1908,6 +1902,22 @@ function xaEmitUserDataPrefix(mod: unknown, poolP: unknown): unknown {
     (al_truthy(poolP) ? xaAirPoolRawData(xaCmodXcmdata(mod)) : reverse(xaCmodXcmdata(mod))),
     __th_4
   );
+}
+
+/** Append mutable user global slots (`xa_user_globals_start..end`) after closures/tables so end markers never alias RO pools. */
+// local
+function xaEmitUserDataGlobals(mod: unknown, acc: unknown): unknown {
+  const rbigs = reverse(xaCmodXcmbigord(mod));
+  const rsyms = reverse(xaCmodXcmsymord(mod));
+  const d0 = xaAsm(acc, align8(), label("xa_user_globals_start"), label("xa_const_globals_start"));
+  const d4 = (() => {
+    const __th_1 = d0;
+    const __th_2 = xaEmitDataBigslots(rbigs, mod, __th_1);
+    const __th_3 = xaEmitDataQuoslots(reverse(xaCmodXcmquos(mod)), mod, __th_2);
+    return xaEmitDataSymslots(rsyms, mod, __th_3);
+  })();
+  const d4d = xaEmitDataGlobs(reverse(xaCmodXcmglobord(mod)), mod, xaAsm(d4, label("xa_const_globals_end"), label("xa_mut_globals_start")));
+  return xaAsm(d4d, label("xa_mut_globals_end"), label("xa_user_globals_end"));
 }
 
 /** Build user `.data` with optional constant pooling, `BTBL2`, and closure shaking (`live-m`). */
@@ -1920,7 +1930,8 @@ export function xaBuildUserDataOptsLive(mod: unknown, poolP: unknown, btblP: unk
   const d12 = (al_truthy(btblP) ? xaEmitDataBtbl(mod, d11) : xaEmitExportsTermOnto(d11));
   const __th_1 = d12;
   const __th_2 = xaEmitDataProfTable(mod, __th_1);
-  return reverse(__th_2);
+  const __th_3 = xaEmitUserDataGlobals(mod, __th_2);
+  return reverse(__th_3);
 }
 
 /** Build user `.data` with optional constant pooling and `BTBL2` backtrace table (retains all closures for JIT/legacy). */
@@ -2164,7 +2175,7 @@ export function xaBuildUserDataShakenFnsOpts(mod: unknown, liveM: unknown, keptF
         })()
         : xaEmitExportsTermOnto(d11)
     );
-    return reverse((al_truthy(xaSbHasP("xa_prof_table", liveM)) ? xaEmitDataProfTable(mod2, d12) : d12));
+    return reverse(xaEmitUserDataGlobals(mod2, (al_truthy(xaSbHasP("xa_prof_table", liveM)) ? xaEmitDataProfTable(mod2, d12) : d12)));
   }
 }
 
@@ -2181,7 +2192,7 @@ export function xaBuildUserDataShaken(mod: unknown, liveM: unknown): unknown {
     const d8b = xaEmitUserDataPrefix(mod, true);
     const d9 = xaEmitDataFnclosLive(xaCmodXcmfunord(mod), mod, liveM, d8b);
     const d10 = (al_truthy(xaSbHasP("xa_prof_table", liveM)) ? xaEmitDataProfTable(mod, d9) : d9);
-    return reverse(d10);
+    return reverse(xaEmitUserDataGlobals(mod, d10));
   }
 }
 

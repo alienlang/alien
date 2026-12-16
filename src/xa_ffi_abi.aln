@@ -75,7 +75,7 @@
 ;; rt_/xa_/acr_ runtime namespaces also names that namespace in the diagnostic.
 (def xa-ffi-check-c-symbol-namespace (s)
   (let ((p (xa-ffi-internal-sym-prefix s
-             (list "__alien_" "__xa_" "rt_" "xfn_" "xclo_" "xstr_" "xsym_" "xsymn_" "xbig_" "xbign_" "xen_" "xq_")))
+             (list "__alien_" "__xa_" "rt_" "xfn_" "xclo_" "xstr_" "xsym_" "xsymp_" "xsymn_" "xbig_" "xbign_" "xen_" "xq_")))
         (ip (xa-ffi-internal-prefix s)))
     (cond
       ((null p) t)

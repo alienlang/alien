@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 163 fns, 0 structs | 5 effectful]
+// [Alien pure view (go) | 164 fns, 0 structs | 5 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -886,7 +886,7 @@ func xaInitSymsBuf(symord any, objpfx any, buf any) any {
 		n := xaListLen(symord)
 		id0 := alStr(alHead(alHead(symord)))
 		slbl0 := func() any { if (alLen(objpfx) == 0) { return alCat("xsym_", id0) }; return xaCat3(objpfx, "xsym_", id0) }()
-		nlbl0 := func() any { if (alLen(objpfx) == 0) { return alCat("xsymn_", id0) }; return xaCat3(objpfx, "xsymn_", id0) }()
+		plbl0 := func() any { if (alLen(objpfx) == 0) { return alCat("xsymp_", id0) }; return xaCat3(objpfx, "xsymp_", id0) }()
 		lLp := alCat(".Lsi_lp_", objpfx)
 		lDn := alCat(".Lsi_dn_", objpfx)
 		return xaAsm(
@@ -896,11 +896,12 @@ func xaInitSymsBuf(symord any, objpfx any, buf any) any {
 			label(lLp),
 			cmpRi(3, alWrap((n * 8))),
 			jcc("ae", lDn),
-			leaRip(7, nlbl0),
+			leaRip(7, plbl0),
 			movRr(10, 14),
 			shrRi(10, 3),
 			addRr(7, 10),
-			movzxRm8(6, 7, -1),
+			movzxRm8(6, 7, 0),
+			addRi(7, 1),
 			leaRm(11, 6, 2),
 			shlRi(11, 3),
 			addRr(14, 11),
@@ -1675,7 +1676,9 @@ func xaEmitDataSymstrs(symord any, mod any, acc any) any {
 	if (symord == nil) {
 		return acc
 	} else {
-		return xaEmitDataSymstrsLoop(symord, mod, xaInitSymsLoopP(symord), acc)
+		pfxP := xaInitSymsLoopP(symord)
+		acc1 := func() any { if alTruthy(pfxP) { return xaAsm(acc, label(xaObjSym("xsymp_", alHead(alHead(symord)), mod))) }; return acc }()
+		return xaEmitDataSymstrsLoop(symord, mod, pfxP, acc1)
 	}
 }
 
@@ -2194,12 +2197,27 @@ func xaAirPoolRawData(xs any) any {
 	}
 }
 
-// Emit the shared user `.data` globals, strings, and constant-pool prefix (through `d8b`) for `mod`.
+// Emit immutable constant pools (`symstrs`, `bigstrs`, `strs`, `xcmdata`) for `mod` ahead of mutable user globals.
 // local
 func xaEmitUserDataPrefix(mod any, poolP any) any {
 	rbigs := reverse(xaCmodXcmbigord(mod))
 	rsyms := reverse(xaCmodXcmsymord(mod))
-	d0 := xaAsm(nil, label("xa_user_globals_start"), label("xa_const_globals_start"))
+	__th_1 := nil
+	__th_2 := xaEmitDataSymstrs(rsyms, mod, __th_1)
+	__th_3 := xaEmitDataBigstrs(rbigs, mod, __th_2)
+	__th_4 := xaEmitDataStrs(reverse(xaCmodXcmstrord(mod)), mod, __th_3)
+	return xaRevPrepend(
+		func() any { if alTruthy(poolP) { return xaAirPoolRawData(xaCmodXcmdata(mod)) }; return reverse(xaCmodXcmdata(mod)) }(),
+		__th_4,
+	)
+}
+
+// Append mutable user global slots (`xa_user_globals_start..end`) after closures/tables so end markers never alias RO pools.
+// local
+func xaEmitUserDataGlobals(mod any, acc any) any {
+	rbigs := reverse(xaCmodXcmbigord(mod))
+	rsyms := reverse(xaCmodXcmsymord(mod))
+	d0 := xaAsm(acc, align8(), label("xa_user_globals_start"), label("xa_const_globals_start"))
 	d4 := func() any {
 		__th_1 := d0
 		__th_2 := xaEmitDataBigslots(rbigs, mod, __th_1)
@@ -2211,15 +2229,7 @@ func xaEmitUserDataPrefix(mod any, poolP any) any {
 		mod,
 		xaAsm(d4, label("xa_const_globals_end"), label("xa_mut_globals_start")),
 	)
-	d5 := xaAsm(d4d, label("xa_mut_globals_end"), label("xa_user_globals_end"))
-	__th_1 := d5
-	__th_2 := xaEmitDataSymstrs(rsyms, mod, __th_1)
-	__th_3 := xaEmitDataBigstrs(rbigs, mod, __th_2)
-	__th_4 := xaEmitDataStrs(reverse(xaCmodXcmstrord(mod)), mod, __th_3)
-	return xaRevPrepend(
-		func() any { if alTruthy(poolP) { return xaAirPoolRawData(xaCmodXcmdata(mod)) }; return reverse(xaCmodXcmdata(mod)) }(),
-		__th_4,
-	)
+	return xaAsm(d4d, label("xa_mut_globals_end"), label("xa_user_globals_end"))
 }
 
 // Build user `.data` with optional constant pooling, `BTBL2`, and closure shaking (`live-m`).
@@ -2232,7 +2242,8 @@ func xaBuildUserDataOptsLive(mod any, poolP any, btblP any, liveM any) any {
 	d12 := func() any { if alTruthy(btblP) { return xaEmitDataBtbl(mod, d11) }; return xaEmitExportsTermOnto(d11) }()
 	__th_1 := d12
 	__th_2 := xaEmitDataProfTable(mod, __th_1)
-	return reverse(__th_2)
+	__th_3 := xaEmitUserDataGlobals(mod, __th_2)
+	return reverse(__th_3)
 }
 
 // Build user `.data` with optional constant pooling and `BTBL2` backtrace table (retains all closures for JIT/legacy).
@@ -2476,7 +2487,12 @@ func xaBuildUserDataShakenFnsOpts(mod any, liveM any, keptFns any, keptFlbls any
 				return xaEmitExportsTermOnto(d11)
 			}
 		}()
-		return reverse(func() any { if alTruthy(xaSbHasP("xa_prof_table", liveM)) { return xaEmitDataProfTable(mod2, d12) }; return d12 }())
+		return reverse(
+			xaEmitUserDataGlobals(
+				mod2,
+				func() any { if alTruthy(xaSbHasP("xa_prof_table", liveM)) { return xaEmitDataProfTable(mod2, d12) }; return d12 }(),
+			),
+		)
 	}
 }
 
@@ -2493,7 +2509,7 @@ func xaBuildUserDataShaken(mod any, liveM any) any {
 		d8b := xaEmitUserDataPrefix(mod, true)
 		d9 := xaEmitDataFnclosLive(xaCmodXcmfunord(mod), mod, liveM, d8b)
 		d10 := func() any { if alTruthy(xaSbHasP("xa_prof_table", liveM)) { return xaEmitDataProfTable(mod, d9) }; return d9 }()
-		return reverse(d10)
+		return reverse(xaEmitUserDataGlobals(mod, d10))
 	}
 }
 

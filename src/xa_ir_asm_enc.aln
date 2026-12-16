@@ -2400,18 +2400,13 @@
 
 ;; Convert ordered (name . off) pairs into local symbol definitions with accurate function/object st_size.
 (def xa-obj-x64-mk-sec-syms (ord sec sec-end kind acc)
-  (if (null ord)
-    (reverse acc)
-    (let* ((cur (car ord))
-           (nm (car cur))
-           (off (cdr cur)))
-      (if (not (stringp nm))
-        (xa-obj-x64-mk-sec-syms (cdr ord) sec sec-end kind acc)
-        (let ((sz (cond
-                    ((xa-obj-dot-lbl-p nm) 0)
-                    ((eq kind 'func) (fx- (xa-obj-x64-next-nondot-off (cdr ord) sec-end) off))
-                    ((pairp (cdr ord)) (fx- (cdr (car (cdr ord))) off))
-                    (t (fx- sec-end off)))))
+  (if (null ord) (reverse acc)
+    (let* ((cur (car ord)) (nm (car cur)) (off (cdr cur)))
+      (if (not (stringp nm)) (xa-obj-x64-mk-sec-syms (cdr ord) sec sec-end kind acc)
+        (let ((sz (cond ((xa-obj-dot-lbl-p nm) 0)
+                        ((eq kind 'func) (fx- (xa-obj-x64-next-nondot-off (cdr ord) sec-end) off))
+                        ((pairp (cdr ord)) (fx- (cdr (car (cdr ord))) off))
+                        (t (fx- sec-end off)))))
           (xa-obj-x64-mk-sec-syms (cdr ord) sec sec-end kind
             (cons (list nm sec off (if (fx< sz 0) 0 sz) kind) acc)))))))
 
@@ -2609,7 +2604,7 @@
          (sym-names (xa-obj-x64-opt-get opts 'sym-names nil))
          (text-syms0 (xa-obj-x64-mk-sec-syms text-ord 'text text-sz 'func nil))
          (text-syms (if (null sym-names) text-syms0 (xa-obj-x64-apply-sym-names text-syms0 sym-names nil)))
-         (data-syms (xa-obj-x64-mk-sec-syms data-ord 'data data-sz 'obj nil))
+         (data-syms (xa-obj-x64-data-defs ndata data-m nil nil))
          (local-defs (append text-syms (append data-syms bss-syms)))
          (sym-m (xa-obj-x64-sym-map local-defs (map)))
          (gdefs-resolved (xa-obj-x64-resolve-globals global-defs sym-m nil))
@@ -2971,7 +2966,7 @@
                          (xa-obj-x64-mk-sec-syms rt-bss-labels 'bss bss-size 'obj nil)))
              (ext-m (xa-obj-x64-str-set ext-syms (map)))
              (text-syms (xa-obj-x64-mk-sec-syms text-ord 'text text-sz 'func nil))
-             (data-syms (xa-obj-x64-mk-sec-syms data-ord 'data data-sz 'obj nil))
+             (data-syms (xa-obj-x64-data-defs ndata data-m nil nil))
              (local-defs (append text-syms (append data-syms bss-syms)))
              (sym-m (xa-obj-x64-sym-map local-defs (map)))
              (gdefs-resolved (xa-obj-x64-resolve-globals global-defs sym-m nil))

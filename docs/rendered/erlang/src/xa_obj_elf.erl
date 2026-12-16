@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 136 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 167 fns, 0 structs | 1 effectful]
 -module(alien_mod).
--export([xa_obj_mk_bundle/15, xa_obj_b_arch/1, xa_obj_b_os/1, xa_obj_b_fmt/1, xa_obj_b_lib_p/1, xa_obj_b_lib_pfx/1, xa_obj_b_minos/1, xa_obj_b_sdk/1, xa_obj_b_text/1, xa_obj_b_data/1, xa_obj_b_bss/1, xa_obj_b_trelocs/1, xa_obj_b_drelocs/1, xa_obj_b_locals/1, xa_obj_b_globals/1, xa_obj_b_exts/1, xa_obj_mk_treloc/6, xa_obj_tr_off/1, xa_obj_tr_kind/1, xa_obj_tr_skind/1, xa_obj_tr_sname/1, xa_obj_tr_addend/1, xa_obj_tr_nextoff/1, xa_obj_mk_dreloc/4, xa_obj_dr_off/1, xa_obj_dr_skind/1, xa_obj_dr_sname/1, xa_obj_dr_addend/1, xa_obj_mk_sym/5, xa_obj_sym_name/1, xa_obj_sym_sec/1, xa_obj_sym_off/1, xa_obj_sym_size/1, xa_obj_sym_kind/1, xa_obj_lbl_name/1, xa_obj_lbl_off/2, xa_obj_num_lbl_def/5, xa_obj_map_num_trelocs/6, xa_obj_map_num_drelocs/6, xa_obj_elf_push_u16/2, xa_obj_elf_push_u32/2, xa_obj_elf_push_u64/2, xa_obj_elf_push_cstr/2, xa_obj_elf_close_blk/2, xa_obj_elf_join_done/1, xa_obj_elf_u64_str/1, xa_obj_elf_blist_str_loop/4, xa_obj_elf_vec_str_loop/6, xa_obj_elf_payload_str/1, xa_obj_elf_zeros_str/1, xa_obj_elf_push_bytes_list/2, xa_obj_elf_payload_len/1, xa_obj_elf_align/2, xa_obj_elf_sec_shndx/1, xa_obj_elf_sym_type/1, xa_obj_elf_sort_unique_strs/2, xa_obj_sym_name_valid_p/1, xa_obj_elf_check_exts/2, xa_obj_elf_push_rela/5, xa_obj_elf_chk_pic_addend/2, xa_obj_elf_resolve_local/3, xa_obj_elf_resolve_ext/2, xa_obj_elf_decode_x64_treloc/4, xa_obj_elf_emit_x64_treloc/5, xa_obj_elf_push_ehdr/5, xa_obj_elf_push_shdr/11, xa_obj_elf_private_lbl_p/1, xa_obj_elf_merge_ints/3, xa_obj_elf_merge_runs/2, xa_obj_elf_sort_runs/1, xa_obj_elf_sort_ints/1, xa_obj_elf_singletons/2, xa_obj_elf_next_map/3, xa_obj_bss_drop/2, xa_obj_prune_bss_bundle/1, xa_obj_elf_emit/1, xa_obj_bytes_to_strs/2, xa_obj_write_file/2, xa_ffi_cstr_saved_regs/2, xa_ffi_cstr_clone_one/7]).
+-export([xa_obj_mk_bundle/15, xa_obj_b_arch/1, xa_obj_b_os/1, xa_obj_b_fmt/1, xa_obj_b_lib_p/1, xa_obj_b_lib_pfx/1, xa_obj_b_minos/1, xa_obj_b_sdk/1, xa_obj_b_text/1, xa_obj_b_data/1, xa_obj_b_bss/1, xa_obj_b_trelocs/1, xa_obj_b_drelocs/1, xa_obj_b_locals/1, xa_obj_b_globals/1, xa_obj_b_exts/1, xa_obj_mk_treloc/6, xa_obj_tr_off/1, xa_obj_tr_kind/1, xa_obj_tr_skind/1, xa_obj_tr_sname/1, xa_obj_tr_addend/1, xa_obj_tr_nextoff/1, xa_obj_mk_dreloc/4, xa_obj_dr_off/1, xa_obj_dr_skind/1, xa_obj_dr_sname/1, xa_obj_dr_addend/1, xa_obj_mk_sym/5, xa_obj_sym_name/1, xa_obj_sym_sec/1, xa_obj_sym_off/1, xa_obj_sym_size/1, xa_obj_sym_kind/1, xa_obj_lbl_name/1, xa_obj_lbl_off/2, xa_obj_num_lbl_def/5, xa_obj_map_num_trelocs/6, xa_obj_map_num_drelocs/6, xa_obj_elf_push_u16/2, xa_obj_elf_push_u32/2, xa_obj_elf_push_u64/2, xa_obj_elf_push_cstr/2, xa_obj_elf_close_blk/2, xa_obj_elf_join_done/1, xa_obj_elf_u64_str/1, xa_obj_elf_blist_str_loop/4, xa_obj_elf_vec_str_loop/6, xa_obj_elf_payload_str/1, xa_obj_elf_zeros_str/1, xa_obj_elf_push_bytes_list/2, xa_obj_elf_payload_len/1, xa_obj_elf_align/2, xa_obj_elf_sec_shndx/1, xa_obj_elf_sym_type/1, xa_obj_elf_sort_unique_strs/2, xa_obj_sym_name_valid_p/1, xa_obj_elf_check_exts/2, xa_obj_elf_push_rela/5, xa_obj_elf_chk_pic_addend/2, xa_obj_elf_resolve_local/3, xa_obj_elf_resolve_ext/2, xa_obj_elf_decode_x64_treloc/4, xa_obj_elf_emit_x64_treloc/5, xa_obj_elf_push_ehdr/5, xa_obj_elf_push_shdr/11, xa_obj_elf_private_lbl_p/1, xa_obj_elf_merge_ints/3, xa_obj_elf_merge_runs/2, xa_obj_elf_sort_runs/1, xa_obj_elf_sort_ints/1, xa_obj_elf_singletons/2, xa_obj_elf_next_map/3, xa_obj_bss_drop/2, xa_obj_prune_bss_bundle/1, xa_obj_mark_ro_ok/1, xa_obj_x64_data_defs/4, xa_air_raw_data_ro_p/1, xa_obj_rodata_sec_p/1, xa_obj_split_rodata_bundle/1, xa_obj_elf_emit/1, xa_obj_bytes_to_strs/2, xa_obj_write_file/2, xa_ffi_cstr_saved_regs/2, xa_ffi_cstr_clone_one/7]).
 
 %% Construct a unified relocatable object bundle consumed by ELF64 and Mach-O emitters.
 xa_obj_mk_bundle(Arch, Os, ObjFmt, LibP, LibPfx, Minos, Sdk, TextBytes, DataBytes, BssSize, TextRelocs, DataRelocs, LocalDefs, GlobalDefs, ExtSyms) ->
@@ -418,7 +418,7 @@ xa_obj_elf_align(N, Align) ->
     Mask = al_wrap((Align - 1)),
     (al_wrap((N + Mask)) band al_wrap((0 - Align))).
 
-%% Map logical section symbol (text, data, bss) to its ELF64 section header index (1, 2, 3).
+%% Map logical section symbol (text, data, bss, rodata) to its ELF64 section header index (1, 2, 3, 4).
 xa_obj_elf_sec_shndx(Sec) ->
     case ((Sec =:= text) orelse (Sec =:= "text")) of
         true -> 1;
@@ -426,7 +426,10 @@ xa_obj_elf_sec_shndx(Sec) ->
             true -> 2;
             false -> case ((Sec =:= bss) orelse (Sec =:= "bss")) of
                 true -> 3;
-                false -> error(("xa-obj-elf-emit: invalid section " ++ al_str(Sec)))
+                false -> case ((Sec =:= rodata) orelse (Sec =:= "rodata")) of
+                    true -> 4;
+                    false -> error(("xa-obj-elf-emit: invalid section " ++ al_str(Sec)))
+                end
             end
         end
     end.
@@ -930,9 +933,1290 @@ xa_obj_prune_bss_bundle(Bundle) ->
             end
     end.
 
+%% Pad `xs` to length `n` with `nil` and set field `n` to `v`.
+% local
+xa_obj_set_field(Xs, N, V, I, Acc) ->
+    case (I =:= N) of
+        true -> xa_rev_prepend(
+            Acc,
+            al_cons(V, case (is_list(Xs) andalso Xs =/= []) of
+                true -> al_cdr(Xs);
+                false -> nil
+            end)
+        );
+        false -> case (Xs =:= nil orelse Xs =:= []) of
+            true -> xa_obj_set_field(nil, N, V, al_wrap((I + 1)), al_cons(nil, Acc));
+            false -> xa_obj_set_field(al_cdr(Xs), N, V, al_wrap((I + 1)), al_cons(al_car(Xs), Acc))
+        end
+    end.
+
+%% Mark a compiler-lowered ObjBundle (field 18 = `'ro-split-ok`) as obeying Alien's whole-bundle `.data` layout contract.
+xa_obj_mark_ro_ok(B) ->
+    xa_obj_set_field(B, 18, 'ro-split-ok', 0, nil).
+
+%% Sum exact x86-64 `.data` payload bytes up to an explicit label/align terminator (op 0/50/51); unknown opcodes fail closed to 0.
+% local
+xa_obj_x64_data_payload_sz(Insts, Acc) ->
+    case (Insts =:= nil orelse Insts =:= []) of
+        true -> Acc;
+        false ->
+            case (not al_pairp(al_car(Insts))) of
+                true -> 0;
+                false ->
+                    Ins = al_car(Insts),
+                    case al_car(Ins) of
+                        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 50; AlCase_1 =:= 51 -> Acc;
+                        AlCase_2 when AlCase_2 =:= 46; AlCase_2 =:= 47 -> xa_obj_x64_data_payload_sz(al_cdr(Insts), al_wrap((Acc + 8)));
+                        48 -> xa_obj_x64_data_payload_sz(al_cdr(Insts), al_wrap((Acc + al_len(al_nth(1, Ins)))));
+                        49 -> N = al_nth(1, Ins),
+                        case (is_number(N) andalso (not is_float(N)) andalso (N >= 0)) of
+                            true -> xa_obj_x64_data_payload_sz(al_cdr(Insts), al_wrap((Acc + N)));
+                            false -> 0
+                        end;
+                        _ -> 0
+                    end
+            end
+    end.
+
+%% Emit `(nm 'data off sz 'obj)` for alias group `grp` (dot labels keep size 0).
+% local
+xa_obj_x64_flush_dgrp(Grp, Psz, Acc) ->
+    case (Grp =:= nil orelse Grp =:= []) of
+        true -> Acc;
+        false ->
+            Nm = al_car(al_car(Grp)),
+            Off = al_cdr(al_car(Grp)),
+            xa_obj_x64_flush_dgrp(
+                al_cdr(Grp),
+                Psz,
+                al_cons([
+                    Nm,
+                    data,
+                    Off,
+                    case al_truthy(xa_obj_dot_lbl_p(Nm)) of
+                        true -> 0;
+                        false -> Psz
+                    end,
+                    obj
+                ], Acc)
+            )
+    end.
+
+%% Derive exact x86-64 `.data` symbol definitions and producer-emitted payload extents directly from normalized `ndata`.
+xa_obj_x64_data_defs(Insts, DataM, Grp, Acc) ->
+    case (Insts =:= nil orelse Insts =:= []) of
+        true ->
+            lists:reverse(case (Grp =:= nil orelse Grp =:= []) of
+    true -> Acc;
+    false -> xa_obj_x64_flush_dgrp(lists:reverse(Grp), 0, Acc)
+end);
+        false ->
+            Ins = al_car(Insts),
+            case ((is_list(Ins) andalso Ins =/= []) andalso (al_car(Ins) =:= 0)) of
+                true ->
+                    Nm = al_nth(1, Ins),
+                    case (not is_list(Nm)) of
+                        true -> xa_obj_x64_data_defs(al_cdr(Insts), DataM, Grp, Acc);
+                        false ->
+                            Off = maps:get(Nm, DataM, nil),
+                            case (not is_number(Off)) of
+                                true -> error(("undef " ++ Nm));
+                                false -> xa_obj_x64_data_defs(al_cdr(Insts), DataM, al_cons(al_cons(Nm, Off), Grp), Acc)
+                            end
+                    end;
+                false ->
+                    case (Grp =:= nil orelse Grp =:= []) of
+                        true -> xa_obj_x64_data_defs(al_cdr(Insts), DataM, nil, Acc);
+                        false ->
+                            xa_obj_x64_data_defs(
+                                al_cdr(Insts),
+                                DataM,
+                                nil,
+                                xa_obj_x64_flush_dgrp(lists:reverse(Grp), xa_obj_x64_data_payload_sz(Insts, 0), Acc)
+                            )
+                    end
+            end
+    end.
+
+%% Strict allowlist of proven-immutable AIR-RT `(data name "raw" byte-list)` constant tables (mutable/unlisted fail closed to `.data`).
+xa_air_raw_data_ro_p(Nm) ->
+    (is_list(Nm) andalso
+        ((Nm =:= "rt_d_aes_rcon") orelse
+            (Nm =:= "rt_d_bit32") orelse
+            (Nm =:= "rt_d_blake2b_iv") orelse
+            (Nm =:= "rt_d_byte_strs") orelse
+            (Nm =:= "rt_d_crc32c_s8") orelse
+            (Nm =:= "rt_d_empty_map_raw") orelse
+            (Nm =:= "rt_d_f64_pow10") orelse
+            (Nm =:= "rt_d_hmac_consts") orelse
+            (Nm =:= "rt_d_keccak_rc") orelse
+            (Nm =:= "rt_d_lut_delim") orelse
+            (Nm =:= "rt_d_lut_ws") orelse
+            (Nm =:= "rt_d_mask8_idx") orelse
+            (Nm =:= "rt_d_mldsa_zeta") orelse
+            (Nm =:= "rt_d_mlkem_zeta") orelse
+            (Nm =:= "rt_d_pow10_16") orelse
+            (Nm =:= "rt_d_pq_mul_zeta") orelse
+            (Nm =:= "rt_d_pq_ntt_aux") orelse
+            (Nm =:= "rt_d_ryu_binv") orelse
+            (Nm =:= "rt_d_ryu_bsp") orelse
+            (Nm =:= "rt_d_ryu_cinv") orelse
+            (Nm =:= "rt_d_ryu_csp") orelse
+            (Nm =:= "rt_d_ryu_p5") orelse
+            (Nm =:= "rt_d_ryu_pow10_u64") orelse
+            (Nm =:= "rt_d_sha1_iv") orelse
+            (Nm =:= "rt_d_sha384_iv") orelse
+            (Nm =:= "rt_d_sha512_iv") orelse
+            (Nm =:= "rt_d_sha512_k") orelse
+            (Nm =:= "rt_d_sha_h0") orelse
+            (Nm =:= "rt_d_sha_k") orelse
+            (Nm =:= "rt_d_sha_k64") orelse
+            (Nm =:= "rt_d_simd_atom_k") orelse
+            (Nm =:= "rt_d_simd_delim") orelse
+            (Nm =:= "rt_d_simd_hmask") orelse
+            (Nm =:= "rt_d_simd_html") orelse
+            (Nm =:= "rt_d_simd_ws") orelse
+            (Nm =:= "rt_d_w1f_crc32_ieee_s8") orelse
+            (Nm =:= "rt_d_w1f_crc32_ieee_t0") orelse
+            (Nm =:= "rt_d_w1f_crc32c_tab") orelse
+            (Nm =:= "rt_d_w1n_i100_strs") orelse
+            (Nm =:= "rt_d_w1n_p5div") orelse
+            (Nm =:= "rt_d_w1n_ryu_hot_inv") orelse
+            (Nm =:= "rt_d_w1n_ryu_hot_pos") orelse
+            (Nm =:= "rt_d_w1r5_qrecip") orelse
+            (Nm =:= "rt_d_w1s_pl_delim") orelse
+            (Nm =:= "rt_d_w2p_lc256") orelse
+            (Nm =:= "rt_d_w2p_mask8") orelse
+            (Nm =:= "rt_d_w2p_nsec_lbl_c") orelse
+            (Nm =:= "rt_d_w2p_nsec_lbl_s") orelse
+            (Nm =:= "rt_d_w2p_nsec_magic") orelse
+            (Nm =:= "acr_d_down_error") orelse
+            (Nm =:= "acr_d_down_normal") orelse
+            (Nm =:= "acr_d_node_lbl_c") orelse
+            (Nm =:= "acr_d_node_lbl_s") orelse
+            (Nm =:= "acr_d_node_magic") orelse
+            (Nm =:= "acr_d_probe_bytes"))).
+
+%% True when a symbol/reloc section tag denotes `.rodata`.
+xa_obj_rodata_sec_p(Sec) ->
+    ((Sec =:= rodata) orelse (Sec =:= "rodata")).
+
+%% Strict read-only symbol classifier: 0 (mutable/unlisted), 1 (1B), 2 (preserve align), 8 (8B), or 16 (16B).
+% local
+xa_obj_ro_sym_cls(Nm) ->
+    case (not is_list(Nm)) of
+        true -> 0;
+        false ->
+            N = al_len(Nm),
+            case (((N >= 6) andalso
+                    (al_truthy(string_eq_at(Nm, 0, "xsymp_")) orelse
+                        al_truthy(string_eq_at(Nm, 0, "xsymn_")) orelse
+                        al_truthy(string_eq_at(Nm, 0, "xbign_")) orelse
+                        al_truthy(string_eq_at(Nm, 0, "rt_js_")))) orelse
+                ((N >= 4) andalso al_truthy(string_eq_at(Nm, 0, "xen_"))) orelse
+                ((N >= 7) andalso al_truthy(string_eq_at(Nm, 0, "m4b_fl_"))) orelse
+                ((N >= 8) andalso
+                    (al_truthy(string_eq_at(Nm, 0, "m4b_str_")) orelse
+                        al_truthy(string_eq_at(Nm, 0, "m4b_env_")) orelse
+                        al_truthy(string_eq_at(Nm, 0, "a64_str_")))) orelse
+                ((N >= 9) andalso al_truthy(string_eq_at(Nm, 0, "m4b_cstr_")))) of
+                true -> 1;
+                false -> case (((N >= 10) andalso al_truthy(string_eq_at(Nm, 0, "m4b_shani_"))) orelse
+                    ((Nm =:= "a64_sha256_k64") orelse
+                        (Nm =:= "Lr5pf_shuf") orelse
+                        (Nm =:= "Lr5v_lpf_consts") orelse
+                        (Nm =:= "Lr5vf_fl16") orelse
+                        (Nm =:= "Lr5v_ntu_tab"))) of
+                    true -> 16;
+                    false -> case (((N >= 5) andalso al_truthy(string_eq_at(Nm, 0, "xstr_"))) orelse
+                        ((N >= 8) andalso
+                            (al_truthy(string_eq_at(Nm, 0, "xbx_dfk_")) orelse
+                                al_truthy(string_eq_at(Nm, 0, "xba_dfk_")) orelse
+                                al_truthy(string_eq_at(Nm, 0, "m4b_msg_")))) orelse
+                        ((N >= 9) andalso
+                            (al_truthy(string_eq_at(Nm, 0, "xbx_df64_")) orelse
+                                al_truthy(string_eq_at(Nm, 0, "xba_df64_")) orelse
+                                al_truthy(string_eq_at(Nm, 0, "xbx_vb16_")))) orelse
+                        ((N >= 10) andalso al_truthy(string_eq_at(Nm, 0, "a64_d_msg_"))) orelse
+                        (Nm =:= "rt_str_empty")) of
+                        true -> 8;
+                        false -> case ((N >= 7) andalso
+                            (al_truthy(string_eq_at(Nm, 0, "xbx_dr_")) orelse al_truthy(string_eq_at(Nm, 0, "xba_dr_")))) of
+                            true -> 2;
+                            false -> 0
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Maximum required alignment across all alias symbols sharing a `.rodata` span at `orig-off`.
+% local
+xa_obj_ro_span_align(Nms, OrigOff, Cur) ->
+    case (Nms =:= nil orelse Nms =:= []) of
+        true -> Cur;
+        false ->
+            Oa = case ((OrigOff band 15) =:= 0) of
+                true -> 16;
+                false -> case ((OrigOff band 7) =:= 0) of
+                    true -> 8;
+                    false -> case ((OrigOff band 3) =:= 0) of
+                        true -> 4;
+                        false -> case ((OrigOff band 1) =:= 0) of
+                            true -> 2;
+                            false -> 1
+                        end
+                    end
+                end
+            end,
+            C = xa_obj_ro_sym_cls(al_car(Nms)),
+            A = case (C =:= 1) of
+                true -> 1;
+                false -> case (C =:= 16) of
+                    true -> 16;
+                    false -> case (C =:= 8) of
+                        true -> case (Oa > 8) of
+                            true -> Oa;
+                            false -> 8
+                        end;
+                        false -> Oa
+                    end
+                end
+            end,
+            xa_obj_ro_span_align(
+                al_cdr(Nms),
+                OrigOff,
+                case (A > Cur) of
+                    true -> A;
+                    false -> Cur
+                end
+            )
+    end.
+
+%% Scan local-defs for `'data` offset groups `off -> (non-ro-p . names)`, `sym-off-m`, max declared end `sz-end-m`, and `end-p`.
+% local
+xa_obj_ro_scan_locals(Defs, DataSz, OffM, SymOffM, SzEndM, Offs, AnyRo, EndP) ->
+    case (Defs =:= nil orelse Defs =:= []) of
+        true ->
+            case al_truthy(AnyRo) of
+                true -> [OffM, SymOffM, SzEndM, Offs, EndP];
+                false -> nil
+            end;
+        false ->
+            D = al_car(Defs),
+            Nm = xa_obj_sym_name(D),
+            Sec = xa_obj_sym_sec(D),
+            Off = xa_obj_sym_off(D),
+            Sz = xa_obj_sym_size(D),
+            case al_truthy(xa_obj_rodata_sec_p(Sec)) of
+                true -> nil;
+                false -> case (not ((Sec =:= data) orelse (Sec =:= "data"))) of
+                    true -> xa_obj_ro_scan_locals(al_cdr(Defs), DataSz, OffM, SymOffM, SzEndM, Offs, AnyRo, EndP);
+                    false -> case ((not is_list(Nm)) orelse
+                        (not is_number(Off)) orelse
+                        is_float(Off) orelse
+                        (not is_number(Sz)) orelse
+                        is_float(Sz) orelse
+                        (Off < 0) orelse
+                        (Off > DataSz) orelse
+                        (Sz < 0) orelse
+                        ((Off + Sz) > DataSz)) of
+                        true -> nil;
+                        false -> case (maps:is_key(Nm, SymOffM) andalso (not (maps:get(Nm, SymOffM, nil) =:= Off))) of
+                            true -> nil;
+                            false -> case (Off =:= DataSz) of
+                                true -> xa_obj_ro_scan_locals(
+                                    al_cdr(Defs),
+                                    DataSz,
+                                    OffM,
+                                    al_put(SymOffM, Nm, Off),
+                                    SzEndM,
+                                    Offs,
+                                    AnyRo,
+                                    true
+                                );
+                                false -> RoP = ((xa_obj_ro_sym_cls(Nm) > 0) andalso (Sz > 0)),
+                                Prev = maps:get(Off, OffM, nil),
+                                NonRo = case (not al_truthy(RoP)) of
+                                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                    _ ->
+                                        case (is_list(Prev) andalso Prev =/= []) of true -> al_car(Prev); false -> nil end
+                                end,
+                                Nms = al_cons(Nm, case (is_list(Prev) andalso Prev =/= []) of
+    true -> al_cdr(Prev);
+    false -> nil
+end),
+                                Offs1 = case (is_list(Prev) andalso Prev =/= []) of
+                                    true -> Offs;
+                                    false -> al_cons(Off, Offs)
+                                end,
+                                Pe = maps:get(Off, SzEndM, nil),
+                                Ee = case (Sz > 0) of
+                                    true -> al_wrap((Off + Sz));
+                                    false -> 0
+                                end,
+                                Se1 = case ((Ee > 0) andalso ((Pe =:= nil orelse Pe =:= []) orelse (Ee > Pe))) of
+                                    true -> al_put(SzEndM, Off, Ee);
+                                    false -> SzEndM
+                                end,
+                                xa_obj_ro_scan_locals(
+                                    al_cdr(Defs),
+                                    DataSz,
+                                    al_put(OffM, Off, al_cons(NonRo, Nms)),
+                                    al_put(SymOffM, Nm, Off),
+                                    Se1,
+                                    Offs1,
+                                    case AnyRo of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> RoP end,
+                                    EndP
+                                )
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Pin `'data` global-defs and index global names into `rng-m` for boundary-range pinning.
+% local
+xa_obj_ro_scan_globals(Gdefs, DataSz, OffM, Offs, EndP, RngM) ->
+    case (Gdefs =:= nil orelse Gdefs =:= []) of
+        true -> [OffM, Offs, EndP, RngM];
+        false ->
+            D = al_car(Gdefs),
+            Nm = xa_obj_sym_name(D),
+            Sec = xa_obj_sym_sec(D),
+            Off = xa_obj_sym_off(D),
+            Sz = xa_obj_sym_size(D),
+            case al_truthy(xa_obj_rodata_sec_p(Sec)) of
+                true -> nil;
+                false -> case (not ((Sec =:= data) orelse (Sec =:= "data"))) of
+                    true -> xa_obj_ro_scan_globals(al_cdr(Gdefs), DataSz, OffM, Offs, EndP, RngM);
+                    false -> case ((not is_list(Nm)) orelse
+                        (not is_number(Off)) orelse
+                        is_float(Off) orelse
+                        (not is_number(Sz)) orelse
+                        is_float(Sz) orelse
+                        (Off < 0) orelse
+                        (Off > DataSz) orelse
+                        (Sz < 0) orelse
+                        ((Off + Sz) > DataSz)) of
+                        true -> nil;
+                        false -> case (maps:is_key(Nm, RngM) andalso (not (maps:get(Nm, RngM, nil) =:= Off))) of
+                            true -> nil;
+                            false -> case (Off =:= DataSz) of
+                                true -> xa_obj_ro_scan_globals(al_cdr(Gdefs), DataSz, OffM, Offs, true, al_put(RngM, Nm, Off));
+                                false -> Prev = maps:get(Off, OffM, nil),
+                                Nms = case (is_list(Prev) andalso Prev =/= []) of
+                                    true -> al_cdr(Prev);
+                                    false -> nil
+                                end,
+                                xa_obj_ro_scan_globals(
+                                    al_cdr(Gdefs),
+                                    DataSz,
+                                    al_put(OffM, Off, al_cons(true, Nms)),
+                                    case (is_list(Prev) andalso Prev =/= []) of
+                                        true -> Offs;
+                                        false -> al_cons(Off, Offs)
+                                    end,
+                                    EndP,
+                                    al_put(RngM, Nm, Off)
+                                )
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Build contiguous spans `#(off nxt ro-ok names)` over `[0, data-sz)` requiring certified `de > off`; unlabeled `[de, nxt)` stays in `.data`.
+% local
+xa_obj_ro_build_spans(Offs, DataSz, OffM, SzEndM, EndM, Acc) ->
+    case (Offs =:= nil orelse Offs =:= []) of
+        true -> al_cons(lists:reverse(Acc), EndM);
+        false ->
+            Off = al_car(Offs),
+            Nxt = case al_pairp(al_cdr(Offs)) of
+                true -> al_car(al_cdr(Offs));
+                false -> DataSz
+            end,
+            Grp = maps:get(Off, OffM, nil),
+            Ro0 = ((is_list(Grp) andalso Grp =/= []) andalso
+                (not al_truthy(al_car(Grp))) andalso
+                al_pairp(al_cdr(Grp))),
+            Nms = case (is_list(Grp) andalso Grp =/= []) of
+                true -> al_cdr(Grp);
+                false -> nil
+            end,
+            De = case al_truthy(Ro0) of
+                true -> maps:get(Off, SzEndM, nil);
+                false -> nil
+            end,
+            HasExt = (is_number(De) andalso (De > Off)),
+            case (al_truthy(Ro0) andalso al_truthy(HasExt) andalso (De < Nxt)) of
+                true ->
+                    xa_obj_ro_build_spans(
+                        al_cdr(Offs),
+                        DataSz,
+                        OffM,
+                        SzEndM,
+                        al_put(al_put(EndM, Off, De), De, Nxt),
+                        [al_vec([De, Nxt, nil, nil]) | al_cons(al_vec([Off, De, true, Nms]), Acc)]
+                    );
+                false ->
+                    xa_obj_ro_build_spans(
+                        al_cdr(Offs),
+                        DataSz,
+                        OffM,
+                        SzEndM,
+                        al_put(EndM, Off, Nxt),
+                        al_cons(al_vec([Off, Nxt, case al_truthy(Ro0) of true -> HasExt; false -> nil end, Nms]), Acc)
+                    )
+            end
+    end.
+
+%% Collect sorted ascending `.data` reloc site offsets with bounds check, or `'bad`.
+% local
+xa_obj_ro_drel_offs(Drelocs, DataSz, Acc) ->
+    case (Drelocs =:= nil orelse Drelocs =:= []) of
+        true -> xa_obj_elf_sort_ints(Acc);
+        false ->
+            Off = xa_obj_dr_off(al_car(Drelocs)),
+            case ((not is_number(Off)) orelse is_float(Off) orelse (Off < 0) orelse ((Off + 8) > DataSz)) of
+                true -> bad;
+                false -> xa_obj_ro_drel_offs(al_cdr(Drelocs), DataSz, al_cons(Off, Acc))
+            end
+    end.
+
+%% Collect pinned `[off, off + sz)` intervals for `'data` symbols spanning past `nxt`.
+% local
+xa_obj_ro_pin_syms(Defs, EndM, DataSz, Pins) ->
+    case (Defs =:= nil orelse Defs =:= []) of
+        true -> Pins;
+        false ->
+            D = al_car(Defs),
+            Sec = xa_obj_sym_sec(D),
+            case (not ((Sec =:= data) orelse (Sec =:= "data"))) of
+                true -> xa_obj_ro_pin_syms(al_cdr(Defs), EndM, DataSz, Pins);
+                false ->
+                    Off = xa_obj_sym_off(D),
+                    Sz = xa_obj_sym_size(D),
+                    Nxt = case (Off < DataSz) of
+                        true -> maps:get(Off, EndM, nil);
+                        false -> DataSz
+                    end,
+                    xa_obj_ro_pin_syms(
+                        al_cdr(Defs),
+                        EndM,
+                        DataSz,
+                        case ((Sz > 0) andalso (al_wrap((Off + Sz)) > Nxt)) of
+                            true -> al_cons(al_cons(Off, al_wrap((Off + Sz))), Pins);
+                            false -> Pins
+                        end
+                    )
+            end
+    end.
+
+%% Pin `[start, end)` for one strict `(s1 s2 e1 e2)` boundary marker pair in `rng-m`; fails closed on unmatched side.
+% local
+xa_obj_ro_pin_one(S1, S2, E1, E2, RngM, Pins) ->
+    case (Pins =:= bad) of
+        true -> bad;
+        false ->
+            Hs1 = maps:is_key(S1, RngM),
+            Hs2 = (is_list(S2) andalso maps:is_key(S2, RngM)),
+            Hs = case Hs1 of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Hs2 end,
+            He1 = maps:is_key(E1, RngM),
+            He2 = (is_list(E2) andalso maps:is_key(E2, RngM)),
+            He = case He1 of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> He2 end,
+            case ((not al_truthy(Hs)) andalso (not al_truthy(He))) of
+                true -> Pins;
+                false -> case ((not al_truthy(Hs)) orelse (not al_truthy(He))) of
+                    true -> bad;
+                    false -> Os1 = case al_truthy(Hs1) of
+                        true -> maps:get(S1, RngM, nil);
+                        false -> nil
+                    end,
+                    Os2 = case al_truthy(Hs2) of
+                        true -> maps:get(S2, RngM, nil);
+                        false -> nil
+                    end,
+                    So = case (al_truthy(Hs1) andalso al_truthy(Hs2)) of
+                        true -> case (Os1 < Os2) of
+                            true -> Os1;
+                            false -> Os2
+                        end;
+                        false -> case al_truthy(Hs1) of
+                            true -> Os1;
+                            false -> Os2
+                        end
+                    end,
+                    Oe1 = case al_truthy(He1) of
+                        true -> maps:get(E1, RngM, nil);
+                        false -> nil
+                    end,
+                    Oe2 = case al_truthy(He2) of
+                        true -> maps:get(E2, RngM, nil);
+                        false -> nil
+                    end,
+                    Eo = case (al_truthy(He1) andalso al_truthy(He2)) of
+                        true -> case (Oe1 > Oe2) of
+                            true -> Oe1;
+                            false -> Oe2
+                        end;
+                        false -> case al_truthy(He1) of
+                            true -> Oe1;
+                            false -> Oe2
+                        end
+                    end,
+                    case (So > Eo) of
+                        true -> bad;
+                        false ->
+                            case (So < Eo) of
+                                true -> al_cons(al_cons(So, Eo), Pins);
+                                false -> Pins
+                            end
+                    end
+                end
+            end
+    end.
+
+%% Byte access width for a `.text` reloc (`+w` load, `-w` store, `1` addr-only, `0` unknown/fail-closed).
+% local
+xa_obj_ro_trel_w(R, Ts) ->
+    Rk = xa_obj_tr_kind(R),
+    Off = xa_obj_tr_off(R),
+    D = case ((Rk =:= 'x64-pc32') orelse (Rk =:= "x64-pc32")) of
+        true -> 0;
+        false -> case ((Rk =:= 'a64-adrp') orelse
+            (Rk =:= "a64-adrp") orelse
+            (Rk =:= 'a64-add-lo12') orelse
+            (Rk =:= "a64-add-lo12")) of
+            true -> 1;
+            false -> case ((Rk =:= 'a64-ldst128-lo12') orelse (Rk =:= "a64-ldst128-lo12")) of
+                true -> 16;
+                false -> case ((Rk =:= 'a64-ldst64-lo12') orelse (Rk =:= "a64-ldst64-lo12")) of
+                    true -> 8;
+                    false -> case ((Rk =:= 'a64-ldst32-lo12') orelse (Rk =:= "a64-ldst32-lo12")) of
+                        true -> 4;
+                        false -> case ((Rk =:= 'a64-ldst16-lo12') orelse (Rk =:= "a64-ldst16-lo12")) of
+                            true -> 2;
+                            false -> case ((Rk =:= 'a64-ldst8-lo12') orelse (Rk =:= "a64-ldst8-lo12")) of
+                                true -> 9;
+                                false -> -1
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end,
+    case (D < 0) of
+        true -> 0;
+        false -> case (D =:= 0) of
+            true -> case ((not is_list(Ts)) orelse
+                (not is_number(Off)) orelse
+                is_float(Off) orelse
+                (Off < 3) orelse
+                (al_wrap((Off + 4)) > al_len(Ts))) of
+                true -> 0;
+                false ->
+                    B1 = al_at(Ts, al_wrap((Off - 1))),
+                    B2 = al_at(Ts, al_wrap((Off - 2))),
+                    B3 = al_at(Ts, al_wrap((Off - 3))),
+                    case (not ((B1 band 199) =:= 5)) of
+                        true -> 0;
+                        false -> case ((B2 =:= 141) andalso ((B3 =:= 72) orelse (B3 =:= 76))) of
+                            true -> 1;
+                            false -> case ((B2 =:= 139) andalso ((B3 =:= 72) orelse (B3 =:= 76))) of
+                                true -> 8;
+                                false -> case ((B2 =:= 137) andalso ((B3 =:= 72) orelse (B3 =:= 76))) of
+                                    true -> -8;
+                                    false -> case ((B2 =:= 111) andalso
+                                        (B3 =:= 15) andalso
+                                        (Off >= 4) andalso
+                                        ((al_at(Ts, al_wrap((Off - 4))) =:= 243) orelse
+                                            ((Off >= 5) andalso
+                                                (al_at(Ts, al_wrap((Off - 4))) =:= 68) andalso
+                                                (al_at(Ts, al_wrap((Off - 5))) =:= 243)))) of
+                                        true -> 16;
+                                        false -> 0
+                                    end
+                                end
+                            end
+                        end
+                    end
+            end;
+            false -> case (D =:= 1) of
+                true -> 1;
+                false -> W = case (D =:= 9) of
+                    true -> 1;
+                    false -> D
+                end,
+                case ((not is_list(Ts)) orelse
+                    (not is_number(Off)) orelse
+                    is_float(Off) orelse
+                    (Off < 0) orelse
+                    (not ((Off band 3) =:= 0)) orelse
+                    (al_wrap((Off + 4)) > al_len(Ts))) of
+                    true -> 0;
+                    false ->
+                        B2_1 = al_at(Ts, al_wrap((Off + 2))),
+                        B3_1 = al_at(Ts, al_wrap((Off + 3))),
+                        Opc = (B2_1 bsr 6),
+                        case ((W =:= 16) andalso (B3_1 =:= 61)) of
+                            true -> case (Opc =:= 3) of
+                                true -> 16;
+                                false -> case (Opc =:= 2) of
+                                    true -> -16;
+                                    false -> 0
+                                end
+                            end;
+                            false -> case ((W =:= 8) andalso ((B3_1 =:= 249) orelse (B3_1 =:= 253))) of
+                                true -> case (Opc =:= 0) of
+                                    true -> -8;
+                                    false -> case (Opc =:= 1) of
+                                        true -> 8;
+                                        false -> 0
+                                    end
+                                end;
+                                false -> case ((W =:= 4) andalso ((B3_1 =:= 185) orelse (B3_1 =:= 189))) of
+                                    true -> case (Opc =:= 0) of
+                                        true -> -4;
+                                        false -> case ((Opc =:= 1) orelse ((B3_1 =:= 185) andalso (Opc =:= 2))) of
+                                            true -> 4;
+                                            false -> 0
+                                        end
+                                    end;
+                                    false -> case ((W =:= 2) andalso ((B3_1 =:= 121) orelse (B3_1 =:= 125))) of
+                                        true -> case (Opc =:= 0) of
+                                            true -> -2;
+                                            false -> case ((Opc =:= 1) orelse ((B3_1 =:= 121) andalso (Opc >= 2))) of
+                                                true -> 2;
+                                                false -> 0
+                                            end
+                                        end;
+                                        false -> case ((W =:= 1) andalso ((B3_1 =:= 57) orelse (B3_1 =:= 61))) of
+                                            true -> case (Opc =:= 0) of
+                                                true -> -1;
+                                                false -> case ((Opc =:= 1) orelse ((B3_1 =:= 57) andalso (Opc >= 2))) of
+                                                    true -> 1;
+                                                    false -> 0
+                                                end
+                                            end;
+                                            false -> 0
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                end
+            end
+        end
+    end.
+
+%% Collect out-of-span/write `'data` reloc pins (checking full load/store access width) and mark mod-16 offsets in `mod16-m`.
+% local
+xa_obj_ro_pin_rels(Rels, IsTrel, Ts, SymOffM, EndM, DataSz, Pins, Mod16M) ->
+    case (Rels =:= nil orelse Rels =:= []) of
+        true -> al_cons(Pins, Mod16M);
+        false ->
+            R = al_car(Rels),
+            Skind = case al_truthy(IsTrel) of
+                true -> xa_obj_tr_skind(R);
+                false -> xa_obj_dr_skind(R)
+            end,
+            case (not ((Skind =:= data) orelse (Skind =:= "data"))) of
+                true -> xa_obj_ro_pin_rels(al_cdr(Rels), IsTrel, Ts, SymOffM, EndM, DataSz, Pins, Mod16M);
+                false ->
+                    Sname = case al_truthy(IsTrel) of
+                        true -> xa_obj_tr_sname(R);
+                        false -> xa_obj_dr_sname(R)
+                    end,
+                    Add = case al_truthy(IsTrel) of
+                        true -> xa_obj_tr_addend(R);
+                        false -> xa_obj_dr_addend(R)
+                    end,
+                    Soff = maps:get(Sname, SymOffM, nil),
+                    RawW = case al_truthy(IsTrel) of
+                        true -> xa_obj_ro_trel_w(R, Ts);
+                        false -> 1
+                    end,
+                    case ((Soff =:= nil orelse Soff =:= []) orelse
+                        (RawW =:= 0) orelse
+                        (not is_number(Add)) orelse
+                        is_float(Add) orelse
+                        (Add < -2147483648) orelse
+                        (Add > 2147483647)) of
+                        true -> bad;
+                        false ->
+                            Send = case (Soff < DataSz) of
+                                true -> maps:get(Soff, EndM, nil);
+                                false -> DataSz
+                            end,
+                            Slen = al_wrap((Send - Soff)),
+                            WrP = (RawW < 0),
+                            AccW = case al_truthy(WrP) of
+                                true -> al_wrap((0 - RawW));
+                                false -> RawW
+                            end,
+                            M1 = case ((not (Add =:= 0)) orelse ((not al_truthy(WrP)) andalso (AccW > 1))) of
+                                true -> al_put(Mod16M, Soff, true);
+                                false -> Mod16M
+                            end,
+                            case ((not al_truthy(WrP)) andalso
+                                (((Add =:= 0) andalso (AccW =:= 1)) orelse ((Add >= 0) andalso (al_wrap((Add + AccW)) =< Slen)))) of
+                                true -> xa_obj_ro_pin_rels(al_cdr(Rels), IsTrel, Ts, SymOffM, EndM, DataSz, Pins, M1);
+                                false ->
+                                    Tgt = al_wrap((Soff + Add)),
+                                    Lo0 = case (Tgt < Soff) of
+                                        true -> Tgt;
+                                        false -> Soff
+                                    end,
+                                    Lo = case (Lo0 < 0) of
+                                        true -> 0;
+                                        false -> Lo0
+                                    end,
+                                    Hi0 = al_wrap((Tgt + AccW)),
+                                    Hi1 = case (Hi0 > Send) of
+                                        true -> Hi0;
+                                        false -> Send
+                                    end,
+                                    Hi = case (Hi1 > DataSz) of
+                                        true -> DataSz;
+                                        false -> Hi1
+                                    end,
+                                    xa_obj_ro_pin_rels(
+                                        al_cdr(Rels),
+                                        IsTrel,
+                                        Ts,
+                                        SymOffM,
+                                        EndM,
+                                        DataSz,
+                                        case (Lo < Hi) of
+                                            true -> al_cons(al_cons(Lo, Hi), Pins);
+                                            false -> Pins
+                                        end,
+                                        M1
+                                    )
+                            end
+                    end
+            end
+    end.
+
+%% Merge two ascending `(lo . hi)` pin interval lists.
+% local
+xa_obj_ro_merge_pins(A, B, Acc) ->
+    case (A =:= nil orelse A =:= []) of
+        true -> xa_rev_prepend(Acc, B);
+        false -> case (B =:= nil orelse B =:= []) of
+            true -> xa_rev_prepend(Acc, A);
+            false -> case (al_car(al_car(A)) =< al_car(al_car(B))) of
+                true -> xa_obj_ro_merge_pins(al_cdr(A), B, al_cons(al_car(A), Acc));
+                false -> xa_obj_ro_merge_pins(A, al_cdr(B), al_cons(al_car(B), Acc))
+            end
+        end
+    end.
+
+%% Pairwise merge pass over sorted `(lo . hi)` pin interval runs.
+% local
+xa_obj_ro_merge_pin_runs(Runs, Acc) ->
+    case (Runs =:= nil orelse Runs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_null(al_cdr(Runs)) of
+            true -> lists:reverse(al_cons(al_car(Runs), Acc));
+            false -> xa_obj_ro_merge_pin_runs(
+                al_cdr(al_cdr(Runs)),
+                al_cons(xa_obj_ro_merge_pins(al_car(Runs), al_car(al_cdr(Runs)), nil), Acc)
+            )
+        end
+    end.
+
+%% Bottom-up O(P log P) merge sort of `(lo . hi)` pin intervals ascending by `lo`.
+% local
+xa_obj_ro_sort_pins(Runs) ->
+    case (Runs =:= nil orelse Runs =:= []) of
+        true -> nil;
+        false -> case al_null(al_cdr(Runs)) of
+            true -> al_car(Runs);
+            false -> xa_obj_ro_sort_pins(xa_obj_ro_merge_pin_runs(Runs, nil))
+        end
+    end.
+
+%% True when `nms` contains any `xsymp_` (or `xsymn_` when `pfx-only` is nil) packed symbol-table label.
+% local
+xa_obj_ro_symrun_nms_p(Nms, PfxOnly) ->
+    case (Nms =:= nil orelse Nms =:= []) of
+        true -> nil;
+        false -> case (is_list(al_car(Nms)) andalso
+            (al_len(al_car(Nms)) >= 6) andalso
+            al_truthy(string_eq_at(al_car(Nms), 0, "xsymp_"))) of
+            true -> true;
+            false -> case ((not al_truthy(PfxOnly)) andalso
+                is_list(al_car(Nms)) andalso
+                (al_len(al_car(Nms)) >= 6) andalso
+                al_truthy(string_eq_at(al_car(Nms), 0, "xsymn_"))) of
+                true -> true;
+                false -> xa_obj_ro_symrun_nms_p(al_cdr(Nms), PfxOnly)
+            end
+        end
+    end.
+
+%% Find `[lo, hi)` bounding the packed `xsymp_*..xsymn_*` run when `xsymp_` is present (`nil` otherwise).
+% local
+xa_obj_ro_symrun_bounds(Spans, HasP, Lo, Hi) ->
+    case (Spans =:= nil orelse Spans =:= []) of
+        true ->
+            case (al_truthy(HasP) andalso (Lo >= 0) andalso (Lo < Hi)) of
+                true -> al_cons(Lo, Hi);
+                false -> nil
+            end;
+        false ->
+            Sp = al_car(Spans),
+            Off = al_at(Sp, 0),
+            Nxt = al_at(Sp, 1),
+            Nms = al_at(Sp, 3),
+            IsP = xa_obj_ro_symrun_nms_p(Nms, true),
+            IsS = case IsP of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_obj_ro_symrun_nms_p(Nms, nil)
+            end,
+            xa_obj_ro_symrun_bounds(
+                al_cdr(Spans),
+                case HasP of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> IsP end,
+                case (al_truthy(IsS) andalso ((Lo < 0) orelse (Off < Lo))) of
+                    true -> Off;
+                    false -> Lo
+                end,
+                case (al_truthy(IsS) andalso (Nxt > Hi)) of
+                    true -> Nxt;
+                    false -> Hi
+                end
+            )
+    end.
+
+%% True when every span intersecting `[lo, hi)` moves atomically to `.rodata` with 0 inter-span alignment padding.
+% local
+xa_obj_ro_symrun_ok_p(Spans, Lo, Hi, Droffs, Pins, PinHi, Mod16M, FirstP) ->
+    case (Spans =:= nil orelse Spans =:= []) of
+        true -> true;
+        false ->
+            Sp = al_car(Spans),
+            Off = al_at(Sp, 0),
+            Nxt = al_at(Sp, 1),
+            Ro0 = al_at(Sp, 2),
+            Nms = al_at(Sp, 3),
+            Dr1 = xa_obj_ro_adv_droffs(Droffs, Off),
+            Ap = xa_obj_ro_adv_pins(Pins, Nxt, PinHi),
+            Pins1 = al_car(Ap),
+            PinHi1 = al_cdr(Ap),
+            case (Nxt =< Lo) of
+                true -> xa_obj_ro_symrun_ok_p(al_cdr(Spans), Lo, Hi, Dr1, Pins1, PinHi1, Mod16M, FirstP);
+                false -> case (Off >= Hi) of
+                    true -> true;
+                    false -> case (al_truthy(Ro0) andalso
+                        (not ((is_list(Dr1) andalso Dr1 =/= []) andalso (al_car(Dr1) < Nxt))) andalso
+                        (not (PinHi1 > Off)) andalso
+                        (al_truthy(FirstP) orelse
+                            ((not maps:is_key(Off, Mod16M)) andalso (xa_obj_ro_span_align(Nms, Off, 1) =:= 1)))) of
+                        true -> xa_obj_ro_symrun_ok_p(al_cdr(Spans), Lo, Hi, Dr1, Pins1, PinHi1, Mod16M, nil);
+                        false -> nil
+                    end
+                end
+            end
+    end.
+
+%% Advance sorted ascending `(lo . hi)` pin intervals with `lo < nxt`, updating running `pin-hi`.
+% local
+xa_obj_ro_adv_pins(Pins, Nxt, PinHi) ->
+    case ((is_list(Pins) andalso Pins =/= []) andalso (al_car(al_car(Pins)) < Nxt)) of
+        true ->
+            Hi = al_cdr(al_car(Pins)),
+            xa_obj_ro_adv_pins(
+                al_cdr(Pins),
+                Nxt,
+                case (Hi > PinHi) of
+                    true -> Hi;
+                    false -> PinHi
+                end
+            );
+        false -> al_cons(Pins, PinHi)
+    end.
+
+%% Advance sorted ascending `.data` relocation site offsets past entries ending at or before `off`.
+% local
+xa_obj_ro_adv_droffs(Droffs, Off) ->
+    case ((is_list(Droffs) andalso Droffs =/= []) andalso (al_wrap((al_car(Droffs) + 8)) =< Off)) of
+        true -> xa_obj_ro_adv_droffs(al_cdr(Droffs), Off);
+        false -> Droffs
+    end.
+
+%% Partition spans into `.rodata` and `.data` chunks in one O(N + R + P) sweep with mod-16 congruence & required alignment.
+% local
+xa_obj_ro_partition(Spans, DataStr, Droffs, Pins, PinHi, Mod16M, RoPos, DaPos, RoCh, DaCh, MovedM, KeptM, KeptIvs, EndP, DataSz) ->
+    case (Spans =:= nil orelse Spans =:= []) of
+        true ->
+            EndPad = case al_truthy(EndP) of
+                true -> (al_wrap((al_wrap(((DataSz band 15) - (DaPos band 15))) + 16)) band 15);
+                false -> 0
+            end,
+            DaCh1 = case (EndPad > 0) of
+                true -> al_cons(xa_obj_elf_zeros_str(EndPad), DaCh);
+                false -> DaCh
+            end,
+            [
+                case (RoCh =:= nil orelse RoCh =:= []) of
+                    true -> "";
+                    false -> bytes_concat(lists:reverse(RoCh))
+                end,
+                case (DaCh1 =:= nil orelse DaCh1 =:= []) of
+                    true -> "";
+                    false -> bytes_concat(lists:reverse(DaCh1))
+                end,
+                al_wrap((DaPos + EndPad)),
+                MovedM,
+                KeptM,
+                al_apply(vec, lists:reverse(KeptIvs))
+            ];
+        false ->
+            Sp = al_car(Spans),
+            Off = al_at(Sp, 0),
+            Nxt = al_at(Sp, 1),
+            Ro0 = al_at(Sp, 2),
+            Nms = al_at(Sp, 3),
+            Dr1 = xa_obj_ro_adv_droffs(Droffs, Off),
+            Ap = xa_obj_ro_adv_pins(Pins, Nxt, PinHi),
+            Pins1 = al_car(Ap),
+            PinHi1 = al_cdr(Ap),
+            Slen = al_wrap((Nxt - Off)),
+            Slice = al_sub(DataStr, Off, Nxt),
+            MoveP = case al_truthy(Ro0) of
+                true ->
+                    ((not ((is_list(Dr1) andalso Dr1 =/= []) andalso (al_car(Dr1) < Nxt))) andalso
+                        (not (PinHi1 > Off)));
+                false -> nil
+            end,
+            case al_truthy(MoveP) of
+                true ->
+                    RoAl = case maps:is_key(Off, Mod16M) of
+                        true -> al_wrap((RoPos + (al_wrap((al_wrap(((Off band 15) - (RoPos band 15))) + 16)) band 15)));
+                        false -> xa_obj_elf_align(RoPos, xa_obj_ro_span_align(Nms, Off, 1))
+                    end,
+                    Pad = al_wrap((RoAl - RoPos)),
+                    Ch1 = case (Pad > 0) of
+                        true -> [Slice | al_cons(xa_obj_elf_zeros_str(Pad), RoCh)];
+                        false -> al_cons(Slice, RoCh)
+                    end,
+                    xa_obj_ro_partition(
+                        al_cdr(Spans),
+                        DataStr,
+                        Dr1,
+                        Pins1,
+                        PinHi1,
+                        Mod16M,
+                        al_wrap((RoAl + Slen)),
+                        DaPos,
+                        Ch1,
+                        DaCh,
+                        al_put(MovedM, Off, RoAl),
+                        KeptM,
+                        KeptIvs,
+                        EndP,
+                        DataSz
+                    );
+                false ->
+                    Pad_1 = (al_wrap((al_wrap(((Off band 15) - (DaPos band 15))) + 16)) band 15),
+                    DaAl = al_wrap((DaPos + Pad_1)),
+                    Ch1_1 = case (Pad_1 > 0) of
+                        true -> [Slice | al_cons(xa_obj_elf_zeros_str(Pad_1), DaCh)];
+                        false -> al_cons(Slice, DaCh)
+                    end,
+                    xa_obj_ro_partition(
+                        al_cdr(Spans),
+                        DataStr,
+                        Dr1,
+                        Pins1,
+                        PinHi1,
+                        Mod16M,
+                        RoPos,
+                        al_wrap((DaAl + Slen)),
+                        RoCh,
+                        Ch1_1,
+                        MovedM,
+                        al_put(KeptM, Off, DaAl),
+                        al_cons(al_vec([Off, Nxt, DaAl]), KeptIvs),
+                        EndP,
+                        DataSz
+                    )
+            end
+    end.
+
+%% Rewrite `'data` symbol definitions to `'rodata` or remapped `'data` offsets and collect moved symbol names.
+% local
+xa_obj_ro_remap_syms(Defs, DataSz, DaSz, MovedM, KeptM, RoSet, Acc) ->
+    case (Defs =:= nil orelse Defs =:= []) of
+        true -> al_cons(lists:reverse(Acc), RoSet);
+        false ->
+            D = al_car(Defs),
+            Sec = xa_obj_sym_sec(D),
+            case (not ((Sec =:= data) orelse (Sec =:= "data"))) of
+                true -> xa_obj_ro_remap_syms(al_cdr(Defs), DataSz, DaSz, MovedM, KeptM, RoSet, al_cons(D, Acc));
+                false ->
+                    Nm = xa_obj_sym_name(D),
+                    Off = xa_obj_sym_off(D),
+                    Sz = xa_obj_sym_size(D),
+                    Tail = xa_obj_bss_drop(D, 4),
+                    case (Off =:= DataSz) of
+                        true -> xa_obj_ro_remap_syms(
+                            al_cdr(Defs),
+                            DataSz,
+                            DaSz,
+                            MovedM,
+                            KeptM,
+                            RoSet,
+                            al_cons([Nm | [data | [DaSz | al_cons(0, Tail)]]], Acc)
+                        );
+                        false -> case maps:is_key(Off, MovedM) of
+                            true -> xa_obj_ro_remap_syms(
+                                al_cdr(Defs),
+                                DataSz,
+                                DaSz,
+                                MovedM,
+                                KeptM,
+                                al_put(RoSet, Nm, true),
+                                al_cons([Nm | [rodata | [maps:get(Off, MovedM, nil) | al_cons(Sz, Tail)]]], Acc)
+                            );
+                            false -> xa_obj_ro_remap_syms(
+                                al_cdr(Defs),
+                                DataSz,
+                                DaSz,
+                                MovedM,
+                                KeptM,
+                                RoSet,
+                                al_cons([Nm | [data | [maps:get(Off, KeptM, nil) | al_cons(Sz, Tail)]]], Acc)
+                            )
+                        end
+                    end
+            end
+    end.
+
+%% Rewrite `.text` relocation section kinds from `'data` -> `'rodata` for moved targets.
+% local
+xa_obj_ro_remap_trels(Trels, RoSet, Acc) ->
+    case (Trels =:= nil orelse Trels =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            R = al_car(Trels),
+            Skind = xa_obj_tr_skind(R),
+            Sname = xa_obj_tr_sname(R),
+            xa_obj_ro_remap_trels(
+                al_cdr(Trels),
+                RoSet,
+                al_cons(case (((Skind =:= data) orelse (Skind =:= "data")) andalso maps:is_key(Sname, RoSet)) of
+                    true ->
+                        xa_obj_mk_treloc(
+                            xa_obj_tr_off(R),
+                            xa_obj_tr_kind(R),
+                            rodata,
+                            Sname,
+                            xa_obj_tr_addend(R),
+                            xa_obj_tr_nextoff(R)
+                        );
+                    false -> R
+                end, Acc)
+            )
+    end.
+
+%% Binary search `kept-ivs` (`#(orig-off orig-nxt new-da-off)`) for the kept `.data` span containing `off`.
+% local
+xa_obj_ro_find_iv(Ivs, Off, Lo, Hi) ->
+    case (Lo > Hi) of
+        true -> error(("ro-split: unmapped drel " ++ al_str(Off)));
+        false ->
+            Mid = (al_wrap((Lo + Hi)) bsr 1),
+            Iv = al_at(Ivs, Mid),
+            case (Off < al_at(Iv, 0)) of
+                true -> xa_obj_ro_find_iv(Ivs, Off, Lo, al_wrap((Mid - 1)));
+                false -> case (Off >= al_at(Iv, 1)) of
+                    true -> xa_obj_ro_find_iv(Ivs, Off, al_wrap((Mid + 1)), Hi);
+                    false -> Iv
+                end
+            end
+    end.
+
+%% Remap `.data` relocation site offsets into compacted `.data` and update moved target `skind` to `'rodata`.
+% local
+xa_obj_ro_remap_drels(Drels, KeptIvs, NIvs, RoSet, Acc) ->
+    case (Drels =:= nil orelse Drels =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            R = al_car(Drels),
+            Off = xa_obj_dr_off(R),
+            Iv = xa_obj_ro_find_iv(KeptIvs, Off, 0, al_wrap((NIvs - 1))),
+            Noff = al_wrap((al_at(Iv, 2) + al_wrap((Off - al_at(Iv, 0))))),
+            Skind = xa_obj_dr_skind(R),
+            Sname = xa_obj_dr_sname(R),
+            Nskind = case (((Skind =:= data) orelse (Skind =:= "data")) andalso maps:is_key(Sname, RoSet)) of
+                true -> rodata;
+                false -> Skind
+            end,
+            xa_obj_ro_remap_drels(
+                al_cdr(Drels),
+                KeptIvs,
+                NIvs,
+                RoSet,
+                al_cons(xa_obj_mk_dreloc(Noff, Nskind, Sname, xa_obj_dr_addend(R)), Acc)
+            )
+    end.
+
+%% Partition provably immutable, relocation-free static data into `(rodata-str . new-bundle)` for ELF64/Mach-O64/PE-COFF
+%% in O(N log N + D log K + P log P); one-shot pass requiring whole-bundle `'ro-split-ok` (field 18) from trusted lowering.
+xa_obj_split_rodata_bundle(Bundle) ->
+    DataStr = xa_obj_elf_payload_str(xa_obj_b_data(Bundle)),
+    DataSz = al_len(DataStr),
+    case ((DataSz =< 0) orelse
+        (not ((xa_list_len(Bundle) > 18) andalso (al_nth(18, Bundle) =:= 'ro-split-ok')))) of
+        true -> al_cons("", Bundle);
+        false ->
+            Locals = xa_obj_b_locals(Bundle),
+            Globals = xa_obj_b_globals(Bundle),
+            Trelocs = xa_obj_b_trelocs(Bundle),
+            Drelocs = xa_obj_b_drelocs(Bundle),
+            Sc = xa_obj_ro_scan_locals(Locals, DataSz, #{}, #{}, #{}, nil, nil, nil),
+            case (Sc =:= nil orelse Sc =:= []) of
+                true -> al_cons("", Bundle);
+                false ->
+                    Gc = xa_obj_ro_scan_globals(Globals, DataSz, al_nth(0, Sc), al_nth(3, Sc), al_nth(4, Sc), al_nth(1, Sc)),
+                    case (Gc =:= nil orelse Gc =:= []) of
+                        true -> al_cons("", Bundle);
+                        false ->
+                            Offs0 = xa_obj_elf_sort_ints(al_nth(1, Gc)),
+                            Offs = case ((is_list(Offs0) andalso Offs0 =/= []) andalso (al_car(Offs0) > 0)) of
+                                true -> al_cons(0, Offs0);
+                                false -> Offs0
+                            end,
+                            SpRes = xa_obj_ro_build_spans(Offs, DataSz, al_nth(0, Gc), al_nth(2, Sc), #{}, nil),
+                            Spans = al_car(SpRes),
+                            EndM = al_cdr(SpRes),
+                            Droffs = xa_obj_ro_drel_offs(Drelocs, DataSz, nil),
+                            SymOffM = al_nth(1, Sc),
+                            P0 = case (Droffs =:= bad) of
+                                true -> bad;
+                                false ->
+                                    Rm = al_nth(3, Gc),
+                                    Ps = xa_obj_ro_pin_syms(Globals, EndM, DataSz, xa_obj_ro_pin_syms(Locals, EndM, DataSz, nil)),
+                                    _Th1 = Ps,
+                                    _Th2 = xa_obj_ro_pin_one(
+                                        "rt_static_roots_start",
+                                        "a64_static_roots_start",
+                                        "rt_static_roots_end",
+                                        nil,
+                                        Rm,
+                                        _Th1
+                                    ),
+                                    _Th3 = xa_obj_ro_pin_one("xa_user_globals_start", nil, "xa_user_globals_end", nil, Rm, _Th2),
+                                    _Th4 = xa_obj_ro_pin_one("xa_const_globals_start", nil, "xa_const_globals_end", nil, Rm, _Th3),
+                                    _Th5 = xa_obj_ro_pin_one("xa_mut_globals_start", nil, "xa_mut_globals_end", nil, Rm, _Th4),
+                                    xa_obj_ro_pin_one("rt_cli_argc", nil, "rt_peer_lock", "rt_semi_size", Rm, _Th5)
+                            end,
+                            TextStr = case (Trelocs =:= nil orelse Trelocs =:= []) of
+                                true -> "";
+                                false -> xa_obj_elf_payload_str(xa_obj_b_text(Bundle))
+                            end,
+                            R1 = case (P0 =:= bad) of
+                                true -> bad;
+                                false -> xa_obj_ro_pin_rels(Trelocs, true, TextStr, SymOffM, EndM, DataSz, P0, #{})
+                            end,
+                            R2 = case (R1 =:= bad) of
+                                true -> bad;
+                                false -> xa_obj_ro_pin_rels(Drelocs, nil, "", SymOffM, EndM, DataSz, al_car(R1), al_cdr(R1))
+                            end,
+                            case (R2 =:= bad) of
+                                true -> al_cons("", Bundle);
+                                false ->
+                                    Pins0 = xa_obj_ro_sort_pins(xa_obj_elf_singletons(al_car(R2), nil)),
+                                    Sr = xa_obj_ro_symrun_bounds(Spans, nil, -1, 0),
+                                    Pins = case ((is_list(Sr) andalso Sr =/= []) andalso
+                                        (not al_truthy(xa_obj_ro_symrun_ok_p(Spans, al_car(Sr), al_cdr(Sr), Droffs, Pins0, 0, al_cdr(R2), true)))) of
+                                        true -> xa_obj_ro_sort_pins(xa_obj_elf_singletons(al_cons(Sr, al_car(R2)), nil));
+                                        false -> Pins0
+                                    end,
+                                    Pr = xa_obj_ro_partition(
+                                        Spans,
+                                        DataStr,
+                                        Droffs,
+                                        Pins,
+                                        0,
+                                        al_cdr(R2),
+                                        0,
+                                        0,
+                                        nil,
+                                        nil,
+                                        #{},
+                                        #{},
+                                        nil,
+                                        al_nth(2, Gc),
+                                        DataSz
+                                    ),
+                                    RoStr = al_nth(0, Pr),
+                                    DaStr = al_nth(1, Pr),
+                                    case (al_len(RoStr) =:= 0) of
+                                        true -> al_cons("", Bundle);
+                                        false ->
+                                            DaSz = al_nth(2, Pr),
+                                            MovedM = al_nth(3, Pr),
+                                            KeptM = al_nth(4, Pr),
+                                            KeptIvs = al_nth(5, Pr),
+                                            Lr = xa_obj_ro_remap_syms(Locals, DataSz, DaSz, MovedM, KeptM, #{}, nil),
+                                            Gr = xa_obj_ro_remap_syms(Globals, DataSz, DaSz, MovedM, KeptM, al_cdr(Lr), nil),
+                                            RoSet = al_cdr(Gr),
+                                            Trels1 = xa_obj_ro_remap_trels(Trelocs, RoSet, nil),
+                                            Drels1 = case (Drelocs =:= nil orelse Drelocs =:= []) of
+                                                true -> nil;
+                                                false -> xa_obj_ro_remap_drels(Drelocs, KeptIvs, al_len(KeptIvs), RoSet, nil)
+                                            end,
+                                            Tail0 = xa_obj_bss_drop(Bundle, 15),
+                                            Nb = xa_append_fast(
+                                                xa_obj_mk_bundle(
+                                                    xa_obj_b_arch(Bundle),
+                                                    xa_obj_b_os(Bundle),
+                                                    xa_obj_b_fmt(Bundle),
+                                                    xa_obj_b_lib_p(Bundle),
+                                                    xa_obj_b_lib_pfx(Bundle),
+                                                    xa_obj_b_minos(Bundle),
+                                                    xa_obj_b_sdk(Bundle),
+                                                    xa_obj_b_text(Bundle),
+                                                    DaStr,
+                                                    xa_obj_b_bss(Bundle),
+                                                    Trels1,
+                                                    Drels1,
+                                                    al_car(Lr),
+                                                    al_car(Gr),
+                                                    xa_obj_b_exts(Bundle)
+                                                ),
+                                                case (is_list(Tail0) andalso Tail0 =/= []) of
+                                                    true ->
+                                                        al_cons(al_car(Tail0), case al_pairp(al_cdr(Tail0)) of
+                                                    true ->
+                                                        al_cons(al_car(al_cdr(Tail0)), case al_pairp(al_cdr(al_cdr(Tail0))) of
+                                                    true -> [al_car(al_cdr(al_cdr(Tail0)))];
+                                                    false -> nil
+                                                end);
+                                                    false -> nil
+                                                end);
+                                                    false -> nil
+                                                end
+                                            ),
+                                            al_cons(RoStr, Nb)
+                                    end
+                            end
+                    end
+            end
+    end.
+
 %% Build `.shstrtab` bytes and section-name offset table for executable section `text-sec-name` (default `".text"`).
 % local
-xa_obj_elf_build_shstr(TextSecName, LeafP) ->
+xa_obj_elf_build_shstr(TextSecName, RoP, LeafP) ->
     RtName = (".rela" ++ TextSecName),
     OText = 1,
     OData = al_wrap((OText + al_wrap((al_len(TextSecName) + 1)))),
@@ -943,7 +2227,12 @@ xa_obj_elf_build_shstr(TextSecName, LeafP) ->
     OStr = al_wrap((OSym + 8)),
     OShstr = al_wrap((OStr + 8)),
     OGnu = al_wrap((OShstr + 10)),
-    ShstrRev = begin
+    ORo = al_wrap((OGnu + 16)),
+    OLeaf = case al_truthy(RoP) of
+        true -> al_wrap((ORo + 8));
+        false -> ORo
+    end,
+    R0 = begin
         _Th1 = [0],
         _Th2 = xa_obj_elf_push_cstr(TextSecName, _Th1),
         _Th3 = xa_obj_elf_push_cstr(".data", _Th2),
@@ -955,17 +2244,16 @@ xa_obj_elf_build_shstr(TextSecName, LeafP) ->
         _Th9 = xa_obj_elf_push_cstr(".shstrtab", _Th8),
         xa_obj_elf_push_cstr(".note.GNU-stack", _Th9)
     end,
-    OLeaf = al_wrap((OGnu + 16)),
-    ShstrStr = xa_obj_elf_blist_str_loop(
-        lists:reverse(case al_truthy(LeafP) of
-            true -> xa_obj_elf_push_cstr(".note.alien.leaf", ShstrRev);
-            false -> ShstrRev
-        end),
-        nil,
-        0,
-        nil
-    ),
-    [ShstrStr, OText, OData, OBss, ORt, ORd, OSym, OStr, OShstr, OGnu, OLeaf].
+    R1 = case al_truthy(RoP) of
+        true -> xa_obj_elf_push_cstr(".rodata", R0);
+        false -> R0
+    end,
+    R2 = case al_truthy(LeafP) of
+        true -> xa_obj_elf_push_cstr(".note.alien.leaf", R1);
+        false -> R1
+    end,
+    ShstrStr = xa_obj_elf_blist_str_loop(lists:reverse(R2), nil, 0, nil),
+    [ShstrStr, OText, OData, OBss, ORt, ORd, OSym, OStr, OShstr, OGnu, OLeaf, ORo].
 
 %% Extract optional tail metadata slot `(text-sec-name text-align explicit-sizes-map)` from `bundle`, defaulting to `(".text" 64 nil)`.
 % local
@@ -992,20 +2280,26 @@ xa_obj_elf_tail_meta(Bundle) ->
     end,
     [Sec, Al, Szm].
 
-%% Map ELF64 section index (1, 2, 3) back to its logical section name for mismatch diagnostics.
+%% Map ELF64 section index (1, 2, 3, 4) back to its logical section name for mismatch diagnostics.
 % local
 xa_obj_elf_shndx_name(Shndx) ->
     case (Shndx =:= 1) of
         true -> "text";
         false -> case (Shndx =:= 2) of
             true -> "data";
-            false -> "bss"
+            false -> case (Shndx =:= 3) of
+                true -> "bss";
+                false -> case (Shndx =:= 4) of
+                    true -> "rodata";
+                    false -> al_str(Shndx)
+                end
+            end
         end
     end.
 
 %% Single-pass local symbol indexer: validates bounds, stores `name -> (shndx . off)` in `m`, and collects code-entry func offsets.
 % local
-xa_obj_elf_index_locals_fast(Defs, TextSz, DataSz, BssSz, M, Foffs) ->
+xa_obj_elf_index_locals_fast(Defs, TextSz, DataSz, BssSz, RoSz, M, Foffs) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true -> al_cons(M, Foffs);
         false ->
@@ -1023,34 +2317,41 @@ xa_obj_elf_index_locals_fast(Defs, TextSz, DataSz, BssSz, M, Foffs) ->
                 true -> TextSz;
                 false -> case (Shndx =:= 2) of
                     true -> DataSz;
-                    false -> BssSz
+                    false -> case (Shndx =:= 3) of
+                        true -> BssSz;
+                        false -> RoSz
+                    end
                 end
             end,
             case al_null(xa_obj_sym_name_valid_p(Nm)) of
                 true -> error("xa-obj-elf-emit: local symbol name must be non-empty and contain no NUL bytes");
-                false -> case ((Off < 0) orelse (Off > Lim) orelse (Sz < 0) orelse ((Off + Sz) > Lim)) of
-                    true -> error(("xa-obj-elf-emit: local symbol out of section bounds: " ++ Nm));
-                    false -> Foffs1 = case ((Shndx =:= 1) andalso
-                        (xa_obj_elf_sym_type(Kind) =:= 2) andalso
-                        (not ((al_len(Nm) >= 1) andalso (al_at(Nm, 0) =:= 46)))) of
-                        true -> al_cons(Off, Foffs);
-                        false -> Foffs
-                    end,
-                    xa_obj_elf_index_locals_fast(
-                        al_cdr(Defs),
-                        TextSz,
-                        DataSz,
-                        BssSz,
-                        al_put(M, Nm, al_cons(Shndx, Off)),
-                        Foffs1
-                    )
+                false -> case ((Shndx =:= 4) andalso (RoSz =< 0)) of
+                    true -> error(("xa-obj-elf-emit: rodata symbol without .rodata payload: " ++ Nm));
+                    false -> case ((Off < 0) orelse (Off > Lim) orelse (Sz < 0) orelse ((Off + Sz) > Lim)) of
+                        true -> error(("xa-obj-elf-emit: local symbol out of section bounds: " ++ Nm));
+                        false -> Foffs1 = case ((Shndx =:= 1) andalso
+                            (xa_obj_elf_sym_type(Kind) =:= 2) andalso
+                            (not ((al_len(Nm) >= 1) andalso (al_at(Nm, 0) =:= 46)))) of
+                            true -> al_cons(Off, Foffs);
+                            false -> Foffs
+                        end,
+                        xa_obj_elf_index_locals_fast(
+                            al_cdr(Defs),
+                            TextSz,
+                            DataSz,
+                            BssSz,
+                            RoSz,
+                            al_put(M, Nm, al_cons(Shndx, Off)),
+                            Foffs1
+                        )
+                    end
                 end
             end
     end.
 
 %% Single-pass global symbol validator: checks duplicates/bounds and collects code-entry func offsets into `foffs`.
 % local
-xa_obj_elf_check_globals_fast(Defs, TextSz, DataSz, BssSz, Seen, Foffs) ->
+xa_obj_elf_check_globals_fast(Defs, TextSz, DataSz, BssSz, RoSz, Seen, Foffs) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true -> al_cons(Seen, Foffs);
         false ->
@@ -1068,22 +2369,36 @@ xa_obj_elf_check_globals_fast(Defs, TextSz, DataSz, BssSz, Seen, Foffs) ->
                 true -> TextSz;
                 false -> case (Shndx =:= 2) of
                     true -> DataSz;
-                    false -> BssSz
+                    false -> case (Shndx =:= 3) of
+                        true -> BssSz;
+                        false -> RoSz
+                    end
                 end
             end,
             case al_null(xa_obj_sym_name_valid_p(Nm)) of
                 true -> error("xa-obj-elf-emit: global symbol name must be non-empty and contain no NUL bytes");
                 false -> case maps:is_key(Nm, Seen) of
                     true -> error(("xa-obj-elf-emit: duplicate global symbol: " ++ Nm));
-                    false -> case ((Off < 0) orelse (Off > Lim) orelse (Sz < 0) orelse ((Off + Sz) > Lim)) of
-                        true -> error(("xa-obj-elf-emit: global symbol out of section bounds: " ++ Nm));
-                        false -> Foffs1 = case ((Shndx =:= 1) andalso
-                            (xa_obj_elf_sym_type(Kind) =:= 2) andalso
-                            (not ((al_len(Nm) >= 1) andalso (al_at(Nm, 0) =:= 46)))) of
-                            true -> al_cons(Off, Foffs);
-                            false -> Foffs
-                        end,
-                        xa_obj_elf_check_globals_fast(al_cdr(Defs), TextSz, DataSz, BssSz, al_put(Seen, Nm, true), Foffs1)
+                    false -> case ((Shndx =:= 4) andalso (RoSz =< 0)) of
+                        true -> error(("xa-obj-elf-emit: rodata global symbol without .rodata payload: " ++ Nm));
+                        false -> case ((Off < 0) orelse (Off > Lim) orelse (Sz < 0) orelse ((Off + Sz) > Lim)) of
+                            true -> error(("xa-obj-elf-emit: global symbol out of section bounds: " ++ Nm));
+                            false -> Foffs1 = case ((Shndx =:= 1) andalso
+                                (xa_obj_elf_sym_type(Kind) =:= 2) andalso
+                                (not ((al_len(Nm) >= 1) andalso (al_at(Nm, 0) =:= 46)))) of
+                                true -> al_cons(Off, Foffs);
+                                false -> Foffs
+                            end,
+                            xa_obj_elf_check_globals_fast(
+                                al_cdr(Defs),
+                                TextSz,
+                                DataSz,
+                                BssSz,
+                                RoSz,
+                                al_put(Seen, Nm, true),
+                                Foffs1
+                            )
+                        end
                     end
                 end
             end
@@ -1542,7 +2857,15 @@ xa_obj_elf_emit_drelocs_fast(Drelocs, RtypeS, DataSz, LocalM, ExtIdxM, Blk, Nblk
 %% Emit a standard ELF64 relocatable object (ET_REL) as one flat byte string from an ObjBundle (x86-64 or AArch64).
 %% Sections, relocations, symbols, and strings stream into bounded string blocks to avoid per-byte cons OOM on large objects.
 xa_obj_elf_emit(Bundle0) ->
-    Bundle = xa_obj_prune_bss_bundle(Bundle0),
+    Rsp = xa_obj_split_rodata_bundle(xa_obj_prune_bss_bundle(Bundle0)),
+    RoStr = al_car(Rsp),
+    RoSz = al_len(RoStr),
+    HasRo = (RoSz > 0),
+    RoD = case al_truthy(HasRo) of
+        true -> 1;
+        false -> 0
+    end,
+    Bundle = al_cdr(Rsp),
     Tmeta = xa_obj_elf_tail_meta(Bundle),
     TextSecName = al_nth(0, Tmeta),
     TextAlign = al_nth(1, Tmeta),
@@ -1572,21 +2895,22 @@ xa_obj_elf_emit(Bundle0) ->
     _ = case ((BssSz < 0) orelse
         (TextSz > 2147483647) orelse
         (DataSz > 2147483647) orelse
+        (RoSz > 2147483647) orelse
         (BssSz > 2147483647)) of
         true -> error("xa-obj-elf-emit: section size exceeds small-PIC 2 GiB limit");
         false -> true
     end,
     ExtSyms = xa_obj_elf_sort_unique_strs(RawExts, nil),
-    Gpair = xa_obj_elf_check_globals_fast(GlobalDefs, TextSz, DataSz, BssSz, #{}, nil),
+    Gpair = xa_obj_elf_check_globals_fast(GlobalDefs, TextSz, DataSz, BssSz, RoSz, #{}, nil),
     Gseen = al_car(Gpair),
-    Lpair = xa_obj_elf_index_locals_fast(LocalDefs, TextSz, DataSz, BssSz, #{}, al_cdr(Gpair)),
+    Lpair = xa_obj_elf_index_locals_fast(LocalDefs, TextSz, DataSz, BssSz, RoSz, #{}, al_cdr(Gpair)),
     LocalM = al_car(Lpair),
     _ = xa_obj_elf_check_exts(ExtSyms, Gseen),
     Nxt = xa_obj_elf_next_map(xa_obj_elf_sort_ints(al_cdr(Lpair)), TextSz, #{}),
     Nul = bytes_byte(0),
     Z8 = bytes_u64(0),
     Z4 = bytes_u32(0),
-    Sym0Blk = [
+    Sym0Base = [
         Z8,
         Z8,
         bytes_u32(196611),
@@ -1604,6 +2928,11 @@ xa_obj_elf_emit(Bundle0) ->
         Z4,
         Z4
     ],
+    Sym0Blk = case al_truthy(HasRo) of
+        true -> [Z8 | [Z8 | [bytes_u32(262147) | al_cons(Z4, Sym0Base)]]];
+        false -> Sym0Base
+    end,
+    HeadN = al_wrap((4 + RoD)),
     LocR = xa_obj_elf_emit_syms_fast(
         LocalDefs,
         0,
@@ -1617,12 +2946,12 @@ xa_obj_elf_emit(Bundle0) ->
         1,
         nil,
         Sym0Blk,
-        4,
+        HeadN,
         nil,
         0,
         Nul
     ),
-    FirstGlobal = al_wrap((4 + al_car(LocR))),
+    FirstGlobal = al_wrap((HeadN + al_car(LocR))),
     GlobR = xa_obj_elf_emit_syms_fast(
         GlobalDefs,
         1,
@@ -1689,7 +3018,7 @@ xa_obj_elf_emit(Bundle0) ->
             false -> xa_obj_leaf_elf_note(M)
         end
     end,
-    Shs = xa_obj_elf_build_shstr(TextSecName, (not (LeafNote =:= nil orelse LeafNote =:= []))),
+    Shs = xa_obj_elf_build_shstr(TextSecName, HasRo, (not (LeafNote =:= nil orelse LeafNote =:= []))),
     ShstrStr = al_nth(0, Shs),
     ShstrSz = al_len(ShstrStr),
     _Uchk = case ((FirstGlobal > 4294967295) orelse (ExtStart > 4294967295) orelse (StrSz > 4294967295)) of
@@ -1707,9 +3036,15 @@ xa_obj_elf_emit(Bundle0) ->
     DataOff = xa_obj_elf_align(al_wrap((TextOff + TextSz)), 16),
     PadText = al_wrap((DataOff - al_wrap((TextOff + TextSz)))),
     AfterData = al_wrap((DataOff + DataSz)),
-    BssOff = xa_obj_elf_align(AfterData, 16),
-    RtOff = xa_obj_elf_align(AfterData, 8),
-    PadRt = al_wrap((RtOff - AfterData)),
+    RoOff = case al_truthy(HasRo) of
+        true -> xa_obj_elf_align(AfterData, 16);
+        false -> AfterData
+    end,
+    PadRo = al_wrap((RoOff - AfterData)),
+    AfterRo = al_wrap((RoOff + RoSz)),
+    BssOff = xa_obj_elf_align(AfterRo, 16),
+    RtOff = xa_obj_elf_align(AfterRo, 8),
+    PadRt = al_wrap((RtOff - AfterRo)),
     RdOff = al_wrap((RtOff + RtSz)),
     SymOff = al_wrap((RdOff + RdSz)),
     StrOff = al_wrap((SymOff + SymSz)),
@@ -1722,34 +3057,39 @@ xa_obj_elf_emit(Bundle0) ->
     end,
     ShdrOff = xa_obj_elf_align(LeafEnd, 8),
     PadShdr = al_wrap((ShdrOff - LeafEnd)),
+    ShSym = al_wrap((6 + RoD)),
+    ShStr = al_wrap((7 + RoD)),
+    ShShstr = al_wrap((8 + RoD)),
+    Shnum = al_wrap((al_wrap((10 + RoD)) + case (LeafNote =:= nil orelse LeafNote =:= []) of
+    true -> 0;
+    false -> 1
+end)),
     EhdrStr = xa_obj_elf_blist_str_loop(
-        lists:reverse(xa_obj_elf_push_ehdr(
-            EMachine,
-            ShdrOff,
-            case (LeafNote =:= nil orelse LeafNote =:= []) of
-                true -> 10;
-                false -> 11
-            end,
-            8,
-            nil
-        )),
+        lists:reverse(xa_obj_elf_push_ehdr(EMachine, ShdrOff, Shnum, ShShstr, nil)),
         nil,
         0,
         nil
     ),
-    ShdrRev = begin
+    Sh0 = begin
         _Th1 = nil,
         _Th2 = xa_obj_elf_push_shdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, _Th1),
         _Th3 = xa_obj_elf_push_shdr(al_nth(1, Shs), 1, 6, 0, TextOff, TextSz, 0, 0, TextAlign, 0, _Th2),
         _Th4 = xa_obj_elf_push_shdr(al_nth(2, Shs), 1, 3, 0, DataOff, DataSz, 0, 0, 16, 0, _Th3),
-        _Th5 = xa_obj_elf_push_shdr(al_nth(3, Shs), 8, 3, 0, BssOff, BssSz, 0, 0, 16, 0, _Th4),
-        _Th6 = xa_obj_elf_push_shdr(al_nth(4, Shs), 4, 64, 0, RtOff, RtSz, 6, 1, 8, 24, _Th5),
-        _Th7 = xa_obj_elf_push_shdr(al_nth(5, Shs), 4, 64, 0, RdOff, RdSz, 6, 2, 8, 24, _Th6),
-        _Th8 = xa_obj_elf_push_shdr(al_nth(6, Shs), 2, 0, 0, SymOff, SymSz, 7, FirstGlobal, 8, 24, _Th7),
-        _Th9 = xa_obj_elf_push_shdr(al_nth(7, Shs), 3, 0, 0, StrOff, StrSz, 0, 0, 1, 0, _Th8),
-        _Th10 = xa_obj_elf_push_shdr(al_nth(8, Shs), 3, 0, 0, ShstrOff, ShstrSz, 0, 0, 1, 0, _Th9),
-        _Th11 = xa_obj_elf_push_shdr(al_nth(9, Shs), 1, 0, 0, GnustackOff, 0, 0, 0, 1, 0, _Th10),
-        xa_be_leaf_elf_note_shdr(LeafNote, al_nth(10, Shs), LeafOff, _Th11)
+        xa_obj_elf_push_shdr(al_nth(3, Shs), 8, 3, 0, BssOff, BssSz, 0, 0, 16, 0, _Th4)
+    end,
+    Sh1 = case al_truthy(HasRo) of
+        true -> xa_obj_elf_push_shdr(al_nth(11, Shs), 1, 2, 0, RoOff, RoSz, 0, 0, 16, 0, Sh0);
+        false -> Sh0
+    end,
+    ShdrRev = begin
+        _Th1_1 = Sh1,
+        _Th2_1 = xa_obj_elf_push_shdr(al_nth(4, Shs), 4, 64, 0, RtOff, RtSz, ShSym, 1, 8, 24, _Th1_1),
+        _Th3_1 = xa_obj_elf_push_shdr(al_nth(5, Shs), 4, 64, 0, RdOff, RdSz, ShSym, 2, 8, 24, _Th2_1),
+        _Th4_1 = xa_obj_elf_push_shdr(al_nth(6, Shs), 2, 0, 0, SymOff, SymSz, ShStr, FirstGlobal, 8, 24, _Th3_1),
+        _Th5 = xa_obj_elf_push_shdr(al_nth(7, Shs), 3, 0, 0, StrOff, StrSz, 0, 0, 1, 0, _Th4_1),
+        _Th6 = xa_obj_elf_push_shdr(al_nth(8, Shs), 3, 0, 0, ShstrOff, ShstrSz, 0, 0, 1, 0, _Th5),
+        _Th7 = xa_obj_elf_push_shdr(al_nth(9, Shs), 1, 0, 0, GnustackOff, 0, 0, 0, 1, 0, _Th6),
+        xa_be_leaf_elf_note_shdr(LeafNote, al_nth(10, Shs), LeafOff, _Th7)
     end,
     ShdrStr = xa_obj_elf_blist_str_loop(lists:reverse(ShdrRev), nil, 0, nil),
     bytes_concat(
@@ -1759,6 +3099,8 @@ xa_obj_elf_emit(Bundle0) ->
             TextStr,
             xa_obj_elf_zeros_str(PadText),
             DataStr,
+            xa_obj_elf_zeros_str(PadRo),
+            RoStr,
             xa_obj_elf_zeros_str(PadRt),
             RtStr,
             RdStr,
@@ -3251,6 +4593,8 @@ al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
 
+al_vec(Xs) -> {al_vec, Xs}.
+
 al_at(nil, _) -> nil;
 al_at({al_vec, L}, I) ->
     Len = length(L),
@@ -3298,6 +4642,8 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).
 
 al_pairp([_ | _]) -> true;
 al_pairp(_) -> false.

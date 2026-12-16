@@ -786,6 +786,7 @@ private fun xaBeWasmBuildTailRev(mod: Any?, refFinal: Any?): Any? {
 private fun xaBeWasmImmLblP(nm: Any?): Any? {
     return (stringp(nm) &&
         ((stringEqAt(nm, 0L, "xstr_")) != null ||
+            (stringEqAt(nm, 0L, "xsymp_")) != null ||
             (stringEqAt(nm, 0L, "xsymn_")) != null ||
             (stringEqAt(nm, 0L, "xbign_")) != null ||
             (stringEqAt(nm, 0L, "xen_")) != null ||

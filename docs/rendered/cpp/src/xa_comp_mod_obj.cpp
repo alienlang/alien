@@ -2317,7 +2317,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   );
   const auto ext_m = xa_obj_x64_str_set(ext_syms, AlMap{});
   const auto text_syms = xa_obj_x64_mk_sec_syms(text_ord, al_sym("text"), text_sz, al_sym("func"), nullptr);
-  const auto data_syms = xa_obj_x64_mk_sec_syms(data_ord, al_sym("data"), data_sz, al_sym("obj"), nullptr);
+  const auto data_syms = xa_obj_x64_data_defs(ndata, data_m, nullptr, nullptr);
   const auto local_defs = al_append(text_syms, al_append(data_syms, bss_syms));
   const auto sym_m = xa_obj_x64_sym_map(local_defs, AlMap{});
   const auto gdefs_resolved = xa_obj_x64_resolve_globals(global_defs, sym_m, nullptr);
@@ -2968,21 +2968,23 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     al_cons(al_sym("rt-bss-labels"), rt_bss_labels),
     al_cons(al_sym("target"), tgt_desc)
   );
-  const auto bundle = xa_obj_leaf_attach(
-    xa_obj_x64_emit_bundle_with_tmpl(
+  const auto bundle = xa_obj_mark_ro_ok(
+    xa_obj_leaf_attach(
+      xa_obj_x64_emit_bundle_with_tmpl(
+        ncode,
+        ndata,
+        al_head(al_tail(rt_split)),
+        gdefs,
+        ext_syms,
+        bopts,
+        rt_pos,
+        rt_sdefs,
+        rt_cacc
+      ),
       ncode,
-      ndata,
-      al_head(al_tail(rt_split)),
-      gdefs,
-      ext_syms,
-      bopts,
-      rt_pos,
-      rt_sdefs,
-      rt_cacc
-    ),
-    ncode,
-    "x86-64",
-    al_if(al_truthy(lib_p), [&]() { return exp_csyms; }, [&]() { return nullptr; })
+      "x86-64",
+      al_if(al_truthy(lib_p), [&]() { return exp_csyms; }, [&]() { return nullptr; })
+    )
   );
   return xa_obj_emit_elf_with_dbg(bundle, modf, tgt_desc);
 }
@@ -3357,18 +3359,20 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         al_cons(al_sym("win64"), win64_p),
         al_cons(al_sym("target"), tgt_desc)
       );
-      const auto bundle = xa_obj_leaf_attach(
-        xa_emit_x64_obj_bundle_opts(
+      const auto bundle = xa_obj_mark_ro_ok(
+        xa_obj_leaf_attach(
+          xa_emit_x64_obj_bundle_opts(
+            ncode,
+            ndata,
+            al_head(al_tail(rt_split)),
+            gdefs,
+            ext_syms,
+            bopts
+          ),
           ncode,
-          ndata,
-          al_head(al_tail(rt_split)),
-          gdefs,
-          ext_syms,
-          bopts
-        ),
-        ncode,
-        "x86-64",
-        al_if(al_truthy(lib_p), [&]() { return exp_csyms; }, [&]() { return nullptr; })
+          "x86-64",
+          al_if(al_truthy(lib_p), [&]() { return exp_csyms; }, [&]() { return nullptr; })
+        )
       );
       if ((!al_is_null(tgt_desc)) && al_truthy(xa_tgt_coff_p(tgt_desc))) {
         const auto dbg = al_if((xa_list_len(tgt_desc) > int64_t{8}), [&]() { return al_nth(int64_t{8}, tgt_desc); }, [&]() { return nullptr; });
@@ -3959,19 +3963,21 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     al_cons(al_sym("sdk"), xa_obj_parse_ver(sdk)),
     al_cons(al_sym("bss-lbls"), al_nth(int64_t{4}, ir))
   );
-  const auto bundle = xa_obj_leaf_attach(
-    xa_be_a64_emit_obj_bundle(
+  const auto bundle = xa_obj_mark_ro_ok(
+    xa_obj_leaf_attach(
+      xa_be_a64_emit_obj_bundle(
+        al_nth(int64_t{0}, ir),
+        al_nth(int64_t{1}, ir),
+        al_nth(int64_t{2}, ir),
+        al_nth(int64_t{3}, ir),
+        nullptr,
+        tgt_desc,
+        opts
+      ),
       al_nth(int64_t{0}, ir),
-      al_nth(int64_t{1}, ir),
-      al_nth(int64_t{2}, ir),
-      al_nth(int64_t{3}, ir),
-      nullptr,
-      tgt_desc,
-      opts
-    ),
-    al_nth(int64_t{0}, ir),
-    "aarch64",
-    xa_be_leaf_gm_exports(al_nth(int64_t{3}, ir), lib_p, lib_pfx)
+      "aarch64",
+      xa_be_leaf_gm_exports(al_nth(int64_t{3}, ir), lib_p, lib_pfx)
+    )
   );
   [[maybe_unused]] const auto _xchk = xa_obj_check_exts(xa_obj_b_exts(bundle), xa_obj_allowed_exts_td(exts, tgt_desc));
   return bundle;

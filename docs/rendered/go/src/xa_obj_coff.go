@@ -508,10 +508,12 @@ func xaObjCoffBuildUnwindLoop(entries any, xrev any, xoff any, prev any, poff an
 	}
 }
 
-// Map logical section symbol (text/data/bss) to COFF section number (1=.text, 3=.data, 4=.bss).
+// Map logical section symbol (text/rodata/data/bss) to COFF section number (1=.text, 2=.rdata, 3=.data, 4=.bss).
 func xaObjCoffSecNum(sec any) any {
 	if (alEq(sec, alSym("text")) || alEqual(sec, "text")) {
 		return 1
+	} else if (alEq(sec, alSym("rodata")) || alEqual(sec, "rodata")) {
+		return 2
 	} else if (alEq(sec, alSym("data")) || alEqual(sec, "data")) {
 		return 3
 	} else if (alEq(sec, alSym("bss")) || alEqual(sec, "bss")) {
@@ -521,10 +523,12 @@ func xaObjCoffSecNum(sec any) any {
 	}
 }
 
-// Map logical section symbol (text/data/bss) to its COFF section symbol table index (0, 4, 6).
+// Map logical section symbol (text/rodata/data/bss) to its COFF section symbol table index (0, 2, 4, 6).
 func xaObjCoffSecSymIdx(sec any) any {
 	if (alEq(sec, alSym("text")) || alEqual(sec, "text")) {
 		return 0
+	} else if (alEq(sec, alSym("rodata")) || alEqual(sec, "rodata")) {
+		return 2
 	} else if (alEq(sec, alSym("data")) || alEqual(sec, "data")) {
 		return 4
 	} else if (alEq(sec, alSym("bss")) || alEqual(sec, "bss")) {
@@ -534,11 +538,13 @@ func xaObjCoffSecSymIdx(sec any) any {
 	}
 }
 
-// Return the byte length of logical section `sec` (text/data/bss), failing closed on unknown section kinds.
+// Return the byte length of logical section `sec` (text/rodata/data/bss), failing closed on unknown section kinds.
 // local
-func xaObjCoffSecSz(sec any, textSz any, dataSz any, bssSz any) any {
+func xaObjCoffSecSz(sec any, textSz any, roSz any, dataSz any, bssSz any) any {
 	if (alEq(sec, alSym("text")) || alEqual(sec, "text")) {
 		return textSz
+	} else if (alEq(sec, alSym("rodata")) || alEqual(sec, "rodata")) {
+		return roSz
 	} else if (alEq(sec, alSym("data")) || alEqual(sec, "data")) {
 		return dataSz
 	} else if (alEq(sec, alSym("bss")) || alEqual(sec, "bss")) {
@@ -550,17 +556,19 @@ func xaObjCoffSecSz(sec any, textSz any, dataSz any, bssSz any) any {
 
 // Validate defined symbol names, section kinds, offset/size bounds, and (when `dup-p`) duplicate global names.
 // local
-func xaObjCoffCheckSyms(syms any, textSz any, dataSz any, bssSz any, dupP any, seen any) any {
+func xaObjCoffCheckSyms(syms any, textSz any, roSz any, dataSz any, bssSz any, dupP any, seen any) any {
 	if (syms == nil) {
 		return seen
 	} else {
 		s := alHead(syms)
 		nm := xaObjSymName(s)
-		lim := xaObjCoffSecSz(xaObjSymSec(s), textSz, dataSz, bssSz)
+		lim := xaObjCoffSecSz(xaObjSymSec(s), textSz, roSz, dataSz, bssSz)
 		off := xaObjSymOff(s)
 		sz := xaObjSymSize(s)
 		if (xaObjSymNameValidP(nm) == nil) {
 			panic("xa-obj-coff-emit: symbol name must be non-empty and contain no NUL bytes")
+		} else if (alTruthy(xaObjRodataSecP(xaObjSymSec(s))) && (roSz <= 0)) {
+			panic(alCat("xa-obj-coff-emit: rodata symbol without .rdata payload: ", nm))
 		} else if (alTruthy(dupP) && alHas(seen, nm)) {
 			panic(alCat("xa-obj-coff-emit: duplicate global symbol: ", nm))
 		} else if ((!numberp(off)) ||
@@ -576,6 +584,7 @@ func xaObjCoffCheckSyms(syms any, textSz any, dataSz any, bssSz any, dupP any, s
 			return xaObjCoffCheckSyms(
 				alTail(syms),
 				textSz,
+				roSz,
 				dataSz,
 				bssSz,
 				dupP,
@@ -810,13 +819,14 @@ func xaObjCoffRelocTblSz(nrels any) any {
 	}
 }
 
-// Emit a complete PE/COFF AMD64 .obj byte list from an already-pruned x86-64 ObjBundle and optional DWARF 4 section
-// list `dsecs`. Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`, and `.pdata` section bytes identical whether
-// `dsecs` is nil or not.
+// Emit a complete PE/COFF AMD64 .obj byte list from an already-pruned/split x86-64 ObjBundle, read-only `.rdata`
+// payload `ro-str`, and optional DWARF 4 section list `dsecs`. Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`,
+// and `.pdata` section bytes identical whether `dsecs` is nil or not.
 // local
-func xaObjCoffEmitWithDsecs(bundle any, dsecs any) any {
+func xaObjCoffEmitWithDsecs(bundle any, roStr any, dsecs any) any {
 	textPayload := xaObjBText(bundle)
 	textSz := xaObjCoffPayloadLen(textPayload)
+	roSz := alLen(roStr)
 	dataPayload := xaObjBData(bundle)
 	dataSz := xaObjCoffPayloadLen(dataPayload)
 	bssSz := xaObjBBss(bundle)
@@ -824,6 +834,7 @@ func xaObjCoffEmitWithDsecs(bundle any, dsecs any) any {
 		if ((!numberp(bssSz)) ||
 			(bssSz < 0) ||
 			(textSz > 2147483647) ||
+			(roSz > 2147483647) ||
 			(dataSz > 2147483647) ||
 			(bssSz > 2147483647)) {
 			panic("xa-obj-coff-emit: section size out of 32-bit COFF range")
@@ -847,8 +858,8 @@ func xaObjCoffEmitWithDsecs(bundle any, dsecs any) any {
 	npRels := xaListLen(prelocs)
 	ndw := xaListLen(dsecs)
 	nsec := alWrap((6 + ndw))
-	_lchk := xaObjCoffCheckSyms(localsIn, textSz, dataSz, bssSz, nil, map[any]any{})
-	gset := xaObjCoffCheckSyms(globalsIn, textSz, dataSz, bssSz, true, map[any]any{})
+	_lchk := xaObjCoffCheckSyms(localsIn, textSz, roSz, dataSz, bssSz, nil, map[any]any{})
+	gset := xaObjCoffCheckSyms(globalsIn, textSz, roSz, dataSz, bssSz, true, map[any]any{})
 	localM := xaObjCoffIndexLocals(localsIn, map[any]any{})
 	flocals := xaObjCoffFilterLocals(localsIn, gset, nil)
 	ntRels := xaListLen(trelocsIn)
@@ -856,7 +867,7 @@ func xaObjCoffEmitWithDsecs(bundle any, dsecs any) any {
 	sr0 := xaObjCoffPushSym(".text", 0, 1, 0, 3, 1, nil, 4, nil)
 	sa0 := xaObjCoffPushAuxSec(textSz, ntRels, 1, nth(0, sr0))
 	sr1 := xaObjCoffPushSym(".rdata", 0, 2, 0, 3, 1, nth(1, sr0), nth(2, sr0), sa0)
-	sa1 := xaObjCoffPushAuxSec(0, 0, 2, nth(0, sr1))
+	sa1 := xaObjCoffPushAuxSec(roSz, 0, 2, nth(0, sr1))
 	sr2 := xaObjCoffPushSym(".data", 0, 3, 0, 3, 1, nth(1, sr1), nth(2, sr1), sa1)
 	sa2 := xaObjCoffPushAuxSec(dataSz, ndRels, 3, nth(0, sr2))
 	sr3 := xaObjCoffPushSym(".bss", 0, 4, 0, 3, 1, nth(1, sr2), nth(2, sr2), sa2)
@@ -894,8 +905,12 @@ func xaObjCoffEmitWithDsecs(bundle any, dsecs any) any {
 	afterText := alWrap((hdrEnd + textSz))
 	trelPtr := func() any { if (ntRels > 0) { return afterText }; return 0 }()
 	afterTrel := alWrap((afterText + xaObjCoffRelocTblSz(ntRels)))
-	dataOff := xaObjElfAlign(afterTrel, 4)
-	padData := alWrap((dataOff - afterTrel))
+	rdataOff := func() any { if (roSz > 0) { return xaObjElfAlign(afterTrel, 16) }; return afterTrel }()
+	padRdata := alWrap((rdataOff - afterTrel))
+	rdataPtr := func() any { if (roSz > 0) { return rdataOff }; return 0 }()
+	afterRdata := alWrap((rdataOff + roSz))
+	dataOff := xaObjElfAlign(afterRdata, 4)
+	padData := alWrap((dataOff - afterRdata))
 	dataPtr := func() any { if (dataSz > 0) { return dataOff }; return 0 }()
 	afterData := alWrap((dataOff + dataSz))
 	drelPtr := func() any { if (ndRels > 0) { return afterData }; return 0 }()
@@ -918,7 +933,7 @@ func xaObjCoffEmitWithDsecs(bundle any, dsecs any) any {
 		__th_1 := nil
 		__th_2 := xaObjCoffPushFhdr(nsec, symPtr, nsyms, __th_1)
 		__th_3 := xaObjCoffPushShdr(".text", textSz, textPtr, trelPtr, ntRels, 1617952800, __th_2)
-		__th_4 := xaObjCoffPushShdr(".rdata", 0, 0, 0, 0, 1077936192, __th_3)
+		__th_4 := xaObjCoffPushShdr(".rdata", roSz, rdataPtr, 0, 0, 1078984768, __th_3)
 		__th_5 := xaObjCoffPushShdr(".data", dataSz, dataPtr, drelPtr, ndRels, 3226468416, __th_4)
 		__th_6 := xaObjCoffPushShdr(".bss", bssSz, 0, 0, 0, 3226468480, __th_5)
 		__th_7 := xaObjCoffPushShdr(".xdata", xdataSz, xdataPtr, 0, 0, 1076887616, __th_6)
@@ -926,26 +941,28 @@ func xaObjCoffEmitWithDsecs(bundle any, dsecs any) any {
 		__th_9 := xaObjCoffPushDwShdrs(dwShnames, dwLays, __th_8)
 		__th_10 := xaObjCoffPushPayloadPatched(textPayload, tpatchM, __th_9)
 		__th_11 := xaObjCoffPushRelocTbl(trelocs, ntRels, __th_10)
-		__th_12 := xaGcdZeros(padData, __th_11)
-		__th_13 := xaObjCoffPushPayloadPatched(dataPayload, dpatchM, __th_12)
-		__th_14 := xaObjCoffPushRelocTbl(drelocs, ndRels, __th_13)
-		__th_15 := xaGcdZeros(padXdata, __th_14)
-		__th_16 := xaObjElfPushBytesList(xdataBytes, __th_15)
-		__th_17 := xaGcdZeros(padPdata, __th_16)
-		__th_18 := xaObjElfPushBytesList(pdataBytes, __th_17)
-		__th_19 := xaObjCoffPushRelocTbl(prelocs, npRels, __th_18)
-		__th_20 := xaObjCoffPushDwBodies(dsecs, dwLays, __th_19)
-		__th_21 := xaObjElfPushBytesList(symBytes, __th_20)
-		__th_22 := xaObjElfPushU32(strSz, __th_21)
-		return xaObjElfPushBytesList(reverse(strRev), __th_22)
+		__th_12 := xaGcdZeros(padRdata, __th_11)
+		__th_13 := xaObjCoffPushPayloadPatched(roStr, map[any]any{}, __th_12)
+		__th_14 := xaGcdZeros(padData, __th_13)
+		__th_15 := xaObjCoffPushPayloadPatched(dataPayload, dpatchM, __th_14)
+		__th_16 := xaObjCoffPushRelocTbl(drelocs, ndRels, __th_15)
+		__th_17 := xaGcdZeros(padXdata, __th_16)
+		__th_18 := xaObjElfPushBytesList(xdataBytes, __th_17)
+		__th_19 := xaGcdZeros(padPdata, __th_18)
+		__th_20 := xaObjElfPushBytesList(pdataBytes, __th_19)
+		__th_21 := xaObjCoffPushRelocTbl(prelocs, npRels, __th_20)
+		__th_22 := xaObjCoffPushDwBodies(dsecs, dwLays, __th_21)
+		__th_23 := xaObjElfPushBytesList(symBytes, __th_22)
+		__th_24 := xaObjElfPushU32(strSz, __th_23)
+		return xaObjElfPushBytesList(reverse(strRev), __th_24)
 	}()
 	return reverse(outRev)
 }
 
 // Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle (with optional 16th unwind field).
 func xaObjCoffEmit(bundle0 any) any {
-	b := xaObjPruneBssBundle(bundle0)
-	return xaObjCoffEmitWithDsecs(b, xaObjLeafCoffDsecs(b, nil))
+	rsp := xaObjSplitRodataBundle(xaObjPruneBssBundle(bundle0))
+	return xaObjCoffEmitWithDsecs(alTail(rsp), alHead(rsp), xaObjLeafCoffDsecs(alTail(rsp), nil))
 }
 
 // Win64-safe `xa_qs_chk` / `xa_qs_slow` / `xa_qs_fix` routines (forward IR): pure user-space x86-64 with
@@ -1107,13 +1124,13 @@ func xaObjCoffProcDwRels(rels any, secSz any, patchM any, acc any) any {
 	}
 }
 
-// Build all 8 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`, ObjBundle symbols, `-g` spec
+// Build all 8 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`/`.rdata`, ObjBundle symbols, `-g` spec
 // and optional `extra` (`#(xdbg-tbl dctx funs ftypes)` for locals, statement lines, inlined frames and structs).
 // Returns a list of 8 records `(name payload patch-map relocs align-chars)` for `.debug_abbrev`..`.debug_str`.
 // local
 // !caps: (!fs-ro !try)
-func xaObjCoffBuildDwarf(textS any, dataS any, locals any, globals any, dbg any, extra any) any {
-	bs := xaDwoMBundleSyms(append(locals, globals), dataS, map[any]any{}, map[any]any{}, nil)
+func xaObjCoffBuildDwarf(textS any, dataS any, roS any, locals any, globals any, dbg any, extra any) any {
+	bs := xaDwoMBundleSyms(append(locals, globals), dataS, roS, map[any]any{}, map[any]any{}, nil)
 	lmap := alAt(bs, 0)
 	usrcs := nth(1, dbg)
 	rsrcs := nth(2, dbg)
@@ -1270,19 +1287,22 @@ func xaObjCoffPushDwBodies(dsecs any, lays any, acc any) any {
 }
 
 // Emit a PE/COFF AMD64 .obj byte list with DWARF 4 debug sections (`.debug_abbrev`..`.debug_str`) and 0-byte
-// `.text`/`.data`/`.bss`/`.xdata`/`.pdata` section drift vs `xa-obj-coff-emit`.
+// `.text`/`.rdata`/`.data`/`.bss`/`.xdata`/`.pdata` section drift vs `xa-obj-coff-emit`.
 // !caps: (!fs-ro !try)
 func xaObjCoffEmitDbg(bundle0 any, dbg any, extra any) any {
-	bundle := xaObjPruneBssBundle(bundle0)
+	rsp := xaObjSplitRodataBundle(xaObjPruneBssBundle(bundle0))
+	roStr := alHead(rsp)
+	bundle := alTail(rsp)
 	dsecs := xaObjCoffBuildDwarf(
 		xaObjCoffAsStr(xaObjBText(bundle)),
 		xaObjCoffAsStr(xaObjBData(bundle)),
+		roStr,
 		xaObjBLocals(bundle),
 		xaObjBGlobals(bundle),
 		dbg,
 		extra,
 	)
-	return xaObjCoffEmitWithDsecs(bundle, xaObjLeafCoffDsecs(bundle, dsecs))
+	return xaObjCoffEmitWithDsecs(bundle, roStr, xaObjLeafCoffDsecs(bundle, dsecs))
 }
 
 // True when any FFI parameter descriptor in `params` has C type `"f64"`.

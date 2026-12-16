@@ -2905,7 +2905,7 @@ func xaObjEmitX64Freestanding(lmod1 any, cmod0 any, topFn any, exps any, exts an
 		alCons(alSym("win64"), nil),
 		alCons(alSym("target"), tgtDesc),
 	}
-	bundle := xaEmitX64ObjBundleOpts(ncode, ndata, 0, gdefs, nil, bopts)
+	bundle := xaObjMarkRoOk(xaEmitX64ObjBundleOpts(ncode, ndata, 0, gdefs, nil, bopts))
 	return xaObjEmitElfWithDbg(bundle, cmod0, tgtDesc)
 }
 

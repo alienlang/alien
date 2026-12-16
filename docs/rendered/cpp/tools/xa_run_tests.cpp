@@ -4575,6 +4575,18 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
     ),
     xrt_mk_job(
       al_sym("temp-cmd"),
+      "rodata-const-section",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "rodata",
+        xrt_aln_script(repo, "tests/compiler/rodata_const_section_test.aln", nullptr),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
       "p3-a64-static-quote",
       "",
       std::vector<AlVal>{

@@ -4079,20 +4079,22 @@ func xaAcrCompileX64ObjTdFpc(forms any, td any, o2P any, preemptP any, libP any,
 			expCsyms := xaObjExportCSyms(exps, nil)
 			gdefs := func() any { if alTruthy(libP) { return xaAppendFast(xaFfiLifecycleNamesForTgt(pfx, td1), expCsyms) }; return alCons("main", expCsyms) }()
 			return alCons(xaObjElfEmit(
-				xaEmitX64ObjBundleOpts(
-					ncode,
-					ndata,
-					alHead(alTail(rtSplit)),
-					gdefs,
-					extSyms,
-					[]any{
-						alCons(alSym("lib-p"), libP),
-						alCons(alSym("lib-pfx"), pfx),
-						alCons(alSym("rt-bss-labels"), rtBssLabels),
-						alCons(alSym("tc-r15"), true),
-						alCons(alSym("win64"), nil),
-						alCons(alSym("target"), td1),
-					},
+				xaObjMarkRoOk(
+					xaEmitX64ObjBundleOpts(
+						ncode,
+						ndata,
+						alHead(alTail(rtSplit)),
+						gdefs,
+						extSyms,
+						[]any{
+							alCons(alSym("lib-p"), libP),
+							alCons(alSym("lib-pfx"), pfx),
+							alCons(alSym("rt-bss-labels"), rtBssLabels),
+							alCons(alSym("tc-r15"), true),
+							alCons(alSym("win64"), nil),
+							alCons(alSym("target"), td1),
+						},
+					),
 				),
 			), ffi)
 		}

@@ -361,11 +361,14 @@ fun xaObjCoffBuildUnwindLoop(entries: Any?, xrev: Any?, xoff: Any?, prev: Any?, 
     }
 }
 
-// Map logical section symbol (text/data/bss) to COFF section number (1=.text, 3=.data, 4=.bss).
+// Map logical section symbol (text/rodata/data/bss) to COFF section number (1=.text, 2=.rdata, 3=.data, 4=.bss).
 fun xaObjCoffSecNum(sec: Any?): Any? {
     when {
         (sec == "text" || sec == "text") -> {
             return 1L
+        }
+        (sec == "rodata" || sec == "rodata") -> {
+            return 2L
         }
         (sec == "data" || sec == "data") -> {
             return 3L
@@ -379,11 +382,14 @@ fun xaObjCoffSecNum(sec: Any?): Any? {
     }
 }
 
-// Map logical section symbol (text/data/bss) to its COFF section symbol table index (0, 4, 6).
+// Map logical section symbol (text/rodata/data/bss) to its COFF section symbol table index (0, 2, 4, 6).
 fun xaObjCoffSecSymIdx(sec: Any?): Any? {
     when {
         (sec == "text" || sec == "text") -> {
             return 0L
+        }
+        (sec == "rodata" || sec == "rodata") -> {
+            return 2L
         }
         (sec == "data" || sec == "data") -> {
             return 4L
@@ -397,11 +403,14 @@ fun xaObjCoffSecSymIdx(sec: Any?): Any? {
     }
 }
 
-// Return the byte length of logical section `sec` (text/data/bss), failing closed on unknown section kinds.
-private fun xaObjCoffSecSz(sec: Any?, textSz: Any?, dataSz: Any?, bssSz: Any?): Any? {
+// Return the byte length of logical section `sec` (text/rodata/data/bss), failing closed on unknown section kinds.
+private fun xaObjCoffSecSz(sec: Any?, textSz: Any?, roSz: Any?, dataSz: Any?, bssSz: Any?): Any? {
     when {
         (sec == "text" || sec == "text") -> {
             return textSz
+        }
+        (sec == "rodata" || sec == "rodata") -> {
+            return roSz
         }
         (sec == "data" || sec == "data") -> {
             return dataSz
@@ -416,18 +425,21 @@ private fun xaObjCoffSecSz(sec: Any?, textSz: Any?, dataSz: Any?, bssSz: Any?): 
 }
 
 // Validate defined symbol names, section kinds, offset/size bounds, and (when `dup-p`) duplicate global names.
-private fun xaObjCoffCheckSyms(syms: Any?, textSz: Any?, dataSz: Any?, bssSz: Any?, dupP: Any?, seen: Any?): Any? {
+private fun xaObjCoffCheckSyms(syms: Any?, textSz: Any?, roSz: Any?, dataSz: Any?, bssSz: Any?, dupP: Any?, seen: Any?): Any? {
     if (syms == null) {
         return seen
     } else {
         val s = syms.first
         val nm = xaObjSymName(s)
-        val lim = xaObjCoffSecSz(xaObjSymSec(s), textSz, dataSz, bssSz)
+        val lim = xaObjCoffSecSz(xaObjSymSec(s), textSz, roSz, dataSz, bssSz)
         val off = xaObjSymOff(s)
         val sz = xaObjSymSize(s)
         when {
             xaObjSymNameValidP(nm) == null -> {
                 error("xa-obj-coff-emit: symbol name must be non-empty and contain no NUL bytes")
+            }
+            (xaObjRodataSecP(xaObjSymSec(s)) != null && roSz <= 0L) -> {
+                error("xa-obj-coff-emit: rodata symbol without .rdata payload: " + nm)
             }
             (dupP != null && seen.containsKey(nm)) -> {
                 error("xa-obj-coff-emit: duplicate global symbol: " + nm)
@@ -446,6 +458,7 @@ private fun xaObjCoffCheckSyms(syms: Any?, textSz: Any?, dataSz: Any?, bssSz: An
                 return xaObjCoffCheckSyms(
                     syms.second,
                     textSz,
+                    roSz,
                     dataSz,
                     bssSz,
                     dupP,
@@ -691,12 +704,13 @@ fun xaObjCoffRelocTblSz(nrels: Any?): Any? {
     }
 }
 
-// Emit a complete PE/COFF AMD64 .obj byte list from an already-pruned x86-64 ObjBundle and optional DWARF 4 section
-// list `dsecs`. Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`, and `.pdata` section bytes identical whether
-// `dsecs` is nil or not.
-private fun xaObjCoffEmitWithDsecs(bundle: Any?, dsecs: Any?): Any? {
+// Emit a complete PE/COFF AMD64 .obj byte list from an already-pruned/split x86-64 ObjBundle, read-only `.rdata`
+// payload `ro-str`, and optional DWARF 4 section list `dsecs`. Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`,
+// and `.pdata` section bytes identical whether `dsecs` is nil or not.
+private fun xaObjCoffEmitWithDsecs(bundle: Any?, roStr: Any?, dsecs: Any?): Any? {
     val textPayload = xaObjBText(bundle)
     val textSz = xaObjCoffPayloadLen(textPayload)
+    val roSz = roStr.size
     val dataPayload = xaObjBData(bundle)
     val dataSz = xaObjCoffPayloadLen(dataPayload)
     val bssSz = xaObjBBss(bundle)
@@ -704,6 +718,7 @@ private fun xaObjCoffEmitWithDsecs(bundle: Any?, dsecs: Any?): Any? {
         if (!numberp(bssSz) ||
             bssSz < 0L ||
             textSz > 2147483647L ||
+            roSz > 2147483647L ||
             dataSz > 2147483647L ||
             bssSz > 2147483647L) {
             error("xa-obj-coff-emit: section size out of 32-bit COFF range")
@@ -727,8 +742,8 @@ private fun xaObjCoffEmitWithDsecs(bundle: Any?, dsecs: Any?): Any? {
     val npRels = xaListLen(prelocs)
     val ndw = xaListLen(dsecs)
     val nsec = 6L + ndw
-    val _lchk = xaObjCoffCheckSyms(localsIn, textSz, dataSz, bssSz, null, emptyMap())
-    val gset = xaObjCoffCheckSyms(globalsIn, textSz, dataSz, bssSz, true, emptyMap())
+    val _lchk = xaObjCoffCheckSyms(localsIn, textSz, roSz, dataSz, bssSz, null, emptyMap())
+    val gset = xaObjCoffCheckSyms(globalsIn, textSz, roSz, dataSz, bssSz, true, emptyMap())
     val localM = xaObjCoffIndexLocals(localsIn, emptyMap())
     val flocals = xaObjCoffFilterLocals(localsIn, gset, null)
     val ntRels = xaListLen(trelocsIn)
@@ -736,7 +751,7 @@ private fun xaObjCoffEmitWithDsecs(bundle: Any?, dsecs: Any?): Any? {
     val sr0 = xaObjCoffPushSym(".text", 0L, 1L, 0L, 3L, 1L, null, 4L, null)
     val sa0 = xaObjCoffPushAuxSec(textSz, ntRels, 1L, nth(0L, sr0))
     val sr1 = xaObjCoffPushSym(".rdata", 0L, 2L, 0L, 3L, 1L, nth(1L, sr0), nth(2L, sr0), sa0)
-    val sa1 = xaObjCoffPushAuxSec(0L, 0L, 2L, nth(0L, sr1))
+    val sa1 = xaObjCoffPushAuxSec(roSz, 0L, 2L, nth(0L, sr1))
     val sr2 = xaObjCoffPushSym(".data", 0L, 3L, 0L, 3L, 1L, nth(1L, sr1), nth(2L, sr1), sa1)
     val sa2 = xaObjCoffPushAuxSec(dataSz, ndRels, 3L, nth(0L, sr2))
     val sr3 = xaObjCoffPushSym(".bss", 0L, 4L, 0L, 3L, 1L, nth(1L, sr2), nth(2L, sr2), sa2)
@@ -767,8 +782,12 @@ private fun xaObjCoffEmitWithDsecs(bundle: Any?, dsecs: Any?): Any? {
     val afterText = hdrEnd + textSz
     val trelPtr = if (ntRels > 0L) afterText else 0L
     val afterTrel = afterText + xaObjCoffRelocTblSz(ntRels)
-    val dataOff = xaObjElfAlign(afterTrel, 4L)
-    val padData = dataOff - afterTrel
+    val rdataOff = if (roSz > 0L) xaObjElfAlign(afterTrel, 16L) else afterTrel
+    val padRdata = rdataOff - afterTrel
+    val rdataPtr = if (roSz > 0L) rdataOff else 0L
+    val afterRdata = rdataOff + roSz
+    val dataOff = xaObjElfAlign(afterRdata, 4L)
+    val padData = dataOff - afterRdata
     val dataPtr = if (dataSz > 0L) dataOff else 0L
     val afterData = dataOff + dataSz
     val drelPtr = if (ndRels > 0L) afterData else 0L
@@ -791,7 +810,7 @@ private fun xaObjCoffEmitWithDsecs(bundle: Any?, dsecs: Any?): Any? {
         val __th_1 = null
         val __th_2 = xaObjCoffPushFhdr(nsec, symPtr, nsyms, __th_1)
         val __th_3 = xaObjCoffPushShdr(".text", textSz, textPtr, trelPtr, ntRels, 1617952800L, __th_2)
-        val __th_4 = xaObjCoffPushShdr(".rdata", 0L, 0L, 0L, 0L, 1077936192L, __th_3)
+        val __th_4 = xaObjCoffPushShdr(".rdata", roSz, rdataPtr, 0L, 0L, 1078984768L, __th_3)
         val __th_5 = xaObjCoffPushShdr(".data", dataSz, dataPtr, drelPtr, ndRels, 3226468416L, __th_4)
         val __th_6 = xaObjCoffPushShdr(".bss", bssSz, 0L, 0L, 0L, 3226468480L, __th_5)
         val __th_7 = xaObjCoffPushShdr(".xdata", xdataSz, xdataPtr, 0L, 0L, 1076887616L, __th_6)
@@ -799,26 +818,28 @@ private fun xaObjCoffEmitWithDsecs(bundle: Any?, dsecs: Any?): Any? {
         val __th_9 = xaObjCoffPushDwShdrs(dwShnames, dwLays, __th_8)
         val __th_10 = xaObjCoffPushPayloadPatched(textPayload, tpatchM, __th_9)
         val __th_11 = xaObjCoffPushRelocTbl(trelocs, ntRels, __th_10)
-        val __th_12 = xaGcdZeros(padData, __th_11)
-        val __th_13 = xaObjCoffPushPayloadPatched(dataPayload, dpatchM, __th_12)
-        val __th_14 = xaObjCoffPushRelocTbl(drelocs, ndRels, __th_13)
-        val __th_15 = xaGcdZeros(padXdata, __th_14)
-        val __th_16 = xaObjElfPushBytesList(xdataBytes, __th_15)
-        val __th_17 = xaGcdZeros(padPdata, __th_16)
-        val __th_18 = xaObjElfPushBytesList(pdataBytes, __th_17)
-        val __th_19 = xaObjCoffPushRelocTbl(prelocs, npRels, __th_18)
-        val __th_20 = xaObjCoffPushDwBodies(dsecs, dwLays, __th_19)
-        val __th_21 = xaObjElfPushBytesList(symBytes, __th_20)
-        val __th_22 = xaObjElfPushU32(strSz, __th_21)
-        xaObjElfPushBytesList(reverse(strRev), __th_22)
+        val __th_12 = xaGcdZeros(padRdata, __th_11)
+        val __th_13 = xaObjCoffPushPayloadPatched(roStr, emptyMap(), __th_12)
+        val __th_14 = xaGcdZeros(padData, __th_13)
+        val __th_15 = xaObjCoffPushPayloadPatched(dataPayload, dpatchM, __th_14)
+        val __th_16 = xaObjCoffPushRelocTbl(drelocs, ndRels, __th_15)
+        val __th_17 = xaGcdZeros(padXdata, __th_16)
+        val __th_18 = xaObjElfPushBytesList(xdataBytes, __th_17)
+        val __th_19 = xaGcdZeros(padPdata, __th_18)
+        val __th_20 = xaObjElfPushBytesList(pdataBytes, __th_19)
+        val __th_21 = xaObjCoffPushRelocTbl(prelocs, npRels, __th_20)
+        val __th_22 = xaObjCoffPushDwBodies(dsecs, dwLays, __th_21)
+        val __th_23 = xaObjElfPushBytesList(symBytes, __th_22)
+        val __th_24 = xaObjElfPushU32(strSz, __th_23)
+        xaObjElfPushBytesList(reverse(strRev), __th_24)
     }
     return reverse(outRev)
 }
 
 // Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle (with optional 16th unwind field).
 fun xaObjCoffEmit(bundle0: Any?): Any? {
-    val b = xaObjPruneBssBundle(bundle0)
-    return xaObjCoffEmitWithDsecs(b, xaObjLeafCoffDsecs(b, null))
+    val rsp = xaObjSplitRodataBundle(xaObjPruneBssBundle(bundle0))
+    return xaObjCoffEmitWithDsecs(rsp.second, rsp.first, xaObjLeafCoffDsecs(rsp.second, null))
 }
 
 // Win64-safe `xa_qs_chk` / `xa_qs_slow` / `xa_qs_fix` routines (forward IR): pure user-space x86-64 with
@@ -991,12 +1012,12 @@ private fun xaObjCoffProcDwRels(rels: Any?, secSz: Any?, patchM: Any?, acc: Any?
     }
 }
 
-// Build all 8 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`, ObjBundle symbols, `-g` spec
+// Build all 8 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`/`.rdata`, ObjBundle symbols, `-g` spec
 // and optional `extra` (`#(xdbg-tbl dctx funs ftypes)` for locals, statement lines, inlined frames and structs).
 // Returns a list of 8 records `(name payload patch-map relocs align-chars)` for `.debug_abbrev`..`.debug_str`.
 // !caps: (!fs-ro !try)
-private fun xaObjCoffBuildDwarf(textS: Any?, dataS: Any?, locals: Any?, globals: Any?, dbg: Any?, extra: Any?): Any? {
-    val bs = xaDwoMBundleSyms(append(locals, globals), dataS, emptyMap(), emptyMap(), null)
+private fun xaObjCoffBuildDwarf(textS: Any?, dataS: Any?, roS: Any?, locals: Any?, globals: Any?, dbg: Any?, extra: Any?): Any? {
+    val bs = xaDwoMBundleSyms(append(locals, globals), dataS, roS, emptyMap(), emptyMap(), null)
     val lmap = bs[0]
     val usrcs = nth(1L, dbg)
     val rsrcs = nth(2L, dbg)
@@ -1140,19 +1161,22 @@ private fun xaObjCoffPushDwBodies(dsecs: Any?, lays: Any?, acc: Any?): Any? {
 }
 
 // Emit a PE/COFF AMD64 .obj byte list with DWARF 4 debug sections (`.debug_abbrev`..`.debug_str`) and 0-byte
-// `.text`/`.data`/`.bss`/`.xdata`/`.pdata` section drift vs `xa-obj-coff-emit`.
+// `.text`/`.rdata`/`.data`/`.bss`/`.xdata`/`.pdata` section drift vs `xa-obj-coff-emit`.
 // !caps: (!fs-ro !try)
 fun xaObjCoffEmitDbg(bundle0: Any?, dbg: Any?, extra: Any?): Any? {
-    val bundle = xaObjPruneBssBundle(bundle0)
+    val rsp = xaObjSplitRodataBundle(xaObjPruneBssBundle(bundle0))
+    val roStr = rsp.first
+    val bundle = rsp.second
     val dsecs = xaObjCoffBuildDwarf(
         xaObjCoffAsStr(xaObjBText(bundle)),
         xaObjCoffAsStr(xaObjBData(bundle)),
+        roStr,
         xaObjBLocals(bundle),
         xaObjBGlobals(bundle),
         dbg,
         extra
     )
-    return xaObjCoffEmitWithDsecs(bundle, xaObjLeafCoffDsecs(bundle, dsecs))
+    return xaObjCoffEmitWithDsecs(bundle, roStr, xaObjLeafCoffDsecs(bundle, dsecs))
 }
 
 // True when any FFI parameter descriptor in `params` has C type `"f64"`.

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 181 fns, 0 structs | 25 effectful]
+// [Alien pure view (cpp) | 182 fns, 0 structs | 25 effectful]
 // effects: sys-exec=3
 
 #include <any>
@@ -3701,6 +3701,20 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
+/// Parse `"sfx:arity[:flbl] "` entries from a flat `xa-air-rt-bclo-table-{a,b}` string into `"rt_clo_<sfx>"` keys.
+// local
+[[nodiscard]] AlVal xat_irvp_bclo_flat(auto s, int64_t i, int64_t n, auto acc) {
+  if (i >= n) {
+    return acc;
+  } else {
+    const auto sp = al_string_find(s, " ", i);
+    const auto end = al_if((sp < int64_t{0}), [&]() { return n; }, [&]() { return sp; });
+    const auto co = al_string_find(s, ":", i);
+    const auto acc1 = al_if(((co > i) && (co < end)), [&]() { return al_put(acc, al_cat("rt_clo_", al_sub(s, i, co)), true); }, [&]() { return acc; });
+    return xat_irvp_bclo_flat(s, al_fx_add(end, int64_t{1}), n, acc1);
+  }
+}
+
 /// Collect `"rt_clo_<name>"` keys from `xa-air-rt-bclo-table-{a,b}` descriptors in worklist `todo`.
 // local
 [[nodiscard]] AlVal xat_irvp_bclo_descs(auto todo, auto acc) {
@@ -3709,7 +3723,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   } else {
     const auto x = al_head(todo);
     const auto r = al_tail(todo);
-    if (!al_is_pair(x)) {
+    if (al_is_str(x) &&
+      (al_string_find(x, ":", int64_t{0}) >= int64_t{0}) &&
+      (al_string_find(x, " ", int64_t{0}) >= int64_t{0})) {
+      return xat_irvp_bclo_descs(r, xat_irvp_bclo_flat(x, int64_t{0}, al_len(x), acc));
+    } else if (!al_is_pair(x)) {
       return xat_irvp_bclo_descs(r, acc);
     } else {
       const auto acc1 = al_if((al_is_str(al_head(x)) && al_is_pair(al_tail(x)) && al_is_int(al_head(al_tail(x)))), [&]() { return al_put(acc, al_cat("rt_clo_", al_head(x)), true); }, [&]() { return acc; });

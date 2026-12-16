@@ -672,14 +672,17 @@ def xa_be_wasm_imm_lbl_p(nm):
         al_or(
             string_eq_at(nm, 0, "xstr_"),
             lambda: al_or(
-                string_eq_at(nm, 0, "xsymn_"),
+                string_eq_at(nm, 0, "xsymp_"),
                 lambda: al_or(
-                    string_eq_at(nm, 0, "xbign_"),
+                    string_eq_at(nm, 0, "xsymn_"),
                     lambda: al_or(
-                        string_eq_at(nm, 0, "xen_"),
+                        string_eq_at(nm, 0, "xbign_"),
                         lambda: al_or(
-                            string_eq_at(nm, 0, "xbw_df64_"),
-                            lambda: al_or(string_eq_at(nm, 0, "xbw_qsf64_"), lambda: string_eq_at(nm, 0, "xbw_dtv_"))
+                            string_eq_at(nm, 0, "xen_"),
+                            lambda: al_or(
+                                string_eq_at(nm, 0, "xbw_df64_"),
+                                lambda: al_or(string_eq_at(nm, 0, "xbw_qsf64_"), lambda: string_eq_at(nm, 0, "xbw_dtv_"))
+                            )
                         )
                     )
                 )

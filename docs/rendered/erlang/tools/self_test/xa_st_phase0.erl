@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 181 fns, 0 structs | 25 effectful]
+% [Alien pure view (erlang) | 182 fns, 0 structs | 25 effectful]
 % effects: sys-exec=3
 -module(alien_mod).
 -export([xat_phase0_t7_selfcheck/0, xat_phase0_t9a_selfcheck/0, xat_phase0_t9b_selfcheck/0, xat_phase0_t11_selfcheck/0, xat_phase0_t9c_selfcheck/0, xat_phase0_regress_lint/1, xat_phase0_regress_lint_loop/2, xat_sl_root/1, xat_sl_loc/1, xat_sl_scan_defs/1, xat_sl_parse_ratchet/1, xat_sl_check/2, xat_sl_errs/1, xat_sl_discover/1, xat_phase0_size_lint/1, xat_phase0_r2_lint/1, xat_phase0_modlist_sync/1, xat_phase0_t18_selfcheck/1, xat_phase0_irv_parity/1, xat_phase0_size_lint_selfcheck/0, xat_phase0_init_prefix_budget/0, xat_phase0_init_prefix_host_p/1, xat_phase0_init_prefix/1, xat_run_phase0/1, xat_ir_test_args_str/0, xat_t18c_bor_head_p/1, xat_phase0_t18c_borrow_guard/1, xat_t18c_guard_loop/1, xat_phase0_t18c_guard_selfcheck/0, xat_phase0_forward_macro_guard/1, xat_phase0_forward_macro_guard_compiler/1, xat_phase0_forward_macro_selfcheck/0]).
@@ -2855,6 +2855,26 @@ xat_irvp_bi_pairs(Todo, Acc) ->
             end
     end.
 
+%% Parse `"sfx:arity[:flbl] "` entries from a flat `xa-air-rt-bclo-table-{a,b}` string into `"rt_clo_<sfx>"` keys.
+% local
+% -spec xat_irvp_bclo_flat(any(), integer(), integer(), any()) -> any().
+xat_irvp_bclo_flat(S, I, N, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            Sp = string_find(S, " ", I),
+            End = case (Sp < 0) of
+                true -> N;
+                false -> Sp
+            end,
+            Co = string_find(S, ":", I),
+            Acc1 = case ((Co > I) andalso (Co < End)) of
+                true -> al_put(Acc, ("rt_clo_" ++ al_sub(S, I, Co)), true);
+                false -> Acc
+            end,
+            xat_irvp_bclo_flat(S, al_wrap((End + 1)), N, Acc1)
+    end.
+
 %% Collect `"rt_clo_<name>"` keys from `xa-air-rt-bclo-table-{a,b}` descriptors in worklist `todo`.
 % local
 xat_irvp_bclo_descs(Todo, Acc) ->
@@ -2863,14 +2883,16 @@ xat_irvp_bclo_descs(Todo, Acc) ->
         false ->
             X = al_car(Todo),
             R = al_cdr(Todo),
-            case (not (is_list(X) andalso X =/= [])) of
-                true -> xat_irvp_bclo_descs(R, Acc);
-                false ->
-                    Acc1 = case (is_list(al_car(X)) andalso al_pairp(al_cdr(X)) andalso is_number(al_car(al_cdr(X)))) of
+            case (is_list(X) andalso (string_find(X, ":", 0) >= 0) andalso (string_find(X, " ", 0) >= 0)) of
+                true -> xat_irvp_bclo_descs(R, xat_irvp_bclo_flat(X, 0, al_len(X), Acc));
+                false -> case (not (is_list(X) andalso X =/= [])) of
+                    true -> xat_irvp_bclo_descs(R, Acc);
+                    false -> Acc1 = case (is_list(al_car(X)) andalso al_pairp(al_cdr(X)) andalso is_number(al_car(al_cdr(X)))) of
                         true -> al_put(Acc, ("rt_clo_" ++ al_car(X)), true);
                         false -> Acc
                     end,
                     xat_irvp_bclo_descs([al_car(X) | al_cons(al_cdr(X), R)], Acc1)
+                end
             end
     end.
 

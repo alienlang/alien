@@ -826,22 +826,26 @@ xa_be_wasm_imm_lbl_p(Nm) ->
             case string_eq_at(Nm, 0, "xstr_") of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->
-                    case string_eq_at(Nm, 0, "xsymn_") of
+                    case string_eq_at(Nm, 0, "xsymp_") of
                         AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                         _ ->
-                            case string_eq_at(Nm, 0, "xbign_") of
+                            case string_eq_at(Nm, 0, "xsymn_") of
                                 AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                                 _ ->
-                                    case string_eq_at(Nm, 0, "xen_") of
+                                    case string_eq_at(Nm, 0, "xbign_") of
                                         AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
                                         _ ->
-                                            case string_eq_at(Nm, 0, "xbw_df64_") of
+                                            case string_eq_at(Nm, 0, "xen_") of
                                                 AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
                                                 _ ->
-                                                    case string_eq_at(Nm, 0, "xbw_qsf64_") of
+                                                    case string_eq_at(Nm, 0, "xbw_df64_") of
                                                         AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
                                                         _ ->
-                                                            string_eq_at(Nm, 0, "xbw_dtv_")
+                                                            case string_eq_at(Nm, 0, "xbw_qsf64_") of
+                                                                AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                                                                _ ->
+                                                                    string_eq_at(Nm, 0, "xbw_dtv_")
+                                                            end
                                                     end
                                             end
                                     end

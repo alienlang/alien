@@ -1541,7 +1541,7 @@
          (gdefs (xa-append-fast (xa-obj-life-names-opt lib-pfx nil) (xa-obj-export-c-syms exps nil)))
          (bopts (list (cons 'lib-p t) (cons 'lib-pfx (if (stringp lib-pfx) lib-pfx ""))
                       (cons 'rt-bss-labels nil) (cons 'tc-r15 nil) (cons 'win64 nil) (cons 'target tgt-desc)))
-         (bundle (xa-emit-x64-obj-bundle-opts ncode ndata 0 gdefs nil bopts)))
+         (bundle (xa-obj-mark-ro-ok (xa-emit-x64-obj-bundle-opts ncode ndata 0 gdefs nil bopts))))
     (xa-obj-emit-elf-with-dbg bundle cmod0 tgt-desc)))
 
 ;; Emit AArch64 freestanding error return sequence for return type `ret-ty` and sentinel `on-err`.

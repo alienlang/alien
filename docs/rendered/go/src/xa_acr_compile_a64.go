@@ -1859,7 +1859,7 @@ func xaAcrCompileA64ObjTdFpc(forms any, td any, o2P any, preemptP any, libP any,
 				alCons(alSym("sdk"), nil),
 				alCons(alSym("bss-lbls"), alTail(alTail(rtSplit))),
 			}
-			bundle := xaBeA64EmitObjBundle(codeAll, dataAll, alHead(alTail(rtSplit)), gdefs, nil, td1, opts)
+			bundle := xaObjMarkRoOk(xaBeA64EmitObjBundle(codeAll, dataAll, alHead(alTail(rtSplit)), gdefs, nil, td1, opts))
 			acrExts := xaAirRtPalExtNamesLoop(optRforms0, []any{"madvise", "_exit"})
 			_xchk := xaObjCheckExts(xaObjBExts(bundle), xaObjX64StrSet(acrExts, xaObjAllowedExtsTd(exts, td1)))
 			return alCons(func() any { if alTruthy(appleP) { return xaObjMachoEmit(bundle) }; return xaObjElfEmit(bundle) }(), ffi)

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 163 fns, 0 structs | 5 effectful]
+// [Alien pure view (cpp) | 164 fns, 0 structs | 5 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1257,7 +1257,7 @@ using XaCompPred = std::function<bool(A)>;
     const auto n = xa_list_len(symord);
     const auto id0 = al_str(al_head(al_head(symord)));
     const auto slbl0 = al_if((al_len(objpfx) == int64_t{0}), [&]() { return al_cat("xsym_", id0); }, [&]() { return xa_cat3(objpfx, "xsym_", id0); });
-    const auto nlbl0 = al_if((al_len(objpfx) == int64_t{0}), [&]() { return al_cat("xsymn_", id0); }, [&]() { return xa_cat3(objpfx, "xsymn_", id0); });
+    const auto plbl0 = al_if((al_len(objpfx) == int64_t{0}), [&]() { return al_cat("xsymp_", id0); }, [&]() { return xa_cat3(objpfx, "xsymp_", id0); });
     const auto l_lp = al_cat(".Lsi_lp_", objpfx);
     const auto l_dn = al_cat(".Lsi_dn_", objpfx);
     return xa_asm(
@@ -1267,11 +1267,12 @@ using XaCompPred = std::function<bool(A)>;
       label(l_lp),
       cmp_ri(int64_t{3}, al_fx_mul(n, int64_t{8})),
       jcc("ae", l_dn),
-      lea_rip(int64_t{7}, nlbl0),
+      lea_rip(int64_t{7}, plbl0),
       mov_rr(int64_t{10}, int64_t{14}),
       shr_ri(int64_t{10}, int64_t{3}),
       add_rr(int64_t{7}, int64_t{10}),
-      movzx_rm8(int64_t{6}, int64_t{7}, int64_t{-1}),
+      movzx_rm8(int64_t{6}, int64_t{7}, int64_t{0}),
+      add_ri(int64_t{7}, int64_t{1}),
       lea_rm(int64_t{11}, int64_t{6}, int64_t{2}),
       shl_ri(int64_t{11}, int64_t{3}),
       add_rr(int64_t{14}, int64_t{11}),
@@ -2206,7 +2207,9 @@ using XaCompPred = std::function<bool(A)>;
   if (al_is_null(symord)) {
     return acc;
   } else {
-    return xa_emit_data_symstrs_loop(symord, mod, xa_init_syms_loop_p(symord), acc);
+    const auto pfx_p = xa_init_syms_loop_p(symord);
+    const auto acc1 = al_if(al_truthy(pfx_p), [&]() { return xa_asm(acc, label(xa_obj_sym("xsymp_", al_head(al_head(symord)), mod))); }, [&]() { return acc; });
+    return xa_emit_data_symstrs_loop(symord, mod, pfx_p, acc1);
   }
 }
 
@@ -2792,12 +2795,27 @@ using XaCompPred = std::function<bool(A)>;
   }
 }
 
-/// Emit the shared user `.data` globals, strings, and constant-pool prefix (through `d8b`) for `mod`.
+/// Emit immutable constant pools (`symstrs`, `bigstrs`, `strs`, `xcmdata`) for `mod` ahead of mutable user globals.
 // local
 [[nodiscard]] AlVal xa_emit_user_data_prefix(auto mod, auto pool_p) {
   const auto rbigs = al_reverse(xa_cmod_xcmbigord(mod));
   const auto rsyms = al_reverse(xa_cmod_xcmsymord(mod));
-  const auto d0 = xa_asm(nullptr, label("xa_user_globals_start"), label("xa_const_globals_start"));
+  [[maybe_unused]] const auto _x_th_1 = nullptr;
+  [[maybe_unused]] const auto _x_th_2 = xa_emit_data_symstrs(rsyms, mod, _x_th_1);
+  [[maybe_unused]] const auto _x_th_3 = xa_emit_data_bigstrs(rbigs, mod, _x_th_2);
+  [[maybe_unused]] const auto _x_th_4 = xa_emit_data_strs(al_reverse(xa_cmod_xcmstrord(mod)), mod, _x_th_3);
+  return xa_rev_prepend(
+    al_if(al_truthy(pool_p), [&]() { return xa_air_pool_raw_data(xa_cmod_xcmdata(mod)); }, [&]() { return al_reverse(xa_cmod_xcmdata(mod)); }),
+    _x_th_4
+  );
+}
+
+/// Append mutable user global slots (`xa_user_globals_start..end`) after closures/tables so end markers never alias RO pools.
+// local
+[[nodiscard]] AlVal xa_emit_user_data_globals(auto mod, auto acc) {
+  const auto rbigs = al_reverse(xa_cmod_xcmbigord(mod));
+  const auto rsyms = al_reverse(xa_cmod_xcmsymord(mod));
+  const auto d0 = xa_asm(acc, align8(), label("xa_user_globals_start"), label("xa_const_globals_start"));
   const auto d4 = [&]() -> AlVal {
     [[maybe_unused]] const auto _x_th_1 = d0;
     [[maybe_unused]] const auto _x_th_2 = xa_emit_data_bigslots(rbigs, mod, _x_th_1);
@@ -2809,15 +2827,7 @@ using XaCompPred = std::function<bool(A)>;
     mod,
     xa_asm(d4, label("xa_const_globals_end"), label("xa_mut_globals_start"))
   );
-  const auto d5 = xa_asm(d4d, label("xa_mut_globals_end"), label("xa_user_globals_end"));
-  [[maybe_unused]] const auto _x_th_1 = d5;
-  [[maybe_unused]] const auto _x_th_2 = xa_emit_data_symstrs(rsyms, mod, _x_th_1);
-  [[maybe_unused]] const auto _x_th_3 = xa_emit_data_bigstrs(rbigs, mod, _x_th_2);
-  [[maybe_unused]] const auto _x_th_4 = xa_emit_data_strs(al_reverse(xa_cmod_xcmstrord(mod)), mod, _x_th_3);
-  return xa_rev_prepend(
-    al_if(al_truthy(pool_p), [&]() { return xa_air_pool_raw_data(xa_cmod_xcmdata(mod)); }, [&]() { return al_reverse(xa_cmod_xcmdata(mod)); }),
-    _x_th_4
-  );
+  return xa_asm(d4d, label("xa_mut_globals_end"), label("xa_user_globals_end"));
 }
 
 /// Build user `.data` with optional constant pooling, `BTBL2`, and closure shaking (`live-m`).
@@ -2830,7 +2840,8 @@ using XaCompPred = std::function<bool(A)>;
   const auto d12 = al_if(al_truthy(btbl_p), [&]() { return xa_emit_data_btbl(mod, d11); }, [&]() { return xa_emit_exports_term_onto(d11); });
   [[maybe_unused]] const auto _x_th_1 = d12;
   [[maybe_unused]] const auto _x_th_2 = xa_emit_data_prof_table(mod, _x_th_1);
-  return al_reverse(_x_th_2);
+  [[maybe_unused]] const auto _x_th_3 = xa_emit_user_data_globals(mod, _x_th_2);
+  return al_reverse(_x_th_3);
 }
 
 /// Build user `.data` with optional constant pooling and `BTBL2` backtrace table (retains all closures for JIT/legacy).
@@ -3094,7 +3105,10 @@ using XaCompPred = std::function<bool(A)>;
         return xa_emit_exports_term_onto(d11);
       }
     }();
-    return al_reverse(al_if(al_truthy(xa_sb_has_p("xa_prof_table", live_m)), [&]() { return xa_emit_data_prof_table(mod2, d12); }, [&]() { return d12; }));
+    return al_reverse(xa_emit_user_data_globals(
+      mod2,
+      al_if(al_truthy(xa_sb_has_p("xa_prof_table", live_m)), [&]() { return xa_emit_data_prof_table(mod2, d12); }, [&]() { return d12; })
+    ));
   }
 }
 
@@ -3111,7 +3125,7 @@ using XaCompPred = std::function<bool(A)>;
     const auto d8b = xa_emit_user_data_prefix(mod, true);
     const auto d9 = xa_emit_data_fnclos_live(xa_cmod_xcmfunord(mod), mod, live_m, d8b);
     const auto d10 = al_if(al_truthy(xa_sb_has_p("xa_prof_table", live_m)), [&]() { return xa_emit_data_prof_table(mod, d9); }, [&]() { return d9; });
-    return al_reverse(d10);
+    return al_reverse(xa_emit_user_data_globals(mod, d10));
   }
 }
 

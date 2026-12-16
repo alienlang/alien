@@ -1460,7 +1460,7 @@ func xaAcrCompileA64ObjTdFpc(_ forms: Any?, _ td: Any?, _ o2P: Any?, _ preemptP:
             let expCsyms = xaObjExportCSyms(exps, nil)
             let gdefs = (libP1 != nil ? xaAppendFast(xaFfiLifecycleNamesForTgt(pfx, td1), expCsyms) : ("main", expCsyms))
             let opts = [("lib-p", libP1), ("lib-pfx", pfx), ("minos", nil), ("sdk", nil), ("bss-lbls", cddr(rtSplit))]
-            let bundle = xaBeA64EmitObjBundle(codeAll, dataAll, cadr(rtSplit), gdefs, nil, td1, opts)
+            let bundle = xaObjMarkRoOk(xaBeA64EmitObjBundle(codeAll, dataAll, cadr(rtSplit), gdefs, nil, td1, opts))
             let acrExts = xaAirRtPalExtNamesLoop(optRforms0, ["madvise", "_exit"])
             let _xchk = xaObjCheckExts(xaObjBExts(bundle), xaObjX64StrSet(acrExts, xaObjAllowedExtsTd(exts, td1)))
             return ((appleP != nil ? xaObjMachoEmit(bundle) : xaObjElfEmit(bundle)), ffi)

@@ -894,7 +894,7 @@
                      (xa-obj-x64-mk-sec-syms rt-bss-labels 'bss bss-size 'obj nil)))
          (ext-m (xa-obj-x64-str-set ext-syms (map)))
          (text-syms (xa-obj-x64-mk-sec-syms text-ord 'text text-sz 'func nil))
-         (data-syms (xa-obj-x64-mk-sec-syms data-ord 'data data-sz 'obj nil))
+         (data-syms (xa-obj-x64-data-defs ndata data-m nil nil))
          (local-defs (append text-syms (append data-syms bss-syms)))
          (sym-m (xa-obj-x64-sym-map local-defs (map)))
          (gdefs-resolved (xa-obj-x64-resolve-globals global-defs sym-m nil))
@@ -1129,7 +1129,7 @@
                       (cons 'lib-pfx (if (stringp lib-pfx) lib-pfx ""))
                       (cons 'rt-bss-labels rt-bss-labels)
                       (cons 'target tgt-desc)))
-         (bundle (xa-obj-leaf-attach (xa-obj-x64-emit-bundle-with-tmpl ncode ndata (cadr rt-split) gdefs ext-syms bopts rt-pos rt-sdefs rt-cacc) ncode "x86-64" (if lib-p exp-csyms nil))))
+         (bundle (xa-obj-mark-ro-ok (xa-obj-leaf-attach (xa-obj-x64-emit-bundle-with-tmpl ncode ndata (cadr rt-split) gdefs ext-syms bopts rt-pos rt-sdefs rt-cacc) ncode "x86-64" (if lib-p exp-csyms nil)))))
     (xa-obj-emit-elf-with-dbg bundle modf tgt-desc)))
 
 ;; Emit x86-64 `rt_thr_pthread_start` trampoline when needed (tc-r15 clean on Linux `--lib-tc=r15`, else gs:).
@@ -1287,7 +1287,7 @@
                           (cons 'tc-r15 tc-r15-p)
                           (cons 'win64 win64-p)
                           (cons 'target tgt-desc)))
-             (bundle (xa-obj-leaf-attach (xa-emit-x64-obj-bundle-opts ncode ndata (cadr rt-split) gdefs ext-syms bopts) ncode "x86-64" (if lib-p exp-csyms nil))))
+             (bundle (xa-obj-mark-ro-ok (xa-obj-leaf-attach (xa-emit-x64-obj-bundle-opts ncode ndata (cadr rt-split) gdefs ext-syms bopts) ncode "x86-64" (if lib-p exp-csyms nil)))))
         (if (and (not (null tgt-desc)) (xa-tgt-coff-p tgt-desc))
           (let ((dbg (if (fx> (xa-list-len tgt-desc) 8) (nth 8 tgt-desc) nil)))
             (if (null dbg)
@@ -1552,7 +1552,7 @@
                      (cons 'minos (xa-obj-parse-ver minos))
                      (cons 'sdk (xa-obj-parse-ver sdk))
                      (cons 'bss-lbls (nth 4 ir))))
-         (bundle (xa-obj-leaf-attach (xa-be-a64-emit-obj-bundle (nth 0 ir) (nth 1 ir) (nth 2 ir) (nth 3 ir) nil tgt-desc opts) (nth 0 ir) "aarch64" (xa-be-leaf-gm-exports (nth 3 ir) lib-p lib-pfx)))
+         (bundle (xa-obj-mark-ro-ok (xa-obj-leaf-attach (xa-be-a64-emit-obj-bundle (nth 0 ir) (nth 1 ir) (nth 2 ir) (nth 3 ir) nil tgt-desc opts) (nth 0 ir) "aarch64" (xa-be-leaf-gm-exports (nth 3 ir) lib-p lib-pfx))))
          (_xchk (xa-obj-check-exts (xa-obj-b-exts bundle) (xa-obj-allowed-exts-td exts tgt-desc))))
     bundle))
 
