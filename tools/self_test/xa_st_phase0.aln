@@ -1713,17 +1713,32 @@
            (xat-irvp-bi-pairs (cons (car x) (cons (cdr x) r))
              (if hit (cons (cons (nth 2 (car x)) (nth 3 (cadr x))) acc) acc))))))))
 
+;; Parse `"sfx:arity[:flbl] "` entries from a flat `xa-air-rt-bclo-table-{a,b}` string into `"rt_clo_<sfx>"` keys.
+(def- xat-irvp-bclo-flat (s (i i64) (n i64) acc)
+  (if (fx>= i n)
+    acc
+    (let* ((sp (string-find s " " i))
+           (end (if (fx< sp 0) n sp))
+           (co (string-find s ":" i))
+           (acc1 (if (and (fx> co i) (fx< co end))
+                   (put acc (cat "rt_clo_" (sub s i co)) t)
+                   acc)))
+      (xat-irvp-bclo-flat s (fx+ end 1) n acc1))))
+
 ;; Collect `"rt_clo_<name>"` keys from `xa-air-rt-bclo-table-{a,b}` descriptors in worklist `todo`.
 (def- xat-irvp-bclo-descs (todo acc)
   (if (null todo)
     acc
     (let ((x (car todo)) (r (cdr todo)))
-      (if (not (pairp x))
-        (xat-irvp-bclo-descs r acc)
-        (let ((acc1 (if (and (stringp (car x)) (pairp (cdr x)) (numberp (cadr x)))
-                      (put acc (cat "rt_clo_" (car x)) t)
-                      acc)))
-          (xat-irvp-bclo-descs (cons (car x) (cons (cdr x) r)) acc1))))))
+      (cond
+        ((and (stringp x) (fx>= (string-find x ":" 0) 0) (fx>= (string-find x " " 0) 0))
+         (xat-irvp-bclo-descs r (xat-irvp-bclo-flat x 0 (len x) acc)))
+        ((not (pairp x)) (xat-irvp-bclo-descs r acc))
+        (t
+         (let ((acc1 (if (and (stringp (car x)) (pairp (cdr x)) (numberp (cadr x)))
+                       (put acc (cat "rt_clo_" (car x)) t)
+                       acc)))
+           (xat-irvp-bclo-descs (cons (car x) (cons (cdr x) r)) acc1)))))))
 
 ;; Return the first builtin in `pairs` whose closure is in `descs` but whose name is absent from `have`, or nil.
 (def- xat-irvp-bclo-missing (pairs descs have)
