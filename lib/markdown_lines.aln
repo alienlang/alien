@@ -1,8 +1,8 @@
 ;; Zero-copy Markdown line views, indentation, and block marker scanning.
 (module markdown_lines
   (import markdown_text :only (hard-max-output-bytes sb-push-byte sb-push-str sb-push-slice digit-p hws-p ws-p
-    encode-utf8-cp all-hws-p trim-hws skip-hws-fwd skip-hws-bwd join-rev-lines count-byte-run unescape-md
-    max-url-bytes safe-url-fixedpoint-p))
+    ascii-punct-p encode-utf8-cp all-hws-p trim-hws skip-hws-fwd skip-hws-bwd join-rev-lines count-byte-run
+    unescape-md max-url-bytes safe-url-fixedpoint-p))
   (import markdown_links :only (normalize-label scan-link-label-loop parse-link-dest parse-link-title))
   (export LineView LineBuf lb-len lb-at lb-empty-at? normalize-input split-lines lv-list->buf lv-blank-p
     lv-after-indent lv-indent-info lv-strip-cols lv-to-str try-atx-heading thematic-break-p setext-underline-level
@@ -12,7 +12,8 @@
     lineview-vspaces listmarker-ordered listmarker-start listmarker-delim listmarker-content-col
     listmarker-first-lv listmarker-empty-first try-fence-open bq-nested-open-para-p para-state st-open? st-closed
     linebuf-meta parse-delim-row-packed count-header-cells-fast find-close-fence-fast extract-fast-task fast-item-text-ok?
-    strip-atx-closing scan-first-word-end count-hr-chars prescan-ref-defs try-scan-ref-def)
+    strip-atx-closing scan-first-word-end count-hr-chars prescan-ref-defs try-scan-ref-def
+    interrupts-paragraph-p try-parse-ref-def)
 
   ;; Slice view over one normalized line [pos, end) with column tracking and virtual spaces from partial tabs.
   (struct LineView (s str) (pos i64) (end i64) (col i64) (vspaces i64))
@@ -837,4 +838,219 @@
 
   ;; Public SIMD pre-scanner for single-line reference definitions before 1-pass zero-tape streaming.
   (def- prescan-ref-defs ((s str) (n i64)) -> (values (map str (pair str str)) i64 bool)
-    (prescan-ref-loop s 0 n (map) 0)))
+    (prescan-ref-loop s 0 n (map) 0))
+
+  ;; Validates all GFM delimiter cells in cells, returning cell count >= 1 or -1 if any cell is invalid.
+  (def- count-valid-align-cells ((cells (list str)) (cnt i64)) -> i64
+    (if (null cells)
+      (if (fx> cnt 0) cnt -1)
+      (let ((cell (car cells)))
+        (if (fx< (parse-delim-cell-code cell 0 (len cell)) 0)
+          -1
+          (count-valid-align-cells (cdr cells) (fx+ cnt 1))))))
+
+  ;; True when lines[i] + lines[i+1] start a valid GFM pipe table (indent <= 3, matching column counts).
+  (def- table-start-p ((lines LineBuf) (i i64) (end i64)) -> bool
+    (if (fx>= (fx+ i 1) end)
+      nil
+      (let ((lv0 (lb-at lines i)) (lv1 (lb-at lines (fx+ i 1))))
+        (if (not (table-delim-possible-p lv1))
+          nil
+          (bind (ind0 p0 _c0) (lv-indent-info lv0)
+            (if (fx> ind0 3)
+              nil
+              (bind (ind1 p1 _c1) (lv-indent-info lv1)
+                (let ((s1 (lineview-s lv1)) (e1 (lineview-end lv1)))
+                  (if (or (fx> ind1 3) (fx>= p1 e1) (not (has-unescaped-pipe-p s1 p1 e1)))
+                    nil
+                    (let ((ncols (count-valid-align-cells (split-table-cells-range s1 p1 e1) 0)))
+                      (if (fx<= ncols 0)
+                        nil
+                        (fx= (len (split-table-cells-range (lineview-s lv0) p0 (lineview-end lv0))) ncols))))))))))))
+
+  ;; Fast 1-byte-prefiltered check for whether lines[i] interrupts an open paragraph (excluding Setext underline).
+  (def- interrupts-paragraph-p ((lines LineBuf) (i i64) (end i64)) -> bool
+    (let ((lv (lb-at lines i)))
+      (if (lv-lazy-chunk-p lv)
+        nil
+        (bind (ind p _c) (lv-indent-info lv)
+          (let ((s (lineview-s lv)) (n (lineview-end lv)))
+            (cond
+              ((fx>= p n) t)
+              ((fx> ind 3) nil)
+              (t
+               (let ((c (byte s p)))
+                 (cond
+                   ((fx= c 62) t)
+                   ((and (fx= c 35) (not (null (try-atx-heading lv)))) t)
+                   ((and (or (fx= c 96) (fx= c 126)) (not (null (try-fence-open lv)))) t)
+                   ((and (or (fx= c 45) (fx= c 42) (fx= c 95)) (thematic-break-p lv)) t)
+                   ((and (or (fx= c 45) (fx= c 42) (fx= c 43) (fx= c 49))
+                         (let ((lm (try-list-marker lv)))
+                           (and (not (null lm))
+                                (not (listmarker-empty-first lm))
+                                (or (not (listmarker-ordered lm)) (fx= (listmarker-start lm) 1)))))
+                    t)
+                   ((table-start-p lines i end) t)
+                   (t nil))))))))))
+
+  ;; True when lines[j] ends a paragraph (Setext underline or block interrupt), so a ref-def may not cross it.
+  (def- ref-cont-stops-p ((lines LineBuf) (j i64) (end i64)) -> bool
+    (let ((lv (lb-at lines j)))
+      (if (lv-lazy-chunk-p lv)
+        nil
+        (or (fx> (setext-underline-level lv) 0)
+            (interrupts-paragraph-p lines j end)))))
+
+  ;; Scans one line of a multiline link label s[p..n): returns (values status pos has-nonws), where
+  ;; status is 1 on unescaped ']', 0 on clean EOL, or -1 on unescaped '['.
+  (def- ref-label-line-scan ((s str) (p i64) (n i64) (has-nw bool)) -> (values i64 i64 bool)
+    (if (fx>= p n)
+      (values 0 n has-nw)
+      (let ((c (byte s p)))
+        (cond
+          ((fx= c 93) (values 1 p has-nw))
+          ((fx= c 91) (values -1 0 nil))
+          ((and (fx= c 92) (fx< (fx+ p 1) n) (ascii-punct-p (byte s (fx+ p 1))))
+           (ref-label-line-scan s (fx+ p 2) n t))
+          ((ws-p c) (ref-label-line-scan s (fx+ p 1) n has-nw))
+          (t (ref-label-line-scan s (fx+ p 1) n t))))))
+
+  ;; Collects continuation lines of a multiline link label (<= 999 bytes, no paragraph interrupt) until ']:'.
+  ;; Returns (values ok close-line line-str after-colon-pos line-len norm-label).
+  (def- collect-ml-ref-label ((lines LineBuf) (j i64) (end i64) (has-nw bool) (tot i64) (sb !strbuf))
+    -> (values bool i64 str i64 i64 str)
+    (if (or (fx>= j end) (ref-cont-stops-p lines j end))
+      (values nil 0 "" 0 0 "")
+      (let* ((sj (lv-to-str (lb-at lines j))) (nj (len sj)) (p0 (skip-hws-fwd sj 0 nj)))
+        (if (fx>= p0 nj)
+          (values nil 0 "" 0 0 "")
+          (bind (st pos nw1) (ref-label-line-scan sj p0 nj has-nw)
+            (let ((chunk (fx- pos p0)))
+              (cond
+                ((fx= st 1)
+                 (if (and nw1 (fx<= (fx+ (fx+ tot 1) chunk) 999)
+                          (fx< (fx+ pos 1) nj) (fx= (byte sj (fx+ pos 1)) 58))
+                   (let* (((sb1 !strbuf) (strbuf-push-byte! sb 10))
+                          ((sb2 !strbuf) (if (fx> pos p0) (strbuf-push-slice! sb1 sj p0 pos) sb1)))
+                     (values t j sj (fx+ pos 2) nj (normalize-label (strbuf-to-str sb2))))
+                   (values nil 0 "" 0 0 "")))
+                ((and (fx= st 0) (fx<= (fx+ (fx+ tot 1) chunk) 999))
+                 (collect-ml-ref-label lines (fx+ j 1) end nw1 (fx+ (fx+ tot 1) chunk)
+                   (strbuf-push-slice! (strbuf-push-byte! sb 10) sj p0 nj)))
+                (t (values nil 0 "" 0 0 "")))))))))
+
+  ;; Scans one line of a multiline link title s[p..n) for close-ch: returns close-pos >= 0, -1 on open EOL, or -2 on invalid '('.
+  (def- ref-title-line-scan ((s str) (p i64) (n i64) (close-ch i64) (forbid-lp bool)) -> i64
+    (if (fx>= p n)
+      -1
+      (let ((c (byte s p)))
+        (cond
+          ((fx= c close-ch) p)
+          ((and forbid-lp (fx= c 40)) -2)
+          ((and (fx= c 92) (fx< (fx+ p 1) n) (ascii-punct-p (byte s (fx+ p 1))))
+           (ref-title-line-scan s (fx+ p 2) n close-ch forbid-lp))
+          (t (ref-title-line-scan s (fx+ p 1) n close-ch forbid-lp))))))
+
+  ;; Collects continuation lines of a multiline link title (no paragraph interrupt, stripped continuation HWS, trailing HWS only on close).
+  (def- collect-ml-ref-title ((lines LineBuf) (j i64) (end i64) (close-ch i64) (forbid-lp bool) (sb !strbuf))
+    -> (? (pair i64 str))
+    (if (or (fx>= j end) (ref-cont-stops-p lines j end))
+      nil
+      (let* ((sj (lv-to-str (lb-at lines j))) (nj (len sj)) (p0 (skip-hws-fwd sj 0 nj)))
+        (if (fx>= p0 nj)
+          nil
+          (let ((cp (ref-title-line-scan sj p0 nj close-ch forbid-lp)))
+            (cond
+              ((fx>= cp 0)
+               (if (all-hws-p sj (fx+ cp 1) nj)
+                 (let* (((sb1 !strbuf) (strbuf-push-byte! sb 10))
+                        ((sb2 !strbuf) (if (fx> cp p0) (strbuf-push-slice! sb1 sj p0 cp) sb1)))
+                   (cons (fx+ j 1) (unescape-md (strbuf-to-str sb2))))
+                 nil))
+              ((and (fx= cp -1) (fx<= (fx+ (strbuf-len sb) (fx+ 1 (fx- nj p0))) 65536))
+               (collect-ml-ref-title lines (fx+ j 1) end close-ch forbid-lp
+                 (strbuf-push-slice! (strbuf-push-byte! sb 10) sj p0 nj)))
+              (t nil)))))))
+
+  ;; Parses a single-line or multiline link reference title starting at s[pos..n) on start-line.
+  (def- parse-ref-title ((lines LineBuf) (start-line i64) (end i64) (s str) (pos i64) (n i64)) -> (? (pair i64 str))
+    (let ((tr (parse-link-title s pos n)))
+      (cond
+        ((not (null tr))
+         (if (all-hws-p s (at tr 1) n) (cons (fx+ start-line 1) (at tr 0)) nil))
+        ((or (fx>= pos n) (fx>= (fx+ start-line 1) end)) nil)
+        (t
+         (let* ((op (byte s pos))
+                (cl (cond ((fx= op 34) 34) ((fx= op 39) 39) ((fx= op 40) 41) (t 0))))
+           (cond
+             ((fx= cl 0) nil)
+             ((fx= (ref-title-line-scan s (fx+ pos 1) n cl (fx= op 40)) -1)
+              (collect-ml-ref-title lines (fx+ start-line 1) end cl (fx= op 40)
+                (strbuf-push-slice! (strbuf-new (fx+ (fx- n pos) 64)) s (fx+ pos 1) n)))
+             (t nil)))))))
+
+  ;; Completes destination and optional same-line or next-line (single- or multi-line) title for a ref-def.
+  (def- finish-ref-def-at ((lines LineBuf) (cur-line i64) (end i64)
+                           (s str) (pos i64) (n i64) (norm str)) -> (? (tuple i64 str str str))
+    (let ((dr (parse-link-dest s pos n)))
+      (if (null dr)
+        nil
+        (let* ((url (at dr 0)) (after-d (at dr 1)) (p-t (skip-hws-fwd s after-d n)))
+          (cond
+            ((fx= p-t n)
+             (if (and (fx< (fx+ cur-line 1) end) (not (ref-cont-stops-p lines (fx+ cur-line 1) end)))
+               (let* ((s2 (lv-to-str (lb-at lines (fx+ cur-line 1)))) (n2 (len s2)) (p2 (skip-hws-fwd s2 0 n2))
+                      (tr (if (fx< p2 n2) (parse-ref-title lines (fx+ cur-line 1) end s2 p2 n2) nil)))
+                 (if (not (null tr))
+                   (vec (car tr) norm url (cdr tr))
+                   (vec (fx+ cur-line 1) norm url "")))
+               (vec (fx+ cur-line 1) norm url "")))
+            ((fx= (byte s p-t) 10)
+             (let* ((p2 (skip-hws-fwd s (fx+ p-t 1) n))
+                    (tr (if (fx< p2 n) (parse-ref-title lines cur-line end s p2 n) nil)))
+               (if (not (null tr)) (vec (car tr) norm url (cdr tr)) nil)))
+            ((fx= p-t after-d) nil)
+            (t
+             (let ((tr (parse-ref-title lines cur-line end s p-t n)))
+               (if (not (null tr)) (vec (car tr) norm url (cdr tr)) nil))))))))
+
+  ;; Completes a link reference definition starting right after ']:' at s[after-colon..n) on line j.
+  (def- finish-ref-after-colon ((lines LineBuf) (j i64) (end i64) (s str) (after-colon i64) (n i64) (norm str))
+    -> (? (tuple i64 str str str))
+    (let ((p-dest (skip-hws-fwd s after-colon n)))
+      (cond
+        ((fx< p-dest n)
+         (if (fx= (byte s p-dest) 10)
+           (let ((p1 (skip-hws-fwd s (fx+ p-dest 1) n)))
+             (if (fx>= p1 n) nil (finish-ref-def-at lines j end s p1 n norm)))
+           (finish-ref-def-at lines j end s p-dest n norm)))
+        ((and (fx< (fx+ j 1) end) (not (ref-cont-stops-p lines (fx+ j 1) end)))
+         (let* ((s1 (lv-to-str (lb-at lines (fx+ j 1)))) (n1 (len s1)) (p1 (skip-hws-fwd s1 0 n1)))
+           (if (fx>= p1 n1) nil (finish-ref-def-at lines (fx+ j 1) end s1 p1 n1 norm))))
+        (t nil))))
+
+  ;; Parses a CommonMark 4.7 single-line or multi-line link reference definition starting at lines[i], or nil.
+  (def- try-parse-ref-def ((lines LineBuf) (i i64) (end i64) (cont bool)) -> (? (tuple i64 str str str))
+    (let* ((ai0 (lv-after-indent (lb-at lines i)))
+           (ind0 (at ai0 0))
+           (s0 (lv-to-str (at ai0 1)))
+           (n0 (len s0)))
+      (if (or (and (fx> ind0 3) (not cont)) (fx< n0 1) (not (fx= (byte s0 0) 91)))
+        nil
+        (let ((lbl (if (fx>= n0 4) (scan-link-label-loop s0 1 n0 1 1000 nil) nil)))
+          (cond
+            ((not (null lbl))
+             (let ((after-r (at lbl 1)))
+               (if (or (fx>= after-r n0) (not (fx= (byte s0 after-r) 58)))
+                 nil
+                 (finish-ref-after-colon lines i end s0 (fx+ after-r 1) n0 (normalize-label (at lbl 0))))))
+            ((or (fx>= (fx+ i 1) end) (fx> (fx- n0 1) 999)) nil)
+            (t
+             (bind (st _pos nw0) (ref-label-line-scan s0 1 n0 nil)
+               (if (not (fx= st 0))
+                 nil
+                 (bind (ok j sj ac nj norm)
+                       (collect-ml-ref-label lines (fx+ i 1) end nw0 (fx- n0 1)
+                         (strbuf-push-slice! (strbuf-new (fx+ n0 32)) s0 1 n0))
+                   (if ok (finish-ref-after-colon lines j end sj ac nj norm) nil)))))))))))
