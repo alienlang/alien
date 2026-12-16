@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 75 fns, 8 structs | 0 effectful]
+// [Alien pure view (rust) | 77 fns, 8 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -60,10 +60,11 @@ pub mod acr_h2_hpack {
         pub static_names: HashMap<String, i64>,
         pub by_name: HashMap<String, i64>,
         pub by_pair: HashMap<String, HashMap<String, i64>>,
+        pub indexed: bool,
     }
 
-    pub fn make_hpackctx(table: HashMap<i64, (String, String)>, tail: i64, head: i64, size: i64, max_size: i64, proto_max_size: i64, huff: H2HuffTable, pending_upd: i64, static_names: HashMap<String, i64>, by_name: HashMap<String, i64>, by_pair: HashMap<String, HashMap<String, i64>>) -> HpackCtx {
-        HpackCtx { table, tail, head, size, max_size, proto_max_size, huff, pending_upd, static_names, by_name, by_pair }
+    pub fn make_hpackctx(table: HashMap<i64, (String, String)>, tail: i64, head: i64, size: i64, max_size: i64, proto_max_size: i64, huff: H2HuffTable, pending_upd: i64, static_names: HashMap<String, i64>, by_name: HashMap<String, i64>, by_pair: HashMap<String, HashMap<String, i64>>, indexed: bool) -> HpackCtx {
+        HpackCtx { table, tail, head, size, max_size, proto_max_size, huff, pending_upd, static_names, by_name, by_pair, indexed }
     }
 
     /// Internal result of decoding an HPACK header block (mirrors HpackDecodeRes).
@@ -1049,7 +1050,8 @@ pub mod acr_h2_hpack {
             -1,
             hpack_index_names(61, HashMap::new()),
             HashMap::new(),
-            HashMap::new()
+            HashMap::new(),
+            None
         )
     }
 
@@ -1112,7 +1114,8 @@ pub mod acr_h2_hpack {
             hpackctx_pending_upd(ctx),
             hpackctx_static_names(ctx),
             bn,
-            bp
+            bp,
+            hpackctx_indexed(ctx)
         )
     }
 
@@ -1135,18 +1138,36 @@ pub mod acr_h2_hpack {
             pend,
             hpackctx_static_names(ctx),
             bn,
-            bp
+            bp,
+            hpackctx_indexed(ctx)
         )
     }
 
+    /// Rebuild reverse lookup maps across live sequence range [seq..head) in ascending order (cold transition path).
+    // local
+    fn hpack_reindex(tbl: HashMap<i64, (String, String)>, seq: i64, head_2: i64, bn: HashMap<String, i64>, bp: HashMap<String, HashMap<String, i64>>) -> (HashMap<String, i64>, HashMap<String, HashMap<String, i64>>) {
+        if (seq >= head_2) {
+            cons(bn, bp)
+        } else {
+            let e = tbl.get(seq);
+            let nm = head(e);
+            let vl = tail(e);
+            let vm = (if bp.contains_key(nm) { bp.get(nm) } else { HashMap::new() });
+            hpack_reindex(tbl, al_wrap((seq + 1)), head_2, map_put(bn, nm, seq), map_put(bp, nm, map_put(vm, vl, seq)))
+        }
+    }
+
     /// Insert (name . val) at the front of the HPACK dynamic table per RFC 7541 Section 4.4 in amortized O(1);
-    /// idx maintains the encoder-only reverse maps (decoder inserts skip them; bindings always name live entries).
+    /// maintains reverse maps when idx or already indexed so decoder-only contexts pay zero map cost while
+    /// already-indexed contexts update incrementally without rebuilding.
     // local
     fn hpack_insert(ctx: HpackCtx, name: String, val: String, idx: bool) -> HpackCtx {
         let esz = hpack_entry_size(name, val);
         let msz = hpackctx_max_size(ctx);
         let pmsz = hpackctx_proto_max_size(ctx);
         let ht = hpackctx_huff(ctx);
+        let was_idx = hpackctx_indexed(ctx);
+        let maint = (if al_truthy(&(idx)) { idx } else { was_idx });
         if (esz > msz) {
             make_hpackctx(
                 HashMap::new(),
@@ -1159,14 +1180,23 @@ pub mod acr_h2_hpack {
                 hpackctx_pending_upd(ctx),
                 hpackctx_static_names(ctx),
                 HashMap::new(),
-                HashMap::new()
+                HashMap::new(),
+                was_idx
             )
         } else {
-            let (tbl, bn, bp, tail_2, head_2, sz): (HashMap<i64, (String, String)>, HashMap<String, i64>, HashMap<String, HashMap<String, i64>>, i64, i64, i64) = hpack_evict(hpackctx_table(ctx), hpackctx_by_name(ctx), hpackctx_by_pair(ctx), hpackctx_tail(ctx), hpackctx_head(ctx), hpackctx_size(ctx), al_wrap((msz - esz)));
-            let bp1 = if al_truthy(&(idx)) {
-                map_put(bp, name, map_put((if bp.contains_key(name) { bp.get(name) } else { HashMap::new() }), val, head_2))
+            let (tbl, bn, bp, tail_2, head_2, sz): (HashMap<i64, (String, String)>, HashMap<String, i64>, HashMap<String, HashMap<String, i64>>, i64, i64, i64) = hpack_evict(hpackctx_table(ctx), (if al_truthy(&(was_idx)) { hpackctx_by_name(ctx) } else { HashMap::new() }), (if al_truthy(&(was_idx)) { hpackctx_by_pair(ctx) } else { HashMap::new() }), hpackctx_tail(ctx), hpackctx_head(ctx), hpackctx_size(ctx), al_wrap((msz - esz)));
+            let rebuilt = if (al_truthy(&(idx)) && (!al_truthy(&(was_idx))) && (tail_2 < head_2)) {
+                hpack_reindex(tbl, tail_2, head_2, HashMap::new(), HashMap::new())
             } else {
-                bp
+                cons(bn, bp)
+            };
+            let bn0 = head(rebuilt);
+            let bp0 = tail(rebuilt);
+            let bn1 = (if al_truthy(&(maint)) { map_put(bn0, name, head_2) } else { HashMap::new() });
+            let bp1 = if al_truthy(&(maint)) {
+                map_put(bp0, name, map_put((if bp0.contains_key(name) { bp0.get(name) } else { HashMap::new() }), val, head_2))
+            } else {
+                HashMap::new()
             };
             make_hpackctx(
                 map_put(tbl, head_2, cons(name, val)),
@@ -1178,8 +1208,9 @@ pub mod acr_h2_hpack {
                 ht,
                 hpackctx_pending_upd(ctx),
                 hpackctx_static_names(ctx),
-                (if al_truthy(&(idx)) { map_put(bn, name, head_2) } else { bn }),
-                bp1
+                bn1,
+                bp1,
+                maint
             )
         }
     }
@@ -1220,33 +1251,65 @@ pub mod acr_h2_hpack {
         }
     }
 
-    /// Look up (name, val) or name-only in dynamic reverse maps in O(1), preferring static name index first.
+    /// Rebuild reverse lookup maps once in O(N) when encoder-side lookup first touches an unindexed context.
     // local
-    fn hpack_find_dynamic(ctx: HpackCtx, name: String, val: String, first: i64) -> (i64, bool) {
-        let head1 = al_wrap((hpackctx_head(ctx) - 1));
-        let bp = hpackctx_by_pair(ctx);
+    fn hpack_ensure_indexed(ctx: HpackCtx) -> HpackCtx {
+        if al_truthy(&(hpackctx_indexed(ctx))) {
+            ctx
+        } else {
+            let tail_2 = hpackctx_tail(ctx);
+            let head_2 = hpackctx_head(ctx);
+            let rebuilt = if (tail_2 < head_2) {
+                hpack_reindex(hpackctx_table(ctx), tail_2, head_2, HashMap::new(), HashMap::new())
+            } else {
+                cons(HashMap::new(), HashMap::new())
+            };
+            make_hpackctx(
+                hpackctx_table(ctx),
+                tail_2,
+                head_2,
+                hpackctx_size(ctx),
+                hpackctx_max_size(ctx),
+                hpackctx_proto_max_size(ctx),
+                hpackctx_huff(ctx),
+                hpackctx_pending_upd(ctx),
+                hpackctx_static_names(ctx),
+                head(rebuilt),
+                tail(rebuilt),
+                true
+            )
+        }
+    }
+
+    /// Look up (name, val) or name-only in dynamic reverse maps in O(1), preferring static name index first;
+    /// rebuilds reverse maps once in O(N) on first encoder-side dynamic lookup of a decoder-populated context.
+    // local
+    fn hpack_find_dynamic(ctx: HpackCtx, name: String, val: String, first: i64) -> (i64, bool, HpackCtx) {
+        let ctx1 = hpack_ensure_indexed(ctx);
+        let head1 = al_wrap((hpackctx_head(ctx1) - 1));
+        let bp = hpackctx_by_pair(ctx1);
         let pseq = (if bp.contains_key(name) { al_map_get_or(bp.get(name), val, -1) } else { -1 });
         if (pseq >= 0) {
-            cons(al_wrap((62 + al_wrap((head1 - pseq)))), true)
+            (al_wrap((62 + al_wrap((head1 - pseq)))), true, ctx1)
         } else if (first > 0) {
-            cons(first, None)
+            (first, None, ctx1)
         } else {
-            let nseq = al_map_get_or(hpackctx_by_name(ctx), name, -1);
+            let nseq = al_map_get_or(hpackctx_by_name(ctx1), name, -1);
             if (nseq >= 0) {
-                cons(al_wrap((62 + al_wrap((head1 - nseq)))), None)
+                (al_wrap((62 + al_wrap((head1 - nseq)))), None, ctx1)
             } else {
-                cons(0, None)
+                (0, None, ctx1)
             }
         }
     }
 
-    /// Search static then dynamic table for (name . val) in O(1), returning (cons index exact-match-p).
+    /// Search static then dynamic table for (name . val) in O(1), returning (values index exact-match-p ctx).
     // local
-    fn hpack_find(ctx: HpackCtx, name: String, val: String) -> (i64, bool) {
+    fn hpack_find(ctx: HpackCtx, name: String, val: String) -> (i64, bool, HpackCtx) {
         let first = al_map_get_or(hpackctx_static_names(ctx), name, 0);
         let exact = (if (first == 0) { 0 } else { hpack_static_exact(name, val, first) });
         if (exact > 0) {
-            cons(exact, true)
+            (exact, true, ctx)
         } else {
             hpack_find_dynamic(ctx, name, val, first)
         }
@@ -1263,7 +1326,7 @@ pub mod acr_h2_hpack {
         }
     }
 
-    /// Encode header list sequentially, threading updated HpackCtx.
+    /// Encode header list sequentially, threading updated (and indexed) HpackCtx.
     // local
     fn hpack_encode_loop(ctx: HpackCtx, hdrs: Vec<(String, String)>, use_huffman: bool, acc: Vec<String>) -> (String, HpackCtx) {
         if hdrs.is_none() {
@@ -1272,21 +1335,19 @@ pub mod acr_h2_hpack {
             let h = head(hdrs);
             let name = head(h);
             let val = tail(h);
-            let found = hpack_find(ctx, name, val);
-            let idx = head(found);
-            let exact = tail(found);
             let ht = hpackctx_huff(ctx);
+            let (idx, exact, ctx0): (i64, bool, HpackCtx) = hpack_find(ctx, name, val);
             if al_truthy(&(exact)) {
                 let wire = acr_h2_hpack_int_encode(idx, 128, 7);
-                hpack_encode_loop(ctx, tail(hdrs), use_huffman, cons(wire, acc))
+                hpack_encode_loop(ctx0, tail(hdrs), use_huffman, cons(wire, acc))
             } else if (idx > 0) {
                 let chunks = hpack_encode_str(ht, val, use_huffman, cons(acr_h2_hpack_int_encode(idx, 64, 6), acc));
-                let ctx1 = hpack_insert(ctx, name, val, true);
+                let ctx1 = hpack_insert(ctx0, name, val, true);
                 hpack_encode_loop(ctx1, tail(hdrs), use_huffman, chunks)
             } else {
                 let name_chunks = hpack_encode_str(ht, name, use_huffman, cons(bytes_byte(64), acc));
                 let chunks = hpack_encode_str(ht, val, use_huffman, name_chunks);
-                let ctx1 = hpack_insert(ctx, name, val, true);
+                let ctx1 = hpack_insert(ctx0, name, val, true);
                 hpack_encode_loop(ctx1, tail(hdrs), use_huffman, chunks)
             }
         }
@@ -1309,7 +1370,8 @@ pub mod acr_h2_hpack {
                 -1,
                 hpackctx_static_names(ctx),
                 hpackctx_by_name(ctx),
-                hpackctx_by_pair(ctx)
+                hpackctx_by_pair(ctx),
+                hpackctx_indexed(ctx)
             );
             hpack_encode_loop(ctx1, headers, use_huffman, vec![acr_h2_hpack_int_encode(pend, 32, 5)])
         }

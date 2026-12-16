@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 103 fns, 6 structs | 0 effectful]
+// [Alien pure view (go) | 113 fns, 7 structs | 0 effectful]
 package acr_h3_qpack
 
 // Alien semantics helpers used below
@@ -9,6 +9,7 @@ type AlPair struct {
 
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -1043,7 +1044,195 @@ func makeQpacksecref(ric int64, minRef int64) QpackSecRef {
 	return QpackSecRef{Ric: ric, MinRef: minRef}
 }
 
-// Internal QPACK dynamic table state with O(1) reverse lookup indexes by-name and by-pair.
+// AVL set of live absolute indices for one (name, value) pair, caching subtree max for O(1) newest lookup
+// and supporting O(log d) insert-max, delete-min, and bounded predecessor queries (qpack-table-find-upto).
+type IdxSet interface {
+	isIdxSet()
+}
+
+type IdxEmpty struct{}
+
+func (IdxEmpty) isIdxSet() {}
+
+type IdxNode struct {
+	H int64
+	Val int64
+	Mx int64
+	L IdxSet
+	R IdxSet
+}
+
+func (IdxNode) isIdxSet() {}
+
+// Height of an IdxSet AVL node (0 for empty).
+// local
+func idxsH(s IdxSet) int64 {
+	__xar_m := s
+	if _, ok := __xar_m.(IdxEmpty); ok {
+		return 0
+	}
+	if __xar_v, ok := __xar_m.(IdxNode); ok {
+		h := __xar_v.H
+		_ = h
+		return h
+	}
+	panic("non-exhaustive")
+}
+
+// Maximum absolute index stored in an IdxSet in O(1), or -1 when empty.
+// local
+func idxsMx(s IdxSet) int64 {
+	__xar_m := s
+	if _, ok := __xar_m.(IdxEmpty); ok {
+		return -1
+	}
+	if __xar_v, ok := __xar_m.(IdxNode); ok {
+		mx := __xar_v.Mx
+		_ = mx
+		return mx
+	}
+	panic("non-exhaustive")
+}
+
+// True when an IdxSet holds no live absolute indices.
+// local
+func idxsEmptyP(s IdxSet) bool {
+	__xar_m := s
+	if _, ok := __xar_m.(IdxEmpty); ok {
+		return true
+	}
+	return nil
+}
+
+// Construct an IdxNode from root value v and balanced subtrees l, r.
+// local
+func idxsMk(v int64, l IdxSet, r IdxSet) IdxSet {
+	hl := idxsH(l)
+	hr := idxsH(r)
+	rm := idxsMx(r)
+	return IdxNode{H: alWrap((1 + func() any { if (hl > hr) { return hl }; return hr }())), Val: v, Mx: func() any { if (rm >= 0) { return rm }; return v }(), L: l, R: r}
+}
+
+// Rebalance an AVL node whose right subtree is at most 2 taller than left (covers insert-max and delete-min).
+// local
+func idxsBalR(v int64, l IdxSet, r IdxSet) IdxSet {
+	if (alWrap((idxsH(r) - idxsH(l))) <= 1) {
+		return idxsMk(v, l, r)
+	} else {
+		__xar_m := r
+		if _, ok := __xar_m.(IdxEmpty); ok {
+			return idxsMk(v, l, r)
+		}
+		if __xar_v, ok := __xar_m.(IdxNode); ok {
+			rv := __xar_v.Val
+			_ = rv
+			rl := __xar_v.L
+			_ = rl
+			rr := __xar_v.R
+			_ = rr
+			if (idxsH(rl) <= idxsH(rr)) {
+				return idxsMk(rv, idxsMk(v, l, rl), rr)
+			} else {
+				__xar_m_2 := rl
+				if _, ok := __xar_m_2.(IdxEmpty); ok {
+					return idxsMk(rv, idxsMk(v, l, rl), rr)
+				}
+				if __xar_v_2, ok := __xar_m_2.(IdxNode); ok {
+					rlv := __xar_v_2.Val
+					_ = rlv
+					rll := __xar_v_2.L
+					_ = rll
+					rlr := __xar_v_2.R
+					_ = rlr
+					return idxsMk(rlv, idxsMk(v, l, rll), idxsMk(rv, rlr, rr))
+				}
+				panic("non-exhaustive")
+			}
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Insert x strictly greater than all keys in s in O(log d) (O(1) on empty).
+// local
+func idxsInsMax(s IdxSet, x int64) IdxSet {
+	__xar_m := s
+	if _, ok := __xar_m.(IdxEmpty); ok {
+		return IdxNode{H: 1, Val: x, Mx: x, L: IdxEmpty{}, R: IdxEmpty{}}
+	}
+	if __xar_v, ok := __xar_m.(IdxNode); ok {
+		v := __xar_v.Val
+		_ = v
+		l := __xar_v.L
+		_ = l
+		r := __xar_v.R
+		_ = r
+		return idxsBalR(v, l, idxsInsMax(r, x))
+	}
+	panic("non-exhaustive")
+}
+
+// Delete the minimum key from s when it equals abs in O(log d) (O(1) on singleton).
+// local
+func idxsDelMinEq(s IdxSet, abs int64) IdxSet {
+	__xar_m := s
+	if _, ok := __xar_m.(IdxEmpty); ok {
+		return IdxEmpty{}
+	}
+	if __xar_v, ok := __xar_m.(IdxNode); ok {
+		if func() bool { _, ok := __xar_v.L.(IdxEmpty); return ok }() {
+			v := __xar_v.Val
+			_ = v
+			r := __xar_v.R
+			_ = r
+			if (v == abs) {
+				return r
+			} else {
+				return s
+			}
+		}
+	}
+	if __xar_v, ok := __xar_m.(IdxNode); ok {
+		v := __xar_v.Val
+		_ = v
+		l := __xar_v.L
+		_ = l
+		r := __xar_v.R
+		_ = r
+		return idxsBalR(v, idxsDelMinEq(l, abs), r)
+	}
+	panic("non-exhaustive")
+}
+
+// Largest key <= max-ref in s, or best (-1 initially), in O(log d) worst case and O(1) when mx <= max-ref.
+// local
+func idxsPred(s IdxSet, maxRef int64, best int64) int64 {
+	__xar_m := s
+	if _, ok := __xar_m.(IdxEmpty); ok {
+		return best
+	}
+	if __xar_v, ok := __xar_m.(IdxNode); ok {
+		v := __xar_v.Val
+		_ = v
+		mx := __xar_v.Mx
+		_ = mx
+		l := __xar_v.L
+		_ = l
+		r := __xar_v.R
+		_ = r
+		if (mx <= maxRef) {
+			return mx
+		} else if (v <= maxRef) {
+			return idxsPred(r, maxRef, v)
+		} else {
+			return idxsPred(l, maxRef, best)
+		}
+	}
+	panic("non-exhaustive")
+}
+
+// Internal QPACK dynamic table state with O(1)/O(log d) reverse lookup indexes by-name and by-pair
+// (indexed starts nil so decoder-only tables pay zero map cost; once t, all inserts maintain maps incrementally).
 type QpackTableRaw struct {
 	MaxCap int64
 	PeerMaxCap int64
@@ -1058,32 +1247,47 @@ type QpackTableRaw struct {
 	UnackedCount int64
 	Huff huff.Hufftable
 	ByName map[string]int64
-	ByPair map[string]map[string]int64
+	ByPair map[string]map[string]IdxSet
+	Indexed bool
 }
 
-func makeQpacktableraw(maxCap int64, peerMaxCap int64, cap int64, size int64, insertCount int64, droppedCount int64, knownReceived int64, maxBlocked int64, entries map[int64]QpackEntry, unacked map[int64][]QpackSecRef, unackedCount int64, huff huff.Hufftable, byName map[string]int64, byPair map[string]map[string]int64) QpackTableRaw {
-	return QpackTableRaw{MaxCap: maxCap, PeerMaxCap: peerMaxCap, Cap: cap, Size: size, InsertCount: insertCount, DroppedCount: droppedCount, KnownReceived: knownReceived, MaxBlocked: maxBlocked, Entries: entries, Unacked: unacked, UnackedCount: unackedCount, Huff: huff, ByName: byName, ByPair: byPair}
+func makeQpacktableraw(maxCap int64, peerMaxCap int64, cap int64, size int64, insertCount int64, droppedCount int64, knownReceived int64, maxBlocked int64, entries map[int64]QpackEntry, unacked map[int64][]QpackSecRef, unackedCount int64, huff huff.Hufftable, byName map[string]int64, byPair map[string]map[string]IdxSet, indexed bool) QpackTableRaw {
+	return QpackTableRaw{MaxCap: maxCap, PeerMaxCap: peerMaxCap, Cap: cap, Size: size, InsertCount: insertCount, DroppedCount: droppedCount, KnownReceived: knownReceived, MaxBlocked: maxBlocked, Entries: entries, Unacked: unacked, UnackedCount: unackedCount, Huff: huff, ByName: byName, ByPair: byPair, Indexed: indexed}
 }
 
 // Public QPACK dynamic table type alias preserving the 12-argument make-qpacktable and accessor API.
 type QpackTable = QpackTableRaw
 
-// Populate reverse lookup maps from an initial entries map in ascending abs-idx order.
+// Insert abs (strictly greater than existing live indices) for (name, val) into by-pair.
 // local
-func indexEntriesLoop(entries map[int64]QpackEntry, ks []int64, bn map[string]int64, bp map[string]map[string]int64) struct{ Head map[string]int64; Tail map[string]map[string]int64 } {
-	if (ks == nil) {
-		return struct{ Head map[string]int64; Tail map[string]map[string]int64 }{Head: bn, Tail: bp}
+func qpackIndexPair(bp map[string]map[string]IdxSet, name string, val string, abs int64) map[string]map[string]IdxSet {
+	vm := func() any { if alHas(bp, name) { return bp[name] }; return map[any]any{} }()
+	s0 := func() any { if alHas(vm, val) { return alGet(vm, val) }; return IdxEmpty{} }()
+	return alNarrow[map[string]map[string]IdxSet](alPut(bp, name, alPut(vm, val, idxsInsMax(s0, abs))))
+}
+
+// Populate reverse lookup maps across contiguous live range [abs..ic) in ascending order in O(N) (no key sort).
+// local
+func qpackReindexRange(entries map[int64]QpackEntry, abs int64, ic int64, bn map[string]int64, bp map[string]map[string]IdxSet) struct{ Head map[string]int64; Tail map[string]map[string]IdxSet } {
+	if (abs >= ic) {
+		return struct{ Head map[string]int64; Tail map[string]map[string]IdxSet }{Head: bn, Tail: bp}
+	} else if (!(alHas(entries, abs))) {
+		return qpackReindexRange(entries, alWrap((abs + 1)), ic, bn, bp)
 	} else {
-		k := alHead(ks)
-		e := entries[k]
+		e := entries[abs]
 		nm := qpackentryName(e)
 		vl := qpackentryValue(e)
-		vm := func() any { if alHas(bp, nm) { return bp[nm] }; return map[any]any{} }()
-		return indexEntriesLoop(entries, alTail(ks), alPut(bn, nm, k), alPut(bp, nm, alPut(vm, vl, k)))
+		return qpackReindexRange(
+			entries,
+			alWrap((abs + 1)),
+			ic,
+			alPut(bn, nm, abs),
+			qpackIndexPair(bp, nm, vl, abs),
+		)
 	}
 }
 
-// Construct a QpackTable from its 12 public fields, building reverse maps if entries is non-empty.
+// Construct a QpackTable from its 12 public fields, building reverse maps across [dropped-count..insert-count).
 func makeQpacktable(maxCap int64, peerMaxCap int64, cap_2 int64, size int64, insertCount int64, droppedCount int64, knownReceived int64, maxBlocked int64, entries map[int64]QpackEntry, unacked map[int64][]QpackSecRef, unackedCount int64, huff huff.Hufftable) QpackTable {
 	if (alLen(entries) == 0) {
 		return makeQpacktableraw(
@@ -1101,9 +1305,12 @@ func makeQpacktable(maxCap int64, peerMaxCap int64, cap_2 int64, size int64, ins
 			huff,
 			map[any]any{},
 			map[any]any{},
+			nil,
 		)
-	} else {
-		idx := indexEntriesLoop(entries, mapKeys(entries), map[any]any{}, map[any]any{})
+	} else if ((droppedCount >= 0) &&
+		(insertCount >= droppedCount) &&
+		(alLen(entries) == alWrap((insertCount - droppedCount)))) {
+		idx := qpackReindexRange(entries, droppedCount, insertCount, map[any]any{}, map[any]any{})
 		return makeQpacktableraw(
 			maxCap,
 			peerMaxCap,
@@ -1119,6 +1326,25 @@ func makeQpacktable(maxCap int64, peerMaxCap int64, cap_2 int64, size int64, ins
 			huff,
 			alHead(idx),
 			alTail(idx),
+			true,
+		)
+	} else {
+		return makeQpacktableraw(
+			maxCap,
+			peerMaxCap,
+			cap_2,
+			size,
+			insertCount,
+			droppedCount,
+			knownReceived,
+			maxBlocked,
+			entries,
+			unacked,
+			unackedCount,
+			huff,
+			map[any]any{},
+			map[any]any{},
+			nil,
 		)
 	}
 }
@@ -1276,6 +1502,7 @@ func qpackTableNew(maxCap int64, maxBlocked int64) QpackTable {
 		huff.acrHuffBuildTable(),
 		map[any]any{},
 		map[any]any{},
+		nil,
 	)
 }
 
@@ -1312,6 +1539,7 @@ func qpackTableNewEncoder(peerMaxCap int64, effCap int64, maxBlocked int64) *Qpa
 			huff.acrHuffBuildTable(),
 			map[any]any{},
 			map[any]any{},
+			nil,
 		)
 	}
 }
@@ -1334,21 +1562,22 @@ func tableConsistentP(t QpackTable) bool {
 		(alLen(qpacktableEntries(t)) == alWrap((ic - dr))))
 }
 
-// Remove abs from by-pair when it is still the newest index for (name, value).
+// Remove evicted abs from by-pair (abs is always the minimum live index in its IdxSet).
 // local
-func qpackUnindexPair(bp map[string]map[string]int64, name string, val string, abs int64) map[string]map[string]int64 {
+func qpackUnindexPair(bp map[string]map[string]IdxSet, name string, val string, abs int64) map[string]map[string]IdxSet {
 	if (!(alHas(bp, name))) {
 		return bp
 	} else {
 		vm := bp[name]
-		if (!(alMapGetOr(vm, val, -1) == abs)) {
+		if (!(alHas(vm, val))) {
 			return bp
 		} else {
-			vm1 := alDel(vm, val)
+			s1 := idxsDelMinEq(alGet(vm, val), abs)
+			vm1 := func() any { if alTruthy(idxsEmptyP(s1)) { return alDel(vm, val) }; return alPut(vm, val, s1) }()
 			if (alLen(vm1) == 0) {
-				return alNarrow[map[string]map[string]int64](alDel(bp, name))
+				return alNarrow[map[string]map[string]IdxSet](alDel(bp, name))
 			} else {
-				return alNarrow[map[string]map[string]int64](alPut(bp, name, vm1))
+				return alNarrow[map[string]map[string]IdxSet](alPut(bp, name, vm1))
 			}
 		}
 	}
@@ -1356,7 +1585,7 @@ func qpackUnindexPair(bp map[string]map[string]int64, name string, val string, a
 
 // Evict oldest entries (lowest absolute indices) until current size <= target-size, keeping reverse maps synced.
 // local
-func evictLoop(entries map[int64]QpackEntry, bn map[string]int64, bp map[string]map[string]int64, size int64, dropped int64, ic int64, target int64) (map[int64]QpackEntry, map[string]int64, map[string]map[string]int64, int64, int64) {
+func evictLoop(entries map[int64]QpackEntry, bn map[string]int64, bp map[string]map[string]IdxSet, size int64, dropped int64, ic int64, target int64) (map[int64]QpackEntry, map[string]int64, map[string]map[string]IdxSet, int64, int64) {
 	if ((size <= target) || (dropped >= ic)) {
 		return entries, bn, bp, func() any { if (size < 0) { return 0 }; return size }(), dropped
 	} else if (!(alHas(entries, dropped))) {
@@ -1380,35 +1609,89 @@ func evictLoop(entries map[int64]QpackEntry, bn map[string]int64, bp map[string]
 	}
 }
 
+// Rebuild reverse maps once in O(N) when encoder-side lookup/encoding touches an unindexed decoder table.
+// local
+func qpackEnsureIndexed(tbl QpackTable) QpackTable {
+	if (alTruthy(qpacktablerawIndexed(tbl)) || (!alTruthy(tableConsistentP(tbl)))) {
+		return tbl
+	} else if (qpacktableDroppedCount(tbl) >= qpacktableInsertCount(tbl)) {
+		return makeQpacktableraw(
+			qpacktableMaxCap(tbl),
+			qpacktablePeerMaxCap(tbl),
+			qpacktableCap(tbl),
+			qpacktableSize(tbl),
+			qpacktableInsertCount(tbl),
+			qpacktableDroppedCount(tbl),
+			qpacktableKnownReceived(tbl),
+			qpacktableMaxBlocked(tbl),
+			qpacktableEntries(tbl),
+			qpacktableUnacked(tbl),
+			qpacktableUnackedCount(tbl),
+			qpacktableHuff(tbl),
+			map[any]any{},
+			map[any]any{},
+			true,
+		)
+	} else {
+		idx := qpackReindexRange(
+			qpacktableEntries(tbl),
+			qpacktableDroppedCount(tbl),
+			qpacktableInsertCount(tbl),
+			map[any]any{},
+			map[any]any{},
+		)
+		return makeQpacktableraw(
+			qpacktableMaxCap(tbl),
+			qpacktablePeerMaxCap(tbl),
+			qpacktableCap(tbl),
+			qpacktableSize(tbl),
+			qpacktableInsertCount(tbl),
+			qpacktableDroppedCount(tbl),
+			qpacktableKnownReceived(tbl),
+			qpacktableMaxBlocked(tbl),
+			qpacktableEntries(tbl),
+			qpacktableUnacked(tbl),
+			qpacktableUnackedCount(tbl),
+			qpacktableHuff(tbl),
+			alHead(idx),
+			alTail(idx),
+			true,
+		)
+	}
+}
+
 // Set active dynamic table capacity (0 <= new-cap <= max-cap), evicting oldest entries as needed.
-func qpackTableSetCap(t QpackTable, newCap int64) *QpackTable {
-	if ((!alTruthy(tableConsistentP(t))) || (newCap < 0) || (newCap > qpacktableMaxCap(t))) {
+func qpackTableSetCap(tbl QpackTable, newCap int64) *QpackTable {
+	if ((!alTruthy(tableConsistentP(tbl))) || (newCap < 0) || (newCap > qpacktableMaxCap(tbl))) {
 		return nil
 	} else {
+		ic := qpacktableInsertCount(tbl)
 		ents, bn, bp, nsz, ndr := evictLoop(
-	qpacktableEntries(t),
-	qpacktablerawByName(t),
-	qpacktablerawByPair(t),
-	qpacktableSize(t),
-	qpacktableDroppedCount(t),
-	qpacktableInsertCount(t),
+	qpacktableEntries(tbl),
+	qpacktablerawByName(tbl),
+	qpacktablerawByPair(tbl),
+	qpacktableSize(tbl),
+	qpacktableDroppedCount(tbl),
+	ic,
 	newCap,
 )
+		empty := (ndr >= ic)
 		return makeQpacktableraw(
-			qpacktableMaxCap(t),
-			qpacktablePeerMaxCap(t),
+			qpacktableMaxCap(tbl),
+			qpacktablePeerMaxCap(tbl),
 			newCap,
 			nsz,
-			qpacktableInsertCount(t),
+			ic,
 			ndr,
-			qpacktableKnownReceived(t),
-			qpacktableMaxBlocked(t),
+			qpacktableKnownReceived(tbl),
+			qpacktableMaxBlocked(tbl),
 			ents,
-			qpacktableUnacked(t),
-			qpacktableUnackedCount(t),
-			qpacktableHuff(t),
-			bn,
-			bp,
+			qpacktableUnacked(tbl),
+			qpacktableUnackedCount(tbl),
+			qpacktableHuff(tbl),
+			func() any { if alTruthy(empty) { return map[any]any{} }; return bn }(),
+			func() any { if alTruthy(empty) { return map[any]any{} }; return bp }(),
+			qpacktablerawIndexed(tbl),
 		)
 	}
 }
@@ -1418,7 +1701,8 @@ func qpackTableInsert(tb QpackTable, name string, value string) *QpackTable {
 	return qpackTableInsertX(tb, name, value, true)
 }
 
-// qpack-table-insert maintaining the encoder-only reverse maps when idx (decoder-side inserts skip them).
+// qpack-table-insert maintaining reverse maps when idx or already indexed; fresh decoder-only tables
+// stay unindexed at zero map cost, while already-indexed tables update incrementally in O(log d).
 // local
 func qpackTableInsertX(t QpackTable, name string, value string, idx bool) *QpackTable {
 	if (!alTruthy(tableConsistentP(t))) {
@@ -1430,17 +1714,23 @@ func qpackTableInsertX(t QpackTable, name string, value string, idx bool) *Qpack
 			return nil
 		} else {
 			ic := qpacktableInsertCount(t)
+			wasIdx := qpacktablerawIndexed(t)
+			maint := alOr(idx, func() any { return wasIdx })
 			ents, bn, bp, nsz, ndr := evictLoop(
 	qpacktableEntries(t),
-	qpacktablerawByName(t),
-	qpacktablerawByPair(t),
+	func() any { if alTruthy(wasIdx) { return qpacktablerawByName(t) }; return map[any]any{} }(),
+	func() any { if alTruthy(wasIdx) { return qpacktablerawByPair(t) }; return map[any]any{} }(),
 	qpacktableSize(t),
 	qpacktableDroppedCount(t),
 	ic,
 	alWrap((cap_2 - esz)),
 )
 			ent := makeQpackentry(ic, name, value, esz)
-			bp1 := func() any { if alTruthy(idx) { return alPut(bp, name, alPut(func() any { if alHas(bp, name) { return alGet(bp, name) }; return map[any]any{} }(), value, ic)) }; return bp }()
+			rebuilt := func() any { if (alTruthy(idx) && (!alTruthy(wasIdx)) && (ndr < ic)) { return qpackReindexRange(ents, ndr, ic, map[any]any{}, map[any]any{}) }; return alCons(bn, bp) }()
+			bn0 := alHead(rebuilt)
+			bp0 := alTail(rebuilt)
+			bn1 := func() any { if alTruthy(maint) { return alPut(bn0, name, ic) }; return map[any]any{} }()
+			bp1 := func() any { if alTruthy(maint) { return qpackIndexPair(bp0, name, value, ic) }; return map[any]any{} }()
 			return makeQpacktableraw(
 				qpacktableMaxCap(t),
 				qpacktablePeerMaxCap(t),
@@ -1454,8 +1744,9 @@ func qpackTableInsertX(t QpackTable, name string, value string, idx bool) *Qpack
 				qpacktableUnacked(t),
 				qpacktableUnackedCount(t),
 				qpacktableHuff(t),
-				func() any { if alTruthy(idx) { return alPut(bn, name, ic) }; return bn }(),
+				bn1,
 				bp1,
+				maint,
 			)
 		}
 	}
@@ -1488,14 +1779,14 @@ func dynFindLoop(entries map[int64]QpackEntry, abs int64, dropped int64, name st
 	}
 }
 
-// Find the newest live dynamic table entry matching name (and value when want-value) in O(1), or -1; a table
-// filled only by decoder-side inserts carries no reverse maps and falls back to the newest-first scan.
+// Find the newest live dynamic table entry matching name (and value when want-value) in O(1), or -1;
+// tables with unindexed decoder-side inserts fall back to the newest-first scan.
 func qpackTableFind(t QpackTable, name string, value string, wantValue bool) int64 {
 	if (!alTruthy(tableConsistentP(t))) {
 		return -1
 	} else {
 		abs := func() any {
-			if ((alLen(qpacktablerawByName(t)) == 0) && (alLen(qpacktableEntries(t)) > 0)) {
+			if (!alTruthy(qpacktablerawIndexed(t))) {
 				return dynFindLoop(
 					qpacktableEntries(t),
 					alWrap((qpacktableInsertCount(t) - 1)),
@@ -1506,10 +1797,15 @@ func qpackTableFind(t QpackTable, name string, value string, wantValue bool) int
 				)
 			} else if alTruthy(wantValue) {
 				bp := qpacktablerawByPair(t)
-				if alHas(bp, name) {
-					return alMapGetOr(alGet(bp, name), value, -1)
-				} else {
+				if (!(alHas(bp, name))) {
 					return -1
+				} else {
+					vm := alGet(bp, name)
+					if alHas(vm, value) {
+						return idxsMx(alGet(vm, value))
+					} else {
+						return -1
+					}
 				}
 			} else if alTruthy(else_) {
 				return alMapGetOr(qpacktablerawByName(t), name, -1)
@@ -1525,21 +1821,31 @@ func qpackTableFind(t QpackTable, name string, value string, wantValue bool) int
 	}
 }
 
-// Find the newest live dynamic entry <= max-ref matching (name, value), using O(1) by-pair fast path.
+// Find the newest live dynamic entry <= max-ref matching (name, value) in O(log d) (O(1) when newest <= max-ref)
+// via the per-pair IdxSet predecessor tree, never scanning unrelated entries on indexed tables.
 // local
 func qpackTableFindUpto(tbl QpackTable, maxRef int64, name string, value string) int64 {
 	dropped := qpacktableDroppedCount(tbl)
-	if (maxRef < dropped) {
+	if ((!alTruthy(tableConsistentP(tbl))) || (maxRef < dropped)) {
 		return -1
+	} else if (!alTruthy(qpacktablerawIndexed(tbl))) {
+		return dynFindLoop(qpacktableEntries(tbl), maxRef, dropped, name, value, true)
 	} else {
 		bp := qpacktablerawByPair(tbl)
-		abs := func() any { if alHas(bp, name) { return alMapGetOr(alGet(bp, name), value, -1) }; return -1 }()
-		if (abs < dropped) {
+		if (!(alHas(bp, name))) {
 			return -1
-		} else if (abs <= maxRef) {
-			return abs
 		} else {
-			return dynFindLoop(qpacktableEntries(tbl), maxRef, dropped, name, value, true)
+			vm := alGet(bp, name)
+			if (!(alHas(vm, value))) {
+				return -1
+			} else {
+				abs := idxsPred(alGet(vm, value), maxRef, -1)
+				if ((abs >= dropped) && (abs <= maxRef)) {
+					return abs
+				} else {
+					return -1
+				}
+			}
 		}
 	}
 }
@@ -2381,20 +2687,21 @@ func encFieldDyn(tbl QpackTable, base int64, name string, value string, useHuff 
 		if (sexact >= 0) {
 			return struct{ Head QpackTable; Tail struct{ Head string; Tail struct{ Head string; Tail struct{ Head int64; Tail int64 } } } }{Head: tbl, Tail: alCons("", alCons(qpackEncodeInt(192, 6, sexact), mm))}
 		} else {
-			maxRef := func() any { if alTruthy(canBlock) { return alWrap((qpacktableInsertCount(tbl) - 1)) }; return alWrap((qpacktableKnownReceived(tbl) - 1)) }()
-			dexact := qpackTableFindUpto(tbl, maxRef, name, value)
+			tbl1 := qpackEnsureIndexed(tbl)
+			maxRef := func() any { if alTruthy(canBlock) { return alWrap((qpacktableInsertCount(tbl1) - 1)) }; return alWrap((qpacktableKnownReceived(tbl1) - 1)) }()
+			dexact := qpackTableFindUpto(tbl1, maxRef, name, value)
 			if (dexact >= 0) {
 				line := func() any { if (dexact < base) { return qpackEncodeInt(128, 6, alWrap((alWrap((base - 1)) - dexact))) }; return qpackEncodeInt(16, 4, alWrap((dexact - base))) }()
 				nmax := func() any { if (dexact > maxAbs) { return dexact }; return maxAbs }()
 				nmin := func() any { if ((minAbs < 0) || (dexact < minAbs)) { return dexact }; return minAbs }()
-				return struct{ Head QpackTable; Tail struct{ Head string; Tail struct{ Head string; Tail struct{ Head int64; Tail int64 } } } }{Head: tbl, Tail: alCons("", alCons(line, alCons(nmax, nmin)))}
+				return struct{ Head QpackTable; Tail struct{ Head string; Tail struct{ Head string; Tail struct{ Head int64; Tail int64 } } } }{Head: tbl1, Tail: alCons("", alCons(line, alCons(nmax, nmin)))}
 			} else {
 				esz := qpackEntrySize(name, value)
-				cap_2 := qpacktableCap(tbl)
+				cap_2 := qpacktableCap(tbl1)
 				sni := qpackStaticFind(name, "", nil)
 				lit := encLitField(sni, name, value, useHuff, ht)
-				already := ((!alTruthy(canBlock)) && (qpackTableFind(tbl, name, value, true) >= 0))
-				evLim := safeEvictLimit(tbl, minAbs)
+				already := ((!alTruthy(canBlock)) && (qpackTableFind(tbl1, name, value, true) >= 0))
+				evLim := safeEvictLimit(tbl1, minAbs)
 				safeIns := alAnd(
 					(!alTruthy(already)),
 					func() any {
@@ -2405,9 +2712,9 @@ func encFieldDyn(tbl QpackTable, base int64, name string, value string, useHuff 
 									(esz <= cap_2),
 									func() any {
 										return canEvictTo(
-											qpacktableEntries(tbl),
-											qpacktableSize(tbl),
-											qpacktableDroppedCount(tbl),
+											qpacktableEntries(tbl1),
+											qpacktableSize(tbl1),
+											qpacktableDroppedCount(tbl1),
 											evLim,
 											alWrap((cap_2 - esz)),
 										)
@@ -2418,16 +2725,16 @@ func encFieldDyn(tbl QpackTable, base int64, name string, value string, useHuff 
 					},
 				)
 				if (!alTruthy(safeIns)) {
-					return struct{ Head QpackTable; Tail struct{ Head string; Tail struct{ Head string; Tail struct{ Head int64; Tail int64 } } } }{Head: tbl, Tail: alCons("", alCons(lit, mm))}
+					return struct{ Head QpackTable; Tail struct{ Head string; Tail struct{ Head string; Tail struct{ Head int64; Tail int64 } } } }{Head: tbl1, Tail: alCons("", alCons(lit, mm))}
 				} else {
-					dni := func() any { if (sni >= 0) { return -1 }; return qpackTableFind(tbl, name, "", nil) }()
+					dni := func() any { if (sni >= 0) { return -1 }; return qpackTableFind(tbl1, name, "", nil) }()
 					inst := func() any {
 						if (sni >= 0) {
 							return qpackEncInsertNameRef(true, sni, value, useHuff, ht)
 						} else if (dni >= 0) {
 							return qpackEncInsertNameRef(
 								nil,
-								alWrap((alWrap((qpacktableInsertCount(tbl) - 1)) - dni)),
+								alWrap((alWrap((qpacktableInsertCount(tbl1) - 1)) - dni)),
 								value,
 								useHuff,
 								ht,
@@ -2436,9 +2743,9 @@ func encFieldDyn(tbl QpackTable, base int64, name string, value string, useHuff 
 							return qpackEncInsertLiteral(name, value, useHuff, ht)
 						}
 					}()
-					t2 := qpackTableInsert(tbl, name, value)
+					t2 := qpackTableInsert(tbl1, name, value)
 					if (t2 == nil) {
-						return struct{ Head QpackTable; Tail struct{ Head string; Tail struct{ Head string; Tail struct{ Head int64; Tail int64 } } } }{Head: tbl, Tail: alCons("", alCons(lit, mm))}
+						return struct{ Head QpackTable; Tail struct{ Head string; Tail struct{ Head string; Tail struct{ Head int64; Tail int64 } } } }{Head: tbl1, Tail: alCons("", alCons(lit, mm))}
 					} else if (!alTruthy(canBlock)) {
 						return struct{ Head QpackTable; Tail struct{ Head string; Tail struct{ Head string; Tail struct{ Head int64; Tail int64 } } } }{Head: t2, Tail: alCons(inst, alCons(lit, mm))}
 					} else {

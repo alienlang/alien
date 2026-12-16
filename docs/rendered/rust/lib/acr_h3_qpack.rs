@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 103 fns, 6 structs | 0 effectful]
+// [Alien pure view (rust) | 113 fns, 7 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1059,7 +1059,156 @@ pub mod acr_h3_qpack {
         QpackSecRef { ric, min_ref }
     }
 
-    /// Internal QPACK dynamic table state with O(1) reverse lookup indexes by-name and by-pair.
+    /// AVL set of live absolute indices for one (name, value) pair, caching subtree max for O(1) newest lookup
+    /// and supporting O(log d) insert-max, delete-min, and bounded predecessor queries (qpack-table-find-upto).
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum IdxSet {
+        IdxEmpty,
+        IdxNode(i64, i64, i64, Box<IdxSet>, Box<IdxSet>),
+    }
+
+    /// Height of an IdxSet AVL node (0 for empty).
+    // local
+    fn idxs_h(s: IdxSet) -> i64 {
+        match s {
+            acr_h3_qpack::IdxSet::IdxEmpty => {
+                0
+            }
+            acr_h3_qpack::IdxSet::IdxNode(h, _, _, _, _) => {
+                h
+            }
+        }
+    }
+
+    /// Maximum absolute index stored in an IdxSet in O(1), or -1 when empty.
+    // local
+    fn idxs_mx(s: IdxSet) -> i64 {
+        match s {
+            acr_h3_qpack::IdxSet::IdxEmpty => {
+                -1
+            }
+            acr_h3_qpack::IdxSet::IdxNode(_, _, mx, _, _) => {
+                mx
+            }
+        }
+    }
+
+    /// True when an IdxSet holds no live absolute indices.
+    // local
+    fn idxs_empty_p(s: IdxSet) -> bool {
+        match s {
+            acr_h3_qpack::IdxSet::IdxEmpty => {
+                true
+            }
+            _ => {
+                None
+            }
+        }
+    }
+
+    /// Construct an IdxNode from root value v and balanced subtrees l, r.
+    // local
+    fn idxs_mk(v: i64, l: IdxSet, r: IdxSet) -> IdxSet {
+        let hl = idxs_h(l);
+        let hr = idxs_h(r);
+        let rm = idxs_mx(r);
+        acr_h3_qpack::IdxSet::IdxNode(
+            al_wrap((1 + (if (hl > hr) { hl } else { hr }))),
+            v,
+            (if (rm >= 0) { rm } else { v }),
+            Box::new(l),
+            Box::new(r)
+        )
+    }
+
+    /// Rebalance an AVL node whose right subtree is at most 2 taller than left (covers insert-max and delete-min).
+    // local
+    fn idxs_bal_r(v: i64, l: IdxSet, r: IdxSet) -> IdxSet {
+        if (al_wrap((idxs_h(r) - idxs_h(l))) <= 1) {
+            idxs_mk(v, l, r)
+        } else {
+            match r {
+                acr_h3_qpack::IdxSet::IdxEmpty => {
+                    idxs_mk(v, l, r)
+                }
+                acr_h3_qpack::IdxSet::IdxNode(_, rv, _, rl, rr) => {
+                    if (idxs_h(rl) <= idxs_h(rr)) {
+                        idxs_mk(rv, idxs_mk(v, l, rl), rr)
+                    } else {
+                        match rl {
+                            acr_h3_qpack::IdxSet::IdxEmpty => {
+                                idxs_mk(rv, idxs_mk(v, l, rl), rr)
+                            }
+                            acr_h3_qpack::IdxSet::IdxNode(_, rlv, _, rll, rlr) => {
+                                idxs_mk(rlv, idxs_mk(v, l, rll), idxs_mk(rv, rlr, rr))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Insert x strictly greater than all keys in s in O(log d) (O(1) on empty).
+    // local
+    fn idxs_ins_max(s: IdxSet, x: i64) -> IdxSet {
+        match s {
+            acr_h3_qpack::IdxSet::IdxEmpty => {
+                acr_h3_qpack::IdxSet::IdxNode(
+                    1,
+                    x,
+                    x,
+                    Box::new(acr_h3_qpack::IdxSet::IdxEmpty),
+                    Box::new(acr_h3_qpack::IdxSet::IdxEmpty)
+                )
+            }
+            acr_h3_qpack::IdxSet::IdxNode(_, v, _, l, r) => {
+                idxs_bal_r(v, l, idxs_ins_max(r, x))
+            }
+        }
+    }
+
+    /// Delete the minimum key from s when it equals abs in O(log d) (O(1) on singleton).
+    // local
+    fn idxs_del_min_eq(s: IdxSet, abs_2: i64) -> IdxSet {
+        match s {
+            acr_h3_qpack::IdxSet::IdxEmpty => {
+                acr_h3_qpack::IdxSet::IdxEmpty
+            }
+            acr_h3_qpack::IdxSet::IdxNode(_, v, _, acr_h3_qpack::IdxSet::IdxEmpty, r) => {
+                if (v == abs_2) {
+                    r
+                } else {
+                    s
+                }
+            }
+            acr_h3_qpack::IdxSet::IdxNode(_, v, _, l, r) => {
+                idxs_bal_r(v, idxs_del_min_eq(l, abs_2), r)
+            }
+        }
+    }
+
+    /// Largest key <= max-ref in s, or best (-1 initially), in O(log d) worst case and O(1) when mx <= max-ref.
+    // local
+    fn idxs_pred(s: IdxSet, max_ref: i64, best: i64) -> i64 {
+        match s {
+            acr_h3_qpack::IdxSet::IdxEmpty => {
+                best
+            }
+            acr_h3_qpack::IdxSet::IdxNode(_, v, mx, l, r) => {
+                if (mx <= max_ref) {
+                    mx
+                } else if (v <= max_ref) {
+                    idxs_pred(r, max_ref, v)
+                } else {
+                    idxs_pred(l, max_ref, best)
+                }
+            }
+        }
+    }
+
+    /// Internal QPACK dynamic table state with O(1)/O(log d) reverse lookup indexes by-name and by-pair
+    /// (indexed starts nil so decoder-only tables pay zero map cost; once t, all inserts maintain maps incrementally).
     pub struct QpackTableRaw {
         pub max_cap: i64,
         pub peer_max_cap: i64,
@@ -1074,32 +1223,41 @@ pub mod acr_h3_qpack {
         pub unacked_count: i64,
         pub huff: huff::Hufftable,
         pub by_name: HashMap<String, i64>,
-        pub by_pair: HashMap<String, HashMap<String, i64>>,
+        pub by_pair: HashMap<String, HashMap<String, IdxSet>>,
+        pub indexed: bool,
     }
 
-    pub fn make_qpacktableraw(max_cap: i64, peer_max_cap: i64, cap: i64, size: i64, insert_count: i64, dropped_count: i64, known_received: i64, max_blocked: i64, entries: HashMap<i64, QpackEntry>, unacked: HashMap<i64, Vec<QpackSecRef>>, unacked_count: i64, huff: huff::Hufftable, by_name: HashMap<String, i64>, by_pair: HashMap<String, HashMap<String, i64>>) -> QpackTableRaw {
-        QpackTableRaw { max_cap, peer_max_cap, cap, size, insert_count, dropped_count, known_received, max_blocked, entries, unacked, unacked_count, huff, by_name, by_pair }
+    pub fn make_qpacktableraw(max_cap: i64, peer_max_cap: i64, cap: i64, size: i64, insert_count: i64, dropped_count: i64, known_received: i64, max_blocked: i64, entries: HashMap<i64, QpackEntry>, unacked: HashMap<i64, Vec<QpackSecRef>>, unacked_count: i64, huff: huff::Hufftable, by_name: HashMap<String, i64>, by_pair: HashMap<String, HashMap<String, IdxSet>>, indexed: bool) -> QpackTableRaw {
+        QpackTableRaw { max_cap, peer_max_cap, cap, size, insert_count, dropped_count, known_received, max_blocked, entries, unacked, unacked_count, huff, by_name, by_pair, indexed }
     }
 
     /// Public QPACK dynamic table type alias preserving the 12-argument make-qpacktable and accessor API.
     pub type QpackTable = QpackTableRaw;
 
-    /// Populate reverse lookup maps from an initial entries map in ascending abs-idx order.
+    /// Insert abs (strictly greater than existing live indices) for (name, val) into by-pair.
     // local
-    fn index_entries_loop(entries: HashMap<i64, QpackEntry>, ks: Vec<i64>, bn: HashMap<String, i64>, bp: HashMap<String, HashMap<String, i64>>) -> (HashMap<String, i64>, HashMap<String, HashMap<String, i64>>) {
-        if ks.is_none() {
+    fn qpack_index_pair(bp: HashMap<String, HashMap<String, IdxSet>>, name: String, val: String, abs_2: i64) -> HashMap<String, HashMap<String, IdxSet>> {
+        let vm = (if bp.contains_key(name) { bp.get(name) } else { HashMap::new() });
+        let s0 = (if vm.contains_key(val) { vm.get(val) } else { acr_h3_qpack::IdxSet::IdxEmpty });
+        map_put(bp, name, map_put(vm, val, idxs_ins_max(s0, abs_2)))
+    }
+
+    /// Populate reverse lookup maps across contiguous live range [abs..ic) in ascending order in O(N) (no key sort).
+    // local
+    fn qpack_reindex_range(entries: HashMap<i64, QpackEntry>, abs_2: i64, ic: i64, bn: HashMap<String, i64>, bp: HashMap<String, HashMap<String, IdxSet>>) -> (HashMap<String, i64>, HashMap<String, HashMap<String, IdxSet>>) {
+        if (abs_2 >= ic) {
             cons(bn, bp)
+        } else if (!entries.contains_key(abs_2)) {
+            qpack_reindex_range(entries, al_wrap((abs_2 + 1)), ic, bn, bp)
         } else {
-            let k = head(ks);
-            let e = entries.get(k);
+            let e = entries.get(abs_2);
             let nm = qpackentry_name(e);
             let vl = qpackentry_value(e);
-            let vm = (if bp.contains_key(nm) { bp.get(nm) } else { HashMap::new() });
-            index_entries_loop(entries, tail(ks), map_put(bn, nm, k), map_put(bp, nm, map_put(vm, vl, k)))
+            qpack_reindex_range(entries, al_wrap((abs_2 + 1)), ic, map_put(bn, nm, abs_2), qpack_index_pair(bp, nm, vl, abs_2))
         }
     }
 
-    /// Construct a QpackTable from its 12 public fields, building reverse maps if entries is non-empty.
+    /// Construct a QpackTable from its 12 public fields, building reverse maps across [dropped-count..insert-count).
     pub fn make_qpacktable(max_cap: i64, peer_max_cap: i64, cap: i64, size: i64, insert_count: i64, dropped_count: i64, known_received: i64, max_blocked: i64, entries: HashMap<i64, QpackEntry>, unacked: HashMap<i64, Vec<QpackSecRef>>, unacked_count: i64, huff: huff::Hufftable) -> QpackTable {
         if (entries.len() == 0) {
             make_qpacktableraw(
@@ -1116,10 +1274,13 @@ pub mod acr_h3_qpack {
                 unacked_count,
                 huff,
                 HashMap::new(),
-                HashMap::new()
+                HashMap::new(),
+                None
             )
-        } else {
-            let idx = index_entries_loop(entries, map_keys(entries), HashMap::new(), HashMap::new());
+        } else if ((dropped_count >= 0) &&
+            (insert_count >= dropped_count) &&
+            (entries.len() == al_wrap((insert_count - dropped_count)))) {
+            let idx = qpack_reindex_range(entries, dropped_count, insert_count, HashMap::new(), HashMap::new());
             make_qpacktableraw(
                 max_cap,
                 peer_max_cap,
@@ -1134,7 +1295,26 @@ pub mod acr_h3_qpack {
                 unacked_count,
                 huff,
                 head(idx),
-                tail(idx)
+                tail(idx),
+                true
+            )
+        } else {
+            make_qpacktableraw(
+                max_cap,
+                peer_max_cap,
+                cap,
+                size,
+                insert_count,
+                dropped_count,
+                known_received,
+                max_blocked,
+                entries,
+                unacked,
+                unacked_count,
+                huff,
+                HashMap::new(),
+                HashMap::new(),
+                None
             )
         }
     }
@@ -1275,7 +1455,8 @@ pub mod acr_h3_qpack {
             0,
             huff::acr_huff_build_table(),
             HashMap::new(),
-            HashMap::new()
+            HashMap::new(),
+            None
         )
     }
 
@@ -1303,7 +1484,8 @@ pub mod acr_h3_qpack {
                 0,
                 huff::acr_huff_build_table(),
                 HashMap::new(),
-                HashMap::new()
+                HashMap::new(),
+                None
             )
         }
     }
@@ -1334,17 +1516,18 @@ pub mod acr_h3_qpack {
         )
     }
 
-    /// Remove abs from by-pair when it is still the newest index for (name, value).
+    /// Remove evicted abs from by-pair (abs is always the minimum live index in its IdxSet).
     // local
-    fn qpack_unindex_pair(bp: HashMap<String, HashMap<String, i64>>, name: String, val: String, abs_2: i64) -> HashMap<String, HashMap<String, i64>> {
+    fn qpack_unindex_pair(bp: HashMap<String, HashMap<String, IdxSet>>, name: String, val: String, abs_2: i64) -> HashMap<String, HashMap<String, IdxSet>> {
         if (!bp.contains_key(name)) {
             bp
         } else {
             let vm = bp.get(name);
-            if (!(al_map_get_or(vm, val, -1) == abs_2)) {
+            if (!vm.contains_key(val)) {
                 bp
             } else {
-                let vm1 = map_del(vm, val);
+                let s1 = idxs_del_min_eq(vm.get(val), abs_2);
+                let vm1 = (if al_truthy(&(idxs_empty_p(s1))) { map_del(vm, val) } else { map_put(vm, val, s1) });
                 if (vm1.len() == 0) {
                     map_del(bp, name)
                 } else {
@@ -1356,7 +1539,7 @@ pub mod acr_h3_qpack {
 
     /// Evict oldest entries (lowest absolute indices) until current size <= target-size, keeping reverse maps synced.
     // local
-    fn evict_loop(entries: HashMap<i64, QpackEntry>, bn: HashMap<String, i64>, bp: HashMap<String, HashMap<String, i64>>, size: i64, dropped: i64, ic: i64, target: i64) -> (HashMap<i64, QpackEntry>, HashMap<String, i64>, HashMap<String, HashMap<String, i64>>, i64, i64) {
+    fn evict_loop(entries: HashMap<i64, QpackEntry>, bn: HashMap<String, i64>, bp: HashMap<String, HashMap<String, IdxSet>>, size: i64, dropped: i64, ic: i64, target: i64) -> (HashMap<i64, QpackEntry>, HashMap<String, i64>, HashMap<String, HashMap<String, IdxSet>>, i64, i64) {
         if ((size <= target) || (dropped >= ic)) {
             (entries, bn, bp, (if (size < 0) { 0 } else { size }), dropped)
         } else if (!entries.contains_key(dropped)) {
@@ -1372,27 +1555,77 @@ pub mod acr_h3_qpack {
         }
     }
 
+    /// Rebuild reverse maps once in O(N) when encoder-side lookup/encoding touches an unindexed decoder table.
+    // local
+    fn qpack_ensure_indexed(tbl: QpackTable) -> QpackTable {
+        if (al_truthy(&(qpacktableraw_indexed(tbl))) || (!al_truthy(&(table_consistent_p(tbl))))) {
+            tbl
+        } else if (qpacktable_dropped_count(tbl) >= qpacktable_insert_count(tbl)) {
+            make_qpacktableraw(
+                qpacktable_max_cap(tbl),
+                qpacktable_peer_max_cap(tbl),
+                qpacktable_cap(tbl),
+                qpacktable_size(tbl),
+                qpacktable_insert_count(tbl),
+                qpacktable_dropped_count(tbl),
+                qpacktable_known_received(tbl),
+                qpacktable_max_blocked(tbl),
+                qpacktable_entries(tbl),
+                qpacktable_unacked(tbl),
+                qpacktable_unacked_count(tbl),
+                qpacktable_huff(tbl),
+                HashMap::new(),
+                HashMap::new(),
+                true
+            )
+        } else {
+            let idx = qpack_reindex_range(qpacktable_entries(tbl), qpacktable_dropped_count(tbl), qpacktable_insert_count(tbl), HashMap::new(), HashMap::new());
+            make_qpacktableraw(
+                qpacktable_max_cap(tbl),
+                qpacktable_peer_max_cap(tbl),
+                qpacktable_cap(tbl),
+                qpacktable_size(tbl),
+                qpacktable_insert_count(tbl),
+                qpacktable_dropped_count(tbl),
+                qpacktable_known_received(tbl),
+                qpacktable_max_blocked(tbl),
+                qpacktable_entries(tbl),
+                qpacktable_unacked(tbl),
+                qpacktable_unacked_count(tbl),
+                qpacktable_huff(tbl),
+                head(idx),
+                tail(idx),
+                true
+            )
+        }
+    }
+
     /// Set active dynamic table capacity (0 <= new-cap <= max-cap), evicting oldest entries as needed.
-    pub fn qpack_table_set_cap(t: QpackTable, new_cap: i64) -> Option<QpackTable> {
-        if ((!al_truthy(&(table_consistent_p(t)))) || (new_cap < 0) || (new_cap > qpacktable_max_cap(t))) {
+    pub fn qpack_table_set_cap(tbl: QpackTable, new_cap: i64) -> Option<QpackTable> {
+        if ((!al_truthy(&(table_consistent_p(tbl)))) ||
+            (new_cap < 0) ||
+            (new_cap > qpacktable_max_cap(tbl))) {
             None
         } else {
-            let (ents, bn, bp, nsz, ndr): (HashMap<i64, QpackEntry>, HashMap<String, i64>, HashMap<String, HashMap<String, i64>>, i64, i64) = evict_loop(qpacktable_entries(t), qpacktableraw_by_name(t), qpacktableraw_by_pair(t), qpacktable_size(t), qpacktable_dropped_count(t), qpacktable_insert_count(t), new_cap);
+            let ic = qpacktable_insert_count(tbl);
+            let (ents, bn, bp, nsz, ndr): (HashMap<i64, QpackEntry>, HashMap<String, i64>, HashMap<String, HashMap<String, IdxSet>>, i64, i64) = evict_loop(qpacktable_entries(tbl), qpacktableraw_by_name(tbl), qpacktableraw_by_pair(tbl), qpacktable_size(tbl), qpacktable_dropped_count(tbl), ic, new_cap);
+            let empty = (ndr >= ic);
             make_qpacktableraw(
-                qpacktable_max_cap(t),
-                qpacktable_peer_max_cap(t),
+                qpacktable_max_cap(tbl),
+                qpacktable_peer_max_cap(tbl),
                 new_cap,
                 nsz,
-                qpacktable_insert_count(t),
+                ic,
                 ndr,
-                qpacktable_known_received(t),
-                qpacktable_max_blocked(t),
+                qpacktable_known_received(tbl),
+                qpacktable_max_blocked(tbl),
                 ents,
-                qpacktable_unacked(t),
-                qpacktable_unacked_count(t),
-                qpacktable_huff(t),
-                bn,
-                bp
+                qpacktable_unacked(tbl),
+                qpacktable_unacked_count(tbl),
+                qpacktable_huff(tbl),
+                (if al_truthy(&(empty)) { HashMap::new() } else { bn }),
+                (if al_truthy(&(empty)) { HashMap::new() } else { bp }),
+                qpacktableraw_indexed(tbl)
             )
         }
     }
@@ -1402,7 +1635,8 @@ pub mod acr_h3_qpack {
         qpack_table_insert_x(tb, name, value, true)
     }
 
-    /// qpack-table-insert maintaining the encoder-only reverse maps when idx (decoder-side inserts skip them).
+    /// qpack-table-insert maintaining reverse maps when idx or already indexed; fresh decoder-only tables
+    /// stay unindexed at zero map cost, while already-indexed tables update incrementally in O(log d).
     // local
     fn qpack_table_insert_x(t: QpackTable, name: String, value: String, idx: bool) -> Option<QpackTable> {
         if (!al_truthy(&(table_consistent_p(t)))) {
@@ -1414,13 +1648,19 @@ pub mod acr_h3_qpack {
                 None
             } else {
                 let ic = qpacktable_insert_count(t);
-                let (ents, bn, bp, nsz, ndr): (HashMap<i64, QpackEntry>, HashMap<String, i64>, HashMap<String, HashMap<String, i64>>, i64, i64) = evict_loop(qpacktable_entries(t), qpacktableraw_by_name(t), qpacktableraw_by_pair(t), qpacktable_size(t), qpacktable_dropped_count(t), ic, al_wrap((cap - esz)));
+                let was_idx = qpacktableraw_indexed(t);
+                let maint = (if al_truthy(&(idx)) { idx } else { was_idx });
+                let (ents, bn, bp, nsz, ndr): (HashMap<i64, QpackEntry>, HashMap<String, i64>, HashMap<String, HashMap<String, IdxSet>>, i64, i64) = evict_loop(qpacktable_entries(t), (if al_truthy(&(was_idx)) { qpacktableraw_by_name(t) } else { HashMap::new() }), (if al_truthy(&(was_idx)) { qpacktableraw_by_pair(t) } else { HashMap::new() }), qpacktable_size(t), qpacktable_dropped_count(t), ic, al_wrap((cap - esz)));
                 let ent = make_qpackentry(ic, name, value, esz);
-                let bp1 = if al_truthy(&(idx)) {
-                    map_put(bp, name, map_put((if bp.contains_key(name) { bp.get(name) } else { HashMap::new() }), value, ic))
+                let rebuilt = if (al_truthy(&(idx)) && (!al_truthy(&(was_idx))) && (ndr < ic)) {
+                    qpack_reindex_range(ents, ndr, ic, HashMap::new(), HashMap::new())
                 } else {
-                    bp
+                    cons(bn, bp)
                 };
+                let bn0 = head(rebuilt);
+                let bp0 = tail(rebuilt);
+                let bn1 = (if al_truthy(&(maint)) { map_put(bn0, name, ic) } else { HashMap::new() });
+                let bp1 = (if al_truthy(&(maint)) { qpack_index_pair(bp0, name, value, ic) } else { HashMap::new() });
                 make_qpacktableraw(
                     qpacktable_max_cap(t),
                     qpacktable_peer_max_cap(t),
@@ -1434,8 +1674,9 @@ pub mod acr_h3_qpack {
                     qpacktable_unacked(t),
                     qpacktable_unacked_count(t),
                     qpacktable_huff(t),
-                    (if al_truthy(&(idx)) { map_put(bn, name, ic) } else { bn }),
-                    bp1
+                    bn1,
+                    bp1,
+                    maint
                 )
             }
         }
@@ -1468,18 +1709,23 @@ pub mod acr_h3_qpack {
         }
     }
 
-    /// Find the newest live dynamic table entry matching name (and value when want-value) in O(1), or -1; a table
-    /// filled only by decoder-side inserts carries no reverse maps and falls back to the newest-first scan.
+    /// Find the newest live dynamic table entry matching name (and value when want-value) in O(1), or -1;
+    /// tables with unindexed decoder-side inserts fall back to the newest-first scan.
     pub fn qpack_table_find(t: QpackTable, name: String, value: String, want_value: bool) -> i64 {
         if (!al_truthy(&(table_consistent_p(t)))) {
             -1
         } else {
-            let abs_2 = (if ((qpacktableraw_by_name(t).len() == 0) && (qpacktable_entries(t).len() > 0)) { dyn_find_loop(qpacktable_entries(t), al_wrap((qpacktable_insert_count(t) - 1)), qpacktable_dropped_count(t), name, value, want_value) } else { (if al_truthy(&(want_value)) { {
+            let abs_2 = (if (!al_truthy(&(qpacktableraw_indexed(t)))) { dyn_find_loop(qpacktable_entries(t), al_wrap((qpacktable_insert_count(t) - 1)), qpacktable_dropped_count(t), name, value, want_value) } else { (if al_truthy(&(want_value)) { {
                 let bp = qpacktableraw_by_pair(t);
-                if bp.contains_key(name) {
-                    al_map_get_or(bp.get(name), value, -1)
-                } else {
+                if (!bp.contains_key(name)) {
                     -1
+                } else {
+                    let vm = bp.get(name);
+                    if vm.contains_key(value) {
+                        idxs_mx(vm.get(value))
+                    } else {
+                        -1
+                    }
                 }
             } } else { (if al_truthy(&(else_)) { al_map_get_or(qpacktableraw_by_name(t), name, -1) } else { None }) }) });
             if ((abs_2 >= qpacktable_dropped_count(t)) && (abs_2 < qpacktable_insert_count(t))) {
@@ -1490,21 +1736,31 @@ pub mod acr_h3_qpack {
         }
     }
 
-    /// Find the newest live dynamic entry <= max-ref matching (name, value), using O(1) by-pair fast path.
+    /// Find the newest live dynamic entry <= max-ref matching (name, value) in O(log d) (O(1) when newest <= max-ref)
+    /// via the per-pair IdxSet predecessor tree, never scanning unrelated entries on indexed tables.
     // local
     fn qpack_table_find_upto(tbl: QpackTable, max_ref: i64, name: String, value: String) -> i64 {
         let dropped = qpacktable_dropped_count(tbl);
-        if (max_ref < dropped) {
+        if ((!al_truthy(&(table_consistent_p(tbl)))) || (max_ref < dropped)) {
             -1
+        } else if (!al_truthy(&(qpacktableraw_indexed(tbl)))) {
+            dyn_find_loop(qpacktable_entries(tbl), max_ref, dropped, name, value, true)
         } else {
             let bp = qpacktableraw_by_pair(tbl);
-            let abs_2 = (if bp.contains_key(name) { al_map_get_or(bp.get(name), value, -1) } else { -1 });
-            if (abs_2 < dropped) {
+            if (!bp.contains_key(name)) {
                 -1
-            } else if (abs_2 <= max_ref) {
-                abs_2
             } else {
-                dyn_find_loop(qpacktable_entries(tbl), max_ref, dropped, name, value, true)
+                let vm = bp.get(name);
+                if (!vm.contains_key(value)) {
+                    -1
+                } else {
+                    let abs_2 = idxs_pred(vm.get(value), max_ref, -1);
+                    if ((abs_2 >= dropped) && (abs_2 <= max_ref)) {
+                        abs_2
+                    } else {
+                        -1
+                    }
+                }
             }
         }
     }
@@ -2340,12 +2596,13 @@ pub mod acr_h3_qpack {
             if (sexact >= 0) {
                 cons(tbl, cons("", cons(qpack_encode_int(192, 6, sexact), mm)))
             } else {
+                let tbl1 = qpack_ensure_indexed(tbl);
                 let max_ref = if al_truthy(&(can_block)) {
-                    al_wrap((qpacktable_insert_count(tbl) - 1))
+                    al_wrap((qpacktable_insert_count(tbl1) - 1))
                 } else {
-                    al_wrap((qpacktable_known_received(tbl) - 1))
+                    al_wrap((qpacktable_known_received(tbl1) - 1))
                 };
-                let dexact = qpack_table_find_upto(tbl, max_ref, name, value);
+                let dexact = qpack_table_find_upto(tbl1, max_ref, name, value);
                 if (dexact >= 0) {
                     let line = if (dexact < base) {
                         qpack_encode_int(128, 6, al_wrap((al_wrap((base - 1)) - dexact)))
@@ -2354,18 +2611,18 @@ pub mod acr_h3_qpack {
                     };
                     let nmax = (if (dexact > max_abs) { dexact } else { max_abs });
                     let nmin = (if ((min_abs < 0) || (dexact < min_abs)) { dexact } else { min_abs });
-                    cons(tbl, cons("", cons(line, cons(nmax, nmin))))
+                    cons(tbl1, cons("", cons(line, cons(nmax, nmin))))
                 } else {
                     let esz = qpack_entry_size(name, value);
-                    let cap = qpacktable_cap(tbl);
+                    let cap = qpacktable_cap(tbl1);
                     let sni = qpack_static_find(name, "", None);
                     let lit = enc_lit_field(sni, name, value, use_huff, ht);
-                    let already = ((!al_truthy(&(can_block))) && (qpack_table_find(tbl, name, value, true) >= 0));
-                    let ev_lim = safe_evict_limit(tbl, min_abs);
+                    let already = ((!al_truthy(&(can_block))) && (qpack_table_find(tbl1, name, value, true) >= 0));
+                    let ev_lim = safe_evict_limit(tbl1, min_abs);
                     let safe_ins = if (!al_truthy(&(already))) {
                         if (cap > 0) {
                             if (esz <= cap) {
-                                can_evict_to(qpacktable_entries(tbl), qpacktable_size(tbl), qpacktable_dropped_count(tbl), ev_lim, al_wrap((cap - esz)))
+                                can_evict_to(qpacktable_entries(tbl1), qpacktable_size(tbl1), qpacktable_dropped_count(tbl1), ev_lim, al_wrap((cap - esz)))
                             } else {
                                 None
                             }
@@ -2376,13 +2633,13 @@ pub mod acr_h3_qpack {
                         None
                     };
                     if (!al_truthy(&(safe_ins))) {
-                        cons(tbl, cons("", cons(lit, mm)))
+                        cons(tbl1, cons("", cons(lit, mm)))
                     } else {
-                        let dni = (if (sni >= 0) { -1 } else { qpack_table_find(tbl, name, "", None) });
-                        let inst = (if (sni >= 0) { qpack_enc_insert_name_ref(true, sni, value, use_huff, ht) } else { (if (dni >= 0) { qpack_enc_insert_name_ref(None, al_wrap((al_wrap((qpacktable_insert_count(tbl) - 1)) - dni)), value, use_huff, ht) } else { qpack_enc_insert_literal(name, value, use_huff, ht) }) });
-                        let t2 = qpack_table_insert(tbl, name, value);
+                        let dni = (if (sni >= 0) { -1 } else { qpack_table_find(tbl1, name, "", None) });
+                        let inst = (if (sni >= 0) { qpack_enc_insert_name_ref(true, sni, value, use_huff, ht) } else { (if (dni >= 0) { qpack_enc_insert_name_ref(None, al_wrap((al_wrap((qpacktable_insert_count(tbl1) - 1)) - dni)), value, use_huff, ht) } else { qpack_enc_insert_literal(name, value, use_huff, ht) }) });
+                        let t2 = qpack_table_insert(tbl1, name, value);
                         if t2.is_none() {
-                            cons(tbl, cons("", cons(lit, mm)))
+                            cons(tbl1, cons("", cons(lit, mm)))
                         } else if (!al_truthy(&(can_block))) {
                             cons(t2, cons(inst, cons(lit, mm)))
                         } else {
