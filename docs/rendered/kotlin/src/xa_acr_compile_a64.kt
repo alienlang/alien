@@ -1749,7 +1749,7 @@ fun xaAcrCompileA64ObjTdFpc(forms: Any?, td: Any?, o2P: Any?, preemptP: Any?, li
 // --gc-size sets the entry point's main nursery (16 KiB aligned on Apple).
 // !caps: (!io !fs !try !jit)
 fun xaAcrCompileA64ObjCli(): Any? {
-    val av = xaObjCliAfterDd(sysArgv())
+    val av = xaCliSysArgvAfterDd()
     val defaults = ((emptyMap() + ("target" to "aarch64-apple-darwin")) + ("lib-prefix" to ""))
     val opts = xaObjCliParse(av, defaults)
     val tgt = opts["target"]
@@ -1775,7 +1775,14 @@ fun xaAcrCompileA64ObjCli(): Any? {
             libP,
             libPfx,
             xaObjMainNurseryBytesTd(opts["gc-size"], _chk3),
-            opts["fp-contract"]
+            run {
+                val fpc = opts["fp-contract"]
+                if (stringp(fpc)) {
+                    fpc
+                } else {
+                    "off"
+                }
+            }
         )
     )
 }

@@ -577,47 +577,38 @@
 
 ;; Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), skipping value-taking object flags;
 ;; last flag wins, else `nil`.
-(def xa-be-a64-cli-lse-after-dd-p (argv seen-dd mode)
+(def xa-be-a64-cli-lse-after-dd-p (argv mode)
   (if (not (pairp argv))
     mode
     (let ((a (car argv))
           (rest (cdr argv)))
       (cond
-        ((not seen-dd)
-         (xa-be-a64-cli-lse-after-dd-p rest (equal a "--") mode))
         ((equal a "--a64-lse")
-         (xa-be-a64-cli-lse-after-dd-p rest t 'on))
+         (xa-be-a64-cli-lse-after-dd-p rest 'on))
         ((equal a "--no-a64-lse")
-         (xa-be-a64-cli-lse-after-dd-p rest t 'off))
+         (xa-be-a64-cli-lse-after-dd-p rest 'off))
         ((xa-ffi-cli-obj-val-flag-p a)
-         (if (pairp rest) (xa-be-a64-cli-lse-after-dd-p (cdr rest) t mode) mode))
-        (t (xa-be-a64-cli-lse-after-dd-p rest t mode))))))
+         (if (pairp rest) (xa-be-a64-cli-lse-after-dd-p (cdr rest) mode) mode))
+        (t (xa-be-a64-cli-lse-after-dd-p rest mode))))))
 
 ;; Return `'on`, `'off`, or `nil` based on `--a64-lse` / `--no-a64-lse` after `--` in compiler process argv.
 (def xa-be-a64-cli-lse-p () (!io !try)
-  (let ((r (xa-try (lambda () (sys-argv)))))
-    (if (and (eq (vec-ref r 0) 'ok) (pairp (vec-ref r 1)))
-      (xa-be-a64-cli-lse-after-dd-p (cdr (vec-ref r 1)) nil nil)
-      nil)))
+  (xa-be-a64-cli-lse-after-dd-p (xa-cli-argv-after-dd) nil))
 
-;; Scan argv tail after `--` for `--a64-dotprod` (`'on`) / `--no-a64-dotprod` (`'off`), skipping value flags.
-(def- xa-be-a64-cli-dp-after-dd-p (argv seen-dd mode)
+;; Scan delimited post-`--` argv for `--a64-dotprod` (`'on`) / `--no-a64-dotprod` (`'off`), skipping value flags.
+(def- xa-be-a64-cli-dp-after-dd-p (argv mode)
   (if (not (pairp argv))
     mode
     (let ((a (car argv)) (rest (cdr argv)))
       (cond
-        ((not seen-dd) (xa-be-a64-cli-dp-after-dd-p rest (equal a "--") mode))
-        ((equal a "--a64-dotprod") (xa-be-a64-cli-dp-after-dd-p rest t 'on))
-        ((equal a "--no-a64-dotprod") (xa-be-a64-cli-dp-after-dd-p rest t 'off))
-        ((xa-ffi-cli-obj-val-flag-p a) (if (pairp rest) (xa-be-a64-cli-dp-after-dd-p (cdr rest) t mode) mode))
-        (t (xa-be-a64-cli-dp-after-dd-p rest t mode))))))
+        ((equal a "--a64-dotprod") (xa-be-a64-cli-dp-after-dd-p rest 'on))
+        ((equal a "--no-a64-dotprod") (xa-be-a64-cli-dp-after-dd-p rest 'off))
+        ((xa-ffi-cli-obj-val-flag-p a) (if (pairp rest) (xa-be-a64-cli-dp-after-dd-p (cdr rest) mode) mode))
+        (t (xa-be-a64-cli-dp-after-dd-p rest mode))))))
 
 ;; Return `'on`, `'off`, or `nil` based on `--a64-dotprod` / `--no-a64-dotprod` after `--` in compiler process argv.
 (def xa-be-a64-cli-dotprod-p () (!io !try)
-  (let ((r (xa-try (lambda () (sys-argv)))))
-    (if (and (eq (vec-ref r 0) 'ok) (pairp (vec-ref r 1)))
-      (xa-be-a64-cli-dp-after-dd-p (cdr (vec-ref r 1)) nil nil)
-      nil)))
+  (xa-be-a64-cli-dp-after-dd-p (xa-cli-argv-after-dd) nil))
 
 ;; Return true when AArch64 ARMv8.2-A `+dotprod` `sdot` should be emitted (pure: OFF by default on every AArch64
 ;; target, including Apple iOS/macOS, enabled only when explicit `--a64-dotprod` sets `mt-opts` slot 8).

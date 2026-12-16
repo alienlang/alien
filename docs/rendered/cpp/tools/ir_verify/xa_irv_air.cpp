@@ -2905,6 +2905,7 @@ template <typename K = AlVal, typename A = AlVal, typename V = AlVal>
     "sys-getcwd",
     "sys-lstat",
     "sys-mkdir",
+    "sys-random-bytes",
     "sys-readdir",
     "sys-readlink",
     "sys-rename",

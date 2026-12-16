@@ -903,6 +903,33 @@ function xaAirRtPalFfiErrorsAndPointers() {
     ],
     [
       sym("routine"),
+      "rt_ffi_null_ptr",
+      null,
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [sym("ret"), [sym("i64->val"), 0n]]
+    ],
+    [
+      sym("routine"),
+      "rt_ffi_ptr_null_p",
+      [[sym("pv"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("$x8"),
+        [sym("w"), [sym("val->i64"), sym("pv")], sym("tg"), [sym("and"), sym("w"), 7n]],
+        [
+          sym("if"),
+          [sym("and"), [sym("!="), sym("tg"), 0n], [sym("!="), sym("tg"), 6n]],
+          [sym("tailcall"), "rt_err_not_num_val"]
+        ],
+        [sym("ret"), [sym("if"), [sym("=="), sym("w"), 0n], [sym("true")], [null]]]
+      ]
+    ],
+    [
+      sym("routine"),
       "rt_ffi_ptr_add",
       [[sym("pv"), sym("val")], [sym("offv"), sym("val")]],
       sym("val"),

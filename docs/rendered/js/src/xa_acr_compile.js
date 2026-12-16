@@ -2676,7 +2676,7 @@ function xaAcrCompileX64ObjTdFpc(forms, td, o2P, preemptP, libP, libPfx, nursery
  */
 /** @caps (!io !fs !try !jit) */
 function xaAcrCompileX64ObjCli() {
-  const av = xaObjCliAfterDd(sysArgv());
+  const av = xaCliSysArgvAfterDd();
   const defaults = mapPut(mapPut(new Map(), "target", "x86-64-linux-android"), "lib-prefix", "");
   const opts = xaObjCliParse(av, defaults);
   const tgt = (opts.get("target") ?? null);
@@ -2706,7 +2706,14 @@ function xaAcrCompileX64ObjCli() {
       : true
   );
   const forms = xaObjReadFormsLoop([filePath], null);
-  return xaAcrObjWriteOutputs(opts, outObj, xaAcrCompileX64ObjTdFpc(forms, tgt, o2, true, libP, libPfx, xaObjMainNurseryBytesTd((opts.get("gc-size") ?? null), xaTgtLookup(tgt)), (opts.get("fp-contract") ?? null)));
+  return xaAcrObjWriteOutputs(opts, outObj, xaAcrCompileX64ObjTdFpc(forms, tgt, o2, true, libP, libPfx, xaObjMainNurseryBytesTd((opts.get("gc-size") ?? null), xaTgtLookup(tgt)), (() => {
+    const fpc = (opts.get("fp-contract") ?? null);
+    if (stringp(fpc)) {
+      return fpc;
+    } else {
+      return "off";
+    }
+  })()));
 }
 
 /** Write an ACR object result (bytes . ffi) plus the optional --emit-header / --emit-modulemap outputs; returns out-obj. */

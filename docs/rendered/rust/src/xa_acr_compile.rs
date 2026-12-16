@@ -2812,7 +2812,7 @@ pub fn xa_acr_compile_x64_obj_td_fpc(forms: Val, td: Val, o2_p: Val, preempt_p: 
 /// Bionic pthreads); --gc-size sets the executable's main nursery.
 // !caps: (!io !fs !try !jit)
 pub fn xa_acr_compile_x64_obj_cli() -> Val {
-    let av = xa_obj_cli_after_dd(sys_argv());
+    let av = xa_cli_sys_argv_after_dd();
     let defaults = map_put(map_put(HashMap::new(), "target", "x86-64-linux-android"), "lib-prefix", "");
     let opts = xa_obj_cli_parse(av, defaults);
     let tgt = opts.get("target");
@@ -2842,7 +2842,14 @@ pub fn xa_acr_compile_x64_obj_cli() -> Val {
         true
     };
     let forms = xa_obj_read_forms_loop(vec![file_path], None);
-    xa_acr_obj_write_outputs(opts, out_obj, xa_acr_compile_x64_obj_td_fpc(forms, tgt, o2, true, lib_p, lib_pfx, xa_obj_main_nursery_bytes_td(opts.get("gc-size"), xa_tgt_lookup(tgt)), opts.get("fp-contract")))
+    xa_acr_obj_write_outputs(opts, out_obj, xa_acr_compile_x64_obj_td_fpc(forms, tgt, o2, true, lib_p, lib_pfx, xa_obj_main_nursery_bytes_td(opts.get("gc-size"), xa_tgt_lookup(tgt)), {
+        let fpc = opts.get("fp-contract");
+        if stringp(fpc) {
+            fpc
+        } else {
+            "off"
+        }
+    }))
 }
 
 /// Write an ACR object result (bytes . ffi) plus the optional --emit-header / --emit-modulemap outputs; returns out-obj.

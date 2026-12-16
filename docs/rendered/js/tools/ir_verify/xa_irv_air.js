@@ -2254,6 +2254,7 @@ function xavAirBuiltinCloNames() {
     "sys-getcwd",
     "sys-lstat",
     "sys-mkdir",
+    "sys-random-bytes",
     "sys-readdir",
     "sys-readlink",
     "sys-rename",

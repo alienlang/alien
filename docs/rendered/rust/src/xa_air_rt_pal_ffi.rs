@@ -941,6 +941,33 @@ fn xa_air_rt_pal_ffi_errors_and_pointers() -> Val {
         ],
         vec![
             sym("routine"),
+            "rt_ffi_null_ptr",
+            None,
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("ret"), vec![sym("i64->val"), 0]]
+        ],
+        vec![
+            sym("routine"),
+            "rt_ffi_ptr_null_p",
+            vec![vec![sym("pv"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("$x8"),
+                vec![sym("w"), vec![sym("val->i64"), sym("pv")], sym("tg"), vec![sym("and"), sym("w"), 7]],
+                vec![
+                    sym("if"),
+                    vec![sym("and"), vec![sym("!="), sym("tg"), 0], vec![sym("!="), sym("tg"), 6]],
+                    vec![sym("tailcall"), "rt_err_not_num_val"]
+                ],
+                vec![sym("ret"), vec![sym("if"), vec![sym("=="), sym("w"), 0], vec![sym("true")], vec![None]]]
+            ]
+        ],
+        vec![
+            sym("routine"),
             "rt_ffi_ptr_add",
             vec![vec![sym("pv"), sym("val")], vec![sym("offv"), sym("val")]],
             sym("val"),

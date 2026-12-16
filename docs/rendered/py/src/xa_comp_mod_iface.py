@@ -77,43 +77,50 @@ def xa_xao_opt_hooks_air_x64(local_set, force_2):
 # Read `-O2` or `--O2` after the compiler's `--` delimiter (nil in Stage-0 where sys-argv is unavailable).
 # local
 def xa_cli_o2_loop(av):
-    if (av is None):
+    if (not pairp(av)):
         return None
-    elif (al_equal(head(av), "-O2") or al_equal(head(av), "--O2")):
-        return True
     else:
-        return xa_cli_o2_loop(tail(av))
+        a = head(av)
+        rest = tail(av)
+        if (al_equal(a, "-O2") or al_equal(a, "--O2")):
+            return True
+        elif al_truthy(xa_ffi_cli_obj_val_flag_p(a)):
+            if pairp(rest):
+                return xa_cli_o2_loop(tail(rest))
+            else:
+                return None
+        else:
+            return xa_cli_o2_loop(rest)
 
 # True when `-O2` or `--O2` was passed after `--` to the native compiler process.
 # !caps: (!io !try)
 def xa_cli_o2_p():
-    r = xa_try((lambda : sys_argv()))
-    if (al_eq(al_at(r, 0), sym("ok")) and pairp(al_at(r, 1))):
-        return xa_cli_o2_loop(xa_obj_cli_after_dd(tail(al_at(r, 1))))
-    else:
-        return None
+    return xa_cli_o2_loop(xa_cli_argv_after_dd())
 
 # Scan post-`--` driver flags for `--acr` (preemptive) or `--acr-coop` (cooperative), returning `'acr`, `'acr-coop`, or `nil`.
 # local
 def xa_cli_acr_loop(av, mode):
-    if (av is None):
+    if (not pairp(av)):
         return mode
-    elif al_equal(head(av), "--acr-coop"):
-        return xa_cli_acr_loop(tail(av), sym("acr-coop"))
-    elif al_equal(head(av), "--acr"):
-        return xa_cli_acr_loop(tail(av), (mode if al_eq(mode, sym("acr-coop")) else sym("acr")))
     else:
-        return xa_cli_acr_loop(tail(av), mode)
+        a = head(av)
+        rest = tail(av)
+        if al_equal(a, "--acr-coop"):
+            return xa_cli_acr_loop(rest, sym("acr-coop"))
+        elif al_equal(a, "--acr"):
+            return xa_cli_acr_loop(rest, (mode if al_eq(mode, sym("acr-coop")) else sym("acr")))
+        elif al_truthy(xa_ffi_cli_obj_val_flag_p(a)):
+            if pairp(rest):
+                return xa_cli_acr_loop(tail(rest), mode)
+            else:
+                return mode
+        else:
+            return xa_cli_acr_loop(rest, mode)
 
 # Read the opt-in ACR mode (`'acr`, `'acr-coop`, or `nil`) after `--` (nil in Stage-0 where sys-argv is unavailable).
-# local
 # !caps: (!io !try)
 def xa_cli_acr_mode():
-    r = xa_try((lambda : sys_argv()))
-    if (al_eq(al_at(r, 0), sym("ok")) and pairp(al_at(r, 1))):
-        return xa_cli_acr_loop(xa_obj_cli_after_dd(tail(al_at(r, 1))), None)
-    else:
-        return None
+    return xa_cli_acr_loop(xa_cli_argv_after_dd(), None)
 
 # Build `n` synthetic `val` parameter specs `((p0 val) ...)` and populate `valtbl`/`valord` for an external AIR stub.
 # local

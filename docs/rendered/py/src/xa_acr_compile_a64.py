@@ -1397,7 +1397,7 @@ def xa_acr_compile_a64_obj_td_fpc(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nu
 # --gc-size sets the entry point's main nursery (16 KiB aligned on Apple).
 # !caps: (!io !fs !try !jit)
 def xa_acr_compile_a64_obj_cli():
-    av = xa_obj_cli_after_dd(sys_argv())
+    av = xa_cli_sys_argv_after_dd()
     defaults = map_put(map_put({}, "target", "aarch64-apple-darwin"), "lib-prefix", "")
     opts = xa_obj_cli_parse(av, defaults)
     tgt = opts.get("target")
@@ -1431,7 +1431,7 @@ def xa_acr_compile_a64_obj_cli():
     return xa_acr_obj_write_outputs(
         opts,
         out_obj,
-        xa_acr_compile_a64_obj_td_fpc(forms, _chk3, o2, True, lib_p, lib_pfx, xa_obj_main_nursery_bytes_td(opts.get("gc-size"), _chk3), opts.get("fp-contract"))
+        xa_acr_compile_a64_obj_td_fpc(forms, _chk3, o2, True, lib_p, lib_pfx, xa_obj_main_nursery_bytes_td(opts.get("gc-size"), _chk3), (lambda fpc: (fpc if stringp(fpc) else "off"))(opts.get("fp-contract")))
     )
 
 # Check that polled CFGs verify and that poll bypasses fail closed.

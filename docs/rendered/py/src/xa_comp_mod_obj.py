@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 229 fns, 0 structs | 22 effectful]
+# [Alien pure view (python) | 230 fns, 0 structs | 24 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3563,42 +3563,49 @@ def xa_compile_air_obj_opts_ir_fpc(forms, tgt_desc, out_obj_path, lib_p, lib_pfx
 def xa_compile_air_obj(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode):
     return xa_compile_air_obj_opts(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, None, minos, sdk, caps_str, shk, o2, contracts, tc_mode, 4194304)
 
-# Skip argv tokens up to and including the first "--" delimiter.
+# Skip outer argv tokens (excluding `argv[0]`) up to and including the real `--` delimiter,
+# skipping arguments consumed by outer value-taking flags (`xa-cli-val-flag-p`).
 def xa_obj_cli_after_dd(av):
-    if (av is None):
-        return None
-    elif al_equal(head(av), "--"):
-        return tail(av)
-    else:
-        return xa_obj_cli_after_dd(tail(av))
-
-# Match the ELF/XAO verification flag only in the first slot after the real option delimiter.
-# local
-def xa_cli_verify_ir_loop(av):
-    if (av is None):
+    if (not pairp(av)):
         return None
     else:
         a = head(av)
         rest = tail(av)
         if al_equal(a, "--"):
-            return (pairp(rest) and al_equal(head(rest), "--verify-ir"))
+            return rest
         elif al_truthy(xa_cli_val_flag_p(a)):
             if pairp(rest):
-                return xa_cli_verify_ir_loop(tail(rest))
+                return xa_obj_cli_after_dd(tail(rest))
             else:
                 return None
         else:
-            return xa_cli_verify_ir_loop(rest)
+            return xa_obj_cli_after_dd(rest)
+
+# Return argv tokens after the real outer `--` delimiter from `(sys-argv)` (skipping `argv[0]` and outer
+# value-flag arguments).
+# !caps: !io
+def xa_cli_sys_argv_after_dd():
+    av = sys_argv()
+    if pairp(av):
+        return xa_obj_cli_after_dd(tail(av))
+    else:
+        return None
+
+# Return argv tokens after the real outer `--` delimiter, or nil in Stage-0 where `sys-argv` is unavailable.
+# !caps: (!io !try)
+def xa_cli_argv_after_dd():
+    r = xa_try((lambda : sys_argv()))
+    if (al_eq(al_at(r, 0), sym("ok")) and pairp(al_at(r, 1))):
+        return xa_obj_cli_after_dd(tail(al_at(r, 1)))
+    else:
+        return None
 
 # Read the opt-in driver flag, returning nil in Stage-0 where sys-argv is unavailable.
 # Also serves as the CLI capability probe, so older compilers cannot silently skip verification.
 # !caps: (!io !try)
 def xa_cli_verify_ir_p():
-    r = xa_try((lambda : sys_argv()))
-    if (al_eq(al_at(r, 0), sym("ok")) and pairp(al_at(r, 1))):
-        return xa_cli_verify_ir_loop(tail(al_at(r, 1)))
-    else:
-        return None
+    av = xa_cli_argv_after_dd()
+    return (pairp(av) and al_equal(head(av), "--verify-ir"))
 
 # Split a newline-delimited manifest string into trimmed non-empty file path lines.
 def xa_obj_split_lines_loop(s, i, n, cur, acc):
@@ -3793,7 +3800,7 @@ def xa_obj_main_nursery_bytes_td(raw, td):
 # Routes freestanding `*-none` targets directly to `xa-fs-compile-cli` before hosted `--out-obj` checks.
 # !caps: (!io !fs !exec !try !jit)
 def xa_compile_air_obj_cli():
-    av = xa_obj_cli_after_dd(sys_argv())
+    av = xa_cli_sys_argv_after_dd()
     if al_truthy(xa_fs_argv_freestanding_p(av)):
         return xa_fs_compile_cli(av)
     else:
@@ -3978,7 +3985,7 @@ def xa_compile_air_obj_cli_opts(opts):
             al_truthy(xa_mc_dir_safe_p(mc_dir)))
         else xa_obj_read_forms_loop(paths, None)
     )
-    xa_compile_air_obj_opts_ir_fpc(forms, td, out_obj, lib_p, lib_pfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tc_mode, nursery_bytes, opts.get("eval-host"), opts.get("verify-ir"), opts.get("fp-contract"))
+    xa_compile_air_obj_opts_ir_fpc(forms, td, out_obj, lib_p, lib_pfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tc_mode, nursery_bytes, opts.get("eval-host"), opts.get("verify-ir"), (lambda fpc: (fpc if stringp(fpc) else "off"))(opts.get("fp-contract")))
     if (al_truthy(xa_tgt_coff_p(td0)) or al_truthy(xa_tgt_wasm_p(td0))):
         return 0
     else:

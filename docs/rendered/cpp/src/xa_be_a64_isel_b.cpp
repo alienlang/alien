@@ -444,8 +444,6 @@ inline std::string al_string_downcase(std::string s) {
   for (char& c : s) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32); }
   return s;
 }
-template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }
-inline std::vector<std::string> al_sys_argv() { return {}; }
 
 [[nodiscard]] AlVal xa_be_a64_op_gpr_reg(auto op, auto loc_map, auto vmap, auto fr);
 [[nodiscard]] AlVal xa_be_a64_v_wide_ty_p(auto ty);
@@ -1547,26 +1545,24 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 
 /// Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), skipping value-taking object flags;
 /// last flag wins, else `nil`.
-[[nodiscard]] AlVal xa_be_a64_cli_lse_after_dd_p(auto argv, auto seen_dd, auto mode) {
+[[nodiscard]] AlVal xa_be_a64_cli_lse_after_dd_p(auto argv, auto mode) {
   if (!al_is_pair(argv)) {
     return mode;
   } else {
     const auto a = al_head(argv);
     const auto rest = al_tail(argv);
-    if (!al_truthy(seen_dd)) {
-      return xa_be_a64_cli_lse_after_dd_p(rest, al_equal(a, "--"), mode);
-    } else if (al_equal(a, "--a64-lse")) {
-      return xa_be_a64_cli_lse_after_dd_p(rest, true, al_sym("on"));
+    if (al_equal(a, "--a64-lse")) {
+      return xa_be_a64_cli_lse_after_dd_p(rest, al_sym("on"));
     } else if (al_equal(a, "--no-a64-lse")) {
-      return xa_be_a64_cli_lse_after_dd_p(rest, true, al_sym("off"));
+      return xa_be_a64_cli_lse_after_dd_p(rest, al_sym("off"));
     } else if (al_truthy(xa_ffi_cli_obj_val_flag_p(a))) {
       if (al_is_pair(rest)) {
-        return xa_be_a64_cli_lse_after_dd_p(al_tail(rest), true, mode);
+        return xa_be_a64_cli_lse_after_dd_p(al_tail(rest), mode);
       } else {
         return mode;
       }
     } else {
-      return xa_be_a64_cli_lse_after_dd_p(rest, true, mode);
+      return xa_be_a64_cli_lse_after_dd_p(rest, mode);
     }
   }
 }
@@ -1574,38 +1570,29 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 /// Return `'on`, `'off`, or `nil` based on `--a64-lse` / `--no-a64-lse` after `--` in compiler process argv.
 // effects: (!io !try)
 [[nodiscard]] AlVal xa_be_a64_cli_lse_p() {
-  const auto r = al_try([=]() -> AlVal {
-    return al_sys_argv();
-  });
-  if (al_eq(al_at_c<0>(r), al_sym("ok")) && al_is_pair(al_at_c<1>(r))) {
-    return xa_be_a64_cli_lse_after_dd_p(al_tail(al_at_c<1>(r)), nullptr, nullptr);
-  } else {
-    return nullptr;
-  }
+  return xa_be_a64_cli_lse_after_dd_p(xa_cli_argv_after_dd(), nullptr);
 }
 
-/// Scan argv tail after `--` for `--a64-dotprod` (`'on`) / `--no-a64-dotprod` (`'off`), skipping value flags.
+/// Scan delimited post-`--` argv for `--a64-dotprod` (`'on`) / `--no-a64-dotprod` (`'off`), skipping value flags.
 // local
-[[nodiscard]] AlVal xa_be_a64_cli_dp_after_dd_p(auto argv, auto seen_dd, auto mode) {
+[[nodiscard]] AlVal xa_be_a64_cli_dp_after_dd_p(auto argv, auto mode) {
   if (!al_is_pair(argv)) {
     return mode;
   } else {
     const auto a = al_head(argv);
     const auto rest = al_tail(argv);
-    if (!al_truthy(seen_dd)) {
-      return xa_be_a64_cli_dp_after_dd_p(rest, al_equal(a, "--"), mode);
-    } else if (al_equal(a, "--a64-dotprod")) {
-      return xa_be_a64_cli_dp_after_dd_p(rest, true, al_sym("on"));
+    if (al_equal(a, "--a64-dotprod")) {
+      return xa_be_a64_cli_dp_after_dd_p(rest, al_sym("on"));
     } else if (al_equal(a, "--no-a64-dotprod")) {
-      return xa_be_a64_cli_dp_after_dd_p(rest, true, al_sym("off"));
+      return xa_be_a64_cli_dp_after_dd_p(rest, al_sym("off"));
     } else if (al_truthy(xa_ffi_cli_obj_val_flag_p(a))) {
       if (al_is_pair(rest)) {
-        return xa_be_a64_cli_dp_after_dd_p(al_tail(rest), true, mode);
+        return xa_be_a64_cli_dp_after_dd_p(al_tail(rest), mode);
       } else {
         return mode;
       }
     } else {
-      return xa_be_a64_cli_dp_after_dd_p(rest, true, mode);
+      return xa_be_a64_cli_dp_after_dd_p(rest, mode);
     }
   }
 }
@@ -1613,14 +1600,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 /// Return `'on`, `'off`, or `nil` based on `--a64-dotprod` / `--no-a64-dotprod` after `--` in compiler process argv.
 // effects: (!io !try)
 [[nodiscard]] AlVal xa_be_a64_cli_dotprod_p() {
-  const auto r = al_try([=]() -> AlVal {
-    return al_sys_argv();
-  });
-  if (al_eq(al_at_c<0>(r), al_sym("ok")) && al_is_pair(al_at_c<1>(r))) {
-    return xa_be_a64_cli_dp_after_dd_p(al_tail(al_at_c<1>(r)), nullptr, nullptr);
-  } else {
-    return nullptr;
-  }
+  return xa_be_a64_cli_dp_after_dd_p(xa_cli_argv_after_dd(), nullptr);
 }
 
 /// Return true when AArch64 ARMv8.2-A `+dotprod` `sdot` should be emitted (pure: OFF by default on every AArch64

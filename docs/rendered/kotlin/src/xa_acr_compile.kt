@@ -3842,7 +3842,7 @@ fun xaAcrCompileX64ObjTdFpc(forms: Any?, td: Any?, o2P: Any?, preemptP: Any?, li
 // Bionic pthreads); --gc-size sets the executable's main nursery.
 // !caps: (!io !fs !try !jit)
 fun xaAcrCompileX64ObjCli(): Any? {
-    val av = xaObjCliAfterDd(sysArgv())
+    val av = xaCliSysArgvAfterDd()
     val defaults = ((emptyMap() + ("target" to "x86-64-linux-android")) + ("lib-prefix" to ""))
     val opts = xaObjCliParse(av, defaults)
     val tgt = opts["target"]
@@ -3867,7 +3867,14 @@ fun xaAcrCompileX64ObjCli(): Any? {
             libP,
             libPfx,
             xaObjMainNurseryBytesTd(opts["gc-size"], xaTgtLookup(tgt)),
-            opts["fp-contract"]
+            run {
+                val fpc = opts["fp-contract"]
+                if (stringp(fpc)) {
+                    fpc
+                } else {
+                    "off"
+                }
+            }
         )
     )
 }
