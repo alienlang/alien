@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 99 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 115 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5369,6 +5369,1049 @@ function xaBeWasmScfgEmitInlif2(blks, bi, il, fx, mc, acc) {
       head(rb0)
     );
     return cons(xaObjWasmEnd(head(rb1)), tail(rb1));
+  }
+}
+
+/** Inline fast path for non-allocating `rt_ffi_val_to_{i64,u64,i32,u32,bool,f64}` calls (falls back to exact runtime routine on slow/error paths). */
+// local
+function xaBeWasmEmitFfiUnbox(nm, vop, dn, fidx, fx, mc, acc) {
+  const ta = (fx.get("ta") ?? null);
+  const tb = (fx.get("tb") ?? null);
+  if (al_equal(nm, "rt_ffi_val_to_bool")) {
+    const r = xaBeWasmOp(vop, 126n, null, fx, mc, acc);
+    return cons(xaBeWasmSet(dn, 126n, fx, xaBeWasmAsm(head(r), i64(7n), op(82n), op(173n))), tail(r));
+  } else if (al_equal(nm, "rt_ffi_val_to_i64")) {
+    const r = xaBeWasmOp(vop, 126n, null, fx, mc, acc);
+    return cons(
+      xaBeWasmSet(
+        dn,
+        126n,
+        fx,
+        xaBeWasmAsm(
+          head(r),
+          ltee(ta),
+          i64(7n),
+          op(131n),
+          op(80n),
+          if_(126n),
+          lget(ta),
+          i64(3n),
+          op(135n),
+          else_(),
+          lget(ta),
+          call(fidx),
+          end()
+        )
+      ),
+      tail(r)
+    );
+  } else if (al_equal(nm, "rt_ffi_val_to_u64")) {
+    const r = xaBeWasmOp(vop, 126n, null, fx, mc, acc);
+    return cons(
+      xaBeWasmSet(
+        dn,
+        126n,
+        fx,
+        xaBeWasmAsm(
+          head(r),
+          ltee(ta),
+          i64(7n),
+          op(131n),
+          op(80n),
+          lget(ta),
+          i64(0n),
+          op(89n),
+          op(113n),
+          if_(126n),
+          lget(ta),
+          i64(3n),
+          op(135n),
+          else_(),
+          lget(ta),
+          call(fidx),
+          end()
+        )
+      ),
+      tail(r)
+    );
+  } else if (al_equal(nm, "rt_ffi_val_to_i32")) {
+    const r = xaBeWasmOp(vop, 126n, null, fx, mc, acc);
+    return cons(
+      xaBeWasmSet(
+        dn,
+        126n,
+        fx,
+        xaBeWasmAsm(
+          head(r),
+          ltee(ta),
+          i64(7n),
+          op(131n),
+          op(80n),
+          lget(ta),
+          i64(3n),
+          op(135n),
+          ltee(tb),
+          i64(2147483648n),
+          op(124n),
+          i64(4294967295n),
+          op(88n),
+          op(113n),
+          if_(126n),
+          lget(tb),
+          else_(),
+          lget(ta),
+          call(fidx),
+          end()
+        )
+      ),
+      tail(r)
+    );
+  } else if (al_equal(nm, "rt_ffi_val_to_u32")) {
+    const r = xaBeWasmOp(vop, 126n, null, fx, mc, acc);
+    return cons(
+      xaBeWasmSet(
+        dn,
+        126n,
+        fx,
+        xaBeWasmAsm(
+          head(r),
+          ltee(ta),
+          i64(7n),
+          op(131n),
+          op(80n),
+          lget(ta),
+          i64(3n),
+          op(135n),
+          ltee(tb),
+          i64(4294967295n),
+          op(88n),
+          op(113n),
+          if_(126n),
+          lget(tb),
+          else_(),
+          lget(ta),
+          call(fidx),
+          end()
+        )
+      ),
+      tail(r)
+    );
+  } else if (al_equal(nm, "rt_ffi_val_to_f64")) {
+    const dm = (fx.get("dm") ?? null);
+    const flbl = (al_eq(xaAirVOpTag(vop), sym("imm-data")) ? xaAirVOpArg1(vop) : null);
+    const de = (((!(flbl === null)) && (!(dm === null))) ? (dm.get(flbl) ?? null) : null);
+    const fbits = (
+      (pairp(de) && al_equal(head(de), "f64"))
+        ? (() => {
+          const pl = nth(1n, de);
+          return xaBeA64ImmFBits((f64p(pl) ? f64ToStr(pl) : al_str(pl)));
+        })()
+        : null
+    );
+    if ((!(fbits === null))) {
+      return cons(xaBeWasmSet(dn, 124n, fx, xaObjWasmF64ConstBits(fbits, acc)), mc);
+    } else {
+      const r = xaBeWasmOp(vop, 126n, null, fx, mc, acc);
+      return cons(
+        xaBeWasmSet(
+          dn,
+          124n,
+          fx,
+          xaBeWasmAsm(
+            head(r),
+            ltee(ta),
+            i64(7n),
+            op(131n),
+            i64(5n),
+            op(81n),
+            if_(124n),
+            lget(ta),
+            i64(4101n),
+            op(125n),
+            ltee(tb),
+            gget(xaBeWasmGLim(16n)),
+            op(88n),
+            if_(124n),
+            lget(tb),
+            op(167n),
+            mem(41n, 3n, 4096n),
+            i64(248n),
+            op(131n),
+            i64(216n),
+            op(81n),
+            if_(124n),
+            lget(tb),
+            op(167n),
+            mem(43n, 3n, 4104n),
+            else_(),
+            lget(ta),
+            call(fidx),
+            end(),
+            else_(),
+            lget(ta),
+            call(fidx),
+            end(),
+            else_(),
+            lget(ta),
+            call(fidx),
+            end()
+          )
+        ),
+        tail(r)
+      );
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Inline fast path for allocating `rt_ffi_{i64_to_val,u64_to_val,box_f64}` calls with cold-only GC spill/reload. */
+// local
+function xaBeWasmEmitFfiBox(nm, vop, dn, fidx, bi, ii, fx, mc, acc) {
+  const ta = (fx.get("ta") ?? null);
+  const tb = (fx.get("tb") ?? null);
+  const tf = (fx.get("tf") ?? null);
+  const ti = (fx.get("ti") ?? null);
+  const xs = xaBeWasmAcross(bi, ii, fx);
+  if (al_equal(nm, "rt_ffi_i64_to_val")) {
+    const r = xaBeWasmOp(vop, 126n, null, fx, mc, acc);
+    return cons(
+      xaBeWasmSet(
+        dn,
+        126n,
+        fx,
+        xaBeWasmAsm(
+          head(r),
+          ltee(ta),
+          i64(1152921504606846976n),
+          op(124n),
+          i64(61n),
+          op(136n),
+          op(80n),
+          if_(126n),
+          lget(ta),
+          i64(3n),
+          op(134n),
+          else_(),
+          xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx),
+          lget(ta),
+          call(fidx),
+          xaBeWasmReloadAt(bi, ii, xs, fx),
+          end()
+        )
+      ),
+      tail(r)
+    );
+  } else if (al_equal(nm, "rt_ffi_u64_to_val")) {
+    const r = xaBeWasmOp(vop, 126n, null, fx, mc, acc);
+    return cons(
+      xaBeWasmSet(
+        dn,
+        126n,
+        fx,
+        xaBeWasmAsm(
+          head(r),
+          ltee(ta),
+          i64(60n),
+          op(136n),
+          op(80n),
+          if_(126n),
+          lget(ta),
+          i64(3n),
+          op(134n),
+          else_(),
+          xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx),
+          lget(ta),
+          call(fidx),
+          xaBeWasmReloadAt(bi, ii, xs, fx),
+          end()
+        )
+      ),
+      tail(r)
+    );
+  } else if (al_equal(nm, "rt_ffi_box_f64")) {
+    const r = xaBeWasmOp(vop, 124n, null, fx, mc, acc);
+    return cons(
+      xaBeWasmSet(
+        dn,
+        126n,
+        fx,
+        xaBeWasmAsm(
+          head(r),
+          lset(tf),
+          gget(xaBeWasmGHp()),
+          i64(16n),
+          op(124n),
+          ltee(ta),
+          gget(xaBeWasmGHp()),
+          op(90n),
+          lget(ta),
+          gget(xaBeWasmGHl()),
+          op(88n),
+          op(113n),
+          gget(xaBeWasmGGcStress()),
+          op(69n),
+          op(113n),
+          if_(126n),
+          gget(xaBeWasmGHp()),
+          ltee(tb),
+          lget(ta),
+          gset(xaBeWasmGHp()),
+          op(167n),
+          ltee(ti),
+          i64(4312n),
+          mem(55n, 3n, 0n),
+          lget(ti),
+          lget(tf),
+          mem(57n, 3n, 8n),
+          lget(tb),
+          i64(5n),
+          op(124n),
+          else_(),
+          xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx),
+          lget(tf),
+          call(fidx),
+          xaBeWasmReloadAt(bi, ii, xs, fx),
+          end()
+        )
+      ),
+      tail(r)
+    );
+  } else {
+    return null;
+  }
+}
+
+/** Inline primitive `rt_ffi_*` host-import marshalers in user functions (`nil` when not applicable). */
+function xaBeWasmEmitFfiInline(nm, args, ds, bi, ii, fx, mc, acc) {
+  if ((al_truthy((fx.get("rt-p") ?? null)) ||
+    al_truthy((fx.get("fn-compact") ?? null)) ||
+    (!(xaListLen(args) === 2n)) ||
+    (ds === null) ||
+    pairp(tail(ds)) ||
+    (al_truthy(xaBeWasmO(mc, "compact")) && (!(al_truthy(xaBeWasmO(mc, "o2"))))))) {
+    return null;
+  } else {
+    const info = xaBeWasmFnInfo(nm, mc);
+    if ((info === null)) {
+      return null;
+    } else {
+      const vop = nth(1n, args);
+      const dn = xaAirVDstName(head(ds));
+      const fidx = nth(0n, info);
+      const u = xaBeWasmEmitFfiUnbox(nm, vop, dn, fidx, fx, mc, acc);
+      if ((!(u === null))) {
+        return u;
+      } else {
+        return xaBeWasmEmitFfiBox(nm, vop, dn, fidx, bi, ii, fx, mc, acc);
+      }
+    }
+  }
+}
+
+/** True when instruction `ins` is `(= (p ptr) (l.alloc 16 4312))` (boxed f64 allocation). */
+// local
+function xaBeWasmF64boxAllocDst(ins) {
+  const ds = xaAirInstDsts(ins);
+  const as = xaAirInstArgs(ins);
+  if ((al_equal(al_str(xaAirInstOp(ins)), "l.alloc") &&
+    pairp(ds) &&
+    (tail(ds) === null) &&
+    (xaListLen(as) === 2n) &&
+    al_eq(xaAirVOpTag(nth(0n, as)), sym("imm-i")) &&
+    (xaAirVOpArg1(nth(0n, as)) === 16n) &&
+    al_eq(xaAirVOpTag(nth(1n, as)), sym("imm-i")) &&
+    (xaAirVOpArg1(nth(1n, as)) === 4312n))) {
+    return xaAirVDstName(head(ds));
+  } else {
+    return null;
+  }
+}
+
+/** If `ins` is `(l.store (type f64) (var p) 8 x)`, return `x`, else nil. */
+// local
+function xaBeWasmF64boxStoreX(ins, p) {
+  const as = xaAirInstArgs(ins);
+  if ((al_equal(al_str(xaAirInstOp(ins)), "l.store") &&
+    (xaListLen(as) === 4n) &&
+    pairp(nth(0n, as)) &&
+    (al_eq(head(nth(0n, as)), sym("type")) || al_eq(head(nth(0n, as)), sym("imm-type"))) &&
+    al_equal(al_str(nth(1n, nth(0n, as))), "f64") &&
+    al_eq(xaAirVOpTag(nth(1n, as)), sym("var")) &&
+    al_equal(xaAirVOpArg1(nth(1n, as)), p) &&
+    al_eq(xaAirVOpTag(nth(2n, as)), sym("imm-i")) &&
+    (xaAirVOpArg1(nth(2n, as)) === 8n))) {
+    return nth(3n, as);
+  } else {
+    return null;
+  }
+}
+
+/** If `ins` is `(= (bv val) (l.tag (var p) 5))`, return `bv`, else nil. */
+// local
+function xaBeWasmF64boxTagDst(ins, p) {
+  const ds = xaAirInstDsts(ins);
+  const as = xaAirInstArgs(ins);
+  if ((al_equal(al_str(xaAirInstOp(ins)), "l.tag") &&
+    pairp(ds) &&
+    (tail(ds) === null) &&
+    (xaListLen(as) === 2n) &&
+    al_eq(xaAirVOpTag(nth(0n, as)), sym("var")) &&
+    al_equal(xaAirVOpArg1(nth(0n, as)), p) &&
+    al_eq(xaAirVOpTag(nth(1n, as)), sym("imm-i")) &&
+    (xaAirVOpArg1(nth(1n, as)) === 5n))) {
+    return xaAirVDstName(head(ds));
+  } else {
+    return null;
+  }
+}
+
+/** Fuse single-use boxed-f64 `l.alloc`+`l.store`+`l.tag`+`call.rt rt_fbip_f64_vec_set` into unboxed 3rd-arg `call.rt`. */
+// local
+function xaBeWasmFuseF64vInsts(insts, i, n, uses, acc) {
+  if ((i >= n)) {
+    return reverse(acc);
+  } else {
+    const i0 = xaAirVInstAt(insts, i);
+    const p = ((al_wrap((i + 4n)) <= n) ? xaBeWasmF64boxAllocDst(i0) : null);
+    const x = (
+      ((!(p === null)) && al_equal((uses.get(p) ?? null), 2n))
+        ? xaBeWasmF64boxStoreX(xaAirVInstAt(insts, al_wrap((i + 1n))), p)
+        : null
+    );
+    const bv = ((!(x === null)) ? xaBeWasmF64boxTagDst(xaAirVInstAt(insts, al_wrap((i + 2n))), p) : null);
+    const i3 = (
+      ((!(bv === null)) && al_equal((uses.get(bv) ?? null), 1n))
+        ? xaAirVInstAt(insts, al_wrap((i + 3n)))
+        : null
+    );
+    const a3 = ((i3 === null) ? null : xaAirInstArgs(i3));
+    if (((!(i3 === null)) &&
+      al_equal(al_str(xaAirInstOp(i3)), "call.rt") &&
+      al_equal(xaAirVCalleeName(a3), "rt_fbip_f64_vec_set") &&
+      (xaListLen(a3) === 4n) &&
+      al_eq(xaAirVOpTag(nth(3n, a3)), sym("var")) &&
+      al_equal(xaAirVOpArg1(nth(3n, a3)), bv))) {
+      return xaBeWasmFuseF64vInsts(insts, al_wrap((i + 4n)), n, uses, cons(
+        xaAirMkInst(
+          xaAirInstDsts(i3),
+          "call.rt",
+          [nth(0n, a3), nth(1n, a3), nth(2n, a3), x],
+          xaAirInstFacts(i3),
+          xaAirInstSrc(i3),
+          xaAirInstAttrs(i3)
+        ),
+        acc
+      ));
+    } else {
+      return xaBeWasmFuseF64vInsts(insts, al_wrap((i + 1n)), n, uses, cons(i0, acc));
+    }
+  }
+}
+
+/** Apply `xa-be-wasm-fuse-f64v-insts` across blocks `bi..nb-1` of one function. */
+// local
+function xaBeWasmFuseF64vBlks(blks, bi, nb, uses, acc) {
+  if ((bi >= nb)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    const b = xaAirVBlkAt(blks, bi);
+    const is = xaAirBlkInsts(b);
+    const nis = xaBeWasmFuseF64vInsts(is, 0n, xaAirVNinsts(is), uses, null);
+    return xaBeWasmFuseF64vBlks(blks, al_wrap((bi + 1n)), nb, uses, cons(
+      xaAirMkBlk(
+        xaAirBlkId(b),
+        xaAirBlkName(b),
+        xaAirBlkParams(b),
+        xaAirListToVec(nis),
+        xaAirBlkTerm(b),
+        xaAirBlkAttrs(b)
+      ),
+      acc
+    ));
+  }
+}
+
+/** Fuse boxed-f64 `rt_fbip_f64_vec_set` sites across function list `fns`. */
+// local
+function xaBeWasmFuseF64vFns(fns, acc) {
+  if ((fns === null)) {
+    return reverse(acc);
+  } else {
+    const fn = head(fns);
+    const blks = xaAirFnBlocks(fn);
+    const nb = xaAirVNblks(blks);
+    return xaBeWasmFuseF64vFns(tail(fns), cons(
+      (
+        (nb <= 0n)
+          ? fn
+          : (() => {
+            const uses = xaBeWasmKconstUses(blks, 0n, nb, new Map());
+            return xaAirMkFn(
+              xaAirFnName(fn),
+              xaAirFnParams(fn),
+              xaAirFnRets(fn),
+              xaAirFnEffects(fn),
+              xaAirFnCaps(fn),
+              xaBeWasmFuseF64vBlks(blks, 0n, nb, uses, null),
+              xaAirFnValtbl(fn),
+              xaAirFnValord(fn),
+              xaAirFnBlkidx(fn),
+              xaAirFnAttrs(fn)
+            );
+          })()
+      ),
+      acc
+    ));
+  }
+}
+
+/** Eliminate redundant f64 heap boxing on `call.rt rt_fbip_f64_vec_set` across AIR-L module `lmod`. */
+function xaBeWasmFuseF64vSetMod(lmod) {
+  return xaAirMkMod(
+    xaAirModName(lmod),
+    xaAirModData(lmod),
+    xaBeWasmFuseF64vFns(xaAirModFuncs(lmod), null),
+    xaAirModAttrs(lmod)
+  );
+}
+
+/** True when `bi` is a hot loop block under `-O2` eligible for inline typed-vector / cons fast paths. */
+// local
+function xaBeWasmTvecHotP(bi, fx, mc) {
+  return (
+    al_truthy(xaBeWasmO(mc, "o2"))
+      ? (
+        (!(al_truthy((fx.get("fn-compact") ?? null))))
+          ? (
+            (!(al_truthy((fx.get("rt-p") ?? null))))
+              ? (() => {
+                const ilb = (fx.get("in-loop-blks") ?? null);
+                return (al_bool((!(ilb === null))) && al_bool((!((ilb.get(bi) ?? null) === null))));
+              })()
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Emit inline bounds/type-checked typed integer vector load (`i32`/`u8`/`i64`), falling back to `fidx` on slow/error paths. */
+// local
+function xaBeWasmEmitTvecRef(kind, vop, iop, dn, fidx, bi, ii, fx, mc, acc) {
+  const ta = (fx.get("ta") ?? null);
+  const tb = (fx.get("tb") ?? null);
+  const tc = (fx.get("tc") ?? null);
+  const ti = (fx.get("ti") ?? null);
+  const sub = (al_eq(kind, sym("i32")) ? 184n : (al_eq(kind, sym("u8")) ? 248n : 136n));
+  const sh = (al_eq(kind, sym("i32")) ? 2n : (al_eq(kind, sym("u8")) ? 0n : 3n));
+  const w = (al_eq(kind, sym("i32")) ? 4n : (al_eq(kind, sym("u8")) ? 1n : 8n));
+  const r0 = xaBeWasmOp(vop, 126n, null, fx, mc, acc);
+  const r1 = xaBeWasmOp(iop, 126n, null, fx, tail(r0), xaObjWasmLocalSet(ta, head(r0)));
+  const xs = (al_eq(kind, sym("i64")) ? xaBeWasmAcross(bi, ii, fx) : null);
+  const shFr = ((sh === 0n) ? null : xaBeWasmAsm(null, i64(sh), op(134n)));
+  const ldFr = (al_eq(kind, sym("i32")) ? xaBeWasmAsm(null, mem(52n, 2n, 4096n), i64(3n), op(134n), br(1n)) : (al_eq(kind, sym("u8")) ? xaBeWasmAsm(null, mem(49n, 0n, 4096n), i64(3n), op(134n), br(1n)) : xaBeWasmAsm(
+    null,
+    mem(41n, 3n, 4096n),
+    ltee(tc),
+    i64(1152921504606846976n),
+    op(124n),
+    i64(61n),
+    op(136n),
+    i64(0n),
+    op(82n),
+    xaObjWasmBrIf(0n),
+    lget(tc),
+    i64(3n),
+    op(134n),
+    br(1n)
+  )));
+  const slowFr = (
+    al_eq(kind, sym("i64"))
+      ? xaBeWasmAsm(
+        null,
+        xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx),
+        lget(ta),
+        lget(tb),
+        call(fidx),
+        xaBeWasmReloadAt(bi, ii, xs, fx)
+      )
+      : xaBeWasmAsm(null, lget(ta), lget(tb), call(fidx))
+  );
+  return cons(
+    xaBeWasmSet(
+      dn,
+      126n,
+      fx,
+      xaBeWasmAsm(
+        head(r1),
+        lset(tb),
+        xaObjWasmBlock(126n),
+        xaObjWasmBlock(64n),
+        lget(ta),
+        i64(7n),
+        op(131n),
+        i64(5n),
+        op(82n),
+        xaObjWasmBrIf(0n),
+        lget(tb),
+        i64(7n),
+        op(131n),
+        op(167n),
+        xaObjWasmBrIf(0n),
+        lget(ta),
+        i64(4101n),
+        op(125n),
+        ltee(tc),
+        gget(xaBeWasmGLim(16n)),
+        op(86n),
+        xaObjWasmBrIf(0n),
+        lget(tc),
+        op(167n),
+        ltee(ti),
+        mem(41n, 3n, 4096n),
+        i64(248n),
+        op(131n),
+        i64(sub),
+        op(82n),
+        xaObjWasmBrIf(0n),
+        lget(tb),
+        i64(3n),
+        op(135n),
+        ltee(tc),
+        lget(ti),
+        mem(41n, 3n, 4104n),
+        op(90n),
+        xaObjWasmBrIf(0n),
+        lget(ti),
+        op(173n),
+        i64(16n),
+        op(124n),
+        lget(tc),
+        xaBeWasmAccAppend(shFr),
+        op(124n),
+        ltee(tc),
+        gget(xaBeWasmGLim(w)),
+        op(86n),
+        xaObjWasmBrIf(0n),
+        lget(tc),
+        op(167n),
+        xaBeWasmAccAppend(ldFr),
+        end(),
+        xaBeWasmAccAppend(slowFr),
+        end()
+      )
+    ),
+    tail(r1)
+  );
+}
+
+/** Emit inline writable/bounds/range-checked `rt_fbip_{i32,u8,i64}_vec_set` (`uses-arena == nil` only). */
+// local
+function xaBeWasmEmitTvecSet(kind, vop, iop, xop, dn, fidx, bi, ii, fx, mc, acc) {
+  const ta = (fx.get("ta") ?? null);
+  const tb = (fx.get("tb") ?? null);
+  const tc = (fx.get("tc") ?? null);
+  const ti = (fx.get("ti") ?? null);
+  const b0 = xaBeWasmTcBase();
+  const ns = (b0 + nth(0n, xaAirTcSlotInfo("nursery-start")));
+  const ne = (b0 + nth(0n, xaAirTcSlotInfo("nursery-end")));
+  const os = (b0 + nth(0n, xaAirTcSlotInfo("old-start")));
+  const ob = (b0 + nth(0n, xaAirTcSlotInfo("old-bump")));
+  const sub = (al_eq(kind, sym("i32")) ? 184n : (al_eq(kind, sym("u8")) ? 248n : 136n));
+  const sh = (al_eq(kind, sym("i32")) ? 2n : (al_eq(kind, sym("u8")) ? 0n : 3n));
+  const w = (al_eq(kind, sym("i32")) ? 4n : (al_eq(kind, sym("u8")) ? 1n : 8n));
+  const r0 = xaBeWasmOp(vop, 126n, null, fx, mc, acc);
+  const r1 = xaBeWasmOp(iop, 126n, null, fx, tail(r0), xaObjWasmLocalSet(ta, head(r0)));
+  const r2 = xaBeWasmOp(xop, 126n, null, fx, tail(r1), xaObjWasmLocalSet(tb, head(r1)));
+  const xs = xaBeWasmAcross(bi, ii, fx);
+  const rngFr = (al_eq(kind, sym("i32")) ? xaBeWasmAsm(
+    null,
+    lget(tc),
+    i64(3n),
+    op(135n),
+    i64(2147483648n),
+    op(124n),
+    i64(4294967295n),
+    op(86n),
+    xaObjWasmBrIf(0n)
+  ) : (al_eq(kind, sym("u8")) ? xaBeWasmAsm(null, lget(tc), i64(3n), op(135n), i64(255n), op(86n), xaObjWasmBrIf(0n)) : null));
+  const sh64Fr = ((sh === 0n) ? null : xaBeWasmAsm(null, i64(sh), op(134n)));
+  const sh32Fr = ((sh === 0n) ? null : xaBeWasmAsm(null, i32(sh), op(116n)));
+  const stFr = (al_eq(kind, sym("i32")) ? xaBeWasmAsm(null, mem(62n, 2n, 4096n)) : (al_eq(kind, sym("u8")) ? xaBeWasmAsm(null, mem(60n, 0n, 4096n)) : xaBeWasmAsm(null, mem(55n, 3n, 4096n))));
+  return cons(
+    xaBeWasmSet(
+      dn,
+      126n,
+      fx,
+      xaBeWasmAsm(
+        head(r2),
+        lset(tc),
+        xaObjWasmBlock(126n),
+        xaObjWasmBlock(64n),
+        lget(ta),
+        i64(7n),
+        op(131n),
+        i64(5n),
+        op(82n),
+        xaObjWasmBrIf(0n),
+        lget(tb),
+        i64(7n),
+        op(131n),
+        op(167n),
+        xaObjWasmBrIf(0n),
+        lget(tc),
+        i64(7n),
+        op(131n),
+        op(167n),
+        xaObjWasmBrIf(0n),
+        xaBeWasmAccAppend(rngFr),
+        lget(ta),
+        i64(4101n),
+        op(125n),
+        gget(xaBeWasmGLim(16n)),
+        op(86n),
+        xaObjWasmBrIf(0n),
+        lget(ta),
+        i64(4101n),
+        op(125n),
+        op(167n),
+        ltee(ti),
+        mem(41n, 3n, 4096n),
+        i64(248n),
+        op(131n),
+        i64(sub),
+        op(82n),
+        xaObjWasmBrIf(0n),
+        lget(ta),
+        i64(5n),
+        op(125n),
+        i32(ns),
+        mem(41n, 3n, 0n),
+        op(90n),
+        lget(ta),
+        i64(5n),
+        op(125n),
+        i32(ne),
+        mem(41n, 3n, 0n),
+        op(84n),
+        op(113n),
+        lget(ta),
+        i64(5n),
+        op(125n),
+        i32(os),
+        mem(41n, 3n, 0n),
+        op(90n),
+        lget(ta),
+        i64(5n),
+        op(125n),
+        i32(ob),
+        mem(41n, 3n, 0n),
+        op(84n),
+        op(113n),
+        op(114n),
+        op(69n),
+        xaObjWasmBrIf(0n),
+        lget(tb),
+        i64(3n),
+        op(135n),
+        lget(ti),
+        mem(41n, 3n, 4104n),
+        op(90n),
+        xaObjWasmBrIf(0n),
+        lget(ti),
+        op(173n),
+        i64(16n),
+        op(124n),
+        lget(tb),
+        i64(3n),
+        op(135n),
+        xaBeWasmAccAppend(sh64Fr),
+        op(124n),
+        gget(xaBeWasmGLim(w)),
+        op(86n),
+        xaObjWasmBrIf(0n),
+        lget(ti),
+        i32(16n),
+        op(106n),
+        lget(tb),
+        i64(3n),
+        op(135n),
+        op(167n),
+        xaBeWasmAccAppend(sh32Fr),
+        op(106n),
+        lget(tc),
+        i64(3n),
+        op(135n),
+        xaBeWasmAccAppend(stFr),
+        lget(ta),
+        br(1n),
+        end(),
+        xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx),
+        lget(ta),
+        lget(tb),
+        lget(tc),
+        call(fidx),
+        xaBeWasmReloadAt(bi, ii, xs, fx),
+        end()
+      )
+    ),
+    tail(r2)
+  );
+}
+
+/** Emit inline unboxed `rt_fbip_f64_vec_set(v, idx, x_f64)` with zero heap boxing on the writable fast path. */
+// local
+function xaBeWasmEmitF64vSetU(vop, iop, xop, dn, bi, ii, fx, mc, acc) {
+  const ta = (fx.get("ta") ?? null);
+  const tb = (fx.get("tb") ?? null);
+  const tc = (fx.get("tc") ?? null);
+  const ti = (fx.get("ti") ?? null);
+  const tf = (fx.get("tf") ?? null);
+  const sinfo = xaBeWasmFnInfo("rt_wasm_fbip_f64_vec_set_slow", mc);
+  const sfidx = nth(0n, sinfo);
+  const caps = (mc.get("caps") ?? null);
+  const noAr = (al_bool((!(caps === null))) && al_bool(((caps.get("uses-arena") ?? null) === null)));
+  const xs = xaBeWasmAcross(bi, ii, fx);
+  const r0 = xaBeWasmOp(vop, 126n, null, fx, mc, acc);
+  const r1 = xaBeWasmOp(iop, 126n, null, fx, tail(r0), xaObjWasmLocalSet(ta, head(r0)));
+  const r2 = xaBeWasmOp(xop, 124n, null, fx, tail(r1), xaObjWasmLocalSet(tb, head(r1)));
+  if ((!al_truthy(noAr))) {
+    return cons(
+      xaBeWasmSet(
+        dn,
+        126n,
+        fx,
+        xaBeWasmAsm(
+          head(r2),
+          lset(tf),
+          xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx),
+          lget(ta),
+          lget(tb),
+          lget(tf),
+          call(sfidx),
+          xaBeWasmReloadAt(bi, ii, xs, fx)
+        )
+      ),
+      tail(r2)
+    );
+  } else {
+    const b0 = xaBeWasmTcBase();
+    const ns = (b0 + nth(0n, xaAirTcSlotInfo("nursery-start")));
+    const ne = (b0 + nth(0n, xaAirTcSlotInfo("nursery-end")));
+    const os = (b0 + nth(0n, xaAirTcSlotInfo("old-start")));
+    const ob = (b0 + nth(0n, xaAirTcSlotInfo("old-bump")));
+    return cons(
+      xaBeWasmSet(
+        dn,
+        126n,
+        fx,
+        xaBeWasmAsm(
+          head(r2),
+          lset(tf),
+          xaObjWasmBlock(126n),
+          xaObjWasmBlock(64n),
+          lget(ta),
+          i64(7n),
+          op(131n),
+          i64(5n),
+          op(82n),
+          xaObjWasmBrIf(0n),
+          lget(tb),
+          i64(7n),
+          op(131n),
+          op(167n),
+          xaObjWasmBrIf(0n),
+          lget(ta),
+          i64(4101n),
+          op(125n),
+          ltee(tc),
+          gget(xaBeWasmGLim(16n)),
+          op(86n),
+          xaObjWasmBrIf(0n),
+          lget(tc),
+          op(167n),
+          ltee(ti),
+          mem(41n, 3n, 4096n),
+          i64(248n),
+          op(131n),
+          i64(56n),
+          op(82n),
+          xaObjWasmBrIf(0n),
+          lget(ta),
+          i64(5n),
+          op(125n),
+          ltee(tc),
+          i32(ns),
+          mem(41n, 3n, 0n),
+          op(90n),
+          lget(tc),
+          i32(ne),
+          mem(41n, 3n, 0n),
+          op(84n),
+          op(113n),
+          lget(tc),
+          i32(os),
+          mem(41n, 3n, 0n),
+          op(90n),
+          lget(tc),
+          i32(ob),
+          mem(41n, 3n, 0n),
+          op(84n),
+          op(113n),
+          op(114n),
+          op(69n),
+          xaObjWasmBrIf(0n),
+          lget(tb),
+          i64(3n),
+          op(135n),
+          ltee(tc),
+          lget(ti),
+          mem(41n, 3n, 4104n),
+          op(90n),
+          xaObjWasmBrIf(0n),
+          lget(ti),
+          op(173n),
+          i64(16n),
+          op(124n),
+          lget(tc),
+          i64(3n),
+          op(134n),
+          op(124n),
+          ltee(tc),
+          gget(xaBeWasmGLim(8n)),
+          op(86n),
+          xaObjWasmBrIf(0n),
+          lget(tc),
+          op(167n),
+          lget(tf),
+          mem(57n, 3n, 4096n),
+          lget(ta),
+          br(1n),
+          end(),
+          xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx),
+          lget(ta),
+          lget(tb),
+          lget(tf),
+          call(sfidx),
+          xaBeWasmReloadAt(bi, ii, xs, fx),
+          end()
+        )
+      ),
+      tail(r2)
+    );
+  }
+}
+
+/** Emit inline 24-byte bump-alloc fast path for `rt_b_cons(a, b)` with cold-only GC spill/reload. */
+// local
+function xaBeWasmEmitConsInline(aop, bop, dn, fidx, bi, ii, fx, mc, acc) {
+  const ta = (fx.get("ta") ?? null);
+  const tb = (fx.get("tb") ?? null);
+  const tc = (fx.get("tc") ?? null);
+  const ti = (fx.get("ti") ?? null);
+  const xs = xaBeWasmAcross(bi, ii, fx);
+  const r0 = xaBeWasmOp(aop, 126n, null, fx, mc, acc);
+  const r1 = xaBeWasmOp(bop, 126n, null, fx, tail(r0), xaObjWasmLocalSet(ta, head(r0)));
+  return cons(
+    xaBeWasmSet(
+      dn,
+      126n,
+      fx,
+      xaBeWasmAsm(
+        head(r1),
+        lset(tb),
+        gget(xaBeWasmGHp()),
+        i64(24n),
+        op(124n),
+        ltee(tc),
+        gget(xaBeWasmGHp()),
+        op(90n),
+        lget(tc),
+        gget(xaBeWasmGHl()),
+        op(88n),
+        op(113n),
+        gget(xaBeWasmGGcStress()),
+        op(69n),
+        op(113n),
+        if_(126n),
+        gget(xaBeWasmGHp()),
+        lget(tc),
+        gset(xaBeWasmGHp()),
+        ltee(tc),
+        op(167n),
+        ltee(ti),
+        i64(6152n),
+        mem(55n, 3n, 0n),
+        lget(ti),
+        lget(ta),
+        mem(55n, 3n, 8n),
+        lget(ti),
+        lget(tb),
+        mem(55n, 3n, 16n),
+        lget(tc),
+        i64(1n),
+        op(124n),
+        else_(),
+        xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx),
+        lget(ta),
+        lget(tb),
+        call(fidx),
+        xaBeWasmReloadAt(bi, ii, xs, fx),
+        end()
+      )
+    ),
+    tail(r1)
+  );
+}
+
+/** Inline hot `-O2` typed-vector ref/set and `cons` fast paths in user functions (`nil` when not applicable). */
+function xaBeWasmEmitTvecInline(nm, args, ds, bi, ii, fx, mc, acc) {
+  if ((al_truthy((fx.get("rt-p") ?? null)) || (ds === null) || pairp(tail(ds)))) {
+    return null;
+  } else {
+    const dn = xaAirVDstName(head(ds));
+    const nargs = xaListLen(args);
+    const caps = (mc.get("caps") ?? null);
+    const noAr = (al_bool((!(caps === null))) && al_bool(((caps.get("uses-arena") ?? null) === null)));
+    if ((al_equal(nm, "rt_fbip_f64_vec_set") &&
+      (nargs === 4n) &&
+      al_truthy((() => {
+        const xop = nth(3n, args);
+        return (
+          al_eq(xaAirVOpTag(xop), sym("imm-f")) ||
+          (al_eq(xaAirVOpTag(xop), sym("var")) && al_bool((xaBeWasmLvt(xaAirVOpArg1(xop), fx) === 124n)))
+        );
+      })()))) {
+      return xaBeWasmEmitF64vSetU(nth(1n, args), nth(2n, args), nth(3n, args), dn, bi, ii, fx, mc, acc);
+    } else if ((!(al_truthy(xaBeWasmTvecHotP(bi, fx, mc))))) {
+      return null;
+    } else {
+      const info = xaBeWasmFnInfo(nm, mc);
+      if ((info === null)) {
+        return null;
+      } else {
+        const fidx = nth(0n, info);
+        if ((al_equal(nm, "rt_b_i32_vec_ref") && (nargs === 3n))) {
+          return xaBeWasmEmitTvecRef(sym("i32"), nth(1n, args), nth(2n, args), dn, fidx, bi, ii, fx, mc, acc);
+        } else if ((al_equal(nm, "rt_b_u8_vec_ref") && (nargs === 3n))) {
+          return xaBeWasmEmitTvecRef(sym("u8"), nth(1n, args), nth(2n, args), dn, fidx, bi, ii, fx, mc, acc);
+        } else if ((al_equal(nm, "rt_b_i64_vec_ref") && (nargs === 3n))) {
+          return xaBeWasmEmitTvecRef(sym("i64"), nth(1n, args), nth(2n, args), dn, fidx, bi, ii, fx, mc, acc);
+        } else if ((al_truthy(noAr) && al_equal(nm, "rt_fbip_i32_vec_set") && (nargs === 4n))) {
+          return xaBeWasmEmitTvecSet(sym("i32"), nth(1n, args), nth(2n, args), nth(3n, args), dn, fidx, bi, ii, fx, mc, acc);
+        } else if ((al_truthy(noAr) && al_equal(nm, "rt_fbip_u8_vec_set") && (nargs === 4n))) {
+          return xaBeWasmEmitTvecSet(sym("u8"), nth(1n, args), nth(2n, args), nth(3n, args), dn, fidx, bi, ii, fx, mc, acc);
+        } else if ((al_truthy(noAr) && al_equal(nm, "rt_fbip_i64_vec_set") && (nargs === 4n))) {
+          return xaBeWasmEmitTvecSet(sym("i64"), nth(1n, args), nth(2n, args), nth(3n, args), dn, fidx, bi, ii, fx, mc, acc);
+        } else if ((al_equal(nm, "rt_b_cons") && (nargs === 3n))) {
+          return xaBeWasmEmitConsInline(nth(1n, args), nth(2n, args), dn, fidx, bi, ii, fx, mc, acc);
+        } else {
+          return null;
+        }
+      }
+    }
   }
 }
 

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 184 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 191 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -294,11 +294,7 @@ def xa_be_wasm_mem_plan(image_pages, wasi, imports, mc):
     init_pages = (image_pages if (image_pages > min_pages) else min_pages)
     heap_pages = xa_be_wasm_init_heap_pages(mc)
     need_pages = al_wrap((image_pages + heap_pages))
-    if al_truthy((
-        al_bool((image_pages > max_pages))
-        if al_num_eq(heap_pages, 0)
-        else al_bool((image_pages >= max_pages))
-    )):
+    if (image_pages > max_pages):
         raise RuntimeError(("xa-be-wasm: static image (" + str(image_pages) + " pages) meets or exceeds wasm32 memory maximum (" + str(max_pages) + " pages)"))
     elif (need_pages > max_pages):
         raise RuntimeError(("xa-be-wasm: wasm32 memory maximum (" + str(max_pages) + " pages) cannot hold the static image (" + str(image_pages) + " pages) plus the runtime startup heap; it needs at least " + str(need_pages) + " pages"))
@@ -306,14 +302,19 @@ def xa_be_wasm_mem_plan(image_pages, wasi, imports, mc):
         return [init_pages, max_pages, imp_mem]
 
 # Whole 64 KiB pages the runtime maps above the static image while it starts (rt_init_main_tc): the --gc-size
-# nursery and the 135168-byte symbol table (0 when proven zero-heap & zero-syms).
+# nursery (when uses-heap) plus the symbol table (4 KiB under --wasm-embedded, 135168 B otherwise, when uses-syms).
 def xa_be_wasm_init_heap_pages(mc):
     caps = mc.get("caps")
-    if ((not (caps is None)) and (caps.get("uses-heap") is None) and (caps.get("uses-syms") is None)):
+    use_h = (al_bool((caps is None)) or al_bool((not (caps.get("uses-heap") is None))))
+    use_s = (al_bool((caps is None)) or al_bool((not (caps.get("uses-syms") is None))))
+    nb = xa_be_wasm_mg(mc, "nursery")
+    h_b = ((nb if numberp(nb) else 4194304) if al_truthy(use_h) else 0)
+    s_b = ((4096 if al_truthy(xa_be_wasm_o(mc, "embedded")) else 135168) if al_truthy(use_s) else 0)
+    tot = al_wrap((h_b + s_b))
+    if (tot <= 0):
         return 0
     else:
-        nb = xa_be_wasm_mg(mc, "nursery")
-        return al_div(al_wrap((al_wrap(((nb if numberp(nb) else 4194304) + 135168)) + 65535)), 65536)
+        return al_div(al_wrap((tot + 65535)), 65536)
 
 # True when an import entry of `imps` (`(module field ...)`) is `env.<field>`.
 def xa_be_wasm_env_import_p(imps, field):
@@ -767,7 +768,7 @@ def xa_be_wasm_layout_data_shaken(pre_recs, nimp, export_fidxs, bclo_refs, mc3):
     raw_kept = xa_be_wasm_flatten_live_blks(raw_blks, ref_final, None)
     own_kept = (
         xa_be_wasm_shake_own_data(owndata, ref_final, pairp(mc3b.get("thunk-ord")), None)
-        if al_truthy(mc3b.get("mcu-nogc"))
+        if (al_truthy(mc3b.get("mcu-nogc")) or al_truthy(xa_be_wasm_o(mc3b, "compact")))
         else owndata
     )
     udata = (
@@ -792,11 +793,9 @@ def xa_be_wasm_layout_data_shaken(pre_recs, nimp, export_fidxs, bclo_refs, mc3):
     daliases = tail(dd)
     base = xa_be_wasm_data_base(mc3b)
     p1 = xa_be_wasm_data_pass1(data_all, base, {})
-    ffi_base = xa_be_wasm_align(
-        (al_wrap((head(p1) + 4096)) if al_truthy(mc3b.get("mcu-nogc")) else head(p1)),
-        65536
-    )
-    ffi_limit = (ffi_base + xa_be_wasm_ffi_size(mc3b))
+    ffi_sz = xa_be_wasm_ffi_size(mc3b)
+    ffi_base = (xa_be_wasm_align(al_wrap((head(p1) + 4096)), 65536) if al_truthy(mc3b.get("mcu-nogc")) else (xa_be_wasm_align(head(p1), 4096) if (al_truthy(mc3b.get("compact-tc")) and al_num_eq(ffi_sz, 0)) else xa_be_wasm_align(head(p1), 65536)))
+    ffi_limit = (ffi_base + ffi_sz)
     mmap_base = ffi_limit
     amap0 = xa_be_wasm_apply_aliases(map_keys(daliases), daliases, tail(p1))
     amap = (
@@ -1404,7 +1403,7 @@ def xa_be_wasm_caps_exts(exts, m):
 
 # Compute closed-world capability and constructible-subtype flags for a shaken wasm32 user module.
 def xa_be_wasm_analyze_caps(lmod, dm, exps, exts, bclo_flbls):
-    m0 = (xa_be_wasm_caps_exts(exts, map_put({}, "uses-ffi-cleanup", True)) if pairp(exts) else {})
+    m0 = (xa_be_wasm_caps_exts(exts, {}) if pairp(exts) else {})
     m1 = xa_be_wasm_caps_exps(exps, m0)
     m2 = xa_be_wasm_caps_flbls(bclo_flbls, m1)
     m3 = xa_be_wasm_caps_fns(xa_air_mod_funcs(lmod), dm, m2)
@@ -2755,16 +2754,16 @@ def xa_be_wasm_mcu_cand_p(td, lib_p, caps, exps, exts, bclo_flbls, ufns):
         else None
     )
 
-# Context-aware lowest shadow-stack address (8 KiB in 1-page MCU zero-GC mode, 135168 otherwise).
+# Context-aware lowest shadow-stack address (8 KiB in compact-TC / 1-page MCU mode, 135168 otherwise).
 def xa_be_wasm_shadow_lo_mc(mc):
-    if al_truthy(mc.get("mcu-nogc")):
+    if al_truthy(xa_be_wasm_compact_mem_p(mc)):
         return 8192
     else:
         return xa_be_wasm_shadow_lo()
 
-# Context-aware soft shadow-stack limit (12 KiB in 1-page MCU zero-GC mode, 200704 otherwise).
+# Context-aware soft shadow-stack limit (12 KiB in compact-TC / 1-page MCU mode, 200704 otherwise).
 def xa_be_wasm_shadow_soft_mc(mc):
-    if al_truthy(mc.get("mcu-nogc")):
+    if al_truthy(xa_be_wasm_compact_mem_p(mc)):
         return 12288
     else:
         return xa_be_wasm_shadow_soft()
@@ -3876,9 +3875,9 @@ def xa_be_wasm_shake_own_data(xs, ref_final, has_thunks, acc):
         else:
             return xa_be_wasm_shake_own_data(tail(xs), ref_final, has_thunks, cons(x, acc))
 
-# Initialize the host FFI free-list extent header (omitted in 1-page zero-pointer-FFI MCU mode).
+# Initialize the host FFI free-list extent header (omitted when `ffi-size == 0` under MCU or lazy `--wasm-embedded`).
 def xa_be_wasm_init_ffi_arena(mc, acc):
-    if al_truthy(mc.get("mcu-nogc")):
+    if (xa_be_wasm_ffi_size(mc) <= 0):
         return acc
     else:
         return xa_be_wasm_asm(
@@ -3897,9 +3896,9 @@ def xa_be_wasm_init_ffi_arena(mc, acc):
             mem(55, 3, 8)
         )
 
-# Save activation state into six i64 locals from sv (skips high-TC arena/ffi/cstr reads in MCU zero-GC mode).
+# Save activation state into six i64 locals from sv (skips high-TC arena/ffi/cstr reads in compact-TC / MCU mode).
 def xa_be_wasm_save_state(sv, mc, acc):
-    if al_truthy(mc.get("mcu-nogc")):
+    if al_truthy(xa_be_wasm_compact_mem_p(mc)):
         return xa_be_wasm_asm(
             acc,
             gget(xa_be_wasm_g_ssp()),
@@ -3935,6 +3934,177 @@ def xa_be_wasm_save_state(sv, mc, acc):
             lset(al_wrap((sv + 5)))
         )
 
+# True when `cn` is a Wasm-owned compact-TC-safe runtime GC helper allowed to receive `tc` (`(tc-load base)`).
+# local
+def xa_be_wasm_ctc_safe_callee_p(cn):
+    return (
+        xa_set_has(
+            cn,
+            " rt_w1s_gc_scan_all_roots rt_w1s_gc_scan_all_roots_minor rt_w1s_gc_scan_range_2gen rt_w1s_gc_sweep_syms_2gen rt_w1s_sync_arenas rt_w1s_fut_weak_sweep rt_w1s_sbin_sweep rt_w1s_old_soft_oe rt_w1s_max_heap_cap_tc "
+        )
+        if stringp(cn)
+        else None
+    )
+
+# True when any operand in `ops` is a `var` present in TC-base offset map `tcv`.
+# local
+def xa_be_wasm_ctc_ops_use_tcv_p(ops, tcv):
+    if (ops is None):
+        return None
+    elif (pairp(head(ops)) and
+        al_eq(xa_air_v_op_tag(head(ops)), sym("var")) and
+        (not (tcv.get(xa_air_v_op_arg1(head(ops))) is None))):
+        return True
+    else:
+        return xa_be_wasm_ctc_ops_use_tcv_p(tail(ops), tcv)
+
+# Verify instructions `i..n-1` of a block never touch TC offsets >= 4096 (allowing folded arena-base/depth loads when arena-free).
+# Returns updated `tcv` map (`ssa-name -> tc-byte-offset`), or `nil` on any disallowed or unprovable TC access.
+# local
+def xa_be_wasm_ctc_insts_ok(insts, i, n, tcv):
+    if (i >= n):
+        return tcv
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        op = str(xa_air_inst_op(ins))
+        args = xa_air_inst_args(ins)
+        ds = xa_air_inst_dsts(ins)
+        dn = (xa_air_v_dst_name(head(ds)) if (pairp(ds) and (tail(ds) is None)) else None)
+        if al_equal(op, "l.tc.addr"):
+            return None
+        elif (al_equal(op, "l.tc.load") or al_equal(op, "l.tc.store")):
+            ty = xa_be_wasm_imm_type(args)
+            rem = (args if (ty is None) else tail(args))
+            sn = (xa_air_v_tc_slot_name(head(rem)) if pairp(rem) else "")
+            sinfo = xa_air_tc_slot_info(sn)
+            if (al_equal(op, "l.tc.load") and al_equal(sn, "base") and (not (dn is None))):
+                return xa_be_wasm_ctc_insts_ok(insts, al_wrap((i + 1)), n, map_put(tcv, dn, 0))
+            elif (al_equal(op, "l.tc.load") and
+                (al_equal(sn, "arena-base") or al_equal(sn, "arena-depth") or al_equal(sn, "sandbox"))):
+                return xa_be_wasm_ctc_insts_ok(insts, al_wrap((i + 1)), n, tcv)
+            elif (pairp(sinfo) and
+                numberp(nth(0, sinfo)) and
+                (nth(0, sinfo) >= 0) and
+                (al_wrap((nth(0, sinfo) + 8)) <= 4096)):
+                return xa_be_wasm_ctc_insts_ok(insts, al_wrap((i + 1)), n, tcv)
+            else:
+                return None
+        elif (not al_truthy(xa_be_wasm_ctc_ops_use_tcv_p(args, tcv))):
+            return xa_be_wasm_ctc_insts_ok(insts, al_wrap((i + 1)), n, tcv)
+        elif ((al_equal(op, "l.copy") or
+                al_equal(op, "l.i64.to.ptr") or
+                al_equal(op, "l.ptr.to.i64") or
+                al_equal(op, "h.refine")) and
+            pairp(args) and
+            al_eq(xa_air_v_op_tag(head(args)), sym("var")) and
+            (not (dn is None))):
+            return xa_be_wasm_ctc_insts_ok(insts, al_wrap((i + 1)), n, map_put(tcv, dn, tcv.get(xa_air_v_op_arg1(head(args)))))
+        elif (al_equal(op, "l.add") and al_num_eq(xa_list_len(args), 2) and (not (dn is None))):
+            a0 = nth(0, args)
+            a1 = nth(1, args)
+            v0 = (tcv.get(xa_air_v_op_arg1(a0)) if al_eq(xa_air_v_op_tag(a0), sym("var")) else None)
+            v1 = (tcv.get(xa_air_v_op_arg1(a1)) if al_eq(xa_air_v_op_tag(a1), sym("var")) else None)
+            k = (al_wrap((v0 + xa_air_v_op_arg1(a1))) if ((not (v0 is None)) and al_eq(xa_air_v_op_tag(a1), sym("imm-i"))) else (al_wrap((v1 + xa_air_v_op_arg1(a0))) if ((not (v1 is None)) and al_eq(xa_air_v_op_tag(a0), sym("imm-i"))) else -1))
+            if ((k >= 0) and (k <= 4096)):
+                return xa_be_wasm_ctc_insts_ok(insts, al_wrap((i + 1)), n, map_put(tcv, dn, k))
+            else:
+                return None
+        elif ((al_equal(op, "l.load") or al_equal(op, "l.store")) and pairp(args)):
+            rem = (args if (xa_be_wasm_imm_type(args) is None) else tail(args))
+            bop = (nth(0, rem) if pairp(rem) else None)
+            oop = (nth(1, rem) if (pairp(rem) and pairp(tail(rem))) else None)
+            bv = (
+                tcv.get(xa_air_v_op_arg1(bop))
+                if ((not (bop is None)) and al_eq(xa_air_v_op_tag(bop), sym("var")))
+                else None
+            )
+            ov = (
+                xa_air_v_op_arg1(oop)
+                if ((not (oop is None)) and al_eq(xa_air_v_op_tag(oop), sym("imm-i")))
+                else -1
+            )
+            if ((not (bv is None)) and (ov >= 0) and (al_wrap((al_wrap((bv + ov)) + 8)) <= 4096)):
+                return xa_be_wasm_ctc_insts_ok(insts, al_wrap((i + 1)), n, tcv)
+            else:
+                return None
+        elif ((al_equal(op, "call") or al_equal(op, "call.u") or al_equal(op, "call.rt")) and
+            al_truthy(xa_be_wasm_ctc_safe_callee_p(xa_air_v_callee_name(args)))):
+            return xa_be_wasm_ctc_insts_ok(insts, al_wrap((i + 1)), n, tcv)
+        else:
+            return None
+
+# Verify all blocks `bi..nb-1` of one function obey the compact 4 KiB TC invariant.
+# local
+def xa_be_wasm_ctc_blks_ok(blks, bi, nb, tcv):
+    if (bi >= nb):
+        return True
+    else:
+        b = xa_air_v_blk_at(blks, bi)
+        insts = xa_air_blk_insts(b)
+        tcv1 = xa_be_wasm_ctc_insts_ok(insts, 0, xa_air_v_ninsts(insts), tcv)
+        if (tcv1 is None):
+            return None
+        else:
+            tm = xa_air_blk_term(b)
+            top = ("" if (tm is None) else str(xa_air_term_op(tm)))
+            targs = (None if (tm is None) else xa_air_term_args(tm))
+            tm_ok = (
+                True
+                if (not al_truthy(xa_be_wasm_ctc_ops_use_tcv_p(targs, tcv1)))
+                else (
+                    xa_be_wasm_ctc_safe_callee_p(xa_air_v_callee_name(targs))
+                    if (al_equal(top, "tailcall") or al_equal(top, "tailcall.u") or al_equal(top, "tailcall.rt"))
+                    else None
+                )
+            )
+            if al_truthy(tm_ok):
+                return xa_be_wasm_ctc_blks_ok(blks, al_wrap((bi + 1)), nb, tcv1)
+            else:
+                return None
+
+# Verify every AIR-L function in `fns` obeys the compact 4 KiB TC invariant (skipping `rt_w1s_gc_scan_all_roots` when specialized).
+def xa_be_wasm_fns_compact_tc_ok_p(fns):
+    if (fns is None):
+        return True
+    else:
+        f = head(fns)
+        nm = str(xa_air_fn_name(f))
+        blks = xa_air_fn_blocks(f)
+        if (al_equal(nm, "rt_w1s_gc_scan_all_roots") or
+            al_truthy(xa_be_wasm_ctc_blks_ok(blks, 0, xa_air_v_nblks(blks), {}))):
+            return xa_be_wasm_fns_compact_tc_ok_p(tail(fns))
+        else:
+            return None
+
+# Pre-RT compact-TC candidate gate for `--wasm-embedded` modules without explicit `--wasm-stack-size`, arenas, or FFI cleanup.
+def xa_be_wasm_compact_tc_cand_p(td, caps, ufns):
+    wo = nth(8, td)
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (xa_be_wasm_fns_compact_tc_ok_p(ufns) if (caps.get("has-mut-bytes") is None) else None)
+                            if (caps.get("has-ext-bytes") is None)
+                            else None
+                        )
+                        if (caps.get("uses-ffi-cleanup") is None)
+                        else None
+                    )
+                    if (caps.get("uses-arena") is None)
+                    else None
+                )
+                if (wo.get("stack-kib") is None)
+                else None
+            )
+            if (not (wo.get("embedded") is None))
+            else None
+        )
+        if (not (wo is None))
+        else None
+    )
+
 # True when a Wasm module satisfies all MCU 1-page zero-heap / zero-FFI-arena constraints.
 # local
 def xa_be_wasm_mcu_ok_p(rt_built, caps, rfns, own_fns):
@@ -3960,8 +4130,43 @@ def xa_be_wasm_mcu_ok_p(rt_built, caps, rfns, own_fns):
         else None
     )
 
-# Build and verify the Wasm runtime, falling back cleanly to full non-MCU runtime if late MCU verification rejects.
+# True when a Wasm module satisfies all compact 4 KiB TC constraints across user and lowered runtime routines.
+# local
+def xa_be_wasm_ctc_ok_p(rt_built, caps, rfns, own_fns, ufns):
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                xa_be_wasm_fns_compact_tc_ok_p(own_fns)
+                                if al_truthy(xa_be_wasm_fns_compact_tc_ok_p(rfns))
+                                else None
+                            )
+                            if al_truthy(xa_be_wasm_fns_compact_tc_ok_p(ufns))
+                            else None
+                        )
+                        if (caps.get("has-mut-bytes") is None)
+                        else None
+                    )
+                    if (caps.get("has-ext-bytes") is None)
+                    else None
+                )
+                if (caps.get("uses-ffi-cleanup") is None)
+                else None
+            )
+            if (caps.get("uses-arena") is None)
+            else None
+        )
+        if al_truthy(nth(8, rt_built))
+        else None
+    )
+
+# Build and verify the Wasm runtime, falling back cleanly if late MCU or compact-TC verification rejects.
+# Returns `(list rt-built mcu-ok ctc-ok)`.
 def xa_be_wasm_build_rt_checked(td, lmod2, cmod, data_map, bclo_flbls, bclo_refs0, exps, exts, caps0, lib_p):
+    ufns = xa_air_mod_funcs(lmod2)
     r0 = xa_be_wasm_build_rt_mode(
         td,
         lmod2,
@@ -3973,28 +4178,58 @@ def xa_be_wasm_build_rt_checked(td, lmod2, cmod, data_map, bclo_flbls, bclo_refs
         exts,
         caps0,
         lib_p,
+        True,
         True
     )
-    ok0 = xa_be_wasm_mcu_ok_p(r0, nth(5, r0), nth(0, r0), nth(1, r0))
-    if (al_truthy(nth(7, r0)) and (not al_truthy(ok0))):
-        return cons(
-            xa_be_wasm_build_rt_mode(
-                td,
-                lmod2,
-                cmod,
-                data_map,
-                bclo_flbls,
-                bclo_refs0,
-                exps,
-                exts,
-                caps0,
-                lib_p,
-                None
-            ),
-            None
+    ok_m = xa_be_wasm_mcu_ok_p(r0, nth(5, r0), nth(0, r0), nth(1, r0))
+    ok_c = (ok_m if al_truthy(ok_m) else xa_be_wasm_ctc_ok_p(r0, nth(5, r0), nth(0, r0), nth(1, r0), ufns))
+    bad_m = (al_bool((not al_truthy(ok_m))) if al_truthy(nth(7, r0)) else None)
+    bad_c = (al_bool((not al_truthy(ok_c))) if al_truthy(nth(8, r0)) else None)
+    if (al_truthy(bad_m) or al_truthy(bad_c)):
+        r1 = xa_be_wasm_build_rt_mode(
+            td,
+            lmod2,
+            cmod,
+            data_map,
+            bclo_flbls,
+            bclo_refs0,
+            exps,
+            exts,
+            caps0,
+            lib_p,
+            (al_bool((not al_truthy(bad_m))) if al_truthy(nth(7, r0)) else None),
+            (al_bool((not al_truthy(bad_c))) if al_truthy(nth(8, r0)) else None)
         )
+        ok_m1 = xa_be_wasm_mcu_ok_p(r1, nth(5, r1), nth(0, r1), nth(1, r1))
+        ok_c1 = (
+            ok_m1
+            if al_truthy(ok_m1)
+            else xa_be_wasm_ctc_ok_p(r1, nth(5, r1), nth(0, r1), nth(1, r1), ufns)
+        )
+        if ((al_truthy(nth(7, r1)) and (not al_truthy(ok_m1))) or
+            (al_truthy(nth(8, r1)) and (not al_truthy(ok_c1)))):
+            return [
+                xa_be_wasm_build_rt_mode(
+                    td,
+                    lmod2,
+                    cmod,
+                    data_map,
+                    bclo_flbls,
+                    bclo_refs0,
+                    exps,
+                    exts,
+                    caps0,
+                    lib_p,
+                    None,
+                    None
+                ),
+                None,
+                None
+            ]
+        else:
+            return [r1, ok_m1, ok_c1]
     else:
-        return cons(r0, ok0)
+        return [r0, ok_m, ok_c]
 
 # Return the inter-procedural no-memory-growth set from `mc`, defaulting to empty (conservative) in unit fixtures.
 def xa_be_wasm_mc_nogrow(mc):

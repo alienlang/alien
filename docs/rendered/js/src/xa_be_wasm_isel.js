@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 169 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 170 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1092,9 +1092,9 @@ function xaBeWasmEmitCallCore(nm, cargs, fx, mc, acc) {
   }
 }
 
-/** Lower call / call.u / call.rt: inline hot writable/nursery probes when eligible, else spill, call, receive, reload. */
+/** Lower call / call.u / call.rt: inline hot writable/nursery and primitive FFI probes when eligible, else spill, call, receive, reload. */
 function xaBeWasmEmitCall(ins, bi, ii, fx, mc, acc) {
-  const inl = xaBeWasmEmitCallInline(ins, bi, fx, mc, acc);
+  const inl = xaBeWasmEmitCallInline(ins, bi, ii, fx, mc, acc);
   if ((!(inl === null))) {
     return inl;
   } else {
@@ -1783,6 +1783,13 @@ function xaBeWasmEmitTcLoad(ins, fx, mc, acc) {
   if (((!al_truthy(hasIdx)) && al_equal(sn, "base"))) {
     return cons(xaBeWasmSet(xaAirVDstName(d), 126n, fx, xaObjWasmI64Const(xaBeWasmTcBase(), acc)), mc);
   } else if (((!al_truthy(hasIdx)) && al_equal(sn, "sandbox"))) {
+    return cons(xaBeWasmSet(xaAirVDstName(d), 126n, fx, xaObjWasmI64Const(0n, acc)), mc);
+  } else if (((!al_truthy(hasIdx)) &&
+    (al_equal(sn, "arena-base") || al_equal(sn, "arena-depth")) &&
+    al_truthy((() => {
+      const caps = (mc.get("caps") ?? null);
+      return (al_bool((!(caps === null))) && al_bool(((caps.get("uses-arena") ?? null) === null)));
+    })()))) {
     return cons(xaBeWasmSet(xaAirVDstName(d), 126n, fx, xaObjWasmI64Const(0n, acc)), mc);
   } else {
     const r = xaBeWasmTcAddr(sn, (al_truthy(hasIdx) ? nth(1n, rem) : null), fx, mc, acc);
@@ -2538,7 +2545,7 @@ function xaBeWasmEmitCallExt(ins, bi, ii, fx, mc, acc) {
       const __th_1 = head(r);
       const __th_2 = xaBeWasmHostEnter(fx, mc, __th_1);
       const __th_3 = xaObjWasmCall(nth(0n, imp), __th_2);
-      const __th_4 = xaObjWasmCall(xaBeWasmFidx("rt_wasm_host_return", mc), __th_3);
+      const __th_4 = xaBeWasmHostLeave(mc, __th_3);
       return xaBeWasmHostLeaveTg(fx, mc, __th_4);
     })();
     const rvt = nth(2n, imp);
@@ -2575,13 +2582,42 @@ function xaBeWasmHostLeaveTg(fx, mc, acc) {
 }
 
 /**
- * Push a host import record ({previous record, $fp, arena depth, FFI cleanup head, c-str scratch top, $act}) below
- * $ssp, publish it as $imp_rec and clear the in-wasm flag for the host call; the call arguments stay on the operand
- * stack. A record that would reach the 64 KiB red zone raises the recoverable Stack overflow error instead.
- * rt_wasm_host_return pops the record once the import returns.
+ * Fast 1-deep global host-import exit: restores `$imp_rec = 0` and `$act = 1` inline when `$act == 0`, memory size is
+ * unchanged, and `$imp_rec == -1`; falls back to `rt_wasm_host_return` on nested depth, host memory.grow, or reentrant traps.
+ */
+// local
+function xaBeWasmHostLeave(mc, acc) {
+  if (al_truthy(xaBeWasmHasImpP(mc))) {
+    return xaBeWasmAsm(
+      acc,
+      gget(xaBeWasmGAct()),
+      msize(),
+      gget(xaBeWasmGPages(mc)),
+      op(71n),
+      op(114n),
+      gget(xaBeWasmGImpRec()),
+      i64(-1n),
+      op(82n),
+      op(114n),
+      if_(64n),
+      callFn("rt_wasm_host_return", mc),
+      else_(),
+      i64(0n),
+      gset(xaBeWasmGImpRec()),
+      i32(1n),
+      gset(xaBeWasmGAct()),
+      end()
+    );
+  } else {
+    return xaObjWasmCall(xaBeWasmFidx("rt_wasm_host_return", mc), acc);
+  }
+}
+
+/**
+ * Publish suspended caller state for a host import call: 1-deep global fast path (`$imp_rec == 0 -> -1`, zero memory
+ * stores) or cold `__wasm_host_enter_nest` shadow-stack record for reentrant depth >= 2. Call arguments stay on stack.
  */
 function xaBeWasmHostEnter(fx, mc, acc) {
-  const ta = (fx.get("ta") ?? null);
   const a0 = (
     al_truthy(xaBeWasmHasTgP(mc))
       ? xaBeWasmAsm(
@@ -2593,50 +2629,47 @@ function xaBeWasmHostEnter(fx, mc, acc) {
       )
       : acc
   );
-  return xaBeWasmAsm(
-    a0,
-    gget(xaBeWasmGSsp()),
-    i64(xaBeWasmHostRecSize()),
-    op(125n),
-    ltee(ta),
-    i64(xaBeWasmShadowSoftMc(mc)),
-    op(83n),
-    trapIf("rt_sb_stack_err", mc),
-    lget(ta),
-    gset(xaBeWasmGSsp()),
-    lget(ta),
-    op(167n),
-    gget(xaBeWasmGImpRec()),
-    mem(55n, 3n, 0n),
-    lget(ta),
-    op(167n),
-    gget(xaBeWasmGFp()),
-    mem(55n, 3n, 8n),
-    lget(ta),
-    op(167n),
-    i32(xaBeWasmTcArenaDepth()),
-    mem(41n, 3n, 0n),
-    mem(55n, 3n, 16n),
-    lget(ta),
-    op(167n),
-    i32(xaBeWasmTcFfiTop()),
-    mem(41n, 3n, 0n),
-    mem(55n, 3n, 24n),
-    lget(ta),
-    op(167n),
-    i32(xaBeWasmTcCstrTop()),
-    mem(41n, 3n, 0n),
-    mem(55n, 3n, 32n),
-    lget(ta),
-    op(167n),
-    gget(xaBeWasmGAct()),
-    op(173n),
-    mem(55n, 3n, 40n),
-    lget(ta),
-    gset(xaBeWasmGImpRec()),
-    i32(0n),
-    gset(xaBeWasmGAct())
+  const caps = (mc.get("caps") ?? null);
+  const cm = xaBeWasmCompactMemP(mc);
+  const saveAd = (
+    ((!al_truthy(cm)) && ((caps === null) || (!((caps.get("uses-arena") ?? null) === null))))
+      ? xaBeWasmAsm(null, i32(xaBeWasmTcArenaDepth()), mem(41n, 3n, 0n), gset(xaBeWasmGFastAd(mc)))
+      : null
   );
+  const saveFc = (
+    ((!al_truthy(cm)) && ((caps === null) || (!((caps.get("uses-ffi-cleanup") ?? null) === null))))
+      ? xaBeWasmAsm(null, i32(xaBeWasmTcFfiTop()), mem(41n, 3n, 0n), gset(xaBeWasmGFastFc(mc)))
+      : null
+  );
+  const saveCs = (
+    (!al_truthy(cm))
+      ? xaBeWasmAsm(null, i32(xaBeWasmTcCstrTop()), mem(41n, 3n, 0n), gset(xaBeWasmGFastCs(mc)))
+      : null
+  );
+  if (al_truthy(xaBeWasmHasImpP(mc))) {
+    return xaBeWasmAsm(
+      a0,
+      gget(xaBeWasmGImpRec()),
+      op(80n),
+      if_(64n),
+      gget(xaBeWasmGSsp()),
+      gset(xaBeWasmGFastSsp(mc)),
+      gget(xaBeWasmGFp()),
+      gset(xaBeWasmGFastFp(mc)),
+      xaBeWasmAccAppend(saveAd),
+      xaBeWasmAccAppend(saveFc),
+      xaBeWasmAccAppend(saveCs),
+      i64(-1n),
+      gset(xaBeWasmGImpRec()),
+      i32(0n),
+      gset(xaBeWasmGAct()),
+      else_(),
+      callFn("__wasm_host_enter_nest", mc),
+      end()
+    );
+  } else {
+    return xaBeWasmAsm(a0, callFn("__wasm_host_enter_nest", mc));
+  }
 }
 
 /** Return the `__wasm_w<sk>` stub index when slot `sk` has an outlined compact store stub outside hot loop blocks. */

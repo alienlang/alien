@@ -956,8 +956,9 @@ private fun xaBeWasmScfgEmitBlks(blks: Any?, bi: Any?, nb: Any?, lend: Any?, nlb
             val a1 = if (closeB != null) xaObjWasmEnd(acc) else acc
             val isLp = lend[bi] != null
             val sp = if (isLp != null) fx_2["mchk-span"] else null
+            val fastP = !(fx_2["fn-compact"] != null)
             val gh = run {
-                if (isLp != null && sp != null && !((xaBeWasmO(mc, "compact")) != null)) {
+                if (isLp != null && sp != null && fastP != null) {
                     val gm = sp["ghoist"]
                     if (gm == null) {
                         null
@@ -984,7 +985,7 @@ private fun xaBeWasmScfgEmitBlks(blks: Any?, bi: Any?, nb: Any?, lend: Any?, nlb
                 if (isLp != null &&
                     gh == null &&
                     hlst == null &&
-                    !((xaBeWasmO(mc, "compact")) != null) &&
+                    fastP != null &&
                     sp != null &&
                     inlif[bi] == null &&
                     (inlif[bi + 1L]) == null &&
@@ -2622,13 +2623,14 @@ fun xaBeWasmMchkPlan(blks: Any?, infos: Any?, nb: Any?, scfg: Any?, ng: Any?, va
 
 // True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.
 fun xaBeWasmInlineMemP(bi: Any?, fx_2: Any?, mc: Any?): Any? {
-    return (!((xaBeWasmO(mc, "compact")) != null) &&
+    return (!(fx_2["fn-compact"] != null) &&
         !(fx_2["rt-p"] != null) &&
         (run {
                 val ilb = fx_2["in-loop-blks"]
                 (ilb != null && ilb[bi] != null)
             } ||
-            (fx_2["use-tlim8"] != null &&
+            (!((xaBeWasmO(mc, "compact")) != null) &&
+                fx_2["use-tlim8"] != null &&
                 run {
                     val scfg = fx_2["scfg"]
                     (scfg != null &&
@@ -2929,7 +2931,7 @@ fun xaBeWasmEmitStoreOpt(ins: Any?, bi: Any?, ii: Any?, fx_2: Any?, mc: Any?, ac
     when {
         (skip != null &&
             skip[key] != null &&
-            !((xaBeWasmO(mc, "compact")) != null &&
+            !(fx_2["fn-compact"] != null &&
                 xaBeWasmMemVt(mty) == 126L &&
                 xaBeWasmMemWidth(mty) == 8L &&
                 xaBeWasmSt64OffStub(xaAirVOpArg1(off)) != null)) -> {
@@ -3060,82 +3062,134 @@ fun xaBeWasmEmitStorexOpt(ins: Any?, bi: Any?, ii: Any?, fx_2: Any?, mc: Any?, a
     }
 }
 
-// Inline Wasm32 fast path for `call.rt rt_w1d_vec_writable(obj)` and `rt_w1d_in_nursery(obj)` (zero call overhead).
-// Semantics match `src/xa_air_rt_w1_data.aln` exactly (with Wasm32 `tc[sandbox] == 0`); returns `(acc . mc)` or `nil`.
-fun xaBeWasmEmitCallInline(ins: Any?, bi: Any?, fx_2: Any?, mc: Any?, acc: Any?): Any? {
+// Inline Wasm32 fast paths for `call.rt rt_w1d_vec_writable` / `rt_w1d_in_nursery` and primitive `rt_ffi_*` marshalers.
+// Semantics match portable runtime routines exactly (with Wasm32 `tc[sandbox] == 0`); returns `(acc . mc)` or `nil`.
+fun xaBeWasmEmitCallInline(ins: Any?, bi: Any?, ii: Any?, fx_2: Any?, mc: Any?, acc: Any?): Any? {
     val op = xaAirInstOp(ins).toString()
     val args = xaAirInstArgs(ins)
     val nm = xaAirVCalleeName(args)
     val ds = xaAirInstDsts(ins)
     val vwP = nm == "rt_w1d_vec_writable"
     val inP = nm == "rt_w1d_in_nursery"
-    if (op == "call.rt" &&
-        (vwP != null || inP != null) &&
-        xaListLen(args) == 2L &&
-        pairp(ds) &&
-        ds.second == null &&
-        !((xaBeWasmO(mc, "compact")) != null) &&
-        !(fx_2["rt-p"] != null)) {
-        val ta = fx_2["ta"]
-        val tb = fx_2["tb"]
-        val b0 = xaBeWasmTcBase()
-        val ns = b0 + nth(0L, xaAirTcSlotInfo("nursery-start"))
-        val ab = b0 + nth(0L, xaAirTcSlotInfo("arena-base"))
-        val ne = b0 + nth(0L, xaAirTcSlotInfo("nursery-end"))
-        val ad = b0 + nth(0L, xaAirTcSlotInfo("arena-depth"))
-        val os = b0 + nth(0L, xaAirTcSlotInfo("old-start"))
-        val ob = b0 + nth(0L, xaAirTcSlotInfo("old-bump"))
-        val r0 = xaBeWasmOp(nth(1L, args), 126L, null, fx_2, mc, acc)
-        val aNur = xaBeWasmAsm(
-            r0.first,
-            ltee(ta),
-            i32(ns),
-            mem(41L, 3L, 0L),
-            op(90L),
-            lget(ta),
-            i32(ab),
-            mem(41L, 3L, 0L),
-            ltee(tb),
-            op(90L),
-            op(113L),
-            lget(ta),
-            i32(ne),
-            mem(41L, 3L, 0L),
-            op(84L),
-            op(113L)
-        )
-        val aRes = run {
-            if (inP != null) {
-                xaObjWasmOp(173L, aNur)
+    when {
+        (op == "call.rt" &&
+            (vwP != null || inP != null) &&
+            xaListLen(args) == 2L &&
+            pairp(ds) &&
+            ds.second == null &&
+            !(fx_2["fn-compact"] != null) &&
+            !(fx_2["rt-p"] != null)) -> {
+            val ta = fx_2["ta"]
+            val tb = fx_2["tb"]
+            val b0 = xaBeWasmTcBase()
+            val caps = mc["caps"]
+            val noAr = (caps != null && caps["uses-arena"] == null)
+            val ns = b0 + nth(0L, xaAirTcSlotInfo("nursery-start"))
+            val ab = b0 + nth(0L, xaAirTcSlotInfo("arena-base"))
+            val ne = b0 + nth(0L, xaAirTcSlotInfo("nursery-end"))
+            val ad = b0 + nth(0L, xaAirTcSlotInfo("arena-depth"))
+            val os = b0 + nth(0L, xaAirTcSlotInfo("old-start"))
+            val ob = b0 + nth(0L, xaAirTcSlotInfo("old-bump"))
+            val r0 = xaBeWasmOp(nth(1L, args), 126L, null, fx_2, mc, acc)
+            val aNur = run {
+                if (noAr != null) {
+                    xaBeWasmAsm(
+                        r0.first,
+                        ltee(ta),
+                        i32(ns),
+                        mem(41L, 3L, 0L),
+                        op(90L),
+                        lget(ta),
+                        i32(ne),
+                        mem(41L, 3L, 0L),
+                        op(84L),
+                        op(113L)
+                    )
+                } else {
+                    xaBeWasmAsm(
+                        r0.first,
+                        ltee(ta),
+                        i32(ns),
+                        mem(41L, 3L, 0L),
+                        op(90L),
+                        lget(ta),
+                        i32(ab),
+                        mem(41L, 3L, 0L),
+                        ltee(tb),
+                        op(90L),
+                        op(113L),
+                        lget(ta),
+                        i32(ne),
+                        mem(41L, 3L, 0L),
+                        op(84L),
+                        op(113L)
+                    )
+                }
+            }
+            val aRes = run {
+                when {
+                    inP != null -> {
+                        xaObjWasmOp(173L, aNur)
+                    }
+                    noAr != null -> {
+                        xaBeWasmAsm(
+                            aNur,
+                            `if`(126L),
+                            i64(1L),
+                            `else`(),
+                            lget(ta),
+                            i32(os),
+                            mem(41L, 3L, 0L),
+                            op(90L),
+                            lget(ta),
+                            i32(ob),
+                            mem(41L, 3L, 0L),
+                            op(84L),
+                            op(113L),
+                            op(173L),
+                            end()
+                        )
+                    }
+                    else -> {
+                        xaBeWasmAsm(
+                            aNur,
+                            `if`(126L),
+                            i64(1L),
+                            `else`(),
+                            lget(tb),
+                            i32(ad),
+                            mem(41L, 3L, 0L),
+                            op(132L),
+                            op(80L),
+                            lget(ta),
+                            i32(os),
+                            mem(41L, 3L, 0L),
+                            op(90L),
+                            op(113L),
+                            lget(ta),
+                            i32(ob),
+                            mem(41L, 3L, 0L),
+                            op(84L),
+                            op(113L),
+                            op(173L),
+                            end()
+                        )
+                    }
+                }
+            }
+            return Pair(xaBeWasmSet(xaAirVDstName(ds.first), 126L, fx_2, aRes), r0.second)
+        }
+        op == "call.rt" -> {
+            val fi = xaBeWasmEmitFfiInline(nm, args, ds, bi, ii, fx_2, mc, acc)
+            if (fi != null) {
+                return fi
             } else {
-                xaBeWasmAsm(
-                    aNur,
-                    `if`(126L),
-                    i64(1L),
-                    `else`(),
-                    lget(tb),
-                    i32(ad),
-                    mem(41L, 3L, 0L),
-                    op(132L),
-                    op(80L),
-                    lget(ta),
-                    i32(os),
-                    mem(41L, 3L, 0L),
-                    op(90L),
-                    op(113L),
-                    lget(ta),
-                    i32(ob),
-                    mem(41L, 3L, 0L),
-                    op(84L),
-                    op(113L),
-                    op(173L),
-                    end()
-                )
+                return xaBeWasmEmitTvecInline(nm, args, ds, bi, ii, fx_2, mc, acc)
             }
         }
-        return Pair(xaBeWasmSet(xaAirVDstName(ds.first), 126L, fx_2, aRes), r0.second)
-    } else {
-        return null
+        else -> {
+            return null
+        }
     }
 }
 

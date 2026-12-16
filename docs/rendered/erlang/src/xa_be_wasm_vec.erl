@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 184 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 191 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_wasm_emit_fma/5, xa_be_wasm_emit_f16/5, xa_be_wasm_emit_vfma/4, xa_be_wasm_emit_vf16/5, xa_be_wasm_has_v128_local_p/1, xa_be_wasm_fn_has_sdot_p/3, xa_be_wasm_emit_vsdot/4, xa_be_wasm_emit_vi32ext/5, xa_be_wasm_mem_plan/4, xa_be_wasm_init_heap_pages/1, xa_be_wasm_env_import_p/2, xa_be_wasm_scan_rec_body/5, xa_be_wasm_scan_recs/6, xa_be_wasm_split_data_blocks/6, xa_be_wasm_blk_live_p/2, xa_be_wasm_flatten_live_blks/3, xa_be_wasm_dedup_loop/5, xa_be_wasm_layout_data_shaken/5, xa_obj_shake_user_lmod_pair/7, xa_be_wasm_shake_user_lmod/6, xa_be_wasm_caps_push_vec/3, xa_be_wasm_analyze_caps/5, xa_be_wasm_gen_init_program_diet/3, xa_be_wasm_prune_fn/1, xa_be_wasm_build_trees/5, xa_be_wasm_tree_of/2, xa_be_wasm_push_alu/6, xa_be_wasm_lh_match_v128/12, xa_be_wasm_mcu_marshals_nogc_p/2, xa_be_wasm_exp_nogc_int_p/1, xa_be_wasm_exps_scalar_only_p/1, xa_be_wasm_fns_no_high_tc_p/1, xa_be_wasm_mcu_cand_p/7, xa_be_wasm_shadow_lo_mc/1, xa_be_wasm_shadow_soft_mc/1, xa_be_wasm_mcu_exp_params/4, xa_be_wasm_init_sync_memlim/2, xa_be_wasm_gen_export_mcu/7, xa_be_wasm_dtree_to_switch_fn/1, xa_be_wasm_g_leaf_err/0, xa_be_wasm_msg_i64ovf/0, xa_be_wasm_lasterr_append_vec/5, xa_be_wasm_last_error_body/1, xa_be_wasm_leaf_cold_body/1, xa_be_wasm_prep_leaf_mod/3, xa_be_wasm_index_wleaf_recs/2, xa_be_wasm_init_ffi_arena/2, xa_be_wasm_save_state/3, xa_be_wasm_build_rt_checked/10, xa_be_wasm_mc_nogrow/1, xa_be_wasm_nogrow_set/1]).
+-export([xa_be_wasm_emit_fma/5, xa_be_wasm_emit_f16/5, xa_be_wasm_emit_vfma/4, xa_be_wasm_emit_vf16/5, xa_be_wasm_has_v128_local_p/1, xa_be_wasm_fn_has_sdot_p/3, xa_be_wasm_emit_vsdot/4, xa_be_wasm_emit_vi32ext/5, xa_be_wasm_mem_plan/4, xa_be_wasm_init_heap_pages/1, xa_be_wasm_env_import_p/2, xa_be_wasm_scan_rec_body/5, xa_be_wasm_scan_recs/6, xa_be_wasm_split_data_blocks/6, xa_be_wasm_blk_live_p/2, xa_be_wasm_flatten_live_blks/3, xa_be_wasm_dedup_loop/5, xa_be_wasm_layout_data_shaken/5, xa_obj_shake_user_lmod_pair/7, xa_be_wasm_shake_user_lmod/6, xa_be_wasm_caps_push_vec/3, xa_be_wasm_analyze_caps/5, xa_be_wasm_gen_init_program_diet/3, xa_be_wasm_prune_fn/1, xa_be_wasm_build_trees/5, xa_be_wasm_tree_of/2, xa_be_wasm_push_alu/6, xa_be_wasm_lh_match_v128/12, xa_be_wasm_mcu_marshals_nogc_p/2, xa_be_wasm_exp_nogc_int_p/1, xa_be_wasm_exps_scalar_only_p/1, xa_be_wasm_fns_no_high_tc_p/1, xa_be_wasm_mcu_cand_p/7, xa_be_wasm_shadow_lo_mc/1, xa_be_wasm_shadow_soft_mc/1, xa_be_wasm_mcu_exp_params/4, xa_be_wasm_init_sync_memlim/2, xa_be_wasm_gen_export_mcu/7, xa_be_wasm_dtree_to_switch_fn/1, xa_be_wasm_g_leaf_err/0, xa_be_wasm_msg_i64ovf/0, xa_be_wasm_lasterr_append_vec/5, xa_be_wasm_last_error_body/1, xa_be_wasm_leaf_cold_body/1, xa_be_wasm_prep_leaf_mod/3, xa_be_wasm_index_wleaf_recs/2, xa_be_wasm_init_ffi_arena/2, xa_be_wasm_save_state/3, xa_be_wasm_fns_compact_tc_ok_p/1, xa_be_wasm_compact_tc_cand_p/3, xa_be_wasm_build_rt_checked/10, xa_be_wasm_mc_nogrow/1, xa_be_wasm_nogrow_set/1]).
 
 %% Select the exact fused helper at the AIR precision; subtraction is a distinct operation, not a negation.
 % local
@@ -318,10 +318,7 @@ xa_be_wasm_mem_plan(ImagePages, Wasi, Imports, Mc) ->
     end,
     HeapPages = xa_be_wasm_init_heap_pages(Mc),
     NeedPages = al_wrap((ImagePages + HeapPages)),
-    case al_truthy(case (HeapPages =:= 0) of
-        true -> (ImagePages > MaxPages);
-        false -> (ImagePages >= MaxPages)
-    end) of
+    case (ImagePages > MaxPages) of
         true -> error(("xa-be-wasm: static image (" ++ al_str(ImagePages) ++ " pages) meets or exceeds wasm32 memory maximum (" ++ al_str(MaxPages) ++ " pages)"));
         false -> case (NeedPages > MaxPages) of
             true -> error(("xa-be-wasm: wasm32 memory maximum (" ++ al_str(MaxPages) ++ " pages) cannot hold the static image (" ++ al_str(ImagePages) ++ " pages) plus the runtime startup heap; it needs at least " ++ al_str(NeedPages) ++ " pages"));
@@ -330,19 +327,32 @@ xa_be_wasm_mem_plan(ImagePages, Wasi, Imports, Mc) ->
     end.
 
 %% Whole 64 KiB pages the runtime maps above the static image while it starts (rt_init_main_tc): the --gc-size
-%% nursery and the 135168-byte symbol table (0 when proven zero-heap & zero-syms).
+%% nursery (when uses-heap) plus the symbol table (4 KiB under --wasm-embedded, 135168 B otherwise, when uses-syms).
 xa_be_wasm_init_heap_pages(Mc) ->
     Caps = maps:get("caps", Mc, nil),
-    case ((not (Caps =:= nil orelse Caps =:= [])) andalso
-        al_null(maps:get("uses-heap", Caps, nil)) andalso
-        al_null(maps:get("uses-syms", Caps, nil))) of
+    UseH = ((Caps =:= nil orelse Caps =:= []) orelse (not al_null(maps:get("uses-heap", Caps, nil)))),
+    UseS = ((Caps =:= nil orelse Caps =:= []) orelse (not al_null(maps:get("uses-syms", Caps, nil)))),
+    Nb = xa_be_wasm_mg(Mc, "nursery"),
+    HB = case al_truthy(UseH) of
+        true ->
+            case is_number(Nb) of
+                true -> Nb;
+                false -> 4194304
+            end;
+        false -> 0
+    end,
+    SB = case al_truthy(UseS) of
+        true ->
+            case al_truthy(xa_be_wasm_o(Mc, "embedded")) of
+                true -> 4096;
+                false -> 135168
+            end;
+        false -> 0
+    end,
+    Tot = al_wrap((HB + SB)),
+    case (Tot =< 0) of
         true -> 0;
-        false ->
-            Nb = xa_be_wasm_mg(Mc, "nursery"),
-            al_div(al_wrap((al_wrap((case is_number(Nb) of
-    true -> Nb;
-    false -> 4194304
-end + 135168)) + 65535)), 65536)
+        false -> al_div(al_wrap((Tot + 65535)), 65536)
     end.
 
 %% True when an import entry of `imps` (`(module field ...)`) is `env.<field>`.
@@ -982,7 +992,7 @@ xa_be_wasm_layout_data_shaken(PreRecs, Nimp, ExportFidxs, BcloRefs, Mc3) ->
     TailRev = xa_be_wasm_build_tail_rev(Mod, RefFinal),
     Rtdata = xa_be_wasm_flatten_live_blks(RtBlks, RefFinal, nil),
     RawKept = xa_be_wasm_flatten_live_blks(RawBlks, RefFinal, nil),
-    OwnKept = case al_truthy(maps:get("mcu-nogc", Mc3b, nil)) of
+    OwnKept = case (al_truthy(maps:get("mcu-nogc", Mc3b, nil)) orelse al_truthy(xa_be_wasm_o(Mc3b, "compact"))) of
         true -> xa_be_wasm_shake_own_data(Owndata, RefFinal, al_pairp(maps:get("thunk-ord", Mc3b, nil)), nil);
         false -> Owndata
     end,
@@ -1001,14 +1011,15 @@ xa_be_wasm_layout_data_shaken(PreRecs, Nimp, ExportFidxs, BcloRefs, Mc3) ->
     Daliases = al_cdr(Dd),
     Base = xa_be_wasm_data_base(Mc3b),
     P1 = xa_be_wasm_data_pass1(DataAll, Base, #{}),
-    FfiBase = xa_be_wasm_align(
-        case al_truthy(maps:get("mcu-nogc", Mc3b, nil)) of
-            true -> al_wrap((al_car(P1) + 4096));
-            false -> al_car(P1)
-        end,
-        65536
-    ),
-    FfiLimit = (FfiBase + xa_be_wasm_ffi_size(Mc3b)),
+    FfiSz = xa_be_wasm_ffi_size(Mc3b),
+    FfiBase = case al_truthy(maps:get("mcu-nogc", Mc3b, nil)) of
+        true -> xa_be_wasm_align(al_wrap((al_car(P1) + 4096)), 65536);
+        false -> case (al_truthy(maps:get("compact-tc", Mc3b, nil)) andalso (FfiSz =:= 0)) of
+            true -> xa_be_wasm_align(al_car(P1), 4096);
+            false -> xa_be_wasm_align(al_car(P1), 65536)
+        end
+    end,
+    FfiLimit = (FfiBase + FfiSz),
     MmapBase = FfiLimit,
     Amap0 = xa_be_wasm_apply_aliases(maps:keys(Daliases), Daliases, al_cdr(P1)),
     Amap = begin
@@ -1802,7 +1813,7 @@ xa_be_wasm_caps_exts(Exts, M) ->
 %% Compute closed-world capability and constructible-subtype flags for a shaken wasm32 user module.
 xa_be_wasm_analyze_caps(Lmod, Dm, Exps, Exts, BcloFlbls) ->
     M0 = case (is_list(Exts) andalso Exts =/= []) of
-        true -> xa_be_wasm_caps_exts(Exts, al_put(#{}, "uses-ffi-cleanup", true));
+        true -> xa_be_wasm_caps_exts(Exts, #{});
         false -> #{}
     end,
     M1 = xa_be_wasm_caps_exps(Exps, M0),
@@ -3222,16 +3233,16 @@ xa_be_wasm_mcu_cand_p(Td, LibP, Caps, Exps, Exts, BcloFlbls, Ufns) ->
         false -> nil
     end.
 
-%% Context-aware lowest shadow-stack address (8 KiB in 1-page MCU zero-GC mode, 135168 otherwise).
+%% Context-aware lowest shadow-stack address (8 KiB in compact-TC / 1-page MCU mode, 135168 otherwise).
 xa_be_wasm_shadow_lo_mc(Mc) ->
-    case al_truthy(maps:get("mcu-nogc", Mc, nil)) of
+    case al_truthy(xa_be_wasm_compact_mem_p(Mc)) of
         true -> 8192;
         false -> xa_be_wasm_shadow_lo()
     end.
 
-%% Context-aware soft shadow-stack limit (12 KiB in 1-page MCU zero-GC mode, 200704 otherwise).
+%% Context-aware soft shadow-stack limit (12 KiB in compact-TC / 1-page MCU mode, 200704 otherwise).
 xa_be_wasm_shadow_soft_mc(Mc) ->
-    case al_truthy(maps:get("mcu-nogc", Mc, nil)) of
+    case al_truthy(xa_be_wasm_compact_mem_p(Mc)) of
         true -> 12288;
         false -> xa_be_wasm_shadow_soft()
     end.
@@ -4668,9 +4679,9 @@ xa_be_wasm_shake_own_data(Xs, RefFinal, HasThunks, Acc) ->
             end
     end.
 
-%% Initialize the host FFI free-list extent header (omitted in 1-page zero-pointer-FFI MCU mode).
+%% Initialize the host FFI free-list extent header (omitted when `ffi-size == 0` under MCU or lazy `--wasm-embedded`).
 xa_be_wasm_init_ffi_arena(Mc, Acc) ->
-    case al_truthy(maps:get("mcu-nogc", Mc, nil)) of
+    case (xa_be_wasm_ffi_size(Mc) =< 0) of
         true -> Acc;
         false ->
             xa_be_wasm_asm(
@@ -4690,9 +4701,9 @@ xa_be_wasm_init_ffi_arena(Mc, Acc) ->
             )
     end.
 
-%% Save activation state into six i64 locals from sv (skips high-TC arena/ffi/cstr reads in MCU zero-GC mode).
+%% Save activation state into six i64 locals from sv (skips high-TC arena/ffi/cstr reads in compact-TC / MCU mode).
 xa_be_wasm_save_state(Sv, Mc, Acc) ->
-    case al_truthy(maps:get("mcu-nogc", Mc, nil)) of
+    case al_truthy(xa_be_wasm_compact_mem_p(Mc)) of
         true ->
             xa_be_wasm_asm(
                 Acc,
@@ -4730,6 +4741,235 @@ xa_be_wasm_save_state(Sv, Mc, Acc) ->
             )
     end.
 
+%% True when `cn` is a Wasm-owned compact-TC-safe runtime GC helper allowed to receive `tc` (`(tc-load base)`).
+% local
+xa_be_wasm_ctc_safe_callee_p(Cn) ->
+    case is_list(Cn) of
+        true ->
+            xa_set_has(
+                Cn,
+                " rt_w1s_gc_scan_all_roots rt_w1s_gc_scan_all_roots_minor rt_w1s_gc_scan_range_2gen rt_w1s_gc_sweep_syms_2gen rt_w1s_sync_arenas rt_w1s_fut_weak_sweep rt_w1s_sbin_sweep rt_w1s_old_soft_oe rt_w1s_max_heap_cap_tc "
+            );
+        false -> nil
+    end.
+
+%% True when any operand in `ops` is a `var` present in TC-base offset map `tcv`.
+% local
+xa_be_wasm_ctc_ops_use_tcv_p(Ops, Tcv) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> nil;
+        false -> case (al_pairp(al_car(Ops)) andalso
+            (xa_air_v_op_tag(al_car(Ops)) =:= var) andalso
+            (not al_null(maps:get(xa_air_v_op_arg1(al_car(Ops)), Tcv, nil)))) of
+            true -> true;
+            false -> xa_be_wasm_ctc_ops_use_tcv_p(al_cdr(Ops), Tcv)
+        end
+    end.
+
+%% Verify instructions `i..n-1` of a block never touch TC offsets >= 4096 (allowing folded arena-base/depth loads when arena-free).
+%% Returns updated `tcv` map (`ssa-name -> tc-byte-offset`), or `nil` on any disallowed or unprovable TC access.
+% local
+xa_be_wasm_ctc_insts_ok(Insts, I, N, Tcv) ->
+    case (I >= N) of
+        true -> Tcv;
+        false ->
+            Ins = xa_air_v_inst_at(Insts, I),
+            Op = al_str(xa_air_inst_op(Ins)),
+            Args = xa_air_inst_args(Ins),
+            Ds = xa_air_inst_dsts(Ins),
+            Dn = case ((is_list(Ds) andalso Ds =/= []) andalso al_null(al_cdr(Ds))) of
+                true -> xa_air_v_dst_name(al_car(Ds));
+                false -> nil
+            end,
+            case (Op =:= "l.tc.addr") of
+                true -> nil;
+                false -> case ((Op =:= "l.tc.load") orelse (Op =:= "l.tc.store")) of
+                    true -> Ty = xa_be_wasm_imm_type(Args),
+                    Rem = case (Ty =:= nil orelse Ty =:= []) of
+                        true -> Args;
+                        false -> al_cdr(Args)
+                    end,
+                    Sn = case (is_list(Rem) andalso Rem =/= []) of
+                        true -> xa_air_v_tc_slot_name(al_car(Rem));
+                        false -> ""
+                    end,
+                    Sinfo = xa_air_tc_slot_info(Sn),
+                    case ((Op =:= "l.tc.load") andalso (Sn =:= "base") andalso (not (Dn =:= nil orelse Dn =:= []))) of
+                        true -> xa_be_wasm_ctc_insts_ok(Insts, al_wrap((I + 1)), N, al_put(Tcv, Dn, 0));
+                        false -> case ((Op =:= "l.tc.load") andalso
+                            ((Sn =:= "arena-base") orelse (Sn =:= "arena-depth") orelse (Sn =:= "sandbox"))) of
+                            true -> xa_be_wasm_ctc_insts_ok(Insts, al_wrap((I + 1)), N, Tcv);
+                            false -> case ((is_list(Sinfo) andalso Sinfo =/= []) andalso
+                                is_number(al_nth(0, Sinfo)) andalso
+                                (al_nth(0, Sinfo) >= 0) andalso
+                                (al_wrap((al_nth(0, Sinfo) + 8)) =< 4096)) of
+                                true -> xa_be_wasm_ctc_insts_ok(Insts, al_wrap((I + 1)), N, Tcv);
+                                false -> nil
+                            end
+                        end
+                    end;
+                    false -> case (not al_truthy(xa_be_wasm_ctc_ops_use_tcv_p(Args, Tcv))) of
+                        true -> xa_be_wasm_ctc_insts_ok(Insts, al_wrap((I + 1)), N, Tcv);
+                        false -> case (((Op =:= "l.copy") orelse
+                                (Op =:= "l.i64.to.ptr") orelse
+                                (Op =:= "l.ptr.to.i64") orelse
+                                (Op =:= "h.refine")) andalso
+                            (is_list(Args) andalso Args =/= []) andalso
+                            (xa_air_v_op_tag(al_car(Args)) =:= var) andalso
+                            (not (Dn =:= nil orelse Dn =:= []))) of
+                            true -> xa_be_wasm_ctc_insts_ok(
+                                Insts,
+                                al_wrap((I + 1)),
+                                N,
+                                al_put(Tcv, Dn, maps:get(xa_air_v_op_arg1(al_car(Args)), Tcv, nil))
+                            );
+                            false -> case ((Op =:= "l.add") andalso (xa_list_len(Args) =:= 2) andalso (not (Dn =:= nil orelse Dn =:= []))) of
+                                true -> A0 = al_nth(0, Args),
+                                A1 = al_nth(1, Args),
+                                V0 = case (xa_air_v_op_tag(A0) =:= var) of
+                                    true -> maps:get(xa_air_v_op_arg1(A0), Tcv, nil);
+                                    false -> nil
+                                end,
+                                V1 = case (xa_air_v_op_tag(A1) =:= var) of
+                                    true -> maps:get(xa_air_v_op_arg1(A1), Tcv, nil);
+                                    false -> nil
+                                end,
+                                K = case ((not (V0 =:= nil orelse V0 =:= [])) andalso (xa_air_v_op_tag(A1) =:= 'imm-i')) of
+                                    true -> al_wrap((V0 + xa_air_v_op_arg1(A1)));
+                                    false -> case ((not (V1 =:= nil orelse V1 =:= [])) andalso (xa_air_v_op_tag(A0) =:= 'imm-i')) of
+                                        true -> al_wrap((V1 + xa_air_v_op_arg1(A0)));
+                                        false -> -1
+                                    end
+                                end,
+                                case ((K >= 0) andalso (K =< 4096)) of
+                                    true -> xa_be_wasm_ctc_insts_ok(Insts, al_wrap((I + 1)), N, al_put(Tcv, Dn, K));
+                                    false -> nil
+                                end;
+                                false -> case (((Op =:= "l.load") orelse (Op =:= "l.store")) andalso (is_list(Args) andalso Args =/= [])) of
+                                    true -> Rem_1 = case al_null(xa_be_wasm_imm_type(Args)) of
+                                        true -> Args;
+                                        false -> al_cdr(Args)
+                                    end,
+                                    Bop = case (is_list(Rem_1) andalso Rem_1 =/= []) of
+                                        true -> al_nth(0, Rem_1);
+                                        false -> nil
+                                    end,
+                                    Oop = case ((is_list(Rem_1) andalso Rem_1 =/= []) andalso al_pairp(al_cdr(Rem_1))) of
+                                        true -> al_nth(1, Rem_1);
+                                        false -> nil
+                                    end,
+                                    Bv = case ((not (Bop =:= nil orelse Bop =:= [])) andalso (xa_air_v_op_tag(Bop) =:= var)) of
+                                        true -> maps:get(xa_air_v_op_arg1(Bop), Tcv, nil);
+                                        false -> nil
+                                    end,
+                                    Ov = case ((not (Oop =:= nil orelse Oop =:= [])) andalso (xa_air_v_op_tag(Oop) =:= 'imm-i')) of
+                                        true -> xa_air_v_op_arg1(Oop);
+                                        false -> -1
+                                    end,
+                                    case ((not (Bv =:= nil orelse Bv =:= [])) andalso
+                                        (Ov >= 0) andalso
+                                        (al_wrap((al_wrap((Bv + Ov)) + 8)) =< 4096)) of
+                                        true -> xa_be_wasm_ctc_insts_ok(Insts, al_wrap((I + 1)), N, Tcv);
+                                        false -> nil
+                                    end;
+                                    false -> case (((Op =:= "call") orelse (Op =:= "call.u") orelse (Op =:= "call.rt")) andalso
+                                        al_truthy(xa_be_wasm_ctc_safe_callee_p(xa_air_v_callee_name(Args)))) of
+                                        true -> xa_be_wasm_ctc_insts_ok(Insts, al_wrap((I + 1)), N, Tcv);
+                                        false -> nil
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Verify all blocks `bi..nb-1` of one function obey the compact 4 KiB TC invariant.
+% local
+xa_be_wasm_ctc_blks_ok(Blks, Bi, Nb, Tcv) ->
+    case (Bi >= Nb) of
+        true -> true;
+        false ->
+            B = xa_air_v_blk_at(Blks, Bi),
+            Insts = xa_air_blk_insts(B),
+            Tcv1 = xa_be_wasm_ctc_insts_ok(Insts, 0, xa_air_v_ninsts(Insts), Tcv),
+            case (Tcv1 =:= nil orelse Tcv1 =:= []) of
+                true -> nil;
+                false ->
+                    Tm = xa_air_blk_term(B),
+                    Top = case (Tm =:= nil orelse Tm =:= []) of
+                        true -> "";
+                        false -> al_str(xa_air_term_op(Tm))
+                    end,
+                    Targs = case (Tm =:= nil orelse Tm =:= []) of
+                        true -> nil;
+                        false -> xa_air_term_args(Tm)
+                    end,
+                    TmOk = case (not al_truthy(xa_be_wasm_ctc_ops_use_tcv_p(Targs, Tcv1))) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            case ((Top =:= "tailcall") orelse (Top =:= "tailcall.u") orelse (Top =:= "tailcall.rt")) of
+                                true ->
+                                    xa_be_wasm_ctc_safe_callee_p(xa_air_v_callee_name(Targs));
+                                false -> nil
+                            end
+                    end,
+                    case al_truthy(TmOk) of
+                        true -> xa_be_wasm_ctc_blks_ok(Blks, al_wrap((Bi + 1)), Nb, Tcv1);
+                        false -> nil
+                    end
+            end
+    end.
+
+%% Verify every AIR-L function in `fns` obeys the compact 4 KiB TC invariant (skipping `rt_w1s_gc_scan_all_roots` when specialized).
+xa_be_wasm_fns_compact_tc_ok_p(Fns) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> true;
+        false ->
+            F = al_car(Fns),
+            Nm = al_str(xa_air_fn_name(F)),
+            Blks = xa_air_fn_blocks(F),
+            case ((Nm =:= "rt_w1s_gc_scan_all_roots") orelse
+                al_truthy(xa_be_wasm_ctc_blks_ok(Blks, 0, xa_air_v_nblks(Blks), #{}))) of
+                true -> xa_be_wasm_fns_compact_tc_ok_p(al_cdr(Fns));
+                false -> nil
+            end
+    end.
+
+%% Pre-RT compact-TC candidate gate for `--wasm-embedded` modules without explicit `--wasm-stack-size`, arenas, or FFI cleanup.
+xa_be_wasm_compact_tc_cand_p(Td, Caps, Ufns) ->
+    Wo = al_nth(8, Td),
+    case (not (Wo =:= nil orelse Wo =:= [])) of
+        true ->
+            case (not al_null(maps:get("embedded", Wo, nil))) of
+                true ->
+                    case al_null(maps:get("stack-kib", Wo, nil)) of
+                        true ->
+                            case al_null(maps:get("uses-arena", Caps, nil)) of
+                                true ->
+                                    case al_null(maps:get("uses-ffi-cleanup", Caps, nil)) of
+                                        true ->
+                                            case al_null(maps:get("has-ext-bytes", Caps, nil)) of
+                                                true ->
+                                                    case al_null(maps:get("has-mut-bytes", Caps, nil)) of
+                                                        true ->
+                                                            xa_be_wasm_fns_compact_tc_ok_p(Ufns);
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
 %% True when a Wasm module satisfies all MCU 1-page zero-heap / zero-FFI-arena constraints.
 % local
 xa_be_wasm_mcu_ok_p(RtBuilt, Caps, Rfns, OwnFns) ->
@@ -4755,8 +4995,43 @@ xa_be_wasm_mcu_ok_p(RtBuilt, Caps, Rfns, OwnFns) ->
         false -> nil
     end.
 
-%% Build and verify the Wasm runtime, falling back cleanly to full non-MCU runtime if late MCU verification rejects.
+%% True when a Wasm module satisfies all compact 4 KiB TC constraints across user and lowered runtime routines.
+% local
+xa_be_wasm_ctc_ok_p(RtBuilt, Caps, Rfns, OwnFns, Ufns) ->
+    case al_truthy(al_nth(8, RtBuilt)) of
+        true ->
+            case al_null(maps:get("uses-arena", Caps, nil)) of
+                true ->
+                    case al_null(maps:get("uses-ffi-cleanup", Caps, nil)) of
+                        true ->
+                            case al_null(maps:get("has-ext-bytes", Caps, nil)) of
+                                true ->
+                                    case al_null(maps:get("has-mut-bytes", Caps, nil)) of
+                                        true ->
+                                            case al_truthy(xa_be_wasm_fns_compact_tc_ok_p(Ufns)) of
+                                                true ->
+                                                    case al_truthy(xa_be_wasm_fns_compact_tc_ok_p(Rfns)) of
+                                                        true ->
+                                                            xa_be_wasm_fns_compact_tc_ok_p(OwnFns);
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Build and verify the Wasm runtime, falling back cleanly if late MCU or compact-TC verification rejects.
+%% Returns `(list rt-built mcu-ok ctc-ok)`.
 xa_be_wasm_build_rt_checked(Td, Lmod2, Cmod, DataMap, BcloFlbls, BcloRefs0, Exps, Exts, Caps0, LibP) ->
+    Ufns = xa_air_mod_funcs(Lmod2),
     R0 = xa_be_wasm_build_rt_mode(
         Td,
         Lmod2,
@@ -4768,25 +5043,63 @@ xa_be_wasm_build_rt_checked(Td, Lmod2, Cmod, DataMap, BcloFlbls, BcloRefs0, Exps
         Exts,
         Caps0,
         LibP,
+        true,
         true
     ),
-    Ok0 = xa_be_wasm_mcu_ok_p(R0, al_nth(5, R0), al_nth(0, R0), al_nth(1, R0)),
-    case (al_truthy(al_nth(7, R0)) andalso (not al_truthy(Ok0))) of
+    OkM = xa_be_wasm_mcu_ok_p(R0, al_nth(5, R0), al_nth(0, R0), al_nth(1, R0)),
+    OkC = case OkM of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_be_wasm_ctc_ok_p(R0, al_nth(5, R0), al_nth(0, R0), al_nth(1, R0), Ufns)
+    end,
+    BadM = case al_truthy(al_nth(7, R0)) of true -> (not al_truthy(OkM)); false -> nil end,
+    BadC = case al_truthy(al_nth(8, R0)) of true -> (not al_truthy(OkC)); false -> nil end,
+    case (al_truthy(BadM) orelse al_truthy(BadC)) of
         true ->
-            [xa_be_wasm_build_rt_mode(
-    Td,
-    Lmod2,
-    Cmod,
-    DataMap,
-    BcloFlbls,
-    BcloRefs0,
-    Exps,
-    Exts,
-    Caps0,
-    LibP,
-    nil
-)];
-        false -> al_cons(R0, Ok0)
+            R1 = xa_be_wasm_build_rt_mode(
+                Td,
+                Lmod2,
+                Cmod,
+                DataMap,
+                BcloFlbls,
+                BcloRefs0,
+                Exps,
+                Exts,
+                Caps0,
+                LibP,
+                case al_truthy(al_nth(7, R0)) of true -> (not al_truthy(BadM)); false -> nil end,
+                case al_truthy(al_nth(8, R0)) of true -> (not al_truthy(BadC)); false -> nil end
+            ),
+            OkM1 = xa_be_wasm_mcu_ok_p(R1, al_nth(5, R1), al_nth(0, R1), al_nth(1, R1)),
+            OkC1 = case OkM1 of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    xa_be_wasm_ctc_ok_p(R1, al_nth(5, R1), al_nth(0, R1), al_nth(1, R1), Ufns)
+            end,
+            case ((al_truthy(al_nth(7, R1)) andalso (not al_truthy(OkM1))) orelse
+                (al_truthy(al_nth(8, R1)) andalso (not al_truthy(OkC1)))) of
+                true ->
+                    [
+                        xa_be_wasm_build_rt_mode(
+                            Td,
+                            Lmod2,
+                            Cmod,
+                            DataMap,
+                            BcloFlbls,
+                            BcloRefs0,
+                            Exps,
+                            Exts,
+                            Caps0,
+                            LibP,
+                            nil,
+                            nil
+                        ),
+                        nil,
+                        nil
+                    ];
+                false -> [R1, OkM1, OkC1]
+            end;
+        false -> [R0, OkM, OkC]
     end.
 
 %% Return the inter-procedural no-memory-growth set from `mc`, defaulting to empty (conservative) in unit fixtures.

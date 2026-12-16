@@ -31,7 +31,7 @@ xa_be_wasm_epi(Fx, Mc, Acc) ->
         false -> case al_truthy(maps:get("ssp-only", Fx, nil)) of
             true -> Nat = maps:get("nat", Fx, nil),
             F384 = maps:get("ssp384", Fx, nil),
-            Cmp = xa_be_wasm_o(Mc, "compact"),
+            Cmp = maps:get("fn-compact", Fx, nil),
             UseOut = case Cmp of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->
@@ -2025,7 +2025,16 @@ xa_be_wasm_mk_fx(Fn, Dm, Flm, RtP, Mc) ->
     Across = xa_be_wasm_across_all(Blks, Infos, Livein, 0, Nb, Lvtbl, maps:get("nogc", Mc, nil), #{}),
     Sl = xa_be_wasm_assign_slots(maps:keys(Across), Across, #{}, 0),
     Bparams = xa_be_wasm_bparams(Blks, 0, Nb, #{}),
-    Ssync0 = xa_be_wasm_ssync_skip(Blks, Infos, Nb, Across, Bparams, al_car(Sl)),
+    FnCmp = case al_truthy(xa_be_wasm_o(Mc, "compact")) of
+        true ->
+            case RtP of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "wasm-compact")
+            end;
+        false -> nil
+    end,
+    Ssync0 = xa_be_wasm_ssync_skip_mode(Blks, Infos, Nb, Across, Bparams, al_car(Sl), FnCmp),
     Rskip0 = case al_truthy(HasHnd) of
         true -> #{};
         false -> xa_be_wasm_rskip_plan(Blks, Nb, Across, Ssync0)
@@ -2034,18 +2043,10 @@ xa_be_wasm_mk_fx(Fn, Dm, Flm, RtP, Mc) ->
         true -> nil;
         false -> al_nth(4, Scfg)
     end,
-    Srm = xa_be_wasm_slot_res_map_opt(
-        al_car(Sl),
-        Across,
-        Rskip0,
-        Uses,
-        Blks,
-        Ilb,
-        xa_be_wasm_o(Mc, "compact")
-    ),
+    Srm = xa_be_wasm_slot_res_map_opt(al_car(Sl), Across, Rskip0, Uses, Blks, Ilb, FnCmp),
     Vpair = xa_be_wasm_vpair_plan(Blks, Nb, al_nth(1, Al), Valtbl, Uses, Srm, al_car(Sl)),
     Mchk = xa_be_wasm_mchk_plan(Blks, Infos, Nb, Scfg, xa_be_wasm_mc_nogrow(Mc), Valtbl, al_car(Vpair)),
-    UseTlim8 = ((not al_truthy(xa_be_wasm_o(Mc, "compact"))) andalso
+    UseTlim8 = ((not al_truthy(FnCmp)) andalso
         (not al_truthy(RtP)) andalso
         (not (Ilb =:= nil orelse Ilb =:= [])) andalso
         (al_len(Ilb) > 0)),
@@ -2066,10 +2067,10 @@ xa_be_wasm_mk_fx(Fn, Dm, Flm, RtP, Mc) ->
     S = al_nth(0, Scan),
     R = al_nth(1, Scan),
     HasV128 = case xa_be_wasm_has_v128_local_p(al_nth(3, Al)) of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
         _ ->
             case xa_be_wasm_fn_has_sdot_p(Blks, 0, Nb) of
-                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                 _ ->
                     case (not al_truthy(xa_be_wasm_o(Mc, "no-simd"))) of
                         true ->
@@ -2182,13 +2183,13 @@ xa_be_wasm_mk_fx(Fn, Dm, Flm, RtP, Mc) ->
         true -> nil;
         false ->
             case (al_wrap((K + S)) > 0) of
-                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
                 _ ->
                     case (R > 0) of
-                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
                         _ ->
                             case al_nth(3, Scan) of
-                                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
                                 _ ->
                                     (Nat > 0)
                             end
@@ -2258,109 +2259,110 @@ xa_be_wasm_mk_fx(Fn, Dm, Flm, RtP, Mc) ->
     _Th10 = xa_be_wasm_mput("scfg", Scfg, _Th9),
     _Th11 = xa_be_wasm_mput("in-loop-blks", Ilb, _Th10),
     _Th12 = xa_be_wasm_mput("use-tlim8", UseTlim8, _Th11),
-    _Th13 = xa_be_wasm_mput("mchk-skip", al_car(Mchk), _Th12),
-    _Th14 = xa_be_wasm_mput("mchk-span", al_cdr(Mchk), _Th13),
-    _Th15 = xa_be_wasm_mput("lvtbl", Lvtbl, _Th14),
-    _Th16 = xa_be_wasm_mput("loc", al_nth(0, Al), _Th15),
-    _Th17 = xa_be_wasm_mput("lvt", al_nth(1, Al), _Th16),
-    _Th18 = xa_be_wasm_mput("ltypes", xa_obj_wasm_bs(Temps, al_nth(3, Al)), _Th17),
-    _Th19 = xa_be_wasm_mput("ta", Next, _Th18),
-    _Th20 = xa_be_wasm_mput("tb", al_wrap((Next + 1)), _Th19),
-    _Th21 = xa_be_wasm_mput("tc", al_wrap((Next + 2)), _Th20),
-    _Th22 = xa_be_wasm_mput("tf", al_wrap((Next + 3)), _Th21),
-    _Th23 = xa_be_wasm_mput("tf2", al_wrap((Next + 4)), _Th22),
-    _Th24 = xa_be_wasm_mput("tg", al_wrap((Next + 5)), _Th23),
-    _Th25 = xa_be_wasm_mput("tg2", al_wrap((Next + 6)), _Th24),
-    _Th26 = xa_be_wasm_mput("ti", al_wrap((Next + 7)), _Th25),
-    _Th27 = xa_be_wasm_mput("ti2", al_wrap((Next + 8)), _Th26),
-    _Th28 = xa_be_wasm_mput("tpc", al_wrap((Next + 9)), _Th27),
-    _Th29 = xa_be_wasm_mput("tsb", al_wrap((Next + 10)), _Th28),
-    _Th30 = xa_be_wasm_mput("tlow", al_wrap((Next + 11)), _Th29),
-    _Th31 = xa_be_wasm_mput("tprev", al_wrap((Next + 12)), _Th30),
-    _Th32 = xa_be_wasm_mput("tlim8", al_wrap((Next + 13)), _Th31),
-    _Th33 = xa_be_wasm_mput("tb32a", al_wrap((Next + 14)), _Th32),
-    _Th34 = xa_be_wasm_mput("tb32b", al_wrap((Next + 15)), _Th33),
-    _Th35 = xa_be_wasm_mput("tiv32", al_wrap((Next + 16)), _Th34),
-    _Th36 = xa_be_wasm_mput(
+    _Th13 = xa_be_wasm_mput("fn-compact", FnCmp, _Th12),
+    _Th14 = xa_be_wasm_mput("mchk-skip", al_car(Mchk), _Th13),
+    _Th15 = xa_be_wasm_mput("mchk-span", al_cdr(Mchk), _Th14),
+    _Th16 = xa_be_wasm_mput("lvtbl", Lvtbl, _Th15),
+    _Th17 = xa_be_wasm_mput("loc", al_nth(0, Al), _Th16),
+    _Th18 = xa_be_wasm_mput("lvt", al_nth(1, Al), _Th17),
+    _Th19 = xa_be_wasm_mput("ltypes", xa_obj_wasm_bs(Temps, al_nth(3, Al)), _Th18),
+    _Th20 = xa_be_wasm_mput("ta", Next, _Th19),
+    _Th21 = xa_be_wasm_mput("tb", al_wrap((Next + 1)), _Th20),
+    _Th22 = xa_be_wasm_mput("tc", al_wrap((Next + 2)), _Th21),
+    _Th23 = xa_be_wasm_mput("tf", al_wrap((Next + 3)), _Th22),
+    _Th24 = xa_be_wasm_mput("tf2", al_wrap((Next + 4)), _Th23),
+    _Th25 = xa_be_wasm_mput("tg", al_wrap((Next + 5)), _Th24),
+    _Th26 = xa_be_wasm_mput("tg2", al_wrap((Next + 6)), _Th25),
+    _Th27 = xa_be_wasm_mput("ti", al_wrap((Next + 7)), _Th26),
+    _Th28 = xa_be_wasm_mput("ti2", al_wrap((Next + 8)), _Th27),
+    _Th29 = xa_be_wasm_mput("tpc", al_wrap((Next + 9)), _Th28),
+    _Th30 = xa_be_wasm_mput("tsb", al_wrap((Next + 10)), _Th29),
+    _Th31 = xa_be_wasm_mput("tlow", al_wrap((Next + 11)), _Th30),
+    _Th32 = xa_be_wasm_mput("tprev", al_wrap((Next + 12)), _Th31),
+    _Th33 = xa_be_wasm_mput("tlim8", al_wrap((Next + 13)), _Th32),
+    _Th34 = xa_be_wasm_mput("tb32a", al_wrap((Next + 14)), _Th33),
+    _Th35 = xa_be_wasm_mput("tb32b", al_wrap((Next + 15)), _Th34),
+    _Th36 = xa_be_wasm_mput("tiv32", al_wrap((Next + 16)), _Th35),
+    _Th37 = xa_be_wasm_mput(
         "tv0",
         case al_truthy(HasV128) of
             true -> al_wrap((Next + 17));
             false -> nil
         end,
-        _Th35
+        _Th36
     ),
-    _Th37 = xa_be_wasm_mput(
+    _Th38 = xa_be_wasm_mput(
         "tv1",
         case al_truthy(HasV128) of
             true -> al_wrap((Next + 18));
             false -> nil
         end,
-        _Th36
+        _Th37
     ),
-    _Th38 = xa_be_wasm_mput(
+    _Th39 = xa_be_wasm_mput(
         "tv2",
         case al_truthy(HasV128) of
             true -> al_wrap((Next + 19));
             false -> nil
         end,
-        _Th37
+        _Th38
     ),
-    _Th39 = xa_be_wasm_mput(
+    _Th40 = xa_be_wasm_mput(
         "tv3",
         case al_truthy(HasV128) of
             true -> al_wrap((Next + 20));
             false -> nil
         end,
-        _Th38
+        _Th39
     ),
-    _Th40 = xa_be_wasm_mput("slots", al_car(Sl), _Th39),
-    _Th41 = xa_be_wasm_mput("slot-res", Srm1, _Th40),
-    _Th42 = xa_be_wasm_mput("K", K, _Th41),
-    _Th43 = xa_be_wasm_mput("S", S, _Th42),
-    _Th44 = xa_be_wasm_mput("N", al_wrap((K + S)), _Th43),
-    _Th45 = xa_be_wasm_mput("R", al_wrap((xa_be_wasm_align(R, 16) + Nat)), _Th44),
-    _Th46 = xa_be_wasm_mput("nat", Nat, _Th45),
-    _Th47 = xa_be_wasm_mput("rb-alloca", xa_be_wasm_align(R, 16), _Th46),
-    _Th48 = xa_be_wasm_mput("alloca", al_nth(2, Scan), _Th47),
-    _Th49 = xa_be_wasm_mput("framed", Framed, _Th48),
-    _Th50 = xa_be_wasm_mput("ssp-only", SspOnly, _Th49),
-    _Th51 = xa_be_wasm_mput("ssp384", Ssp384, _Th50),
-    _Th52 = xa_be_wasm_mput("mvn-obs", MvnObs, _Th51),
-    _Th53 = xa_be_wasm_mput("cold-wrap", ColdWrap, _Th52),
-    _Th54 = xa_be_wasm_mput("has-hnd", HasHnd, _Th53),
-    _Th55 = xa_be_wasm_mput("noguard", Ng, _Th54),
-    _Th56 = xa_be_wasm_mput("sv-nomv", xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "sv-nomv"), _Th55),
-    _Th57 = xa_be_wasm_mput("across", Across, _Th56),
-    _Th58 = xa_be_wasm_mput(
+    _Th41 = xa_be_wasm_mput("slots", al_car(Sl), _Th40),
+    _Th42 = xa_be_wasm_mput("slot-res", Srm1, _Th41),
+    _Th43 = xa_be_wasm_mput("K", K, _Th42),
+    _Th44 = xa_be_wasm_mput("S", S, _Th43),
+    _Th45 = xa_be_wasm_mput("N", al_wrap((K + S)), _Th44),
+    _Th46 = xa_be_wasm_mput("R", al_wrap((xa_be_wasm_align(R, 16) + Nat)), _Th45),
+    _Th47 = xa_be_wasm_mput("nat", Nat, _Th46),
+    _Th48 = xa_be_wasm_mput("rb-alloca", xa_be_wasm_align(R, 16), _Th47),
+    _Th49 = xa_be_wasm_mput("alloca", al_nth(2, Scan), _Th48),
+    _Th50 = xa_be_wasm_mput("framed", Framed, _Th49),
+    _Th51 = xa_be_wasm_mput("ssp-only", SspOnly, _Th50),
+    _Th52 = xa_be_wasm_mput("ssp384", Ssp384, _Th51),
+    _Th53 = xa_be_wasm_mput("mvn-obs", MvnObs, _Th52),
+    _Th54 = xa_be_wasm_mput("cold-wrap", ColdWrap, _Th53),
+    _Th55 = xa_be_wasm_mput("has-hnd", HasHnd, _Th54),
+    _Th56 = xa_be_wasm_mput("noguard", Ng, _Th55),
+    _Th57 = xa_be_wasm_mput("sv-nomv", xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "sv-nomv"), _Th56),
+    _Th58 = xa_be_wasm_mput("across", Across, _Th57),
+    _Th59 = xa_be_wasm_mput(
         "ssync",
         case al_truthy(ColdWrap) of
             true -> #{};
             false -> Ssync0
         end,
-        _Th57
+        _Th58
     ),
-    _Th59 = xa_be_wasm_mput(
+    _Th60 = xa_be_wasm_mput(
         "rskip",
         case al_truthy(ColdWrap) of
             true -> #{};
             false -> Rskip0
         end,
-        _Th58
+        _Th59
     ),
-    _Th60 = xa_be_wasm_mput("bidx", al_nth(1, Cfg), _Th59),
-    _Th61 = xa_be_wasm_mput("bparams", Bparams, _Th60),
-    _Th62 = xa_be_wasm_mput("nb", Nb, _Th61),
-    _Th63 = xa_be_wasm_mput("back", (al_len(Back) > 0), _Th62),
-    _Th64 = xa_be_wasm_mput("dispatch", al_car(Dispatch), _Th63),
-    _Th65 = xa_be_wasm_mput("dispatch-depths", al_cdr(Dispatch), _Th64),
-    _Th66 = xa_be_wasm_mput("label-levels", Levels, _Th65),
-    _Th67 = xa_be_wasm_mput("nlabels", al_len(al_car(Layout)), _Th66),
-    _Th68 = xa_be_wasm_mput("res", FnRes, _Th67),
-    _Th69 = xa_be_wasm_mput("rets", Rets, _Th68),
-    _Th70 = xa_be_wasm_mput("dm", Dm, _Th69),
-    _Th71 = xa_be_wasm_mput("flm", Flm, _Th70),
-    _Th72 = xa_be_wasm_mput("rt-p", RtP, _Th71),
-    _Th73 = xa_be_wasm_mput(
+    _Th61 = xa_be_wasm_mput("bidx", al_nth(1, Cfg), _Th60),
+    _Th62 = xa_be_wasm_mput("bparams", Bparams, _Th61),
+    _Th63 = xa_be_wasm_mput("nb", Nb, _Th62),
+    _Th64 = xa_be_wasm_mput("back", (al_len(Back) > 0), _Th63),
+    _Th65 = xa_be_wasm_mput("dispatch", al_car(Dispatch), _Th64),
+    _Th66 = xa_be_wasm_mput("dispatch-depths", al_cdr(Dispatch), _Th65),
+    _Th67 = xa_be_wasm_mput("label-levels", Levels, _Th66),
+    _Th68 = xa_be_wasm_mput("nlabels", al_len(al_car(Layout)), _Th67),
+    _Th69 = xa_be_wasm_mput("res", FnRes, _Th68),
+    _Th70 = xa_be_wasm_mput("rets", Rets, _Th69),
+    _Th71 = xa_be_wasm_mput("dm", Dm, _Th70),
+    _Th72 = xa_be_wasm_mput("flm", Flm, _Th71),
+    _Th73 = xa_be_wasm_mput("rt-p", RtP, _Th72),
+    _Th74 = xa_be_wasm_mput(
         "rslot-m",
         begin
             Ng_1 = xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "noguard"),
@@ -2387,7 +2389,7 @@ xa_be_wasm_mk_fx(Fn, Dm, Flm, RtP, Mc) ->
                 false -> nil
             end
         end,
-        _Th72
+        _Th73
     ),
     xa_be_wasm_mput(
         "wslot-m",
@@ -2416,7 +2418,7 @@ xa_be_wasm_mk_fx(Fn, Dm, Flm, RtP, Mc) ->
                 false -> nil
             end
         end,
-        _Th73
+        _Th74
     ).
 
 %% Emit one block's instructions and terminator, wrapping native 2-block loops in a direct Wasm `loop ... br 0 ... end`.
@@ -4456,7 +4458,7 @@ xa_be_wasm_nat_patch_spec(Fx, Mc) ->
     end,
     Mc
 )),
-            Ef = case al_truthy(xa_be_wasm_o(Mc, "compact")) of
+            Ef = case al_truthy(maps:get("fn-compact", Fx, nil)) of
                 true ->
                     Ei = xa_be_wasm_fn_info("__wasm_epi_ssp", Mc),
                     case (Ei =:= nil orelse Ei =:= []) of
@@ -5321,6 +5323,7 @@ xa_be_wasm_rskip_uncond_p(Ins) ->
     ((not ((Op =:= "l.alloc") andalso
             (is_list(Args) andalso Args =/= []) andalso
             al_truthy(xa_be_wasm_alloc_imm_p(al_car(Args))))) andalso
+        (not al_truthy(xa_be_wasm_cold_spill_call_p(Ins, nil))) andalso
         (not ((Op =:= "h.clo.new") andalso (is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))))).
 
 %% True when safepoint `ins` reads operands AFTER its reload (`l.alloc`, `l.alloc.fill`, `h.clo.new`).
@@ -5536,9 +5539,13 @@ xa_be_wasm_slot_res_opt_loop(Names, Slots, Mult, Acnt, Uses, Luses, CompactP, M)
                 true ->
                     case (S >= 1) of
                         true ->
-                            case al_truthy(CompactP) of
-                                true -> ((Sl < 16) orelse (al_wrap((3 * U)) =< al_wrap((7 * S))));
-                                false -> (((not al_truthy(InLp)) orelse (U =< 4)) andalso (al_wrap((3 * U)) =< al_wrap((7 * S))))
+                            case (CompactP =:= 'o2-cmp') of
+                                true -> (((not al_truthy(InLp)) orelse (U =< 4)) andalso
+                                    ((Sl < 16) orelse (al_wrap((3 * U)) =< al_wrap((7 * S)))));
+                                false -> case al_truthy(CompactP) of
+                                    true -> ((Sl < 16) orelse (al_wrap((3 * U)) =< al_wrap((7 * S))));
+                                    false -> (((not al_truthy(InLp)) orelse (U =< 4)) andalso (al_wrap((3 * U)) =< al_wrap((7 * S))))
+                                end
                             end;
                         false -> nil
                     end;
