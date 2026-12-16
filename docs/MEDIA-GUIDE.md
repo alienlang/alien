@@ -143,18 +143,41 @@ python3 -m http.server 8080 --directory examples/media/studio
 - **Wasm32 Zero-Import Footprint (`--wasm-strip --wasm-compact`, 49 promoted parity modules):**
   - Decode-only (`alien_media_decode.wasm`, 21 exports, 0 imports): **575,349 B** raw / **209,937 B** (`205.0 KiB`) `gzip -9n` (enforced under `256,000 B` / `250 KiB` gzip).
   - Full (`alien_media_full.wasm`, 27 exports, 0 imports): **1,069,725 B** raw / **396,464 B** (`387.2 KiB`) `gzip -9n`.
-- **Headline 23-Row Benchmark Highlights (`bench/media/results.json`, `publishable: false` exploratory snapshot, `23/23` strict `#1` on primary arms over every rival; `libjpeg-turbo 3.1.0` AVX2, `libpng 1.6.59`, `libwebp 1.6.0`, `Wuffs v0.4`):**
-  - **JPEG Decode & Encode (4/4 `#1` on primary arms over `libjpeg-turbo 3.1.0` AVX2):**
-    - 12 MP Progressive `photo12mp_prog_q85`: **`114.20 ms`** vs `libjpeg-turbo` AVX2 `134.13 ms` (**1.17x** faster, **1.63x** portable-C `186.49 ms`).
-    - 1080p Baseline `photo1080_q75`: **`6.48 ms`** vs `libjpeg-turbo` AVX2 `6.58 ms` (**1.02x** faster, **2.42x** portable-C `15.67 ms`).
-    - 1080p Gray8 Encode `gray_1920x1080_q75`: opt **`6.88 ms`** vs `9.27 ms` (**1.35x**), fast **`3.25 ms`** vs `4.65 ms` (**1.43x**).
-    - 1080p RGB24 Encode `photo_1920x1080_q75`: opt **`10.35 ms`** vs `12.38 ms` (**1.20x**), fast **`5.914 ms`** vs `5.872 ms` (`0.99x`, `+42 us` / `0.7%` dead heat on `optimize_coding=FALSE`).
-  - **VP8L Lossless Decode (3/3 `#1` over `libwebp`):** `34.62 ms` vs `41.73 ms` (**1.21x** faster on `photo1080_ll`), `21.97 ms` vs `22.66 ms` (**1.03x** on `sticker1024_ll`), and `2.49 ms` vs `2.97 ms` (**1.19x** on `ui840_ll`).
-  - **VP8L Lossless Encode (3/3 `#1` over `libwebp -m 0` with `0.86x-0.99x` smaller files; 3/3 `#1` over `libwebp -m 6`):** `12.32 ms` vs `16.42 ms` (**1.33x** on `ui_840x630.rgba`), `46.29 ms` vs `49.33 ms` (**1.07x** on `sticker_1024x1024.rgba`, where `alien-p6` `290.57 ms` beats `libwebp-p6` `626.58 ms` by **2.16x**), and `71.87 ms` vs `103.44 ms` (**1.44x** on `photo_1920x1080.rgba`, where `alien-p6` `646.56 ms` beats `libwebp-p6` `1,156.24 ms` by **1.79x**).
-  - **PNG Encode (4/4 `#1` over `libpng` with smaller files):** `116.56 ms` vs `275.56 ms` (**2.36x** faster on `gray_1920x1080.g8`), `319.14 ms` vs `743.00 ms` (**2.33x** on `photo_1920x1080.rgb`), `190.11 ms` vs `432.19 ms` (**2.27x** on `sticker_1024x1024.rgba`), and `26.92 ms` vs `34.97 ms` (**1.30x** on `ui_840x630.rgb`).
-  - **PNG Decode (8/8 `#1` sweep over both `libpng` and `Wuffs`):** Branchless 1/2-literal DEFLATE (`flt = 13`) with 1-op SIB `(1<<k)-1` / `dt` loads, unconditional 32B fast match copy, `dist = 1/2/3/4` RLE, 16-pixel SSE2 RLE + dual-chain overlapping 32-bit `pal8` stores (`flt = 7`), zero-promote `dst`-first multi-IDAT ordering, AVX2 `rt_w1x_fill64` vector zero-fill, and L2-hot streaming unfilter deliver `photo1080_rgb8_adam7` **`30.79 ms`** vs `49.89 ms` (**1.62x** faster than `Wuffs`, **1.91x** than `libpng`), `gray1080_g8` **`13.17 ms`** vs `21.37 ms` (**1.62x** faster than `libpng`, **1.76x** than `Wuffs`), `photo12mp_rgb8` **`135.32 ms`** vs `206.72 ms` (**1.53x** faster than `Wuffs`, **1.69x** than `libpng`), `sticker1024_rgba8` **`13.13 ms`** vs `20.03 ms` (**1.53x**), `photo1080_rgb8` **`22.36 ms`** vs `33.77 ms` (**1.51x**), `ui840_rgb8` **`2.56 ms`** vs `3.84 ms` (**1.50x**), `ui840_rgba8` **`3.31 ms`** vs `4.32 ms` (**1.31x**), and `ui840_pal8` **`0.845 ms`** vs `Wuffs` `0.899 ms` (**1.06x** faster than `Wuffs`, **2.61x** faster than `libpng` `2.203 ms`).
-  - **VP8 Lossy Decode (1/1 `#1` over SIMD `libwebp 1.6.0`):** Exact RFC 6386 158 KiB L2-hot 3-slot lagged streaming pipeline (`PEAK_LIVE` down **31.0x**, `43.5 -> 1.40 MiB`) + `range-1` L1d-hot LUT bool-decoding with branchless SSSE3 `nz_top` unpack and SSE2 32-bit WHT4x4 + direct-XMM SSE2 4x4 IDCT and `B_VE_PRED` + fused 4-edge Y and paired U+V loop filter + simultaneous 256-bit AVX2 U+V fancy upsampling (`flt = 10` `bpp = 15`) with overlapped final 16px strip brings `photo1080_q75` to **`17.48 ms`** vs `libwebp` `17.87 ms` (**1.02x** faster, `0.978x` of `libwebp` time, `0`-diff YUV + RGBA parity).
+- **Headline 23-Row Benchmark Highlights (`bench/media/results.json`, `publishable: false` exploratory snapshot, `23/23` strict `#1` across every primary and fast/p6 arm over `libjpeg-turbo 3.1.0` AVX2, `libpng 1.6.59`, `libwebp 1.6.0`, and `Wuffs v0.4`):**
+  - **JPEG Decode & Encode (4/4 `#1` across all primary and fast arms over `libjpeg-turbo 3.1.0` AVX2):**
+    - 12 MP Progressive `photo12mp_prog_q85`: **`108.17 ms`** vs `libjpeg-turbo` AVX2 `131.15 ms` (**1.21x** faster, **1.71x** portable-C `185.36 ms`).
+    - 1080p Baseline `photo1080_q75`: **`6.55 ms`** vs `libjpeg-turbo` AVX2 `6.61 ms` (**1.01x** faster, **2.40x** portable-C `15.73 ms`).
+    - 1080p Gray8 Encode `gray_1920x1080_q75`: opt **`7.10 ms`** vs `9.25 ms` (**1.30x** faster), fast **`3.17 ms`** vs `4.67 ms` (**1.47x** faster).
+    - 1080p RGB24 Encode `photo_1920x1080_q75`: opt **`10.15 ms`** vs `12.52 ms` (**1.23x** faster), fast **`5.47 ms`** vs `5.92 ms` (**1.08x** faster).
+  - **VP8L Lossless Decode (3/3 `#1` over `libwebp`):**
+    - `photo1080_ll`: **`33.61 ms`** vs `41.08 ms` (**1.22x** faster).
+    - `sticker1024_ll`: **`20.15 ms`** vs `22.42 ms` (**1.11x** faster).
+    - `ui840_ll`: **`2.25 ms`** vs `3.17 ms` (**1.41x** faster).
+  - **VP8L Lossless Encode (3/3 `#1` over `libwebp -m 0` with `0.86x-0.99x` smaller files; 3/3 `#1` over `libwebp -m 6`):**
+    - `ui_840x630.rgba`: preset 0 **`11.09 ms`** vs `16.52 ms` (**1.49x** faster); preset 6 **`35.45 ms`** vs `55.97 ms` (**1.58x** faster).
+    - `sticker_1024x1024.rgba`: preset 0 **`39.24 ms`** vs `50.20 ms` (**1.28x** faster); preset 6 **`285.85 ms`** vs `625.74 ms` (**2.19x** faster).
+    - `photo_1920x1080.rgba`: preset 0 **`65.61 ms`** vs `104.47 ms` (**1.59x** faster); preset 6 **`629.94 ms`** vs `1,175.64 ms` (**1.87x** faster).
+  - **PNG Encode (4/4 `#1` over `libpng` with smaller files):**
+    - `gray_1920x1080.g8`: **`118.27 ms`** vs `275.83 ms` (**2.33x** faster).
+    - `photo_1920x1080.rgb`: **`326.53 ms`** vs `739.93 ms` (**2.27x** faster).
+    - `sticker_1024x1024.rgba`: **`191.80 ms`** vs `427.71 ms` (**2.23x** faster).
+    - `ui_840x630.rgb`: **`27.07 ms`** vs `34.80 ms` (**1.29x** faster).
+  - **PNG Decode (8/8 `#1` sweep over both `libpng` and `Wuffs`):**
+    - Branchless 1/2-literal DEFLATE (`flt = 13`) with 1-op SIB `(1<<k)-1` / `dt` loads, unconditional 32B fast match copy, `dist = 1/2/3/4` RLE, 16-pixel SSE2 RLE + dual-chain overlapping 32-bit `pal8` stores (`flt = 7`), zero-promote `dst`-first multi-IDAT ordering, AVX2 `rt_w1x_fill64` vector zero-fill, and L2-hot streaming unfilter.
+    - `photo1080_rgb8_adam7`: **`32.06 ms`** vs `Wuffs` `50.18 ms` (**1.57x**) and `libpng` `58.91 ms` (**1.84x**).
+    - `gray1080_g8`: **`13.19 ms`** vs `libpng` `21.45 ms` (**1.63x**) and `Wuffs` `23.24 ms` (**1.76x**).
+    - `photo12mp_rgb8`: **`138.51 ms`** vs `Wuffs` `209.38 ms` (**1.51x**) and `libpng` `231.18 ms` (**1.67x**).
+    - `sticker1024_rgba8`: **`12.99 ms`** vs `Wuffs` `20.17 ms` (**1.55x**) and `libpng` `21.95 ms` (**1.69x**).
+    - `photo1080_rgb8`: **`22.51 ms`** vs `Wuffs` `34.05 ms` (**1.51x**) and `libpng` `37.25 ms` (**1.66x**).
+    - `ui840_rgb8`: **`2.58 ms`** vs `Wuffs` `3.96 ms` (**1.53x**) and `libpng` `5.11 ms` (**1.98x**).
+    - `ui840_rgba8`: **`3.33 ms`** vs `Wuffs` `4.31 ms` (**1.29x**) and `libpng` `6.21 ms` (**1.87x**).
+    - `ui840_pal8`: **`0.832 ms`** vs `Wuffs` `0.916 ms` (**1.10x**) and `libpng` `2.190 ms` (**2.63x**).
+  - **VP8 Lossy Decode (1/1 `#1` over SIMD `libwebp 1.6.0`):**
+    - Exact RFC 6386 158 KiB L2-hot 3-slot lagged streaming pipeline (`PEAK_LIVE` down **31.0x**, `43.5 -> 1.40 MiB`), `range-1` L1d-hot LUT bool-decoding with branchless SSSE3 `nz_top` unpack, SSE2 32-bit WHT4x4, direct-XMM SSE2 4x4 IDCT and `B_VE_PRED`, fused 4-edge Y and paired U+V loop filter, and simultaneous 256-bit AVX2 U+V fancy upsampling (`flt = 10` `bpp = 15`).
+    - `photo1080_q75`: **`17.58 ms`** vs `libwebp` `17.81 ms` (**1.01x** faster, `0.987x` of `libwebp` time, `0`-diff YUV + RGBA parity).
   - **Scaled JPEG Thumbnails (`1920x1080` baseline Q75):** `24.38 ms` at `1/1`, `19.40 ms` at `1/2` (4x less output RAM), `16.03 ms` at `1/4` (16x less RAM), and `10.34 ms` at `1/8` (**2.37x** faster, 64x less RAM).
-  - **Camera Pipeline (`camera/w5_static_1080p_grade_to_720p`):** **`22.46 ms`** (1 core, serial `media_pipeline`) and **`12.59 ms`** (4 cores, `media_par`, bit-identical SHA-256 `0777c96fd030`), with 1-core 1080p stages at `4.91 ms` (`nv21-rgba` reused), `4.42 ms` (`bilinear-720p`), `1.94 ms` (`box-480x270`), and `1.93 ms` (`rgba-gray`).
+  - **Camera Pipeline (`camera/w5_static_1080p_grade_to_720p`):**
+    - End-to-end 1080p NV21 to 720p graded RGBA8: **`22.88 ms`** (1 core, serial `media_pipeline`) and **`16.58 ms`** (4 cores, `media_par`, bit-identical SHA-256 `0777c96fd030`).
+    - 1-core 1080p stages: `4.77 ms` (`nv21-rgba` reused), `4.29 ms` (`bilinear-720p`), `1.97 ms` (`box-480x270`), and `1.98 ms` (`rgba-gray`).
   - Full live charts and methodology live in [`docs/benchmarks.md`](benchmarks.md) and [`bench/media/README.md`](../bench/media/README.md).
 
