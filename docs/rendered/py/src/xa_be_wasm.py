@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 255 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 256 fns, 0 structs | 1 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1337,14 +1337,24 @@ def xa_be_wasm_gc_close(work, rev, gcs):
     else:
         return xa_be_wasm_gc_close(xa_append_fast(xa_be_wasm_mg_list(rev, head(work)), tail(work)), rev, map_put(gcs, head(work), True))
 
-# Known functions outside the collecting set.
+# Register `(entry ...)` aliases `aliases` with value `v` in map `m`.
+# local
+def xa_be_wasm_reg_entry_aliases(aliases, v, m):
+    if (aliases is None):
+        return m
+    else:
+        return xa_be_wasm_reg_entry_aliases(tail(aliases), v, map_put(m, head(aliases), v))
+
+# Known functions outside the collecting set (including `(entry ...)` aliases).
 def xa_be_wasm_gc_complement(fns, gcs, m):
     if (fns is None):
         return m
     elif (not (gcs.get(xa_air_fn_name(head(fns))) is None)):
         return xa_be_wasm_gc_complement(tail(fns), gcs, m)
     else:
-        return xa_be_wasm_gc_complement(tail(fns), gcs, map_put(m, xa_air_fn_name(head(fns)), True))
+        f = head(fns)
+        m1 = xa_be_wasm_reg_entry_aliases(xa_be_x64_fn_entry_aliases(xa_air_fn_attrs(f), None), True, map_put(m, xa_air_fn_name(f), True))
+        return xa_be_wasm_gc_complement(tail(fns), gcs, m1)
 
 # Inter-procedural no-collection set (name -> t) over all AIR functions of the module: a function is in it when no
 # path that returns to its caller can reach a safepoint (allocation, arena exit, closure or host call, or a call to
@@ -3439,12 +3449,13 @@ def xa_be_wasm_data_lbls(ins, m):
     else:
         return xa_be_wasm_data_lbls(tail(ins), (map_put(m, nth(1, head(ins)), True) if al_num_eq(head(head(ins)), 0) else m))
 
-# Register AIR callables, enabling native fixed multi-results only for user code.
+# Register AIR callables (and `(entry ...)` label aliases), enabling native fixed multi-results only for user code.
 def xa_be_wasm_reg_air(fns, idx, mc, user_p):
     if (fns is None):
         return cons(mc, idx)
     else:
         f = head(fns)
+        nm = xa_air_fn_name(f)
         rets = xa_air_fn_rets(f)
         var_p = xa_air_v_has_attr_p(xa_air_fn_attrs(f), "var-results")
         rec = [
@@ -3470,7 +3481,17 @@ def xa_be_wasm_reg_air(fns, idx, mc, user_p):
                 else None
             )
         ]
-        return xa_be_wasm_reg_air(tail(fns), al_wrap((idx + 1)), map_put(mc, "fns", map_put(mc.get("fns"), xa_air_fn_name(f), rec)), user_p)
+        aliases = xa_be_x64_fn_entry_aliases(xa_air_fn_attrs(f), None)
+        fm = xa_be_wasm_reg_entry_aliases(aliases, rec, map_put(mc.get("fns"), nm, rec))
+        mc1 = (
+            map_put(mc, "fns", fm)
+            if (aliases is None)
+            else (
+                lambda ea0:
+                    map_put(map_put(mc, "fns", fm), "entry-alias", xa_be_wasm_reg_entry_aliases(aliases, nm, ({} if (ea0 is None) else ea0)))
+            )(mc.get("entry-alias"))
+        )
+        return xa_be_wasm_reg_air(tail(fns), al_wrap((idx + 1)), mc1, user_p)
 
 # AIR parameter type names of a parameter list.
 def xa_be_wasm_ptypes(ps, acc):
@@ -3906,19 +3927,22 @@ def xa_be_wasm_compile_mod_opts_v(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_
                                                                                                                                                                 lambda __th_20:
                                                                                                                                                                     (
                                                                                                                                                                         lambda __th_21:
-                                                                                                                                                                            xa_be_wasm_mput("nursery", (nursery_bytes if numberp(nursery_bytes) else 4194304), __th_21)
-                                                                                                                                                                    )(xa_be_wasm_mput("par-workers", xa_be_wasm_read_par_workers(), __th_20))
-                                                                                                                                                            )(xa_be_wasm_mput("wleaf-map", tail(wl_pr), __th_19))
-                                                                                                                                                    )(xa_be_wasm_mput("compact-tc", ctc_ok, __th_18))
-                                                                                                                                            )(xa_be_wasm_mput("mcu-nogc", mcu_ok, __th_17))
-                                                                                                                                    )(xa_be_wasm_mput("wo", nth(8, td), __th_16))
-                                                                                                                            )(xa_be_wasm_mput("flm-any", fn_lbl_map, __th_15))
-                                                                                                                    )(xa_be_wasm_mput("typelist", [[None, None], [[126, 127, 127], [126]]], __th_14))
-                                                                                                            )(xa_be_wasm_mput("ntypes", 2, __th_13))
-                                                                                                    )(xa_be_wasm_mput("types", map_put(map_put({}, format_sexp(cons([126, 127, 127], [126])), 0), format_sexp(cons(None, None)), 1), __th_12))
-                                                                                            )(xa_be_wasm_mput("imports", nth(1, ei), __th_11))
-                                                                                    )(xa_be_wasm_mput("lib-p", lib_p, __th_10))
-                                                                            )(xa_be_wasm_mput("wasi", wasi, __th_9))
+                                                                                                                                                                            (
+                                                                                                                                                                                lambda __th_22:
+                                                                                                                                                                                    xa_be_wasm_mput("nursery", (nursery_bytes if numberp(nursery_bytes) else 4194304), __th_22)
+                                                                                                                                                                            )(xa_be_wasm_mput("par-workers", xa_be_wasm_read_par_workers(), __th_21))
+                                                                                                                                                                    )(xa_be_wasm_mput("wleaf-map", tail(wl_pr), __th_20))
+                                                                                                                                                            )(xa_be_wasm_mput("compact-tc", ctc_ok, __th_19))
+                                                                                                                                                    )(xa_be_wasm_mput("mcu-nogc", mcu_ok, __th_18))
+                                                                                                                                            )(xa_be_wasm_mput("wo", nth(8, td), __th_17))
+                                                                                                                                    )(xa_be_wasm_mput("flm-any", fn_lbl_map, __th_16))
+                                                                                                                            )(xa_be_wasm_mput("typelist", [[None, None], [[126, 127, 127], [126]]], __th_15))
+                                                                                                                    )(xa_be_wasm_mput("ntypes", 2, __th_14))
+                                                                                                            )(xa_be_wasm_mput("types", map_put(map_put({}, format_sexp(cons([126, 127, 127], [126])), 0), format_sexp(cons(None, None)), 1), __th_13))
+                                                                                                    )(xa_be_wasm_mput("imports", nth(1, ei), __th_12))
+                                                                                            )(xa_be_wasm_mput("lib-p", lib_p, __th_11))
+                                                                                    )(xa_be_wasm_mput("wasi", wasi, __th_10))
+                                                                            )(xa_be_wasm_mput("dm", data_map, __th_9))
                                                                     )(xa_be_wasm_mput("caps", caps, __th_8))
                                                             )(xa_be_wasm_mput("f64-lbls", {}, __th_7))
                                                     )(xa_be_wasm_mput("raw-lbls", {}, __th_6))

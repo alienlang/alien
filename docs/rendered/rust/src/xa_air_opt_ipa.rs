@@ -1241,11 +1241,12 @@ fn xa_air_ipa_any_hot_loop_opt_p(fns: Val) -> Val {
     }
 }
 
-/// Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init` and `"opt-size"`.
+/// Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init`, `"opt-size"`, and `"wasm-compact"`.
 pub fn xa_air_ipa_hof_caller(fn_: Val, st: Val) -> Val {
     if ((!al_truthy(&(xa_air_ipa_loop_opt_p(fn_)))) ||
         al_truthy(&(xa_air_ipa_top_init_p(fn_))) ||
         al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "opt-size"))) ||
+        al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "wasm-compact"))) ||
         (!(al_truthy(&(xa_air_ipa_blks_clo_new_p(xa_air_fn_blocks(fn_), 0, xa_air_fn_blocks(fn_).len())))))) {
         cons(fn_, st)
     } else {

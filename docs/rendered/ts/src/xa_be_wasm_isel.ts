@@ -751,9 +751,11 @@ export function xaBeWasmThunkSlot(name: unknown, mc: unknown): unknown {
   }
 }
 
-/** Resolve a code label (xfn_N / runtime routine label) to its AIR function name, or nil for data labels. */
+/** Resolve a code label (xfn_N / runtime routine label / `(entry ...)` alias) to its canonical AIR function name, or nil. */
 export function xaBeWasmCodeLblName(lbl: unknown, mc: unknown): unknown {
-  const nm = ((mc.get("lbl2name") ?? null).get(lbl) ?? null);
+  const ea = (mc.get("entry-alias") ?? null);
+  const ca = ((ea === null) ? null : (ea.get(lbl) ?? null));
+  const nm = ((!(ca === null)) ? ca : ((mc.get("lbl2name") ?? null).get(lbl) ?? null));
   if ((!(nm === null))) {
     return nm;
   } else if ((!(xaBeWasmFnInfo(lbl, mc) === null))) {

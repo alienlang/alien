@@ -475,9 +475,11 @@
                    (xa-be-wasm-mput "thunks" (put (get mc "thunks") name k))
                    (xa-be-wasm-mput "thunk-ord" (cons name (get mc "thunk-ord"))))))))))
 
-;; Resolve a code label (xfn_N / runtime routine label) to its AIR function name, or nil for data labels.
+;; Resolve a code label (xfn_N / runtime routine label / `(entry ...)` alias) to its canonical AIR function name, or nil.
 (def xa-be-wasm-code-lbl-name (lbl mc)
-  (let ((nm (get (get mc "lbl2name") lbl)))
+  (let* ((ea (get mc "entry-alias"))
+         (ca (if (null ea) nil (get ea lbl)))
+         (nm (if (not (null ca)) ca (get (get mc "lbl2name") lbl))))
     (cond
       ((not (null nm)) nm)
       ((not (null (xa-be-wasm-fn-info lbl mc))) lbl)
