@@ -340,6 +340,13 @@
                              (put (tupletable-entries tbl) token-id e2)
                              (tupletable-dom-counts tbl) (tupletable-total-count tbl)))))))
 
+  ;; Saturating non-negative millisecond addition (prevents 61-bit fixnum wraparound).
+  (def- sat-add-ms ((base-ms i64) (delta-ms i64)) -> i64
+    (let ((hi 1152921504606846975))
+      (cond ((fx<= delta-ms 0) base-ms)
+            ((fx> base-ms (fx- hi delta-ms)) hi)
+            (t (fx+ base-ms delta-ms)))))
+
   ;; Move a LIVE tuple to CLOSED_DRAINING, or directly to HELD when no TX post is outstanding (Section 4.6).
   (def net-tuple-close ((tbl TupleTable) (token-id i64) (now-ms i64)) -> TupleTable
     (if (not (has (tupletable-entries tbl) token-id))
@@ -349,7 +356,7 @@
           tbl
           (let* ((no-tx (fx<= (tupleentry-outstanding-tx e) 0))
                  (st2 (if no-tx (TUPLE-STATE-HELD) (TUPLE-STATE-CLOSED-DRAINING)))
-                 (hu (if no-tx (fx+ now-ms (fx+ (tupleentry-drain-bound-ms e) (TUPLE-HOLD-MS))) 0))
+                 (hu (if no-tx (sat-add-ms (sat-add-ms now-ms (tupleentry-drain-bound-ms e)) (TUPLE-HOLD-MS)) 0))
                  (e2 (make-tupleentry (tupleentry-token-id e) (tupleentry-ifc-id e)
                                       (tupleentry-ifc-epoch e) (tupleentry-owner-dom e)
                                       (tupleentry-owner-gen e) (tupleentry-local-ip e)
@@ -370,7 +377,7 @@
              (to-held (and (fx= (tupleentry-state e) (TUPLE-STATE-CLOSED-DRAINING)) (fx= rem 0)))
              (st2 (if to-held (TUPLE-STATE-HELD) (tupleentry-state e)))
              (hu (if to-held
-                   (fx+ now-ms (fx+ (tupleentry-drain-bound-ms e) (TUPLE-HOLD-MS)))
+                   (sat-add-ms (sat-add-ms now-ms (tupleentry-drain-bound-ms e)) (TUPLE-HOLD-MS))
                    (tupleentry-hold-until-ms e)))
              (e2 (make-tupleentry (tupleentry-token-id e) (tupleentry-ifc-id e)
                                   (tupleentry-ifc-epoch e) (tupleentry-owner-dom e)
@@ -391,7 +398,7 @@
         (if (fx= (tupleentry-state e) (TUPLE-STATE-LIVE))
           (let* ((has-tx (fx> (tupleentry-outstanding-tx e) 0))
                  (st2 (if has-tx (TUPLE-STATE-CLOSED-DRAINING) (TUPLE-STATE-HELD)))
-                 (hu (if has-tx 0 (fx+ now-ms (fx+ (tupleentry-drain-bound-ms e) (TUPLE-HOLD-MS)))))
+                 (hu (if has-tx 0 (sat-add-ms (sat-add-ms now-ms (tupleentry-drain-bound-ms e)) (TUPLE-HOLD-MS))))
                  (e2 (make-tupleentry (tupleentry-token-id e) (tupleentry-ifc-id e)
                                       (tupleentry-ifc-epoch e) (tupleentry-owner-dom e)
                                       (tupleentry-owner-gen e) (tupleentry-local-ip e)
@@ -443,7 +450,7 @@
                                      (tupleentry-peer-port e) (TUPLE-STATE-HELD)
                                      (tupleentry-is-dns e) (tupleentry-record-id e)
                                      (tupleentry-attempt-gen e) 0 (tupleentry-drain-bound-ms e)
-                                     (fx+ now-ms (TUPLE-HOLD-MS)))))
+                                     (sat-add-ms now-ms (TUPLE-HOLD-MS)))))
             (tuple-confirm-retire-loop (cdr ks) (put entries k e2) now-ms))
           (tuple-confirm-retire-loop (cdr ks) entries now-ms)))))
 
