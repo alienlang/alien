@@ -2571,21 +2571,43 @@
 (def xa-be-a64-leaf-clone (ir flbl c-sym fixr nargs ret-ty)
   (xa-be-a64-leaf-clone-fp ir flbl c-sym fixr nargs 0 ret-ty))
 
+;; Coalesce all `56`-bit pointer (`leaf-ptr56`/`leaf-rawptr56`) or `60`-bit unsigned (`u64`/`c-ptr`) AArch64 GPR args
+;; into ONE `orr-r` chain (`x9`) + ONE `ubfm` + ONE `cbnz` (`first` = nil | single reg idx | `'many`).
+(def- xa-be-a64-leaf-chk-or-grp (ps i ptr56-p first slow acc)
+  (if (null ps)
+    (cond
+      ((null first) acc)
+      ((numberp first) (cons (list 'cbnz 9 slow) (cons (list 'ubfm 9 first (if ptr56-p 56 60) 63) acc)))
+      (t (cons (list 'cbnz 9 slow) (cons (list 'ubfm 9 9 (if ptr56-p 56 60) 63) acc))))
+    (let ((fty (xa-be-x64-param-fty (car ps))))
+      (if (equal fty "f64")
+        (xa-be-a64-leaf-chk-or-grp (cdr ps) i ptr56-p first slow acc)
+        (let ((hit (if ptr56-p
+                     (or (equal fty "leaf-ptr56") (equal fty "leaf-rawptr56"))
+                     (or (equal fty "u64") (equal fty "c-ptr")))))
+          (if (not hit)
+            (xa-be-a64-leaf-chk-or-grp (cdr ps) (fx+ i 1) ptr56-p first slow acc)
+            (cond
+              ((null first) (xa-be-a64-leaf-chk-or-grp (cdr ps) (fx+ i 1) ptr56-p i slow acc))
+              ((numberp first) (xa-be-a64-leaf-chk-or-grp (cdr ps) (fx+ i 1) ptr56-p 'many slow (cons (list 'orr-r 9 first i) acc)))
+              (t (xa-be-a64-leaf-chk-or-grp (cdr ps) (fx+ i 1) ptr56-p 'many slow (cons (list 'orr-r 9 9 i) acc))))))))))
+
 ;; Reject out-of-range integer/pointer args before touching any incoming C
 ;; register (`f64` params stay in `d0..d7` without advancing GPR index `i`).
 (def xa-be-a64-leaf-check-args (ps i slow acc)
+  (let* ((a0 (xa-be-a64-leaf-chk-or-grp ps i t nil slow acc))
+         (a1 (xa-be-a64-leaf-chk-or-grp ps i nil nil slow a0)))
+    (xa-be-a64-leaf-check-i64 ps i slow a1)))
+(def- xa-be-a64-leaf-check-i64 (ps i slow acc)
   (if (null ps)
     acc
     (let ((fty (xa-be-x64-param-fty (car ps))))
       (if (equal fty "f64")
-        (xa-be-a64-leaf-check-args (cdr ps) i slow acc)
-        (let ((a (cond
-                   ((or (equal fty "i64") (equal fty "int"))
-                    (cons (list 'bcond "ne" slow) (cons (list 'cmp-r i 9) (cons (list 'sbfm 9 i 0 60) acc))))
-                   ((or (equal fty "u64") (equal fty "c-ptr") (equal fty "leaf-ptr56") (equal fty "leaf-rawptr56"))
-                    (cons (list 'cbnz 9 slow) (cons (list 'ubfm 9 i (if (or (equal fty "leaf-ptr56") (equal fty "leaf-rawptr56")) 56 60) 63) acc)))
-                   (t acc))))
-          (xa-be-a64-leaf-check-args (cdr ps) (fx+ i 1) slow a))))))
+        (xa-be-a64-leaf-check-i64 (cdr ps) i slow acc)
+        (let ((a (if (or (equal fty "i64") (equal fty "int"))
+                   (cons (list 'bcond "ne" slow) (cons (list 'cmp-r i 9) (cons (list 'sbfm 9 i 0 60) acc)))
+                   acc)))
+          (xa-be-a64-leaf-check-i64 (cdr ps) (fx+ i 1) slow a))))))
 
 ;; Tag the integer/bool scalars after the last possible fallback (`f64` params stay raw in `d0..d7`).
 (def xa-be-a64-leaf-tag-args (ps i acc)
