@@ -609,7 +609,8 @@ private func xaeEnvLookup(_ sym: String, _ lenv: XaeLenv, _ genv: [Any]) -> Any?
             return nil
         } else if xaeLazyPureBiP(sym) != nil {
             return xaeMakeBuiltin(sym)
-        } else if (!(pairp(genv[7]) && genv[7].0 == "pure-env") && xaeLazyFfiBiP(sym) != nil) {
+        } else if (!(pairp(genv[7]) && genv[7].0 == "pure-env") &&
+            (xaeLazyFfiBiP(sym) != nil || sym == "secret-slot-random" || sym == "sys-random-bytes")) {
             return xaeMakeBuiltin(sym)
         } else {
             let spec = xaeXatSpecLookup(sym, genv)

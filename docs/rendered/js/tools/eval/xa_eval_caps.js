@@ -647,7 +647,8 @@ function xaeBiCapName(nm) {
     al_equal(nm, "sys-lstat") ||
     al_equal(nm, "sys-readlink") ||
     al_equal(nm, "sys-getcwd") ||
-    al_equal(nm, "sys-random-bytes"))) {
+    al_equal(nm, "sys-random-bytes") ||
+    al_equal(nm, "secret-slot-random"))) {
     return "fs-ro";
   } else if ((al_equal(nm, "write-file") ||
     al_equal(nm, "append-file") ||
@@ -699,10 +700,11 @@ function xaeBiCapName2(nm) {
     al_equal(nm, "sys-fd-read-exact-ptr") ||
     al_equal(nm, "sys-fd-write-ptr"))) {
     return "io+ffi";
-  } else if ((al_truthy(xaeStrPfxP(nm, "ffi-")) &&
-    (!(al_equal(nm, "ffi-null-ptr"))) &&
-    (!(al_equal(nm, "ffi-ptr-null?"))) &&
-    (!(al_equal(nm, "ffi-callback"))))) {
+  } else if ((al_equal(nm, "secret-slot-from-ffi") ||
+    (al_truthy(xaeStrPfxP(nm, "ffi-")) &&
+      (!(al_equal(nm, "ffi-null-ptr"))) &&
+      (!(al_equal(nm, "ffi-ptr-null?"))) &&
+      (!(al_equal(nm, "ffi-callback")))))) {
     return "ffi";
   } else if ((al_equal(nm, "fd-pread") ||
     al_equal(nm, "fd-pread-u8") ||

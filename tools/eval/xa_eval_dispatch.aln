@@ -243,16 +243,28 @@
     (bytes-hmac-sha384-mac (xae-b-bytes-hmac-sha384-mac arg-vals genv))
     (bytes-aes128-ccm-star-seal (xae-b-bytes-aes128-ccm-star-seal arg-vals genv))
     (bytes-aes128-ccm-star-open (xae-b-bytes-aes128-ccm-star-open arg-vals genv))
+    (bytes-aes256-gcm-siv-seal (xae-b-bytes-aes256-gcm-siv-seal arg-vals genv))
+    (bytes-aes256-gcm-siv-open (xae-b-bytes-aes256-gcm-siv-open arg-vals genv))
     (secret-slot-from-bytes (xae-b-secret-slot-from-bytes arg-vals genv))
     (secret-slot-len (xae-b-secret-slot-len arg-vals genv))
     (secret-slot-live-p (xae-b-secret-slot-live-p arg-vals genv))
+    (secret-slot-slice (xae-b-secret-slot-slice arg-vals genv))
+    (secret-slot-concat (xae-b-secret-slot-concat arg-vals genv))
     (secret-slot-wipe! (xae-b-secret-slot-wipe arg-vals genv))
+    (secret-slot-aead-seal (xae-b-secret-slot-aead-seal arg-vals genv))
+    (secret-slot-aead-open (xae-b-secret-slot-aead-open arg-vals genv))
+    (secret-slot-tls13-seal (xae-b-secret-slot-tls13-seal arg-vals genv))
+    (secret-slot-tls13-open (xae-b-secret-slot-tls13-open arg-vals genv))
+    (secret-slot-hmac-into (xae-b-secret-slot-hmac-into arg-vals genv))
+    (secret-slot-hkdf-expand (xae-b-secret-slot-hkdf-expand arg-vals genv))
+    (secret-slot-hkdf-iv12 (xae-b-secret-slot-hkdf-iv12 arg-vals genv))
     (secret-slot-aes128-ecb (xae-b-secret-slot-aes128-ecb arg-vals genv))
     (secret-slot-aes256-ecb (xae-b-secret-slot-aes256-ecb arg-vals genv))
     (secret-slot-aes128-ecb-into (xae-b-secret-slot-aes128-ecb-into arg-vals genv))
     (secret-slot-aes256-ecb-into (xae-b-secret-slot-aes256-ecb-into arg-vals genv))
     (secret-slot-aes128-ecb-u64 (xae-b-secret-slot-aes128-ecb-u64 arg-vals genv))
     (secret-slot-aes128-hp-mask5 (xae-b-secret-slot-aes128-hp-mask5 arg-vals genv))
+    (secret-slot-ct-eq (xae-b-secret-slot-ct-eq arg-vals genv))
     (char-code (xae-b-char-code arg-vals genv))
     (string-to-symbol (xae-b-string-to-symbol arg-vals genv))
     (symbol-to-string (xae-b-symbol-to-string arg-vals genv))
@@ -345,6 +357,8 @@
     (proc-write (values (xae-b-proc-write arg-vals genv) genv))
     (proc-read-line (values (xae-b-proc-read-line arg-vals genv) genv))
     (proc-wait (values (xae-b-proc-wait arg-vals genv) genv))
+    (sys-random-bytes (values (xae-b-sys-random-bytes arg-vals genv) genv))
+    (secret-slot-random (values (xae-b-secret-slot-random arg-vals genv) genv))
     (else (values (xae-dispatch-pure-1 bname arg-vals genv) genv))))
 
 ;; Preserve native builder errors, translating the host representation of interpreter-only wrapper values.
@@ -406,9 +420,14 @@
       sha256 hmac-sha256 bytes-sha256-slice bytes-chacha20-block bytes-chacha20-xor
       bytes-hkdf-sha256-expand bytes-hkdf-sha256-expand-label
       bytes-hmac-sha384-init bytes-hmac-sha384-mac bytes-aes128-ccm-star-seal bytes-aes128-ccm-star-open
-      secret-slot-from-bytes secret-slot-len secret-slot-live-p secret-slot-wipe!
+      bytes-aes256-gcm-siv-seal bytes-aes256-gcm-siv-open
+      sys-random-bytes
+      secret-slot-from-bytes secret-slot-random secret-slot-len secret-slot-live-p
+      secret-slot-slice secret-slot-concat secret-slot-wipe!
+      secret-slot-aead-seal secret-slot-aead-open secret-slot-tls13-seal secret-slot-tls13-open
+      secret-slot-hmac-into secret-slot-hkdf-expand secret-slot-hkdf-iv12
       secret-slot-aes128-ecb secret-slot-aes256-ecb secret-slot-aes128-ecb-into secret-slot-aes256-ecb-into
-      secret-slot-aes128-ecb-u64 secret-slot-aes128-hp-mask5)
+      secret-slot-aes128-ecb-u64 secret-slot-aes128-hp-mask5 secret-slot-ct-eq)
      (if (fx> (xae-genv-try-depth genv) 0)
        (xae-dispatch-leaf bname arg-vals genv)
        (xae-unwrap-guard-mv
@@ -423,9 +442,13 @@
   (case sym
     ((bytes-hkdf-sha256-expand bytes-hkdf-sha256-expand-label
       bytes-hmac-sha384-init bytes-hmac-sha384-mac bytes-aes128-ccm-star-seal bytes-aes128-ccm-star-open
-      secret-slot-from-bytes secret-slot-len secret-slot-live-p secret-slot-wipe!
+      bytes-aes256-gcm-siv-seal bytes-aes256-gcm-siv-open
+      secret-slot-from-bytes secret-slot-len secret-slot-live-p
+      secret-slot-slice secret-slot-concat secret-slot-wipe!
+      secret-slot-aead-seal secret-slot-aead-open secret-slot-tls13-seal secret-slot-tls13-open
+      secret-slot-hmac-into secret-slot-hkdf-expand secret-slot-hkdf-iv12
       secret-slot-aes128-ecb secret-slot-aes256-ecb secret-slot-aes128-ecb-into secret-slot-aes256-ecb-into
-      secret-slot-aes128-ecb-u64 secret-slot-aes128-hp-mask5) t)
+      secret-slot-aes128-ecb-u64 secret-slot-aes128-hp-mask5 secret-slot-ct-eq) t)
     (else nil)))
 
 ;; Impure `!ffi` builtins resolved lazily on lookup miss (outside `--pure`), raising the FFI error on call.

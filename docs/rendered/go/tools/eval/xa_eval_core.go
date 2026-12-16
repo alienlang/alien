@@ -930,7 +930,9 @@ func xaeEnvLookup(sym AlSym, lenv XaeLenv, genv []any) any {
 		} else if alTruthy(xaeLazyPureBiP(sym)) {
 			return xaeMakeBuiltin(sym)
 		} else if ((!(pairp(alAt(genv, 7)) && alEq(alHead(alAt(genv, 7)), alSym("pure-env")))) &&
-			alTruthy(xaeLazyFfiBiP(sym))) {
+			(alTruthy(xaeLazyFfiBiP(sym)) ||
+				alEq(sym, alSym("secret-slot-random")) ||
+				alEq(sym, alSym("sys-random-bytes")))) {
 			return xaeMakeBuiltin(sym)
 		} else {
 			spec := xaeXatSpecLookup(sym, genv)

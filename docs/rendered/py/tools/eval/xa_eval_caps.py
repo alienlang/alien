@@ -510,7 +510,8 @@ def xae_bi_cap_name(nm: str):
         al_equal(nm, "sys-lstat") or
         al_equal(nm, "sys-readlink") or
         al_equal(nm, "sys-getcwd") or
-        al_equal(nm, "sys-random-bytes")):
+        al_equal(nm, "sys-random-bytes") or
+        al_equal(nm, "secret-slot-random")):
         return "fs-ro"
     elif (al_equal(nm, "write-file") or
         al_equal(nm, "append-file") or
@@ -557,10 +558,11 @@ def xae_bi_cap_name_2(nm: str):
         al_equal(nm, "sys-fd-read-exact-ptr") or
         al_equal(nm, "sys-fd-write-ptr")):
         return "io+ffi"
-    elif (al_truthy(xae_str_pfx_p(nm, "ffi-")) and
-        (not al_equal(nm, "ffi-null-ptr")) and
-        (not al_equal(nm, "ffi-ptr-null?")) and
-        (not al_equal(nm, "ffi-callback"))):
+    elif (al_equal(nm, "secret-slot-from-ffi") or
+        (al_truthy(xae_str_pfx_p(nm, "ffi-")) and
+            (not al_equal(nm, "ffi-null-ptr")) and
+            (not al_equal(nm, "ffi-ptr-null?")) and
+            (not al_equal(nm, "ffi-callback")))):
         return "ffi"
     elif (al_equal(nm, "fd-pread") or
         al_equal(nm, "fd-pread-u8") or

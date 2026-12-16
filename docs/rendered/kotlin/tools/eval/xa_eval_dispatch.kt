@@ -625,6 +625,12 @@ fun xaeDispatchPure1(bname: Any?, argVals: Any?, genv: Any?): Any? {
         "bytes-aes128-ccm-star-open" -> {
             return xaeBBytesAes128CcmStarOpen(argVals, genv)
         }
+        "bytes-aes256-gcm-siv-seal" -> {
+            return xaeBBytesAes256GcmSivSeal(argVals, genv)
+        }
+        "bytes-aes256-gcm-siv-open" -> {
+            return xaeBBytesAes256GcmSivOpen(argVals, genv)
+        }
         "secret-slot-from-bytes" -> {
             return xaeBSecretSlotFromBytes(argVals, genv)
         }
@@ -634,8 +640,35 @@ fun xaeDispatchPure1(bname: Any?, argVals: Any?, genv: Any?): Any? {
         "secret-slot-live-p" -> {
             return xaeBSecretSlotLiveP(argVals, genv)
         }
+        "secret-slot-slice" -> {
+            return xaeBSecretSlotSlice(argVals, genv)
+        }
+        "secret-slot-concat" -> {
+            return xaeBSecretSlotConcat(argVals, genv)
+        }
         "secret-slot-wipe!" -> {
             return xaeBSecretSlotWipe(argVals, genv)
+        }
+        "secret-slot-aead-seal" -> {
+            return xaeBSecretSlotAeadSeal(argVals, genv)
+        }
+        "secret-slot-aead-open" -> {
+            return xaeBSecretSlotAeadOpen(argVals, genv)
+        }
+        "secret-slot-tls13-seal" -> {
+            return xaeBSecretSlotTls13Seal(argVals, genv)
+        }
+        "secret-slot-tls13-open" -> {
+            return xaeBSecretSlotTls13Open(argVals, genv)
+        }
+        "secret-slot-hmac-into" -> {
+            return xaeBSecretSlotHmacInto(argVals, genv)
+        }
+        "secret-slot-hkdf-expand" -> {
+            return xaeBSecretSlotHkdfExpand(argVals, genv)
+        }
+        "secret-slot-hkdf-iv12" -> {
+            return xaeBSecretSlotHkdfIv12(argVals, genv)
         }
         "secret-slot-aes128-ecb" -> {
             return xaeBSecretSlotAes128Ecb(argVals, genv)
@@ -654,6 +687,9 @@ fun xaeDispatchPure1(bname: Any?, argVals: Any?, genv: Any?): Any? {
         }
         "secret-slot-aes128-hp-mask5" -> {
             return xaeBSecretSlotAes128HpMask5(argVals, genv)
+        }
+        "secret-slot-ct-eq" -> {
+            return xaeBSecretSlotCtEq(argVals, genv)
         }
         "char-code" -> {
             return xaeBCharCode(argVals, genv)
@@ -890,6 +926,12 @@ fun xaeDispatchLeaf(bname: Any?, argVals: Any?, genv: Any?): Any? {
         "proc-wait" -> {
             return Pair(xaeBProcWait(argVals, genv), genv)
         }
+        "sys-random-bytes" -> {
+            return Pair(xaeBSysRandomBytes(argVals, genv), genv)
+        }
+        "secret-slot-random" -> {
+            return Pair(xaeBSecretSlotRandom(argVals, genv), genv)
+        }
         else -> {
             return Pair(xaeDispatchPure1(bname, argVals, genv), genv)
         }
@@ -978,7 +1020,7 @@ private fun xaeDispatchBuiltinGo(bname: Any?, argVals: Any?, genv: Any?): Any? {
         "strbuf-new", "strbuf-len", "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-slice!", "strbuf-push-i64!", "strbuf-push-backref!", "strbuf-to-str", "strbuf-clear!", "strbuf-push-u16!", "strbuf-push-u32!", "strbuf-push-u56!", "strbuf-push-u64!", "strbuf-push-f64!", "strbuf-push-f32!" -> {
             return xaeDispatchStrbuf(bname, argVals, genv)
         }
-        "read-file", "mmap-file", "write-file", "write-stdout", "append-file", "read-line", "bytes-write-file", "spawn", "make-pid", "send", "recv", "recv-timeout", "monitor", "node-listen", "node-connect", "sys-stat", "sys-lstat", "sys-readlink", "sys-getcwd", "sys-mkdir", "sys-rename", "sys-unlink", "sys-readdir", "sys-exec", "proc-spawn", "proc-write", "proc-read-line", "proc-wait", "f64", "f64->int", "int", "string-to-number", "f64->str", "f64sqrt", "f64-floor", "f64-ceil", "f64-trunc", "f64-fma", "f32-fma", "f16-bits->f32", "f32->f16-bits", "f64-vec-from-list", "f64-vec-dot", "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "f64-vec-axpy", "i64-vec-make", "i64-vec-from-list", "i64-vec-sum", "f32-vec-make", "f32-vec-from-list", "f32-vec-dot", "f32-vec-add", "f32-vec-scale", "i32-vec-make", "i32-vec-from-list", "i32-vec-sum", "i32-vec-simd-batch", "i32-vec-cms3-add", "i32-vec-cms3-sum", "u8-vec-make", "u8-vec-from-list", "u8-vec-sum", "bytes-byte", "bytes-u32", "bytes-u64", "bytes-concat", "bytes-patch-u32", "bytes-u32-at", "bytes-u64-at", "bytes-i64-at", "bytes-xxh32", "bytes-xxh64", "bytes-xxh64-low", "f64-vec-make", "vec-make", "f64->bits", "bits->f64", "i64-popcnt", "i64-ctz", "i64-clz", "crc32-ieee-str", "crc32-ieee-u8-vec", "adler32-update", "adler32-combine", "u8-vec-u16-at", "u8-vec-u32-at", "u8-vec-u56-at", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56", "u8-vec-copy", "u8-vec-fill", "u8-vec-eq-range", "u64", "u64->i64", "u64-not", "u64-bswap", "u64+", "u64-", "u64*", "u64-mulhi", "u64-div", "u64-rem", "u64-add-carry", "u64-sub-borrow", "u64-and", "u64-or", "u64-xor", "u64-shl", "u64-shr", "u64-sar", "u64-rotl", "u64-rotr", "u64=", "u64<", "u64<=", "u64>", "u64>=", "sha256", "hmac-sha256", "bytes-sha256-slice", "bytes-chacha20-block", "bytes-chacha20-xor", "bytes-hkdf-sha256-expand", "bytes-hkdf-sha256-expand-label", "bytes-hmac-sha384-init", "bytes-hmac-sha384-mac", "bytes-aes128-ccm-star-seal", "bytes-aes128-ccm-star-open", "secret-slot-from-bytes", "secret-slot-len", "secret-slot-live-p", "secret-slot-wipe!", "secret-slot-aes128-ecb", "secret-slot-aes256-ecb", "secret-slot-aes128-ecb-into", "secret-slot-aes256-ecb-into", "secret-slot-aes128-ecb-u64", "secret-slot-aes128-hp-mask5" -> {
+        "read-file", "mmap-file", "write-file", "write-stdout", "append-file", "read-line", "bytes-write-file", "spawn", "make-pid", "send", "recv", "recv-timeout", "monitor", "node-listen", "node-connect", "sys-stat", "sys-lstat", "sys-readlink", "sys-getcwd", "sys-mkdir", "sys-rename", "sys-unlink", "sys-readdir", "sys-exec", "proc-spawn", "proc-write", "proc-read-line", "proc-wait", "f64", "f64->int", "int", "string-to-number", "f64->str", "f64sqrt", "f64-floor", "f64-ceil", "f64-trunc", "f64-fma", "f32-fma", "f16-bits->f32", "f32->f16-bits", "f64-vec-from-list", "f64-vec-dot", "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "f64-vec-axpy", "i64-vec-make", "i64-vec-from-list", "i64-vec-sum", "f32-vec-make", "f32-vec-from-list", "f32-vec-dot", "f32-vec-add", "f32-vec-scale", "i32-vec-make", "i32-vec-from-list", "i32-vec-sum", "i32-vec-simd-batch", "i32-vec-cms3-add", "i32-vec-cms3-sum", "u8-vec-make", "u8-vec-from-list", "u8-vec-sum", "bytes-byte", "bytes-u32", "bytes-u64", "bytes-concat", "bytes-patch-u32", "bytes-u32-at", "bytes-u64-at", "bytes-i64-at", "bytes-xxh32", "bytes-xxh64", "bytes-xxh64-low", "f64-vec-make", "vec-make", "f64->bits", "bits->f64", "i64-popcnt", "i64-ctz", "i64-clz", "crc32-ieee-str", "crc32-ieee-u8-vec", "adler32-update", "adler32-combine", "u8-vec-u16-at", "u8-vec-u32-at", "u8-vec-u56-at", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56", "u8-vec-copy", "u8-vec-fill", "u8-vec-eq-range", "u64", "u64->i64", "u64-not", "u64-bswap", "u64+", "u64-", "u64*", "u64-mulhi", "u64-div", "u64-rem", "u64-add-carry", "u64-sub-borrow", "u64-and", "u64-or", "u64-xor", "u64-shl", "u64-shr", "u64-sar", "u64-rotl", "u64-rotr", "u64=", "u64<", "u64<=", "u64>", "u64>=", "sha256", "hmac-sha256", "bytes-sha256-slice", "bytes-chacha20-block", "bytes-chacha20-xor", "bytes-hkdf-sha256-expand", "bytes-hkdf-sha256-expand-label", "bytes-hmac-sha384-init", "bytes-hmac-sha384-mac", "bytes-aes128-ccm-star-seal", "bytes-aes128-ccm-star-open", "bytes-aes256-gcm-siv-seal", "bytes-aes256-gcm-siv-open", "sys-random-bytes", "secret-slot-from-bytes", "secret-slot-random", "secret-slot-len", "secret-slot-live-p", "secret-slot-slice", "secret-slot-concat", "secret-slot-wipe!", "secret-slot-aead-seal", "secret-slot-aead-open", "secret-slot-tls13-seal", "secret-slot-tls13-open", "secret-slot-hmac-into", "secret-slot-hkdf-expand", "secret-slot-hkdf-iv12", "secret-slot-aes128-ecb", "secret-slot-aes256-ecb", "secret-slot-aes128-ecb-into", "secret-slot-aes256-ecb-into", "secret-slot-aes128-ecb-u64", "secret-slot-aes128-hp-mask5", "secret-slot-ct-eq" -> {
             if (xaeGenvTryDepth(genv) > 0L) {
                 return xaeDispatchLeaf(bname, argVals, genv)
             } else {
@@ -1003,7 +1045,7 @@ private fun xaeDispatchBuiltinGo(bname: Any?, argVals: Any?, genv: Any?): Any? {
 // Pure crypto/SecretSlot builtins resolved lazily on first lookup so `alien-eval` startup pays zero map-insert cost.
 fun xaeLazyPureBiP(sym: String): Boolean {
     when (sym) {
-        "bytes-hkdf-sha256-expand", "bytes-hkdf-sha256-expand-label", "bytes-hmac-sha384-init", "bytes-hmac-sha384-mac", "bytes-aes128-ccm-star-seal", "bytes-aes128-ccm-star-open", "secret-slot-from-bytes", "secret-slot-len", "secret-slot-live-p", "secret-slot-wipe!", "secret-slot-aes128-ecb", "secret-slot-aes256-ecb", "secret-slot-aes128-ecb-into", "secret-slot-aes256-ecb-into", "secret-slot-aes128-ecb-u64", "secret-slot-aes128-hp-mask5" -> {
+        "bytes-hkdf-sha256-expand", "bytes-hkdf-sha256-expand-label", "bytes-hmac-sha384-init", "bytes-hmac-sha384-mac", "bytes-aes128-ccm-star-seal", "bytes-aes128-ccm-star-open", "bytes-aes256-gcm-siv-seal", "bytes-aes256-gcm-siv-open", "secret-slot-from-bytes", "secret-slot-len", "secret-slot-live-p", "secret-slot-slice", "secret-slot-concat", "secret-slot-wipe!", "secret-slot-aead-seal", "secret-slot-aead-open", "secret-slot-tls13-seal", "secret-slot-tls13-open", "secret-slot-hmac-into", "secret-slot-hkdf-expand", "secret-slot-hkdf-iv12", "secret-slot-aes128-ecb", "secret-slot-aes256-ecb", "secret-slot-aes128-ecb-into", "secret-slot-aes256-ecb-into", "secret-slot-aes128-ecb-u64", "secret-slot-aes128-hp-mask5", "secret-slot-ct-eq" -> {
             return true
         }
         else -> {
