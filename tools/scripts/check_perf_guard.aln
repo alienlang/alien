@@ -4,7 +4,7 @@
 ;;; Modularized across tools/scripts/perf_guard/{catalog,formats,measure,verdict,report,selftest}.aln.
 ;;; Usage:
 ;;;   ./build/alien-run --lib-dir lib tools/scripts/check_perf_guard.aln [--quick | --full [--heavy]]
-;;;     [--ratchet] [--budgets <path>] [--json-out <path>] [--baseline <report.json>]
+;;;     [--stage2-solo] [--ratchet] [--budgets <path>] [--json-out <path>] [--baseline <report.json>]
 ;;;     [--check-budget-diff <base-ref>] [--compare <base.json> <head.json>]
 ;;;     [--strict-new] [--strict-profile | --require-profile] [--allow-unbudgeted]
 ;;;     [--cpus <list>] [--jobs <n>] [--only <substr>] [--no-perf] [--no-valgrind] [--keep-work]
@@ -46,6 +46,7 @@
     ((equal (car as) "--quick") (parse-args (cdr as) (put o "mode" "quick")))
     ((equal (car as) "--full") (parse-args (cdr as) (put o "mode" "full")))
     ((equal (car as) "--heavy") (parse-args (cdr as) (put o "heavy" t)))
+    ((equal (car as) "--stage2-solo") (parse-args (cdr as) (put o "stage2-solo" t)))
     ((equal (car as) "--ratchet") (parse-args (cdr as) (put o "ratchet" t)))
     ((equal (car as) "--no-perf") (parse-args (cdr as) (put o "no-perf" t)))
     ((equal (car as) "--no-valgrind") (parse-args (cdr as) (put o "no-valgrind" t)))
@@ -188,6 +189,15 @@
          (cpus (take-n-list sampled-cpus jobs nil))
          (quiet-ok (and (at pc 1) (or (not mw-sel) (fx>= (len sampled-cpus) 4))))
          (hid (pgm/host-id))
+         (prof (pgv/profile-metrics b hid))
+         (s2-bud0 (if (mapp prof) (get prof "mem.stage2_self.max_rss_kb") nil))
+         (s2-bud (if (and (fixnump s2-bud0) (fx> s2-bud0 0)) s2-bud0 -1))
+         (s2-lim (if (fx> s2-bud 0) (pgv/limit-of s2-bud (pgv/tol-of b "rss")) -1))
+         (s2-tight (if (fx> s2-bud 0) (pgv/tighten-below s2-bud (pgv/floor-of b "rss")) -1))
+         (s2-ib0 (if (mapp prof) (get prof "compile.stage2_self.insns") nil))
+         (s2-ilim (if (and (fixnump s2-ib0) (fx> s2-ib0 0)) (pgv/limit-of s2-ib0 (pgv/tol-of b "compile_insns")) -1))
+         (s2-bb0 (if (mapp prof) (get prof "compile.stage2_self.branches") nil))
+         (s2-blim (if (and (fixnump s2-bb0) (fx> s2-bb0 0)) (pgv/limit-of s2-bb0 (pgv/tol-of b "branches")) -1))
          (cc (find-cc))
          (rss-h (pgm/build-rss-helper root work cc))
          (p1-par (and (equal mode "full") (not (equal rss-h "no-cc")) (not (equal rss-h "failed"))
@@ -196,13 +206,18 @@
          "no-valgrind" (if (get o "no-valgrind") t nil)
          "valgrind-ok" vg-ok "valgrind-bin" (if vg-ok vg-bin0 nil)
          "taskset-bin" (sh/which "taskset") "cpus" cpus "mw-cpus" sampled-cpus "quiet" quiet-ok
-         "jobs" (if (pairp cpus) (len cpus) jobs) "host" hid "prof" (pgv/profile-metrics b hid)
+         "jobs" (if (pairp cpus) (len cpus) jobs) "host" hid "prof" prof
+         "ratchet" (if (get o "ratchet") t nil)
+         "has-baseline" (not (equal (get o "baseline") ""))
+         "stage2-solo" (if (get o "stage2-solo") t nil)
+         "stage2-rss-budget" s2-bud "stage2-rss-limit" s2-lim "stage2-rss-tight" s2-tight
+         "stage2-insns-limit" s2-ilim "stage2-branches-limit" s2-blim
          "alien" (cat root "/build/alien") "compiler" (cat root "/build/alien-compiler") "cc" cc
          "reps" (if (equal mode "full") 3 1)
          "stage2" (and (equal mode "full") (get o "heavy") (pgc/only-p only "stage2_self"))
          "heavy" (and (equal mode "full") (get o "heavy"))
          "gzip-bin" (sh/which "gzip") "objdump-bin" (sh/which "objdump")
-         "rss-helper" rss-h "p1-par-rss" p1-par
+         "rss-helper" rss-h "p1-par-rss" p1-par "p1-nonrss-reps" nil
          "compiles" compiles "reuse-ids" (pgc/compile-ids compiles) "runs" runs
          "rss-runs" rsss "cg-runs" cgs "devloop-runs" devs
          "builds" (needed-builds runs rsss cgs only (pgc/compile-ids compiles) (pgc/runtime-builds) nil)
@@ -280,8 +295,9 @@
            (dropped (or (fx< (len rs1) (len rs0)) (fx< (len rr1) (len rr0)))))
       (put (put (put cfg "runs" rs1) "rss-runs" rr1) "mw-skipped" dropped))))
 
-;; Measured compile tasks for repetition rep.
-(def- compile-tasks ((cfg any) (cs (list any)) (rep i64) (acc (list any))) -> (list any)
+;; Measured compile tasks for repetition rep with explicit priority-band base (higher band dispatches first,
+;; preserving longest-first order within each band; e.g. Band 2 = 10^9 for rep-1 & full1 RSS, Band 1 = 1 for backfill).
+(def- compile-tasks-band ((cfg any) (cs (list any)) (rep i64) (band i64) (acc (list any))) -> (list any)
   (if (null cs)
     (reverse acc)
     (let* ((c (car cs))
@@ -289,22 +305,30 @@
            (tid (cat "c:" id ":" (str rep)))
            (out (compile-out cfg id rep))
            (argv (compile-argv (get cfg "alien") (at c 2) (at c 3) (at c 4) (at c 5) (at c 6) out))
-           (rss (pgc/member-str id (pgc/rss-compiles))))
-      (compile-tasks cfg (cdr cs) rep
-                     (cons (make-task cfg (est-cost (get cfg "prof") (cat "compile." id) ".wall_us")
-                                      tid argv (pgm/single-compile-env) (get cfg "root") t t rss)
-                           acc)))))
+           (rss (pgc/member-str id (pgc/rss-compiles)))
+           (raw-c (est-cost (get cfg "prof") (cat "compile." id) ".wall_us")))
+      (compile-tasks-band cfg (cdr cs) rep band
+                          (cons (make-task cfg (pgm/band-cost raw-c band) tid argv (pgm/single-compile-env)
+                                           (get cfg "root") t t rss)
+                                acc)))))
 
-;; Unmeasured runtime build tasks (executed unpinned in parallel before measured Phase-1 compiles).
-(def- build-tasks ((cfg any) (bs (list any)) (acc (list any))) -> (list any)
+;; Measured compile tasks for repetition rep in primary priority band (10^9 + est-cost).
+(def- compile-tasks ((cfg any) (cs (list any)) (rep i64) (acc (list any))) -> (list any)
+  (compile-tasks-band cfg cs rep 1000000000 acc))
+
+;; Unmeasured runtime build tasks. When backfill is true (pinning active), runs pinned 1-core with single-compile-env
+;; at cost 0 (Band 0) so builds dispatch only on idle cores after all Band 2/1 measured compiles are handed out,
+;; never sharing a physical core with any measured compile.
+(def- build-tasks ((cfg any) (bs (list any)) (backfill bool) (acc (list any))) -> (list any)
   (if (null bs)
     (reverse acc)
     (let* ((b (car bs))
            (out (pgf/out-path (get cfg "work") (cat "rt_" (at b 0)) (at b 3) "x86-64-linux"))
            (argv (compile-argv (get cfg "alien") (at b 1) (pgc/build-opt b) "x86-64-linux" (at b 3) (at b 2) out)))
-      (build-tasks cfg (cdr bs)
-                   (cons (make-task cfg 2000000 (cat "b:" (at b 0)) argv (pgm/cold-env)
-                                    (get cfg "root") nil nil nil)
+      (build-tasks cfg (cdr bs) backfill
+                   (cons (make-task cfg (if backfill 0 2000000) (cat "b:" (at b 0)) argv
+                                    (if backfill (pgm/single-compile-env) (pgm/cold-env))
+                                    (get cfg "root") nil backfill nil)
                          acc)))))
 
 ;; True when build entry b reuses a repetition-1 compile output.
@@ -924,6 +948,14 @@
     ((pgc/member-str (at (car cs) 1) (list "full1" "heavy1")) (rep-compiles (cdr cs) acc))
     (t (rep-compiles (cdr cs) (cons (car cs) acc)))))
 
+;; Non-RSS repeating compiles (safe to backfill reps 2..reps onto idle Phase-1 cores).
+(def- rep-nonrss-compiles ((cs (list any))) -> (list any)
+  (at (pgm/split-rep-compiles cs (pgc/rss-compiles)) 0))
+
+;; RSS repeating compiles (deltablue_o2_x64 and pc_lib_os; kept in extra-reps as in v3.0.3).
+(def- rep-rss-compiles ((cs (list any))) -> (list any)
+  (at (pgm/split-rep-compiles cs (pgc/rss-compiles)) 1))
+
 ;; Full1/heavy1 compiles tracked by compiler peak RSS (scheduled concurrently in Phase 1 for reps 2..reps).
 (def- full1-rss-compiles ((cs (list any)) (acc (list any))) -> (list any)
   (cond
@@ -933,38 +965,41 @@
      (full1-rss-compiles (cdr cs) (cons (car cs) acc)))
     (t (full1-rss-compiles (cdr cs) acc))))
 
-;; Extra Phase-1 tasks for reps 2..reps of full1 RSS compiles when effective memory headroom (>= 32 GiB)
-;; allows parallel overlap; on low-RAM runners they fall back serially via run-solo-list.
-;; stage2_self is excluded here and runs strictly solo in its own dedicated phase (run-and-absorb-stage2).
-(def- phase1-extra-rss-tasks ((cfg any) (f1cs (list any)) (rep i64) (acc (list any))) -> (list any)
-  (if (or (fx> rep (get cfg "reps")) (not (get cfg "p1-par-rss")) (not (pgm/rss-ok-p cfg)))
+;; Extra Phase-1 tasks for reps 2..reps at explicit priority band (Band 2 = 10^9 for full1 RSS,
+;; Band 1 = 1 for non-RSS backfill so backfill never jumps ahead of queued rep-1 work).
+(def- phase1-extra-tasks ((cfg any) (ecs (list any)) (rep i64) (band i64) (acc (list any))) -> (list any)
+  (if (or (null ecs) (fx> rep (get cfg "reps")) (not (get cfg "p1-par-rss")))
     acc
-    (phase1-extra-rss-tasks cfg f1cs (fx+ rep 1) (append acc (compile-tasks cfg f1cs rep nil)))))
+    (phase1-extra-tasks cfg ecs (fx+ rep 1) band (append acc (compile-tasks-band cfg ecs rep band nil)))))
 
-;; Absorbs Phase-1 extra RSS compile repetitions 2..reps (verifying SHA-256 identity with rep 1).
+;; Absorbs Phase-1 extra compile repetitions 2..reps (verifying SHA-256 identity with rep 1).
 (def- absorb-phase1-extra ((cfg any) (st any) (res any) (ids (list str)) (rep i64)) -> any (!fs-ro !try)
-  (if (or (null ids) (fx> rep (get cfg "reps")) (not (get cfg "p1-par-rss")) (not (pgm/rss-ok-p cfg)))
+  (if (or (null ids) (fx> rep (get cfg "reps")) (not (get cfg "p1-par-rss")))
     st
     (absorb-phase1-extra cfg (absorb-compiles cfg st res ids rep) res ids (fx+ rep 1))))
 
-;; Absorbs completed solo stage2_self repetitions 1..max-rep via absorb-compiles.
+;; Absorbs completed stage2_self repetitions 1..max-rep via absorb-compiles.
 (def- absorb-stage2-reps ((cfg any) (st any) (res any) (rep i64) (max-rep i64)) -> any (!fs-ro !try)
   (if (fx> rep max-rep)
     st
     (absorb-stage2-reps cfg (absorb-compiles cfg st res (list "stage2_self") rep) res (fx+ rep 1) max-rep)))
 
-;; Dedicated solo phase for heavy stage2_self self-compile (isolated from Phase-1 pool contention
-;; so full --full --heavy mem.stage2_self.max_rss_kb medians align with --only stage2_self).
-;; Carries any solo early-stop error into st so a rejected rep can never yield a passing guard.
-(def- run-and-absorb-stage2 ((cfg any) (st any)) -> any (!io !fs-ro !exec !try)
-  (let* ((sr (pgm/run-stage2-solo cfg st))
+;; Dedicated stage2_self phase (v3.0.6): quiet 3-core batch with automatic solo re-confirm on FAIL or
+;; IMPROVED beyond RSS floor (strict solo directly under --ratchet/--baseline/unbudgeted/low-RAM/<3 cores).
+;; Records "stage2 RSS: <3-core|solo-confirm|solo>" in report notes and guarantees stop-err is recorded once.
+(def- run-and-absorb-stage2 ((cfg any) (st any)) -> any (!io !fs-ro !fs !exec !actors !try)
+  (let* ((n-in (len (get st "errors")))
+         (sr (pgm/run-stage2-phase cfg st))
          (st0 (at sr 0))
-         (n0 (len (get st0 "errors")))
          (st1 (absorb-stage2-reps cfg st0 (at sr 1) 1 (at sr 2)))
-         (serr (at sr 3)))
-    (if (and (not (equal serr "")) (fx= (len (get st1 "errors")) n0))
-      (pgm/add-err st1 serr)
-      st1)))
+         (serr (at sr 3))
+         (mode (at sr 4))
+         (st2 (if (and (not (equal serr "")) (fx= (len (get st1 "errors")) n-in))
+                (pgm/add-err st1 serr)
+                st1)))
+    (if (equal mode "")
+      st2
+      (put (put st2 "stage2-mode" mode) "notes" (cons (cat "stage2 RSS: " mode) (get st2 "notes"))))))
 
 ;; Checks maxrss helper build status when any RSS-tracked compile is selected.
 (def- rss-helper-status ((cfg any) (st any)) -> any
@@ -998,13 +1033,15 @@
     (let ((r (pgm/run-solo-task cfg (car ts))))
       (run-solo-list cfg (cdr ts) (put acc (at r 0) r)))))
 
-;; Runs repetitions 2..reps: fast non-full1 compiles in Phase A (plus truly serial full1 RSS compiles via
-;; run-solo-list one at a time when effective memory headroom < 32 GiB disabled Phase-1 overlap), then runtimes.
+;; Runs repetitions 2..reps: RSS repeating compiles (plus non-RSS repeating compiles when Phase-1 backfill
+;; was not active, and serial full1 RSS compiles on < 32 GiB runners), then runtimes.
 (def- extra-reps ((cfg any) (st any) (rep i64)) -> any (!io !fs-ro !exec !actors !try)
   (if (fx> rep (get cfg "reps"))
     st
     (let* ((ser-rss (and (not (get cfg "p1-par-rss")) (pgm/rss-ok-p cfg)))
-           (rcs (rep-compiles (get cfg "compiles") nil))
+           (rcs (if (get cfg "p1-nonrss-reps")
+                  (rep-rss-compiles (get cfg "compiles"))
+                  (rep-compiles (get cfg "compiles") nil)))
            (rc0 (pgm/run-dynamic-pool cfg (compile-tasks cfg rcs rep nil)))
            (f1s (if ser-rss (full1-rss-compiles (get cfg "compiles") nil) nil))
            (heavy-ts (compile-tasks cfg f1s rep nil))
@@ -1019,9 +1056,10 @@
 (def- merge-map-all ((dst any) (src any) (ks (list any))) -> any
   (if (null ks) dst (merge-map-all (put dst (car ks) (get src (car ks))) src (cdr ks))))
 
-;; Executes clean isolated phases: (1) unmeasured builds + measured compiles on 32-core dynamic pool,
-;; (2) link C hosts & run rep-1..reps runtimes + RSS + cachegrind + solo devloop + solo stage2_self,
-;; (3) sizes, formats, and invariants (including stage2_fixed_point).
+;; Executes clean isolated phases: (1) measured compiles (Band 2) + non-RSS rep backfill (Band 1) + pinned cost-0
+;; builds (Band 0, only when CPU pinning is active; otherwise build-before-compile barrier), (2) link C hosts & run
+;; rep-1..reps runtimes + RSS rep-compiles + RSS scenarios + cachegrind + solo devloop + isolated stage2_self,
+;; (3) sizes, formats, and invariants.
 (def- measure-all ((cfg0 any)) -> (vec any) (!io !fs-ro !fs !exec !actors !try)
   (let* ((st0a (rss-helper-status cfg0 (map "samples" (make-map) "errors" nil "skips" nil "notes" nil)))
          (st0b (if (and (get cfg0 "perf") (not (get cfg0 "perf-full")))
@@ -1034,17 +1072,24 @@
                      (cons "runtime.acr_*_mw / mem.rss_acr_churn: fewer than 4 distinct physical cores"
                            (get st0b "skips")))
                 st0b))
-         ;; Phase 1: run unpinned builds first, then measured compiles + parallel full1 RSS reps.
-         ;; stage2_self runs strictly solo after devloop (run-and-absorb-stage2) to eliminate Phase-1 RSS spikes.
-         (f1-rss (full1-rss-compiles (get cfg0 "compiles") nil))
-         (p1-extra-ts (phase1-extra-rss-tasks cfg0 f1-rss 2 nil))
-         (p1-extra-ids (if (and (fx>= (get cfg0 "reps") 3) (get cfg0 "p1-par-rss") (pgm/rss-ok-p cfg0))
-                         (pgc/compile-ids f1-rss)
+         ;; Phase 1: Band 2 (rep-1 compiles + full1 RSS reps), Band 1 (non-RSS rep 2..3 backfill),
+         ;; Band 0 (pinned cost-0 builds when CPU pinning is active; else separate build-before-compile barrier).
+         (f1-rss (if (pgm/rss-ok-p cfg0) (full1-rss-compiles (get cfg0 "compiles") nil) nil))
+         (p1-nonrss (if (and (fx>= (get cfg0 "reps") 3) (get cfg0 "p1-par-rss"))
+                      (rep-nonrss-compiles (get cfg0 "compiles"))
+                      nil))
+         (p1-extra-ts (append (phase1-extra-tasks cfg0 f1-rss 2 1000000000 nil)
+                              (phase1-extra-tasks cfg0 p1-nonrss 2 1 nil)))
+         (p1-extra-ids (if (and (fx>= (get cfg0 "reps") 3) (get cfg0 "p1-par-rss"))
+                         (pgc/compile-ids (append f1-rss p1-nonrss))
                          nil))
          (ct1 (append (compile-tasks cfg0 (get cfg0 "compiles") 1 nil) p1-extra-ts))
-         (rb (pgm/run-dynamic-pool cfg0 (build-tasks cfg0 (get cfg0 "builds") nil)))
-         (rc (pgm/run-dynamic-pool cfg0 ct1))
-         (res1 (merge-map-all rc rb (map-keys rb)))
+         (can-backfill-builds (pgm/can-backfill-builds-p cfg0 ct1))
+         (res1 (if can-backfill-builds
+                 (pgm/run-dynamic-pool cfg0 (append ct1 (build-tasks cfg0 (get cfg0 "builds") t nil)))
+                 (let* ((rb (pgm/run-dynamic-pool cfg0 (build-tasks cfg0 (get cfg0 "builds") nil nil)))
+                        (rc (pgm/run-dynamic-pool cfg0 ct1)))
+                   (merge-map-all rc rb (map-keys rb)))))
          (st1a (absorb-compiles cfg0 (check-builds cfg0 st0 res1 (get cfg0 "builds")) res1
                                 (pgc/compile-ids (get cfg0 "compiles")) 1))
          (st1 (absorb-phase1-extra cfg0 st1a res1 p1-extra-ids 2))
@@ -1061,8 +1106,11 @@
                                 "lib_rss_host" nil "mem.rss_jpeg_12mp")
                    (vec nil (at lk-trim 1))))
          (_lt (link-tools cfg0 (get cfg0 "runs")))
-         (cfg (put (put (put cfg0 "leaf-bin" (at lk-leaf 0)) "lib-trim-bin" (at lk-trim 0)) "lib-rss-bin" (at lk-rss 0)))
-         ;; Phase 2: rep-1 runtimes, extra reps, RSS scenarios, cachegrind, solo devloop, and solo stage2_self.
+         (cfg (put (put (put (put cfg0 "p1-nonrss-reps" (pairp p1-nonrss))
+                             "leaf-bin" (at lk-leaf 0))
+                        "lib-trim-bin" (at lk-trim 0))
+                   "lib-rss-bin" (at lk-rss 0)))
+         ;; Phase 2: rep-1 runtimes, extra reps, RSS scenarios, cachegrind, solo devloop, and isolated stage2_self.
          (res2 (run-task-batch cfg (run-tasks cfg 1)))
          (st2 (pgm/absorb-leaf-v3 cfg (absorb-runs cfg (at lk-rss 1) res2 (pgc/run-ids (get cfg "runs")) 1) res2 1))
          (st3 (extra-reps cfg st2 2))
@@ -1087,12 +1135,10 @@
 
 ;; Flags > 10% instruction spread across repetitions for deterministic single-thread metrics.
 (def- check-stable ((st any) (id str)) -> any
-  (let* ((xs (get (get st "samples") id))
-         (lo (s/min-i64 xs))
-         (hi (s/max-i64 xs)))
+  (let ((xs (get (get st "samples") id)))
     (if (and (s/ends-with id ".insns")
              (not (equal (pgv/metric-cat id) "info"))
-             (fixnump lo) (fixnump hi) (fx> (fx* hi 10) (fx* lo 11)))
+             (not (pgm/insns-stable-p xs)))
       (pgm/add-err st (cat id ": unstable instruction counts " (str (s/sort-ints xs))))
       st)))
 
@@ -1187,8 +1233,10 @@
          (status (cond ((pairp errs) "ERROR") ((fx> nf 0) "FAIL") (t "PASS")))
          (json-ok (or (equal (get o "json-out") "")
                       pre-wrote
-                      (let ((prov (pgr/collect-provenance (get cfg "root") (get cfg "compiler")
-                                                          (get cfg "host") argv exp-n (len rows))))
+                      (let* ((prov0 (pgr/collect-provenance (get cfg "root") (get cfg "compiler")
+                                                            (get cfg "host") argv exp-n (len rows)))
+                             (s2m (if (stringp (get st "stage2-mode")) (get st "stage2-mode") ""))
+                             (prov (if (equal s2m "") prov0 (put prov0 "stage2_rss_mode" s2m))))
                         (sh/write-atomic (get o "json-out")
                                          (pgr/report-json-v2 prov (get cfg "mode") (get cfg "perf")
                                                              status errs rows pgc/app-row-p)
@@ -1281,8 +1329,10 @@
          (jo (get o "json-out"))
          (wrote-pre (if (equal jo "")
                       t
-                      (let ((prov (pgr/collect-provenance (get cfg "root") (get cfg "compiler")
-                                                          (get cfg "host") argv (len exp) (len rows))))
+                      (let* ((prov0 (pgr/collect-provenance (get cfg "root") (get cfg "compiler")
+                                                            (get cfg "host") argv (len exp) (len rows)))
+                             (s2m (if (stringp (get st5 "stage2-mode")) (get st5 "stage2-mode") ""))
+                             (prov (if (equal s2m "") prov0 (put prov0 "stage2_rss_mode" s2m))))
                         (sh/write-atomic jo
                                          (pgr/report-json-v2 prov (get cfg "mode") (get cfg "perf")
                                                              pre-status errs5 rows pgc/app-row-p)
@@ -1319,6 +1369,11 @@
        (fail-early o argv (get b "error")))
       ((and (mapp base-m) (has base-m "error"))
        (fail-early o argv (get base-m "error")))
+      ((and (mapp base-m)
+            (equal (get o "mode") "full") (get o "heavy") (pgc/only-p (get o "only") "stage2_self")
+            (has base-m "mem.stage2_self.max_rss_kb")
+            (equal (pgv/baseline-mode-of base-m) "3-core"))
+       (fail-early o argv "--baseline report used stage2_rss_mode=3-core; re-generate baseline with --stage2-solo for solo Stage-2 RSS comparison"))
       ((pairp wl-errs)
        (fail-early o argv (car wl-errs)))
       ((not (and (sh/exec-p "build/alien") (sh/exec-p "build/alien-compiler")))
