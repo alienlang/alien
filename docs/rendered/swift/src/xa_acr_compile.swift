@@ -1816,55 +1816,47 @@ private func xaAcrLibThreadRoutines() -> Any? {
         [
             "routine",
             "rt_acr_lib_spawn_tc",
-            [["entry", "i64"], ["arg", "i64"], ["tc", "i64"], ["out_tid", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
+            [["$x7", "entry", "arg", "tc", "out_tid"]],
+            "i64",
             [
                 "impl",
                 [
                     "acr-lib",
                     [
-                        "let",
+                        "$x9",
                         [
-                            ["lk", "i64", ["sym-addr", "acr_lib_thr_lock"]],
-                            ["tp", "i64", ["sym-addr", "acr_lib_thr_tab"]],
-                            ["np", "i64", ["sym-addr", "acr_lib_thr_n"]]
+                            "lk",
+                            ["sym-addr", "acr_lib_thr_lock"],
+                            "tp",
+                            ["sym-addr", "acr_lib_thr_tab"],
+                            "np",
+                            ["sym-addr", "acr_lib_thr_n"]
                         ],
                         ["call-void", "rt_spin_lock", "lk"],
                         [
-                            "let",
+                            "$x9",
+                            ["tab", ["load", "i64", ["i64->ptr", "tp"], 0], "n", ["load", "i64", ["i64->ptr", "np"], 0]],
                             [
-                                ["tab", "i64", ["load", "i64", ["i64->ptr", "tp"], 0]],
-                                ["n", "i64", ["load", "i64", ["i64->ptr", "np"], 0]]
-                            ],
-                            [
-                                "if",
-                                ["==", "tab", 0],
+                                "$x13",
+                                "tab",
                                 [
                                     "progn",
                                     ["set!", "tab", ["call", "rt_pal_mmap_anon_raw", 8192]],
                                     [
-                                        "if",
+                                        "$x11",
                                         ["or", ["<=", "tab", 0], ["u>", "tab", -4096]],
-                                        ["progn", ["call-void", "rt_spin_unlock", "lk"], ["ret", -12]]
+                                        ["call-void", "rt_spin_unlock", "lk"],
+                                        ["ret", -12]
                                     ],
                                     ["store-rel", "i64", ["i64->ptr", "tp"], 0, "tab"]
                                 ]
                             ],
-                            ["if", [">=", "n", 512], ["progn", ["call-void", "rt_spin_unlock", "lk"], ["ret", -11]]],
+                            ["$x11", [">=", "n", 512], ["call-void", "rt_spin_unlock", "lk"], ["ret", -11]],
                             [
-                                "let",
-                                [["rc", "i64", ["call", "rt_pal_thread_spawn_tc_opts", "entry", "arg", "tc", "out_tid", 1, 0]]],
-                                ["if", ["<", "rc", 0], ["progn", ["call-void", "rt_spin_unlock", "lk"], ["ret", "rc"]]],
-                                [
-                                    "store",
-                                    "i64",
-                                    ["i64->ptr", ["+", "tab", ["shl", "n", 4]]],
-                                    0,
-                                    ["load", "i64", ["i64->ptr", "out_tid"], 0]
-                                ],
-                                ["store", "i64", ["i64->ptr", ["+", "tab", ["shl", "n", 4]]], 8, "tc"],
+                                "$x9",
+                                ["rc", ["call", "rt_pal_thread_spawn_tc_opts", "entry", "arg", "tc", "out_tid", 1, 0]],
+                                ["$x11", ["<", "rc", 0], ["call-void", "rt_spin_unlock", "lk"], ["ret", "rc"]],
+                                ["$x3", ["i64->ptr", ["+", "tab", ["shl", "n", 4]]], 0, ["$x6", "out_tid", 0], 8, "tc"],
                                 ["store-rel", "i64", ["i64->ptr", "np"], 0, ["+", "n", 1]],
                                 ["call-void", "rt_spin_unlock", "lk"],
                                 ["ret", 0]
@@ -1887,43 +1879,39 @@ private func xaAcrLibThreadRoutines() -> Any? {
                 [
                     "acr-lib",
                     [
-                        "let",
+                        "$x9",
                         [
-                            ["tc", "i64", ["tc-load", "base"]],
-                            ["lk", "i64", ["sym-addr", "acr_lib_thr_lock"]],
-                            ["tab", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_lib_thr_tab"]], 0]],
-                            ["np", "i64", ["sym-addr", "acr_lib_thr_n"]],
-                            ["i", "i64", 0]
+                            "tc",
+                            ["tc-load", "base"],
+                            "lk",
+                            ["sym-addr", "acr_lib_thr_lock"],
+                            "tab",
+                            ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_lib_thr_tab"]], 0],
+                            "np",
+                            ["sym-addr", "acr_lib_thr_n"],
+                            "i",
+                            0
                         ],
                         ["call-void", "rt_spin_lock", "lk"],
                         [
-                            "let",
-                            [["n", "i64", ["load", "i64", ["i64->ptr", "np"], 0]]],
+                            "$x9",
+                            ["n", ["load", "i64", ["i64->ptr", "np"], 0]],
                             [
                                 "while",
                                 ["<", "i", "n"],
                                 [
-                                    "if",
-                                    ["==", ["load", "i64", ["i64->ptr", ["+", "tab", ["shl", "i", 4]]], 8], "tc"],
+                                    "$x11",
+                                    ["==", ["$x6", ["+", "tab", ["shl", "i", 4]], 8], "tc"],
                                     [
-                                        "progn",
-                                        [
-                                            "store",
-                                            "i64",
-                                            ["i64->ptr", ["+", "tab", ["shl", "i", 4]]],
-                                            0,
-                                            ["load", "i64", ["i64->ptr", ["+", "tab", ["shl", ["-", "n", 1], 4]]], 0]
-                                        ],
-                                        [
-                                            "store",
-                                            "i64",
-                                            ["i64->ptr", ["+", "tab", ["shl", "i", 4]]],
-                                            8,
-                                            ["load", "i64", ["i64->ptr", ["+", "tab", ["shl", ["-", "n", 1], 4]]], 8]
-                                        ],
-                                        ["store-rel", "i64", ["i64->ptr", "np"], 0, ["-", "n", 1]],
-                                        ["break"]
-                                    ]
+                                        "$x3",
+                                        ["i64->ptr", ["+", "tab", ["shl", "i", 4]]],
+                                        0,
+                                        ["$x6", ["+", "tab", ["shl", ["-", "n", 1], 4]], 0],
+                                        8,
+                                        ["$x6", ["+", "tab", ["shl", ["-", "n", 1], 4]], 8]
+                                    ],
+                                    ["store-rel", "i64", ["i64->ptr", "np"], 0, ["-", "n", 1]],
+                                    ["break"]
                                 ],
                                 ["set!", "i", ["+", "i", 1]]
                             ]
@@ -1939,7 +1927,7 @@ private func xaAcrLibThreadRoutines() -> Any? {
         [
             "routine",
             "rt_acr_lib_track",
-            [["addr", "i64"], ["len", "i64"]],
+            [["$x7", "addr", "len"]],
             "->",
             nil,
             ["attrs", "noguard"],
@@ -1948,18 +1936,15 @@ private func xaAcrLibThreadRoutines() -> Any? {
                 [
                     "acr-lib",
                     [
-                        "let",
-                        [
-                            ["lk", "i64", ["sym-addr", "acr_lib_thr_lock"]],
-                            ["hp", "i64", ["sym-addr", "acr_lib_map_tab"]]
-                        ],
+                        "$x9",
+                        ["lk", ["sym-addr", "acr_lib_thr_lock"], "hp", ["sym-addr", "acr_lib_map_tab"]],
                         ["call-void", "rt_spin_lock", "lk"],
                         [
-                            "let",
-                            [["pg", "i64", ["load", "i64", ["i64->ptr", "hp"], 0]]],
+                            "$x9",
+                            ["pg", ["load", "i64", ["i64->ptr", "hp"], 0]],
                             [
                                 "if",
-                                ["or", ["==", "pg", 0], [">=", ["load", "i64", ["i64->ptr", "pg"], 8], 255]],
+                                ["or", ["==", "pg", 0], [">=", ["$x6", "pg", 8], 255]],
                                 [
                                     "let",
                                     [["nb", "i64", ["call", "rt_pal_mmap_anon_raw", 4096]]],
@@ -1974,10 +1959,9 @@ private func xaAcrLibThreadRoutines() -> Any? {
                                 ]
                             ],
                             [
-                                "let",
-                                [["c", "i64", ["load", "i64", ["i64->ptr", "pg"], 8]]],
-                                ["store", "i64", ["i64->ptr", ["+", "pg", ["shl", "c", 4]]], 16, "addr"],
-                                ["store", "i64", ["i64->ptr", ["+", "pg", ["shl", "c", 4]]], 24, "len"],
+                                "$x9",
+                                ["c", ["$x6", "pg", 8]],
+                                ["$x3", ["i64->ptr", ["+", "pg", ["shl", "c", 4]]], 16, "addr", 24, "len"],
                                 ["store", "i64", ["i64->ptr", "pg"], 8, ["+", "c", 1]]
                             ]
                         ],
@@ -2007,14 +1991,8 @@ private func xaAcrLibStopRoutines() -> Any? {
                 [
                     "apple",
                     [
-                        "let",
-                        [
-                            [
-                                "b",
-                                "i64",
-                                ["+", ["sym-addr", "rt_pal_futex_table"], ["shl", ["and", ["shr", "addr", 3], 63], 7]]
-                            ]
-                        ],
+                        "$x9",
+                        ["b", ["+", ["sym-addr", "rt_pal_futex_table"], ["shl", ["and", ["shr", "addr", 3], 63], 7]]],
                         ["call-ext-raw-void", "pthread_mutex_lock", 0, "b"],
                         ["call-ext-raw-void", "pthread_cond_broadcast", 0, ["+", "b", 64]],
                         ["call-ext-raw-void", "pthread_mutex_unlock", 0, "b"]
@@ -2032,16 +2010,24 @@ private func xaAcrLibStopRoutines() -> Any? {
             nil,
             ["attrs", "noguard", "no-tc"],
             [
-                "let",
+                "$x9",
                 [
-                    ["warr", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_workers_ptr"]], 0]],
-                    ["nw", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_nworkers"]], 0]],
-                    ["shs", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_wshards"]], 0]],
-                    ["nsh", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_nwshards"]], 0]],
-                    ["sbase", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_shard_base"]], 0]],
-                    ["ns", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_nshards"]], 0]],
-                    ["one", "i64", ["ptr->i64", ["alloca", 32]]],
-                    ["i", "i64", 0]
+                    "warr",
+                    ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_workers_ptr"]], 0],
+                    "nw",
+                    ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_nworkers"]], 0],
+                    "shs",
+                    ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_wshards"]], 0],
+                    "nsh",
+                    ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_nwshards"]], 0],
+                    "sbase",
+                    ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_shard_base"]], 0],
+                    "ns",
+                    ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_nshards"]], 0],
+                    "one",
+                    ["ptr->i64", ["alloca", 32]],
+                    "i",
+                    0
                 ],
                 ["store", "i64", ["i64->ptr", "one"], 0, 1],
                 [
@@ -2056,14 +2042,14 @@ private func xaAcrLibStopRoutines() -> Any? {
                 ],
                 ["set!", "i", 0],
                 [
-                    "if",
-                    ["!=", "shs", 0],
+                    "$x12",
+                    "shs",
                     [
                         "while",
                         ["<", "i", "nsh"],
                         [
-                            "let",
-                            [["ev", "i64", ["load", "i64", ["i64->ptr", ["+", "shs", ["shl", "i", 7]]], 16]]],
+                            "$x9",
+                            ["ev", ["$x6", ["+", "shs", ["shl", "i", 7]], 16]],
                             ["if", [">=", "ev", 0], ["sys-void", "write", "ev", "one", 8]]
                         ],
                         ["set!", "i", ["+", "i", 1]]
@@ -2071,14 +2057,14 @@ private func xaAcrLibStopRoutines() -> Any? {
                 ],
                 ["set!", "i", 0],
                 [
-                    "if",
-                    ["!=", "sbase", 0],
+                    "$x12",
+                    "sbase",
                     [
                         "while",
                         ["<", "i", "ns"],
                         [
-                            "let",
-                            [["sb", "i64", ["+", "sbase", ["shl", "i", 7]]]],
+                            "$x9",
+                            ["sb", ["+", "sbase", ["shl", "i", 7]]],
                             [
                                 "impl",
                                 [
@@ -2090,8 +2076,7 @@ private func xaAcrLibStopRoutines() -> Any? {
                                         ["store", "i16", "kp", 8, ["trunc", "i16", -10]],
                                         ["store", "i16", "kp", 10, ["trunc", "i16", 0]],
                                         ["store", "i32", "kp", 12, ["trunc", "i32", 16777216]],
-                                        ["store", "i64", "kp", 16, 0],
-                                        ["store", "i64", "kp", 24, 0],
+                                        ["$x3", "kp", 16, 0, 24, 0],
                                         ["call-ext-raw-void", "kevent", 0, ["load", "i64", ["i64->ptr", "sb"], 8], "one", 1, 0, 0, 0],
                                         ["store", "i64", "kp", 0, 1]
                                     ]
@@ -2099,8 +2084,8 @@ private func xaAcrLibStopRoutines() -> Any? {
                                 [
                                     "portable",
                                     [
-                                        "let",
-                                        [["ev", "i64", ["load", "i64", ["i64->ptr", "sb"], 16]]],
+                                        "$x9",
+                                        ["ev", ["load", "i64", ["i64->ptr", "sb"], 16]],
                                         ["if", [">=", "ev", 0], ["sys-void", "write", "ev", "one", 8]]
                                     ]
                                 ]
@@ -2127,48 +2112,43 @@ private func xaAcrLibStopRoutines() -> Any? {
                 [
                     "acr-lib",
                     [
-                        "let",
+                        "$x9",
                         [
-                            ["tab", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_lib_thr_tab"]], 0]],
-                            ["n", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_lib_thr_n"]], 0]],
-                            ["ts", "i64", ["ptr->i64", ["alloca", 16]]],
-                            ["waited", "i64", 0],
-                            ["i", "i64", 0]
+                            "tab",
+                            ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_lib_thr_tab"]], 0],
+                            "n",
+                            ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_lib_thr_n"]], 0],
+                            "ts",
+                            ["ptr->i64", ["alloca", 16]],
+                            "waited",
+                            0,
+                            "i",
+                            0
                         ],
                         ["if", ["or", ["==", "tab", 0], ["==", "n", 0]], ["ret", 0]],
                         ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_lib_stopping"]], 0, 1],
                         ["fence"],
-                        ["store", "i64", ["i64->ptr", "ts"], 0, 0],
-                        ["store", "i64", ["i64->ptr", "ts"], 8, 1000000],
+                        ["$x3", ["i64->ptr", "ts"], 0, 0, 8, 1000000],
                         [
                             "while",
                             ["==", 1, 1],
                             [
-                                "let",
-                                [["live", "i64", 0]],
+                                "$x9",
+                                ["live", 0],
                                 ["set!", "i", 0],
                                 [
                                     "while",
                                     ["<", "i", "n"],
                                     [
-                                        "if",
-                                        [
-                                            "==",
-                                            [
-                                                "load-acq",
-                                                "i64",
-                                                ["i64->ptr", ["+", ["load", "i64", ["i64->ptr", ["+", "tab", ["shl", "i", 4]]], 8], 192]],
-                                                0
-                                            ],
-                                            0
-                                        ],
-                                        ["set!", "live", ["+", "live", 1]]
+                                        "$x13",
+                                        ["load-acq", "i64", ["i64->ptr", ["+", ["$x6", ["+", "tab", ["shl", "i", 4]], 8], 192]], 0],
+                                        ["$x23", "live", 1]
                                     ],
                                     ["set!", "i", ["+", "i", 1]]
                                 ],
-                                ["if", ["==", "live", 0], ["break"]],
+                                ["$x13", "live", ["break"]],
                                 ["if", [">=", "waited", 5000], ["ret", -1]],
-                                ["if", ["==", ["and", "waited", 15], 0], ["call-void", "rt_acr_lib_wake_all"]],
+                                ["$x13", ["and", "waited", 15], ["call-void", "rt_acr_lib_wake_all"]],
                                 ["sys-void", "nanosleep", "ts", 0],
                                 ["set!", "waited", ["+", "waited", 1]]
                             ]
@@ -2178,34 +2158,21 @@ private func xaAcrLibStopRoutines() -> Any? {
                             "while",
                             ["<", "i", "n"],
                             [
-                                "let*",
-                                [
-                                    ["ep", "i64", ["+", "tab", ["shl", "i", 4]]],
-                                    ["tc", "i64", ["load", "i64", ["i64->ptr", "ep"], 8]]
-                                ],
+                                "$x8",
+                                ["ep", ["+", "tab", ["shl", "i", 4]], "tc", ["load", "i64", ["i64->ptr", "ep"], 8]],
                                 ["call-ext-raw-void", "pthread_join", 0, ["load", "i64", ["i64->ptr", "ep"], 0], 0],
                                 [
-                                    "let",
-                                    [["etc", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 124104]], 0]]],
-                                    [
-                                        "call-void",
-                                        "rt_acr_lib_drain_cap_list",
-                                        ["load", "i64", ["i64->ptr", ["+", "tc", 127520]], 0]
-                                    ],
-                                    ["store", "i64", ["i64->ptr", ["+", "tc", 127520]], 0, 0],
-                                    ["store", "i64", ["i64->ptr", ["+", "tc", 127520]], 8, 0],
-                                    [
-                                        "call-void",
-                                        "rt_acr_lib_drain_cap_list",
-                                        ["load", "i64", ["i64->ptr", ["+", "tc", 127600]], 0]
-                                    ],
-                                    ["store", "i64", ["i64->ptr", ["+", "tc", 127600]], 0, 0],
-                                    ["store", "i64", ["i64->ptr", ["+", "tc", 127600]], 8, 0],
+                                    "$x9",
+                                    ["etc", ["$x6", ["+", "tc", 124104], 0]],
+                                    ["call-void", "rt_acr_lib_drain_cap_list", ["$x6", ["+", "tc", 127520], 0]],
+                                    ["$x3", ["i64->ptr", ["+", "tc", 127520]], 0, 0, 8, 0],
+                                    ["call-void", "rt_acr_lib_drain_cap_list", ["$x6", ["+", "tc", 127600], 0]],
+                                    ["$x3", ["i64->ptr", ["+", "tc", 127600]], 0, 0, 8, 0],
                                     ["call-void", "rt_acr_lib_drain_old_mags", "tc"],
                                     ["call-void", "rt_acr_lib_drain_nur_mags", "tc"],
                                     ["call-void", "rt_acr_lib_zero_words", ["+", "tc", 127616], 22],
                                     ["call-void", "rt_lib_tc_free", "tc"],
-                                    ["if", ["!=", "etc", 0], ["call-void", "rt_pal_munmap_raw", "etc", 131072]]
+                                    ["$x12", "etc", ["call-void", "rt_pal_munmap_raw", "etc", 131072]]
                                 ]
                             ],
                             ["set!", "i", ["+", "i", 1]]
@@ -2226,7 +2193,7 @@ private func xaAcrLibFreeReactorRoutines() -> Any? {
         [
             "routine",
             "rt_acr_lib_free_shards",
-            [["base", "i64"], ["n", "i64"]],
+            [["$x7", "base", "n"]],
             "->",
             nil,
             ["attrs", "noguard", "no-tc"],
@@ -2238,13 +2205,18 @@ private func xaAcrLibFreeReactorRoutines() -> Any? {
                     "while",
                     ["<", "i", "n"],
                     [
-                        "let*",
+                        "$x8",
                         [
-                            ["sb", "i64", ["+", "base", ["shl", "i", 7]]],
-                            ["ep", "i64", ["load", "i64", ["i64->ptr", "sb"], 8]],
-                            ["ev", "i64", ["load", "i64", ["i64->ptr", "sb"], 16]],
-                            ["hp", "i64", ["load", "i64", ["i64->ptr", "sb"], 96]],
-                            ["cap", "i64", ["load", "i64", ["i64->ptr", "sb"], 112]]
+                            "sb",
+                            ["+", "base", ["shl", "i", 7]],
+                            "ep",
+                            ["load", "i64", ["i64->ptr", "sb"], 8],
+                            "ev",
+                            ["load", "i64", ["i64->ptr", "sb"], 16],
+                            "hp",
+                            ["load", "i64", ["i64->ptr", "sb"], 96],
+                            "cap",
+                            ["load", "i64", ["i64->ptr", "sb"], 112]
                         ],
                         ["if", [">=", "ep", 0], ["sys-void", "close", "ep"]],
                         ["if", [">=", "ev", 0], ["sys-void", "close", "ev"]],
@@ -2267,16 +2239,24 @@ private func xaAcrLibFreeReactorRoutines() -> Any? {
             nil,
             ["attrs", "noguard", "no-tc"],
             [
-                "let",
+                "$x9",
                 [
-                    ["sbase", "i64", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_shard_base"]], 0]],
-                    ["shs", "i64", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_wshards"]], 0]],
-                    ["nsh", "i64", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_nwshards"]], 0]],
-                    ["fst", "i64", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_fdst"]], 0]],
-                    ["tbl", "i64", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_tbl"]], 0]],
-                    ["rbufs", "i64", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_rbufs"]], 0]],
-                    ["pins", "i64", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_pins_raw"]], 0]],
-                    ["i", "i64", 0]
+                    "sbase",
+                    ["load", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_shard_base"]], 0],
+                    "shs",
+                    ["load", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_wshards"]], 0],
+                    "nsh",
+                    ["load", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_nwshards"]], 0],
+                    "fst",
+                    ["load", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_fdst"]], 0],
+                    "tbl",
+                    ["load", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_tbl"]], 0],
+                    "rbufs",
+                    ["$x6", ["sym-addr", "acr_tcp_rbufs"], 0],
+                    "pins",
+                    ["load", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_pins_raw"]], 0],
+                    "i",
+                    0
                 ],
                 [
                     "call-void",
@@ -2284,47 +2264,51 @@ private func xaAcrLibFreeReactorRoutines() -> Any? {
                     "sbase",
                     ["load", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_nshards"]], 0]
                 ],
-                ["if", ["!=", "sbase", 0], ["call-void", "rt_pal_munmap_raw", "sbase", 4096]],
+                ["$x12", "sbase", ["call-void", "rt_pal_munmap_raw", "sbase", 4096]],
                 ["call-void", "rt_acr_lib_free_shards", "shs", "nsh"],
                 [
                     "if",
                     ["!=", "shs", 0],
                     ["call-void", "rt_pal_munmap_raw", "shs", ["and", ["+", ["shl", "nsh", 7], 4095], -4096]]
                 ],
-                ["if", ["!=", "fst", 0], ["call-void", "rt_pal_munmap_raw", "fst", 67108864]],
-                ["if", ["!=", "rbufs", 0], ["call-void", "rt_pal_munmap_raw", "rbufs", 50200576]],
-                ["if", ["!=", "pins", 0], ["call-void", "rt_pal_munmap_raw", "pins", 16384]],
+                ["$x12", "fst", ["call-void", "rt_pal_munmap_raw", "fst", 67108864]],
+                ["$x12", "rbufs", ["call-void", "rt_pal_munmap_raw", "rbufs", 50200576]],
+                ["$x12", "pins", ["call-void", "rt_pal_munmap_raw", "pins", 16384]],
                 [
-                    "let",
-                    [["ub", "i64", ["sym-addr", "acr_udp_batch_cache"]], ["us", "i64", 0]],
+                    "$x9",
+                    ["ub", ["sym-addr", "acr_udp_batch_cache"], "us", 0],
                     [
                         "while",
                         ["<", "us", 4],
                         [
-                            "let",
-                            [["up", "i64", ["xchg", "i64", ["i64->ptr", ["+", "ub", ["shl", "us", 3]]], 0, 0]]],
-                            ["if", ["!=", "up", 0], ["call-void", "rt_pal_munmap_raw", "up", 69632]]
+                            "$x9",
+                            ["up", ["xchg", "i64", ["i64->ptr", ["+", "ub", ["shl", "us", 3]]], 0, 0]],
+                            ["$x12", "up", ["call-void", "rt_pal_munmap_raw", "up", 69632]]
                         ],
-                        ["set!", "us", ["+", "us", 1]]
+                        ["$x23", "us", 1]
                     ]
                 ],
                 [
-                    "if",
-                    ["!=", "tbl", 0],
+                    "$x12",
+                    "tbl",
                     [
-                        "let*",
+                        "$x8",
                         [
-                            ["hi0", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_hi"]], 0]],
-                            ["hi", "i64", ["if", ["u>", "hi0", 1048576], 1048576, "hi0"]]
+                            "hi0",
+                            ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_hi"]], 0],
+                            "hi",
+                            ["if", ["u>", "hi0", 1048576], 1048576, "hi0"]
                         ],
                         [
                             "while",
                             ["<", "i", "hi"],
                             [
-                                "let*",
+                                "$x8",
                                 [
-                                    ["slot", "i64", ["+", "tbl", ["shl", "i", 6]]],
-                                    ["fd1", "i64", ["and", ["load", "i64", ["i64->ptr", "slot"], 8], 2097151]]
+                                    "slot",
+                                    ["+", "tbl", ["shl", "i", 6]],
+                                    "fd1",
+                                    ["and", ["load", "i64", ["i64->ptr", "slot"], 8], 2097151]
                                 ],
                                 ["call-void", "rt_acr_upb_spill_drop", "slot"],
                                 ["if", [">", "fd1", 0], ["sys-void", "close", ["-", "fd1", 1]]]
@@ -2365,7 +2349,7 @@ private func xaAcrLibFreeSchedRoutines() -> Any? {
         [
             "routine",
             "rt_acr_lib_zero_words",
-            [["addr", "i64"], ["n", "i64"]],
+            [["$x7", "addr", "n"]],
             "->",
             nil,
             ["attrs", "noguard", "no-tc"],
@@ -2389,8 +2373,8 @@ private func xaAcrLibFreeSchedRoutines() -> Any? {
             nil,
             ["attrs", "noguard", "no-tc"],
             [
-                "let",
-                [["pgz", "i64", ["if", ["==", ["arch-id"], 1], 16384, 4096]]],
+                "$x9",
+                ["pgz", ["if", ["==", ["arch-id"], 1], 16384, 4096]],
                 [
                     "while",
                     ["!=", "hd", 0],
@@ -2418,14 +2402,16 @@ private func xaAcrLibFreeSchedRoutines() -> Any? {
                     "while",
                     ["<", "b", 6],
                     [
-                        "let*",
+                        "$x8",
                         [
-                            ["mslot", "i64", ["+", "tc", ["+", 127792, ["shl", "b", 4]]]],
-                            ["hd", "i64", ["load", "i64", ["i64->ptr", "mslot"], 0]],
-                            ["sz", "i64", ["shl", 65536, "b"]]
+                            "mslot",
+                            ["+", "tc", ["+", 127792, ["shl", "b", 4]]],
+                            "hd",
+                            ["load", "i64", ["i64->ptr", "mslot"], 0],
+                            "sz",
+                            ["shl", 65536, "b"]
                         ],
-                        ["store", "i64", ["i64->ptr", "mslot"], 0, 0],
-                        ["store", "i64", ["i64->ptr", "mslot"], 8, 0],
+                        ["$x3", ["i64->ptr", "mslot"], 0, 0, 8, 0],
                         [
                             "while",
                             ["!=", "hd", 0],
@@ -2456,14 +2442,16 @@ private func xaAcrLibFreeSchedRoutines() -> Any? {
                     "while",
                     ["<", "b", 4],
                     [
-                        "let*",
+                        "$x8",
                         [
-                            ["mslot", "i64", ["+", "tc", ["+", 130176, ["shl", "b", 4]]]],
-                            ["hd", "i64", ["load", "i64", ["i64->ptr", "mslot"], 0]],
-                            ["sz", "i64", ["shl", 32768, "b"]]
+                            "mslot",
+                            ["+", "tc", ["+", 130176, ["shl", "b", 4]]],
+                            "hd",
+                            ["load", "i64", ["i64->ptr", "mslot"], 0],
+                            "sz",
+                            ["shl", 32768, "b"]
                         ],
-                        ["store", "i64", ["i64->ptr", "mslot"], 0, 0],
-                        ["store", "i64", ["i64->ptr", "mslot"], 8, 0],
+                        ["$x3", ["i64->ptr", "mslot"], 0, 0, 8, 0],
                         [
                             "while",
                             ["!=", "hd", 0],
@@ -2488,27 +2476,34 @@ private func xaAcrLibFreeSchedRoutines() -> Any? {
             nil,
             ["attrs", "noguard", "no-tc"],
             [
-                "let",
+                "$x9",
                 [
-                    ["warr", "i64", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_workers_ptr"]], 0]],
-                    ["nw", "i64", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_nworkers"]], 0]],
-                    ["tbl", "i64", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_tbl_ptr"]], 0]],
-                    ["cold", "i64", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_slab_cold_pages"]], 0]],
-                    ["pg", "i64", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_lib_map_tab"]], 0]],
-                    ["slab", "i64", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_slab_enabled"]], 0]],
-                    ["i", "i64", 0]
+                    "warr",
+                    ["load", "i64", ["i64->ptr", ["sym-addr", "acr_workers_ptr"]], 0],
+                    "nw",
+                    ["load", "i64", ["i64->ptr", ["sym-addr", "acr_nworkers"]], 0],
+                    "tbl",
+                    ["load", "i64", ["i64->ptr", ["sym-addr", "acr_tbl_ptr"]], 0],
+                    "cold",
+                    ["$x6", ["sym-addr", "acr_slab_cold_pages"], 0],
+                    "pg",
+                    ["$x6", ["sym-addr", "acr_lib_map_tab"], 0],
+                    "slab",
+                    ["load", "i64", ["i64->ptr", ["sym-addr", "acr_slab_enabled"]], 0],
+                    "i",
+                    0
                 ],
                 [
-                    "if",
-                    ["!=", "warr", 0],
+                    "$x12",
+                    "warr",
                     [
                         "progn",
                         [
                             "while",
                             ["<", "i", "nw"],
                             [
-                                "let",
-                                [["h", "i64", ["load", "i64", ["i64->ptr", ["+", "warr", ["*", "i", 192]]], 24]]],
+                                "$x9",
+                                ["h", ["$x6", ["+", "warr", ["*", "i", 192]], 24]],
                                 [
                                     "if",
                                     ["!=", "h", 0],
@@ -2530,8 +2525,8 @@ private func xaAcrLibFreeSchedRoutines() -> Any? {
                     "while",
                     ["!=", "cold", 0],
                     [
-                        "let",
-                        [["nx", "i64", ["load", "i64", ["i64->ptr", "cold"], 0]]],
+                        "$x9",
+                        ["nx", ["$x6", "cold", 0]],
                         ["call-void", "rt_pal_munmap_raw", "cold", 4096],
                         ["set!", "cold", "nx"]
                     ]
@@ -2540,25 +2535,22 @@ private func xaAcrLibFreeSchedRoutines() -> Any? {
                     "while",
                     ["!=", "pg", 0],
                     [
-                        "let",
-                        [
-                            ["nx", "i64", ["load", "i64", ["i64->ptr", "pg"], 0]],
-                            ["c", "i64", ["load", "i64", ["i64->ptr", "pg"], 8]]
-                        ],
+                        "$x9",
+                        ["nx", ["$x6", "pg", 0], "c", ["$x6", "pg", 8]],
                         ["set!", "i", 0],
                         [
                             "while",
                             ["<", "i", "c"],
                             [
-                                "let",
-                                [["len", "i64", ["load", "i64", ["i64->ptr", ["+", "pg", ["shl", "i", 4]]], 24]]],
+                                "$x9",
+                                ["len", ["$x6", ["+", "pg", ["shl", "i", 4]], 24]],
                                 [
                                     "if",
                                     ["or", ["==", ["and", "len", ["shl", 1, 62]], 0], ["!=", "slab", 0]],
                                     [
                                         "call-void",
                                         "rt_pal_munmap_raw",
-                                        ["load", "i64", ["i64->ptr", ["+", "pg", ["shl", "i", 4]]], 16],
+                                        ["$x6", ["+", "pg", ["shl", "i", 4]], 16],
                                         ["and", "len", 4294967295]
                                     ]
                                 ]
@@ -2569,14 +2561,10 @@ private func xaAcrLibFreeSchedRoutines() -> Any? {
                         ["set!", "pg", "nx"]
                     ]
                 ],
+                ["call-void", "rt_acr_lib_drain_cap_list", ["$x6", ["sym-addr", "acr_cap_free"], 0]],
                 [
-                    "call-void",
-                    "rt_acr_lib_drain_cap_list",
-                    ["load", "i64", ["i64->ptr", ["sym-addr", "acr_cap_free"]], 0]
-                ],
-                [
-                    "let",
-                    [["tab", "i64", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_lib_thr_tab"]], 0]]],
+                    "$x9",
+                    ["tab", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_lib_thr_tab"]], 0]],
                     ["if", ["!=", "tab", 0], ["call-void", "rt_pal_munmap_raw", "tab", 8192]]
                 ],
                 ["call-void", "rt_acr_msg_pool_drain"],
@@ -2661,29 +2649,20 @@ private func xaAcrLibGateRoutines() -> Any? {
             ["i64"],
             ["attrs", "noguard", "no-tc"],
             [
-                "if",
-                ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_node_listen_claimed"]], 0], 0],
+                "$x12",
+                ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_node_listen_claimed"]], 0],
                 ["ret", -1]
             ],
             [
-                "let",
-                [
-                    ["bk", "i64", ["sym-addr", "rt_peer_buckets"]],
-                    ["ts", "i64", ["ptr->i64", ["alloca", 16]]],
-                    ["b", "i64", 0]
-                ],
+                "$x9",
+                ["bk", ["sym-addr", "rt_peer_buckets"], "ts", ["ptr->i64", ["alloca", 16]], "b", 0],
                 [
                     "while",
                     ["<", "b", 256],
-                    [
-                        "if",
-                        ["!=", ["load-acq", "i64", ["i64->ptr", ["+", "bk", ["shl", "b", 3]]], 0], 0],
-                        ["ret", -1]
-                    ],
+                    ["$x12", ["load-acq", "i64", ["i64->ptr", ["+", "bk", ["shl", "b", 3]]], 0], ["ret", -1]],
                     ["set!", "b", ["+", "b", 1]]
                 ],
-                ["store", "i64", ["i64->ptr", "ts"], 0, 0],
-                ["store", "i64", ["i64->ptr", "ts"], 8, 1000000],
+                ["$x3", ["i64->ptr", "ts"], 0, 0, 8, 1000000],
                 ["set!", "b", 0],
                 [
                     "while",
@@ -2708,9 +2687,9 @@ private func xaAcrLibShutdownRoutines() -> Any? {
             "->",
             ["i64"],
             ["attrs", "noguard", "no-tc"],
-            ["if", ["!=", ["call", "rt_acr_lib_precheck"], 0], ["ret", -1]],
-            ["if", ["!=", ["call", "rt_acr_lib_stop_threads"], 0], ["ret", -1]],
-            ["if", ["!=", ["call", "rt_lib_stop_threads"], 0], ["ret", -1]],
+            ["$x12", ["call", "rt_acr_lib_precheck"], ["ret", -1]],
+            ["$x12", ["call", "rt_acr_lib_stop_threads"], ["ret", -1]],
+            ["$x12", ["call", "rt_lib_stop_threads"], ["ret", -1]],
             ["call-void", "rt_acr_lib_free_reactor"],
             ["call-void", "rt_acr_lib_free_sched"],
             ["ret", 0]
@@ -2723,14 +2702,10 @@ private func xaAcrLibShutdownRoutines() -> Any? {
             ["i64"],
             ["attrs", "noguard", "no-tc"],
             [
-                "let",
-                [["bk", "i64", ["sym-addr", "rt_peer_buckets"]], ["b", "i64", 0]],
-                [
-                    "if",
-                    ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_lib_thr_n"]], 0], 0],
-                    ["ret", 1]
-                ],
-                ["if", ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_inited"]], 0], 0], ["ret", 1]],
+                "$x9",
+                ["bk", ["sym-addr", "rt_peer_buckets"], "b", 0],
+                ["$x12", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_lib_thr_n"]], 0], ["ret", 1]],
+                ["$x12", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_inited"]], 0], ["ret", 1]],
                 [
                     "if",
                     ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_inited"]], 0], 0],
@@ -2741,29 +2716,17 @@ private func xaAcrLibShutdownRoutines() -> Any? {
                     ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_ctrl_inited"]], 0], 0],
                     ["ret", 1]
                 ],
+                ["$x12", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_dio_inited"]], 0], ["ret", 1]],
+                ["$x12", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_dio_fast_inited"]], 0], ["ret", 1]],
                 [
-                    "if",
-                    ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_dio_inited"]], 0], 0],
-                    ["ret", 1]
-                ],
-                [
-                    "if",
-                    ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_dio_fast_inited"]], 0], 0],
-                    ["ret", 1]
-                ],
-                [
-                    "if",
-                    ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_node_listen_claimed"]], 0], 0],
+                    "$x12",
+                    ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_node_listen_claimed"]], 0],
                     ["ret", 1]
                 ],
                 [
                     "while",
                     ["<", "b", 256],
-                    [
-                        "if",
-                        ["!=", ["load-acq", "i64", ["i64->ptr", ["+", "bk", ["shl", "b", 3]]], 0], 0],
-                        ["ret", 1]
-                    ],
+                    ["$x12", ["load-acq", "i64", ["i64->ptr", ["+", "bk", ["shl", "b", 3]]], 0], ["ret", 1]],
                     ["set!", "b", ["+", "b", 1]]
                 ],
                 ["ret", 0]
@@ -2780,7 +2743,7 @@ private func xaAcrLibShutdownRoutines() -> Any? {
                 "impl",
                 [
                     "acr-lib",
-                    ["if", ["!=", ["call", "rt_acr_lib_teardown"], 0], ["ret", -3]],
+                    ["$x12", ["call", "rt_acr_lib_teardown"], ["ret", -3]],
                     ["if", ["!=", "itc", 0], ["call-void", "rt_lib_tc_free", "itc"]],
                     ["call-void", "rt_lib_release_globals"],
                     ["ret", -1]
@@ -2798,8 +2761,8 @@ private func xaAcrLibShutdownRoutines() -> Any? {
             ["store-rel", "i64", ["i64->ptr", ["sym-addr", "rt_lib_init_state"]], 0, 4],
             ["call-void", "rt_lib_lock_release"],
             [
-                "let",
-                [["rc", "i64", ["call", "rt_acr_lib_teardown"]]],
+                "$x9",
+                ["rc", ["call", "rt_acr_lib_teardown"]],
                 ["call-void", "rt_lib_lock_acquire"],
                 ["store-rel", "i64", ["i64->ptr", ["sym-addr", "rt_lib_init_state"]], 0, -3],
                 ["call-void", "rt_lib_lock_release"],
@@ -2822,13 +2785,13 @@ private func xaAcrLibShutdownRoutines() -> Any? {
                     [
                         "let",
                         [["st", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "rt_lib_init_state"]], 0]]],
-                        ["if", ["==", "st", -3], ["tailcall", "rt_acr_lib_shutdown_poisoned"]],
+                        ["$x16", ["==", "st", -3], "rt_acr_lib_shutdown_poisoned"],
                         [
                             "if",
                             ["!=", "st", 1],
                             [
-                                "let",
-                                [["live", "i64", ["call", "rt_acr_lib_live_p"]]],
+                                "$x9",
+                                ["live", ["call", "rt_acr_lib_live_p"]],
                                 ["call-void", "rt_lib_lock_release"],
                                 ["if", ["!=", "live", 0], ["ret", -1]],
                                 ["tailcall", "rt_lib_shutdown"]
@@ -2843,8 +2806,8 @@ private func xaAcrLibShutdownRoutines() -> Any? {
                         ["call-void", "rt_lib_lock_release"]
                     ],
                     [
-                        "if",
-                        ["!=", ["call", "rt_acr_lib_precheck"], 0],
+                        "$x12",
+                        ["call", "rt_acr_lib_precheck"],
                         [
                             "progn",
                             ["call-void", "rt_lib_lock_acquire"],
@@ -2853,7 +2816,7 @@ private func xaAcrLibShutdownRoutines() -> Any? {
                             ["ret", -1]
                         ]
                     ],
-                    ["if", ["!=", ["call", "rt_acr_lib_teardown"], 0], ["ret", -1]],
+                    ["$x12", ["call", "rt_acr_lib_teardown"], ["ret", -1]],
                     ["call-void", "rt_lib_lock_acquire"],
                     [
                         "if",
@@ -2879,18 +2842,23 @@ private func xaAcrLibShutdownRoutines() -> Any? {
 
 /// Return every --acr --lib teardown routine (shaken out of non-library builds, which never reference them).
 func xaAcrLibForms() -> Any? {
-    return xaAppendFast(
-        xaAcrLibThreadRoutines(),
+    return xaAirRtW1nExpandList(
         xaAppendFast(
-            xaAcrLibStopRoutines(),
+            xaAcrLibThreadRoutines(),
             xaAppendFast(
-                xaAcrLibFreeReactorRoutines(),
+                xaAcrLibStopRoutines(),
                 xaAppendFast(
-                    xaAcrLibFreeSchedRoutines(),
-                    xaAppendFast(xaAcrLibGateRoutines(), xaAcrLibShutdownRoutines())
+                    xaAcrLibFreeReactorRoutines(),
+                    xaAppendFast(
+                        xaAcrLibFreeSchedRoutines(),
+                        xaAppendFast(xaAcrLibGateRoutines(), xaAcrLibShutdownRoutines())
+                    )
                 )
             )
-        )
+        ),
+        nil,
+        xaAirRtW1nStmpl(),
+        nil
     )
 }
 
