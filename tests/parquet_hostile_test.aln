@@ -501,6 +501,123 @@
                    (fx= (i64-vec-ref vout 6) 1) (fx= (i64-vec-ref vout 7) 0))))
     (and w16 w8 w32 over good badv vok)))
 
+;; Encodes a non-negative 32-bit integer in big-endian byte order for Hadoop LZ4 framing tests.
+(def- be32-bytes ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 24) 255))
+       (bytes-byte (fxand (fxshr v 16) 255))
+       (bytes-byte (fxand (fxshr v 8) 255))
+       (bytes-byte (fxand v 255))))
+
+;; Builds a minimal single-chunk Parquet file with explicit created_by, encoding_stats, and trailing slack bytes.
+(def- mk-meta-probe-file ((created str) (page str) (codec i64) (n i64) (estats (list tc/Compact))) -> str
+  (let* ((clen (len page))
+         (cm-base (list (cons 1 (i32f 1)) (cons 2 (tc/Seq 9 5 (list (i32f 0))))
+                        (cons 3 (tc/Seq 9 8 (list (tc/Binary "v")))) (cons 4 (i32f codec))
+                        (cons 5 (i64f n)) (cons 6 (i64f clen)) (cons 7 (i64f clen)) (cons 9 (i64f 4))))
+         (cm-fields (if (null estats) cm-base (append cm-base (list (cons 13 (tc/Seq 9 12 estats))))))
+         (cc (fields (list (cons 2 (i64f 0)) (cons 3 (fields cm-fields (map)))) (map)))
+         (rg (fields (list (cons 1 (tc/Seq 9 12 (list cc))) (cons 2 (i64f clen)) (cons 3 (i64f n))) (map)))
+         (fm (enc (fields (list (cons 1 (i32f 1)) (cons 2 (schema 1 0 nil)) (cons 3 (i64f n))
+                                (cons 4 (tc/Seq 9 12 (list rg))) (cons 6 (tc/Binary created))) (map)))))
+    (cat "PAR1" page (rep (bytes-byte 0) 200) fm (bytes-u32 (len fm)) "PAR1")))
+
+;; Builds one PageEncodingStats Thrift struct (page_type, encoding, count).
+(def- mk-enc-stat ((pt i64) (e i64) (cnt i64)) -> tc/Compact
+  (fields (list (cons 1 (i32f pt)) (cons 2 (i32f e)) (cons 3 (i32f cnt))) (map)))
+
+;; Returns chunk span (end - start) after pq/open, or -1 on error.
+(def- opened-chunk-span ((raw str)) -> i64
+  (match (pq/open raw)
+    ((r/Ok f) (let ((c (pq/chunk-of f 0 0))) (if (null c) -1 (fx- (m/chunk-end c) (m/chunk-start c)))))
+    ((r/Err _) -1)))
+
+;; Returns chunk dict-only flag after pq/open, or -99 on error.
+(def- opened-dict-only ((raw str)) -> i64
+  (match (pq/open raw)
+    ((r/Ok f) (let ((c (pq/chunk-of f 0 0))) (if (null c) -99 (m/chunk-dict-only c))))
+    ((r/Err _) -99)))
+
+;; Regression: version-number scales EOF major/minor versions and ignores 4th component; dict-only requires >= 1 data page
+;; and keeps a sticky-0 result across V1/V2 data pages and PLAIN_DICTIONARY / RLE_DICTIONARY encodings.
+(def- version-pad-and-dict-only-ok? () -> bool
+  (let* ((pg (page-v1 4 0 (cat (bytes-u32 10) (bytes-u32 20) (bytes-u32 30) (bytes-u32 40))))
+         (plen (len pg))
+         (f-112 (mk-meta-probe-file "parquet-mr version 1.12" pg 0 4 nil))
+         (f-2 (mk-meta-probe-file "parquet-mr version 2" pg 0 4 nil))
+         (f-129 (mk-meta-probe-file "parquet-mr version 1.2.9" pg 0 4 nil))
+         (f-128 (mk-meta-probe-file "parquet-mr version 1.2.8" pg 0 4 nil))
+         (f-1281 (mk-meta-probe-file "parquet-mr version 1.2.8.1" pg 0 4 nil))
+         (f-dict-only-page (mk-meta-probe-file "test" pg 0 4 (list (mk-enc-stat 2 0 1))))
+         (f-zero-data (mk-meta-probe-file "test" pg 0 4 (list (mk-enc-stat 0 8 0))))
+         (f-true-dict (mk-meta-probe-file "test" pg 0 4 (list (mk-enc-stat 2 0 1) (mk-enc-stat 0 8 2))))
+         (f-mixed (mk-meta-probe-file "test" pg 0 4 (list (mk-enc-stat 0 8 1) (mk-enc-stat 0 0 1))))
+         (f-plain-then-dict (mk-meta-probe-file "test" pg 0 4 (list (mk-enc-stat 0 0 1) (mk-enc-stat 0 8 1))))
+         (f-v2-plain-then-dict (mk-meta-probe-file "test" pg 0 4 (list (mk-enc-stat 3 0 1) (mk-enc-stat 0 8 1))))
+         (f-plain-dict-enc (mk-meta-probe-file "test" pg 0 4 (list (mk-enc-stat 0 2 1))))
+         (f-v2-plain (mk-meta-probe-file "test" pg 0 4 (list (mk-enc-stat 3 0 1)))))
+    (and (fx= (opened-chunk-span f-112) plen)
+         (fx= (opened-chunk-span f-2) plen)
+         (fx= (opened-chunk-span f-129) plen)
+         (fx= (opened-chunk-span f-128) (fx+ plen 100))
+         (fx= (opened-chunk-span f-1281) (fx+ plen 100))
+         (fx= (opened-dict-only f-dict-only-page) -1)
+         (fx= (opened-dict-only f-zero-data) -1)
+         (fx= (opened-dict-only f-true-dict) 1)
+         (fx= (opened-dict-only f-mixed) 0)
+         (fx= (opened-dict-only f-plain-then-dict) 0)
+         (fx= (opened-dict-only f-v2-plain-then-dict) 0)
+         (fx= (opened-dict-only f-plain-dict-enc) 1)
+         (fx= (opened-dict-only f-v2-plain) 0))))
+
+;; Builds a V1 compressed data page for 4 INT32 values with explicit uncompressed size raw and compressed payload comp.
+(def- page-v1-comp ((n i64) (raw i64) (comp str)) -> str
+  (cat (enc (fields (list (cons 1 (i32f 0)) (cons 2 (i32f raw)) (cons 3 (i32f (len comp)))
+                          (cons 5 (fields (list (cons 1 (i32f n)) (cons 2 (i32f 0)) (cons 3 (i32f 3)) (cons 4 (i32f 3))) (map))))
+                    (map)))
+       comp))
+
+;; Reads a single-column INT32 Parquet file and checks its 4 values equal (10 20 30 40).
+(def- read-four-ints-ok? ((raw str)) -> bool
+  (match (pq/open raw)
+    ((r/Ok f)
+     (match (pq/read f)
+       ((r/Ok bs)
+        (if (null bs) nil
+          (let ((col (at (pq/batch-columns (car bs)) 0)))
+            (and (fx= (pq/column-count col) 4)
+                 (= (pq/column-int col 0) 10) (= (pq/column-int col 1) 20)
+                 (= (pq/column-int col 2) 30) (= (pq/column-int col 3) 40)))))
+       ((r/Err _) nil)))
+    ((r/Err _) nil)))
+
+;; Regression: Codec 5 Hadoop LZ4 handles multi-sub-chunk outer blocks and empty blocks, and rejects zero-progress sub-chunks.
+(def- lz4-hadoop-subchunks-ok? () -> bool
+  (let* ((v0 (bytes-u32 10)) (v1 (bytes-u32 20)) (v2 (bytes-u32 30)) (v3 (bytes-u32 40))
+         (lit4-0 (cat (bytes-byte 64) v0))
+         (lit4-1 (cat (bytes-byte 64) v1))
+         (lit8-a (cat (bytes-byte 128) v0 v1))
+         (lit8-b (cat (bytes-byte 128) v2 v3))
+         (one-blk-two-sub (cat (be32-bytes 16) (be32-bytes (len lit8-a)) lit8-a (be32-bytes (len lit8-b)) lit8-b))
+         (two-blk-mixed (cat (be32-bytes 0)
+                             (be32-bytes 8) (be32-bytes (len lit4-0)) lit4-0 (be32-bytes (len lit4-1)) lit4-1
+                             (be32-bytes 8) (be32-bytes (len lit8-b)) lit8-b))
+         (bad-zero-clen (cat (be32-bytes 16) (be32-bytes 0) (be32-bytes (len lit8-a)) lit8-a))
+         (bad-empty-sub (cat (be32-bytes 16) (be32-bytes 1) (bytes-byte 0)))
+         (bad-mid-empty-sub
+           (cat (be32-bytes 16)
+                (be32-bytes (len lit8-a)) lit8-a
+                (be32-bytes 1) (bytes-byte 0)
+                (be32-bytes (len lit8-b)) lit8-b))
+         (f1 (mk-meta-probe-file "test" (page-v1-comp 4 16 one-blk-two-sub) 5 4 nil))
+         (f2 (mk-meta-probe-file "test" (page-v1-comp 4 16 two-blk-mixed) 5 4 nil))
+         (f3 (mk-meta-probe-file "test" (page-v1-comp 4 16 bad-zero-clen) 5 4 nil))
+         (f4 (mk-meta-probe-file "test" (page-v1-comp 4 16 bad-empty-sub) 5 4 nil))
+         (f5 (mk-meta-probe-file "test" (page-v1-comp 4 16 bad-mid-empty-sub) 5 4 nil))
+         (rej3 (match (pq/open f3) ((r/Ok f) (r/err-p (pq/read f))) ((r/Err _) nil)))
+         (rej4 (match (pq/open f4) ((r/Ok f) (r/err-p (pq/read f))) ((r/Err _) nil)))
+         (rej5 (match (pq/open f5) ((r/Ok f) (r/err-p (pq/read f))) ((r/Err _) nil))))
+    (and (read-four-ints-ok? f1) (read-four-ints-ok? f2) rej3 rej4 rej5)))
+
 ;; Runs every check (io only for the clock).
 (def main () -> str !io
   (cond
@@ -526,4 +643,6 @@
     ((not (snappy-plain-bomb-ok?)) "FAIL: multi-page Snappy PLAIN pre-alloc bomb")
     ((not (w12-many-runs-and-write-cap-ok?)) "FAIL: wd=12 hoisted dv4k DoS guard or writer chunk cap")
     ((not (legacy-count-wrap-ok?)) "FAIL: legacy-scan-ok? 61-bit count*width wrap")
+    ((not (version-pad-and-dict-only-ok?)) "FAIL: parquet_meta version-number or dict-only stats")
+    ((not (lz4-hadoop-subchunks-ok?)) "FAIL: parquet_pages multi-sub-chunk Hadoop LZ4")
     (t "ALL_TESTS_PASSED")))
