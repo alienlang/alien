@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 127 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 142 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4665,6 +4665,179 @@ def xa_be_wasm_color_loop(names, adj, m, base, k):
         c = xa_be_wasm_first_free_color(base, used)
         k1 = (al_wrap((c + 1)) if (c >= k) else k)
         return xa_be_wasm_color_loop(tail(names), adj, map_put(m, u, c), base, k1)
+
+# Return t iff exact interference-graph work `sum |across[sp]|^2` exceeds `limit`, exiting early in O(M).
+def xa_be_wasm_slot_work_over_p(keys, across, acc, limit):
+    if (keys is None):
+        return None
+    else:
+        k = xa_list_len(across.get(head(keys)))
+        rem = al_wrap((limit - acc))
+        if (k > 1073741823):
+            return True
+        else:
+            k2 = al_wrap((k * k))
+            if (k2 > rem):
+                return True
+            else:
+                return xa_be_wasm_slot_work_over_p(tail(keys), across, al_wrap((acc + k2)), limit)
+
+# Unwind explicit spine stack `stk` of `(val . left)` frames onto merged skew min-heap `res` (tail-recursive).
+# local
+def xa_be_wasm_fh_unwind(res, stk):
+    if (stk is None):
+        return res
+    else:
+        fr = head(stk)
+        return xa_be_wasm_fh_unwind([head(fr), res, tail(fr)], tail(stk))
+
+# Merge two persistent skew min-heaps `a` and `b` in amortized O(log K) (100% tail-recursive).
+# local
+def xa_be_wasm_fh_merge(a, b, stk):
+    if (a is None):
+        return xa_be_wasm_fh_unwind(b, stk)
+    elif (b is None):
+        return xa_be_wasm_fh_unwind(a, stk)
+    elif (head(a) <= head(b)):
+        return xa_be_wasm_fh_merge(nth(2, a), b, cons(cons(head(a), nth(1, a)), stk))
+    else:
+        return xa_be_wasm_fh_merge(a, nth(2, b), cons(cons(head(b), nth(1, b)), stk))
+
+# Wrap safepoint keys as `(key . key)` pairs for O(S log S) ascending sort via `xa-air-ra-sort-car`.
+# local
+def xa_be_wasm_slot_key_pairs(keys, acc):
+    if (keys is None):
+        return acc
+    else:
+        return xa_be_wasm_slot_key_pairs(tail(keys), cons(cons(head(keys), head(keys)), acc))
+
+# Record safepoint ordinal `idx` into `first` and `last` span maps for every `val` name in `xs`.
+# local
+def xa_be_wasm_slot_span_xs(xs, idx, first, last):
+    if (xs is None):
+        return cons(first, last)
+    else:
+        u = head(xs)
+        f1 = (map_put(first, u, idx) if (first.get(u) is None) else first)
+        return xa_be_wasm_slot_span_xs(tail(xs), idx, f1, map_put(last, u, idx))
+
+# Walk sorted safepoint pairs `skeys` computing `(first . last)` ordinal span maps in O(sum |across[sp]|).
+# local
+def xa_be_wasm_slot_spans(skeys, across, idx, first, last):
+    if (skeys is None):
+        return cons(first, last)
+    else:
+        xs = across.get(head(head(skeys)))
+        r = xa_be_wasm_slot_span_xs(xs, idx, first, last)
+        return xa_be_wasm_slot_spans(tail(skeys), across, al_wrap((idx + 1)), head(r), tail(r))
+
+# Bucket unassigned variable names `ks` into `(l-starts l-ends s-starts s-ends)` maps in O(V):
+# short intervals (`last - first <= 2`, <= 3 safepoints) use the recycled short pool `s-*`;
+# long intervals (`last - first >= 3`, >= 4 safepoints) use the residency-protected long pool `l-*`.
+# local
+def xa_be_wasm_slot_buckets(ks, first, last, m, lstarts, lends, sstarts, sends):
+    if (ks is None):
+        return [lstarts, lends, sstarts, sends]
+    else:
+        u = head(ks)
+        if (not (m.get(u) is None)):
+            return xa_be_wasm_slot_buckets(tail(ks), first, last, m, lstarts, lends, sstarts, sends)
+        else:
+            fi = first.get(u)
+            li = last.get(u)
+            if (al_wrap((li - fi)) <= 2):
+                sv = sstarts.get(fi)
+                sev = sends.get(li)
+                return xa_be_wasm_slot_buckets(tail(ks), first, last, m, lstarts, lends, map_put(sstarts, fi, cons(u, (None if (sv is None) else sv))), map_put(sends, li, cons(u, (None if (sev is None) else sev))))
+            else:
+                lv = lstarts.get(fi)
+                ev = lends.get(li)
+                return xa_be_wasm_slot_buckets(tail(ks), first, last, m, map_put(lstarts, fi, cons(u, (None if (lv is None) else lv))), map_put(lends, li, cons(u, (None if (ev is None) else ev))), sstarts, sends)
+
+# Collect all slot indices already occupied by pre-assigned entries in `m` into `acc`.
+# local
+def xa_be_wasm_slot_pre_used(ks, m, acc):
+    if (ks is None):
+        return acc
+    else:
+        return xa_be_wasm_slot_pre_used(tail(ks), m, map_put(acc, m.get(head(ks)), True))
+
+# Advance fresh slot counter `nk` past any pre-assigned slot index present in `pre-used`.
+# local
+def xa_be_wasm_slot_next_free(nk, pre_used):
+    if (pre_used.get(nk) is None):
+        return nk
+    else:
+        return xa_be_wasm_slot_next_free(al_wrap((nk + 1)), pre_used)
+
+# Assign minimum available shadow slots to all variables starting at safepoint ordinal `idx`.
+# local
+def xa_be_wasm_slot_alloc_starts(us, m, fh, nk, pre_used):
+    if (us is None):
+        return [m, fh, nk]
+    else:
+        u = head(us)
+        if (fh is None):
+            c = xa_be_wasm_slot_next_free(nk, pre_used)
+            return xa_be_wasm_slot_alloc_starts(tail(us), map_put(m, u, c), None, al_wrap((c + 1)), pre_used)
+        else:
+            return xa_be_wasm_slot_alloc_starts(tail(us), map_put(m, u, head(fh)), xa_be_wasm_fh_merge(nth(1, fh), nth(2, fh), None), nk, pre_used)
+
+# Release shadow slots of ending intervals back into skew min-heap `fh`.
+# local
+def xa_be_wasm_slot_free_ends(us, m, fh):
+    if (us is None):
+        return fh
+    else:
+        return xa_be_wasm_slot_free_ends(tail(us), m, xa_be_wasm_fh_merge([m.get(head(us)), None, None], fh, None))
+
+# Release ending long intervals: retire as exclusive (`mult == 1`) while `excl > 0`, else push to `fhl`.
+# local
+def xa_be_wasm_slot_free_long(us, m, fhl, excl):
+    if (us is None):
+        return cons(fhl, excl)
+    elif (excl > 0):
+        return xa_be_wasm_slot_free_long(tail(us), m, fhl, al_wrap((excl - 1)))
+    else:
+        return xa_be_wasm_slot_free_long(tail(us), m, xa_be_wasm_fh_merge([m.get(head(us)), None, None], fhl, None), 0)
+
+# Sweep safepoint ordinals `idx..n-1` with disjoint long/short slot pools so long vals keep `mult == 1`.
+# local
+def xa_be_wasm_slot_sweep(idx, n, lstarts, lends, sstarts, sends, m, fhl, fhs, nk, excl, pre_used):
+    if (idx >= n):
+        return cons(m, nk)
+    else:
+        ls = lstarts.get(idx)
+        r1 = ([m, fhl, nk] if (ls is None) else xa_be_wasm_slot_alloc_starts(ls, m, fhl, nk, pre_used))
+        ss = sstarts.get(idx)
+        r2 = (
+            [nth(0, r1), fhs, nth(2, r1)]
+            if (ss is None)
+            else xa_be_wasm_slot_alloc_starts(ss, nth(0, r1), fhs, nth(2, r1), pre_used)
+        )
+        m2 = nth(0, r2)
+        se = sends.get(idx)
+        fhs2 = (nth(1, r2) if (se is None) else xa_be_wasm_slot_free_ends(se, m2, nth(1, r2)))
+        le = lends.get(idx)
+        fr = (
+            cons(nth(1, r1), excl)
+            if (le is None)
+            else xa_be_wasm_slot_free_long(le, m2, nth(1, r1), excl)
+        )
+        return xa_be_wasm_slot_sweep(al_wrap((idx + 1)), n, lstarts, lends, sstarts, sends, m2, head(fr), fhs2, nth(2, r2), tail(fr), pre_used)
+
+# O(M + S log S + V log V) residency-aware bucketed linear-scan allocator with exclusive-slot cap `excl-cap`.
+def xa_be_wasm_slot_scan_assign_cap(keys, across, m, base, excl_cap):
+    skeys = xa_air_ra_sort_car(xa_be_wasm_slot_key_pairs(keys, None))
+    n = xa_list_len(skeys)
+    sp = xa_be_wasm_slot_spans(skeys, across, 0, {}, {})
+    bk = xa_be_wasm_slot_buckets(map_keys(head(sp)), head(sp), tail(sp), m, {}, {}, {}, {})
+    pre_used = ({} if al_num_eq(al_len(m), 0) else xa_be_wasm_slot_pre_used(map_keys(m), m, {}))
+    return xa_be_wasm_slot_sweep(0, n, nth(0, bk), nth(1, bk), nth(2, bk), nth(3, bk), m, None, None, base, excl_cap, pre_used)
+
+# O(M + S log S + V log V) residency-aware linear-scan shadow-slot allocator over sorted safepoint intervals.
+def xa_be_wasm_slot_scan_assign(keys, across, m, base):
+    return xa_be_wasm_slot_scan_assign_cap(keys, across, m, base, 512)
 
 # Build map `slot-idx -> owner-val-name` for all variables in safepoint `xs`.
 def xa_be_wasm_ssync_owners(xs, slots, m):

@@ -1790,13 +1790,21 @@ fun xaBeWasmSlotMult(ks: Any?, slots: Any?, m: Any?): Any? {
     }
 }
 
-// Assign compacted shadow slots starting at `k` via greedy interference-graph coloring over `across`, returning `(slot-map . K)`.
+// Assign compacted shadow slots starting at `k`, returning `(slot-map . K)`.
+// Uses exact interference-graph coloring when `sum |across[sp]|^2 <= 2^20` (zero binary-size growth on real apps)
+// and dispatches to the O(M + S log S + V log V) safepoint-interval linear-scan allocator above `2^20`.
 fun xaBeWasmAssignSlots(keys: Any?, across: Any?, m: Any?, k: Any?): Any? {
-    if (keys == null) {
-        return Pair(m, k)
-    } else {
-        val adj = xaBeWasmBuildAdj(keys, across, emptyMap())
-        return xaBeWasmColorLoop(mapKeys(adj), adj, m, k, k)
+    when {
+        keys == null -> {
+            return Pair(m, k)
+        }
+        (xaBeWasmSlotWorkOverP(keys, across, 0L, 1048576L)) != null -> {
+            return xaBeWasmSlotScanAssign(keys, across, m, k)
+        }
+        else -> {
+            val adj = xaBeWasmBuildAdj(keys, across, emptyMap())
+            return xaBeWasmColorLoop(mapKeys(adj), adj, m, k, k)
+        }
     }
 }
 

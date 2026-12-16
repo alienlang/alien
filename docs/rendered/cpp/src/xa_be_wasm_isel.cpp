@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 170 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 171 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4591,25 +4591,41 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Invalidate all straight-line copy entries whose key or source equals written local `w`.
+/// Delete every dependent local `d` in `ds` whose active source in `av` is still `w`.
 // local
-[[nodiscard]] AlVal xa_be_wasm_cf_kill(auto ks, auto w, auto av) {
-  if (al_is_null(ks)) {
+[[nodiscard]] AlVal xa_be_wasm_cf_kill_deps(auto ds, auto w, auto av) {
+  if (al_is_null(ds)) {
     return av;
-  } else if ((al_head(ks) == w) || (al_get(av, al_head(ks)) == w)) {
-    return xa_be_wasm_cf_kill(al_tail(ks), w, al_del(av, al_head(ks)));
   } else {
-    return xa_be_wasm_cf_kill(al_tail(ks), w, av);
+    const auto d = al_head(ds);
+    const auto cur = al_get(av, d);
+    return xa_be_wasm_cf_kill_deps(
+      al_tail(ds),
+      w,
+      al_if(((!al_is_null(cur)) && (cur == w)), [&]() { return al_del(av, d); }, [&]() { return av; })
+    );
   }
 }
 
-/// Forward straight-line local copies (including across `call`) and entry-prefix immutable-parameter aliases.
+/// Invalidate `w` as both copy destination and copy source in amortized O(1) via reverse map `rev` (`src -> dsts`).
 // local
-[[nodiscard]] AlVal xa_be_wasm_cf_rw(auto xs, auto imm, auto av, auto acc) {
+[[nodiscard]] AlVal xa_be_wasm_cf_kill(auto w, auto av, auto rev) {
+  const auto av1 = al_if(al_is_null(al_get(av, w)), [&]() { return av; }, [&]() { return al_del(av, w); });
+  const auto ds = al_get(rev, w);
+  if (al_is_null(ds)) {
+    return al_cons(av1, rev);
+  } else {
+    return al_cons(xa_be_wasm_cf_kill_deps(ds, w, av1), al_del(rev, w));
+  }
+}
+
+/// Forward straight-line local copies (including across `call`) and entry-prefix immutable-parameter aliases in O(N).
+// local
+[[nodiscard]] AlVal xa_be_wasm_cf_rw(auto xs, auto imm, auto av, auto rev, auto acc) {
   if (al_is_null(xs)) {
     return al_reverse(acc);
   } else if (al_is_pair(al_head(xs))) {
-    return xa_be_wasm_cf_rw(al_tail(xs), imm, av, al_cons(al_head(xs), acc));
+    return xa_be_wasm_cf_rw(al_tail(xs), imm, av, rev, al_cons(al_head(xs), acc));
   } else if (al_head(xs) == int64_t{32}) {
     const auto r1 = xa_obj_wasm_pp_uleb(al_tail(xs), int64_t{0}, int64_t{1});
     const auto v = al_head(r1);
@@ -4643,29 +4659,45 @@ inline std::string al_string_downcase(std::string s) {
           al_tail(d1),
           imm,
           av,
+          rev,
           al_if((op2 == int64_t{33}), [&]() { return da; }, [&]() { return xa_obj_wasm_local_get(u, da); })
         );
       } else {
-        const auto av1 = al_put(xa_be_wasm_cf_kill(al_map_keys(av), d, av), d, u);
+        const auto kr = xa_be_wasm_cf_kill(d, av, rev);
+        const auto av1 = al_put(al_head(kr), d, u);
+        const auto prev = al_get(al_tail(kr), u);
+        const auto rev1 = al_put(al_tail(kr), u, al_cons(d, al_if(al_is_null(prev), [&]() { return nullptr; }, [&]() { return prev; })));
         const auto a1 = xa_obj_wasm_op_u(
           op2,
           d,
           xa_obj_wasm_bs(al_reverse(al_tail(sk)), xa_obj_wasm_local_get(u, acc))
         );
-        return xa_be_wasm_cf_rw(al_tail(d1), imm, av1, a1);
+        return xa_be_wasm_cf_rw(al_tail(d1), imm, av1, rev1, a1);
       }
     } else {
-      return xa_be_wasm_cf_rw(al_tail(r1), imm, av, xa_obj_wasm_local_get(u, acc));
+      return xa_be_wasm_cf_rw(al_tail(r1), imm, av, rev, xa_obj_wasm_local_get(u, acc));
     }
   } else if ((al_head(xs) == int64_t{33}) || (al_head(xs) == int64_t{34})) {
     const auto r1 = xa_obj_wasm_pp_uleb(al_tail(xs), int64_t{0}, int64_t{1});
-    const auto av1 = xa_be_wasm_cf_kill(al_map_keys(av), al_head(r1), av);
-    return xa_be_wasm_cf_rw(al_tail(r1), imm, av1, xa_obj_wasm_op_u(al_head(xs), al_head(r1), acc));
+    const auto kr = xa_be_wasm_cf_kill(al_head(r1), av, rev);
+    return xa_be_wasm_cf_rw(
+      al_tail(r1),
+      imm,
+      al_head(kr),
+      al_tail(kr),
+      xa_obj_wasm_op_u(al_head(xs), al_head(r1), acc)
+    );
   } else {
     const auto op = al_head(xs);
     const auto cp = xa_obj_wasm_pp_copy_imm(op, al_tail(xs), al_cons(op, acc));
-    const auto av1 = al_if(al_truthy(xa_obj_wasm_pp_copy_barrier_p(op)), [&]() { return AlMap{}; }, [&]() { return av; });
-    return xa_be_wasm_cf_rw(al_head(cp), imm, av1, al_tail(cp));
+    const auto bar = xa_obj_wasm_pp_copy_barrier_p(op);
+    return xa_be_wasm_cf_rw(
+      al_head(cp),
+      imm,
+      al_if(al_truthy(bar), [&]() { return AlMap{}; }, [&]() { return av; }),
+      al_if(al_truthy(bar), [&]() { return AlMap{}; }, [&]() { return rev; }),
+      al_tail(cp)
+    );
   }
 }
 
@@ -4680,7 +4712,7 @@ inline std::string al_string_downcase(std::string s) {
     AlMap{},
     AlMap{}
   );
-  return xa_be_wasm_cf_rw(xs, imm, AlMap{}, nullptr);
+  return xa_be_wasm_cf_rw(xs, imm, AlMap{}, AlMap{}, nullptr);
 }
 
 /// Swapped-operand equivalent for integer commutative/flippable binops and NaN-exact float comparisons, or -1.

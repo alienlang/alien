@@ -712,13 +712,16 @@
          (sim-ac (put (put (map) 1 (list "a" "b" "c" "d")) 2 (list "b" "e")))
          (r-sim (xa-be-wasm-assign-slots (map-keys sim-ac) sim-ac (map) 0))
          (sl-sim (car r-sim))
-         ;; Same-slot ssync kill check: v0 and v1 share slot 0, spilling v1 must kill v0 from sync set
+         ;; Same-slot ssync kill check: v0 and v1 share slot 0, spilling v1 must kill v0 from sync set.
+         ;; Unconditional `call.rt` (`rt_b_append`) adds v1; cold-spill `call.rt` (`rt_b_cons`) and `l.alloc` do not.
          (sl-sh (put (put (put (map) "v0" 0) "v1" 0) "v2" 1))
          (s-init (put (put (map) "v0" t) "v2" t))
          (ac-sp (put (map) 5 (list "v1")))
-         (fake-call (xa-air-mk-inst nil "call.rt" (list (list 'imm-sym "rt_b_cons")) nil nil nil))
+         (fake-call (xa-air-mk-inst nil "call.rt" (list (list 'imm-sym "rt_b_append")) nil nil nil))
+         (fake-cold (xa-air-mk-inst nil "call.rt" (list (list 'imm-sym "rt_b_cons")) nil nil nil))
          (fake-alloc (xa-air-mk-inst nil "l.alloc" (list (list 'imm-i 16)) nil nil nil))
          (s-after-call (xa-be-wasm-ssync-step fake-call 5 s-init ac-sp sl-sh))
+         (s-after-cold (xa-be-wasm-ssync-step fake-cold 5 s-init ac-sp sl-sh))
          (s-after-alloc (xa-be-wasm-ssync-step fake-alloc 5 s-init ac-sp sl-sh))
          ;; Stack size override check
          (hi-512 (xa-be-wasm-shadow-hi (put (map) "wo" (put (map) "stack-kib" 512))))
@@ -739,6 +742,9 @@
                   (null (get s-after-call "v0"))
                   (not (null (get s-after-call "v1")))
                   (not (null (get s-after-call "v2")))
+                  (null (get s-after-cold "v0"))
+                  (null (get s-after-cold "v1"))
+                  (not (null (get s-after-cold "v2")))
                   (null (get s-after-alloc "v0"))
                   (null (get s-after-alloc "v1"))
                   (not (null (get s-after-alloc "v2")))
@@ -1511,3 +1517,318 @@
       (not (null s2-ok))
       (equal (reverse (cdr s2-ok)) (list (list 'loc 32 2) (list 'loc 32 3) (list 'loc 32 1)))
       (null s2-al))))
+
+;; Build a synthetic list of variable names `p0..p(n-1)` with prefix `pfx`.
+(def- xa-be-wasm-st-names (pfx i n acc)
+  (if (fx>= i n) acc (xa-be-wasm-st-names pfx (fx+ i 1) n (cons (cat pfx (str i)) acc))))
+
+;; Build `n` safepoints each holding shared `longs` plus one unique short-lived `s<i>` variable.
+(def- xa-be-wasm-st-scale-ac (i n longs acc)
+  (if (fx>= i n)
+    acc
+    (xa-be-wasm-st-scale-ac (fx+ i 1) n longs (put acc (fx+ i 1) (cons (cat "s" (str i)) longs)))))
+
+;; Verify all variables in `xs` have non-nil, pairwise-distinct slot assignments in `sl` (>= `lo`).
+(def- xa-be-wasm-st-distinct-p (xs sl lo seen)
+  (if (null xs)
+    t
+    (let ((c (get sl (car xs))))
+      (if (or (null c) (fx< c lo) (not (null (get seen c))))
+        nil
+        (xa-be-wasm-st-distinct-p (cdr xs) sl lo (put seen c t))))))
+
+;; Verify pairwise-distinct slot assignments across every safepoint key in `ks`.
+(def- xa-be-wasm-st-all-distinct-p (ks across sl lo)
+  (cond
+    ((null ks) t)
+    ((xa-be-wasm-st-distinct-p (get across (car ks)) sl lo (map))
+     (xa-be-wasm-st-all-distinct-p (cdr ks) across sl lo))
+    (t nil)))
+
+;; Build a chain of `n` live straight-line local copies `(1..n := 0)` followed by `n` writes to scratch locals.
+(def- xa-be-wasm-st-cf-wide (i n acc)
+  (if (fx>= i n)
+    (xa-be-wasm-st-cf-wide-w 0 n acc)
+    (xa-be-wasm-st-cf-wide (fx+ i 1) n (xa-obj-wasm-op-u 33 (fx+ i 1) (xa-obj-wasm-local-get 0 acc)))))
+
+;; Append `n` independent writes to locals `(n+1..2n)` and terminate with `end` (11).
+(def- xa-be-wasm-st-cf-wide-w (i n acc)
+  (if (fx>= i n)
+    (reverse (cons 11 acc))
+    (xa-be-wasm-st-cf-wide-w (fx+ i 1) n (xa-obj-wasm-op-u 33 (fx+ n (fx+ i 1)) (xa-obj-wasm-i64-const 1 acc)))))
+
+;; Build `n` safepoints each holding the exact same list `xs` (for threshold-boundary tests).
+(def- xa-be-wasm-st-repeat-ac (i n xs acc)
+  (if (fx>= i n) acc (xa-be-wasm-st-repeat-ac (fx+ i 1) n xs (put acc (fx+ i 1) xs))))
+
+;; Minimum assigned slot in `sl` across all variable names in `xs`.
+(def- xa-be-wasm-st-min-slot (xs sl best)
+  (if (null xs)
+    best
+    (let ((c (get sl (car xs))))
+      (xa-be-wasm-st-min-slot (cdr xs) sl (if (or (null best) (fx< c best)) c best)))))
+
+;; Verify every variable in `xs` occupies an exclusive shadow slot (`mult[slot] == 1`) for slot-residency eligibility.
+(def- xa-be-wasm-st-all-excl-p (xs sl mult)
+  (cond
+    ((null xs) t)
+    ((fx= (get mult (get sl (car xs))) 1) (xa-be-wasm-st-all-excl-p (cdr xs) sl mult))
+    (t nil)))
+
+;; Build a `let*`-shaped `across` map of `n` steps + 4 trailing safepoints: each step has a 2-safepoint temp `t<i>`
+;; before long-lived `v<i>` (so every `v<i>` has span >= 3 and every `t<i>` has span == 1).
+(def- xa-be-wasm-st-letstar-ac (i n live acc)
+  (if (fx>= i n)
+    (let* ((b (fx* n 3))
+           (a1 (put acc (fx+ b 1) live))
+           (a2 (put a1 (fx+ b 2) live))
+           (a3 (put a2 (fx+ b 3) live)))
+      (put a3 (fx+ b 4) live))
+    (let* ((vi (cat "v" (str i)))
+           (ti (cat "t" (str i)))
+           (live1 (cons vi live))
+           (a1 (put acc (fx+ (fx* i 3) 1) (cons ti live)))
+           (a2 (put a1 (fx+ (fx* i 3) 2) (cons ti live)))
+           (a3 (put a2 (fx+ (fx* i 3) 3) live1)))
+      (xa-be-wasm-st-letstar-ac (fx+ i 1) n live1 a3))))
+
+;; Direct tests of `xa-be-wasm-slot-scan-assign`: overlapping intervals, residency exclusivity, min-heap ordering,
+;; unsorted keys + pre-assigned slots, and multi-wave 16-slot skew-heap merge subtree retention (kills M07).
+(def- xa-be-wasm-st-scan-checks ()
+  (let* (;; 1. Overlapping short intervals: a=[1,3], b=[1,2], c=[2,4], d=[3,5], e=[4,5] -> exact K=3, pairwise distinct.
+         ;; Residency check on let*-shaped pattern: 16 2-sp temps before 16 long bindings -> K=17, all 16 long exclusive!
+         (ov-ac (->> (map)
+                  (xa-be-wasm-mput 1 (list "a" "b"))
+                  (xa-be-wasm-mput 2 (list "a" "b" "c"))
+                  (xa-be-wasm-mput 3 (list "a" "c" "d"))
+                  (xa-be-wasm-mput 4 (list "c" "d" "e"))
+                  (xa-be-wasm-mput 5 (list "d" "e"))))
+         (r-ov (xa-be-wasm-slot-scan-assign (map-keys ov-ac) ov-ac (map) 0))
+         (ls-ac (xa-be-wasm-st-letstar-ac 0 16 nil (map)))
+         (r-ls (xa-be-wasm-slot-scan-assign (map-keys ls-ac) ls-ac (map) 0))
+         (ls-mu (xa-be-wasm-slot-mult (map-keys (car r-ls)) (car r-ls) (map)))
+         ;; Two-wave long-interval residency & cap recycling: p0=[1..4] (span=3), q0=[5..8] (span=3);
+         ;; default cap=512 keeps both exclusive (`mult==1`, K=2), while cap=0 recycles via `fhl` (K=1).
+         (rw-ac (->> (map)
+                  (xa-be-wasm-mput 1 (list "p0")) (xa-be-wasm-mput 2 (list "p0"))
+                  (xa-be-wasm-mput 3 (list "p0")) (xa-be-wasm-mput 4 (list "p0"))
+                  (xa-be-wasm-mput 5 (list "q0")) (xa-be-wasm-mput 6 (list "q0"))
+                  (xa-be-wasm-mput 7 (list "q0")) (xa-be-wasm-mput 8 (list "q0"))))
+         (r-rw (xa-be-wasm-slot-scan-assign (map-keys rw-ac) rw-ac (map) 0))
+         (r-rw0 (xa-be-wasm-slot-scan-assign-cap (map-keys rw-ac) rw-ac (map) 0 0))
+         ;; Touching long intervals (M05b): p=[1..4], q=[4..7] overlap at sp 4; even with cap=0 they MUST get distinct slots.
+         (tl-ac (->> (map)
+                  (xa-be-wasm-mput 1 (list "p")) (xa-be-wasm-mput 2 (list "p"))
+                  (xa-be-wasm-mput 3 (list "p")) (xa-be-wasm-mput 4 (list "p" "q"))
+                  (xa-be-wasm-mput 5 (list "q")) (xa-be-wasm-mput 6 (list "q"))
+                  (xa-be-wasm-mput 7 (list "q"))))
+         (r-tl (xa-be-wasm-slot-scan-assign-cap (map-keys tl-ac) tl-ac (map) 0 0))
+         (ok-ov (and (fx= (cdr r-ov) 3)
+                     (xa-be-wasm-st-all-distinct-p (map-keys ov-ac) ov-ac (car r-ov) 0)
+                     (fx= (cdr r-ls) 17)
+                     (xa-be-wasm-st-all-distinct-p (map-keys ls-ac) ls-ac (car r-ls) 0)
+                     (xa-be-wasm-st-all-excl-p (xa-be-wasm-st-names "v" 0 16 nil) (car r-ls) ls-mu)
+                     (fx= (cdr r-rw) 2)
+                     (not (fx= (get (car r-rw) "p0") (get (car r-rw) "q0")))
+                     (fx= (cdr r-rw0) 1)
+                     (fx= (get (car r-rw0) "p0") (get (car r-rw0) "q0"))
+                     (fx= (cdr r-tl) 2)
+                     (not (fx= (get (car r-tl) "p") (get (car r-tl) "q")))))
+         ;; 2. Min-heap smallest-slot ordering: free two short slots (`x2` at sp 1, `x0` at sp 2), then allocate ONE
+         ;; short var `y0` at sp 4; min-heap MUST hand out `min(slot(x0), slot(x2))` (kills max-heap/LIFO mutants).
+         (mh-ac (->> (map)
+                  (xa-be-wasm-mput 1 (list "x0" "x1" "x2"))
+                  (xa-be-wasm-mput 2 (list "x0" "x1"))
+                  (xa-be-wasm-mput 3 (list "x1"))
+                  (xa-be-wasm-mput 4 (list "x1" "y0"))))
+         (r-mh (xa-be-wasm-slot-scan-assign (map-keys mh-ac) mh-ac (map) 0))
+         (sl-mh (car r-mh))
+         (m0 (get sl-mh "x0"))
+         (m2 (get sl-mh "x2"))
+         (min02 (if (fx< m0 m2) m0 m2))
+         (ok-mh (and (fx= (cdr r-mh) 3)
+                     (xa-be-wasm-st-all-distinct-p (map-keys mh-ac) mh-ac sl-mh 0)
+                     (fx= (get sl-mh "y0") min02)))
+         ;; 3. Unsorted keys + pre-assigned m + non-zero base: "p" stays at 2, others >= 1 and != 2;
+         ;; unsorted key order `(10 30 20)` MUST sort to `(10 20 30)` so short `u=[10,20]` and `v=[30,30]` compact to K=1.
+         (pa-ac (->> (map)
+                  (xa-be-wasm-mput 30 (list "p" "q"))
+                  (xa-be-wasm-mput 10 (list "p" "r"))
+                  (xa-be-wasm-mput 20 (list "p" "q" "r"))))
+         (r-pa (xa-be-wasm-slot-scan-assign (list 30 10 20) pa-ac (put (map) "p" 2) 1))
+         (sl-pa (car r-pa))
+         (us-ac (->> (map)
+                  (xa-be-wasm-mput 10 (list "u"))
+                  (xa-be-wasm-mput 20 (list "u"))
+                  (xa-be-wasm-mput 30 (list "v"))))
+         (r-us (xa-be-wasm-slot-scan-assign (list 10 30 20) us-ac (map) 0))
+         (ok-pa (and (fx= (get sl-pa "p") 2)
+                     (not (fx= (get sl-pa "q") 2))
+                     (not (fx= (get sl-pa "r") 2))
+                     (not (fx= (get sl-pa "q") (get sl-pa "r")))
+                     (fx>= (get sl-pa "q") 1)
+                     (fx>= (get sl-pa "r") 1)
+                     (fx= (cdr r-pa) 4)
+                     (fx= (cdr r-us) 1)))
+         ;; 4. M07 skew-heap merge subtree retention: 16 short vars freed across waves with mid-wave pops & re-frees,
+         ;; followed by 16 fresh simultaneous vars -> MUST reuse all 16 slots with exact K=16 (0 leaked slots).
+         (a16 (xa-be-wasm-st-names "a" 0 16 nil))
+         (a-ev (list "a0" "a2" "a4" "a6" "a8" "a10" "a12" "a14"))
+         (a-hi (list "a4" "a8" "a12"))
+         (b4 (list "b0" "b1" "b2" "b3"))
+         (c16 (xa-be-wasm-st-names "c" 0 16 nil))
+         (freed13 (list "a1" "a3" "a5" "a7" "a9" "a11" "a13" "a15" "a0" "a2" "a6" "a10" "a14"))
+         (sh-ac (->> (map)
+                  (xa-be-wasm-mput 1 a16)
+                  (xa-be-wasm-mput 2 a-ev)
+                  (xa-be-wasm-mput 3 (append a-hi b4))
+                  (xa-be-wasm-mput 4 b4)
+                  (xa-be-wasm-mput 5 c16)))
+         (r-sh (xa-be-wasm-slot-scan-assign (map-keys sh-ac) sh-ac (map) 0))
+         (sl-sh (car r-sh))
+         (ok-sh (and (fx= (cdr r-sh) 16)
+                     (xa-be-wasm-st-all-distinct-p (map-keys sh-ac) sh-ac sl-sh 0)
+                     (fx= (xa-be-wasm-st-min-slot b4 sl-sh nil) (xa-be-wasm-st-min-slot freed13 sl-sh nil)))))
+    (list ok-ov ok-mh ok-pa ok-sh)))
+
+;; Verify hybrid threshold dispatcher (`<= 2^20` exact coloring vs `> 2^20` linear scan) + exact assign-slots boundary & scale guard.
+(def- xa-be-wasm-st-hybrid-checks () !io
+  (let* (;; Exact boundary on BOTH work-over-p AND direct `xa-be-wasm-assign-slots`:
+         ;; gap probe `a@{1,3}, b@{2}` (work=3) + 15*256^2 + 255^2 + 21^2 + 8^2 + 3*1^2 = 1048576 (exact 2^20!).
+         ;; At 2^20: exact coloring gives slot(a) == slot(b); at 2^20 + 1: linear scan gives slot(a) != slot(b).
+         (w256 (xa-be-wasm-st-names "w" 0 256 nil))
+         (w255 (xa-be-wasm-st-names "w" 0 255 nil))
+         (w21 (xa-be-wasm-st-names "w" 0 21 nil))
+         (w8 (xa-be-wasm-st-names "w" 0 8 nil))
+         (eq0 (xa-be-wasm-st-repeat-ac 3 18 w256
+                (->> (map)
+                  (xa-be-wasm-mput 1 (list "a"))
+                  (xa-be-wasm-mput 2 (list "b"))
+                  (xa-be-wasm-mput 3 (list "a")))))
+         (eq-ac (->> eq0
+                  (xa-be-wasm-mput 19 w255)
+                  (xa-be-wasm-mput 20 w21)
+                  (xa-be-wasm-mput 21 w8)
+                  (xa-be-wasm-mput 22 (list "p1"))
+                  (xa-be-wasm-mput 23 (list "p2"))
+                  (xa-be-wasm-mput 24 (list "p3"))))
+         (gt-ac (put eq-ac 25 (list "p4")))
+         (r-eq (xa-be-wasm-assign-slots (map-keys eq-ac) eq-ac (map) 0))
+         (r-gt (xa-be-wasm-assign-slots (map-keys gt-ac) gt-ac (map) 0))
+         (ok-bnd (and (null (xa-be-wasm-slot-work-over-p (map-keys eq-ac) eq-ac 0 1048576))
+                      (not (null (xa-be-wasm-slot-work-over-p (map-keys gt-ac) gt-ac 0 1048576)))
+                      (fx= (get (car r-eq) "a") (get (car r-eq) "b"))
+                      (not (fx= (get (car r-gt) "a") (get (car r-gt) "b")))))
+         ;; Below threshold (work=3 <= 2^20): gapped liveness a@{1,3}, b@{2} -> exact coloring gives K=1, scan gives K=2.
+         (gap-ac (->> (map)
+                   (xa-be-wasm-mput 1 (list "a"))
+                   (xa-be-wasm-mput 2 (list "b"))
+                   (xa-be-wasm-mput 3 (list "a"))))
+         (r-lo (xa-be-wasm-assign-slots (map-keys gap-ac) gap-ac (map) 0))
+         (r-lo-sc (xa-be-wasm-slot-scan-assign (map-keys gap-ac) gap-ac (map) 0))
+         (ok-lo (and (fx= (cdr r-lo) 1)
+                     (fx= (get (car r-lo) "a") (get (car r-lo) "b"))
+                     (fx= (cdr r-lo-sc) 2)
+                     (not (fx= (get (car r-lo-sc) "a") (get (car r-lo-sc) "b")))))
+         ;; Above threshold (work = 3 + 1025^2 = 1050628 > 2^20): assign-slots MUST dispatch to linear scan.
+         (h1025 (xa-be-wasm-st-names "h" 0 1025 nil))
+         (hi-ac (put gap-ac 4 h1025))
+         (r-hi (xa-be-wasm-assign-slots (map-keys hi-ac) hi-ac (map) 0))
+         (sl-hi (car r-hi))
+         (ok-hi (and (fx= (cdr r-hi) 1025)
+                     (not (fx= (get sl-hi "a") (get sl-hi "b")))
+                     (xa-be-wasm-st-distinct-p h1025 sl-hi 0 (map))))
+         ;; Scale guard via assign-slots: S=600, V=350 long + 600 short (work = 73.9M > 2^20) -> K=351,
+         ;; ALL 350 long vars have exclusive `mult == 1`, and runtime < 250 ms.
+         (longs (xa-be-wasm-st-names "l" 0 350 nil))
+         (sc-ac (xa-be-wasm-st-scale-ac 0 600 longs (map)))
+         (t0 (sys-time-ns))
+         (r-sc (xa-be-wasm-assign-slots (map-keys sc-ac) sc-ac (map) 0))
+         (dt-sc-ms (/ (- (sys-time-ns) t0) 1000000))
+         (sc-mu (xa-be-wasm-slot-mult (map-keys (car r-sc)) (car r-sc) (map)))
+         (ok-sc (and (fx= (cdr r-sc) 351)
+                     (xa-be-wasm-st-all-excl-p longs (car r-sc) sc-mu)
+                     (xa-be-wasm-st-distinct-p (get sc-ac 1) (car r-sc) 0 (map))
+                     (xa-be-wasm-st-distinct-p (get sc-ac 300) (car r-sc) 0 (map))
+                     (xa-be-wasm-st-distinct-p (get sc-ac 600) (car r-sc) 0 (map))
+                     (< dt-sc-ms 250))))
+    (list ok-bnd ok-lo ok-hi ok-sc dt-sc-ms)))
+
+;; CLI self-test (`--call xa-be-wasm-linear-alloc-cf-selftest-cli`) verifying direct O(M + S log S + V log V)
+;; shadow-slot linear-scan allocation, skew-heap subtree retention (M07), hybrid <=/> 2^20 threshold dispatch,
+;; O(N) reverse-indexed copy forwarding including multi-copy invalidation (M13), and O(min(|a|,|b|)) set-union.
+(def xa-be-wasm-linear-alloc-cf-selftest-cli () !io
+  (let* ((sc-r (xa-be-wasm-st-scan-checks))
+         (ok-ov (nth 0 sc-r))
+         (ok-mh (nth 1 sc-r))
+         (ok-pa (nth 2 sc-r))
+         (ok-sh (nth 3 sc-r))
+         (hy-r (xa-be-wasm-st-hybrid-checks))
+         (ok-bnd (nth 0 hy-r))
+         (ok-lo (nth 1 hy-r))
+         (ok-hi (nth 2 hy-r))
+         (ok-sc (nth 3 hy-r))
+         (dt-sc-ms (nth 4 hy-r))
+         ;; 5. Copy-forwarding soundness: stale rev entry must NOT kill active copy; src/dst write, multi-copy,
+         ;; and barrier MUST kill.
+         ;; 5a: d(3):=u(1); d(3):=w(2); u(1):=42; get d(3) -> last get must become get 2 (still forwarded to w).
+         (cf-a (xa-be-wasm-peep-copy-fwd '(32 1 33 3 32 2 33 3 66 42 33 1 32 3 11) 3))
+         (ok-cfa (equal cf-a '(32 1 33 3 32 2 33 3 66 42 33 1 32 2 11)))
+         ;; 5b: d(3):=u(1); u(1):=42; get d(3) -> last get must stay get 3 (killed by write to u).
+         (cf-b (xa-be-wasm-peep-copy-fwd '(32 1 33 3 66 42 33 1 32 3 11) 3))
+         (ok-cfb (equal cf-b '(32 1 33 3 66 42 33 1 32 3 11)))
+         ;; 5c: d(3):=u(1); d(3):=42; get d(3) -> last get must stay get 3 (killed by write to d).
+         (cf-c (xa-be-wasm-peep-copy-fwd '(32 1 33 3 66 42 33 3 32 3 11) 3))
+         (ok-cfc (equal cf-c '(32 1 33 3 66 42 33 3 32 3 11)))
+         ;; 5d: d(3):=u(1); br_if 0 (barrier); get d(3); u(1):=42 (so imm does not capture u) -> must stay get 3.
+         (cf-d (xa-be-wasm-peep-copy-fwd '(32 1 33 3 13 0 32 3 66 42 33 1 11) 3))
+         (ok-cfd (equal cf-d '(32 1 33 3 13 0 32 3 66 42 33 1 11)))
+         ;; 5e (M13 multi-copy invalidation): d3:=u1; d4:=u1; get d3; get d4; u1:=42; get d3; get d4
+         ;; -> pre-overwrite gets forward to 1; post-overwrite BOTH d3 and d4 MUST stay 3 and 4.
+         (cf-m1 (xa-be-wasm-peep-copy-fwd '(32 1 33 3 32 1 33 4 32 3 32 4 66 42 33 1 32 3 32 4 11) 3))
+         (ok-cfm1 (equal cf-m1 '(32 1 33 3 32 1 33 4 32 1 32 1 66 42 33 1 32 3 32 4 11)))
+         ;; 5f (M13 mixed stale+live rev list): d3:=u1; d4:=u1; d4:=w2; u1:=42; get d3; get d4
+         ;; -> d3 MUST be killed (stays 3) while d4 (rebound to 2) MUST still forward to 2.
+         (cf-m2 (xa-be-wasm-peep-copy-fwd '(32 1 33 3 32 1 33 4 32 2 33 4 66 42 33 1 32 3 32 4 11) 3))
+         (ok-cfm2 (equal cf-m2 '(32 1 33 3 32 1 33 4 32 2 33 4 66 42 33 1 32 3 32 2 11)))
+         ;; 5g: Scale guard on xa-be-wasm-peep-copy-fwd: 3000 live copies + 3000 independent writes in < 250 ms.
+         (cf-wide (xa-be-wasm-st-cf-wide 0 3000 nil))
+         (t1 (sys-time-ns))
+         (cf-wout (xa-be-wasm-peep-copy-fwd cf-wide 1))
+         (dt-cf-ms (/ (- (sys-time-ns) t1) 1000000))
+         (ok-cfw (and (pairp cf-wout) (< dt-cf-ms 250)))
+         ;; 6. Set-union (empty, small-left, small-right) and live-sweep fixpoint exactness.
+         (m-sm (put (map) "a" t))
+         (m-lg (put (put (put (map) "b" t) "c" t) "d" t))
+         (u1 (xa-be-wasm-set-union (map) m-lg))
+         (u2 (xa-be-wasm-set-union m-lg (map)))
+         (u3 (xa-be-wasm-set-union m-sm m-lg))
+         (u4 (xa-be-wasm-set-union m-lg m-sm))
+         (ok-su (and (fx= (map-len u1) 3) (fx= (map-len u2) 3)
+                     (fx= (map-len u3) 4) (fx= (map-len u4) 4)
+                     (not (null (get u3 "a"))) (not (null (get u3 "d")))
+                     (not (null (get u4 "a"))) (not (null (get u4 "d")))))
+         ;; 3-block loop: blk0 -> blk1 (gen {x}, kill {}), blk1 -> blk1, blk2 (gen {y}, kill {z}).
+         (infos (->> (map)
+                  (xa-be-wasm-mput 0 (list (list 1) (map) (put (map) "x" t)))
+                  (xa-be-wasm-mput 1 (list (list 1 2) (put (map) "x" t) (map)))
+                  (xa-be-wasm-mput 2 (list nil (put (map) "y" t) (put (map) "z" t)))))
+         (li (xa-be-wasm-live-fix infos (map) 3))
+         (ok-li (and (fx= (map-len (get li 0)) 1) (not (null (get (get li 0) "y"))) (null (get (get li 0) "x"))
+                     (fx= (map-len (get li 1)) 2) (not (null (get (get li 1) "x"))) (not (null (get (get li 1) "y")))
+                     (fx= (map-len (get li 2)) 1) (not (null (get (get li 2) "y")))))
+         (ok (and ok-ov ok-mh ok-pa ok-sh ok-bnd ok-lo ok-hi ok-sc
+                  ok-cfa ok-cfb ok-cfc ok-cfd ok-cfm1 ok-cfm2 ok-cfw ok-su ok-li)))
+    (if ok
+      (progn
+        (print (cat "[PASS] xa-be-wasm-linear-alloc-cf-selftest-cli (slot-ms=" (str dt-sc-ms) " cf-ms=" (str dt-cf-ms) ")"))
+        0)
+      (progn
+        (print (cat "[FAIL] xa-be-wasm-linear-alloc-cf-selftest-cli ov=" (str ok-ov)
+                    " mh=" (str ok-mh) " pa=" (str ok-pa) " sh=" (str ok-sh)
+                    " bnd=" (str ok-bnd) " lo=" (str ok-lo) " hi=" (str ok-hi) " sc=" (str ok-sc)
+                    " cfa=" (str ok-cfa) " cfb=" (str ok-cfb) " cfc=" (str ok-cfc) " cfd=" (str ok-cfd)
+                    " cfm1=" (str ok-cfm1) " cfm2=" (str ok-cfm2) " cfw=" (str ok-cfw)
+                    " su=" (str ok-su) " li=" (str ok-li)
+                    " slot-ms=" (str dt-sc-ms) " cf-ms=" (str dt-cf-ms)))
+        1))))
