@@ -262,6 +262,7 @@ func xaAirRtCompactElfAltsExt(_ uRefs: Any?, _ uAll: Any?, _ extraRoots: Any?, _
             return xaAppendFast(
                 [
                     ("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"),
+                    ("rt_w1s_acr_arena_unspill", "rt_lib_stop_threads_nopar"),
                     ("rt_w2p_poa_drop", "rt_lib_stop_threads_nopar"),
                     ("rt_w2p_sbin_drop", "rt_w1s_los_drop"),
                     ("rt_w2p_sbin_release_all_tc", "rt_w1s_los_release_all_tc"),
@@ -280,7 +281,25 @@ func xaAirRtCompactElfAltsExt(_ uRefs: Any?, _ uAll: Any?, _ extraRoots: Any?, _
             return (("rt_apply_list", "rt_apply_list_plain"), a1)
         }
     }())
-    let a3 = (daemonP != nil ? a2 : (("rt_cli_run_comp_daemon", "rt_cli_no_comp_daemon"), (("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"), (("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"), (("rt_w1s_helper_reap", "rt_pal_futex_table_destroy"), a2)))))
+    let a3 = ({
+        if daemonP != nil {
+            return a2
+        } else {
+            return xaAppendFast(
+                [
+                    ("rt_cli_run_comp_daemon", "rt_cli_no_comp_daemon"),
+                    ("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"),
+                    ("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"),
+                    ("rt_w1s_helper_reap", "rt_pal_futex_table_destroy"),
+                    ("rt_w1s_prefault_nursery", "rt_freeze_noop"),
+                    ("rt_w1s_prefault_init", "rt_aot_jit_unwind"),
+                    ("rt_w1s_nursery_grow_pf", "rt_aot_jit_unwind"),
+                    ("rt_w1s_exit_detach", "rt_freeze_noop")
+                ],
+                a2
+            )
+        }
+    }())
     let a3b = ((cmod != nil && xaCmodXcmprof(cmod) == nil) ? (("rt_print_profile", "rt_print_profile_empty"), a3) : a3)
     let a3c = (cloP != nil ? a3b : (("rt_err_arity_clo", "rt_err_arity"), a3b))
     let a3c1 = ({
@@ -420,7 +439,16 @@ func xaAirRtCompactObjAltsExt(_ uRefs: Any?, _ extraRoots: Any?, _ libP: Any?, _
         xaAirRtStandaloneJitAlts(),
         xaAppendFast(
             xaAirRtNonjitSbAlts(),
-            [("rt_ffi_sb_cap_val", "rt_err_type"), ("rt_ffi_sb_cap_i64", "rt_err_type")]
+            [
+                ("rt_ffi_sb_cap_val", "rt_err_type"),
+                ("rt_ffi_sb_cap_i64", "rt_err_type"),
+                ("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"),
+                ("rt_w1s_helper_reap", "rt_aot_jit_unwind"),
+                ("rt_w1s_prefault_nursery", "rt_freeze_noop"),
+                ("rt_w1s_prefault_init", "rt_aot_jit_unwind"),
+                ("rt_w1s_nursery_grow_pf", "rt_aot_jit_unwind"),
+                ("rt_w1s_exit_detach", "rt_freeze_noop")
+            ]
         )
     ))
     let a1a = ({
@@ -439,18 +467,21 @@ func xaAirRtCompactObjAltsExt(_ uRefs: Any?, _ extraRoots: Any?, _ libP: Any?, _
             )
         }
     }())
+    let daemonObjP = (!(libP != nil) &&
+        cmod != nil &&
+        (xaAirRtInListP("xa-daemon-prefix", xaCmodXcmfunord(cmod))) != nil &&
+        (xaAirRtInListP("xa-daemon-compile", xaCmodXcmfunord(cmod))) != nil)
+    let a1b = (daemonObjP != nil ? a1a : (("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"), a1a))
     let a1 = ({
         if !(libP != nil) {
-            return a1a
+            return a1b
         } else {
             return xaAppendFast(
                 [
-                    ("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"),
-                    ("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"),
                     ("rt_w1s_env_flag1", "rt_lib_stop_threads_nopar"),
                     ("rt_w1s_env_old_va_cap", "rt_lib_stop_threads_nopar")
                 ],
-                a1a
+                a1b
             )
         }
     }())
