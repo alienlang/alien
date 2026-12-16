@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 187 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 189 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -527,6 +527,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_word_u64_lookup(auto x_op, auto st);
 [[nodiscard]] AlVal xa_word_u64_lookup_canon(auto x_op, auto st);
 [[nodiscard]] AlVal xa_word_u64_has_call_insts(auto insts, auto i, auto n);
+[[nodiscard]] AlVal xa_word_u64_has_cons_insts(auto insts, auto i, auto n);
 [[nodiscard]] AlVal xa_word_u64_peel_clean_insts(auto insts, auto i, auto n);
 [[nodiscard]] AlVal xa_word_u64_peel_term_edges(auto ops, auto target, auto acc);
 [[nodiscard]] AlVal xa_word_u64_peel_sfx_free_p(auto ks, auto s);
@@ -4174,6 +4175,57 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// True when `blocks[b..nb-1]` contains a `call.rt` to a `u64` builtin or an unboxable 64-bit consumer builtin.
+// local
+[[nodiscard]] AlVal xa_word_u64_has_cons_blks(auto blocks, auto b, auto nb) {
+  if (b >= nb) {
+    return nullptr;
+  } else if (al_truthy(xa_word_u64_has_cons_insts(
+    xa_air_blk_insts(al_vec_ref(blocks, b)),
+    int64_t{0},
+    al_len(xa_air_blk_insts(al_vec_ref(blocks, b)))
+  ))) {
+    return true;
+  } else {
+    return xa_word_u64_has_cons_blks(blocks, al_fx_add(b, int64_t{1}), nb);
+  }
+}
+
+/// True when `insts[i..n-1]` contains a `call.rt` to a `u64` builtin or an unboxable 64-bit consumer builtin.
+// local
+[[nodiscard]] AlVal xa_word_u64_has_cons_insts(auto insts, auto i, auto n) {
+  if (i >= n) {
+    return nullptr;
+  } else {
+    const auto ins = al_vec_ref(insts, i);
+    const auto op = al_str(xa_air_inst_op(ins));
+    const auto args = xa_air_inst_args(ins);
+    if (al_equal(op, "call.rt") &&
+      al_is_pair(args) &&
+      al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-sym")) &&
+      al_truthy([&]() -> AlVal {
+        const auto cn = al_str(xa_air_v_op_arg1(al_head(args)));
+        return al_or(
+          xa_word_u64_rt_p(cn),
+          [&]() -> AlVal {
+            return al_or(
+              xa_word_rt_bitop_p(cn),
+              [&]() -> AlVal {
+                return (al_equal(cn, "rt_fbip_i64_vec_set") ||
+                  al_equal(cn, "rt_fbip_strbuf_push_u64") ||
+                  al_equal(cn, "rt_b_bits_to_f64"));
+              }
+            );
+          }
+        );
+      }())) {
+      return true;
+    } else {
+      return xa_word_u64_has_cons_insts(insts, al_fx_add(i, int64_t{1}), n);
+    }
+  }
+}
+
 /// True when `fn`'s blocks are free of handlers, regions, `h.case` and `wproof` attributes so peeling is sound.
 [[nodiscard]] AlVal xa_word_u64_peel_clean_blks(auto blocks, auto b, auto nb) {
   if (b >= nb) {
@@ -5941,7 +5993,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Analyze one AIR-H function for `u64` block-parameter unboxing and producer box elision; installs `elide-u64`
 /// and `u64map` seed on `st` and returns `(up . st1)` where `up` is `(uconv bpm umat)` or nil.
 [[nodiscard]] AlVal xa_word_u64_init(auto blocks, auto nb, auto blkidx, auto escan, auto kmap, auto subst, auto valtbl, auto dkmap, auto has_reg, auto fp_conv, auto st) {
-  if (!(al_truthy(xa_word_u64_has_call_blks(blocks, int64_t{0}, nb)))) {
+  if (!(al_truthy(xa_word_u64_has_cons_blks(blocks, int64_t{0}, nb)))) {
     return al_cons(nullptr, st);
   } else {
     const auto pi = xa_word_u64_scan_prods(
@@ -6459,9 +6511,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when `rt_b_u64_*` binary op `lop` on raw operands `oa`, `ob` provably yields a result in `[0, 2^60 - 1]`.
-[[nodiscard]] AlVal xa_word_u64_bin_fixsafe_p(auto lop, [[maybe_unused]] auto oa, auto ob) {
+[[nodiscard]] AlVal xa_word_u64_bin_fixsafe_p(auto lop, auto oa, auto ob) {
   if (al_equal(lop, "l.and") && al_eq(xa_air_v_op_tag(ob), al_sym("imm-i"))) {
     const auto m = xa_air_v_op_arg1(ob);
+    return ((m >= int64_t{0}) && (m < int64_t{1152921504606846976LL}));
+  } else if (al_equal(lop, "l.and") && al_eq(xa_air_v_op_tag(oa), al_sym("imm-i"))) {
+    const auto m = xa_air_v_op_arg1(oa);
     return ((m >= int64_t{0}) && (m < int64_t{1152921504606846976LL}));
   } else if (al_equal(lop, "l.shr") && al_eq(xa_air_v_op_tag(ob), al_sym("imm-i"))) {
     const auto k = al_mod(xa_air_v_op_arg1(ob), int64_t{64});

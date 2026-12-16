@@ -5835,7 +5835,7 @@ func xaAirM4bOptLFnPre(fn0 any) any {
 		f2a := func() any { if alTruthy(cyc) { return xaAirOptLHoistImm64Fn(xaAirOptLUnrollScanFn(f2)) }; return f2 }()
 		return xaAirOptLCseImm64Fn(f2a)
 	} else {
-		fa1 := func() any { if ((pm & 260) == 0) { return f00 }; return xaAirOptLBswapFn(f00) }()
+		fa1 := xaAirOptKbLo32Fn(func() any { if ((pm & 260) == 0) { return f00 }; return xaAirOptLBswapFn(f00) }())
 		fa2 := xaAirOptLicmSinkFn(fa1)
 		fa3 := xaAirOptLUnswitchFn(fa2)
 		fa4 := func() any { if (alEq(fa3, f00) && (((pm & 8) == 0) || ((pm & 128) == 0))) { return fa3 }; return xaAirOptLStrBypassFn(fa3) }()
@@ -5855,14 +5855,14 @@ func xaAirM4bOptLFnPre(fn0 any) any {
 			}
 		}()
 		if alTruthy(xaAirVHasAttrP(xaAirFnAttrs(f2), "opt-size")) {
-			f4 := xaAirOptLO2PostPre(xaAirOptLO2Pre(f2))
+			f4 := xaAirOptKbLo32Fn(xaAirOptLO2PostPre(xaAirOptLO2Pre(f2)))
 			return xaAirOptLCseImm64Fn(func() any { if alTruthy(cyc) { return xaAirOptLHoistImm64Fn(f4) }; return f4 }())
 		} else if alTruthy(cyc) {
-			return xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptLO2PostPre(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2)))))))
+			return xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptKbLo32Fn(xaAirOptLO2PostPre(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2))))))))
 		} else {
 			f2p := func() any { if (alEq(f2, f00) && ((pm & 40) == 0)) { return f2 }; return xaAirOptLO2Pre(f2) }()
 			f2b := func() any { if (alEq(f2p, f00) && ((pm & 8) == 0)) { return f2p }; return xaAirOptBwFn(f2p) }()
-			return xaAirOptLCseImm64Fn(xaAirOptLO2PostPre(f2b))
+			return xaAirOptLCseImm64Fn(xaAirOptKbLo32Fn(xaAirOptLO2PostPre(f2b)))
 		}
 	}
 }
@@ -5922,7 +5922,7 @@ func xaAirM4bOptLFnPostRo(fn any, roFns any) any {
 			q14 := xaAirOptR2PostDomFn(q13)
 			q15 := xaAirOptR1SinkBrFn(q14)
 			q16 := func() any { if (alEq(q15, q6) && ((qm & 16) == 0)) { return q15 }; return xaAirOptR1Load2WinFn(q15) }()
-			q17 := func() any { if (alEq(q15, q14) && alEq(q16, q15)) { return q16 }; return xaAirOptR1SinkBrFn(q16) }()
+			q17 := xaAirOptKbLo32Fn(func() any { if (alEq(q15, q14) && alEq(q16, q15)) { return q16 }; return xaAirOptR1SinkBrFn(q16) }())
 			q17b := func() any {
 				fa := xaAirFnAttrs(q17)
 				if ((!alTruthy(cyc)) ||

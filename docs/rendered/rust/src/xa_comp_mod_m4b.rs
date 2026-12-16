@@ -4993,7 +4993,7 @@ pub fn xa_air_m4b_opt_l_fn_pre(fn0: Val) -> Val {
         };
         xa_air_opt_l_cse_imm64_fn(f2a)
     } else {
-        let fa1 = (if ((pm & 260) == 0) { f00 } else { xa_air_opt_l_bswap_fn(f00) });
+        let fa1 = xa_air_opt_kb_lo32_fn((if ((pm & 260) == 0) { f00 } else { xa_air_opt_l_bswap_fn(f00) }));
         let fa2 = xa_air_opt_licm_sink_fn(fa1);
         let fa3 = xa_air_opt_l_unswitch_fn(fa2);
         let fa4 = if (al_eq(fa3, f00) && (((pm & 8) == 0) || ((pm & 128) == 0))) {
@@ -5015,14 +5015,14 @@ pub fn xa_air_m4b_opt_l_fn_pre(fn0: Val) -> Val {
             f1
         };
         if al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(f2), "opt-size"))) {
-            let f4 = xa_air_opt_l_o2_post_pre(xa_air_opt_l_o2_pre(f2));
+            let f4 = xa_air_opt_kb_lo32_fn(xa_air_opt_l_o2_post_pre(xa_air_opt_l_o2_pre(f2)));
             xa_air_opt_l_cse_imm64_fn((if al_truthy(&(cyc)) { xa_air_opt_l_hoist_imm64_fn(f4) } else { f4 }))
         } else if al_truthy(&(cyc)) {
-            xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_l_o2_post_pre(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(f2)))))))
+            xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_kb_lo32_fn(xa_air_opt_l_o2_post_pre(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(f2))))))))
         } else {
             let f2p = (if (al_eq(f2, f00) && ((pm & 40) == 0)) { f2 } else { xa_air_opt_l_o2_pre(f2) });
             let f2b = (if (al_eq(f2p, f00) && ((pm & 8) == 0)) { f2p } else { xa_air_opt_bw_fn(f2p) });
-            xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_o2_post_pre(f2b))
+            xa_air_opt_l_cse_imm64_fn(xa_air_opt_kb_lo32_fn(xa_air_opt_l_o2_post_pre(f2b)))
         }
     }
 }
@@ -5092,7 +5092,7 @@ pub fn xa_air_m4b_opt_l_fn_post_ro(fn_: Val, ro_fns: Val) -> Val {
             let q14 = xa_air_opt_r2_post_dom_fn(q13);
             let q15 = xa_air_opt_r1_sink_br_fn(q14);
             let q16 = (if (al_eq(q15, q6) && ((qm & 16) == 0)) { q15 } else { xa_air_opt_r1_load2_win_fn(q15) });
-            let q17 = (if (al_eq(q15, q14) && al_eq(q16, q15)) { q16 } else { xa_air_opt_r1_sink_br_fn(q16) });
+            let q17 = xa_air_opt_kb_lo32_fn((if (al_eq(q15, q14) && al_eq(q16, q15)) { q16 } else { xa_air_opt_r1_sink_br_fn(q16) }));
             let q17b = {
                 let fa = xa_air_fn_attrs(q17);
                 if ((!al_truthy(&(cyc))) ||

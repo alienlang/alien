@@ -5093,7 +5093,7 @@ pub fn xa_air_opt_l_fn_post_ro(fn_: Val, ro_fns: Val) -> Val {
                 let f3b = (if al_eq(f3, f2b) { f3 } else { xa_air_opt_r1_sar3_fn(f3) });
                 let f4 = xa_air_opt_r1_sink_br_fn(xa_air_opt_r2_post_dom_fn(f3b));
                 let f5 = xa_air_opt_r1_load2_win_fn(f4);
-                let f6 = (if al_eq(f5, f4) { f5 } else { xa_air_opt_r1_sink_br_fn(f5) });
+                let f6 = xa_air_opt_kb_lo32_fn((if al_eq(f5, f4) { f5 } else { xa_air_opt_r1_sink_br_fn(f5) }));
                 let f7 = {
                     let fa = xa_air_fn_attrs(f6);
                     if (al_truthy(&(xa_air_v_has_attr_p(fa, "tgt-wasm"))) ||

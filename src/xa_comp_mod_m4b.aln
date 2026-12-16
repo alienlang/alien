@@ -2889,7 +2889,7 @@
                    (xa-air-opt-l-fn-core f1) f1))
              (f2a (if cyc (xa-air-opt-l-hoist-imm64-fn (xa-air-opt-l-unroll-scan-fn f2)) f2)))
         (xa-air-opt-l-cse-imm64-fn f2a))
-      (let* ((fa1 (if (fx= (fxand pm 260) 0) f00 (xa-air-opt-l-bswap-fn f00)))
+      (let* ((fa1 (xa-air-opt-kb-lo32-fn (if (fx= (fxand pm 260) 0) f00 (xa-air-opt-l-bswap-fn f00))))
              ;; Box sinking keys on the AIR-L box triple (`l.alloc`, `l.store f64`, `l.tag`), whose payload may be an
              ;; `l.load`, an `l.bitcast` constant, a conversion or a raw f64 param: never gate it on bit 32.
              (fa2 (xa-air-opt-licm-sink-fn fa1))
@@ -2905,15 +2905,15 @@
                    (xa-air-opt-l-fn-core f1) f1)))
         (cond
           ((xa-air-v-has-attr-p (xa-air-fn-attrs f2) "opt-size")
-           (let ((f4 (xa-air-opt-l-o2-post-pre (xa-air-opt-l-o2-pre f2))))
+           (let ((f4 (xa-air-opt-kb-lo32-fn (xa-air-opt-l-o2-post-pre (xa-air-opt-l-o2-pre f2)))))
              (xa-air-opt-l-cse-imm64-fn (if cyc (xa-air-opt-l-hoist-imm64-fn f4) f4))))
           (cyc
            (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn
-             (xa-air-opt-l-o2-post-pre (xa-air-opt-bw-fn (xa-air-opt-loop-fn (xa-air-opt-l-o2-pre (xa-air-opt-l-unroll-scan-fn f2))))))))
+             (xa-air-opt-kb-lo32-fn (xa-air-opt-l-o2-post-pre (xa-air-opt-bw-fn (xa-air-opt-loop-fn (xa-air-opt-l-o2-pre (xa-air-opt-l-unroll-scan-fn f2)))))))))
           (t
            (let* ((f2p (if (and (eq f2 f00) (fx= (fxand pm 40) 0)) f2 (xa-air-opt-l-o2-pre f2)))
                   (f2b (if (and (eq f2p f00) (fx= (fxand pm 8) 0)) f2p (xa-air-opt-bw-fn f2p))))
-             (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-o2-post-pre f2b)))))))))
+             (xa-air-opt-l-cse-imm64-fn (xa-air-opt-kb-lo32-fn (xa-air-opt-l-o2-post-pre f2b))))))))))
 
 ;; Prescanned bit-identical M4b twin of `xa-air-opt-l-fn-post-ro`: skips provably no-op DAG `uiv2` rollback loops
 ;; (`c-base == 0`), `-O1`-only skips, and idempotent `r1-sar3` / `r1-sink-br` re-runs.
@@ -2957,7 +2957,7 @@
                  (q14 (xa-air-opt-r2-post-dom-fn q13))
                  (q15 (xa-air-opt-r1-sink-br-fn q14))
                  (q16 (if (and (eq q15 q6) (fx= (fxand qm 16) 0)) q15 (xa-air-opt-r1-load2-win-fn q15)))
-                 (q17 (if (and (eq q15 q14) (eq q16 q15)) q16 (xa-air-opt-r1-sink-br-fn q16)))
+                 (q17 (xa-air-opt-kb-lo32-fn (if (and (eq q15 q14) (eq q16 q15)) q16 (xa-air-opt-r1-sink-br-fn q16))))
                  (q17b (let ((fa (xa-air-fn-attrs q17)))
                          (if (or (not cyc) (xa-air-v-has-attr-p fa "tgt-wasm") (xa-air-v-has-attr-p fa "opt-size"))
                            q17 (xa-air-opt-l-hoist-imm64-fn q17))))

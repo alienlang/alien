@@ -4350,7 +4350,7 @@ def xa_air_opt_l_fn_post_ro(fn, ro_fns):
                                                                                             else xa_air_opt_l_hoist_imm64_fn(f6)
                                                                                         )
                                                                                 )(xa_air_fn_attrs(f6)))
-                                                                    )((f5 if al_eq(f5, f4) else xa_air_opt_r1_sink_br_fn(f5)))
+                                                                    )(xa_air_opt_kb_lo32_fn((f5 if al_eq(f5, f4) else xa_air_opt_r1_sink_br_fn(f5))))
                                                             )(xa_air_opt_r1_load2_win_fn(f4))
                                                     )(xa_air_opt_r1_sink_br_fn(xa_air_opt_r2_post_dom_fn(f3b)))
                                             )((f3 if al_eq(f3, f2b) else xa_air_opt_r1_sar3_fn(f3)))
