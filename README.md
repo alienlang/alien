@@ -10,7 +10,7 @@
 
 **Our mission is to unlock unparalleled performance and efficiency across the software ecosystem while improving verifiability and trust.**
 
-Alien is one pure, native, formally verifiable language across systems, databases, web, mobile, browser, ML, analytics, and operating systems.
+Alien is one pure, native, formally verifiable language across systems, databases, web, mobile, games, browser, ML, analytics, and operating systems.
 Its simple syntax lets AI agents write succinct, fast-compiling code without sacrificing readability for human reviewers, who can read Alien code rendered in their favorite syntax (see [examples](docs/rendered)).
 Its immutable defaults enable automatic extraction of [Lean](https://lean-lang.org/)-style contracts to machine-check memory safety, races, overflow, injection, and invariants across **every input** with zero unproven gaps.
 
