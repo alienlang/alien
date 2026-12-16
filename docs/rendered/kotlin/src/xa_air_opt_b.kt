@@ -442,8 +442,11 @@ fun xaAirOptLFmmDef(insts: Any?, i: Long, c: Any?): Any? {
     } else {
         val ins = insts[i.toInt()]
         val ds = xaAirInstDsts(ins)
-        if (pairp(ds) && ds.first.first.toString() == c.toString()) {
-            if (xaAirInstOp(ins).toString() == "l.fcmp") {
+        val d0 = if (pairp(ds)) ds.first.first else null
+        if (d0 != null &&
+            (if (stringp(d0)) d0 else d0.toString()) == (if (stringp(c)) c else c.toString())) {
+            val op = xaAirInstOp(ins)
+            if ((if (stringp(op)) op else op.toString()) == "l.fcmp") {
                 return ins
             } else {
                 return null
@@ -1280,24 +1283,24 @@ fun xaAirOptLFmmMemCarriedP(blocks: Any?, blkidx: Any?, valtbl: Any?, dst: Any?,
 fun xaAirOptLFmmMatch(blk: Any?, blocks: Any?, blkidx: Any?, valtbl: Any?): Any? {
     val term = xaAirBlkTerm(blk)
     val targs = if (term != null && xaAirTermOp(term).toString() == "br") xaAirTermArgs(term) else null
-    val shp = run {
+    val insts = run {
         if (pairp(targs) &&
             xaListLen(targs) == 3L &&
             xaAirVOpTag(nth(0L, targs)) == "var" &&
             xaAirVOpTag(nth(1L, targs)) == "blk-ref" &&
             xaAirVOpTag(nth(2L, targs)) == "blk-ref") {
-            xaAirOptLFmmShape(nth(1L, targs), nth(2L, targs), term, blocks, blkidx)
+            xaAirBlkInsts(blk)
         } else {
             null
         }
     }
-    val insts = xaAirBlkInsts(blk)
-    val ci = if (shp == null) null else xaAirOptLFmmDef(insts, insts.size - 1L, xaAirVOpArg1(nth(0L, targs)))
+    val ci = if (insts == null) null else xaAirOptLFmmDef(insts, insts.size - 1L, xaAirVOpArg1(nth(0L, targs)))
     val cargs = if (ci == null) null else xaAirInstArgs(ci)
     val pred = if (ci == null || !(xaListLen(cargs) == 3L)) null else xaAirOptLFmmPred(cargs)
-    val tv = if (pred == null) null else xaAirOptLFmmAt(nth(3L, shp), nth(5L, shp))
-    val fv = if (pred == null) null else xaAirOptLFmmAt(nth(4L, shp), nth(5L, shp))
-    if (pred != null &&
+    val shp = if (pred == null) null else xaAirOptLFmmShape(nth(1L, targs), nth(2L, targs), term, blocks, blkidx)
+    val tv = if (shp == null) null else xaAirOptLFmmAt(nth(3L, shp), nth(5L, shp))
+    val fv = if (shp == null) null else xaAirOptLFmmAt(nth(4L, shp), nth(5L, shp))
+    if (shp != null &&
         xaAirVOpTag(tv) == "var" &&
         xaAirVOpTag(fv) == "var" &&
         (xaAirVTypeIsP(xaAirVOpType(tv, valtbl), "f64")) != null &&
@@ -1372,17 +1375,27 @@ fun xaAirOptLFmmFresh(n: Long, valtbl: Any?, blkidx: Any?): Any? {
     }
 }
 
-// Rewrites every fusable block from index `b` on: `(blocks-in-order . changed)`.
+// Rewrites every fusable block from index `b` on: `(blocks-in-order . changed)` (zero-alloc when unchanged).
 fun xaAirOptLFmmScan(blocks: Any?, b: Long, nb: Long, valtbl: Any?, blkidx: Any?, n: Long, acc: Any?, changed: Any?): Any? {
     if (b >= nb) {
-        return Pair(reverse(acc), changed)
+        return Pair(if (changed != null) reverse(acc) else null, changed)
     } else {
         val blk = blocks[b.toInt()]
         val m = xaAirOptLFmmMatch(blk, blocks, blkidx, valtbl)
         if (m == null) {
-            return xaAirOptLFmmScan(blocks, b + 1L, nb, valtbl, blkidx, n, Pair(blk, acc), changed)
+            return xaAirOptLFmmScan(
+                blocks,
+                b + 1L,
+                nb,
+                valtbl,
+                blkidx,
+                n,
+                if (changed != null) Pair(blk, acc) else acc,
+                changed
+            )
         } else {
             val nr = xaAirOptLFmmFresh(n, valtbl, blkidx)
+            val pfx = if (changed != null) acc else xaAirOptCi64BlkPfx(blocks, 0L, b, null)
             return xaAirOptLFmmScan(
                 blocks,
                 b + 1L,
@@ -1390,7 +1403,7 @@ fun xaAirOptLFmmScan(blocks: Any?, b: Long, nb: Long, valtbl: Any?, blkidx: Any?
                 valtbl,
                 blkidx,
                 nr.second + 1L,
-                Pair(xaAirOptLFmmRewrite(blk, m, nr.first), acc),
+                Pair(xaAirOptLFmmRewrite(blk, m, nr.first), pfx),
                 true
             )
         }

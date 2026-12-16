@@ -1337,6 +1337,16 @@ template <typename V = AlVal>
     } else {
       return al_cat(fn_name, "@", al_str(idx), ": invalid vpblendd operand in op 276");
     }
+  } else if (op == int64_t{278}) {
+    if ((alen == int64_t{5}) &&
+      al_truthy(xav_reg_ok_p(xav_i1(ins))) &&
+      al_truthy(xav_reg_ok_p(xav_i2(ins))) &&
+      al_truthy(xav_reg_ok_p(xav_i3(ins))) &&
+      al_truthy(xav_reg_ok_p(xav_i4(ins)))) {
+      return std::nullopt;
+    } else {
+      return al_cat(fn_name, "@", al_str(idx), ": invalid vpblendvb operand in op 278");
+    }
   } else if ((alen == int64_t{4}) &&
     al_truthy(xav_reg_ok_p(xav_i1(ins))) &&
     al_truthy(xav_reg_ok_p(xav_i2(ins))) &&
@@ -1362,12 +1372,12 @@ template <typename V = AlVal>
     const auto alen = xav_list_len(ins);
     if ((!al_is_int(op)) ||
       (op < int64_t{0}) ||
-      (op > int64_t{276}) ||
+      (op > int64_t{278}) ||
       (op == int64_t{146}) ||
       (op == int64_t{147}) ||
       (op == int64_t{149}) ||
       (op == int64_t{182})) {
-      return al_cat(fn_name, "@", al_str(idx), ": MIR opcode out of range 0..276: ", al_str(op));
+      return al_cat(fn_name, "@", al_str(idx), ": MIR opcode out of range 0..278: ", al_str(op));
     } else {
       const auto xar_case_k = op;
       if (al_is_int(xar_case_k)) {
@@ -1483,6 +1493,7 @@ template <typename V = AlVal>
           case int64_t{268}:
           case int64_t{269}:
           case int64_t{273}:
+          case int64_t{277}:
           {
             if ((alen == int64_t{4}) &&
               al_truthy(xav_reg_ok_p(xav_i1(ins))) &&
@@ -1739,6 +1750,7 @@ template <typename V = AlVal>
           case int64_t{258}:
           case int64_t{270}:
           case int64_t{276}:
+          case int64_t{278}:
           {
             return xav_amir_check_avx2_lane(ins, fn_name, idx, op, alen);
           }
@@ -2073,8 +2085,8 @@ template <typename V = AlVal>
   }
 }
 
-/// True when `insts` contains any FMA3 (`110`, `125`, `161`, `162`, `175`, `176`, `215`, `216`), F16C (`225`, `226`),
-/// SSE4.1 (`262`), or AVX-512VL+DQ (`264`, `265`) opcode requiring CPU feature guard proof.
+/// True when `insts` contains any FMA3/AVX2 (`110`, `125`, `161`, `162`, `175`, `176`, `215`, `216`, `277`, `278`),
+/// F16C (`225`, `226`), SSE4.1 (`262`), or AVX-512VL+DQ (`264`, `265`) opcode requiring CPU feature guard proof.
 // local
 [[nodiscard]] bool xav_amir_has_fpx_op_p(std::vector<AlVal> insts) {
   if (al_list_empty(insts)) {
@@ -2093,7 +2105,9 @@ template <typename V = AlVal>
       (op == int64_t{226}) ||
       (op == int64_t{262}) ||
       (op == int64_t{264}) ||
-      (op == int64_t{265}));
+      (op == int64_t{265}) ||
+      (op == int64_t{277}) ||
+      (op == int64_t{278}));
   }())) {
     return true;
   } else {
@@ -2208,6 +2222,8 @@ template <typename V = AlVal>
     case int64_t{274}:
     case int64_t{275}:
     case int64_t{276}:
+    case int64_t{277}:
+    case int64_t{278}:
     {
       return true;
     }
@@ -2309,6 +2325,8 @@ template <typename V = AlVal>
     case int64_t{274}:
     case int64_t{275}:
     case int64_t{276}:
+    case int64_t{277}:
+    case int64_t{278}:
     {
       return true;
     }
@@ -2595,8 +2613,8 @@ template <typename V = AlVal>
   }
 }
 
-/// Scan `iv[i..n)` verifying that every FMA3 (`110/125/161/162/175/176/215/216`), F16C (`225/226`), SSE4.1 (`262`),
-/// and AVX-512VL+DQ (`264/265`) instruction is dominated by its flag guard.
+/// Scan `iv[i..n)` verifying that every FMA3/AVX2 (`110/125/161/162/175/176/215/216/277/278`), F16C (`225/226`),
+/// SSE4.1 (`262`), and AVX-512VL+DQ (`264/265`) instruction is dominated by its flag guard.
 // local
 [[nodiscard]] std::optional<std::string> xav_amir_fpx_check_sites(std::vector<AlVal> iv, std::vector<AlVal> states, int64_t i, int64_t n, std::string fn_name) {
   if (i >= n) {
@@ -2611,7 +2629,9 @@ template <typename V = AlVal>
         (op == int64_t{175}) ||
         (op == int64_t{176}) ||
         (op == int64_t{215}) ||
-        (op == int64_t{216})) {
+        (op == int64_t{216}) ||
+        (op == int64_t{277}) ||
+        (op == int64_t{278})) {
         return int64_t{1};
       } else if ((op == int64_t{225}) || (op == int64_t{226})) {
         return int64_t{2};
@@ -3590,7 +3610,7 @@ template <typename V = AlVal>
     }();
     if ((!al_is_int(op)) ||
       (op < int64_t{0}) ||
-      (op > int64_t{276}) ||
+      (op > int64_t{278}) ||
       (op == int64_t{146}) ||
       (op == int64_t{147}) ||
       (op == int64_t{149}) ||

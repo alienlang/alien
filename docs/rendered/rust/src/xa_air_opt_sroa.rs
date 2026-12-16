@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 297 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 299 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4434,6 +4434,34 @@ fn xa_air_bsw_scan_blks(blocks: Vec<Val>, b: i64, nb: i64, defs: Val, has_cand: 
     }
 }
 
+/// Zero-allocation 5-bit pair mask check in `insts[i..n)` (1=or/xor, 2=shl/shr, 4=zext, 8=sar/trunc, 16=bswap):
+/// `xa-air-opt-l-bswap-fn` can only rewrite when `(m & 3) == 3`, `(m & 12) == 12`, or `(m & 16) != 0`.
+// local
+fn xa_air_bsw_cand_insts(insts: Vec<Val>, i: i64, n: i64, m: i64) -> i64 {
+    if ((i >= n) || ((m & 3) == 3) || ((m & 12) == 12) || (!((m & 16) == 0))) {
+        m
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op = xa_air_bsw_op(ins);
+        let c2 = (if ((op.len() >= 4) && (al_at(op, 0) == 108)) { al_at(op, 2) } else { 0 });
+        let bit = (if ((c2 == 111) && (op == "l.or")) { 1 } else { (if ((c2 == 120) && (op == "l.xor")) { 1 } else { (if ((c2 == 115) && ((op == "l.shl") || (op == "l.shr"))) { 2 } else { (if ((c2 == 122) && (op == "l.zext")) { 4 } else { (if ((c2 == 115) && (op == "l.sar")) { 8 } else { (if ((c2 == 116) && (op == "l.trunc")) { 8 } else { (if ((c2 == 98) && (op == "l.bswap")) { 16 } else { 0 }) }) }) }) }) }) });
+        xa_air_bsw_cand_insts(insts, al_wrap((i + 1)), n, (m | bit))
+    }
+}
+
+/// Zero-allocation early-exit check across `blocks[b..nb)` before allocating the `defs` HAMT map.
+// local
+fn xa_air_bsw_cand_blks(blocks: Vec<Val>, b: i64, nb: i64, m: i64) -> bool {
+    if (((m & 3) == 3) || ((m & 12) == 12) || (!((m & 16) == 0))) {
+        true
+    } else if (b >= nb) {
+        None
+    } else {
+        let insts = xa_air_blk_insts(al_vec_ref(blocks, b));
+        xa_air_bsw_cand_blks(blocks, al_wrap((b + 1)), nb, xa_air_bsw_cand_insts(insts, 0, insts.len(), m))
+    }
+}
+
 /// Scan one block's instructions for `xa-air-bsw-scan-blks`.
 // local
 fn xa_air_bsw_scan_insts(insts: Vec<Val>, i: i64, n: i64, defs: Val, has_cand: Val) -> Val {
@@ -4448,7 +4476,10 @@ fn xa_air_bsw_scan_insts(insts: Vec<Val>, i: i64, n: i64, defs: Val, has_cand: V
         } else {
             (
                 (!d.is_none()) &&
-                ((op == "l.or") || ((op == "l.xor") || ((op == "l.trunc") || (op == "l.sar"))))
+                (
+                    (op == "l.or") ||
+                    ((op == "l.xor") || ((op == "l.trunc") || ((op == "l.sar") || (op == "l.bswap"))))
+                )
             )
         })
     }
@@ -4519,6 +4550,26 @@ fn xa_air_bsw_rw_insts(insts: Vec<Val>, i: i64, n: i64, defs: Val, valtbl: Val, 
             } else {
                 xa_air_bsw_rw_insts(insts, al_wrap((i + 1)), n, map_put(defs, d, ins), valtbl, nid, sub, cons(ins, acc), (if al_truthy(&(chg)) { chg } else { (!(al_eq(ins, ins0))) }))
             }
+        } else if ((!d.is_none()) &&
+            (op == "l.bswap") &&
+            xa_air_inst_facts(ins).is_none() &&
+            (xa_list_len(as_) == 1) &&
+            (!xa_air_vsum_var(head(as_)).is_none())) {
+            let bi = defs.get(xa_air_vsum_var(head(as_)));
+            let bty = if ((!bi.is_none()) && (xa_air_bsw_op(bi) == "l.bswap") && pairp(xa_air_inst_dsts(bi))) {
+                xa_air_v_param_type(head(xa_air_inst_dsts(bi))).to_string()
+            } else {
+                ""
+            };
+            let bas = (if (bty == dty) { xa_air_inst_args(bi) } else { None });
+            let xv = (if (pairp(bas) && tail(bas).is_none()) { xa_air_vsum_var(head(bas)) } else { None });
+            let xdi = (if xv.is_none() { None } else { defs.get(xv) });
+            let xty = (if xv.is_none() { "" } else { (if (!xdi.is_none()) { xa_air_v_param_type(head(xa_air_inst_dsts(xdi))).to_string() } else { (xa_air_v_op_type(vec![sym("var"), xv], valtbl)).to_string() }) });
+            if ((!xv.is_none()) && (xty == dty)) {
+                xa_air_bsw_rw_insts(insts, al_wrap((i + 1)), n, defs, valtbl, nid, map_put(sub, d, vec![sym("var"), xv]), acc, true)
+            } else {
+                xa_air_bsw_rw_insts(insts, al_wrap((i + 1)), n, map_put(defs, d, ins), valtbl, nid, sub, cons(ins, acc), (if al_truthy(&(chg)) { chg } else { (!(al_eq(ins, ins0))) }))
+            }
         } else {
             xa_air_bsw_rw_insts(insts, al_wrap((i + 1)), n, (if d.is_none() { defs } else { map_put(defs, d, ins) }), valtbl, nid, sub, cons(ins, acc), (if al_truthy(&(chg)) { chg } else { (!(al_eq(ins, ins0))) }))
         }
@@ -4572,7 +4623,7 @@ fn xa_air_bsw_rw_blks(blocks: Vec<Val>, b: i64, nb: i64, defs: Val, valtbl: Val,
 pub fn xa_air_opt_l_bswap_fn(fn_: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let nb = (if vecp(blocks) { blocks.len() } else { 0 });
-    if (nb == 0) {
+    if ((nb == 0) || (!(al_truthy(&(xa_air_bsw_cand_blks(blocks, 0, nb, 0)))))) {
         fn_
     } else {
         let sc = xa_air_bsw_scan_blks(blocks, 0, nb, HashMap::new(), None);

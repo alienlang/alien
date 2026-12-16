@@ -3746,8 +3746,8 @@ pub fn xa_be_x64_chk_one_inst(ins: Val, idx: Val, errs: Val) -> Val {
         let op = head(ins);
         if (!numberp(op)) {
             cons(concat("non-integer opcode at #", idx.to_string()), errs)
-        } else if ((op < 0) || (op > 276) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
-            cons(concat("opcode out of range 0..276 at #", idx.to_string()), errs)
+        } else if ((op < 0) || (op > 278) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
+            cons(concat("opcode out of range 0..278 at #", idx.to_string()), errs)
         } else if ((op == 191) || (op == 267)) {
             if (tail(ins).is_none() ||
                 (tail(tail(ins)).is_none() &&
@@ -4149,7 +4149,7 @@ pub fn xa_be_x64_chk_one_inst_ext(ins: Val, op: Val, idx: Val, errs: Val) -> Val
                 cons(concat("invalid 3-reg AVX operand at #", idx.to_string()), errs)
             }
         }
-        249 | 250 | 251 | 252 | 253 | 254 | 255 | 256 | 257 | 258 | 259 | 260 | 264 | 265 | 268 | 269 | 270 | 271 | 272 | 273 | 274 | 275 | 276 => {
+        249 | 250 | 251 | 252 | 253 | 254 | 255 | 256 | 257 | 258 | 259 | 260 | 264 | 265 | 268 | 269 | 270 | 271 | 272 | 273 | 274 | 275 | 276 | 277 | 278 => {
             if al_truthy(&(xa_be_x64_chk_avx2_int_ok(op, ins))) {
                 errs
             } else {

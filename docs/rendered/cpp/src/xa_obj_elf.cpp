@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 167 fns, 0 structs | 1 effectful]
+// [Alien pure view (cpp) | 169 fns, 0 structs | 1 effectful]
 
 #include <any>
 #include <cstddef>
@@ -353,6 +353,11 @@ template <typename T> inline bool al_is_f64(const T& x) {
   if constexpr (std::is_floating_point_v<D>) { (void)x; return true; }
   else if constexpr (requires { x.is_f64(); }) return x.is_f64();
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_f64(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_map(const T& x) {
+  if constexpr (requires { typename std::decay_t<T>::mapped_type; }) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_map(*x);
   else { (void)x; return false; }
 }
 template <typename T> inline int64_t al_int(const T& x) {
@@ -1546,6 +1551,29 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   return xa_obj_set_field(b, int64_t{18}, al_sym("ro-split-ok"), int64_t{0}, nullptr);
 }
 
+/// Attach optional compiler-proven dead inter-function alignment padding map `{entry_off -> pad_bytes}` (field 19).
+[[nodiscard]] AlVal xa_obj_set_pad_ends(auto b, auto pm) {
+  if (al_is_null(pm)) {
+    return b;
+  } else {
+    return xa_obj_set_field(b, int64_t{19}, pm, int64_t{0}, nullptr);
+  }
+}
+
+/// Return optional dead inter-function alignment padding map (field 19) of an ObjBundle, or nil.
+[[nodiscard]] AlVal xa_obj_b_pad_ends(auto b) {
+  if (xa_list_len(b) > int64_t{19}) {
+    const auto m = al_nth(int64_t{19}, b);
+    if (al_is_map(m)) {
+      return m;
+    } else {
+      return nullptr;
+    }
+  } else {
+    return nullptr;
+  }
+}
+
 /// Sum exact x86-64 `.data` payload bytes up to an explicit label/align terminator (op 0/50/51); unknown opcodes fail closed to 0.
 // local
 [[nodiscard]] AlVal xa_obj_x64_data_payload_sz(auto insts, auto acc) {
@@ -2714,7 +2742,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
             const auto trels1 = xa_obj_ro_remap_trels(trelocs, ro_set, nullptr);
             const auto drels1 = al_if(al_is_null(drelocs), [&]() { return nullptr; }, [&]() { return xa_obj_ro_remap_drels(drelocs, kept_ivs, al_len(kept_ivs), ro_set, nullptr); });
             const auto tail0 = xa_obj_bss_drop(bundle, int64_t{15});
-            const auto nb = xa_append_fast(
+            const auto nb0 = xa_append_fast(
               xa_obj_mk_bundle(
                 xa_obj_b_arch(bundle),
                 xa_obj_b_os(bundle),
@@ -2734,6 +2762,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
               ),
               al_if(al_is_pair(tail0), [&]() { return al_cons(al_head(tail0), al_if(al_is_pair(al_tail(tail0)), [&]() { return al_cons(al_head(al_tail(tail0)), al_if(al_is_pair(al_tail(al_tail(tail0))), [&]() { return al_list(al_head(al_tail(al_tail(tail0)))); }, [&]() { return nullptr; })); }, [&]() { return nullptr; })); }, [&]() { return nullptr; })
             );
+            const auto nb = xa_obj_set_pad_ends(nb0, xa_obj_b_pad_ends(bundle));
             return al_cons(ro_str, nb);
           }
         }

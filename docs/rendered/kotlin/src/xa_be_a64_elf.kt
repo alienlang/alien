@@ -3815,7 +3815,7 @@ private fun xaBeA64FnLayoutLoopExt(forms: Any?, pos: Any?, vbase: Any?, pending:
                     gtblIn
                 )
             }
-            (op == "align8" || op == "align16" || op == "align32") -> {
+            (op == "align8" || op == "align16" || op == "align16-pad" || op == "align32") -> {
                 val pad = xaBeA64AlignPad(
                     pos,
                     run {
@@ -3823,7 +3823,7 @@ private fun xaBeA64FnLayoutLoopExt(forms: Any?, pos: Any?, vbase: Any?, pending:
                             op == "align32" -> {
                                 32L
                             }
-                            op == "align16" -> {
+                            (op == "align16" || op == "align16-pad") -> {
                                 16L
                             }
                             else -> {
@@ -3960,7 +3960,7 @@ fun xaBeA64FnLayoutLoop(forms: Any?, pos: Any?, vbase: Any?, pending: Any?, ltbl
             op == "lbl" -> {
                 return xaBeA64FnLayoutLoop(forms.second, pos, vbase, Pair(nth(1L, form), pending), ltbl, fnGtbl, sdefs)
             }
-            (op == "align8" || op == "align16" || op == "align32") -> {
+            (op == "align8" || op == "align16" || op == "align16-pad" || op == "align32") -> {
                 val pad = xaBeA64AlignPad(
                     pos,
                     run {
@@ -3968,7 +3968,7 @@ fun xaBeA64FnLayoutLoop(forms: Any?, pos: Any?, vbase: Any?, pending: Any?, ltbl
                             op == "align32" -> {
                                 32L
                             }
-                            op == "align16" -> {
+                            (op == "align16" || op == "align16-pad") -> {
                                 16L
                             }
                             else -> {
@@ -4261,7 +4261,7 @@ private fun xaBeA64FnEncodeLoopEnv(forms: Any?, pos: Any?, fenv: Any?, acc: Any?
             "lbl" -> {
                 return xaBeA64FnEncodeLoopEnv(forms.second, pos, fenv, acc, rels, widx, venGtbl)
             }
-            "align8", "align16", "align32" -> {
+            "align8", "align16", "align16-pad", "align32" -> {
                 val pad = xaBeA64AlignPad(
                     pos,
                     run {
@@ -4269,7 +4269,7 @@ private fun xaBeA64FnEncodeLoopEnv(forms: Any?, pos: Any?, fenv: Any?, acc: Any?
                             op == "align32" -> {
                                 32L
                             }
-                            op == "align16" -> {
+                            (op == "align16" || op == "align16-pad") -> {
                                 16L
                             }
                             else -> {

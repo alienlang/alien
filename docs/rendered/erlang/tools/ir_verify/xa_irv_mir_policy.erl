@@ -613,6 +613,7 @@ xav_amir_rt_ffi_allow_p(Lbl) ->
                     (Lbl =:= "rt_ffi_cleanup_unwind") orelse
                     (Lbl =:= "rt_ffi_clear_last_err") orelse
                     (Lbl =:= "rt_ffi_copy_at") orelse
+                    (Lbl =:= "rt_ffi_crc32") orelse
                     (Lbl =:= "rt_ffi_crc32c") orelse
                     (Lbl =:= "rt_ffi_cstr_to_val"));
                 101 -> (Lbl =:= "rt_ffi_ext_bytes_wrap");
@@ -1868,11 +1869,14 @@ xav_amir_rt_arity_ffi(Nm) ->
                     true -> 0;
                     false -> case ((Nm =:= "rt_ffi_cleanup_unwind") orelse (Nm =:= "rt_ffi_cstr_to_val")) of
                         true -> 1;
-                        false -> case (Nm =:= "rt_ffi_crc32c") of
-                            true -> 2;
-                            false -> case (Nm =:= "rt_ffi_copy_at") of
-                                true -> 5;
-                                false -> -1
+                        false -> case (Nm =:= "rt_ffi_crc32") of
+                            true -> 3;
+                            false -> case (Nm =:= "rt_ffi_crc32c") of
+                                true -> 2;
+                                false -> case (Nm =:= "rt_ffi_copy_at") of
+                                    true -> 5;
+                                    false -> -1
+                                end
                             end
                         end
                     end

@@ -4967,6 +4967,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     const auto cb3 = xa_air_opt_loop_tag_bce_fh(cb3d, fh, nullptr);
     const auto dps = xa_air_sroa_param_vars(al_at_c<1>(dk), nullptr);
     const auto sp = xa_air_opt_loop_split(al_reverse(al_at_c<0>(ms)), al_at_c<2>(cr), nullptr);
+    const auto fbr = xa_air_opt_loop_fold_ffi_base(cb3, al_tail(sp), fcks, fn, fx, al_at_c<3>(cl));
     const auto tn = xa_air_opt_loop_fresh_blk(
       al_at_c<0>(dk),
       "_t",
@@ -4995,7 +4996,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       int64_t{-1},
       tn,
       nullptr,
-      xa_air_list_to_vec(al_tail(sp)),
+      xa_air_list_to_vec(al_tail(fbr)),
       xa_air_mk_term(
         "br",
         al_list(
@@ -5008,7 +5009,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
       ),
       al_if(al_is_null(wf), [&]() { return nullptr; }, [&]() { return al_list("lv-wdisp"); })
     );
-    return al_cons(xa_air_opt_loop_assemble(fn, fx, lp, rm, al_cons(d0, al_cons(d1, cb3)), al_at_c<0>(dk)), al_list(hn, fh));
+    return al_cons(xa_air_opt_loop_assemble(
+      fn,
+      fx,
+      lp,
+      rm,
+      al_cons(d0, al_cons(d1, al_head(fbr))),
+      al_at_c<0>(dk)
+    ), al_list(hn, fh));
   }
 }
 

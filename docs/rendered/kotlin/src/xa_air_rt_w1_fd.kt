@@ -2499,7 +2499,7 @@ private fun xaAirRtW1fPart02(): Any? {
             listOf(listOf("envp", "i64")),
             "->",
             listOf("i64"),
-            listOf("attrs", "noguard", "noinline", "x64-hw-leaf", "a64-media-hw"),
+            listOf("attrs", "noguard", "no-tc", "noinline", "x64-hw-leaf", "a64-media-hw"),
             listOf("ret", 1L)
         ),
         listOf(
@@ -2513,7 +2513,7 @@ private fun xaAirRtW1fPart02(): Any? {
             ),
             "->",
             listOf("i64"),
-            listOf("attrs", "noguard", "noinline", "x64-hw-leaf", "a64-media-hw"),
+            listOf("attrs", "noguard", "no-tc", "noinline", "x64-hw-leaf", "a64-media-hw"),
             listOf("ret", 0L)
         ),
         listOf(
@@ -2535,7 +2535,7 @@ private fun xaAirRtW1fPart02(): Any? {
 
 // Wave 1 fd/media/u8-vec AIR routine bundle part 3.
 private fun xaAirRtW1fPart03(): Any? {
-    return listOf(listOf("routine", "rt_w1f_media_hw_flags", null, "->", listOf("i64"), listOf("attrs", "noguard"), listOf(
+    return listOf(listOf("routine", "rt_w1f_media_hw_flags", null, "->", listOf("i64"), listOf("attrs", "noguard", "no-tc"), listOf(
         "impl",
         listOf("wasm32", listOf("ret", listOf("call", "rt_media_hw_probe", 0L))),
         listOf("windows", listOf("ret", 1L)),
@@ -2766,7 +2766,7 @@ private fun xaAirRtW1fPart03(): Any? {
         listOf(listOf("seed", "i64"), listOf("base", "i64"), listOf("len", "i64")),
         "->",
         listOf("i64"),
-        listOf("attrs", "noguard"),
+        listOf("attrs", "noguard", "no-tc"),
         listOf(
             "impl",
             listOf(
@@ -2959,7 +2959,7 @@ private fun xaAirRtW1fPart03(): Any? {
         listOf(listOf("seed", "i64"), listOf("base", "i64"), listOf("len", "i64"), listOf("f", "i64")),
         "->",
         listOf("i64"),
-        listOf("attrs", "noguard", "noinline"),
+        listOf("attrs", "noguard", "no-tc", "noinline"),
         listOf(
             "if",
             listOf("==", "f", 0L),
@@ -2995,7 +2995,7 @@ private fun xaAirRtW1fPart03(): Any? {
         listOf(listOf("seed", "i64"), listOf("base", "i64"), listOf("len", "i64")),
         "->",
         listOf("i64"),
-        listOf("attrs", "noguard"),
+        listOf("attrs", "noguard", "no-tc"),
         listOf(
             "impl",
             listOf("wasm32", listOf("tailcall", "rt_crc32_ieee_sw", "seed", "base", "len")),
@@ -3918,20 +3918,28 @@ private fun xaAirRtW1fPart05(): Any? {
                             listOf("u>", "n", 32L),
                             listOf(
                                 "let",
+                                listOf(listOf("v2", listOf("vec", "i8", 16L), listOf("vload", listOf("vec", "i8", 16L), "sp", 16L))),
                                 listOf(
-                                    listOf("v2", listOf("vec", "i8", 16L), listOf("vload", listOf("vec", "i8", 16L), "sp", 16L)),
+                                    "if",
+                                    listOf("u>", "n", 48L),
                                     listOf(
-                                        "v3",
-                                        listOf("vec", "i8", 16L),
-                                        listOf("vload", listOf("vec", "i8", 16L), "sp", listOf("-", "n", 32L))
+                                        "let",
+                                        listOf(listOf("v3", listOf("vec", "i8", 16L), listOf("vload", listOf("vec", "i8", 16L), "sp", 32L))),
+                                        listOf("vstore", listOf("vec", "i8", 16L), "dp", listOf("-", "n", 16L), "v1"),
+                                        listOf("vstore", listOf("vec", "i8", 16L), "dp", 32L, "v3"),
+                                        listOf("vstore", listOf("vec", "i8", 16L), "dp", 16L, "v2"),
+                                        listOf("vstore", listOf("vec", "i8", 16L), "dp", 0L, "v0"),
+                                        listOf("ret", "dst")
                                     )
                                 ),
+                                listOf("vstore", listOf("vec", "i8", 16L), "dp", listOf("-", "n", 16L), "v1"),
                                 listOf("vstore", listOf("vec", "i8", 16L), "dp", 16L, "v2"),
-                                listOf("vstore", listOf("vec", "i8", 16L), "dp", listOf("-", "n", 32L), "v3")
+                                listOf("vstore", listOf("vec", "i8", 16L), "dp", 0L, "v0"),
+                                listOf("ret", "dst")
                             )
                         ),
-                        listOf("vstore", listOf("vec", "i8", 16L), "dp", 0L, "v0"),
                         listOf("vstore", listOf("vec", "i8", 16L), "dp", listOf("-", "n", 16L), "v1"),
+                        listOf("vstore", listOf("vec", "i8", 16L), "dp", 0L, "v0"),
                         listOf("ret", "dst")
                     )
                 ),

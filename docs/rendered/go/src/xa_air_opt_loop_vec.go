@@ -6090,6 +6090,7 @@ func xaAirOptLvTryLoop(fn any, fx any, lp any, iv any) any {
 	step := func() any { if alTruthy(alVecRef(iv, 2)) { return 8 }; return 1 }()
 	s1P := (alVecRef(iv, 5) == step)
 	s2P := (alVecRef(iv, 5) == alWrap((2 * step)))
+	s8P := (alVecRef(iv, 5) == alWrap((8 * step)))
 	hblk := alVecRef(alVecRef(fx, 0), alVecRef(lp, 0))
 	closed := xaAirOptLoopClosedP(
 		alVecRef(lp, 2),
@@ -6112,9 +6113,17 @@ func xaAirOptLvTryLoop(fn any, fx any, lp any, iv any) any {
 	)
 	noMap := xaAirOptLicmTagP(xaAirFnAttrs(fn), "acr-preempt")
 	if (!(alEq(alVecRef(iv, 8), alSym("add")) &&
-		(alTruthy(s1P) || alTruthy(s2P)) &&
+		(alTruthy(s1P) || alTruthy(s2P) || alTruthy(s8P)) &&
 		alTruthy(xaAirOptLvPureBlkP(hblk)))) {
 		return nil
+	} else if alTruthy(s8P) {
+		if (alTruthy(closedTrap) &&
+			alTruthy(xaAirCapAllowedP(xaAirCapBit("ffi"), xaAirFnCaps(fn))) &&
+			alTruthy(xaAirOptLicmTagP(xaAirBlkAttrs(hblk), "lv-bce-fh"))) {
+			return xaAirOptLvTryFfiI64Red(fn, fx, lp, iv)
+		} else {
+			return nil
+		}
 	} else if alTruthy(s2P) {
 		mm2 := func() any { if alTruthy(closed) { return xaAirOptLvMatchFltMm(lp, iv, fx) }; return nil }()
 		if (!(mm2 == nil)) {

@@ -1928,11 +1928,7 @@ pub fn xa_be_leaf_iv_trunc_id_p(st: Val, env: Val, cfg: Val, se: Val, x: Val) ->
     };
     let av = (if (wty.len() > 0) { xa_be_leaf_iv_opv_env(st, env, x) } else { None });
     if vecp(av) {
-        if (sop == "l.sext") {
-            (if (wty == "i8") { ((xa_be_leaf_iv_lo(av) >= -128) && (xa_be_leaf_iv_hi(av) <= 127)) } else { (if (wty == "i16") { ((xa_be_leaf_iv_lo(av) >= -32768) && (xa_be_leaf_iv_hi(av) <= 32767)) } else { (if (wty == "i32") { ((xa_be_leaf_iv_lo(av) >= -2147483648) && (xa_be_leaf_iv_hi(av) <= 2147483647)) } else { None }) }) })
-        } else {
-            (if (wty == "i8") { (xa_be_leaf_iv_uhi(av) <= 255) } else { (if (wty == "i16") { (xa_be_leaf_iv_uhi(av) <= 65535) } else { (if (wty == "i32") { (xa_be_leaf_iv_uhi(av) <= 4294967295) } else { None }) }) })
-        }
+        (if (sop == "l.sext") { (if (wty == "i8") { ((xa_be_leaf_iv_lo(av) >= -128) && (xa_be_leaf_iv_hi(av) <= 127)) } else { (if (wty == "i16") { ((xa_be_leaf_iv_lo(av) >= -32768) && (xa_be_leaf_iv_hi(av) <= 32767)) } else { (if (wty == "i32") { ((xa_be_leaf_iv_lo(av) >= -2147483648) && (xa_be_leaf_iv_hi(av) <= 2147483647)) } else { None }) }) }) } else { (if (wty == "i8") { (xa_be_leaf_iv_uhi(av) <= 255) } else { (if (wty == "i16") { (xa_be_leaf_iv_uhi(av) <= 65535) } else { (if (wty == "i32") { (xa_be_leaf_iv_uhi(av) <= 4294967295) } else { None }) }) }) })
     } else {
         None
     }
@@ -2016,7 +2012,7 @@ pub fn xa_be_leaf_iv_inst_eval(st: Val, env: Val, ins: Val) -> Val {
                     (sym_2 == "rt_ffi_read_leb128_to") ||
                     (sym_2 == "rt_ffi_read_zigzag_to") ||
                     (sym_2 == "rt_ffi_write_leb128") ||
-                    (sym_2 == "rt_ffi_write_zigzag")) { xa_be_leaf_iv_sv(true, -8, 2147483648, true) } else { (if (sym_2 == "rt_ffi_crc32c") { xa_be_leaf_iv_sv(true, 0, 34359738360, true) } else { (if ((sym_2 == "rt_ffi_memset") ||
+                    (sym_2 == "rt_ffi_write_zigzag")) { xa_be_leaf_iv_sv(true, -8, 2147483648, true) } else { (if ((sym_2 == "rt_ffi_crc32") || (sym_2 == "rt_ffi_crc32c")) { xa_be_leaf_iv_sv(true, 0, 34359738360, true) } else { (if ((sym_2 == "rt_ffi_memset") ||
                     (sym_2 == "rt_ffi_memcpy") ||
                     (sym_2 == "rt_ffi_copy_at") ||
                     (sym_2 == "rt_ffi_skip_json_ws") ||

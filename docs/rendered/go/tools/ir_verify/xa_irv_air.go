@@ -2102,6 +2102,7 @@ func xavAirBuiltinCloNames() XaiStrList {
 		"ffi-write-u32-be",
 		"ffi-write-u64-be",
 		"ffi-write-u8",
+		"ffi-crc32",
 		"ffi-crc32c",
 		"ffi-xxh64",
 		"ffi-find-byte",

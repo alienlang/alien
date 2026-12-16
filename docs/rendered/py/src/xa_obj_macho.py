@@ -1,4 +1,5 @@
-# [Alien pure view (python) | 78 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 80 fns, 0 structs | 0 effectful]
+from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -532,15 +533,55 @@ def xa_macho_scan_word_span(w, pos, end, cur_start, cur_next, cands_vec, spans):
     else:
         return spans
 
+# True when every 4-byte word in `[lo, hi)` of `s` is an AArch64 `NOP` (`0xD503201F`).
+def xa_macho_all_nops_p(s, lo: int, hi: int) -> bool:
+    if (lo >= hi):
+        return True
+    elif al_num_eq(xa_macho_u32_at(s, lo), 3573751839):
+        return xa_macho_all_nops_p(s, al_wrap((lo + 4)), hi)
+    else:
+        return None
+
 # Scan __TEXT,__text in Pass 1 to collect fall-through and cross-candidate non-relocatable merge spans.
-def xa_macho_scan_spans(s, pos, end, rem_cands, cur_start, cur_next, rem_trels, cands_vec, prev_w, spans):
+# Optional `pad-ends` (`{entry_off -> pad_bytes}`) carries compiler-proven dead `(align16-pad)` spans, re-checked
+# against `cur-start`, a preceding terminator word, and exact `NOP` bytes before suppressing a fall-through edge.
+def xa_macho_scan_spans(s, pos, end, rem_cands, cur_start, cur_next, rem_trels, cands_vec, pad_ends, prev_w, spans):
     if (al_wrap((pos + 4)) > end):
         return spans
     else:
         hit_cand = (pairp(rem_cands) and al_bool(al_num_eq(pos, head(rem_cands))))
+        pad_n = (pad_ends.get(pos) if (al_truthy(hit_cand) and (not (pad_ends is None))) else None)
+        pad_ok = (
+            (
+                (
+                    (
+                        (
+                            (
+                                xa_macho_all_nops_p(s, al_wrap((pos - pad_n)), pos)
+                                if al_truthy(xa_macho_a64_term_p(xa_macho_u32_at(s, al_wrap((pos - al_wrap((pad_n + 4)))))))
+                                else None
+                            )
+                            if (pos >= al_wrap((pad_n + 4)))
+                            else None
+                        )
+                        if (al_wrap((pos - pad_n)) > cur_start)
+                        else None
+                    )
+                    if al_num_eq((pad_n & 3), 0)
+                    else None
+                )
+                if (pad_n > 0)
+                else None
+            )
+            if numberp(pad_n)
+            else None
+        )
         spans0 = (
             cons(cons(al_wrap((pos - 4)), pos), spans)
-            if (al_truthy(hit_cand) and (pos > 0) and (not al_truthy(xa_macho_a64_term_p(prev_w))))
+            if (al_truthy(hit_cand) and
+                (pos > 0) and
+                (not al_truthy(xa_macho_a64_term_p(prev_w))) and
+                (not al_truthy(pad_ok)))
             else spans
         )
         cur_start1 = (head(rem_cands) if al_truthy(hit_cand) else cur_start)
@@ -555,7 +596,7 @@ def xa_macho_scan_spans(s, pos, end, rem_cands, cur_start, cur_next, rem_trels, 
             if al_truthy(has_trel)
             else xa_macho_scan_word_span(w, pos, end, cur_start1, cur_next1, cands_vec, spans0)
         )
-        return xa_macho_scan_spans(s, al_wrap((pos + 4)), end, rem1, cur_start1, cur_next1, rem_tr2, cands_vec, w, spans1)
+        return xa_macho_scan_spans(s, al_wrap((pos + 4)), end, rem1, cur_start1, cur_next1, rem_tr2, cands_vec, pad_ends, w, spans1)
 
 # Advance sorted spans whose lo < c and return (remaining-spans . updated-max-hi).
 def xa_macho_adv_spans(spans, c, max_hi):
@@ -668,9 +709,8 @@ def xa_macho_has_unaligned_text_p(defs):
     else:
         return xa_macho_has_unaligned_text_p(tail(defs))
 
-# Analyze __TEXT,__text to compute safe MH_SUBSECTIONS_VIA_SYMBOLS atom roots as flat i64-vecs (zero HAMT churn).
-# Fails closed to root 0 only (with no BRANCH26 synthesis) if __text size or any text symbol is not 4-byte aligned.
-def xa_macho_analyze_text(text_str, text_sz, locals, globals, trelocs):
+# Analyze __TEXT,__text with optional compiler-proven dead `(align16-pad)` map `pad-ends`.
+def xa_macho_analyze_text_ex(text_str, text_sz, locals, globals, trelocs, pad_ends):
     if (text_sz <= 0):
         return cons(list(None), list(None))
     elif ((not al_num_eq((text_sz & 3), 0)) or
@@ -683,10 +723,14 @@ def xa_macho_analyze_text(text_str, text_sz, locals, globals, trelocs):
         cands_vec = list(cands)
         trel_offs = xa_macho_sort_ints_asc(xa_macho_collect_trel_offs(trelocs, None))
         c_next = (head(tail(cands)) if pairp(tail(cands)) else text_sz)
-        spans0 = xa_macho_scan_spans(text_str, 0, text_sz, tail(cands), 0, c_next, trel_offs, cands_vec, 0, None)
+        spans0 = xa_macho_scan_spans(text_str, 0, text_sz, tail(cands), 0, c_next, trel_offs, cands_vec, pad_ends, 0, None)
         spans = xa_macho_sort_spans_asc(spans0)
         roots = xa_macho_sweep_roots(cands, spans, -1, None)
         return cons(list(roots), cands_vec)
+
+# Analyze __TEXT,__text without explicit padding provenance (strictly conservative on every NOP word).
+def xa_macho_analyze_text(text_str, text_sz, locals, globals, trelocs):
+    return xa_macho_analyze_text_ex(text_str, text_sz, locals, globals, trelocs, None)
 
 # Encode a (section-ordinal, section-offset) pair into a unique non-negative integer key (3 bits for ord 1..4).
 def xa_macho_pos_key(ord, off):
@@ -1201,7 +1245,7 @@ def xa_obj_macho_emit(bundle0):
     trelocs_in = xa_obj_b_trelocs(bundle)
     sec_addrs = ([0, ro_addr, data_addr, bss_addr] if al_truthy(has_ro) else [0, data_addr, bss_addr])
     sec_szs = ([text_sz, ro_sz, data_sz, bss_sz] if al_truthy(has_ro) else [text_sz, data_sz, bss_sz])
-    t_ana = xa_macho_analyze_text(text_str, text_sz, locals_in, globals_in, trelocs_in)
+    t_ana = xa_macho_analyze_text_ex(text_str, text_sz, locals_in, globals_in, trelocs_in, xa_obj_b_pad_ends(bundle))
     roots_vec = head(t_ana)
     cands_vec = tail(t_ana)
     rlen = al_len(roots_vec)

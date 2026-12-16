@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 167 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 169 fns, 0 structs | 1 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -957,6 +957,29 @@ pub fn xa_obj_mark_ro_ok(b: Val) -> Val {
     xa_obj_set_field(b, 18, sym("ro-split-ok"), 0, None)
 }
 
+/// Attach optional compiler-proven dead inter-function alignment padding map `{entry_off -> pad_bytes}` (field 19).
+pub fn xa_obj_set_pad_ends(b: Val, pm: Val) -> Val {
+    if pm.is_none() {
+        b
+    } else {
+        xa_obj_set_field(b, 19, pm, 0, None)
+    }
+}
+
+/// Return optional dead inter-function alignment padding map (field 19) of an ObjBundle, or nil.
+pub fn xa_obj_b_pad_ends(b: Val) -> Val {
+    if (xa_list_len(b) > 19) {
+        let m = nth(19, b);
+        if mapp(m) {
+            m
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Sum exact x86-64 `.data` payload bytes up to an explicit label/align terminator (op 0/50/51); unknown opcodes fail closed to 0.
 // local
 fn xa_obj_x64_data_payload_sz(insts: Val, acc: Val) -> Val {
@@ -1789,7 +1812,7 @@ pub fn xa_obj_split_rodata_bundle(bundle: Val) -> Val {
                             xa_obj_ro_remap_drels(drelocs, kept_ivs, kept_ivs.len(), ro_set, None)
                         };
                         let tail0 = xa_obj_bss_drop(bundle, 15);
-                        let nb = xa_append_fast(
+                        let nb0 = xa_append_fast(
                             xa_obj_mk_bundle(xa_obj_b_arch(bundle), xa_obj_b_os(bundle), xa_obj_b_fmt(bundle), xa_obj_b_lib_p(bundle), xa_obj_b_lib_pfx(bundle), xa_obj_b_minos(bundle), xa_obj_b_sdk(bundle), xa_obj_b_text(bundle), da_str, xa_obj_b_bss(bundle), trels1, drels1, head(lr), head(gr), xa_obj_b_exts(bundle)),
                             if pairp(tail0) {
                                 cons(
@@ -1807,6 +1830,7 @@ pub fn xa_obj_split_rodata_bundle(bundle: Val) -> Val {
                                 None
                             }
                         );
+                        let nb = xa_obj_set_pad_ends(nb0, xa_obj_b_pad_ends(bundle));
                         cons(ro_str, nb)
                     }
                 }

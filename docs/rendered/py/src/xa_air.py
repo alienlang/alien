@@ -3662,11 +3662,15 @@ def xa_air_ffi_nogc_p(nm):
                                                                                                                                     if al_equal(nm, "rt_ffi_write_i64_dec")
                                                                                                                                     else (
                                                                                                                                         True
-                                                                                                                                        if al_equal(nm, "rt_ffi_crc32c")
+                                                                                                                                        if al_equal(nm, "rt_ffi_crc32")
                                                                                                                                         else (
                                                                                                                                             True
-                                                                                                                                            if al_equal(nm, "rt_ffi_find_byte")
-                                                                                                                                            else (True if al_equal(nm, "rt_ffi_write_i32_vec") else xa_word_rt_zc_ffi_p(nm))
+                                                                                                                                            if al_equal(nm, "rt_ffi_crc32c")
+                                                                                                                                            else (
+                                                                                                                                                True
+                                                                                                                                                if al_equal(nm, "rt_ffi_find_byte")
+                                                                                                                                                else (True if al_equal(nm, "rt_ffi_write_i32_vec") else xa_word_rt_zc_ffi_p(nm))
+                                                                                                                                            )
                                                                                                                                         )
                                                                                                                                     )
                                                                                                                                 )

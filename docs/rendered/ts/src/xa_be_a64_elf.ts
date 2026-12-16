@@ -3749,8 +3749,14 @@ function xaBeA64FnLayoutLoopExt(forms: unknown, pos: unknown, vbase: unknown, pe
     const op = head(form);
     if (al_eq(op, sym("lbl"))) {
       return xaBeA64FnLayoutLoopExt(tail(forms), pos, vbase, cons(head(tail(form)), pending), ltbl, fnGtbl, sdefs, fnStrLbls, fnVaddr, gtblIn);
-    } else if ((al_eq(op, sym("align8")) || al_eq(op, sym("align16")) || al_eq(op, sym("align32")))) {
-      const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align32")) ? 32n : (al_eq(op, sym("align16")) ? 16n : 8n)));
+    } else if ((al_eq(op, sym("align8")) ||
+      al_eq(op, sym("align16")) ||
+      al_eq(op, sym("align16-pad")) ||
+      al_eq(op, sym("align32")))) {
+      const pad = xaBeA64AlignPad(
+        pos,
+        (al_eq(op, sym("align32")) ? 32n : ((al_eq(op, sym("align16")) || al_eq(op, sym("align16-pad"))) ? 16n : 8n))
+      );
       return xaBeA64FnLayoutLoopExt(tail(forms), al_wrap((pos + pad)), vbase, pending, ltbl, fnGtbl, sdefs, fnStrLbls, fnVaddr, gtblIn);
     } else if (al_eq(op, sym("zeros"))) {
       const cnt = head(tail(form));
@@ -3847,8 +3853,14 @@ export function xaBeA64FnLayoutLoop(forms: unknown, pos: unknown, vbase: unknown
     const op = head(form);
     if (al_eq(op, sym("lbl"))) {
       return xaBeA64FnLayoutLoop(tail(forms), pos, vbase, cons(nth(1n, form), pending), ltbl, fnGtbl, sdefs);
-    } else if ((al_eq(op, sym("align8")) || al_eq(op, sym("align16")) || al_eq(op, sym("align32")))) {
-      const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align32")) ? 32n : (al_eq(op, sym("align16")) ? 16n : 8n)));
+    } else if ((al_eq(op, sym("align8")) ||
+      al_eq(op, sym("align16")) ||
+      al_eq(op, sym("align16-pad")) ||
+      al_eq(op, sym("align32")))) {
+      const pad = xaBeA64AlignPad(
+        pos,
+        (al_eq(op, sym("align32")) ? 32n : ((al_eq(op, sym("align16")) || al_eq(op, sym("align16-pad"))) ? 16n : 8n))
+      );
       return xaBeA64FnLayoutLoop(tail(forms), al_wrap((pos + pad)), vbase, pending, ltbl, fnGtbl, sdefs);
     } else if (al_eq(op, sym("zeros"))) {
       const cnt = nth(1n, form);
@@ -4091,9 +4103,13 @@ function xaBeA64FnEncodeLoopEnv(forms: unknown, pos: unknown, fenv: unknown, acc
       }
       case sym("align8"):
       case sym("align16"):
+      case sym("align16-pad"):
       case sym("align32"):
       {
-        const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align32")) ? 32n : (al_eq(op, sym("align16")) ? 16n : 8n)));
+        const pad = xaBeA64AlignPad(
+          pos,
+          (al_eq(op, sym("align32")) ? 32n : ((al_eq(op, sym("align16")) || al_eq(op, sym("align16-pad"))) ? 16n : 8n))
+        );
         const nw = (pad >> 2n);
         return xaBeA64FnEncodeLoopEnv(tail(forms), al_wrap((pos + pad)), fenv, xaBeA64PushNopsEnc(nw, acc), rels, al_wrap((widx + nw)), venGtbl);
       }

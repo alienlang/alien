@@ -67,6 +67,15 @@
 ;; that were compare chains already are unchanged); larger, more numerous or
 ;; looping switches keep their jump tables (and so the general path), where the chains would cost more than the entry
 ;; saves. a64-p picks the AArch64 jump-table rule. The clone stays subject to every independent MIR check.
+;; CSE redundant pure ops (notably repeated `(l.shr q 3)` + `(l.i64.to.ptr)` across adjacent FFI loads after R3
+;; collapse) on a verified leaf clone before x86-64/AArch64 instruction selection.
+(def xa-be-leaf-cse-fn (lfn)
+  (if (not (xa-be-leaf-fn-has-op-p lfn '("l.shr" "l.sar" "l.i64.to.ptr")))
+    lfn
+    (let ((gr (xa-air-opt-gvn-opt-aux (xa-air-fn-blocks lfn) (xa-air-fn-blkidx lfn) nil nil (xa-air-fn-valtbl lfn) nil nil)))
+      (if (nth 1 gr) (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn lfn (nth 0 gr))) lfn))))
+
+;; Tag `lfn` with `leaf-nojt` when its jump-table switches fit `xa-be-leaf-nojt-max-arms`.
 (def xa-be-leaf-nojt-fn (lfn a64-p)
   (if (fx> (xa-be-leaf-nojt-arms (xa-air-fn-blocks lfn) 0 (xa-air-fn-valtbl lfn) a64-p 0) (xa-be-leaf-nojt-max-arms))
     lfn
@@ -1662,7 +1671,7 @@
                        params ret-ty (xa-be-leaf-idx-mod-data idx) untag-p)))))
     (cons (if (null u)
       nil
-      (let* ((lfn (nth 0 u)) (tags (nth 1 u)) (wits (nth 2 u))
+      (let* ((lfn (xa-be-leaf-cse-fn (nth 0 u))) (tags (nth 1 u)) (wits (nth 2 u))
              (mdata (xa-be-leaf-idx-mod-data idx))
              (ro (xa-be-leaf-md-ro mdata))
              (ro-names (xa-be-leaf-fn-ro-lbls lfn mdata))

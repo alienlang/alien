@@ -825,7 +825,10 @@ fn xav_amir_rt_ffi_allow_p(lbl: String) -> bool {
                         (lbl == "rt_ffi_cleanup_unwind") ||
                         (
                             (lbl == "rt_ffi_clear_last_err") ||
-                            ((lbl == "rt_ffi_copy_at") || ((lbl == "rt_ffi_crc32c") || (lbl == "rt_ffi_cstr_to_val")))
+                            (
+                                (lbl == "rt_ffi_copy_at") ||
+                                ((lbl == "rt_ffi_crc32") || ((lbl == "rt_ffi_crc32c") || (lbl == "rt_ffi_cstr_to_val")))
+                            )
                         )
                     )
                 )
@@ -2167,6 +2170,8 @@ fn xav_amir_rt_arity_ffi(nm: String) -> i64 {
                     0
                 } else if ((nm == "rt_ffi_cleanup_unwind") || (nm == "rt_ffi_cstr_to_val")) {
                     1
+                } else if (nm == "rt_ffi_crc32") {
+                    3
                 } else if (nm == "rt_ffi_crc32c") {
                     2
                 } else if (nm == "rt_ffi_copy_at") {

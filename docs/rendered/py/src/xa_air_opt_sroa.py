@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 297 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 299 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3846,6 +3846,30 @@ def xa_air_bsw_scan_blks(blocks: list[Any], b: int, nb: int, defs, has_cand):
         r = xa_air_bsw_scan_insts(insts, 0, al_len(insts), defs, has_cand)
         return xa_air_bsw_scan_blks(blocks, al_wrap((b + 1)), nb, head(r), tail(r))
 
+# Zero-allocation 5-bit pair mask check in `insts[i..n)` (1=or/xor, 2=shl/shr, 4=zext, 8=sar/trunc, 16=bswap):
+# `xa-air-opt-l-bswap-fn` can only rewrite when `(m & 3) == 3`, `(m & 12) == 12`, or `(m & 16) != 0`.
+# local
+def xa_air_bsw_cand_insts(insts: list[Any], i: int, n: int, m: int) -> int:
+    if ((i >= n) or al_num_eq((m & 3), 3) or al_num_eq((m & 12), 12) or (not al_num_eq((m & 16), 0))):
+        return m
+    else:
+        ins = al_vec_ref(insts, i)
+        op = xa_air_bsw_op(ins)
+        c2 = (al_at(op, 2) if ((al_len(op) >= 4) and al_num_eq(al_at(op, 0), 108)) else 0)
+        bit = (1 if (al_num_eq(c2, 111) and al_equal(op, "l.or")) else (1 if (al_num_eq(c2, 120) and al_equal(op, "l.xor")) else (2 if (al_num_eq(c2, 115) and (al_equal(op, "l.shl") or al_equal(op, "l.shr"))) else (4 if (al_num_eq(c2, 122) and al_equal(op, "l.zext")) else (8 if (al_num_eq(c2, 115) and al_equal(op, "l.sar")) else (8 if (al_num_eq(c2, 116) and al_equal(op, "l.trunc")) else (16 if (al_num_eq(c2, 98) and al_equal(op, "l.bswap")) else 0)))))))
+        return xa_air_bsw_cand_insts(insts, al_wrap((i + 1)), n, (m | bit))
+
+# Zero-allocation early-exit check across `blocks[b..nb)` before allocating the `defs` HAMT map.
+# local
+def xa_air_bsw_cand_blks(blocks: list[Any], b: int, nb: int, m: int) -> bool:
+    if (al_num_eq((m & 3), 3) or al_num_eq((m & 12), 12) or (not al_num_eq((m & 16), 0))):
+        return True
+    elif (b >= nb):
+        return None
+    else:
+        insts = xa_air_blk_insts(al_vec_ref(blocks, b))
+        return xa_air_bsw_cand_blks(blocks, al_wrap((b + 1)), nb, xa_air_bsw_cand_insts(insts, 0, al_len(insts), m))
+
 # Scan one block's instructions for `xa-air-bsw-scan-blks`.
 # local
 def xa_air_bsw_scan_insts(insts: list[Any], i: int, n: int, defs, has_cand):
@@ -3862,7 +3886,10 @@ def xa_air_bsw_scan_insts(insts: list[Any], i: int, n: int, defs, has_cand):
                 al_bool((not (d is None))) and
                 (
                     al_equal(op, "l.or") or
-                    (al_equal(op, "l.xor") or (al_equal(op, "l.trunc") or al_equal(op, "l.sar")))
+                    (
+                        al_equal(op, "l.xor") or
+                        (al_equal(op, "l.trunc") or (al_equal(op, "l.sar") or al_equal(op, "l.bswap")))
+                    )
                 )
             )
         ))
@@ -3927,6 +3954,25 @@ def xa_air_bsw_rw_insts(insts: list[Any], i: int, n: int, defs, valtbl, nid: int
                 return xa_air_bsw_rw_insts(insts, al_wrap((i + 1)), n, defs, valtbl, nid, map_put(sub, d, [sym("var"), xv]), acc, True)
             else:
                 return xa_air_bsw_rw_insts(insts, al_wrap((i + 1)), n, map_put(defs, d, ins), valtbl, nid, sub, cons(ins, acc), (chg if al_truthy(chg) else al_bool((not al_eq(ins, ins0)))))
+        elif ((not (d is None)) and
+            al_equal(op, "l.bswap") and
+            (xa_air_inst_facts(ins) is None) and
+            al_num_eq(xa_list_len(as_), 1) and
+            (not (xa_air_vsum_var(head(as_)) is None))):
+            bi = defs.get(xa_air_vsum_var(head(as_)))
+            bty = (
+                str(xa_air_v_param_type(head(xa_air_inst_dsts(bi))))
+                if ((not (bi is None)) and al_equal(xa_air_bsw_op(bi), "l.bswap") and pairp(xa_air_inst_dsts(bi)))
+                else ""
+            )
+            bas = (xa_air_inst_args(bi) if al_equal(bty, dty) else None)
+            xv = (xa_air_vsum_var(head(bas)) if (pairp(bas) and (tail(bas) is None)) else None)
+            xdi = (None if (xv is None) else defs.get(xv))
+            xty = ("" if (xv is None) else (str(xa_air_v_param_type(head(xa_air_inst_dsts(xdi)))) if (not (xdi is None)) else str(xa_air_v_op_type([sym("var"), xv], valtbl))))
+            if ((not (xv is None)) and al_equal(xty, dty)):
+                return xa_air_bsw_rw_insts(insts, al_wrap((i + 1)), n, defs, valtbl, nid, map_put(sub, d, [sym("var"), xv]), acc, True)
+            else:
+                return xa_air_bsw_rw_insts(insts, al_wrap((i + 1)), n, map_put(defs, d, ins), valtbl, nid, sub, cons(ins, acc), (chg if al_truthy(chg) else al_bool((not al_eq(ins, ins0)))))
         else:
             return xa_air_bsw_rw_insts(insts, al_wrap((i + 1)), n, (defs if (d is None) else map_put(defs, d, ins)), valtbl, nid, sub, cons(ins, acc), (chg if al_truthy(chg) else al_bool((not al_eq(ins, ins0)))))
 
@@ -3973,7 +4019,7 @@ def xa_air_bsw_rw_blks(blocks: list[Any], b: int, nb: int, defs, valtbl, nid: in
 def xa_air_opt_l_bswap_fn(fn):
     blocks = xa_air_fn_blocks(fn)
     nb = (al_len(blocks) if vecp(blocks) else 0)
-    if al_num_eq(nb, 0):
+    if (al_num_eq(nb, 0) or (not al_truthy(xa_air_bsw_cand_blks(blocks, 0, nb, 0)))):
         return fn
     else:
         sc = xa_air_bsw_scan_blks(blocks, 0, nb, {}, None)

@@ -7860,6 +7860,7 @@ inline std::string al_string_downcase(std::string s) {
   const auto step = (al_truthy(al_at_c<2>(iv)) ? int64_t{8} : int64_t{1});
   const auto s1_p = (al_at_c<5>(iv) == step);
   const auto s2_p = (al_at_c<5>(iv) == al_fx_mul(int64_t{2}, step));
+  const auto s8_p = (al_at_c<5>(iv) == al_fx_mul(int64_t{8}, step));
   const auto hblk = al_vec_ref(al_at_c<0>(fx), al_at_c<0>(lp));
   const auto closed = xa_air_opt_loop_closed_p(
     al_at_c<2>(lp),
@@ -7882,9 +7883,17 @@ inline std::string al_string_downcase(std::string s) {
   );
   const auto no_map = xa_air_opt_licm_tag_p(xa_air_fn_attrs(fn), "acr-preempt");
   if (!(al_eq(al_at_c<8>(iv), al_sym("add")) &&
-    (al_truthy(s1_p) || al_truthy(s2_p)) &&
+    (al_truthy(s1_p) || al_truthy(s2_p) || al_truthy(s8_p)) &&
     al_truthy(xa_air_opt_lv_pure_blk_p(hblk)))) {
     return nullptr;
+  } else if (al_truthy(s8_p)) {
+    if (al_truthy(closed_trap) &&
+      al_truthy(xa_air_cap_allowed_p(xa_air_cap_bit("ffi"), xa_air_fn_caps(fn))) &&
+      al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(hblk), "lv-bce-fh"))) {
+      return xa_air_opt_lv_try_ffi_i64_red(fn, fx, lp, iv);
+    } else {
+      return nullptr;
+    }
   } else if (al_truthy(s2_p)) {
     const auto mm2 = al_if(al_truthy(closed), [&]() { return xa_air_opt_lv_match_flt_mm(lp, iv, fx); }, [&]() { return nullptr; });
     if (!al_is_null(mm2)) {

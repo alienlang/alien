@@ -4921,21 +4921,28 @@ fn xa_air_m4b_l_op_mask_insts(insts: Vec<Val>, i: i64, n: i64, m: i64) -> i64 {
         m
     } else {
         let op = (xa_air_inst_op(al_vec_ref(insts, i))).to_string();
-        let bit = (if (op == "l.sar") { 4 } else { (if (op == "l.ult") { 8 } else { (if (op == "l.loadx") { 16 } else { (if (op == "l.load") { 128 } else { (if ((op == "l.or") || (op == "l.xor") || (op == "l.trunc")) { 256 } else { (if ((op == "l.sdiv") || (op == "l.udiv")) { 64 } else { (if ((op == "l.fcmp") ||
-            (op == "l.fmin") ||
-            (op == "l.fmax") ||
-            (op == "l.fsub") ||
-            (op == "l.fneg") ||
-            (op == "l.fabs") ||
-            (op == "l.fadd") ||
-            (op == "l.fmul") ||
-            (op == "l.fdiv") ||
-            (op == "l.fsqrt") ||
-            (op == "l.ffloor") ||
-            (op == "l.fceil") ||
-            (op == "l.ftrunc") ||
-            (op == "h.f64.box") ||
-            (op == "h.f64.unbox")) { 32 } else { 0 }) }) }) }) }) }) });
+        let c0 = (if (op.len() >= 4) { al_at(op, 0) } else { 0 });
+        let c2 = (if (op.len() >= 4) { al_at(op, 2) } else { 0 });
+        let bit = (if (c0 == 104) { (if ((c2 == 102) && ((op == "h.f64.box") || (op == "h.f64.unbox"))) { 32 } else { 0 }) } else { (if (!(c0 == 108)) { 0 } else { (if (c2 == 115) { (if (op == "l.sar") { 4 } else { (if (op == "l.sdiv") { 64 } else { 0 }) }) } else { (if (c2 == 117) { (if (op == "l.ult") { 8 } else { (if (op == "l.udiv") { 64 } else { 0 }) }) } else { (if (c2 == 108) { (if (op == "l.load") { 128 } else { (if (op == "l.loadx") { 16 } else { 0 }) }) } else { (if (c2 == 102) { if ((op == "l.fcmp") ||
+                (op == "l.fmin") ||
+                (op == "l.fmax") ||
+                (op == "l.fsub") ||
+                (op == "l.fneg") ||
+                (op == "l.fabs") ||
+                (op == "l.fadd") ||
+                (op == "l.fmul") ||
+                (op == "l.fdiv") ||
+                (op == "l.fsqrt") ||
+                (op == "l.ffloor") ||
+                (op == "l.fceil") ||
+                (op == "l.ftrunc")) {
+            32
+        } else {
+            0
+        } } else { (if (((c2 == 111) && (op == "l.or")) ||
+            ((c2 == 120) && (op == "l.xor")) ||
+            ((c2 == 116) && (op == "l.trunc")) ||
+            ((c2 == 98) && (op == "l.bswap"))) { 256 } else { 0 }) }) }) }) }) }) });
         xa_air_m4b_l_op_mask_insts(insts, al_wrap((i + 1)), n, (m | bit))
     }
 }

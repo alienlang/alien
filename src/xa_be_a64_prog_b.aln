@@ -1280,8 +1280,8 @@
                  (cons (cons nm (if (pairp info) (car info) pos)) defs))
                defs)
              rels)))
-        ((or (eq op 'align8) (eq op 'align16) (eq op 'align32))
-         (let ((pad (xa-be-a64-align-pad pos (cond ((eq op 'align32) 32) ((eq op 'align16) 16) (t 8)))))
+        ((or (eq op 'align8) (eq op 'align16) (eq op 'align16-pad) (eq op 'align32))
+         (let ((pad (xa-be-a64-align-pad pos (cond ((eq op 'align32) 32) ((or (eq op 'align16) (eq op 'align16-pad)) 16) (t 8)))))
            (if (not (fx= (fxand pad 3) 0))
              (error (cat "Unaligned AArch64 XAO1 code alignment pad: " (str pad)))
              (xa-be-a64-enc-text-xao-loop rem (fx+ pos pad) tbl
@@ -2585,19 +2585,20 @@
         (let ((hit (if ptr56-p
                      (or (equal fty "leaf-ptr56") (equal fty "leaf-rawptr56"))
                      (or (equal fty "u64") (equal fty "c-ptr")))))
-          (if (not hit)
-            (xa-be-a64-leaf-chk-or-grp (cdr ps) (fx+ i 1) ptr56-p first slow acc)
-            (cond
-              ((null first) (xa-be-a64-leaf-chk-or-grp (cdr ps) (fx+ i 1) ptr56-p i slow acc))
-              ((numberp first) (xa-be-a64-leaf-chk-or-grp (cdr ps) (fx+ i 1) ptr56-p 'many slow (cons (list 'orr-r 9 first i) acc)))
-              (t (xa-be-a64-leaf-chk-or-grp (cdr ps) (fx+ i 1) ptr56-p 'many slow (cons (list 'orr-r 9 9 i) acc))))))))))
+          (cond
+            ((not hit)
+             (xa-be-a64-leaf-chk-or-grp (cdr ps) (fx+ i 1) ptr56-p first slow acc))
+            ((null first) (xa-be-a64-leaf-chk-or-grp (cdr ps) (fx+ i 1) ptr56-p i slow acc))
+            ((numberp first) (xa-be-a64-leaf-chk-or-grp (cdr ps) (fx+ i 1) ptr56-p 'many slow (cons (list 'orr-r 9 first i) acc)))
+            (t (xa-be-a64-leaf-chk-or-grp (cdr ps) (fx+ i 1) ptr56-p 'many slow (cons (list 'orr-r 9 9 i) acc)))))))))
 
 ;; Reject out-of-range integer/pointer args before touching any incoming C
 ;; register (`f64` params stay in `d0..d7` without advancing GPR index `i`).
 (def xa-be-a64-leaf-check-args (ps i slow acc)
-  (let* ((a0 (xa-be-a64-leaf-chk-or-grp ps i t nil slow acc))
-         (a1 (xa-be-a64-leaf-chk-or-grp ps i nil nil slow a0)))
-    (xa-be-a64-leaf-check-i64 ps i slow a1)))
+  (->> acc
+    (xa-be-a64-leaf-chk-or-grp ps i t nil slow)
+    (xa-be-a64-leaf-chk-or-grp ps i nil nil slow)
+    (xa-be-a64-leaf-check-i64 ps i slow)))
 (def- xa-be-a64-leaf-check-i64 (ps i slow acc)
   (if (null ps)
     acc
@@ -2636,7 +2637,7 @@
   (cond
     ((null ir) nil)
     ((and (pairp (car ir)) (eq (car (car ir)) 'lbl) (stringp (nth 1 (car ir)))) (nth 1 (car ir)))
-    ((and (pairp (car ir)) (xa-be-x64-leaf-in-p (car (car ir)) '(align align8 align16 align32 p2align)))
+    ((and (pairp (car ir)) (xa-be-x64-leaf-in-p (car (car ir)) '(align align8 align16 align16-pad align32 p2align)))
      (xa-be-a64-leaf-first-lbl (cdr ir)))
     (t nil)))
 
@@ -2722,7 +2723,7 @@
         (cons '(tbz 11 1 ".La_md_ret")) (cons '(movz 0 5 0))
         (cons '(tbz 11 4 ".La_md_ret")) (cons '(movz 0 7 0))
         (cons '(lbl ".La_md_ret"))
-        (cons '(add-i 31 31 32)) (cons '(str-x 31 28 224)) (cons '(ret))))))
+        (cons '(add-i 31 31 32)) (cons '(ret))))))
 
 ;; Fold one 128-bit PMULL accumulator `v` by key `kv` (`{k_lo, k_hi}`) and XOR with `[x1 + off]`.
 (def- xa-a64md-crc-fold-mem (acc v kv off)
@@ -2778,7 +2779,7 @@
         (cons '(v-mov 4 3)) (cons '(v-and b16 3 3 19)) (cons '(v-pmull 3 3 5))
         (cons '(v-and b16 3 3 19)) (cons '(v-pmull 3 3 6)) (cons '(v-eor 3 3 4))
         (cons '(v-umov-d 0 3 0)) (cons '(ubfm 0 0 32 63)) (cons '(mvn-r 0 0)) (cons '(ubfm 0 0 0 31))
-        (cons '(str-x 31 28 224)) (cons '(ret))))))
+        (cons '(ret))))))
 
 ;; Emit `rt_adler32_hw(x0=state_u32, x1=ptr, x2=len16, x3=mode) -> x0=state_u32` (len16 >= 16, multiple of 16).
 ;; Baseline ARMv8.0 NEON 16B/iter loop (caller-saved v0..v7, v16..v23 only; max chunk 128*16 = 2048 B).

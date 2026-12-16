@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 55 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 56 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -9249,7 +9249,199 @@ fn xa_air_rt_pal_ffi_be_f32_routines() -> Val {
 }
 
 /// Scan routines for foreign-memory JSON parsing, copy-at, memeq, and LEB128/ZigZag codecs.
-/// Raw compacted FFI scan/JSON/LEB128 tail routines.
+/// Zero-copy hardware-accelerated IEEE CRC32 over foreign buffers (`ffi-crc32`, `rt_ffi_crc32_slow`, `rt_lib_ffi_crc32`).
+// local
+fn xa_air_rt_pal_ffi_crc32_routines() -> Val {
+    vec![
+        vec![
+            sym("routine"),
+            "rt_ffi_crc32",
+            vec![vec![sym("pv"), sym("val")], vec![sym("nv"), sym("val")], vec![sym("sv"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            sym("__sb__"),
+            vec![
+                sym("impl"),
+                vec![sym("wasm32"), vec![sym("tailcall"), "rt_ffi_crc32_slow", sym("pv"), sym("nv"), sym("sv")]],
+                vec![
+                    sym("portable"),
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![sym("wp"), sym("i64"), vec![sym("val->i64"), sym("pv")]],
+                            vec![sym("wn"), sym("i64"), vec![sym("val->i64"), sym("nv")]],
+                            vec![sym("ws"), sym("i64"), vec![sym("val->i64"), sym("sv")]]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym("and"),
+                                vec![
+                                    sym("=="),
+                                    vec![sym("and"), vec![sym("or"), vec![sym("or"), sym("wp"), sym("wn")], sym("ws")], 7],
+                                    0
+                                ],
+                                vec![sym(">"), sym("wp"), 0],
+                                vec![sym("u<="), sym("wn"), 2147483648]
+                            ],
+                            vec![
+                                sym("let"),
+                                vec![
+                                    vec![sym("seed"), sym("i64"), vec![sym("and"), vec![sym("sar"), sym("ws"), 3], 4294967295]],
+                                    vec![sym("n"), sym("i64"), vec![sym("shr"), sym("wn"), 3]]
+                                ],
+                                vec![
+                                    sym("if"),
+                                    vec![sym("=="), sym("n"), 0],
+                                    vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), sym("seed"), 3]]]
+                                ],
+                                vec![
+                                    sym("let"),
+                                    vec![
+                                        vec![
+                                            sym("c"),
+                                            sym("i64"),
+                                            vec![sym("call"), "rt_crc32_ieee_raw", sym("seed"), vec![sym("shr"), sym("wp"), 3], sym("n")]
+                                        ]
+                                    ],
+                                    vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), vec![sym("and"), sym("c"), 4294967295], 3]]]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ],
+            vec![sym("tailcall"), "rt_ffi_crc32_slow", sym("pv"), sym("nv"), sym("sv")]
+        ],
+        vec![
+            sym("routine"),
+            "rt_ffi_crc32_slow",
+            vec![vec![sym("pv"), sym("val")], vec![sym("nv"), sym("val")], vec![sym("sv"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("p"), sym("i64"), vec![sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
+                    vec![sym("n"), sym("i64"), vec![sym("call"), "rt_ffi_val_to_i64", sym("nv")]],
+                    vec![sym("tk"), sym("i64"), vec![sym("and"), vec![sym("val->i64"), sym("sv")], 7]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("and"), vec![sym("!="), sym("tk"), 0], vec![sym("!="), sym("tk"), 6]],
+                    vec![sym("tailcall"), "rt_w1d_err_not_num_val"]
+                ],
+                vec![
+                    sym("let"),
+                    vec![
+                        vec![
+                            sym("seed"),
+                            sym("i64"),
+                            vec![
+                                sym("and"),
+                                vec![
+                                    sym("if"),
+                                    vec![sym("=="), sym("tk"), 0],
+                                    vec![sym("sar"), vec![sym("val->i64"), sym("sv")], 3],
+                                    vec![sym("call"), "rt_w1d_val_to_low_u64", sym("sv")]
+                                ],
+                                4294967295
+                            ]
+                        ]
+                    ],
+                    vec![sym("if"), vec![sym("=="), sym("p"), 0], sym("__nul__")],
+                    vec![
+                        sym("if"),
+                        vec![sym("or"), vec![sym("<"), sym("n"), 0], vec![sym("u>"), sym("n"), 268435456]],
+                        sym("__oob__")
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym(">"), sym("n"), 0],
+                        vec![sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("=="), sym("n"), 0],
+                        vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), sym("seed"), 3]]]
+                    ],
+                    vec![
+                        sym("ret"),
+                        vec![
+                            sym("fix-word"),
+                            vec![
+                                sym("shl"),
+                                vec![
+                                    sym("and"),
+                                    vec![sym("call"), "rt_crc32_ieee_raw", sym("seed"), sym("p"), sym("n")],
+                                    4294967295
+                                ],
+                                3
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_lib_ffi_crc32",
+            vec![vec![sym("pv"), sym("val")], vec![sym("nv"), sym("val")], vec![sym("sv"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard"), sym("no-tc")],
+            vec![
+                sym("let"),
+                vec![
+                    vec![sym("wp"), sym("i64"), vec![sym("val->i64"), sym("pv")]],
+                    vec![sym("wn"), sym("i64"), vec![sym("val->i64"), sym("nv")]],
+                    vec![sym("ws"), sym("i64"), vec![sym("val->i64"), sym("sv")]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("or"),
+                        vec![
+                            sym("!="),
+                            vec![sym("and"), vec![sym("or"), vec![sym("or"), sym("wp"), sym("wn")], sym("ws")], 7],
+                            0
+                        ],
+                        vec![sym("<="), sym("wp"), 0],
+                        vec![sym("u>"), sym("wn"), 2147483648]
+                    ],
+                    vec![sym("ret"), vec![sym("i64->val"), 15]]
+                ],
+                vec![
+                    sym("let"),
+                    vec![
+                        vec![sym("seed"), sym("i64"), vec![sym("and"), vec![sym("sar"), sym("ws"), 3], 4294967295]],
+                        vec![sym("n"), sym("i64"), vec![sym("shr"), sym("wn"), 3]]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("=="), sym("n"), 0],
+                        vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), sym("seed"), 3]]]
+                    ],
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![
+                                sym("c"),
+                                sym("i64"),
+                                vec![sym("call"), "rt_crc32_ieee_raw", sym("seed"), vec![sym("shr"), sym("wp"), 3], sym("n")]
+                            ]
+                        ],
+                        vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), vec![sym("and"), sym("c"), 4294967295], 3]]]
+                    ]
+                ]
+            ]
+        ]
+    ]
+}
+
+/// Raw compacted FFI scan/JSON/LEB128/CRC32 tail routines.
 // local
 fn xa_air_rt_pal_ffi_scan_tail_raw() -> Val {
     let __th_1 = xa_air_rt_pal_ffi_expand({
@@ -9265,7 +9457,8 @@ fn xa_air_rt_pal_ffi_scan_tail_raw() -> Val {
     });
     let __th_2 = xa_append_fast(xa_air_rt_pal_ffi_json_long(), __th_1);
     let __th_3 = xa_append_fast(xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_json_entry()), __th_2);
-    xa_append_fast(xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_scan_slow_routines()), __th_3)
+    let __th_4 = xa_append_fast(xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_scan_slow_routines()), __th_3);
+    xa_append_fast(xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_crc32_routines()), __th_4)
 }
 
 /// Assemble FFI scan routines with caller-supplied tail (eager or lazy).

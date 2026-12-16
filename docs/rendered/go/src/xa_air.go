@@ -4586,12 +4586,17 @@ func xaAirFfiNogcP(nm any) any {
 																																																																alEqual(nm, "rt_ffi_write_i64_dec"),
 																																																																func() any {
 																																																																	return alOr(
-																																																																		alEqual(nm, "rt_ffi_crc32c"),
+																																																																		alEqual(nm, "rt_ffi_crc32"),
 																																																																		func() any {
 																																																																			return alOr(
-																																																																				alEqual(nm, "rt_ffi_find_byte"),
+																																																																				alEqual(nm, "rt_ffi_crc32c"),
 																																																																				func() any {
-																																																																					return alOr(alEqual(nm, "rt_ffi_write_i32_vec"), func() any { return xaWordRtZcFfiP(nm) })
+																																																																					return alOr(
+																																																																						alEqual(nm, "rt_ffi_find_byte"),
+																																																																						func() any {
+																																																																							return alOr(alEqual(nm, "rt_ffi_write_i32_vec"), func() any { return xaWordRtZcFfiP(nm) })
+																																																																						},
+																																																																					)
 																																																																				},
 																																																																			)
 																																																																		},

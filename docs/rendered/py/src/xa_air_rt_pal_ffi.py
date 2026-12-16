@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 55 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 56 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 from typing import Annotated
 # Alien semantics helpers used below
@@ -8081,7 +8081,166 @@ def xa_air_rt_pal_ffi_be_f32_routines():
     ], None)
 
 # Scan routines for foreign-memory JSON parsing, copy-at, memeq, and LEB128/ZigZag codecs.
-# Raw compacted FFI scan/JSON/LEB128 tail routines.
+# Zero-copy hardware-accelerated IEEE CRC32 over foreign buffers (`ffi-crc32`, `rt_ffi_crc32_slow`, `rt_lib_ffi_crc32`).
+# local
+def xa_air_rt_pal_ffi_crc32_routines():
+    return [
+        [
+            sym("routine"),
+            "rt_ffi_crc32",
+            [[sym("pv"), sym("val")], [sym("nv"), sym("val")], [sym("sv"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            sym("__sb__"),
+            [
+                sym("impl"),
+                [sym("wasm32"), [sym("tailcall"), "rt_ffi_crc32_slow", sym("pv"), sym("nv"), sym("sv")]],
+                [
+                    sym("portable"),
+                    [
+                        sym("let"),
+                        [
+                            [sym("wp"), sym("i64"), [sym("val->i64"), sym("pv")]],
+                            [sym("wn"), sym("i64"), [sym("val->i64"), sym("nv")]],
+                            [sym("ws"), sym("i64"), [sym("val->i64"), sym("sv")]]
+                        ],
+                        [
+                            sym("if"),
+                            [
+                                sym("and"),
+                                [sym("=="), [sym("and"), [sym("or"), [sym("or"), sym("wp"), sym("wn")], sym("ws")], 7], 0],
+                                [sym(">"), sym("wp"), 0],
+                                [sym("u<="), sym("wn"), 2147483648]
+                            ],
+                            [
+                                sym("let"),
+                                [
+                                    [sym("seed"), sym("i64"), [sym("and"), [sym("sar"), sym("ws"), 3], 4294967295]],
+                                    [sym("n"), sym("i64"), [sym("shr"), sym("wn"), 3]]
+                                ],
+                                [sym("if"), [sym("=="), sym("n"), 0], [sym("ret"), [sym("fix-word"), [sym("shl"), sym("seed"), 3]]]],
+                                [
+                                    sym("let"),
+                                    [
+                                        [
+                                            sym("c"),
+                                            sym("i64"),
+                                            [sym("call"), "rt_crc32_ieee_raw", sym("seed"), [sym("shr"), sym("wp"), 3], sym("n")]
+                                        ]
+                                    ],
+                                    [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("and"), sym("c"), 4294967295], 3]]]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ],
+            [sym("tailcall"), "rt_ffi_crc32_slow", sym("pv"), sym("nv"), sym("sv")]
+        ],
+        [
+            sym("routine"),
+            "rt_ffi_crc32_slow",
+            [[sym("pv"), sym("val")], [sym("nv"), sym("val")], [sym("sv"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [sym("p"), sym("i64"), [sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
+                    [sym("n"), sym("i64"), [sym("call"), "rt_ffi_val_to_i64", sym("nv")]],
+                    [sym("tk"), sym("i64"), [sym("and"), [sym("val->i64"), sym("sv")], 7]]
+                ],
+                [
+                    sym("if"),
+                    [sym("and"), [sym("!="), sym("tk"), 0], [sym("!="), sym("tk"), 6]],
+                    [sym("tailcall"), "rt_w1d_err_not_num_val"]
+                ],
+                [
+                    sym("let"),
+                    [
+                        [
+                            sym("seed"),
+                            sym("i64"),
+                            [
+                                sym("and"),
+                                [
+                                    sym("if"),
+                                    [sym("=="), sym("tk"), 0],
+                                    [sym("sar"), [sym("val->i64"), sym("sv")], 3],
+                                    [sym("call"), "rt_w1d_val_to_low_u64", sym("sv")]
+                                ],
+                                4294967295
+                            ]
+                        ]
+                    ],
+                    [sym("if"), [sym("=="), sym("p"), 0], sym("__nul__")],
+                    [sym("if"), [sym("or"), [sym("<"), sym("n"), 0], [sym("u>"), sym("n"), 268435456]], sym("__oob__")],
+                    [sym("if"), [sym(">"), sym("n"), 0], [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")]],
+                    [sym("if"), [sym("=="), sym("n"), 0], [sym("ret"), [sym("fix-word"), [sym("shl"), sym("seed"), 3]]]],
+                    [
+                        sym("ret"),
+                        [
+                            sym("fix-word"),
+                            [
+                                sym("shl"),
+                                [sym("and"), [sym("call"), "rt_crc32_ieee_raw", sym("seed"), sym("p"), sym("n")], 4294967295],
+                                3
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_lib_ffi_crc32",
+            [[sym("pv"), sym("val")], [sym("nv"), sym("val")], [sym("sv"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard"), sym("no-tc")],
+            [
+                sym("let"),
+                [
+                    [sym("wp"), sym("i64"), [sym("val->i64"), sym("pv")]],
+                    [sym("wn"), sym("i64"), [sym("val->i64"), sym("nv")]],
+                    [sym("ws"), sym("i64"), [sym("val->i64"), sym("sv")]]
+                ],
+                [
+                    sym("if"),
+                    [
+                        sym("or"),
+                        [sym("!="), [sym("and"), [sym("or"), [sym("or"), sym("wp"), sym("wn")], sym("ws")], 7], 0],
+                        [sym("<="), sym("wp"), 0],
+                        [sym("u>"), sym("wn"), 2147483648]
+                    ],
+                    [sym("ret"), [sym("i64->val"), 15]]
+                ],
+                [
+                    sym("let"),
+                    [
+                        [sym("seed"), sym("i64"), [sym("and"), [sym("sar"), sym("ws"), 3], 4294967295]],
+                        [sym("n"), sym("i64"), [sym("shr"), sym("wn"), 3]]
+                    ],
+                    [sym("if"), [sym("=="), sym("n"), 0], [sym("ret"), [sym("fix-word"), [sym("shl"), sym("seed"), 3]]]],
+                    [
+                        sym("let"),
+                        [
+                            [
+                                sym("c"),
+                                sym("i64"),
+                                [sym("call"), "rt_crc32_ieee_raw", sym("seed"), [sym("shr"), sym("wp"), 3], sym("n")]
+                            ]
+                        ],
+                        [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("and"), sym("c"), 4294967295], 3]]]
+                    ]
+                ]
+            ]
+        ]
+    ]
+
+# Raw compacted FFI scan/JSON/LEB128/CRC32 tail routines.
 # local
 def xa_air_rt_pal_ffi_scan_tail_raw():
     __th_1 = xa_air_rt_pal_ffi_expand((
@@ -8111,7 +8270,8 @@ def xa_air_rt_pal_ffi_scan_tail_raw():
     )(xa_air_rt_pal_ffi_be_f32_routines()))
     __th_2 = xa_append_fast(xa_air_rt_pal_ffi_json_long(), __th_1)
     __th_3 = xa_append_fast(xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_json_entry()), __th_2)
-    return xa_append_fast(xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_scan_slow_routines()), __th_3)
+    __th_4 = xa_append_fast(xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_scan_slow_routines()), __th_3)
+    return xa_append_fast(xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_crc32_routines()), __th_4)
 
 # Assemble FFI scan routines with caller-supplied tail (eager or lazy).
 # local

@@ -1803,7 +1803,10 @@ def xa_be_x64_r1w_preserves_vk1_p(ins, ok_val, ok_i64, gb, dec_m):
 # local
 def xa_be_x64_r1w_rt_vk1_p(tgt):
     return (
-        (lambda __xar_k: (True if al_equal(__xar_k, "rt_b_bytes_skip_ws") or al_equal(__xar_k, "rt_b_bytes_scan_atom") or al_equal(__xar_k, "rt_b_bytes_find_byte") or al_equal(__xar_k, "rt_b_bytes_find_byte_in") or al_equal(__xar_k, "rt_b_bytes_find_html_special") or al_equal(__xar_k, "rt_b_len") or al_equal(__xar_k, "rt_b_vec_len") or al_equal(__xar_k, "rt_b_str_len") or al_equal(__xar_k, "rt_b_map_len") or al_equal(__xar_k, "rt_b_at") or al_equal(__xar_k, "rt_b_vec_ref") or al_equal(__xar_k, "rt_b_car") or al_equal(__xar_k, "rt_b_cdr") or al_equal(__xar_k, "rt_b_nth") or al_equal(__xar_k, "rt_b_map_get") or al_equal(__xar_k, "rt_b_map_get_id_sub") or al_equal(__xar_k, "rt_b_map_get_sym_raw") or al_equal(__xar_k, "rt_b_map_has_sym_raw") or al_equal(__xar_k, "rt_b_map_get_str_sub") or al_equal(__xar_k, "rt_add2") or al_equal(__xar_k, "rt_sub2") or al_equal(__xar_k, "rt_mul2") or al_equal(__xar_k, "rt_div2") or al_equal(__xar_k, "rt_mod2") or al_equal(__xar_k, "rt_neg") or al_equal(__xar_k, "rt_add2_fold") or al_equal(__xar_k, "rt_sub2_fold") or al_equal(__xar_k, "rt_mul2_fold") or al_equal(__xar_k, "rt_i64_to_val") or al_equal(__xar_k, "rt_u64_to_val") or al_equal(__xar_k, "rt_str_range_to_sym") or al_equal(__xar_k, "rt_str_range_to_str") else None))(tgt)
+        xa_set_has(
+            tgt,
+            " rt_b_bytes_skip_ws rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_find_html_special rt_b_len rt_b_vec_len rt_b_str_len rt_b_map_len rt_b_at rt_b_vec_ref rt_b_car rt_b_cdr rt_b_nth rt_b_map_get rt_b_map_get_id_sub rt_b_map_get_sym_raw rt_b_map_has_sym_raw rt_b_map_get_str_sub rt_add2 rt_sub2 rt_mul2 rt_div2 rt_mod2 rt_neg rt_add2_fold rt_sub2_fold rt_mul2_fold rt_i64_to_val rt_u64_to_val rt_str_range_to_sym rt_str_range_to_str rt_ffi_read_i64_fx rt_ffi_read_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_read_u32_be rt_ffi_read_u64_be rt_ffi_read_u8 rt_ffi_ptr_add rt_ffi_crc32 rt_ffi_crc32c "
+        )
         if stringp(tgt)
         else None
     )
@@ -2478,10 +2481,14 @@ def xa_be_x64_r1w_post_ra_fix(air_fn, mir, ra, fast_ra_p, check_p, target, nogc_
 # (xa-air-l-r1w-fn), vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn), RA runs, and post-RA
 # unguarded-param R1 legalization fires only if an unguarded-param `i64` actually lost `vkind = 1` via raw spill.
 def xa_be_x64_ra_remat_core(air_fn00, fast_ra_p, check_p, target, nogc_fns, ipra_m, fn_lbl_map):
-    air_fn0a = xa_air_l_r1w_fn(air_fn00)
+    air_fn0a = xa_air_l_r1w_fn_ex(air_fn00, al_bool((not al_truthy(fast_ra_p))))
     air_fn0 = xa_be_x64_vsib_fold_fn(air_fn0a)
     air_fn1 = (air_fn0 if al_truthy(fast_ra_p) else xa_air_ra_remat_presplit(air_fn0, target))
-    air_fn = (air_fn1 if al_eq(air_fn1, air_fn0a) else xa_air_l_r1w_fn(air_fn1))
+    air_fn = (
+        air_fn1
+        if al_eq(air_fn1, air_fn0a)
+        else xa_air_l_r1w_fn_ex(air_fn1, al_bool((not al_truthy(fast_ra_p))))
+    )
     r0 = xa_be_x64_ra_remat_once(air_fn, fast_ra_p, check_p, target, nogc_fns, ipra_m)
     return xa_be_x64_r1w_post_ra_fix(nth(0, r0), nth(1, r0), nth(2, r0), fast_ra_p, check_p, target, nogc_fns, ipra_m, fn_lbl_map, 3)
 

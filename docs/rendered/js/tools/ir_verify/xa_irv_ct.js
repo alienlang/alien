@@ -2711,6 +2711,10 @@ function xcbSimdOpErr(op, ins) {
               : null
           )
           : null
+      ) : ((op === 278n) ? (
+        (al === 5n)
+          ? (al_truthy(xavRegOkP(r2)) ? (al_truthy(xavRegOkP(r3)) ? xavRegOkP(nth(4n, ins)) : null) : null)
+          : null
       ) : (((op === 112n) ||
         (op === 155n) ||
         (op === 157n) ||
@@ -2735,7 +2739,7 @@ function xcbSimdOpErr(op, ins) {
         ((al === 4n) || ((al === 5n) && al_equal(nth(4n, ins), 0n)))
           ? (al_truthy(xavRegOkP(r2)) ? xavRegOkP(r3) : null)
           : null
-      ) : ((al_truthy(xcbFmaP(op)) || al_truthy(xcbSimdThreeP(op))) ? ((al === 4n) ? (al_truthy(xavRegOkP(r2)) ? xavRegOkP(r3) : null) : null) : ((al === 3n) ? xavRegOkP(r2) : null))))))))))
+      ) : ((al_truthy(xcbFmaP(op)) || al_truthy(xcbSimdThreeP(op))) ? ((al === 4n) ? (al_truthy(xavRegOkP(r2)) ? xavRegOkP(r3) : null) : null) : ((al === 3n) ? xavRegOkP(r2) : null)))))))))))
       : null
   );
   if (al_truthy(ok)) {
@@ -2847,6 +2851,8 @@ function xcbSimdRead(st, op, ins) {
     } else {
       return [xcbReg(st, d), xcbReg(st, al_wrap((16n + x2))), xcbReg(st, al_wrap((16n + nth(3n, ins))))];
     }
+  } else if ((op === 278n)) {
+    return [xcbYmm(st, x2), xcbYmm(st, nth(3n, ins)), xcbYmm(st, nth(4n, ins))];
   } else if (al_truthy(xcbSimdThreeP(op))) {
     if (al_truthy(v256)) {
       return [xcbYmm(st, x2), xcbYmm(st, nth(3n, ins))];
@@ -3025,7 +3031,9 @@ function xcbSimdThreeP(op) {
       269n,
       270n,
       273n,
-      276n
+      276n,
+      277n,
+      278n
     ]
   );
 }
@@ -4910,8 +4918,8 @@ function xcbAvx2AllFailP(c0, st, xs, idx, wantK, needle) {
 }
 
 /**
- * Direct xcb-step CT checks for all 9 AVX/AVX2 opcodes 268..276: upper-lane 256-bit taint flow from every source,
- * 256-bit VEX destination clearing, GPR-only movemask writes preserving ymm0, vcmppd (270) FP sink, and bounds.
+ * Direct xcb-step CT checks for all 11 AVX/AVX2 opcodes 268..278: upper-lane 256-bit taint flow from every source
+ * (including 3-source vpblendvb mask), 256-bit VEX destination clearing, GPR-only movemask writes, vcmppd FP sink, and bounds.
  */
 // local
 /** @param {XaiCfgMap} c0 @returns {boolean} */
@@ -4934,7 +4942,12 @@ function xcbAvx2268276SelftestOkP(c0, st0) {
     [274n, 3n, 1n, 7n],
     [275n, 3n, 1n, 5n],
     [276n, 3n, 1n, 2n, 170n],
-    [276n, 3n, 2n, 1n, 170n]
+    [276n, 3n, 2n, 1n, 170n],
+    [277n, 3n, 1n, 2n],
+    [277n, 3n, 2n, 1n],
+    [278n, 3n, 1n, 2n, 2n],
+    [278n, 3n, 2n, 1n, 2n],
+    [278n, 3n, 2n, 2n, 1n]
   ];
   const pubClear = [
     [268n, 8n, 1n, 2n],
@@ -4947,7 +4960,10 @@ function xcbAvx2268276SelftestOkP(c0, st0) {
     [275n, 8n, 1n, 0n],
     [275n, 8n, 1n, 255n],
     [276n, 8n, 1n, 2n, 0n],
-    [276n, 8n, 1n, 2n, 255n]
+    [276n, 8n, 1n, 2n, 255n],
+    [277n, 8n, 1n, 2n],
+    [278n, 8n, 1n, 2n, 2n],
+    [278n, 8n, 1n, 1n, 2n]
   ];
   const badOps = [
     [268n, -1n, 1n, 2n],
@@ -5001,7 +5017,18 @@ function xcbAvx2268276SelftestOkP(c0, st0) {
     [276n, 8n, 1n, 2n, 1.0],
     [276n, 8n, 1n, 2n, null],
     [276n, 8n, 1n, 2n],
-    [276n, 8n, 1n, 2n, 170n, 0n]
+    [276n, 8n, 1n, 2n, 170n, 0n],
+    [277n, 8n, 16n, 2n],
+    [277n, 8n, 1n],
+    [277n, 8n, 1n, 2n, 0n],
+    [278n, 16n, 1n, 2n, 3n],
+    [278n, 8n, 16n, 2n, 3n],
+    [278n, 8n, 1n, 16n, 3n],
+    [278n, 8n, 1n, 2n, 16n],
+    [278n, 8n, 1n, 2n, -1n],
+    [278n, 8n, 1n, 2n, null],
+    [278n, 8n, 1n, 2n],
+    [278n, 8n, 1n, 2n, 3n, 0n]
   ];
   const [c1, s1, k1, t1] = xcbStep(c0, stSec, [271n, 0n, 1n], 0n);
   const [c2, s2, k2, t2] = xcbStep(c0, stSec, [272n, 0n, 1n], 1n);

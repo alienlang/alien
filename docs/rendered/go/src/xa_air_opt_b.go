@@ -564,8 +564,11 @@ func xaAirOptLFmmDef(insts any, i int64, c any) any {
 	} else {
 		ins := alVecRef(insts, i)
 		ds := xaAirInstDsts(ins)
-		if (pairp(ds) && alEqual(alStr(alHead(alHead(ds))), alStr(c))) {
-			if alEqual(alStr(xaAirInstOp(ins)), "l.fcmp") {
+		d0 := func() any { if pairp(ds) { return alHead(alHead(ds)) }; return nil }()
+		if ((!(d0 == nil)) &&
+			alEqual(func() any { if stringp(d0) { return d0 }; return alStr(d0) }(), func() any { if stringp(c) { return c }; return alStr(c) }())) {
+			op := xaAirInstOp(ins)
+			if alEqual(func() any { if stringp(op) { return op }; return alStr(op) }(), "l.fcmp") {
 				return ins
 			} else {
 				return nil
@@ -1376,24 +1379,24 @@ func xaAirOptLFmmMemCarriedP(blocks any, blkidx any, valtbl any, dst any, x any,
 func xaAirOptLFmmMatch(blk any, blocks any, blkidx any, valtbl any) any {
 	term := xaAirBlkTerm(blk)
 	targs := func() any { if ((!(term == nil)) && alEqual(alStr(xaAirTermOp(term)), "br")) { return xaAirTermArgs(term) }; return nil }()
-	shp := func() any {
+	insts := func() any {
 		if (pairp(targs) &&
 			(xaListLen(targs) == 3) &&
 			alEq(xaAirVOpTag(nth(0, targs)), alSym("var")) &&
 			alEq(xaAirVOpTag(nth(1, targs)), alSym("blk-ref")) &&
 			alEq(xaAirVOpTag(nth(2, targs)), alSym("blk-ref"))) {
-			return xaAirOptLFmmShape(nth(1, targs), nth(2, targs), term, blocks, blkidx)
+			return xaAirBlkInsts(blk)
 		} else {
 			return nil
 		}
 	}()
-	insts := xaAirBlkInsts(blk)
-	ci := func() any { if (shp == nil) { return nil }; return xaAirOptLFmmDef(insts, alWrap((alLen(insts) - 1)), xaAirVOpArg1(nth(0, targs))) }()
+	ci := func() any { if (insts == nil) { return nil }; return xaAirOptLFmmDef(insts, alWrap((alLen(insts) - 1)), xaAirVOpArg1(nth(0, targs))) }()
 	cargs := func() any { if (ci == nil) { return nil }; return xaAirInstArgs(ci) }()
 	pred := func() any { if ((ci == nil) || (!(xaListLen(cargs) == 3))) { return nil }; return xaAirOptLFmmPred(cargs) }()
-	tv := func() any { if (pred == nil) { return nil }; return xaAirOptLFmmAt(nth(3, shp), nth(5, shp)) }()
-	fv := func() any { if (pred == nil) { return nil }; return xaAirOptLFmmAt(nth(4, shp), nth(5, shp)) }()
-	if ((!(pred == nil)) &&
+	shp := func() any { if (pred == nil) { return nil }; return xaAirOptLFmmShape(nth(1, targs), nth(2, targs), term, blocks, blkidx) }()
+	tv := func() any { if (shp == nil) { return nil }; return xaAirOptLFmmAt(nth(3, shp), nth(5, shp)) }()
+	fv := func() any { if (shp == nil) { return nil }; return xaAirOptLFmmAt(nth(4, shp), nth(5, shp)) }()
+	if ((!(shp == nil)) &&
 		alEq(xaAirVOpTag(tv), alSym("var")) &&
 		alEq(xaAirVOpTag(fv), alSym("var")) &&
 		alTruthy(xaAirVTypeIsP(xaAirVOpType(tv, valtbl), "f64")) &&
@@ -1463,17 +1466,27 @@ func xaAirOptLFmmFresh(n int64, valtbl any, blkidx any) any {
 	}
 }
 
-// Rewrites every fusable block from index `b` on: `(blocks-in-order . changed)`.
+// Rewrites every fusable block from index `b` on: `(blocks-in-order . changed)` (zero-alloc when unchanged).
 func xaAirOptLFmmScan(blocks any, b int64, nb int64, valtbl any, blkidx any, n int64, acc any, changed any) any {
 	if (b >= nb) {
-		return alCons(reverse(acc), changed)
+		return alCons(func() any { if alTruthy(changed) { return reverse(acc) }; return nil }(), changed)
 	} else {
 		blk := alVecRef(blocks, b)
 		m := xaAirOptLFmmMatch(blk, blocks, blkidx, valtbl)
 		if (m == nil) {
-			return xaAirOptLFmmScan(blocks, alWrap((b + 1)), nb, valtbl, blkidx, n, alCons(blk, acc), changed)
+			return xaAirOptLFmmScan(
+				blocks,
+				alWrap((b + 1)),
+				nb,
+				valtbl,
+				blkidx,
+				n,
+				func() any { if alTruthy(changed) { return alCons(blk, acc) }; return acc }(),
+				changed,
+			)
 		} else {
 			nr := xaAirOptLFmmFresh(n, valtbl, blkidx)
+			pfx := func() any { if alTruthy(changed) { return acc }; return xaAirOptCi64BlkPfx(blocks, 0, b, nil) }()
 			return xaAirOptLFmmScan(
 				blocks,
 				alWrap((b + 1)),
@@ -1481,7 +1494,7 @@ func xaAirOptLFmmScan(blocks any, b int64, nb int64, valtbl any, blkidx any, n i
 				valtbl,
 				blkidx,
 				alWrap((alTail(nr) + 1)),
-				alCons(xaAirOptLFmmRewrite(blk, m, alHead(nr)), acc),
+				alCons(xaAirOptLFmmRewrite(blk, m, alHead(nr)), pfx),
 				true,
 			)
 		}

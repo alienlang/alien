@@ -1076,6 +1076,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       case int64_t{274}:
       case int64_t{275}:
       case int64_t{276}:
+      case int64_t{278}:
       {
         return int64_t{6};
       }
@@ -1196,6 +1197,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       case int64_t{271}:
       case int64_t{272}:
       case int64_t{273}:
+      case int64_t{277}:
       {
         return int64_t{5};
       }
@@ -3355,7 +3357,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   } else if (((op >= int64_t{249}) && (op <= int64_t{260})) ||
     (op == int64_t{264}) ||
     (op == int64_t{265}) ||
-    ((op >= int64_t{268}) && (op <= int64_t{276}))) {
+    ((op >= int64_t{268}) && (op <= int64_t{278}))) {
     return xa_enc_avx2_int_raw(op, ins, acc);
   } else {
     return xa_enc_inst_raw_high(ins, vaddr, lbls, acc);
@@ -3372,7 +3374,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Encode first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..276.
+/// Encode first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..278.
 [[nodiscard]] AlVal xa_enc_avx2_int_raw(auto op, auto ins, auto acc) {
   const auto d = xa_chk_reg16(al_nth(int64_t{1}, ins), "avx2-int");
   const auto s = xa_chk_reg16(al_nth(int64_t{2}, ins), "avx2-int");
@@ -3582,13 +3584,39 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           ib
         ), acc);
       }
+      case int64_t{277}:
+      {
+        return xa_enc_vex_yyy_pp_raw(
+          int64_t{2},
+          int64_t{1},
+          int64_t{0},
+          int64_t{55},
+          d,
+          s,
+          xa_chk_reg16(al_nth(int64_t{3}, ins), "vpcmpgtq"),
+          acc
+        );
+      }
+      case int64_t{278}:
+      {
+        const auto s2 = xa_chk_reg16(al_nth(int64_t{3}, ins), "vpblendvb");
+        const auto m = xa_chk_reg16(al_nth(int64_t{4}, ins), "vpblendvb");
+        return al_cons(xa_pk6(
+          int64_t{196},
+          xa_vex_b1(xa_reg_hi(d), xa_reg_hi(s2), int64_t{3}),
+          xa_vex_b2_pp(int64_t{0}, s, int64_t{1}, int64_t{1}),
+          int64_t{76},
+          xa_modrm(int64_t{3}, xa_reg_lo(d), xa_reg_lo(s2)),
+          al_shl(m, int64_t{4})
+        ), acc);
+      }
       default: break;
     }
   }
   return xa_x64_mir_unknown_err(op);
 }
 
-/// Render first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..276 in Intel-syntax GAS.
+/// Render first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..278 in Intel-syntax GAS.
 [[nodiscard]] AlVal xa_gas_avx2_int(auto op, auto ins) {
   const auto d = xa_chk_reg16(al_nth(int64_t{1}, ins), "avx2-int");
   const auto s = xa_chk_reg16(al_nth(int64_t{2}, ins), "avx2-int");
@@ -3603,6 +3631,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       case int64_t{268}:
       case int64_t{269}:
       case int64_t{273}:
+      case int64_t{277}:
       {
         return xa_gas_yyy(
           [&]() -> AlVal {
@@ -3636,6 +3665,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                 case int64_t{273}:
                 {
                   return "  vpsubd ";
+                }
+                case int64_t{277}:
+                {
+                  return "  vpcmpgtq ";
                 }
                 default: break;
               }
@@ -3772,6 +3805,22 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             xa_ymm_name(xa_chk_reg16(al_nth(int64_t{3}, ins), "vpblendd")),
             ", ",
             al_str(xa_chk_u8(al_nth(int64_t{4}, ins), "vpblendd")),
+            "\n"
+          )
+        );
+      }
+      case int64_t{278}:
+      {
+        return xa_cat5(
+          "  vpblendvb ",
+          xa_ymm_name(d),
+          ", ",
+          xa_ymm_name(s),
+          xa_cat5(
+            ", ",
+            xa_ymm_name(xa_chk_reg16(al_nth(int64_t{3}, ins), "vpblendvb")),
+            ", ",
+            xa_ymm_name(xa_chk_reg16(al_nth(int64_t{4}, ins), "vpblendvb")),
             "\n"
           )
         );

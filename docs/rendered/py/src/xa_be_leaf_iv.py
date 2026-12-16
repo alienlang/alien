@@ -1669,14 +1669,10 @@ def xa_be_leaf_iv_trunc_id_p(st, env, cfg, se, x):
     )
     av = (xa_be_leaf_iv_opv_env(st, env, x) if (al_len(wty) > 0) else None)
     return (
-        (
-            ((al_bool((xa_be_leaf_iv_lo(av) >= -128)) and al_bool((xa_be_leaf_iv_hi(av) <= 127))) if al_equal(wty, "i8") else ((al_bool((xa_be_leaf_iv_lo(av) >= -32768)) and al_bool((xa_be_leaf_iv_hi(av) <= 32767))) if al_equal(wty, "i16") else ((
-                al_bool((xa_be_leaf_iv_lo(av) >= -2147483648)) and
-                al_bool((xa_be_leaf_iv_hi(av) <= 2147483647))
-            ) if al_equal(wty, "i32") else None)))
-            if al_equal(sop, "l.sext")
-            else (al_bool((xa_be_leaf_iv_uhi(av) <= 255)) if al_equal(wty, "i8") else (al_bool((xa_be_leaf_iv_uhi(av) <= 65535)) if al_equal(wty, "i16") else (al_bool((xa_be_leaf_iv_uhi(av) <= 4294967295)) if al_equal(wty, "i32") else None)))
-        )
+        (((al_bool((xa_be_leaf_iv_lo(av) >= -128)) and al_bool((xa_be_leaf_iv_hi(av) <= 127))) if al_equal(wty, "i8") else ((al_bool((xa_be_leaf_iv_lo(av) >= -32768)) and al_bool((xa_be_leaf_iv_hi(av) <= 32767))) if al_equal(wty, "i16") else ((
+            al_bool((xa_be_leaf_iv_lo(av) >= -2147483648)) and
+            al_bool((xa_be_leaf_iv_hi(av) <= 2147483647))
+        ) if al_equal(wty, "i32") else None))) if al_equal(sop, "l.sext") else (al_bool((xa_be_leaf_iv_uhi(av) <= 255)) if al_equal(wty, "i8") else (al_bool((xa_be_leaf_iv_uhi(av) <= 65535)) if al_equal(wty, "i16") else (al_bool((xa_be_leaf_iv_uhi(av) <= 4294967295)) if al_equal(wty, "i32") else None))))
         if vecp(av)
         else None
     )
@@ -1758,7 +1754,7 @@ def xa_be_leaf_iv_inst_eval(st, env, ins):
                     al_equal(sym_2, "rt_ffi_read_leb128_to") or
                     al_equal(sym_2, "rt_ffi_read_zigzag_to") or
                     al_equal(sym_2, "rt_ffi_write_leb128") or
-                    al_equal(sym_2, "rt_ffi_write_zigzag")) else (xa_be_leaf_iv_sv(True, 0, 34359738360, True) if al_equal(sym_2, "rt_ffi_crc32c") else (xa_be_leaf_iv_sv(True, 0, 2147483648, True) if (al_equal(sym_2, "rt_ffi_memset") or
+                    al_equal(sym_2, "rt_ffi_write_zigzag")) else (xa_be_leaf_iv_sv(True, 0, 34359738360, True) if (al_equal(sym_2, "rt_ffi_crc32") or al_equal(sym_2, "rt_ffi_crc32c")) else (xa_be_leaf_iv_sv(True, 0, 2147483648, True) if (al_equal(sym_2, "rt_ffi_memset") or
                     al_equal(sym_2, "rt_ffi_memcpy") or
                     al_equal(sym_2, "rt_ffi_copy_at") or
                     al_equal(sym_2, "rt_ffi_skip_json_ws") or
