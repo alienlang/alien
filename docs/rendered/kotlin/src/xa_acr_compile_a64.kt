@@ -1735,7 +1735,7 @@ fun xaAcrCompileA64ObjTdFpc(forms: Any?, td: Any?, o2P: Any?, preemptP: Any?, li
                     Pair("sdk", null),
                     Pair("bss-lbls", cddr(rtSplit))
                 )
-                val bundle = xaBeA64EmitObjBundle(codeAll, dataAll, cadr(rtSplit), gdefs, null, td1, opts)
+                val bundle = xaObjMarkRoOk(xaBeA64EmitObjBundle(codeAll, dataAll, cadr(rtSplit), gdefs, null, td1, opts))
                 val acrExts = xaAirRtPalExtNamesLoop(optRforms0, listOf("madvise", "_exit"))
                 val _xchk = xaObjCheckExts(xaObjBExts(bundle), xaObjX64StrSet(acrExts, xaObjAllowedExtsTd(exts, td1)))
                 return Pair(if (appleP != null) xaObjMachoEmit(bundle) else xaObjElfEmit(bundle), ffi)

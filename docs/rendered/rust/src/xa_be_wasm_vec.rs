@@ -730,14 +730,17 @@ fn xa_be_wasm_imm_lbl_p(nm: Val) -> Val {
         al_or(
             string_eq_at(nm, 0, "xstr_"),
             || al_or(
-                string_eq_at(nm, 0, "xsymn_"),
+                string_eq_at(nm, 0, "xsymp_"),
                 || al_or(
-                    string_eq_at(nm, 0, "xbign_"),
+                    string_eq_at(nm, 0, "xsymn_"),
                     || al_or(
-                        string_eq_at(nm, 0, "xen_"),
+                        string_eq_at(nm, 0, "xbign_"),
                         || al_or(
-                            string_eq_at(nm, 0, "xbw_df64_"),
-                            || al_or(string_eq_at(nm, 0, "xbw_qsf64_"), || string_eq_at(nm, 0, "xbw_dtv_"))
+                            string_eq_at(nm, 0, "xen_"),
+                            || al_or(
+                                string_eq_at(nm, 0, "xbw_df64_"),
+                                || al_or(string_eq_at(nm, 0, "xbw_qsf64_"), || string_eq_at(nm, 0, "xbw_dtv_"))
+                            )
                         )
                     )
                 )

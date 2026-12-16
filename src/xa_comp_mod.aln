@@ -490,7 +490,7 @@
     (let* ((n (xa-list-len symord))
            (id0 (str (car (car symord))))
            (slbl0 (if (fx= (len objpfx) 0) (cat "xsym_" id0) (xa-cat3 objpfx "xsym_" id0)))
-           (nlbl0 (if (fx= (len objpfx) 0) (cat "xsymn_" id0) (xa-cat3 objpfx "xsymn_" id0)))
+           (plbl0 (if (fx= (len objpfx) 0) (cat "xsymp_" id0) (xa-cat3 objpfx "xsymp_" id0)))
            (l-lp (cat ".Lsi_lp_" objpfx))
            (l-dn (cat ".Lsi_dn_" objpfx)))
       (xa-asm buf
@@ -499,11 +499,12 @@
         (label l-lp)
         (cmp-ri 3 (fx* n 8))
         (jcc "ae" l-dn)
-        (lea-rip 7 nlbl0)
+        (lea-rip 7 plbl0)
         (mov-rr 10 14)
         (shr-ri 10 3)
         (add-rr 7 10)
-        (movzx-rm8 6 7 -1)
+        (movzx-rm8 6 7 0)
+        (add-ri 7 1)
         (lea-rm 11 6 2)
         (shl-ri 11 3)
         (add-rr 14 11)
@@ -1028,7 +1029,10 @@
 ;; Emit packed NUL-terminated C-string name buffers (`xsymn_*`) passed to `rt_intern_buf` at startup, ending 8B-aligned.
 ;; When `xa-init-syms-loop-p` holds, prefixes each `xsymn_*` label with its 1-byte length for zero-strlen O(1) interning.
 (def xa-emit-data-symstrs (symord mod acc)
-  (if (null symord) acc (xa-emit-data-symstrs-loop symord mod (xa-init-syms-loop-p symord) acc)))
+  (if (null symord) acc
+    (let* ((pfx-p (xa-init-syms-loop-p symord))
+           (acc1 (if pfx-p (xa-asm acc (label (xa-obj-sym "xsymp_" (car (car symord)) mod))) acc)))
+      (xa-emit-data-symstrs-loop symord mod pfx-p acc1))))
 
 ;; Emit NUL-terminated decimal C-string buffers (`xbign_*`) passed to `rt_cstr_to_num` at startup.
 (def xa-emit-data-bigstrs (bigord mod acc)
@@ -1386,18 +1390,22 @@
          (aliases (car r)))
     (if (fx= (map-len aliases) 0) fwd (xa-air-pool-raw-data-aliases (cdr r) aliases nil))))
 
-;; Emit the shared user `.data` globals, strings, and constant-pool prefix (through `d8b`) for `mod`.
+;; Emit immutable constant pools (`symstrs`, `bigstrs`, `strs`, `xcmdata`) for `mod` ahead of mutable user globals.
 (def- xa-emit-user-data-prefix (mod pool-p)
+  (let* ((rbigs (reverse (xa-cmod-xcmbigord mod))) (rsyms (reverse (xa-cmod-xcmsymord mod))))
+    (->> nil (xa-emit-data-symstrs rsyms mod) (xa-emit-data-bigstrs rbigs mod)
+      (xa-emit-data-strs (reverse (xa-cmod-xcmstrord mod)) mod)
+      (xa-rev-prepend (if pool-p (xa-air-pool-raw-data (xa-cmod-xcmdata mod)) (reverse (xa-cmod-xcmdata mod)))))))
+
+;; Append mutable user global slots (`xa_user_globals_start..end`) after closures/tables so end markers never alias RO pools.
+(def- xa-emit-user-data-globals (mod acc)
   (let* ((rbigs (reverse (xa-cmod-xcmbigord mod))) (rsyms (reverse (xa-cmod-xcmsymord mod)))
-         (d0 (xa-asm nil (label "xa_user_globals_start") (label "xa_const_globals_start")))
+         (d0 (xa-asm acc (align8) (label "xa_user_globals_start") (label "xa_const_globals_start")))
          (d4 (->> d0 (xa-emit-data-bigslots rbigs mod)
                 (xa-emit-data-quoslots (reverse (xa-cmod-xcmquos mod)) mod) (xa-emit-data-symslots rsyms mod)))
          (d4d (xa-emit-data-globs (reverse (xa-cmod-xcmglobord mod)) mod
-                (xa-asm d4 (label "xa_const_globals_end") (label "xa_mut_globals_start"))))
-         (d5 (xa-asm d4d (label "xa_mut_globals_end") (label "xa_user_globals_end"))))
-    (->> d5 (xa-emit-data-symstrs rsyms mod) (xa-emit-data-bigstrs rbigs mod)
-      (xa-emit-data-strs (reverse (xa-cmod-xcmstrord mod)) mod)
-      (xa-rev-prepend (if pool-p (xa-air-pool-raw-data (xa-cmod-xcmdata mod)) (reverse (xa-cmod-xcmdata mod)))))))
+                (xa-asm d4 (label "xa_const_globals_end") (label "xa_mut_globals_start")))))
+    (xa-asm d4d (label "xa_mut_globals_end") (label "xa_user_globals_end"))))
 
 ;; Build user `.data` with optional constant pooling, `BTBL2`, and closure shaking (`live-m`).
 (def xa-build-user-data-opts-live (mod pool-p btbl-p live-m)
@@ -1407,7 +1415,7 @@
          (d9 (xa-emit-data-fnclos-sel (xa-cmod-xcmfunord mod) mod exp-m live-m d8b))
          (d11 (xa-emit-data-exports-body exps mod (xa-asm d9 (label "xa_exports_table"))))
          (d12 (if btbl-p (xa-emit-data-btbl mod d11) (xa-emit-exports-term-onto d11))))
-    (->> d12 (xa-emit-data-prof-table mod) reverse)))
+    (->> d12 (xa-emit-data-prof-table mod) (xa-emit-user-data-globals mod) reverse)))
 
 ;; Build user `.data` with optional constant pooling and `BTBL2` backtrace table (retains all closures for JIT/legacy).
 (def xa-build-user-data-opts (mod pool-p btbl-p)
@@ -1549,7 +1557,7 @@
                      (->> d11 xa-emit-exports-btbl2-term-onto (xa-emit-data-btbl2-body kept-ord mod2)
                        (xa-emit-data-lam-btbl2-fwd (reverse xdat) mod2 xen-set) xa-emit-btbl2-end-onto)
                      (xa-emit-exports-term-onto d11))))
-         (reverse (if (xa-sb-has-p "xa_prof_table" live-m) (xa-emit-data-prof-table mod2 d12) d12)))))))
+         (reverse (xa-emit-user-data-globals mod2 (if (xa-sb-has-p "xa_prof_table" live-m) (xa-emit-data-prof-table mod2 d12) d12))))))))
 
 ;; Build function-shaken user `.data` keeping `BTBL2` backtrace metadata enabled.
 (def xa-build-user-data-shaken-fns (mod live-m kept-fns kept-flbls)
@@ -1562,7 +1570,7 @@
     (let* ((d8b (xa-emit-user-data-prefix mod t))
            (d9 (xa-emit-data-fnclos-live (xa-cmod-xcmfunord mod) mod live-m d8b))
            (d10 (if (xa-sb-has-p "xa_prof_table" live-m) (xa-emit-data-prof-table mod d9) d9)))
-      (reverse d10))))
+      (reverse (xa-emit-user-data-globals mod d10)))))
 
 ;; Run either `-O2` or standard `-O1` IR peephole optimization on a function's instruction list.
 (def xa-peephole-for-mod (insts mod)

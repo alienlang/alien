@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 181 fns, 0 structs | 25 effectful]
+// [Alien pure view (ts) | 182 fns, 0 structs | 25 effectful]
 // effects: sys-exec=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2625,6 +2625,20 @@ function xatIrvpBiPairs(todo: unknown, acc: unknown): unknown {
   }
 }
 
+/** Parse `"sfx:arity[:flbl] "` entries from a flat `xa-air-rt-bclo-table-{a,b}` string into `"rt_clo_<sfx>"` keys. */
+// local
+function xatIrvpBcloFlat(s: unknown, i: bigint, n: bigint, acc: unknown): unknown {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const sp = stringFind(s, " ", i);
+    const end = ((sp < 0n) ? n : sp);
+    const co = stringFind(s, ":", i);
+    const acc1 = (((co > i) && (co < end)) ? mapPut(acc, ("rt_clo_" + al_sub(s, i, co)), true) : acc);
+    return xatIrvpBcloFlat(s, al_wrap((end + 1n)), n, acc1);
+  }
+}
+
 /** Collect `"rt_clo_<name>"` keys from `xa-air-rt-bclo-table-{a,b}` descriptors in worklist `todo`. */
 // local
 function xatIrvpBcloDescs(todo: unknown, acc: unknown): unknown {
@@ -2633,7 +2647,9 @@ function xatIrvpBcloDescs(todo: unknown, acc: unknown): unknown {
   } else {
     const x = head(todo);
     const r = tail(todo);
-    if ((!pairp(x))) {
+    if ((stringp(x) && (stringFind(x, ":", 0n) >= 0n) && (stringFind(x, " ", 0n) >= 0n))) {
+      return xatIrvpBcloDescs(r, xatIrvpBcloFlat(x, 0n, al_len(x), acc));
+    } else if ((!pairp(x))) {
       return xatIrvpBcloDescs(r, acc);
     } else {
       const acc1 = (

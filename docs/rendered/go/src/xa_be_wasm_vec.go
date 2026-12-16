@@ -943,18 +943,23 @@ func xaBeWasmImmLblP(nm any) any {
 				stringEqAt(nm, 0, "xstr_"),
 				func() any {
 					return alOr(
-						stringEqAt(nm, 0, "xsymn_"),
+						stringEqAt(nm, 0, "xsymp_"),
 						func() any {
 							return alOr(
-								stringEqAt(nm, 0, "xbign_"),
+								stringEqAt(nm, 0, "xsymn_"),
 								func() any {
 									return alOr(
-										stringEqAt(nm, 0, "xen_"),
+										stringEqAt(nm, 0, "xbign_"),
 										func() any {
 											return alOr(
-												stringEqAt(nm, 0, "xbw_df64_"),
+												stringEqAt(nm, 0, "xen_"),
 												func() any {
-													return alOr(stringEqAt(nm, 0, "xbw_qsf64_"), func() any { return stringEqAt(nm, 0, "xbw_dtv_") })
+													return alOr(
+														stringEqAt(nm, 0, "xbw_df64_"),
+														func() any {
+															return alOr(stringEqAt(nm, 0, "xbw_qsf64_"), func() any { return stringEqAt(nm, 0, "xbw_dtv_") })
+														},
+													)
 												},
 											)
 										},

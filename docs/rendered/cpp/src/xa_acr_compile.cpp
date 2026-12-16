@@ -7394,19 +7394,21 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       const auto exp_csyms = xa_obj_export_c_syms(exps, nullptr);
       const auto gdefs = al_if(al_truthy(lib_p), [&]() { return xa_append_fast(xa_ffi_lifecycle_names_for_tgt(pfx, td1), exp_csyms); }, [&]() { return al_cons("main", exp_csyms); });
       return al_cons(xa_obj_elf_emit(
-        xa_emit_x64_obj_bundle_opts(
-          ncode,
-          ndata,
-          al_head(al_tail(rt_split)),
-          gdefs,
-          ext_syms,
-          al_list(
-            al_cons(al_sym("lib-p"), lib_p),
-            al_cons(al_sym("lib-pfx"), pfx),
-            al_cons(al_sym("rt-bss-labels"), rt_bss_labels),
-            al_cons(al_sym("tc-r15"), true),
-            al_cons(al_sym("win64"), nullptr),
-            al_cons(al_sym("target"), td1)
+        xa_obj_mark_ro_ok(
+          xa_emit_x64_obj_bundle_opts(
+            ncode,
+            ndata,
+            al_head(al_tail(rt_split)),
+            gdefs,
+            ext_syms,
+            al_list(
+              al_cons(al_sym("lib-p"), lib_p),
+              al_cons(al_sym("lib-pfx"), pfx),
+              al_cons(al_sym("rt-bss-labels"), rt_bss_labels),
+              al_cons(al_sym("tc-r15"), true),
+              al_cons(al_sym("win64"), nullptr),
+              al_cons(al_sym("target"), td1)
+            )
           )
         )
       ), ffi);

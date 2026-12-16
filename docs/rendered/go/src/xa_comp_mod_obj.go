@@ -1742,7 +1742,7 @@ func xaObjX64EmitBundleWithTmpl(codeInsts any, dataInsts any, bssSize any, globa
 	)
 	extM := xaObjX64StrSet(extSyms, map[any]any{})
 	textSyms := xaObjX64MkSecSyms(textOrd, alSym("text"), textSz, alSym("func"), nil)
-	dataSyms := xaObjX64MkSecSyms(dataOrd, alSym("data"), dataSz, alSym("obj"), nil)
+	dataSyms := xaObjX64DataDefs(ndata, dataM, nil, nil)
 	localDefs := append(textSyms, append(dataSyms, bssSyms))
 	symM := xaObjX64SymMap(localDefs, map[any]any{})
 	gdefsResolved := xaObjX64ResolveGlobals(globalDefs, symM, nil)
@@ -2275,21 +2275,23 @@ func xaObjFinishX64Tmpl(cmod0 any, topFn any, libP any, libPfx any, exps any, ex
 		alCons(alSym("rt-bss-labels"), rtBssLabels),
 		alCons(alSym("target"), tgtDesc),
 	}
-	bundle := xaObjLeafAttach(
-		xaObjX64EmitBundleWithTmpl(
+	bundle := xaObjMarkRoOk(
+		xaObjLeafAttach(
+			xaObjX64EmitBundleWithTmpl(
+				ncode,
+				ndata,
+				alHead(alTail(rtSplit)),
+				gdefs,
+				extSyms,
+				bopts,
+				rtPos,
+				rtSdefs,
+				rtCacc,
+			),
 			ncode,
-			ndata,
-			alHead(alTail(rtSplit)),
-			gdefs,
-			extSyms,
-			bopts,
-			rtPos,
-			rtSdefs,
-			rtCacc,
+			"x86-64",
+			func() any { if alTruthy(libP) { return expCsyms }; return nil }(),
 		),
-		ncode,
-		"x86-64",
-		func() any { if alTruthy(libP) { return expCsyms }; return nil }(),
 	)
 	return xaObjEmitElfWithDbg(bundle, modf, tgtDesc)
 }
@@ -2615,11 +2617,13 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 				alCons(alSym("win64"), win64P),
 				alCons(alSym("target"), tgtDesc),
 			}
-			bundle := xaObjLeafAttach(
-				xaEmitX64ObjBundleOpts(ncode, ndata, alHead(alTail(rtSplit)), gdefs, extSyms, bopts),
-				ncode,
-				"x86-64",
-				func() any { if alTruthy(libP) { return expCsyms }; return nil }(),
+			bundle := xaObjMarkRoOk(
+				xaObjLeafAttach(
+					xaEmitX64ObjBundleOpts(ncode, ndata, alHead(alTail(rtSplit)), gdefs, extSyms, bopts),
+					ncode,
+					"x86-64",
+					func() any { if alTruthy(libP) { return expCsyms }; return nil }(),
+				),
 			)
 			if ((!(tgtDesc == nil)) && alTruthy(xaTgtCoffP(tgtDesc))) {
 				dbg := func() any { if (xaListLen(tgtDesc) > 8) { return nth(8, tgtDesc) }; return nil }()
@@ -3120,11 +3124,13 @@ func xaObjA64BuildBundle(ir any, libP any, libPfx any, minos any, sdk any, exts 
 		alCons(alSym("sdk"), xaObjParseVer(sdk)),
 		alCons(alSym("bss-lbls"), nth(4, ir)),
 	}
-	bundle := xaObjLeafAttach(
-		xaBeA64EmitObjBundle(nth(0, ir), nth(1, ir), nth(2, ir), nth(3, ir), nil, tgtDesc, opts),
-		nth(0, ir),
-		"aarch64",
-		xaBeLeafGmExports(nth(3, ir), libP, libPfx),
+	bundle := xaObjMarkRoOk(
+		xaObjLeafAttach(
+			xaBeA64EmitObjBundle(nth(0, ir), nth(1, ir), nth(2, ir), nth(3, ir), nil, tgtDesc, opts),
+			nth(0, ir),
+			"aarch64",
+			xaBeLeafGmExports(nth(3, ir), libP, libPfx),
+		),
 	)
 	_xchk := xaObjCheckExts(xaObjBExts(bundle), xaObjAllowedExtsTd(exts, tgtDesc))
 	return bundle

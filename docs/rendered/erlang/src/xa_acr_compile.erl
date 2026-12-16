@@ -2462,20 +2462,22 @@ xa_acr_compile_x64_obj_td_fpc(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryByt
                         false -> al_cons("main", ExpCsyms)
                     end,
                     al_cons(xa_obj_elf_emit(
-    xa_emit_x64_obj_bundle_opts(
-        Ncode,
-        Ndata,
-        al_car(al_cdr(RtSplit)),
-        Gdefs,
-        ExtSyms,
-        [
-            al_cons('lib-p', LibP),
-            al_cons('lib-pfx', Pfx),
-            al_cons('rt-bss-labels', RtBssLabels),
-            al_cons('tc-r15', true),
-            [win64],
-            al_cons(target, Td1)
-        ]
+    xa_obj_mark_ro_ok(
+        xa_emit_x64_obj_bundle_opts(
+            Ncode,
+            Ndata,
+            al_car(al_cdr(RtSplit)),
+            Gdefs,
+            ExtSyms,
+            [
+                al_cons('lib-p', LibP),
+                al_cons('lib-pfx', Pfx),
+                al_cons('rt-bss-labels', RtBssLabels),
+                al_cons('tc-r15', true),
+                [win64],
+                al_cons(target, Td1)
+            ]
+        )
     )
 ), Ffi)
                 end

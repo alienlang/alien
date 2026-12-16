@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 163 fns, 0 structs | 5 effectful]
+% [Alien pure view (erlang) | 164 fns, 0 structs | 5 effectful]
 -module(alien_mod).
 -export([xa_json_esc_str/1, xa_trace_fresh_params/3, xa_trace_retcounts/1, xa_cli_val_flag_p/1, xa_cli_no_typecheck_loop/1, xa_cli_no_typecheck_direct_p/0, xa_cli_no_typecheck_p/0, xa_cli_strict_types_loop/1, xa_cli_strict_types_direct_p/0, xa_cli_strict_types_p/0, xa_cflags_with_tc/3, xa_cflags_tc_core/6, xa_cflags_keep11/2, xa_cmod_no_typecheck_p/1, xa_cmod_strict_types_p/1, xa_mt_opts_mk/6, xa_cmod_mt_opts/1, xa_cmod_target_desc/1, xa_cmod_out_obj_p/1, xa_cmod_lib_mode_p/1, xa_cmod_lib_prefix/1, xa_mt_opts_with_strict_c_abi/2, xa_mt_opts_mk_cli/7, xa_cmod_strict_c_abi_p/1, xa_cflags_with_mt/2, xa_cmod_acr_preempt_p/1, xa_cmod_with_acr_preempt/1, xa_trace_cache_retcounts/1, xa_trace_retcnt/4, xa_trace_result_names/3, xa_wrap_trace_body/5, xa_maybe_trace_fn/4, xa_obj_sym/3, xa_is_local_fn_p/2, xa_fn_lbl_of/3, xa_clo_lbl_of/3, xa_ctx_alloc_slot/1, xa_ctx_alloc_slots/2, xa_ctx_restore_slot/2, xa_cg_int_into/3, xa_cg_int_fix_into/3, xa_cg_int/2, xa_cg_str_into/3, xa_cg_str/2, xa_cg_sym_lit_into/3, xa_cg_sym_lit/2, xa_init_syms_buf/3, xa_init_bigs_buf/3, xa_init_qenv_lbl/3, xa_init_preintern_push_rev/3, xa_init_preintern_loop/4, xa_init_preintern_qval/5, xa_init_preintern_quotes/6, xa_init_emit_str_buf/4, xa_init_qval_atom_p/1, xa_init_emit_qatom_dst/4, xa_init_emit_qlist_step/6, xa_init_emit_qval_cont/3, xa_init_emit_qval_eval/6, xa_init_emit_qval_dst/5, xa_init_emit_qval_buf/4, xa_init_par_quotes_loop/5, xa_init_par_quote_chunk/1, xa_init_split_wquos/6, xa_init_merge_qchunks/7, xa_init_stream_seq_quotes/5, xa_init_mk_qtasks/5, xa_init_stream_par_quotes/8, xa_init_build_qval_cont/3, xa_init_build_qval_eval/4, xa_init_build_qval/3, xa_init_quotes_loop/3, xa_emit_init_topcode/4, xa_emit_data_globs/3, xa_emit_data_bigslots/3, xa_emit_data_quoslots/3, xa_emit_data_symslots/3, xa_emit_data_symstrs/3, xa_emit_data_bigstrs/3, xa_emit_data_strs/3, xa_emit_data_fnclos/3, xa_filter_export_names/3, xa_export_names_for/1, xa_host_export_filter/3, xa_host_export_names_for/1, xa_jit_export_uniq_loop/2, xa_check_jit_export_uniq/1, xa_emit_data_exports_body/3, xa_emit_exports_term_onto/1, xa_emit_exports_btbl_term_onto/1, xa_parse_uint_until/6, xa_skip_digits/3, xa_skip_chunk_pfx/3, xa_parse_lam_btbl_fid/2, xa_emit_data_lam_btbl_loop/3, xa_emit_data_prof_loop/3, xa_emit_data_prof_table/2, xa_air_pool_qwords/2, xa_air_pool_qwords_find/2, xa_air_pool_raw_data_loop/4, xa_air_pool_raw_data_aliases/3, xa_air_pool_raw_data/1, xa_build_user_data_opts_live/4, xa_build_user_data_opts/3, xa_emit_data_btbl/2, xa_build_user_data/1, xa_build_user_data_pooled/1, xa_filter_xcmdata_live/2, xa_build_user_data_shaken_fns_opts/5, xa_build_user_data_shaken_fns/4, xa_build_user_data_shaken/2, xa_peephole_for_mod/2, xa_par_reset_code/1, xa_par_collect_str_defs/3, xa_par_stream_fn/3, xa_par_add_event_defs/3, xa_air_m4b_build_mv_excl_map/2]).
 -export_type([xa_comp_str_list/0, xa_comp_str_pair/0, xa_comp_u64_map/0, xa_comp_alist/2, xa_comp_str_alist/1, xa_comp_fx_alist/1, xa_comp_pred/1]).
@@ -688,9 +688,9 @@ xa_init_syms_buf(Symord, Objpfx, Buf) ->
                 true -> ("xsym_" ++ Id0);
                 false -> xa_cat3(Objpfx, "xsym_", Id0)
             end,
-            Nlbl0 = case (al_len(Objpfx) =:= 0) of
-                true -> ("xsymn_" ++ Id0);
-                false -> xa_cat3(Objpfx, "xsymn_", Id0)
+            Plbl0 = case (al_len(Objpfx) =:= 0) of
+                true -> ("xsymp_" ++ Id0);
+                false -> xa_cat3(Objpfx, "xsymp_", Id0)
             end,
             LLp = (".Lsi_lp_" ++ Objpfx),
             LDn = (".Lsi_dn_" ++ Objpfx),
@@ -701,11 +701,12 @@ xa_init_syms_buf(Symord, Objpfx, Buf) ->
                 label(LLp),
                 cmp_ri(3, al_wrap((N * 8))),
                 jcc("ae", LDn),
-                lea_rip(7, Nlbl0),
+                lea_rip(7, Plbl0),
                 mov_rr(10, 14),
                 shr_ri(10, 3),
                 add_rr(7, 10),
-                movzx_rm8(6, 7, -1),
+                movzx_rm8(6, 7, 0),
+                add_ri(7, 1),
                 lea_rm(11, 6, 2),
                 shl_ri(11, 3),
                 add_rr(14, 11),
@@ -1508,7 +1509,13 @@ xa_emit_data_symstrs_loop(Symord, Mod, PfxP, Acc) ->
 xa_emit_data_symstrs(Symord, Mod, Acc) ->
     case (Symord =:= nil orelse Symord =:= []) of
         true -> Acc;
-        false -> xa_emit_data_symstrs_loop(Symord, Mod, xa_init_syms_loop_p(Symord), Acc)
+        false ->
+            PfxP = xa_init_syms_loop_p(Symord),
+            Acc1 = case al_truthy(PfxP) of
+                true -> xa_asm(Acc, label(xa_obj_sym("xsymp_", al_car(al_car(Symord)), Mod)));
+                false -> Acc
+            end,
+            xa_emit_data_symstrs_loop(Symord, Mod, PfxP, Acc1)
     end.
 
 %% Emit NUL-terminated decimal C-string buffers (`xbign_*`) passed to `rt_cstr_to_num` at startup.
@@ -2006,12 +2013,29 @@ xa_air_pool_raw_data(Xs) ->
         false -> xa_air_pool_raw_data_aliases(al_cdr(R), Aliases, nil)
     end.
 
-%% Emit the shared user `.data` globals, strings, and constant-pool prefix (through `d8b`) for `mod`.
+%% Emit immutable constant pools (`symstrs`, `bigstrs`, `strs`, `xcmdata`) for `mod` ahead of mutable user globals.
 % local
 xa_emit_user_data_prefix(Mod, PoolP) ->
     Rbigs = lists:reverse(xa_cmod_xcmbigord(Mod)),
     Rsyms = lists:reverse(xa_cmod_xcmsymord(Mod)),
-    D0 = xa_asm(nil, label("xa_user_globals_start"), label("xa_const_globals_start")),
+    _Th1 = nil,
+    _Th2 = xa_emit_data_symstrs(Rsyms, Mod, _Th1),
+    _Th3 = xa_emit_data_bigstrs(Rbigs, Mod, _Th2),
+    _Th4 = xa_emit_data_strs(lists:reverse(xa_cmod_xcmstrord(Mod)), Mod, _Th3),
+    xa_rev_prepend(
+        case al_truthy(PoolP) of
+            true -> xa_air_pool_raw_data(xa_cmod_xcmdata(Mod));
+            false -> lists:reverse(xa_cmod_xcmdata(Mod))
+        end,
+        _Th4
+    ).
+
+%% Append mutable user global slots (`xa_user_globals_start..end`) after closures/tables so end markers never alias RO pools.
+% local
+xa_emit_user_data_globals(Mod, Acc) ->
+    Rbigs = lists:reverse(xa_cmod_xcmbigord(Mod)),
+    Rsyms = lists:reverse(xa_cmod_xcmsymord(Mod)),
+    D0 = xa_asm(Acc, align8(), label("xa_user_globals_start"), label("xa_const_globals_start")),
     D4 = begin
         _Th1 = D0,
         _Th2 = xa_emit_data_bigslots(Rbigs, Mod, _Th1),
@@ -2023,18 +2047,7 @@ xa_emit_user_data_prefix(Mod, PoolP) ->
         Mod,
         xa_asm(D4, label("xa_const_globals_end"), label("xa_mut_globals_start"))
     ),
-    D5 = xa_asm(D4d, label("xa_mut_globals_end"), label("xa_user_globals_end")),
-    _Th1_1 = D5,
-    _Th2_1 = xa_emit_data_symstrs(Rsyms, Mod, _Th1_1),
-    _Th3_1 = xa_emit_data_bigstrs(Rbigs, Mod, _Th2_1),
-    _Th4 = xa_emit_data_strs(lists:reverse(xa_cmod_xcmstrord(Mod)), Mod, _Th3_1),
-    xa_rev_prepend(
-        case al_truthy(PoolP) of
-            true -> xa_air_pool_raw_data(xa_cmod_xcmdata(Mod));
-            false -> lists:reverse(xa_cmod_xcmdata(Mod))
-        end,
-        _Th4
-    ).
+    xa_asm(D4d, label("xa_mut_globals_end"), label("xa_user_globals_end")).
 
 %% Build user `.data` with optional constant pooling, `BTBL2`, and closure shaking (`live-m`).
 xa_build_user_data_opts_live(Mod, PoolP, BtblP, LiveM) ->
@@ -2052,7 +2065,8 @@ xa_build_user_data_opts_live(Mod, PoolP, BtblP, LiveM) ->
     end,
     _Th1 = D12,
     _Th2 = xa_emit_data_prof_table(Mod, _Th1),
-    lists:reverse(_Th2).
+    _Th3 = xa_emit_user_data_globals(Mod, _Th2),
+    lists:reverse(_Th3).
 
 %% Build user `.data` with optional constant pooling and `BTBL2` backtrace table (retains all closures for JIT/legacy).
 xa_build_user_data_opts(Mod, PoolP, BtblP) ->
@@ -2315,10 +2329,13 @@ xa_build_user_data_shaken_fns_opts(Mod, LiveM, KeptFns, KeptFlbls, BtblP) ->
                     xa_emit_btbl2_end_onto(_Th4);
                 false -> xa_emit_exports_term_onto(D11)
             end,
-            lists:reverse(case al_truthy(xa_sb_has_p("xa_prof_table", LiveM)) of
-    true -> xa_emit_data_prof_table(Mod2, D12);
-    false -> D12
-end)
+            lists:reverse(xa_emit_user_data_globals(
+    Mod2,
+    case al_truthy(xa_sb_has_p("xa_prof_table", LiveM)) of
+        true -> xa_emit_data_prof_table(Mod2, D12);
+        false -> D12
+    end
+))
         end
     end.
 
@@ -2337,7 +2354,7 @@ xa_build_user_data_shaken(Mod, LiveM) ->
                 true -> xa_emit_data_prof_table(Mod, D9);
                 false -> D9
             end,
-            lists:reverse(D10)
+            lists:reverse(xa_emit_user_data_globals(Mod, D10))
     end.
 
 %% Run either `-O2` or standard `-O1` IR peephole optimization on a function's instruction list.

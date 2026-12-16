@@ -4754,7 +4754,7 @@ fn xa_emit_x64_obj_bundle_format(code_insts: Val, data_insts: Val, bss_size: Val
     } else {
         xa_obj_x64_apply_sym_names(text_syms0, sym_names, None)
     };
-    let data_syms = xa_obj_x64_mk_sec_syms(data_ord, sym("data"), data_sz, sym("obj"), None);
+    let data_syms = xa_obj_x64_data_defs(ndata, data_m, None, None);
     let local_defs = append(text_syms, append(data_syms, bss_syms));
     let sym_m = xa_obj_x64_sym_map(local_defs, HashMap::new());
     let gdefs_resolved = xa_obj_x64_resolve_globals(global_defs, sym_m, None);
@@ -5261,7 +5261,7 @@ pub fn xa_emit_x64_obj_bundle_opts(code_insts: Val, data_insts: Val, bss_size: V
         );
         let ext_m = xa_obj_x64_str_set(ext_syms, HashMap::new());
         let text_syms = xa_obj_x64_mk_sec_syms(text_ord, sym("text"), text_sz, sym("func"), None);
-        let data_syms = xa_obj_x64_mk_sec_syms(data_ord, sym("data"), data_sz, sym("obj"), None);
+        let data_syms = xa_obj_x64_data_defs(ndata, data_m, None, None);
         let local_defs = append(text_syms, append(data_syms, bss_syms));
         let sym_m = xa_obj_x64_sym_map(local_defs, HashMap::new());
         let gdefs_resolved = xa_obj_x64_resolve_globals(global_defs, sym_m, None);

@@ -395,7 +395,7 @@ pub fn xa_obj_leaf_apple_emit(pb: Val, td: Val) -> Val {
     if al_eq(m, sym("elf")) {
         xa_obj_elf_emit(pb)
     } else if al_eq(m, sym("manifest")) {
-        xa_obj_leaf_manifest(pb)
+        xa_obj_leaf_manifest(tail(xa_obj_split_rodata_bundle(xa_obj_prune_bss_bundle(pb))))
     } else {
         xa_obj_macho_emit(pb)
     }

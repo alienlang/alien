@@ -3565,7 +3565,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
     al_cons(al_sym("win64"), nullptr),
     al_cons(al_sym("target"), tgt_desc)
   );
-  const auto bundle = xa_emit_x64_obj_bundle_opts(ncode, ndata, int64_t{0}, gdefs, nullptr, bopts);
+  const auto bundle = xa_obj_mark_ro_ok(xa_emit_x64_obj_bundle_opts(ncode, ndata, int64_t{0}, gdefs, nullptr, bopts));
   return xa_obj_emit_elf_with_dbg(bundle, cmod0, tgt_desc);
 }
 

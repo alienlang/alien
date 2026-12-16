@@ -1104,7 +1104,7 @@
                            (cons "main" exp-csyms)))
                   (opts (list (cons 'lib-p lib-p1) (cons 'lib-pfx pfx) (cons 'minos nil) (cons 'sdk nil)
                               (cons 'bss-lbls (cddr rt-split))))
-                  (bundle (xa-be-a64-emit-obj-bundle code-all data-all (cadr rt-split) gdefs nil td1 opts))
+                  (bundle (xa-obj-mark-ro-ok (xa-be-a64-emit-obj-bundle code-all data-all (cadr rt-split) gdefs nil td1 opts)))
                   ;; Fail closed on any unresolved internal symbol (a runtime routine the shaker dropped), as stock does.
                   ;; Legitimate imports: the PAL and user extern-c set, every call-ext of the ACR runtime routines, and
                   ;; the madvise/_exit calls xa-acr-a64-strip-svc-apple substitutes for Linux svc traps.

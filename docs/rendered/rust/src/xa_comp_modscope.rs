@@ -2583,7 +2583,7 @@ pub fn xa_obj_emit_x64_freestanding(lmod1: Val, cmod0: Val, top_fn: Val, exps: V
         cons(sym("win64"), None),
         cons(sym("target"), tgt_desc)
     ];
-    let bundle = xa_emit_x64_obj_bundle_opts(ncode, ndata, 0, gdefs, None, bopts);
+    let bundle = xa_obj_mark_ro_ok(xa_emit_x64_obj_bundle_opts(ncode, ndata, 0, gdefs, None, bopts));
     xa_obj_emit_elf_with_dbg(bundle, cmod0, tgt_desc)
 }
 
