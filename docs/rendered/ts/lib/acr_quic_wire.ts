@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 155 fns, 13 structs | 2 effectful]
+// [Alien pure view (ts) | 157 fns, 13 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -102,12 +102,18 @@ export namespace acr_quic_wire {
     }
   }
 
+  /** Read a big-endian 32-bit integer at validated offset i (0 <= i <= len s - 4). */
+  // local
+  function rd32Raw(s: string, i: bigint): bigint {
+    return (al_wrap((al_at(s, i) << 24n)) | (al_wrap((al_at(s, al_wrap((i + 1n))) << 16n)) | (al_wrap((al_at(s, al_wrap((i + 2n))) << 8n)) | al_at(s, al_wrap((i + 3n))))));
+  }
+
   /** Read a big-endian 32-bit integer at offset i (returns 0 if out of range). */
   export function rd32(s: string, i: bigint): bigint {
     if (((i < 0n) || (i > al_wrap((al_len(s) - 4n))))) {
       return 0n;
     } else {
-      return (al_wrap((rd24(s, i) << 8n)) | al_at(s, al_wrap((i + 3n))));
+      return rd32Raw(s, i);
     }
   }
 
@@ -357,47 +363,78 @@ export namespace acr_quic_wire {
     }
   }
 
+  /** Decode a validated varint at off with known first byte b0 (bounds and 2^60 ceiling already checked). */
+  // local
+  function vlqRead(s: string, off: bigint, b0: bigint): bigint {
+    const tag = (b0 >> 6n);
+    if ((tag === 0n)) {
+      return (b0 & 63n);
+    } else if ((tag === 1n)) {
+      return (al_wrap(((b0 & 63n) << 8n)) | al_at(s, al_wrap((off + 1n))));
+    } else if ((tag === 2n)) {
+      return (rd32Raw(s, off) & 1073741823n);
+    } else {
+      return (al_wrap(((rd32Raw(s, off) & 268435455n) << 32n)) | rd32Raw(s, al_wrap((off + 4n))));
+    }
+  }
+
   /** True when a complete varint fits before min(end, len s) and its value stays within the fixnum ceiling. */
   export function vlqOk(s: string, off: bigint, end: bigint): boolean {
     const lim = imin(end, al_len(s));
-    return (
-      al_bool((off >= 0n)) &&
-      (
-        al_bool((off < lim)) &&
-        (
-          al_bool((al_wrap((off + vlqSizeAt(s, off))) <= lim)) &&
-          (al_bool((al_at(s, off) < 192n)) || al_bool(((al_at(s, off) & 63n) < 16n)))
-        )
-      )
-    );
+    if (((off < 0n) || (off >= lim))) {
+      return null;
+    } else {
+      const b0 = al_at(s, off);
+      return (al_bool((al_wrap((1n << ((b0 >> 6n) & 63n))) <= al_wrap((lim - off)))) && al_bool((b0 < 208n)));
+    }
   }
 
   /** Value of the varint at off (returns 0 if off is out of bounds or truncated/overflowing). */
   export function vlqAt(s: string, off: bigint): bigint {
-    if ((!(al_truthy(vlqOk(s, off, al_len(s)))))) {
+    const n = al_len(s);
+    if (((off < 0n) || (off >= n))) {
       return 0n;
     } else {
-      return beInt(s, al_wrap((off + 1n)), al_wrap((off + vlqSizeAt(s, off))), (al_at(s, off) & 63n));
+      const b0 = al_at(s, off);
+      if (((al_wrap((1n << ((b0 >> 6n) & 63n))) <= al_wrap((n - off))) && (b0 < 208n))) {
+        return vlqRead(s, off, b0);
+      } else {
+        return 0n;
+      }
     }
   }
 
   /** Decode a varint at off as (value . next-offset), or nil when truncated or overflowing. */
   export function vlqDecode(s: string, off: bigint): [bigint, bigint] | null {
-    if (al_truthy(vlqOk(s, off, al_len(s)))) {
-      return cons(vlqAt(s, off), al_wrap((off + vlqSizeAt(s, off))));
-    } else {
+    const n = al_len(s);
+    if (((off < 0n) || (off >= n))) {
       return null;
+    } else {
+      const b0 = al_at(s, off);
+      const sz = al_wrap((1n << ((b0 >> 6n) & 63n)));
+      if (((sz <= al_wrap((n - off))) && (b0 < 208n))) {
+        return cons(vlqRead(s, off, b0), al_wrap((off + sz)));
+      } else {
+        return null;
+      }
     }
   }
 
   /** Read n consecutive varints before end as (values . next-offset), or nil when malformed. */
   export function vlqs(s: string, off: bigint, end: bigint, n: bigint, acc: readonly bigint[]): [readonly bigint[], bigint] | null {
+    const lim = imin(end, al_len(s));
     if ((n <= 0n)) {
       return cons(reverse(acc), off);
-    } else if (al_truthy(vlqOk(s, off, end))) {
-      return vlqs(s, al_wrap((off + vlqSizeAt(s, off))), end, al_wrap((n - 1n)), cons(vlqAt(s, off), acc));
-    } else {
+    } else if (((off < 0n) || (off >= lim))) {
       return null;
+    } else {
+      const b0 = al_at(s, off);
+      const sz = al_wrap((1n << ((b0 >> 6n) & 63n)));
+      if (((sz <= al_wrap((lim - off))) && (b0 < 208n))) {
+        return vlqs(s, al_wrap((off + sz)), lim, al_wrap((n - 1n)), cons(vlqRead(s, off, b0), acc));
+      } else {
+        return null;
+      }
     }
   }
 
@@ -1991,10 +2028,22 @@ export namespace acr_quic_wire {
 
   /** Decode a minimally encoded varint at off as (value . next-offset), or nil. */
   export function vlqDecodeMin(s: string, off: bigint): [bigint, bigint] | null {
-    if ((al_truthy(vlqOk(s, off, al_len(s))) && (vlqSizeAt(s, off) === vlqLen(vlqAt(s, off))))) {
-      return cons(vlqAt(s, off), al_wrap((off + vlqSizeAt(s, off))));
-    } else {
+    const n = al_len(s);
+    if (((off < 0n) || (off >= n))) {
       return null;
+    } else {
+      const b0 = al_at(s, off);
+      const sz = al_wrap((1n << ((b0 >> 6n) & 63n)));
+      if (((sz <= al_wrap((n - off))) && (b0 < 208n))) {
+        const v = vlqRead(s, off, b0);
+        if ((sz === vlqLen(v))) {
+          return cons(v, al_wrap((off + sz)));
+        } else {
+          return null;
+        }
+      } else {
+        return null;
+      }
     }
   }
 

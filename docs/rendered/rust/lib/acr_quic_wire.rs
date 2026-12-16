@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 155 fns, 13 structs | 2 effectful]
+// [Alien pure view (rust) | 157 fns, 13 structs | 2 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -162,12 +162,18 @@ pub mod acr_quic_wire {
         }
     }
 
+    /// Read a big-endian 32-bit integer at validated offset i (0 <= i <= len s - 4).
+    // local
+    fn rd32_raw(s: String, i: i64) -> i64 {
+        (al_wrap((al_at(s, i) << 24)) | (al_wrap((al_at(s, al_wrap((i + 1))) << 16)) | (al_wrap((al_at(s, al_wrap((i + 2))) << 8)) | al_at(s, al_wrap((i + 3))))))
+    }
+
     /// Read a big-endian 32-bit integer at offset i (returns 0 if out of range).
     pub fn rd32(s: String, i: i64) -> i64 {
         if ((i < 0) || (i > al_wrap((s.len() - 4)))) {
             0
         } else {
-            (al_wrap((rd24(s, i) << 8)) | al_at(s, al_wrap((i + 3))))
+            rd32_raw(s, i)
         }
     }
 
@@ -417,47 +423,78 @@ pub mod acr_quic_wire {
         }
     }
 
+    /// Decode a validated varint at off with known first byte b0 (bounds and 2^60 ceiling already checked).
+    // local
+    fn vlq_read(s: String, off: i64, b0: i64) -> i64 {
+        let tag = (b0 >> 6);
+        if (tag == 0) {
+            (b0 & 63)
+        } else if (tag == 1) {
+            (al_wrap(((b0 & 63) << 8)) | al_at(s, al_wrap((off + 1))))
+        } else if (tag == 2) {
+            (rd32_raw(s, off) & 1073741823)
+        } else {
+            (al_wrap(((rd32_raw(s, off) & 268435455) << 32)) | rd32_raw(s, al_wrap((off + 4))))
+        }
+    }
+
     /// True when a complete varint fits before min(end, len s) and its value stays within the fixnum ceiling.
     pub fn vlq_ok(s: String, off: i64, end: i64) -> bool {
         let lim = imin(end, s.len());
-        (
-            (off >= 0) &&
-            (
-                (off < lim) &&
-                (
-                    (al_wrap((off + vlq_size_at(s, off))) <= lim) &&
-                    ((al_at(s, off) < 192) || ((al_at(s, off) & 63) < 16))
-                )
-            )
-        )
+        if ((off < 0) || (off >= lim)) {
+            None
+        } else {
+            let b0 = al_at(s, off);
+            ((al_wrap((1 << ((b0 >> 6) & 63))) <= al_wrap((lim - off))) && (b0 < 208))
+        }
     }
 
     /// Value of the varint at off (returns 0 if off is out of bounds or truncated/overflowing).
     pub fn vlq_at(s: String, off: i64) -> i64 {
-        if (!(al_truthy(&(vlq_ok(s, off, s.len()))))) {
+        let n = s.len();
+        if ((off < 0) || (off >= n)) {
             0
         } else {
-            be_int(s, al_wrap((off + 1)), al_wrap((off + vlq_size_at(s, off))), (al_at(s, off) & 63))
+            let b0 = al_at(s, off);
+            if ((al_wrap((1 << ((b0 >> 6) & 63))) <= al_wrap((n - off))) && (b0 < 208)) {
+                vlq_read(s, off, b0)
+            } else {
+                0
+            }
         }
     }
 
     /// Decode a varint at off as (value . next-offset), or nil when truncated or overflowing.
     pub fn vlq_decode(s: String, off: i64) -> Option<(i64, i64)> {
-        if al_truthy(&(vlq_ok(s, off, s.len()))) {
-            cons(vlq_at(s, off), al_wrap((off + vlq_size_at(s, off))))
-        } else {
+        let n = s.len();
+        if ((off < 0) || (off >= n)) {
             None
+        } else {
+            let b0 = al_at(s, off);
+            let sz = al_wrap((1 << ((b0 >> 6) & 63)));
+            if ((sz <= al_wrap((n - off))) && (b0 < 208)) {
+                cons(vlq_read(s, off, b0), al_wrap((off + sz)))
+            } else {
+                None
+            }
         }
     }
 
     /// Read n consecutive varints before end as (values . next-offset), or nil when malformed.
     pub fn vlqs(s: String, off: i64, end: i64, n: i64, acc: Vec<i64>) -> Option<(Vec<i64>, i64)> {
+        let lim = imin(end, s.len());
         if (n <= 0) {
             cons(reverse(acc), off)
-        } else if al_truthy(&(vlq_ok(s, off, end))) {
-            vlqs(s, al_wrap((off + vlq_size_at(s, off))), end, al_wrap((n - 1)), cons(vlq_at(s, off), acc))
-        } else {
+        } else if ((off < 0) || (off >= lim)) {
             None
+        } else {
+            let b0 = al_at(s, off);
+            let sz = al_wrap((1 << ((b0 >> 6) & 63)));
+            if ((sz <= al_wrap((lim - off))) && (b0 < 208)) {
+                vlqs(s, al_wrap((off + sz)), lim, al_wrap((n - 1)), cons(vlq_read(s, off, b0), acc))
+            } else {
+                None
+            }
         }
     }
 
@@ -2084,10 +2121,22 @@ pub mod acr_quic_wire {
 
     /// Decode a minimally encoded varint at off as (value . next-offset), or nil.
     pub fn vlq_decode_min(s: String, off: i64) -> Option<(i64, i64)> {
-        if (al_truthy(&(vlq_ok(s, off, s.len()))) && (vlq_size_at(s, off) == vlq_len(vlq_at(s, off)))) {
-            cons(vlq_at(s, off), al_wrap((off + vlq_size_at(s, off))))
-        } else {
+        let n = s.len();
+        if ((off < 0) || (off >= n)) {
             None
+        } else {
+            let b0 = al_at(s, off);
+            let sz = al_wrap((1 << ((b0 >> 6) & 63)));
+            if ((sz <= al_wrap((n - off))) && (b0 < 208)) {
+                let v = vlq_read(s, off, b0);
+                if (sz == vlq_len(v)) {
+                    cons(v, al_wrap((off + sz)))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         }
     }
 
