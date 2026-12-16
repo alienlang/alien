@@ -43,14 +43,15 @@
   ;; Compile catalogs: #(id tier src opt target kind extra-flags)
   ;; ===========================================================================
 
-  ;; Full list of measured cold compiles across v1, v2, apps, cross-targets, codecs, pillars, and dev-loop.
+  ;; Full list of measured cold compiles across v1, v2, apps, cross-targets, leaf C-ABI, codecs, pillars, and dev-loop.
   (def compile-catalog () -> (list any)
     (append (compile-catalog-v1)
             (append (compile-catalog-v2)
                     (append (compile-catalog-apps)
                             (append (compile-catalog-cross)
-                                    (append (compile-catalog-codecs)
-                                            (append (compile-catalog-pillars) (compile-catalog-devloop))))))))
+                                    (append (compile-catalog-leaf-cabi)
+                                            (append (compile-catalog-codecs)
+                                                    (append (compile-catalog-pillars) (compile-catalog-devloop)))))))))
 
   ;; Core v1 compiles (keys kept stable for continuous budget history).
   (def- compile-catalog-v1 () -> (list any)
@@ -137,6 +138,15 @@
             (vec "pc_lib_win64" "full1" pc "-O2" "x86-64-pc-windows-msvc" "obj" (lib-flags))
             (vec "hello_wasi" "full1" "examples/hello_pure.aln" "-O1" "wasm32-wasi" "obj" nil))))
 
+  ;; v3.0.4 leaf-promoted --lib C-ABI object-size guards across x86-64 (gs and --lib-tc=r15), AArch64, and Win64.
+  (def- compile-catalog-leaf-cabi () -> (list any)
+    (let ((k "bench/leaf_cabi/kernels.aln")
+          (fl (lib-flags)))
+      (list (vec "leaf_cabi_x64" "quick" k "-O2" "x86-64-linux" "obj" fl)
+            (vec "leaf_cabi_x64_r15" "full1" k "-O2" "x86-64-linux" "obj" (cons "--lib-tc=r15" fl))
+            (vec "leaf_cabi_a64" "full1" k "-O2" "aarch64-linux" "obj" fl)
+            (vec "leaf_cabi_win64" "full1" k "-O2" "x86-64-pc-windows-msvc" "obj" (cons "--win64-leaf-tier2" fl)))))
+
   ;; v3.0 isolated single-codec --lib -Os targets (tree-shaking and cross-codec symbol-leak guards).
   (def- compile-catalog-codecs () -> (list any)
     (let ((fl (codec-lib-flags)))
@@ -199,7 +209,8 @@
   ;; ELF64 x86-64 and AArch64 outputs whose .text/.rodata/.data/.bss/.rela/.dirty_pages are budgeted.
   (def segment-outputs () -> (list str)
     (list "hello_o1_x64" "hello_o0_x64" "mini_o1_x64" "deltablue_o2_x64" "deltablue_o0_x64"
-          "pc_lib_android_a64" "codec_webp_only_a64" "codec_jpeg_only_a64" "codec_png_only_a64"
+          "pc_lib_android_a64" "leaf_cabi_x64" "leaf_cabi_x64_r15" "leaf_cabi_a64"
+          "codec_webp_only_a64" "codec_jpeg_only_a64" "codec_png_only_a64"
           "codec_gif_only_a64" "codec_yuv_only_a64" "media_os_a64"
           "app_aliendb_x64" "app_aliendb_a64" "app_web_starter_x64" "app_web_starter_a64"
           "app_crypto_x64" "app_crypto_a64" "app_ml_retrieval_x64" "app_ml_retrieval_a64"
@@ -213,7 +224,7 @@
 
   ;; COFF/PE64 outputs whose .text/.rdata/.data/.pdata/.xdata/.bss section sizes are budgeted.
   (def coff-outputs () -> (list str)
-    (list "pc_lib_win64"))
+    (list "pc_lib_win64" "leaf_cabi_win64"))
 
   ;; Isolated single-codec targets: #(compile-id codec-name) audited by check-codec-shake-leaks.
   (def codec-targets () -> (list any)
@@ -293,6 +304,7 @@
           "bench/perf_guard/lib_trim_mod.aln"
           "bench/perf_guard/lib_rss_mod.aln"
           "bench/perf_guard/lib_rss_host.c"
+          "bench/leaf_cabi/kernels.aln"
           "bench/perf_guard/codecs/webp_only.aln"
           "bench/perf_guard/codecs/jpeg_only.aln"
           "bench/perf_guard/codecs/png_only.aln"
@@ -533,7 +545,8 @@
   (def all-size-ids () -> (list str)
     (let* ((base (list "size.compiler.bytes" "size.compiler.text" "size.compiler.rodata"
                        "size.compiler.data" "size.compiler.bss" "size.compiler.dirty_pages"
-                       "size.src.loc" "size.alienpic_a64_aot.bytes" "size.app_alienpic_ambc.bytes"
+                       "size.src.loc" "size.lib.loc" "size.rt_templates.bytes"
+                       "size.alienpic_a64_aot.bytes" "size.app_alienpic_ambc.bytes"
                        "size.app_alienpic_wasm.bytes" "size.app_alienpic_swift.bytes" "size.app_alienpic_kotlin.bytes"
                        "invariant.elf_wx_segments" "invariant.elf_exec_stack" "invariant.elf_dynamic"
                        "invariant.elf_unreadable" "invariant.disasm_bad" "invariant.src_files_over_cap"
@@ -644,7 +657,8 @@
   (def- static-expected ((cfg any) (cids (list str))) -> (list str)
     (let* ((base (list "size.compiler.bytes" "size.compiler.text" "size.compiler.rodata"
                        "size.compiler.data" "size.compiler.bss" "size.compiler.dirty_pages"
-                       "size.src.loc" "invariant.elf_wx_segments" "invariant.elf_exec_stack"
+                       "size.src.loc" "size.lib.loc" "size.rt_templates.bytes"
+                       "invariant.elf_wx_segments" "invariant.elf_exec_stack"
                        "invariant.elf_dynamic" "invariant.elf_unreadable"
                        "invariant.src_files_over_cap" "invariant.lib_files_over_cap"
                        "invariant.tools_files_over_cap"))
