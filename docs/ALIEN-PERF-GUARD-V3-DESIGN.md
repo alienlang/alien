@@ -9,7 +9,7 @@ Design principles:
 - **Real runtime residency, not just GC counters:** Measure actual Linux process residency (`VmHWM`, `VmRSS`, `smaps_rollup` `Rss` and `Private_Dirty`) across streaming arenas, 12MP JPEG decode+resize pipelines, `--lib` C-FFI exit/slab-pool trimming, and multi-worker ACR actor churn.
 - **Close the `rep movs` and microarchitectural blind spots:** Collect `instructions:u`, `cycles:u`, `branches:u`, and `branch-misses:u` in a single unmultiplexed `perf stat` pass; gate deterministically on `instructions:u` and `branches:u` while keeping noisy `cycles:u`, `branch-misses:u`, and `wall` advisory (`WARN`-only) when `perf` instruction counts are active (v3.0.1 decision to prevent 32-way parallel self-load false reds, reserving quiet-core 3-rep `wall` FAIL for non-`perf` fallback hosts); and run a deterministic `valgrind --tool=cachegrind --cache-sim=yes` lane (`Ir` and `D1 misses`) on copy/hot kernels so `rep movsb` copy explosions fail loudly.
 - **Complete cross-target, single-codec, and multi-pillar coverage:** Validate and budget ELF64 (`.text`, `.rodata`, `.data`, `.bss`, `.rela`, dirty pages), Mach-O64 (`__TEXT,__text`, `__TEXT,__const`, `__DATA,__data`, `__DATA_CONST`), COFF/PE64 (`.text`, `.rdata`, `.data`, `.pdata`, `.xdata`, `.bss`), Wasm32 (`.code`, `.data`, `.custom`, `gz9`), and AMBC outputs; enforce 5 isolated single-codec `--lib -Os` tree-shaking builds with zero forbidden cross-codec symbol leaks; and cover every major Alien pillar plus developer-loop latency.
-- **Fast parallel execution:** Replace the coarse 16-job wave barrier with a dynamic up-to-32-core per-CPU pinned actor work queue that launches `stage2_self` at `t = 0` on core 1 while cores 2..32 backfill every other compile in parallel, targeting `<= 30 s` for `--quick` and `<= 3.5 min` for `--full --heavy`.
+- **Fast parallel execution with isolated `stage2_self`:** Replace the coarse 16-job wave barrier with a dynamic up-to-32-core per-CPU pinned actor work queue for Phase-1 builds and measured compiles (`<= 30 s` for `--quick`, `<= 1.5 min` for `--full`), while running `stage2_self` repetitions strictly solo one at a time in their own dedicated quiet phase (`~4.5-5.5 min` for `--full --heavy`) so Phase-1 contention never inflates `mem.stage2_self.max_rss_kb`.
 
 ## 2. Module Layout (Under `tools/size_ratchet.sexp` Caps)
 
@@ -107,10 +107,10 @@ Top-level keys (unknown keys rejected in v3):
 
 - **32-core dynamic per-CPU actor work queue:**
   - Picks up to 32 quiet physical cores (1 thread per physical core, excluding CPU 0).
-  - Phase 1: unmeasured runtime builds (parallel).
-  - Phase 2: measured compiles sorted longest-first (`stage2_self` launches immediately on core 1 at `t = 0` while cores 2..32 finish all ~55 other compiles in parallel).
-  - Phase 3: measured runtimes, RSS scenarios, cachegrind kernels, and dev-loop probes (cleanly separated from compiles so L3/DRAM contention never pollutes cycles or wall times).
-  - Target wall times: `make check-perf-guard-quick <= 30 s`, `make check-perf-guard` (`--full --heavy`) `<= 3.5 min`.
+  - Phase 1: unmeasured runtime builds (parallel), followed by measured compiles sorted longest-first on the 32-core dynamic pool.
+  - Phase 2: runtime benchmarks, live `/proc/self` RSS scenarios, Cachegrind kernels, solo dev-loop probes, and a dedicated solo `stage2_self` phase (running reps 1..3 when `maxrss` is available, or rep 1 otherwise, strictly one at a time pinned to 1 allowed physical core with `single-compile-env` so heavy-run medians align with `--only stage2_self`).
+  - Phase 3: binary size matrix, multi-target ELF64/Mach-O64/COFF/Wasm32 format validation, source/template anti-bloat scans, and invariants (including `stage2_fixed_point`).
+  - Target wall times: `make check-perf-guard-quick <= 30 s`, `make check-perf-guard` (`--full --heavy`, 3 solo `stage2_self` reps) `~4.5-5.5 min`.
 - **Mandatory fault-injection acceptance suite (all 5 MUST exit non-zero):**
   1. `with-arena` RSS balloon injection fails `mem.rss_arena_stream.peak_hwm_kb` / `steady_rss_kb`.
   2. 12MP JPEG retention leak injection fails `mem.rss_jpeg_12mp.idle_rss_kb`.
