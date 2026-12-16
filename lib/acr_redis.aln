@@ -14,16 +14,20 @@
     RedisConnMsg RConnCmd RConnPipeline RConnClose RConnShutdown
     RedisConnReply RConnValReply RConnPipeReply RConnCloseReply
     RedisPool make-redispool redispool-p redispool-actor
-    RedisPoolMsg RPoolCheckout RPoolCheckin RPoolDrop RPoolCancel RPoolConnected RPoolStats RPoolStop
-    RedisPoolReply RPoolConnReply RPoolCancelAck RPoolStatsReply RPoolStopReply
+    RedisPoolMsg RPoolCheckout RPoolCheckin RPoolDrop RPoolCancel RPoolConnected RPoolStats RPoolMonStats RPoolQStats RPoolStop
+    RedisPoolReply RPoolConnReply RPoolCancelAck RPoolStatsReply RPoolMonStatsReply RPoolQStatsReply RPoolStopReply
     RedisPoolStats make-redispoolstats redispoolstats-p
     redispoolstats-idle redispoolstats-leased redispoolstats-open redispoolstats-waiters
     redispoolstats-pending redispoolstats-stopping
+    RedisPoolQStats make-redispoolqstats redispoolqstats-p
+    redispoolqstats-wby-pid redispoolqstats-qlen redispoolqstats-wdead redispoolqstats-wlive redispoolqstats-mons
+    RespScan respscan-status respscan-rem respscan-depth respscan-stack respscan-skip
+    resp-scan-init resp-scan-chunk
     resp-encode resp-encode-cmd resp-decode-at resp-decode
     redis-connect redis-cmd redis-get redis-set redis-del redis-incr
     redis-pipeline redis-close
     redis-pool-start redis-pool-checkout redis-pool-checkin redis-pool-drop
-    redis-pool-cmd redis-pool-cmd-opts redis-pool-stats redis-pool-stop)
+    redis-pool-cmd redis-pool-cmd-opts redis-pool-stats redis-pool-mon-stats redis-pool-qstats redis-pool-stop)
 
   (import acr_net :as net)
   (import acr_ref :as ref)
@@ -96,6 +100,10 @@
   (struct RedisPoolStats
     ((idle i64) (leased i64) (open i64) (waiters i64) (pending i64) (stopping bool)))
 
+  ;; Snapshot of internal pool lazy-deletion queue and monitor bookkeeping.
+  (struct RedisPoolQStats
+    ((wby-pid i64) (qlen i64) (wdead i64) (wlive i64) (mons i64)))
+
   ;; Typed request protocol sent to a Redis connection pool manager actor. RPoolConnected is sent
   ;; only by the pool's own background connector actors.
   (data RedisPoolMsg
@@ -105,6 +113,8 @@
     (RPoolCancel (reply (pid RedisPoolReply)) (ref i64))
     (RPoolConnected (res (Result RedisConn str)))
     (RPoolStats (reply (pid RedisPoolReply)) (ref i64))
+    (RPoolMonStats (reply (pid RedisPoolReply)) (ref i64) (target (pid RedisPoolReply)))
+    (RPoolQStats (reply (pid RedisPoolReply)) (ref i64))
     (RPoolStop (reply (pid RedisPoolReply)) (ref i64)))
 
   ;; Typed response protocol returned by a Redis connection pool manager actor.
@@ -112,6 +122,8 @@
     (RPoolConnReply (ref i64) (res (Result RedisConn str)))
     (RPoolCancelAck (ref i64))
     (RPoolStatsReply (ref i64) (stats RedisPoolStats))
+    (RPoolMonStatsReply (ref i64) (mon-count i64) (target-waiters i64))
+    (RPoolQStatsReply (ref i64) (stats RedisPoolQStats))
     (RPoolStopReply (ref i64) (ok bool)))
 
   ;; Handle wrapping a running Redis connection pool manager actor.
@@ -376,14 +388,17 @@
           (valid-bignum-loop s (fx+ pos 1) n)
           nil))))
 
+  ;; Validate a RESP3 BigNumber payload directly from s[lo..hi) with zero slicing.
+  (def- valid-bignum-range ((s str) (lo i64) (hi i64)) -> bool
+    (cond
+      ((fx>= lo hi) nil)
+      ((or (fx= (byte s lo) 45) (fx= (byte s lo) 43))
+       (and (fx> (fx- hi lo) 1) (valid-bignum-loop s (fx+ lo 1) hi)))
+      (t (valid-bignum-loop s lo hi))))
+
   ;; Validate a RESP3 BigNumber payload string.
   (def- valid-bignum-p ((s str)) -> bool
-    (let ((n (len s)))
-      (cond
-        ((fx= n 0) nil)
-        ((or (fx= (byte s 0) 45) (fx= (byte s 0) 43))
-         (and (fx> n 1) (valid-bignum-loop s 1 n)))
-        (t (valid-bignum-loop s 0 n)))))
+    (valid-bignum-range s 0 (len s)))
 
   ;; Return the index of the first non-digit byte in s at or after pos (n when all digits).
   (def- skip-digits ((s str) (pos i64) (n i64)) -> i64
@@ -402,17 +417,24 @@
               (p3 (skip-digits s p2 n)))
          (and (fx> p3 p2) (fx= p3 n))))))
 
-  ;; Validate a finite RESP3 double `[+-]?digit+(.digit+)?([eE][+-]?digit+)?` before calling f64.
-  (def- valid-double-p ((s str)) -> bool
-    (let* ((n (len s))
-           (p0 (if (and (fx> n 0) (or (fx= (byte s 0) 45) (fx= (byte s 0) 43))) 1 0))
-           (p1 (skip-digits s p0 n)))
+  ;; Validate a finite RESP3 double `[+-]?digit+(.digit+)?([eE][+-]?digit+)?` in s[lo..hi).
+  (def- valid-finite-double-range ((s str) (lo i64) (hi i64)) -> bool
+    (let* ((p0 (if (and (fx< lo hi) (or (fx= (byte s lo) 45) (fx= (byte s lo) 43))) (fx+ lo 1) lo))
+           (p1 (skip-digits s p0 hi)))
       (cond
         ((fx= p1 p0) nil)
-        ((and (fx< p1 n) (fx= (byte s p1) 46))
-         (let ((p2 (skip-digits s (fx+ p1 1) n)))
-           (and (fx> p2 (fx+ p1 1)) (valid-double-exp s p2 n))))
-        (t (valid-double-exp s p1 n)))))
+        ((and (fx< p1 hi) (fx= (byte s p1) 46))
+         (let ((p2 (skip-digits s (fx+ p1 1) hi)))
+           (and (fx> p2 (fx+ p1 1)) (valid-double-exp s p2 hi))))
+        (t (valid-double-exp s p1 hi)))))
+
+  ;; Validate any RESP3 double literal (inf, +inf, -inf, nan, or finite) directly in s[lo..hi) with zero slicing.
+  (def- valid-resp-double-range ((s str) (lo i64) (hi i64)) -> bool
+    (let ((n (fx- hi lo)))
+      (cond
+        ((and (fx= n 3) (or (string-eq-at s lo "inf") (string-eq-at s lo "nan"))) t)
+        ((and (fx= n 4) (or (string-eq-at s lo "+inf") (string-eq-at s lo "-inf"))) t)
+        (t (valid-finite-double-range s lo hi)))))
 
   ;; Parse a RESP3 double payload (supporting inf, +inf, -inf, nan, and finite decimal/scientific forms).
   (def- parse-resp-double ((s str)) -> (Result f64 str)
@@ -420,21 +442,23 @@
       ((or (equal s "inf") (equal s "+inf")) (Ok (f64 "inf")))
       ((equal s "-inf") (Ok (f64 "-inf")))
       ((equal s "nan") (Ok (f64 "nan")))
-      ((valid-double-p s) (Ok (f64 s)))
+      ((valid-finite-double-range s 0 (len s)) (Ok (f64 s)))
       (t (Err "protocol: invalid RESP3 double literal"))))
 
-  ;; Decode a length-prefixed bulk payload starting after the header CRLF.
+  ;; Decode a length-prefixed bulk payload starting after the header CRLF, rejecting a bad first trailer byte immediately.
   (def- decode-bulk-payload ((buf str) (n i64) (body-start i64) (blen i64))
       -> (Result (pair str i64) str)
     (cond
       ((fx> blen 16777216) (Err "limit: RESP bulk length exceeds 16 MiB"))
       ((fx< blen 0) (Err "protocol: invalid negative RESP bulk length"))
-      ((fx> (fx+ (fx+ body-start blen) 2) n) (Err "incomplete: bulk payload truncated"))
       (t
        (let ((end (fx+ body-start blen)))
-         (if (and (fx= (byte buf end) 13) (fx= (byte buf (fx+ end 1)) 10))
-           (Ok (cons (sub buf body-start end) (fx+ end 2)))
-           (Err "protocol: missing CRLF after RESP bulk payload"))))))
+         (cond
+           ((fx>= end n) (Err "incomplete: bulk payload truncated"))
+           ((not (fx= (byte buf end) 13)) (Err "protocol: missing CRLF after RESP bulk payload"))
+           ((fx>= (fx+ end 1) n) (Err "incomplete: bulk payload truncated"))
+           ((not (fx= (byte buf (fx+ end 1)) 10)) (Err "protocol: missing CRLF after RESP bulk payload"))
+           (t (Ok (cons (sub buf body-start end) (fx+ end 2)))))))))
 
   ;; Unwrap Result bindings sequentially, short-circuiting immediately on Err.
   (defmacro let-ok (bnds &rest body)
@@ -457,16 +481,19 @@
         (list (list 'fx= cr-var -3) (list 'Err "protocol: bare CR or LF in RESP header line"))
         (list 't body))))
 
-  ;; Emit an inline bounds + CRLF check for a fast-path RESP bulk string slice.
+  ;; Emit an inline bounds + CRLF check for a fast-path RESP bulk string slice, rejecting a bad first trailer byte immediately.
   (defmacro decode-bulk-slice (buf n bstart blen)
     (list 'let* (list (list '__bl blen)
                       (list '__bs bstart)
                       (list '__end '(fx+ __bs __bl)))
       (list 'cond
-        (list (list 'fx> '(fx+ __end 2) n) (list 'Err "incomplete: bulk payload truncated"))
-        (list (list 'and (list 'fx= (list 'byte buf '__end) 13) (list 'fx= (list 'byte buf '(fx+ __end 1)) 10))
-          (list 'Ok (list 'cons (list 'RespBulk (list 'sub buf '__bs '__end)) '(fx+ __end 2))))
-        (list 't (list 'Err "protocol: missing CRLF after RESP bulk payload")))))
+        (list (list 'fx>= '__end n) (list 'Err "incomplete: bulk payload truncated"))
+        (list (list 'not (list 'fx= (list 'byte buf '__end) 13))
+          (list 'Err "protocol: missing CRLF after RESP bulk payload"))
+        (list (list 'fx>= '(fx+ __end 1) n) (list 'Err "incomplete: bulk payload truncated"))
+        (list (list 'not (list 'fx= (list 'byte buf '(fx+ __end 1)) 10))
+          (list 'Err "protocol: missing CRLF after RESP bulk payload"))
+        (list 't (list 'Ok (list 'cons (list 'RespBulk (list 'sub buf '__bs '__end)) '(fx+ __end 2)))))))
 
   ;; Explicit continuation frame for O(1)-stack RESP3 aggregate decoding under Wasm32 --wasm-no-tail-call.
   ;; DecSeq kind: 0 = RespArray, 1 = RespSet, 2 = RespPush.
@@ -580,53 +607,57 @@
       (t
        (let ((prefix (byte buf pos))
              (lstart (fx+ pos 1)))
-         (if (fx= prefix 36)
-           (let-ok ((p (decode-bulk-fast buf n lstart)))
-             (bind ((done bool) (v RespVal) (fs (list RespDecFrame)) (d1 i64))
-                   (deliver-resp-frames (car p) frames depth)
-               (if done (Ok (cons v (cdr p))) (decode-resp-loop buf n (cdr p) d1 fs))))
-           (with-crlf cr buf n lstart
-             (let ((next (fx+ cr 2)))
-               (cond
-                 ((or (fx= prefix 42) (fx= prefix 126) (fx= prefix 62))
-                  (let-ok ((cnt (parse-resp-len-range buf lstart cr (fx= prefix 42))))
-                    (cond
-                      ((and (fx= prefix 42) (fx= cnt -1))
-                       (bind ((done bool) (v RespVal) (fs (list RespDecFrame)) (d1 i64))
-                             (deliver-resp-frames (RespNull) frames depth)
-                         (if done (Ok (cons v next)) (decode-resp-loop buf n next d1 fs))))
-                      ((or (fx< cnt 0) (fx> cnt 65536))
-                       (Err (cond
-                              ((fx= prefix 42) "limit: RESP array length out of bounds")
-                              ((fx= prefix 126) "limit: RESP3 set length out of bounds")
-                              (t "limit: RESP3 push length out of bounds"))))
-                      ((fx= cnt 0)
-                       (let ((empty-v (cond ((fx= prefix 42) (RespArray nil)) ((fx= prefix 126) (RespSet nil)) (t (RespPush nil)))))
-                         (bind ((done bool) (v RespVal) (fs (list RespDecFrame)) (d1 i64))
-                               (deliver-resp-frames empty-v frames depth)
-                           (if done (Ok (cons v next)) (decode-resp-loop buf n next d1 fs)))))
-                      (t
-                       (let ((kind (cond ((fx= prefix 42) 0) ((fx= prefix 126) 1) (t 2))))
-                         (decode-resp-loop buf n next (fx+ depth 1) (cons (DecSeq kind cnt nil) frames)))))))
-                 ((fx= prefix 37)
-                  (let-ok ((cnt (parse-resp-len-range buf lstart cr nil)))
-                    (cond
-                      ((or (fx< cnt 0) (fx> cnt 65536)) (Err "limit: RESP3 map length out of bounds"))
-                      ((fx= cnt 0)
-                       (bind ((done bool) (v RespVal) (fs (list RespDecFrame)) (d1 i64))
-                             (deliver-resp-frames (RespMap nil) frames depth)
-                         (if done (Ok (cons v next)) (decode-resp-loop buf n next d1 fs))))
-                      (t (decode-resp-loop buf n next (fx+ depth 1) (cons (DecMap cnt nil nil) frames))))))
-                 ((fx= prefix 124)
-                  (let-ok ((cnt (parse-resp-len-range buf lstart cr nil)))
-                    (if (or (fx< cnt 0) (fx> cnt 65536))
-                      (Err "limit: RESP3 attribute length out of bounds")
-                      (decode-resp-loop buf n next (fx+ depth 1) (cons (DecAttr (fxshl cnt 1)) frames)))))
-                 (t
-                  (let-ok ((p (decode-leaf-frame prefix buf n lstart cr next)))
-                    (bind ((done bool) (v RespVal) (fs (list RespDecFrame)) (d1 i64))
-                          (deliver-resp-frames (car p) frames depth)
-                      (if done (Ok (cons v (cdr p))) (decode-resp-loop buf n (cdr p) d1 fs)))))))))))))
+         (cond
+           ((or (fx= prefix 13) (fx= prefix 10))
+            (Err "protocol: bare CR or LF in RESP header line"))
+           ((fx= prefix 36)
+            (let-ok ((p (decode-bulk-fast buf n lstart)))
+              (bind ((done bool) (v RespVal) (fs (list RespDecFrame)) (d1 i64))
+                    (deliver-resp-frames (car p) frames depth)
+                (if done (Ok (cons v (cdr p))) (decode-resp-loop buf n (cdr p) d1 fs)))))
+           (t
+            (with-crlf cr buf n lstart
+              (let ((next (fx+ cr 2)))
+                (cond
+                  ((or (fx= prefix 42) (fx= prefix 126) (fx= prefix 62))
+                   (let-ok ((cnt (parse-resp-len-range buf lstart cr (fx= prefix 42))))
+                     (cond
+                       ((and (fx= prefix 42) (fx= cnt -1))
+                        (bind ((done bool) (v RespVal) (fs (list RespDecFrame)) (d1 i64))
+                              (deliver-resp-frames (RespNull) frames depth)
+                          (if done (Ok (cons v next)) (decode-resp-loop buf n next d1 fs))))
+                       ((or (fx< cnt 0) (fx> cnt 65536))
+                        (Err (cond
+                               ((fx= prefix 42) "limit: RESP array length out of bounds")
+                               ((fx= prefix 126) "limit: RESP3 set length out of bounds")
+                               (t "limit: RESP3 push length out of bounds"))))
+                       ((fx= cnt 0)
+                        (let ((empty-v (cond ((fx= prefix 42) (RespArray nil)) ((fx= prefix 126) (RespSet nil)) (t (RespPush nil)))))
+                          (bind ((done bool) (v RespVal) (fs (list RespDecFrame)) (d1 i64))
+                                (deliver-resp-frames empty-v frames depth)
+                            (if done (Ok (cons v next)) (decode-resp-loop buf n next d1 fs)))))
+                       (t
+                        (let ((kind (cond ((fx= prefix 42) 0) ((fx= prefix 126) 1) (t 2))))
+                          (decode-resp-loop buf n next (fx+ depth 1) (cons (DecSeq kind cnt nil) frames)))))))
+                  ((fx= prefix 37)
+                   (let-ok ((cnt (parse-resp-len-range buf lstart cr nil)))
+                     (cond
+                       ((or (fx< cnt 0) (fx> cnt 65536)) (Err "limit: RESP3 map length out of bounds"))
+                       ((fx= cnt 0)
+                        (bind ((done bool) (v RespVal) (fs (list RespDecFrame)) (d1 i64))
+                              (deliver-resp-frames (RespMap nil) frames depth)
+                          (if done (Ok (cons v next)) (decode-resp-loop buf n next d1 fs))))
+                       (t (decode-resp-loop buf n next (fx+ depth 1) (cons (DecMap cnt nil nil) frames))))))
+                  ((fx= prefix 124)
+                   (let-ok ((cnt (parse-resp-len-range buf lstart cr nil)))
+                     (if (or (fx< cnt 0) (fx> cnt 65536))
+                       (Err "limit: RESP3 attribute length out of bounds")
+                       (decode-resp-loop buf n next (fx+ depth 1) (cons (DecAttr (fxshl cnt 1)) frames)))))
+                  (t
+                   (let-ok ((p (decode-leaf-frame prefix buf n lstart cr next)))
+                     (bind ((done bool) (v RespVal) (fs (list RespDecFrame)) (d1 i64))
+                           (deliver-resp-frames (car p) frames depth)
+                       (if done (Ok (cons v (cdr p))) (decode-resp-loop buf n (cdr p) d1 fs))))))))))))))
 
   ;; Decode one RESP3/RESP2 frame at pos with explicit nesting depth guard in O(1) call stack.
   (def- decode-resp-depth ((buf str) (n i64) (pos i64) (depth i64))
@@ -642,7 +673,6 @@
   ;; Decode a single RESP3/RESP2 frame from buf starting at offset 0.
   (def resp-decode ((buf str)) -> (Result RespVal str)
     (let-ok ((p (resp-decode-at buf 0))) (Ok (car p))))
-
 
   ;; ============================================================================
   ;; 5. Buffered TCP Frame I/O and Connection Actor
@@ -669,28 +699,62 @@
         (let ((w (net/acr-tcp-write-opt fd data tmo)))
           (and (not (null w)) (fx= w (len data)))))))
 
-  ;; Join a newest-first chunk list into one buffer with a single copy.
+  ;; Join a newest-first chunk list into one buffer with a single copy (empty list returns "").
   (def- join-chunks ((chunks (list str))) -> str
-    (if (null (cdr chunks))
-      (car chunks)
-      (bytes-concat (reverse chunks))))
+    (cond
+      ((null chunks) "")
+      ((null (cdr chunks)) (car chunks))
+      (t (bytes-concat (reverse chunks)))))
 
   ;; Incremental O(N) RESP2/RESP3 frame-completion scanner for trickled reads (avoids O(N^2) buffer copy & re-parse).
   ;; status: 0 = need more bytes, 1 = frame complete or malformed (join chunks once and run resp-decode-at).
+  ;; verb-pos: 0 = none, 1..4 = remaining body bytes until verbatim ':' separator, -1 = missing ':' detected.
   (struct RespScan
     (status i64)
     (rem i64)
+    (depth i64)
+    (stack (list i64))
     (skip i64)
     (line-chunks (list str))
     (line-len i64)
-    (prev-cr bool))
+    (prev-cr bool)
+    (verb-pos i64))
+
+  ;; Construct an initial RespScan awaiting one root RESP frame at nesting depth 0.
+  (def resp-scan-init () -> RespScan
+    (make-respscan 0 1 0 (list 1) 0 nil 0 nil 0))
 
   ;; Construct a terminal RespScan signaling resp-fill to join once and run resp-decode-at.
   (def- resp-scan-done () -> RespScan
-    (make-respscan 1 0 0 nil 0 nil))
+    (make-respscan 1 0 0 nil 0 nil 0 nil 0))
 
-  ;; Advance RespScan over one complete CRLF-terminated header line s[lo..hi).
-  (def- resp-scan-line-range ((s str) (lo i64) (hi i64) (rem i64)) -> RespScan
+  ;; Pop completed 0-count frames from stack, decrementing depth for each exited aggregate level.
+  (def- resp-scan-unwind ((rem i64) (depth i64) (stk (list i64))) -> RespScan
+    (cond
+      ((null stk) (resp-scan-done))
+      ((fx<= (car stk) 0)
+       (if (null (cdr stk))
+         (resp-scan-done)
+         (resp-scan-unwind rem (fx- depth 1) (cdr stk))))
+      (t (make-respscan 0 rem depth stk 0 nil 0 nil 0))))
+
+  ;; Complete one leaf or bulk RESP value on top of stack and unwind finished aggregates.
+  (def- resp-scan-finish-item ((rem i64) (depth i64) (stk (list i64))) -> RespScan
+    (let ((rem1 (fx- rem 1)))
+      (if (or (fx<= rem1 0) (null stk))
+        (resp-scan-done)
+        (resp-scan-unwind rem1 depth (cons (fx- (car stk) 1) (cdr stk))))))
+
+  ;; Enter a nested aggregate frame expecting child-cnt items, failing fast if depth > 64 or rem exceeds cap.
+  (def- resp-scan-open-agg ((rem i64) (depth i64) (stk (list i64)) (child-cnt i64)) -> RespScan
+    (let ((depth1 (fx+ depth 1))
+          (rem1 (fx+ (fx- rem 1) child-cnt)))
+      (if (or (fx> depth1 64) (fx<= rem1 0) (fx> rem1 16842768) (null stk))
+        (resp-scan-done)
+        (make-respscan 0 rem1 depth1 (cons child-cnt (cons (fx- (car stk) 1) (cdr stk))) 0 nil 0 nil 0))))
+
+  ;; Advance RespScan over one complete CRLF-terminated header line s[lo..hi), validating all scalar leaf grammars.
+  (def- resp-scan-line-range ((s str) (lo i64) (hi i64) (rem i64) (depth i64) (stk (list i64))) -> RespScan
     (if (fx>= lo hi)
       (resp-scan-done)
       (let ((prefix (byte s lo))
@@ -701,83 +765,110 @@
              ((Err _) (resp-scan-done))
              ((Ok blen)
               (cond
-                ((and (fx= prefix 36) (fx= blen -1))
-                 (let ((rem1 (fx- rem 1)))
-                   (if (fx<= rem1 0) (resp-scan-done) (make-respscan 0 rem1 0 nil 0 nil))))
-                ((or (fx< blen 0) (fx> blen 16777216)) (resp-scan-done))
-                (t (make-respscan 0 rem (fx+ blen 2) nil 0 nil))))))
+                ((and (fx= prefix 36) (fx= blen -1)) (resp-scan-finish-item rem depth stk))
+                ((or (fx< blen 0) (fx> blen 16777216) (and (fx= prefix 61) (fx< blen 4))) (resp-scan-done))
+                (t (make-respscan 0 rem depth stk (fx+ blen 2) nil 0 nil (if (fx= prefix 61) 4 0)))))))
           ((or (fx= prefix 42) (fx= prefix 126) (fx= prefix 62))
            (match (parse-resp-len-range s lstart hi (fx= prefix 42))
              ((Err _) (resp-scan-done))
              ((Ok cnt)
               (cond
-                ((and (fx= prefix 42) (fx= cnt -1))
-                 (let ((rem1 (fx- rem 1)))
-                   (if (fx<= rem1 0) (resp-scan-done) (make-respscan 0 rem1 0 nil 0 nil))))
+                ((or (and (fx= prefix 42) (fx= cnt -1)) (fx= cnt 0)) (resp-scan-finish-item rem depth stk))
                 ((or (fx< cnt 0) (fx> cnt 65536)) (resp-scan-done))
-                (t
-                 (let ((rem1 (fx+ (fx- rem 1) cnt)))
-                   (if (or (fx<= rem1 0) (fx> rem1 16842768))
-                     (resp-scan-done)
-                     (make-respscan 0 rem1 0 nil 0 nil))))))))
+                (t (resp-scan-open-agg rem depth stk cnt))))))
           ((or (fx= prefix 37) (fx= prefix 124))
            (match (parse-resp-len-range s lstart hi nil)
              ((Err _) (resp-scan-done))
              ((Ok cnt)
-              (if (or (fx< cnt 0) (fx> cnt 65536))
-                (resp-scan-done)
-                (let ((rem1 (fx+ (if (fx= prefix 37) (fx- rem 1) rem) (fxshl cnt 1))))
-                  (if (or (fx<= rem1 0) (fx> rem1 16842768))
-                    (resp-scan-done)
-                    (make-respscan 0 rem1 0 nil 0 nil)))))))
-          ((or (fx= prefix 43) (fx= prefix 45) (fx= prefix 58) (fx= prefix 95)
-               (fx= prefix 35) (fx= prefix 44) (fx= prefix 40))
-           (let ((rem1 (fx- rem 1)))
-             (if (fx<= rem1 0) (resp-scan-done) (make-respscan 0 rem1 0 nil 0 nil))))
+              (cond
+                ((or (fx< cnt 0) (fx> cnt 65536)) (resp-scan-done))
+                ((and (fx= prefix 37) (fx= cnt 0)) (resp-scan-finish-item rem depth stk))
+                (t (resp-scan-open-agg rem depth stk
+                     (if (fx= prefix 37) (fxshl cnt 1) (fx+ (fxshl cnt 1) 1))))))))
+          ((or (fx= prefix 43) (fx= prefix 45))
+           (resp-scan-finish-item rem depth stk))
+          ((fx= prefix 58)
+           (match (parse-strict-int-range s lstart hi)
+             ((Err _) (resp-scan-done))
+             ((Ok _) (resp-scan-finish-item rem depth stk))))
+          ((fx= prefix 95)
+           (if (fx= hi lstart) (resp-scan-finish-item rem depth stk) (resp-scan-done)))
+          ((fx= prefix 35)
+           (if (and (fx= (fx- hi lstart) 1) (or (fx= (byte s lstart) 116) (fx= (byte s lstart) 102)))
+             (resp-scan-finish-item rem depth stk)
+             (resp-scan-done)))
+          ((fx= prefix 44)
+           (if (valid-resp-double-range s lstart hi) (resp-scan-finish-item rem depth stk) (resp-scan-done)))
+          ((fx= prefix 40)
+           (if (valid-bignum-range s lstart hi) (resp-scan-finish-item rem depth stk) (resp-scan-done)))
           (t (resp-scan-done))))))
 
-  ;; Incrementally scan newly arrived chunk[pos..n) in O(|chunk|), skipping bulk payloads in O(1).
-  (def- resp-scan-chunk ((sc RespScan) (chunk str) (pos i64) (n i64)) -> RespScan
+  ;; Incrementally scan newly arrived chunk[pos..n) in O(|chunk|), skipping bulk payloads in O(1)
+  ;; while failing fast on >64 KiB header lines, bare CR/LF, corrupt bulk trailers, malformed leaves,
+  ;; verbatim errors, and depth > 64.
+  (def resp-scan-chunk ((sc RespScan) (chunk str) (pos i64) (n i64)) -> RespScan
     (cond
       ((or (not (fx= (respscan-status sc) 0)) (fx>= pos n)) sc)
       ((fx> (respscan-skip sc) 0)
        (let ((avail (fx- n pos))
              (sk (respscan-skip sc)))
-         (if (fx< avail sk)
-           (respscan-with-skip sc (fx- sk avail))
-           (let ((rem1 (fx- (respscan-rem sc) 1)))
-             (if (fx<= rem1 0)
-               (resp-scan-done)
-               (resp-scan-chunk (make-respscan 0 rem1 0 nil 0 nil) chunk (fx+ pos sk) n))))))
-      ((and (respscan-prev-cr sc) (fx= (byte chunk pos) 10))
-       (let* ((raw (join-chunks (respscan-line-chunks sc)))
-              (rlen (len raw))
-              (sc1 (resp-scan-line-range raw 0 (if (fx> rlen 0) (fx- rlen 1) 0) (respscan-rem sc))))
-         (resp-scan-chunk sc1 chunk (fx+ pos 1) n)))
+         (cond
+           ((fx> sk 2)
+            (let* ((body-rem (fx- sk 2))
+                   (k (if (fx< avail body-rem) avail body-rem))
+                   (vp (respscan-verb-pos sc))
+                   (sc1 (respscan-with-skip sc (fx- sk k)))
+                   (sc2
+                     (cond
+                       ((fx<= vp 0) sc1)
+                       ((fx< k vp) (respscan-with-verb-pos sc1 (fx- vp k)))
+                       ((fx= (byte chunk (fx+ pos (fx- vp 1))) 58) (respscan-with-verb-pos sc1 0))
+                       (t (respscan-with-verb-pos sc1 -1)))))
+              (resp-scan-chunk sc2 chunk (fx+ pos k) n)))
+           ((fx= sk 2)
+            (if (fx= (byte chunk pos) 13)
+              (resp-scan-chunk (respscan-with-skip sc 1) chunk (fx+ pos 1) n)
+              (resp-scan-done)))
+           (t
+            (if (and (fx= (byte chunk pos) 10) (fx>= (respscan-verb-pos sc) 0))
+              (resp-scan-chunk
+                (resp-scan-finish-item (respscan-rem sc) (respscan-depth sc) (respscan-stack sc))
+                chunk (fx+ pos 1) n)
+              (resp-scan-done))))))
+      ((respscan-prev-cr sc)
+       (if (fx= (byte chunk pos) 10)
+         (let* ((raw (join-chunks (respscan-line-chunks sc)))
+                (rlen (len raw))
+                (sc1 (resp-scan-line-range raw 0 (if (fx> rlen 0) (fx- rlen 1) 0)
+                       (respscan-rem sc) (respscan-depth sc) (respscan-stack sc))))
+           (resp-scan-chunk sc1 chunk (fx+ pos 1) n))
+         (resp-scan-done)))
       (t
        (let ((lf (bytes-find-byte chunk pos 10))
              (lcs (respscan-line-chunks sc))
              (llen (respscan-line-len sc)))
          (cond
            ((fx< lf 0)
-            (let ((nl (fx+ llen (fx- n pos))))
-              (if (fx> nl 65538)
+            (let* ((nl (fx+ llen (fx- n pos)))
+                   (cr (bytes-find-byte chunk pos 13))
+                   (max-nl (if (fx= cr (fx- n 1)) 65538 65537)))
+              (if (or (fx> nl max-nl)
+                      (and (fx>= cr 0) (or (fx< cr (fx- n 1)) (and (fx= llen 0) (fx= cr pos)))))
                 (resp-scan-done)
                 (let ((seg (if (fx= pos 0) chunk (sub chunk pos n))))
-                  (make-respscan 0 (respscan-rem sc) 0 (cons seg lcs) nl (fx= (byte chunk (fx- n 1)) 13))))))
-           ((and (fx> lf pos) (fx= (byte chunk (fx- lf 1)) 13))
+                  (make-respscan 0 (respscan-rem sc) (respscan-depth sc) (respscan-stack sc)
+                    0 (cons seg lcs) nl (fx= cr (fx- n 1)) 0)))))
+           ((and (fx> lf pos)
+                 (fx= (bytes-find-byte-in chunk pos lf 13) (fx- lf 1))
+                 (fx<= (fx+ llen (fx- (fx- lf 1) pos)) 65537))
             (let ((sc1 (if (null lcs)
-                         (resp-scan-line-range chunk pos (fx- lf 1) (respscan-rem sc))
+                         (resp-scan-line-range chunk pos (fx- lf 1)
+                           (respscan-rem sc) (respscan-depth sc) (respscan-stack sc))
                          (let ((line (join-chunks (cons (sub chunk pos (fx- lf 1)) lcs))))
-                           (resp-scan-line-range line 0 (len line) (respscan-rem sc))))))
+                           (resp-scan-line-range line 0 (len line)
+                             (respscan-rem sc) (respscan-depth sc) (respscan-stack sc))))))
               (resp-scan-chunk sc1 chunk (fx+ lf 1) n)))
-           (t
-            (let ((nl (fx+ llen (fx- (fx+ lf 1) pos))))
-              (if (fx> nl 65538)
-                (resp-scan-done)
-                (resp-scan-chunk
-                  (make-respscan 0 (respscan-rem sc) 0 (cons (sub chunk pos (fx+ lf 1)) lcs) nl nil)
-                  chunk (fx+ lf 1) n)))))))))
+           (t (resp-scan-done)))))))
 
   ;; Read one socket chunk into chunks before deadline, advancing RespScan and continuing resp-fill.
   (def- resp-fill-read ((fd i64) (chunks (list str)) (total i64) (sc RespScan) (deadline i64)
@@ -827,7 +918,7 @@
            (if (err-incomplete-p e)
              (if (fx>= total 16842768)
                (Err "limit: RESP frame buffer exceeded 16 MiB")
-               (let ((sc2 (resp-scan-chunk (make-respscan 0 1 0 nil 0 nil) joined 0 total)))
+               (let ((sc2 (resp-scan-chunk (resp-scan-init) joined 0 total)))
                  (resp-fill-read fd (list joined) total sc2 deadline t)))
              (Err e)))))
       (resp-fill-read fd chunks total sc deadline blocking)))
@@ -843,7 +934,7 @@
          (if (err-incomplete-p e)
            (let* ((rest (if (fx= pos 0) buf (sub buf pos (len buf))))
                   (rlen (len rest))
-                  (sc0 (resp-scan-chunk (make-respscan 0 1 0 nil 0 nil) rest 0 rlen)))
+                  (sc0 (resp-scan-chunk (resp-scan-init) rest 0 rlen)))
              (resp-fill fd (if (fx= rlen 0) nil (list rest)) rlen sc0 deadline t))
            (Err e))))))
 
@@ -1115,14 +1206,23 @@
   (struct PoolLease ((holder (pid RedisPoolReply)) (ref i64) (conn RedisConn)))
 
   ;; Pool manager state. open counts idle + leased + pending connects and never exceeds the pool size;
-  ;; waiters are newest-first; mons lists callers already monitored for crash cleanup.
+  ;; waiters (newest-first back) and waiters-out (oldest-first front) store monotonic waiter seqs for
+  ;; amortized O(1) FIFO wakeups with lazy deletion via wlive (seq -> PoolWaiter) and wby-pid
+  ;; (pid -> ref -> seq -> t), compacted in amortized O(1) when tombstones (wdead) exceed live + 64;
+  ;; mons maps each monitored live caller pid to its count of currently queued waiters (0 when idle/leased;
+  ;; removed on caller DOWN) so monitor checks and non-waiting caller exits stay O(1).
   (struct PoolSt
     ((idle (list RedisConn))
-     (waiters (list PoolWaiter))
+     (waiters (list i64))
+     (waiters-out (list i64))
+     (wseq i64)
+     (wdead i64)
+     (wlive (map i64 PoolWaiter))
+     (wby-pid (map (pid RedisPoolReply) (map i64 (map i64 bool))))
      (leases (list PoolLease))
      (open i64)
      (pending i64)
-     (mons (list (pid RedisPoolReply)))
+     (mons (map (pid RedisPoolReply) i64))
      (stopping bool)))
 
   ;; Ask a connection actor to close its socket and exit without waiting (never blocks the pool loop).
@@ -1153,21 +1253,6 @@
   (def- same-conn-p ((a RedisConn) (b RedisConn)) -> bool
     (equal (redisconn-actor a) (redisconn-actor b)))
 
-  ;; Return t iff pid p appears in xs.
-  (def- pid-member-p ((xs (list (pid RedisPoolReply))) (p (pid RedisPoolReply))) -> bool
-    (cond
-      ((null xs) nil)
-      ((equal (car xs) p) t)
-      (t (pid-member-p (cdr xs) p))))
-
-  ;; Remove every occurrence of pid p from xs.
-  (def- pid-remove ((xs (list (pid RedisPoolReply))) (p (pid RedisPoolReply)) (acc (list (pid RedisPoolReply))))
-      -> (list (pid RedisPoolReply))
-    (cond
-      ((null xs) (reverse acc))
-      ((equal (car xs) p) (pid-remove (cdr xs) p acc))
-      (t (pid-remove (cdr xs) p (cons (car xs) acc)))))
-
   ;; Find the lease holding conn, or nil when conn is not currently leased (stale or duplicate return).
   (def- find-lease-conn ((ls (list PoolLease)) (conn RedisConn)) -> (? PoolLease)
     (cond
@@ -1189,28 +1274,95 @@
       ((and (fx= (poollease-ref (car ls)) ref) (equal (poollease-holder (car ls)) holder)) (car ls))
       (t (find-lease-ref (cdr ls) holder ref))))
 
-  ;; Return t iff a waiter (reply, ref) is queued.
-  (def- waiter-member-p ((ws (list PoolWaiter)) (reply (pid RedisPoolReply)) (ref i64)) -> bool
-    (cond
-      ((null ws) nil)
-      ((and (fx= (poolwaiter-ref (car ws)) ref) (equal (poolwaiter-reply (car ws)) reply)) t)
-      (t (waiter-member-p (cdr ws) reply ref))))
+  ;; Record waiter seq under wby-pid[reply][ref] in O(1).
+  (def- wby-pid-add ((wbyp (map (pid RedisPoolReply) (map i64 (map i64 bool))))
+                     (reply (pid RedisPoolReply)) (ref i64) (seq i64))
+      -> (map (pid RedisPoolReply) (map i64 (map i64 bool)))
+    (let* ((rmap (get-or wbyp reply (map)))
+           (smap (get-or rmap ref (map))))
+      (put wbyp reply (put rmap ref (put smap seq t)))))
 
-  ;; Remove the queued waiter (reply, ref), preserving queue order.
-  (def- waiter-remove ((ws (list PoolWaiter)) (reply (pid RedisPoolReply)) (ref i64) (acc (list PoolWaiter)))
-      -> (list PoolWaiter)
-    (cond
-      ((null ws) (reverse acc))
-      ((and (fx= (poolwaiter-ref (car ws)) ref) (equal (poolwaiter-reply (car ws)) reply))
-       (waiter-remove (cdr ws) reply ref acc))
-      (t (waiter-remove (cdr ws) reply ref (cons (car ws) acc)))))
+  ;; Remove a single served waiter seq from wby-pid[reply][ref] in O(1), pruning empty inner maps.
+  (def- wby-pid-del-seq ((wbyp (map (pid RedisPoolReply) (map i64 (map i64 bool))))
+                         (reply (pid RedisPoolReply)) (ref i64) (seq i64))
+      -> (map (pid RedisPoolReply) (map i64 (map i64 bool)))
+    (if (not (has wbyp reply))
+      wbyp
+      (let ((rmap (get wbyp reply)))
+        (if (not (has rmap ref))
+          wbyp
+          (let* ((smap1 (del (get rmap ref) seq))
+                 (rmap1 (if (fx= (map-len smap1) 0) (del rmap ref) (put rmap ref smap1))))
+            (if (fx= (map-len rmap1) 0) (del wbyp reply) (put wbyp reply rmap1)))))))
 
-  ;; Remove every queued waiter belonging to caller p (used when p exits).
-  (def- waiters-without ((ws (list PoolWaiter)) (p (pid RedisPoolReply)) (acc (list PoolWaiter))) -> (list PoolWaiter)
+  ;; Delete every seq in seqs from wlive, returning (values wlive1 removed-count).
+  (def- wlive-del-seqs ((seqs (list i64)) (wlive (map i64 PoolWaiter)) (removed i64))
+      -> (values (map i64 PoolWaiter) i64)
+    (if (null seqs)
+      (values wlive removed)
+      (let ((s (car seqs)))
+        (if (has wlive s)
+          (wlive-del-seqs (cdr seqs) (del wlive s) (fx+ removed 1))
+          (wlive-del-seqs (cdr seqs) wlive removed)))))
+
+  ;; Delete every waiter seq owned by one caller (across all its refs in rmap) from wlive.
+  (def- wlive-del-rmap ((refs (list i64)) (rmap (map i64 (map i64 bool)))
+                        (wlive (map i64 PoolWaiter)) (removed i64))
+      -> (values (map i64 PoolWaiter) i64)
+    (if (null refs)
+      (values wlive removed)
+      (let ((smap (get rmap (car refs))))
+        (bind ((wlive1 (map i64 PoolWaiter)) (rem1 i64))
+              (wlive-del-seqs (map-keys smap) wlive removed)
+          (wlive-del-rmap (cdr refs) rmap wlive1 rem1)))))
+
+  ;; Keep only seqs still present in wlive, preserving original list order.
+  (def- filter-live-seqs ((xs (list i64)) (wlive (map i64 PoolWaiter)) (acc (list i64))) -> (list i64)
     (cond
-      ((null ws) (reverse acc))
-      ((equal (poolwaiter-reply (car ws)) p) (waiters-without (cdr ws) p acc))
-      (t (waiters-without (cdr ws) p (cons (car ws) acc)))))
+      ((null xs) (reverse acc))
+      ((has wlive (car xs)) (filter-live-seqs (cdr xs) wlive (cons (car xs) acc)))
+      (t (filter-live-seqs (cdr xs) wlive acc))))
+
+  ;; Compact tombstoned seqs from waiters/waiters-out when empty (O(1)) or wdead > live + 64 (amortized O(1)).
+  (def- pool-maybe-compact ((wb (list i64)) (wf (list i64)) (wlive (map i64 PoolWaiter)) (wdead i64))
+      -> (values (list i64) (list i64) i64)
+    (let ((live (map-len wlive)))
+      (cond
+        ((fx= live 0) (values nil nil 0))
+        ((fx> wdead (fx+ live 64))
+         (values (filter-live-seqs wb wlive nil) (filter-live-seqs wf wlive nil) 0))
+        (t (values wb wf wdead)))))
+
+  ;; Pop the oldest live waiter from (wb, wf), skipping tombstones in amortized O(1) FIFO order.
+  (def- pool-pop-live ((wb (list i64)) (wf (list i64)) (wlive (map i64 PoolWaiter)) (wdead i64))
+      -> (values (? (pair i64 PoolWaiter)) (list i64) (list i64) i64)
+    (cond
+      ((not (null wf))
+       (let ((s (car wf))
+             (wf1 (cdr wf)))
+         (if (has wlive s)
+           (values (cons s (get wlive s)) wb wf1 wdead)
+           (pool-pop-live wb wf1 wlive (if (fx> wdead 0) (fx- wdead 1) 0)))))
+      ((not (null wb))
+       (pool-pop-live nil (reverse wb) wlive wdead))
+      (t (values nil nil nil 0))))
+
+  ;; Monitor caller p once if not yet monitored and add delta (0=immediate lease, 1=queued waiter) to mons[p].
+  (def- mons-monitor-add ((ms (map (pid RedisPoolReply) i64)) (p (pid RedisPoolReply)) (delta i64))
+      -> (map (pid RedisPoolReply) i64) !actors
+    (if (has ms p)
+      (if (fx= delta 0) ms (put ms p (fx+ (get-or ms p 0) delta)))
+      (progn
+        (monitor p)
+        (put ms p delta))))
+
+  ;; Decrement caller p's queued-waiter count in mons by n (clamped >= 0, keeping monitor key until DOWN).
+  (def- mons-dec ((ms (map (pid RedisPoolReply) i64)) (p (pid RedisPoolReply)) (n i64))
+      -> (map (pid RedisPoolReply) i64)
+    (let ((c (get-or ms p 0)))
+      (if (fx<= c 0)
+        ms
+        (put ms p (if (fx> c n) (fx- c n) 0)))))
 
   ;; Split leases into those held by p (shut down, returning the count) and the rest.
   (def- reap-holder ((ls (list PoolLease)) (p (pid RedisPoolReply)) (keep (list PoolLease)) (n i64))
@@ -1222,36 +1374,57 @@
        (reap-holder (cdr ls) p keep (fx+ n 1)))
       (t (reap-holder (cdr ls) p (cons (car ls) keep) n))))
 
-  ;; Notify all queued checkout waiters (oldest first) of failure why.
-  (def- fail-waiters ((ws (list PoolWaiter)) (why str)) -> bool !actors
-    (if (null ws)
-      t
-      (let ((w (car ws)))
-        (send (poolwaiter-reply w) (RPoolConnReply (poolwaiter-ref w) (Err why)))
-        (fail-waiters (cdr ws) why))))
-
-  ;; Lease conn to waiter w and record the lease.
-  (def- pool-grant ((st PoolSt) (w PoolWaiter) (conn RedisConn)) -> PoolSt !actors
-    (send (poolwaiter-reply w) (RPoolConnReply (poolwaiter-ref w) (Ok conn)))
-    (poolst-with-leases st (cons (make-poollease (poolwaiter-reply w) (poolwaiter-ref w) conn) (poolst-leases st))))
+  ;; Notify all live queued checkout waiters in seqs (oldest first) of failure why and zero their mons counts.
+  (def- fail-waiters ((seqs (list i64)) (wlive (map i64 PoolWaiter)) (why str)
+                      (ms (map (pid RedisPoolReply) i64)))
+      -> (map (pid RedisPoolReply) i64) !actors
+    (if (null seqs)
+      ms
+      (let ((s (car seqs)))
+        (if (not (has wlive s))
+          (fail-waiters (cdr seqs) wlive why ms)
+          (let* ((w (get wlive s))
+                 (reply (poolwaiter-reply w)))
+            (send reply (RPoolConnReply (poolwaiter-ref w) (Err why)))
+            (fail-waiters (cdr seqs) wlive why
+              (if (fx> (get-or ms reply 0) 0) (put ms reply 0) ms)))))))
 
   ;; Return a healthy unleased conn to service: shut it down while stopping, hand it to the oldest
-  ;; waiter, or park it idle.
+  ;; live waiter in amortized O(1) FIFO order, or park it idle.
   (def- pool-release ((st PoolSt) (conn RedisConn)) -> PoolSt !actors
     (cond
       ((poolst-stopping st)
        (shutdown-conn conn)
        (poolst-with-open st (fx- (poolst-open st) 1)))
-      ((not (null (poolst-waiters st)))
-       (let ((rev (reverse (poolst-waiters st))))
-         (pool-grant (poolst-with-waiters st (reverse (cdr rev))) (car rev) conn)))
-      (t (poolst-with-idle st (cons conn (poolst-idle st))))))
+      ((fx<= (map-len (poolst-wlive st)) 0)
+       (poolst-with-idle st (cons conn (poolst-idle st))))
+      (t
+       (bind ((hit (? (pair i64 PoolWaiter))) (wb1 (list i64)) (wf1 (list i64)) (wd1 i64))
+             (pool-pop-live (poolst-waiters st) (poolst-waiters-out st) (poolst-wlive st) (poolst-wdead st))
+         (if (null hit)
+           (make-poolst (cons conn (poolst-idle st)) nil nil (poolst-wseq st) 0 (poolst-wlive st)
+             (poolst-wby-pid st) (poolst-leases st) (poolst-open st) (poolst-pending st)
+             (poolst-mons st) (poolst-stopping st))
+           (let* ((seq (car hit))
+                  (w (cdr hit))
+                  (reply (poolwaiter-reply w))
+                  (ref (poolwaiter-ref w))
+                  (wlive1 (del (poolst-wlive st) seq))
+                  (wby1 (wby-pid-del-seq (poolst-wby-pid st) reply ref seq)))
+             (send reply (RPoolConnReply ref (Ok conn)))
+             (bind ((wb2 (list i64)) (wf2 (list i64)) (wd2 i64))
+                   (pool-maybe-compact wb1 wf1 wlive1 wd1)
+               (make-poolst (poolst-idle st) wb2 wf2 (poolst-wseq st) wd2 wlive1 wby1
+                 (cons (make-poollease reply ref conn) (poolst-leases st))
+                 (poolst-open st) (poolst-pending st)
+                 (mons-dec (poolst-mons st) reply 1)
+                 (poolst-stopping st)))))))))
 
   ;; Start background connects (off the pool loop) while waiters outnumber in-flight connects and
   ;; open capacity remains, so a transient failure never permanently shrinks the pool.
   (def- pool-ensure-connects ((cfg PoolCfg) (st PoolSt) (pself (pid RedisPoolMsg))) -> PoolSt (!io !actors)
     (if (and (not (poolst-stopping st))
-             (fx< (poolst-pending st) (len (poolst-waiters st)))
+             (fx< (poolst-pending st) (map-len (poolst-wlive st)))
              (fx< (poolst-open st) (poolcfg-size cfg)))
       (let ((host (poolcfg-host cfg))
             (port (poolcfg-port cfg))
@@ -1262,31 +1435,36 @@
           pself))
       st))
 
-  ;; Monitor caller p once so its leases and queued waiters are reclaimed if it exits.
-  (def- pool-monitor ((st PoolSt) (p (pid RedisPoolReply))) -> PoolSt !actors
-    (if (pid-member-p (poolst-mons st) p)
-      st
-      (progn
-        (monitor p)
-        (poolst-with-mons st (cons p (poolst-mons st))))))
-
   ;; Snapshot pool accounting for redis-pool-stats.
   (def- pool-stats-of ((st PoolSt)) -> RedisPoolStats
     (make-redispoolstats (len (poolst-idle st)) (len (poolst-leases st)) (poolst-open st)
-      (len (poolst-waiters st)) (poolst-pending st) (poolst-stopping st)))
+      (map-len (poolst-wlive st)) (poolst-pending st) (poolst-stopping st)))
 
-  ;; Handle a checkout: refuse while stopping, lease an idle conn, or queue and connect lazily.
-  (def- pool-on-checkout ((cfg PoolCfg) (st PoolSt) (pself (pid RedisPoolMsg)) (reply (pid RedisPoolReply)) (ref i64))
-      -> PoolSt (!io !actors)
-    (if (poolst-stopping st)
-      (progn
-        (send reply (RPoolConnReply ref (Err "pool: stopped")))
-        st)
-      (let ((st1 (pool-monitor st reply))
-            (w (make-poolwaiter reply ref)))
-        (if (not (null (poolst-idle st1)))
-          (pool-grant (poolst-with-idle st1 (cdr (poolst-idle st1))) w (car (poolst-idle st1)))
-          (pool-ensure-connects cfg (poolst-with-waiters st1 (cons w (poolst-waiters st1))) pself)))))
+  ;; Handle a checkout: refuse while stopping, lease an idle conn, or queue and connect lazily in O(1).
+  (def- pool-on-checkout ((cfg PoolCfg) (st PoolSt) (pself (pid RedisPoolMsg)) (reply (pid RedisPoolReply)) (ref i64)) -> PoolSt (!io !actors)
+    (cond
+      ((poolst-stopping st)
+       (progn
+         (send reply (RPoolConnReply ref (Err "pool: stopped")))
+         st))
+      ((not (null (poolst-idle st)))
+       (let ((ms1 (mons-monitor-add (poolst-mons st) reply 0))
+             (conn (car (poolst-idle st))))
+         (send reply (RPoolConnReply ref (Ok conn)))
+         (make-poolst (cdr (poolst-idle st)) (poolst-waiters st) (poolst-waiters-out st)
+           (poolst-wseq st) (poolst-wdead st) (poolst-wlive st) (poolst-wby-pid st)
+           (cons (make-poollease reply ref conn) (poolst-leases st))
+           (poolst-open st) (poolst-pending st) ms1 (poolst-stopping st))))
+      (t
+       (let* ((seq (poolst-wseq st))
+              (wlive1 (put (poolst-wlive st) seq (make-poolwaiter reply ref)))
+              (wby1 (wby-pid-add (poolst-wby-pid st) reply ref seq))
+              (ms1 (mons-monitor-add (poolst-mons st) reply 1)))
+         (pool-ensure-connects cfg
+           (make-poolst nil (cons seq (poolst-waiters st)) (poolst-waiters-out st)
+             (fx+ seq 1) (poolst-wdead st) wlive1 wby1 (poolst-leases st) (poolst-open st)
+             (poolst-pending st) ms1 (poolst-stopping st))
+           pself)))))
 
   ;; Handle a background connect result; on failure with nothing left to serve waiters, fail them.
   (def- pool-on-connected ((cfg PoolCfg) (st PoolSt) (pself (pid RedisPoolMsg)) (res (Result RedisConn str)))
@@ -1297,32 +1475,69 @@
         ((Err e)
          (let ((st2 (poolst-with-open st1 (fx- (poolst-open st1) 1))))
            (if (and (null (poolst-leases st2)) (fx= (poolst-pending st2) 0))
-             (progn
-               (fail-waiters (reverse (poolst-waiters st2)) (cat "pool: reconnect failed: " e))
-               (poolst-with-waiters st2 nil))
+             (let* ((why (cat "pool: reconnect failed: " e))
+                    (wl (poolst-wlive st2))
+                    (ms1 (fail-waiters (poolst-waiters-out st2) wl why (poolst-mons st2)))
+                    (ms2 (fail-waiters (reverse (poolst-waiters st2)) wl why ms1)))
+               (make-poolst (poolst-idle st2) nil nil (poolst-wseq st2) 0 (map) (map)
+                 (poolst-leases st2) (poolst-open st2) (poolst-pending st2) ms2 (poolst-stopping st2)))
              st2))))))
 
-  ;; Handle a caller exit notice: drop its waiters, shut down its leased conns, and refill capacity.
+  ;; Handle a caller exit notice: skip waiter maps in O(1) when caller has no queued waiters,
+  ;; lazily remove only p's queued waiters in O(waiters(p)) when wq > 0, shut down its leased
+  ;; conns, delete its monitor entry, and refill capacity.
   (def- pool-on-down ((cfg PoolCfg) (st PoolSt) (pself (pid RedisPoolMsg)) (p (pid RedisPoolReply))) -> PoolSt (!io !actors)
     (let* ((reaped (reap-holder (poolst-leases st) p nil 0))
-           (st1 (make-poolst (poolst-idle st)
-                  (waiters-without (poolst-waiters st) p nil)
-                  (car reaped)
-                  (fx- (poolst-open st) (cdr reaped))
-                  (poolst-pending st)
-                  (pid-remove (poolst-mons st) p nil)
-                  (poolst-stopping st))))
+           (wq (get-or (poolst-mons st) p 0))
+           (mons1 (del (poolst-mons st) p))
+           (st1
+             (if (or (fx= wq 0) (not (has (poolst-wby-pid st) p)))
+               (make-poolst (poolst-idle st) (poolst-waiters st) (poolst-waiters-out st)
+                 (poolst-wseq st) (poolst-wdead st) (poolst-wlive st) (poolst-wby-pid st)
+                 (car reaped) (fx- (poolst-open st) (cdr reaped)) (poolst-pending st)
+                 mons1 (poolst-stopping st))
+               (let ((rmap (get (poolst-wby-pid st) p)))
+                 (bind ((wlive1 (map i64 PoolWaiter)) (removed i64))
+                       (wlive-del-rmap (map-keys rmap) rmap (poolst-wlive st) 0)
+                   (bind ((wb1 (list i64)) (wf1 (list i64)) (wd1 i64))
+                         (pool-maybe-compact (poolst-waiters st) (poolst-waiters-out st)
+                           wlive1 (fx+ (poolst-wdead st) removed))
+                     (make-poolst (poolst-idle st) wb1 wf1 (poolst-wseq st) wd1
+                       wlive1 (del (poolst-wby-pid st) p)
+                       (car reaped) (fx- (poolst-open st) (cdr reaped)) (poolst-pending st)
+                       mons1 (poolst-stopping st))))))))
       (pool-ensure-connects cfg st1 pself)))
 
-  ;; Handle a checkout cancel: dequeue the waiter, or reclaim a lease granted just before the cancel.
+  ;; Reclaim a lease granted to (reply, ref) just before a cancel arrived, if still active.
+  (def- pool-cancel-lease ((st PoolSt) (reply (pid RedisPoolReply)) (ref i64)) -> PoolSt !actors
+    (let ((l (find-lease-ref (poolst-leases st) reply ref)))
+      (if (null l)
+        st
+        (pool-release (poolst-with-leases st (remove-lease-conn (poolst-leases st) (poollease-conn l) nil))
+          (poollease-conn l)))))
+
+  ;; Handle a checkout cancel: lazily remove all matching (reply, ref) waiters in amortized O(1)
+  ;; with exact wlive/wby-pid/mons accounting, or reclaim a lease granted just before the cancel.
   (def- pool-on-cancel ((st PoolSt) (reply (pid RedisPoolReply)) (ref i64)) -> PoolSt !actors
-    (let ((st1 (if (waiter-member-p (poolst-waiters st) reply ref)
-                 (poolst-with-waiters st (waiter-remove (poolst-waiters st) reply ref nil))
-                 (let ((l (find-lease-ref (poolst-leases st) reply ref)))
-                   (if (null l)
-                     st
-                     (pool-release (poolst-with-leases st (remove-lease-conn (poolst-leases st) (poollease-conn l) nil))
-                       (poollease-conn l)))))))
+    (let* ((wq (get-or (poolst-mons st) reply 0))
+           (wbyp (poolst-wby-pid st))
+           (st1
+             (if (and (fx> wq 0) (has wbyp reply))
+               (let ((rmap (get wbyp reply)))
+                 (if (not (has rmap ref))
+                   (pool-cancel-lease st reply ref)
+                   (let ((smap (get rmap ref)))
+                     (bind ((wlive1 (map i64 PoolWaiter)) (removed i64))
+                           (wlive-del-seqs (map-keys smap) (poolst-wlive st) 0)
+                       (let* ((rmap1 (del rmap ref))
+                              (wby1 (if (fx= (map-len rmap1) 0) (del wbyp reply) (put wbyp reply rmap1))))
+                         (bind ((wb1 (list i64)) (wf1 (list i64)) (wd1 i64))
+                               (pool-maybe-compact (poolst-waiters st) (poolst-waiters-out st)
+                                 wlive1 (fx+ (poolst-wdead st) removed))
+                           (make-poolst (poolst-idle st) wb1 wf1 (poolst-wseq st) wd1 wlive1 wby1
+                             (poolst-leases st) (poolst-open st) (poolst-pending st)
+                             (mons-dec (poolst-mons st) reply removed) (poolst-stopping st))))))))
+               (pool-cancel-lease st reply ref))))
       (send reply (RPoolCancelAck ref))
       st1))
 
@@ -1348,12 +1563,29 @@
       ((RPoolStats reply ref)
        (send reply (RPoolStatsReply ref (pool-stats-of st)))
        st)
+      ((RPoolMonStats reply ref target)
+       (let ((ms (poolst-mons st)))
+         (send reply (RPoolMonStatsReply ref (map-len ms) (if (has ms target) (get ms target) -1)))
+         st))
+      ((RPoolQStats reply ref)
+       (send reply
+         (RPoolQStatsReply ref
+           (make-redispoolqstats
+             (map-len (poolst-wby-pid st))
+             (fx+ (len (poolst-waiters st)) (len (poolst-waiters-out st)))
+             (poolst-wdead st)
+             (map-len (poolst-wlive st))
+             (map-len (poolst-mons st)))))
+       st)
       ((RPoolStop reply ref)
        (shutdown-conn-list (poolst-idle st))
-       (fail-waiters (reverse (poolst-waiters st)) "pool: stopped")
-       (send reply (RPoolStopReply ref t))
-       (make-poolst nil nil (poolst-leases st) (fx- (poolst-open st) (len (poolst-idle st)))
-         (poolst-pending st) (poolst-mons st) t))
+       (let* ((wl (poolst-wlive st))
+              (ms1 (fail-waiters (poolst-waiters-out st) wl "pool: stopped" (poolst-mons st)))
+              (ms2 (fail-waiters (reverse (poolst-waiters st)) wl "pool: stopped" ms1)))
+         (send reply (RPoolStopReply ref t))
+         (make-poolst nil nil nil (poolst-wseq st) 0 (map) (map)
+           (poolst-leases st) (fx- (poolst-open st) (len (poolst-idle st)))
+           (poolst-pending st) ms2 t)))
       ((list 'down p _) (pool-on-down cfg st pself p))
       (_ st)))
 
@@ -1375,7 +1607,7 @@
         ((Err e) (Err e))
         ((Ok conns)
          (let* ((cfg (make-poolcfg host port timeout-ms pool-size))
-                (st (make-poolst conns nil nil pool-size 0 nil nil))
+                (st (make-poolst conns nil nil 0 0 (map) (map) nil pool-size 0 (map) nil))
                 (actor (spawn (lambda () (redis-pool-loop cfg st)) nil)))
            (Ok (make-redispool actor)))))))
 
@@ -1386,6 +1618,8 @@
                  ((RPoolConnReply _ _) t)
                  ((RPoolCancelAck _) t)
                  ((RPoolStatsReply _ _) t)
+                 ((RPoolMonStatsReply _ _ _) t)
+                 ((RPoolQStatsReply _ _) t)
                  ((RPoolStopReply _ _) t)
                  ((:after 0) nil))))
       (if got (drain-pool-replies) t)))
@@ -1521,9 +1755,58 @@
             (list 'send 'pactor (list req-ctor '(self) 'ref))
             (list await-fn 'pactor 'ref 25 timeout-ms))))))
 
+  ;; Await RPoolMonStatsReply matching ref from pactor up to rem ms, fast-failing if pactor exits.
+  (def- await-rpool-mon-stats ((pactor (pid RedisPoolMsg)) (ref i64) (slice i64) (rem i64))
+      -> (? (pair i64 i64)) !actors
+    (let* ((w (cond ((fx<= rem 0) 0) ((fx< rem slice) rem) (t slice)))
+           (got (recv-match
+                  ((RPoolMonStatsReply r mc tw) :when (fx= r ref) (cons mc tw))
+                  ((:after w) nil))))
+      (cond
+        ((not (null got)) got)
+        ((fx<= (fx- rem w) 0) nil)
+        ((__acr_rt_pid_alive pactor)
+         (await-rpool-mon-stats pactor ref (if (fx< slice 250) (fx* slice 2) 250) (fx- rem w)))
+        (t
+         (recv-match
+           ((RPoolMonStatsReply r mc tw) :when (fx= r ref) (cons mc tw))
+           ((:after 0) nil))))))
+
   ;; Query pool accounting, returning nil if the pool does not answer within 5 seconds.
   (def redis-pool-stats ((pool RedisPool)) -> (? RedisPoolStats) (!io !actors)
     (pool-rpc pool RPoolStats await-rpool-stats 5000))
+
+  ;; Await RPoolQStatsReply matching ref from pactor up to rem ms, fast-failing if pactor exits.
+  (def- await-rpool-qstats ((pactor (pid RedisPoolMsg)) (ref i64) (slice i64) (rem i64))
+      -> (? RedisPoolQStats) !actors
+    (let* ((w (cond ((fx<= rem 0) 0) ((fx< rem slice) rem) (t slice)))
+           (got (recv-match
+                  ((RPoolQStatsReply r val) :when (fx= r ref) val)
+                  ((:after w) nil))))
+      (cond
+        ((not (null got)) got)
+        ((fx<= (fx- rem w) 0) nil)
+        ((__acr_rt_pid_alive pactor)
+         (await-rpool-qstats pactor ref (if (fx< slice 250) (fx* slice 2) 250) (fx- rem w)))
+        (t
+         (recv-match
+           ((RPoolQStatsReply r val) :when (fx= r ref) val)
+           ((:after 0) nil))))))
+
+  ;; Query pool monitor accounting as (cons total-monitored-pids target-queued-waiters-or-neg1).
+  (def redis-pool-mon-stats ((pool RedisPool) (target (pid RedisPoolReply))) -> (? (pair i64 i64)) (!io !actors)
+    (let ((pactor (redispool-actor pool)))
+      (if (not (__acr_rt_pid_alive pactor))
+        nil
+        (progn
+          (drain-pool-replies)
+          (let ((ref (fresh-ref)))
+            (send pactor (RPoolMonStats (self) ref target))
+            (await-rpool-mon-stats pactor ref 25 5000))))))
+
+  ;; Query internal pool lazy-deletion queue and monitor bookkeeping, returning nil if pool is stopped.
+  (def redis-pool-qstats ((pool RedisPool)) -> (? RedisPoolQStats) (!io !actors)
+    (pool-rpc pool RPoolQStats await-rpool-qstats 5000))
 
   ;; Stop a Redis connection pool: reject new checkouts, fail queued waiters, shut down idle conns now,
   ;; and shut down leased conns as they are returned or their holders exit.
