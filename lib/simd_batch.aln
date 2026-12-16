@@ -265,16 +265,10 @@
          (b64-add7-mod-loop words keys 0 (i64-vec-len keys) nbits seed (bloom-recip nbits)))
         (t (b64-add-gen-loop words keys 0 (i64-vec-len keys) nbits k seed (bloom-recip nbits))))))
 
-  ;; Copy words into a fresh owned !i64-vec (4x unrolled) for functional Bloom64 updates.
+  ;; Single-latch unboxed 64-bit copy into a fresh owned !i64-vec (zero BigInt boxing).
   (def- copy-i64v-loop ((src i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let* (((d1 !i64-vec) (i64-vec-set dst i (i64-vec-ref src i)))
-              ((d2 !i64-vec) (i64-vec-set d1 (fx+ i 1) (i64-vec-ref src (fx+ i 1))))
-              ((d3 !i64-vec) (i64-vec-set d2 (fx+ i 2) (i64-vec-ref src (fx+ i 2)))))
-         (copy-i64v-loop src (i64-vec-set d3 (fx+ i 3) (i64-vec-ref src (fx+ i 3))) (fx+ i 4) n)))
-      ((fx>= i n) dst)
-      (t (copy-i64v-loop src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1) n))))
+    (if (fx>= i n) dst
+      (copy-i64v-loop src (i64-vec-set dst i (u64->i64 (u64 (i64-vec-ref src i)))) (fx+ i 1) n)))
 
   ;; Functional batch insert returning an updated Bloom64 filter.
   (def bloom64-add-batch ((bf Bloom64) (keys i64-vec)) -> Bloom64
@@ -383,17 +377,10 @@
         (b64-probe7-pow2 b keys (u8-vec-make n 0) 0 n nbits seed)
         (b64-probe-gen b keys (u8-vec-make n 0) 0 n nbits k seed (bloom-recip nbits)))))
 
-  ;; 4x-unrolled bitwise OR of two 64-bit-word bitsets into dst.
+  ;; Single-latch unboxed bitwise OR of two 64-bit-word bitsets into dst (auto-versioned & unrolled by -O2).
   (def- b64-or-loop ((dst !i64-vec) (a i64-vec) (b i64-vec) (i i64) (n i64)) -> !i64-vec
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let* (((d1 !i64-vec) (i64-vec-set dst i (u64->i64 (u64-or (u64 (i64-vec-ref a i)) (u64 (i64-vec-ref b i))))))
-              ((d2 !i64-vec) (i64-vec-set d1 (fx+ i 1) (u64->i64 (u64-or (u64 (i64-vec-ref a (fx+ i 1))) (u64 (i64-vec-ref b (fx+ i 1)))))))
-              ((d3 !i64-vec) (i64-vec-set d2 (fx+ i 2) (u64->i64 (u64-or (u64 (i64-vec-ref a (fx+ i 2))) (u64 (i64-vec-ref b (fx+ i 2))))))))
-         (b64-or-loop (i64-vec-set d3 (fx+ i 3) (u64->i64 (u64-or (u64 (i64-vec-ref a (fx+ i 3))) (u64 (i64-vec-ref b (fx+ i 3))))))
-                      a b (fx+ i 4) n)))
-      ((fx>= i n) dst)
-      (t (b64-or-loop (i64-vec-set dst i (u64->i64 (u64-or (u64 (i64-vec-ref a i)) (u64 (i64-vec-ref b i))))) a b (fx+ i 1) n))))
+    (if (fx>= i n) dst
+      (b64-or-loop (i64-vec-set dst i (u64->i64 (u64-or (u64 (i64-vec-ref a i)) (u64 (i64-vec-ref b i))))) a b (fx+ i 1) n)))
 
   ;; In-place bitwise OR of equal-length 64-bit-word bitsets a and b into dst.
   (def bloom64-union! ((dst !i64-vec) (a i64-vec) (b i64-vec)) -> !i64-vec
@@ -402,17 +389,10 @@
         (error "simd_batch: bloom64-union! length mismatch")
         (b64-or-loop dst a b 0 n))))
 
-  ;; 4x-unrolled bitwise AND of two 64-bit-word bitsets into dst.
+  ;; Single-latch unboxed bitwise AND of two 64-bit-word bitsets into dst (auto-versioned & unrolled by -O2).
   (def- b64-and-loop ((dst !i64-vec) (a i64-vec) (b i64-vec) (i i64) (n i64)) -> !i64-vec
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let* (((d1 !i64-vec) (i64-vec-set dst i (u64->i64 (u64-and (u64 (i64-vec-ref a i)) (u64 (i64-vec-ref b i))))))
-              ((d2 !i64-vec) (i64-vec-set d1 (fx+ i 1) (u64->i64 (u64-and (u64 (i64-vec-ref a (fx+ i 1))) (u64 (i64-vec-ref b (fx+ i 1)))))))
-              ((d3 !i64-vec) (i64-vec-set d2 (fx+ i 2) (u64->i64 (u64-and (u64 (i64-vec-ref a (fx+ i 2))) (u64 (i64-vec-ref b (fx+ i 2))))))))
-         (b64-and-loop (i64-vec-set d3 (fx+ i 3) (u64->i64 (u64-and (u64 (i64-vec-ref a (fx+ i 3))) (u64 (i64-vec-ref b (fx+ i 3))))))
-                       a b (fx+ i 4) n)))
-      ((fx>= i n) dst)
-      (t (b64-and-loop (i64-vec-set dst i (u64->i64 (u64-and (u64 (i64-vec-ref a i)) (u64 (i64-vec-ref b i))))) a b (fx+ i 1) n))))
+    (if (fx>= i n) dst
+      (b64-and-loop (i64-vec-set dst i (u64->i64 (u64-and (u64 (i64-vec-ref a i)) (u64 (i64-vec-ref b i))))) a b (fx+ i 1) n)))
 
   ;; In-place bitwise AND of equal-length 64-bit-word bitsets a and b into dst.
   (def bloom64-intersect! ((dst !i64-vec) (a i64-vec) (b i64-vec)) -> !i64-vec
@@ -421,15 +401,10 @@
         (error "simd_batch: bloom64-intersect! length mismatch")
         (b64-and-loop dst a b 0 n))))
 
-  ;; 4x-unrolled total set-bit count across a 64-bit-word i64-vec bitset via hardware i64-popcnt.
+  ;; Single-latch unboxed total set-bit count across a 64-bit-word i64-vec bitset via hardware i64-popcnt.
   (def- b64-pop-loop ((w i64-vec) (i i64) (n i64) (acc i64)) -> i64
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let ((s (fx+ (fx+ (i64-popcnt (i64-vec-ref w i)) (i64-popcnt (i64-vec-ref w (fx+ i 1))))
-                     (fx+ (i64-popcnt (i64-vec-ref w (fx+ i 2))) (i64-popcnt (i64-vec-ref w (fx+ i 3)))))))
-         (b64-pop-loop w (fx+ i 4) n (fx+ acc s))))
-      ((fx>= i n) acc)
-      (t (b64-pop-loop w (fx+ i 1) n (fx+ acc (i64-popcnt (i64-vec-ref w i)))))))
+    (if (fx>= i n) acc
+      (b64-pop-loop w (fx+ i 1) n (fx+ acc (i64-popcnt (u64 (i64-vec-ref w i)))))))
 
   ;; Exact population count (number of set bits) in a Bloom64 filter.
   (def bloom64-popcount ((bf Bloom64)) -> i64
@@ -465,44 +440,51 @@
     (let ((n (i32-vec-len idxs)))
       (bu8-probe-loop bits idxs (u8-vec-make n 0) 0 n (fxshl (u8-vec-len bits) 3))))
 
-  ;; Word-at-a-time (4-byte u32) bitwise OR of u8-vec bitsets into dst.
-  (def- bu8-or-loop ((dst !u8-vec) (a u8-vec) (b u8-vec) (i i64) (n i64)) -> !u8-vec
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (bu8-or-loop (u8-vec-set-u32 dst i (fxor (u8-vec-u32-at a i) (u8-vec-u32-at b i))) a b (fx+ i 4) n))
-      ((fx>= i n) dst)
-      (t (bu8-or-loop (u8-vec-set dst i (fxor (u8-vec-ref a i) (u8-vec-ref b i))) a b (fx+ i 1) n))))
+  ;; Tail bytewise OR for remaining bytes after 4-byte u32 loop.
+  (def- bu8-or-tail ((dst !u8-vec) (a u8-vec) (b u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n) dst
+      (bu8-or-tail (u8-vec-set dst i (fxor (u8-vec-ref a i) (u8-vec-ref b i))) a b (fx+ i 1) n)))
+
+  ;; Single-latch word-at-a-time (4-byte u32) bitwise OR of u8-vec bitsets into dst.
+  (def- bu8-or-loop ((dst !u8-vec) (a u8-vec) (b u8-vec) (i i64) (n4 i64) (n i64)) -> !u8-vec
+    (if (fx>= i n4) (bu8-or-tail dst a b i n)
+      (bu8-or-loop (u8-vec-set-u32 dst i (fxor (u8-vec-u32-at a i) (u8-vec-u32-at b i))) a b (fx+ i 4) n4 n)))
 
   (def bitset-u8-union! ((dst !u8-vec) (a u8-vec) (b u8-vec)) -> !u8-vec
     (let ((n (u8-vec-len a)))
       (if (or (not (fx= (u8-vec-len b) n)) (not (fx= (u8-vec-len dst) n)))
         (error "simd_batch: bitset-u8-union! length mismatch")
-        (bu8-or-loop dst a b 0 n))))
+        (bu8-or-loop dst a b 0 (fxand n -4) n))))
 
-  ;; Word-at-a-time (4-byte u32) bitwise AND of u8-vec bitsets into dst.
-  (def- bu8-and-loop ((dst !u8-vec) (a u8-vec) (b u8-vec) (i i64) (n i64)) -> !u8-vec
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (bu8-and-loop (u8-vec-set-u32 dst i (fxand (u8-vec-u32-at a i) (u8-vec-u32-at b i))) a b (fx+ i 4) n))
-      ((fx>= i n) dst)
-      (t (bu8-and-loop (u8-vec-set dst i (fxand (u8-vec-ref a i) (u8-vec-ref b i))) a b (fx+ i 1) n))))
+  ;; Tail bytewise AND for remaining bytes after 4-byte u32 loop.
+  (def- bu8-and-tail ((dst !u8-vec) (a u8-vec) (b u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n) dst
+      (bu8-and-tail (u8-vec-set dst i (fxand (u8-vec-ref a i) (u8-vec-ref b i))) a b (fx+ i 1) n)))
+
+  ;; Single-latch word-at-a-time (4-byte u32) bitwise AND of u8-vec bitsets into dst.
+  (def- bu8-and-loop ((dst !u8-vec) (a u8-vec) (b u8-vec) (i i64) (n4 i64) (n i64)) -> !u8-vec
+    (if (fx>= i n4) (bu8-and-tail dst a b i n)
+      (bu8-and-loop (u8-vec-set-u32 dst i (fxand (u8-vec-u32-at a i) (u8-vec-u32-at b i))) a b (fx+ i 4) n4 n)))
 
   (def bitset-u8-and! ((dst !u8-vec) (a u8-vec) (b u8-vec)) -> !u8-vec
     (let ((n (u8-vec-len a)))
       (if (or (not (fx= (u8-vec-len b) n)) (not (fx= (u8-vec-len dst) n)))
         (error "simd_batch: bitset-u8-and! length mismatch")
-        (bu8-and-loop dst a b 0 n))))
+        (bu8-and-loop dst a b 0 (fxand n -4) n))))
 
-  ;; 4-byte u32-word hardware popcount over a byte-packed u8-vec bitset.
-  (def- bu8-pop-loop ((bits u8-vec) (i i64) (n i64) (acc i64)) -> i64
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (bu8-pop-loop bits (fx+ i 4) n (fx+ acc (i64-popcnt (u8-vec-u32-at bits i)))))
-      ((fx>= i n) acc)
-      (t (bu8-pop-loop bits (fx+ i 1) n (fx+ acc (i64-popcnt (u8-vec-ref bits i)))))))
+  ;; Tail bytewise hardware popcount after 4-byte u32 loop.
+  (def- bu8-pop-tail ((bits u8-vec) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (bu8-pop-tail bits (fx+ i 1) n (fx+ acc (i64-popcnt (u8-vec-ref bits i))))))
+
+  ;; Single-latch 4-byte u32-word hardware popcount over a byte-packed u8-vec bitset.
+  (def- bu8-pop-loop ((bits u8-vec) (i i64) (n4 i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n4) (bu8-pop-tail bits i n acc)
+      (bu8-pop-loop bits (fx+ i 4) n4 n (fx+ acc (i64-popcnt (u8-vec-u32-at bits i))))))
 
   (def bitset-u8-popcount ((bits u8-vec)) -> i64
-    (bu8-pop-loop bits 0 (u8-vec-len bits) 0))
+    (let ((n (u8-vec-len bits)))
+      (bu8-pop-loop bits 0 (fxand n -4) n 0)))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Biased-i32 Saturating u32 Vector Ops & Counter-Sketch (SatCms32)

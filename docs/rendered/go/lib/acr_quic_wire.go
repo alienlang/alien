@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 155 fns, 13 structs | 2 effectful]
+// [Alien pure view (go) | 157 fns, 13 structs | 2 effectful]
 package acr_quic_wire
 
 // Alien semantics helpers used below
@@ -201,12 +201,18 @@ func rd24(s string, i int64) int64 {
 	}
 }
 
+// Read a big-endian 32-bit integer at validated offset i (0 <= i <= len s - 4).
+// local
+func rd32Raw(s string, i int64) int64 {
+	return (alWrap(alShl(alAt(s, i), 24)) | (alWrap(alShl(alAt(s, alWrap((i + 1))), 16)) | (alWrap(alShl(alAt(s, alWrap((i + 2))), 8)) | alAt(s, alWrap((i + 3))))))
+}
+
 // Read a big-endian 32-bit integer at offset i (returns 0 if out of range).
 func rd32(s string, i int64) int64 {
 	if ((i < 0) || (i > alWrap((alLen(s) - 4)))) {
 		return 0
 	} else {
-		return (alWrap(alShl(rd24(s, i), 8)) | alAt(s, alWrap((i + 3))))
+		return rd32Raw(s, i)
 	}
 }
 
@@ -460,41 +466,78 @@ func vlqSizeAt(s string, off int64) int64 {
 	}
 }
 
+// Decode a validated varint at off with known first byte b0 (bounds and 2^60 ceiling already checked).
+// local
+func vlqRead(s string, off int64, b0 int64) int64 {
+	tag := alShr(b0, 6)
+	if (tag == 0) {
+		return (b0 & 63)
+	} else if (tag == 1) {
+		return (alWrap(alShl((b0 & 63), 8)) | alAt(s, alWrap((off + 1))))
+	} else if (tag == 2) {
+		return (rd32Raw(s, off) & 1073741823)
+	} else {
+		return (alWrap(alShl((rd32Raw(s, off) & 268435455), 32)) | rd32Raw(s, alWrap((off + 4))))
+	}
+}
+
 // True when a complete varint fits before min(end, len s) and its value stays within the fixnum ceiling.
 func vlqOk(s string, off int64, end int64) bool {
 	lim := imin(end, alLen(s))
-	return ((off >= 0) &&
-		(off < lim) &&
-		(alWrap((off + vlqSizeAt(s, off))) <= lim) &&
-		((alAt(s, off) < 192) || ((alAt(s, off) & 63) < 16)))
+	if ((off < 0) || (off >= lim)) {
+		return nil
+	} else {
+		b0 := alAt(s, off)
+		return ((alWrap(alShl(1, alShr(b0, 6))) <= alWrap((lim - off))) && (b0 < 208))
+	}
 }
 
 // Value of the varint at off (returns 0 if off is out of bounds or truncated/overflowing).
 func vlqAt(s string, off int64) int64 {
-	if (!(alTruthy(vlqOk(s, off, alLen(s))))) {
+	n := alLen(s)
+	if ((off < 0) || (off >= n)) {
 		return 0
 	} else {
-		return beInt(s, alWrap((off + 1)), alWrap((off + vlqSizeAt(s, off))), (alAt(s, off) & 63))
+		b0 := alAt(s, off)
+		if ((alWrap(alShl(1, alShr(b0, 6))) <= alWrap((n - off))) && (b0 < 208)) {
+			return vlqRead(s, off, b0)
+		} else {
+			return 0
+		}
 	}
 }
 
 // Decode a varint at off as (value . next-offset), or nil when truncated or overflowing.
 func vlqDecode(s string, off int64) *struct{ Head int64; Tail int64 } {
-	if alTruthy(vlqOk(s, off, alLen(s))) {
-		return alCons(vlqAt(s, off), alWrap((off + vlqSizeAt(s, off))))
+	n := alLen(s)
+	if ((off < 0) || (off >= n)) {
+		return nil
 	} else {
-		panic("non-exhaustive")
+		b0 := alAt(s, off)
+		sz := alWrap(alShl(1, alShr(b0, 6)))
+		if ((sz <= alWrap((n - off))) && (b0 < 208)) {
+			return alCons(vlqRead(s, off, b0), alWrap((off + sz)))
+		} else {
+			panic("non-exhaustive")
+		}
 	}
 }
 
 // Read n consecutive varints before end as (values . next-offset), or nil when malformed.
 func vlqs(s string, off int64, end int64, n int64, acc []int64) *struct{ Head []int64; Tail int64 } {
+	lim := imin(end, alLen(s))
 	if (n <= 0) {
 		return alCons(reverse(acc), off)
-	} else if alTruthy(vlqOk(s, off, end)) {
-		return vlqs(s, alWrap((off + vlqSizeAt(s, off))), end, alWrap((n - 1)), alCons(vlqAt(s, off), acc))
-	} else {
+	} else if ((off < 0) || (off >= lim)) {
 		return nil
+	} else {
+		b0 := alAt(s, off)
+		sz := alWrap(alShl(1, alShr(b0, 6)))
+		if ((sz <= alWrap((lim - off))) && (b0 < 208)) {
+			return vlqs(s, alWrap((off + sz)), lim, alWrap((n - 1)), alCons(vlqRead(s, off, b0), acc))
+		} else {
+			panic("non-exhaustive")
+		}
 	}
 }
 
@@ -2182,10 +2225,22 @@ func vlqLen(v int64) int64 {
 
 // Decode a minimally encoded varint at off as (value . next-offset), or nil.
 func vlqDecodeMin(s string, off int64) *struct{ Head int64; Tail int64 } {
-	if (alTruthy(vlqOk(s, off, alLen(s))) && (vlqSizeAt(s, off) == vlqLen(vlqAt(s, off)))) {
-		return alCons(vlqAt(s, off), alWrap((off + vlqSizeAt(s, off))))
+	n := alLen(s)
+	if ((off < 0) || (off >= n)) {
+		return nil
 	} else {
-		panic("non-exhaustive")
+		b0 := alAt(s, off)
+		sz := alWrap(alShl(1, alShr(b0, 6)))
+		if ((sz <= alWrap((n - off))) && (b0 < 208)) {
+			v := vlqRead(s, off, b0)
+			if (sz == vlqLen(v)) {
+				return alCons(v, alWrap((off + sz)))
+			} else {
+				panic("non-exhaustive")
+			}
+		} else {
+			panic("non-exhaustive")
+		}
 	}
 }
 
