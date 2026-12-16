@@ -4967,7 +4967,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  /* CR1-W3 begin */
                  "host_allocs=%" PRIu64 " arena_slot_reuses=%" PRIu64 " arena_bytes=%zu "
                  /* CR1-W3 end */
-                 "host_pool_bytes=%zu cpu_fused=%d "
+                 "host_pool_bytes=%zu cpu_fused=%d cpu_avx512=%d qd_fast_hits=%" PRIu64 " "
                  /* CR1-W2 begin */
                  "cpu_threads=%d pool_threads=%d tbe_scratch_bytes=%zu qgemm_scratch_bytes=%zu%s session_dir=%s cache_dir=%s",
                  /* CR1-W2 end */
@@ -5015,6 +5015,12 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  /* CR1-W3 end */
                  st->host_pool_bytes,
                  st->is_cuda ? 0 : 1, /* cpu_fused */
+#if defined(__AVX512F__)
+                 1,
+#else
+                 0,
+#endif
+                 st->qd_fast_hits,
                  /* CR1-W2 begin */
                  rt_pool_default_threads(&st->pool), st->pool.initialized ? st->pool.nthreads : 0,
                  rt_tbe_scratch_bytes(st), rt_qgemm_scratch_bytes(st), cg_pool, st->session_dir, st->cache_dir);
