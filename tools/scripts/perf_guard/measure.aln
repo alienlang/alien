@@ -7,9 +7,9 @@
 
 (module perf_guard.measure
   (export perf-ok-p valgrind-ok-p host-id host-id-from mem-available-kb combine-mem-headroom-kb cg-avail-from-pair cg-find-root-mount cg-walk-kb cg-lines-avail-kb cgroup-avail-from-text resolve-explicit-cpus
-          quiet-cpus pick-cpus all-phys-cpus parse-cpu-list cpu-syntax-p one-per-core
-          parse-perf-v3 parse-perf parse-cachegrind perf-events-str
-          run-dynamic-pool run-solo-task run-cachegrind-tasks
+          quiet-cpus select-quiet-cpus pick-cpus all-phys-cpus parse-cpu-list cpu-syntax-p one-per-core
+          parse-perf-v3 parse-perf parse-cachegrind perf-events-str perf-sample-ok-p parse-rss-kb
+          run-dynamic-pool run-solo-task stage2-out-path stage2-rep-count stage2-pin-ready-p stage2-task-spec run-stage2-solo run-cachegrind-tasks
           result-field verified-p gc-field gc-lines
           scan-uint scan-digits secs-to-us tail-text
           cold-env single-compile-env par-compile-env warm-env clean-env-argv compile-env-argv
@@ -486,17 +486,26 @@
       (let ((v (if (has bm (car cpus)) (get bm (car cpus)) 1000)))
         (max-busy (cdr cpus) bm (if (fx> v acc) v acc)))))
 
-  ;; Builds #(idle-permille cpu) candidates, one per physical core, excluding CPU 0 and its siblings.
-  (def- quiet-cands ((cpus (list any)) (bm any) (seen (list i64)) (acc (list any))) -> (list any) (!fs-ro !try)
+  ;; Builds #(idle-permille cpu) candidates, one per physical core; excludes CPU 0 and its siblings unless allow-cpu0 is t.
+  (def- quiet-cands ((cpus (list any)) (bm any) (allow-cpu0 bool) (seen (list i64)) (acc (list any))) -> (list any) (!fs-ro !try)
     (if (null cpus)
       acc
       (let* ((c (car cpus))
              (sib (siblings c))
              (worst (max-busy sib bm 0)))
-        (if (or (fx= c 0) (member-int c seen) (member-int 0 sib))
-          (quiet-cands (cdr cpus) bm seen acc)
-          (quiet-cands (cdr cpus) bm (append sib (cons c seen))
+        (if (or (member-int c seen) (and (not allow-cpu0) (or (fx= c 0) (member-int 0 sib))))
+          (quiet-cands (cdr cpus) bm allow-cpu0 seen acc)
+          (quiet-cands (cdr cpus) bm allow-cpu0 (append sib (cons c seen))
                        (cons (vec (fx- 1000 worst) c) acc))))))
+
+  ;; Selects up to min(32, max-n) least-busy physical cores from allowed CPUs al and busyness map bm,
+  ;; preferring non-zero physical cores and falling back to CPU 0 / its siblings when no non-zero core is allowed.
+  (def select-quiet-cpus ((al (list any)) (bm any) (max-n i64)) -> (vec any) (!fs-ro !try)
+    (let* ((cap (clamp-max-cpus max-n))
+           (c0 (quiet-cands al bm nil nil nil))
+           (cands (if (pairp c0) c0 (quiet-cands al bm t nil nil)))
+           (picked (take-n (sort-desc cands nil) cap nil)))
+      (vec (map-cpus picked) (and (pairp picked) (all-quiet-p picked)))))
 
   ;; True when every #(idle-permille cpu) candidate is at least 90% idle.
   (def- all-quiet-p ((xs (list any))) -> bool
@@ -516,17 +525,15 @@
       ((fx> max-n 32) 32)
       (t max-n)))
 
-  ;; Samples /proc/stat over 1 s and picks up to min(32, max-n) least-busy physical cores (excluding CPU 0).
+  ;; Samples /proc/stat over 1 s and picks up to min(32, max-n) least-busy physical cores (preferring non-zero cores,
+  ;; falling back to CPU 0 / its siblings when affinity allows no other core).
   ;; Returns #(cpus quiet-bool) where quiet-bool is true when all picked cores and their siblings were <= 10% busy.
   (def quiet-cpus ((max-n i64)) -> (vec any) (!io !fs-ro !exec !try)
-    (let* ((cap (clamp-max-cpus max-n))
-           (a (read-cpu-ticks))
+    (let* ((a (read-cpu-ticks))
            (_s (sh/exec-cmd (list "sleep" "1") ""))
            (b (read-cpu-ticks))
-           (bm (busy-map a b (make-map)))
-           (cands (quiet-cands (allowed-cpus (map-keys bm)) bm nil nil))
-           (picked (take-n (sort-desc cands nil) cap nil)))
-      (vec (map-cpus picked) (and (pairp picked) (all-quiet-p picked)))))
+           (bm (busy-map a b (make-map))))
+      (select-quiet-cpus (allowed-cpus (map-keys bm)) bm max-n)))
 
   ;; Moves CPU 0 to the tail of xs so non-zero physical cores are preferred while still usable as a 4th core.
   (def- cpu0-last ((xs (list i64)) (non0 (list i64)) (has0 bool)) -> (list i64)
@@ -1022,12 +1029,101 @@
            (dt (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
       (vec id (at res 0) (at res 1) (at res 2) dt)))
 
-  ;; Executes one task solo in the current thread without pool contention (used for unpinned parallel compiles).
+  ;; Executes one task solo in the current thread without pool contention (used for devloop, multi-core, and stage2).
   (def run-solo-task ((cfg any) (tk (vec any))) -> (vec any) (!io !fs-ro !exec !try)
     (let* ((wcfg (worker-cfg cfg))
            (cpus (get cfg "cpus"))
            (cpu (if (and (at tk 6) (pairp cpus)) (car cpus) nil)))
       (exec-task wcfg tk cpu)))
+
+  ;; Strict whole-string plain-decimal positive KiB parser for maxrss output (rejects commas and trailing junk).
+  (def parse-rss-kb ((raw str)) -> i64
+    (let* ((t0 (s/trim raw))
+           (u (scan-digits t0 0 0 0)))
+      (if (and (fx> (at u 2) 0) (fx= (at u 1) (len t0)) (fx> (at u 0) 0)) (at u 0) -1)))
+
+  ;; True when parsed perf-v3 vector p has complete valid counters for cfg (insns > 0, plus cycles/branches > 0
+  ;; and branch-misses >= 0 when perf-full is active). Shared by stage2 early-stop and absorb-pmu.
+  (def perf-sample-ok-p ((cfg any) (p (vec any))) -> bool
+    (and (fx> (at p 0) 0)
+         (or (not (get cfg "perf-full"))
+             (and (fx> (at p 1) 0) (fx> (at p 2) 0) (fx>= (at p 3) 0)))))
+
+  ;; Canonical output ELF path for stage2_self repetition rep (shared by stage2-task-spec and check_perf_guard).
+  (def stage2-out-path ((cfg any) (rep i64)) -> str
+    (cat (get cfg "work") "/stage2_self.r" (str rep) ".elf"))
+
+  ;; Number of solo stage2_self repetitions: full cfg["reps"] (3) when maxrss is available, else 1.
+  (def stage2-rep-count ((cfg any)) -> i64
+    (if (rss-ok-p cfg) (get cfg "reps") 1))
+
+  ;; True when cfg can strictly pin stage2_self to one allowed physical CPU via taskset.
+  (def stage2-pin-ready-p ((cfg any)) -> bool
+    (and (nonempty-str-p (get cfg "taskset-bin"))
+         (pairp (get cfg "cpus"))
+         (fixnump (car (get cfg "cpus")))))
+
+  ;; Builds the stage2_self task vector for repetition rep (pinned 1-core, single-compile-env, measured + RSS).
+  (def stage2-task-spec ((cfg any) (rep i64)) -> (vec any)
+    (let* ((tid (cat "c:stage2_self:" (str rep)))
+           (out (stage2-out-path cfg rep))
+           (argv (list (get cfg "compiler") "--call" "xa-compile-air-m4b-elf-packed"
+                       "--aln-file-arg" "src/xa_compiler_all.aln" "--out-elf" out)))
+      (vec 1 tid argv (single-compile-env) (get cfg "root") t t
+           (rss-file cfg tid) (perf-file cfg tid) (ns-file cfg tid))))
+
+  ;; Validates a completed stage2_self repetition; returns "" when valid or a concrete fail-closed error string.
+  (def- stage2-rep-err ((cfg any) (r (vec any)) (rep i64)) -> str (!fs-ro !try)
+    (let* ((tid (cat "c:stage2_self:" (str rep)))
+           (out (stage2-out-path cfg rep))
+           (out1 (stage2-out-path cfg 1))
+           (rf (rss-file cfg tid))
+           (pf (perf-file cfg tid)))
+      (cond
+        ((not (fx= (at r 1) 0)) (cat "compile stage2_self rep " (str rep) " failed rc=" (str (at r 1))))
+        ((or (not (sh/file-p out)) (fx<= (sh/file-size out) 0))
+         (cat "compile stage2_self rep " (str rep) " wrote no output " out))
+        ((and (rss-ok-p cfg) (or (not (sh/file-p rf)) (fx<= (parse-rss-kb (read-file-or-empty rf)) 0)))
+         (cat "mem.stage2_self: invalid or missing peak RSS on rep " (str rep)))
+        ((and (get cfg "perf") (or (not (sh/file-p pf)) (not (perf-sample-ok-p cfg (parse-perf-v3 (read-file-or-empty pf))))))
+         (cat "compile.stage2_self: incomplete or missing PMU sample on rep " (str rep)))
+        ((and (fx> rep 1) (or (not (sh/file-p out1)) (fx<= (sh/file-size out1) 0)))
+         "compile stage2_self: repetition 1 output missing for comparison")
+        ((and (fx> rep 1) (not (sh/files-equal-p out out1)))
+         (cat "compile stage2_self: repetition " (str rep) " output differs from rep 1"))
+        (t ""))))
+
+  ;; Executes stage2_self repetitions 1..max-reps strictly solo, returning #(res-map reps-ran stop-err).
+  ;; Catches execution exceptions as rc=1 and stops immediately after any failing rep, carrying stop-err
+  ;; so an early-stopped run can never produce a passing guard on fewer than max-reps samples.
+  (def- run-stage2-solo-loop ((cfg any) (rep i64) (max-reps i64) (acc any)) -> (vec any) (!io !fs-ro !exec !try)
+    (if (fx> rep max-reps)
+      (vec acc (fx- rep 1) "")
+      (let* ((tk (stage2-task-spec cfg rep))
+             (tid (at tk 1))
+             (t0 (sys-time-ns))
+             (tr (xa-try (lambda () -> (vec any) (run-solo-task cfg tk))))
+             (r (if (eq (at tr 0) 'ok)
+                  (at tr 1)
+                  (let* ((t1 (sys-time-ns))
+                         (dt (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
+                    (vec tid 1 "" (str (at tr 1)) dt))))
+             (acc1 (put acc (at r 0) r))
+             (err (stage2-rep-err cfg r rep)))
+        (if (equal err "")
+          (run-stage2-solo-loop cfg (fx+ rep 1) max-reps acc1)
+          (vec acc1 rep err)))))
+
+  ;; Dedicated solo phase for heavy stage2_self self-compile (isolated from Phase-1 pool contention).
+  ;; Returns #(st res-map reps-ran stop-err); fails closed with an error if single-CPU pinning is unavailable.
+  (def run-stage2-solo ((cfg any) (st any)) -> (vec any) (!io !fs-ro !exec !try)
+    (cond
+      ((not (get cfg "stage2")) (vec st (make-map) 0 ""))
+      ((not (stage2-pin-ready-p cfg))
+       (let ((msg "stage2_self: single-CPU pinning unavailable (requires taskset and an allowed CPU)"))
+         (vec (add-err st msg) (make-map) 0 msg)))
+      (t (let ((rr (run-stage2-solo-loop cfg 1 (stage2-rep-count cfg) (make-map))))
+           (vec st (at rr 0) (at rr 1) (at rr 2))))))
 
   ;; Worker actor loop permanently bound to physical CPU cpu, executing tasks until it receives nil.
   (def- dyn-worker-loop ((parent any) (wcfg any) (cpu any)) -> bool (!io !fs-ro !exec !actors !try)
