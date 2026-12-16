@@ -480,7 +480,8 @@
 
 ;; True when op is an integer compare the domain refines.
 (def xa-be-leaf-iv-cmp-op-p (op)
-  (xa-be-x64-leaf-in-p op '("l.eq" "l.ne" "l.lt" "l.le" "l.gt" "l.ge" "l.ult" "l.ule" "l.ugt" "l.uge")))
+  (or (equal op "l.eq") (equal op "l.ne") (equal op "l.lt") (equal op "l.le") (equal op "l.gt")
+      (equal op "l.ge") (equal op "l.ult") (equal op "l.ule") (equal op "l.ugt") (equal op "l.uge")))
 
 ;;; ============================================================================
 ;;; 4. CFG Enumeration (every predecessor reference: jump, both br targets, every switch target), RPO, Dominators
@@ -971,6 +972,34 @@
            nil)))
       (t nil))))
 
+;; Exact round-trip identity `(l.sext|l.zext i64 (l.trunc i8|i16|i32 x)) == x` when `x`'s proven interval fits width `w`.
+(def xa-be-leaf-iv-trunc-id-p (st env cfg se x)
+  (let* ((sn (if (and (pairp se) (eq (car se) 'var)) (nth 1 se) nil))
+         (xn (if (and (pairp x) (eq (car x) 'var)) (nth 1 x) nil))
+         (si (if (and sn xn) (xa-be-leaf-iv-def cfg sn) nil))
+         (sop (if si (str (xa-air-inst-op si)) ""))
+         (sas (if si (xa-air-inst-args si) nil))
+         (tn (if (and (or (equal sop "l.sext") (equal sop "l.zext")) (fx= (xa-list-len sas) 2)
+                      (pairp (nth 0 sas)) (eq (car (nth 0 sas)) 'imm-type) (equal (str (nth 1 (nth 0 sas))) "i64")
+                      (pairp (nth 1 sas)) (eq (car (nth 1 sas)) 'var))
+               (nth 1 (nth 1 sas)) nil))
+         (ti (if tn (xa-be-leaf-iv-def cfg tn) nil))
+         (tas (if (and ti (equal (str (xa-air-inst-op ti)) "l.trunc")) (xa-air-inst-args ti) nil))
+         (wty (if (and (fx= (xa-list-len tas) 2) (pairp (nth 0 tas)) (eq (car (nth 0 tas)) 'imm-type)
+                       (pairp (nth 1 tas)) (eq (car (nth 1 tas)) 'var) (equal (nth 1 (nth 1 tas)) xn))
+                (str (nth 1 (nth 0 tas))) ""))
+         (av (if (fx> (len wty) 0) (xa-be-leaf-iv-opv-env st env x) nil)))
+    (and (vecp av)
+         (if (equal sop "l.sext")
+           (cond ((equal wty "i8") (and (>= (xa-be-leaf-iv-lo av) -128) (<= (xa-be-leaf-iv-hi av) 127)))
+                 ((equal wty "i16") (and (>= (xa-be-leaf-iv-lo av) -32768) (<= (xa-be-leaf-iv-hi av) 32767)))
+                 ((equal wty "i32") (and (>= (xa-be-leaf-iv-lo av) -2147483648) (<= (xa-be-leaf-iv-hi av) 2147483647)))
+                 (t nil))
+           (cond ((equal wty "i8") (<= (xa-be-leaf-iv-uhi av) 255))
+                 ((equal wty "i16") (<= (xa-be-leaf-iv-uhi av) 65535))
+                 ((equal wty "i32") (<= (xa-be-leaf-iv-uhi av) 4294967295))
+                 (t nil))))))
+
 ;; Abstract result of one instruction under env: a list of `('av key AV)` / `('bc name const)` facts.
 (def xa-be-leaf-iv-inst-eval (st env ins)
   (let* ((cfg (get st "cfg"))
@@ -1000,16 +1029,26 @@
            (list (list 'av d0 (xa-be-leaf-iv-top))))))
       ((equal dty "b1")
        (if (and (xa-be-leaf-iv-cmp-op-p op) (equal (xa-be-leaf-iv-oty cfg oa) "i64") (equal (xa-be-leaf-iv-oty cfg ob) "i64"))
-         (list (list 'bc d0 (xa-be-leaf-iv-cmp-eval op (xa-be-leaf-iv-opv-env st env oa) (xa-be-leaf-iv-opv-env st env ob))))
+         (let ((c0 (xa-be-leaf-iv-cmp-eval op (xa-be-leaf-iv-opv-env st env oa) (xa-be-leaf-iv-opv-env st env ob))))
+           (list (list 'bc d0
+                   (cond
+                     (c0 c0)
+                     ((and (or (equal op "l.eq") (equal op "l.ne"))
+                           (or (xa-be-leaf-iv-trunc-id-p st env cfg oa ob) (xa-be-leaf-iv-trunc-id-p st env cfg ob oa)))
+                      (if (equal op "l.eq") 'true 'false))
+                     (t nil)))))
          (list (list 'bc d0 nil))))
       ((equal op "h.const") (list (list 'av d0 (xa-be-leaf-iv-hconst oa dty))))
       ((and (equal op "call.rt") (equal dty "val") (pairp oa) (eq (car oa) 'imm-sym))
        (let ((sym (str (nth 1 oa))))
          (list (list 'av d0
                  (cond
-                   ((equal sym "rt_ffi_find_byte") (xa-be-leaf-iv-sv t -8 2147483648 t))
+                   ((or (equal sym "rt_ffi_find_byte") (equal sym "rt_ffi_read_leb128_to") (equal sym "rt_ffi_read_zigzag_to")
+                        (equal sym "rt_ffi_write_leb128") (equal sym "rt_ffi_write_zigzag"))
+                    (xa-be-leaf-iv-sv t -8 2147483648 t))
                    ((equal sym "rt_ffi_crc32c") (xa-be-leaf-iv-sv t 0 34359738360 t))
-                   ((or (equal sym "rt_ffi_memset") (equal sym "rt_ffi_memcpy") (equal sym "rt_ffi_copy_at"))
+                   ((or (equal sym "rt_ffi_memset") (equal sym "rt_ffi_memcpy") (equal sym "rt_ffi_copy_at")
+                        (equal sym "rt_ffi_skip_json_ws") (equal sym "rt_ffi_find_json_special"))
                     (xa-be-leaf-iv-sv t 0 2147483648 t))
                    (t (xa-be-leaf-iv-top)))))))
       ((and (equal op "l.select") (not (or (equal dty "i64") (equal dty "val")))) (list (list 'av d0 (xa-be-leaf-iv-top))))
@@ -1944,7 +1983,7 @@
          (ci (if cv (xa-be-leaf-iv-def cfg cv) nil))
          (op0 (if ci (str (xa-air-inst-op ci)) ""))
          (as (if ci (xa-air-inst-args ci) nil))
-         (ord-p (and (xa-be-x64-leaf-in-p op0 '("l.lt" "l.le" "l.gt" "l.ge")) (pairp as) (pairp (cdr as))
+         (ord-p (and (or (equal op0 "l.lt") (equal op0 "l.le") (equal op0 "l.gt") (equal op0 "l.ge")) (pairp as) (pairp (cdr as))
                      (equal (xa-be-leaf-iv-oty cfg (car as)) "i64")
                      (equal (xa-be-leaf-iv-oty cfg (nth 1 as)) "i64")))
          (m0 (if ord-p (xa-be-leaf-iv-hdr-phi cfg ps pass (car as)) nil))
