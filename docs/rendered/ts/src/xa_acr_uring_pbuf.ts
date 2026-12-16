@@ -65,9 +65,8 @@ function xaAcrUpbRingRoutines(): unknown {
           [sym("set!"), sym("n"), [sym("shl"), sym("n"), 1n]]
         ],
         [
-          sym("store-rel"),
-          sym("i64"),
-          [sym("i64->ptr"), [sym("sym-addr"), "acr_uring_pbuf_on"]],
+          sym("$x48"),
+          [sym("sym-addr"), "acr_uring_pbuf_on"],
           0n,
           [sym("if"), [sym("<"), sym("v"), 2n], 0n, [sym("$x20"), sym("n"), sym("sa"), 16n]]
         ],
@@ -100,20 +99,8 @@ function xaAcrUpbRingRoutines(): unknown {
               0n
             ]
           ],
-          [
-            sym("store-rel"),
-            sym("i64"),
-            [sym("i64->ptr"), [sym("sym-addr"), "acr_uring_batch_on"]],
-            0n,
-            sym("batch")
-          ],
-          [
-            sym("store-rel"),
-            sym("i64"),
-            [sym("i64->ptr"), [sym("sym-addr"), "acr_uring_accept_ok"]],
-            0n,
-            sym("accept")
-          ]
+          [sym("$x48"), [sym("sym-addr"), "acr_uring_batch_on"], 0n, sym("batch")],
+          [sym("$x48"), [sym("sym-addr"), "acr_uring_accept_ok"], 0n, sym("accept")]
         ],
         [
           sym("$x9"),
@@ -130,9 +117,8 @@ function xaAcrUpbRingRoutines(): unknown {
             ]
           ],
           [
-            sym("store-rel"),
-            sym("i64"),
-            [sym("i64->ptr"), [sym("sym-addr"), "acr_upb_stg_cap"]],
+            sym("$x48"),
+            [sym("sym-addr"), "acr_upb_stg_cap"],
             0n,
             [sym("+"), [sym("shr"), sym("pc"), 16n], 1n]
           ]
@@ -141,9 +127,8 @@ function xaAcrUpbRingRoutines(): unknown {
           sym("$x9"),
           [sym("p3"), [sym("call"), "rt_acr_p3_probe"]],
           [
-            sym("store-rel"),
-            sym("i64"),
-            [sym("i64->ptr"), [sym("sym-addr"), "acr_uring_p3_ok"]],
+            sym("$x48"),
+            [sym("sym-addr"), "acr_uring_p3_ok"],
             0n,
             [sym("and"), sym("p3"), [sym("if"), [sym("<"), sym("v"), 2n], 2n, 6n]]
           ]
@@ -195,14 +180,8 @@ function xaAcrUpbRingRoutines(): unknown {
             [
               sym("$x9"),
               [sym("e"), [sym("+"), sym("st"), [sym("shl"), sym("i"), 4n]]],
-              [
-                sym("store"),
-                sym("i64"),
-                [sym("i64->ptr"), sym("e")],
-                0n,
-                [sym("+"), sym("base"), [sym("shl"), sym("i"), 12n]]
-              ],
-              [sym("store"), sym("i32"), [sym("i64->ptr"), sym("e")], 8n, [sym("trunc"), sym("i32"), 4096n]],
+              [sym("$x45"), sym("e"), 0n, [sym("+"), sym("base"), [sym("shl"), sym("i"), 12n]]],
+              [sym("$x51"), sym("e"), 8n, [sym("trunc"), sym("i32"), 4096n]],
               [sym("store"), sym("i16"), [sym("i64->ptr"), sym("e")], 12n, [sym("trunc"), sym("i16"), sym("i")]]
             ],
             [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
@@ -215,8 +194,8 @@ function xaAcrUpbRingRoutines(): unknown {
             [sym("trunc"), sym("i16"), sym("n")]
           ],
           [sym("memset"), [sym("i64->ptr"), sym("reg")], 0n, 40n],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("reg")], 0n, sym("st")],
-          [sym("store"), sym("i32"), [sym("i64->ptr"), sym("reg")], 8n, [sym("trunc"), sym("i32"), sym("n")]],
+          [sym("$x45"), sym("reg"), 0n, sym("st")],
+          [sym("$x51"), sym("reg"), 8n, [sym("trunc"), sym("i32"), sym("n")]],
           [sym("store"), sym("i16"), [sym("i64->ptr"), sym("reg")], 12n, [sym("trunc"), sym("i16"), 1n]],
           [
             sym("$x11"),
@@ -277,7 +256,7 @@ function xaAcrUpbRingRoutines(): unknown {
             [sym("memset"), [sym("i64->ptr"), sym("reg")], 0n, 40n],
             [sym("store"), sym("i16"), [sym("i64->ptr"), sym("reg")], 12n, [sym("trunc"), sym("i16"), 1n]],
             [sym("call"), "rt_acr_sys_io_uring_register", [sym("$x6"), sym("r"), 0n], 23n, sym("reg"), 1n],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 4064n, 0n]
+            [sym("$x45"), sym("r"), 4064n, 0n]
           ]
         ],
         [sym("$x12"), sym("es"), [sym("sys-void"), sym("munmap"), sym("es"), [sym("$x6"), sym("r"), 48n]]],
@@ -345,16 +324,15 @@ function xaAcrUpbRingRoutines(): unknown {
           ]
         ],
         [
-          sym("store"),
-          sym("i64"),
-          [sym("i64->ptr"), sym("e")],
+          sym("$x45"),
+          sym("e"),
           0n,
           [sym("+"), [sym("$x6"), sym("r"), 4072n], [sym("shl"), sym("bid"), 12n]]
         ],
-        [sym("store"), sym("i32"), [sym("i64->ptr"), sym("e")], 8n, [sym("trunc"), sym("i32"), 4096n]],
+        [sym("$x51"), sym("e"), 8n, [sym("trunc"), sym("i32"), 4096n]],
         [sym("store"), sym("i16"), [sym("i64->ptr"), sym("e")], 12n, [sym("trunc"), sym("i16"), sym("bid")]],
         [sym("set!"), sym("tail"), [sym("and"), [sym("+"), sym("tail"), 1n], 65535n]],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 4080n, sym("tail")],
+        [sym("$x45"), sym("r"), 4080n, sym("tail")],
         [
           sym("store-rel"),
           sym("i16"),
@@ -362,13 +340,7 @@ function xaAcrUpbRingRoutines(): unknown {
           14n,
           [sym("trunc"), sym("i16"), sym("tail")]
         ],
-        [
-          sym("store"),
-          sym("i64"),
-          [sym("i64->ptr"), sym("r")],
-          344n,
-          [sym("+"), [sym("$x6"), sym("r"), 344n], 1n]
-        ]
+        [sym("$x45"), sym("r"), 344n, [sym("+"), [sym("$x6"), sym("r"), 344n], 1n]]
       ]
     ],
     [
@@ -505,7 +477,7 @@ function xaAcrUpbAcceptProbeRoutines(): unknown {
           0n
         ],
         [sym("$x3"), [sym("i64->ptr"), sym("sa")], 0n, [sym("$x20"), 2n, 16777343n, 32n], 8n, 0n],
-        [sym("store"), sym("i32"), [sym("i64->ptr"), sym("alen")], 0n, [sym("trunc"), sym("i32"), 16n]],
+        [sym("$x51"), sym("alen"), 0n, [sym("trunc"), sym("i32"), 16n]],
         [
           sym("if"),
           [
@@ -682,16 +654,10 @@ function xaAcrUpbAcceptTableRoutines(): unknown {
             [
               sym("$x11"),
               [sym("or"), [sym("<="), sym("m"), 0n], [sym("u>"), sym("m"), -4096n]],
-              [
-                sym("store"),
-                sym("i64"),
-                [sym("i64->ptr"), sym("r")],
-                4192n,
-                [sym("+"), [sym("$x6"), sym("r"), 4192n], 1n]
-              ],
+              [sym("$x45"), sym("r"), 4192n, [sym("+"), [sym("$x6"), sym("r"), 4192n], 1n]],
               [sym("ret"), 0n]
             ],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 4096n, sym("m")]
+            [sym("$x45"), sym("r"), 4096n, sym("m")]
           ]
         ],
         [
@@ -705,30 +671,14 @@ function xaAcrUpbAcceptTableRoutines(): unknown {
           [
             sym("$x11"),
             [sym("or"), [sym("<="), sym("a"), 0n], [sym("u>"), sym("a"), -4096n]],
-            [
-              sym("store"),
-              sym("i64"),
-              [sym("i64->ptr"), sym("r")],
-              4192n,
-              [sym("+"), [sym("$x6"), sym("r"), 4192n], 1n]
-            ],
+            [sym("$x45"), sym("r"), 4192n, [sym("+"), [sym("$x6"), sym("r"), 4192n], 1n]],
             [sym("ret"), 0n]
           ],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("a")], 0n, sym("head")],
-          [
-            sym("if"),
-            [sym("!="), sym("head"), 0n],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("head")], 8n, sym("a")]
-          ],
+          [sym("$x45"), sym("a"), 0n, sym("head")],
+          [sym("if"), [sym("!="), sym("head"), 0n], [sym("$x45"), sym("head"), 8n, sym("a")]],
           [sym("$x3"), [sym("i64->ptr"), sym("a")], 16n, sym("fd"), 56n, sym("h")],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 4104n, sym("a")],
-          [
-            sym("store"),
-            sym("i64"),
-            [sym("i64->ptr"), [sym("+"), sym("m"), [sym("shl"), sym("fd"), 3n]]],
-            0n,
-            sym("a")
-          ],
+          [sym("$x45"), sym("r"), 4104n, sym("a")],
+          [sym("$x45"), [sym("+"), sym("m"), [sym("shl"), sym("fd"), 3n]], 0n, sym("a")],
           [sym("ret"), sym("a")]
         ]
       ]
@@ -753,18 +703,12 @@ function xaAcrUpbAcceptTableRoutines(): unknown {
           sym("if"),
           [sym("=="), [sym("+"), sym("head"), 1n], sym("end")],
           [sym("progn"), [sym("$x3"), [sym("i64->ptr"), sym("a")], 40n, 0n, 48n, 0n]],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("a")], 40n, [sym("+"), sym("head"), 1n]]
+          [sym("$x45"), sym("a"), 40n, [sym("+"), sym("head"), 1n]]
         ],
         [
           sym("$x12"),
           sym("r"),
-          [
-            sym("store"),
-            sym("i64"),
-            [sym("i64->ptr"), sym("r")],
-            4176n,
-            [sym("-"), [sym("$x6"), sym("r"), 4176n], 1n]
-          ]
+          [sym("$x45"), sym("r"), 4176n, [sym("-"), [sym("$x6"), sym("r"), 4176n], 1n]]
         ],
         [
           sym("ret"),
@@ -798,23 +742,16 @@ function xaAcrUpbAcceptTableRoutines(): unknown {
           [sym("ret")]
         ],
         [
-          sym("store"),
-          sym("i32"),
-          [sym("i64->ptr"), [sym("+"), sym("a"), [sym("shl"), [sym("and"), sym("tail"), 65535n], 2n]]],
+          sym("$x51"),
+          [sym("+"), sym("a"), [sym("shl"), [sym("and"), sym("tail"), 65535n], 2n]],
           64n,
           [sym("trunc"), sym("i32"), sym("fd")]
         ],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("a")], 48n, [sym("+"), sym("tail"), 1n]],
+        [sym("$x45"), sym("a"), 48n, [sym("+"), sym("tail"), 1n]],
         [
           sym("$x12"),
           sym("r"),
-          [
-            sym("store"),
-            sym("i64"),
-            [sym("i64->ptr"), sym("r")],
-            4176n,
-            [sym("+"), [sym("$x6"), sym("r"), 4176n], 1n]
-          ]
+          [sym("$x45"), sym("r"), 4176n, [sym("+"), [sym("$x6"), sym("r"), 4176n], 1n]]
         ]
       ]
     ],
@@ -838,21 +775,11 @@ function xaAcrUpbAcceptTableRoutines(): unknown {
         [
           sym("if"),
           [sym("=="), sym("prev"), 0n],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 4104n, sym("next")],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("prev")], 0n, sym("next")]
+          [sym("$x45"), sym("r"), 4104n, sym("next")],
+          [sym("$x45"), sym("prev"), 0n, sym("next")]
         ],
-        [
-          sym("if"),
-          [sym("!="), sym("next"), 0n],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("next")], 8n, sym("prev")]
-        ],
-        [
-          sym("store"),
-          sym("i64"),
-          [sym("i64->ptr"), [sym("+"), [sym("$x6"), sym("r"), 4096n], [sym("shl"), sym("fd"), 3n]]],
-          0n,
-          0n
-        ]
+        [sym("if"), [sym("!="), sym("next"), 0n], [sym("$x45"), sym("next"), 8n, sym("prev")]],
+        [sym("$x45"), [sym("+"), [sym("$x6"), sym("r"), 4096n], [sym("shl"), sym("fd"), 3n]], 0n, 0n]
       ]
     ],
     [
@@ -888,8 +815,8 @@ function xaAcrUpbAcceptTableRoutines(): unknown {
         [sym("sys-void"), sym("munmap"), sym("a"), 266240n],
         [
           sym("progn"),
-          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("a")], 0n, [sym("$x6"), sym("sb"), 56n]],
-          [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("sb")], 56n, sym("a")]
+          [sym("$x45"), sym("a"), 0n, [sym("$x6"), sym("sb"), 56n]],
+          [sym("$x48"), sym("sb"), 56n, sym("a")]
         ]
       ]
     ],
@@ -913,7 +840,7 @@ function xaAcrUpbAcceptTableRoutines(): unknown {
       [
         sym("$x9"),
         [sym("a"), [sym("$x6"), sym("sb"), 56n]],
-        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("sb")], 56n, 0n],
+        [sym("$x48"), sym("sb"), 56n, 0n],
         [sym("call-void"), "rt_spin_unlock", sym("sb")],
         [
           sym("while"),
@@ -969,7 +896,7 @@ function xaAcrUpbAcceptCqeRoutines(): unknown {
           ],
           [sym("ret"), 0n]
         ],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("a")], 24n, sym("id")],
+        [sym("$x45"), sym("a"), 24n, sym("id")],
         [
           sym("if"),
           [sym("=="), [sym("call"), "rt_acr_uring_local_p", sym("sb")], 0n],
@@ -1022,37 +949,20 @@ function xaAcrUpbAcceptCqeRoutines(): unknown {
             ],
             [sym("ret"), 0n]
           ],
-          [
-            sym("if"),
-            [sym("!="), sym("mode"), 0n],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 4232n, 0n]
-          ],
+          [sym("if"), [sym("!="), sym("mode"), 0n], [sym("$x45"), sym("r"), 4232n, 0n]],
           [
             sym("$x12"),
             [sym("and"), sym("f"), 4n],
-            [
-              sym("store"),
-              sym("i64"),
-              [sym("i64->ptr"), sym("r")],
-              4144n,
-              [sym("+"), [sym("$x6"), sym("r"), 4144n], 1n]
-            ]
+            [sym("$x45"), sym("r"), 4144n, [sym("+"), [sym("$x6"), sym("r"), 4144n], 1n]]
           ],
           [
-            sym("store"),
-            sym("i64"),
-            [sym("i64->ptr"), sym("a")],
+            sym("$x45"),
+            sym("a"),
             32n,
             [sym("or"), sym("f"), [sym("if"), [sym("=="), sym("mode"), 2n], 69n, 5n]]
           ]
         ],
-        [
-          sym("store"),
-          sym("i64"),
-          [sym("i64->ptr"), sym("r")],
-          4120n,
-          [sym("+"), [sym("$x6"), sym("r"), 4120n], 1n]
-        ],
+        [sym("$x45"), sym("r"), 4120n, [sym("+"), [sym("$x6"), sym("r"), 4120n], 1n]],
         [sym("ret"), 1n]
       ]
     ],
@@ -1079,21 +989,15 @@ function xaAcrUpbAcceptCqeRoutines(): unknown {
         [
           sym("$x13"),
           [sym("and"), sym("f"), 1n],
-          [sym("progn"), [sym("store"), sym("i64"), [sym("i64->ptr"), sym("a")], 24n, 0n], [sym("ret")]]
+          [sym("progn"), [sym("$x45"), sym("a"), 24n, 0n], [sym("ret")]]
         ],
         [
           sym("$x12"),
           [sym("call"), "rt_acr_uring_cancel_token_locked", sym("r"), sym("id")],
           [
             sym("progn"),
-            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("a")], 32n, [sym("or"), sym("f"), 16n]],
-            [
-              sym("store"),
-              sym("i64"),
-              [sym("i64->ptr"), sym("r")],
-              4152n,
-              [sym("+"), [sym("$x6"), sym("r"), 4152n], 1n]
-            ],
+            [sym("$x45"), sym("a"), 32n, [sym("or"), sym("f"), 16n]],
+            [sym("$x45"), sym("r"), 4152n, [sym("+"), [sym("$x6"), sym("r"), 4152n], 1n]],
             [
               sym("if"),
               [sym("=="), [sym("call"), "rt_acr_uring_local_p", sym("sb")], 0n],
@@ -1128,7 +1032,7 @@ function xaAcrUpbAcceptCqeRoutines(): unknown {
       null,
       [sym("attrs"), sym("noguard")],
       [sym("$x13"), [sym("$x6"), sym("r"), 4200n], [sym("ret")]],
-      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("r")], 4200n, 0n],
+      [sym("$x48"), sym("r"), 4200n, 0n],
       [
         sym("$x9"),
         [sym("a"), [sym("$x6"), sym("r"), 4104n]],
@@ -1306,25 +1210,13 @@ function xaAcrUpbAcceptCqeRoutines(): unknown {
           [
             sym("$x11"),
             [sym(">="), sym("res"), 0n],
-            [
-              sym("store"),
-              sym("i64"),
-              [sym("i64->ptr"), sym("r")],
-              4128n,
-              [sym("+"), [sym("$x6"), sym("r"), 4128n], 1n]
-            ],
+            [sym("$x45"), sym("r"), 4128n, [sym("+"), [sym("$x6"), sym("r"), 4128n], 1n]],
             [
               sym("$x12"),
               sym("terminal"),
-              [
-                sym("store"),
-                sym("i64"),
-                [sym("i64->ptr"), sym("r")],
-                4224n,
-                [sym("+"), [sym("$x6"), sym("r"), 4224n], 1n]
-              ]
+              [sym("$x45"), sym("r"), 4224n, [sym("+"), [sym("$x6"), sym("r"), 4224n], 1n]]
             ],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 272n, 1n],
+            [sym("$x45"), sym("r"), 272n, 1n],
             [
               sym("if"),
               [sym("u>="), sym("res"), 1048576n],
@@ -1638,10 +1530,10 @@ function xaAcrUpbAcceptActorRoutines(): unknown {
           [
             sym("if"),
             [sym("!="), [sym("and"), sym("f"), 16n], 0n],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("a")], 32n, [sym("or"), sym("f"), 32n]],
+            [sym("$x45"), sym("a"), 32n, [sym("or"), sym("f"), 32n]],
             [sym("call"), "rt_acr_upb_accept_arm_locked", sym("sb"), sym("r"), sym("a")]
           ],
-          [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("r")], 4200n, 1n]
+          [sym("$x48"), sym("r"), 4200n, 1n]
         ]
       ]
     ],
@@ -1679,13 +1571,7 @@ function xaAcrUpbAcceptActorRoutines(): unknown {
             [
               sym("$x11"),
               [sym(">="), sym("cfd"), 0n],
-              [
-                sym("store"),
-                sym("i64"),
-                [sym("i64->ptr"), sym("r")],
-                4136n,
-                [sym("+"), [sym("$x6"), sym("r"), 4136n], 1n]
-              ],
+              [sym("$x45"), sym("r"), 4136n, [sym("+"), [sym("$x6"), sym("r"), 4136n], 1n]],
               [sym("call-void"), "rt_acr_upb_accept_resume_locked", sym("sb"), sym("r"), sym("a")]
             ]
           ]
@@ -1770,7 +1656,7 @@ function xaAcrUpbAcceptActorRoutines(): unknown {
                 [sym("call-void"), "rt_spin_unlock", sym("sb")],
                 [sym("ret"), -11n]
               ],
-              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("dp")], 0n, sym("deadline")],
+              [sym("$x45"), sym("dp"), 0n, sym("deadline")],
               [sym("set!"), sym("dl"), sym("end")]
             ]
           ],
@@ -1779,9 +1665,9 @@ function xaAcrUpbAcceptActorRoutines(): unknown {
             [sym("call"), "rt_acr_upb_accept_arm_locked", sym("sb"), sym("r"), sym("a")],
             [sym("progn"), [sym("call-void"), "rt_spin_unlock", sym("sb")], [sym("ret"), -1000n]]
           ],
-          [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("r")], 4200n, 1n],
+          [sym("$x48"), sym("r"), 4200n, 1n],
           [sym("call-void"), "rt_acr_upb_fill", sym("w"), sym("fd"), sym("h"), 13n, 0n, sym("dl")],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 112n, 6n],
+          [sym("$x45"), sym("w"), 112n, 6n],
           [
             sym("let"),
             [[sym("rc"), sym("i64"), [sym("call"), "rt_acr_upb_park", sym("sb"), sym("w"), 0n]]],
@@ -1919,7 +1805,7 @@ function xaAcrUpbAcceptActorRoutines(): unknown {
                   [
                     sym("$x11"),
                     [sym("<"), sym("out"), 0n],
-                    [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ep")], 32n, 0n],
+                    [sym("$x48"), sym("ep"), 32n, 0n],
                     [sym("sys-void"), sym("munmap"), sym("a"), 266240n]
                   ]
                 ],
@@ -2003,20 +1889,14 @@ function xaAcrUpbAcceptCloseRoutines(): unknown {
               [sym("call-void"), "rt_spin_unlock", sym("sb")],
               [sym("ret"), 0n]
             ],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("a")], 32n, [sym("or"), sym("bits"), 2n]],
+            [sym("$x45"), sym("a"), 32n, [sym("or"), sym("bits"), 2n]],
             [sym("call-void"), "rt_acr_upb_accept_clear_locked", sym("r"), sym("a")],
             [
               sym("$x13"),
               [sym("and"), sym("bits"), 16n],
               [
                 sym("progn"),
-                [
-                  sym("store"),
-                  sym("i64"),
-                  [sym("i64->ptr"), sym("r")],
-                  4152n,
-                  [sym("+"), [sym("$x6"), sym("r"), 4152n], 1n]
-                ],
+                [sym("$x45"), sym("r"), 4152n, [sym("+"), [sym("$x6"), sym("r"), 4152n], 1n]],
                 [sym("call"), "rt_acr_uring_cancel_token_locked", sym("r"), sym("id")]
               ]
             ]
@@ -2080,9 +1960,8 @@ function xaAcrUpbAcceptCloseRoutines(): unknown {
               [sym(">="), sym("tries"), 64n],
               [sym("sys-void"), sym("shutdown"), sym("fd"), 2n],
               [
-                sym("store"),
-                sym("i64"),
-                [sym("i64->ptr"), sym("a")],
+                sym("$x45"),
+                sym("a"),
                 32n,
                 [sym("or"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("a")], 32n], 8n]
               ],
@@ -2235,7 +2114,7 @@ function xaAcrUpbAcceptCloseRoutines(): unknown {
               [
                 sym("$x13"),
                 sym("old"),
-                [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ep")], 32n, sym("a")],
+                [sym("$x48"), sym("ep"), 32n, sym("a")],
                 [
                   sym("progn"),
                   [
@@ -2602,7 +2481,7 @@ function xaAcrUpbCancelRoutines(): unknown {
             sym("$x9"),
             [sym("r"), [sym("$x6"), sym("sb"), 40n]],
             [sym("$x3"), [sym("i64->ptr"), sym("w")], 72n, 7n, 0n, [sym("$x6"), sym("r"), 144n]],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 144n, sym("w")],
+            [sym("$x45"), sym("r"), 144n, sym("w")],
             [sym("call-void"), "rt_acr_uring_queue_locked", sym("sb"), sym("w")]
           ]
         ]
@@ -2650,7 +2529,7 @@ function xaAcrUpbCancelRoutines(): unknown {
       "rt_acr_upb_retire_locked",
       [[sym("$x7"), sym("sb"), sym("r"), sym("wake0")]],
       sym("i64"),
-      [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 4304n, 1n],
+      [sym("$x45"), sym("r"), 4304n, 1n],
       [sym("call-void"), "rt_acr_p3_discard_sq", sym("r")],
       [
         sym("$x8"),
@@ -2709,11 +2588,7 @@ function xaAcrUpbCancelRoutines(): unknown {
                       [sym("load"), sym("i64"), [sym("i64->ptr"), sym("e")], 24n]
                     ]
                   ],
-                  [
-                    sym("if"),
-                    [sym("!="), sym("end"), 0n],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("e")], 24n, 0n]
-                  ],
+                  [sym("if"), [sym("!="), sym("end"), 0n], [sym("$x45"), sym("e"), 24n, 0n]],
                   [sym("call-void"), "rt_acr_reactor_unlink_locked", sym("whd"), sym("w")],
                   [
                     sym("$x3"),
@@ -2858,9 +2733,8 @@ function xaAcrUpbCancelRoutines(): unknown {
                   [sym(">"), [sym("$x6"), sym("r"), 160n], 0n]
                 ],
                 [
-                  sym("store"),
-                  sym("i64"),
-                  [sym("i64->ptr"), sym("r")],
+                  sym("$x45"),
+                  sym("r"),
                   4320n,
                   [sym("if"), [sym("=="), sym("which"), 54n], 1n, [sym("-"), sym("which"), 55n]]
                 ],
@@ -2874,12 +2748,8 @@ function xaAcrUpbCancelRoutines(): unknown {
                   [sym("!="), sym("r"), 0n],
                   [sym(">"), [sym("$x6"), sym("r"), 160n], 0n]
                 ],
-                [
-                  sym("if"),
-                  [sym("=="), sym("which"), 53n],
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 4312n, 1n]
-                ],
-                [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("r")], 216n, 1n],
+                [sym("if"), [sym("=="), sym("which"), 53n], [sym("$x45"), sym("r"), 4312n, 1n]],
+                [sym("$x48"), sym("r"), 216n, 1n],
                 [sym("call-void"), "rt_acr_uring_kick", sym("sb")],
                 [sym("set!"), sym("n"), [sym("+"), sym("n"), 1n]]
               ],
@@ -2916,13 +2786,7 @@ function xaAcrUpbCancelRoutines(): unknown {
                   [sym("or"), [sym("=="), sym("which"), 37n], [sym("=="), sym("which"), 39n]],
                   [
                     sym("progn"),
-                    [
-                      sym("store"),
-                      sym("i64"),
-                      [sym("i64->ptr"), sym("r")],
-                      4232n,
-                      [sym("if"), [sym("=="), sym("which"), 39n], 2n, 1n]
-                    ],
+                    [sym("$x45"), sym("r"), 4232n, [sym("if"), [sym("=="), sym("which"), 39n], 2n, 1n]],
                     [sym("set!"), sym("n"), [sym("+"), sym("n"), 1n]]
                   ],
                   [sym("$x23"), sym("n"), [sym("call"), "rt_acr_upb_accept_stat_locked", sym("r"), sym("which")]]
@@ -3012,13 +2876,7 @@ function xaAcrUpbBeginRoutines(): unknown {
             [
               sym("$x9"),
               [sym("n"), [sym("call"), "rt_acr_upb_setup", sym("r")]],
-              [
-                sym("store"),
-                sym("i64"),
-                [sym("i64->ptr"), sym("r")],
-                376n,
-                [sym("if"), [sym("=="), sym("n"), 0n], -1n, sym("n")]
-              ]
+              [sym("$x45"), sym("r"), 376n, [sym("if"), [sym("=="), sym("n"), 0n], -1n, sym("n")]]
             ]
           ],
           [
@@ -3138,11 +2996,7 @@ function xaAcrUpbOpRoutines(): unknown {
         [
           sym("$x12"),
           sym("defer_rel"),
-          [
-            sym("progn"),
-            [sym("set!"), sym("dl"), 0n],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 32n, 0n]
-          ]
+          [sym("progn"), [sym("set!"), sym("dl"), 0n], [sym("$x45"), sym("w"), 32n, 0n]]
         ],
         [
           sym("$x3"),
@@ -3183,10 +3037,10 @@ function xaAcrUpbOpRoutines(): unknown {
               [sym("call-void"), "rt_acr_upb_unlock_wake", sym("sb"), sym("wk")],
               [sym("ret"), -1000n]
             ],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 104n, sym("tok")]
+            [sym("$x45"), sym("w"), 104n, sym("tok")]
           ]
         ],
-        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("act")], 216n, 0n],
+        [sym("$x48"), sym("act"), 216n, 0n],
         [
           sym("$x11"),
           [
@@ -3226,13 +3080,7 @@ function xaAcrUpbOpRoutines(): unknown {
         [
           sym("$x12"),
           sym("op"),
-          [
-            sym("store"),
-            sym("i64"),
-            [sym("i64->ptr"), sym("r")],
-            368n,
-            [sym("+"), [sym("$x6"), sym("r"), 368n], 1n]
-          ]
+          [sym("$x45"), sym("r"), 368n, [sym("+"), [sym("$x6"), sym("r"), 368n], 1n]]
         ],
         [
           sym("$x12"),
@@ -3261,19 +3109,18 @@ function xaAcrUpbOpRoutines(): unknown {
                         ]
                       ],
                       [
-                        sym("store"),
-                        sym("i64"),
-                        [sym("i64->ptr"), [sym("+"), sym("stc"), 127512n]],
+                        sym("$x45"),
+                        [sym("+"), sym("stc"), 127512n],
                         0n,
                         [sym("if"), [sym(">"), sym("ln"), 0n], sym("ln"), 1n]
                       ]
                     ]
                   ],
-                  [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("sb")], 80n, [sym("or"), sym("sbf"), 2n]]
+                  [sym("$x48"), sym("sb"), 80n, [sym("or"), sym("sbf"), 2n]]
                 ]
               ]
             ],
-            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0n, 0n]
+            [sym("$x48"), sym("sb"), 0n, 0n]
           ],
           [sym("call-void"), "rt_acr_reactor_publish_wait", sym("sb"), sym("owner"), sym("dl"), 2n]
         ],
@@ -3298,10 +3145,10 @@ function xaAcrUpbOpRoutines(): unknown {
         [
           sym("$x11"),
           [sym(">="), sym("gen"), 8796093022208n],
-          [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("r")], 216n, 1n],
+          [sym("$x48"), sym("r"), 216n, 1n],
           [sym("ret"), 0n]
         ],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 128n, sym("gen")],
+        [sym("$x45"), sym("r"), 128n, sym("gen")],
         [
           sym("ret"),
           [
@@ -3476,7 +3323,7 @@ function xaAcrUpbReadRoutines(): unknown {
             [
               sym("$x11"),
               [sym("!="), sym("end"), 0n],
-              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("e")], 24n, 0n],
+              [sym("$x45"), sym("e"), 24n, 0n],
               [sym("call-void"), "rt_acr_upb_unlock_wake", sym("sb"), sym("wk")],
               [sym("ret"), [sym("if"), [sym("=="), sym("end"), 1n], -2000n, sym("end")]]
             ]
@@ -3526,7 +3373,7 @@ function xaAcrUpbReadRoutines(): unknown {
                 [sym("call-void"), "rt_acr_upb_unlock_wake", sym("sb"), sym("wk")],
                 [sym("ret"), -1000n]
               ],
-              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("e")], 0n, sym("tok")],
+              [sym("$x45"), sym("e"), 0n, sym("tok")],
               [
                 sym("if"),
                 [
@@ -3591,11 +3438,7 @@ function xaAcrUpbReadRoutines(): unknown {
           192n,
           [sym("if"), [sym(">"), sym("max_b"), 65536n], 65536n, sym("max_b")]
         ],
-        [
-          sym("if"),
-          [sym("=="), sym("tmo_ms"), 0n],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 32n, -1n]
-        ],
+        [sym("if"), [sym("=="), sym("tmo_ms"), 0n], [sym("$x45"), sym("w"), 32n, -1n]],
         [
           sym("if"),
           [sym("and"), [sym("=="), [sym("and"), sym("sbl"), 1n], 0n], [sym("!="), sym("rel"), 0n]],
@@ -3698,7 +3541,7 @@ function xaAcrUpbReadRoutines(): unknown {
                   [sym("shl"), [sym("and"), sym("th"), 1048575n], 6n]
                 ]
               ],
-              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("tslot")], 16n, 0n],
+              [sym("$x45"), sym("tslot"), 16n, 0n],
               [
                 sym("set!"),
                 sym("rc"),
@@ -4013,11 +3856,7 @@ function xaAcrUpbSpillRoutines(): unknown {
           [
             sym("if"),
             [sym("or"), [sym("<="), sym("p"), 0n], [sym("u>"), sym("p"), -4096n]],
-            [
-              sym("progn"),
-              [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ep")], 32n, 1n],
-              [sym("set!"), sym("p"), 0n]
-            ],
+            [sym("progn"), [sym("$x48"), sym("ep"), 32n, 1n], [sym("set!"), sym("p"), 0n]],
             [
               sym("progn"),
               [
@@ -4055,10 +3894,10 @@ function xaAcrUpbSpillRoutines(): unknown {
                 [sym("+"), [sym("+"), sym("p"), 32n], sym("olen")],
                 sym("n")
               ],
-              [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ep")], 32n, sym("p")]
+              [sym("$x48"), sym("ep"), 32n, sym("p")]
             ]
           ],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("e")], 24n, 0n],
+          [sym("$x45"), sym("e"), 24n, 0n],
           [sym("call-void"), "rt_spin_unlock", sym("lk")],
           [
             sym("if"),
@@ -4124,7 +3963,7 @@ function xaAcrUpbSpillRoutines(): unknown {
                     sym("k")
                   ]
                 ],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("p")], 16n, [sym("+"), sym("off"), sym("k")]],
+                [sym("$x45"), sym("p"), 16n, [sym("+"), sym("off"), sym("k")]],
                 [
                   sym("set!"),
                   sym("rc"),
@@ -4142,7 +3981,7 @@ function xaAcrUpbSpillRoutines(): unknown {
                     [sym("=="), sym("k"), 0n],
                     [sym("and"), [sym("=="), sym("k"), sym("left")], [sym("=="), sym("end"), 0n]]
                   ],
-                  [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ep")], 32n, 0n],
+                  [sym("$x48"), sym("ep"), 32n, 0n],
                   [sym("set!"), sym("dead"), sym("p")]
                 ]
               ]
@@ -4255,7 +4094,7 @@ function xaAcrUpbSpliceRoutines(): unknown {
                   [sym("+"), sym("th"), 1n],
                   [sym("+"), sym("sh"), 1n]
                 ],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("stp")], 8n, sym("d2")],
+                [sym("$x45"), sym("stp"), 8n, sym("d2")],
                 [sym("if"), [sym("<="), sym("wr"), 0n], [sym("ret"), 0n]]
               ],
               [sym("continue")]
@@ -4292,11 +4131,7 @@ function xaAcrUpbSpliceRoutines(): unknown {
           [sym("if"), [sym("<"), sym("dl"), 0n], 0n, sym("dl")]
         ],
         [sym("$x3"), [sym("i64->ptr"), sym("w")], 168n, 1n, 184n, sym("stg"), 192n, sym("want")],
-        [
-          sym("$x13"),
-          [sym("$x6"), sym("stp"), 0n],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 32n, -1n]
-        ],
+        [sym("$x13"), [sym("$x6"), sym("stp"), 0n], [sym("$x45"), sym("w"), 32n, -1n]],
         [
           sym("tailcall"),
           "rt_acr_upb_recv_locked",
@@ -4464,7 +4299,7 @@ function xaAcrUpbSpliceRoutines(): unknown {
             sym("stp")
           ],
           [sym("$x12"), sym("pst"), [sym("ret"), [sym("if"), [sym("=="), sym("pst"), 1n], sym("pre"), -1n]]],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("stp")], 16n, sym("pre")],
+          [sym("$x45"), sym("stp"), 16n, sym("pre")],
           [
             sym("ret"),
             [
@@ -5355,7 +5190,7 @@ function xaAcrUpbZcCqeRoutines(): unknown {
           4248n,
           [sym("+"), [sym("$x6"), sym("r"), 4248n], 1n]
         ],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 200n, 1n],
+        [sym("$x45"), sym("w"), 200n, 1n],
         [sym("call-void"), "rt_acr_p3_stat", sym("r"), 48n, 1n],
         [sym("call-void"), "rt_acr_p3_stat", sym("r"), 51n, 1n]
       ]
@@ -5449,23 +5284,11 @@ function xaAcrUpbZcCqeRoutines(): unknown {
             [
               sym("$x12"),
               [sym("and"), sym("refs"), 3n],
-              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("p")], 16n, sym("refs")],
+              [sym("$x45"), sym("p"), 16n, sym("refs")],
               [
                 sym("progn"),
-                [
-                  sym("store"),
-                  sym("i64"),
-                  [sym("i64->ptr"), sym("link")],
-                  0n,
-                  [sym("load"), sym("i64"), [sym("i64->ptr"), sym("p")], 0n]
-                ],
-                [
-                  sym("store"),
-                  sym("i64"),
-                  [sym("i64->ptr"), sym("r")],
-                  4248n,
-                  [sym("-"), [sym("$x6"), sym("r"), 4248n], 1n]
-                ],
+                [sym("$x45"), sym("link"), 0n, [sym("load"), sym("i64"), [sym("i64->ptr"), sym("p")], 0n]],
+                [sym("$x45"), sym("r"), 4248n, [sym("-"), [sym("$x6"), sym("r"), 4248n], 1n]],
                 [sym("call-void"), "rt_acr_p3_stat", sym("r"), 51n, -1n],
                 [sym("call-void"), "rt_acr_upb_stg_put", sym("p")]
               ]
@@ -5755,7 +5578,7 @@ function xaAcrUpbUdpStateRoutines(): unknown {
             sym("progn"),
             [sym("set!"), sym("idx"), [sym("sys"), sym("mmap"), 0n, 524288n, 3n, 34n, -1n, 0n]],
             [sym("if"), [sym("<="), sym("idx"), 0n], [sym("ret"), 0n]],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 4272n, sym("idx")]
+            [sym("$x45"), sym("r"), 4272n, sym("idx")]
           ]
         ],
         [
@@ -5776,24 +5599,14 @@ function xaAcrUpbUdpStateRoutines(): unknown {
               [sym("call-void"), "rt_acr_udp_free_fifo", sym("a")],
               [sym("ret"), 0n]
             ],
-            [sym("store"), sym("i32"), [sym("i64->ptr"), sym("m")], 8n, [sym("trunc"), sym("i32"), 28n]],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("a")], 64n, sym("m")]
+            [sym("$x51"), sym("m"), 8n, [sym("trunc"), sym("i32"), 28n]],
+            [sym("$x45"), sym("a"), 64n, sym("m")]
           ],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("a")], 0n, sym("first")],
-          [
-            sym("if"),
-            [sym("!="), sym("first"), 0n],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("first")], 8n, sym("a")]
-          ],
+          [sym("$x45"), sym("a"), 0n, sym("first")],
+          [sym("if"), [sym("!="), sym("first"), 0n], [sym("$x45"), sym("first"), 8n, sym("a")]],
           [sym("$x3"), [sym("i64->ptr"), sym("a")], 16n, sym("fd"), 56n, sym("th")],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 4256n, sym("a")],
-          [
-            sym("store"),
-            sym("i64"),
-            [sym("i64->ptr"), [sym("+"), sym("idx"), [sym("shl"), sym("fd"), 3n]]],
-            0n,
-            sym("a")
-          ],
+          [sym("$x45"), sym("r"), 4256n, sym("a")],
+          [sym("$x45"), [sym("+"), sym("idx"), [sym("shl"), sym("fd"), 3n]], 0n, sym("a")],
           [sym("ret"), sym("a")]
         ]
       ]
@@ -5811,14 +5624,10 @@ function xaAcrUpbUdpStateRoutines(): unknown {
         [
           sym("if"),
           [sym("=="), sym("prev"), 0n],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 4256n, sym("next")],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("prev")], 0n, sym("next")]
+          [sym("$x45"), sym("r"), 4256n, sym("next")],
+          [sym("$x45"), sym("prev"), 0n, sym("next")]
         ],
-        [
-          sym("if"),
-          [sym("!="), sym("next"), 0n],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("next")], 8n, sym("prev")]
-        ]
+        [sym("if"), [sym("!="), sym("next"), 0n], [sym("$x45"), sym("next"), 8n, sym("prev")]]
       ]
     ],
     [
@@ -5875,29 +5684,17 @@ function xaAcrUpbUdpStateRoutines(): unknown {
         [
           sym("$x13"),
           [sym("and"), sym("f"), 1n],
-          [sym("progn"), [sym("store"), sym("i64"), [sym("i64->ptr"), sym("a")], 24n, 0n], [sym("ret"), 0n]]
+          [sym("progn"), [sym("$x45"), sym("a"), 24n, 0n], [sym("ret"), 0n]]
         ],
         [
           sym("$x13"),
           [sym("call"), "rt_acr_uring_cancel_token_locked", sym("r"), sym("id")],
           [sym("progn"), [sym("call-void"), "rt_acr_uring_kick", sym("sb")], [sym("ret"), 2n]]
         ],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("a")], 32n, [sym("or"), sym("f"), 2n]],
-        [
-          sym("store"),
-          sym("i64"),
-          [sym("i64->ptr"), sym("r")],
-          208n,
-          [sym("+"), [sym("$x6"), sym("r"), 208n], 1n]
-        ],
+        [sym("$x45"), sym("a"), 32n, [sym("or"), sym("f"), 2n]],
+        [sym("$x45"), sym("r"), 208n, [sym("+"), [sym("$x6"), sym("r"), 208n], 1n]],
         [sym("$x12"), [sym("call"), "rt_acr_uring_local_p", sym("sb")], [sym("ret"), 1n]],
-        [
-          sym("store"),
-          sym("i64"),
-          [sym("i64->ptr"), sym("r")],
-          248n,
-          [sym("+"), [sym("$x6"), sym("r"), 248n], 1n]
-        ],
+        [sym("$x45"), sym("r"), 248n, [sym("+"), [sym("$x6"), sym("r"), 248n], 1n]],
         [sym("call-void"), "rt_acr_uring_kick", sym("sb")],
         [sym("ret"), 0n]
       ]
@@ -5911,17 +5708,10 @@ function xaAcrUpbUdpStateRoutines(): unknown {
         sym("$x9"),
         [sym("a"), [sym("call"), "rt_acr_udp_state", sym("r"), sym("fd")]],
         [sym("if"), [sym("=="), sym("a"), 0n], [sym("ret"), 0n]],
+        [sym("$x45"), [sym("+"), [sym("$x6"), sym("r"), 4272n], [sym("shl"), sym("fd"), 3n]], 0n, 0n],
         [
-          sym("store"),
-          sym("i64"),
-          [sym("i64->ptr"), [sym("+"), [sym("$x6"), sym("r"), 4272n], [sym("shl"), sym("fd"), 3n]]],
-          0n,
-          0n
-        ],
-        [
-          sym("store"),
-          sym("i64"),
-          [sym("i64->ptr"), sym("a")],
+          sym("$x45"),
+          sym("a"),
           32n,
           [sym("or"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("a")], 32n], 4n]
         ],
@@ -5990,7 +5780,7 @@ function xaAcrUpbUdpStateRoutines(): unknown {
           [sym("call"), "rt_acr_udp_ring_setup", sym("r")],
           [
             sym("progn"),
-            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("a")], 32n, 8n],
+            [sym("$x45"), sym("a"), 32n, 8n],
             [
               sym("ret"),
               [sym("$x13"), [sym("call"), "rt_acr_uring_put_locked", sym("r"), 0n, -1n, 0n, sym("id")], 0n, 1n]
@@ -6002,7 +5792,7 @@ function xaAcrUpbUdpStateRoutines(): unknown {
           [sym("call"), "rt_acr_udp_sqe", sym("r"), sym("fd"), [sym("$x6"), sym("a"), 64n], sym("id")],
           [sym("ret"), 0n]
         ],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("a")], 32n, 1n],
+        [sym("$x45"), sym("a"), 32n, 1n],
         [
           sym("$x3"),
           [sym("i64->ptr"), sym("r")],
@@ -6087,7 +5877,7 @@ function xaAcrUpbUdpCqeRoutines(): unknown {
                   ],
                   [sym("$x6"), sym("w"), 168n]
                 ],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 176n, [sym("+"), sym("n"), 1n]],
+                [sym("$x45"), sym("w"), 176n, [sym("+"), sym("n"), 1n]],
                 [sym("ret"), 1n]
               ]
             ]
@@ -6121,10 +5911,10 @@ function xaAcrUpbUdpCqeRoutines(): unknown {
           [
             sym("if"),
             [sym(">"), sym("hi"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("a")], 88n]],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("a")], 88n, sym("hi")]
+            [sym("$x45"), sym("a"), 88n, sym("hi")]
           ]
         ],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("a")], 48n, [sym("+"), sym("tail"), 1n]],
+        [sym("$x45"), sym("a"), 48n, [sym("+"), sym("tail"), 1n]],
         [sym("ret"), 1n]
       ]
     ],
@@ -6167,14 +5957,8 @@ function xaAcrUpbUdpCqeRoutines(): unknown {
       null,
       [sym("attrs"), sym("noguard")],
       [sym("$x12"), [sym("$x6"), sym("a"), 72n], [sym("ret")]],
-      [
-        sym("store"),
-        sym("i64"),
-        [sym("i64->ptr"), sym("a")],
-        72n,
-        [sym("or"), [sym("$x6"), sym("r"), 4328n], 1n]
-      ],
-      [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 4328n, sym("a")],
+      [sym("$x45"), sym("a"), 72n, [sym("or"), [sym("$x6"), sym("r"), 4328n], 1n]],
+      [sym("$x45"), sym("r"), 4328n, sym("a")],
       [
         sym("if"),
         [
@@ -6197,7 +5981,7 @@ function xaAcrUpbUdpCqeRoutines(): unknown {
             [
               sym("$x11"),
               [sym("=="), [sym("$x6"), sym("w"), 112n], 8n],
-              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("a")], 80n, sym("w")],
+              [sym("$x45"), sym("a"), 80n, sym("w")],
               [sym("ret")]
             ],
             [sym("set!"), sym("w"), [sym("$x6"), [sym("+"), sym("w"), sym("noff")], 0n]]
@@ -6213,7 +5997,7 @@ function xaAcrUpbUdpCqeRoutines(): unknown {
       [
         sym("$x9"),
         [sym("a"), [sym("$x6"), sym("r"), 4328n], sym("wake"), sym("wake0")],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 4328n, 0n],
+        [sym("$x45"), sym("r"), 4328n, 0n],
         [
           sym("while"),
           [sym("!="), sym("a"), 0n],
@@ -6251,9 +6035,8 @@ function xaAcrUpbUdpCqeRoutines(): unknown {
                   [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("r")], 216n], 0n]
                 ],
                 [
-                  sym("store"),
-                  sym("i64"),
-                  [sym("i64->ptr"), sym("a")],
+                  sym("$x45"),
+                  sym("a"),
                   32n,
                   [sym("or"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("a")], 32n], 16n]
                 ],
@@ -6366,39 +6149,26 @@ function xaAcrUpbUdpCqeRoutines(): unknown {
         [
           sym("$x12"),
           [sym("and"), sym("flags"), 2n],
-          [
-            sym("store"),
-            sym("i64"),
-            [sym("i64->ptr"), sym("r")],
-            200n,
-            [sym("+"), [sym("$x6"), sym("r"), 200n], 1n]
-          ]
+          [sym("$x45"), sym("r"), 200n, [sym("+"), [sym("$x6"), sym("r"), 200n], 1n]]
         ],
         [
           sym("$x13"),
           [sym("and"), sym("flags"), 2n],
           [
             sym("progn"),
-            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("a")], 24n, 0n],
+            [sym("$x45"), sym("a"), 24n, 0n],
             [
               sym("$x12"),
               [sym("and"), sym("f"), 1n],
               [
                 sym("progn"),
-                [
-                  sym("store"),
-                  sym("i64"),
-                  [sym("i64->ptr"), sym("r")],
-                  4264n,
-                  [sym("-"), [sym("$x6"), sym("r"), 4264n], 1n]
-                ],
+                [sym("$x45"), sym("r"), 4264n, [sym("-"), [sym("$x6"), sym("r"), 4264n], 1n]],
                 [sym("call-void"), "rt_acr_p3_stat", sym("r"), 46n, -1n]
               ]
             ],
             [
-              sym("store"),
-              sym("i64"),
-              [sym("i64->ptr"), sym("a")],
+              sym("$x45"),
+              sym("a"),
               32n,
               [
                 sym("or"),
@@ -6490,19 +6260,15 @@ function xaAcrUpbUdpSpillRoutines(): unknown {
                     ],
                     [sym("call-void"), "rt_acr_udp_unlink", sym("r"), sym("a")],
                     [sym("call-void"), "rt_acr_udp_release_msg", sym("a")],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("a")], 64n, 0n],
+                    [sym("$x45"), sym("a"), 64n, 0n],
                     [
-                      sym("store"),
-                      sym("i64"),
-                      [
-                        sym("i64->ptr"),
-                        [sym("+"), [sym("$x6"), sym("r"), 4272n], [sym("shl"), [sym("$x6"), sym("a"), 16n], 3n]]
-                      ],
+                      sym("$x45"),
+                      [sym("+"), [sym("$x6"), sym("r"), 4272n], [sym("shl"), [sym("$x6"), sym("a"), 16n], 3n]],
                       0n,
                       0n
                     ],
-                    [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ep")], 32n, sym("a")],
-                    [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ep")], 16n, 1n]
+                    [sym("$x48"), sym("ep"), 32n, sym("a")],
+                    [sym("$x48"), sym("ep"), 16n, 1n]
                   ]
                 ],
                 [sym("call-void"), "rt_spin_unlock", sym("lk")]
@@ -6569,7 +6335,7 @@ function xaAcrUpbUdpSpillRoutines(): unknown {
             ]
           ]
         ],
-        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ep")], 16n, 1n],
+        [sym("$x48"), sym("ep"), 16n, 1n],
         [sym("call"), "rt_acr_udp_forget", sym("sb"), sym("r"), sym("fd")]
       ]
     ]

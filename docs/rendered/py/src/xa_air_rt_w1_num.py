@@ -1926,7 +1926,27 @@ def xa_air_rt_w1n_stmpl_1():
             [sym("__a__"), sym("__b__"), sym("__c0__")],
             [sym("+"), [sym("+"), sym("__a__"), sym("__b__")], sym("__c0__")]
         ],
-        [sym("$x42"), [sym("__w__")], [sym("and"), [sym("$x6"), [sym("-"), sym("__w__"), 5], 0], 248]]
+        [sym("$x42"), [sym("__w__")], [sym("and"), [sym("$x6"), [sym("-"), sym("__w__"), 5], 0], 248]],
+        [
+            sym("$x45"),
+            [sym("__p__"), sym("__a__"), sym("__v__")],
+            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("__p__")], sym("__a__"), sym("__v__")]
+        ],
+        [
+            sym("$x48"),
+            [sym("__p__"), sym("__a__"), sym("__v__")],
+            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("__p__")], sym("__a__"), sym("__v__")]
+        ],
+        [
+            sym("$x50"),
+            [sym("__p__"), sym("__a__"), sym("__v__")],
+            [sym("store"), sym("val"), [sym("i64->ptr"), sym("__p__")], sym("__a__"), sym("__v__")]
+        ],
+        [
+            sym("$x51"),
+            [sym("__p__"), sym("__a__"), sym("__v__")],
+            [sym("store"), sym("i32"), [sym("i64->ptr"), sym("__p__")], sym("__a__"), sym("__v__")]
+        ]
     ]
 
 # Compact f64 ops and u64 format routines (part 1).

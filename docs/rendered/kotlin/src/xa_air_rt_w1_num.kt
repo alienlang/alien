@@ -1928,6 +1928,26 @@ private fun xaAirRtW1nStmpl1(): Any? {
             "\$x42",
             listOf("__w__"),
             listOf("and", listOf("\$x6", listOf("-", "__w__", 5L), 0L), 248L)
+        ),
+        listOf(
+            "\$x45",
+            listOf("__p__", "__a__", "__v__"),
+            listOf("store", "i64", listOf("i64->ptr", "__p__"), "__a__", "__v__")
+        ),
+        listOf(
+            "\$x48",
+            listOf("__p__", "__a__", "__v__"),
+            listOf("store-rel", "i64", listOf("i64->ptr", "__p__"), "__a__", "__v__")
+        ),
+        listOf(
+            "\$x50",
+            listOf("__p__", "__a__", "__v__"),
+            listOf("store", "val", listOf("i64->ptr", "__p__"), "__a__", "__v__")
+        ),
+        listOf(
+            "\$x51",
+            listOf("__p__", "__a__", "__v__"),
+            listOf("store", "i32", listOf("i64->ptr", "__p__"), "__a__", "__v__")
         )
     )
 }

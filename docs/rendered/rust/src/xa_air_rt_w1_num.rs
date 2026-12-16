@@ -2155,6 +2155,26 @@ fn xa_air_rt_w1n_stmpl_1() -> Val {
             sym("$x42"),
             vec![sym("__w__")],
             vec![sym("and"), vec![sym("$x6"), vec![sym("-"), sym("__w__"), 5], 0], 248]
+        ],
+        vec![
+            sym("$x45"),
+            vec![sym("__p__"), sym("__a__"), sym("__v__")],
+            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("__p__")], sym("__a__"), sym("__v__")]
+        ],
+        vec![
+            sym("$x48"),
+            vec![sym("__p__"), sym("__a__"), sym("__v__")],
+            vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("__p__")], sym("__a__"), sym("__v__")]
+        ],
+        vec![
+            sym("$x50"),
+            vec![sym("__p__"), sym("__a__"), sym("__v__")],
+            vec![sym("store"), sym("val"), vec![sym("i64->ptr"), sym("__p__")], sym("__a__"), sym("__v__")]
+        ],
+        vec![
+            sym("$x51"),
+            vec![sym("__p__"), sym("__a__"), sym("__v__")],
+            vec![sym("store"), sym("i32"), vec![sym("i64->ptr"), sym("__p__")], sym("__a__"), sym("__v__")]
         ]
     ]
 }

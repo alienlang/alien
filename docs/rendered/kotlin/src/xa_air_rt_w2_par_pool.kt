@@ -139,13 +139,7 @@ private fun xaAirRtW2pPoolG1(): Any? {
                                 listOf(
                                     "while",
                                     listOf("<", "i", "cd"),
-                                    listOf(
-                                        "store",
-                                        "i64",
-                                        listOf("i64->ptr", listOf("+", listOf("+", "tc", 63424L), listOf("shl", "i", 5L))),
-                                        0L,
-                                        "ns"
-                                    ),
+                                    listOf("\$x45", listOf("+", listOf("+", "tc", 63424L), listOf("shl", "i", 5L)), 0L, "ns"),
                                     listOf("set!", "i", listOf("+", "i", 1L))
                                 ),
                                 listOf("tc-store", "arena-base", "ns")
@@ -155,13 +149,7 @@ private fun xaAirRtW2pPoolG1(): Any? {
                         listOf(
                             "\$x9",
                             listOf("top", listOf("+", listOf("+", "tc", 63424L), listOf("shl", listOf("-", "cd", 1L), 5L))),
-                            listOf(
-                                "store",
-                                "i64",
-                                listOf("i64->ptr", "top"),
-                                16L,
-                                listOf("or", listOf("\$x6", "top", 16L), 1L)
-                            )
+                            listOf("\$x45", "top", 16L, listOf("or", listOf("\$x6", "top", 16L), 1L))
                         ),
                         listOf("ret", "res")
                     )
@@ -327,20 +315,8 @@ private fun xaAirRtW2pPoolG1(): Any? {
                             )
                         )
                     ),
-                    listOf(
-                        "store",
-                        "val",
-                        listOf("i64->ptr", listOf("-", listOf("val->i64", "th"), 4L)),
-                        40L,
-                        "clo"
-                    ),
-                    listOf(
-                        "store",
-                        "val",
-                        listOf("i64->ptr", listOf("-", listOf("val->i64", "th"), 4L)),
-                        48L,
-                        "args_vec"
-                    ),
+                    listOf("\$x50", listOf("-", listOf("val->i64", "th"), 4L), 40L, "clo"),
+                    listOf("\$x50", listOf("-", listOf("val->i64", "th"), 4L), 48L, "args_vec"),
                     listOf("tailcall", "rt_w2p_task_fresh_arena", "th")
                 )
             ),
@@ -516,8 +492,8 @@ private fun xaAirRtW2pPoolG3(): Any? {
             ),
             listOf("cur_msg", "val", "msg")
         ),
-        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 63392L)), 0L, 0L),
-        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 504L)), 0L, 0L),
+        listOf("\$x45", listOf("+", "tc", 63392L), 0L, 0L),
+        listOf("\$x45", listOf("+", "tc", 504L), 0L, 0L),
         listOf(
             "\$x11",
             listOf("==", "sv", 0L),
@@ -528,44 +504,38 @@ private fun xaAirRtW2pPoolG3(): Any? {
             listOf("ret")
         ),
         listOf(
-            "store",
-            "i64",
-            listOf("i64->ptr", listOf("+", "tc", 344L)),
+            "\$x45",
+            listOf("+", "tc", 344L),
             0L,
             listOf("load", "i64", listOf("i64->ptr", "sv"), 0L)
         ),
         listOf(
-            "store",
-            "i64",
-            listOf("i64->ptr", listOf("+", "tc", 352L)),
+            "\$x45",
+            listOf("+", "tc", 352L),
             0L,
             listOf("load", "i64", listOf("i64->ptr", "sv"), 8L)
         ),
         listOf(
-            "store",
-            "i64",
-            listOf("i64->ptr", listOf("+", "tc", 360L)),
+            "\$x45",
+            listOf("+", "tc", 360L),
             0L,
             listOf("load", "i64", listOf("i64->ptr", "sv"), 16L)
         ),
         listOf(
-            "store",
-            "i64",
-            listOf("i64->ptr", listOf("+", "tc", 376L)),
+            "\$x45",
+            listOf("+", "tc", 376L),
             0L,
             listOf("load", "i64", listOf("i64->ptr", "sv"), 24L)
         ),
         listOf(
-            "store",
-            "i64",
-            listOf("i64->ptr", listOf("+", "tc", 384L)),
+            "\$x45",
+            listOf("+", "tc", 384L),
             0L,
             listOf("load", "i64", listOf("i64->ptr", "sv"), 32L)
         ),
         listOf(
-            "store",
-            "i64",
-            listOf("i64->ptr", listOf("+", "tc", 392L)),
+            "\$x45",
+            listOf("+", "tc", 392L),
             0L,
             listOf("load", "i64", listOf("i64->ptr", "sv"), 40L)
         ),
@@ -658,7 +628,7 @@ private fun xaAirRtW2pPoolG3(): Any? {
                                         listOf("sys-void", "futex", listOf("sym-addr", "rt_pool_l0_done"), 128L, "d", 0L, 0L, 0L)
                                     )
                                 ),
-                                listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_l0_job")), 0L, 0L),
+                                listOf("\$x48", listOf("sym-addr", "rt_pool_l0_job"), 0L, 0L),
                                 listOf(
                                     "\$x9",
                                     listOf("out_a", listOf("\$x6", "j0", 40L), "mbytes", listOf("\$x6", "j0", 48L), "k", 0L),
@@ -749,21 +719,20 @@ private fun xaAirRtW2pPoolG3(): Any? {
                 listOf(listOf("node", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 400L)), 0L))),
                 listOf("if", listOf("==", "node", 0L), listOf("break")),
                 listOf(
-                    "store",
-                    "i64",
-                    listOf("i64->ptr", listOf("+", "tc", 400L)),
+                    "\$x45",
+                    listOf("+", "tc", 400L),
                     0L,
                     listOf("load", "i64", listOf("i64->ptr", listOf("+", "node", 33554424L)), 0L)
                 ),
                 listOf("sys-void", "munmap", "node", 33554432L)
             )
         ),
-        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 280L)), 0L, 0L),
-        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 288L)), 0L, 0L),
-        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 296L)), 0L, 0L),
-        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 304L)), 0L, 0L),
-        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 480L)), 0L, 0L),
-        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 488L)), 0L, 0L),
+        listOf("\$x45", listOf("+", "tc", 280L), 0L, 0L),
+        listOf("\$x45", listOf("+", "tc", 288L), 0L, 0L),
+        listOf("\$x45", listOf("+", "tc", 296L), 0L, 0L),
+        listOf("\$x45", listOf("+", "tc", 304L), 0L, 0L),
+        listOf("\$x45", listOf("+", "tc", 480L), 0L, 0L),
+        listOf("\$x45", listOf("+", "tc", 488L), 0L, 0L),
         listOf(
             "let",
             listOf(listOf("sblim", "i64", listOf("tc-load", "sb-stack-limit"))),
@@ -819,14 +788,8 @@ private fun xaAirRtW2pPoolG4(): Any? {
                 40L,
                 listOf("\$x6", listOf("+", "tc0", 392L), 0L)
             ),
-            listOf("store", "i64", listOf("i64->ptr", "act"), 96L, listOf("ptr->i64", "sv")),
-            listOf(
-                "store",
-                "i64",
-                listOf("i64->ptr", listOf("+", "tc0", 63392L)),
-                0L,
-                listOf("sym-addr", "rt_w2p_actor_catch")
-            ),
+            listOf("\$x45", "act", 96L, listOf("ptr->i64", "sv")),
+            listOf("\$x45", listOf("+", "tc0", 63392L), 0L, listOf("sym-addr", "rt_w2p_actor_catch")),
             listOf("tc-store", "sandbox", 0L),
             listOf(
                 "let*",
@@ -834,7 +797,7 @@ private fun xaAirRtW2pPoolG4(): Any? {
                     listOf("fn", "val", listOf("load", "val", listOf("i64->ptr", "act"), 80L)),
                     listOf("amsg", "i64", listOf("load", "i64", listOf("i64->ptr", "act"), 88L))
                 ),
-                listOf("store", "val", listOf("i64->ptr", "act"), 80L, listOf(null)),
+                listOf("\$x50", "act", 80L, listOf(null)),
                 listOf(
                     "let",
                     listOf(listOf("args", "val", listOf(null))),
@@ -845,7 +808,7 @@ private fun xaAirRtW2pPoolG4(): Any? {
                             "let-mv",
                             listOf(listOf("dec", "val"), listOf("ok", "i64")),
                             listOf("call", "rt_wire_decode", "amsg"),
-                            listOf("store", "i64", listOf("i64->ptr", "act"), 88L, 0L),
+                            listOf("\$x45", "act", 88L, 0L),
                             listOf("call-void", "rt_w2p_msg_free", "amsg"),
                             listOf("if", listOf("!=", "ok", 0L), listOf("set!", "args", "dec"))
                         )
@@ -856,8 +819,8 @@ private fun xaAirRtW2pPoolG4(): Any? {
                         listOf(
                             "\$x8",
                             listOf("tc1", listOf("tc-load", "base"), "act1", listOf("\$x6", listOf("+", "tc1", 264L), 0L)),
-                            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc1", 63392L)), 0L, 0L),
-                            listOf("\$x12", "act1", listOf("store", "i64", listOf("i64->ptr", "act1"), 96L, 0L)),
+                            listOf("\$x45", listOf("+", "tc1", 63392L), 0L, 0L),
+                            listOf("\$x12", "act1", listOf("\$x45", "act1", 96L, 0L)),
                             listOf("call-void", "rt_w2p_actor_reclaim_heap", "tc1")
                         ),
                         listOf("ret", listOf(null))
@@ -1596,12 +1559,12 @@ private fun xaAirRtW2pPoolG5(): Any? {
                                     72L,
                                     listOf("+", "sc", 80L)
                                 ),
-                                listOf("store", "i64", listOf("i64->ptr", listOf("+", "sc", 2128L)), 0L, 0L),
-                                listOf("store", "i64", listOf("i64->ptr", listOf("+", "sc", 2136L)), 0L, 0L),
-                                listOf("store", "i64", listOf("i64->ptr", listOf("+", "sc", 2144L)), 0L, 0L),
-                                listOf("store", "i64", listOf("i64->ptr", listOf("+", "sc", 2152L)), 0L, 0L),
-                                listOf("store", "i64", listOf("i64->ptr", listOf("+", "sc", 2672L)), 0L, 0L),
-                                listOf("store", "i64", listOf("i64->ptr", listOf("+", "sc", 2680L)), 0L, 0L),
+                                listOf("\$x45", listOf("+", "sc", 2128L), 0L, 0L),
+                                listOf("\$x45", listOf("+", "sc", 2136L), 0L, 0L),
+                                listOf("\$x45", listOf("+", "sc", 2144L), 0L, 0L),
+                                listOf("\$x45", listOf("+", "sc", 2152L), 0L, 0L),
+                                listOf("\$x45", listOf("+", "sc", 2672L), 0L, 0L),
+                                listOf("\$x45", listOf("+", "sc", 2680L), 0L, 0L),
                                 listOf("ret", "sc")
                             )
                         )
@@ -1635,7 +1598,7 @@ private fun xaAirRtW2pPoolG6(): Any? {
                     listOf(
                         "progn",
                         listOf("\$x3", "sc", 56L, 0L, 64L, 0L),
-                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69992L)), 0L, 0L)
+                        listOf("\$x45", listOf("+", "tc", 69992L), 0L, 0L)
                     )
                 ),
                 listOf(
@@ -1648,7 +1611,7 @@ private fun xaAirRtW2pPoolG6(): Any? {
                     )
                 ),
                 listOf("\$x3", "sc", 104L, 0L, 112L, 0L, 120L, 0L, 128L, 0L, 136L, 0L, 144L, 0L),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73768L)), 0L, 0L)
+                listOf("\$x45", listOf("+", "tc", 73768L), 0L, 0L)
             ),
             listOf(
                 "\$x9",
@@ -1853,32 +1816,32 @@ private fun xaAirRtW2pPoolG7S1(): Any? {
             listOf("tc-store", "arena-epoch", 0L),
             listOf("tc-store", "non-main", 2L),
             listOf("tc-store", "sandbox", 0L),
-            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69632L)), 0L, "save_buf"),
-            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 432L)), 0L, 0L),
-            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69648L)), 0L, 0L),
-            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69696L)), 0L, 0L),
-            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69704L)), 0L, 0L),
-            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69712L)), 0L, 0L),
+            listOf("\$x45", listOf("+", "tc", 69632L), 0L, "save_buf"),
+            listOf("\$x45", listOf("+", "tc", 432L), 0L, 0L),
+            listOf("\$x45", listOf("+", "tc", 69648L), 0L, 0L),
+            listOf("\$x45", listOf("+", "tc", 69696L), 0L, 0L),
+            listOf("\$x45", listOf("+", "tc", 69704L), 0L, 0L),
+            listOf("\$x45", listOf("+", "tc", 69712L), 0L, 0L),
             listOf(
                 "progn",
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69992L)), 0L, 0L),
+                listOf("\$x45", listOf("+", "tc", 69992L), 0L, 0L),
                 listOf("tc-store", "gc-bytes-live", 0L)
             ),
-            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69720L)), 0L, 0L),
-            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69752L)), 0L, 0L),
-            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69760L)), 0L, 0L),
-            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69768L)), 0L, 0L),
-            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69776L)), 0L, 0L),
-            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69784L)), 0L, 0L),
-            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69792L)), 0L, 0L),
-            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73768L)), 0L, 0L),
+            listOf("\$x45", listOf("+", "tc", 69720L), 0L, 0L),
+            listOf("\$x45", listOf("+", "tc", 69752L), 0L, 0L),
+            listOf("\$x45", listOf("+", "tc", 69760L), 0L, 0L),
+            listOf("\$x45", listOf("+", "tc", 69768L), 0L, 0L),
+            listOf("\$x45", listOf("+", "tc", 69776L), 0L, 0L),
+            listOf("\$x45", listOf("+", "tc", 69784L), 0L, 0L),
+            listOf("\$x45", listOf("+", "tc", 69792L), 0L, 0L),
+            listOf("\$x45", listOf("+", "tc", 73768L), 0L, 0L),
             listOf(
                 "impl",
                 listOf(
                     "apple",
-                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73776L)), 0L, 0L),
-                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73784L)), 0L, 0L),
-                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73792L)), 0L, 0L)
+                    listOf("\$x45", listOf("+", "tc", 73776L), 0L, 0L),
+                    listOf("\$x45", listOf("+", "tc", 73784L), 0L, 0L),
+                    listOf("\$x45", listOf("+", "tc", 73792L), 0L, 0L)
                 )
             ),
             listOf("tc-store", "catch-top", 0L),
@@ -1962,304 +1925,208 @@ private fun xaAirRtW2pPoolG7(): Any? {
 
 // Compact Wave 2 parallel work-stealing pool routines (part 8).
 private fun xaAirRtW2pPoolG8(): Any? {
-    return listOf(listOf("routine", "rt_w2p_pool_exit_steal", listOf(listOf("save_buf", "i64")), "->", null, listOf("attrs", "noguard"), listOf(
-        "let*",
+    return listOf(
         listOf(
-            listOf("sb", "ptr", listOf("i64->ptr", "save_buf")),
-            listOf("sc", "i64", listOf("load", "i64", "sb", 200L)),
-            listOf("scp", "ptr", listOf("i64->ptr", "sc")),
-            listOf("tc", "i64", listOf("tc-load", "base"))
-        ),
-        listOf(
-            "if",
-            listOf("!=", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 69648L)), 0L), 0L),
-            listOf("call-void", "rt_w2p_sbin_release_all", 1L),
+            "routine",
+            "rt_w2p_pool_exit_steal",
+            listOf(listOf("save_buf", "i64")),
+            "->",
+            null,
+            listOf("attrs", "noguard"),
             listOf(
-                "progn",
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69704L)), 0L, 0L),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69712L)), 0L, 0L),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69992L)), 0L, 0L)
-            )
-        ),
-        listOf(
-            "\$x11",
-            listOf("!=", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 69720L)), 0L), 0L),
-            listOf("call-void", "rt_w1s_fut_weak_release_all", "tc", 0L),
-            listOf("call-void", "rt_w2p_fut_drain_dead", "tc"),
-            listOf("call-void", "rt_w1s_fut_weak_unmap_tab", "tc")
-        ),
-        listOf(
-            "\$x3",
-            "scp",
-            0L,
-            listOf("tc-load", "nursery-start"),
-            8L,
-            listOf("tc-load", "nursery-end"),
-            16L,
-            listOf("tc-load", "nursery-size"),
-            24L,
-            listOf("tc-load", "old-start"),
-            32L,
-            listOf("tc-load", "old-end"),
-            40L,
-            listOf("tc-load", "old-start"),
-            48L,
-            listOf("tc-load", "remset-buf"),
-            56L,
-            listOf("tc-load", "remset-cap"),
-            64L,
-            listOf("tc-load", "semi-size")
-        ),
-        listOf(
-            "\$x9",
-            listOf("sa", listOf("tc-load", "old-alt-start"), "se", listOf("tc-load", "old-alt-end")),
-            listOf(
-                "if",
+                "let*",
                 listOf(
-                    "and",
-                    listOf("!=", "sa", 0L),
-                    listOf("u>", "se", "sa"),
-                    listOf("!=", "sa", listOf("tc-load", "nursery-start")),
-                    listOf("!=", "sa", listOf("tc-load", "old-start"))
+                    listOf("sb", "ptr", listOf("i64->ptr", "save_buf")),
+                    listOf("sc", "i64", listOf("load", "i64", "sb", 200L)),
+                    listOf("scp", "ptr", listOf("i64->ptr", "sc")),
+                    listOf("tc", "i64", listOf("tc-load", "base"))
                 ),
-                listOf("sys-void", "munmap", "sa", listOf("-", "se", "sa"))
-            )
-        ),
-        listOf("hp-set", listOf("load", "i64", "sb", 0L)),
-        listOf("hl-set", listOf("load", "i64", "sb", 8L)),
-        listOf("tc-store", "nursery-start", listOf("load", "i64", "sb", 16L)),
-        listOf("tc-store", "nursery-end", listOf("load", "i64", "sb", 24L)),
-        listOf("tc-store", "nursery-size", listOf("load", "i64", "sb", 32L)),
-        listOf("tc-store", "old-start", listOf("load", "i64", "sb", 40L)),
-        listOf("tc-store", "old-end", listOf("load", "i64", "sb", 48L)),
-        listOf("tc-store", "old-bump", listOf("load", "i64", "sb", 56L)),
-        listOf("tc-store", "old-alt-start", listOf("load", "i64", "sb", 64L)),
-        listOf("tc-store", "old-alt-end", listOf("load", "i64", "sb", 72L)),
-        listOf("tc-store", "semi-size", listOf("load", "i64", "sb", 80L)),
-        listOf("tc-store", "remset-buf", listOf("load", "i64", "sb", 88L)),
-        listOf("tc-store", "remset-count", listOf("load", "i64", "sb", 96L)),
-        listOf("tc-store", "remset-cap", listOf("load", "i64", "sb", 104L)),
-        listOf("tc-store", "arena-base", listOf("load", "i64", "sb", 112L)),
-        listOf("tc-store", "arena-epoch", listOf("load", "i64", "sb", 2384L)),
-        listOf(
-            "\$x9",
-            listOf("ad", listOf("load", "i64", "sb", 120L)),
-            listOf("tc-store", "arena-depth", "ad"),
-            listOf(
-                "if",
-                listOf(">", "ad", 0L),
+                listOf(
+                    "if",
+                    listOf("!=", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 69648L)), 0L), 0L),
+                    listOf("call-void", "rt_w2p_sbin_release_all", 1L),
+                    listOf(
+                        "progn",
+                        listOf("\$x45", listOf("+", "tc", 69704L), 0L, 0L),
+                        listOf("\$x45", listOf("+", "tc", 69712L), 0L, 0L),
+                        listOf("\$x45", listOf("+", "tc", 69992L), 0L, 0L)
+                    )
+                ),
+                listOf(
+                    "\$x11",
+                    listOf("!=", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 69720L)), 0L), 0L),
+                    listOf("call-void", "rt_w1s_fut_weak_release_all", "tc", 0L),
+                    listOf("call-void", "rt_w2p_fut_drain_dead", "tc"),
+                    listOf("call-void", "rt_w1s_fut_weak_unmap_tab", "tc")
+                ),
+                listOf(
+                    "\$x3",
+                    "scp",
+                    0L,
+                    listOf("tc-load", "nursery-start"),
+                    8L,
+                    listOf("tc-load", "nursery-end"),
+                    16L,
+                    listOf("tc-load", "nursery-size"),
+                    24L,
+                    listOf("tc-load", "old-start"),
+                    32L,
+                    listOf("tc-load", "old-end"),
+                    40L,
+                    listOf("tc-load", "old-start"),
+                    48L,
+                    listOf("tc-load", "remset-buf"),
+                    56L,
+                    listOf("tc-load", "remset-cap"),
+                    64L,
+                    listOf("tc-load", "semi-size")
+                ),
                 listOf(
                     "\$x9",
-                    listOf("cad", listOf("if", listOf(">", "ad", 64L), 64L, "ad")),
-                    listOf(
-                        "memcpy",
-                        listOf("i64->ptr", listOf("+", "tc", 63424L)),
-                        listOf("i64->ptr", listOf("+", "save_buf", 256L)),
-                        listOf("shl", "cad", 5L)
-                    ),
+                    listOf("sa", listOf("tc-load", "old-alt-start"), "se", listOf("tc-load", "old-alt-end")),
                     listOf(
                         "if",
-                        listOf(">", "cad", 1L),
                         listOf(
-                            "memcpy",
-                            listOf("i64->ptr", listOf("+", "tc", 72192L)),
-                            listOf("i64->ptr", listOf("+", "save_buf", 2392L)),
-                            listOf("shl", "cad", 3L)
+                            "and",
+                            listOf("!=", "sa", 0L),
+                            listOf("u>", "se", "sa"),
+                            listOf("!=", "sa", listOf("tc-load", "nursery-start")),
+                            listOf("!=", "sa", listOf("tc-load", "old-start"))
+                        ),
+                        listOf("sys-void", "munmap", "sa", listOf("-", "se", "sa"))
+                    )
+                ),
+                listOf("hp-set", listOf("load", "i64", "sb", 0L)),
+                listOf("hl-set", listOf("load", "i64", "sb", 8L)),
+                listOf("tc-store", "nursery-start", listOf("load", "i64", "sb", 16L)),
+                listOf("tc-store", "nursery-end", listOf("load", "i64", "sb", 24L)),
+                listOf("tc-store", "nursery-size", listOf("load", "i64", "sb", 32L)),
+                listOf("tc-store", "old-start", listOf("load", "i64", "sb", 40L)),
+                listOf("tc-store", "old-end", listOf("load", "i64", "sb", 48L)),
+                listOf("tc-store", "old-bump", listOf("load", "i64", "sb", 56L)),
+                listOf("tc-store", "old-alt-start", listOf("load", "i64", "sb", 64L)),
+                listOf("tc-store", "old-alt-end", listOf("load", "i64", "sb", 72L)),
+                listOf("tc-store", "semi-size", listOf("load", "i64", "sb", 80L)),
+                listOf("tc-store", "remset-buf", listOf("load", "i64", "sb", 88L)),
+                listOf("tc-store", "remset-count", listOf("load", "i64", "sb", 96L)),
+                listOf("tc-store", "remset-cap", listOf("load", "i64", "sb", 104L)),
+                listOf("tc-store", "arena-base", listOf("load", "i64", "sb", 112L)),
+                listOf("tc-store", "arena-epoch", listOf("load", "i64", "sb", 2384L)),
+                listOf(
+                    "\$x9",
+                    listOf("ad", listOf("load", "i64", "sb", 120L)),
+                    listOf("tc-store", "arena-depth", "ad"),
+                    listOf(
+                        "if",
+                        listOf(">", "ad", 0L),
+                        listOf(
+                            "\$x9",
+                            listOf("cad", listOf("if", listOf(">", "ad", 64L), 64L, "ad")),
+                            listOf(
+                                "memcpy",
+                                listOf("i64->ptr", listOf("+", "tc", 63424L)),
+                                listOf("i64->ptr", listOf("+", "save_buf", 256L)),
+                                listOf("shl", "cad", 5L)
+                            ),
+                            listOf(
+                                "if",
+                                listOf(">", "cad", 1L),
+                                listOf(
+                                    "memcpy",
+                                    listOf("i64->ptr", listOf("+", "tc", 72192L)),
+                                    listOf("i64->ptr", listOf("+", "save_buf", 2392L)),
+                                    listOf("shl", "cad", 3L)
+                                )
+                            )
                         )
+                    )
+                ),
+                listOf("tc-store", "non-main", listOf("load", "i64", "sb", 128L)),
+                listOf("tc-store", "mv-roots", 0L, listOf("load", "val", "sb", 136L)),
+                listOf("tc-store", "mv-roots", 1L, listOf("load", "val", "sb", 144L)),
+                listOf("tc-store", "mv-roots", 2L, listOf("load", "val", "sb", 152L)),
+                listOf("tc-store", "mv-roots", 3L, listOf("load", "val", "sb", 160L)),
+                listOf("tc-store", "root-stash", listOf("load", "val", "sb", 168L)),
+                listOf("tc-store", "catch-top", listOf("load", "i64", "sb", 176L)),
+                listOf("tc-store", "mv-count", listOf("load", "i64", "sb", 184L)),
+                listOf("tc-store", "mv-marker", listOf("load", "i64", "sb", 192L)),
+                listOf("tc-store", "sandbox", listOf("load", "i64", "sb", 208L)),
+                listOf("tc-store", "sb-stack-limit", listOf("load", "i64", "sb", 216L)),
+                listOf("\$x45", listOf("+", "tc", 69632L), 0L, listOf("load", "i64", "sb", 224L)),
+                listOf("\$x45", listOf("+", "tc", 432L), 0L, listOf("load", "i64", "sb", 232L)),
+                listOf("\$x45", listOf("+", "tc", 69648L), 0L, listOf("load", "i64", "sb", 240L)),
+                listOf("\$x45", listOf("+", "tc", 69696L), 0L, listOf("load", "i64", "sb", 248L)),
+                listOf("\$x45", listOf("+", "tc", 69704L), 0L, listOf("load", "i64", "sb", 2304L)),
+                listOf("\$x45", listOf("+", "tc", 69712L), 0L, listOf("load", "i64", "sb", 2312L)),
+                listOf("\$x45", listOf("+", "tc", 69720L), 0L, listOf("load", "i64", "sb", 2320L)),
+                listOf("\$x45", listOf("+", "tc", 69752L), 0L, listOf("load", "i64", "sb", 2328L)),
+                listOf("\$x45", listOf("+", "tc", 69760L), 0L, listOf("load", "i64", "sb", 2336L)),
+                listOf("\$x45", listOf("+", "tc", 69768L), 0L, listOf("load", "i64", "sb", 2344L)),
+                listOf("\$x45", listOf("+", "tc", 69776L), 0L, listOf("load", "i64", "sb", 2352L)),
+                listOf("\$x45", listOf("+", "tc", 69784L), 0L, listOf("load", "i64", "sb", 2360L)),
+                listOf("\$x45", listOf("+", "tc", 69792L), 0L, listOf("load", "i64", "sb", 2368L)),
+                listOf("\$x45", listOf("+", "tc", 73768L), 0L, listOf("load", "i64", "sb", 2904L)),
+                listOf(
+                    "progn",
+                    listOf("tc-store", "gc-bytes-live", listOf("load", "i64", "sb", 2936L)),
+                    listOf("\$x45", listOf("+", "tc", 69992L), 0L, listOf("load", "i64", "sb", 2944L))
+                ),
+                listOf(
+                    "impl",
+                    listOf(
+                        "apple",
+                        listOf("\$x45", listOf("+", "tc", 73776L), 0L, listOf("load", "i64", "sb", 2912L)),
+                        listOf("\$x45", listOf("+", "tc", 73784L), 0L, listOf("load", "i64", "sb", 2920L)),
+                        listOf("\$x45", listOf("+", "tc", 73792L), 0L, listOf("load", "i64", "sb", 2928L))
                     )
                 )
             )
         ),
-        listOf("tc-store", "non-main", listOf("load", "i64", "sb", 128L)),
-        listOf("tc-store", "mv-roots", 0L, listOf("load", "val", "sb", 136L)),
-        listOf("tc-store", "mv-roots", 1L, listOf("load", "val", "sb", 144L)),
-        listOf("tc-store", "mv-roots", 2L, listOf("load", "val", "sb", 152L)),
-        listOf("tc-store", "mv-roots", 3L, listOf("load", "val", "sb", 160L)),
-        listOf("tc-store", "root-stash", listOf("load", "val", "sb", 168L)),
-        listOf("tc-store", "catch-top", listOf("load", "i64", "sb", 176L)),
-        listOf("tc-store", "mv-count", listOf("load", "i64", "sb", 184L)),
-        listOf("tc-store", "mv-marker", listOf("load", "i64", "sb", 192L)),
-        listOf("tc-store", "sandbox", listOf("load", "i64", "sb", 208L)),
-        listOf("tc-store", "sb-stack-limit", listOf("load", "i64", "sb", 216L)),
         listOf(
-            "store",
-            "i64",
-            listOf("i64->ptr", listOf("+", "tc", 69632L)),
-            0L,
-            listOf("load", "i64", "sb", 224L)
-        ),
-        listOf(
-            "store",
-            "i64",
-            listOf("i64->ptr", listOf("+", "tc", 432L)),
-            0L,
-            listOf("load", "i64", "sb", 232L)
-        ),
-        listOf(
-            "store",
-            "i64",
-            listOf("i64->ptr", listOf("+", "tc", 69648L)),
-            0L,
-            listOf("load", "i64", "sb", 240L)
-        ),
-        listOf(
-            "store",
-            "i64",
-            listOf("i64->ptr", listOf("+", "tc", 69696L)),
-            0L,
-            listOf("load", "i64", "sb", 248L)
-        ),
-        listOf(
-            "store",
-            "i64",
-            listOf("i64->ptr", listOf("+", "tc", 69704L)),
-            0L,
-            listOf("load", "i64", "sb", 2304L)
-        ),
-        listOf(
-            "store",
-            "i64",
-            listOf("i64->ptr", listOf("+", "tc", 69712L)),
-            0L,
-            listOf("load", "i64", "sb", 2312L)
-        ),
-        listOf(
-            "store",
-            "i64",
-            listOf("i64->ptr", listOf("+", "tc", 69720L)),
-            0L,
-            listOf("load", "i64", "sb", 2320L)
-        ),
-        listOf(
-            "store",
-            "i64",
-            listOf("i64->ptr", listOf("+", "tc", 69752L)),
-            0L,
-            listOf("load", "i64", "sb", 2328L)
-        ),
-        listOf(
-            "store",
-            "i64",
-            listOf("i64->ptr", listOf("+", "tc", 69760L)),
-            0L,
-            listOf("load", "i64", "sb", 2336L)
-        ),
-        listOf(
-            "store",
-            "i64",
-            listOf("i64->ptr", listOf("+", "tc", 69768L)),
-            0L,
-            listOf("load", "i64", "sb", 2344L)
-        ),
-        listOf(
-            "store",
-            "i64",
-            listOf("i64->ptr", listOf("+", "tc", 69776L)),
-            0L,
-            listOf("load", "i64", "sb", 2352L)
-        ),
-        listOf(
-            "store",
-            "i64",
-            listOf("i64->ptr", listOf("+", "tc", 69784L)),
-            0L,
-            listOf("load", "i64", "sb", 2360L)
-        ),
-        listOf(
-            "store",
-            "i64",
-            listOf("i64->ptr", listOf("+", "tc", 69792L)),
-            0L,
-            listOf("load", "i64", "sb", 2368L)
-        ),
-        listOf(
-            "store",
-            "i64",
-            listOf("i64->ptr", listOf("+", "tc", 73768L)),
-            0L,
-            listOf("load", "i64", "sb", 2904L)
-        ),
-        listOf(
-            "progn",
-            listOf("tc-store", "gc-bytes-live", listOf("load", "i64", "sb", 2936L)),
+            "routine",
+            "rt_w2p_pool_enc_out",
+            listOf(listOf("v", "val")),
+            "->",
+            listOf("i64"),
             listOf(
-                "store",
-                "i64",
-                listOf("i64->ptr", listOf("+", "tc", 69992L)),
-                0L,
-                listOf("load", "i64", "sb", 2944L)
-            )
-        ),
-        listOf(
-            "impl",
-            listOf(
-                "apple",
+                "let",
+                listOf(listOf("w", "i64", listOf("val->i64", "v"))),
                 listOf(
-                    "store",
-                    "i64",
-                    listOf("i64->ptr", listOf("+", "tc", 73776L)),
-                    0L,
-                    listOf("load", "i64", "sb", 2912L)
+                    "if",
+                    listOf("or", listOf("==", listOf("and", "w", 7L), 0L), listOf("==", "w", 7L)),
+                    listOf("ret", "w")
                 ),
                 listOf(
-                    "store",
-                    "i64",
-                    listOf("i64->ptr", listOf("+", "tc", 73784L)),
-                    0L,
-                    listOf("load", "i64", "sb", 2920L)
-                ),
-                listOf(
-                    "store",
-                    "i64",
-                    listOf("i64->ptr", listOf("+", "tc", 73792L)),
-                    0L,
-                    listOf("load", "i64", "sb", 2928L)
+                    "let-mv",
+                    listOf(listOf("m", "i64"), listOf("st", "i64")),
+                    listOf("call", "rt_w2p_xfer_pack", "v"),
+                    listOf("if", listOf("==", "m", 0L), listOf("call-void", "rt_w2p_xfer_raise", "st")),
+                    listOf("ret", listOf("or", "m", 1L))
                 )
             )
-        )
-    )), listOf(
-        "routine",
-        "rt_w2p_pool_enc_out",
-        listOf(listOf("v", "val")),
-        "->",
-        listOf("i64"),
-        listOf(
-            "let",
-            listOf(listOf("w", "i64", listOf("val->i64", "v"))),
-            listOf(
-                "if",
-                listOf("or", listOf("==", listOf("and", "w", 7L), 0L), listOf("==", "w", 7L)),
-                listOf("ret", "w")
-            ),
-            listOf(
-                "let-mv",
-                listOf(listOf("m", "i64"), listOf("st", "i64")),
-                listOf("call", "rt_w2p_xfer_pack", "v"),
-                listOf("if", listOf("==", "m", 0L), listOf("call-void", "rt_w2p_xfer_raise", "st")),
-                listOf("ret", listOf("or", "m", 1L))
-            )
-        )
-    ), listOf(
-        "routine",
-        "rt_w2p_pool_dec_out",
-        listOf(listOf("\$x7", "enc", "keep")),
-        "->",
-        listOf("val"),
-        listOf(
-            "\$x14",
-            listOf("or", listOf("==", listOf("and", "enc", 7L), 0L), listOf("==", "enc", 7L)),
-            listOf("i64->val", "enc")
         ),
         listOf(
-            "let*",
+            "routine",
+            "rt_w2p_pool_dec_out",
+            listOf(listOf("\$x7", "enc", "keep")),
+            "->",
+            listOf("val"),
             listOf(
-                listOf("msg", "i64", listOf("and", "enc", -8L)),
-                listOf("v", "val", listOf("call", "rt_w2p_xfer_unpack", "msg"))
+                "\$x14",
+                listOf("or", listOf("==", listOf("and", "enc", 7L), 0L), listOf("==", "enc", 7L)),
+                listOf("i64->val", "enc")
             ),
-            listOf("\$x13", "keep", listOf("call-void", "rt_w2p_msg_free", "msg")),
-            listOf("ret", "v")
+            listOf(
+                "let*",
+                listOf(
+                    listOf("msg", "i64", listOf("and", "enc", -8L)),
+                    listOf("v", "val", listOf("call", "rt_w2p_xfer_unpack", "msg"))
+                ),
+                listOf("\$x13", "keep", listOf("call-void", "rt_w2p_msg_free", "msg")),
+                listOf("ret", "v")
+            )
         )
-    ))
+    )
 }
 
 // Compact Wave 2 parallel work-stealing pool routines (part 9).
@@ -2341,12 +2208,12 @@ private fun xaAirRtW2pPoolG9(): Any? {
                     listOf(
                         "\$x9",
                         listOf("one", listOf("ptr->i64", listOf("alloca", 8L)), "tcr", listOf("tc-load", "base")),
-                        listOf("store", "i64", listOf("i64->ptr", "one"), 0L, "err_enc"),
-                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tcr", 69656L)), 0L, 0L),
-                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tcr", 69664L)), 0L, 0L),
-                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tcr", 69672L)), 0L, "one"),
-                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tcr", 69680L)), 0L, 1L),
-                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tcr", 69688L)), 0L, 0L)
+                        listOf("\$x45", "one", 0L, "err_enc"),
+                        listOf("\$x45", listOf("+", "tcr", 69656L), 0L, 0L),
+                        listOf("\$x45", listOf("+", "tcr", 69664L), 0L, 0L),
+                        listOf("\$x45", listOf("+", "tcr", 69672L), 0L, "one"),
+                        listOf("\$x45", listOf("+", "tcr", 69680L), 0L, 1L),
+                        listOf("\$x45", listOf("+", "tcr", 69688L), 0L, 0L)
                     ),
                     listOf(
                         "let*",
@@ -2405,12 +2272,12 @@ private fun xaAirRtW2pPoolG9(): Any? {
                 listOf(
                     "\$x9",
                     listOf("one", listOf("ptr->i64", listOf("alloca", 8L)), "tcr", listOf("tc-load", "base")),
-                    listOf("store", "i64", listOf("i64->ptr", "one"), 0L, "err_enc"),
-                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tcr", 69656L)), 0L, 0L),
-                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tcr", 69664L)), 0L, 0L),
-                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tcr", 69672L)), 0L, "one"),
-                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tcr", 69680L)), 0L, 1L),
-                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tcr", 69688L)), 0L, 0L)
+                    listOf("\$x45", "one", 0L, "err_enc"),
+                    listOf("\$x45", listOf("+", "tcr", 69656L), 0L, 0L),
+                    listOf("\$x45", listOf("+", "tcr", 69664L), 0L, 0L),
+                    listOf("\$x45", listOf("+", "tcr", 69672L), 0L, "one"),
+                    listOf("\$x45", listOf("+", "tcr", 69680L), 0L, 1L),
+                    listOf("\$x45", listOf("+", "tcr", 69688L), 0L, 0L)
                 ),
                 listOf(
                     "let*",
@@ -2430,11 +2297,11 @@ private fun xaAirRtW2pPoolG9(): Any? {
             listOf(
                 "let",
                 listOf(listOf("tc", "i64", listOf("tc-load", "base"))),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69656L)), 0L, 0L),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69664L)), 0L, 0L),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69672L)), 0L, 0L),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69680L)), 0L, 0L),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69688L)), 0L, 0L),
+                listOf("\$x45", listOf("+", "tc", 69656L), 0L, 0L),
+                listOf("\$x45", listOf("+", "tc", 69664L), 0L, 0L),
+                listOf("\$x45", listOf("+", "tc", 69672L), 0L, 0L),
+                listOf("\$x45", listOf("+", "tc", 69680L), 0L, 0L),
+                listOf("\$x45", listOf("+", "tc", 69688L), 0L, 0L),
                 listOf("ret", 0L)
             )
         ),
@@ -2549,13 +2416,7 @@ private fun xaAirRtW2pPoolG9(): Any? {
                         listOf("set!", "enc", "e")
                     )
                 ),
-                listOf(
-                    "store",
-                    "i64",
-                    listOf("i64->ptr", listOf("-", listOf("val->i64", "enc_box"), 5L)),
-                    16L,
-                    "enc"
-                ),
+                listOf("\$x45", listOf("-", listOf("val->i64", "enc_box"), 5L), 16L, "enc"),
                 listOf("ret", listOf("true"))
             )
         ),
@@ -2646,265 +2507,208 @@ private fun xaAirRtW2pPoolG9(): Any? {
 
 // Compact Wave 2 parallel work-stealing pool routines (part 10).
 private fun xaAirRtW2pPoolG10(): Any? {
-    return listOf(listOf("routine", "rt_pool_exec_task", listOf(listOf("\$x7", "job", "idx")), "->", null, listOf(
-        "let*",
-        listOf(
-            listOf("jp", "ptr", listOf("i64->ptr", "job")),
-            listOf(
-                "\$x2",
-                "kind",
-                listOf("load", "i64", "jp", 0L),
-                "in_a",
-                listOf("load", "i64", "jp", 32L)
-            ),
-            listOf("wclo", "val", listOf(null))
-        ),
-        listOf(
-            "if",
-            listOf("==", "kind", 5L),
-            listOf(
-                "\$x9",
-                listOf("msg", listOf("loadx", "i64", listOf("i64->ptr", "in_a"), "idx", 8L, 0L)),
-                listOf(
-                    "\$x12",
-                    "msg",
-                    listOf(
-                        "\$x9",
-                        listOf(
-                            "dst",
-                            listOf("loadx", "i64", listOf("i64->ptr", listOf("load", "i64", "jp", 40L)), "idx", 8L, 0L),
-                            "n",
-                            listOf("load", "i64", listOf("i64->ptr", "msg"), 32L)
-                        ),
-                        listOf("memcpy", listOf("i64->ptr", "dst"), listOf("i64->ptr", listOf("+", "msg", 48L)), "n"),
-                        listOf("call", "rt_w2p_xf_reloc_range", "dst", "n")
-                    )
-                ),
-                listOf("ret")
-            )
-        ),
-        listOf(
-            "\$x13",
-            "kind",
-            listOf(
-                "let",
-                listOf(
-                    listOf("fn", "val", listOf("load", "val", "jp", 56L)),
-                    listOf("el", "val", listOf("loadx", "val", listOf("i64->ptr", "in_a"), "idx", 8L, 0L))
-                ),
-                listOf(
-                    "set!",
-                    "wclo",
-                    listOf("call", "rt_alloc_clo", listOf("sym-addr", "rt_w2p_apply1_entry"), 0L, 2L, listOf(null))
-                ),
-                listOf(
-                    "store",
-                    "val",
-                    listOf("i64->ptr", listOf("-", listOf("val->i64", "wclo"), 4L)),
-                    40L,
-                    "fn"
-                ),
-                listOf(
-                    "store",
-                    "val",
-                    listOf("i64->ptr", listOf("-", listOf("val->i64", "wclo"), 4L)),
-                    48L,
-                    "el"
-                )
-            ),
-            listOf(
-                "if",
-                listOf("==", "kind", 1L),
-                listOf("set!", "wclo", listOf("loadx", "val", listOf("i64->ptr", "in_a"), "idx", 8L, 0L)),
-                listOf(
-                    "if",
-                    listOf("==", "kind", 3L),
-                    listOf(
-                        "let*",
-                        listOf(
-                            listOf(
-                                "\$x2",
-                                "bounds",
-                                listOf("loadx", "i64", listOf("i64->ptr", "in_a"), "idx", 8L, 0L),
-                                "lo",
-                                listOf("shr", "bounds", 32L),
-                                "hi",
-                                listOf("and", "bounds", 4294967295L)
-                            ),
-                            listOf("fn", "val", listOf("load", "val", "jp", 56L)),
-                            listOf("vv", "val", listOf("load", "val", "jp", 24L))
-                        ),
-                        listOf(
-                            "set!",
-                            "wclo",
-                            listOf(
-                                "call",
-                                "rt_alloc_clo",
-                                listOf("sym-addr", "rt_w2p_pmap_chunk_entry"),
-                                0L,
-                                4L,
-                                listOf(null)
-                            )
-                        ),
-                        listOf(
-                            "store",
-                            "val",
-                            listOf("i64->ptr", listOf("-", listOf("val->i64", "wclo"), 4L)),
-                            40L,
-                            "fn"
-                        ),
-                        listOf(
-                            "store",
-                            "val",
-                            listOf("i64->ptr", listOf("-", listOf("val->i64", "wclo"), 4L)),
-                            48L,
-                            "vv"
-                        ),
-                        listOf(
-                            "store",
-                            "val",
-                            listOf("i64->ptr", listOf("-", listOf("val->i64", "wclo"), 4L)),
-                            56L,
-                            listOf("fix-word", listOf("shl", "lo", 3L))
-                        ),
-                        listOf(
-                            "store",
-                            "val",
-                            listOf("i64->ptr", listOf("-", listOf("val->i64", "wclo"), 4L)),
-                            64L,
-                            listOf("fix-word", listOf("shl", "hi", 3L))
-                        )
-                    ),
-                    listOf(
-                        "let*",
-                        listOf(
-                            listOf(
-                                "\$x2",
-                                "bounds",
-                                listOf("loadx", "i64", listOf("i64->ptr", "in_a"), "idx", 8L, 0L),
-                                "lo",
-                                listOf("shr", "bounds", 32L),
-                                "hi",
-                                listOf("and", "bounds", 4294967295L)
-                            ),
-                            listOf("mfn", "val", listOf("load", "val", "jp", 56L)),
-                            listOf("ctxp", "ptr", listOf("i64->ptr", listOf("load", "i64", "jp", 24L))),
-                            listOf("xs", "val", listOf("load", "val", "ctxp", 0L)),
-                            listOf("comb", "val", listOf("load", "val", "ctxp", 8L)),
-                            listOf("init_v", "val", listOf("load", "val", "ctxp", 16L))
-                        ),
-                        listOf(
-                            "set!",
-                            "wclo",
-                            listOf(
-                                "call",
-                                "rt_alloc_clo",
-                                listOf("sym-addr", "rt_w2p_pfold_chunk_entry"),
-                                0L,
-                                6L,
-                                listOf(null)
-                            )
-                        ),
-                        listOf(
-                            "store",
-                            "val",
-                            listOf("i64->ptr", listOf("-", listOf("val->i64", "wclo"), 4L)),
-                            40L,
-                            "mfn"
-                        ),
-                        listOf(
-                            "store",
-                            "val",
-                            listOf("i64->ptr", listOf("-", listOf("val->i64", "wclo"), 4L)),
-                            48L,
-                            "comb"
-                        ),
-                        listOf(
-                            "store",
-                            "val",
-                            listOf("i64->ptr", listOf("-", listOf("val->i64", "wclo"), 4L)),
-                            56L,
-                            "init_v"
-                        ),
-                        listOf(
-                            "store",
-                            "val",
-                            listOf("i64->ptr", listOf("-", listOf("val->i64", "wclo"), 4L)),
-                            64L,
-                            "xs"
-                        ),
-                        listOf(
-                            "store",
-                            "val",
-                            listOf("i64->ptr", listOf("-", listOf("val->i64", "wclo"), 4L)),
-                            72L,
-                            listOf("fix-word", listOf("shl", "lo", 3L))
-                        ),
-                        listOf(
-                            "store",
-                            "val",
-                            listOf("i64->ptr", listOf("-", listOf("val->i64", "wclo"), 4L)),
-                            80L,
-                            listOf("fix-word", listOf("shl", "hi", 3L))
-                        )
-                    )
-                )
-            )
-        ),
+    return listOf(listOf(
+        "routine",
+        "rt_pool_exec_task",
+        listOf(listOf("\$x7", "job", "idx")),
+        "->",
+        null,
         listOf(
             "let*",
             listOf(
-                listOf("res", "val", listOf("call-rt", "rt_b_xa_try", "wclo")),
-                listOf("rp", "ptr", listOf("i64->ptr", listOf("-", listOf("val->i64", "res"), 5L))),
-                listOf("tag", "val", listOf("load", "val", "rp", 16L)),
-                listOf("payload", "val", listOf("load", "val", "rp", 24L)),
+                listOf("jp", "ptr", listOf("i64->ptr", "job")),
                 listOf(
                     "\$x2",
-                    "is_err",
-                    listOf("if", listOf("!=", listOf("call", "rt_w2p_is_ok_sym", "tag"), 0L), 0L, 1L),
-                    "pw",
-                    listOf("val->i64", "payload")
-                )
+                    "kind",
+                    listOf("load", "i64", "jp", 0L),
+                    "in_a",
+                    listOf("load", "i64", "jp", 32L)
+                ),
+                listOf("wclo", "val", listOf(null))
             ),
             listOf(
                 "if",
-                listOf(
-                    "and",
-                    listOf("==", "is_err", 0L),
-                    listOf("or", listOf("==", listOf("and", "pw", 7L), 0L), listOf("==", "pw", 7L))
-                ),
+                listOf("==", "kind", 5L),
                 listOf(
                     "\$x9",
-                    listOf("out_a", listOf("load", "i64", listOf("i64->ptr", "job"), 40L)),
+                    listOf("msg", listOf("loadx", "i64", listOf("i64->ptr", "in_a"), "idx", 8L, 0L)),
                     listOf(
-                        "store-rel",
-                        "i64",
-                        listOf("i64->ptr", listOf("+", "out_a", listOf("shl", "idx", 3L))),
-                        0L,
-                        "pw"
+                        "\$x12",
+                        "msg",
+                        listOf(
+                            "\$x9",
+                            listOf(
+                                "dst",
+                                listOf("loadx", "i64", listOf("i64->ptr", listOf("load", "i64", "jp", 40L)), "idx", 8L, 0L),
+                                "n",
+                                listOf("load", "i64", listOf("i64->ptr", "msg"), 32L)
+                            ),
+                            listOf("memcpy", listOf("i64->ptr", "dst"), listOf("i64->ptr", listOf("+", "msg", 48L)), "n"),
+                            listOf("call", "rt_w2p_xf_reloc_range", "dst", "n")
+                        )
                     ),
-                    listOf("call-void", "rt_w2p_pool_reset_scratch")
+                    listOf("ret")
+                )
+            ),
+            listOf(
+                "\$x13",
+                "kind",
+                listOf(
+                    "let",
+                    listOf(
+                        listOf("fn", "val", listOf("load", "val", "jp", 56L)),
+                        listOf("el", "val", listOf("loadx", "val", listOf("i64->ptr", "in_a"), "idx", 8L, 0L))
+                    ),
+                    listOf(
+                        "set!",
+                        "wclo",
+                        listOf("call", "rt_alloc_clo", listOf("sym-addr", "rt_w2p_apply1_entry"), 0L, 2L, listOf(null))
+                    ),
+                    listOf("\$x50", listOf("-", listOf("val->i64", "wclo"), 4L), 40L, "fn"),
+                    listOf("\$x50", listOf("-", listOf("val->i64", "wclo"), 4L), 48L, "el")
                 ),
                 listOf(
-                    "let-mv",
-                    listOf(listOf("enc", "i64"), listOf("eok", "i64")),
-                    listOf("call", "rt_w2p_pool_try_enc_opt", "payload", "is_err", 1L),
+                    "if",
+                    listOf("==", "kind", 1L),
+                    listOf("set!", "wclo", listOf("loadx", "val", listOf("i64->ptr", "in_a"), "idx", 8L, 0L)),
+                    listOf(
+                        "if",
+                        listOf("==", "kind", 3L),
+                        listOf(
+                            "let*",
+                            listOf(
+                                listOf(
+                                    "\$x2",
+                                    "bounds",
+                                    listOf("loadx", "i64", listOf("i64->ptr", "in_a"), "idx", 8L, 0L),
+                                    "lo",
+                                    listOf("shr", "bounds", 32L),
+                                    "hi",
+                                    listOf("and", "bounds", 4294967295L)
+                                ),
+                                listOf("fn", "val", listOf("load", "val", "jp", 56L)),
+                                listOf("vv", "val", listOf("load", "val", "jp", 24L))
+                            ),
+                            listOf(
+                                "set!",
+                                "wclo",
+                                listOf(
+                                    "call",
+                                    "rt_alloc_clo",
+                                    listOf("sym-addr", "rt_w2p_pmap_chunk_entry"),
+                                    0L,
+                                    4L,
+                                    listOf(null)
+                                )
+                            ),
+                            listOf("\$x50", listOf("-", listOf("val->i64", "wclo"), 4L), 40L, "fn"),
+                            listOf("\$x50", listOf("-", listOf("val->i64", "wclo"), 4L), 48L, "vv"),
+                            listOf(
+                                "\$x50",
+                                listOf("-", listOf("val->i64", "wclo"), 4L),
+                                56L,
+                                listOf("fix-word", listOf("shl", "lo", 3L))
+                            ),
+                            listOf(
+                                "\$x50",
+                                listOf("-", listOf("val->i64", "wclo"), 4L),
+                                64L,
+                                listOf("fix-word", listOf("shl", "hi", 3L))
+                            )
+                        ),
+                        listOf(
+                            "let*",
+                            listOf(
+                                listOf(
+                                    "\$x2",
+                                    "bounds",
+                                    listOf("loadx", "i64", listOf("i64->ptr", "in_a"), "idx", 8L, 0L),
+                                    "lo",
+                                    listOf("shr", "bounds", 32L),
+                                    "hi",
+                                    listOf("and", "bounds", 4294967295L)
+                                ),
+                                listOf("mfn", "val", listOf("load", "val", "jp", 56L)),
+                                listOf("ctxp", "ptr", listOf("i64->ptr", listOf("load", "i64", "jp", 24L))),
+                                listOf("xs", "val", listOf("load", "val", "ctxp", 0L)),
+                                listOf("comb", "val", listOf("load", "val", "ctxp", 8L)),
+                                listOf("init_v", "val", listOf("load", "val", "ctxp", 16L))
+                            ),
+                            listOf(
+                                "set!",
+                                "wclo",
+                                listOf(
+                                    "call",
+                                    "rt_alloc_clo",
+                                    listOf("sym-addr", "rt_w2p_pfold_chunk_entry"),
+                                    0L,
+                                    6L,
+                                    listOf(null)
+                                )
+                            ),
+                            listOf("\$x50", listOf("-", listOf("val->i64", "wclo"), 4L), 40L, "mfn"),
+                            listOf("\$x50", listOf("-", listOf("val->i64", "wclo"), 4L), 48L, "comb"),
+                            listOf("\$x50", listOf("-", listOf("val->i64", "wclo"), 4L), 56L, "init_v"),
+                            listOf("\$x50", listOf("-", listOf("val->i64", "wclo"), 4L), 64L, "xs"),
+                            listOf(
+                                "\$x50",
+                                listOf("-", listOf("val->i64", "wclo"), 4L),
+                                72L,
+                                listOf("fix-word", listOf("shl", "lo", 3L))
+                            ),
+                            listOf(
+                                "\$x50",
+                                listOf("-", listOf("val->i64", "wclo"), 4L),
+                                80L,
+                                listOf("fix-word", listOf("shl", "hi", 3L))
+                            )
+                        )
+                    )
+                )
+            ),
+            listOf(
+                "let*",
+                listOf(
+                    listOf("res", "val", listOf("call-rt", "rt_b_xa_try", "wclo")),
+                    listOf("rp", "ptr", listOf("i64->ptr", listOf("-", listOf("val->i64", "res"), 5L))),
+                    listOf("tag", "val", listOf("load", "val", "rp", 16L)),
+                    listOf("payload", "val", listOf("load", "val", "rp", 24L)),
+                    listOf(
+                        "\$x2",
+                        "is_err",
+                        listOf("if", listOf("!=", listOf("call", "rt_w2p_is_ok_sym", "tag"), 0L), 0L, 1L),
+                        "pw",
+                        listOf("val->i64", "payload")
+                    )
+                ),
+                listOf(
+                    "if",
+                    listOf(
+                        "and",
+                        listOf("==", "is_err", 0L),
+                        listOf("or", listOf("==", listOf("and", "pw", 7L), 0L), listOf("==", "pw", 7L))
+                    ),
                     listOf(
                         "\$x9",
                         listOf("out_a", listOf("load", "i64", listOf("i64->ptr", "job"), 40L)),
-                        listOf(
-                            "store-rel",
-                            "i64",
-                            listOf("i64->ptr", listOf("+", "out_a", listOf("shl", "idx", 3L))),
-                            0L,
-                            "enc"
-                        )
+                        listOf("\$x48", listOf("+", "out_a", listOf("shl", "idx", 3L)), 0L, "pw"),
+                        listOf("call-void", "rt_w2p_pool_reset_scratch")
                     ),
-                    listOf("call-void", "rt_w2p_pool_reset_scratch")
+                    listOf(
+                        "let-mv",
+                        listOf(listOf("enc", "i64"), listOf("eok", "i64")),
+                        listOf("call", "rt_w2p_pool_try_enc_opt", "payload", "is_err", 1L),
+                        listOf(
+                            "\$x9",
+                            listOf("out_a", listOf("load", "i64", listOf("i64->ptr", "job"), 40L)),
+                            listOf("\$x48", listOf("+", "out_a", listOf("shl", "idx", 3L)), 0L, "enc")
+                        ),
+                        listOf("call-void", "rt_w2p_pool_reset_scratch")
+                    )
                 )
             )
         )
-    )), listOf(
+    ), listOf(
         "routine",
         "rt_w2p_fut_release_blk",
         listOf(listOf("blk", "i64")),
@@ -2972,7 +2776,7 @@ private fun xaAirRtW2pPoolG10(): Any? {
                 listOf(
                     "let",
                     listOf(listOf("ev", "val", listOf("call", "rt_w2p_xfer_unpack", "env_msg"))),
-                    listOf("\$x13", "clear_env_first", listOf("store", "i64", listOf("i64->ptr", "blk"), 32L, 0L)),
+                    listOf("\$x13", "clear_env_first", listOf("\$x45", "blk", 32L, 0L)),
                     listOf("call-void", "rt_w2p_msg_free", "env_msg"),
                     listOf("set!", "env_lst", "ev")
                 )
@@ -3084,13 +2888,7 @@ private fun xaAirRtW2pPoolG10(): Any? {
                     listOf("call", "rt_alloc_clo", listOf("sym-addr", "rt_w2p_fut_run_entry"), 0L, 1L, listOf(null))
                 )
             ),
-            listOf(
-                "store",
-                "val",
-                listOf("i64->ptr", listOf("-", listOf("val->i64", "wclo"), 4L)),
-                40L,
-                listOf("i64->val", "blk")
-            ),
+            listOf("\$x50", listOf("-", listOf("val->i64", "wclo"), 4L), 40L, listOf("i64->val", "blk")),
             listOf(
                 "let*",
                 listOf(
@@ -3119,16 +2917,16 @@ private fun xaAirRtW2pPoolG10(): Any? {
                             listOf("and", listOf("==", "is_err", 0L), listOf("!=", "eok", 0L)),
                             listOf(
                                 "progn",
-                                listOf("store-rel", "i64", listOf("i64->ptr", "blk"), 40L, "enc"),
-                                listOf("store-rel", "i64", listOf("i64->ptr", "blk"), 0L, 2L),
+                                listOf("\$x48", "blk", 40L, "enc"),
+                                listOf("\$x48", "blk", 0L, 2L),
                                 listOf("sys-void", "futex", "blk", 129L, 2147483647L, 0L, 0L, 0L),
                                 listOf("call-void", "rt_w2p_fut_release_blk", "blk"),
                                 listOf("ret", "payload")
                             ),
                             listOf(
                                 "progn",
-                                listOf("store-rel", "i64", listOf("i64->ptr", "blk"), 40L, "enc"),
-                                listOf("store-rel", "i64", listOf("i64->ptr", "blk"), 0L, 3L),
+                                listOf("\$x48", "blk", 40L, "enc"),
+                                listOf("\$x48", "blk", 0L, 3L),
                                 listOf("sys-void", "futex", "blk", 129L, 2147483647L, 0L, 0L, 0L),
                                 listOf("call-void", "rt_w2p_fut_release_blk", "blk"),
                                 listOf("ret", "payload")
@@ -3159,29 +2957,23 @@ private fun xaAirRtW2pPoolG11(): Any? {
                 "let-mv",
                 listOf(listOf("enc", "i64"), listOf("eok", "i64")),
                 listOf("call", "rt_w2p_pool_try_enc", "payload", 0L),
-                listOf(
-                    "store",
-                    "i64",
-                    listOf("i64->ptr", listOf("+", listOf("tc-load", "base"), 69696L)),
-                    0L,
-                    "prev_blk"
-                ),
-                listOf("store", "i64", listOf("i64->ptr", "blk"), 72L, 0L),
+                listOf("\$x45", listOf("+", listOf("tc-load", "base"), 69696L), 0L, "prev_blk"),
+                listOf("\$x45", "blk", 72L, 0L),
                 listOf(
                     "if",
                     listOf("!=", "eok", 0L),
                     listOf(
                         "progn",
-                        listOf("store-rel", "i64", listOf("i64->ptr", "blk"), 40L, "enc"),
-                        listOf("store-rel", "i64", listOf("i64->ptr", "blk"), 0L, 2L),
+                        listOf("\$x48", "blk", 40L, "enc"),
+                        listOf("\$x48", "blk", 0L, 2L),
                         listOf("sys-void", "futex", "blk", 129L, 2147483647L, 0L, 0L, 0L),
                         listOf("call-void", "rt_w2p_fut_release_blk", "blk"),
                         listOf("ret", "payload")
                     ),
                     listOf(
                         "progn",
-                        listOf("store-rel", "i64", listOf("i64->ptr", "blk"), 40L, "enc"),
-                        listOf("store-rel", "i64", listOf("i64->ptr", "blk"), 0L, 3L),
+                        listOf("\$x48", "blk", 40L, "enc"),
+                        listOf("\$x48", "blk", 0L, 3L),
                         listOf("sys-void", "futex", "blk", 129L, 2147483647L, 0L, 0L, 0L),
                         listOf("call-void", "rt_w2p_fut_release_blk", "blk"),
                         listOf("ret", "payload")
@@ -3409,13 +3201,7 @@ private fun xaAirRtW2pPoolG11(): Any? {
                                         "blk",
                                         listOf("loadx", "i64", listOf("i64->ptr", "ring"), listOf("and", "hd2", 255L), 8L, 0L)
                                     ),
-                                    listOf(
-                                        "store-rel",
-                                        "i64",
-                                        listOf("i64->ptr", listOf("sym-addr", "rt_pool_fut_head")),
-                                        0L,
-                                        listOf("+", "hd2", 1L)
-                                    )
+                                    listOf("\$x48", listOf("sym-addr", "rt_pool_fut_head"), 0L, listOf("+", "hd2", 1L))
                                 )
                             ),
                             listOf("call-void", "rt_w2p_tc_lock_clr", 32L),
@@ -3648,23 +3434,11 @@ private fun xaAirRtW2pPoolG12(): Any? {
             "->",
             null,
             listOf("attrs", "noguard", "noreturn"),
-            listOf(
-                "store-rel",
-                "i64",
-                listOf("i64->ptr", listOf("sym-addr", "rt_pool_nworkers")),
-                0L,
-                "spawned"
-            ),
+            listOf("\$x48", listOf("sym-addr", "rt_pool_nworkers"), 0L, "spawned"),
             listOf(
                 "if",
                 listOf(">", "spawned", 0L),
-                listOf(
-                    "store-rel",
-                    "i64",
-                    listOf("i64->ptr", listOf("sym-addr", "rt_pool_inited")),
-                    0L,
-                    listOf("\$x20", 1L, "spawned", 8L)
-                )
+                listOf("\$x48", listOf("sym-addr", "rt_pool_inited"), 0L, listOf("\$x20", 1L, "spawned", 8L))
             ),
             listOf("call-void", "rt_spin_unlock", "plk"),
             listOf("tailcall", "rt_fatal_str", listOf("data", "rt_d_w2p_msg_clone_err"))
@@ -3705,11 +3479,11 @@ private fun xaAirRtW2pPoolG13(): Any? {
     ), listOf(
         "\$x11",
         listOf("<=", "cap", 0L),
-        listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_nworkers")), 0L, 0L),
-        listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_inited")), 0L, 1L),
+        listOf("\$x48", listOf("sym-addr", "rt_pool_nworkers"), 0L, 0L),
+        listOf("\$x48", listOf("sym-addr", "rt_pool_inited"), 0L, 1L),
         listOf("call-void", "rt_spin_unlock", "plk"),
         listOf("ret")
-    ), listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_nworkers")), 0L, "nw"), listOf("while", listOf("<", "i", "nw"), listOf(
+    ), listOf("\$x48", listOf("sym-addr", "rt_pool_nworkers"), 0L, "nw"), listOf("while", listOf("<", "i", "nw"), listOf(
         "\$x9",
         listOf("blk", listOf("sys", "mmap", 0L, 2228224L, 3L, 34L, -1L, 0L)),
         listOf(
@@ -4104,14 +3878,8 @@ private fun xaAirRtW2pPoolG13(): Any? {
                             ),
                             listOf("set!", "k", listOf("+", "k", 1L))
                         ),
-                        listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_nworkers")), 0L, "i"),
-                        listOf(
-                            "store-rel",
-                            "i64",
-                            listOf("i64->ptr", listOf("sym-addr", "rt_pool_inited")),
-                            0L,
-                            listOf("\$x20", 1L, "i", 8L)
-                        ),
+                        listOf("\$x48", listOf("sym-addr", "rt_pool_nworkers"), 0L, "i"),
+                        listOf("\$x48", listOf("sym-addr", "rt_pool_inited"), 0L, listOf("\$x20", 1L, "i", 8L)),
                         listOf("call-void", "rt_spin_unlock", "plk"),
                         listOf("ret")
                     )
@@ -4208,9 +3976,8 @@ private fun xaAirRtW2pPoolG13(): Any? {
             )
         )
     ), listOf("set!", "i", listOf("+", "i", 1L))), listOf(
-        "store-rel",
-        "i64",
-        listOf("i64->ptr", listOf("sym-addr", "rt_pool_inited")),
+        "\$x48",
+        listOf("sym-addr", "rt_pool_inited"),
         0L,
         listOf("\$x20", 1L, listOf("if", listOf("==", "mfl0", 16418L), "cap", "nw"), 8L)
     ), listOf("call-void", "rt_spin_unlock", "plk"))))))
@@ -4250,8 +4017,8 @@ private fun xaAirRtW2pPoolG14(): Any? {
                 )
             ),
             listOf("\$x12", "can_steal", listOf("call-void", "rt_w2p_pool_enter_steal", "save_buf", 0L)),
-            listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_l0_done")), 0L, 0L),
-            listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_l0_job")), 0L, "job"),
+            listOf("\$x48", listOf("sym-addr", "rt_pool_l0_done"), 0L, 0L),
+            listOf("\$x48", listOf("sym-addr", "rt_pool_l0_job"), 0L, "job"),
             listOf("xadd", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_l0_gen")), 0L, 1L),
             listOf("xadd", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_wake_seq")), 0L, 1L),
             listOf(
@@ -4311,7 +4078,7 @@ private fun xaAirRtW2pPoolG14(): Any? {
                     )
                 )
             ),
-            listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_l0_job")), 0L, 0L),
+            listOf("\$x48", listOf("sym-addr", "rt_pool_l0_job"), 0L, 0L),
             listOf("\$x12", "can_steal", listOf("call-void", "rt_w2p_pool_exit_steal", "save_buf"))
         )
     ), listOf("routine", "rt_b_pmap", listOf(listOf("fn", "val"), listOf("xs", "val")), "->", listOf("val"), listOf(
@@ -4463,7 +4230,7 @@ private fun xaAirRtW2pPoolG14(): Any? {
                         listOf("c2", "val", "xs"),
                         listOf("i", "i64", 0L)
                     ),
-                    listOf("store", "val", listOf("i64->ptr", "job"), 56L, "fn"),
+                    listOf("\$x50", "job", 56L, "fn"),
                     listOf(
                         "while",
                         listOf("<", "i", "cnt"),
@@ -4527,17 +4294,11 @@ private fun xaAirRtW2pPoolG14(): Any? {
                         listOf(
                             "let",
                             listOf(listOf("tc0", "i64", listOf("tc-load", "base"))),
-                            listOf(
-                                "store",
-                                "i64",
-                                listOf("i64->ptr", listOf("+", "tc0", 69656L)),
-                                0L,
-                                listOf("\$x12", "mbytes", "job", 0L)
-                            ),
-                            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc0", 69664L)), 0L, "mbytes"),
-                            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc0", 69672L)), 0L, "res_arr"),
-                            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc0", 69680L)), 0L, "cnt"),
-                            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc0", 69688L)), 0L, 0L)
+                            listOf("\$x45", listOf("+", "tc0", 69656L), 0L, listOf("\$x12", "mbytes", "job", 0L)),
+                            listOf("\$x45", listOf("+", "tc0", 69664L), 0L, "mbytes"),
+                            listOf("\$x45", listOf("+", "tc0", 69672L), 0L, "res_arr"),
+                            listOf("\$x45", listOf("+", "tc0", 69680L), 0L, "cnt"),
+                            listOf("\$x45", listOf("+", "tc0", 69688L), 0L, 0L)
                         ),
                         listOf(
                             "let",
@@ -4560,11 +4321,11 @@ private fun xaAirRtW2pPoolG14(): Any? {
                             listOf(
                                 "let",
                                 listOf(listOf("tc1", "i64", listOf("tc-load", "base"))),
-                                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc1", 69656L)), 0L, 0L),
-                                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc1", 69664L)), 0L, 0L),
-                                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc1", 69672L)), 0L, 0L),
-                                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc1", 69680L)), 0L, 0L),
-                                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc1", 69688L)), 0L, 0L)
+                                listOf("\$x45", listOf("+", "tc1", 69656L), 0L, 0L),
+                                listOf("\$x45", listOf("+", "tc1", 69664L), 0L, 0L),
+                                listOf("\$x45", listOf("+", "tc1", 69672L), 0L, 0L),
+                                listOf("\$x45", listOf("+", "tc1", 69680L), 0L, 0L),
+                                listOf("\$x45", listOf("+", "tc1", 69688L), 0L, 0L)
                             ),
                             listOf("ret", "acc")
                         )
@@ -4746,7 +4507,7 @@ private fun xaAirRtW2pPoolG15(): Any? {
                             "i",
                             0L
                         ),
-                        listOf("store", "val", listOf("i64->ptr", "job"), 56L, "fn"),
+                        listOf("\$x50", "job", 56L, "fn"),
                         listOf(
                             "while",
                             listOf("<", "i", "n"),
@@ -4805,8 +4566,8 @@ private fun xaAirRtW2pPoolG15(): Any? {
                             "prev",
                             0L
                         ),
-                        listOf("store", "val", listOf("i64->ptr", "job"), 56L, "fn"),
-                        listOf("store", "val", listOf("i64->ptr", "job"), 24L, "v"),
+                        listOf("\$x50", "job", 56L, "fn"),
+                        listOf("\$x50", "job", 24L, "v"),
                         listOf(
                             "while",
                             listOf("<", "c", "nchunks"),
@@ -4908,11 +4669,11 @@ private fun xaAirRtW2pPoolG15(): Any? {
         listOf(
             "let",
             listOf(listOf("tc", "i64", listOf("tc-load", "base"))),
-            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69656L)), 0L, 0L),
-            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69664L)), 0L, 0L),
-            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69672L)), 0L, "arr"),
-            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69680L)), 0L, "m"),
-            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69688L)), 0L, 0L)
+            listOf("\$x45", listOf("+", "tc", 69656L), 0L, 0L),
+            listOf("\$x45", listOf("+", "tc", 69664L), 0L, 0L),
+            listOf("\$x45", listOf("+", "tc", 69672L), 0L, "arr"),
+            listOf("\$x45", listOf("+", "tc", 69680L), 0L, "m"),
+            listOf("\$x45", listOf("+", "tc", 69688L), 0L, 0L)
         )
     ), listOf(
         "routine",
@@ -5502,11 +5263,11 @@ private fun xaAirRtW2pPoolG17S1(): Any? {
             "prev",
             0L
         ),
-        listOf("store", "val", listOf("i64->ptr", "ctx"), 0L, "coll"),
-        listOf("store", "val", listOf("i64->ptr", "ctx"), 8L, "combine"),
-        listOf("store", "val", listOf("i64->ptr", "ctx"), 16L, "init"),
-        listOf("store", "i64", listOf("i64->ptr", "job"), 24L, "ctx"),
-        listOf("store", "val", listOf("i64->ptr", "job"), 56L, "map_fn"),
+        listOf("\$x50", "ctx", 0L, "coll"),
+        listOf("\$x50", "ctx", 8L, "combine"),
+        listOf("\$x50", "ctx", 16L, "init"),
+        listOf("\$x45", "job", 24L, "ctx"),
+        listOf("\$x50", "job", 56L, "map_fn"),
         listOf(
             "while",
             listOf("<", "c", "nchunks"),
@@ -5558,17 +5319,11 @@ private fun xaAirRtW2pPoolG17S1(): Any? {
             listOf(
                 "let",
                 listOf(listOf("tc0", "i64", listOf("tc-load", "base"))),
-                listOf(
-                    "store",
-                    "i64",
-                    listOf("i64->ptr", listOf("+", "tc0", 69656L)),
-                    0L,
-                    listOf("\$x12", "mbytes", "job", 0L)
-                ),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc0", 69664L)), 0L, "mbytes"),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc0", 69672L)), 0L, "res_arr"),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc0", 69680L)), 0L, "nchunks"),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc0", 69688L)), 0L, 0L)
+                listOf("\$x45", listOf("+", "tc0", 69656L), 0L, listOf("\$x12", "mbytes", "job", 0L)),
+                listOf("\$x45", listOf("+", "tc0", 69664L), 0L, "mbytes"),
+                listOf("\$x45", listOf("+", "tc0", 69672L), 0L, "res_arr"),
+                listOf("\$x45", listOf("+", "tc0", 69680L), 0L, "nchunks"),
+                listOf("\$x45", listOf("+", "tc0", 69688L), 0L, 0L)
             ),
             listOf(
                 "let",
@@ -5614,13 +5369,7 @@ private fun xaAirRtW2pPoolG17S1(): Any? {
                             )
                         ),
                         listOf("storex", "i64", listOf("i64->ptr", "res_arr"), "ci", 8L, 0L, 0L),
-                        listOf(
-                            "store",
-                            "i64",
-                            listOf("i64->ptr", listOf("+", listOf("tc-load", "base"), 69688L)),
-                            0L,
-                            listOf("+", "ci", 1L)
-                        ),
+                        listOf("\$x45", listOf("+", listOf("tc-load", "base"), 69688L), 0L, listOf("+", "ci", 1L)),
                         listOf(
                             "call-void",
                             "rt_rem_slot",
@@ -6046,17 +5795,11 @@ private fun xaAirRtW2pPoolG18(): Any? {
                             listOf(
                                 "let",
                                 listOf(listOf("tc0", "i64", listOf("tc-load", "base"))),
-                                listOf(
-                                    "store",
-                                    "i64",
-                                    listOf("i64->ptr", listOf("+", "tc0", 69656L)),
-                                    0L,
-                                    listOf("\$x12", "mbytes", "job", 0L)
-                                ),
-                                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc0", 69664L)), 0L, "mbytes"),
-                                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc0", 69672L)), 0L, "res_arr"),
-                                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc0", 69680L)), 0L, "n"),
-                                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc0", 69688L)), 0L, 0L)
+                                listOf("\$x45", listOf("+", "tc0", 69656L), 0L, listOf("\$x12", "mbytes", "job", 0L)),
+                                listOf("\$x45", listOf("+", "tc0", 69664L), 0L, "mbytes"),
+                                listOf("\$x45", listOf("+", "tc0", 69672L), 0L, "res_arr"),
+                                listOf("\$x45", listOf("+", "tc0", 69680L), 0L, "n"),
+                                listOf("\$x45", listOf("+", "tc0", 69688L), 0L, 0L)
                             ),
                             listOf(
                                 "let",
@@ -6067,18 +5810,18 @@ private fun xaAirRtW2pPoolG18(): Any? {
                                 listOf(
                                     "while",
                                     listOf("<", "m", "n"),
-                                    listOf("let", listOf(listOf("dv", "val", listOf("call", "rt_w2p_pool_dec_out", listOf("loadx", "i64", listOf("i64->ptr", "res_arr"), "m", 8L, 0L), 0L))), listOf("storex", "i64", listOf("i64->ptr", "res_arr"), "m", 8L, 0L, 0L), listOf("store", "i64", listOf("i64->ptr", listOf("+", listOf("tc-load", "base"), 69688L)), 0L, listOf("+", "m", 1L)), listOf("call-void", "rt_rem_slot", listOf("+", listOf("-", listOf("val->i64", "out"), 5L), listOf("+", 16L, listOf("*", "m", 8L))), listOf("val->i64", "dv"))),
+                                    listOf("let", listOf(listOf("dv", "val", listOf("call", "rt_w2p_pool_dec_out", listOf("loadx", "i64", listOf("i64->ptr", "res_arr"), "m", 8L, 0L), 0L))), listOf("storex", "i64", listOf("i64->ptr", "res_arr"), "m", 8L, 0L, 0L), listOf("\$x45", listOf("+", listOf("tc-load", "base"), 69688L), 0L, listOf("+", "m", 1L)), listOf("call-void", "rt_rem_slot", listOf("+", listOf("-", listOf("val->i64", "out"), 5L), listOf("+", 16L, listOf("*", "m", 8L))), listOf("val->i64", "dv"))),
                                     listOf("set!", "m", listOf("+", "m", 1L))
                                 ),
                                 listOf("\$x12", "mbytes", listOf("sys-void", "munmap", "job", "mbytes")),
                                 listOf(
                                     "let",
                                     listOf(listOf("tc1", "i64", listOf("tc-load", "base"))),
-                                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc1", 69656L)), 0L, 0L),
-                                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc1", 69664L)), 0L, 0L),
-                                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc1", 69672L)), 0L, 0L),
-                                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc1", 69680L)), 0L, 0L),
-                                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc1", 69688L)), 0L, 0L)
+                                    listOf("\$x45", listOf("+", "tc1", 69656L), 0L, 0L),
+                                    listOf("\$x45", listOf("+", "tc1", 69664L), 0L, 0L),
+                                    listOf("\$x45", listOf("+", "tc1", 69672L), 0L, 0L),
+                                    listOf("\$x45", listOf("+", "tc1", 69680L), 0L, 0L),
+                                    listOf("\$x45", listOf("+", "tc1", 69688L), 0L, 0L)
                                 ),
                                 listOf("ret", "out")
                             )
@@ -6149,8 +5892,8 @@ private fun xaAirRtW2pPoolG18(): Any? {
                             listOf("set!", "k", listOf("+", "k", 1L))
                         ),
                         listOf("call-void", "rt_w2p_pool_enter_steal", "save_buf", 1L),
-                        listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_l1_done")), 0L, 0L),
-                        listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_l1_job")), 0L, "j1"),
+                        listOf("\$x48", listOf("sym-addr", "rt_pool_l1_done"), 0L, 0L),
+                        listOf("\$x48", listOf("sym-addr", "rt_pool_l1_job"), 0L, "j1"),
                         listOf("xadd", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_wake_seq")), 0L, 1L),
                         listOf(
                             "sys-void",
@@ -6217,11 +5960,11 @@ private fun xaAirRtW2pPoolG18(): Any? {
                         listOf(
                             "let",
                             listOf(listOf("tc0", "i64", listOf("tc-load", "base"))),
-                            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc0", 69656L)), 0L, 0L),
-                            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc0", 69664L)), 0L, 0L),
-                            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc0", 69672L)), 0L, "local_out"),
-                            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc0", 69680L)), 0L, "n"),
-                            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc0", 69688L)), 0L, 0L)
+                            listOf("\$x45", listOf("+", "tc0", 69656L), 0L, 0L),
+                            listOf("\$x45", listOf("+", "tc0", 69664L), 0L, 0L),
+                            listOf("\$x45", listOf("+", "tc0", 69672L), 0L, "local_out"),
+                            listOf("\$x45", listOf("+", "tc0", 69680L), 0L, "n"),
+                            listOf("\$x45", listOf("+", "tc0", 69688L), 0L, 0L)
                         ),
                         listOf(
                             "let",
@@ -6236,7 +5979,7 @@ private fun xaAirRtW2pPoolG18(): Any? {
                                     "let",
                                     listOf(listOf("dv", "val", listOf("call", "rt_w2p_pool_dec_out", listOf("loadx", "i64", listOf("i64->ptr", "local_out"), "m", 8L, 0L), 0L))),
                                     listOf("storex", "i64", listOf("i64->ptr", "local_out"), "m", 8L, 0L, 0L),
-                                    listOf("store", "i64", listOf("i64->ptr", listOf("+", listOf("tc-load", "base"), 69688L)), 0L, listOf("+", "m", 1L)),
+                                    listOf("\$x45", listOf("+", listOf("tc-load", "base"), 69688L), 0L, listOf("+", "m", 1L)),
                                     listOf("call-void", "rt_rem_slot", listOf("+", listOf("-", listOf("val->i64", "out"), 5L), listOf("+", 16L, listOf("*", "m", 8L))), listOf("val->i64", "dv"))
                                 ),
                                 listOf("set!", "m", listOf("+", "m", 1L))
@@ -6244,9 +5987,9 @@ private fun xaAirRtW2pPoolG18(): Any? {
                             listOf(
                                 "let",
                                 listOf(listOf("tc1", "i64", listOf("tc-load", "base"))),
-                                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc1", 69672L)), 0L, 0L),
-                                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc1", 69680L)), 0L, 0L),
-                                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc1", 69688L)), 0L, 0L)
+                                listOf("\$x45", listOf("+", "tc1", 69672L), 0L, 0L),
+                                listOf("\$x45", listOf("+", "tc1", 69680L), 0L, 0L),
+                                listOf("\$x45", listOf("+", "tc1", 69688L), 0L, 0L)
                             ),
                             listOf("ret", "out")
                         )
@@ -6305,8 +6048,8 @@ private fun xaAirRtW2pPoolG19(): Any? {
         listOf(
             "let",
             listOf(listOf("fp", "i64", listOf("call", "rt_alloc", 24L))),
-            listOf("store", "i64", listOf("i64->ptr", "fp"), 0L, 6320L),
-            listOf("store", "i64", listOf("i64->ptr", "fp"), 16L, 1L),
+            listOf("\$x45", "fp", 0L, 6320L),
+            listOf("\$x45", "fp", 16L, 1L),
             listOf("call-void", "rt_rem_slot", listOf("+", "fp", 8L), listOf("val->i64", "thunk")),
             listOf("ret", listOf("i64->val", listOf("or", "fp", 5L)))
         )
@@ -6320,8 +6063,8 @@ private fun xaAirRtW2pPoolG19(): Any? {
         listOf(
             "let",
             listOf(listOf("fp", "i64", listOf("call", "rt_alloc", 24L))),
-            listOf("store", "i64", listOf("i64->ptr", "fp"), 0L, 6320L),
-            listOf("store", "i64", listOf("i64->ptr", "fp"), 16L, 1L),
+            listOf("\$x45", "fp", 0L, 6320L),
+            listOf("\$x45", "fp", 16L, 1L),
             listOf("call-void", "rt_rem_slot", listOf("+", "fp", 8L), listOf("val->i64", "thunk")),
             listOf("ret", listOf("i64->val", listOf("or", "fp", 5L)))
         )
@@ -6331,8 +6074,8 @@ private fun xaAirRtW2pPoolG19(): Any? {
         listOf(
             "let",
             listOf(listOf("fp", "i64", listOf("call", "rt_alloc", 24L))),
-            listOf("store", "i64", listOf("i64->ptr", "fp"), 0L, 6320L),
-            listOf("store", "i64", listOf("i64->ptr", "fp"), 16L, 1L),
+            listOf("\$x45", "fp", 0L, 6320L),
+            listOf("\$x45", "fp", 16L, 1L),
             listOf("call-void", "rt_rem_slot", listOf("+", "fp", 8L), listOf("val->i64", "thunk")),
             listOf("ret", listOf("i64->val", listOf("or", "fp", 5L)))
         )
@@ -6342,9 +6085,9 @@ private fun xaAirRtW2pPoolG19(): Any? {
             listOf("fp0", "i64", listOf("call", "rt_alloc", 24L)),
             listOf("fval", "val", listOf("i64->val", listOf("or", "fp0", 5L)))
         ),
-        listOf("store", "i64", listOf("i64->ptr", "fp0"), 0L, 6320L),
-        listOf("store", "val", listOf("i64->ptr", "fp0"), 8L, listOf(null)),
-        listOf("store", "i64", listOf("i64->ptr", "fp0"), 16L, 1L),
+        listOf("\$x45", "fp0", 0L, 6320L),
+        listOf("\$x50", "fp0", 8L, listOf(null)),
+        listOf("\$x45", "fp0", 16L, 1L),
         listOf(
             "let*",
             listOf(
@@ -6471,13 +6214,7 @@ private fun xaAirRtW2pPoolG19(): Any? {
                                     listOf(
                                         "if",
                                         listOf("!=", "ring", 0L),
-                                        listOf(
-                                            "store-rel",
-                                            "i64",
-                                            listOf("i64->ptr", listOf("sym-addr", "rt_pool_fut_ring")),
-                                            0L,
-                                            "ring"
-                                        )
+                                        listOf("\$x48", listOf("sym-addr", "rt_pool_fut_ring"), 0L, "ring")
                                     )
                                 ),
                                 listOf(
@@ -6495,13 +6232,7 @@ private fun xaAirRtW2pPoolG19(): Any? {
                                             "\$x11",
                                             listOf("<", listOf("-", "tl", "hd"), 256L),
                                             listOf("storex", "i64", listOf("i64->ptr", "ring"), listOf("and", "tl", 255L), 8L, 0L, "blk"),
-                                            listOf(
-                                                "store-rel",
-                                                "i64",
-                                                listOf("i64->ptr", listOf("sym-addr", "rt_pool_fut_tail")),
-                                                0L,
-                                                listOf("+", "tl", 1L)
-                                            ),
+                                            listOf("\$x48", listOf("sym-addr", "rt_pool_fut_tail"), 0L, listOf("+", "tl", 1L)),
                                             listOf("set!", "pushed", 1L)
                                         )
                                     )
@@ -6516,13 +6247,7 @@ private fun xaAirRtW2pPoolG19(): Any? {
                         "pushed",
                         listOf(
                             "progn",
-                            listOf(
-                                "store-rel",
-                                "i64",
-                                listOf("i64->ptr", listOf("-", listOf("val->i64", "fval"), 5L)),
-                                16L,
-                                "blk"
-                            ),
+                            listOf("\$x48", listOf("-", listOf("val->i64", "fval"), 5L), 16L, "blk"),
                             listOf("xadd", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_wake_seq")), 0L, 1L),
                             listOf("sys-void", "futex", listOf("sym-addr", "rt_pool_wake_seq"), 129L, 1L, 0L, 0L, 0L),
                             listOf("ret", "fval")
@@ -6544,7 +6269,7 @@ private fun xaAirRtW2pPoolG19(): Any? {
                                 "let",
                                 listOf(listOf("fp", "i64", listOf("-", listOf("val->i64", "fval"), 5L))),
                                 listOf("call-void", "rt_rem_slot", listOf("+", "fp", 8L), listOf("val->i64", "thunk")),
-                                listOf("store-rel", "i64", listOf("i64->ptr", "fp"), 16L, 1L),
+                                listOf("\$x48", "fp", 16L, 1L),
                                 listOf("ret", "fval")
                             )
                         )
@@ -6713,13 +6438,7 @@ private fun xaAirRtW2pPoolG20(): Any? {
                         listOf(
                             "progn",
                             listOf("call-void", "rt_rem_slot", listOf("+", "fobj", 8L), listOf("val->i64", "res")),
-                            listOf(
-                                "store-rel",
-                                "i64",
-                                listOf("i64->ptr", "fobj"),
-                                16L,
-                                listOf("if", listOf("==", "is_err", 0L), 0L, 2L)
-                            ),
+                            listOf("\$x48", "fobj", 16L, listOf("if", listOf("==", "is_err", 0L), 0L, 2L)),
                             listOf("set!", "freed", 1L)
                         )
                     )
@@ -6809,7 +6528,7 @@ private fun xaAirRtW2pPoolG20(): Any? {
                                 listOf("and", listOf("!=", "os", 0L), listOf("u>=", "fobj", "os"), listOf("u<", "fobj", "oe"))
                             ),
                             listOf("call-void", "rt_rem_slot", listOf("+", "fobj", 8L), listOf("val->i64", "rv")),
-                            listOf("store", "i64", listOf("i64->ptr", "fobj"), 16L, 0L)
+                            listOf("\$x45", "fobj", 16L, 0L)
                         )
                     ),
                     listOf("ret", "rv")
@@ -6881,7 +6600,7 @@ private fun xaAirRtW2pPoolG20(): Any? {
                                 listOf(
                                     "progn",
                                     listOf("call-void", "rt_rem_slot", listOf("+", "fobj", 8L), listOf("val->i64", "rv")),
-                                    listOf("store-rel", "i64", listOf("i64->ptr", "fobj"), 16L, 0L)
+                                    listOf("\$x48", "fobj", 16L, 0L)
                                 )
                             )
                         ),
@@ -6931,8 +6650,8 @@ private fun xaAirRtW2pPoolG20(): Any? {
                                             "prev_blk",
                                             listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 69696L)), 0L)
                                         ),
-                                        listOf("store", "i64", listOf("i64->ptr", "blk"), 72L, "prev_blk"),
-                                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69696L)), 0L, "blk"),
+                                        listOf("\$x45", "blk", 72L, "prev_blk"),
+                                        listOf("\$x45", listOf("+", "tc", 69696L), 0L, "blk"),
                                         listOf("set!", "rv", listOf("call", "rt_w2p_exec_future_inline_try", "blk", "prev_blk"))
                                     ),
                                     listOf(
@@ -7104,7 +6823,7 @@ private fun xaAirRtW2pPoolG21(): Any? {
                                 listOf("shl", "cd", 3L)
                             )
                         ),
-                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 70088L)), 0L, "sbuf"),
+                        listOf("\$x45", listOf("+", "tc", 70088L), 0L, "sbuf"),
                         listOf("tc-store", "arena-depth", 0L),
                         listOf("tc-store", "arena-base", 0L),
                         listOf("tc-store", "arena-epoch", 0L),
@@ -7141,7 +6860,7 @@ private fun xaAirRtW2pPoolG21(): Any? {
                             "aep",
                             listOf("\$x6", "sbuf", 32L)
                         ),
-                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 70088L)), 0L, "prev"),
+                        listOf("\$x45", listOf("+", "tc", 70088L), 0L, "prev"),
                         listOf(
                             "memcpy",
                             listOf("i64->ptr", listOf("+", "tc", 63424L)),
@@ -7174,13 +6893,7 @@ private fun xaAirRtW2pPoolG21(): Any? {
                                 listOf(
                                     "while",
                                     listOf("<", "i", "cd"),
-                                    listOf(
-                                        "store",
-                                        "i64",
-                                        listOf("i64->ptr", listOf("+", listOf("+", "tc", 63424L), listOf("shl", "i", 5L))),
-                                        0L,
-                                        "ns"
-                                    ),
+                                    listOf("\$x45", listOf("+", listOf("+", "tc", 63424L), listOf("shl", "i", 5L)), 0L, "ns"),
                                     listOf("set!", "i", listOf("+", "i", 1L))
                                 ),
                                 listOf("tc-store", "arena-base", "ns")
@@ -7190,13 +6903,7 @@ private fun xaAirRtW2pPoolG21(): Any? {
                         listOf(
                             "\$x9",
                             listOf("top", listOf("+", listOf("+", "tc", 63424L), listOf("shl", listOf("-", "cd", 1L), 5L))),
-                            listOf(
-                                "store",
-                                "i64",
-                                listOf("i64->ptr", "top"),
-                                16L,
-                                listOf("or", listOf("\$x6", "top", 16L), 1L)
-                            )
+                            listOf("\$x45", "top", 16L, listOf("or", listOf("\$x6", "top", 16L), 1L))
                         ),
                         listOf("ret")
                     )
