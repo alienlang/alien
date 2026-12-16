@@ -5954,11 +5954,11 @@ pub fn xa_air_rt_w1s_routines() -> Val {
     )
 }
 
-/// Lazy Wave 1 System routines keeping compacted HOF, OS I/O, Unix, proc, and CLI bodies unexpanded until reachable.
+/// Lazy Wave 1 System routines keeping compacted HOF, GC arena, OS I/O, Unix, proc, and CLI bodies unexpanded until reachable.
 pub fn xa_air_rt_w1s_routines_lazy() -> Val {
     append(
         xa_air_rt_w1n_lazy_list(xa_air_rt_w1s_hof_raw(), sym("w2p"), None, None),
-        xa_air_rt_w1s_gc_arena_routines(),
+        xa_air_rt_w1s_gc_arena_routines_lazy(),
         xa_air_rt_w1s_os_io_routines_lazy(),
         xa_air_rt_w1s_entropy_routines(),
         xa_air_rt_w1s_unix_routines_lazy(),

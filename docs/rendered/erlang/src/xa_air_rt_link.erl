@@ -87,12 +87,12 @@ xa_air_rt_full_data_forms_pal(Pal) ->
         nil
     ).
 
-%% Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w1s/w2s/w2p/pal routine lists (eager or lazy).
+%% Internal helper assembling merged runtime forms with caller-supplied core/w1n/w1d/w1s/w2s/w2p/pal routine lists (eager or lazy).
 % local
-xa_air_rt_full_merged_forms_with(W1nRs, W1dRs, W1sRs, W2sRs, W2pRs, PalRs) ->
+xa_air_rt_full_merged_forms_with(CoreRs, W1nRs, W1dRs, W1sRs, W2sRs, W2pRs, PalRs) ->
     Dlist = xa_air_rt_full_data_forms(),
     RoutineLists = [
-        xa_air_rt_core_routines(),
+        CoreRs,
         W1nRs,
         W1dRs,
         W1sRs,
@@ -108,6 +108,7 @@ xa_air_rt_full_merged_forms_with(W1nRs, W1dRs, W1sRs, W2sRs, W2pRs, PalRs) ->
 %% Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
 xa_air_rt_full_merged_forms() ->
     xa_air_rt_full_merged_forms_with(
+        xa_air_rt_core_routines(),
         xa_air_rt_w1n_routines(),
         xa_air_rt_w1d_routines(),
         xa_air_rt_w1s_routines(),
@@ -116,9 +117,10 @@ xa_air_rt_full_merged_forms() ->
         xa_air_rt_pal_routines()
     ).
 
-%% Lazy variant keeping w1_num, w1_data, w1_sys, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
+%% Lazy variant keeping core, w1_num, w1_data, w1_sys, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
 xa_air_rt_full_merged_forms_lazy() ->
     xa_air_rt_full_merged_forms_with(
+        xa_air_rt_core_routines_lazy(),
         xa_air_rt_w1n_routines_lazy(),
         xa_air_rt_w1d_routines_lazy(),
         xa_air_rt_w1s_routines_lazy(),
@@ -186,7 +188,10 @@ xa_air_rt_full_merged_forms_for_opt(Target, LazyP) ->
             xa_air_rt_pal_win_data()
         ],
         RoutineLists = [
-            xa_air_rt_core_routines(),
+            case al_truthy(LazyP) of
+                true -> xa_air_rt_core_routines_lazy();
+                false -> xa_air_rt_core_routines()
+            end,
             case al_truthy(LazyP) of
                 true -> xa_air_rt_w1n_routines_lazy();
                 false -> xa_air_rt_w1n_routines()

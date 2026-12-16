@@ -10448,7 +10448,7 @@ func xaBeWasmPickOwn(names any, vis any, formM any, seen any, acc any) any {
 				vis,
 				formM,
 				alPut(seen, nm, true),
-				func() any { if (f == nil) { return acc }; return alCons(f, acc) }(),
+				func() any { if (f == nil) { return acc }; return alCons(xaAirRtW1nExpandIfLazy(f), acc) }(),
 			)
 		}
 	}

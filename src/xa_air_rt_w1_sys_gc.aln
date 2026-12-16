@@ -193,142 +193,132 @@
 ;; Part 1 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 7 routines.
 (def- xa-air-rt-w1s-gc-arena-routines-part-01 ()
   '(
-    (routine "rt_err_arena_depth" () -> ()
+    (routine "rt_err_arena_depth" ()
+      ->
+      ()
       (attrs noguard noreturn)
       (tailcall "rt_fatal_str" (data "rt_d_w1s_arena_depth")))
-    (routine "rt_w1s_fatal_sb_mem" () -> ()
+    (routine "rt_w1s_fatal_sb_mem" ()
+      ->
+      ()
       (attrs noguard noreturn)
       (store i64 (i64->ptr (+ (tc-load base) 424)) 0 1)
       (tailcall "rt_fatal_str" (data "rt_d_w1s_sb_mem")))
-    ;; Double the remembered-set mmap buffer (512 entries for the first one), keeping its entries: 1 on success, 0 when
-    ;; the new buffer cannot be mapped (nothing changes). rt_w1s_arena_evac_val grows through it so a failure can undo
-    ;; the evacuation before raising.
-    (routine "rt_w1s_rem_try_grow" () -> (i64)
-      (attrs noguard)
-      (let* ((cnt i64 (tc-load remset-count))
-             (cap i64 (tc-load remset-cap))
-             (buf i64 (tc-load remset-buf))
-             (ncap i64 (if (<= cap 0) 512 (shl cap 1)))
-             (nbytes i64 (shl ncap 3))
-             (m i64 (sys mmap 0 nbytes 3 34 -1 0)))
-        (if (or (<= m 0) (u> m -4096))
-          (ret 0))
-        (if (and (!= buf 0) (> cnt 0))
-          (memcpy (i64->ptr m) (i64->ptr buf) (shl cnt 3)))
-        (if (and (!= buf 0) (> cap 0))
-          (sys-void munmap buf (shl cap 3)))
+    (routine "rt_w1s_rem_try_grow" ()
+      i64
+      ($x8
+        (cnt (tc-load remset-count)
+          cap
+          (tc-load remset-cap)
+          buf
+          (tc-load remset-buf)
+          ncap
+          (if (<= cap 0) 512 (shl cap 1))
+          nbytes
+          (shl ncap 3)
+          m
+          (sys mmap 0 nbytes 3 34 -1 0))
+        (if (or (<= m 0) (u> m -4096)) (ret 0))
+        (if (and (!= buf 0) (> cnt 0)) (memcpy (i64->ptr m) (i64->ptr buf) (shl cnt 3)))
+        (if (and (!= buf 0) (> cap 0)) (sys-void munmap buf (shl cap 3)))
         (tc-store remset-buf m)
         (tc-store remset-cap ncap)
         (ret 1)))
-    ;; Cold remembered-set growth helper: doubles the remset buffer (rt_w1s_rem_try_grow, OOM on failure) and appends
-    ;; slot_addr.
-    (routine "rt_w1s_rem_grow_and_push" ((slot_addr i64)) -> ()
+    (routine "rt_w1s_rem_grow_and_push" ((slot_addr i64))
+      ->
+      ()
       (attrs noguard)
-      (if (== (call "rt_w1s_rem_try_grow") 0)
-        (progn (call-void "rt_gc_oom") (ret)))
-      (let ((cnt i64 (tc-load remset-count)))
+      ($x13 (call "rt_w1s_rem_try_grow") (progn (call-void "rt_gc_oom") (ret)))
+      ($x9 (cnt (tc-load remset-count))
         (storex i64 (i64->ptr (tc-load remset-buf)) cnt 8 0 slot_addr)
         (tc-store remset-count (+ cnt 1))))
-    ;; Frameless generational + cross-arena write barrier: stores vw, fast-exits immediately on immediate values
-    ;; (zero TLS loads) and nursery/non-young writes, tailcalling rt_w1s_rem_grow_and_push only to grow remset.
-    (routine "rt_rem_slot" ((slot_addr i64) (vw i64)) -> ()
+    (routine "rt_rem_slot" (($x7 slot_addr vw))
+      ->
+      ()
       (attrs noguard)
       (store i64 (i64->ptr slot_addr) 0 vw)
       (let ((tg i64 (and vw 7)))
-        (if (u>= (- tg 1) 6)
-          (ret))
-        (let* ((ns i64 (tc-load nursery-start))
-               (nsz i64 (- (tc-load nursery-end) ns))
-               (adepth i64 (tc-load arena-depth)))
-          (if (== adepth 0)
-            (progn
-              (if (u< (- slot_addr ns) nsz) (ret))
-              (if (u>= (- (- vw tg) ns) nsz) (ret)))
+        (if (u>= (- tg 1) 6) (ret))
+        ($x8
+          (ns (tc-load nursery-start) nsz (- (tc-load nursery-end) ns) adepth (tc-load arena-depth))
+          ($x13 adepth
+            (progn (if (u< (- slot_addr ns) nsz) (ret)) (if (u>= (- (- vw tg) ns) nsz) (ret)))
             (let ((obj i64 (- vw tg)))
               (if (u>= (- obj ns) nsz) (ret))
-              ;; Track cross-arena escapes in arena dirty bit
-              (let* ((tc i64 (tc-load base))
-                     (a0_hp i64 (load i64 (i64->ptr (+ tc 63424)) 0))
-                     (cur_hp i64 (hp-get)))
+              ($x8
+                (tc (tc-load base) a0_hp (load i64 (i64->ptr (+ tc 63424)) 0) cur_hp (hp-get))
                 (if (and (u>= obj a0_hp) (u< obj cur_hp))
-                  (let ((abase i64 (tc-load arena-base)))
-                    (if (or (u< slot_addr abase) (u>= slot_addr cur_hp))
-                      (let* ((top_ent i64 (+ (+ tc 63424) (shl (- adepth 1) 5)))
-                             (fl i64 (load i64 (i64->ptr top_ent) 16)))
+                  ($x9 (abase (tc-load arena-base))
+                    (if
+                      (or (u< slot_addr abase) (u>= slot_addr cur_hp))
+                      ($x8
+                        (top_ent (+ (+ tc 63424) (shl (- adepth 1) 5)) fl ($x6 top_ent 16))
                         (store i64 (i64->ptr top_ent) 16 (or fl 1)))))))
-              ;; If slot_addr is itself inside the nursery, no old->young entry needed
               (if (u< (- slot_addr ns) nsz) (ret))))
-          (let ((cnt i64 (tc-load remset-count))
-                (cap i64 (tc-load remset-cap))
-                (buf i64 (tc-load remset-buf)))
-            (if (and (!= buf 0) (> cnt 0) (== (loadx i64 (i64->ptr buf) (- cnt 1) 8 0) slot_addr))
-              (ret))
-            (if (or (== buf 0) (>= cnt cap))
-              (tailcall "rt_w1s_rem_grow_and_push" slot_addr))
+          ($x9
+            (cnt (tc-load remset-count) cap (tc-load remset-cap) buf (tc-load remset-buf))
+            (if (and (!= buf 0) (> cnt 0) (== (loadx i64 (i64->ptr buf) (- cnt 1) 8 0) slot_addr)) (ret))
+            ($x16 (or (== buf 0) (>= cnt cap)) "rt_w1s_rem_grow_and_push" slot_addr)
             (storex i64 (i64->ptr buf) cnt 8 0 slot_addr)
             (tc-store remset-count (+ cnt 1))))))
-    (routine "rt_arena_enter" () -> ()
+    (routine "rt_arena_enter" ()
+      ->
+      ()
       (attrs noguard)
       (let ((depth i64 (tc-load arena-depth)))
-        (if (!= depth 0)
+        ($x12 depth
           (progn
-            (if (u>= depth 64)
-              (progn (call-void "rt_err_arena_depth") (ret)))
-            (let* ((tc i64 (tc-load base))
-                   (ent ptr (i64->ptr (+ (+ tc 63424) (shl depth 5))))
-                   (cur_hp i64 (hp-get))
-                   (caller_fp i64 (load i64 (i64->ptr (fp-get)) 0)))
-              (store i64 ent 0 cur_hp)
-              ;; [8] = GC epoch (minor + major count, low 32 bits) | remset count at entry << 32 (rt_arena_exit)
-              (store i64 ent 8 (or (and (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 4294967295)
-                                   (shl (tc-load remset-count) 32)))
-              (store i64 ent 16 (shl (tc-load catch-top) 1))
-              (store i64 ent 24 caller_fp)
+            ($x11 (u>= depth 64) (call-void "rt_err_arena_depth") (ret))
+            (let*
+              ((tc i64 (tc-load base))
+                (ent ptr (i64->ptr (+ (+ tc 63424) (shl depth 5))))
+                ($x2 cur_hp (hp-get) caller_fp ($x6 (fp-get) 0)))
+              ($x3 ent 0 cur_hp 8
+                ($x20 (and (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 4294967295) (tc-load remset-count) 32)
+                16
+                (shl (tc-load catch-top) 1)
+                24
+                caller_fp)
               (tc-store arena-base cur_hp)
               (tc-store arena-depth (+ depth 1))
               (storex i64 (i64->ptr (+ tc 72192)) depth 8 0 (tc-load arena-epoch))
               (tc-store arena-epoch 0)
               (ret))))
-        (let* ((tc i64 (tc-load base))
-               (ent ptr (i64->ptr (+ tc 63424)))
-               (cur_hp i64 (hp-get))
-               (caller_fp i64 (load i64 (i64->ptr (fp-get)) 0)))
-          (store i64 ent 0 cur_hp)
-          (store i64 ent 8 (or (and (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 4294967295)
-                               (shl (tc-load remset-count) 32)))
-          (store i64 ent 16 (shl (tc-load catch-top) 1))
-          (store i64 ent 24 caller_fp)
+        (let*
+          ((tc i64 (tc-load base)) (ent ptr (i64->ptr (+ tc 63424))) ($x2 cur_hp (hp-get) caller_fp ($x6 (fp-get) 0)))
+          ($x3 ent 0 cur_hp 8
+            ($x20 (and (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 4294967295) (tc-load remset-count) 32)
+            16
+            (shl (tc-load catch-top) 1)
+            24
+            caller_fp)
           (tc-store arena-base cur_hp)
           (tc-store arena-depth (+ depth 1))
-          (if (!= (tc-load arena-epoch) 0)
-            (tc-store arena-epoch depth))
+          ($x12 (tc-load arena-epoch) (tc-store arena-epoch depth))
           (ret))))
-    (routine "rt_arena_unwind_to" ((fp i64) (cb i64)) -> ()
+    (routine "rt_arena_unwind_to" (($x7 fp cb))
+      ->
+      ()
       (attrs noguard)
-      (let* ((orig_depth i64 (tc-load arena-depth))
-             (depth i64 orig_depth)
-             (tc i64 (tc-load base))
-             (arr i64 (+ tc 63424))
-             (new_abase i64 0))
+      ($x8
+        (orig_depth (tc-load arena-depth) depth orig_depth tc (tc-load base) arr (+ tc 63424) new_abase 0)
         (while (> depth 0)
-          (let* ((ent i64 (+ arr (shl (- depth 1) 5)))
-                 (efp i64 (load i64 (i64->ptr ent) 24)))
+          ($x8
+            (ent (+ arr (shl (- depth 1) 5)) efp ($x6 ent 24))
             (if (u< efp fp)
               (set! depth (- depth 1))
-              (if (and (== efp fp) (!= cb 0)
-                       (u>= (shr (load i64 (i64->ptr ent) 16) 1) cb))
+              (if
+                (and (== efp fp) (!= cb 0) (u>= (shr (load i64 (i64->ptr ent) 16) 1) cb))
                 (set! depth (- depth 1))
                 (progn
                   (store i64 (i64->ptr ent) 16 (or (load i64 (i64->ptr ent) 16) 1))
-                  (set! new_abase (load i64 (i64->ptr ent) 0))
+                  (set! new_abase ($x6 ent 0))
                   (break))))))
-        (if (< depth orig_depth)
-          (call-void "rt_w1s_sync_arenas" (+ arr (shl depth 5)) 0))
+        (if (< depth orig_depth) (call-void "rt_w1s_sync_arenas" (+ arr (shl depth 5)) 0))
         (tc-store arena-depth depth)
         (tc-store arena-base new_abase)
         (if (and (< depth orig_depth) (> depth 0))
-          (tc-store arena-epoch (loadx i64 (i64->ptr (+ arr 8768)) depth 8 0)))))
-   ))
+          (tc-store arena-epoch (loadx i64 (i64->ptr (+ arr 8768)) depth 8 0)))))))
 
 ;; Tree substitution helper: splices dynamically-built peak-tracking forms into quoted routine lists
 ;; at placeholder `'_` (zero extra symbols or static xa_qs_cells .bss in build/alien-compiler).
@@ -572,263 +562,246 @@
 ;; Part 3 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 6 routines.
 (def- xa-air-rt-w1s-gc-arena-routines-part-03 ()
   '(
-    ;; rt_alloc_slow hook: bumping to end address `need` overflowed the young space. While a with-arena frame is open
-    ;; outside the sandbox and this thread's nursery is the base of the reservation (heap limit == nursery-end), record
-    ;; the pre-growth nursery-end at TC+73768 (on first growth) and raise nursery-end and the heap limit (reusing any
-    ;; prefaulted hwm prefix; for small overflows below nursery-size/4, stepping proportionally from min(256 KiB, step)
-    ;; doubling up to nursery-size, and stepping by nursery-size for larger overflows; prefault helper spawns gated on
-    ;; >= 4 MiB single-request and total growth), capped at rt_nur_rsv_end (and ALIEN_MAX_HEAP). Returns 1 when `need`
-    ;; now fits, else 0 (the caller collects, shrinking young space back).
-    (routine "rt_w1s_arena_grow_at" ((need i64)) -> (i64)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2)
-        (ret 0))
-      (let* ((ns i64 (tc-load nursery-start))
-             (ne i64 (tc-load nursery-end))
-             (step i64 (tc-load nursery-size))
-             (rb i64 (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0))
-             (re0 i64 (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_end")) 0)))
-        (if (or (== rb 0) (!= ns rb) (!= (hl-get) ne) (<= step 0) (u<= re0 ns) (u<= need ne))
-          (ret 0))
-        (let ((re i64 (+ ns (call "rt_w1s_clamp_cap" (- re0 ns)))))
-        (if (u> need re)
-          (ret 0))
-        (let* ((tcb i64 (tc-load base))
-               (t73 i64 (+ tcb 73760))
-               (hwm i64 (load i64 (i64->ptr t73) 0))
-               (cur i64 (- ne ns))
-               (nne i64 ne))
-          (if (== (load i64 (i64->ptr t73) 8) 0)
-            (store i64 (i64->ptr t73) 8 ne))
-          (if (and (u< cur step) (> cur 0))
-            (let* ((warm i64 (if (and (u> hwm ne) (u<= hwm re)) (- hwm ns) cur))
-                   (tgt i64 (if (or (u>= cur 8388608) (u> (- need ns) 8388608)) step warm)))
-              (while (and (u< tgt step) (u< (+ ns tgt) need))
-                (set! tgt (shl tgt 1)))
-              (if (u> tgt step) (set! tgt step))
-              (set! nne (+ ns tgt))))
-          (if (u< nne need)
-            (let ((rem i64 (- need nne)))
-              (if (u< rem (shr step 2))
-                (let* ((base_e i64 (+ ns step))
-                       (tail i64 (- nne base_e))
-                       (ts i64 (if (and (u> nne base_e) (u> tail 262144)) tail 262144)))
-                  (while (and (u< ts step) (u< ts rem))
-                    (set! ts (shl ts 1)))
-                  (set! nne (+ nne (if (u> ts step) step ts))))
-                (while (u< nne need)
-                  (set! nne (+ nne step))))))
-          (if (u> nne re) (set! nne re))
-          (tc-store nursery-end nne)
-          (hl-set nne)
-          (if (and (u>= (- need ne) 4194304)
-                   (== (or (or (tc-load sandbox) (tc-load non-main))
-                           (or (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0)
-                               (or (load i64 (i64->ptr (+ tcb 122888)) 0)
-                                   (load i64 (i64->ptr (+ tcb 123000)) 0)))) 0)
-                   (== (call "rt_w1s_env_flag1" (data "rt_d_w1s_env_noprefault") 18) 0))
-            (let* ((pf_lo0 i64 (+ need 262144))
-                   (pf_lo i64 (if (u> hwm pf_lo0) hwm pf_lo0))
-                   (pf_cap i64 (+ pf_lo 67108864))
-                   (pf_hi i64 (if (u< pf_cap nne) pf_cap nne)))
-              (if (and (u> pf_lo0 need) (u< pf_lo pf_hi))
-                (progn
+    (routine "rt_w1s_arena_grow_at" ((need i64))
+      i64
+      (if (== (tc-load sandbox) 2) (ret 0))
+      ($x8
+        (ns (tc-load nursery-start)
+          ne
+          (tc-load nursery-end)
+          step
+          (tc-load nursery-size)
+          rb
+          (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0)
+          re0
+          (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_end")) 0))
+        (if (or (== rb 0) (!= ns rb) (!= (hl-get) ne) (<= step 0) (u<= re0 ns) (u<= need ne)) (ret 0))
+        ($x9
+          (re (+ ns (call "rt_w1s_clamp_cap" (- re0 ns))))
+          (if (u> need re) (ret 0))
+          ($x8
+            (tcb (tc-load base) t73 (+ tcb 73760) hwm ($x6 t73 0) cur (- ne ns) nne ne)
+            ($x13 ($x6 t73 8) (store i64 (i64->ptr t73) 8 ne))
+            (if (and (u< cur step) (> cur 0))
+              ($x8
+                (warm
+                  (if (and (u> hwm ne) (u<= hwm re)) (- hwm ns) cur)
+                  tgt
+                  (if (or (u>= cur 8388608) (u> (- need ns) 8388608)) step warm))
+                (while (and (u< tgt step) (u< (+ ns tgt) need)) (set! tgt (shl tgt 1)))
+                ($x15 (u> tgt step) tgt step)
+                (set! nne (+ ns tgt))))
+            (if (u< nne need)
+              ($x9 (rem (- need nne))
+                (if (u< rem (shr step 2))
+                  ($x8
+                    (base_e (+ ns step)
+                      tail
+                      (- nne base_e)
+                      ts
+                      (if (and (u> nne base_e) (u> tail 262144)) tail 262144))
+                    (while (and (u< ts step) (u< ts rem)) (set! ts (shl ts 1)))
+                    ($x23 nne (if (u> ts step) step ts)))
+                  (while (u< nne need) ($x23 nne step)))))
+            ($x15 (u> nne re) nne re)
+            (tc-store nursery-end nne)
+            (hl-set nne)
+            (if
+              (and (u>= (- need ne) 4194304)
+                (==
+                  (or
+                    (or (tc-load sandbox) (tc-load non-main))
+                    (or
+                      (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0)
+                      (or (load i64 (i64->ptr (+ tcb 122888)) 0) (load i64 (i64->ptr (+ tcb 123000)) 0))))
+                  0)
+                (== (call "rt_w1s_env_flag1" (data "rt_d_w1s_env_noprefault") 18) 0))
+              ($x8
+                (pf_lo0 (+ need 262144)
+                  pf_lo
+                  (if (u> hwm pf_lo0) hwm pf_lo0)
+                  pf_cap
+                  (+ pf_lo 67108864)
+                  pf_hi
+                  (if (u< pf_cap nne) pf_cap nne))
+                ($x11 (and (u> pf_lo0 need) (u< pf_lo pf_hi))
                   (store i64 (i64->ptr t73) 0 pf_hi)
-                  (let ((_pid i64 (call "rt_w1s_helper_spawn" 1 pf_lo pf_hi)))
-                    (ret 1))))))
-          (ret 1)))))
-    ;; Clamp byte size sz by any active hard old-gen heap cap (rt_w1s_max_heap_cap).
-    (routine "rt_w1s_clamp_cap" ((sz i64)) -> (i64)
-      (attrs noguard)
-      (let ((mcap i64 (call "rt_w1s_max_heap_cap")))
-        (ret (if (and (> mcap 0) (u< mcap sz)) mcap sz))))
-    ;; Young-space end to install after collecting the nursery [ns, ne) or shrinking an outermost arena growth: the
-    ;; saved pre-growth soft end (TC+73768) or base + nursery-size when ns is the base of the with-arena reservation
-    ;; and no sandbox is active, else ne. Sandbox GCs keep ne: sandbox exit restores the heap limit saved at entry.
-    (routine "rt_w1s_nursery_soft_end" ((ns i64) (ne i64)) -> (i64)
-      (attrs noguard)
+                  ($x9 (_pid (call "rt_w1s_helper_spawn" 1 pf_lo pf_hi)) (ret 1)))))
+            (ret 1)))))
+    (routine "rt_w1s_clamp_cap" ((sz i64))
+      i64
+      (let ((mcap i64 (call "rt_w1s_max_heap_cap"))) (ret (if (and (> mcap 0) (u< mcap sz)) mcap sz))))
+    (routine "rt_w1s_nursery_soft_end" (($x7 ns ne))
+      i64
       (if (== (tc-load sandbox) 2) (ret ne))
-      (let* ((rb i64 (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0))
-             (sne i64 (load i64 (i64->ptr (+ (tc-load base) 73768)) 0))
-             (base_ne i64 (if (and (!= rb 0) (== ns rb) (!= sne 0) (u> sne ns) (u< sne ne)) sne ne))
-             (cur i64 (- base_ne ns))
-             (lim i64 (if (and (!= rb 0) (== ns rb)) (tc-load nursery-size) cur)))
+      ($x8
+        (rb
+          (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0)
+          sne
+          ($x6 (+ (tc-load base) 73768) 0)
+          base_ne
+          (if (and (!= rb 0) (== ns rb) (!= sne 0) (u> sne ns) (u< sne ne)) sne ne)
+          cur
+          (- base_ne ns)
+          lim
+          (if (and (!= rb 0) (== ns rb)) (tc-load nursery-size) cur))
         (ret (+ ns (call "rt_w1s_clamp_cap" (if (u< lim cur) lim cur))))))
-    ;; Outermost with-arena exit (depth now 0): drop region growth back to the saved soft end (or base + nursery-size)
-    ;; once the bump pointer is back at or below se, so code after the scope does not inherit the grown nursery.
-    (routine "rt_w1s_nursery_shrink" () -> ()
+    (routine "rt_w1s_nursery_shrink" ()
+      ->
+      ()
       (attrs noguard)
-      (if (!= (tc-load arena-depth) 0)
-        (ret))
-      (let* ((tc i64 (tc-load base))
-             (ns i64 (tc-load nursery-start))
-             (ne i64 (tc-load nursery-end))
-             (se i64 (call "rt_w1s_nursery_soft_end" ns ne)))
+      (if (!= (tc-load arena-depth) 0) (ret))
+      ($x8
+        (tc (tc-load base)
+          ns
+          (tc-load nursery-start)
+          ne
+          (tc-load nursery-end)
+          se
+          (call "rt_w1s_nursery_soft_end" ns ne))
         (if (and (u< se ne) (u<= (hp-get) se))
           (progn
             (impl (apple (if (!= (call "rt_pal_darwin_reuse_nur") 0) (ret))))
-            (if (== (hl-get) ne)
-              (progn (tc-store nursery-end se) (hl-set se) (store i64 (i64->ptr (+ tc 73768)) 0 0))))
-          (if (and (u<= ne se) (!= (load i64 (i64->ptr (+ tc 73768)) 0) 0))
-            (store i64 (i64->ptr (+ tc 73768)) 0 0)))))
-    ;; Unmap the nursery [ns, ne) a GC is replacing with a staged larger one. The reservation's base unmaps the whole
-    ;; reservation and disables region growth first (rt_nur_rsv_* = 0 before the range can be reused by another mapping).
-    (routine "rt_w1s_nursery_unmap" ((ns i64) (ne i64)) -> ()
+            ($x11 (== (hl-get) ne) (tc-store nursery-end se) (hl-set se) (store i64 (i64->ptr (+ tc 73768)) 0 0)))
+          (if (and (u<= ne se) (!= (load i64 (i64->ptr (+ tc 73768)) 0) 0)) (store i64 (i64->ptr (+ tc 73768)) 0 0)))))
+    (routine "rt_w1s_nursery_unmap" (($x7 ns ne))
+      ->
+      ()
       (attrs noguard)
-      (let* ((rbp_a ptr (i64->ptr (sym-addr "rt_nur_rsv_base")))
-             (rep_a ptr (i64->ptr (sym-addr "rt_nur_rsv_end")))
-             (rb i64 (load-acq i64 rbp_a 0))
-             (re i64 (load-acq i64 rep_a 0)))
+      (let*
+        ((rbp_a ptr (i64->ptr (sym-addr "rt_nur_rsv_base")))
+          (rep_a ptr (i64->ptr (sym-addr "rt_nur_rsv_end")))
+          ($x2 rb (load-acq i64 rbp_a 0) re (load-acq i64 rep_a 0)))
         (if (and (!= rb 0) (== ns rb) (u> re rb))
-          (progn
-            (store-rel i64 rbp_a 0 0)
+          (progn (store-rel i64 rbp_a 0 0)
             (store-rel i64 rep_a 0 0)
             (let ((tc i64 (tc-load base)))
               (store i64 (i64->ptr (+ tc 73760)) 0 0)
               (store i64 (i64->ptr (+ tc 73768)) 0 0))
             (sys-void munmap rb (- re rb)))
           (sys-void munmap ns (- ne ns)))))
-    (routine "rt_w1s_arena_do_reset" ((tc i64) (saved_hp i64)) -> ()
+    (routine "rt_w1s_arena_do_reset" (($x7 tc saved_hp))
+      ->
+      ()
       (attrs noguard)
-      (if (!= (load i64 (i64->ptr (+ tc 69720)) 0) 0)
-        (call-void "rt_w1s_fut_weak_sweep" tc saved_hp (hp-get) 0 0 0))
-      (let ((mode i64 (load i64 (i64->ptr (+ tc 320)) 0)))
-        (if (!= mode 2)
-          (progn
-            (hp-set saved_hp)
-            (call-void "rt_w1s_nursery_shrink")
-            (ret)))
-        (let ((cur_hp i64 (hp-get))
-              (sbhp i64 (load i64 (i64->ptr (+ tc 408)) 0)))
+      (if (!= (load i64 (i64->ptr (+ tc 69720)) 0) 0) (call-void "rt_w1s_fut_weak_sweep" tc saved_hp (hp-get) 0 0 0))
+      ($x9
+        (mode (load i64 (i64->ptr (+ tc 320)) 0))
+        ($x11 (!= mode 2) (hp-set saved_hp) (call-void "rt_w1s_nursery_shrink") (ret))
+        ($x9
+          (cur_hp (hp-get) sbhp (load i64 (i64->ptr (+ tc 408)) 0))
           (if (u> cur_hp sbhp)
-            (let ((recl i64 (- cur_hp sbhp))
-                  (mlft i64 (load i64 (i64->ptr (+ tc 336)) 0)))
-              (if (u> recl mlft)
-                (progn
-                  (store i64 (i64->ptr (+ tc 336)) 0 0)
-                  (call-void "rt_w1s_fatal_sb_mem")
-                  (ret)))
+            ($x9
+              (recl (- cur_hp sbhp) mlft (load i64 (i64->ptr (+ tc 336)) 0))
+              ($x11 (u> recl mlft) (store i64 (i64->ptr (+ tc 336)) 0 0) (call-void "rt_w1s_fatal_sb_mem") (ret))
               (store i64 (i64->ptr (+ tc 336)) 0 (- mlft recl))))
           (store i64 (i64->ptr (+ tc 408)) 0 saved_hp)
           (hp-set saved_hp)
-          (let* ((sb_hl i64 (load i64 (i64->ptr (+ tc 368)) 0))
-                 (mlft2 i64 (load i64 (i64->ptr (+ tc 336)) 0))
-                 (avail i64 (if (u>= sb_hl saved_hp) (- sb_hl saved_hp) 0)))
-            (if (u< mlft2 avail)
-              (hl-set (+ saved_hp mlft2))
-              (hl-set sb_hl))))))
-   ))
+          ($x8
+            (sb_hl (load i64 (i64->ptr (+ tc 368)) 0)
+              mlft2
+              (load i64 (i64->ptr (+ tc 336)) 0)
+              avail
+              (if (u>= sb_hl saved_hp) (- sb_hl saved_hp) 0))
+            (if (u< mlft2 avail) (hl-set (+ saved_hp mlft2)) (hl-set sb_hl))))))))
 
 ;; Part 4 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 3 routines.
 (def- xa-air-rt-w1s-gc-arena-routines-part-04 ()
   '(
-    ;; Install a demand-paged old space (first releasing any inactive old-alt ring/to-space left behind when
-    ;; old-start == 0), or return 0 on cap or mmap failure leaving the active heap intact.
-    (routine "rt_w1s_old_try_init" ((isz i64)) -> (i64)
-      (attrs noguard)
+    (routine "rt_w1s_old_try_init" ((isz i64))
+      i64
       (let ((mcap i64 (call "rt_w1s_max_heap_cap"))) (if (and (> mcap 0) (u> isz mcap)) (ret 0)))
-      (let* ((alt_s i64 (tc-load old-alt-start))
-             (alt_e i64 (tc-load old-alt-end)))
+      ($x8
+        (alt_s (tc-load old-alt-start) alt_e (tc-load old-alt-end))
         (impl (apple (store i64 (i64->ptr (+ (tc-load base) 73792)) 0 0)))
         (if (!= (and alt_s 1) 0)
           (call-void "rt_w1s_ring_leave" 0 0)
           (if (and (!= alt_s 0) (u> alt_e alt_s))
-            (progn
-              (sys-void munmap alt_s (- alt_e alt_s))
-              (tc-store old-alt-start 0)
-              (tc-store old-alt-end 0)))))
-      (let ((m i64 (sys mmap 0 isz 3 34 -1 0))) (if (or (<= m 0) (u> m -4096)) (ret 0))
+            (progn (sys-void munmap alt_s (- alt_e alt_s)) (tc-store old-alt-start 0) (tc-store old-alt-end 0)))))
+      (let ((m i64 (sys mmap 0 isz 3 34 -1 0)))
+        (if (or (<= m 0) (u> m -4096)) (ret 0))
         (call-void "rt_w1s_thp_hint" m isz 2097152)
         (tc-store old-start m)
         (tc-store old-bump m)
         (tc-store old-end (+ m isz))
         (store i64 (i64->ptr (+ (tc-load base) 184)) 0 0)
-        (if (== (tc-load semi-size) 0)
-          (tc-store semi-size isz))
+        (if (== (tc-load semi-size) 0) (tc-store semi-size isz))
         (ret 1)))
-    ;; Non-sandbox major GC entry (aliased over `rt_w1s_sb_gc_entry` in `xa-air-rt-nonjit-sb-alts`).
-    (routine "rt_w1s_gc_entry_nosb" ((req i64)) -> ()
+    (routine "rt_w1s_gc_entry_nosb" ((req i64))
+      ->
+      ()
       (attrs noguard)
       (tc-store is-major req)
       (tailcall "rt_gc_entry"))
-    ;; Charge evacuated old-gen bytes against sandbox mode-2 cumulative memory limit (aliased to no-op in non-JIT builds).
-    (routine "rt_w1s_sb_charge_evac" ((tc i64) (evac_bytes i64)) -> ()
+    (routine "rt_w1s_sb_charge_evac" (($x7 tc evac_bytes))
+      ->
+      ()
       (attrs noguard)
       (if (== (tc-load sandbox) 2)
-        (let* ((cur_hp i64 (hp-get))
-               (sbhp i64 (load i64 (i64->ptr (+ tc 408)) 0))
-               (used i64 (if (u> cur_hp sbhp) (- cur_hp sbhp) 0))
-               (charge i64 (if (u> evac_bytes used) evac_bytes used))
-               (mlft i64 (load i64 (i64->ptr (+ tc 336)) 0)))
-          (if (u> charge mlft)
-            (progn
-              (store i64 (i64->ptr (+ tc 336)) 0 0)
-              (call-void "rt_w1s_fatal_sb_mem")
-              (ret)))
+        ($x8
+          (cur_hp (hp-get)
+            sbhp
+            (load i64 (i64->ptr (+ tc 408)) 0)
+            used
+            (if (u> cur_hp sbhp) (- cur_hp sbhp) 0)
+            charge
+            (if (u> evac_bytes used) evac_bytes used)
+            mlft
+            (load i64 (i64->ptr (+ tc 336)) 0))
+          ($x11 (u> charge mlft) (store i64 (i64->ptr (+ tc 336)) 0 0) (call-void "rt_w1s_fatal_sb_mem") (ret))
           (store i64 (i64->ptr (+ tc 336)) 0 (- mlft charge))
           (store i64 (i64->ptr (+ tc 408)) 0 cur_hp))))
-    ;; Run a major GC (`rt_gc_entry` with `is-major = req`), flushing and re-clamping sandbox mode-2 cumulative
-    ;; heap accounting around the collection. Shared cold path for `rt_old_alloc` and `rt_w1s_arena_exit_evac`.
-    (routine "rt_w1s_sb_gc_entry" ((req i64)) -> ()
+    (routine "rt_w1s_sb_gc_entry" ((req i64))
+      ->
+      ()
       (attrs noguard)
       (let ((tc i64 (tc-load base)))
         (if (== (tc-load sandbox) 2)
-          (let ((cur_hp i64 (hp-get))
-                (sbhp i64 (load i64 (i64->ptr (+ tc 408)) 0)))
+          ($x9
+            (cur_hp (hp-get) sbhp (load i64 (i64->ptr (+ tc 408)) 0))
             (if (u> cur_hp sbhp)
-              (let ((used i64 (- cur_hp sbhp))
-                    (mlft i64 (load i64 (i64->ptr (+ tc 336)) 0)))
-                (if (u> used mlft)
-                  (progn (store i64 (i64->ptr (+ tc 336)) 0 0)
-                         (call-void "rt_w1s_fatal_sb_mem")
-                         (ret)))
+              ($x9
+                (used (- cur_hp sbhp) mlft (load i64 (i64->ptr (+ tc 336)) 0))
+                ($x11 (u> used mlft) (store i64 (i64->ptr (+ tc 336)) 0 0) (call-void "rt_w1s_fatal_sb_mem") (ret))
                 (store i64 (i64->ptr (+ tc 336)) 0 (- mlft used))
                 (store i64 (i64->ptr (+ tc 408)) 0 cur_hp)))
-            (let ((orig_hl i64 (load i64 (i64->ptr (+ tc 368)) 0)))
-              (if (!= orig_hl 0) (hl-set orig_hl)))))
+            (let ((orig_hl i64 (load i64 (i64->ptr (+ tc 368)) 0))) (if (!= orig_hl 0) (hl-set orig_hl)))))
         (tc-store is-major req)
         (call-void "rt_gc_entry")
         (if (== (tc-load sandbox) 2)
-          (let* ((nhp i64 (hp-get))
-                 (nhl i64 (hl-get))
-                 (mlft2 i64 (load i64 (i64->ptr (+ tc 336)) 0))
-                 (avail2 i64 (if (u>= nhl nhp) (- nhl nhp) 0)))
+          (let*
+            ((nhp i64 (hp-get)) (nhl i64 (hl-get))
+              (mlft2 i64 (load i64 (i64->ptr (+ tc 336)) 0))
+              (avail2 i64 (if (u>= nhl nhp) (- nhl nhp) 0)))
             (store i64 (i64->ptr (+ tc 368)) 0 nhl)
             (store i64 (i64->ptr (+ tc 408)) 0 nhp)
             (store i64 (i64->ptr (+ tc 416)) 0 nhp)
-            (if (u< mlft2 avail2)
-              (hl-set (+ nhp mlft2)))))))
-    ;; Old-generation bump allocation of nbytes for a large request (rt_w2s_alloc_old_large): a full old generation
-    ;; first takes a major GC sized for the request (is-major = its size), which rt_gc_run consumes on entry, so a
-    ;; caught OOM from that collection leaves no request behind.
-    (routine "rt_old_alloc" ((nbytes i64)) -> (i64)
-      (attrs noguard)
+            (if (u< mlft2 avail2) (hl-set (+ nhp mlft2)))))))
+    (routine "rt_old_alloc" ((nbytes i64))
+      i64
       (if (u> nbytes 536870912) (progn (call-void "rt_prim_oob") (ret 0)))
-      (let* ((sz i64 (if (<= nbytes 0) 8 (and (+ nbytes 7) -8))) (mcap i64 (call "rt_w1s_max_heap_cap")) (os i64 (tc-load old-start)))
+      ($x8
+        (sz (if (<= nbytes 0) 8 (and (+ nbytes 7) -8)) mcap (call "rt_w1s_max_heap_cap") os (tc-load old-start))
         (if (and (> mcap 0) (u> sz mcap)) (progn (call-void "rt_gc_oom") (ret 0)))
         (if (== os 0)
-          (let ((isz i64 (call "rt_w1s_old_init_sz" sz (tc-load nursery-size))))
-            (if (== (call "rt_w1s_old_try_init" isz) 0)
-              (progn (call-void "rt_gc_oom") (ret 0)))))
-        (let* ((ob i64 (tc-load old-bump))
-               (oe i64 (tc-load old-end))
-               (soft_oe i64 (call "rt_w1s_old_soft_oe" (tc-load base) (tc-load old-start) oe ob sz)))
+          (let
+            ((isz i64 (call "rt_w1s_old_init_sz" sz (tc-load nursery-size))))
+            (if (== (call "rt_w1s_old_try_init" isz) 0) (progn (call-void "rt_gc_oom") (ret 0)))))
+        ($x8
+          (ob (tc-load old-bump)
+            oe
+            (tc-load old-end)
+            soft_oe
+            (call "rt_w1s_old_soft_oe" (tc-load base) (tc-load old-start) oe ob sz))
           (if (u> (+ ob sz) soft_oe)
-            (progn
-              (call-void "rt_w1s_sb_gc_entry" sz)
-              (set! ob (tc-load old-bump))
-              (set! oe (tc-load old-end))
-              (if (u> (+ ob sz) oe)
-                (progn (call-void "rt_gc_oom") (ret 0)))))
+            (progn (call-void "rt_w1s_sb_gc_entry" sz)
+              ($x10 ob (tc-load old-bump) oe (tc-load old-end))
+              (if (u> (+ ob sz) oe) (progn (call-void "rt_gc_oom") (ret 0)))))
           (impl (apple (if (!= (call "rt_pal_darwin_reuse_old") 0) (progn (call-void "rt_gc_oom") (ret 0)))))
           (tc-store old-bump (+ ob sz))
           (tc-store gc-bytes-alloc (+ (tc-load gc-bytes-alloc) sz))
-          ;; Ring regions are recycled to-spaces, so unlike fresh mmap memory their free tail holds stale words; callers
-          ;; (rt_w2s_alloc_old_large) rely on a zero-filled block on the main heap.
-          (if (!= (and (tc-load old-alt-start) 1) 0)
-            (memset (i64->ptr ob) (trunc i8 0) sz))
-          (ret ob))))
-   ))
+          (if (!= (and (tc-load old-alt-start) 1) 0) (memset (i64->ptr ob) (trunc i8 0) sz))
+          (ret ob))))))
 
 ;; Emit a single 16-byte SIMD copy statement `(vstore (vec i8 16) dp off (vload (vec i8 16) sp off))`.
 (def- xa-w1s-vcpy16 (dp sp off)
@@ -1433,129 +1406,116 @@
 ;; Layout of rt_slab_pool (536 B used, 544 B 16B-aligned in .bss): [0]=lock, [8]=cnt (0..32), [16]=total_bytes (<= 33816576), [24+16*i]={addr, bytes}.
 (def- xa-air-rt-w1s-slab-pool ()
   '(
-    ;; Unified no-TC slab pool entrypoint:
-    ;; op=0: pop exact-size a (if b!=0, fallback to mmap + drain/retry on OOM); returns m or 0.
-    ;; op=1: scrub metadata and return eligible leaf slab (a,b) (evicting cnt-1 outside lock), else munmap.
-    ;; op=2: drain all cached slabs (munmap strictly outside lock; bounded to 33 iterations).
-    (routine "rt_w1s_slab_pool_op" ((op i64) (a i64) (b i64)) -> (i64)
+    (routine "rt_w1s_slab_pool_op" (($x7 op a b))
+      ->
+      (i64)
       (attrs noguard no-tc)
       (impl
         (linux-kernel
-          (let ((p ptr (i64->ptr (sym-addr "rt_slab_pool")))
-                (res i64 0)
-                (rem i64 33))
+          (let
+            ((p ptr (i64->ptr (sym-addr "rt_slab_pool"))) ($x2 res 0 rem 33))
             (if (== op 1)
-              (let* ((mp ptr (i64->ptr a))
-                     (ot i64 (shr (load i64 mp 16) 8)))
+              (let*
+                ((mp ptr (i64->ptr a)) (ot i64 (shr (load i64 mp 16) 8)))
                 (if (and (u>= ot 16) (u<= ot (- b 24))) (store i64 mp (+ ot 16) 0))
-                (store i64 mp 0 0) (store i64 mp 16 0) (store i64 mp 24 0)))
+                ($x3 mp 0 0 16 0 24 0)))
             (while (> rem 0)
-              (let ((ea i64 0) (eb i64 0))
-                (if (and (!= op 1) (or (== (load-acq i64 p 8) 0)
-                                       (and (== op 0) (or (u< a 262144) (u> a 16793600)))))
+              ($x9 (ea 0 eb 0)
+                (if
+                  (and (!= op 1) (or (== (load-acq i64 p 8) 0) (and (== op 0) (or (u< a 262144) (u> a 16793600)))))
                   (set! rem -1)
                   (progn
                     (while (or (!= (load-acq i64 p 0) 0) (!= (xchg i64 p 0 1) 0)) (spin-hint))
-                    (let* ((cnt i64 (load i64 p 8))
-                           (tot i64 (load i64 p 16))
-                           (last i64 (- cnt 1)))
-                      (if (== op 0)
-                        (let ((i i64 last))
-                          (while (>= i 0)
-                            (let ((off i64 (+ 24 (shl i 4))))
-                              (if (== (load i64 p (+ off 8)) a)
-                                (let ((lo i64 (+ 24 (shl last 4))))
-                                  (set! res (load i64 p off))
-                                  (store i64 p off (load i64 p lo))
-                                  (store i64 p (+ off 8) (load i64 p (+ lo 8)))
-                                  (store i64 p 8 last) (store i64 p 16 (- tot a)) (break))))
-                            (set! i (- i 1)))
-                          (set! rem -1))
-                        (if (and (> cnt 0) (or (== op 2) (>= cnt 32) (u> (+ tot b) 33816576)))
-                          (let ((lo i64 (+ 24 (shl last 4))))
-                            (set! ea (load i64 p lo)) (set! eb (load i64 p (+ lo 8)))
-                            (store i64 p 8 last) (store i64 p 16 (- tot eb))
-                            (set! rem (- rem 1)))
-                          (progn
-                            (if (== op 1)
-                              (let ((wo i64 (+ 24 (shl cnt 4))))
-                                (store i64 p wo a) (store i64 p (+ wo 8) b)
-                                (store i64 p 8 (+ cnt 1)) (store i64 p 16 (+ tot b))))
-                            (set! rem -1)))))
+                    ($x8
+                      (cnt (load i64 p 8) tot (load i64 p 16) last (- cnt 1))
+                      ($x13 op
+                        ($x9 (i last)
+                        (while (>= i 0)
+                        ($x9 (off (+ 24 (shl i 4)))
+                        (if (== (load i64 p (+ off 8)) a)
+                        ($x9 (lo (+ 24 (shl last 4)))
+                        (set! res (load i64 p off))
+                        ($x3 p off (load i64 p lo) (+ off 8) (load i64 p (+ lo 8)) 8 last 16 (- tot a))
+                        (break))))
+                        (set! i (- i 1)))
+                        (set! rem -1))
+                        (if
+                        (and (> cnt 0) (or (== op 2) (>= cnt 32) (u> (+ tot b) 33816576)))
+                        ($x9 (lo (+ 24 (shl last 4)))
+                        ($x10 ea (load i64 p lo) eb (load i64 p (+ lo 8)))
+                        ($x3 p 8 last 16 (- tot eb))
+                        (set! rem (- rem 1)))
+                        (progn
+                        (if (== op 1) ($x9 (wo (+ 24 (shl cnt 4))) ($x3 p wo a (+ wo 8) b 8 (+ cnt 1) 16 (+ tot b))))
+                        (set! rem -1)))))
                     (store-rel i64 p 0 0)))
-                (if (!= ea 0) (sys-void munmap ea eb)))
-              (if (and (== res 0) (!= b 0) (<= rem 0) (!= op 1))
-                (progn
-                  (set! res (sys mmap 0 a 3 34 -1 0))
-                  (if (or (<= res 0) (u> res -4096))
-                    (progn
-                      (set! res 0)
-                      (if (and (== op 0) (!= (load-acq i64 p 8) 0))
-                        (progn (set! op 2) (set! rem 33))))))))
+                ($x12 ea (sys-void munmap ea eb)))
+              ($x11
+                (and (== res 0) (!= b 0) (<= rem 0) (!= op 1))
+                (set! res (sys mmap 0 a 3 34 -1 0))
+                ($x11 (or (<= res 0) (u> res -4096))
+                  (set! res 0)
+                  ($x11 (and (== op 0) (!= (load-acq i64 p 8) 0)) ($x10 op 2 rem 33)))))
             (if (and (== op 1) (== rem 0)) (sys-void munmap a b))
             (ret res)))
         (apple
-          (if (and (== op 0) (!= b 0))
-            (let ((m i64 (sys mmap 0 a 3 34 -1 0)))
-              (ret (if (or (<= m 0) (u> m -4096)) 0 m))))
+          (if (and (== op 0) (!= b 0)) ($x9 (m (sys mmap 0 a 3 34 -1 0)) (ret (if (or (<= m 0) (u> m -4096)) 0 m))))
           (if (== op 1) (call-void "rt_pal_munmap_raw" a b))
           (ret 0))
         (portable
-          (if (and (== op 0) (!= b 0))
-            (let ((m i64 (sys mmap 0 a 3 34 -1 0)))
-              (ret (if (or (<= m 0) (u> m -4096)) 0 m))))
+          (if (and (== op 0) (!= b 0)) ($x9 (m (sys mmap 0 a 3 34 -1 0)) (ret (if (or (<= m 0) (u> m -4096)) 0 m))))
           (if (== op 1) (sys-void munmap a b))
           (ret 0))))
-    ;; Decrement refcnt on an sbin/LOS slab given explicit tc (0 = no TC); on 0, return eligible leaf slabs
-    ;; (256 KiB..16 MiB+16 KiB) to rt_slab_pool outside capped heaps, sandboxes, small nurseries (GC64K), and ACR actors.
-    (routine "rt_w1s_slab_drop_tc" ((tc i64) (m i64)) -> ()
+    (routine "rt_w1s_slab_drop_tc" (($x7 tc m))
+      ->
+      ()
       (attrs noguard no-tc)
       (if (== (xadd i64 (i64->ptr m) 8 -1) 1)
-        (let ((bytes i64 (load i64 (i64->ptr m) 0)))
-          (if (and (!= tc 0) (u>= bytes 262144) (u<= bytes 16793600)
-                   (!= (and (load i64 (i64->ptr m) 16) 4) 0)
-                   (u>= (- (load i64 (i64->ptr (+ tc 320)) 0) 1) 2)
-                   (== (load i64 (i64->ptr (+ tc 122888)) 0) 0)
-                   (u>= (load i64 (i64->ptr (+ tc 32)) 0) 1048576)
-                   (== (call "rt_w1s_max_heap_cap_tc" tc) 0))
-            (let ((_d i64 (call "rt_w1s_slab_pool_op" 1 m bytes))) (set! bytes bytes))
-            (impl
-              (apple (call-void "rt_pal_munmap_raw" m bytes))
-              (portable (sys-void munmap m bytes)))))))
-    ;; Size-bucket >= 1 MiB transfer/worker leaf slabs into 16 KiB-aligned power-of-2 + 16 KiB classes (1..16 MiB).
-    (routine "rt_w1s_slab_leaf_bytes" ((need i64)) -> (i64)
+        ($x9 (bytes (load i64 (i64->ptr m) 0))
+          (if
+            (and (!= tc 0)
+              (u>= bytes 262144)
+              (u<= bytes 16793600)
+              (!= (and (load i64 (i64->ptr m) 16) 4) 0)
+              (u>= (- (load i64 (i64->ptr (+ tc 320)) 0) 1) 2)
+              (== (load i64 (i64->ptr (+ tc 122888)) 0) 0)
+              (u>= (load i64 (i64->ptr (+ tc 32)) 0) 1048576)
+              (== (call "rt_w1s_max_heap_cap_tc" tc) 0))
+            ($x9 (_d (call "rt_w1s_slab_pool_op" 1 m bytes)) (set! bytes bytes))
+            (impl (apple (call-void "rt_pal_munmap_raw" m bytes)) (portable (sys-void munmap m bytes)))))))
+    (routine "rt_w1s_slab_leaf_bytes" ((need i64))
+      ->
+      (i64)
       (attrs noguard no-tc)
-      (let ((c i64 1048576) (t i64 (- need 16384)))
+      ($x9 (c 1048576 t (- need 16384))
         (while (and (u< c t) (u< c 16777216)) (set! c (shl c 1)))
-        (if (u<= t c) (ret (+ c 16384)))
+        ($x14 (u<= t c) (+ c 16384))
         (tailcall "rt_w1s_los_map_bytes" need)))
-    ;; Allocate a 1..16 MiB pointer-free leaf into an already-warm pooled sbin slab on a pure pool worker
-    ;; (non-main == 2) for zero-copy handoff in rt_w2p_xf_val_slow (refcnt +1, no memcpy). Returns 0 on pool miss.
-    (routine "rt_w1s_worker_slab_alloc" ((totb i64) (sub i64) (n i64)) -> (i64)
-      (attrs noguard)
+    (routine "rt_w1s_worker_slab_alloc" (($x7 totb sub n))
+      i64
       (impl
         (linux-kernel
-          (let ((tc i64 (tc-load base))
-                (sb i64 (tc-load sandbox)))
-            (if (or (!= (tc-load non-main) 2) (u< totb 1048576) (u> totb 16777232)
-                    (!= (tc-load arena-base) 0) (!= (tc-load arena-depth) 0)
-                    (u< (- sb 1) 2) (> (call "rt_w1s_max_heap_cap") 0)
-                    (!= (load i64 (i64->ptr (+ tc 122888)) 0) 0)
-                    (u< (tc-load nursery-size) 1048576)
-                    (u>= (load i64 (i64->ptr (+ tc 69704)) 0) 16777216))
+          ($x9 (tc (tc-load base) sb (tc-load sandbox))
+            (if
+              (or (!= (tc-load non-main) 2)
+                (u< totb 1048576)
+                (u> totb 16777232)
+                (!= (tc-load arena-base) 0)
+                (!= (tc-load arena-depth) 0)
+                (u< (- sb 1) 2)
+                (> (call "rt_w1s_max_heap_cap") 0)
+                (!= (load i64 (i64->ptr (+ tc 122888)) 0) 0)
+                (u< (tc-load nursery-size) 1048576)
+                (u>= (load i64 (i64->ptr (+ tc 69704)) 0) 16777216))
               (ret 0))
-            (let* ((bytes i64 (call "rt_w1s_slab_leaf_bytes" (+ totb 24)))
-                   (m i64 (call "rt_w1s_slab_pool_op" 0 bytes 0)))
+            ($x8
+              (bytes (call "rt_w1s_slab_leaf_bytes" (+ totb 24)) m (call "rt_w1s_slab_pool_op" 0 bytes 0))
               (if (== m 0) (ret 0))
               (let ((mp ptr (i64->ptr m)))
-                (store i64 mp 0 bytes) (store i64 mp 8 1)
-                (store i64 mp 16 (or (shl totb 8) (or sub 4)))
-                (store i64 mp 24 n) (store i64 mp (+ totb 16) 0)
-                (if (== (call "rt_w1s_los_reg" tc m totb 0) 0)
-                  (progn (sys-void munmap m bytes) (ret 0)))
+                ($x3 mp 0 bytes 8 1 16 (or (shl totb 8) (or sub 4)) 24 n (+ totb 16) 0)
+                ($x13 (call "rt_w1s_los_reg" tc m totb 0) (progn (sys-void munmap m bytes) (ret 0)))
                 (ret (+ m 16))))))
-        (portable (ret 0))))
-   ))
+        (portable (ret 0))))))
 
 ;; Non-moving Large-Object Space (LOS) promotion helpers for pointer-free leaves (>= 256 KiB): slabs use the exact
 ;; xf-leaf layout ([bytes, refcnt, hdr|4, payload..., freeze_memo=0]) tracked in TC+69648 so major GC marks in O(1)
@@ -1673,388 +1633,379 @@
 ;; their bucket instead of mapping 1 MiB up front or filling past 2 MiB and thrashing raw unpooled mmap/munmap pairs.
 (def- xa-air-rt-w1s-old-sizing-routines ()
   '(
-    ;; Initial old-gen mapping size for rt_old_alloc: ACR green actors (TC+122888 != 0) choose the smallest power-of-2
-    ;; pool bucket holding 4*sz + nsz + 4 KiB (capped at 2 MiB unless sz itself exceeds 2 MiB); stock heaps keep 1 MiB.
-    (routine "rt_w1s_old_init_sz" ((sz i64) (nsz i64)) -> (i64)
-      (attrs noguard)
-      (let* ((pgmask i64 (if (== (arch-id) 1) 16383 4095))
-             (need_sz i64 (and (+ sz pgmask) (xor pgmask -1)))
-             (mcap i64 (call "rt_w1s_max_heap_cap"))
-             (tc i64 (tc-load base)))
-        (if (== (load i64 (i64->ptr (+ tc 122888)) 0) 0)
-          (let* ((base0 i64 (if (u> nsz 1048576) nsz 1048576)) (base_sz i64 (if (and (> mcap 0) (u> base0 mcap)) mcap base0)))
+    (routine "rt_w1s_old_init_sz" (($x7 sz nsz))
+      i64
+      ($x8
+        (pgmask (if (== (arch-id) 1) 16383 4095)
+          need_sz
+          (and (+ sz pgmask) (xor pgmask -1))
+          mcap
+          (call "rt_w1s_max_heap_cap")
+          tc
+          (tc-load base))
+        ($x13 (load i64 (i64->ptr (+ tc 122888)) 0)
+          ($x8
+            (base0 (if (u> nsz 1048576) nsz 1048576) base_sz (if (and (> mcap 0) (u> base0 mcap)) mcap base0))
             (ret (if (u< base_sz need_sz) need_sz base_sz))))
-        (if (== (tc-load sandbox) 2) (ret (if (u< need_sz 65536) 65536 need_sz)))
-        (if (u> need_sz 2097152) (ret need_sz))
-        (let* ((want0 i64 (+ (+ (shl sz 2) nsz) 4096))
-               (want i64 (if (and (> mcap 0) (u> want0 mcap)) (if (u> need_sz mcap) need_sz mcap) want0)))
+        ($x14 (== (tc-load sandbox) 2) (if (u< need_sz 65536) 65536 need_sz))
+        ($x14 (u> need_sz 2097152) need_sz)
+        ($x8
+          (want0 ($x40 (shl sz 2) nsz 4096)
+            want
+            (if (and (> mcap 0) (u> want0 mcap)) (if (u> need_sz mcap) need_sz mcap) want0))
           (if (u<= want 65536) (ret 65536))
-          (if (u<= want 131072) (ret 131072))
-          (if (u<= want 262144) (ret 262144))
-          (if (u<= want 524288) (ret 524288))
-          (if (u<= want 1048576) (ret 1048576))
+          ($x14 (u<= want 131072) 131072)
+          ($x14 (u<= want 262144) 262144)
+          ($x14 (u<= want 524288) 524288)
+          ($x14 (u<= want 1048576) 1048576)
           (ret 2097152))))
-    ;; Effective bump limit of rt_old_alloc: oe on stock heaps or non-pooled slabs (clamped to os+mcap when capped),
-    ;; else capped on non-empty ACR pooled slabs (64 KiB..2 MiB) so direct old-gen allocations trigger a same-bucket major GC.
-    (routine "rt_w1s_old_soft_oe" ((tc i64) (os i64) (oe i64) (ob i64) (sz i64)) -> (i64)
-      (attrs noguard)
-      (let ((mcap i64 (call "rt_w1s_max_heap_cap"))) (if (and (> mcap 0) (u> (- oe os) mcap)) (set! oe (+ os mcap))))
-      (if (or (== (load i64 (i64->ptr (+ tc 122888)) 0) 0) (== ob os) (!= (load i64 (i64->ptr (+ tc 122904)) 0) 0)) (ret oe))
+    (routine "rt_w1s_old_soft_oe" (($x7 tc os oe ob sz))
+      i64
+      (let ((mcap i64 (call "rt_w1s_max_heap_cap"))) ($x15 (and (> mcap 0) (u> (- oe os) mcap)) oe (+ os mcap)))
+      (if
+        (or (== (load i64 (i64->ptr (+ tc 122888)) 0) 0) (== ob os) (!= (load i64 (i64->ptr (+ tc 122904)) 0) 0))
+        (ret oe))
       (let ((osz i64 (- oe os)))
-        (if (or (u< osz 65536) (u> osz 2097152) (!= (and osz (- osz 1)) 0))
-          (ret oe))
-        (let* ((nsz i64 (tc-load nursery-size))
-               (semi i64 (tc-load semi-size))
-               (base i64 (if (u< semi 65536) 65536 semi))
-               (r4 i64 (shl sz 2))
-               (span i64 (if (u< base r4) r4 base))
-               (lim1 i64 (+ (+ os (+ span nsz)) 4096))
-               (margin i64 (+ (+ nsz sz) 8192))
-               (lim2 i64 (if (u> osz margin) (+ os (- osz margin)) oe))
-               (lim i64 (if (u< lim1 lim2) lim1 lim2)))
-          (ret (if (u< lim oe) lim oe)))))
-   ))
+        (if (or (u< osz 65536) (u> osz 2097152) (!= (and osz (- osz 1)) 0)) (ret oe))
+        ($x8
+          (nsz (tc-load nursery-size)
+            semi
+            (tc-load semi-size)
+            base
+            (if (u< semi 65536) 65536 semi)
+            r4
+            (shl sz 2)
+            span
+            (if (u< base r4) r4 base)
+            lim1
+            ($x40 os (+ span nsz) 4096)
+            margin
+            ($x40 nsz sz 8192)
+            lim2
+            (if (u> osz margin) (+ os (- osz margin)) oe)
+            lim
+            (if (u< lim1 lim2) lim1 lim2))
+          (ret (if (u< lim oe) lim oe)))))))
 
 ;; Drop future blocks during collection without requiring a current TC.
 (def- xa-air-rt-w1s-gc-future-release ()
   '(
-    ;; Per-thread weak-future table at TC+69720:
-    ;;   Header (32B): [cap, len, dead_head, old_ticks]
-    ;;   Entries (24B each): [fut_obj, blk, reserved]
-    (routine "rt_w1s_fut_release_blk" ((blk i64) (tab i64)) -> ()
+    (routine "rt_w1s_fut_release_blk" (($x7 blk tab))
+      ->
+      ()
       (attrs noguard no-tc)
       (if (<= blk 2) (ret))
-      (let ((old i64 (xadd i64 (i64->ptr (+ blk 56)) 0 -1)))
+      (let
+        ((old i64 (xadd i64 (i64->ptr (+ blk 56)) 0 -1)))
         (if (== old 1)
-          (let ((enc i64 (load-acq i64 (i64->ptr (+ blk 40)) 0)))
-            (if (and (!= (and enc 7) 0) (!= enc 7) (!= (and enc -8) 0))
-              (let* ((em i64 (and enc -8))
-                     (fl i64 (load i64 (i64->ptr em) 16))
-                     (eab i64 (load i64 (i64->ptr em) 8))
-                     ;; deferred to rt_w2p_fut_drain_dead (rt_w2p_msg_free) when freeing the payload must release
-                     ;; references: wire-codec SHARED_BINs/futures (bit 60), remote pending credit (61), or the
-                     ;; SHARED_BIN / future block references a task-value image holds (bit 58)
-                     (need_w2p b1 (or (and (== (and (shr fl 62) 1) 0) (!= (and (shr fl 60) 1) 0))
-                                      (!= (and (shr fl 61) 1) 0)
-                                      (!= (and (shr fl 58) 1) 0))))
-                (if (and need_w2p (!= tab 0))
-                  (progn
-                    (store i64 (i64->ptr blk) 0 (load i64 (i64->ptr tab) 16))
-                    (store i64 (i64->ptr tab) 16 blk)
-                    (ret)))
+          (let
+            ((enc i64 (load-acq i64 (i64->ptr (+ blk 40)) 0)))
+            (if
+              (and (!= (and enc 7) 0) (!= enc 7) (!= (and enc -8) 0))
+              (let*
+                (($x2 em (and enc -8) fl ($x6 em 16) eab ($x6 em 8))
+                  (need_w2p b1
+                    (or
+                      (and (== (and (shr fl 62) 1) 0) (!= (and (shr fl 60) 1) 0))
+                      (!= (and (shr fl 61) 1) 0)
+                      (!= (and (shr fl 58) 1) 0))))
+                ($x11 (and need_w2p (!= tab 0))
+                  (store i64 (i64->ptr blk) 0 (load i64 (i64->ptr tab) 16))
+                  (store i64 (i64->ptr tab) 16 blk)
+                  (ret))
                 (if (> eab 0)
-                  (impl
-                    (apple (call-void "rt_pal_munmap_raw" em eab))
-                    (portable (sys-void munmap em eab))))))
-            (let ((bsz i64 (if (== (arch-id) 1) 16384 4096)))
-              (impl
-                (apple (call-void "rt_pal_munmap_raw" blk bsz))
-                (portable (sys-void munmap blk bsz))))))))
-   ))
+                  (impl (apple (call-void "rt_pal_munmap_raw" em eab)) (portable (sys-void munmap em eab))))))
+            ($x9 (bsz (if (== (arch-id) 1) 16384 4096))
+              (impl (apple (call-void "rt_pal_munmap_raw" blk bsz)) (portable (sys-void munmap blk bsz))))))))))
 
 ;; Part 9 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 5 routines.
 (def- xa-air-rt-w1s-gc-arena-routines-part-09 ()
   '(
-    (routine "rt_w1s_fut_weak_reg_tc" ((tc i64) (fut_obj i64) (blk i64) (free_fn i64)) -> (i64)
-      (attrs noguard)
-      (let ((tab i64 (load i64 (i64->ptr (+ tc 69720)) 0)))
-        (if (!= tab 0)
-          (let ((len i64 (load i64 (i64->ptr tab) 8))
-                (cap i64 (load i64 (i64->ptr tab) 0)))
+    (routine "rt_w1s_fut_weak_reg_tc" (($x7 tc fut_obj blk free_fn))
+      i64
+      (let
+        ((tab i64 (load i64 (i64->ptr (+ tc 69720)) 0)))
+        ($x12 tab
+          ($x9
+            (len (load i64 (i64->ptr tab) 8) cap (load i64 (i64->ptr tab) 0))
             (if (>= len cap)
-              (let* ((old_bytes i64 (and (+ (+ 32 (* cap 24)) 4095) -4096))
-                     (new_bytes i64 (shl old_bytes 1))
-                     (new_cap i64 (udiv (- new_bytes 32) 24))
-                     (ntab i64 (sys mmap 0 new_bytes 3 34 -1 0)))
+              ($x8
+                (old_bytes (and ($x40 32 (* cap 24) 4095) -4096)
+                  new_bytes
+                  (shl old_bytes 1)
+                  new_cap
+                  (udiv (- new_bytes 32) 24)
+                  ntab
+                  (sys mmap 0 new_bytes 3 34 -1 0))
                 (if (or (<= ntab 0) (u> ntab -4096)) (ret 0))
                 (memcpy (i64->ptr ntab) (i64->ptr tab) (+ 32 (* len 24)))
                 (sys-void munmap tab old_bytes)
                 (store i64 (i64->ptr ntab) 0 new_cap)
                 (store i64 (i64->ptr (+ tc 69720)) 0 ntab)
                 (set! tab ntab))))
-          (progn
-            (set! tab (sys mmap 0 4096 3 34 -1 0))
+          (progn (set! tab (sys mmap 0 4096 3 34 -1 0))
             (if (or (<= tab 0) (u> tab -4096)) (ret 0))
-            (store i64 (i64->ptr tab) 0 169)
-            (store i64 (i64->ptr tab) 8 0)
-            (store i64 (i64->ptr tab) 16 0)
-            (store i64 (i64->ptr tab) 24 0)
+            ($x3 (i64->ptr tab) 0 169 8 0 16 0 24 0)
             (store i64 (i64->ptr (+ tc 69720)) 0 tab)))
-        (let* ((len2 i64 (load i64 (i64->ptr tab) 8))
-               (ep ptr (i64->ptr (+ (+ tab 32) (* len2 24)))))
-          (store i64 ep 0 fut_obj)
-          (store i64 ep 8 blk)
-          (store i64 ep 16 0)
+        (let*
+          ((len2 i64 (load i64 (i64->ptr tab) 8)) (ep ptr (i64->ptr ($x40 tab 32 (* len2 24)))))
+          ($x3 ep 0 fut_obj 8 blk 16 0)
           (store i64 (i64->ptr tab) 8 (+ len2 1))
           (ret 1))))
-    (routine "rt_w1s_fut_weak_reg" ((fut_obj i64) (blk i64) (free_fn i64)) -> (i64)
-      (attrs noguard)
+    (routine "rt_w1s_fut_weak_reg" (($x7 fut_obj blk free_fn))
+      i64
       (tailcall "rt_w1s_fut_weak_reg_tc" (tc-load base) fut_obj blk free_fn))
-    (routine "rt_w1s_fut_weak_unreg" ((blk i64)) -> ()
+    (routine "rt_w1s_fut_weak_unreg" ((blk i64))
+      ->
+      ()
       (attrs noguard)
-      (let* ((tc i64 (tc-load base))
-             (tab i64 (load i64 (i64->ptr (+ tc 69720)) 0)))
+      ($x8
+        (tc (tc-load base) tab (load i64 (i64->ptr (+ tc 69720)) 0))
         (if (== tab 0) (ret))
-        (let ((len i64 (load i64 (i64->ptr tab) 8))
-              (ep i64 (+ tab 32))
-              (i i64 0))
+        ($x9
+          (len (load i64 (i64->ptr tab) 8) ep (+ tab 32) i 0)
           (while (< i len)
-            (let ((off i64 (* i 24)))
-              (if (== (load i64 (i64->ptr ep) (+ off 8)) blk)
-                (let ((last i64 (- len 1)))
+            ($x9 (off (* i 24))
+              (if (== ($x6 ep (+ off 8)) blk)
+                ($x9 (last (- len 1))
                   (if (!= i last)
-                    (let ((loff i64 (* last 24)))
-                      (store i64 (i64->ptr ep) off (load i64 (i64->ptr ep) loff))
-                      (store i64 (i64->ptr ep) (+ off 8) (load i64 (i64->ptr ep) (+ loff 8)))
-                      (store i64 (i64->ptr ep) (+ off 16) (load i64 (i64->ptr ep) (+ loff 16)))))
+                    ($x9 (loff (* last 24))
+                      ($x3 (i64->ptr ep)
+                        off
+                        ($x6 ep loff)
+                        (+ off 8)
+                        ($x6 ep (+ loff 8))
+                        (+ off 16)
+                        ($x6 ep (+ loff 16)))))
                   (store i64 (i64->ptr tab) 8 last)
                   (ret))))
             (set! i (+ i 1))))))
-    (routine "rt_w1s_fut_weak_sweep" ((tc i64) (ns i64) (ne i64) (os i64) (oe i64) (is_maj i64)) -> ()
+    (routine "rt_w1s_fut_weak_sweep" (($x7 tc ns ne os oe is_maj))
+      ->
+      ()
       (attrs noguard)
-      (let ((tab i64 (load i64 (i64->ptr (+ tc 69720)) 0)))
+      (let
+        ((tab i64 (load i64 (i64->ptr (+ tc 69720)) 0)))
         (if (== tab 0) (ret))
-        (let ((len i64 (load i64 (i64->ptr tab) 8))
-              (ep i64 (+ tab 32))
-              (nsz i64 (- ne ns))
-              (osz i64 (- oe os))
-              (i i64 0)
-              (w i64 0)
-              (has_old i64 0))
+        ($x9
+          (len (load i64 (i64->ptr tab) 8) ep (+ tab 32) nsz (- ne ns) osz (- oe os) i 0 w 0 has_old 0)
           (while (< i len)
-            (let* ((off i64 (* i 24))
-                   (fobj i64 (load i64 (i64->ptr ep) off))
-                   (blk i64 (load i64 (i64->ptr ep) (+ off 8)))
-                   (in_n b1 (and (!= ns 0) (u< (- fobj ns) nsz)))
-                   (in_o b1 (and (!= is_maj 0) (!= os 0) (u< (- fobj os) osz))))
+            (let*
+              (($x2 off (* i 24) fobj ($x6 ep off) blk ($x6 ep (+ off 8)))
+                (in_n b1 (and (!= ns 0) (u< (- fobj ns) nsz)))
+                (in_o b1 (and (!= is_maj 0) (!= os 0) (u< (- fobj os) osz))))
               (if (or in_n in_o)
-                (let ((hdr i64 (load i64 (i64->ptr fobj) 0)))
-                  (if (!= (and hdr 1) 0)
-                    (let ((moved i64 (- hdr 1))
-                          (woff i64 (* w 24)))
-                      (store i64 (i64->ptr ep) woff moved)
-                      (store i64 (i64->ptr ep) (+ woff 8) blk)
+                ($x9 (hdr ($x6 fobj 0))
+                  ($x12 (and hdr 1)
+                    ($x9 (moved (- hdr 1) woff (* w 24))
+                      ($x3 (i64->ptr ep) woff moved (+ woff 8) blk)
                       (set! w (+ w 1)))
                     (call-void "rt_w1s_fut_release_blk" blk tab)))
-                (let ((woff i64 (* w 24)))
-                  (if (!= w i)
-                    (progn
-                      (store i64 (i64->ptr ep) woff fobj)
-                      (store i64 (i64->ptr ep) (+ woff 8) blk)))
+                ($x9 (woff (* w 24))
+                  ($x11 (!= w i) ($x3 (i64->ptr ep) woff fobj (+ woff 8) blk))
                   (set! w (+ w 1))
-                  (if (and (!= os 0) (u< (- fobj os) osz))
-                    (set! has_old 1)))))
+                  ($x15 (and (!= os 0) (u< (- fobj os) osz)) has_old 1))))
             (set! i (+ i 1)))
           (store i64 (i64->ptr tab) 8 w)
           (if (!= is_maj 0)
             (store i64 (i64->ptr tab) 24 (shl w 32))
-            (if (and (!= os 0) (!= has_old 0))
-              (store i64 (i64->ptr tab) 24 (+ (load i64 (i64->ptr tab) 24) 1)))))))
-    ;; Final detach cannot run the regular message codec (the host's TC is already restored).
-    ;; Dead future results are page-aligned transfer images, never mailbox/wire messages.
-    ;; Walk their reference lists before unmapping the weak table; nested future drops append to it.
-    (routine "rt_w1s_fut_drain_final" ((tab i64)) -> ()
+            (if (and (!= os 0) (!= has_old 0)) (store i64 (i64->ptr tab) 24 (+ (load i64 (i64->ptr tab) 24) 1)))))))
+    (routine "rt_w1s_fut_drain_final" ((tab i64))
+      ->
+      ()
       (attrs noguard no-tc)
-      (let ((tp ptr (i64->ptr tab))
-            (bsz i64 (if (== (arch-id) 1) 16384 4096))
-            (blk i64 (load i64 (i64->ptr tab) 16)))
+      (let
+        ((tp ptr (i64->ptr tab)) ($x2 bsz (if (== (arch-id) 1) 16384 4096) blk (load i64 (i64->ptr tab) 16)))
         (while (!= blk 0)
           (store i64 tp 16 (load i64 (i64->ptr blk) 0))
-          (let ((m i64 (and (load-acq i64 (i64->ptr blk) 40) -8)))
-            (if (!= m 0)
-              (let* ((mp ptr (i64->ptr m))
-                     (bytes i64 (load i64 mp 8)))
-                (if (!= (and (load i64 mp 16) 288230376151711744) 0)
-                  (let ((rp i64 (+ m (+ 48 (load i64 mp 32))))
-                        (nr i64 (load i64 mp 40))
-                        (i i64 0))
+          ($x9
+            (m (and (load-acq i64 (i64->ptr blk) 40) -8))
+            ($x12 m
+              (let*
+                ((mp ptr (i64->ptr m)) (bytes i64 (load i64 mp 8)))
+                ($x12
+                  (and (load i64 mp 16) 288230376151711744)
+                  ($x9
+                    (rp (+ m (+ 48 (load i64 mp 32))) nr (load i64 mp 40) i 0)
                     (while (< i nr)
-                      (let* ((r i64 (loadx i64 (i64->ptr rp) i 8 0))
-                             (k i64 (and r 7)))
+                      ($x8
+                        (r (loadx i64 (i64->ptr rp) i 8 0) k (and r 7))
                         (if (or (== k 1) (== k 3))
-                          (call-void "rt_w1s_los_drop" (- r k))
-                          (if (== k 2) (call-void "rt_w1s_fut_release_blk" (- r 2) tab))))
+                        (call-void "rt_w1s_los_drop" (- r k))
+                        (if (== k 2) (call-void "rt_w1s_fut_release_blk" (- r 2) tab))))
                       (set! i (+ i 1)))))
-                (impl
-                  (apple (call-void "rt_pal_munmap_raw" m bytes))
-                  (portable (sys-void munmap m bytes))))))
-          (impl
-            (apple (call-void "rt_pal_munmap_raw" blk bsz))
-            (portable (sys-void munmap blk bsz)))
+                (impl (apple (call-void "rt_pal_munmap_raw" m bytes)) (portable (sys-void munmap m bytes))))))
+          (impl (apple (call-void "rt_pal_munmap_raw" blk bsz)) (portable (sys-void munmap blk bsz)))
           (set! blk (load i64 (i64->ptr tab) 16)))))
-    (routine "rt_w1s_fut_weak_release_all" ((tc i64) (unmap_tab i64)) -> ()
+    (routine "rt_w1s_fut_weak_release_all" (($x7 tc unmap_tab))
+      ->
+      ()
       (attrs noguard no-tc)
-      (let ((tab i64 (load i64 (i64->ptr (+ tc 69720)) 0)))
+      (let
+        ((tab i64 (load i64 (i64->ptr (+ tc 69720)) 0)))
         (if (== tab 0) (ret))
-        (let ((len i64 (load i64 (i64->ptr tab) 8))
-              (cap i64 (load i64 (i64->ptr tab) 0))
-              (ep i64 (+ tab 32))
-              (i i64 0))
-          (while (< i len)
-            (call-void "rt_w1s_fut_release_blk" (load i64 (i64->ptr ep) (+ (* i 24) 8)) tab)
-            (set! i (+ i 1)))
-          (store i64 (i64->ptr tab) 8 0)
-          (store i64 (i64->ptr tab) 24 0)
-          (if (!= unmap_tab 0)
-            (let ((bytes i64 (and (+ (+ 32 (* cap 24)) 4095) -4096)))
+        ($x9
+          (len (load i64 (i64->ptr tab) 8) cap (load i64 (i64->ptr tab) 0) ep (+ tab 32) i 0)
+          (while (< i len) (call-void "rt_w1s_fut_release_blk" ($x6 ep (+ (* i 24) 8)) tab) (set! i (+ i 1)))
+          ($x3 (i64->ptr tab) 8 0 24 0)
+          ($x12 unmap_tab
+            ($x9
+              (bytes (and ($x40 32 (* cap 24) 4095) -4096))
               (call-void "rt_w1s_fut_drain_final" tab)
               (store i64 (i64->ptr (+ tc 69720)) 0 0)
-              (impl
-                (apple (call-void "rt_pal_munmap_raw" tab bytes))
-                (portable (sys-void munmap tab bytes))))))))
-   ))
+              (impl (apple (call-void "rt_pal_munmap_raw" tab bytes)) (portable (sys-void munmap tab bytes))))))))))
 
 ;; Part 10 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 2 routines.
 (def- xa-air-rt-w1s-gc-arena-routines-part-10 ()
   '(
-    (routine "rt_w1s_fut_weak_unmap_tab" ((tc i64)) -> ()
+    (routine "rt_w1s_fut_weak_unmap_tab" ((tc i64))
+      ->
+      ()
       (attrs noguard)
-      (let ((tab i64 (load i64 (i64->ptr (+ tc 69720)) 0)))
+      (let
+        ((tab i64 (load i64 (i64->ptr (+ tc 69720)) 0)))
         (if (== tab 0) (ret))
-        (let* ((cap i64 (load i64 (i64->ptr tab) 0))
-               (bytes i64 (and (+ (+ 32 (* cap 24)) 4095) -4096)))
+        ($x8
+          (cap (load i64 (i64->ptr tab) 0) bytes (and ($x40 32 (* cap 24) 4095) -4096))
           (store i64 (i64->ptr (+ tc 69720)) 0 0)
           (sys-void munmap tab bytes))))
-    (routine "rt_w1s_gc_copy_2gen" ((v i64) (ns i64) (ne i64) (os i64) (oe i64) (to_slot i64) (is_maj i64)) -> (i64)
-      (attrs noguard)
+    (routine "rt_w1s_gc_copy_2gen" (($x7 v ns ne os oe to_slot is_maj))
+      i64
       (let ((tg i64 (and v 7)))
-        (if (u>= (- tg 1) 6)
-          (ret v))
-        (let* ((obj i64 (- v tg))
-               (nsz i64 (if (and (!= ns 0) (u> ne ns)) (- ne ns) 0))
-               (osz i64 (if (and (!= is_maj 0) (!= os 0) (u> oe os)) (- oe os) 0)))
-          (if (not (or (u< (- obj os) osz) (u< (- obj ns) nsz)))
+        (if (u>= (- tg 1) 6) (ret v))
+        ($x8
+          (obj (- v tg)
+            nsz
+            (if (and (!= ns 0) (u> ne ns)) (- ne ns) 0)
+            osz
+            (if (and (!= is_maj 0) (!= os 0) (u> oe os)) (- oe os) 0))
+          (if
+            (not (or (u< (- obj os) osz) (u< (- obj ns) nsz)))
             (progn
-              (if (and (or (== tg 2) (== tg 5)) (or (!= is_maj 0) (== os 0)))
-                (if (!= (load i64 (i64->ptr (+ (tc-load base) 69648)) 0) 0)
+              (if
+                (and (or (== tg 2) (== tg 5)) (or (!= is_maj 0) (== os 0)))
+                (if
+                  (!= (load i64 (i64->ptr (+ (tc-load base) 69648)) 0) 0)
                   (let ((hdr i64 (load i64 (i64->ptr obj) 0)))
-                    (if (or (!= (and hdr 4) 0) (== (and hdr 248) 144))
-                      (call-void "rt_w1s_sbin_mark" (- obj 16))))))
+                    (if (or (!= (and hdr 4) 0) (== (and hdr 248) 144)) (call-void "rt_w1s_sbin_mark" (- obj 16))))))
               (ret v)))
           (let ((hdr i64 (load i64 (i64->ptr obj) 0)))
-            (if (!= (and hdr 1) 0)
-              (ret (or (- hdr 1) tg)))
+            (if (!= (and hdr 1) 0) (ret (or (- hdr 1) tg)))
             (let ((totb i64 (shr hdr 8)))
               (if (and (!= is_maj 0) (u>= totb 262144))
-                (let ((lv i64 (call "rt_w1s_los_try_promote" obj hdr tg 1)))
-                  (if (!= lv 0) (ret lv))))
-              (let* ((dst i64 (load i64 (i64->ptr to_slot) 0))
-                     (op ptr (i64->ptr obj))
-                     (dp ptr (i64->ptr dst)))
+                (let ((lv i64 (call "rt_w1s_los_try_promote" obj hdr tg 1))) (if (!= lv 0) (ret lv))))
+              (let*
+                ((dst i64 (load i64 (i64->ptr to_slot) 0)) (op ptr (i64->ptr obj)) (dp ptr (i64->ptr dst)))
                 (store i64 (i64->ptr to_slot) 0 (+ dst totb))
                 (store i64 dp 0 hdr)
                 (if (== totb 24)
-                  (progn
-                    (store i64 dp 8 (load i64 op 8))
-                    (store i64 dp 16 (load i64 op 16)))
+                  (progn (store i64 dp 8 (load i64 op 8)) (store i64 dp 16 (load i64 op 16)))
                   (if (== totb 16)
                     (store i64 dp 8 (load i64 op 8))
                     (if (== totb 32)
-                      (progn
-                        (store i64 dp 8 (load i64 op 8))
+                      (progn (store i64 dp 8 (load i64 op 8))
                         (store i64 dp 16 (load i64 op 16))
                         (store i64 dp 24 (load i64 op 24)))
                       (if (== totb 40)
-                        (progn
-                          (store i64 dp 8 (load i64 op 8))
-                          (store i64 dp 16 (load i64 op 16))
-                          (store i64 dp 24 (load i64 op 24))
-                          (store i64 dp 32 (load i64 op 32)))
+                        (progn ($x3 dp 8 (load i64 op 8) 16 (load i64 op 16) 24 (load i64 op 24) 32 (load i64 op 32)))
                         (if (== totb 48)
-                          (progn
-                            (store i64 dp 8 (load i64 op 8))
-                            (store i64 dp 16 (load i64 op 16))
-                            (store i64 dp 24 (load i64 op 24))
-                            (store i64 dp 32 (load i64 op 32))
-                            (store i64 dp 40 (load i64 op 40)))
-                          (let ((sp i64 (+ obj 8))
-                                (wp i64 (+ dst 8))
-                                (end_p i64 (+ dst totb)))
-                            (while (u<= (+ wp 16) end_p)
-                              (store i64 (i64->ptr wp) 0 (load i64 (i64->ptr sp) 0))
-                              (store i64 (i64->ptr wp) 8 (load i64 (i64->ptr sp) 8))
-                              (set! sp (+ sp 16))
-                              (set! wp (+ wp 16)))
-                            (if (u< wp end_p)
-                              (store i64 (i64->ptr wp) 0 (load i64 (i64->ptr sp) 0)))))))))
+                        (progn
+                        ($x3 dp 8 (load i64 op 8)
+                        16
+                        (load i64 op 16)
+                        24
+                        (load i64 op 24)
+                        32
+                        (load i64 op 32)
+                        40
+                        (load i64 op 40)))
+                        ($x9
+                        (sp (+ obj 8) wp (+ dst 8) end_p (+ dst totb))
+                        (while (u<= (+ wp 16) end_p)
+                        ($x3 (i64->ptr wp) 0 (load i64 (i64->ptr sp) 0) 8 (load i64 (i64->ptr sp) 8))
+                        ($x23 sp 16)
+                        ($x23 wp 16))
+                        (if (u< wp end_p) (store i64 (i64->ptr wp) 0 (load i64 (i64->ptr sp) 0)))))))))
                 (store i64 op 0 (or dst 1))
-                (ret (or dst tg))))))))
-   ))
+                (ret (or dst tg))))))))))
 
 ;; Part 11 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: static-quoted rt_w1s_gc_scan_range_2gen (>= 128 cells).
 (def- xa-air-rt-w1s-gc-arena-routines-part-11 ()
   '(
-    (routine "rt_w1s_gc_scan_range_2gen" ((s_i i64) (e_i i64) (ns i64) (ne i64) (os i64) (oe i64) (to_slot i64) (is_maj i64)) -> ()
+    (routine "rt_w1s_gc_scan_range_2gen"
+      (($x7 s_i e_i ns ne os oe to_slot is_maj))
+      ->
+      ()
       (attrs noguard)
-      (let ((cur i64 s_i)
-            (nsz i64 (if (and (!= ns 0) (u> ne ns)) (- ne ns) 0))
-            (osz i64 (if (and (!= is_maj 0) (!= os 0) (u> oe os)) (- oe os) 0))
-            (sbin_tab i64 (if (or (!= is_maj 0) (== os 0))
-                            (load i64 (i64->ptr (+ (tc-load base) 69648)) 0)
-                            0))
-            (to_p ptr (i64->ptr (load i64 (i64->ptr to_slot) 0))))
+      (let
+        (($x2 cur s_i nsz (if (and (!= ns 0) (u> ne ns)) (- ne ns) 0) osz (if (and (!= is_maj 0) (!= os 0) (u> oe os)) (- oe os) 0) sbin_tab (if (or (!= is_maj 0) (== os 0)) (load i64 (i64->ptr (+ (tc-load base) 69648)) 0) 0))
+          (to_p ptr (i64->ptr (load i64 (i64->ptr to_slot) 0))))
         (while (u< cur e_i)
-          (let* ((ov i64 (load i64 (i64->ptr cur) 0))
-                 (tg i64 (and ov 7)))
+          ($x8
+            (ov (load i64 (i64->ptr cur) 0) tg (and ov 7))
             (if (u< (- tg 1) 6)
               (let ((obj i64 (- ov tg)))
-                (if (or (u< (- obj os) osz) (u< (- obj ns) nsz))
-                  (let* ((op ptr (i64->ptr obj))
-                         (chdr i64 (load i64 op 0)))
+                (if
+                  (or (u< (- obj os) osz) (u< (- obj ns) nsz))
+                  (let*
+                    ((op ptr (i64->ptr obj)) (chdr i64 (load i64 op 0)))
                     (if (!= chdr 6152)
-                      (if (!= (and chdr 1) 0)
+                      ($x12 (and chdr 1)
                         (store i64 (i64->ptr cur) 0 (or (- chdr 1) tg))
-                        (let ((ctot i64 (shr chdr 8))
-                              (lv i64 0))
-                          (if (and (!= is_maj 0) (u>= ctot 262144))
-                            (set! lv (call "rt_w1s_los_try_promote" obj chdr tg 1)))
-                          (if (!= lv 0)
-                            (progn
-                              (store i64 (i64->ptr cur) 0 lv)
-                              (if (or (!= is_maj 0) (== os 0))
-                                (set! sbin_tab (load i64 (i64->ptr (+ (tc-load base) 69648)) 0))))
-                            (progn
-                              (store i64 to_p 0 chdr)
-                              (if (u>= ctot 56)
-                                (let ((off i64 (- ctot 32)))
-                                  (while (> off 8)
-                                    (vstore (vec i8 16) to_p off (vload (vec i8 16) op off))
-                                    (vstore (vec i8 16) to_p (+ off 16) (vload (vec i8 16) op (+ off 16)))
-                                    (set! off (- off 32)))
-                                  (vstore (vec i8 16) to_p 8 (vload (vec i8 16) op 8))
-                                  (vstore (vec i8 16) to_p 24 (vload (vec i8 16) op 24)))
-                                (if (== ctot 24)
-                                  (vstore (vec i8 16) to_p 8 (vload (vec i8 16) op 8))
-                                  (if (== ctot 32)
-                                    (progn (store i64 to_p 8 (load i64 op 8)) (vstore (vec i8 16) to_p 16 (vload (vec i8 16) op 16)))
-                                    (if (== ctot 40)
-                                      (progn (vstore (vec i8 16) to_p 8 (vload (vec i8 16) op 8)) (vstore (vec i8 16) to_p 24 (vload (vec i8 16) op 24)))
-                                      (if (== ctot 48)
-                                        (progn (vstore (vec i8 16) to_p 8 (vload (vec i8 16) op 8)) (vstore (vec i8 16) to_p 24 (vload (vec i8 16) op 24)) (store i64 to_p 40 (load i64 op 40)))
-                                        (if (== ctot 16) (store i64 to_p 8 (load i64 op 8))))))))
-                              (store i64 op 0 (or (ptr->i64 to_p) 1))
-                              (store i64 (i64->ptr cur) 0 (or (ptr->i64 to_p) tg))
-                              (set! to_p (ptr+ to_p ctot))))))
+                        ($x9 (ctot (shr chdr 8) lv 0)
+                        ($x15 (and (!= is_maj 0) (u>= ctot 262144)) lv (call "rt_w1s_los_try_promote" obj chdr tg 1))
+                        ($x12 lv
+                        (progn (store i64 (i64->ptr cur) 0 lv)
+                        ($x15 (or (!= is_maj 0) (== os 0)) sbin_tab (load i64 (i64->ptr (+ (tc-load base) 69648)) 0)))
+                        (progn (store i64 to_p 0 chdr)
+                        (if (u>= ctot 56)
+                        (let ((off i64 (- ctot 32)))
+                        (while (> off 8)
+                        (vstore (vec i8 16) to_p off (vload (vec i8 16) op off))
+                        (vstore (vec i8 16) to_p (+ off 16) (vload (vec i8 16) op (+ off 16)))
+                        (set! off (- off 32)))
+                        (vstore (vec i8 16) to_p 8 (vload (vec i8 16) op 8))
+                        (vstore (vec i8 16) to_p 24 (vload (vec i8 16) op 24)))
+                        (if (== ctot 24)
+                        (vstore (vec i8 16) to_p 8 (vload (vec i8 16) op 8))
+                        (if (== ctot 32)
+                        (progn (store i64 to_p 8 (load i64 op 8))
+                        (vstore (vec i8 16) to_p 16 (vload (vec i8 16) op 16)))
+                        (if (== ctot 40)
+                        (progn
+                        (vstore (vec i8 16) to_p 8 (vload (vec i8 16) op 8))
+                        (vstore (vec i8 16) to_p 24 (vload (vec i8 16) op 24)))
+                        (if (== ctot 48)
+                        (progn
+                        (vstore (vec i8 16) to_p 8 (vload (vec i8 16) op 8))
+                        (vstore (vec i8 16) to_p 24 (vload (vec i8 16) op 24))
+                        (store i64 to_p 40 (load i64 op 40)))
+                        (if (== ctot 16) (store i64 to_p 8 (load i64 op 8))))))))
+                        (store i64 op 0 (or (ptr->i64 to_p) 1))
+                        (store i64 (i64->ptr cur) 0 (or (ptr->i64 to_p) tg))
+                        (set! to_p (ptr+ to_p ctot))))))
                       (let ((np i64 (ptr->i64 to_p)))
                         (store i64 to_p 0 6152)
                         (vstore (vec i8 16) to_p 8 (vload (vec i8 16) op 8))
                         (store i64 op 0 (or np 1))
                         (store i64 (i64->ptr cur) 0 (or np tg))
                         (set! to_p (ptr+ to_p 24)))))
-                  (if (and (!= sbin_tab 0) (or (== tg 2) (== tg 5)))
+                  (if
+                    (and (!= sbin_tab 0) (or (== tg 2) (== tg 5)))
                     (let ((hdr i64 (load i64 (i64->ptr obj) 0)))
-                      (if (or (!= (and hdr 4) 0) (== (and hdr 248) 144))
+                      (if
+                        (or (!= (and hdr 4) 0) (== (and hdr 248) 144))
                         (call-void "rt_w1s_sbin_mark_in" sbin_tab (- obj 16)))))))))
           (set! cur (+ cur 8)))
-        (store i64 (i64->ptr to_slot) 0 (ptr->i64 to_p))))
-   ))
+        (store i64 (i64->ptr to_slot) 0 (ptr->i64 to_p))))))
 
 ;; Part 12 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: `rt_w1s_gc_scan_major_fast` and its `rt_w1s_gc_scan_major_loop` driver.
 (def- xa-air-rt-w1s-gc-arena-routines-part-12 ()
   (xa-air-rt-w1s-rt-w1s-gc-scan-major-loop-forms))
 
 ;; Assembles the gc-arena-routines Alien-S v2 routine bundle by appending its 12 decomposed parts.
-(def xa-air-rt-w1s-gc-arena-routines ()
+;; Raw compacted GC arena routines.
+(def- xa-air-rt-w1s-gc-arena-raw ()
   (append
           (xa-air-rt-w1s-gc-arena-routines-part-01)
           (xa-air-rt-w1s-gc-arena-routines-part-02)
@@ -2075,6 +2026,14 @@
           (xa-air-rt-w1s-gc-arena-routines-part-11)
           (xa-air-rt-w1s-gc-arena-routines-part-12)
           (xa-air-rt-w1s-gc-arena-routines-b)))
+
+;; Public export assembling GC arena routines (eagerly expanded).
+(def xa-air-rt-w1s-gc-arena-routines ()
+  (xa-air-rt-w1n-expand-list (xa-air-rt-w1s-gc-arena-raw) nil (xa-air-rt-w1n-stmpl) nil))
+
+;; Lazy GC arena routines keeping compacted bodies unexpanded until reachable.
+(def xa-air-rt-w1s-gc-arena-routines-lazy ()
+  (xa-air-rt-w1n-lazy-list (xa-air-rt-w1s-gc-arena-raw) 'w2p nil nil))
 
 ;;; ============================================================================
 ;;; Group 5: Adaptive Main Nursery (Soft Young-Space Limit)
@@ -2207,74 +2166,73 @@
 ;; Opt-in hard old-gen heap cap helpers (compile-time `--gc-max-heap` baked constant + `ALIEN_MAX_HEAP=<bytes>` env).
 (def- xa-air-rt-w1s-max-heap-routines ()
   '(
-    ;; Return the compile-time baked old-gen heap cap (0 = disabled; low 32 bits store cap >> 12 in 16..1048576).
-    ;; Non-zero, non-0xFFFF 16-bit lanes in 0x0A534D48_55550001 guarantee movabs on x64 and 4-insn movz+movk on A64.
-    (routine "rt_w1s_baked_max_heap" ((probe i64)) -> (i64)
+    (routine "rt_w1s_baked_max_heap" ((probe i64))
+      ->
+      (i64)
       (attrs noguard no-tc)
-      (let* ((m i64 (if (== probe 1) 744023336510881794 744023336510881793))
-             (raw i64 (and m 4294967295)))
+      ($x8
+        (m (if (== probe 1) 744023336510881794 744023336510881793) raw (and m 4294967295))
         (if (u> raw 1048576) (ret 0))
         (ret (shl raw 12))))
-
-    ;; Parse ALIEN_MAX_HEAP=<bytes> from rt_cli_envp: returns -1 if unset/invalid, 0 to explicitly disable,
-    ;; or a page-aligned byte cap clamped to [65536, 4294967296].
-    (routine "rt_w1s_env_max_heap" () -> (i64)
+    (routine "rt_w1s_env_max_heap" ()
+      ->
+      (i64)
       (attrs noguard no-tc)
-      (let ((envp i64 (load i64 (i64->ptr (sym-addr "rt_cli_envp")) 0))
-            (idx i64 0))
+      ($x9
+        (envp (load i64 (i64->ptr (sym-addr "rt_cli_envp")) 0) idx 0)
         (if (== envp 0) (ret -1))
         (while (== 1 1)
-          (let ((ent i64 (loadx i64 (i64->ptr envp) idx 8 0)))
+          (let
+            ((ent i64 (loadx i64 (i64->ptr envp) idx 8 0)))
             (if (== ent 0) (ret -1))
             (let ((ep ptr (i64->ptr ent)))
-              (if (and (== (zext i64 (load i8 ep 0)) 65)
-                       (== (zext i64 (load i8 ep 1)) 76)
-                       (== (zext i64 (load i8 ep 2)) 73)
-                       (== (zext i64 (load i8 ep 3)) 69)
-                       (== (zext i64 (load i8 ep 4)) 78)
-                       (== (zext i64 (load i8 ep 5)) 95)
-                       (== (zext i64 (load i8 ep 6)) 77)
-                       (== (zext i64 (load i8 ep 7)) 65)
-                       (== (zext i64 (load i8 ep 8)) 88)
-                       (== (zext i64 (load i8 ep 9)) 95)
-                       (== (zext i64 (load i8 ep 10)) 72)
-                       (== (zext i64 (load i8 ep 11)) 69)
-                       (== (zext i64 (load i8 ep 12)) 65)
-                       (== (zext i64 (load i8 ep 13)) 80)
-                       (== (zext i64 (load i8 ep 14)) 61))
-                (let ((k i64 15) (v i64 0) (ndig i64 0))
+              (if
+                (and (== (zext i64 (load i8 ep 0)) 65)
+                  (== (zext i64 (load i8 ep 1)) 76)
+                  (== (zext i64 (load i8 ep 2)) 73)
+                  (== (zext i64 (load i8 ep 3)) 69)
+                  (== (zext i64 (load i8 ep 4)) 78)
+                  (== (zext i64 (load i8 ep 5)) 95)
+                  (== (zext i64 (load i8 ep 6)) 77)
+                  (== (zext i64 (load i8 ep 7)) 65)
+                  (== (zext i64 (load i8 ep 8)) 88)
+                  (== (zext i64 (load i8 ep 9)) 95)
+                  (== (zext i64 (load i8 ep 10)) 72)
+                  (== (zext i64 (load i8 ep 11)) 69)
+                  (== (zext i64 (load i8 ep 12)) 65)
+                  (== (zext i64 (load i8 ep 13)) 80)
+                  (== (zext i64 (load i8 ep 14)) 61))
+                ($x9 (k 15 v 0 ndig 0)
                   (while (== 1 1)
                     (let ((ch i64 (zext i64 (load i8 ep k))))
                       (if (== ch 0) (break))
                       (if (or (< ch 48) (> ch 57)) (progn (set! ndig 0) (break)))
                       (set! ndig (+ ndig 1))
                       (if (u< v 4294967296)
-                        (let ((nv i64 (+ (+ (shl v 3) (shl v 1)) (- ch 48))))
-                          (set! v (if (u> nv 4294967296) 4294967296 nv))))
+                        (let
+                        ((nv i64 (+ (+ (shl v 3) (shl v 1)) (- ch 48))))
+                        (set! v (if (u> nv 4294967296) 4294967296 nv))))
                       (set! k (+ k 1))))
                   (if (> ndig 0)
                     (if (== v 0)
                       (ret 0)
-                      (let* ((v0 i64 (if (u< v 65536) 65536 v))
-                             (v1 i64 (if (== (arch-id) 1) (and (+ v0 16383) -16384) (and (+ v0 4095) -4096))))
+                      ($x8
+                        (v0 (if (u< v 65536) 65536 v)
+                        v1
+                        (if (== (arch-id) 1) (and (+ v0 16383) -16384) (and (+ v0 4095) -4096)))
                         (ret (if (u> v1 4294967296) 4294967296 v1))))))))
             (set! idx (+ idx 1))))
         (ret -1)))
-
-    ;; Return cached hard old-gen heap byte cap (0 = unlimited) for explicit tc, stored at free slot TC+70128.
-    (routine "rt_w1s_max_heap_cap_tc" ((tc i64)) -> (i64)
+    (routine "rt_w1s_max_heap_cap_tc" ((tc i64))
+      ->
+      (i64)
       (attrs noguard no-tc)
       (if (== tc 0) (ret 0))
-      (let ((cached i64 (load i64 (i64->ptr (+ tc 70128)) 0)))
+      ($x9 (cached ($x6 (+ tc 70128) 0))
         (if (< cached 0) (ret 0))
         (if (> cached 0) (ret cached))
-        (let* ((ev i64 (call "rt_w1s_env_max_heap"))
-               (cap i64 (if (>= ev 0) ev (call "rt_w1s_baked_max_heap" tc))))
+        ($x8
+          (ev (call "rt_w1s_env_max_heap") cap (if (>= ev 0) ev (call "rt_w1s_baked_max_heap" tc)))
           (store i64 (i64->ptr (+ tc 70128)) 0 (if (> cap 0) cap -1))
           (ret cap))))
-
-    ;; Return cached hard old-gen heap byte cap (0 = unlimited) for the active TC.
-    (routine "rt_w1s_max_heap_cap" () -> (i64)
-      (attrs noguard)
-      (tailcall "rt_w1s_max_heap_cap_tc" (tc-load base)))
-   ))
+    (routine "rt_w1s_max_heap_cap" () i64 (tailcall "rt_w1s_max_heap_cap_tc" (tc-load base)))))
