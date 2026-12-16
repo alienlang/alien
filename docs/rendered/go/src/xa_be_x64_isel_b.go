@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 98 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 101 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -669,9 +669,70 @@ func xaBeX64WrittenGcInLoop(ivs any, lo any, hi any, locMap any, nonimmSlotM any
 	}
 }
 
-// Return dead `(gc-slot k)` locations (excluding callee-saved root slots) to scrub on an edge into a `"loop-header"` block,
-// ONLY when full RA ran (`mode != 'fast`) and `[t-pos, loop-end)` has a GC safepoint and writes to a GC slot that may hold a heap pointer.
-func xaBeX64BackedgeScrubLocs(bref any, airFn any, ctx any) any {
+// Collect `(dst-bid t-pos loop-end dblk)` entries for every `"loop-header"` block whose loop body has a safepoint/csp.
+// local
+func xaBeX64ScrubLhScan(blks any, i int64, nb int64, blkSpans any, bjoinM any, sps any, csps any, acc any) any {
+	if (i >= nb) {
+		return acc
+	} else {
+		dblk := xaAirVBlkAt(blks, i)
+		battrs := xaAirBlkAttrs(dblk)
+		acc1 := func() any {
+			if (!(pairp(battrs) && alTruthy(xaAirVHasAttrP(battrs, "loop-header")))) {
+				return acc
+			} else {
+				sp := alGet(blkSpans, i)
+				if (sp == nil) {
+					return acc
+				} else {
+					tPos := alHead(sp)
+					tgtName := xaAirBlkName(dblk)
+					loopEnd := xaBeX64LoopMaxEnd(blks, 0, nb, tgtName, tPos, blkSpans, bjoinM, alTail(sp))
+					if (alTruthy(xaBeX64HasSpInRangeP(sps, tPos, loopEnd)) ||
+						alTruthy(xaBeX64HasSpInRangeP(csps, tPos, loopEnd))) {
+						return alCons([]any{i, tPos, loopEnd, dblk}, acc)
+					} else {
+						return acc
+					}
+				}
+			}
+		}()
+		return xaBeX64ScrubLhScan(blks, alWrap((i + 1)), nb, blkSpans, bjoinM, sps, csps, acc1)
+	}
+}
+
+// Populate `dst-bid -> slocs` for each qualifying loop header, reusing function-invariant `nonimm-m`.
+// local
+func xaBeX64ScrubLhFill(lhs any, ivs any, locMap any, vmap any, nonimmM any, kRoots int64, nGc int64, acc any) any {
+	if (lhs == nil) {
+		return acc
+	} else {
+		ent := alHead(lhs)
+		dstBid := nth(0, ent)
+		tPos := nth(1, ent)
+		loopEnd := nth(2, ent)
+		dblk := nth(3, ent)
+		wrM := xaBeX64WrittenGcInLoop(ivs, tPos, loopEnd, locMap, nonimmM, map[any]any{})
+		acc1 := func() any {
+			if (alLen(wrM) == 0) {
+				return acc
+			} else {
+				live0 := xaBeX64LiveGcAtIvs(ivs, tPos, locMap, map[any]any{})
+				live1 := xaBeX64LiveGcBparams(xaAirBlkParams(dblk), vmap, locMap, live0)
+				slocs := xaBeX64CollectDeadGc(kRoots, nGc, live1, wrM, nil)
+				if (slocs == nil) {
+					return acc
+				} else {
+					return alPut(acc, dstBid, slocs)
+				}
+			}
+		}()
+		return xaBeX64ScrubLhFill(alTail(lhs), ivs, locMap, vmap, nonimmM, kRoots, nGc, acc1)
+	}
+}
+
+// Precompute `dst-bid -> slocs` once per function (computing `imm-m` & `nonimm-m` at most once instead of per edge).
+func xaBeX64BackedgeScrubMap(airFn any, ctx any) any {
 	fr := alAt(ctx, 4)
 	raRes := alAt(ctx, 5)
 	nGc := xaBeX64FrNGcRa(fr)
@@ -679,40 +740,97 @@ func xaBeX64BackedgeScrubLocs(bref any, airFn any, ctx any) any {
 	if ((!alTruthy(xaBeX64FrCountedP(fr))) ||
 		(nGc <= kRoots) ||
 		alEq(xaAirRaResMode(raRes), alSym("fast"))) {
-		return nil
+		return map[any]any{}
 	} else {
-		tgtName := xaAirVOpArg1(bref)
-		dstBid := alGet(alAt(ctx, 7), tgtName)
-		blks := xaAirFnBlocks(airFn)
-		dblk := xaAirVBlkAt(blks, dstBid)
-		battrs := xaAirBlkAttrs(dblk)
-		if (!(pairp(battrs) && alTruthy(xaAirVHasAttrP(battrs, "loop-header")))) {
+		ivinfo := xaAirRaResIvinfo(raRes)
+		blkSpans := func() any { if (ivinfo == nil) { return nil }; return xaAirRaIvinfoBlkSpans(ivinfo) }()
+		if (blkSpans == nil) {
+			return map[any]any{}
+		} else {
+			blks := xaAirFnBlocks(airFn)
+			nb := xaAirVNblks(blks)
+			bjoinM := func() any { if (alLen(ctx) > 9) { return alAt(ctx, 9) }; return nil }()
+			lhs := xaBeX64ScrubLhScan(
+				blks,
+				0,
+				nb,
+				blkSpans,
+				bjoinM,
+				xaAirRaIvinfoSafepoints(ivinfo),
+				xaAirRaIvinfoCsps(ivinfo),
+				nil,
+			)
+			if (lhs == nil) {
+				return map[any]any{}
+			} else {
+				ivs := xaAirRaIvinfoIvs(ivinfo)
+				locMap := alAt(ctx, 2)
+				vmap := alAt(ctx, 3)
+				immM := xaBeX64ImmVidMap(airFn, vmap)
+				nonimmM := xaBeX64NonimmGcSlots(ivs, locMap, immM, map[any]any{})
+				return xaBeX64ScrubLhFill(lhs, ivs, locMap, vmap, nonimmM, kRoots, nGc, map[any]any{})
+			}
+		}
+	}
+}
+
+// Return dead `(gc-slot k)` locations (excluding callee-saved root slots) to scrub on an edge into a `"loop-header"` block,
+// ONLY when full RA ran (`mode != 'fast`) and `[t-pos, loop-end)` has a GC safepoint and writes to a GC slot that may hold a heap pointer.
+func xaBeX64BackedgeScrubLocs(bref any, airFn any, ctx any) any {
+	if (alLen(ctx) > 16) {
+		sm := alAt(ctx, 16)
+		if ((sm == nil) || (alLen(sm) == 0)) {
 			return nil
 		} else {
-			ivinfo := xaAirRaResIvinfo(raRes)
-			blkSpans := func() any { if (ivinfo == nil) { return nil }; return xaAirRaIvinfoBlkSpans(ivinfo) }()
-			sp := func() any { if (blkSpans == nil) { return nil }; return alGet(blkSpans, dstBid) }()
-			if (sp == nil) {
+			return alGet(sm, alGet(alAt(ctx, 7), xaAirVOpArg1(bref)))
+		}
+	} else {
+		fr := alAt(ctx, 4)
+		raRes := alAt(ctx, 5)
+		nGc := xaBeX64FrNGcRa(fr)
+		kRoots := xaListLen(xaBeX64FrSavedRoots(fr))
+		if ((!alTruthy(xaBeX64FrCountedP(fr))) ||
+			(nGc <= kRoots) ||
+			alEq(xaAirRaResMode(raRes), alSym("fast"))) {
+			return nil
+		} else {
+			tgtName := xaAirVOpArg1(bref)
+			dstBid := alGet(alAt(ctx, 7), tgtName)
+			if (dstBid == nil) {
 				return nil
 			} else {
-				tPos := alHead(sp)
-				bjoinM := func() any { if (alLen(ctx) > 9) { return alAt(ctx, 9) }; return nil }()
-				loopEnd := xaBeX64LoopMaxEnd(blks, 0, xaAirVNblks(blks), tgtName, tPos, blkSpans, bjoinM, alTail(sp))
-				if (!(alTruthy(xaBeX64HasSpInRangeP(xaAirRaIvinfoSafepoints(ivinfo), tPos, loopEnd)) ||
-					alTruthy(xaBeX64HasSpInRangeP(xaAirRaIvinfoCsps(ivinfo), tPos, loopEnd)))) {
+				blks := xaAirFnBlocks(airFn)
+				dblk := xaAirVBlkAt(blks, dstBid)
+				battrs := xaAirBlkAttrs(dblk)
+				if (!(pairp(battrs) && alTruthy(xaAirVHasAttrP(battrs, "loop-header")))) {
 					return nil
 				} else {
-					ivs := xaAirRaIvinfoIvs(ivinfo)
-					locMap := alAt(ctx, 2)
-					immM := xaBeX64ImmVidMap(airFn, alAt(ctx, 3))
-					nonimmM := xaBeX64NonimmGcSlots(ivs, locMap, immM, map[any]any{})
-					wrM := xaBeX64WrittenGcInLoop(ivs, tPos, loopEnd, locMap, nonimmM, map[any]any{})
-					if (alLen(wrM) == 0) {
+					ivinfo := xaAirRaResIvinfo(raRes)
+					blkSpans := func() any { if (ivinfo == nil) { return nil }; return xaAirRaIvinfoBlkSpans(ivinfo) }()
+					sp := func() any { if (blkSpans == nil) { return nil }; return alGet(blkSpans, dstBid) }()
+					if (sp == nil) {
 						return nil
 					} else {
-						live0 := xaBeX64LiveGcAtIvs(ivs, tPos, locMap, map[any]any{})
-						live1 := xaBeX64LiveGcBparams(xaAirBlkParams(dblk), alAt(ctx, 3), locMap, live0)
-						return xaBeX64CollectDeadGc(kRoots, nGc, live1, wrM, nil)
+						tPos := alHead(sp)
+						bjoinM := func() any { if (alLen(ctx) > 9) { return alAt(ctx, 9) }; return nil }()
+						loopEnd := xaBeX64LoopMaxEnd(blks, 0, xaAirVNblks(blks), tgtName, tPos, blkSpans, bjoinM, alTail(sp))
+						if (!(alTruthy(xaBeX64HasSpInRangeP(xaAirRaIvinfoSafepoints(ivinfo), tPos, loopEnd)) ||
+							alTruthy(xaBeX64HasSpInRangeP(xaAirRaIvinfoCsps(ivinfo), tPos, loopEnd)))) {
+							return nil
+						} else {
+							ivs := xaAirRaIvinfoIvs(ivinfo)
+							locMap := alAt(ctx, 2)
+							immM := xaBeX64ImmVidMap(airFn, alAt(ctx, 3))
+							nonimmM := xaBeX64NonimmGcSlots(ivs, locMap, immM, map[any]any{})
+							wrM := xaBeX64WrittenGcInLoop(ivs, tPos, loopEnd, locMap, nonimmM, map[any]any{})
+							if (alLen(wrM) == 0) {
+								return nil
+							} else {
+								live0 := xaBeX64LiveGcAtIvs(ivs, tPos, locMap, map[any]any{})
+								live1 := xaBeX64LiveGcBparams(xaAirBlkParams(dblk), alAt(ctx, 3), locMap, live0)
+								return xaBeX64CollectDeadGc(kRoots, nGc, live1, wrM, nil)
+							}
+						}
 					}
 				}
 			}

@@ -2248,44 +2248,9 @@ def xa_o2_ctx_hasraw_p(ctxinfo):
 
 # Unary pure builtins (`*-len`, `car`/`cdr`, predicates, `fx-`) eligible for dominating `-O2` CSE.
 def xa_o2_cse_bi1_p(hn):
-    return xa_str_in(
+    return xa_set_has(
         hn,
-        "len",
-        "string-length",
-        "vec-len",
-        "i64-vec-len",
-        "f64-vec-len",
-        "f32-vec-len",
-        "i32-vec-len",
-        "u8-vec-len",
-        "slice-len",
-        "map-len",
-        "car",
-        "cdr",
-        "cadr",
-        "cddr",
-        "caar",
-        "cdar",
-        "null",
-        "not",
-        "pairp",
-        "symbolp",
-        "stringp",
-        "numberp",
-        "vecp",
-        "__xa_plain_vec_p",
-        "mapp",
-        "f64p",
-        "slicep",
-        "pidp",
-        "fx-",
-        "i64-vecp",
-        "f64-vecp",
-        "f32-vecp",
-        "i32-vecp",
-        "u8-vecp",
-        "functionp",
-        "futurep"
+        " len string-length vec-len i64-vec-len f64-vec-len f32-vec-len i32-vec-len u8-vec-len slice-len map-len car cdr cadr cddr caar cdar null not pairp symbolp stringp numberp vecp __xa_plain_vec_p mapp f64p slicep pidp fx- i64-vecp f64-vecp f32-vecp i32-vecp u8-vecp functionp futurep "
     )
 
 # Binary pure builtins and container reads (`at`/`vec-ref` on boxed types, `map-get`, `fx*`, comparisons)

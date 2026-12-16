@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 125 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 127 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -441,15 +441,28 @@ fn xa_be_wasm_stub_tys(s: Val, i: i64, end: i64, syms: Val, bytes: Val) -> Val {
         cons(reverse(syms), reverse(bytes))
     } else {
         let c = al_at(s, i);
-        if (c == 45) {
-            cons(None, None)
-        } else if (c == 51) {
+        if (c == 51) {
             xa_be_wasm_stub_tys(s, al_wrap((i + 1)), end, cons("i32", syms), cons(127, bytes))
         } else if (c == 54) {
             xa_be_wasm_stub_tys(s, al_wrap((i + 1)), end, cons("i64", syms), cons(126, bytes))
-        } else {
+        } else if (c == 102) {
             xa_be_wasm_stub_tys(s, al_wrap((i + 1)), end, cons("f64", syms), cons(124, bytes))
+        } else if (c == 118) {
+            xa_be_wasm_stub_tys(s, al_wrap((i + 1)), end, cons("val", syms), cons(126, bytes))
+        } else if (c == 112) {
+            xa_be_wasm_stub_tys(s, al_wrap((i + 1)), end, cons("ptr", syms), cons(126, bytes))
+        } else {
+            None
         }
+    }
+}
+
+// local
+fn xa_be_wasm_stub_fld(s: Val, lo: i64, hi: i64) -> Val {
+    if ((al_wrap((hi - lo)) == 1) && (al_at(s, lo) == 45)) {
+        cons(None, None)
+    } else {
+        xa_be_wasm_stub_tys(s, lo, hi, None, None)
     }
 }
 
@@ -461,20 +474,32 @@ fn xa_be_wasm_parse_stubs(s: Val, i: i64, n: i64, acc: Val) -> Val {
         let sp = string_find(s, " ", i);
         let end = (if (sp < 0) { n } else { sp });
         let c1 = string_find(s, ":", i);
-        let c2 = string_find(s, ":", al_wrap((c1 + 1)));
-        let ps = xa_be_wasm_stub_tys(s, al_wrap((c1 + 1)), c2, None, None);
-        let rs = xa_be_wasm_stub_tys(s, al_wrap((c2 + 1)), end, None, None);
-        xa_be_wasm_parse_stubs(s, al_wrap((end + 1)), n, cons(
-            vec![
-                (&s[i..c1] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                head(ps),
-                head(rs),
-                tail(ps),
-                tail(rs)
-            ],
-            acc
-        ))
+        let c2 = (if ((c1 > i) && (c1 < end)) { string_find(s, ":", al_wrap((c1 + 1))) } else { -1 });
+        if ((c2 > al_wrap((c1 + 1))) && (al_wrap((c2 + 1)) < end)) {
+            let ps = xa_be_wasm_stub_fld(s, al_wrap((c1 + 1)), c2);
+            let rs = xa_be_wasm_stub_fld(s, al_wrap((c2 + 1)), end);
+            if (al_truthy(&(ps)) && al_truthy(&(rs))) {
+                xa_be_wasm_parse_stubs(s, al_wrap((end + 1)), n, cons(
+                    vec![
+                        (&s[i..c1] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                        head(ps),
+                        head(rs),
+                        tail(ps),
+                        tail(rs)
+                    ],
+                    acc
+                ))
+            } else {
+                xa_be_wasm_parse_stubs(s, al_wrap((end + 1)), n, acc)
+            }
+        } else {
+            xa_be_wasm_parse_stubs(s, al_wrap((end + 1)), n, acc)
+        }
     }
+}
+
+pub fn xa_be_wasm_parse_stubs_str(s: Val) -> Val {
+    xa_be_wasm_parse_stubs(s, 0, s.len(), None)
 }
 
 pub fn xa_be_wasm_diet_stub_specs() -> Val {

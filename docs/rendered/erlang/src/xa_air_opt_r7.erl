@@ -4079,48 +4079,10 @@ xa_air_r17sp_inbounds_at_p(Fn, Blks, Base, Off, Hbid, Vt, DefM, Idom, Nb) ->
 %% Pure non-memory allowlist for `F` blocks (forbids calls, allocs, barriers, unknown side effects).
 % -spec xa_air_r17sp_pure_op_p(string()) -> boolean().
 xa_air_r17sp_pure_op_p(Op) ->
-    ((Op =:= "l.val.bits") orelse
-        (Op =:= "l.fix.word") orelse
-        (Op =:= "l.bitcast") orelse
-        (Op =:= "h.const") orelse
-        (Op =:= "l.add") orelse
-        (Op =:= "l.sub") orelse
-        (Op =:= "l.mul") orelse
-        (Op =:= "l.sar") orelse
-        (Op =:= "l.shl") orelse
-        (Op =:= "l.shr") orelse
-        (Op =:= "l.lshr") orelse
-        (Op =:= "l.sext") orelse
-        (Op =:= "l.zext") orelse
-        (Op =:= "l.trunc") orelse
-        (Op =:= "l.and") orelse
-        (Op =:= "l.or") orelse
-        (Op =:= "l.xor") orelse
-        (Op =:= "l.eq") orelse
-        (Op =:= "l.ne") orelse
-        (Op =:= "l.lt") orelse
-        (Op =:= "l.le") orelse
-        (Op =:= "l.gt") orelse
-        (Op =:= "l.ge") orelse
-        (Op =:= "l.ult") orelse
-        (Op =:= "l.ule") orelse
-        (Op =:= "l.ugt") orelse
-        (Op =:= "l.uge") orelse
-        (Op =:= "l.select") orelse
-        (Op =:= "l.fadd") orelse
-        (Op =:= "l.fsub") orelse
-        (Op =:= "l.fmul") orelse
-        (Op =:= "l.fdiv") orelse
-        (Op =:= "l.fsqrt") orelse
-        (Op =:= "l.feq") orelse
-        (Op =:= "l.flt") orelse
-        (Op =:= "l.fle") orelse
-        (Op =:= "l.fgt") orelse
-        (Op =:= "l.fge") orelse
-        (Op =:= "l.i2f") orelse
-        (Op =:= "l.f2i") orelse
-        (Op =:= "l.fneg") orelse
-        (Op =:= "l.fabs")).
+    xa_set_has(
+        Op,
+        " l.val.bits l.fix.word l.bitcast h.const l.add l.sub l.mul l.sar l.shl l.shr l.lshr l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.feq l.flt l.fle l.fgt l.fge l.i2f l.f2i l.fneg l.fabs "
+    ).
 
 %% True when SSA var `v` is proven a multiple of `1 << k` (`1 <= k <= 4`): either directly `(l.shl _ (i k))`,
 %% or a block param whose every incoming edge passes `(l.shl _ (i k))` or itself!

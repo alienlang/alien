@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 125 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 127 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -651,15 +651,28 @@ func xaBeWasmStubTys(s any, i int64, end int64, syms any, bytes any) any {
 		return alCons(reverse(syms), reverse(bytes))
 	} else {
 		c := alAt(s, i)
-		if (c == 45) {
-			return alCons(nil, nil)
-		} else if (c == 51) {
+		if (c == 51) {
 			return xaBeWasmStubTys(s, alWrap((i + 1)), end, alCons("i32", syms), alCons(127, bytes))
 		} else if (c == 54) {
 			return xaBeWasmStubTys(s, alWrap((i + 1)), end, alCons("i64", syms), alCons(126, bytes))
-		} else {
+		} else if (c == 102) {
 			return xaBeWasmStubTys(s, alWrap((i + 1)), end, alCons("f64", syms), alCons(124, bytes))
+		} else if (c == 118) {
+			return xaBeWasmStubTys(s, alWrap((i + 1)), end, alCons("val", syms), alCons(126, bytes))
+		} else if (c == 112) {
+			return xaBeWasmStubTys(s, alWrap((i + 1)), end, alCons("ptr", syms), alCons(126, bytes))
+		} else {
+			return nil
 		}
+	}
+}
+
+// local
+func xaBeWasmStubFld(s any, lo int64, hi int64) any {
+	if ((alWrap((hi - lo)) == 1) && (alAt(s, lo) == 45)) {
+		return alCons(nil, nil)
+	} else {
+		return xaBeWasmStubTys(s, lo, hi, nil, nil)
 	}
 }
 
@@ -671,16 +684,28 @@ func xaBeWasmParseStubs(s any, i int64, n int64, acc any) any {
 		sp := stringFind(s, " ", i)
 		end := func() any { if (sp < 0) { return n }; return sp }()
 		c1 := stringFind(s, ":", i)
-		c2 := stringFind(s, ":", alWrap((c1 + 1)))
-		ps := xaBeWasmStubTys(s, alWrap((c1 + 1)), c2, nil, nil)
-		rs := xaBeWasmStubTys(s, alWrap((c2 + 1)), end, nil, nil)
-		return xaBeWasmParseStubs(
-			s,
-			alWrap((end + 1)),
-			n,
-			alCons([]any{alSub(s, i, c1), alHead(ps), alHead(rs), alTail(ps), alTail(rs)}, acc),
-		)
+		c2 := func() any { if ((c1 > i) && (c1 < end)) { return stringFind(s, ":", alWrap((c1 + 1))) }; return -1 }()
+		if ((c2 > alWrap((c1 + 1))) && (alWrap((c2 + 1)) < end)) {
+			ps := xaBeWasmStubFld(s, alWrap((c1 + 1)), c2)
+			rs := xaBeWasmStubFld(s, alWrap((c2 + 1)), end)
+			if (alTruthy(ps) && alTruthy(rs)) {
+				return xaBeWasmParseStubs(
+					s,
+					alWrap((end + 1)),
+					n,
+					alCons([]any{alSub(s, i, c1), alHead(ps), alHead(rs), alTail(ps), alTail(rs)}, acc),
+				)
+			} else {
+				return xaBeWasmParseStubs(s, alWrap((end + 1)), n, acc)
+			}
+		} else {
+			return xaBeWasmParseStubs(s, alWrap((end + 1)), n, acc)
+		}
 	}
+}
+
+func xaBeWasmParseStubsStr(s any) any {
+	return xaBeWasmParseStubs(s, 0, alLen(s), nil)
 }
 
 func xaBeWasmDietStubSpecs() any {

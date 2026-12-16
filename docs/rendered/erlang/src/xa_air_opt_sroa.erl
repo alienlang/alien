@@ -4607,17 +4607,30 @@ xa_air_opt_sroa_fn(Fn) ->
 %% routines (no `loop-opt`) keep the stricter rule.
 xa_air_opt_sroa_inl_kinds(Fn, DataKinds) ->
     P0 = al_car(xa_air_fn_params(Fn)),
+    Attrs = xa_air_fn_attrs(Fn),
     Blocks = xa_air_fn_blocks(Fn),
     Nb = al_len(Blocks),
-    case ((not al_truthy(xa_air_opt_licm_tag_p(xa_air_fn_attrs(Fn), "loop-opt"))) orelse
+    SzP = case xa_air_v_has_attr_p(Attrs, "opt-size") of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_air_v_has_attr_p(Attrs, "wasm-compact")
+    end,
+    case ((not al_truthy(xa_air_opt_licm_tag_p(Attrs, "loop-opt"))) orelse
         ((is_list(P0) andalso P0 =/= []) andalso (al_str(xa_air_v_param_name(P0)) =:= "__xa_sv"))) of
         true -> DataKinds;
-        false -> case (al_truthy(xa_air_sroa_traps_cold_p(Blocks, 0, Nb)) orelse
-            al_truthy(xa_air_sroa_returns_fresh_p(Blocks, 0, Nb)) orelse
-            (xa_air_opt_h_inline_count_insts_blks(Blocks, 0, Nb, 0) =< 40)) of
-            true -> al_put(al_put(DataKinds, 'rt-ok', true), 'trap-ok', true);
-            false -> al_put(DataKinds, 'rt-ok', true)
-        end
+        false ->
+            Ni = xa_air_opt_h_inline_count_insts_blks(Blocks, 0, Nb, 0),
+            D1 = al_put(DataKinds, 'rt-ok', true),
+            D2 = case ((not al_truthy(SzP)) andalso (Nb =< 7) andalso (Ni =< 75)) of
+                true -> al_put(D1, 'bytes-rt-ok', true);
+                false -> D1
+            end,
+            case (al_truthy(xa_air_sroa_traps_cold_p(Blocks, 0, Nb)) orelse
+                al_truthy(xa_air_sroa_returns_fresh_p(Blocks, 0, Nb)) orelse
+                (Ni =< 40)) of
+                true -> al_put(D2, 'trap-ok', true);
+                false -> D2
+            end
     end.
 
 %% True when every block ending in `trap` is marked `cold`.
@@ -4671,51 +4684,63 @@ xa_air_opt_sroa_inl_rt_p(RtName, DataKinds) ->
     case xa_air_opt_h_inline_leaf_rt_p(RtName) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
-            case (not al_null(maps:get('rt-ok', DataKinds, nil))) of
+            case case (not al_null(maps:get('bytes-rt-ok', DataKinds, nil))) of
                 true ->
-                    case xa_word_rt_bitop_p(RtName) of
+                    case xa_word_rt_f64_p(RtName) of
                         AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                         _ ->
-                            case xa_word_rt_fix_p(RtName) of
-                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
-                                _ ->
-                                    case xa_word_u64_rt_p(RtName) of
-                                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
-                                        _ ->
-                                            ((RtName =:= "rt_val_to_raw_i64") orelse
-                                                (RtName =:= "rt_i64_to_val") orelse
-                                                (RtName =:= "rt_b_vec_ref") orelse
-                                                (RtName =:= "rt_b_f64") orelse
-                                                (RtName =:= "rt_b_f64_i64") orelse
-                                                (RtName =:= "rt_f64_from_i64_u") orelse
-                                                (RtName =:= "rt_b_f64_add") orelse
-                                                (RtName =:= "rt_b_f64_sub") orelse
-                                                (RtName =:= "rt_b_f64_mul") orelse
-                                                (RtName =:= "rt_b_f64_div") orelse
-                                                (RtName =:= "rt_b_f64_lt") orelse
-                                                (RtName =:= "rt_b_f64_gt") orelse
-                                                (RtName =:= "rt_b_f64_eq") orelse
-                                                (RtName =:= "rt_b_f64_sqrt") orelse
-                                                (RtName =:= "rt_b_f64_floor") orelse
-                                                (RtName =:= "rt_b_f64_ceil") orelse
-                                                (RtName =:= "rt_b_f64_trunc") orelse
-                                                (RtName =:= "rt_b_f64_to_int") orelse
-                                                (RtName =:= "rt_b_f64_to_bits") orelse
-                                                (RtName =:= "rt_b_bits_to_f64") orelse
-                                                (RtName =:= "rt_b_f64_vec_ref") orelse
-                                                (RtName =:= "rt_b_f32_vec_ref") orelse
-                                                (RtName =:= "rt_b_i64_vec_ref") orelse
-                                                (RtName =:= "rt_b_i32_vec_ref") orelse
-                                                (RtName =:= "rt_b_u8_vec_ref") orelse
-                                                (RtName =:= "rt_fbip_i64_vec_set") orelse
-                                                (RtName =:= "rt_fbip_f64_vec_set") orelse
-                                                (RtName =:= "rt_fbip_i32_vec_set") orelse
-                                                (RtName =:= "rt_fbip_f32_vec_set") orelse
-                                                (RtName =:= "rt_fbip_u8_vec_set"))
-                                    end
-                            end
+                            ((RtName =:= "rt_b_bytes_u64_at") orelse (RtName =:= "rt_b_bytes_i64_at"))
                     end;
                 false -> nil
+            end of
+                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                _ ->
+                    case (not al_null(maps:get('rt-ok', DataKinds, nil))) of
+                        true ->
+                            case xa_word_rt_bitop_p(RtName) of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    case xa_word_rt_fix_p(RtName) of
+                                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                        _ ->
+                                            case xa_word_u64_rt_p(RtName) of
+                                                AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                _ ->
+                                                    ((RtName =:= "rt_val_to_raw_i64") orelse
+                                                        (RtName =:= "rt_i64_to_val") orelse
+                                                        (RtName =:= "rt_b_vec_ref") orelse
+                                                        (RtName =:= "rt_b_f64") orelse
+                                                        (RtName =:= "rt_b_f64_i64") orelse
+                                                        (RtName =:= "rt_f64_from_i64_u") orelse
+                                                        (RtName =:= "rt_b_f64_add") orelse
+                                                        (RtName =:= "rt_b_f64_sub") orelse
+                                                        (RtName =:= "rt_b_f64_mul") orelse
+                                                        (RtName =:= "rt_b_f64_div") orelse
+                                                        (RtName =:= "rt_b_f64_lt") orelse
+                                                        (RtName =:= "rt_b_f64_gt") orelse
+                                                        (RtName =:= "rt_b_f64_eq") orelse
+                                                        (RtName =:= "rt_b_f64_sqrt") orelse
+                                                        (RtName =:= "rt_b_f64_floor") orelse
+                                                        (RtName =:= "rt_b_f64_ceil") orelse
+                                                        (RtName =:= "rt_b_f64_trunc") orelse
+                                                        (RtName =:= "rt_b_f64_to_int") orelse
+                                                        (RtName =:= "rt_b_f64_to_bits") orelse
+                                                        (RtName =:= "rt_b_bits_to_f64") orelse
+                                                        (RtName =:= "rt_b_f64_vec_ref") orelse
+                                                        (RtName =:= "rt_b_f32_vec_ref") orelse
+                                                        (RtName =:= "rt_b_i64_vec_ref") orelse
+                                                        (RtName =:= "rt_b_i32_vec_ref") orelse
+                                                        (RtName =:= "rt_b_u8_vec_ref") orelse
+                                                        (RtName =:= "rt_fbip_i64_vec_set") orelse
+                                                        (RtName =:= "rt_fbip_f64_vec_set") orelse
+                                                        (RtName =:= "rt_fbip_i32_vec_set") orelse
+                                                        (RtName =:= "rt_fbip_f32_vec_set") orelse
+                                                        (RtName =:= "rt_fbip_u8_vec_set"))
+                                            end
+                                    end
+                            end;
+                        false -> nil
+                    end
             end
     end.
 

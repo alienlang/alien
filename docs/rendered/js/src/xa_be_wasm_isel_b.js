@@ -1097,84 +1097,24 @@ function xaBeWasmSwitchArms(scrut, valp, arms, dflt, bi, d, fx, mc, acc) {
 
 /** Ops the lowering dispatcher implements (used by the fail-closed pre-scan). */
 function xaBeWasmOpSupportedP(op) {
-  return (
-    al_equal(op, "h.const")
-      ? true
-      : (
-        al_equal(op, "h.refine")
-          ? true
-          : (
-            al_equal(op, "h.clo.new")
-              ? true
-              : (
-                al_equal(op, "h.arena.enter")
-                  ? true
-                  : (
-                    al_equal(op, "h.arena.exit")
-                      ? true
-                      : (
-                        al_equal(op, "h.mv.call")
-                          ? true
-                          : (
-                            al_equal(op, "call")
-                              ? true
-                              : (
-                                al_equal(op, "call.u")
-                                  ? true
-                                  : (
-                                    al_equal(op, "call.rt")
-                                      ? true
-                                      : (
-                                        al_equal(op, "call.clo")
-                                          ? true
-                                          : (
-                                            al_equal(op, "call.ext")
-                                              ? true
-                                              : (
-                                                al_equal(op, "call.ext.raw")
-                                                  ? true
-                                                  : (
-                                                    al_equal(op, "v.load")
-                                                      ? true
-                                                      : (
-                                                        al_equal(op, "v.store")
-                                                          ? true
-                                                          : (
-                                                            al_equal(op, "v.zeroupper")
-                                                              ? true
-                                                              : al_or(
-                                                                xaBeWasmSimdOpP(op),
-                                                                () => (
-                                                                  al_bool((al_len(op) >= 2n)) &&
-                                                                  (
-                                                                    al_equal(al_sub(op, 0n, 2n), "l.") &&
-                                                                    (
-                                                                      al_bool((!(xaAirOpInfo(op) === null))) &&
-                                                                      (
-                                                                        al_bool((!(al_equal(op, "l.alloca.dyn")))) &&
-                                                                        (
-                                                                          al_bool((!(al_equal(op, "l.load.vol")))) &&
-                                                                          (al_bool((!(al_equal(op, "l.store.vol")))) && al_bool((!(al_equal(op, "l.isa")))))
-                                                                        )
-                                                                      )
-                                                                    )
-                                                                  )
-                                                                )
-                                                              )
-                                                          )
-                                                      )
-                                                  )
-                                              )
-                                          )
-                                      )
-                                  )
-                              )
-                          )
-                      )
-                  )
-              )
+  return al_or(
+    xaSetHas(
+      op,
+      " h.const h.refine h.clo.new h.arena.enter h.arena.exit h.mv.call call call.u call.rt call.clo call.ext call.ext.raw v.load v.store v.zeroupper "
+    ),
+    () => al_or(
+      xaBeWasmSimdOpP(op),
+      () => (
+        al_bool((al_len(op) >= 2n)) &&
+        (
+          al_equal(al_sub(op, 0n, 2n), "l.") &&
+          (
+            al_bool((!(xaAirOpInfo(op) === null))) &&
+            al_bool((!(al_truthy(xaSetHas(op, " l.alloca.dyn l.load.vol l.store.vol l.isa ")))))
           )
+        )
       )
+    )
   );
 }
 

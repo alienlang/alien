@@ -1121,35 +1121,13 @@ xa_be_a64_ccsw_partition(Xs, PrevTerm, NCold, AnyFp, Acc) ->
 
 %% Return the exact argument GPR bitmask for known cold slow-path runtime helpers, defaulting conservatively to 255 (`x0..x7`).
 xa_be_a64_ccsw_rt_arg_mask(Lbl) ->
-    case (Lbl =:= "rt_neg") of
-        true -> 1;
-        false -> case ((Lbl =:= "rt_b_char_code_at") orelse
-            (Lbl =:= "rt_b_vec_ref") orelse
-            (Lbl =:= "rt_b_string_ref") orelse
-            (Lbl =:= "rt_add2") orelse
-            (Lbl =:= "rt_sub2") orelse
-            (Lbl =:= "rt_mul2") orelse
-            (Lbl =:= "rt_div2") orelse
-            (Lbl =:= "rt_mod2") orelse
-            (Lbl =:= "rt_add2_fold") orelse
-            (Lbl =:= "rt_sub2_fold") orelse
-            (Lbl =:= "rt_mul2_fold") orelse
-            (Lbl =:= "rt_cmp") orelse
-            (Lbl =:= "rt_b_lt") orelse
-            (Lbl =:= "rt_b_gt") orelse
-            (Lbl =:= "rt_b_le") orelse
-            (Lbl =:= "rt_b_ge") orelse
-            (Lbl =:= "rt_b_num_eq") orelse
-            (Lbl =:= "rt_b_at")) of
-            true -> 3;
-            false -> case ((Lbl =:= "rt_b_bytes_skip_ws") orelse (Lbl =:= "rt_b_bytes_scan_atom")) of
-                true -> 7;
-                false -> case (Lbl =:= "rt_b_bytes_find_byte") of
-                    true -> 15;
-                    false -> 255
-                end
-            end
-        end
+    V = xa_kv_uint(
+        Lbl,
+        " rt_neg:1 rt_b_char_code_at:3 rt_b_vec_ref:3 rt_b_string_ref:3 rt_add2:3 rt_sub2:3 rt_mul2:3 rt_div2:3 rt_mod2:3 rt_add2_fold:3 rt_sub2_fold:3 rt_mul2_fold:3 rt_cmp:3 rt_b_lt:3 rt_b_gt:3 rt_b_le:3 rt_b_ge:3 rt_b_num_eq:3 rt_b_at:3 rt_b_bytes_skip_ws:7 rt_b_bytes_scan_atom:7 rt_b_bytes_find_byte:15 "
+    ),
+    case (V >= 0) of
+        true -> V;
+        false -> 255
     end.
 
 %% Collect the 29-bit mask of all GPRs touched across partitioned items (including call argument masks for cold `bl`s).

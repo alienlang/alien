@@ -830,31 +830,12 @@ def xa_be_a64_ccsw_partition(xs, prev_term, n_cold, any_fp, acc):
 
 # Return the exact argument GPR bitmask for known cold slow-path runtime helpers, defaulting conservatively to 255 (`x0..x7`).
 def xa_be_a64_ccsw_rt_arg_mask(lbl):
-    if al_equal(lbl, "rt_neg"):
-        return 1
-    elif (al_equal(lbl, "rt_b_char_code_at") or
-        al_equal(lbl, "rt_b_vec_ref") or
-        al_equal(lbl, "rt_b_string_ref") or
-        al_equal(lbl, "rt_add2") or
-        al_equal(lbl, "rt_sub2") or
-        al_equal(lbl, "rt_mul2") or
-        al_equal(lbl, "rt_div2") or
-        al_equal(lbl, "rt_mod2") or
-        al_equal(lbl, "rt_add2_fold") or
-        al_equal(lbl, "rt_sub2_fold") or
-        al_equal(lbl, "rt_mul2_fold") or
-        al_equal(lbl, "rt_cmp") or
-        al_equal(lbl, "rt_b_lt") or
-        al_equal(lbl, "rt_b_gt") or
-        al_equal(lbl, "rt_b_le") or
-        al_equal(lbl, "rt_b_ge") or
-        al_equal(lbl, "rt_b_num_eq") or
-        al_equal(lbl, "rt_b_at")):
-        return 3
-    elif (al_equal(lbl, "rt_b_bytes_skip_ws") or al_equal(lbl, "rt_b_bytes_scan_atom")):
-        return 7
-    elif al_equal(lbl, "rt_b_bytes_find_byte"):
-        return 15
+    v = xa_kv_uint(
+        lbl,
+        " rt_neg:1 rt_b_char_code_at:3 rt_b_vec_ref:3 rt_b_string_ref:3 rt_add2:3 rt_sub2:3 rt_mul2:3 rt_div2:3 rt_mod2:3 rt_add2_fold:3 rt_sub2_fold:3 rt_mul2_fold:3 rt_cmp:3 rt_b_lt:3 rt_b_gt:3 rt_b_le:3 rt_b_ge:3 rt_b_num_eq:3 rt_b_at:3 rt_b_bytes_skip_ws:7 rt_b_bytes_scan_atom:7 rt_b_bytes_find_byte:15 "
+    )
+    if (v >= 0):
+        return v
     else:
         return 255
 

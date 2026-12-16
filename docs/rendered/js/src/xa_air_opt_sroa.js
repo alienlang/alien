@@ -3854,17 +3854,24 @@ function xaAirOptSroaFn(fn) {
  */
 function xaAirOptSroaInlKinds(fn, dataKinds) {
   const p0 = head(xaAirFnParams(fn));
+  const attrs = xaAirFnAttrs(fn);
   const blocks = xaAirFnBlocks(fn);
   const nb = al_len(blocks);
-  if (((!(al_truthy(xaAirOptLicmTagP(xaAirFnAttrs(fn), "loop-opt")))) ||
+  const szP = al_or(xaAirVHasAttrP(attrs, "opt-size"), () => xaAirVHasAttrP(attrs, "wasm-compact"));
+  if (((!(al_truthy(xaAirOptLicmTagP(attrs, "loop-opt")))) ||
     (pairp(p0) && al_equal(al_str(xaAirVParamName(p0)), "__xa_sv")))) {
     return dataKinds;
-  } else if ((al_truthy(xaAirSroaTrapsColdP(blocks, 0n, nb)) ||
-    al_truthy(xaAirSroaReturnsFreshP(blocks, 0n, nb)) ||
-    (xaAirOptHInlineCountInstsBlks(blocks, 0n, nb, 0n) <= 40n))) {
-    return mapPut(mapPut(dataKinds, sym("rt-ok"), true), sym("trap-ok"), true);
   } else {
-    return mapPut(dataKinds, sym("rt-ok"), true);
+    const ni = xaAirOptHInlineCountInstsBlks(blocks, 0n, nb, 0n);
+    const d1 = mapPut(dataKinds, sym("rt-ok"), true);
+    const d2 = (((!al_truthy(szP)) && (nb <= 7n) && (ni <= 75n)) ? mapPut(d1, sym("bytes-rt-ok"), true) : d1);
+    if ((al_truthy(xaAirSroaTrapsColdP(blocks, 0n, nb)) ||
+      al_truthy(xaAirSroaReturnsFreshP(blocks, 0n, nb)) ||
+      (ni <= 40n))) {
+      return mapPut(d2, sym("trap-ok"), true);
+    } else {
+      return d2;
+    }
   }
 }
 
@@ -3925,71 +3932,81 @@ function xaAirSroaDefinedFreshP(insts, i, n, v) {
 function xaAirOptSroaInlRtP(rtName, dataKinds) {
   return al_or(
     xaAirOptHInlineLeafRtP(rtName),
-    () => (
-      (!((dataKinds.get(sym("rt-ok")) ?? null) === null))
-        ? al_or(
-          xaWordRtBitopP(rtName),
-          () => al_or(
-            xaWordRtFixP(rtName),
+    () => al_or(
+      (
+        (!((dataKinds.get(sym("bytes-rt-ok")) ?? null) === null))
+          ? al_or(
+            xaWordRtF64P(rtName),
+            () => (al_equal(rtName, "rt_b_bytes_u64_at") || al_equal(rtName, "rt_b_bytes_i64_at"))
+          )
+          : null
+      ),
+      () => (
+        (!((dataKinds.get(sym("rt-ok")) ?? null) === null))
+          ? al_or(
+            xaWordRtBitopP(rtName),
             () => al_or(
-              xaWordU64RtP(rtName),
-              () => (
-                al_equal(rtName, "rt_val_to_raw_i64") ||
-                (
-                  al_equal(rtName, "rt_i64_to_val") ||
+              xaWordRtFixP(rtName),
+              () => al_or(
+                xaWordU64RtP(rtName),
+                () => (
+                  al_equal(rtName, "rt_val_to_raw_i64") ||
                   (
-                    al_equal(rtName, "rt_b_vec_ref") ||
+                    al_equal(rtName, "rt_i64_to_val") ||
                     (
-                      al_equal(rtName, "rt_b_f64") ||
+                      al_equal(rtName, "rt_b_vec_ref") ||
                       (
-                        al_equal(rtName, "rt_b_f64_i64") ||
+                        al_equal(rtName, "rt_b_f64") ||
                         (
-                          al_equal(rtName, "rt_f64_from_i64_u") ||
+                          al_equal(rtName, "rt_b_f64_i64") ||
                           (
-                            al_equal(rtName, "rt_b_f64_add") ||
+                            al_equal(rtName, "rt_f64_from_i64_u") ||
                             (
-                              al_equal(rtName, "rt_b_f64_sub") ||
+                              al_equal(rtName, "rt_b_f64_add") ||
                               (
-                                al_equal(rtName, "rt_b_f64_mul") ||
+                                al_equal(rtName, "rt_b_f64_sub") ||
                                 (
-                                  al_equal(rtName, "rt_b_f64_div") ||
+                                  al_equal(rtName, "rt_b_f64_mul") ||
                                   (
-                                    al_equal(rtName, "rt_b_f64_lt") ||
+                                    al_equal(rtName, "rt_b_f64_div") ||
                                     (
-                                      al_equal(rtName, "rt_b_f64_gt") ||
+                                      al_equal(rtName, "rt_b_f64_lt") ||
                                       (
-                                        al_equal(rtName, "rt_b_f64_eq") ||
+                                        al_equal(rtName, "rt_b_f64_gt") ||
                                         (
-                                          al_equal(rtName, "rt_b_f64_sqrt") ||
+                                          al_equal(rtName, "rt_b_f64_eq") ||
                                           (
-                                            al_equal(rtName, "rt_b_f64_floor") ||
+                                            al_equal(rtName, "rt_b_f64_sqrt") ||
                                             (
-                                              al_equal(rtName, "rt_b_f64_ceil") ||
+                                              al_equal(rtName, "rt_b_f64_floor") ||
                                               (
-                                                al_equal(rtName, "rt_b_f64_trunc") ||
+                                                al_equal(rtName, "rt_b_f64_ceil") ||
                                                 (
-                                                  al_equal(rtName, "rt_b_f64_to_int") ||
+                                                  al_equal(rtName, "rt_b_f64_trunc") ||
                                                   (
-                                                    al_equal(rtName, "rt_b_f64_to_bits") ||
+                                                    al_equal(rtName, "rt_b_f64_to_int") ||
                                                     (
-                                                      al_equal(rtName, "rt_b_bits_to_f64") ||
+                                                      al_equal(rtName, "rt_b_f64_to_bits") ||
                                                       (
-                                                        al_equal(rtName, "rt_b_f64_vec_ref") ||
+                                                        al_equal(rtName, "rt_b_bits_to_f64") ||
                                                         (
-                                                          al_equal(rtName, "rt_b_f32_vec_ref") ||
+                                                          al_equal(rtName, "rt_b_f64_vec_ref") ||
                                                           (
-                                                            al_equal(rtName, "rt_b_i64_vec_ref") ||
+                                                            al_equal(rtName, "rt_b_f32_vec_ref") ||
                                                             (
-                                                              al_equal(rtName, "rt_b_i32_vec_ref") ||
+                                                              al_equal(rtName, "rt_b_i64_vec_ref") ||
                                                               (
-                                                                al_equal(rtName, "rt_b_u8_vec_ref") ||
+                                                                al_equal(rtName, "rt_b_i32_vec_ref") ||
                                                                 (
-                                                                  al_equal(rtName, "rt_fbip_i64_vec_set") ||
+                                                                  al_equal(rtName, "rt_b_u8_vec_ref") ||
                                                                   (
-                                                                    al_equal(rtName, "rt_fbip_f64_vec_set") ||
+                                                                    al_equal(rtName, "rt_fbip_i64_vec_set") ||
                                                                     (
-                                                                      al_equal(rtName, "rt_fbip_i32_vec_set") ||
-                                                                      (al_equal(rtName, "rt_fbip_f32_vec_set") || al_equal(rtName, "rt_fbip_u8_vec_set"))
+                                                                      al_equal(rtName, "rt_fbip_f64_vec_set") ||
+                                                                      (
+                                                                        al_equal(rtName, "rt_fbip_i32_vec_set") ||
+                                                                        (al_equal(rtName, "rt_fbip_f32_vec_set") || al_equal(rtName, "rt_fbip_u8_vec_set"))
+                                                                      )
                                                                     )
                                                                   )
                                                                 )
@@ -4020,8 +4037,8 @@ function xaAirOptSroaInlRtP(rtName, dataKinds) {
               )
             )
           )
-        )
-        : null
+          : null
+      )
     )
   );
 }

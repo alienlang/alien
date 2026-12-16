@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 164 fns, 0 structs | 5 effectful]
+// [Alien pure view (go) | 166 fns, 0 structs | 5 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -11,6 +11,7 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
@@ -2126,32 +2127,105 @@ func xaAirPoolQwordsFind(words any, bucket any) any {
 	}
 }
 
-// Pool large backend-generated numeric constants, leaving addresses, strings, boxed data and mutable globals alone.
-// Both native backends emit an align8/xb*_dr_ label/qword run for an address of an immutable raw data literal.
+// True when `s` consists solely of ASCII digits from index `i` through `n - 1`.
+// local
+func xaAirPoolDigitsP(s any, i any, n any) any {
+	if (i >= n) {
+		return true
+	} else {
+		c := alAt(s, i)
+		return alAnd(
+			(c >= 48),
+			func() any {
+				return alAnd((c <= 57), func() any { return xaAirPoolDigitsP(s, alWrap((i + 1)), n) })
+			},
+		)
+	}
+}
+
+// True when `nm` ends with `<pfx><digits>` for an immutable backend FP/SIMD pool label.
+// local
+func xaAirPoolFpPfxP(nm any, pfx any) any {
+	p := stringFind(nm, pfx, 0)
+	st := alWrap((p + alLen(pfx)))
+	n := alLen(nm)
+	return alAnd(
+		(p >= 0),
+		func() any {
+			return alAnd((st < n), func() any { return xaAirPoolDigitsP(nm, st, n) })
+		},
+	)
+}
+
+// Pool immutable backend-generated numeric constants (large `xb*_dr_` tables and 1..2-qword FP/SIMD pool slots),
+// leaving addresses, strings, boxed data and mutable globals alone.
 func xaAirPoolRawDataLoop(xs any, table any, aliases any, acc any) any {
 	if (xs == nil) {
 		return alCons(aliases, acc)
 	} else {
 		f := alHead(xs)
 		lab := alHead(alTail(xs))
-		nm := func() any { if alEq(alHead(lab), 0) { return alHead(alTail(lab)) }; return nil }()
+		nm := func() any { if (pairp(lab) && alEq(alHead(lab), 0)) { return alHead(alTail(lab)) }; return nil }()
 		body := alTail(alTail(xs))
-		if (alEq(alHead(f), 50) &&
-			stringp(nm) &&
-			(alTruthy(stringEqAt(nm, 0, "xbx_dr_")) || alTruthy(stringEqAt(nm, 0, "xba_dr_"))) &&
-			alEq(caar(body), 46)) {
+		fpP := alAnd(
+			alEq(alHead(f), 50),
+			func() any {
+				return alAnd(
+					stringp(nm),
+					func() any {
+						return alOr(
+							xaAirPoolFpPfxP(nm, "xbx_dfk_"),
+							func() any {
+								return alOr(xaAirPoolFpPfxP(nm, "xba_dfk_"), func() any { return xaAirPoolFpPfxP(nm, "xbx_vb16_") })
+							},
+						)
+					},
+				)
+			},
+		)
+		drP := alAnd(
+			alEq(alHead(f), 50),
+			func() any {
+				return alAnd(
+					stringp(nm),
+					func() any {
+						return alAnd(
+							(!alTruthy(fpP)),
+							func() any {
+								return alOr(stringEqAt(nm, 0, "xbx_dr_"), func() any { return stringEqAt(nm, 0, "xba_dr_") })
+							},
+						)
+					},
+				)
+			},
+		)
+		if ((alTruthy(fpP) || alTruthy(drP)) && pairp(body) && alEq(caar(body), 46)) {
 			run := xaAirPoolQwords(body, nil)
 			words := alHead(run)
+			nw := xaListLen(words)
 			rest := alTail(run)
 			acc1 := alCons(lab, alCons(f, acc))
-			if ((xaListLen(words) >= 16) && ((rest == nil) || alEq(caar(rest), 50) || alEq(caar(rest), 0))) {
+			if (alTruthy(func() any { if alTruthy(fpP) { return ((nw >= 1) && (nw <= 2)) }; return (nw >= 16) }()) &&
+				((rest == nil) || alEq(caar(rest), 50) || alEq(caar(rest), 0))) {
+				roP := alAnd(
+					fpP,
+					func() any {
+						return alOr(
+							stringEqAt(nm, 0, "xbx_dfk_"),
+							func() any {
+								return alOr(stringEqAt(nm, 0, "xba_dfk_"), func() any { return stringEqAt(nm, 0, "xbx_vb16_") })
+							},
+						)
+					},
+				)
+				wkey := func() any { if alTruthy(fpP) { return alCons(func() any { if alTruthy(roP) { return 1 }; return 2 }(), words) }; return words }()
 				key := alHead(alTail(alHead(body)))
 				bucket := alGet(table, key)
-				canon := xaAirPoolQwordsFind(words, bucket)
+				canon := xaAirPoolQwordsFind(wkey, bucket)
 				if (canon == nil) {
 					return xaAirPoolRawDataLoop(
 						rest,
-						alPut(table, key, alCons(alCons(words, nm), bucket)),
+						alPut(table, key, alCons(alCons(wkey, nm), bucket)),
 						aliases,
 						xaX64CompactTcPrefix(body, rest, acc1),
 					)

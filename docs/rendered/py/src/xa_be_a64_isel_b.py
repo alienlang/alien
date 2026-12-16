@@ -624,29 +624,33 @@ def xa_be_a64_emit_fcmp_flags(args, valtbl, loc_map, vmap, fr, data_map, st):
 
 # Map IEEE-754 float predicates representable by a single ARMv8 condition code after `fcmp-d` (all except `ueq`/`one`).
 def xa_be_a64_fcmp_single_cc(pred):
-    if (al_equal(pred, "oeq") or al_equal(pred, "eq")):
+    __xar_case_k = xa_kv_uint(
+    pred,
+    " oeq:0 eq:0 une:1 ne:1 olt:2 lt:2 ole:3 le:3 ogt:4 gt:4 oge:5 ge:5 ult:6 ule:7 ugt:8 uge:9 ord:10 uno:11 "
+)
+    if al_equal(__xar_case_k, 0):
         return "eq"
-    elif (al_equal(pred, "une") or al_equal(pred, "ne")):
+    elif al_equal(__xar_case_k, 1):
         return "ne"
-    elif (al_equal(pred, "olt") or al_equal(pred, "lt")):
+    elif al_equal(__xar_case_k, 2):
         return "mi"
-    elif (al_equal(pred, "ole") or al_equal(pred, "le")):
+    elif al_equal(__xar_case_k, 3):
         return "ls"
-    elif (al_equal(pred, "ogt") or al_equal(pred, "gt")):
+    elif al_equal(__xar_case_k, 4):
         return "gt"
-    elif (al_equal(pred, "oge") or al_equal(pred, "ge")):
+    elif al_equal(__xar_case_k, 5):
         return "ge"
-    elif al_equal(pred, "ult"):
+    elif al_equal(__xar_case_k, 6):
         return "lt"
-    elif al_equal(pred, "ule"):
+    elif al_equal(__xar_case_k, 7):
         return "le"
-    elif al_equal(pred, "ugt"):
+    elif al_equal(__xar_case_k, 8):
         return "hi"
-    elif al_equal(pred, "uge"):
+    elif al_equal(__xar_case_k, 9):
         return "pl"
-    elif al_equal(pred, "ord"):
+    elif al_equal(__xar_case_k, 10):
         return "vc"
-    elif al_equal(pred, "uno"):
+    elif al_equal(__xar_case_k, 11):
         return "vs"
     else:
         return None

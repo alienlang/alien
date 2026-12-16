@@ -3312,7 +3312,7 @@ function xaAirH2lEmitF64Unbox(xOp, knownF64, dst, st) {
   if (((!(uv === null)) && (!(dst === null)) && al_truthy(xaSbHasP(dst, xaAirH2lStLocalf(st))))) {
     return xaAirH2lStSetSubst(st, xaSbPut(dst, uv, xaAirH2lStSubst(st)));
   } else if ((!(uv === null))) {
-    return xaAirH2lEmitDst(dst, "f64", "l.fsub", [[sym("var"), uv], [sym("imm-f"), "0.0"]], null, st);
+    return xaAirH2lEmitDst(dst, "f64", "l.bitcast", [[sym("imm-type"), "f64"], [sym("var"), uv]], null, st);
   } else if (al_truthy(knownF64)) {
     return xaAirH2lEmitDst(dst, "f64", "l.load", [[sym("imm-type"), "f64"], xOp, [sym("imm-i"), 3n]], null, st);
   } else {
@@ -4597,14 +4597,22 @@ function xaAirH2lLowerRtAccess(ins, dsts, origArgs, args, facts, src, attrs, val
       st0
     );
   } else if (al_truthy(xaAirH2lWordB2fP(cname, args, valtbl))) {
-    return xaAirH2lWordEmitB2f(
-      nth(1n, args),
-      xaAirH2lArgFixP(1n, ak1, origArgs, args, kmap, valtbl, blocks),
-      dst,
-      facts,
-      attrs,
-      st0
-    );
+    const cb = xaWordB2fConstBits(nth(1n, args), nth(1n, origArgs), valtbl, blocks, xaAirH2lStDkmap(st0));
+    if ((cb === null)) {
+      return xaAirH2lWordEmitB2f(
+        nth(1n, args),
+        xaAirH2lArgFixP(1n, ak1, origArgs, args, kmap, valtbl, blocks),
+        dst,
+        facts,
+        attrs,
+        st0
+      );
+    } else if ((dst === null)) {
+      return st0;
+    } else {
+      const fr = xaAirH2lEmitFresh("f64", "l.bitcast", [[sym("imm-type"), "f64"], [sym("imm-i"), tail(cb)]], st0);
+      return tail(xaAirH2lBoxF64To(head(fr), dst, facts, attrs, tail(fr)));
+    }
   } else if (al_truthy(xaAirH2lWordF64P(cname, args, valtbl))) {
     return xaAirH2lWordEmitF64(cname, args, origArgs, ak1, ak2, kmap, valtbl, blocks, dst, facts, attrs, st0);
   } else if (al_truthy(xaAirH2lWordP(cname, args, origArgs, ak1, kmap, valtbl, dst))) {

@@ -1,0 +1,62 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Verifies out-of-range constant and dynamic operands to `bits->f64` (including dead-result
+;; expressions and multiples of 2^64) still raise runtime errors, and that a throwing slow-path
+;; `-> f64` tailcall cloned into a cold block propagates cleanly through `xa-try`.
+
+;; Returns 1 when `thunk` traps with an error vector under `xa-try`.
+(def- traps? (thunk) !try
+  (let ((r (xa-try thunk)))
+    (if (and (vecp r) (eq (at r 0) 'err)) 1 0)))
+
+;; Returns 1 when `(bits->f64 v)` traps as required for integers outside [0, 2^64-1].
+(def- b2f-traps? (v) !try (traps? (lambda () (bits->f64 v))))
+
+;; Slow-path `-> f64` fallback that raises an error on negative inputs.
+(def- slow-throw-f64 ((x f64)) -> f64
+  (if (f64< x 0.0) (error "bad-f64") (f64+ x 1.0)))
+
+;; Fast-path / throwing-slow-path `-> f64` helper (>32 AIR insts) exercising cold tailcall cloning inside `xa-try`.
+(def- fast-or-throw ((x f64) (b str)) -> f64
+  (if (not (f64< x 0.0))
+    (let* ((a (bytes-f64-at b 0))
+           (p1 (f64+ (f64* x a) 1.0))
+           (p2 (f64+ (f64* p1 a) 2.0))
+           (p3 (f64+ (f64* p2 a) 3.0))
+           (p4 (f64+ (f64* p3 a) 4.0))
+           (p5 (f64+ (f64* p4 a) 5.0))
+           (p6 (f64+ (f64* p5 a) 6.0))
+           (p7 (f64+ (f64* p6 a) 7.0))
+           (p8 (f64+ (f64* p7 a) 8.0)))
+      (f64+ p8 (f64* x 0.5)))
+    (slow-throw-f64 x)))
+
+;; Entry point returning trap indicators for constant, dynamic, dead-result, and cold-tailcall error cases.
+;; Self-recursive (never inlined) slow path that raises once it has counted past 3 steps.
+(def- slow-count-f64 ((x f64) (k i64)) -> f64
+  (cond
+    ((fx> k 3) (error "bad-f64"))
+    ((f64< x 0.0) (slow-count-f64 x (fx+ k 1)))
+    (t (f64+ x 1.0))))
+
+;; Compact `-> f64` helper: -O2 inlines it into `sum-fast` and clones its slow-path tailcall into a cold block.
+(def- fast-small ((x f64) (b str)) -> f64
+  (if (not (f64< x 0.0)) (f64+ x (bytes-f64-at b 0)) (slow-count-f64 x 0)))
+
+;; Loop calling `fast-small` in non-tail position (the cloned cold call throws once `x` turns negative).
+(def- sum-fast ((b str) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc (sum-fast b (fx+ i 1) n (f64+ acc (fast-small (f64- 2.0 (f64 i)) b)))))
+
+(def main () !try
+  (let ((b (bytes-u64 4609434218613702656)))
+    (list (b2f-traps? -1)
+          (b2f-traps? 18446744073709551616)
+          (b2f-traps? -18446744073709551616)
+          (traps? (lambda () (bits->f64 -1)))
+          (traps? (lambda () (bits->f64 18446744073709551616)))
+          (traps? (lambda () (bits->f64 -18446744073709551616)))
+          (traps? (lambda () (progn (bits->f64 -1) 0)))
+          (traps? (lambda () (progn (bits->f64 18446744073709551616) 0)))
+          (traps? (lambda () (fast-or-throw -3.0 b)))
+          (f64->bits (fast-or-throw 1.0 b))
+          (traps? (lambda () (sum-fast b 0 5 0.0)))
+          (f64->bits (sum-fast b 0 3 0.0)))))

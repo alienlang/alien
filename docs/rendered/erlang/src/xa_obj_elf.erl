@@ -729,23 +729,10 @@ xa_obj_bss_sec_p(Sec) ->
 %% True when `nm` is one of the standalone 16-byte-aligned runtime or static-quote `.bss` buffers moved by `xa-rt-bss-split`.
 % local
 xa_obj_rt_bss_prunable_p(Nm) ->
-    (is_list(Nm) andalso
-        ((Nm =:= "rt_actor_buckets") orelse
-            (Nm =:= "rt_pool_l0_inline_job") orelse
-            (Nm =:= "rt_pool_l1_inline_job") orelse
-            (Nm =:= "rt_peer_buckets") orelse
-            (Nm =:= "rt_conn_pend") orelse
-            (Nm =:= "rt_hs_slots") orelse
-            (Nm =:= "rt_unix_fd_tab") orelse
-            (Nm =:= "rt_shm_tab") orelse
-            (Nm =:= "rt_proc_tab") orelse
-            (Nm =:= "rt_mmap_tab") orelse
-            (Nm =:= "rt_uring_tab") orelse
-            (Nm =:= "rt_pal_futex_table") orelse
-            (Nm =:= "rt_lib_init_errbuf") orelse
-            (Nm =:= "rt_lib_pool_thr") orelse
-            (Nm =:= "rt_slab_pool") orelse
-            (Nm =:= "xa_qs_cells"))).
+    xa_set_has(
+        Nm,
+        " rt_actor_buckets rt_pool_l0_inline_job rt_pool_l1_inline_job rt_peer_buckets rt_conn_pend rt_hs_slots rt_unix_fd_tab rt_shm_tab rt_proc_tab rt_mmap_tab rt_uring_tab rt_pal_futex_table rt_lib_init_errbuf rt_lib_pool_thr rt_slab_pool xa_qs_cells "
+    ).
 
 %% Mark every target symbol referenced by `.text` relocations regardless of `skind` so no backend tagging quirk drops a `.bss` target.
 % local
@@ -959,23 +946,21 @@ xa_obj_mark_ro_ok(B) ->
 xa_obj_x64_data_payload_sz(Insts, Acc) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true -> Acc;
-        false ->
-            case (not al_pairp(al_car(Insts))) of
-                true -> 0;
-                false ->
-                    Ins = al_car(Insts),
-                    case al_car(Ins) of
-                        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 50; AlCase_1 =:= 51 -> Acc;
-                        AlCase_2 when AlCase_2 =:= 46; AlCase_2 =:= 47 -> xa_obj_x64_data_payload_sz(al_cdr(Insts), al_wrap((Acc + 8)));
-                        48 -> xa_obj_x64_data_payload_sz(al_cdr(Insts), al_wrap((Acc + al_len(al_nth(1, Ins)))));
-                        49 -> N = al_nth(1, Ins),
-                        case (is_number(N) andalso (not is_float(N)) andalso (N >= 0)) of
-                            true -> xa_obj_x64_data_payload_sz(al_cdr(Insts), al_wrap((Acc + N)));
-                            false -> 0
-                        end;
-                        _ -> 0
-                    end
+        false -> case (not al_pairp(al_car(Insts))) of
+            true -> 0;
+            false -> Ins = al_car(Insts),
+            case al_car(Ins) of
+                AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 50; AlCase_1 =:= 51 -> Acc;
+                AlCase_2 when AlCase_2 =:= 46; AlCase_2 =:= 47 -> xa_obj_x64_data_payload_sz(al_cdr(Insts), al_wrap((Acc + 8)));
+                48 -> xa_obj_x64_data_payload_sz(al_cdr(Insts), al_wrap((Acc + al_len(al_nth(1, Ins)))));
+                49 -> N = al_nth(1, Ins),
+                case (is_number(N) andalso (not is_float(N)) andalso (N >= 0)) of
+                    true -> xa_obj_x64_data_payload_sz(al_cdr(Insts), al_wrap((Acc + N)));
+                    false -> 0
+                end;
+                _ -> 0
             end
+        end
     end.
 
 %% Emit `(nm 'data off sz 'obj)` for alias group `grp` (dot labels keep size 0).
@@ -1013,89 +998,34 @@ end);
         false ->
             Ins = al_car(Insts),
             case ((is_list(Ins) andalso Ins =/= []) andalso (al_car(Ins) =:= 0)) of
-                true ->
-                    Nm = al_nth(1, Ins),
-                    case (not is_list(Nm)) of
-                        true -> xa_obj_x64_data_defs(al_cdr(Insts), DataM, Grp, Acc);
-                        false ->
-                            Off = maps:get(Nm, DataM, nil),
-                            case (not is_number(Off)) of
-                                true -> error(("undef " ++ Nm));
-                                false -> xa_obj_x64_data_defs(al_cdr(Insts), DataM, al_cons(al_cons(Nm, Off), Grp), Acc)
-                            end
-                    end;
-                false ->
-                    case (Grp =:= nil orelse Grp =:= []) of
-                        true -> xa_obj_x64_data_defs(al_cdr(Insts), DataM, nil, Acc);
-                        false ->
-                            xa_obj_x64_data_defs(
-                                al_cdr(Insts),
-                                DataM,
-                                nil,
-                                xa_obj_x64_flush_dgrp(lists:reverse(Grp), xa_obj_x64_data_payload_sz(Insts, 0), Acc)
-                            )
-                    end
+                true -> Nm = al_nth(1, Ins),
+                case (not is_list(Nm)) of
+                    true -> xa_obj_x64_data_defs(al_cdr(Insts), DataM, Grp, Acc);
+                    false ->
+                        Off = maps:get(Nm, DataM, nil),
+                        case (not is_number(Off)) of
+                            true -> error(("undef " ++ Nm));
+                            false -> xa_obj_x64_data_defs(al_cdr(Insts), DataM, al_cons(al_cons(Nm, Off), Grp), Acc)
+                        end
+                end;
+                false -> case (Grp =:= nil orelse Grp =:= []) of
+                    true -> xa_obj_x64_data_defs(al_cdr(Insts), DataM, nil, Acc);
+                    false -> xa_obj_x64_data_defs(
+                        al_cdr(Insts),
+                        DataM,
+                        nil,
+                        xa_obj_x64_flush_dgrp(lists:reverse(Grp), xa_obj_x64_data_payload_sz(Insts, 0), Acc)
+                    )
+                end
             end
     end.
 
 %% Strict allowlist of proven-immutable AIR-RT `(data name "raw" byte-list)` constant tables (mutable/unlisted fail closed to `.data`).
 xa_air_raw_data_ro_p(Nm) ->
-    (is_list(Nm) andalso
-        ((Nm =:= "rt_d_aes_rcon") orelse
-            (Nm =:= "rt_d_bit32") orelse
-            (Nm =:= "rt_d_blake2b_iv") orelse
-            (Nm =:= "rt_d_byte_strs") orelse
-            (Nm =:= "rt_d_crc32c_s8") orelse
-            (Nm =:= "rt_d_empty_map_raw") orelse
-            (Nm =:= "rt_d_f64_pow10") orelse
-            (Nm =:= "rt_d_hmac_consts") orelse
-            (Nm =:= "rt_d_keccak_rc") orelse
-            (Nm =:= "rt_d_lut_delim") orelse
-            (Nm =:= "rt_d_lut_ws") orelse
-            (Nm =:= "rt_d_mask8_idx") orelse
-            (Nm =:= "rt_d_mldsa_zeta") orelse
-            (Nm =:= "rt_d_mlkem_zeta") orelse
-            (Nm =:= "rt_d_pow10_16") orelse
-            (Nm =:= "rt_d_pq_mul_zeta") orelse
-            (Nm =:= "rt_d_pq_ntt_aux") orelse
-            (Nm =:= "rt_d_ryu_binv") orelse
-            (Nm =:= "rt_d_ryu_bsp") orelse
-            (Nm =:= "rt_d_ryu_cinv") orelse
-            (Nm =:= "rt_d_ryu_csp") orelse
-            (Nm =:= "rt_d_ryu_p5") orelse
-            (Nm =:= "rt_d_ryu_pow10_u64") orelse
-            (Nm =:= "rt_d_sha1_iv") orelse
-            (Nm =:= "rt_d_sha384_iv") orelse
-            (Nm =:= "rt_d_sha512_iv") orelse
-            (Nm =:= "rt_d_sha512_k") orelse
-            (Nm =:= "rt_d_sha_h0") orelse
-            (Nm =:= "rt_d_sha_k") orelse
-            (Nm =:= "rt_d_sha_k64") orelse
-            (Nm =:= "rt_d_simd_atom_k") orelse
-            (Nm =:= "rt_d_simd_delim") orelse
-            (Nm =:= "rt_d_simd_hmask") orelse
-            (Nm =:= "rt_d_simd_html") orelse
-            (Nm =:= "rt_d_simd_ws") orelse
-            (Nm =:= "rt_d_w1f_crc32_ieee_s8") orelse
-            (Nm =:= "rt_d_w1f_crc32_ieee_t0") orelse
-            (Nm =:= "rt_d_w1f_crc32c_tab") orelse
-            (Nm =:= "rt_d_w1n_i100_strs") orelse
-            (Nm =:= "rt_d_w1n_p5div") orelse
-            (Nm =:= "rt_d_w1n_ryu_hot_inv") orelse
-            (Nm =:= "rt_d_w1n_ryu_hot_pos") orelse
-            (Nm =:= "rt_d_w1r5_qrecip") orelse
-            (Nm =:= "rt_d_w1s_pl_delim") orelse
-            (Nm =:= "rt_d_w2p_lc256") orelse
-            (Nm =:= "rt_d_w2p_mask8") orelse
-            (Nm =:= "rt_d_w2p_nsec_lbl_c") orelse
-            (Nm =:= "rt_d_w2p_nsec_lbl_s") orelse
-            (Nm =:= "rt_d_w2p_nsec_magic") orelse
-            (Nm =:= "acr_d_down_error") orelse
-            (Nm =:= "acr_d_down_normal") orelse
-            (Nm =:= "acr_d_node_lbl_c") orelse
-            (Nm =:= "acr_d_node_lbl_s") orelse
-            (Nm =:= "acr_d_node_magic") orelse
-            (Nm =:= "acr_d_probe_bytes"))).
+    xa_set_has(
+        Nm,
+        " rt_d_aes_rcon rt_d_bit32 rt_d_blake2b_iv rt_d_byte_strs rt_d_crc32c_s8 rt_d_empty_map_raw rt_d_f64_pow10 rt_d_hmac_consts rt_d_keccak_rc rt_d_lut_delim rt_d_lut_ws rt_d_mask8_idx rt_d_mldsa_zeta rt_d_mlkem_zeta rt_d_pow10_16 rt_d_pq_mul_zeta rt_d_pq_ntt_aux rt_d_ryu_binv rt_d_ryu_bsp rt_d_ryu_cinv rt_d_ryu_csp rt_d_ryu_p5 rt_d_ryu_pow10_u64 rt_d_sha1_iv rt_d_sha384_iv rt_d_sha512_iv rt_d_sha512_k rt_d_sha_h0 rt_d_sha_k rt_d_sha_k64 rt_d_simd_atom_k rt_d_simd_delim rt_d_simd_hmask rt_d_simd_html rt_d_simd_ws rt_d_w1f_crc32_ieee_s8 rt_d_w1f_crc32_ieee_t0 rt_d_w1f_crc32c_tab rt_d_w1n_i100_strs rt_d_w1n_p5div rt_d_w1n_ryu_hot_inv rt_d_w1n_ryu_hot_pos rt_d_w1r5_qrecip rt_d_w1s_pl_delim rt_d_w2p_lc256 rt_d_w2p_mask8 rt_d_w2p_nsec_lbl_c rt_d_w2p_nsec_lbl_s rt_d_w2p_nsec_magic acr_d_down_error acr_d_down_normal acr_d_node_lbl_c acr_d_node_lbl_s acr_d_node_magic acr_d_probe_bytes "
+    ).
 
 %% True when a symbol/reloc section tag denotes `.rodata`.
 xa_obj_rodata_sec_p(Sec) ->
@@ -1122,11 +1052,11 @@ xa_obj_ro_sym_cls(Nm) ->
                 ((N >= 9) andalso al_truthy(string_eq_at(Nm, 0, "m4b_cstr_")))) of
                 true -> 1;
                 false -> case (((N >= 10) andalso al_truthy(string_eq_at(Nm, 0, "m4b_shani_"))) orelse
-                    ((Nm =:= "a64_sha256_k64") orelse
-                        (Nm =:= "Lr5pf_shuf") orelse
-                        (Nm =:= "Lr5v_lpf_consts") orelse
-                        (Nm =:= "Lr5vf_fl16") orelse
-                        (Nm =:= "Lr5v_ntu_tab"))) of
+                    (Nm =:= "a64_sha256_k64") orelse
+                    (Nm =:= "Lr5pf_shuf") orelse
+                    (Nm =:= "Lr5v_lpf_consts") orelse
+                    (Nm =:= "Lr5vf_fl16") orelse
+                    (Nm =:= "Lr5v_ntu_tab")) of
                     true -> 16;
                     false -> case (((N >= 5) andalso al_truthy(string_eq_at(Nm, 0, "xstr_"))) orelse
                         ((N >= 8) andalso
@@ -1470,11 +1400,10 @@ xa_obj_ro_pin_one(S1, S2, E1, E2, RngM, Pins) ->
                     end,
                     case (So > Eo) of
                         true -> bad;
-                        false ->
-                            case (So < Eo) of
-                                true -> al_cons(al_cons(So, Eo), Pins);
-                                false -> Pins
-                            end
+                        false -> case (So < Eo) of
+                            true -> al_cons(al_cons(So, Eo), Pins);
+                            false -> Pins
+                        end
                     end
                 end
             end
