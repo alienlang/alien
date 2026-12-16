@@ -557,15 +557,102 @@
       (chk "ROUND(1E-50, 25) = 0 k>17 cutoff"
            (fbits-ok? wb "S1" "=ROUND(1E-50,25)" 0.0)))))
 
-;; Run all 17 runtime/semantic review regressions under timing scale factor tscale (1 native, 10 under QEMU).
+;; Strict XML 1.0 streaming compliance: XMLDecl grammar, non-ASCII NameStartChar/NameChar, CDATA in containers,
+;; and entity-decoded attributes.
+(def- test-xml-stream-spec () -> bool !io
+  (let* ((lim (xt/xlsx-default-limits))
+         (sst-err? (lambda ((xml str)) -> bool (r/err-p (xxs/xlsx-parse-shared-strings xml lim))))
+         (ws-err? (lambda ((xml str)) -> bool (r/err-p (xxs/xlsx-parse-worksheet xml "S1" 1 (vec) (vec) nil lim 1000 100000))))
+         (nbsp (cat (bytes-byte 194) (bytes-byte 160)))
+         (mul-sign (cat (bytes-byte 195) (bytes-byte 151)))
+         (math-sym (cat (bytes-byte 226) (bytes-byte 136) (bytes-byte 128)))
+         (comb (cat (bytes-byte 204) (bytes-byte 128)))
+         (pua (cat (bytes-byte 243) (bytes-byte 176) (bytes-byte 128) (bytes-byte 128)))
+         (accent (cat (bytes-byte 195) (bytes-byte 169)))
+         (cdata-sst (xxs/xlsx-parse-shared-strings "<sst><![CDATA[ ]]><si><![CDATA[ ]]><r><![CDATA[ ]]><t>hi</t></r></si></sst>" lim))
+         (cdata-ws (xxs/xlsx-parse-worksheet
+                     "<worksheet><![CDATA[ ]]><sheetData><![CDATA[ ]]><row r=\"1\"><![CDATA[ ]]><c r=\"A1\" t=\"n\"><![CDATA[ ]]><v>7</v></c></row></sheetData><mergeCells><![CDATA[ ]]><mergeCell ref=\"A1:B2\"/></mergeCells></worksheet>"
+                     "S1" 1 (vec) (vec) nil lim 1000 100000))
+         (ent-ws (xxs/xlsx-parse-worksheet
+                   "<worksheet><sheetData><row r=\"&#49;\"><c r=\"A&#49;\" t=\"&#110;\" s=\"&#48;\"><f t=\"&#115;hared\" si=\"&#48;\">1+2</f><v>3</v></c></row><row r=\"2\"><c r=\"A2\"><f t=\"shared\" si=\"&#48;\"/></c></row></sheetData><mergeCells><mergeCell ref=\"A1&#58;B2\"/></mergeCells></worksheet>"
+                   "S1" 1 (vec) (vec) nil lim 1000 100000)))
+    (and
+      (chk "XML-decl-valid-full"
+        (r/ok-p (xxs/xlsx-parse-shared-strings "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><sst/>" lim)))
+      (chk "XML-decl-reject-v2" (sst-err? "<?xml version=\"2.0\"?><sst/>"))
+      (chk "XML-decl-reject-garbage" (sst-err? "<?xml garbage?><sst/>"))
+      (chk "XML-decl-reject-latin1" (sst-err? "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><sst/>"))
+      (chk "XML-decl-reject-bad-standalone" (sst-err? "<?xml version=\"1.0\" standalone=\"maybe\"?><sst/>"))
+      (chk "XML-decl-reject-no-ws" (sst-err? "<?xml version=\"1.0\"encoding=\"UTF-8\"?><sst/>"))
+      (chk "XML-decl-reject-ws-only-v2" (ws-err? "<?xml version=\"2.0\"?><worksheet/>"))
+      (chk "XML-name-reject-nbsp" (sst-err? (cat "<sst><si><" nbsp "/></si></sst>")))
+      (chk "XML-name-reject-mul-sign" (sst-err? (cat "<sst><si><" mul-sign "/></si></sst>")))
+      (chk "XML-name-reject-math-sym" (sst-err? (cat "<sst><si><" math-sym "/></si></sst>")))
+      (chk "XML-name-reject-combining-start" (sst-err? (cat "<sst><si><" comb "/></si></sst>")))
+      (chk "XML-name-reject-pua" (sst-err? (cat "<sst><si><" pua "/></si></sst>")))
+      (chk "XML-name-accept-accented-and-combining-tail"
+        (r/ok-p (xxs/xlsx-parse-shared-strings (cat "<sst><si><" accent comb "/></si></sst>") lim)))
+      (chk "XML-cdata-in-sst-si-r"
+        (match cdata-sst ((r/Ok v) (and (fx= (len v) 1) (equal (at v 0) "hi"))) (_ nil)))
+      (chk "XML-cdata-in-worksheet-containers"
+        (match cdata-ws
+          ((r/Ok tup) (let ((sh (at tup 0))) (and (fx= (len (xt/xlsxsheet-cells sh)) 1) (fx= (len (xt/xlsxsheet-merges sh)) 1))))
+          (_ nil)))
+      (chk "XML-entity-decoded-attrs"
+        (match ent-ws
+          ((r/Ok tup)
+           (let* ((sh (at tup 0)) (cs (xt/xlsxsheet-cells sh)) (ms (xt/xlsxsheet-merges sh)))
+             (and (fx= (len cs) 2)
+                  (fx= (xt/xlsxcell-row (at cs 0)) 1) (fx= (xt/xlsxcell-col (at cs 0)) 1)
+                  (equal (xt/xlsxcell-formula (at cs 1)) "1+2")
+                  (fx= (len ms) 1))))
+          (_ nil))))))
+
+;; Byte string from a list of byte values.
+(def- bytes-of ((xs (list i64)) (acc str)) -> str
+  (if (null xs) acc (bytes-of (cdr xs) (cat acc (bytes-byte (car xs))))))
+
+;; Boundary pins for the XML 1.0 Fifth Edition Name ranges, XMLDecl grammar, and CDATA validation in containers.
+(def- test-xml-stream-spec-pins () -> bool !io
+  (let* ((lim (xt/xlsx-default-limits))
+         (sst-ok? (lambda ((xml str)) -> bool (r/ok-p (xxs/xlsx-parse-shared-strings xml lim))))
+         (start-bad? (lambda ((xs (list i64))) -> bool (not (sst-ok? (cat "<sst><si><" (bytes-of xs "") "/></si></sst>")))))
+         (tail-ok? (lambda ((xs (list i64))) -> bool (sst-ok? (cat "<sst><si><a" (bytes-of xs "") "/></si></sst>"))))
+         (decl-ok? (lambda ((d str)) -> bool (sst-ok? (cat d "<sst/>")))))
+    (and
+      (chk "XML-name-reject-div-F7" (start-bad? (list 195 183)))
+      (chk "XML-name-reject-greek-qmark-37E" (start-bad? (list 205 190)))
+      (chk "XML-name-reject-2000" (start-bad? (list 226 128 128)))
+      (chk "XML-name-reject-zwsp-200B" (start-bad? (list 226 128 139)))
+      (chk "XML-name-reject-arrow-2190" (start-bad? (list 226 134 144)))
+      (chk "XML-name-reject-2FF0" (start-bad? (list 226 191 176)))
+      (chk "XML-name-reject-ideo-space-3000" (start-bad? (list 227 128 128)))
+      (chk "XML-name-reject-FDD0" (start-bad? (list 239 183 144)))
+      (chk "XML-name-reject-FFFE" (start-bad? (list 239 191 190)))
+      (chk "XML-name-reject-start-middot-B7" (start-bad? (list 194 183)))
+      (chk "XML-name-accept-tail-middot-B7" (tail-ok? (list 194 183)))
+      (chk "XML-name-reject-tail-cedilla-B8" (not (tail-ok? (list 194 184))))
+      (chk "XML-name-accept-tail-undertie-203F" (tail-ok? (list 226 128 191)))
+      (chk "XML-name-reject-tail-2041" (not (tail-ok? (list 226 129 129))))
+      (chk "XML-decl-reject-version-1-alpha" (not (decl-ok? "<?xml version=\"1.a\"?>")))
+      (chk "XML-decl-reject-mixed-quotes" (not (decl-ok? "<?xml version=\"1.0'?>")))
+      (chk "XML-decl-reject-no-ws-before-standalone" (not (decl-ok? "<?xml version=\"1.0\" encoding=\"UTF-8\"standalone=\"no\"?>")))
+      (chk "XML-decl-reject-bare-question" (not (decl-ok? "<?xml version=\"1.0\"?x")))
+      (chk "XML-decl-accept-standalone-no" (decl-ok? "<?xml version=\"1.0\" standalone=\"no\"?>"))
+      (chk "XML-decl-accept-lowercase-utf8" (decl-ok? "<?xml version=\"1.0\" encoding=\"utf-8\"?>"))
+      (chk "XML-decl-accept-ws-around-eq" (decl-ok? "<?xml version = \"1.0\" encoding\t=\t'UTF-8'?>"))
+      (chk "XML-cdata-container-reject-ctl"
+        (not (sst-ok? (cat "<sst><![CDATA[" (bytes-byte 1) "]]><si><t>a</t></si></sst>")))))))
+
+;; Run all 18 runtime/semantic review regressions under timing scale factor tscale (1 native, 10 under QEMU).
 (def- run-all ((tscale i64)) -> str (!io !try)
   (let* ((r1 (test-c1)) (r2 (test-c2)) (r3 (test-h1)) (r4 (test-h2 tscale))
          (r5 (test-h3)) (r6 (test-h4)) (r7 (test-h5 tscale)) (r8 (test-m2))
          (r9 (test-m3)) (r10 (test-m4)) (r11 (test-m5)) (r12 (test-m7))
          (r13 (test-xml-stream)) (r14 (test-sec-wc-depth tscale))
          (r15 (test-slice-iso-cross-sheet)) (r16 (test-power-round-extremes))
-         (r17 (test-round-shortest-decimal)))
-    (if (and r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15 r16 r17)
+         (r17 (test-round-shortest-decimal)) (r18 (and (test-xml-stream-spec) (test-xml-stream-spec-pins))))
+    (if (and r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15 r16 r17 r18)
       "ALL_TESTS_PASSED"
       (error "REGRESSION_SUITE_FAILED"))))
 
