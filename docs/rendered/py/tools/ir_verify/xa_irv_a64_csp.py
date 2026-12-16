@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 214 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 215 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4281,10 +4281,10 @@ def xav_a64_gc_orrm_kill(ks: list[Any], om: XaiIntIntMap, wm: int) -> XaiIntIntM
             ) if ((k >= 600) and (k < 631)) else ((
                 al_bool((not al_num_eq((wm & xav_bit((v >> 5))), 0))) or
                 al_bool((not al_num_eq((wm & xav_bit((v & 31))), 0)))
-            ) if al_num_eq(k, 640) else (al_bool((not al_num_eq((wm & xav_bit(al_wrap((k - 512)))), 0))) if ((k >= 512) and (k < 543)) else (al_bool((not al_num_eq((wm & xav_bit(al_wrap((k - 800)))), 0))) if ((k >= 800) and (k < 831)) else ((
+            ) if al_num_eq(k, 640) else (al_bool((not al_num_eq((wm & xav_bit(al_wrap((k - 512)))), 0))) if ((k >= 512) and (k < 543)) else (al_bool((not al_num_eq((wm & xav_bit(al_wrap((k - 800)))), 0))) if ((k >= 800) and (k < 831)) else (al_bool((not al_num_eq((wm & xav_bit(al_wrap((k - 900)))), 0))) if ((k >= 900) and (k < 931)) else ((
                 al_bool((not al_num_eq((wm & xav_bit(al_wrap((k - 256)))), 0))) or
                 al_bool((not al_num_eq((wm & xav_bit(v)), 0)))
-            ) if ((k >= 256) and (k < 287)) else (al_bool((not al_num_eq((wm & xav_bit(al_wrap((k - 64)))), 0))) if ((k >= 64) and (k < 95)) else (al_bool((not al_num_eq((wm & xav_bit(v)), 0))) if (al_num_eq(k, 130) or al_num_eq(k, 132)) else ((al_bool((not al_num_eq((wm & xav_bit(k)), 0))) or al_bool((not al_num_eq((wm & v), 0)))) if ((k >= 0) and (k < 31)) else None))))))))
+            ) if ((k >= 256) and (k < 287)) else (al_bool((not al_num_eq((wm & xav_bit(al_wrap((k - 64)))), 0))) if ((k >= 64) and (k < 95)) else (al_bool((not al_num_eq((wm & xav_bit(v)), 0))) if (al_num_eq(k, 130) or al_num_eq(k, 132)) else ((al_bool((not al_num_eq((wm & xav_bit(k)), 0))) or al_bool((not al_num_eq((wm & v), 0)))) if ((k >= 0) and (k < 31)) else None)))))))))
             return xav_a64_gc_orrm_kill(tail(ks), (map_del(om, k) if al_truthy(hit) else om), wm)
 
 # Intersect two `orr-m` maps at a CFG join: bitmask-intersect `700..780` tag-proof sets, exact-match all other keys.
@@ -4319,23 +4319,25 @@ def xav_a64_gc_om_call_keep(ks: list[Any], om: XaiIntIntMap, acc: XaiIntIntMap) 
         else:
             return xav_a64_gc_om_call_keep(tail(ks), om, acc)
 
-# Record `cset rd eq/ne` tag-test boolean provenance in `om[750+rd]` (`eq`) or `om[700+rd]` (`ne`) when `st0` holds
-# an active NZCV fixnum test (`cinv == -1`, `cfxm != 0`), clearing `rd`'s own bit from the proven register mask.
+# Record `cset rd eq/ne` tag-test boolean provenance in `om[750+rd]`/`om[700+rd]` (GPRs from `st0[12]`) and
+# `om[900+rd]`/`om[800+rd]` (stack slot from `om[850]`).
 def xav_a64_gc_cset_om(st0: list[Any], s1: list[Any], rd: int, cc: Any) -> list[Any]:
-    cfxm = al_at(st0, 12)
-    cinv = al_at(st0, 13)
-    if (al_num_eq(cinv, -1) and (not al_num_eq(cfxm, 0)) and (rd >= 0) and (rd < 31) and stringp(cc)):
-        fm = (cfxm & (xav_bit(rd) ^ -1))
-        if al_num_eq(fm, 0):
-            return s1
-        elif (al_equal(cc, "eq") or al_equal(cc, "e")):
-            return map_put(s1, 15, map_put(al_at(s1, 15), al_wrap((750 + rd)), fm))
-        elif al_equal(cc, "ne"):
-            return map_put(s1, 15, map_put(al_at(s1, 15), al_wrap((700 + rd)), fm))
-        else:
-            return s1
-    else:
+    if (not ((rd >= 0) and (rd < 31) and stringp(cc))):
         return s1
+    else:
+        eq_p = (al_equal(cc, "eq") or al_equal(cc, "e"))
+        ne_p = al_equal(cc, "ne")
+        cfxm = al_at(st0, 12)
+        cinv = al_at(st0, 13)
+        fm = ((cfxm & (xav_bit(rd) ^ -1)) if (al_num_eq(cinv, -1) and (not al_num_eq(cfxm, 0))) else 0)
+        m0 = al_at(s1, 15)
+        m1 = (m0 if al_num_eq(fm, 0) else (map_put(m0, al_wrap((750 + rd)), fm) if al_truthy(eq_p) else (map_put(m0, al_wrap((700 + rd)), fm) if al_truthy(ne_p) else m0)))
+        sw = ((al_at(st0, 15)).get(850) if (850 in al_at(st0, 15)) else 0)
+        m2 = (m1 if (not ((sw <= -16) and al_num_eq((sw & 7), 0))) else (map_put(m1, al_wrap((900 + rd)), sw) if al_truthy(eq_p) else (map_put(m1, al_wrap((800 + rd)), sw) if al_truthy(ne_p) else m1)))
+        if al_eq(m2, m0):
+            return s1
+        else:
+            return map_put(s1, 15, m2)
 
 # Upgrade a proven-tagged stack slot `[x29 + w]` (`sl[w] == 1`) to `3` (`pfix`) on a proven `(slot & 7) == 0` edge.
 def xav_a64_gc_refine_slot_pfix(st: list[Any], w: int) -> list[Any]:
@@ -4344,12 +4346,21 @@ def xav_a64_gc_refine_slot_pfix(st: list[Any], w: int) -> list[Any]:
     else:
         return st
 
-# Refine an NZCV stack-slot tag-test (`om[850] == w`) to `pfix` on a matching `bcond` edge (`eq` taken / `ne` fallthrough).
-def xav_a64_gc_bcond_slot_pfix(st: list[Any], top: str, ok_p: bool) -> list[Any]:
-    if (al_eq(top, sym("bcond")) and al_truthy(ok_p) and (850 in al_at(st, 15))):
-        return xav_a64_gc_refine_slot_pfix(st, (al_at(st, 15)).get(850))
+# Refine an NZCV (`om[850]`) or `cset eq` (`om[900+br]`) stack-slot tag-test to `pfix` on a matching `bcond`/`cbz`/`cbnz` edge.
+def xav_a64_gc_bcond_slot_pfix(st: list[Any], top: str, ok_p: bool, br, taken_p: bool) -> list[Any]:
+    s1 = (
+        xav_a64_gc_refine_slot_pfix(st, (al_at(st, 15)).get(850))
+        if (al_eq(top, sym("bcond")) and al_truthy(ok_p) and (850 in al_at(st, 15)))
+        else st
+    )
+    if (al_truthy((al_eq(top, sym("cbnz")) if al_truthy(taken_p) else al_eq(top, sym("cbz")))) and
+        al_truthy(fixnump(br)) and
+        (br >= 0) and
+        (br < 31) and
+        (al_wrap((900 + br)) in al_at(s1, 15))):
+        return xav_a64_gc_refine_slot_pfix(s1, (al_at(s1, 15)).get(al_wrap((900 + br))))
     else:
-        return st
+        return s1
 
 # Record GPR tag-test (`om[700+rd] = fm`) and stack-slot tag-test (`om[800+rd] = w` from `om[512+rn]`) after `and-bm rd rn 0 2`.
 def xav_a64_gc_andbm_slot_om(s1: list[Any], om: XaiIntIntMap, is_t7: bool, rd: int, rn: int, fm: int) -> list[Any]:
@@ -4378,6 +4389,20 @@ def xav_a64_gc_cmp_slot_om(om: XaiIntIntMap, op: str, r: Any, imm: Any) -> XaiIn
         (r < 31) and
         (al_wrap((800 + r)) in om)):
         return map_put(om, 850, om.get(al_wrap((800 + r))))
+    elif (850 in om):
+        return map_del(om, 850)
+    else:
+        return om
+
+# Update NZCV stack-slot tag-test `om[850]` on `(tst-bm rn 0 2)`: bind `om[512+rn]` when aligned `<= -16`, else clear.
+def xav_a64_gc_tstbm_slot_om(om: XaiIntIntMap, rn: int) -> XaiIntIntMap:
+    sw = (
+        om.get(al_wrap((512 + rn)))
+        if ((rn >= 0) and (rn < 31) and (al_wrap((512 + rn)) in om))
+        else 0
+    )
+    if ((sw <= -16) and al_num_eq((sw & 7), 0)):
+        return map_put(om, 850, sw)
     elif (850 in om):
         return map_del(om, 850)
     else:

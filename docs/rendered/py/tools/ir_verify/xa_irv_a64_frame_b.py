@@ -4001,8 +4001,7 @@ def xav_a64_gc_step_stk_store(ins: list[Any], st: list[Any], base: int, lo: int,
             )
             return (True, xav_a64_gc_mk(al_at(st, 0), al_at(st, 1), al_at(st, 2), nhn, rr, al_at(st, 5), al_at(st, 6), al_at(st, 7), sl1, cs, cd, csl1, al_at(st, 12), al_at(st, 13), al_at(st, 14), om1), "")
 
-# Invalidate ALL stack-slot copy aliases (`om[512..542]`) on any non-FP-tracked memory store (defense-in-depth).
-# Invalidate all stack-slot copy aliases (`om[512+r]`) and slot tag-tests (`om[800+r]`, `om[850]`).
+# Invalidate all stack-slot copy aliases (`om[512+r]`) and slot tag-tests (`om[800+r]`, `om[850]`, `om[900+r]`).
 # local
 def xav_a64_gc_orrm_kill_all_stk(ks: list[Any], om: XaiIntIntMap) -> XaiIntIntMap:
     if (ks is None):
@@ -4011,11 +4010,14 @@ def xav_a64_gc_orrm_kill_all_stk(ks: list[Any], om: XaiIntIntMap) -> XaiIntIntMa
         k = head(ks)
         return xav_a64_gc_orrm_kill_all_stk(tail(ks), (
             map_del(om, k)
-            if (((k >= 512) and (k < 543)) or ((k >= 800) and (k < 831)) or al_num_eq(k, 850))
+            if (((k >= 512) and (k < 543)) or
+                ((k >= 800) and (k < 831)) or
+                al_num_eq(k, 850) or
+                ((k >= 900) and (k < 931)))
             else om
         ))
 
-# Invalidate any stack-slot copy alias (`om[512+r]`) or slot tag-test (`om[800+r]`, `om[850]`) overlapping `[lo, hi)`.
+# Invalidate any stack-slot copy alias (`om[512+r]`) or slot tag-test (`om[800+r]`, `om[850]`, `om[900+r]`) overlapping `[lo, hi)`.
 # local
 def xav_a64_gc_orrm_kill_stk(ks: list[Any], om: XaiIntIntMap, lo: int, hi: int) -> XaiIntIntMap:
     if (ks is None):
@@ -4026,7 +4028,10 @@ def xav_a64_gc_orrm_kill_stk(ks: list[Any], om: XaiIntIntMap, lo: int, hi: int) 
         hit = (
             (
                 (al_bool((k >= 512)) and al_bool((k < 543))) or
-                ((al_bool((k >= 800)) and al_bool((k < 831))) or al_bool(al_num_eq(k, 850)))
+                (
+                    (al_bool((k >= 800)) and al_bool((k < 831))) or
+                    (al_bool(al_num_eq(k, 850)) or (al_bool((k >= 900)) and al_bool((k < 931))))
+                )
             ) and
             (al_bool((w < hi)) and al_bool((al_wrap((w + 8)) > lo)))
         )
@@ -4419,7 +4424,7 @@ def xav_a64_gc_step_gpr_alu(ins: list[Any], st0: list[Any]) -> list[Any]:
         wm = (xav_a64_gpr_write_mask(ins) & 1073741823)
         if al_num_eq(wm, 0):
             if ((al_at(st0, 13) < 0) and (not al_num_eq(al_at(st0, 12), 0))):
-                return xav_a64_gc_mk(al_at(st0, 0), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), rr, nfx, am, al_at(st0, 7), al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), 0, -2, pfix, om)
+                return xav_a64_gc_mk(al_at(st0, 0), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), rr, nfx, am, al_at(st0, 7), al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), 0, -2, pfix, map_del(om, 850))
             else:
                 return st0
         else:
@@ -4888,7 +4893,7 @@ def xav_a64_gc_step_inst(ins: list[Any], st: list[Any], meta_ngc: int, sn: XaiSt
         al_equal(xav_i3(ins), 31)):
         return (True, xav_a64_gc_mk(al_wrap((al_at(st0, 0) + al_wrap((8 * xav_i4(ins))))), None, 0, -1, rr, nfx, am, vn, {}, cs, 0, {}, 0, -2, pf, om), "")
     elif (al_eq(op, sym("mov-rr")) and al_equal(xav_i1(ins), 29) and al_equal(xav_i2(ins), 31)):
-        return (True, xav_a64_gc_mk(al_at(st0, 0), True, al_at(st0, 0), -1, rr, nfx, am, vn, al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), 0, -2, pf, om), "")
+        return (True, xav_a64_gc_mk(al_at(st0, 0), True, al_at(st0, 0), -1, rr, nfx, am, vn, al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), 0, -2, pf, xav_a64_gc_orrm_kill_all_stk(map_keys(om), om)), "")
     elif (al_eq(op, sym("mov-rr")) and al_equal(xav_i1(ins), 31) and al_equal(xav_i2(ins), 29)):
         return (True, xav_a64_gc_mk(al_at(st0, 2), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), rr, nfx, am, vn, al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), 0, -2, pf, om), "")
     elif (al_eq(op, sym("sub-i")) and al_equal(xav_i1(ins), 31) and al_equal(xav_i2(ins), 31)):
@@ -4911,7 +4916,7 @@ def xav_a64_gc_step_inst(ins: list[Any], st: list[Any], meta_ngc: int, sn: XaiSt
         al_equal(xav_i3(ins), 2)):
         rn = xav_i1(ins)
         fm = ((xav_bit(rn) | al_map_get_or(om, rn, 0)) if ((rn >= 0) and (rn < 31)) else 0)
-        om1 = map_del(map_del(map_del(om, 131), 640), 850)
+        om1 = xav_a64_gc_tstbm_slot_om(map_del(map_del(om, 131), 640), rn)
         return (True, xav_a64_gc_mk(al_at(st0, 0), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), rr, nfx, am, vn, al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), fm, -1, pf, om1), "")
     elif (al_eq(op, sym("cmp-i")) and
         al_truthy(fixnump(xav_i1(ins))) and
@@ -5234,7 +5239,9 @@ def xav_a64_gc_wl(wl: list[Any], in_m: dict[Any, Any], bmap: list[Any], imap: li
                     True
                 ),
                 top,
-                eq_p
+                eq_p,
+                xav_i1(last_ins),
+                True
             )
             st_f = xav_a64_gc_bcond_slot_pfix(
                 xav_a64_gc_fxv_bcond(
@@ -5250,7 +5257,9 @@ def xav_a64_gc_wl(wl: list[Any], in_m: dict[Any, Any], bmap: list[Any], imap: li
                     None
                 ),
                 top,
-                ne_p
+                ne_p,
+                xav_i1(last_ins),
+                None
             )
             w1, m1 = (xav_a64_gc_push(ti, st_t, rest, in_m) if (ti >= 0) else (rest, in_m))
             w2, m2 = (
