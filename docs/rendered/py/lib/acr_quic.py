@@ -937,7 +937,7 @@ class AcrQuic__QConn:
     sp1: AcrQuic__QSpace
     sp2: AcrQuic__QSpace
     streams: dict[int, Qstream]
-    sendq: list[int]
+    sendq: Sidq
     new_streams: list[int]
     flow: Qflow
     cc: Qcong
@@ -1047,7 +1047,7 @@ def acr_quic__new_conn(client: bool, fd: int, ip: str, port: int, dcid: str, sci
         acr_quic__new_space(acr_quic__no_keys(), acr_quic__no_keys()),
         acr_quic__new_space(acr_quic__no_keys(), acr_quic__no_keys()),
         {},
-        None,
+        sidq_empty(),
         None,
         flow,
         qcc.cubic_new_cong(),
@@ -1534,13 +1534,10 @@ def acr_quic__local_sid(c: AcrQuic__QConn, sid: int) -> bool:
 def acr_quic__put_stream(c: AcrQuic__QConn, st: Qstream) -> AcrQuic__QConn:
     return acr_quic__qconn_with_streams(c, map_put(acr_quic__qconn_streams(c), qstream_id(st), st))
 
-# Append sid to the round-robin send queue unless already present.
+# Append sid to the round-robin send queue in O(1) amortized unless already present.
 # local
 def acr_quic__enqueue_send(c: AcrQuic__QConn, sid: int) -> AcrQuic__QConn:
-    if al_truthy(member(sid, acr_quic__qconn_sendq(c))):
-        return c
-    else:
-        return acr_quic__qconn_with_sendq(c, append(acr_quic__qconn_sendq(c), [sid]))
+    return acr_quic__qconn_with_sendq(c, sidq_push(acr_quic__qconn_sendq(c), sid))
 
 # Re-enqueue every stream with pending data (after a MAX_DATA credit increase).
 # local
@@ -2404,7 +2401,7 @@ def acr_quic__quic_debug_ku(cfg: AcrQuic__QuicConfig, cipher: int, tx_sec: str, 
             (lambda np: acr_quic__build_packet(head(np), 2, tail(np), 1000))(acr_quic__next_packet(c1, 2))
     )(acr_quic__qconn_with_sendq(
             acr_quic__put_stream(c0, qtx.stream_append_tx(new_stream(1, 65536, 65536), zeros(2000), None)),
-            [1]
+            sidq_single(1)
         ))))
     ku = acr_quic__qconn_ku(head(res))
     out = [
@@ -2437,15 +2434,16 @@ def acr_quic__take_pending(fs: list[AcrQuic__QFrame], room: int, acc: list[AcrQu
         else:
             return acr_quic__take_pending(tail(fs), al_wrap((room - n)), cons(head(fs), acc))
 
-# Pack STREAM frames round-robin; blocked streams rejoin on MAX_DATA or MAX_STREAM_DATA.
+# Pack STREAM frames round-robin in O(1) amortized per pop/requeue; blocked streams rejoin on MAX_DATA or MAX_STREAM_DATA.
 # local
 def acr_quic__fill_streams(c: AcrQuic__QConn, room: int, acc: list[AcrQuic__QFrame], tries: int) -> tuple[AcrQuic__QConn, list[AcrQuic__QFrame]]:
     q = acr_quic__qconn_sendq(c)
-    if ((q is None) or (room < 48) or (tries > 64)):
+    if (al_truthy(sidq_empty_p(q)) or (room < 48) or (tries > 64)):
         return cons(c, acc)
     else:
-        sid = head(q)
-        rest = tail(q)
+        pr = sidq_pop(q)
+        sid = head(pr)
+        rest = tail(pr)
         if (not (sid in acr_quic__qconn_streams(c))):
             return acr_quic__fill_streams(acr_quic__qconn_with_sendq(c, rest), room, acc, tries)
         else:
@@ -2453,7 +2451,7 @@ def acr_quic__fill_streams(c: AcrQuic__QConn, room: int, acc: list[AcrQuic__QFra
             if (not al_truthy(qtx.fillstep_ok(fs))):
                 return acr_quic__fill_streams(acr_quic__qconn_with_sendq(c, rest), room, acc, al_wrap((tries + 1)))
             else:
-                nq = (append(rest, [sid]) if al_truthy(qtx.fillstep_more(fs)) else rest)
+                nq = (sidq_push(rest, sid) if al_truthy(qtx.fillstep_more(fs)) else rest)
                 c1 = acr_quic__qconn_with_flow(
                     acr_quic__qconn_with_sendq(acr_quic__put_stream(c, qtx.fillstep_st(fs)), nq),
                     qtx.fillstep_fl(fs)
@@ -2503,7 +2501,7 @@ def acr_quic__next_packet(c: AcrQuic__QConn, i: int) -> tuple[AcrQuic__QConn, li
         if (al_truthy(can) and
             al_num_eq(i, 2) and
             al_num_eq(acr_quic__qconn_state(c), 1) and
-            (not (acr_quic__qconn_sendq(c1) is None)))
+            (not al_truthy(sidq_empty_p(acr_quic__qconn_sendq(c1)))))
         else cons(c1, None)
     )
     return cons(head(fr), append(ack, reverse(taken), reverse(tail(fr))))
@@ -3097,11 +3095,12 @@ def acr_quic__on_timer(c: AcrQuic__QConn, now: int) -> AcrQuic__QConn:
 def acr_quic__check_close(c: AcrQuic__QConn, now: int) -> AcrQuic__QConn:
     cr = acr_quic__qconn_close_req(c)
     done_all = (
-        al_bool((acr_quic__qconn_sendq(c) is None)) and
         (
             al_bool((acr_quic__qspace_pending(acr_quic__qconn_sp2(c)) is None)) and
             al_bool(al_num_eq(sn_count(acr_quic__qspace_sent(acr_quic__qconn_sp2(c))), 0))
         )
+        if al_truthy(sidq_empty_p(acr_quic__qconn_sendq(c)))
+        else None
     )
     c1 = (acr_quic__local_close(c, None, acr_quic__qconn_err_code(c), acr_quic__qconn_err_reason(c), now) if ((acr_quic__qconn_err_code(c) >= 0) and (acr_quic__qconn_state(c) < 2)) else (acr_quic__local_close(c, True, acr_quic__qconn_close_code(c), acr_quic__qconn_close_reason(c), now) if ((not (cr is None)) and
         (acr_quic__qconn_state(c) < 2) and
@@ -3588,7 +3587,7 @@ class AcrQuic__QEp:
     cfg: AcrQuic__QuicConfig
     conns: dict[str, Pid[AcrQuic__QMsg]]
     live: dict[Pid[AcrQuic__QMsg], int]
-    ready: list[Pid[AcrQuic__QMsg]]
+    ready: Fifoq[Pid[AcrQuic__QMsg]]
     waiters: list[AcrQuic__QPend]
     stopping: AcrQuic__QPend | None
     kills: int
@@ -3701,7 +3700,7 @@ def acr_quic__ep_down(ep: AcrQuic__QEp, p: Pid[AcrQuic__QMsg]) -> AcrQuic__QEp:
             acr_quic__qep_with_conns(ep, map_del_keys(conns, map_keys_for(conns, map_keys(conns), p, None))),
             (map_del(live, p) if (p in live) else live)
         ),
-        list_drop_eq(acr_quic__qep_ready(ep), p, None)
+        fifoq_drop_eq(acr_quic__qep_ready(ep), p)
     )
 
 # Match ready connections with accept waiters and expire waiters.
@@ -3713,12 +3712,13 @@ def acr_quic__ep_service(ep: AcrQuic__QEp, ws: list[AcrQuic__QPend], keep: list[
     else:
         w = head(ws)
         rd = acr_quic__qep_ready(ep)
-        if ((not (rd is None)) or (acr_quic__qpend_deadline(w) <= now)):
-            send(
-                acr_quic__qpend_reply(w),
-                AcrQuic__QRConn(acr_quic__qpend_tag(w), (None if (rd is None) else head(rd)))
-            )
-            return acr_quic__ep_service((ep if (rd is None) else acr_quic__qep_with_ready(ep, tail(rd))), tail(ws), keep, now)
+        if (not al_truthy(fifoq_empty_p(rd))):
+            pr = fifoq_pop(rd)
+            send(acr_quic__qpend_reply(w), AcrQuic__QRConn(acr_quic__qpend_tag(w), head(pr)))
+            return acr_quic__ep_service(acr_quic__qep_with_ready(ep, tail(pr)), tail(ws), keep, now)
+        elif (acr_quic__qpend_deadline(w) <= now):
+            send(acr_quic__qpend_reply(w), AcrQuic__QRConn(acr_quic__qpend_tag(w), None))
+            return acr_quic__ep_service(ep, tail(ws), keep, now)
         else:
             return acr_quic__ep_service(ep, tail(ws), cons(w, keep), now)
 
@@ -3745,7 +3745,7 @@ def acr_quic__ep_loop(ep: AcrQuic__QEp, rd: Pid[AcrQuic__QMsg]) -> str:
         clean = (qtx.stop_reader_generic(rd, 10) if al_num_eq(al_len(acr_quic__qep_live(ep)), 0) else None)
         if al_truthy(clean):
             acr_net.acr_udp_close(acr_quic__qep_fd(ep))
-        acr_quic__ep_service(acr_quic__qep_with_ready(ep, None), acr_quic__qep_waiters(ep), None, al_wrap((now + 1000000000000000)))
+        acr_quic__ep_service(acr_quic__qep_with_ready(ep, fifoq_empty()), acr_quic__qep_waiters(ep), None, al_wrap((now + 1000000000000000)))
         send(acr_quic__qpend_reply(st), AcrQuic__QRBool(acr_quic__qpend_tag(st), clean))
         return sym("stopped")
     elif ((not (st is None)) and (acr_quic__qpend_deadline(st) <= now)):
@@ -3775,7 +3775,7 @@ def acr_quic__ep_loop(ep: AcrQuic__QEp, rd: Pid[AcrQuic__QMsg]) -> str:
                 case AcrQuic__QDgrams(ds):
                     return acr_quic__ep_loop(acr_quic__ep_route_run(ep, ds, None, None), rd)
                 case AcrQuic__QConnUp(p):
-                    return acr_quic__ep_loop(acr_quic__ep_service(acr_quic__qep_with_ready(ep, append(acr_quic__qep_ready(ep), [p])), acr_quic__qep_waiters(ep), None, sys_time_ns()), rd)
+                    return acr_quic__ep_loop(acr_quic__ep_service(acr_quic__qep_with_ready(ep, fifoq_push(acr_quic__qep_ready(ep), p)), acr_quic__qep_waiters(ep), None, sys_time_ns()), rd)
                 case AcrQuic__QConnDown(cids):
                     return acr_quic__ep_loop(acr_quic__qep_with_conns(ep, map_del_keys(acr_quic__qep_conns(ep), cids)), rd)
                 case AcrQuic__QRegCids(p, cids):
@@ -3815,7 +3815,7 @@ def acr_quic__ep_start(fd: int, port: int, cfg: AcrQuic__QuicConfig, cipher_pref
     me = self()
     rd = spawn((lambda : acr_quic__reader_start(fd, me)), None)
     monitor(rd)
-    return acr_quic__ep_loop(acr_quic__make_qep(fd, port, cfg, {}, {}, None, None, None, 0, cipher_pref, no_mig), rd)
+    return acr_quic__ep_loop(acr_quic__make_qep(fd, port, cfg, {}, {}, fifoq_empty(), None, None, 0, cipher_pref, no_mig), rd)
 
 # Bind a UDP socket on host:port and start a QUIC listener with optional cipher preference and disable_active_migration.
 # local

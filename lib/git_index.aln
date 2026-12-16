@@ -39,13 +39,61 @@
     (intent-to-add bool)
     (name str))
 
-  ;; Parsed Git index file containing version, staged entries, extension directory, and 20-byte SHA-1 trailer.
-  (struct GitIndex
+  ;; Internal parsed Git index carrying both the exported entry list and a sorted vector for O(log N) lookup.
+  (struct GitIndexRaw
     (version i64)
     (entries (list GitIndexEntry))
     (entry-count i64)
     (extensions (list (pair str i64)))
-    (checksum str))
+    (checksum str)
+    (evec (vec GitIndexEntry))
+    (sorted bool))
+
+  ;; Public GitIndex type alias preserving the 5-argument make-gitindex and accessor surface.
+  (type GitIndex GitIndexRaw)
+
+  ;; Bytewise lexicographical string comparison (< 0, 0, > 0) matching Git DIRC sort order.
+  (def- str-cmp-at ((a str) (b str) (i i64) (na i64) (nb i64)) -> i64
+    (cond
+      ((and (fx>= i na) (fx>= i nb)) 0)
+      ((fx>= i na) -1)
+      ((fx>= i nb) 1)
+      (t
+       (let ((ba (byte a i)) (bb (byte b i)))
+         (if (fx= ba bb) (str-cmp-at a b (fx+ i 1) na nb) (fx- ba bb))))))
+
+  ;; Bytewise lexicographical string comparison (< 0, 0, > 0).
+  (def- str-cmp ((a str) (b str)) -> i64
+    (str-cmp-at a b 0 (len a) (len b)))
+
+  ;; Populate an affine vector from a list of entries while checking ascending pathname order.
+  (def- list->evec ((xs (list GitIndexEntry)) (i i64) (out (!vec GitIndexEntry))
+                    (prev str) (has-prev bool) (sorted bool)) -> (pair (vec GitIndexEntry) bool)
+    (if (null xs) (cons out sorted)
+      (let* ((e (car xs))
+             (nm (gitindexentry-name e))
+             (ok (and sorted (or (not has-prev) (fx<= (str-cmp prev nm) 0)))))
+        (list->evec (cdr xs) (fx+ i 1) (put out i e) nm t ok))))
+
+  ;; Construct a GitIndex from its 5 public fields, indexing entries into a sorted vector when ordered.
+  (def make-gitindex ((version i64) (entries (list GitIndexEntry)) (entry-count i64)
+                      (extensions (list (pair str i64))) (checksum str)) -> GitIndex
+    (if (null entries)
+      (make-gitindexraw version entries entry-count extensions checksum (vec) t)
+      (let* ((n (len entries))
+             (vs (list->evec entries 0 (vec-make n (car entries)) "" nil t)))
+        (make-gitindexraw version entries entry-count extensions checksum (car vs) (cdr vs)))))
+
+  ;; Format version (2 or 3) of a GitIndex.
+  (def gitindex-version ((idx GitIndex)) -> i64 (gitindexraw-version idx))
+  ;; Staged entries of a GitIndex in wire order.
+  (def gitindex-entries ((idx GitIndex)) -> (list GitIndexEntry) (gitindexraw-entries idx))
+  ;; Declared entry count of a GitIndex.
+  (def gitindex-entry-count ((idx GitIndex)) -> i64 (gitindexraw-entry-count idx))
+  ;; Parsed index extension directory of a GitIndex.
+  (def gitindex-extensions ((idx GitIndex)) -> (list (pair str i64)) (gitindexraw-extensions idx))
+  ;; Trailing 20-byte SHA-1 checksum of a GitIndex.
+  (def gitindex-checksum ((idx GitIndex)) -> str (gitindexraw-checksum idx))
 
   ;; Check whether all four bytes of an index extension signature at raw[pos..pos+4) are printable ASCII.
   (def- valid-ext-sig? ((raw str) (pos i64)) -> bool
@@ -195,13 +243,27 @@
   (def index-parse ((raw str)) -> (res/Result GitIndex str)
     (index-parse-with raw (obj/default-limits)))
 
-  ;; Scan entry list for an entry matching pathname path.
+  ;; Scan entry list for an entry matching pathname path (fallback for unsorted synthetic indexes).
   (def- find-entry-loop ((ents (list GitIndexEntry)) (path str)) -> (? GitIndexEntry)
     (cond
       ((null ents) nil)
       ((equal (gitindexentry-name (car ents)) path) (car ents))
       (t (find-entry-loop (cdr ents) path))))
 
-  ;; Look up a staged entry by exact pathname inside idx, returning nil if absent.
+  ;; Lower-bound binary search over sorted entry vector ev[lo..hi) in O(log N).
+  (def- find-entry-bs ((ev (vec GitIndexEntry)) (path str) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi) lo
+      (let* ((mid (fxshr (fx+ lo hi) 1))
+             (c (str-cmp (gitindexentry-name (at ev mid)) path)))
+        (if (fx< c 0)
+          (find-entry-bs ev path (fx+ mid 1) hi)
+          (find-entry-bs ev path lo mid)))))
+
+  ;; Look up a staged entry by exact pathname inside idx in O(log N), returning nil if absent.
   (def index-find-entry ((idx GitIndex) (path str)) -> (? GitIndexEntry)
-    (find-entry-loop (gitindex-entries idx) path)))
+    (if (not (gitindexraw-sorted idx))
+      (find-entry-loop (gitindex-entries idx) path)
+      (let* ((ev (gitindexraw-evec idx))
+             (n (len ev))
+             (i (find-entry-bs ev path 0 n)))
+        (if (and (fx< i n) (equal (gitindexentry-name (at ev i)) path)) (at ev i) nil)))))

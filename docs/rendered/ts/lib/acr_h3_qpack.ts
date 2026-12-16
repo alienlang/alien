@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 79 fns, 6 structs | 0 effectful]
+// [Alien pure view (ts) | 103 fns, 6 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -40,6 +40,10 @@ function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values when key is present
+  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
+  return m.has(k) ? m.get(k) : d;
 }
 function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
@@ -985,22 +989,301 @@ export namespace acr_h3_qpack {
     return cons(qpackStaticName(i), qpackStaticVal(i));
   }
 
-  /** Linear scan of static table entries from i..98; returns matching index or -1. */
+  /** Match a single static index against optional value. */
   // local
-  function stFindLoop(name: string, value: string, wantValue: boolean, i: bigint): bigint {
-    if ((i >= 99n)) {
-      return -1n;
-    } else if ((al_equal(qpackStaticName(i), name) &&
-      ((!al_truthy(wantValue)) || al_equal(qpackStaticVal(i), value)))) {
-      return i;
+  function stMatchOne(idx: bigint, value: string, wantValue: boolean): bigint {
+    if (((!al_truthy(wantValue)) || al_equal(qpackStaticVal(idx), value))) {
+      return idx;
     } else {
-      return stFindLoop(name, value, wantValue, al_wrap((i + 1n)));
+      return -1n;
     }
   }
 
-  /** Find first static table entry matching name (and value when want-value), or -1. */
+  /** Scan a small contiguous static-table range [lo..hi] for an exact value match (returns lo immediately when not want-value). */
+  // local
+  function stMatchSpan(lo: bigint, hi: bigint, value: string, wantValue: boolean): bigint {
+    if ((!al_truthy(wantValue))) {
+      return lo;
+    } else if ((lo > hi)) {
+      return -1n;
+    } else if (al_equal(qpackStaticVal(lo), value)) {
+      return lo;
+    } else {
+      return stMatchSpan(al_wrap((lo + 1n)), hi, value, wantValue);
+    }
+  }
+
+  /** O(1) dispatch for static pseudo-headers (`:` = 58). */
+  // local
+  function stFindColon(name: string, value: string, wantValue: boolean): bigint {
+    if (al_equal(name, ":status")) {
+      if ((!al_truthy(wantValue))) {
+        return 24n;
+      } else {
+        const r = stMatchSpan(24n, 28n, value, true);
+        if ((r >= 0n)) {
+          return r;
+        } else {
+          return stMatchSpan(63n, 71n, value, true);
+        }
+      }
+    } else if (al_equal(name, ":method")) {
+      return stMatchSpan(15n, 21n, value, wantValue);
+    } else if (al_equal(name, ":path")) {
+      return stMatchOne(1n, value, wantValue);
+    } else if (al_equal(name, ":scheme")) {
+      return stMatchSpan(22n, 23n, value, wantValue);
+    } else if (al_equal(name, ":authority")) {
+      return stMatchOne(0n, value, wantValue);
+    } else {
+      return -1n;
+    }
+  }
+
+  /** O(1) dispatch for static headers starting with 'a' (97). */
+  // local
+  function stFindA(name: string, value: string, wantValue: boolean): bigint {
+    if (al_equal(name, "accept")) {
+      return stMatchSpan(29n, 30n, value, wantValue);
+    } else if (al_equal(name, "accept-encoding")) {
+      return stMatchOne(31n, value, wantValue);
+    } else if (al_equal(name, "accept-ranges")) {
+      return stMatchOne(32n, value, wantValue);
+    } else if (al_equal(name, "accept-language")) {
+      return stMatchOne(72n, value, wantValue);
+    } else if (al_equal(name, "age")) {
+      return stMatchOne(2n, value, wantValue);
+    } else if (al_equal(name, "alt-svc")) {
+      return stMatchOne(83n, value, wantValue);
+    } else if (al_equal(name, "authorization")) {
+      return stMatchOne(84n, value, wantValue);
+    } else if (al_equal(name, "access-control-allow-origin")) {
+      return stMatchOne(35n, value, wantValue);
+    } else if (al_equal(name, "access-control-allow-headers")) {
+      if ((!al_truthy(wantValue))) {
+        return 33n;
+      } else {
+        const r = stMatchSpan(33n, 34n, value, true);
+        if ((r >= 0n)) {
+          return r;
+        } else {
+          return stMatchOne(75n, value, true);
+        }
+      }
+    } else if (al_equal(name, "access-control-allow-credentials")) {
+      return stMatchSpan(73n, 74n, value, wantValue);
+    } else if (al_equal(name, "access-control-allow-methods")) {
+      return stMatchSpan(76n, 78n, value, wantValue);
+    } else if (al_equal(name, "access-control-expose-headers")) {
+      return stMatchOne(79n, value, wantValue);
+    } else if (al_equal(name, "access-control-request-headers")) {
+      return stMatchOne(80n, value, wantValue);
+    } else if (al_equal(name, "access-control-request-method")) {
+      return stMatchSpan(81n, 82n, value, wantValue);
+    } else {
+      return -1n;
+    }
+  }
+
+  /** O(1) dispatch for static headers starting with 'c' (99). */
+  // local
+  function stFindC(name: string, value: string, wantValue: boolean): bigint {
+    if (al_equal(name, "content-type")) {
+      if ((!al_truthy(wantValue))) {
+        return 44n;
+      } else if ((al_len(value) === 0n)) {
+        return -1n;
+      } else {
+        switch (al_at(value, 0n)) {
+          case 97n:
+          {
+            return stMatchSpan(44n, 47n, value, true);
+          }
+          case 105n:
+          {
+            return stMatchSpan(48n, 50n, value, true);
+          }
+          case 116n:
+          {
+            return stMatchSpan(51n, 54n, value, true);
+          }
+          default:
+          {
+            return -1n;
+          }
+        }
+      }
+    } else if (al_equal(name, "content-length")) {
+      return stMatchOne(4n, value, wantValue);
+    } else if (al_equal(name, "cache-control")) {
+      return stMatchSpan(36n, 41n, value, wantValue);
+    } else if (al_equal(name, "content-encoding")) {
+      return stMatchSpan(42n, 43n, value, wantValue);
+    } else if (al_equal(name, "cookie")) {
+      return stMatchOne(5n, value, wantValue);
+    } else if (al_equal(name, "content-disposition")) {
+      return stMatchOne(3n, value, wantValue);
+    } else if (al_equal(name, "content-security-policy")) {
+      return stMatchOne(85n, value, wantValue);
+    } else {
+      return -1n;
+    }
+  }
+
+  /** Find first static table entry matching name (and value when want-value) in O(1), or -1. */
   export function qpackStaticFind(name: string, value: string, wantValue: boolean): bigint {
-    return stFindLoop(name, value, wantValue, 0n);
+    if ((al_len(name) === 0n)) {
+      return -1n;
+    } else {
+      switch (al_at(name, 0n)) {
+        case 58n:
+        {
+          return stFindColon(name, value, wantValue);
+        }
+        case 97n:
+        {
+          return stFindA(name, value, wantValue);
+        }
+        case 99n:
+        {
+          return stFindC(name, value, wantValue);
+        }
+        case 100n:
+        {
+          if (al_equal(name, "date")) {
+            return stMatchOne(6n, value, wantValue);
+          } else {
+            return -1n;
+          }
+        }
+        case 101n:
+        {
+          if (al_equal(name, "etag")) {
+            return stMatchOne(7n, value, wantValue);
+          } else if (al_equal(name, "early-data")) {
+            return stMatchOne(86n, value, wantValue);
+          } else if (al_equal(name, "expect-ct")) {
+            return stMatchOne(87n, value, wantValue);
+          } else {
+            return -1n;
+          }
+        }
+        case 102n:
+        {
+          if (al_equal(name, "forwarded")) {
+            return stMatchOne(88n, value, wantValue);
+          } else {
+            return -1n;
+          }
+        }
+        case 105n:
+        {
+          if (al_equal(name, "if-modified-since")) {
+            return stMatchOne(8n, value, wantValue);
+          } else if (al_equal(name, "if-none-match")) {
+            return stMatchOne(9n, value, wantValue);
+          } else if (al_equal(name, "if-range")) {
+            return stMatchOne(89n, value, wantValue);
+          } else {
+            return -1n;
+          }
+        }
+        case 108n:
+        {
+          if (al_equal(name, "last-modified")) {
+            return stMatchOne(10n, value, wantValue);
+          } else if (al_equal(name, "link")) {
+            return stMatchOne(11n, value, wantValue);
+          } else if (al_equal(name, "location")) {
+            return stMatchOne(12n, value, wantValue);
+          } else {
+            return -1n;
+          }
+        }
+        case 111n:
+        {
+          if (al_equal(name, "origin")) {
+            return stMatchOne(90n, value, wantValue);
+          } else {
+            return -1n;
+          }
+        }
+        case 112n:
+        {
+          if (al_equal(name, "purpose")) {
+            return stMatchOne(91n, value, wantValue);
+          } else {
+            return -1n;
+          }
+        }
+        case 114n:
+        {
+          if (al_equal(name, "referer")) {
+            return stMatchOne(13n, value, wantValue);
+          } else if (al_equal(name, "range")) {
+            return stMatchOne(55n, value, wantValue);
+          } else {
+            return -1n;
+          }
+        }
+        case 115n:
+        {
+          if (al_equal(name, "set-cookie")) {
+            return stMatchOne(14n, value, wantValue);
+          } else if (al_equal(name, "strict-transport-security")) {
+            return stMatchSpan(56n, 58n, value, wantValue);
+          } else if (al_equal(name, "server")) {
+            return stMatchOne(92n, value, wantValue);
+          } else {
+            return -1n;
+          }
+        }
+        case 116n:
+        {
+          if (al_equal(name, "timing-allow-origin")) {
+            return stMatchOne(93n, value, wantValue);
+          } else {
+            return -1n;
+          }
+        }
+        case 117n:
+        {
+          if (al_equal(name, "upgrade-insecure-requests")) {
+            return stMatchOne(94n, value, wantValue);
+          } else if (al_equal(name, "user-agent")) {
+            return stMatchOne(95n, value, wantValue);
+          } else {
+            return -1n;
+          }
+        }
+        case 118n:
+        {
+          if (al_equal(name, "vary")) {
+            return stMatchSpan(59n, 60n, value, wantValue);
+          } else {
+            return -1n;
+          }
+        }
+        case 120n:
+        {
+          if (al_equal(name, "x-content-type-options")) {
+            return stMatchOne(61n, value, wantValue);
+          } else if (al_equal(name, "x-xss-protection")) {
+            return stMatchOne(62n, value, wantValue);
+          } else if (al_equal(name, "x-forwarded-for")) {
+            return stMatchOne(96n, value, wantValue);
+          } else if (al_equal(name, "x-frame-options")) {
+            return stMatchSpan(97n, 98n, value, wantValue);
+          } else {
+            return -1n;
+          }
+        }
+        default:
+        {
+          return -1n;
+        }
+      }
+    }
   }
 
   /** One entry stored in the QPACK dynamic table with its RFC 9204 Section 3.2.1 byte size. */
@@ -1020,12 +1303,8 @@ export namespace acr_h3_qpack {
     readonly minRef: bigint;
   }
 
-  /**
-   * QPACK dynamic table state: FIFO ring indexed by absolute insert count, peer's advertised
-   * SETTINGS_QPACK_MAX_TABLE_CAPACITY (for MaxEntries), per-stream unacknowledged refs with a running
-   * section count, and Huffman table.
-   */
-  export interface QpackTable {
+  /** Internal QPACK dynamic table state with O(1) reverse lookup indexes by-name and by-pair. */
+  export interface QpackTableRaw {
     readonly maxCap: bigint;
     readonly peerMaxCap: bigint;
     readonly cap: bigint;
@@ -1038,6 +1317,144 @@ export namespace acr_h3_qpack {
     readonly unacked: ReadonlyMap<bigint, readonly QpackSecRef[]>;
     readonly unackedCount: bigint;
     readonly huff: huff.Hufftable;
+    readonly byName: ReadonlyMap<string, bigint>;
+    readonly byPair: ReadonlyMap<string, ReadonlyMap<string, bigint>>;
+  }
+
+  /** Public QPACK dynamic table type alias preserving the 12-argument make-qpacktable and accessor API. */
+  export type QpackTable = QpackTableRaw;
+
+  /** Populate reverse lookup maps from an initial entries map in ascending abs-idx order. */
+  // local
+  function indexEntriesLoop(entries: ReadonlyMap<bigint, QpackEntry>, ks: readonly bigint[], bn: ReadonlyMap<string, bigint>, bp: ReadonlyMap<string, ReadonlyMap<string, bigint>>): [ReadonlyMap<string, bigint>, ReadonlyMap<string, ReadonlyMap<string, bigint>>] {
+    if ((ks === null)) {
+      return cons(bn, bp);
+    } else {
+      const k = head(ks);
+      const e = (entries.get(k) ?? null);
+      const nm = qpackentryName(e);
+      const vl = qpackentryValue(e);
+      const vm = (bp.has(nm) ? (bp.get(nm) ?? null) : new Map());
+      return indexEntriesLoop(entries, tail(ks), mapPut(bn, nm, k), mapPut(bp, nm, mapPut(vm, vl, k)));
+    }
+  }
+
+  /** Construct a QpackTable from its 12 public fields, building reverse maps if entries is non-empty. */
+  export function makeQpacktable(maxCap: bigint, peerMaxCap: bigint, cap: bigint, size: bigint, insertCount: bigint, droppedCount: bigint, knownReceived: bigint, maxBlocked: bigint, entries: ReadonlyMap<bigint, QpackEntry>, unacked: ReadonlyMap<bigint, readonly QpackSecRef[]>, unackedCount: bigint, huff: huff.Hufftable): QpackTable {
+    if ((al_len(entries) === 0n)) {
+      return makeQpacktableraw(
+        maxCap,
+        peerMaxCap,
+        cap,
+        size,
+        insertCount,
+        droppedCount,
+        knownReceived,
+        maxBlocked,
+        entries,
+        unacked,
+        unackedCount,
+        huff,
+        new Map(),
+        new Map()
+      );
+    } else {
+      const idx = indexEntriesLoop(entries, mapKeys(entries), new Map(), new Map());
+      return makeQpacktableraw(
+        maxCap,
+        peerMaxCap,
+        cap,
+        size,
+        insertCount,
+        droppedCount,
+        knownReceived,
+        maxBlocked,
+        entries,
+        unacked,
+        unackedCount,
+        huff,
+        idx[0],
+        idx[1]
+      );
+    }
+  }
+
+  /** Public field accessors of QpackTable. */
+  export function qpacktableMaxCap(t: QpackTable): bigint {
+    return qpacktablerawMaxCap(t);
+  }
+
+  /** Public accessor for peer-max-cap. */
+  export function qpacktablePeerMaxCap(t: QpackTable): bigint {
+    return qpacktablerawPeerMaxCap(t);
+  }
+
+  /** Public accessor for active cap. */
+  export function qpacktableCap(t: QpackTable): bigint {
+    return qpacktablerawCap(t);
+  }
+
+  /** Public accessor for byte size. */
+  export function qpacktableSize(t: QpackTable): bigint {
+    return qpacktablerawSize(t);
+  }
+
+  /** Public accessor for insert-count. */
+  export function qpacktableInsertCount(t: QpackTable): bigint {
+    return qpacktablerawInsertCount(t);
+  }
+
+  /** Public accessor for dropped-count. */
+  export function qpacktableDroppedCount(t: QpackTable): bigint {
+    return qpacktablerawDroppedCount(t);
+  }
+
+  /** Public accessor for known-received. */
+  export function qpacktableKnownReceived(t: QpackTable): bigint {
+    return qpacktablerawKnownReceived(t);
+  }
+
+  /** Public accessor for max-blocked. */
+  export function qpacktableMaxBlocked(t: QpackTable): bigint {
+    return qpacktablerawMaxBlocked(t);
+  }
+
+  /** Public accessor for entries map. */
+  export function qpacktableEntries(t: QpackTable): ReadonlyMap<bigint, QpackEntry> {
+    return qpacktablerawEntries(t);
+  }
+
+  /** Public accessor for unacked stream section refs. */
+  export function qpacktableUnacked(t: QpackTable): ReadonlyMap<bigint, readonly QpackSecRef[]> {
+    return qpacktablerawUnacked(t);
+  }
+
+  /** Public accessor for unacked section count. */
+  export function qpacktableUnackedCount(t: QpackTable): bigint {
+    return qpacktablerawUnackedCount(t);
+  }
+
+  /** Public accessor for Huffman table. */
+  export function qpacktableHuff(t: QpackTable): huff.Hufftable {
+    return qpacktablerawHuff(t);
+  }
+
+  /** Internal updater for unacked map. */
+  // local
+  function qpacktableWithUnacked(t: QpackTable, u: ReadonlyMap<bigint, readonly QpackSecRef[]>): QpackTable {
+    return qpacktablerawWithUnacked(t, u);
+  }
+
+  /** Internal updater for known-received count. */
+  // local
+  function qpacktableWithKnownReceived(t: QpackTable, kr: bigint): QpackTable {
+    return qpacktablerawWithKnownReceived(t, kr);
+  }
+
+  /** Internal updater for unacked section count. */
+  // local
+  function qpacktableWithUnackedCount(t: QpackTable, uc: bigint): QpackTable {
+    return qpacktablerawWithUnackedCount(t, uc);
   }
 
   /** Result of applying an encoder or decoder unidirectional stream buffer. */
@@ -1072,7 +1489,22 @@ export namespace acr_h3_qpack {
   export function qpackTableNew(maxCap: bigint, maxBlocked: bigint): QpackTable {
     const mc = ((maxCap < 0n) ? 0n : ((maxCap > hardMaxTableCap()) ? hardMaxTableCap() : maxCap));
     const mb = ((maxBlocked < 0n) ? 0n : ((maxBlocked > 1024n) ? 1024n : maxBlocked));
-    return makeQpacktable(mc, mc, 0n, 0n, 0n, 0n, 0n, mb, new Map(), new Map(), 0n, huff.acrHuffBuildTable());
+    return makeQpacktableraw(
+      mc,
+      mc,
+      0n,
+      0n,
+      0n,
+      0n,
+      0n,
+      mb,
+      new Map(),
+      new Map(),
+      0n,
+      huff.acrHuffBuildTable(),
+      new Map(),
+      new Map()
+    );
   }
 
   /**
@@ -1087,7 +1519,22 @@ export namespace acr_h3_qpack {
       const lim = ((pmc < hardMaxTableCap()) ? pmc : hardMaxTableCap());
       const ec = ((effCap > lim) ? lim : effCap);
       const mb = ((maxBlocked < 0n) ? 0n : ((maxBlocked > 1024n) ? 1024n : maxBlocked));
-      return makeQpacktable(ec, pmc, ec, 0n, 0n, 0n, 0n, mb, new Map(), new Map(), 0n, huff.acrHuffBuildTable());
+      return makeQpacktableraw(
+        ec,
+        pmc,
+        ec,
+        0n,
+        0n,
+        0n,
+        0n,
+        mb,
+        new Map(),
+        new Map(),
+        0n,
+        huff.acrHuffBuildTable(),
+        new Map(),
+        new Map()
+      );
     }
   }
 
@@ -1120,17 +1567,41 @@ export namespace acr_h3_qpack {
     );
   }
 
-  /** Evict oldest entries (lowest absolute indices) until current size <= target-size. */
+  /** Remove abs from by-pair when it is still the newest index for (name, value). */
   // local
-  function evictLoop(entries: ReadonlyMap<bigint, QpackEntry>, size: bigint, dropped: bigint, ic: bigint, target: bigint): [ReadonlyMap<bigint, QpackEntry>, [bigint, bigint]] {
+  function qpackUnindexPair(bp: ReadonlyMap<string, ReadonlyMap<string, bigint>>, name: string, val: string, abs_2: bigint): ReadonlyMap<string, ReadonlyMap<string, bigint>> {
+    if ((!bp.has(name))) {
+      return bp;
+    } else {
+      const vm = (bp.get(name) ?? null);
+      if ((!(al_map_get_or(vm, val, -1n) === abs_2))) {
+        return bp;
+      } else {
+        const vm1 = mapDel(vm, val);
+        if ((al_len(vm1) === 0n)) {
+          return mapDel(bp, name);
+        } else {
+          return mapPut(bp, name, vm1);
+        }
+      }
+    }
+  }
+
+  /** Evict oldest entries (lowest absolute indices) until current size <= target-size, keeping reverse maps synced. */
+  // local
+  function evictLoop(entries: ReadonlyMap<bigint, QpackEntry>, bn: ReadonlyMap<string, bigint>, bp: ReadonlyMap<string, ReadonlyMap<string, bigint>>, size: bigint, dropped: bigint, ic: bigint, target: bigint): [ReadonlyMap<bigint, QpackEntry>, ReadonlyMap<string, bigint>, ReadonlyMap<string, ReadonlyMap<string, bigint>>, bigint, bigint] {
     if (((size <= target) || (dropped >= ic))) {
-      return cons(entries, cons(((size < 0n) ? 0n : size), dropped));
+      return [entries, bn, bp, ((size < 0n) ? 0n : size), dropped];
     } else if ((!entries.has(dropped))) {
-      return cons(entries, cons(0n, ic));
+      return [entries, bn, bp, 0n, ic];
     } else {
       const e = (entries.get(dropped) ?? null);
+      const en = qpackentryName(e);
+      const ev = qpackentryValue(e);
       const ns = al_wrap((size - qpackentrySize(e)));
-      return evictLoop(mapDel(entries, dropped), ((ns < 0n) ? 0n : ns), al_wrap((dropped + 1n)), ic, target);
+      const bn1 = ((al_map_get_or(bn, en, -1n) === dropped) ? mapDel(bn, en) : bn);
+      const bp1 = qpackUnindexPair(bp, en, ev, dropped);
+      return evictLoop(mapDel(entries, dropped), bn1, bp1, ((ns < 0n) ? 0n : ns), al_wrap((dropped + 1n)), ic, target);
     }
   }
 
@@ -1139,26 +1610,34 @@ export namespace acr_h3_qpack {
     if (((!al_truthy(tableConsistentP(t))) || (newCap < 0n) || (newCap > qpacktableMaxCap(t)))) {
       return null;
     } else {
-      const ev = evictLoop(qpacktableEntries(t), qpacktableSize(t), qpacktableDroppedCount(t), qpacktableInsertCount(t), newCap);
-      return makeQpacktable(
+      const [ents, bn, bp, nsz, ndr]: [ReadonlyMap<bigint, QpackEntry>, ReadonlyMap<string, bigint>, ReadonlyMap<string, ReadonlyMap<string, bigint>>, bigint, bigint] = evictLoop(qpacktableEntries(t), qpacktablerawByName(t), qpacktablerawByPair(t), qpacktableSize(t), qpacktableDroppedCount(t), qpacktableInsertCount(t), newCap);
+      return makeQpacktableraw(
         qpacktableMaxCap(t),
         qpacktablePeerMaxCap(t),
         newCap,
-        ev[1][0],
+        nsz,
         qpacktableInsertCount(t),
-        ev[1][1],
+        ndr,
         qpacktableKnownReceived(t),
         qpacktableMaxBlocked(t),
-        ev[0],
+        ents,
         qpacktableUnacked(t),
         qpacktableUnackedCount(t),
-        qpacktableHuff(t)
+        qpacktableHuff(t),
+        bn,
+        bp
       );
     }
   }
 
   /** Insert (name, value) into the dynamic table; returns nil if entry size exceeds active capacity. */
-  export function qpackTableInsert(t: QpackTable, name: string, value: string): QpackTable | null {
+  export function qpackTableInsert(tb: QpackTable, name: string, value: string): QpackTable | null {
+    return qpackTableInsertX(tb, name, value, true);
+  }
+
+  /** qpack-table-insert maintaining the encoder-only reverse maps when idx (decoder-side inserts skip them). */
+  // local
+  function qpackTableInsertX(t: QpackTable, name: string, value: string, idx: boolean): QpackTable | null {
     if ((!al_truthy(tableConsistentP(t)))) {
       return null;
     } else {
@@ -1168,21 +1647,28 @@ export namespace acr_h3_qpack {
         return null;
       } else {
         const ic = qpacktableInsertCount(t);
-        const ev = evictLoop(qpacktableEntries(t), qpacktableSize(t), qpacktableDroppedCount(t), ic, al_wrap((cap - esz)));
+        const [ents, bn, bp, nsz, ndr]: [ReadonlyMap<bigint, QpackEntry>, ReadonlyMap<string, bigint>, ReadonlyMap<string, ReadonlyMap<string, bigint>>, bigint, bigint] = evictLoop(qpacktableEntries(t), qpacktablerawByName(t), qpacktablerawByPair(t), qpacktableSize(t), qpacktableDroppedCount(t), ic, al_wrap((cap - esz)));
         const ent = makeQpackentry(ic, name, value, esz);
-        return makeQpacktable(
+        const bp1 = (
+          al_truthy(idx)
+            ? mapPut(bp, name, mapPut((bp.has(name) ? (bp.get(name) ?? null) : new Map()), value, ic))
+            : bp
+        );
+        return makeQpacktableraw(
           qpacktableMaxCap(t),
           qpacktablePeerMaxCap(t),
           cap,
-          al_wrap((ev[1][0] + esz)),
+          al_wrap((nsz + esz)),
           al_wrap((ic + 1n)),
-          ev[1][1],
+          ndr,
           qpacktableKnownReceived(t),
           qpacktableMaxBlocked(t),
-          mapPut(ev[0], ic, ent),
+          mapPut(ents, ic, ent),
           qpacktableUnacked(t),
           qpacktableUnackedCount(t),
-          qpacktableHuff(t)
+          qpacktableHuff(t),
+          (al_truthy(idx) ? mapPut(bn, name, ic) : bn),
+          bp1
         );
       }
     }
@@ -1215,12 +1701,46 @@ export namespace acr_h3_qpack {
     }
   }
 
-  /** Find the newest live dynamic table entry matching name (and value when want-value), or -1. */
+  /**
+   * Find the newest live dynamic table entry matching name (and value when want-value) in O(1), or -1; a table
+   * filled only by decoder-side inserts carries no reverse maps and falls back to the newest-first scan.
+   */
   export function qpackTableFind(t: QpackTable, name: string, value: string, wantValue: boolean): bigint {
     if ((!al_truthy(tableConsistentP(t)))) {
       return -1n;
     } else {
-      return dynFindLoop(qpacktableEntries(t), al_wrap((qpacktableInsertCount(t) - 1n)), qpacktableDroppedCount(t), name, value, wantValue);
+      const abs_2 = (((al_len(qpacktablerawByName(t)) === 0n) && (al_len(qpacktableEntries(t)) > 0n)) ? dynFindLoop(qpacktableEntries(t), al_wrap((qpacktableInsertCount(t) - 1n)), qpacktableDroppedCount(t), name, value, wantValue) : (al_truthy(wantValue) ? (() => {
+        const bp = qpacktablerawByPair(t);
+        if (bp.has(name)) {
+          return al_map_get_or((bp.get(name) ?? null), value, -1n);
+        } else {
+          return -1n;
+        }
+      })() : (al_truthy(else_) ? al_map_get_or(qpacktablerawByName(t), name, -1n) : null)));
+      if (((abs_2 >= qpacktableDroppedCount(t)) && (abs_2 < qpacktableInsertCount(t)))) {
+        return abs_2;
+      } else {
+        return -1n;
+      }
+    }
+  }
+
+  /** Find the newest live dynamic entry <= max-ref matching (name, value), using O(1) by-pair fast path. */
+  // local
+  function qpackTableFindUpto(tbl: QpackTable, maxRef: bigint, name: string, value: string): bigint {
+    const dropped = qpacktableDroppedCount(tbl);
+    if ((maxRef < dropped)) {
+      return -1n;
+    } else {
+      const bp = qpacktablerawByPair(tbl);
+      const abs_2 = (bp.has(name) ? al_map_get_or((bp.get(name) ?? null), value, -1n) : -1n);
+      if ((abs_2 < dropped)) {
+        return -1n;
+      } else if ((abs_2 <= maxRef)) {
+        return abs_2;
+      } else {
+        return dynFindLoop(qpacktableEntries(tbl), maxRef, dropped, name, value, true);
+      }
     }
   }
 
@@ -1549,7 +2069,7 @@ export namespace acr_h3_qpack {
             if ((rv === null)) {
               return cons((al_truthy(strTruncatedP(s, tail(ri), 7n, valMax)) ? 1n : 2n), cons(tbl, off));
             } else {
-              const t2 = qpackTableInsert(tbl, nm, head(rv));
+              const t2 = qpackTableInsertX(tbl, nm, head(rv), null);
               if ((t2 === null)) {
                 return cons(2n, cons(tbl, off));
               } else {
@@ -1582,7 +2102,7 @@ export namespace acr_h3_qpack {
           if ((rv === null)) {
             return cons((al_truthy(strTruncatedP(s, tail(rn), 7n, valMax)) ? 1n : 2n), cons(tbl, off));
           } else {
-            const t2 = qpackTableInsert(tbl, head(rn), head(rv));
+            const t2 = qpackTableInsertX(tbl, head(rn), head(rv), null);
             if ((t2 === null)) {
               return cons(2n, cons(tbl, off));
             } else {
@@ -1633,7 +2153,7 @@ export namespace acr_h3_qpack {
         if ((e === null)) {
           return cons(2n, cons(tbl, off));
         } else {
-          const t2 = qpackTableInsert(tbl, qpackentryName(e), qpackentryValue(e));
+          const t2 = qpackTableInsertX(tbl, qpackentryName(e), qpackentryValue(e), null);
           if ((t2 === null)) {
             return cons(2n, cons(tbl, off));
           } else {
@@ -2055,7 +2575,7 @@ export namespace acr_h3_qpack {
             ? al_wrap((qpacktableInsertCount(tbl) - 1n))
             : al_wrap((qpacktableKnownReceived(tbl) - 1n))
         );
-        const dexact = dynFindLoop(qpacktableEntries(tbl), maxRef, qpacktableDroppedCount(tbl), name, value, true);
+        const dexact = qpackTableFindUpto(tbl, maxRef, name, value);
         if ((dexact >= 0n)) {
           const line = (
             (dexact < base)
@@ -2121,10 +2641,7 @@ export namespace acr_h3_qpack {
           : (() => {
             const ua = qpacktableUnacked(tbl);
             const prev = (ua.has(sid) ? (ua.get(sid) ?? null) : null);
-            return qpacktableWithUnackedCount(
-              qpacktableWithUnacked(tbl, mapPut(ua, sid, append(prev, [makeQpacksecref(ric, minAbs)]))),
-              al_wrap((qpacktableUnackedCount(tbl) + 1n))
-            );
+            return qpacktableWithUnackedCount(qpacktableWithUnacked(tbl, mapPut(ua, sid, append(prev, [makeQpacksecref(ric, minAbs)]))), al_wrap((qpacktableUnackedCount(tbl) + 1n)));
           })()
       );
       return makeQpackencres(tbl2, bytesConcat(reverse(insts)), (prefix + bytesConcat(reverse(lines))), ric);

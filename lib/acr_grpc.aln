@@ -384,7 +384,7 @@
     (got-settings bool) (goaway-in bool) (wbuf (list str)) (wbytes i64)
     (routes-dispatch (GsDisp !e)) (routes-paths (map str i64)) (opts GrpcServerOpts) (peer-cert str)
     (preface-until i64) (cont-at i64) (progress-at i64) (activity i64) (rx-progress i64) (buf-bytes i64)
-    (watchers (map (pid GsWatchMsg) i64)) (idle (list (pid GsWatchMsg))) (flood gc/GsFlood))
+    (watchers (map (pid GsWatchMsg) i64)) (idle (list (pid GsWatchMsg))) (flood gc/GsFlood) (idx gc/GsStreamIdx))
 
   ;; Result of applying a SETTINGS payload: err is 0 or an HTTP/2 error code.
   (struct (GsSet !e) (err i64) (st (GsConn !e)))
@@ -622,27 +622,35 @@
         (gc/header-frames sid (car enc) 0 (gsconn-peer-max-frame st) es t nil))))
 
   ;; Tell a waiting streaming handler whether its emit succeeded.
-  (def- gs-ack ((w (? (pair (pid GsAck) i64))) (ok bool)) -> bool !actors
-    (if (null w) nil (send (car w) (GsAckOk (cdr w) ok)))
-    t)
-
+  (def- gs-ack ((w (? (pair (pid GsAck) i64))) (ok bool)) -> bool !actors (if (null w) nil (send (car w) (GsAckOk (cdr w) ok))) t)
   ;; Reply to a waiting streaming-input pull waiter.
   (def- gs-ack-pull ((w (? (pair (pid GsAck) i64))) (item GrpcRecvItem)) -> bool !actors
-    (if (null w) nil (send (car w) (GsPullRes (cdr w) item)))
-    t)
+    (if (null w) nil (send (car w) (GsPullRes (cdr w) item))) t)
 
-  ;; Forget stream sid: cancel its handler watcher, release buffered request bytes, and wake waiters.
+  ;; True when stream s has a live running handler (keeps the connection non-idle).
+  (def- gs-stream-busy-p ((s GsStream)) -> bool (and (not (null (gsstream-watcher s))) (not (gsstream-finished s))))
+  ;; True when stream s has pending response DATA, trailers, or an emit waiter.
+  (def- gs-stream-out-p ((s GsStream)) -> bool
+    (or (not (null (gsstream-out s))) (not (null (gsstream-trailers s))) (not (null (gsstream-waiter s)))))
+  ;; Rebuild the deadline heap from live streams when lazy tombstones exceed 4x live count.
+  (def- gs-dl-rebuild ((ss (map i64 GsStream)) (ks (list i64)) (idle-ns i64) (h gc/DlHeap) (n i64)) -> (pair gc/DlHeap i64)
+    (if (null ks) (cons h n)
+      (let* ((sid (car ks)) (s (get ss sid)) (d (gsstream-deadline s)) (aw (gs-awaiting-p s))
+             (h1 (if (fx> d 0) (gc/dl-push h d sid) h)) (n1 (if (fx> d 0) (fx+ n 1) n)))
+        (gs-dl-rebuild ss (cdr ks) idle-ns
+          (if aw (gc/dl-push h1 (fx+ (gsstream-rx-at s) idle-ns) sid) h1) (if aw (fx+ n1 1) n1)))))
+
+  ;; Forget stream sid: cancel its handler watcher, release buffered request bytes, update O(1) stream index, and wake waiters.
   (def- (gs-drop !e) ((st (GsConn !e)) (sid i64)) -> (GsConn !e) (!actors !e)
     (let ((ss (gsconn-streams st)))
-      (if (not (has ss sid))
-        st
-        (let* ((s (get ss sid))
-               (w (gsstream-watcher s))
-               (nbuf (gs/grpc-buf-sub (gsconn-buf-bytes st) (gsstream-recv-bytes s))))
+      (if (not (has ss sid)) st
+        (let* ((s (get ss sid)) (w (gsstream-watcher s)) (ss1 (del ss sid))
+               (nbuf (gs/grpc-buf-sub (gsconn-buf-bytes st) (gsstream-recv-bytes s)))
+               (ix1 (gc/gs-idx-drop (gsconn-idx st) sid (gs-stream-busy-p s) (fx= (len ss1) 0))))
           (if (null w) nil (send w (GsWatchCancel sid)))
           (gs-ack (gsstream-waiter s) nil)
           (gs-ack-pull (gsinstate-waiter (gsstream-in s)) (gs/GrpcRecvErr 1 "stream cancelled"))
-          (gsconn-with-buf-bytes (gsconn-with-streams st (del ss sid)) nbuf)))))
+          (gsconn-with-idx (gsconn-with-buf-bytes (gsconn-with-streams st ss1) nbuf) ix1)))))
 
   ;; Reset stream sid with err-code and forget it.
   (def- (gs-reset !e) ((st (GsConn !e)) (sid i64) (err-code i64)) -> (GsConn !e) (!actors !e)
@@ -672,9 +680,19 @@
     (let ((st1 (gs-http-error st sid status)))
       (gs-drop (if es st1 (gs-push st1 (h2/acr-h2-frame-rst-stream sid 0))) sid)))
 
-  ;; Store an updated stream record.
+  ;; Store an updated stream record and maintain O(1) busy count, pending-output set, and deadline min-heap.
   (def- (gs-put !e) ((st (GsConn !e)) (sid i64) (s GsStream)) -> (GsConn !e) !e
-    (gsconn-with-streams st (put (gsconn-streams st) sid s)))
+    (let* ((ss (gsconn-streams st)) (old (get-or ss sid nil)) (ss1 (put ss sid s)) (idle-ns (gs-idle-ns st))
+           (d (gsstream-deadline s))
+           (add-d (and (fx> d 0) (or (null old) (not (fx= (gsstream-deadline old) d)))))
+           (add-a (and (gs-awaiting-p s) (or (null old) (not (gs-awaiting-p old)) (not (fx= (gsstream-rx-at old) (gsstream-rx-at s))))))
+           (ix1 (gc/gs-idx-put (gsconn-idx st) sid (and (not (null old)) (gs-stream-busy-p old))
+                  (gs-stream-busy-p s) (gs-stream-out-p s) add-d d add-a (fx+ (gsstream-rx-at s) idle-ns)))
+           (cap (let ((c (fxshl (len ss1) 2))) (if (fx> c 128) c 128)))
+           (ix2 (if (fx<= (gc/gsstreamidx-dl-n ix1) cap) ix1
+                  (let ((hn (gs-dl-rebuild ss1 (map-keys ss1) idle-ns (gc/DlTip) 0)))
+                    (gc/gs-idx-with-dl ix1 (car hn) (cdr hn))))))
+      (gsconn-with-idx (gsconn-with-streams st ss1) ix2)))
 
   ;; Largest DATA payload sent per frame, whatever SETTINGS_MAX_FRAME_SIZE the peer allows, so one frame
   ;; can never overshoot the per-iteration drain cap.
@@ -743,21 +761,30 @@
 
   ;; Drain passes until nothing progresses or gs-drain-cap bytes left the connection window since win0.
   (def- (gs-drain-from !e) ((st (GsConn !e)) (win0 i64)) -> (GsConn !e) (!actors !e)
-    (let ((r (gs-drain-pass st (map-keys (gsconn-streams st)) nil)))
-      (if (and (gspass-progressed r) (fx< (fx- win0 (gsconn-conn-send-win (gspass-st r))) (gs-drain-cap)))
-        (gs-drain-from (gspass-st r) win0)
-        (gspass-st r))))
+    (let ((os (gc/gsstreamidx-out-sids (gsconn-idx st))))
+      (if (fx= (len os) 0) st
+        (let ((r (gs-drain-pass st (map-keys os) nil)))
+          (if (and (gspass-progressed r) (fx< (fx- win0 (gsconn-conn-send-win (gspass-st r))) (gs-drain-cap)))
+            (gs-drain-from (gspass-st r) win0)
+            (gspass-st r))))))
 
   ;; Send queued DATA round-robin until everything is out, the windows block, or the drain cap is hit.
   (def- (gs-drain !e) ((st (GsConn !e))) -> (GsConn !e) (!actors !e)
     (gs-drain-from st (gsconn-conn-send-win st)))
 
-  ;; True when some stream still has queued DATA the current windows allow sending.
-  (def- (gs-sendable-p !e) ((st (GsConn !e)) (ks (list i64))) -> bool !e
+  ;; True when some stream in ks still has queued DATA with a positive stream send window.
+  (def- (gs-sendable-keys-p !e) ((ss (map i64 GsStream)) (ks (list i64))) -> bool !e
     (cond
-      ((or (null ks) (fx<= (gsconn-conn-send-win st) 0)) nil)
-      ((let ((s (get (gsconn-streams st) (car ks)))) (and (not (null (gsstream-out s))) (fx> (gsstream-send-win s) 0))) t)
-      (t (gs-sendable-p st (cdr ks)))))
+      ((null ks) nil)
+      ((let ((s (get-or ss (car ks) nil)))
+         (and (not (null s)) (not (null (gsstream-out s))) (fx> (gsstream-send-win s) 0))) t)
+      (t (gs-sendable-keys-p ss (cdr ks)))))
+
+  ;; True when some stream still has queued DATA the current windows allow sending (O(1) when output queue is empty).
+  (def- (gs-sendable-p !e) ((st (GsConn !e))) -> bool !e
+    (let ((os (gc/gsstreamidx-out-sids (gsconn-idx st))))
+      (if (or (fx<= (gsconn-conn-send-win st) 0) (fx= (len os) 0)) nil
+        (gs-sendable-keys-p (gsconn-streams st) (map-keys os)))))
 
   ;; Queue one encoded gRPC message on stream sid, sending the response HEADERS first if needed.
   (def- (gs-queue-msg !e) ((st (GsConn !e)) (sid i64) (s GsStream) (wire str)) -> (GsConn !e) !e
@@ -1547,38 +1574,24 @@
 
   ;; Cancel every live handler watcher and release every waiting emit.
   (def- (gs-cancel-all !e) ((st (GsConn !e)) (ks (list i64))) -> bool (!actors !e)
-    (if (null ks)
-      t
-      (progn
-        (gs-drop st (car ks))
-        (gs-cancel-all st (cdr ks)))))
-
+    (if (null ks) t (progn (gs-drop st (car ks)) (gs-cancel-all st (cdr ks)))))
   ;; Reset the wire batch after a successful write without copying an already-empty state.
   (def- (gs-clear-out !e) ((st (GsConn !e))) -> (GsConn !e) !e
     (if (null (gsconn-wbuf st)) st (gsconn-with-wbytes (gsconn-with-wbuf st nil) 0)))
-
   ;; Flush the output buffer under budget ms (at least 1).
   (def- (gs-write-out-ms !e) ((st (GsConn !e)) (ms i64)) -> bool (!io !actors !try !e)
     (let ((wb (gsconn-wbuf st)))
       (if (null wb) t (gs/gs-write-loop-impl (gsconn-tr st) (bytes-concat (reverse wb)) 0 (if (fx< ms 1) 1 ms)))))
-
   ;; Try to deliver already queued frames on input failure without holding teardown behind a slow peer.
   (def- (gs-input-closed !e) ((st (GsConn !e))) -> (? (GsConn !e)) (!io !actors !try !e)
-    (gs-write-out-ms st 1000)
-    (gs-shutdown st)
-    nil)
-
+    (gs-write-out-ms st 1000) (gs-shutdown st) nil)
   ;; Flush the output buffer: bounded by the preface deadline until SETTINGS arrived, then 10 s per chunk.
   (def- (gs-write-out !e) ((st (GsConn !e))) -> bool (!io !actors !try !e)
     (gs-write-out-ms st (if (gsconn-got-settings st) 10000
                           (gc/ms-until (gsconn-preface-until st) (net/acr-monotonic-ns)))))
-
   ;; Tear the connection down: cancel handlers, stop idle watchers and close the transport exactly once.
   (def- (gs-shutdown !e) ((st (GsConn !e))) -> bool (!io !actors !try !e)
-    (gs-cancel-all st (map-keys (gsconn-streams st)))
-    (gs-stop-idle (gsconn-idle st))
-    (gt/tr-close (gsconn-tr st)))
-
+    (gs-cancel-all st (map-keys (gsconn-streams st))) (gs-stop-idle (gsconn-idle st)) (gt/tr-close (gsconn-tr st)))
   ;; Stop every idle pooled watcher.
   (def- gs-stop-idle ((ws (list (pid GsWatchMsg)))) -> bool !actors
     (if (null ws) t (progn (send (car ws) (GsWatchCancel 0)) (gs-stop-idle (cdr ws)))))
@@ -1603,37 +1616,40 @@
   (def- gs-stalled-p ((s GsStream) (now i64) (idle-ns i64)) -> bool
     (and (gs-awaiting-p s) (fx<= (fx+ (gsstream-rx-at s) idle-ns) now)))
 
-  ;; Expire all due RPCs and cancel stalled requests before processing another frame or handler output.
-  (def- (gs-expire-due !e) ((st (GsConn !e)) (keys (list i64)) (now i64)) -> (GsConn !e) (!actors !e)
-    (if (null keys) st
-      (let* ((sid (car keys))
-             (s (get (gsconn-streams st) sid)))
-        (gs-expire-due
-          (cond
-            ((gs-expired-p s now) (gs-expire st sid s))
-            ((gs-stalled-p s now (gs-idle-ns st)) (if (gsstream-resp-started s) (gs-reset st sid 8) (gs-reject st sid nil 1 "request idle timeout")))
-            (t st))
-          (cdr keys) now))))
+  ;; True when deadline heap entry (at, sid) still matches stream s's live deadline or stall cutoff.
+  (def- gs-dl-live-p ((s GsStream) (at i64) (idle-ns i64)) -> bool
+    (or (and (fx> (gsstream-deadline s) 0) (fx= at (gsstream-deadline s)))
+        (and (gs-awaiting-p s) (fx= at (fx+ (gsstream-rx-at s) idle-ns)))))
+
+  ;; Expire all due RPCs and cancel stalled requests via the deadline min-heap (O(1) when none are due).
+  (def- (gs-expire-due !e) ((st (GsConn !e)) (now i64)) -> (GsConn !e) (!actors !e)
+    (let* ((ix (gsconn-idx st)) (h (gc/gsstreamidx-dl ix)))
+      (if (or (gc/dl-empty-p h) (fx> (gc/dl-top-at h) now)) st
+        (let* ((at (gc/dl-top-at h)) (sid (gc/dl-top-sid h))
+               (st1 (gsconn-with-idx st (gc/gs-idx-pop ix)))
+               (s (get-or (gsconn-streams st1) sid nil)) (idle-ns (gs-idle-ns st1)))
+          (gs-expire-due
+            (cond
+              ((or (null s) (not (gs-dl-live-p s at idle-ns))) st1)
+              ((gs-expired-p s now) (gs-expire st1 sid s))
+              ((gs-stalled-p s now idle-ns)
+               (if (gsstream-resp-started s) (gs-reset st1 sid 8) (gs-reject st1 sid nil 1 "request idle timeout")))
+              (t st1))
+            now)))))
 
   ;; Recheck expiry after a blocking receive, before accepting new work for any stream.
-  (def- (gs-check-deadlines !e) ((st (GsConn !e))) -> (GsConn !e) (!io !actors !e)
-    (gs-expire-due st (map-keys (gsconn-streams st)) (net/acr-monotonic-ns)))
+  (def- (gs-check-deadlines !e) ((st (GsConn !e))) -> (GsConn !e) (!io !actors !e) (gs-expire-due st (net/acr-monotonic-ns)))
 
-  ;; Bound the next blocking operation by the earliest RPC deadline or stalled-request cutoff.
-  (def- gs-next-deadline ((streams (map i64 GsStream)) (keys (list i64)) (until i64) (idle-ns i64)) -> i64
-    (if (null keys) until
-      (let* ((s (get streams (car keys)))
-             (d (gsstream-deadline s))
-             (u1 (if (fx> d 0) (gc/imin until d) until))
-             (u2 (if (gs-awaiting-p s) (gc/imin u1 (fx+ (gsstream-rx-at s) idle-ns)) u1)))
-        (gs-next-deadline streams (cdr keys) u2 idle-ns))))
+  ;; Bound the next blocking operation by the earliest live deadline or stall cutoff in O(1) peek (pruning stale tops).
+  (def- (gs-next-deadline !e) ((st (GsConn !e)) (until i64) (idle-ns i64)) -> (pair i64 (GsConn !e)) !e
+    (let* ((ix (gsconn-idx st)) (h (gc/gsstreamidx-dl ix)))
+      (if (or (gc/dl-empty-p h) (fx>= (gc/dl-top-at h) until)) (cons until st)
+        (let* ((at (gc/dl-top-at h)) (sid (gc/dl-top-sid h)) (s (get-or (gsconn-streams st) sid nil)))
+          (if (and (not (null s)) (gs-dl-live-p s at idle-ns)) (cons at st)
+            (gs-next-deadline (gsconn-with-idx st (gc/gs-idx-pop ix)) until idle-ns))))))
 
-  ;; True when some stream's handler is still running: the connection then never counts as idle.
-  (def- gs-busy-p ((streams (map i64 GsStream)) (keys (list i64))) -> bool
-    (cond
-      ((null keys) nil)
-      ((let ((s (get streams (car keys)))) (and (not (null (gsstream-watcher s))) (not (gsstream-finished s)))) t)
-      (t (gs-busy-p streams (cdr keys)))))
+  ;; True when some stream's handler is still running (O(1) cached counter).
+  (def- (gs-busy-p !e) ((st (GsConn !e))) -> bool !e (fx> (gc/gsstreamidx-busy (gsconn-idx st)) 0))
 
   ;; Retract a timed-out emit, leaving a later emit's waiter untouched.
   (def- (gs-cancel-emit !e) ((st (GsConn !e)) (sid i64) (token i64)) -> (GsConn !e) (!actors !e)
@@ -1668,20 +1684,20 @@
            (init (not (gsconn-got-settings st)))
            (in-cont (not (fx= (gsconn-cont-sid st) 0)))
            (cont-until (if in-cont (fx+ (gsconn-cont-at st) 2000000000) 0))
-           (s0 (gs-expire-due st (map-keys (gsconn-streams st)) now))
-           (sendable (gs-sendable-p s0 (map-keys (gsconn-streams s0))))
+           (s0 (gs-expire-due st now))
+           (sendable (gs-sendable-p s0))
            ;; The pass completing a DATA frame also handles trailers and emit waiters, even at its cap.
            (s1 (if sendable (gs-drain s0) s0))
-           (ss (gsconn-streams s1))
-           (keys (map-keys ss))
-           (busy (gs-busy-p ss keys))
-           (s (if (or busy (not (fx= (gsconn-activity s1) seen))) (gsconn-with-progress-at s1 now) s1))
-           (idle-ns (gs-idle-ns s))
-           (idle-at (fx+ (gsconn-progress-at s) idle-ns))
-           (base-until (if init (gsconn-preface-until s) idle-at))
-           (batch (and (fx> turn 0) (fx> (gsconn-wbytes s) 0) (fx< (gsconn-wbytes s) 16384)))
-           (until (if (or batch (and sendable (gs-sendable-p s keys))) now
-                    (gs-next-deadline ss keys (if in-cont (gc/imin base-until cont-until) base-until) idle-ns))))
+           (busy (gs-busy-p s1))
+           (s1a (if (or busy (not (fx= (gsconn-activity s1) seen))) (gsconn-with-progress-at s1 now) s1))
+           (idle-ns (gs-idle-ns s1a))
+           (idle-at (fx+ (gsconn-progress-at s1a) idle-ns))
+           (base-until (if init (gsconn-preface-until s1a) idle-at))
+           (batch (and (fx> turn 0) (fx> (gsconn-wbytes s1a) 0) (fx< (gsconn-wbytes s1a) 16384)))
+           (dl-res (if (or batch (and sendable (gs-sendable-p s1a))) (cons now s1a)
+                     (gs-next-deadline s1a (if in-cont (gc/imin base-until cont-until) base-until) idle-ns)))
+           (until (car dl-res))
+           (s (cdr dl-res)))
       (cond
         ((and init (fx>= now (gsconn-preface-until s))) (gs-shutdown s) 'preface-timeout)
         ((and in-cont (fx>= now cont-until)) (gs-fatal s 1 "header block timeout") 'header-timeout)
@@ -1733,7 +1749,7 @@
                       (h2/acr-h2-frame-window-update 0 (fx- (gs-conn-window) 65535))))
            (st (make-gsconn tr (h2/acr-h2-hpack-new 4096) (h2/acr-h2-hpack-new 4096) (map) 0 0 nil nil
                  (gs-conn-window) 0 65535 65535 16384 nil nil (list init) (len init) dispatch paths opts peer-cert until 0
-                 now 0 0 0 (map) nil (gc/gs-flood-new))))
+                 now 0 0 0 (map) nil (gc/gs-flood-new) (gc/gs-idx-empty))))
       (monitor reader)
       (gs-loop st reader 0 0)))
 
@@ -1926,63 +1942,48 @@
     (gs/grpc-connect-tls-impl host port sni opts))
   ;; Execute a raw gRPC call under one deadline.
   (def grpc-call-raw ((c GrpcClient) (path str) (body str) (md (map str str)) (timeout-ms i64))
-      -> GrpcStreamResponse (!io !actors)
-    (gs/grpc-call-raw-impl (grpcclient-h2 c) path body md timeout-ms))
+      -> GrpcStreamResponse (!io !actors) (gs/grpc-call-raw-impl (grpcclient-h2 c) path body md timeout-ms))
   ;; Perform a server-streaming call returning every response message.
-  (def grpc-call-stream ((c GrpcClient) (service str) (method str) (req str) (md (map str str))
-                         (timeout-ms i64)) -> GrpcStreamResponse (!io !actors)
-    (gs/grpc-call-stream-impl c service method req md timeout-ms))
+  (def grpc-call-stream ((c GrpcClient) (service str) (method str) (req str) (md (map str str)) (timeout-ms i64))
+      -> GrpcStreamResponse (!io !actors) (gs/grpc-call-stream-impl c service method req md timeout-ms))
   ;; Perform a unary call: a successful response must carry exactly one message.
   (def grpc-call ((c GrpcClient) (service str) (method str) (req str) (md (map str str)) (timeout-ms i64))
-      -> GrpcResponse (!io !actors)
-    (gs/grpc-call-impl c service method req md timeout-ms))
+      -> GrpcResponse (!io !actors) (gs/grpc-call-impl c service method req md timeout-ms))
   ;; Rotate the client's TLS sending keys; nil on h2c.
   (def grpc-rekey ((c GrpcClient) (request-peer bool)) -> bool !actors (gs/grpc-rekey-impl c request-peer))
   ;; Close a client and confirm transport closure.
   (def grpc-close ((c GrpcClient)) -> bool (!io !actors) (gs/grpc-close-impl c))
   ;; Connect a cleartext h2c multiplexed streaming gRPC client.
-  (def grpc-stream-connect ((host str) (port i64)) -> (? GrpcStreamConn) (!io !actors !try)
-    (gs/grpc-stream-connect host port))
+  (def grpc-stream-connect ((host str) (port i64)) -> (? GrpcStreamConn) (!io !actors !try) (gs/grpc-stream-connect host port))
   ;; Connect a cleartext h2c multiplexed streaming gRPC client with explicit message size bounds.
   (def grpc-stream-connect-opts ((host str) (port i64) (max-recv i64) (max-send i64))
-      -> (? GrpcStreamConn) (!io !actors !try)
-    (gs/grpc-stream-connect-opts host port max-recv max-send))
+      -> (? GrpcStreamConn) (!io !actors !try) (gs/grpc-stream-connect-opts host port max-recv max-send))
   ;; Connect a TLS 1.3 ALPN h2 multiplexed streaming gRPC client.
   (def grpc-stream-connect-tls ((host str) (port i64) (sni str) (opts (map sym str)))
-      -> (? GrpcStreamConn) (!io !fs-ro !actors !try)
-    (gs/grpc-stream-connect-tls host port sni opts))
+      -> (? GrpcStreamConn) (!io !fs-ro !actors !try) (gs/grpc-stream-connect-tls host port sni opts))
   ;; Connect a TLS 1.3 ALPN h2 multiplexed streaming gRPC client with explicit message size bounds.
-  (def grpc-stream-connect-tls-opts ((host str) (port i64) (sni str) (opts (map sym str))
-                                     (max-recv i64) (max-send i64)) -> (? GrpcStreamConn) (!io !fs-ro !actors !try)
-    (gs/grpc-stream-connect-tls-opts host port sni opts max-recv max-send))
+  (def grpc-stream-connect-tls-opts ((host str) (port i64) (sni str) (opts (map sym str)) (max-recv i64) (max-send i64))
+      -> (? GrpcStreamConn) (!io !fs-ro !actors !try) (gs/grpc-stream-connect-tls-opts host port sni opts max-recv max-send))
   ;; Open a bidirectional streaming RPC on conn.
-  (def grpc-open-bidi ((conn GrpcStreamConn) (service str) (method str) (md (map str str))
-                       (timeout-ms i64)) -> (? GrpcClientStream) (!io !actors)
-    (gs/grpc-open-bidi conn service method md timeout-ms))
+  (def grpc-open-bidi ((conn GrpcStreamConn) (service str) (method str) (md (map str str)) (timeout-ms i64))
+      -> (? GrpcClientStream) (!io !actors) (gs/grpc-open-bidi conn service method md timeout-ms))
   ;; Open a client-streaming RPC on conn.
-  (def grpc-open-client-stream ((conn GrpcStreamConn) (service str) (method str) (md (map str str))
-                                (timeout-ms i64)) -> (? GrpcClientStream) (!io !actors)
-    (gs/grpc-open-client-stream conn service method md timeout-ms))
+  (def grpc-open-client-stream ((conn GrpcStreamConn) (service str) (method str) (md (map str str)) (timeout-ms i64))
+      -> (? GrpcClientStream) (!io !actors) (gs/grpc-open-client-stream conn service method md timeout-ms))
   ;; Send one framed payload message on an open client/bidi stream.
-  (def grpc-client-send ((cs GrpcClientStream) (payload str)) -> bool (!io !actors)
-    (gs/grpc-client-send cs payload))
+  (def grpc-client-send ((cs GrpcClientStream) (payload str)) -> bool (!io !actors) (gs/grpc-client-send cs payload))
   ;; Half-close the client send side (END_STREAM) on an open client/bidi stream.
-  (def grpc-client-close-send ((cs GrpcClientStream)) -> bool (!io !actors)
-    (gs/grpc-client-close-send cs))
+  (def grpc-client-close-send ((cs GrpcClientStream)) -> bool (!io !actors) (gs/grpc-client-close-send cs))
   ;; Receive the next framed server message (or EOF/error) on an open client/bidi stream.
-  (def grpc-client-recv ((cs GrpcClientStream)) -> GrpcRecvItem (!io !actors)
-    (gs/grpc-client-recv cs))
+  (def grpc-client-recv ((cs GrpcClientStream)) -> GrpcRecvItem (!io !actors) (gs/grpc-client-recv cs))
   ;; Receive the next framed server message (or EOF/error) within timeout-ms.
   (def grpc-client-recv-timeout ((cs GrpcClientStream) (timeout-ms i64)) -> GrpcRecvItem (!io !actors)
     (gs/grpc-client-recv-timeout cs timeout-ms))
   ;; Cancel an active client/bidi stream with HTTP/2 RST_STREAM(CANCEL).
   (def grpc-client-cancel ((cs GrpcClientStream)) -> bool !actors (gs/grpc-client-cancel cs))
   ;; Await stream completion and return final gRPC status, message, trailers, and any unread messages.
-  (def grpc-client-finish ((cs GrpcClientStream)) -> GrpcStreamResponse (!io !actors)
-    (gs/grpc-client-finish cs))
+  (def grpc-client-finish ((cs GrpcClientStream)) -> GrpcStreamResponse (!io !actors) (gs/grpc-client-finish cs))
   ;; Rotate TLS sending keys on a streaming client connection.
-  (def grpc-stream-rekey ((conn GrpcStreamConn) (request-peer bool)) -> bool !actors
-    (gs/grpc-stream-rekey conn request-peer))
+  (def grpc-stream-rekey ((conn GrpcStreamConn) (request-peer bool)) -> bool !actors (gs/grpc-stream-rekey conn request-peer))
   ;; Gracefully close a streaming client connection.
-  (def grpc-stream-close ((conn GrpcStreamConn)) -> bool (!io !actors !try)
-    (gs/grpc-stream-close conn)))
+  (def grpc-stream-close ((conn GrpcStreamConn)) -> bool (!io !actors !try) (gs/grpc-stream-close conn)))

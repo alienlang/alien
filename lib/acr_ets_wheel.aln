@@ -44,7 +44,10 @@
 
   ;; Round n up to a power of two in [16, w-max-pcap].
   (def- next-pow2 ((n i64) (p i64)) -> i64
-    (if (or (fx>= p n) (fx>= p (w-max-pcap))) p (next-pow2 n (fxshl p 1))))
+    (cond
+      ((or (fx>= p n) (fx>= p (w-max-pcap))) p)
+      ((fx>= n (w-max-pcap)) (w-max-pcap))
+      (t (fxshl 1 (fx- 64 (i64-clz (fx- n 1)))))))
 
   ;; Initialize all 161 bucket heads to -1 (empty).
   (def- init-buckets ((w !i64-vec) (i i64)) -> !i64-vec

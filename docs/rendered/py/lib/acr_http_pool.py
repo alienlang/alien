@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 112 fns, 17 structs | 70 effectful]
+# [Alien pure view (python) | 115 fns, 17 structs | 70 effectful]
 # effects: spawn=4
 from __future__ import annotations
 from dataclasses import dataclass
@@ -1595,15 +1595,47 @@ def acr_http_pool__pool_coord_loop(st: AcrHttpPool__PoolSt) -> str:
                 case [_xa_m0, p, _] if _xa_m0 == sym("down"):
                     return acr_http_pool__pool_coord_loop(acr_http_pool__coord_holder_down(st0, p, net.acr_monotonic_ns()))
 
-# Fold raw (name . value) response headers into a lowercase map, joining duplicates with ", ".
+# Join reversed header values with ", " into a single !strbuf in O(D).
 # local
-def acr_http_pool__ex_headers_to_map(hl: list[tuple[str, str]], acc: dict[str, str]) -> dict[str, str]:
+# !unique: sb: !strbuf
+def acr_http_pool__ex_join_rev(vs: list[str], sb: Strbuf, first: bool) -> str:
+    if (vs is None):
+        return strbuf_to_str(sb)
+    else:
+        sb1: Strbuf = (sb if al_truthy(first) else strbuf_push_str_bang(sb, ", "))  # !unique
+        return acr_http_pool__ex_join_rev(tail(vs), strbuf_push_str_bang(sb1, head(vs)), None)
+
+# Collect duplicate response header values per lowercase name in reverse order.
+# local
+def acr_http_pool__ex_headers_collect(hl: list[tuple[str, str]], acc: dict[str, list[str]]) -> dict[str, list[str]]:
     if (hl is None):
         return acc
     else:
         k = hp.http_ascii_lower(head(head(hl)))
         v = tail(head(hl))
-        return acr_http_pool__ex_headers_to_map(tail(hl), map_put(acc, k, ((acc.get(k) + ", " + v) if (k in acc) else v)))
+        prev = (acc.get(k) if (k in acc) else None)
+        return acr_http_pool__ex_headers_collect(tail(hl), map_put(acc, k, cons(v, prev)))
+
+# Finalize collected header lists into comma-joined values in wire order.
+# local
+def acr_http_pool__ex_headers_finalize(ks: list[str], raw: dict[str, list[str]], out: dict[str, str]) -> dict[str, str]:
+    if (ks is None):
+        return out
+    else:
+        k = head(ks)
+        vs = raw.get(k)
+        joined = (
+            head(vs)
+            if (tail(vs) is None)
+            else acr_http_pool__ex_join_rev(reverse(vs), strbuf_new(64), True)
+        )
+        return acr_http_pool__ex_headers_finalize(tail(ks), raw, map_put(out, k, joined))
+
+# Fold raw (name . value) response headers into a lowercase map in O(N), joining duplicates with ", ".
+# local
+def acr_http_pool__ex_headers_to_map(hl: list[tuple[str, str]], acc: dict[str, str]) -> dict[str, str]:
+    raw = acr_http_pool__ex_headers_collect(hl, {})
+    return acr_http_pool__ex_headers_finalize(map_keys(raw), raw, acc)
 
 # Extract strongly-typed HttpPoolResp fields from a deadline-bounded HttpRespEx record.
 # local

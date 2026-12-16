@@ -1573,7 +1573,7 @@ struct MVPrep {
       return std::nullopt;
     } else {
       const auto dr = dec_bool_map(s, al_tail(kr));
-      if (al_is_null(dr) || al_list_empty(al_map_keys(al_head(dr)))) {
+      if (al_is_null(dr) || (al_len(al_head(dr)) == int64_t{0})) {
         return std::nullopt;
       } else {
         return dec_orset_adds_loop(

@@ -18,13 +18,6 @@
     (right i64-vec)
     (syms i64-vec))
 
-  ;; Mutable-style accumulator record passed while building the 520-node Huffman decode trie.
-  (struct HuffTrieAcc
-    (left i64-vec)
-    (right i64-vec)
-    (syms i64-vec)
-    (alloc i64))
-
   ;; Return the 257-element RFC 7541 Appendix B Huffman code bit-length vector (0..255 + EOS=256).
   (def- huff-bitlens-vec () -> (vec i64)
     (vec
@@ -57,64 +50,62 @@
   (def- u32-be ((w i64)) -> str
     (bytes-u32 (swap-u32 w)))
 
-  ;; Count how many Huffman symbols occupy each bit length 1..30.
-  (def- huff-count-lens ((lens (vec i64)) (i i64) (counts i64-vec)) -> i64-vec
+  ;; Count how many Huffman symbols occupy each bit length 1..30 in place.
+  (def- huff-count-lens ((lens (vec i64)) (i i64) (counts !i64-vec)) -> i64-vec
     (if (fx>= i 257)
       counts
       (let* ((bl (at lens i))
-             (c1 (i64-vec-set counts bl (fx+ (i64-vec-ref counts bl) 1))))
+             ((c1 !i64-vec) (i64-vec-set counts bl (fx+ (i64-vec-ref counts bl) 1))))
         (huff-count-lens lens (fx+ i 1) c1))))
 
-  ;; Compute the starting canonical Huffman codeword for each bit length 1..30.
-  (def- huff-next-codes ((counts i64-vec) (bl i64) (code i64) (next-c i64-vec)) -> i64-vec
+  ;; Compute the starting canonical Huffman codeword for each bit length 1..30 in place.
+  (def- huff-next-codes ((counts &i64-vec) (bl i64) (code i64) (next-c !i64-vec)) -> !i64-vec
     (if (fx> bl 30)
       next-c
       (let* ((nc (fxshl (fx+ code (i64-vec-ref counts (fx- bl 1))) 1))
-             (next-c1 (i64-vec-set next-c bl nc)))
+             ((next-c1 !i64-vec) (i64-vec-set next-c bl nc)))
         (huff-next-codes counts (fx+ bl 1) nc next-c1))))
 
-  ;; Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order.
-  (def- huff-assign-codes ((lens (vec i64)) (next-c i64-vec) (i i64) (codes i64-vec)) -> i64-vec
+  ;; Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order in place.
+  (def- huff-assign-codes ((lens (vec i64)) (next-c !i64-vec) (i i64) (codes !i64-vec)) -> i64-vec
     (if (fx>= i 257)
       codes
       (let* ((bl (at lens i))
              (c (i64-vec-ref next-c bl))
-             (codes1 (i64-vec-set codes i c))
-             (next-c1 (i64-vec-set next-c bl (fx+ c 1))))
+             ((codes1 !i64-vec) (i64-vec-set codes i c))
+             ((next-c1 !i64-vec) (i64-vec-set next-c bl (fx+ c 1))))
         (huff-assign-codes lens next-c1 (fx+ i 1) codes1))))
 
-  ;; Insert one symbol codeword into the binary Huffman decode trie.
-  (def- huff-trie-insert-bits ((left i64-vec) (right i64-vec) (syms i64-vec)
-                               (node i64) (code i64) (bit-idx i64) (sym i64) (alloc i64)) -> HuffTrieAcc
-    (if (fx< bit-idx 0)
-      (make-hufftrieacc left right (i64-vec-set syms node sym) alloc)
-      (let* ((b (fxand (fxshr code bit-idx) 1))
-             (child (if (fx= b 0) (i64-vec-ref left node) (i64-vec-ref right node))))
-        (if (fx>= child 0)
-          (huff-trie-insert-bits left right syms child code (fx- bit-idx 1) sym alloc)
-          (let ((nn alloc))
-            (if (fx= b 0)
-              (huff-trie-insert-bits (i64-vec-set left node nn) right syms nn code (fx- bit-idx 1) sym (fx+ alloc 1))
-              (huff-trie-insert-bits left (i64-vec-set right node nn) syms nn code (fx- bit-idx 1) sym (fx+ alloc 1))))))))
-
-  ;; Populate the binary decode trie for all 257 RFC 7541 Appendix B symbols.
+  ;; Populate the 520-node binary decode trie in place across all 257 RFC 7541 symbols (self-tail, zero COW).
   (def- huff-trie-build ((codes i64-vec) (lens (vec i64))
-                         (left i64-vec) (right i64-vec) (syms i64-vec)
-                         (i i64) (alloc i64)) -> HuffTrieAcc
-    (if (fx>= i 257)
-      (make-hufftrieacc left right syms alloc)
-      (let ((acc1 (huff-trie-insert-bits left right syms 0 (i64-vec-ref codes i) (fx- (at lens i) 1) i alloc)))
-        (huff-trie-build codes lens (hufftrieacc-left acc1) (hufftrieacc-right acc1)
-          (hufftrieacc-syms acc1) (fx+ i 1) (hufftrieacc-alloc acc1)))))
+                         (left !i64-vec) (right !i64-vec) (syms !i64-vec)
+                         (i i64) (node i64) (code i64) (bit-idx i64) (alloc i64)) -> HuffTable
+    (cond
+      ((fx>= i 257) (make-hufftable codes lens left right syms))
+      ((fx< bit-idx 0)
+       (let* (((syms1 !i64-vec) (i64-vec-set syms node i))
+              (ni (fx+ i 1)))
+         (if (fx>= ni 257)
+           (make-hufftable codes lens left right syms1)
+           (huff-trie-build codes lens left right syms1 ni 0 (i64-vec-ref codes ni) (fx- (at lens ni) 1) alloc))))
+      (t
+       (let* ((b (fxand (fxshr code bit-idx) 1))
+              (child (if (fx= b 0) (i64-vec-ref left node) (i64-vec-ref right node))))
+         (if (fx>= child 0)
+           (huff-trie-build codes lens left right syms i child code (fx- bit-idx 1) alloc)
+           (let ((nn alloc))
+             (if (fx= b 0)
+               (huff-trie-build codes lens (i64-vec-set left node nn) right syms i nn code (fx- bit-idx 1) (fx+ alloc 1))
+               (huff-trie-build codes lens left (i64-vec-set right node nn) syms i nn code (fx- bit-idx 1) (fx+ alloc 1)))))))))
 
-  ;; Build the complete RFC 7541 Appendix B Huffman encode/decode table.
+  ;; Build the complete RFC 7541 Appendix B Huffman encode/decode table with zero intermediate COW copies.
   (def acr-huff-build-table () -> HuffTable
     (let* ((lens (huff-bitlens-vec))
            (counts (huff-count-lens lens 0 (i64-vec-make 32 0)))
-           (next-c (huff-next-codes counts 1 0 (i64-vec-make 32 0)))
-           (codes (huff-assign-codes lens next-c 0 (i64-vec-make 257 0)))
-           (tacc (huff-trie-build codes lens (i64-vec-make 520 -1) (i64-vec-make 520 -1) (i64-vec-make 520 -1) 0 1)))
-      (make-hufftable codes lens (hufftrieacc-left tacc) (hufftrieacc-right tacc) (hufftrieacc-syms tacc))))
+           ((next-c !i64-vec) (huff-next-codes counts 1 0 (i64-vec-make 32 0)))
+           (codes (huff-assign-codes lens next-c 0 (i64-vec-make 257 0))))
+      (huff-trie-build codes lens (i64-vec-make 520 -1) (i64-vec-make 520 -1) (i64-vec-make 520 -1)
+        0 0 (i64-vec-ref codes 0) (fx- (at lens 0) 1) 1)))
 
   ;; Encode raw bytes into RFC 7541 Appendix B Huffman bits using a single !strbuf (self-tail-recursive for O(1)
   ;; Wasm32 stack; drains bytes before each codeword so nbits stays strictly in 0..7 and nb1 <= 37 << 60).

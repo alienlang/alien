@@ -199,7 +199,9 @@ object AcrEtsCore {
         if (p >= n || p >= maxCap || p >= 576460752303423488L) {
             return p
         } else {
-            return pow2Loop(n, p shl 1L, maxCap)
+            val hi = if (maxCap < 576460752303423488L) maxCap else 576460752303423488L
+            val lim = if (n < hi) n else hi
+            return 1L shl (64L - i64Clz(lim - 1L))
         }
     }
 

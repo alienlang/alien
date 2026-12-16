@@ -106,7 +106,8 @@
   (struct Fit (lo i64-vec) (hi i64-vec) (pk f64-vec))
 
   ;; Smallest k with n <= p * 2^k.
-  (def- clog2 ((n i64) (p i64) (k i64)) -> i64 (if (fx<= n p) k (clog2 n (fx* p 2) (fx+ k 1))))
+  (def- clog2 ((n i64) (p i64) (k i64)) -> i64
+    (if (fx<= n p) k (fx+ k (fx- 64 (i64-clz (fx- n 1))))))
 
   ;; Bounds (a, b) on the shift of lanes i..n-1, lane k meeting row k - s0 of the next factor: within them every lane
   ;; stays finite, a lane meeting a nonzero row stays normal and so does its smallest product, and c such products at

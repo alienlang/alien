@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 79 fns, 6 structs | 0 effectful]
+// [Alien pure view (js) | 103 fns, 6 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -40,6 +40,10 @@ function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte cou
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_map_get_or(m, k, d) { // preserves nil values when key is present
+  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
+  return m.has(k) ? m.get(k) : d;
 }
 function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
@@ -1005,24 +1009,307 @@ function acr_h3_qpack__qpackStaticEntry(i) {
   return cons(acr_h3_qpack__qpackStaticName(i), acr_h3_qpack__qpackStaticVal(i));
 }
 
-/** Linear scan of static table entries from i..98; returns matching index or -1. */
+/** Match a single static index against optional value. */
 // local
-/** @param {string} name @param {string} value @param {boolean} wantValue @param {bigint} i @returns {bigint} */
-function acr_h3_qpack__stFindLoop(name, value, wantValue, i) {
-  if ((i >= 99n)) {
-    return -1n;
-  } else if ((al_equal(acr_h3_qpack__qpackStaticName(i), name) &&
-    ((!al_truthy(wantValue)) || al_equal(acr_h3_qpack__qpackStaticVal(i), value)))) {
-    return i;
+/** @param {bigint} idx @param {string} value @param {boolean} wantValue @returns {bigint} */
+function acr_h3_qpack__stMatchOne(idx, value, wantValue) {
+  if (((!al_truthy(wantValue)) || al_equal(acr_h3_qpack__qpackStaticVal(idx), value))) {
+    return idx;
   } else {
-    return acr_h3_qpack__stFindLoop(name, value, wantValue, al_wrap((i + 1n)));
+    return -1n;
   }
 }
 
-/** Find first static table entry matching name (and value when want-value), or -1. */
+/** Scan a small contiguous static-table range [lo..hi] for an exact value match (returns lo immediately when not want-value). */
+// local
+/** @param {bigint} lo @param {bigint} hi @param {string} value @param {boolean} wantValue @returns {bigint} */
+function acr_h3_qpack__stMatchSpan(lo, hi, value, wantValue) {
+  if ((!al_truthy(wantValue))) {
+    return lo;
+  } else if ((lo > hi)) {
+    return -1n;
+  } else if (al_equal(acr_h3_qpack__qpackStaticVal(lo), value)) {
+    return lo;
+  } else {
+    return acr_h3_qpack__stMatchSpan(al_wrap((lo + 1n)), hi, value, wantValue);
+  }
+}
+
+/** O(1) dispatch for static pseudo-headers (`:` = 58). */
+// local
+/** @param {string} name @param {string} value @param {boolean} wantValue @returns {bigint} */
+function acr_h3_qpack__stFindColon(name, value, wantValue) {
+  if (al_equal(name, ":status")) {
+    if ((!al_truthy(wantValue))) {
+      return 24n;
+    } else {
+      const r = acr_h3_qpack__stMatchSpan(24n, 28n, value, true);
+      if ((r >= 0n)) {
+        return r;
+      } else {
+        return acr_h3_qpack__stMatchSpan(63n, 71n, value, true);
+      }
+    }
+  } else if (al_equal(name, ":method")) {
+    return acr_h3_qpack__stMatchSpan(15n, 21n, value, wantValue);
+  } else if (al_equal(name, ":path")) {
+    return acr_h3_qpack__stMatchOne(1n, value, wantValue);
+  } else if (al_equal(name, ":scheme")) {
+    return acr_h3_qpack__stMatchSpan(22n, 23n, value, wantValue);
+  } else if (al_equal(name, ":authority")) {
+    return acr_h3_qpack__stMatchOne(0n, value, wantValue);
+  } else {
+    return -1n;
+  }
+}
+
+/** O(1) dispatch for static headers starting with 'a' (97). */
+// local
+/** @param {string} name @param {string} value @param {boolean} wantValue @returns {bigint} */
+function acr_h3_qpack__stFindA(name, value, wantValue) {
+  if (al_equal(name, "accept")) {
+    return acr_h3_qpack__stMatchSpan(29n, 30n, value, wantValue);
+  } else if (al_equal(name, "accept-encoding")) {
+    return acr_h3_qpack__stMatchOne(31n, value, wantValue);
+  } else if (al_equal(name, "accept-ranges")) {
+    return acr_h3_qpack__stMatchOne(32n, value, wantValue);
+  } else if (al_equal(name, "accept-language")) {
+    return acr_h3_qpack__stMatchOne(72n, value, wantValue);
+  } else if (al_equal(name, "age")) {
+    return acr_h3_qpack__stMatchOne(2n, value, wantValue);
+  } else if (al_equal(name, "alt-svc")) {
+    return acr_h3_qpack__stMatchOne(83n, value, wantValue);
+  } else if (al_equal(name, "authorization")) {
+    return acr_h3_qpack__stMatchOne(84n, value, wantValue);
+  } else if (al_equal(name, "access-control-allow-origin")) {
+    return acr_h3_qpack__stMatchOne(35n, value, wantValue);
+  } else if (al_equal(name, "access-control-allow-headers")) {
+    if ((!al_truthy(wantValue))) {
+      return 33n;
+    } else {
+      const r = acr_h3_qpack__stMatchSpan(33n, 34n, value, true);
+      if ((r >= 0n)) {
+        return r;
+      } else {
+        return acr_h3_qpack__stMatchOne(75n, value, true);
+      }
+    }
+  } else if (al_equal(name, "access-control-allow-credentials")) {
+    return acr_h3_qpack__stMatchSpan(73n, 74n, value, wantValue);
+  } else if (al_equal(name, "access-control-allow-methods")) {
+    return acr_h3_qpack__stMatchSpan(76n, 78n, value, wantValue);
+  } else if (al_equal(name, "access-control-expose-headers")) {
+    return acr_h3_qpack__stMatchOne(79n, value, wantValue);
+  } else if (al_equal(name, "access-control-request-headers")) {
+    return acr_h3_qpack__stMatchOne(80n, value, wantValue);
+  } else if (al_equal(name, "access-control-request-method")) {
+    return acr_h3_qpack__stMatchSpan(81n, 82n, value, wantValue);
+  } else {
+    return -1n;
+  }
+}
+
+/** O(1) dispatch for static headers starting with 'c' (99). */
+// local
+/** @param {string} name @param {string} value @param {boolean} wantValue @returns {bigint} */
+function acr_h3_qpack__stFindC(name, value, wantValue) {
+  if (al_equal(name, "content-type")) {
+    if ((!al_truthy(wantValue))) {
+      return 44n;
+    } else if ((al_len(value) === 0n)) {
+      return -1n;
+    } else {
+      switch (al_at(value, 0n)) {
+        case 97n:
+        {
+          return acr_h3_qpack__stMatchSpan(44n, 47n, value, true);
+        }
+        case 105n:
+        {
+          return acr_h3_qpack__stMatchSpan(48n, 50n, value, true);
+        }
+        case 116n:
+        {
+          return acr_h3_qpack__stMatchSpan(51n, 54n, value, true);
+        }
+        default:
+        {
+          return -1n;
+        }
+      }
+    }
+  } else if (al_equal(name, "content-length")) {
+    return acr_h3_qpack__stMatchOne(4n, value, wantValue);
+  } else if (al_equal(name, "cache-control")) {
+    return acr_h3_qpack__stMatchSpan(36n, 41n, value, wantValue);
+  } else if (al_equal(name, "content-encoding")) {
+    return acr_h3_qpack__stMatchSpan(42n, 43n, value, wantValue);
+  } else if (al_equal(name, "cookie")) {
+    return acr_h3_qpack__stMatchOne(5n, value, wantValue);
+  } else if (al_equal(name, "content-disposition")) {
+    return acr_h3_qpack__stMatchOne(3n, value, wantValue);
+  } else if (al_equal(name, "content-security-policy")) {
+    return acr_h3_qpack__stMatchOne(85n, value, wantValue);
+  } else {
+    return -1n;
+  }
+}
+
+/** Find first static table entry matching name (and value when want-value) in O(1), or -1. */
 /** @param {string} name @param {string} value @param {boolean} wantValue @returns {bigint} */
 function acr_h3_qpack__qpackStaticFind(name, value, wantValue) {
-  return acr_h3_qpack__stFindLoop(name, value, wantValue, 0n);
+  if ((al_len(name) === 0n)) {
+    return -1n;
+  } else {
+    switch (al_at(name, 0n)) {
+      case 58n:
+      {
+        return acr_h3_qpack__stFindColon(name, value, wantValue);
+      }
+      case 97n:
+      {
+        return acr_h3_qpack__stFindA(name, value, wantValue);
+      }
+      case 99n:
+      {
+        return acr_h3_qpack__stFindC(name, value, wantValue);
+      }
+      case 100n:
+      {
+        if (al_equal(name, "date")) {
+          return acr_h3_qpack__stMatchOne(6n, value, wantValue);
+        } else {
+          return -1n;
+        }
+      }
+      case 101n:
+      {
+        if (al_equal(name, "etag")) {
+          return acr_h3_qpack__stMatchOne(7n, value, wantValue);
+        } else if (al_equal(name, "early-data")) {
+          return acr_h3_qpack__stMatchOne(86n, value, wantValue);
+        } else if (al_equal(name, "expect-ct")) {
+          return acr_h3_qpack__stMatchOne(87n, value, wantValue);
+        } else {
+          return -1n;
+        }
+      }
+      case 102n:
+      {
+        if (al_equal(name, "forwarded")) {
+          return acr_h3_qpack__stMatchOne(88n, value, wantValue);
+        } else {
+          return -1n;
+        }
+      }
+      case 105n:
+      {
+        if (al_equal(name, "if-modified-since")) {
+          return acr_h3_qpack__stMatchOne(8n, value, wantValue);
+        } else if (al_equal(name, "if-none-match")) {
+          return acr_h3_qpack__stMatchOne(9n, value, wantValue);
+        } else if (al_equal(name, "if-range")) {
+          return acr_h3_qpack__stMatchOne(89n, value, wantValue);
+        } else {
+          return -1n;
+        }
+      }
+      case 108n:
+      {
+        if (al_equal(name, "last-modified")) {
+          return acr_h3_qpack__stMatchOne(10n, value, wantValue);
+        } else if (al_equal(name, "link")) {
+          return acr_h3_qpack__stMatchOne(11n, value, wantValue);
+        } else if (al_equal(name, "location")) {
+          return acr_h3_qpack__stMatchOne(12n, value, wantValue);
+        } else {
+          return -1n;
+        }
+      }
+      case 111n:
+      {
+        if (al_equal(name, "origin")) {
+          return acr_h3_qpack__stMatchOne(90n, value, wantValue);
+        } else {
+          return -1n;
+        }
+      }
+      case 112n:
+      {
+        if (al_equal(name, "purpose")) {
+          return acr_h3_qpack__stMatchOne(91n, value, wantValue);
+        } else {
+          return -1n;
+        }
+      }
+      case 114n:
+      {
+        if (al_equal(name, "referer")) {
+          return acr_h3_qpack__stMatchOne(13n, value, wantValue);
+        } else if (al_equal(name, "range")) {
+          return acr_h3_qpack__stMatchOne(55n, value, wantValue);
+        } else {
+          return -1n;
+        }
+      }
+      case 115n:
+      {
+        if (al_equal(name, "set-cookie")) {
+          return acr_h3_qpack__stMatchOne(14n, value, wantValue);
+        } else if (al_equal(name, "strict-transport-security")) {
+          return acr_h3_qpack__stMatchSpan(56n, 58n, value, wantValue);
+        } else if (al_equal(name, "server")) {
+          return acr_h3_qpack__stMatchOne(92n, value, wantValue);
+        } else {
+          return -1n;
+        }
+      }
+      case 116n:
+      {
+        if (al_equal(name, "timing-allow-origin")) {
+          return acr_h3_qpack__stMatchOne(93n, value, wantValue);
+        } else {
+          return -1n;
+        }
+      }
+      case 117n:
+      {
+        if (al_equal(name, "upgrade-insecure-requests")) {
+          return acr_h3_qpack__stMatchOne(94n, value, wantValue);
+        } else if (al_equal(name, "user-agent")) {
+          return acr_h3_qpack__stMatchOne(95n, value, wantValue);
+        } else {
+          return -1n;
+        }
+      }
+      case 118n:
+      {
+        if (al_equal(name, "vary")) {
+          return acr_h3_qpack__stMatchSpan(59n, 60n, value, wantValue);
+        } else {
+          return -1n;
+        }
+      }
+      case 120n:
+      {
+        if (al_equal(name, "x-content-type-options")) {
+          return acr_h3_qpack__stMatchOne(61n, value, wantValue);
+        } else if (al_equal(name, "x-xss-protection")) {
+          return acr_h3_qpack__stMatchOne(62n, value, wantValue);
+        } else if (al_equal(name, "x-forwarded-for")) {
+          return acr_h3_qpack__stMatchOne(96n, value, wantValue);
+        } else if (al_equal(name, "x-frame-options")) {
+          return acr_h3_qpack__stMatchSpan(97n, 98n, value, wantValue);
+        } else {
+          return -1n;
+        }
+      }
+      default:
+      {
+        return -1n;
+      }
+    }
+  }
 }
 
 /** One entry stored in the QPACK dynamic table with its RFC 9204 Section 3.2.1 byte size. */
@@ -1048,13 +1335,9 @@ class AcrH3Qpack__QpackSecRef {
   }
 }
 
-/**
- * QPACK dynamic table state: FIFO ring indexed by absolute insert count, peer's advertised
- * SETTINGS_QPACK_MAX_TABLE_CAPACITY (for MaxEntries), per-stream unacknowledged refs with a running
- * section count, and Huffman table.
- */
-class AcrH3Qpack__QpackTable {
-  constructor(maxCap, peerMaxCap, cap, size, insertCount, droppedCount, knownReceived, maxBlocked, entries, unacked, unackedCount, huff) {
+/** Internal QPACK dynamic table state with O(1) reverse lookup indexes by-name and by-pair. */
+class AcrH3Qpack__QpackTableRaw {
+  constructor(maxCap, peerMaxCap, cap, size, insertCount, droppedCount, knownReceived, maxBlocked, entries, unacked, unackedCount, huff, byName, byPair) {
     this.maxCap = maxCap;
     this.peerMaxCap = peerMaxCap;
     this.cap = cap;
@@ -1067,8 +1350,163 @@ class AcrH3Qpack__QpackTable {
     this.unacked = unacked;
     this.unackedCount = unackedCount;
     this.huff = huff;
+    this.byName = byName;
+    this.byPair = byPair;
     Object.freeze(this);
   }
+}
+
+/** Public QPACK dynamic table type alias preserving the 12-argument make-qpacktable and accessor API. */
+/** @typedef {AcrH3Qpack__QpackTableRaw} AcrH3Qpack__QpackTable */
+
+/** Populate reverse lookup maps from an initial entries map in ascending abs-idx order. */
+// local
+/** @param {ReadonlyMap<bigint, AcrH3Qpack__QpackEntry>} entries @param {readonly bigint[]} ks @param {ReadonlyMap<string, bigint>} bn @param {ReadonlyMap<string, ReadonlyMap<string, bigint>>} bp @returns {[ReadonlyMap<string, bigint>, ReadonlyMap<string, ReadonlyMap<string, bigint>>]} */
+function acr_h3_qpack__indexEntriesLoop(entries, ks, bn, bp) {
+  if ((ks === null)) {
+    return cons(bn, bp);
+  } else {
+    const k = head(ks);
+    const e = (entries.get(k) ?? null);
+    const nm = acr_h3_qpack__qpackentryName(e);
+    const vl = acr_h3_qpack__qpackentryValue(e);
+    const vm = (bp.has(nm) ? (bp.get(nm) ?? null) : new Map());
+    return acr_h3_qpack__indexEntriesLoop(entries, tail(ks), mapPut(bn, nm, k), mapPut(bp, nm, mapPut(vm, vl, k)));
+  }
+}
+
+/** Construct a QpackTable from its 12 public fields, building reverse maps if entries is non-empty. */
+/** @param {bigint} maxCap @param {bigint} peerMaxCap @param {bigint} cap @param {bigint} size @param {bigint} insertCount @param {bigint} droppedCount @param {bigint} knownReceived @param {bigint} maxBlocked @param {ReadonlyMap<bigint, AcrH3Qpack__QpackEntry>} entries @param {ReadonlyMap<bigint, readonly AcrH3Qpack__QpackSecRef[]>} unacked @param {bigint} unackedCount @param {huff.Hufftable} huff @returns {AcrH3Qpack__QpackTable} */
+function acr_h3_qpack__makeQpacktable(maxCap, peerMaxCap, cap, size, insertCount, droppedCount, knownReceived, maxBlocked, entries, unacked, unackedCount, huff) {
+  if ((al_len(entries) === 0n)) {
+    return acr_h3_qpack__makeQpacktableraw(
+      maxCap,
+      peerMaxCap,
+      cap,
+      size,
+      insertCount,
+      droppedCount,
+      knownReceived,
+      maxBlocked,
+      entries,
+      unacked,
+      unackedCount,
+      huff,
+      new Map(),
+      new Map()
+    );
+  } else {
+    const idx = acr_h3_qpack__indexEntriesLoop(entries, mapKeys(entries), new Map(), new Map());
+    return acr_h3_qpack__makeQpacktableraw(
+      maxCap,
+      peerMaxCap,
+      cap,
+      size,
+      insertCount,
+      droppedCount,
+      knownReceived,
+      maxBlocked,
+      entries,
+      unacked,
+      unackedCount,
+      huff,
+      head(idx),
+      tail(idx)
+    );
+  }
+}
+
+/** Public field accessors of QpackTable. */
+/** @param {AcrH3Qpack__QpackTable} t @returns {bigint} */
+function acr_h3_qpack__qpacktableMaxCap(t) {
+  return acr_h3_qpack__qpacktablerawMaxCap(t);
+}
+
+/** Public accessor for peer-max-cap. */
+/** @param {AcrH3Qpack__QpackTable} t @returns {bigint} */
+function acr_h3_qpack__qpacktablePeerMaxCap(t) {
+  return acr_h3_qpack__qpacktablerawPeerMaxCap(t);
+}
+
+/** Public accessor for active cap. */
+/** @param {AcrH3Qpack__QpackTable} t @returns {bigint} */
+function acr_h3_qpack__qpacktableCap(t) {
+  return acr_h3_qpack__qpacktablerawCap(t);
+}
+
+/** Public accessor for byte size. */
+/** @param {AcrH3Qpack__QpackTable} t @returns {bigint} */
+function acr_h3_qpack__qpacktableSize(t) {
+  return acr_h3_qpack__qpacktablerawSize(t);
+}
+
+/** Public accessor for insert-count. */
+/** @param {AcrH3Qpack__QpackTable} t @returns {bigint} */
+function acr_h3_qpack__qpacktableInsertCount(t) {
+  return acr_h3_qpack__qpacktablerawInsertCount(t);
+}
+
+/** Public accessor for dropped-count. */
+/** @param {AcrH3Qpack__QpackTable} t @returns {bigint} */
+function acr_h3_qpack__qpacktableDroppedCount(t) {
+  return acr_h3_qpack__qpacktablerawDroppedCount(t);
+}
+
+/** Public accessor for known-received. */
+/** @param {AcrH3Qpack__QpackTable} t @returns {bigint} */
+function acr_h3_qpack__qpacktableKnownReceived(t) {
+  return acr_h3_qpack__qpacktablerawKnownReceived(t);
+}
+
+/** Public accessor for max-blocked. */
+/** @param {AcrH3Qpack__QpackTable} t @returns {bigint} */
+function acr_h3_qpack__qpacktableMaxBlocked(t) {
+  return acr_h3_qpack__qpacktablerawMaxBlocked(t);
+}
+
+/** Public accessor for entries map. */
+/** @param {AcrH3Qpack__QpackTable} t @returns {ReadonlyMap<bigint, AcrH3Qpack__QpackEntry>} */
+function acr_h3_qpack__qpacktableEntries(t) {
+  return acr_h3_qpack__qpacktablerawEntries(t);
+}
+
+/** Public accessor for unacked stream section refs. */
+/** @param {AcrH3Qpack__QpackTable} t @returns {ReadonlyMap<bigint, readonly AcrH3Qpack__QpackSecRef[]>} */
+function acr_h3_qpack__qpacktableUnacked(t) {
+  return acr_h3_qpack__qpacktablerawUnacked(t);
+}
+
+/** Public accessor for unacked section count. */
+/** @param {AcrH3Qpack__QpackTable} t @returns {bigint} */
+function acr_h3_qpack__qpacktableUnackedCount(t) {
+  return acr_h3_qpack__qpacktablerawUnackedCount(t);
+}
+
+/** Public accessor for Huffman table. */
+/** @param {AcrH3Qpack__QpackTable} t @returns {huff.Hufftable} */
+function acr_h3_qpack__qpacktableHuff(t) {
+  return acr_h3_qpack__qpacktablerawHuff(t);
+}
+
+/** Internal updater for unacked map. */
+// local
+/** @param {AcrH3Qpack__QpackTable} t @param {ReadonlyMap<bigint, readonly AcrH3Qpack__QpackSecRef[]>} u @returns {AcrH3Qpack__QpackTable} */
+function acr_h3_qpack__qpacktableWithUnacked(t, u) {
+  return acr_h3_qpack__qpacktablerawWithUnacked(t, u);
+}
+
+/** Internal updater for known-received count. */
+// local
+/** @param {AcrH3Qpack__QpackTable} t @param {bigint} kr @returns {AcrH3Qpack__QpackTable} */
+function acr_h3_qpack__qpacktableWithKnownReceived(t, kr) {
+  return acr_h3_qpack__qpacktablerawWithKnownReceived(t, kr);
+}
+
+/** Internal updater for unacked section count. */
+// local
+/** @param {AcrH3Qpack__QpackTable} t @param {bigint} uc @returns {AcrH3Qpack__QpackTable} */
+function acr_h3_qpack__qpacktableWithUnackedCount(t, uc) {
+  return acr_h3_qpack__qpacktablerawWithUnackedCount(t, uc);
 }
 
 /** Result of applying an encoder or decoder unidirectional stream buffer. */
@@ -1114,7 +1552,7 @@ function acr_h3_qpack__qpackEntrySize(name, value) {
 function acr_h3_qpack__qpackTableNew(maxCap, maxBlocked) {
   const mc = ((maxCap < 0n) ? 0n : ((maxCap > acr_h3_qpack__hardMaxTableCap()) ? acr_h3_qpack__hardMaxTableCap() : maxCap));
   const mb = ((maxBlocked < 0n) ? 0n : ((maxBlocked > 1024n) ? 1024n : maxBlocked));
-  return acr_h3_qpack__makeQpacktable(
+  return acr_h3_qpack__makeQpacktableraw(
     mc,
     mc,
     0n,
@@ -1126,7 +1564,9 @@ function acr_h3_qpack__qpackTableNew(maxCap, maxBlocked) {
     new Map(),
     new Map(),
     0n,
-    huff.acrHuffBuildTable()
+    huff.acrHuffBuildTable(),
+    new Map(),
+    new Map()
   );
 }
 
@@ -1143,7 +1583,7 @@ function acr_h3_qpack__qpackTableNewEncoder(peerMaxCap, effCap, maxBlocked) {
     const lim = ((pmc < acr_h3_qpack__hardMaxTableCap()) ? pmc : acr_h3_qpack__hardMaxTableCap());
     const ec = ((effCap > lim) ? lim : effCap);
     const mb = ((maxBlocked < 0n) ? 0n : ((maxBlocked > 1024n) ? 1024n : maxBlocked));
-    return acr_h3_qpack__makeQpacktable(
+    return acr_h3_qpack__makeQpacktableraw(
       ec,
       pmc,
       ec,
@@ -1155,7 +1595,9 @@ function acr_h3_qpack__qpackTableNewEncoder(peerMaxCap, effCap, maxBlocked) {
       new Map(),
       new Map(),
       0n,
-      huff.acrHuffBuildTable()
+      huff.acrHuffBuildTable(),
+      new Map(),
+      new Map()
     );
   }
 }
@@ -1193,18 +1635,43 @@ function acr_h3_qpack__tableConsistentP(t) {
   );
 }
 
-/** Evict oldest entries (lowest absolute indices) until current size <= target-size. */
+/** Remove abs from by-pair when it is still the newest index for (name, value). */
 // local
-/** @param {ReadonlyMap<bigint, AcrH3Qpack__QpackEntry>} entries @param {bigint} size @param {bigint} dropped @param {bigint} ic @param {bigint} target @returns {[ReadonlyMap<bigint, AcrH3Qpack__QpackEntry>, [bigint, bigint]]} */
-function acr_h3_qpack__evictLoop(entries, size, dropped, ic, target) {
+/** @param {ReadonlyMap<string, ReadonlyMap<string, bigint>>} bp @param {string} name @param {string} val @param {bigint} abs_2 @returns {ReadonlyMap<string, ReadonlyMap<string, bigint>>} */
+function acr_h3_qpack__qpackUnindexPair(bp, name, val, abs_2) {
+  if ((!bp.has(name))) {
+    return bp;
+  } else {
+    const vm = (bp.get(name) ?? null);
+    if ((!(al_map_get_or(vm, val, -1n) === abs_2))) {
+      return bp;
+    } else {
+      const vm1 = mapDel(vm, val);
+      if ((al_len(vm1) === 0n)) {
+        return mapDel(bp, name);
+      } else {
+        return mapPut(bp, name, vm1);
+      }
+    }
+  }
+}
+
+/** Evict oldest entries (lowest absolute indices) until current size <= target-size, keeping reverse maps synced. */
+// local
+/** @param {ReadonlyMap<bigint, AcrH3Qpack__QpackEntry>} entries @param {ReadonlyMap<string, bigint>} bn @param {ReadonlyMap<string, ReadonlyMap<string, bigint>>} bp @param {bigint} size @param {bigint} dropped @param {bigint} ic @param {bigint} target @returns {[ReadonlyMap<bigint, AcrH3Qpack__QpackEntry>, ReadonlyMap<string, bigint>, ReadonlyMap<string, ReadonlyMap<string, bigint>>, bigint, bigint]} */
+function acr_h3_qpack__evictLoop(entries, bn, bp, size, dropped, ic, target) {
   if (((size <= target) || (dropped >= ic))) {
-    return cons(entries, cons(((size < 0n) ? 0n : size), dropped));
+    return [entries, bn, bp, ((size < 0n) ? 0n : size), dropped];
   } else if ((!entries.has(dropped))) {
-    return cons(entries, cons(0n, ic));
+    return [entries, bn, bp, 0n, ic];
   } else {
     const e = (entries.get(dropped) ?? null);
+    const en = acr_h3_qpack__qpackentryName(e);
+    const ev = acr_h3_qpack__qpackentryValue(e);
     const ns = al_wrap((size - acr_h3_qpack__qpackentrySize(e)));
-    return acr_h3_qpack__evictLoop(mapDel(entries, dropped), ((ns < 0n) ? 0n : ns), al_wrap((dropped + 1n)), ic, target);
+    const bn1 = ((al_map_get_or(bn, en, -1n) === dropped) ? mapDel(bn, en) : bn);
+    const bp1 = acr_h3_qpack__qpackUnindexPair(bp, en, ev, dropped);
+    return acr_h3_qpack__evictLoop(mapDel(entries, dropped), bn1, bp1, ((ns < 0n) ? 0n : ns), al_wrap((dropped + 1n)), ic, target);
   }
 }
 
@@ -1216,27 +1683,36 @@ function acr_h3_qpack__qpackTableSetCap(t, newCap) {
     (newCap > acr_h3_qpack__qpacktableMaxCap(t)))) {
     return null;
   } else {
-    const ev = acr_h3_qpack__evictLoop(acr_h3_qpack__qpacktableEntries(t), acr_h3_qpack__qpacktableSize(t), acr_h3_qpack__qpacktableDroppedCount(t), acr_h3_qpack__qpacktableInsertCount(t), newCap);
-    return acr_h3_qpack__makeQpacktable(
+    const [ents, bn, bp, nsz, ndr] = acr_h3_qpack__evictLoop(acr_h3_qpack__qpacktableEntries(t), acr_h3_qpack__qpacktablerawByName(t), acr_h3_qpack__qpacktablerawByPair(t), acr_h3_qpack__qpacktableSize(t), acr_h3_qpack__qpacktableDroppedCount(t), acr_h3_qpack__qpacktableInsertCount(t), newCap);
+    return acr_h3_qpack__makeQpacktableraw(
       acr_h3_qpack__qpacktableMaxCap(t),
       acr_h3_qpack__qpacktablePeerMaxCap(t),
       newCap,
-      head(tail(ev)),
+      nsz,
       acr_h3_qpack__qpacktableInsertCount(t),
-      tail(tail(ev)),
+      ndr,
       acr_h3_qpack__qpacktableKnownReceived(t),
       acr_h3_qpack__qpacktableMaxBlocked(t),
-      head(ev),
+      ents,
       acr_h3_qpack__qpacktableUnacked(t),
       acr_h3_qpack__qpacktableUnackedCount(t),
-      acr_h3_qpack__qpacktableHuff(t)
+      acr_h3_qpack__qpacktableHuff(t),
+      bn,
+      bp
     );
   }
 }
 
 /** Insert (name, value) into the dynamic table; returns nil if entry size exceeds active capacity. */
-/** @param {AcrH3Qpack__QpackTable} t @param {string} name @param {string} value @returns {(AcrH3Qpack__QpackTable | null)} */
-function acr_h3_qpack__qpackTableInsert(t, name, value) {
+/** @param {AcrH3Qpack__QpackTable} tb @param {string} name @param {string} value @returns {(AcrH3Qpack__QpackTable | null)} */
+function acr_h3_qpack__qpackTableInsert(tb, name, value) {
+  return acr_h3_qpack__qpackTableInsertX(tb, name, value, true);
+}
+
+/** qpack-table-insert maintaining the encoder-only reverse maps when idx (decoder-side inserts skip them). */
+// local
+/** @param {AcrH3Qpack__QpackTable} t @param {string} name @param {string} value @param {boolean} idx @returns {(AcrH3Qpack__QpackTable | null)} */
+function acr_h3_qpack__qpackTableInsertX(t, name, value, idx) {
   if ((!al_truthy(acr_h3_qpack__tableConsistentP(t)))) {
     return null;
   } else {
@@ -1246,21 +1722,28 @@ function acr_h3_qpack__qpackTableInsert(t, name, value) {
       return null;
     } else {
       const ic = acr_h3_qpack__qpacktableInsertCount(t);
-      const ev = acr_h3_qpack__evictLoop(acr_h3_qpack__qpacktableEntries(t), acr_h3_qpack__qpacktableSize(t), acr_h3_qpack__qpacktableDroppedCount(t), ic, al_wrap((cap - esz)));
+      const [ents, bn, bp, nsz, ndr] = acr_h3_qpack__evictLoop(acr_h3_qpack__qpacktableEntries(t), acr_h3_qpack__qpacktablerawByName(t), acr_h3_qpack__qpacktablerawByPair(t), acr_h3_qpack__qpacktableSize(t), acr_h3_qpack__qpacktableDroppedCount(t), ic, al_wrap((cap - esz)));
       const ent = acr_h3_qpack__makeQpackentry(ic, name, value, esz);
-      return acr_h3_qpack__makeQpacktable(
+      const bp1 = (
+        al_truthy(idx)
+          ? mapPut(bp, name, mapPut((bp.has(name) ? (bp.get(name) ?? null) : new Map()), value, ic))
+          : bp
+      );
+      return acr_h3_qpack__makeQpacktableraw(
         acr_h3_qpack__qpacktableMaxCap(t),
         acr_h3_qpack__qpacktablePeerMaxCap(t),
         cap,
-        al_wrap((head(tail(ev)) + esz)),
+        al_wrap((nsz + esz)),
         al_wrap((ic + 1n)),
-        tail(tail(ev)),
+        ndr,
         acr_h3_qpack__qpacktableKnownReceived(t),
         acr_h3_qpack__qpacktableMaxBlocked(t),
-        mapPut(head(ev), ic, ent),
+        mapPut(ents, ic, ent),
         acr_h3_qpack__qpacktableUnacked(t),
         acr_h3_qpack__qpacktableUnackedCount(t),
-        acr_h3_qpack__qpacktableHuff(t)
+        acr_h3_qpack__qpacktableHuff(t),
+        (al_truthy(idx) ? mapPut(bn, name, ic) : bn),
+        bp1
       );
     }
   }
@@ -1296,13 +1779,50 @@ function acr_h3_qpack__dynFindLoop(entries, abs_2, dropped, name, value, wantVal
   }
 }
 
-/** Find the newest live dynamic table entry matching name (and value when want-value), or -1. */
+/**
+ * Find the newest live dynamic table entry matching name (and value when want-value) in O(1), or -1; a table
+ * filled only by decoder-side inserts carries no reverse maps and falls back to the newest-first scan.
+ */
 /** @param {AcrH3Qpack__QpackTable} t @param {string} name @param {string} value @param {boolean} wantValue @returns {bigint} */
 function acr_h3_qpack__qpackTableFind(t, name, value, wantValue) {
   if ((!al_truthy(acr_h3_qpack__tableConsistentP(t)))) {
     return -1n;
   } else {
-    return acr_h3_qpack__dynFindLoop(acr_h3_qpack__qpacktableEntries(t), al_wrap((acr_h3_qpack__qpacktableInsertCount(t) - 1n)), acr_h3_qpack__qpacktableDroppedCount(t), name, value, wantValue);
+    const abs_2 = (((al_len(acr_h3_qpack__qpacktablerawByName(t)) === 0n) &&
+      (al_len(acr_h3_qpack__qpacktableEntries(t)) > 0n)) ? acr_h3_qpack__dynFindLoop(acr_h3_qpack__qpacktableEntries(t), al_wrap((acr_h3_qpack__qpacktableInsertCount(t) - 1n)), acr_h3_qpack__qpacktableDroppedCount(t), name, value, wantValue) : (al_truthy(wantValue) ? (() => {
+      const bp = acr_h3_qpack__qpacktablerawByPair(t);
+      if (bp.has(name)) {
+        return al_map_get_or((bp.get(name) ?? null), value, -1n);
+      } else {
+        return -1n;
+      }
+    })() : (al_truthy(else_) ? al_map_get_or(acr_h3_qpack__qpacktablerawByName(t), name, -1n) : null)));
+    if (((abs_2 >= acr_h3_qpack__qpacktableDroppedCount(t)) &&
+      (abs_2 < acr_h3_qpack__qpacktableInsertCount(t)))) {
+      return abs_2;
+    } else {
+      return -1n;
+    }
+  }
+}
+
+/** Find the newest live dynamic entry <= max-ref matching (name, value), using O(1) by-pair fast path. */
+// local
+/** @param {AcrH3Qpack__QpackTable} tbl @param {bigint} maxRef @param {string} name @param {string} value @returns {bigint} */
+function acr_h3_qpack__qpackTableFindUpto(tbl, maxRef, name, value) {
+  const dropped = acr_h3_qpack__qpacktableDroppedCount(tbl);
+  if ((maxRef < dropped)) {
+    return -1n;
+  } else {
+    const bp = acr_h3_qpack__qpacktablerawByPair(tbl);
+    const abs_2 = (bp.has(name) ? al_map_get_or((bp.get(name) ?? null), value, -1n) : -1n);
+    if ((abs_2 < dropped)) {
+      return -1n;
+    } else if ((abs_2 <= maxRef)) {
+      return abs_2;
+    } else {
+      return acr_h3_qpack__dynFindLoop(acr_h3_qpack__qpacktableEntries(tbl), maxRef, dropped, name, value, true);
+    }
   }
 }
 
@@ -1649,7 +2169,7 @@ function acr_h3_qpack__encInstNameRef(tbl, s, off, isSt) {
           if ((rv === null)) {
             return cons((al_truthy(acr_h3_qpack__strTruncatedP(s, tail(ri), 7n, valMax)) ? 1n : 2n), cons(tbl, off));
           } else {
-            const t2 = acr_h3_qpack__qpackTableInsert(tbl, nm, head(rv));
+            const t2 = acr_h3_qpack__qpackTableInsertX(tbl, nm, head(rv), null);
             if ((t2 === null)) {
               return cons(2n, cons(tbl, off));
             } else {
@@ -1683,7 +2203,7 @@ function acr_h3_qpack__encInstLitName(tbl, s, off) {
         if ((rv === null)) {
           return cons((al_truthy(acr_h3_qpack__strTruncatedP(s, tail(rn), 7n, valMax)) ? 1n : 2n), cons(tbl, off));
         } else {
-          const t2 = acr_h3_qpack__qpackTableInsert(tbl, head(rn), head(rv));
+          const t2 = acr_h3_qpack__qpackTableInsertX(tbl, head(rn), head(rv), null);
           if ((t2 === null)) {
             return cons(2n, cons(tbl, off));
           } else {
@@ -1742,7 +2262,7 @@ function acr_h3_qpack__encInstStep(tbl, s, off) {
       if ((e === null)) {
         return cons(2n, cons(tbl, off));
       } else {
-        const t2 = acr_h3_qpack__qpackTableInsert(tbl, acr_h3_qpack__qpackentryName(e), acr_h3_qpack__qpackentryValue(e));
+        const t2 = acr_h3_qpack__qpackTableInsertX(tbl, acr_h3_qpack__qpackentryName(e), acr_h3_qpack__qpackentryValue(e), null);
         if ((t2 === null)) {
           return cons(2n, cons(tbl, off));
         } else {
@@ -1815,10 +2335,7 @@ function acr_h3_qpack__decStreamLoop(tbl, buf, off) {
           })();
           const kr = acr_h3_qpack__qpacktableKnownReceived(tbl);
           const kr2 = ((acr_h3_qpack__qpacksecrefRic(ref) > kr) ? acr_h3_qpack__qpacksecrefRic(ref) : kr);
-          const tbl2 = acr_h3_qpack__qpacktableWithUnackedCount(
-            acr_h3_qpack__qpacktableWithKnownReceived(acr_h3_qpack__qpacktableWithUnacked(tbl, ua2), kr2),
-            uc2
-          );
+          const tbl2 = acr_h3_qpack__qpacktableWithUnackedCount(acr_h3_qpack__qpacktableWithKnownReceived(acr_h3_qpack__qpacktableWithUnacked(tbl, ua2), kr2), uc2);
           return acr_h3_qpack__decStreamLoop(tbl2, buf, tail(r));
         }
       }
@@ -1840,10 +2357,7 @@ function acr_h3_qpack__decStreamLoop(tbl, buf, off) {
             ? (() => {
               const dropN = al_len((ua.get(sid) ?? null));
               const uc2 = al_wrap((acr_h3_qpack__qpacktableUnackedCount(tbl) - dropN));
-              return acr_h3_qpack__qpacktableWithUnackedCount(
-                acr_h3_qpack__qpacktableWithUnacked(tbl, mapDel(ua, sid)),
-                ((uc2 < 0n) ? 0n : uc2)
-              );
+              return acr_h3_qpack__qpacktableWithUnackedCount(acr_h3_qpack__qpacktableWithUnacked(tbl, mapDel(ua, sid)), ((uc2 < 0n) ? 0n : uc2));
             })()
             : tbl
         );
@@ -1861,10 +2375,7 @@ function acr_h3_qpack__decStreamLoop(tbl, buf, off) {
         (head(r) > al_wrap((acr_h3_qpack__qpacktableInsertCount(tbl) - acr_h3_qpack__qpacktableKnownReceived(tbl)))))) {
         return acr_h3_qpack__makeQpackstreamres(tbl, "", 514n);
       } else {
-        return acr_h3_qpack__decStreamLoop(acr_h3_qpack__qpacktableWithKnownReceived(
-          tbl,
-          al_wrap((acr_h3_qpack__qpacktableKnownReceived(tbl) + head(r)))
-        ), buf, tail(r));
+        return acr_h3_qpack__decStreamLoop(acr_h3_qpack__qpacktableWithKnownReceived(tbl, al_wrap((acr_h3_qpack__qpacktableKnownReceived(tbl) + head(r)))), buf, tail(r));
       }
     }
   }
@@ -2198,7 +2709,7 @@ function acr_h3_qpack__encFieldDyn(tbl, base, name, value, useHuff, canBlock, ma
           ? al_wrap((acr_h3_qpack__qpacktableInsertCount(tbl) - 1n))
           : al_wrap((acr_h3_qpack__qpacktableKnownReceived(tbl) - 1n))
       );
-      const dexact = acr_h3_qpack__dynFindLoop(acr_h3_qpack__qpacktableEntries(tbl), maxRef, acr_h3_qpack__qpacktableDroppedCount(tbl), name, value, true);
+      const dexact = acr_h3_qpack__qpackTableFindUpto(tbl, maxRef, name, value);
       if ((dexact >= 0n)) {
         const line = (
           (dexact < base)
@@ -2268,13 +2779,7 @@ function acr_h3_qpack__encFieldsDynLoop(tbl, sid, base, fs, useHuff, canBlock, i
         : (() => {
           const ua = acr_h3_qpack__qpacktableUnacked(tbl);
           const prev = (ua.has(sid) ? (ua.get(sid) ?? null) : null);
-          return acr_h3_qpack__qpacktableWithUnackedCount(
-            acr_h3_qpack__qpacktableWithUnacked(
-              tbl,
-              mapPut(ua, sid, append(prev, [acr_h3_qpack__makeQpacksecref(ric, minAbs)]))
-            ),
-            al_wrap((acr_h3_qpack__qpacktableUnackedCount(tbl) + 1n))
-          );
+          return acr_h3_qpack__qpacktableWithUnackedCount(acr_h3_qpack__qpacktableWithUnacked(tbl, mapPut(ua, sid, append(prev, [acr_h3_qpack__makeQpacksecref(ric, minAbs)]))), al_wrap((acr_h3_qpack__qpacktableUnackedCount(tbl) + 1n)));
         })()
     );
     return acr_h3_qpack__makeQpackencres(

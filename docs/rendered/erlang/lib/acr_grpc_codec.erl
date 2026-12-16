@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 76 fns, 3 structs | 0 effectful]
+% [Alien pure view (erlang) | 90 fns, 6 structs | 0 effectful]
 -module(acr_grpc_codec).
--export([imin/2, ms_until/2, u32_be/1, u16_be/1, rd_u16/2, rd_u32/2, starts_with/2, ends_with/2, grpc_pct_encode/1, grpc_pct_decode/1, grpc_base64_encode/1, grpc_base64_decode/1, parse_digits/4, grpc_parse_timeout/1, grpc_format_timeout/1, grpc_http_status_to_code/1, md_to_wire/3, grpc_binary_metadata_values/2, md_decode/1, pairs_to_map/2, grpc_content_type_p/1, gs_flood_new/0, gs_flood_ctl/1, gs_flood_open/1, gs_flood_reset/1, gs_hdr_clen/1, make_gsreqhdrs_err/3, gs_parse_hdrs/5, gs_req_hdrs/1, gs_hpack_decode/7, strip_headers/2, strip_data/2, chunks_len/2, header_frames/7, status_pairs/3, resp_pairs/0, call_headers/2, parse_status/1, grpc_path_ok/1, grpc_settings_has_iws_p/3, grpc_parse_settings/6]).
+-export([imin/2, ms_until/2, u32_be/1, u16_be/1, rd_u16/2, rd_u32/2, starts_with/2, ends_with/2, grpc_pct_encode/1, grpc_pct_decode/1, grpc_base64_encode/1, grpc_base64_decode/1, parse_digits/4, grpc_parse_timeout/1, grpc_format_timeout/1, grpc_http_status_to_code/1, md_to_wire/3, grpc_binary_metadata_values/2, md_decode/1, pairs_to_map/2, grpc_content_type_p/1, gs_flood_new/0, gs_flood_ctl/1, gs_flood_open/1, gs_flood_reset/1, gs_hdr_clen/1, make_gsreqhdrs_err/3, gs_parse_hdrs/5, gs_req_hdrs/1, gs_hpack_decode/7, strip_headers/2, strip_data/2, chunks_len/2, header_frames/7, status_pairs/3, resp_pairs/0, call_headers/2, parse_status/1, grpc_path_ok/1, grpc_settings_has_iws_p/3, grpc_parse_settings/6, dl_empty_p/1, dl_top_at/1, dl_top_sid/1, dl_push/3, dl_pop/1, gs_idx_empty/0, gs_idx_with_dl/3, gs_idx_pop/1, gs_idx_drop/4, gs_idx_put/9]).
 
 %% Validated request header block: err is "" when well-formed.
 -record(gsreqhdrs, {err, pseudo, headers}).
@@ -10,6 +10,15 @@
 
 %% Summary of one validated RFC 9113 SETTINGS frame applied in O(K + M) instead of O(K * M).
 -record(grpcsettings, {err, has_ht, ht, min_ht, iw, mf, ms}).
+
+%% Spine frame pushed during tail-recursive leftist merge so stack usage stays O(1).
+-record(dlframe, {at, sid, l}).
+
+%% Per-connection O(1) stream index: lazy deadline min-heap, live busy-handler count, and pending-output stream set.
+-record(gsstreamidx, {dl, dl_n, busy, out_sids}).
+
+%% Persistent leftist min-heap ordered by (at-ns, sid) for O(1) earliest-deadline peek.
+%% -type dlheap() :: {dltip} | {dlnode, integer(), integer(), integer(), dlheap(), dlheap()}.
 
 % module acr_grpc_codec
 
@@ -1256,6 +1265,215 @@ grpc_parse_settings(P, OldIw, MaxWin, OldMf, OldMs, FromServer) ->
         true -> make_grpcsettings(6, nil, 0, 0, OldIw, OldMf, OldMs);
         false -> parse_settings_go(P, 0, N, OldIw, MaxWin, FromServer, nil, 0, 0, OldIw, OldMf, OldMs)
     end.
+
+make_dlframe(At, Sid, L) -> #dlframe{at = At, sid = Sid, l = L}.
+dlframe_p(X) -> is_record(X, dlframe).
+dlframe_at(#dlframe{at = Val}) -> Val.
+dlframe_with_at(Rec, Val) -> Rec#dlframe{at = Val}.
+dlframe_sid(#dlframe{sid = Val}) -> Val.
+dlframe_with_sid(Rec, Val) -> Rec#dlframe{sid = Val}.
+dlframe_l(#dlframe{l = Val}) -> Val.
+dlframe_with_l(Rec, Val) -> Rec#dlframe{l = Val}.
+
+%% Right-spine rank of a leftist heap node (0 for empty).
+% local
+% -spec dl_rank(dlheap()) -> integer().
+dl_rank(H) ->
+    case H of
+        {dlnode, _, _, R, _, _} -> R;
+        _ -> 0
+    end.
+
+%% Build a leftist heap node preserving rank(left) >= rank(right).
+% local
+% -spec dl_mk(integer(), integer(), dlheap(), dlheap()) -> dlheap().
+dl_mk(At, Sid, A, B) ->
+    Ra = dl_rank(A),
+    Rb = dl_rank(B),
+    case (Ra >= Rb) of
+        true -> {dlnode, At, Sid, al_wrap((Rb + 1)), A, B};
+        false -> {dlnode, At, Sid, al_wrap((Ra + 1)), B, A}
+    end.
+
+%% Rebuild merged spine bottom-up in O(1) stack.
+% local
+% -spec dl_unwind(list(dlframe()), dlheap()) -> dlheap().
+dl_unwind(Fs, Acc) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> Acc;
+        false ->
+            F = al_car(Fs),
+            dl_unwind(al_cdr(Fs), dl_mk(dlframe_at(F), dlframe_sid(F), dlframe_l(F), Acc))
+    end.
+
+%% Strictly self-tail-recursive leftist heap merge ordered by ascending (at, sid).
+% local
+% -spec dl_merge_go(dlheap(), dlheap(), list(dlframe())) -> dlheap().
+dl_merge_go(A, B, Fs) ->
+    case A of
+        {dltip} -> dl_unwind(Fs, B);
+        {dlnode, Aa, As, _, Al, Ar} -> case B of
+            {dltip} -> dl_unwind(Fs, A);
+            {dlnode, Ba, Bs, _, Bl, Br} -> case ((Aa < Ba) orelse ((Aa =:= Ba) andalso (As =< Bs))) of
+                true -> dl_merge_go(Ar, B, al_cons(make_dlframe(Aa, As, Al), Fs));
+                false -> dl_merge_go(A, Br, al_cons(make_dlframe(Ba, Bs, Bl), Fs))
+            end;
+            _ -> nil
+        end;
+        _ -> nil
+    end.
+
+%% True when deadline heap h is empty.
+% -spec dl_empty_p(dlheap()) -> boolean().
+dl_empty_p(H) ->
+    case H of
+        {dltip} -> true;
+        _ -> nil
+    end.
+
+%% Earliest deadline timestamp at the root of h (0 when empty).
+% -spec dl_top_at(dlheap()) -> integer().
+dl_top_at(H) ->
+    case H of
+        {dlnode, At, _, _, _, _} -> At;
+        _ -> 0
+    end.
+
+%% Stream id of the earliest deadline entry at the root of h (0 when empty).
+% -spec dl_top_sid(dlheap()) -> integer().
+dl_top_sid(H) ->
+    case H of
+        {dlnode, _, Sid, _, _, _} -> Sid;
+        _ -> 0
+    end.
+
+%% Push (at, sid) into the persistent deadline min-heap in O(log S).
+% -spec dl_push(dlheap(), integer(), integer()) -> dlheap().
+dl_push(H, At, Sid) ->
+    dl_merge_go(H, {dlnode, At, Sid, 1, {dltip}, {dltip}}, nil).
+
+%% Drop the minimum entry from the persistent deadline min-heap in O(log S).
+% -spec dl_pop(dlheap()) -> dlheap().
+dl_pop(H) ->
+    case H of
+        {dlnode, _, _, _, L, R} -> dl_merge_go(L, R, nil);
+        _ -> H
+    end.
+
+make_gsstreamidx(Dl, DlN, Busy, OutSids) -> #gsstreamidx{dl = Dl, dl_n = DlN, busy = Busy, out_sids = OutSids}.
+gsstreamidx_p(X) -> is_record(X, gsstreamidx).
+gsstreamidx_dl(#gsstreamidx{dl = Val}) -> Val.
+gsstreamidx_with_dl(Rec, Val) -> Rec#gsstreamidx{dl = Val}.
+gsstreamidx_dl_n(#gsstreamidx{dl_n = Val}) -> Val.
+gsstreamidx_with_dl_n(Rec, Val) -> Rec#gsstreamidx{dl_n = Val}.
+gsstreamidx_busy(#gsstreamidx{busy = Val}) -> Val.
+gsstreamidx_with_busy(Rec, Val) -> Rec#gsstreamidx{busy = Val}.
+gsstreamidx_out_sids(#gsstreamidx{out_sids = Val}) -> Val.
+gsstreamidx_with_out_sids(Rec, Val) -> Rec#gsstreamidx{out_sids = Val}.
+
+%% Empty stream index for a fresh gRPC server connection.
+% -spec gs_idx_empty() -> gsstreamidx().
+gs_idx_empty() ->
+    make_gsstreamidx({dltip}, 0, 0, #{}).
+
+%% Replace the deadline heap and entry count while keeping busy count and pending-output set.
+% -spec gs_idx_with_dl(gsstreamidx(), dlheap(), integer()) -> gsstreamidx().
+gs_idx_with_dl(Ix, H, N) ->
+    make_gsstreamidx(H, N, gsstreamidx_busy(Ix), gsstreamidx_out_sids(Ix)).
+
+%% Pop one entry from the deadline heap of ix.
+% -spec gs_idx_pop(gsstreamidx()) -> gsstreamidx().
+gs_idx_pop(Ix) ->
+    N1 = al_wrap((gsstreamidx_dl_n(Ix) - 1)),
+    make_gsstreamidx(
+        dl_pop(gsstreamidx_dl(Ix)),
+        case (N1 < 0) of
+            true -> 0;
+            false -> N1
+        end,
+        gsstreamidx_busy(Ix),
+        gsstreamidx_out_sids(Ix)
+    ).
+
+%% Update stream index when removing sid (resets lazy deadline heap when last stream closes).
+% -spec gs_idx_drop(gsstreamidx(), integer(), boolean(), boolean()) -> gsstreamidx().
+gs_idx_drop(Ix, Sid, WasBusy, NowEmpty) ->
+    B1 = case al_truthy(WasBusy) of
+        true -> al_wrap((gsstreamidx_busy(Ix) - 1));
+        false -> gsstreamidx_busy(Ix)
+    end,
+    Os0 = gsstreamidx_out_sids(Ix),
+    Os1 = case maps:is_key(Sid, Os0) of
+        true -> maps:remove(Sid, Os0);
+        false -> Os0
+    end,
+    make_gsstreamidx(
+        case al_truthy(NowEmpty) of
+            true -> {dltip};
+            false -> gsstreamidx_dl(Ix)
+        end,
+        case al_truthy(NowEmpty) of
+            true -> 0;
+            false -> gsstreamidx_dl_n(Ix)
+        end,
+        case (B1 < 0) of
+            true -> 0;
+            false -> B1
+        end,
+        Os1
+    ).
+
+%% Update stream index on stream insert/mutation with O(1) busy/out tracking and O(log S) deadline push.
+% -spec gs_idx_put(gsstreamidx(), integer(), boolean(), boolean(), boolean(), boolean(), integer(), boolean(), integer()) -> gsstreamidx().
+gs_idx_put(Ix, Sid, OldBusy, NewBusy, NewOut, AddD, D, AddA, A) ->
+    B1 = al_wrap((gsstreamidx_busy(Ix) + case al_truthy(NewBusy) of
+    true -> case al_truthy(OldBusy) of
+        true -> 0;
+        false -> 1
+    end;
+    false -> case al_truthy(OldBusy) of
+        true -> -1;
+        false -> 0
+    end
+end)),
+    Os0 = gsstreamidx_out_sids(Ix),
+    Os1 = case al_truthy(NewOut) of
+        true -> case maps:is_key(Sid, Os0) of
+            true -> Os0;
+            false -> al_put(Os0, Sid, true)
+        end;
+        false -> case maps:is_key(Sid, Os0) of
+            true -> maps:remove(Sid, Os0);
+            false -> Os0
+        end
+    end,
+    H0 = gsstreamidx_dl(Ix),
+    N0 = gsstreamidx_dl_n(Ix),
+    H1 = case al_truthy(AddD) of
+        true -> dl_push(H0, D, Sid);
+        false -> H0
+    end,
+    N1 = case al_truthy(AddD) of
+        true -> al_wrap((N0 + 1));
+        false -> N0
+    end,
+    H2 = case al_truthy(AddA) of
+        true -> dl_push(H1, A, Sid);
+        false -> H1
+    end,
+    N2 = case al_truthy(AddA) of
+        true -> al_wrap((N1 + 1));
+        false -> N1
+    end,
+    make_gsstreamidx(
+        H2,
+        N2,
+        case (B1 < 0) of
+            true -> 0;
+            false -> B1
+        end,
+        Os1
+    ).
 
 %% Alien semantics helpers
 

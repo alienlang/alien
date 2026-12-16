@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 16 fns, 2 structs | 0 effectful]
+// [Alien pure view (cpp) | 15 fns, 1 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -245,6 +245,13 @@ template <typename C, typename I> inline auto al_at(const C& c, const I& idx) {
     return c[static_cast<std::size_t>(k)];
   } else { (void)c; (void)raw; return AlVal{}; }
 }
+template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { std::tuple_size<D>::value; }) {
+    if constexpr (I < std::tuple_size_v<D>) return std::get<I>(c);
+    else return AlVal{};
+  } else { return al_at(c, static_cast<int64_t>(I)); }
+}
 template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }
 inline std::vector<int64_t> al_i64_vec_make(int64_t n, int64_t v) { return std::vector<int64_t>(static_cast<std::size_t>(n > 0 ? n : 0), v); }
 template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& idx, const V& v) {
@@ -293,18 +300,6 @@ struct HuffTable {
 
 [[nodiscard]] inline HuffTable make_hufftable(std::vector<int64_t> codes, std::vector<int64_t> lens, std::vector<int64_t> left, std::vector<int64_t> right, std::vector<int64_t> syms) {
   return HuffTable{std::move(codes), std::move(lens), std::move(left), std::move(right), std::move(syms)};
-}
-
-/// Mutable-style accumulator record passed while building the 520-node Huffman decode trie.
-struct HuffTrieAcc {
-  std::vector<int64_t> left;
-  std::vector<int64_t> right;
-  std::vector<int64_t> syms;
-  int64_t alloc;
-};
-
-[[nodiscard]] inline HuffTrieAcc make_hufftrieacc(std::vector<int64_t> left, std::vector<int64_t> right, std::vector<int64_t> syms, int64_t alloc) {
-  return HuffTrieAcc{std::move(left), std::move(right), std::move(syms), std::move(alloc)};
 }
 
 /// Return the 257-element RFC 7541 Appendix B Huffman code bit-length vector (0..255 + EOS=256).
@@ -583,85 +578,114 @@ struct HuffTrieAcc {
   return al_bytes_u32(swap_u32(w));
 }
 
-/// Count how many Huffman symbols occupy each bit length 1..30.
+/// Count how many Huffman symbols occupy each bit length 1..30 in place.
 // local
+// !unique: counts: !i64-vec
 [[nodiscard]] std::vector<int64_t> huff_count_lens(std::vector<int64_t> lens, int64_t i, std::vector<int64_t> counts) {
   if (i >= int64_t{257}) {
     return counts;
   } else {
     const auto bl = al_at(lens, i);
-    const auto c1 = al_vec_set(counts, bl, al_fx_add(al_vec_ref(counts, bl), int64_t{1}));
+    const std::vector<int64_t> c1 = al_vec_set(counts, bl, al_fx_add(al_vec_ref(counts, bl), int64_t{1})); // !unique
     return huff_count_lens(lens, al_fx_add(i, int64_t{1}), c1);
   }
 }
 
-/// Compute the starting canonical Huffman codeword for each bit length 1..30.
+/// Compute the starting canonical Huffman codeword for each bit length 1..30 in place.
 // local
-[[nodiscard]] std::vector<int64_t> huff_next_codes(std::vector<int64_t> counts, int64_t bl, int64_t code, std::vector<int64_t> next_c) {
+// !unique: next_c: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> huff_next_codes(const std::vector<int64_t>& counts, int64_t bl, int64_t code, std::vector<int64_t> next_c) {
   if (bl > int64_t{30}) {
     return next_c;
   } else {
     const auto nc = al_shl(al_fx_add(code, al_vec_ref(counts, al_fx_sub(bl, int64_t{1}))), int64_t{1});
-    const auto next_c1 = al_vec_set(next_c, bl, nc);
+    const std::vector<int64_t> next_c1 = al_vec_set(next_c, bl, nc); // !unique
     return huff_next_codes(counts, al_fx_add(bl, int64_t{1}), nc, next_c1);
   }
 }
 
-/// Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order.
+/// Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order in place.
 // local
+// !unique: next_c: !i64-vec, codes: !i64-vec
 [[nodiscard]] std::vector<int64_t> huff_assign_codes(std::vector<int64_t> lens, std::vector<int64_t> next_c, int64_t i, std::vector<int64_t> codes) {
   if (i >= int64_t{257}) {
     return codes;
   } else {
     const auto bl = al_at(lens, i);
     const auto c = al_vec_ref(next_c, bl);
-    const auto codes1 = al_vec_set(codes, i, c);
-    const auto next_c1 = al_vec_set(next_c, bl, al_fx_add(c, int64_t{1}));
+    const std::vector<int64_t> codes1 = al_vec_set(codes, i, c); // !unique
+    const std::vector<int64_t> next_c1 = al_vec_set(next_c, bl, al_fx_add(c, int64_t{1})); // !unique
     return huff_assign_codes(lens, next_c1, al_fx_add(i, int64_t{1}), codes1);
   }
 }
 
-/// Insert one symbol codeword into the binary Huffman decode trie.
+/// Populate the 520-node binary decode trie in place across all 257 RFC 7541 symbols (self-tail, zero COW).
 // local
-[[nodiscard]] HuffTrieAcc huff_trie_insert_bits(std::vector<int64_t> left, std::vector<int64_t> right, std::vector<int64_t> syms, int64_t node, int64_t code, int64_t bit_idx, int64_t sym, int64_t alloc) {
-  if (bit_idx < int64_t{0}) {
-    return make_hufftrieacc(left, right, al_vec_set(syms, node, sym), alloc);
+// !unique: left: !i64-vec, right: !i64-vec, syms: !i64-vec
+[[nodiscard]] HuffTable huff_trie_build(std::vector<int64_t> codes, std::vector<int64_t> lens, std::vector<int64_t> left, std::vector<int64_t> right, std::vector<int64_t> syms, int64_t i, int64_t node, int64_t code, int64_t bit_idx, int64_t alloc) {
+  if (i >= int64_t{257}) {
+    return make_hufftable(codes, lens, left, right, syms);
+  } else if (bit_idx < int64_t{0}) {
+    const std::vector<int64_t> syms1 = al_vec_set(syms, node, i); // !unique
+    const auto ni = al_fx_add(i, int64_t{1});
+    if (ni >= int64_t{257}) {
+      return make_hufftable(codes, lens, left, right, syms1);
+    } else {
+      return huff_trie_build(
+        codes,
+        lens,
+        left,
+        right,
+        syms1,
+        ni,
+        int64_t{0},
+        al_vec_ref(codes, ni),
+        al_fx_sub(al_at(lens, ni), int64_t{1}),
+        alloc
+      );
+    }
   } else {
     const auto b = (al_shr(code, bit_idx) & int64_t{1});
     const auto child = al_if((b == int64_t{0}), [&]() { return al_vec_ref(left, node); }, [&]() { return al_vec_ref(right, node); });
     if (child >= int64_t{0}) {
-      return huff_trie_insert_bits(
+      return huff_trie_build(
+        codes,
+        lens,
         left,
         right,
         syms,
+        i,
         child,
         code,
         al_fx_sub(bit_idx, int64_t{1}),
-        sym,
         alloc
       );
     } else {
       const auto nn = alloc;
       if (b == int64_t{0}) {
-        return huff_trie_insert_bits(
+        return huff_trie_build(
+          codes,
+          lens,
           al_vec_set(left, node, nn),
           right,
           syms,
+          i,
           nn,
           code,
           al_fx_sub(bit_idx, int64_t{1}),
-          sym,
           al_fx_add(alloc, int64_t{1})
         );
       } else {
-        return huff_trie_insert_bits(
+        return huff_trie_build(
+          codes,
+          lens,
           left,
           al_vec_set(right, node, nn),
           syms,
+          i,
           nn,
           code,
           al_fx_sub(bit_idx, int64_t{1}),
-          sym,
           al_fx_add(alloc, int64_t{1})
         );
       }
@@ -669,55 +693,29 @@ struct HuffTrieAcc {
   }
 }
 
-/// Populate the binary decode trie for all 257 RFC 7541 Appendix B symbols.
-// local
-[[nodiscard]] HuffTrieAcc huff_trie_build(std::vector<int64_t> codes, std::vector<int64_t> lens, std::vector<int64_t> left, std::vector<int64_t> right, std::vector<int64_t> syms, int64_t i, int64_t alloc) {
-  if (i >= int64_t{257}) {
-    return make_hufftrieacc(left, right, syms, alloc);
-  } else {
-    const auto acc1 = huff_trie_insert_bits(
-      left,
-      right,
-      syms,
-      int64_t{0},
-      al_vec_ref(codes, i),
-      al_fx_sub(al_at(lens, i), int64_t{1}),
-      i,
-      alloc
-    );
-    return huff_trie_build(
-      codes,
-      lens,
-      acc1.left,
-      acc1.right,
-      acc1.syms,
-      al_fx_add(i, int64_t{1}),
-      acc1.alloc
-    );
-  }
-}
-
-/// Build the complete RFC 7541 Appendix B Huffman encode/decode table.
+/// Build the complete RFC 7541 Appendix B Huffman encode/decode table with zero intermediate COW copies.
 [[nodiscard]] HuffTable acr_huff_build_table() {
   const auto lens = huff_bitlens_vec();
   const auto counts = huff_count_lens(lens, int64_t{0}, al_i64_vec_make(int64_t{32}, int64_t{0}));
-  const auto next_c = huff_next_codes(
+  const std::vector<int64_t> next_c = huff_next_codes(
     counts,
     int64_t{1},
     int64_t{0},
     al_i64_vec_make(int64_t{32}, int64_t{0})
-  );
+  ); // !unique
   const auto codes = huff_assign_codes(lens, next_c, int64_t{0}, al_i64_vec_make(int64_t{257}, int64_t{0}));
-  const auto tacc = huff_trie_build(
+  return huff_trie_build(
     codes,
     lens,
     al_i64_vec_make(int64_t{520}, int64_t{-1}),
     al_i64_vec_make(int64_t{520}, int64_t{-1}),
     al_i64_vec_make(int64_t{520}, int64_t{-1}),
     int64_t{0},
+    int64_t{0},
+    al_at_c<0>(codes),
+    al_fx_sub(al_at_c<0>(lens), int64_t{1}),
     int64_t{1}
   );
-  return make_hufftable(codes, lens, tacc.left, tacc.right, tacc.syms);
 }
 
 /// Encode raw bytes into RFC 7541 Appendix B Huffman bits using a single !strbuf (self-tail-recursive for O(1)

@@ -99,21 +99,30 @@
           ((f64= (f64 (f64->int ax)) ax) (values (f64->int ax) k))
           (t (decompose (f64* ax 2.0) (fx- k 1)))))
 
-  ;; 10^k as an exact integer.
+  ;; Binary exponentiation loop: acc * b^k in O(log k).
+  (def- pow-bin ((k i64) (b int) (acc int)) -> int
+    (cond
+      ((fx<= k 0) acc)
+      ((fx= (fxand k 1) 1) (pow-bin (fxshr k 1) (* b b) (* acc b)))
+      (t (pow-bin (fxshr k 1) (* b b) acc))))
+
+  ;; acc * 10^k as an exact integer in O(log k).
   (def- pow10 ((k i64) (acc int)) -> int
-    (if (fx<= k 0) acc (pow10 (fx- k 1) (* acc 10))))
+    (pow-bin k 10 acc))
 
-  ;; 2^k as an exact integer.
+  ;; acc * 2^k as an exact integer in O(log k).
   (def- pow2 ((k i64) (acc int)) -> int
-    (if (fx<= k 0) acc (pow2 (fx- k 1) (* acc 2))))
+    (pow-bin k 2 acc))
 
-  ;; Smallest t >= 1 with num * 10^t >= den (num < den).
-  (def- below-one-exp ((num int) (den int) (t1 i64)) -> i64
-    (if (>= (* num 10) den) t1 (below-one-exp (* num 10) den (fx+ t1 1))))
+  ;; Smallest t >= 1 with num * 10^t >= den (0 < num < den) in O(log t) via digit-length estimate.
+  (def- below-one-exp ((num int) (den int)) -> i64
+    (let* ((d (fx- (len (str den)) (len (str num))))
+           (e0 (if (fx> d 1) d 1)))
+      (if (>= (* num (pow10 e0 1)) den) e0 (fx+ e0 1))))
 
   ;; Decimal exponent E of num/den (10^E <= num/den < 10^(E+1)).
   (def- dec-exponent ((num int) (den int)) -> i64
-    (if (>= num den) (fx- (len (str (/ num den))) 1) (fx- 0 (below-one-exp num den 1))))
+    (if (>= num den) (fx- (len (str (/ num den))) 1) (fx- 0 (below-one-exp num den))))
 
   ;; Fifteen significant digits of m * 2^k rounded half up, with the decimal exponent of the first digit.
   (def- round15 ((m int) (k i64)) -> (values int i64)

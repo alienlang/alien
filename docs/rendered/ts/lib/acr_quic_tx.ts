@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 80 fns, 10 structs | 11 effectful]
+// [Alien pure view (ts) | 82 fns, 10 structs | 12 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -151,18 +151,39 @@ export namespace acr_quic_tx {
     }
   }
 
-  /** Non-blocking drain of up to n additional ready UDP datagrams on a GRO socket. */
+  /** Prepend elements of xs onto rev in reverse order in O(|xs|). */
+  // local
+  function groRevOnto(xs: readonly [string, [string, readonly bigint[]]][], rev: readonly [string, [string, readonly bigint[]]][]): readonly [string, [string, readonly bigint[]]][] {
+    if ((xs === null)) {
+      return rev;
+    } else {
+      return groRevOnto(tail(xs), cons(head(xs), rev));
+    }
+  }
+
+  /** Tail-recursive O(N) GRO drain loop accumulating batches in reverse order. */
+  // local
+  /** @caps !io */
+  function groDrainRev(fd: bigint, n: bigint, rev: readonly [string, [string, readonly bigint[]]][]): readonly [string, [string, readonly bigint[]]][] {
+    if ((n <= 0n)) {
+      return reverse(rev);
+    } else {
+      const more = net.acrUdpRecvGro(fd, 65535n, 0n);
+      if ((more === null)) {
+        return reverse(rev);
+      } else {
+        return groDrainRev(fd, al_wrap((n - 1n)), groRevOnto(more, rev));
+      }
+    }
+  }
+
+  /** Non-blocking drain of up to n additional ready UDP datagrams on a GRO socket in O(N). */
   /** @caps !io */
   export function groDrain(fd: bigint, n: bigint, acc: readonly [string, [string, readonly bigint[]]][]): readonly [string, [string, readonly bigint[]]][] {
     if ((n <= 0n)) {
       return acc;
     } else {
-      const more = net.acrUdpRecvGro(fd, 65535n, 0n);
-      if ((more === null)) {
-        return acc;
-      } else {
-        return groDrain(fd, al_wrap((n - 1n)), append(acc, more));
-      }
+      return groDrainRev(fd, n, reverse(acc));
     }
   }
 

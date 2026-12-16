@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 231 fns, 26 structs | 134 effectful]
+// [Alien pure view (cpp) | 236 fns, 26 structs | 137 effectful]
 // effects: spawn=9
 
 #include <any>
@@ -285,6 +285,12 @@ template <typename A, typename B> inline auto al_fx_div(const A& a, const B& b) 
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
     return al_fx_wrap(static_cast<uint64_t>(al_div(a, b)));
   } else { return al_div(a, b); }
+}
+template <typename A, typename B> inline auto al_shl(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) << (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL));
+  } else { (void)a; (void)b; return AlVal{}; }
 }
 template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
@@ -1010,10 +1016,11 @@ struct GsConn {
   std::unordered_map<AlPid<GsWatchMsg>, int64_t> watchers;
   std::vector<AlPid<GsWatchMsg>> idle;
   gc::Gsflood flood;
+  gc::Gsstreamidx idx;
 };
 
-[[nodiscard]] inline GsConn make_gsconn(h2::H2transport tr, h2::Hpackctx dec, h2::Hpackctx enc, std::unordered_map<int64_t, GsStream> streams, int64_t last_sid, int64_t cont_sid, std::vector<std::string> cont_chunks, bool cont_es, int64_t conn_recv_win, int64_t conn_unacked, int64_t conn_send_win, int64_t peer_init_win, int64_t peer_max_frame, bool got_settings, bool goaway_in, std::vector<std::string> wbuf, int64_t wbytes, GsDisp routes_dispatch, std::unordered_map<std::string, int64_t> routes_paths, GrpcServerOpts opts, std::string peer_cert, int64_t preface_until, int64_t cont_at, int64_t progress_at, int64_t activity, int64_t rx_progress, int64_t buf_bytes, std::unordered_map<AlPid<GsWatchMsg>, int64_t> watchers, std::vector<AlPid<GsWatchMsg>> idle, gc::Gsflood flood) {
-  return GsConn{std::move(tr), std::move(dec), std::move(enc), std::move(streams), std::move(last_sid), std::move(cont_sid), std::move(cont_chunks), std::move(cont_es), std::move(conn_recv_win), std::move(conn_unacked), std::move(conn_send_win), std::move(peer_init_win), std::move(peer_max_frame), std::move(got_settings), std::move(goaway_in), std::move(wbuf), std::move(wbytes), std::move(routes_dispatch), std::move(routes_paths), std::move(opts), std::move(peer_cert), std::move(preface_until), std::move(cont_at), std::move(progress_at), std::move(activity), std::move(rx_progress), std::move(buf_bytes), std::move(watchers), std::move(idle), std::move(flood)};
+[[nodiscard]] inline GsConn make_gsconn(h2::H2transport tr, h2::Hpackctx dec, h2::Hpackctx enc, std::unordered_map<int64_t, GsStream> streams, int64_t last_sid, int64_t cont_sid, std::vector<std::string> cont_chunks, bool cont_es, int64_t conn_recv_win, int64_t conn_unacked, int64_t conn_send_win, int64_t peer_init_win, int64_t peer_max_frame, bool got_settings, bool goaway_in, std::vector<std::string> wbuf, int64_t wbytes, GsDisp routes_dispatch, std::unordered_map<std::string, int64_t> routes_paths, GrpcServerOpts opts, std::string peer_cert, int64_t preface_until, int64_t cont_at, int64_t progress_at, int64_t activity, int64_t rx_progress, int64_t buf_bytes, std::unordered_map<AlPid<GsWatchMsg>, int64_t> watchers, std::vector<AlPid<GsWatchMsg>> idle, gc::Gsflood flood, gc::Gsstreamidx idx) {
+  return GsConn{std::move(tr), std::move(dec), std::move(enc), std::move(streams), std::move(last_sid), std::move(cont_sid), std::move(cont_chunks), std::move(cont_es), std::move(conn_recv_win), std::move(conn_unacked), std::move(conn_send_win), std::move(peer_init_win), std::move(peer_max_frame), std::move(got_settings), std::move(goaway_in), std::move(wbuf), std::move(wbytes), std::move(routes_dispatch), std::move(routes_paths), std::move(opts), std::move(peer_cert), std::move(preface_until), std::move(cont_at), std::move(progress_at), std::move(activity), std::move(rx_progress), std::move(buf_bytes), std::move(watchers), std::move(idle), std::move(flood), std::move(idx)};
 }
 
 /// Result of applying a SETTINGS payload: err is 0 or an HTTP/2 error code.
@@ -1083,6 +1090,8 @@ struct GsMgr;
 [[nodiscard]] bool gs_shutdown(GsConn st);
 [[nodiscard]] bool gs_stop_idle(std::vector<AlPid<GsWatchMsg>> ws);
 [[nodiscard]] std::optional<GsConn> gs_fatal(GsConn st, int64_t code, std::string detail);
+[[nodiscard]] int64_t gs_idle_ns(GsConn st);
+[[nodiscard]] bool gs_awaiting_p(GsStream s);
 [[nodiscard]] std::vector<AlPid<GsWatchMsg>> gs_without(std::vector<AlPid<GsWatchMsg>> ws, AlPid<GsWatchMsg> w, std::vector<AlPid<GsWatchMsg>> acc);
 
 /// gRPC status 1: the call was cancelled (typically by the caller).
@@ -1772,7 +1781,41 @@ struct GsMgr;
   return true;
 }
 
-/// Forget stream sid: cancel its handler watcher, release buffered request bytes, and wake waiters.
+/// True when stream s has a live running handler (keeps the connection non-idle).
+// local
+[[nodiscard]] bool gs_stream_busy_p(GsStream s) {
+  return ((!al_is_null(s.watcher)) && (!al_truthy(s.finished)));
+}
+
+/// True when stream s has pending response DATA, trailers, or an emit waiter.
+// local
+[[nodiscard]] bool gs_stream_out_p(GsStream s) {
+  return ((!al_is_null(s.out)) || (!al_is_null(s.trailers)) || (!al_is_null(s.waiter)));
+}
+
+/// Rebuild the deadline heap from live streams when lazy tombstones exceed 4x live count.
+// local
+[[nodiscard]] std::pair<gc::Dlheap, int64_t> gs_dl_rebuild(std::unordered_map<int64_t, GsStream> ss, std::vector<int64_t> ks, int64_t idle_ns, gc::Dlheap h, int64_t n) {
+  if (al_list_empty(ks)) {
+    return std::pair<gc::Dlheap, int64_t>{h, n};
+  } else {
+    const auto sid = al_head(ks);
+    const auto s = al_get(ss, sid);
+    const auto d = s.deadline;
+    const auto aw = gs_awaiting_p(s);
+    const auto h1 = al_if((d > int64_t{0}), [&]() { return gc::dl_push(h, d, sid); }, [&]() { return h; });
+    const auto n1 = al_if((d > int64_t{0}), [&]() { return al_fx_add(n, int64_t{1}); }, [&]() { return n; });
+    return gs_dl_rebuild(
+      ss,
+      al_tail(ks),
+      idle_ns,
+      al_if(al_truthy(aw), [&]() { return gc::dl_push(h1, al_fx_add(s.rx_at, idle_ns), sid); }, [&]() { return h1; }),
+      al_if(al_truthy(aw), [&]() { return al_fx_add(n1, int64_t{1}); }, [&]() { return n1; })
+    );
+  }
+}
+
+/// Forget stream sid: cancel its handler watcher, release buffered request bytes, update O(1) stream index, and wake waiters.
 // local
 // effects: (!actors !e)
 [[nodiscard]] GsConn gs_drop(GsConn st, int64_t sid) {
@@ -1782,7 +1825,9 @@ struct GsMgr;
   } else {
     const auto s = al_get(ss, sid);
     const auto w = s.watcher;
+    const auto ss1 = al_del(ss, sid);
     const auto nbuf = gs::grpc_buf_sub(st.buf_bytes, s.recv_bytes);
+    const auto ix1 = gc::gs_idx_drop(st.idx, sid, gs_stream_busy_p(s), (al_len(ss1) == int64_t{0}));
     if (al_is_null(w)) {
       (void)(nullptr);
     } else {
@@ -1790,7 +1835,7 @@ struct GsMgr;
     }
     (void)(gs_ack(s.waiter, false));
     (void)(gs_ack_pull(s.in.waiter, gs::grpcrecverr(int64_t{1}, "stream cancelled")));
-    return gsconn_with_buf_bytes(gsconn_with_streams(st, al_del(ss, sid)), nbuf);
+    return gsconn_with_idx(gsconn_with_buf_bytes(gsconn_with_streams(st, ss1), nbuf), ix1);
   }
 }
 
@@ -1863,11 +1908,46 @@ struct GsMgr;
   );
 }
 
-/// Store an updated stream record.
+/// Store an updated stream record and maintain O(1) busy count, pending-output set, and deadline min-heap.
 // local
 // effects: !e
 [[nodiscard]] GsConn gs_put(GsConn st, int64_t sid, GsStream s) {
-  return gsconn_with_streams(st, al_put(st.streams, sid, s));
+  const auto ss = st.streams;
+  const auto old = al_map_get_or(ss, sid, nullptr);
+  const auto ss1 = al_put(ss, sid, s);
+  const auto idle_ns = gs_idle_ns(st);
+  const auto d = s.deadline;
+  const auto add_d = ((d > int64_t{0}) && (al_is_null(old) || (!(old.deadline == d))));
+  const auto add_a = (gs_awaiting_p(s) &&
+    (al_is_null(old) || (!gs_awaiting_p(old)) || (!(old.rx_at == s.rx_at))));
+  const auto ix1 = gc::gs_idx_put(
+    st.idx,
+    sid,
+    ((!al_is_null(old)) && gs_stream_busy_p(old)),
+    gs_stream_busy_p(s),
+    gs_stream_out_p(s),
+    add_d,
+    d,
+    add_a,
+    al_fx_add(s.rx_at, idle_ns)
+  );
+  const auto cap = [&]() -> AlVal {
+    const auto c = al_shl(al_len(ss1), int64_t{2});
+    if (c > int64_t{128}) {
+      return c;
+    } else {
+      return int64_t{128};
+    }
+  }();
+  const auto ix2 = [&]() -> AlVal {
+    if (gc::gsstreamidx_dl_n(ix1) <= cap) {
+      return ix1;
+    } else {
+      const auto hn = gs_dl_rebuild(ss1, al_map_keys(ss1), idle_ns, gc::dltip(), int64_t{0});
+      return gc::gs_idx_with_dl(ix1, al_head(hn), al_tail(hn));
+    }
+  }();
+  return gsconn_with_idx(gsconn_with_streams(st, ss1), ix2);
 }
 
 /// Largest DATA payload sent per frame, whatever SETTINGS_MAX_FRAME_SIZE the peer allows, so one frame
@@ -1975,11 +2055,16 @@ struct GsMgr;
 // local
 // effects: (!actors !e)
 [[nodiscard]] GsConn gs_drain_from(GsConn st, int64_t win0) {
-  const auto r = gs_drain_pass(st, al_map_keys(st.streams), false);
-  if (al_truthy(r.progressed) && (al_fx_sub(win0, r.st.conn_send_win) < gs_drain_cap())) {
-    return gs_drain_from(r.st, win0);
+  const auto os = gc::gsstreamidx_out_sids(st.idx);
+  if (al_len(os) == int64_t{0}) {
+    return st;
   } else {
-    return r.st;
+    const auto r = gs_drain_pass(st, al_map_keys(os), false);
+    if (al_truthy(r.progressed) && (al_fx_sub(win0, r.st.conn_send_win) < gs_drain_cap())) {
+      return gs_drain_from(r.st, win0);
+    } else {
+      return r.st;
+    }
   }
 }
 
@@ -1990,19 +2075,31 @@ struct GsMgr;
   return gs_drain_from(st, st.conn_send_win);
 }
 
-/// True when some stream still has queued DATA the current windows allow sending.
+/// True when some stream in ks still has queued DATA with a positive stream send window.
 // local
 // effects: !e
-[[nodiscard]] bool gs_sendable_p(GsConn st, std::vector<int64_t> ks) {
-  if (al_list_empty(ks) || (st.conn_send_win <= int64_t{0})) {
+[[nodiscard]] bool gs_sendable_keys_p(std::unordered_map<int64_t, GsStream> ss, std::vector<int64_t> ks) {
+  if (al_list_empty(ks)) {
     return false;
   } else if (al_truthy([&]() -> AlVal {
-    const auto s = al_get(st.streams, al_head(ks));
-    return ((!al_is_null(s.out)) && (s.send_win > int64_t{0}));
+    const auto s = al_map_get_or(ss, al_head(ks), nullptr);
+    return ((!al_is_null(s)) && (!al_is_null(s.out)) && (s.send_win > int64_t{0}));
   }())) {
     return true;
   } else {
-    return gs_sendable_p(st, al_tail(ks));
+    return gs_sendable_keys_p(ss, al_tail(ks));
+  }
+}
+
+/// True when some stream still has queued DATA the current windows allow sending (O(1) when output queue is empty).
+// local
+// effects: !e
+[[nodiscard]] bool gs_sendable_p(GsConn st) {
+  const auto os = gc::gsstreamidx_out_sids(st.idx);
+  if ((st.conn_send_win <= int64_t{0}) || (al_len(os) == int64_t{0})) {
+    return false;
+  } else {
+    return gs_sendable_keys_p(st.streams, al_map_keys(os));
   }
 }
 
@@ -3581,30 +3678,43 @@ struct GsMgr;
   return (gs_awaiting_p(s) && (al_fx_add(s.rx_at, idle_ns) <= now));
 }
 
-/// Expire all due RPCs and cancel stalled requests before processing another frame or handler output.
+/// True when deadline heap entry (at, sid) still matches stream s's live deadline or stall cutoff.
+// local
+[[nodiscard]] bool gs_dl_live_p(GsStream s, int64_t at, int64_t idle_ns) {
+  return (((s.deadline > int64_t{0}) && (at == s.deadline)) ||
+    (gs_awaiting_p(s) && (at == al_fx_add(s.rx_at, idle_ns))));
+}
+
+/// Expire all due RPCs and cancel stalled requests via the deadline min-heap (O(1) when none are due).
 // local
 // effects: (!actors !e)
-[[nodiscard]] GsConn gs_expire_due(GsConn st, std::vector<int64_t> keys, int64_t now) {
-  if (al_list_empty(keys)) {
+[[nodiscard]] GsConn gs_expire_due(GsConn st, int64_t now) {
+  const auto ix = st.idx;
+  const auto h = gc::gsstreamidx_dl(ix);
+  if (al_truthy(gc::dl_empty_p(h)) || (gc::dl_top_at(h) > now)) {
     return st;
   } else {
-    const auto sid = al_head(keys);
-    const auto s = al_get(st.streams, sid);
+    const auto at = gc::dl_top_at(h);
+    const auto sid = gc::dl_top_sid(h);
+    const auto st1 = gsconn_with_idx(st, gc::gs_idx_pop(ix));
+    const auto s = al_map_get_or(st1.streams, sid, nullptr);
+    const auto idle_ns = gs_idle_ns(st1);
     return gs_expire_due(
       [&]() -> AlVal {
-        if (gs_expired_p(s, now)) {
-          return gs_expire(st, sid, s);
-        } else if (gs_stalled_p(s, now, gs_idle_ns(st))) {
+        if (al_is_null(s) || (!(gs_dl_live_p(s, at, idle_ns)))) {
+          return st1;
+        } else if (gs_expired_p(s, now)) {
+          return gs_expire(st1, sid, s);
+        } else if (gs_stalled_p(s, now, idle_ns)) {
           if (al_truthy(s.resp_started)) {
-            return gs_reset(st, sid, int64_t{8});
+            return gs_reset(st1, sid, int64_t{8});
           } else {
-            return gs_reject(st, sid, false, int64_t{1}, "request idle timeout");
+            return gs_reject(st1, sid, false, int64_t{1}, "request idle timeout");
           }
         } else {
-          return st;
+          return st1;
         }
       }(),
-      al_tail(keys),
       now
     );
   }
@@ -3614,36 +3724,34 @@ struct GsMgr;
 // local
 // effects: (!io !actors !e)
 [[nodiscard]] GsConn gs_check_deadlines(GsConn st) {
-  return gs_expire_due(st, al_map_keys(st.streams), net::acr_monotonic_ns());
+  return gs_expire_due(st, net::acr_monotonic_ns());
 }
 
-/// Bound the next blocking operation by the earliest RPC deadline or stalled-request cutoff.
+/// Bound the next blocking operation by the earliest live deadline or stall cutoff in O(1) peek (pruning stale tops).
 // local
-[[nodiscard]] int64_t gs_next_deadline(std::unordered_map<int64_t, GsStream> streams, std::vector<int64_t> keys, int64_t until, int64_t idle_ns) {
-  if (al_list_empty(keys)) {
-    return until;
+// effects: !e
+[[nodiscard]] std::pair<int64_t, GsConn> gs_next_deadline(GsConn st, int64_t until, int64_t idle_ns) {
+  const auto ix = st.idx;
+  const auto h = gc::gsstreamidx_dl(ix);
+  if (al_truthy(gc::dl_empty_p(h)) || (gc::dl_top_at(h) >= until)) {
+    return std::pair<int64_t, GsConn>{until, st};
   } else {
-    const auto s = al_get(streams, al_head(keys));
-    const auto d = s.deadline;
-    const auto u1 = al_if((d > int64_t{0}), [&]() { return gc::imin(until, d); }, [&]() { return until; });
-    const auto u2 = al_if(gs_awaiting_p(s), [&]() { return gc::imin(u1, al_fx_add(s.rx_at, idle_ns)); }, [&]() { return u1; });
-    return gs_next_deadline(streams, al_tail(keys), u2, idle_ns);
+    const auto at = gc::dl_top_at(h);
+    const auto sid = gc::dl_top_sid(h);
+    const auto s = al_map_get_or(st.streams, sid, nullptr);
+    if ((!al_is_null(s)) && gs_dl_live_p(s, at, idle_ns)) {
+      return std::pair<int64_t, GsConn>{at, st};
+    } else {
+      return gs_next_deadline(gsconn_with_idx(st, gc::gs_idx_pop(ix)), until, idle_ns);
+    }
   }
 }
 
-/// True when some stream's handler is still running: the connection then never counts as idle.
+/// True when some stream's handler is still running (O(1) cached counter).
 // local
-[[nodiscard]] bool gs_busy_p(std::unordered_map<int64_t, GsStream> streams, std::vector<int64_t> keys) {
-  if (al_list_empty(keys)) {
-    return false;
-  } else if (al_truthy([&]() -> AlVal {
-    const auto s = al_get(streams, al_head(keys));
-    return ((!al_is_null(s.watcher)) && (!al_truthy(s.finished)));
-  }())) {
-    return true;
-  } else {
-    return gs_busy_p(streams, al_tail(keys));
-  }
+// effects: !e
+[[nodiscard]] bool gs_busy_p(GsConn st) {
+  return (gc::gsstreamidx_busy(st.idx) > int64_t{0});
 }
 
 /// Retract a timed-out emit, leaving a later emit's waiter untouched.
@@ -3706,29 +3814,28 @@ struct GsMgr;
   const auto init = (!al_truthy(st.got_settings));
   const auto in_cont = (!(st.cont_sid == int64_t{0}));
   const auto cont_until = al_if(al_truthy(in_cont), [&]() { return al_fx_add(st.cont_at, int64_t{2000000000}); }, [&]() { return int64_t{0}; });
-  const auto s0 = gs_expire_due(st, al_map_keys(st.streams), now);
-  const auto sendable = gs_sendable_p(s0, al_map_keys(s0.streams));
+  const auto s0 = gs_expire_due(st, now);
+  const auto sendable = gs_sendable_p(s0);
   const auto s1 = al_if(al_truthy(sendable), [&]() { return gs_drain(s0); }, [&]() { return s0; });
-  const auto ss = s1.streams;
-  const auto keys = al_map_keys(ss);
-  const auto busy = gs_busy_p(ss, keys);
-  const auto s = al_if((al_truthy(busy) || (!(s1.activity == seen))), [&]() { return gsconn_with_progress_at(s1, now); }, [&]() { return s1; });
-  const auto idle_ns = gs_idle_ns(s);
-  const auto idle_at = al_fx_add(s.progress_at, idle_ns);
-  const auto base_until = al_if(al_truthy(init), [&]() { return s.preface_until; }, [&]() { return idle_at; });
-  const auto batch = ((turn > int64_t{0}) && (s.wbytes > int64_t{0}) && (s.wbytes < int64_t{16384}));
-  const auto until = [&]() -> AlVal {
-    if (al_truthy(batch) || (al_truthy(sendable) && gs_sendable_p(s, keys))) {
-      return now;
+  const auto busy = gs_busy_p(s1);
+  const auto s1a = al_if((al_truthy(busy) || (!(s1.activity == seen))), [&]() { return gsconn_with_progress_at(s1, now); }, [&]() { return s1; });
+  const auto idle_ns = gs_idle_ns(s1a);
+  const auto idle_at = al_fx_add(s1a.progress_at, idle_ns);
+  const auto base_until = al_if(al_truthy(init), [&]() { return s1a.preface_until; }, [&]() { return idle_at; });
+  const auto batch = ((turn > int64_t{0}) && (s1a.wbytes > int64_t{0}) && (s1a.wbytes < int64_t{16384}));
+  const auto dl_res = [&]() -> AlVal {
+    if (al_truthy(batch) || (al_truthy(sendable) && gs_sendable_p(s1a))) {
+      return al_cons(now, s1a);
     } else {
       return gs_next_deadline(
-        ss,
-        keys,
+        s1a,
         al_if(al_truthy(in_cont), [&]() { return gc::imin(base_until, cont_until); }, [&]() { return base_until; }),
         idle_ns
       );
     }
   }();
+  const auto until = al_head(dl_res);
+  const auto s = al_tail(dl_res);
   if (al_truthy(init) && (now >= s.preface_until)) {
     (void)(gs_shutdown(s));
     return al_sym("preface-timeout");
@@ -3908,7 +4015,8 @@ struct GsMgr;
     int64_t{0},
     AlMap{},
     nullptr,
-    gc::gs_flood_new()
+    gc::gs_flood_new(),
+    gc::gs_idx_empty()
   );
   (void)(al_monitor(reader));
   return gs_loop(st, reader, int64_t{0}, int64_t{0});
