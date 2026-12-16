@@ -1886,7 +1886,10 @@
     (chk-canary f3 0 64 165 "m2d vp8n head")
     (chk-canary f3 (fx+ 64 (fx* 16 (fxshl w 2))) (u8-vec-len f3) 165 "m2d vp8n tail")
     (if hw-on
-      (print (cat "R5_M2D_VP8_PRED hw=1 " (to-hex-loop pdig 0 (len pdig) (strbuf-new 64))))
+      (let ((phex (to-hex-loop pdig 0 (len pdig) (strbuf-new 64))))
+        (chk (equal phex "3202ee0a852dd89beca4405ff39fceef5b0362ca283c7fda82120fd5fa5ef840")
+             (cat "m2d vp8 pred golden mismatch: " phex))
+        (print (cat "R5_M2D_VP8_PRED hw=1 " phex)))
       (print "R5_M2D_VP8_PRED hw=0 (portable fallback)"))
     (sha256 (cat (u8->str f1) (u8->str f3)))))
 

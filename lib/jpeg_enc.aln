@@ -19,6 +19,7 @@
           jpegencopts-with-optimize-huffman jpegencopts-with-restart-interval
           jpegencopts-with-max-output-bytes
           jpeg-encode jpeg-encode-fast jpeg-encode-opts jpeg-encode-raw jpeg-encode-fast-raw
+          jpeg-encode-u8 jpeg-encode-fast-u8 jpeg-encode-u8-opts
           HuffTbl hufftbl-p hufftbl-bits hufftbl-huffval hufftbl-codes hufftbl-lens
           jpeg-enc-build-dqt jpeg-enc-validate-dht)
 
@@ -1622,7 +1623,7 @@
     (let* ((mode (if (eq (enccfg-sub cfg) 'gray) 4 5))
            (mrows (enccfg-mcu-rows cfg)) (mc (enccfg-mcu-cols cfg))
            (etab (build-r5-enc-tab cfg (u8-vec-make 0 0)))
-           (est-tok (fx+ 4160 (fx* (fx* mc mrows) (if (fx= mode 5) 384 96)))))
+           (est-tok (fx+ 4160 (fx* (fx* mc mrows) (if (fx= mode 5) 96 24)))))
       (if (fx> est-tok 67108864)
         (res/Err "")
         (let* ((ic0 (if (fx< est-tok 16384) 16384 est-tok)) (ic (if (fx> ic0 262144) 262144 ic0))
@@ -1835,4 +1836,25 @@
 
   ;; Encodes a packed 8-bit Gray8 (ch=1) or RGB8 (ch=3) byte string with 2-pass Huffman optimization (zero-copy!).
   (def jpeg-encode-raw ((raw str) (w i64) (h i64) (ch i64) (quality i64)) -> (res/Result str str)
-    (encode-raw-common raw w h ch quality t)))
+    (encode-raw-common raw w h ch quality t))
+
+  ;; Encodes a packed 8-bit Gray8 (ch=1) or RGB8 (ch=3) u8-vec (up to 256 MiB) with explicit options, zero-copy.
+  (def jpeg-encode-u8-opts ((raw u8-vec) (w i64) (h i64) (ch i64) (opts JpegEncOpts)) -> (res/Result str str)
+    (cond
+      ((fx= ch 4) (res/Err "jpeg: alpha channel unsupported in JPEG; convert to RGB8 first"))
+      ((not (or (fx= ch 1) (fx= ch 3))) (res/Err "jpeg: unsupported colorspace or channel count"))
+      ((not (eg/jpeg-enc-dims-ok w h)) (res/Err "jpeg: image dimensions out of range"))
+      ((not (fx= (u8-vec-len raw) (fx* w (fx* h ch)))) (res/Err "jpeg: image buffer length does not match dimensions"))
+      (t (match (img/image-make w h ch 8 raw)
+           ((res/Err e) (res/Err e))
+           ((res/Ok im) (jpeg-encode-opts im opts))))))
+
+  ;; Encodes a packed 8-bit Gray8 (ch=1) or RGB8 (ch=3) u8-vec (up to 256 MiB) with 2-pass Huffman optimization, zero-copy.
+  (def jpeg-encode-u8 ((raw u8-vec) (w i64) (h i64) (ch i64) (quality i64)) -> (res/Result str str)
+    (jpeg-encode-u8-opts raw w h ch (jpegencopts-with-quality (jpeg-enc-default-opts) quality)))
+
+  ;; Encodes a packed 8-bit Gray8 (ch=1) or RGB8 (ch=3) u8-vec (up to 256 MiB) with 1-pass Annex K Huffman tables, zero-copy.
+  (def jpeg-encode-fast-u8 ((raw u8-vec) (w i64) (h i64) (ch i64) (quality i64)) -> (res/Result str str)
+    (jpeg-encode-u8-opts raw w h ch
+                         (jpegencopts-with-optimize-huffman
+                           (jpegencopts-with-quality (jpeg-enc-default-opts) quality) nil))))
