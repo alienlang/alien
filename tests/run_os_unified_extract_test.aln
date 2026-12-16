@@ -7,7 +7,7 @@
 ;;;      (`BitVec.slt` -> `BitVec.ult`) of ExtractedUnified.lean are rejected.
 ;;;   4. Canonical `bench/verify/run_verify.aln --scan-lean-file` on both modules.
 ;;;   5. Static anti-cheating audit: 0 forbidden tokens (incl. `opaque`/`instance`), strict import
-;;;      allowlist, 0 em/en dashes, exact theorem counts (51 public / 82 total), all 40 required
+;;;      allowlist, 0 em/en dashes, exact theorem counts (53 public / 84 total), all 40 required
 ;;;      headline theorems across all 4 domains present.
 ;;;   6. With `lean`: compiles both modules with `lean -DwarningAsError=true` and audits `#print axioms`
 ;;;      1-to-1 on EVERY public theorem (0 sorryAx, standard axioms only).
@@ -493,10 +493,10 @@
        (let ((st (audit-all-static src-dir (unified-lean-modules) nil 0)))
          (cond
            ((not (at st 0)) (progn (print-err (cat "[FAIL] " (at st 3))) 1))
-           ((not (fx= (len (at st 1)) 51))
-            (progn (print-err (cat "[FAIL] expected exact 51 public theorems, got " (str (len (at st 1))))) 1))
-           ((not (fx= (fx+ (len (at st 1)) (at st 2)) 82))
-            (progn (print-err (cat "[FAIL] expected exact 82 total theorems, got "
+           ((not (fx= (len (at st 1)) 53))
+            (progn (print-err (cat "[FAIL] expected exact 53 public theorems, got " (str (len (at st 1))))) 1))
+           ((not (fx= (fx+ (len (at st 1)) (at st 2)) 84))
+            (progn (print-err (cat "[FAIL] expected exact 84 total theorems, got "
                                    (str (fx+ (len (at st 1)) (at st 2))))) 1))
            ((not (equal (missing-required-theorem (required-headline-theorems) (at st 1)) ""))
             (progn (print-err (cat "[FAIL] missing required headline theorem: "

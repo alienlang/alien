@@ -1445,7 +1445,9 @@ theorem blk_submit_fail_closed (q : Slice) (qpa sector data_op n : W)
   unfold blk_submit
   rcases hbad with h1 | h2 | h3 | h4 | h5 | h6 | h7 | h8
   · simp only [h1, Bool.true_or, ↓reduceIte]
-  · simp only [h2, Bool.true_or, Bool.or_true, ↓reduceIte]
+  · have h2le : BitVec.sle qpa (0 : W) = true := by
+      rw [BitVec.sle_eq_decide]; rw [BitVec.slt_eq_decide] at h2; exact decide_eq_true (Int.le_of_lt (of_decide_eq_true h2))
+    simp only [h2le, Bool.true_or, Bool.or_true, ↓reduceIte]
   · simp only [h3, Bool.or_true, ↓reduceIte]
   · split
     · rfl
@@ -1461,7 +1463,32 @@ theorem blk_submit_fail_closed (q : Slice) (qpa sector data_op n : W)
     · simp only [h7, Bool.true_or, Bool.or_true, ↓reduceIte]
   · split
     · rfl
-    · simp only [h8, Bool.or_true, ↓reduceIte]
+    · have h8lt : BitVec.slt data_op (512 : W) = true := by
+        rw [BitVec.slt_eq_decide] at h8 ⊢
+        have hlt := of_decide_eq_true h8
+        have h512 : (512 : W).toInt = 512 := by decide
+        have h0 : (0 : W).toInt = 0 := by decide
+        exact decide_eq_true (by omega)
+      simp only [h8lt, Bool.or_true, ↓reduceIte]
+
+/-- `blk_submit` fails closed without mutating `q` on a null ring PA (`qpa = 0`) or sub-sector/null data DMA PA (`data_op < 512`). -/
+theorem blk_submit_rejects_null_pa (q : Slice) (qpa sector data_op n : W)
+    (hnull : qpa = (0 : W) ∨ BitVec.slt data_op (512 : W) = true) :
+    blk_submit q qpa sector data_op n = some ((-1 : W), q) := by
+  unfold blk_submit
+  rcases hnull with rfl | hlt
+  · have h0 : BitVec.sle (0 : W) (0 : W) = true := by decide
+    simp only [h0, Bool.true_or, Bool.or_true, ↓reduceIte]
+  · split
+    · rfl
+    · simp only [hlt, Bool.or_true, ↓reduceIte]
+
+/-- `net_post` fails closed without mutating `q` on a null physical DMA address (`addr = 0`). -/
+theorem net_post_rejects_null_pa (q : Slice) (ln rx : W) :
+    net_post q (0 : W) ln rx = some ((-1 : W), q) := by
+  unfold net_post
+  have h0 : BitVec.sle (0 : W) (0 : W) = true := by decide
+  simp only [h0, Bool.or_true, ↓reduceIte]
 
 /-- `blk_done` fails closed (`-2`) without mutating `q` on a truncated ring (`q.len < 1024`). -/
 theorem blk_done_short_ring_fails (q : Slice)
