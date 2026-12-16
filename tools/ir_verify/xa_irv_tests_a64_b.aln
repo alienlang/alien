@@ -1957,10 +1957,38 @@
 ;; Build a 2-fn AIR+MIR dump testing entry-dominator fixnum trap-guard GFP propagation in A64-MIR-GC (`mode`: `'pos`, `'neg-notrap`, `'neg-hdl`, `'neg-pol`, `'neg-k2`, `'neg-m3`).
 (def- xav-a64-gfp-gc-guard-dump ((fname str) (mode sym)) -> list
   (let* ((cnm (cat fname "_cal"))
-         (cins (list (list 'lbl cnm) '(and-bm 2 0 0 2) '(cmp-i 2 2) '(bcond "ne" ".Lt1")
-                 '(and-bm 2 1 0 2) '(cbnz 2 ".Lt2") '(mov-rr 0 1) '(ret)
-                 '(lbl ".Lt1") '(bl "rt_err_type") '(brk 0)
-                 '(lbl ".Lt2") '(bl "rt_err_type") '(brk 0)))
+         (cins (cond
+                 ((eq mode 'neg-notrap)
+                  (list (list 'lbl cnm) '(and-bm 2 0 0 2) '(cmp-i 2 2) '(bcond "ne" ".Lt1")
+                    '(and-bm 2 1 0 2) '(cbnz 2 ".Lt2") '(mov-rr 0 1) '(ret)
+                    '(lbl ".Lt1") '(bl "rt_err_type") '(brk 0)
+                    '(lbl ".Lt2") '(mov-rr 0 1) '(ret)))
+                 ((eq mode 'neg-hdl)
+                  (list (list 'lbl cnm) '(and-bm 2 0 0 2) '(cmp-i 2 2) '(bcond "ne" ".Lt1")
+                    '(cbnz 0 ".Lhdl") '(and-bm 2 1 0 2) '(cbnz 2 ".Lt2") '(mov-rr 0 1) '(ret)
+                    '(lbl ".Lhdl") '(mov-rr 0 1) '(ret)
+                    '(lbl ".Lt1") '(bl "rt_err_type") '(brk 0)
+                    '(lbl ".Lt2") '(bl "rt_err_type") '(brk 0)))
+                 ((eq mode 'neg-pol)
+                  (list (list 'lbl cnm) '(and-bm 2 0 0 2) '(cmp-i 2 2) '(bcond "ne" ".Lt1")
+                    '(and-bm 2 1 0 2) '(cbz 2 ".Lt2") '(mov-rr 0 1) '(ret)
+                    '(lbl ".Lt1") '(bl "rt_err_type") '(brk 0)
+                    '(lbl ".Lt2") '(bl "rt_err_type") '(brk 0)))
+                 ((eq mode 'neg-k2)
+                  (list (list 'lbl cnm) '(and-bm 2 0 0 2) '(cmp-i 2 2) '(bcond "ne" ".Lt1")
+                    '(and-bm 2 1 0 2) '(cmp-i 2 2) '(bcond "ne" ".Lt2") '(mov-rr 0 1) '(ret)
+                    '(lbl ".Lt1") '(bl "rt_err_type") '(brk 0)
+                    '(lbl ".Lt2") '(bl "rt_err_type") '(brk 0)))
+                 ((eq mode 'neg-m3)
+                  (list (list 'lbl cnm) '(and-bm 2 0 0 2) '(cmp-i 2 2) '(bcond "ne" ".Lt1")
+                    '(and-bm 2 1 0 1) '(cbnz 2 ".Lt2") '(mov-rr 0 1) '(ret)
+                    '(lbl ".Lt1") '(bl "rt_err_type") '(brk 0)
+                    '(lbl ".Lt2") '(bl "rt_err_type") '(brk 0)))
+                 (t
+                  (list (list 'lbl cnm) '(and-bm 2 0 0 2) '(cmp-i 2 2) '(bcond "ne" ".Lt1")
+                    '(and-bm 2 1 0 2) '(cbnz 2 ".Lt2") '(mov-rr 0 1) '(ret)
+                    '(lbl ".Lt1") '(bl "rt_err_type") '(brk 0)
+                    '(lbl ".Lt2") '(bl "rt_err_type") '(brk 0)))))
          (minss (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
                   '(movz 16 3 0) '(stp-off 19 16 29 -2) '(stp-off 21 20 29 -4)
                   '(mov-rr 19 0) (list 'bl cnm) '(mov-rr 21 0) '(add-i 21 21 8)
@@ -2008,7 +2036,9 @@
                     '(mov-rr 0 19) '(mov-rr 1 23) '(ldur-x 19 29 -16) '(ldur-x 23 29 -40) '(mov-rr 31 29) '(ldp-post 29 30 31 2) (list 'b wnm)
                     '(lbl ".Lent"))
                   (if sp-pre '((mov-rr 0 19) (mov-rr 1 19) (bl "rt_b_cons")) nil)
-                  (list '(ldur-x 2 29 -32) '(and-bm 2 2 0 2) (if (eq mode 'neg-pol) '(cbz 2 ".Ltr") '(cbnz 2 ".Ltr"))
+                  (list '(ldur-x 2 29 -32)
+                    (cond ((eq mode 'neg-m3) '(and-bm 2 2 0 1)) ((eq mode 'neg-k2) '(cmp-i 2 2)) (t '(and-bm 2 2 0 2)))
+                    (cond ((eq mode 'neg-pol) '(cbz 2 ".Ltr")) ((eq mode 'neg-k2) '(bcond "ne" ".Ltr")) (t '(cbnz 2 ".Ltr")))
                     '(mov-rr 0 19) '(mov-rr 1 19) '(bl "rt_b_cons") '(add-i 0 23 8)
                     '(ldur-x 19 29 -16) '(ldur-x 23 29 -40) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)
                     '(lbl ".Ltr") '(bl "rt_err_type") '(brk 0))))
@@ -2067,25 +2097,32 @@
             (list 'air-fn fname)
             '(tier2-v1 (sig (params val val) (rets val) legacy) (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls))))))))
 
-;; Build an AIR-bound `-v2` dump testing in-place `(and-bm 0 0 0 2)` copy refinement in A-CSP (`mode`: `'pos`, `'neg-clob`, `'neg-pol`).
+;; Build an AIR-bound `-v2` dump testing in-place `(and-bm 0 0 0 2)` copy refinement in A-CSP (`mode`: `'pos`, `'neg-clob`, `'neg-pol`, `'neg-ldur-lie`, `'neg-cmp0-m3`, `'neg-tst-m3`).
 (def- xav-a64-gfp-csp-inplace-dump ((fname str) (mode sym)) -> list
   (let* ((clob-p (eq mode 'neg-clob))
          (pol-p (eq mode 'neg-pol))
-         (d (if clob-p 1 0))
+         (ldur-p (eq mode 'neg-ldur-lie))
+         (cmp0-p (eq mode 'neg-cmp0-m3))
+         (tst-p (eq mode 'neg-tst-m3))
+         (d (cond (clob-p 1) (cmp0-p 1) (t 0)))
+         (guard-ins (cond
+                      (cmp0-p '((and-bm 0 0 0 1) (cmp-i 0 0) (bcond "ne" ".Lno")))
+                      (tst-p '((tst-bm 0 0 1) (bcond "ne" ".Lno")))
+                      (t (list '(and-bm 0 0 0 2) (if pol-p '(cbz 0 ".Lno") '(cbnz 0 ".Lno"))))))
          (minss (append
                   (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 48)
                     '(movz 16 2 0) '(stp-off 19 16 29 -2) '(stp-off 23 20 29 -4)
-                    '(mov-rr 19 0) '(mov-rr 20 1) '(mov-rr 23 0))
+                    '(mov-rr 19 0) '(mov-rr 20 1) (if ldur-p '(ldur-x 23 2 7) '(mov-rr 23 0)))
                   (if clob-p '((mov-rr 23 1)) nil)
-                  (list '(and-bm 0 0 0 2) (if pol-p '(cbz 0 ".Lno") '(cbnz 0 ".Lno"))
-                    '(mov-rr 0 20) '(mov-rr 1 20) '(bl "rt_b_cons") '(add-i 0 23 8)
-                    '(ldp-off 20 19 29 -3) '(ldur-x 23 29 -32) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)
-                    '(lbl ".Lno") '(movz 0 7 0)
-                    '(ldp-off 20 19 29 -3) '(ldur-x 23 29 -32) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))))
+                  guard-ins
+                  '((mov-rr 0 20) (mov-rr 1 20) (bl "rt_b_cons") (add-i 0 23 8)
+                    (ldp-off 20 19 29 -3) (ldur-x 23 29 -32) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                    (lbl ".Lno") (movz 0 7 0)
+                    (ldp-off 20 19 29 -3) (ldur-x 23 29 -32) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
     (list 'xa-air-a64-mir-dump-v2 "a64-gfp-inpl" nil
       (list 'air-module 'm
-        (list 'func (string-to-symbol fname) '((n val) (a val)) '-> '(val) '(attrs)
-          (list 'block 'entry '((n val) (a val))
+        (list 'func (string-to-symbol fname) (if ldur-p '((n val) (a val) (b val)) '((n val) (a val))) '-> '(val) '(attrs)
+          (list 'block 'entry (if ldur-p '((n val) (a val) (b val)) '((n val) (a val)))
             '(= (b0 i64) (l.val.bits n)) '(= (t0 i64) (l.and b0 (i 7)))
             (list '= '(c0 b1) (list (if pol-p 'l.ne 'l.eq) 't0 '(i 0))) '(br c0 ok no))
           '(block ok () (= (k val) (call.rt (sym rt_b_cons) a a)) (= (b1 i64) (l.val.bits n)) (= (b2 i64) (l.add b1 (i 8))) (= (v val) (l.fix.word b2) (attr tag0 t)) (ret v))
@@ -2101,7 +2138,9 @@
               '(def ("n" ((main -2 0)) "x19") ("a" ((main -2 0)) "x20") ("b0" ((main 9 0)) "x23") ("b1" ((main -1 0)) "=n"))
               '(use) (list 'calls (list (fx+ 14 d) '(air 1 0 main) 1)))
             (list 'air-fn fname)
-            '(tier2-v1 (sig (params val val) (rets val) legacy) (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls))))))))
+            (if ldur-p
+              '(tier2-v1 (sig (params val val val) (rets val) legacy) (layout (0 val gpr 0) (1 val gpr 1) (2 val gpr 2)) 0 0 (entry-copy 0 0) (calls))
+              '(tier2-v1 (sig (params val val) (rets val) legacy) (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls)))))))))
 
 ;; Build an AIR-bound `-v2` dump testing `orr-r 0 23 24` before in-place `(and-bm 0 0 0 2)` refines both `x23` and `x24`.
 (def- xav-a64-gfp-csp-inplace-orr-dump ((fname str)) -> list
@@ -2135,17 +2174,177 @@
             (list 'air-fn fname)
             '(tier2-v1 (sig (params val val val) (rets val) legacy) (layout (0 val gpr 0) (1 val gpr 1) (2 val gpr 2)) 0 0 (entry-copy 0 0) (calls))))))))
 
-;; Positive AArch64 fixtures for `l.select` + entry-guard GFP fixnum returns, PWF wrapper & in-place `and-bm` A-CSP.
+;; Build a 2-fn MIR+AIR dump pinning MIR return-mask soundness (`mode`: `'ext-b`, `'nonjt-br`, `'tc-and`, `'csel-pos`,
+;; `'csel-neg`, `'cal-lie-hconst`, `'cal-lie-lfw`, `'nilfix-pos`, `'nilfix-neg`, `'pred0-pos`, `'pred0-neg`).
+(def- xav-a64-mir-retmask-dump ((fname str) (mode sym)) -> list
+  (let* ((cnm (cat fname "_cal"))
+         (snm (cat fname "_sib"))
+         (has-sib (eq mode 'tc-and))
+         (cins (cond
+                 ((eq mode 'ext-b) (list (list 'lbl cnm) '(mov-rr 1 0) '(b "rt_b_cons")))
+                 ((eq mode 'nonjt-br) (list (list 'lbl cnm) '(cbz 0 ".L0") '(br 10) '(lbl ".L0") '(movz 0 8 0) '(ret)))
+                 ((eq mode 'tc-and) (list (list 'lbl cnm) '(cbz 0 ".L0") (list 'b snm) '(lbl ".L0") '(movz 0 8 0) '(ret)))
+                 ((eq mode 'csel-pos) (list (list 'lbl cnm) '(movz 1 8 0) '(tst-bm 0 0 2) '(csel 0 0 1 "eq") '(ret)))
+                 ((eq mode 'csel-neg) (list (list 'lbl cnm) '(movz 1 8 0) '(tst-bm 0 0 2) '(csel 0 1 0 "eq") '(ret)))
+                 ((or (eq mode 'cal-lie-hconst) (eq mode 'cal-lie-lfw)) (list (list 'lbl cnm) '(ret)))
+                 ((or (eq mode 'nilfix-pos) (eq mode 'nilfix-neg))
+                  (list (list 'lbl cnm) '(cbz 0 ".L0") '(movz 0 7 0) '(ret) '(lbl ".L0") '(movz 0 8 0) '(ret)))
+                 ((eq mode 'pred0-pos)
+                  (list (list 'lbl cnm) '(tst-bm 0 0 2) '(bcond "ne" ".Lno") '(movz 0 16 0) '(ret) '(lbl ".Lno") '(movz 0 7 0) '(ret)))
+                 (t (list (list 'lbl cnm) '(tst-bm 0 0 2) '(bcond "ne" ".Lno") '(movz 0 16 0) '(ret) '(lbl ".Lno") '(movz 0 16 0) '(ret)))))
+         (cair (cond
+                 ((eq mode 'cal-lie-hconst)
+                  (list 'func (string-to-symbol cnm) '((a val)) '-> '(val) '(attrs)
+                    '(block entry ((a val)) (= (k val) (h.const (i 5))) (ret k))))
+                 ((eq mode 'cal-lie-lfw)
+                  (list 'func (string-to-symbol cnm) '((a val)) '-> '(val) '(attrs)
+                    '(block entry ((a val)) (= (b i64) (l.val.bits a)) (= (v val) (l.fix.word b) (attr tag0 t)) (ret v))))
+                 (t (list 'func (string-to-symbol cnm) '((a val)) '-> '(val) '(attrs) '(block entry ((a val)) (ret a))))))
+         (sair (if has-sib (list (list 'func (string-to-symbol snm) '((a val)) '-> '(val) '(attrs) '(block entry ((a val)) (ret a)))) nil))
+         (smir (if has-sib (list (list snm 0 16 t (list (list 'lbl snm) '(ret)))) nil))
+         (minss (cond
+                  ((eq mode 'nilfix-pos)
+                   (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                     '(movz 16 3 0) '(stp-off 19 16 29 -2) '(stp-off 21 20 29 -4)
+                     '(mov-rr 19 0) (list 'bl cnm) '(cmp-i 0 7) '(bcond "eq" ".Lskip")
+                     '(mov-rr 21 0) '(add-i 21 21 8) '(mov-rr 0 19) '(mov-rr 1 21) '(bl "rt_b_cons")
+                     '(lbl ".Lskip") '(ldp-off 20 19 29 -3) '(ldur-x 21 29 -32) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
+                  ((or (eq mode 'pred0-pos) (eq mode 'pred0-neg))
+                   (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                     '(movz 16 3 0) '(stp-off 19 16 29 -2) '(stp-off 21 20 29 -4)
+                     '(mov-rr 19 0) '(mov-rr 21 0) (list 'bl cnm) '(cmp-i 0 7) '(bcond "eq" ".Lskip")
+                     '(add-i 21 21 8) '(mov-rr 0 19) '(mov-rr 1 21) '(bl "rt_b_cons")
+                     '(lbl ".Lskip") '(ldp-off 20 19 29 -3) '(ldur-x 21 29 -32) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
+                  (t
+                   (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                     '(movz 16 3 0) '(stp-off 19 16 29 -2) '(stp-off 21 20 29 -4)
+                     '(mov-rr 19 0) (list 'bl cnm) '(mov-rr 21 0) '(add-i 21 21 8)
+                     '(mov-rr 0 19) '(mov-rr 1 21) '(bl "rt_b_cons")
+                     '(ldp-off 20 19 29 -3) '(ldur-x 21 29 -32) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))))
+    (list 'xa-air-a64-mir-dump "a64-mir-rm" nil
+      (append (list 'air-module 'm cair) sair
+        (list (list 'func (string-to-symbol fname) '((a val)) '-> '(val) '(attrs)
+                (list 'block 'entry '((a val))
+                  (list '= '(r0 val) (list 'call (list 'sym (string-to-symbol cnm)) 'a))
+                  '(= (k val) (call.rt (sym rt_b_cons) a r0)) '(ret k)))))
+      (append (list (list cnm 0 16 t cins)) smir (list (list fname 3 48 t minss))))))
+
+;; Build a MIR+AIR dump pinning MIR-verified formal `(fix)` parameter & TCB extra-arg GFP soundness (`mode`: `'pos`,
+;; `'heap-caller`, `'exported`, `'ataken`, `'entry-backedge`, `'unrooted-cycle`, `'tc-call-kill`, `'tc-store-kill`, `'clofix-kill`).
+(def- xav-a64-mir-apfix-dump ((fname str) (mode sym)) -> list
+  (let* ((clo-mode (or (eq mode 'clofix-kill) (eq mode 'clofix-pos)))
+         (cnm (if clo-mode (cat "xfn_lam_" fname) (cat fname "_cal")))
+         (bnm (cat fname "_b"))
+         (tc-mode (or (eq mode 'tc-call-kill) (eq mode 'tc-store-kill)))
+         (cyc-mode (eq mode 'unrooted-cycle))
+         (cattrs (if (eq mode 'exported) '(attrs export) '(attrs)))
+         (cparams (if tc-mode
+                    '((a0 val) (a1 val) (a2 val) (a3 val) (a4 val) (a5 val) (a6 val) (a7 val) (ex0 val (fix)))
+                    '((p val (fix)))))
+         (cins (cond
+                 (tc-mode
+                  (list (list 'lbl cnm) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                    '(movz 16 3 0) '(stp-off 19 16 29 -2) '(stp-off 21 20 29 -4)
+                    '(mov-rr 19 0) '(ldr-x 21 28 512) '(add-i 21 21 8)
+                    '(mov-rr 0 19) '(mov-rr 1 21) '(bl "rt_b_cons")
+                    '(ldp-off 20 19 29 -3) '(ldur-x 21 29 -32) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
+                 (clo-mode
+                  (list (list 'lbl cnm) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                    '(movz 16 3 0) '(stp-off 19 16 29 -2) '(stp-off 21 20 29 -4)
+                    '(mov-rr 19 0) '(ldur-x 21 9 36) '(add-i 21 21 8)
+                    '(mov-rr 0 19) '(mov-rr 1 21) '(bl "rt_b_cons")
+                    '(ldp-off 20 19 29 -3) '(ldur-x 21 29 -32) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
+                 ((eq mode 'entry-backedge)
+                  (list (list 'lbl cnm) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                    '(movz 16 3 0) '(stp-off 19 16 29 -2) '(stp-off 21 20 29 -4)
+                    '(mov-rr 19 0) '(mov-rr 21 0) '(add-i 21 21 8)
+                    '(mov-rr 0 19) '(mov-rr 1 21) '(bl "rt_b_cons")
+                    '(ldp-off 20 19 29 -3) '(ldur-x 21 29 -32) '(mov-rr 31 29) '(ldp-post 29 30 31 2)
+                    '(cbz 0 ".Ldone") (list 'b cnm) '(lbl ".Ldone") '(ret)))
+                 (cyc-mode
+                  (list (list 'lbl cnm) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                    '(movz 16 3 0) '(stp-off 19 16 29 -2) '(stp-off 21 20 29 -4)
+                    '(mov-rr 19 0) '(mov-rr 21 0) '(add-i 21 21 8)
+                    '(mov-rr 0 19) '(mov-rr 1 21) '(bl "rt_b_cons")
+                    '(mov-rr 0 19) (list 'bl bnm)
+                    '(ldp-off 20 19 29 -3) '(ldur-x 21 29 -32) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
+                 (t
+                  (list (list 'lbl cnm) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                    '(movz 16 3 0) '(stp-off 19 16 29 -2) '(stp-off 21 20 29 -4)
+                    '(mov-rr 19 0) '(mov-rr 21 0) '(add-i 21 21 8)
+                    '(mov-rr 0 19) '(mov-rr 1 21) '(bl "rt_b_cons")
+                    '(ldp-off 20 19 29 -3) '(ldur-x 21 29 -32) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))))
+         (minss (cond
+                  ((eq mode 'tc-call-kill)
+                   (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                     '(movz 16 3 0) '(stp-off 19 16 29 -2) '(stp-off 21 20 29 -4)
+                     '(mov-rr 19 0) '(movz 16 8 0) '(str-x 16 28 512)
+                     '(mov-rr 0 19) '(mov-rr 1 19) '(bl "rt_b_cons")
+                     '(mov-rr 0 19) (list 'bl cnm)
+                     '(ldp-off 20 19 29 -3) '(ldur-x 21 29 -32) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
+                  ((eq mode 'tc-store-kill)
+                   (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                     '(movz 16 3 0) '(stp-off 19 16 29 -2) '(stp-off 21 20 29 -4)
+                     '(mov-rr 19 0) '(movz 16 8 0) '(str-x 16 28 512) '(str-x 19 28 512)
+                     '(mov-rr 0 19) (list 'bl cnm)
+                     '(ldp-off 20 19 29 -3) '(ldur-x 21 29 -32) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
+                  (clo-mode
+                   (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                     '(movz 16 3 0) '(stp-off 19 16 29 -2) '(movz 16 7 0) '(stp-off 16 16 29 -4)
+                     '(mov-rr 19 0) (list 'adr-lbl 0 cnm) '(movz 1 1 0) '(movz 2 1 0) '(movz 3 0 0) '(bl "rt_alloc_clo")
+                     '(stur-x 0 29 -24) '(add-i 0 0 36) '(movz 1 8 0) '(bl "rt_rem_slot")
+                     '(ldur-x 0 29 -24) (if (eq mode 'clofix-kill) '(stur-x 19 0 36) '(nop))
+                     '(ldur-x 19 29 -16) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
+                  (cyc-mode
+                   (list (list 'lbl bnm) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 16)
+                     '(movz 16 1 0) '(stp-off 19 16 29 -2) '(mov-rr 19 0) (list 'bl cnm)
+                     '(ldur-x 19 29 -16) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
+                  (t
+                   (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                     '(movz 16 3 0) '(stp-off 19 16 29 -2) '(stp-off 21 20 29 -4)
+                     '(mov-rr 19 0)
+                     (if (eq mode 'heap-caller) '(mov-rr 0 19) '(movz 0 40 0))
+                     (if (eq mode 'ataken) (list 'adr-lbl 10 cnm) '(nop))
+                     (list 'bl cnm)
+                     '(ldp-off 20 19 29 -3) '(ldur-x 21 29 -32) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))))
+         (mnm (if cyc-mode bnm fname))
+         (mparams (if cyc-mode '((p val (fix))) '((a val)))))
+    (list 'xa-air-a64-mir-dump "a64-mir-ap" nil
+      (list 'air-module 'm
+        (list 'func (string-to-symbol cnm) cparams '-> '(val) cattrs '(block entry () (= (z val) (h.const (i 0))) (ret z)))
+        (list 'func (string-to-symbol mnm) mparams '-> '(val) (if cyc-mode '(attrs) '(attrs export))
+          '(block entry () (= (z val) (h.const (i 0))) (ret z))))
+      (list (list cnm 3 48 t cins) (list mnm (if cyc-mode 1 3) (if cyc-mode 32 48) t minss)))))
+
+;; Direct unit checks on `xav-a64-gc-mir-fix-mod` pinning non-JT `br` fail-closed `rpfix == 0` (independent of Tier-A CFG).
+(def- xav-a64-mir-fix-unit-err () -> (? str)
+  (let* ((d (xav-a64-mir-retmask-dump "xfn_mrm_u1" 'nonjt-br))
+         (lmod (nth 3 d))
+         (mfns (nth 4 d)))
+    (bind (_ap rp _cf) (xav-a64-gc-mir-fix-mod mfns lmod (map) (xav-rt-strict-noalloc-set))
+      (if (fx= (get-or rp "xfn_mrm_u1_cal" 0) 0)
+        nil
+        "mir-fix unit: non-JT br callee unexpectedly kept non-zero rpfix"))))
+
+;; Positive AArch64 fixtures for `l.select` + entry-guard GFP fixnum returns, PWF wrapper, in-place `and-bm` A-CSP,
+;; and pure-MIR verified return-mask / formal-param / `csel` / `nil|fix` / `pred0-fix` controls.
 (def xav-a64-pos-gfp-guard-cases () -> list
   (list
     (list "a64-pos-gc-lsel-fixret" nil (xav-a64-gfp-gc-lsel-dump "xfn_gfp_ls_p" 'pos))
     (list "a64-pos-gc-entry-guard-fixret" nil (xav-a64-gfp-gc-guard-dump "xfn_gfp_gr_p" 'pos))
     (list "a64-pos-csp-ptw-guard" nil (xav-a64-gfp-csp-ptw-dump "xfn_gfp_ptw_p" 'pos))
     (list "a64-pos-csp-inplace-andbm" nil (xav-a64-gfp-csp-inplace-dump "xfn_gfp_in_p" 'pos))
-    (list "a64-pos-csp-inplace-orr" nil (xav-a64-gfp-csp-inplace-orr-dump "xfn_gfp_io_p"))))
+    (list "a64-pos-csp-inplace-orr" nil (xav-a64-gfp-csp-inplace-orr-dump "xfn_gfp_io_p"))
+    (list "a64-pos-mir-csel-eq-pol" nil (xav-a64-mir-retmask-dump "xfn_mrm_p1" 'csel-pos))
+    (list "a64-pos-mir-nilfix-guarded" nil (xav-a64-mir-retmask-dump "xfn_mrm_p2" 'nilfix-pos))
+    (list "a64-pos-mir-pred0-guarded" nil (xav-a64-mir-retmask-dump "xfn_mrm_p3" 'pred0-pos))
+    (list "a64-pos-mir-apfix-verified" nil (xav-a64-mir-apfix-dump "xfn_map_p1" 'pos))
+    (list "a64-pos-mir-clofix-verified" nil (xav-a64-mir-apfix-dump "xfn_map_p2" 'clofix-pos))))
 
 ;; Negative AArch64 fixtures for non-fixnum `l.select` arms, non-trap/handler/wrong-polarity/mask/const guards,
-;; GC/safepoint-attr in PWF wrapper, safepoint before PTW guard, clobbered/inverted in-place `and-bm`, and `x16` live across `.Ltm_*`.
+;; GC/safepoint-attr in PWF wrapper, safepoint before PTW guard, clobbered/inverted/ldur-lie/wrong-mask in-place `tmap`,
+;; return-mask fail-closed paths (external `b`, non-JT `br`, tail-call AND, `csel` polarity, AIR lies, `nil|fix`/`pred0`),
+;; formal-param GFP roots/back-edges/cycles/TC-slot kills/closure store kills, and `x16` live across `.Ltm_*`.
 (def xav-a64-neg-gfp-guard-cases () -> list
   (list
     (list "a64-neg-gc-lsel-param-arm" nil (xav-a64-gfp-gc-lsel-dump "xfn_gfp_ls_n1" 'neg-param)
@@ -2178,6 +2377,44 @@
       "x23 read after a safepoint left it stale")
     (list "a64-neg-csp-inplace-pol" nil (xav-a64-gfp-csp-inplace-dump "xfn_gfp_in_n2" 'neg-pol)
       "x23 read after a safepoint left it stale")
+    (list "a64-neg-csp-inplace-ldur-lie" nil (xav-a64-gfp-csp-inplace-dump "xfn_gfp_in_n3" 'neg-ldur-lie)
+      "x23 read after a safepoint left it stale")
+    (list "a64-neg-csp-tmap-cmp0-mask3" nil (xav-a64-gfp-csp-inplace-dump "xfn_gfp_in_n4" 'neg-cmp0-m3)
+      "x23 read after a safepoint left it stale")
+    (list "a64-neg-csp-tmap-tst-mask3" nil (xav-a64-gfp-csp-inplace-dump "xfn_gfp_in_n5" 'neg-tst-m3)
+      "x23 read after a safepoint left it stale")
+    (list "a64-neg-mir-retmask-ext-b" nil (xav-a64-mir-retmask-dump "xfn_mrm_n1" 'ext-b)
+      "R1 violation: raw unboxed value in callee-saved GC root reg x21")
+    (list "a64-neg-mir-retmask-nonjt-br" nil (xav-a64-mir-retmask-dump "xfn_mrm_n2" 'nonjt-br)
+      "unvalidated indirect branch br x10")
+    (list "a64-neg-mir-retmask-tc-and" nil (xav-a64-mir-retmask-dump "xfn_mrm_n3" 'tc-and)
+      "R1 violation: raw unboxed value in callee-saved GC root reg x21")
+    (list "a64-neg-mir-csel-polarity" nil (xav-a64-mir-retmask-dump "xfn_mrm_n4" 'csel-neg)
+      "R1 violation: raw unboxed value in callee-saved GC root reg x21")
+    (list "a64-neg-mir-cal-lie-hconst" nil (xav-a64-mir-retmask-dump "xfn_mrm_n5" 'cal-lie-hconst)
+      "R1 violation: raw unboxed value in callee-saved GC root reg x21")
+    (list "a64-neg-mir-cal-lie-lfixword" nil (xav-a64-mir-retmask-dump "xfn_mrm_n6" 'cal-lie-lfw)
+      "R1 violation: raw unboxed value in callee-saved GC root reg x21")
+    (list "a64-neg-mir-nilfix-untested" nil (xav-a64-mir-retmask-dump "xfn_mrm_n7" 'nilfix-neg)
+      "R1 violation: raw unboxed value in callee-saved GC root reg x21")
+    (list "a64-neg-mir-pred0-false-arm" nil (xav-a64-mir-retmask-dump "xfn_mrm_n8" 'pred0-neg)
+      "R1 violation: raw unboxed value in callee-saved GC root reg x21")
+    (list "a64-neg-mir-apfix-heap-caller" nil (xav-a64-mir-apfix-dump "xfn_map_n1" 'heap-caller)
+      "R1 violation: raw unboxed value in callee-saved GC root reg x21")
+    (list "a64-neg-mir-apfix-exported-root" nil (xav-a64-mir-apfix-dump "xfn_map_n2" 'exported)
+      "R1 violation: raw unboxed value in callee-saved GC root reg x21")
+    (list "a64-neg-mir-apfix-ataken" nil (xav-a64-mir-apfix-dump "xfn_map_n3" 'ataken)
+      "R1 violation: raw unboxed value in callee-saved GC root reg x21")
+    (list "a64-neg-mir-apfix-entry-backedge" nil (xav-a64-mir-apfix-dump "xfn_map_n4" 'entry-backedge)
+      "R1 violation: raw unboxed value in callee-saved GC root reg x21")
+    (list "a64-neg-mir-apfix-unrooted-cycle" nil (xav-a64-mir-apfix-dump "xfn_map_n5" 'unrooted-cycle)
+      "R1 violation: raw unboxed value in callee-saved GC root reg x21")
+    (list "a64-neg-mir-tcslot-call-kill" nil (xav-a64-mir-apfix-dump "xfn_map_n6" 'tc-call-kill)
+      "R1 violation: raw unboxed value in callee-saved GC root reg x21")
+    (list "a64-neg-mir-tcslot-store-kill" nil (xav-a64-mir-apfix-dump "xfn_map_n7" 'tc-store-kill)
+      "R1 violation: raw unboxed value in callee-saved GC root reg x21")
+    (list "a64-neg-mir-clofix-store-kill" nil (xav-a64-mir-apfix-dump "xfn_map_n8" 'clofix-kill)
+      "R1 violation: raw unboxed value in callee-saved GC root reg x21")
     (list "a64-neg-mv-epi-x16-lbl" nil
       (let ((ins '((lbl "xfn_gfp_mv16") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
                    (movz 16 1 0) (stp-off 19 16 29 -2) (movz 16 2 0) (cbz 0 ".Ltm_bad")
@@ -2510,7 +2747,7 @@
         (bind (okn nn errn) (xav-a64-run-neg-loop negs (xav-a64-csp-legacy-tbls rt-a) (xav-a64-csp-legacy-tbls rt-b) 0)
           (if (null okn)
             (vec nil nn np nil errn)
-            (let ((fse (xav-run-fs-irv-tests rt-a rt-b)))
+            (let ((fse (or (xav-a64-mir-fix-unit-err) (xav-run-fs-irv-tests rt-a rt-b))))
               (if (not (null fse))
                 (vec nil nn np nil fse)
                 (let ((rc (xav-a64-csp-run-real comp td rt-a)))
