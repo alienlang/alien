@@ -5672,7 +5672,15 @@ private fun xaAirRtW1r5JpegProgDcRoutine(): Any? {
                                         listOf(
                                             "progn",
                                             listOf("store", "i64", listOf("i64->ptr", "dp"), listOf("+", "doff", 56L), "roff"),
-                                            listOf("call-void", "rt_w1r5_jpeg_prog_dc_sw", "dp", "rp", "pp", "doff")
+                                            listOf(
+                                                "call-void",
+                                                "rt_r5_jdec_hw",
+                                                listOf("or", 15L, listOf("shl", 9L, 4L)),
+                                                "dp",
+                                                "rp",
+                                                "pp",
+                                                "doff"
+                                            )
                                         )
                                     )
                                 )
@@ -5952,7 +5960,15 @@ private fun xaAirRtW1r5JpegProgSafeRoutine(): Any? {
                                 listOf(
                                     "if",
                                     listOf("!=", listOf("and", "fl", 4L), 0L),
-                                    listOf("call-void", "rt_w1r5_jpeg_prog_safe_sw", "dp", "rp", "pp", "nblks")
+                                    listOf(
+                                        "call-void",
+                                        "rt_r5_jdec_hw",
+                                        listOf("or", 15L, listOf("shl", 10L, 4L)),
+                                        "dp",
+                                        "rp",
+                                        "pp",
+                                        "nblks"
+                                    )
                                 )
                             )
                         ),
@@ -6665,7 +6681,21 @@ private fun xaAirRtW1r5JpegProgExtRoutine(): Any? {
                                 listOf(
                                     "if",
                                     listOf("!=", listOf("and", "fl", 4L), 0L),
-                                    listOf("call-void", "rt_w1r5_jpeg_prog_ac_sw", "mode", "dp", "rp", "pp", "st_off", "send")
+                                    listOf(
+                                        "let",
+                                        listOf(
+                                            listOf(
+                                                "fbm",
+                                                "i64",
+                                                listOf(
+                                                    "or",
+                                                    15L,
+                                                    listOf("or", listOf("shl", listOf("+", 6L, "mode"), 4L), listOf("shl", "send", 12L))
+                                                )
+                                            )
+                                        ),
+                                        listOf("call-void", "rt_r5_jdec_hw", "fbm", "dp", "rp", "pp", "st_off")
+                                    )
                                 )
                             )
                         ),

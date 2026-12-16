@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 100 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 102 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -229,6 +229,126 @@ function xaSbaSlp(s: unknown, i: unknown, n: unknown, acc: unknown): unknown {
           {
             return cons(sym("raw-u32"), r);
           }
+          case sym("lq"):
+          {
+            return cons(sym("ldr-q"), r);
+          }
+          case sym("sq"):
+          {
+            return cons(sym("str-q"), r);
+          }
+          case sym("cz"):
+          {
+            return cons(sym("cbz"), r);
+          }
+          case sym("nz"):
+          {
+            return cons(sym("cbnz"), r);
+          }
+          case sym("lv"):
+          {
+            return cons(sym("lslv"), r);
+          }
+          case sym("or"):
+          {
+            return cons(sym("orr-r"), r);
+          }
+          case sym("q0"):
+          {
+            return xaR4aR2(3175088128n, head(r), head(tail(r)));
+          }
+          case sym("q1"):
+          {
+            return xaR4aR2(789095424n, head(r), head(tail(r)));
+          }
+          case sym("q2"):
+          {
+            return xaR4aR2(773924864n, head(r), head(tail(r)));
+          }
+          case sym("q3"):
+          {
+            return xaR4aR2(1308756992n, head(r), head(tail(r)));
+          }
+          case sym("q4"):
+          {
+            return xaR4aR2(4248829952n, head(r), head(tail(r)));
+          }
+          case sym("q5"):
+          {
+            return xaR4aR2(1862837248n, head(r), head(tail(r)));
+          }
+          case sym("q6"):
+          {
+            return xaR4aR2(1847666688n, head(r), head(tail(r)));
+          }
+          case sym("q7"):
+          {
+            return xaR4aR2(1019282432n, head(r), head(tail(r)));
+          }
+          case sym("q8"):
+          {
+            return xaR4aR2(1308691456n, head(r), head(tail(r)));
+          }
+          case sym("q9"):
+          {
+            return xaR4aR2(1308888064n, head(r), head(tail(r)));
+          }
+          case sym("qa"):
+          {
+            return xaR4aR2(1015088128n, head(r), head(tail(r)));
+          }
+          case sym("qb"):
+          {
+            return xaR4aR2(252748800n, head(r), head(tail(r)));
+          }
+          case sym("qc"):
+          {
+            return xaR4aR2(1326490624n, head(r), head(tail(r)));
+          }
+          case sym("qd"):
+          {
+            return xaR4aR2(3170893824n, head(r), head(tail(r)));
+          }
+          case sym("qe"):
+          {
+            return xaR4aR2(1309162496n, head(r), head(tail(r)));
+          }
+          case sym("qf"):
+          {
+            return xaR4aR2(4244635648n, head(r), head(tail(r)));
+          }
+          case sym("p0"):
+          {
+            return xaR4aR3(1319146496n, head(r), head(tail(r)), nth(2n, r));
+          }
+          case sym("p1"):
+          {
+            return xaR4aR3(1314954240n, head(r), head(tail(r)), nth(2n, r));
+          }
+          case sym("p2"):
+          {
+            return xaR4aR3(1847591936n, head(r), head(tail(r)), nth(2n, r));
+          }
+          case sym("p3"):
+          {
+            return xaR4aR3(1847620608n, head(r), head(tail(r)), nth(2n, r));
+          }
+          case sym("p4"):
+          {
+            return xaR4aR3(1317021696n, head(r), head(tail(r)), nth(2n, r));
+          }
+          case sym("p5"):
+          {
+            return xaR4aR3(1317038080n, head(r), head(tail(r)), nth(2n, r));
+          }
+          case sym("p6"):
+          {
+            return xaR4aR3(1319115776n, head(r), head(tail(r)), nth(2n, r));
+          }
+          case sym("p7"):
+          {
+            return xaR4aR3(1319148544n, head(r), head(tail(r)), nth(2n, r));
+          }
           default:
           {
             return ins;
@@ -270,8 +390,7 @@ function xaR5aPngStPx(l23: unknown, lnext: unknown, lloop: unknown, acc: unknown
 // local
 function xaR5aPngBpp1Onto(acc: unknown): unknown {
   const __th_1 = acc;
-  const __th_2 = xaSbaS("l .Lr5p_b1;cbz 4 .Lr5p_zero;ci 0 1;bc eq .Lr5p_b1sub;ci 0 6;bc eq .Lr5p_b1sub;ci 0 3;bc eq .Lr5p_b1avg;ci 0 5;bc eq .Lr5p_b1favg;ci 0 4;bc ne .Lr5p_zero;mz 6 0 0;mz 7 0 0;mr 8 4;l .Lr5p_b1plp;lb 9 3 0;sr 10 9 7;sr 11 6 7;ar 12 10 11;ci 10 0;bc ge .Lr5p_b1pa;sr 10 31 10;l .Lr5p_b1pa;ci 11 0;bc ge .Lr5p_b1pb;sr 11 31 11;l .Lr5p_b1pb;ci 12 0;bc ge .Lr5p_b1pc;sr 12 31 12;l .Lr5p_b1pc;mr 13 6;cr 11 10;bc ge .Lr5p_b1nb;mr 10 11;mr 13 9;l .Lr5p_b1nb;cr 12 10;bc ge .Lr5p_b1nc;mr 13 7;l .Lr5p_b1nc;lb 14 2 0;ar 13 13 14;ub 6 13 0 7;str-b 6 1 0;mr 7 9;ai 1 1 1;ai 2 2 1;ai 3 3 1;si 8 8 1;cbnz 8 .Lr5p_b1plp;mr 0 4;b .Lr5p_ret;l .Lr5p_b1sub;mz 6 0 0;mr 7 4;l .Lr5p_b1slp;lb 8 2 0;ar 6 6 8;ub 6 6 0 7;str-b 6 1 0;ai 1 1 1;ai 2 2 1;si 7 7 1;cbnz 7 .Lr5p_b1slp;mr 0 4;b .Lr5p_ret;l .Lr5p_b1avg;mz 6 0 0;mr 7 4;l .Lr5p_b1alp;lb 8 2 0;lb 9 3 0;ar 6 6 9;ub 6 6 1 63;ar 6 6 8;ub 6 6 0 7;str-b 6 1 0;ai 1 1 1", __th_1);
-  return xaSbaS("ai 2 2 1;ai 3 3 1;si 7 7 1;cbnz 7 .Lr5p_b1alp;mr 0 4;b .Lr5p_ret;l .Lr5p_b1favg;mz 6 0 0;mr 7 4;l .Lr5p_b1flp;lb 8 2 0;ub 6 6 1 63;ar 6 6 8;ub 6 6 0 7;str-b 6 1 0;ai 1 1 1;ai 2 2 1;si 7 7 1;cbnz 7 .Lr5p_b1flp;mr 0 4;b .Lr5p_ret", __th_2);
+  return xaSbaS("l .Lq0m;cz 4 .Lqc;ci 0 1;bc eq .LqC;ci 0 6;bc eq .LqC;ci 0 3;bc eq .Lq0n;ci 0 5;bc eq .Lq0o;ci 0 4;bc ne .Lqc;mz 6 0 0;mz 7 0 0;mr 8 4;l .Lq0p;lb 9 3 0;sr 10 9 7;sr 11 6 7;ar 12 10 11;ci 10 0;bc ge .Lq0q;sr 10 31 10;l .Lq0q;ci 11 0;bc ge .Lq0r;sr 11 31 11;l .Lq0r;ci 12 0;bc ge .Lq0s;sr 12 31 12;l .Lq0s;mr 13 6;cr 11 10;bc ge .Lq0t;mr 10 11;mr 13 9;l .Lq0t;cr 12 10;bc ge .Lq0u;mr 13 7;l .Lq0u;lb 14 2 0;ar 13 13 14;ub 6 13 0 7;str-b 6 1 0;mr 7 9;ai 1 1 1;ai 2 2 1;ai 3 3 1;si 8 8 1;nz 8 .Lq0p;mr 0 4;b .Lq4;l .LqC;mz 6 0 0;mr 7 4;l .Lq0v;lb 8 2 0;ar 6 6 8;ub 6 6 0 7;str-b 6 1 0;ai 1 1 1;ai 2 2 1;si 7 7 1;nz 7 .Lq0v;mr 0 4;b .Lq4;l .Lq0n;mz 6 0 0;mr 7 4;l .Lq0w;lb 8 2 0;lb 9 3 0;ar 6 6 9;ub 6 6 1 63;ar 6 6 8;ub 6 6 0 7;str-b 6 1 0;ai 1 1 1;ai 2 2 1;ai 3 3 1;si 7 7 1;nz 7 .Lq0w;mr 0 4;b .Lq4;l .Lq0o;mz 6 0 0;mr 7 4;l .Lq0x;lb 8 2 0;ub 6 6 1 63;ar 6 6 8;ub 6 6 0 7;str-b 6 1 0;ai 1 1 1;ai 2 2 1;si 7 7 1;nz 7 .Lq0x;mr 0 4;b .Lq4", __th_1);
 }
 
 /**
@@ -281,9 +400,7 @@ function xaR5aPngBpp1Onto(acc: unknown): unknown {
 // local
 function xaR5aPngExtOnto(acc: unknown): unknown {
   const __th_1 = acc;
-  const __th_2 = xaSbaS("l .Lr5a_pal8_rgb;mz 10 0 0;l .Lr5a_p8_row;cbz 15 .Lr5a_p8_go;lb 6 2 0;cbnz 6 .Lr5a_p8_oob;ai 2 2 1;l .Lr5a_p8_go;mr 9 4;l .Lr5a_p8_q;ci 9 5;bc lo .Lr5a_p8_t;lb 11 2 0;ldr-rw 12 3 11 1;orr-r 10 10 12;sw 12 1 0;lb 11 2 1;ldr-rw 12 3 11 1;orr-r 10 10 12;ai 6 1 3;sw 12 6 0;lb 11 2 2;ldr-rw 12 3 11 1;orr-r 10 10 12;ai 6 1 6;sw 12 6 0;lb 11 2 3;ldr-rw 12 3 11 1;orr-r 10 10 12;ai 6 1 9;sw 12 6 0;ai 2 2 4;ai 1 1 12;si 9 9 4;b .Lr5a_p8_q;l .Lr5a_p8_t;cbz 9 .Lr5a_p8_rdn;lb 11 2 0;ldr-rw 12 3 11 1;orr-r 10 10 12;str-h 12 1 0;ub 13 12 16 23;str-b 13 1 2;ai 2 2 1;ai 1 1 3;si 9 9 1;b .Lr5a_p8_t;l .Lr5a_p8_rdn;ci 15 1;bc le .Lr5a_p8_end;si 15 15 1;b .Lr5a_p8_row;l .Lr5a_p8_end;sb 10 10 0 31;ci 10 0;bc lt .Lr5a_p8_oob;mr 0 4;b .Lr5a_ext_r;l .Lr5a_p8_oob;mz 0 1 0;sr 0 31 0;b .Lr5a_ext_r;l .Lr5a_pal8_rgba;mr 9 4;l .Lr5a_p8a_q;ci 9 4;bc lo .Lr5a_p8a_t;lb 11 2 0;ldr-rw 12 3 11 1;sw 12 1 0;lb 11 2 1", __th_1);
-  const __th_3 = xaSbaS("ldr-rw 12 3 11 1;sw 12 1 4;lb 11 2 2;ldr-rw 12 3 11 1;sw 12 1 8;lb 11 2 3;ldr-rw 12 3 11 1;sw 12 1 12;ai 2 2 4;ai 1 1 16;si 9 9 4;b .Lr5a_p8a_q;l .Lr5a_p8a_t;cbz 9 .Lr5a_p8a_end;lb 11 2 0;ldr-rw 12 3 11 1;sw 12 1 0;ai 2 2 1;ai 1 1 4;si 9 9 1;b .Lr5a_p8a_t;l .Lr5a_p8a_end;mr 0 4;b .Lr5a_ext_r;l .Lr5a_i32u8;ci 5 0;bc eq .Lr5a_i32c;ci 5 3;bc ne .Lr5a_i32sw;l .Lr5a_i32c;mr 7 1;mr 9 4;l .Lr5a_i32q;ci 9 4;bc lo .Lr5a_i32s;r2 1019282432 0 2;r2 1015088128 0 1;si 9 9 4;b .Lr5a_i32q;l .Lr5a_i32s;cbz 9 .Lr5a_i32p2;lw 11 2 0;sw 11 1 0;ai 2 2 4;ai 1 1 4;si 9 9 1;b .Lr5a_i32s;l .Lr5a_i32p2;ci 5 3;bc ne .Lr5a_i32dn;mz 9 2047 0;mz 14 256 1;mz 15 512 1;l .Lr5a_p2lp;ldr-rw 11 7 9 1;sr 12 11 14;cr 12 14;bc hs .Lr5a_p2nx;ub 12 11 0 3;ci 12 10;bc hi .Lr5a_p2nx;lsrv 13 9 12;ldr-rw 13 7 13 1;sr 16 13 14;cr 16 14;bc hs .Lr5a_p2nx;ub 16 13 0 3;ar 12 12 16;ci 12 11;bc hi .Lr5a_p2nx;ub 11 11 8 15", __th_2);
-  return xaSbaS("orr-r-lsl 12 12 11 8;ub 13 13 8 15;orr-r-lsl 12 12 13 16;orr-r 12 12 15;str-rw 12 7 9 1;l .Lr5a_p2nx;si 9 9 1;ci 9 0;bc ge .Lr5a_p2lp;l .Lr5a_i32dn;mr 0 4;b .Lr5a_ext_r;l .Lr5a_i32sw;mr 9 4;l .Lr5a_swlp;cbz 9 .Lr5a_i32dn;lw 11 2 0;ub 12 11 0 7;ub 13 11 8 15;ub 14 11 16 23;ub 15 11 24 31;ci 5 2;bc ne .Lr5a_swnog;ar 12 12 13;ub 12 12 0 7;ar 14 14 13;ub 14 14 0 7;l .Lr5a_swnog;orr-r-lsl 14 14 13 8;orr-r-lsl 14 14 12 16;orr-r-lsl 14 14 15 24;sw 14 1 0;ai 2 2 4;ai 1 1 4;si 9 9 1;b .Lr5a_swlp", __th_3);
+  return xaSbaS("l .Lq0y;mz 10 0 0;l .Lq0z;cz 15 .Lq0A;lb 6 2 0;nz 6 .LqE;ai 2 2 1;l .Lq0A;mr 9 4;l .Lq0B;ci 9 5;bc lo .LqF;lb 11 2 0;ldr-rw 12 3 11 1;or 10 10 12;sw 12 1 0;lb 11 2 1;ldr-rw 12 3 11 1;or 10 10 12;ai 6 1 3;sw 12 6 0;lb 11 2 2;ldr-rw 12 3 11 1;or 10 10 12;ai 6 1 6;sw 12 6 0;lb 11 2 3;ldr-rw 12 3 11 1;or 10 10 12;ai 6 1 9;sw 12 6 0;ai 2 2 4;ai 1 1 12;si 9 9 4;b .Lq0B;l .LqF;cz 9 .Lq0C;lb 11 2 0;ldr-rw 12 3 11 1;or 10 10 12;str-h 12 1 0;ub 13 12 16 23;str-b 13 1 2;ai 2 2 1;ai 1 1 3;si 9 9 1;b .LqF;l .Lq0C;ci 15 1;bc le .Lq0D;si 15 15 1;b .Lq0z;l .Lq0D;sb 10 10 0 31;ci 10 0;bc lt .LqE;mr 0 4;b .Lqk;l .LqE;mz 0 1 0;sr 0 31 0;b .Lqk;l .Lq0E;mr 9 4;l .Lq0F;ci 9 4;bc lo .LqG;lb 11 2 0;ldr-rw 12 3 11 1;sw 12 1 0;lb 11 2 1;ldr-rw 12 3 11 1;sw 12 1 4;lb 11 2 2;ldr-rw 12 3 11 1;sw 12 1 8;lb 11 2 3;ldr-rw 12 3 11 1;sw 12 1 12;ai 2 2 4;ai 1 1 16;si 9 9 4;b .Lq0F;l .LqG;cz 9 .Lq0G;lb 11 2 0;ldr-rw 12 3 11 1;sw 12 1 0;ai 2 2 1;ai 1 1 4;si 9 9 1;b .LqG;l .Lq0G;mr 0 4;b .Lqk;l .Lq0H;ci 5 0;bc eq .Lq0I;ci 5 3;bc ne .Lq0J;l .Lq0I;mr 7 1;mr 9 4;l .Lq0K;ci 9 4;bc lo .LqH;q7 0 2;qa 0 1;si 9 9 4;b .Lq0K;l .LqH;cz 9 .Lq0L;lw 11 2 0;sw 11 1 0;ai 2 2 4;ai 1 1 4;si 9 9 1;b .LqH;l .Lq0L;ci 5 3;bc ne .LqI;mz 9 2047 0;mz 14 256 1;mz 15 512 1;l .Lq0M;ldr-rw 11 7 9 1;sr 12 11 14;cr 12 14;bc hs .Lql;ub 12 11 0 3;ci 12 10;bc hi .Lql;lsrv 13 9 12;ldr-rw 13 7 13 1;sr 16 13 14;cr 16 14;bc hs .Lql;ub 16 13 0 3;ar 12 12 16;ci 12 11;bc hi .Lql;ub 11 11 8 15;orr-r-lsl 12 12 11 8;ub 13 13 8 15;orr-r-lsl 12 12 13 16;or 12 12 15;str-rw 12 7 9 1;l .Lql;si 9 9 1;ci 9 0;bc ge .Lq0M;l .LqI;mr 0 4;b .Lqk;l .Lq0J;mr 9 4;l .Lq0N;cz 9 .LqI;lw 11 2 0;ub 12 11 0 7;ub 13 11 8 15;ub 14 11 16 23;ub 15 11 24 31;ci 5 2;bc ne .Lq0O;ar 12 12 13;ub 12 12 0 7;ar 14 14 13;ub 14 14 0 7;l .Lq0O;orr-r-lsl 14 14 13 8;orr-r-lsl 14 14 12 16;orr-r-lsl 14 14 15 24;sw 14 1 0;ai 2 2 4;ai 1 1 4;si 9 9 1;b .Lq0N", __th_1);
 }
 
 /**
@@ -306,13 +423,11 @@ function xaR5aInfLitStep(mlbl: unknown, acc: unknown): unknown {
 // local
 function xaR5aInflateOnto(acc: unknown): unknown {
   const __th_1 = acc;
-  const __th_2 = xaSbaS("l .Lr5a_inf;ar 4 1 4;lx 11 4 0;lx 7 4 8;lx 6 4 16;lx 8 4 24;ar 7 1 7;ar 8 1 8;ub 6 6 3 63;ar 6 2 6;ub 5 11 3 63;ar 5 2 5;mz 9 0 0;mz 10 0 0;ub 12 11 0 2;cbz 12 .Lr5a_inf_go;lb 9 5 0;lsrv 9 9 12;mz 10 8 0;sr 10 10 12;ai 5 5 1;l .Lr5a_inf_go;mz 17 256 1;mz 16 512 1;l .Lr5a_inf_lp;cr 5 6;bc hi .Lr5a_inf_dn;cr 7 8;bc hi .Lr5a_inf_dn;lx 12 5 0;lslv 12 12 10;orr-r 9 9 12;mz 12 63 0;sr 12 12 10;ub 12 12 3 63;ar 5 5 12;mz 12 56 0;orr-r 10 10 12", __th_1);
-  const __th_3 = xaR5aInfLitStep(".Lr5a_inf_m0", __th_2);
-  const __th_4 = xaR5aInfLitStep(".Lr5a_inf_m", __th_3);
-  const __th_5 = xaR5aInfLitStep(".Lr5a_inf_m", __th_4);
-  const __th_6 = xaSbaS("b .Lr5a_inf_lp;l .Lr5a_inf_m;mz 12 2048 1;cr 11 12;bc lo .Lr5a_inf_dn;ci 10 44;bc hs .Lr5a_inf_mr;cr 5 6;bc hi .Lr5a_inf_dn;lx 12 5 0;lslv 12 12 10;orr-r 9 9 12;mz 12 63 0;sr 12 12 10;ub 12 12 3 63;ar 5 5 12;mz 12 56 0;orr-r 10 10 12;b .Lr5a_inf_mr;l .Lr5a_inf_m0;mz 12 2048 1;cr 11 12;bc lo .Lr5a_inf_dn;l .Lr5a_inf_mr;mz 12 8192 1;cr 11 12;bc lo .Lr5a_inf_mgo;ub 12 11 0 3;ci 12 1;bc lo .Lr5a_inf_dn;ci 12 4;bc hi .Lr5a_inf_dn;ub 13 11 4 15;mz 14 1 0;lslv 14 14 12;si 14 14 1;ub 15 9 11 63;and-r 15 15 14;ar 13 13 15;ci 13 3072;bc hs .Lr5a_inf_dn;ldr-rw 11 3 13 1;mz 12 2048 1;cr 11 12;bc hs .Lr5a_inf_mgo;sr 12 11 17;cr 12 17;bc hs .Lr5a_inf_dn;ub 12 11 0 3;ci 12 12;bc lo .Lr5a_inf_dn;ub 13 11 8 15;str-b 13 7 0;ai 7 7 1;lsrv 9 9 12;sr 10 10 12;b .Lr5a_inf_lp;l .Lr5a_inf_mgo;mz 12 4096 1;cr 11 12;bc hs .Lr5a_inf_dn;ub 12 11 0 3;cbz 12 .Lr5a_inf_dn;ub 13 11 22 24;lsrv 14 9 12;ar 15 12 13", __th_5);
-  const __th_7 = xaSbaS("mz 0 1 0;lslv 0 0 13;si 0 0 1;and-r 14 14 0;ub 11 11 13 21;ar 11 11 14;si 12 11 1;ci 12 257;bc hi .Lr5a_inf_dn;lsrv 14 9 15;ub 12 14 0 9;add-i12 13 3 3;ldr-rw 12 13 12 1;si 13 12 1;mz 0 4096 1;si 0 0 1;cr 13 0;bc hs .Lr5a_inf_dn;ub 13 12 0 3;cbz 13 .Lr5a_inf_dn;lsrv 14 14 13;ub 0 12 24 27;ar 15 15 13;ar 15 15 0;cr 15 10;bc hi .Lr5a_inf_dn;mz 13 1 0;lslv 13 13 0;si 13 13 1;and-r 14 14 13;ub 12 12 9 23;ar 12 12 14;cbz 12 .Lr5a_inf_dn;sr 13 7 1;cr 12 13;bc hi .Lr5a_inf_dn;lsrv 9 9 15;sr 10 10 15;mr 14 7;ar 7 7 11;sr 13 14 12;ci 12 16;bc lo .Lr5a_inf_csm;r2 1019282432 0 13;r2 1015088128 0 14;ci 11 16;bc le .Lr5a_inf_lp;l .Lr5a_inf_c16;si 11 11 16;r2 1019282432 0 13;r2 1015088128 0 14;ci 11 16;bc gt .Lr5a_inf_c16;b .Lr5a_inf_lp;l .Lr5a_inf_csm;ci 12 1;bc ne .Lr5a_inf_d2;lb 15 13 0;r2 1308691456 0 15;b .Lr5a_inf_rle;l .Lr5a_inf_d2;ci 12 2;bc ne .Lr5a_inf_d4;ldr-h 15 13 0;r2 1308756992 0 15", __th_6);
-  return xaSbaS("b .Lr5a_inf_rle;l .Lr5a_inf_d4;ci 12 4;bc ne .Lr5a_inf_d3;lw 15 13 0;r2 1308888064 0 15;l .Lr5a_inf_rle;r2 1015088128 0 14;ci 11 16;bc le .Lr5a_inf_lp;l .Lr5a_inf_rlp;si 11 11 16;r2 1015088128 0 14;ci 11 16;bc gt .Lr5a_inf_rlp;b .Lr5a_inf_lp;l .Lr5a_inf_d3;ci 12 3;bc ne .Lr5a_inf_d8;lw 15 13 0;ub 15 15 0 23;orr-r-lsl 15 15 15 24;l .Lr5a_inf_r3;sx 15 14 0;ai 14 14 6;si 11 11 6;ci 11 0;bc gt .Lr5a_inf_r3;b .Lr5a_inf_lp;l .Lr5a_inf_d8;ci 12 8;bc lo .Lr5a_inf_d1;l .Lr5a_inf_c8;lx 15 13 0;sx 15 14 0;ai 13 13 8;ai 14 14 8;si 11 11 8;ci 11 0;bc gt .Lr5a_inf_c8;b .Lr5a_inf_lp;l .Lr5a_inf_d1;lb 15 13 0;str-b 15 14 0;ai 13 13 1;ai 14 14 1;si 11 11 1;ci 11 0;bc gt .Lr5a_inf_d1;b .Lr5a_inf_lp;l .Lr5a_inf_dn;sr 5 5 2;ub 5 5 61 60;sr 5 5 10;sx 5 4 0;sr 7 7 1;sx 7 4 8;mz 0 1 0;b .Lr5a_inf_r", __th_7);
+  const __th_2 = xaSbaS("l .Lq5q;ar 4 1 4;lx 11 4 0;lx 7 4 8;lx 6 4 16;lx 8 4 24;ar 7 1 7;ar 8 1 8;ub 6 6 3 63;ar 6 2 6;ub 5 11 3 63;ar 5 2 5;mz 9 0 0;mz 10 0 0;ub 12 11 0 2;cz 12 .Lq0P;lb 9 5 0;lsrv 9 9 12;mz 10 8 0;sr 10 10 12;ai 5 5 1;l .Lq0P;mz 17 256 1;mz 16 512 1;l .Lq5;cr 5 6;bc hi .Lq0;cr 7 8;bc hi .Lq0;lx 12 5 0;lv 12 12 10;or 9 9 12;mz 12 63 0;sr 12 12 10;ub 12 12 3 63;ar 5 5 12;mz 12 56 0;or 10 10 12", __th_1);
+  const __th_3 = xaR5aInfLitStep(".Lq0Q", __th_2);
+  const __th_4 = xaR5aInfLitStep(".LqK", __th_3);
+  const __th_5 = xaR5aInfLitStep(".LqK", __th_4);
+  return xaSbaS("b .Lq5;l .LqK;mz 12 2048 1;cr 11 12;bc lo .Lq0;ci 10 44;bc hs .LqL;cr 5 6;bc hi .Lq0;lx 12 5 0;lv 12 12 10;or 9 9 12;mz 12 63 0;sr 12 12 10;ub 12 12 3 63;ar 5 5 12;mz 12 56 0;or 10 10 12;b .LqL;l .Lq0Q;mz 12 2048 1;cr 11 12;bc lo .Lq0;l .LqL;mz 12 8192 1;cr 11 12;bc lo .LqM;ub 12 11 0 3;ci 12 1;bc lo .Lq0;ci 12 4;bc hi .Lq0;ub 13 11 4 15;mz 14 1 0;lv 14 14 12;si 14 14 1;ub 15 9 11 63;and-r 15 15 14;ar 13 13 15;ci 13 3072;bc hs .Lq0;ldr-rw 11 3 13 1;mz 12 2048 1;cr 11 12;bc hs .LqM;sr 12 11 17;cr 12 17;bc hs .Lq0;ub 12 11 0 3;ci 12 12;bc lo .Lq0;ub 13 11 8 15;str-b 13 7 0;ai 7 7 1;lsrv 9 9 12;sr 10 10 12;b .Lq5;l .LqM;mz 12 4096 1;cr 11 12;bc hs .Lq0;ub 12 11 0 3;cz 12 .Lq0;ub 13 11 22 24;lsrv 14 9 12;ar 15 12 13;mz 0 1 0;lv 0 0 13;si 0 0 1;and-r 14 14 0;ub 11 11 13 21;ar 11 11 14;si 12 11 1;ci 12 257;bc hi .Lq0;lsrv 14 9 15;ub 12 14 0 9;add-i12 13 3 3;ldr-rw 12 13 12 1;si 13 12 1;mz 0 4096 1;si 0 0 1;cr 13 0;bc hs .Lq0;ub 13 12 0 3;cz 13 .Lq0;lsrv 14 14 13;ub 0 12 24 27;ar 15 15 13;ar 15 15 0;cr 15 10;bc hi .Lq0;mz 13 1 0;lv 13 13 0;si 13 13 1;and-r 14 14 13;ub 12 12 9 23;ar 12 12 14;cz 12 .Lq0;sr 13 7 1;cr 12 13;bc hi .Lq0;lsrv 9 9 15;sr 10 10 15;mr 14 7;ar 7 7 11;sr 13 14 12;ci 12 16;bc lo .Lq0R;q7 0 13;qa 0 14;ci 11 16;bc le .Lq5;l .Lq0S;si 11 11 16;q7 0 13;qa 0 14;ci 11 16;bc gt .Lq0S;b .Lq5;l .Lq0R;ci 12 1;bc ne .Lq0T;lb 15 13 0;q8 0 15;b .LqN;l .Lq0T;ci 12 2;bc ne .Lq0U;ldr-h 15 13 0;q3 0 15;b .LqN;l .Lq0U;ci 12 4;bc ne .Lq0V;lw 15 13 0;q9 0 15;l .LqN;qa 0 14;ci 11 16;bc le .Lq5;l .Lq0W;si 11 11 16;qa 0 14;ci 11 16;bc gt .Lq0W;b .Lq5;l .Lq0V;ci 12 3;bc ne .Lq0X;lw 15 13 0;ub 15 15 0 23;orr-r-lsl 15 15 15 24;l .Lq0Y;sx 15 14 0;ai 14 14 6;si 11 11 6;ci 11 0;bc gt .Lq0Y;b .Lq5;l .Lq0X;ci 12 8;bc lo .LqP;l .Lq0Z;lx 15 13 0;sx 15 14 0;ai 13 13 8;ai 14 14 8;si 11 11 8;ci 11 0;bc gt .Lq0Z;b .Lq5;l .LqP;lb 15 13 0;str-b 15 14 0;ai 13 13 1;ai 14 14 1;si 11 11 1;ci 11 0;bc gt .LqP;b .Lq5;l .Lq0;sr 5 5 2;ub 5 5 61 60;sr 5 5 10;sx 5 4 0;sr 7 7 1;sx 7 4 8;mz 0 1 0;b .Lq10", __th_5);
 }
 
 /** Broadcast 32-bit signed constant `c` into NEON `vd.4s` using x14 (`movz`/`movk` + `dup.4s`). */
@@ -329,9 +444,20 @@ function xaR5aDupS4Full(vd: unknown, c: unknown, acc: unknown): unknown {
   return cons(xaR4aR2(1308888064n, vd, 14n), a0);
 }
 
+/** Hoist exact 32-bit JPEG BT.601 constants into v20..v23, v25 (.4s): 91881, -22554, -46802, 116130, 32768. */
+// local
+function xaR5aHoistJpegYcc(acc: unknown): unknown {
+  const __th_1 = acc;
+  const __th_2 = xaR5aDupS4Full(20n, 91881n, __th_1);
+  const __th_3 = xaR5aDupS4Full(21n, -22554n, __th_2);
+  const __th_4 = xaR5aDupS4Full(22n, -46802n, __th_3);
+  const __th_5 = xaR5aDupS4Full(23n, 116130n, __th_4);
+  return xaR5aDupS4Full(25n, 32768n, __th_5);
+}
+
 /**
  * Fancy 4:2:0 chroma upsample (8+2 bytes at [r0] & [r1] -> 16 u16 pixels in v_lo.8h & v_hi.8h; optional -128 if sub128).
- * Clobbers v0, v1, v28, v29, v30, v31; uses hoisted v27 = 8 (8h), v26 = 128 (8h). Preserves v2!
+ * Clobbers v0, v1, v28, v29, v30, v31; uses hoisted v27 = 8 (8h), v26 = 128 (8h), v24 = odd-bias delta (8h, when sub128). Preserves v2!
  */
 // local
 function xaR5aFancyCh(r0: unknown, r1: unknown, vLo: unknown, vHi: unknown, sub128: unknown, acc: unknown): unknown {
@@ -339,17 +465,14 @@ function xaR5aFancyCh(r0: unknown, r1: unknown, vLo: unknown, vHi: unknown, sub1
     const __th_1 = acc;
     const __th_2 = cons([sym("ldr-d"), 0n, r0, 0n], __th_1);
     const __th_3 = cons([sym("ldr-d"), 1n, r1, 0n], __th_2);
-    const __th_4 = xaSbaS("r2 789095424 0 0;r2 789095424 1 1;v-add h8 28 0 0;v-add h8 28 28 0;v-add h8 28 28 1", __th_3);
+    const __th_4 = xaSbaS("q1 0 0;q1 1 1;v-add h8 28 0 0;v-add h8 28 28 0;v-add h8 28 28 1", __th_3);
     const __th_5 = cons([sym("add-i"), 14n, r0, 2n], __th_4);
     const __th_6 = cons([sym("add-i"), 15n, r1, 2n], __th_5);
-    return xaSbaS("ldr-d 0 14 0;ldr-d 1 15 0;r2 789095424 0 0;r2 789095424 1 1;v-add h8 30 0 0;v-add h8 30 30 0;v-add h8 30 30 1;v-ext 29 28 30 2;ru 1847486429;v-add h8 31 29 29;v-add h8 31 31 29;v-add h8 31 31 27;v-add h8 28 31 28;r2 1864107008 28 28;v-add h8 30 31 30", __th_6);
+    return xaSbaS("ldr-d 0 14 0;ldr-d 1 15 0;q1 0 0;q1 1 1;v-add h8 30 0 0;v-add h8 30 30 0;v-add h8 30 30 1;v-ext 29 28 30 2;ru 1847486429;v-add h8 31 29 29;v-add h8 31 31 29;v-add h8 31 31 27;v-add h8 28 31 28;r2 1864107008 28 28;v-add h8 30 31 30", __th_6);
   })();
   const a1 = (
     al_truthy(sub128)
-      ? (() => {
-        const __th_1 = a0;
-        return xaSbaS("r2 1308756992 31 13;v-add h8 30 30 31;r2 1864107008 30 30", __th_1);
-      })()
+      ? xaSbaS("v-add h8 30 30 24;r2 1864107008 30 30", a0)
       : cons(xaR4aR2(1864107008n, 30n, 30n), a0)
   );
   const a2 = (() => {
@@ -367,27 +490,23 @@ function xaR5aFancyCh(r0: unknown, r1: unknown, vLo: unknown, vHi: unknown, sub1
 }
 
 /**
- * Convert 8 pixels (vy.8h, vcb.8h signed, vcr.8h signed) -> R/G/B in v28/v29/v30 (8h) using exact 32b JPEG BT.601!
- * Hoisted constants: v20=91881, v21=-22554, v22=-46802, v23=116130, v24=32768.
+ * Convert 8 pixels (vy.8h, vcb.8h signed, vcr.8h signed) -> R/G/B in v28/v29/v30 (.8h) via native s4 mla + uzp2.8h!
+ * Hoisted .4s constants: v20=91881, v21=-22554, v22=-46802, v23=116130, v25=32768. Zero sshr, zero sqxtn, bit-exact!
  */
 // local
 function xaR5aJpegYcc8(vy: unknown, vcb: unknown, vcr: unknown, acc: unknown): unknown {
-  const half = ((a, isHi) => {
-    const wop = (al_truthy(isHi) ? 1326490624n : 252748800n);
-    const uop = (al_truthy(isHi) ? 1863361536n : 789619712n);
-    const nop = (al_truthy(isHi) ? 1314998272n : 241256448n);
-    const __th_1 = a;
-    const __th_2 = cons(xaR4aR2(uop, 2n, vy), __th_1);
-    const __th_3 = cons(xaR4aR2(wop, 3n, vcb), __th_2);
-    const __th_4 = cons(xaR4aR2(wop, 31n, vcr), __th_3);
-    const __th_5 = xaSbaS("v-mov 25 24;r3 1319146496 25 31 20;r2 1328546816 25 25;a 25 25 2", __th_4);
-    const __th_6 = cons(xaR4aR2(nop, 28n, 25n), __th_5);
-    const __th_7 = xaSbaS("v-mov 25 24;r3 1319146496 25 3 21;r3 1319146496 25 31 22;r2 1328546816 25 25;a 25 25 2", __th_6);
-    const __th_8 = cons(xaR4aR2(nop, 29n, 25n), __th_7);
-    const __th_9 = xaSbaS("v-mov 25 24;r3 1319146496 25 3 23;r2 1328546816 25 25;a 25 25 2", __th_8);
-    return cons(xaR4aR2(nop, 30n, 25n), __th_9);
-  });
-  return half(half(acc, null), true);
+  const __th_1 = acc;
+  const __th_2 = cons(xaR4aR2(789619712n, 2n, vy), __th_1);
+  const __th_3 = xaSbaS("r2 1328567296 2 2;a 2 2 25", __th_2);
+  const __th_4 = cons(xaR4aR2(252748800n, 3n, vcb), __th_3);
+  const __th_5 = cons(xaR4aR2(252748800n, 31n, vcr), __th_4);
+  const __th_6 = xaSbaS("v-mov 28 2;p0 28 31 20;v-mov 29 2;p0 29 3 21;p0 29 31 22;v-mov 30 2;p0 30 3 23", __th_5);
+  const __th_7 = cons(xaR4aR2(1863361536n, 2n, vy), __th_6);
+  const __th_8 = xaSbaS("r2 1328567296 2 2;a 2 2 25", __th_7);
+  const __th_9 = cons(xaR4aR2(1326490624n, 31n, vcr), __th_8);
+  const __th_10 = xaSbaS("v-mov 3 2;p0 3 31 20;r3 1312839680 28 28 3", __th_9);
+  const __th_11 = cons(xaR4aR2(1326490624n, 3n, vcb), __th_10);
+  return xaSbaS("m 31 31 22;p0 31 3 21;a 31 31 2;r3 1312839680 29 29 31;p0 2 3 23;r3 1312839680 30 30 2", __th_11);
 }
 
 /**
@@ -401,14 +520,14 @@ function xaR5aVp8Yuv8(vy: unknown, vu: unknown, vv: unknown, acc: unknown): unkn
     const nop = (al_truthy(isHi) ? 1314998272n : 241256448n);
     const __th_1 = a;
     const __th_2 = cons(xaR4aR2(uop, 2n, vy), __th_1);
-    const __th_3 = xaSbaS("r3 1319148544 2 2 20;r2 1329071104 2 2", __th_2);
+    const __th_3 = xaSbaS("p7 2 2 20;r2 1329071104 2 2", __th_2);
     const __th_4 = cons(xaR4aR2(uop, 3n, vu), __th_3);
     const __th_5 = cons(xaR4aR2(uop, 31n, vv), __th_4);
-    const __th_6 = xaSbaS("r3 1319148544 16 31 21;r2 1329071104 16 16;a 16 16 2;a 16 16 25;r2 1329202176 16 16", __th_5);
+    const __th_6 = xaSbaS("p7 16 31 21;r2 1329071104 16 16;a 16 16 2;a 16 16 25;r2 1329202176 16 16", __th_5);
     const __th_7 = cons(xaR4aR2(nop, 28n, 16n), __th_6);
-    const __th_8 = xaSbaS("r3 1319148544 16 3 22;r2 1329071104 16 16;r3 1319148544 17 31 23;r2 1329071104 17 17;s 16 2 16;s 16 16 17;a 16 16 26;r2 1329202176 16 16", __th_7);
+    const __th_8 = xaSbaS("p7 16 3 22;r2 1329071104 16 16;p7 17 31 23;r2 1329071104 17 17;s 16 2 16;s 16 16 17;a 16 16 26;r2 1329202176 16 16", __th_7);
     const __th_9 = cons(xaR4aR2(nop, 29n, 16n), __th_8);
-    const __th_10 = xaSbaS("r3 1319148544 16 3 24;r2 1329071104 16 16;a 16 16 2;a 16 16 18;r2 1329202176 16 16", __th_9);
+    const __th_10 = xaSbaS("p7 16 3 24;r2 1329071104 16 16;a 16 16 2;a 16 16 18;r2 1329202176 16 16", __th_9);
     return cons(xaR4aR2(nop, 30n, 16n), __th_10);
   });
   return half(half(acc, null), true);
@@ -441,70 +560,54 @@ function xaR5aVp8Yuv8H8(vy: unknown, vu: unknown, vv: unknown, isHi: unknown, ac
 // local
 function xaR5aColorOnto(acc: unknown): unknown {
   const __th_1 = acc;
-  const __th_2 = xaSbaS("l .Lr5a_color;ci 4 20;bc lo .Lr5a_col_z;si 6 4 4;ub 6 6 4 63;ub 6 6 60 59;cbz 6 .Lr5a_col_z;ub 7 15 0 3;ub 8 15 4 27;ci 5 11;bc eq .Lr5a_c420;ci 5 12;bc eq .Lr5a_c4pl;ci 5 15;bc eq .Lr5a_vp8f;ci 5 14;bc eq .Lr5a_vfpl;b .Lr5a_col_z;l .Lr5a_c4pl;lx 9 3 8;lx 10 3 16;lx 11 3 24;lx 3 3 0;b .Lr5a_c4pgo;l .Lr5a_c420;mr 9 3;ci 7 1;bc ne .Lr5a_c4m2;ar 9 3 8;b .Lr5a_c4go;l .Lr5a_c4m2;ci 7 2;bc ne .Lr5a_c4go;sr 9 3 8;l .Lr5a_c4go;al 10 3 8 3;al 11 9 8 3;l .Lr5a_c4pgo;ai 1 1 6;ai 2 2 2;mr 12 6", __th_1);
-  const __th_3 = xaR5aDupS4Full(20n, 91881n, __th_2);
-  const __th_4 = xaR5aDupS4Full(21n, -22554n, __th_3);
-  const __th_5 = xaR5aDupS4Full(22n, -46802n, __th_4);
-  const __th_6 = xaR5aDupS4Full(23n, 116130n, __th_5);
-  const __th_7 = xaR5aDupS4Full(24n, 32768n, __th_6);
-  const __th_8 = xaSbaS("mz 14 128 0;r2 1308756992 26 14;mz 14 8 0;movn 13 0 0;ci 7 3;bc ne .Lr5a_c4bi;mz 14 7 0;mz 13 1 0;l .Lr5a_c4bi;r2 1308756992 27 14;l .Lr5a_c4lp", __th_7);
-  const __th_9 = xaR5aFancyCh(3n, 9n, 4n, 5n, true, __th_8);
-  const __th_10 = xaR5aFancyCh(10n, 11n, 6n, 7n, true, __th_9);
-  const __th_11 = xaSbaS("r2 1019282432 0 2;r2 1862837248 1 0;r2 789095424 0 0", __th_10);
-  const __th_12 = xaR5aJpegYcc8(0n, 4n, 6n, __th_11);
-  const __th_13 = xaSbaS("r2 773924864 16 28;r2 773924864 17 29;r2 773924864 18 30", __th_12);
-  const __th_14 = xaR5aJpegYcc8(1n, 5n, 7n, __th_13);
-  const __th_15 = xaSbaS("r2 1847666688 16 28;r2 1847666688 17 29;r2 1847666688 18 30;ru 1285505072;ai 3 3 8;ai 9 9 8;ai 10 10 8;ai 11 11 8;si 12 12 16;cbnz 12 .Lr5a_c4lp;mr 0 6;b .Lr5a_col_r;l .Lr5a_vfpl;lx 9 3 8;lx 10 3 16;lx 11 3 24;lx 3 3 0;b .Lr5a_vfpgo;l .Lr5a_vp8f;mr 9 3;ci 7 1;bc ne .Lr5a_vfm2;ar 9 3 8;b .Lr5a_vfgo;l .Lr5a_vfm2;ci 7 2;bc ne .Lr5a_vfgo;sr 9 3 8;l .Lr5a_vfgo;al 14 8 8 2;ar 14 14 14;ar 10 3 14;ar 11 9 14;l .Lr5a_vfpgo;ai 1 1 8;ai 2 2 2;mr 12 6;mz 14 19077 0;v-dup-gpr h8 20 14;mz 14 26149 0;v-dup-gpr h8 21 14;mz 14 6419 0;v-dup-gpr h8 22 14;mz 14 13320 0;v-dup-gpr h8 23 14;mz 14 282 0;v-dup-gpr h8 24 14;mz 14 51302 0;v-dup-gpr h8 25 14;mz 14 8708 0;v-dup-gpr h8 26 14;mz 14 47851 0;v-dup-gpr h8 2 14;mz 14 8 0;v-dup-gpr h8 27 14;ru 1325918195;l .Lr5a_vflp;ci 7 3;bc eq .Lr5a_vfnr", __th_14);
-  const __th_16 = xaR5aFancyCh(3n, 9n, 4n, 5n, null, __th_15);
-  const __th_17 = xaR5aFancyCh(10n, 11n, 6n, 7n, null, __th_16);
-  const __th_18 = xaSbaS("b .Lr5a_vfcv;l .Lr5a_vfnr;ai 14 3 1;ldr-d 4 14 0;ai 15 10 1;ldr-d 6 15 0;ru 1308899460;ru 1309030598;r2 1862837248 5 4;r2 789095424 4 4;r2 1862837248 7 6;r2 789095424 6 6;l .Lr5a_vfcv;r2 1019282432 0 2;r2 1862837248 1 0;r2 789095424 0 0", __th_17);
-  const __th_19 = xaR5aVp8Yuv8H8(0n, 4n, 6n, null, __th_18);
-  const __th_20 = xaR5aVp8Yuv8H8(1n, 5n, 7n, true, __th_19);
-  return xaSbaS("ru 1285488688;ai 3 3 8;ai 9 9 8;ai 10 10 8;ai 11 11 8;si 12 12 16;cbnz 12 .Lr5a_vflp;mr 0 6;b .Lr5a_col_r", __th_20);
+  const __th_2 = xaSbaS("l .Lq11;ci 4 20;bc lo .Lq2;si 6 4 4;ub 6 6 4 63;ub 6 6 60 59;cz 6 .Lq2;ub 7 15 0 3;ub 8 15 4 27;ci 5 11;bc eq .Lq12;ci 5 12;bc eq .Lq13;ci 5 15;bc eq .Lq14;ci 5 14;bc eq .Lq15;b .Lq2;l .Lq13;lx 9 3 8;lx 10 3 16;lx 11 3 24;lx 3 3 0;b .Lq16;l .Lq12;mr 9 3;ci 7 1;bc ne .Lq17;ar 9 3 8;b .LqQ;l .Lq17;ci 7 2;bc ne .LqQ;sr 9 3 8;l .LqQ;al 10 3 8 3;al 11 9 8 3;l .Lq16;ai 1 1 6;ai 2 2 2;mr 12 6", __th_1);
+  const __th_3 = xaR5aHoistJpegYcc(__th_2);
+  const __th_4 = xaSbaS("mz 14 128 0;q3 26 14;mz 14 8 0;movn 13 0 0;ci 7 3;bc ne .Lq18;mz 14 7 0;mz 13 1 0;l .Lq18;q3 27 14;q3 24 13;l .Lq19", __th_3);
+  const __th_5 = xaR5aFancyCh(3n, 9n, 4n, 5n, true, __th_4);
+  const __th_6 = xaR5aFancyCh(10n, 11n, 6n, 7n, true, __th_5);
+  const __th_7 = xaSbaS("q7 0 2;q5 1 0;q1 0 0", __th_6);
+  const __th_8 = xaR5aJpegYcc8(0n, 4n, 6n, __th_7);
+  const __th_9 = xaSbaS("q2 16 28;q2 17 29;q2 18 30", __th_8);
+  const __th_10 = xaR5aJpegYcc8(1n, 5n, 7n, __th_9);
+  const __th_11 = xaSbaS("q6 16 28;q6 17 29;q6 18 30;ru 1285505072;ai 3 3 8;ai 9 9 8;ai 10 10 8;ai 11 11 8;si 12 12 16;nz 12 .Lq19;mr 0 6;b .Lq9;l .Lq15;lx 9 3 8;lx 10 3 16;lx 11 3 24;lx 3 3 0;b .Lq1a;l .Lq14;mr 9 3;ci 7 1;bc ne .Lq1b;ar 9 3 8;b .LqR;l .Lq1b;ci 7 2;bc ne .LqR;sr 9 3 8;l .LqR;al 14 8 8 2;ar 14 14 14;ar 10 3 14;ar 11 9 14;l .Lq1a;ai 1 1 8;ai 2 2 2;mr 12 6;mz 14 19077 0;v-dup-gpr h8 20 14;mz 14 26149 0;v-dup-gpr h8 21 14;mz 14 6419 0;v-dup-gpr h8 22 14;mz 14 13320 0;v-dup-gpr h8 23 14;mz 14 282 0;v-dup-gpr h8 24 14;mz 14 51302 0;v-dup-gpr h8 25 14;mz 14 8708 0;v-dup-gpr h8 26 14;mz 14 47851 0;v-dup-gpr h8 2 14;mz 14 8 0;v-dup-gpr h8 27 14;ru 1325918195;l .Lq1c;ci 7 3;bc eq .Lq1d", __th_10);
+  const __th_12 = xaR5aFancyCh(3n, 9n, 4n, 5n, null, __th_11);
+  const __th_13 = xaR5aFancyCh(10n, 11n, 6n, 7n, null, __th_12);
+  const __th_14 = xaSbaS("b .Lq1e;l .Lq1d;ai 14 3 1;ldr-d 4 14 0;ai 15 10 1;ldr-d 6 15 0;ru 1308899460;ru 1309030598;q5 5 4;q1 4 4;q5 7 6;q1 6 6;l .Lq1e;q7 0 2;q5 1 0;q1 0 0", __th_13);
+  const __th_15 = xaR5aVp8Yuv8H8(0n, 4n, 6n, null, __th_14);
+  const __th_16 = xaR5aVp8Yuv8H8(1n, 5n, 7n, true, __th_15);
+  return xaSbaS("ru 1285488688;ai 3 3 8;ai 9 9 8;ai 10 10 8;ai 11 11 8;si 12 12 16;nz 12 .Lq1c;mr 0 6;b .Lq9", __th_16);
 }
 
 /**
  * Emit inline AArch64 MSB-aligned SWAR big-endian 32-bit JPEG refill into (x24=bb_msb, x25=bc) from x22=src (x23=safe_end).
- * Uses x0, x1, x2, x6 scratch; reads send_ptr from [sp+536].
+ * Uses hoisted SWAR 0xFF constants x12=0x01010101, x13=0x80808080 and calls shared `.Lqm`. Clobbers x0, x1, x2, x6 (and x30 on slow path).
  */
 // local
-function xaR5aJdecRefill(pfx: unknown, acc: unknown): unknown {
+function xaR5aJdecRefillEx(pfx: unknown, sendOff: unknown, acc: unknown): unknown {
   const lok = (pfx + "_ok");
   const lsl = (pfx + "_sl");
-  const llp = (pfx + "_lp");
-  const lff = (pfx + "_ff");
-  const ldb = (pfx + "_db");
-  const ldn = (pfx + "_dn");
-  const __th_1 = acc;
-  const __th_2 = xaSbaS("ci 25 29", __th_1);
-  const __th_3 = cons([sym("bcond"), "hs", lok], __th_2);
-  const __th_4 = xaSbaS("cr 22 23", __th_3);
-  const __th_5 = cons([sym("bcond"), "hi", lsl], __th_4);
-  const __th_6 = xaSbaS("lw 0 22 0;ru 1522534400;mz 6 65535 0;movk 6 65535 1;eor-r 6 0 6;mz 1 257 0;movk 1 257 1;sr 6 6 1;and-r 6 6 0;mz 1 32896 0;movk 1 32896 1;and-r 6 6 1", __th_5);
-  const __th_7 = cons([sym("cbnz"), 6n, lsl], __th_6);
-  const __th_8 = xaSbaS("mz 1 32 0;sr 1 1 25;lslv 0 0 1;orr-r 24 24 0;ai 25 25 32;ai 22 22 4", __th_7);
-  const __th_9 = cons([sym("b"), lok], __th_8);
-  const __th_10 = cons([sym("lbl"), lsl], __th_9);
-  const __th_11 = xaSbaS("lx 2 31 536", __th_10);
-  const __th_12 = cons([sym("lbl"), llp], __th_11);
-  const __th_13 = xaSbaS("ci 25 52", __th_12);
-  const __th_14 = cons([sym("bcond"), "hi", ldn], __th_13);
-  const __th_15 = xaSbaS("cr 22 2", __th_14);
-  const __th_16 = cons([sym("bcond"), "hs", ldn], __th_15);
-  const __th_17 = xaSbaS("lb 0 22 0;ai 22 22 1;ci 0 255", __th_16);
-  const __th_18 = cons([sym("bcond"), "ne", lff], __th_17);
-  const __th_19 = xaSbaS("cr 22 2", __th_18);
-  const __th_20 = cons([sym("bcond"), "hs", ldb], __th_19);
-  const __th_21 = xaSbaS("lb 6 22 0", __th_20);
-  const __th_22 = cons([sym("cbnz"), 6n, ldb], __th_21);
-  const __th_23 = xaSbaS("ai 22 22 1", __th_22);
-  const __th_24 = cons([sym("lbl"), lff], __th_23);
-  const __th_25 = xaSbaS("mz 1 56 0;sr 1 1 25;lslv 0 0 1;orr-r 24 24 0;ai 25 25 8", __th_24);
-  const __th_26 = cons([sym("b"), llp], __th_25);
-  const __th_27 = cons([sym("lbl"), ldb], __th_26);
-  const __th_28 = xaSbaS("si 22 22 1", __th_27);
-  const __th_29 = cons([sym("lbl"), ldn], __th_28);
-  return cons([sym("lbl"), lok], __th_29);
+  const a0 = (() => {
+    const __th_1 = acc;
+    const __th_2 = xaSbaS("ci 25 29", __th_1);
+    const __th_3 = cons([sym("bcond"), "hs", lok], __th_2);
+    const __th_4 = xaSbaS("cr 22 23", __th_3);
+    const __th_5 = cons([sym("bcond"), "hi", lsl], __th_4);
+    const __th_6 = xaSbaS("lw 0 22 0;ru 1522534400;mvn-r 6 0;sr 6 6 12;and-r 6 6 0;and-r 6 6 13", __th_5);
+    const __th_7 = cons([sym("cbnz"), 6n, lsl], __th_6);
+    const __th_8 = xaSbaS("mz 1 32 0;sr 1 1 25;lv 0 0 1;or 24 24 0;ai 25 25 32;ai 22 22 4", __th_7);
+    const __th_9 = cons([sym("b"), lok], __th_8);
+    return cons([sym("lbl"), lsl], __th_9);
+  })();
+  const a1 = ((sendOff >= 0n) ? cons([sym("ldr-x"), 2n, 31n, sendOff], a0) : xaSbaS("mr 2 21", a0));
+  const __th_1 = a1;
+  const __th_2 = xaSbaS("bl .Lqm", __th_1);
+  return cons([sym("lbl"), lok], __th_2);
+}
+
+/** Emit inline 32-bit SWAR JPEG refill for `.Lq1f` (send_ptr at [sp+536]). */
+// local
+function xaR5aJdecRefill(pfx: unknown, acc: unknown): unknown {
+  return xaR5aJdecRefillEx(pfx, 536n, acc);
 }
 
 /** Emit inline 1..16-bit canonical JPEG Huffman slow decode from MSB-aligned x24 (tbl-off=0 for DC, 512 for AC). */
@@ -517,80 +620,32 @@ function xaR5aJdecSlow(tblOff: unknown, pfx: unknown, lgot: unknown, acc: unknow
   const __th_3 = cons([sym("add-i"), 11n, 11n, tblOff], __th_2);
   const __th_4 = xaSbaS("mz 6 1 0", __th_3);
   const __th_5 = cons([sym("lbl"), llp], __th_4);
-  const __th_6 = xaSbaS("ci 6 16;bc hi .Lr5a_jd_rb;cr 6 25;bc hi .Lr5a_jd_rb;si 2 6 1;al 2 11 2 2;lw 9 2 0;sb 9 9 0 31;mz 1 64 0;sr 1 1 6;lsrv 0 24 1;cr 0 9", __th_5);
+  const __th_6 = xaSbaS("ci 6 16;bc hi .Lq1;cr 6 25;bc hi .Lq1;si 2 6 1;al 2 11 2 2;lw 9 2 0;sb 9 9 0 31;mz 1 64 0;sr 1 1 6;lsrv 0 24 1;cr 0 9", __th_5);
   const __th_7 = cons([sym("bcond"), "ge", lnx], __th_6);
-  const __th_8 = xaSbaS("lslv 24 24 6;sr 25 25 6;lw 9 2 64;sb 9 9 0 31;ar 0 0 9;ci 0 0;bc lt .Lr5a_jd_rb;ci 0 255;bc hi .Lr5a_jd_rb;ar 0 11 0;lb 0 0 128", __th_7);
+  const __th_8 = xaSbaS("lv 24 24 6;sr 25 25 6;lw 9 2 64;sb 9 9 0 31;ar 0 0 9;ci 0 0;bc lt .Lq1;ci 0 255;bc hi .Lq1;ar 0 11 0;lb 0 0 128", __th_7);
   const __th_9 = cons([sym("b"), lgot], __th_8);
   const __th_10 = cons([sym("lbl"), lnx], __th_9);
   const __th_11 = xaSbaS("ai 6 6 1", __th_10);
   return cons([sym("b"), llp], __th_11);
 }
 
-/** Emit AArch64 Baseline JPEG DC + AC Huffman decode into s32[64] at [sp+256..511] (sets x17=has_ac, [sp+672]=dc0). */
+/** Emit AArch64 Baseline JPEG DC + AC Huffman decode into s16[64] at [sp+256..383] (sets x17=has_ac, x14=bs, [sp+672]=dc0). */
 // local
 function xaR5aJdecHuff(acc: unknown): unknown {
-  const z0 = (() => {
-    const __th_1 = acc;
-    return xaSbaS("mz 17 0 0;lx 6 31 752;ci 6 1;bc eq .Lr5a_jd_zsk;v-movi0 0;ai 6 31 256;ru 2894135488;ru 2894135488;ru 2894135488;ru 2894135488;ru 2894135488;ru 2894135488;ru 2894135488;ru 2894135488;l .Lr5a_jd_zsk", __th_1);
-  })();
-  const a1 = xaR5aJdecRefill(".Lr5a_jdr", z0);
-  const a2 = (() => {
-    const __th_1 = a1;
-    return xaSbaS("ci 25 10;bc lo .Lr5a_jdc_sl;ub 0 24 54 63;lx 11 31 656;ldr-rw 0 11 0 1;cbz 0 .Lr5a_jdc_sl;ub 1 0 0 4;cr 1 25;bc hi .Lr5a_jd_rb;lslv 24 24 1;sr 25 25 1;ub 6 0 5 5;cbz 6 .Lr5a_jdc_unf;ub 0 0 10 31;si 0 0 2048;b .Lr5a_jdc_hv;l .Lr5a_jdc_sl", __th_1);
-  })();
-  const a2s = xaR5aJdecSlow(0n, ".Lr5a_jdcs", ".Lr5a_jdc_sym", a2);
-  const a2u = (() => {
-    const __th_1 = a2s;
-    return xaSbaS("l .Lr5a_jdc_unf;ub 0 0 6 31;l .Lr5a_jdc_sym;ci 0 11;bc hi .Lr5a_jd_rb;cbz 0 .Lr5a_jdc_hv;mr 9 0", __th_1);
-  })();
-  const a3 = xaR5aJdecRefill(".Lr5a_jd2", a2u);
-  const a4 = (() => {
-    const __th_1 = a3;
-    return xaSbaS("cr 9 25;bc hi .Lr5a_jd_rb;mz 1 64 0;sr 1 1 9;lsrv 0 24 1;ci 24 0;bc lt .Lr5a_jdc_p;r3 2854223872 2 31 24;lsrv 2 2 1;sr 0 31 2;l .Lr5a_jdc_p;lslv 24 24 9;sr 25 25 9;l .Lr5a_jdc_hv;lx 7 31 624;ai 11 31 592;al 11 11 7 3;lx 2 11 0;ar 0 0 2;sx 0 11 0;lx 15 31 648;ldr-h 2 15 2;sb 2 2 0 15;mul 0 0 2;sx 0 31 672;sw 0 31 256;mz 16 1 0;lx 10 31 656;add-i12 10 10 1;l .Lr5a_jda_lp;ci 16 64;bc hs .Lr5a_jda_end", __th_1);
-  })();
-  const a5 = xaR5aJdecRefill(".Lr5a_ja1", a4);
-  const a6 = (() => {
-    const __th_1 = a5;
-    return xaSbaS("ci 25 10;bc lo .Lr5a_jda_sl;ub 0 24 54 63;ldr-rw 0 10 0 1;cbz 0 .Lr5a_jda_sl;ub 1 0 0 4;cr 1 25;bc hi .Lr5a_jd_rb;lslv 24 24 1;sr 25 25 1;ub 6 0 5 5;cbz 6 .Lr5a_jda_unf;ub 6 0 6 9;ar 16 16 6;ci 16 64;bc hs .Lr5a_jd_rb;ub 0 0 10 31;si 0 0 2048;b .Lr5a_jda_st;l .Lr5a_jda_sl", __th_1);
-  })();
-  const a6s = xaR5aJdecSlow(512n, ".Lr5a_jacs", ".Lr5a_jda_sym", a6);
-  const __th_1 = (() => {
-    const __th_1 = a6s;
-    return xaSbaS("l .Lr5a_jda_unf;ub 0 0 6 31;l .Lr5a_jda_sym;cbz 0 .Lr5a_jda_end;ci 0 240;bc ne .Lr5a_jda_rs;ai 16 16 16;ci 16 64;bc hi .Lr5a_jd_rb;bc eq .Lr5a_jda_end;b .Lr5a_jda_lp;l .Lr5a_jda_rs;ub 9 0 0 3;cbz 9 .Lr5a_jd_rb;ci 9 11;bc hi .Lr5a_jd_rb;ub 6 0 4 7;ar 16 16 6;ci 16 64;bc hs .Lr5a_jd_rb", __th_1);
-  })();
-  const __th_2 = xaR5aJdecRefill(".Lr5a_ja2", __th_1);
-  const __th_3 = cons([sym("cmp-r"), 9n, 25n], __th_2);
-  const __th_4 = cons([sym("bcond"), "hi", ".Lr5a_jd_rb"], __th_3);
-  const __th_5 = cons([sym("movz"), 1n, 64n, 0n], __th_4);
-  const __th_6 = cons([sym("sub-r"), 1n, 1n, 9n], __th_5);
-  const __th_7 = cons([sym("lsrv"), 0n, 24n, 1n], __th_6);
-  const __th_8 = cons([sym("cmp-i"), 24n, 0n], __th_7);
-  const __th_9 = cons([sym("bcond"), "lt", ".Lr5a_jda_p"], __th_8);
-  const __th_10 = cons(xaR4aR3(2854223872n, 2n, 31n, 24n), __th_9);
-  const __th_11 = cons([sym("lsrv"), 2n, 2n, 1n], __th_10);
-  const __th_12 = cons([sym("sub-r"), 0n, 31n, 2n], __th_11);
-  const __th_13 = cons([sym("lbl"), ".Lr5a_jda_p"], __th_12);
-  const __th_14 = cons([sym("lslv"), 24n, 24n, 9n], __th_13);
-  const __th_15 = cons([sym("sub-r"), 25n, 25n, 9n], __th_14);
-  const __th_16 = cons([sym("lbl"), ".Lr5a_jda_st"], __th_15);
-  const __th_17 = cons([sym("ldr-x"), 6n, 31n, 752n], __th_16);
-  const __th_18 = cons([sym("cmp-i"), 6n, 1n], __th_17);
-  const __th_19 = cons([sym("bcond"), "eq", ".Lr5a_jda_sk1"], __th_18);
-  const __th_20 = cons([sym("ldr-rw"), 2n, 15n, 16n, 1n], __th_19);
-  const __th_21 = cons([sym("ubfm"), 6n, 2n, 0n, 15n], __th_20);
-  const __th_22 = cons([sym("sbfm"), 2n, 2n, 16n, 31n], __th_21);
-  const __th_23 = cons([sym("mul"), 0n, 0n, 2n], __th_22);
-  const __th_24 = cons([sym("add-i"), 11n, 0n, 1024n], __th_23);
-  const __th_25 = cons([sym("cmp-i"), 11n, 2047n], __th_24);
-  const __th_26 = cons([sym("bcond"), "hi", ".Lr5a_jd_rb"], __th_25);
-  const __th_27 = cons([sym("add-i"), 11n, 31n, 256n], __th_26);
-  const __th_28 = cons([sym("add-r-lsl"), 11n, 11n, 6n, 1n], __th_27);
-  const __th_29 = cons([sym("str-w"), 0n, 11n, 0n], __th_28);
-  const __th_30 = cons([sym("movz"), 17n, 1n, 0n], __th_29);
-  const __th_31 = cons([sym("lbl"), ".Lr5a_jda_sk1"], __th_30);
-  const __th_32 = cons([sym("add-i"), 16n, 16n, 1n], __th_31);
-  const __th_33 = cons([sym("b"), ".Lr5a_jda_lp"], __th_32);
-  return cons([sym("lbl"), ".Lr5a_jda_end"], __th_33);
+  const __th_1 = acc;
+  const __th_2 = xaSbaS("mz 17 0 0;lx 14 31 752;ci 14 1;bc eq .Lq1g;v-movi0 0;mr 6 8;ru 2894135488;ru 2894135488;ru 2894135488;ru 2894135488;l .Lq1g", __th_1);
+  const __th_3 = xaR5aJdecRefill(".Lq5r", __th_2);
+  const __th_4 = xaSbaS("ci 25 10;bc lo .LqS;ub 0 24 54 63;lx 11 31 656;ldr-rw 0 11 0 1;cbz 0 .LqS;ub 1 0 0 4;cr 1 25;bc hi .Lq1;lslv 24 24 1;sr 25 25 1;ub 6 0 5 5;cbz 6 .Lq1h;ub 0 0 10 31;si 0 0 2048;b .LqT;l .LqS", __th_3);
+  const __th_5 = xaR5aJdecSlow(0n, ".Lq5s", ".Lq1i", __th_4);
+  const __th_6 = xaSbaS("l .Lq1h;ub 0 0 6 31;l .Lq1i;ci 0 11;bc hi .Lq1;cbz 0 .LqT;mr 9 0", __th_5);
+  const __th_7 = xaR5aJdecRefill(".Lq5t", __th_6);
+  const __th_8 = xaSbaS("cr 9 25;bc hi .Lq1;mz 1 64 0;sr 1 1 9;lsrv 0 24 1;ci 24 0;bc lt .Lq1j;r3 2854223872 2 31 24;lsrv 2 2 1;sr 0 31 2;l .Lq1j;lslv 24 24 9;sr 25 25 9;l .LqT;lx 7 31 624;ai 11 31 592;al 11 11 7 3;lx 2 11 0;ar 0 0 2;sx 0 11 0;lx 15 31 648;ldr-h 2 15 2;sb 2 2 0 15;mul 0 0 2;sx 0 31 672;str-h 0 8 0;mz 16 1 0;lx 10 31 656;add-i12 10 10 1;l .LqU;ci 16 64;bc hs .Lqp", __th_7);
+  const __th_9 = xaR5aJdecRefill(".Lq5u", __th_8);
+  const __th_10 = xaSbaS("ci 25 10;bc lo .LqV;ub 0 24 54 63;ldr-rw 0 10 0 1;cbz 0 .LqV;ub 1 0 0 4;cr 1 25;bc hi .Lq1;lslv 24 24 1;sr 25 25 1;ub 6 0 5 5;cbz 6 .Lq1k;ub 6 0 6 9;ar 16 16 6;ci 16 64;bc hs .Lq1;ub 0 0 10 31;si 0 0 2048;b .Lq1l;l .LqV", __th_9);
+  const __th_11 = xaR5aJdecSlow(512n, ".Lq5v", ".Lq1m", __th_10);
+  const __th_12 = xaSbaS("l .Lq1k;ub 0 0 6 31;l .Lq1m;cbz 0 .Lqp;ci 0 240;bc ne .Lq1n;ai 16 16 16;ci 16 64;bc hi .Lq1;bc eq .Lqp;b .LqU;l .Lq1n;ub 9 0 0 3;cbz 9 .Lq1;ci 9 11;bc hi .Lq1;ub 6 0 4 7;ar 16 16 6;ci 16 64;bc hs .Lq1", __th_11);
+  const __th_13 = xaR5aJdecRefill(".Lq5w", __th_12);
+  return xaSbaS("cr 9 25;bc hi .Lq1;mz 1 64 0;sr 1 1 9;lsrv 0 24 1;ci 24 0;bc lt .Lq1o;r3 2854223872 2 31 24;lsrv 2 2 1;sr 0 31 2;l .Lq1o;lv 24 24 9;sr 25 25 9;l .Lq1l;ci 14 1;bc eq .Lq1p;ldr-rw 2 15 16 1;ub 6 2 0 15;sb 2 2 16 31;mul 0 0 2;ai 11 0 1024;ci 11 2047;bc hi .Lq1;ar 11 8 6;str-h 0 11 0;mz 17 1 0;l .Lq1p;ai 16 16 1;b .LqU;l .Lqp", __th_13);
 }
 
 /** Emit one NEON exact s4 4x4 scaled IDCT pass (IJG jidctred) from [sp+256] to [sp+0] (ncol_b=32 for Pass 1, 16 for Pass 2). */
@@ -602,7 +657,7 @@ function xaR5aIdct4PassOnto(acc: unknown, pfx: unknown, ncolB: unknown, bias: un
     const __th_1 = acc;
     const __th_2 = xaSbaS("mz 6 0 0", __th_1);
     const __th_3 = cons([sym("lbl"), lhead], __th_2);
-    const __th_4 = xaSbaS("ai 7 31 256;ar 7 7 6;ldr-q 0 7 0;ldr-q 1 7 32;ldr-q 2 7 64;ldr-q 3 7 96;ldr-q 5 7 160;ldr-q 6 7 192;ldr-q 7 7 224", __th_3);
+    const __th_4 = xaSbaS("ai 7 31 256;ar 7 7 6;lq 0 7 0;lq 1 7 32;lq 2 7 64;lq 3 7 96;lq 5 7 160;lq 6 7 192;lq 7 7 224", __th_3);
     const __th_5 = xaR5aDupS4(28n, 16384n, __th_4);
     const __th_6 = xaSbaS("m 16 0 28", __th_5);
     const __th_7 = xaR5aDupS4(28n, 15137n, __th_6);
@@ -619,18 +674,18 @@ function xaR5aIdct4PassOnto(acc: unknown, pfx: unknown, ncolB: unknown, bias: un
         : cons([sym("movz"), 14n, (bias >> 16n), 1n], a2)
     );
     const __th_1 = b0;
-    return xaSbaS("r2 1308888064 28 14;a 20 20 28;a 22 22 28", __th_1);
+    return xaSbaS("q9 28 14;a 20 20 28;a 22 22 28", __th_1);
   })();
   const __th_1 = a3;
   const __th_2 = xaSbaS("ai 7 31 0;ar 7 7 6;a 0 20 25", __th_1);
   const __th_3 = cons(xaR4aR2(sshrBase, 0n, 0n), __th_2);
-  const __th_4 = xaSbaS("str-q 0 7 0;a 0 22 24", __th_3);
+  const __th_4 = xaSbaS("sq 0 7 0;a 0 22 24", __th_3);
   const __th_5 = cons(xaR4aR2(sshrBase, 0n, 0n), __th_4);
-  const __th_6 = xaSbaS("str-q 0 7 32;s 0 22 24", __th_5);
+  const __th_6 = xaSbaS("sq 0 7 32;s 0 22 24", __th_5);
   const __th_7 = cons(xaR4aR2(sshrBase, 0n, 0n), __th_6);
-  const __th_8 = xaSbaS("str-q 0 7 64;s 0 20 25", __th_7);
+  const __th_8 = xaSbaS("sq 0 7 64;s 0 20 25", __th_7);
   const __th_9 = cons(xaR4aR2(sshrBase, 0n, 0n), __th_8);
-  const __th_10 = xaSbaS("str-q 0 7 96;ai 6 6 16", __th_9);
+  const __th_10 = xaSbaS("sq 0 7 96;ai 6 6 16", __th_9);
   const __th_11 = cons([sym("cmp-i"), 6n, ncolB], __th_10);
   return cons([sym("bcond"), "lo", lhead], __th_11);
 }
@@ -644,7 +699,7 @@ function xaR5aIdct2PassOnto(acc: unknown, pfx: unknown, ncolB: unknown, bias: un
     const __th_1 = acc;
     const __th_2 = xaSbaS("mz 6 0 0", __th_1);
     const __th_3 = cons([sym("lbl"), lhead], __th_2);
-    const __th_4 = xaSbaS("ai 7 31 256;ar 7 7 6;ldr-q 0 7 0;ldr-q 1 7 32;ldr-q 3 7 96;ldr-q 5 7 160;ldr-q 7 7 224", __th_3);
+    const __th_4 = xaSbaS("ai 7 31 256;ar 7 7 6;lq 0 7 0;lq 1 7 32;lq 3 7 96;lq 5 7 160;lq 7 7 224", __th_3);
     const __th_5 = xaR5aDupS4(28n, 32768n, __th_4);
     return xaSbaS("m 20 0 28", __th_5);
   })();
@@ -656,14 +711,14 @@ function xaR5aIdct2PassOnto(acc: unknown, pfx: unknown, ncolB: unknown, bias: un
         : cons([sym("movz"), 14n, (bias >> 16n), 1n], a1)
     );
     const __th_1 = b0;
-    return xaSbaS("r2 1308888064 28 14;a 20 20 28", __th_1);
+    return xaSbaS("q9 28 14;a 20 20 28", __th_1);
   })();
   const __th_1 = a2;
   const __th_2 = xaSbaS("ai 7 31 0;ar 7 7 6;a 0 20 24", __th_1);
   const __th_3 = cons(xaR4aR2(sshrBase, 0n, 0n), __th_2);
-  const __th_4 = xaSbaS("str-q 0 7 0;s 0 20 24", __th_3);
+  const __th_4 = xaSbaS("sq 0 7 0;s 0 20 24", __th_3);
   const __th_5 = cons(xaR4aR2(sshrBase, 0n, 0n), __th_4);
-  const __th_6 = xaSbaS("str-q 0 7 32;ai 6 6 16", __th_5);
+  const __th_6 = xaSbaS("sq 0 7 32;ai 6 6 16", __th_5);
   const __th_7 = cons([sym("cmp-i"), 6n, ncolB], __th_6);
   return cons([sym("bcond"), "lo", lhead], __th_7);
 }
@@ -682,10 +737,10 @@ function xaR5aJencPut64(pfx: unknown, acc: unknown): unknown {
   const __th_1 = acc;
   const __th_2 = xaSbaS("ar 2 25 1;ci 2 64", __th_1);
   const __th_3 = cons([sym("bcond"), "hs", lfl], __th_2);
-  const __th_4 = xaSbaS("lslv 24 24 1;orr-r 24 24 0;mr 25 2", __th_3);
+  const __th_4 = xaSbaS("lv 24 24 1;or 24 24 0;mr 25 2", __th_3);
   const __th_5 = cons([sym("b"), lnf], __th_4);
   const __th_6 = cons([sym("lbl"), lfl], __th_5);
-  const __th_7 = xaSbaS("si 2 2 64;mz 6 64 0;sr 6 6 25;lslv 24 24 6;lsrv 6 0 2;orr-r 24 24 6;ru 3670019840;mz 6 65535 0;movk 6 65535 1;movk 6 65535 2;movk 6 65535 3;eor-r 6 0 6;mz 7 257 0;movk 7 257 1;movk 7 257 2;movk 7 257 3;sr 6 6 7;and-r 6 6 0;mz 7 32896 0;movk 7 32896 1;movk 7 32896 2;movk 7 32896 3;and-r 6 6 7", __th_6);
+  const __th_7 = xaSbaS("si 2 2 64;mz 6 64 0;sr 6 6 25;lv 24 24 6;lsrv 6 0 2;or 24 24 6;ru 3670019840;mz 6 65535 0;movk 6 65535 1;movk 6 65535 2;movk 6 65535 3;eor-r 6 0 6;mz 7 257 0;movk 7 257 1;movk 7 257 2;movk 7 257 3;sr 6 6 7;and-r 6 6 0;mz 7 32896 0;movk 7 32896 1;movk 7 32896 2;movk 7 32896 3;and-r 6 6 7", __th_6);
   const __th_8 = cons([sym("cbnz"), 6n, lsl], __th_7);
   const __th_9 = xaSbaS("sx 0 22 0;ai 22 22 8", __th_8);
   const __th_10 = cons([sym("b"), lff], __th_9);
@@ -701,7 +756,7 @@ function xaR5aJencPut64(pfx: unknown, acc: unknown): unknown {
   const __th_20 = cons([sym("lbl"), lff], __th_19);
   const __th_21 = xaSbaS("mr 25 2", __th_20);
   const __th_22 = cons([sym("cbz"), 2n, (pfx + "_zr")], __th_21);
-  const __th_23 = xaSbaS("mz 6 64 0;sr 6 6 2;lslv 24 15 6;lsrv 24 24 6", __th_22);
+  const __th_23 = xaSbaS("mz 6 64 0;sr 6 6 2;lv 24 15 6;lsrv 24 24 6", __th_22);
   const __th_24 = cons([sym("b"), lnf], __th_23);
   const __th_25 = cons([sym("lbl"), (pfx + "_zr")], __th_24);
   const __th_26 = xaSbaS("mz 24 0 0", __th_25);
@@ -716,32 +771,31 @@ function xaR5aJencPut64(pfx: unknown, acc: unknown): unknown {
 function xaR5aJencHuff(acc: unknown): unknown {
   const a0 = (() => {
     const __th_1 = acc;
-    return xaSbaS("mz 0 0 0;ub 11 27 0 0;cbz 11 .Lr5a_je_dcz;ldr-h 0 31 512;sb 0 0 0 15;l .Lr5a_je_dcz;lx 7 31 1064;ai 11 31 1072;al 11 11 7 3;lx 2 11 0;sx 0 11 0;sr 0 0 2;ai 6 0 1023;ci 6 2046;bc hi .Lr5a_je_dbig;add-i12 11 21 1;ai 11 11 2052;ldr-rw 2 11 6 1;ub 1 2 16 31;ub 2 2 0 15;b .Lr5a_je_dem;l .Lr5a_je_dbig;ai 6 0 2047;ci 6 4094;bc hi .Lr5a_je_err;mz 1 11 0;sb 6 0 63 63;ar 2 0 6;ub 2 2 0 10;l .Lr5a_je_dem;mz 11 0 0;cbz 7 .Lr5a_je_db0;mz 11 16 0;l .Lr5a_je_db0;ar 11 11 1;ai 6 21 1792;al 6 6 11 3;lw 0 6 0;lw 1 6 4;orr-r 0 0 2;mr 15 0", __th_1);
+    return xaSbaS("mz 0 0 0;ub 11 27 0 0;cz 11 .Lq1q;ldr-h 0 31 512;sb 0 0 0 15;l .Lq1q;lx 7 31 1064;ai 11 31 1072;al 11 11 7 3;lx 2 11 0;sx 0 11 0;sr 0 0 2;ai 6 0 1023;ci 6 2046;bc hi .Lq1r;add-i12 11 21 1;ai 11 11 2052;ldr-rw 2 11 6 1;ub 1 2 16 31;ub 2 2 0 15;b .Lq1s;l .Lq1r;ai 6 0 2047;ci 6 4094;bc hi .Lqn;mz 1 11 0;sb 6 0 63 63;ar 2 0 6;ub 2 2 0 10;l .Lq1s;mz 11 0 0;cz 7 .Lq1t;mz 11 16 0;l .Lq1t;ar 11 11 1;ai 6 21 1792;al 6 6 11 3;lw 0 6 0;lw 1 6 4;or 0 0 2;mr 15 0", __th_1);
   })();
-  const a1 = xaR5aJencPut64(".Lr5a_jedc", a0);
+  const a1 = xaR5aJencPut64(".Lq5x", a0);
   const a2 = (() => {
     const __th_1 = a1;
-    return xaSbaS("lx 7 31 1064;add-i12 10 21 3;ai 10 10 2048;cbz 7 .Lr5a_je_ab0;ai 10 10 2048;l .Lr5a_je_ab0;add-i12 12 21 2;ai 12 12 2048;ub 27 27 1 63;mz 13 0 0;cbz 27 .Lr5a_je_aend;l .Lr5a_je_alp;ru 3670016872;ru 3670020360;si 11 27 1;and-r 27 27 11;sr 9 8 13;ai 13 8 1;ai 11 31 514;al 11 11 8 1;ldr-h 14 11 0;sb 14 14 0 15;l .Lr5a_je_zrl;ci 9 16;bc lo .Lr5a_je_asym;si 9 9 16;lw 0 10 1920;lw 1 10 1924;mr 15 0", __th_1);
+    return xaSbaS("lx 7 31 1064;add-i12 10 21 3;ai 10 10 2048;cz 7 .Lq1u;ai 10 10 2048;l .Lq1u;add-i12 12 21 2;ai 12 12 2048;ub 27 27 1 63;mz 13 0 0;cz 27 .Lq1v;l .Lq1w;ru 3670016872;ru 3670020360;si 11 27 1;and-r 27 27 11;sr 9 8 13;ai 13 8 1;ai 11 31 514;al 11 11 8 1;ldr-h 14 11 0;sb 14 14 0 15;l .Lq1x;ci 9 16;bc lo .Lq1y;si 9 9 16;lw 0 10 1920;lw 1 10 1924;mr 15 0", __th_1);
   })();
-  const a3 = xaR5aJencPut64(".Lr5a_jezr", a2);
+  const a3 = xaR5aJencPut64(".Lq5y", a2);
   const a4 = (() => {
     const __th_1 = a3;
-    return xaSbaS("b .Lr5a_je_zrl;l .Lr5a_je_asym;ai 6 14 1023;ci 6 2046;bc hi .Lr5a_je_err;al 11 12 14 2;lw 2 11 0;ub 1 2 16 31;ub 2 2 0 15;orr-r-lsl 11 1 9 4;al 11 10 11 3;lw 0 11 0;lw 1 11 4;orr-r 0 0 2;mr 15 0", __th_1);
+    return xaSbaS("b .Lq1x;l .Lq1y;ai 6 14 1023;ci 6 2046;bc hi .Lqn;al 11 12 14 2;lw 2 11 0;ub 1 2 16 31;ub 2 2 0 15;orr-r-lsl 11 1 9 4;al 11 10 11 3;lw 0 11 0;lw 1 11 4;or 0 0 2;mr 15 0", __th_1);
   })();
-  const a5 = xaR5aJencPut64(".Lr5a_jeac", a4);
+  const a5 = xaR5aJencPut64(".Lq5z", a4);
   const a6 = (() => {
     const __th_1 = a5;
-    return xaSbaS("cbnz 27 .Lr5a_je_alp;l .Lr5a_je_aend;ci 13 63;bc ge .Lr5a_je_bdn;lw 0 10 0;lw 1 10 4;mr 15 0", __th_1);
+    return xaSbaS("nz 27 .Lq1w;l .Lq1v;ci 13 63;bc ge .Lqq;lw 0 10 0;lw 1 10 4;mr 15 0", __th_1);
   })();
-  return xaR5aJencPut64(".Lr5a_jeeb", a6);
+  return xaR5aJencPut64(".Lq5A", a6);
 }
 
 /** Emit the AArch64 JPEG encoder epilogue: MCU loop advance, fast-mode bit-buffer drain, state storeback, and restore. */
 // local
 function xaR5aJencRowEpilogue(acc: unknown): unknown {
   const __th_1 = acc;
-  const __th_2 = xaSbaS("l .Lr5a_je_bdn;lx 5 31 1024;cbz 5 .Lr5a_jem_nx;ci 5 4;bc eq .Lr5a_jem_nx;mz 0 3 0;ci 5 12;bc eq .Lr5a_jeb_c;ci 5 13;bc eq .Lr5a_jeb_c;mz 0 6 0;l .Lr5a_jeb_c;lx 7 31 1056;ai 7 7 1;sx 7 31 1056;cr 7 0;bc lo .Lr5a_jeb_lp;l .Lr5a_jem_nx;ai 26 26 1;b .Lr5a_jem_lp;l .Lr5a_je_err;mz 0 2 0;sw 0 19 24;l .Lr5a_je_dn;lx 0 31 1048;cbnz 0 .Lr5a_je_st2;l .Lr5a_je_dr;ci 25 8;bc lo .Lr5a_je_st;si 25 25 8;lsrv 0 24 25;ub 0 0 0 7;str-b 0 22 0;ai 22 22 1;ci 0 255;bc ne .Lr5a_je_dr;str-b 31 22 0;ai 22 22 1;b .Lr5a_je_dr;l .Lr5a_je_st;mz 0 1 0;lslv 0 0 25;si 0 0 1;and-r 24 24 0;l .Lr5a_je_st2;sr 22 22 19;sw 22 19 0;stur-x 24 19 12;sw 25 19 20;lx 0 31 1072;ai 0 0 2048;sw 0 19 28;lx 0 31 1080;ai 0 0 2048;sw 0 19 32;lx 0 31 1088;ai 0 0 2048;sw 0 19 36;sw 26 19 56;lx 19 31 1120;lx 20 31 1128;lx 21 31 1136;lx 22 31 1144;lx 23 31 1152;lx 24 31 1160;lx 25 31 1168;lx 26 31 1176;lx 27 31 1184;ai 31 31 1216;mz 0 1 0", __th_1);
-  return xaSbaS("b .Lr5a_je_r", __th_2);
+  return xaSbaS("l .Lqq;lx 5 31 1024;cz 5 .LqW;ci 5 4;bc eq .LqW;mz 0 3 0;ci 5 12;bc eq .LqX;ci 5 13;bc eq .LqX;mz 0 6 0;l .LqX;lx 7 31 1056;ai 7 7 1;sx 7 31 1056;cr 7 0;bc lo .Lq1z;l .LqW;ai 26 26 1;b .Lq1A;l .Lqn;mz 0 2 0;sw 0 19 24;l .LqY;lx 0 31 1048;nz 0 .Lq1B;l .LqZ;ci 25 8;bc lo .Lq1C;si 25 25 8;lsrv 0 24 25;ub 0 0 0 7;str-b 0 22 0;ai 22 22 1;ci 0 255;bc ne .LqZ;str-b 31 22 0;ai 22 22 1;b .LqZ;l .Lq1C;mz 0 1 0;lv 0 0 25;si 0 0 1;and-r 24 24 0;l .Lq1B;sr 22 22 19;sw 22 19 0;stur-x 24 19 12;sw 25 19 20;lx 0 31 1072;ai 0 0 2048;sw 0 19 28;lx 0 31 1080;ai 0 0 2048;sw 0 19 32;lx 0 31 1088;ai 0 0 2048;sw 0 19 36;sw 26 19 56;lx 19 31 1120;lx 20 31 1128;lx 21 31 1136;lx 22 31 1144;lx 23 31 1152;lx 24 31 1160;lx 25 31 1168;lx 26 31 1176;lx 27 31 1184;ai 31 31 1216;mz 0 1 0;b .Lq00", __th_1);
 }
 
 /** NEON Up (16B/iter), bpp=1 tight loops, bpp in {2,3,4} Sub/Avg/FirstAvg/Paeth, plus flt 7/8/10/12/13/15 ARM64 kernels! */
@@ -750,17 +804,17 @@ function xaR5aPngUnfilterIr(lbl: unknown): unknown {
   return reverse(
     (() => {
       const __th_1 = [[sym("lbl"), lbl]];
-      const __th_2 = xaSbaS("ub 15 0 12 63;ub 5 0 4 7;ub 0 0 0 3;ci 0 2;bc eq .Lr5p_up;ci 5 1;bc eq .Lr5p_b1;ci 4 4;bc lo .Lr5p_zero;ci 5 2;bc eq .Lr5p_ok;ci 5 3;bc eq .Lr5p_ok;ci 5 4;bc ne .Lr5p_zero;l .Lr5p_ok;ci 0 4;bc eq .Lr5p_paeth;ci 0 1;bc eq .Lr5p_sub;ci 0 6;bc eq .Lr5p_sub;ci 0 3;bc eq .Lr5p_avg;ci 0 5;bc eq .Lr5p_favg;b .Lr5p_zero;l .Lr5p_up;ci 4 16;bc lo .Lr5p_zero;ub 6 4 4 63;ub 6 6 60 59;mr 0 6;l .Lr5p_uplp;r2 1019282432 0 2;r2 1019282432 1 3;v-add b16 0 0 1;r2 1015088128 0 1;si 6 6 16;cbnz 6 .Lr5p_uplp;b .Lr5p_ret;l .Lr5p_sub;v-movi0 0;mz 6 0 0;l .Lr5p_sublp;r2 3175088128 1 2;v-add b16 0 0 1;v-umov-s 12 0 0", __th_1);
-      const __th_3 = xaR5aPngStPx(".Lr5p_sub4", ".Lr5p_subn", ".Lr5p_sublp", __th_2);
-      const __th_4 = xaSbaS("mr 0 6;b .Lr5p_ret;l .Lr5p_avg;v-movi0 0;mz 6 0 0;l .Lr5p_avglp;r2 3175088128 1 2;r2 3175088128 2 3;r3 1847591936 0 0 2;v-add b16 0 0 1;v-umov-s 12 0 0", __th_3);
-      const __th_5 = xaR5aPngStPx(".Lr5p_avg4", ".Lr5p_avgn", ".Lr5p_avglp", __th_4);
-      const __th_6 = xaSbaS("mr 0 6;b .Lr5p_ret;l .Lr5p_favg;v-movi0 0;v-movi0 2;mz 6 0 0;l .Lr5p_favglp;r2 3175088128 1 2;r3 1847591936 0 0 2;v-add b16 0 0 1;v-umov-s 12 0 0", __th_5);
-      const __th_7 = xaR5aPngStPx(".Lr5p_favg4", ".Lr5p_favgn", ".Lr5p_favglp", __th_6);
-      const __th_8 = xaSbaS("mr 0 6;b .Lr5p_ret;l .Lr5p_paeth;v-movi0 0;v-movi0 1;mz 6 0 0;l .Lr5p_plp;r2 3175088128 2 2;r2 3175088128 3 3;r2 789095424 16 2;r2 789095424 17 3;v-sub h8 4 17 1;v-sub h8 5 0 1;v-add h8 6 4 5;r2 1314961408 4 4;r2 1314961408 5 5;r2 1314961408 6 6;v-smin h8 7 4 5;v-smin h8 7 7 6;v-cmeq h8 18 4 7;v-cmeq h8 19 5 7;v-bsl b16 19 17 1;v-bsl b16 18 0 19;v-add h8 18 16 18;r2 237053952 20 18;r2 789095424 0 20;v-mov 1 17;v-umov-s 12 20 0", __th_7);
-      const __th_9 = xaR5aPngStPx(".Lr5p_p4", ".Lr5p_pn", ".Lr5p_plp", __th_8);
-      const __th_10 = xaSbaS("mr 0 6;b .Lr5p_ret", __th_9);
+      const __th_2 = xaSbaS("ub 15 0 12 63;ub 5 0 4 7;ub 0 0 0 3;ci 0 2;bc eq .Lq1D;ci 5 1;bc eq .Lq0m;ci 4 4;bc lo .Lqc;ci 5 2;bc eq .Lq01;ci 5 3;bc eq .Lq01;ci 5 4;bc ne .Lqc;l .Lq01;ci 0 4;bc eq .Lq1E;ci 0 1;bc eq .Lq02;ci 0 6;bc eq .Lq02;ci 0 3;bc eq .Lq1F;ci 0 5;bc eq .Lq1G;b .Lqc;l .Lq1D;ci 4 16;bc lo .Lqc;ub 6 4 4 63;ub 6 6 60 59;mr 0 6;l .Lq1H;q7 0 2;q7 1 3;v-add b16 0 0 1;qa 0 1;si 6 6 16;nz 6 .Lq1H;b .Lq4;l .Lq02;v-movi0 0;mz 6 0 0;l .Lq1I;q0 1 2;v-add b16 0 0 1;v-umov-s 12 0 0", __th_1);
+      const __th_3 = xaR5aPngStPx(".Lq5B", ".Lq5C", ".Lq1I", __th_2);
+      const __th_4 = xaSbaS("mr 0 6;b .Lq4;l .Lq1F;v-movi0 0;mz 6 0 0;l .Lq1J;q0 1 2;q0 2 3;p2 0 0 2;v-add b16 0 0 1;v-umov-s 12 0 0", __th_3);
+      const __th_5 = xaR5aPngStPx(".Lq5D", ".Lq5E", ".Lq1J", __th_4);
+      const __th_6 = xaSbaS("mr 0 6;b .Lq4;l .Lq1G;v-movi0 0;v-movi0 2;mz 6 0 0;l .Lq1K;q0 1 2;p2 0 0 2;v-add b16 0 0 1;v-umov-s 12 0 0", __th_5);
+      const __th_7 = xaR5aPngStPx(".Lq5F", ".Lq5G", ".Lq1K", __th_6);
+      const __th_8 = xaSbaS("mr 0 6;b .Lq4;l .Lq1E;v-movi0 0;v-movi0 1;mz 6 0 0;l .Lq1L;q0 2 2;q0 3 3;q1 16 2;q1 17 3;v-sub h8 4 17 1;v-sub h8 5 0 1;v-add h8 6 4 5;r2 1314961408 4 4;r2 1314961408 5 5;r2 1314961408 6 6;v-smin h8 7 4 5;v-smin h8 7 7 6;v-cmeq h8 18 4 7;v-cmeq h8 19 5 7;v-bsl b16 19 17 1;v-bsl b16 18 0 19;v-add h8 18 16 18;r2 237053952 20 18;q1 0 20;v-mov 1 17;v-umov-s 12 20 0", __th_7);
+      const __th_9 = xaR5aPngStPx(".Lq5H", ".Lq5I", ".Lq1L", __th_8);
+      const __th_10 = xaSbaS("mr 0 6;b .Lq4", __th_9);
       const __th_11 = xaR5aPngBpp1Onto(__th_10);
-      return xaSbaS("l .Lr5p_zero;mz 0 0 0;l .Lr5p_ret;sx 31 28 224;ret", __th_11);
+      return xaSbaS("l .Lqc;mz 0 0 0;l .Lq4;sx 31 28 224;ret", __th_11);
     })()
   );
 }
@@ -771,9 +825,9 @@ function xaR5aMediaExtIr(lbl: unknown): unknown {
   return reverse(
     (() => {
       const __th_1 = [[sym("lbl"), lbl]];
-      const __th_2 = xaSbaS("ub 15 0 12 63;ub 5 0 4 7;ub 0 0 0 3;ci 0 12;bc eq .Lr5a_i32u8;ci 0 7;bc eq .Lr5a_pal8_rgb;ci 0 8;bc eq .Lr5a_pal8_rgba;b .Lr5a_ext_z", __th_1);
+      const __th_2 = xaSbaS("ub 15 0 12 63;ub 5 0 4 7;ub 0 0 0 3;ci 0 12;bc eq .Lq0H;ci 0 7;bc eq .Lq0y;ci 0 8;bc eq .Lq0E;b .Lq1M", __th_1);
       const __th_3 = xaR5aPngExtOnto(__th_2);
-      return xaSbaS("l .Lr5a_ext_z;mz 0 0 0;l .Lr5a_ext_r;sx 31 28 224;ret", __th_3);
+      return xaSbaS("l .Lq1M;mz 0 0 0;l .Lqk;sx 31 28 224;ret", __th_3);
     })()
   );
 }
@@ -785,7 +839,7 @@ function xaR5aInflateIr(lbl: unknown): unknown {
       const __th_1 = [[sym("lbl"), lbl]];
       const __th_2 = xaSbaS("ub 15 0 12 63;ub 5 0 4 7;ub 0 0 0 3", __th_1);
       const __th_3 = xaR5aInflateOnto(__th_2);
-      return xaSbaS("l .Lr5a_inf_r;sx 31 28 224;ret", __th_3);
+      return xaSbaS("l .Lq10;sx 31 28 224;ret", __th_3);
     })()
   );
 }
@@ -794,8 +848,7 @@ function xaR5aInflateIr(lbl: unknown): unknown {
 // local
 function xaR5aVp8lExtOnto(acc: unknown): unknown {
   const __th_1 = acc;
-  const __th_2 = xaSbaS("l .Lr5v_m5;mr 0 3;si 8 1 4;r2 3175088128 0 8;l .Lr5v_m5lp;ai 8 2 8;r2 3175088128 1 8;ai 8 2 4;r2 3175088128 2 8;r2 3175088128 3 1;r3 1847591936 0 0 1;r3 1847591936 0 0 2;v-add b16 0 0 3;r2 3170893824 0 1;ai 1 1 4;ai 2 2 4;si 3 3 1;cbnz 3 .Lr5v_m5lp;b .Lr5v_ret;l .Lr5v_m6;mr 0 3;si 8 1 4;r2 3175088128 0 8;l .Lr5v_m6lp;r2 3175088128 1 2;r2 3175088128 3 1;r3 1847591936 0 0 1;v-add b16 0 0 3;r2 3170893824 0 1;ai 1 1 4;ai 2 2 4;si 3 3 1;cbnz 3 .Lr5v_m6lp;b .Lr5v_ret;l .Lr5v_m10;mr 0 3;si 8 1 4;r2 3175088128 0 8;l .Lr5v_m10lp;r2 3175088128 1 2;ai 8 2 4;r2 3175088128 2 8;ai 8 2 8;r2 3175088128 4 8;r2 3175088128 3 1;r3 1847591936 0 0 1;r3 1847591936 2 2 4;r3 1847591936 0 0 2;v-add b16 0 0 3;r2 3170893824 0 1;ai 1 1 4;ai 2 2 4;si 3 3 1;cbnz 3 .Lr5v_m10lp;b .Lr5v_ret;l .Lr5v_m12;mr 0 3;si 8 1 4;r2 3175088128 0 8;l .Lr5v_m12lp;r2 3175088128 1 2;ai 8 2 4;r2 3175088128 2 8;r2 3175088128 3 1", __th_1);
-  return xaSbaS("r2 789095424 0 0;r2 789095424 1 1;r2 789095424 2 2;v-add h8 0 0 2;v-sub h8 0 0 1;r2 773924864 0 0;v-add b16 0 0 3;r2 3170893824 0 1;ai 1 1 4;ai 2 2 4;si 3 3 1;cbnz 3 .Lr5v_m12lp;b .Lr5v_ret;l .Lr5v_m13;mr 0 3;si 8 1 4;r2 3175088128 0 8;l .Lr5v_m13lp;r2 3175088128 1 2;ai 8 2 4;r2 3175088128 2 8;r2 3175088128 3 1;r3 1847591936 0 0 2;r2 789095424 0 0;r2 789095424 1 1;v-sub h8 4 0 1;v-ushr h8 5 4 15;v-add h8 4 4 5;v-sshr h8 4 4 1;v-add h8 0 0 4;r2 773924864 0 0;v-add b16 0 0 3;r2 3170893824 0 1;ai 1 1 4;ai 2 2 4;si 3 3 1;cbnz 3 .Lr5v_m13lp;b .Lr5v_ret", __th_2);
+  return xaSbaS("l .Lq1N;mr 0 3;si 8 1 4;q0 0 8;l .Lq1O;ai 8 2 8;q0 1 8;ai 8 2 4;q0 2 8;q0 3 1;p2 0 0 1;p2 0 0 2;v-add b16 0 0 3;qd 0 1;ai 1 1 4;ai 2 2 4;si 3 3 1;nz 3 .Lq1O;b .Lq3;l .Lq1P;mr 0 3;si 8 1 4;q0 0 8;l .Lq1Q;q0 1 2;q0 3 1;p2 0 0 1;v-add b16 0 0 3;qd 0 1;ai 1 1 4;ai 2 2 4;si 3 3 1;nz 3 .Lq1Q;b .Lq3;l .Lq1R;mr 0 3;si 8 1 4;q0 0 8;l .Lq1S;q0 1 2;ai 8 2 4;q0 2 8;ai 8 2 8;q0 4 8;q0 3 1;p2 0 0 1;p2 2 2 4;p2 0 0 2;v-add b16 0 0 3;qd 0 1;ai 1 1 4;ai 2 2 4;si 3 3 1;nz 3 .Lq1S;b .Lq3;l .Lq1T;mr 0 3;si 8 1 4;q0 0 8;l .Lq1U;q0 1 2;ai 8 2 4;q0 2 8;q0 3 1;q1 0 0;q1 1 1;q1 2 2;v-add h8 0 0 2;v-sub h8 0 0 1;q2 0 0;v-add b16 0 0 3;qd 0 1;ai 1 1 4;ai 2 2 4;si 3 3 1;nz 3 .Lq1U;b .Lq3;l .Lq1V;mr 0 3;si 8 1 4;q0 0 8;l .Lq1W;q0 1 2;ai 8 2 4;q0 2 8;q0 3 1;p2 0 0 2;q1 0 0;q1 1 1;v-sub h8 4 0 1;v-ushr h8 5 4 15;v-add h8 4 4 5;v-sshr h8 4 4 1;v-add h8 0 0 4;q2 0 0;v-add b16 0 0 3;qd 0 1;ai 1 1 4;ai 2 2 4;si 3 3 1;nz 3 .Lq1W;b .Lq3", __th_1);
 }
 
 /**
@@ -811,11 +864,9 @@ function xaR5aVp8lXformIr(lbl: unknown): unknown {
   return reverse(
     (() => {
       const __th_1 = a0;
-      const __th_2 = xaSbaS("ub 0 0 0 7;ci 0 0;bc eq .Lr5v_g;ci 0 14;bc eq .Lr5v_cc;ci 0 11;bc eq .Lr5v_m11;ci 0 1;bc eq .Lr5v_m1;ci 0 7;bc eq .Lr5v_m7;ci 0 5;bc eq .Lr5v_m5;ci 0 6;bc eq .Lr5v_m6;ci 0 10;bc eq .Lr5v_m10;ci 0 12;bc eq .Lr5v_m12;ci 0 13;bc eq .Lr5v_m13;ci 0 2;bc eq .Lr5v_m2;ci 0 3;bc eq .Lr5v_m3;ci 0 4;bc eq .Lr5v_vec;ci 0 8;bc eq .Lr5v_avg;ci 0 9;bc eq .Lr5v_m9;b .Lr5v_zero;l .Lr5v_m2;ai 2 2 4;b .Lr5v_vec;l .Lr5v_m3;ai 2 2 8;b .Lr5v_vec;l .Lr5v_m9;ai 2 2 4;b .Lr5v_avg;l .Lr5v_g;ci 3 4;bc lo .Lr5v_zero;mz 5 65281 0;movk 5 65281 1;movk 5 65285 2;movk 5 65285 3;mz 6 65289 0;movk 6 65289 1;movk 6 65293 2;movk 6 65293 3;sx 5 31 0;sx 6 31 8;ldr-q 2 31 0;ub 7 3 2 63;ub 7 7 62 61;mr 0 7;l .Lr5v_glp;ldr-q 0 1 0;r3 1308622848 1 0 2;v-add b16 0 0 1;r2 1015088128 0 1;si 7 7 4;cbnz 7 .Lr5v_glp;b .Lr5v_ret;l .Lr5v_cc;ci 3 4;bc lo .Lr5v_zero;lb 5 2 0;sb 5 5 0 7;ub 5 5 0 15;r2 1308888064 3 5;lb 5 2 1;sb 5 5 0 7", __th_1);
-      const __th_3 = xaSbaS("ub 5 5 0 15;r2 1308888064 4 5;lb 5 2 2;sb 5 5 0 7;ub 5 5 0 15;r2 1308888064 5 5;mz 5 255 1;r2 1308888064 6 5;mz 5 255 0;r2 1308888064 7 5;ub 7 3 2 63;ub 7 7 62 61;mr 0 7;l .Lr5v_cclp;ldr-q 0 1 0;r2 1326973952 1 0;r3 1314954240 2 1 3;r2 1327170560 2 2;r2 1328567296 2 2;r3 1310727168 2 2 6;v-add b16 0 0 2;r3 1314954240 1 1 4;r2 1327170560 1 1;r2 1326994432 2 0;r2 1326973952 2 2;r2 1865417728 2 2;r3 1314954240 2 2 5;r2 1327170560 2 2;r3 1314948096 1 1 2;r3 1310727168 1 1 7;v-add b16 0 0 1;r2 1015088128 0 1;si 7 7 4;cbnz 7 .Lr5v_cclp;b .Lr5v_ret;l .Lr5v_vec;ci 3 4;bc lo .Lr5v_zero;ub 7 3 2 63;ub 7 7 62 61;mr 0 7;l .Lr5v_veclp;ldr-q 0 1 0;r2 1019282432 1 2;v-add b16 0 0 1;r2 1015088128 0 1;si 7 7 4;cbnz 7 .Lr5v_veclp;b .Lr5v_ret;l .Lr5v_avg;ci 3 4;bc lo .Lr5v_zero;ub 7 3 2 63;ub 7 7 62 61;mr 0 7;l .Lr5v_avglp;ldr-q 0 1 0;ldr-q 1 2 0;ldur-q 2 2 4;r3 1847591936 1 1 2;v-add b16 0 0 1", __th_2);
-      const __th_4 = xaSbaS("r2 1015088128 0 1;ai 2 2 16;si 7 7 4;cbnz 7 .Lr5v_avglp;b .Lr5v_ret;l .Lr5v_m11;mr 0 3;si 8 1 4;r2 3175088128 0 8;l .Lr5v_m11lp;r2 3175088128 1 2;ai 8 2 4;r2 3175088128 2 8;r2 3175088128 3 1;r3 1847620608 4 2 1;r2 774912000 4 4;v-umov-s 9 4 0;r3 1847620608 5 0 1;r2 774912000 5 5;v-umov-s 10 5 0;cr 9 10;bc lo .Lr5v_m11l;v-mov 0 2;l .Lr5v_m11l;v-add b16 0 0 3;r2 3170893824 0 1;ai 1 1 4;ai 2 2 4;si 3 3 1;cbnz 3 .Lr5v_m11lp;b .Lr5v_ret;l .Lr5v_m1;mr 0 3;si 8 1 4;r2 3175088128 0 8;l .Lr5v_m1lp;r2 3175088128 1 1;v-add b16 0 0 1;r2 3170893824 0 1;ai 1 1 4;si 3 3 1;cbnz 3 .Lr5v_m1lp;b .Lr5v_ret;l .Lr5v_m7;mr 0 3;si 8 1 4;r2 3175088128 0 8;l .Lr5v_m7lp;ai 8 2 4;r2 3175088128 1 8;r2 3175088128 2 1;r3 1847591936 0 0 1;v-add b16 0 0 2;r2 3170893824 0 1;ai 1 1 4;ai 2 2 4;si 3 3 1;cbnz 3 .Lr5v_m7lp;b .Lr5v_ret", __th_3);
-      const __th_5 = xaR5aVp8lExtOnto(__th_4);
-      return xaSbaS("l .Lr5v_zero;mz 0 0 0;l .Lr5v_ret;ai 31 31 16;sx 31 28 224;ret", __th_5);
+      const __th_2 = xaSbaS("ub 0 0 0 7;ci 0 0;bc eq .Lq1X;ci 0 14;bc eq .Lq1Y;ci 0 11;bc eq .Lq1Z;ci 0 1;bc eq .Lq20;ci 0 7;bc eq .Lq21;ci 0 5;bc eq .Lq1N;ci 0 6;bc eq .Lq1P;ci 0 10;bc eq .Lq1R;ci 0 12;bc eq .Lq1T;ci 0 13;bc eq .Lq1V;ci 0 2;bc eq .Lq22;ci 0 3;bc eq .Lq23;ci 0 4;bc eq .Lqr;ci 0 8;bc eq .Lq03;ci 0 9;bc eq .Lq24;b .Lqi;l .Lq22;ai 2 2 4;b .Lqr;l .Lq23;ai 2 2 8;b .Lqr;l .Lq24;ai 2 2 4;b .Lq03;l .Lq1X;ci 3 4;bc lo .Lqi;mz 5 65281 0;movk 5 65281 1;movk 5 65285 2;movk 5 65285 3;mz 6 65289 0;movk 6 65289 1;movk 6 65293 2;movk 6 65293 3;sx 5 31 0;sx 6 31 8;lq 2 31 0;ub 7 3 2 63;ub 7 7 62 61;mr 0 7;l .Lq25;lq 0 1 0;r3 1308622848 1 0 2;v-add b16 0 0 1;qa 0 1;si 7 7 4;nz 7 .Lq25;b .Lq3;l .Lq1Y;ci 3 4;bc lo .Lqi;lb 5 2 0;sb 5 5 0 7;ub 5 5 0 15;q9 3 5;lb 5 2 1;sb 5 5 0 7;ub 5 5 0 15;q9 4 5;lb 5 2 2;sb 5 5 0 7;ub 5 5 0 15;q9 5 5;mz 5 255 1;q9 6 5;mz 5 255 0;q9 7 5;ub 7 3 2 63;ub 7 7 62 61;mr 0 7;l .Lq26;lq 0 1 0;r2 1326973952 1 0;p1 2 1 3;r2 1327170560 2 2;r2 1328567296 2 2;r3 1310727168 2 2 6;v-add b16 0 0 2;p1 1 1 4;r2 1327170560 1 1;r2 1326994432 2 0;r2 1326973952 2 2;r2 1865417728 2 2;p1 2 2 5;r2 1327170560 2 2;r3 1314948096 1 1 2;r3 1310727168 1 1 7;v-add b16 0 0 1;qa 0 1;si 7 7 4;nz 7 .Lq26;b .Lq3;l .Lqr;ci 3 4;bc lo .Lqi;ub 7 3 2 63;ub 7 7 62 61;mr 0 7;l .Lq27;lq 0 1 0;q7 1 2;v-add b16 0 0 1;qa 0 1;si 7 7 4;nz 7 .Lq27;b .Lq3;l .Lq03;ci 3 4;bc lo .Lqi;ub 7 3 2 63;ub 7 7 62 61;mr 0 7;l .Lq28;lq 0 1 0;lq 1 2 0;ldur-q 2 2 4;p2 1 1 2;v-add b16 0 0 1;qa 0 1;ai 2 2 16;si 7 7 4;nz 7 .Lq28;b .Lq3;l .Lq1Z;mr 0 3;si 8 1 4;q0 0 8;l .Lq29;q0 1 2;ai 8 2 4;q0 2 8;q0 3 1;p3 4 2 1;r2 774912000 4 4;v-umov-s 9 4 0;p3 5 0 1;r2 774912000 5 5;v-umov-s 10 5 0;cr 9 10;bc lo .Lq2a;v-mov 0 2;l .Lq2a;v-add b16 0 0 3;qd 0 1;ai 1 1 4;ai 2 2 4;si 3 3 1;nz 3 .Lq29;b .Lq3;l .Lq20;mr 0 3;si 8 1 4;q0 0 8;l .Lq2b;q0 1 1;v-add b16 0 0 1;qd 0 1;ai 1 1 4;si 3 3 1;nz 3 .Lq2b;b .Lq3;l .Lq21;mr 0 3;si 8 1 4;q0 0 8;l .Lq2c;ai 8 2 4;q0 1 8;q0 2 1;p2 0 0 1;v-add b16 0 0 2;qd 0 1;ai 1 1 4;ai 2 2 4;si 3 3 1;nz 3 .Lq2c;b .Lq3", __th_1);
+      const __th_3 = xaR5aVp8lExtOnto(__th_2);
+      return xaSbaS("l .Lqi;mz 0 0 0;l .Lq3;ai 31 31 16;sx 31 28 224;ret", __th_3);
     })()
   );
 }
@@ -828,18 +879,18 @@ function xaR5aVp8lXformIr(lbl: unknown): unknown {
 function xaR5aIdct8x8Ir(lbl: unknown): unknown {
   const a0 = (() => {
     const __th_1 = [[sym("lbl"), lbl]];
-    return xaSbaS("si 31 31 512;ai 4 31 256;mr 5 2;mz 6 64 0;mz 8 0 0;l .Lr5i_ld;lx 7 5 0;ai 9 7 1024;orr-r 8 8 9;sw 7 4 0;ai 5 5 8;ai 4 4 4;si 6 6 1;cbnz 6 .Lr5i_ld;ub 8 8 11 63;cbnz 8 .Lr5i_fail", __th_1);
+    return xaSbaS("si 31 31 512;ai 4 31 256;mr 5 2;mz 6 64 0;mz 8 0 0;l .Lq2d;lx 7 5 0;ai 9 7 1024;or 8 8 9;sw 7 4 0;ai 5 5 8;ai 4 4 4;si 6 6 1;nz 6 .Lq2d;ub 8 8 11 63;nz 8 .Lq2e", __th_1);
   })();
-  const a1 = xaR5aIdctPassOnto(a0, ".Lr5i_p1", 256n, 0n, 1024n, 11n);
+  const a1 = xaR5aIdctPassOnto(a0, ".Lq5J", 256n, 0n, 1024n, 11n);
   const a2 = (() => {
     const __th_1 = a1;
-    return xaSbaS("mz 6 0 0;l .Lr5i_tr;ub 7 6 3 5;ub 8 6 0 2;ub 9 6 62 61;ai 10 31 0;ar 10 10 9;lw 11 10 0;ub 12 8 61 60;ar 12 12 7;ub 12 12 62 61;ai 10 31 256;ar 10 10 12;sw 11 10 0;ai 6 6 1;ci 6 64;bc lo .Lr5i_tr", __th_1);
+    return xaSbaS("mz 6 0 0;l .Lq2f;ub 7 6 3 5;ub 8 6 0 2;ub 9 6 62 61;ai 10 31 0;ar 10 10 9;lw 11 10 0;ub 12 8 61 60;ar 12 12 7;ub 12 12 62 61;ai 10 31 256;ar 10 10 12;sw 11 10 0;ai 6 6 1;ci 6 64;bc lo .Lq2f", __th_1);
   })();
-  const a3 = xaR5aIdctPassOnto(a2, ".Lr5i_p2", 256n, 0n, 131072n, 18n);
+  const a3 = xaR5aIdctPassOnto(a2, ".Lq5K", 256n, 0n, 131072n, 18n);
   return reverse(
     (() => {
       const __th_1 = a3;
-      return xaSbaS("ub 1 1 62 61;mz 6 0 0;l .Lr5i_st;mz 7 0 0;l .Lr5i_stc;ub 8 7 61 60;ar 8 8 6;ub 8 8 62 61;ai 9 31 0;ar 9 9 8;lw 10 9 0;sb 10 10 0 31;ai 10 10 128;ci 10 0;bc ge .Lr5i_hi;mz 10 0 0;l .Lr5i_hi;ci 10 255;bc le .Lr5i_ok;mz 10 255 0;l .Lr5i_ok;ar 11 0 7;str-b 10 11 0;ai 7 7 1;ci 7 8;bc lo .Lr5i_stc;ar 0 0 1;ai 6 6 1;ci 6 8;bc lo .Lr5i_st;mz 0 1 0;b .Lr5i_ret;l .Lr5i_fail;mz 0 0 0;l .Lr5i_ret;ai 31 31 512;sx 31 28 224;ret", __th_1);
+      return xaSbaS("ub 1 1 62 61;mz 6 0 0;l .Lq2g;mz 7 0 0;l .Lq2h;ub 8 7 61 60;ar 8 8 6;ub 8 8 62 61;ai 9 31 0;ar 9 9 8;lw 10 9 0;sb 10 10 0 31;ai 10 10 128;ci 10 0;bc ge .Lq2i;mz 10 0 0;l .Lq2i;ci 10 255;bc le .Lq2j;mz 10 255 0;l .Lq2j;ar 11 0 7;str-b 10 11 0;ai 7 7 1;ci 7 8;bc lo .Lq2h;ar 0 0 1;ai 6 6 1;ci 6 8;bc lo .Lq2g;mz 0 1 0;b .Lq2k;l .Lq2e;mz 0 0 0;l .Lq2k;ai 31 31 512;sx 31 28 224;ret", __th_1);
     })()
   );
 }
@@ -882,7 +933,7 @@ function xaR5aIdctPassOnto(acc: unknown, pfx: unknown, inOff: unknown, outOff: u
     const __th_2 = xaSbaS("mz 6 0 0", __th_1);
     const __th_3 = cons([sym("lbl"), lhead], __th_2);
     const __th_4 = cons([sym("add-i"), 7n, 31n, inOff], __th_3);
-    const __th_5 = xaSbaS("ar 7 7 6;ldr-q 0 7 0;ldr-q 1 7 32;ldr-q 2 7 64;ldr-q 3 7 96;ldr-q 4 7 128;ldr-q 5 7 160;ldr-q 6 7 192;ldr-q 7 7 224;a 16 0 4;s 17 0 4", __th_4);
+    const __th_5 = xaSbaS("ar 7 7 6;lq 0 7 0;lq 1 7 32;lq 2 7 64;lq 3 7 96;lq 4 7 128;lq 5 7 160;lq 6 7 192;lq 7 7 224;a 16 0 4;s 17 0 4", __th_4);
     const __th_6 = xaR5aDupS4(28n, 8192n, __th_5);
     const __th_7 = xaSbaS("m 16 16 28;m 17 17 28", __th_6);
     const __th_8 = xaR5aDupS4(28n, 4433n, __th_7);
@@ -903,27 +954,27 @@ function xaR5aIdctPassOnto(acc: unknown, pfx: unknown, inOff: unknown, outOff: u
         : cons([sym("movz"), 14n, (bias >> 16n), 1n], a4)
     );
     const __th_1 = b0;
-    return xaSbaS("r2 1308888064 28 14;a 20 20 28;a 21 21 28;a 22 22 28;a 23 23 28", __th_1);
+    return xaSbaS("q9 28 14;a 20 20 28;a 21 21 28;a 22 22 28;a 23 23 28", __th_1);
   })();
   const __th_1 = a5;
   const __th_2 = cons([sym("add-i"), 7n, 31n, outOff], __th_1);
   const __th_3 = xaSbaS("ar 7 7 6;a 0 20 27", __th_2);
   const __th_4 = cons(xaR4aR2(sshrBase, 0n, 0n), __th_3);
-  const __th_5 = xaSbaS("str-q 0 7 0;s 0 20 27", __th_4);
+  const __th_5 = xaSbaS("sq 0 7 0;s 0 20 27", __th_4);
   const __th_6 = cons(xaR4aR2(sshrBase, 0n, 0n), __th_5);
-  const __th_7 = xaSbaS("str-q 0 7 224;a 0 22 26", __th_6);
+  const __th_7 = xaSbaS("sq 0 7 224;a 0 22 26", __th_6);
   const __th_8 = cons(xaR4aR2(sshrBase, 0n, 0n), __th_7);
-  const __th_9 = xaSbaS("str-q 0 7 32;s 0 22 26", __th_8);
+  const __th_9 = xaSbaS("sq 0 7 32;s 0 22 26", __th_8);
   const __th_10 = cons(xaR4aR2(sshrBase, 0n, 0n), __th_9);
-  const __th_11 = xaSbaS("str-q 0 7 192;a 0 23 25", __th_10);
+  const __th_11 = xaSbaS("sq 0 7 192;a 0 23 25", __th_10);
   const __th_12 = cons(xaR4aR2(sshrBase, 0n, 0n), __th_11);
-  const __th_13 = xaSbaS("str-q 0 7 64;s 0 23 25", __th_12);
+  const __th_13 = xaSbaS("sq 0 7 64;s 0 23 25", __th_12);
   const __th_14 = cons(xaR4aR2(sshrBase, 0n, 0n), __th_13);
-  const __th_15 = xaSbaS("str-q 0 7 160;a 0 21 24", __th_14);
+  const __th_15 = xaSbaS("sq 0 7 160;a 0 21 24", __th_14);
   const __th_16 = cons(xaR4aR2(sshrBase, 0n, 0n), __th_15);
-  const __th_17 = xaSbaS("str-q 0 7 96;s 0 21 24", __th_16);
+  const __th_17 = xaSbaS("sq 0 7 96;s 0 21 24", __th_16);
   const __th_18 = cons(xaR4aR2(sshrBase, 0n, 0n), __th_17);
-  const __th_19 = xaSbaS("str-q 0 7 128;ai 6 6 16;ci 6 32", __th_18);
+  const __th_19 = xaSbaS("sq 0 7 128;ai 6 6 16;ci 6 32", __th_18);
   return cons([sym("bcond"), "lo", lhead], __th_19);
 }
 
@@ -941,7 +992,7 @@ function xaR5aFdctPassOnto(acc: unknown, pfx: unknown, inOff: unknown, outOff: u
     const __th_2 = xaSbaS("mz 6 0 0", __th_1);
     const __th_3 = cons([sym("lbl"), lhead], __th_2);
     const __th_4 = cons([sym("add-i"), 7n, 31n, inOff], __th_3);
-    const __th_5 = xaSbaS("ar 7 7 6;ldr-q 0 7 0;ldr-q 1 7 32;ldr-q 2 7 64;ldr-q 3 7 96;ldr-q 4 7 128;ldr-q 5 7 160;ldr-q 6 7 192;ldr-q 7 7 224;a 16 0 7;s 20 0 7;a 17 1 6;s 21 1 6;a 18 2 5;s 22 2 5;a 19 3 4;s 23 3 4;a 0 16 19;s 1 16 19;a 2 17 18;s 3 17 18", __th_4);
+    const __th_5 = xaSbaS("ar 7 7 6;lq 0 7 0;lq 1 7 32;lq 2 7 64;lq 3 7 96;lq 4 7 128;lq 5 7 160;lq 6 7 192;lq 7 7 224;a 16 0 7;s 20 0 7;a 17 1 6;s 21 1 6;a 18 2 5;s 22 2 5;a 19 3 4;s 23 3 4;a 0 16 19;s 1 16 19;a 2 17 18;s 3 17 18", __th_4);
     const __th_6 = cons([sym("add-i"), 7n, 31n, outOff], __th_5);
     return xaSbaS("ar 7 7 6;a 4 0 2;s 5 0 2", __th_6);
   })();
@@ -962,7 +1013,7 @@ function xaR5aFdctPassOnto(acc: unknown, pfx: unknown, inOff: unknown, outOff: u
   );
   const a2 = (() => {
     const __th_1 = a1;
-    const __th_2 = xaSbaS("str-q 4 7 0;str-q 5 7 128", __th_1);
+    const __th_2 = xaSbaS("sq 4 7 0;sq 5 7 128", __th_1);
     const __th_3 = xaR5aDupS4(28n, 4433n, __th_2);
     const __th_4 = xaSbaS("m 4 3 28;m 5 1 28", __th_3);
     const __th_5 = xaR5aDupS4(28n, 10703n, __th_4);
@@ -973,7 +1024,7 @@ function xaR5aFdctPassOnto(acc: unknown, pfx: unknown, inOff: unknown, outOff: u
     const __th_10 = xaSbaS("a 4 4 28;a 5 5 28", __th_9);
     const __th_11 = cons(xaR4aR2(sshrAc, 4n, 4n), __th_10);
     const __th_12 = cons(xaR4aR2(sshrAc, 5n, 5n), __th_11);
-    return xaSbaS("str-q 4 7 64;str-q 5 7 192", __th_12);
+    return xaSbaS("sq 4 7 64;sq 5 7 192", __th_12);
   })();
   const a3 = xaR5aS4Dot4(a2, 24n, 23n, -11363n, 22n, 9633n, 21n, -6436n, 20n, 2260n);
   const a4 = xaR5aS4Dot4(a3, 25n, 23n, 9633n, 22n, 2261n, 21n, -11362n, 20n, 6437n);
@@ -983,13 +1034,13 @@ function xaR5aFdctPassOnto(acc: unknown, pfx: unknown, inOff: unknown, outOff: u
   const __th_2 = xaR5aDupS4(28n, bias, __th_1);
   const __th_3 = xaSbaS("a 24 24 28", __th_2);
   const __th_4 = cons(xaR4aR2(sshrAc, 24n, 24n), __th_3);
-  const __th_5 = xaSbaS("str-q 24 7 224;a 25 25 28", __th_4);
+  const __th_5 = xaSbaS("sq 24 7 224;a 25 25 28", __th_4);
   const __th_6 = cons(xaR4aR2(sshrAc, 25n, 25n), __th_5);
-  const __th_7 = xaSbaS("str-q 25 7 160;a 26 26 28", __th_6);
+  const __th_7 = xaSbaS("sq 25 7 160;a 26 26 28", __th_6);
   const __th_8 = cons(xaR4aR2(sshrAc, 26n, 26n), __th_7);
-  const __th_9 = xaSbaS("str-q 26 7 96;a 27 27 28", __th_8);
+  const __th_9 = xaSbaS("sq 26 7 96;a 27 27 28", __th_8);
   const __th_10 = cons(xaR4aR2(sshrAc, 27n, 27n), __th_9);
-  const __th_11 = xaSbaS("str-q 27 7 32;ai 6 6 16;ci 6 32", __th_10);
+  const __th_11 = xaSbaS("sq 27 7 32;ai 6 6 16;ci 6 32", __th_10);
   return cons([sym("bcond"), "lo", lhead], __th_11);
 }
 
@@ -998,18 +1049,18 @@ function xaR5aFdctPassOnto(acc: unknown, pfx: unknown, inOff: unknown, outOff: u
 function xaR5aFdct8x8Ir(lbl: unknown): unknown {
   const a0 = (() => {
     const __th_1 = [[sym("lbl"), lbl]];
-    return xaSbaS("si 31 31 512;mz 6 0 0;l .Lr5f_ldr;mz 7 0 0;l .Lr5f_ldc;ar 8 2 7;lb 9 8 0;si 9 9 128;ub 10 7 61 60;ar 10 10 6;ub 10 10 62 61;ai 11 31 256;ar 11 11 10;sw 9 11 0;ai 7 7 1;ci 7 8;bc lo .Lr5f_ldc;ar 2 2 3;ai 6 6 1;ci 6 8;bc lo .Lr5f_ldr", __th_1);
+    return xaSbaS("si 31 31 512;mz 6 0 0;l .Lq2l;mz 7 0 0;l .Lq2m;ar 8 2 7;lb 9 8 0;si 9 9 128;ub 10 7 61 60;ar 10 10 6;ub 10 10 62 61;ai 11 31 256;ar 11 11 10;sw 9 11 0;ai 7 7 1;ci 7 8;bc lo .Lq2m;ar 2 2 3;ai 6 6 1;ci 6 8;bc lo .Lq2l", __th_1);
   })();
-  const a1 = xaR5aFdctPassOnto(a0, ".Lr5f_p1", 256n, 0n, null);
+  const a1 = xaR5aFdctPassOnto(a0, ".Lq5L", 256n, 0n, null);
   const a2 = (() => {
     const __th_1 = a1;
-    return xaSbaS("mz 6 0 0;l .Lr5f_tr;ub 7 6 3 5;ub 8 6 0 2;ub 9 6 62 61;ai 10 31 0;ar 10 10 9;lw 11 10 0;ub 12 8 61 60;ar 12 12 7;ub 12 12 62 61;ai 10 31 256;ar 10 10 12;sw 11 10 0;ai 6 6 1;ci 6 64;bc lo .Lr5f_tr", __th_1);
+    return xaSbaS("mz 6 0 0;l .Lq2n;ub 7 6 3 5;ub 8 6 0 2;ub 9 6 62 61;ai 10 31 0;ar 10 10 9;lw 11 10 0;ub 12 8 61 60;ar 12 12 7;ub 12 12 62 61;ai 10 31 256;ar 10 10 12;sw 11 10 0;ai 6 6 1;ci 6 64;bc lo .Lq2n", __th_1);
   })();
-  const a3 = xaR5aFdctPassOnto(a2, ".Lr5f_p2", 256n, 0n, true);
+  const a3 = xaR5aFdctPassOnto(a2, ".Lq5M", 256n, 0n, true);
   return reverse(
     (() => {
       const __th_1 = a3;
-      return xaSbaS("ub 1 1 61 60;ar 1 0 1;mz 6 0 0;mz 15 0 0;l .Lr5f_q;ub 7 6 62 61;ai 8 31 0;ar 8 8 7;lw 9 8 0;sb 9 9 0 31;ub 7 6 61 60;ar 8 4 7;lx 10 8 0;mz 11 0 0;ci 9 0;bc ge .Lr5f_pos;sr 9 31 9;mz 11 1 0;l .Lr5f_pos;ub 12 10 62 61;ar 9 9 12;ub 9 9 3 63;ar 12 5 12;lw 12 12 0;mul 9 9 12;ub 9 9 24 63;cbz 11 .Lr5f_sgn;sr 9 31 9;l .Lr5f_sgn;ub 12 6 3 5;ub 13 6 0 2;ar 14 12 13;ci 14 7;bc gt .Lr5f_hi;ai 7 14 1;mul 7 14 7;ub 7 7 1 63;ub 10 14 0 0;cbnz 10 .Lr5f_lo1;ar 7 7 13;b .Lr5f_zok;l .Lr5f_lo1;ar 7 7 12;b .Lr5f_zok;l .Lr5f_hi;mz 7 14 0;sr 7 7 14;ai 8 7 1;ai 10 7 2;mul 8 8 10;ub 8 8 1 63;mz 7 64 0;sr 7 7 8;si 10 14 7;ub 8 14 0 0;cbnz 8 .Lr5f_hi1;sr 13 13 10;ar 7 7 13;b .Lr5f_zok;l .Lr5f_hi1;sr 12 12 10;ar 7 7 12;l .Lr5f_zok;ub 8 7 61 60;ar 8 1 8;sx 9 8 0;cbz 9 .Lr5f_nq;cr 7 15;bc le .Lr5f_nq;mr 15 7;l .Lr5f_nq;ai 6 6 1;ci 6 64;bc lo .Lr5f_q;sx 15 0 0;ai 31 31 512;mz 0 1 0;sx 31 28 224;ret", __th_1);
+      return xaSbaS("ub 1 1 61 60;ar 1 0 1;mz 6 0 0;mz 15 0 0;l .Lq2o;ub 7 6 62 61;ai 8 31 0;ar 8 8 7;lw 9 8 0;sb 9 9 0 31;ub 7 6 61 60;ar 8 4 7;lx 10 8 0;mz 11 0 0;ci 9 0;bc ge .Lq2p;sr 9 31 9;mz 11 1 0;l .Lq2p;ub 12 10 62 61;ar 9 9 12;ub 9 9 3 63;ar 12 5 12;lw 12 12 0;mul 9 9 12;ub 9 9 24 63;cz 11 .Lq2q;sr 9 31 9;l .Lq2q;ub 12 6 3 5;ub 13 6 0 2;ar 14 12 13;ci 14 7;bc gt .Lq2r;ai 7 14 1;mul 7 14 7;ub 7 7 1 63;ub 10 14 0 0;nz 10 .Lq2s;ar 7 7 13;b .Lqs;l .Lq2s;ar 7 7 12;b .Lqs;l .Lq2r;mz 7 14 0;sr 7 7 14;ai 8 7 1;ai 10 7 2;mul 8 8 10;ub 8 8 1 63;mz 7 64 0;sr 7 7 8;si 10 14 7;ub 8 14 0 0;nz 8 .Lq2t;sr 13 13 10;ar 7 7 13;b .Lqs;l .Lq2t;sr 12 12 10;ar 7 7 12;l .Lqs;ub 8 7 61 60;ar 8 1 8;sx 9 8 0;cz 9 .Lq04;cr 7 15;bc le .Lq04;mr 15 7;l .Lq04;ai 6 6 1;ci 6 64;bc lo .Lq2o;sx 15 0 0;ai 31 31 512;mz 0 1 0;sx 31 28 224;ret", __th_1);
     })()
   );
 }
@@ -1028,14 +1079,14 @@ function xaR5aLpfApply(r: unknown, d: unknown, addP: unknown, acc: unknown): unk
 function xaR5aLpfMbDelta(fac: unknown, acc: unknown): unknown {
   const __th_1 = acc;
   const __th_2 = cons([sym("movz"), 14n, fac, 0n], __th_1);
-  return xaSbaS("r2 1308756992 28 14;r3 1314954240 20 18 28;r3 1314954240 28 19 28;v-add h8 20 20 21;v-add h8 28 28 21;r2 1327039488 20 20;r2 1327039488 28 28;r2 237062144 20 20;r2 1310803968 20 28", __th_2);
+  return xaSbaS("q3 28 14;p1 20 18 28;p1 28 19 28;v-add h8 20 20 21;v-add h8 28 28 21;r2 1327039488 20 20;r2 1327039488 28 28;r2 237062144 20 20;r2 1310803968 20 28", __th_2);
 }
 
 /** Helper: transpose 8x8 u8 in v0..v7 in-place (uses v16..v23; leaves rows 0..7 in v0..v7 low 64 bits). */
 // local
 function xaR5aLpfTr8x8(acc: unknown): unknown {
   const __th_1 = acc;
-  return xaSbaS("r3 1308633088 16 0 1;r3 1308649472 17 0 1;r3 1308633088 18 2 3;r3 1308649472 19 2 3;r3 1308633088 20 4 5;r3 1308649472 21 4 5;r3 1308633088 22 6 7;r3 1308649472 23 6 7;r3 1312827392 0 16 18;r3 1312843776 2 16 18;r3 1312827392 1 17 19;r3 1312843776 3 17 19;r3 1312827392 4 20 22;r3 1312843776 6 20 22;r3 1312827392 5 21 23;r3 1312843776 7 21 23;r3 1317021696 16 0 4;r3 1317038080 20 0 4;r3 1317021696 17 1 5;r3 1317038080 21 1 5;r3 1317021696 18 2 6;r3 1317038080 22 2 6;r3 1317021696 19 3 7;r3 1317038080 23 3 7;v-mov 0 16;v-mov 1 17;v-mov 2 18;v-mov 3 19;v-mov 4 20;v-mov 5 21;v-mov 6 22;v-mov 7 23", __th_1);
+  return xaSbaS("r3 1308633088 16 0 1;r3 1308649472 17 0 1;r3 1308633088 18 2 3;r3 1308649472 19 2 3;r3 1308633088 20 4 5;r3 1308649472 21 4 5;r3 1308633088 22 6 7;r3 1308649472 23 6 7;r3 1312827392 0 16 18;r3 1312843776 2 16 18;r3 1312827392 1 17 19;r3 1312843776 3 17 19;r3 1312827392 4 20 22;r3 1312843776 6 20 22;r3 1312827392 5 21 23;r3 1312843776 7 21 23;p4 16 0 4;p5 20 0 4;p4 17 1 5;p5 21 1 5;p4 18 2 6;p5 22 2 6;p4 19 3 7;p5 23 3 7;v-mov 0 16;v-mov 1 17;v-mov 2 18;v-mov 3 19;v-mov 4 20;v-mov 5 21;v-mov 6 22;v-mov 7 23", __th_1);
 }
 
 /** Helper: zero upper 8 bytes of v25 (fmask) unconditionally when eight-only, else when x4 != 16. */
@@ -1062,13 +1113,13 @@ function xaR5aLpfCore(pfx: unknown, lskip: unknown, eightOnly: unknown, acc: unk
   const lin = (pfx + "_in");
   const ldone = (pfx + "_dn");
   const __th_1 = acc;
-  const __th_2 = xaSbaS("v-movi0 30;mz 14 128 0;r2 1308691456 29 14;r3 1847620608 16 2 3;r3 1847620608 17 4 5;r3 1847616512 18 16 17;r2 1308691456 28 8;r3 1847602176 24 18 28;v-cmeq b16 24 24 30;v-cmeq b16 28 30 30;e 24 24 28;r3 1847620608 16 1 2;r3 1847616512 18 18 16;r3 1847620608 16 5 6;r3 1847616512 18 18 16;r3 1847620608 16 0 1;r3 1847616512 18 18 16;r3 1847620608 16 6 7;r3 1847616512 18 18 16;r2 1308691456 28 5;r3 1847602176 25 18 28;v-cmeq b16 25 25 30;r3 1847620608 16 3 4;r3 1847620608 17 2 5;ai 14 6 1;r2 1308756992 28 14;r2 789095424 18 16;r2 789095424 19 17;r2 1326601216 18 18;v-add h8 18 18 19;r3 1314927616 20 28 18;r2 1862837248 18 16;r2 1862837248 19 17;r2 1326601216 18 18;v-add h8 18 18 19;r3 1314927616 21 28 18;r2 237062144 26 20;r2 1310803968 26 21;n 25 25 26", __th_1);
+  const __th_2 = xaSbaS("v-movi0 30;mz 14 128 0;q8 29 14;p3 16 2 3;p3 17 4 5;r3 1847616512 18 16 17;q8 28 8;r3 1847602176 24 18 28;v-cmeq b16 24 24 30;v-cmeq b16 28 30 30;e 24 24 28;p3 16 1 2;r3 1847616512 18 18 16;p3 16 5 6;r3 1847616512 18 18 16;p3 16 0 1;r3 1847616512 18 18 16;p3 16 6 7;r3 1847616512 18 18 16;q8 28 5;r3 1847602176 25 18 28;v-cmeq b16 25 25 30;p3 16 3 4;p3 17 2 5;ai 14 6 1;q3 28 14;q1 18 16;q1 19 17;r2 1326601216 18 18;v-add h8 18 18 19;r3 1314927616 20 28 18;q5 18 16;q5 19 17;r2 1326601216 18 18;v-add h8 18 18 19;r3 1314927616 21 28 18;r2 237062144 26 20;r2 1310803968 26 21;n 25 25 26", __th_1);
   const __th_3 = xaR5aLpfMask8(eightOnly, l8, __th_2);
   const __th_4 = xaSbaS("r2 1848682496 28 25;v-umov-s 14 28 0", __th_3);
   const __th_5 = cons([sym("cbz"), 14n, lskip], __th_4);
-  const __th_6 = xaSbaS("r3 1314921472 26 25 24;r2 1848682496 28 26;v-umov-s 12 28 0;e 18 2 29;e 19 5 29;r3 1310731264 20 18 19;r2 252224512 18 20;r2 1325966336 19 20;mz 14 3 0;r2 1308756992 28 14;r2 789095424 16 4;r2 789095424 20 3;v-sub h8 16 16 20;r3 1314954240 16 16 28;r2 1862837248 17 4;r2 1862837248 20 3;v-sub h8 17 17 20;r3 1314954240 17 17 28;v-add h8 18 18 16;v-add h8 19 19 17;r2 237062144 27 18;r2 1310803968 27 19;n 27 27 25;mz 14 4 0;r2 1308691456 28 14;r3 1310723072 22 27 28;r2 1326253056 22 22;mz 14 3 0;r2 1308691456 28 14;r3 1310723072 23 27 28;r2 1326253056 23 23", __th_5);
+  const __th_6 = xaSbaS("r3 1314921472 26 25 24;r2 1848682496 28 26;v-umov-s 12 28 0;e 18 2 29;e 19 5 29;r3 1310731264 20 18 19;r2 252224512 18 20;r2 1325966336 19 20;mz 14 3 0;q3 28 14;q1 16 4;q1 20 3;v-sub h8 16 16 20;p1 16 16 28;q5 17 4;q5 20 3;v-sub h8 17 17 20;p1 17 17 28;v-add h8 18 18 16;v-add h8 19 19 17;r2 237062144 27 18;r2 1310803968 27 19;n 27 27 25;mz 14 4 0;q8 28 14;r3 1310723072 22 27 28;r2 1326253056 22 22;mz 14 3 0;q8 28 14;r3 1310723072 23 27 28;r2 1326253056 23 23", __th_5);
   const __th_7 = cons([sym("cbz"), 10n, lin], __th_6);
-  const __th_8 = xaSbaS("r3 1314921472 26 27 24;r2 252224512 18 26;r2 1325966336 19 26;mz 14 63 0;r2 1308756992 21 14", __th_7);
+  const __th_8 = xaSbaS("r3 1314921472 26 27 24;r2 252224512 18 26;r2 1325966336 19 26;mz 14 63 0;q3 21 14", __th_7);
   const __th_9 = xaR5aLpfMbDelta(27n, __th_8);
   const __th_10 = xaSbaS("v-mov 28 24;v-bsl b16 28 23 20", __th_9);
   const __th_11 = xaR5aLpfApply(3n, 28n, true, __th_10);
@@ -1083,12 +1134,12 @@ function xaR5aLpfCore(pfx: unknown, lskip: unknown, eightOnly: unknown, acc: unk
   const __th_20 = xaR5aLpfApply(6n, 20n, null, __th_19);
   const __th_21 = cons([sym("b"), ldone], __th_20);
   const __th_22 = cons([sym("lbl"), lin], __th_21);
-  const __th_23 = xaSbaS("r2 237062144 27 16;r2 1310803968 27 17;n 27 27 26;mz 14 4 0;r2 1308691456 28 14;r3 1310723072 20 27 28;r2 1326253056 20 20;mz 14 3 0;r2 1308691456 28 14;r3 1310723072 21 27 28;r2 1326253056 21 21;v-mov 28 24;v-bsl b16 28 23 21", __th_22);
+  const __th_23 = xaSbaS("r2 237062144 27 16;r2 1310803968 27 17;n 27 27 26;mz 14 4 0;q8 28 14;r3 1310723072 20 27 28;r2 1326253056 20 20;mz 14 3 0;q8 28 14;r3 1310723072 21 27 28;r2 1326253056 21 21;v-mov 28 24;v-bsl b16 28 23 21", __th_22);
   const __th_24 = xaR5aLpfApply(3n, 28n, true, __th_23);
   const __th_25 = xaSbaS("v-mov 28 24;v-bsl b16 28 22 20", __th_24);
   const __th_26 = xaR5aLpfApply(4n, 28n, null, __th_25);
   const __th_27 = cons([sym("cbz"), 12n, ldone], __th_26);
-  const __th_28 = xaSbaS("mz 14 1 0;r2 1308756992 28 14;r2 252224512 18 20;r2 1325966336 19 20;v-add h8 18 18 28;v-add h8 19 19 28;r2 1327432704 18 18;r2 1327432704 19 19;r2 237062144 20 18;r2 1310803968 20 19", __th_27);
+  const __th_28 = xaSbaS("mz 14 1 0;q3 28 14;r2 252224512 18 20;r2 1325966336 19 20;v-add h8 18 18 28;v-add h8 19 19 28;r2 1327432704 18 18;r2 1327432704 19 19;r2 237062144 20 18;r2 1310803968 20 19", __th_27);
   const __th_29 = xaR5aLpfApply(2n, 20n, true, __th_28);
   const __th_30 = xaR5aLpfApply(5n, 20n, null, __th_29);
   return cons([sym("lbl"), ldone], __th_30);
@@ -1120,24 +1171,23 @@ function xaR5aVp8LpfIr(lbl: unknown): unknown {
   return reverse(
     (() => {
       const __th_1 = [[sym("lbl"), lbl]];
-      const __th_2 = xaSbaS("ub 15 0 16 19;cbnz 15 .Lr5l_ext;l .Lr5l_sub;ub 4 0 4 11;ub 5 3 8 15;ub 6 3 16 23;ub 6 6 63 62;ai 6 6 1;ub 8 3 0 7;ub 0 0 0 3;mz 10 0 0;ci 0 2;bc hs .Lr5l_m0;mz 10 1 0;l .Lr5l_m0;ub 9 0 0 0;cbnz 9 .Lr5l_v;sr 7 1 2;sr 7 7 2;sr 7 7 2;sr 7 7 2;ci 4 16;bc ne .Lr5l_h8ld;ldr-q 0 7 0;ar 7 7 2;ldr-q 1 7 0;ar 7 7 2;ldr-q 2 7 0;ar 7 7 2;ldr-q 3 7 0;ar 7 7 2;ldr-q 4 7 0;ar 7 7 2;ldr-q 5 7 0;ar 7 7 2;ldr-q 6 7 0;ar 7 7 2;ldr-q 7 7 0;b .Lr5l_hcore;l .Lr5l_h8ld;r2 4248829952 0 7;ar 7 7 2;r2 4248829952 1 7;ar 7 7 2;r2 4248829952 2 7;ar 7 7 2;r2 4248829952 3 7;ar 7 7 2;r2 4248829952 4 7;ar 7 7 2;r2 4248829952 5 7;ar 7 7 2;r2 4248829952 6 7;ar 7 7 2;r2 4248829952 7 7;l .Lr5l_hcore", __th_1);
-      const __th_3 = xaR5aLpfCore(".Lr5l_h", ".Lr5l_ret", null, __th_2);
-      const __th_4 = xaSbaS("sr 7 1 2;sr 7 7 2;sr 7 7 2;ci 4 16;bc ne .Lr5l_h8st;cbz 12 .Lr5l_h16hev;cbz 10 .Lr5l_h16in;str-q 1 7 0;l .Lr5l_h16in;ar 7 7 2;str-q 2 7 0;ar 7 7 2;str-q 3 7 0;ar 7 7 2;str-q 4 7 0;ar 7 7 2;str-q 5 7 0;cbz 10 .Lr5l_ret;ar 7 7 2;str-q 6 7 0;b .Lr5l_ret;l .Lr5l_h16hev;ar 7 7 2;ar 7 7 2;str-q 3 7 0;ar 7 7 2;str-q 4 7 0;b .Lr5l_ret;l .Lr5l_h8st;cbz 12 .Lr5l_h8hev;cbz 10 .Lr5l_h8in;r2 4244635648 1 7;l .Lr5l_h8in;ar 7 7 2;r2 4244635648 2 7;ar 7 7 2;r2 4244635648 3 7;ar 7 7 2;r2 4244635648 4 7;ar 7 7 2;r2 4244635648 5 7;cbz 10 .Lr5l_ret;ar 7 7 2;r2 4244635648 6 7;b .Lr5l_ret;l .Lr5l_h8hev;ar 7 7 2;ar 7 7 2;r2 4244635648 3 7;ar 7 7 2;r2 4244635648 4 7;b .Lr5l_ret;l .Lr5l_v;ub 11 4 3 63;l .Lr5l_vlp;si 7 1 4;r2 4248829952 0 7;ar 7 7 2;r2 4248829952 1 7;ar 7 7 2;r2 4248829952 2 7;ar 7 7 2;r2 4248829952 3 7;ar 7 7 2;r2 4248829952 4 7;ar 7 7 2;r2 4248829952 5 7;ar 7 7 2;r2 4248829952 6 7;ar 7 7 2", __th_3);
-      const __th_5 = xaSbaS("r2 4248829952 7 7", __th_4);
-      const __th_6 = xaR5aLpfTr8x8(__th_5);
-      const __th_7 = xaR5aLpfCore(".Lr5l_v", ".Lr5l_vnxt", true, __th_6);
-      const __th_8 = xaR5aLpfTr8x8(__th_7);
-      const __th_9 = xaSbaS("mr 7 1;cbz 12 .Lr5l_vhev;cbz 10 .Lr5l_vin", __th_8);
-      const __th_10 = xaR5aLpfVstLoop(0n, 2n, __th_9);
-      const __th_11 = xaSbaS("b .Lr5l_vnxt;l .Lr5l_vin", __th_10);
-      const __th_12 = xaR5aLpfVstLoop(0n, 1n, __th_11);
-      const __th_13 = xaSbaS("b .Lr5l_vnxt;l .Lr5l_vhev", __th_12);
-      const __th_14 = xaR5aLpfVstLoop(0n, 0n, __th_13);
-      const __th_15 = xaSbaS("l .Lr5l_vnxt;si 11 11 1;cbz 11 .Lr5l_ret;ub 14 2 61 60;ar 1 1 14;b .Lr5l_vlp;l .Lr5l_ret;mr 0 4;sx 31 28 224;ret;l .Lr5l_ext;ci 15 1;bc eq .Lr5a_vp8_res;ci 15 9;bc eq .Lr5a_vp8_p0;ci 15 11;bc eq .Lr5a_vp8_lpfp;mz 0 0 0;b .Lr5l_exit", __th_14);
-      const __th_16 = xaR5aVp8ResOnto(__th_15);
-      const __th_17 = xaR5aVp8P0RowOnto(__th_16);
-      const __th_18 = xaR5aVp8LpfPlaneOnto(__th_17);
-      return xaSbaS("l .Lr5l_exit;sx 31 28 224;ret", __th_18);
+      const __th_2 = xaSbaS("ub 15 0 16 19;nz 15 .Lq2u;l .Lq5N;ub 4 0 4 11;ub 5 3 8 15;ub 6 3 16 23;ub 6 6 63 62;ai 6 6 1;ub 8 3 0 7;ub 0 0 0 3;mz 10 0 0;ci 0 2;bc hs .Lq2v;mz 10 1 0;l .Lq2v;ub 9 0 0 0;nz 9 .Lq05;sr 7 1 2;sr 7 7 2;sr 7 7 2;sr 7 7 2;ci 4 16;bc ne .Lq2w;lq 0 7 0;ar 7 7 2;lq 1 7 0;ar 7 7 2;lq 2 7 0;ar 7 7 2;lq 3 7 0;ar 7 7 2;lq 4 7 0;ar 7 7 2;lq 5 7 0;ar 7 7 2;lq 6 7 0;ar 7 7 2;lq 7 7 0;b .Lq2x;l .Lq2w;q4 0 7;ar 7 7 2;q4 1 7;ar 7 7 2;q4 2 7;ar 7 7 2;q4 3 7;ar 7 7 2;q4 4 7;ar 7 7 2;q4 5 7;ar 7 7 2;q4 6 7;ar 7 7 2;q4 7 7;l .Lq2x", __th_1);
+      const __th_3 = xaR5aLpfCore(".Lq5O", ".Lq6", null, __th_2);
+      const __th_4 = xaSbaS("sr 7 1 2;sr 7 7 2;sr 7 7 2;ci 4 16;bc ne .Lq2y;cz 12 .Lq2z;cz 10 .Lq2A;sq 1 7 0;l .Lq2A;ar 7 7 2;sq 2 7 0;ar 7 7 2;sq 3 7 0;ar 7 7 2;sq 4 7 0;ar 7 7 2;sq 5 7 0;cz 10 .Lq6;ar 7 7 2;sq 6 7 0;b .Lq6;l .Lq2z;ar 7 7 2;ar 7 7 2;sq 3 7 0;ar 7 7 2;sq 4 7 0;b .Lq6;l .Lq2y;cz 12 .Lq2B;cz 10 .Lq2C;qf 1 7;l .Lq2C;ar 7 7 2;qf 2 7;ar 7 7 2;qf 3 7;ar 7 7 2;qf 4 7;ar 7 7 2;qf 5 7;cz 10 .Lq6;ar 7 7 2;qf 6 7;b .Lq6;l .Lq2B;ar 7 7 2;ar 7 7 2;qf 3 7;ar 7 7 2;qf 4 7;b .Lq6;l .Lq05;ub 11 4 3 63;l .Lq2D;si 7 1 4;q4 0 7;ar 7 7 2;q4 1 7;ar 7 7 2;q4 2 7;ar 7 7 2;q4 3 7;ar 7 7 2;q4 4 7;ar 7 7 2;q4 5 7;ar 7 7 2;q4 6 7;ar 7 7 2;q4 7 7", __th_3);
+      const __th_5 = xaR5aLpfTr8x8(__th_4);
+      const __th_6 = xaR5aLpfCore(".Lq05", ".Lqt", true, __th_5);
+      const __th_7 = xaR5aLpfTr8x8(__th_6);
+      const __th_8 = xaSbaS("mr 7 1;cz 12 .Lq2E;cz 10 .Lq2F", __th_7);
+      const __th_9 = xaR5aLpfVstLoop(0n, 2n, __th_8);
+      const __th_10 = xaSbaS("b .Lqt;l .Lq2F", __th_9);
+      const __th_11 = xaR5aLpfVstLoop(0n, 1n, __th_10);
+      const __th_12 = xaSbaS("b .Lqt;l .Lq2E", __th_11);
+      const __th_13 = xaR5aLpfVstLoop(0n, 0n, __th_12);
+      const __th_14 = xaSbaS("l .Lqt;si 11 11 1;cz 11 .Lq6;ub 14 2 61 60;ar 1 1 14;b .Lq2D;l .Lq6;mr 0 4;sx 31 28 224;ret;l .Lq2u;ci 15 1;bc eq .Lr5a_vp8_res;ci 15 9;bc eq .Lr5a_vp8_p0;ci 15 11;bc eq .Lr5a_vp8_lpfp;mz 0 0 0;b .Lr5l_exit", __th_13);
+      const __th_15 = xaR5aVp8ResOnto(__th_14);
+      const __th_16 = xaR5aVp8P0RowOnto(__th_15);
+      const __th_17 = xaR5aVp8LpfPlaneOnto(__th_16);
+      return xaSbaS("l .Lr5l_exit;sx 31 28 224;ret", __th_17);
     })()
   );
 }
