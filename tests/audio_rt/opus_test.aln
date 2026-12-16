@@ -403,7 +403,60 @@
            ((res/Err e) (equal e "opus_ogg: vendor string exceeds single Ogg page")) (_ nil))
          (is-err-p (ogg/ogg-mux-opus 1 120 48000 0 1 (mk-bytes 65010 65) (list dummy-pkt) -1))
          (is-err-p (ogg/ogg-mux-opus 1 120 48000 0 1 "v" (list dummy-pkt) 576460752303357952))
+         (ogg-zero-comp-granule-ok tb p0 p1)
+         (ogg-output-gain-ok)
          (ogg-encode-max-frames-ok))))
+
+;; Verify RFC 3533/7845 granule == -1 enforcement on audio pages completing zero packets (continued or empty).
+(def- ogg-zero-comp-granule-ok ((tb i64-vec) (p0 str) (p1 str)) -> bool
+  (let* ((err-msg "opus_ogg: granule must be -1 on audio page completing no packets")
+         (p2-cont-bad (build-raw-ogg-page tb 0 960 42 2 (list 255) (mk-bytes 255 0)))
+         (p3-cont-fin (build-raw-ogg-page tb 5 1920 42 3 (list 10) (mk-bytes 10 0)))
+         (p2-empty-bad (build-raw-ogg-page tb 0 480 42 2 nil ""))
+         (p2-empty-eos-bad (build-raw-ogg-page tb 4 480 42 2 nil ""))
+         (p3-eos (build-raw-ogg-page tb 4 960 42 3 (list 4) (cat (bytes-byte 248) "abc"))))
+    (and (match (ogg/ogg-demux-opus (cat p0 (cat p1 (cat p2-cont-bad p3-cont-fin))))
+           ((res/Err e) (equal e err-msg)) (_ nil))
+         (match (ogg/ogg-demux-opus (cat p0 (cat p1 (cat p2-empty-bad p3-eos))))
+           ((res/Err e) (equal e err-msg)) (_ nil))
+         (match (ogg/ogg-demux-opus (cat p0 (cat p1 p2-empty-eos-bad)))
+           ((res/Err e) (equal e err-msg)) (_ nil)))))
+
+;; Verify all lanes of scaled vector `b` equal `a * factor` within tolerance `tol`.
+(def- vec-scaled-match-p ((a f64-vec) (b f64-vec) (factor f64) (tol f64) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let* ((diff (f64- (f64-vec-ref b i) (f64* (f64-vec-ref a i) factor)))
+           (ad (if (f64< diff 0.0) (f64- 0.0 diff) diff)))
+      (if (f64> ad tol) nil (vec-scaled-match-p a b factor tol (fx+ i 1) n)))))
+
+;; Decode one muxed Ogg Opus stream with the given `output_gain`, returning its samples or an empty vector.
+(def- ogg-decode-gain-samples ((pkt str) (gain i64)) -> f64-vec
+  (match (ogg/ogg-mux-opus 1 120 48000 gain 1 "v" (list pkt pkt) 960)
+    ((res/Err _) (f64-vec-make 0 0.0))
+    ((res/Ok raw)
+     (match (opus/opus-decode-ogg raw)
+       ((res/Err _) (f64-vec-make 0 0.0))
+       ((res/Ok out) (opus/opusoggaudio-samples out))))))
+
+;; Verify opus-decode-ogg applies RFC 7845 Section 5.1 OpusHead output_gain = 10^(gain / 5120) for +6 dB and -6 dB.
+(def- ogg-output-gain-ok () -> bool
+  (match (opus/opus-encoder-new 1 (toc/ModeCelt) (toc/BwFb) 64000)
+    ((res/Err _) nil)
+    ((res/Ok enc)
+     (let ((pcm (gen-pcm 960 1 0 (f64-vec-make 960 0.0))))
+       (match (opus/opus-encode-packet enc pcm 960)
+         ((res/Err _) nil)
+         ((res/Ok ep)
+          (let* ((pkt (opus/opusencodedpacket-bytes ep))
+                 (s0 (ogg-decode-gain-samples pkt 0))
+                 (sp (ogg-decode-gain-samples pkt 1536))
+                 (sn (ogg-decode-gain-samples pkt -1536)))
+            (and (fx= (f64-vec-len s0) 960)
+                 (fx= (f64-vec-len sp) 960)
+                 (fx= (f64-vec-len sn) 960)
+                 (finite-energy-p s0 0 960 0.0 10.0)
+                 (vec-scaled-match-p s0 sp 1.9952623149688795 1.0e-12 0 960)
+                 (vec-scaled-match-p s0 sn 0.5011872336272722 1.0e-12 0 960)))))))))
 
 ;; Verify opus-encode-ogg enforces tot-fr <= AUDIO-RT-MAX-FRAMES - pre-skip across CELT/Hybrid/SILK so streams decode cleanly.
 (def- ogg-encode-max-frames-ok () -> bool
