@@ -1484,6 +1484,62 @@
       (ck "repro: evicted dynamic :method/:scheme/:path slots are never reused by the static fast match"
           (fx= (len stale-run) 7)))))
 
+;; Completes a client/server handshake with push enabled and client max-concurrent-streams = mcs, opening stream 1.
+(def- push-mcs-setup ((mcs i64)) -> (? h2/H2Conn)
+  (let* ((cs (h2/h2settings-with-max-concurrent-streams
+               (h2/h2settings-with-enable-push (h2/h2-settings-default) 1) mcs))
+         (req (list (hp/hpack-field ":method" "GET") (hp/hpack-field ":scheme" "https")
+                    (hp/hpack-field ":authority" "example.com") (hp/hpack-field ":path" "/"))))
+    (bind ((cli0 h2/H2Conn) (chello str)) (h2/h2-conn-new nil cs (h2/h2-limits-default))
+      (bind ((srv0 h2/H2Conn) (shello str)) (h2/h2-conn-new t (h2/h2-settings-default) (h2/h2-limits-default))
+        (bind ((srv1 h2/H2Conn) (_e1 (list h2/H2Event)) (srep1 str)) (h2/h2-conn-feed srv0 chello)
+          (bind ((cli1 h2/H2Conn) (_e2 (list h2/H2Event)) (crep1 str)) (h2/h2-conn-feed cli0 (cat shello srep1))
+            (bind ((srv2 h2/H2Conn) (_e3 (list h2/H2Event)) (_srep2 str)) (h2/h2-conn-feed srv1 crep1)
+              (match (h2/h2-send-headers cli1 1 req t)
+                ((res/Err _) nil)
+                ((res/Ok cp) (bind ((srv3 h2/H2Conn) (_e4 (list h2/H2Event)) (_sr3 str)) (h2/h2-conn-feed srv2 (cdr cp))
+                               srv3))))))))))
+
+;; Checks RFC 9113 Section 5.1.2 peer SETTINGS_MAX_CONCURRENT_STREAMS enforcement when opening pushed streams.
+(def- t-h2-push-mcs ((tl Tally)) -> Tally
+  (let* ((preq1 (list (hp/hpack-field ":method" "GET") (hp/hpack-field ":scheme" "https")
+                      (hp/hpack-field ":authority" "example.com") (hp/hpack-field ":path" "/a")))
+         (preq2 (list (hp/hpack-field ":method" "GET") (hp/hpack-field ":scheme" "https")
+                      (hp/hpack-field ":authority" "example.com") (hp/hpack-field ":path" "/b")))
+         (resp (list (hp/hpack-field ":status" "200")))
+         (mcs-err "http2: peer SETTINGS_MAX_CONCURRENT_STREAMS reached")
+         (ok-1
+           (if-some (srv (push-mcs-setup 1))
+             (match (h2/h2-send-push-promise srv 1 2 preq1)
+               ((res/Err _) nil)
+               ((res/Ok p2)
+                (match (h2/h2-send-push-promise (car p2) 1 4 preq2)
+                  ((res/Err _) nil)
+                  ((res/Ok p4)
+                   (match (h2/h2-send-headers (car p4) 2 resp nil)
+                     ((res/Err _) nil)
+                     ((res/Ok s2)
+                      (and (match (h2/h2-send-headers (car s2) 4 resp nil)
+                             ((res/Err e) (equal e mcs-err))
+                             (_ nil))
+                           (match (h2/h2-send-data (car s2) 2 "ok" t)
+                             ((res/Err _) nil)
+                             ((res/Ok s2c)
+                              (res/ok-p (h2/h2-send-headers (car s2c) 4 resp t)))))))))))
+             nil))
+         (ok-0
+           (if-some (srv0 (push-mcs-setup 0))
+             (match (h2/h2-send-push-promise srv0 1 2 preq1)
+               ((res/Err _) nil)
+               ((res/Ok p2)
+                (match (h2/h2-send-headers (car p2) 2 resp nil)
+                  ((res/Err e) (equal e mcs-err))
+                  (_ nil))))
+             nil)))
+    (->> tl
+      (ck "repro: server h2-send-headers on reserved (local) stream enforces peer SETTINGS_MAX_CONCURRENT_STREAMS = 1 and recovers on close" ok-1)
+      (ck "repro: server h2-send-headers on reserved (local) stream fails closed when peer SETTINGS_MAX_CONCURRENT_STREAMS = 0" ok-0))))
+
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
               (t-presettings)
@@ -1513,7 +1569,8 @@
               (t-hpack-resp-and-long-huff)
               (t-hpack-eqcache)
               (t-hpack-shared-lut-edge)
-              (t-hpack-review-pins))))
+              (t-hpack-review-pins)
+              (t-h2-push-mcs))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "h2_ws_regress_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"
