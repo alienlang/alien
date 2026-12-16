@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 123 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 125 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -36,6 +36,9 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
     return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
@@ -436,98 +439,37 @@ def xa_be_wasm_peep_count(xs, gc, sc, tc):
         return xa_be_wasm_peep_count(head(xa_obj_wasm_pp_copy_imm(head(xs), tail(xs), None)), gc, sc, tc)
 
 # Wave 2 outlined compact helper stub specs (registered at low indices < 128 for 2-byte calls).
+# local
+def xa_be_wasm_stub_tys(s, i: int, end: int, syms, bytes):
+    if (i >= end):
+        return cons(reverse(syms), reverse(bytes))
+    else:
+        c = al_at(s, i)
+        if al_num_eq(c, 45):
+            return cons(None, None)
+        elif al_num_eq(c, 51):
+            return xa_be_wasm_stub_tys(s, al_wrap((i + 1)), end, cons("i32", syms), cons(127, bytes))
+        elif al_num_eq(c, 54):
+            return xa_be_wasm_stub_tys(s, al_wrap((i + 1)), end, cons("i64", syms), cons(126, bytes))
+        else:
+            return xa_be_wasm_stub_tys(s, al_wrap((i + 1)), end, cons("f64", syms), cons(124, bytes))
+
+# local
+def xa_be_wasm_parse_stubs(s, i: int, n: int, acc):
+    if (i >= n):
+        return reverse(acc)
+    else:
+        sp = string_find(s, " ", i)
+        end = (n if (sp < 0) else sp)
+        c1 = string_find(s, ":", i)
+        c2 = string_find(s, ":", al_wrap((c1 + 1)))
+        ps = xa_be_wasm_stub_tys(s, al_wrap((c1 + 1)), c2, None, None)
+        rs = xa_be_wasm_stub_tys(s, al_wrap((c2 + 1)), end, None, None)
+        return xa_be_wasm_parse_stubs(s, al_wrap((end + 1)), n, cons([al_sub(s, i, c1), head(ps), head(rs), tail(ps), tail(rs)], acc))
+
 def xa_be_wasm_diet_stub_specs():
-    return [
-        ["__wasm_pro_nat", ["i32"], None, [127], None],
-        ["__wasm_pro_nat_ng", ["i32"], None, [127], None],
-        ["__wasm_epi_ssp", ["i32"], None, [127], None],
-        ["__wasm_pro_ssp384", None, None, None, None],
-        ["__wasm_pro_ssp384_ng", None, None, None, None],
-        ["__wasm_epi_ssp384", None, None, None, None],
-        ["__wasm_ld32", ["i64"], ["i64"], [126], [126]],
-        ["__wasm_ld32_o", ["i64", "i64"], ["i64"], [126, 126], [126]],
-        ["__wasm_st32", ["i64", "i64"], None, [126, 126], None],
-        ["__wasm_st32_o", ["i64", "i64", "i64"], None, [126, 126, 126], None],
-        ["__wasm_ld64_x8", ["i64", "i64", "i64"], ["i64"], [126, 126, 126], [126]],
-        ["__wasm_st64_x8", ["i64", "i64", "i64", "i64"], None, [126, 126, 126, 126], None],
-        ["__wasm_ld64_x8_11", ["i64", "i64"], ["i64"], [126, 126], [126]],
-        ["__wasm_st64_x8_11", ["i64", "i64", "i64"], None, [126, 126, 126], None],
-        ["__wasm_ld32_x4", ["i64", "i64", "i64"], ["i64"], [126, 126, 126], [126]],
-        ["__wasm_st32_x4", ["i64", "i64", "i64", "i64"], None, [126, 126, 126, 126], None],
-        ["__wasm_ld32_x4_11", ["i64", "i64"], ["i64"], [126, 126], [126]],
-        ["__wasm_st32_x4_11", ["i64", "i64", "i64"], None, [126, 126, 126], None],
-        ["__wasm_ld8u", ["i64"], ["i64"], [126], [126]],
-        ["__wasm_ld8u_o", ["i64", "i64"], ["i64"], [126, 126], [126]],
-        ["__wasm_ld8_x1_14", ["i64", "i64"], ["i64"], [126, 126], [126]],
-        ["__wasm_ld8u_x1_14", ["i64", "i64"], ["i64"], [126, 126], [126]],
-        ["__wasm_ld8_x1_11", ["i64", "i64"], ["i64"], [126, 126], [126]],
-        ["__wasm_ld8u_x1_11", ["i64", "i64"], ["i64"], [126, 126], [126]],
-        ["__wasm_st8_x1_11", ["i64", "i64", "i64"], None, [126, 126, 126], None],
-        ["__wasm_st8_x1_19", ["i64", "i64", "i64"], None, [126, 126, 126], None],
-        ["__wasm_tag1_ne", ["i64"], ["i32"], [126], [127]],
-        ["__wasm_tag1_eq", ["i64"], ["i32"], [126], [127]],
-        ["__wasm_tag5_ne", ["i64"], ["i32"], [126], [127]],
-        ["__wasm_tag5_eq", ["i64"], ["i32"], [126], [127]],
-        ["__wasm_tag2_ne", ["i64"], ["i32"], [126], [127]],
-        ["__wasm_tag2_eq", ["i64"], ["i32"], [126], [127]],
-        ["__wasm_vec_wr", ["i64"], ["i64"], [126], [126]],
-        ["__wasm_shl3_ovf", ["i64"], ["i32", "i64"], [126], [127, 126]],
-        ["__wasm_shl3_ok", ["i64"], ["i32", "i64"], [126], [127, 126]],
-        ["__wasm_sdiv", ["i64", "i64"], ["i64"], [126, 126], [126]],
-        ["__wasm_udiv", ["i64", "i64"], ["i64"], [126, 126], [126]],
-        ["__wasm_srem", ["i64", "i64"], ["i64"], [126, 126], [126]],
-        ["__wasm_urem", ["i64", "i64"], ["i64"], [126, 126], [126]],
-        ["__wasm_f64_to_i64", ["f64"], ["i64"], [124], [126]],
-        ["__wasm_memcpy", ["i64", "i64", "i64"], None, [126, 126, 126], None],
-        ["__wasm_memset", ["i64", "i32", "i64"], None, [126, 127, 126], None],
-        ["__wasm_chk32", ["i64"], ["i32"], [126], [127]],
-        ["__wasm_chk32_off", ["i64", "i64"], ["i32"], [126, 126], [127]],
-        [
-            "rt_wasm_qs_unpack",
-            ["i32", "i32", "i32", "i32", "i32", "i32"],
-            None,
-            [127, 127, 127, 127, 127, 127],
-            None
-        ],
-        ["__wasm_r0", None, ["i64"], None, [126]],
-        ["__wasm_r1", None, ["i64"], None, [126]],
-        ["__wasm_r2", None, ["i64"], None, [126]],
-        ["__wasm_r3", None, ["i64"], None, [126]],
-        ["__wasm_r4", None, ["i64"], None, [126]],
-        ["__wasm_r5", None, ["i64"], None, [126]],
-        ["__wasm_r6", None, ["i64"], None, [126]],
-        ["__wasm_r7", None, ["i64"], None, [126]],
-        ["__wasm_r8", None, ["i64"], None, [126]],
-        ["__wasm_r9", None, ["i64"], None, [126]],
-        ["__wasm_r10", None, ["i64"], None, [126]],
-        ["__wasm_r11", None, ["i64"], None, [126]],
-        ["__wasm_r12", None, ["i64"], None, [126]],
-        ["__wasm_r13", None, ["i64"], None, [126]],
-        ["__wasm_r14", None, ["i64"], None, [126]],
-        ["__wasm_r15", None, ["i64"], None, [126]],
-        ["__wasm_w0", ["i64"], None, [126], None],
-        ["__wasm_w1", ["i64"], None, [126], None],
-        ["__wasm_w2", ["i64"], None, [126], None],
-        ["__wasm_w3", ["i64"], None, [126], None],
-        ["__wasm_w4", ["i64"], None, [126], None],
-        ["__wasm_w5", ["i64"], None, [126], None],
-        ["__wasm_w6", ["i64"], None, [126], None],
-        ["__wasm_w7", ["i64"], None, [126], None],
-        ["__wasm_w8", ["i64"], None, [126], None],
-        ["__wasm_w9", ["i64"], None, [126], None],
-        ["__wasm_w10", ["i64"], None, [126], None],
-        ["__wasm_w11", ["i64"], None, [126], None],
-        ["__wasm_w12", ["i64"], None, [126], None],
-        ["__wasm_w13", ["i64"], None, [126], None],
-        ["__wasm_w14", ["i64"], None, [126], None],
-        ["__wasm_w15", ["i64"], None, [126], None],
-        ["__wasm_r01", None, ["i64", "i64"], None, [126, 126]],
-        ["__wasm_r012", None, ["i64", "i64", "i64"], None, [126, 126, 126]],
-        ["__wasm_r23", None, ["i64", "i64"], None, [126, 126]],
-        ["__wasm_w01", ["i64", "i64"], None, [126, 126], None],
-        ["__wasm_w012", ["i64", "i64", "i64"], None, [126, 126, 126], None],
-        ["__wasm_w23", ["i64", "i64"], None, [126, 126], None]
-    ]
+    s = "__wasm_pro_nat:3:- __wasm_pro_nat_ng:3:- __wasm_epi_ssp:3:- __wasm_pro_ssp384:-:- __wasm_pro_ssp384_ng:-:- __wasm_epi_ssp384:-:- __wasm_ld32:6:6 __wasm_ld32_o:66:6 __wasm_st32:66:- __wasm_st32_o:666:- __wasm_ld64_x8:666:6 __wasm_st64_x8:6666:- __wasm_ld64_x8_11:66:6 __wasm_st64_x8_11:666:- __wasm_ld32_x4:666:6 __wasm_st32_x4:6666:- __wasm_ld32_x4_11:66:6 __wasm_st32_x4_11:666:- __wasm_ld8u:6:6 __wasm_ld8u_o:66:6 __wasm_ld8_x1_14:66:6 __wasm_ld8u_x1_14:66:6 __wasm_ld8_x1_11:66:6 __wasm_ld8u_x1_11:66:6 __wasm_st8_x1_11:666:- __wasm_st8_x1_19:666:- __wasm_tag1_ne:6:3 __wasm_tag1_eq:6:3 __wasm_tag5_ne:6:3 __wasm_tag5_eq:6:3 __wasm_tag2_ne:6:3 __wasm_tag2_eq:6:3 __wasm_vec_wr:6:6 __wasm_shl3_ovf:6:36 __wasm_shl3_ok:6:36 __wasm_sdiv:66:6 __wasm_udiv:66:6 __wasm_srem:66:6 __wasm_urem:66:6 __wasm_f64_to_i64:f:6 __wasm_memcpy:666:- __wasm_memset:636:- __wasm_chk32:6:3 __wasm_chk32_off:66:3 rt_wasm_qs_unpack:333333:- __wasm_r0:-:6 __wasm_r1:-:6 __wasm_r2:-:6 __wasm_r3:-:6 __wasm_r4:-:6 __wasm_r5:-:6 __wasm_r6:-:6 __wasm_r7:-:6 __wasm_r8:-:6 __wasm_r9:-:6 __wasm_r10:-:6 __wasm_r11:-:6 __wasm_r12:-:6 __wasm_r13:-:6 __wasm_r14:-:6 __wasm_r15:-:6 __wasm_w0:6:- __wasm_w1:6:- __wasm_w2:6:- __wasm_w3:6:- __wasm_w4:6:- __wasm_w5:6:- __wasm_w6:6:- __wasm_w7:6:- __wasm_w8:6:- __wasm_w9:6:- __wasm_w10:6:- __wasm_w11:6:- __wasm_w12:6:- __wasm_w13:6:- __wasm_w14:6:- __wasm_w15:6:- __wasm_r01:-:66 __wasm_r012:-:666 __wasm_r23:-:66 __wasm_w01:66:- __wasm_w012:666:- __wasm_w23:66:- "
+    return xa_be_wasm_parse_stubs(s, 0, al_len(s), None)
 
 # Body of outlined shadow-stack root load `__wasm_r<k>` `() -> (i64)`: loads `[$g_tsb + 8*k]`.
 # local

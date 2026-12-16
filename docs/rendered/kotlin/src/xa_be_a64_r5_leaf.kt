@@ -708,10 +708,12 @@ private fun xaR5aJencHuff(acc: Any?): Any? {
 // Emit the AArch64 JPEG encoder epilogue: MCU loop advance, fast-mode bit-buffer drain, state storeback, and restore.
 private fun xaR5aJencRowEpilogue(acc: Any?): Any? {
     val __th_1 = acc
-    return xaSbaS(
-        "l .Lqq;lx 5 31 1024;cz 5 .LqW;ci 5 4;bc eq .LqW;mz 0 3 0;ci 5 12;bc eq .LqX;ci 5 13;bc eq .LqX;mz 0 6 0;l .LqX;lx 7 31 1056;ai 7 7 1;sx 7 31 1056;cr 7 0;bc lo .Lq1z;l .LqW;ai 26 26 1;b .Lq1A;l .Lqn;mz 0 2 0;sw 0 19 24;l .LqY;lx 0 31 1048;nz 0 .Lq1B;l .LqZ;ci 25 8;bc lo .Lq1C;si 25 25 8;lsrv 0 24 25;ub 0 0 0 7;str-b 0 22 0;ai 22 22 1;ci 0 255;bc ne .LqZ;str-b 31 22 0;ai 22 22 1;b .LqZ;l .Lq1C;mz 0 1 0;lv 0 0 25;si 0 0 1;and-r 24 24 0;l .Lq1B;sr 22 22 19;sw 22 19 0;stur-x 24 19 12;sw 25 19 20;lx 0 31 1072;ai 0 0 2048;sw 0 19 28;lx 0 31 1080;ai 0 0 2048;sw 0 19 32;lx 0 31 1088;ai 0 0 2048;sw 0 19 36;sw 26 19 56;lx 19 31 1120;lx 20 31 1128;lx 21 31 1136;lx 22 31 1144;lx 23 31 1152;lx 24 31 1160;lx 25 31 1168;lx 26 31 1176;lx 27 31 1184;ai 31 31 1216;mz 0 1 0;b .Lq00",
+    val __th_2 = xaSbaS(
+        "l .Lqq;lx 5 31 1024;cz 5 .LqW;ci 5 4;bc eq .LqW;mz 0 3 0;ci 5 12;bc eq .LqX;ci 5 13;bc eq .LqX;mz 0 6 0;l .LqX;lx 7 31 1056;ai 7 7 1;sx 7 31 1056;cr 7 0;bc lo .Lq1z;l .LqW;ai 26 26 1;b .Lq1A;l .Lqn;mz 0 2 0;sw 0 19 24;l .LqY;lx 0 31 1048;nz 0 .Lq1B;l .LqZ;ci 25 8;bc lo .Lq1C;si 25 25 8;lsrv 0 24 25;ub 0 0 0 7;str-b 0 22 0;ai 22 22 1;ci 0 255;bc ne .LqZ;str-b 31 22 0;ai 22 22 1;b .LqZ;l .Lq1C;mz 0 1 0;lv 0 0 25;si 0 0 1;and-r 24 24 0;l .Lq1B;sr 22 22 19;sw 22 19 0;stur-x 24 19 12;sw 25 19 20;lx 0 31 1072;ai 0 0 2048;sw 0 19 28;lx 0 31 1080;ai 0 0 2048;sw 0 19 32;lx 0 31 1088;ai 0 0 2048;sw 0 19 36;sw 26 19 56;lx 19 31 1120;lx 20 31 1128;lx 21 31 1136;lx 22 31 1144;lx 23 31 1152;lx 24 31 1160;lx 25 31 1168;lx 26 31 1176;lx 27 31 1184",
         __th_1
     )
+    val __th_3 = xaR5aLdstD8("ldr-d", 1200L, 0L, __th_2)
+    return xaSbaS("ai 31 31 1280;mz 0 1 0;b .Lq00", __th_3)
 }
 
 // NEON Up (16B/iter), bpp=1 tight loops, bpp in {2,3,4} Sub/Avg/FirstAvg/Paeth, plus flt 7/8/10/12/13/15 ARM64 kernels!
@@ -904,8 +906,8 @@ private fun xaR5aIdctPassOnto(acc: Any?, pfx: Any?, inOff: Any?, outOff: Any?, b
     return Pair(listOf("bcond", "lo", lhead), __th_19)
 }
 
-// Emit one NEON 8-col (2 x 4-col) exact s4 FDCT pass from [sp+in-off] to [sp+out-off] (Pass 1 when p2=nil, Pass 2 when p2=t).
-private fun xaR5aFdctPassOnto(acc: Any?, pfx: Any?, inOff: Any?, outOff: Any?, p2: Any?): Any? {
+// Emit one NEON 8-col hoisted-s4 FDCT pass using pre-hoisted constants v8..v15, v29..v31 (zero per-block dup-s4!).
+private fun xaR5aFdctHoistedOnto(acc: Any?, pfx: Any?, inOff: Any?, outOff: Any?, p2: Any?): Any? {
     val bias = if (p2 != null) 16384L else 1024L
     val sh = if (p2 != null) 15L else 11L
     val sshrAc = 1327498240L or ((32L - sh) shl 16L)
@@ -914,21 +916,22 @@ private fun xaR5aFdctPassOnto(acc: Any?, pfx: Any?, inOff: Any?, outOff: Any?, p
     val lhead = pfx + "_h"
     val a0 = run {
         val __th_1 = acc
-        val __th_2 = xaSbaS("mz 6 0 0", __th_1)
-        val __th_3 = Pair(listOf("lbl", lhead), __th_2)
-        val __th_4 = Pair(listOf("add-i", 7L, 31L, inOff), __th_3)
-        val __th_5 = xaSbaS(
+        val __th_2 = xaR5aDupS4(28L, bias, __th_1)
+        val __th_3 = xaSbaS("mz 6 0 0", __th_2)
+        val __th_4 = Pair(listOf("lbl", lhead), __th_3)
+        val __th_5 = Pair(listOf("add-i", 7L, 31L, inOff), __th_4)
+        val __th_6 = xaSbaS(
             "ar 7 7 6;lq 0 7 0;lq 1 7 32;lq 2 7 64;lq 3 7 96;lq 4 7 128;lq 5 7 160;lq 6 7 192;lq 7 7 224;a 16 0 7;s 20 0 7;a 17 1 6;s 21 1 6;a 18 2 5;s 22 2 5;a 19 3 4;s 23 3 4;a 0 16 19;s 1 16 19;a 2 17 18;s 3 17 18",
-            __th_4
+            __th_5
         )
-        val __th_6 = Pair(listOf("add-i", 7L, 31L, outOff), __th_5)
-        xaSbaS("ar 7 7 6;a 4 0 2;s 5 0 2", __th_6)
+        val __th_7 = Pair(listOf("add-i", 7L, 31L, outOff), __th_6)
+        xaSbaS("ar 7 7 6;a 4 0 2;s 5 0 2", __th_7)
     }
     val a1 = run {
         if (p2 != null) {
             val __th_1 = a0
-            val __th_2 = xaR5aDupS4(28L, 2L, __th_1)
-            val __th_3 = xaSbaS("a 4 4 28;a 5 5 28", __th_2)
+            val __th_2 = xaR5aDupS4(27L, 2L, __th_1)
+            val __th_3 = xaSbaS("a 4 4 27;a 5 5 27", __th_2)
             val __th_4 = Pair(xaR4aR2(sshr2, 4L, 4L), __th_3)
             Pair(xaR4aR2(sshr2, 5L, 5L), __th_4)
         } else {
@@ -937,49 +940,41 @@ private fun xaR5aFdctPassOnto(acc: Any?, pfx: Any?, inOff: Any?, outOff: Any?, p
             Pair(xaR4aR2(shl2, 5L, 5L), __th_2)
         }
     }
-    val a2 = run {
-        val __th_1 = a1
-        val __th_2 = xaSbaS("sq 4 7 0;sq 5 7 128", __th_1)
-        val __th_3 = xaR5aDupS4(28L, 4433L, __th_2)
-        val __th_4 = xaSbaS("m 4 3 28;m 5 1 28", __th_3)
-        val __th_5 = xaR5aDupS4(28L, 10703L, __th_4)
-        val __th_6 = xaSbaS("v-mla s4 4 1 28", __th_5)
-        val __th_7 = xaR5aDupS4(28L, -10704L, __th_6)
-        val __th_8 = xaSbaS("v-mla s4 5 3 28", __th_7)
-        val __th_9 = xaR5aDupS4(28L, bias, __th_8)
-        val __th_10 = xaSbaS("a 4 4 28;a 5 5 28", __th_9)
-        val __th_11 = Pair(xaR4aR2(sshrAc, 4L, 4L), __th_10)
-        val __th_12 = Pair(xaR4aR2(sshrAc, 5L, 5L), __th_11)
-        xaSbaS("sq 4 7 64;sq 5 7 192", __th_12)
-    }
-    val a3 = xaR5aS4Dot4(a2, 24L, 23L, -11363L, 22L, 9633L, 21L, -6436L, 20L, 2260L)
-    val a4 = xaR5aS4Dot4(a3, 25L, 23L, 9633L, 22L, 2261L, 21L, -11362L, 20L, 6437L)
-    val a5 = xaR5aS4Dot4(a4, 26L, 23L, -6436L, 22L, -11362L, 21L, -2259L, 20L, 9633L)
-    val a6 = xaR5aS4Dot4(a5, 27L, 23L, 2260L, 22L, 6437L, 21L, 9633L, 20L, 11363L)
-    val __th_1 = a6
-    val __th_2 = xaR5aDupS4(28L, bias, __th_1)
-    val __th_3 = xaSbaS("a 24 24 28", __th_2)
-    val __th_4 = Pair(xaR4aR2(sshrAc, 24L, 24L), __th_3)
-    val __th_5 = xaSbaS("sq 24 7 224;a 25 25 28", __th_4)
-    val __th_6 = Pair(xaR4aR2(sshrAc, 25L, 25L), __th_5)
-    val __th_7 = xaSbaS("sq 25 7 160;a 26 26 28", __th_6)
-    val __th_8 = Pair(xaR4aR2(sshrAc, 26L, 26L), __th_7)
-    val __th_9 = xaSbaS("sq 26 7 96;a 27 27 28", __th_8)
-    val __th_10 = Pair(xaR4aR2(sshrAc, 27L, 27L), __th_9)
-    val __th_11 = xaSbaS("sq 27 7 32;ai 6 6 16;ci 6 32", __th_10)
-    return Pair(listOf("bcond", "lo", lhead), __th_11)
+    val __th_1 = a1
+    val __th_2 = xaSbaS(
+        "sq 4 7 0;sq 5 7 128;m 4 3 8;v-mla s4 4 1 10;a 4 4 28;m 5 1 8;v-mla s4 5 3 9;a 5 5 28",
+        __th_1
+    )
+    val __th_3 = Pair(xaR4aR2(sshrAc, 4L, 4L), __th_2)
+    val __th_4 = Pair(xaR4aR2(sshrAc, 5L, 5L), __th_3)
+    val __th_5 = xaSbaS(
+        "sq 4 7 64;sq 5 7 192;m 24 23 11;v-mla s4 24 22 12;v-mla s4 24 21 13;v-mla s4 24 20 14;a 24 24 28;m 25 23 12;v-mla s4 25 22 15;v-mla s4 25 21 29;v-mla s4 25 20 30;a 25 25 28;m 26 23 13;v-mla s4 26 22 29;v-mla s4 26 21 31;v-mla s4 26 20 12;a 26 26 28;m 27 23 14;v-mla s4 27 22 30;v-mla s4 27 21 12;r3 1856017408 27 20 11;a 27 27 28",
+        __th_4
+    )
+    val __th_6 = Pair(xaR4aR2(sshrAc, 24L, 24L), __th_5)
+    val __th_7 = xaSbaS("sq 24 7 224", __th_6)
+    val __th_8 = Pair(xaR4aR2(sshrAc, 25L, 25L), __th_7)
+    val __th_9 = xaSbaS("sq 25 7 160", __th_8)
+    val __th_10 = Pair(xaR4aR2(sshrAc, 26L, 26L), __th_9)
+    val __th_11 = xaSbaS("sq 26 7 96", __th_10)
+    val __th_12 = Pair(xaR4aR2(sshrAc, 27L, 27L), __th_11)
+    val __th_13 = xaSbaS("sq 27 7 32;ai 6 6 16;ci 6 32", __th_12)
+    return Pair(listOf("bcond", "lo", lhead), __th_13)
 }
 
-// Emit `rt_r5_fdct8x8_hw(x0=wsp, x1=coff, x2=sp, x3=stride, x4=qp, x5=rtab) -> x0=1` (zero divides, zero x16).
+// Emit `rt_r5_fdct8x8_hw(x0=wsp, x1=coff, x2=sp, x3=stride, x4=qp, x5=rtab) -> x0=1` (hoisted s4 FDCT, zero divides).
 private fun xaR5aFdct8x8Ir(lbl: Any?): Any? {
     val a0 = run {
         val __th_1 = listOf(listOf("lbl", lbl))
+        val __th_2 = xaSbaS("si 31 31 576", __th_1)
+        val __th_3 = xaR5aLdstD8("str-d", 512L, 0L, __th_2)
+        val __th_4 = xaR5aIdct8LoadK(__th_3)
         xaSbaS(
-            "si 31 31 512;mz 6 0 0;l .Lq2l;mz 7 0 0;l .Lq2m;ar 8 2 7;lb 9 8 0;si 9 9 128;ub 10 7 61 60;ar 10 10 6;ub 10 10 62 61;ai 11 31 256;ar 11 11 10;sw 9 11 0;ai 7 7 1;ci 7 8;bc lo .Lq2m;ar 2 2 3;ai 6 6 1;ci 6 8;bc lo .Lq2l",
-            __th_1
+            "mz 6 0 0;l .Lq2l;mz 7 0 0;l .Lq2m;ar 8 2 7;lb 9 8 0;si 9 9 128;ub 10 7 61 60;ar 10 10 6;ub 10 10 62 61;ai 11 31 256;ar 11 11 10;sw 9 11 0;ai 7 7 1;ci 7 8;bc lo .Lq2m;ar 2 2 3;ai 6 6 1;ci 6 8;bc lo .Lq2l",
+            __th_4
         )
     }
-    val a1 = xaR5aFdctPassOnto(a0, ".Lq5L", 256L, 0L, null)
+    val a1 = xaR5aFdctHoistedOnto(a0, ".Lq5L", 256L, 0L, null)
     val a2 = run {
         val __th_1 = a1
         xaSbaS(
@@ -987,14 +982,16 @@ private fun xaR5aFdct8x8Ir(lbl: Any?): Any? {
             __th_1
         )
     }
-    val a3 = xaR5aFdctPassOnto(a2, ".Lq5M", 256L, 0L, true)
+    val a3 = xaR5aFdctHoistedOnto(a2, ".Lq5M", 256L, 0L, true)
     return reverse(
         run {
             val __th_1 = a3
-            xaSbaS(
-                "ub 1 1 61 60;ar 1 0 1;mz 6 0 0;mz 15 0 0;l .Lq2o;ub 7 6 62 61;ai 8 31 0;ar 8 8 7;lw 9 8 0;sb 9 9 0 31;ub 7 6 61 60;ar 8 4 7;lx 10 8 0;mz 11 0 0;ci 9 0;bc ge .Lq2p;sr 9 31 9;mz 11 1 0;l .Lq2p;ub 12 10 62 61;ar 9 9 12;ub 9 9 3 63;ar 12 5 12;lw 12 12 0;mul 9 9 12;ub 9 9 24 63;cz 11 .Lq2q;sr 9 31 9;l .Lq2q;ub 12 6 3 5;ub 13 6 0 2;ar 14 12 13;ci 14 7;bc gt .Lq2r;ai 7 14 1;mul 7 14 7;ub 7 7 1 63;ub 10 14 0 0;nz 10 .Lq2s;ar 7 7 13;b .Lqs;l .Lq2s;ar 7 7 12;b .Lqs;l .Lq2r;mz 7 14 0;sr 7 7 14;ai 8 7 1;ai 10 7 2;mul 8 8 10;ub 8 8 1 63;mz 7 64 0;sr 7 7 8;si 10 14 7;ub 8 14 0 0;nz 8 .Lq2t;sr 13 13 10;ar 7 7 13;b .Lqs;l .Lq2t;sr 12 12 10;ar 7 7 12;l .Lqs;ub 8 7 61 60;ar 8 1 8;sx 9 8 0;cz 9 .Lq04;cr 7 15;bc le .Lq04;mr 15 7;l .Lq04;ai 6 6 1;ci 6 64;bc lo .Lq2o;sx 15 0 0;ai 31 31 512;mz 0 1 0;sx 31 28 224;ret",
+            val __th_2 = xaSbaS(
+                "ub 1 1 61 60;ar 1 0 1;mz 6 0 0;mz 15 0 0;l .Lq2o;ub 7 6 62 61;ai 8 31 0;ar 8 8 7;lw 9 8 0;sb 9 9 0 31;ub 7 6 61 60;ar 8 4 7;lx 10 8 0;mz 11 0 0;ci 9 0;bc ge .Lq2p;sr 9 31 9;mz 11 1 0;l .Lq2p;ub 12 10 62 61;ar 9 9 12;ub 9 9 3 63;ar 12 5 12;lw 12 12 0;mul 9 9 12;ub 9 9 24 63;cz 11 .Lq2q;sr 9 31 9;l .Lq2q;ub 12 6 3 5;ub 13 6 0 2;ar 14 12 13;ci 14 7;bc gt .Lq2r;ai 7 14 1;mul 7 14 7;ub 7 7 1 63;ub 10 14 0 0;nz 10 .Lq2s;ar 7 7 13;b .Lqs;l .Lq2s;ar 7 7 12;b .Lqs;l .Lq2r;mz 7 14 0;sr 7 7 14;ai 8 7 1;ai 10 7 2;mul 8 8 10;ub 8 8 1 63;mz 7 64 0;sr 7 7 8;si 10 14 7;ub 8 14 0 0;nz 8 .Lq2t;sr 13 13 10;ar 7 7 13;b .Lqs;l .Lq2t;sr 12 12 10;ar 7 7 12;l .Lqs;ub 8 7 61 60;ar 8 1 8;sx 9 8 0;cz 9 .Lq04;cr 7 15;bc le .Lq04;mr 15 7;l .Lq04;ai 6 6 1;ci 6 64;bc lo .Lq2o;sx 15 0 0",
                 __th_1
             )
+            val __th_3 = xaR5aLdstD8("ldr-d", 512L, 0L, __th_2)
+            xaSbaS("ai 31 31 576;mz 0 1 0;sx 31 28 224;ret", __th_3)
         }
     )
 }
