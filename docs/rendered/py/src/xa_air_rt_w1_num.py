@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 77 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 78 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -887,6 +887,18 @@ def xa_air_rt_w1n_expand_list(rs, ntbl, stbl, acc):
     smap = xa_air_rt_w1n_make_smap(stbl)
     return xa_air_rt_w1n_expand_loop(rs, nvec, smap, acc)
 
+# Return t if any element of parameter list `ps` is a `($x7 ...)` shorthand (zero allocation).
+# local
+def xa_air_rt_w1n_params_has_x7_p(ps):
+    if (ps is None):
+        return None
+    else:
+        p = head(ps)
+        if (pairp(p) and al_eq(head(p), sym("$x7"))):
+            return True
+        else:
+            return xa_air_rt_w1n_params_has_x7_p(tail(ps))
+
 # Expand any ($x7 x...) shorthand inside a routine parameter list without walking the body.
 # local
 def xa_air_rt_w1n_exp_param_list(ps, acc):
@@ -905,49 +917,56 @@ def xa_air_rt_w1n_lazy_one(it, kind, nvec):
     nm = head(tail(it))
     a2 = head(tail(tail(it)))
     a3 = tail(tail(tail(it)))
-    hdr3 = ((
-        lambda rets:
-            (
-                lambda r5:
-                    (
-                        lambda at:
-                            [a2, rets, at]
-                    )((head(r5) if (pairp(r5) and pairp(head(r5)) and al_eq(head(head(r5)), sym("attrs"))) else None))
-            )(tail(tail(a3)))
-    )(head(tail(a3))) if (pairp(a3) and al_eq(head(a3), sym("->"))) else ((
-        lambda e:
-            (
-                lambda b:
-                    (
-                        lambda b2:
-                            (
-                                lambda b3:
-                                    (
-                                        lambda raw3:
-                                            xa_air_rt_pal_ffi_sub(raw3, xa_air_rt_w1n_zip(head(e), cons(nm, a3), None))
-                                    )((
-                                            (
-                                                lambda r5:
-                                                    (
-                                                        lambda at:
-                                                            [b2, head(tail(b3)), at]
-                                                    )((head(r5) if (pairp(r5) and pairp(head(r5)) and al_eq(head(head(r5)), sym("attrs"))) else None))
-                                            )(tail(tail(b3)))
-                                            if (pairp(b3) and al_eq(head(b3), sym("->")))
-                                            else [b2, [head(b3)], [sym("attrs"), sym("noguard")]]
-                                        ))
-                            )(tail(tail(tail(b))))
-                    )(head(tail(tail(b))))
-            )(head(tail(e)))
-    )(xa_air_rt_w1n_num_lookup(a2, nvec)) if numberp(a2) else [a2, [head(a3)], [sym("attrs"), sym("noguard")]]))
-    ps = xa_air_rt_w1n_exp_param_list(head(hdr3), None)
-    rets = head(tail(hdr3))
-    at = head(tail(tail(hdr3)))
-    ltag = [sym("xa-lazy-rt"), kind, it]
-    if (at is None):
-        return [sym("routine"), nm, ps, sym("->"), rets, ltag]
+    if (pairp(a3) and al_eq(head(a3), sym("->"))):
+        rets = head(tail(a3))
+        r5 = tail(tail(a3))
+        at = (head(r5) if (pairp(r5) and pairp(head(r5)) and al_eq(head(head(r5)), sym("attrs"))) else None)
+        ps = (xa_air_rt_w1n_exp_param_list(a2, None) if al_truthy(xa_air_rt_w1n_params_has_x7_p(a2)) else a2)
+        ltag = [sym("xa-lazy-rt"), kind, it]
+        if (at is None):
+            return [sym("routine"), nm, ps, sym("->"), rets, ltag]
+        else:
+            return [sym("routine"), nm, ps, sym("->"), rets, at, ltag]
     else:
-        return [sym("routine"), nm, ps, sym("->"), rets, at, ltag]
+        hdr3 = (
+            (
+                lambda e:
+                    (
+                        lambda b:
+                            (
+                                lambda b2:
+                                    (
+                                        lambda b3:
+                                            (
+                                                lambda raw3:
+                                                    xa_air_rt_pal_ffi_sub(raw3, xa_air_rt_w1n_zip(head(e), cons(nm, a3), None))
+                                            )((
+                                                    (
+                                                        lambda r5:
+                                                            (
+                                                                lambda at:
+                                                                    [b2, head(tail(b3)), at]
+                                                            )((head(r5) if (pairp(r5) and pairp(head(r5)) and al_eq(head(head(r5)), sym("attrs"))) else None))
+                                                    )(tail(tail(b3)))
+                                                    if (pairp(b3) and al_eq(head(b3), sym("->")))
+                                                    else [b2, [head(b3)], [sym("attrs"), sym("noguard")]]
+                                                ))
+                                    )(tail(tail(tail(b))))
+                            )(head(tail(tail(b))))
+                    )(head(tail(e)))
+            )(xa_air_rt_w1n_num_lookup(a2, ({} if (nvec is None) else nvec)))
+            if numberp(a2)
+            else [a2, [head(a3)], [sym("attrs"), sym("noguard")]]
+        )
+        p0 = head(hdr3)
+        ps = (xa_air_rt_w1n_exp_param_list(p0, None) if al_truthy(xa_air_rt_w1n_params_has_x7_p(p0)) else p0)
+        rets = head(tail(hdr3))
+        at = head(tail(tail(hdr3)))
+        ltag = [sym("xa-lazy-rt"), kind, it]
+        if (at is None):
+            return [sym("routine"), nm, ps, sym("->"), rets, ltag]
+        else:
+            return [sym("routine"), nm, ps, sym("->"), rets, at, ltag]
 
 # Wrap a list of compact routine entries as zero-body-walk lazy AIR routine forms (tail-recursive).
 # local
@@ -959,7 +978,7 @@ def xa_air_rt_w1n_lazy_loop(rs, kind, nvec, acc):
 
 # Public helper wrapping compact routine entries as lazy AIR forms using O(1) nmap header lookup.
 def xa_air_rt_w1n_lazy_list(rs, kind, ntbl, acc):
-    nvec = xa_air_rt_w1n_fill_nmap(ntbl, {})
+    nvec = (None if (ntbl is None) else xa_air_rt_w1n_fill_nmap(ntbl, {}))
     return xa_air_rt_w1n_lazy_loop(rs, kind, nvec, acc)
 
 # Expand a single (xa-lazy-rt kind it) marker with an immutable 4-tuple cache `(smap w1n-nv w1d-nv empty-nv)`.

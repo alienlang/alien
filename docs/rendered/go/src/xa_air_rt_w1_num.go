@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 77 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 78 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1109,6 +1109,21 @@ func xaAirRtW1nExpandList(rs any, ntbl any, stbl any, acc any) any {
 	return xaAirRtW1nExpandLoop(rs, nvec, smap, acc)
 }
 
+// Return t if any element of parameter list `ps` is a `($x7 ...)` shorthand (zero allocation).
+// local
+func xaAirRtW1nParamsHasX7P(ps any) any {
+	if (ps == nil) {
+		return nil
+	} else {
+		p := alHead(ps)
+		if (pairp(p) && alEq(alHead(p), alSym("$x7"))) {
+			return true
+		} else {
+			return xaAirRtW1nParamsHasX7P(alTail(ps))
+		}
+	}
+}
+
 // Expand any ($x7 x...) shorthand inside a routine parameter list without walking the body.
 // local
 func xaAirRtW1nExpParamList(ps any, acc any) any {
@@ -1133,39 +1148,48 @@ func xaAirRtW1nLazyOne(it any, kind any, nvec any) any {
 	nm := alHead(alTail(it))
 	a2 := alHead(alTail(alTail(it)))
 	a3 := alTail(alTail(alTail(it)))
-	hdr3 := func() any {
-		if (pairp(a3) && alEq(alHead(a3), alSym("->"))) {
-			rets := alHead(alTail(a3))
-			r5 := alTail(alTail(a3))
-			at := func() any { if (pairp(r5) && pairp(alHead(r5)) && alEq(alHead(alHead(r5)), alSym("attrs"))) { return alHead(r5) }; return nil }()
-			return []any{a2, rets, at}
-		} else if numberp(a2) {
-			e := xaAirRtW1nNumLookup(a2, nvec)
-			b := alHead(alTail(e))
-			b2 := alHead(alTail(alTail(b)))
-			b3 := alTail(alTail(alTail(b)))
-			raw3 := func() any {
-				if (pairp(b3) && alEq(alHead(b3), alSym("->"))) {
-					r5 := alTail(alTail(b3))
-					at := func() any { if (pairp(r5) && pairp(alHead(r5)) && alEq(alHead(alHead(r5)), alSym("attrs"))) { return alHead(r5) }; return nil }()
-					return []any{b2, alHead(alTail(b3)), at}
-				} else {
-					return []any{b2, []any{alHead(b3)}, []any{alSym("attrs"), alSym("noguard")}}
-				}
-			}()
-			return xaAirRtPalFfiSub(raw3, xaAirRtW1nZip(alHead(e), alCons(nm, a3), nil))
+	if (pairp(a3) && alEq(alHead(a3), alSym("->"))) {
+		rets := alHead(alTail(a3))
+		r5 := alTail(alTail(a3))
+		at := func() any { if (pairp(r5) && pairp(alHead(r5)) && alEq(alHead(alHead(r5)), alSym("attrs"))) { return alHead(r5) }; return nil }()
+		ps := func() any { if alTruthy(xaAirRtW1nParamsHasX7P(a2)) { return xaAirRtW1nExpParamList(a2, nil) }; return a2 }()
+		ltag := []any{alSym("xa-lazy-rt"), kind, it}
+		if (at == nil) {
+			return []any{alSym("routine"), nm, ps, alSym("->"), rets, ltag}
 		} else {
-			return []any{a2, []any{alHead(a3)}, []any{alSym("attrs"), alSym("noguard")}}
+			return []any{alSym("routine"), nm, ps, alSym("->"), rets, at, ltag}
 		}
-	}()
-	ps := xaAirRtW1nExpParamList(alHead(hdr3), nil)
-	rets := alHead(alTail(hdr3))
-	at := alHead(alTail(alTail(hdr3)))
-	ltag := []any{alSym("xa-lazy-rt"), kind, it}
-	if (at == nil) {
-		return []any{alSym("routine"), nm, ps, alSym("->"), rets, ltag}
 	} else {
-		return []any{alSym("routine"), nm, ps, alSym("->"), rets, at, ltag}
+		hdr3 := func() any {
+			if numberp(a2) {
+				e := xaAirRtW1nNumLookup(a2, func() any { if (nvec == nil) { return map[any]any{} }; return nvec }())
+				b := alHead(alTail(e))
+				b2 := alHead(alTail(alTail(b)))
+				b3 := alTail(alTail(alTail(b)))
+				raw3 := func() any {
+					if (pairp(b3) && alEq(alHead(b3), alSym("->"))) {
+						r5 := alTail(alTail(b3))
+						at := func() any { if (pairp(r5) && pairp(alHead(r5)) && alEq(alHead(alHead(r5)), alSym("attrs"))) { return alHead(r5) }; return nil }()
+						return []any{b2, alHead(alTail(b3)), at}
+					} else {
+						return []any{b2, []any{alHead(b3)}, []any{alSym("attrs"), alSym("noguard")}}
+					}
+				}()
+				return xaAirRtPalFfiSub(raw3, xaAirRtW1nZip(alHead(e), alCons(nm, a3), nil))
+			} else {
+				return []any{a2, []any{alHead(a3)}, []any{alSym("attrs"), alSym("noguard")}}
+			}
+		}()
+		p0 := alHead(hdr3)
+		ps := func() any { if alTruthy(xaAirRtW1nParamsHasX7P(p0)) { return xaAirRtW1nExpParamList(p0, nil) }; return p0 }()
+		rets := alHead(alTail(hdr3))
+		at := alHead(alTail(alTail(hdr3)))
+		ltag := []any{alSym("xa-lazy-rt"), kind, it}
+		if (at == nil) {
+			return []any{alSym("routine"), nm, ps, alSym("->"), rets, ltag}
+		} else {
+			return []any{alSym("routine"), nm, ps, alSym("->"), rets, at, ltag}
+		}
 	}
 }
 
@@ -1186,7 +1210,7 @@ func xaAirRtW1nLazyLoop(rs any, kind any, nvec any, acc any) any {
 
 // Public helper wrapping compact routine entries as lazy AIR forms using O(1) nmap header lookup.
 func xaAirRtW1nLazyList(rs any, kind any, ntbl any, acc any) any {
-	nvec := xaAirRtW1nFillNmap(ntbl, map[any]any{})
+	nvec := func() any { if (ntbl == nil) { return nil }; return xaAirRtW1nFillNmap(ntbl, map[any]any{}) }()
 	return xaAirRtW1nLazyLoop(rs, kind, nvec, acc)
 }
 

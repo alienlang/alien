@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 77 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 78 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -997,6 +997,21 @@ pub fn xa_air_rt_w1n_expand_list(rs: Val, ntbl: Val, stbl: Val, acc: Val) -> Val
     xa_air_rt_w1n_expand_loop(rs, nvec, smap, acc)
 }
 
+/// Return t if any element of parameter list `ps` is a `($x7 ...)` shorthand (zero allocation).
+// local
+fn xa_air_rt_w1n_params_has_x7_p(ps: Val) -> Val {
+    if ps.is_none() {
+        None
+    } else {
+        let p = head(ps);
+        if (pairp(p) && al_eq(head(p), sym("$x7"))) {
+            true
+        } else {
+            xa_air_rt_w1n_params_has_x7_p(tail(ps))
+        }
+    }
+}
+
 /// Expand any ($x7 x...) shorthand inside a routine parameter list without walking the body.
 // local
 fn xa_air_rt_w1n_exp_param_list(ps: Val, acc: Val) -> Val {
@@ -1018,7 +1033,7 @@ fn xa_air_rt_w1n_lazy_one(it: Val, kind: Val, nvec: Val) -> Val {
     let nm = head(tail(it));
     let a2 = head(tail(tail(it)));
     let a3 = tail(tail(tail(it)));
-    let hdr3 = (if (pairp(a3) && al_eq(head(a3), sym("->"))) { {
+    if (pairp(a3) && al_eq(head(a3), sym("->"))) {
         let rets = head(tail(a3));
         let r5 = tail(tail(a3));
         let at = if (pairp(r5) && pairp(head(r5)) && al_eq(head(head(r5)), sym("attrs"))) {
@@ -1026,35 +1041,56 @@ fn xa_air_rt_w1n_lazy_one(it: Val, kind: Val, nvec: Val) -> Val {
         } else {
             None
         };
-        vec![a2, rets, at]
-    } } else { (if numberp(a2) { {
-        let e = xa_air_rt_w1n_num_lookup(a2, nvec);
-        let b = head(tail(e));
-        let b2 = head(tail(tail(b)));
-        let b3 = tail(tail(tail(b)));
-        let raw3 = if (pairp(b3) && al_eq(head(b3), sym("->"))) {
+        let ps = if al_truthy(&(xa_air_rt_w1n_params_has_x7_p(a2))) {
+            xa_air_rt_w1n_exp_param_list(a2, None)
+        } else {
+            a2
+        };
+        let ltag = vec![sym("xa-lazy-rt"), kind, it];
+        if at.is_none() {
+            vec![sym("routine"), nm, ps, sym("->"), rets, ltag]
+        } else {
+            vec![sym("routine"), nm, ps, sym("->"), rets, at, ltag]
+        }
+    } else {
+        let hdr3 = if numberp(a2) {
             {
-                let r5 = tail(tail(b3));
-                let at = if (pairp(r5) && pairp(head(r5)) && al_eq(head(head(r5)), sym("attrs"))) {
-                    head(r5)
+                let e = xa_air_rt_w1n_num_lookup(a2, (if nvec.is_none() { HashMap::new() } else { nvec }));
+                let b = head(tail(e));
+                let b2 = head(tail(tail(b)));
+                let b3 = tail(tail(tail(b)));
+                let raw3 = if (pairp(b3) && al_eq(head(b3), sym("->"))) {
+                    {
+                        let r5 = tail(tail(b3));
+                        let at = if (pairp(r5) && pairp(head(r5)) && al_eq(head(head(r5)), sym("attrs"))) {
+                            head(r5)
+                        } else {
+                            None
+                        };
+                        vec![b2, head(tail(b3)), at]
+                    }
                 } else {
-                    None
+                    vec![b2, vec![head(b3)], vec![sym("attrs"), sym("noguard")]]
                 };
-                vec![b2, head(tail(b3)), at]
+                xa_air_rt_pal_ffi_sub(raw3, xa_air_rt_w1n_zip(head(e), cons(nm, a3), None))
             }
         } else {
-            vec![b2, vec![head(b3)], vec![sym("attrs"), sym("noguard")]]
+            vec![a2, vec![head(a3)], vec![sym("attrs"), sym("noguard")]]
         };
-        xa_air_rt_pal_ffi_sub(raw3, xa_air_rt_w1n_zip(head(e), cons(nm, a3), None))
-    } } else { vec![a2, vec![head(a3)], vec![sym("attrs"), sym("noguard")]] }) });
-    let ps = xa_air_rt_w1n_exp_param_list(head(hdr3), None);
-    let rets = head(tail(hdr3));
-    let at = head(tail(tail(hdr3)));
-    let ltag = vec![sym("xa-lazy-rt"), kind, it];
-    if at.is_none() {
-        vec![sym("routine"), nm, ps, sym("->"), rets, ltag]
-    } else {
-        vec![sym("routine"), nm, ps, sym("->"), rets, at, ltag]
+        let p0 = head(hdr3);
+        let ps = if al_truthy(&(xa_air_rt_w1n_params_has_x7_p(p0))) {
+            xa_air_rt_w1n_exp_param_list(p0, None)
+        } else {
+            p0
+        };
+        let rets = head(tail(hdr3));
+        let at = head(tail(tail(hdr3)));
+        let ltag = vec![sym("xa-lazy-rt"), kind, it];
+        if at.is_none() {
+            vec![sym("routine"), nm, ps, sym("->"), rets, ltag]
+        } else {
+            vec![sym("routine"), nm, ps, sym("->"), rets, at, ltag]
+        }
     }
 }
 
@@ -1070,7 +1106,7 @@ fn xa_air_rt_w1n_lazy_loop(rs: Val, kind: Val, nvec: Val, acc: Val) -> Val {
 
 /// Public helper wrapping compact routine entries as lazy AIR forms using O(1) nmap header lookup.
 pub fn xa_air_rt_w1n_lazy_list(rs: Val, kind: Val, ntbl: Val, acc: Val) -> Val {
-    let nvec = xa_air_rt_w1n_fill_nmap(ntbl, HashMap::new());
+    let nvec = (if ntbl.is_none() { None } else { xa_air_rt_w1n_fill_nmap(ntbl, HashMap::new()) });
     xa_air_rt_w1n_lazy_loop(rs, kind, nvec, acc)
 }
 
