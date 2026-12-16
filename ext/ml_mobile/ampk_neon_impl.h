@@ -314,8 +314,12 @@ static void ampk_dp_q8_l2_tok1(const uint8_t *wq, const uint8_t *ws, const uint8
 #endif
     for (; b + 2u <= nb; b += 2u) {
         if (b + 3u < nb) {
-            __builtin_prefetch(wq + (b + 2u) * 256u, 0, 0);
-            __builtin_prefetch(wq + (b + 3u) * 256u, 0, 0);
+            const uint8_t *pf = wq + (b + 2u) * 256u;
+            __builtin_prefetch(pf, 0, 0);
+            __builtin_prefetch(pf + 128u, 0, 0);
+            __builtin_prefetch(pf + 256u, 0, 0);
+            __builtin_prefetch(pf + 384u, 0, 0);
+            __builtin_prefetch(ws + (b + 2u) * 16u, 0, 0);
         }
         ampk_dp_q8_l2_blk(wq + b * 256u, ws + b * 16u, a + b * AMPK_A8_32_BYTES, &e0, &e1);
         ampk_dp_q8_l2_blk(wq + (b + 1u) * 256u, ws + (b + 1u) * 16u, a + (b + 1u) * AMPK_A8_32_BYTES, &o0, &o1);
@@ -617,7 +621,13 @@ static void ampk_dp_q4k_4r_tok1(const uint8_t *hdr, size_t h_stride, size_t h_ro
     for (size_t rg = 0u; rg < n_rg; rg++) {
         float32x4_t ve = vdupq_n_f32(0.0f), vo = vdupq_n_f32(0.0f);
         const uint8_t *hb = hdr, *qb = qs, *ab = a;
-        if (rg + 1u < n_rg) __builtin_prefetch(qs + 4u * q_row_stride, 0, 0);
+        if (rg + 1u < n_rg) {
+            const uint8_t *nq = qs + 4u * q_row_stride;
+            __builtin_prefetch(nq, 0, 0);
+            __builtin_prefetch(nq + q_row_stride, 0, 0);
+            __builtin_prefetch(nq + 2u * q_row_stride, 0, 0);
+            __builtin_prefetch(nq + 3u * q_row_stride, 0, 0);
+        }
         for (size_t s = 0; s < nb; s++) {
             if (s + 2u < nb) {
                 const uint8_t *pf = qb + 2u * q_stride;
@@ -795,14 +805,29 @@ static void ampk_dp_q6k_4r_tok1(const uint8_t *hdr, size_t h_stride, size_t h_ro
     for (size_t rg = 0u; rg < n_rg; rg++) {
         float32x4_t ve = vdupq_n_f32(0.0f), vo = vdupq_n_f32(0.0f);
         const uint8_t *hb = hdr, *qb = qs, *ab = a;
-        if (rg + 1u < n_rg) __builtin_prefetch(qs + 4u * q_row_stride, 0, 0);
+        if (rg + 1u < n_rg) {
+            const uint8_t *nq = qs + 4u * q_row_stride;
+            __builtin_prefetch(nq, 0, 0);
+            __builtin_prefetch(nq + q_row_stride, 0, 0);
+            __builtin_prefetch(nq + 2u * q_row_stride, 0, 0);
+            __builtin_prefetch(nq + 3u * q_row_stride, 0, 0);
+        }
         for (size_t s = 0; s < nb; s++) {
             if (s + 2u < nb) {
                 const uint8_t *pf = qb + 2u * q_stride;
+                const uint8_t *pf1 = pf + q_row_stride;
+                const uint8_t *pf2 = pf1 + q_row_stride;
+                const uint8_t *pf3 = pf2 + q_row_stride;
                 __builtin_prefetch(pf, 0, 0);
-                __builtin_prefetch(pf + q_row_stride, 0, 0);
-                __builtin_prefetch(pf + 2u * q_row_stride, 0, 0);
-                __builtin_prefetch(pf + 3u * q_row_stride, 0, 0);
+                __builtin_prefetch(pf + 128u, 0, 0);
+                __builtin_prefetch(pf1, 0, 0);
+                __builtin_prefetch(pf1 + 128u, 0, 0);
+                __builtin_prefetch(pf2, 0, 0);
+                __builtin_prefetch(pf2 + 128u, 0, 0);
+                __builtin_prefetch(pf3, 0, 0);
+                __builtin_prefetch(pf3 + 128u, 0, 0);
+                __builtin_prefetch(hb + 2u * h_stride, 0, 0);
+                __builtin_prefetch(hb + 2u * h_row_stride + 2u * h_stride, 0, 0);
             }
             int32x4_t vs0 = z, vs1 = z, vs2 = z, vs3 = z;
             const uint8_t *qb2 = qb + 2u * q_row_stride;
