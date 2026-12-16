@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 56 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 57 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -5094,44 +5094,42 @@ fn xa_air_rt_pal_ffi_state() -> Val {
 /// past every static check. So do the c-str marshalers (rt_ffi_val_to_cstr_buf, rt_ffi_cstr_to_val), behind the gate
 /// air-lower emits ahead of every extern-c call and ffi-callback address. ffi-ptr-add, ffi-null-ptr, ffi-ptr-null?
 /// and the scalar marshalers only compute, compare or convert integers and floats.
-/// Raw compacted FFI routine bundle.
+/// Raw unexpanded FFI routine bundle (containing both __SB__/__NUL__/__OOB__/__OVF__ and $x* shorthands).
 // local
-fn xa_air_rt_pal_ffi_raw() -> Val {
-    let __th_1 = xa_air_rt_pal_ffi_expand({
-        let __th_1 = xa_air_rt_pal_ffi_fd_buffers();
-        let __th_2 = xa_append_fast(xa_air_rt_pal_ffi_state(), __th_1);
-        xa_append_fast(xa_air_rt_pal_ffi_dot_and_allocation(), __th_2)
-    });
-    let __th_2 = xa_append_fast(xa_air_rt_pal_ffi_dot_norm_sse(), __th_1);
-    let __th_3 = xa_append_fast(xa_air_rt_pal_ffi_dot_norm_avx(), __th_2);
-    let __th_4 = xa_append_fast(xa_air_rt_pal_ffi_dot_sse(), __th_3);
-    let __th_5 = xa_append_fast(xa_air_rt_pal_ffi_dot_avx(), __th_4);
-    let __th_6 = xa_append_fast(
-        xa_air_rt_pal_ffi_expand({
-            let __th_6 = xa_air_rt_pal_ffi_f64_vectors();
-            let __th_7 = xa_append_fast(xa_air_rt_pal_ffi_byte_memory(), __th_6);
-            let __th_8 = xa_append_fast(xa_air_rt_pal_ffi_secret_memory(), __th_7);
-            let __th_9 = xa_append_fast(xa_air_rt_pal_ffi_wide_scalars(), __th_8);
-            let __th_10 = xa_append_fast(xa_air_rt_pal_ffi_bytes_slow(), __th_9);
-            xa_append_fast(xa_air_rt_pal_ffi_bytes_and_strings(), __th_10)
-        }),
-        __th_5
-    );
-    let __th_7 = xa_append_fast(xa_air_rt_pal_ffi_errors_and_pointers(), __th_6);
-    let __th_8 = xa_append_fast(xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_cstr_cleanup()), __th_7);
-    let __th_9 = xa_append_fast(xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_cbytes()), __th_8);
-    let __th_10 = xa_append_fast(xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_strings_and_cleanup()), __th_9);
-    xa_append_fast(xa_air_rt_pal_ffi_scalars(), __th_10)
+fn xa_air_rt_pal_ffi_raw_unexp() -> Val {
+    let __th_1 = xa_air_rt_pal_ffi_fd_buffers();
+    let __th_2 = xa_append_fast(xa_air_rt_pal_ffi_state(), __th_1);
+    let __th_3 = xa_append_fast(xa_air_rt_pal_ffi_dot_and_allocation(), __th_2);
+    let __th_4 = xa_append_fast(xa_air_rt_pal_ffi_dot_norm_sse(), __th_3);
+    let __th_5 = xa_append_fast(xa_air_rt_pal_ffi_dot_norm_avx(), __th_4);
+    let __th_6 = xa_append_fast(xa_air_rt_pal_ffi_dot_sse(), __th_5);
+    let __th_7 = xa_append_fast(xa_air_rt_pal_ffi_dot_avx(), __th_6);
+    let __th_8 = xa_append_fast(xa_air_rt_pal_ffi_f64_vectors(), __th_7);
+    let __th_9 = xa_append_fast(xa_air_rt_pal_ffi_byte_memory(), __th_8);
+    let __th_10 = xa_append_fast(xa_air_rt_pal_ffi_secret_memory(), __th_9);
+    let __th_11 = xa_append_fast(xa_air_rt_pal_ffi_wide_scalars(), __th_10);
+    let __th_12 = xa_append_fast(xa_air_rt_pal_ffi_bytes_slow(), __th_11);
+    let __th_13 = xa_append_fast(xa_air_rt_pal_ffi_bytes_and_strings(), __th_12);
+    let __th_14 = xa_append_fast(xa_air_rt_pal_ffi_errors_and_pointers(), __th_13);
+    let __th_15 = xa_append_fast(xa_air_rt_pal_ffi_cstr_cleanup(), __th_14);
+    let __th_16 = xa_append_fast(xa_air_rt_pal_ffi_cbytes(), __th_15);
+    let __th_17 = xa_append_fast(xa_air_rt_pal_ffi_strings_and_cleanup(), __th_16);
+    xa_append_fast(xa_air_rt_pal_ffi_scalars(), __th_17)
 }
 
 /// Public export assembling all FFI routines (eagerly expanded).
 pub fn xa_air_rt_pal_ffi_routines() -> Val {
-    xa_air_rt_w1n_expand_list(xa_air_rt_pal_ffi_raw(), None, xa_air_rt_w1n_stmpl(), None)
+    xa_air_rt_w1n_expand_list(
+        xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_raw_unexp()),
+        None,
+        xa_air_rt_w1n_stmpl(),
+        None
+    )
 }
 
-/// Lazy FFI routines keeping compacted bodies unexpanded until reachable.
+/// Lazy FFI routines deferring both pal-ffi-expand and $x* expansion until actually reachable.
 pub fn xa_air_rt_pal_ffi_routines_lazy() -> Val {
-    xa_air_rt_w1n_lazy_list(xa_air_rt_pal_ffi_raw(), sym("w2p"), None, None)
+    xa_air_rt_w1n_lazy_list(xa_air_rt_pal_ffi_raw_unexp(), sym("ffi"), None, None)
 }
 
 /// Scan the remaining JSON string with bounded word loads, then copy only after validation.
@@ -9441,30 +9439,34 @@ fn xa_air_rt_pal_ffi_crc32_routines() -> Val {
     ]
 }
 
-/// Raw compacted FFI scan/JSON/LEB128/CRC32 tail routines.
+/// Raw unexpanded FFI scan/JSON/LEB128/CRC32 tail routines.
 // local
 fn xa_air_rt_pal_ffi_scan_tail_raw() -> Val {
-    let __th_1 = xa_air_rt_pal_ffi_expand({
-        let __th_1 = xa_air_rt_pal_ffi_be_f32_routines();
-        let __th_2 = xa_append_fast(xa_air_rt_pal_ffi_write_i64_dec_routines(), __th_1);
-        let __th_3 = xa_append_fast(xa_air_rt_pal_ffi_leb128_write_array_routines(), __th_2);
-        let __th_4 = xa_append_fast(xa_air_rt_pal_ffi_leb128_read_array_routines(), __th_3);
-        let __th_5 = xa_append_fast(xa_air_rt_pal_ffi_leb128_write_routines(), __th_4);
-        let __th_6 = xa_append_fast(xa_air_rt_pal_ffi_leb128_read_routines(), __th_5);
-        let __th_7 = xa_append_fast(xa_air_rt_pal_ffi_memeq_routines(), __th_6);
-        let __th_8 = xa_append_fast(xa_air_rt_pal_ffi_parse_i64_routines(), __th_7);
-        xa_append_fast(xa_air_rt_pal_ffi_parse_f64_routines(), __th_8)
-    });
-    let __th_2 = xa_append_fast(xa_air_rt_pal_ffi_json_long(), __th_1);
-    let __th_3 = xa_append_fast(xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_json_entry()), __th_2);
-    let __th_4 = xa_append_fast(xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_scan_slow_routines()), __th_3);
-    xa_append_fast(xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_crc32_routines()), __th_4)
+    let __th_1 = xa_air_rt_pal_ffi_be_f32_routines();
+    let __th_2 = xa_append_fast(xa_air_rt_pal_ffi_write_i64_dec_routines(), __th_1);
+    let __th_3 = xa_append_fast(xa_air_rt_pal_ffi_leb128_write_array_routines(), __th_2);
+    let __th_4 = xa_append_fast(xa_air_rt_pal_ffi_leb128_read_array_routines(), __th_3);
+    let __th_5 = xa_append_fast(xa_air_rt_pal_ffi_leb128_write_routines(), __th_4);
+    let __th_6 = xa_append_fast(xa_air_rt_pal_ffi_leb128_read_routines(), __th_5);
+    let __th_7 = xa_append_fast(xa_air_rt_pal_ffi_memeq_routines(), __th_6);
+    let __th_8 = xa_append_fast(xa_air_rt_pal_ffi_parse_i64_routines(), __th_7);
+    let __th_9 = xa_append_fast(xa_air_rt_pal_ffi_parse_f64_routines(), __th_8);
+    let __th_10 = xa_append_fast(xa_air_rt_pal_ffi_json_long(), __th_9);
+    let __th_11 = xa_append_fast(xa_air_rt_pal_ffi_json_entry(), __th_10);
+    let __th_12 = xa_append_fast(xa_air_rt_pal_ffi_scan_slow_routines(), __th_11);
+    xa_append_fast(xa_air_rt_pal_ffi_crc32_routines(), __th_12)
 }
 
 /// Assemble FFI scan routines with caller-supplied tail (eager or lazy).
 // local
-fn xa_air_rt_pal_ffi_scan_with(tail_2: Val) -> Val {
-    xa_append_fast(xa_air_rt_pal_ffi_expand(vec![vec![sym("routine"), "rt_ffi_memcpy_raw", vec![vec![sym("d"), sym("i64")], vec![sym("s"), sym("i64")], vec![sym("n"), sym("i64")]], sym("->"), vec![sym("val")], vec![sym("attrs"), sym("noguard")], vec![
+fn xa_air_rt_pal_ffi_scan_with(head_raw: Val, tail_2: Val) -> Val {
+    xa_append_fast(head_raw, tail_2)
+}
+
+/// Raw unexpanded FFI scan head routines.
+// local
+fn xa_air_rt_pal_ffi_scan_head_raw() -> Val {
+    vec![vec![sym("routine"), "rt_ffi_memcpy_raw", vec![vec![sym("d"), sym("i64")], vec![sym("s"), sym("i64")], vec![sym("n"), sym("i64")]], sym("->"), vec![sym("val")], vec![sym("attrs"), sym("noguard")], vec![
         sym("if"),
         vec![sym("u>"), sym("n"), 64],
         vec![
@@ -10109,16 +10111,21 @@ fn xa_air_rt_pal_ffi_scan_with(tail_2: Val) -> Val {
                 ]
             ]
         ]
-    ]]), tail_2)
+    ]]
 }
 
 /// Public export assembling FFI scan routines (eagerly expanded).
 pub fn xa_air_rt_pal_ffi_scan_routines() -> Val {
-    xa_air_rt_pal_ffi_scan_with(xa_air_rt_w1n_expand_list(xa_air_rt_pal_ffi_scan_tail_raw(), None, xa_air_rt_w1n_stmpl(), None))
+    xa_air_rt_pal_ffi_scan_with(xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_scan_head_raw()), xa_air_rt_w1n_expand_list(
+        xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_scan_tail_raw()),
+        None,
+        xa_air_rt_w1n_stmpl(),
+        None
+    ))
 }
 
-/// Lazy FFI scan routines keeping compacted tail bodies unexpanded until reachable.
+/// Lazy FFI scan routines deferring both pal-ffi-expand and $x* expansion until reachable.
 pub fn xa_air_rt_pal_ffi_scan_routines_lazy() -> Val {
-    xa_air_rt_pal_ffi_scan_with(xa_air_rt_w1n_lazy_list(xa_air_rt_pal_ffi_scan_tail_raw(), sym("w2p"), None, None))
+    xa_air_rt_pal_ffi_scan_with(xa_air_rt_w1n_lazy_list(xa_air_rt_pal_ffi_scan_head_raw(), sym("ffi"), None, None), xa_air_rt_w1n_lazy_list(xa_air_rt_pal_ffi_scan_tail_raw(), sym("ffi"), None, None))
 }
 

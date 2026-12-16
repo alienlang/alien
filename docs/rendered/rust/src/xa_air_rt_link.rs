@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 119 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 120 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -134,33 +134,23 @@ pub fn xa_air_rt_full_data_forms_pal(pal: Val) -> Val {
     )
 }
 
-/// Internal helper assembling merged runtime forms with caller-supplied core/w1n/w1d/w1s/w2s/w2p/pal routine lists (eager or lazy).
+/// Internal helper assembling merged runtime forms with caller-supplied core/w1n/w1d/w1s/w1f/w2s/w2p/pal routine lists (eager or lazy).
 // local
-fn xa_air_rt_full_merged_forms_with(core_rs: Val, w1n_rs: Val, w1d_rs: Val, w1s_rs: Val, w2s_rs: Val, w2p_rs: Val, pal_rs: Val) -> Val {
+fn xa_air_rt_full_merged_forms_with(core_rs: Val, w1n_rs: Val, w1d_rs: Val, w1s_rs: Val, w1f_rs: Val, w2s_rs: Val, w2p_rs: Val, pal_rs: Val) -> Val {
     let dlist = xa_air_rt_full_data_forms();
-    let routine_lists = vec![
-        core_rs,
-        w1n_rs,
-        w1d_rs,
-        w1s_rs,
-        xa_air_rt_w1f_routines(),
-        xa_air_rt_w1u_routines(),
-        w2s_rs,
-        w2p_rs,
-        pal_rs
-    ];
+    let routine_lists = vec![core_rs, w1n_rs, w1d_rs, w1s_rs, w1f_rs, xa_air_rt_w1u_routines(), w2s_rs, w2p_rs, pal_rs];
     let routines = xa_air_rt_merge_routine_groups(routine_lists, None);
     xa_append_fast(dlist, routines)
 }
 
 /// Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
 pub fn xa_air_rt_full_merged_forms() -> Val {
-    xa_air_rt_full_merged_forms_with(xa_air_rt_core_routines(), xa_air_rt_w1n_routines(), xa_air_rt_w1d_routines(), xa_air_rt_w1s_routines(), xa_air_rt_w2s_routines(), xa_air_rt_w2p_routines(), xa_air_rt_pal_routines())
+    xa_air_rt_full_merged_forms_with(xa_air_rt_core_routines(), xa_air_rt_w1n_routines(), xa_air_rt_w1d_routines(), xa_air_rt_w1s_routines(), xa_air_rt_w1f_routines(), xa_air_rt_w2s_routines(), xa_air_rt_w2p_routines(), xa_air_rt_pal_routines())
 }
 
-/// Lazy variant keeping core, w1_num, w1_data, w1_sys, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
+/// Lazy variant keeping core, w1_num, w1_data, w1_sys, w1_fd, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
 pub fn xa_air_rt_full_merged_forms_lazy() -> Val {
-    xa_air_rt_full_merged_forms_with(xa_air_rt_core_routines_lazy(), xa_air_rt_w1n_routines_lazy(), xa_air_rt_w1d_routines_lazy(), xa_air_rt_w1s_routines_lazy(), xa_air_rt_w2s_routines_lazy(), xa_air_rt_w2p_routines_lazy(), xa_air_rt_pal_routines_lazy())
+    xa_air_rt_full_merged_forms_with(xa_air_rt_core_routines_lazy(), xa_air_rt_w1n_routines_lazy(), xa_air_rt_w1d_routines_lazy(), xa_air_rt_w1s_routines_lazy(), xa_air_rt_w1f_routines_lazy(), xa_air_rt_w2s_routines_lazy(), xa_air_rt_w2p_routines_lazy(), xa_air_rt_pal_routines_lazy())
 }
 
 /// Adds the arch-specific hand-assembled trampolines (GC, closure call, try/unwind, clone, JIT, longjmp) to a label map.
@@ -240,7 +230,7 @@ fn xa_air_rt_full_merged_forms_for_opt(target: Val, lazy_p: Val) -> Val {
             xa_air_rt_w1d_aead_nonx64_stubs(),
             xa_air_rt_w1d_modexp_nonx64_stubs(),
             (if al_truthy(&(lazy_p)) { xa_air_rt_w1s_routines_lazy() } else { xa_air_rt_w1s_routines() }),
-            xa_air_rt_w1f_routines(),
+            (if al_truthy(&(lazy_p)) { xa_air_rt_w1f_routines_lazy() } else { xa_air_rt_w1f_routines() }),
             xa_air_rt_w1u_routines(),
             (if al_truthy(&(lazy_p)) { xa_air_rt_w2s_routines_lazy() } else { xa_air_rt_w2s_routines() }),
             (if al_truthy(&(lazy_p)) { xa_air_rt_w2p_routines_lazy() } else { xa_air_rt_w2p_routines() }),
@@ -1461,22 +1451,38 @@ pub fn xa_air_rt_raw_worklist(wl: Val, visited: Val, alias_m: Val, body_m: Val, 
 }
 
 /// Keeps all static data forms and only the reachable raw routine forms selected by pre-lowering tree shaking.
-pub fn xa_air_rt_raw_filter_forms(forms: Val, visited: Val, acc: Val) -> Val {
+/// Cached helper for `xa-air-rt-raw-filter-forms`: reuses pre-expanded forms from `exp-m` (when present)
+/// and threads a single lazy-expansion table `cache` across all kept routines (O(N), zero per-routine table rebuilds).
+pub fn xa_air_rt_raw_filter_forms_cached(forms: Val, visited: Val, exp_m: Val, cache: Val, acc: Val) -> Val {
     if forms.is_none() {
         reverse(acc)
     } else {
         let f = head(forms);
         if (pairp(f) && (xa_air_rt_kw_str(head(f)) == "routine")) {
             let nm = xa_air_rt_routine_name(f);
-            xa_air_rt_raw_filter_forms(tail(forms), visited, if (xa_sb_get(nm, visited)).is_none() {
-                acc
+            if (xa_sb_get(nm, visited)).is_none() {
+                xa_air_rt_raw_filter_forms_cached(tail(forms), visited, exp_m, cache, acc)
             } else {
-                cons(xa_air_rt_w1n_expand_if_lazy(f), acc)
-            })
+                let lt = xa_air_rt_w1n_form_lazy_tag(f);
+                let pre = (if (lt.is_none() || exp_m.is_none()) { None } else { xa_sb_get_val(nm, exp_m) });
+                if (!pre.is_none()) {
+                    xa_air_rt_raw_filter_forms_cached(tail(forms), visited, exp_m, cache, cons(pre, acc))
+                } else if lt.is_none() {
+                    xa_air_rt_raw_filter_forms_cached(tail(forms), visited, exp_m, cache, cons(f, acc))
+                } else {
+                    let ec = xa_air_rt_w1n_expand_lazy_tag_cached(lt, cache);
+                    xa_air_rt_raw_filter_forms_cached(tail(forms), visited, exp_m, tail(ec), cons(head(ec), acc))
+                }
+            }
         } else {
-            xa_air_rt_raw_filter_forms(tail(forms), visited, cons(f, acc))
+            xa_air_rt_raw_filter_forms_cached(tail(forms), visited, exp_m, cache, cons(f, acc))
         }
     }
+}
+
+/// Retains only visited `(routine ...)` forms (expanding lazy bodies with a shared cache) plus all non-routine forms.
+pub fn xa_air_rt_raw_filter_forms(forms: Val, visited: Val, acc: Val) -> Val {
+    xa_air_rt_raw_filter_forms_cached(forms, visited, None, None, acc)
 }
 
 /// Reports whether target lowers runtime impl arms through the static zero-libc chain (legacy static ELF builds).

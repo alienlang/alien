@@ -519,7 +519,7 @@
   (let ((nvec (if (null ntbl) nil (xa-air-rt-w1n-fill-nmap ntbl (map)))))
     (xa-air-rt-w1n-lazy-loop rs kind nvec acc)))
 
-;; Expand a single (xa-lazy-rt kind it) marker with an immutable 4-tuple cache `(smap w1n-nv w1d-nv empty-nv)`.
+;; Expand a single (xa-lazy-rt kind it) marker with an immutable 5-tuple cache `(smap w1n-nv w1d-nv empty-nv w1f-tmpls)`.
 ;; Returns `(expanded-form . updated-cache)`, building each table at most once on demand.
 (def xa-air-rt-w1n-expand-lazy-tag-cached (ltag cache)
   (let* ((kind (car (cdr ltag)))
@@ -528,23 +528,28 @@
          (w1n0 (if (null cache) nil (car (cdr cache))))
          (w1d0 (if (null cache) nil (car (cdr (cdr cache)))))
          (emp0 (if (null cache) nil (car (cdr (cdr (cdr cache))))))
-         (smap1 (if (null smap0) (xa-air-rt-w1n-make-smap (xa-air-rt-w1n-stmpl)) smap0))
-         (w1n1 (if (and (eq kind 'w1n) (null w1n0)) (xa-air-rt-w1n-fill-nmap (xa-air-rt-w1n-ntbl) (map)) w1n0))
-         (w1d1 (if (and (eq kind 'w1d) (null w1d0)) (xa-air-rt-w1n-fill-nmap (xa-air-rt-w1d-bytes-ntbl) (map)) w1d0))
-         (emp1 (if (and (eq kind 'w2p) (null emp0)) (map) emp0))
-         (nvec (cond
-                 ((eq kind 'w1n) w1n1)
-                 ((eq kind 'w1d) w1d1)
-                 ((eq kind 'w2p) emp1)
-                 (t (error "xa-air-rt-w1n: unknown lazy routine kind")))))
-    (cons (xa-air-rt-w1n-expand-one it nvec smap1) (list smap1 w1n1 w1d1 emp1))))
+         (w1f0 (if (null cache) nil (car (cdr (cdr (cdr (cdr cache))))))))
+    (if (eq kind 'w1f)
+      (let ((w1f1 (if (null w1f0) (xa-air-rt-w1f-tmpls) w1f0)))
+        (cons (xa-air-rt-w1f-expand-one it w1f1) (list smap0 w1n0 w1d0 emp0 w1f1)))
+      (let* ((smap1 (if (null smap0) (xa-air-rt-w1n-make-smap (xa-air-rt-w1n-stmpl)) smap0))
+             (w1n1 (if (and (eq kind 'w1n) (null w1n0)) (xa-air-rt-w1n-fill-nmap (xa-air-rt-w1n-ntbl) (map)) w1n0))
+             (w1d1 (if (and (eq kind 'w1d) (null w1d0)) (xa-air-rt-w1n-fill-nmap (xa-air-rt-w1d-bytes-ntbl) (map)) w1d0))
+             (emp1 (if (and (or (eq kind 'w2p) (eq kind 'ffi)) (null emp0)) (map) emp0))
+             (nvec (cond
+                     ((eq kind 'w1n) w1n1)
+                     ((eq kind 'w1d) w1d1)
+                     ((or (eq kind 'w2p) (eq kind 'ffi)) emp1)
+                     (t (error "xa-air-rt-w1n: unknown lazy routine kind"))))
+             (src (if (eq kind 'ffi) (xa-air-rt-pal-ffi-expand it) it)))
+        (cons (xa-air-rt-w1n-expand-one src nvec smap1) (list smap1 w1n1 w1d1 emp1 w1f0))))))
 
 ;; Expand a single (xa-lazy-rt kind it) marker into its full AIR routine form.
 (def xa-air-rt-w1n-expand-lazy-tag (ltag)
   (car (xa-air-rt-w1n-expand-lazy-tag-cached ltag nil)))
 
-;; Extract the lazy tag (xa-lazy-rt kind it) from a routine form, or return nil if already expanded.
-(def- xa-air-rt-w1n-form-lazy-tag (f)
+;; Public helper extracting the lazy tag (xa-lazy-rt kind it) from a routine form, or nil if already expanded.
+(def xa-air-rt-w1n-form-lazy-tag (f)
   (if (and (pairp f) (eq (car f) 'routine))
     (let ((r5 (cdr (cdr (cdr (cdr (cdr f)))))))
       (if (null r5)
@@ -555,10 +560,14 @@
           (if (and (pairp b0) (eq (car b0) 'xa-lazy-rt)) b0 nil))))
     nil))
 
+;; Cached variant of `xa-air-rt-w1n-expand-if-lazy`: returns `(expanded-form . updated-cache)`.
+(def xa-air-rt-w1n-expand-if-lazy-cached (f cache)
+  (let ((lt (xa-air-rt-w1n-form-lazy-tag f)))
+    (if (null lt) (cons f cache) (xa-air-rt-w1n-expand-lazy-tag-cached lt cache))))
+
 ;; If `f` is a lazy compact routine form, expand it into full AIR; otherwise return `f` unchanged.
 (def xa-air-rt-w1n-expand-if-lazy (f)
-  (let ((lt (xa-air-rt-w1n-form-lazy-tag f)))
-    (if (null lt) f (xa-air-rt-w1n-expand-lazy-tag lt))))
+  (car (xa-air-rt-w1n-expand-if-lazy-cached f nil)))
 
 ;; Cached variant of `xa-air-rt-w1n-expand-lazy-body`: returns `(expanded-body . updated-cache)`.
 (def xa-air-rt-w1n-expand-lazy-body-cached (b cache)

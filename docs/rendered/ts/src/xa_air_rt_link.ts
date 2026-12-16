@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 119 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 120 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -167,23 +167,23 @@ export function xaAirRtFullDataFormsPal(pal: unknown): unknown {
   );
 }
 
-/** Internal helper assembling merged runtime forms with caller-supplied core/w1n/w1d/w1s/w2s/w2p/pal routine lists (eager or lazy). */
+/** Internal helper assembling merged runtime forms with caller-supplied core/w1n/w1d/w1s/w1f/w2s/w2p/pal routine lists (eager or lazy). */
 // local
-function xaAirRtFullMergedFormsWith(coreRs: unknown, w1nRs: unknown, w1dRs: unknown, w1sRs: unknown, w2sRs: unknown, w2pRs: unknown, palRs: unknown): unknown {
+function xaAirRtFullMergedFormsWith(coreRs: unknown, w1nRs: unknown, w1dRs: unknown, w1sRs: unknown, w1fRs: unknown, w2sRs: unknown, w2pRs: unknown, palRs: unknown): unknown {
   const dlist = xaAirRtFullDataForms();
-  const routineLists = [coreRs, w1nRs, w1dRs, w1sRs, xaAirRtW1fRoutines(), xaAirRtW1uRoutines(), w2sRs, w2pRs, palRs];
+  const routineLists = [coreRs, w1nRs, w1dRs, w1sRs, w1fRs, xaAirRtW1uRoutines(), w2sRs, w2pRs, palRs];
   const routines = xaAirRtMergeRoutineGroups(routineLists, null);
   return xaAppendFast(dlist, routines);
 }
 
 /** Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL. */
 export function xaAirRtFullMergedForms(): unknown {
-  return xaAirRtFullMergedFormsWith(xaAirRtCoreRoutines(), xaAirRtW1nRoutines(), xaAirRtW1dRoutines(), xaAirRtW1sRoutines(), xaAirRtW2sRoutines(), xaAirRtW2pRoutines(), xaAirRtPalRoutines());
+  return xaAirRtFullMergedFormsWith(xaAirRtCoreRoutines(), xaAirRtW1nRoutines(), xaAirRtW1dRoutines(), xaAirRtW1sRoutines(), xaAirRtW1fRoutines(), xaAirRtW2sRoutines(), xaAirRtW2pRoutines(), xaAirRtPalRoutines());
 }
 
-/** Lazy variant keeping core, w1_num, w1_data, w1_sys, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable. */
+/** Lazy variant keeping core, w1_num, w1_data, w1_sys, w1_fd, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable. */
 export function xaAirRtFullMergedFormsLazy(): unknown {
-  return xaAirRtFullMergedFormsWith(xaAirRtCoreRoutinesLazy(), xaAirRtW1nRoutinesLazy(), xaAirRtW1dRoutinesLazy(), xaAirRtW1sRoutinesLazy(), xaAirRtW2sRoutinesLazy(), xaAirRtW2pRoutinesLazy(), xaAirRtPalRoutinesLazy());
+  return xaAirRtFullMergedFormsWith(xaAirRtCoreRoutinesLazy(), xaAirRtW1nRoutinesLazy(), xaAirRtW1dRoutinesLazy(), xaAirRtW1sRoutinesLazy(), xaAirRtW1fRoutinesLazy(), xaAirRtW2sRoutinesLazy(), xaAirRtW2pRoutinesLazy(), xaAirRtPalRoutinesLazy());
 }
 
 /** Adds the arch-specific hand-assembled trampolines (GC, closure call, try/unwind, clone, JIT, longjmp) to a label map. */
@@ -261,7 +261,7 @@ function xaAirRtFullMergedFormsForOpt(target: unknown, lazyP: unknown): unknown 
       xaAirRtW1dAeadNonx64Stubs(),
       xaAirRtW1dModexpNonx64Stubs(),
       (al_truthy(lazyP) ? xaAirRtW1sRoutinesLazy() : xaAirRtW1sRoutines()),
-      xaAirRtW1fRoutines(),
+      (al_truthy(lazyP) ? xaAirRtW1fRoutinesLazy() : xaAirRtW1fRoutines()),
       xaAirRtW1uRoutines(),
       (al_truthy(lazyP) ? xaAirRtW2sRoutinesLazy() : xaAirRtW2sRoutines()),
       (al_truthy(lazyP) ? xaAirRtW2pRoutinesLazy() : xaAirRtW2pRoutines()),
@@ -1467,19 +1467,41 @@ export function xaAirRtRawWorklist(wl: unknown, visited: unknown, aliasM: unknow
   return xaAirRtRawWorklistLoop(wl, visited, aliasM, bodyM, target, bcloTbl, null);
 }
 
-/** Keeps all static data forms and only the reachable raw routine forms selected by pre-lowering tree shaking. */
-export function xaAirRtRawFilterForms(forms: unknown, visited: unknown, acc: unknown): unknown {
+/**
+ * Keeps all static data forms and only the reachable raw routine forms selected by pre-lowering tree shaking.
+ * Cached helper for `xa-air-rt-raw-filter-forms`: reuses pre-expanded forms from `exp-m` (when present)
+ * and threads a single lazy-expansion table `cache` across all kept routines (O(N), zero per-routine table rebuilds).
+ */
+export function xaAirRtRawFilterFormsCached(forms: unknown, visited: unknown, expM: unknown, cache: unknown, acc: unknown): unknown {
   if ((forms === null)) {
     return reverse(acc);
   } else {
     const f = head(forms);
     if ((pairp(f) && al_equal(xaAirRtKwStr(head(f)), "routine"))) {
       const nm = xaAirRtRoutineName(f);
-      return xaAirRtRawFilterForms(tail(forms), visited, ((xaSbGet(nm, visited) === null) ? acc : cons(xaAirRtW1nExpandIfLazy(f), acc)));
+      if ((xaSbGet(nm, visited) === null)) {
+        return xaAirRtRawFilterFormsCached(tail(forms), visited, expM, cache, acc);
+      } else {
+        const lt = xaAirRtW1nFormLazyTag(f);
+        const pre = (((lt === null) || (expM === null)) ? null : xaSbGetVal(nm, expM));
+        if ((!(pre === null))) {
+          return xaAirRtRawFilterFormsCached(tail(forms), visited, expM, cache, cons(pre, acc));
+        } else if ((lt === null)) {
+          return xaAirRtRawFilterFormsCached(tail(forms), visited, expM, cache, cons(f, acc));
+        } else {
+          const ec = xaAirRtW1nExpandLazyTagCached(lt, cache);
+          return xaAirRtRawFilterFormsCached(tail(forms), visited, expM, tail(ec), cons(head(ec), acc));
+        }
+      }
     } else {
-      return xaAirRtRawFilterForms(tail(forms), visited, cons(f, acc));
+      return xaAirRtRawFilterFormsCached(tail(forms), visited, expM, cache, cons(f, acc));
     }
   }
+}
+
+/** Retains only visited `(routine ...)` forms (expanding lazy bodies with a shared cache) plus all non-routine forms. */
+export function xaAirRtRawFilterForms(forms: unknown, visited: unknown, acc: unknown): unknown {
+  return xaAirRtRawFilterFormsCached(forms, visited, null, null, acc);
 }
 
 /** Reports whether target lowers runtime impl arms through the static zero-libc chain (legacy static ELF builds). */

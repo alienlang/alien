@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 66 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 67 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1179,12 +1179,15 @@ export function xaAirRtShakenRawFromRefsOpts(target: unknown, uRefs: unknown, ex
   ) : null)));
   const aliasM = ((alts === null) ? aliasM0 : tail(xaAirRtStandaloneJitAliases(alts, null, aliasM0)));
   const bcloTbl = xaAirRtBcloTable();
-  const visited = (
+  const visPr = (
     al_truthy(linkMode)
-      ? xaAirRtRawWorklistIndexed(wl0, new Map(), aliasM, bodyM, target, bcloTbl, index)
-      : xaAirRtRawWorklist(wl0, new Map(), aliasM, bodyM, target, bcloTbl)
+      ? xaAirRtRawWorklistIndexedExp(wl0, new Map(), aliasM, bodyM, target, bcloTbl, index)
+      : cons(xaAirRtRawWorklist(wl0, new Map(), aliasM, bodyM, target, bcloTbl), cons(null, null))
   );
-  const keptForms0 = xaAirRtRawFilterForms(forms, visited, null);
+  const visited = head(visPr);
+  const expM = head(tail(visPr));
+  const expCache = tail(tail(visPr));
+  const keptForms0 = xaAirRtRawFilterFormsCached(forms, visited, expM, expCache, null);
   const keptForms = (
     al_truthy(xaAirRtStaticTargetP(target))
       ? xaAirRtDropPalData(
@@ -1865,16 +1868,16 @@ export function xaAirRtMergeRoutineGroupsIndexed(groups: unknown): unknown {
  * Tail worklist helper threading the lazy-expansion table cache across indexed raw routines.
  */
 // local
-function xaAirRtRawWorklistIndexedLoop(wl: unknown, visited: unknown, aliasM: unknown, bodyM: unknown, target: unknown, bcloTbl: unknown, index: unknown, cache: unknown): unknown {
+function xaAirRtRawWorklistIndexedLoop(wl: unknown, visited: unknown, aliasM: unknown, bodyM: unknown, target: unknown, bcloTbl: unknown, index: unknown, cache: unknown, expM: unknown): unknown {
   if ((wl === null)) {
-    return visited;
+    return cons(visited, cons(expM, cache));
   } else {
     const sym_2 = head(wl);
     const rest = tail(wl);
     const canon = (stringp(sym_2) ? xaSbGetVal(sym_2, aliasM) : null);
     const key = ((canon === null) ? sym_2 : canon);
     if (((!stringp(key)) || al_truthy(xaSbHasP(key, visited)))) {
-      return xaAirRtRawWorklistIndexedLoop(rest, visited, aliasM, bodyM, target, bcloTbl, index, cache);
+      return xaAirRtRawWorklistIndexedLoop(rest, visited, aliasM, bodyM, target, bcloTbl, index, cache, expM);
     } else {
       const visited1 = xaSbPut(key, true, visited);
       const deps = ((canon === null) ? null : xaAirM4bTmplDeps(index, canon, rest));
@@ -1885,21 +1888,36 @@ function xaAirRtRawWorklistIndexedLoop(wl: unknown, visited: unknown, aliasM: un
             : null
         );
         const next = ((clo === null) ? xaAirRtTrampDeps(key, rest) : cons(head(clo), rest));
-        return xaAirRtRawWorklistIndexedLoop(next, visited1, aliasM, bodyM, target, bcloTbl, index, cache);
+        return xaAirRtRawWorklistIndexedLoop(next, visited1, aliasM, bodyM, target, bcloTbl, index, cache, expM);
       } else if (al_truthy(deps)) {
-        return xaAirRtRawWorklistIndexedLoop(tail(deps), visited1, aliasM, bodyM, target, bcloTbl, index, cache);
+        return xaAirRtRawWorklistIndexedLoop(tail(deps), visited1, aliasM, bodyM, target, bcloTbl, index, cache, expM);
       } else {
-        const bc = xaAirRtW1nExpandLazyBodyCached(xaSbGetVal(canon, bodyM), cache);
-        const next = xaAirRtRawScanBody(head(bc), target, bcloTbl, rest);
-        return xaAirRtRawWorklistIndexedLoop(next, visited1, aliasM, bodyM, target, bcloTbl, index, tail(bc));
+        const rawBody = xaSbGetVal(canon, bodyM);
+        const b0 = (pairp(rawBody) ? head(rawBody) : null);
+        if ((pairp(b0) && al_eq(head(b0), sym("xa-lazy-rt")))) {
+          const ec = xaAirRtW1nExpandLazyTagCached(b0, cache);
+          const ef = head(ec);
+          const r5 = tail(tail(tail(tail(tail(ef)))));
+          const eb = ((pairp(r5) && pairp(head(r5)) && al_eq(head(head(r5)), sym("attrs"))) ? tail(r5) : r5);
+          const next = xaAirRtRawScanBody(eb, target, bcloTbl, rest);
+          return xaAirRtRawWorklistIndexedLoop(next, visited1, aliasM, bodyM, target, bcloTbl, index, tail(ec), ((expM === null) ? null : xaSbPut(canon, ef, expM)));
+        } else {
+          const next = xaAirRtRawScanBody(rawBody, target, bcloTbl, rest);
+          return xaAirRtRawWorklistIndexedLoop(next, visited1, aliasM, bodyM, target, bcloTbl, index, cache, expM);
+        }
       }
     }
   }
 }
 
+/** Indexed worklist returning `(visited . (exp-m . cache))` so kept lazy routines are never expanded twice. */
+export function xaAirRtRawWorklistIndexedExp(wl: unknown, visited: unknown, aliasM: unknown, bodyM: unknown, target: unknown, bcloTbl: unknown, index: unknown): unknown {
+  return xaAirRtRawWorklistIndexedLoop(wl, visited, aliasM, bodyM, target, bcloTbl, index, null, new Map());
+}
+
 /** Indexed variant of `xa-air-rt-raw-worklist`: uses template deps when available and scans raw bodies otherwise. */
 export function xaAirRtRawWorklistIndexed(wl: unknown, visited: unknown, aliasM: unknown, bodyM: unknown, target: unknown, bcloTbl: unknown, index: unknown): unknown {
-  return xaAirRtRawWorklistIndexedLoop(wl, visited, aliasM, bodyM, target, bcloTbl, index, null);
+  return head(xaAirRtRawWorklistIndexedLoop(wl, visited, aliasM, bodyM, target, bcloTbl, index, null, null));
 }
 
 /** Filter portable data by label; only data referenced by a kept routine needs eager interning in a static ELF. */

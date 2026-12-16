@@ -1429,16 +1429,23 @@
      t)
     (else nil)))
 
-;; True when any non-hub surviving raw routine in `ks` calls `rt_f64_box` or `rt_w1d_f64_box`.
-(def- xa-be-wasm-raw-has-f64-prod-p (ks body-m td bclo-tbl)
+;; True when any non-hub surviving raw routine in `ks` calls `rt_f64_box` or `rt_w1d_f64_box` (threading a shared lazy cache).
+(def- xa-be-wasm-raw-has-f64-prod-loop (ks body-m td bclo-tbl cache)
   (if (null ks)
     nil
     (let* ((nm (car ks))
-           (bh (if (xa-be-wasm-generic-f64-hub-p nm) nil (xa-sb-get nm body-m)))
-           (refs (if (null bh) nil (xa-air-rt-raw-scan-body (xa-air-rt-w1n-expand-lazy-body (cdr bh)) td bclo-tbl nil))))
-      (if (or (xa-air-v-in-list-p "rt_f64_box" refs) (xa-air-v-in-list-p "rt_w1d_f64_box" refs))
-        t
-        (xa-be-wasm-raw-has-f64-prod-p (cdr ks) body-m td bclo-tbl)))))
+           (bh (if (xa-be-wasm-generic-f64-hub-p nm) nil (xa-sb-get nm body-m))))
+      (if (null bh)
+        (xa-be-wasm-raw-has-f64-prod-loop (cdr ks) body-m td bclo-tbl cache)
+        (let* ((bc (xa-air-rt-w1n-expand-lazy-body-cached (cdr bh) cache))
+               (refs (xa-air-rt-raw-scan-body (car bc) td bclo-tbl nil)))
+          (if (or (xa-air-v-in-list-p "rt_f64_box" refs) (xa-air-v-in-list-p "rt_w1d_f64_box" refs))
+            t
+            (xa-be-wasm-raw-has-f64-prod-loop (cdr ks) body-m td bclo-tbl (cdr bc))))))))
+
+;; Wrapper calling `xa-be-wasm-raw-has-f64-prod-loop` with an empty initial lazy-expansion cache.
+(def- xa-be-wasm-raw-has-f64-prod-p (ks body-m td bclo-tbl)
+  (xa-be-wasm-raw-has-f64-prod-loop ks body-m td bclo-tbl nil))
 
 ;; Set capability key `k` in `m` when already set or any runtime producer in `prods` survived in `rt-set`.
 (def- xa-be-wasm-cap-or-rt (m k prods rt-set)
@@ -1501,7 +1508,9 @@
                       (not (null (get c11 "has-f64v")))
                       (not (null (get c11 "has-f32v")))
                       (and (or (not (null (get visited "rt_f64_box"))) (not (null (get visited "rt_w1d_f64_box"))))
-                           (xa-be-wasm-raw-has-f64-prod-p (map-keys visited) body-m td bclo-tbl)))))
+                           (xa-be-wasm-raw-has-f64-prod-p
+                             (map-fold (lambda (acc k _v) (cons k acc)) nil visited)
+                             body-m td bclo-tbl)))))
     (if has-f64 (put c11 "has-f64" t) c11)))
 
 ;; Overlay Alien-S routine forms `forms` onto `(list body-m alias-m sigs lbl-m form-m ovr-set)`.
@@ -1641,30 +1650,44 @@
         nil))))
 
 ;; Filter routine forms in `forms` to those visited in `vis` and matching `want-ovr` membership in `ovr-set`.
-(def- xa-be-wasm-pick-forms (forms vis ovr-set want-ovr acc)
+(def- xa-be-wasm-pick-forms-loop (forms vis ovr-set want-ovr cache acc)
   (if (null forms)
     (reverse acc)
     (let ((f (car forms)))
       (if (and (pairp f) (equal (xa-air-rt-kw-str (car f)) "routine"))
         (let* ((nm (xa-air-rt-routine-name f))
                (keep (and (not (null (get vis nm))) (eq (not (null (get ovr-set nm))) want-ovr))))
-          (xa-be-wasm-pick-forms (cdr forms) vis ovr-set want-ovr
-            (if keep (cons (xa-air-rt-w1n-expand-if-lazy f) acc) acc)))
-        (xa-be-wasm-pick-forms (cdr forms) vis ovr-set want-ovr acc)))))
+          (if keep
+            (let ((ec (xa-air-rt-w1n-expand-if-lazy-cached f cache)))
+              (xa-be-wasm-pick-forms-loop (cdr forms) vis ovr-set want-ovr (cdr ec) (cons (car ec) acc)))
+            (xa-be-wasm-pick-forms-loop (cdr forms) vis ovr-set want-ovr cache acc)))
+        (xa-be-wasm-pick-forms-loop (cdr forms) vis ovr-set want-ovr cache acc)))))
+
+;; Pick visited non-override or override routine forms with a shared lazy-expansion cache.
+(def- xa-be-wasm-pick-forms (forms vis ovr-set want-ovr acc)
+  (xa-be-wasm-pick-forms-loop forms vis ovr-set want-ovr nil acc))
 
 ;; Collect visited own/override forms from `form-m` in deterministic order `names` (deduplicated via `seen`).
-(def- xa-be-wasm-pick-own (names vis form-m seen acc)
+(def- xa-be-wasm-pick-own-loop (names vis form-m seen cache acc)
   (if (null names)
     (reverse acc)
     (let ((nm (car names)))
       (if (or (null (get vis nm)) (not (null (get seen nm))))
-        (xa-be-wasm-pick-own (cdr names) vis form-m seen acc)
+        (xa-be-wasm-pick-own-loop (cdr names) vis form-m seen cache acc)
         (let ((f (get form-m nm)))
-          (xa-be-wasm-pick-own (cdr names) vis form-m (put seen nm t) (if (null f) acc (cons (xa-air-rt-w1n-expand-if-lazy f) acc))))))))
+          (if (null f)
+            (xa-be-wasm-pick-own-loop (cdr names) vis form-m (put seen nm t) cache acc)
+            (let ((ec (xa-air-rt-w1n-expand-if-lazy-cached f cache)))
+              (xa-be-wasm-pick-own-loop (cdr names) vis form-m (put seen nm t) (cdr ec) (cons (car ec) acc)))))))))
 
-;; True when maps `m1` and `m2` contain the exact same key set (used for monotonic fixpoint convergence).
+;; Wrapper calling `xa-be-wasm-pick-own-loop` with an empty initial lazy-expansion cache.
+(def- xa-be-wasm-pick-own (names vis form-m seen acc)
+  (xa-be-wasm-pick-own-loop names vis form-m seen nil acc))
+
+;; True when maps `m1` and `m2` contain the exact same key set (expected O(K) unordered `map-fold`, zero `map-keys` sort).
 (def- xa-be-wasm-map-eq-p (m1 m2)
-  (and (fx= (map-len m1) (map-len m2)) (xa-be-wasm-nf-all-in-p (map-keys m1) m2)))
+  (and (fx= (map-len m1) (map-len m2))
+       (map-fold (lambda (ok k _v) (and ok (not (null (get m2 k))))) t m1)))
 
 ;; Compute exact raw-shaking roots for one fixpoint iteration given base `roots`, current `caps`, and previous `vis`.
 (def- xa-be-wasm-rt-iter-roots (roots caps vis)

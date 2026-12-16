@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 33 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 38 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -14533,34 +14533,84 @@ func xaAirRtW1fPart16() any {
 	}}
 }
 
+// Expand a single `w1_fd` routine item `it` on demand using `tmpls` (called by `'w1f` lazy tag expansion).
+func xaAirRtW1fExpandOne(it any, tmpls any) any {
+	r := func() any {
+		if alEq(nth(3, it), alSym("->")) {
+			return it
+		} else {
+			e := xaAirRtW1fFind(nth(2, it), tmpls)
+			return alHead(xaAirRtSubRows(nth(2, e), nth(1, e), []any{alCons(nth(1, it), alTail(alTail(alTail(it))))}, nil))
+		}
+	}()
+	return xaAirRtW1fWalk(r, nil, nil, tmpls)
+}
+
+// Public accessor returning the combined `w1_fd` template table for on-demand `'w1f` lazy expansion.
+func xaAirRtW1fTmpls() any {
+	return xaAppendFast(xaAirRtW1fTmpls1(), xaAirRtW1fTmpls2())
+}
+
+// Zero-body-walk lazy wrapper for `w1_fd` part lists: verbatim `(routine ... -> ...)` headers are wrapped with
+// `(xa-lazy-rt w1f it)` without walking bodies; template-headed items expand only their 1-line routine header.
+// local
+func xaAirRtW1fLazyExpand(parts any, items any, tmpls any, acc any) any {
+	if (!(items == nil)) {
+		it := alHead(items)
+		r := func() any {
+			if alEq(nth(3, it), alSym("->")) {
+				r5 := alTail(alTail(alTail(alTail(alTail(it)))))
+				at := func() any { if (pairp(r5) && pairp(alHead(r5)) && alEq(alHead(alHead(r5)), alSym("attrs"))) { return alHead(r5) }; return nil }()
+				ltag := []any{alSym("xa-lazy-rt"), alSym("w1f"), it}
+				if (at == nil) {
+					return []any{alSym("routine"), nth(1, it), nth(2, it), alSym("->"), nth(4, it), ltag}
+				} else {
+					return []any{alSym("routine"), nth(1, it), nth(2, it), alSym("->"), nth(4, it), at, ltag}
+				}
+			} else {
+				return xaAirRtW1fExpandOne(it, tmpls)
+			}
+		}()
+		return xaAirRtW1fLazyExpand(parts, alTail(items), tmpls, alCons(r, acc))
+	} else if (parts == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirRtW1fLazyExpand(alTail(parts), alHead(parts), tmpls, acc)
+	}
+}
+
+// Returns the 16 `w1_fd` part lists in canonical order.
+// local
+func xaAirRtW1fParts() any {
+	return []any{
+		xaAirRtW1fPart01(),
+		xaAirRtW1fPart02(),
+		xaAirRtW1fPart03(),
+		xaAirRtW1fPart04(),
+		xaAirRtW1fPart05(),
+		xaAirRtW1fPart06(),
+		xaAirRtW1fPart07(),
+		xaAirRtW1fPart08(),
+		xaAirRtW1fPart09(),
+		xaAirRtW1fPart10(),
+		xaAirRtW1fPart11(),
+		xaAirRtW1fPart12(),
+		xaAirRtW1fPart13(),
+		xaAirRtW1fPart14(),
+		xaAirRtW1fPart15(),
+		xaAirRtW1fPart16(),
+	}
+}
+
 // Assembles all fd I/O, CRC32C, IEEE CRC-32, Adler-32, u8-vec word/copy/fill, and R4 byte-lane routines into one flat list.
 func xaAirRtW1fRoutines() any {
-	tmpls := xaAppendFast(xaAirRtW1fTmpls1(), xaAirRtW1fTmpls2())
-	return xaAppendFast(
-		xaAirRtW1fExpand(
-			[]any{
-				xaAirRtW1fPart01(),
-				xaAirRtW1fPart02(),
-				xaAirRtW1fPart03(),
-				xaAirRtW1fPart04(),
-				xaAirRtW1fPart05(),
-				xaAirRtW1fPart06(),
-				xaAirRtW1fPart07(),
-				xaAirRtW1fPart08(),
-				xaAirRtW1fPart09(),
-				xaAirRtW1fPart10(),
-				xaAirRtW1fPart11(),
-				xaAirRtW1fPart12(),
-				xaAirRtW1fPart13(),
-				xaAirRtW1fPart14(),
-				xaAirRtW1fPart15(),
-				xaAirRtW1fPart16(),
-			},
-			nil,
-			tmpls,
-			nil,
-		),
-		xaAirRtW1r5Routines(),
-	)
+	tmpls := xaAirRtW1fTmpls()
+	return xaAppendFast(xaAirRtW1fExpand(xaAirRtW1fParts(), nil, tmpls, nil), xaAirRtW1r5Routines())
+}
+
+// Lazy variant keeping verbatim `w1_fd` routine bodies unwalked until actually reachable.
+func xaAirRtW1fRoutinesLazy() any {
+	tmpls := xaAirRtW1fTmpls()
+	return xaAppendFast(xaAirRtW1fLazyExpand(xaAirRtW1fParts(), nil, tmpls, nil), xaAirRtW1r5Routines())
 }
 
