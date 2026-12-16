@@ -263,11 +263,12 @@
   (struct DaqPart (key dbt/DbVal) (rows i64) (count i64) (sum dbt/DbVal) (min dbt/DbVal) (max dbt/DbVal))
 
   ;; Bucket of a group value: floor(n / width) for integers with width >= 1, NULL otherwise.
+  ;; Alien's fx/ already performs Euclidean floor division for positive divisors.
   (def daq-bucket ((v dbt/DbVal) (width i64)) -> dbt/DbVal
     (if (fx<= width 0)
       (dbt/DbNull)
       (match v
-        ((dbt/DbInt n) (dbt/DbInt (let ((q (fx/ n width))) (if (and (fx< n 0) (not (fx= (fx* q width) n))) (fx- q 1) q))))
+        ((dbt/DbInt n) (dbt/DbInt (fx/ n width)))
         (_ (dbt/DbNull)))))
 
   ;; Exact sum of two SUM values (NULL is the identity, INT overflow beyond 61 bits raises, REAL contaminates).
