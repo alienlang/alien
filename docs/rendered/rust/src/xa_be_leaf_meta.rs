@@ -13,7 +13,6 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
-fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -81,20 +80,19 @@ pub fn xa_be_leaf_gm_nopw_p(text: Val, p: Val, b: Val) -> Val {
     }
 }
 
-/// True when words [p, b) are exactly an AArch64 alignment fill for position p: `align32` `nop` words, or
-/// `align8` / `align16` zero words. A zero-length gap is fill.
+/// True when words [p, b) are exactly an AArch64 alignment fill for position p: `align8`/`align16`/`align32`
+/// `nop` words. A zero-length gap is fill.
 pub fn xa_be_leaf_gm_a64_fill_p(text: Val, p: Val, b: Val) -> Val {
     if (p == b) {
         true
     } else {
-        al_or(
-            (if (xa_be_leaf_gm_up(p, 32) == b) { xa_be_leaf_gm_nopw_p(text, p, b) } else { None }),
-            || if ((xa_be_leaf_gm_up(p, 8) == b) || (xa_be_leaf_gm_up(p, 16) == b)) {
-                xa_be_leaf_gm_zeros_p(text, p, b)
-            } else {
-                None
-            }
-        )
+        if ((xa_be_leaf_gm_up(p, 8) == b) ||
+                (xa_be_leaf_gm_up(p, 16) == b) ||
+                (xa_be_leaf_gm_up(p, 32) == b)) {
+            xa_be_leaf_gm_nopw_p(text, p, b)
+        } else {
+            None
+        }
     }
 }
 

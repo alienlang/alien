@@ -2348,7 +2348,7 @@ pub fn xa_be_a64_layout_code_fixpoint(forms: Val, start_pos: Val, vbase: Val) ->
 }
 
 /// Pass-2 encoder converting laid-out code (`code-p = t`) or data (`code-p = nil`) forms into little-endian chunks.
-/// Emits AArch64 `nop` (`0xd503201f`) padding for `align32` in code, and zero bytes in data.
+/// Emits AArch64 `nop` (`0xd503201f`) padding for `align8`/`align16`/`align32` in code, and zero bytes in data.
 pub fn xa_be_a64_encode_loop_ex(forms: Val, pos: Val, vbase: Val, lbls: Val, code_p: Val, acc: Val) -> Val {
     if forms.is_none() {
         acc
@@ -2360,7 +2360,7 @@ pub fn xa_be_a64_encode_loop_ex(forms: Val, pos: Val, vbase: Val, lbls: Val, cod
             xa_be_a64_encode_loop_ex(tail(forms), pos, vbase, lbls, code_p, acc)
         } else if __xar_case_k == sym("align8") || __xar_case_k == sym("align16") || __xar_case_k == sym("align32") {
             let pad = xa_be_a64_align_pad(pos, (if al_eq(op, sym("align32")) { 32 } else { (if al_eq(op, sym("align16")) { 16 } else { 8 }) }));
-            xa_be_a64_encode_loop_ex(tail(forms), (pos + pad), vbase, lbls, code_p, if (al_truthy(&(code_p)) && al_eq(op, sym("align32")) && ((pad & 3) == 0)) {
+            xa_be_a64_encode_loop_ex(tail(forms), (pos + pad), vbase, lbls, code_p, if (al_truthy(&(code_p)) && ((pad & 3) == 0)) {
                 xa_be_a64_push_nops_enc((pad >> 2), acc)
             } else {
                 xa_push_zeros_raw(pad, acc)
@@ -2708,7 +2708,7 @@ fn xa_be_a64_obj_encode_code_loop(forms: Val, pos: Val, oenv: Val, bytes_acc: Va
                 xa_be_a64_obj_encode_code_loop(tail(forms), pos, oenv, bytes_acc, trels_acc, ext_st)
             } else if __xar_case_k == sym("align8") || __xar_case_k == sym("align16") || __xar_case_k == sym("align32") {
                 let pad = xa_be_a64_align_pad(pos, (if al_eq(op, sym("align32")) { 32 } else { (if al_eq(op, sym("align16")) { 16 } else { 8 }) }));
-                xa_be_a64_obj_encode_code_loop(tail(forms), al_wrap((pos + pad)), oenv, if (al_eq(op, sym("align32")) && ((pad & 3) == 0)) {
+                xa_be_a64_obj_encode_code_loop(tail(forms), al_wrap((pos + pad)), oenv, if ((pad & 3) == 0) {
                     xa_be_a64_push_nops_enc((pad >> 2), bytes_acc)
                 } else {
                     xa_push_zeros_raw(pad, bytes_acc)

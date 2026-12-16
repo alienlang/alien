@@ -3262,7 +3262,7 @@ template <typename A = AlVal>
 }
 
 /// Pass-2 encoder converting laid-out code (`code-p = t`) or data (`code-p = nil`) forms into little-endian chunks.
-/// Emits AArch64 `nop` (`0xd503201f`) padding for `align32` in code, and zero bytes in data.
+/// Emits AArch64 `nop` (`0xd503201f`) padding for `align8`/`align16`/`align32` in code, and zero bytes in data.
 [[nodiscard]] AlVal xa_be_a64_encode_loop_ex(auto forms, auto pos, auto vbase, auto lbls, auto code_p, auto acc) {
   if (al_is_null(forms)) {
     return acc;
@@ -3291,7 +3291,7 @@ template <typename A = AlVal>
         vbase,
         lbls,
         code_p,
-        al_if((al_truthy(code_p) && al_eq(op, al_sym("align32")) && ((pad & int64_t{3}) == int64_t{0})), [&]() { return xa_be_a64_push_nops_enc(al_shr(pad, int64_t{2}), acc); }, [&]() { return xa_push_zeros_raw(pad, acc); })
+        al_if((al_truthy(code_p) && ((pad & int64_t{3}) == int64_t{0})), [&]() { return xa_be_a64_push_nops_enc(al_shr(pad, int64_t{2}), acc); }, [&]() { return xa_push_zeros_raw(pad, acc); })
       );
     } else if (al_equal(xar_case_k, al_sym("zeros"))) {
       const auto cnt = al_nth(int64_t{1}, form);
@@ -3896,7 +3896,7 @@ template <typename A = AlVal>
           al_tail(forms),
           al_fx_add(pos, pad),
           oenv,
-          al_if((al_eq(op, al_sym("align32")) && ((pad & int64_t{3}) == int64_t{0})), [&]() { return xa_be_a64_push_nops_enc(al_shr(pad, int64_t{2}), bytes_acc); }, [&]() { return xa_push_zeros_raw(pad, bytes_acc); }),
+          al_if(((pad & int64_t{3}) == int64_t{0}), [&]() { return xa_be_a64_push_nops_enc(al_shr(pad, int64_t{2}), bytes_acc); }, [&]() { return xa_push_zeros_raw(pad, bytes_acc); }),
           trels_acc,
           ext_st
         );

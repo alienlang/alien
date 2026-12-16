@@ -3034,6 +3034,70 @@ fn xa_air_rt_w1d_poly_part_04a() -> Val {
                         sym("let"),
                         vec![vec![sym("tbl"), sym("i64"), vec![sym("call"), "rt_str_cache_ensure"]]],
                         vec![
+                            sym("if"),
+                            vec![sym("=="), sym("tbl"), 0],
+                            vec![
+                                sym("let"),
+                                vec![vec![sym("s"), sym("val"), vec![sym("call"), "rt_str_alloc", 1]]],
+                                vec![
+                                    sym("store"),
+                                    sym("i8"),
+                                    vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("s")], 2]],
+                                    16,
+                                    vec![sym("trunc"), sym("i8"), sym("b")]
+                                ],
+                                vec![sym("ret"), sym("s")]
+                            ]
+                        ],
+                        vec![
+                            sym("ret"),
+                            vec![
+                                sym("i64->val"),
+                                vec![sym("or"), vec![sym("+"), vec![sym("+"), sym("tbl"), 2400], vec![sym("*"), sym("b"), 24]], 2]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_w1d_byte_str_init_ng",
+            vec![vec![sym("b"), sym("i64")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("impl"),
+                vec![
+                    sym("wasm32"),
+                    vec![
+                        sym("ret"),
+                        vec![
+                            sym("i64->val"),
+                            vec![
+                                sym("or"),
+                                vec![
+                                    sym("+"),
+                                    vec![sym("val->i64"), vec![sym("data"), "rt_d_byte_strs"]],
+                                    vec![sym("*"), sym("b"), 24]
+                                ],
+                                2
+                            ]
+                        ]
+                    ]
+                ],
+                vec![
+                    sym("portable"),
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("tbl"), sym("i64"), vec![sym("call"), "rt_str_cache_ensure"]]],
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), sym("tbl"), 0],
+                            vec![sym("progn"), vec![sym("call-void"), "rt_gc_oom"], vec![sym("ret"), vec![None]]]
+                        ],
+                        vec![
                             sym("ret"),
                             vec![
                                 sym("i64->val"),
@@ -5431,11 +5495,6 @@ fn xa_air_rt_w1d_join_driver(nm: Val, params: Val, binds: Val, pre_forms: Val, t
 /// `rt_w1d_join_fill_nosep` .. `rt_b_string_join` (7 routines), verbatim in template order.
 // local
 fn xa_air_rt_w1d_poly_part_09() -> Val {
-    let sep1_let = vec![
-        sym("let"),
-        vec![vec![sym("sep1"), sym("val"), vec![sym("call"), "rt_w1d_byte_str_init_get", sym("sepb")]]],
-        sym("__tc__")
-    ];
     vec![
         xa_air_rt_pal_ffi_sub(
             vec![
@@ -5504,32 +5563,23 @@ fn xa_air_rt_w1d_poly_part_09() -> Val {
             vec![sym("store"), sym("i8"), sym("dst"), 0, vec![sym("trunc"), sym("i8"), sym("sepb")]],
             vec![sym("set!"), sym("dst"), vec![sym("ptr+"), sym("dst"), 1]]
         ]),
-        xa_air_rt_w1d_join_driver("rt_w1d_join_sep1", vec![vec![sym("lst"), sym("val")], vec![sym("sepb"), sym("i64")]], vec![vec![sym("lw"), sym("i64"), vec![sym("val->i64"), sym("lst")]]], None, -1, vec![sym("+"), vec![sym("+"), sym("tot"), sym("elen")], 1], sym("u>"), None, xa_air_rt_pal_ffi_sub(
-            sep1_let,
-            vec![
-                vec![
-                    sym("__tc__"),
-                    sym("tailcall"),
-                    "rt_w1d_string_join_slow",
-                    vec![sym("i64->val"), sym("lw")],
-                    sym("sep1"),
-                    sym("tot")
-                ]
-            ]
-        ), vec![sym("or"), vec![sym("!="), sym("big"), 0], vec![sym("u>"), sym("tot"), 1024]], xa_air_rt_pal_ffi_sub(
-            sep1_let,
-            vec![
-                vec![
-                    sym("__tc__"),
-                    sym("tailcall"),
-                    "rt_w1d_join_copy_long",
-                    sym("cur"),
-                    vec![sym("i64->val"), sym("lw")],
-                    sym("sep1"),
-                    1
-                ]
-            ]
-        ), vec![sym("tailcall"), "rt_w1d_join_fill_sep1", sym("cur"), sym("lw"), sym("sepb")]),
+        xa_air_rt_w1d_join_driver("rt_w1d_join_sep1", vec![vec![sym("lst"), sym("val")], vec![sym("sep"), sym("val")], vec![sym("sepb"), sym("i64")]], vec![
+            vec![sym("lw"), sym("i64"), vec![sym("val->i64"), sym("lst")]],
+            vec![sym("wsep"), sym("i64"), vec![sym("val->i64"), sym("sep")]]
+        ], None, -1, vec![sym("+"), vec![sym("+"), sym("tot"), sym("elen")], 1], sym("u>"), None, vec![
+            sym("tailcall"),
+            "rt_w1d_string_join_slow",
+            vec![sym("i64->val"), sym("lw")],
+            vec![sym("i64->val"), sym("wsep")],
+            sym("tot")
+        ], vec![sym("or"), vec![sym("!="), sym("big"), 0], vec![sym("u>"), sym("tot"), 1024]], vec![
+            sym("tailcall"),
+            "rt_w1d_join_copy_long",
+            sym("cur"),
+            vec![sym("i64->val"), sym("lw")],
+            vec![sym("i64->val"), sym("wsep")],
+            1
+        ], vec![sym("tailcall"), "rt_w1d_join_fill_sep1", sym("cur"), sym("lw"), sym("sepb")]),
         xa_air_rt_w1d_join_fill_sep("rt_w1d_join_fill_sepN", vec![
             vec![sym("cur"), sym("i64")],
             vec![sym("lw"), sym("i64")],
@@ -5653,6 +5703,7 @@ fn xa_air_rt_w1d_poly_part_09() -> Val {
                             sym("tailcall"),
                             "rt_w1d_join_sep1",
                             sym("lst"),
+                            sym("sep"),
                             vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i8"), vec![sym("i64->ptr"), sym("wsep")], 14]]
                         ]
                     ],

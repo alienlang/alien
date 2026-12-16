@@ -2583,7 +2583,7 @@ func xaBeA64LayoutCodeFixpoint(forms any, startPos any, vbase any) any {
 }
 
 // Pass-2 encoder converting laid-out code (`code-p = t`) or data (`code-p = nil`) forms into little-endian chunks.
-// Emits AArch64 `nop` (`0xd503201f`) padding for `align32` in code, and zero bytes in data.
+// Emits AArch64 `nop` (`0xd503201f`) padding for `align8`/`align16`/`align32` in code, and zero bytes in data.
 func xaBeA64EncodeLoopEx(forms any, pos any, vbase any, lbls any, codeP any, acc any) any {
 	if (forms == nil) {
 		return acc
@@ -2613,7 +2613,7 @@ func xaBeA64EncodeLoopEx(forms any, pos any, vbase any, lbls any, codeP any, acc
 				vbase,
 				lbls,
 				codeP,
-				func() any { if (alTruthy(codeP) && alEq(op, alSym("align32")) && ((pad & 3) == 0)) { return xaBeA64PushNopsEnc(alShr(pad, 2), acc) }; return xaPushZerosRaw(pad, acc) }(),
+				func() any { if (alTruthy(codeP) && ((pad & 3) == 0)) { return xaBeA64PushNopsEnc(alShr(pad, 2), acc) }; return xaPushZerosRaw(pad, acc) }(),
 			)
 		case alSym("zeros"):
 			cnt := nth(1, form)
@@ -3102,7 +3102,7 @@ func xaBeA64ObjEncodeCodeLoop(forms any, pos any, oenv any, bytesAcc any, trelsA
 					alTail(forms),
 					alWrap((pos + pad)),
 					oenv,
-					func() any { if (alEq(op, alSym("align32")) && ((pad & 3) == 0)) { return xaBeA64PushNopsEnc(alShr(pad, 2), bytesAcc) }; return xaPushZerosRaw(pad, bytesAcc) }(),
+					func() any { if ((pad & 3) == 0) { return xaBeA64PushNopsEnc(alShr(pad, 2), bytesAcc) }; return xaPushZerosRaw(pad, bytesAcc) }(),
 					trelsAcc,
 					extSt,
 				)

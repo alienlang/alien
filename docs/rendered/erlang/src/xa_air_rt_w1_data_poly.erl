@@ -1907,6 +1907,40 @@ xa_air_rt_w1d_poly_part_04a() ->
                     [
                         'let',
                         [[tbl, i64, [call, "rt_str_cache_ensure"]]],
+                        [
+                            'if',
+                            ['==', tbl, 0],
+                            [
+                                'let',
+                                [[s, val, [call, "rt_str_alloc", 1]]],
+                                [store, i8, ['i64->ptr', ['-', ['val->i64', s], 2]], 16, [trunc, i8, b]],
+                                [ret, s]
+                            ]
+                        ],
+                        [ret, ['i64->val', ['or', ['+', ['+', tbl, 2400], ['*', b, 24]], 2]]]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_byte_str_init_ng",
+            [[b, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    wasm32,
+                    [ret, ['i64->val', ['or', ['+', ['val->i64', [data, "rt_d_byte_strs"]], ['*', b, 24]], 2]]]
+                ],
+                [
+                    portable,
+                    [
+                        'let',
+                        [[tbl, i64, [call, "rt_str_cache_ensure"]]],
+                        ['if', ['==', tbl, 0], [progn, ['call-void', "rt_gc_oom"], [ret, [nil]]]],
                         [ret, ['i64->val', ['or', ['+', ['+', tbl, 2400], ['*', b, 24]], 2]]]
                     ]
                 ]
@@ -3222,7 +3256,6 @@ xa_air_rt_w1d_join_driver(Nm, Params, Binds, PreForms, TotInit, TotStep, TotCmp,
 %% `rt_w1d_join_fill_nosep` .. `rt_b_string_join` (7 routines), verbatim in template order.
 % local
 xa_air_rt_w1d_poly_part_09() ->
-    Sep1Let = ['let', [[sep1, val, [call, "rt_w1d_byte_str_init_get", sepb]]], '__tc__'],
     [
         xa_air_rt_pal_ffi_sub(
             [
@@ -3278,22 +3311,16 @@ xa_air_rt_w1d_poly_part_09() ->
         ),
         xa_air_rt_w1d_join_driver(
             "rt_w1d_join_sep1",
-            [[lst, val], [sepb, i64]],
-            [[lw, i64, ['val->i64', lst]]],
+            [[lst, val], [sep, val], [sepb, i64]],
+            [[lw, i64, ['val->i64', lst]], [wsep, i64, ['val->i64', sep]]],
             nil,
             -1,
             ['+', ['+', tot, elen], 1],
             'u>',
             nil,
-            xa_air_rt_pal_ffi_sub(
-                Sep1Let,
-                [['__tc__', tailcall, "rt_w1d_string_join_slow", ['i64->val', lw], sep1, tot]]
-            ),
+            [tailcall, "rt_w1d_string_join_slow", ['i64->val', lw], ['i64->val', wsep], tot],
             ['or', ['!=', big, 0], ['u>', tot, 1024]],
-            xa_air_rt_pal_ffi_sub(
-                Sep1Let,
-                [['__tc__', tailcall, "rt_w1d_join_copy_long", cur, ['i64->val', lw], sep1, 1]]
-            ),
+            [tailcall, "rt_w1d_join_copy_long", cur, ['i64->val', lw], ['i64->val', wsep], 1],
             [tailcall, "rt_w1d_join_fill_sep1", cur, lw, sepb]
         ),
         xa_air_rt_w1d_join_fill_sep(
@@ -3366,7 +3393,7 @@ xa_air_rt_w1d_poly_part_09() ->
                     [
                         'if',
                         ['==', seplen, 1],
-                        [tailcall, "rt_w1d_join_sep1", lst, [zext, i64, [load, i8, ['i64->ptr', wsep], 14]]]
+                        [tailcall, "rt_w1d_join_sep1", lst, sep, [zext, i64, [load, i8, ['i64->ptr', wsep], 14]]]
                     ],
                     [tailcall, "rt_w1d_join_sepN", lst, sep, seplen]
                 ]

@@ -1910,7 +1910,7 @@ xa_be_a64_layout_code_fixpoint(Forms, StartPos, Vbase) ->
     end.
 
 %% Pass-2 encoder converting laid-out code (`code-p = t`) or data (`code-p = nil`) forms into little-endian chunks.
-%% Emits AArch64 `nop` (`0xd503201f`) padding for `align32` in code, and zero bytes in data.
+%% Emits AArch64 `nop` (`0xd503201f`) padding for `align8`/`align16`/`align32` in code, and zero bytes in data.
 xa_be_a64_encode_loop_ex(Forms, Pos, Vbase, Lbls, CodeP, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> Acc;
@@ -1935,7 +1935,7 @@ xa_be_a64_encode_loop_ex(Forms, Pos, Vbase, Lbls, CodeP, Acc) ->
                     Vbase,
                     Lbls,
                     CodeP,
-                    case (al_truthy(CodeP) andalso (Op =:= align32) andalso ((Pad band 3) =:= 0)) of
+                    case (al_truthy(CodeP) andalso ((Pad band 3) =:= 0)) of
                         true -> xa_be_a64_push_nops_enc((Pad bsr 2), Acc);
                         false -> xa_push_zeros_raw(Pad, Acc)
                     end
@@ -2249,23 +2249,21 @@ xa_be_a64_has_a32_p(Forms) ->
 xa_be_a64_data_payload_sz(Forms, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> Acc;
-        false ->
-            case (not al_pairp(al_car(Forms))) of
-                true -> 0;
-                false ->
-                    F = al_car(Forms),
-                    case al_car(F) of
-                        AlCase_1 when AlCase_1 =:= lbl; AlCase_1 =:= align8; AlCase_1 =:= align16 -> Acc;
-                        AlCase_2 when AlCase_2 =:= u64; AlCase_2 =:= 'u64-lbl'; AlCase_2 =:= addr -> xa_be_a64_data_payload_sz(al_cdr(Forms), al_wrap((Acc + 8)));
-                        bytes -> xa_be_a64_data_payload_sz(al_cdr(Forms), al_wrap((Acc + al_len(al_nth(1, F)))));
-                        zeros -> N = al_nth(1, F),
-                        case (is_number(N) andalso (not is_float(N)) andalso (N >= 0)) of
-                            true -> xa_be_a64_data_payload_sz(al_cdr(Forms), al_wrap((Acc + N)));
-                            false -> 0
-                        end;
-                        _ -> 0
-                    end
+        false -> case (not al_pairp(al_car(Forms))) of
+            true -> 0;
+            false -> F = al_car(Forms),
+            case al_car(F) of
+                AlCase_1 when AlCase_1 =:= lbl; AlCase_1 =:= align8; AlCase_1 =:= align16 -> Acc;
+                AlCase_2 when AlCase_2 =:= u64; AlCase_2 =:= 'u64-lbl'; AlCase_2 =:= addr -> xa_be_a64_data_payload_sz(al_cdr(Forms), al_wrap((Acc + 8)));
+                bytes -> xa_be_a64_data_payload_sz(al_cdr(Forms), al_wrap((Acc + al_len(al_nth(1, F)))));
+                zeros -> N = al_nth(1, F),
+                case (is_number(N) andalso (not is_float(N)) andalso (N >= 0)) of
+                    true -> xa_be_a64_data_payload_sz(al_cdr(Forms), al_wrap((Acc + N)));
+                    false -> 0
+                end;
+                _ -> 0
             end
+        end
     end.
 
 %% Emit `(nm 'data off psz 'obj)` records for all alias labels in `grp` onto reversed `acc`.
@@ -2292,40 +2290,37 @@ end);
         false ->
             Form = al_car(Forms),
             case ((is_list(Form) andalso Form =/= []) andalso (al_car(Form) =:= lbl)) of
-                true ->
-                    Nm = al_nth(1, Form),
-                    case ((not is_list(Nm)) orelse maps:is_key(Nm, Seen)) of
-                        true -> xa_be_a64_obj_data_defs(al_cdr(Forms), Lbls, Seen, Grp, Acc);
-                        false ->
-                            Info = maps:get(Nm, Lbls, nil),
-                            Off = case (is_list(Info) andalso Info =/= []) of
-                                true -> al_car(Info);
-                                false -> Info
-                            end,
-                            case (not is_number(Off)) of
-                                true -> error(("xa-be-a64-obj-data-defs: undefined data label: " ++ Nm));
-                                false ->
-                                    xa_be_a64_obj_data_defs(
-                                        al_cdr(Forms),
-                                        Lbls,
-                                        al_put(Seen, Nm, true),
-                                        al_cons(al_cons(Nm, Off), Grp),
-                                        Acc
-                                    )
-                            end
-                    end;
-                false ->
-                    case (Grp =:= nil orelse Grp =:= []) of
-                        true -> xa_be_a64_obj_data_defs(al_cdr(Forms), Lbls, Seen, nil, Acc);
-                        false ->
-                            xa_be_a64_obj_data_defs(
-                                al_cdr(Forms),
-                                Lbls,
-                                Seen,
-                                nil,
-                                xa_be_a64_obj_flush_dgrp(lists:reverse(Grp), xa_be_a64_data_payload_sz(Forms, 0), Acc)
-                            )
-                    end
+                true -> Nm = al_nth(1, Form),
+                case ((not is_list(Nm)) orelse maps:is_key(Nm, Seen)) of
+                    true -> xa_be_a64_obj_data_defs(al_cdr(Forms), Lbls, Seen, Grp, Acc);
+                    false ->
+                        Info = maps:get(Nm, Lbls, nil),
+                        Off = case (is_list(Info) andalso Info =/= []) of
+                            true -> al_car(Info);
+                            false -> Info
+                        end,
+                        case (not is_number(Off)) of
+                            true -> error(("xa-be-a64-obj-data-defs: undefined data label: " ++ Nm));
+                            false ->
+                                xa_be_a64_obj_data_defs(
+                                    al_cdr(Forms),
+                                    Lbls,
+                                    al_put(Seen, Nm, true),
+                                    al_cons(al_cons(Nm, Off), Grp),
+                                    Acc
+                                )
+                        end
+                end;
+                false -> case (Grp =:= nil orelse Grp =:= []) of
+                    true -> xa_be_a64_obj_data_defs(al_cdr(Forms), Lbls, Seen, nil, Acc);
+                    false -> xa_be_a64_obj_data_defs(
+                        al_cdr(Forms),
+                        Lbls,
+                        Seen,
+                        nil,
+                        xa_be_a64_obj_flush_dgrp(lists:reverse(Grp), xa_be_a64_data_payload_sz(Forms, 0), Acc)
+                    )
+                end
             end
     end.
 
@@ -2425,7 +2420,7 @@ xa_be_a64_obj_encode_code_loop(Forms, Pos, Oenv, BytesAcc, TrelsAcc, ExtSt) ->
                             al_cdr(Forms),
                             al_wrap((Pos + Pad)),
                             Oenv,
-                            case ((Op =:= align32) andalso ((Pad band 3) =:= 0)) of
+                            case ((Pad band 3) =:= 0) of
                                 true -> xa_be_a64_push_nops_enc((Pad bsr 2), BytesAcc);
                                 false -> xa_push_zeros_raw(Pad, BytesAcc)
                             end,

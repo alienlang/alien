@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 215 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 216 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1813,17 +1813,17 @@ fn xav_a64_csp_def_sites(af: Vec<Val>) -> HashMap<Val, Val> {
 // local
 fn xav_a64_csp_anchor_err(af: Vec<Val>, v: Vec<Val>, ov: Vec<Val>, bound: HashMap<Val, Val>, sp: Vec<Val>, nm: String, ds: Vec<Val>, a: Vec<Val>, loc: String, hm: HashMap<Val, Val>, cm: HashMap<Val, Val>) -> Option<String> {
     if al_truthy(&(xav_a64_csp_dup_anchor_p(a))) {
-        xav_a64_csp_dup_anchor_err(af, v, ov, nm, ds, a)
+        xav_a64_csp_dup_anchor_err(af, v, ov, nm, ds, a, hm)
     } else {
         xav_a64_csp_main_anchor_err(af, v, ov, bound, sp, nm, ds, a, loc, hm, cm)
     }
 }
 
 /// Diagnostic for a duplicate-range anchor `(dup J POS LOC)` of value `nm` at `(bid idx pos)`, or nil: index J lies in
-/// a duplicate range of the value's AIR instruction, which is no call or identity copy, result position 0, and writes
-/// register LOC.
+/// a duplicate range of the value's AIR instruction (or of the immediately following block terminator when `pi` is an
+/// `l.*.ovf`/`l.*.c` fused into it), which is no call or identity copy, result position 0, and writes register LOC.
 // local
-fn xav_a64_csp_dup_anchor_err(af: Vec<Val>, v: Vec<Val>, ov: Vec<Val>, nm: String, ds: Vec<Val>, a: Vec<Val>) -> Option<String> {
+fn xav_a64_csp_dup_anchor_err(af: Vec<Val>, v: Vec<Val>, ov: Vec<Val>, nm: String, ds: Vec<Val>, a: Vec<Val>, hm: HashMap<Val, Val>) -> Option<String> {
     let j = nth(1, a);
     let ow = (if ((j >= 0) && (j < v.len())) { al_at(ov, j) } else { None });
     let pi = xav_a64_csp_air_ins(af, nth(0, ds), nth(1, ds));
@@ -1831,7 +1831,12 @@ fn xav_a64_csp_dup_anchor_err(af: Vec<Val>, v: Vec<Val>, ov: Vec<Val>, nm: Strin
     if (!(vecp(ow) &&
         (al_at(ow, 2) == "dup") &&
         (al_at(ow, 0) == nth(0, ds)) &&
-        (al_at(ow, 1) == nth(1, ds)))) {
+        ((al_at(ow, 1) == nth(1, ds)) ||
+            (pairp(pi) &&
+                al_truthy(&(member(nth(1, pi), vec!["l.add.ovf", "l.sub.ovf", "l.mul.ovf", "l.add.c", "l.sub.c"]))) &&
+                (al_at(ow, 1) == al_wrap((nth(1, ds) + 1))) &&
+                (al_at(ow, 1) == (al_at(al_at(al_at(af, 10), nth(0, ds)), 6)).len()) &&
+                al_truthy(&(xav_a64_csp_fused_into_p(hm, v, nth(0, ds), nth(1, ds), al_at(ow, 1)))))))) {
         concat("duplicate def anchor of ", nm, " lies outside the duplicates of its AIR instruction")
     } else if (pi.is_none() ||
         al_truthy(&(xav_a64_csp_call_op_p(nth(1, pi)))) ||
@@ -2640,22 +2645,41 @@ fn xav_a64_csp_raw_roots(af: Vec<Val>, cm: HashMap<Val, Val>, ov: Vec<Val>, eqv:
     }), HashMap::new(), cm)
 }
 
-/// Spec list `((v . root) ...)` / `((k . word) ...)` for one `l.select` arm `arg`, or `'skip` for non-scalar constants.
+/// Group scalar constant values in `consts` (`nm -> fixnum-word`) by exact machine word `cw -> ((v . root) ...)`
+/// so CSE-shared identical `h.const` registers (`nil`, `t`, fixnum) match equivalent constant `l.select` arms.
 // local
-fn xav_a64_csp_lsel_arm_specs(arg: Val, eqv: HashMap<Val, Val>, consts: HashMap<Val, Val>) -> Val {
+fn xav_a64_csp_const_groups(consts: HashMap<Val, Val>, eqv: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    al_map_fold((|m: HashMap<Val, Val>, nm: String, cw| -> HashMap<Val, Val> {
+        if al_truthy(&(fixnump(cw))) {
+            let it = cons(sym("v"), xav_a64_csp_root(eqv, nm, 16));
+            let cur = al_map_get_or(m, cw, None);
+            if al_truthy(&(member(it, cur))) {
+                m
+            } else {
+                map_put(m, cw, cons(it, cur))
+            }
+        } else {
+            m
+        }
+    }), HashMap::new(), consts)
+}
+
+/// Spec list `((v . root) ...)` / `((k . word) ...)` for one `l.select` arm `arg`, or nil for non-scalar constants.
+// local
+fn xav_a64_csp_lsel_arm_specs(arg: Val, eqv: HashMap<Val, Val>, consts: HashMap<Val, Val>, cgrp: HashMap<Val, Val>) -> Vec<Val> {
     if arg.is_none() {
-        vec![cons(sym("k"), 7)]
+        cons(cons(sym("k"), 7), al_map_get_or(cgrp, 7, None))
     } else if al_eq(arg, true) {
-        vec![cons(sym("k"), 15)]
+        cons(cons(sym("k"), 15), al_map_get_or(cgrp, 15, None))
     } else if symbolp(arg) {
         let v = xav_a64_csp_atom(arg);
         let r = xav_a64_csp_root(eqv, v, 16);
         if consts.contains_key(v) {
             let cw = consts.get(v);
             if al_truthy(&(fixnump(cw))) {
-                vec![cons(sym("v"), r), cons(sym("k"), cw)]
+                cons(cons(sym("k"), cw), al_map_get_or(cgrp, cw, vec![cons(sym("v"), r)]))
             } else {
-                sym("skip")
+                None
             }
         } else {
             vec![cons(sym("v"), r)]
@@ -2665,15 +2689,17 @@ fn xav_a64_csp_lsel_arm_specs(arg: Val, eqv: HashMap<Val, Val>, consts: HashMap<
         al_truthy(&(fixnump(nth(1, arg)))) &&
         (nth(1, arg) >= -35184372088832) &&
         (nth(1, arg) <= 35184372088831)) {
-        vec![cons(sym("k"), al_wrap((nth(1, arg) << 3)))]
+        let cw = al_wrap((nth(1, arg) << 3));
+        cons(cons(sym("k"), cw), al_map_get_or(cgrp, cw, None))
     } else {
-        sym("skip")
+        None
     }
 }
 
 /// Map `root -> arm-specs` for heap-pointer `val`-typed `l.select` instructions in `af` with trackable arm operands.
 // local
 fn xav_a64_csp_lsel_map(af: Vec<Val>, eqv: HashMap<Val, Val>, gcs: HashMap<Val, Val>, consts: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    let cgrp = xav_a64_csp_const_groups(consts, eqv);
     xav_list_fold(
         (|m: HashMap<Val, Val>, b| -> HashMap<Val, Val> {
             xav_list_fold(
@@ -2685,9 +2711,9 @@ fn xav_a64_csp_lsel_map(af: Vec<Val>, eqv: HashMap<Val, Val>, gcs: HashMap<Val, 
                         if (!(al_truthy(&(member(al_map_get_or(gcs, rt, None), vec![true, sym("tag0")]))))) {
                             m2
                         } else {
-                            let s1 = xav_a64_csp_lsel_arm_specs(nth(1, args), eqv, consts);
-                            let s2 = xav_a64_csp_lsel_arm_specs(nth(2, args), eqv, consts);
-                            if (al_eq(s1, sym("skip")) || al_eq(s2, sym("skip"))) {
+                            let s1 = xav_a64_csp_lsel_arm_specs(nth(1, args), eqv, consts, cgrp);
+                            let s2 = xav_a64_csp_lsel_arm_specs(nth(2, args), eqv, consts, cgrp);
+                            if (s1.is_none() || s2.is_none()) {
                                 m2
                             } else {
                                 map_put(m2, rt, append(s1, s2))

@@ -94,7 +94,8 @@ fun xaAirM4bSelectRtRawPrep(uRefs: Any?, cmod0b: Any?, usesJitP: Any?, bcloRefs0
                 else -> {
                     listOf(
                         "rt_w2s_qs_prefault", "rt_w2s_qs_pf_kick", "rt_w2p_alloc_vec_nil",
-                        "rt_b_cons", "rt_b_map_from_pairs", "rt_f64_box", "rt_cstr_to_num"
+                        "rt_rem_slot", "rt_b_cons", "rt_b_map_from_pairs", "rt_f64_box",
+                        "rt_cstr_to_num"
                     )
                 }
             }

@@ -1798,7 +1798,10 @@ export function xaBeA64EncTextXaoTbzFar(isNz: unknown, rt: unknown, bit: unknown
   }
 }
 
-/** Encode AArch64 code forms into XAO1 `.text` chunks, collecting string symbol defs and CALL26/JUMP26/ADR21 relocs. */
+/**
+ * Encode AArch64 code forms into XAO1 `.text` chunks, collecting string symbol defs and CALL26/JUMP26/ADR21 relocs.
+ * Emits AArch64 `nop` (`0xd503201f`) padding for `align8`/`align16`/`align32` matching Pass-1 layout offsets.
+ */
 export function xaBeA64EncTextXaoLoop(forms: unknown, pos: unknown, tbl: unknown, chs: unknown, defs: unknown, rels: unknown): unknown {
   if ((forms === null)) {
     return [pos, reverse(chs), reverse(defs), reverse(rels)];
@@ -1808,7 +1811,21 @@ export function xaBeA64EncTextXaoLoop(forms: unknown, pos: unknown, tbl: unknown
     const rem = tail(forms);
     if (al_eq(op, sym("lbl"))) {
       const nm = nth(1n, ins);
-      return xaBeA64EncTextXaoLoop(rem, pos, tbl, chs, (stringp(nm) ? cons(cons(nm, pos), defs) : defs), rels);
+      return xaBeA64EncTextXaoLoop(rem, pos, tbl, chs, (
+        stringp(nm)
+          ? (() => {
+            const info = (tbl.get(nm) ?? null);
+            return cons(cons(nm, (pairp(info) ? head(info) : pos)), defs);
+          })()
+          : defs
+      ), rels);
+    } else if ((al_eq(op, sym("align8")) || al_eq(op, sym("align16")) || al_eq(op, sym("align32")))) {
+      const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align32")) ? 32n : (al_eq(op, sym("align16")) ? 16n : 8n)));
+      if ((!((pad & 3n) === 0n))) {
+        throw new Error(("Unaligned AArch64 XAO1 code alignment pad: " + al_str(pad)));
+      } else {
+        return xaBeA64EncTextXaoLoop(rem, al_wrap((pos + pad)), tbl, xaBeA64PushNopsEnc((pad >> 2n), chs), defs, rels);
+      }
     } else if ((al_eq(op, sym("bl")) && (!(tbl.has(nth(1n, ins)))))) {
       return xaBeA64EncTextXaoLoop(rem, (pos + 4n), tbl, cons(xaPkU32(2483027968n), chs), defs, cons(["TEXT_REL_A64_CALL26", pos, nth(1n, ins)], rels));
     } else if ((al_eq(op, sym("b")) && (!(tbl.has(nth(1n, ins)))))) {
@@ -2680,11 +2697,11 @@ function xaBeA64TrampShCatchO2(acc: unknown): unknown {
 /** Emit once-per-object `-O1`/`-O2` shared AArch64 export-c helpers (preserving fast 4-slot non-reentrant host path). */
 export function xaBeA64TrampSharedHelpersO2(libP: unknown, tgtDesc: unknown, lseP: unknown): unknown {
   const specs = xaBeA64TrampTcSpecs();
-  const a0 = xaBeA64TrampRestTcX9(specs, [[sym("lbl"), "__xa_a64_tramp_tc_rest"]]);
-  const a1 = xaBeA64TrampShEntryO2(specs, libP, tgtDesc, lseP, a0);
-  const a2 = xaBeA64TrampShExitO2(libP, lseP, a1);
-  const a3 = xaBeA64TrampShCatchO2(a2);
-  return reverse(a3);
+  const __th_1 = xaBeA64TrampRestTcX9(specs, [[sym("lbl"), "__xa_a64_tramp_tc_rest"]]);
+  const __th_2 = xaBeA64TrampShEntryO2(specs, libP, tgtDesc, lseP, __th_1);
+  const __th_3 = xaBeA64TrampShExitO2(libP, lseP, __th_2);
+  const __th_4 = xaBeA64TrampShCatchO2(__th_3);
+  return reverse(__th_4);
 }
 
 /**

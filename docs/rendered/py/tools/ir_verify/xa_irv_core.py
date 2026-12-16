@@ -1423,7 +1423,6 @@ def xav_rt_strict_noalloc_set() -> XaiStrSet:
         "rt_b_length",
         "rt_b_char_code",
         "rt_b_char_code_at",
-        "rt_b_string_ref",
         "rt_b_eq",
         "rt_b_equal",
         "rt_equal_bool",
@@ -1718,7 +1717,6 @@ def xav_rt_xmm_preserve_set() -> XaiStrSet:
         "rt_b_u8_vec_sum",
         "rt_b_char_code",
         "rt_b_char_code_at",
-        "rt_b_string_ref",
         "rt_b_slice_ref",
         "rt_b_symbol_to_string",
         "rt_b_bytes_byte",
@@ -1769,8 +1767,9 @@ def xav_rt_xmm_preserve_set() -> XaiStrSet:
 # fails closed to 65535.
 def xav_rt_xmm_partial_map() -> XaiStrIntMap:
     __th_1 = {}
-    __th_2 = xav_build_mask_map_loop(["rt_cmp", "rt_cmp_i", "rt_b_lt", "rt_b_gt", "rt_b_le", "rt_b_ge", "rt_b_num_eq"], 3, __th_1)
-    __th_3 = xav_build_mask_map_loop([
+    __th_2 = xav_build_mask_map_loop(["rt_b_string_ref"], 1, __th_1)
+    __th_3 = xav_build_mask_map_loop(["rt_cmp", "rt_cmp_i", "rt_b_lt", "rt_b_gt", "rt_b_le", "rt_b_ge", "rt_b_num_eq"], 3, __th_2)
+    __th_4 = xav_build_mask_map_loop([
         "rt_b_f64_i64",
         "rt_b_f64_sqrt",
         "rt_b_f64_to_int",
@@ -1780,8 +1779,8 @@ def xav_rt_xmm_partial_map() -> XaiStrIntMap:
         "rt_b_print_err",
         "rt_b_at",
         "rt_b_format_sexp"
-    ], 15, __th_2)
-    __th_4 = xav_build_mask_map_loop([
+    ], 15, __th_3)
+    __th_5 = xav_build_mask_map_loop([
         "rt_b_f64",
         "rt_b_f64_add",
         "rt_b_f64_sub",
@@ -1796,8 +1795,8 @@ def xav_rt_xmm_partial_map() -> XaiStrIntMap:
         "rt_b_int",
         "rt_b_f64_vec_set",
         "rt_fbip_f64_vec_set"
-    ], 32783, __th_3)
-    return xav_build_mask_map_loop(["rt_b_sha256", "rt_b_hmac_sha256", "rt_b_node_connect"], 32767, __th_4)
+    ], 32783, __th_4)
+    return xav_build_mask_map_loop(["rt_b_sha256", "rt_b_hmac_sha256", "rt_b_node_connect"], 32767, __th_5)
 
 # Tables record passed around: (list strict-noalloc-set rax-only-set cca-set xmm-preserve-set xmm-partial-map)
 def xav_make_rt_tables() -> list[Any]:
