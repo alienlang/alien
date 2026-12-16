@@ -872,13 +872,29 @@ func xaBeWasmDietStubBody(nm any, mc any) any {
 		"__wasm_udiv"(
 			[]any{
 				nil,
-				xaBeWasmAsm(nil, lget(1), op(80), trapIf("rt_div_zero", mc), lget(0), lget(1), op(128)),
+				xaBeWasmAsm(
+					nil,
+					lget(1),
+					op(80),
+					trapIfR("rt_div_zero", []any{126}, mc),
+					lget(0),
+					lget(1),
+					op(128),
+				),
 			},
 		),
 		"__wasm_urem"(
 			[]any{
 				nil,
-				xaBeWasmAsm(nil, lget(1), op(80), trapIf("rt_div_zero", mc), lget(0), lget(1), op(130)),
+				xaBeWasmAsm(
+					nil,
+					lget(1),
+					op(80),
+					trapIfR("rt_div_zero", []any{126}, mc),
+					lget(0),
+					lget(1),
+					op(130),
+				),
 			},
 		),
 		"__wasm_sdiv"(
@@ -888,7 +904,7 @@ func xaBeWasmDietStubBody(nm any, mc any) any {
 					nil,
 					lget(1),
 					op(80),
-					trapIf("rt_div_zero", mc),
+					trapIfR("rt_div_zero", []any{126}, mc),
 					lget(1),
 					i64(-1),
 					op(81),
@@ -911,7 +927,7 @@ func xaBeWasmDietStubBody(nm any, mc any) any {
 					nil,
 					lget(1),
 					op(80),
-					trapIf("rt_div_zero", mc),
+					trapIfR("rt_div_zero", []any{126}, mc),
 					lget(1),
 					i64(-1),
 					op(81),
@@ -962,7 +978,7 @@ func xaBeWasmDietStubBody(nm any, mc any) any {
 					lget(2),
 					gget(xaBeWasmGMemlim()),
 					op(86),
-					trapIf("rt_wasm_oob_trap", mc),
+					trapIfR("rt_wasm_oob_trap", nil, mc),
 					gget(xaBeWasmGMemlim()),
 					lget(2),
 					op(125),
@@ -971,13 +987,13 @@ func xaBeWasmDietStubBody(nm any, mc any) any {
 					i64(4096),
 					op(125),
 					op(84),
-					trapIf("rt_wasm_oob_trap", mc),
+					trapIfR("rt_wasm_oob_trap", nil, mc),
 					lget(1),
 					i64(4096),
 					op(125),
 					lget(3),
 					op(86),
-					trapIf("rt_wasm_oob_trap", mc),
+					trapIfR("rt_wasm_oob_trap", nil, mc),
 					lget(0),
 					op(167),
 					lget(1),
@@ -1001,7 +1017,7 @@ func xaBeWasmDietStubBody(nm any, mc any) any {
 					lget(2),
 					gget(xaBeWasmGMemlim()),
 					op(86),
-					trapIf("rt_wasm_oob_trap", mc),
+					trapIfR("rt_wasm_oob_trap", nil, mc),
 					lget(0),
 					i64(4096),
 					op(125),
@@ -1009,7 +1025,7 @@ func xaBeWasmDietStubBody(nm any, mc any) any {
 					lget(2),
 					op(125),
 					op(86),
-					trapIf("rt_wasm_oob_trap", mc),
+					trapIfR("rt_wasm_oob_trap", nil, mc),
 					lget(0),
 					op(167),
 					lget(1),
@@ -1032,7 +1048,7 @@ func xaBeWasmDietStubBody(nm any, mc any) any {
 					i64(16),
 					op(125),
 					op(86),
-					trapIf("rt_wasm_oob_trap", mc),
+					trapIfR("rt_wasm_oob_trap", []any{127}, mc),
 					lget(0),
 					op(167),
 				),
@@ -1050,7 +1066,7 @@ func xaBeWasmDietStubBody(nm any, mc any) any {
 					i64(16),
 					op(125),
 					op(86),
-					trapIf("rt_wasm_oob_trap", mc),
+					trapIfR("rt_wasm_oob_trap", []any{127}, mc),
 					lget(0),
 					op(167),
 				),
@@ -1121,7 +1137,11 @@ func xaBeWasmDivremDiet(ins any, kind any, fx any, mc any, acc any) any {
 	} else if (!(stubInfo == nil)) {
 		r1 := xaBeWasmOp(bop, 126, nil, fx, alTail(r0), a0)
 		a1 := xaBeWasmDivremNorm(unsigned, dt, zm, alHead(r1))
-		return alCons(xaBeWasmSet(xaAirVDstName(d), 126, fx, xaBeWasmWrap(dt, xaObjWasmCall(nth(0, stubInfo), a1))), alTail(r1))
+		return alCons(xaBeWasmTryChk(
+			fx,
+			alTail(r1),
+			xaBeWasmSet(xaAirVDstName(d), 126, fx, xaBeWasmWrap(dt, xaObjWasmCall(nth(0, stubInfo), a1))),
+		), alTail(r1))
 	} else {
 		return xaBeWasmDivremFallback(ins, kind, fx, mc, acc)
 	}
@@ -1556,8 +1576,9 @@ func xaBeWasmVpairPlan(blks any, nb any, lvt any, valtbl any, uses any, srm any,
 // local
 func xaBeWasmVmemAddr32(base any, off any, fx any, mc any, acc any) any {
 	k := func() any { if alEq(xaAirVOpTag(off), alSym("imm-i")) { return xaAirVOpArg1(off) }; return 0 }()
-	ioff := xaBeWasmFnInfo("__wasm_chk32_off", mc)
-	ichk := xaBeWasmFnInfo("__wasm_chk32", mc)
+	noeh := xaBeWasmTryNoehP(mc)
+	ioff := func() any { if alTruthy(noeh) { return nil }; return xaBeWasmFnInfo("__wasm_chk32_off", mc) }()
+	ichk := func() any { if alTruthy(noeh) { return nil }; return xaBeWasmFnInfo("__wasm_chk32", mc) }()
 	if ((!(ioff == nil)) && (1 <= k) && (k <= 4080)) {
 		r := xaBeWasmOp(base, 126, nil, fx, mc, acc)
 		return []any{xaObjWasmCall(nth(0, ioff), xaObjWasmI64Const((4096 - k), alHead(r))), alTail(r), k}

@@ -1613,8 +1613,12 @@ func xaObjWasmPpBodyRw(body any, np any, locals any, rv any, trapFn any) any {
 	if (w == 0) {
 		return r
 	} else {
+		noehTry := (trapFn < 0)
+		tfn := func() any { if alTruthy(noehTry) { return alWrap((-1 - trapFn)) }; return trapFn }()
 		tail := func() any { if (w == 2) { return xaObjWasmEnd(xaObjWasmReturn(xaObjWasmEnd(alHead(r)))) }; return xaObjWasmEnd(alHead(r)) }()
-		return alCons(xaObjWasmUnreachable(alCons([]any{alSym("call"), 16, trapFn}, tail)), alCons(trapFn, alTail(r)))
+		a1 := alCons([]any{alSym("call"), 16, tfn}, tail)
+		a2 := func() any { if alTruthy(noehTry) { return xaObjWasmReturn(xaBeWasmPushZeroRets(rv, a1)) }; return xaObjWasmUnreachable(a1) }()
+		return alCons(a2, alCons(tfn, alTail(r)))
 	}
 }
 

@@ -673,13 +673,29 @@ pub fn xa_be_wasm_diet_stub_body(nm: Val, mc: Val) -> Val {
         "__wasm_udiv"(
             vec![
                 None,
-                xa_be_wasm_asm(None, lget(1), op(80), trap_if("rt_div_zero", mc), lget(0), lget(1), op(128))
+                xa_be_wasm_asm(
+                    None,
+                    lget(1),
+                    op(80),
+                    trap_if_r("rt_div_zero", vec![126], mc),
+                    lget(0),
+                    lget(1),
+                    op(128)
+                )
             ]
         ),
         "__wasm_urem"(
             vec![
                 None,
-                xa_be_wasm_asm(None, lget(1), op(80), trap_if("rt_div_zero", mc), lget(0), lget(1), op(130))
+                xa_be_wasm_asm(
+                    None,
+                    lget(1),
+                    op(80),
+                    trap_if_r("rt_div_zero", vec![126], mc),
+                    lget(0),
+                    lget(1),
+                    op(130)
+                )
             ]
         ),
         "__wasm_sdiv"(
@@ -689,7 +705,7 @@ pub fn xa_be_wasm_diet_stub_body(nm: Val, mc: Val) -> Val {
                     None,
                     lget(1),
                     op(80),
-                    trap_if("rt_div_zero", mc),
+                    trap_if_r("rt_div_zero", vec![126], mc),
                     lget(1),
                     i64(-1),
                     op(81),
@@ -712,7 +728,7 @@ pub fn xa_be_wasm_diet_stub_body(nm: Val, mc: Val) -> Val {
                     None,
                     lget(1),
                     op(80),
-                    trap_if("rt_div_zero", mc),
+                    trap_if_r("rt_div_zero", vec![126], mc),
                     lget(1),
                     i64(-1),
                     op(81),
@@ -763,7 +779,7 @@ pub fn xa_be_wasm_diet_stub_body(nm: Val, mc: Val) -> Val {
                     lget(2),
                     gget(xa_be_wasm_g_memlim()),
                     op(86),
-                    trap_if("rt_wasm_oob_trap", mc),
+                    trap_if_r("rt_wasm_oob_trap", None, mc),
                     gget(xa_be_wasm_g_memlim()),
                     lget(2),
                     op(125),
@@ -772,13 +788,13 @@ pub fn xa_be_wasm_diet_stub_body(nm: Val, mc: Val) -> Val {
                     i64(4096),
                     op(125),
                     op(84),
-                    trap_if("rt_wasm_oob_trap", mc),
+                    trap_if_r("rt_wasm_oob_trap", None, mc),
                     lget(1),
                     i64(4096),
                     op(125),
                     lget(3),
                     op(86),
-                    trap_if("rt_wasm_oob_trap", mc),
+                    trap_if_r("rt_wasm_oob_trap", None, mc),
                     lget(0),
                     op(167),
                     lget(1),
@@ -802,7 +818,7 @@ pub fn xa_be_wasm_diet_stub_body(nm: Val, mc: Val) -> Val {
                     lget(2),
                     gget(xa_be_wasm_g_memlim()),
                     op(86),
-                    trap_if("rt_wasm_oob_trap", mc),
+                    trap_if_r("rt_wasm_oob_trap", None, mc),
                     lget(0),
                     i64(4096),
                     op(125),
@@ -810,7 +826,7 @@ pub fn xa_be_wasm_diet_stub_body(nm: Val, mc: Val) -> Val {
                     lget(2),
                     op(125),
                     op(86),
-                    trap_if("rt_wasm_oob_trap", mc),
+                    trap_if_r("rt_wasm_oob_trap", None, mc),
                     lget(0),
                     op(167),
                     lget(1),
@@ -833,7 +849,7 @@ pub fn xa_be_wasm_diet_stub_body(nm: Val, mc: Val) -> Val {
                     i64(16),
                     op(125),
                     op(86),
-                    trap_if("rt_wasm_oob_trap", mc),
+                    trap_if_r("rt_wasm_oob_trap", vec![127], mc),
                     lget(0),
                     op(167)
                 )
@@ -851,7 +867,7 @@ pub fn xa_be_wasm_diet_stub_body(nm: Val, mc: Val) -> Val {
                     i64(16),
                     op(125),
                     op(86),
-                    trap_if("rt_wasm_oob_trap", mc),
+                    trap_if_r("rt_wasm_oob_trap", vec![127], mc),
                     lget(0),
                     op(167)
                 )
@@ -914,11 +930,15 @@ pub fn xa_be_wasm_divrem_diet(ins: Val, kind: Val, fx: Val, mc: Val, acc: Val) -
         let r1 = xa_be_wasm_op(bop, 126, None, fx, tail(r0), a0);
         let a1 = xa_be_wasm_divrem_norm(unsigned, dt, zm, head(r1));
         cons(
-            xa_be_wasm_set(
-                xa_air_v_dst_name(d),
-                126,
+            xa_be_wasm_try_chk(
                 fx,
-                xa_be_wasm_wrap(dt, xa_obj_wasm_call(nth(0, stub_info), a1))
+                tail(r1),
+                xa_be_wasm_set(
+                    xa_air_v_dst_name(d),
+                    126,
+                    fx,
+                    xa_be_wasm_wrap(dt, xa_obj_wasm_call(nth(0, stub_info), a1))
+                )
             ),
             tail(r1)
         )
@@ -1332,8 +1352,9 @@ pub fn xa_be_wasm_vpair_plan(blks: Val, nb: Val, lvt: Val, valtbl: Val, uses: Va
 // local
 fn xa_be_wasm_vmem_addr32(base: Val, off: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let k = (if al_eq(xa_air_v_op_tag(off), sym("imm-i")) { xa_air_v_op_arg1(off) } else { 0 });
-    let ioff = xa_be_wasm_fn_info("__wasm_chk32_off", mc);
-    let ichk = xa_be_wasm_fn_info("__wasm_chk32", mc);
+    let noeh = xa_be_wasm_try_noeh_p(mc);
+    let ioff = (if al_truthy(&(noeh)) { None } else { xa_be_wasm_fn_info("__wasm_chk32_off", mc) });
+    let ichk = (if al_truthy(&(noeh)) { None } else { xa_be_wasm_fn_info("__wasm_chk32", mc) });
     if ((!ioff.is_none()) && (1 <= k) && (k <= 4080)) {
         let r = xa_be_wasm_op(base, 126, None, fx, mc, acc);
         vec![xa_obj_wasm_call(nth(0, ioff), xa_obj_wasm_i64_const((4096 - k), head(r))), tail(r), k]

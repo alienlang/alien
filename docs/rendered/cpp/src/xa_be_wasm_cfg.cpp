@@ -3586,30 +3586,35 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.
-[[nodiscard]] AlVal xa_be_wasm_inline_mem_p(auto bi, auto fx, [[maybe_unused]] auto mc) {
-  return al_and(
-    (!(al_truthy(al_get(fx, "fn-compact")))),
+[[nodiscard]] AlVal xa_be_wasm_inline_mem_p(auto bi, auto fx, auto mc) {
+  return al_or(
+    xa_be_wasm_try_noeh_p(mc),
     [&]() -> AlVal {
       return al_and(
-        (!(al_truthy(al_get(fx, "rt-p")))),
+        (!(al_truthy(al_get(fx, "fn-compact")))),
         [&]() -> AlVal {
-          return al_or(
+          return al_and(
+            (!(al_truthy(al_get(fx, "rt-p")))),
             [&]() -> AlVal {
-              const auto ilb = al_get(fx, "in-loop-blks");
-              return ((!al_is_null(ilb)) && (!(al_is_null(al_get(ilb, bi)))));
-            }(),
-            [&]() -> AlVal {
-              return al_and(
-                al_get(fx, "use-tlim8"),
+              return al_or(
                 [&]() -> AlVal {
-                  return [&]() -> AlVal {
-                    const auto scfg = al_get(fx, "scfg");
-                    return ((!al_is_null(scfg)) &&
-                      (!(al_truthy(xa_air_v_has_attr_p(
-                        xa_air_blk_attrs(xa_air_v_blk_at(al_nth(int64_t{0}, scfg), bi)),
-                        "cold"
-                      )))));
-                  }();
+                  const auto ilb = al_get(fx, "in-loop-blks");
+                  return ((!al_is_null(ilb)) && (!(al_is_null(al_get(ilb, bi)))));
+                }(),
+                [&]() -> AlVal {
+                  return al_and(
+                    al_get(fx, "use-tlim8"),
+                    [&]() -> AlVal {
+                      return [&]() -> AlVal {
+                        const auto scfg = al_get(fx, "scfg");
+                        return ((!al_is_null(scfg)) &&
+                          (!(al_truthy(xa_air_v_has_attr_p(
+                            xa_air_blk_attrs(xa_air_v_blk_at(al_nth(int64_t{0}, scfg), bi)),
+                            "cold"
+                          )))));
+                      }();
+                    }
+                  );
                 }
               );
             }
@@ -6092,7 +6097,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto live_cnt = al_nth(int64_t{3}, prep);
   const auto total = al_nth(int64_t{4}, prep);
   const auto thunks = al_get(mc2, "thunks");
-  const auto trap_fn = xa_be_wasm_fidx("rt_wasm_oob_trap", mc2);
+  const auto trap_fn0 = xa_be_wasm_fidx("rt_wasm_oob_trap", mc2);
+  const auto trap_fn = al_if(al_truthy(xa_be_wasm_try_noeh_p(mc2)), [&]() { return al_fx_sub(int64_t{-1}, trap_fn0); }, [&]() { return trap_fn0; });
+  const auto stub_m1 = al_if(al_truthy(xa_be_wasm_try_noeh_p(mc2)), [&]() { return nullptr; }, [&]() { return stub_m; });
   const auto promo_m = al_get(mc2, "promo-m");
   const auto compact_p = xa_be_wasm_o(mc2, "compact");
   const auto nw = xa_be_wasm_choose_workers(live_cnt, mc2);
@@ -6103,7 +6110,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         amap,
         thunks,
         trap_fn,
-        stub_m,
+        stub_m1,
         promo_m,
         compact_p,
         nullptr
@@ -6112,7 +6119,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       const auto buckets = xa_air_opt_par_lpt_buckets(witems, nw);
       const auto tasks = xa_air_opt_par_mk_tasks(
         buckets,
-        al_list(amap, thunks, trap_fn, stub_m, promo_m, compact_p),
+        al_list(amap, thunks, trap_fn, stub_m1, promo_m, compact_p),
         nullptr
       );
       const auto res_vec = al_pmap(xa_be_wasm_finish_chunk, tasks);

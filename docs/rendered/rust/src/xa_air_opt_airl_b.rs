@@ -4224,7 +4224,8 @@ pub fn xa_air_opt_l_fn_core(fn0: Val) -> Val {
     let blkidx0 = xa_air_fn_blkidx(fn_);
     let nb = blocks0.len();
     let has_hnd = (if (nb <= 1) { None } else { xa_air_opt_has_handler_p(blocks0, 0, nb) });
-    let sr = xa_air_opt_l_sr_with_rpo_opt(blocks0, valtbl0, blkidx0, has_hnd);
+    let wasm_p = xa_air_opt_wasm_div_p(fn_);
+    let sr = xa_air_opt_l_sr_with_rpo_opt_tgt(blocks0, valtbl0, blkidx0, has_hnd, wasm_p);
     let sr_blks = nth(0, sr);
     let sr_chg = nth(1, sr);
     let sr_rr = nth(2, sr);
@@ -4320,7 +4321,7 @@ pub fn xa_air_opt_l_fn_core(fn0: Val) -> Val {
     };
     let o2_p = xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "loop-opt");
     let sc = if (al_truthy(&(o2_p)) && al_truthy(&(nth(2, sc0))) && ((nth(0, sc0)).len() > 1)) {
-        xa_air_opt_l_sc_sr_cascade(
+        xa_air_opt_l_sc_sr_cascade_tgt(
             nth(0, sc0),
             nth(1, sc0),
             valtbl2,
@@ -4328,7 +4329,8 @@ pub fn xa_air_opt_l_fn_core(fn0: Val) -> Val {
             has_hnd,
             has_hcase,
             true,
-            6
+            6,
+            wasm_p
         )
     } else {
         sc0

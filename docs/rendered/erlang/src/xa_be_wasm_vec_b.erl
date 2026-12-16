@@ -712,15 +712,21 @@ xa_be_wasm_diet_stub_body(Nm, Mc) ->
         ("__wasm_vec_wr")(xa_be_wasm_vec_wr_body(Mc)),
         ("__wasm_shl3_ovf")(xa_be_wasm_shl3_chk_body(82)),
         ("__wasm_shl3_ok")(xa_be_wasm_shl3_chk_body(81)),
-        ("__wasm_udiv")([nil, xa_be_wasm_asm(nil, lget(1), op(80), trap_if("rt_div_zero", Mc), lget(0), lget(1), op(128))]),
-        ("__wasm_urem")([nil, xa_be_wasm_asm(nil, lget(1), op(80), trap_if("rt_div_zero", Mc), lget(0), lget(1), op(130))]),
+        ("__wasm_udiv")([
+            nil,
+            xa_be_wasm_asm(nil, lget(1), op(80), trap_if_r("rt_div_zero", [126], Mc), lget(0), lget(1), op(128))
+        ]),
+        ("__wasm_urem")([
+            nil,
+            xa_be_wasm_asm(nil, lget(1), op(80), trap_if_r("rt_div_zero", [126], Mc), lget(0), lget(1), op(130))
+        ]),
         ("__wasm_sdiv")([
             nil,
             xa_be_wasm_asm(
                 nil,
                 lget(1),
                 op(80),
-                trap_if("rt_div_zero", Mc),
+                trap_if_r("rt_div_zero", [126], Mc),
                 lget(1),
                 i64(-1),
                 op(81),
@@ -741,7 +747,7 @@ xa_be_wasm_diet_stub_body(Nm, Mc) ->
                 nil,
                 lget(1),
                 op(80),
-                trap_if("rt_div_zero", Mc),
+                trap_if_r("rt_div_zero", [126], Mc),
                 lget(1),
                 i64(-1),
                 op(81),
@@ -788,7 +794,7 @@ xa_be_wasm_diet_stub_body(Nm, Mc) ->
                 lget(2),
                 gget(xa_be_wasm_g_memlim()),
                 op(86),
-                trap_if("rt_wasm_oob_trap", Mc),
+                trap_if_r("rt_wasm_oob_trap", nil, Mc),
                 gget(xa_be_wasm_g_memlim()),
                 lget(2),
                 op(125),
@@ -797,13 +803,13 @@ xa_be_wasm_diet_stub_body(Nm, Mc) ->
                 i64(4096),
                 op(125),
                 op(84),
-                trap_if("rt_wasm_oob_trap", Mc),
+                trap_if_r("rt_wasm_oob_trap", nil, Mc),
                 lget(1),
                 i64(4096),
                 op(125),
                 lget(3),
                 op(86),
-                trap_if("rt_wasm_oob_trap", Mc),
+                trap_if_r("rt_wasm_oob_trap", nil, Mc),
                 lget(0),
                 op(167),
                 lget(1),
@@ -825,7 +831,7 @@ xa_be_wasm_diet_stub_body(Nm, Mc) ->
                 lget(2),
                 gget(xa_be_wasm_g_memlim()),
                 op(86),
-                trap_if("rt_wasm_oob_trap", Mc),
+                trap_if_r("rt_wasm_oob_trap", nil, Mc),
                 lget(0),
                 i64(4096),
                 op(125),
@@ -833,7 +839,7 @@ xa_be_wasm_diet_stub_body(Nm, Mc) ->
                 lget(2),
                 op(125),
                 op(86),
-                trap_if("rt_wasm_oob_trap", Mc),
+                trap_if_r("rt_wasm_oob_trap", nil, Mc),
                 lget(0),
                 op(167),
                 lget(1),
@@ -854,7 +860,7 @@ xa_be_wasm_diet_stub_body(Nm, Mc) ->
                 i64(16),
                 op(125),
                 op(86),
-                trap_if("rt_wasm_oob_trap", Mc),
+                trap_if_r("rt_wasm_oob_trap", [127], Mc),
                 lget(0),
                 op(167)
             )
@@ -870,7 +876,7 @@ xa_be_wasm_diet_stub_body(Nm, Mc) ->
                 i64(16),
                 op(125),
                 op(86),
-                trap_if("rt_wasm_oob_trap", Mc),
+                trap_if_r("rt_wasm_oob_trap", [127], Mc),
                 lget(0),
                 op(167)
             )
@@ -941,11 +947,15 @@ xa_be_wasm_divrem_diet(Ins, Kind, Fx, Mc, Acc) ->
         false -> case (not (StubInfo =:= nil orelse StubInfo =:= [])) of
             true -> R1 = xa_be_wasm_op(Bop, 126, nil, Fx, al_cdr(R0), A0),
             A1 = xa_be_wasm_divrem_norm(Unsigned, Dt, Zm, al_car(R1)),
-            al_cons(xa_be_wasm_set(
-    xa_air_v_dst_name(D),
-    126,
+            al_cons(xa_be_wasm_try_chk(
     Fx,
-    xa_be_wasm_wrap(Dt, xa_obj_wasm_call(al_nth(0, StubInfo), A1))
+    al_cdr(R1),
+    xa_be_wasm_set(
+        xa_air_v_dst_name(D),
+        126,
+        Fx,
+        xa_be_wasm_wrap(Dt, xa_obj_wasm_call(al_nth(0, StubInfo), A1))
+    )
 ), al_cdr(R1));
             false -> xa_be_wasm_divrem_fallback(Ins, Kind, Fx, Mc, Acc)
         end
@@ -1484,8 +1494,15 @@ xa_be_wasm_vmem_addr32(Base, Off, Fx, Mc, Acc) ->
         true -> xa_air_v_op_arg1(Off);
         false -> 0
     end,
-    Ioff = xa_be_wasm_fn_info("__wasm_chk32_off", Mc),
-    Ichk = xa_be_wasm_fn_info("__wasm_chk32", Mc),
+    Noeh = xa_be_wasm_try_noeh_p(Mc),
+    Ioff = case al_truthy(Noeh) of
+        true -> nil;
+        false -> xa_be_wasm_fn_info("__wasm_chk32_off", Mc)
+    end,
+    Ichk = case al_truthy(Noeh) of
+        true -> nil;
+        false -> xa_be_wasm_fn_info("__wasm_chk32", Mc)
+    end,
     case ((not (Ioff =:= nil orelse Ioff =:= [])) andalso (1 =< K) andalso (K =< 4080)) of
         true ->
             R = xa_be_wasm_op(Base, 126, nil, Fx, Mc, Acc),

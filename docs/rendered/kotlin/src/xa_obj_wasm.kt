@@ -1549,8 +1549,12 @@ fun xaObjWasmPpBodyRw(body: Any?, np: Any?, locals: Any?, rv: Any?, trapFn: Any?
             return r
         }
         else -> {
+            val noehTry = trapFn < 0L
+            val tfn = if (noehTry != null) -1L - trapFn else trapFn
             val tail = if (w == 2L) xaObjWasmEnd(xaObjWasmReturn(xaObjWasmEnd(r.first))) else xaObjWasmEnd(r.first)
-            return Pair(xaObjWasmUnreachable(Pair(listOf("call", 16L, trapFn), tail)), Pair(trapFn, r.second))
+            val a1 = Pair(listOf("call", 16L, tfn), tail)
+            val a2 = if (noehTry != null) xaObjWasmReturn(xaBeWasmPushZeroRets(rv, a1)) else xaObjWasmUnreachable(a1)
+            return Pair(a2, Pair(tfn, r.second))
         }
     }
 }

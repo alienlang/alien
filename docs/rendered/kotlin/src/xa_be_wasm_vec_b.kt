@@ -696,13 +696,29 @@ fun xaBeWasmDietStubBody(nm: Any?, mc: Any?): Any? {
         "__wasm_udiv"(
             listOf(
                 null,
-                xaBeWasmAsm(null, lget(1L), op(80L), trapIf("rt_div_zero", mc), lget(0L), lget(1L), op(128L))
+                xaBeWasmAsm(
+                    null,
+                    lget(1L),
+                    op(80L),
+                    trapIfR("rt_div_zero", listOf(126L), mc),
+                    lget(0L),
+                    lget(1L),
+                    op(128L)
+                )
             )
         ),
         "__wasm_urem"(
             listOf(
                 null,
-                xaBeWasmAsm(null, lget(1L), op(80L), trapIf("rt_div_zero", mc), lget(0L), lget(1L), op(130L))
+                xaBeWasmAsm(
+                    null,
+                    lget(1L),
+                    op(80L),
+                    trapIfR("rt_div_zero", listOf(126L), mc),
+                    lget(0L),
+                    lget(1L),
+                    op(130L)
+                )
             )
         ),
         "__wasm_sdiv"(
@@ -712,7 +728,7 @@ fun xaBeWasmDietStubBody(nm: Any?, mc: Any?): Any? {
                     null,
                     lget(1L),
                     op(80L),
-                    trapIf("rt_div_zero", mc),
+                    trapIfR("rt_div_zero", listOf(126L), mc),
                     lget(1L),
                     i64(-1L),
                     op(81L),
@@ -735,7 +751,7 @@ fun xaBeWasmDietStubBody(nm: Any?, mc: Any?): Any? {
                     null,
                     lget(1L),
                     op(80L),
-                    trapIf("rt_div_zero", mc),
+                    trapIfR("rt_div_zero", listOf(126L), mc),
                     lget(1L),
                     i64(-1L),
                     op(81L),
@@ -786,7 +802,7 @@ fun xaBeWasmDietStubBody(nm: Any?, mc: Any?): Any? {
                     lget(2L),
                     gget(xaBeWasmGMemlim()),
                     op(86L),
-                    trapIf("rt_wasm_oob_trap", mc),
+                    trapIfR("rt_wasm_oob_trap", null, mc),
                     gget(xaBeWasmGMemlim()),
                     lget(2L),
                     op(125L),
@@ -795,13 +811,13 @@ fun xaBeWasmDietStubBody(nm: Any?, mc: Any?): Any? {
                     i64(4096L),
                     op(125L),
                     op(84L),
-                    trapIf("rt_wasm_oob_trap", mc),
+                    trapIfR("rt_wasm_oob_trap", null, mc),
                     lget(1L),
                     i64(4096L),
                     op(125L),
                     lget(3L),
                     op(86L),
-                    trapIf("rt_wasm_oob_trap", mc),
+                    trapIfR("rt_wasm_oob_trap", null, mc),
                     lget(0L),
                     op(167L),
                     lget(1L),
@@ -825,7 +841,7 @@ fun xaBeWasmDietStubBody(nm: Any?, mc: Any?): Any? {
                     lget(2L),
                     gget(xaBeWasmGMemlim()),
                     op(86L),
-                    trapIf("rt_wasm_oob_trap", mc),
+                    trapIfR("rt_wasm_oob_trap", null, mc),
                     lget(0L),
                     i64(4096L),
                     op(125L),
@@ -833,7 +849,7 @@ fun xaBeWasmDietStubBody(nm: Any?, mc: Any?): Any? {
                     lget(2L),
                     op(125L),
                     op(86L),
-                    trapIf("rt_wasm_oob_trap", mc),
+                    trapIfR("rt_wasm_oob_trap", null, mc),
                     lget(0L),
                     op(167L),
                     lget(1L),
@@ -856,7 +872,7 @@ fun xaBeWasmDietStubBody(nm: Any?, mc: Any?): Any? {
                     i64(16L),
                     op(125L),
                     op(86L),
-                    trapIf("rt_wasm_oob_trap", mc),
+                    trapIfR("rt_wasm_oob_trap", listOf(127L), mc),
                     lget(0L),
                     op(167L)
                 )
@@ -874,7 +890,7 @@ fun xaBeWasmDietStubBody(nm: Any?, mc: Any?): Any? {
                     i64(16L),
                     op(125L),
                     op(86L),
-                    trapIf("rt_wasm_oob_trap", mc),
+                    trapIfR("rt_wasm_oob_trap", listOf(127L), mc),
                     lget(0L),
                     op(167L)
                 )
@@ -946,7 +962,11 @@ fun xaBeWasmDivremDiet(ins: Any?, kind: Any?, fx: Any?, mc: Any?, acc: Any?): An
         stubInfo != null -> {
             val r1 = xaBeWasmOp(bop, 126L, null, fx, r0.second, a0)
             val a1 = xaBeWasmDivremNorm(unsigned, dt, zm, r1.first)
-            return Pair(xaBeWasmSet(xaAirVDstName(d), 126L, fx, xaBeWasmWrap(dt, xaObjWasmCall(nth(0L, stubInfo), a1))), r1.second)
+            return Pair(xaBeWasmTryChk(
+                fx,
+                r1.second,
+                xaBeWasmSet(xaAirVDstName(d), 126L, fx, xaBeWasmWrap(dt, xaObjWasmCall(nth(0L, stubInfo), a1)))
+            ), r1.second)
         }
         else -> {
             return xaBeWasmDivremFallback(ins, kind, fx, mc, acc)
@@ -1370,8 +1390,9 @@ fun xaBeWasmVpairPlan(blks: Any?, nb: Any?, lvt: Any?, valtbl: Any?, uses: Any?,
 // Check a 32-byte vector access span `[base + off, base + off + 32)` once, folding `1..4080` into memarg offsets.
 private fun xaBeWasmVmemAddr32(base: Any?, off: Any?, fx: Any?, mc: Any?, acc: Any?): Any? {
     val k = if (xaAirVOpTag(off) == "imm-i") xaAirVOpArg1(off) else 0L
-    val ioff = xaBeWasmFnInfo("__wasm_chk32_off", mc)
-    val ichk = xaBeWasmFnInfo("__wasm_chk32", mc)
+    val noeh = xaBeWasmTryNoehP(mc)
+    val ioff = if (noeh != null) null else xaBeWasmFnInfo("__wasm_chk32_off", mc)
+    val ichk = if (noeh != null) null else xaBeWasmFnInfo("__wasm_chk32", mc)
     if (ioff != null && 1L <= k && k <= 4080L) {
         val r = xaBeWasmOp(base, 126L, null, fx, mc, acc)
         return listOf(xaObjWasmCall(nth(0L, ioff), xaObjWasmI64Const(4096L - k, r.first)), r.second, k)

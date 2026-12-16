@@ -639,8 +639,18 @@ func xaBeWasmDietStubBody(_ nm: Any?, _ mc: Any?) -> Any? {
         "__wasm_vec_wr"(xaBeWasmVecWrBody(mc)),
         "__wasm_shl3_ovf"(xaBeWasmShl3ChkBody(82)),
         "__wasm_shl3_ok"(xaBeWasmShl3ChkBody(81)),
-        "__wasm_udiv"([nil, xaBeWasmAsm(nil, lget(1), op(80), trapIf("rt_div_zero", mc), lget(0), lget(1), op(128))]),
-        "__wasm_urem"([nil, xaBeWasmAsm(nil, lget(1), op(80), trapIf("rt_div_zero", mc), lget(0), lget(1), op(130))]),
+        "__wasm_udiv"(
+            [
+                nil,
+                xaBeWasmAsm(nil, lget(1), op(80), trapIfR("rt_div_zero", [126], mc), lget(0), lget(1), op(128))
+            ]
+        ),
+        "__wasm_urem"(
+            [
+                nil,
+                xaBeWasmAsm(nil, lget(1), op(80), trapIfR("rt_div_zero", [126], mc), lget(0), lget(1), op(130))
+            ]
+        ),
         "__wasm_sdiv"(
             [
                 nil,
@@ -648,7 +658,7 @@ func xaBeWasmDietStubBody(_ nm: Any?, _ mc: Any?) -> Any? {
                     nil,
                     lget(1),
                     op(80),
-                    trapIf("rt_div_zero", mc),
+                    trapIfR("rt_div_zero", [126], mc),
                     lget(1),
                     i64(-1),
                     op(81),
@@ -671,7 +681,7 @@ func xaBeWasmDietStubBody(_ nm: Any?, _ mc: Any?) -> Any? {
                     nil,
                     lget(1),
                     op(80),
-                    trapIf("rt_div_zero", mc),
+                    trapIfR("rt_div_zero", [126], mc),
                     lget(1),
                     i64(-1),
                     op(81),
@@ -722,7 +732,7 @@ func xaBeWasmDietStubBody(_ nm: Any?, _ mc: Any?) -> Any? {
                     lget(2),
                     gget(xaBeWasmGMemlim()),
                     op(86),
-                    trapIf("rt_wasm_oob_trap", mc),
+                    trapIfR("rt_wasm_oob_trap", nil, mc),
                     gget(xaBeWasmGMemlim()),
                     lget(2),
                     op(125),
@@ -731,13 +741,13 @@ func xaBeWasmDietStubBody(_ nm: Any?, _ mc: Any?) -> Any? {
                     i64(4096),
                     op(125),
                     op(84),
-                    trapIf("rt_wasm_oob_trap", mc),
+                    trapIfR("rt_wasm_oob_trap", nil, mc),
                     lget(1),
                     i64(4096),
                     op(125),
                     lget(3),
                     op(86),
-                    trapIf("rt_wasm_oob_trap", mc),
+                    trapIfR("rt_wasm_oob_trap", nil, mc),
                     lget(0),
                     op(167),
                     lget(1),
@@ -761,7 +771,7 @@ func xaBeWasmDietStubBody(_ nm: Any?, _ mc: Any?) -> Any? {
                     lget(2),
                     gget(xaBeWasmGMemlim()),
                     op(86),
-                    trapIf("rt_wasm_oob_trap", mc),
+                    trapIfR("rt_wasm_oob_trap", nil, mc),
                     lget(0),
                     i64(4096),
                     op(125),
@@ -769,7 +779,7 @@ func xaBeWasmDietStubBody(_ nm: Any?, _ mc: Any?) -> Any? {
                     lget(2),
                     op(125),
                     op(86),
-                    trapIf("rt_wasm_oob_trap", mc),
+                    trapIfR("rt_wasm_oob_trap", nil, mc),
                     lget(0),
                     op(167),
                     lget(1),
@@ -792,7 +802,7 @@ func xaBeWasmDietStubBody(_ nm: Any?, _ mc: Any?) -> Any? {
                     i64(16),
                     op(125),
                     op(86),
-                    trapIf("rt_wasm_oob_trap", mc),
+                    trapIfR("rt_wasm_oob_trap", [127], mc),
                     lget(0),
                     op(167)
                 )
@@ -810,7 +820,7 @@ func xaBeWasmDietStubBody(_ nm: Any?, _ mc: Any?) -> Any? {
                     i64(16),
                     op(125),
                     op(86),
-                    trapIf("rt_wasm_oob_trap", mc),
+                    trapIfR("rt_wasm_oob_trap", [127], mc),
                     lget(0),
                     op(167)
                 )
@@ -866,7 +876,11 @@ func xaBeWasmDivremDiet(_ ins: Any?, _ kind: Any?, _ fx: Any?, _ mc: Any?, _ acc
     } else if stubInfo != nil {
         let r1 = xaBeWasmOp(bop, 126, nil, fx, r0.1, a0)
         let a1 = xaBeWasmDivremNorm(unsigned, dt, zm, r1.0)
-        return (xaBeWasmSet(xaAirVDstName(d), 126, fx, xaBeWasmWrap(dt, xaObjWasmCall(nth(0, stubInfo), a1))), r1.1)
+        return (xaBeWasmTryChk(
+            fx,
+            r1.1,
+            xaBeWasmSet(xaAirVDstName(d), 126, fx, xaBeWasmWrap(dt, xaObjWasmCall(nth(0, stubInfo), a1)))
+        ), r1.1)
     } else {
         return xaBeWasmDivremFallback(ins, kind, fx, mc, acc)
     }
@@ -1239,8 +1253,9 @@ func xaBeWasmVpairPlan(_ blks: Any?, _ nb: Any?, _ lvt: Any?, _ valtbl: Any?, _ 
 /// Check a 32-byte vector access span `[base + off, base + off + 32)` once, folding `1..4080` into memarg offsets.
 private func xaBeWasmVmemAddr32(_ base: Any?, _ off: Any?, _ fx: Any?, _ mc: Any?, _ acc: Any?) -> Any? {
     let k = (xaAirVOpTag(off) == "imm-i" ? xaAirVOpArg1(off) : 0)
-    let ioff = xaBeWasmFnInfo("__wasm_chk32_off", mc)
-    let ichk = xaBeWasmFnInfo("__wasm_chk32", mc)
+    let noeh = xaBeWasmTryNoehP(mc)
+    let ioff = (noeh != nil ? nil : xaBeWasmFnInfo("__wasm_chk32_off", mc))
+    let ichk = (noeh != nil ? nil : xaBeWasmFnInfo("__wasm_chk32", mc))
     if (ioff != nil && 1 <= k && k <= 4080) {
         let r = xaBeWasmOp(base, 126, nil, fx, mc, acc)
         return [xaObjWasmCall(nth(0, ioff), xaObjWasmI64Const(4096 - k, r.0)), r.1, k]

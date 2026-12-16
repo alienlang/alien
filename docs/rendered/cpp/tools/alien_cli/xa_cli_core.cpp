@@ -2529,8 +2529,8 @@ template <typename A = AlVal>
 /// Print the opt-in freestanding wasm32 flags of the Target & Output help section (all off by default).
 // effects: !io
 [[nodiscard]] int64_t xac_print_help_wasm() {
-  (void)(al_print("  --wasm-no-eh              wasm32: emit no exception handling (no tag section, try or throw; errors trap)"));
-  (void)(al_print("                            a host exception thrown out of an extern-c import needs alien_wasm_reset()"));
+  (void)(al_print("  --wasm-no-eh              wasm32: no-EH error-flag unwinding (zero EH opcodes; catchable xa-try, traps"));
+  (void)(al_print("                            on uncaught errors); host exceptions from extern-c need alien_wasm_reset()"));
   (void)(al_print("                            from top level before the instance is reused"));
   (void)(al_print("  --wasm-no-simd            wasm32: emit no v128 (runtime copies lowered to i64; loops stay scalar)"));
   (void)(al_print("  --wasm-no-tail-call       wasm32: emit call + return instead of return_call / return_call_indirect"));

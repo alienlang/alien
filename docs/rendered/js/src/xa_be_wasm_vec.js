@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 202 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 204 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -871,11 +871,7 @@ function xaBeWasmLayoutDataShaken(preRecs, nimp, exportFidxs, bcloRefs, mc3) {
   const tailRev = xaBeWasmBuildTailRev(mod, refFinal);
   const rtdata = xaBeWasmFlattenLiveBlks(rtBlks, refFinal, null);
   const rawKept = xaBeWasmFlattenLiveBlks(rawBlks, refFinal, null);
-  const ownKept = (
-    (al_truthy((mc3b.get("mcu-nogc") ?? null)) || al_truthy(xaBeWasmO(mc3b, "compact")))
-      ? xaBeWasmShakeOwnData(owndata, refFinal, pairp((mc3b.get("thunk-ord") ?? null)), null)
-      : owndata
-  );
+  const ownKept = xaBeWasmShakeOwnData(owndata, refFinal, pairp((mc3b.get("thunk-ord") ?? null)), al_or((mc3b.get("mcu-nogc") ?? null), () => xaBeWasmO(mc3b, "compact")), null);
   const udata = (() => {
     const __th_1 = d7;
     const __th_2 = xaEmitDataStrs(nth(2n, jf), mod, __th_1);
@@ -1199,6 +1195,7 @@ function xaBeWasmCapsRtName(nm, m) {
         al_equal(nm, "rt_b_sym") ||
         al_equal(nm, "rt_str_range_to_sym") ||
         al_equal(nm, "rt_b_slice_to_symbol") ||
+        al_equal(nm, "rt_b_xa_try") ||
         al_truthy(xaBeWasmStrHasP(nm, "parse_lisp")) ||
         al_equal(nm, "rt_b_format_program") ||
         al_truthy(xaBeWasmStrHasP(nm, "wire_dec")))
@@ -1277,15 +1274,17 @@ function xaBeWasmCapsRtName(nm, m) {
     const m12 = (
       (al_truthy(xaBeWasmStrHasP(nm, "_vec")) ||
         al_truthy(xaBeWasmStrHasP(nm, "vecx")) ||
+        al_equal(nm, "rt_b_xa_try") ||
         al_truthy(xaBeWasmStrHasP(nm, "parse_lisp")) ||
         al_truthy(xaBeWasmStrHasP(nm, "wire_dec")))
         ? mapPut(m11, "has-vec", true)
         : m11
     );
+    const m12a = (al_equal(nm, "rt_b_xa_try") ? mapPut(m12, "uses-try", true) : m12);
     const m12b = (
       (al_equal(nm, "rt_b_spawn") || al_equal(nm, "rt_b_self") || al_equal(nm, "rt_b_make_pid"))
-        ? mapPut(m12, "has-pid", true)
-        : m12
+        ? mapPut(m12a, "has-pid", true)
+        : m12a
     );
     const m13 = (al_truthy(xaBeWasmStrHasP(nm, "wire_dec")) ? xaBeWasmCapsAllSubtypes(m12b) : m12b);
     if ((al_truthy(xaBeWasmStrHasP(nm, "big")) ||
@@ -1766,7 +1765,7 @@ function xaBeWasmBuildPromoPlan(recs, mc) {
     return mc;
   } else {
     const cntM = xaBeWasmPromoScanRecs(recs, new Map());
-    const gbase = al_wrap(((al_truthy(xaBeWasmHasTgP(mc)) ? 30n : 28n) + (al_truthy(xaBeWasmHasImpP(mc)) ? 6n : 0n)));
+    const gbase = al_wrap(((al_truthy(xaBeWasmHasTgP(mc)) ? 30n : 28n) + (al_truthy(xaBeWasmHasImpP(mc)) ? 1n : 0n)));
     const hasT = (() => {
       const c = (cntM.get("rt_val_t") ?? null);
       return (al_bool((!(c === null))) && al_bool((c >= 2n)));
@@ -4318,33 +4317,51 @@ function xaBeWasmGenExportLeaf(csym, pvts, rvt, ps, wle, ret, mc) {
 
 /** Drop unreferenced large static buffers (`rt_wasm_crc32c_tab` 4 KiB, `rt_wasm_tail_argv` 8 KiB, `rt_wasm_msg_i64ovf`) from `owndata`. */
 // local
-function xaBeWasmShakeOwnData(xs, refFinal, hasThunks, acc) {
+function xaBeWasmShakeOwnData(xs, refFinal, hasThunks, dietP, acc) {
   if ((xs === null)) {
     return reverse(acc);
   } else {
     const x = head(xs);
-    if ((pairp(x) &&
+    if ((al_truthy(dietP) &&
+      pairp(x) &&
       (head(x) === 0n) &&
       al_equal(nth(1n, x), "rt_wasm_crc32c_tab") &&
       (!refFinal.has("rt_wasm_crc32c_tab")) &&
       pairp(tail(xs)))) {
-      return xaBeWasmShakeOwnData(tail(tail(xs)), refFinal, hasThunks, acc);
-    } else if ((pairp(x) &&
+      return xaBeWasmShakeOwnData(tail(tail(xs)), refFinal, hasThunks, dietP, acc);
+    } else if ((al_truthy(dietP) &&
+      pairp(x) &&
       (head(x) === 0n) &&
       al_equal(nth(1n, x), "rt_wasm_tail_argv") &&
       (!al_truthy(hasThunks)) &&
       (!refFinal.has("rt_wasm_tail_argv")) &&
       pairp(tail(xs)))) {
-      return xaBeWasmShakeOwnData(tail(tail(xs)), refFinal, hasThunks, acc);
-    } else if ((pairp(x) &&
+      return xaBeWasmShakeOwnData(tail(tail(xs)), refFinal, hasThunks, dietP, acc);
+    } else if ((al_truthy(dietP) &&
+      pairp(x) &&
       (head(x) === 0n) &&
       al_equal(nth(1n, x), "rt_wasm_msg_i64ovf") &&
       (!refFinal.has("rt_wasm_msg_i64ovf")) &&
       pairp(tail(xs)) &&
       pairp(tail(tail(xs))))) {
-      return xaBeWasmShakeOwnData(tail(tail(tail(xs))), refFinal, hasThunks, acc);
+      return xaBeWasmShakeOwnData(tail(tail(tail(xs))), refFinal, hasThunks, dietP, acc);
+    } else if ((pairp(x) &&
+      (head(x) === 0n) &&
+      al_equal(nth(1n, x), "rt_wasm_try_syms") &&
+      (!refFinal.has("rt_wasm_try_syms")) &&
+      pairp(tail(xs)) &&
+      pairp(tail(tail(xs))))) {
+      return xaBeWasmShakeOwnData(tail(tail(tail(xs))), refFinal, hasThunks, dietP, acc);
+    } else if ((pairp(x) &&
+      (head(x) === 0n) &&
+      (al_equal(nth(1n, x), "rt_wasm_ok") ||
+        al_equal(nth(1n, x), "rt_wasm_err") ||
+        al_equal(nth(1n, x), "rt_wasm_msg_bad_try")) &&
+      (!(refFinal.has(nth(1n, x)))) &&
+      pairp(tail(xs)))) {
+      return xaBeWasmShakeOwnData(tail(tail(xs)), refFinal, hasThunks, dietP, acc);
     } else {
-      return xaBeWasmShakeOwnData(tail(xs), refFinal, hasThunks, cons(x, acc));
+      return xaBeWasmShakeOwnData(tail(xs), refFinal, hasThunks, dietP, cons(x, acc));
     }
   }
 }
@@ -4410,6 +4427,103 @@ function xaBeWasmSaveState(sv, mc, acc) {
       lset(al_wrap((sv + 5n)))
     );
   }
+}
+
+/**
+ * Body of rt_wasm_host_return(target_rec: i64): cold recovery when a host import returns with `$act != 2` or
+ * `$imp_rec != target_rec` (a re-entered export trapped or unwound through a nested host JS exception). Walks the
+ * `$imp_rec` chain to the outermost abandoned record above `target_rec`, restores its saved state, poisons busy
+ * handles, and sets `$act = 1`.
+ */
+function xaBeWasmHostReturnBody(mc) {
+  const tgP = xaBeWasmHasTgP(mc);
+  const tryP = xaBeWasmUsesTryP(mc);
+  const scr56 = (xaBeWasmScratch(mc) + 56n);
+  const scr60 = (xaBeWasmScratch(mc) + 60n);
+  const scr72 = (xaBeWasmScratch(mc) + 72n);
+  return xaBeWasmAsm(
+    null,
+    callFn("rt_wasm_sync_memlim", mc),
+    gget(xaBeWasmGImpRec()),
+    ltee(3n),
+    i64(0n),
+    op(82n),
+    lget(3n),
+    lget(0n),
+    op(82n),
+    op(113n),
+    if_(64n),
+    xaObjWasmBlock(64n),
+    xaObjWasmLoop(64n),
+    lget(3n),
+    op(167n),
+    mem(41n, 3n, 0n),
+    ltee(4n),
+    lget(0n),
+    op(81n),
+    lget(4n),
+    op(80n),
+    op(114n),
+    xaObjWasmBrIf(1n),
+    lget(4n),
+    lset(3n),
+    br(0n),
+    end(),
+    end(),
+    lget(3n),
+    gset(xaBeWasmGImpRec()),
+    xaBeWasmRestoreImpRecAt(1n, 2n, mc),
+    xaBeWasmPoisonBusyHandles(mc),
+    xaBeWasmAccAppend(
+      (
+        al_truthy(tryP)
+          ? xaBeWasmAsm(
+            null,
+            i32(scr56),
+            lget(1n),
+            mem(40n, 2n, 40n),
+            mem(54n, 2n, 0n),
+            i32(scr60),
+            lget(1n),
+            mem(40n, 2n, 44n),
+            mem(54n, 2n, 0n),
+            i32(scr72),
+            lget(1n),
+            mem(41n, 3n, 64n),
+            mem(55n, 3n, 0n)
+          )
+          : null
+      )
+    ),
+    xaBeWasmAccAppend(
+      (
+        al_truthy(tgP)
+          ? xaBeWasmAsm(
+            null,
+            lget(1n),
+            mem(41n, 3n, 48n),
+            gset(xaBeWasmGTgSsp()),
+            lget(1n),
+            mem(41n, 3n, 56n),
+            gset(xaBeWasmGTgState())
+          )
+          : null
+      )
+    ),
+    lget(1n),
+    mem(41n, 3n, 0n),
+    gset(xaBeWasmGImpRec()),
+    lget(1n),
+    op(173n),
+    i64(xaBeWasmHostRecSize()),
+    op(124n),
+    gset(xaBeWasmGSsp()),
+    else_(),
+    xaBeWasmPoisonBusyHandles(mc),
+    end(),
+    i32(1n),
+    gset(xaBeWasmGAct())
+  );
 }
 
 /** True when `cn` is a Wasm-owned compact-TC-safe runtime GC helper allowed to receive `tc` (`(tc-load base)`). */
@@ -4751,8 +4865,11 @@ function xaBeWasmRtNogrowP(nm) {
               (
                 al_equal(nm, "rt_wasm_stack_trap") ||
                 (
-                  al_equal(nm, "rt_w1d_vec_writable") ||
-                  (al_equal(nm, "rt_w1d_in_nursery") || al_equal(nm, "rt_w1d_hash_seed"))
+                  al_equal(nm, "rt_wasm_bad_try_trap") ||
+                  (
+                    al_equal(nm, "rt_w1d_vec_writable") ||
+                    (al_equal(nm, "rt_w1d_in_nursery") || al_equal(nm, "rt_w1d_hash_seed"))
+                  )
                 )
               )
             )
@@ -4850,5 +4967,26 @@ function xaBeWasmNogrowSet(fns) {
   const known = xaBeWasmFnNameSet(fns, new Map());
   const sm = xaBeWasmGrowSummaries(fns, known, null, new Map());
   return xaBeWasmGcComplement(fns, xaBeWasmGcClose(head(sm), tail(sm), new Map()), new Map());
+}
+
+/**
+ * Compact Wasm32 `rt_b_error`, `rt_wasm_error_str`, and outlined guard helpers (parsed via `xa-std-parse-lisp`
+ * for 0 B quote-init `.text` overhead; includes untruncated `xa-try` error stashing when `try-p`).
+ */
+function xaBeWasmDietErrorRoutines(tryP, arenaP) {
+  return xaAppendFast(
+    (al_truthy(tryP) ? xaBeWasmDietTryStashRoutines(arenaP) : null),
+    xaStdParseLisp(
+      ("(routine \"rt_wasm_error_str\" ((msg val)) -> () (attrs noguard noreturn)" + (
+        al_truthy(tryP)
+          ? " (if (!= (call \"rt_try_stash_str\" msg) 0) (progn (sys-void exit_group 1) (ret)))"
+          : ""
+      ) + " (call-void \"rt_restore_heap_regs\") (call-void \"rt_write_cstr\" 2 (data \"rt_d_err_pfx\")) (call-void \"rt_write_cstr\" 2 msg) (call-void \"rt_fatal_nl\" msg) (sys-void exit_group 1) (ret)) (routine \"rt_err_val\" ((a val)) -> () (attrs noguard noreturn) (call-void \"rt_restore_heap_regs\") (let ((s val (if (== (and (val->i64 a) 7) 2) a (call \"rt_b_format_sexp\" a))))" + (
+        al_truthy(tryP)
+          ? " (if (!= (call \"rt_try_stash_str\" s) 0) (progn (sys-void exit_group 1) (ret)))"
+          : ""
+      ) + " (call-void \"rt_write_cstr\" 2 (data \"rt_d_err_pfx\")) (call-void \"rt_write_cstr\" 2 s)) (call-void \"rt_write_cstr\" -3 (data \"rt_d_nl\")) (sys-void exit_group 1) (ret)) (routine \"rt_b_error\" ((argc i64) (argv ptr)) -> () (attrs noguard noreturn)" + (al_truthy(tryP) ? " (if (== argc 1) (tailcall \"rt_err_val\" (load val argv 0)))" : "") + " (let ((av i64 (ptr->i64 argv)) (i i64 0)) (call-void \"rt_restore_heap_regs\") (call-void \"rt_write_cstr\" 2 (data \"rt_d_err_pfx\")) (if (<= argc 0) (call-void \"rt_write_cstr\" 2 (data \"rt_d_msg_error\"))) (while (< i argc) (if (> i 0) (call-void \"rt_write_cstr\" 2 (data \"rt_d_sp\"))) (let* ((a val (loadx val (i64->ptr av) i 8 0)) (s val (if (== (and (val->i64 a) 7) 2) a (call \"rt_b_format_sexp\" a)))) (call-void \"rt_write_cstr\" 2 s)) (set! i (+ i 1)))" + (al_truthy(tryP) ? " (call-void \"rt_try_stash_argv\" argc av)" : "") + " (call-void \"rt_write_cstr\" -3 (data \"rt_d_nl\")) (sys-void exit_group 1) (ret))) (routine \"rt_wasm_chk_tag2\" ((v val)) -> () (attrs noguard) (if (!= (and (val->i64 v) 7) 2) (call-void \"rt_err_type\")) (ret)) (routine \"rt_wasm_chk_pair\" ((v val)) -> () (attrs noguard) (if (!= (and (val->i64 v) 7) 1) (call-void \"rt_err_pair\")) (ret)) (routine \"rt_wasm_chk_sub\" ((v val) (sub i64)) -> () (attrs noguard) (let ((w i64 (val->i64 v))) (if (or (!= (and w 7) 5) (!= (and (load i64 (i64->ptr (- w 5)) 0) 248) sub)) (call-void \"rt_err_type\"))) (ret)) (routine \"rt_wasm_vref0\" ((v val)) -> (val) (attrs noguard) (let ((p ptr (i64->ptr (- (val->i64 v) 5)))) (if (== (and (load i64 p 0) 248) 104) (ret (load val p 16)) (ret (load val p 8))))) (routine \"rt_wasm_vref1\" ((v val)) -> (val) (attrs noguard) (tailcall \"rt_b_vec_ref\" v (i64->val 8))) (routine \"rt_wasm_match_adt2\" ((v val) (vlen val) (t0 i64) (t1 i64) (ma val) (mf val)) -> (i64) (attrs noguard) (let ((lf i64 (val->i64 vlen))) (if (< lf 8) (call-void \"rt_wasm_error_str\" mf)) (let ((tg i64 (val->i64 (call \"rt_wasm_vref0\" v)))) (if (== tg t0) (progn (if (!= lf 16) (call-void \"rt_wasm_error_str\" ma)) (ret 1))) (if (== tg t1) (progn (if (!= lf 16) (call-void \"rt_wasm_error_str\" ma)) (ret 0))) (call-void \"rt_wasm_error_str\" mf) (ret 0)))) (routine \"rt_wasm_chk_i64\" ((v val)) -> () (attrs noguard) (if (!= (and (val->i64 v) 7) 0) (call-void \"rt_err_i64_val\" v)) (ret)) (routine \"rt_wasm_chk_int\" ((v val)) -> () (attrs noguard) (if (!= (and (val->i64 v) 7) 0) (call-void \"rt_err_not_num\")) (ret)) (routine \"rt_wasm_chk_tag_msg\" ((v val) (tg i64) (msg val)) -> () (attrs noguard) (if (!= (and (val->i64 v) 7) tg) (call-void \"rt_wasm_error_str\" msg)) (ret)) (routine \"rt_wasm_chk_struct\" ((v val) (len_fx i64) (sym val)) -> () (attrs noguard) (let ((w i64 (val->i64 v))) (if (and (== (and w 7) 5) (== (and (load i64 (i64->ptr (- w 5)) 0) 248) 104) (== (shl (load i64 (i64->ptr (- w 5)) 8) 3) len_fx) (== (val->i64 (load val (i64->ptr (- w 5)) 16)) (val->i64 sym))) (ret)) (call-void \"rt_wasm_error_str\" (data \"rt_d_msg_type\")) (ret))) (routine \"rt_wasm_chk_adt\" ((v val) (lo_w i64) (hi_w i64)) -> (i64) (attrs noguard) (let ((w i64 (val->i64 v))) (if (and (== (and w 7) 5) (== (and (load i64 (i64->ptr (- w 5)) 0) 248) 104)) (let ((lfx i64 (shl (load i64 (i64->ptr (- w 5)) 8) 3))) (if (>= lfx 8) (let ((t0 i64 (val->i64 (load val (i64->ptr (- w 5)) 16)))) (if (and (== (and t0 7) 0) (>= t0 lo_w) (< t0 hi_w)) (ret lfx)))))) (call-void \"rt_wasm_error_str\" (data \"rt_d_msg_type\")) (ret 0))) (routine \"rt_wasm_f64_from_num\" ((x val)) -> (val) (attrs noguard) (let* ((w i64 (val->i64 x)) (tg i64 (and w 7))) (if (== tg 0) (tailcall \"rt_f64_box\" (i64->f64 (sar w 3)))) (if (== tg 5) (progn (if (!= (and (load i64 (i64->ptr (- w 5)) 0) 248) 216) (progn (call-void \"rt_err_not_num\") (ret (nil)))) (ret x))) (if (== tg 6) (let ((f f64 (call \"rt_f64_unbox\" x))) (tailcall \"rt_f64_box\" f))) (call-void \"rt_err_not_num\") (ret (nil)))) (routine \"rt_b_error_str\" ((msg val)) -> () (attrs noguard noreturn) (if (== (and (val->i64 msg) 7) 2) (tailcall \"rt_wasm_error_str\" msg)) (tailcall \"rt_wasm_error_str\" (data \"rt_d_msg_error\"))) (routine \"rt_err_vsz\" ((mx i64)) -> () (attrs noguard noreturn) (call-void \"rt_restore_heap_regs\") (if (not (or (== mx 33554432) (== mx 134217724) (== mx 268435456))) (tailcall \"rt_prim_oob\")) (call-void \"rt_write_cstr\" 2 (data \"rt_d_err_pfx\")) (call-void \"rt_write_cstr\" 2 (data \"rt_d_ef_vsz1\")) (let ((buf ptr (alloca 16)) (idx i64 16) (u i64 mx)) (while (!= u 0) (set! idx (- idx 1)) (store i8 buf idx (trunc i8 (+ (urem u 10) 48))) (set! u (udiv u 10))) (call-void \"rt_write_all\" 2 (+ (ptr->i64 buf) idx) (- 16 idx))) (call-void \"rt_write_cstr\" 2 (data \"rt_d_ef_vsz2\")) (sys-void exit_group 1) (ret))")
+    )
+  );
 }
 

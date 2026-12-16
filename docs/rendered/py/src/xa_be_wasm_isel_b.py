@@ -48,12 +48,15 @@ def xa_be_wasm_outlined_frame_p(fx, mc):
     return (
         al_bool((not al_truthy(fx.get("has-hnd")))) and
         (
-            al_bool((not (xa_be_wasm_fn_info("__wasm_epi", mc) is None))) and
+            al_bool((not al_truthy(xa_be_wasm_try_noeh_p(mc)))) and
             (
-                al_bool((not (xa_be_wasm_fn_info("__wasm_epi1", mc) is None))) and
+                al_bool((not (xa_be_wasm_fn_info("__wasm_epi", mc) is None))) and
                 (
-                    al_bool((not (xa_be_wasm_fn_info(("__wasm_pro_ng" if al_truthy(ng) else "__wasm_pro"), mc) is None))) and
-                    al_bool((not (xa_be_wasm_fn_info(("__wasm_pro0_ng" if al_truthy(ng) else "__wasm_pro0"), mc) is None)))
+                    al_bool((not (xa_be_wasm_fn_info("__wasm_epi1", mc) is None))) and
+                    (
+                        al_bool((not (xa_be_wasm_fn_info(("__wasm_pro_ng" if al_truthy(ng) else "__wasm_pro"), mc) is None))) and
+                        al_bool((not (xa_be_wasm_fn_info(("__wasm_pro0_ng" if al_truthy(ng) else "__wasm_pro0"), mc) is None)))
+                    )
                 )
             )
         )
@@ -361,7 +364,33 @@ def xa_be_wasm_pro(fx, mc, acc):
         tot = al_wrap((al_wrap((8 * al_wrap((n + 2)))) + rb))
         ng = fx.get("noguard")
         out_p = xa_be_wasm_outlined_frame_p(fx, mc)
-        if (al_truthy(out_p) and al_num_eq(n, 0) and al_num_eq(rb, 0)):
+        if ((not al_truthy(out_p)) and al_truthy(fx.get("ssp-only"))):
+            ta = fx.get("ta")
+            nat = (384 if al_truthy(fx.get("ssp384")) else fx.get("nat"))
+            lim = (xa_be_wasm_shadow_lo_mc(mc) if al_truthy(ng) else xa_be_wasm_shadow_soft_mc(mc))
+            err = xa_be_wasm_fidx(("rt_wasm_stack_trap" if al_truthy(ng) else "rt_sb_stack_err"), mc)
+            return xa_be_wasm_asm(
+                acc,
+                gget(xa_be_wasm_g_ssp()),
+                i64(nat),
+                op(125),
+                ltee(ta),
+                i64(lim),
+                op(83),
+                if_(64),
+                call(err),
+                xa_be_wasm_acc_append(
+                    (
+                        xa_obj_wasm_return(xa_be_wasm_push_zero_rets(fx.get("res"), None))
+                        if al_truthy(xa_be_wasm_try_noeh_p(mc))
+                        else xa_obj_wasm_unreachable(None)
+                    )
+                ),
+                end(),
+                lget(ta),
+                gset(xa_be_wasm_g_ssp())
+            )
+        elif (al_truthy(out_p) and al_num_eq(n, 0) and al_num_eq(rb, 0)):
             _chk = (True if al_num_eq(tot, 16) else raise_err("xa-be-wasm: __wasm_pro0 requires tot == 16"))
             return xa_obj_wasm_call(
                 nth(0, xa_be_wasm_fn_info(("__wasm_pro0_ng" if al_truthy(ng) else "__wasm_pro0"), mc)),
@@ -399,7 +428,13 @@ def xa_be_wasm_pro(fx, mc, acc):
                 op(83),
                 if_(64),
                 call(err),
-                unreach(),
+                xa_be_wasm_acc_append(
+                    (
+                        xa_obj_wasm_return(xa_be_wasm_push_zero_rets(fx.get("res"), None))
+                        if al_truthy(xa_be_wasm_try_noeh_p(mc))
+                        else xa_obj_wasm_unreachable(None)
+                    )
+                ),
                 end(),
                 lget(ta),
                 op(167),
@@ -763,8 +798,11 @@ def xa_be_wasm_guard_ret(tg, pvt, fx, mc, acc):
                         lambda __th_2:
                             (
                                 lambda __th_3:
-                                    xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_wasm_retguard", mc)), __th_3)
-                            )(xa_obj_wasm_i64_const(tg, __th_2))
+                                    (
+                                        lambda __th_4:
+                                            xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_wasm_retguard", mc)), __th_4)
+                                    )(xa_obj_wasm_i64_const(tg, __th_3))
+                            )(xa_be_wasm_try_chk(fx, mc, __th_2))
                     )(xa_be_wasm_conv(pvt, 126, __th_1))
             )(acc)
         )
@@ -822,7 +860,7 @@ def xa_be_wasm_emit_tailcall_clo(tm, fx, mc, acc):
                 lset(ti2),
                 op(26),
                 op(26),
-                op(26),
+                lset(ta),
                 xa_be_wasm_epi(fx, tail(r2)),
                 gget(xa_be_wasm_g_tg_ssp()),
                 gget(xa_be_wasm_g_ssp()),
@@ -887,29 +925,36 @@ def xa_be_wasm_lower_term(tm, bi, fx, mc, acc):
             targs = tail(args)
             if al_num_eq(xa_list_len(targs), 1):
                 r = xa_be_wasm_ops(targs, [126], fx, mc, acc)
+                a1 = xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_err_val", tail(r))), head(r))
                 return cons(
-                    xa_obj_wasm_unreachable(xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_err_val", tail(r))), head(r))),
+                    (
+                        xa_be_wasm_try_ret(fx, tail(r), a1)
+                        if al_truthy(xa_be_wasm_try_noeh_p(tail(r)))
+                        else xa_obj_wasm_unreachable(a1)
+                    ),
                     tail(r)
                 )
             else:
                 r = xa_be_wasm_stage(targs, 0, fx, mc, acc)
+                a1 = (
+                    lambda __th_1:
+                        (
+                            lambda __th_2:
+                                (
+                                    lambda __th_3:
+                                        (
+                                            lambda __th_4:
+                                                xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_b_error", tail(r))), __th_4)
+                                        )(xa_obj_wasm_op(173, __th_3))
+                                )(xa_be_wasm_argv32(fx, __th_2))
+                        )(xa_obj_wasm_i64_const(xa_list_len(targs), __th_1))
+                )(head(r))
                 return cons(
                     (
-                        lambda __th_1:
-                            (
-                                lambda __th_2:
-                                    (
-                                        lambda __th_3:
-                                            (
-                                                lambda __th_4:
-                                                    (
-                                                        lambda __th_5:
-                                                            xa_obj_wasm_unreachable(__th_5)
-                                                    )(xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_b_error", tail(r))), __th_4))
-                                            )(xa_obj_wasm_op(173, __th_3))
-                                    )(xa_be_wasm_argv32(fx, __th_2))
-                            )(xa_obj_wasm_i64_const(xa_list_len(targs), __th_1))
-                    )(head(r)),
+                        xa_be_wasm_try_ret(fx, tail(r), a1)
+                        if al_truthy(xa_be_wasm_try_noeh_p(tail(r)))
+                        else xa_obj_wasm_unreachable(a1)
+                    ),
                     tail(r)
                 )
         else:
@@ -920,10 +965,22 @@ def xa_be_wasm_lower_term(tm, bi, fx, mc, acc):
             r = xa_be_wasm_ops(xa_be_wasm_take_pad(tail(args), np, None), xa_be_wasm_info_pvts(info), fx, mc, acc)
             a1 = xa_obj_wasm_call(nth(0, info), head(r))
             a2 = (a1 if (xa_be_wasm_info_rvt(info) is None) else xa_obj_wasm_drop(a1))
-            return cons(xa_obj_wasm_unreachable(a2), tail(r))
+            return cons(
+                (
+                    xa_be_wasm_try_ret(fx, tail(r), a2)
+                    if al_truthy(xa_be_wasm_try_noeh_p(tail(r)))
+                    else xa_obj_wasm_unreachable(a2)
+                ),
+                tail(r)
+            )
     elif al_equal(op, "unreachable"):
+        a1 = xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_err_type", mc)), acc)
         return cons(
-            xa_obj_wasm_unreachable(xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_err_type", mc)), acc)),
+            (
+                xa_be_wasm_try_ret(fx, mc, a1)
+                if al_truthy(xa_be_wasm_try_noeh_p(mc))
+                else xa_obj_wasm_unreachable(a1)
+            ),
             mc
         )
     else:
@@ -1833,6 +1890,7 @@ def xa_be_wasm_mk_fx(fn, dm, flm, rt_p, mc):
                     xa_be_wasm_slot_fidx_map("__wasm_r", 0, 16, mc, {})
                     if (al_truthy(framed) and
                         (not al_truthy(has_hnd)) and
+                        (not al_truthy(xa_be_wasm_try_noeh_p(mc))) and
                         al_truthy(xa_be_wasm_o(mc, "compact")) and
                         (not (xa_be_wasm_fn_info("__wasm_epi", mc) is None)) and
                         (not (xa_be_wasm_fn_info("__wasm_epi1", mc) is None)) and
@@ -1851,6 +1909,7 @@ def xa_be_wasm_mk_fx(fn, dm, flm, rt_p, mc):
                     xa_be_wasm_slot_fidx_map("__wasm_w", 0, 16, mc, {})
                     if (al_truthy(framed) and
                         (not al_truthy(has_hnd)) and
+                        (not al_truthy(xa_be_wasm_try_noeh_p(mc))) and
                         al_truthy(xa_be_wasm_o(mc, "compact")) and
                         (not (xa_be_wasm_fn_info("__wasm_epi", mc) is None)) and
                         (not (xa_be_wasm_fn_info("__wasm_epi1", mc) is None)) and
