@@ -2344,7 +2344,8 @@ function xaAirOptBwTidy(fn) {
   const blocks0 = xaAirFnBlocks(fn);
   const valtbl0 = xaAirFnValtbl(fn);
   const blkidx0 = xaAirFnBlkidx(fn);
-  const sr = xaAirOptLSrWithRpoOpt(blocks0, valtbl0, blkidx0, null);
+  const wasmP = xaAirOptWasmDivP(fn);
+  const sr = xaAirOptLSrWithRpoOptTgt(blocks0, valtbl0, blkidx0, null, wasmP);
   const hc = nth(3n, sr);
   const tr = xaAirOptLJumpThreadCoreOpt(nth(0n, sr), hc);
   const sc = xaAirOptLSimpCfgCore(

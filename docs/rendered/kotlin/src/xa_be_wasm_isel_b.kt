@@ -6,6 +6,7 @@
 fun xaBeWasmOutlinedFrameP(fx: Any?, mc: Any?): Any? {
     val ng = fx["noguard"]
     return (!(fx["has-hnd"] != null) &&
+        !(xaBeWasmTryNoehP(mc) != null) &&
         (xaBeWasmFnInfo("__wasm_epi", mc)) != null &&
         (xaBeWasmFnInfo("__wasm_epi1", mc)) != null &&
         (xaBeWasmFnInfo(if (ng != null) "__wasm_pro_ng" else "__wasm_pro", mc)) != null &&
@@ -369,6 +370,27 @@ fun xaBeWasmPro(fx: Any?, mc: Any?, acc: Any?): Any? {
         val ng = fx["noguard"]
         val outP = xaBeWasmOutlinedFrameP(fx, mc)
         when {
+            (!(outP != null) && fx["ssp-only"] != null) -> {
+                val ta = fx["ta"]
+                val nat = if (fx["ssp384"] != null) 384L else fx["nat"]
+                val lim = if (ng != null) xaBeWasmShadowLoMc(mc) else xaBeWasmShadowSoftMc(mc)
+                val err = xaBeWasmFidx(if (ng != null) "rt_wasm_stack_trap" else "rt_sb_stack_err", mc)
+                return xaBeWasmAsm(
+                    acc,
+                    gget(xaBeWasmGSsp()),
+                    i64(nat),
+                    op(125L),
+                    ltee(ta),
+                    i64(lim),
+                    op(83L),
+                    `if`(64L),
+                    call(err),
+                    xaBeWasmAccAppend(if (xaBeWasmTryNoehP(mc) != null) xaObjWasmReturn(xaBeWasmPushZeroRets(fx["res"], null)) else xaObjWasmUnreachable(null)),
+                    end(),
+                    lget(ta),
+                    gset(xaBeWasmGSsp())
+                )
+            }
             (outP != null && n == 0L && rb == 0L) -> {
                 val _chk = if (tot == 16L) true else error("xa-be-wasm: __wasm_pro0 requires tot == 16")
                 return xaObjWasmCall(
@@ -412,7 +434,7 @@ fun xaBeWasmPro(fx: Any?, mc: Any?, acc: Any?): Any? {
                     op(83L),
                     `if`(64L),
                     call(err),
-                    unreach(),
+                    xaBeWasmAccAppend(if (xaBeWasmTryNoehP(mc) != null) xaObjWasmReturn(xaBeWasmPushZeroRets(fx["res"], null)) else xaObjWasmUnreachable(null)),
                     end(),
                     lget(ta),
                     op(167L),
@@ -816,8 +838,9 @@ fun xaBeWasmGuardRet(tg: Any?, pvt: Any?, fx: Any?, mc: Any?, acc: Any?): Any? {
             } else {
                 val __th_1 = acc
                 val __th_2 = xaBeWasmConv(pvt, 126L, __th_1)
-                val __th_3 = xaObjWasmI64Const(tg, __th_2)
-                xaObjWasmCall(nth(0L, xaBeWasmFnInfo("rt_wasm_retguard", mc)), __th_3)
+                val __th_3 = xaBeWasmTryChk(fx, mc, __th_2)
+                val __th_4 = xaObjWasmI64Const(tg, __th_3)
+                xaObjWasmCall(nth(0L, xaBeWasmFnInfo("rt_wasm_retguard", mc)), __th_4)
             }
         }
         val __th_1 = a1
@@ -862,7 +885,7 @@ fun xaBeWasmEmitTailcallClo(tm: Any?, fx: Any?, mc: Any?, acc: Any?): Any? {
                 lset(ti2),
                 op(26L),
                 op(26L),
-                op(26L),
+                lset(ta),
                 xaBeWasmEpi(fx, r2.second),
                 gget(xaBeWasmGTgSsp()),
                 gget(xaBeWasmGSsp()),
@@ -938,17 +961,18 @@ fun xaBeWasmLowerTerm(tm: Any?, bi: Any?, fx: Any?, mc: Any?, acc: Any?): Any? {
                     val targs = args.second
                     if (xaListLen(targs) == 1L) {
                         val r = xaBeWasmOps(targs, listOf(126L), fx, mc, acc)
-                        return Pair(xaObjWasmUnreachable(xaObjWasmCall(nth(0L, xaBeWasmFnInfo("rt_err_val", r.second)), r.first)), r.second)
+                        val a1 = xaObjWasmCall(nth(0L, xaBeWasmFnInfo("rt_err_val", r.second)), r.first)
+                        return Pair(if (xaBeWasmTryNoehP(r.second) != null) xaBeWasmTryRet(fx, r.second, a1) else xaObjWasmUnreachable(a1), r.second)
                     } else {
                         val r = xaBeWasmStage(targs, 0L, fx, mc, acc)
-                        return Pair(run {
+                        val a1 = run {
                             val __th_1 = r.first
                             val __th_2 = xaObjWasmI64Const(xaListLen(targs), __th_1)
                             val __th_3 = xaBeWasmArgv32(fx, __th_2)
                             val __th_4 = xaObjWasmOp(173L, __th_3)
-                            val __th_5 = xaObjWasmCall(nth(0L, xaBeWasmFnInfo("rt_b_error", r.second)), __th_4)
-                            xaObjWasmUnreachable(__th_5)
-                        }, r.second)
+                            xaObjWasmCall(nth(0L, xaBeWasmFnInfo("rt_b_error", r.second)), __th_4)
+                        }
+                        return Pair(if (xaBeWasmTryNoehP(r.second) != null) xaBeWasmTryRet(fx, r.second, a1) else xaObjWasmUnreachable(a1), r.second)
                     }
                 }
                 else -> {
@@ -959,12 +983,13 @@ fun xaBeWasmLowerTerm(tm: Any?, bi: Any?, fx: Any?, mc: Any?, acc: Any?): Any? {
                     val r = xaBeWasmOps(xaBeWasmTakePad(args.second, np, null), xaBeWasmInfoPvts(info), fx, mc, acc)
                     val a1 = xaObjWasmCall(nth(0L, info), r.first)
                     val a2 = if (xaBeWasmInfoRvt(info) == null) a1 else xaObjWasmDrop(a1)
-                    return Pair(xaObjWasmUnreachable(a2), r.second)
+                    return Pair(if (xaBeWasmTryNoehP(r.second) != null) xaBeWasmTryRet(fx, r.second, a2) else xaObjWasmUnreachable(a2), r.second)
                 }
             }
         }
         op == "unreachable" -> {
-            return Pair(xaObjWasmUnreachable(xaObjWasmCall(nth(0L, xaBeWasmFnInfo("rt_err_type", mc)), acc)), mc)
+            val a1 = xaObjWasmCall(nth(0L, xaBeWasmFnInfo("rt_err_type", mc)), acc)
+            return Pair(if (xaBeWasmTryNoehP(mc) != null) xaBeWasmTryRet(fx, mc, a1) else xaObjWasmUnreachable(a1), mc)
         }
         else -> {
             error("unsupported on wasm32: AIR terminator " + op)
@@ -1968,6 +1993,7 @@ fun xaBeWasmMkFx(fn: Any?, dm: Any?, flm: Any?, rtP: Any?, mc: Any?): Any? {
             val ng_2 = xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard")
             if (framed != null &&
                 !(hasHnd != null) &&
+                !(xaBeWasmTryNoehP(mc) != null) &&
                 (xaBeWasmO(mc, "compact")) != null &&
                 (xaBeWasmFnInfo("__wasm_epi", mc)) != null &&
                 (xaBeWasmFnInfo("__wasm_epi1", mc)) != null &&
@@ -1986,6 +2012,7 @@ fun xaBeWasmMkFx(fn: Any?, dm: Any?, flm: Any?, rtP: Any?, mc: Any?): Any? {
             val ng_2 = xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard")
             if (framed != null &&
                 !(hasHnd != null) &&
+                !(xaBeWasmTryNoehP(mc) != null) &&
                 (xaBeWasmO(mc, "compact")) != null &&
                 (xaBeWasmFnInfo("__wasm_epi", mc)) != null &&
                 (xaBeWasmFnInfo("__wasm_epi1", mc)) != null &&

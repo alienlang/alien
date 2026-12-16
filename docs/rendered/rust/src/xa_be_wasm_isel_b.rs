@@ -26,12 +26,15 @@ pub fn xa_be_wasm_outlined_frame_p(fx: Val, mc: Val) -> Val {
     (
         (!al_truthy(&(fx.get("has-hnd")))) &&
         (
-            (!((xa_be_wasm_fn_info("__wasm_epi", mc)).is_none())) &&
+            (!al_truthy(&(xa_be_wasm_try_noeh_p(mc)))) &&
             (
-                (!((xa_be_wasm_fn_info("__wasm_epi1", mc)).is_none())) &&
+                (!((xa_be_wasm_fn_info("__wasm_epi", mc)).is_none())) &&
                 (
-                    (!((xa_be_wasm_fn_info((if al_truthy(&(ng)) { "__wasm_pro_ng" } else { "__wasm_pro" }), mc)).is_none())) &&
-                    (!((xa_be_wasm_fn_info((if al_truthy(&(ng)) { "__wasm_pro0_ng" } else { "__wasm_pro0" }), mc)).is_none()))
+                    (!((xa_be_wasm_fn_info("__wasm_epi1", mc)).is_none())) &&
+                    (
+                        (!((xa_be_wasm_fn_info((if al_truthy(&(ng)) { "__wasm_pro_ng" } else { "__wasm_pro" }), mc)).is_none())) &&
+                        (!((xa_be_wasm_fn_info((if al_truthy(&(ng)) { "__wasm_pro0_ng" } else { "__wasm_pro0" }), mc)).is_none()))
+                    )
                 )
             )
         )
@@ -385,7 +388,33 @@ pub fn xa_be_wasm_pro(fx: Val, mc: Val, acc: Val) -> Val {
         let tot = al_wrap((al_wrap((8 * al_wrap((n + 2)))) + rb));
         let ng = fx.get("noguard");
         let out_p = xa_be_wasm_outlined_frame_p(fx, mc);
-        if (al_truthy(&(out_p)) && (n == 0) && (rb == 0)) {
+        if ((!al_truthy(&(out_p))) && al_truthy(&(fx.get("ssp-only")))) {
+            let ta = fx.get("ta");
+            let nat = (if al_truthy(&(fx.get("ssp384"))) { 384 } else { fx.get("nat") });
+            let lim = (if al_truthy(&(ng)) { xa_be_wasm_shadow_lo_mc(mc) } else { xa_be_wasm_shadow_soft_mc(mc) });
+            let err = xa_be_wasm_fidx((if al_truthy(&(ng)) { "rt_wasm_stack_trap" } else { "rt_sb_stack_err" }), mc);
+            xa_be_wasm_asm(
+                acc,
+                gget(xa_be_wasm_g_ssp()),
+                i64(nat),
+                op(125),
+                ltee(ta),
+                i64(lim),
+                op(83),
+                if_(64),
+                call(err),
+                xa_be_wasm_acc_append(
+                    if al_truthy(&(xa_be_wasm_try_noeh_p(mc))) {
+                        xa_obj_wasm_return(xa_be_wasm_push_zero_rets(fx.get("res"), None))
+                    } else {
+                        xa_obj_wasm_unreachable(None)
+                    }
+                ),
+                end(),
+                lget(ta),
+                gset(xa_be_wasm_g_ssp())
+            )
+        } else if (al_truthy(&(out_p)) && (n == 0) && (rb == 0)) {
             let _chk = (if (tot == 16) { true } else { panic!("{}", "xa-be-wasm: __wasm_pro0 requires tot == 16") });
             xa_obj_wasm_call(
                 nth(0, xa_be_wasm_fn_info((if al_truthy(&(ng)) { "__wasm_pro0_ng" } else { "__wasm_pro0" }), mc)),
@@ -435,7 +464,13 @@ pub fn xa_be_wasm_pro(fx: Val, mc: Val, acc: Val) -> Val {
                 op(83),
                 if_(64),
                 call(err),
-                unreach(),
+                xa_be_wasm_acc_append(
+                    if al_truthy(&(xa_be_wasm_try_noeh_p(mc))) {
+                        xa_obj_wasm_return(xa_be_wasm_push_zero_rets(fx.get("res"), None))
+                    } else {
+                        xa_obj_wasm_unreachable(None)
+                    }
+                ),
                 end(),
                 lget(ta),
                 op(167),
@@ -814,8 +849,9 @@ pub fn xa_be_wasm_guard_ret(tg: Val, pvt: Val, fx: Val, mc: Val, acc: Val) -> Va
             {
                 let __th_1 = acc;
                 let __th_2 = xa_be_wasm_conv(pvt, 126, __th_1);
-                let __th_3 = xa_obj_wasm_i64_const(tg, __th_2);
-                xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_wasm_retguard", mc)), __th_3)
+                let __th_3 = xa_be_wasm_try_chk(fx, mc, __th_2);
+                let __th_4 = xa_obj_wasm_i64_const(tg, __th_3);
+                xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_wasm_retguard", mc)), __th_4)
             }
         };
         let __th_1 = a1;
@@ -880,7 +916,7 @@ pub fn xa_be_wasm_emit_tailcall_clo(tm: Val, fx: Val, mc: Val, acc: Val) -> Val 
                 lset(ti2),
                 op(26),
                 op(26),
-                op(26),
+                lset(ta),
                 xa_be_wasm_epi(fx, tail(r2)),
                 gget(xa_be_wasm_g_tg_ssp()),
                 gget(xa_be_wasm_g_ssp()),
@@ -950,20 +986,29 @@ pub fn xa_be_wasm_lower_term(tm: Val, bi: Val, fx: Val, mc: Val, acc: Val) -> Va
             let targs = tail(args);
             if (xa_list_len(targs) == 1) {
                 let r = xa_be_wasm_ops(targs, vec![126], fx, mc, acc);
+                let a1 = xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_err_val", tail(r))), head(r));
                 cons(
-                    xa_obj_wasm_unreachable(xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_err_val", tail(r))), head(r))),
+                    if al_truthy(&(xa_be_wasm_try_noeh_p(tail(r)))) {
+                        xa_be_wasm_try_ret(fx, tail(r), a1)
+                    } else {
+                        xa_obj_wasm_unreachable(a1)
+                    },
                     tail(r)
                 )
             } else {
                 let r = xa_be_wasm_stage(targs, 0, fx, mc, acc);
+                let a1 = {
+                    let __th_1 = head(r);
+                    let __th_2 = xa_obj_wasm_i64_const(xa_list_len(targs), __th_1);
+                    let __th_3 = xa_be_wasm_argv32(fx, __th_2);
+                    let __th_4 = xa_obj_wasm_op(173, __th_3);
+                    xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_b_error", tail(r))), __th_4)
+                };
                 cons(
-                    {
-                        let __th_1 = head(r);
-                        let __th_2 = xa_obj_wasm_i64_const(xa_list_len(targs), __th_1);
-                        let __th_3 = xa_be_wasm_argv32(fx, __th_2);
-                        let __th_4 = xa_obj_wasm_op(173, __th_3);
-                        let __th_5 = xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_b_error", tail(r))), __th_4);
-                        xa_obj_wasm_unreachable(__th_5)
+                    if al_truthy(&(xa_be_wasm_try_noeh_p(tail(r)))) {
+                        xa_be_wasm_try_ret(fx, tail(r), a1)
+                    } else {
+                        xa_obj_wasm_unreachable(a1)
                     },
                     tail(r)
                 )
@@ -980,11 +1025,23 @@ pub fn xa_be_wasm_lower_term(tm: Val, bi: Val, fx: Val, mc: Val, acc: Val) -> Va
             let r = xa_be_wasm_ops(xa_be_wasm_take_pad(tail(args), np, None), xa_be_wasm_info_pvts(info), fx, mc, acc);
             let a1 = xa_obj_wasm_call(nth(0, info), head(r));
             let a2 = (if xa_be_wasm_info_rvt(info).is_none() { a1 } else { xa_obj_wasm_drop(a1) });
-            cons(xa_obj_wasm_unreachable(a2), tail(r))
+            cons(
+                if al_truthy(&(xa_be_wasm_try_noeh_p(tail(r)))) {
+                    xa_be_wasm_try_ret(fx, tail(r), a2)
+                } else {
+                    xa_obj_wasm_unreachable(a2)
+                },
+                tail(r)
+            )
         }
     } else if (op == "unreachable") {
+        let a1 = xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_err_type", mc)), acc);
         cons(
-            xa_obj_wasm_unreachable(xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_err_type", mc)), acc)),
+            if al_truthy(&(xa_be_wasm_try_noeh_p(mc))) {
+                xa_be_wasm_try_ret(fx, mc, a1)
+            } else {
+                xa_obj_wasm_unreachable(a1)
+            },
             mc
         )
     } else {
@@ -2020,6 +2077,7 @@ pub fn xa_be_wasm_mk_fx(fn_: Val, dm: Val, flm: Val, rt_p: Val, mc: Val) -> Val 
             let ng_2 = xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "noguard");
             if (al_truthy(&(framed)) &&
                 (!al_truthy(&(has_hnd))) &&
+                (!al_truthy(&(xa_be_wasm_try_noeh_p(mc)))) &&
                 al_truthy(&(xa_be_wasm_o(mc, "compact"))) &&
                 (!((xa_be_wasm_fn_info("__wasm_epi", mc)).is_none())) &&
                 (!((xa_be_wasm_fn_info("__wasm_epi1", mc)).is_none())) &&
@@ -2038,6 +2096,7 @@ pub fn xa_be_wasm_mk_fx(fn_: Val, dm: Val, flm: Val, rt_p: Val, mc: Val) -> Val 
             let ng_2 = xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "noguard");
             if (al_truthy(&(framed)) &&
                 (!al_truthy(&(has_hnd))) &&
+                (!al_truthy(&(xa_be_wasm_try_noeh_p(mc)))) &&
                 al_truthy(&(xa_be_wasm_o(mc, "compact"))) &&
                 (!((xa_be_wasm_fn_info("__wasm_epi", mc)).is_none())) &&
                 (!((xa_be_wasm_fn_info("__wasm_epi1", mc)).is_none())) &&

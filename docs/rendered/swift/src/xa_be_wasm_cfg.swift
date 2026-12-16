@@ -2564,18 +2564,19 @@ func xaBeWasmMchkPlan(_ blks: Any?, _ infos: Any?, _ nb: Any?, _ scfg: Any?, _ n
 
 /// True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.
 func xaBeWasmInlineMemP(_ bi: Any?, _ fx_2: Any?, _ mc: Any?) -> Any? {
-    return (!(fx_2["fn-compact"] != nil) &&
-        !(fx_2["rt-p"] != nil) &&
-        (({
-                let ilb = fx_2["in-loop-blks"]
-                return (ilb != nil && ilb[bi] != nil)
-            }()) ||
-            (fx_2["use-tlim8"] != nil &&
-                ({
-                    let scfg = fx_2["scfg"]
-                    return (scfg != nil &&
-                        !((xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(nth(0, scfg), bi)), "cold")) != nil))
-                }()))))
+    return (xaBeWasmTryNoehP(mc) != nil ||
+        (!(fx_2["fn-compact"] != nil) &&
+            !(fx_2["rt-p"] != nil) &&
+            (({
+                    let ilb = fx_2["in-loop-blks"]
+                    return (ilb != nil && ilb[bi] != nil)
+                }()) ||
+                (fx_2["use-tlim8"] != nil &&
+                    ({
+                        let scfg = fx_2["scfg"]
+                        return (scfg != nil &&
+                            !((xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(nth(0, scfg), bi)), "cold")) != nil))
+                    }())))))
 }
 
 /// Compare `addr - 4096` on the stack against the `nb`-byte limit, reading hoisted `$tlim8` when active.
@@ -4545,7 +4546,9 @@ func xaBeWasmFinishFuncsLivePar(_ recs: Any?, _ idx: Any?, _ thunkBase: Any?, _ 
     let liveCnt = nth(3, prep)
     let total = nth(4, prep)
     let thunks = mc2["thunks"]
-    let trapFn = xaBeWasmFidx("rt_wasm_oob_trap", mc2)
+    let trapFn0 = xaBeWasmFidx("rt_wasm_oob_trap", mc2)
+    let trapFn = (xaBeWasmTryNoehP(mc2) != nil ? -1 - trapFn0 : trapFn0)
+    let stubM1 = (xaBeWasmTryNoehP(mc2) != nil ? nil : stubM)
     let promoM = mc2["promo-m"]
     let compactP = xaBeWasmO(mc2, "compact")
     let nw = xaBeWasmChooseWorkers(liveCnt, mc2)
@@ -4556,14 +4559,14 @@ func xaBeWasmFinishFuncsLivePar(_ recs: Any?, _ idx: Any?, _ thunkBase: Any?, _ 
                 amap,
                 thunks,
                 trapFn,
-                stubM,
+                stubM1,
                 promoM,
                 compactP,
                 nil
             )
         } else {
             let buckets = xaAirOptParLptBuckets(witems, nw)
-            let tasks = xaAirOptParMkTasks(buckets, [amap, thunks, trapFn, stubM, promoM, compactP], nil)
+            let tasks = xaAirOptParMkTasks(buckets, [amap, thunks, trapFn, stubM1, promoM, compactP], nil)
             let resVec = pmapVec(xaBeWasmFinishChunk, tasks)
             return xaAirOptParMergeRunsIdx(xaBeWasmParCollectRuns(resVec, 0, Int64(resVec.count), nil))
         }

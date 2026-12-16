@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 212 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 213 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -7014,13 +7014,13 @@ func xaAirIpaSvnmPromoteLoop(fns any, cleanM any, acc any) any {
 
 // Re-runs strength reduction, jump threading, and CFG/param simplification up to `rem` rounds on `-O2` functions
 // after `sc` merges single-pred blocks and exposes new local constant folds (such as `l.val.bits (h.const ...)`).
-func xaAirOptLScSrCascade(blks any, blkidx any, valtbl any, rr any, hasHnd any, hasHcase any, chg any, rem any) any {
+func xaAirOptLScSrCascadeTgt(blks any, blkidx any, valtbl any, rr any, hasHnd any, hasHcase any, chg any, rem any, wasmP any) any {
 	if ((rem <= 0) || (alLen(blks) <= 1)) {
 		return []any{blks, blkidx, chg, rr}
 	} else {
 		vr0 := xaAirOptRebuildVtLoop(blks, 0, alLen(blks), map[any]any{}, nil, 0)
 		vt0 := func() any { if (vr0 == nil) { return valtbl }; return nth(0, vr0) }()
-		sr := xaAirOptLSrWithRpoOpt(blks, vt0, blkidx, hasHnd)
+		sr := xaAirOptLSrWithRpoOptTgt(blks, vt0, blkidx, hasHnd, wasmP)
 		srBlks := nth(0, sr)
 		srChg := nth(1, sr)
 		if (!alTruthy(srChg)) {
@@ -7041,12 +7041,26 @@ func xaAirOptLScSrCascade(blks any, blkidx any, valtbl any, rr any, hasHnd any, 
 			scChg := nth(2, sc)
 			scRr := nth(3, sc)
 			if (alTruthy(alTail(tr)) || alTruthy(scChg)) {
-				return xaAirOptLScSrCascade(scBlks, scBi, vt0, scRr, hasHnd, hasHcase, true, alWrap((rem - 1)))
+				return xaAirOptLScSrCascadeTgt(
+					scBlks,
+					scBi,
+					vt0,
+					scRr,
+					hasHnd,
+					hasHcase,
+					true,
+					alWrap((rem - 1)),
+					wasmP,
+				)
 			} else {
 				return []any{scBlks, scBi, true, scRr}
 			}
 		}
 	}
+}
+
+func xaAirOptLScSrCascade(blks any, blkidx any, valtbl any, rr any, hasHnd any, hasHcase any, chg any, rem any) any {
+	return xaAirOptLScSrCascadeTgt(blks, blkidx, valtbl, rr, hasHnd, hasHcase, chg, rem, nil)
 }
 
 // Collects vars consumed outside `(l.eq|l.ne X 0)` (car) and outside `(l.and X 7)` (cdr) across all blocks.

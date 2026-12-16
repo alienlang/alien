@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 173 fns, 0 structs | 1 effectful]
+// [Alien pure view (cpp) | 175 fns, 0 structs | 1 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3325,6 +3325,55 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         true
       );
     }
+  } else if (al_truthy(al_get(tag0_m, "?tgt-wasm")) && (xa_air_opt_u64_pow2_exp(d) < int64_t{1})) {
+    const auto hz = xa_air_opt_tags_has_p(attrs, "nz");
+    if (al_truthy(hz) &&
+      al_eq(xa_air_v_op_tag(a1), al_sym("imm-i")) &&
+      (xa_air_v_op_arg1(a1) == d)) {
+      return xa_air_opt_l_sr_insts(
+        insts,
+        al_fx_add(i, int64_t{1}),
+        n,
+        valtbl,
+        blocks,
+        tag0_m,
+        ci64_m,
+        cb1_m,
+        not_b1_m,
+        def_m,
+        subst,
+        ext1,
+        tmp_id,
+        acc_keep,
+        nchg_keep
+      );
+    } else {
+      const auto nins = xa_air_mk_inst(
+        dsts,
+        opstr,
+        al_list(a0, al_list(al_sym("imm-i"), d)),
+        facts,
+        isrc,
+        al_if(al_truthy(hz), [&]() { return attrs; }, [&]() { return xa_air_opt_attrs_set(attrs, "nz", true); })
+      );
+      return xa_air_opt_l_sr_insts(
+        insts,
+        al_fx_add(i, int64_t{1}),
+        n,
+        valtbl,
+        blocks,
+        tag0_m,
+        ci64_m,
+        cb1_m,
+        not_b1_m,
+        def_m,
+        subst,
+        ext1,
+        tmp_id,
+        xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, true),
+        true
+      );
+    }
   } else {
     const auto acc0 = al_if(al_truthy(chg), [&]() { return acc; }, [&]() { return xa_air_opt_gvn_prefix(insts, int64_t{0}, i, nullptr); });
     const auto sr = xa_air_opt_l_emit_udivrem_sr(
@@ -3477,6 +3526,55 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_nth(int64_t{3}, cr),
         al_nth(int64_t{0}, cr),
         al_list(al_nth(int64_t{4}, cr), alloc_m, fstore1),
+        tmp_id,
+        xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, true),
+        true
+      );
+    }
+  } else if (al_truthy(al_get(tag0_m, "?tgt-wasm")) && (xa_air_opt_u64_pow2_exp(d) < int64_t{1})) {
+    const auto hz = xa_air_opt_tags_has_p(attrs, "nz");
+    if (al_truthy(hz) &&
+      al_eq(xa_air_v_op_tag(a1), al_sym("imm-i")) &&
+      (xa_air_v_op_arg1(a1) == d)) {
+      return xa_air_opt_l_sr_insts(
+        insts,
+        al_fx_add(i, int64_t{1}),
+        n,
+        valtbl,
+        blocks,
+        tag0_m,
+        ci64_m,
+        cb1_m,
+        not_b1_m,
+        def_m,
+        subst,
+        ext1,
+        tmp_id,
+        acc_keep,
+        nchg_keep
+      );
+    } else {
+      const auto nins = xa_air_mk_inst(
+        dsts,
+        opstr,
+        al_list(a0, al_list(al_sym("imm-i"), d)),
+        facts,
+        isrc,
+        al_if(al_truthy(hz), [&]() { return attrs; }, [&]() { return xa_air_opt_attrs_set(attrs, "nz", true); })
+      );
+      return xa_air_opt_l_sr_insts(
+        insts,
+        al_fx_add(i, int64_t{1}),
+        n,
+        valtbl,
+        blocks,
+        tag0_m,
+        ci64_m,
+        cb1_m,
+        not_b1_m,
+        def_m,
+        subst,
+        ext1,
         tmp_id,
         xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, true),
         true
@@ -5022,20 +5120,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Runs AIR-L strength reduction with a precomputed has-hnd flag so RPO avoids re-scanning handler attrs.
-/// Returns (blocks changed rpo-pair has-hcase).
-[[nodiscard]] AlVal xa_air_opt_l_sr_with_rpo_opt(auto blocks, auto valtbl, auto blkidx, auto has_hnd) {
+/// Runs AIR-L strength reduction with a precomputed has-hnd flag and optional `wasm-p` target flag.
+[[nodiscard]] AlVal xa_air_opt_l_sr_with_rpo_opt_tgt(auto blocks, auto valtbl, auto blkidx, auto has_hnd, auto wasm_p) {
   const auto nb = al_len(blocks);
   if (nb <= int64_t{0}) {
     return al_list(blocks, nullptr, nullptr, nullptr);
   } else {
     const auto rpo_pair = al_if((nb == int64_t{1}), [&]() { return al_cons(al_list(int64_t{0}), al_put(AlMap{}, int64_t{0}, int64_t{0})); }, [&]() { return xa_air_opt_blks_rpo_opt(blocks, blkidx, has_hnd); });
-    const auto rpo = al_head(rpo_pair);
     const auto rr = xa_air_opt_l_sr_rpo_loop(
-      rpo,
+      al_head(rpo_pair),
       blocks,
       valtbl,
-      AlMap{},
+      al_if(al_truthy(wasm_p), [&]() { return al_put(AlMap{}, "?tgt-wasm", true); }, [&]() { return AlMap{}; }),
       AlMap{},
       AlMap{},
       AlMap{},
@@ -5055,8 +5151,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return al_list(blocks, nullptr, rpo_pair, has_hcase);
     } else {
       const auto blks0 = al_if((al_len(blks_m) == int64_t{0}), [&]() { return blocks; }, [&]() { return xa_air_opt_h_merge_blks(blocks, int64_t{0}, nb, blks_m, nullptr); });
-      const auto all_vis = (xa_air_opt_rn_count(al_tail(rpo_pair)) == nb);
-      const auto blks1 = al_if(((al_len(subst) == int64_t{0}) || al_truthy(all_vis)), [&]() { return blks0; }, [&]() { return xa_air_opt_apply_subst_blks(blks0, int64_t{0}, al_len(blks0), subst, nullptr); });
+      const auto blks1 = al_if(((al_len(subst) == int64_t{0}) || (xa_air_opt_rn_count(al_tail(rpo_pair)) == nb)), [&]() { return blks0; }, [&]() { return xa_air_opt_apply_subst_blks(blks0, int64_t{0}, al_len(blks0), subst, nullptr); });
       return al_list(
         blks1,
         true,
@@ -5067,7 +5162,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Runs AIR-L strength reduction over a block vector, merges edited blocks, and applies deferred substitutions.
+[[nodiscard]] AlVal xa_air_opt_l_sr_with_rpo_opt(auto blocks, auto valtbl, auto blkidx, auto has_hnd) {
+  return xa_air_opt_l_sr_with_rpo_opt_tgt(blocks, valtbl, blkidx, has_hnd, nullptr);
+}
+
 [[nodiscard]] AlVal xa_air_opt_l_sr_with_rpo(auto blocks, auto valtbl, auto blkidx) {
   const auto nb = al_len(blocks);
   return xa_air_opt_l_sr_with_rpo_opt(
@@ -5078,19 +5176,50 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
-/// Runs AIR-L strength reduction and algebraic simplification over raw block arrays, returning `(blocks . changed-p)`.
 [[nodiscard]] AlVal xa_air_opt_l_sr_core(auto blocks, auto valtbl, auto blkidx) {
   const auto sr = xa_air_opt_l_sr_with_rpo(blocks, valtbl, blkidx);
   return al_cons(al_nth(int64_t{0}, sr), al_nth(int64_t{1}, sr));
 }
 
-/// Standalone AIR-L strength-reduction and algebraic-simplification pass on a function.
+[[nodiscard]] AlVal xa_air_opt_wasm_div_p(auto fn) {
+  const auto at = xa_air_fn_attrs(fn);
+  return al_and(
+    xa_air_v_has_attr_p(at, "tgt-wasm"),
+    [&]() -> AlVal {
+      return al_or(
+        xa_air_v_has_attr_p(at, "no-loop-vec"),
+        [&]() -> AlVal {
+          return al_or(
+            xa_air_v_has_attr_p(at, "opt-size"),
+            [&]() -> AlVal {
+              return al_or(
+                xa_air_v_has_attr_p(at, "wasm-compact"),
+                [&]() -> AlVal {
+                  return (!(al_truthy(xa_air_v_has_attr_p(at, "loop-opt"))));
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+}
+
 [[nodiscard]] AlVal xa_air_opt_l_sr(auto fn) {
-  const auto sr = xa_air_opt_l_sr_core(xa_air_fn_blocks(fn), xa_air_fn_valtbl(fn), xa_air_fn_blkidx(fn));
-  if (al_is_null(al_tail(sr))) {
+  const auto blks = xa_air_fn_blocks(fn);
+  const auto nb = al_len(blks);
+  const auto sr = xa_air_opt_l_sr_with_rpo_opt_tgt(
+    blks,
+    xa_air_fn_valtbl(fn),
+    xa_air_fn_blkidx(fn),
+    al_if((nb <= int64_t{1}), [&]() { return nullptr; }, [&]() { return xa_air_opt_has_handler_p(blks, int64_t{0}, nb); }),
+    xa_air_opt_wasm_div_p(fn)
+  );
+  if (al_is_null(al_nth(int64_t{1}, sr))) {
     return fn;
   } else {
-    return xa_air_opt_rebuild_fn(fn, al_head(sr));
+    return xa_air_opt_rebuild_fn(fn, al_nth(int64_t{0}, sr));
   }
 }
 

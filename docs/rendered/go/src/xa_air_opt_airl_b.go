@@ -5441,7 +5441,8 @@ func xaAirOptLFnCore(fn0 any) any {
 	blkidx0 := xaAirFnBlkidx(fn)
 	nb := alLen(blocks0)
 	hasHnd := func() any { if (nb <= 1) { return nil }; return xaAirOptHasHandlerP(blocks0, 0, nb) }()
-	sr := xaAirOptLSrWithRpoOpt(blocks0, valtbl0, blkidx0, hasHnd)
+	wasmP := xaAirOptWasmDivP(fn)
+	sr := xaAirOptLSrWithRpoOptTgt(blocks0, valtbl0, blkidx0, hasHnd, wasmP)
 	srBlks := nth(0, sr)
 	srChg := nth(1, sr)
 	srRr := nth(2, sr)
@@ -5510,7 +5511,23 @@ func xaAirOptLFnCore(fn0 any) any {
 		}
 	}()
 	o2P := xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt")
-	sc := func() any { if (alTruthy(o2P) && alTruthy(nth(2, sc0)) && (alLen(nth(0, sc0)) > 1)) { return xaAirOptLScSrCascade(nth(0, sc0), nth(1, sc0), valtbl2, nth(3, sc0), hasHnd, hasHcase, true, 6) }; return sc0 }()
+	sc := func() any {
+		if (alTruthy(o2P) && alTruthy(nth(2, sc0)) && (alLen(nth(0, sc0)) > 1)) {
+			return xaAirOptLScSrCascadeTgt(
+				nth(0, sc0),
+				nth(1, sc0),
+				valtbl2,
+				nth(3, sc0),
+				hasHnd,
+				hasHcase,
+				true,
+				6,
+				wasmP,
+			)
+		} else {
+			return sc0
+		}
+	}()
 	scBlks := nth(0, sc)
 	scBlkidx := nth(1, sc)
 	scChg := nth(2, sc)

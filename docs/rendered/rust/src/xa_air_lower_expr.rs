@@ -4132,12 +4132,20 @@ pub fn xa_air_l_ext_marshal_one(v: Val, ty: Val, st: Val) -> Val {
             st
         )
     } else if (ty == "bool") {
+        let r1 = xa_air_l_emit1("vb", "i64", "l.val.bits", vec![vec![sym("var"), v]], st);
+        let r2 = xa_air_l_emit1(
+            "bc",
+            "b1",
+            "l.ne",
+            vec![vec![sym("var"), head(r1)], vec![sym("imm-i"), 7]],
+            tail(r1)
+        );
         xa_air_l_emit1(
             "fa",
             "i64",
-            "call.rt",
-            vec![vec![sym("imm-sym"), "rt_ffi_val_to_bool"], vec![sym("var"), v]],
-            st
+            "l.zext",
+            vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(r2)]],
+            tail(r2)
         )
     } else if (ty == "c-str") {
         xa_air_l_emit1(
@@ -4280,13 +4288,14 @@ pub fn xa_air_l_ext_unmarshal_ret(rty: Val, raw_v: Val, st: Val) -> Val {
             vec![vec![sym("var"), head(r1)], vec![sym("imm-i"), 32]],
             tail(r1)
         );
-        xa_air_l_emit1(
-            "rv",
-            "val",
-            "call.rt",
-            vec![vec![sym("imm-sym"), "rt_ffi_i64_to_val"], vec![sym("var"), head(r2)]],
+        let r3 = xa_air_l_emit1(
+            "s3",
+            "i64",
+            "l.shl",
+            vec![vec![sym("var"), head(r2)], vec![sym("imm-i"), 3]],
             tail(r2)
-        )
+        );
+        xa_air_l_emit1("rv", "val", "l.fix.word", vec![vec![sym("var"), head(r3)]], tail(r3))
     } else if (rty == "u32") {
         let r1 = xa_air_l_emit1(
             "u1",
@@ -4295,13 +4304,14 @@ pub fn xa_air_l_ext_unmarshal_ret(rty: Val, raw_v: Val, st: Val) -> Val {
             vec![vec![sym("var"), raw_v], vec![sym("imm-i"), 4294967295]],
             st
         );
-        xa_air_l_emit1(
-            "rv",
-            "val",
-            "call.rt",
-            vec![vec![sym("imm-sym"), "rt_ffi_u64_to_val"], vec![sym("var"), head(r1)]],
+        let r2 = xa_air_l_emit1(
+            "u2",
+            "i64",
+            "l.shl",
+            vec![vec![sym("var"), head(r1)], vec![sym("imm-i"), 3]],
             tail(r1)
-        )
+        );
+        xa_air_l_emit1("rv", "val", "l.fix.word", vec![vec![sym("var"), head(r2)]], tail(r2))
     } else if (rty == "f64") {
         xa_air_l_emit1(
             "rv",

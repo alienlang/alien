@@ -904,10 +904,10 @@
                                (w3-compile unsupported-fs rejected wasi "-O1" nil)))
              (write-ok (w3-reject "WASI write capability rejected" "capability not supported on target: fs-rw"
                                   (w3-compile unsupported-write rejected wasi "-O1" nil)))
-             (try-web-ok (w3-reject "web try capability rejected" "capability not supported on target: try"
-                                    (w3-compile unsupported-try rejected web "-O1" nil)))
-             (try-wasi-ok (w3-reject "WASI try capability rejected" "capability not supported on target: try"
-                                     (w3-compile unsupported-try rejected wasi "-O1" nil)))
+             (try-web-ok (let ((r (w3-compile unsupported-try (cat dir "/try-web.wasm") web "-O1" nil)))
+                           (if (not (= (at r 0) 0)) (error (cat "web try compile failed: " (at r 2))) 1)))
+             (try-wasi-ok (let ((r (w3-compile unsupported-try (cat dir "/try-wasi.wasm") wasi "-O1" nil)))
+                            (if (not (= (at r 0) 0)) (error (cat "WASI try compile failed: " (at r 2))) 1)))
              (checks (+ 1 pfx-hdr-ok dup-ok cap-ok fs-ok write-ok try-web-ok try-wasi-ok
                         (w3-run-engine "node" js dir want) (w3-run-engine "bun" js dir want))))
         (if own-dir (sys-exec (list "rm" "-rf" dir) "") nil)

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 202 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 204 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1133,7 +1133,13 @@ func xaBeWasmLayoutDataShaken(preRecs any, nimp any, exportFidxs any, bcloRefs a
 	tailRev := xaBeWasmBuildTailRev(mod, refFinal)
 	rtdata := xaBeWasmFlattenLiveBlks(rtBlks, refFinal, nil)
 	rawKept := xaBeWasmFlattenLiveBlks(rawBlks, refFinal, nil)
-	ownKept := func() any { if (alTruthy(alGet(mc3b, "mcu-nogc")) || alTruthy(xaBeWasmO(mc3b, "compact"))) { return xaBeWasmShakeOwnData(owndata, refFinal, pairp(alGet(mc3b, "thunk-ord")), nil) }; return owndata }()
+	ownKept := xaBeWasmShakeOwnData(
+		owndata,
+		refFinal,
+		pairp(alGet(mc3b, "thunk-ord")),
+		alOr(alGet(mc3b, "mcu-nogc"), func() any { return xaBeWasmO(mc3b, "compact") }),
+		nil,
+	)
 	udata := func() any {
 		__th_1 := d7
 		__th_2 := xaEmitDataStrs(nth(2, jf), mod, __th_1)
@@ -1487,6 +1493,7 @@ func xaBeWasmCapsRtName(nm any, m any) any {
 				alEqual(nm, "rt_b_sym") ||
 				alEqual(nm, "rt_str_range_to_sym") ||
 				alEqual(nm, "rt_b_slice_to_symbol") ||
+				alEqual(nm, "rt_b_xa_try") ||
 				alTruthy(xaBeWasmStrHasP(nm, "parse_lisp")) ||
 				alEqual(nm, "rt_b_format_program") ||
 				alTruthy(xaBeWasmStrHasP(nm, "wire_dec"))) {
@@ -1573,6 +1580,7 @@ func xaBeWasmCapsRtName(nm any, m any) any {
 		m12 := func() any {
 			if (alTruthy(xaBeWasmStrHasP(nm, "_vec")) ||
 				alTruthy(xaBeWasmStrHasP(nm, "vecx")) ||
+				alEqual(nm, "rt_b_xa_try") ||
 				alTruthy(xaBeWasmStrHasP(nm, "parse_lisp")) ||
 				alTruthy(xaBeWasmStrHasP(nm, "wire_dec"))) {
 				return alPut(m11, "has-vec", true)
@@ -1580,7 +1588,8 @@ func xaBeWasmCapsRtName(nm any, m any) any {
 				return m11
 			}
 		}()
-		m12b := func() any { if (alEqual(nm, "rt_b_spawn") || alEqual(nm, "rt_b_self") || alEqual(nm, "rt_b_make_pid")) { return alPut(m12, "has-pid", true) }; return m12 }()
+		m12a := func() any { if alEqual(nm, "rt_b_xa_try") { return alPut(m12, "uses-try", true) }; return m12 }()
+		m12b := func() any { if (alEqual(nm, "rt_b_spawn") || alEqual(nm, "rt_b_self") || alEqual(nm, "rt_b_make_pid")) { return alPut(m12a, "has-pid", true) }; return m12a }()
 		m13 := func() any { if alTruthy(xaBeWasmStrHasP(nm, "wire_dec")) { return xaBeWasmCapsAllSubtypes(m12b) }; return m12b }()
 		if (alTruthy(xaBeWasmStrHasP(nm, "big")) ||
 			alTruthy(xaBeWasmStrHasP(nm, "rt_b_u64")) ||
@@ -2134,7 +2143,7 @@ func xaBeWasmBuildPromoPlan(recs any, mc any) any {
 		return mc
 	} else {
 		cntM := xaBeWasmPromoScanRecs(recs, map[any]any{})
-		gbase := alWrap((func() any { if alTruthy(xaBeWasmHasTgP(mc)) { return 30 }; return 28 }() + func() any { if alTruthy(xaBeWasmHasImpP(mc)) { return 6 }; return 0 }()))
+		gbase := alWrap((func() any { if alTruthy(xaBeWasmHasTgP(mc)) { return 30 }; return 28 }() + func() any { if alTruthy(xaBeWasmHasImpP(mc)) { return 1 }; return 0 }()))
 		hasT := func() any {
 			c := alGet(cntM, "rt_val_t")
 			return ((!(c == nil)) && (c >= 2))
@@ -4810,33 +4819,51 @@ func xaBeWasmGenExportLeaf(csym any, pvts any, rvt any, ps any, wle any, ret any
 
 // Drop unreferenced large static buffers (`rt_wasm_crc32c_tab` 4 KiB, `rt_wasm_tail_argv` 8 KiB, `rt_wasm_msg_i64ovf`) from `owndata`.
 // local
-func xaBeWasmShakeOwnData(xs any, refFinal any, hasThunks any, acc any) any {
+func xaBeWasmShakeOwnData(xs any, refFinal any, hasThunks any, dietP any, acc any) any {
 	if (xs == nil) {
 		return reverse(acc)
 	} else {
 		x := alHead(xs)
-		if (pairp(x) &&
+		if (alTruthy(dietP) &&
+			pairp(x) &&
 			(alHead(x) == 0) &&
 			alEqual(nth(1, x), "rt_wasm_crc32c_tab") &&
 			(!(alHas(refFinal, "rt_wasm_crc32c_tab"))) &&
 			pairp(alTail(xs))) {
-			return xaBeWasmShakeOwnData(alTail(alTail(xs)), refFinal, hasThunks, acc)
-		} else if (pairp(x) &&
+			return xaBeWasmShakeOwnData(alTail(alTail(xs)), refFinal, hasThunks, dietP, acc)
+		} else if (alTruthy(dietP) &&
+			pairp(x) &&
 			(alHead(x) == 0) &&
 			alEqual(nth(1, x), "rt_wasm_tail_argv") &&
 			(!alTruthy(hasThunks)) &&
 			(!(alHas(refFinal, "rt_wasm_tail_argv"))) &&
 			pairp(alTail(xs))) {
-			return xaBeWasmShakeOwnData(alTail(alTail(xs)), refFinal, hasThunks, acc)
-		} else if (pairp(x) &&
+			return xaBeWasmShakeOwnData(alTail(alTail(xs)), refFinal, hasThunks, dietP, acc)
+		} else if (alTruthy(dietP) &&
+			pairp(x) &&
 			(alHead(x) == 0) &&
 			alEqual(nth(1, x), "rt_wasm_msg_i64ovf") &&
 			(!(alHas(refFinal, "rt_wasm_msg_i64ovf"))) &&
 			pairp(alTail(xs)) &&
 			pairp(alTail(alTail(xs)))) {
-			return xaBeWasmShakeOwnData(alTail(alTail(alTail(xs))), refFinal, hasThunks, acc)
+			return xaBeWasmShakeOwnData(alTail(alTail(alTail(xs))), refFinal, hasThunks, dietP, acc)
+		} else if (pairp(x) &&
+			(alHead(x) == 0) &&
+			alEqual(nth(1, x), "rt_wasm_try_syms") &&
+			(!(alHas(refFinal, "rt_wasm_try_syms"))) &&
+			pairp(alTail(xs)) &&
+			pairp(alTail(alTail(xs)))) {
+			return xaBeWasmShakeOwnData(alTail(alTail(alTail(xs))), refFinal, hasThunks, dietP, acc)
+		} else if (pairp(x) &&
+			(alHead(x) == 0) &&
+			(alEqual(nth(1, x), "rt_wasm_ok") ||
+				alEqual(nth(1, x), "rt_wasm_err") ||
+				alEqual(nth(1, x), "rt_wasm_msg_bad_try")) &&
+			(!(alHas(refFinal, nth(1, x)))) &&
+			pairp(alTail(xs))) {
+			return xaBeWasmShakeOwnData(alTail(alTail(xs)), refFinal, hasThunks, dietP, acc)
 		} else {
-			return xaBeWasmShakeOwnData(alTail(xs), refFinal, hasThunks, alCons(x, acc))
+			return xaBeWasmShakeOwnData(alTail(xs), refFinal, hasThunks, dietP, alCons(x, acc))
 		}
 	}
 }
@@ -4902,6 +4929,105 @@ func xaBeWasmSaveState(sv any, mc any, acc any) any {
 			lset(alWrap((sv + 5))),
 		)
 	}
+}
+
+// Body of rt_wasm_host_return(target_rec: i64): cold recovery when a host import returns with `$act != 2` or
+// `$imp_rec != target_rec` (a re-entered export trapped or unwound through a nested host JS exception). Walks the
+// `$imp_rec` chain to the outermost abandoned record above `target_rec`, restores its saved state, poisons busy
+// handles, and sets `$act = 1`.
+func xaBeWasmHostReturnBody(mc any) any {
+	tgP := xaBeWasmHasTgP(mc)
+	tryP := xaBeWasmUsesTryP(mc)
+	scr56 := (xaBeWasmScratch(mc) + 56)
+	scr60 := (xaBeWasmScratch(mc) + 60)
+	scr72 := (xaBeWasmScratch(mc) + 72)
+	return xaBeWasmAsm(
+		nil,
+		callFn("rt_wasm_sync_memlim", mc),
+		gget(xaBeWasmGImpRec()),
+		ltee(3),
+		i64(0),
+		op(82),
+		lget(3),
+		lget(0),
+		op(82),
+		op(113),
+		if_(64),
+		xaObjWasmBlock(64),
+		xaObjWasmLoop(64),
+		lget(3),
+		op(167),
+		mem(41, 3, 0),
+		ltee(4),
+		lget(0),
+		op(81),
+		lget(4),
+		op(80),
+		op(114),
+		xaObjWasmBrIf(1),
+		lget(4),
+		lset(3),
+		br(0),
+		end(),
+		end(),
+		lget(3),
+		gset(xaBeWasmGImpRec()),
+		xaBeWasmRestoreImpRecAt(1, 2, mc),
+		xaBeWasmPoisonBusyHandles(mc),
+		xaBeWasmAccAppend(
+			func() any {
+				if alTruthy(tryP) {
+					return xaBeWasmAsm(
+						nil,
+						i32(scr56),
+						lget(1),
+						mem(40, 2, 40),
+						mem(54, 2, 0),
+						i32(scr60),
+						lget(1),
+						mem(40, 2, 44),
+						mem(54, 2, 0),
+						i32(scr72),
+						lget(1),
+						mem(41, 3, 64),
+						mem(55, 3, 0),
+					)
+				} else {
+					return nil
+				}
+			}(),
+		),
+		xaBeWasmAccAppend(
+			func() any {
+				if alTruthy(tgP) {
+					return xaBeWasmAsm(
+						nil,
+						lget(1),
+						mem(41, 3, 48),
+						gset(xaBeWasmGTgSsp()),
+						lget(1),
+						mem(41, 3, 56),
+						gset(xaBeWasmGTgState()),
+					)
+				} else {
+					return nil
+				}
+			}(),
+		),
+		lget(1),
+		mem(41, 3, 0),
+		gset(xaBeWasmGImpRec()),
+		lget(1),
+		op(173),
+		i64(xaBeWasmHostRecSize()),
+		op(124),
+		gset(xaBeWasmGSsp()),
+		else_(),
+		xaBeWasmPoisonBusyHandles(mc),
+		end(),
+		i32(1),
+		gset(xaBeWasmGAct()),
+	)
 }
 
 // True when `cn` is a Wasm-owned compact-TC-safe runtime GC helper allowed to receive `tc` (`(tc-load base)`).
@@ -5264,6 +5390,7 @@ func xaBeWasmRtNogrowP(nm any) any {
 		alEqual(nm, "rt_wasm_wall_ns") ||
 		alEqual(nm, "rt_wasm_oob_trap") ||
 		alEqual(nm, "rt_wasm_stack_trap") ||
+		alEqual(nm, "rt_wasm_bad_try_trap") ||
 		alEqual(nm, "rt_w1d_vec_writable") ||
 		alEqual(nm, "rt_w1d_in_nursery") ||
 		alEqual(nm, "rt_w1d_hash_seed"))
@@ -5367,5 +5494,14 @@ func xaBeWasmNogrowSet(fns any) any {
 	known := xaBeWasmFnNameSet(fns, map[any]any{})
 	sm := xaBeWasmGrowSummaries(fns, known, nil, map[any]any{})
 	return xaBeWasmGcComplement(fns, xaBeWasmGcClose(alHead(sm), alTail(sm), map[any]any{}), map[any]any{})
+}
+
+// Compact Wasm32 `rt_b_error`, `rt_wasm_error_str`, and outlined guard helpers (parsed via `xa-std-parse-lisp`
+// for 0 B quote-init `.text` overhead; includes untruncated `xa-try` error stashing when `try-p`).
+func xaBeWasmDietErrorRoutines(tryP any, arenaP any) any {
+	return xaAppendFast(
+		func() any { if alTruthy(tryP) { return xaBeWasmDietTryStashRoutines(arenaP) }; return nil }(),
+		xaStdParseLisp(alCat("(routine \"rt_wasm_error_str\" ((msg val)) -> () (attrs noguard noreturn)", func() any { if alTruthy(tryP) { return " (if (!= (call \"rt_try_stash_str\" msg) 0) (progn (sys-void exit_group 1) (ret)))" }; return "" }(), " (call-void \"rt_restore_heap_regs\") (call-void \"rt_write_cstr\" 2 (data \"rt_d_err_pfx\")) (call-void \"rt_write_cstr\" 2 msg) (call-void \"rt_fatal_nl\" msg) (sys-void exit_group 1) (ret)) (routine \"rt_err_val\" ((a val)) -> () (attrs noguard noreturn) (call-void \"rt_restore_heap_regs\") (let ((s val (if (== (and (val->i64 a) 7) 2) a (call \"rt_b_format_sexp\" a))))", func() any { if alTruthy(tryP) { return " (if (!= (call \"rt_try_stash_str\" s) 0) (progn (sys-void exit_group 1) (ret)))" }; return "" }(), " (call-void \"rt_write_cstr\" 2 (data \"rt_d_err_pfx\")) (call-void \"rt_write_cstr\" 2 s)) (call-void \"rt_write_cstr\" -3 (data \"rt_d_nl\")) (sys-void exit_group 1) (ret)) (routine \"rt_b_error\" ((argc i64) (argv ptr)) -> () (attrs noguard noreturn)", func() any { if alTruthy(tryP) { return " (if (== argc 1) (tailcall \"rt_err_val\" (load val argv 0)))" }; return "" }(), " (let ((av i64 (ptr->i64 argv)) (i i64 0)) (call-void \"rt_restore_heap_regs\") (call-void \"rt_write_cstr\" 2 (data \"rt_d_err_pfx\")) (if (<= argc 0) (call-void \"rt_write_cstr\" 2 (data \"rt_d_msg_error\"))) (while (< i argc) (if (> i 0) (call-void \"rt_write_cstr\" 2 (data \"rt_d_sp\"))) (let* ((a val (loadx val (i64->ptr av) i 8 0)) (s val (if (== (and (val->i64 a) 7) 2) a (call \"rt_b_format_sexp\" a)))) (call-void \"rt_write_cstr\" 2 s)) (set! i (+ i 1)))", func() any { if alTruthy(tryP) { return " (call-void \"rt_try_stash_argv\" argc av)" }; return "" }(), " (call-void \"rt_write_cstr\" -3 (data \"rt_d_nl\")) (sys-void exit_group 1) (ret))) (routine \"rt_wasm_chk_tag2\" ((v val)) -> () (attrs noguard) (if (!= (and (val->i64 v) 7) 2) (call-void \"rt_err_type\")) (ret)) (routine \"rt_wasm_chk_pair\" ((v val)) -> () (attrs noguard) (if (!= (and (val->i64 v) 7) 1) (call-void \"rt_err_pair\")) (ret)) (routine \"rt_wasm_chk_sub\" ((v val) (sub i64)) -> () (attrs noguard) (let ((w i64 (val->i64 v))) (if (or (!= (and w 7) 5) (!= (and (load i64 (i64->ptr (- w 5)) 0) 248) sub)) (call-void \"rt_err_type\"))) (ret)) (routine \"rt_wasm_vref0\" ((v val)) -> (val) (attrs noguard) (let ((p ptr (i64->ptr (- (val->i64 v) 5)))) (if (== (and (load i64 p 0) 248) 104) (ret (load val p 16)) (ret (load val p 8))))) (routine \"rt_wasm_vref1\" ((v val)) -> (val) (attrs noguard) (tailcall \"rt_b_vec_ref\" v (i64->val 8))) (routine \"rt_wasm_match_adt2\" ((v val) (vlen val) (t0 i64) (t1 i64) (ma val) (mf val)) -> (i64) (attrs noguard) (let ((lf i64 (val->i64 vlen))) (if (< lf 8) (call-void \"rt_wasm_error_str\" mf)) (let ((tg i64 (val->i64 (call \"rt_wasm_vref0\" v)))) (if (== tg t0) (progn (if (!= lf 16) (call-void \"rt_wasm_error_str\" ma)) (ret 1))) (if (== tg t1) (progn (if (!= lf 16) (call-void \"rt_wasm_error_str\" ma)) (ret 0))) (call-void \"rt_wasm_error_str\" mf) (ret 0)))) (routine \"rt_wasm_chk_i64\" ((v val)) -> () (attrs noguard) (if (!= (and (val->i64 v) 7) 0) (call-void \"rt_err_i64_val\" v)) (ret)) (routine \"rt_wasm_chk_int\" ((v val)) -> () (attrs noguard) (if (!= (and (val->i64 v) 7) 0) (call-void \"rt_err_not_num\")) (ret)) (routine \"rt_wasm_chk_tag_msg\" ((v val) (tg i64) (msg val)) -> () (attrs noguard) (if (!= (and (val->i64 v) 7) tg) (call-void \"rt_wasm_error_str\" msg)) (ret)) (routine \"rt_wasm_chk_struct\" ((v val) (len_fx i64) (sym val)) -> () (attrs noguard) (let ((w i64 (val->i64 v))) (if (and (== (and w 7) 5) (== (and (load i64 (i64->ptr (- w 5)) 0) 248) 104) (== (shl (load i64 (i64->ptr (- w 5)) 8) 3) len_fx) (== (val->i64 (load val (i64->ptr (- w 5)) 16)) (val->i64 sym))) (ret)) (call-void \"rt_wasm_error_str\" (data \"rt_d_msg_type\")) (ret))) (routine \"rt_wasm_chk_adt\" ((v val) (lo_w i64) (hi_w i64)) -> (i64) (attrs noguard) (let ((w i64 (val->i64 v))) (if (and (== (and w 7) 5) (== (and (load i64 (i64->ptr (- w 5)) 0) 248) 104)) (let ((lfx i64 (shl (load i64 (i64->ptr (- w 5)) 8) 3))) (if (>= lfx 8) (let ((t0 i64 (val->i64 (load val (i64->ptr (- w 5)) 16)))) (if (and (== (and t0 7) 0) (>= t0 lo_w) (< t0 hi_w)) (ret lfx)))))) (call-void \"rt_wasm_error_str\" (data \"rt_d_msg_type\")) (ret 0))) (routine \"rt_wasm_f64_from_num\" ((x val)) -> (val) (attrs noguard) (let* ((w i64 (val->i64 x)) (tg i64 (and w 7))) (if (== tg 0) (tailcall \"rt_f64_box\" (i64->f64 (sar w 3)))) (if (== tg 5) (progn (if (!= (and (load i64 (i64->ptr (- w 5)) 0) 248) 216) (progn (call-void \"rt_err_not_num\") (ret (nil)))) (ret x))) (if (== tg 6) (let ((f f64 (call \"rt_f64_unbox\" x))) (tailcall \"rt_f64_box\" f))) (call-void \"rt_err_not_num\") (ret (nil)))) (routine \"rt_b_error_str\" ((msg val)) -> () (attrs noguard noreturn) (if (== (and (val->i64 msg) 7) 2) (tailcall \"rt_wasm_error_str\" msg)) (tailcall \"rt_wasm_error_str\" (data \"rt_d_msg_error\"))) (routine \"rt_err_vsz\" ((mx i64)) -> () (attrs noguard noreturn) (call-void \"rt_restore_heap_regs\") (if (not (or (== mx 33554432) (== mx 134217724) (== mx 268435456))) (tailcall \"rt_prim_oob\")) (call-void \"rt_write_cstr\" 2 (data \"rt_d_err_pfx\")) (call-void \"rt_write_cstr\" 2 (data \"rt_d_ef_vsz1\")) (let ((buf ptr (alloca 16)) (idx i64 16) (u i64 mx)) (while (!= u 0) (set! idx (- idx 1)) (store i8 buf idx (trunc i8 (+ (urem u 10) 48))) (set! u (udiv u 10))) (call-void \"rt_write_all\" 2 (+ (ptr->i64 buf) idx) (- 16 idx))) (call-void \"rt_write_cstr\" 2 (data \"rt_d_ef_vsz2\")) (sys-void exit_group 1) (ret))")),
+	)
 }
 

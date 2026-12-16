@@ -1451,11 +1451,21 @@ xa_obj_wasm_pp_body_rw(Body, Np, Locals, Rv, TrapFn) ->
     R = xa_obj_wasm_pp_rw(Body, [al_nth(0, Sc), Copies, Aliased], 0, W, -1, 0, nil, Pre),
     case (W =:= 0) of
         true -> R;
-        false -> Tail = case (W =:= 2) of
+        false -> NoehTry = (TrapFn < 0),
+        Tfn = case al_truthy(NoehTry) of
+            true -> al_wrap((-1 - TrapFn));
+            false -> TrapFn
+        end,
+        Tail = case (W =:= 2) of
             true -> xa_obj_wasm_end(xa_obj_wasm_return(xa_obj_wasm_end(al_car(R))));
             false -> xa_obj_wasm_end(al_car(R))
         end,
-        [xa_obj_wasm_unreachable(al_cons([call, 16, TrapFn], Tail)) | al_cons(TrapFn, al_cdr(R))]
+        A1 = al_cons([call, 16, Tfn], Tail),
+        A2 = case al_truthy(NoehTry) of
+            true -> xa_obj_wasm_return(xa_be_wasm_push_zero_rets(Rv, A1));
+            false -> xa_obj_wasm_unreachable(A1)
+        end,
+        [A2 | al_cons(Tfn, al_cdr(R))]
     end.
 
 %% Split a list after its first n elements: (prefix . rest).

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 256 fns, 0 structs | 1 effectful]
+// [Alien pure view (cpp) | 252 fns, 0 structs | 1 effectful]
 
 #include <any>
 #include <cstddef>
@@ -535,8 +535,6 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_be_wasm_fatal_stub_body(auto lbl, auto n, auto mc);
 [[nodiscard]] AlVal xa_be_wasm_restore_state_body(auto mc);
 [[nodiscard]] AlVal xa_be_wasm_sync_pages_g(auto mc, auto acc);
-[[nodiscard]] AlVal xa_be_wasm_host_enter_nest_body(auto mc);
-[[nodiscard]] AlVal xa_be_wasm_host_return_body(auto mc);
 [[nodiscard]] AlVal xa_be_wasm_reset_state_body(auto mc);
 [[nodiscard]] AlVal xa_be_wasm_thunk_args(auto ptys, auto i, auto acc);
 [[nodiscard]] AlVal xa_be_wasm_thunk_ret(auto rvt, auto acc);
@@ -548,6 +546,7 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_be_wasm_init_try(auto mc, auto acc);
 [[nodiscard]] AlVal xa_be_wasm_init_catch(auto mc, auto acc);
 [[nodiscard]] AlVal xa_be_wasm_o(auto mc, auto k);
+[[nodiscard]] AlVal xa_be_wasm_helper_guard_ex(auto sv, auto bt, auto body, auto dflt, auto edflt, auto mc);
 [[nodiscard]] AlVal xa_be_wasm_helper_guard(auto sv, auto bt, auto body, auto dflt, auto mc);
 [[nodiscard]] AlVal xa_be_wasm_exit_throw(auto mc, auto acc);
 [[nodiscard]] AlVal xa_be_wasm_segments_loop(auto bs, auto pos, auto cur, auto cur_start, auto zrun, auto remaining, auto acc);
@@ -742,64 +741,19 @@ inline std::string al_string_downcase(std::string s) {
   return (al_is_map(fns) && (!(al_is_null(al_get(fns, "rt_wasm_retguard_state")))));
 }
 
-/// True when the module declares at least one `extern-c` host import and uses the `-O2`/non-compact 1-deep global fast path.
+/// True when the module declares at least one `extern-c` host import (uses lazy `$act == 2` + `$g_pages` fast path).
 [[nodiscard]] AlVal xa_be_wasm_has_imp_p(auto mc) {
   const auto imps = al_if(al_is_map(mc), [&]() { return al_get(mc, "imports"); }, [&]() { return nullptr; });
-  return al_and(
-    al_is_map(imps),
-    [&]() -> AlVal {
-      return al_and(
-        (al_len(imps) > int64_t{0}),
-        [&]() -> AlVal {
-          return al_or(
-            (!(al_truthy(xa_be_wasm_o(mc, "compact")))),
-            [&]() -> AlVal {
-              return xa_be_wasm_o(mc, "o2");
-            }
-          );
-        }
-      );
-    }
-  );
+  return (al_is_map(imps) && (al_len(imps) > int64_t{0}));
 }
 
-/// First global index of the optional 6-global host-import fast-path bank (sits right after optional tail-guard globals).
-[[nodiscard]] AlVal xa_be_wasm_g_imp_base(auto mc) {
+/// Cached linear-memory page count global (`i32`, sits right after optional tail-guard globals).
+[[nodiscard]] AlVal xa_be_wasm_g_pages(auto mc) {
   if (al_truthy(xa_be_wasm_has_tg_p(mc))) {
     return int64_t{30};
   } else {
     return int64_t{28};
   }
-}
-
-/// Cached linear-memory page count global (`i32`) for zero-call host-return memory-growth checks.
-[[nodiscard]] AlVal xa_be_wasm_g_pages(auto mc) {
-  return xa_be_wasm_g_imp_base(mc);
-}
-
-/// 1-deep global host-import saved `$ssp` slot.
-[[nodiscard]] AlVal xa_be_wasm_g_fast_ssp(auto mc) {
-  return al_fx_add(xa_be_wasm_g_imp_base(mc), int64_t{1});
-}
-
-/// 1-deep global host-import saved `$fp` slot.
-[[nodiscard]] AlVal xa_be_wasm_g_fast_fp(auto mc) {
-  return al_fx_add(xa_be_wasm_g_imp_base(mc), int64_t{2});
-}
-
-/// 1-deep global host-import saved arena-depth slot.
-[[nodiscard]] AlVal xa_be_wasm_g_fast_ad(auto mc) {
-  return al_fx_add(xa_be_wasm_g_imp_base(mc), int64_t{3});
-}
-
-/// 1-deep global host-import saved FFI-cleanup-head slot.
-[[nodiscard]] AlVal xa_be_wasm_g_fast_fc(auto mc) {
-  return al_fx_add(xa_be_wasm_g_imp_base(mc), int64_t{4});
-}
-
-/// 1-deep global host-import saved c-str-scratch-top slot.
-[[nodiscard]] AlVal xa_be_wasm_g_fast_cs(auto mc) {
-  return al_fx_add(xa_be_wasm_g_imp_base(mc), int64_t{5});
 }
 
 /// Lowest shadow-stack address ordinary functions may allocate down to; the 64 KiB red zone below it is reserved for
@@ -828,10 +782,10 @@ inline std::string al_string_downcase(std::string s) {
   return al_fx_add(xa_be_wasm_tc_base(), int64_t{70088});
 }
 
-/// Bytes of a host import record on the shadow stack: {prev record, $fp, arena depth, FFI cleanup head, c-str scratch
-/// top, $act} at offsets 0..40.
+/// Bytes of a lazy re-entry host import record on the shadow stack: {prev record, $fp, arena depth, FFI cleanup head,
+/// c-str scratch top, try_depth|err_flag, $tg_ssp, $tg_state} (aligned to 80 bytes).
 [[nodiscard]] AlVal xa_be_wasm_host_rec_size() {
-  return int64_t{48};
+  return int64_t{80};
 }
 
 /// Static message reported by rt_wasm_oob_trap (formatted like rt_fatal_str output).
@@ -842,6 +796,11 @@ inline std::string al_string_downcase(std::string s) {
 /// Static message reported by rt_wasm_stack_trap when the shadow stack floor is reached.
 [[nodiscard]] AlVal xa_be_wasm_msg_stk() {
   return "LispError: Stack overflow\n";
+}
+
+/// Static message reported when `xa-try` receives a non-function argument (matches native x86-64/AArch64).
+[[nodiscard]] AlVal xa_be_wasm_msg_bad_try() {
+  return "LispError: xa-try expects a 0-arg function\n";
 }
 
 /// Type index of the uniform closure signature (env i64, argv i32, argc i32) -> i64.
@@ -992,6 +951,15 @@ inline std::string al_string_downcase(std::string s) {
           al_list(al_sym("xa-be-wasm-fidx"), al_head(a), al_head(al_tail(a)))
         ),
         sexp(al_sym("xa-obj-wasm-unreachable")),
+        sexp(al_sym("xa-obj-wasm-end"))
+      )),
+      "trap-if-r"(al_list(
+        sexp(al_sym("xa-obj-wasm-if"), int64_t{64}),
+        al_list(
+          al_sym("xa-obj-wasm-call"),
+          al_list(al_sym("xa-be-wasm-fidx"), al_head(a), al_nth(int64_t{2}, a))
+        ),
+        al_list(al_sym("xa-be-wasm-trap-tail"), al_nth(int64_t{1}, a), al_nth(int64_t{2}, a)),
         sexp(al_sym("xa-obj-wasm-end"))
       )),
       else_(al_list(form))
@@ -2152,6 +2120,93 @@ inline std::string al_string_downcase(std::string s) {
       sexp(al_sym("i64")),
       sexp(al_sym("attrs"), al_sym("noguard")),
       sexp(al_sym("ret"), int64_t{0})
+    ),
+    sexp(
+      al_sym("routine"),
+      "rt_fatal_nl",
+      sexp(sexp(al_sym("msg"), al_sym("val"))),
+      al_sym("->"),
+      nullptr,
+      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(
+        al_sym("let*"),
+        sexp(
+          sexp(
+            al_sym("obj"),
+            al_sym("i64"),
+            sexp(al_sym("-"), sexp(al_sym("val->i64"), al_sym("msg")), int64_t{2})
+          ),
+          sexp(
+            al_sym("n"),
+            al_sym("i64"),
+            sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("obj")), int64_t{8})
+          )
+        ),
+        sexp(
+          al_sym("if"),
+          sexp(al_sym(">"), al_sym("n"), int64_t{0}),
+          sexp(
+            al_sym("if"),
+            sexp(
+              al_sym("=="),
+              sexp(
+                al_sym("zext"),
+                al_sym("i64"),
+                sexp(
+                  al_sym("load"),
+                  al_sym("i8"),
+                  sexp(al_sym("i64->ptr"), al_sym("obj")),
+                  sexp(al_sym("+"), int64_t{15}, al_sym("n"))
+                )
+              ),
+              int64_t{10}
+            ),
+            sexp(al_sym("ret"))
+          )
+        ),
+        sexp(al_sym("call-void"), "rt_write_cstr", int64_t{-3}, sexp(al_sym("data"), "rt_d_nl")),
+        sexp(al_sym("ret"))
+      )
+    ),
+    sexp(
+      al_sym("routine"),
+      "rt_b_print_err",
+      sexp(sexp(al_sym("argc"), al_sym("i64")), sexp(al_sym("argv"), al_sym("ptr"))),
+      al_sym("->"),
+      sexp(al_sym("val")),
+      sexp(al_sym("tailcall"), "rt_print_fd", int64_t{-2}, al_sym("argc"), al_sym("argv"))
+    ),
+    sexp(
+      al_sym("routine"),
+      "rt_b_print_err_str",
+      sexp(sexp(al_sym("s"), al_sym("val"))),
+      al_sym("->"),
+      sexp(al_sym("val")),
+      sexp(
+        al_sym("if"),
+        sexp(
+          al_sym("and"),
+          sexp(al_sym("=="), sexp(al_sym("tc-load"), al_sym("sandbox")), int64_t{2}),
+          sexp(
+            al_sym("=="),
+            sexp(al_sym("and"), sexp(al_sym("tc-load"), al_sym("caps-mask")), int64_t{1}),
+            int64_t{0}
+          )
+        ),
+        sexp(al_sym("call-void"), "rt_sb_cap_err")
+      ),
+      sexp(
+        al_sym("if"),
+        sexp(
+          al_sym("!="),
+          sexp(al_sym("and"), sexp(al_sym("val->i64"), al_sym("s")), int64_t{7}),
+          int64_t{2}
+        ),
+        sexp(al_sym("call-void"), "rt_err_type")
+      ),
+      sexp(al_sym("call-void"), "rt_write_cstr", int64_t{-2}, al_sym("s")),
+      sexp(al_sym("call-void"), "rt_write_cstr", int64_t{-2}, sexp(al_sym("data"), "rt_d_nl")),
+      sexp(al_sym("ret"), al_sym("s"))
     ),
     sexp(
       al_sym("routine"),
@@ -3732,7 +3787,7 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_be_wasm_stub_specs() {
   return xa_append_fast(
     xa_be_wasm_compact_specs(),
-    xa_be_wasm_parse_stubs_str("rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_lib_run_trim_gc_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:-:- __wasm_host_enter_nest:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- rt_wasm_shadow_avail:-:6 ")
+    xa_be_wasm_parse_stubs_str("rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_b_xa_try:v:v rt_wasm_try_msg:-:v rt_wasm_bad_try_trap:-:- rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_lib_run_trim_gc_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:6:- rt_wasm_reenter_push:-:- rt_wasm_reenter_pop:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- rt_wasm_shadow_avail:-:6 ")
   );
 }
 
@@ -3804,7 +3859,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Dispatch apply's vector through a counted, non-moving copy of its argument values.
 [[nodiscard]] AlVal xa_be_wasm_call_vector_body(auto mc) {
-  const auto fx = xa_be_wasm_gen_fx(int64_t{2}, int64_t{1030});
+  const auto fx = al_put(xa_be_wasm_gen_fx(int64_t{2}, int64_t{1030}), "res", al_list(int64_t{126}));
   const auto vec = al_get(fx, "ti");
   const auto argc = al_get(fx, "ti2");
   return al_list(
@@ -3816,13 +3871,13 @@ inline std::string al_string_downcase(std::string s) {
       op(int64_t{131}),
       i64(int64_t{4}),
       op(int64_t{82}),
-      trap_if("rt_err_notfn", mc),
+      trap_if_r("rt_err_notfn", al_list(int64_t{126}), mc),
       lget(int64_t{1}),
       i64(int64_t{7}),
       op(int64_t{131}),
       i64(int64_t{5}),
       op(int64_t{82}),
-      trap_if("rt_err_not_vec", mc),
+      trap_if_r("rt_err_not_vec", al_list(int64_t{126}), mc),
       lget(int64_t{1}),
       i64(int64_t{5}),
       op(int64_t{125}),
@@ -3833,13 +3888,13 @@ inline std::string al_string_downcase(std::string s) {
       op(int64_t{131}),
       i64(int64_t{104}),
       op(int64_t{82}),
-      trap_if("rt_err_not_vec", mc),
+      trap_if_r("rt_err_not_vec", al_list(int64_t{126}), mc),
       lget(vec),
       mem(int64_t{41}, int64_t{3}, int64_t{8}),
       ltee(al_get(fx, "tb")),
       i64(int64_t{1030}),
       op(int64_t{86}),
-      trap_if("rt_prim_oob", mc),
+      trap_if_r("rt_prim_oob", al_list(int64_t{126}), mc),
       lget(al_get(fx, "tb")),
       op(int64_t{167}),
       lset(argc),
@@ -3961,7 +4016,7 @@ inline std::string al_string_downcase(std::string s) {
         op(int64_t{131}),
         i64(int64_t{4}),
         op(int64_t{82}),
-        trap_if("rt_err_notfn", mc),
+        trap_if_r("rt_err_notfn", al_list(int64_t{126}), mc),
         lget(int64_t{0}),
         lget(int64_t{2}),
         op(int64_t{167}),
@@ -3972,6 +4027,8 @@ inline std::string al_string_downcase(std::string s) {
       )
     )),
     "rt_call_clo_vec"(xa_be_wasm_call_vector_body(mc)),
+    "rt_b_xa_try"(xa_be_wasm_xa_try_body(mc)),
+    "rt_wasm_try_msg"(xa_be_wasm_try_msg_body(mc)),
     ("rt_sha256_blocks_shani"("rt_sb_longjmp", "rt_jit_invoke_tramp", "rt_lib_run_init_on_tc", "rt_lib_run_trim_gc_on_tc"))(al_list(nullptr, xa_obj_wasm_unreachable(nullptr))),
     "rt_crc32c_hw"(al_list(nullptr, xa_obj_wasm_i64_const(int64_t{0}, nullptr))),
     "rt_clone_thread"(al_list(nullptr, xa_obj_wasm_i64_const(int64_t{-38}, nullptr))),
@@ -4022,21 +4079,62 @@ inline std::string al_string_downcase(std::string s) {
         xa_be_wasm_lasterr_append(int64_t{1}, int64_t{2}, int64_t{3}, mc),
         end()
       );
+      const auto try_ret = [&]() -> AlVal {
+        if (al_truthy(xa_be_wasm_uses_try_p(mc))) {
+          return xa_be_wasm_asm(
+            nullptr,
+            lget(int64_t{0}),
+            i64(int64_t{2}),
+            op(int64_t{81}),
+            lget(int64_t{0}),
+            i64(int64_t{-3}),
+            op(int64_t{81}),
+            op(int64_t{114}),
+            i32((scr + int64_t{56})),
+            mem(int64_t{40}, int64_t{2}, int64_t{0}),
+            i32(int64_t{0}),
+            op(int64_t{71}),
+            op(int64_t{113}),
+            if_(int64_t{64}),
+            lget(int64_t{2}),
+            ret(),
+            end()
+          );
+        } else {
+          return nullptr;
+        }
+      }();
+      const auto norm_fd = xa_be_wasm_asm(
+        nullptr,
+        lget(int64_t{0}),
+        i64(int64_t{3}),
+        op(int64_t{124}),
+        i64(int64_t{1}),
+        op(int64_t{88}),
+        if_(int64_t{64}),
+        i64(int64_t{2}),
+        lset(int64_t{0}),
+        end()
+      );
       if (al_truthy(wasi)) {
-        return xa_be_wasm_wasi_fd_io(scr, "wasi_fd_write", mc, pre);
+        return xa_be_wasm_wasi_fd_io(
+          scr,
+          "wasi_fd_write",
+          mc,
+          xa_be_wasm_asm(pre, xa_be_wasm_acc_append(try_ret), xa_be_wasm_acc_append(norm_fd))
+        );
       } else {
         return al_list(
           al_list(int64_t{127}, int64_t{127}),
           xa_be_wasm_asm(
             pre,
+            xa_be_wasm_acc_append(try_ret),
+            xa_be_wasm_acc_append(norm_fd),
             lget(int64_t{0}),
             i64(int64_t{1}),
-            op(int64_t{81}),
-            lget(int64_t{0}),
-            i64(int64_t{2}),
-            op(int64_t{81}),
-            op(int64_t{114}),
-            op(int64_t{69}),
+            op(int64_t{125}),
+            i64(int64_t{1}),
+            op(int64_t{86}),
             if_(int64_t{64}),
             i64(int64_t{-9}),
             ret(),
@@ -4057,11 +4155,39 @@ inline std::string al_string_downcase(std::string s) {
     }()),
     "rt_wasm_host_read"(al_if(al_truthy(wasi), [&]() { return xa_be_wasm_wasi_fd_io(scr, "wasi_fd_read", mc, nullptr); }, [&]() { return al_list(nullptr, xa_obj_wasm_i64_const(int64_t{0}, nullptr)); })),
     "rt_wasm_host_exit"([&]() -> AlVal {
+      const auto try_pre = [&]() -> AlVal {
+        if (al_truthy(xa_be_wasm_uses_try_p(mc))) {
+          return xa_be_wasm_asm(
+            nullptr,
+            i32((scr + int64_t{56})),
+            mem(int64_t{40}, int64_t{2}, int64_t{0}),
+            if_(int64_t{64}),
+            xa_be_wasm_acc_append(
+              [&]() -> AlVal {
+                if (al_truthy(xa_be_wasm_o(mc, "no-eh"))) {
+                  return xa_be_wasm_asm(
+                    nullptr,
+                    i32((scr + int64_t{60})),
+                    i32(int64_t{1}),
+                    mem(int64_t{54}, int64_t{2}, int64_t{0}),
+                    ret()
+                  );
+                } else {
+                  return xa_obj_wasm_throw(xa_be_wasm_exit_tag(), nullptr);
+                }
+              }()
+            ),
+            end()
+          );
+        } else {
+          return nullptr;
+        }
+      }();
       if (al_truthy(wasi) && (!(al_truthy(al_get(mc, "lib-p"))))) {
         return al_list(
           nullptr,
           xa_be_wasm_asm(
-            nullptr,
+            try_pre,
             lget(int64_t{0}),
             op(int64_t{167}),
             call_fn("wasi_proc_exit", mc),
@@ -4072,7 +4198,7 @@ inline std::string al_string_downcase(std::string s) {
         return al_list(
           nullptr,
           xa_be_wasm_asm(
-            nullptr,
+            try_pre,
             i32((scr + int64_t{8})),
             lget(int64_t{0}),
             mem(int64_t{55}, int64_t{3}, int64_t{0}),
@@ -4154,10 +4280,18 @@ inline std::string al_string_downcase(std::string s) {
       nullptr,
       xa_be_wasm_fatal_stub_body("rt_wasm_msg_stk", al_len(xa_be_wasm_msg_stk()), mc)
     )),
+    "rt_wasm_bad_try_trap"(al_list(
+      nullptr,
+      xa_be_wasm_fatal_stub_body("rt_wasm_msg_bad_try", al_len(xa_be_wasm_msg_bad_try()), mc)
+    )),
     "rt_wasm_reset_state"(al_list(al_list(int64_t{127}, int64_t{127}), xa_be_wasm_reset_state_body(mc))),
     "rt_wasm_restore_state"(al_list(al_list(int64_t{127}), xa_be_wasm_restore_state_body(mc))),
-    "rt_wasm_host_return"(al_list(al_list(int64_t{127}, int64_t{127}), xa_be_wasm_host_return_body(mc))),
-    "__wasm_host_enter_nest"(al_list(al_list(int64_t{126}), xa_be_wasm_host_enter_nest_body(mc))),
+    "rt_wasm_host_return"(al_list(
+      al_list(int64_t{127}, int64_t{127}, int64_t{126}, int64_t{126}),
+      xa_be_wasm_host_return_body(mc)
+    )),
+    "rt_wasm_reenter_push"(al_list(al_list(int64_t{126}), xa_be_wasm_reenter_push_body(mc))),
+    "rt_wasm_reenter_pop"(al_list(al_list(int64_t{127}, int64_t{127}), xa_be_wasm_reenter_pop_body(mc))),
     "rt_wasm_sync_memlim"(al_list(
       al_list(int64_t{126}),
       xa_be_wasm_asm(
@@ -4213,7 +4347,7 @@ inline std::string al_string_downcase(std::string s) {
       op(int64_t{125}),
       gget(xa_be_wasm_g_lim(nb)),
       op(int64_t{86}),
-      trap_if("rt_wasm_oob_trap", mc),
+      trap_if_r("rt_wasm_oob_trap", al_list(int64_t{127}), mc),
       lget(int64_t{0}),
       op(int64_t{167})
     )
@@ -4393,7 +4527,7 @@ inline std::string al_string_downcase(std::string s) {
         op(int64_t{125}),
         gget(xa_be_wasm_g_lim(int64_t{16})),
         op(int64_t{86}),
-        trap_if("rt_wasm_oob_trap", mc),
+        trap_if_r("rt_wasm_oob_trap", al_list(int64_t{127}), mc),
         lget(int64_t{0}),
         op(int64_t{167})
       )
@@ -4476,6 +4610,23 @@ inline std::string al_string_downcase(std::string s) {
         lget(int64_t{0}),
         call_fn("rt_alloc_slow", mc),
         lset(int64_t{2}),
+        xa_be_wasm_acc_append(
+          [&]() -> AlVal {
+            if (al_truthy(xa_be_wasm_try_noeh_p(mc))) {
+              return xa_be_wasm_asm(
+                nullptr,
+                lget(int64_t{2}),
+                op(int64_t{80}),
+                if_(int64_t{64}),
+                i64(int64_t{0}),
+                ret(),
+                end()
+              );
+            } else {
+              return nullptr;
+            }
+          }()
+        ),
         end(),
         lget(int64_t{2}),
         op(int64_t{167}),
@@ -4492,15 +4643,21 @@ inline std::string al_string_downcase(std::string s) {
 /// write it to stderr (also the last-error buffer of export-c callers), then leave through rt_wasm_host_exit (WASI
 /// proc_exit in a standalone WASI module, else the exit tag that export-c wrappers and the entry point catch).
 [[nodiscard]] AlVal xa_be_wasm_fatal_stub_body(auto lbl, auto n, auto mc) {
-  [[maybe_unused]] const auto _x_th_1 = nullptr;
-  [[maybe_unused]] const auto _x_th_2 = xa_obj_wasm_i64_const(int64_t{2}, _x_th_1);
-  [[maybe_unused]] const auto _x_th_3 = xa_be_wasm_addr64(lbl, int64_t{0}, _x_th_2);
-  [[maybe_unused]] const auto _x_th_4 = xa_obj_wasm_i64_const(n, _x_th_3);
-  [[maybe_unused]] const auto _x_th_5 = xa_obj_wasm_call(xa_be_wasm_fidx("rt_wasm_host_write", mc), _x_th_4);
-  [[maybe_unused]] const auto _x_th_6 = xa_obj_wasm_drop(_x_th_5);
-  [[maybe_unused]] const auto _x_th_7 = xa_obj_wasm_i64_const(int64_t{1}, _x_th_6);
-  [[maybe_unused]] const auto _x_th_8 = xa_obj_wasm_call(xa_be_wasm_fidx("rt_wasm_host_exit", mc), _x_th_7);
-  return xa_obj_wasm_unreachable(_x_th_8);
+  const auto a = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = nullptr;
+    [[maybe_unused]] const auto _x_th_2 = xa_obj_wasm_i64_const(int64_t{2}, _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = xa_be_wasm_addr64(lbl, int64_t{0}, _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = xa_obj_wasm_i64_const(n, _x_th_3);
+    [[maybe_unused]] const auto _x_th_5 = xa_obj_wasm_call(xa_be_wasm_fidx("rt_wasm_host_write", mc), _x_th_4);
+    [[maybe_unused]] const auto _x_th_6 = xa_obj_wasm_drop(_x_th_5);
+    [[maybe_unused]] const auto _x_th_7 = xa_obj_wasm_i64_const(int64_t{1}, _x_th_6);
+    return xa_obj_wasm_call(xa_be_wasm_fidx("rt_wasm_host_exit", mc), _x_th_7);
+  }();
+  if (al_truthy(xa_be_wasm_try_noeh_p(mc))) {
+    return a;
+  } else {
+    return xa_obj_wasm_unreachable(a);
+  }
 }
 
 /// Unwind any saved wasm32 fresh-arena snapshots below $ssp (TC[70088]), then unwind with-arena depth to tgt.
@@ -4658,6 +4815,21 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Restore outer tail-guard globals, validate the accumulated state on the call result, set `$mvn = 1`, and return.
 [[nodiscard]] AlVal xa_be_wasm_tg_owner_exit(auto fx, auto mc, auto acc) {
+  const auto noeh_chk = [&]() -> AlVal {
+    if (al_truthy(xa_be_wasm_try_noeh_p(mc))) {
+      return xa_be_wasm_asm(
+        nullptr,
+        i32((xa_be_wasm_scratch(mc) + int64_t{60})),
+        mem(int64_t{40}, int64_t{2}, int64_t{0}),
+        if_(int64_t{64}),
+        i64(int64_t{0}),
+        ret(),
+        end()
+      );
+    } else {
+      return nullptr;
+    }
+  }();
   return xa_be_wasm_asm(
     acc,
     lset(al_get(fx, "ta")),
@@ -4667,6 +4839,7 @@ inline std::string al_string_downcase(std::string s) {
     gset(xa_be_wasm_g_tg_ssp()),
     lget(al_get(fx, "tc")),
     gset(xa_be_wasm_g_tg_state()),
+    xa_be_wasm_acc_append(noeh_chk),
     lget(al_get(fx, "ta")),
     lget(al_get(fx, "tprev")),
     call(al_nth(int64_t{0}, xa_be_wasm_fn_info("rt_wasm_retguard_state", mc))),
@@ -4699,21 +4872,22 @@ inline std::string al_string_downcase(std::string s) {
   );
 }
 
-/// Load the innermost host import record into local 0 and restore $ssp, $fp, $g_tsb, arena depth, FFI cleanup head, and c-str top.
-[[nodiscard]] AlVal xa_be_wasm_restore_imp_rec(auto mc, auto acc) {
-  const auto rec = xa_obj_wasm_local_get(int64_t{0}, nullptr);
+/// Load the innermost host import record into `lrec` (`i32`) using `ltmp` (`i32`) and restore $ssp, $fp, $g_tsb,
+/// arena depth, FFI cleanup head, and c-str top.
+[[nodiscard]] AlVal xa_be_wasm_restore_imp_rec_at(auto lrec, auto ltmp, auto mc, auto acc) {
+  const auto rec = xa_obj_wasm_local_get(lrec, nullptr);
   return xa_be_wasm_asm(
     acc,
     gget(xa_be_wasm_g_imp_rec()),
     op(int64_t{167}),
-    lset(int64_t{0}),
-    lget(int64_t{0}),
+    lset(lrec),
+    lget(lrec),
     op(int64_t{173}),
     gset(xa_be_wasm_g_ssp()),
-    lget(int64_t{0}),
+    lget(lrec),
     mem(int64_t{41}, int64_t{3}, int64_t{8}),
     gset(xa_be_wasm_g_fp()),
-    xa_be_wasm_sync_tsb_from_fp(int64_t{1}),
+    xa_be_wasm_sync_tsb_from_fp(ltmp),
     xa_be_wasm_unwind_arena_to(
       xa_obj_wasm_mem(int64_t{41}, int64_t{3}, int64_t{16}, rec),
       mc
@@ -4723,155 +4897,16 @@ inline std::string al_string_downcase(std::string s) {
   );
 }
 
+[[nodiscard]] AlVal xa_be_wasm_restore_imp_rec(auto mc, auto acc) {
+  return xa_be_wasm_restore_imp_rec_at(int64_t{0}, int64_t{1}, mc, acc);
+}
+
 /// Update the cached page-count global `$g_pages` when host imports are present.
 [[nodiscard]] AlVal xa_be_wasm_sync_pages_g(auto mc, auto acc) {
   if (al_truthy(xa_be_wasm_has_imp_p(mc))) {
     return xa_be_wasm_asm(acc, msize(), gset(xa_be_wasm_g_pages(mc)));
   } else {
     return acc;
-  }
-}
-
-/// Body of `__wasm_host_enter_nest`: push a 48-byte shadow-stack host import record for reentrant depth >= 2 calls.
-[[nodiscard]] AlVal xa_be_wasm_host_enter_nest_body(auto mc) {
-  const auto cm = xa_be_wasm_compact_mem_p(mc);
-  const auto st_fn = (al_is_null(xa_be_wasm_fn_info("rt_sb_stack_err", mc)) ? "rt_wasm_stack_trap" : "rt_sb_stack_err");
-  const auto ad_fr = [&]() -> AlVal {
-    if (al_truthy(cm)) {
-      return xa_obj_wasm_i64_const(int64_t{0}, nullptr);
-    } else {
-      return xa_be_wasm_asm(
-        nullptr,
-        i32(xa_be_wasm_tc_arena_depth()),
-        mem(int64_t{41}, int64_t{3}, int64_t{0})
-      );
-    }
-  }();
-  const auto fc_fr = [&]() -> AlVal {
-    if (al_truthy(cm)) {
-      return xa_obj_wasm_i64_const(int64_t{0}, nullptr);
-    } else {
-      return xa_be_wasm_asm(
-        nullptr,
-        i32(xa_be_wasm_tc_ffi_top()),
-        mem(int64_t{41}, int64_t{3}, int64_t{0})
-      );
-    }
-  }();
-  const auto cs_fr = [&]() -> AlVal {
-    if (al_truthy(cm)) {
-      return xa_obj_wasm_i64_const(int64_t{0}, nullptr);
-    } else {
-      return xa_be_wasm_asm(
-        nullptr,
-        i32(xa_be_wasm_tc_cstr_top()),
-        mem(int64_t{41}, int64_t{3}, int64_t{0})
-      );
-    }
-  }();
-  return xa_be_wasm_asm(
-    nullptr,
-    gget(xa_be_wasm_g_ssp()),
-    i64(xa_be_wasm_host_rec_size()),
-    op(int64_t{125}),
-    ltee(int64_t{0}),
-    i64(xa_be_wasm_shadow_soft_mc(mc)),
-    op(int64_t{83}),
-    trap_if(st_fn, mc),
-    lget(int64_t{0}),
-    gset(xa_be_wasm_g_ssp()),
-    lget(int64_t{0}),
-    op(int64_t{167}),
-    gget(xa_be_wasm_g_imp_rec()),
-    mem(int64_t{55}, int64_t{3}, int64_t{0}),
-    lget(int64_t{0}),
-    op(int64_t{167}),
-    gget(xa_be_wasm_g_fp()),
-    mem(int64_t{55}, int64_t{3}, int64_t{8}),
-    lget(int64_t{0}),
-    op(int64_t{167}),
-    xa_be_wasm_acc_append(ad_fr),
-    mem(int64_t{55}, int64_t{3}, int64_t{16}),
-    lget(int64_t{0}),
-    op(int64_t{167}),
-    xa_be_wasm_acc_append(fc_fr),
-    mem(int64_t{55}, int64_t{3}, int64_t{24}),
-    lget(int64_t{0}),
-    op(int64_t{167}),
-    xa_be_wasm_acc_append(cs_fr),
-    mem(int64_t{55}, int64_t{3}, int64_t{32}),
-    lget(int64_t{0}),
-    op(int64_t{167}),
-    gget(xa_be_wasm_g_act()),
-    op(int64_t{173}),
-    mem(int64_t{55}, int64_t{3}, int64_t{40}),
-    lget(int64_t{0}),
-    gset(xa_be_wasm_g_imp_rec()),
-    i32(int64_t{0}),
-    gset(xa_be_wasm_g_act())
-  );
-}
-
-/// Restore caller state from the 1-deep global host-import fast-path bank (`$imp_rec == -1`).
-[[nodiscard]] AlVal xa_be_wasm_restore_fast_imp_rec(auto mc, auto acc) {
-  return xa_be_wasm_asm(
-    acc,
-    gget(xa_be_wasm_g_fast_ssp(mc)),
-    gset(xa_be_wasm_g_ssp()),
-    gget(xa_be_wasm_g_fast_fp(mc)),
-    gset(xa_be_wasm_g_fp()),
-    xa_be_wasm_sync_tsb_from_fp(int64_t{1}),
-    xa_be_wasm_unwind_arena_to(
-      xa_obj_wasm_global_get(xa_be_wasm_g_fast_ad(mc), nullptr),
-      mc
-    ),
-    xa_be_wasm_unwind_ffi_to(xa_obj_wasm_global_get(xa_be_wasm_g_fast_fc(mc), nullptr), mc),
-    xa_be_wasm_set_cstr_top(xa_obj_wasm_global_get(xa_be_wasm_g_fast_cs(mc), nullptr), mc)
-  );
-}
-
-/// Body of rt_wasm_host_return: pop the suspended host import state (fast-path `$imp_rec == -1` or memory record),
-/// resyncing memory limits and unwinding arena or FFI state left behind by any trapped nested export.
-[[nodiscard]] AlVal xa_be_wasm_host_return_body(auto mc) {
-  const auto mem_pop = xa_be_wasm_asm(
-    nullptr,
-    xa_be_wasm_restore_imp_rec(mc),
-    lget(int64_t{0}),
-    mem(int64_t{41}, int64_t{3}, int64_t{40}),
-    op(int64_t{167}),
-    gset(xa_be_wasm_g_act()),
-    lget(int64_t{0}),
-    mem(int64_t{41}, int64_t{3}, int64_t{0}),
-    gset(xa_be_wasm_g_imp_rec()),
-    lget(int64_t{0}),
-    op(int64_t{173}),
-    i64(xa_be_wasm_host_rec_size()),
-    op(int64_t{124}),
-    gset(xa_be_wasm_g_ssp())
-  );
-  if (al_truthy(xa_be_wasm_has_imp_p(mc))) {
-    return xa_be_wasm_asm(
-      nullptr,
-      call_fn("rt_wasm_sync_memlim", mc),
-      gget(xa_be_wasm_g_imp_rec()),
-      i64(int64_t{-1}),
-      op(int64_t{81}),
-      if_(int64_t{64}),
-      xa_be_wasm_restore_fast_imp_rec(mc),
-      i32(int64_t{1}),
-      gset(xa_be_wasm_g_act()),
-      i64(int64_t{0}),
-      gset(xa_be_wasm_g_imp_rec()),
-      else_(),
-      xa_be_wasm_acc_append(mem_pop),
-      end()
-    );
-  } else {
-    return xa_be_wasm_asm(
-      nullptr,
-      call_fn("rt_wasm_sync_memlim", mc),
-      xa_be_wasm_acc_append(mem_pop)
-    );
   }
 }
 
@@ -4892,26 +4927,27 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Body of rt_wasm_reset_state, run when a host entry finds the in-wasm flag still set (an uncatchable trap killed the
-/// previous activation): with no suspended host import return to the idle baseline, else roll back to the innermost
-/// import record (`-1` fast bank or shadow-stack record), whose caller may still be live. Poisons busy handles and clears `$act`.
+/// Body of rt_wasm_reset_state, run when a host entry finds `$act == 1` (an uncatchable trap killed the previous
+/// activation): with no suspended host import return to idle baseline, else roll back to the innermost `$imp_rec`
+/// record while clearing dead tail-guard state and `xa-try` cells for the fresh activation.
 [[nodiscard]] AlVal xa_be_wasm_reset_state_body(auto mc) {
   const auto zero = xa_obj_wasm_i64_const(int64_t{0}, nullptr);
-  const auto imp_roll = [&]() -> AlVal {
-    if (al_truthy(xa_be_wasm_has_imp_p(mc))) {
+  const auto try_clr = [&]() -> AlVal {
+    if (al_truthy(xa_be_wasm_uses_try_p(mc))) {
       return xa_be_wasm_asm(
         nullptr,
-        gget(xa_be_wasm_g_imp_rec()),
-        i64(int64_t{-1}),
-        op(int64_t{81}),
-        if_(int64_t{64}),
-        xa_be_wasm_restore_fast_imp_rec(mc),
-        else_(),
-        xa_be_wasm_restore_imp_rec(mc),
-        end()
+        i32((xa_be_wasm_scratch(mc) + int64_t{56})),
+        i32(int64_t{0}),
+        mem(int64_t{54}, int64_t{2}, int64_t{0}),
+        i32((xa_be_wasm_scratch(mc) + int64_t{60})),
+        i32(int64_t{0}),
+        mem(int64_t{54}, int64_t{2}, int64_t{0}),
+        i32((xa_be_wasm_scratch(mc) + int64_t{72})),
+        i64(int64_t{0}),
+        mem(int64_t{55}, int64_t{3}, int64_t{0})
       );
     } else {
-      return xa_be_wasm_restore_imp_rec(mc, nullptr);
+      return nullptr;
     }
   }();
   return xa_be_wasm_asm(
@@ -4925,13 +4961,14 @@ inline std::string al_string_downcase(std::string s) {
     gset(xa_be_wasm_g_fp()),
     i32(int64_t{0}),
     gset(xa_be_wasm_g_tsb()),
-    xa_be_wasm_clear_tg(mc),
     xa_be_wasm_unwind_arena_to(zero, mc),
     xa_be_wasm_unwind_ffi_to(zero, mc),
     xa_be_wasm_set_cstr_top(zero, mc),
     else_(),
-    xa_be_wasm_acc_append(imp_roll),
+    xa_be_wasm_restore_imp_rec(mc),
     end(),
+    xa_be_wasm_clear_tg(mc),
+    xa_be_wasm_acc_append(try_clr),
     xa_be_wasm_poison_busy_handles(mc),
     i32(int64_t{0}),
     gset(xa_be_wasm_g_act())
@@ -4940,7 +4977,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Root a variadic tail handoff before calling code that can allocate or enter another closure.
 [[nodiscard]] AlVal xa_be_wasm_thunk_var(auto info, auto rvt, auto mc, auto acc) {
-  const auto fx = xa_be_wasm_gen_fx(int64_t{3}, int64_t{1024});
+  const auto fx = al_put(xa_be_wasm_gen_fx(int64_t{3}, int64_t{1024}), "res", al_list(int64_t{126}));
   return xa_be_wasm_asm(
     acc,
     lget(int64_t{1}),
@@ -4995,7 +5032,7 @@ inline std::string al_string_downcase(std::string s) {
       lget(int64_t{2}),
       op(int64_t{173}),
       call_fn("rt_err_arity_clo", mc),
-      unreach(),
+      xa_be_wasm_trap_tail(al_list(int64_t{126}), mc),
       end(),
       lget(int64_t{0}),
       gset(xa_be_wasm_g_clo())
@@ -5870,10 +5907,10 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Enter wasm from the host: refresh the linear-memory bounds-check globals after any host memory.grow(); when the
-/// in-wasm flag is still set, an uncatchable trap killed the previous activation, so rt_wasm_reset_state recovers its
-/// shadow stack, arenas and FFI buffers first; then mark wasm code as running.
-[[nodiscard]] AlVal xa_be_wasm_enter(auto mc, auto acc) {
+/// Enter wasm from the host: refresh memory bounds after any host memory.grow(); if `$act == 2` (re-entering from an
+/// active extern-c host import), lazily push an 80B recovery record via `rt_wasm_reenter_push` (under EH, catch stack
+/// overflow and return `dflt`); if `$act == 1` (uncatchable trap killed previous activation), reset state; set `$act = 1`.
+[[nodiscard]] AlVal xa_be_wasm_enter_dflt(auto dflt, auto mc, auto acc) {
   const auto sync = [&]() -> AlVal {
     if (al_truthy(xa_be_wasm_has_imp_p(mc))) {
       return xa_be_wasm_asm(
@@ -5889,18 +5926,77 @@ inline std::string al_string_downcase(std::string s) {
       return xa_be_wasm_asm(acc, call_fn("rt_wasm_sync_memlim", mc));
     }
   }();
-  return xa_be_wasm_asm(
-    sync,
-    gget(xa_be_wasm_g_act()),
-    if_(int64_t{64}),
-    call_fn("rt_wasm_reset_state", mc),
-    end(),
-    i32(int64_t{1}),
-    gset(xa_be_wasm_g_act())
-  );
+  const auto push_fr = [&]() -> AlVal {
+    if (al_truthy(xa_be_wasm_o(mc, "no-eh"))) {
+      return xa_be_wasm_asm(nullptr, call_fn("rt_wasm_reenter_push", mc));
+    } else {
+      return xa_be_wasm_asm(
+        nullptr,
+        try_(int64_t{64}),
+        call_fn("rt_wasm_reenter_push", mc),
+        catch_(xa_be_wasm_exit_tag()),
+        xa_be_wasm_acc_append(dflt),
+        ret(),
+        end()
+      );
+    }
+  }();
+  if (al_truthy(xa_be_wasm_has_imp_p(mc))) {
+    return xa_be_wasm_asm(
+      sync,
+      gget(xa_be_wasm_g_act()),
+      if_(int64_t{64}),
+      gget(xa_be_wasm_g_act()),
+      i32(int64_t{2}),
+      op(int64_t{70}),
+      if_(int64_t{64}),
+      xa_be_wasm_acc_append(push_fr),
+      else_(),
+      call_fn("rt_wasm_reset_state", mc),
+      i32(int64_t{1}),
+      gset(xa_be_wasm_g_act()),
+      end(),
+      else_(),
+      i32(int64_t{1}),
+      gset(xa_be_wasm_g_act()),
+      end()
+    );
+  } else {
+    return xa_be_wasm_asm(
+      sync,
+      gget(xa_be_wasm_g_act()),
+      if_(int64_t{64}),
+      call_fn("rt_wasm_reset_state", mc),
+      end(),
+      i32(int64_t{1}),
+      gset(xa_be_wasm_g_act())
+    );
+  }
 }
 
-/// Leave wasm for the host: clear the in-wasm flag.
+[[nodiscard]] AlVal xa_be_wasm_enter(auto mc, auto acc) {
+  return xa_be_wasm_enter_dflt(nullptr, mc, acc);
+}
+
+/// Leave wasm for the host: pop lazy re-entry record (restoring `$act = 2`) when `$imp_rec != 0`, else set `$act = 0`.
+[[nodiscard]] AlVal xa_be_wasm_leave_mc(auto mc, auto acc) {
+  if (al_truthy(xa_be_wasm_has_imp_p(mc))) {
+    return xa_be_wasm_asm(
+      acc,
+      gget(xa_be_wasm_g_imp_rec()),
+      op(int64_t{80}),
+      if_(int64_t{64}),
+      i32(int64_t{0}),
+      gset(xa_be_wasm_g_act()),
+      else_(),
+      call_fn("rt_wasm_reenter_pop", mc),
+      end()
+    );
+  } else {
+    return xa_obj_wasm_global_set(xa_be_wasm_g_act(), xa_obj_wasm_i32_const(int64_t{0}, acc));
+  }
+}
+
 [[nodiscard]] AlVal xa_be_wasm_leave(auto acc) {
   return xa_obj_wasm_global_set(xa_be_wasm_g_act(), xa_obj_wasm_i32_const(int64_t{0}, acc));
 }
@@ -5981,7 +6077,8 @@ inline std::string al_string_downcase(std::string s) {
     i32((scr + int64_t{8})),
     mem(int64_t{40}, int64_t{2}, int64_t{0})
   );
-  const auto a0 = xa_be_wasm_helper_guard(sv, int64_t{127}, body, dflt, mc);
+  const auto edflt = al_if(al_truthy(wasi), [&]() { return xa_be_wasm_asm(nullptr, i32(int64_t{1}), call_fn("wasi_proc_exit", mc)); }, [&]() { return xa_obj_wasm_i32_const(int64_t{1}, nullptr); });
+  const auto a0 = xa_be_wasm_helper_guard_ex(sv, int64_t{127}, body, dflt, edflt, mc);
   if (al_truthy(wasi)) {
     return al_list(
       "_start",
@@ -6132,10 +6229,10 @@ inline std::string al_string_downcase(std::string s) {
     al_truthy(xa_be_wasm_exp_nogc_int_p(d))) {
     return xa_be_wasm_gen_export_mcu(csym, pvts, rvt, ps, info, ret, mc);
   } else {
-    const auto fx = al_put(xa_be_wasm_gen_fx(
+    const auto fx = al_put(al_put(xa_be_wasm_gen_fx(
       nwp,
       al_if((np > int64_t{0}), [&]() { return np; }, [&]() { return int64_t{1}; })
-    ), "has-hnd", true);
+    ), "has-hnd", true), "res", al_if(al_is_null(rvt), [&]() { return nullptr; }, [&]() { return al_list(rvt); }));
     const auto sv = al_fx_add(nwp, int64_t{13});
     const auto bt = al_if(al_is_null(rvt), [&]() { return int64_t{64}; }, [&]() { return rvt; });
     const auto call = [&]() -> AlVal {
@@ -6238,20 +6335,20 @@ inline std::string al_string_downcase(std::string s) {
 /// runs without try: an Alien error traps and the next host entry recovers through the in-wasm flag, but a host
 /// exception thrown out of an extern-c import leaves its import record, so the host must call alien_wasm_reset() at
 /// top level before reusing the instance (without catch_all that state looks like a legitimate reentrant call).
-[[nodiscard]] AlVal xa_be_wasm_helper_guard(auto sv, auto bt, auto body, auto dflt, auto mc) {
+[[nodiscard]] AlVal xa_be_wasm_helper_guard_ex(auto sv, auto bt, auto body, auto dflt, auto edflt, auto mc) {
   if (al_truthy(xa_be_wasm_o(mc, "no-eh"))) {
     return xa_be_wasm_asm(
       nullptr,
-      xa_be_wasm_enter(mc),
+      xa_be_wasm_enter_dflt(edflt, mc),
       xa_be_wasm_save_state(sv, mc),
       xa_be_wasm_acc_append(body),
       xa_be_wasm_restore_state(sv, mc),
-      xa_be_wasm_leave()
+      xa_be_wasm_leave_mc(mc)
     );
   } else {
     return xa_be_wasm_asm(
       nullptr,
-      xa_be_wasm_enter(mc),
+      xa_be_wasm_enter_dflt(edflt, mc),
       xa_be_wasm_save_state(sv, mc),
       try_(bt),
       xa_be_wasm_acc_append(body),
@@ -6261,13 +6358,17 @@ inline std::string al_string_downcase(std::string s) {
       catch_all(),
       xa_be_wasm_poison_busy_handles(mc),
       xa_be_wasm_restore_state(sv, mc),
-      xa_be_wasm_leave(),
+      xa_be_wasm_leave_mc(mc),
       rethrow(int64_t{0}),
       end(),
       xa_be_wasm_restore_state(sv, mc),
-      xa_be_wasm_leave()
+      xa_be_wasm_leave_mc(mc)
     );
   }
+}
+
+[[nodiscard]] AlVal xa_be_wasm_helper_guard(auto sv, auto bt, auto body, auto dflt, auto mc) {
+  return xa_be_wasm_helper_guard_ex(sv, bt, body, dflt, dflt, mc);
 }
 
 /// Leave through the exit tag, or trap with `unreachable` under --wasm-no-eh (which emits no exception handling).
@@ -6286,7 +6387,7 @@ inline std::string al_string_downcase(std::string s) {
   const auto init = xa_be_wasm_fidx("__wasm_rt_init", mc);
   const auto pfx = al_if(al_is_str(lib_pfx), [&]() { return lib_pfx; }, [&]() { return ""; });
   const auto mcu = al_get(mc, "mcu-nogc");
-  return al_list(
+  const auto base = al_list(
     [&]() -> AlVal {
       if (al_truthy(mcu)) {
         return al_list(
@@ -6449,7 +6550,7 @@ inline std::string al_string_downcase(std::string s) {
             nullptr,
             xa_be_wasm_enter(mc),
             call(init),
-            xa_be_wasm_leave(),
+            xa_be_wasm_leave_mc(mc),
             i32(int64_t{0})
           )
         );
@@ -6491,6 +6592,22 @@ inline std::string al_string_downcase(std::string s) {
       xa_obj_wasm_i32_const(int64_t{0}, nullptr)
     )
   );
+  if (al_truthy(mcu) ||
+    al_is_null(al_get(al_get(mc, "caps"), "uses-heap")) ||
+    (!(al_truthy(al_get(mc, "lib-p"))))) {
+    return base;
+  } else {
+    const auto gs = xa_be_wasm_gc_stats_body(mc);
+    return al_append(base, al_list(
+      al_list(
+        al_cat(pfx, "alien_gc_stats"),
+        al_list(int64_t{127}),
+        al_list(int64_t{127}),
+        al_nth(int64_t{0}, gs),
+        al_nth(int64_t{1}, gs)
+      )
+    ));
+  }
 }
 
 /// Pass 1: assign addresses to every data label (quad 8, ascii len, zero-bytes n, align8/16).
@@ -6729,6 +6846,16 @@ inline std::string al_string_downcase(std::string s) {
     al_list(int64_t{0}, "rt_wasm_msg_i64ovf"),
     al_list(int64_t{48}, xa_be_wasm_msg_i64ovf()),
     al_list(int64_t{49}, int64_t{1}),
+    al_list(int64_t{0}, "rt_wasm_msg_bad_try"),
+    al_list(int64_t{48}, xa_be_wasm_msg_bad_try()),
+    al_list(int64_t{0}, "rt_wasm_ok"),
+    al_list(int64_t{48}, "ok"),
+    al_list(int64_t{0}, "rt_wasm_err"),
+    al_list(int64_t{48}, "err"),
+    al_list(int64_t{50}),
+    al_list(int64_t{0}, "rt_wasm_try_syms"),
+    al_list(int64_t{46}, int64_t{0}),
+    al_list(int64_t{46}, int64_t{0}),
     al_list(int64_t{50}),
     al_list(int64_t{0}, "rt_wasm_image_end")
   );
@@ -7399,7 +7526,7 @@ inline std::string al_string_downcase(std::string s) {
   const auto r3 = xa_be_wasm_reg_air(own_fns, al_tail(r2), al_head(r2), nullptr);
   const auto gspecs = xa_be_wasm_gen_specs(lib_p, exps);
   const auto r5 = xa_be_wasm_reg_named(gspecs, al_tail(r3), al_head(r3));
-  const auto helpers_n = int64_t{15};
+  const auto helpers_n = ((al_truthy(mcu_ok) || al_is_null(al_get(caps, "uses-heap")) || (!al_truthy(lib_p))) ? int64_t{15} : int64_t{16});
   const auto gen_base = al_tail(r3);
   const auto thunk_base = al_fx_add(al_tail(r5), helpers_n);
   const auto lbl2 = xa_be_wasm_rt_lbl_map(
@@ -7659,20 +7786,7 @@ inline std::string al_string_downcase(std::string s) {
     xa_be_wasm_g64(int64_t{0})
   );
   const auto g1 = al_if(al_truthy(xa_be_wasm_has_tg_p(mc)), [&]() { return al_append(base, al_list(xa_be_wasm_g64(int64_t{0}), xa_be_wasm_g64(int64_t{0}))); }, [&]() { return base; });
-  const auto g2 = [&]() -> AlVal {
-    if (al_truthy(xa_be_wasm_has_imp_p(mc))) {
-      return al_append(g1, al_list(
-        xa_be_wasm_g32(al_div((memlim + int64_t{4096}), int64_t{65536})),
-        xa_be_wasm_g64(int64_t{0}),
-        xa_be_wasm_g64(int64_t{0}),
-        xa_be_wasm_g64(int64_t{0}),
-        xa_be_wasm_g64(int64_t{0}),
-        xa_be_wasm_g64(int64_t{0})
-      ));
-    } else {
-      return g1;
-    }
-  }();
+  const auto g2 = al_if(al_truthy(xa_be_wasm_has_imp_p(mc)), [&]() { return al_append(g1, al_list(xa_be_wasm_g32(al_div((memlim + int64_t{4096}), int64_t{65536})))); }, [&]() { return g1; });
   const auto pn = al_get(mc, "promo-n");
   if (al_is_int(pn) && (pn > int64_t{0})) {
     return al_append(g2, xa_be_wasm_promo_g64s(pn, nullptr));

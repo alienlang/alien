@@ -2623,18 +2623,19 @@ fun xaBeWasmMchkPlan(blks: Any?, infos: Any?, nb: Any?, scfg: Any?, ng: Any?, va
 
 // True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.
 fun xaBeWasmInlineMemP(bi: Any?, fx_2: Any?, mc: Any?): Any? {
-    return (!(fx_2["fn-compact"] != null) &&
-        !(fx_2["rt-p"] != null) &&
-        (run {
-                val ilb = fx_2["in-loop-blks"]
-                (ilb != null && ilb[bi] != null)
-            } ||
-            (fx_2["use-tlim8"] != null &&
-                run {
-                    val scfg = fx_2["scfg"]
-                    (scfg != null &&
-                        !((xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(nth(0L, scfg), bi)), "cold")) != null))
-                })))
+    return (xaBeWasmTryNoehP(mc) != null ||
+        (!(fx_2["fn-compact"] != null) &&
+            !(fx_2["rt-p"] != null) &&
+            (run {
+                    val ilb = fx_2["in-loop-blks"]
+                    (ilb != null && ilb[bi] != null)
+                } ||
+                (fx_2["use-tlim8"] != null &&
+                    run {
+                        val scfg = fx_2["scfg"]
+                        (scfg != null &&
+                            !((xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(nth(0L, scfg), bi)), "cold")) != null))
+                    }))))
 }
 
 // Compare `addr - 4096` on the stack against the `nb`-byte limit, reading hoisted `$tlim8` when active.
@@ -4867,7 +4868,9 @@ fun xaBeWasmFinishFuncsLivePar(recs: Any?, idx: Any?, thunkBase: Any?, liveSeen:
     val liveCnt = nth(3L, prep)
     val total = nth(4L, prep)
     val thunks = mc2["thunks"]
-    val trapFn = xaBeWasmFidx("rt_wasm_oob_trap", mc2)
+    val trapFn0 = xaBeWasmFidx("rt_wasm_oob_trap", mc2)
+    val trapFn = if (xaBeWasmTryNoehP(mc2) != null) -1L - trapFn0 else trapFn0
+    val stubM1 = if (xaBeWasmTryNoehP(mc2) != null) null else stubM
     val promoM = mc2["promo-m"]
     val compactP = xaBeWasmO(mc2, "compact")
     val nw = xaBeWasmChooseWorkers(liveCnt, mc2)
@@ -4878,14 +4881,14 @@ fun xaBeWasmFinishFuncsLivePar(recs: Any?, idx: Any?, thunkBase: Any?, liveSeen:
                 amap,
                 thunks,
                 trapFn,
-                stubM,
+                stubM1,
                 promoM,
                 compactP,
                 null
             )
         } else {
             val buckets = xaAirOptParLptBuckets(witems, nw)
-            val tasks = xaAirOptParMkTasks(buckets, listOf(amap, thunks, trapFn, stubM, promoM, compactP), null)
+            val tasks = xaAirOptParMkTasks(buckets, listOf(amap, thunks, trapFn, stubM1, promoM, compactP), null)
             val resVec = pmapVec(xaBeWasmFinishChunk, tasks)
             xaAirOptParMergeRunsIdx(xaBeWasmParCollectRuns(resVec, 0L, resVec.size, null))
         }

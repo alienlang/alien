@@ -5052,7 +5052,8 @@ xa_air_opt_l_fn_fast_cfg(Fn) ->
         true -> nil;
         false -> xa_air_opt_has_handler_p(Blocks0, 0, Nb)
     end,
-    Sr = xa_air_opt_l_sr_with_rpo_opt(Blocks0, Valtbl0, Blkidx0, HasHnd),
+    WasmP = xa_air_opt_wasm_div_p(Fn),
+    Sr = xa_air_opt_l_sr_with_rpo_opt_tgt(Blocks0, Valtbl0, Blkidx0, HasHnd, WasmP),
     SrBlks = al_nth(0, Sr),
     SrChg = al_nth(1, Sr),
     SrRr = al_nth(2, Sr),
@@ -5090,7 +5091,7 @@ xa_air_opt_l_fn_fast_cfg(Fn) ->
     O2P = xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "loop-opt"),
     Sc = case (al_truthy(O2P) andalso al_truthy(al_nth(2, Sc0)) andalso (al_len(al_nth(0, Sc0)) > 1)) of
         true ->
-            xa_air_opt_l_sc_sr_cascade(
+            xa_air_opt_l_sc_sr_cascade_tgt(
                 al_nth(0, Sc0),
                 al_nth(1, Sc0),
                 Valtbl0,
@@ -5098,7 +5099,8 @@ xa_air_opt_l_fn_fast_cfg(Fn) ->
                 HasHnd,
                 HasHcase,
                 true,
-                6
+                6,
+                WasmP
             );
         false -> Sc0
     end,
@@ -5133,7 +5135,8 @@ xa_air_opt_l_fn_core_light(Fn0) ->
         true -> nil;
         false -> xa_air_opt_has_handler_p(Blocks0, 0, Nb)
     end,
-    Sr = xa_air_opt_l_sr_with_rpo_opt(Blocks0, Valtbl0, Blkidx0, HasHnd),
+    WasmP = xa_air_opt_wasm_div_p(Fn),
+    Sr = xa_air_opt_l_sr_with_rpo_opt_tgt(Blocks0, Valtbl0, Blkidx0, HasHnd, WasmP),
     SrBlks = al_nth(0, Sr),
     SrChg = al_nth(1, Sr),
     SrRr = al_nth(2, Sr),
@@ -5171,7 +5174,7 @@ xa_air_opt_l_fn_core_light(Fn0) ->
     O2P = xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "loop-opt"),
     Sc = case (al_truthy(O2P) andalso al_truthy(al_nth(2, Sc0)) andalso (al_len(al_nth(0, Sc0)) > 1)) of
         true ->
-            xa_air_opt_l_sc_sr_cascade(
+            xa_air_opt_l_sc_sr_cascade_tgt(
                 al_nth(0, Sc0),
                 al_nth(1, Sc0),
                 Valtbl0,
@@ -5179,7 +5182,8 @@ xa_air_opt_l_fn_core_light(Fn0) ->
                 HasHnd,
                 HasHcase,
                 true,
-                6
+                6,
+                WasmP
             );
         false -> Sc0
     end,
