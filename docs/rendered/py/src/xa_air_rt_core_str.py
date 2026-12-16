@@ -2991,6 +2991,56 @@ def xa_air_rt_core_vec_io_part_1():
         ],
         [
             sym("routine"),
+            "rt_vec2_slow",
+            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [sym("p"), sym("i64"), [sym("call"), "rt_alloc", 32]],
+                    [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]]
+                ],
+                [sym("store"), sym("i64"), sym("pp"), 0, 8296],
+                [sym("store"), sym("i64"), sym("pp"), 8, 2],
+                [sym("store"), sym("val"), sym("pp"), 16, sym("a")],
+                [sym("store"), sym("val"), sym("pp"), 24, sym("b")],
+                [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5]]]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_b_vec2",
+            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [[sym("cur"), sym("i64"), [sym("hp-get")]], [sym("nxt"), sym("i64"), [sym("+"), sym("cur"), 32]]],
+                [
+                    sym("if"),
+                    [sym("u<="), sym("nxt"), [sym("hl-get")]],
+                    [
+                        sym("progn"),
+                        [sym("hp-set"), sym("nxt")],
+                        [
+                            sym("let"),
+                            [[sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("cur")]]],
+                            [sym("store"), sym("i64"), sym("pp"), 0, 8296],
+                            [sym("store"), sym("i64"), sym("pp"), 8, 2],
+                            [sym("store"), sym("val"), sym("pp"), 16, sym("a")],
+                            [sym("store"), sym("val"), sym("pp"), 24, sym("b")],
+                            [sym("ret"), [sym("i64->val"), [sym("or"), sym("cur"), 5]]]
+                        ]
+                    ],
+                    [sym("tailcall"), "rt_vec2_slow", sym("a"), sym("b")]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
             "rt_b_vec_len",
             [[sym("v"), sym("val")]],
             sym("->"),

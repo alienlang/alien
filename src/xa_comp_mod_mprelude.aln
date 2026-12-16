@@ -2226,7 +2226,7 @@
             (data-kinds (xa-air-h2l-build-data-kinds (xa-air-mod-data hmod1) (map)))
             (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs hmod1) "privileged"))
             (lfns (xa-air-l-fix-effects-opts (xa-air-opt-hl-fns (xa-air-mod-funcs hmod1) data-kinds (xa-air-mod-data hmod1)) priv-p)))
-       (xa-air-mk-mod (xa-air-mod-name hmod1) (xa-air-mod-data hmod1) lfns (xa-air-mod-attrs hmod1))))))
+       (xa-air-shake-mod-data (xa-air-mk-mod (xa-air-mod-name hmod1) (xa-air-mod-data hmod1) lfns (xa-air-mod-attrs hmod1)))))))
 
 ;; Optimize and lower an AIR-H module to AIR-L with inlining enabled.
 (def xa-air-opt-compile-hmod (fast-p hmod)

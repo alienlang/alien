@@ -155,36 +155,46 @@ def xa_air_h2l_rt_op_name(op, args):
         return None
 
 # Pair alloc / car / cdr
-# Lower `h.cons` into a 24-byte `l.alloc` (header 6152), car/cdr stores at offsets 8 and 16, and tag-1
-# pointer tagging.
+# Lower `h.cons` into a compact `call.rt rt_b_cons` under native `-Os`, or inline 24-byte `l.alloc` (header 6152),
+# car/cdr stores at offsets 8 and 16, and tag-1 pointer tagging (Wasm32 outlines inline cons after AIR-L opt/verify).
 def xa_air_h2l_emit_cons(a_op, b_op, dst, facts, attrs, st):
-    pr = xa_air_h2l_emit_fresh("ptr", "l.alloc", [[sym("imm-i"), 24], [sym("imm-i"), 6152]], st)
-    p = head(pr)
-    __th_1 = xa_air_h2l_emit(
-        None,
-        "l.store",
-        [[sym("imm-type"), "val"], [sym("var"), p], [sym("imm-i"), 8], a_op],
-        None,
-        tail(pr)
-    )
-    __th_2 = xa_air_h2l_emit(
-        None,
-        "l.store",
-        [[sym("imm-type"), "val"], [sym("var"), p], [sym("imm-i"), 16], b_op],
-        None,
-        __th_1
-    )
-    return xa_air_h2l_emit_facts(
-        [[dst, "val"]],
-        "l.tag",
-        [[sym("var"), p], [sym("imm-i"), 1]],
-        facts,
-        attrs,
-        __th_2
-    )
+    if (al_truthy(xa_air_h2l_st_sz_p(st)) and (not al_truthy(xa_air_h2l_st_sz_wasm_p(st)))):
+        return xa_air_h2l_emit_facts(
+            [[dst, "val"]],
+            "call.rt",
+            [[sym("imm-sym"), "rt_b_cons"], a_op, b_op],
+            facts,
+            attrs,
+            st
+        )
+    else:
+        pr = xa_air_h2l_emit_fresh("ptr", "l.alloc", [[sym("imm-i"), 24], [sym("imm-i"), 6152]], st)
+        p = head(pr)
+        __th_1 = xa_air_h2l_emit(
+            None,
+            "l.store",
+            [[sym("imm-type"), "val"], [sym("var"), p], [sym("imm-i"), 8], a_op],
+            None,
+            tail(pr)
+        )
+        __th_2 = xa_air_h2l_emit(
+            None,
+            "l.store",
+            [[sym("imm-type"), "val"], [sym("var"), p], [sym("imm-i"), 16], b_op],
+            None,
+            __th_1
+        )
+        return xa_air_h2l_emit_facts(
+            [[dst, "val"]],
+            "l.tag",
+            [[sym("var"), p], [sym("imm-i"), 1]],
+            facts,
+            attrs,
+            __th_2
+        )
 
-# Lower `h.car`/`h.cdr` into a direct `l.load` when known-pair, a tag-1 trap-pair check when proven
-# non-nil, otherwise check tag 1, return `nil` on `nil` (word 7), or trap `pair`.
+# Lower `h.car`/`h.cdr` into a direct `l.load` when known-pair, a compact `rt_b_car`/`rt_b_cdr` call under `sz-p`,
+# or inline tag-1 / nil-7 check with `pair` trap.
 def xa_air_h2l_emit_car_cdr(off, x_op, dst, known_pair, non_nil_p, st):
     if al_truthy(known_pair):
         return xa_air_h2l_emit_dst(
@@ -192,6 +202,15 @@ def xa_air_h2l_emit_car_cdr(off, x_op, dst, known_pair, non_nil_p, st):
             "val",
             "l.load",
             [[sym("imm-type"), "val"], x_op, [sym("imm-i"), off]],
+            None,
+            st
+        )
+    elif (al_truthy(xa_air_h2l_st_sz_p(st)) and (not al_truthy(xa_air_h2l_st_sz_wasm_p(st)))):
+        return xa_air_h2l_emit_dst(
+            dst,
+            "val",
+            "call.rt",
+            [[sym("imm-sym"), ("rt_b_car" if al_num_eq(off, 7) else "rt_b_cdr")], x_op],
             None,
             st
         )
@@ -1004,26 +1023,38 @@ def xa_air_h2l_store_vec_elems(p, elems, idx, st):
 # element stores, and tag 5.
 def xa_air_h2l_emit_vec_new(args, dst, facts, attrs, st):
     n = xa_list_len(args)
-    totb = al_wrap((16 + al_wrap((n * 8))))
-    hdr = al_wrap((al_wrap((totb * 256)) + 104))
-    pr = xa_air_h2l_emit_fresh("ptr", "l.alloc", [[sym("imm-i"), totb], [sym("imm-i"), hdr]], st)
-    p = head(pr)
-    __th_1 = xa_air_h2l_emit(
-        None,
-        "l.store",
-        [[sym("imm-type"), "i64"], [sym("var"), p], [sym("imm-i"), 8], [sym("imm-i"), n]],
-        None,
-        tail(pr)
-    )
-    __th_2 = xa_air_h2l_store_vec_elems(p, args, 0, __th_1)
-    return xa_air_h2l_emit_facts(
-        [[dst, "val"]],
-        "l.tag",
-        [[sym("var"), p], [sym("imm-i"), 5]],
-        facts,
-        attrs,
-        __th_2
-    )
+    if (al_num_eq(n, 2) and
+        al_truthy(xa_air_h2l_st_sz_p(st)) and
+        (not al_truthy(xa_air_h2l_st_sz_wasm_p(st)))):
+        return xa_air_h2l_emit_facts(
+            [[dst, "val"]],
+            "call.rt",
+            [[sym("imm-sym"), "rt_b_vec2"], nth(0, args), nth(1, args)],
+            facts,
+            attrs,
+            st
+        )
+    else:
+        totb = al_wrap((16 + al_wrap((n * 8))))
+        hdr = al_wrap((al_wrap((totb * 256)) + 104))
+        pr = xa_air_h2l_emit_fresh("ptr", "l.alloc", [[sym("imm-i"), totb], [sym("imm-i"), hdr]], st)
+        p = head(pr)
+        __th_1 = xa_air_h2l_emit(
+            None,
+            "l.store",
+            [[sym("imm-type"), "i64"], [sym("var"), p], [sym("imm-i"), 8], [sym("imm-i"), n]],
+            None,
+            tail(pr)
+        )
+        __th_2 = xa_air_h2l_store_vec_elems(p, args, 0, __th_1)
+        return xa_air_h2l_emit_facts(
+            [[dst, "val"]],
+            "l.tag",
+            [[sym("var"), p], [sym("imm-i"), 5]],
+            facts,
+            attrs,
+            __th_2
+        )
 
 # Lower `rt_b_numberp` inline as `(tag == 0 || tag == 6)` (fixnum or bigint, excluding f64) into a
 # boolean `val` via `l.select` so AIR-L jump-threading eliminates the select in branch positions.
@@ -1073,6 +1104,8 @@ def xa_air_h2l_emit_vec_len(v_op, dst, known_vec_new, known_vec, st):
             [["tag0", True]],
             tail(shr)
         )
+    elif (al_truthy(xa_air_h2l_st_sz_p(st)) and (not al_truthy(xa_air_h2l_st_sz_wasm_p(st)))):
+        return xa_air_h2l_emit_dst(dst, "val", "call.rt", [[sym("imm-sym"), "rt_b_vec_len"], v_op], None, st)
     elif al_truthy(known_vec):
         src = xa_air_h2l_st_src(st)
         hr = xa_air_h2l_vs_hdr(v_op, st)
@@ -1312,7 +1345,10 @@ def xa_air_h2l_emit_vec_ref(v_op, idx_op, is_i64_idx, known_fix_idx, nonneg_idx,
     elif (al_truthy(xa_air_h2l_st_sz_p(st)) and
         (not al_truthy(known_vec_new)) and
         (not al_truthy(is_i64_idx)) and
-        (not (al_truthy(known_vec) and (not (const_k is None)) and al_num_eq(const_k, 0)))):
+        (not (al_truthy(xa_air_h2l_st_sz_wasm_p(st)) and
+            al_truthy(known_vec) and
+            (not (const_k is None)) and
+            al_num_eq(const_k, 0)))):
         return xa_air_h2l_emit_dst(
             dst,
             "val",
@@ -1659,20 +1695,32 @@ def xa_air_h2l_emit_str_len(s_op, dst, known_str, st):
         st5 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(svr)], src), tail(svr))
         return xa_air_h2l_open_blk(jblk, [[dst, "val", None]], None, st5)
 
-# Inline a checked byte read, preserving char-code-at as the cold fallback.
+# Inline a checked byte read, preserving char-code-at as the cold fallback (direct `call.rt` on unproven str under `sz-p`).
 def xa_air_h2l_emit_str_byte(s_op, idx_op, is_i64_idx, known_str, known_fix_idx, const_k, dst, st):
-    return xa_air_h2l_emit_str_word(
-        s_op,
-        idx_op,
-        is_i64_idx,
-        known_str,
-        known_fix_idx,
-        const_k,
-        "i8",
-        "rt_b_char_code_at",
-        dst,
-        st
-    )
+    if (al_truthy(xa_air_h2l_st_sz_p(st)) and
+        (not al_truthy(known_str)) and
+        (not al_truthy(is_i64_idx))):
+        return xa_air_h2l_emit_dst(
+            dst,
+            "val",
+            "call.rt",
+            [[sym("imm-sym"), "rt_b_char_code_at"], s_op, idx_op],
+            None,
+            st
+        )
+    else:
+        return xa_air_h2l_emit_str_word(
+            s_op,
+            idx_op,
+            is_i64_idx,
+            known_str,
+            known_fix_idx,
+            const_k,
+            "i8",
+            "rt_b_char_code_at",
+            dst,
+            st
+        )
 
 # Tagged bits of an `h.const` fixnum or nil operand, or nil: `equal` against such a value is word identity, since
 # rt_equal_bool treats equal words as equal for these kinds and differing words (any tag) as unequal.
@@ -4319,7 +4367,7 @@ def xa_air_h2l_lower_rt_tvec_ref(orig_args, args, facts, attrs, valtbl, blocks, 
     )
     vinb = xa_air_h2l_vs_inb_p(dst, st0)
     inb = (vinb if (not (ck is None)) else (sym("var") if al_truthy(vinb) else None))
-    if al_truthy(xa_air_h2l_tvec_ref_sz_p(tvk, cname, known, attrs, dst, st0)):
+    if al_truthy(xa_air_h2l_tvec_ref_sz_p(tvk, cname, known, inb, attrs, dst, st0)):
         return xa_air_h2l_emit_facts(
             [[dst, "val"]],
             "call.rt",

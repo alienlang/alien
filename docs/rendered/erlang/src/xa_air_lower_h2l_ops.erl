@@ -142,60 +142,91 @@ xa_air_h2l_rt_op_name(Op, Args) ->
     end.
 
 %% Pair alloc / car / cdr
-%% Lower `h.cons` into a 24-byte `l.alloc` (header 6152), car/cdr stores at offsets 8 and 16, and tag-1
-%% pointer tagging.
+%% Lower `h.cons` into a compact `call.rt rt_b_cons` under native `-Os`, or inline 24-byte `l.alloc` (header 6152),
+%% car/cdr stores at offsets 8 and 16, and tag-1 pointer tagging (Wasm32 outlines inline cons after AIR-L opt/verify).
 xa_air_h2l_emit_cons(AOp, BOp, Dst, Facts, Attrs, St) ->
-    Pr = xa_air_h2l_emit_fresh("ptr", "l.alloc", [['imm-i', 24], ['imm-i', 6152]], St),
-    P = al_car(Pr),
-    _Th1 = xa_air_h2l_emit(nil, "l.store", [['imm-type', "val"], [var, P], ['imm-i', 8], AOp], nil, al_cdr(Pr)),
-    _Th2 = xa_air_h2l_emit(nil, "l.store", [['imm-type', "val"], [var, P], ['imm-i', 16], BOp], nil, _Th1),
-    xa_air_h2l_emit_facts([[Dst, "val"]], "l.tag", [[var, P], ['imm-i', 1]], Facts, Attrs, _Th2).
+    case (al_truthy(xa_air_h2l_st_sz_p(St)) andalso (not al_truthy(xa_air_h2l_st_sz_wasm_p(St)))) of
+        true ->
+            xa_air_h2l_emit_facts(
+                [[Dst, "val"]],
+                "call.rt",
+                [['imm-sym', "rt_b_cons"], AOp, BOp],
+                Facts,
+                Attrs,
+                St
+            );
+        false ->
+            Pr = xa_air_h2l_emit_fresh("ptr", "l.alloc", [['imm-i', 24], ['imm-i', 6152]], St),
+            P = al_car(Pr),
+            _Th1 = xa_air_h2l_emit(nil, "l.store", [['imm-type', "val"], [var, P], ['imm-i', 8], AOp], nil, al_cdr(Pr)),
+            _Th2 = xa_air_h2l_emit(nil, "l.store", [['imm-type', "val"], [var, P], ['imm-i', 16], BOp], nil, _Th1),
+            xa_air_h2l_emit_facts([[Dst, "val"]], "l.tag", [[var, P], ['imm-i', 1]], Facts, Attrs, _Th2)
+    end.
 
-%% Lower `h.car`/`h.cdr` into a direct `l.load` when known-pair, a tag-1 trap-pair check when proven
-%% non-nil, otherwise check tag 1, return `nil` on `nil` (word 7), or trap `pair`.
+%% Lower `h.car`/`h.cdr` into a direct `l.load` when known-pair, a compact `rt_b_car`/`rt_b_cdr` call under `sz-p`,
+%% or inline tag-1 / nil-7 check with `pair` trap.
 xa_air_h2l_emit_car_cdr(Off, XOp, Dst, KnownPair, NonNilP, St) ->
     case al_truthy(KnownPair) of
         true -> xa_air_h2l_emit_dst(Dst, "val", "l.load", [['imm-type', "val"], XOp, ['imm-i', Off]], nil, St);
-        false -> case al_truthy(NonNilP) of
-            true -> Src = xa_air_h2l_st_src(St),
-            Wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [XOp], St),
-            Tgr = xa_air_h2l_emit_fresh("i64", "l.and", [[var, al_car(Wr)], ['imm-i', 7]], al_cdr(Wr)),
-            Ipr = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, al_car(Tgr)], ['imm-i', 1]], al_cdr(Tgr)),
-            Brp = xa_air_h2l_fresh_blk(al_cdr(Ipr)),
-            Pblk = al_car(Brp),
-            Brt = xa_air_h2l_ensure_type_trap_blk("pair", Src, al_cdr(Brp)),
-            Tblk = al_car(Brt),
-            _Th1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(Ipr), Pblk, nil, Tblk, nil, Src), al_cdr(Brt)),
-            _Th2 = xa_air_h2l_finish_local_trap_blk("pair", Tblk, Src, _Th1),
-            _Th3 = xa_air_h2l_open_blk(Pblk, nil, nil, _Th2),
-            xa_air_h2l_emit_dst(Dst, "val", "l.load", [['imm-type', "val"], XOp, ['imm-i', Off]], nil, _Th3);
-            false -> Src_1 = xa_air_h2l_st_src(St),
-            Wr_1 = xa_air_h2l_emit_fresh("i64", "l.val.bits", [XOp], St),
-            W = al_car(Wr_1),
-            Tgr_1 = xa_air_h2l_emit_fresh("i64", "l.and", [[var, W], ['imm-i', 7]], al_cdr(Wr_1)),
-            Ipr_1 = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, al_car(Tgr_1)], ['imm-i', 1]], al_cdr(Tgr_1)),
-            Brp_1 = xa_air_h2l_fresh_blk(al_cdr(Ipr_1)),
-            Pblk_1 = al_car(Brp_1),
-            Brc = xa_air_h2l_fresh_blk(al_cdr(Brp_1)),
-            Cblk = al_car(Brc),
-            Brn = xa_air_h2l_fresh_blk(al_cdr(Brc)),
-            Nblk = al_car(Brn),
-            Brt_1 = xa_air_h2l_ensure_type_trap_blk("pair", Src_1, al_cdr(Brn)),
-            Tblk_1 = al_car(Brt_1),
-            Brj = xa_air_h2l_fresh_blk(al_cdr(Brt_1)),
-            Jblk = al_car(Brj),
-            St1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(Ipr_1), Pblk_1, nil, Cblk, nil, Src_1), al_cdr(Brj)),
-            St2 = xa_air_h2l_open_blk(Pblk_1, nil, nil, St1),
-            Lr = xa_air_h2l_emit_fresh("val", "l.load", [['imm-type', "val"], XOp, ['imm-i', Off]], St2),
-            St3 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Lr)], Src_1), al_cdr(Lr)),
-            St4 = xa_air_h2l_open_blk(Cblk, nil, ["cold"], St3),
-            Inr = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, W], ['imm-i', 7]], St4),
-            St5 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(Inr), Nblk, nil, Tblk_1, nil, Src_1), al_cdr(Inr)),
-            St5b = xa_air_h2l_finish_local_trap_blk("pair", Tblk_1, Src_1, St5),
-            St6 = xa_air_h2l_open_blk(Nblk, nil, ["cold"], St5b),
-            Rnr = xa_air_h2l_emit_fresh("val", "h.const", [['imm-nil']], St6),
-            _Th1_1 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Rnr)], Src_1), al_cdr(Rnr)),
-            xa_air_h2l_open_blk(Jblk, [[Dst, "val", nil]], nil, _Th1_1)
+        false -> case (al_truthy(xa_air_h2l_st_sz_p(St)) andalso (not al_truthy(xa_air_h2l_st_sz_wasm_p(St)))) of
+            true -> xa_air_h2l_emit_dst(
+                Dst,
+                "val",
+                "call.rt",
+                [
+                    [
+                        'imm-sym',
+                        case (Off =:= 7) of
+                            true -> "rt_b_car";
+                            false -> "rt_b_cdr"
+                        end
+                    ],
+                    XOp
+                ],
+                nil,
+                St
+            );
+            false -> case al_truthy(NonNilP) of
+                true -> Src = xa_air_h2l_st_src(St),
+                Wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [XOp], St),
+                Tgr = xa_air_h2l_emit_fresh("i64", "l.and", [[var, al_car(Wr)], ['imm-i', 7]], al_cdr(Wr)),
+                Ipr = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, al_car(Tgr)], ['imm-i', 1]], al_cdr(Tgr)),
+                Brp = xa_air_h2l_fresh_blk(al_cdr(Ipr)),
+                Pblk = al_car(Brp),
+                Brt = xa_air_h2l_ensure_type_trap_blk("pair", Src, al_cdr(Brp)),
+                Tblk = al_car(Brt),
+                _Th1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(Ipr), Pblk, nil, Tblk, nil, Src), al_cdr(Brt)),
+                _Th2 = xa_air_h2l_finish_local_trap_blk("pair", Tblk, Src, _Th1),
+                _Th3 = xa_air_h2l_open_blk(Pblk, nil, nil, _Th2),
+                xa_air_h2l_emit_dst(Dst, "val", "l.load", [['imm-type', "val"], XOp, ['imm-i', Off]], nil, _Th3);
+                false -> Src_1 = xa_air_h2l_st_src(St),
+                Wr_1 = xa_air_h2l_emit_fresh("i64", "l.val.bits", [XOp], St),
+                W = al_car(Wr_1),
+                Tgr_1 = xa_air_h2l_emit_fresh("i64", "l.and", [[var, W], ['imm-i', 7]], al_cdr(Wr_1)),
+                Ipr_1 = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, al_car(Tgr_1)], ['imm-i', 1]], al_cdr(Tgr_1)),
+                Brp_1 = xa_air_h2l_fresh_blk(al_cdr(Ipr_1)),
+                Pblk_1 = al_car(Brp_1),
+                Brc = xa_air_h2l_fresh_blk(al_cdr(Brp_1)),
+                Cblk = al_car(Brc),
+                Brn = xa_air_h2l_fresh_blk(al_cdr(Brc)),
+                Nblk = al_car(Brn),
+                Brt_1 = xa_air_h2l_ensure_type_trap_blk("pair", Src_1, al_cdr(Brn)),
+                Tblk_1 = al_car(Brt_1),
+                Brj = xa_air_h2l_fresh_blk(al_cdr(Brt_1)),
+                Jblk = al_car(Brj),
+                St1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(Ipr_1), Pblk_1, nil, Cblk, nil, Src_1), al_cdr(Brj)),
+                St2 = xa_air_h2l_open_blk(Pblk_1, nil, nil, St1),
+                Lr = xa_air_h2l_emit_fresh("val", "l.load", [['imm-type', "val"], XOp, ['imm-i', Off]], St2),
+                St3 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Lr)], Src_1), al_cdr(Lr)),
+                St4 = xa_air_h2l_open_blk(Cblk, nil, ["cold"], St3),
+                Inr = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, W], ['imm-i', 7]], St4),
+                St5 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(Inr), Nblk, nil, Tblk_1, nil, Src_1), al_cdr(Inr)),
+                St5b = xa_air_h2l_finish_local_trap_blk("pair", Tblk_1, Src_1, St5),
+                St6 = xa_air_h2l_open_blk(Nblk, nil, ["cold"], St5b),
+                Rnr = xa_air_h2l_emit_fresh("val", "h.const", [['imm-nil']], St6),
+                _Th1_1 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Rnr)], Src_1), al_cdr(Rnr)),
+                xa_air_h2l_open_blk(Jblk, [[Dst, "val", nil]], nil, _Th1_1)
+            end
         end
     end.
 
@@ -971,19 +1002,33 @@ xa_air_h2l_store_vec_elems(P, Elems, Idx, St) ->
 %% element stores, and tag 5.
 xa_air_h2l_emit_vec_new(Args, Dst, Facts, Attrs, St) ->
     N = xa_list_len(Args),
-    Totb = al_wrap((16 + al_wrap((N * 8)))),
-    Hdr = al_wrap((al_wrap((Totb * 256)) + 104)),
-    Pr = xa_air_h2l_emit_fresh("ptr", "l.alloc", [['imm-i', Totb], ['imm-i', Hdr]], St),
-    P = al_car(Pr),
-    _Th1 = xa_air_h2l_emit(
-        nil,
-        "l.store",
-        [['imm-type', "i64"], [var, P], ['imm-i', 8], ['imm-i', N]],
-        nil,
-        al_cdr(Pr)
-    ),
-    _Th2 = xa_air_h2l_store_vec_elems(P, Args, 0, _Th1),
-    xa_air_h2l_emit_facts([[Dst, "val"]], "l.tag", [[var, P], ['imm-i', 5]], Facts, Attrs, _Th2).
+    case ((N =:= 2) andalso
+        al_truthy(xa_air_h2l_st_sz_p(St)) andalso
+        (not al_truthy(xa_air_h2l_st_sz_wasm_p(St)))) of
+        true ->
+            xa_air_h2l_emit_facts(
+                [[Dst, "val"]],
+                "call.rt",
+                [['imm-sym', "rt_b_vec2"], al_nth(0, Args), al_nth(1, Args)],
+                Facts,
+                Attrs,
+                St
+            );
+        false ->
+            Totb = al_wrap((16 + al_wrap((N * 8)))),
+            Hdr = al_wrap((al_wrap((Totb * 256)) + 104)),
+            Pr = xa_air_h2l_emit_fresh("ptr", "l.alloc", [['imm-i', Totb], ['imm-i', Hdr]], St),
+            P = al_car(Pr),
+            _Th1 = xa_air_h2l_emit(
+                nil,
+                "l.store",
+                [['imm-type', "i64"], [var, P], ['imm-i', 8], ['imm-i', N]],
+                nil,
+                al_cdr(Pr)
+            ),
+            _Th2 = xa_air_h2l_store_vec_elems(P, Args, 0, _Th1),
+            xa_air_h2l_emit_facts([[Dst, "val"]], "l.tag", [[var, P], ['imm-i', 5]], Facts, Attrs, _Th2)
+    end.
 
 %% Lower `rt_b_numberp` inline as `(tag == 0 || tag == 6)` (fixnum or bigint, excluding f64) into a
 %% boolean `val` via `l.select` so AIR-L jump-threading eliminates the select in branch positions.
@@ -1026,96 +1071,99 @@ xa_air_h2l_emit_vec_len(VOp, Dst, KnownVecNew, KnownVec, St) ->
         true -> Lr = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], VOp, ['imm-i', 3]], St),
         Shr = xa_air_h2l_emit_fresh("i64", "l.shl", [[var, al_car(Lr)], ['imm-i', 3]], al_cdr(Lr)),
         xa_air_h2l_emit_dst(Dst, "val", "l.fix.word", [[var, al_car(Shr)]], [["tag0", true]], al_cdr(Shr));
-        false -> case al_truthy(KnownVec) of
-            true -> Src = xa_air_h2l_st_src(St),
-            Hr = xa_air_h2l_vs_hdr(VOp, St),
-            Isr = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, al_car(Hr)], ['imm-i', 104]], al_cdr(Hr)),
-            Brf = xa_air_h2l_fresh_blk(al_cdr(Isr)),
-            Fblk = al_car(Brf),
-            Brrb = xa_air_h2l_fresh_blk(al_cdr(Brf)),
-            Rblk = al_car(Brrb),
-            Brj = xa_air_h2l_fresh_blk(al_cdr(Brrb)),
-            Jblk = al_car(Brj),
-            St1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(Isr), Fblk, nil, Rblk, nil, Src), al_cdr(Brj)),
-            St2 = xa_air_h2l_open_blk(Fblk, nil, nil, St1),
-            Lr_1 = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], VOp, ['imm-i', 3]], St2),
-            Shr_1 = xa_air_h2l_emit_fresh("i64", "l.shl", [[var, al_car(Lr_1)], ['imm-i', 3]], al_cdr(Lr_1)),
-            Fwr = xa_air_h2l_emit_fresh_attrs(
-                "val",
-                "l.fix.word",
-                [[var, al_car(Shr_1)]],
-                [["tag0", true]],
-                al_cdr(Shr_1)
-            ),
-            St3 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Fwr)], Src), al_cdr(Fwr)),
-            St4 = xa_air_h2l_open_blk(Rblk, nil, ["cold"], St3),
-            Hdrr = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], VOp, ['imm-i', -5]], St4),
-            Szr = xa_air_h2l_emit_fresh("i64", "l.shr", [[var, al_car(Hdrr)], ['imm-i', 8]], al_cdr(Hdrr)),
-            Sub8 = xa_air_h2l_emit_fresh("i64", "l.sub", [[var, al_car(Szr)], ['imm-i', 8]], al_cdr(Szr)),
-            Fwr0 = xa_air_h2l_emit_fresh("val", "l.fix.word", [[var, al_car(Sub8)]], al_cdr(Sub8)),
-            St5 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Fwr0)], Src), al_cdr(Fwr0)),
-            xa_air_h2l_open_blk(Jblk, [[Dst, "val", nil]], nil, St5);
-            false -> case al_truthy(xa_air_h2l_st_sz_p(St)) of
-                true -> xa_air_h2l_emit_dst(Dst, "val", "call.rt", [['imm-sym', "rt_b_vec_len"], VOp], nil, St);
-                false -> Src_1 = xa_air_h2l_st_src(St),
-                Wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [VOp], St),
-                Tgr = xa_air_h2l_emit_fresh("i64", "l.and", [[var, al_car(Wr)], ['imm-i', 7]], al_cdr(Wr)),
-                I5r = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, al_car(Tgr)], ['imm-i', 5]], al_cdr(Tgr)),
-                Brh = xa_air_h2l_fresh_blk(al_cdr(I5r)),
-                Hblk = al_car(Brh),
-                Brr = xa_air_h2l_fresh_blk(al_cdr(Brh)),
-                Rcblk = al_car(Brr),
-                Brr2 = xa_air_h2l_fresh_blk(al_cdr(Brr)),
-                Rc2blk = al_car(Brr2),
-                Brrb_1 = xa_air_h2l_fresh_blk(al_cdr(Brr2)),
-                Rblk_1 = al_car(Brrb_1),
-                Brf_1 = xa_air_h2l_fresh_blk(al_cdr(Brrb_1)),
-                Fblk_1 = al_car(Brf_1),
-                Brs = xa_air_h2l_fresh_blk(al_cdr(Brf_1)),
-                Sblk = al_car(Brs),
-                Brj_1 = xa_air_h2l_fresh_blk(al_cdr(Brs)),
-                Jblk_1 = al_car(Brj_1),
-                St1_1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(I5r), Hblk, nil, Sblk, nil, Src_1), al_cdr(Brj_1)),
-                St2_1 = xa_air_h2l_open_blk(Hblk, nil, nil, St1_1),
-                Hdrr_1 = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], VOp, ['imm-i', -5]], St2_1),
-                Subr = xa_air_h2l_emit_fresh("i64", "l.and", [[var, al_car(Hdrr_1)], ['imm-i', 248]], al_cdr(Hdrr_1)),
-                Isr_1 = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, al_car(Subr)], ['imm-i', 104]], al_cdr(Subr)),
-                St2a = xa_air_h2l_close_blk(
-                    xa_air_h2l_br_term(al_car(Isr_1), Fblk_1, nil, Rcblk, nil, Src_1),
-                    al_cdr(Isr_1)
-                ),
-                St2b = xa_air_h2l_open_blk(Rcblk, nil, nil, St2a),
-                I120r = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, al_car(Subr)], ['imm-i', 120]], St2b),
-                St2b2 = xa_air_h2l_close_blk(
-                    xa_air_h2l_br_term(al_car(I120r), Rblk_1, nil, Rc2blk, nil, Src_1),
-                    al_cdr(I120r)
-                ),
-                St2b3 = xa_air_h2l_open_blk(Rc2blk, nil, nil, St2b2),
-                I152r = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, al_car(Subr)], ['imm-i', 152]], St2b3),
-                St2c = xa_air_h2l_close_blk(
-                    xa_air_h2l_br_term(al_car(I152r), Rblk_1, nil, Sblk, nil, Src_1),
-                    al_cdr(I152r)
-                ),
-                St2d = xa_air_h2l_open_blk(Rblk_1, nil, nil, St2c),
-                Szr_1 = xa_air_h2l_emit_fresh("i64", "l.shr", [[var, al_car(Hdrr_1)], ['imm-i', 8]], St2d),
-                Sub8_1 = xa_air_h2l_emit_fresh("i64", "l.sub", [[var, al_car(Szr_1)], ['imm-i', 8]], al_cdr(Szr_1)),
-                Fwr0_1 = xa_air_h2l_emit_fresh("val", "l.fix.word", [[var, al_car(Sub8_1)]], al_cdr(Sub8_1)),
-                St3_1 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk_1, [al_car(Fwr0_1)], Src_1), al_cdr(Fwr0_1)),
-                St4_1 = xa_air_h2l_open_blk(Fblk_1, nil, nil, St3_1),
-                Lr_2 = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], VOp, ['imm-i', 3]], St4_1),
-                Shr_2 = xa_air_h2l_emit_fresh("i64", "l.shl", [[var, al_car(Lr_2)], ['imm-i', 3]], al_cdr(Lr_2)),
-                Fwr_1 = xa_air_h2l_emit_fresh_attrs(
+        false -> case (al_truthy(xa_air_h2l_st_sz_p(St)) andalso (not al_truthy(xa_air_h2l_st_sz_wasm_p(St)))) of
+            true -> xa_air_h2l_emit_dst(Dst, "val", "call.rt", [['imm-sym', "rt_b_vec_len"], VOp], nil, St);
+            false -> case al_truthy(KnownVec) of
+                true -> Src = xa_air_h2l_st_src(St),
+                Hr = xa_air_h2l_vs_hdr(VOp, St),
+                Isr = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, al_car(Hr)], ['imm-i', 104]], al_cdr(Hr)),
+                Brf = xa_air_h2l_fresh_blk(al_cdr(Isr)),
+                Fblk = al_car(Brf),
+                Brrb = xa_air_h2l_fresh_blk(al_cdr(Brf)),
+                Rblk = al_car(Brrb),
+                Brj = xa_air_h2l_fresh_blk(al_cdr(Brrb)),
+                Jblk = al_car(Brj),
+                St1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(Isr), Fblk, nil, Rblk, nil, Src), al_cdr(Brj)),
+                St2 = xa_air_h2l_open_blk(Fblk, nil, nil, St1),
+                Lr_1 = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], VOp, ['imm-i', 3]], St2),
+                Shr_1 = xa_air_h2l_emit_fresh("i64", "l.shl", [[var, al_car(Lr_1)], ['imm-i', 3]], al_cdr(Lr_1)),
+                Fwr = xa_air_h2l_emit_fresh_attrs(
                     "val",
                     "l.fix.word",
-                    [[var, al_car(Shr_2)]],
+                    [[var, al_car(Shr_1)]],
                     [["tag0", true]],
-                    al_cdr(Shr_2)
+                    al_cdr(Shr_1)
                 ),
-                St5_1 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk_1, [al_car(Fwr_1)], Src_1), al_cdr(Fwr_1)),
-                St6 = xa_air_h2l_open_blk(Sblk, nil, ["cold"], St5_1),
-                Svr = xa_air_h2l_emit_fresh("val", "call.rt", [['imm-sym', "rt_b_vec_len"], VOp], St6),
-                St7 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk_1, [al_car(Svr)], Src_1), al_cdr(Svr)),
-                xa_air_h2l_open_blk(Jblk_1, [[Dst, "val", nil]], nil, St7)
+                St3 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Fwr)], Src), al_cdr(Fwr)),
+                St4 = xa_air_h2l_open_blk(Rblk, nil, ["cold"], St3),
+                Hdrr = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], VOp, ['imm-i', -5]], St4),
+                Szr = xa_air_h2l_emit_fresh("i64", "l.shr", [[var, al_car(Hdrr)], ['imm-i', 8]], al_cdr(Hdrr)),
+                Sub8 = xa_air_h2l_emit_fresh("i64", "l.sub", [[var, al_car(Szr)], ['imm-i', 8]], al_cdr(Szr)),
+                Fwr0 = xa_air_h2l_emit_fresh("val", "l.fix.word", [[var, al_car(Sub8)]], al_cdr(Sub8)),
+                St5 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Fwr0)], Src), al_cdr(Fwr0)),
+                xa_air_h2l_open_blk(Jblk, [[Dst, "val", nil]], nil, St5);
+                false -> case al_truthy(xa_air_h2l_st_sz_p(St)) of
+                    true -> xa_air_h2l_emit_dst(Dst, "val", "call.rt", [['imm-sym', "rt_b_vec_len"], VOp], nil, St);
+                    false -> Src_1 = xa_air_h2l_st_src(St),
+                    Wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [VOp], St),
+                    Tgr = xa_air_h2l_emit_fresh("i64", "l.and", [[var, al_car(Wr)], ['imm-i', 7]], al_cdr(Wr)),
+                    I5r = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, al_car(Tgr)], ['imm-i', 5]], al_cdr(Tgr)),
+                    Brh = xa_air_h2l_fresh_blk(al_cdr(I5r)),
+                    Hblk = al_car(Brh),
+                    Brr = xa_air_h2l_fresh_blk(al_cdr(Brh)),
+                    Rcblk = al_car(Brr),
+                    Brr2 = xa_air_h2l_fresh_blk(al_cdr(Brr)),
+                    Rc2blk = al_car(Brr2),
+                    Brrb_1 = xa_air_h2l_fresh_blk(al_cdr(Brr2)),
+                    Rblk_1 = al_car(Brrb_1),
+                    Brf_1 = xa_air_h2l_fresh_blk(al_cdr(Brrb_1)),
+                    Fblk_1 = al_car(Brf_1),
+                    Brs = xa_air_h2l_fresh_blk(al_cdr(Brf_1)),
+                    Sblk = al_car(Brs),
+                    Brj_1 = xa_air_h2l_fresh_blk(al_cdr(Brs)),
+                    Jblk_1 = al_car(Brj_1),
+                    St1_1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(I5r), Hblk, nil, Sblk, nil, Src_1), al_cdr(Brj_1)),
+                    St2_1 = xa_air_h2l_open_blk(Hblk, nil, nil, St1_1),
+                    Hdrr_1 = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], VOp, ['imm-i', -5]], St2_1),
+                    Subr = xa_air_h2l_emit_fresh("i64", "l.and", [[var, al_car(Hdrr_1)], ['imm-i', 248]], al_cdr(Hdrr_1)),
+                    Isr_1 = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, al_car(Subr)], ['imm-i', 104]], al_cdr(Subr)),
+                    St2a = xa_air_h2l_close_blk(
+                        xa_air_h2l_br_term(al_car(Isr_1), Fblk_1, nil, Rcblk, nil, Src_1),
+                        al_cdr(Isr_1)
+                    ),
+                    St2b = xa_air_h2l_open_blk(Rcblk, nil, nil, St2a),
+                    I120r = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, al_car(Subr)], ['imm-i', 120]], St2b),
+                    St2b2 = xa_air_h2l_close_blk(
+                        xa_air_h2l_br_term(al_car(I120r), Rblk_1, nil, Rc2blk, nil, Src_1),
+                        al_cdr(I120r)
+                    ),
+                    St2b3 = xa_air_h2l_open_blk(Rc2blk, nil, nil, St2b2),
+                    I152r = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, al_car(Subr)], ['imm-i', 152]], St2b3),
+                    St2c = xa_air_h2l_close_blk(
+                        xa_air_h2l_br_term(al_car(I152r), Rblk_1, nil, Sblk, nil, Src_1),
+                        al_cdr(I152r)
+                    ),
+                    St2d = xa_air_h2l_open_blk(Rblk_1, nil, nil, St2c),
+                    Szr_1 = xa_air_h2l_emit_fresh("i64", "l.shr", [[var, al_car(Hdrr_1)], ['imm-i', 8]], St2d),
+                    Sub8_1 = xa_air_h2l_emit_fresh("i64", "l.sub", [[var, al_car(Szr_1)], ['imm-i', 8]], al_cdr(Szr_1)),
+                    Fwr0_1 = xa_air_h2l_emit_fresh("val", "l.fix.word", [[var, al_car(Sub8_1)]], al_cdr(Sub8_1)),
+                    St3_1 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk_1, [al_car(Fwr0_1)], Src_1), al_cdr(Fwr0_1)),
+                    St4_1 = xa_air_h2l_open_blk(Fblk_1, nil, nil, St3_1),
+                    Lr_2 = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], VOp, ['imm-i', 3]], St4_1),
+                    Shr_2 = xa_air_h2l_emit_fresh("i64", "l.shl", [[var, al_car(Lr_2)], ['imm-i', 3]], al_cdr(Lr_2)),
+                    Fwr_1 = xa_air_h2l_emit_fresh_attrs(
+                        "val",
+                        "l.fix.word",
+                        [[var, al_car(Shr_2)]],
+                        [["tag0", true]],
+                        al_cdr(Shr_2)
+                    ),
+                    St5_1 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk_1, [al_car(Fwr_1)], Src_1), al_cdr(Fwr_1)),
+                    St6 = xa_air_h2l_open_blk(Sblk, nil, ["cold"], St5_1),
+                    Svr = xa_air_h2l_emit_fresh("val", "call.rt", [['imm-sym', "rt_b_vec_len"], VOp], St6),
+                    St7 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk_1, [al_car(Svr)], Src_1), al_cdr(Svr)),
+                    xa_air_h2l_open_blk(Jblk_1, [[Dst, "val", nil]], nil, St7)
+                end
             end
         end
     end.
@@ -1291,7 +1339,10 @@ xa_air_h2l_emit_vec_ref(VOp, IdxOp, IsI64Idx, KnownFixIdx, NonnegIdx, KnownVecNe
             false -> case (al_truthy(xa_air_h2l_st_sz_p(St)) andalso
                 (not al_truthy(KnownVecNew)) andalso
                 (not al_truthy(IsI64Idx)) andalso
-                (not (al_truthy(KnownVec) andalso (not (ConstK =:= nil orelse ConstK =:= [])) andalso (ConstK =:= 0)))) of
+                (not (al_truthy(xa_air_h2l_st_sz_wasm_p(St)) andalso
+                    al_truthy(KnownVec) andalso
+                    (not (ConstK =:= nil orelse ConstK =:= [])) andalso
+                    (ConstK =:= 0)))) of
                 true -> xa_air_h2l_emit_dst(Dst, "val", "call.rt", [['imm-sym', "rt_b_vec_ref"], VOp, IdxOp], nil, St);
                 false -> Src = xa_air_h2l_st_src(St),
                 HasConstK = (not (ConstK =:= nil orelse ConstK =:= [])),
@@ -1527,20 +1578,26 @@ xa_air_h2l_emit_str_len(SOp, Dst, KnownStr, St) ->
         end
     end.
 
-%% Inline a checked byte read, preserving char-code-at as the cold fallback.
+%% Inline a checked byte read, preserving char-code-at as the cold fallback (direct `call.rt` on unproven str under `sz-p`).
 xa_air_h2l_emit_str_byte(SOp, IdxOp, IsI64Idx, KnownStr, KnownFixIdx, ConstK, Dst, St) ->
-    xa_air_h2l_emit_str_word(
-        SOp,
-        IdxOp,
-        IsI64Idx,
-        KnownStr,
-        KnownFixIdx,
-        ConstK,
-        "i8",
-        "rt_b_char_code_at",
-        Dst,
-        St
-    ).
+    case (al_truthy(xa_air_h2l_st_sz_p(St)) andalso
+        (not al_truthy(KnownStr)) andalso
+        (not al_truthy(IsI64Idx))) of
+        true -> xa_air_h2l_emit_dst(Dst, "val", "call.rt", [['imm-sym', "rt_b_char_code_at"], SOp, IdxOp], nil, St);
+        false ->
+            xa_air_h2l_emit_str_word(
+                SOp,
+                IdxOp,
+                IsI64Idx,
+                KnownStr,
+                KnownFixIdx,
+                ConstK,
+                "i8",
+                "rt_b_char_code_at",
+                Dst,
+                St
+            )
+    end.
 
 %% Tagged bits of an `h.const` fixnum or nil operand, or nil: `equal` against such a value is word identity, since
 %% rt_equal_bool treats equal words as equal for these kinds and differing words (any tag) as unequal.
@@ -4277,7 +4334,7 @@ xa_air_h2l_lower_rt_tvec_ref(OrigArgs, Args, Facts, Attrs, Valtbl, Blocks, St0, 
             false -> nil
         end
     end,
-    case al_truthy(xa_air_h2l_tvec_ref_sz_p(Tvk, Cname, Known, Attrs, Dst, St0)) of
+    case al_truthy(xa_air_h2l_tvec_ref_sz_p(Tvk, Cname, Known, Inb, Attrs, Dst, St0)) of
         true ->
             xa_air_h2l_emit_facts(
                 [[Dst, "val"]],

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 82 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 84 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -311,24 +311,47 @@ export function xaBeX64EmitCspSavesIn(coldP: unknown, saves: unknown, fr: unknow
   }
 }
 
-/**
- * Emit the reloads of a cold safepoint's saved registers after its call, resetting each GC save slot to nil so no
- * stale root outlives the call; cold stream or inline as in `xa-be-x64-emit-csp-saves-in`.
- */
-export function xaBeX64EmitCspRestoresIn(coldP: unknown, saves: unknown, fr: unknown, st: unknown): unknown {
+/** Emit only the register reloads of a cold safepoint's save plan. */
+// local
+function xaBeX64EmitCspReloadsIn(coldP: unknown, saves: unknown, fr: unknown, st: unknown): unknown {
   if ((saves === null)) {
     return st;
   } else {
     const sv = head(saves);
     const rx = xaBeX64ResolveLoc(nth(0n, sv), fr);
     const sx = xaBeX64ResolveLoc(nth(1n, sv), fr);
-    const st1 = xaBeX64EmitIn(coldP, (al_eq(head(rx), sym("xmm")) ? [95n, tail(rx), 5n, tail(sx)] : [2n, tail(rx), 5n, tail(sx)]), st);
-    return xaBeX64EmitCspRestoresIn(coldP, tail(saves), fr, (
-      al_truthy(xaAirRaGcSlotP(nth(1n, sv)))
-        ? xaBeX64EmitIn(coldP, [142n, 5n, tail(sx), 7n], st1)
-        : st1
-    ));
+    return xaBeX64EmitCspReloadsIn(coldP, tail(saves), fr, xaBeX64EmitIn(coldP, (al_eq(head(rx), sym("xmm")) ? [95n, tail(rx), 5n, tail(sx)] : [2n, tail(rx), 5n, tail(sx)]), st));
   }
+}
+
+/**
+ * Emit the consecutive GC save-slot nil scrubs of a cold safepoint's save plan so `xa-be-x64-pack-nil-runs`
+ * packs >= 2 scrubs into a single `mov $7, %r11d` + `mov %r11, off(%rbp)` run.
+ */
+// local
+function xaBeX64EmitCspScrubsIn(coldP: unknown, saves: unknown, fr: unknown, st: unknown): unknown {
+  if ((saves === null)) {
+    return st;
+  } else {
+    const sv = head(saves);
+    const st1 = (
+      al_truthy(xaAirRaGcSlotP(nth(1n, sv)))
+        ? (() => {
+          const sx = xaBeX64ResolveLoc(nth(1n, sv), fr);
+          return xaBeX64EmitIn(coldP, [142n, 5n, tail(sx), 7n], st);
+        })()
+        : st
+    );
+    return xaBeX64EmitCspScrubsIn(coldP, tail(saves), fr, st1);
+  }
+}
+
+/**
+ * Emit the reloads of a cold safepoint's saved registers after its call, then reset each GC save slot to nil so no
+ * stale root outlives the call; cold stream or inline as in `xa-be-x64-emit-csp-saves-in`.
+ */
+export function xaBeX64EmitCspRestoresIn(coldP: unknown, saves: unknown, fr: unknown, st: unknown): unknown {
+  return xaBeX64EmitCspScrubsIn(coldP, saves, fr, xaBeX64EmitCspReloadsIn(coldP, saves, fr, st));
 }
 
 /**

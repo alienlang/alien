@@ -3224,7 +3224,9 @@ xa_be_wasm_gd_const_ret_key(B) ->
                 false -> nil
             end,
             case ((Rnm =:= nil orelse Rnm =:= []) orelse
-                ((not (Rnm =:= "rt_b_cons")) andalso (not al_truthy(string_eq_at(Rnm, 0, "rt_alloc_vec"))))) of
+                ((not (Rnm =:= "rt_b_cons")) andalso
+                    (not (Rnm =:= "rt_b_vec2")) andalso
+                    (not al_truthy(string_eq_at(Rnm, 0, "rt_alloc_vec"))))) of
                 true -> nil;
                 false ->
                     Ak = xa_be_wasm_gd_join_const_args(al_cdr(La), Cm_1, ""),

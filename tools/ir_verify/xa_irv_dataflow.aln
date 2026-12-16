@@ -1125,6 +1125,7 @@
 (def xav-rt-nonfx-ret-p (tgt)
   (and (stringp tgt)
        (or (equal tgt "rt_b_cons")
+           (equal tgt "rt_b_vec2")
            (equal tgt "rt_alloc_clo")
            (equal tgt "rt_make_clo")
            (equal tgt "rt_b_vec")

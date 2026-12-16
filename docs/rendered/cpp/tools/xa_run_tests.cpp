@@ -4607,6 +4607,18 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
     ),
     xrt_mk_job(
       al_sym("temp-cmd"),
+      "wave-s6-size-opt",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "waves6",
+        xrt_aln_script(repo, "tests/compiler/wave_s6_size_opt_test.aln", nullptr),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
       "p3-a64-static-quote",
       "",
       std::vector<AlVal>{

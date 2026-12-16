@@ -188,39 +188,50 @@ export function xaAirH2lRtOpName(op: unknown, args: unknown): unknown {
 
 /**
  * Pair alloc / car / cdr
- * Lower `h.cons` into a 24-byte `l.alloc` (header 6152), car/cdr stores at offsets 8 and 16, and tag-1
- * pointer tagging.
+ * Lower `h.cons` into a compact `call.rt rt_b_cons` under native `-Os`, or inline 24-byte `l.alloc` (header 6152),
+ * car/cdr stores at offsets 8 and 16, and tag-1 pointer tagging (Wasm32 outlines inline cons after AIR-L opt/verify).
  */
 export function xaAirH2lEmitCons(aOp: unknown, bOp: unknown, dst: unknown, facts: unknown, attrs: unknown, st: unknown): unknown {
-  const pr = xaAirH2lEmitFresh("ptr", "l.alloc", [[sym("imm-i"), 24n], [sym("imm-i"), 6152n]], st);
-  const p = head(pr);
-  const __th_1 = xaAirH2lEmit(
-    null,
-    "l.store",
-    [[sym("imm-type"), "val"], [sym("var"), p], [sym("imm-i"), 8n], aOp],
-    null,
-    tail(pr)
-  );
-  const __th_2 = xaAirH2lEmit(
-    null,
-    "l.store",
-    [[sym("imm-type"), "val"], [sym("var"), p], [sym("imm-i"), 16n], bOp],
-    null,
-    __th_1
-  );
-  return xaAirH2lEmitFacts(
-    [[dst, "val"]],
-    "l.tag",
-    [[sym("var"), p], [sym("imm-i"), 1n]],
-    facts,
-    attrs,
-    __th_2
-  );
+  if ((al_truthy(xaAirH2lStSzP(st)) && (!al_truthy(xaAirH2lStSzWasmP(st))))) {
+    return xaAirH2lEmitFacts(
+      [[dst, "val"]],
+      "call.rt",
+      [[sym("imm-sym"), "rt_b_cons"], aOp, bOp],
+      facts,
+      attrs,
+      st
+    );
+  } else {
+    const pr = xaAirH2lEmitFresh("ptr", "l.alloc", [[sym("imm-i"), 24n], [sym("imm-i"), 6152n]], st);
+    const p = head(pr);
+    const __th_1 = xaAirH2lEmit(
+      null,
+      "l.store",
+      [[sym("imm-type"), "val"], [sym("var"), p], [sym("imm-i"), 8n], aOp],
+      null,
+      tail(pr)
+    );
+    const __th_2 = xaAirH2lEmit(
+      null,
+      "l.store",
+      [[sym("imm-type"), "val"], [sym("var"), p], [sym("imm-i"), 16n], bOp],
+      null,
+      __th_1
+    );
+    return xaAirH2lEmitFacts(
+      [[dst, "val"]],
+      "l.tag",
+      [[sym("var"), p], [sym("imm-i"), 1n]],
+      facts,
+      attrs,
+      __th_2
+    );
+  }
 }
 
 /**
- * Lower `h.car`/`h.cdr` into a direct `l.load` when known-pair, a tag-1 trap-pair check when proven
- * non-nil, otherwise check tag 1, return `nil` on `nil` (word 7), or trap `pair`.
+ * Lower `h.car`/`h.cdr` into a direct `l.load` when known-pair, a compact `rt_b_car`/`rt_b_cdr` call under `sz-p`,
+ * or inline tag-1 / nil-7 check with `pair` trap.
  */
 export function xaAirH2lEmitCarCdr(off: unknown, xOp: unknown, dst: unknown, knownPair: unknown, nonNilP: unknown, st: unknown): unknown {
   if (al_truthy(knownPair)) {
@@ -229,6 +240,15 @@ export function xaAirH2lEmitCarCdr(off: unknown, xOp: unknown, dst: unknown, kno
       "val",
       "l.load",
       [[sym("imm-type"), "val"], xOp, [sym("imm-i"), off]],
+      null,
+      st
+    );
+  } else if ((al_truthy(xaAirH2lStSzP(st)) && (!al_truthy(xaAirH2lStSzWasmP(st))))) {
+    return xaAirH2lEmitDst(
+      dst,
+      "val",
+      "call.rt",
+      [[sym("imm-sym"), ((off === 7n) ? "rt_b_car" : "rt_b_cdr")], xOp],
       null,
       st
     );
@@ -993,26 +1013,37 @@ export function xaAirH2lStoreVecElems(p: unknown, elems: unknown, idx: unknown, 
  */
 export function xaAirH2lEmitVecNew(args: unknown, dst: unknown, facts: unknown, attrs: unknown, st: unknown): unknown {
   const n = xaListLen(args);
-  const totb = al_wrap((16n + al_wrap((n * 8n))));
-  const hdr = al_wrap((al_wrap((totb * 256n)) + 104n));
-  const pr = xaAirH2lEmitFresh("ptr", "l.alloc", [[sym("imm-i"), totb], [sym("imm-i"), hdr]], st);
-  const p = head(pr);
-  const __th_1 = xaAirH2lEmit(
-    null,
-    "l.store",
-    [[sym("imm-type"), "i64"], [sym("var"), p], [sym("imm-i"), 8n], [sym("imm-i"), n]],
-    null,
-    tail(pr)
-  );
-  const __th_2 = xaAirH2lStoreVecElems(p, args, 0n, __th_1);
-  return xaAirH2lEmitFacts(
-    [[dst, "val"]],
-    "l.tag",
-    [[sym("var"), p], [sym("imm-i"), 5n]],
-    facts,
-    attrs,
-    __th_2
-  );
+  if (((n === 2n) && al_truthy(xaAirH2lStSzP(st)) && (!al_truthy(xaAirH2lStSzWasmP(st))))) {
+    return xaAirH2lEmitFacts(
+      [[dst, "val"]],
+      "call.rt",
+      [[sym("imm-sym"), "rt_b_vec2"], nth(0n, args), nth(1n, args)],
+      facts,
+      attrs,
+      st
+    );
+  } else {
+    const totb = al_wrap((16n + al_wrap((n * 8n))));
+    const hdr = al_wrap((al_wrap((totb * 256n)) + 104n));
+    const pr = xaAirH2lEmitFresh("ptr", "l.alloc", [[sym("imm-i"), totb], [sym("imm-i"), hdr]], st);
+    const p = head(pr);
+    const __th_1 = xaAirH2lEmit(
+      null,
+      "l.store",
+      [[sym("imm-type"), "i64"], [sym("var"), p], [sym("imm-i"), 8n], [sym("imm-i"), n]],
+      null,
+      tail(pr)
+    );
+    const __th_2 = xaAirH2lStoreVecElems(p, args, 0n, __th_1);
+    return xaAirH2lEmitFacts(
+      [[dst, "val"]],
+      "l.tag",
+      [[sym("var"), p], [sym("imm-i"), 5n]],
+      facts,
+      attrs,
+      __th_2
+    );
+  }
 }
 
 /**
@@ -1061,6 +1092,8 @@ export function xaAirH2lEmitVecLen(vOp: unknown, dst: unknown, knownVecNew: unkn
     const lr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], vOp, [sym("imm-i"), 3n]], st);
     const shr = xaAirH2lEmitFresh("i64", "l.shl", [[sym("var"), head(lr)], [sym("imm-i"), 3n]], tail(lr));
     return xaAirH2lEmitDst(dst, "val", "l.fix.word", [[sym("var"), head(shr)]], [["tag0", true]], tail(shr));
+  } else if ((al_truthy(xaAirH2lStSzP(st)) && (!al_truthy(xaAirH2lStSzWasmP(st))))) {
+    return xaAirH2lEmitDst(dst, "val", "call.rt", [[sym("imm-sym"), "rt_b_vec_len"], vOp], null, st);
   } else if (al_truthy(knownVec)) {
     const src = xaAirH2lStSrc(st);
     const hr = xaAirH2lVsHdr(vOp, st);
@@ -1299,7 +1332,10 @@ export function xaAirH2lEmitVecRef(vOp: unknown, idxOp: unknown, isI64Idx: unkno
   } else if ((al_truthy(xaAirH2lStSzP(st)) &&
     (!al_truthy(knownVecNew)) &&
     (!al_truthy(isI64Idx)) &&
-    (!(al_truthy(knownVec) && (!(constK === null)) && (constK === 0n))))) {
+    (!(al_truthy(xaAirH2lStSzWasmP(st)) &&
+      al_truthy(knownVec) &&
+      (!(constK === null)) &&
+      (constK === 0n))))) {
     return xaAirH2lEmitDst(dst, "val", "call.rt", [[sym("imm-sym"), "rt_b_vec_ref"], vOp, idxOp], null, st);
   } else {
     const src = xaAirH2lStSrc(st);
@@ -1495,20 +1531,31 @@ export function xaAirH2lEmitStrLen(sOp: unknown, dst: unknown, knownStr: unknown
   }
 }
 
-/** Inline a checked byte read, preserving char-code-at as the cold fallback. */
+/** Inline a checked byte read, preserving char-code-at as the cold fallback (direct `call.rt` on unproven str under `sz-p`). */
 export function xaAirH2lEmitStrByte(sOp: unknown, idxOp: unknown, isI64Idx: unknown, knownStr: unknown, knownFixIdx: unknown, constK: unknown, dst: unknown, st: unknown): unknown {
-  return xaAirH2lEmitStrWord(
-    sOp,
-    idxOp,
-    isI64Idx,
-    knownStr,
-    knownFixIdx,
-    constK,
-    "i8",
-    "rt_b_char_code_at",
-    dst,
-    st
-  );
+  if ((al_truthy(xaAirH2lStSzP(st)) && (!al_truthy(knownStr)) && (!al_truthy(isI64Idx)))) {
+    return xaAirH2lEmitDst(
+      dst,
+      "val",
+      "call.rt",
+      [[sym("imm-sym"), "rt_b_char_code_at"], sOp, idxOp],
+      null,
+      st
+    );
+  } else {
+    return xaAirH2lEmitStrWord(
+      sOp,
+      idxOp,
+      isI64Idx,
+      knownStr,
+      knownFixIdx,
+      constK,
+      "i8",
+      "rt_b_char_code_at",
+      dst,
+      st
+    );
+  }
 }
 
 /**
@@ -3995,7 +4042,7 @@ function xaAirH2lLowerRtTvecRef(origArgs: unknown, args: unknown, facts: unknown
   );
   const vinb = xaAirH2lVsInbP(dst, st0);
   const inb = ((!(ck === null)) ? vinb : (al_truthy(vinb) ? sym("var") : null));
-  if (al_truthy(xaAirH2lTvecRefSzP(tvk, cname, known, attrs, dst, st0))) {
+  if (al_truthy(xaAirH2lTvecRefSzP(tvk, cname, known, inb, attrs, dst, st0))) {
     return xaAirH2lEmitFacts(
       [[dst, "val"]],
       "call.rt",

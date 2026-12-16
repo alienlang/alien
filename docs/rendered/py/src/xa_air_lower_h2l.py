@@ -214,7 +214,8 @@ def xa_air_h2l_st_o2_p(st):
 
 # Read whether size-compact H->L lowering (`-Os` or `--wasm-compact`) is enabled for the current function.
 def xa_air_h2l_st_sz_p(st):
-    return al_eq(st[5][14], sym("size"))
+    v = st[5][14]
+    return (al_eq(v, sym("size")) or al_eq(v, sym("size-wasm")))
 
 # Set the H->L optimization mode (`'size`, `t`, or `nil`) for the current function.
 def xa_air_h2l_st_set_o2(st, o2_p):
@@ -1303,15 +1304,25 @@ def xa_air_h2l_emit_packed_set_direct(ek, args, dst, st):
     else:
         return xa_air_h2l_emit_dst(dst, "val", "call.rt", args, None, st)
 
-# True when a typed-vector read would take the multi-block join-call path and can stay a direct `call.rt` under `sz-p`.
-def xa_air_h2l_tvec_ref_sz_p(ek, rtn, known, attrs, dst, st):
+# True when a typed-vector read can stay a direct `call.rt` under `sz-p`: unknown `rt_b_at`, or non-`fxuse` integer
+# typed-vec reads with unproven kind/bounds or i64 (float and `fxuse` reads stay inline to preserve zero-alloc paths).
+def xa_air_h2l_tvec_ref_sz_p(ek, rtn, known, inb, attrs, dst, st):
     return (
         (
-            al_bool((not (((not al_eq(ek, sym("i64"))) or
-                    (not (xa_air_v_get_attr(attrs, "fxuse") is None)) or
-                    al_truthy(xa_sb_has_p(dst, xa_air_h2l_st_elideu64(st)))) and
-                (al_truthy(known) or (not al_equal(rtn, "rt_b_at")))))) and
-            al_bool((not al_truthy(xa_sb_has_p(dst, xa_air_h2l_st_elidebox(st)))))
+            (
+                (al_bool((not al_truthy(known))) and al_equal(rtn, "rt_b_at")) or
+                (
+                    al_bool((not al_truthy(xa_air_h2l_tvec_float_p(ek)))) and
+                    (
+                        al_bool((xa_air_v_get_attr(attrs, "fxuse") is None)) and
+                        (al_bool((not al_truthy(known))) or (al_bool((not al_truthy(inb))) or al_eq(ek, sym("i64"))))
+                    )
+                )
+            ) and
+            (
+                al_bool((not al_truthy(xa_sb_has_p(dst, xa_air_h2l_st_elidebox(st))))) and
+                al_bool((not al_truthy(xa_sb_has_p(dst, xa_air_h2l_st_elideu64(st)))))
+            )
         )
         if al_truthy(xa_air_h2l_st_sz_p(st))
         else None
@@ -1945,8 +1956,14 @@ def xa_air_h2l_emit_is(kind, x_op, dst_opt, st):
             st3 = xa_air_h2l_open_blk(hblk, None, None, st2)
             rfr = xa_air_h2l_refine_tag5(x_op, st3)
             hr = xa_air_h2l_emit_fresh("i64", "l.load", [[sym("imm-type"), "i64"], head(rfr), [sym("imm-i"), -5]], tail(rfr))
-            sr = xa_air_h2l_emit_fresh("i64", "l.and", [[sym("var"), head(hr)], [sym("imm-i"), 248]], tail(hr))
-            st4 = xa_air_h2l_emit_subtag_loop(head(sr), tail(spec), jblk, src, tail(sr))
+            st4 = (
+                xa_air_h2l_emit_subtag_vec(head(hr), jblk, src, tail(hr))
+                if al_equal(tail(spec), [104, 120, 152])
+                else (
+                    lambda sr:
+                        xa_air_h2l_emit_subtag_loop(head(sr), tail(spec), jblk, src, tail(sr))
+                )(xa_air_h2l_emit_fresh("i64", "l.and", [[sym("var"), head(hr)], [sym("imm-i"), 248]], tail(hr)))
+            )
             rr = xa_air_h2l_emit_is_join_res(dst_opt, st4)
             rv = head(rr)
             return cons(rv, xa_air_h2l_open_blk(jblk, [[rv, "b1", None]], None, tail(rr)))
@@ -2537,89 +2554,89 @@ def xa_air_h2l_emit_gen_arith_body(ovf_op, is_mul, wa_op, wb_op, a_const, b_cons
 # runtime fallback (`rt_add2`/`sub2`/`mul2`). A product of two variables passes its operands swapped when only the
 # first has a visible tag witness (xa-air-h2l-mul-untag-b-p), so the body untags the other one.
 def xa_air_h2l_emit_gen_arith(info, a_op, b_op, dst, a_fix, b_fix, a_const, b_const, st):
-    ovf_op = nth(0, info)
-    rt_lbl = nth(1, info)
-    is_mul = nth(2, info)
-    src = xa_air_h2l_st_src(st)
-    ar = xa_air_h2l_fx_unbox(a_op, a_const, st)
-    wa_op = head(ar)
-    br = xa_air_h2l_fx_unbox(b_op, b_const, tail(ar))
-    wb_op = head(br)
-    cr = xa_air_h2l_fx_tag_cond(wa_op, wb_op, a_fix, b_fix, tail(br))
-    ok_v = head(cr)
-    st1 = tail(cr)
-    bro = xa_air_h2l_fresh_blk(st1)
-    oblk = head(bro)
-    brs = xa_air_h2l_fresh_blk(tail(bro))
-    sblk = head(brs)
-    brj = xa_air_h2l_fresh_blk(tail(brs))
-    jblk = head(brj)
-    st2 = (
-        tail(brj)
-        if (ok_v is None)
-        else (
-            lambda brf:
-                (
-                    lambda fblk:
-                        (
-                            lambda s0:
-                                xa_air_h2l_open_blk(fblk, None, None, s0)
-                        )(xa_air_h2l_close_blk(xa_air_h2l_br_term(ok_v, fblk, None, sblk, None, src), tail(brf)))
-                )(head(brf))
-        )(xa_air_h2l_fresh_blk(tail(brj)))
-    )
-    sw = (
-        (
-            (xa_air_h2l_mul_untag_b_p(a_op, b_op, a_fix, b_fix, st2) if (b_const is None) else None)
-            if (a_const is None)
-            else None
-        )
-        if al_truthy(is_mul)
-        else None
-    )
-    bdr = xa_air_h2l_emit_gen_arith_body(ovf_op, is_mul, (wb_op if al_truthy(sw) else wa_op), (wa_op if al_truthy(sw) else wb_op), a_const, b_const, al_bool((ok_v is None)), oblk, sblk, src, st2)
-    rw = head(bdr)
-    st5 = tail(bdr)
-    st6 = xa_air_h2l_open_blk(oblk, None, None, st5)
-    fvr = xa_air_h2l_emit_fresh_attrs("val", "l.fix.word", [[sym("var"), rw]], [["tag0", True]], st6)
-    st7 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(fvr)], src), tail(fvr))
-    st8 = xa_air_h2l_open_blk(sblk, None, ["cold"], st7)
-    svr = xa_air_h2l_emit_fresh("val", "call.rt", [[sym("imm-sym"), rt_lbl], a_op, b_op], st8)
-    st9 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(svr)], src), tail(svr))
-    return xa_air_h2l_open_blk(jblk, [[dst, "val", None]], None, st9)
-
-# Lower generic numeric comparisons into an inline fixnum comparison fast path with cold runtime
-# fallback for bignums/f64.
-def xa_air_h2l_emit_gen_cmp(info, a_op, b_op, dst, a_fix, b_fix, a_const, b_const, st):
-    lcmp = nth(0, info)
-    rt_lbl = nth(1, info)
-    src = xa_air_h2l_st_src(st)
-    ar = xa_air_h2l_fx_unbox(a_op, a_const, st)
-    wa_op = head(ar)
-    br = xa_air_h2l_fx_unbox(b_op, b_const, tail(ar))
-    wb_op = head(br)
-    cr = xa_air_h2l_fx_tag_cond(wa_op, wb_op, a_fix, b_fix, tail(br))
-    ok_v = head(cr)
-    st1 = tail(cr)
-    if (ok_v is None):
-        return xa_air_h2l_emit_dst(dst, "b1", lcmp, [wa_op, wb_op], None, st1)
+    if (al_truthy(xa_air_h2l_st_sz_p(st)) and (not (al_truthy(a_fix) and al_truthy(b_fix)))):
+        return xa_air_h2l_emit_dst(dst, "val", "call.rt", [[sym("imm-sym"), nth(1, info)], a_op, b_op], None, st)
     else:
-        brf = xa_air_h2l_fresh_blk(st1)
-        fblk = head(brf)
-        brs = xa_air_h2l_fresh_blk(tail(brf))
+        ovf_op = nth(0, info)
+        rt_lbl = nth(1, info)
+        is_mul = nth(2, info)
+        src = xa_air_h2l_st_src(st)
+        ar = xa_air_h2l_fx_unbox(a_op, a_const, st)
+        wa_op = head(ar)
+        br = xa_air_h2l_fx_unbox(b_op, b_const, tail(ar))
+        wb_op = head(br)
+        cr = xa_air_h2l_fx_tag_cond(wa_op, wb_op, a_fix, b_fix, tail(br))
+        ok_v = head(cr)
+        st1 = tail(cr)
+        bro = xa_air_h2l_fresh_blk(st1)
+        oblk = head(bro)
+        brs = xa_air_h2l_fresh_blk(tail(bro))
         sblk = head(brs)
         brj = xa_air_h2l_fresh_blk(tail(brs))
         jblk = head(brj)
-        st2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(ok_v, fblk, None, sblk, None, src), tail(brj))
-        st3 = xa_air_h2l_open_blk(fblk, None, None, st2)
-        fcr = xa_air_h2l_emit_fresh("b1", lcmp, [wa_op, wb_op], st3)
-        st4 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(fcr)], src), tail(fcr))
-        st5 = xa_air_h2l_open_blk(sblk, None, ["cold"], st4)
-        srr = xa_air_h2l_emit_fresh("val", "call.rt", [[sym("imm-sym"), rt_lbl], a_op, b_op], st5)
-        swr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [[sym("var"), head(srr)]], tail(srr))
-        scr = xa_air_h2l_emit_fresh("b1", "l.ne", [[sym("var"), head(swr)], [sym("imm-i"), 7]], tail(swr))
-        st6 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(scr)], src), tail(scr))
-        return xa_air_h2l_open_blk(jblk, [[dst, "b1", None]], None, st6)
+        st2 = (
+            tail(brj)
+            if (ok_v is None)
+            else (
+                lambda brf:
+                    (
+                        lambda fblk:
+                            (
+                                lambda s0:
+                                    xa_air_h2l_open_blk(fblk, None, None, s0)
+                            )(xa_air_h2l_close_blk(xa_air_h2l_br_term(ok_v, fblk, None, sblk, None, src), tail(brf)))
+                    )(head(brf))
+            )(xa_air_h2l_fresh_blk(tail(brj)))
+        )
+        sw = (
+            (
+                (xa_air_h2l_mul_untag_b_p(a_op, b_op, a_fix, b_fix, st2) if (b_const is None) else None)
+                if (a_const is None)
+                else None
+            )
+            if al_truthy(is_mul)
+            else None
+        )
+        bdr = xa_air_h2l_emit_gen_arith_body(ovf_op, is_mul, (wb_op if al_truthy(sw) else wa_op), (wa_op if al_truthy(sw) else wb_op), a_const, b_const, al_bool((ok_v is None)), oblk, sblk, src, st2)
+        st6 = xa_air_h2l_open_blk(oblk, None, None, tail(bdr))
+        fvr = xa_air_h2l_emit_fresh_attrs("val", "l.fix.word", [[sym("var"), head(bdr)]], [["tag0", True]], st6)
+        st8 = xa_air_h2l_open_blk(sblk, None, ["cold"], xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(fvr)], src), tail(fvr)))
+        svr = xa_air_h2l_emit_fresh("val", "call.rt", [[sym("imm-sym"), rt_lbl], a_op, b_op], st8)
+        return xa_air_h2l_open_blk(jblk, [[dst, "val", None]], None, xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(svr)], src), tail(svr)))
+
+# Lower generic numeric comparisons into an inline fixnum comparison fast path with cold runtime fallback.
+def xa_air_h2l_emit_gen_cmp(info, a_op, b_op, dst, a_fix, b_fix, a_const, b_const, st):
+    if (al_truthy(xa_air_h2l_st_sz_p(st)) and
+        (not al_truthy(xa_air_h2l_st_sz_wasm_p(st))) and
+        (not (al_truthy(a_fix) and al_truthy(b_fix)))):
+        return xa_air_h2l_emit_gen_cmp_rt(nth(1, info), a_op, b_op, dst, st)
+    else:
+        lcmp = nth(0, info)
+        rt_lbl = nth(1, info)
+        src = xa_air_h2l_st_src(st)
+        ar = xa_air_h2l_fx_unbox(a_op, a_const, st)
+        wa_op = head(ar)
+        br = xa_air_h2l_fx_unbox(b_op, b_const, tail(ar))
+        wb_op = head(br)
+        cr = xa_air_h2l_fx_tag_cond(wa_op, wb_op, a_fix, b_fix, tail(br))
+        ok_v = head(cr)
+        st1 = tail(cr)
+        if (ok_v is None):
+            return xa_air_h2l_emit_dst(dst, "b1", lcmp, [wa_op, wb_op], None, st1)
+        else:
+            brf = xa_air_h2l_fresh_blk(st1)
+            fblk = head(brf)
+            brs = xa_air_h2l_fresh_blk(tail(brf))
+            sblk = head(brs)
+            brj = xa_air_h2l_fresh_blk(tail(brs))
+            jblk = head(brj)
+            st3 = xa_air_h2l_open_blk(fblk, None, None, xa_air_h2l_close_blk(xa_air_h2l_br_term(ok_v, fblk, None, sblk, None, src), tail(brj)))
+            fcr = xa_air_h2l_emit_fresh("b1", lcmp, [wa_op, wb_op], st3)
+            st5 = xa_air_h2l_open_blk(sblk, None, ["cold"], xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(fcr)], src), tail(fcr)))
+            srr = xa_air_h2l_emit_fresh("val", "call.rt", [[sym("imm-sym"), rt_lbl], a_op, b_op], st5)
+            swr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [[sym("var"), head(srr)]], tail(srr))
+            scr = xa_air_h2l_emit_fresh("b1", "l.ne", [[sym("var"), head(swr)], [sym("imm-i"), 7]], tail(swr))
+            return xa_air_h2l_open_blk(jblk, [[dst, "b1", None]], None, xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(scr)], src), tail(scr)))
 
 # Emit the chained fast-path guards (fixnum tags, non-zero divisor, and `INT_MIN / -1` overflow) routing
 # edge cases to the runtime fallback.

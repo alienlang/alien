@@ -1445,7 +1445,7 @@
                             (equal (str (xa-air-inst-op last)) "call.rt")
                             (pairp la) (eq (xa-air-v-op-tag (car la)) 'imm-sym))
                      (str (xa-air-v-op-arg1 (car la))) nil)))
-         (if (or (null rnm) (and (not (equal rnm "rt_b_cons")) (not (string-eq-at rnm 0 "rt_alloc_vec"))))
+         (if (or (null rnm) (and (not (equal rnm "rt_b_cons")) (not (equal rnm "rt_b_vec2")) (not (string-eq-at rnm 0 "rt_alloc_vec"))))
            nil
            (let ((ak (xa-be-wasm-gd-join-const-args (cdr la) cm "")))
              (if (null ak) nil (cat (xa-be-wasm-gd-lp-field "calret" rnm) ak)))))))))

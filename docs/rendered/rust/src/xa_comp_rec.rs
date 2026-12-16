@@ -5072,7 +5072,7 @@ fn xa_air_fns_x64_tgt_p(fns: Val) -> Val {
 /// Post-PTW AIR-L cleanup, R1/R2 loop-tail polish, witness re-check, and proven `rt_b_str`/`rt_b_equal` specialization.
 pub fn xa_air_opt_l_fn_post_ro(fn_: Val, ro_fns: Val) -> Val {
     let f0 = xa_air_opt_br_select_fn(xa_air_opt_sb_batch_fn(xa_air_opt_lv_id_tramp_fn(xa_air_opt_l_pwf_reopt(xa_air_opt_pwf_fn_ro(fn_, ro_fns)))));
-    xa_be_wasm_spec_str_fn(
+    let f8 = xa_be_wasm_spec_str_fn(
         if ((!al_truthy(&(xa_air_opt_loop_enabled_p(f0)))) || al_truthy(&(xa_air_ptw_cold_wrap_p(f0)))) {
             xa_air_wproof_l_check(f0)
         } else {
@@ -5097,7 +5097,14 @@ pub fn xa_air_opt_l_fn_post_ro(fn_: Val, ro_fns: Val) -> Val {
                 xa_air_wproof_l_check(xa_air_opt_r1_sink_cold_fn(f7))
             }
         }
-    )
+    );
+    let fa8 = xa_air_fn_attrs(f8);
+    if (al_truthy(&(xa_air_v_has_attr_p(fa8, "opt-size"))) ||
+        al_truthy(&(xa_air_v_has_attr_p(fa8, "tgt-wasm")))) {
+        xa_air_opt_dedup_traps_fn(f8)
+    } else {
+        f8
+    }
 }
 
 pub fn xa_air_opt_l_fn_post(fn_: Val) -> Val {

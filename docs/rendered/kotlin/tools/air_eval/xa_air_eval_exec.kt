@@ -141,6 +141,14 @@ fun xaireCallRt(rname: String, vals: XaaeAnyList, st: XaaeState): Any? {
                     Pair(true, listOf(xaireWrapArena(Pair(nth(0L, vals), nth(1L, vals)), astk)))
                 )
             }
+            "rt_vec2_slow", "rt_b_vec2" -> {
+                xaireReqArity(
+                    2L,
+                    rname,
+                    vals,
+                    Pair(true, listOf(xaireWrapArena(listOf(nth(0L, vals), nth(1L, vals)), astk)))
+                )
+            }
             "rt_f64_box" -> {
                 xaireReqArity(
                     1L,

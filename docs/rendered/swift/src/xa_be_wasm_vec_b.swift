@@ -2743,7 +2743,10 @@ private func xaBeWasmGdConstRetKey(_ b: Any?) -> Any? {
                 return nil
             }
         }())
-        if (rnm == nil || (!(rnm == "rt_b_cons") && !((stringEqAt(rnm, 0, "rt_alloc_vec")) != nil))) {
+        if (rnm == nil ||
+            (!(rnm == "rt_b_cons") &&
+                !(rnm == "rt_b_vec2") &&
+                !((stringEqAt(rnm, 0, "rt_alloc_vec")) != nil))) {
             return nil
         } else {
             let ak = xaBeWasmGdJoinConstArgs(la.1, cm, "")

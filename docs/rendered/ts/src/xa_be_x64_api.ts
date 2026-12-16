@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 197 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 198 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -1369,7 +1369,10 @@ export function xaBeX64SteadyPeep(ir: unknown, fr: unknown, hasFpGetP: unknown, 
 export function xaBeX64TcoRtOkP(lbl: unknown): unknown {
   return (
     stringp(lbl) &&
-    (al_equal(lbl, "rt_alloc") || (al_equal(lbl, "rt_alloc_slow") || al_equal(lbl, "rt_b_cons")))
+    (
+      al_equal(lbl, "rt_alloc") ||
+      (al_equal(lbl, "rt_alloc_slow") || (al_equal(lbl, "rt_b_cons") || al_equal(lbl, "rt_b_vec2")))
+    )
   );
 }
 
@@ -2643,6 +2646,7 @@ export function xaBeX64EmitFnBodySvTd(airLFn: unknown, raRes: unknown, locMap: u
       : xaBeX64CollectFnArities(blks, 0n, xaAirVNblks(blks), fnLblMap, new Map())
   );
   const isrP = xaAirVHasAttrP(xaAirFnAttrs(airLFn), "isr");
+  const szP = xaAirVHasAttrP(xaAirFnAttrs(airLFn), "opt-size");
   const leafCabiP = al_bool((!(xaBeLeafCtxOf(dataMap) === null)));
   const mvRetP = al_bool((xaBeX64RetGprCount(xaAirFnRets(airLFn), 0n) >= 2n));
   const irPeep = (
@@ -2666,11 +2670,14 @@ export function xaBeX64EmitFnBodySvTd(airLFn: unknown, raRes: unknown, locMap: u
       ? irPeep
       : xaBeX64RemapCalleeSavedEx(irPeep, fr, cloSelfVids, hasFpGet, callArM, mvRetP)
   );
-  const irGcd = (
-    al_truthy(isrP)
+  const irDts = (
+    (al_truthy(isrP) ||
+      al_truthy(leafCabiP) ||
+      al_truthy(xaAirDtUnsafeP(blks, 0n, xaAirVNblks(blks))))
       ? xaBeX64TrimFrame(irRcs, fr)
-      : xaBeX64Gcd(xaBeX64TrimFrame(irRcs, fr), fr, cmod1, nth(2n, st3), gcdColdM)
+      : xaBeX64DedupTrapStubs(xaBeX64TrimFrame(irRcs, fr))
   );
+  const irGcd = (al_truthy(isrP) ? irDts : xaBeX64GcdOpts(irDts, fr, cmod1, nth(2n, st3), gcdColdM, szP));
   const ccwRes = (
     (al_truthy(isrP) || al_truthy(leafCabiP))
       ? cons(irGcd, nth(2n, st3))
@@ -2746,7 +2753,14 @@ export function xaBeX64EmitFnBodySvTd(airLFn: unknown, raRes: unknown, locMap: u
       })()
   );
   return xaDwsX64FinishFn(
-    xaBeX64GuardSink(irClean, tail(fxRes)),
+    (() => {
+      const irFin = xaBeX64GuardSink(irClean, tail(fxRes));
+      if ((al_truthy(isrP) || al_truthy(leafCabiP))) {
+        return irFin;
+      } else {
+        return xaBeX64PackNilRuns(irFin);
+      }
+    })(),
     dbgM,
     fnLbl,
     airLFn,
@@ -3075,11 +3089,11 @@ export function xaBeX64GcdFilterPlan(plan: unknown, fl2: unknown, clearM: unknow
 }
 
 /**
- * Running GC slot counts for a counted -O2 frame (see xa-gcd-run): the prologue pushes the saved-root count instead
+ * Running GC slot counts for a counted -O2/-Os frame (see xa-gcd-run): the prologue pushes the saved-root count instead
  * of n-tot and reserves the remaining GC slots without nil-filling them; count stores and nil fills precede the
- * safepoints that need them. Returns IR unchanged when the prologue has another shape or the pass declines.
+ * safepoints that need them. Declines under `-Os` (`sz-p`) whenever keeping 2-byte `push $7` is smaller or equal.
  */
-export function xaBeX64Gcd(ir: unknown, fr: unknown, cmodIn: unknown, cmodOut: unknown, coldFirst: unknown): unknown {
+export function xaBeX64GcdOpts(ir: unknown, fr: unknown, cmodIn: unknown, cmodOut: unknown, coldFirst: unknown, szP: unknown): unknown {
   if (((!al_truthy(xaBeX64FrCountedP(fr))) ||
     al_truthy(xaBeX64FrFramelessP(fr)) ||
     (!al_truthy(xaCmodO2P(cmodOut))))) {
@@ -3117,10 +3131,20 @@ export function xaBeX64Gcd(ir: unknown, fr: unknown, cmodIn: unknown, cmodOut: u
         const sub = al_wrap((al_wrap((8n * al_wrap((nTot - k)))) + nth(1n, sp)));
         const pre = xaBeX64GcdSetCount(nth(0n, sp), k, fl, null);
         const acc = ((sub > 0n) ? cons([12n, 4n, sub], pre) : pre);
-        return reverse(xaGcdRewrite(nth(2n, sp), null, 0n, plan, xaGcdEmitFills(initm, 0n, acc)));
+        const cand = reverse(xaGcdRewrite(nth(2n, sp), null, 0n, plan, xaGcdEmitFills(initm, 0n, acc)));
+        if ((al_truthy(szP) && (!(al_truthy(xaBeX64GcdCandSmallerP(ir, cand)))))) {
+          return ir;
+        } else {
+          return cand;
+        }
       }
     }
   }
+}
+
+/** Default `-O2` entry point for `xa-be-x64-gcd-opts` (speed mode, `sz-p = nil`). */
+export function xaBeX64Gcd(ir: unknown, fr: unknown, cmodIn: unknown, cmodOut: unknown, coldFirst: unknown): unknown {
+  return xaBeX64GcdOpts(ir, fr, cmodIn, cmodOut, coldFirst, null);
 }
 
 /**

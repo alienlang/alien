@@ -4202,7 +4202,8 @@ template <typename V = AlVal>
     "rt_w2s_jit_init_freeze",
     "rt_sha1_blocks_shani",
     "rt_alloc_slow",
-    "rt_b_cons"
+    "rt_b_cons",
+    "rt_b_vec2"
   );
 }
 

@@ -226,6 +226,7 @@ xa_be_a64_rt_fixed_arity_1(RtName) ->
                                                         (RtName =:= "rt_b_vecp")) of
                                                         true -> 1;
                                                         false -> case ((RtName =:= "rt_b_cons") orelse
+                                                            (RtName =:= "rt_b_vec2") orelse
                                                             (RtName =:= "rt_b_fxor") orelse
                                                             (RtName =:= "rt_b_pmap") orelse
                                                             (RtName =:= "rt_b_send")) of

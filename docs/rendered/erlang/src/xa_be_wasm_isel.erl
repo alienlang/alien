@@ -1652,11 +1652,26 @@ xa_be_wasm_ld64_off_stub(K) ->
                                             true -> "__wasm_ld64_16";
                                             false -> case (K == 19) of
                                                 true -> "__wasm_ld64_19";
-                                                false -> case (K == 24) of
-                                                    true -> "__wasm_ld64_24";
-                                                    false -> case (K == 27) of
-                                                        true -> "__wasm_ld64_27";
-                                                        false -> nil
+                                                false -> case (K == 22) of
+                                                    true -> "__wasm_ld64_22";
+                                                    false -> case (K == 24) of
+                                                        true -> "__wasm_ld64_24";
+                                                        false -> case (K == 27) of
+                                                            true -> "__wasm_ld64_27";
+                                                            false -> case (K == 35) of
+                                                                true -> "__wasm_ld64_35";
+                                                                false -> case (K == 43) of
+                                                                    true -> "__wasm_ld64_43";
+                                                                    false -> case (K == 51) of
+                                                                        true -> "__wasm_ld64_51";
+                                                                        false -> case (K == 59) of
+                                                                            true -> "__wasm_ld64_59";
+                                                                            false -> nil
+                                                                        end
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
                                                     end
                                                 end
                                             end

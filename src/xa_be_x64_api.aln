@@ -696,7 +696,7 @@
 ;; memory, is a fatal exit (shared with AArch64 TCO). Raising helpers (`rt_b_vec_ref`, `rt_add2`, ...)
 ;; stay calls so runtime backtraces preserve the calling frame.
 (def xa-be-x64-tco-rt-ok-p (lbl)
-  (and (stringp lbl) (or (equal lbl "rt_alloc") (equal lbl "rt_alloc_slow") (equal lbl "rt_b_cons"))))
+  (and (stringp lbl) (or (equal lbl "rt_alloc") (equal lbl "rt_alloc_slow") (equal lbl "rt_b_cons") (equal lbl "rt_b_vec2"))))
 
 ;; True when `xa-be-x64-rt-tailcall` would rewrite some call of `xs` (its first rewrite site is the first position
 ;; passing the same test), so a list without one is kept as is.
@@ -1352,12 +1352,16 @@
          ;; Leaf C-ABI clones (register-arg and Wave 4A-3 `"leaf-c-abi"` stack-arg) skip frame-stripping/shrink-wrap/
          ;; compact passes while keeping peepholes so `xa-be-x64-leaf-ra-unframe` sees the canonical entry frame.
          (isr-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "isr"))
+         (sz-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "opt-size"))
          (leaf-cabi-p (not (null (xa-be-leaf-ctx-of data-map))))
          (mv-ret-p (fx>= (xa-be-x64-ret-gpr-count (xa-air-fn-rets air-l-fn) 0) 2))
          (ir-peep (if isr-p ir-raw (xa-be-x64-peephole-sv-ex ir-raw fr has-sw has-fp-get cmod1 (nth 2 st3) cold-first call-ar-m sv-m mv-ret-p)))
          (ir-rcs (if (or isr-p leaf-cabi-p) ir-peep (xa-be-x64-remap-callee-saved-ex ir-peep fr clo-self-vids has-fp-get call-ar-m mv-ret-p)))
-         (ir-gcd (if isr-p (xa-be-x64-trim-frame ir-rcs fr)
-                   (xa-be-x64-gcd (xa-be-x64-trim-frame ir-rcs fr) fr cmod1 (nth 2 st3) gcd-cold-m)))
+         (ir-dts (if (or isr-p leaf-cabi-p (xa-air-dt-unsafe-p blks 0 (xa-air-v-nblks blks)))
+                   (xa-be-x64-trim-frame ir-rcs fr)
+                   (xa-be-x64-dedup-trap-stubs (xa-be-x64-trim-frame ir-rcs fr))))
+         (ir-gcd (if isr-p ir-dts
+                   (xa-be-x64-gcd-opts ir-dts fr cmod1 (nth 2 st3) gcd-cold-m sz-p)))
          (ccw-res (if (or isr-p leaf-cabi-p) (cons ir-gcd (nth 2 st3))
                     (xa-be-x64-cold-call-wrap ir-gcd air-l-fn fr gcd-cold-m clo-self-vids has-sw has-fp-get call-ar-m (nth 2 st3))))
          (sw-res (if (or isr-p leaf-cabi-p) ccw-res
@@ -1389,7 +1393,10 @@
                (if (and noguard-p (not (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "opt-size")))
                  (xa-be-x64-align-backedge-loops (xa-be-x64-tail-merge-mov-tramp (xa-be-x64-strip-dead-push-pop ir-pp)))
                  ir-pp)))))
-    (xa-dws-x64-finish-fn (xa-be-x64-guard-sink ir-clean (cdr fx-res)) dbg-m fn-lbl air-l-fn loc-map vmap fr
+    (xa-dws-x64-finish-fn
+      (let ((ir-fin (xa-be-x64-guard-sink ir-clean (cdr fx-res))))
+        (if (or isr-p leaf-cabi-p) ir-fin (xa-be-x64-pack-nil-runs ir-fin)))
+      dbg-m fn-lbl air-l-fn loc-map vmap fr
       (not (eq ir-rcs ir-peep))
       (and (not (xa-be-x64-fr-counted-p fr)) (not (xa-be-x64-fr-frameless-p fr)) (not (eq ir-clean0 ir-dead)))
       (cdr fx-res))))
@@ -1578,10 +1585,10 @@
         (xa-be-x64-gcd-filter-plan (cdr plan) fl2 clear-m
           (cons (list (nth 0 p) (fxand (nth 1 p) clear-m) cnt) acc))))))
 
-;; Running GC slot counts for a counted -O2 frame (see xa-gcd-run): the prologue pushes the saved-root count instead
+;; Running GC slot counts for a counted -O2/-Os frame (see xa-gcd-run): the prologue pushes the saved-root count instead
 ;; of n-tot and reserves the remaining GC slots without nil-filling them; count stores and nil fills precede the
-;; safepoints that need them. Returns IR unchanged when the prologue has another shape or the pass declines.
-(def xa-be-x64-gcd (ir fr cmod-in cmod-out cold-first)
+;; safepoints that need them. Declines under `-Os` (`sz-p`) whenever keeping 2-byte `push $7` is smaller or equal.
+(def xa-be-x64-gcd-opts (ir fr cmod-in cmod-out cold-first sz-p)
   (if (or (not (xa-be-x64-fr-counted-p fr)) (xa-be-x64-fr-frameless-p fr) (not (xa-cmod-o2-p cmod-out)))
     ir
     (let* ((n-tot (xa-be-x64-fr-n-tot fr))
@@ -1612,8 +1619,13 @@
                                (t (xa-be-x64-gcd-filter-plan plan0 fl (fxxor (xa-gcd-lowmask fl) -1) nil))))
                    (sub (fx+ (fx* 8 (fx- n-tot k)) (nth 1 sp)))
                    (pre (xa-be-x64-gcd-set-count (nth 0 sp) k fl nil))
-                   (acc (if (fx> sub 0) (cons (list 12 4 sub) pre) pre)))
-              (reverse (xa-gcd-rewrite (nth 2 sp) nil 0 plan (xa-gcd-emit-fills initm 0 acc))))))))))
+                   (acc (if (fx> sub 0) (cons (list 12 4 sub) pre) pre))
+                   (cand (reverse (xa-gcd-rewrite (nth 2 sp) nil 0 plan (xa-gcd-emit-fills initm 0 acc)))))
+              (if (and sz-p (not (xa-be-x64-gcd-cand-smaller-p ir cand))) ir cand))))))))
+
+;; Default `-O2` entry point for `xa-be-x64-gcd-opts` (speed mode, `sz-p = nil`).
+(def xa-be-x64-gcd (ir fr cmod-in cmod-out cold-first)
+  (xa-be-x64-gcd-opts ir fr cmod-in cmod-out cold-first nil))
 
 ;; Index in XS of the first label instruction matching COLD-SPEC (a single `(0 lbl)` instruction or a map of cold
 ;; label names -> t) that starts the out-of-line cold code, or a huge index when absent.

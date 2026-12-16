@@ -449,6 +449,7 @@ def xa_be_a64_rt_fixed_arity_1(rt_name):
                 al_equal(rt_name, "rt_b_vecp")):
                 return 1
             elif (al_equal(rt_name, "rt_b_cons") or
+                al_equal(rt_name, "rt_b_vec2") or
                 al_equal(rt_name, "rt_b_fxor") or
                 al_equal(rt_name, "rt_b_pmap") or
                 al_equal(rt_name, "rt_b_send")):

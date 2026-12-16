@@ -441,7 +441,10 @@ pub fn xa_air_m4b_stage1_user_mt_fpc(forms: Val, caps_str: Val, shk: Val, pure: 
             let lmod = xa_air_opt_compile_hmod(None, hmod);
             let lfuncs = xa_air_mod_funcs(lmod);
             let fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, 0);
-            let cmod0b = xa_air_preintern_data_loop(mod_data, xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0));
+            let cmod0b = xa_air_preintern_data_loop(
+                xa_air_mod_data(lmod),
+                xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0)
+            );
             vec![fn_lbl_map, cmod0b, data_map, lmod]
         }
     };
@@ -1410,7 +1413,11 @@ pub fn xa_air_m4b_finish_unified_jit(cmodp: Val, top_fn: Val, user_tasks: Val, t
     let top_cres = (if al_truthy(&(has_top)) { al_at(res_vec, k_user) } else { None });
     let cmod1a = xa_cmod_upd(head(fpr), _code, None);
     let cmod1b = (if top_cres.is_none() { cmod1a } else { xa_air_merge_chunk_cmod(top_cres, cmod1a) });
-    let cmod1 = xa_cmod_upd(cmod1b, _id, (id_base + ((rt_off + 5) * 10000000)));
+    let cmod1 = xa_air_m4b_shake_cmod_lits(
+        xa_cmod_upd(cmod1b, _id, (id_base + ((rt_off + 5) * 10000000))),
+        tail(fpr),
+        top_cres
+    );
     let sst3 = tail(fpr);
     let iq = xa_air_m4b_compile_init_program_qs(cmod1, top_fn, sst3);
     let ipr = head(iq);
@@ -1652,8 +1659,9 @@ pub fn xa_air_m4b_finish_hmod_par(cmod0: Val, top_fn: Val, prof: Val, hfuncs: Va
                 true
             );
             let cmod1a = xa_cmod_upd(head(fpr), _code, None);
-            let cmod1 = (if top_cres.is_none() { cmod1a } else { xa_air_merge_chunk_cmod(top_cres, cmod1a) });
+            let cmod1b = (if top_cres.is_none() { cmod1a } else { xa_air_merge_chunk_cmod(top_cres, cmod1a) });
             let sst3 = tail(fpr);
+            let cmod1 = xa_air_m4b_shake_cmod_lits(cmod1b, sst3, top_cres);
             let iq = xa_air_m4b_compile_init_program_qs(cmod1, top_fn, sst3);
             let ipr = head(iq);
             let modf = head(ipr);
@@ -2442,8 +2450,9 @@ pub fn xa_compile_air_m4b_cmod_elf_plan(cmod0: Val, prof: Val, chk: Val) -> Val 
                     true
                 );
                 let cmod1a = xa_cmod_upd(head(fpr), _code, None);
-                let cmod1 = (if top_cres.is_none() { cmod1a } else { xa_air_merge_chunk_cmod(top_cres, cmod1a) });
+                let cmod1b = (if top_cres.is_none() { cmod1a } else { xa_air_merge_chunk_cmod(top_cres, cmod1a) });
                 let sst3 = tail(fpr);
+                let cmod1 = xa_air_m4b_shake_cmod_lits(cmod1b, sst3, top_cres);
                 let iq = xa_air_m4b_compile_init_program_qs(cmod1, top_fn, sst3);
                 let ipr = head(iq);
                 let modf = head(ipr);
@@ -2519,7 +2528,10 @@ fn xa_air_m4b_finish_hmod_chk(cmod0: Val, top_fn: Val, prof: Val, inline_p: Val,
     let lmod0 = head(opt_res);
     let lfuncs0 = xa_air_mod_funcs(lmod0);
     let fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs0, fn_lbl_map0, 0);
-    let cmod0b = xa_air_preintern_data_loop(mod_data, xa_air_emit_lam_clos(lfuncs0, fn_lbl_map, top_fn, cmod0));
+    let cmod0b = xa_air_preintern_data_loop(
+        xa_air_mod_data(lmod0),
+        xa_air_emit_lam_clos(lfuncs0, fn_lbl_map, top_fn, cmod0)
+    );
     let lmod0b = if prof.is_none() {
         lmod0
     } else {
@@ -2774,7 +2786,10 @@ pub fn xa_dump_air_m4b_image_to(forms: Val, elf_path: Val, dump_path: Val, o2: V
     let lmod = xa_air_opt_compile_hmod(None, hmod);
     let lfuncs = xa_air_mod_funcs(lmod);
     let fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, 0);
-    let cmod0b = xa_air_preintern_data_loop(mod_data, xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0));
+    let cmod0b = xa_air_preintern_data_loop(
+        xa_air_mod_data(lmod),
+        xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0)
+    );
     let _verify = xa_air_m4b_verify_user(lmod);
     let bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0b);
     let bclo_tbl = xa_air_rt_bclo_table();

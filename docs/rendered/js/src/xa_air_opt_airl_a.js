@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 142 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 148 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1143,6 +1143,13 @@ function xaAirOptLSrInsts(insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1
       const isI64 = al_equal(dty, "i64");
       if ((c0 === 104n)) {
         return xaAirOptLSrHigh(insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1, tmpId, acc, chg, accKeep, nchgKeep, d0, dsts, op, opstr, c2, args, facts, isrc, attrs, ins_2, subChg_2, fit61M, allocM, fstore1);
+      } else if (((c0 === 99n) &&
+        al_equal(opstr, "call.rt") &&
+        pairp(args) &&
+        al_eq(xaAirVOpTag(head(args)), sym("imm-sym")))) {
+        const cn = al_str(xaAirVOpArg1(head(args)));
+        const rtg = (al_equal(cn, "rt_b_cons") ? 1n : (al_equal(cn, "rt_b_vec2") ? 5n : -1n));
+        return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, ((rtg >= 0n) ? mapPut(defM, d0, [sym("tag"), null, rtg]) : defM), subst, ext1, tmpId, accKeep, nchgKeep);
       } else if ((!(c0 === 108n))) {
         return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1, tmpId, accKeep, nchgKeep);
       } else if (((c2 === 118n) && al_equal(opstr, "l.val.bits") && pairp(args))) {
@@ -4082,6 +4089,90 @@ function xaAirIpaLrNarrowInter(ks, mOld, mNew, out) {
       }
     } else {
       return null;
+    }
+  }
+}
+
+/** Record all `(imm-data lbl)` and `(imm-sym lbl)` labels referenced in operand list `ops` into map `m` (tail-recursive). */
+// local
+function xaAirShakeOpsData(ops, m) {
+  if ((ops === null)) {
+    return m;
+  } else {
+    const o = head(ops);
+    const tg = (pairp(o) ? head(o) : null);
+    if ((al_eq(tg, sym("imm-data")) || al_eq(tg, sym("imm-sym")))) {
+      return xaAirShakeOpsData(tail(ops), mapPut(m, al_str(nth(1n, o)), true));
+    } else if (al_eq(tg, sym("blk-ref"))) {
+      return xaAirShakeOpsData(xaAppendFast(nth(2n, o), tail(ops)), m);
+    } else if (al_eq(tg, sym("sw-arm"))) {
+      return xaAirShakeOpsData(xaAppendFast(nth(2n, nth(2n, o)), tail(ops)), m);
+    } else {
+      return xaAirShakeOpsData(tail(ops), m);
+    }
+  }
+}
+
+/** Scan instruction vector `insts[i..n)` collecting referenced `imm-data` labels into `m`. */
+// local
+/** @param {bigint} i @param {bigint} n */
+function xaAirShakeInstsData(insts, i, n, m) {
+  if ((i >= n)) {
+    return m;
+  } else {
+    return xaAirShakeInstsData(insts, al_wrap((i + 1n)), n, xaAirShakeOpsData(xaAirInstArgs(al_vec_ref(insts, i)), m));
+  }
+}
+
+/** Scan function block vector `blks[bi..nb)` collecting referenced `imm-data` labels into `m`. */
+// local
+/** @param {bigint} bi @param {bigint} nb */
+function xaAirShakeBlksData(blks, bi, nb, m) {
+  if ((bi >= nb)) {
+    return m;
+  } else {
+    const b = al_vec_ref(blks, bi);
+    const is = xaAirBlkInsts(b);
+    const m1 = xaAirShakeInstsData(is, 0n, (vecp(is) ? al_len(is) : 0n), m);
+    const tm = xaAirBlkTerm(b);
+    return xaAirShakeBlksData(blks, al_wrap((bi + 1n)), nb, ((tm === null) ? m1 : xaAirShakeOpsData(xaAirTermArgs(tm), m1)));
+  }
+}
+
+/** Scan AIR-L function list `fns` collecting all live `imm-data` labels into `m`. */
+// local
+function xaAirShakeFnsData(fns, m) {
+  if ((fns === null)) {
+    return m;
+  } else {
+    const bs = xaAirFnBlocks(head(fns));
+    return xaAirShakeFnsData(tail(fns), (vecp(bs) ? xaAirShakeBlksData(bs, 0n, al_len(bs), m) : m));
+  }
+}
+
+/** Keep only `(lbl kind payload)` items in `items` whose label appears in `live-m` (preserving order). */
+// local
+function xaAirShakeFilterData(items, liveM, acc) {
+  if ((items === null)) {
+    return reverse(acc);
+  } else {
+    const it = head(items);
+    return xaAirShakeFilterData(tail(items), liveM, (liveM.has(al_str(nth(0n, it))) ? cons(it, acc) : acc));
+  }
+}
+
+/** Shake unreferenced `(data ...)` entries (such as unboxed `f64` constants and folded strings) from AIR-L module `lmod`. */
+function xaAirShakeModData(lmod) {
+  const ds = xaAirModData(lmod);
+  if ((ds === null)) {
+    return lmod;
+  } else {
+    const liveM = xaAirShakeFnsData(xaAirModFuncs(lmod), new Map());
+    const kept = xaAirShakeFilterData(ds, liveM, null);
+    if ((xaListLen(kept) === xaListLen(ds))) {
+      return lmod;
+    } else {
+      return xaAirMkMod(xaAirModName(lmod), kept, xaAirModFuncs(lmod), xaAirModAttrs(lmod));
     }
   }
 }

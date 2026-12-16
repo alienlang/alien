@@ -3855,7 +3855,7 @@ xa_air_opt_compile_hmod_opts(FastP, Hmod, NoInlineP) ->
                 xa_air_opt_hl_fns(xa_air_mod_funcs(Hmod1), DataKinds, xa_air_mod_data(Hmod1)),
                 PrivP
             ),
-            xa_air_mk_mod(xa_air_mod_name(Hmod1), xa_air_mod_data(Hmod1), Lfns, xa_air_mod_attrs(Hmod1))
+            xa_air_shake_mod_data(xa_air_mk_mod(xa_air_mod_name(Hmod1), xa_air_mod_data(Hmod1), Lfns, xa_air_mod_attrs(Hmod1)))
         end
     end.
 

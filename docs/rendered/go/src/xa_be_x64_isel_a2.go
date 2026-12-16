@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 82 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 84 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -430,27 +430,52 @@ func xaBeX64EmitCspSavesIn(coldP any, saves any, fr any, st any) any {
 	}
 }
 
-// Emit the reloads of a cold safepoint's saved registers after its call, resetting each GC save slot to nil so no
-// stale root outlives the call; cold stream or inline as in `xa-be-x64-emit-csp-saves-in`.
-func xaBeX64EmitCspRestoresIn(coldP any, saves any, fr any, st any) any {
+// Emit only the register reloads of a cold safepoint's save plan.
+// local
+func xaBeX64EmitCspReloadsIn(coldP any, saves any, fr any, st any) any {
 	if (saves == nil) {
 		return st
 	} else {
 		sv := alHead(saves)
 		rx := xaBeX64ResolveLoc(nth(0, sv), fr)
 		sx := xaBeX64ResolveLoc(nth(1, sv), fr)
-		st1 := xaBeX64EmitIn(
-			coldP,
-			func() any { if alEq(alHead(rx), alSym("xmm")) { return []any{95, alTail(rx), 5, alTail(sx)} }; return []any{2, alTail(rx), 5, alTail(sx)} }(),
-			st,
-		)
-		return xaBeX64EmitCspRestoresIn(
+		return xaBeX64EmitCspReloadsIn(
 			coldP,
 			alTail(saves),
 			fr,
-			func() any { if alTruthy(xaAirRaGcSlotP(nth(1, sv))) { return xaBeX64EmitIn(coldP, []any{142, 5, alTail(sx), 7}, st1) }; return st1 }(),
+			xaBeX64EmitIn(
+				coldP,
+				func() any { if alEq(alHead(rx), alSym("xmm")) { return []any{95, alTail(rx), 5, alTail(sx)} }; return []any{2, alTail(rx), 5, alTail(sx)} }(),
+				st,
+			),
 		)
 	}
+}
+
+// Emit the consecutive GC save-slot nil scrubs of a cold safepoint's save plan so `xa-be-x64-pack-nil-runs`
+// packs >= 2 scrubs into a single `mov $7, %r11d` + `mov %r11, off(%rbp)` run.
+// local
+func xaBeX64EmitCspScrubsIn(coldP any, saves any, fr any, st any) any {
+	if (saves == nil) {
+		return st
+	} else {
+		sv := alHead(saves)
+		st1 := func() any {
+			if alTruthy(xaAirRaGcSlotP(nth(1, sv))) {
+				sx := xaBeX64ResolveLoc(nth(1, sv), fr)
+				return xaBeX64EmitIn(coldP, []any{142, 5, alTail(sx), 7}, st)
+			} else {
+				return st
+			}
+		}()
+		return xaBeX64EmitCspScrubsIn(coldP, alTail(saves), fr, st1)
+	}
+}
+
+// Emit the reloads of a cold safepoint's saved registers after its call, then reset each GC save slot to nil so no
+// stale root outlives the call; cold stream or inline as in `xa-be-x64-emit-csp-saves-in`.
+func xaBeX64EmitCspRestoresIn(coldP any, saves any, fr any, st any) any {
+	return xaBeX64EmitCspScrubsIn(coldP, saves, fr, xaBeX64EmitCspReloadsIn(coldP, saves, fr, st))
 }
 
 // Lower a `c` op (`call*`). A call in a cold block is a cold safepoint: the caller-saved registers live across it

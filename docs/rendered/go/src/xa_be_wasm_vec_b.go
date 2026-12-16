@@ -3292,7 +3292,9 @@ func xaBeWasmGdConstRetKey(b any) any {
 			}
 		}()
 		if ((rnm == nil) ||
-			((!(alEqual(rnm, "rt_b_cons"))) && (!(alTruthy(stringEqAt(rnm, 0, "rt_alloc_vec")))))) {
+			((!(alEqual(rnm, "rt_b_cons"))) &&
+				(!(alEqual(rnm, "rt_b_vec2"))) &&
+				(!(alTruthy(stringEqAt(rnm, 0, "rt_alloc_vec")))))) {
 			return nil
 		} else {
 			ak := xaBeWasmGdJoinConstArgs(alTail(la), cm, "")

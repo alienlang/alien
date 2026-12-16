@@ -5458,7 +5458,7 @@ func xaAirOptLMod(lmod any) any {
 		fns1 := xaAirPtwPostFnsData(fns0b, xaAirModData(lmod))
 		privP := xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged")
 		fns := xaAirLFixEffectsOpts(fns1, privP)
-		return xaAirOk(xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), fns, xaAirModAttrs(lmod)))
+		return xaAirOk(xaAirShakeModData(xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), fns, xaAirModAttrs(lmod))))
 	}
 }
 

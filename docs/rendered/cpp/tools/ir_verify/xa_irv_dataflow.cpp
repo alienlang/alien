@@ -2927,6 +2927,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xav_rt_nonfx_ret_p(auto tgt) {
   return (al_is_str(tgt) &&
     (al_equal(tgt, "rt_b_cons") ||
+      al_equal(tgt, "rt_b_vec2") ||
       al_equal(tgt, "rt_alloc_clo") ||
       al_equal(tgt, "rt_make_clo") ||
       al_equal(tgt, "rt_b_vec") ||

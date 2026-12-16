@@ -1944,16 +1944,19 @@ pub fn xav_rt_nonfx_ret_p(tgt: Val) -> Val {
         (
             (tgt == "rt_b_cons") ||
             (
-                (tgt == "rt_alloc_clo") ||
+                (tgt == "rt_b_vec2") ||
                 (
-                    (tgt == "rt_make_clo") ||
+                    (tgt == "rt_alloc_clo") ||
                     (
-                        (tgt == "rt_b_vec") ||
+                        (tgt == "rt_make_clo") ||
                         (
-                            (tgt == "rt_b_cat") ||
+                            (tgt == "rt_b_vec") ||
                             (
-                                (tgt == "rt_b_str") ||
-                                ((tgt == "rt_b_list") || ((tgt == "rt_b_map") || (tgt == "rt_b_f64_box")))
+                                (tgt == "rt_b_cat") ||
+                                (
+                                    (tgt == "rt_b_str") ||
+                                    ((tgt == "rt_b_list") || ((tgt == "rt_b_map") || (tgt == "rt_b_f64_box")))
+                                )
                             )
                         )
                     )

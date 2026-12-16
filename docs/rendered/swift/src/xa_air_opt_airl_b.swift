@@ -4852,7 +4852,7 @@ func xaAirOptLMod(_ lmod: Any?) -> Any? {
         let fns1 = xaAirPtwPostFnsData(fns0b, xaAirModData(lmod))
         let privP = xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged")
         let fns = xaAirLFixEffectsOpts(fns1, privP)
-        return xaAirOk(xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), fns, xaAirModAttrs(lmod)))
+        return xaAirOk(xaAirShakeModData(xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), fns, xaAirModAttrs(lmod))))
     }
 }
 

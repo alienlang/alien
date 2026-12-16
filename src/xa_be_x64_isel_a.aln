@@ -1526,3 +1526,251 @@
                       (xa-be-x64-load-i16-safe dst-xloc areg 0 zext-p fr st1))
                      (t (xa-be-x64-load-from-mem dst-xloc mty areg 0 fr st1)))))
          (if use-t0 (xa-be-x64-emit (list 2 areg 5 tmp0) st2) st2))))))
+
+;; Exact encoded byte size of prologue, nil-fill, and count-store instructions that `xa-be-x64-gcd` and
+;; `xa-be-x64-pack-nil-runs` can add, remove, or rewrite, delegated directly to the authoritative encoder `xa-inst-size`.
+(def- xa-be-x64-gcd-os-bytes (xs acc)
+  (if (null xs)
+    acc
+    (let* ((ins (car xs)) (op (car ins))
+           (b (if (or (fx= op 20) (and (fx= op 12) (fx= (nth 1 ins) 4))
+                      (and (fx= op 142) (fx= (nth 1 ins) 5))
+                      (and (fx= op 4) (fx= (nth 1 ins) 11) (equal (nth 2 ins) 7))
+                      (and (fx= op 3) (fx= (nth 1 ins) 5) (fx= (nth 3 ins) 11)))
+                (xa-inst-size ins 0) 0)))
+      (xa-be-x64-gcd-os-bytes (cdr xs) (fx+ acc b)))))
+
+;; True when GCD candidate `cand` encodes to strictly fewer bytes than original `ir` after `xa-be-x64-pack-nil-runs`
+;; (accounts for `r11`-live unpacked stores, disp8/disp32 offsets, and `push $7` vs `sub rsp` deltas exactly).
+(def xa-be-x64-gcd-cand-smaller-p (ir cand)
+  (fx< (xa-be-x64-gcd-os-bytes (xa-be-x64-pack-nil-runs cand) 0)
+       (xa-be-x64-gcd-os-bytes (xa-be-x64-pack-nil-runs ir) 0)))
+
+;; True when `ins` is a GC/stack slot nil-fill `(142 5 off 7)` (`off <= -16`; never the `[rbp-8]` frame header!).
+(def- xa-be-x64-nil-store-p (ins)
+  (and (pairp ins) (fx= (car ins) 142) (fx= (nth 1 ins) 5) (fx<= (nth 2 ins) -16) (equal (nth 3 ins) 7)))
+
+;; Take consecutive `(142 5 off 7)` stores from `xs`, returning `(list rev-stores count rest)`.
+(def- xa-be-x64-take-nil-run (xs acc n)
+  (if (and (pairp xs) (xa-be-x64-nil-store-p (car xs)))
+    (xa-be-x64-take-nil-run (cdr xs) (cons (car xs) acc) (fx+ n 1))
+    (list acc n xs)))
+
+;; Collect all defined label names `(0 lbl)` in `xs` into map `m`.
+(def- xa-be-x64-pn-def-lbls (xs m)
+  (if (null xs)
+    m
+    (let ((ins (car xs)))
+      (xa-be-x64-pn-def-lbls (cdr xs) (if (fx= (car ins) 0) (put m (nth 1 ins) t) m)))))
+
+;; True when external jump/call target `tgt` is a known SysV/Alien callee whose entry never reads `r11`
+;; (excludes `rt_tail_guard*`, `rt_err_i64_r11`, local labels, and unknown custom trampolines).
+(def- xa-be-x64-ext-kills-r11-p (tgt lbl-m)
+  (and (stringp tgt) (not (has lbl-m tgt))
+       (not (equal tgt "rt_tail_guard"))
+       (not (equal tgt "rt_tail_guard_chk"))
+       (not (equal tgt "rt_err_i64_r11"))
+       (or (and (fx>= (len tgt) 4) (string-eq-at tgt 0 "xfn_"))
+           (and (fx>= (len tgt) 3) (string-eq-at tgt 0 "rt_"))
+           (and (fx>= (len tgt) 6) (string-eq-at tgt 0 "__air_")))))
+
+;; Classify one x86-64 MIR instruction's effect on `r11` (reg 11): `'kill` (overwrites without reading),
+;; `'none` (neither reads nor requires `r11`), or `'read` (may read `r11`; fails closed on unknown ops, local calls,
+;; `rt_tail_guard*`, `rt_err_i64_r11`, and unknown external jumps).
+(def- xa-be-x64-r11-eff (ins lbl-m)
+  (let ((op (car ins)))
+    (case op
+      ((0 20 51 75 150 191 267) 'none)
+      ((5 6) (if (or (has lbl-m (nth 2 ins)) (xa-be-x64-zero-arg-trap-p (nth 2 ins))) 'none 'read))
+      ((7 8) (cond ((has lbl-m (nth 1 ins)) 'none)
+                   ((xa-be-x64-ext-kills-r11-p (nth 1 ins) lbl-m) 'kill)
+                   (t 'read)))
+      (21 'kill)
+      (9 (if (xa-be-x64-ext-kills-r11-p (nth 1 ins) lbl-m) 'kill 'read))
+      ((4 15 16 70) (if (fx= (nth 1 ins) 11) 'kill 'none))
+      (163 (cond ((and (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11)) 'kill)
+                 ((or (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11)) 'read)
+                 (t 'none)))
+      (1 (cond ((fx= (nth 2 ins) 11) 'read) ((fx= (nth 1 ins) 11) 'kill) (t 'none)))
+      ((2 14 38 135 143 245 261)
+       (cond ((fx= (nth 2 ins) 11) 'read) ((fx= (nth 1 ins) 11) 'kill) (t 'none)))
+      ((3 39 136 144) (if (or (fx= (nth 1 ins) 11) (fx= (nth 3 ins) 11)) 'read 'none))
+      (142 (if (fx= (nth 1 ins) 11) 'read 'none))
+      ((17 71 79 92 259) (if (fx= (nth 2 ins) 11) 'read 'none))
+      ((19 80 84 93 132 260 271 272) (if (fx= (nth 1 ins) 11) 'kill 'none))
+      ((10 11 12 13 18 31 32 33 34 35 36 61 62 137 138 183 207 266) (if (fx= (nth 1 ins) 11) 'read 'none))
+      ((22 23 24 25 26 27 28 29 30 37 263) (if (or (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11)) 'read 'none))
+      ((140) (if (fx= (nth 2 ins) 11) 'read 'none))
+      ((141) (if (fx= (nth 1 ins) 11) 'read 'none))
+      (145 (cond ((fx= (nth 3 ins) 11) 'read) ((fx= (nth 2 ins) 11) 'kill) (t 'none)))
+      ((56 69 77 189) (cond ((fx= (nth 2 ins) 11) 'read) ((fx= (nth 1 ins) 11) 'kill) (t 'none)))
+      ((78 139) (if (or (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11)) 'read 'none))
+      (76 (if (or (fx= (nth 2 ins) 11) (fx= (nth 3 ins) 11)) 'read 'none))
+      (148 (cond ((or (fx= (nth 2 ins) 11) (fx= (nth 3 ins) 11)) 'read) ((fx= (nth 1 ins) 11) 'kill) (t 'none)))
+      ((40 42 44 120 187 246 247)
+       (cond ((or (fx= (nth 2 ins) 11) (fx= (nth 3 ins) 11)) 'read) ((fx= (nth 1 ins) 11) 'kill) (t 'none)))
+      ((41 43 45 188 190 248)
+       (if (or (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11) (fx= (nth 3 ins) 11)) 'read 'none))
+      ((81 95 97 106 111 114 121 126 127 134 171) (if (fx= (nth 2 ins) 11) 'read 'none))
+      ((96 98 107 115 122 128 151) (if (fx= (nth 1 ins) 11) 'read 'none))
+      ((86 87 88 89 90 91 94 99 100 101 102 108 109 110 112 113 116 117 118 119 152 168 184 185 192 193 195 199 200 201 202 203 204 205 206) 'none)
+      (else 'read))))
+
+;; True when ANY label `(0 L)` in `xs` can reach a `'read` of `r11` before a `'kill` of `r11` (single O(N) pass).
+;; When false, `r11` is proven dead at every local label boundary across the entire function.
+(def- xa-be-x64-any-lbl-reads-r11-p (xs lbl-m r11-killed)
+  (if (null xs)
+    nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((fx= op 0) (xa-be-x64-any-lbl-reads-r11-p (cdr xs) lbl-m nil))
+        ((or (fx= op 21) (and (or (fx= op 7) (fx= op 8)) (has lbl-m (nth 1 ins))))
+         (xa-be-x64-any-lbl-reads-r11-p (cdr xs) lbl-m t))
+        (t
+         (let ((ef (xa-be-x64-r11-eff ins lbl-m)))
+           (cond
+             ((eq ef 'kill) (xa-be-x64-any-lbl-reads-r11-p (cdr xs) lbl-m t))
+             ((eq ef 'none) (xa-be-x64-any-lbl-reads-r11-p (cdr xs) lbl-m r11-killed))
+             (r11-killed (xa-be-x64-any-lbl-reads-r11-p (cdr xs) lbl-m t))
+             (t t))))))))
+
+;; Straight-line proof that `r11` is dead at the start of `xs`; local branches/jumps require `no-lbl-r11`,
+;; known SysV external tail jumps kill `r11`, and unknown external jumps/branches fail closed.
+(def- xa-be-x64-r11-dead-after-p (xs lbl-m no-lbl-r11 fuel)
+  (cond
+    ((null xs) no-lbl-r11)
+    ((fx<= fuel 0) nil)
+    (t
+     (let* ((ins (car xs)) (op (car ins)))
+       (cond
+         ((fx= op 0) no-lbl-r11)
+         ((or (fx= op 7) (fx= op 8))
+          (if (has lbl-m (nth 1 ins)) no-lbl-r11 (xa-be-x64-ext-kills-r11-p (nth 1 ins) lbl-m)))
+         ((or (fx= op 5) (fx= op 6))
+          (if (if (has lbl-m (nth 2 ins)) no-lbl-r11 (xa-be-x64-zero-arg-trap-p (nth 2 ins)))
+            (xa-be-x64-r11-dead-after-p (cdr xs) lbl-m no-lbl-r11 (fx- fuel 1))
+            nil))
+         (t
+          (let ((ef (xa-be-x64-r11-eff ins lbl-m)))
+            (cond
+              ((eq ef 'kill) t)
+              ((eq ef 'none) (xa-be-x64-r11-dead-after-p (cdr xs) lbl-m no-lbl-r11 (fx- fuel 1)))
+              (t nil)))))))))
+
+;; Emit `(3 5 off 11)` onto reversed `acc` for each `(142 5 off 7)` in forward list `stores`.
+(def- xa-be-x64-emit-r11-nils (stores acc)
+  (if (null stores)
+    acc
+    (xa-be-x64-emit-r11-nils (cdr stores) (cons (list 3 5 (nth 2 (car stores)) 11) acc))))
+
+;; Advance the strict prologue-prefix state (`0`=pre-rbp, `1`=in-prologue, `2`=body) over `ins`.
+;; On SysV/Win64 and closure entry ABIs, `r11` is caller-saved and never carries an incoming parameter, so prologue
+;; nil-slot initialization (`st == 1`) may unconditionally scratch `r11` without reading `r11-dead-after-p`.
+(def- xa-be-x64-pn-pro-state (st ins)
+  (let ((op (car ins)))
+    (cond
+      ((fx= st 0)
+       (cond ((equal ins '(18 5)) 1)
+             ((or (fx= op 0) (equal ins '(70 11 504)) (equal ins '(22 4 11)) (equal ins '(5 "be" "rt_sb_stack_err"))) 0)
+             (t 2)))
+      ((fx= st 1)
+       (if (or (equal ins '(1 5 4)) (fx= op 20) (fx= op 18) (and (fx= op 12) (fx= (nth 1 ins) 4))) 1 2))
+      (t 2))))
+
+;; Pack consecutive runs of `>= min-k` `(142 5 off 7)` stores into `(4 11 7)` + `(3 5 off 11)` when `r11` is proven dead.
+(def- xa-be-x64-pack-nil-loop (xs min-k pro-st lbl-m no-lbl-r11 acc chg)
+  (if (null xs)
+    (if chg (reverse acc) nil)
+    (let ((ins (car xs)))
+      (if (xa-be-x64-nil-store-p ins)
+        (let* ((run (xa-be-x64-take-nil-run xs nil 0))
+               (rev-s (nth 0 run)) (cnt (nth 1 run)) (rest (nth 2 run)))
+          (if (and (fx>= cnt min-k)
+                   (or (fx= pro-st 1) (xa-be-x64-r11-dead-after-p rest lbl-m no-lbl-r11 32)))
+            (xa-be-x64-pack-nil-loop rest min-k 2 lbl-m no-lbl-r11 (xa-be-x64-emit-r11-nils (reverse rev-s) (cons '(4 11 7) acc)) t)
+            (xa-be-x64-pack-nil-loop rest min-k 2 lbl-m no-lbl-r11 (xa-append-fast rev-s acc) chg)))
+        (xa-be-x64-pack-nil-loop (cdr xs) min-k (xa-be-x64-pn-pro-state pro-st ins) lbl-m no-lbl-r11 (cons ins acc) chg)))))
+
+;; Compact runs of `movq $7, off(%rbp)` (8-11 B each) into `mov $7, %r11d` (6 B) + `mov %r11, off(%rbp)` (4-7 B each)
+;; whenever `r11` is proven dead (`min-k` = 2; returns `ir` eq if unchanged).
+(def xa-be-x64-pack-nil-runs (ir)
+  (let* ((lbl-m (xa-be-x64-pn-def-lbls ir (map)))
+         (no-lbl-r11 (not (xa-be-x64-any-lbl-reads-r11-p ir lbl-m t)))
+         (r (xa-be-x64-pack-nil-loop ir 2 0 lbl-m no-lbl-r11 nil nil)))
+    (if (null r) ir r)))
+
+;; True when `tgt` is a zero-argument noreturn runtime trap symbol safe for per-function cold stub deduplication.
+(def- xa-be-x64-zero-arg-trap-p (tgt)
+  (and (stringp tgt)
+       (or (equal tgt "rt_err_type") (equal tgt "rt_err_pair") (equal tgt "rt_err_not_num")
+           (equal tgt "rt_err_not_str") (equal tgt "rt_err_not_vec") (equal tgt "rt_err_notfn")
+           (equal tgt "rt_prim_oob") (equal tgt "rt_div_zero") (equal tgt "rt_err_arity")
+           (equal tgt "rt_err_i64raw_ovf") (equal tgt "rt_sb_cap_err") (equal tgt "rt_sb_stack_err")
+           (equal tgt "rt_sandbox_fuel_err") (equal tgt "rt_gc_oom"))))
+
+;; Collect `(addr-m . br-m)` over `xs`: `addr-m` holds labels referenced by non-branch ops (`call`, `lea-rip`,
+;; `mov-rrip`, `mov-ripr`, `quad-label`, `movdqu-xrip`), and `br-m` holds labels targeted by branches/jumps (`5..8`).
+(def- xa-be-x64-dts-refs (xs addr-m br-m)
+  (if (null xs)
+    (cons addr-m br-m)
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((or (fx= op 5) (fx= op 6)) (xa-be-x64-dts-refs (cdr xs) addr-m (put br-m (nth 2 ins) t)))
+        ((or (fx= op 7) (fx= op 8)) (xa-be-x64-dts-refs (cdr xs) addr-m (put br-m (nth 1 ins) t)))
+        ((or (fx= op 9) (fx= op 17) (fx= op 47)) (xa-be-x64-dts-refs (cdr xs) (put addr-m (nth 1 ins) t) br-m))
+        ((or (fx= op 15) (fx= op 16) (fx= op 180)) (xa-be-x64-dts-refs (cdr xs) (put addr-m (nth 2 ins) t) br-m))
+        (t (xa-be-x64-dts-refs (cdr xs) addr-m br-m))))))
+
+;; Scan `xs` for duplicate non-fallthrough zero-arg cold trap stubs `(0 L) [(18 5) (1 5 4)] (9 trap) (75)`.
+(def- xa-be-x64-dts-scan (xs prev-nf addr-m br-m seen redir)
+  (if (null xs)
+    redir
+    (let* ((ins (car xs)) (op (car ins)))
+      (if (and prev-nf (fx= op 0) (xa-be-x64-peep-local-lbl-p (nth 1 ins))
+               (has br-m (nth 1 ins)) (not (has addr-m (nth 1 ins))))
+        (let* ((lbl (nth 1 ins))
+               (r1 (cdr xs))
+               (hit (cond
+                      ((and (pairp r1) (pairp (cdr r1)) (fx= (car (car r1)) 9)
+                            (xa-be-x64-zero-arg-trap-p (nth 1 (car r1))) (equal (car (cdr r1)) '(75)))
+                       (cons (cat "t:" (nth 1 (car r1))) (cdr (cdr r1))))
+                      ((and (pairp r1) (equal (car r1) '(18 5)) (pairp (cdr r1)) (equal (cadr r1) '(1 5 4))
+                            (pairp (cddr r1)) (pairp (cdr (cddr r1))) (fx= (car (car (cddr r1))) 9)
+                            (xa-be-x64-zero-arg-trap-p (nth 1 (car (cddr r1)))) (equal (car (cdr (cddr r1))) '(75)))
+                       (cons (cat "ft:" (nth 1 (car (cddr r1)))) (cdr (cdr (cddr r1)))))
+                      (t nil))))
+          (if (null hit)
+            (xa-be-x64-dts-scan r1 nil addr-m br-m seen redir)
+            (let ((c (get seen (car hit))))
+              (if (null c)
+                (xa-be-x64-dts-scan (cdr hit) t addr-m br-m (put seen (car hit) lbl) redir)
+                (xa-be-x64-dts-scan (cdr hit) t addr-m br-m seen (put redir lbl c))))))
+        (xa-be-x64-dts-scan (cdr xs)
+          (or (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60))
+          addr-m br-m seen redir)))))
+
+;; Rewrite branch/jump targets via `redir` and drop duplicate cold trap stubs from `xs` (widening `6->5`, `8->7`).
+(def- xa-be-x64-dts-apply (xs redir acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and (fx= op 0) (has redir (nth 1 ins)))
+         (let ((r1 (cdr xs)))
+           (if (and (pairp r1) (equal (car r1) '(18 5)))
+             (xa-be-x64-dts-apply (cdr (cdr (cddr r1))) redir acc)
+             (xa-be-x64-dts-apply (cdr (cdr r1)) redir acc))))
+        ((and (or (fx= op 5) (fx= op 6)) (has redir (nth 2 ins)))
+         (xa-be-x64-dts-apply (cdr xs) redir (cons (list 5 (nth 1 ins) (get redir (nth 2 ins))) acc)))
+        ((and (or (fx= op 7) (fx= op 8)) (has redir (nth 1 ins)))
+         (xa-be-x64-dts-apply (cdr xs) redir (cons (list 7 (get redir (nth 1 ins))) acc)))
+        (t (xa-be-x64-dts-apply (cdr xs) redir (cons ins acc)))))))
+
+;; Deduplicate identical zero-arg cold trap stubs (such as repeated `rt_div_zero` from `l.sdiv`/`l.srem`)
+;; before `xa-be-x64-gcd` so running-count GC analysis sees the merged CFG.
+(def xa-be-x64-dedup-trap-stubs (ir)
+  (if (null ir)
+    ir
+    (let* ((refs (xa-be-x64-dts-refs ir (map) (map)))
+           (redir (xa-be-x64-dts-scan ir nil (car refs) (cdr refs) (map) (map))))
+      (if (fx= (map-len redir) 0) ir (xa-be-x64-dts-apply ir redir nil)))))

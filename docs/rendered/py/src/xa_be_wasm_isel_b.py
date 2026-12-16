@@ -1920,6 +1920,14 @@ def xa_be_wasm_alloc_pro(nm, mc, acc):
         __th_5 = xa_obj_wasm_local_get(1, __th_4)
         __th_6 = xa_be_wasm_rcall(xa_be_wasm_fidx("rt_cons_slow", mc), mc, __th_5)
         return xa_obj_wasm_end(__th_6)
+    elif al_equal(nm, "rt_b_vec2"):
+        __th_1 = acc
+        __th_2 = xa_obj_wasm_global_get(xa_be_wasm_g_gc_stress(), __th_1)
+        __th_3 = xa_obj_wasm_if(64, __th_2)
+        __th_4 = xa_obj_wasm_local_get(0, __th_3)
+        __th_5 = xa_obj_wasm_local_get(1, __th_4)
+        __th_6 = xa_be_wasm_rcall(xa_be_wasm_fidx("rt_vec2_slow", mc), mc, __th_5)
+        return xa_obj_wasm_end(__th_6)
     elif al_equal(nm, "rt_alloc_slow"):
         __th_1 = acc
         __th_2 = xa_obj_wasm_global_get(xa_be_wasm_g_gc_stress(), __th_1)

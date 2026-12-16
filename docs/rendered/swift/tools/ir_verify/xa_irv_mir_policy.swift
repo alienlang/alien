@@ -1633,7 +1633,8 @@ private func xavAmirRtArityBHi(_ nm: String, _ c5: Int64) -> Int64 {
             return -1
         }
     case 118:
-        if (nm == "rt_b_vec_ref" ||
+        if (nm == "rt_b_vec2" ||
+            nm == "rt_b_vec_ref" ||
             nm == "rt_b_vec_make" ||
             nm == "rt_b_vecx_append" ||
             nm == "rt_b_vecx_push" ||
@@ -2502,7 +2503,7 @@ private func xavAmirRtValArgN(_ tgt: String) -> Int64 {
         case 118:
             if (tgt == "rt_b_vecp" || tgt == "rt_b_vec_len") {
                 return 1
-            } else if (tgt == "rt_b_vec_ref" || tgt == "rt_b_vec_make") {
+            } else if (tgt == "rt_b_vec2" || tgt == "rt_b_vec_ref" || tgt == "rt_b_vec_make") {
                 return 2
             } else if tgt == "rt_b_vec_set" {
                 return 3

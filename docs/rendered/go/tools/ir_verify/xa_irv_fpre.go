@@ -2581,6 +2581,7 @@ func xavFpRtsvP(nm string) bool {
 		alEqual(nm, "rt_b_string_append") ||
 		alEqual(nm, "rt_b_string_length") ||
 		alEqual(nm, "rt_b_cons") ||
+		alEqual(nm, "rt_b_vec2") ||
 		alEqual(nm, "rt_b_vec") ||
 		alEqual(nm, "rt_b_number_to_string"))
 }

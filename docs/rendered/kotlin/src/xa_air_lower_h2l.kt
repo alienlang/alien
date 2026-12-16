@@ -212,7 +212,8 @@ fun xaAirH2lStO2P(st: Any?): Any? {
 
 // Read whether size-compact H->L lowering (`-Os` or `--wasm-compact`) is enabled for the current function.
 fun xaAirH2lStSzP(st: Any?): Any? {
-    return st[5][14] == "size"
+    val v = st[5][14]
+    return (v == "size" || v == "size-wasm")
 }
 
 // Set the H->L optimization mode (`'size`, `t`, or `nil`) for the current function.
@@ -1605,14 +1606,16 @@ fun xaAirH2lEmitPackedSetDirect(ek: Any?, args: Any?, dst: Any?, st: Any?): Any?
     }
 }
 
-// True when a typed-vector read would take the multi-block join-call path and can stay a direct `call.rt` under `sz-p`.
-fun xaAirH2lTvecRefSzP(ek: Any?, rtn: Any?, known: Any?, attrs: Any?, dst: Any?, st: Any?): Any? {
+// True when a typed-vector read can stay a direct `call.rt` under `sz-p`: unknown `rt_b_at`, or non-`fxuse` integer
+// typed-vec reads with unproven kind/bounds or i64 (float and `fxuse` reads stay inline to preserve zero-alloc paths).
+fun xaAirH2lTvecRefSzP(ek: Any?, rtn: Any?, known: Any?, inb: Any?, attrs: Any?, dst: Any?, st: Any?): Any? {
     return (xaAirH2lStSzP(st) != null &&
-        !((!(ek == "i64") ||
-                (xaAirVGetAttr(attrs, "fxuse")) != null ||
-                (xaSbHasP(dst, xaAirH2lStElideu64(st))) != null) &&
-            (known != null || !(rtn == "rt_b_at"))) &&
-        !((xaSbHasP(dst, xaAirH2lStElidebox(st))) != null))
+        ((!(known != null) && rtn == "rt_b_at") ||
+            (!(xaAirH2lTvecFloatP(ek) != null) &&
+                (xaAirVGetAttr(attrs, "fxuse")) == null &&
+                (!(known != null) || !(inb != null) || ek == "i64"))) &&
+        !((xaSbHasP(dst, xaAirH2lStElidebox(st))) != null) &&
+        !((xaSbHasP(dst, xaAirH2lStElideu64(st))) != null))
 }
 
 // Trap block carrying the offending value (kind "i64": typed-i64 guard failure needs the value's type for the message).
@@ -2389,13 +2392,19 @@ fun xaAirH2lEmitIs(kind: Any?, xOp: Any?, dstOpt: Any?, st: Any?): Any? {
                         listOf(listOf("imm-type", "i64"), rfr.first, listOf("imm-i", -5L)),
                         rfr.second
                     )
-                    val sr = xaAirH2lEmitFresh(
-                        "i64",
-                        "l.and",
-                        listOf(listOf("var", hr.first), listOf("imm-i", 248L)),
-                        hr.second
-                    )
-                    val st4 = xaAirH2lEmitSubtagLoop(sr.first, spec.second, jblk, src, sr.second)
+                    val st4 = run {
+                        if (spec.second == listOf(104L, 120L, 152L)) {
+                            xaAirH2lEmitSubtagVec(hr.first, jblk, src, hr.second)
+                        } else {
+                            val sr = xaAirH2lEmitFresh(
+                                "i64",
+                                "l.and",
+                                listOf(listOf("var", hr.first), listOf("imm-i", 248L)),
+                                hr.second
+                            )
+                            xaAirH2lEmitSubtagLoop(sr.first, spec.second, jblk, src, sr.second)
+                        }
+                    }
                     val rr = xaAirH2lEmitIsJoinRes(dstOpt, st4)
                     val rv = rr.first
                     return Pair(rv, xaAirH2lOpenBlk(jblk, listOf(listOf(rv, "b1", null)), null, rr.second))
@@ -3254,104 +3263,138 @@ fun xaAirH2lEmitGenArithBody(ovfOp: Any?, isMul: Any?, waOp: Any?, wbOp: Any?, a
 // runtime fallback (`rt_add2`/`sub2`/`mul2`). A product of two variables passes its operands swapped when only the
 // first has a visible tag witness (xa-air-h2l-mul-untag-b-p), so the body untags the other one.
 fun xaAirH2lEmitGenArith(info: Any?, aOp: Any?, bOp: Any?, dst: Any?, aFix: Any?, bFix: Any?, aConst: Any?, bConst: Any?, st: Any?): Any? {
-    val ovfOp = nth(0L, info)
-    val rtLbl = nth(1L, info)
-    val isMul = nth(2L, info)
-    val src = xaAirH2lStSrc(st)
-    val ar = xaAirH2lFxUnbox(aOp, aConst, st)
-    val waOp = ar.first
-    val br = xaAirH2lFxUnbox(bOp, bConst, ar.second)
-    val wbOp = br.first
-    val cr = xaAirH2lFxTagCond(waOp, wbOp, aFix, bFix, br.second)
-    val okV = cr.first
-    val st1 = cr.second
-    val bro = xaAirH2lFreshBlk(st1)
-    val oblk = bro.first
-    val brs = xaAirH2lFreshBlk(bro.second)
-    val sblk = brs.first
-    val brj = xaAirH2lFreshBlk(brs.second)
-    val jblk = brj.first
-    val st2 = run {
-        if (okV == null) {
-            brj.second
-        } else {
-            val brf = xaAirH2lFreshBlk(brj.second)
-            val fblk = brf.first
-            val s0 = xaAirH2lCloseBlk(xaAirH2lBrTerm(okV, fblk, null, sblk, null, src), brf.second)
-            xaAirH2lOpenBlk(fblk, null, null, s0)
-        }
-    }
-    val sw = (isMul != null &&
-        aConst == null &&
-        bConst == null &&
-        (xaAirH2lMulUntagBP(aOp, bOp, aFix, bFix, st2)) != null)
-    val bdr = xaAirH2lEmitGenArithBody(
-        ovfOp,
-        isMul,
-        if (sw != null) wbOp else waOp,
-        if (sw != null) waOp else wbOp,
-        aConst,
-        bConst,
-        okV == null,
-        oblk,
-        sblk,
-        src,
-        st2
-    )
-    val rw = bdr.first
-    val st5 = bdr.second
-    val st6 = xaAirH2lOpenBlk(oblk, null, null, st5)
-    val fvr = xaAirH2lEmitFreshAttrs(
-        "val",
-        "l.fix.word",
-        listOf(listOf("var", rw)),
-        listOf(listOf("tag0", true)),
-        st6
-    )
-    val st7 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, listOf(fvr.first), src), fvr.second)
-    val st8 = xaAirH2lOpenBlk(sblk, null, listOf("cold"), st7)
-    val svr = xaAirH2lEmitFresh("val", "call.rt", listOf(listOf("imm-sym", rtLbl), aOp, bOp), st8)
-    val st9 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, listOf(svr.first), src), svr.second)
-    return xaAirH2lOpenBlk(jblk, listOf(listOf(dst, "val", null)), null, st9)
-}
-
-// Lower generic numeric comparisons into an inline fixnum comparison fast path with cold runtime
-// fallback for bignums/f64.
-fun xaAirH2lEmitGenCmp(info: Any?, aOp: Any?, bOp: Any?, dst: Any?, aFix: Any?, bFix: Any?, aConst: Any?, bConst: Any?, st: Any?): Any? {
-    val lcmp = nth(0L, info)
-    val rtLbl = nth(1L, info)
-    val src = xaAirH2lStSrc(st)
-    val ar = xaAirH2lFxUnbox(aOp, aConst, st)
-    val waOp = ar.first
-    val br = xaAirH2lFxUnbox(bOp, bConst, ar.second)
-    val wbOp = br.first
-    val cr = xaAirH2lFxTagCond(waOp, wbOp, aFix, bFix, br.second)
-    val okV = cr.first
-    val st1 = cr.second
-    if (okV == null) {
-        return xaAirH2lEmitDst(dst, "b1", lcmp, listOf(waOp, wbOp), null, st1)
+    if (xaAirH2lStSzP(st) != null && !(aFix != null && bFix != null)) {
+        return xaAirH2lEmitDst(
+            dst,
+            "val",
+            "call.rt",
+            listOf(listOf("imm-sym", nth(1L, info)), aOp, bOp),
+            null,
+            st
+        )
     } else {
-        val brf = xaAirH2lFreshBlk(st1)
-        val fblk = brf.first
-        val brs = xaAirH2lFreshBlk(brf.second)
+        val ovfOp = nth(0L, info)
+        val rtLbl = nth(1L, info)
+        val isMul = nth(2L, info)
+        val src = xaAirH2lStSrc(st)
+        val ar = xaAirH2lFxUnbox(aOp, aConst, st)
+        val waOp = ar.first
+        val br = xaAirH2lFxUnbox(bOp, bConst, ar.second)
+        val wbOp = br.first
+        val cr = xaAirH2lFxTagCond(waOp, wbOp, aFix, bFix, br.second)
+        val okV = cr.first
+        val st1 = cr.second
+        val bro = xaAirH2lFreshBlk(st1)
+        val oblk = bro.first
+        val brs = xaAirH2lFreshBlk(bro.second)
         val sblk = brs.first
         val brj = xaAirH2lFreshBlk(brs.second)
         val jblk = brj.first
-        val st2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(okV, fblk, null, sblk, null, src), brj.second)
-        val st3 = xaAirH2lOpenBlk(fblk, null, null, st2)
-        val fcr = xaAirH2lEmitFresh("b1", lcmp, listOf(waOp, wbOp), st3)
-        val st4 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, listOf(fcr.first), src), fcr.second)
-        val st5 = xaAirH2lOpenBlk(sblk, null, listOf("cold"), st4)
-        val srr = xaAirH2lEmitFresh("val", "call.rt", listOf(listOf("imm-sym", rtLbl), aOp, bOp), st5)
-        val swr = xaAirH2lEmitFresh("i64", "l.val.bits", listOf(listOf("var", srr.first)), srr.second)
-        val scr = xaAirH2lEmitFresh(
-            "b1",
-            "l.ne",
-            listOf(listOf("var", swr.first), listOf("imm-i", 7L)),
-            swr.second
+        val st2 = run {
+            if (okV == null) {
+                brj.second
+            } else {
+                val brf = xaAirH2lFreshBlk(brj.second)
+                val fblk = brf.first
+                val s0 = xaAirH2lCloseBlk(xaAirH2lBrTerm(okV, fblk, null, sblk, null, src), brf.second)
+                xaAirH2lOpenBlk(fblk, null, null, s0)
+            }
+        }
+        val sw = (isMul != null &&
+            aConst == null &&
+            bConst == null &&
+            (xaAirH2lMulUntagBP(aOp, bOp, aFix, bFix, st2)) != null)
+        val bdr = xaAirH2lEmitGenArithBody(
+            ovfOp,
+            isMul,
+            if (sw != null) wbOp else waOp,
+            if (sw != null) waOp else wbOp,
+            aConst,
+            bConst,
+            okV == null,
+            oblk,
+            sblk,
+            src,
+            st2
         )
-        val st6 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, listOf(scr.first), src), scr.second)
-        return xaAirH2lOpenBlk(jblk, listOf(listOf(dst, "b1", null)), null, st6)
+        val st6 = xaAirH2lOpenBlk(oblk, null, null, bdr.second)
+        val fvr = xaAirH2lEmitFreshAttrs(
+            "val",
+            "l.fix.word",
+            listOf(listOf("var", bdr.first)),
+            listOf(listOf("tag0", true)),
+            st6
+        )
+        val st8 = xaAirH2lOpenBlk(
+            sblk,
+            null,
+            listOf("cold"),
+            xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, listOf(fvr.first), src), fvr.second)
+        )
+        val svr = xaAirH2lEmitFresh("val", "call.rt", listOf(listOf("imm-sym", rtLbl), aOp, bOp), st8)
+        return xaAirH2lOpenBlk(
+            jblk,
+            listOf(listOf(dst, "val", null)),
+            null,
+            xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, listOf(svr.first), src), svr.second)
+        )
+    }
+}
+
+// Lower generic numeric comparisons into an inline fixnum comparison fast path with cold runtime fallback.
+fun xaAirH2lEmitGenCmp(info: Any?, aOp: Any?, bOp: Any?, dst: Any?, aFix: Any?, bFix: Any?, aConst: Any?, bConst: Any?, st: Any?): Any? {
+    if (xaAirH2lStSzP(st) != null &&
+        !(xaAirH2lStSzWasmP(st) != null) &&
+        !(aFix != null && bFix != null)) {
+        return xaAirH2lEmitGenCmpRt(nth(1L, info), aOp, bOp, dst, st)
+    } else {
+        val lcmp = nth(0L, info)
+        val rtLbl = nth(1L, info)
+        val src = xaAirH2lStSrc(st)
+        val ar = xaAirH2lFxUnbox(aOp, aConst, st)
+        val waOp = ar.first
+        val br = xaAirH2lFxUnbox(bOp, bConst, ar.second)
+        val wbOp = br.first
+        val cr = xaAirH2lFxTagCond(waOp, wbOp, aFix, bFix, br.second)
+        val okV = cr.first
+        val st1 = cr.second
+        if (okV == null) {
+            return xaAirH2lEmitDst(dst, "b1", lcmp, listOf(waOp, wbOp), null, st1)
+        } else {
+            val brf = xaAirH2lFreshBlk(st1)
+            val fblk = brf.first
+            val brs = xaAirH2lFreshBlk(brf.second)
+            val sblk = brs.first
+            val brj = xaAirH2lFreshBlk(brs.second)
+            val jblk = brj.first
+            val st3 = xaAirH2lOpenBlk(
+                fblk,
+                null,
+                null,
+                xaAirH2lCloseBlk(xaAirH2lBrTerm(okV, fblk, null, sblk, null, src), brj.second)
+            )
+            val fcr = xaAirH2lEmitFresh("b1", lcmp, listOf(waOp, wbOp), st3)
+            val st5 = xaAirH2lOpenBlk(
+                sblk,
+                null,
+                listOf("cold"),
+                xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, listOf(fcr.first), src), fcr.second)
+            )
+            val srr = xaAirH2lEmitFresh("val", "call.rt", listOf(listOf("imm-sym", rtLbl), aOp, bOp), st5)
+            val swr = xaAirH2lEmitFresh("i64", "l.val.bits", listOf(listOf("var", srr.first)), srr.second)
+            val scr = xaAirH2lEmitFresh(
+                "b1",
+                "l.ne",
+                listOf(listOf("var", swr.first), listOf("imm-i", 7L)),
+                swr.second
+            )
+            return xaAirH2lOpenBlk(
+                jblk,
+                listOf(listOf(dst, "b1", null)),
+                null,
+                xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, listOf(scr.first), src), scr.second)
+            )
+        }
     }
 }
 
