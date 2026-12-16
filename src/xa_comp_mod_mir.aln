@@ -94,7 +94,7 @@
                (ir-list (nth 0 payload))
                (new-cmod (nth 1 payload))
                (opt (xa-peephole-for-mod ir-list new-cmod))
-               (nsst (xa-stream-add-fn-ir opt 4194304 sst)))
+               (nsst (xa-stream-add-fn-ir-fused opt 4194304 sst)))
           (xa-air-compile-fns-tgt-facts-loop (cdr funcs) fn-lbl-map data-map new-cmod fast-ra-p nsst target nogc-fns nhr-ctx))))))
 
 ;; Sequentially compile AIR-L functions through the x86-64 AIR backend, peephole-optimize, and stream into `sst`.
@@ -251,7 +251,7 @@
         (let* ((res (xa-air-par-rt-compile-one form target-s sigs fn-lbl-map data-map mod target fpre))
                (opt (car res))
                (sst1 (xa-air-m4b-tmpl-align-ak sst (xa-air-m4b-tmpl-align-kind opt) mod))
-               (nsst (xa-stream-add-fn-ir opt 0 sst1))
+               (nsst (xa-stream-add-fn-ir-fused opt 0 sst1))
                (nsdefs (xa-par-collect-str-defs opt (nth 1 nsst) sdefs))
                (nbacc (if (null bclo-tbl) bacc (cons (xa-air-rt-fn-bclo-list (nth 2 res) bclo-tbl) bacc))))
           (xa-air-par-rt-lower-compile-loop-fpre (cdr rforms) target-s sigs bclo-tbl fn-lbl-map data-map
@@ -1093,7 +1093,7 @@
 (def xa-air-stream-irs (irs sst)
   (if (null irs)
     sst
-    (xa-air-stream-irs (cdr irs) (xa-stream-add-fn-ir (car irs) 4194304 sst))))
+    (xa-air-stream-irs (cdr irs) (xa-stream-add-fn-ir-fused (car irs) 4194304 sst))))
 
 ;; Merge a fused worker chunk's interned symbols, strings, bigints, quotes, and cold/data items into `mod`.
 (def xa-air-merge-chunk-cmod (cres mod)
@@ -2184,7 +2184,7 @@
         ((not (xa-m4b-user-ir-safe-p insts)) (error (cat "forbidden raw-byte/align op in USER-MIR: " flbl)))
         (t
          (let* ((pos0 (fx- st vbase))
-                (st1 (xa-stream-add-fn-ir insts vbase (list pos0 (map) nil)))
+                (st1 (xa-stream-add-fn-ir-fused insts vbase (list pos0 (map) nil)))
                 (end-off (nth 0 st1))
                 (tbl1 (xa-m4b-merge-tbl (nth 1 st1) tbl))
                 (ref-m1 (xa-air-m4b-collect-codeacc-lbls (nth 2 st1) ref-m))

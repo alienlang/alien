@@ -692,7 +692,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       const auto ir_list = al_nth(int64_t{0}, payload);
       const auto new_cmod = al_nth(int64_t{1}, payload);
       const auto opt = xa_peephole_for_mod(ir_list, new_cmod);
-      const auto nsst = xa_stream_add_fn_ir(opt, int64_t{4194304}, sst);
+      const auto nsst = xa_stream_add_fn_ir_fused(opt, int64_t{4194304}, sst);
       return xa_air_compile_fns_tgt_facts_loop(
         al_tail(funcs),
         fn_lbl_map,
@@ -1048,7 +1048,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       const auto res = xa_air_par_rt_compile_one(form, target_s, sigs, fn_lbl_map, data_map, mod, target, fpre);
       const auto opt = al_head(res);
       const auto sst1 = xa_air_m4b_tmpl_align_ak(sst, xa_air_m4b_tmpl_align_kind(opt), mod);
-      const auto nsst = xa_stream_add_fn_ir(opt, int64_t{0}, sst1);
+      const auto nsst = xa_stream_add_fn_ir_fused(opt, int64_t{0}, sst1);
       const auto nsdefs = xa_par_collect_str_defs(opt, al_nth(int64_t{1}, nsst), sdefs);
       const auto nbacc = al_if(al_is_null(bclo_tbl), [&]() { return bacc; }, [&]() { return al_cons(xa_air_rt_fn_bclo_list(al_nth(int64_t{2}, res), bclo_tbl), bacc); });
       return xa_air_par_rt_lower_compile_loop_fpre(
@@ -3504,7 +3504,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   } else {
     return xa_air_stream_irs(
       al_tail(irs),
-      xa_stream_add_fn_ir(al_head(irs), int64_t{4194304}, sst)
+      xa_stream_add_fn_ir_fused(al_head(irs), int64_t{4194304}, sst)
     );
   }
 }
@@ -5580,7 +5580,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       throw std::runtime_error(al_str(al_cat("forbidden raw-byte/align op in USER-MIR: ", flbl)));
     } else {
       const auto pos0 = al_fx_sub(st, vbase);
-      const auto st1 = xa_stream_add_fn_ir(insts, vbase, al_list(pos0, AlMap{}, nullptr));
+      const auto st1 = xa_stream_add_fn_ir_fused(insts, vbase, al_list(pos0, AlMap{}, nullptr));
       const auto end_off = al_nth(int64_t{0}, st1);
       const auto tbl1 = xa_m4b_merge_tbl(al_nth(int64_t{1}, st1), tbl);
       const auto ref_m1 = xa_air_m4b_collect_codeacc_lbls(al_nth(int64_t{2}, st1), ref_m);

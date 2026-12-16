@@ -143,7 +143,7 @@ fn xa_air_compile_fns_tgt_facts_loop(funcs: Val, fn_lbl_map: Val, data_map: Val,
             let ir_list = nth(0, payload);
             let new_cmod = nth(1, payload);
             let opt = xa_peephole_for_mod(ir_list, new_cmod);
-            let nsst = xa_stream_add_fn_ir(opt, 4194304, sst);
+            let nsst = xa_stream_add_fn_ir_fused(opt, 4194304, sst);
             xa_air_compile_fns_tgt_facts_loop(tail(funcs), fn_lbl_map, data_map, new_cmod, fast_ra_p, nsst, target, nogc_fns, nhr_ctx)
         }
     }
@@ -403,7 +403,7 @@ fn xa_air_par_rt_lower_compile_loop_fpre(rforms: Val, target_s: Val, sigs: Val, 
             let res = xa_air_par_rt_compile_one(form, target_s, sigs, fn_lbl_map, data_map, mod_, target, fpre);
             let opt = head(res);
             let sst1 = xa_air_m4b_tmpl_align_ak(sst, xa_air_m4b_tmpl_align_kind(opt), mod_);
-            let nsst = xa_stream_add_fn_ir(opt, 0, sst1);
+            let nsst = xa_stream_add_fn_ir_fused(opt, 0, sst1);
             let nsdefs = xa_par_collect_str_defs(opt, nth(1, nsst), sdefs);
             let nbacc = if bclo_tbl.is_none() {
                 bacc
@@ -1984,7 +1984,7 @@ pub fn xa_air_stream_irs(irs: Val, sst: Val) -> Val {
     if irs.is_none() {
         sst
     } else {
-        xa_air_stream_irs(tail(irs), xa_stream_add_fn_ir(head(irs), 4194304, sst))
+        xa_air_stream_irs(tail(irs), xa_stream_add_fn_ir_fused(head(irs), 4194304, sst))
     }
 }
 
@@ -3600,7 +3600,7 @@ fn xa_m4b_reencode_user_loop(ufns: Val, vbase: Val, tbl: Val, ref_m: Val, acc: V
             panic!("{}", concat("forbidden raw-byte/align op in USER-MIR: ", flbl));
         } else {
             let pos0 = al_wrap((st - vbase));
-            let st1 = xa_stream_add_fn_ir(insts, vbase, vec![pos0, HashMap::new(), None]);
+            let st1 = xa_stream_add_fn_ir_fused(insts, vbase, vec![pos0, HashMap::new(), None]);
             let end_off = nth(0, st1);
             let tbl1 = xa_m4b_merge_tbl(nth(1, st1), tbl);
             let ref_m1 = xa_air_m4b_collect_codeacc_lbls(nth(2, st1), ref_m);

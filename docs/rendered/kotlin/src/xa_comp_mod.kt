@@ -1151,7 +1151,7 @@ fun xaInitParQuotesLoop(quos: Any?, slot: Any?, o2p: Any?, qenv: Any?, csst: Any
         val a1 = xaInitEmitQvalDst(qv, 0L, slot, qenv, null)
         val a2 = Pair(listOf(17L, qlbl, 0L), a1)
         val ir = reverse(a2)
-        val nsst = xaStreamAddFnIrNorm(ir, csst.first, 0L, nth(1L, csst), nth(2L, csst))
+        val nsst = xaStreamAddFnIrNorm(ir, csst.first, 0L, nth(1L, csst), nth(2L, csst), null)
         return xaInitParQuotesLoop(quos.second, slot, o2p, qenv, nsst)
     }
 }
@@ -1216,7 +1216,7 @@ fun xaInitStreamSeqQuotes(quos: Any?, slot: Any?, qenv: Any?, vbase: Any?, sst: 
         val qlbl = xaInitQenvLbl("xq_", ent.first, qenv[3])
         val a1 = xaInitEmitQvalDst(ent.second, 0L, slot, qenv, null)
         val ir = reverse(Pair(listOf(17L, qlbl, 0L), a1))
-        val nsst = xaStreamAddFnIrNorm(ir, sst.first, vbase, nth(1L, sst), nth(2L, sst))
+        val nsst = xaStreamAddFnIrNorm(ir, sst.first, vbase, nth(1L, sst), nth(2L, sst), null)
         return xaInitStreamSeqQuotes(quos.second, slot, qenv, vbase, nsst)
     }
 }
@@ -2439,14 +2439,20 @@ fun xaParStreamFn(insts0: Any?, sst: Any?, sdefs: Any?): Any? {
     val pos = sst.first
     val gtbl = nth(1L, sst)
     val acc = nth(2L, sst)
-    val p1 = xaStreamPass1AlignFn(insts, pos, 0L, null, 0L)
+    val fuseP = xaStreamNoShortBrP(insts)
+    val p1 = xaStreamPass1AlignFn(insts, pos, 0L, null, 0L, fuseP)
     if (p1 == null) {
-        val out = xaStreamAddFnIr(insts, 0L, sst)
-        return Pair(out, xaParCollectStrDefs(insts, nth(1L, out), sdefs))
+        val ninsts = xaNormInsts(insts)
+        val out = xaStreamAddFnIrFused(ninsts, 0L, sst)
+        return Pair(out, xaParCollectStrDefs(ninsts, nth(1L, out), sdefs))
     } else {
         val nlbls = nth(3L, p1)
         if (nlbls == 0L) {
-            return Pair(listOf(p1.first, gtbl, xaStreamFnPass2Loop(insts, pos, gtbl, null, null, acc)), sdefs)
+            return Pair(listOf(
+                p1.first,
+                gtbl,
+                if (fuseP != null) xaStreamFnPass2Loop(insts, pos, gtbl, null, null, acc) else xaStreamFnPass2Unaligned(insts, pos, 0L, gtbl, null, null, acc, null)
+            ), sdefs)
         } else {
             val evts = reverse(nth(2L, p1))
             val usemap = nlbls > 8L
@@ -2462,7 +2468,7 @@ fun xaParStreamFn(insts0: Any?, sst: Any?, sdefs: Any?): Any? {
                 }
             }
             val g1 = nth(1L, lay)
-            val a1 = xaStreamFnPass2Loop(insts, pos, g1, nth(2L, lay), nth(3L, lay), acc)
+            val a1 = if (fuseP != null) xaStreamFnPass2Loop(insts, pos, g1, nth(2L, lay), nth(3L, lay), acc) else xaStreamFnPass2Unaligned(insts, pos, 0L, g1, nth(2L, lay), nth(3L, lay), acc, null)
             return Pair(listOf(lay.first, g1, a1), xaParAddEventDefs(evts, g1, sdefs))
         }
     }

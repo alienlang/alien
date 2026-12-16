@@ -906,7 +906,7 @@ def xa_init_par_quotes_loop(quos, slot, o2p, qenv, csst):
         a1 = xa_init_emit_qval_dst(qv, 0, slot, qenv, None)
         a2 = cons([17, qlbl, 0], a1)
         ir = reverse(a2)
-        nsst = xa_stream_add_fn_ir_norm(ir, head(csst), 0, nth(1, csst), nth(2, csst))
+        nsst = xa_stream_add_fn_ir_norm(ir, head(csst), 0, nth(1, csst), nth(2, csst), None)
         return xa_init_par_quotes_loop(tail(quos), slot, o2p, qenv, nsst)
 
 # `pmap-vec` worker compiling one contiguous weight-balanced quote chunk into packed `(cpos plen pvec rels)` bytes.
@@ -959,7 +959,7 @@ def xa_init_stream_seq_quotes(quos, slot, qenv, vbase, sst):
         qlbl = xa_init_qenv_lbl("xq_", head(ent), al_at(qenv, 3))
         a1 = xa_init_emit_qval_dst(tail(ent), 0, slot, qenv, None)
         ir = reverse(cons([17, qlbl, 0], a1))
-        nsst = xa_stream_add_fn_ir_norm(ir, head(sst), vbase, nth(1, sst), nth(2, sst))
+        nsst = xa_stream_add_fn_ir_norm(ir, head(sst), vbase, nth(1, sst), nth(2, sst), None)
         return xa_init_stream_seq_quotes(tail(quos), slot, qenv, vbase, nsst)
 
 # Build a vector of parallel worker tasks from partitioned chunks and three shared context args.
@@ -1983,14 +1983,27 @@ def xa_par_stream_fn(insts0, sst, sdefs):
     pos = head(sst)
     gtbl = nth(1, sst)
     acc = nth(2, sst)
-    p1 = xa_stream_pass1_align_fn(insts, pos, 0, None, 0)
+    fuse_p = xa_stream_no_short_br_p(insts)
+    p1 = xa_stream_pass1_align_fn(insts, pos, 0, None, 0, fuse_p)
     if (p1 is None):
-        out = xa_stream_add_fn_ir(insts, 0, sst)
-        return cons(out, xa_par_collect_str_defs(insts, nth(1, out), sdefs))
+        ninsts = xa_norm_insts(insts)
+        out = xa_stream_add_fn_ir_fused(ninsts, 0, sst)
+        return cons(out, xa_par_collect_str_defs(ninsts, nth(1, out), sdefs))
     else:
         nlbls = nth(3, p1)
         if al_num_eq(nlbls, 0):
-            return cons([head(p1), gtbl, xa_stream_fn_pass2_loop(insts, pos, gtbl, None, None, acc)], sdefs)
+            return cons(
+                [
+                    head(p1),
+                    gtbl,
+                    (
+                        xa_stream_fn_pass2_loop(insts, pos, gtbl, None, None, acc)
+                        if al_truthy(fuse_p)
+                        else xa_stream_fn_pass2_unaligned(insts, pos, 0, gtbl, None, None, acc, None)
+                    )
+                ],
+                sdefs
+            )
         else:
             evts = reverse(nth(2, p1))
             usemap = al_bool((nlbls > 8))
@@ -2010,7 +2023,11 @@ def xa_par_stream_fn(insts0, sst, sdefs):
                 )(xa_apply_evts_nobr(evts, 0, usemap, gtbl, ltbl))
             )
             g1 = nth(1, lay)
-            a1 = xa_stream_fn_pass2_loop(insts, pos, g1, nth(2, lay), nth(3, lay), acc)
+            a1 = (
+                xa_stream_fn_pass2_loop(insts, pos, g1, nth(2, lay), nth(3, lay), acc)
+                if al_truthy(fuse_p)
+                else xa_stream_fn_pass2_unaligned(insts, pos, 0, g1, nth(2, lay), nth(3, lay), acc, None)
+            )
             return cons([head(lay), g1, a1], xa_par_add_event_defs(evts, g1, sdefs))
 
 # Export only named labels, in reverse definition order matching the worker's original IR walk.

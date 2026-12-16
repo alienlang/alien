@@ -230,7 +230,7 @@ fn xa_acr_c_compile_user_fns_seq(funcs: Val, fn_lbl_map: Val, data_map: Val, cmo
     } else {
         let r = xa_acr_c_compile_one(head(funcs), fn_lbl_map, data_map, cmod, o2_p, preempt_p, target);
         let ir = head(r);
-        xa_acr_c_compile_user_fns_seq(tail(funcs), fn_lbl_map, data_map, tail(r), o2_p, preempt_p, target, xa_stream_add_fn_ir(ir, 4194304, sst), xa_acr_c_max_frame(mf, ir))
+        xa_acr_c_compile_user_fns_seq(tail(funcs), fn_lbl_map, data_map, tail(r), o2_p, preempt_p, target, xa_stream_add_fn_ir_fused(ir, 4194304, sst), xa_acr_c_max_frame(mf, ir))
     }
 }
 

@@ -1724,7 +1724,8 @@ using XaCompPred = std::function<bool(A)>;
       al_head(csst),
       int64_t{0},
       al_nth(int64_t{1}, csst),
-      al_nth(int64_t{2}, csst)
+      al_nth(int64_t{2}, csst),
+      nullptr
     );
     return xa_init_par_quotes_loop(al_tail(quos), slot, o2p, qenv, nsst);
   }
@@ -1818,7 +1819,8 @@ using XaCompPred = std::function<bool(A)>;
       al_head(sst),
       vbase,
       al_nth(int64_t{1}, sst),
-      al_nth(int64_t{2}, sst)
+      al_nth(int64_t{2}, sst),
+      nullptr
     );
     return xa_init_stream_seq_quotes(al_tail(quos), slot, qenv, vbase, nsst);
   }
@@ -3266,17 +3268,34 @@ using XaCompPred = std::function<bool(A)>;
   const auto pos = al_head(sst);
   const auto gtbl = al_nth(int64_t{1}, sst);
   const auto acc = al_nth(int64_t{2}, sst);
-  const auto p1 = xa_stream_pass1_align_fn(insts, pos, int64_t{0}, nullptr, int64_t{0});
+  const auto fuse_p = xa_stream_no_short_br_p(insts);
+  const auto p1 = xa_stream_pass1_align_fn(insts, pos, int64_t{0}, nullptr, int64_t{0}, fuse_p);
   if (al_is_null(p1)) {
-    const auto out = xa_stream_add_fn_ir(insts, int64_t{0}, sst);
-    return al_cons(out, xa_par_collect_str_defs(insts, al_nth(int64_t{1}, out), sdefs));
+    const auto ninsts = xa_norm_insts(insts);
+    const auto out = xa_stream_add_fn_ir_fused(ninsts, int64_t{0}, sst);
+    return al_cons(out, xa_par_collect_str_defs(ninsts, al_nth(int64_t{1}, out), sdefs));
   } else {
     const auto nlbls = al_nth(int64_t{3}, p1);
     if (nlbls == int64_t{0}) {
       return al_cons(al_list(
         al_head(p1),
         gtbl,
-        xa_stream_fn_pass2_loop(insts, pos, gtbl, nullptr, nullptr, acc)
+        [&]() -> AlVal {
+          if (al_truthy(fuse_p)) {
+            return xa_stream_fn_pass2_loop(insts, pos, gtbl, nullptr, nullptr, acc);
+          } else {
+            return xa_stream_fn_pass2_unaligned(
+              insts,
+              pos,
+              int64_t{0},
+              gtbl,
+              nullptr,
+              nullptr,
+              acc,
+              nullptr
+            );
+          }
+        }()
       ), sdefs);
     } else {
       const auto evts = al_reverse(al_nth(int64_t{2}, p1));
@@ -3293,14 +3312,29 @@ using XaCompPred = std::function<bool(A)>;
         }
       }();
       const auto g1 = al_nth(int64_t{1}, lay);
-      const auto a1 = xa_stream_fn_pass2_loop(
-        insts,
-        pos,
-        g1,
-        al_nth(int64_t{2}, lay),
-        al_nth(int64_t{3}, lay),
-        acc
-      );
+      const auto a1 = [&]() -> AlVal {
+        if (al_truthy(fuse_p)) {
+          return xa_stream_fn_pass2_loop(
+            insts,
+            pos,
+            g1,
+            al_nth(int64_t{2}, lay),
+            al_nth(int64_t{3}, lay),
+            acc
+          );
+        } else {
+          return xa_stream_fn_pass2_unaligned(
+            insts,
+            pos,
+            int64_t{0},
+            g1,
+            al_nth(int64_t{2}, lay),
+            al_nth(int64_t{3}, lay),
+            acc,
+            nullptr
+          );
+        }
+      }();
       return al_cons(al_list(al_head(lay), g1, a1), xa_par_add_event_defs(evts, g1, sdefs));
     }
   }

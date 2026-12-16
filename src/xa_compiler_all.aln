@@ -4413,14 +4413,28 @@
              (dstac (if (pairp info) (cdr info) (fxand info 1048575))))
         (xa-rel8-span-p dstp pos (fx- dstac acnt) near-size)))))
 
+;; True when `insts` contains no explicit short-branch opcodes `6` (`jcc-s`) or `8` (`jmp-s`),
+;; so fusing `(1 4 5) (19 5)` into 1-byte `leave` cannot shift an explicit short branch across an alignment directive.
+(def xa-stream-no-short-br-p (insts)
+  (cond
+    ((null insts) t)
+    ((let ((op (car (car insts)))) (or (equal op 6) (equal op 8))) nil)
+    (t (xa-stream-no-short-br-p (cdr insts)))))
+
 ;; Fused pass-1 scan over one function's numeric IR. The public cursor is a byte run since the last event;
 ;; the inner loop keeps the run's origin fixed and only computes its length when it records an event.
-(def xa-stream-pass1-align-fn (insts pos run evts meta)
-  (xa-stream-pass1-align-cursor insts pos (fx- pos run) evts meta))
+(def xa-stream-pass1-align-fn (insts pos run evts meta fuse-p)
+  (xa-stream-pass1-align-cursor insts pos (fx- pos run) evts meta fuse-p))
+
+;; True when `ins` is `(1 4 5)` (`mov rsp, rbp`) immediately followed by `(19 5)` (`pop rbp`),
+;; which encodes identically as 1-byte `leave` (`0xC9`) on System V x86-64 ELF64 (saving 3 B).
+(def- xa-stream-leave-pair-p (ins rest)
+  (and (fx= (car (cdr ins)) 4) (fx= (car (cdr (cdr ins))) 5)
+       (pairp rest) (pairp (car rest)) (equal (car (car rest)) 19) (equal (car (cdr (car rest))) 5)))
 
 ;; Sizes instructions and records compact label, branch and alignment events. `meta` packs
 ;; hasbr|acnt<<1|nlbls<<21. Returns nil if symbolic opcodes require normalization.
-(def- xa-stream-pass1-align-cursor (insts pos origin evts meta)
+(def- xa-stream-pass1-align-cursor (insts pos origin evts meta fuse-p)
   (if (null insts)
     (list pos (fx- pos origin) evts (fxshr meta 21) (not (fx= (fxand meta 1) 0)))
     (let* ((ins (car insts))
@@ -4432,8 +4446,12 @@
          (let* ((lbl (car (cdr ins)))
                 (pa (xa-pack-pos-acnt pos (fxand (fxshr meta 1) 1048575))))
            (xa-stream-pass1-align-cursor rest pos pos
-             (cons (cons (fxshl (fx- pos origin) 6) (cons pa lbl)) evts) (fx+ meta 2097152))))
-        ((1 22 23 24 25 26 27 28 29 30) (xa-stream-pass1-align-cursor rest (fx+ pos 3) origin evts meta))
+             (cons (cons (fxshl (fx- pos origin) 6) (cons pa lbl)) evts) (fx+ meta 2097152) fuse-p)))
+        (1
+         (if (and fuse-p (xa-stream-leave-pair-p ins rest))
+           (xa-stream-pass1-align-cursor (cdr rest) (fx+ pos 1) origin evts meta fuse-p)
+           (xa-stream-pass1-align-cursor rest (fx+ pos 3) origin evts meta fuse-p)))
+        ((22 23 24 25 26 27 28 29 30) (xa-stream-pass1-align-cursor rest (fx+ pos 3) origin evts meta fuse-p))
         ((2 14)
          (let* ((t1 (cdr ins)) (t2 (cdr t1)) (bl (fxand (car t2) 7)) (disp (car (cdr t2)))
                 (sib (if (fx= bl 4) 1 0))
@@ -4441,7 +4459,7 @@
                       ((and (fx= disp 0) (not (fx= bl 5))) (fx+ 3 sib))
                       ((and (fx>= disp -128) (fx<= disp 127)) (fx+ 4 sib))
                       (t (fx+ 7 sib)))))
-           (xa-stream-pass1-align-cursor rest (fx+ pos sz) origin evts meta)))
+           (xa-stream-pass1-align-cursor rest (fx+ pos sz) origin evts meta fuse-p)))
         ((3 39)
          (let* ((t1 (cdr ins)) (bl (fxand (car t1) 7)) (disp (car (cdr t1)))
                 (sib (if (fx= bl 4) 1 0))
@@ -4449,49 +4467,49 @@
                       ((and (fx= disp 0) (not (fx= bl 5))) (fx+ 3 sib))
                       ((and (fx>= disp -128) (fx<= disp 127)) (fx+ 4 sib))
                       (t (fx+ 7 sib)))))
-           (xa-stream-pass1-align-cursor rest (fx+ pos sz) origin evts meta)))
+           (xa-stream-pass1-align-cursor rest (fx+ pos sz) origin evts meta fuse-p)))
         (4
          (let* ((t1 (cdr ins)) (sz (xa-movri-size (car t1) (car (cdr t1)))))
-           (xa-stream-pass1-align-cursor rest (fx+ pos sz) origin evts meta)))
+           (xa-stream-pass1-align-cursor rest (fx+ pos sz) origin evts meta fuse-p)))
         (5
          (let* ((lbl (car (cdr (cdr ins))))
                 (pa (xa-pack-pos-acnt pos (fxand (fxshr meta 1) 1048575)))
                 (next (fx+ pos 6)))
            (xa-stream-pass1-align-cursor rest next next
-             (cons (cons (fxor (fxshl (fx- pos origin) 6) 5) (cons pa lbl)) evts) (fxor meta 1))))
-        ((6 8) (xa-stream-pass1-align-cursor rest (fx+ pos 2) origin evts meta))
+             (cons (cons (fxor (fxshl (fx- pos origin) 6) 5) (cons pa lbl)) evts) (fxor meta 1) fuse-p)))
+        ((6 8) (xa-stream-pass1-align-cursor rest (fx+ pos 2) origin evts meta fuse-p))
         (7
          (let* ((lbl (car (cdr ins)))
                 (pa (xa-pack-pos-acnt pos (fxand (fxshr meta 1) 1048575)))
                 (next (fx+ pos 5)))
            (xa-stream-pass1-align-cursor rest next next
-             (cons (cons (fxor (fxshl (fx- pos origin) 6) 7) (cons pa lbl)) evts) (fxor meta 1))))
-        (9 (xa-stream-pass1-align-cursor rest (fx+ pos 5) origin evts meta))
+             (cons (cons (fxor (fxshl (fx- pos origin) 6) 7) (cons pa lbl)) evts) (fxor meta 1) fuse-p)))
+        (9 (xa-stream-pass1-align-cursor rest (fx+ pos 5) origin evts meta fuse-p))
         ((10 11 12 31 32 33 266)
          (let* ((args (cdr ins)) (sz (if (fx= op 266) (xa-add32ri-size (car args) (cadr args)) (xa-aluri-size (car args) (cadr args)))))
-           (xa-stream-pass1-align-cursor rest (fx+ pos sz) origin evts meta)))
+           (xa-stream-pass1-align-cursor rest (fx+ pos sz) origin evts meta fuse-p)))
         (13
          (let* ((t1 (cdr ins)) (sz (xa-testri-size (car t1) (car (cdr t1)))))
-           (xa-stream-pass1-align-cursor rest (fx+ pos sz) origin evts meta)))
-        ((15 16 17) (xa-stream-pass1-align-cursor rest (fx+ pos 7) origin evts meta))
+           (xa-stream-pass1-align-cursor rest (fx+ pos sz) origin evts meta fuse-p)))
+        ((15 16 17) (xa-stream-pass1-align-cursor rest (fx+ pos 7) origin evts meta fuse-p))
         ((18 19)
          (let ((sz (if (fx>= (car (cdr ins)) 8) 2 1)))
-           (xa-stream-pass1-align-cursor rest (fx+ pos sz) origin evts meta)))
-        (21 (xa-stream-pass1-align-cursor rest (fx+ pos 1) origin evts meta))
-        ((34 35 36) (xa-stream-pass1-align-cursor rest (fx+ pos (xa-shiftri-size (nth 2 ins))) origin evts meta))
-        (37 (xa-stream-pass1-align-cursor rest (fx+ pos 4) origin evts meta))
+           (xa-stream-pass1-align-cursor rest (fx+ pos sz) origin evts meta fuse-p)))
+        (21 (xa-stream-pass1-align-cursor rest (fx+ pos 1) origin evts meta fuse-p))
+        ((34 35 36) (xa-stream-pass1-align-cursor rest (fx+ pos (xa-shiftri-size (nth 2 ins))) origin evts meta fuse-p))
+        (37 (xa-stream-pass1-align-cursor rest (fx+ pos 4) origin evts meta fuse-p))
         ((50 51)
          (let ((next (fx+ pos (if (fx= op 51) (xa-align16-pad pos) (xa-align8-pad pos)))))
            (xa-stream-pass1-align-cursor rest next next
-             (cons (fxor (fxshl (fx- pos origin) 6) op) evts) (fx+ meta 2))))
+             (cons (fxor (fxshl (fx- pos origin) 6) op) evts) (fx+ meta 2) fuse-p)))
         (else
          (cond
            ;; Unrelaxed align32 (191) / align64 (267) record event codes 31 / 63 with 3 / 5 directives of slack.
-           ((and (or (fx= op 191) (fx= op 267)) (null (cdr ins)))
+           ((and (numberp op) (or (fx= op 191) (fx= op 267)) (null (cdr ins)))
             (let* ((m (if (fx= op 267) 63 31)) (next (fx+ pos (fxand (fx- 0 pos) m))))
               (xa-stream-pass1-align-cursor rest next next
-                (cons (fxor (fxshl (fx- pos origin) 6) m) evts) (fx+ meta (if (fx= op 267) 10 6)))))
-           ((numberp op) (xa-stream-pass1-align-cursor rest (fx+ pos (xa-inst-size ins pos)) origin evts meta))
+                (cons (fxor (fxshl (fx- pos origin) 6) m) evts) (fx+ meta (if (fx= op 267) 10 6)) fuse-p)))
+           ((numberp op) (xa-stream-pass1-align-cursor rest (fx+ pos (xa-inst-size ins pos)) origin evts meta fuse-p))
            (t nil)))))))
 
 ;; Populates a hash map of label -> packed `(pos, acnt)` from compact pass-1 events for branch-relaxation lookup (>8 labels).
@@ -4601,9 +4619,11 @@
       (case op
         (0 (xa-stream-fn-pass2-loop rest va gtbl ltbl brflags acc))
         (1
-         (let ((fields (cdr ins)))
-           (xa-stream-fn-pass2-loop rest (fx+ va 3) gtbl ltbl brflags
-             (cons (xa-enc-rr-word 137 (car fields) (car (cdr fields))) acc))))
+         (if (xa-stream-leave-pair-p ins rest)
+           (xa-stream-fn-pass2-loop (cdr rest) (fx+ va 1) gtbl ltbl brflags (cons 72057594037928137 acc))
+           (let ((fields (cdr ins)))
+             (xa-stream-fn-pass2-loop rest (fx+ va 3) gtbl ltbl brflags
+               (cons (xa-enc-rr-word 137 (car fields) (car (cdr fields))) acc)))))
         ((2 14)
          (let* ((t1 (cdr ins)) (t2 (cdr t1))
                 (r (car t1)) (base (car t2)) (disp (car (cdr t2)))
@@ -4737,91 +4757,71 @@
                 (nacc (xa-stream-fn-enc-inst ins va gtbl ltbl acc)))
            (xa-stream-fn-pass2-loop rest (fx+ va sz) gtbl ltbl brflags nacc)))))))
 
-;; Fallback pass-2 loop for rare unaligned `vbase` values where `align8`/`align16` padding depends on `pos` rather than `vbase + pos`.
-(def xa-stream-fn-pass2-unaligned (insts pos vbase gtbl ltbl brflags acc)
-  (if (null insts)
-    acc
-    (let* ((ins (car insts))
-           (rest (cdr insts))
-           (op (car ins))
-           (va (fx+ vbase pos)))
+;; Fallback pass-2 loop for rare unaligned `vbase` values or functions with explicit short branches (`fuse-p = nil`).
+(def xa-stream-fn-pass2-unaligned (insts pos vbase gtbl ltbl brflags acc fuse-p)
+  (if (null insts) acc
+    (let* ((ins (car insts)) (rest (cdr insts)) (op (car ins)) (va (fx+ vbase pos)))
       (case op
+        (1 (if (and fuse-p (xa-stream-leave-pair-p ins rest))
+             (xa-stream-fn-pass2-unaligned (cdr rest) (fx+ pos 1) vbase gtbl ltbl brflags (cons 72057594037928137 acc) fuse-p)
+             (let ((fields (cdr ins)))
+               (xa-stream-fn-pass2-unaligned rest (fx+ pos 3) vbase gtbl ltbl brflags (cons (xa-enc-rr-word 137 (car fields) (car (cdr fields))) acc) fuse-p))))
         (50 (let ((pad (xa-align8-pad pos)))
-              (xa-stream-fn-pass2-unaligned rest (fx+ pos pad) vbase gtbl ltbl brflags (xa-push-zeros-raw pad acc))))
+              (xa-stream-fn-pass2-unaligned rest (fx+ pos pad) vbase gtbl ltbl brflags (xa-push-zeros-raw pad acc) fuse-p)))
         ((51 191 267)
          (let ((pad (if (fx= op 51) (xa-align16-pad pos) (xa-align-op-pad ins pos (if (fx= op 267) 63 31)))))
-           (xa-stream-fn-pass2-unaligned rest (fx+ pos pad) vbase gtbl ltbl brflags (xa-push-nops-raw pad acc))))
-        (5
-         (let* ((t1 (cdr ins)) (cc (car t1)) (lbl (car (cdr t1)))
-                (issh (and (pairp brflags) (car brflags)))
-                (nbr (if (pairp brflags) (cdr brflags) nil)))
-           (if issh
-             (xa-stream-fn-pass2-unaligned rest (fx+ pos 2) vbase gtbl ltbl nbr (xa-enc-jccs-raw cc lbl va (if (numberp lbl) ltbl gtbl) acc))
-             (xa-stream-fn-pass2-unaligned rest (fx+ pos 6) vbase gtbl ltbl nbr (xa-stream-enc-jcc cc lbl va (if (numberp lbl) ltbl gtbl) acc)))))
-        (7
-         (let* ((lbl (car (cdr ins)))
-                (issh (and (pairp brflags) (car brflags)))
-                (nbr (if (pairp brflags) (cdr brflags) nil)))
-           (if issh
-             (xa-stream-fn-pass2-unaligned rest (fx+ pos 2) vbase gtbl ltbl nbr (xa-enc-jmps-raw-to lbl va (if (numberp lbl) ltbl gtbl) acc))
-             (xa-stream-fn-pass2-unaligned rest (fx+ pos 5) vbase gtbl ltbl nbr (xa-stream-enc-rel5 233 lbl va (if (numberp lbl) ltbl gtbl) acc)))))
-        (else
-         (let* ((sz (xa-inst-size ins pos))
-                (nacc (xa-stream-fn-enc-inst ins va gtbl ltbl acc)))
-           (xa-stream-fn-pass2-unaligned rest (fx+ pos sz) vbase gtbl ltbl brflags nacc)))))))
+           (xa-stream-fn-pass2-unaligned rest (fx+ pos pad) vbase gtbl ltbl brflags (xa-push-nops-raw pad acc) fuse-p)))
+        (5 (let* ((t1 (cdr ins)) (cc (car t1)) (lbl (car (cdr t1))) (issh (and (pairp brflags) (car brflags))) (nbr (if (pairp brflags) (cdr brflags) nil)))
+             (if issh (xa-stream-fn-pass2-unaligned rest (fx+ pos 2) vbase gtbl ltbl nbr (xa-enc-jccs-raw cc lbl va (if (numberp lbl) ltbl gtbl) acc) fuse-p)
+               (xa-stream-fn-pass2-unaligned rest (fx+ pos 6) vbase gtbl ltbl nbr (xa-stream-enc-jcc cc lbl va (if (numberp lbl) ltbl gtbl) acc) fuse-p))))
+        (7 (let* ((lbl (car (cdr ins))) (issh (and (pairp brflags) (car brflags))) (nbr (if (pairp brflags) (cdr brflags) nil)))
+             (if issh (xa-stream-fn-pass2-unaligned rest (fx+ pos 2) vbase gtbl ltbl nbr (xa-enc-jmps-raw-to lbl va (if (numberp lbl) ltbl gtbl) acc) fuse-p)
+               (xa-stream-fn-pass2-unaligned rest (fx+ pos 5) vbase gtbl ltbl nbr (xa-stream-enc-rel5 233 lbl va (if (numberp lbl) ltbl gtbl) acc) fuse-p))))
+        (else (let* ((sz (xa-inst-size ins pos)) (nacc (xa-stream-fn-enc-inst ins va gtbl ltbl acc)))
+                (xa-stream-fn-pass2-unaligned rest (fx+ pos sz) vbase gtbl ltbl brflags nacc fuse-p)))))))
 
 ;; Return the required base-alignment mask (`15`, `31`, or `63`) for `insts` to use the vaddr-aligned pass-2 fast path.
 (def xa-align-req-mask (insts (m i64)) -> i64
   (if (null insts) m
     (let ((op (car (car insts))))
-      (cond ((fx= op 267) 63)
-            ((fx= op 191) (xa-align-req-mask (cdr insts) 31))
-            (t (xa-align-req-mask (cdr insts) m))))))
+      (cond ((fx= op 267) 63) ((fx= op 191) (xa-align-req-mask (cdr insts) 31)) (t (xa-align-req-mask (cdr insts) m))))))
 
-;; Dispatch pass-2 encoding to the aligned fast path (when `vbase` satisfies `xa-align-req-mask`) or unaligned fallback.
-(def- xa-stream-fn-pass2 (insts pos vbase gtbl ltbl brflags acc)
-  (if (or (fx= (fxand vbase 63) 0) (fx= (fxand vbase (xa-align-req-mask insts 15)) 0))
+;; Dispatch pass-2 encoding to the aligned fast path (when `fuse-p` and `vbase` satisfies `xa-align-req-mask`) or fallback.
+(def- xa-stream-fn-pass2 (insts pos vbase gtbl ltbl brflags acc fuse-p)
+  (if (and fuse-p (or (fx= (fxand vbase 63) 0) (fx= (fxand vbase (xa-align-req-mask insts 15)) 0)))
     (xa-stream-fn-pass2-loop insts (fx+ vbase pos) gtbl ltbl brflags acc)
-    (xa-stream-fn-pass2-unaligned insts pos vbase gtbl ltbl brflags acc)))
+    (xa-stream-fn-pass2-unaligned insts pos vbase gtbl ltbl brflags acc fuse-p)))
 
 ;; Per-function streaming assembler: runs pass-1 sizing (normalizing symbolic IR on demand), applies fast-path
-;; or relaxed label layout, and encodes pass-2 bytes.
-(def xa-stream-add-fn-ir-norm (ninsts pos vbase gtbl acc)
-  (let ((p1 (xa-stream-pass1-align-fn ninsts pos 0 nil 0)))
+;; or relaxed label layout, and encodes pass-2 bytes. `fuse-p` enables 1-byte `leave` fusion for compiler-generated streams.
+(def xa-stream-add-fn-ir-norm (ninsts pos vbase gtbl acc fuse-p)
+  (let ((p1 (xa-stream-pass1-align-fn ninsts pos 0 nil 0 fuse-p)))
     (if (null p1)
-      (xa-stream-add-fn-ir-norm (xa-norm-insts-loop ninsts nil) pos vbase gtbl acc)
-      (let ((endpos (nth 0 p1))
-            (tailrun (nth 1 p1))
-            (evts (nth 2 p1))
-            (nlbls (nth 3 p1))
-            (hasbr (nth 4 p1)))
+      (xa-stream-add-fn-ir-norm (xa-norm-insts-loop ninsts nil) pos vbase gtbl acc fuse-p)
+      (let ((endpos (nth 0 p1)) (tailrun (nth 1 p1)) (evts (nth 2 p1)) (nlbls (nth 3 p1)) (hasbr (nth 4 p1)))
         (cond
-          ((fx= nlbls 0)
-           (list endpos gtbl (xa-stream-fn-pass2 ninsts pos vbase gtbl nil nil acc)))
+          ((fx= nlbls 0) (list endpos gtbl (xa-stream-fn-pass2 ninsts pos vbase gtbl nil nil acc fuse-p)))
           ((null hasbr)
-           (let* ((fevts (reverse evts))
-                  (usemap (fx> nlbls 8))
+           (let* ((fevts (reverse evts)) (usemap (fx> nlbls 8))
                   (tp (xa-apply-evts-nobr fevts vbase usemap gtbl (if usemap (map) nil)))
-                  (gtbl1 (car tp))
-                  (ltbl1 (cdr tp))
-                  (nacc (xa-stream-fn-pass2 ninsts pos vbase gtbl1 ltbl1 nil acc)))
-             (list endpos gtbl1 nacc)))
+                  (gtbl1 (car tp)) (ltbl1 (cdr tp)))
+             (list endpos gtbl1 (xa-stream-fn-pass2 ninsts pos vbase gtbl1 ltbl1 nil acc fuse-p))))
           (t
-           (let* ((fevts (reverse evts))
-                  (usemap (fx> nlbls 8))
+           (let* ((fevts (reverse evts)) (usemap (fx> nlbls 8))
                   (tbla (if usemap (xa-build-tbla-map fevts (map)) (xa-build-tbla-alist fevts nil)))
                   (rel (xa-relax-fn-events fevts pos vbase tbla usemap gtbl (if usemap (map) nil) nil))
-                  (newpos (fx+ (car rel) tailrun))
-                  (gtbl1 (nth 1 rel))
-                  (ltbl1 (nth 2 rel))
-                  (brflags (nth 3 rel))
-                  (nacc (xa-stream-fn-pass2 ninsts pos vbase gtbl1 ltbl1 brflags acc)))
-             (list newpos gtbl1 nacc))))))))
+                  (newpos (fx+ (car rel) tailrun)) (gtbl1 (nth 1 rel)))
+             (list newpos gtbl1 (xa-stream-fn-pass2 ninsts pos vbase gtbl1 (nth 2 rel) (nth 3 rel) acc fuse-p)))))))))
 
 ;; Relax and stream-encode one function's IR without polluting the global label table with numeric local labels.
 (def xa-stream-add-fn-ir (insts vbase sst)
   (xa-stream-add-fn-ir-norm (xa-x64-compact-tc-stores (xa-norm-insts insts))
-    (car sst) vbase (nth 1 sst) (nth 2 sst)))
+    (car sst) vbase (nth 1 sst) (nth 2 sst) nil))
+
+;; Stream-encode compiler-generated AIR->x64 IR, enabling 1-byte `leave` fusion when no explicit short branches appear.
+(def xa-stream-add-fn-ir-fused (insts vbase sst)
+  (let ((ninsts (xa-x64-compact-tc-stores (xa-norm-insts insts))))
+    (xa-stream-add-fn-ir-norm ninsts (car sst) vbase (nth 1 sst) (nth 2 sst) (xa-stream-no-short-br-p ninsts))))
 
 ;; Resolves reversed XAO chunk relocations against the final label table into an `i64-vec` of
 ;; `(fwd-idx, packed-rel32)` patches, failing on unknown labels or `i32` overflow.
@@ -436990,7 +436990,7 @@ AJ U2 ^ !AJ0 #SA
            (a1 (xa-init-emit-qval-dst qv 0 slot qenv nil))
            (a2 (cons (list 17 qlbl 0) a1))
            (ir (reverse a2))
-           (nsst (xa-stream-add-fn-ir-norm ir (car csst) 0 (nth 1 csst) (nth 2 csst))))
+           (nsst (xa-stream-add-fn-ir-norm ir (car csst) 0 (nth 1 csst) (nth 2 csst) nil)))
       (xa-init-par-quotes-loop (cdr quos) slot o2p qenv nsst))))
 
 ;; `pmap-vec` worker compiling one contiguous weight-balanced quote chunk into packed `(cpos plen pvec rels)` bytes.
@@ -437041,7 +437041,7 @@ AJ U2 ^ !AJ0 #SA
            (qlbl (xa-init-qenv-lbl "xq_" (car ent) (at qenv 3)))
            (a1 (xa-init-emit-qval-dst (cdr ent) 0 slot qenv nil))
            (ir (reverse (cons (list 17 qlbl 0) a1)))
-           (nsst (xa-stream-add-fn-ir-norm ir (car sst) vbase (nth 1 sst) (nth 2 sst))))
+           (nsst (xa-stream-add-fn-ir-norm ir (car sst) vbase (nth 1 sst) (nth 2 sst) nil)))
       (xa-init-stream-seq-quotes (cdr quos) slot qenv vbase nsst))))
 
 ;; Build a vector of parallel worker tasks from partitioned chunks and three shared context args.
@@ -437841,13 +437841,16 @@ AJ U2 ^ !AJ0 #SA
   (let* ((insts (xa-x64-compact-tc-stores insts0)) (pos (car sst))
          (gtbl (nth 1 sst))
          (acc (nth 2 sst))
-         (p1 (xa-stream-pass1-align-fn insts pos 0 nil 0)))
+         (fuse-p (xa-stream-no-short-br-p insts))
+         (p1 (xa-stream-pass1-align-fn insts pos 0 nil 0 fuse-p)))
     (if (null p1)
-      (let ((out (xa-stream-add-fn-ir insts 0 sst)))
-        (cons out (xa-par-collect-str-defs insts (nth 1 out) sdefs)))
+      (let* ((ninsts (xa-norm-insts insts))
+             (out (xa-stream-add-fn-ir-fused ninsts 0 sst)))
+        (cons out (xa-par-collect-str-defs ninsts (nth 1 out) sdefs)))
       (let ((nlbls (nth 3 p1)))
         (if (fx= nlbls 0)
-          (cons (list (car p1) gtbl (xa-stream-fn-pass2-loop insts pos gtbl nil nil acc)) sdefs)
+          (cons (list (car p1) gtbl (if fuse-p (xa-stream-fn-pass2-loop insts pos gtbl nil nil acc)
+                                      (xa-stream-fn-pass2-unaligned insts pos 0 gtbl nil nil acc nil))) sdefs)
           (let* ((evts (reverse (nth 2 p1)))
                  (usemap (fx> nlbls 8))
                  (ltbl (if usemap (map) nil))
@@ -437858,7 +437861,8 @@ AJ U2 ^ !AJ0 #SA
                         (let ((tp (xa-apply-evts-nobr evts 0 usemap gtbl ltbl)))
                           (list (car p1) (car tp) (cdr tp) nil))))
                  (g1 (nth 1 lay))
-                 (a1 (xa-stream-fn-pass2-loop insts pos g1 (nth 2 lay) (nth 3 lay) acc)))
+                 (a1 (if fuse-p (xa-stream-fn-pass2-loop insts pos g1 (nth 2 lay) (nth 3 lay) acc)
+                       (xa-stream-fn-pass2-unaligned insts pos 0 g1 (nth 2 lay) (nth 3 lay) acc nil))))
             (cons (list (car lay) g1 a1) (xa-par-add-event-defs evts g1 sdefs))))))))
 
 ;; Export only named labels, in reverse definition order matching the worker's original IR walk.
@@ -451109,7 +451113,7 @@ AJ U2 ^ !AJ0 #SA
                (ir-list (nth 0 payload))
                (new-cmod (nth 1 payload))
                (opt (xa-peephole-for-mod ir-list new-cmod))
-               (nsst (xa-stream-add-fn-ir opt 4194304 sst)))
+               (nsst (xa-stream-add-fn-ir-fused opt 4194304 sst)))
           (xa-air-compile-fns-tgt-facts-loop (cdr funcs) fn-lbl-map data-map new-cmod fast-ra-p nsst target nogc-fns nhr-ctx))))))
 
 ;; Sequentially compile AIR-L functions through the x86-64 AIR backend, peephole-optimize, and stream into `sst`.
@@ -451266,7 +451270,7 @@ AJ U2 ^ !AJ0 #SA
         (let* ((res (xa-air-par-rt-compile-one form target-s sigs fn-lbl-map data-map mod target fpre))
                (opt (car res))
                (sst1 (xa-air-m4b-tmpl-align-ak sst (xa-air-m4b-tmpl-align-kind opt) mod))
-               (nsst (xa-stream-add-fn-ir opt 0 sst1))
+               (nsst (xa-stream-add-fn-ir-fused opt 0 sst1))
                (nsdefs (xa-par-collect-str-defs opt (nth 1 nsst) sdefs))
                (nbacc (if (null bclo-tbl) bacc (cons (xa-air-rt-fn-bclo-list (nth 2 res) bclo-tbl) bacc))))
           (xa-air-par-rt-lower-compile-loop-fpre (cdr rforms) target-s sigs bclo-tbl fn-lbl-map data-map
@@ -452108,7 +452112,7 @@ AJ U2 ^ !AJ0 #SA
 (def xa-air-stream-irs (irs sst)
   (if (null irs)
     sst
-    (xa-air-stream-irs (cdr irs) (xa-stream-add-fn-ir (car irs) 4194304 sst))))
+    (xa-air-stream-irs (cdr irs) (xa-stream-add-fn-ir-fused (car irs) 4194304 sst))))
 
 ;; Merge a fused worker chunk's interned symbols, strings, bigints, quotes, and cold/data items into `mod`.
 (def xa-air-merge-chunk-cmod (cres mod)
@@ -453199,7 +453203,7 @@ AJ U2 ^ !AJ0 #SA
         ((not (xa-m4b-user-ir-safe-p insts)) (error (cat "forbidden raw-byte/align op in USER-MIR: " flbl)))
         (t
          (let* ((pos0 (fx- st vbase))
-                (st1 (xa-stream-add-fn-ir insts vbase (list pos0 (map) nil)))
+                (st1 (xa-stream-add-fn-ir-fused insts vbase (list pos0 (map) nil)))
                 (end-off (nth 0 st1))
                 (tbl1 (xa-m4b-merge-tbl (nth 1 st1) tbl))
                 (ref-m1 (xa-air-m4b-collect-codeacc-lbls (nth 2 st1) ref-m))
@@ -514548,7 +514552,7 @@ AJ U2 ^ !AJ0 #SA
     (let* ((r (xa-acr-c-compile-one (car funcs) fn-lbl-map data-map cmod o2-p preempt-p target))
            (ir (car r)))
       (xa-acr-c-compile-user-fns-seq (cdr funcs) fn-lbl-map data-map (cdr r) o2-p preempt-p target
-        (xa-stream-add-fn-ir ir 4194304 sst) (xa-acr-c-max-frame mf ir)))))
+        (xa-stream-add-fn-ir-fused ir 4194304 sst) (xa-acr-c-max-frame mf ir)))))
 
 ;; Compile, verify post-RA CFG, and stream one parallel worker's chunk of ACR user functions.
 (def- xa-acr-c-par-compile-user-loop (funcs fn-lbl-map data-map mod o2-p preempt-p target sst sdefs mf)
