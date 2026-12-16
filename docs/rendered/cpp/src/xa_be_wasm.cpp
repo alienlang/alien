@@ -1057,13 +1057,14 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_be_wasm_intrinsic_sigs(auto m) {
   [[maybe_unused]] const auto _x_th_1 = m;
   [[maybe_unused]] const auto _x_th_2 = xa_sb_put("rt_wasm_memory_size", al_list("i64"), _x_th_1);
-  [[maybe_unused]] const auto _x_th_3 = xa_sb_put("rt_wasm_memory_grow", al_list("i64"), _x_th_2);
-  [[maybe_unused]] const auto _x_th_4 = xa_sb_put("rt_wasm_host_write", al_list("i64"), _x_th_3);
-  [[maybe_unused]] const auto _x_th_5 = xa_sb_put("rt_wasm_host_read", al_list("i64"), _x_th_4);
-  [[maybe_unused]] const auto _x_th_6 = xa_sb_put("rt_wasm_host_exit", nullptr, _x_th_5);
-  [[maybe_unused]] const auto _x_th_7 = xa_sb_put("rt_wasm_clock_ns", al_list("i64"), _x_th_6);
-  [[maybe_unused]] const auto _x_th_8 = xa_sb_put("rt_wasm_wall_ns", al_list("i64"), _x_th_7);
-  return xa_sb_put("rt_wasm_stack_trap", nullptr, _x_th_8);
+  [[maybe_unused]] const auto _x_th_3 = xa_sb_put("rt_wasm_shadow_avail", al_list("i64"), _x_th_2);
+  [[maybe_unused]] const auto _x_th_4 = xa_sb_put("rt_wasm_memory_grow", al_list("i64"), _x_th_3);
+  [[maybe_unused]] const auto _x_th_5 = xa_sb_put("rt_wasm_host_write", al_list("i64"), _x_th_4);
+  [[maybe_unused]] const auto _x_th_6 = xa_sb_put("rt_wasm_host_read", al_list("i64"), _x_th_5);
+  [[maybe_unused]] const auto _x_th_7 = xa_sb_put("rt_wasm_host_exit", nullptr, _x_th_6);
+  [[maybe_unused]] const auto _x_th_8 = xa_sb_put("rt_wasm_clock_ns", al_list("i64"), _x_th_7);
+  [[maybe_unused]] const auto _x_th_9 = xa_sb_put("rt_wasm_wall_ns", al_list("i64"), _x_th_8);
+  return xa_sb_put("rt_wasm_stack_trap", nullptr, _x_th_9);
 }
 
 /// Wasm emulation of the Linux syscalls the portable runtime issues, plus fail-closed reporting helpers.
@@ -3535,7 +3536,7 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_be_wasm_stub_specs() {
   return xa_append_fast(
     xa_be_wasm_compact_specs(),
-    xa_be_wasm_parse_stubs_str("rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- ")
+    xa_be_wasm_parse_stubs_str("rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- rt_wasm_shadow_avail:-:6 ")
   );
 }
 
@@ -3979,6 +3980,24 @@ inline std::string al_string_downcase(std::string s) {
       )
     )),
     "rt_wasm_leaf_cold"(al_list(nullptr, xa_be_wasm_leaf_cold_body(mc))),
+    "rt_wasm_shadow_avail"([&]() -> AlVal {
+      const auto soft = xa_be_wasm_shadow_soft_mc(mc);
+      return al_list(
+        al_list(int64_t{126}),
+        xa_be_wasm_asm(
+          nullptr,
+          gget(xa_be_wasm_g_ssp()),
+          ltee(int64_t{0}),
+          i64(soft),
+          op(int64_t{125}),
+          i64(int64_t{0}),
+          lget(int64_t{0}),
+          i64(soft),
+          op(int64_t{86}),
+          select()
+        )
+      );
+    }()),
     else_(xa_be_wasm_compact_stub_body(nm, mc))
   );
 }

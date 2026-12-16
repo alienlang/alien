@@ -1649,6 +1649,47 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
 [[nodiscard]] AlVal xa_air_rt_w1d_modexp_entry_routines() {
   return sexp(sexp(
     al_sym("routine"),
+    "rt_w1d_crypto_stk_chk",
+    sexp(sexp(al_sym("need"), al_sym("i64"))),
+    al_sym("->"),
+    nullptr,
+    sexp(al_sym("attrs"), al_sym("noguard")),
+    sexp(
+      al_sym("impl"),
+      sexp(
+        al_sym("wasm32"),
+        sexp(
+          al_sym("if"),
+          sexp(al_sym("u<="), sexp(al_sym("call"), "rt_wasm_shadow_avail"), al_sym("need")),
+          sexp(al_sym("call-void"), "rt_sb_stack_err")
+        )
+      ),
+      sexp(
+        al_sym("portable"),
+        sexp(
+          al_sym("let"),
+          sexp(
+            sexp(al_sym("slim"), al_sym("i64"), sexp(al_sym("tc-load"), al_sym("stack-limit"))),
+            sexp(al_sym("fp"), al_sym("i64"), sexp(al_sym("fp-get")))
+          ),
+          sexp(
+            al_sym("if"),
+            sexp(
+              al_sym("and"),
+              sexp(al_sym("!="), al_sym("slim"), int64_t{0}),
+              sexp(
+                al_sym("or"),
+                sexp(al_sym("u<="), al_sym("fp"), al_sym("slim")),
+                sexp(al_sym("u<="), sexp(al_sym("-"), al_sym("fp"), al_sym("slim")), al_sym("need"))
+              )
+            ),
+            sexp(al_sym("call-void"), "rt_sb_stack_err")
+          )
+        )
+      )
+    )
+  ), sexp(
+    al_sym("routine"),
     "rt_w1d_modexp_raw",
     sexp(
       sexp(al_sym("ob"), al_sym("i64")),
@@ -1658,7 +1699,6 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
     ),
     al_sym("->"),
     nullptr,
-    sexp(al_sym("attrs"), al_sym("noguard")),
     sexp(
       al_sym("let*"),
       sexp(
@@ -1958,7 +1998,7 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
     nullptr,
     al_sym("->"),
     nullptr,
-    sexp(al_sym("attrs"), al_sym("noguard"), al_sym("noinline")),
+    sexp(al_sym("attrs"), al_sym("noinline")),
     sexp(
       al_sym("let"),
       sexp(sexp(al_sym("buf"), al_sym("ptr"), sexp(al_sym("alloca"), int64_t{14336}))),
@@ -2127,6 +2167,7 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
             )
           )
         ),
+        sexp(al_sym("call-void"), "rt_w1d_crypto_stk_chk", int64_t{18432}),
         sexp(
           al_sym("if"),
           sexp(al_sym("=="), sexp(al_sym("tc-load"), al_sym("sandbox")), int64_t{2}),
@@ -4687,7 +4728,7 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
     nullptr,
     al_sym("->"),
     nullptr,
-    sexp(al_sym("attrs"), al_sym("noguard"), al_sym("noinline")),
+    sexp(al_sym("attrs"), al_sym("noinline")),
     sexp(
       al_sym("let"),
       sexp(sexp(al_sym("buf"), al_sym("ptr"), sexp(al_sym("alloca"), int64_t{7168}))),
@@ -5886,6 +5927,11 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
             sexp(al_sym("call-void"), "rt_fatal_str", sexp(al_sym("data"), "rt_d_ecc_bad")),
             sexp(al_sym("ret"), int64_t{0})
           )
+        ),
+        sexp(
+          al_sym("if"),
+          sexp(al_sym("<"), al_sym("u_lo"), al_sym("r_hi")),
+          sexp(al_sym("call-void"), "rt_w1d_crypto_stk_chk", int64_t{9216})
         )
       ),
       sexp(al_sym("ret"), int64_t{1})

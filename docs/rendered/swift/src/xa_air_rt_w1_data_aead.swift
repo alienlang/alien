@@ -6934,7 +6934,6 @@ private func xaAirRtW1dEccStraus() -> Any? {
         [["$x7", "sb", "gp", "u2p", "u1p", "hw"]],
         "->",
         nil,
-        ["attrs", "noguard"],
         [
             "let*",
             [
