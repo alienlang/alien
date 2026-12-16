@@ -3845,15 +3845,13 @@ pub fn xa_air_opt_l_post_dce_cascade(blks: Val, blkidx: Val, chg: Val, has_hnd: 
     }
 }
 
-/// Delete any `[rbp+k]` entry in `m` whose 8-byte range overlaps `[off, off+8)`.
+/// Delete any `[rbp+k]` entry in `m` whose 8-byte range overlaps `[off, off+8)` by probing `[cur..end]`.
 // local
-fn xa_be_x64_ovf_del_overlap(keys: Val, off: Val, m: Val) -> Val {
-    if keys.is_none() {
+fn xa_be_x64_ovf_del_overlap(cur: i64, end: i64, m: Val) -> Val {
+    if (cur > end) {
         m
     } else {
-        let k = head(keys);
-        let d = al_wrap((k - off));
-        xa_be_x64_ovf_del_overlap(tail(keys), off, (if ((d > -8) && (d < 8)) { map_del(m, k) } else { m }))
+        xa_be_x64_ovf_del_overlap(al_wrap((cur + 1)), end, (if m.contains_key(cur) { map_del(m, cur) } else { m }))
     }
 }
 
@@ -4024,7 +4022,7 @@ fn xa_be_x64_ovf_slot_safe_p(op: Val, ins: Val) -> Val {
 
 /// Straight-line scan folding caller `(2 11 5 off); (71 tc-off 11)+` directly into `(150 tc-off imm)+` when `[rbp+off]` holds `imm`.
 // local
-fn xa_be_x64_fwd_imm_ovf_loop(xs: Val, safe_slot_min: Val, defs: Val, reg_m: Val, slot_m: Val, acc: Val, chg: Val) -> Val {
+fn xa_be_x64_fwd_imm_ovf_loop(xs: Val, safe_slot_min: Val, defs: Val, reg_m: Val, slot_m: Val, unal: Val, acc: Val, chg: Val) -> Val {
     if xs.is_none() {
         cons((if al_truthy(&(chg)) { reverse(acc) } else { None }), chg)
     } else {
@@ -4037,22 +4035,34 @@ fn xa_be_x64_fwd_imm_ovf_loop(xs: Val, safe_slot_min: Val, defs: Val, reg_m: Val
             let offs = head(tk);
             let rest = tail(tk);
             if (pairp(offs) && al_truthy(&(xa_be_x64_r11_dead_at_p(rest, defs)))) {
-                xa_be_x64_fwd_imm_ovf_loop(rest, safe_slot_min, defs, map_del(reg_m, 11), slot_m, xa_be_x64_ovf_emit_imm150s(reverse(offs), imm, acc), true)
+                xa_be_x64_fwd_imm_ovf_loop(rest, safe_slot_min, defs, map_del(reg_m, 11), slot_m, unal, xa_be_x64_ovf_emit_imm150s(reverse(offs), imm, acc), true)
             } else {
-                xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, map_put(reg_m, 11, imm), slot_m, cons(ins, acc), chg)
+                xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, map_put(reg_m, 11, imm), slot_m, unal, cons(ins, acc), chg)
             }
         } else if ((op == 142) && (nth(1, ins) == 5) && (nth(2, ins) < 0) && (nth(2, ins) >= safe_slot_min)) {
             let off = nth(2, ins);
             let imm = nth(3, ins);
-            let sm0 = xa_be_x64_ovf_del_overlap(map_keys(slot_m), off, slot_m);
-            let sm1 = (if al_truthy(&(xa_air_rt_s_small_p(imm))) { map_put(sm0, off, imm) } else { sm0 });
-            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, reg_m, sm1, cons(ins, acc), chg)
+            let off_u = (!((off & 7) == 0));
+            let small = xa_air_rt_s_small_p(imm);
+            let sm0 = (if (slot_m.len() == 0) { slot_m } else { (if ((!al_truthy(&(unal))) && (!al_truthy(&(off_u)))) { (if al_truthy(&(small)) { slot_m } else { map_del(slot_m, off) }) } else { xa_be_x64_ovf_del_overlap(al_wrap((off - 7)), al_wrap((off + 7)), slot_m) }) });
+            let sm1 = (if al_truthy(&(small)) { map_put(sm0, off, imm) } else { sm0 });
+            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, reg_m, sm1, if (sm1.len() > 0) {
+                (if al_truthy(&(unal)) { unal } else { (if al_truthy(&(off_u)) { small } else { None }) })
+            } else {
+                None
+            }, cons(ins, acc), chg)
         } else if ((op == 3) && (nth(1, ins) == 5) && (nth(2, ins) < 0) && (nth(2, ins) >= safe_slot_min)) {
             let off = nth(2, ins);
             let src = nth(3, ins);
-            let sm0 = xa_be_x64_ovf_del_overlap(map_keys(slot_m), off, slot_m);
-            let sm1 = (if reg_m.contains_key(src) { map_put(sm0, off, reg_m.get(src)) } else { sm0 });
-            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, reg_m, sm1, cons(ins, acc), chg)
+            let off_u = (!((off & 7) == 0));
+            let hit = reg_m.contains_key(src);
+            let sm0 = (if (slot_m.len() == 0) { slot_m } else { (if ((!al_truthy(&(unal))) && (!al_truthy(&(off_u)))) { (if al_truthy(&(hit)) { slot_m } else { map_del(slot_m, off) }) } else { xa_be_x64_ovf_del_overlap(al_wrap((off - 7)), al_wrap((off + 7)), slot_m) }) });
+            let sm1 = (if al_truthy(&(hit)) { map_put(sm0, off, reg_m.get(src)) } else { sm0 });
+            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, reg_m, sm1, if (sm1.len() > 0) {
+                (if al_truthy(&(unal)) { unal } else { (if al_truthy(&(off_u)) { hit } else { None }) })
+            } else {
+                None
+            }, cons(ins, acc), chg)
         } else if ((op == 4) && (!(nth(1, ins) == 4)) && (!(nth(1, ins) == 5))) {
             let r = nth(1, ins);
             let imm = nth(2, ins);
@@ -4061,15 +4071,15 @@ fn xa_be_x64_fwd_imm_ovf_loop(xs: Val, safe_slot_min: Val, defs: Val, reg_m: Val
             } else {
                 map_del(reg_m, r)
             };
-            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, rm1, slot_m, cons(ins, acc), chg)
+            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, rm1, slot_m, unal, cons(ins, acc), chg)
         } else if ((op == 163) && (nth(1, ins) == nth(2, ins)) && (!(nth(1, ins) == 4)) && (!(nth(1, ins) == 5))) {
-            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, map_put(reg_m, nth(1, ins), 0), slot_m, cons(ins, acc), chg)
+            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, map_put(reg_m, nth(1, ins), 0), slot_m, unal, cons(ins, acc), chg)
         } else if ((op == 71) || (op == 150) || (((op == 3) || (op == 142)) && (!(nth(1, ins) == 5)))) {
-            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, reg_m, slot_m, cons(ins, acc), chg)
+            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, reg_m, slot_m, unal, cons(ins, acc), chg)
         } else if al_truthy(&(xa_be_x64_ovf_slot_safe_p(op, ins))) {
-            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, HashMap::new(), slot_m, cons(ins, acc), chg)
+            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, HashMap::new(), slot_m, unal, cons(ins, acc), chg)
         } else {
-            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, HashMap::new(), HashMap::new(), cons(ins, acc), chg)
+            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, HashMap::new(), HashMap::new(), None, cons(ins, acc), chg)
         }
     }
 }
@@ -4129,7 +4139,7 @@ pub fn xa_be_x64_fwd_imm_ovf_stores(ir: Val, safe_slot_min: Val) -> Val {
         ir
     } else {
         let defs = xa_be_x64_ovf_collect_defs(ir, HashMap::new());
-        let r = xa_be_x64_fwd_imm_ovf_loop(ir, safe_slot_min, defs, HashMap::new(), HashMap::new(), None, None);
+        let r = xa_be_x64_fwd_imm_ovf_loop(ir, safe_slot_min, defs, HashMap::new(), HashMap::new(), None, None, None);
         if al_truthy(&(tail(r))) {
             head(r)
         } else {

@@ -5191,18 +5191,16 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Delete any `[rbp+k]` entry in `m` whose 8-byte range overlaps `[off, off+8)`.
+/// Delete any `[rbp+k]` entry in `m` whose 8-byte range overlaps `[off, off+8)` by probing `[cur..end]`.
 // local
-[[nodiscard]] AlVal xa_be_x64_ovf_del_overlap(auto keys, auto off, auto m) {
-  if (al_is_null(keys)) {
+[[nodiscard]] AlVal xa_be_x64_ovf_del_overlap(int64_t cur, int64_t end, auto m) {
+  if (cur > end) {
     return m;
   } else {
-    const auto k = al_head(keys);
-    const auto d = al_fx_sub(k, off);
     return xa_be_x64_ovf_del_overlap(
-      al_tail(keys),
-      off,
-      al_if(((d > int64_t{-8}) && (d < int64_t{8})), [&]() { return al_del(m, k); }, [&]() { return m; })
+      al_fx_add(cur, int64_t{1}),
+      end,
+      al_if(al_has(m, cur), [&]() { return al_del(m, cur); }, [&]() { return m; })
     );
   }
 }
@@ -5389,7 +5387,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Straight-line scan folding caller `(2 11 5 off); (71 tc-off 11)+` directly into `(150 tc-off imm)+` when `[rbp+off]` holds `imm`.
 // local
-[[nodiscard]] AlVal xa_be_x64_fwd_imm_ovf_loop(auto xs, auto safe_slot_min, auto defs, auto reg_m, auto slot_m, auto acc, auto chg) {
+[[nodiscard]] AlVal xa_be_x64_fwd_imm_ovf_loop(auto xs, auto safe_slot_min, auto defs, auto reg_m, auto slot_m, auto unal, auto acc, auto chg) {
   if (al_is_null(xs)) {
     return al_cons(al_if(al_truthy(chg), [&]() { return al_reverse(acc); }, [&]() { return nullptr; }), chg);
   } else {
@@ -5411,6 +5409,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           defs,
           al_del(reg_m, int64_t{11}),
           slot_m,
+          unal,
           xa_be_x64_ovf_emit_imm150s(al_reverse(offs), imm, acc),
           true
         );
@@ -5421,6 +5420,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           defs,
           al_put(reg_m, int64_t{11}, imm),
           slot_m,
+          unal,
           al_cons(ins, acc),
           chg
         );
@@ -5431,25 +5431,98 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       (al_nth(int64_t{2}, ins) >= safe_slot_min)) {
       const auto off = al_nth(int64_t{2}, ins);
       const auto imm = al_nth(int64_t{3}, ins);
-      const auto sm0 = xa_be_x64_ovf_del_overlap(al_map_keys(slot_m), off, slot_m);
-      const auto sm1 = al_if(al_truthy(xa_air_rt_s_small_p(imm)), [&]() { return al_put(sm0, off, imm); }, [&]() { return sm0; });
-      return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, reg_m, sm1, al_cons(ins, acc), chg);
+      const auto off_u = (!((off & int64_t{7}) == int64_t{0}));
+      const auto small = xa_air_rt_s_small_p(imm);
+      const auto sm0 = [&]() -> AlVal {
+        if (al_len(slot_m) == int64_t{0}) {
+          return slot_m;
+        } else if ((!al_truthy(unal)) && (!al_truthy(off_u))) {
+          if (al_truthy(small)) {
+            return slot_m;
+          } else {
+            return al_del(slot_m, off);
+          }
+        } else {
+          return xa_be_x64_ovf_del_overlap(
+            al_fx_sub(off, int64_t{7}),
+            al_fx_add(off, int64_t{7}),
+            slot_m
+          );
+        }
+      }();
+      const auto sm1 = al_if(al_truthy(small), [&]() { return al_put(sm0, off, imm); }, [&]() { return sm0; });
+      return xa_be_x64_fwd_imm_ovf_loop(
+        r1,
+        safe_slot_min,
+        defs,
+        reg_m,
+        sm1,
+        al_and(
+          (al_len(sm1) > int64_t{0}),
+          [&]() -> AlVal {
+            return al_or(unal, [&]() -> AlVal { return al_and(off_u, [&]() -> AlVal { return small; }); });
+          }
+        ),
+        al_cons(ins, acc),
+        chg
+      );
     } else if ((op == int64_t{3}) &&
       (al_nth(int64_t{1}, ins) == int64_t{5}) &&
       (al_nth(int64_t{2}, ins) < int64_t{0}) &&
       (al_nth(int64_t{2}, ins) >= safe_slot_min)) {
       const auto off = al_nth(int64_t{2}, ins);
       const auto src = al_nth(int64_t{3}, ins);
-      const auto sm0 = xa_be_x64_ovf_del_overlap(al_map_keys(slot_m), off, slot_m);
-      const auto sm1 = al_if(al_has(reg_m, src), [&]() { return al_put(sm0, off, al_get(reg_m, src)); }, [&]() { return sm0; });
-      return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, reg_m, sm1, al_cons(ins, acc), chg);
+      const auto off_u = (!((off & int64_t{7}) == int64_t{0}));
+      const auto hit = al_has(reg_m, src);
+      const auto sm0 = [&]() -> AlVal {
+        if (al_len(slot_m) == int64_t{0}) {
+          return slot_m;
+        } else if ((!al_truthy(unal)) && (!al_truthy(off_u))) {
+          if (al_truthy(hit)) {
+            return slot_m;
+          } else {
+            return al_del(slot_m, off);
+          }
+        } else {
+          return xa_be_x64_ovf_del_overlap(
+            al_fx_sub(off, int64_t{7}),
+            al_fx_add(off, int64_t{7}),
+            slot_m
+          );
+        }
+      }();
+      const auto sm1 = al_if(al_truthy(hit), [&]() { return al_put(sm0, off, al_get(reg_m, src)); }, [&]() { return sm0; });
+      return xa_be_x64_fwd_imm_ovf_loop(
+        r1,
+        safe_slot_min,
+        defs,
+        reg_m,
+        sm1,
+        al_and(
+          (al_len(sm1) > int64_t{0}),
+          [&]() -> AlVal {
+            return al_or(unal, [&]() -> AlVal { return al_and(off_u, [&]() -> AlVal { return hit; }); });
+          }
+        ),
+        al_cons(ins, acc),
+        chg
+      );
     } else if ((op == int64_t{4}) &&
       (!(al_nth(int64_t{1}, ins) == int64_t{4})) &&
       (!(al_nth(int64_t{1}, ins) == int64_t{5}))) {
       const auto r = al_nth(int64_t{1}, ins);
       const auto imm = al_nth(int64_t{2}, ins);
       const auto rm1 = al_if(al_truthy(xa_air_rt_s_small_p(imm)), [&]() { return al_put(reg_m, r, imm); }, [&]() { return al_del(reg_m, r); });
-      return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, rm1, slot_m, al_cons(ins, acc), chg);
+      return xa_be_x64_fwd_imm_ovf_loop(
+        r1,
+        safe_slot_min,
+        defs,
+        rm1,
+        slot_m,
+        unal,
+        al_cons(ins, acc),
+        chg
+      );
     } else if ((op == int64_t{163}) &&
       (al_nth(int64_t{1}, ins) == al_nth(int64_t{2}, ins)) &&
       (!(al_nth(int64_t{1}, ins) == int64_t{4})) &&
@@ -5460,6 +5533,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         defs,
         al_put(reg_m, al_nth(int64_t{1}, ins), int64_t{0}),
         slot_m,
+        unal,
         al_cons(ins, acc),
         chg
       );
@@ -5472,6 +5546,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         defs,
         reg_m,
         slot_m,
+        unal,
         al_cons(ins, acc),
         chg
       );
@@ -5482,6 +5557,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         defs,
         AlMap{},
         slot_m,
+        unal,
         al_cons(ins, acc),
         chg
       );
@@ -5492,6 +5568,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         defs,
         AlMap{},
         AlMap{},
+        nullptr,
         al_cons(ins, acc),
         chg
       );
@@ -5561,7 +5638,16 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     return ir;
   } else {
     const auto defs = xa_be_x64_ovf_collect_defs(ir, AlMap{});
-    const auto r = xa_be_x64_fwd_imm_ovf_loop(ir, safe_slot_min, defs, AlMap{}, AlMap{}, nullptr, nullptr);
+    const auto r = xa_be_x64_fwd_imm_ovf_loop(
+      ir,
+      safe_slot_min,
+      defs,
+      AlMap{},
+      AlMap{},
+      nullptr,
+      nullptr,
+      nullptr
+    );
     if (al_truthy(al_tail(r))) {
       return al_head(r);
     } else {

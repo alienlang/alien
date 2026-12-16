@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 173 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 175 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -170,6 +170,13 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
+	return out
+}
 
 // Explicit-stack symbol collector gathering all existing names in scope so SRA temporaries never collide.
 func xaO2SraUsedLoop(stk any, acc any) any {
@@ -1215,10 +1222,184 @@ func xaO2SimplifyLetstarLoop(rbnds any, renvs any, curbody any, kept any, mset a
 	}
 }
 
+// Bottom-up `-O2` loop for large `let*` blocks maintaining incremental `!map` free-var and flat-CSE sets
+// (O(1) free-var delta on fallback copy-prop; full index rebuild only on structural SRA, slice, or fallback CSE rewrites).
+// local
+// !unique: fvs: !map, cex: !map
+func xaO2SimplifyLetstarFastLoop(rbnds any, renvs any, curbody any, kept any, fvs map[any]any, cex map[any]any, mset any, globs any, ctxinfo any) any {
+	if (rbnds == nil) {
+		if (kept == nil) {
+			return xaMacMkProgn(curbody)
+		} else {
+			return alCons(alSym("let*"), alCons(kept, curbody))
+		}
+	} else {
+		b := alHead(rbnds)
+		env := alHead(renvs)
+		vname := alStr(xaMacBndVar(b))
+		rhs := nth(1, b)
+		typed := pairp(alHead(b))
+		shad := nth(0, env)
+		rhsTenv := nth(1, env)
+		rhsSfenv := nth(2, env)
+		usedP := alHas(fvs, vname)
+		sc := func() any { if (kept == nil) { return curbody }; return []any{alCons(alSym("let*"), alCons(kept, curbody))} }()
+		sra := func() any { if (alTruthy(typed) || (xaO2SraRhsSpec(rhs, shad, rhsTenv, mset, ctxinfo) == nil)) { return nil }; return xaO2TrySra(vname, rhs, sc, rbnds, kept, mset, globs, shad, shad, rhsTenv, ctxinfo) }()
+		rw := func() any { if ((!(sra == nil)) || alTruthy(typed) || (xaO2SliceCallP(rhs) == nil)) { return nil }; return xaO2TrySinkSlice(vname, rhs, sc, mset, globs, shad, shad) }()
+		cpOk := alAnd(
+			(sra == nil),
+			func() any {
+				return alAnd(
+					(rw == nil),
+					func() any {
+						return alAnd(
+							(typed == nil),
+							func() any {
+								return alAnd(
+									(xaO2UniqSymP(rhs, ctxinfo) == nil),
+									func() any {
+										return alAnd(
+											(xaSbHasP(vname, mset) == nil),
+											func() any {
+												return xaO2CopyPropRhsP(rhs, vname, mset, globs, xaSbHasP("t", shad), shad)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		cp := func() any { if (alTruthy(cpOk) && alTruthy(usedP)) { return xaO2TryCopyPropLetstar(vname, rhs, sc, mset, globs, xaSbHasP("t", shad), shad) }; return nil }()
+		ck := func() any { if ((!(sra == nil)) || (!(rw == nil)) || alTruthy(cpOk) || alTruthy(typed)) { return nil }; return xaO2CseFlatKey(rhs) }()
+		cse := func() any { if ((!(ck == nil)) && alHas(cex, ck)) { return xaO2TryCseIn(vname, rhs, sc, rbnds, 0, true, shad, rhsTenv, mset, globs, ctxinfo) }; return nil }()
+		if (!(cp == nil)) {
+			var f1 map[any]any = func() any { if (alTruthy(xaO2SpecialHeadP(vname)) || alTruthy(xaO2NoncallHeadP(vname))) { return fvs }; return alDel(fvs, vname) }() // !unique
+			yn := xaO2CopyPropSymName(rhs)
+			var f2 map[any]any = func() any { if (yn == nil) { return f1 }; return alPut(f1, yn, true) }() // !unique
+			return xaO2SimplifyLetstarFastLoop(
+				alTail(rbnds),
+				alTail(renvs),
+				alTail(cp),
+				nil,
+				f2,
+				func() any { if (alTail(rbnds) == nil) { return cex }; return xaO2CexScan(alTail(cp), cex, map[any]any{}, nil) }(),
+				mset,
+				globs,
+				ctxinfo,
+			)
+		} else if ((!(sra == nil)) || (!(rw == nil)) || (!(cse == nil))) {
+			nb := func() any {
+				if (!(sra == nil)) {
+					return alTail(sra)
+				} else if (!(rw == nil)) {
+					return rw
+				} else if (kept == nil) {
+					return cse
+				} else {
+					return alTail(alTail(alHead(cse)))
+				}
+			}()
+			nk := func() any {
+				if (!(sra == nil)) {
+					return reverse(alHead(sra))
+				} else if (!(rw == nil)) {
+					return nil
+				} else if (kept == nil) {
+					return []any{b}
+				} else {
+					return alCons(b, alHead(alTail(alHead(cse))))
+				}
+			}()
+			ns := func() any { if (nk == nil) { return nb }; return []any{alCons(alSym("let*"), alCons(nk, nb))} }()
+			return xaO2SimplifyLetstarFastLoop(
+				alTail(rbnds),
+				alTail(renvs),
+				nb,
+				nk,
+				xaO2FvAdd(xaPushExprsWith(nil, nil, ns), map[any]any{}),
+				xaO2CexScan(ns, map[any]any{}, map[any]any{}, nil),
+				mset,
+				globs,
+				ctxinfo,
+			)
+		} else if (alTruthy(cpOk) && (!alTruthy(usedP))) {
+			return xaO2SimplifyLetstarFastLoop(
+				alTail(rbnds),
+				alTail(renvs),
+				curbody,
+				kept,
+				fvs,
+				cex,
+				mset,
+				globs,
+				ctxinfo,
+			)
+		} else if ((typed == nil) &&
+			(!alTruthy(usedP)) &&
+			(xaSbHasP(vname, mset) == nil) &&
+			alTruthy(xaO2TfPureInP(rhs, shad, rhsTenv, rhsSfenv, mset, ctxinfo))) {
+			return xaO2SimplifyLetstarFastLoop(
+				alTail(rbnds),
+				alTail(renvs),
+				curbody,
+				kept,
+				fvs,
+				cex,
+				mset,
+				globs,
+				ctxinfo,
+			)
+		} else {
+			return xaO2SimplifyLetstarFastLoop(
+				alTail(rbnds),
+				alTail(renvs),
+				curbody,
+				alCons(b, kept),
+				xaO2FvAdd([]any{alCons(rhs, nil)}, alDel(fvs, vname)),
+				func() any { if (!(ck == nil)) { return alPut(cex, ck, true) }; return xaO2CexScan([]any{rhs}, cex, map[any]any{}, nil) }(),
+				mset,
+				globs,
+				ctxinfo,
+			)
+		}
+	}
+}
+
+// Fast `-O2` optimizer for large `let*` blocks (`>= 5` bindings): runs single-pass top-down versioned copy-prop/CSE
+// then incremental bottom-up SRA, slice-sinking, fallback copy-prop/CSE, and DCE.
+// local
+func xaO2SimplifyLetstarFast(rbnds any, renvs any, curbody any, mset any, globs any, ctxinfo any) any {
+	td := xaO2LetstarTdCse(rbnds, renvs, curbody, mset, globs, ctxinfo)
+	rb1 := alHead(td)
+	cb1 := alTail(td)
+	return xaO2SimplifyLetstarFastLoop(
+		rb1,
+		renvs,
+		cb1,
+		nil,
+		xaO2FvAdd(xaPushExprsWith(nil, nil, cb1), map[any]any{}),
+		xaO2CexScan(cb1, map[any]any{}, map[any]any{}, nil),
+		mset,
+		globs,
+		ctxinfo,
+	)
+}
+
 // Dispatches `-O2` binding-level simplification for `let` vs `let*`, reusing precomputed reversed `let*` env snapshots.
 func xaO2SimplifyLetWith(hd any, bnds any, rbnds any, renvs any, body any, mset any, globs any, shad any, otenv any, osf any, ctxinfo any) any {
 	if alEqual(alStr(hd), "let*") {
-		return xaO2SimplifyLetstarLoop(rbnds, renvs, body, nil, mset, globs, ctxinfo)
+		if (pairp(rbnds) &&
+			pairp(alTail(rbnds)) &&
+			pairp(alTail(alTail(rbnds))) &&
+			pairp(alTail(alTail(alTail(rbnds)))) &&
+			pairp(alTail(alTail(alTail(alTail(rbnds)))))) {
+			return xaO2SimplifyLetstarFast(rbnds, renvs, body, mset, globs, ctxinfo)
+		} else {
+			return xaO2SimplifyLetstarLoop(rbnds, renvs, body, nil, mset, globs, ctxinfo)
+		}
 	} else {
 		bshad := xaSymSetAddList(xaCapLetNames(bnds, nil), shad)
 		return xaO2SimplifyLetLoop(bnds, bnds, 0, body, mset, globs, shad, bshad, otenv, osf, ctxinfo, nil)

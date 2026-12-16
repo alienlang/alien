@@ -2101,7 +2101,11 @@
          (fp-sp2 (xa-be-a64-pp-fwd-fp-reloads
                    '((lbl "f") (stur-x 1 29 -32) (stp-off 2 4 31 0) (ldur-x 3 29 -32) (ret)) -128))
          (fp-ua (xa-be-a64-pp-fwd-fp-reloads
-                  '((lbl "f") (stur-x 1 29 -32) (stur-x 2 29 -28) (ldur-x 3 29 -32) (ret)) -128)))
+                  '((lbl "f") (stur-x 1 29 -32) (stur-x 2 29 -28) (ldur-x 3 29 -32) (ret)) -128))
+         (fp-mv (xa-be-a64-pp-fwd-fp-reloads
+                  '((lbl "f") (ldur-x 1 29 -24) (mov-rr 1 2) (ldur-x 3 29 -24) (ret)) -128))
+         (fp-ldp (xa-be-a64-pp-fwd-fp-reloads
+                   '((lbl "f") (stur-x 2 29 -48) (ldp-off 1 2 29 -2) (ldur-x 3 29 -48) (ret)) -128)))
     (and (xa-be-a64-ir-has-op-p sc-ok 'cmp-r-lsl)
          (not (xa-be-a64-ir-has-op-p sc-mi 'cmp-r-lsl))
          (not (xa-be-a64-ir-has-op-p sc-lv 'cmp-r-lsl))
@@ -2125,7 +2129,9 @@
          (xa-be-a64-ir-has-exact-op-p df-ua '(stp-off 16 19 29 -6))
          (xa-be-a64-ir-has-exact-op-p fp-sp '(ldur-x 3 29 -32))
          (xa-be-a64-ir-has-exact-op-p fp-sp2 '(ldur-x 3 29 -32))
-         (xa-be-a64-ir-has-exact-op-p fp-ua '(ldur-x 3 29 -32)))))
+         (xa-be-a64-ir-has-exact-op-p fp-ua '(ldur-x 3 29 -32))
+         (xa-be-a64-ir-has-exact-op-p fp-mv '(ldur-x 3 29 -24))
+         (xa-be-a64-ir-has-exact-op-p fp-ldp '(ldur-x 3 29 -48)))))
 
 ;; Wave-2 Track B unit selftest part 2: cold-diamond segment and loop base hoisting (positive + hostile-negative).
 (def- xa-be-a64-wave2-selftest-b ()

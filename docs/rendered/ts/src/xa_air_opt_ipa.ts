@@ -3912,15 +3912,13 @@ export function xaAirOptLPostDceCascade(blks: unknown, blkidx: unknown, chg: unk
   }
 }
 
-/** Delete any `[rbp+k]` entry in `m` whose 8-byte range overlaps `[off, off+8)`. */
+/** Delete any `[rbp+k]` entry in `m` whose 8-byte range overlaps `[off, off+8)` by probing `[cur..end]`. */
 // local
-function xaBeX64OvfDelOverlap(keys: unknown, off: unknown, m: unknown): unknown {
-  if ((keys === null)) {
+function xaBeX64OvfDelOverlap(cur: bigint, end: bigint, m: unknown): unknown {
+  if ((cur > end)) {
     return m;
   } else {
-    const k = head(keys);
-    const d = al_wrap((k - off));
-    return xaBeX64OvfDelOverlap(tail(keys), off, (((d > -8n) && (d < 8n)) ? mapDel(m, k) : m));
+    return xaBeX64OvfDelOverlap(al_wrap((cur + 1n)), end, (m.has(cur) ? mapDel(m, cur) : m));
   }
 }
 
@@ -4097,7 +4095,7 @@ function xaBeX64OvfSlotSafeP(op: unknown, ins: unknown): unknown {
 
 /** Straight-line scan folding caller `(2 11 5 off); (71 tc-off 11)+` directly into `(150 tc-off imm)+` when `[rbp+off]` holds `imm`. */
 // local
-function xaBeX64FwdImmOvfLoop(xs: unknown, safeSlotMin: unknown, defs: unknown, regM: unknown, slotM: unknown, acc: unknown, chg: unknown): unknown {
+function xaBeX64FwdImmOvfLoop(xs: unknown, safeSlotMin: unknown, defs: unknown, regM: unknown, slotM: unknown, unal: unknown, acc: unknown, chg: unknown): unknown {
   if ((xs === null)) {
     return cons((al_truthy(chg) ? reverse(acc) : null), chg);
   } else {
@@ -4110,38 +4108,42 @@ function xaBeX64FwdImmOvfLoop(xs: unknown, safeSlotMin: unknown, defs: unknown, 
       const offs = head(tk);
       const rest = tail(tk);
       if ((pairp(offs) && al_truthy(xaBeX64R11DeadAtP(rest, defs)))) {
-        return xaBeX64FwdImmOvfLoop(rest, safeSlotMin, defs, mapDel(regM, 11n), slotM, xaBeX64OvfEmitImm150s(reverse(offs), imm, acc), true);
+        return xaBeX64FwdImmOvfLoop(rest, safeSlotMin, defs, mapDel(regM, 11n), slotM, unal, xaBeX64OvfEmitImm150s(reverse(offs), imm, acc), true);
       } else {
-        return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, mapPut(regM, 11n, imm), slotM, cons(ins, acc), chg);
+        return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, mapPut(regM, 11n, imm), slotM, unal, cons(ins, acc), chg);
       }
     } else if (((op === 142n) && (nth(1n, ins) === 5n) && (nth(2n, ins) < 0n) && (nth(2n, ins) >= safeSlotMin))) {
       const off = nth(2n, ins);
       const imm = nth(3n, ins);
-      const sm0 = xaBeX64OvfDelOverlap(mapKeys(slotM), off, slotM);
-      const sm1 = (al_truthy(xaAirRtSSmallP(imm)) ? mapPut(sm0, off, imm) : sm0);
-      return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, regM, sm1, cons(ins, acc), chg);
+      const offU = al_bool((!((off & 7n) === 0n)));
+      const small = xaAirRtSSmallP(imm);
+      const sm0 = ((al_len(slotM) === 0n) ? slotM : (((!al_truthy(unal)) && (!al_truthy(offU))) ? (al_truthy(small) ? slotM : mapDel(slotM, off)) : xaBeX64OvfDelOverlap(al_wrap((off - 7n)), al_wrap((off + 7n)), slotM)));
+      const sm1 = (al_truthy(small) ? mapPut(sm0, off, imm) : sm0);
+      return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, regM, sm1, ((al_len(sm1) > 0n) ? (al_truthy(unal) ? unal : (al_truthy(offU) ? small : null)) : null), cons(ins, acc), chg);
     } else if (((op === 3n) && (nth(1n, ins) === 5n) && (nth(2n, ins) < 0n) && (nth(2n, ins) >= safeSlotMin))) {
       const off = nth(2n, ins);
       const src = nth(3n, ins);
-      const sm0 = xaBeX64OvfDelOverlap(mapKeys(slotM), off, slotM);
-      const sm1 = (regM.has(src) ? mapPut(sm0, off, (regM.get(src) ?? null)) : sm0);
-      return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, regM, sm1, cons(ins, acc), chg);
+      const offU = al_bool((!((off & 7n) === 0n)));
+      const hit = al_bool(regM.has(src));
+      const sm0 = ((al_len(slotM) === 0n) ? slotM : (((!al_truthy(unal)) && (!al_truthy(offU))) ? (al_truthy(hit) ? slotM : mapDel(slotM, off)) : xaBeX64OvfDelOverlap(al_wrap((off - 7n)), al_wrap((off + 7n)), slotM)));
+      const sm1 = (al_truthy(hit) ? mapPut(sm0, off, (regM.get(src) ?? null)) : sm0);
+      return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, regM, sm1, ((al_len(sm1) > 0n) ? (al_truthy(unal) ? unal : (al_truthy(offU) ? hit : null)) : null), cons(ins, acc), chg);
     } else if (((op === 4n) && (!(nth(1n, ins) === 4n)) && (!(nth(1n, ins) === 5n)))) {
       const r = nth(1n, ins);
       const imm = nth(2n, ins);
       const rm1 = (al_truthy(xaAirRtSSmallP(imm)) ? mapPut(regM, r, imm) : mapDel(regM, r));
-      return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, rm1, slotM, cons(ins, acc), chg);
+      return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, rm1, slotM, unal, cons(ins, acc), chg);
     } else if (((op === 163n) &&
       (nth(1n, ins) === nth(2n, ins)) &&
       (!(nth(1n, ins) === 4n)) &&
       (!(nth(1n, ins) === 5n)))) {
-      return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, mapPut(regM, nth(1n, ins), 0n), slotM, cons(ins, acc), chg);
+      return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, mapPut(regM, nth(1n, ins), 0n), slotM, unal, cons(ins, acc), chg);
     } else if (((op === 71n) || (op === 150n) || (((op === 3n) || (op === 142n)) && (!(nth(1n, ins) === 5n))))) {
-      return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, regM, slotM, cons(ins, acc), chg);
+      return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, regM, slotM, unal, cons(ins, acc), chg);
     } else if (al_truthy(xaBeX64OvfSlotSafeP(op, ins))) {
-      return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, new Map(), slotM, cons(ins, acc), chg);
+      return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, new Map(), slotM, unal, cons(ins, acc), chg);
     } else {
-      return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, new Map(), new Map(), cons(ins, acc), chg);
+      return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, new Map(), new Map(), null, cons(ins, acc), chg);
     }
   }
 }
@@ -4208,7 +4210,7 @@ export function xaBeX64FwdImmOvfStores(ir: unknown, safeSlotMin: unknown): unkno
     return ir;
   } else {
     const defs = xaBeX64OvfCollectDefs(ir, new Map());
-    const r = xaBeX64FwdImmOvfLoop(ir, safeSlotMin, defs, new Map(), new Map(), null, null);
+    const r = xaBeX64FwdImmOvfLoop(ir, safeSlotMin, defs, new Map(), new Map(), null, null, null);
     if (al_truthy(tail(r))) {
       return head(r);
     } else {

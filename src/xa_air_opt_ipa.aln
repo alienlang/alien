@@ -2218,14 +2218,11 @@
 
 ;;; ---- High-Arity x86-64 Overflow-Arg Optimizations (Caller Direct-Imm & Callee Leaf Direct-TC) ----
 
-;; Delete any `[rbp+k]` entry in `m` whose 8-byte range overlaps `[off, off+8)`.
-(def- xa-be-x64-ovf-del-overlap (keys off m)
-  (if (null keys)
+;; Delete any `[rbp+k]` entry in `m` whose 8-byte range overlaps `[off, off+8)` by probing `[cur..end]`.
+(def- xa-be-x64-ovf-del-overlap ((cur i64) (end i64) m)
+  (if (fx> cur end)
     m
-    (let* ((k (car keys))
-           (d (fx- k off)))
-      (xa-be-x64-ovf-del-overlap (cdr keys) off
-        (if (and (fx> d -8) (fx< d 8)) (del m k) m)))))
+    (xa-be-x64-ovf-del-overlap (fx+ cur 1) end (if (has m cur) (del m cur) m))))
 
 ;; Collect all local label definitions `(0 lbl)` in `xs` into map `defs`.
 (def xa-be-x64-ovf-collect-defs (xs defs)
@@ -2303,7 +2300,7 @@
       (t nil))))
 
 ;; Straight-line scan folding caller `(2 11 5 off); (71 tc-off 11)+` directly into `(150 tc-off imm)+` when `[rbp+off]` holds `imm`.
-(def- xa-be-x64-fwd-imm-ovf-loop (xs safe-slot-min defs reg-m slot-m acc chg)
+(def- xa-be-x64-fwd-imm-ovf-loop (xs safe-slot-min defs reg-m slot-m unal acc chg)
   (if (null xs)
     (cons (if chg (reverse acc) nil) chg)
     (let* ((ins (car xs))
@@ -2316,35 +2313,47 @@
                 (offs (car tk))
                 (rest (cdr tk)))
            (if (and (pairp offs) (xa-be-x64-r11-dead-at-p rest defs))
-             (xa-be-x64-fwd-imm-ovf-loop rest safe-slot-min defs (del reg-m 11) slot-m
+             (xa-be-x64-fwd-imm-ovf-loop rest safe-slot-min defs (del reg-m 11) slot-m unal
                (xa-be-x64-ovf-emit-imm150s (reverse offs) imm acc) t)
-             (xa-be-x64-fwd-imm-ovf-loop r1 safe-slot-min defs (put reg-m 11 imm) slot-m (cons ins acc) chg))))
+             (xa-be-x64-fwd-imm-ovf-loop r1 safe-slot-min defs (put reg-m 11 imm) slot-m unal (cons ins acc) chg))))
         ((and (fx= op 142) (fx= (nth 1 ins) 5) (fx< (nth 2 ins) 0) (fx>= (nth 2 ins) safe-slot-min))
          (let* ((off (nth 2 ins))
                 (imm (nth 3 ins))
-                (sm0 (xa-be-x64-ovf-del-overlap (map-keys slot-m) off slot-m))
-                (sm1 (if (xa-air-rt-s-small-p imm) (put sm0 off imm) sm0)))
-           (xa-be-x64-fwd-imm-ovf-loop r1 safe-slot-min defs reg-m sm1 (cons ins acc) chg)))
+                (off-u (not (fx= (fxand off 7) 0)))
+                (small (xa-air-rt-s-small-p imm))
+                (sm0 (cond
+                       ((fx= (map-len slot-m) 0) slot-m)
+                       ((and (not unal) (not off-u)) (if small slot-m (del slot-m off)))
+                       (t (xa-be-x64-ovf-del-overlap (fx- off 7) (fx+ off 7) slot-m))))
+                (sm1 (if small (put sm0 off imm) sm0)))
+           (xa-be-x64-fwd-imm-ovf-loop r1 safe-slot-min defs reg-m sm1
+             (and (fx> (map-len sm1) 0) (or unal (and off-u small))) (cons ins acc) chg)))
         ((and (fx= op 3) (fx= (nth 1 ins) 5) (fx< (nth 2 ins) 0) (fx>= (nth 2 ins) safe-slot-min))
          (let* ((off (nth 2 ins))
                 (src (nth 3 ins))
-                (sm0 (xa-be-x64-ovf-del-overlap (map-keys slot-m) off slot-m))
-                (sm1 (if (has reg-m src) (put sm0 off (get reg-m src)) sm0)))
-           (xa-be-x64-fwd-imm-ovf-loop r1 safe-slot-min defs reg-m sm1 (cons ins acc) chg)))
+                (off-u (not (fx= (fxand off 7) 0)))
+                (hit (has reg-m src))
+                (sm0 (cond
+                       ((fx= (map-len slot-m) 0) slot-m)
+                       ((and (not unal) (not off-u)) (if hit slot-m (del slot-m off)))
+                       (t (xa-be-x64-ovf-del-overlap (fx- off 7) (fx+ off 7) slot-m))))
+                (sm1 (if hit (put sm0 off (get reg-m src)) sm0)))
+           (xa-be-x64-fwd-imm-ovf-loop r1 safe-slot-min defs reg-m sm1
+             (and (fx> (map-len sm1) 0) (or unal (and off-u hit))) (cons ins acc) chg)))
         ((and (fx= op 4) (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5)))
          (let* ((r (nth 1 ins))
                 (imm (nth 2 ins))
                 (rm1 (if (xa-air-rt-s-small-p imm) (put reg-m r imm) (del reg-m r))))
-           (xa-be-x64-fwd-imm-ovf-loop r1 safe-slot-min defs rm1 slot-m (cons ins acc) chg)))
+           (xa-be-x64-fwd-imm-ovf-loop r1 safe-slot-min defs rm1 slot-m unal (cons ins acc) chg)))
         ((and (fx= op 163) (fx= (nth 1 ins) (nth 2 ins)) (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5)))
-         (xa-be-x64-fwd-imm-ovf-loop r1 safe-slot-min defs (put reg-m (nth 1 ins) 0) slot-m (cons ins acc) chg))
+         (xa-be-x64-fwd-imm-ovf-loop r1 safe-slot-min defs (put reg-m (nth 1 ins) 0) slot-m unal (cons ins acc) chg))
         ((or (fx= op 71) (fx= op 150)
              (and (or (fx= op 3) (fx= op 142)) (not (fx= (nth 1 ins) 5))))
-         (xa-be-x64-fwd-imm-ovf-loop r1 safe-slot-min defs reg-m slot-m (cons ins acc) chg))
+         (xa-be-x64-fwd-imm-ovf-loop r1 safe-slot-min defs reg-m slot-m unal (cons ins acc) chg))
         ((xa-be-x64-ovf-slot-safe-p op ins)
-         (xa-be-x64-fwd-imm-ovf-loop r1 safe-slot-min defs (map) slot-m (cons ins acc) chg))
+         (xa-be-x64-fwd-imm-ovf-loop r1 safe-slot-min defs (map) slot-m unal (cons ins acc) chg))
         (t
-         (xa-be-x64-fwd-imm-ovf-loop r1 safe-slot-min defs (map) (map) (cons ins acc) chg))))))
+         (xa-be-x64-fwd-imm-ovf-loop r1 safe-slot-min defs (map) (map) nil (cons ins acc) chg))))))
 
 ;; Fold caller spilled-immediate overflow-arg loads directly into `(150 tc-off imm)` before dead-slot-stores runs.
 ;; Zero-alloc 2-bit pre-check for `xa-be-x64-fcmp-br-opt` (bit 0) and `xa-be-x64-xs-dep-break` (bit 1).
@@ -2378,7 +2387,7 @@
   (if (or (null ir) (fx>= safe-slot-min 0) (not (xa-be-x64-ovf-has-cand-p ir)))
     ir
     (let* ((defs (xa-be-x64-ovf-collect-defs ir (map)))
-           (r (xa-be-x64-fwd-imm-ovf-loop ir safe-slot-min defs (map) (map) nil nil)))
+           (r (xa-be-x64-fwd-imm-ovf-loop ir safe-slot-min defs (map) (map) nil nil nil)))
       (if (cdr r) (car r) ir))))
 
 ;; True when `lbl` is a known noreturn runtime error/trap target that never returns to clobber `tc[512..]`.

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 104 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 109 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2115,22 +2115,78 @@ def xa_be_a64_pp_ref_lbls(xs, m):
             tgt = (lambda __xar_k: (head(tail(ins)) if al_equal(__xar_k, sym("b")) or al_equal(__xar_k, sym("b-far")) else (nth(2, ins) if al_equal(__xar_k, sym("adr-lbl")) or al_equal(__xar_k, sym("adr-lbl-add")) or al_equal(__xar_k, sym("adr-ldr-x")) else (nth(3, ins) if al_equal(__xar_k, sym("adr-str-x")) else xa_be_a64_lh_jmp_tgt(ins)))))(op)
             return xa_be_a64_pp_ref_lbls(tail(xs), (m if (tgt is None) else map_put(m, tgt, True)))
 
-# Remove all `[x29, off] -> reg` entries whose mapped reg is in bitmask `def-m`.
+# Delete every `[x29, off]` entry in `fm` whose current mapped register equals `r`.
 # local
-def xa_be_a64_fp_kill_mask(ks, def_m, m):
-    if (ks is None):
-        return m
-    elif al_truthy((
-        lambda r:
-            (numberp(r) and al_bool((not al_num_eq((def_m & al_wrap((1 << (r & 63)))), 0))))
-    )(m.get(head(ks)))):
-        return xa_be_a64_fp_kill_mask(tail(ks), def_m, map_del(m, head(ks)))
+def xa_be_a64_fp_kill_offs(offs, r: int, fm):
+    if (offs is None):
+        return fm
     else:
-        return xa_be_a64_fp_kill_mask(tail(ks), def_m, m)
+        o = head(offs)
+        cur = fm.get(o)
+        return xa_be_a64_fp_kill_offs(tail(offs), r, (map_del(fm, o) if (numberp(cur) and al_num_eq(cur, r)) else fm))
+
+# Remove all `[x29, off] -> r` entries from state `st` (`st[0..28]` reverse lists, `st[29]` forward map) in O(k).
+# local
+# !unique: st: !vec, -> !vec
+def xa_be_a64_fp_kill_reg(r: int, st: list[Any]) -> list[Any]:
+    offs = al_vec_ref(st, r)
+    if (offs is None):
+        return st
+    else:
+        fm1 = xa_be_a64_fp_kill_offs(offs, r, st[29])
+        return vec_set(vec_set(st, r, None), 29, fm1)
+
+# Kill all `[x29, off] -> reg` entries whose reg bit is set in `mask`, clearing only matching reverse buckets.
+# local
+# !unique: st: !vec, -> !vec
+def xa_be_a64_fp_kill_mask(mask: int, r: int, st: list[Any]) -> list[Any]:
+    if al_num_eq(mask, 0):
+        return st
+    elif al_num_eq((mask & 1), 0):
+        return xa_be_a64_fp_kill_mask((mask >> 1), al_wrap((r + 1)), st)
+    else:
+        return xa_be_a64_fp_kill_mask((mask >> 1), al_wrap((r + 1)), xa_be_a64_fp_kill_reg(r, st))
+
+# Reset active reverse-index buckets indicated by `mask` and clear forward map `st[29]` in place.
+# local
+# !unique: st: !vec, -> !vec
+def xa_be_a64_fp_clear_st(mask: int, r: int, st: list[Any]) -> list[Any]:
+    if al_num_eq(mask, 0):
+        if al_num_eq(al_len(st[29]), 0):
+            return st
+        else:
+            return vec_set(st, 29, {})
+    elif al_num_eq((mask & 1), 0):
+        return xa_be_a64_fp_clear_st((mask >> 1), al_wrap((r + 1)), st)
+    else:
+        return xa_be_a64_fp_clear_st((mask >> 1), al_wrap((r + 1)), vec_set(st, r, None))
+
+# Record `[x29, off] -> r` in forward map `st[29]` and reverse bucket `st[r]` unless already mapped to `r`.
+# local
+# !unique: st: !vec, -> !vec
+def xa_be_a64_fp_put(off: int, r: int, st: list[Any]) -> list[Any]:
+    fm = st[29]
+    cur = fm.get(off)
+    if (numberp(cur) and al_num_eq(cur, r)):
+        return st
+    else:
+        offs = al_vec_ref(st, r)
+        return vec_set(vec_set(st, r, cons(off, offs)), 29, map_put(fm, off, r))
+
+# Delete `[x29, off]` from forward map `st[29]` (stale reverse entries self-clean on register kill).
+# local
+# !unique: st: !vec, -> !vec
+def xa_be_a64_fp_del(off: int, st: list[Any]) -> list[Any]:
+    fm = st[29]
+    if (off in fm):
+        return vec_set(st, 29, map_del(fm, off))
+    else:
+        return st
 
 # Intra-block `[x29, off]` spill/root slot reload forwarding across conditional branches and unreferenced labels (`safe-min <= off < -8`).
 # local
-def xa_be_a64_pp_fwd_fp_loop(xs, refl, safe_min, fm, acc, chg):
+# !unique: st: !vec
+def xa_be_a64_pp_fwd_fp_loop(xs, refl, safe_min, st: list[Any], rm_mask: int, acc, chg):
     if (xs is None):
         if al_truthy(chg):
             return reverse(acc)
@@ -2141,7 +2197,7 @@ def xa_be_a64_pp_fwd_fp_loop(xs, refl, safe_min, fm, acc, chg):
         op = head(ins)
         r1 = tail(xs)
         if (al_eq(op, sym("lbl")) and (not (refl is None)) and (not (head(tail(ins)) in refl))):
-            return xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, fm, cons(ins, acc), chg)
+            return xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, st, rm_mask, cons(ins, acc), chg)
         elif (al_eq(op, sym("lbl")) or
             al_eq(op, sym("bl")) or
             al_eq(op, sym("blr")) or
@@ -2151,7 +2207,7 @@ def xa_be_a64_pp_fwd_fp_loop(xs, refl, safe_min, fm, acc, chg):
             al_eq(op, sym("ret")) or
             al_eq(op, sym("br")) or
             al_eq(op, sym("brk"))):
-            return xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, {}, cons(ins, acc), chg)
+            return xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, xa_be_a64_fp_clear_st(rm_mask, 0, st), 0, cons(ins, acc), chg)
         elif ((al_eq(op, sym("ldur-x")) or al_eq(op, sym("ldr-x"))) and
             al_num_eq(nth(2, ins), 29) and
             (nth(3, ins) >= safe_min) and
@@ -2159,91 +2215,106 @@ def xa_be_a64_pp_fwd_fp_loop(xs, refl, safe_min, fm, acc, chg):
             (nth(1, ins) < 29)):
             rd = nth(1, ins)
             off = nth(3, ins)
+            fm = st[29]
             hit = (fm.get(off) if (off in fm) else -1)
             if al_num_eq(hit, rd):
-                return xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, fm, acc, True)
+                return xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, st, rm_mask, acc, True)
             elif (hit >= 0):
-                fm1 = xa_be_a64_fp_kill_mask(map_keys(fm), al_wrap((1 << (rd & 63))), fm)
-                return xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, map_put(fm1, off, hit), cons([sym("mov-rr"), rd, hit], acc), True)
+                bit = al_wrap((1 << (rd & 63)))
+                st1: list[Any] = (st if al_num_eq((rm_mask & bit), 0) else xa_be_a64_fp_kill_reg(rd, st))  # !unique
+                rm1 = (rm_mask & (-1 ^ bit))
+                return xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, st1, rm1, cons([sym("mov-rr"), rd, hit], acc), True)
             else:
-                fm1 = xa_be_a64_fp_kill_mask(map_keys(fm), al_wrap((1 << (rd & 63))), fm)
-                return xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, (fm1 if (al_num_eq(rd, 16) or al_num_eq(rd, 17)) else map_put(fm1, off, rd)), cons(ins, acc), chg)
+                bit = al_wrap((1 << (rd & 63)))
+                st1: list[Any] = (st if al_num_eq((rm_mask & bit), 0) else xa_be_a64_fp_kill_reg(rd, st))  # !unique
+                rm1 = (rm_mask & (-1 ^ bit))
+                keep = (al_bool((not al_num_eq(rd, 16))) and al_bool((not al_num_eq(rd, 17))))
+                return xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, (xa_be_a64_fp_put(off, rd, st1) if al_truthy(keep) else st1), ((rm1 | bit) if al_truthy(keep) else rm1), cons(ins, acc), chg)
         elif ((al_eq(op, sym("stur-x")) or al_eq(op, sym("str-x"))) and al_num_eq(nth(2, ins), 29)):
             rv = nth(1, ins)
             off = nth(3, ins)
-            fm1 = ({} if (not al_num_eq((off & 7), 0)) else map_del(fm, off))
-            fm2 = (
-                map_put(fm1, off, rv)
-                if (al_num_eq((off & 7), 0) and
-                    (off >= safe_min) and
-                    (off < -8) and
-                    (rv < 29) and
-                    (not al_num_eq(rv, 16)) and
-                    (not al_num_eq(rv, 17)))
-                else fm1
-            )
-            return xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, fm2, cons(ins, acc), chg)
+            if (not al_num_eq((off & 7), 0)):
+                return xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, xa_be_a64_fp_clear_st(rm_mask, 0, st), 0, cons(ins, acc), chg)
+            else:
+                st1: list[Any] = xa_be_a64_fp_del(off, st)  # !unique
+                ok = (
+                    al_bool((off >= safe_min)) and
+                    (
+                        al_bool((off < -8)) and
+                        (al_bool((rv < 29)) and (al_bool((not al_num_eq(rv, 16))) and al_bool((not al_num_eq(rv, 17)))))
+                    )
+                )
+                return xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, (xa_be_a64_fp_put(off, rv, st1) if al_truthy(ok) else st1), ((rm_mask | al_wrap((1 << (rv & 63)))) if al_truthy(ok) else rm_mask), cons(ins, acc), chg)
         elif (al_eq(op, sym("stp-off")) and al_num_eq(nth(3, ins), 29)):
             rt1 = nth(1, ins)
             rt2 = nth(2, ins)
             o1 = al_wrap((nth(4, ins) * 8))
             o2 = al_wrap((o1 + 8))
-            fm1 = map_del(map_del(fm, o1), o2)
-            fm2 = (
-                map_put(fm1, o1, rt1)
-                if ((o1 >= safe_min) and
-                    (o1 < -8) and
-                    (rt1 < 29) and
-                    (not al_num_eq(rt1, 16)) and
-                    (not al_num_eq(rt1, 17)))
-                else fm1
+            st1: list[Any] = xa_be_a64_fp_del(o2, xa_be_a64_fp_del(o1, st))  # !unique
+            ok1 = (
+                al_bool((o1 >= safe_min)) and
+                (
+                    al_bool((o1 < -8)) and
+                    (
+                        al_bool((rt1 < 29)) and
+                        (al_bool((not al_num_eq(rt1, 16))) and al_bool((not al_num_eq(rt1, 17))))
+                    )
+                )
             )
-            fm3 = (
-                map_put(fm2, o2, rt2)
-                if ((o2 >= safe_min) and
-                    (o2 < -8) and
-                    (rt2 < 29) and
-                    (not al_num_eq(rt2, 16)) and
-                    (not al_num_eq(rt2, 17)))
-                else fm2
+            ok2 = (
+                al_bool((o2 >= safe_min)) and
+                (
+                    al_bool((o2 < -8)) and
+                    (
+                        al_bool((rt2 < 29)) and
+                        (al_bool((not al_num_eq(rt2, 16))) and al_bool((not al_num_eq(rt2, 17))))
+                    )
+                )
             )
-            return xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, fm3, cons(ins, acc), chg)
+            st2: list[Any] = (xa_be_a64_fp_put(o1, rt1, st1) if al_truthy(ok1) else st1)  # !unique
+            rm2 = ((rm_mask | al_wrap((1 << (rt1 & 63)))) if al_truthy(ok1) else rm_mask)
+            return xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, (xa_be_a64_fp_put(o2, rt2, st2) if al_truthy(ok2) else st2), ((rm2 | al_wrap((1 << (rt2 & 63)))) if al_truthy(ok2) else rm2), cons(ins, acc), chg)
         elif (al_eq(op, sym("ldp-off")) and al_num_eq(nth(3, ins), 29)):
             rt1 = nth(1, ins)
             rt2 = nth(2, ins)
             o1 = al_wrap((nth(4, ins) * 8))
             o2 = al_wrap((o1 + 8))
             dm = ((al_wrap((1 << (rt1 & 63))) if (rt1 < 29) else 0) | (al_wrap((1 << (rt2 & 63))) if (rt2 < 29) else 0))
-            fm1 = (
-                {}
-                if (al_num_eq(rt1, 29) or al_num_eq(rt2, 29))
-                else xa_be_a64_fp_kill_mask(map_keys(fm), dm, fm)
+            clr = (al_bool(al_num_eq(rt1, 29)) or al_bool(al_num_eq(rt2, 29)))
+            hit = (0 if al_truthy(clr) else (rm_mask & dm))
+            st1: list[Any] = (xa_be_a64_fp_clear_st(rm_mask, 0, st) if al_truthy(clr) else (st if al_num_eq(hit, 0) else xa_be_a64_fp_kill_mask(hit, 0, st)))  # !unique
+            rm1 = (0 if al_truthy(clr) else (rm_mask & (-1 ^ hit)))
+            ok1 = (
+                al_bool((o1 >= safe_min)) and
+                (
+                    al_bool((o1 < -8)) and
+                    (
+                        al_bool((rt1 < 29)) and
+                        (al_bool((not al_num_eq(rt1, 16))) and al_bool((not al_num_eq(rt1, 17))))
+                    )
+                )
             )
-            fm2 = (
-                map_put(fm1, o1, rt1)
-                if ((o1 >= safe_min) and
-                    (o1 < -8) and
-                    (rt1 < 29) and
-                    (not al_num_eq(rt1, 16)) and
-                    (not al_num_eq(rt1, 17)))
-                else fm1
+            ok2 = (
+                al_bool((o2 >= safe_min)) and
+                (
+                    al_bool((o2 < -8)) and
+                    (
+                        al_bool((rt2 < 29)) and
+                        (al_bool((not al_num_eq(rt2, 16))) and al_bool((not al_num_eq(rt2, 17))))
+                    )
+                )
             )
-            fm3 = (
-                map_put(fm2, o2, rt2)
-                if ((o2 >= safe_min) and
-                    (o2 < -8) and
-                    (rt2 < 29) and
-                    (not al_num_eq(rt2, 16)) and
-                    (not al_num_eq(rt2, 17)))
-                else fm2
-            )
-            return xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, fm3, cons(ins, acc), chg)
+            st2: list[Any] = (xa_be_a64_fp_put(o1, rt1, st1) if al_truthy(ok1) else st1)  # !unique
+            rm2 = ((rm1 | al_wrap((1 << (rt1 & 63)))) if al_truthy(ok1) else rm1)
+            return xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, (xa_be_a64_fp_put(o2, rt2, st2) if al_truthy(ok2) else st2), ((rm2 | al_wrap((1 << (rt2 & 63)))) if al_truthy(ok2) else rm2), cons(ins, acc), chg)
+        elif al_num_eq(rm_mask, 0):
+            return xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, st, 0, cons(ins, acc), chg)
         elif ((al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("stur-x")) or al_equal(__xar_k, sym("str-x")) or al_equal(__xar_k, sym("stur-w")) or al_equal(__xar_k, sym("str-w")) or al_equal(__xar_k, sym("stur-h")) or al_equal(__xar_k, sym("str-h")) or al_equal(__xar_k, sym("stur-b")) or al_equal(__xar_k, sym("str-b")) or al_equal(__xar_k, sym("stur-d")) or al_equal(__xar_k, sym("str-d")) or al_equal(__xar_k, sym("stur-s")) or al_equal(__xar_k, sym("str-s")) or al_equal(__xar_k, sym("stur-q")) or al_equal(__xar_k, sym("str-q")) or al_equal(__xar_k, sym("str-rx")) or al_equal(__xar_k, sym("str-rw")) or al_equal(__xar_k, sym("str-rh")) or al_equal(__xar_k, sym("str-rb")) or al_equal(__xar_k, sym("str-rd")) or al_equal(__xar_k, sym("str-rs")) or al_equal(__xar_k, sym("str-rq")) or al_equal(__xar_k, sym("stlr-x")) or al_equal(__xar_k, sym("stlr-w")) or al_equal(__xar_k, sym("stlr-h")) or al_equal(__xar_k, sym("stlr-b")) else None))(op)) and
                 (al_num_eq(nth(2, ins), 29) or al_num_eq(nth(2, ins), 31))) or
             (al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("stp-off")) or al_equal(__xar_k, sym("stp-d-off")) or al_equal(__xar_k, sym("stp-q-off")) or al_equal(__xar_k, sym("stp-pre")) or al_equal(__xar_k, sym("ldp-post")) else None))(op)) and
                 (al_num_eq(nth(3, ins), 29) or al_num_eq(nth(3, ins), 31))) or
             al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("stlxr-x")) or al_equal(__xar_k, sym("stlxr-w")) or al_equal(__xar_k, sym("stlxr-h")) or al_equal(__xar_k, sym("stlxr-b")) or al_equal(__xar_k, sym("casal-x")) or al_equal(__xar_k, sym("casal-w")) or al_equal(__xar_k, sym("casal-h")) or al_equal(__xar_k, sym("casal-b")) or al_equal(__xar_k, sym("ldaddal-x")) or al_equal(__xar_k, sym("ldaddal-w")) or al_equal(__xar_k, sym("ldaddal-h")) or al_equal(__xar_k, sym("ldaddal-b")) or al_equal(__xar_k, sym("swpal-x")) or al_equal(__xar_k, sym("swpal-w")) or al_equal(__xar_k, sym("swpal-h")) or al_equal(__xar_k, sym("swpal-b")) or al_equal(__xar_k, sym("ldsetal-x")) or al_equal(__xar_k, sym("ldsetal-w")) or al_equal(__xar_k, sym("ldclral-x")) or al_equal(__xar_k, sym("ldclral-w")) or al_equal(__xar_k, sym("adr-str-x")) else None))(op))):
-            return xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, {}, cons(ins, acc), chg)
+            return xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, xa_be_a64_fp_clear_st(rm_mask, 0, st), 0, cons(ins, acc), chg)
         else:
             ud = xa_be_a64_peep_live_ud(ins, 0, 0, None)
             dm0 = (ud >> 29)
@@ -2252,16 +2323,26 @@ def xa_be_a64_pp_fwd_fp_loop(xs, refl, safe_min, fm, acc, chg):
                 if (al_eq(op, sym("movk")) and (nth(1, ins) < 29))
                 else dm0
             )
-            fm1 = ({} if al_num_eq(ud, 536870911) else ({} if ((al_eq(op, sym("movk")) or al_truthy(xa_be_a64_peep_single_gpr_def_p(op))) and
-                al_equal(nth(1, ins), 29)) else (fm if al_num_eq(dm, 0) else xa_be_a64_fp_kill_mask(map_keys(fm), dm, fm))))
-            return xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, fm1, cons(ins, acc), chg)
+            clr = (
+                True
+                if al_num_eq(ud, 536870911)
+                else (
+                    al_equal(nth(1, ins), 29)
+                    if al_truthy((True if al_eq(op, sym("movk")) else xa_be_a64_peep_single_gpr_def_p(op)))
+                    else None
+                )
+            )
+            hit = (0 if al_truthy(clr) else (rm_mask & dm))
+            st1: list[Any] = (xa_be_a64_fp_clear_st(rm_mask, 0, st) if al_truthy(clr) else (st if al_num_eq(hit, 0) else xa_be_a64_fp_kill_mask(hit, 0, st)))  # !unique
+            rm1 = (0 if al_truthy(clr) else (rm_mask & (-1 ^ hit)))
+            return xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, st1, rm1, cons(ins, acc), chg)
 
 # Run intra-block `[x29, off]` frame reload forwarding when `safe-min < -8` (returns `xs` eq-identical if unchanged).
 def xa_be_a64_pp_fwd_fp_reloads(xs, safe_min):
     if (safe_min >= -8):
         return xs
     else:
-        r = xa_be_a64_pp_fwd_fp_loop(xs, xa_be_a64_pp_ref_lbls(xs, {}), safe_min, {}, None, None)
+        r = xa_be_a64_pp_fwd_fp_loop(xs, xa_be_a64_pp_ref_lbls(xs, {}), safe_min, vec_set(xa_air_mk_vec_fill(30, None), 29, {}), 0, None, None)
         if (r is None):
             return xs
         else:

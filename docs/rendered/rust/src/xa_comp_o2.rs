@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 158 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 178 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -43,21 +43,6 @@ pub fn xa_euv_bnds_has_p(bnds: Val, vname: Val) -> Val {
     }
 }
 
-/// Queues `let*` initializer RHSs and body onto the variable-use stack, stopping once a binding shadows `vname`.
-pub fn xa_euv_push_letstar(bnds: Val, body: Val, stk: Val, vname: Val) -> Val {
-    if bnds.is_none() {
-        xa_rev_prepend(body, stk)
-    } else {
-        let b = head(bnds);
-        let s1 = cons(nth(1, b), stk);
-        if (pairp(b) && (xa_mac_bnd_var(b).to_string() == vname)) {
-            s1
-        } else {
-            xa_euv_push_letstar(tail(bnds), body, s1, vname)
-        }
-    }
-}
-
 /// Lexical-scope-aware explicit-stack scan testing whether `vname` occurs free in any queued expression.
 pub fn xa_euv_loop(stk: Val, vname: Val) -> Val {
     if stk.is_none() {
@@ -70,6 +55,20 @@ pub fn xa_euv_loop(stk: Val, vname: Val) -> Val {
                 true
             } else {
                 xa_euv_loop(rem, vname)
+            }
+        } else if (vecp(expr) && (expr.len() == 3) && al_eq(expr[0], sym("xa-euv-ls"))) {
+            let bnds = expr[1];
+            let body = expr[2];
+            if bnds.is_none() {
+                xa_euv_loop(xa_rev_prepend(body, rem), vname)
+            } else {
+                let b = head(bnds);
+                let rhs = nth(1, b);
+                if (pairp(b) && (xa_mac_bnd_var(b).to_string() == vname)) {
+                    xa_euv_loop(cons(rhs, rem), vname)
+                } else {
+                    xa_euv_loop(cons(rhs, cons(vec![sym("xa-euv-ls"), tail(bnds), body], rem)), vname)
+                }
             }
         } else if pairp(expr).is_none() {
             xa_euv_loop(rem, vname)
@@ -91,7 +90,7 @@ pub fn xa_euv_loop(stk: Val, vname: Val) -> Val {
                         xa_euv_loop(xa_rev_prepend(tail(args), s1), vname)
                     }
                 } else if (hn == "let*") {
-                    xa_euv_loop(xa_euv_push_letstar(head(args), tail(args), rem, vname), vname)
+                    xa_euv_loop(cons(vec![sym("xa-euv-ls"), head(args), tail(args)], rem), vname)
                 } else if (hn == "mv-let") {
                     let s1 = cons(nth(1, args), rem);
                     if al_truthy(&(xa_euv_sym_in_list_p(head(args), vname))) {
@@ -3195,6 +3194,633 @@ pub fn xa_o2_try_cse_in(vname: Val, rhs: Val, scope: Val, allb: Val, idx: Val, i
                 }
             }
         }
+    }
+}
+
+/// Prepends canonical prefix-free key segments for atomic or `(quote atom)` arg `a` onto reversed `acc`, or nil if non-flat.
+// local
+fn xa_o2_cse_arg_push(a: Val, acc: Val) -> Val {
+    if a.is_none() {
+        cons(" n", acc)
+    } else if symbolp(a) {
+        let s = a.to_string();
+        cons(s, cons(":", cons(s.len().to_string(), cons(" s", acc))))
+    } else if stringp(a) {
+        cons(a, cons(":", cons(a.len().to_string(), cons(" q", acc))))
+    } else if al_truthy(&(xa_o2_fixnum_lit_p(a))) {
+        cons(a.to_string(), cons(" i", acc))
+    } else if (pairp(a) &&
+        symbolp(head(a)) &&
+        (head(a).to_string() == "quote") &&
+        pairp(tail(a)) &&
+        tail(tail(a)).is_none()) {
+        let qv = nth(1, a);
+        if qv.is_none() {
+            cons(" Qn", acc)
+        } else if symbolp(qv) {
+            let s = qv.to_string();
+            cons(s, cons(":", cons(s.len().to_string(), cons(" Qs", acc))))
+        } else if stringp(qv) {
+            cons(qv, cons(":", cons(qv.len().to_string(), cons(" Qq", acc))))
+        } else if al_truthy(&(xa_o2_fixnum_lit_p(qv))) {
+            cons(qv.to_string(), cons(" Qi", acc))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Collects canonical key segments for flat CSE arguments `args` in reverse onto `acc`, joining once via `bytes-concat`.
+// local
+fn xa_o2_cse_args_key(args: Val, acc: Val) -> Val {
+    if args.is_none() {
+        bytes_concat(reverse(acc))
+    } else {
+        let na = xa_o2_cse_arg_push(head(args), acc);
+        if na.is_none() {
+            None
+        } else {
+            xa_o2_cse_args_key(tail(args), na)
+        }
+    }
+}
+
+/// Returns an injective canonical key string when `expr` is a flat CSE-shaped call `(op atom...)`, else nil.
+pub fn xa_o2_cse_flat_key(expr: Val) -> Val {
+    if (pairp(expr).is_none() || symbolp(head(expr)).is_none()) {
+        None
+    } else {
+        let hn = head(expr).to_string();
+        if (al_truthy(&(xa_o2_special_head_p(hn))) || al_truthy(&(xa_o2_noncall_head_p(hn)))) {
+            None
+        } else {
+            xa_o2_cse_args_key(tail(expr), vec![hn, ":", hn.len().to_string()])
+        }
+    }
+}
+
+/// Explicit-stack lexical free-variable collector matching `xa-euv-loop`, updating `!map` `fvs` in place.
+// !unique: fvs: !map, -> !map
+pub fn xa_o2_fv_add(stk: Val, fvs: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if stk.is_none() {
+        fvs
+    } else {
+        let top = head(stk);
+        let rem = tail(stk);
+        let expr = head(top);
+        let shad = tail(top);
+        if symbolp(expr) {
+            let nm = expr.to_string();
+            xa_o2_fv_add(rem, (if (!((xa_sb_has_p(nm, shad)).is_none())) { fvs } else { map_put(fvs, nm, true) }))
+        } else if pairp(expr).is_none() {
+            xa_o2_fv_add(rem, fvs)
+        } else {
+            let hd = head(expr);
+            let args = tail(expr);
+            if symbolp(hd).is_none() {
+                xa_o2_fv_add(xa_push_exprs_with(shad, rem, expr), fvs)
+            } else {
+                let hn = hd.to_string();
+                if ((hn == "quote") || (hn == "__xa_vec_lit")) {
+                    xa_o2_fv_add(rem, fvs)
+                } else if (hn == "let") {
+                    let bnds = head(args);
+                    let nshad = xa_sym_set_add_list(xa_cap_let_names(bnds, None), shad);
+                    xa_o2_fv_add(xa_push_let_rhss(bnds, shad, xa_push_exprs_with(nshad, rem, tail(args))), fvs)
+                } else if (hn == "let*") {
+                    let p = xa_o2_ord_push_letstar(head(args), shad, rem);
+                    xa_o2_fv_add(xa_push_exprs_with(head(p), tail(p), tail(args)), fvs)
+                } else if (hn == "mv-let") {
+                    let nshad = xa_sym_set_add_list(head(args), shad);
+                    xa_o2_fv_add(cons(cons(nth(1, args), shad), xa_push_exprs_with(nshad, rem, tail(tail(args)))), fvs)
+                } else if (hn == "lambda") {
+                    xa_o2_fv_add(xa_push_exprs_with(xa_sym_set_add_list(head(args), shad), rem, tail(args)), fvs)
+                } else if (hn == "case") {
+                    xa_o2_fv_add(cons(cons(head(args), shad), xa_push_case_clauses(tail(args), shad, rem)), fvs)
+                } else if (hn == "cond") {
+                    xa_o2_fv_add(xa_push_cond_clauses(args, shad, rem), fvs)
+                } else if (hn == "__xa_setq") {
+                    let tn = head(args).to_string();
+                    let f1: HashMap<Val, Val> = (if (!((xa_sb_has_p(tn, shad)).is_none())) { fvs } else { map_put(fvs, tn, true) }); // !unique
+                    xa_o2_fv_add(cons(cons(nth(1, args), shad), rem), f1)
+                } else if (hn == "__xa_uniq") {
+                    xa_o2_fv_add((if pairp(tail(args)) { cons(cons(nth(1, args), shad), rem) } else { rem }), fvs)
+                } else if ((hn == "if") ||
+                    (hn == "and") ||
+                    (hn == "or") ||
+                    (hn == "progn") ||
+                    (hn == "__xa_while") ||
+                    (hn == "catch-return") ||
+                    (hn == "return-val") ||
+                    (hn == "values") ||
+                    (hn == "with-arena")) {
+                    xa_o2_fv_add(xa_push_exprs_with(shad, rem, args), fvs)
+                } else {
+                    xa_o2_fv_add(xa_push_exprs_with(shad, rem, args), (if (!((xa_sb_has_p(hn, shad)).is_none())) { fvs } else { map_put(fvs, hn, true) }))
+                }
+            }
+        }
+    }
+}
+
+/// Explicit-stack collector of flat CSE keys (`track-dups=nil` returns `seen`; `track-dups=t` returns `dups`).
+// !unique: seen: !map, dups: !map, -> !map
+pub fn xa_o2_cex_scan(stk: Val, seen: HashMap<Val, Val>, dups: HashMap<Val, Val>, track_dups: Val) -> HashMap<Val, Val> {
+    if stk.is_none() {
+        if al_truthy(&(track_dups)) {
+            dups
+        } else {
+            seen
+        }
+    } else {
+        let expr = head(stk);
+        let rem = tail(stk);
+        if pairp(expr).is_none() {
+            xa_o2_cex_scan(rem, seen, dups, track_dups)
+        } else {
+            let hd = head(expr);
+            let args = tail(expr);
+            if symbolp(hd).is_none() {
+                xa_o2_cex_scan(xa_rev_prepend(expr, rem), seen, dups, track_dups)
+            } else {
+                let __xar_case_k = hd;
+                if __xar_case_k == sym("quote") {
+                    xa_o2_cex_scan(rem, seen, dups, track_dups)
+                } else if __xar_case_k == sym("let") || __xar_case_k == sym("let*") {
+                    xa_o2_cex_scan(xa_push_mc_rhss(head(args), xa_rev_prepend(tail(args), rem)), seen, dups, track_dups)
+                } else if __xar_case_k == sym("mv-let") {
+                    xa_o2_cex_scan(cons(nth(1, args), xa_rev_prepend(tail(tail(args)), rem)), seen, dups, track_dups)
+                } else if __xar_case_k == sym("lambda") {
+                    xa_o2_cex_scan(xa_rev_prepend(tail(args), rem), seen, dups, track_dups)
+                } else if __xar_case_k == sym("case") {
+                    xa_o2_cex_scan(cons(head(args), xa_ref_scan_push_case(tail(args), rem)), seen, dups, track_dups)
+                } else if __xar_case_k == sym("cond") {
+                    xa_o2_cex_scan(xa_leaf_cond_push(args, rem), seen, dups, track_dups)
+                } else {
+                    let hn = hd.to_string();
+                    if (hn == "__xa_vec_lit") {
+                        xa_o2_cex_scan(rem, seen, dups, track_dups)
+                    } else if (hn == "__xa_setq") {
+                        xa_o2_cex_scan((if pairp(tail(args)) { cons(nth(1, args), rem) } else { rem }), seen, dups, track_dups)
+                    } else {
+                        let k = xa_o2_cse_flat_key(expr);
+                        if k.is_none() {
+                            xa_o2_cex_scan(xa_rev_prepend(args, rem), seen, dups, track_dups)
+                        } else if (al_truthy(&(track_dups)) && seen.contains_key(k)) {
+                            xa_o2_cex_scan(rem, seen, map_put(dups, k, true), track_dups)
+                        } else {
+                            xa_o2_cex_scan(rem, map_put(seen, k, true), dups, track_dups)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Returns the current scope-local binding version of `nm` in `vers` (0 when unshadowed).
+// local
+fn xa_o2_cse_td_ver(vers: Val, nm: Val) -> Val {
+    let v = vers.get(nm);
+    if v.is_none() {
+        0
+    } else {
+        v
+    }
+}
+
+/// Increments the scope-local binding version of variable name `nm` in `vers` in O(1).
+// local
+fn xa_o2_cse_td_bump1(nm: Val, vers: Val) -> Val {
+    map_put(vers, nm, al_wrap((xa_o2_cse_td_ver(vers, nm) + 1)))
+}
+
+/// Increments scope-local binding versions for every symbol or string name in `xs`.
+// local
+fn xa_o2_cse_td_bump_xs(xs: Val, vers: Val) -> Val {
+    if xs.is_none() {
+        vers
+    } else {
+        let x = head(xs);
+        xa_o2_cse_td_bump_xs(tail(xs), xa_o2_cse_td_bump1((if symbolp(x) { x.to_string() } else { x }), vers))
+    }
+}
+
+/// Snapshots `(nm . ver)` pairs for every watched name in `watched` against current `vers`.
+// local
+fn xa_o2_cse_td_snap(watched: Val, vers: Val, acc: Val) -> Val {
+    if watched.is_none() {
+        acc
+    } else {
+        let nm = head(watched);
+        xa_o2_cse_td_snap(tail(watched), vers, cons(cons(nm, xa_o2_cse_td_ver(vers, nm)), acc))
+    }
+}
+
+/// True when every `(nm . ver)` pair in `wvers` still matches its current binding version in `vers`.
+// local
+fn xa_o2_cse_td_wvers_ok_p(wvers: Val, vers: Val) -> Val {
+    if wvers.is_none() {
+        true
+    } else {
+        let p = head(wvers);
+        if (xa_o2_cse_td_ver(vers, head(p)) == tail(p)) {
+            xa_o2_cse_td_wvers_ok_p(tail(wvers), vers)
+        } else {
+            None
+        }
+    }
+}
+
+/// Looks up a live capture-safe copy-prop replacement for `nm` in `cpenv`, returning `(t . repl)` or nil.
+// local
+fn xa_o2_cse_td_cp_hit(nm: Val, cpenv: Val, vers: Val) -> Val {
+    let hit = cpenv.get(nm);
+    if ((!hit.is_none()) &&
+        (xa_o2_cse_td_ver(vers, nm) == hit[1]) &&
+        al_truthy(&({
+            let rnm = hit[2];
+            (rnm.is_none() || (xa_o2_cse_td_ver(vers, rnm) == hit[3]))
+        }))) {
+        cons(true, hit[0])
+    } else {
+        None
+    }
+}
+
+/// Looks up a live CSE replacement for flat call `expr` with key `k` in `avail` under `vers`, else returns `expr`.
+// local
+fn xa_o2_cse_td_avail_hit(k: Val, expr: Val, avail: Val, vers: Val) -> Val {
+    let hit = (if k.is_none() { None } else { avail.get(k) });
+    if ((!hit.is_none()) &&
+        al_truthy(&(xa_o2_cse_td_wvers_ok_p(nth(2, hit), vers))) &&
+        al_truthy(&(xa_ast_equal_p(expr, nth(1, hit))))) {
+        string_to_symbol(nth(0, hit))
+    } else {
+        expr
+    }
+}
+
+/// Explicit-stack list driver for top-down versioned CSE and copy-prop substitution.
+// local
+fn xa_o2_cse_td_list(xs: Val, avail: Val, cpenv: Val, vers: Val, kstk: Val) -> Val {
+    if xs.is_none() {
+        xa_o2_cse_td_cont(None, kstk)
+    } else if ((avail.len() == 0) && (cpenv.len() == 0)) {
+        xa_o2_cse_td_cont(xs, kstk)
+    } else {
+        xa_o2_cse_td_eval(head(xs), avail, cpenv, vers, cons(vec![0, None, tail(xs), avail, cpenv, vers], kstk))
+    }
+}
+
+/// Explicit-stack `case` clause rewriter for top-down versioned CSE and copy-prop substitution.
+// local
+fn xa_o2_cse_td_clauses(cls: Val, avail: Val, cpenv: Val, vers: Val, kstk: Val) -> Val {
+    if cls.is_none() {
+        xa_o2_cse_td_cont(None, kstk)
+    } else {
+        xa_o2_cse_td_list(tail(head(cls)), avail, cpenv, vers, cons(vec![4, None, tail(cls), head(head(cls)), avail, cpenv, vers], kstk))
+    }
+}
+
+/// Explicit-stack top-down versioned CSE and copy-prop expression rewriter respecting lexical shadowing.
+// local
+fn xa_o2_cse_td_eval(expr: Val, avail: Val, cpenv: Val, vers: Val, kstk: Val) -> Val {
+    if ((avail.len() == 0) && (cpenv.len() == 0)) {
+        xa_o2_cse_td_cont(expr, kstk)
+    } else if symbolp(expr) {
+        let cp = (if (cpenv.len() == 0) { None } else { xa_o2_cse_td_cp_hit(expr.to_string(), cpenv, vers) });
+        xa_o2_cse_td_cont((if cp.is_none() { expr } else { tail(cp) }), kstk)
+    } else if pairp(expr).is_none() {
+        xa_o2_cse_td_cont(expr, kstk)
+    } else {
+        let hd = head(expr);
+        let args = tail(expr);
+        if symbolp(hd).is_none() {
+            xa_o2_cse_td_list(expr, avail, cpenv, vers, kstk)
+        } else {
+            let __xar_case_k = hd;
+            if __xar_case_k == sym("quote") {
+                xa_o2_cse_td_cont(expr, kstk)
+            } else if __xar_case_k == sym("let") || __xar_case_k == sym("let*") {
+                let bnds = head(args);
+                if bnds.is_none() {
+                    xa_o2_cse_td_list(tail(args), avail, cpenv, vers, cons(vec![1, vec![hd, None]], kstk))
+                } else {
+                    let b0 = head(bnds);
+                    xa_o2_cse_td_eval(nth(1, b0), avail, cpenv, vers, cons(
+                        vec![2, hd, None, tail(bnds), tail(args), head(b0), avail, cpenv, vers, al_eq(hd, sym("let*"))],
+                        kstk
+                    ))
+                }
+            } else if __xar_case_k == sym("cond") {
+                if args.is_none() {
+                    xa_o2_cse_td_cont(expr, kstk)
+                } else {
+                    xa_o2_cse_td_list(head(args), avail, cpenv, vers, cons(vec![3, None, tail(args), avail, cpenv, vers], cons(vec![1, vec![hd]], kstk)))
+                }
+            } else if __xar_case_k == sym("case") {
+                xa_o2_cse_td_eval(head(args), avail, cpenv, vers, cons(vec![5, hd, tail(args), avail, cpenv, vers], kstk))
+            } else if __xar_case_k == sym("mv-let") {
+                xa_o2_cse_td_eval(nth(1, args), avail, cpenv, vers, cons(vec![6, head(args), tail(tail(args)), avail, cpenv, vers], kstk))
+            } else if __xar_case_k == sym("lambda") {
+                xa_o2_cse_td_list(tail(args), avail, cpenv, xa_o2_cse_td_bump_xs(head(args), vers), cons(vec![1, vec![hd, head(args)]], kstk))
+            } else {
+                let hn = hd.to_string();
+                if (hn == "__xa_vec_lit") {
+                    xa_o2_cse_td_cont(expr, kstk)
+                } else if (hn == "__xa_setq") {
+                    xa_o2_cse_td_list(tail(args), avail, cpenv, vers, cons(vec![1, vec![hd, head(args)]], kstk))
+                } else if (cpenv.len() == 0) {
+                    let k = xa_o2_cse_flat_key(expr);
+                    if (!k.is_none()) {
+                        xa_o2_cse_td_cont(xa_o2_cse_td_avail_hit(k, expr, avail, vers), kstk)
+                    } else {
+                        xa_o2_cse_td_list(args, avail, cpenv, vers, cons(vec![1, vec![hd]], kstk))
+                    }
+                } else {
+                    let spec = al_or(xa_o2_special_head_p(hn), || xa_o2_noncall_head_p(hn));
+                    let hcp = (if al_truthy(&(spec)) { None } else { xa_o2_cse_td_cp_hit(hn, cpenv, vers) });
+                    let op = (if hcp.is_none() { hd } else { vec![sym("progn"), tail(hcp)] });
+                    xa_o2_cse_td_list(args, avail, cpenv, vers, cons(
+                        if (hcp.is_none() && (!al_truthy(&(spec))) && (avail.len() > 0)) {
+                            vec![7, op, avail, vers]
+                        } else {
+                            vec![1, vec![op]]
+                        },
+                        kstk
+                    ))
+                }
+            }
+        }
+    }
+}
+
+/// Continuation machine rebuilding ASTs during top-down versioned CSE and copy-prop substitution.
+// local
+fn xa_o2_cse_td_cont(val: Val, kstk: Val) -> Val {
+    if kstk.is_none() {
+        val
+    } else {
+        let fr = head(kstk);
+        let rem = tail(kstk);
+        let kind = fr[0];
+        match kind {
+            0 => {
+                let ndone = cons(val, fr[1]);
+                let todo = fr[2];
+                if todo.is_none() {
+                    xa_o2_cse_td_cont(reverse(ndone), rem)
+                } else {
+                    xa_o2_cse_td_eval(head(todo), fr[3], fr[4], fr[5], cons(vec![0, ndone, tail(todo), fr[3], fr[4], fr[5]], rem))
+                }
+            }
+            1 => {
+                xa_o2_cse_td_cont(xa_append_fast(fr[1], val), rem)
+            }
+            2 => {
+                let hd = fr[1];
+                let vsym = fr[5];
+                let ndone = cons(vec![vsym, val], fr[2]);
+                let btodo = fr[3];
+                let body = fr[4];
+                let av = fr[6];
+                let cp = fr[7];
+                let vs = fr[8];
+                if al_truthy(&(fr[9])) {
+                    let vs1 = xa_o2_cse_td_bump1((xa_mac_bnd_var(vec![vsym, None])).to_string(), vs);
+                    if btodo.is_none() {
+                        xa_o2_cse_td_list(body, av, cp, vs1, cons(vec![1, vec![hd, reverse(ndone)]], rem))
+                    } else {
+                        let bn = head(btodo);
+                        xa_o2_cse_td_eval(nth(1, bn), av, cp, vs1, cons(vec![2, hd, ndone, tail(btodo), body, head(bn), av, cp, vs1, true], rem))
+                    }
+                } else if btodo.is_none() {
+                    let rbnds = reverse(ndone);
+                    let vs1 = xa_o2_cse_td_bump_xs(xa_cap_let_names(rbnds, None), vs);
+                    xa_o2_cse_td_list(body, av, cp, vs1, cons(vec![1, vec![hd, rbnds]], rem))
+                } else {
+                    let bn = head(btodo);
+                    xa_o2_cse_td_eval(nth(1, bn), av, cp, vs, cons(vec![2, hd, ndone, tail(btodo), body, head(bn), av, cp, vs, None], rem))
+                }
+            }
+            3 => {
+                let ndone = cons(val, fr[1]);
+                let todo = fr[2];
+                if todo.is_none() {
+                    xa_o2_cse_td_cont(reverse(ndone), rem)
+                } else {
+                    xa_o2_cse_td_list(head(todo), fr[3], fr[4], fr[5], cons(vec![3, ndone, tail(todo), fr[3], fr[4], fr[5]], rem))
+                }
+            }
+            4 => {
+                let ndone = cons(cons(fr[3], val), fr[1]);
+                let todo = fr[2];
+                if todo.is_none() {
+                    xa_o2_cse_td_cont(reverse(ndone), rem)
+                } else {
+                    let nxt = head(todo);
+                    xa_o2_cse_td_list(tail(nxt), fr[4], fr[5], fr[6], cons(vec![4, ndone, tail(todo), head(nxt), fr[4], fr[5], fr[6]], rem))
+                }
+            }
+            5 => {
+                xa_o2_cse_td_clauses(fr[2], fr[3], fr[4], fr[5], cons(vec![1, vec![fr[1], val]], rem))
+            }
+            7 => {
+                let call = cons(fr[1], val);
+                xa_o2_cse_td_cont(xa_o2_cse_td_avail_hit(xa_o2_cse_flat_key(call), call, fr[2], fr[3]), rem)
+            }
+            _ => {
+                let vars = fr[1];
+                xa_o2_cse_td_list(fr[2], fr[3], fr[4], xa_o2_cse_td_bump_xs(vars, fr[5]), cons(vec![1, vec![sym("mv-let"), vars, val]], rem))
+            }
+        }
+    }
+}
+
+/// True when any untyped binding in `rbnds` has an atomic or quoted-symbol RHS eligible for top-down copy-prop.
+// local
+fn xa_o2_letstar_has_cp_p(rbnds: Val) -> Val {
+    if rbnds.is_none() {
+        None
+    } else {
+        let b = head(rbnds);
+        let rhs = nth(1, b);
+        al_or(
+            if pairp(head(b)).is_none() {
+                if rhs.is_none() {
+                    true
+                } else {
+                    if symbolp(rhs) {
+                        true
+                    } else {
+                        al_or(
+                            xa_o2_fixnum_lit_p(rhs),
+                            || (
+                                pairp(rhs) &&
+                                (
+                                    symbolp(head(rhs)) &&
+                                    (
+                                        (head(rhs).to_string() == "quote") &&
+                                        (pairp(tail(rhs)) && (tail(tail(rhs)).is_none() && symbolp(nth(1, rhs))))
+                                    )
+                                )
+                            )
+                        )
+                    }
+                }
+            } else {
+                None
+            },
+            || xa_o2_letstar_has_cp_p(tail(rbnds))
+        )
+    }
+}
+
+/// Builds forward list of booleans `suffix-has-ffi[k]` (true when any later binding RHS or `curbody` has FFI/impure calls).
+// local
+fn xa_o2_letstar_suffix_ffi(rbnds: Val, cur_ffi: Val, funs: Val, ctxinfo: Val, acc: Val) -> Val {
+    if rbnds.is_none() {
+        acc
+    } else {
+        xa_o2_letstar_suffix_ffi(tail(rbnds), if al_truthy(&(cur_ffi)) {
+            cur_ffi
+        } else {
+            xa_o2_cse_scope_has_ffi_p(vec![nth(1, head(rbnds))], funs, ctxinfo)
+        }, funs, ctxinfo, cons(cur_ffi, acc))
+    }
+}
+
+/// Updates `cpenv` for binding `bnm -> rhs` under version map `vers1`, storing live capture versions when `cp-ok`.
+// local
+fn xa_o2_letstar_td_cpenv(cp_ok: Val, bnm: Val, rhs: Val, cpenv: Val, vers1: Val) -> Val {
+    if al_truthy(&(cp_ok)) {
+        let rnm = xa_o2_copy_prop_sym_name(rhs);
+        map_put(cpenv, bnm, vec![
+            rhs,
+            xa_o2_cse_td_ver(vers1, bnm),
+            rnm,
+            (if rnm.is_none() { 0 } else { xa_o2_cse_td_ver(vers1, rnm) })
+        ])
+    } else if cpenv.contains_key(bnm) {
+        map_del(cpenv, bnm)
+    } else {
+        cpenv
+    }
+}
+
+/// Single-pass top-down versioned copy-prop and duplicate-gated CSE over `let*` bindings and body.
+// local
+fn xa_o2_letstar_td_loop(bnds: Val, envs: Val, sffi: Val, dups: Val, avail: Val, cpenv: Val, vers: Val, out_rbnds: Val, curbody: Val, mset: Val, globs: Val, ctxinfo: Val) -> Val {
+    if bnds.is_none() {
+        cons(
+            out_rbnds,
+            if ((avail.len() == 0) && (cpenv.len() == 0)) {
+                curbody
+            } else {
+                xa_o2_cse_td_list(curbody, avail, cpenv, vers, None)
+            }
+        )
+    } else {
+        let b = head(bnds);
+        let env = head(envs);
+        let rhs0 = nth(1, b);
+        let rhs = if (((avail.len() == 0) && (cpenv.len() == 0)) ||
+                (pairp(rhs0).is_none() && symbolp(rhs0).is_none())) {
+            rhs0
+        } else {
+            xa_o2_cse_td_eval(rhs0, avail, cpenv, vers, None)
+        };
+        let bnm = xa_mac_bnd_var(b).to_string();
+        let typed = pairp(head(b));
+        let oshad = nth(0, env);
+        let vers1 = xa_o2_cse_td_bump1(bnm, vers);
+        let cp_ok = if typed.is_none() {
+            if (xa_o2_uniq_sym_p(rhs, ctxinfo)).is_none() {
+                if (xa_sb_has_p(bnm, mset)).is_none() {
+                    xa_o2_copy_prop_rhs_p(rhs, bnm, mset, globs, xa_sb_has_p("t", oshad), oshad)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let ck = if (al_truthy(&(typed)) || al_truthy(&(cp_ok)) || (dups.len() == 0)) {
+            None
+        } else {
+            xa_o2_cse_flat_key(rhs)
+        };
+        let dup_hit = if (!ck.is_none()) {
+            if dups.contains_key(ck) {
+                true
+            } else {
+                if (!(al_eq(rhs, rhs0))) {
+                    {
+                        let k0 = xa_o2_cse_flat_key(rhs0);
+                        ((!k0.is_none()) && dups.contains_key(k0))
+                    }
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let watched = if ((!al_truthy(&(dup_hit))) ||
+                (bnm == "nil") ||
+                (bnm == "t") ||
+                (!((xa_sb_has_p(bnm, mset)).is_none())) ||
+                (!((xa_sb_get(string_downcase(bnm), globs)).is_none()))) {
+            None
+        } else {
+            {
+                let rtenv = nth(1, env);
+                let opname = head(rhs).to_string();
+                let args = tail(rhs);
+                let argc = xa_list_len(args);
+                if ((opname == bnm) ||
+                    (xa_o2_cse_op_ok_p(opname, args, argc, oshad, rtenv, mset, ctxinfo)).is_none() ||
+                    ((!ctxinfo.is_none()) &&
+                        (!((xa_sb_get_val(opname, nth(1, ctxinfo))).is_none())) &&
+                        (sffi.is_none() || al_truthy(&(head(sffi)))))) {
+                    None
+                } else {
+                    let ai = xa_o2_cse_args_info(args, bnm, rtenv, oshad, mset, globs, vec![bnm, opname]);
+                    if ai.is_none() {
+                        None
+                    } else {
+                        tail(ai)
+                    }
+                }
+            }
+        };
+        xa_o2_letstar_td_loop(tail(bnds), tail(envs), (if sffi.is_none() { None } else { tail(sffi) }), dups, if watched.is_none() {
+            avail
+        } else {
+            map_put(avail, ck, vec![bnm, rhs, xa_o2_cse_td_snap(watched, vers1, None)])
+        }, xa_o2_letstar_td_cpenv(cp_ok, bnm, rhs, cpenv, vers1), vers1, cons(vec![head(b), rhs], out_rbnds), curbody, mset, globs, ctxinfo)
+    }
+}
+
+/// Single-pass top-down versioned copy-prop and duplicate-gated scoped CSE for large `let*` blocks.
+pub fn xa_o2_letstar_td_cse(rbnds: Val, renvs: Val, curbody: Val, mset: Val, globs: Val, ctxinfo: Val) -> Val {
+    let dups = xa_o2_cex_scan(xa_push_mc_rhss(rbnds, curbody), HashMap::new(), HashMap::new(), true);
+    let has_dups = (dups.len() > 0);
+    if ((!al_truthy(&(has_dups))) && xa_o2_letstar_has_cp_p(rbnds).is_none()) {
+        cons(rbnds, curbody)
+    } else {
+        let funs = (if ctxinfo.is_none() { None } else { nth(1, ctxinfo) });
+        let sffi = if (al_truthy(&(has_dups)) && (!funs.is_none())) {
+            xa_o2_letstar_suffix_ffi(rbnds, xa_o2_cse_scope_has_ffi_p(curbody, funs, ctxinfo), funs, ctxinfo, None)
+        } else {
+            None
+        };
+        xa_o2_letstar_td_loop(reverse(rbnds), reverse(renvs), sffi, dups, HashMap::new(), HashMap::new(), HashMap::new(), None, curbody, mset, globs, ctxinfo)
     }
 }
 

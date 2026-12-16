@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 207 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 215 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1102,12 +1102,60 @@ pub fn xa_air_opt_l_sbpos_nth_var_name(args: Val, k: Val) -> Val {
     }
 }
 
+/// Empty delete-safe LCA persistent-log boolean set `(vec map log depth)`.
+// local
+fn xa_air_opt_l_sbpos_set_empty() -> Val {
+    vec![HashMap::new(), None, 0]
+}
+
+/// Tests membership of `k` in either a plain map or a persistent-log set.
+// local
+fn xa_air_opt_l_sbpos_set_has_p(ps: Val, k: Val) -> Val {
+    (if mapp(ps) { ps } else { ps[0] }).contains_key(k)
+}
+
+/// Adds `k -> t` to a plain map or persistent-log set, preserving identity when already present.
+// local
+fn xa_air_opt_l_sbpos_set_put(ps: Val, k: Val) -> Val {
+    if mapp(ps) {
+        map_put(ps, k, true)
+    } else {
+        let m = ps[0];
+        if m.contains_key(k) {
+            ps
+        } else {
+            let nm = map_put(m, k, true);
+            vec![nm, vec![k, nm, ps[1]], al_wrap((ps[2] + 1))]
+        }
+    }
+}
+
+/// Removes `k` from a persistent-log set (or plain map), recording a log step for delete-safe LCA meets.
+// local
+fn xa_air_opt_l_sbpos_set_del(ps: Val, k: Val) -> Val {
+    if mapp(ps) {
+        if ps.contains_key(k) {
+            map_del(ps, k)
+        } else {
+            ps
+        }
+    } else {
+        let m = ps[0];
+        if (!m.contains_key(k)) {
+            ps
+        } else {
+            let nm = map_del(m, k);
+            vec![nm, vec![k, nm, ps[1]], al_wrap((ps[2] + 1))]
+        }
+    }
+}
+
 /// Puts `v` into `m` when `v` is non-nil; returns `m` unchanged otherwise.
 pub fn xa_air_opt_l_sbpos_maybe_put(m: Val, v: Val) -> Val {
     if v.is_none() {
         m
     } else {
-        map_put(m, v, true)
+        xa_air_opt_l_sbpos_set_put(m, v)
     }
 }
 
@@ -1125,41 +1173,28 @@ pub fn xa_air_opt_l_sbpos_rt_nz_args(rtn: Val, args: Val, zero_m: Val, nz_m: Val
         (rtn == "rt_ffi_skip_json_ws") ||
         (rtn == "rt_ffi_span_eq") ||
         (rtn == "rt_ffi_memset")) {
-        map_put(nz_m, p1, true)
+        xa_air_opt_l_sbpos_set_put(nz_m, p1)
     } else if (rtn == "rt_ffi_memcpy") {
-        let m1 = map_put(nz_m, p1, true);
-        let a2 = (if pairp(tail(tail(args))) { nth(2, args) } else { None });
-        if ((!a2.is_none()) && al_eq(xa_air_v_op_tag(a2), sym("var"))) {
-            map_put(m1, xa_air_v_op_arg1(a2), true)
-        } else {
-            m1
-        }
+        xa_air_opt_l_sbpos_maybe_put(xa_air_opt_l_sbpos_set_put(nz_m, p1), xa_air_opt_l_sbpos_nth_var_name(args, 2))
     } else if ((rtn == "rt_ffi_copy_at") ||
         (rtn == "rt_ffi_memeq") ||
         (rtn == "rt_ffi_write_zigzag_from") ||
         (rtn == "rt_ffi_write_zigzag_array")) {
-        let m1 = map_put(nz_m, p1, true);
-        let a3 = (if (pairp(tail(tail(args))) && pairp(tail(tail(tail(args))))) { nth(3, args) } else { None });
-        if ((!a3.is_none()) && al_eq(xa_air_v_op_tag(a3), sym("var"))) {
-            map_put(m1, xa_air_v_op_arg1(a3), true)
-        } else {
-            m1
-        }
+        xa_air_opt_l_sbpos_maybe_put(xa_air_opt_l_sbpos_set_put(nz_m, p1), xa_air_opt_l_sbpos_nth_var_name(args, 3))
     } else if ((rtn == "rt_ffi_scan_copy_json_str") ||
         (rtn == "rt_ffi_parse_i64_to") ||
         (rtn == "rt_ffi_parse_f64_to") ||
         (rtn == "rt_ffi_read_leb128_to") ||
         (rtn == "rt_ffi_read_zigzag_to") ||
         (rtn == "rt_ffi_read_zigzag_array")) {
-        let m1 = map_put(nz_m, p1, true);
-        xa_air_opt_l_sbpos_maybe_put(m1, xa_air_opt_l_sbpos_nth_var_name(args, 4))
+        xa_air_opt_l_sbpos_maybe_put(xa_air_opt_l_sbpos_set_put(nz_m, p1), xa_air_opt_l_sbpos_nth_var_name(args, 4))
     } else if (stringp(rtn) &&
         al_truthy(&(string_eq_at(rtn, 0, "rt_ffi_"))) &&
         al_truthy(&(xa_set_has(
             rtn,
             " rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec rt_ffi_ptr_add "
         )))) {
-        map_put(nz_m, p1, true)
+        xa_air_opt_l_sbpos_set_put(nz_m, p1)
     } else {
         nz_m
     }
@@ -1184,7 +1219,11 @@ pub fn xa_air_opt_l_sbpos_rt_fix_ret_p(rtn: Val) -> Val {
 /// True when operand `opnd` is a proven fixnum SSA variable under `fix-v` (raw `'imm-i` immediates are never
 /// treated as tagged `val` fixnums, preventing any unboxed-immediate confusion on `l.select` or block edges).
 pub fn xa_air_opt_l_sbpos_op_is_fix_p(opnd: Val, ptype: Val, fix_v: Val) -> Val {
-    (al_eq(xa_air_v_op_tag(opnd), sym("var")) && fix_v.contains_key(xa_air_v_op_arg1(opnd)))
+    if al_eq(xa_air_v_op_tag(opnd), sym("var")) {
+        xa_air_opt_l_sbpos_set_has_p(fix_v, xa_air_v_op_arg1(opnd))
+    } else {
+        None
+    }
 }
 
 /// True for instruction forms that introduce a fresh provably-fix-tagged value: `l.fix.word`, any
@@ -1225,13 +1264,15 @@ pub fn xa_air_opt_l_sbpos_def_adds_fix_p(op: Val, ins: Val, fix_v: Val) -> Val {
         }
     } else if ((op == "h.refine") || (op == "h.copy") || (op == "l.copy")) {
         let args = xa_air_inst_args(ins);
-        (
-            pairp(args) &&
-            (
-                al_eq(xa_air_v_op_tag(head(args)), sym("var")) &&
-                fix_v.contains_key(xa_air_v_op_arg1(head(args)))
-            )
-        )
+        if pairp(args) {
+            if al_eq(xa_air_v_op_tag(head(args)), sym("var")) {
+                xa_air_opt_l_sbpos_set_has_p(fix_v, xa_air_v_op_arg1(head(args)))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     } else if (op == "l.select") {
         let dsts = xa_air_inst_dsts(ins);
         let args = xa_air_inst_args(ins);
@@ -1292,7 +1333,7 @@ pub fn xa_air_opt_l_sbpos_init_fix_v_params(params: Val, acc: Val) -> Val {
     } else {
         let p = head(params);
         xa_air_opt_l_sbpos_init_fix_v_params(tail(params), if al_truthy(&(xa_air_v_has_fact_p(xa_air_v_param_facts(p), "fix"))) {
-            map_put(acc, xa_air_v_param_name(p), true)
+            xa_air_opt_l_sbpos_set_put(acc, xa_air_v_param_name(p))
         } else {
             acc
         })
@@ -1403,44 +1444,120 @@ pub fn xa_air_opt_l_sbpos_prescan_rpo(rpo: Val, blocks: Val, has_cand: Val, zero
     xa_air_opt_l_sbpos_prescan_u(rpo, blocks, None, 0, 0, has_cand, None, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new())
 }
 
-/// Intersects keys of `ks` against `other`, accumulating matching entries into `acc`.
-/// Unordered `map-fold` intersection of two boolean fact maps (order-independent, zero `map-keys` sort).
+/// Applies `k1s` delta keys since LCA onto `acc`, keeping `k` iff present in both `m1` and `m2`.
+// local
+fn xa_air_opt_l_sbpos_inter_k1(ks: Val, m1: Val, m2: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        let k = head(ks);
+        xa_air_opt_l_sbpos_inter_k1(tail(ks), m1, m2, if (m1.contains_key(k) && m2.contains_key(k)) {
+            xa_air_opt_l_sbpos_set_put(acc, k)
+        } else {
+            xa_air_opt_l_sbpos_set_del(acc, k)
+        })
+    }
+}
+
+/// Applies `k2s` delta deletions since LCA onto `acc` for keys absent in `m2`.
+// local
+fn xa_air_opt_l_sbpos_inter_k2(ks: Val, m2: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        xa_air_opt_l_sbpos_inter_k2(tail(ks), m2, (if m2.contains_key(head(ks)) { acc } else { xa_air_opt_l_sbpos_set_del(acc, head(ks)) }))
+    }
+}
+
+/// Unordered `map-fold` intersection fallback when LCA step cap is exceeded.
 // local
 fn xa_air_opt_l_sbpos_map_inter_fold(m1: Val, other: Val) -> Val {
     al_map_fold((|acc, k, _v| {
         if other.contains_key(k) {
-            map_put(acc, k, true)
+            xa_air_opt_l_sbpos_set_put(acc, k)
         } else {
             acc
         }
-    }), HashMap::new(), m1)
+    }), xa_air_opt_l_sbpos_set_empty(), m1)
 }
 
-/// Computes the key intersection of two boolean fact maps (every value is `t`): an operand contained in the other is
-/// the result as is; otherwise the smaller map's keys are folded.
-pub fn xa_air_opt_l_sbpos_map_inter(m1: Val, m2: Val) -> Val {
-    let n1 = m1.len();
-    let n2 = m2.len();
-    if al_eq(m1, m2) {
-        m1
-    } else if ((n1 == 0) || (n2 == 0)) {
-        HashMap::new()
-    } else if (n1 <= n2) {
-        if al_truthy(&(xa_air_v_set_keys_sub_p(m1, m2))) {
-            m1
-        } else {
-            xa_air_opt_l_sbpos_map_inter_fold(m1, m2)
-        }
-    } else if al_truthy(&(xa_air_v_set_keys_sub_p(m2, m1))) {
-        m2
+/// Computes the key intersection of two persistent-log boolean fact sets in O(delta) via LCA walk.
+pub fn xa_air_opt_l_sbpos_map_inter(ps1: Val, ps2: Val) -> Val {
+    if al_eq(ps1, ps2) {
+        ps1
     } else {
-        xa_air_opt_l_sbpos_map_inter_fold(m2, m1)
+        let m1 = ps1[0];
+        let m2 = ps2[0];
+        let n1 = m1.len();
+        let n2 = m2.len();
+        if ((n1 == 0) || (n2 == 0)) {
+            xa_air_opt_l_sbpos_set_empty()
+        } else if al_eq(m1, m2) {
+            ps1
+        } else {
+            let lca = xa_air_opt_lca_walk(ps1[1], ps1[2], ps2[1], ps2[2], None, None, 0);
+            if al_truthy(&(nth(0, lca))) {
+                let blog = nth(1, lca);
+                let bd = nth(2, lca);
+                let k1s = nth(3, lca);
+                let k2s = nth(4, lca);
+                let base = (if (k1s.is_none() && al_eq(blog, ps1[1])) { ps1 } else { (if (k2s.is_none() && al_eq(blog, ps2[1])) { ps2 } else { (if blog.is_none() { xa_air_opt_l_sbpos_set_empty() } else { vec![blog[1], blog, bd] }) }) });
+                xa_air_opt_l_sbpos_inter_k2(k2s, m2, xa_air_opt_l_sbpos_inter_k1(k1s, m1, m2, base))
+            } else if (n1 <= n2) {
+                if al_truthy(&(xa_air_v_set_keys_sub_p(m1, m2))) {
+                    ps1
+                } else {
+                    xa_air_opt_l_sbpos_map_inter_fold(m1, m2)
+                }
+            } else if al_truthy(&(xa_air_v_set_keys_sub_p(m2, m1))) {
+                ps2
+            } else {
+                xa_air_opt_l_sbpos_map_inter_fold(m2, m1)
+            }
+        }
     }
 }
 
-/// True when two boolean fact maps contain the exact same key set.
-pub fn xa_air_opt_l_sbpos_map_eq_p(m1: Val, m2: Val) -> Val {
-    (if (m1.len() == m2.len()) { xa_air_v_set_keys_sub_p(m1, m2) } else { None })
+/// True when every key in `ks` has identical membership in maps `m1` and `m2`.
+// local
+fn xa_air_opt_l_sbpos_eq_ks_p(ks: Val, m1: Val, m2: Val) -> Val {
+    if ks.is_none() {
+        true
+    } else if (!(al_eq(m1.contains_key(head(ks)), m2.contains_key(head(ks))))) {
+        None
+    } else {
+        xa_air_opt_l_sbpos_eq_ks_p(tail(ks), m1, m2)
+    }
+}
+
+/// True when two persistent-log boolean fact sets contain the exact same key set (O(delta) via LCA).
+pub fn xa_air_opt_l_sbpos_map_eq_p(ps1: Val, ps2: Val) -> Val {
+    if al_eq(ps1, ps2) {
+        true
+    } else {
+        {
+            let m1 = ps1[0];
+            let m2 = ps2[0];
+            if al_eq(m1, m2) {
+                true
+            } else if (!(m1.len() == m2.len())) {
+                None
+            } else if (m1.len() == 0) {
+                true
+            } else {
+                let lca = xa_air_opt_lca_walk(ps1[1], ps1[2], ps2[1], ps2[2], None, None, 0);
+                if al_truthy(&(nth(0, lca))) {
+                    if al_truthy(&(xa_air_opt_l_sbpos_eq_ks_p(nth(3, lca), m1, m2))) {
+                        xa_air_opt_l_sbpos_eq_ks_p(nth(4, lca), m1, m2)
+                    } else {
+                        None
+                    }
+                } else {
+                    xa_air_v_set_keys_sub_p(m1, m2)
+                }
+            }
+        }
+    }
 }
 
 /// Lattice meet of two dataflow states (`'top` is the identity element).
@@ -1500,7 +1617,7 @@ pub fn xa_air_opt_l_sbpos_xfer_insts(insts: Val, i: Val, n: Val, sb: Val, pos_m:
         let args = xa_air_inst_args(ins);
         let attrs = xa_air_inst_attrs(ins);
         let fix_v_2 = if ((!d0.is_none()) && al_truthy(&(xa_air_opt_l_sbpos_def_adds_fix_p(op, ins, fix_v)))) {
-            map_put(fix_v, d0, true)
+            xa_air_opt_l_sbpos_set_put(fix_v, d0)
         } else {
             fix_v
         };
@@ -1540,8 +1657,7 @@ pub fn xa_air_opt_l_sbpos_del_params(params: Val, fix_v: Val) -> Val {
     if params.is_none() {
         fix_v
     } else {
-        let pn = xa_air_v_param_name(head(params));
-        xa_air_opt_l_sbpos_del_params(tail(params), (if fix_v.contains_key(pn) { map_del(fix_v, pn) } else { fix_v }))
+        xa_air_opt_l_sbpos_del_params(tail(params), xa_air_opt_l_sbpos_set_del(fix_v, xa_air_v_param_name(head(params))))
     }
 }
 
@@ -1558,7 +1674,11 @@ pub fn xa_air_opt_l_sbpos_bind_params_loop(params: Val, eargs: Val, old_fix: Val
             xa_air_v_has_fact_p(xa_air_v_param_facts(p), "fix"),
             || xa_air_opt_l_sbpos_op_is_fix_p(head(eargs), pt, old_fix)
         );
-        let nf = (if al_truthy(&(ok)) { map_put(cur_fix, pn, true) } else { (if cur_fix.contains_key(pn) { map_del(cur_fix, pn) } else { cur_fix }) });
+        let nf = if al_truthy(&(ok)) {
+            xa_air_opt_l_sbpos_set_put(cur_fix, pn)
+        } else {
+            xa_air_opt_l_sbpos_set_del(cur_fix, pn)
+        };
         xa_air_opt_l_sbpos_bind_params_loop(tail(params), tail(eargs), old_fix, nf)
     }
 }
@@ -1618,11 +1738,11 @@ pub fn xa_air_opt_l_sbpos_br_arm_state(out_pair: Val, c_op: Val, is_true_p: Val,
         } else {
             let gv = gt0_m.get(cn);
             let gp = (if gv.is_none() { None } else { vb_m.get(gv) });
-            let pos1 = (if gv.is_none() { pos_m } else { map_put(pos_m, gv, true) });
-            let pv1 = (if gp.is_none() { pos_v } else { map_put(pos_v, gp, true) });
-            let nz1 = (if gp.is_none() { nz_v } else { map_put(nz_v, gp, true) });
+            let pos1 = (if gv.is_none() { pos_m } else { xa_air_opt_l_sbpos_set_put(pos_m, gv) });
+            let pv1 = (if gp.is_none() { pos_v } else { xa_air_opt_l_sbpos_set_put(pos_v, gp) });
+            let nz1 = (if gp.is_none() { nz_v } else { xa_air_opt_l_sbpos_set_put(nz_v, gp) });
             let fp = fix_m.get(cn);
-            let fx1 = (if fp.is_none() { fix_v } else { map_put(fix_v, fp, true) });
+            let fx1 = (if fp.is_none() { fix_v } else { xa_air_opt_l_sbpos_set_put(fix_v, fp) });
             vec![sb, pos1, pv1, nz1, fx1]
         }
     }
@@ -1718,7 +1838,8 @@ pub fn xa_air_opt_l_sbpos_meet_preds(ps: Val, dst_b: Val, bparams: Val, blocks: 
 /// Entry/handler/unreachable fallback: carries the per-fn `init-fix-v` seeded from (facts fix) params so
 /// immutable parameter facts hold on every reachable block including handlers.
 pub fn xa_air_opt_l_sbpos_bot_init(init_fix_v: Val) -> Val {
-    vec![None, HashMap::new(), HashMap::new(), HashMap::new(), init_fix_v]
+    let e = xa_air_opt_l_sbpos_set_empty();
+    vec![None, e, e, e, init_fix_v]
 }
 
 /// Fast transfer over one block when `has-sb == nil` and `gt0-m` is empty: only tracks `fix-v` additions (zero map allocs).
@@ -1736,7 +1857,7 @@ fn xa_air_opt_l_sbpos_xfer_fix_only(insts: Val, i: i64, n: i64, fix_v: Val) -> V
             let op0 = xa_air_inst_op(ins);
             let op = (if stringp(op0) { op0 } else { op0.to_string() });
             xa_air_opt_l_sbpos_xfer_fix_only(insts, al_wrap((i + 1)), n, if al_truthy(&(xa_air_opt_l_sbpos_def_adds_fix_p(op, ins, fix_v))) {
-                map_put(fix_v, d0, true)
+                xa_air_opt_l_sbpos_set_put(fix_v, d0)
             } else {
                 fix_v
             })
@@ -1744,7 +1865,19 @@ fn xa_air_opt_l_sbpos_xfer_fix_only(insts: Val, i: i64, n: i64, fix_v: Val) -> V
     }
 }
 
-/// Fused `!map` (`in-m`) bounded optimistic fixpoint solver (up to `max-iter` RPO sweeps).
+/// True when any predecessor in `ps` has no computed exit state in `out-m` yet (backedge/cycle on first sweep).
+// local
+fn xa_air_opt_l_sbpos_preds_miss_p(ps: Val, out_m: Val) -> Val {
+    if ps.is_none() {
+        None
+    } else if out_m.get(head(ps)).is_none() {
+        true
+    } else {
+        xa_air_opt_l_sbpos_preds_miss_p(tail(ps), out_m)
+    }
+}
+
+/// Fused `!map` (`in-m`) bounded optimistic fixpoint solver (up to `max-iter` RPO sweeps; 1 sweep on acyclic CFGs).
 // local
 // !unique: in_m: !map
 fn xa_air_opt_l_sbpos_fix_u(iter: Val, max_iter: Val, full_rpo: Val, rpo: Val, blocks: Val, preds: Val, blkidx: Val, info: Val, init_bot: Val, in_m: HashMap<Val, Val>, out_m: Val, chg: Val) -> Val {
@@ -1760,14 +1893,28 @@ fn xa_air_opt_l_sbpos_fix_u(iter: Val, max_iter: Val, full_rpo: Val, rpo: Val, b
         let b = head(rpo);
         let ps = preds.get(b);
         let bparams = (if (b == 0) { None } else { xa_air_blk_params(al_vec_ref(blocks, b)) });
-        let st_in0 = (if ((b == 0) || al_eq(ps, sym("handler")) || ps.is_none()) { init_bot } else { {
-            let m = xa_air_opt_l_sbpos_meet_preds(ps, b, bparams, blocks, out_m, blkidx, info, sym("top"));
-            if al_eq(m, sym("top")) {
-                init_bot
+        let is_root = ((b == 0) || (al_eq(ps, sym("handler")) || ps.is_none()));
+        let miss0 = if (iter == 0) {
+            if (!al_truthy(&(chg))) {
+                (if (!al_truthy(&(is_root))) { xa_air_opt_l_sbpos_preds_miss_p(ps, out_m) } else { None })
             } else {
-                m
+                None
             }
-        } });
+        } else {
+            None
+        };
+        let st_in0 = if al_truthy(&(is_root)) {
+            init_bot
+        } else {
+            {
+                let m = xa_air_opt_l_sbpos_meet_preds(ps, b, bparams, blocks, out_m, blkidx, info, sym("top"));
+                if al_eq(m, sym("top")) {
+                    init_bot
+                } else {
+                    m
+                }
+            }
+        };
         let st_in = if bparams.is_none() {
             st_in0
         } else {
@@ -1802,7 +1949,7 @@ fn xa_air_opt_l_sbpos_fix_u(iter: Val, max_iter: Val, full_rpo: Val, rpo: Val, b
         } else {
             out_m.get(b)
         };
-        xa_air_opt_l_sbpos_fix_u(iter, max_iter, full_rpo, tail(rpo), blocks, preds, blkidx, info, init_bot, (if al_truthy(&(bchg)) { map_put(in_m, b, st_in) } else { in_m }), (if al_truthy(&(bchg)) { map_put(out_m, b, out_pair) } else { out_m }), (if al_truthy(&(chg)) { chg } else { bchg }))
+        xa_air_opt_l_sbpos_fix_u(iter, max_iter, full_rpo, tail(rpo), blocks, preds, blkidx, info, init_bot, (if al_truthy(&(bchg)) { map_put(in_m, b, st_in) } else { in_m }), (if al_truthy(&(bchg)) { map_put(out_m, b, out_pair) } else { out_m }), (if al_truthy(&(chg)) { chg } else { (if (iter == 0) { miss0 } else { bchg }) }))
     }
 }
 
@@ -1920,7 +2067,7 @@ pub fn xa_air_opt_l_sbpos_rw_rpo(rpo: Val, blocks: Val, in_m: Val, info: Val, fo
         let blk = al_vec_ref(blocks, b);
         let st = in_m.get(b);
         let insts = xa_air_blk_insts(blk);
-        let rr = xa_air_opt_l_sbpos_rw_insts(insts, 0, insts.len(), nth(0, st), nth(1, st), nth(2, st), nth(3, st), nth(4, st), HashMap::new(), info, folded_b1, None, None);
+        let rr = xa_air_opt_l_sbpos_rw_insts(insts, 0, insts.len(), nth(0, st), (nth(1, st))[0], (nth(2, st))[0], (nth(3, st))[0], (nth(4, st))[0], HashMap::new(), info, folded_b1, None, None);
         let ninsts = nth(0, rr);
         let fb1 = nth(1, rr);
         let ichg = nth(2, rr);
@@ -2398,7 +2545,7 @@ pub fn xa_air_opt_l_sb_pos_core(blocks: Val, blkidx: Val, rr_opt: Val, has_hnd: 
             if preds.is_none() {
                 cons(blocks, None)
             } else {
-                let init_fix_v = xa_air_opt_l_sbpos_init_fix_v_params(xa_air_blk_params(blocks[0]), HashMap::new());
+                let init_fix_v = xa_air_opt_l_sbpos_init_fix_v_params(xa_air_blk_params(blocks[0]), xa_air_opt_l_sbpos_set_empty());
                 let init_bot = xa_air_opt_l_sbpos_bot_init(init_fix_v);
                 let fxp = xa_air_opt_l_sbpos_fixpoint(0, 12, rpo, blocks, preds, blkidx, info, init_bot, HashMap::new(), HashMap::new());
                 if fxp.is_none() {

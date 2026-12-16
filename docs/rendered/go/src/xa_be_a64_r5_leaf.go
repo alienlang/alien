@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 104 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 109 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2609,24 +2609,95 @@ func xaBeA64PpRefLbls(xs any, m any) any {
 	}
 }
 
-// Remove all `[x29, off] -> reg` entries whose mapped reg is in bitmask `def-m`.
+// Delete every `[x29, off]` entry in `fm` whose current mapped register equals `r`.
 // local
-func xaBeA64FpKillMask(ks any, defM any, m any) any {
-	if (ks == nil) {
-		return m
-	} else if alTruthy(func() any {
-		r := alGet(m, alHead(ks))
-		return (numberp(r) && (!((defM & alWrap(alShl(1, r))) == 0)))
-	}()) {
-		return xaBeA64FpKillMask(alTail(ks), defM, alDel(m, alHead(ks)))
+func xaBeA64FpKillOffs(offs any, r int64, fm any) any {
+	if (offs == nil) {
+		return fm
 	} else {
-		return xaBeA64FpKillMask(alTail(ks), defM, m)
+		o := alHead(offs)
+		cur := alGet(fm, o)
+		return xaBeA64FpKillOffs(
+			alTail(offs),
+			r,
+			func() any { if (numberp(cur) && (cur == r)) { return alDel(fm, o) }; return fm }(),
+		)
+	}
+}
+
+// Remove all `[x29, off] -> r` entries from state `st` (`st[0..28]` reverse lists, `st[29]` forward map) in O(k).
+// local
+// !unique: st: !vec, -> !vec
+func xaBeA64FpKillReg(r int64, st []any) []any {
+	offs := alVecRef(st, r)
+	if (offs == nil) {
+		return st
+	} else {
+		fm1 := xaBeA64FpKillOffs(offs, r, alVecRef(st, 29))
+		return vecSet(vecSet(st, r, nil), 29, fm1)
+	}
+}
+
+// Kill all `[x29, off] -> reg` entries whose reg bit is set in `mask`, clearing only matching reverse buckets.
+// local
+// !unique: st: !vec, -> !vec
+func xaBeA64FpKillMask(mask int64, r int64, st []any) []any {
+	if (mask == 0) {
+		return st
+	} else if ((mask & 1) == 0) {
+		return xaBeA64FpKillMask(alShr(mask, 1), alWrap((r + 1)), st)
+	} else {
+		return xaBeA64FpKillMask(alShr(mask, 1), alWrap((r + 1)), xaBeA64FpKillReg(r, st))
+	}
+}
+
+// Reset active reverse-index buckets indicated by `mask` and clear forward map `st[29]` in place.
+// local
+// !unique: st: !vec, -> !vec
+func xaBeA64FpClearSt(mask int64, r int64, st []any) []any {
+	if (mask == 0) {
+		if (alLen(alVecRef(st, 29)) == 0) {
+			return st
+		} else {
+			return vecSet(st, 29, map[any]any{})
+		}
+	} else if ((mask & 1) == 0) {
+		return xaBeA64FpClearSt(alShr(mask, 1), alWrap((r + 1)), st)
+	} else {
+		return xaBeA64FpClearSt(alShr(mask, 1), alWrap((r + 1)), vecSet(st, r, nil))
+	}
+}
+
+// Record `[x29, off] -> r` in forward map `st[29]` and reverse bucket `st[r]` unless already mapped to `r`.
+// local
+// !unique: st: !vec, -> !vec
+func xaBeA64FpPut(off int64, r int64, st []any) []any {
+	fm := alVecRef(st, 29)
+	cur := alGet(fm, off)
+	if (numberp(cur) && (cur == r)) {
+		return st
+	} else {
+		offs := alVecRef(st, r)
+		return vecSet(vecSet(st, r, alCons(off, offs)), 29, alPut(fm, off, r))
+	}
+}
+
+// Delete `[x29, off]` from forward map `st[29]` (stale reverse entries self-clean on register kill).
+// local
+// !unique: st: !vec, -> !vec
+func xaBeA64FpDel(off int64, st []any) []any {
+	fm := alVecRef(st, 29)
+	if alHas(fm, off) {
+		return vecSet(st, 29, alDel(fm, off))
+	} else {
+		return st
 	}
 }
 
 // Intra-block `[x29, off]` spill/root slot reload forwarding across conditional branches and unreferenced labels (`safe-min <= off < -8`).
 // local
-func xaBeA64PpFwdFpLoop(xs any, refl any, safeMin any, fm any, acc any, chg any) any {
+// !unique: st: !vec
+func xaBeA64PpFwdFpLoop(xs any, refl any, safeMin any, st []any, rmMask int64, acc any, chg any) any {
 	if (xs == nil) {
 		if alTruthy(chg) {
 			return reverse(acc)
@@ -2638,7 +2709,7 @@ func xaBeA64PpFwdFpLoop(xs any, refl any, safeMin any, fm any, acc any, chg any)
 		op := alHead(ins)
 		r1 := alTail(xs)
 		if (alEq(op, alSym("lbl")) && (!(refl == nil)) && (!(alHas(refl, alHead(alTail(ins)))))) {
-			return xaBeA64PpFwdFpLoop(r1, refl, safeMin, fm, alCons(ins, acc), chg)
+			return xaBeA64PpFwdFpLoop(r1, refl, safeMin, st, rmMask, alCons(ins, acc), chg)
 		} else if (alEq(op, alSym("lbl")) ||
 			alEq(op, alSym("bl")) ||
 			alEq(op, alSym("blr")) ||
@@ -2648,7 +2719,7 @@ func xaBeA64PpFwdFpLoop(xs any, refl any, safeMin any, fm any, acc any, chg any)
 			alEq(op, alSym("ret")) ||
 			alEq(op, alSym("br")) ||
 			alEq(op, alSym("brk"))) {
-			return xaBeA64PpFwdFpLoop(r1, refl, safeMin, map[any]any{}, alCons(ins, acc), chg)
+			return xaBeA64PpFwdFpLoop(r1, refl, safeMin, xaBeA64FpClearSt(rmMask, 0, st), 0, alCons(ins, acc), chg)
 		} else if ((alEq(op, alSym("ldur-x")) || alEq(op, alSym("ldr-x"))) &&
 			(nth(2, ins) == 29) &&
 			(nth(3, ins) >= safeMin) &&
@@ -2656,26 +2727,34 @@ func xaBeA64PpFwdFpLoop(xs any, refl any, safeMin any, fm any, acc any, chg any)
 			(nth(1, ins) < 29)) {
 			rd := nth(1, ins)
 			off := nth(3, ins)
+			fm := alVecRef(st, 29)
 			hit := func() any { if alHas(fm, off) { return alGet(fm, off) }; return -1 }()
 			if (hit == rd) {
-				return xaBeA64PpFwdFpLoop(r1, refl, safeMin, fm, acc, true)
+				return xaBeA64PpFwdFpLoop(r1, refl, safeMin, st, rmMask, acc, true)
 			} else if (hit >= 0) {
-				fm1 := xaBeA64FpKillMask(mapKeys(fm), alWrap(alShl(1, rd)), fm)
+				bit := alWrap(alShl(1, rd))
+				var st1 []any = func() any { if ((rmMask & bit) == 0) { return st }; return xaBeA64FpKillReg(rd, st) }() // !unique
+				rm1 := (rmMask & (-1 ^ bit))
 				return xaBeA64PpFwdFpLoop(
 					r1,
 					refl,
 					safeMin,
-					alPut(fm1, off, hit),
+					st1,
+					rm1,
 					alCons([]any{alSym("mov-rr"), rd, hit}, acc),
 					true,
 				)
 			} else {
-				fm1 := xaBeA64FpKillMask(mapKeys(fm), alWrap(alShl(1, rd)), fm)
+				bit := alWrap(alShl(1, rd))
+				var st1 []any = func() any { if ((rmMask & bit) == 0) { return st }; return xaBeA64FpKillReg(rd, st) }() // !unique
+				rm1 := (rmMask & (-1 ^ bit))
+				keep := ((!(rd == 16)) && (!(rd == 17)))
 				return xaBeA64PpFwdFpLoop(
 					r1,
 					refl,
 					safeMin,
-					func() any { if ((rd == 16) || (rd == 17)) { return fm1 }; return alPut(fm1, off, rd) }(),
+					func() any { if alTruthy(keep) { return xaBeA64FpPut(off, rd, st1) }; return st1 }(),
+					func() any { if alTruthy(keep) { return (rm1 | bit) }; return rm1 }(),
 					alCons(ins, acc),
 					chg,
 				)
@@ -2683,39 +2762,73 @@ func xaBeA64PpFwdFpLoop(xs any, refl any, safeMin any, fm any, acc any, chg any)
 		} else if ((alEq(op, alSym("stur-x")) || alEq(op, alSym("str-x"))) && (nth(2, ins) == 29)) {
 			rv := nth(1, ins)
 			off := nth(3, ins)
-			fm1 := func() any { if (!((off & 7) == 0)) { return map[any]any{} }; return alDel(fm, off) }()
-			fm2 := func() any {
-				if (((off & 7) == 0) &&
-					(off >= safeMin) &&
-					(off < -8) &&
-					(rv < 29) &&
-					(!(rv == 16)) &&
-					(!(rv == 17))) {
-					return alPut(fm1, off, rv)
-				} else {
-					return fm1
-				}
-			}()
-			return xaBeA64PpFwdFpLoop(r1, refl, safeMin, fm2, alCons(ins, acc), chg)
+			if (!((off & 7) == 0)) {
+				return xaBeA64PpFwdFpLoop(r1, refl, safeMin, xaBeA64FpClearSt(rmMask, 0, st), 0, alCons(ins, acc), chg)
+			} else {
+				var st1 []any = xaBeA64FpDel(off, st) // !unique
+				ok := ((off >= safeMin) && (off < -8) && (rv < 29) && (!(rv == 16)) && (!(rv == 17)))
+				return xaBeA64PpFwdFpLoop(
+					r1,
+					refl,
+					safeMin,
+					func() any { if alTruthy(ok) { return xaBeA64FpPut(off, rv, st1) }; return st1 }(),
+					func() any { if alTruthy(ok) { return (rmMask | alWrap(alShl(1, rv))) }; return rmMask }(),
+					alCons(ins, acc),
+					chg,
+				)
+			}
 		} else if (alEq(op, alSym("stp-off")) && (nth(3, ins) == 29)) {
 			rt1 := nth(1, ins)
 			rt2 := nth(2, ins)
 			o1 := alWrap((nth(4, ins) * 8))
 			o2 := alWrap((o1 + 8))
-			fm1 := alDel(alDel(fm, o1), o2)
-			fm2 := func() any { if ((o1 >= safeMin) && (o1 < -8) && (rt1 < 29) && (!(rt1 == 16)) && (!(rt1 == 17))) { return alPut(fm1, o1, rt1) }; return fm1 }()
-			fm3 := func() any { if ((o2 >= safeMin) && (o2 < -8) && (rt2 < 29) && (!(rt2 == 16)) && (!(rt2 == 17))) { return alPut(fm2, o2, rt2) }; return fm2 }()
-			return xaBeA64PpFwdFpLoop(r1, refl, safeMin, fm3, alCons(ins, acc), chg)
+			var st1 []any = xaBeA64FpDel(o2, xaBeA64FpDel(o1, st)) // !unique
+			ok1 := ((o1 >= safeMin) && (o1 < -8) && (rt1 < 29) && (!(rt1 == 16)) && (!(rt1 == 17)))
+			ok2 := ((o2 >= safeMin) && (o2 < -8) && (rt2 < 29) && (!(rt2 == 16)) && (!(rt2 == 17)))
+			var st2 []any = func() any { if alTruthy(ok1) { return xaBeA64FpPut(o1, rt1, st1) }; return st1 }() // !unique
+			rm2 := func() any { if alTruthy(ok1) { return (rmMask | alWrap(alShl(1, rt1))) }; return rmMask }()
+			return xaBeA64PpFwdFpLoop(
+				r1,
+				refl,
+				safeMin,
+				func() any { if alTruthy(ok2) { return xaBeA64FpPut(o2, rt2, st2) }; return st2 }(),
+				func() any { if alTruthy(ok2) { return (rm2 | alWrap(alShl(1, rt2))) }; return rm2 }(),
+				alCons(ins, acc),
+				chg,
+			)
 		} else if (alEq(op, alSym("ldp-off")) && (nth(3, ins) == 29)) {
 			rt1 := nth(1, ins)
 			rt2 := nth(2, ins)
 			o1 := alWrap((nth(4, ins) * 8))
 			o2 := alWrap((o1 + 8))
 			dm := (func() any { if (rt1 < 29) { return alWrap(alShl(1, rt1)) }; return 0 }() | func() any { if (rt2 < 29) { return alWrap(alShl(1, rt2)) }; return 0 }())
-			fm1 := func() any { if ((rt1 == 29) || (rt2 == 29)) { return map[any]any{} }; return xaBeA64FpKillMask(mapKeys(fm), dm, fm) }()
-			fm2 := func() any { if ((o1 >= safeMin) && (o1 < -8) && (rt1 < 29) && (!(rt1 == 16)) && (!(rt1 == 17))) { return alPut(fm1, o1, rt1) }; return fm1 }()
-			fm3 := func() any { if ((o2 >= safeMin) && (o2 < -8) && (rt2 < 29) && (!(rt2 == 16)) && (!(rt2 == 17))) { return alPut(fm2, o2, rt2) }; return fm2 }()
-			return xaBeA64PpFwdFpLoop(r1, refl, safeMin, fm3, alCons(ins, acc), chg)
+			clr := ((rt1 == 29) || (rt2 == 29))
+			hit := func() any { if alTruthy(clr) { return 0 }; return (rmMask & dm) }()
+			var st1 []any = func() any {
+				if alTruthy(clr) {
+					return xaBeA64FpClearSt(rmMask, 0, st)
+				} else if (hit == 0) {
+					return st
+				} else {
+					return xaBeA64FpKillMask(hit, 0, st)
+				}
+			}() // !unique
+			rm1 := func() any { if alTruthy(clr) { return 0 }; return (rmMask & (-1 ^ hit)) }()
+			ok1 := ((o1 >= safeMin) && (o1 < -8) && (rt1 < 29) && (!(rt1 == 16)) && (!(rt1 == 17)))
+			ok2 := ((o2 >= safeMin) && (o2 < -8) && (rt2 < 29) && (!(rt2 == 16)) && (!(rt2 == 17)))
+			var st2 []any = func() any { if alTruthy(ok1) { return xaBeA64FpPut(o1, rt1, st1) }; return st1 }() // !unique
+			rm2 := func() any { if alTruthy(ok1) { return (rm1 | alWrap(alShl(1, rt1))) }; return rm1 }()
+			return xaBeA64PpFwdFpLoop(
+				r1,
+				refl,
+				safeMin,
+				func() any { if alTruthy(ok2) { return xaBeA64FpPut(o2, rt2, st2) }; return st2 }(),
+				func() any { if alTruthy(ok2) { return (rm2 | alWrap(alShl(1, rt2))) }; return rm2 }(),
+				alCons(ins, acc),
+				chg,
+			)
+		} else if (rmMask == 0) {
+			return xaBeA64PpFwdFpLoop(r1, refl, safeMin, st, 0, alCons(ins, acc), chg)
 		} else if ((alTruthy(func() any {
 					__xar_case_k := op
 					switch __xar_case_k {
@@ -2745,24 +2858,34 @@ func xaBeA64PpFwdFpLoop(xs any, refl any, safeMin any, fm any, acc any, chg any)
 					return nil
 				}
 			}())) {
-			return xaBeA64PpFwdFpLoop(r1, refl, safeMin, map[any]any{}, alCons(ins, acc), chg)
+			return xaBeA64PpFwdFpLoop(r1, refl, safeMin, xaBeA64FpClearSt(rmMask, 0, st), 0, alCons(ins, acc), chg)
 		} else {
 			ud := xaBeA64PeepLiveUd(ins, 0, 0, nil)
 			dm0 := alShr(ud, 29)
 			dm := func() any { if (alEq(op, alSym("movk")) && (nth(1, ins) < 29)) { return (dm0 | alWrap(alShl(1, nth(1, ins)))) }; return dm0 }()
-			fm1 := func() any {
-				if (ud == 536870911) {
-					return map[any]any{}
-				} else if ((alEq(op, alSym("movk")) || alTruthy(xaBeA64PeepSingleGprDefP(op))) &&
-					alEqual(nth(1, ins), 29)) {
-					return map[any]any{}
-				} else if (dm == 0) {
-					return fm
+			clr := alOr(
+				(ud == 536870911),
+				func() any {
+					return alAnd(
+						alOr(alEq(op, alSym("movk")), func() any { return xaBeA64PeepSingleGprDefP(op) }),
+						func() any {
+							return alEqual(nth(1, ins), 29)
+						},
+					)
+				},
+			)
+			hit := func() any { if alTruthy(clr) { return 0 }; return (rmMask & dm) }()
+			var st1 []any = func() any {
+				if alTruthy(clr) {
+					return xaBeA64FpClearSt(rmMask, 0, st)
+				} else if (hit == 0) {
+					return st
 				} else {
-					return xaBeA64FpKillMask(mapKeys(fm), dm, fm)
+					return xaBeA64FpKillMask(hit, 0, st)
 				}
-			}()
-			return xaBeA64PpFwdFpLoop(r1, refl, safeMin, fm1, alCons(ins, acc), chg)
+			}() // !unique
+			rm1 := func() any { if alTruthy(clr) { return 0 }; return (rmMask & (-1 ^ hit)) }()
+			return xaBeA64PpFwdFpLoop(r1, refl, safeMin, st1, rm1, alCons(ins, acc), chg)
 		}
 	}
 }
@@ -2772,7 +2895,15 @@ func xaBeA64PpFwdFpReloads(xs any, safeMin any) any {
 	if (safeMin >= -8) {
 		return xs
 	} else {
-		r := xaBeA64PpFwdFpLoop(xs, xaBeA64PpRefLbls(xs, map[any]any{}), safeMin, map[any]any{}, nil, nil)
+		r := xaBeA64PpFwdFpLoop(
+			xs,
+			xaBeA64PpRefLbls(xs, map[any]any{}),
+			safeMin,
+			vecSet(xaAirMkVecFill(30, nil), 29, map[any]any{}),
+			0,
+			nil,
+			nil,
+		)
 		if (r == nil) {
 			return xs
 		} else {

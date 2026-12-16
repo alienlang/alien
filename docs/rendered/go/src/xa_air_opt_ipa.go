@@ -4449,18 +4449,16 @@ func xaAirOptLPostDceCascade(blks any, blkidx any, chg any, hasHnd any, hasHcase
 	}
 }
 
-// Delete any `[rbp+k]` entry in `m` whose 8-byte range overlaps `[off, off+8)`.
+// Delete any `[rbp+k]` entry in `m` whose 8-byte range overlaps `[off, off+8)` by probing `[cur..end]`.
 // local
-func xaBeX64OvfDelOverlap(keys any, off any, m any) any {
-	if (keys == nil) {
+func xaBeX64OvfDelOverlap(cur int64, end int64, m any) any {
+	if (cur > end) {
 		return m
 	} else {
-		k := alHead(keys)
-		d := alWrap((k - off))
 		return xaBeX64OvfDelOverlap(
-			alTail(keys),
-			off,
-			func() any { if ((d > -8) && (d < 8)) { return alDel(m, k) }; return m }(),
+			alWrap((cur + 1)),
+			end,
+			func() any { if alHas(m, cur) { return alDel(m, cur) }; return m }(),
 		)
 	}
 }
@@ -4630,7 +4628,7 @@ func xaBeX64OvfSlotSafeP(op any, ins any) any {
 
 // Straight-line scan folding caller `(2 11 5 off); (71 tc-off 11)+` directly into `(150 tc-off imm)+` when `[rbp+off]` holds `imm`.
 // local
-func xaBeX64FwdImmOvfLoop(xs any, safeSlotMin any, defs any, regM any, slotM any, acc any, chg any) any {
+func xaBeX64FwdImmOvfLoop(xs any, safeSlotMin any, defs any, regM any, slotM any, unal any, acc any, chg any) any {
 	if (xs == nil) {
 		return alCons(func() any { if alTruthy(chg) { return reverse(acc) }; return nil }(), chg)
 	} else {
@@ -4649,29 +4647,95 @@ func xaBeX64FwdImmOvfLoop(xs any, safeSlotMin any, defs any, regM any, slotM any
 					defs,
 					alDel(regM, 11),
 					slotM,
+					unal,
 					xaBeX64OvfEmitImm150s(reverse(offs), imm, acc),
 					true,
 				)
 			} else {
-				return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, alPut(regM, 11, imm), slotM, alCons(ins, acc), chg)
+				return xaBeX64FwdImmOvfLoop(
+					r1,
+					safeSlotMin,
+					defs,
+					alPut(regM, 11, imm),
+					slotM,
+					unal,
+					alCons(ins, acc),
+					chg,
+				)
 			}
 		} else if ((op == 142) && (nth(1, ins) == 5) && (nth(2, ins) < 0) && (nth(2, ins) >= safeSlotMin)) {
 			off := nth(2, ins)
 			imm := nth(3, ins)
-			sm0 := xaBeX64OvfDelOverlap(mapKeys(slotM), off, slotM)
-			sm1 := func() any { if alTruthy(xaAirRtSSmallP(imm)) { return alPut(sm0, off, imm) }; return sm0 }()
-			return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, regM, sm1, alCons(ins, acc), chg)
+			offU := (!((off & 7) == 0))
+			small := xaAirRtSSmallP(imm)
+			sm0 := func() any {
+				if (alLen(slotM) == 0) {
+					return slotM
+				} else if ((!alTruthy(unal)) && (!alTruthy(offU))) {
+					if alTruthy(small) {
+						return slotM
+					} else {
+						return alDel(slotM, off)
+					}
+				} else {
+					return xaBeX64OvfDelOverlap(alWrap((off - 7)), alWrap((off + 7)), slotM)
+				}
+			}()
+			sm1 := func() any { if alTruthy(small) { return alPut(sm0, off, imm) }; return sm0 }()
+			return xaBeX64FwdImmOvfLoop(
+				r1,
+				safeSlotMin,
+				defs,
+				regM,
+				sm1,
+				alAnd(
+					(alLen(sm1) > 0),
+					func() any {
+						return alOr(unal, func() any { return alAnd(offU, func() any { return small }) })
+					},
+				),
+				alCons(ins, acc),
+				chg,
+			)
 		} else if ((op == 3) && (nth(1, ins) == 5) && (nth(2, ins) < 0) && (nth(2, ins) >= safeSlotMin)) {
 			off := nth(2, ins)
 			src := nth(3, ins)
-			sm0 := xaBeX64OvfDelOverlap(mapKeys(slotM), off, slotM)
-			sm1 := func() any { if alHas(regM, src) { return alPut(sm0, off, alGet(regM, src)) }; return sm0 }()
-			return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, regM, sm1, alCons(ins, acc), chg)
+			offU := (!((off & 7) == 0))
+			hit := alHas(regM, src)
+			sm0 := func() any {
+				if (alLen(slotM) == 0) {
+					return slotM
+				} else if ((!alTruthy(unal)) && (!alTruthy(offU))) {
+					if alTruthy(hit) {
+						return slotM
+					} else {
+						return alDel(slotM, off)
+					}
+				} else {
+					return xaBeX64OvfDelOverlap(alWrap((off - 7)), alWrap((off + 7)), slotM)
+				}
+			}()
+			sm1 := func() any { if alTruthy(hit) { return alPut(sm0, off, alGet(regM, src)) }; return sm0 }()
+			return xaBeX64FwdImmOvfLoop(
+				r1,
+				safeSlotMin,
+				defs,
+				regM,
+				sm1,
+				alAnd(
+					(alLen(sm1) > 0),
+					func() any {
+						return alOr(unal, func() any { return alAnd(offU, func() any { return hit }) })
+					},
+				),
+				alCons(ins, acc),
+				chg,
+			)
 		} else if ((op == 4) && (!(nth(1, ins) == 4)) && (!(nth(1, ins) == 5))) {
 			r := nth(1, ins)
 			imm := nth(2, ins)
 			rm1 := func() any { if alTruthy(xaAirRtSSmallP(imm)) { return alPut(regM, r, imm) }; return alDel(regM, r) }()
-			return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, rm1, slotM, alCons(ins, acc), chg)
+			return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, rm1, slotM, unal, alCons(ins, acc), chg)
 		} else if ((op == 163) && (nth(1, ins) == nth(2, ins)) && (!(nth(1, ins) == 4)) && (!(nth(1, ins) == 5))) {
 			return xaBeX64FwdImmOvfLoop(
 				r1,
@@ -4679,15 +4743,25 @@ func xaBeX64FwdImmOvfLoop(xs any, safeSlotMin any, defs any, regM any, slotM any
 				defs,
 				alPut(regM, nth(1, ins), 0),
 				slotM,
+				unal,
 				alCons(ins, acc),
 				chg,
 			)
 		} else if ((op == 71) || (op == 150) || (((op == 3) || (op == 142)) && (!(nth(1, ins) == 5)))) {
-			return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, regM, slotM, alCons(ins, acc), chg)
+			return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, regM, slotM, unal, alCons(ins, acc), chg)
 		} else if alTruthy(xaBeX64OvfSlotSafeP(op, ins)) {
-			return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, map[any]any{}, slotM, alCons(ins, acc), chg)
+			return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, map[any]any{}, slotM, unal, alCons(ins, acc), chg)
 		} else {
-			return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, map[any]any{}, map[any]any{}, alCons(ins, acc), chg)
+			return xaBeX64FwdImmOvfLoop(
+				r1,
+				safeSlotMin,
+				defs,
+				map[any]any{},
+				map[any]any{},
+				nil,
+				alCons(ins, acc),
+				chg,
+			)
 		}
 	}
 }
@@ -4745,7 +4819,7 @@ func xaBeX64FwdImmOvfStores(ir any, safeSlotMin any) any {
 		return ir
 	} else {
 		defs := xaBeX64OvfCollectDefs(ir, map[any]any{})
-		r := xaBeX64FwdImmOvfLoop(ir, safeSlotMin, defs, map[any]any{}, map[any]any{}, nil, nil)
+		r := xaBeX64FwdImmOvfLoop(ir, safeSlotMin, defs, map[any]any{}, map[any]any{}, nil, nil, nil)
 		if alTruthy(alTail(r)) {
 			return alHead(r)
 		} else {
