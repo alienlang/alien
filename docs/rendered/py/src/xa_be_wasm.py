@@ -1545,10 +1545,14 @@ def xa_be_wasm_slot_mult(ks, slots, m):
         c = (lambda v: (0 if (v is None) else v))(m.get(sl))
         return xa_be_wasm_slot_mult(tail(ks), slots, map_put(m, sl, al_wrap((c + 1))))
 
-# Assign compacted shadow slots starting at `k` via greedy interference-graph coloring over `across`, returning `(slot-map . K)`.
+# Assign compacted shadow slots starting at `k`, returning `(slot-map . K)`.
+# Uses exact interference-graph coloring when `sum |across[sp]|^2 <= 2^20` (zero binary-size growth on real apps)
+# and dispatches to the O(M + S log S + V log V) safepoint-interval linear-scan allocator above `2^20`.
 def xa_be_wasm_assign_slots(keys, across, m, k):
     if (keys is None):
         return cons(m, k)
+    elif al_truthy(xa_be_wasm_slot_work_over_p(keys, across, 0, 1048576)):
+        return xa_be_wasm_slot_scan_assign(keys, across, m, k)
     else:
         adj = xa_be_wasm_build_adj(keys, across, {})
         return xa_be_wasm_color_loop(map_keys(adj), adj, m, k, k)

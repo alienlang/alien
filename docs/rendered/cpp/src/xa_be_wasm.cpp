@@ -2841,10 +2841,14 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Assign compacted shadow slots starting at `k` via greedy interference-graph coloring over `across`, returning `(slot-map . K)`.
+/// Assign compacted shadow slots starting at `k`, returning `(slot-map . K)`.
+/// Uses exact interference-graph coloring when `sum |across[sp]|^2 <= 2^20` (zero binary-size growth on real apps)
+/// and dispatches to the O(M + S log S + V log V) safepoint-interval linear-scan allocator above `2^20`.
 [[nodiscard]] AlVal xa_be_wasm_assign_slots(auto keys, auto across, auto m, auto k) {
   if (al_is_null(keys)) {
     return al_cons(m, k);
+  } else if (al_truthy(xa_be_wasm_slot_work_over_p(keys, across, int64_t{0}, int64_t{1048576}))) {
+    return xa_be_wasm_slot_scan_assign(keys, across, m, k);
   } else {
     const auto adj = xa_be_wasm_build_adj(keys, across, AlMap{});
     return xa_be_wasm_color_loop(al_map_keys(adj), adj, m, k, k);

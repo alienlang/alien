@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 127 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 142 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5540,6 +5540,272 @@ func xaBeWasmColorLoop(names any, adj any, m any, base any, k any) any {
 		k1 := func() any { if (c >= k) { return alWrap((c + 1)) }; return k }()
 		return xaBeWasmColorLoop(alTail(names), adj, alPut(m, u, c), base, k1)
 	}
+}
+
+// Return t iff exact interference-graph work `sum |across[sp]|^2` exceeds `limit`, exiting early in O(M).
+func xaBeWasmSlotWorkOverP(keys any, across any, acc any, limit any) any {
+	if (keys == nil) {
+		return nil
+	} else {
+		k := xaListLen(alGet(across, alHead(keys)))
+		rem := alWrap((limit - acc))
+		if (k > 1073741823) {
+			return true
+		} else {
+			k2 := alWrap((k * k))
+			if (k2 > rem) {
+				return true
+			} else {
+				return xaBeWasmSlotWorkOverP(alTail(keys), across, alWrap((acc + k2)), limit)
+			}
+		}
+	}
+}
+
+// Unwind explicit spine stack `stk` of `(val . left)` frames onto merged skew min-heap `res` (tail-recursive).
+// local
+func xaBeWasmFhUnwind(res any, stk any) any {
+	if (stk == nil) {
+		return res
+	} else {
+		fr := alHead(stk)
+		return xaBeWasmFhUnwind([]any{alHead(fr), res, alTail(fr)}, alTail(stk))
+	}
+}
+
+// Merge two persistent skew min-heaps `a` and `b` in amortized O(log K) (100% tail-recursive).
+// local
+func xaBeWasmFhMerge(a any, b any, stk any) any {
+	if (a == nil) {
+		return xaBeWasmFhUnwind(b, stk)
+	} else if (b == nil) {
+		return xaBeWasmFhUnwind(a, stk)
+	} else if (alHead(a) <= alHead(b)) {
+		return xaBeWasmFhMerge(nth(2, a), b, alCons(alCons(alHead(a), nth(1, a)), stk))
+	} else {
+		return xaBeWasmFhMerge(a, nth(2, b), alCons(alCons(alHead(b), nth(1, b)), stk))
+	}
+}
+
+// Wrap safepoint keys as `(key . key)` pairs for O(S log S) ascending sort via `xa-air-ra-sort-car`.
+// local
+func xaBeWasmSlotKeyPairs(keys any, acc any) any {
+	if (keys == nil) {
+		return acc
+	} else {
+		return xaBeWasmSlotKeyPairs(alTail(keys), alCons(alCons(alHead(keys), alHead(keys)), acc))
+	}
+}
+
+// Record safepoint ordinal `idx` into `first` and `last` span maps for every `val` name in `xs`.
+// local
+func xaBeWasmSlotSpanXs(xs any, idx any, first any, last any) any {
+	if (xs == nil) {
+		return alCons(first, last)
+	} else {
+		u := alHead(xs)
+		f1 := func() any { if (alGet(first, u) == nil) { return alPut(first, u, idx) }; return first }()
+		return xaBeWasmSlotSpanXs(alTail(xs), idx, f1, alPut(last, u, idx))
+	}
+}
+
+// Walk sorted safepoint pairs `skeys` computing `(first . last)` ordinal span maps in O(sum |across[sp]|).
+// local
+func xaBeWasmSlotSpans(skeys any, across any, idx any, first any, last any) any {
+	if (skeys == nil) {
+		return alCons(first, last)
+	} else {
+		xs := alGet(across, alHead(alHead(skeys)))
+		r := xaBeWasmSlotSpanXs(xs, idx, first, last)
+		return xaBeWasmSlotSpans(alTail(skeys), across, alWrap((idx + 1)), alHead(r), alTail(r))
+	}
+}
+
+// Bucket unassigned variable names `ks` into `(l-starts l-ends s-starts s-ends)` maps in O(V):
+// short intervals (`last - first <= 2`, <= 3 safepoints) use the recycled short pool `s-*`;
+// long intervals (`last - first >= 3`, >= 4 safepoints) use the residency-protected long pool `l-*`.
+// local
+func xaBeWasmSlotBuckets(ks any, first any, last any, m any, lstarts any, lends any, sstarts any, sends any) any {
+	if (ks == nil) {
+		return []any{lstarts, lends, sstarts, sends}
+	} else {
+		u := alHead(ks)
+		if (!(alGet(m, u) == nil)) {
+			return xaBeWasmSlotBuckets(alTail(ks), first, last, m, lstarts, lends, sstarts, sends)
+		} else {
+			fi := alGet(first, u)
+			li := alGet(last, u)
+			if (alWrap((li - fi)) <= 2) {
+				sv := alGet(sstarts, fi)
+				sev := alGet(sends, li)
+				return xaBeWasmSlotBuckets(
+					alTail(ks),
+					first,
+					last,
+					m,
+					lstarts,
+					lends,
+					alPut(sstarts, fi, alCons(u, func() any { if (sv == nil) { return nil }; return sv }())),
+					alPut(sends, li, alCons(u, func() any { if (sev == nil) { return nil }; return sev }())),
+				)
+			} else {
+				lv := alGet(lstarts, fi)
+				ev := alGet(lends, li)
+				return xaBeWasmSlotBuckets(
+					alTail(ks),
+					first,
+					last,
+					m,
+					alPut(lstarts, fi, alCons(u, func() any { if (lv == nil) { return nil }; return lv }())),
+					alPut(lends, li, alCons(u, func() any { if (ev == nil) { return nil }; return ev }())),
+					sstarts,
+					sends,
+				)
+			}
+		}
+	}
+}
+
+// Collect all slot indices already occupied by pre-assigned entries in `m` into `acc`.
+// local
+func xaBeWasmSlotPreUsed(ks any, m any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else {
+		return xaBeWasmSlotPreUsed(alTail(ks), m, alPut(acc, alGet(m, alHead(ks)), true))
+	}
+}
+
+// Advance fresh slot counter `nk` past any pre-assigned slot index present in `pre-used`.
+// local
+func xaBeWasmSlotNextFree(nk any, preUsed any) any {
+	if (alGet(preUsed, nk) == nil) {
+		return nk
+	} else {
+		return xaBeWasmSlotNextFree(alWrap((nk + 1)), preUsed)
+	}
+}
+
+// Assign minimum available shadow slots to all variables starting at safepoint ordinal `idx`.
+// local
+func xaBeWasmSlotAllocStarts(us any, m any, fh any, nk any, preUsed any) any {
+	if (us == nil) {
+		return []any{m, fh, nk}
+	} else {
+		u := alHead(us)
+		if (fh == nil) {
+			c := xaBeWasmSlotNextFree(nk, preUsed)
+			return xaBeWasmSlotAllocStarts(alTail(us), alPut(m, u, c), nil, alWrap((c + 1)), preUsed)
+		} else {
+			return xaBeWasmSlotAllocStarts(
+				alTail(us),
+				alPut(m, u, alHead(fh)),
+				xaBeWasmFhMerge(nth(1, fh), nth(2, fh), nil),
+				nk,
+				preUsed,
+			)
+		}
+	}
+}
+
+// Release shadow slots of ending intervals back into skew min-heap `fh`.
+// local
+func xaBeWasmSlotFreeEnds(us any, m any, fh any) any {
+	if (us == nil) {
+		return fh
+	} else {
+		return xaBeWasmSlotFreeEnds(
+			alTail(us),
+			m,
+			xaBeWasmFhMerge([]any{alGet(m, alHead(us)), nil, nil}, fh, nil),
+		)
+	}
+}
+
+// Release ending long intervals: retire as exclusive (`mult == 1`) while `excl > 0`, else push to `fhl`.
+// local
+func xaBeWasmSlotFreeLong(us any, m any, fhl any, excl any) any {
+	if (us == nil) {
+		return alCons(fhl, excl)
+	} else if (excl > 0) {
+		return xaBeWasmSlotFreeLong(alTail(us), m, fhl, alWrap((excl - 1)))
+	} else {
+		return xaBeWasmSlotFreeLong(
+			alTail(us),
+			m,
+			xaBeWasmFhMerge([]any{alGet(m, alHead(us)), nil, nil}, fhl, nil),
+			0,
+		)
+	}
+}
+
+// Sweep safepoint ordinals `idx..n-1` with disjoint long/short slot pools so long vals keep `mult == 1`.
+// local
+func xaBeWasmSlotSweep(idx any, n any, lstarts any, lends any, sstarts any, sends any, m any, fhl any, fhs any, nk any, excl any, preUsed any) any {
+	if (idx >= n) {
+		return alCons(m, nk)
+	} else {
+		ls := alGet(lstarts, idx)
+		r1 := func() any { if (ls == nil) { return []any{m, fhl, nk} }; return xaBeWasmSlotAllocStarts(ls, m, fhl, nk, preUsed) }()
+		ss := alGet(sstarts, idx)
+		r2 := func() any { if (ss == nil) { return []any{nth(0, r1), fhs, nth(2, r1)} }; return xaBeWasmSlotAllocStarts(ss, nth(0, r1), fhs, nth(2, r1), preUsed) }()
+		m2 := nth(0, r2)
+		se := alGet(sends, idx)
+		fhs2 := func() any { if (se == nil) { return nth(1, r2) }; return xaBeWasmSlotFreeEnds(se, m2, nth(1, r2)) }()
+		le := alGet(lends, idx)
+		fr := func() any { if (le == nil) { return alCons(nth(1, r1), excl) }; return xaBeWasmSlotFreeLong(le, m2, nth(1, r1), excl) }()
+		return xaBeWasmSlotSweep(
+			alWrap((idx + 1)),
+			n,
+			lstarts,
+			lends,
+			sstarts,
+			sends,
+			m2,
+			alHead(fr),
+			fhs2,
+			nth(2, r2),
+			alTail(fr),
+			preUsed,
+		)
+	}
+}
+
+// O(M + S log S + V log V) residency-aware bucketed linear-scan allocator with exclusive-slot cap `excl-cap`.
+func xaBeWasmSlotScanAssignCap(keys any, across any, m any, base any, exclCap any) any {
+	skeys := xaAirRaSortCar(xaBeWasmSlotKeyPairs(keys, nil))
+	n := xaListLen(skeys)
+	sp := xaBeWasmSlotSpans(skeys, across, 0, map[any]any{}, map[any]any{})
+	bk := xaBeWasmSlotBuckets(
+		mapKeys(alHead(sp)),
+		alHead(sp),
+		alTail(sp),
+		m,
+		map[any]any{},
+		map[any]any{},
+		map[any]any{},
+		map[any]any{},
+	)
+	preUsed := func() any { if (alLen(m) == 0) { return map[any]any{} }; return xaBeWasmSlotPreUsed(mapKeys(m), m, map[any]any{}) }()
+	return xaBeWasmSlotSweep(
+		0,
+		n,
+		nth(0, bk),
+		nth(1, bk),
+		nth(2, bk),
+		nth(3, bk),
+		m,
+		nil,
+		nil,
+		base,
+		exclCap,
+		preUsed,
+	)
+}
+
+// O(M + S log S + V log V) residency-aware linear-scan shadow-slot allocator over sorted safepoint intervals.
+func xaBeWasmSlotScanAssign(keys any, across any, m any, base any) any {
+	return xaBeWasmSlotScanAssignCap(keys, across, m, base, 512)
 }
 
 // Build map `slot-idx -> owner-val-name` for all variables in safepoint `xs`.
