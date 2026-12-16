@@ -2691,10 +2691,11 @@ export function xaBeX64EmitFnBodySvTd(airLFn: unknown, raRes: unknown, locMap: u
   const szP = xaAirVHasAttrP(xaAirFnAttrs(airLFn), "opt-size");
   const leafCabiP = al_bool((!(xaBeLeafCtxOf(dataMap) === null)));
   const mvRetP = al_bool((xaBeX64RetGprCount(xaAirFnRets(airLFn), 0n) >= 2n));
+  const noStk11P = (mapp(dataMap) && al_bool(dataMap.has(sym("xa-leaf-no-stk11-fwd"))));
   const irPeep = (
     al_truthy(isrP)
       ? irRaw
-      : xaBeX64PeepholeSvEx(
+      : xaBeX64PeepholeSvEx2(
         irRaw,
         fr,
         hasSw,
@@ -2704,7 +2705,8 @@ export function xaBeX64EmitFnBodySvTd(airLFn: unknown, raRes: unknown, locMap: u
         coldFirst,
         callArM,
         svM,
-        mvRetP
+        mvRetP,
+        noStk11P
       )
   );
   const irRcs = (

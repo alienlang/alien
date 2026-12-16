@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 135 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 136 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3553,6 +3553,14 @@ export function xaBeA64PeepThreadJmpsBp(irList: unknown, bpLbls: unknown): unkno
  * When `raw-mv-p` is true, suppresses single-GPR `ret1-m` folds and preserves `x1..x7` at every `(ret)`.
  */
 export function xaBeA64PeepholeCoreSvBp(irList: unknown, safeSlotMin: unknown, hasJtblP: unknown, callUseM: unknown, svM: unknown, rawMvP: unknown, bpLbls: unknown): unknown {
+  return xaBeA64PeepholeCoreSvBp2(irList, safeSlotMin, hasJtblP, callUseM, svM, rawMvP, bpLbls, null);
+}
+
+/**
+ * Extended entry of `xa-be-a64-peephole-core-sv-bp`: when `no-stk16-p` is true, suppresses all caller-stack `x16`
+ * spill forwarding unconditionally (used by leaf C-ABI retry when `xa-be-leaf-remap-stk-desc-body-ex` rejects promotion).
+ */
+export function xaBeA64PeepholeCoreSvBp2(irList: unknown, safeSlotMin: unknown, hasJtblP: unknown, callUseM: unknown, svM: unknown, rawMvP: unknown, bpLbls: unknown, noStk16P: unknown): unknown {
   if ((irList === null)) {
     return irList;
   } else {
@@ -3561,13 +3569,15 @@ export function xaBeA64PeepholeCoreSvBp(irList: unknown, safeSlotMin: unknown, h
     const info = xaBeA64PeepLabelInfoEx(ir1, new Map(), new Map(), new Map(), new Map(), new Map());
     const ir1s = xaBeA64PeepStripUnrefLbls(ir1, nth(0n, info));
     const x16Ok = al_bool((!(al_truthy(xaBeA64PeepX16UeP(ir1s, null)))));
+    const stk16Allow = (al_truthy(noStk16P) ? 0n : xaBeA64PeepStk16AllowOff(ir1s, 0n, 0n));
     const cfg = [
       nth(0n, info),
       nth(1n, info),
       (al_truthy(rawMvP) ? new Map() : nth(2n, info)),
       nth(3n, info),
       svM,
-      x16Ok
+      x16Ok,
+      stk16Allow
     ];
     const ir2 = xaBeA64PeepRunR6(
       ir1s,

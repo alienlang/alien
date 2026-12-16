@@ -6196,18 +6196,20 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto raw_mv_p = xa_air_int_fn_raw_mv_p(air_l_fn);
     const auto bp_lbls = xa_be_a64_bp_lbl_map(blks, int64_t{0}, nblks, blk_lbl_map, AlMap{});
     const auto ir_pre = al_if(al_truthy(isr_p), [&]() { return al_head(em); }, [&]() { return xa_be_a64_peep_pre(al_head(em)); });
+    const auto no_stk16_p = (al_is_map(data_map) && al_has(data_map, al_sym("xa-leaf-no-stk16-fwd")));
     const auto ir_peep = [&]() -> AlVal {
       if (al_truthy(isr_p)) {
         return ir_pre;
       } else {
-        return xa_be_a64_peephole_core_sv_bp(
+        return xa_be_a64_peephole_core_sv_bp2(
           ir_pre,
           safe_slot_min,
           has_sw,
           call_use_m,
           sv_m,
           raw_mv_p,
-          bp_lbls
+          bp_lbls,
+          no_stk16_p
         );
       }
     }();

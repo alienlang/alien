@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 103 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 105 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3106,6 +3106,14 @@ function xaBeA64LeafRaTgtCs() {
 
 /** Compile lfn for AArch64 under clone context of c-sym with optional `"leaf-c-abi"` plan (or `(list 'plan-ro p ro-names ro)`). */
 function xaBeA64LeafUCompilePlan(lfn, flbl, cSym, raTgt, plan) {
+  return xaBeA64LeafUCompilePlanEx(lfn, flbl, cSym, raTgt, plan, null);
+}
+
+/**
+ * Extended entry of `xa-be-a64-leaf-u-compile-plan` supporting `no-stk16-p` to suppress caller-stack `x16` spill
+ * forwarding when `xa-be-a64-leaf-u-assemble` rejects scratch promotion.
+ */
+function xaBeA64LeafUCompilePlanEx(lfn, flbl, cSym, raTgt, plan, noStk16P) {
   const rp = (pairp(plan) && al_eq(head(plan), sym("plan-ro")));
   const p0 = (al_truthy(rp) ? nth(1n, plan) : plan);
   const rns = (al_truthy(rp) ? nth(2n, plan) : null);
@@ -3117,7 +3125,8 @@ function xaBeA64LeafUCompilePlan(lfn, flbl, cSym, raTgt, plan) {
       ? mapPut(new Map(), sym("xa-leaf-clone-ctx"), [sym("leaf-ctx"), cSym, xaBeLeafBailLbl(cSym), p0, (".Lleaf_bail_ro_" + cSym), rbl])
       : xaBeLeafCtxDataMap(cSym, p0)
   );
-  const dm = xaBeLeafRoAddDm(dm0, rns, ro);
+  const dm1 = xaBeLeafRoAddDm(dm0, rns, ro);
+  const dm = (al_truthy(noStk16P) ? mapPut(dm1, sym("xa-leaf-no-stk16-fwd"), true) : dm1);
   const cr = xaBeA64CompileFnWithTgtSvNhr(
     xaBeLeafNojtFn(lfn, true),
     fm,
@@ -3298,26 +3307,45 @@ function xaBeA64LeafUTryTdOptU(d, flbl, idx, td, untagP, pu) {
           const rc = (al_truthy(hasStkP) ? xaBeLeafClsRegCounts(clsList, 0n, 0n) : xaBeLeafCountRegs(ps, 0n, 0n));
           const rty = xaBeLeafCloneRetTy(lfn);
           const memP = xaBeLeafMemMode(lfn, tags, roNames);
-          const r0 = xaBeA64LeafUCloneCheckedEx(xaBeA64LeafUCompilePlan(lfn, flbl, cSym, xaBeA64LeafRaTgt(), plan), flbl, cSym, fixr, head(rc), tail(rc), rty, null, memP, null, wits);
-          const r1 = (
-            (r0 === null)
-              ? xaBeA64LeafUCloneCheckedEx(xaBeA64LeafUCompilePlan(lfn, flbl, cSym, xaBeA64LeafRaTgtCs(), fplan), flbl, cSym, fixr, head(rc), tail(rc), rty, true, memP, true, wits)
-              : r0
+          const stkCls = (al_truthy(hasStkP) ? clsList : null);
+          const a0 = xaBeA64LeafUTryStage(lfn, flbl, cSym, xaBeA64LeafRaTgt(), plan, fixr, head(rc), tail(rc), rty, null, memP, null, wits, ps, tags, stkCls);
+          const a1 = (
+            (a0 === null)
+              ? xaBeA64LeafUTryStage(lfn, flbl, cSym, xaBeA64LeafRaTgtCs(), fplan, fixr, head(rc), tail(rc), rty, true, memP, true, wits, ps, tags, stkCls)
+              : a0
           );
-          const r = (
-            (r1 === null)
-              ? xaBeA64LeafUCloneCheckedEx(xaBeA64LeafUCompilePlan(lfn, flbl, cSym, xaBeA64LeafRaTgt(), fplan), flbl, cSym, fixr, head(rc), tail(rc), rty, null, memP, true, wits)
-              : r1
-          );
-          if ((r === null)) {
-            return null;
+          if ((a1 === null)) {
+            return xaBeA64LeafUTryStage(lfn, flbl, cSym, xaBeA64LeafRaTgt(), fplan, fixr, head(rc), tail(rc), rty, null, memP, true, wits, ps, tags, stkCls);
           } else {
-            return xaBeA64LeafUAssemble(cSym, ps, r, tags, (al_truthy(hasStkP) ? clsList : null));
+            return a1;
           }
         })()
     ),
     xaBeLeafURetry(u)
   );
+}
+
+/**
+ * Run one AArch64 leaf RA stage (`r0`/`r1`/`r2`) through exact `xa-be-a64-leaf-u-assemble` acceptance; on a spilling
+ * caller-stack stage whose first attempt fails assembly (e.g. `xa-be-leaf-promo-walk` rejected `x16` promotion),
+ * retry that stage with caller-stack `x16` spill forwarding suppressed (`no-stk16-p = t`).
+ */
+// local
+function xaBeA64LeafUTryStage(lfn, flbl, cSym, raTgt, plan, fixr, ngpr, nfpr, rty, csP, memP, spillP, wits, ps, tags, stkCls) {
+  const r0 = xaBeA64LeafUCloneCheckedEx(xaBeA64LeafUCompilePlanEx(lfn, flbl, cSym, raTgt, plan, null), flbl, cSym, fixr, ngpr, nfpr, rty, csP, memP, spillP, wits);
+  const a0 = ((r0 === null) ? null : xaBeA64LeafUAssemble(cSym, ps, r0, tags, stkCls));
+  if ((!(a0 === null))) {
+    return a0;
+  } else if (((!(stkCls === null)) && al_truthy(spillP))) {
+    const r1 = xaBeA64LeafUCloneCheckedEx(xaBeA64LeafUCompilePlanEx(lfn, flbl, cSym, raTgt, plan, true), flbl, cSym, fixr, ngpr, nfpr, rty, csP, memP, spillP, wits);
+    if ((r1 === null)) {
+      return null;
+    } else {
+      return xaBeA64LeafUAssemble(cSym, ps, r1, tags, stkCls);
+    }
+  } else {
+    return null;
+  }
 }
 
 /** Build the AArch64 descriptor, remap negative spills, verify caller-stack prefix rules, and check the final stream. */

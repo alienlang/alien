@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 160 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 161 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -442,6 +442,12 @@ pub fn xa_be_x64_dead_mv_clear(ir: Val, fr: Val, sv_m: Val) -> Val {
 /// seeding, forward-edge/cold-stub merges, 17-bit GPR+flag liveness with module `sv-m`, stub hoisting, runtime tail calls,
 /// dead MV-marker clear, scalar XMM peepholes and dead slot-store removal.
 pub fn xa_be_x64_peephole_sv_ex(ir_list: Val, fr: Val, has_jtbl_p: Val, has_fp_get_p: Val, cmod_in: Val, cmod_out: Val, cold_first: Val, call_arity_m: Val, sv_m: Val, mv_ret_p: Val) -> Val {
+    xa_be_x64_peephole_sv_ex2(ir_list, fr, has_jtbl_p, has_fp_get_p, cmod_in, cmod_out, cold_first, call_arity_m, sv_m, mv_ret_p, None)
+}
+
+/// Extended entry of `xa-be-x64-peephole-sv-ex`: when `no-stk11-p` is true, suppresses all caller-stack `r11` spill
+/// forwarding unconditionally (used by leaf C-ABI retry when `xa-be-leaf-remap-stk-desc-body-ex` rejects promotion).
+pub fn xa_be_x64_peephole_sv_ex2(ir_list: Val, fr: Val, has_jtbl_p: Val, has_fp_get_p: Val, cmod_in: Val, cmod_out: Val, cold_first: Val, call_arity_m: Val, sv_m: Val, mv_ret_p: Val, no_stk11_p: Val) -> Val {
     if ir_list.is_none() {
         ir_list
     } else {
@@ -464,7 +470,14 @@ pub fn xa_be_x64_peephole_sv_ex(ir_list: Val, fr: Val, has_jtbl_p: Val, has_fp_g
             None
         );
         let ref_m = cons(nth(0, li), nth(1, li));
-        let cfg_m = vec![nth(2, li), nth(3, li), ref0, sv_m, has_jtbl_p];
+        let cfg_m = vec![
+            nth(2, li),
+            nth(3, li),
+            ref0,
+            sv_m,
+            has_jtbl_p,
+            (if al_truthy(&(no_stk11_p)) { 0 } else { nth(4, li) })
+        ];
         let safe_slot_min = (if al_truthy(&(has_fp_get_p)) { 0 } else { (if (xa_be_x64_fr_alloca_base(fr) < 0) { xa_be_x64_fr_tmp3(fr) } else { -1000000000 }) });
         let ir0 = xa_be_x64_fwd_const_slots(ir_list, head(ref_m), fr, safe_slot_min, has_fp_get_p);
         let p1 = xa_be_x64_peep_run_ex(

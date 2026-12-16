@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 103 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 105 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_leaf_gmask/1, xa_be_a64_leaf_fmask/0, xa_be_a64_leaf_cc4/1, xa_be_a64_leaf_gread_p/3, xa_be_a64_leaf_greads_p/4, xa_be_a64_leaf_freads_ok_p/3, xa_be_a64_leaf_xfer/10, xa_be_a64_leaf_gw_ok_p/2, xa_be_a64_leaf_base_ok_p/3, xa_be_a64_leaf_mo_ro/1, xa_be_a64_leaf_u_mins/4, xa_be_a64_leaf_fp_xfer/4, xa_be_a64_leaf_ldst_size/1, xa_be_a64_leaf_u_mem/4, xa_be_a64_leaf_scaled_ok_p/2, xa_be_a64_leaf_simm9_p/1, xa_be_a64_leaf_imm7_p/1, xa_be_a64_leaf_st_eq_p/2, xa_be_a64_leaf_meet/2, xa_be_a64_leaf_u_walk/8, xa_be_a64_leaf_u_emit/7, xa_be_a64_leaf_gw/1, xa_be_a64_leaf_gw_mask/2, xa_be_a64_leaf_or_regs/2, xa_be_a64_leaf_ra_unframe/1, xa_be_a64_leaf_unframe_exits/2, xa_be_a64_leaf_min_neg_fp_s/3, xa_be_a64_leaf_min_neg_fp/2, xa_be_a64_leaf_sp_op/1, xa_be_a64_leaf_fp_op/1, xa_be_a64_leaf_remap_spills/5, xa_be_a64_leaf_uses_fp_off_p/2, xa_be_a64_leaf_clone_u_ex/11, xa_be_a64_leaf_bail_refs/3, xa_be_a64_leaf_writes_p/2, xa_be_a64_leaf_imm_word/4, xa_be_a64_leaf_hw_ok_p/1, xa_be_a64_leaf_movk_apply/2, xa_be_a64_leaf_bm_word/3, xa_be_a64_leaf_hibit/2, xa_be_a64_leaf_bm_rep/4, xa_be_a64_leaf_gpr_p/1, xa_be_a64_leaf_inv_cc/1, xa_be_a64_leaf_same_val_p/4, xa_be_a64_leaf_no_write_in/4, xa_be_a64_leaf_reach_nzcv_any/2, xa_be_a64_leaf_rna_loop/2, xa_be_a64_leaf_nzcv_sat_p/2, xa_be_a64_leaf_cmp_reg/1, xa_be_a64_leaf_nz_at_p/6, xa_be_a64_leaf_nz_bcond_p/4, xa_be_a64_leaf_priv_off/4, xa_be_a64_leaf_slot_written_s_p/3, xa_be_a64_leaf_slot_written_p/2, xa_be_a64_leaf_wwalk/10, xa_be_a64_leaf_wpreds/11, xa_be_a64_leaf_zwalk/7, xa_be_a64_leaf_zpreds/8, xa_be_a64_leaf_zdef/10, xa_be_a64_leaf_loc_written_p/3, xa_be_a64_leaf_copy_into_loc_p/4, xa_be_a64_leaf_chain_src/6, xa_be_a64_leaf_bind_s_p/6, xa_be_a64_leaf_bind_p/5, xa_be_a64_leaf_bwalk/9, xa_be_a64_leaf_bpreds/10, xa_be_a64_leaf_div_ok_s_p/4, xa_be_a64_leaf_div_ok_p/3, xa_be_a64_leaf_div_scan/7, xa_be_a64_leaf_arg_regs/4, xa_be_a64_leaf_cs_pairs/4, xa_be_a64_leaf_slot_moves/3, xa_be_a64_leaf_prologue/1, xa_be_a64_leaf_epilogue/2, xa_be_a64_leaf_bail_stub/2, xa_be_a64_leaf_frame_rets/3, xa_be_a64_leaf_fast_body/5, xa_be_a64_leaf_final_ok_p/4, xa_be_a64_leaf_final_scan/6, xa_be_a64_leaf_cabi_split/8, xa_be_a64_leaf_cabi_load_stk/3, xa_be_a64_emit_entry_params_leaf_c_abi/9, xa_be_a64_leaf_param_homes/5, xa_be_a64_leaf_param_homes_loop/8, xa_be_a64_leaf_arg_regs_cls/2, xa_be_a64_leaf_fix_regs_cls/3, xa_be_a64_leaf_check_cls/4, xa_be_a64_leaf_tag_cls/3, xa_be_a64_leaf_ra_tgt_cs/0, xa_be_a64_leaf_u_compile_plan/5, xa_be_a64_leaf_u_clone_checked_ex/11, xa_be_a64_leaf_u_sig_p/2, xa_be_a64_leaf_u_try_td/4, xa_be_a64_leaf_u_try_fin/5, xa_be_a64_leaf_u_try_td_opt/5, xa_be_a64_leaf_u_try_td_opt_u/6, xa_be_a64_leaf_u_assemble/5, xa_be_a64_leaf_emit_tramp3/4, xa_be_a64_leaf_tramp3_try_td/5]).
+-export([xa_be_a64_leaf_gmask/1, xa_be_a64_leaf_fmask/0, xa_be_a64_leaf_cc4/1, xa_be_a64_leaf_gread_p/3, xa_be_a64_leaf_greads_p/4, xa_be_a64_leaf_freads_ok_p/3, xa_be_a64_leaf_xfer/10, xa_be_a64_leaf_gw_ok_p/2, xa_be_a64_leaf_base_ok_p/3, xa_be_a64_leaf_mo_ro/1, xa_be_a64_leaf_u_mins/4, xa_be_a64_leaf_fp_xfer/4, xa_be_a64_leaf_ldst_size/1, xa_be_a64_leaf_u_mem/4, xa_be_a64_leaf_scaled_ok_p/2, xa_be_a64_leaf_simm9_p/1, xa_be_a64_leaf_imm7_p/1, xa_be_a64_leaf_st_eq_p/2, xa_be_a64_leaf_meet/2, xa_be_a64_leaf_u_walk/8, xa_be_a64_leaf_u_emit/7, xa_be_a64_leaf_gw/1, xa_be_a64_leaf_gw_mask/2, xa_be_a64_leaf_or_regs/2, xa_be_a64_leaf_ra_unframe/1, xa_be_a64_leaf_unframe_exits/2, xa_be_a64_leaf_min_neg_fp_s/3, xa_be_a64_leaf_min_neg_fp/2, xa_be_a64_leaf_sp_op/1, xa_be_a64_leaf_fp_op/1, xa_be_a64_leaf_remap_spills/5, xa_be_a64_leaf_uses_fp_off_p/2, xa_be_a64_leaf_clone_u_ex/11, xa_be_a64_leaf_bail_refs/3, xa_be_a64_leaf_writes_p/2, xa_be_a64_leaf_imm_word/4, xa_be_a64_leaf_hw_ok_p/1, xa_be_a64_leaf_movk_apply/2, xa_be_a64_leaf_bm_word/3, xa_be_a64_leaf_hibit/2, xa_be_a64_leaf_bm_rep/4, xa_be_a64_leaf_gpr_p/1, xa_be_a64_leaf_inv_cc/1, xa_be_a64_leaf_same_val_p/4, xa_be_a64_leaf_no_write_in/4, xa_be_a64_leaf_reach_nzcv_any/2, xa_be_a64_leaf_rna_loop/2, xa_be_a64_leaf_nzcv_sat_p/2, xa_be_a64_leaf_cmp_reg/1, xa_be_a64_leaf_nz_at_p/6, xa_be_a64_leaf_nz_bcond_p/4, xa_be_a64_leaf_priv_off/4, xa_be_a64_leaf_slot_written_s_p/3, xa_be_a64_leaf_slot_written_p/2, xa_be_a64_leaf_wwalk/10, xa_be_a64_leaf_wpreds/11, xa_be_a64_leaf_zwalk/7, xa_be_a64_leaf_zpreds/8, xa_be_a64_leaf_zdef/10, xa_be_a64_leaf_loc_written_p/3, xa_be_a64_leaf_copy_into_loc_p/4, xa_be_a64_leaf_chain_src/6, xa_be_a64_leaf_bind_s_p/6, xa_be_a64_leaf_bind_p/5, xa_be_a64_leaf_bwalk/9, xa_be_a64_leaf_bpreds/10, xa_be_a64_leaf_div_ok_s_p/4, xa_be_a64_leaf_div_ok_p/3, xa_be_a64_leaf_div_scan/7, xa_be_a64_leaf_arg_regs/4, xa_be_a64_leaf_cs_pairs/4, xa_be_a64_leaf_slot_moves/3, xa_be_a64_leaf_prologue/1, xa_be_a64_leaf_epilogue/2, xa_be_a64_leaf_bail_stub/2, xa_be_a64_leaf_frame_rets/3, xa_be_a64_leaf_fast_body/5, xa_be_a64_leaf_final_ok_p/4, xa_be_a64_leaf_final_scan/6, xa_be_a64_leaf_cabi_split/8, xa_be_a64_leaf_cabi_load_stk/3, xa_be_a64_emit_entry_params_leaf_c_abi/9, xa_be_a64_leaf_param_homes/5, xa_be_a64_leaf_param_homes_loop/8, xa_be_a64_leaf_arg_regs_cls/2, xa_be_a64_leaf_fix_regs_cls/3, xa_be_a64_leaf_check_cls/4, xa_be_a64_leaf_tag_cls/3, xa_be_a64_leaf_ra_tgt_cs/0, xa_be_a64_leaf_u_compile_plan/5, xa_be_a64_leaf_u_compile_plan_ex/6, xa_be_a64_leaf_u_clone_checked_ex/11, xa_be_a64_leaf_u_sig_p/2, xa_be_a64_leaf_u_try_td/4, xa_be_a64_leaf_u_try_fin/5, xa_be_a64_leaf_u_try_td_opt/5, xa_be_a64_leaf_u_try_td_opt_u/6, xa_be_a64_leaf_u_assemble/5, xa_be_a64_leaf_emit_tramp3/4, xa_be_a64_leaf_tramp3_try_td/5]).
 
 %% Allowed GPR mask: x0..x17 always, x19..x27 when cs-p; never x18 (platform), x28 (TC), x29/x30, sp.
 xa_be_a64_leaf_gmask(CsP) ->
@@ -2807,6 +2807,11 @@ xa_be_a64_leaf_ra_tgt_cs() ->
 
 %% Compile lfn for AArch64 under clone context of c-sym with optional `"leaf-c-abi"` plan (or `(list 'plan-ro p ro-names ro)`).
 xa_be_a64_leaf_u_compile_plan(Lfn, Flbl, CSym, RaTgt, Plan) ->
+    xa_be_a64_leaf_u_compile_plan_ex(Lfn, Flbl, CSym, RaTgt, Plan, nil).
+
+%% Extended entry of `xa-be-a64-leaf-u-compile-plan` supporting `no-stk16-p` to suppress caller-stack `x16` spill
+%% forwarding when `xa-be-a64-leaf-u-assemble` rejects scratch promotion.
+xa_be_a64_leaf_u_compile_plan_ex(Lfn, Flbl, CSym, RaTgt, Plan, NoStk16P) ->
     Rp = ((is_list(Plan) andalso Plan =/= []) andalso (al_car(Plan) =:= 'plan-ro')),
     P0 = case al_truthy(Rp) of
         true -> al_nth(1, Plan);
@@ -2829,7 +2834,11 @@ xa_be_a64_leaf_u_compile_plan(Lfn, Flbl, CSym, RaTgt, Plan) ->
         true -> al_put(#{}, 'xa-leaf-clone-ctx', al_vec(['leaf-ctx', CSym, xa_be_leaf_bail_lbl(CSym), P0, (".Lleaf_bail_ro_" ++ CSym), Rbl]));
         false -> xa_be_leaf_ctx_data_map(CSym, P0)
     end,
-    Dm = xa_be_leaf_ro_add_dm(Dm0, Rns, Ro),
+    Dm1 = xa_be_leaf_ro_add_dm(Dm0, Rns, Ro),
+    Dm = case al_truthy(NoStk16P) of
+        true -> al_put(Dm1, 'xa-leaf-no-stk16-fwd', true);
+        false -> Dm1
+    end,
     Cr = xa_be_a64_compile_fn_with_tgt_sv_nhr(
         xa_be_leaf_nojt_fn(Lfn, true),
         Fm,
@@ -3067,10 +3076,16 @@ xa_be_a64_leaf_u_try_td_opt_u(D, Flbl, Idx, Td, UntagP, Pu) ->
         end,
         Rty = xa_be_leaf_clone_ret_ty(Lfn),
         MemP = xa_be_leaf_mem_mode(Lfn, Tags, RoNames),
-        R0 = xa_be_a64_leaf_u_clone_checked_ex(
-            xa_be_a64_leaf_u_compile_plan(Lfn, Flbl, CSym, xa_be_a64_leaf_ra_tgt(), Plan),
+        StkCls = case al_truthy(HasStkP) of
+            true -> ClsList;
+            false -> nil
+        end,
+        A0 = xa_be_a64_leaf_u_try_stage(
+            Lfn,
             Flbl,
             CSym,
+            xa_be_a64_leaf_ra_tgt(),
+            Plan,
             Fixr,
             al_car(Rc),
             al_cdr(Rc),
@@ -3078,14 +3093,19 @@ xa_be_a64_leaf_u_try_td_opt_u(D, Flbl, Idx, Td, UntagP, Pu) ->
             nil,
             MemP,
             nil,
-            Wits
+            Wits,
+            Ps,
+            Tags,
+            StkCls
         ),
-        R1 = case (R0 =:= nil orelse R0 =:= []) of
+        A1 = case (A0 =:= nil orelse A0 =:= []) of
             true ->
-                xa_be_a64_leaf_u_clone_checked_ex(
-                    xa_be_a64_leaf_u_compile_plan(Lfn, Flbl, CSym, xa_be_a64_leaf_ra_tgt_cs(), Fplan),
+                xa_be_a64_leaf_u_try_stage(
+                    Lfn,
                     Flbl,
                     CSym,
+                    xa_be_a64_leaf_ra_tgt_cs(),
+                    Fplan,
                     Fixr,
                     al_car(Rc),
                     al_cdr(Rc),
@@ -3093,16 +3113,21 @@ xa_be_a64_leaf_u_try_td_opt_u(D, Flbl, Idx, Td, UntagP, Pu) ->
                     true,
                     MemP,
                     true,
-                    Wits
+                    Wits,
+                    Ps,
+                    Tags,
+                    StkCls
                 );
-            false -> R0
+            false -> A0
         end,
-        R = case (R1 =:= nil orelse R1 =:= []) of
+        case (A1 =:= nil orelse A1 =:= []) of
             true ->
-                xa_be_a64_leaf_u_clone_checked_ex(
-                    xa_be_a64_leaf_u_compile_plan(Lfn, Flbl, CSym, xa_be_a64_leaf_ra_tgt(), Fplan),
+                xa_be_a64_leaf_u_try_stage(
+                    Lfn,
                     Flbl,
                     CSym,
+                    xa_be_a64_leaf_ra_tgt(),
+                    Fplan,
                     Fixr,
                     al_car(Rc),
                     al_cdr(Rc),
@@ -3110,25 +3135,60 @@ xa_be_a64_leaf_u_try_td_opt_u(D, Flbl, Idx, Td, UntagP, Pu) ->
                     nil,
                     MemP,
                     true,
-                    Wits
-                );
-            false -> R1
-        end,
-        case (R =:= nil orelse R =:= []) of
-            true -> nil;
-            false ->
-                xa_be_a64_leaf_u_assemble(
-                    CSym,
+                    Wits,
                     Ps,
-                    R,
                     Tags,
-                    case al_truthy(HasStkP) of
-                        true -> ClsList;
-                        false -> nil
-                    end
-                )
+                    StkCls
+                );
+            false -> A1
         end
 end, xa_be_leaf_u_retry(U)).
+
+%% Run one AArch64 leaf RA stage (`r0`/`r1`/`r2`) through exact `xa-be-a64-leaf-u-assemble` acceptance; on a spilling
+%% caller-stack stage whose first attempt fails assembly (e.g. `xa-be-leaf-promo-walk` rejected `x16` promotion),
+%% retry that stage with caller-stack `x16` spill forwarding suppressed (`no-stk16-p = t`).
+% local
+xa_be_a64_leaf_u_try_stage(Lfn, Flbl, CSym, RaTgt, Plan, Fixr, Ngpr, Nfpr, Rty, CsP, MemP, SpillP, Wits, Ps, Tags, StkCls) ->
+    R0 = xa_be_a64_leaf_u_clone_checked_ex(
+        xa_be_a64_leaf_u_compile_plan_ex(Lfn, Flbl, CSym, RaTgt, Plan, nil),
+        Flbl,
+        CSym,
+        Fixr,
+        Ngpr,
+        Nfpr,
+        Rty,
+        CsP,
+        MemP,
+        SpillP,
+        Wits
+    ),
+    A0 = case (R0 =:= nil orelse R0 =:= []) of
+        true -> nil;
+        false -> xa_be_a64_leaf_u_assemble(CSym, Ps, R0, Tags, StkCls)
+    end,
+    case (not (A0 =:= nil orelse A0 =:= [])) of
+        true -> A0;
+        false -> case ((not (StkCls =:= nil orelse StkCls =:= [])) andalso al_truthy(SpillP)) of
+            true -> R1 = xa_be_a64_leaf_u_clone_checked_ex(
+                xa_be_a64_leaf_u_compile_plan_ex(Lfn, Flbl, CSym, RaTgt, Plan, true),
+                Flbl,
+                CSym,
+                Fixr,
+                Ngpr,
+                Nfpr,
+                Rty,
+                CsP,
+                MemP,
+                SpillP,
+                Wits
+            ),
+            case (R1 =:= nil orelse R1 =:= []) of
+                true -> nil;
+                false -> xa_be_a64_leaf_u_assemble(CSym, Ps, R1, Tags, StkCls)
+            end;
+            false -> nil
+        end
+    end.
 
 %% Build the AArch64 descriptor, remap negative spills, verify caller-stack prefix rules, and check the final stream.
 xa_be_a64_leaf_u_assemble(CSym, Ps, R, Tags, StkCls) ->

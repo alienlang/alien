@@ -211118,10 +211118,46 @@ yI A42 ^ &37:wE &38:wE &39:wE !yI0 .A .LzI .QgACIgACIgACIgACIgACIgA .A .L0I .QiI
       ((equal old fact) m)
       (t (put m lbl 'bad)))))
 
-;; A single predecessor can supply either a slot store or a register copy, never both.
-(def- xa-be-x64-peep-pred-fact (ins)
+;; True when `ins` is a positive caller-stack load `[rbp + >=16]` into scratch register `r11`.
+(def- xa-be-x64-peep-stk-r11-load-p (ins)
+  (let ((op (car ins)))
+    (and (or (fx= op 2) (fx= op 38) (fx= op 135))
+         (equal (nth 1 ins) 11) (equal (nth 2 ins) 5) (numberp (nth 3 ins)) (fx>= (nth 3 ins) 16))))
+
+;; True when `ins` is a straight-line in-place `r11` tag-conversion op emitted between a caller-stack load
+;; `[rbp + >=16]` and its private spill store `(3 5 off 11)`.
+(def- xa-be-x64-peep-stk-r11-conv-p (ins)
+  (or (equal ins '(34 11 3)) (equal ins '(145 32 11 11)) (equal ins '(28 11 11))
+      (equal ins '(10 11 0)) (equal ins '(140 "ne" 11)) (equal ins '(141 11)) (equal ins '(56 11 11))))
+
+;; Step caller-stack `r11` tracker across `ins`: 1..5 holds remaining conversion fuel after a caller-stack load,
+;; -1 marks a caller-stack `(3 5 off 11)` store immediately preceding a jump, and 0 resets on any other op.
+(def- xa-be-x64-peep-stk-r11-step (ins st)
+  (let ((op (car ins)))
+    (cond
+      ((or (fx= op 50) (fx= op 51) (fx= op 191) (fx= op 267)) st)
+      ((xa-be-x64-peep-stk-r11-load-p ins) 5)
+      ((and (fx> st 0) (fx= op 3) (fx= (cadr ins) 5) (fx< (nth 2 ins) 0) (fx= (nth 3 ins) 11)) -1)
+      ((and (fx> st 1) (xa-be-x64-peep-stk-r11-conv-p ins)) (fx- st 1))
+      (t 0))))
+
+;; Track the unique negative `[rbp + off]` caller-stack `r11` spill slot with zero subsequent private stack stores
+;; or negative-rbp address-takes (`0` when none or blocked); used by `xa-be-x64-peep-run-ex-tail` to allow `r11`
+;; promotion only when no later private store would force `xa-be-leaf-promo-walk` to reject it.
+(def- xa-be-x64-peep-stk11-upd (ins st1 allow)
   (cond
-    ((null ins) 'bad)
+    ((fx= st1 -1) (let ((off (nth 2 ins))) (if (fx= allow off) 0 off)))
+    ((fx= allow 0) 0)
+    (t (let ((op (car ins)))
+         (if (or (and (or (fx= op 3) (fx= op 39) (fx= op 96) (fx= op 136) (fx= op 142) (fx= op 144))
+                      (equal (nth 1 ins) 5) (numberp (nth 2 ins)) (fx< (nth 2 ins) 0))
+                 (and (fx= op 14) (equal (nth 2 ins) 5) (numberp (nth 3 ins)) (fx< (nth 3 ins) 0)))
+           0 allow)))))
+
+;; A single predecessor can supply either a slot store or a register copy, never both.
+(def- xa-be-x64-peep-pred-fact (ins stk11)
+  (cond
+    ((or (null ins) (fx= stk11 -1)) 'bad)
     ((and (fx= (car ins) 3) (fx= (cadr ins) 5)
           (fx< (nth 2 ins) 0) (not (fx= (nth 3 ins) 5)))
      (cons 'slot (cons (nth 2 ins) (nth 3 ins))))
@@ -211139,10 +211175,10 @@ yI A42 ^ &37:wE &38:wE &39:wE !yI0 .A .LzI .QgACIgACIgACIgACIgACIgA .A .L0I .QiI
 (def xa-be-x64-peep-label-info-r2 (xs ref-m flag-m seen back-m pred-m prev-ins)
   (let* ((rg (if (fx= (map-len seen) 0) (xa-be-x64-peep-def-lbl-span xs 0 0 nil) nil))
          (res (if (or (null rg) (fx> (fx- (cdr rg) (car rg)) 65535))
-                (xa-be-x64-peep-label-info-m xs ref-m flag-m seen back-m pred-m prev-ins)
+                (xa-be-x64-peep-label-info-m xs ref-m flag-m seen back-m pred-m prev-ins 0 0)
                 (xa-be-x64-peep-label-info-bs xs ref-m flag-m (i64-vec-make (fx+ (fx- (cdr rg) (car rg)) 1) 0) (car rg) (cdr rg)
-                  seen back-m pred-m prev-ins))))
-    (list (nth 0 res) (nth 1 res) (nth 2 res) (xa-be-x64-peep-cold-clobs xs ref-m (nth 3 res)))))
+                  seen back-m pred-m prev-ins 0 0))))
+    (list (nth 0 res) (nth 1 res) (nth 2 res) (xa-be-x64-peep-cold-clobs xs ref-m (nth 3 res)) (nth 4 res))))
 
 ;; `(lo . hi)` of the fixnum labels that label instructions of `xs` define, or nil when there are none.
 (def xa-be-x64-peep-def-lbl-span (xs lo hi found)
@@ -211158,9 +211194,9 @@ yI A42 ^ &37:wE &38:wE &39:wE !yI0 .A .LzI .QgACIgACIgACIgACIgACIgA .A .L0I .QiI
 
 ;; xa-be-x64-peep-label-info-m with the passed fixnum labels `lo..hi` marked in slot `l - lo` of `sb`, filled in place
 ;; (other labels go to the `seen` map).
-(def- xa-be-x64-peep-label-info-bs (xs ref-m flag-m (sb !i64-vec) (lo i64) (hi i64) seen back-m pred-m prev-ins)
+(def- xa-be-x64-peep-label-info-bs (xs ref-m flag-m (sb !i64-vec) (lo i64) (hi i64) seen back-m pred-m prev-ins stk11 stk-allow)
   (if (null xs)
-    (list ref-m flag-m back-m pred-m)
+    (list ref-m flag-m back-m pred-m stk-allow)
     (let* ((ins (car xs))
            (rest (cdr xs))
            (op (car ins)))
@@ -211171,33 +211207,36 @@ yI A42 ^ &37:wE &38:wE &39:wE !yI0 .A .LzI .QgACIgACIgACIgACIgACIgA .A .L0I .QiI
            (xa-be-x64-peep-label-info-bs rest ref-m
              (if (xa-be-x64-peep-flags-dead-next-p rest nil 8) (put flag-m l t) flag-m)
              (if in-p (i64-vec-set sb (fx- l lo) 1) sb) lo hi
-             (if in-p seen (put seen l t)) back-m pred-m nil)))
+             (if in-p seen (put seen l t)) back-m pred-m nil 0 stk-allow)))
         ((51 191 267)
-         (xa-be-x64-peep-label-info-bs rest ref-m flag-m sb lo hi seen back-m pred-m prev-ins))
+         (xa-be-x64-peep-label-info-bs rest ref-m flag-m sb lo hi seen back-m pred-m prev-ins stk11 stk-allow))
         ((5 6 7 8)
          (let* ((jcc (fx<= op 6))
                 (l (if jcc (nth 2 ins) (cadr ins)))
                 (pred1 (if (xa-be-x64-peep-local-lbl-p l)
-                         (xa-be-x64-peep-note-pred pred-m l (if jcc 'bad (xa-be-x64-peep-pred-fact prev-ins)))
+                         (xa-be-x64-peep-note-pred pred-m l (if jcc 'bad (xa-be-x64-peep-pred-fact prev-ins stk11)))
                          pred-m))
                 (seen-p (if (and (numberp l) (fx>= l lo) (fx<= l hi))
                           (fx= (i64-vec-ref sb (fx- l lo)) 1)
                           (has seen l))))
            (xa-be-x64-peep-label-info-bs rest
              (if (has ref-m l) ref-m (put ref-m l t)) flag-m sb lo hi seen
-             (if seen-p (put back-m l t) back-m) pred1 nil)))
+             (if seen-p (put back-m l t) back-m) pred1 nil 0 stk-allow)))
         ((15 16 17 47)
          (let* ((l (if (fx<= op 16) (nth 2 ins) (cadr ins)))
                 (pred1 (if (xa-be-x64-peep-local-lbl-p l) (xa-be-x64-peep-note-pred pred-m l 'bad) pred-m)))
            (xa-be-x64-peep-label-info-bs rest
              (if (has ref-m l) ref-m (put ref-m l t)) flag-m sb lo hi seen
-             (put back-m l t) pred1 nil)))
-        (else (xa-be-x64-peep-label-info-bs rest ref-m flag-m sb lo hi seen back-m pred-m ins))))))
+             (put back-m l t) pred1 nil 0 0)))
+        (else
+         (let ((st1 (xa-be-x64-peep-stk-r11-step ins stk11)))
+           (xa-be-x64-peep-label-info-bs rest ref-m flag-m sb lo hi seen back-m pred-m ins st1
+             (xa-be-x64-peep-stk11-upd ins st1 stk-allow))))))))
 
 ;; xa-be-x64-peep-label-info-r2 with every passed label in the `seen` map.
-(def- xa-be-x64-peep-label-info-m (xs ref-m flag-m seen back-m pred-m prev-ins)
+(def- xa-be-x64-peep-label-info-m (xs ref-m flag-m seen back-m pred-m prev-ins stk11 stk-allow)
   (if (null xs)
-    (list ref-m flag-m back-m pred-m)
+    (list ref-m flag-m back-m pred-m stk-allow)
     (let* ((ins (car xs))
            (rest (cdr xs))
            (op (car ins)))
@@ -211206,25 +211245,28 @@ yI A42 ^ &37:wE &38:wE &39:wE !yI0 .A .LzI .QgACIgACIgACIgACIgACIgA .A .L0I .QiI
          (let ((l (cadr ins)))
            (xa-be-x64-peep-label-info-m rest ref-m
              (if (xa-be-x64-peep-flags-dead-next-p rest nil 8) (put flag-m l t) flag-m)
-             (put seen l t) back-m pred-m nil)))
+             (put seen l t) back-m pred-m nil 0 stk-allow)))
         ((51 191 267)
-         (xa-be-x64-peep-label-info-m rest ref-m flag-m seen back-m pred-m prev-ins))
+         (xa-be-x64-peep-label-info-m rest ref-m flag-m seen back-m pred-m prev-ins stk11 stk-allow))
         ((5 6 7 8)
          (let* ((jcc (fx<= op 6))
                 (l (if jcc (nth 2 ins) (cadr ins)))
                 (pred1 (if (xa-be-x64-peep-local-lbl-p l)
-                         (xa-be-x64-peep-note-pred pred-m l (if jcc 'bad (xa-be-x64-peep-pred-fact prev-ins)))
+                         (xa-be-x64-peep-note-pred pred-m l (if jcc 'bad (xa-be-x64-peep-pred-fact prev-ins stk11)))
                          pred-m)))
            (xa-be-x64-peep-label-info-m rest
              (if (has ref-m l) ref-m (put ref-m l t)) flag-m seen
-             (if (has seen l) (put back-m l t) back-m) pred1 nil)))
+             (if (has seen l) (put back-m l t) back-m) pred1 nil 0 stk-allow)))
         ((15 16 17 47)
          (let* ((l (if (fx<= op 16) (nth 2 ins) (cadr ins)))
                 (pred1 (if (xa-be-x64-peep-local-lbl-p l) (xa-be-x64-peep-note-pred pred-m l 'bad) pred-m)))
            (xa-be-x64-peep-label-info-m rest
              (if (has ref-m l) ref-m (put ref-m l t)) flag-m seen
-             (put back-m l t) pred1 nil)))
-        (else (xa-be-x64-peep-label-info-m rest ref-m flag-m seen back-m pred-m ins))))))
+             (put back-m l t) pred1 nil 0 0)))
+        (else
+         (let ((st1 (xa-be-x64-peep-stk-r11-step ins stk11)))
+           (xa-be-x64-peep-label-info-m rest ref-m flag-m seen back-m pred-m ins st1
+             (xa-be-x64-peep-stk11-upd ins st1 stk-allow))))))))
 
 ;; Follow copy-m chains (max 4 hops) to find the canonical GPR holding the same value as r.
 (def xa-be-x64-peep-copy-root (r copy-m fuel)
@@ -211693,28 +211735,21 @@ yI A42 ^ &37:wE &38:wE &39:wE !yI0 .A .LzI .QgACIgACIgACIgACIgACIgA .A .L0I .QiI
 ;; Forward streaming x86-64 peephole with constant-reg propagation (`const-m`), copy propagation (including
 ;; exact intersection across forward-only local CFG edges via `back-m`/`edge-cm`), redundant cmp/test/mov/reload/store
 ;; elimination, 3-op mov+add/lea+add -> lea/lea-sib, lea-sib+load -> SIB load, lea-rip+mov-rm -> mov-rrip, and branch cleanup.
-;; True when `r11` was just loaded from a positive caller-stack slot `[rbp + >=16]` within the last `steps` emitted ops
-;; AND the private spill slot `[rbp + off]` has >= 2 loads in `rem` (so the store stays alive and `r11` must stay dead
-;; after the store for Wave 4A-3 spilled-home verification, while single-use slots still promote cleanly to `r11`).
-(def- xa-be-x64-peep-slot-multi-load-p (xs off cnt)
-  (cond
-    ((fx>= cnt 2) t)
-    ((null xs) nil)
-    (t (let* ((x (car xs)) (op (car x)))
-         (if (and (fx= op 2) (equal (nth 2 x) 5) (equal (nth 3 x) off))
-           (xa-be-x64-peep-slot-multi-load-p (cdr xs) off (fx+ cnt 1))
-           (xa-be-x64-peep-slot-multi-load-p (cdr xs) off cnt))))))
-(def- xa-be-x64-peep-stk-r11-p (xs steps rem off)
+;; True when `r11` holds a positive caller-stack load `[rbp + >=16]` (possibly followed by straight-line `r11`
+;; tag-conversion ops and debug/alignment markers) immediately before `(3 5 off 11)`. Suppressing `(off . 11)`
+;; from `slot-m` keeps `r11` dead after the spill store for Wave 4A-3 verification and prevents deleting
+;; `(3 5 off 11)` when `xa-be-leaf-remap-stk-desc-body-ex` (`xa-be-leaf-promo-walk`) rejects scratch promotion.
+(def- xa-be-x64-peep-stk-r11-p (xs steps)
   (cond
     ((or (null xs) (fx<= steps 0)) nil)
     (t (let* ((x (car xs)) (op (car x)))
          (cond
-           ((fx= op 50) (xa-be-x64-peep-stk-r11-p (cdr xs) steps rem off))
-           ((and (or (fx= op 2) (fx= op 38) (fx= op 135))
-                 (equal (nth 1 x) 11) (equal (nth 2 x) 5) (numberp (nth 3 x)) (fx>= (nth 3 x) 16))
-            (xa-be-x64-peep-slot-multi-load-p rem off 0))
-           ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8)) nil)
-           (t (xa-be-x64-peep-stk-r11-p (cdr xs) (fx- steps 1) rem off)))))))
+           ((or (fx= op 50) (fx= op 51) (fx= op 191) (fx= op 267))
+            (xa-be-x64-peep-stk-r11-p (cdr xs) steps))
+           ((xa-be-x64-peep-stk-r11-load-p x) t)
+           ((xa-be-x64-peep-stk-r11-conv-p x)
+            (xa-be-x64-peep-stk-r11-p (cdr xs) (fx- steps 1)))
+           (t nil))))))
 
 (def xa-be-x64-peep-run-ex (xs ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
   (if (null xs)
@@ -211775,7 +211810,9 @@ yI A42 ^ &37:wE &38:wE &39:wE !yI0 .A .LzI .QgACIgACIgACIgACIgACIgA .A .L0I .QiI
             (if (and (not (null cached)) (fx= cached r))
               (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
               (let* ((sm0 (if (null slot-m) nil (xa-be-x64-peep-al-del-slot-overlap off 8 slot-m nil)))
-                     (sm1 (if (or (fx= r 5) (and (fx= r 11) (xa-be-x64-peep-stk-r11-p acc 6 r1 off))) sm0 (cons (cons off r) sm0))))
+                     (stk11-block (and (fx= r 11) (xa-be-x64-peep-stk-r11-p acc 5)
+                                       (not (and (vecp back-m) (fx> (vec-len back-m) 5) (fx= off (vec-ref back-m 5))))))
+                     (sm1 (if (or (fx= r 5) stk11-block) sm0 (cons (cons off r) sm0))))
                 (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p copy-m and-m sm1 const-m last-flags back-m edge-cm (cons ins acc))))))
          (t (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p copy-m and-m nil const-m last-flags back-m edge-cm (cons ins acc))))))
     (4
@@ -223101,6 +223138,11 @@ yI A42 ^ &37:wE &38:wE &39:wE !yI0 .A .LzI .QgACIgACIgACIgACIgACIgA .A .L0I .QiI
 ;; seeding, forward-edge/cold-stub merges, 17-bit GPR+flag liveness with module `sv-m`, stub hoisting, runtime tail calls,
 ;; dead MV-marker clear, scalar XMM peepholes and dead slot-store removal.
 (def xa-be-x64-peephole-sv-ex (ir-list fr has-jtbl-p has-fp-get-p cmod-in cmod-out cold-first call-arity-m sv-m mv-ret-p)
+  (xa-be-x64-peephole-sv-ex2 ir-list fr has-jtbl-p has-fp-get-p cmod-in cmod-out cold-first call-arity-m sv-m mv-ret-p nil))
+
+;; Extended entry of `xa-be-x64-peephole-sv-ex`: when `no-stk11-p` is true, suppresses all caller-stack `r11` spill
+;; forwarding unconditionally (used by leaf C-ABI retry when `xa-be-leaf-remap-stk-desc-body-ex` rejects promotion).
+(def xa-be-x64-peephole-sv-ex2 (ir-list fr has-jtbl-p has-fp-get-p cmod-in cmod-out cold-first call-arity-m sv-m mv-ret-p no-stk11-p)
   (if (null ir-list)
     ir-list
     (let* ((ref0 (if (and has-jtbl-p (not (null cmod-out)))
@@ -223110,7 +223152,7 @@ yI A42 ^ &37:wE &38:wE &39:wE !yI0 .A .LzI .QgACIgACIgACIgACIgACIgA .A .L0I .QiI
                    (map)))
            (li (xa-be-x64-peep-label-info-r2 ir-list ref0 (map) (map) ref0 (map) nil))
            (ref-m (cons (nth 0 li) (nth 1 li)))
-           (cfg-m (vec (nth 2 li) (nth 3 li) ref0 sv-m has-jtbl-p))
+           (cfg-m (vec (nth 2 li) (nth 3 li) ref0 sv-m has-jtbl-p (if no-stk11-p 0 (nth 4 li))))
            (safe-slot-min
              (cond
                (has-fp-get-p 0)
@@ -227150,7 +227192,8 @@ yI A42 ^ &37:wE &38:wE &39:wE !yI0 .A .LzI .QgACIgACIgACIgACIgACIgA .A .L0I .QiI
          (sz-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "opt-size"))
          (leaf-cabi-p (not (null (xa-be-leaf-ctx-of data-map))))
          (mv-ret-p (fx>= (xa-be-x64-ret-gpr-count (xa-air-fn-rets air-l-fn) 0) 2))
-         (ir-peep (if isr-p ir-raw (xa-be-x64-peephole-sv-ex ir-raw fr has-sw has-fp-get cmod1 (nth 2 st3) cold-first call-ar-m sv-m mv-ret-p)))
+         (no-stk11-p (and (mapp data-map) (has data-map 'xa-leaf-no-stk11-fwd)))
+         (ir-peep (if isr-p ir-raw (xa-be-x64-peephole-sv-ex2 ir-raw fr has-sw has-fp-get cmod1 (nth 2 st3) cold-first call-ar-m sv-m mv-ret-p no-stk11-p)))
          (ir-rcs (if (or isr-p leaf-cabi-p) ir-peep (xa-be-x64-remap-callee-saved-ex ir-peep fr clo-self-vids has-fp-get call-ar-m mv-ret-p)))
          (ir-dts (if (or isr-p leaf-cabi-p (xa-air-dt-unsafe-p blks 0 (xa-air-v-nblks blks)))
                    (xa-be-x64-trim-frame ir-rcs fr)
@@ -251879,6 +251922,11 @@ yI A42 ^ &37:wE &38:wE &39:wE !yI0 .A .LzI .QgACIgACIgACIgACIgACIgA .A .L0I .QiI
 ;; Compile lfn under the explicit clone context of c-sym with optional `"leaf-c-abi"` plan and verified `.rodata` map:
 ;; returns `(cons ir homes)` or nil (when `plan` is `(list 'plan-ro plan0 ro-names ro)`, enriches data-map with `.rodata`).
 (def xa-be-x64-leaf-u-compile-plan (lfn flbl c-sym ra-tgt td plan)
+  (xa-be-x64-leaf-u-compile-plan-ex lfn flbl c-sym ra-tgt td plan nil))
+
+;; Extended entry of `xa-be-x64-leaf-u-compile-plan` supporting `no-stk11-p` to suppress caller-stack `r11` spill
+;; forwarding when `xa-be-x64-leaf-u-assemble` rejects scratch promotion.
+(def xa-be-x64-leaf-u-compile-plan-ex (lfn flbl c-sym ra-tgt td plan no-stk11-p)
   (let* ((rp (and (pairp plan) (eq (car plan) 'plan-ro)))
          (p0 (if rp (nth 1 plan) plan)) (rns (if rp (nth 2 plan) nil)) (ro (if rp (nth 3 plan) nil))
          (rbl (if (and rp (fx> (xa-list-len plan) 4)) (nth 4 plan) nil))
@@ -251886,7 +251934,8 @@ yI A42 ^ &37:wE &38:wE &39:wE !yI0 .A .LzI .QgACIgACIgACIgACIgACIgA .A .L0I .QiI
          (dm0 (if (and (mapp rbl) (fx> (map-len rbl) 0))
                 (put (map) 'xa-leaf-clone-ctx (vec 'leaf-ctx c-sym (xa-be-leaf-bail-lbl c-sym) p0 (cat ".Lleaf_bail_ro_" c-sym) rbl))
                 (xa-be-leaf-ctx-data-map c-sym p0)))
-         (dm (xa-be-leaf-ro-add-dm dm0 rns ro))
+         (dm1 (xa-be-leaf-ro-add-dm dm0 rns ro))
+         (dm (if no-stk11-p (put dm1 'xa-leaf-no-stk11-fwd t) dm1))
          (cr (xa-be-x64-compile-fn-ra-sv-td-nhr (xa-be-leaf-nojt-fn lfn nil) fm dm (xa-cmod-new) nil t ra-tgt (map) td nil nil)))
     (if (or (xa-air-err-p cr) (not (null (xa-cmod-xcmdata (nth 1 (cdr cr))))))
       nil
@@ -252022,21 +252071,38 @@ yI A42 ^ &37:wE &38:wE &39:wE !yI0 .A .LzI .QgACIgACIgACIgACIgACIgA .A .L0I .QiI
                      (xa-be-x64-leaf-fix-regs-tags eps (if win64-p '(1 2 8 9) '(7 6 2 1 8 9)) 0 nil)))
              (mem-p (xa-be-leaf-mem-mode lfn tags ro-names))
              (vtgt (if win64-p (xa-be-x64-leaf-ra-tgt-win64) (xa-be-x64-leaf-ra-tgt-sysv)))
-             (r0 (xa-be-x64-leaf-u-clone-checked-ex (xa-be-x64-leaf-u-compile-plan lfn flbl c-sym vtgt td plan)
-                   flbl c-sym fixr win64-p nil mem-p nil wits))
-             (r1 (if (null r0)
-                   (xa-be-x64-leaf-u-clone-checked-ex (xa-be-x64-leaf-u-compile-plan lfn flbl c-sym (xa-be-x64-leaf-ra-tgt-cs win64-p) td plan)
-                     flbl c-sym fixr win64-p t mem-p t wits)
-                   r0))
-             (r2 (if (null r1)
-                   (xa-be-x64-leaf-u-clone-checked-ex (xa-be-x64-leaf-u-compile-plan lfn flbl c-sym vtgt td plan)
-                     flbl c-sym fixr win64-p nil mem-p t wits)
-                   r1)))
-        (cond
-          ((null r2) nil)
-          ((and win64-p (fx= (vec-ref r2 1) 2) (not (xa-be-leaf-win64-t2-p td0))) 't2-refused)
-          (t (xa-be-x64-leaf-u-assemble c-sym params r2 td0 tags (if has-stk-p cls-list nil))))))
+             (stk-cls (if has-stk-p cls-list nil))
+             (a0 (xa-be-x64-leaf-u-try-stage lfn flbl c-sym vtgt td plan fixr win64-p nil mem-p nil wits params td0 tags stk-cls))
+             (a1 (if (null a0)
+                   (xa-be-x64-leaf-u-try-stage lfn flbl c-sym (xa-be-x64-leaf-ra-tgt-cs win64-p) td plan fixr win64-p t mem-p t wits params td0 tags stk-cls)
+                   a0)))
+        (if (null a1)
+          (xa-be-x64-leaf-u-try-stage lfn flbl c-sym vtgt td plan fixr win64-p nil mem-p t wits params td0 tags stk-cls)
+          a1)))
       (xa-be-leaf-u-retry u))))
+
+;; Finish a checked x86-64 leaf clone `r` through Win64 Tier-2 opt-in and exact `xa-be-x64-leaf-u-assemble` acceptance.
+(def- xa-be-x64-leaf-u-fin-r (r c-sym params td0 tags stk-cls win64-p)
+  (cond
+    ((null r) nil)
+    ((and win64-p (fx= (vec-ref r 1) 2) (not (xa-be-leaf-win64-t2-p td0))) 't2-refused)
+    (t (xa-be-x64-leaf-u-assemble c-sym params r td0 tags stk-cls))))
+
+;; Run one x86-64 leaf RA stage (`r0`/`r1`/`r2`) through exact `xa-be-x64-leaf-u-assemble` acceptance; on a spilling
+;; caller-stack stage whose first attempt fails assembly (e.g. `xa-be-leaf-promo-walk` rejected `r11` promotion),
+;; retry that stage with caller-stack `r11` spill forwarding suppressed (`no-stk11-p = t`).
+(def- xa-be-x64-leaf-u-try-stage (lfn flbl c-sym ra-tgt td plan fixr win64-p cs-p mem-p spill-p wits params td0 tags stk-cls)
+  (let* ((r0 (xa-be-x64-leaf-u-clone-checked-ex (xa-be-x64-leaf-u-compile-plan-ex lfn flbl c-sym ra-tgt td plan nil)
+               flbl c-sym fixr win64-p cs-p mem-p spill-p wits))
+         (a0 (xa-be-x64-leaf-u-fin-r r0 c-sym params td0 tags stk-cls win64-p)))
+    (cond
+      ((not (null a0)) a0)
+      ((and (not (null stk-cls)) spill-p)
+       (xa-be-x64-leaf-u-fin-r
+         (xa-be-x64-leaf-u-clone-checked-ex (xa-be-x64-leaf-u-compile-plan-ex lfn flbl c-sym ra-tgt td plan t)
+           flbl c-sym fixr win64-p cs-p mem-p spill-p wits)
+         c-sym params td0 tags stk-cls win64-p))
+      (t nil))))
 
 ;; Win64 Tier-2 bailout leaves are opt-in (Section 7.7): true when the target descriptor's implementation chain carries
 ;; `"win64-leaf-tier2"`, which the object CLI adds for `--win64-leaf-tier2` (`xa-tgt-with-win64-leaf-tier2`).
@@ -255003,6 +255069,11 @@ yI A42 ^ &37:wE &38:wE &39:wE !yI0 .A .LzI .QgACIgACIgACIgACIgACIgA .A .L0I .QiI
 
 ;; Compile lfn for AArch64 under clone context of c-sym with optional `"leaf-c-abi"` plan (or `(list 'plan-ro p ro-names ro)`).
 (def xa-be-a64-leaf-u-compile-plan (lfn flbl c-sym ra-tgt plan)
+  (xa-be-a64-leaf-u-compile-plan-ex lfn flbl c-sym ra-tgt plan nil))
+
+;; Extended entry of `xa-be-a64-leaf-u-compile-plan` supporting `no-stk16-p` to suppress caller-stack `x16` spill
+;; forwarding when `xa-be-a64-leaf-u-assemble` rejects scratch promotion.
+(def xa-be-a64-leaf-u-compile-plan-ex (lfn flbl c-sym ra-tgt plan no-stk16-p)
   (let* ((rp (and (pairp plan) (eq (car plan) 'plan-ro)))
          (p0 (if rp (nth 1 plan) plan)) (rns (if rp (nth 2 plan) nil)) (ro (if rp (nth 3 plan) nil))
          (rbl (if (and rp (fx> (xa-list-len plan) 4)) (nth 4 plan) nil))
@@ -255010,7 +255081,8 @@ yI A42 ^ &37:wE &38:wE &39:wE !yI0 .A .LzI .QgACIgACIgACIgACIgACIgA .A .L0I .QiI
          (dm0 (if (and (mapp rbl) (fx> (map-len rbl) 0))
                 (put (map) 'xa-leaf-clone-ctx (vec 'leaf-ctx c-sym (xa-be-leaf-bail-lbl c-sym) p0 (cat ".Lleaf_bail_ro_" c-sym) rbl))
                 (xa-be-leaf-ctx-data-map c-sym p0)))
-         (dm (xa-be-leaf-ro-add-dm dm0 rns ro))
+         (dm1 (xa-be-leaf-ro-add-dm dm0 rns ro))
+         (dm (if no-stk16-p (put dm1 'xa-leaf-no-stk16-fwd t) dm1))
          (cr (xa-be-a64-compile-fn-with-tgt-sv-nhr (xa-be-leaf-nojt-fn lfn t) fm dm (xa-cmod-new) nil t ra-tgt (map) nil)))
     (if (or (xa-air-err-p cr) (not (null (xa-cmod-xcmdata (nth 1 (cdr cr))))))
       nil
@@ -255096,18 +255168,30 @@ yI A42 ^ &37:wE &38:wE &39:wE !yI0 .A .LzI .QgACIgACIgACIgACIgACIgA .A .L0I .QiI
                (rc (if has-stk-p (xa-be-leaf-cls-reg-counts cls-list 0 0) (xa-be-leaf-count-regs ps 0 0)))
                (rty (xa-be-leaf-clone-ret-ty lfn))
                (mem-p (xa-be-leaf-mem-mode lfn tags ro-names))
-               (r0 (xa-be-a64-leaf-u-clone-checked-ex (xa-be-a64-leaf-u-compile-plan lfn flbl c-sym (xa-be-a64-leaf-ra-tgt) plan)
-                     flbl c-sym fixr (car rc) (cdr rc) rty nil mem-p nil wits))
-               (r1 (if (null r0)
-                     (xa-be-a64-leaf-u-clone-checked-ex (xa-be-a64-leaf-u-compile-plan lfn flbl c-sym (xa-be-a64-leaf-ra-tgt-cs) fplan)
-                       flbl c-sym fixr (car rc) (cdr rc) rty t mem-p t wits)
-                     r0))
-               (r (if (null r1)
-                    (xa-be-a64-leaf-u-clone-checked-ex (xa-be-a64-leaf-u-compile-plan lfn flbl c-sym (xa-be-a64-leaf-ra-tgt) fplan)
-                      flbl c-sym fixr (car rc) (cdr rc) rty nil mem-p t wits)
-                    r1)))
-          (if (null r) nil (xa-be-a64-leaf-u-assemble c-sym ps r tags (if has-stk-p cls-list nil)))))
+               (stk-cls (if has-stk-p cls-list nil))
+               (a0 (xa-be-a64-leaf-u-try-stage lfn flbl c-sym (xa-be-a64-leaf-ra-tgt) plan fixr (car rc) (cdr rc) rty nil mem-p nil wits ps tags stk-cls))
+               (a1 (if (null a0)
+                     (xa-be-a64-leaf-u-try-stage lfn flbl c-sym (xa-be-a64-leaf-ra-tgt-cs) fplan fixr (car rc) (cdr rc) rty t mem-p t wits ps tags stk-cls)
+                     a0)))
+          (if (null a1)
+            (xa-be-a64-leaf-u-try-stage lfn flbl c-sym (xa-be-a64-leaf-ra-tgt) fplan fixr (car rc) (cdr rc) rty nil mem-p t wits ps tags stk-cls)
+            a1)))
       (xa-be-leaf-u-retry u))))
+
+;; Run one AArch64 leaf RA stage (`r0`/`r1`/`r2`) through exact `xa-be-a64-leaf-u-assemble` acceptance; on a spilling
+;; caller-stack stage whose first attempt fails assembly (e.g. `xa-be-leaf-promo-walk` rejected `x16` promotion),
+;; retry that stage with caller-stack `x16` spill forwarding suppressed (`no-stk16-p = t`).
+(def- xa-be-a64-leaf-u-try-stage (lfn flbl c-sym ra-tgt plan fixr ngpr nfpr rty cs-p mem-p spill-p wits ps tags stk-cls)
+  (let* ((r0 (xa-be-a64-leaf-u-clone-checked-ex (xa-be-a64-leaf-u-compile-plan-ex lfn flbl c-sym ra-tgt plan nil)
+               flbl c-sym fixr ngpr nfpr rty cs-p mem-p spill-p wits))
+         (a0 (if (null r0) nil (xa-be-a64-leaf-u-assemble c-sym ps r0 tags stk-cls))))
+    (cond
+      ((not (null a0)) a0)
+      ((and (not (null stk-cls)) spill-p)
+       (let ((r1 (xa-be-a64-leaf-u-clone-checked-ex (xa-be-a64-leaf-u-compile-plan-ex lfn flbl c-sym ra-tgt plan t)
+                   flbl c-sym fixr ngpr nfpr rty cs-p mem-p spill-p wits)))
+         (if (null r1) nil (xa-be-a64-leaf-u-assemble c-sym ps r1 tags stk-cls))))
+      (t nil))))
 
 ;; Build the AArch64 descriptor, remap negative spills, verify caller-stack prefix rules, and check the final stream.
 (def xa-be-a64-leaf-u-assemble (c-sym ps r tags stk-cls)
@@ -267781,14 +267865,16 @@ yI A42 ^ &37:wE &38:wE &39:wE !yI0 .A .LzI .QgACIgACIgACIgACIgACIgA .A .L0I .QiI
             (t (xa-be-a64-peep-build-cmpbr r1 back-m m))))
         (xa-be-a64-peep-build-cmpbr r1 back-m m)))))
 
-;; Upgrade a 6-element `cfg` vector to an 8-element vector carrying `cmpbr-m` and `user-fn-p` (`xfn_*` entry) once at `peep-run-r6` entry.
+;; Upgrade a 6- or 7-element `cfg` vector to a 9-element vector carrying `cmpbr-m`, `user-fn-p` (`xfn_*` entry),
+;; and `stk16-allow` (`0` when absent or blocked) once at `peep-run-r6` entry.
 ;; Only `xfn_*` functions run strictly after `_start` and `xa_init_program` finish initializing `rt_val_t`/`rt_val_empty_str`/`xsym_*`/`xbig_*`.
 (def- xa-be-a64-peep-cfg-upgrade (xs cfg)
   (let ((user-fn-p (and (pairp xs) (eq (car (car xs)) 'lbl)
                         (stringp (cadr (car xs)))
-                        (xa-be-a64-str-pfx-p (cadr (car xs)) "xfn_"))))
+                        (xa-be-a64-str-pfx-p (cadr (car xs)) "xfn_")))
+        (stk16-allow (if (fx> (vec-len cfg) 6) (vec-ref cfg 6) 0)))
     (vec (vec-ref cfg 0) (vec-ref cfg 1) (vec-ref cfg 2) (vec-ref cfg 3) (vec-ref cfg 4) (vec-ref cfg 5)
-      (xa-be-a64-peep-build-cmpbr xs (vec-ref cfg 3) (map)) user-fn-p)))
+      (xa-be-a64-peep-build-cmpbr xs (vec-ref cfg 3) (map)) user-fn-p stk16-allow)))
 
 ;; Try statically threading an unconditional `(b tgt)` through a forward `cmp-i; bcond` or `cbz`/`cbnz` label using `kt`.
 (def- xa-be-a64-peep-thread-cmpbr (tgt kt cmpbr-m flag-m)
@@ -267838,7 +267924,7 @@ yI A42 ^ &37:wE &38:wE &39:wE !yI0 .A .LzI .QgACIgACIgACIgACIgACIgA .A .L0I .QiI
              (rm2 (if (xa-be-x64-peep-local-lbl-p new-tgt)
                     (put rm1 new-tgt (if (has rm1 new-tgt) 2 1))
                     rm1)))
-        (vec rm2 (vec-ref cfg 1) (vec-ref cfg 2) (vec-ref cfg 3) (vec-ref cfg 4) (vec-ref cfg 5) (vec-ref cfg 6) (vec-ref cfg 7))))))
+        (vec rm2 (vec-ref cfg 1) (vec-ref cfg 2) (vec-ref cfg 3) (vec-ref cfg 4) (vec-ref cfg 5) (vec-ref cfg 6) (vec-ref cfg 7) (vec-ref cfg 8))))))
 
 ;; Look up known low-3-bit tag `0..7` for GPR `r` (treating `xzr=31` as 0), or nil if unknown.
 (def- xa-be-a64-peep-reg-tag (r kt)
@@ -268299,7 +268385,7 @@ yI A42 ^ &37:wE &38:wE &39:wE !yI0 .A .LzI .QgACIgACIgACIgACIgACIgA .A .L0I .QiI
 (def xa-be-a64-peep-run-r6 (xs cfg safe-slot-min fpd-env fpd copy-m and-m slot-m0 qslot-m0 ext-m kt cmp-sig mvclr-p edge-m acc)
   (cond
     ((null xs) (reverse acc))
-    ((and (null acc) (fx= (vec-len cfg) 6))
+    ((and (null acc) (fx<= (vec-len cfg) 7))
      (xa-be-a64-peep-run-r6 xs (xa-be-a64-peep-cfg-upgrade xs cfg) safe-slot-min fpd-env fpd
        copy-m and-m slot-m0 qslot-m0 ext-m kt cmp-sig mvclr-p edge-m acc))
     (t
@@ -268780,6 +268866,64 @@ yI A42 ^ &37:wE &38:wE &39:wE !yI0 .A .LzI .QgACIgACIgACIgACIgACIgA .A .L0I .QiI
             (xa-be-a64-peep-run-r6 r1 cfg safe-slot-min fpd-env fpd1 cm1 am1 sm1 qslot-m em1 kt1 cs1 mvclr-p edge-m (cons ins acc)))))))
     (else (xa-be-a64-peep-run-r6-g5 cfg safe-slot-min fpd-env copy-m and-m ext-m kt cmp-sig mvclr-p edge-m acc ins r1 op slot-m qslot-m fpd1))))
 
+;; True when `ins` is a straight-line in-place `x16` tag-conversion op emitted between a caller-stack load
+;; `[x29, #>=16]` and its private spill store `(stur-x 16 29 off)`.
+(def- xa-be-a64-peep-stk-x16-conv-p (ins)
+  (let ((op (car ins)))
+    (or (and (or (eq op 'ubfm) (eq op 'sbfm)) (equal (nth 1 ins) 16) (equal (nth 2 ins) 16))
+        (equal ins '(tst-bm 16 0 7))
+        (equal ins '(cmp-i 16 0))
+        (equal ins '(cset 16 "ne")))))
+
+;; True when `x16` holds a positive caller-stack load `[x29, #>=16]` (possibly followed by straight-line `x16`
+;; tag-conversion ops and `nop` markers) immediately before `(stur-x 16 29 off)`. Suppressing `(off . 16)`
+;; from `slot-m` keeps `x16` dead after the spill store for Wave 4A-3 verification and prevents deleting
+;; `(stur-x 16 29 off)` when `xa-be-leaf-remap-stk-desc-body-ex` (`xa-be-leaf-promo-walk`) rejects promotion.
+(def- xa-be-a64-peep-stk-x16-p (xs steps)
+  (cond
+    ((or (null xs) (fx<= steps 0)) nil)
+    (t (let* ((x (car xs)) (op (car x)))
+         (cond
+           ((eq op 'nop) (xa-be-a64-peep-stk-x16-p (cdr xs) steps))
+           ((and (or (eq op 'ldr-x) (eq op 'ldrsw-x) (eq op 'ldr-w) (eq op 'ldr-b))
+                 (equal (nth 1 x) 16) (equal (nth 2 x) 29) (numberp (nth 3 x)) (fx>= (nth 3 x) 16))
+            t)
+           ((xa-be-a64-peep-stk-x16-conv-p x)
+            (xa-be-a64-peep-stk-x16-p (cdr xs) (fx- steps 1)))
+           (t nil))))))
+
+;; Single-pass O(n) scan returning the unique negative `[x29, #off]` caller-stack `x16` spill slot with zero
+;; subsequent private stack stores, negative-x29 address-takes, or calls (`0` when none or blocked).
+(def xa-be-a64-peep-stk16-allow-off (xs st allow)
+  (if (null xs)
+    allow
+    (let* ((ins (car xs)) (op (car ins))
+           (st1 (cond
+                  ((eq op 'nop) st)
+                  ((and (or (eq op 'ldr-x) (eq op 'ldrsw-x) (eq op 'ldr-w) (eq op 'ldr-b))
+                        (equal (nth 1 ins) 16) (equal (nth 2 ins) 29) (numberp (nth 3 ins)) (fx>= (nth 3 ins) 16))
+                   4)
+                  ((and (fx> st 0) (eq op 'stur-x) (equal (nth 1 ins) 16) (equal (nth 2 ins) 29)
+                        (numberp (nth 3 ins)) (fx< (nth 3 ins) 0))
+                   -1)
+                  ((and (fx> st 1) (xa-be-a64-peep-stk-x16-conv-p ins)) (fx- st 1))
+                  (t 0)))
+           (allow1
+             (cond
+               ((fx= st1 -1) (let ((off (nth 3 ins))) (if (fx= allow off) 0 off)))
+               ((fx= allow 0) 0)
+               ((or (eq op 'bl) (eq op 'blr) (eq op 'br)
+                    (and (or (eq op 'stur-x) (eq op 'stur-w) (eq op 'stur-h) (eq op 'stur-b) (eq op 'stur-d) (eq op 'stur-s) (eq op 'stur-q))
+                         (equal (nth 2 ins) 29) (numberp (nth 3 ins)) (fx< (nth 3 ins) 0))
+                    (and (or (eq op 'str-x) (eq op 'str-w) (eq op 'str-h) (eq op 'str-b) (eq op 'str-d) (eq op 'str-s) (eq op 'str-q))
+                         (or (equal (nth 2 ins) 29) (equal (nth 2 ins) 31)))
+                    (and (or (eq op 'stp-off) (eq op 'stp-pre) (eq op 'stp-d))
+                         (or (equal (nth 3 ins) 29) (equal (nth 3 ins) 31)))
+                    (and (eq op 'sub-i) (equal (nth 2 ins) 29) (numberp (nth 3 ins)) (fx> (nth 3 ins) 0)))
+                0)
+               (t allow))))
+      (xa-be-a64-peep-stk16-allow-off (cdr xs) st1 allow1))))
+
 ;; Dispatch group 5 of `xa-be-a64-peep-run-r6` covering the `and-bm and-bm0` through `cmp-sp cmp-r-asr63 ccmp-i fcmp-d fcmp-s` arms, split out to
 ;; respect the function size cap; unmatched keys fall through to `xa-be-a64-peep-run-r6-g6`.
 (def- xa-be-a64-peep-run-r6-g5 (cfg safe-slot-min fpd-env copy-m and-m ext-m kt cmp-sig mvclr-p edge-m acc ins r1 op slot-m qslot-m fpd1)
@@ -268882,7 +269026,11 @@ yI A42 ^ &37:wE &38:wE &39:wE !yI0 .A .LzI .QgACIgACIgACIgACIgACIgA .A .L0I .QiI
             (if (and (fx< rt 31) (not (null cached)) (fx= cached rt))
               (xa-be-a64-peep-run-r6 r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt cmp-sig mvclr-p edge-m acc)
               (let* ((sm0 (if (null slot-m) nil (xa-be-a64-peep-al-del-slot-overlap off 8 slot-m nil)))
-                     (sm1 (if (and (fx< rt 31) (not (fx= rt 29))) (cons (cons off rt) sm0) sm0)))
+                     (stk16-block (and (fx= rt 16) (xa-be-a64-peep-stk-x16-p acc 4)
+                                       (not (and (fx> (vec-len cfg) 8) (fx= off (vec-ref cfg 8))))))
+                     (sm1 (if (and (fx< rt 31) (not (fx= rt 29)) (not stk16-block))
+                            (cons (cons off rt) sm0)
+                            sm0)))
                 (xa-be-a64-peep-run-r6 r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m sm1 nil ext-m kt cmp-sig mvclr-p edge-m (cons ins acc))))))
          (t (xa-be-a64-peep-run-r6 r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m nil nil ext-m kt cmp-sig mvclr-p edge-m (cons ins acc))))))
     (ldur-q
@@ -271972,6 +272120,11 @@ yI A42 ^ &37:wE &38:wE &39:wE !yI0 .A .LzI .QgACIgACIgACIgACIgACIgA .A .L0I .QiI
 ;; unreachable-block stripping, global 29-bit liveness DCE/retarget/fusion/movz-sinking, and CFG `[x28+224]` MV-clear DSE.
 ;; When `raw-mv-p` is true, suppresses single-GPR `ret1-m` folds and preserves `x1..x7` at every `(ret)`.
 (def xa-be-a64-peephole-core-sv-bp (ir-list safe-slot-min has-jtbl-p call-use-m sv-m raw-mv-p bp-lbls)
+  (xa-be-a64-peephole-core-sv-bp2 ir-list safe-slot-min has-jtbl-p call-use-m sv-m raw-mv-p bp-lbls nil))
+
+;; Extended entry of `xa-be-a64-peephole-core-sv-bp`: when `no-stk16-p` is true, suppresses all caller-stack `x16`
+;; spill forwarding unconditionally (used by leaf C-ABI retry when `xa-be-leaf-remap-stk-desc-body-ex` rejects promotion).
+(def xa-be-a64-peephole-core-sv-bp2 (ir-list safe-slot-min has-jtbl-p call-use-m sv-m raw-mv-p bp-lbls no-stk16-p)
   (if (null ir-list)
     ir-list
     (let* ((ir0 (if has-jtbl-p ir-list (xa-be-a64-peep-rotate-loops ir-list nil)))
@@ -271979,7 +272132,8 @@ yI A42 ^ &37:wE &38:wE &39:wE !yI0 .A .LzI .QgACIgACIgACIgACIgACIgA .A .L0I .QiI
            (info (xa-be-a64-peep-label-info-ex ir1 (map) (map) (map) (map) (map)))
            (ir1s (xa-be-a64-peep-strip-unref-lbls ir1 (nth 0 info)))
            (x16-ok (not (xa-be-a64-peep-x16-ue-p ir1s nil)))
-           (cfg (vec (nth 0 info) (nth 1 info) (if raw-mv-p (map) (nth 2 info)) (nth 3 info) sv-m x16-ok))
+           (stk16-allow (if no-stk16-p 0 (xa-be-a64-peep-stk16-allow-off ir1s 0 0)))
+           (cfg (vec (nth 0 info) (nth 1 info) (if raw-mv-p (map) (nth 2 info)) (nth 3 info) sv-m x16-ok stk16-allow))
            (ir2 (xa-be-a64-peep-run-r6 ir1s cfg safe-slot-min
                   (xa-be-a64-peep-fpd-env ir1s safe-slot-min) 0
                   nil nil nil nil nil (cons nil nil) nil nil (map) nil))
@@ -289077,7 +289231,8 @@ yI A42 ^ &37:wE &38:wE &39:wE !yI0 .A .LzI .QgACIgACIgACIgACIgACIgA .A .L0I .QiI
              (raw-mv-p (xa-air-int-fn-raw-mv-p air-l-fn))
              (bp-lbls (xa-be-a64-bp-lbl-map blks 0 nblks blk-lbl-map (map)))
              (ir-pre (if isr-p (car em) (xa-be-a64-peep-pre (car em))))
-             (ir-peep (if isr-p ir-pre (xa-be-a64-peephole-core-sv-bp ir-pre safe-slot-min has-sw call-use-m sv-m raw-mv-p bp-lbls)))
+             (no-stk16-p (and (mapp data-map) (has data-map 'xa-leaf-no-stk16-fwd)))
+             (ir-peep (if isr-p ir-pre (xa-be-a64-peephole-core-sv-bp2 ir-pre safe-slot-min has-sw call-use-m sv-m raw-mv-p bp-lbls no-stk16-p)))
              (ir-tco (if (or isr-p raw-mv-p leaf-cabi-p) ir-peep (xa-be-a64-peep-sibling-tco ir-peep fr has-fp sv-m)))
              (ir-rcs (if (or isr-p leaf-cabi-p) ir-tco (xa-be-a64-remap-callee-saved-ex ir-tco fr clo-self-vids has-fp call-use-m raw-mv-p)))
              (ir-dss (if isr-p ir-rcs (xa-be-a64-dead-slot-stores ir-rcs fr safe-slot-min has-fp)))
