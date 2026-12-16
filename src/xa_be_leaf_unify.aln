@@ -40,6 +40,7 @@
       ((eq rule 'R7b) (xa-be-leaf-rw-r7b ref0))
       ((eq rule 'R8) (xa-be-leaf-rw-r8 ref0 a))
       ((eq rule 'R8nc) (xa-be-leaf-rw-r8nc ref0 a))
+      ((eq rule 'R8edge) (xa-be-leaf-rw-r8edge ref0 a b))
       ((eq rule 'R8e) (xa-be-leaf-rw-r8e ref0 a))
       ((eq rule 'R8ncro) (xa-be-leaf-rw-r8nc-ro ref0 a))
       ((eq rule 'R9g) (xa-be-leaf-rw-r9g ref0 a))
@@ -1054,6 +1055,8 @@
          (xa-be-leaf-ub-eff-replay (cdr es) (put em (nth 1 e) nil) r8))
         ((eq tag 'R8)
          (xa-be-leaf-ub-eff-replay (cdr es) (put em (nth 1 e) nil) (put r8 (nth 1 e) t)))
+        ((eq tag 'R8edge)
+         (if (has em (nth 1 e)) 'fail (xa-be-leaf-ub-eff-replay (cdr es) (put em (nth 1 e) nil) (put r8 (nth 1 e) t))))
         ((eq tag 'R10m)
          (if (or (not (has em (nth 1 e))) (not (has em (nth 2 e))))
            'fail
@@ -1165,7 +1168,7 @@
          (xa-be-leaf-ub-exit-maps (cdr es) (if (has mm (nth 1 e)) mm (put mm (nth 1 e) (nth 2 e))) rm r0s (if (nth 6 e) (put r8m (nth 6 e) t) r8m)))
         ((eq tag 'prune) (xa-be-leaf-ub-exit-maps (cdr es) mm (put rm (nth 1 e) t) r0s r8m))
         ((and (eq tag 'R0) (pairp (nth 2 e))) (xa-be-leaf-ub-exit-maps (cdr es) mm (put rm (nth 1 e) t) (put r0s (nth 1 e) t) r8m))
-        ((eq tag 'R8) (xa-be-leaf-ub-exit-maps (cdr es) mm rm r0s (put r8m (nth 1 e) t)))
+        ((or (eq tag 'R8) (eq tag 'R8edge)) (xa-be-leaf-ub-exit-maps (cdr es) mm rm r0s (put r8m (nth 1 e) t)))
         (t (xa-be-leaf-ub-exit-maps (cdr es) mm rm r0s r8m))))))
 
 ;; Follow R10m owner chain with path-compression memoization (`(owner . memo1)`), bounded at 1024 hops.
@@ -1512,7 +1515,91 @@
         ((xa-be-leaf-rw-r8e-trap-p (xa-be-leaf-rb-term (xa-be-leaf-rw-blk ref (car ns)))) t)
         (t (xa-be-leaf-ub-has-r8e-trap-p ref (cdr ns)))))
 
-;; Late `R8nc`/`R8e`/`R8ncro` phase (up to `fuel` iterations): only runs after standard rounds stall with irreducible
+;; Enqueue unvisited predecessor block names `prs` onto reverse-BFS worklist `wl` and visited map `vis`.
+(def- xa-be-leaf-ub-rev-enq (prs wl vis)
+  (cond
+    ((null prs) (cons wl vis))
+    ((has vis (car prs)) (xa-be-leaf-ub-rev-enq (cdr prs) wl vis))
+    (t (xa-be-leaf-ub-rev-enq (cdr prs) (cons (car prs) wl) (put vis (car prs) t)))))
+
+;; Reverse CFG BFS over `ref["preds"]` from seed list `wl`: returns map of every block that can reach a seed (`O(B+E)`).
+(def- xa-be-leaf-ub-rev-bfs (ref wl vis)
+  (if (null wl)
+    vis
+    (let* ((pr (get ref "preds"))
+           (prs (if (has pr (car wl)) (map-keys (get pr (car wl))) nil))
+           (nx (xa-be-leaf-ub-rev-enq prs (cdr wl) vis)))
+      (xa-be-leaf-ub-rev-bfs ref (car nx) (cdr nx)))))
+
+;; Single-pass scan collecting irreducible-op and `"lv-bce-fh"` seeds as `(list ir-wl ir-vis lv-wl lv-vis)`.
+(def- xa-be-leaf-ub-r8edge-seeds (ref ns ir-wl ir-vis lv-wl lv-vis)
+  (if (null ns)
+    (list ir-wl ir-vis lv-wl lv-vis)
+    (let* ((bn (car ns)) (b (xa-be-leaf-rw-blk ref bn))
+           (is-ir (and b (xa-be-leaf-rw-has-irred-p ref b)))
+           (is-lv (and b (xa-air-v-has-attr-p (xa-be-leaf-rb-attrs b) "lv-bce-fh"))))
+      (xa-be-leaf-ub-r8edge-seeds ref (cdr ns)
+        (if is-ir (cons bn ir-wl) ir-wl) (if is-ir (put ir-vis bn t) ir-vis)
+        (if is-lv (cons bn lv-wl) lv-wl) (if is-lv (put lv-vis bn t) lv-vis)))))
+
+;; True when an `"lv-bce-fh"` fast loop header is reachable within `fuel` `jump`/`br` hops from `wl` (`O(1)`).
+(def- xa-be-leaf-ub-has-lvfh-p (ref wl vis fuel)
+  (if (or (null wl) (fx<= fuel 0))
+    nil
+    (let* ((bn (car wl)) (b (xa-be-leaf-rw-blk ref bn)))
+      (cond
+        ((null b) (xa-be-leaf-ub-has-lvfh-p ref (cdr wl) vis fuel))
+        ((xa-air-v-has-attr-p (xa-be-leaf-rb-attrs b) "lv-bce-fh") t)
+        (t
+         (let* ((top (xa-be-leaf-rw-top b))
+                (nx (if (or (equal top "jump") (equal top "br"))
+                      (xa-be-leaf-ub-can-ret-enq (xa-be-leaf-iv-term-refs (xa-be-leaf-rb-term b)) (cdr wl) vis)
+                      (cons (cdr wl) vis))))
+           (xa-be-leaf-ub-has-lvfh-p ref (car nx) (cdr nx) (fx- fuel 1))))))))
+
+;; Check whether `R8edge` may bail PRE `br` arm `t-self` using precomputed `rir` and multi-source `rlv` (`O(1)`).
+(def- xa-be-leaf-ub-r8edge-arm-p (ref rir rlv t-self t-sib)
+  (let ((tb (xa-be-leaf-rw-blk ref t-self)))
+    (cond
+      ((not (and tb (has rir t-self)
+                 (not (xa-be-leaf-rw-bail-term-p (xa-be-leaf-rb-term tb)))
+                 (not (xa-air-v-has-attr-p (xa-be-leaf-rb-attrs tb) "lv-bce-fh"))))
+       nil)
+      ((xa-air-v-has-attr-p (xa-be-leaf-rb-attrs tb) "loop-header") t)
+      ((or (fx= (map-len rlv) 0) (has rlv t-self) (not (has rlv t-sib))) nil)
+      (t (xa-be-leaf-ub-has-lvfh-p ref (list t-sib) (put (map) t-sib t) 4)))))
+
+;; Walk PRE `br` blocks in `ns` using precomputed `rir` and `rlv`, accumulating `(bn . slot)` `R8edge` candidates.
+(def- xa-be-leaf-ub-r8edge-walk (ref an ns tch rir rlv acc)
+  (if (null ns)
+    (reverse acc)
+    (let* ((bn (car ns)) (b (xa-be-leaf-rw-blk ref bn))
+           (ok (and b (not (has tch bn)) (equal (xa-be-leaf-rw-top b) "br")
+                    (not (xa-be-leaf-rw-nonpre-blk-at-p ref an bn b))))
+           (ta (if ok (xa-air-term-args (xa-be-leaf-rb-term b)) nil))
+           (t1 (if (and ok (fx= (xa-list-len ta) 3)) (nth 1 (nth 1 ta)) nil))
+           (t2 (if (and ok (fx= (xa-list-len ta) 3)) (nth 1 (nth 2 ta)) nil))
+           (diff (and t1 t2 (not (equal t1 t2))))
+           (acc1 (if (and diff (xa-be-leaf-ub-r8edge-arm-p ref rir rlv t1 t2)) (cons (cons bn 1) acc) acc))
+           (acc2 (if (and diff (xa-be-leaf-ub-r8edge-arm-p ref rir rlv t2 t1)) (cons (cons bn 2) acc1) acc1)))
+      (xa-be-leaf-ub-r8edge-walk ref an (cdr ns) tch rir rlv acc2))))
+
+;; Scan PRE `br` blocks for `R8edge` bailout candidates in strict `O(B+E+I)` via two multi-source reverse BFS passes.
+(def- xa-be-leaf-ub-r8edge-scan (ref an ns tch acc)
+  (let* ((sd (xa-be-leaf-ub-r8edge-seeds ref ns nil (map) nil (map)))
+         (rir (xa-be-leaf-ub-rev-bfs ref (nth 0 sd) (nth 1 sd))))
+    (if (fx= (map-len rir) 0)
+      nil
+      (let ((rlv (xa-be-leaf-ub-rev-bfs ref (nth 2 sd) (nth 3 sd))))
+        (xa-be-leaf-ub-r8edge-walk ref an ns tch rir rlv acc)))))
+
+;; Attempt each `(bn . slot)` `R8edge` candidate in `es` against state `s` until fuel runs out.
+(def- xa-be-leaf-ub-try-r8edge (s rnd es)
+  (if (or (null es) (fx<= (nth 3 s) 0))
+    s
+    (xa-be-leaf-ub-try-r8edge (xa-be-leaf-ub-try s (list rnd 'R8edge (car (car es)) (cdr (car es)))) rnd (cdr es))))
+
+;; Late `R8nc`/`R8e`/`R8ncro`/`R8edge` phase (up to `fuel` iterations): only runs after standard rounds stall with irreducible
 ;; ops or `R8e`-eligible non-`div0` traps remaining; priority order: (1) direct `touched == false` non-deferred `R8nc`,
 ;; (2) `wr-touched == false` terminal cold-error/trap blocks (`R8e`), (3) direct `wr-touched == false` non-deferred
 ;; `R8ncro` (so cold arms after a hot load bail directly without bailing any hot dominating load block),
@@ -1547,19 +1634,30 @@
                     (if res3 res3 (list s1 r1 used-p)))
                   (let* ((r2 (if t3 (fx+ r1 1) r1))
                          (s2 (if t3 t3 (list rref1 (nth 1 s1) nil (nth 3 s1))))
-                         (rc (xa-be-leaf-ub-r8nc-cands (nth 0 s2))) (cs (cdr rc))
-                         (t4 (if (pairp cs) (xa-be-leaf-ub-try-each (list (car rc) (nth 1 s2) nil (nth 3 s2)) (fx+ r2 1) 'R8nc cs) nil)))
-                    (if (and t4 (nth 2 t4))
-                      (xa-be-leaf-ub-r8nc-step t4 (fx+ r2 1) cap fuel)
-                      (let* ((r3 (if t4 (fx+ r2 1) r2))
-                             (s3 (if t4 t4 (list (car rc) (nth 1 s2) nil (nth 3 s2))))
-                             (re2 (xa-be-leaf-rw-touched-core (nth 0 s3) t)) (rref2 (car re2)) (wt2 (cdr re2)) (ro2 (get rref2 "order"))
-                             (cs2 (if (pairp ro2) (xa-be-leaf-ub-r8nc-scan rref2 (cdr ro2) wt2 nil) nil))
-                             (t5 (if (pairp cs2) (xa-be-leaf-ub-try-each (list rref2 (nth 1 s3) nil (nth 3 s3)) (fx+ r3 1) 'R8ncro cs2) nil)))
-                        (if (and t5 (nth 2 t5))
-                          (let ((res5 (xa-be-leaf-ub-r8nc-step-ro t5 (fx+ r3 1) cap fuel)))
-                            (if res5 res5 (list s3 r3 used-p)))
-                          (list (if t5 t5 (list rref2 (nth 1 s3) nil (nth 3 s3))) (if t5 (fx+ r3 1) r3) used-p))))))))))))))
+                         (rt2 (xa-be-leaf-rw-touched-res (nth 0 s2)))
+                         (ra2 (xa-be-leaf-rw-an (car rt2)))
+                         (es2 (if (eq (cdr ra2) 'fail) nil
+                                (xa-be-leaf-ub-r8edge-scan (car ra2) (cdr ra2) (get (car ra2) "order") (cdr rt2) nil)))
+                         (t3b (if (pairp es2)
+                                (xa-be-leaf-ub-try-r8edge (list (car ra2) (nth 1 s2) nil (nth 3 s2)) (fx+ r2 1) es2)
+                                nil)))
+                    (if (and t3b (nth 2 t3b))
+                      (xa-be-leaf-ub-r8nc-step t3b (fx+ r2 1) cap fuel)
+                      (let* ((r2b (if t3b (fx+ r2 1) r2))
+                             (s2b (if t3b t3b (list (car ra2) (nth 1 s2) nil (nth 3 s2))))
+                             (rc (xa-be-leaf-ub-r8nc-cands (nth 0 s2b))) (cs (cdr rc))
+                             (t4 (if (pairp cs) (xa-be-leaf-ub-try-each (list (car rc) (nth 1 s2b) nil (nth 3 s2b)) (fx+ r2b 1) 'R8nc cs) nil)))
+                        (if (and t4 (nth 2 t4))
+                          (xa-be-leaf-ub-r8nc-step t4 (fx+ r2b 1) cap fuel)
+                          (let* ((r3 (if t4 (fx+ r2b 1) r2b))
+                                 (s3 (if t4 t4 (list (car rc) (nth 1 s2b) nil (nth 3 s2b))))
+                                 (re2 (xa-be-leaf-rw-touched-core (nth 0 s3) t)) (rref2 (car re2)) (wt2 (cdr re2)) (ro2 (get rref2 "order"))
+                                 (cs2 (if (pairp ro2) (xa-be-leaf-ub-r8nc-scan rref2 (cdr ro2) wt2 nil) nil))
+                                 (t5 (if (pairp cs2) (xa-be-leaf-ub-try-each (list rref2 (nth 1 s3) nil (nth 3 s3)) (fx+ r3 1) 'R8ncro cs2) nil)))
+                            (if (and t5 (nth 2 t5))
+                              (let ((res5 (xa-be-leaf-ub-r8nc-step-ro t5 (fx+ r3 1) cap fuel)))
+                                (if res5 res5 (list s3 r3 used-p)))
+                              (list (if t5 t5 (list rref2 (nth 1 s3) nil (nth 3 s3))) (if t5 (fx+ r3 1) r3) used-p))))))))))))))))
 ;; Resume standard unbox rounds after a successful `R8nc`/`R8e` step and recurse with `fuel - 1`.
 (def xa-be-leaf-ub-r8nc-step (s1 r1 cap fuel)
   (let ((rr (xa-be-leaf-ub-rounds s1 (fx+ r1 1) (fx+ r1 16) (xa-be-leaf-ub-irred-count (nth 0 s1)))))

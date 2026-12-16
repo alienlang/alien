@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 182 fns, 0 structs | 25 effectful]
+// [Alien pure view (cpp) | 183 fns, 0 structs | 25 effectful]
 // effects: sys-exec=3
 
 #include <any>
@@ -3537,7 +3537,21 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Collect string literals inside S-expression worklist `todo` matching predicate `pred` into set map `acc`.
+/// Extract space-delimited tokens from flat `xa-set-has` table `s` matching `pred` into set map `acc`.
+// local
+[[nodiscard]] AlVal xat_irvp_set_toks(auto s, int64_t i, int64_t n, auto pred, auto acc) {
+  if (i >= n) {
+    return acc;
+  } else {
+    const auto sp = al_string_find(s, " ", i);
+    const auto end = al_if((sp < int64_t{0}), [&]() { return n; }, [&]() { return sp; });
+    const auto tok = al_if((end > i), [&]() { return al_sub(s, i, end); }, [&]() { return ""; });
+    const auto acc1 = al_if(((al_len(tok) > int64_t{0}) && al_truthy(pred(tok))), [&]() { return al_put(acc, tok, true); }, [&]() { return acc; });
+    return xat_irvp_set_toks(s, al_fx_add(end, int64_t{1}), n, pred, acc1);
+  }
+}
+
+/// Collect string literals (and `xa-set-has` flat-set tokens) inside S-expression worklist `todo` matching `pred` into `acc`.
 // local
 [[nodiscard]] AlVal xat_irvp_strs(auto todo, auto pred, auto acc) {
   if (al_is_null(todo)) {
@@ -3550,6 +3564,21 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         r,
         pred,
         al_if(al_truthy(pred(x)), [&]() { return al_put(acc, x, true); }, [&]() { return acc; })
+      );
+    } else if (al_is_pair(x) &&
+      al_eq(al_head(x), al_sym("xa-set-has")) &&
+      (xat_list_len(x) == int64_t{3}) &&
+      al_is_str(al_nth(int64_t{2}, x))) {
+      return xat_irvp_strs(
+        r,
+        pred,
+        xat_irvp_set_toks(
+          al_nth(int64_t{2}, x),
+          int64_t{0},
+          al_len(al_nth(int64_t{2}, x)),
+          pred,
+          acc
+        )
       );
     } else if (al_is_pair(x)) {
       return xat_irvp_strs(al_cons(al_head(x), al_cons(al_tail(x), r)), pred, acc);
@@ -3902,7 +3931,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         al_append(xat_irvp_read_defs(root, "src/xa_be_a64_abi.aln", al_list("xa-be-a64-rt-nogc-p")), al_append(xat_irvp_read_defs(root, "src/xa_air.aln", al_list("xa-air-ffi-nogc-p")), xat_irvp_read_defs(
           root,
           "src/xa_comp_word.aln",
-          al_list("xa-word-rt-nogc-p", "xa-word-rt-fix-p", "xa-word-rt-bitop-p")
+          al_list(
+            "xa-word-rt-nogc-p",
+            "xa-word-rt-zc-ffi-p",
+            "xa-word-rt-fix-p",
+            "xa-word-rt-bitop-p"
+          )
         ))),
         xat_irvp_rt_p,
         AlMap{}

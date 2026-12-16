@@ -1942,6 +1942,18 @@ func xaAirOptLSbposXferInsts(insts any, i any, n any, sb any, posM any, posV any
 			alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym"))) {
 			rtn := alStr(xaAirVOpArg1(alHead(args)))
 			nz1 := xaAirOptLSbposRtNzArgs(rtn, args, zeroM, nzV)
+			intV1 := func() any {
+				if ((alEqual(rtn, "rt_add2") || alEqual(rtn, "rt_sub2") || alEqual(rtn, "rt_mul2")) &&
+					(xaListLen(args) == 3) &&
+					alEq(xaAirVOpTag(nth(1, args)), alSym("var")) &&
+					alEq(xaAirVOpTag(nth(2, args)), alSym("var")) &&
+					alTruthy(xaAirOptLSbposSetHasP(intV_2, xaAirVOpArg1(nth(1, args)))) &&
+					alTruthy(xaAirOptLSbposSetHasP(intV_2, xaAirVOpArg1(nth(2, args))))) {
+					return xaAirOptLSbposSetPut(intV_2, d0)
+				} else {
+					return intV_2
+				}
+			}()
 			if alTruthy(xaAirOptLSbposRtGatedP(rtn)) {
 				return xaAirOptLSbposXferInsts(
 					insts,
@@ -1952,7 +1964,7 @@ func xaAirOptLSbposXferInsts(insts any, i any, n any, sb any, posM any, posV any
 					posV,
 					nz1,
 					fixV_2,
-					intV_2,
+					intV1,
 					bgV,
 					sbLoads,
 					sbEq2s,
@@ -1968,7 +1980,7 @@ func xaAirOptLSbposXferInsts(insts any, i any, n any, sb any, posM any, posV any
 					posV,
 					nz1,
 					fixV_2,
-					intV_2,
+					intV1,
 					bgV,
 					sbLoads,
 					sbEq2s,
@@ -1984,7 +1996,7 @@ func xaAirOptLSbposXferInsts(insts any, i any, n any, sb any, posM any, posV any
 					posV,
 					nz1,
 					fixV_2,
-					intV_2,
+					intV1,
 					bgV,
 					map[any]any{},
 					map[any]any{},

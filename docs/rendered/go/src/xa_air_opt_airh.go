@@ -2604,25 +2604,35 @@ func xaAirOptHInlineDirCallOkP(opstr any, calleeName any, valtbl any, dataKinds 
 // Zero-alloc pure non-reentrant string/bytes/len runtime leaves safe to clone inside `-O2` multi-value (`mv-rt`) callees.
 // local
 func xaAirOptHInlineO2RtP(rtName any, dataKinds any) any {
-	return ((!(alGet(dataKinds, alSym("rt-ok")) == nil)) &&
-		(!(alGet(dataKinds, alSym("mv-rt")) == nil)) &&
-		(alEqual(rtName, "rt_b_len") ||
-			alEqual(rtName, "rt_b_string_length") ||
-			alEqual(rtName, "rt_b_vec_len") ||
-			alEqual(rtName, "rt_b_i64_vec_len") ||
-			alEqual(rtName, "rt_b_i32_vec_len") ||
-			alEqual(rtName, "rt_b_u8_vec_len") ||
-			alEqual(rtName, "rt_b_f64_vec_len") ||
-			alEqual(rtName, "rt_b_f32_vec_len") ||
-			alEqual(rtName, "rt_b_bytes_find_byte") ||
-			alEqual(rtName, "rt_b_bytes_find_byte_in") ||
-			alEqual(rtName, "rt_b_bytes_skip_ws") ||
-			alEqual(rtName, "rt_b_bytes_find_json_special") ||
-			alEqual(rtName, "rt_b_bytes_byte") ||
-			alEqual(rtName, "rt_b_bytes_scan_atom") ||
-			alEqual(rtName, "rt_b_char_code_at") ||
-			alEqual(rtName, "rt_b_string_eq_at") ||
-			alEqual(rtName, "rt_b_string_find")))
+	return alAnd(
+		(!(alGet(dataKinds, alSym("rt-ok")) == nil)),
+		func() any {
+			return alAnd(
+				(!(alGet(dataKinds, alSym("mv-rt")) == nil)),
+				func() any {
+					return alAnd(
+						stringp(rtName),
+						func() any {
+							return alAnd(
+								(alLen(rtName) >= 8),
+								func() any {
+									return alAnd(
+										stringEqAt(rtName, 0, "rt_b_"),
+										func() any {
+											return xaSetHas(
+												rtName,
+												" rt_b_len rt_b_string_length rt_b_vec_len rt_b_i64_vec_len rt_b_i32_vec_len rt_b_u8_vec_len rt_b_f64_vec_len rt_b_f32_vec_len rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_skip_ws rt_b_bytes_find_json_special rt_b_bytes_byte rt_b_bytes_scan_atom rt_b_char_code_at rt_b_string_eq_at rt_b_string_find ",
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // True when a `call.rt` is to a whitelisted leaf runtime safe to clone in an inline (no `unique`/`ret-guard`/

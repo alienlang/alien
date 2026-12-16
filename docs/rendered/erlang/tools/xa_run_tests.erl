@@ -3188,6 +3188,14 @@ xrt_mt_ml_jobs(Cfg) ->
             180
         ),
         xrt_cmd_job(
+            "leaf-cabi-r3w-shared-join",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/leaf_cabi_r3w_shared_join_test.aln", nil),
+            Env,
+            Wd,
+            180
+        ),
+        xrt_cmd_job(
             "export-c-zerocopy-cstr",
             "",
             xrt_aln_script(Repo, "tests/multi_target/export_c_zerocopy_cstr_test.aln", nil),

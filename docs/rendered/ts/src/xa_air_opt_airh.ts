@@ -2189,56 +2189,28 @@ export function xaAirOptHInlineDirCallOkP(opstr: unknown, calleeName: unknown, v
 // local
 function xaAirOptHInlineO2RtP(rtName: unknown, dataKinds: unknown): unknown {
   return (
-    al_bool((!((dataKinds.get(sym("rt-ok")) ?? null) === null))) &&
-    (
-      al_bool((!((dataKinds.get(sym("mv-rt")) ?? null) === null))) &&
-      (
-        al_equal(rtName, "rt_b_len") ||
-        (
-          al_equal(rtName, "rt_b_string_length") ||
-          (
-            al_equal(rtName, "rt_b_vec_len") ||
-            (
-              al_equal(rtName, "rt_b_i64_vec_len") ||
-              (
-                al_equal(rtName, "rt_b_i32_vec_len") ||
-                (
-                  al_equal(rtName, "rt_b_u8_vec_len") ||
-                  (
-                    al_equal(rtName, "rt_b_f64_vec_len") ||
-                    (
-                      al_equal(rtName, "rt_b_f32_vec_len") ||
-                      (
-                        al_equal(rtName, "rt_b_bytes_find_byte") ||
-                        (
-                          al_equal(rtName, "rt_b_bytes_find_byte_in") ||
-                          (
-                            al_equal(rtName, "rt_b_bytes_skip_ws") ||
-                            (
-                              al_equal(rtName, "rt_b_bytes_find_json_special") ||
-                              (
-                                al_equal(rtName, "rt_b_bytes_byte") ||
-                                (
-                                  al_equal(rtName, "rt_b_bytes_scan_atom") ||
-                                  (
-                                    al_equal(rtName, "rt_b_char_code_at") ||
-                                    (al_equal(rtName, "rt_b_string_eq_at") || al_equal(rtName, "rt_b_string_find"))
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
+    (!((dataKinds.get(sym("rt-ok")) ?? null) === null))
+      ? (
+        (!((dataKinds.get(sym("mv-rt")) ?? null) === null))
+          ? (
+            stringp(rtName)
+              ? (
+                (al_len(rtName) >= 8n)
+                  ? (
+                    al_truthy(stringEqAt(rtName, 0n, "rt_b_"))
+                      ? xaSetHas(
+                        rtName,
+                        " rt_b_len rt_b_string_length rt_b_vec_len rt_b_i64_vec_len rt_b_i32_vec_len rt_b_u8_vec_len rt_b_f64_vec_len rt_b_f32_vec_len rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_skip_ws rt_b_bytes_find_json_special rt_b_bytes_byte rt_b_bytes_scan_atom rt_b_char_code_at rt_b_string_eq_at rt_b_string_find "
                       )
-                    )
+                      : null
                   )
-                )
+                  : null
               )
-            )
+              : null
           )
-        )
+          : null
       )
-    )
+      : null
   );
 }
 

@@ -175,22 +175,19 @@ func xaBeLeafRwArg(ins any, i any) any {
 	return nth(i, xaAirInstArgs(ins))
 }
 
-// True when block bn has no parameters and exactly one incoming reference, from block pb slot k (calls `refs-to`,
-// which avoids an `order` scan for 0 or 1 distinct predecessor block while still scanning that predecessor's
-// terminator and matching edges, and scans `order` on multi-pred joins).
+// True when block bn has no parameters and exactly one incoming reference, from block pb slot k: O(1) fast-reject
+// via `pc[bn] == 1` and `preds[bn][pb]` so multi-pred blocks never invoke `refs-to`'s O(V) `order` scan; when
+// `pc[bn] == 1`, scans only pb's terminator to verify slot k.
 func xaBeLeafRwSingleEntryP(ref any, bn any, pb any, k any) any {
-	b := xaBeLeafRwBlk(ref, bn)
-	rs := xaBeLeafRwRefsTo(ref, bn)
-	return alAnd(
-		b,
-		func() any {
-			return ((xaBeLeafRbParams(b) == nil) &&
-				pairp(rs) &&
-				(alTail(rs) == nil) &&
-				alEqual(nth(0, alHead(rs)), pb) &&
-				(nth(1, alHead(rs)) == k))
-		},
-	)
+	pc := alGet(ref, "pc")
+	b := func() any { if (alHas(pc, bn) && (alGet(pc, bn) == 1)) { return xaBeLeafRwBlk(ref, bn) }; return nil }()
+	pr := func() any { if (alTruthy(b) && (xaBeLeafRbParams(b) == nil)) { return alGet(ref, "preds") }; return nil }()
+	pm := func() any { if (alTruthy(pr) && alHas(pr, bn)) { return alGet(pr, bn) }; return nil }()
+	rs := func() any { if (alTruthy(pm) && alHas(pm, pb)) { return xaBeLeafRwRefsTo(ref, bn) }; return nil }()
+	return (pairp(rs) &&
+		(alTail(rs) == nil) &&
+		alEqual(nth(0, alHead(rs)), pb) &&
+		(nth(1, alHead(rs)) == k))
 }
 
 // Retype parameter pn to type ty in the function parameter list and in its defining block's parameter list.

@@ -6328,32 +6328,22 @@ xa_be_x64_pp_r2_flags_dead_p(Xs, Fuel) ->
 %% `rt_err_vsz`, `rt_err_i64_val`, `rt_b_error`, `rt_w1d_err_len_type_val`). Never read any SysV GPR arg!
 % local
 xa_be_x64_noreturn_rt0_p(Nm) ->
-    (is_list(Nm) andalso
-        ((Nm =:= "rt_err_i32_rng") orelse
-            (Nm =:= "rt_err_u8_rng") orelse
-            (Nm =:= "rt_prim_oob") orelse
-            (Nm =:= "rt_prim_oob_val") orelse
-            (Nm =:= "rt_div_zero") orelse
-            (Nm =:= "rt_sb_stack_err") orelse
-            (Nm =:= "rt_gc_oom") orelse
-            (Nm =:= "rt_err_i64raw_ovf") orelse
-            (Nm =:= "rt_err_type") orelse
-            (Nm =:= "rt_err_type_val") orelse
-            (Nm =:= "rt_err_match_arity") orelse
-            (Nm =:= "rt_err_match_fail") orelse
-            (Nm =:= "rt_err_not_num") orelse
-            (Nm =:= "rt_err_not_num_val") orelse
-            (Nm =:= "rt_err_pair") orelse
-            (Nm =:= "rt_err_pair_val") orelse
-            (Nm =:= "rt_err_not_str") orelse
-            (Nm =:= "rt_err_not_str_val") orelse
-            (Nm =:= "rt_err_not_vec") orelse
-            (Nm =:= "rt_err_arity") orelse
-            (Nm =:= "rt_err_notfn") orelse
-            (Nm =:= "rt_err_str_big") orelse
-            (Nm =:= "rt_err_str_big_val") orelse
-            (Nm =:= "rt_sb_cap_err") orelse
-            (Nm =:= "rt_sandbox_fuel_err"))).
+    case is_list(Nm) of
+        true ->
+            case (al_len(Nm) >= 9) of
+                true ->
+                    case al_truthy(string_eq_at(Nm, 0, "rt_")) of
+                        true ->
+                            xa_set_has(
+                                Nm,
+                                " rt_err_i32_rng rt_err_u8_rng rt_prim_oob rt_prim_oob_val rt_div_zero rt_sb_stack_err rt_gc_oom rt_err_i64raw_ovf rt_err_type rt_err_type_val rt_err_match_arity rt_err_match_fail rt_err_not_num rt_err_not_num_val rt_err_pair rt_err_pair_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_str_big rt_err_str_big_val rt_sb_cap_err rt_sandbox_fuel_err "
+                            );
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
 
 %% Strictly tail-recursive worklist dead-GPR check (handles callee-saved GPRs + CFG cycles via `seen` label map).
 % local

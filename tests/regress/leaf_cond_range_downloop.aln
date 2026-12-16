@@ -1,0 +1,211 @@
+;; regress: modes=o1,o2,gc64k,a64,notc
+;; Regression: expanded leaf-eligible parser/loop shapes (5..8-param tail loops, non-tail & 2x helper calls,
+;; value-producing if/cond -> ffi-write-u8, fx* const, modest let temps), constant [0, 255] cond/if range proof
+;; on ffi-write-u8 & u8-vec-set (preserving traps on 256 / -1 / non-fixnum), secondary affine IV BCE (base64url
+;; 3->4 encoder), and downward-counting loops (rem <= 0 -> rem - 1, off + 1 / rem - 1, int ptr guard hoist,
+;; u8-vec downward BCE preserving OOB/zero/negative/null-ptr trap behavior).
+
+(def- hide (x) (car (list x)))
+(def- try1 (f) (!ffi !try !dyn) (xa-try f))
+
+;; Pure 5-way ASCII cond returning compile-time [45..122] values (base64url alphabet).
+(def- b64-ch ((v i64)) -> i64
+  (cond
+    ((fx< v 26) (fx+ 65 v))
+    ((fx< v 52) (fx+ 71 v))
+    ((fx< v 62) (fx- v 4))
+    ((fx= v 62) 45)
+    (t 95)))
+
+;; 5-way constant-only ASCII cond -> ffi-write-u8 loop.
+(def- cond5-write ((p int) (out int) (i i64) (n i64)) -> i64 (!ffi)
+  (if (or (fx< i 0) (fx>= i n)) i
+    (let ((v (fxand (ffi-read-u8 p i) 63)))
+      (ffi-write-u8 out i
+        (cond ((fx< v 16) 65) ((fx< v 32) 97) ((fx< v 48) 48) ((fx< v 60) 45) (t 95)))
+      (cond5-write p out (fx+ i 1) n))))
+
+;; Full base64url 3->4 byte encoder loop (5-way cond -> ffi-write-u8 + secondary IV di += 4).
+(def- b64url-loop ((src int) (dst int) (si i64) (di i64) (n i64)) -> i64 (!ffi)
+  (if (fx> (fx+ si 3) n) di
+    (let ((b0 (ffi-read-u8 src si))
+          (b1 (ffi-read-u8 src (fx+ si 1)))
+          (b2 (ffi-read-u8 src (fx+ si 2))))
+      (ffi-write-u8 dst di (b64-ch (fxshr b0 2)))
+      (ffi-write-u8 dst (fx+ di 1) (b64-ch (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4))))
+      (ffi-write-u8 dst (fx+ di 2) (b64-ch (fxor (fxshl (fxand b1 15) 2) (fxshr b2 6))))
+      (ffi-write-u8 dst (fx+ di 3) (b64-ch (fxand b2 63)))
+      (b64url-loop src dst (fx+ si 3) (fx+ di 4) n))))
+
+;; 5-param & 8-param tail loops.
+(def- scan5 ((p int) (i i64) (n i64) (acc i64) (esc i64)) -> i64 (!ffi)
+  (if (fx>= i n) (fx+ acc esc)
+    (let ((b (ffi-read-u8 p i)))
+      (scan5 p (fx+ i 1) n (fx+ acc b) (if (fx= b 92) (fx+ esc 1) esc)))))
+
+(def- scan8 ((p int) (i i64) (n i64) (a i64) (b i64) (c i64) (d i64) (e i64)) -> i64 (!ffi)
+  (if (fx>= i n) (fx+ (fx+ a b) (fx+ (fx+ c d) e))
+    (let ((ch (ffi-read-u8 p i)))
+      (scan8 p (fx+ i 1) n (fx+ a ch) (fxxor b ch)
+        (if (fx= ch 34) (fx+ c 1) c) (if (fx= ch 58) (fx+ d 1) d) (if (fx= ch 44) (fx+ e 1) e)))))
+
+;; Small pure loop helper called in non-tail position and 2x.
+(def- skip-ws ((p int) (i i64) (n i64)) -> i64 (!ffi)
+  (if (fx>= i n) i
+    (let ((b (ffi-read-u8 p i)))
+      (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (skip-ws p (fx+ i 1) n) i))))
+
+;; Constant fixnum multiply inside leaf loop (decimal parser).
+(def- parse-dec ((p int) (i i64) (n i64) (acc i64)) -> i64 (!ffi)
+  (if (fx>= i n) (fx+ acc 1)
+    (let ((d (fx- (ffi-read-u8 p i) 48)))
+      (if (or (fx< d 0) (fx> d 9)) acc (parse-dec p (fx+ i 1) n (fx+ (fx* acc 10) d))))))
+
+;; Modest let temp count inside leaf loop.
+(def- let-temps ((p int) (i i64) (n i64) (acc i64)) -> i64 (!ffi)
+  (if (fx>= i n) acc
+    (let* ((a (fx+ i 1)) (b (fx+ a 2)) (c (fx+ b 3)) (d (fx+ c 4))
+           (e (fxxor d a)) (f (fx+ e b)) (g (fxand f 255)) (h (fx+ g c))
+           (x (ffi-read-u8 p i)))
+      (let-temps p (fx+ i 1) n (fx+ acc (fx+ x h))))))
+
+;; Trap-edge writers: cond/if arms returning 256 or -1 MUST still trap on ffi-write-u8 and u8-vec-set.
+(def- write-hi-edge ((out int) (k i64)) -> i64 (!ffi)
+  (progn
+    (ffi-write-u8 out 0 (cond ((fx< k 10) 65) ((fx< k 20) 97) ((fx= k 99) 256) (t 95)))
+    (ffi-read-u8 out 0)))
+
+(def- write-lo-edge ((out int) (k i64)) -> i64 (!ffi)
+  (progn
+    (ffi-write-u8 out 0 (cond ((fx< k 10) 65) ((fx< k 20) 97) ((fx= k 99) -1) (t 95)))
+    (ffi-read-u8 out 0)))
+
+(def- u8v-cond5-fill ((v !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) v
+    (let ((x (fxand i 63)))
+      (u8v-cond5-fill
+        (u8-vec-set v i (cond ((fx< x 16) 65) ((fx< x 32) 97) ((fx< x 48) 48) ((fx< x 60) 45) (t 95)))
+        (fx+ i 1) n))))
+
+(def- u8v-edge-set ((v !u8-vec) (k i64)) -> !u8-vec
+  (u8-vec-set v
+    0
+    (cond
+      ((fx= k 1) 256)
+      ((fx= k 2) -1)
+      (t 42))))
+
+;; Downward-counting loops: FFI (off+1, rem-1, rem>=1, int params) and u8-vec BCE.
+(def- down-off ((p int) (off i64) (rem i64) (acc i64)) -> i64 (!ffi)
+  (if (fx<= rem 0) acc (down-off p (fx+ off 1) (fx- rem 1) (fx+ acc (ffi-read-u8 p off)))))
+
+(def- down-rev ((p int) (rem i64) (acc i64)) -> i64 (!ffi)
+  (if (fx<= rem 0) acc (let ((r1 (fx- rem 1))) (down-rev p r1 (fx+ acc (ffi-read-u8 p r1))))))
+
+(def- down-ge1 ((p int) (rem i64) (acc i64)) -> i64 (!ffi)
+  (if (fx< rem 1) acc (let ((r1 (fx- rem 1))) (down-ge1 p r1 (fx+ acc (ffi-read-u8 p r1))))))
+
+(def- down-int ((p int) (off int) (rem int) (acc i64)) -> i64 (!ffi)
+  (if (<= rem 0) acc (down-int p (+ off 1) (- rem 1) (fx+ acc (ffi-read-u8 p off)))))
+
+(def- down-u8v-off ((v u8-vec) (off i64) (rem i64) (acc i64)) -> i64
+  (if (fx<= rem 0) acc (down-u8v-off v (fx+ off 1) (fx- rem 1) (fx+ acc (u8-vec-ref v off)))))
+
+(def- down-u8v-rev ((v u8-vec) (rem i64) (acc i64)) -> i64
+  (if (fx<= rem 0) acc (let ((r1 (fx- rem 1))) (down-u8v-rev v r1 (fx+ acc (u8-vec-ref v r1))))))
+
+(def- down-maxlim ((v u8-vec) (rem i64) (acc i64)) -> i64
+  (if (fx<= rem 1152921504606846968) acc
+    (down-maxlim v (fx- rem 1) (fx+ acc (u8-vec-ref v (fx- rem 1152921504606846969))))))
+
+;; Mutant-killing downward BCE checks: m1 (`lim+16`), m6 (`tm1*(dj-1)`), and m9 (`low=b0`).
+(def- pa ((v u8-vec) (rem i64) (acc i64)) -> i64
+  (if (fx<= rem 0) acc (pa v (fx- rem 1) (fx+ acc (u8-vec-ref v (fx- rem 2))))))
+
+(def- pb ((v u8-vec) (off i64) (rem i64) (acc i64)) -> i64
+  (if (fx< rem 0) acc (pb v (fx+ off 1) (fx- rem 1) (fx+ acc (u8-vec-ref v off)))))
+
+(def- pc ((v i64-vec) (i i64) (lim i64) (acc i64)) -> i64
+  (if (fx<= i lim) acc (pc v (fx- i 1) lim (fx+ acc (i64-vec-ref v i)))))
+
+;; Fill distinct non-zero values into an `i64-vec` for downward wraparound checking.
+(def- fill-iv ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) v (fill-iv (i64-vec-set v i (fx+ 1000 (fx* i 17))) (fx+ i 1) n)))
+
+;; Fill FFI byte buffer with deterministic ASCII bytes.
+(def- fill-buf ((p int) (i i64) (n i64)) -> i64 (!ffi)
+  (if (fx>= i n) n
+    (progn (ffi-write-u8 p i (fx+ 48 (fxmod i 10))) (fill-buf p (fx+ i 1) n))))
+
+;; Write a literal string's bytes into FFI buffer `p`.
+(def- write-str ((p int) (s str) (i i64) (n i64)) -> i64 (!ffi)
+  (if (fx>= i n) n (progn (ffi-write-u8 p i (byte s i)) (write-str p s (fx+ i 1) n))))
+
+;; Sum bytes of an FFI buffer upward as reference oracle.
+(def- sum-up ((p int) (i i64) (n i64) (acc i64)) -> i64 (!ffi)
+  (if (fx>= i n) acc (sum-up p (fx+ i 1) n (fx+ acc (ffi-read-u8 p i)))))
+
+(def main () -> (list any) (!ffi !try !dyn)
+  (let* ((src (ffi-alloc-buf 128))
+         (dst (ffi-alloc-buf 256))
+         (txt "   {\"a\":123,\"b\":\"x\\y\"}")
+         (tn (len txt))
+         (_ (write-str src txt 0 tn))
+         (r5 (scan5 src 0 tn 0 0))
+         (r8 (scan8 src 0 tn 0 0 0 0 0))
+         (k1 (skip-ws src 0 tn))
+         (k2 (skip-ws src k1 tn))
+         (hnt (if (fx< k1 tn) (fx+ k1 (ffi-read-u8 src k1)) k1))
+         (_ (write-str dst "9876543210" 0 10))
+         (rdec (parse-dec dst 0 10 0))
+         (rlet (let-temps src 0 tn 0))
+         ;; Base64url + 5-way cond writers
+         (_ (fill-buf src 0 64))
+         (c5n (cond5-write src dst 0 64))
+         (c5sum (sum-up dst 0 64 0))
+         (_ (write-str src "ManSure!" 0 6))
+         (b64n (b64url-loop src dst 0 0 6))
+         (b64s (ffi-read-str dst b64n))
+         ;; [0, 255] vs 256 / -1 trap edges on ffi-write-u8 and u8-vec-set
+         (w-ok (write-hi-edge dst (hide 5)))
+         (t-hi (eq (vec-ref (try1 (lambda () (write-hi-edge dst (hide 99)))) 0) 'err))
+         (t-lo (eq (vec-ref (try1 (lambda () (write-lo-edge dst (hide 99)))) 0) 'err))
+         (t-null (eq (vec-ref (try1 (lambda () (down-off (hide 0) 0 4 0))) 0) 'err))
+         (v0 (u8v-cond5-fill (u8-vec-make 64 0) 0 64))
+         (t-uv-hi (eq (vec-ref (try1 (lambda () (u8v-edge-set (u8-vec-make 4 0) (hide 1)))) 0) 'err))
+         (t-uv-lo (eq (vec-ref (try1 (lambda () (u8v-edge-set (u8-vec-make 4 0) (hide 2)))) 0) 'err))
+         (uv-ok (u8-vec-ref (u8v-edge-set (u8-vec-make 4 0) (hide 0)) 0))
+         ;; Downward-counting loops: positive, 0, 1, negative rem, and u8-vec OOB edges
+         (_ (fill-buf src 0 64))
+         (ref64 (sum-up src 0 64 0))
+         (d-off (down-off src 0 64 0))
+         (d-rev (down-rev src 64 0))
+         (d-ge1 (down-ge1 src 64 0))
+         (d-int (down-int src 0 64 0))
+         (d-z (list (down-off src 0 0 7) (down-rev src 0 7) (down-ge1 src 0 7) (down-int src 0 0 7)))
+         (d-neg (list (down-off src 0 -5 9) (down-rev src -3 9) (down-ge1 src -1 9) (down-int src 0 -7 9)))
+         (d-one (list (down-off src 5 1 0) (down-rev src 1 0) (down-ge1 src 1 0)))
+         (du-ok (fx= (down-u8v-off v0 0 64 0) (down-u8v-rev v0 64 0)))
+         (du-sub (down-u8v-off v0 10 12 0))
+         (du-z (fx= (down-u8v-off v0 64 0 11) 11))
+         (du-neg (fx= (down-u8v-off v0 -5 -3 13) 13))
+         (du-wrap (down-u8v-off v0 -1 4 0))
+         (du-max (down-maxlim v0 1152921504606846972 0))
+         (t-du-oob1 (eq (vec-ref (try1 (lambda () (down-u8v-off v0 60 8 0))) 0) 'err))
+         (t-du-oob2 (eq (vec-ref (try1 (lambda () (down-u8v-off v0 -65 4 0))) 0) 'err))
+         (t-du-oob3 (eq (vec-ref (try1 (lambda () (down-u8v-rev v0 65 0))) 0) 'err))
+         ;; Mutant-killing downward BCE checks: m1 (lim+16), m6 (tm1*(dj-1)), m9 (low=b0)
+         (uv v0)
+         (iv (fill-iv (i64-vec-make 16 0) 0 16))
+         (pa1 (pa uv (hide 1) 0))
+         (pa31 (pa uv (hide 31) 0))
+         (pb-oob (try1 (lambda () (pb uv (hide 1) (hide 63) 0))))
+         (pc9m3 (pc iv (hide 9) (hide -3) 0))
+         (pc9m2 (pc iv (hide 9) (hide -2) 0))
+         (_ (ffi-free-buf src 128))
+         (_ (ffi-free-buf dst 256)))
+    (list r5 r8 k1 k2 hnt rdec rlet c5n c5sum b64n b64s
+          w-ok t-hi t-lo t-null t-uv-hi t-uv-lo uv-ok
+          (fx= d-off ref64) (fx= d-rev ref64) (fx= d-ge1 ref64) (fx= d-int ref64)
+          d-z d-neg d-one du-ok du-sub du-z du-neg du-wrap du-max t-du-oob1 t-du-oob2 t-du-oob3
+          pa1 pa31 pb-oob pc9m3 pc9m2)))

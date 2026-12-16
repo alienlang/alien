@@ -476,23 +476,25 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Identifies runtime builtins using the variadic ABI (arity = -1) in the function-label table.
 [[nodiscard]] AlVal xa_air_rt_variadic_rt_p(auto nm) {
-  return (al_equal(nm, "rt_b_vec") ||
-    al_equal(nm, "rt_b_list") ||
-    al_equal(nm, "rt_b_append") ||
-    al_equal(nm, "rt_b_string_append") ||
-    al_equal(nm, "rt_b_print") ||
-    al_equal(nm, "rt_b_print_err") ||
-    al_equal(nm, "rt_b_error") ||
-    al_equal(nm, "rt_b_add") ||
-    al_equal(nm, "rt_b_sub") ||
-    al_equal(nm, "rt_b_mul") ||
-    al_equal(nm, "rt_b_funcall") ||
-    al_equal(nm, "rt_b_apply") ||
-    al_equal(nm, "rt_b_fx_sub_v") ||
-    al_equal(nm, "rt_b_map_new") ||
-    al_equal(nm, "rt_b_xa_jit_sandbox") ||
-    al_equal(nm, "rt_b_xa_jit_sandbox_stats") ||
-    al_equal(nm, "rt_b_xa_jit_sandbox_isolated"));
+  return al_and(
+    al_is_str(nm),
+    [&]() -> AlVal {
+      return al_and(
+        (al_len(nm) >= int64_t{8}),
+        [&]() -> AlVal {
+          return al_and(
+            al_string_eq_at(nm, int64_t{0}, "rt_b_"),
+            [&]() -> AlVal {
+              return xa_set_has(
+                nm,
+                " rt_b_vec rt_b_list rt_b_append rt_b_string_append rt_b_print rt_b_print_err rt_b_error rt_b_add rt_b_sub rt_b_mul rt_b_funcall rt_b_apply rt_b_fx_sub_v rt_b_map_new rt_b_xa_jit_sandbox rt_b_xa_jit_sandbox_stats rt_b_xa_jit_sandbox_isolated "
+              );
+            }
+          );
+        }
+      );
+    }
+  );
 }
 
 /// Registers any extra (entry alias ...) labels from a routine's attributes into the label map.

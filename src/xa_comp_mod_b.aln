@@ -1779,3 +1779,357 @@
       (if (xa-umac-is-prunable-cand-p f cmap dups)
         (xa-umac-syms-in-next (cdr forms) cmap dups csym out)
         (xa-umac-syms-in-walk (cdr forms) cmap dups f nil csym out)))))
+
+;;; ============================================================================
+;;; Secondary Affine IV & Downward-Counting Loop BCE Dispatch Helpers
+;;; ============================================================================
+
+;; Pure unsigned `(rem quot st)` for `rd / c` (`c > 1`, non-power-of-two) via Granlund-Montgomery `l.umulh`+shifts.
+(def xa-air-opt-loop-semit-udivrem (st rd (c i64) fx)
+  (let* ((lp (xa-air-opt-ceil-log2-pair c 2 1))
+         (l (car lp))
+         (p-l (cdr lp))
+         (s (fx- l 1))
+         (p-s (/ p-l 2))
+         (w64 18446744073709551616)
+         (p64s (* w64 p-s))
+         (r2 (- c (mod p64s c)))
+         (nworst (- (- w64 1) (mod w64 c)))
+         (q (if (< (* nworst r2) p64s)
+              (let ((t1 (xa-air-opt-loop-semit st "lv_um" "i64" "l.umulh" (list rd (list 'imm-i (+ (/ p64s c) 1))) fx)))
+                (xa-air-opt-loop-semit (cdr t1) "lv_uq" "i64" "l.shr" (list (car t1) (list 'imm-i s)) fx))
+              (let* ((m1 (+ (/ (* w64 (- p-l c)) c) 1))
+                     (t1 (xa-air-opt-loop-semit st "lv_um" "i64" "l.umulh" (list rd (list 'imm-i m1)) fx))
+                     (t2 (xa-air-opt-loop-semit (cdr t1) "lv_ud" "i64" "l.sub" (list rd (car t1)) fx))
+                     (t3 (xa-air-opt-loop-semit (cdr t2) "lv_uh" "i64" "l.shr" (list (car t2) (list 'imm-i 1)) fx))
+                     (t4 (xa-air-opt-loop-semit (cdr t3) "lv_ua" "i64" "l.add" (list (car t1) (car t3)) fx)))
+                (xa-air-opt-loop-semit (cdr t4) "lv_uq" "i64" "l.shr" (list (car t4) (list 'imm-i s)) fx))))
+         (qd (xa-air-opt-loop-semit (cdr q) "lv_qd" "i64" "l.mul" (list (car q) (list 'imm-i c)) fx))
+         (rm (xa-air-opt-loop-semit (cdr qd) "lv_rm" "i64" "l.sub" (list rd (car qd)) fx)))
+    (list (car rm) (car q) (cdr rm))))
+
+;; Collect secondary affine IVs `(j pname pval dj slow-rs)` among non-primary header params of `lp` in strict `O(P)`.
+(def- xa-air-opt-loop-sivs-loop (hps (j i64) pidx largs lp fx acc)
+  (if (or (null hps) (null largs))
+    (reverse acc)
+    (let* ((p (car hps)) (pn (nth 0 p)) (pty (nth 1 p)) (pval (equal pty "val"))
+           (ok (and (not (fx= j pidx))
+                    (or (equal pty "i64") (and pval (xa-air-opt-licm-tag-p (nth 2 p) "fix")))))
+           (u (if ok (car largs) nil))
+           (c1 (if ok (xa-air-opt-loop-plain-step u pn pval fx) nil))
+           (c2 (if (or (not ok) (numberp c1)) nil (xa-air-opt-loop-down-plain-step u pn pval fx)))
+           (o1 (if (or (not ok) (not pval) (numberp c1) (numberp c2)) nil (xa-air-opt-loop-ovf-step u lp pn fx)))
+           (o2 (if (or (not ok) (not pval) (numberp c1) (numberp c2) (pairp o1)) nil
+                 (xa-air-opt-loop-down-ovf-step u lp pn fx)))
+           (dj (cond ((numberp c1) c1) ((numberp c2) c2) ((pairp o1) (nth 0 o1)) ((pairp o2) (nth 0 o2)) (t nil)))
+           (rs (cond ((pairp o1) (nth 1 o1)) ((pairp o2) (nth 1 o2)) (t nil))))
+      (xa-air-opt-loop-sivs-loop (cdr hps) (fx+ j 1) pidx (cdr largs) lp fx
+        (if (numberp dj) (cons (list j pn pval dj rs) acc) acc)))))
+
+;; Precompute secondary affine IVs of `lp` once per `(lp, iv)` (`O(P)`).
+(def xa-air-opt-loop-sivs-of (lp iv fx)
+  (let ((hps (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0)))))
+    (xa-air-opt-loop-sivs-loop hps 0 (vec-ref iv 0) (vec-ref lp 6) lp fx nil)))
+
+;; Try matching bounds/FFI index `i` over precomputed secondary IVs `sivs` (returns `(lin base sar)` or nil).
+(def xa-air-opt-loop-idx-siv-list (i lp sivs fx)
+  (if (null sivs) nil (xa-air-opt-loop-idx-siv-try i lp sivs fx)))
+
+;; True when any non-header block of `lp` branches to a non-cold exit block outside `bset` (skip downward BCE on early-exit loops).
+(def xa-air-opt-loop-down-early-exit-p (bids h bset fx)
+  (cond
+    ((null bids) nil)
+    ((fx= (car bids) h) (xa-air-opt-loop-down-early-exit-p (cdr bids) h bset fx))
+    (t
+     (let ((refs (xa-air-opt-loop-blk-refs (vec-ref (vec-ref fx 0) (car bids)))))
+       (if (xa-air-opt-loop-succ-out-p refs bset (vec-ref fx 1) (vec-ref fx 0))
+         t
+         (xa-air-opt-loop-down-early-exit-p (cdr bids) h bset fx))))))
+
+;; True when any `blk-ref` in `refs` targets a non-cold block outside `bset`.
+(def- xa-air-opt-loop-succ-out-p (refs bset blkidx blocks)
+  (cond
+    ((null refs) nil)
+    ((let ((sid (get blkidx (nth 1 (car refs)))))
+       (and (numberp sid) (not (has bset sid))
+            (not (xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref blocks sid)) "cold")))) t)
+    (t (xa-air-opt-loop-succ-out-p (cdr refs) bset blkidx blocks))))
+
+;; Try each candidate secondary IV `(j pn pval dj rs)` in `sivs` via `xa-air-opt-loop-idx-one`.
+(def- xa-air-opt-loop-idx-siv-try (i lp sivs fx)
+  (if (null sivs)
+    nil
+    (let* ((sv (car sivs))
+           (miv (vec (nth 0 sv) (nth 1 sv) (nth 2 sv)))
+           (r (xa-air-opt-loop-idx-one i lp miv fx)))
+      (if (not (null r))
+        (list (nth 0 r) (list 'siv (nth 1 sv) (nth 1 r) (nth 0 sv) (nth 2 sv) (nth 3 sv) (nth 4 sv)) (nth 2 r))
+        (xa-air-opt-loop-idx-siv-try i lp (cdr sivs) fx)))))
+
+;; Endpoint lo/hi lookup supporting both primary (`'x`/`'u`) and secondary (`('siv pname base-ux ...)`) IV bases.
+(def xa-air-opt-loop-ep-lo (base ep)
+  (if (pairp base) (vec-ref (get (vec-ref ep 4) (nth 1 base)) (if (eq (nth 2 base) 'x) 0 2))
+    (vec-ref ep (if (eq base 'x) 0 2))))
+
+;; Upper endpoint lookup paired with `xa-air-opt-loop-ep-lo`.
+(def xa-air-opt-loop-ep-hi (base ep)
+  (if (pairp base) (vec-ref (get (vec-ref ep 4) (nth 1 base)) (if (eq (nth 2 base) 'x) 1 3))
+    (vec-ref ep (if (eq base 'x) 1 3))))
+
+;; Integer base-2 logarithm of a positive power of two `n`.
+(def- xa-air-opt-loop-log2 ((n i64) (acc i64)) -> i64
+  (if (fx<= n 1) acc (xa-air-opt-loop-log2 (fxshr n 1) (fx+ acc 1))))
+
+;; Collect unique secondary IV specs `('siv pname base-ux j pval dj rs)` referenced by bounds/FFI checks.
+(def- xa-air-opt-loop-siv-add (base seen acc)
+  (if (and (pairp base) (not (has seen (nth 1 base)))) (cons (put seen (nth 1 base) t) (cons base acc)) (cons seen acc)))
+
+;; Walk bounds checks `cks` collecting referenced secondary IV specs.
+(def- xa-air-opt-loop-siv-cks (cks seen acc)
+  (if (null cks) (cons seen acc)
+    (let ((r (xa-air-opt-loop-siv-add (nth 1 (nth 3 (car cks))) seen acc)))
+      (xa-air-opt-loop-siv-cks (cdr cks) (car r) (cdr r)))))
+
+;; Walk FFI checks `fcks` collecting referenced secondary IV specs.
+(def- xa-air-opt-loop-siv-fcks (fcks seen acc)
+  (if (null fcks) (reverse acc)
+    (let* ((fc (car fcks))
+           (r (if (eq (nth 0 fc) 'sum) (xa-air-opt-loop-siv-add (nth 1 (nth 0 (nth 4 fc))) seen acc) (cons seen acc))))
+      (xa-air-opt-loop-siv-fcks (cdr fcks) (car r) (cdr r)))))
+
+;; Collect all unique secondary IVs referenced in `cks` and `fcks`.
+(def xa-air-opt-loop-siv-collect (cks fcks)
+  (let ((r (xa-air-opt-loop-siv-cks cks (map) nil))) (xa-air-opt-loop-siv-fcks fcks (car r) (cdr r))))
+
+;; Collect all overflow-slow block ids of secondary IVs referenced in `cks` and `fcks`.
+(def xa-air-opt-loop-siv-slow-rs (cks fcks)
+  (xa-air-opt-loop-siv-srs-loop (xa-air-opt-loop-siv-collect cks fcks) nil))
+
+;; Worker of `xa-air-opt-loop-siv-slow-rs` over collected secondary IV records.
+(def- xa-air-opt-loop-siv-srs-loop (sivs acc)
+  (if (null sivs) acc
+    (let ((rs (nth 6 (car sivs)))) (xa-air-opt-loop-siv-srs-loop (cdr sivs) (if (null rs) acc (append rs acc))))))
+
+;; Emit overflow-checked endpoint `[ylo, yhi, ulo, uhi]` for each secondary IV in `sivs` given exact `tm1 = T - 1`.
+(def xa-air-opt-loop-siv-build (sivs lp dk tm1 st fx sm)
+  (if (null sivs)
+    (cons sm st)
+    (let* ((sv (car sivs)) (pn (nth 1 sv)) (j (nth 3 sv)) (pval (nth 4 sv)) (dj (nth 5 sv)) (rs (nth 6 sv))
+           (y0r (xa-air-opt-loop-b0-lp lp (vec j pn pval) dk (vec-ref st 2) fx))
+           (st0 (vec (vec-ref st 0) (vec-ref st 1) (cdr y0r))) (y0 (car y0r))
+           (dl (xa-air-opt-loop-ovf "l.mul.ovf" tm1 (list 'imm-i dj) st0 fx))
+           (y1 (xa-air-opt-loop-ovf "l.add.ovf" y0 (car dl) (cdr dl) fx))
+           (st1 (if (null rs) (cdr y1) (cdr (xa-air-opt-loop-ovf "l.add.ovf" (car y1) (list 'imm-i dj) (cdr y1) fx))))
+           (ylo (if (fx> dj 0) y0 (car y1))) (yhi (if (fx> dj 0) (car y1) y0)))
+      (if pval
+        (let* ((ul (xa-air-opt-loop-semit st1 "lv_sul" "i64" "l.sar" (list ylo (list 'imm-i 3)) fx))
+               (uh (xa-air-opt-loop-semit (cdr ul) "lv_suh" "i64" "l.sar" (list yhi (list 'imm-i 3)) fx)))
+          (xa-air-opt-loop-siv-build (cdr sivs) lp dk tm1 (cdr uh) fx (put sm pn (vec ylo yhi (car ul) (car uh)))))
+        (xa-air-opt-loop-siv-build (cdr sivs) lp dk tm1 st1 fx (put sm pn (vec ylo yhi ylo yhi)))))))
+
+;; Build secondary-IV endpoint map for an upward loop (no-op with zero instructions when no secondary IV is used).
+(def xa-air-opt-loop-siv-eps-up (cks fcks lp dk b0 xhi lm1 uq (c i64) p2 np2 st fx)
+  (let ((sivs (xa-air-opt-loop-siv-collect cks fcks)))
+    (if (null sivs)
+      (cons (map) st)
+      (let* ((sp (xa-air-opt-loop-ovf "l.sub.ovf" xhi b0 st fx))
+             (tm1r (cond
+                     ((fx= c 1) sp)
+                     ((or p2 (fx= c 8))
+                      (xa-air-opt-loop-semit (cdr sp) "lv_tm1" "i64" "l.shr"
+                        (list (car sp) (list 'imm-i (xa-air-opt-loop-log2 c 0))) fx))
+                     ((and np2 (not (null uq)) (not (null lm1)))
+                      (cons uq (cdr (xa-air-opt-loop-ovf "l.sub.ovf" lm1 b0 (cdr sp) fx))))
+                     (t nil))))
+        (if (null tm1r) nil (xa-air-opt-loop-siv-build sivs lp dk (car tm1r) (cdr tm1r) fx (map)))))))
+
+;; Downward-counting loop BCE dispatch builder (`c < 0`, continue while `X > L` or `X >= L`, `step = c = -d`).
+(def xa-air-opt-loop-bce-down (cks fcks wf lp iv fx dk b0 ml-op ml-ms (mt i64))
+  (let* ((am (vec-ref dk 2)) (pval (vec-ref iv 2)) (d (fx- 0 (vec-ref iv 5))) (incl (vec-ref iv 13))
+         (lv (xa-air-opt-loop-imm ml-op))
+         (st-init (vec nil nil ml-ms))
+         (l0 (cond
+               ((not incl) (cons ml-op st-init))
+               ((numberp lv)
+                (if (fx<= lv -1152921504606846976) nil (cons (list 'imm-i (fx- lv 1)) st-init)))
+               ((xa-air-opt-licm-var-p ml-op)
+                (xa-air-opt-loop-semit st-init "lv_dl" "i64" "l.sub" (list ml-op (list 'imm-i 1)) fx))
+               (t nil))))
+    (if (null l0)
+      nil
+      (let* ((tc (xa-air-opt-loop-semit (cdr l0) "lv_tc" "i64" "l.sub" (list (car b0) (car l0)) fx))
+             (sm (xa-air-opt-loop-semit (cdr tc) "lv_sm" "b1" "l.lt" (list (car tc) (list 'imm-i (fx* mt d))) fx))
+             (k (xa-list-len (vec-ref (vec-ref (cdr sm) 2) 0)))
+             (lck (if (and incl (not (numberp lv)))
+                    (xa-air-opt-loop-ovf "l.sub.ovf" ml-op (list 'imm-i 1) (cdr sm) fx)
+                    (cons (car l0) (cdr sm))))
+             (lim (car lck)) (limv (xa-air-opt-loop-imm lim))
+             (s0 (xa-air-opt-loop-good "l.gt" (car b0) lim (cdr lck) fx))
+             (s1 (if (numberp limv)
+                   (if (fx>= limv (fx+ -1152921504606846976 d)) s0 nil)
+                   (cdr (xa-air-opt-loop-ovf "l.sub.ovf" lim (list 'imm-i d) s0 fx))))
+             (lp1 (cond ((null s1) nil) (incl (cons ml-op s1))
+                        ((and (numberp limv) (fx< limv 1152921504606846975)) (cons (list 'imm-i (fx+ limv 1)) s1))
+                        (t (xa-air-opt-loop-ovf "l.add.ovf" lim (list 'imm-i 1) s1 fx))))
+             (sp (if (null lp1) nil (xa-air-opt-loop-ovf "l.sub.ovf" (car b0) (car lp1) (cdr lp1) fx)))
+             (lim-t0 (if (numberp lv) (= (mod lv 8) 0) (xa-air-opt-tag0-lim-p (vec-ref iv 4) (vec-ref iv 12) fx)))
+             (b0-t0 (or (equal (car b0) (list 'imm-i 0))
+                        (xa-air-opt-tags-has-p (xa-air-opt-licm-facts-of (vec-ref iv 1) (vec-ref fx 2)) "fix")))
+             (t0-s8 (and pval (fx= d 8) (not incl) b0-t0 lim-t0))
+             (p2 (and (not t0-s8) (fx> d 1) (fx= (fxand d (fx- d 1)) 0)))
+             (xr (cond
+                   ((null sp) nil)
+                   (t0-s8
+                    (let* ((xl (if (and (numberp limv) (fx<= limv 1152921504606846967)) (cons (list 'imm-i (fx+ limv 8)) (cdr sp))
+                                 (xa-air-opt-loop-ovf "l.add.ovf" lim (list 'imm-i 8) (cdr sp) fx)))
+                           (xd (xa-air-opt-loop-ovf "l.sub.ovf" (car b0) (car xl) (cdr xl) fx))
+                           (tq (xa-air-opt-loop-semit (cdr xd) "lv_tm1" "i64" "l.shr" (list (car xd) (list 'imm-i 3)) fx)))
+                      (list (car xl) (car tq) (cdr tq))))
+                   ((fx= d 1) (list (car lp1) (car sp) (cdr sp)))
+                   (p2
+                    (let* ((rm (xa-air-opt-loop-semit (cdr sp) "lv_rm" "i64" "l.and" (list (car sp) (list 'imm-i (fx- d 1))) fx))
+                           (xl (xa-air-opt-loop-ovf "l.add.ovf" (car lp1) (car rm) (cdr rm) fx))
+                           (xd (xa-air-opt-loop-semit (cdr xl) "lv_xd" "i64" "l.sub" (list (car sp) (car rm)) fx))
+                           (tq (xa-air-opt-loop-semit (cdr xd) "lv_tm1" "i64" "l.shr"
+                                 (list (car xd) (list 'imm-i (xa-air-opt-loop-log2 d 0))) fx)))
+                      (list (car xl) (car tq) (cdr tq))))
+                   (t
+                    (let* ((qr (xa-air-opt-loop-semit-udivrem (cdr sp) (car sp) d fx))
+                           (xl (xa-air-opt-loop-ovf "l.add.ovf" (car lp1) (nth 0 qr) (nth 2 qr) fx)))
+                      (list (car xl) (nth 1 qr) (cdr xl))))))
+             (xlo (if (null xr) nil (nth 0 xr))) (tm1 (if (null xr) nil (nth 1 xr))) (stx (if (null xr) nil (nth 2 xr)))
+             (ulo (cond ((null xr) nil)
+                        (pval (xa-air-opt-loop-semit stx "lv_ul" "i64" "l.sar" (list xlo (list 'imm-i 3)) fx))
+                        (t (cons xlo stx))))
+             (uhi (cond ((null ulo) nil)
+                        (pval (xa-air-opt-loop-semit (cdr ulo) "lv_uh" "i64" "l.sar" (list (car b0) (list 'imm-i 3)) fx))
+                        (t (cons (car b0) (cdr ulo)))))
+             (sivs (if (null uhi) nil (xa-air-opt-loop-siv-collect cks fcks)))
+             (sr (cond ((null uhi) nil) ((null sivs) (cons (map) (cdr uhi)))
+                       (t (xa-air-opt-loop-siv-build sivs lp dk tm1 (cdr uhi) fx (map)))))
+             (ep (if (null sr) nil (vec xlo (car b0) (car ulo) (car uhi) (car sr))))
+             (gs (if (null ep) nil (xa-air-opt-loop-groups cks lp fx am (vec-ref (cdr sr) 2) nil)))
+             (st0 (if (null gs) nil
+                    (xa-air-opt-loop-gconds (car gs) ep (vec (vec-ref (cdr sr) 0) (vec-ref (cdr sr) 1) (cdr gs)) fx)))
+             (st1 (if (null st0) nil (xa-air-opt-loop-ffi-conds fcks lp iv fx am ep st0 (map))))
+             (st (if (null st1) nil (xa-air-opt-loop-nobad st1 fx)))
+             (wc (cond ((null st) nil) ((null wf) (cons (vec-ref st 0) (vec-ref st 2)))
+                       (t (xa-air-opt-loop-wf-conds wf am (vec-ref st 2) (vec-ref st 0) fx))))
+             (ok (if (null wc) nil (xa-air-opt-loop-all (car wc) (cdr wc) fx))))
+        (if (null ok) nil (vec (car ok) (car sm) k (cdr ok)))))))
+
+;;; ============================================================================
+;;; Single-Pass O(AST + N + G) Self-Tail Guard Partitioning (`xa-air-l-s1-*`)
+;;; ============================================================================
+
+;; Build `(cons psyms pmap)` from parameter name strings `names` (`O(N)`).
+(def- xa-air-l-s1-build-pmap (names psyms pmap)
+  (if (null names)
+    (cons (reverse psyms) pmap)
+    (let ((s (string-to-symbol (car names))))
+      (xa-air-l-s1-build-pmap (cdr names) (cons s psyms) (put pmap s t)))))
+
+;; Push pair elements of `xs` paired with shadow map `sh` onto `stk` (`O(|xs|)`).
+(def- xa-air-l-s1-push-sh (xs sh stk)
+  (if (not (pairp xs))
+    stk
+    (xa-air-l-s1-push-sh (cdr xs) sh (if (pairp (car xs)) (cons (cons (car xs) sh) stk) stk))))
+
+;; Push all pair expressions in `cond` clauses `cls` paired with `sh` onto `stk`.
+(def- xa-air-l-s1-push-cond (cls sh stk)
+  (if (not (pairp cls))
+    stk
+    (xa-air-l-s1-push-cond (cdr cls) sh (if (pairp (car cls)) (xa-air-l-s1-push-sh (car cls) sh stk) stk))))
+
+;; Add any parameter symbols from `pmap` bound by binder list/sym `syms` (`x` or `(x T)`) into `sh`.
+(def- xa-air-l-s1-add-sh (syms pmap sh)
+  (cond
+    ((null syms) sh)
+    ((symbolp syms) (if (has pmap syms) (put sh syms t) sh))
+    ((not (pairp syms)) sh)
+    (t
+     (let ((v (if (pairp (car syms)) (car (car syms)) (car syms))))
+       (xa-air-l-s1-add-sh (cdr syms) pmap (if (and (symbolp v) (not (null v)) (has pmap v)) (put sh v t) sh))))))
+
+;; Walk `let`/`let*` bindings `bnds`, pushing RHSs with `rsh` and accumulating shadowed params in `bsh`.
+(def- xa-air-l-s1-push-bnds (bnds pmap rsh bsh seq stk)
+  (cond
+    ((null bnds) (cons stk bsh))
+    ((not (pairp bnds)) 'all)
+    (t
+     (let* ((b (car bnds))
+            (bv (if (pairp b) (xa-mac-bnd-var b) nil))
+            (s1 (if (and (pairp b) (pairp (cdr b))) (xa-air-l-s1-push-sh (cdr b) rsh stk) stk))
+            (b1 (if (and (symbolp bv) (not (null bv)) (has pmap bv)) (put bsh bv t) bsh)))
+       (xa-air-l-s1-push-bnds (cdr bnds) pmap (if seq b1 rsh) b1 seq s1)))))
+
+;; Check `(fsym args...)` against `psyms` under `sh`, marking varying params in `vmap` and pushing pair args.
+(def- xa-air-l-s1-call-args (as psyms sh vmap stk)
+  (cond
+    ((and (null as) (null psyms)) (cons vmap stk))
+    ((or (null as) (null psyms)) 'all)
+    (t
+     (let* ((a (car as))
+            (ps (car psyms))
+            (vm1 (if (and (eq a ps) (not (has sh ps))) vmap (put vmap ps t))))
+       (xa-air-l-s1-call-args (cdr as) (cdr psyms) sh vm1 (if (pairp a) (cons (cons a sh) stk) stk))))))
+
+;; Single-pass AST walk collecting all varying parameter symbols into a map (`'all` on improper/arity-mismatch forms).
+(def- xa-air-l-s1-var-walk (stk fsym psyms pmap vmap seen)
+  (if (null stk)
+    (if seen vmap 'all)
+    (let* ((it (car stk)) (e (car it)) (sh (cdr it)) (rem (cdr stk)))
+      (cond
+        ((not (pairp e)) (xa-air-l-s1-var-walk rem fsym psyms pmap vmap seen))
+        ((not (xa-air-proper-list-p e)) 'all)
+        (t
+         (let ((hd (car e)) (as (cdr e)))
+           (cond
+             ((eq hd 'quote) (xa-air-l-s1-var-walk rem fsym psyms pmap vmap seen))
+             ((eq hd fsym)
+              (let ((cr (xa-air-l-s1-call-args as psyms sh vmap rem)))
+                (if (eq cr 'all) 'all (xa-air-l-s1-var-walk (cdr cr) fsym psyms pmap (car cr) t))))
+             ((or (eq hd 'let) (eq hd 'let*))
+              (if (not (pairp as))
+                (xa-air-l-s1-var-walk rem fsym psyms pmap vmap seen)
+                (let ((br (xa-air-l-s1-push-bnds (car as) pmap sh sh (eq hd 'let*) rem)))
+                  (if (eq br 'all)
+                    'all
+                    (xa-air-l-s1-var-walk (xa-air-l-s1-push-sh (cdr as) (cdr br) (car br))
+                      fsym psyms pmap vmap seen)))))
+             ((eq hd 'lambda)
+              (let ((s1 (if (pairp as) (xa-air-l-s1-push-sh (cdr as) (xa-air-l-s1-add-sh (car as) pmap sh) rem) rem)))
+                (xa-air-l-s1-var-walk s1 fsym psyms pmap vmap seen)))
+             ((eq hd 'mv-let)
+              (let* ((sh1 (if (pairp as) (xa-air-l-s1-add-sh (car as) pmap sh) sh))
+                     (s1 (if (and (pairp as) (pairp (cdr as)) (pairp (car (cdr as))))
+                           (cons (cons (car (cdr as)) sh) rem) rem))
+                     (s2 (if (and (pairp as) (pairp (cdr as))) (xa-air-l-s1-push-sh (cdr (cdr as)) sh1 s1) s1)))
+                (xa-air-l-s1-var-walk s2 fsym psyms pmap vmap seen)))
+             ((eq hd 'cond) (xa-air-l-s1-var-walk (xa-air-l-s1-push-cond as sh rem) fsym psyms pmap vmap seen))
+             (t (xa-air-l-s1-var-walk (xa-air-l-s1-push-sh e sh rem) fsym psyms pmap vmap seen)))))))))
+
+;; True when any symbol in `vmap` occurs anywhere in the trees of worklist `stk` (`O(|stk|)` via `O(1)` lookup).
+(def- xa-air-l-s1-mentions-set-p (stk vmap)
+  (cond
+    ((null stk) nil)
+    ((and (symbolp (car stk)) (not (null (car stk))) (has vmap (car stk))) t)
+    ((pairp (car stk)) (xa-air-l-s1-mentions-set-p (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) vmap))
+    (t (xa-air-l-s1-mentions-set-p (cdr stk) vmap))))
+
+;; Partition parameter guards `gs` into `(cons inv-gs var-gs)` in single-pass `O(AST + N + G)`.
+(def xa-air-l-s1-part-guards (fname names gs core)
+  (let* ((pm (xa-air-l-s1-build-pmap names nil (map)))
+         (vr (xa-air-l-s1-var-walk (list (cons core (map))) (string-to-symbol fname) (car pm) (cdr pm) (map) nil))
+         (vmap (if (eq vr 'all) (cdr pm) vr)))
+    (if (fx= (map-len vmap) 0)
+      (cons gs nil)
+      (xa-air-l-s1-part-loop gs vmap nil nil))))
+
+;; Worker of `xa-air-l-s1-part-guards` preserving guard order inside both partitions.
+(def- xa-air-l-s1-part-loop (gs vmap inv var)
+  (cond
+    ((null gs) (cons (reverse inv) (reverse var)))
+    ((xa-air-l-s1-mentions-set-p (list (car gs)) vmap)
+     (xa-air-l-s1-part-loop (cdr gs) vmap inv (cons (car gs) var)))
+    (t (xa-air-l-s1-part-loop (cdr gs) vmap (cons (car gs) inv) var))))

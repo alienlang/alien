@@ -1886,6 +1886,15 @@ xa_air_opt_l_sbpos_xfer_insts(Insts, I, N, Sb, PosM, PosV, NzV, FixV, IntV, BgV,
                 (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym')) of
                 true -> Rtn = al_str(xa_air_v_op_arg1(al_car(Args))),
                 Nz1 = xa_air_opt_l_sbpos_rt_nz_args(Rtn, Args, ZeroM, NzV),
+                IntV1 = case (((Rtn =:= "rt_add2") orelse (Rtn =:= "rt_sub2") orelse (Rtn =:= "rt_mul2")) andalso
+                    (xa_list_len(Args) =:= 3) andalso
+                    (xa_air_v_op_tag(al_nth(1, Args)) =:= var) andalso
+                    (xa_air_v_op_tag(al_nth(2, Args)) =:= var) andalso
+                    al_truthy(xa_air_opt_l_sbpos_set_has_p(IntV_1, xa_air_v_op_arg1(al_nth(1, Args)))) andalso
+                    al_truthy(xa_air_opt_l_sbpos_set_has_p(IntV_1, xa_air_v_op_arg1(al_nth(2, Args))))) of
+                    true -> xa_air_opt_l_sbpos_set_put(IntV_1, D0);
+                    false -> IntV_1
+                end,
                 case al_truthy(xa_air_opt_l_sbpos_rt_gated_p(Rtn)) of
                     true -> xa_air_opt_l_sbpos_xfer_insts(
                         Insts,
@@ -1896,7 +1905,7 @@ xa_air_opt_l_sbpos_xfer_insts(Insts, I, N, Sb, PosM, PosV, NzV, FixV, IntV, BgV,
                         PosV,
                         Nz1,
                         FixV_1,
-                        IntV_1,
+                        IntV1,
                         BgV,
                         SbLoads,
                         SbEq2s,
@@ -1912,7 +1921,7 @@ xa_air_opt_l_sbpos_xfer_insts(Insts, I, N, Sb, PosM, PosV, NzV, FixV, IntV, BgV,
                             PosV,
                             Nz1,
                             FixV_1,
-                            IntV_1,
+                            IntV1,
                             BgV,
                             SbLoads,
                             SbEq2s,
@@ -1927,7 +1936,7 @@ xa_air_opt_l_sbpos_xfer_insts(Insts, I, N, Sb, PosM, PosV, NzV, FixV, IntV, BgV,
                             PosV,
                             Nz1,
                             FixV_1,
-                            IntV_1,
+                            IntV1,
                             BgV,
                             #{},
                             #{},

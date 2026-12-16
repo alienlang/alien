@@ -5294,23 +5294,22 @@ xa_be_a64_neon_f32_quiet_fn(Fn) ->
 
 %% True when `tgt` is a zero-argument noreturn AArch64 runtime trap symbol safe for per-function cold stub dedup.
 xa_be_a64_zero_arg_trap_p(Tgt) ->
-    (is_list(Tgt) andalso
-        ((Tgt =:= "rt_err_type") orelse
-            (Tgt =:= "rt_err_pair") orelse
-            (Tgt =:= "rt_err_not_num") orelse
-            (Tgt =:= "rt_err_not_str") orelse
-            (Tgt =:= "rt_err_not_vec") orelse
-            (Tgt =:= "rt_err_notfn") orelse
-            (Tgt =:= "rt_prim_oob") orelse
-            (Tgt =:= "rt_div_zero") orelse
-            (Tgt =:= "rt_err_arity") orelse
-            (Tgt =:= "rt_err_i64raw_ovf") orelse
-            (Tgt =:= "rt_sb_cap_err") orelse
-            (Tgt =:= "rt_sb_stack_err") orelse
-            (Tgt =:= "rt_err_match_arity") orelse
-            (Tgt =:= "rt_err_match_fail") orelse
-            (Tgt =:= "rt_sandbox_fuel_err") orelse
-            (Tgt =:= "rt_gc_oom"))).
+    case is_list(Tgt) of
+        true ->
+            case (al_len(Tgt) >= 9) of
+                true ->
+                    case al_truthy(string_eq_at(Tgt, 0, "rt_")) of
+                        true ->
+                            xa_set_has(
+                                Tgt,
+                                " rt_err_type rt_err_pair rt_err_not_num rt_err_not_str rt_err_not_vec rt_err_notfn rt_prim_oob rt_div_zero rt_err_arity rt_err_i64raw_ovf rt_sb_cap_err rt_sb_stack_err rt_err_match_arity rt_err_match_fail rt_sandbox_fuel_err rt_gc_oom "
+                            );
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
 
 %% True when `ins` is a dead pure caller-saved scratch move into `x0..x17` before a 0-arg noreturn trap.
 % local

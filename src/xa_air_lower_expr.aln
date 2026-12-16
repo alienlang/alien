@@ -572,7 +572,9 @@
 (def xa-air-l-ro-upd-base (bn)
   (cond
     ((or (equal bn "f32-vec-rng-select") (equal bn "u8-vec-resample-h") (equal bn "i32-vec-argon2-fill-block") (equal bn "i32-vec-vp8l-xform") (equal bn "i32-vec-jpeg-idct8x8") (equal bn "i32-vec-simd-batch") (equal bn "i32-vec-cms3-add")) "i32-vec")
-    ((or (equal bn "u8-vec-blit-2d") (equal bn "u8-vec-copy") (equal bn "u8-vec-byte-op") (equal bn "u8-vec-lut256") (equal bn "u8-vec-swizzle4") (equal bn "u8-vec-deinterleave") (equal bn "u8-vec-interleave") (equal bn "u8-vec-macc-u8") (equal bn "u8-vec-resample-v16") (equal bn "u8-vec-png-unfilter-row") (equal bn "u8-vec-vp8-lpf") (equal bn "secret-slot-aead-seal-into") (equal bn "secret-slot-aead-open-into") (equal bn "secret-slot-aes128-ecb-into") (equal bn "secret-slot-aes256-ecb-into") (equal bn "secret-slot-quic-1rtt-seal-into") (equal bn "secret-slot-quic-1rtt-open-into")) "u8-vec")
+    ((xa-set-has bn
+       " u8-vec-blit-2d u8-vec-copy u8-vec-byte-op u8-vec-lut256 u8-vec-swizzle4 u8-vec-deinterleave u8-vec-interleave u8-vec-macc-u8 u8-vec-resample-v16 u8-vec-png-unfilter-row u8-vec-vp8-lpf secret-slot-aead-seal-into secret-slot-aead-open-into secret-slot-aes128-ecb-into secret-slot-aes256-ecb-into secret-slot-quic-1rtt-seal-into secret-slot-quic-1rtt-open-into ")
+     "u8-vec")
     ((or (equal bn "i64-vec-ntt") (equal bn "i64-vec-pqmul") (equal bn "i64-vec-ecc") (equal bn "i64-vec-jpeg-fdct8x8")) "i64-vec")
     (t "f64-vec")))
 
@@ -583,11 +585,8 @@
     ((and (fx= argc 3) (equal bn "f64-vec-axpy")) 2)
     ((>= (xa-air-l-ro-upd-idx bn argc) 0) (xa-air-l-ro-upd-idx bn argc))
     ((and (fx= argc 3)
-          (or (equal bn "put") (equal bn "vec-set") (equal bn "i64-vec-set") (equal bn "f64-vec-set")
-              (equal bn "f32-vec-set") (equal bn "i32-vec-set") (equal bn "u8-vec-set")
-              (equal bn "u8-vec-set-u16") (equal bn "u8-vec-set-u32") (equal bn "u8-vec-set-u56")
-              (equal bn "u8-vec-copy-str") (equal bn "map-put") (equal bn "ffi-read-f64-vec-into!")
-              (equal bn "ffi-read-bytes-into!") (equal bn "ffi-read-i32-vec-into!")))
+          (xa-set-has bn
+            " put vec-set i64-vec-set f64-vec-set f32-vec-set i32-vec-set u8-vec-set u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56 u8-vec-copy-str map-put ffi-read-f64-vec-into! ffi-read-bytes-into! ffi-read-i32-vec-into! "))
      0)
     ((and (fx= argc 4) (equal bn "u8-vec-fill")) 0)
     ((and (fx= argc 5) (equal bn "u8-vec-copy-str-2d")) 0)
@@ -2324,8 +2323,13 @@
       (if (or (null gs) (not (xa-air-l-has-nonnil-p gmask)) (not (xa-air-l-s1-pure-p gs))
               (not (xa-air-l-s1-mentions-p (list (cdr pc)) (string-to-symbol fname))))
         nil
-        (cons (list (xa-air-l-s1-wrap (reverse gs) (list '__xa_self_hdr (cdr pc))))
-              (list 'self1 gmask names ptys (xa-air-l-s1-col params 2 nil) nil nil nil))))))
+        (let* ((pt (xa-air-l-s1-part-guards fname names gs (cdr pc)))
+               (igs (if (null (car pt)) gs (car pt)))
+               (vgs (if (null (car pt)) nil (cdr pt)))
+               (imask (if (null (car pt)) gmask (xa-air-l-s1-mask names igs nil)))
+               (inner (xa-air-l-s1-wrap (reverse vgs) (cdr pc))))
+          (cons (list (xa-air-l-s1-wrap (reverse igs) (list '__xa_self_hdr inner)))
+                (list 'self1 imask names ptys (xa-air-l-s1-col params 2 nil) nil nil nil)))))))
 
 ;; SSA values the environment binds to `names`, or `'bad` when one is unbound or a mutable cell.
 (def xa-air-l-s1-env-vals (names env acc)

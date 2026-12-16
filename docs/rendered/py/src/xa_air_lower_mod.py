@@ -3267,63 +3267,9 @@ def xa_air_l_rcc_known_f64_p(e, fpar, fn_sigs):
             rg = nth(3, xa_sb_get_val(hn, fn_sigs))
             return (pairp(rg) and (al_bool((tail(rg) is None)) and al_equal(head(rg), "f64")))
         else:
-            return (
-                al_equal(hn, "f64-fma") or
-                (
-                    al_equal(hn, "f32-fma") or
-                    (
-                        al_equal(hn, "f64+") or
-                        (
-                            al_equal(hn, "f64-") or
-                            (
-                                al_equal(hn, "f64*") or
-                                (
-                                    al_equal(hn, "f64/") or
-                                    (
-                                        al_equal(hn, "f64sqrt") or
-                                        (
-                                            al_equal(hn, "f64-floor") or
-                                            (
-                                                al_equal(hn, "f64-ceil") or
-                                                (
-                                                    al_equal(hn, "f64-trunc") or
-                                                    (
-                                                        al_equal(hn, "f64") or
-                                                        (
-                                                            al_equal(hn, "f64-vec-ref") or
-                                                            (
-                                                                al_equal(hn, "f32-vec-ref") or
-                                                                (
-                                                                    al_equal(hn, "f64-vec-dot") or
-                                                                    (
-                                                                        al_equal(hn, "ffi-read-f64") or
-                                                                        (
-                                                                            al_equal(hn, "ffi-read-f32") or
-                                                                            (
-                                                                                al_equal(hn, "ffi-f64-dot-ptr") or
-                                                                                (
-                                                                                    al_equal(hn, "f32-vec-dot") or
-                                                                                    (
-                                                                                        al_equal(hn, "f32-vec-dot-at") or
-                                                                                        (al_equal(hn, "ext-bytes-f32-dot-at") or al_equal(hn, "ext-bytes-f32-l2-at"))
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
+            return xa_set_has(
+                hn,
+                " f64-fma f32-fma f64+ f64- f64* f64/ f64sqrt f64-floor f64-ceil f64-trunc f64 f64-vec-ref f32-vec-ref f64-vec-dot ffi-read-f64 ffi-read-f32 ffi-f64-dot-ptr f32-vec-dot f32-vec-dot-at ext-bytes-f32-dot-at ext-bytes-f32-l2-at "
             )
 
 # Push each form of a body under lexical shadow map `shad`: the last with context `ctx`, the others with 'none.

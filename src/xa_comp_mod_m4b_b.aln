@@ -1830,6 +1830,15 @@
        (and (pairp d) (eq (car d) 'val-bits) (xa-air-opt-l-diff-blk-p (nth 1 d) dst-nm valtbl))))
     (t nil)))
 
+;; True when `l.shr` distributing into `opnd` simplifies directly (imm-i, `l.shl`, or nested `l.select`).
+(def xa-air-opt-l-shr-sel-arm-p (opnd def-m)
+  (cond
+    ((eq (xa-air-v-op-tag opnd) 'imm-i) t)
+    ((eq (xa-air-v-op-tag opnd) 'var)
+     (let ((d (get def-m (xa-air-v-op-arg1 opnd))))
+       (and (pairp d) (or (eq (car d) 'shl) (eq (car d) 'select-i64)))))
+    (t nil)))
+
 ;; Extracts the unwrapped tag0 `i64` operand `w` when `opnd` is a var defined by `(l.fix.word w)` with `w` tag0, else nil.
 (def xa-air-opt-l-fixword-tag0 (opnd def-m tag0-m)
   (if (not (eq (xa-air-v-op-tag opnd) 'var))

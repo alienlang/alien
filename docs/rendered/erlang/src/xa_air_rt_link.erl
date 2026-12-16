@@ -4,23 +4,22 @@
 
 %% Identifies runtime builtins using the variadic ABI (arity = -1) in the function-label table.
 xa_air_rt_variadic_rt_p(Nm) ->
-    ((Nm =:= "rt_b_vec") orelse
-        (Nm =:= "rt_b_list") orelse
-        (Nm =:= "rt_b_append") orelse
-        (Nm =:= "rt_b_string_append") orelse
-        (Nm =:= "rt_b_print") orelse
-        (Nm =:= "rt_b_print_err") orelse
-        (Nm =:= "rt_b_error") orelse
-        (Nm =:= "rt_b_add") orelse
-        (Nm =:= "rt_b_sub") orelse
-        (Nm =:= "rt_b_mul") orelse
-        (Nm =:= "rt_b_funcall") orelse
-        (Nm =:= "rt_b_apply") orelse
-        (Nm =:= "rt_b_fx_sub_v") orelse
-        (Nm =:= "rt_b_map_new") orelse
-        (Nm =:= "rt_b_xa_jit_sandbox") orelse
-        (Nm =:= "rt_b_xa_jit_sandbox_stats") orelse
-        (Nm =:= "rt_b_xa_jit_sandbox_isolated")).
+    case is_list(Nm) of
+        true ->
+            case (al_len(Nm) >= 8) of
+                true ->
+                    case al_truthy(string_eq_at(Nm, 0, "rt_b_")) of
+                        true ->
+                            xa_set_has(
+                                Nm,
+                                " rt_b_vec rt_b_list rt_b_append rt_b_string_append rt_b_print rt_b_print_err rt_b_error rt_b_add rt_b_sub rt_b_mul rt_b_funcall rt_b_apply rt_b_fx_sub_v rt_b_map_new rt_b_xa_jit_sandbox rt_b_xa_jit_sandbox_stats rt_b_xa_jit_sandbox_isolated "
+                            );
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
 
 %% Registers any extra (entry alias ...) labels from a routine's attributes into the label map.
 xa_air_rt_reg_entry_aliases(Aliases, Arity, Acc) ->
@@ -1750,19 +1749,17 @@ xa_air_rt_raw_filter_forms_cached(Forms, Visited, ExpM, Cache, Acc) ->
                             end,
                             case (not (Pre =:= nil orelse Pre =:= [])) of
                                 true -> xa_air_rt_raw_filter_forms_cached(al_cdr(Forms), Visited, ExpM, Cache, al_cons(Pre, Acc));
-                                false ->
-                                    case (Lt =:= nil orelse Lt =:= []) of
-                                        true -> xa_air_rt_raw_filter_forms_cached(al_cdr(Forms), Visited, ExpM, Cache, al_cons(F, Acc));
-                                        false ->
-                                            Ec = xa_air_rt_w1n_expand_lazy_tag_cached(Lt, Cache),
-                                            xa_air_rt_raw_filter_forms_cached(
-                                                al_cdr(Forms),
-                                                Visited,
-                                                ExpM,
-                                                al_cdr(Ec),
-                                                al_cons(al_car(Ec), Acc)
-                                            )
-                                    end
+                                false -> case (Lt =:= nil orelse Lt =:= []) of
+                                    true -> xa_air_rt_raw_filter_forms_cached(al_cdr(Forms), Visited, ExpM, Cache, al_cons(F, Acc));
+                                    false -> Ec = xa_air_rt_w1n_expand_lazy_tag_cached(Lt, Cache),
+                                    xa_air_rt_raw_filter_forms_cached(
+                                        al_cdr(Forms),
+                                        Visited,
+                                        ExpM,
+                                        al_cdr(Ec),
+                                        al_cons(al_car(Ec), Acc)
+                                    )
+                                end
                             end
                     end;
                 false -> xa_air_rt_raw_filter_forms_cached(al_cdr(Forms), Visited, ExpM, Cache, al_cons(F, Acc))

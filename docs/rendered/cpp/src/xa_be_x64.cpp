@@ -5133,20 +5133,25 @@ template <typename A = AlVal>
 /// Exact software helpers neither allocate nor use the moving heap.
 // local
 [[nodiscard]] AlVal xa_be_x64_fpx_soft_nogc_p(auto nm) {
-  return (al_equal(nm, "rt_fma_soft_f64") ||
-    al_equal(nm, "rt_fma_soft_f32") ||
-    al_equal(nm, "rt_fmsub_soft_f64") ||
-    al_equal(nm, "rt_fmsub_soft_f32") ||
-    al_equal(nm, "rt_fma_soft_v2f64") ||
-    al_equal(nm, "rt_fma_soft_v4f32") ||
-    al_equal(nm, "rt_f16_to_f32") ||
-    al_equal(nm, "rt_f32_to_f16") ||
-    al_equal(nm, "rt_f16_widen_v") ||
-    al_equal(nm, "rt_f16_narrow_v") ||
-    al_equal(nm, "rt_soft_f64_floor") ||
-    al_equal(nm, "rt_soft_f64_ceil") ||
-    al_equal(nm, "rt_soft_f64_trunc") ||
-    al_equal(nm, "rt_soft_f64_round"));
+  return al_and(
+    al_is_str(nm),
+    [&]() -> AlVal {
+      return al_and(
+        (al_len(nm) >= int64_t{13}),
+        [&]() -> AlVal {
+          return al_and(
+            (al_at_c<0>(nm) == int64_t{114}),
+            [&]() -> AlVal {
+              return xa_set_has(
+                nm,
+                " rt_fma_soft_f64 rt_fma_soft_f32 rt_fmsub_soft_f64 rt_fmsub_soft_f32 rt_fma_soft_v2f64 rt_fma_soft_v4f32 rt_f16_to_f32 rt_f32_to_f16 rt_f16_widen_v rt_f16_narrow_v rt_soft_f64_floor rt_soft_f64_ceil rt_soft_f64_trunc rt_soft_f64_round "
+              );
+            }
+          );
+        }
+      );
+    }
+  );
 }
 
 /// Classify a redundant in-place `movsx-rr` `(145 w d d)` after a zero-extending producer or before a narrow

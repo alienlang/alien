@@ -19,52 +19,22 @@ fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Identifies runtime builtins using the variadic ABI (arity = -1) in the function-label table.
 pub fn xa_air_rt_variadic_rt_p(nm: Val) -> Val {
-    (
-        (nm == "rt_b_vec") ||
-        (
-            (nm == "rt_b_list") ||
-            (
-                (nm == "rt_b_append") ||
-                (
-                    (nm == "rt_b_string_append") ||
-                    (
-                        (nm == "rt_b_print") ||
-                        (
-                            (nm == "rt_b_print_err") ||
-                            (
-                                (nm == "rt_b_error") ||
-                                (
-                                    (nm == "rt_b_add") ||
-                                    (
-                                        (nm == "rt_b_sub") ||
-                                        (
-                                            (nm == "rt_b_mul") ||
-                                            (
-                                                (nm == "rt_b_funcall") ||
-                                                (
-                                                    (nm == "rt_b_apply") ||
-                                                    (
-                                                        (nm == "rt_b_fx_sub_v") ||
-                                                        (
-                                                            (nm == "rt_b_map_new") ||
-                                                            (
-                                                                (nm == "rt_b_xa_jit_sandbox") ||
-                                                                ((nm == "rt_b_xa_jit_sandbox_stats") || (nm == "rt_b_xa_jit_sandbox_isolated"))
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
+    if stringp(nm) {
+        if (nm.len() >= 8) {
+            if al_truthy(&(string_eq_at(nm, 0, "rt_b_"))) {
+                xa_set_has(
+                    nm,
+                    " rt_b_vec rt_b_list rt_b_append rt_b_string_append rt_b_print rt_b_print_err rt_b_error rt_b_add rt_b_sub rt_b_mul rt_b_funcall rt_b_apply rt_b_fx_sub_v rt_b_map_new rt_b_xa_jit_sandbox rt_b_xa_jit_sandbox_stats rt_b_xa_jit_sandbox_isolated "
                 )
-            )
-        )
-    )
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// Registers any extra (entry alias ...) labels from a routine's attributes into the label map.

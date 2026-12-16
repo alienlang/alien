@@ -3557,40 +3557,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// `rt_err_user`, and all argument-taking `rt_err_*` routines).
 [[nodiscard]] bool xa_be_x64_pp_sld_trap_call_p(auto tgt) {
   return (al_is_str(tgt) &&
-    (al_equal(tgt, "rt_prim_oob") ||
-      al_equal(tgt, "rt_prim_oob_val") ||
-      al_equal(tgt, "rt_div_zero") ||
-      al_equal(tgt, "rt_gc_oom") ||
-      al_equal(tgt, "rt_sb_stack_err") ||
-      al_equal(tgt, "rt_sandbox_fuel_err") ||
-      al_equal(tgt, "rt_err_pair") ||
-      al_equal(tgt, "rt_err_pair_val") ||
-      al_equal(tgt, "rt_err_not_num") ||
-      al_equal(tgt, "rt_err_not_num_val") ||
-      al_equal(tgt, "rt_err_not_str") ||
-      al_equal(tgt, "rt_err_not_str_val") ||
-      al_equal(tgt, "rt_err_not_vec") ||
-      al_equal(tgt, "rt_err_str_big") ||
-      al_equal(tgt, "rt_err_str_big_val") ||
-      al_equal(tgt, "rt_err_arity") ||
-      al_equal(tgt, "rt_err_notfn") ||
-      al_equal(tgt, "rt_err_type") ||
-      al_equal(tgt, "rt_err_type_val") ||
-      al_equal(tgt, "rt_err_match_arity") ||
-      al_equal(tgt, "rt_err_match_fail") ||
-      al_equal(tgt, "rt_err_i64raw_ovf") ||
-      al_equal(tgt, "rt_err_catch_depth") ||
-      al_equal(tgt, "rt_err_not_map") ||
-      al_equal(tgt, "rt_err_not_slice") ||
-      al_equal(tgt, "rt_err_depth") ||
-      al_equal(tgt, "rt_err_i32_rng") ||
-      al_equal(tgt, "rt_err_u8_rng") ||
-      al_equal(tgt, "rt_err_f32add_len") ||
-      al_equal(tgt, "rt_err_i32add_len") ||
-      al_equal(tgt, "rt_err_nul") ||
-      al_equal(tgt, "rt_err_io") ||
-      al_equal(tgt, "rt_err_f64_int") ||
-      al_equal(tgt, "rt_err_arena_depth")));
+    (al_len(tgt) >= int64_t{9}) &&
+    al_string_eq_at(tgt, int64_t{0}, "rt_") &&
+    al_truthy(xa_set_has(
+      tgt,
+      " rt_prim_oob rt_prim_oob_val rt_div_zero rt_gc_oom rt_sb_stack_err rt_sandbox_fuel_err rt_err_pair rt_err_pair_val rt_err_not_num rt_err_not_num_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_str_big rt_err_str_big_val rt_err_arity rt_err_notfn rt_err_type rt_err_type_val rt_err_match_arity rt_err_match_fail rt_err_i64raw_ovf rt_err_catch_depth rt_err_not_map rt_err_not_slice rt_err_depth rt_err_i32_rng rt_err_u8_rng rt_err_f32add_len rt_err_i32add_len rt_err_nul rt_err_io rt_err_f64_int rt_err_arena_depth "
+    )));
 }
 
 /// Stage-0 tail-recursive CFG deadness proof for non-pointer-proven `d` (treats strictly 0-arg noreturn runtime

@@ -951,22 +951,7 @@ def xa_be_wasm_fcmp_diet(ins, fx, mc, acc):
     vt = (125 if al_truthy(f32p) else 124)
     o = (-6 if al_truthy(f32p) else 0)
     dn = xa_air_v_dst_name(head(xa_air_inst_dsts(ins)))
-    if (al_equal(pred, "eq") or
-        al_equal(pred, "oeq") or
-        al_equal(pred, "ne") or
-        al_equal(pred, "une") or
-        al_equal(pred, "lt") or
-        al_equal(pred, "olt") or
-        al_equal(pred, "gt") or
-        al_equal(pred, "ogt") or
-        al_equal(pred, "le") or
-        al_equal(pred, "ole") or
-        al_equal(pred, "ge") or
-        al_equal(pred, "oge") or
-        al_equal(pred, "ult") or
-        al_equal(pred, "ule") or
-        al_equal(pred, "ugt") or
-        al_equal(pred, "uge")):
+    if al_truthy(xa_set_has(pred, " eq oeq ne une lt olt gt ogt le ole ge oge ult ule ugt uge ")):
         r = xa_be_wasm_op2(rem, vt, fx, mc, acc)
         a2 = xa_be_wasm_str_case(
             pred,

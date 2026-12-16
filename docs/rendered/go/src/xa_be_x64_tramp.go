@@ -2909,40 +2909,12 @@ func xaBeX64PpSldLvCtx(ir any, noMvRetP any, lvCtx any) any {
 // `rt_err_user`, and all argument-taking `rt_err_*` routines).
 func xaBeX64PpSldTrapCallP(tgt any) bool {
 	return (stringp(tgt) &&
-		(alEqual(tgt, "rt_prim_oob") ||
-			alEqual(tgt, "rt_prim_oob_val") ||
-			alEqual(tgt, "rt_div_zero") ||
-			alEqual(tgt, "rt_gc_oom") ||
-			alEqual(tgt, "rt_sb_stack_err") ||
-			alEqual(tgt, "rt_sandbox_fuel_err") ||
-			alEqual(tgt, "rt_err_pair") ||
-			alEqual(tgt, "rt_err_pair_val") ||
-			alEqual(tgt, "rt_err_not_num") ||
-			alEqual(tgt, "rt_err_not_num_val") ||
-			alEqual(tgt, "rt_err_not_str") ||
-			alEqual(tgt, "rt_err_not_str_val") ||
-			alEqual(tgt, "rt_err_not_vec") ||
-			alEqual(tgt, "rt_err_str_big") ||
-			alEqual(tgt, "rt_err_str_big_val") ||
-			alEqual(tgt, "rt_err_arity") ||
-			alEqual(tgt, "rt_err_notfn") ||
-			alEqual(tgt, "rt_err_type") ||
-			alEqual(tgt, "rt_err_type_val") ||
-			alEqual(tgt, "rt_err_match_arity") ||
-			alEqual(tgt, "rt_err_match_fail") ||
-			alEqual(tgt, "rt_err_i64raw_ovf") ||
-			alEqual(tgt, "rt_err_catch_depth") ||
-			alEqual(tgt, "rt_err_not_map") ||
-			alEqual(tgt, "rt_err_not_slice") ||
-			alEqual(tgt, "rt_err_depth") ||
-			alEqual(tgt, "rt_err_i32_rng") ||
-			alEqual(tgt, "rt_err_u8_rng") ||
-			alEqual(tgt, "rt_err_f32add_len") ||
-			alEqual(tgt, "rt_err_i32add_len") ||
-			alEqual(tgt, "rt_err_nul") ||
-			alEqual(tgt, "rt_err_io") ||
-			alEqual(tgt, "rt_err_f64_int") ||
-			alEqual(tgt, "rt_err_arena_depth")))
+		(alLen(tgt) >= 9) &&
+		alTruthy(stringEqAt(tgt, 0, "rt_")) &&
+		alTruthy(xaSetHas(
+			tgt,
+			" rt_prim_oob rt_prim_oob_val rt_div_zero rt_gc_oom rt_sb_stack_err rt_sandbox_fuel_err rt_err_pair rt_err_pair_val rt_err_not_num rt_err_not_num_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_str_big rt_err_str_big_val rt_err_arity rt_err_notfn rt_err_type rt_err_type_val rt_err_match_arity rt_err_match_fail rt_err_i64raw_ovf rt_err_catch_depth rt_err_not_map rt_err_not_slice rt_err_depth rt_err_i32_rng rt_err_u8_rng rt_err_f32add_len rt_err_i32add_len rt_err_nul rt_err_io rt_err_f64_int rt_err_arena_depth ",
+		)))
 }
 
 // Stage-0 tail-recursive CFG deadness proof for non-pointer-proven `d` (treats strictly 0-arg noreturn runtime

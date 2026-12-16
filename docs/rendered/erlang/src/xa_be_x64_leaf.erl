@@ -41,40 +41,10 @@ xa_be_x64_leaf_in_p(X, Xs) ->
 %% Report whether an AIR-L opcode may appear in a leaf body: constants, pinned refinements, tag/untag, select,
 %% integer ALU, bit counts and compares (no memory, TC, allocation, call, division, overflow branch or check).
 xa_be_x64_leaf_air_op_ok_p(Op) ->
-    ((Op =:= "h.const") orelse
-        (Op =:= "h.refine") orelse
-        (Op =:= "l.val.bits") orelse
-        (Op =:= "l.fix.word") orelse
-        (Op =:= "l.select") orelse
-        (Op =:= "l.add") orelse
-        (Op =:= "l.sub") orelse
-        (Op =:= "l.mul") orelse
-        (Op =:= "l.and") orelse
-        (Op =:= "l.or") orelse
-        (Op =:= "l.xor") orelse
-        (Op =:= "l.shl") orelse
-        (Op =:= "l.shr") orelse
-        (Op =:= "l.sar") orelse
-        (Op =:= "l.neg") orelse
-        (Op =:= "l.not") orelse
-        (Op =:= "l.clz") orelse
-        (Op =:= "l.ctz") orelse
-        (Op =:= "l.popcnt") orelse
-        (Op =:= "l.bswap") orelse
-        (Op =:= "l.rotr32") orelse
-        (Op =:= "l.eq") orelse
-        (Op =:= "l.ne") orelse
-        (Op =:= "l.lt") orelse
-        (Op =:= "l.le") orelse
-        (Op =:= "l.gt") orelse
-        (Op =:= "l.ge") orelse
-        (Op =:= "l.ult") orelse
-        (Op =:= "l.ule") orelse
-        (Op =:= "l.ugt") orelse
-        (Op =:= "l.uge") orelse
-        (Op =:= "l.zext") orelse
-        (Op =:= "l.sext") orelse
-        (Op =:= "l.trunc")).
+    xa_set_has(
+        Op,
+        " h.const h.refine l.val.bits l.fix.word l.select l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.neg l.not l.clz l.ctz l.popcnt l.bswap l.rotr32 l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.zext l.sext l.trunc "
+    ).
 
 %% Add every SSA name defined by dsts (instruction destinations or block parameters) to defs, returning 'fail when a
 %% name is missing or already defined.

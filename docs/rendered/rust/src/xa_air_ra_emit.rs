@@ -3376,7 +3376,21 @@ pub fn xa_air_opt_lv_try_u8_mred(fn_: Val, fx: Val, lp: Val, iv: Val) -> Val {
         let dk = xa_air_opt_loop_disp(lp, fx, HashMap::new());
         let am = dk[2];
         let pr = xa_air_opt_lv_pre_range(lp, iv, fx, dk, 16);
-        let b0 = (if pr.is_none() { None } else { xa_air_opt_loop_b0(iv, dk, pr[4], fx) });
+        let lim_c = (if pr.is_none() { None } else { xa_air_opt_loop_imm(pr[2]) });
+        let leaf_skip = if numberp(lim_c) {
+            if (lim_c <= (if al_truthy(&(iv[2])) { 16384 } else { 2048 })) {
+                xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "ffi-lib")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let b0 = if (pr.is_none() || al_truthy(&(leaf_skip))) {
+            None
+        } else {
+            xa_air_opt_loop_b0(iv, dk, pr[4], fx)
+        };
         let lm1 = if b0.is_none() {
             None
         } else {

@@ -3317,23 +3317,22 @@ xa_be_x64_pp_hbm_pro(Xs, St, RefM, Pfx, Sm, Cm, PwM) ->
 % local
 % -spec xa_be_x64_pp_hbm_trap_sym_p(any()) -> boolean().
 xa_be_x64_pp_hbm_trap_sym_p(Sym) ->
-    (is_list(Sym) andalso
-        ((Sym =:= "rt_err_i32_rng") orelse
-            (Sym =:= "rt_err_u8_rng") orelse
-            (Sym =:= "rt_prim_oob") orelse
-            (Sym =:= "rt_div_zero") orelse
-            (Sym =:= "rt_err_type") orelse
-            (Sym =:= "rt_err_pair") orelse
-            (Sym =:= "rt_err_not_num") orelse
-            (Sym =:= "rt_err_arity") orelse
-            (Sym =:= "rt_err_i64raw_ovf") orelse
-            (Sym =:= "rt_sb_cap_err") orelse
-            (Sym =:= "rt_sb_stack_err") orelse
-            (Sym =:= "rt_sandbox_fuel_err") orelse
-            (Sym =:= "rt_err_match_arity") orelse
-            (Sym =:= "rt_err_match_fail") orelse
-            (Sym =:= "rt_gc_oom") orelse
-            (Sym =:= "rt_err_catch_depth"))).
+    case is_list(Sym) of
+        true ->
+            case (al_len(Sym) >= 9) of
+                true ->
+                    case al_truthy(string_eq_at(Sym, 0, "rt_")) of
+                        true ->
+                            xa_set_has(
+                                Sym,
+                                " rt_err_i32_rng rt_err_u8_rng rt_prim_oob rt_div_zero rt_err_type rt_err_pair rt_err_not_num rt_err_arity rt_err_i64raw_ovf rt_sb_cap_err rt_sb_stack_err rt_sandbox_fuel_err rt_err_match_arity rt_err_match_fail rt_gc_oom rt_err_catch_depth "
+                            );
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
 
 %% True ONLY when `ins` is a verified zero-arg noreturn runtime trap call followed immediately by `op 75` (pause)
 %% + label/end, OR by `(9 trap-sym) (75)` + label/end (`(unreachable)` after `rt_err_i32_rng`), ensuring a returning

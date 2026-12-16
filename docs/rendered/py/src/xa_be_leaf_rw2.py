@@ -70,25 +70,21 @@ def xa_be_leaf_rw_rt_sym(ins):
 def xa_be_leaf_rw_arg(ins, i):
     return nth(i, xa_air_inst_args(ins))
 
-# True when block bn has no parameters and exactly one incoming reference, from block pb slot k (calls `refs-to`,
-# which avoids an `order` scan for 0 or 1 distinct predecessor block while still scanning that predecessor's
-# terminator and matching edges, and scans `order` on multi-pred joins).
+# True when block bn has no parameters and exactly one incoming reference, from block pb slot k: O(1) fast-reject
+# via `pc[bn] == 1` and `preds[bn][pb]` so multi-pred blocks never invoke `refs-to`'s O(V) `order` scan; when
+# `pc[bn] == 1`, scans only pb's terminator to verify slot k.
 def xa_be_leaf_rw_single_entry_p(ref, bn, pb, k):
-    b = xa_be_leaf_rw_blk(ref, bn)
-    rs = xa_be_leaf_rw_refs_to(ref, bn)
+    pc = ref.get("pc")
+    b = (xa_be_leaf_rw_blk(ref, bn) if ((bn in pc) and al_num_eq(pc.get(bn), 1)) else None)
+    pr = (ref.get("preds") if (al_truthy(b) and (xa_be_leaf_rb_params(b) is None)) else None)
+    pm = (pr.get(bn) if (al_truthy(pr) and (bn in pr)) else None)
+    rs = (xa_be_leaf_rw_refs_to(ref, bn) if (al_truthy(pm) and (pb in pm)) else None)
     return (
+        pairp(rs) and
         (
-            al_bool((xa_be_leaf_rb_params(b) is None)) and
-            (
-                pairp(rs) and
-                (
-                    al_bool((tail(rs) is None)) and
-                    (al_equal(nth(0, head(rs)), pb) and al_bool(al_num_eq(nth(1, head(rs)), k)))
-                )
-            )
+            al_bool((tail(rs) is None)) and
+            (al_equal(nth(0, head(rs)), pb) and al_bool(al_num_eq(nth(1, head(rs)), k)))
         )
-        if al_truthy(b)
-        else None
     )
 
 # Retype parameter pn to type ty in the function parameter list and in its defining block's parameter list.

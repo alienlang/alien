@@ -1558,12 +1558,22 @@ export function xaAirOptLSbposXferInsts(insts: unknown, i: unknown, n: unknown, 
       al_eq(xaAirVOpTag(head(args)), sym("imm-sym")))) {
       const rtn = al_str(xaAirVOpArg1(head(args)));
       const nz1 = xaAirOptLSbposRtNzArgs(rtn, args, zeroM, nzV);
+      const intV1 = (
+        ((al_equal(rtn, "rt_add2") || al_equal(rtn, "rt_sub2") || al_equal(rtn, "rt_mul2")) &&
+          (xaListLen(args) === 3n) &&
+          al_eq(xaAirVOpTag(nth(1n, args)), sym("var")) &&
+          al_eq(xaAirVOpTag(nth(2n, args)), sym("var")) &&
+          al_truthy(xaAirOptLSbposSetHasP(intV_2, xaAirVOpArg1(nth(1n, args)))) &&
+          al_truthy(xaAirOptLSbposSetHasP(intV_2, xaAirVOpArg1(nth(2n, args)))))
+          ? xaAirOptLSbposSetPut(intV_2, d0)
+          : intV_2
+      );
       if (al_truthy(xaAirOptLSbposRtGatedP(rtn))) {
-        return xaAirOptLSbposXferInsts(insts, al_wrap((i + 1n)), n, true, posM, posV, nz1, fixV_2, intV_2, bgV, sbLoads, sbEq2s, zeroM);
+        return xaAirOptLSbposXferInsts(insts, al_wrap((i + 1n)), n, true, posM, posV, nz1, fixV_2, intV1, bgV, sbLoads, sbEq2s, zeroM);
       } else if (al_truthy(xaAirOptLSbposRtPureP(rtn))) {
-        return xaAirOptLSbposXferInsts(insts, al_wrap((i + 1n)), n, sb, posM, posV, nz1, fixV_2, intV_2, bgV, sbLoads, sbEq2s, zeroM);
+        return xaAirOptLSbposXferInsts(insts, al_wrap((i + 1n)), n, sb, posM, posV, nz1, fixV_2, intV1, bgV, sbLoads, sbEq2s, zeroM);
       } else {
-        return xaAirOptLSbposXferInsts(insts, al_wrap((i + 1n)), n, null, posM, posV, nz1, fixV_2, intV_2, bgV, new Map(), new Map(), zeroM);
+        return xaAirOptLSbposXferInsts(insts, al_wrap((i + 1n)), n, null, posM, posV, nz1, fixV_2, intV1, bgV, new Map(), new Map(), zeroM);
       }
     } else if (((!(d0 === null)) && al_truthy(xaAirOptLSbposTcSbP(op, args, attrs)))) {
       return xaAirOptLSbposXferInsts(insts, al_wrap((i + 1n)), n, sb, posM, posV, nzV, fixV_2, intV_2, bgV, mapPut(sbLoads, d0, true), sbEq2s, zeroM);

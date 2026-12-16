@@ -3819,63 +3819,9 @@ function xaAirLRccKnownF64P(e: unknown, fpar: unknown, fnSigs: unknown): unknown
       const rg = nth(3n, xaSbGetVal(hn, fnSigs));
       return (pairp(rg) && (al_bool((tail(rg) === null)) && al_equal(head(rg), "f64")));
     } else {
-      return (
-        al_equal(hn, "f64-fma") ||
-        (
-          al_equal(hn, "f32-fma") ||
-          (
-            al_equal(hn, "f64+") ||
-            (
-              al_equal(hn, "f64-") ||
-              (
-                al_equal(hn, "f64*") ||
-                (
-                  al_equal(hn, "f64/") ||
-                  (
-                    al_equal(hn, "f64sqrt") ||
-                    (
-                      al_equal(hn, "f64-floor") ||
-                      (
-                        al_equal(hn, "f64-ceil") ||
-                        (
-                          al_equal(hn, "f64-trunc") ||
-                          (
-                            al_equal(hn, "f64") ||
-                            (
-                              al_equal(hn, "f64-vec-ref") ||
-                              (
-                                al_equal(hn, "f32-vec-ref") ||
-                                (
-                                  al_equal(hn, "f64-vec-dot") ||
-                                  (
-                                    al_equal(hn, "ffi-read-f64") ||
-                                    (
-                                      al_equal(hn, "ffi-read-f32") ||
-                                      (
-                                        al_equal(hn, "ffi-f64-dot-ptr") ||
-                                        (
-                                          al_equal(hn, "f32-vec-dot") ||
-                                          (
-                                            al_equal(hn, "f32-vec-dot-at") ||
-                                            (al_equal(hn, "ext-bytes-f32-dot-at") || al_equal(hn, "ext-bytes-f32-l2-at"))
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
+      return xaSetHas(
+        hn,
+        " f64-fma f32-fma f64+ f64- f64* f64/ f64sqrt f64-floor f64-ceil f64-trunc f64 f64-vec-ref f32-vec-ref f64-vec-dot ffi-read-f64 ffi-read-f32 ffi-f64-dot-ptr f32-vec-dot f32-vec-dot-at ext-bytes-f32-dot-at ext-bytes-f32-l2-at "
       );
     }
   }

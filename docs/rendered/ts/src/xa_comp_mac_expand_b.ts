@@ -818,39 +818,9 @@ export function xaPurePushMatch(cls: unknown, bnd: unknown, isrecv: unknown, stk
  * `--pure` checking.
  */
 export function xaPureTopSkipP(hn: unknown): unknown {
-  return (
-    al_equal(hn, "import") ||
-    (
-      al_equal(hn, "export") ||
-      (
-        al_equal(hn, "extern-c") ||
-        (
-          al_equal(hn, "export-c") ||
-          (
-            al_equal(hn, "defstruct") ||
-            (
-              al_equal(hn, "struct") ||
-              (
-                al_equal(hn, "data") ||
-                (
-                  al_equal(hn, "type") ||
-                  (
-                    al_equal(hn, "__xa_struct_meta") ||
-                    (
-                      al_equal(hn, "__xa_data_meta") ||
-                      (
-                        al_equal(hn, "__xa_type_meta") ||
-                        (al_equal(hn, "__xa_newtype_meta") || al_equal(hn, "__xa_mod_priv_meta"))
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
+  return xaSetHas(
+    hn,
+    " import export extern-c export-c defstruct struct data type __xa_struct_meta __xa_data_meta __xa_type_meta __xa_newtype_meta __xa_mod_priv_meta "
   );
 }
 

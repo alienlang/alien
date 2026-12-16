@@ -2236,23 +2236,13 @@ func xaAirOptHInlineDirCallOkP(_ opstr: Any?, _ calleeName: Any?, _ valtbl: Any?
 private func xaAirOptHInlineO2RtP(_ rtName: Any?, _ dataKinds: Any?) -> Any? {
     return (dataKinds["rt-ok"] != nil &&
         dataKinds["mv-rt"] != nil &&
-        (rtName == "rt_b_len" ||
-            rtName == "rt_b_string_length" ||
-            rtName == "rt_b_vec_len" ||
-            rtName == "rt_b_i64_vec_len" ||
-            rtName == "rt_b_i32_vec_len" ||
-            rtName == "rt_b_u8_vec_len" ||
-            rtName == "rt_b_f64_vec_len" ||
-            rtName == "rt_b_f32_vec_len" ||
-            rtName == "rt_b_bytes_find_byte" ||
-            rtName == "rt_b_bytes_find_byte_in" ||
-            rtName == "rt_b_bytes_skip_ws" ||
-            rtName == "rt_b_bytes_find_json_special" ||
-            rtName == "rt_b_bytes_byte" ||
-            rtName == "rt_b_bytes_scan_atom" ||
-            rtName == "rt_b_char_code_at" ||
-            rtName == "rt_b_string_eq_at" ||
-            rtName == "rt_b_string_find"))
+        stringp(rtName) &&
+        Int64(rtName.count) >= 8 &&
+        (stringEqAt(rtName, 0, "rt_b_")) != nil &&
+        (xaSetHas(
+            rtName,
+            " rt_b_len rt_b_string_length rt_b_vec_len rt_b_i64_vec_len rt_b_i32_vec_len rt_b_u8_vec_len rt_b_f64_vec_len rt_b_f32_vec_len rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_skip_ws rt_b_bytes_find_json_special rt_b_bytes_byte rt_b_bytes_scan_atom rt_b_char_code_at rt_b_string_eq_at rt_b_string_find "
+        )) != nil)
 }
 
 /// True when a `call.rt` is to a whitelisted leaf runtime safe to clone in an inline (no `unique`/`ret-guard`/

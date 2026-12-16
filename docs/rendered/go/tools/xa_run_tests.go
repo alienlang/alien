@@ -3333,6 +3333,14 @@ func xrtMtMlJobs(cfg any) any {
 			180,
 		),
 		xrtCmdJob(
+			"leaf-cabi-r3w-shared-join",
+			"",
+			xrtAlnScript(repo, "tests/multi_target/leaf_cabi_r3w_shared_join_test.aln", nil),
+			env,
+			wd,
+			180,
+		),
+		xrtCmdJob(
 			"export-c-zerocopy-cstr",
 			"",
 			xrtAlnScript(repo, "tests/multi_target/export_c_zerocopy_cstr_test.aln", nil),

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 257 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 259 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_opt_kb_two64/0, xa_air_opt_kb_two63/0, xa_air_opt_kb_pow2/1, xa_air_opt_kb_wrap/1, xa_air_opt_kb_u64/1, xa_air_opt_kb_word_p/1, xa_air_opt_kb_bits_slow/3, xa_air_opt_kb_and/2, xa_air_opt_kb_or/2, xa_air_opt_kb_not/1, xa_air_opt_kb_sub_p/2, xa_air_opt_kb_shl/2, xa_air_opt_kb_sar/2, xa_air_opt_kb_shr/2, xa_air_opt_kb_cover/1, xa_air_opt_kb_cover_loop/2, xa_air_opt_kb_tz/1, xa_air_opt_kb_tz_loop/2, xa_air_opt_kb_high_mask/1, xa_air_opt_kb_shcount/1, xa_air_opt_kb_imm32_p/1, xa_air_opt_kb_src/1, xa_air_opt_kb_m/1, xa_air_opt_kb_lo/1, xa_air_opt_kb_hi/1, xa_air_opt_kb_const/1, xa_air_opt_kb_k/1, xa_air_opt_kb_mk/5, xa_air_opt_kb_bf/2, xa_air_opt_kb_lo2/2, xa_air_opt_kb_hi2/2, xa_air_opt_kb_join/2, xa_air_opt_kb_opnd/2, xa_air_opt_kb_opnd_bf/2, xa_air_opt_kb_word/3, xa_air_opt_kb_and_c/2, xa_air_opt_kb_and_vv/2, xa_air_opt_kb_shl_c/2, xa_air_opt_kb_sar_c/2, xa_air_opt_kb_shr_c/2, xa_air_opt_kb_shift_var/2, xa_air_opt_kb_rng_addsub/3, xa_air_opt_kb_rng_mul/2, xa_air_opt_kb_arith/3, xa_air_opt_kb_orxor/3, xa_air_opt_kb_binop/4, xa_air_opt_kb_width/1, xa_air_opt_kb_ext/3, xa_air_opt_kb_load/3, xa_air_opt_kb_hconst/1, xa_air_opt_kb_xfer_ex/7, xa_air_opt_kb_xfer/6, xa_air_opt_kb_cmp_lt/3, xa_air_opt_kb_cmp_ult/3, xa_air_opt_kb_cmp_eq/2, xa_air_opt_kb_cmp/3, xa_air_opt_kb_attr_int/2, xa_air_opt_kb_mark_refs/3, xa_air_opt_kb_int_op_p/1, xa_air_opt_kb_const_form_p/2, xa_air_opt_kb_link_src/2, xa_air_opt_kb_cand_p/4, xa_air_opt_kb_step_l/9, xa_air_opt_kb_step_h/9, xa_air_opt_kb_insts/11, xa_air_opt_kb_arg_avs/5, xa_air_opt_kb_edge/7, xa_air_opt_kb_edges_all/7, xa_air_opt_kb_edges/8, xa_air_opt_kb_any_top_p/1, xa_air_opt_kb_join_heads/2, xa_air_opt_kb_param_rng/1, xa_air_opt_kb_params/3, xa_air_opt_kb_back_args/5, xa_air_opt_kb_spec_insts/5, xa_air_opt_kb_spec_scan/4, xa_air_opt_kb_back/5, xa_air_opt_kb_walk/13, xa_air_opt_kb_count_insts/5, xa_air_opt_kb_count/5, xa_air_opt_kb_sweep_insts/4, xa_air_opt_kb_sweep/5, xa_air_opt_kb_link_cost/2, xa_air_opt_kb_old_cost/4, xa_air_opt_kb_plan/3, xa_air_opt_kb_emit/6, xa_air_opt_kb_rw_int/6, xa_air_opt_kb_rw_insts/7, xa_air_opt_kb_rw_blks/7, xa_air_opt_kb_link_shape_p/2, xa_air_opt_kb_def_of/3, xa_air_opt_kb_near_ins/3, xa_air_opt_kb_chain_p/3, xa_air_opt_kb_const_len_load_p/3, xa_air_opt_kb_range_op_p/1, xa_air_opt_kb_near_def/4, xa_air_opt_kb_near_av/5, xa_air_opt_kb_near_args/6, xa_air_opt_kb_tag_test_p/3, xa_air_opt_kb_def_av/3, xa_air_opt_kb_cmp_decided_p/5, xa_air_opt_kb_cmp_op_p/2, xa_air_opt_kb_scan_insts/6, xa_air_opt_kb_scan/5, xa_air_opt_kb_apply/6, xa_air_opt_kb_fn/1, xa_air_opt_l_xor64/2, xa_air_opt_l_eval_bin64/3, xa_air_opt_l_sr_record_bit_def/8, xa_air_opt_l_match_bit_reassoc/7, xa_air_opt_l_match_ctz_bit/5, xa_air_opt_ci64_blk_pfx/4, xa_air_opt_l_cse_imm64_fn/1, xa_air_opt_us_params_facts_p/1, xa_air_opt_l_unswitch_fn/1, xa_air_opt_kb_f64_two_bits/0, xa_air_opt_kb_f64_p52/0, xa_air_opt_kb_f64_fields/1, xa_air_opt_kb_f64_of_bits/1, xa_air_opt_kb_f64_recip_pow2/1, xa_air_opt_kb_f64_result/1, xa_air_opt_kb_f64_bin/3, xa_air_opt_kb_f64_sqrt/1, xa_air_opt_kb_f64_cmp/3, xa_air_opt_kb_f64_opnd/2, xa_air_opt_kb_f64_const_of/2, xa_air_opt_kb_f64_op_p/1, xa_air_opt_kb_f64_scan_insts/5, xa_air_opt_kb_f64_scan/5, xa_air_opt_kb_f64_const_inst/3, xa_air_opt_kb_f64_rw_bin/10, xa_air_opt_kb_f64_rw/6, xa_air_opt_kb_f64_rw_insts/9, xa_air_opt_kb_f64_cc_p/4, xa_air_opt_kb_f64_rw_blks/7, xa_air_opt_kb_f64_fn/1, xa_air_opt_kb_sp_key/1, xa_air_opt_kb_sp_km/1, xa_air_opt_kb_sp_put/3, xa_air_opt_kb_sp_take/3, xa_air_opt_kb_sp_add/7, xa_air_opt_kb_sp_mem_p/2, xa_air_opt_kb_sp_refs/2, xa_air_opt_kb_sp_refs1/2, xa_air_opt_kb_sp_succs/1, xa_air_opt_kb_sp_inst_refs/2, xa_air_opt_kb_sp_add_preds/3, xa_air_opt_kb_sp_cfg_add/3, xa_air_opt_kb_sp_new_blks/3, xa_air_opt_kb_sp_cfg/1, xa_air_opt_kb_sp_push/3, xa_air_opt_kb_sp_walk/7, xa_air_opt_kb_sp_dom_p/3, xa_air_opt_kb_sp_find_loop/5, xa_air_opt_kb_sp_find/5, xa_air_opt_kb_sp_opt_struct/1, xa_air_opt_kb_sp_call/6, xa_air_opt_kb_sp_call_done/4, xa_air_opt_kb_sp_narrow/4, xa_air_opt_kb_sp_shape/2, xa_air_opt_kb_sp_guard/4, xa_air_opt_l_cold_sink_fn/1, xa_air_opt_kb_lo32_fn/1]).
 
@@ -1150,7 +1150,76 @@ xa_air_opt_kb_cond_ref(CondOp, AvM, Valtbl, Blocks) ->
             end
     end.
 
-%% Evaluate one `l.select` arm `arm-op` under refined `x -> x-ref`, looking through `l.add`/`l.sub` of imm and 1 nested `l.select`.
+%% True when `y` is `(l.and (l.shl z 3) (* m 8))` and `x` is `(l.and z m)` with `0 < m <= 2^50`, proving `y == x << 3`.
+% local
+xa_air_opt_kb_shl3_alias_p(Y, X, Valtbl, Blocks) ->
+    Dx = xa_air_opt_kb_def_of([var, X], Valtbl, Blocks),
+    Dy = xa_air_opt_kb_def_of([var, Y], Valtbl, Blocks),
+    case (not ((is_list(Dx) andalso Dx =/= []) andalso
+        (is_list(Dy) andalso Dy =/= []) andalso
+        (al_car(Dx) =:= "l.and") andalso
+        (al_car(Dy) =:= "l.and"))) of
+        true -> nil;
+        false ->
+            Ax = xa_air_inst_args(al_cdr(Dx)),
+            Ay = xa_air_inst_args(al_cdr(Dy)),
+            Zx = case (xa_list_len(Ax) =:= 2) of
+                true -> al_nth(0, Ax);
+                false -> nil
+            end,
+            Mx = case (xa_list_len(Ax) =:= 2) of
+                true -> al_nth(1, Ax);
+                false -> nil
+            end,
+            Sy = case (xa_list_len(Ay) =:= 2) of
+                true -> al_nth(0, Ay);
+                false -> nil
+            end,
+            My = case (xa_list_len(Ay) =:= 2) of
+                true -> al_nth(1, Ay);
+                false -> nil
+            end,
+            Ds = case ((not (Sy =:= nil orelse Sy =:= [])) andalso (xa_air_v_op_tag(Sy) =:= var)) of
+                true -> xa_air_opt_kb_def_of(Sy, Valtbl, Blocks);
+                false -> nil
+            end,
+            As = case ((is_list(Ds) andalso Ds =/= []) andalso (al_car(Ds) =:= "l.shl")) of
+                true -> xa_air_inst_args(al_cdr(Ds));
+                false -> nil
+            end,
+            ((not (As =:= nil orelse As =:= [])) andalso
+                (xa_list_len(As) =:= 2) andalso
+                (al_nth(0, As) =:= Zx) andalso
+                (al_nth(1, As) =:= ['imm-i', 3]) andalso
+                (xa_air_v_op_tag(Mx) =:= 'imm-i') andalso
+                (xa_air_v_op_tag(My) =:= 'imm-i') andalso
+                is_number(xa_air_v_op_arg1(Mx)) andalso
+                (not is_float(xa_air_v_op_arg1(Mx))) andalso
+                (xa_air_v_op_arg1(Mx) > 0) andalso
+                (xa_air_v_op_arg1(Mx) =< 1125899906842624) andalso
+                (xa_air_v_op_arg1(My) =:= (xa_air_v_op_arg1(Mx) * 8)))
+    end.
+
+%% Non-recursive 1-step unwrapper for `xa-air-opt-kb-sel-arm` (keeps Stage-0 tail-rec discipline across `l.fix.word`/`l.shl`/`l.add`).
+% local
+% -spec xa_air_opt_kb_sel_leaf(any(), any(), any(), any(), any(), any(), any(), integer()) -> any().
+xa_air_opt_kb_sel_leaf(ArmOp, X, XRef, AvM, FoldM, Valtbl, Blocks, Depth) ->
+    case (XRef =:= empty) of
+        true -> empty;
+        false -> case (not (xa_air_v_op_tag(ArmOp) =:= var)) of
+            true -> xa_air_opt_kb_word(ArmOp, AvM, Valtbl);
+            false -> case (xa_air_v_op_arg1(ArmOp) =:= X) of
+                true -> XRef;
+                false -> case al_truthy(xa_air_opt_kb_shl3_alias_p(xa_air_v_op_arg1(ArmOp), X, Valtbl, Blocks)) of
+                    true -> xa_air_opt_kb_shl_c(XRef, 3);
+                    false -> xa_air_opt_kb_sel_arm(ArmOp, X, XRef, AvM, FoldM, Valtbl, Blocks, Depth)
+                end
+            end
+        end
+    end.
+
+%% Evaluate one `l.select` arm `arm-op` under refined `x -> x-ref`, looking through `l.fix.word`, `l.val.bits`, `l.shl`,
+%% `l.add`/`l.sub` of imm, shifted-mask aliases, and nested `l.select` up to `depth`.
 % local
 % -spec xa_air_opt_kb_sel_arm(any(), any(), any(), any(), any(), any(), any(), integer()) -> any().
 xa_air_opt_kb_sel_arm(ArmOp, X, XRef, AvM, FoldM, Valtbl, Blocks, Depth) ->
@@ -1160,32 +1229,67 @@ xa_air_opt_kb_sel_arm(ArmOp, X, XRef, AvM, FoldM, Valtbl, Blocks, Depth) ->
             true -> xa_air_opt_kb_word(ArmOp, AvM, Valtbl);
             false -> case (xa_air_v_op_arg1(ArmOp) =:= X) of
                 true -> XRef;
-                false -> Yd = xa_air_opt_kb_def_of(ArmOp, Valtbl, Blocks),
-                Aty = al_str(xa_air_v_val_type(xa_air_v_op_arg1(ArmOp), Valtbl)),
-                case (Yd =:= nil orelse Yd =:= []) of
-                    true -> xa_air_opt_kb_word(ArmOp, AvM, Valtbl);
-                    false ->
-                        Yop = al_car(Yd),
-                        Yas = xa_air_inst_args(al_cdr(Yd)),
-                        case ((Aty =:= "i64") andalso
-                            ((Yop =:= "l.add") orelse (Yop =:= "l.sub")) andalso
-                            (xa_list_len(Yas) =:= 2) andalso
-                            (((xa_air_v_op_tag(al_nth(0, Yas)) =:= var) andalso
-                                    (xa_air_v_op_arg1(al_nth(0, Yas)) =:= X) andalso
-                                    (xa_air_v_op_tag(al_nth(1, Yas)) =:= 'imm-i')) orelse
-                                ((Yop =:= "l.add") andalso
-                                    (xa_air_v_op_tag(al_nth(1, Yas)) =:= var) andalso
-                                    (xa_air_v_op_arg1(al_nth(1, Yas)) =:= X) andalso
-                                    (xa_air_v_op_tag(al_nth(0, Yas)) =:= 'imm-i')))) of
-                            true -> xa_air_opt_kb_binop(Yop, al_nth(0, Yas), al_nth(1, Yas), al_put(AvM, X, XRef));
-                            false -> case ((Depth > 0) andalso
-                                ((Aty =:= "i64") orelse (Aty =:= "val")) andalso
-                                (Yop =:= "l.select") andalso
-                                (xa_list_len(Yas) =:= 3)) of
-                                true -> xa_air_opt_kb_sel_refine(Yas, al_put(AvM, X, XRef), FoldM, Valtbl, Blocks, al_wrap((Depth - 1)));
-                                false -> xa_air_opt_kb_word(ArmOp, AvM, Valtbl)
+                false -> case al_truthy(xa_air_opt_kb_shl3_alias_p(xa_air_v_op_arg1(ArmOp), X, Valtbl, Blocks)) of
+                    true -> xa_air_opt_kb_shl_c(XRef, 3);
+                    false -> Yd = xa_air_opt_kb_def_of(ArmOp, Valtbl, Blocks),
+                    Aty = al_str(xa_air_v_val_type(xa_air_v_op_arg1(ArmOp), Valtbl)),
+                    case (Yd =:= nil orelse Yd =:= []) of
+                        true -> xa_air_opt_kb_word(ArmOp, AvM, Valtbl);
+                        false ->
+                            Yop = al_car(Yd),
+                            Yas = xa_air_inst_args(al_cdr(Yd)),
+                            case ((Depth > 0) andalso (Yop =:= "l.fix.word") andalso (xa_list_len(Yas) =:= 1)) of
+                                true -> A0 = xa_air_opt_kb_sel_leaf(al_nth(0, Yas), X, XRef, AvM, FoldM, Valtbl, Blocks, al_wrap((Depth - 1))),
+                                case ((A0 =:= nil orelse A0 =:= []) orelse (A0 =:= empty)) of
+                                    true -> A0;
+                                    false -> xa_air_opt_kb_and_c(A0, -8)
+                                end;
+                                false -> case ((Depth > 0) andalso (Yop =:= "l.val.bits") andalso (xa_list_len(Yas) =:= 1)) of
+                                    true -> xa_air_opt_kb_sel_arm(al_nth(0, Yas), X, XRef, AvM, FoldM, Valtbl, Blocks, al_wrap((Depth - 1)));
+                                    false -> case ((Depth > 0) andalso
+                                        (Aty =:= "i64") andalso
+                                        (Yop =:= "l.shl") andalso
+                                        (xa_list_len(Yas) =:= 2) andalso
+                                        (xa_air_v_op_tag(al_nth(1, Yas)) =:= 'imm-i') andalso
+                                        is_number(xa_air_v_op_arg1(al_nth(1, Yas))) andalso
+                                        (not is_float(xa_air_v_op_arg1(al_nth(1, Yas)))) andalso
+                                        (xa_air_v_op_arg1(al_nth(1, Yas)) >= 0) andalso
+                                        (xa_air_v_op_arg1(al_nth(1, Yas)) =< 3)) of
+                                        true -> A0_1 = xa_air_opt_kb_sel_leaf(al_nth(0, Yas), X, XRef, AvM, FoldM, Valtbl, Blocks, al_wrap((Depth - 1))),
+                                        case ((A0_1 =:= nil orelse A0_1 =:= []) orelse (A0_1 =:= empty)) of
+                                            true -> A0_1;
+                                            false -> xa_air_opt_kb_shl_c(A0_1, xa_air_v_op_arg1(al_nth(1, Yas)))
+                                        end;
+                                        false -> case ((Depth > 0) andalso
+                                            (Aty =:= "i64") andalso
+                                            ((Yop =:= "l.add") orelse (Yop =:= "l.sub")) andalso
+                                            (xa_list_len(Yas) =:= 2) andalso
+                                            ((xa_air_v_op_tag(al_nth(1, Yas)) =:= 'imm-i') orelse
+                                                ((Yop =:= "l.add") andalso (xa_air_v_op_tag(al_nth(0, Yas)) =:= 'imm-i')))) of
+                                            true -> V0 = case (xa_air_v_op_tag(al_nth(1, Yas)) =:= 'imm-i') of
+                                                true -> al_nth(0, Yas);
+                                                false -> al_nth(1, Yas)
+                                            end,
+                                            A0_2 = xa_air_opt_kb_sel_leaf(V0, X, XRef, AvM, FoldM, Valtbl, Blocks, al_wrap((Depth - 1))),
+                                            Am1 = case ((xa_air_v_op_tag(V0) =:= var) andalso
+                                                (not (A0_2 =:= nil orelse A0_2 =:= [])) andalso
+                                                (not (A0_2 =:= empty))) of
+                                                true -> al_put(AvM, xa_air_v_op_arg1(V0), A0_2);
+                                                false -> al_put(AvM, X, XRef)
+                                            end,
+                                            xa_air_opt_kb_binop(Yop, al_nth(0, Yas), al_nth(1, Yas), Am1);
+                                            false -> case ((Depth > 0) andalso
+                                                ((Aty =:= "i64") orelse (Aty =:= "val")) andalso
+                                                (Yop =:= "l.select") andalso
+                                                (xa_list_len(Yas) =:= 3)) of
+                                                true -> xa_air_opt_kb_sel_refine(Yas, al_put(AvM, X, XRef), FoldM, Valtbl, Blocks, al_wrap((Depth - 1)));
+                                                false -> xa_air_opt_kb_word(ArmOp, AvM, Valtbl)
+                                            end
+                                        end
+                                    end
+                                end
                             end
-                        end
+                    end
                 end
             end
         end
@@ -1286,7 +1390,7 @@ xa_air_opt_kb_xfer_ex(Opstr, Args, AvM, FoldM, SlenM, Valtbl, Blocks) ->
                                             true -> Rtn = xa_air_v_callee_name(Args),
                                             case (Rtn =:= "rt_b_i32_vec_ref") of
                                                 true -> xa_air_opt_kb_mk(nil, 0, -8, -17179869184, 17179869176);
-                                                false -> case (Rtn =:= "rt_b_u8_vec_ref") of
+                                                false -> case ((Rtn =:= "rt_b_u8_vec_ref") orelse (Rtn =:= "rt_ffi_read_u8")) of
                                                     true -> xa_air_opt_kb_mk(nil, 0, 2040, 0, 2040);
                                                     false -> nil
                                                 end
@@ -1303,7 +1407,7 @@ xa_air_opt_kb_xfer_ex(Opstr, Args, AvM, FoldM, SlenM, Valtbl, Blocks) ->
                                                     true -> xa_air_opt_kb_word(al_nth(1, Args), AvM, Valtbl);
                                                     false -> case (Cv =:= '$alien:sym:false') of
                                                         true -> xa_air_opt_kb_word(al_nth(2, Args), AvM, Valtbl);
-                                                        false -> xa_air_opt_kb_sel_refine(Args, AvM, FoldM, Valtbl, Blocks, 1)
+                                                        false -> xa_air_opt_kb_sel_refine(Args, AvM, FoldM, Valtbl, Blocks, 5)
                                                     end
                                                 end;
                                                 false -> nil
@@ -2746,24 +2850,38 @@ xa_air_opt_kb_cmp_decided_p(Opstr, Insts, I, Valtbl, Blocks) ->
                                     #{}
                                 )
                         end,
-                        case ((not (Av =:= nil orelse Av =:= [])) andalso
-                            (not al_null(case al_truthy(ImmB) of
-                                true -> xa_air_opt_kb_cmp(Opstr, Av, K);
-                                false -> xa_air_opt_kb_cmp(Opstr, K, Av)
-                            end))) of
+                        U8k = case (Opstr =:= "l.ule") of
+                            true ->
+                                case al_truthy(ImmB) of
+                                    true ->
+                                        ((not (V =:= nil orelse V =:= [])) andalso
+                                            ((xa_air_v_op_arg1(B) =:= 2040) orelse (xa_air_v_op_arg1(B) =:= 255)));
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end,
+                        case U8k of
                             AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                             _ ->
-                                case (not (V =:= nil orelse V =:= [])) of
-                                    true ->
-                                        case (xa_air_v_op_tag(V) =:= var) of
+                                case ((not (Av =:= nil orelse Av =:= [])) andalso
+                                    (not al_null(case al_truthy(ImmB) of
+                                        true -> xa_air_opt_kb_cmp(Opstr, Av, K);
+                                        false -> xa_air_opt_kb_cmp(Opstr, K, Av)
+                                    end))) of
+                                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                    _ ->
+                                        case (not (V =:= nil orelse V =:= [])) of
                                             true ->
-                                                begin
-                                                    Sd = xa_air_opt_kb_def_of(V, Valtbl, Blocks),
-                                                    ((is_list(Sd) andalso Sd =/= []) andalso (al_car(Sd) =:= "l.select"))
+                                                case (xa_air_v_op_tag(V) =:= var) of
+                                                    true ->
+                                                        begin
+                                                            Sd = xa_air_opt_kb_def_of(V, Valtbl, Blocks),
+                                                            ((is_list(Sd) andalso Sd =/= []) andalso (al_car(Sd) =:= "l.select"))
+                                                        end;
+                                                    false -> nil
                                                 end;
                                             false -> nil
-                                        end;
-                                    false -> nil
+                                        end
                                 end
                         end
                     end;
@@ -6309,26 +6427,10 @@ xa_air_lo32_mark_vars(Stk, M) ->
 %% True when single-dst `op` is pure and side-effect-free so an unused def can be skipped during backward `need64`.
 % local
 xa_air_lo32_pure_op_p(Op) ->
-    ((Op =:= "l.add") orelse
-        (Op =:= "l.sub") orelse
-        (Op =:= "l.mul") orelse
-        (Op =:= "l.and") orelse
-        (Op =:= "l.or") orelse
-        (Op =:= "l.xor") orelse
-        (Op =:= "l.shl") orelse
-        (Op =:= "l.shr") orelse
-        (Op =:= "l.sar") orelse
-        (Op =:= "l.rotr32") orelse
-        (Op =:= "l.copy") orelse
-        (Op =:= "l.select") orelse
-        (Op =:= "l.zext") orelse
-        (Op =:= "l.sext") orelse
-        (Op =:= "l.trunc") orelse
-        (Op =:= "l.not") orelse
-        (Op =:= "l.neg") orelse
-        (Op =:= "l.popcnt") orelse
-        (Op =:= "l.ctz") orelse
-        (Op =:= "l.clz")).
+    xa_set_has(
+        Op,
+        " l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.rotr32 l.copy l.select l.zext l.sext l.trunc l.not l.neg l.popcnt l.ctz l.clz "
+    ).
 
 %% Mark all operands of `ins` in `used-m` and only those whose high 32 bits may be observed in `need64`.
 % local

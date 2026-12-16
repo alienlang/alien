@@ -26,129 +26,15 @@ xa_be_a64_rt_variadic_p(RtName) ->
 %% Whitelist runtime helpers proven not to allocate or trigger GC so call.rt sites need no safepoint.
 % -spec xa_be_a64_rt_nogc_p(string()) -> boolean().
 xa_be_a64_rt_nogc_p(RtName) ->
-    case (al_truthy(xa_word_rt_nogc_p(RtName)) orelse al_truthy(xa_air_ffi_nogc_p(RtName))) of
-        true -> true;
-        false ->
-            case al_len(RtName) of
-                6 -> (RtName =:= "rt_cmp");
-                7 -> ((RtName =:= "rt_b_eq") orelse
-                    (RtName =:= "rt_b_lt") orelse
-                    (RtName =:= "rt_b_gt") orelse
-                    (RtName =:= "rt_b_le") orelse
-                    (RtName =:= "rt_b_ge"));
-                8 -> ((RtName =:= "rt_b_not") orelse
-                    (RtName =:= "rt_cmp_i") orelse
-                    (RtName =:= "rt_b_len") orelse
-                    (RtName =:= "rt_b_nth"));
-                9 -> ((RtName =:= "rt_b_fxor") orelse
-                    (RtName =:= "rt_b_null") orelse
-                    (RtName =:= "rt_b_vecp") orelse
-                    (RtName =:= "rt_b_mapp") orelse
-                    (RtName =:= "rt_b_pidp") orelse
-                    (RtName =:= "rt_b_f64p"));
-                10 -> ((RtName =:= "rt_b_fx_lt") orelse
-                    (RtName =:= "rt_b_fx_gt") orelse
-                    (RtName =:= "rt_b_fx_le") orelse
-                    (RtName =:= "rt_b_fx_ge") orelse
-                    (RtName =:= "rt_b_fx_eq") orelse
-                    (RtName =:= "rt_b_fxand") orelse
-                    (RtName =:= "rt_b_fxxor") orelse
-                    (RtName =:= "rt_b_fxshl") orelse
-                    (RtName =:= "rt_b_fxshr") orelse
-                    (RtName =:= "rt_b_pairp") orelse
-                    (RtName =:= "rt_b_equal") orelse
-                    (RtName =:= "rt_el_core"));
-                11 -> ((RtName =:= "rt_b_fx_add") orelse
-                    (RtName =:= "rt_b_fx_sub") orelse
-                    (RtName =:= "rt_b_fx_mul") orelse
-                    (RtName =:= "rt_b_fx_div") orelse
-                    (RtName =:= "rt_b_fx_mod") orelse
-                    (RtName =:= "rt_b_slicep") orelse
-                    (RtName =:= "rt_b_length") orelse
-                    (RtName =:= "rt_b_f64_lt") orelse
-                    (RtName =:= "rt_b_f64_gt") orelse
-                    (RtName =:= "rt_b_f64_eq") orelse
-                    (RtName =:= "rt_rem_slot") orelse
-                    (RtName =:= "rt_b_num_eq") orelse
-                    (RtName =:= "rt_f64_both"));
-                12 -> ((RtName =:= "rt_b_symbolp") orelse
-                    (RtName =:= "rt_b_stringp") orelse
-                    (RtName =:= "rt_b_numberp") orelse
-                    (RtName =:= "rt_b_futurep") orelse
-                    (RtName =:= "rt_b_u8_vecp") orelse
-                    (RtName =:= "rt_b_vec_len") orelse
-                    (RtName =:= "rt_b_map_len") orelse
-                    (RtName =:= "rt_slice_chk") orelse
-                    (RtName =:= "rt_b_map_has") orelse
-                    (RtName =:= "rt_b_map_get") orelse
-                    (RtName =:= "rt_f64_unbox") orelse
-                    (RtName =:= "rt_crc32c_hw"));
-                13 -> ((RtName =:= "rt_b_fx_sub_v") orelse
-                    (RtName =:= "rt_b_f64_vecp") orelse
-                    (RtName =:= "rt_b_i64_vecp") orelse
-                    (RtName =:= "rt_b_f32_vecp") orelse
-                    (RtName =:= "rt_b_i32_vecp") orelse
-                    (RtName =:= "rt_equal_bool") orelse
-                    (RtName =:= "rt_b_slice_eq") orelse
-                    (RtName =:= "rt_val_to_i64") orelse
-                    (RtName =:= "rt_ryu_ent_mv") orelse
-                    (RtName =:= "rt_ryu_format") orelse
-                    (RtName =:= "rt_err_u8_rng"));
-                14 -> ((RtName =:= "rt_b_functionp") orelse
-                    (RtName =:= "rt_b_slice_len") orelse
-                    (RtName =:= "rt_b_char_code") orelse
-                    (RtName =:= "rt_b_slice_ref") orelse
-                    (RtName =:= "rt_arena_enter") orelse
-                    (RtName =:= "rt_big_cmp_abs") orelse
-                    (RtName =:= "rt_err_i32_rng"));
-                15 -> ((RtName =:= "rt_b_u8_vec_len") orelse
-                    (RtName =:= "rt_b_u8_vec_ref") orelse
-                    (RtName =:= "rt_b_u8_vec_sum") orelse
-                    (RtName =:= "rt_str_range_eq") orelse
-                    (RtName =:= "rt_b_bytes_byte") orelse
-                    (RtName =:= "rt_b_unix_close"));
-                16 -> ((RtName =:= "rt_b_f64_vec_len") orelse
-                    (RtName =:= "rt_b_i64_vec_len") orelse
-                    (RtName =:= "rt_b_f32_vec_len") orelse
-                    (RtName =:= "rt_b_i32_vec_len") orelse
-                    (RtName =:= "rt_b_string_find") orelse
-                    (RtName =:= "rt_b_i32_vec_ref") orelse
-                    (RtName =:= "rt_b_u8_vec_find") orelse
-                    (RtName =:= "rt_b_map_get_raw") orelse
-                    (RtName =:= "rt_b_map_has_raw") orelse
-                    (RtName =:= "rt_arena_exit_mv") orelse
-                    (RtName =:= "rt_w1d_hash_seed"));
-                17 -> ((RtName =:= "rt_b_char_code_at") orelse
-                    (RtName =:= "rt_b_string_eq_at") orelse
-                    (RtName =:= "rt_b_bytes_u32_at") orelse
-                    (RtName =:= "rt_val_to_raw_i64") orelse
-                    (RtName =:= "rt_f64_from_i64_u") orelse
-                    (RtName =:= "rt_w1d_in_nursery") orelse
-                    (RtName =:= "rt_ffi_memcpy_raw"));
-                18 -> ((RtName =:= "rt_b_string_length") orelse
-                    (RtName =:= "rt_b_bytes_skip_ws") orelse
-                    (RtName =:= "rt_arena_unwind_to") orelse
-                    (RtName =:= "rt_b_recv_deadline") orelse
-                    (RtName =:= "rt_b_f64_vec_sum_u") orelse
-                    (RtName =:= "rt_b_f64_vec_dot_u"));
-                19 -> ((RtName =:= "rt_b_recv_stash_put") orelse
-                    (RtName =:= "rt_b_shm_ring_close") orelse
-                    (RtName =:= "rt_w1d_vec_writable") orelse
-                    (RtName =:= "rt_b_map_get_id_sub"));
-                20 -> ((RtName =:= "rt_map_get_str_range") orelse
-                    (RtName =:= "rt_b_map_get_sym_raw") orelse
-                    (RtName =:= "rt_b_map_has_sym_raw") orelse
-                    (RtName =:= "rt_b_map_get_str_sub") orelse
-                    (RtName =:= "rt_b_bytes_find_byte") orelse
-                    (RtName =:= "rt_b_recv_stash_take") orelse
-                    (RtName =:= "rt_b_shm_ring_attach") orelse
-                    (RtName =:= "rt_sha1_blocks_shani"));
-                22 -> (RtName =:= "rt_sha256_blocks_shani");
-                24 -> (RtName =:= "rt_arena_unwind_to_depth");
-                25 -> (RtName =:= "rt_b_bytes_find_non_ascii");
-                28 -> (RtName =:= "rt_b_bytes_find_html_special");
-                _ -> nil
-            end
+    case (al_len(RtName) < 6) of
+        true -> nil;
+        false -> case (al_truthy(xa_word_rt_nogc_p(RtName)) orelse al_truthy(xa_air_ffi_nogc_p(RtName))) of
+            true -> true;
+            false -> xa_set_has(
+                RtName,
+                " rt_cmp rt_b_eq rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_not rt_cmp_i rt_b_len rt_b_nth rt_b_fxor rt_b_null rt_b_vecp rt_b_mapp rt_b_pidp rt_b_f64p rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_pairp rt_b_equal rt_el_core rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_slicep rt_b_length rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_rem_slot rt_b_num_eq rt_f64_both rt_b_symbolp rt_b_stringp rt_b_numberp rt_b_futurep rt_b_u8_vecp rt_b_vec_len rt_b_map_len rt_slice_chk rt_b_map_has rt_b_map_get rt_f64_unbox rt_crc32c_hw rt_b_fx_sub_v rt_b_f64_vecp rt_b_i64_vecp rt_b_f32_vecp rt_b_i32_vecp rt_equal_bool rt_b_slice_eq rt_val_to_i64 rt_ryu_ent_mv rt_ryu_format rt_err_u8_rng rt_b_functionp rt_b_slice_len rt_b_char_code rt_b_slice_ref rt_arena_enter rt_big_cmp_abs rt_err_i32_rng rt_b_u8_vec_len rt_b_u8_vec_ref rt_b_u8_vec_sum rt_str_range_eq rt_b_bytes_byte rt_b_unix_close rt_b_f64_vec_len rt_b_i64_vec_len rt_b_f32_vec_len rt_b_i32_vec_len rt_b_string_find rt_b_i32_vec_ref rt_b_u8_vec_find rt_b_map_get_raw rt_b_map_has_raw rt_arena_exit_mv rt_w1d_hash_seed rt_b_char_code_at rt_b_string_eq_at rt_b_bytes_u32_at rt_val_to_raw_i64 rt_f64_from_i64_u rt_w1d_in_nursery rt_ffi_memcpy_raw rt_b_string_length rt_b_bytes_skip_ws rt_arena_unwind_to rt_b_recv_deadline rt_b_f64_vec_sum_u rt_b_f64_vec_dot_u rt_b_recv_stash_put rt_b_shm_ring_close rt_w1d_vec_writable rt_b_map_get_id_sub rt_map_get_str_range rt_b_map_get_sym_raw rt_b_map_has_sym_raw rt_b_map_get_str_sub rt_b_bytes_find_byte rt_b_recv_stash_take rt_b_shm_ring_attach rt_sha1_blocks_shani rt_sha256_blocks_shani rt_arena_unwind_to_depth rt_b_bytes_find_non_ascii rt_b_bytes_find_html_special "
+            )
+        end
     end.
 
 %% Flat zero-allocation lookup table for all fixed-arity AArch64 runtime helpers (0..12 args; -1 if unknown).

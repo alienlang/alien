@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 182 fns, 0 structs | 25 effectful]
+// [Alien pure view (rust) | 183 fns, 0 structs | 25 effectful]
 // effects: sys-exec=3
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -2394,7 +2394,25 @@ fn xat_irvp_defs(forms: Val, names: Val, acc: Val) -> Val {
     }
 }
 
-/// Collect string literals inside S-expression worklist `todo` matching predicate `pred` into set map `acc`.
+/// Extract space-delimited tokens from flat `xa-set-has` table `s` matching `pred` into set map `acc`.
+// local
+fn xat_irvp_set_toks(s: Val, i: i64, n: i64, pred: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        let sp = string_find(s, " ", i);
+        let end = (if (sp < 0) { n } else { sp });
+        let tok = if (end > i) {
+            (&s[i..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        } else {
+            ""
+        };
+        let acc1 = (if ((tok.len() > 0) && al_truthy(&(pred(tok)))) { map_put(acc, tok, true) } else { acc });
+        xat_irvp_set_toks(s, al_wrap((end + 1)), n, pred, acc1)
+    }
+}
+
+/// Collect string literals (and `xa-set-has` flat-set tokens) inside S-expression worklist `todo` matching `pred` into `acc`.
 // local
 fn xat_irvp_strs(todo: Val, pred: Val, acc: Val) -> Val {
     if todo.is_none() {
@@ -2404,6 +2422,8 @@ fn xat_irvp_strs(todo: Val, pred: Val, acc: Val) -> Val {
         let r = tail(todo);
         if stringp(x) {
             xat_irvp_strs(r, pred, (if al_truthy(&(pred(x))) { map_put(acc, x, true) } else { acc }))
+        } else if (pairp(x) && al_eq(head(x), sym("xa-set-has")) && (xat_list_len(x) == 3) && stringp(nth(2, x))) {
+            xat_irvp_strs(r, pred, xat_irvp_set_toks(nth(2, x), 0, (nth(2, x)).len(), pred, acc))
         } else if pairp(x) {
             xat_irvp_strs(cons(head(x), cons(tail(x), r)), pred, acc)
         } else {
@@ -2740,7 +2760,7 @@ pub fn xat_phase0_irv_parity(root: Val) -> Val {
                 xat_irvp_read_defs(root, "src/xa_be_a64_abi.aln", vec!["xa-be-a64-rt-nogc-p"]),
                 append(
                     xat_irvp_read_defs(root, "src/xa_air.aln", vec!["xa-air-ffi-nogc-p"]),
-                    xat_irvp_read_defs(root, "src/xa_comp_word.aln", vec!["xa-word-rt-nogc-p", "xa-word-rt-fix-p", "xa-word-rt-bitop-p"])
+                    xat_irvp_read_defs(root, "src/xa_comp_word.aln", vec!["xa-word-rt-nogc-p", "xa-word-rt-zc-ffi-p", "xa-word-rt-fix-p", "xa-word-rt-bitop-p"])
                 )
             ), xat_irvp_rt_p, HashMap::new());
             let a64_irv = xat_irvp_strs(xat_irvp_read_defs(root, "tools/ir_verify/xa_irv_a64_csp.aln", vec!["xav-a64-csp-rt-nogc-names"]), xat_irvp_rt_p, HashMap::new());

@@ -4105,23 +4105,25 @@ func xaBeA64PostPeepLoop(xs any, lblM any, linM any, flagM any, callUseM any, si
 
 // True when `tgt` is a non-GC-walking immediate fatal exit trap (never scans `[x29, #-8]` or unwinds catch frames).
 func xaBeA64CompactExitTrapP(tgt any) any {
-	return (stringp(tgt) &&
-		(alEqual(tgt, "rt_prim_oob") ||
-			alEqual(tgt, "rt_prim_oob_val") ||
-			alEqual(tgt, "rt_div_zero") ||
-			alEqual(tgt, "rt_fx_ovf") ||
-			alEqual(tgt, "rt_err_i64raw_ovf") ||
-			alEqual(tgt, "rt_err_type") ||
-			alEqual(tgt, "rt_err_match_arity") ||
-			alEqual(tgt, "rt_err_match_fail") ||
-			alEqual(tgt, "rt_err_pair") ||
-			alEqual(tgt, "rt_err_not_num") ||
-			alEqual(tgt, "rt_err_i64_val") ||
-			alEqual(tgt, "rt_err_arity") ||
-			alEqual(tgt, "rt_sb_stack_err") ||
-			alEqual(tgt, "rt_sb_cap_err") ||
-			alEqual(tgt, "rt_sandbox_fuel_err") ||
-			alEqual(tgt, "rt_gc_oom")))
+	return alAnd(
+		stringp(tgt),
+		func() any {
+			return alAnd(
+				(alLen(tgt) >= 9),
+				func() any {
+					return alAnd(
+						stringEqAt(tgt, 0, "rt_"),
+						func() any {
+							return xaSetHas(
+								tgt,
+								" rt_prim_oob rt_prim_oob_val rt_div_zero rt_fx_ovf rt_err_i64raw_ovf rt_err_type rt_err_match_arity rt_err_match_fail rt_err_pair rt_err_not_num rt_err_i64_val rt_err_arity rt_sb_stack_err rt_sb_cap_err rt_sandbox_fuel_err rt_gc_oom ",
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Validate a spill-free `no-tc` + `noguard` AArch64 IR list for empty 16B GC-header compaction:

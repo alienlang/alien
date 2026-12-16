@@ -31,18 +31,16 @@ func xaBeLeafRwArg(_ ins: Any?, _ i: Any?) -> Any? {
     return nth(i, xaAirInstArgs(ins))
 }
 
-/// True when block bn has no parameters and exactly one incoming reference, from block pb slot k (calls `refs-to`,
-/// which avoids an `order` scan for 0 or 1 distinct predecessor block while still scanning that predecessor's
-/// terminator and matching edges, and scans `order` on multi-pred joins).
+/// True when block bn has no parameters and exactly one incoming reference, from block pb slot k: O(1) fast-reject
+/// via `pc[bn] == 1` and `preds[bn][pb]` so multi-pred blocks never invoke `refs-to`'s O(V) `order` scan; when
+/// `pc[bn] == 1`, scans only pb's terminator to verify slot k.
 func xaBeLeafRwSingleEntryP(_ ref: Any?, _ bn: Any?, _ pb: Any?, _ k: Any?) -> Any? {
-    let b = xaBeLeafRwBlk(ref, bn)
-    let rs = xaBeLeafRwRefsTo(ref, bn)
-    return (b != nil &&
-        xaBeLeafRbParams(b) == nil &&
-        pairp(rs) &&
-        rs.1 == nil &&
-        nth(0, rs.0) == pb &&
-        nth(1, rs.0) == k)
+    let pc = ref["pc"]
+    let b = (((pc.index(forKey: bn) != nil) && pc[bn] == 1) ? xaBeLeafRwBlk(ref, bn) : nil)
+    let pr = ((b != nil && xaBeLeafRbParams(b) == nil) ? ref["preds"] : nil)
+    let pm = ((pr != nil && (pr.index(forKey: bn) != nil)) ? pr[bn] : nil)
+    let rs = ((pm != nil && (pm.index(forKey: pb) != nil)) ? xaBeLeafRwRefsTo(ref, bn) : nil)
+    return (pairp(rs) && rs.1 == nil && nth(0, rs.0) == pb && nth(1, rs.0) == k)
 }
 
 /// Retype parameter pn to type ty in the function parameter list and in its defining block's parameter list.

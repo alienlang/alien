@@ -3267,25 +3267,35 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Zero-alloc pure non-reentrant string/bytes/len runtime leaves safe to clone inside `-O2` multi-value (`mv-rt`) callees.
 // local
 [[nodiscard]] AlVal xa_air_opt_h_inline_o2_rt_p(auto rt_name, auto data_kinds) {
-  return ((!(al_is_null(al_get(data_kinds, al_sym("rt-ok"))))) &&
-    (!(al_is_null(al_get(data_kinds, al_sym("mv-rt"))))) &&
-    (al_equal(rt_name, "rt_b_len") ||
-      al_equal(rt_name, "rt_b_string_length") ||
-      al_equal(rt_name, "rt_b_vec_len") ||
-      al_equal(rt_name, "rt_b_i64_vec_len") ||
-      al_equal(rt_name, "rt_b_i32_vec_len") ||
-      al_equal(rt_name, "rt_b_u8_vec_len") ||
-      al_equal(rt_name, "rt_b_f64_vec_len") ||
-      al_equal(rt_name, "rt_b_f32_vec_len") ||
-      al_equal(rt_name, "rt_b_bytes_find_byte") ||
-      al_equal(rt_name, "rt_b_bytes_find_byte_in") ||
-      al_equal(rt_name, "rt_b_bytes_skip_ws") ||
-      al_equal(rt_name, "rt_b_bytes_find_json_special") ||
-      al_equal(rt_name, "rt_b_bytes_byte") ||
-      al_equal(rt_name, "rt_b_bytes_scan_atom") ||
-      al_equal(rt_name, "rt_b_char_code_at") ||
-      al_equal(rt_name, "rt_b_string_eq_at") ||
-      al_equal(rt_name, "rt_b_string_find")));
+  return al_and(
+    (!(al_is_null(al_get(data_kinds, al_sym("rt-ok"))))),
+    [&]() -> AlVal {
+      return al_and(
+        (!(al_is_null(al_get(data_kinds, al_sym("mv-rt"))))),
+        [&]() -> AlVal {
+          return al_and(
+            al_is_str(rt_name),
+            [&]() -> AlVal {
+              return al_and(
+                (al_len(rt_name) >= int64_t{8}),
+                [&]() -> AlVal {
+                  return al_and(
+                    al_string_eq_at(rt_name, int64_t{0}, "rt_b_"),
+                    [&]() -> AlVal {
+                      return xa_set_has(
+                        rt_name,
+                        " rt_b_len rt_b_string_length rt_b_vec_len rt_b_i64_vec_len rt_b_i32_vec_len rt_b_u8_vec_len rt_b_f64_vec_len rt_b_f32_vec_len rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_skip_ws rt_b_bytes_find_json_special rt_b_bytes_byte rt_b_bytes_scan_atom rt_b_char_code_at rt_b_string_eq_at rt_b_string_find "
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
 }
 
 /// True when a `call.rt` is to a whitelisted leaf runtime safe to clone in an inline (no `unique`/`ret-guard`/

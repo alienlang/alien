@@ -2353,21 +2353,10 @@ func xaXaoT21VecHeadP(hs any) any {
 
 // Recognizes the five packed length-indexed vector heads in bare, unique `!`, and borrowed `&` spellings.
 func xaXaoT21LenvecHeadP(hs any) any {
-	return (alEqual(hs, "f64-vec") ||
-		alEqual(hs, "i64-vec") ||
-		alEqual(hs, "f32-vec") ||
-		alEqual(hs, "i32-vec") ||
-		alEqual(hs, "u8-vec") ||
-		alEqual(hs, "!f64-vec") ||
-		alEqual(hs, "!i64-vec") ||
-		alEqual(hs, "!f32-vec") ||
-		alEqual(hs, "!i32-vec") ||
-		alEqual(hs, "!u8-vec") ||
-		alEqual(hs, "&f64-vec") ||
-		alEqual(hs, "&i64-vec") ||
-		alEqual(hs, "&f32-vec") ||
-		alEqual(hs, "&i32-vec") ||
-		alEqual(hs, "&u8-vec"))
+	return xaSetHas(
+		hs,
+		" f64-vec i64-vec f32-vec i32-vec u8-vec !f64-vec !i64-vec !f32-vec !i32-vec !u8-vec &f64-vec &i64-vec &f32-vec &i32-vec &u8-vec ",
+	)
 }
 
 // Recognizes structural record type heads (bare, unique `!`, borrowed `&`).

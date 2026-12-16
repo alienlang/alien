@@ -937,21 +937,10 @@ def xa_uq_upd_target_idx(hn, argc):
     elif (al_equal(argc, 3) and al_equal(hn, "f64-vec-axpy")):
         return 2
     elif ((al_equal(argc, 3) and
-            (al_equal(hn, "put") or
-                al_equal(hn, "vec-set") or
-                al_equal(hn, "i64-vec-set") or
-                al_equal(hn, "f64-vec-set") or
-                al_equal(hn, "f32-vec-set") or
-                al_equal(hn, "i32-vec-set") or
-                al_equal(hn, "u8-vec-set") or
-                al_equal(hn, "u8-vec-set-u16") or
-                al_equal(hn, "u8-vec-set-u32") or
-                al_equal(hn, "u8-vec-set-u56") or
-                al_equal(hn, "u8-vec-copy-str") or
-                al_equal(hn, "map-put") or
-                al_equal(hn, "ffi-read-f64-vec-into!") or
-                al_equal(hn, "ffi-read-bytes-into!") or
-                al_equal(hn, "ffi-read-i32-vec-into!"))) or
+            al_truthy(xa_set_has(
+                hn,
+                " put vec-set i64-vec-set f64-vec-set f32-vec-set i32-vec-set u8-vec-set u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56 u8-vec-copy-str map-put ffi-read-f64-vec-into! ffi-read-bytes-into! ffi-read-i32-vec-into! "
+            ))) or
         (al_equal(argc, 4) and al_equal(hn, "u8-vec-fill")) or
         (al_equal(argc, 5) and al_equal(hn, "u8-vec-copy-str-2d")) or
         (al_equal(argc, 2) and (al_equal(hn, "map-del") or al_equal(hn, "del")))):

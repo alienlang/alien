@@ -2065,11 +2065,16 @@ def xa_air_opt_br_select_loop(fn, rem: int, any_chg):
 
 # Same-target and 1-const-diamond `br` -> `l.select` + `jump` if-conversion so `cmp + l.select` fuses to `cmovcc`/`csel`/`select`.
 def xa_air_opt_br_select_fn(fn):
-    r1 = xa_air_opt_br_select_loop(fn, 6, None)
+    r1 = xa_air_opt_br_select_loop(fn, 8, None)
     if (not al_truthy(head(r1))):
         return tail(r1)
     else:
-        return tail(xa_air_opt_br_select_loop(xa_air_opt_l_fn_core(tail(r1)), 2, None))
+        f2 = xa_air_opt_r12_unbox_fix_sel_fn(tail(r1))
+        r2 = xa_air_opt_br_select_loop(xa_air_opt_l_fn_core(f2), 2, None)
+        if al_truthy(head(r2)):
+            return xa_air_opt_r12_unbox_fix_sel_fn(tail(r2))
+        else:
+            return tail(r2)
 
 # Stage-0 predicate: true when `x` is a 61-bit signed fixnum safe for `fx*` operations.
 def xa_air_s3_fixnum_p(x):

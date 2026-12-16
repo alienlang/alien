@@ -1704,7 +1704,7 @@ def xa_air_opt_l_sr_binop_bits(insts: list[Any], i: int, n: int, valtbl, blocks,
         mr = xa_air_opt_l_match_sar3_add_ext(a0, def_m, valtbl, blocks)
         nins = xa_air_mk_inst(dsts, "l.add", [head(mr), [sym("imm-i"), tail(mr)]], facts, isrc, attrs)
         return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, map_put(def_m, d0, [sym("add-imm"), head(mr), tail(mr)]), subst, [map_put(fit61_m, d0, True), alloc_m, fstore1], tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, True), True)
-    elif (al_equal(opstr, "l.sar") and
+    elif ((al_equal(opstr, "l.sar") or al_equal(opstr, "l.shr")) and
         (not (cb is None)) and
         al_truthy(xa_air_l_fixnum_fits(tail(cb))) and
         (tail(cb) >= 1) and
@@ -1716,9 +1716,17 @@ def xa_air_opt_l_sr_binop_bits(insts: list[Any], i: int, n: int, valtbl, blocks,
                 (
                     (
                         (
-                            xa_air_opt_l_sar_sel_arm_p(nth(3, da0), d0, def_m, valtbl)
-                            if al_truthy(xa_air_opt_l_sar_sel_arm_p(nth(2, da0), d0, def_m, valtbl))
-                            else None
+                            (
+                                xa_air_opt_l_sar_sel_arm_p(nth(3, da0), d0, def_m, valtbl)
+                                if al_truthy(xa_air_opt_l_sar_sel_arm_p(nth(2, da0), d0, def_m, valtbl))
+                                else None
+                            )
+                            if al_equal(opstr, "l.sar")
+                            else (
+                                xa_air_opt_l_shr_sel_arm_p(nth(3, da0), def_m)
+                                if al_truthy(xa_air_opt_l_shr_sel_arm_p(nth(2, da0), def_m))
+                                else None
+                            )
                         )
                         if al_eq(head(da0), sym("select-i64"))
                         else None
@@ -1736,12 +1744,16 @@ def xa_air_opt_l_sr_binop_bits(insts: list[Any], i: int, n: int, valtbl, blocks,
         t1 = head(tr1)
         tr2 = xa_air_opt_fresh_var("_sr_ss_", tail(tr1), valtbl)
         t2 = head(tr2)
-        i1 = xa_air_mk_inst([[t1, "i64"]], "l.sar", [sa, [sym("imm-i"), k]], None, isrc, None)
-        i2 = xa_air_mk_inst([[t2, "i64"]], "l.sar", [sb, [sym("imm-i"), k]], None, isrc, None)
+        i1 = xa_air_mk_inst([[t1, "i64"]], opstr, [sa, [sym("imm-i"), k]], None, isrc, None)
+        i2 = xa_air_mk_inst([[t2, "i64"]], opstr, [sb, [sym("imm-i"), k]], None, isrc, None)
         i3 = xa_air_mk_inst(dsts, "l.select", [c_op, [sym("var"), t1], [sym("var"), t2]], facts, isrc, None)
         acc0 = (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None))
         nacc = cons(i3, cons(i2, cons(i1, acc0)))
-        nfit = (map_put(map_put(map_put(fit61_m, t1, True), t2, True), d0, True) if (k >= 3) else fit61_m)
+        nfit = (
+            map_put(map_put(map_put(fit61_m, t1, True), t2, True), d0, True)
+            if (k >= (3 if al_equal(opstr, "l.sar") else 4))
+            else fit61_m
+        )
         ndef = map_put(def_m, d0, [sym("select-i64"), c_op, [sym("var"), t1], [sym("var"), t2]])
         return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, ndef, subst, [nfit, alloc_m, fstore1], tail(tr2), nacc, True)
     elif (not (xa_air_opt_r2_match_mul_reassoc(opstr, a0, a1, ca, cb, def_m, attrs) is None)):

@@ -2677,11 +2677,17 @@ private fun xaAirOptBrSelectLoop(fn: Any?, rem: Long, anyChg: Any?): Any? {
 
 // Same-target and 1-const-diamond `br` -> `l.select` + `jump` if-conversion so `cmp + l.select` fuses to `cmovcc`/`csel`/`select`.
 fun xaAirOptBrSelectFn(fn: Any?): Any? {
-    val r1 = xaAirOptBrSelectLoop(fn, 6L, null)
+    val r1 = xaAirOptBrSelectLoop(fn, 8L, null)
     if (!(r1.first != null)) {
         return r1.second
     } else {
-        return (xaAirOptBrSelectLoop(xaAirOptLFnCore(r1.second), 2L, null)).second
+        val f2 = xaAirOptR12UnboxFixSelFn(r1.second)
+        val r2 = xaAirOptBrSelectLoop(xaAirOptLFnCore(f2), 2L, null)
+        if (r2.first != null) {
+            return xaAirOptR12UnboxFixSelFn(r2.second)
+        } else {
+            return r2.second
+        }
     }
 }
 

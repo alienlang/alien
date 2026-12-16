@@ -691,19 +691,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Return true when `ty` is in the closed atomic FFI parameter type subset (excludes `void` and `c-fn`).
 [[nodiscard]] AlVal xa_ffi_atomic_param_type_valid_p(auto ty) {
-  return (al_is_str(ty) &&
-    (al_equal(ty, "i64") ||
-      al_equal(ty, "u64") ||
-      al_equal(ty, "i32") ||
-      al_equal(ty, "u32") ||
-      al_equal(ty, "f64") ||
-      al_equal(ty, "f32") ||
-      al_equal(ty, "bool") ||
-      al_equal(ty, "c-ptr") ||
-      al_equal(ty, "c-str") ||
-      al_equal(ty, "c-bytes") ||
-      al_equal(ty, "c-bytes-view") ||
-      al_equal(ty, "c-mut-bytes")));
+  return xa_set_has(
+    ty,
+    " i64 u64 i32 u32 f64 f32 bool c-ptr c-str c-bytes c-bytes-view c-mut-bytes "
+  );
 }
 
 /// Return true when `ty` is in the closed FFI return type subset (excludes `c-str` and `c-fn`).

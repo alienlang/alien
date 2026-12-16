@@ -3034,7 +3034,17 @@ def xa_air_opt_lv_try_u8_mred(fn, fx, lp, iv):
         dk = xa_air_opt_loop_disp(lp, fx, {})
         am = dk[2]
         pr = xa_air_opt_lv_pre_range(lp, iv, fx, dk, 16)
-        b0 = (None if (pr is None) else xa_air_opt_loop_b0(iv, dk, pr[4], fx))
+        lim_c = (None if (pr is None) else xa_air_opt_loop_imm(pr[2]))
+        leaf_skip = (
+            (
+                xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "ffi-lib")
+                if (lim_c <= (16384 if al_truthy(iv[2]) else 2048))
+                else None
+            )
+            if numberp(lim_c)
+            else None
+        )
+        b0 = (None if ((pr is None) or al_truthy(leaf_skip)) else xa_air_opt_loop_b0(iv, dk, pr[4], fx))
         lm1 = (
             None
             if (b0 is None)

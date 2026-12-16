@@ -1779,12 +1779,30 @@ export function xaBeLeafIvBase(st: unknown, k: unknown): unknown {
 /** AV of SSA variable name nm under refinement map env (zero-alloc fast path avoiding `(list 'var nm)`). */
 // local
 function xaBeLeafIvVarAvEnv(st: unknown, env: unknown, nm: unknown): unknown {
-  const k = xaBeLeafIvCkey((st.get("cfg") ?? null), nm);
+  const cfg = (st.get("cfg") ?? null);
+  const k = xaBeLeafIvCkey(cfg, nm);
   const b = xaBeLeafIvBase(st, k);
-  if ((al_truthy(env) && env.has(k))) {
-    return xaBeLeafIvMeet(b, (env.get(k) ?? null));
+  const r0 = ((al_truthy(env) && env.has(k)) ? xaBeLeafIvMeet(b, (env.get(k) ?? null)) : b);
+  const ins = ((al_truthy(env) && (!(al_eq(r0, sym("bot"))))) ? xaBeLeafIvDef(cfg, nm) : null);
+  const as = ((al_truthy(ins) && al_equal(al_str(xaAirInstOp(ins)), "l.shl")) ? xaAirInstArgs(ins) : null);
+  if ((pairp(as) &&
+    pairp(tail(as)) &&
+    pairp(head(as)) &&
+    al_eq(head(head(as)), sym("var")) &&
+    al_equal(nth(1n, as), [sym("imm-i"), 3n]))) {
+    const xk = xaBeLeafIvCkey(cfg, nth(1n, head(as)));
+    if (env.has(xk)) {
+      const xv = xaBeLeafIvMeet(xaBeLeafIvBase(st, xk), (env.get(xk) ?? null));
+      if (al_eq(xv, sym("bot"))) {
+        return sym("bot");
+      } else {
+        return xaBeLeafIvMeet(r0, xaBeLeafIvShift2("l.shl", xv, xaBeLeafIvConst(3n), [sym("imm-i"), 3n]));
+      }
+    } else {
+      return r0;
+    }
   } else {
-    return b;
+    return r0;
   }
 }
 

@@ -197,34 +197,7 @@ pub fn xa_ffi_type_tok(x: Val) -> Val {
 
 /// Return true when `ty` is in the closed atomic FFI parameter type subset (excludes `void` and `c-fn`).
 pub fn xa_ffi_atomic_param_type_valid_p(ty: Val) -> Val {
-    (
-        stringp(ty) &&
-        (
-            (ty == "i64") ||
-            (
-                (ty == "u64") ||
-                (
-                    (ty == "i32") ||
-                    (
-                        (ty == "u32") ||
-                        (
-                            (ty == "f64") ||
-                            (
-                                (ty == "f32") ||
-                                (
-                                    (ty == "bool") ||
-                                    (
-                                        (ty == "c-ptr") ||
-                                        ((ty == "c-str") || ((ty == "c-bytes") || ((ty == "c-bytes-view") || (ty == "c-mut-bytes"))))
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    xa_set_has(ty, " i64 u64 i32 u32 f64 f32 bool c-ptr c-str c-bytes c-bytes-view c-mut-bytes ")
 }
 
 /// Return true when `ty` is in the closed FFI return type subset (excludes `c-str` and `c-fn`).
@@ -552,11 +525,7 @@ pub fn xa_ffi_parse_export_opts(form: Val, strict_p: Val) -> Val {
             } else if xa_ffi_ret_type_valid_p(rty).is_none() {
                 panic!("{}", concat("FFI error in ", concat(ctx, concat(": invalid FFI return type ", raw_ret.to_string()))));
             } else {
-                let on_err = if (flen == 8) {
-                    xa_ffi_parse_export_on_error(form, ctx, rty)
-                } else {
-                    (if al_truthy(&(strict_p)) { xa_ffi_strict_default_on_error(rty) } else { 0 })
-                };
+                let on_err = (if (flen == 8) { xa_ffi_parse_export_on_error(form, ctx, rty) } else { (if al_truthy(&(strict_p)) { xa_ffi_strict_default_on_error(rty) } else { 0 }) });
                 xa_ffi_mk_export_err(c_sym, afn_sym.to_string(), params, rty, on_err)
             }
         }
