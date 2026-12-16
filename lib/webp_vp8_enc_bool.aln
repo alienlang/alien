@@ -1,7 +1,7 @@
 ;;; Verbatim RFC 6386 Section 7.3 VP8 Boolean arithmetic encoder with clamped-doubling affine buffer and byte budget.
 
 (module webp_vp8_enc_bool
-  (export vp8-bool-enc-init vp8-bool-enc-bit! vp8-bool-enc-flag! vp8-bool-enc-uint! vp8-bool-enc-flush!
+  (export vp8-bool-enc-init vp8-bool-enc-bit! vp8-bool-enc-bit-fast! vp8-bool-enc-flag! vp8-bool-enc-uint! vp8-bool-enc-flush!
           vp8-bool-enc-len vp8-bool-enc-err vp8-bool-enc-range vp8-bool-enc-bottom vp8-bool-enc-bit-count
           vp8-bool-enc-rem-budget vp8-bool-enc-set-rem-budget!
           vp8-bool-enc-copy-to! vp8-bool-enc-to-str)
@@ -99,21 +99,25 @@
 
   ;; Renormalizes (rng, bot, bc) while rng < 128, propagating pre-shift bit-31 carries and emitting bytes at bc == 0.
   (def- renorm! ((w !u8-vec) (rng i64) (bot i64) (bc i64)) -> !u8-vec
-    (if (fx>= rng 128)
-      (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 w 12 rng) 16 bot) 20 bc)
-      (let* ((rng1 (fxshl rng 1))
-             ((w1 !u8-vec)
-              (if (not (fx= (fxand bot 2147483648) 0))
-                (let ((j (fx- (u8-vec-u32-at w 0) 1))) (prop-carry! w j))
-                w))
-             (bot1 (fxand (fxshl bot 1) 4294967295))
-             (bc1 (fx- bc 1)))
-        (if (fx= bc1 0)
-          (let (((w2 !u8-vec) (emit-byte! w1 (fxand (fxshr bot1 24) 255))))
-            (if (not (fx= (u8-vec-u32-at w2 28) 0))
-              (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 w2 12 rng1) 16 (fxand bot1 16777215)) 20 8)
-              (renorm! w2 rng1 (fxand bot1 16777215) 8)))
-          (renorm! w1 rng1 bot1 bc1)))))
+    (cond
+      ((fx>= rng 128)
+       (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 w 12 rng) 16 bot) 20 bc))
+      ((and (fx>= rng 64) (fx> bc 1) (fx= (fxand bot 2147483648) 0))
+       (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 w 12 (fxshl rng 1)) 16 (fxshl bot 1)) 20 (fx- bc 1)))
+      (t
+       (let* ((rng1 (fxshl rng 1))
+              ((w1 !u8-vec)
+               (if (not (fx= (fxand bot 2147483648) 0))
+                 (let ((j (fx- (u8-vec-u32-at w 0) 1))) (prop-carry! w j))
+                 w))
+              (bot1 (fxand (fxshl bot 1) 4294967295))
+              (bc1 (fx- bc 1)))
+         (if (fx= bc1 0)
+           (let (((w2 !u8-vec) (emit-byte! w1 (fxand (fxshr bot1 24) 255))))
+             (if (not (fx= (u8-vec-u32-at w2 28) 0))
+               (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 w2 12 rng1) 16 (fxand bot1 16777215)) 20 8)
+               (renorm! w2 rng1 (fxand bot1 16777215) 8)))
+           (renorm! w1 rng1 bot1 bc1))))))
 
   ;; Encodes one Boolean bit with probability prob in [0, 255] following RFC 6386 Section 7.3 verbatim.
   (def vp8-bool-enc-bit! ((w !u8-vec) (prob i64) (bit i64)) -> !u8-vec
@@ -133,6 +137,25 @@
                   (let ((j (fx- (u8-vec-u32-at w 0) 1)))
                     (renorm! (prop-carry! w j) rng1 (fx- bot1 4294967296) bc0))
                   (renorm! w rng1 bot1 bc0)))))))))
+
+  ;; Fast-path Boolean encoder step for validated internal writers (prob in [1,255]), inlining 0- and 1-bit renorm.
+  (def vp8-bool-enc-bit-fast! ((w !u8-vec) (prob i64) (bit i64)) -> !u8-vec
+    (if (or (fx< (u8-vec-len w) 32) (not (fx= (u8-vec-u32-at w 28) 0)))
+      w
+      (let* ((rng0 (u8-vec-u32-at w 12))
+             (bot0 (u8-vec-u32-at w 16))
+             (bc0 (u8-vec-u32-at w 20))
+             (sp (eg/vp8-enc-bool-split rng0 prob))
+             (r (if (fx= bit 0) sp (fx- rng0 sp)))
+             (b1 (if (fx= bit 0) bot0 (fx+ bot0 sp))))
+        (cond
+          ((fx>= b1 4294967296)
+           (let ((j (fx- (u8-vec-u32-at w 0) 1)))
+             (renorm! (prop-carry! w j) r (fx- b1 4294967296) bc0)))
+          ((fx>= r 128) (u8-vec-set-u32 (u8-vec-set-u32 w 12 r) 16 b1))
+          ((and (fx>= r 64) (fx> bc0 1) (fx= (fxand b1 2147483648) 0))
+           (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 w 12 (fxshl r 1)) 16 (fxshl b1 1)) 20 (fx- bc0 1)))
+          (t (renorm! w r b1 bc0))))))
 
   ;; Encodes one uniform bit (prob = 128).
   (def vp8-bool-enc-flag! ((w !u8-vec) (bit i64)) -> !u8-vec
