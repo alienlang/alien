@@ -16,6 +16,9 @@ Results live in [`results.json`](results.json). The cards and the `BENCH:MEDIA` 
 - **PNG encode (Alien, libpng):** 4 rows from the raw photo, sticker, UI, and gray rasters, zlib level 6 with adaptive filters.
 - **VP8L decode (Alien, libwebp):** 3 rows: `photo1080_ll`, `sticker1024_ll`, `ui840_ll`.
 - **VP8L encode (Alien, libwebp presets 0 and 6, each with `exact = 1`):** 3 rows from the raw photo, sticker, and UI rasters.
+- **VP8 lossy decode (Alien, libwebp):** 1 row (`photo1080_q75`), promoted into the 23-row scored set with 0-diff YUV + RGBA parity.
+- **JPEG decode & encode (Alien, libjpeg-turbo 3.1.0 AVX2 & portable C):** 4 rows (`photo1080_q75`, `photo12mp_prog_q85`, `photo_1920x1080_q75`, `gray_1920x1080_q75`).
+- **Latest 23-row headline (`results.json`, 5 rotated rounds):** `23/23` strict `#1` across every primary and secondary arm (**1.43x** matched-arm geomean vs the fastest rival: **1.92x** `libpng 1.6.59`, **1.43x** `libwebp 1.6.0`, **1.21x** `libjpeg-turbo 3.1.0` AVX2, and **1.09x-1.78x** `Wuffs`).
 - **Platforms:** the W1 rows are x86-64 only.
   - The AArch64 NEON baselines come in the second part of W1; Section 10.2 allows two parts without AArch64 hardware.
   - With runtime request R6 on main, all 16 wasm32 codec cells build; the media test runner records each as `[BUILT]`.
