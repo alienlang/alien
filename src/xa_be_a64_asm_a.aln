@@ -274,7 +274,7 @@
 ;; Check whether `xs` contains any unreferenced local `(lbl L)` entry.
 (def xa-be-a64-peep-has-unref-lbl-p (xs ref-m)
   (cond
-    ((null xs) nil)
+    ((or (null xs) (null ref-m)) nil)
     ((and (eq (car (car xs)) 'lbl)
           (xa-be-x64-peep-local-lbl-p (nth 1 (car xs)))
           (not (has ref-m (nth 1 (car xs)))))
@@ -290,7 +290,7 @@
 ;; Skip consecutive unreferenced local `(lbl ...)` entries at the front of `xs`.
 (def xa-be-a64-peep-skip-unref-lbls (xs ref-m)
   (cond
-    ((null xs) xs)
+    ((or (null xs) (null ref-m)) xs)
     ((and (eq (car (car xs)) 'lbl)
           (xa-be-x64-peep-local-lbl-p (nth 1 (car xs)))
           (not (has ref-m (nth 1 (car xs)))))
@@ -2024,6 +2024,7 @@
       (if (and (or (eq op1 'cmp-i) (eq op1 'tst-bm) (eq op1 'tst-bm0))
                (equal (nth 1 ins1) d)
                (eq (car ins2) 'bcond)
+               (not (null ret1-m))
                (has ret1-m (nth 2 ins2)))
         (let ((f3 (xa-be-a64-peep-fold-mov-op d s ins3)))
           (if (null f3)
@@ -2471,8 +2472,9 @@
 ;; Hoist an identical-tail branch diamond (`br L_mid; S; b L_j; L_mid: T; S; (b|lbl) L_j`) into
 ;; `(inv br) L_mid; T; L_mid: S; (b|lbl) L_j`, eliminating duplicate edge copies and an unconditional branch.
 (def xa-be-a64-peep-fold-tail-diamond (br r1 tgt ref-m back-m)
-  (if (or (null ref-m) (not (xa-be-x64-peep-local-lbl-p tgt))
-          (not (equal (get ref-m tgt) 1)) (has back-m tgt)
+  (if (or (not (xa-be-x64-peep-local-lbl-p tgt))
+          (and (not (null back-m)) (has back-m tgt))
+          (null ref-m) (not (equal (get ref-m tgt) 1))
           (null (xa-be-a64-peep-invert-br br tgt)))
     nil
     (let ((sp (xa-be-a64-peep-td-take-s r1 tgt 4 nil)))

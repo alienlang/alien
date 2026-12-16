@@ -384,7 +384,7 @@ func xaBeA64PeepStripUnrefLblsLoop(_ xs: Any?, _ refM: Any?, _ acc: Any?) -> Any
 
 /// Check whether `xs` contains any unreferenced local `(lbl L)` entry.
 func xaBeA64PeepHasUnrefLblP(_ xs: Any?, _ refM: Any?) -> Any? {
-    if xs == nil {
+    if (xs == nil || refM == nil) {
         return nil
     } else if (xs.0.0 == "lbl" &&
         (xaBeX64PeepLocalLblP(nth(1, xs.0))) != nil &&
@@ -406,7 +406,7 @@ func xaBeA64PeepStripUnrefLbls(_ xs: Any?, _ refM: Any?) -> Any? {
 
 /// Skip consecutive unreferenced local `(lbl ...)` entries at the front of `xs`.
 func xaBeA64PeepSkipUnrefLbls(_ xs: Any?, _ refM: Any?) -> Any? {
-    if xs == nil {
+    if (xs == nil || refM == nil) {
         return xs
     } else if (xs.0.0 == "lbl" &&
         (xaBeX64PeepLocalLblP(nth(1, xs.0))) != nil &&
@@ -3182,6 +3182,7 @@ func xaBeA64PeepFoldMovCmpBr(_ d: Any?, _ s: Any?, _ r1: Any?, _ ret1M: Any?) ->
         if ((op1 == "cmp-i" || op1 == "tst-bm" || op1 == "tst-bm0") &&
             nth(1, ins1) == d &&
             ins2.0 == "bcond" &&
+            ret1M != nil &&
             (ret1M.index(forKey: nth(2, ins2)) != nil)) {
             let f3 = xaBeA64PeepFoldMovOp(d, s, ins3)
             if f3 == nil {
@@ -3782,10 +3783,10 @@ private func xaBeA64PeepTdSNoX1617UeP(_ xs: Any?, _ defd: Any?) -> Any? {
 /// Hoist an identical-tail branch diamond (`br L_mid; S; b L_j; L_mid: T; S; (b|lbl) L_j`) into
 /// `(inv br) L_mid; T; L_mid: S; (b|lbl) L_j`, eliminating duplicate edge copies and an unconditional branch.
 func xaBeA64PeepFoldTailDiamond(_ br: Any?, _ r1: Any?, _ tgt: Any?, _ refM: Any?, _ backM: Any?) -> Any? {
-    if (refM == nil ||
-        !(xaBeX64PeepLocalLblP(tgt) != nil) ||
+    if (!(xaBeX64PeepLocalLblP(tgt) != nil) ||
+        (backM != nil && (backM.index(forKey: tgt) != nil)) ||
+        refM == nil ||
         !(refM[tgt] == 1) ||
-        (backM.index(forKey: tgt) != nil) ||
         (xaBeA64PeepInvertBr(br, tgt)) == nil) {
         return nil
     } else {

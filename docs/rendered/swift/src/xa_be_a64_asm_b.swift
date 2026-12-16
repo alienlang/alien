@@ -182,8 +182,9 @@ func xaBeA64PeepFoldSelectEx(_ br: Any?, _ r1: Any?, _ tgt: Any?, _ refM: Any?, 
             return ([sel0], r1.1)
         }
     } else if (xaBeX64PeepLocalLblP(tgt) != nil &&
+        (backM == nil || !(backM.index(forKey: tgt) != nil)) &&
+        refM != nil &&
         refM[tgt] == 1 &&
-        !(backM.index(forKey: tgt) != nil) &&
         pairp(r1.1) &&
         r1.1.0.0 == "b" &&
         pairp(r1.1.1) &&
@@ -828,7 +829,7 @@ private func xaBeA64PeepBuildCmpbr(_ xs: Any?, _ backM: Any?, _ m: Any?) -> Any?
         let r1 = xs.1
         if (ins.0 == "lbl" &&
             (xaBeX64PeepLocalLblP(nth(1, ins))) != nil &&
-            !(backM.index(forKey: nth(1, ins)) != nil)) {
+            (backM == nil || !(backM.index(forKey: nth(1, ins)) != nil))) {
             let lbl = nth(1, ins)
             let body = xaBeA64PeepSkipLbls(r1)
             let i1 = (pairp(body) ? body.0 : nil)
@@ -921,12 +922,16 @@ private func xaBeA64PeepThreadCmpbr(_ tgt: Any?, _ kt: Any?, _ cmpbrM: Any?, _ f
         }())
         if (stat == true &&
             !(btgt == tgt) &&
-            (!(kind == "cmp") || !(xaBeX64PeepLocalLblP(btgt) != nil) || (flagM.index(forKey: btgt) != nil))) {
+            (!(kind == "cmp") ||
+                !(xaBeX64PeepLocalLblP(btgt) != nil) ||
+                (flagM != nil && (flagM.index(forKey: btgt) != nil)))) {
             return btgt
         } else if (stat == "f" &&
             fl != nil &&
             !(fl == tgt) &&
-            (!(kind == "cmp") || !(xaBeX64PeepLocalLblP(fl) != nil) || (flagM.index(forKey: fl) != nil))) {
+            (!(kind == "cmp") ||
+                !(xaBeX64PeepLocalLblP(fl) != nil) ||
+                (flagM != nil && (flagM.index(forKey: fl) != nil)))) {
             return fl
         } else {
             return nil
@@ -938,10 +943,14 @@ private func xaBeA64PeepThreadCmpbr(_ tgt: Any?, _ kt: Any?, _ cmpbrM: Any?, _ f
 /// Only an exact single-ref count (`1`) drops to 0; saturated counts (`>= 2`) stay saturated so live refs are never orphaned.
 private func xaBeA64PeepCfgRetarget(_ cfg: Any?, _ oldTgt: Any?, _ newTgt: Any?) -> Any? {
     let rm0 = cfg[0]
-    let rc = rm0[oldTgt]
-    let rm1 = (rc == 1 ? rm0.filter { $0.key != oldTgt } : rm0)
-    let rm2 = (xaBeX64PeepLocalLblP(newTgt) != nil ? rm1.merging([newTgt: ((rm1.index(forKey: newTgt) != nil) ? 2 : 1)]) { _, new in new } : rm1)
-    return [rm2, cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7]]
+    if rm0 == nil {
+        return cfg
+    } else {
+        let rc = rm0[oldTgt]
+        let rm1 = (rc == 1 ? rm0.filter { $0.key != oldTgt } : rm0)
+        let rm2 = (xaBeX64PeepLocalLblP(newTgt) != nil ? rm1.merging([newTgt: ((rm1.index(forKey: newTgt) != nil) ? 2 : 1)]) { _, new in new } : rm1)
+        return [rm2, cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7]]
+    }
 }
 
 /// Look up known low-3-bit tag `0..7` for GPR `r` (treating `xzr=31` as 0), or nil if unknown.
@@ -1511,7 +1520,9 @@ func xaBeA64PeepDedupTraps(_ xs: Any?) -> Any? {
 /// Record/intersect forward-only incoming edge state `(copy and slot ext const tag csig mvclr)` at local label `tgt`.
 /// Strip `x16`/`x17` from every register-tracked map to preserve strict intra-block scratch register discipline.
 func xaBeA64PeepRecordEdge(_ tgt: Any?, _ copyM: Any?, _ andM: Any?, _ slotM: Any?, _ extM: Any?, _ kt: Any?, _ cmpSig: Any?, _ mvclrP: Any?, _ backM: Any?, _ edgeM: Any?) -> Any? {
-    if (!(xaBeX64PeepLocalLblP(tgt) != nil) || (backM.index(forKey: tgt) != nil)) {
+    if (!(xaBeX64PeepLocalLblP(tgt) != nil) ||
+        (backM != nil && (backM.index(forKey: tgt) != nil)) ||
+        edgeM == nil) {
         return edgeM
     } else {
         let cm0 = (copyM == nil ? nil : xaBeA64PeepAlDelCopy(17, xaBeA64PeepAlDelCopy(16, copyM, nil), nil))
@@ -1651,7 +1662,7 @@ func xaBeA64PeepRunR6(_ xs: Any?, _ cfg: Any?, _ safeSlotMin: Any?, _ fpdEnv: An
                     }
                 }()) != nil))
             let acc1 = xaBeA64PeepTrimAccLbl(acc, lbl)
-            if (xaBeX64PeepLocalLblP(lbl) != nil && !(refM.index(forKey: lbl) != nil)) {
+            if (xaBeX64PeepLocalLblP(lbl) != nil && refM != nil && !(refM.index(forKey: lbl) != nil)) {
                 return xaBeA64PeepRunR6(
                     r1,
                     cfg,
@@ -1670,7 +1681,8 @@ func xaBeA64PeepRunR6(_ xs: Any?, _ cfg: Any?, _ safeSlotMin: Any?, _ fpdEnv: An
                     acc1
                 )
             } else if (xaBeX64PeepLocalLblP(lbl) != nil &&
-                !(backM.index(forKey: lbl) != nil) &&
+                (backM == nil || !(backM.index(forKey: lbl) != nil)) &&
+                edgeM != nil &&
                 (edgeM.index(forKey: lbl) != nil)) {
                 let ec = edgeM[lbl]
                 let cmIn = (fallP != nil ? xaBeX64PeepAlIsect(copyM, nth(0, ec), nil) : nth(0, ec))
@@ -2384,7 +2396,7 @@ private func xaBeA64PeepRunR6G3(_ cfg: Any?, _ safeSlotMin: Any?, _ fpdEnv: Any?
                     } else if (raw == true &&
                         ({
                             let btgt = nth(2, r1.0)
-                            return (!(xaBeX64PeepLocalLblP(btgt) != nil) || (flagM.index(forKey: btgt) != nil))
+                            return (!(xaBeX64PeepLocalLblP(btgt) != nil) || (flagM != nil && (flagM.index(forKey: btgt) != nil)))
                         }())) {
                         return true
                     } else {
@@ -2563,7 +2575,7 @@ private func xaBeA64PeepRunR6G3(_ cfg: Any?, _ safeSlotMin: Any?, _ fpdEnv: Any?
                     )
                 }
             } else if (cc1 == "cs" || cc1 == "hs" || cc1 == "ae") {
-                if (!(xaBeX64PeepLocalLblP(tgt1) != nil) || (flagM.index(forKey: tgt1) != nil)) {
+                if (!(xaBeX64PeepLocalLblP(tgt1) != nil) || (flagM != nil && (flagM.index(forKey: tgt1) != nil))) {
                     return xaBeA64PeepRunR6(
                         (["b", tgt1], r1.1),
                         cfg,
@@ -2702,7 +2714,8 @@ private func xaBeA64PeepRunR6G3(_ cfg: Any?, _ safeSlotMin: Any?, _ fpdEnv: Any?
                 } else {
                     let taken = (nth(1, r1.0) == "ne" ? !(tv == 0) : tv == 0)
                     let btgt = nth(2, r1.0)
-                    if (taken != nil && (!(xaBeX64PeepLocalLblP(btgt) != nil) || (flagM.index(forKey: btgt) != nil))) {
+                    if (taken != nil &&
+                        (!(xaBeX64PeepLocalLblP(btgt) != nil) || (flagM != nil && (flagM.index(forKey: btgt) != nil)))) {
                         return true
                     } else if (!(taken != nil) && (xaBeA64PeepFlagsDeadNextP(r1.1, flagM, 16)) != nil) {
                         return "f"

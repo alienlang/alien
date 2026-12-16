@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 182 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 188 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1466,6 +1466,39 @@ func xaBeA64BuildXlocs(vregs any, i any, n any, locs any, fr any, acc any) any {
 	}
 }
 
+// True when block instruction vector `insts` contains any op (`l.cas`/`l.xchg`/`l.xadd`/`l.icache.flush`) that shifts SP.
+// local
+func xaBeA64BlkHasAtomicP(insts any, i any, n any) any {
+	if (i >= n) {
+		return nil
+	} else {
+		op := xaBeA64OpStr(xaAirInstOp(xaAirVInstAt(insts, i)))
+		if (alEqual(op, "l.cas") ||
+			alEqual(op, "l.xchg") ||
+			alEqual(op, "l.xadd") ||
+			alEqual(op, "l.icache.flush")) {
+			return true
+		} else {
+			return xaBeA64BlkHasAtomicP(insts, alWrap((i + 1)), n)
+		}
+	}
+}
+
+// True when any block in `blks` contains an op (`l.cas`/`l.xchg`/`l.xadd`/`l.icache.flush`) that shifts SP in body code.
+// local
+func xaBeA64FnHasAtomicP(blks any, i any, n any) any {
+	if (i >= n) {
+		return nil
+	} else {
+		insts := xaAirBlkInsts(xaAirVBlkAt(blks, i))
+		if alTruthy(xaBeA64BlkHasAtomicP(insts, 0, xaAirVNinsts(insts))) {
+			return true
+		} else {
+			return xaBeA64FnHasAtomicP(blks, alWrap((i + 1)), n)
+		}
+	}
+}
+
 // Compute the complete 16B-aligned AArch64 stack frame layout using a precomputed `(max-stage has-call has-sw has-fp)` scan.
 func xaBeA64BuildFrameWithScan(airFn any, mfn any, raRes any, vrepM any, fscan any, forceFrameP any) any {
 	blks := xaAirFnBlocks(airFn)
@@ -1605,7 +1638,8 @@ func xaBeA64BuildFrameWithScan(airFn any, mfn any, raRes any, vrepM any, fscan a
 				(profFid == nil) &&
 				(t2Out == 0) &&
 				(totalBelow > 256) &&
-				(totalBelow <= 4080))
+				(totalBelow <= 4080) &&
+				(!(alTruthy(xaBeA64FnHasAtomicP(blks, 0, nb)))))
 		},
 	)
 	fr := []any{
@@ -1694,9 +1728,17 @@ func xaBeA64ResolveLocTyped(loc any, simdP any, fr any) any {
 		} else if alEq(tag, alSym("scratch-slot")) {
 			return xaBeA64MemXloc(xaBeA64FrTmp0(fr), fr)
 		} else if alEq(tag, alSym("fp-tmp")) {
-			return alCons(alSym("mem-16tmp"), xaBeA64FrTmp0(fr))
+			if alTruthy(xaBeA64FrHasSimd(fr)) {
+				return alCons(alSym("mem-16tmp"), xaBeA64FrTmp0(fr))
+			} else {
+				return xaBeA64MemXloc(xaBeA64FrTmp0(fr), fr)
+			}
 		} else if alEq(tag, alSym("fp-tmp2")) {
-			return alCons(alSym("mem-16tmp"), xaBeA64FrTmp1(fr))
+			if alTruthy(xaBeA64FrHasSimd(fr)) {
+				return alCons(alSym("mem-16tmp"), xaBeA64FrTmp1(fr))
+			} else {
+				return xaBeA64MemXloc(xaBeA64FrTmp1(fr), fr)
+			}
 		} else if alEq(tag, alSym("simd-tmp")) {
 			return alCons(alSym("mem-simd"), xaBeA64FrTmp0(fr))
 		} else if alEq(tag, alSym("simd-tmp2")) {
@@ -2032,16 +2074,63 @@ func xaBeA64ResolveParcopyFast(pairs any) any {
 	}
 }
 
-// Lower a cycle-free RA parallel-copy move list into AArch64 instructions.
-func xaBeA64EmitParcopyMovs(movs any, fr any, st any) any {
+// True when RA location `loc` is an FP parcopy scratch marker (`fp-tmp` or `fp-tmp2`).
+// local
+func xaBeA64FpTmpLocP(loc any) any {
+	return (pairp(loc) && (alEq(alHead(loc), alSym("fp-tmp")) || alEq(alHead(loc), alSym("fp-tmp2"))))
+}
+
+// True when any move in `movs` pairs a GPR with `fp-tmp`/`fp-tmp2` (mixed GPR/FP cycle that must use memory temps).
+// local
+func xaBeA64MovsGprFptmpP(movs any) any {
+	if (movs == nil) {
+		return nil
+	} else if alTruthy(func() any {
+		m := alHead(movs)
+		d := nth(1, m)
+		s := nth(2, m)
+		return alOr(
+			alAnd(xaBeA64FpTmpLocP(d), func() any { return (stringp(s) && (xaBeA64GprId(s) >= 0)) }),
+			func() any {
+				return alAnd(xaBeA64FpTmpLocP(s), func() any { return (stringp(d) && (xaBeA64GprId(d) >= 0)) })
+			},
+		)
+	}()) {
+		return true
+	} else {
+		return xaBeA64MovsGprFptmpP(alTail(movs))
+	}
+}
+
+// Resolve one parcopy endpoint; when `reg-fp-p`, lower `fp-tmp`/`fp-tmp2` to reserved scratch FPRs `d31`/`d30`
+// so FPR cycles and scalar FP slot swaps preserve full 128-bit lanes and 64-bit scalar A-CSP tokens without `stur-q`/`ldur-q`.
+// local
+func xaBeA64ResolveParcopyLoc(loc any, regFpP any, fr any) any {
+	if (alTruthy(regFpP) && pairp(loc) && alEq(alHead(loc), alSym("fp-tmp"))) {
+		return alCons(alSym("fpr"), 31)
+	} else if (alTruthy(regFpP) && pairp(loc) && alEq(alHead(loc), alSym("fp-tmp2"))) {
+		return alCons(alSym("fpr"), 30)
+	} else {
+		return xaBeA64ResolveLoc(loc, fr)
+	}
+}
+
+// Tail loop lowering resolved parcopy `movs` with `reg-fp-p` controlling `d31`/`d30` vs memory temps.
+// local
+func xaBeA64EmitParcopyMovsLoop(movs any, regFpP any, fr any, st any) any {
 	if (movs == nil) {
 		return st
 	} else {
 		m := alHead(movs)
-		dloc := xaBeA64ResolveLoc(nth(1, m), fr)
-		sloc := xaBeA64ResolveLoc(nth(2, m), fr)
-		return xaBeA64EmitParcopyMovs(alTail(movs), fr, xaBeA64MovXloc(dloc, sloc, fr, st))
+		dloc := xaBeA64ResolveParcopyLoc(nth(1, m), regFpP, fr)
+		sloc := xaBeA64ResolveParcopyLoc(nth(2, m), regFpP, fr)
+		return xaBeA64EmitParcopyMovsLoop(alTail(movs), regFpP, fr, xaBeA64MovXloc(dloc, sloc, fr, st))
 	}
+}
+
+// Lower a cycle-free RA parallel-copy move list into AArch64 instructions.
+func xaBeA64EmitParcopyMovs(movs any, fr any, st any) any {
+	return xaBeA64EmitParcopyMovsLoop(movs, (!alTruthy(xaBeA64MovsGprFptmpP(movs))), fr, st)
 }
 
 // Emit an 8B-aligned immutable f64 heap box (header 4312 + bits) in `.data` and load its tag-5 pointer.

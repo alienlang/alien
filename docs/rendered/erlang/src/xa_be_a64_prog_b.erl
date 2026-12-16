@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 142 fns, 0 structs | 8 effectful]
+% [Alien pure view (erlang) | 144 fns, 0 structs | 8 effectful]
 -module(alien_mod).
 -export([xa_be_a64_trampoline_ir/0, xa_be_a64_tramp_catch_only_ir/0, xa_be_a64_tramp_core_ir_shaken/5, xa_be_a64_trampoline_ir_shaken_ext/12, xa_be_a64_trampoline_ir_shaken/3, xa_be_a64_trampoline_ir_opts/1, xa_be_a64_init_syms_loop/3, xa_be_a64_init_bigs_loop/3, xa_be_a64_q_list_split/2, xa_be_a64_f64_two64/0, xa_be_a64_f64_ldexp/2, xa_be_a64_f64_scale_step/4, xa_be_a64_f64_to_bits/1, xa_be_a64_init_qval_cont/4, xa_be_a64_init_qval_eval/6, xa_be_a64_init_qval/5, xa_be_a64_init_quotes_loop/4, xa_be_a64_init_program_core/6, xa_be_a64_init_program_ir/3, xa_be_a64_collect_bclo_flbls/3, xa_be_a64_merge_bclos_loop/3, xa_be_a64_merge_bclos/2, xa_be_a64_collect_lbls_into/2, xa_be_a64_extra_roots/3, xa_be_a64_unused_jit_cli_stubs/1, xa_be_a64_rt_data_keep_lbl_p/2, xa_be_a64_collect_chunks_lbls/2, xa_be_a64_add_bclo_flbls/3, xa_be_a64_finish_elf_from_user_opts/8, xa_be_a64_merge_top_fused/3, xa_be_a64_build_elf_from_air_opts/8, xa_be_a64_build_elf_from_cmod/2, xa_be_a64_cmod_with_tgt/1, xa_be_a64_build_elf_from_cmod_tgt/2, xa_be_a64_build_elf_from_air/5, xa_be_a64_compile_elf_packed/1, xa_be_a64_compile_elf_eval/1, xa_be_a64_jit_lookup_ext/2, xa_be_a64_jit_emit_mov64_onto/3, xa_be_a64_jit_add_veneer/5, xa_be_a64_jit_rewrite_code/7, xa_be_a64_jit_rewrite_data/4, xa_be_a64_emit_jit/4, xa_be_a64_data_quote/4, xa_be_a64_compile_jit_from_cmod/3, xa_be_a64_compile_jit/3, xa_be_a64_compile_jit_sandbox/4, xa_be_a64_xao_widen_ext_bcond/3, xa_be_a64_enc_text_xao_bcond_far/6, xa_be_a64_enc_text_xao_cbz_far/7, xa_be_a64_enc_text_xao_tbz_far/8, xa_be_a64_enc_text_xao_loop/6, xa_be_a64_enc_text_xao_chs/1, xa_be_a64_enc_text_xao/1, xa_be_a64_enc_text_xao_bin/1, xa_be_a64_enc_data_xao_loop/5, xa_be_a64_enc_data_xao/1, xa_be_a64_enc_data_xao_bin/1, xa_be_a64_tramp_save_regs/3, xa_be_a64_tramp_load_regs/3, xa_be_a64_tramp_reg_pairs/4, xa_be_a64_tramp_save_tc_loop/3, xa_be_a64_tramp_restore_tc_loop/3, xa_be_a64_tramp_tc_specs/0, xa_be_a64_tramp_init_gc_slots/3, xa_be_a64_tramp_marshal_args_cls/5, xa_be_a64_tramp_load_alien_args/3, xa_be_a64_tramp_marshal_ret/3, xa_be_a64_tramp_err_ret/3, xa_be_a64_tramp_sa_tc_onto/3, xa_be_a64_tramp_clear_err_onto/5, xa_be_a64_tramp_shared_helpers_os/3, xa_be_a64_tramp_shared_helpers_o2/3, xa_be_a64_emit_c_tramp_core_lse_err_opt/9, xa_be_a64_emit_c_tramp_core_lse_err/8, xa_be_a64_emit_c_tramp_core_lse/7, xa_be_a64_leaf_sig_ok_2/4, xa_be_a64_leaf_sig_ok_p/3, xa_be_a64_leaf_fix_regs/3, xa_be_a64_leaf_stack_tail/1, xa_be_a64_leaf_strip_head/3, xa_be_a64_leaf_labels/4, xa_be_a64_leaf_cc_mask/1, xa_be_a64_leaf_read_p/3, xa_be_a64_leaf_reads_p/4, xa_be_a64_leaf_transfer/8, xa_be_a64_leaf_fpr_ok_p/1, xa_be_a64_leaf_fread_p/2, xa_be_a64_leaf_freads_p/3, xa_be_a64_leaf_ftransfer/9, xa_be_a64_leaf_mins/2, xa_be_a64_leaf_branch_pos/1, xa_be_a64_leaf_mir_ok_p/5, xa_be_a64_leaf_label/2, xa_be_a64_leaf_emit/7, xa_be_a64_leaf_strip_mv/2, xa_be_a64_leaf_strip_dbg/2, xa_be_a64_leaf_clone_fp/7, xa_be_a64_leaf_clone/6, xa_be_a64_leaf_check_args/4, xa_be_a64_leaf_tag_args/3, xa_be_a64_leaf_first_lbl/1, xa_be_a64_leaf_index/3, xa_be_a64_leaf_clone_try_tags/3, xa_be_a64_leaf_clone_try/3, xa_be_a64_leaf_tramp_td/5, xa_a64_media_leaf_ir/2]).
 
@@ -3635,31 +3635,115 @@ xa_be_a64_leaf_stack_tail(Xs) ->
         false -> Xs
     end.
 
+%% Skip a short label-free, branch-free cold trap-edge stub ending in `(b|b-far L_trap)` (`L_trap != tgt`)
+%% immediately followed by `(lbl tgt)`, returning the tail after `(lbl tgt)` or `nil`.
+% local
+xa_be_a64_leaf_skip_cold_edge(Xs, Tgt, Left) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse (Left < 0)) of
+        true -> nil;
+        false ->
+            Ins = al_car(Xs),
+            Op = case (is_list(Ins) andalso Ins =/= []) of
+                true -> al_car(Ins);
+                false -> nil
+            end,
+            case (Op =:= lbl) of
+                true -> nil;
+                false -> case (((Op =:= b) orelse (Op =:= 'b-far')) andalso
+                    (not (al_nth(1, Ins) =:= Tgt)) andalso
+                    al_pairp(al_cdr(Xs)) andalso
+                    (al_car(al_cdr(Xs)) =:= [lbl, Tgt])) of
+                    true -> al_cdr(al_cdr(Xs));
+                    false -> case ((not al_null(xa_be_a64_leaf_branch_pos(Op))) orelse
+                        (Op =:= 'b-far') orelse
+                        (Op =:= ret) orelse
+                        (Op =:= bl) orelse
+                        (Op =:= blr) orelse
+                        (Op =:= br) orelse
+                        (Op =:= brk)) of
+                        true -> nil;
+                        false -> xa_be_a64_leaf_skip_cold_edge(al_cdr(Xs), Tgt, al_wrap((Left - 1)))
+                    end
+                end
+            end
+    end.
+
+%% True when any instruction in `xs` references label `tgt` as a branch, address, or jump-table target.
+% local
+xa_be_a64_leaf_lbl_targeted_p(Xs, Tgt) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false ->
+            Ins = al_car(Xs),
+            Idx = case case (is_list(Ins) andalso Ins =/= []) of
+    true -> al_car(Ins);
+    false -> nil
+end of
+                AlCase_1 when AlCase_1 =:= b; AlCase_1 =:= 'b-far'; AlCase_1 =:= 'u64-lbl'; AlCase_1 =:= addr -> 1;
+                AlCase_2 when AlCase_2 =:= bcond; AlCase_2 =:= 'bcond-far'; AlCase_2 =:= cbz; AlCase_2 =:= 'cbz-far'; AlCase_2 =:= cbnz; AlCase_2 =:= 'cbnz-far'; AlCase_2 =:= 'adr-lbl'; AlCase_2 =:= 'adr-lbl-add'; AlCase_2 =:= 'adr-ldr-x' -> 2;
+                AlCase_3 when AlCase_3 =:= tbz; AlCase_3 =:= 'tbz-far'; AlCase_3 =:= tbnz; AlCase_3 =:= 'tbnz-far'; AlCase_3 =:= 'adr-str-x' -> 3;
+                _ -> nil
+            end,
+            case ((not (Idx =:= nil orelse Idx =:= [])) andalso (al_nth(Idx, Ins) =:= Tgt)) of
+                true -> true;
+                false -> xa_be_a64_leaf_lbl_targeted_p(al_cdr(Xs), Tgt)
+            end
+    end.
+
 %% Remove only entry tag-check branches on proven fixnum arguments/copies.
 %% Do not carry facts beyond the straight-line prefix. The MIR walk below
 %% starts with *no* valid NZCV or scratch values, including any from a removed guard.
 xa_be_a64_leaf_strip_head(Xs, Fixr, Acc) ->
-    Ins = al_car(Xs),
-    Op = al_car(Ins),
-    R = al_nth(1, Ins),
-    Next = al_nth(1, Xs),
+    Ins = case (is_list(Xs) andalso Xs =/= []) of
+        true -> al_car(Xs);
+        false -> nil
+    end,
+    Op = case (is_list(Ins) andalso Ins =/= []) of
+        true -> al_car(Ins);
+        false -> nil
+    end,
+    R = case ((is_list(Ins) andalso Ins =/= []) andalso al_pairp(al_cdr(Ins))) of
+        true -> al_nth(1, Ins);
+        false -> nil
+    end,
+    Next = case ((is_list(Xs) andalso Xs =/= []) andalso al_pairp(al_cdr(Xs))) of
+        true -> al_nth(1, Xs);
+        false -> nil
+    end,
     case ((Op =:= 'tst-bm') andalso
         (Ins =:= ['tst-bm', R, 0, 2]) andalso
         al_truthy(xa_be_a64_in_list_p(R, Fixr)) andalso
-        (al_car(Next) =:= bcond) andalso
+        (is_list(Next) andalso Next =/= []) andalso
+        ((al_car(Next) =:= bcond) orelse (al_car(Next) =:= 'bcond-far')) andalso
         (al_nth(1, Next) =:= "ne")) of
         true -> xa_be_a64_leaf_strip_head(al_cdr(al_cdr(Xs)), Fixr, Acc);
-        false -> case (Op =:= 'mov-rr') of
-            true -> New = xa_be_x64_leaf_drop_reg(R, Fixr, nil),
-            xa_be_a64_leaf_strip_head(
-                al_cdr(Xs),
-                case al_truthy(xa_be_a64_in_list_p(al_nth(2, Ins), Fixr)) of
-                    true -> al_cons(R, New);
-                    false -> New
-                end,
-                al_cons(Ins, Acc)
-            );
-            false -> xa_rev_prepend(Acc, Xs)
+        false -> case ((Op =:= 'tst-bm') andalso
+            (Ins =:= ['tst-bm', R, 0, 2]) andalso
+            al_truthy(xa_be_a64_in_list_p(R, Fixr)) andalso
+            (is_list(Next) andalso Next =/= []) andalso
+            ((al_car(Next) =:= bcond) orelse (al_car(Next) =:= 'bcond-far')) andalso
+            (al_nth(1, Next) =:= "eq")) of
+            true -> Tgt = al_nth(2, Next),
+            Tail = xa_be_a64_leaf_skip_cold_edge(al_cdr(al_cdr(Xs)), Tgt, 8),
+            case (Tail =:= nil orelse Tail =:= []) of
+                true -> xa_rev_prepend(Acc, Xs);
+                false -> case al_truthy(xa_be_a64_leaf_lbl_targeted_p(Tail, Tgt)) of
+                    true -> xa_rev_prepend(Acc, al_cons([lbl, Tgt], Tail));
+                    false -> xa_be_a64_leaf_strip_head(Tail, Fixr, Acc)
+                end
+            end;
+            false -> case (Op =:= 'mov-rr') of
+                true -> New = xa_be_x64_leaf_drop_reg(R, Fixr, nil),
+                xa_be_a64_leaf_strip_head(
+                    al_cdr(Xs),
+                    case al_truthy(xa_be_a64_in_list_p(al_nth(2, Ins), Fixr)) of
+                        true -> al_cons(R, New);
+                        false -> New
+                    end,
+                    al_cons(Ins, Acc)
+                );
+                false -> xa_rev_prepend(Acc, Xs)
+            end
         end
     end.
 

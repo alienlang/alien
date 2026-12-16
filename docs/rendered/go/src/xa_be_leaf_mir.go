@@ -376,7 +376,22 @@ func xaBeA64LeafPreInsExP(ins any, frameLo any, frameHi any) any {
 								return alAnd(
 									alEqual(nth(2, ins), 29),
 									func() any {
-										return xaBeLeafPrivSlotP(nth(3, ins), frameLo, frameHi)
+										return alAnd(
+											numberp(nth(3, ins)),
+											func() any {
+												return alAnd(
+													(nth(3, ins) >= -256),
+													func() any {
+														return alAnd(
+															xaBeLeafPrivSlotP(nth(3, ins), frameLo, frameHi),
+															func() any {
+																return func() any { if alEq(alHead(ins), alSym("ldur-x")) { return (!(alTruthy(xaBeLeafA64FpSpP(nth(1, ins))))) }; return (!(alTruthy(xaBeLeafA64FpP(nth(1, ins))))) }()
+															},
+														)
+													},
+												)
+											},
+										)
 									},
 								)
 							},
@@ -1137,8 +1152,8 @@ func xaBeLeafX64StkAt(code any, i any, stkDesc any, flo any, fhi any, win64P any
 			alTruthy(xaBeLeafPrivSlotP(alTail(rm), flo, fhi)) &&
 			(((op == 2) && (!(alTruthy(xaBeLeafX64FpSpP(nth(1, ins)))))) ||
 				((op == 3) && (!(alTruthy(xaBeLeafX64FpSpP(nth(3, ins)))))) ||
-				(op == 95) ||
-				(op == 96) ||
+				((op == 95) && alTruthy(xaBeLeafStkFprOkP(nth(1, ins), "x86-64", win64P))) ||
+				((op == 96) && alTruthy(xaBeLeafStkFprOkP(nth(3, ins), "x86-64", win64P))) ||
 				(op == 142))) {
 			return 0
 		} else {
@@ -1268,11 +1283,12 @@ func xaBeLeafA64StkAt(code any, i any, stkDesc any, flo any, fhi any, lbls any, 
 	} else if ((!numberp(alTail(rm))) || (alTail(rm) < 0)) {
 		op := alHead(ins)
 		if (numberp(alTail(rm)) &&
+			(alTail(rm) >= -256) &&
 			alTruthy(xaBeLeafPrivSlotP(alTail(rm), flo, fhi)) &&
 			((alEq(op, alSym("ldur-x")) && (!(alTruthy(xaBeLeafA64FpSpP(nth(1, ins)))))) ||
 				(alEq(op, alSym("stur-x")) && (!(alTruthy(xaBeLeafA64FpP(nth(1, ins)))))) ||
-				alEq(op, alSym("ldur-d")) ||
-				alEq(op, alSym("stur-d")))) {
+				(alTruthy(xaBeX64LeafInP(op, []any{alSym("ldur-d"), alSym("stur-d")})) &&
+					alTruthy(xaBeLeafStkFprOkP(nth(1, ins), "aarch64", nil))))) {
 			return 0
 		} else {
 			return alSym("bad")
@@ -1679,9 +1695,19 @@ func xaBeLeafEntryFprCopyP(ins any, isa any, win64P any, flo any, fhi any) any {
 													alEqual(nth(2, ins), 29),
 													func() any {
 														return alAnd(
-															xaBeLeafPrivSlotP(nth(3, ins), flo, fhi),
+															numberp(nth(3, ins)),
 															func() any {
-																return xaBeLeafStkFprOkP(nth(1, ins), isa, nil)
+																return alAnd(
+																	(nth(3, ins) >= -256),
+																	func() any {
+																		return alAnd(
+																			xaBeLeafPrivSlotP(nth(3, ins), flo, fhi),
+																			func() any {
+																				return xaBeLeafStkFprOkP(nth(1, ins), isa, nil)
+																			},
+																		)
+																	},
+																)
 															},
 														)
 													},

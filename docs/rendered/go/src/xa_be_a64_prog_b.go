@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 142 fns, 0 structs | 8 effectful]
+// [Alien pure view (go) | 144 fns, 0 structs | 8 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3710,20 +3710,94 @@ func xaBeA64LeafStackTail(xs any) any {
 	}
 }
 
+// Skip a short label-free, branch-free cold trap-edge stub ending in `(b|b-far L_trap)` (`L_trap != tgt`)
+// immediately followed by `(lbl tgt)`, returning the tail after `(lbl tgt)` or `nil`.
+// local
+func xaBeA64LeafSkipColdEdge(xs any, tgt any, left any) any {
+	if ((xs == nil) || (left < 0)) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := func() any { if pairp(ins) { return alHead(ins) }; return nil }()
+		if alEq(op, alSym("lbl")) {
+			return nil
+		} else if ((alEq(op, alSym("b")) || alEq(op, alSym("b-far"))) &&
+			(!(alEqual(nth(1, ins), tgt))) &&
+			pairp(alTail(xs)) &&
+			alEqual(alHead(alTail(xs)), []any{alSym("lbl"), tgt})) {
+			return alTail(alTail(xs))
+		} else if ((!(xaBeA64LeafBranchPos(op) == nil)) ||
+			alEq(op, alSym("b-far")) ||
+			alEq(op, alSym("ret")) ||
+			alEq(op, alSym("bl")) ||
+			alEq(op, alSym("blr")) ||
+			alEq(op, alSym("br")) ||
+			alEq(op, alSym("brk"))) {
+			return nil
+		} else {
+			return xaBeA64LeafSkipColdEdge(alTail(xs), tgt, alWrap((left - 1)))
+		}
+	}
+}
+
+// True when any instruction in `xs` references label `tgt` as a branch, address, or jump-table target.
+// local
+func xaBeA64LeafLblTargetedP(xs any, tgt any) any {
+	if (xs == nil) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		idx := func() any {
+			__xar_case_k := func() any { if pairp(ins) { return alHead(ins) }; return nil }()
+			switch __xar_case_k {
+			case alSym("b"), alSym("b-far"), alSym("u64-lbl"), alSym("addr"):
+				return 1
+			case alSym("bcond"), alSym("bcond-far"), alSym("cbz"), alSym("cbz-far"), alSym("cbnz"), alSym("cbnz-far"), alSym("adr-lbl"), alSym("adr-lbl-add"), alSym("adr-ldr-x"):
+				return 2
+			case alSym("tbz"), alSym("tbz-far"), alSym("tbnz"), alSym("tbnz-far"), alSym("adr-str-x"):
+				return 3
+			default:
+				return nil
+			}
+		}()
+		if ((!(idx == nil)) && alEqual(nth(idx, ins), tgt)) {
+			return true
+		} else {
+			return xaBeA64LeafLblTargetedP(alTail(xs), tgt)
+		}
+	}
+}
+
 // Remove only entry tag-check branches on proven fixnum arguments/copies.
 // Do not carry facts beyond the straight-line prefix. The MIR walk below
 // starts with *no* valid NZCV or scratch values, including any from a removed guard.
 func xaBeA64LeafStripHead(xs any, fixr any, acc any) any {
-	ins := alHead(xs)
-	op := alHead(ins)
-	r := nth(1, ins)
-	next := nth(1, xs)
+	ins := func() any { if pairp(xs) { return alHead(xs) }; return nil }()
+	op := func() any { if pairp(ins) { return alHead(ins) }; return nil }()
+	r := func() any { if (pairp(ins) && pairp(alTail(ins))) { return nth(1, ins) }; return nil }()
+	next := func() any { if (pairp(xs) && pairp(alTail(xs))) { return nth(1, xs) }; return nil }()
 	if (alEq(op, alSym("tst-bm")) &&
 		alEqual(ins, []any{alSym("tst-bm"), r, 0, 2}) &&
 		alTruthy(xaBeA64InListP(r, fixr)) &&
-		alEq(alHead(next), alSym("bcond")) &&
+		pairp(next) &&
+		(alEq(alHead(next), alSym("bcond")) || alEq(alHead(next), alSym("bcond-far"))) &&
 		alEqual(nth(1, next), "ne")) {
 		return xaBeA64LeafStripHead(alTail(alTail(xs)), fixr, acc)
+	} else if (alEq(op, alSym("tst-bm")) &&
+		alEqual(ins, []any{alSym("tst-bm"), r, 0, 2}) &&
+		alTruthy(xaBeA64InListP(r, fixr)) &&
+		pairp(next) &&
+		(alEq(alHead(next), alSym("bcond")) || alEq(alHead(next), alSym("bcond-far"))) &&
+		alEqual(nth(1, next), "eq")) {
+		tgt := nth(2, next)
+		tail := xaBeA64LeafSkipColdEdge(alTail(alTail(xs)), tgt, 8)
+		if (tail == nil) {
+			return xaRevPrepend(acc, xs)
+		} else if alTruthy(xaBeA64LeafLblTargetedP(tail, tgt)) {
+			return xaRevPrepend(acc, alCons([]any{alSym("lbl"), tgt}, tail))
+		} else {
+			return xaBeA64LeafStripHead(tail, fixr, acc)
+		}
 	} else if alEq(op, alSym("mov-rr")) {
 		new_2 := xaBeX64LeafDropReg(r, fixr, nil)
 		return xaBeA64LeafStripHead(

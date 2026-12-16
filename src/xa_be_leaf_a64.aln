@@ -711,24 +711,66 @@
 ;; `movz`/`movn` + `movk` chain or an `orr` bitmask with xzr; copy links only), never a zero test. W2: every path must
 ;; reach a zero or ordered nonzero test whose nonzero edge leads to the division (`cbz`/`cbnz`, `tbz`/`tbnz` bit 63,
 ;; or reaching `cmp-i`/`cmn-i`/`cmp-r xzr`/`ccmp-i` chain + `bcond`, with straight-line copy alias), never a constant.
-;; True when AArch64 instruction ins writes private frame slot `[x29 + off]` (under optional SP-relative frame size
-;; `ra-s`) or an unknown x29/sp store.
+;; Negative x29 offset of a private AArch64 8-byte spill load or store (`op-fp` via x29 in `[-256, 0)`, or `op-sp`
+;; via sp in `[0, ra-s)` mapping to `< -256` when `256 < ra-s <= 4080`), else nil.
+(def xa-be-a64-leaf-priv-off (ins op-fp op-sp ra-s)
+  (let ((op (if (pairp ins) (car ins) nil)))
+    (cond
+      ((and (eq op op-fp) (fx= (xa-list-len ins) 4) (equal (nth 2 ins) 29) (numberp (nth 3 ins))
+            (fx< (nth 3 ins) 0) (fx>= (nth 3 ins) -256) (fx= (fxand (nth 3 ins) 7) 0))
+       (nth 3 ins))
+      ((and (eq op op-sp) (fx= (xa-list-len ins) 4) (equal (nth 2 ins) 31) (fx> ra-s 256) (fx<= ra-s 4080)
+            (numberp (nth 3 ins)) (fx>= (nth 3 ins) 0) (fx< (nth 3 ins) ra-s) (fx= (fxand (nth 3 ins) 7) 0)
+            (fx< (fx- (nth 3 ins) ra-s) -256))
+       (fx- (nth 3 ins) ra-s))
+      (t nil))))
+
+;; True when AArch64 MIR opcode `op` is a known pure register/control/load instruction that never writes memory.
+(def- xa-be-a64-leaf-non-store-op-p (op)
+  (and (symbolp op)
+       (case op
+         ((lbl nop ret b bcond bcond-far cbz cbnz cbz-far cbnz-far tbz tbnz tbz-far tbnz-far
+           movz movn movk mov-rr neg-r mvn-r clz rbit rev rev32
+           add-i sub-i add-i12 sub-i12 ror-i32 ror-i64 ubfm sbfm
+           and-bm orr-bm eor-bm and-bm0 orr-bm0 eor-bm0
+           add-r sub-r and-r bic-r orr-r orn-r eor-r mul smulh umulh lslv lsrv asrv rorv rorv32
+           sdiv udiv madd msub
+           add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
+           and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
+           adds-r subs-r adds-i subs-i adds-i12 subs-i12
+           cmp-i cmn-i cmp-i12 cmn-i12 tst-bm tst-bm0 cmp-r cmp-r-asr63 tst-r
+           cmp-r-lsl cmp-r-lsr cmp-r-asr tst-r-lsl tst-r-lsr tst-r-asr ccmp-i
+           csel csinc csinv csneg cset adr-ldr-x adr-lbl-add
+           fadd-d fsub-d fmul-d fdiv-d fsqrt-d frintm-d frintp-d frintz-d fmov-dd fcvt-ds fcvt-sd
+           fmadd-d fmsub-d fmov-dx scvtf-dx fmov-xd v-movi0 fmov-di fcmp-d fcsel-d
+           ldr-x ldr-w ldrsw-x ldr-h ldrsh-x ldr-b ldrsb-x
+           ldur-x ldur-w ldursw-x ldur-h ldursh-x ldur-b ldursb-x
+           ldr-d ldr-s ldur-d ldur-s
+           ldr-rx ldr-rw ldr-rh ldr-rb ldrsw-rx ldrsh-rx ldrsb-rx ldr-rd ldr-rs ldp-off) t)
+         (else nil))))
+
+;; True when AArch64 instruction `ins` may write private frame slot `[x29 + off]` (under optional SP-relative frame
+;; size `ra-s`); strictly fail-closed on any store or unknown opcode not proven disjoint.
 (def xa-be-a64-leaf-slot-written-s-p (ins off ra-s)
-  (let ((op (car ins)))
-    (and (xa-be-x64-leaf-in-p op '(stur-x stur-w stur-h stur-b stur-d stur-s str-x str-w str-h str-b str-d str-s stp-off))
-         (cond
-           ((xa-be-x64-leaf-in-p op '(stur-x stur-d))
-            (and (equal (nth 2 ins) 29) (numberp (nth 3 ins))
-                 (fx< (nth 3 ins) (fx+ off 8)) (fx< off (fx+ (nth 3 ins) 8))))
-           ((and (xa-be-x64-leaf-in-p op '(str-x str-d)) (equal (nth 2 ins) 31) (fx> ra-s 256))
-            (or (not (numberp (nth 3 ins)))
-                (let ((so (fx- (nth 3 ins) ra-s)))
-                  (and (fx< so (fx+ off 8)) (fx< off (fx+ so 8))))))
-           (t t)))))
+  (if (not (pairp ins))
+    t
+    (let ((op (car ins)))
+      (cond
+        ((xa-be-a64-leaf-non-store-op-p op) nil)
+        ((and (xa-be-x64-leaf-in-p op '(stur-x stur-d)) (fx= (xa-list-len ins) 4) (equal (nth 2 ins) 29))
+         (or (not (numberp (nth 3 ins)))
+             (and (fx< (nth 3 ins) (fx+ off 8)) (fx< off (fx+ (nth 3 ins) 8)))))
+        ((and (xa-be-x64-leaf-in-p op '(str-x str-d)) (fx= (xa-list-len ins) 4) (equal (nth 2 ins) 31)
+              (fx> ra-s 256) (fx<= ra-s 4080))
+         (or (not (numberp (nth 3 ins)))
+             (let ((so (fx- (nth 3 ins) ra-s)))
+               (and (fx< so (fx+ off 8)) (fx< off (fx+ so 8))))))
+        (t t)))))
 
 ;; Backward-compatible 2-argument wrapper for `xa-be-a64-leaf-slot-written-s-p`.
 (def xa-be-a64-leaf-slot-written-p (ins off) (xa-be-a64-leaf-slot-written-s-p ins off 0))
 
+;; W1/W2 backward divisor walk on the swept AArch64 MIR stream, following register and private-slot copies.
 (def xa-be-a64-leaf-wwalk (code preds p cur sar-p w zin ra-s seen fuel)
   (cond
     ((or (fx< p 0) (fx<= fuel 0)) nil)
@@ -744,10 +786,7 @@
                    cur sar-p w zin ra-s (put seen l (cons st prev)) (fx- fuel 1))))))
          ((fx< cur 0)
           (cond
-            ((and (xa-be-a64-leaf-gpr-p (nth 1 ins))
-                  (or (and (eq op 'stur-x) (equal (nth 2 ins) 29) (equal (nth 3 ins) cur))
-                      (and (eq op 'str-x) (equal (nth 2 ins) 31) (fx> ra-s 256) (numberp (nth 3 ins))
-                           (equal (fx- (nth 3 ins) ra-s) cur))))
+            ((and (xa-be-a64-leaf-gpr-p (nth 1 ins)) (equal (xa-be-a64-leaf-priv-off ins 'stur-x 'str-x ra-s) cur))
              (xa-be-a64-leaf-wwalk code preds (fx- p 1) (nth 1 ins) sar-p w zin ra-s seen (fx- fuel 1)))
             ((xa-be-a64-leaf-slot-written-s-p ins cur ra-s) nil)
             (t (xa-be-a64-leaf-wwalk code preds (fx- p 1) cur sar-p w zin ra-s seen (fx- fuel 1)))))
@@ -758,10 +797,8 @@
          ((not (xa-be-a64-leaf-writes-p ins cur)) (xa-be-a64-leaf-wwalk code preds (fx- p 1) cur sar-p w zin ra-s seen (fx- fuel 1)))
          ((and (eq op 'mov-rr) (xa-be-a64-leaf-gpr-p (nth 2 ins)))
           (xa-be-a64-leaf-wwalk code preds (fx- p 1) (nth 2 ins) sar-p w zin ra-s seen (fx- fuel 1)))
-         ((and (eq op 'ldur-x) (equal (nth 2 ins) 29) (numberp (nth 3 ins)) (fx< (nth 3 ins) 0))
-          (xa-be-a64-leaf-wwalk code preds (fx- p 1) (nth 3 ins) sar-p w zin ra-s seen (fx- fuel 1)))
-         ((and (eq op 'ldr-x) (equal (nth 2 ins) 31) (fx> ra-s 256) (numberp (nth 3 ins)) (fx< (fx- (nth 3 ins) ra-s) 0))
-          (xa-be-a64-leaf-wwalk code preds (fx- p 1) (fx- (nth 3 ins) ra-s) sar-p w zin ra-s seen (fx- fuel 1)))
+         ((not (null (xa-be-a64-leaf-priv-off ins 'ldur-x 'ldr-x ra-s)))
+          (xa-be-a64-leaf-wwalk code preds (fx- p 1) (xa-be-a64-leaf-priv-off ins 'ldur-x 'ldr-x ra-s) sar-p w zin ra-s seen (fx- fuel 1)))
          ((and (eq op 'sbfm) (equal (nth 3 ins) 3) (equal (nth 4 ins) 63) (not sar-p) (xa-be-leaf-sar-ok-p w) (xa-be-a64-leaf-gpr-p (nth 2 ins))
                (xa-be-a64-leaf-zwalk code preds (fx- p 1) (nth 2 ins) zin (map) 256))
           (xa-be-a64-leaf-wwalk code preds (fx- p 1) (nth 2 ins) t w zin ra-s seen (fx- fuel 1)))
@@ -845,37 +882,81 @@
             (or (fx>= (nth 4 ins) 3) (xa-be-a64-leaf-zwalk code preds q b zin seen h))))
       (t nil))))
 
+;; True when AArch64 instruction ins may write bound operand location loc (`(gpr . r)` or `(mem . off)`).
+(def xa-be-a64-leaf-loc-written-p (ins loc ra-s)
+  (if (eq (car loc) 'gpr) (xa-be-a64-leaf-writes-p ins (cdr loc)) (xa-be-a64-leaf-slot-written-s-p ins (cdr loc) ra-s)))
+
+;; True when ins copies chain location cur into bound location loc (register move, private spill, or private reload).
+(def xa-be-a64-leaf-copy-into-loc-p (ins cur loc ra-s)
+  (and (pairp ins)
+       (cond
+         ((and (eq (car loc) 'gpr) (eq (car cur) 'gpr)) (equal ins (list 'mov-rr (cdr loc) (cdr cur))))
+         ((and (eq (car loc) 'mem) (eq (car cur) 'gpr))
+          (and (equal (nth 1 ins) (cdr cur)) (equal (xa-be-a64-leaf-priv-off ins 'stur-x 'str-x ra-s) (cdr loc))))
+         ((and (eq (car loc) 'gpr) (eq (car cur) 'mem))
+          (and (equal (nth 1 ins) (cdr loc)) (equal (xa-be-a64-leaf-priv-off ins 'ldur-x 'ldr-x ra-s) (cdr cur))))
+         (t nil))))
+
+;; Chain location just before AArch64 ins for cur (`(gpr . r)` or `(mem . off)`): cur if untouched, the copy/spill/reload
+;; source, `'done` for an exact `(imm . u)` materialization, else `'fail`.
+(def xa-be-a64-leaf-chain-src (code p ins cur loc ra-s)
+  (let ((op (if (pairp ins) (car ins) nil)))
+    (cond
+      ((eq (car cur) 'gpr)
+       (let ((r (cdr cur)))
+         (cond
+           ((not (xa-be-a64-leaf-writes-p ins r)) cur)
+           ((not (equal (nth 1 ins) r)) 'fail)
+           ((and (eq op 'mov-rr) (xa-be-a64-leaf-gpr-p (nth 2 ins))) (cons 'gpr (nth 2 ins)))
+           ((not (null (xa-be-a64-leaf-priv-off ins 'ldur-x 'ldr-x ra-s)))
+            (cons 'mem (xa-be-a64-leaf-priv-off ins 'ldur-x 'ldr-x ra-s)))
+           ((and (eq (car loc) 'imm) (xa-be-x64-leaf-in-p op '(movz movn movk orr-bm orr-bm0)))
+            (let ((v (xa-be-a64-leaf-imm-word code p r nil))) (if (and (numberp v) (= v (cdr loc))) 'done 'fail)))
+           (t 'fail))))
+      ((and (xa-be-a64-leaf-gpr-p (nth 1 ins)) (equal (xa-be-a64-leaf-priv-off ins 'stur-x 'str-x ra-s) (cdr cur)))
+       (cons 'gpr (nth 1 ins)))
+      ((xa-be-a64-leaf-slot-written-s-p ins (cdr cur) ra-s) 'fail)
+      (t cur))))
+
 ;; Operand binding (Section 3.4 (a); Sol R2-H1): true when register r holds, just after index p on EVERY path, the value
-;; of the AIR operand location loc recorded in the division's identity tag: `(imm . u)` a materialization of the exact
-;; word u reached through `mov-rr` copies; `(gpr . g)` a `mov-rr` copy chain that reads g, or copies its value into g, at a
-;; point after which g is never rewritten on the way to the division. Any other write of the chain, a revisited label, or
-;; the entry fails.
-(def xa-be-a64-leaf-bind-p (code preds p r loc)
-  (and (pairp loc) (xa-be-x64-leaf-in-p (car loc) '(imm gpr)) (numberp (cdr loc)) (xa-be-a64-leaf-gpr-p r)
-       (xa-be-a64-leaf-bwalk code preds p r loc nil (map) 512)))
-(def xa-be-a64-leaf-bwalk (code preds p cur loc dirty seen fuel)
+;; of the AIR operand location loc recorded in the division's identity tag (`(imm . u)`, `(gpr . g)`, or private
+;; `(mem . off)` reached through `mov-rr`, `ldur-x`/`stur-x`, and SP-relative `ldr-x`/`str-x` under frame size `ra-s`).
+(def xa-be-a64-leaf-bind-s-p (code preds p r loc ra-s)
+  (and (pairp loc) (xa-be-x64-leaf-in-p (car loc) '(imm gpr mem)) (numberp (cdr loc))
+       (or (not (eq (car loc) 'mem)) (fx< (cdr loc) 0))
+       (xa-be-a64-leaf-gpr-p r)
+       (xa-be-a64-leaf-bwalk code preds p (cons 'gpr r) loc ra-s nil (map) 512)))
+
+;; Backward-compatible 5-argument wrapper for `xa-be-a64-leaf-bind-s-p`.
+(def xa-be-a64-leaf-bind-p (code preds p r loc) (xa-be-a64-leaf-bind-s-p code preds p r loc 0))
+
+;; Backward CFG walk verifying that chain location cur holds bound location loc without intervening clobber.
+(def xa-be-a64-leaf-bwalk (code preds p cur loc ra-s dirty seen fuel)
   (cond
-    ((and (eq (car loc) 'gpr) (equal cur (cdr loc)) (not dirty)) t)
+    ((and (equal cur loc) (not dirty)) t)
     ((or (fx< p 0) (fx<= fuel 0)) nil)
     (t
      (let* ((ins (vec-ref code p)) (op (car ins)))
-       (cond
-         ((eq op 'lbl)
-          (let ((l (nth 1 ins)) (fp (xa-be-leaf-mir-fall-pred code p "aarch64")))
-            (if (or (has seen l) (fx= p 0) (and (not (has preds l)) (fx< fp 0))) nil
-              (xa-be-a64-leaf-bpreds code preds (if (has preds l) (get preds l) nil) fp cur loc dirty (put seen l t) (fx- fuel 1)))))
-         ((and (not dirty) (eq (car loc) 'gpr) (equal ins (list 'mov-rr (cdr loc) cur))) t)
-         ((not (xa-be-a64-leaf-writes-p ins cur))
-          (xa-be-a64-leaf-bwalk code preds (fx- p 1) cur loc (or dirty (and (eq (car loc) 'gpr) (xa-be-a64-leaf-writes-p ins (cdr loc)))) seen (fx- fuel 1)))
-         ((and (eq op 'mov-rr) (xa-be-a64-leaf-gpr-p (nth 2 ins)))
-          (xa-be-a64-leaf-bwalk code preds (fx- p 1) (nth 2 ins) loc dirty seen (fx- fuel 1)))
-         ((and (eq (car loc) 'imm) (xa-be-x64-leaf-in-p op '(movz movn movk orr-bm orr-bm0)))
-          (let ((v (xa-be-a64-leaf-imm-word code p cur nil))) (and (numberp v) (= v (cdr loc)))))
-         (t nil))))))
-(def xa-be-a64-leaf-bpreds (code preds js fp cur loc dirty seen fuel)
+       (if (eq op 'lbl)
+         (let ((l (nth 1 ins)) (fp (xa-be-leaf-mir-fall-pred code p "aarch64")))
+           (if (or (has seen l) (fx= p 0) (and (not (has preds l)) (fx< fp 0)))
+             nil
+             (xa-be-a64-leaf-bpreds code preds (if (has preds l) (get preds l) nil) fp cur loc ra-s dirty (put seen l t) (fx- fuel 1))))
+         (let ((c1 (xa-be-a64-leaf-chain-src code p ins cur loc ra-s)))
+           (cond
+             ((and (not dirty) (xa-be-a64-leaf-copy-into-loc-p ins cur loc ra-s)) t)
+             ((eq c1 'done) t)
+             ((eq c1 'fail) nil)
+             (t (xa-be-a64-leaf-bwalk code preds (fx- p 1) c1 loc ra-s
+                  (or dirty (and (not (eq (car loc) 'imm)) (xa-be-a64-leaf-loc-written-p ins loc ra-s)))
+                  seen (fx- fuel 1))))))))))
+
+;; Continue operand-binding walk across all branch predecessors and fallthrough predecessor of a label.
+(def xa-be-a64-leaf-bpreds (code preds js fp cur loc ra-s dirty seen fuel)
   (cond
-    ((null js) (or (fx< fp 0) (xa-be-a64-leaf-bwalk code preds fp cur loc dirty seen fuel)))
-    (t (and (xa-be-a64-leaf-bwalk code preds (car js) cur loc dirty seen fuel) (xa-be-a64-leaf-bpreds code preds (cdr js) fp cur loc dirty seen fuel)))))
+    ((null js) (or (fx< fp 0) (xa-be-a64-leaf-bwalk code preds fp cur loc ra-s dirty seen fuel)))
+    (t (and (xa-be-a64-leaf-bwalk code preds (car js) cur loc ra-s dirty seen fuel)
+            (xa-be-a64-leaf-bpreds code preds (cdr js) fp cur loc ra-s dirty seen fuel)))))
 
 ;; Check every sdiv/udiv of the swept AArch64 clone (Sol R2-H1) against the validator's per-division witness table wits
 ;; (`(name kind . val)` records), with zin the tagged entry registers: every division must carry the identity tag
@@ -897,8 +978,8 @@
                 (nm (if (xa-be-leaf-div-tag-p tag) (nth 1 tag) nil))
                 (w (if (and nm (not (has done nm))) (xa-be-leaf-wit-of wits nm) nil)))
            (and w (xa-be-a64-leaf-gpr-p (nth 2 ins)) (xa-be-a64-leaf-gpr-p (nth 3 ins))
-                (xa-be-a64-leaf-bind-p code preds (fx- i 1) (nth 2 ins) (nth 2 tag))
-                (xa-be-a64-leaf-bind-p code preds (fx- i 1) (nth 3 ins) (nth 3 tag))
+                (xa-be-a64-leaf-bind-s-p code preds (fx- i 1) (nth 2 ins) (nth 2 tag) ra-s)
+                (xa-be-a64-leaf-bind-s-p code preds (fx- i 1) (nth 3 ins) (nth 3 tag) ra-s)
                 (xa-be-a64-leaf-wwalk code preds (fx- i 1) (nth 3 ins) nil w zin ra-s (map) 512)
                 (xa-be-a64-leaf-div-scan code preds (fx+ i 1) wits zin ra-s (put done nm t)))))
         (t (xa-be-a64-leaf-div-scan code preds (fx+ i 1) wits zin ra-s done))))))
@@ -1293,7 +1374,7 @@
                         (xa-be-leaf-stk-desc-matches-cls-p stk-desc stk-cls tags)
                         (xa-be-leaf-prefix-ok-ex3-p (xa-air-list-to-vec body1) "aarch64"
                           (if raw-p bail nil) stk-desc flo fhi nil div-ok mem-m n ro-err-p))
-                   (or (not (and raw-p (fx> n 256)))
+                   (or (not (and raw-p (or (fx> n 256) (fx> ra-s 256))))
                        (xa-be-leaf-prefix-ok-ex3-p (xa-air-list-to-vec body1) "aarch64"
                          bail nil flo fhi nil div-ok mem-m n ro-err-p))))
          (body2 (if (and stk-ok ro-err-p) (xa-be-leaf-merge-ro-bail body1 "aarch64" (xa-be-leaf-bail-lbl c-sym) (cat ".Lleaf_bail_ro_" c-sym) nil) body1))

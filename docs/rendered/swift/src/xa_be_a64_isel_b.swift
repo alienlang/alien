@@ -4427,15 +4427,15 @@ func xaBeA64EmitMulOvfCore(_ dRes: Any?, _ dFlag: Any?, _ matFlagP: Any?, _ dg: 
                 return xaBeA64Emit(["cmp-r-asr63", 16, dg], __th_5)
             } else {
                 let t0 = xaBeA64PickGprTemp(nil)
-                let tmp0 = xaBeA64FrTmp0(fr)
+                let tmp0 = xaBeA64MemXloc(xaBeA64FrTmp0(fr), fr)
                 let __th_1 = st
-                let __th_2 = xaBeA64EmitStoreOff("x", t0, 29, tmp0, 17, __th_1)
+                let __th_2 = xaBeA64StoreGpr(tmp0, t0, __th_1)
                 let __th_3 = xaBeA64LoadOpGpr(lhs, t0, locMap, vmap, fr, nil, dataMap, __th_2)
                 let __th_4 = xaBeA64LoadOpGpr(rhs, 17, locMap, vmap, fr, nil, dataMap, __th_3)
                 let __th_5 = xaBeA64Emit(["smulh", 16, t0, 17], __th_4)
                 let __th_6 = xaBeA64Emit(["mul", 17, t0, 17], __th_5)
                 let __th_7 = xaBeA64Emit(["cmp-r-asr63", 16, 17], __th_6)
-                return xaBeA64EmitLoadOff("x", t0, 29, tmp0, 17, __th_7)
+                return xaBeA64LoadGpr(tmp0, t0, __th_7)
             }
         }())
         let sSt = ({

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 142 fns, 0 structs | 8 effectful]
+# [Alien pure view (python) | 144 fns, 0 structs | 8 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3467,20 +3467,75 @@ def xa_be_a64_leaf_stack_tail(xs):
     else:
         return xs
 
+# Skip a short label-free, branch-free cold trap-edge stub ending in `(b|b-far L_trap)` (`L_trap != tgt`)
+# immediately followed by `(lbl tgt)`, returning the tail after `(lbl tgt)` or `nil`.
+# local
+def xa_be_a64_leaf_skip_cold_edge(xs, tgt, left):
+    if ((xs is None) or (left < 0)):
+        return None
+    else:
+        ins = head(xs)
+        op = (head(ins) if pairp(ins) else None)
+        if al_eq(op, sym("lbl")):
+            return None
+        elif ((al_eq(op, sym("b")) or al_eq(op, sym("b-far"))) and
+            (not al_equal(nth(1, ins), tgt)) and
+            pairp(tail(xs)) and
+            al_equal(head(tail(xs)), [sym("lbl"), tgt])):
+            return tail(tail(xs))
+        elif ((not (xa_be_a64_leaf_branch_pos(op) is None)) or
+            al_eq(op, sym("b-far")) or
+            al_eq(op, sym("ret")) or
+            al_eq(op, sym("bl")) or
+            al_eq(op, sym("blr")) or
+            al_eq(op, sym("br")) or
+            al_eq(op, sym("brk"))):
+            return None
+        else:
+            return xa_be_a64_leaf_skip_cold_edge(tail(xs), tgt, al_wrap((left - 1)))
+
+# True when any instruction in `xs` references label `tgt` as a branch, address, or jump-table target.
+# local
+def xa_be_a64_leaf_lbl_targeted_p(xs, tgt):
+    if (xs is None):
+        return None
+    else:
+        ins = head(xs)
+        idx = (lambda __xar_k: (1 if al_equal(__xar_k, sym("b")) or al_equal(__xar_k, sym("b-far")) or al_equal(__xar_k, sym("u64-lbl")) or al_equal(__xar_k, sym("addr")) else (2 if al_equal(__xar_k, sym("bcond")) or al_equal(__xar_k, sym("bcond-far")) or al_equal(__xar_k, sym("cbz")) or al_equal(__xar_k, sym("cbz-far")) or al_equal(__xar_k, sym("cbnz")) or al_equal(__xar_k, sym("cbnz-far")) or al_equal(__xar_k, sym("adr-lbl")) or al_equal(__xar_k, sym("adr-lbl-add")) or al_equal(__xar_k, sym("adr-ldr-x")) else (3 if al_equal(__xar_k, sym("tbz")) or al_equal(__xar_k, sym("tbz-far")) or al_equal(__xar_k, sym("tbnz")) or al_equal(__xar_k, sym("tbnz-far")) or al_equal(__xar_k, sym("adr-str-x")) else None))))((head(ins) if pairp(ins) else None))
+        if ((not (idx is None)) and al_equal(nth(idx, ins), tgt)):
+            return True
+        else:
+            return xa_be_a64_leaf_lbl_targeted_p(tail(xs), tgt)
+
 # Remove only entry tag-check branches on proven fixnum arguments/copies.
 # Do not carry facts beyond the straight-line prefix. The MIR walk below
 # starts with *no* valid NZCV or scratch values, including any from a removed guard.
 def xa_be_a64_leaf_strip_head(xs, fixr, acc):
-    ins = head(xs)
-    op = head(ins)
-    r = nth(1, ins)
-    next = nth(1, xs)
+    ins = (head(xs) if pairp(xs) else None)
+    op = (head(ins) if pairp(ins) else None)
+    r = (nth(1, ins) if (pairp(ins) and pairp(tail(ins))) else None)
+    next = (nth(1, xs) if (pairp(xs) and pairp(tail(xs))) else None)
     if (al_eq(op, sym("tst-bm")) and
         al_equal(ins, [sym("tst-bm"), r, 0, 2]) and
         al_truthy(xa_be_a64_in_list_p(r, fixr)) and
-        al_eq(head(next), sym("bcond")) and
+        pairp(next) and
+        (al_eq(head(next), sym("bcond")) or al_eq(head(next), sym("bcond-far"))) and
         al_equal(nth(1, next), "ne")):
         return xa_be_a64_leaf_strip_head(tail(tail(xs)), fixr, acc)
+    elif (al_eq(op, sym("tst-bm")) and
+        al_equal(ins, [sym("tst-bm"), r, 0, 2]) and
+        al_truthy(xa_be_a64_in_list_p(r, fixr)) and
+        pairp(next) and
+        (al_eq(head(next), sym("bcond")) or al_eq(head(next), sym("bcond-far"))) and
+        al_equal(nth(1, next), "eq")):
+        tgt = nth(2, next)
+        tail_2 = xa_be_a64_leaf_skip_cold_edge(tail(tail(xs)), tgt, 8)
+        if (tail_2 is None):
+            return xa_rev_prepend(acc, xs)
+        elif al_truthy(xa_be_a64_leaf_lbl_targeted_p(tail_2, tgt)):
+            return xa_rev_prepend(acc, cons([sym("lbl"), tgt], tail_2))
+        else:
+            return xa_be_a64_leaf_strip_head(tail_2, fixr, acc)
     elif al_eq(op, sym("mov-rr")):
         new = xa_be_x64_leaf_drop_reg(r, fixr, None)
         return xa_be_a64_leaf_strip_head(tail(xs), (cons(r, new) if al_truthy(xa_be_a64_in_list_p(nth(2, ins), fixr)) else new), cons(ins, acc))
