@@ -2817,3 +2817,58 @@
       ((equal p6 "l.ule:") (cat "l.ugt:" (substring key 6 n)))
       ((equal p6 "l.ugt:") (cat "l.ule:" (substring key 6 n)))
       (t nil))))
+
+;; Fast O(1) zero-allocation check: if `bref` (`(blk-ref tgt args)`) can be bypassed through a 0-param non-handler
+;; 0-inst or 1-const `(jump J ...)` block in `blocks`/`blkidx`, return `J`; otherwise return `nil`.
+(def- xa-air-brs-arm-hop (bref bnm blocks blkidx)
+  (let* ((tgt (nth 1 bref))
+         (args (nth 2 bref))
+         (bid (if (and (null args) (not (equal tgt bnm))) (get blkidx tgt) nil)))
+    (if (null bid)
+      nil
+      (let* ((b (vec-ref blocks bid))
+             (tm (xa-air-blk-term b))
+             (tas (if (null tm) nil (xa-air-term-args tm))))
+        (if (and (null (xa-air-blk-params b))
+                 (not (xa-air-opt-tags-has-p (xa-air-blk-attrs b) "handler"))
+                 (not (null tm))
+                 (equal (xa-air-opt-licm-opstr (xa-air-term-op tm)) "jump")
+                 (pairp tas) (null (cdr tas))
+                 (pairp (car tas)) (eq (car (car tas)) 'blk-ref)
+                 (not (equal (nth 1 (car tas)) tgt))
+                 (not (equal (nth 1 (car tas)) bnm)))
+          (let* ((ni (xa-air-v-ninsts (xa-air-blk-insts b))))
+            (if (or (fx= ni 0)
+                    (and (fx= ni 1)
+                         (equal (xa-air-opt-licm-opstr (xa-air-inst-op (xa-air-v-inst-at (xa-air-blk-insts b) 0))) "h.const")))
+              (nth 1 (car tas))
+              nil))
+          nil)))))
+
+;; Fast O(nb) zero-allocation pre-check: true iff `blocks[i..nb-1]` contains at least one `br` whose two arms can
+;; possibly resolve to the same join block (same-target `br` or 0/1-inst-const diamond). Sound superset of
+;; `xa-air-brs-rewrite-blks`.
+(def xa-air-brs-has-cand-p (blocks blkidx (i i64) (nb i64)) -> bool
+  (if (fx>= i nb) nil
+    (let* ((blk (vec-ref blocks i))
+           (tm (xa-air-blk-term blk))
+           (targs (if (null tm) nil (xa-air-term-args tm)))
+           (hit
+             (if (and (not (null tm))
+                      (equal (xa-air-opt-licm-opstr (xa-air-term-op tm)) "br")
+                      (fx= (xa-list-len targs) 3)
+                      (xa-air-opt-licm-var-p (nth 0 targs))
+                      (pairp (nth 1 targs)) (eq (car (nth 1 targs)) 'blk-ref)
+                      (pairp (nth 2 targs)) (eq (car (nth 2 targs)) 'blk-ref))
+               (let* ((bnm (xa-air-blk-name blk))
+                      (t1 (nth 1 (nth 1 targs)))
+                      (t2 (nth 1 (nth 2 targs))))
+                 (if (and (equal t1 t2) (not (equal t1 bnm)))
+                   t
+                   (let* ((j1 (xa-air-brs-arm-hop (nth 1 targs) bnm blocks blkidx))
+                          (j2 (xa-air-brs-arm-hop (nth 2 targs) bnm blocks blkidx)))
+                     (or (and (not (null j1)) (equal j1 t2) (not (equal j1 bnm)))
+                         (and (not (null j2)) (equal t1 j2) (not (equal j2 bnm)))
+                         (and (not (null j1)) (not (null j2)) (equal j1 j2) (not (equal j1 bnm)))))))
+               nil)))
+      (if hit t (xa-air-brs-has-cand-p blocks blkidx (fx+ i 1) nb)))))
