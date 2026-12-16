@@ -397,7 +397,6 @@
            (op (xa-air-inst-op ins0))
            (args (xa-air-inst-args ins0))
            (facts0 (xa-air-inst-facts ins0))
-           (isrc (xa-air-inst-src ins0))
            (attrs (xa-air-inst-attrs ins0))
            (opstr (if (stringp op) op (str op)))
            (d0 (if (pairp dsts) (xa-air-v-dst-name (car dsts)) nil))
@@ -420,22 +419,40 @@
                    (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil)) t mv-m))
                (let* ((kf (xa-air-opt-h-kind-to-fact kind))
                       (nfacts (if (null kf) facts0 (xa-air-opt-facts-add facts0 kf)))
-                      (nins (xa-air-mk-inst dsts "h.const" (list x-op) nfacts isrc attrs))
+                      (nins (xa-air-mk-inst dsts "h.const" (list x-op) nfacts (xa-air-inst-src ins0) attrs))
                       (nfm (xa-air-opt-fmap-add-list fm d0 nfacts)))
                  (xa-air-opt-h-facts-insts insts (fx+ i 1) n nfm chk-m cond-m carcdr-m cint-m shr1-m subst npre-fm npre-chk nhas-ce
-                   (xa-air-opt-l-sr-acc insts i nins acc chg t) t mv-m)))
+                   (if chg (cons nins acc) (cons nins (xa-air-opt-gvn-prefix insts 0 i nil))) t mv-m)))
              (let* ((kf (xa-air-opt-h-kind-to-fact kind))
                     (nfacts (if (null kf) facts0 (xa-air-opt-facts-add facts0 kf)))
                     (fchg (not (equal nfacts facts0)))
-                    (nins (if fchg (xa-air-mk-inst dsts op args nfacts isrc attrs) ins0))
+                    (nins (if fchg (xa-air-mk-inst dsts op args nfacts (xa-air-inst-src ins0) attrs) ins0))
                     (fm1 (xa-air-opt-fmap-add-list fm d0 nfacts))
                     (xvar (if (eq (xa-air-v-op-tag x-op) 'var) (xa-air-v-op-arg1 x-op) nil))
                     (fm2 (xa-air-opt-h-facts-check-source xvar kf carcdr-m fm1))
                     (nchk (if (stringp xvar)
                             (xa-air-opt-fmap-put-once chk-m (xa-air-opt-h-chk-key xvar kind) (list d0))
                             chk-m)))
-               (xa-air-opt-h-facts-insts insts (fx+ i 1) n fm2 nchk cond-m carcdr-m cint-m shr1-m subst npre-fm npre-chk nhas-ce
-                 (xa-air-opt-l-sr-acc insts i nins acc chg (or sub-chg fchg)) (or chg sub-chg fchg) mv-m)))))
+               (xa-air-opt-h-facts-insts insts
+                 (fx+ i 1)
+                 n
+                 fm2
+                 nchk
+                 cond-m
+                 carcdr-m
+                 cint-m
+                 shr1-m
+                 subst
+                 npre-fm
+                 npre-chk
+                 nhas-ce
+                 (cond
+                   (chg (cons nins acc))
+                   ((or sub-chg fchg)
+                    (cons nins (xa-air-opt-gvn-prefix insts 0 i nil)))
+                   (t nil))
+                 (or chg sub-chg fchg)
+                 mv-m)))))
 
         (class
          (let* ((spec (xa-air-opt-h-facts-test-spec class opstr args cond-m))
@@ -445,11 +462,28 @@
                 (truth (xa-air-opt-h-facts-test-truth class xf kind)))
            (if (eq truth 'unknown)
              (let ((ncond (xa-air-opt-h-facts-test-source class cond-m d0 x-op kind)))
-               (xa-air-opt-h-facts-insts insts (fx+ i 1) n fm chk-m ncond carcdr-m cint-m shr1-m subst npre-fm npre-chk nhas-ce
-                 (xa-air-opt-l-sr-acc insts i ins0 acc chg sub-chg) (or chg sub-chg) mv-m))
-             (let ((nins (xa-air-opt-h-b1-fold-inst dsts isrc attrs truth)))
+               (xa-air-opt-h-facts-insts insts
+                 (fx+ i 1)
+                 n
+                 fm
+                 chk-m
+                 ncond
+                 carcdr-m
+                 cint-m
+                 shr1-m
+                 subst
+                 npre-fm
+                 npre-chk
+                 nhas-ce
+                 (cond
+                   (chg (cons ins0 acc))
+                   (sub-chg (cons ins0 (xa-air-opt-gvn-prefix insts 0 i nil)))
+                   (t nil))
+                 (or chg sub-chg)
+                 mv-m))
+             (let ((nins (xa-air-opt-h-b1-fold-inst dsts (xa-air-inst-src ins0) attrs truth)))
                (xa-air-opt-h-facts-insts insts (fx+ i 1) n fm chk-m (put cond-m d0 (list 'k truth)) carcdr-m cint-m shr1-m subst
-                 npre-fm npre-chk nhas-ce (xa-air-opt-l-sr-acc insts i nins acc chg t) t mv-m)))))
+                 npre-fm npre-chk nhas-ce (if chg (cons nins acc) (cons nins (xa-air-opt-gvn-prefix insts 0 i nil))) t mv-m)))))
 
         (t
          (let* ((single-dst (and (pairp dsts) (null (cdr dsts))))
@@ -459,19 +493,35 @@
                 (nattrs (if (null er) attrs (car er)))
                 (post-fact (cdr er))
                 (fchg (or (not (equal nfacts facts0)) (not (equal nattrs attrs))))
-                (nins (if fchg
-                        (xa-air-mk-inst dsts op args nfacts isrc nattrs)
-                        ins0))
-                (nfm (xa-air-opt-h-mv-seed-fm opstr dsts args nattrs mv-m
-                       (xa-air-opt-h-facts-def-map opstr d0 args nfacts post-fact carcdr-m fm)))
+                (nins (if fchg (xa-air-mk-inst dsts op args nfacts (xa-air-inst-src ins0) nattrs) ins0))
+                (fm0 (xa-air-opt-h-facts-def-map opstr d0 args nfacts post-fact carcdr-m fm))
+                (nfm (if (and (not (null mv-m)) (not single-dst) (pairp dsts)) (xa-air-opt-h-mv-seed-fm opstr dsts args nattrs mv-m fm0) fm0))
                 (is-aexit (equal opstr "h.arena.exit"))
                 (nchk (if is-aexit (xa-air-opt-fmap-empty) chk-m))
                 (npre-chk2 (if (and is-aexit nhas-ce) (xa-air-opt-fmap-empty) npre-chk))
                 (ncarcdr (xa-air-opt-h-facts-carcdr-map is-aexit single-dst opstr d0 args carcdr-m))
-                (ncint (xa-air-opt-h-facts-cint-map opstr d0 args cint-m))
-                (nshr1 (xa-air-opt-h-facts-shr1-map opstr d0 args cint-m shr1-m)))
-           (xa-air-opt-h-facts-insts insts (fx+ i 1) n nfm nchk (xa-air-opt-h-note-cond-src cond-m opstr d0 args) ncarcdr
-             ncint nshr1 subst npre-fm npre-chk2 nhas-ce (xa-air-opt-l-sr-acc insts i nins acc chg (or sub-chg fchg)) (or chg sub-chg fchg) mv-m)))))))
+                (ncint (if (and (stringp d0) (equal opstr "h.const")) (xa-air-opt-h-facts-cint-map opstr d0 args cint-m) cint-m))
+                (nshr1 (if (and (stringp d0) (or (equal opstr "h.fx.shr") (equal opstr "h.refine"))) (xa-air-opt-h-facts-shr1-map opstr d0 args cint-m shr1-m) shr1-m)))
+           (xa-air-opt-h-facts-insts insts
+             (fx+ i 1)
+             n
+             nfm
+             nchk
+             (xa-air-opt-h-note-cond-src cond-m opstr d0 args)
+             ncarcdr
+             ncint
+             nshr1
+             subst
+             npre-fm
+             npre-chk2
+             nhas-ce
+             (cond
+               (chg (cons nins acc))
+               ((or sub-chg fchg)
+                (cons nins (xa-air-opt-gvn-prefix insts 0 i nil)))
+               (t nil))
+             (or chg sub-chg fchg)
+             mv-m)))))))
 
 ;; Checks whether an AIR-H opcode consumes two fixnum-fast-path operands (for k0/k1 fixnum attribute hints).
 (def xa-air-opt-h-fix2-op-p (opstr)
