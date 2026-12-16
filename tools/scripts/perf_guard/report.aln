@@ -3,7 +3,7 @@
 (module perf_guard.report
   (export fmt-ratio-2 fmt-bp row-line print-rows print-msgs
           count-verdict count-ratchetable unit-of jstr emit-str-vec
-          collect-provenance report-json-v2 write-error-report compare-reports)
+          collect-provenance report-json-v2 write-error-report compare-reports-diff compare-reports)
 
   (import sh :as sh)
   (import str :as s)
@@ -243,6 +243,8 @@
     (let* ((p (if (mapp prov) prov (make-map)))
            (fl (if (has p "flags") (get p "flags") nil))
            (s2m (js/jget-str p "stage2_rss_mode" ""))
+           (has-s2r (has p "stage2_rss_ratchet_ok"))
+           (s2r (if (and has-s2r (not (null (get p "stage2_rss_ratchet_ok")))) "true" "false"))
            (ordered (append (filter-rows rows t app-row-fn nil) (filter-rows rows nil app-row-fn nil))))
       (cat "{\"schema\":\"alien-perf-guard-report/v2\""
            ",\"run_id\":" (jstr (js/jget-str p "run_id" ""))
@@ -254,6 +256,7 @@
            ",\"host\":" (jstr (js/jget-str p "host" ""))
            ",\"perf\":" (if perf-ok "true" "false")
            (if (equal s2m "") "" (cat ",\"stage2_rss_mode\":" (jstr s2m)))
+           (if has-s2r (cat ",\"stage2_rss_ratchet_ok\":" s2r) "")
            ",\"flags\":" (emit-str-vec (if (pairp fl) fl nil) "")
            ",\"expected_count\":" (str (js/jget-int p "expected_count" 0))
            ",\"measured_count\":" (str (js/jget-int p "measured_count" (len rows)))
@@ -300,6 +303,9 @@
                       (not (and (stringp mv)
                                 (or (equal mv "3-core") (equal mv "solo") (equal mv "solo-confirm"))))))
                (map "error" (cat path ": malformed or unknown stage2_rss_mode")))
+              ((and (has (cdr d) "stage2_rss_ratchet_ok")
+                    (not (js/json-bool-p (get (cdr d) "stage2_rss_ratchet_ok"))))
+               (map "error" (cat path ": malformed stage2_rss_ratchet_ok")))
               ((not (or (equal (js/jget-str (cdr d) "status" "") "PASS")
                         (equal (js/jget-str (cdr d) "status" "") "FAIL")))
                (map "error" (cat path ": cannot compare report with status "
@@ -314,7 +320,8 @@
                      ((has m "error") m)
                      ((fx= (map-len m) 0) (map "error" (cat path ": report has zero non-INFO comparable rows")))
                      (t (map "vals" m "perf" (js/jget-bool (cdr d) "perf" nil)
-                             "stage2-mode" (if (has (cdr d) "stage2_rss_mode") (get (cdr d) "stage2_rss_mode") ""))))))))))))
+                             "stage2-mode" (if (has (cdr d) "stage2_rss_mode") (get (cdr d) "stage2_rss_mode") "")
+                             "stage2-ratchet-ok" (js/jget-bool (cdr d) "stage2_rss_ratchet_ok" t))))))))))))
 
   ;; Folds non-INFO report rows into a map id -> #(value samples), rejecting malformed, negative, or duplicate IDs
   ;; (tracking ALL seen IDs including INFO rows so duplicates after INFO rows are still caught).
@@ -382,7 +389,7 @@
   ;; Compiler .max_rss_kb requires n >= 3 on both sides to classify as regression/improvement;
   ;; when both reports have perf instruction counts (both-perf), noisy cycles/branch_misses/wall rows
   ;; route regressions to warnings (matching the guard's WARN-only contract).
-  (def- classify-diff ((ks (list str)) (bm any) (hm any) (both-perf bool)
+  (def- classify-diff ((ks (list str)) (bm any) (hm any) (both-perf bool) (s2-rat-ok bool)
                        (regs (list str)) (warns (list str)) (imps (list str))
                        (news (list str)) (miss (list str))) -> (vec any)
     (if (null ks)
@@ -392,12 +399,12 @@
              (hh (has hm k)))
         (cond
           ((and hb (not hh))
-           (classify-diff (cdr ks) bm hm both-perf regs warns imps news
+           (classify-diff (cdr ks) bm hm both-perf s2-rat-ok regs warns imps news
                           (cons (cat k " (was " (s/fmt-commas (at (get bm k) 0)) (unit-of k) ")") miss)))
           ((and (not hb) hh)
-           (classify-diff (cdr ks) bm hm both-perf regs warns imps
+           (classify-diff (cdr ks) bm hm both-perf s2-rat-ok regs warns imps
                           (cons (cat k " = " (s/fmt-commas (at (get hm k) 0)) (unit-of k)) news) miss))
-          ((info-id-p k) (classify-diff (cdr ks) bm hm both-perf regs warns imps news miss))
+          ((info-id-p k) (classify-diff (cdr ks) bm hm both-perf s2-rat-ok regs warns imps news miss))
           (t (let* ((be (get bm k))
                     (he (get hm k))
                     (bv (at be 0))
@@ -412,8 +419,9 @@
                     (is-reg (if (fx= th 0) (fx> hv bv) (and (fx> hv bv) (fx> (fx- hv bv) allow))))
                     (is-imp (if (fx= th 0) (fx< hv bv) (and (fx< hv bv) (fx> (fx- bv hv) allow))))
                     (rss-short (and (s/ends-with k ".max_rss_kb") (or (fx< bn 3) (fx< hn 3))))
+                    (imp-blocked (or rss-short (and (not s2-rat-ok) (equal k "mem.stage2_self.max_rss_kb"))))
                     (noisy-warn (and both-perf (noisy-perf-id-p k))))
-               (classify-diff (cdr ks) bm hm both-perf
+               (classify-diff (cdr ks) bm hm both-perf s2-rat-ok
                               (if (and is-reg (not rss-short) (not noisy-warn)) (cons line regs) regs)
                               (cond
                                 ((and is-reg rss-short)
@@ -421,50 +429,55 @@
                                 ((and is-reg noisy-warn)
                                  (cons (cat line " [advisory with perf]") warns))
                                 (t warns))
-                              (if (and is-imp (not rss-short)) (cons line imps) imps)
+                              (if (and is-imp (not imp-blocked)) (cons line imps) imps)
                               news miss)))))))
 
-  ;; Compares two v1/v2 report JSON files, prints diffs and returns 0 (clean), 1 (regressions) or 2 (error).
-  ;; Rejects incompatible stage2_rss_mode comparisons (3-core vs solo/solo-confirm) when both carry stage2 RSS.
-  (def compare-reports ((base-path str) (head-path str)) -> i64 (!io !fs-ro !try)
+  ;; Structured comparison of two v1/v2 JSON reports: returns #(rc regs warns imps news miss err-msg)
+  ;; where rc is 0 (clean), 1 (regressions), or 2 (error). Rejects incompatible stage2_rss_mode pairs
+  ;; and filters mem.stage2_self.max_rss_kb out of imps when either base or head stage2_rss_ratchet_ok is false.
+  (def compare-reports-diff ((base-path str) (head-path str)) -> (vec any) (!fs-ro !try)
     (let* ((br (load-report-vals base-path))
            (hr (load-report-vals head-path)))
       (cond
-        ((has br "error") (progn (print (cat "[ERROR] " (get br "error"))) 2))
-        ((has hr "error") (progn (print (cat "[ERROR] " (get hr "error"))) 2))
+        ((has br "error") (vec 2 nil nil nil nil nil (get br "error")))
+        ((has hr "error") (vec 2 nil nil nil nil nil (get hr "error")))
         ((and (has (get br "vals") "mem.stage2_self.max_rss_kb")
               (has (get hr "vals") "mem.stage2_self.max_rss_kb")
               (not (equal (equal (get br "stage2-mode") "3-core") (equal (get hr "stage2-mode") "3-core"))))
-         (progn
-           (print (cat "[ERROR] compare-reports: incompatible stage2_rss_mode ("
-                       (if (equal (get br "stage2-mode") "") "solo/legacy" (get br "stage2-mode"))
-                       " vs "
-                       (if (equal (get hr "stage2-mode") "") "solo/legacy" (get hr "stage2-mode"))
-                       "); re-generate with --stage2-solo for comparable Stage-2 RSS"))
-           2))
+         (vec 2 nil nil nil nil nil
+              (cat "compare-reports: incompatible stage2_rss_mode ("
+                   (if (equal (get br "stage2-mode") "") "solo/legacy" (get br "stage2-mode"))
+                   " vs "
+                   (if (equal (get hr "stage2-mode") "") "solo/legacy" (get hr "stage2-mode"))
+                   "); re-generate with --stage2-solo for comparable Stage-2 RSS")))
         (t (let* ((bm (get br "vals"))
                   (hm (get hr "vals"))
                   (both-perf (and (get br "perf") (get hr "perf")))
-                  (d (classify-diff (union-keys bm hm) bm hm both-perf nil nil nil nil nil))
-                  (regs (at d 0))
-                  (warns (at d 1))
-                  (imps (at d 2))
-                  (news (at d 3))
-                  (miss (at d 4)))
-             (progn
-               (print (cat "== Regressions (" (str (len regs)) ") =="))
-               (print-msgs "  [FAIL]     " regs)
-               (if (pairp warns)
-                 (progn (print (cat "== Warnings (" (str (len warns)) ") =="))
-                        (print-msgs "  [WARN]     " warns))
-                 0)
-               (print (cat "== Improvements (" (str (len imps)) ") =="))
-               (print-msgs "  [IMPROVED] " imps)
-               (print (cat "== New metrics (" (str (len news)) ") =="))
-               (print-msgs "  [NEW]      " news)
-               (print (cat "== Missing metrics (" (str (len miss)) ") =="))
-               (print-msgs "  [WARN]     " miss)
-               (print (cat "COMPARE: " (str (len regs)) " regressions, " (str (len warns)) " warnings, "
-                           (str (len imps)) " improvements, " (str (len news)) " new, "
-                           (str (len miss)) " missing"))
-               (if (pairp regs) 1 0))))))))
+                  (s2-rat-ok (and (get br "stage2-ratchet-ok") (get hr "stage2-ratchet-ok")))
+                  (d (classify-diff (union-keys bm hm) bm hm both-perf s2-rat-ok nil nil nil nil nil)))
+             (vec (if (pairp (at d 0)) 1 0) (at d 0) (at d 1) (at d 2) (at d 3) (at d 4) ""))))))
+
+  ;; Compares two v1/v2 report JSON files, prints diffs and returns 0 (clean), 1 (regressions) or 2 (error).
+  (def compare-reports ((base-path str) (head-path str)) -> i64 (!io !fs-ro !try)
+    (let ((cd (compare-reports-diff base-path head-path)))
+      (if (fx= (at cd 0) 2)
+        (progn (print (cat "[ERROR] " (at cd 6))) 2)
+        (let ((regs (at cd 1)) (warns (at cd 2)) (imps (at cd 3)) (news (at cd 4)) (miss (at cd 5)))
+          (progn
+            (print (cat "== Regressions (" (str (len regs)) ") =="))
+            (print-msgs "  [FAIL]     " regs)
+            (if (pairp warns)
+              (progn (print (cat "== Warnings (" (str (len warns)) ") =="))
+                     (print-msgs "  [WARN]     " warns))
+              0)
+            (print (cat "== Improvements (" (str (len imps)) ") =="))
+            (print-msgs "  [IMPROVED] " imps)
+            (print (cat "== New metrics (" (str (len news)) ") =="))
+            (print-msgs "  [NEW]      " news)
+            (print (cat "== Missing metrics (" (str (len miss)) ") =="))
+            (print-msgs "  [WARN]     " miss)
+            (print (cat "COMPARE: " (str (len regs)) " regressions, " (str (len warns)) " warnings, "
+                        (str (len imps)) " improvements, " (str (len news)) " new, "
+                        (str (len miss)) " missing"))
+            (at cd 0))))))
+)
