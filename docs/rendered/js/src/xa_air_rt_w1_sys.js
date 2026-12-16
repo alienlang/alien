@@ -5461,11 +5461,11 @@ function xaAirRtW1sRoutines() {
   );
 }
 
-/** Lazy Wave 1 System routines keeping compacted HOF, OS I/O, Unix, proc, and CLI bodies unexpanded until reachable. */
+/** Lazy Wave 1 System routines keeping compacted HOF, GC arena, OS I/O, Unix, proc, and CLI bodies unexpanded until reachable. */
 function xaAirRtW1sRoutinesLazy() {
   return append(
     xaAirRtW1nLazyList(xaAirRtW1sHofRaw(), sym("w2p"), null, null),
-    xaAirRtW1sGcArenaRoutines(),
+    xaAirRtW1sGcArenaRoutinesLazy(),
     xaAirRtW1sOsIoRoutinesLazy(),
     xaAirRtW1sEntropyRoutines(),
     xaAirRtW1sUnixRoutinesLazy(),

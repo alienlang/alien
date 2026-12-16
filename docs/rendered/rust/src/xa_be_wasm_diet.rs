@@ -8714,7 +8714,7 @@ fn xa_be_wasm_pick_own(names: Val, vis: Val, form_m: Val, seen: Val, acc: Val) -
             xa_be_wasm_pick_own(tail(names), vis, form_m, seen, acc)
         } else {
             let f = form_m.get(nm);
-            xa_be_wasm_pick_own(tail(names), vis, form_m, map_put(seen, nm, true), (if f.is_none() { acc } else { cons(f, acc) }))
+            xa_be_wasm_pick_own(tail(names), vis, form_m, map_put(seen, nm, true), (if f.is_none() { acc } else { cons(xa_air_rt_w1n_expand_if_lazy(f), acc) }))
         }
     }
 }

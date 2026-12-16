@@ -134,12 +134,12 @@ pub fn xa_air_rt_full_data_forms_pal(pal: Val) -> Val {
     )
 }
 
-/// Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w1s/w2s/w2p/pal routine lists (eager or lazy).
+/// Internal helper assembling merged runtime forms with caller-supplied core/w1n/w1d/w1s/w2s/w2p/pal routine lists (eager or lazy).
 // local
-fn xa_air_rt_full_merged_forms_with(w1n_rs: Val, w1d_rs: Val, w1s_rs: Val, w2s_rs: Val, w2p_rs: Val, pal_rs: Val) -> Val {
+fn xa_air_rt_full_merged_forms_with(core_rs: Val, w1n_rs: Val, w1d_rs: Val, w1s_rs: Val, w2s_rs: Val, w2p_rs: Val, pal_rs: Val) -> Val {
     let dlist = xa_air_rt_full_data_forms();
     let routine_lists = vec![
-        xa_air_rt_core_routines(),
+        core_rs,
         w1n_rs,
         w1d_rs,
         w1s_rs,
@@ -155,12 +155,12 @@ fn xa_air_rt_full_merged_forms_with(w1n_rs: Val, w1d_rs: Val, w1s_rs: Val, w2s_r
 
 /// Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
 pub fn xa_air_rt_full_merged_forms() -> Val {
-    xa_air_rt_full_merged_forms_with(xa_air_rt_w1n_routines(), xa_air_rt_w1d_routines(), xa_air_rt_w1s_routines(), xa_air_rt_w2s_routines(), xa_air_rt_w2p_routines(), xa_air_rt_pal_routines())
+    xa_air_rt_full_merged_forms_with(xa_air_rt_core_routines(), xa_air_rt_w1n_routines(), xa_air_rt_w1d_routines(), xa_air_rt_w1s_routines(), xa_air_rt_w2s_routines(), xa_air_rt_w2p_routines(), xa_air_rt_pal_routines())
 }
 
-/// Lazy variant keeping w1_num, w1_data, w1_sys, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
+/// Lazy variant keeping core, w1_num, w1_data, w1_sys, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
 pub fn xa_air_rt_full_merged_forms_lazy() -> Val {
-    xa_air_rt_full_merged_forms_with(xa_air_rt_w1n_routines_lazy(), xa_air_rt_w1d_routines_lazy(), xa_air_rt_w1s_routines_lazy(), xa_air_rt_w2s_routines_lazy(), xa_air_rt_w2p_routines_lazy(), xa_air_rt_pal_routines_lazy())
+    xa_air_rt_full_merged_forms_with(xa_air_rt_core_routines_lazy(), xa_air_rt_w1n_routines_lazy(), xa_air_rt_w1d_routines_lazy(), xa_air_rt_w1s_routines_lazy(), xa_air_rt_w2s_routines_lazy(), xa_air_rt_w2p_routines_lazy(), xa_air_rt_pal_routines_lazy())
 }
 
 /// Adds the arch-specific hand-assembled trampolines (GC, closure call, try/unwind, clone, JIT, longjmp) to a label map.
@@ -234,7 +234,7 @@ fn xa_air_rt_full_merged_forms_for_opt(target: Val, lazy_p: Val) -> Val {
             xa_air_rt_pal_win_data()
         ];
         let routine_lists = vec![
-            xa_air_rt_core_routines(),
+            (if al_truthy(&(lazy_p)) { xa_air_rt_core_routines_lazy() } else { xa_air_rt_core_routines() }),
             (if al_truthy(&(lazy_p)) { xa_air_rt_w1n_routines_lazy() } else { xa_air_rt_w1n_routines() }),
             (if al_truthy(&(lazy_p)) { xa_air_rt_w1d_routines_lazy() } else { xa_air_rt_w1d_routines() }),
             xa_air_rt_w1d_aead_nonx64_stubs(),

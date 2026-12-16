@@ -143,12 +143,12 @@ def xa_air_rt_full_data_forms_pal(pal):
         None
     )
 
-# Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w1s/w2s/w2p/pal routine lists (eager or lazy).
+# Internal helper assembling merged runtime forms with caller-supplied core/w1n/w1d/w1s/w2s/w2p/pal routine lists (eager or lazy).
 # local
-def xa_air_rt_full_merged_forms_with(w1n_rs, w1d_rs, w1s_rs, w2s_rs, w2p_rs, pal_rs):
+def xa_air_rt_full_merged_forms_with(core_rs, w1n_rs, w1d_rs, w1s_rs, w2s_rs, w2p_rs, pal_rs):
     dlist = xa_air_rt_full_data_forms()
     routine_lists = [
-        xa_air_rt_core_routines(),
+        core_rs,
         w1n_rs,
         w1d_rs,
         w1s_rs,
@@ -163,11 +163,11 @@ def xa_air_rt_full_merged_forms_with(w1n_rs, w1d_rs, w1s_rs, w2s_rs, w2p_rs, pal
 
 # Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
 def xa_air_rt_full_merged_forms():
-    return xa_air_rt_full_merged_forms_with(xa_air_rt_w1n_routines(), xa_air_rt_w1d_routines(), xa_air_rt_w1s_routines(), xa_air_rt_w2s_routines(), xa_air_rt_w2p_routines(), xa_air_rt_pal_routines())
+    return xa_air_rt_full_merged_forms_with(xa_air_rt_core_routines(), xa_air_rt_w1n_routines(), xa_air_rt_w1d_routines(), xa_air_rt_w1s_routines(), xa_air_rt_w2s_routines(), xa_air_rt_w2p_routines(), xa_air_rt_pal_routines())
 
-# Lazy variant keeping w1_num, w1_data, w1_sys, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
+# Lazy variant keeping core, w1_num, w1_data, w1_sys, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
 def xa_air_rt_full_merged_forms_lazy():
-    return xa_air_rt_full_merged_forms_with(xa_air_rt_w1n_routines_lazy(), xa_air_rt_w1d_routines_lazy(), xa_air_rt_w1s_routines_lazy(), xa_air_rt_w2s_routines_lazy(), xa_air_rt_w2p_routines_lazy(), xa_air_rt_pal_routines_lazy())
+    return xa_air_rt_full_merged_forms_with(xa_air_rt_core_routines_lazy(), xa_air_rt_w1n_routines_lazy(), xa_air_rt_w1d_routines_lazy(), xa_air_rt_w1s_routines_lazy(), xa_air_rt_w2s_routines_lazy(), xa_air_rt_w2p_routines_lazy(), xa_air_rt_pal_routines_lazy())
 
 # Adds the arch-specific hand-assembled trampolines (GC, closure call, try/unwind, clone, JIT, longjmp) to a label map.
 # local
@@ -234,7 +234,7 @@ def xa_air_rt_full_merged_forms_for_opt(target, lazy_p):
             xa_air_rt_pal_win_data()
         ]
         routine_lists = [
-            xa_air_rt_core_routines(),
+            (xa_air_rt_core_routines_lazy() if al_truthy(lazy_p) else xa_air_rt_core_routines()),
             (xa_air_rt_w1n_routines_lazy() if al_truthy(lazy_p) else xa_air_rt_w1n_routines()),
             (xa_air_rt_w1d_routines_lazy() if al_truthy(lazy_p) else xa_air_rt_w1d_routines()),
             xa_air_rt_w1d_aead_nonx64_stubs(),

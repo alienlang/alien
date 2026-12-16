@@ -7019,11 +7019,11 @@ func xaAirRtW1sRoutines() any {
 	)
 }
 
-// Lazy Wave 1 System routines keeping compacted HOF, OS I/O, Unix, proc, and CLI bodies unexpanded until reachable.
+// Lazy Wave 1 System routines keeping compacted HOF, GC arena, OS I/O, Unix, proc, and CLI bodies unexpanded until reachable.
 func xaAirRtW1sRoutinesLazy() any {
 	return append(
 		xaAirRtW1nLazyList(xaAirRtW1sHofRaw(), alSym("w2p"), nil, nil),
-		xaAirRtW1sGcArenaRoutines(),
+		xaAirRtW1sGcArenaRoutinesLazy(),
 		xaAirRtW1sOsIoRoutinesLazy(),
 		xaAirRtW1sEntropyRoutines(),
 		xaAirRtW1sUnixRoutinesLazy(),
