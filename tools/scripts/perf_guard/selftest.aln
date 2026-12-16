@@ -1265,9 +1265,176 @@
                            (fx= (len (get st-mis "errors")) 1) (equal tr-mis (cat (exp-line 1) "\n" (exp-line 2) "\n")))
                       "run-and-absorb-solo-rss writes Phase-3 pc_lib_os.o, enforces CPU pinning, chronological notes, confirm-walls reps 2..3, and O(1) early-stop"))))))
 
+  ;; True when any string in list xs contains substr sub.
+  (def- any-str-contains-p ((xs (list any)) (sub str)) -> bool
+    (cond
+      ((null xs) nil)
+      ((and (stringp (car xs)) (s/contains (car xs) sub)) t)
+      (t (any-str-contains-p (cdr xs) sub))))
+
+  ;; True when any catalog entry in xs mentions bench/awfy/aln/ in source path slot idx (or arg list slot idx).
+  (def- any-entry-uses-live-awfy-p ((xs (list any)) (idx i64) (is-list bool)) -> bool
+    (cond
+      ((null xs) nil)
+      ((let ((v (at (car xs) idx)))
+         (if is-list
+           (and (pairp v) (any-str-contains-p v "bench/awfy/aln/"))
+           (and (stringp v) (s/contains v "bench/awfy/aln/"))))
+       t)
+      (t (any-entry-uses-live-awfy-p (cdr xs) idx is-list))))
+
+  ;; Builds a hash map set from string list xs in O(n) so membership checks are O(1).
+  (def- str-set-of ((xs (list str)) (acc any)) -> any
+    (if (null xs) acc (str-set-of (cdr xs) (put acc (car xs) t))))
+
+  ;; Builds map id -> slot-value from catalog list xs in O(n) for exact O(1) ID-to-source assertions.
+  (def- catalog-slot-map ((xs (list any)) (idx i64) (acc any)) -> any
+    (if (null xs)
+      acc
+      (let ((e (car xs)))
+        (catalog-slot-map (cdr xs) idx (put acc (at e 0) (at e idx))))))
+
+  ;; True when every (id . expected-path) pair in expected matches map m identically.
+  (def- slot-map-matches-p ((m any) (expected (list any))) -> bool
+    (cond
+      ((null expected) t)
+      ((equal (get m (car (car expected))) (cdr (car expected)))
+       (slot-map-matches-p m (cdr expected)))
+      (t nil)))
+
+  ;; True when every path in ps exists as a regular file on disk and is in fw-set.
+  (def- all-frozen-and-exist-p ((ps (list str)) (fw-set any)) -> bool (!fs-ro)
+    (cond
+      ((null ps) t)
+      ((and (has fw-set (car ps)) (sh/file-p (car ps)))
+       (all-frozen-and-exist-p (cdr ps) fw-set))
+      (t nil)))
+
+  ;; Verifies v3.0.9 vendored AWFY & fixed-fixture freeze:
+  ;; (1) positive control on any-entry-uses-live-awfy-p, (2) zero catalog entries reference mutable bench/awfy/aln/,
+  ;; (3) all 34 pgc/frozen-workloads (including all 11 vendored AWFY + 3 fixed microbench fixtures) exist on disk,
+  ;; and (4) exact positive ID-to-path mappings for every AWFY & fixed-fixture compile, runtime-build, devloop, and tool entry.
+  (def- test-frozen-workloads ((f i64)) -> i64 (!io !fs-ro !fs !exec !try)
+    (let* ((fw (pgc/frozen-workloads))
+           (fw-set (str-set-of fw (make-map)))
+           (req (list "examples/hello_pure.aln"
+                      "bench/mini_alien.aln"
+                      "tests/multi_target/fixtures/leaf_cabi/pc.aln"
+                      "bench/perf_guard/awfy/Bounce.aln"
+                      "bench/perf_guard/awfy/DeltaBlue.aln"
+                      "bench/perf_guard/awfy/List.aln"
+                      "bench/perf_guard/awfy/Mandelbrot.aln"
+                      "bench/perf_guard/awfy/NBody.aln"
+                      "bench/perf_guard/awfy/Permute.aln"
+                      "bench/perf_guard/awfy/Queens.aln"
+                      "bench/perf_guard/awfy/Richards.aln"
+                      "bench/perf_guard/awfy/Sieve.aln"
+                      "bench/perf_guard/awfy/Storage.aln"
+                      "bench/perf_guard/awfy/Towers.aln"))
+           (neg-ctrl (and (any-entry-uses-live-awfy-p (list (vec "x" "q" "bench/awfy/aln/Richards.aln")) 2 nil)
+                          (any-entry-uses-live-awfy-p (list (vec "x" "q" "t" (list "--file" "@ROOT@/bench/awfy/aln/Richards.aln"))) 3 t)))
+           (cc (pgc/compile-catalog))
+           (rb (pgc/runtime-builds))
+           (dl (pgc/devloop-runs))
+           (rc (pgc/runtime-catalog))
+           (no-live (and (not (any-entry-uses-live-awfy-p cc 2 nil))
+                         (not (any-entry-uses-live-awfy-p rb 1 nil))
+                         (not (any-entry-uses-live-awfy-p dl 3 nil))
+                         (not (any-entry-uses-live-awfy-p rc 3 t))))
+           (cc-m (catalog-slot-map cc 2 (make-map)))
+           (rb-m (catalog-slot-map rb 1 (make-map)))
+           (dl-m (catalog-slot-map dl 3 (make-map)))
+           (rc-m (catalog-slot-map rc 3 (make-map)))
+           (db "bench/perf_guard/awfy/DeltaBlue.aln")
+           (pc "tests/multi_target/fixtures/leaf_cabi/pc.aln")
+           (hl "examples/hello_pure.aln")
+           (mn "bench/mini_alien.aln")
+           (cc-ok (slot-map-matches-p cc-m
+                    (list (cons "deltablue_o2_x64" db) (cons "deltablue_o2_a64" db) (cons "deltablue_o2_wasm32" db)
+                          (cons "deltablue_o1_a64" db) (cons "deltablue_os_a64" db) (cons "deltablue_o0_x64" db)
+                          (cons "queens_o1_wasm32" "bench/perf_guard/awfy/Queens.aln")
+                          (cons "richards_o2_x64" "bench/perf_guard/awfy/Richards.aln")
+                          (cons "hello_o1_x64" hl) (cons "hello_o1_wasm32" hl) (cons "hello_o0_x64" hl)
+                          (cons "hello_darwin_a64" hl) (cons "hello_wasi" hl)
+                          (cons "mini_o1_x64" mn) (cons "mini_o2_x64" mn) (cons "mini_o1_a64" mn)
+                          (cons "mini_o2_a64" mn) (cons "mini_os_a64" mn)
+                          (cons "pc_lib_o1" pc) (cons "pc_lib_o2" pc) (cons "pc_lib_os" pc)
+                          (cons "pc_lib_o1_a64" pc) (cons "pc_lib_o2_a64" pc) (cons "pc_lib_os_a64" pc)
+                          (cons "pc_lib_ios_a64" pc) (cons "pc_lib_android_a64" pc) (cons "pc_lib_win64" pc))))
+           (rb-ok (slot-map-matches-p rb-m
+                    (list (cons "Bounce" "bench/perf_guard/awfy/Bounce.aln")
+                          (cons "DeltaBlue" db)
+                          (cons "List" "bench/perf_guard/awfy/List.aln")
+                          (cons "Mandelbrot" "bench/perf_guard/awfy/Mandelbrot.aln")
+                          (cons "NBody" "bench/perf_guard/awfy/NBody.aln")
+                          (cons "Permute" "bench/perf_guard/awfy/Permute.aln")
+                          (cons "Queens" "bench/perf_guard/awfy/Queens.aln")
+                          (cons "Richards" "bench/perf_guard/awfy/Richards.aln")
+                          (cons "Sieve" "bench/perf_guard/awfy/Sieve.aln")
+                          (cons "Storage" "bench/perf_guard/awfy/Storage.aln")
+                          (cons "Towers" "bench/perf_guard/awfy/Towers.aln")
+                          (cons "hello_elf" hl))))
+           (dl-ok (slot-map-matches-p dl-m (list (cons "deltablue_o2_x64_par" db) (cons "deltablue_o2_x64_warm" db))))
+           (ir-ok (equal (get rc-m "ir_verify_richards") (list "--file" "@ROOT@/bench/perf_guard/awfy/Richards.aln"))))
+      (->> f
+        (st-check (and neg-ctrl no-live
+                       (all-frozen-and-exist-p fw fw-set)
+                       (all-frozen-and-exist-p req fw-set)
+                       cc-ok rb-ok dl-ok ir-ok)
+                  "v3.0.9 catalog maps every AWFY & fixed-fixture ID to its exact frozen source and all 34 frozen workloads exist"))))
+
+  ;; Helper building a stub 11-file canonical AWFY tree and expected SHA map inside dir.
+  (def- write-canon-awfy-stubs ((names (list str)) (dir str) (sha str) (acc any)) -> any (!fs-ro !fs !try)
+    (if (null names)
+      acc
+      (progn
+        (sh/write-atomic (cat dir "/" (car names)) "; stub\n" nil)
+        (write-canon-awfy-stubs (cdr names) dir sha (put acc (car names) sha)))))
+
+  ;; Regression checks for read-only bisect AWFY staging and --awfy-dir path remapping:
+  ;; (a) bisect-stage-awfy verifies all 11 exact canonical non-symlink files & SHA-256 (rejecting missing
+  ;;     canonical pins masked by alias/traversal entries, tampered hashes, or symlinked files),
+  ;; (b) remap-awfy-path & remap-awfy-args rewrite AWFY paths cleanly while leaving non-AWFY paths intact.
+  (def- test-bisect-awfy ((f i64)) -> i64 (!io !fs-ro !fs !exec !try)
+    (let* ((td (sh/mktemp-dir "pg-st-bisect-awfy"))
+           (r-ok (cat td "/r_ok")) (r-sym (cat td "/r_sym"))
+           (_mk (progn (sh/mkdir-p (cat r-ok "/bench/perf_guard/awfy"))
+                       (sh/mkdir-p (cat r-sym "/bench/perf_guard/awfy"))))
+           (stub-sha (s/bytes-to-hex (sha256 "; stub\n")))
+           (shas-ok (write-canon-awfy-stubs (pgm/canonical-awfy-files) (cat r-ok "/bench/perf_guard/awfy") stub-sha (make-map)))
+           (_ws (write-canon-awfy-stubs (pgm/canonical-awfy-files) (cat r-sym "/bench/perf_guard/awfy") stub-sha (make-map)))
+           (_rmr (sh/rm-rf (cat r-sym "/bench/perf_guard/awfy/Richards.aln")))
+           (_lns (sh/exec-cmd (list "ln" "-s" (cat r-ok "/bench/perf_guard/awfy/Richards.aln")
+                                    (cat r-sym "/bench/perf_guard/awfy/Richards.aln")) ""))
+           (shas-bad (put shas-ok "Richards.aln" "0000"))
+           ;; Missing Bounce.aln masked by alias/traversal keys must fail closed.
+           (shas-alias (put (put (del shas-ok "Bounce.aln") "./Richards.aln" stub-sha) "../evil.aln" stub-sha))
+           (ok-stage (and (pgm/bisect-stage-awfy r-ok (cat td "/out_ok") shas-ok)
+                          (sh/file-p (cat td "/out_ok/Bounce.aln"))
+                          (sh/file-p (cat td "/out_ok/Richards.aln"))))
+           (bad-sha-rej (not (pgm/bisect-stage-awfy r-ok (cat td "/out_badsha") shas-bad)))
+           (alias-rej (not (pgm/bisect-stage-awfy r-ok (cat td "/out_alias") shas-alias)))
+           (sym-rej (not (pgm/bisect-stage-awfy r-sym (cat td "/out_sym") shas-ok)))
+           (remap-ok (and (equal (pgm/remap-awfy-path "/tmp/s/awfy" "bench/perf_guard/awfy/DeltaBlue.aln")
+                                 "/tmp/s/awfy/DeltaBlue.aln")
+                          (equal (pgm/remap-awfy-path "/tmp/s/awfy" "@ROOT@/bench/perf_guard/awfy/Richards.aln")
+                                 "/tmp/s/awfy/Richards.aln")
+                          (equal (pgm/remap-awfy-path "/tmp/s/awfy" "examples/hello_pure.aln")
+                                 "examples/hello_pure.aln")
+                          (equal (pgm/remap-awfy-path "" "bench/perf_guard/awfy/DeltaBlue.aln")
+                                 "bench/perf_guard/awfy/DeltaBlue.aln")
+                          (equal (pgm/remap-awfy-args "/tmp/awfy-@REP@" "/repo"
+                                   (pgc/subst-args (map "root" "/repo" "work" "/w")
+                                                   (list "--file" "@ROOT@/bench/perf_guard/awfy/Richards.aln") 1 nil))
+                                 (list "--file" "/tmp/awfy-@REP@/Richards.aln"))))
+           (_rm (sh/rm-rf td)))
+      (->> f
+        (st-check (and ok-stage bad-sha-rej alias-rej sym-rej remap-ok)
+                  "bisect AWFY staging enforces exact 11 canonical SHA-256 non-symlinks and read-only --awfy-dir path remapping"))))
+
   ;; Runs all self-test suites and returns total failure count.
   (def self-test () -> i64 (!io !fs-ro !fs !exec !actors !try)
-    (let ((f (test-solo-rss-compiles (test-stage2-bimodal (test-phase1-and-mode-compat (test-stage2-phase (test-solo-stage2 (test-anti-bloat (test-fail-closed-pins (test-fail-closed (test-cgroup-probe (test-budget-diff (test-verdict (test-formats (test-parse 0)))))))))))))))
+    (let ((f (test-bisect-awfy (test-frozen-workloads (test-solo-rss-compiles (test-stage2-bimodal (test-phase1-and-mode-compat (test-stage2-phase (test-solo-stage2 (test-anti-bloat (test-fail-closed-pins (test-fail-closed (test-cgroup-probe (test-budget-diff (test-verdict (test-formats (test-parse 0)))))))))))))))))
       (print (if (fx= f 0)
                "check_perf_guard self-test: ALL PASSED"
                (cat "check_perf_guard self-test: " (str f) " FAILED")))

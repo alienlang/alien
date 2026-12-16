@@ -1,0 +1,63 @@
+(def- build-pile ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (build-pile (fx- n 1) (cons n acc))))
+
+(def- move-top ((p0 (list i64)) (p1 (list i64)) (p2 (list i64)) (from i64) (to i64) (moves i64))
+  -> (values (list i64) (list i64) (list i64) i64)
+  (let* ((d (cond ((fx= from 0) (car p0)) ((fx= from 1) (car p1)) (t (car p2))))
+         (q0 (if (fx= from 0) (cdr p0) p0))
+         (q1 (if (fx= from 1) (cdr p1) p1))
+         (q2 (if (fx= from 2) (cdr p2) p2))
+         (r0 (if (fx= to 0) (cons d q0) q0))
+         (r1 (if (fx= to 1) (cons d q1) q1))
+         (r2 (if (fx= to 2) (cons d q2) q2)))
+    (values r0 r1 r2 (fx+ moves 1))))
+
+(def- move-disks ((disks i64) (from i64) (to i64) (p0 (list i64)) (p1 (list i64)) (p2 (list i64)) (moves i64))
+  -> (values (list i64) (list i64) (list i64) i64)
+  (if (fx= disks 1)
+    (move-top p0 p1 p2 from to moves)
+    (let ((other (fx- 3 (fx+ from to))))
+      (bind (a0 a1 a2 m1) (move-disks (fx- disks 1) from other p0 p1 p2 moves)
+        (bind (b0 b1 b2 m2) (move-top a0 a1 a2 from to m1)
+          (move-disks (fx- disks 1) other to b0 b1 b2 m2))))))
+
+(def- run-inner ((i i64) (n i64) (ok bool)) -> bool
+  (if (fx>= i n)
+    ok
+    (bind (r0 r1 r2 m) (move-disks 13 0 1 (build-pile 13 (list)) (list) (list) 0)
+      (run-inner (fx+ i 1) n (and ok (fx= m 8191))))))
+
+
+(def- sort-shift ((v i64-vec) (j i64) (key i64)) -> (values i64-vec i64)
+  (if (and (fx>= j 0) (fx> (i64-vec-ref v j) key))
+    (sort-shift (i64-vec-set v (fx+ j 1) (i64-vec-ref v j)) (fx- j 1) key)
+    (values v j)))
+
+(def- sort-vec ((v i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) v
+    (let ((key (i64-vec-ref v i)))
+      (bind (v1 j) (sort-shift v (fx- i 1) key)
+        (sort-vec (i64-vec-set v1 (fx+ j 1) key) (fx+ i 1) n)))))
+
+(def- do-warmup ((w i64) (inner i64)) -> bool
+  (if (fx>= w 3) t (do-warmup (fx+ w 1) inner)))
+
+(def- do-measure ((i i64) (outer i64) (inner i64) (ts i64-vec) (ok bool)) -> (values i64-vec bool) !io
+  (if (fx>= i outer)
+    (values ts ok)
+    (let* ((t0 (sys-time-ns))
+           (r (run-inner 0 inner t))
+           (t1 (sys-time-ns)))
+      (do-measure (fx+ i 1) outer inner (i64-vec-set ts i (fx/ (fx- t1 t0) 1000)) (and ok r)))))
+
+(def xa-cli-main () -> i64 !io
+  (let* ((args (sys-argv))
+         (outer (if (fx> (len args) 1) (int (at args 1)) 7))
+         (inner (if (fx> (len args) 2) (int (at args 2)) 600)))
+    (let* ((_w1 (run-inner 0 inner t)) (_w2 (run-inner 0 inner t)) (_w3 (run-inner 0 inner t)))
+      (bind (ts ok) (do-measure 0 outer inner (i64-vec-make outer 0) t)
+        (let* ((s (sort-vec ts 1 outer))
+               (med (i64-vec-ref s (fx/ outer 2)))
+               (mn (i64-vec-ref s 0)))
+          (print (cat "RESULT Towers median_us=" (str med) " min_us=" (str mn) " verify=" (if ok "OK" "FAIL")))
+          (if ok 0 1))))))

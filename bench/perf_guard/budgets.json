@@ -38,8 +38,20 @@
   },
   "workloads": {
     "bench/leaf_cabi/kernels.aln": "5b766aa0ef96cf9c6fd4cd3899452a1a8bd6c27ec33881be9a90378b8bebf20b",
+    "bench/mini_alien.aln": "b8fba4a763be1a076eed80991fc985e4f55691f343db9c94ca3769765626f52c",
     "bench/perf_guard/actors.aln": "0a61eae87060f6b130937948a70c5bf640a85fb6900a33fea3e1eb84b952b86e",
     "bench/perf_guard/amdp_guard.aln": "273a0225512fb1dfcf46e640c899bef8d9698c60e9c3df5df4abba409d9c739a",
+    "bench/perf_guard/awfy/Bounce.aln": "836075dc7a05a0258c3c7905eba8c9bc2a2b6d1be720df72549e61c4e426f700",
+    "bench/perf_guard/awfy/DeltaBlue.aln": "acdb6e537cbc85f12666f9706db3f67f2b9e4351fc60441d7553d88b0dc0af29",
+    "bench/perf_guard/awfy/List.aln": "091d754edafe859131ebccbe33dbd2f0b1b062b5ec514abcfa8642d344881716",
+    "bench/perf_guard/awfy/Mandelbrot.aln": "a797e8b2fefea00f0b68e690e55d5b8763d26f253243425a5e2628661ec86309",
+    "bench/perf_guard/awfy/NBody.aln": "370eeb554362c5ff83513bee24919509785a027459cc737ac6a3a536d6c6e61a",
+    "bench/perf_guard/awfy/Permute.aln": "294e98b090c7c9aae5577432020e3587dd2efd28c746ae0999e8efd6c4d3e406",
+    "bench/perf_guard/awfy/Queens.aln": "13bb6cb8e557fde0215165e9194c2fb79b0a6242f70e21b493889a965bf19013",
+    "bench/perf_guard/awfy/Richards.aln": "d36f8b88fd9bb7df3ac2ba682bd8c9fcdb0706015c7ac24b461b53e5a506b47c",
+    "bench/perf_guard/awfy/Sieve.aln": "011aa6a3c3587721ce910419cf50f0bb616e0aaf8eb3c59f84f11f772d2b4b3b",
+    "bench/perf_guard/awfy/Storage.aln": "c87df615f3976450787b672123849bf95cd0894eff86ec65d754baadf5134ae8",
+    "bench/perf_guard/awfy/Towers.aln": "9124d550ae65c6ca1bef607e19cb66ff05deb78df680469a8a3779ace84c721e",
     "bench/perf_guard/codecs/gif_only.aln": "7fd69dd953bdf43e16e896c9e403cfdada3b22eae5881190cb8dbcdc078c4f20",
     "bench/perf_guard/codecs/jpeg_only.aln": "2a79d34be97cec09f73f0a1e727d30ccfae457e4bfbb30e9eec0a0b7d60d36e0",
     "bench/perf_guard/codecs/png_only.aln": "a66cc94dc3d2cf5b7d65f4202af10418f313fa82c618b014da868e75580ec788",
@@ -56,7 +68,9 @@
     "bench/perf_guard/maxrss.c": "28f5ac8a5116c8fd72d5454c992941afdf603ef9f7affbcacbb5e2463e03d99a",
     "bench/perf_guard/mem_rss.aln": "e4d8fd00192a2a64de1f768ab1e65be14d0ce8ca65204d9f92ab3f2f1bf1a783",
     "bench/perf_guard/scicomp.aln": "f5b6b3a78188c6eb9d0eafbff1edab347ae3a70ed6818843655c3ef0ee73fd47",
-    "tools/scripts/perf_guard/catalog.aln": "a61741251c6e3e4db56c62459c7289dd68d49efafae07652a3d0018cc13ed684"
+    "examples/hello_pure.aln": "d6273ef5c9a02a75b2a183a1e16376a6f931d3d9b461b8c410500fffca6d98ad",
+    "tests/multi_target/fixtures/leaf_cabi/pc.aln": "e76345fb37c48ea624ac1cb915d30a16ad67f908ab20a5f97e098afc8bf94ef3",
+    "tools/scripts/perf_guard/catalog.aln": "7605d79cea3fbe5184a8c1b18a6d3e83615760e44a27e61a494943bae2d75bb5"
   },
   "debts": [],
   "raises": [
