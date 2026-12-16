@@ -61,13 +61,14 @@ Run it directly with `alien-run`:
 
 - **PNG (`lib/png.aln`, `lib/png_decode.aln`, `lib/png_enc.aln`, `lib/png_zlib.aln`):**
   - **Decode:** All color types (0, 2, 3, 4, 6), bit depths 1/2/4/8/16, Adam7 interlacing, `tRNS`, CRC verification, `gAMA`/`sRGB` metadata, and zero-allocation preflight admission (`media_decode/png-admit-budget`).
+  - **Strict RFC 2083 Chunk Ordering:** Fails closed on out-of-order or illegal critical/ancillary chunks rather than silently tolerating them, rejecting `PLTE` after `tRNS` or `IDAT`, duplicate `PLTE`/`tRNS`, `PLTE` on grayscale color types 0/4, `tRNS` on alpha color types 4/6, `tRNS` before `PLTE` or exceeding palette entry count on indexed color type 3, and `gAMA`/`sRGB` after `PLTE` or `IDAT`.
   - **Encode:** Lossless DEFLATE + adaptive Paeth/Sub/Up/Average row filtering (`png/png-encode`).
 - **WebP (`lib/webp.aln`, `lib/webp_vp8_decode.aln`, `lib/webp_vp8_enc.aln`, `lib/webp_encode.aln`):**
   - **Decode:** Lossless VP8L (RFC 9649), lossy VP8 keyframes (RFC 6386), animated `ANIM`/`ANMF` canvas compositing, and embedded `EXIF` chunk orientation.
   - **Encode:** Lossless VP8L with palette, predictor/color/subtract-green transforms, LZ77, and color cache (`webp_encode/encode`), plus lossy VP8 keyframe encoding (`webp_vp8_enc/webp-encode-vp8`).
 - **JPEG (`lib/jpeg.aln`, `lib/jpeg_enc.aln`, `lib/jpeg_fdct.aln`, `lib/jpeg_idct.aln`):**
   - **Decode:** Baseline and progressive DCT, grayscale and YCbCr subsampling, restart markers, and APP1 EXIF orientation.
-  - **Encode:** Baseline JPEG encoder with configurable quality `1..100`, scaled quantization tables, and strict Kraft-validated Huffman tables (`jpeg_enc/jpeg-encode`).
+  - **Encode:** Baseline JPEG encoder with configurable quality `1..100`, scaled quantization tables, strict Kraft-validated Huffman tables (`jpeg_enc/jpeg-encode`, `jpeg_enc/jpeg-encode-fast`, `jpeg_enc/jpeg-encode-opts`), and zero-copy `u8-vec` entrypoints (`jpeg_enc/jpeg-encode-u8`, `jpeg_enc/jpeg-encode-fast-u8`, `jpeg_enc/jpeg-encode-u8-opts`) supporting packed Gray8 and RGB8 frames up to `256 MiB` (`85.3 MP` RGB8, including 24 MP `6000x4000` and 48 MP `8000x6000` camera captures) without hitting the `64 MiB` `str` ceiling while failing closed when compressed output exceeds `max-output-bytes` (`1024..67108864 B`).
 - **GIF (`lib/gif.aln`, `lib/gif_encode.aln`):**
   - **Decode:** GIF87a and GIF89a still images and multi-frame disposal-aware animations.
   - **Encode:** GIF89a animation writer with local palettes, delta-box cropping, and bounded LZW output (`gif_encode/encode`).
@@ -93,6 +94,7 @@ All native and web targets share one frozen 10-code error contract (`AMM_OK = 0`
 
 - **Decode-Only Profile (`AMM_PROFILE=0`, default):** PNG, WebP (lossless, VP8 lossy, animated), JPEG, GIF, and BMP decoding plus unified EXIF D4 auto-orient. Statically isolated with zero transitive dependency on encoder or camera-grading modules.
 - **Full Profile (`AMM_PROFILE=1`):** Adds PNG, WebP VP8L, WebP VP8 lossy, and Baseline JPEG encoding, NV21 camera grading (`amm_wasm_camera_grade`), header-only container probing (`probe`), bounded region-of-interest decoding (`decodeRegion`), aspect-preserving thumbnail decoding (`decodeThumbnail`), and ICC/EXIF/XMP metadata extraction (`extractMeta`).
+  - **Encode FFI Contract:** `amm_encode` accepts packed pixel buffers up to `256 MiB` (such as 48 MP `8000x6000` RGB8 at `144 MiB`) when caller `AmmLimits` admit the dimensions and byte size. The `quality` (`0..100`) parameter governs lossy `AMM_FMT_JPEG` and `AMM_FMT_WEBP_VP8` output; lossless `AMM_FMT_PNG` and `AMM_FMT_WEBP_LL` ignore `quality`, and `AMM_FMT_WEBP_LL` pins `preset = 0`, `palette = true`, and `exact = true` identically across native and zero-import Wasm32 so both targets produce bit-exact lossless bitstreams without pulling preset `1..6` Meta-Huffman clustering into the Wasm32 bundle.
 
 Target packaging under [`ext/media_mobile/`](../ext/media_mobile/README.md):
 
