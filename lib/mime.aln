@@ -1188,19 +1188,20 @@
                   (t
                    (let ((name (sub-lower s i ne up)))
                      (cond
-                       ((and (string-eq-at name 0 "--") (string-eq-at (canon-name name) 0 (cat dash "--")))
-                        (values nil "part header name would re-encode as a boundary delimiter" 0 nil))
                        ((if (null seen) (pairp (assoc name acc)) (has seen name))
                         (values nil (cat "duplicate part header " (clip name)) 0 nil))
                        (t (let* ((v0 (skip-ws s (fx+ ne 1) ce))
                                  (v (sub s v0 (trim-ws s v0 ce)))
                                  (left (fx- room (fx+ 4 (fx+ (len name) (len v))))))
-                            (if (fx< left 0)
-                              (values nil "part headers exceed the header byte budget" 0 nil)
-                              (let ((acc1 (cons (cons name v) acc)))
-                                (heads-at s (fx+ lf 1) n lim left hcap dash acc1
-                                          (cond ((not (null seen)) (put seen name v)) ((fx< count 7) nil) (t (map-from-pairs acc1)))
-                                          (fx+ count 1))))))))))))))))))
+                            (cond
+                              ((header-collides-dash? name v dash)
+                               (values nil "part header would re-encode as a boundary delimiter" 0 nil))
+                              ((fx< left 0)
+                               (values nil "part headers exceed the header byte budget" 0 nil))
+                              (t (let ((acc1 (cons (cons name v) acc)))
+                                   (heads-at s (fx+ lf 1) n lim left hcap dash acc1
+                                             (cond ((not (null seen)) (put seen name v)) ((fx< count 7) nil) (t (map-from-pairs acc1)))
+                                             (fx+ count 1)))))))))))))))))))
 
   ;; Unwraps an Option into a nullable string.
   (def- opt-get ((o (res/Option str))) -> (? str) (match o ((res/Some v) v) (_ nil)))
@@ -1273,31 +1274,49 @@
           ((equal n "content-type") "Content-Type")
           (t (canon-into! n 0 (len n) (strbuf-new (len n))))))
 
+  ;; True when emitting "Canon-Name: value\r\n" starts with dash followed by a delimiter-next byte.
+  (def- line-collides-dash? ((cn str) (v str) (dash str)) -> bool
+    (let ((line (cat cn ": " v)))
+      (and (string-eq-at line 0 dash) (delim-next? line (len dash) (len line)))))
+
+  ;; True when header (name . v) would emit or re-parse (after lowercasing and OWS trimming) as a boundary delimiter line for dash.
+  (def- header-collides-dash? ((name str) (v str) (dash str)) -> bool
+    (and (string-eq-at name 0 "--")
+         (string-eq-at dash 0 "--")
+         (let* ((cn (canon-name name))
+                (cl (canon-name (lower-str name)))
+                (vlen (len v))
+                (lo (skip-ws v 0 vlen))
+                (hi (trim-ws v lo vlen))
+                (vt (if (or (fx> lo 0) (fx< hi vlen)) (sub v lo hi) v)))
+           (or (line-collides-dash? cn v dash)
+               (line-collides-dash? cl vt dash)))))
+
   ;; True when lowercase name already appears in the small seen list.
   (def- str-in? ((xs (list str)) (k str)) -> bool
     (and (not (null xs)) (or (equal (car xs) k) (str-in? (cdr xs) k))))
 
   ;; Validates the headers of a part and returns n plus the size of "Name: value\r\n" lines, or -1.
-  (def- (headers-size a) ((hs a) (dash2 str) (cap i64) (k i64) (small (list str)) (seen (? (map str bool))) (n i64)) -> i64
+  (def- (headers-size a) ((hs a) (dash str) (cap i64) (k i64) (small (list str)) (seen (? (map str bool))) (n i64)) -> i64
     (cond
       ((null hs) n)
       ((or (not (pairp hs)) (fx>= k cap)) -1)
       (t (let* (((p (pair a a)) (narrow hs)) (h (car p)))
            (if (not (str-pair? h)) -1
              (let ((name (car (as-sp h))) (v (cdr (as-sp h))))
-               (if (and (fx<= (len name) 256) (token? name 0 (len name)) (not (string-eq-at (canon-name name) 0 dash2))
+               (if (and (fx<= (len name) 256) (token? name 0 (len name)) (not (header-collides-dash? name v dash))
                         (fx<= (len v) 16384) (field-text? v 0 (len v)))
                  (let ((lname (lower-str name)))
                    (if (if (null seen) (str-in? small lname) (has seen lname))
                      -1
                      (let ((small1 (if (null seen) (cons lname small) small)))
-                       (headers-size (cdr p) dash2 cap (fx+ k 1) small1
+                       (headers-size (cdr p) dash cap (fx+ k 1) small1
                                      (cond ((not (null seen)) (put seen lname t)) ((fx< k 7) nil) (t (_cu/set-from-list small1 (make-map))))
                                      (fx+ n (fx+ 4 (fx+ (len name) (len v))))))))
                  -1)))))))
 
   ;; Totals the encoded size of the parts, or returns -1..-4 on error.
-  (def- (parts-size a) ((ps a) (dash str) (dash2 str) (nlb str) (o MimeOpts) (k i64) (n i64)) -> i64
+  (def- (parts-size a) ((ps a) (dash str) (nlb str) (o MimeOpts) (k i64) (n i64)) -> i64
     (cond
       ((null ps) n)
       ((not (pairp ps)) -1)
@@ -1305,11 +1324,11 @@
       (t (let* (((p (pair a a)) (narrow ps)) (x (car p)))
            (if (not (part-shape? x)) -1
              (let* (((pt Part) (narrow x)) (b (part-body pt))
-                    (hs (headers-size (part-headers pt) dash2 (mimeopts-header-cap o) 0 nil nil 0)))
+                    (hs (headers-size (part-headers pt) dash (mimeopts-header-cap o) 0 nil nil 0)))
                (cond ((fx< hs 0) -1)
                      ((fx> (fx+ hs 2) (mimeopts-hbyte-cap o)) -4)
                      ((or (string-eq-at b 0 dash) (fx>= (string-find b nlb 0) 0)) -2)
-                     (t (parts-size (cdr p) dash dash2 nlb o (fx+ k 1) (fx+ n (fx+ (fx+ (len dash) 6) (fx+ hs (len b)))))))))))))
+                     (t (parts-size (cdr p) dash nlb o (fx+ k 1) (fx+ n (fx+ (fx+ (len dash) 6) (fx+ hs (len b)))))))))))))
 
   ;; Appends "Canon-Name: value\r\n" for every header directly into exact-sized out.
   (def- push-headers! ((hs (list (pair str str))) (out !strbuf)) -> !strbuf
@@ -1336,7 +1355,7 @@
       ((not (mimeopts-p opts)) (fail "expected MimeOpts"))
       ((not (multipart-boundary? boundary)) (fail "invalid multipart boundary"))
       (t (let* (((o MimeOpts) (narrow opts)) (dash (cat "--" (str boundary)))
-                (n (parts-size parts dash (cat dash "--") (cat "\n" dash) o 0 (fx+ (len dash) 4))))
+                (n (parts-size parts dash (cat "\n" dash) o 0 (fx+ (len dash) 4))))
            (cond ((fx= n -1) (fail "expected a proper list of valid parts"))
                  ((fx= n -2) (fail "a part body contains the boundary delimiter"))
                  ((fx= n -3) (fail (cat "more than " (str (mimeopts-part-cap o)) " parts")))
