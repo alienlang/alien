@@ -2075,8 +2075,10 @@
                               (xa-be-leaf-rb-attrs hb))))
                       (okb (xa-be-leaf-rb-mk okn nil (cons ni post) (xa-be-leaf-rb-term hb) nil))
                       (blb (xa-be-leaf-rb-mk bln nil nil (xa-be-leaf-rw-bail-term) (list "cold")))
-                      (r2 (xa-be-leaf-rw-log (xa-be-leaf-rw-add-blk (xa-be-leaf-rw-add-blk r1 hn okb) okn blb)
-                            (list 'R9g hn okn bln jp))))
+                      (r2 (xa-be-leaf-rw-excl-split
+                            (xa-be-leaf-rw-log (xa-be-leaf-rw-add-blk (xa-be-leaf-rw-add-blk r1 hn okb) okn blb)
+                              (list 'R9g hn okn bln jp))
+                            hn okn)))
                  (xa-be-leaf-rw-log (xa-be-leaf-rw-log r2 (list 'R5u64a okn jp "call.rt")) (list 'R5u64add okn jp "l.udiv" 'add))))))
           (t ref))))))
 
