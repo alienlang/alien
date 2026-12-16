@@ -182,19 +182,26 @@ export namespace acr_tls_crypto {
     return (x & 4294967295n);
   }
 
-  /** Build n zero bytes eight at a time; private so its recursion skips the exported entry checks. */
+  /** Fill n zero bytes into an exact-sized affine strbuf (CT-clean, zero bytes-u64 or sub calls). */
   // local
-  function zeroBytesRun(n: bigint): string {
-    if ((n <= 8n)) {
-      return al_sub(bytesU64(0n), 0n, n);
+  /** @unique sb: !strbuf */
+  function zeroBytesLoop(n: bigint, sb: Strbuf): string {
+    if ((n <= 0n)) {
+      return strbufToStr(sb);
+    } else if ((n >= 4n)) {
+      return zeroBytesLoop(al_wrap((n - 4n)), strbufPushU32Bang(sb, 0n));
     } else {
-      return (bytesU64(0n) + zeroBytesRun(al_wrap((n - 8n))));
+      return zeroBytesLoop(al_wrap((n - 1n)), strbufPushByteBang(sb, 0n));
     }
   }
 
-  /** Build the few zero padding bytes needed by HKDF, SHA-512 and AEAD. */
+  /** Build the zero padding bytes needed by HKDF, SHA-512 and AEAD. */
   export function zeroBytes(n: bigint): string {
-    return zeroBytesRun(n);
+    if ((n <= 0n)) {
+      return "";
+    } else {
+      return zeroBytesLoop(n, strbufNew(n));
+    }
   }
 
   /**
@@ -281,24 +288,38 @@ export namespace acr_tls_crypto {
     return hmacSha256(salt, ikm);
   }
 
-  /** Derive HKDF blocks with a one-byte counter that terminates before it can wrap. */
+  /** Derive HKDF blocks with a one-byte counter into an exact-sized affine strbuf (zero 1-byte sub interning). */
   // local
-  function hkdfExpandLoop(hl: bigint, prk: string, info: string, n: bigint, i: bigint, prev: string, acc: string): string {
-    if ((al_len(acc) >= n)) {
-      return al_sub(acc, 0n, n);
+  /** @unique sb: !strbuf */
+  function hkdfExpandLoop(hl: bigint, bsz: bigint, prk: string, info: string, n: bigint, done: bigint, i: bigint, prev: string, sb: Strbuf): string {
+    if ((done >= n)) {
+      return strbufToStr(sb);
     } else {
-      const block = tlsHmac(hl, prk, (prev + info + bytesByte(i)));
-      return hkdfExpandLoop(hl, prk, info, n, al_wrap((i + 1n)), block, (acc + block));
+      const mb: Strbuf = strbufNew(al_wrap((al_wrap((al_len(prev) + al_len(info))) + 1n))); // !unique
+      const mb_2: Strbuf = strbufPushStrBang(mb, prev); // !unique
+      const mb_3: Strbuf = strbufPushStrBang(mb_2, info); // !unique
+      const mb_4: Strbuf = strbufPushByteBang(mb_3, i); // !unique
+      const block = tlsHmac(hl, prk, strbufToStr(mb_4));
+      const rem = al_wrap((n - done));
+      if ((rem >= bsz)) {
+        const sb1: Strbuf = strbufPushStrBang(sb, block); // !unique
+        return hkdfExpandLoop(hl, bsz, prk, info, n, al_wrap((done + bsz)), al_wrap((i + 1n)), block, sb1);
+      } else {
+        const sb1: Strbuf = strbufPushSliceBang(sb, block, 0n, rem); // !unique
+        return strbufToStr(sb1);
+      }
     }
   }
 
-  /** Expand up to 255 hash blocks as required by RFC 5869. */
+  /** Expand up to 255 hash blocks as required by RFC 5869 (SHA-256 hl=32 or SHA-384 hl=48). */
   // local
   function hkdfExpandH(hl: bigint, prk: string, info: string, length: bigint): string {
-    if (((length < 0n) || (length > al_wrap((255n * hl))))) {
+    if ((!((hl === 32n) || (hl === 48n)))) {
+      throw new Error("Invalid HKDF hash length");
+    } else if (((length < 0n) || (length > al_wrap((255n * hl))))) {
       throw new Error("Invalid HKDF output length");
     } else {
-      return hkdfExpandLoop(hl, prk, info, length, 1n, "", "");
+      return hkdfExpandLoop(hl, hl, prk, info, length, 0n, 1n, "", strbufNew(length));
     }
   }
 
@@ -309,15 +330,26 @@ export namespace acr_tls_crypto {
 
   /** Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding, with the hl-byte hash. */
   export function hkdfExpandLabelH(hl: bigint, secret: string, label: string, context: string, length: bigint): string {
-    const tlsLabel = ("tls13 " + label);
-    if ((al_equal(label, "") ||
-      (al_len(tlsLabel) > 255n) ||
-      (al_len(context) > 255n) ||
-      (length < 0n) ||
-      (length > al_wrap((255n * hl))))) {
-      throw new Error("Invalid TLS HKDF label or length");
+    if ((!((hl === 32n) || (hl === 48n)))) {
+      throw new Error("Invalid HKDF hash length");
     } else {
-      return hkdfExpandH(hl, secret, (bytesU16Be(length) + bytesByte(al_len(tlsLabel)) + tlsLabel + bytesByte(al_len(context)) + context), length);
+      const tlsLabel = ("tls13 " + label);
+      if ((al_equal(label, "") ||
+        (al_len(tlsLabel) > 255n) ||
+        (al_len(context) > 255n) ||
+        (length < 0n) ||
+        (length > al_wrap((255n * hl))))) {
+        throw new Error("Invalid TLS HKDF label or length");
+      } else {
+        const ib: Strbuf = strbufNew(al_wrap((4n + al_wrap((al_len(tlsLabel) + al_len(context)))))); // !unique
+        const ib_2: Strbuf = strbufPushByteBang(ib, ((length >> 8n) & 255n)); // !unique
+        const ib_3: Strbuf = strbufPushByteBang(ib_2, (length & 255n)); // !unique
+        const ib_4: Strbuf = strbufPushByteBang(ib_3, al_len(tlsLabel)); // !unique
+        const ib_5: Strbuf = strbufPushStrBang(ib_4, tlsLabel); // !unique
+        const ib_6: Strbuf = strbufPushByteBang(ib_5, al_len(context)); // !unique
+        const ib_7: Strbuf = strbufPushStrBang(ib_6, context); // !unique
+        return hkdfExpandH(hl, secret, strbufToStr(ib_7), length);
+      }
     }
   }
 

@@ -221,7 +221,43 @@
     (chk "flow encoding round trip" (let ((f (ac/wa-flow-decode (ac/wa-flow-encode (reg-flow t)))))
                                       (and (not (null f)) (ac/waflow-uv-required f) (equal (ac/waflow-algs f) (list -7 -8)) (fx= (ac/waflow-uid f) 7))))
     (chk "options JSON parses" (car (json/parse-unique (ac/wa-creation-options-json (fill 1 32) (rp) "Example" (fill 2 16) "u" "preferred" (list raw)))))
+    (test-wa-options-descs-json)
     (test-user-handle raw)))
+
+;; Reference naive descriptor array JSON builder for exact byte-for-byte regression comparison.
+(def- ref-descs-json ((ids (list str)) (acc str)) -> str
+  (if (null ids) (cat acc "]")
+    (ref-descs-json (cdr ids) (cat acc (if (equal acc "[") "" ",") "{\"type\":\"public-key\",\"id\":"
+                                   (json/quote-str (b64 (car ids))) "}"))))
+
+;; Build a deterministic list of n distinct 16-byte WebAuthn credential IDs.
+(def- make-cred-ids ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc)
+    (make-cred-ids (fx+ i 1) n (cons (cat (fill (fxand i 255) 14) (bs (list (fxand (fxshr i 8) 255) (fxand i 255)))) acc))))
+
+;; Regression C5: verify byte-for-byte JSON equality and valid JSON parsing for N = 0, 1, 2, 100 descriptors.
+(def- test-wa-options-descs-json () -> bool
+  (let* ((chal (fill 1 32))
+         (uh (fill 2 16))
+         (c-pfx (cat "{\"challenge\":" (json/quote-str (b64 chal))
+                     ",\"rp\":{\"id\":" (json/quote-str (rp)) ",\"name\":\"Example\"}"
+                     ",\"user\":{\"id\":" (json/quote-str (b64 uh)) ",\"name\":\"u\",\"displayName\":\"u\"}"
+                     ",\"pubKeyCredParams\":[{\"type\":\"public-key\",\"alg\":-7},{\"type\":\"public-key\",\"alg\":-8}]"
+                     ",\"timeout\":300000,\"attestation\":\"none\",\"authenticatorSelection\":{\"residentKey\":\"preferred\","
+                     "\"userVerification\":\"preferred\"},\"excludeCredentials\":"))
+         (r-pfx (cat "{\"challenge\":" (json/quote-str (b64 chal)) ",\"rpId\":" (json/quote-str (rp))
+                     ",\"timeout\":300000,\"userVerification\":\"preferred\""))
+         (check-n (lambda ((n i64)) -> bool
+                    (let* ((ids (make-cred-ids 0 n nil))
+                           (want-c (cat c-pfx (ref-descs-json ids "[") "}"))
+                           (got-c (ac/wa-creation-options-json chal (rp) "Example" uh "u" "preferred" ids))
+                           (want-r (cat r-pfx (if (fx= n 0) "" (cat ",\"allowCredentials\":" (ref-descs-json ids "["))) "}"))
+                           (got-r (ac/wa-request-options-json chal (rp) "preferred" ids)))
+                      (and (chk (cat "C5 wa-creation-options-json exact N=" (str n))
+                                (and (equal got-c want-c) (car (json/parse-unique got-c))))
+                           (chk (cat "C5 wa-request-options-json exact N=" (str n))
+                                (and (equal got-r want-r) (car (json/parse-unique got-r)))))))))
+    (and (funcall check-n 0) (funcall check-n 1) (funcall check-n 2) (funcall check-n 100))))
 
 ;; The userHandle of an assertion body whose response carries the extra member uh-member (B-M5), or "err" when the
 ;; body is refused.

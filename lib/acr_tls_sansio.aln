@@ -48,7 +48,9 @@
       (tls/tlscryptoctx-cipher-suite-id ctx)
       (tls/tlscryptoctx-wiped ctx)
       (tls/tlscryptoctx-slot-handle ctx)
-      (tls/tlscryptoctx-hs-state ctx)))
+      (tls/tlscryptoctx-hs-state ctx)
+      (tls/tlscryptoctx-hs-frag-pieces ctx)
+      (tls/tlscryptoctx-hs-frag-len ctx)))
 
   ;; Project core SansIoCoreCtx back into TlsCryptoCtx.
   (def- from-core-ctx ((c core/SansIoCoreCtx)) -> tls/TlsCryptoCtx
@@ -61,7 +63,9 @@
       (core/sansiocorectx-suite-id c)
       (core/sansiocorectx-wiped c)
       (core/sansiocorectx-slot-handle c)
-      (core/sansiocorectx-hs-state c)))
+      (core/sansiocorectx-hs-state c)
+      (core/sansiocorectx-hs-frag-pieces c)
+      (core/sansiocorectx-hs-frag-len c)))
 
   ;; Project core SansIoPeerInfo into os_net_tls_native TlsPeerFacts.
   (def- from-core-peer ((p core/SansIoPeerInfo)) -> tls/TlsPeerFacts

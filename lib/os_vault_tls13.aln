@@ -363,7 +363,7 @@
                       (c-new (ntls/make-tlscryptoctx
                                (ntls/tlscryptoctx-ctx-id c0) nep ntx nrx
                                (ntls/tlscryptoctx-aead-limit c0)
-                               (ntls/tlscryptoctx-cipher-suite-id c0) cwiped nsh ""))
+                               (ntls/tlscryptoctx-cipher-suite-id c0) cwiped nsh "" nil 0))
                       (ts-final (make-vaulttls13session c-new (vaulttls13session-peer tls-sess)
                                   (vaulttls13session-sni tls-sess) (vaulttls13session-alpn tls-sess)
                                   (fx+ (vaulttls13session-tx-count tls-sess) 1) nrxc

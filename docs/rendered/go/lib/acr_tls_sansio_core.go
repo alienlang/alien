@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 131 fns, 10 structs | 0 effectful]
+// [Alien pure view (go) | 146 fns, 10 structs | 0 effectful]
 package acr_tls_sansio_core
 
 // Alien semantics helpers used below
@@ -173,7 +173,7 @@ type AlInt = int64
 
 // module acr_tls_sansio_core
 
-// export: sansio-cs-aes128-gcm, sansio-cs-aes256-gcm, sansio-cs-chacha20, sansio-suite-gcm, sansio-suite-chacha, sansio-limit-gcm, sansio-limit-chacha, sansio-stage-ch-sent, sansio-stage-sh-done, sansio-stage-ee-done, sansio-stage-cert-done, sansio-stage-cv-done, sansio-stage-ready, sansio-stage-hrr-sent, sansio-stage-cr-done, sansio-hrr-stage-ok-p, sansio-record-len-ok-p, sansio-strip-inner-ct, sansioclientcred, make-sansioclientcred, sansioclientcred-cert-der, sansioclientcred-ed25519-seed, sansiocfg, make-sansiocfg, sansiocfg-p, sansiocfg-tls-mode, sansiocfg-kex-policy, sansiocfg-sni, sansiocfg-alpn, sansiocfg-ca-ders, sansiocfg-pins, sansiocfg-tx-record-limit, sansiopeerinfo, make-sansiopeerinfo, sansiopeerinfo-p, sansiopeerinfo-leaf-pubkey, sansiopeerinfo-cert-verify-pubkey, sansiopeerinfo-san-dns, sansiopeerinfo-san-ip, sansiopeerinfo-san-ok, sansiopeerinfo-chain-ok, sansiopeerinfo-pin-ok, sansiopeerinfo-kex-hybrid, sansiopeerinfo-alpn, sansiopeerinfo-not-before-ms, sansiopeerinfo-not-after-ms, sansiopeerinfo-cert-count, sansiopeerinfo-cert-chain-bytes, sansiopeerinfo-cert-bounds, sansiopeerinfo-aead-limit, sansiocorectx, make-sansiocorectx, sansiocorectx-p, sansiocorectx-ctx-id, sansiocorectx-epoch, sansiocorectx-tx-seq, sansiocorectx-rx-seq, sansiocorectx-aead-limit, sansiocorectx-suite-id, sansiocorectx-wiped, sansiocorectx-slot-handle, sansiocorectx-hs-state, sansioappev, sansevnone, sansevplaintext, sansevclosenotify, sansevkeyupdate, sansevfatalalert, sansiostep, sansstepok, sansstepdone, sansstepretry, sansstepfatal, sansio-wipe-ctx-slots!, sansio-ctx-slots-live-p, sansio-init-ch, sansio-on-hs-record, sansio-on-hs-record-mtls, sansio-open-app, sansio-seal-app, sansio-seal-key-update, sansio-seal-close-notify, sansio-scrub-ctx!, sansio-x509-pubkey-pin, sansio-build-server-flight, sansio-self-test-fixture, sansio-build-record, sansio-tls-nonce, sansio-hkdf-label
+// export: sansio-cs-aes128-gcm, sansio-cs-aes256-gcm, sansio-cs-chacha20, sansio-suite-gcm, sansio-suite-chacha, sansio-limit-gcm, sansio-limit-chacha, sansio-stage-ch-sent, sansio-stage-sh-done, sansio-stage-ee-done, sansio-stage-cert-done, sansio-stage-cv-done, sansio-stage-ready, sansio-stage-hrr-sent, sansio-stage-cr-done, sansio-hrr-stage-ok-p, sansio-record-len-ok-p, sansio-strip-inner-ct, sansioclientcred, make-sansioclientcred, sansioclientcred-cert-der, sansioclientcred-ed25519-seed, sansiocfg, make-sansiocfg, sansiocfg-p, sansiocfg-tls-mode, sansiocfg-kex-policy, sansiocfg-sni, sansiocfg-alpn, sansiocfg-ca-ders, sansiocfg-pins, sansiocfg-tx-record-limit, sansiopeerinfo, make-sansiopeerinfo, sansiopeerinfo-p, sansiopeerinfo-leaf-pubkey, sansiopeerinfo-cert-verify-pubkey, sansiopeerinfo-san-dns, sansiopeerinfo-san-ip, sansiopeerinfo-san-ok, sansiopeerinfo-chain-ok, sansiopeerinfo-pin-ok, sansiopeerinfo-kex-hybrid, sansiopeerinfo-alpn, sansiopeerinfo-not-before-ms, sansiopeerinfo-not-after-ms, sansiopeerinfo-cert-count, sansiopeerinfo-cert-chain-bytes, sansiopeerinfo-cert-bounds, sansiopeerinfo-aead-limit, sansiocorectx, make-sansiocorectx, sansiocorectx-p, sansiocorectx-ctx-id, sansiocorectx-epoch, sansiocorectx-tx-seq, sansiocorectx-rx-seq, sansiocorectx-aead-limit, sansiocorectx-suite-id, sansiocorectx-wiped, sansiocorectx-slot-handle, sansiocorectx-hs-state, sansiocorectx-hs-frag-pieces, sansiocorectx-hs-frag-len, sansioappev, sansevnone, sansevplaintext, sansevclosenotify, sansevkeyupdate, sansevfatalalert, sansiostep, sansstepok, sansstepdone, sansstepretry, sansstepfatal, sansio-wipe-ctx-slots!, sansio-ctx-slots-live-p, sansio-init-ch, sansio-on-hs-record, sansio-on-hs-record-mtls, sansio-open-app, sansio-seal-app, sansio-seal-key-update, sansio-seal-close-notify, sansio-scrub-ctx!, sansio-x509-pubkey-pin, sansio-build-server-flight, sansio-self-test-fixture, sansio-build-record, sansio-tls-nonce, sansio-hkdf-label
 
 // import result as r
 
@@ -375,7 +375,7 @@ func makeSansiopeerinfo(leafPubkey string, certVerifyPubkey string, sanDns []str
 	return SansIoPeerInfo{LeafPubkey: leafPubkey, CertVerifyPubkey: certVerifyPubkey, SanDns: sanDns, SanIp: sanIp, SanOk: sanOk, ChainOk: chainOk, PinOk: pinOk, KexHybrid: kexHybrid, Alpn: alpn, NotBeforeMs: notBeforeMs, NotAfterMs: notAfterMs, CertCount: certCount, CertChainBytes: certChainBytes, CertBounds: certBounds, AeadLimit: aeadLimit}
 }
 
-// Core affine session context mirroring TlsCryptoCtx + opaque non-secret hs-state.
+// Core affine session context mirroring TlsCryptoCtx + opaque non-secret hs-state + structured HS fragments.
 type SansIoCoreCtx struct {
 	CtxId int64
 	Epoch int64
@@ -386,10 +386,12 @@ type SansIoCoreCtx struct {
 	Wiped bool
 	SlotHandle int64
 	HsState string
+	HsFragPieces []string
+	HsFragLen int64
 }
 
-func makeSansiocorectx(ctxId int64, epoch int64, txSeq int64, rxSeq int64, aeadLimit int64, suiteId int64, wiped bool, slotHandle int64, hsState string) SansIoCoreCtx {
-	return SansIoCoreCtx{CtxId: ctxId, Epoch: epoch, TxSeq: txSeq, RxSeq: rxSeq, AeadLimit: aeadLimit, SuiteId: suiteId, Wiped: wiped, SlotHandle: slotHandle, HsState: hsState}
+func makeSansiocorectx(ctxId int64, epoch int64, txSeq int64, rxSeq int64, aeadLimit int64, suiteId int64, wiped bool, slotHandle int64, hsState string, hsFragPieces []string, hsFragLen int64) SansIoCoreCtx {
+	return SansIoCoreCtx{CtxId: ctxId, Epoch: epoch, TxSeq: txSeq, RxSeq: rxSeq, AeadLimit: aeadLimit, SuiteId: suiteId, Wiped: wiped, SlotHandle: slotHandle, HsState: hsState, HsFragPieces: hsFragPieces, HsFragLen: hsFragLen}
 }
 
 // Decrypted post-handshake application/control event emitted ONLY post-AEAD.
@@ -459,21 +461,23 @@ type SansStepFatal struct {
 func (SansStepFatal) isSansIoStep() {}
 
 // Internal unpacked handshake progress blob (zero plaintext secret keys; cr-ctx is "" or "1"||req-ctx).
+// Pending encrypted HS fragments are stored as a reversed piece stack (newest first) + exact byte length.
 type HsState struct {
 	Stage int64
 	KexHybrid bool
 	HsRxSeq int64
 	WrappedSec string
 	Transcript string
-	FragBuf string
+	FragPieces []string
+	FragLen int64
 	Alpn string
 	CertDers []string
 	CvPubkey string
 	CrCtx string
 }
 
-func makeHsstate(stage int64, kexHybrid bool, hsRxSeq int64, wrappedSec string, transcript string, fragBuf string, alpn string, certDers []string, cvPubkey string, crCtx string) HsState {
-	return HsState{Stage: stage, KexHybrid: kexHybrid, HsRxSeq: hsRxSeq, WrappedSec: wrappedSec, Transcript: transcript, FragBuf: fragBuf, Alpn: alpn, CertDers: certDers, CvPubkey: cvPubkey, CrCtx: crCtx}
+func makeHsstate(stage int64, kexHybrid bool, hsRxSeq int64, wrappedSec string, transcript string, fragPieces []string, fragLen int64, alpn string, certDers []string, cvPubkey string, crCtx string) HsState {
+	return HsState{Stage: stage, KexHybrid: kexHybrid, HsRxSeq: hsRxSeq, WrappedSec: wrappedSec, Transcript: transcript, FragPieces: fragPieces, FragLen: fragLen, Alpn: alpn, CertDers: certDers, CvPubkey: cvPubkey, CrCtx: crCtx}
 }
 
 // Unpacked 4-slot SecretSlot handle bag + 2-bit cipher tag (zero secret bytes).
@@ -574,14 +578,7 @@ func readLv32(blob string, off int64) *struct{ Head string; Tail int64 } {
 // local
 // !unique: sb: !strbuf, -> !strbuf
 func pushU64Be(sb Strbuf, v int64) Strbuf {
-	var s1 Strbuf = strbufPushByteBang(sb, (alShr(v, 56) & 255)) // !unique
-	var s2 Strbuf = strbufPushByteBang(s1, (alShr(v, 48) & 255)) // !unique
-	var s3 Strbuf = strbufPushByteBang(s2, (alShr(v, 40) & 255)) // !unique
-	var s4 Strbuf = strbufPushByteBang(s3, (alShr(v, 32) & 255)) // !unique
-	var s5 Strbuf = strbufPushByteBang(s4, (alShr(v, 24) & 255)) // !unique
-	var s6 Strbuf = strbufPushByteBang(s5, (alShr(v, 16) & 255)) // !unique
-	var s7 Strbuf = strbufPushByteBang(s6, (alShr(v, 8) & 255)) // !unique
-	return strbufPushByteBang(s7, (v & 255))
+	return pushU32Be(pushU32Be(sb, alShr(v, 32)), v)
 }
 
 // Decode an unsigned 64-bit big-endian integer (56-bit SecretSlot handle) from s at offset i.
@@ -717,6 +714,8 @@ func readySlotStag(ctx SansIoCoreCtx) int64 {
 	if (alTruthy(sansiocorectxWiped(ctx)) ||
 		(sansiocorectxEpoch(ctx) < 1) ||
 		(!(alEqual(sansiocorectxHsState(ctx), ""))) ||
+		(!(sansiocorectxHsFragPieces(ctx) == nil)) ||
+		(!(sansiocorectxHsFragLen(ctx) == 0)) ||
 		(sh <= 0) ||
 		(!alTruthy(secretSlotLiveP(sh)))) {
 		return 0
@@ -871,7 +870,8 @@ func decodeDerList(blob string) r.Result[[]string, string] {
 	}
 }
 
-// Encode non-secret HsState into an opaque binary string stored on TlsCryptoCtx during handshake.
+// Encode non-secret HsState into an opaque binary string stored on TlsCryptoCtx during handshake;
+// live pending fragments stay structured on SansIoCoreCtx.hs-frag-pieces (embedded frag-buf stays empty).
 // local
 func encodeHsState(hs HsState) string {
 	cdBlob := encodeDerList(hsstateCertDers(hs))
@@ -884,7 +884,7 @@ func encodeHsState(hs HsState) string {
 	var sb_4 Strbuf = pushU32Be(sb_3, hsstateHsRxSeq(hs)) // !unique
 	var sb_5 Strbuf = pushLv32(sb_4, hsstateWrappedSec(hs)) // !unique
 	var sb_6 Strbuf = pushLv32(sb_5, hsstateTranscript(hs)) // !unique
-	var sb_7 Strbuf = pushLv32(sb_6, hsstateFragBuf(hs)) // !unique
+	var sb_7 Strbuf = pushU32Be(sb_6, 0) // !unique
 	var sb_8 Strbuf = pushLv32(sb_7, hsstateAlpn(hs)) // !unique
 	var sb_9 Strbuf = pushLv32(sb_8, cdBlob) // !unique
 	var sb_10 Strbuf = pushLv32(sb_9, hsstateCvPubkey(hs)) // !unique
@@ -929,13 +929,15 @@ func decodeHsState(s string) *HsState {
 				return nil
 			}
 			if false {
+				fl := alLen(alHead(p3))
 				return makeHsstate(
 					stage,
 					hyb,
 					rxSeq,
 					alHead(p1),
 					alHead(p2),
-					alHead(p3),
+					func() any { if (fl == 0) { return nil }; return []any{alHead(p3)} }(),
+					fl,
 					alHead(p4),
 					ders,
 					alHead(p6),
@@ -1991,7 +1993,7 @@ func sansioInitCh(cfg SansIoCfg, seed32 string, outCap int64) r.Result[struct{ H
 				} else {
 					cid := seedToCtxId(seed32)
 					bag0 := makeSlotbag(0, ephSlot, 0, 0, 0)
-					hs0 := makeHsstate(sansioStageChSent(), nil, 0, wrapped, chMsg, "", "", nil, "", "")
+					hs0 := makeHsstate(sansioStageChSent(), nil, 0, wrapped, chMsg, nil, 0, "", nil, "", "")
 					ctx0 := makeSansiocorectx(
 						cid,
 						0,
@@ -2002,6 +2004,8 @@ func sansioInitCh(cfg SansIoCfg, seed32 string, outCap int64) r.Result[struct{ H
 						nil,
 						ephSlot,
 						encodeHsBlob(bag0, hs0),
+						nil,
+						0,
 					)
 					return r.ok(alCons(ctx0, chRec))
 				}
@@ -2107,7 +2111,8 @@ func stepHrr(ctx SansIoCoreCtx, cfg SansIoCfg, bag0 SlotBag, hs HsState, shMsg s
 						hrrPin,
 						hsstateWrappedSec(hs),
 						trHrr,
-						"",
+						nil,
+						0,
 						"",
 						nil,
 						"",
@@ -2123,6 +2128,8 @@ func stepHrr(ctx SansIoCoreCtx, cfg SansIoCfg, bag0 SlotBag, hs HsState, shMsg s
 						nil,
 						ephSlot,
 						encodeHsBlob(bag0, hs1),
+						nil,
+						0,
 					)
 					return SansStepOk{Ctx: ctx1, OutBytes: ch2Rec, Ev: SansEvNone{}}
 				}
@@ -2217,7 +2224,8 @@ func stepServerHello(ctx SansIoCoreCtx, cfg SansIoCfg, bag0 SlotBag, hs HsState,
 								0,
 								wrappedChs,
 								tr1,
-								"",
+								nil,
+								0,
 								"",
 								nil,
 								"",
@@ -2233,6 +2241,8 @@ func stepServerHello(ctx SansIoCoreCtx, cfg SansIoCfg, bag0 SlotBag, hs HsState,
 								nil,
 								slotbagS3(bag1),
 								encodeHsBlob(bag1, hs1),
+								nil,
+								0,
 							)
 							return SansStepOk{Ctx: ctx1, OutBytes: "", Ev: SansEvNone{}}
 						}
@@ -2414,6 +2424,8 @@ func finishHandshake(ctx SansIoCoreCtx, cfg SansIoCfg, cred *SansIoClientCred, b
 								nil,
 								pairSl,
 								"",
+								nil,
+								0,
 							)
 							return SansStepDone{Ctx: ctxRdy, OutBytes: cfinRec, Peer: pinfo}
 						}
@@ -2425,9 +2437,230 @@ func finishHandshake(ctx SansIoCoreCtx, cfg SansIoCfg, cred *SansIoClientCred, b
 	}
 }
 
+// Push fragment s onto reversed piece stack (newest first), keeping O(log N) pieces and O(N log N) copies.
+// local
+func fragPiecePush(pieces []string, s string) []string {
+	if ((!(pieces == nil)) && (alLen(alHead(pieces)) < alWrap((2 * alLen(s))))) {
+		return fragPiecePush(alTail(pieces), alCat(alHead(pieces), s))
+	} else {
+		return alCons(s, pieces)
+	}
+}
+
+// Sum byte lengths across piece stack (O(log N) <= 14 pieces) to validate hs-frag-len integrity.
+// local
+func fragPiecesSum(ps []string, acc int64) int64 {
+	if (ps == nil) {
+		return acc
+	} else {
+		return fragPiecesSum(alTail(ps), alWrap((acc + alLen(alHead(ps)))))
+	}
+}
+
+// Collect the first need (<= 4) bytes from oldest-first piece list into sb without flattening large fragments.
+// local
+// !unique: sb: !strbuf
+func fragHead4(ps []string, need int64, sb Strbuf) string {
+	if ((need <= 0) || (ps == nil)) {
+		return strbufToStr(sb)
+	} else {
+		p := alHead(ps)
+		pl := alLen(p)
+		k := func() any { if (pl < need) { return pl }; return need }()
+		return fragHead4(
+			alTail(ps),
+			alWrap((need - k)),
+			strbufPushStrBang(sb, func() any { if (k == pl) { return p }; return alSub(p, 0, k) }()),
+		)
+	}
+}
+
+// Read 4 + u24_be(frag[1..4]) from reversed piece stack (requires frag-len >= 4) without joining the full buffer.
+// local
+func fragPeekMlen(pieces []string) int64 {
+	rev := reverse(pieces)
+	h := func() any { if (alLen(alHead(rev)) >= 4) { return alHead(rev) }; return fragHead4(rev, 4, strbufNew(4)) }()
+	return alWrap((4 + tc.u24BeAt(h, 1)))
+}
+
+// Flatten reversed piece stack into one contiguous string (O(1) for 0/1 pieces, single bytes-concat otherwise).
+// local
+func fragJoin(pieces []string) string {
+	if (pieces == nil) {
+		return ""
+	} else if (alTail(pieces) == nil) {
+		return alHead(pieces)
+	} else {
+		return bytesConcat(reverse(pieces))
+	}
+}
+
+// True iff stage is one of the post-ServerHello encrypted handshake stages.
+// local
+func encHsStageP(st int64) bool {
+	return ((st == sansioStageShDone()) ||
+		(st == sansioStageEeDone()) ||
+		(st == sansioStageCertDone()) ||
+		(st == sansioStageCvDone()) ||
+		(st == sansioStageCrDone()))
+}
+
+// Advance past one u32-be length-prefixed field in s[off..lim), returning next offset or -1 on error.
+// local
+func skipLv32(s string, off int64, lim int64) int64 {
+	if ((off < 0) || (alWrap((off + 4)) > lim)) {
+		return -1
+	} else {
+		l := u32BeAt(s, off)
+		nxt := alWrap((alWrap((off + 4)) + l))
+		if ((l < 0) || (nxt > lim)) {
+			return -1
+		} else {
+			return nxt
+		}
+	}
+}
+
+// Zero-alloc structural validation of an encoded DER certificate list inside s[off..lim).
+// local
+func derListValidLoop(s string, off int64, lim int64, rem int64) bool {
+	if (rem <= 0) {
+		return (off == lim)
+	} else {
+		nxt := skipLv32(s, off, lim)
+		if (nxt < 0) {
+			return nil
+		} else {
+			return derListValidLoop(s, nxt, lim, alWrap((rem - 1)))
+		}
+	}
+}
+
+// True iff ctx's structured hs-frag-pieces/hs-frag-len invariants hold (checked before CCS and HS fast paths).
+// local
+func ctxFragsValidP(ctx SansIoCoreCtx) bool {
+	ps := sansiocorectxHsFragPieces(ctx)
+	fl := sansiocorectxHsFragLen(ctx)
+	return ((fl >= 0) && (fl <= maxHsFrag()) && (fragPiecesSum(ps, 0) == fl))
+}
+
+// O(1) zero-alloc probe: validate full HsState framing (p1..p7 + DER list + exact end) in an encrypted HS stage
+// with empty embedded frag-buf; return blob rx-seq, or -1 if malformed/non-fast.
+// local
+func encHsFastSeq(s string) int64 {
+	n := alLen(s)
+	if ((n < 44) || (!(alTruthy(encHsStageP(alAt(s, 34)))))) {
+		return -1
+	} else {
+		o1 := skipLv32(s, 40, n)
+		o2 := func() any { if (o1 < 0) { return -1 }; return skipLv32(s, o1, n) }()
+		o3 := func() any { if ((o2 >= 0) && (alWrap((o2 + 4)) <= n) && (u32BeAt(s, o2) == 0)) { return alWrap((o2 + 4)) }; return -1 }()
+		o4 := func() any { if (o3 < 0) { return -1 }; return skipLv32(s, o3, n) }()
+		o5 := func() any { if (o4 < 0) { return -1 }; return skipLv32(s, o4, n) }()
+		o6 := func() any { if (o5 < 0) { return -1 }; return skipLv32(s, o5, n) }()
+		o7 := func() any { if (o6 < 0) { return -1 }; return skipLv32(s, o6, n) }()
+		d5s := alWrap((o4 + 4))
+		if ((o7 == n) &&
+			(alWrap((o5 - d5s)) >= 2) &&
+			alTruthy(derListValidLoop(s, alWrap((d5s + 2)), o5, tc.u16BeAt(s, d5s)))) {
+			return u32BeAt(s, 36)
+		} else {
+			return -1
+		}
+	}
+}
+
+// Decode (bag . hs) from ctx, merging live structured hs-frag-pieces/rx-seq or honoring an embedded frag-buf.
+// local
+func decodeCtxHs(ctx SansIoCoreCtx) *struct{ Head SlotBag; Tail HsState } {
+	cur := decodeHsBlob(sansiocorectxHsState(ctx))
+	if (cur == nil) {
+		return nil
+	} else {
+		bag := alHead(cur)
+		hs := alTail(cur)
+		st := hsstateStage(hs)
+		cseq := sansiocorectxRxSeq(ctx)
+		bseq := hsstateHsRxSeq(hs)
+		cps := sansiocorectxHsFragPieces(ctx)
+		cfl := sansiocorectxHsFragLen(ctx)
+		hasLive := ((!(cps == nil)) || (!(cfl == 0)))
+		if ((cseq < 0) || (cfl < 0) || (cfl > maxHsFrag())) {
+			return nil
+		} else if (!alTruthy(encHsStageP(st))) {
+			if alTruthy(hasLive) {
+				return nil
+			} else {
+				return cur
+			}
+		} else if ((alTruthy(hasLive) || (cseq > 0)) && (cseq < bseq)) {
+			return nil
+		} else if (alTruthy(hasLive) && ((hsstateFragLen(hs) > 0) || (!(fragPiecesSum(cps, 0) == cfl)))) {
+			return nil
+		} else {
+			return alCons(bag, makeHsstate(
+				st,
+				hsstateKexHybrid(hs),
+				func() any { if (cseq > bseq) { return cseq }; return bseq }(),
+				hsstateWrappedSec(hs),
+				hsstateTranscript(hs),
+				func() any { if alTruthy(hasLive) { return cps }; return hsstateFragPieces(hs) }(),
+				func() any { if alTruthy(hasLive) { return cfl }; return hsstateFragLen(hs) }(),
+				hsstateAlpn(hs),
+				hsstateCertDers(hs),
+				hsstateCvPubkey(hs),
+				hsstateCrCtx(hs),
+			))
+		}
+	}
+}
+
+// Return ctx updated with serialized (bag, hs) metadata (empty embedded frag-buf) + structured hs-frag-pieces.
+// local
+func ctxWithHs(ctx SansIoCoreCtx, bag SlotBag, hs HsState) SansIoCoreCtx {
+	return makeSansiocorectx(
+		sansiocorectxCtxId(ctx),
+		0,
+		0,
+		hsstateHsRxSeq(hs),
+		sansiocorectxAeadLimit(ctx),
+		sansiocorectxSuiteId(ctx),
+		nil,
+		sansiocorectxSlotHandle(ctx),
+		encodeHsBlob(bag, hs),
+		hsstateFragPieces(hs),
+		hsstateFragLen(hs),
+	)
+}
+
+// Advance only rx-seq + structured hs-frag-pieces/hs-frag-len on partial HS records, reusing hs-state by pointer.
+// local
+func ctxWithFrags(ctx SansIoCoreCtx, rxSeq int64, ps []string, fl int64) SansIoCoreCtx {
+	return makeSansiocorectx(
+		sansiocorectxCtxId(ctx),
+		0,
+		0,
+		rxSeq,
+		sansiocorectxAeadLimit(ctx),
+		sansiocorectxSuiteId(ctx),
+		nil,
+		sansiocorectxSlotHandle(ctx),
+		sansiocorectxHsState(ctx),
+		ps,
+		fl,
+	)
+}
+
+// Wipe all live SecretSlots on ctx and return a terminal SansStepFatal with zero hot-path closure allocation.
+// local
+func failStep(ctx SansIoCoreCtx, code string) SansIoStep {
+	sansioWipeCtxSlotsBang(ctx)
+	return SansStepFatal{CtxId: sansiocorectxCtxId(ctx), Code: code}
+}
+
 // Consume one complete 4-byte-framed encrypted handshake message in strict RFC 8446 order (incl. optional CR).
 // local
-func applyEncHsMsg(ctx SansIoCoreCtx, cfg SansIoCfg, cred *SansIoClientCred, bag0 SlotBag, hs HsState, msg string, restFrag string, tq int64, loMs int64, hiMs int64, outCap int64) r.Result[struct{ Head HsState; Tail r.Option[SansIoStep] }, string] {
+func applyEncHsMsg(ctx SansIoCoreCtx, cfg SansIoCfg, cred *SansIoClientCred, bag0 SlotBag, hs HsState, msg string, restPs []string, restLen int64, tq int64, loMs int64, hiMs int64, outCap int64) r.Result[struct{ Head HsState; Tail r.Option[SansIoStep] }, string] {
 	stage := hsstateStage(hs)
 	typ := alAt(msg, 0)
 	tr0 := hsstateTranscript(hs)
@@ -2446,7 +2679,8 @@ func applyEncHsMsg(ctx SansIoCoreCtx, cfg SansIoCfg, cred *SansIoClientCred, bag
 					hsstateHsRxSeq(hs),
 					hsstateWrappedSec(hs),
 					tr1,
-					restFrag,
+					restPs,
+					restLen,
 					alpn,
 					nil,
 					"",
@@ -2466,7 +2700,8 @@ func applyEncHsMsg(ctx SansIoCoreCtx, cfg SansIoCfg, cred *SansIoClientCred, bag
 					hsstateHsRxSeq(hs),
 					hsstateWrappedSec(hs),
 					tr1,
-					restFrag,
+					restPs,
+					restLen,
 					hsstateAlpn(hs),
 					nil,
 					"",
@@ -2486,7 +2721,8 @@ func applyEncHsMsg(ctx SansIoCoreCtx, cfg SansIoCfg, cred *SansIoClientCred, bag
 					hsstateHsRxSeq(hs),
 					hsstateWrappedSec(hs),
 					tr1,
-					restFrag,
+					restPs,
+					restLen,
 					hsstateAlpn(hs),
 					ders,
 					"",
@@ -2518,7 +2754,8 @@ func applyEncHsMsg(ctx SansIoCoreCtx, cfg SansIoCfg, cred *SansIoClientCred, bag
 							hsstateHsRxSeq(hs),
 							hsstateWrappedSec(hs),
 							tr1,
-							restFrag,
+							restPs,
+							restLen,
 							hsstateAlpn(hs),
 							ders,
 							spkiCanonicalBytes(pub),
@@ -2530,7 +2767,7 @@ func applyEncHsMsg(ctx SansIoCoreCtx, cfg SansIoCfg, cred *SansIoClientCred, bag
 			panic("non-exhaustive")
 		}
 	} else if ((stage == sansioStageCvDone()) && (typ == 20)) {
-		if (alLen(restFrag) > 0) {
+		if (restLen > 0) {
 			return r.err("ERR_NET_PROTO")
 		} else {
 			return r.ok(alCons(hs, r.some(finishHandshake(ctx, cfg, cred, bag0, hs, msg, tq, loMs, hiMs, outCap))))
@@ -2540,56 +2777,31 @@ func applyEncHsMsg(ctx SansIoCoreCtx, cfg SansIoCfg, cred *SansIoClientCred, bag
 	}
 }
 
-// Drain all complete 4-byte-framed handshake messages currently buffered in hs.frag-buf.
+// Drain all complete 4-byte-framed handshake messages buffered in hs.frag-pieces, joining only once ready.
 // local
-func drainEncHsMsgs(ctx SansIoCoreCtx, cfg SansIoCfg, cred *SansIoClientCred, bag0 SlotBag, hs HsState, tq int64, loMs int64, hiMs int64, outCap int64) SansIoStep {
-	fb := hsstateFragBuf(hs)
-	fl := alLen(fb)
-	cid := sansiocorectxCtxId(ctx)
-	sh := sansiocorectxSlotHandle(ctx)
+func drainEncHsMsgs(ctx SansIoCoreCtx, cfg SansIoCfg, cred *SansIoClientCred, bag0 SlotBag, hs HsState, tq int64, loMs int64, hiMs int64, outCap int64) r.Result[struct{ Head HsState; Tail r.Option[SansIoStep] }, string] {
+	fl := hsstateFragLen(hs)
 	if (fl < 4) {
-		ctx1 := makeSansiocorectx(
-			cid,
-			0,
-			0,
-			0,
-			sansiocorectxAeadLimit(ctx),
-			sansiocorectxSuiteId(ctx),
-			nil,
-			sh,
-			encodeHsBlob(bag0, hs),
-		)
-		return SansStepOk{Ctx: ctx1, OutBytes: "", Ev: SansEvNone{}}
+		return r.ok(alCons(hs, r.none()))
 	} else {
-		mlen := alWrap((4 + tc.u24BeAt(fb, 1)))
+		mlen := fragPeekMlen(hsstateFragPieces(hs))
 		if (mlen > maxHsFrag()) {
-			wipeSlotBagBang(bag0)
-			return SansStepFatal{CtxId: cid, Code: "ERR_SIZE"}
+			return r.err("ERR_SIZE")
 		} else if (fl < mlen) {
-			ctx1 := makeSansiocorectx(
-				cid,
-				0,
-				0,
-				0,
-				sansiocorectxAeadLimit(ctx),
-				sansiocorectxSuiteId(ctx),
-				nil,
-				sh,
-				encodeHsBlob(bag0, hs),
-			)
-			return SansStepOk{Ctx: ctx1, OutBytes: "", Ev: SansEvNone{}}
+			return r.ok(alCons(hs, r.none()))
 		} else {
+			fb := fragJoin(hsstateFragPieces(hs))
 			msg := alSub(fb, 0, mlen)
-			rest := alSub(fb, mlen, fl)
-			_ = applyEncHsMsg(ctx, cfg, cred, bag0, hs, msg, rest, tq, loMs, hiMs, outCap)
+			rem := alWrap((fl - mlen))
+			restPs := func() any { if (rem == 0) { return nil }; return []any{alSub(fb, mlen, fl)} }()
+			_ = applyEncHsMsg(ctx, cfg, cred, bag0, hs, msg, restPs, rem, tq, loMs, hiMs, outCap)
 			if false {
-				wipeSlotBagBang(bag0)
-				return SansStepFatal{CtxId: cid, Code: e}
+				return r.err(e)
 			}
 			if false {
 				_ = alTail(pr)
 				if false {
-					return done
+					return r.ok(pr)
 				}
 				if false {
 					return drainEncHsMsgs(ctx, cfg, cred, bag0, alHead(pr), tq, loMs, hiMs, outCap)
@@ -2601,19 +2813,13 @@ func drainEncHsMsgs(ctx SansIoCoreCtx, cfg SansIoCfg, cred *SansIoClientCred, ba
 	}
 }
 
-// Decrypt one encrypted server handshake record (type 23) and feed its inner HS bytes to the reassembler.
+// Decrypt and validate one encrypted server handshake record (type 23), returning its non-empty HS fragment.
 // local
-func stepEncHsRecord(ctx SansIoCoreCtx, cfg SansIoCfg, cred *SansIoClientCred, bag0 SlotBag, hs HsState, rec string, tq int64, loMs int64, hiMs int64, outCap int64) SansIoStep {
-	cid := sansiocorectxCtxId(ctx)
-	ctag := slotbagCtag(bag0)
-	cipher := ctagToCipher(ctag)
+func decryptHsFrag(bag0 SlotBag, seq int64, fl int64, rec string) r.Result[string, string] {
+	cipher := ctagToCipher(slotbagCtag(bag0))
 	halg := cipherToHalg(cipher)
 	sShs := slotbagS2(bag0)
 	sShk := slotbagS3(bag0)
-	failBang := func(code string) SansIoStep {
-		wipeSlotBagBang(bag0)
-		return SansStepFatal{CtxId: cid, Code: code}
-	}
 	if ((alLen(rec) < 22) ||
 		(!(alAt(rec, 0) == 23)) ||
 		(!(alAt(rec, 1) == 3)) ||
@@ -2625,77 +2831,132 @@ func stepEncHsRecord(ctx SansIoCoreCtx, cfg SansIoCfg, cred *SansIoClientCred, b
 		(sShk <= 0) ||
 		(!alTruthy(secretSlotLiveP(sShs))) ||
 		(!alTruthy(secretSlotLiveP(sShk)))) {
-		return failBang("ERR_NET_PROTO")
-	} else if (hsstateHsRxSeq(hs) >= 64) {
-		return failBang("ERR_LIMIT")
+		return r.err("ERR_NET_PROTO")
+	} else if (seq >= 64) {
+		return r.err("ERR_LIMIT")
 	} else {
 		hdr := alSub(rec, 0, 5)
 		ct := alSub(rec, 5, alLen(rec))
 		iv := secretSlotHkdfIv12(halg, sShs, sansioHkdfLabel(12, "iv", ""))
-		seq := hsstateHsRxSeq(hs)
 		inner := func() any { if (alLen(iv) == 12) { return pqc.tlsSlotOpen(cipher, sShk, sansioTlsNonce(iv, seq), hdr, ct) }; return nil }()
 		if (inner == nil) {
-			return failBang("ERR_TLS_BAD_RECORD_MAC")
+			return r.err("ERR_TLS_BAD_RECORD_MAC")
 		} else {
 			sp := stripInner(inner)
-			if (sp == nil) {
-				return failBang("ERR_NET_PROTO")
-			} else if (!(alHead(sp) == 22)) {
-				return failBang("ERR_NET_PROTO")
+			if ((sp == nil) || (!(alHead(sp) == 22))) {
+				return r.err("ERR_NET_PROTO")
 			} else if ((alLen(alTail(sp)) == 0) || (alLen(alTail(sp)) > maxPlaintext())) {
-				return failBang("ERR_NET_PROTO")
-			} else if (alWrap((alLen(hsstateFragBuf(hs)) + alLen(alTail(sp)))) > maxHsFrag()) {
-				return failBang("ERR_SIZE")
+				return r.err("ERR_NET_PROTO")
+			} else if (alWrap((fl + alLen(alTail(sp)))) > maxHsFrag()) {
+				return r.err("ERR_SIZE")
 			} else {
-				hs1 := makeHsstate(
-					hsstateStage(hs),
-					hsstateKexHybrid(hs),
-					alWrap((seq + 1)),
-					hsstateWrappedSec(hs),
-					hsstateTranscript(hs),
-					alCat(hsstateFragBuf(hs), alTail(sp)),
-					hsstateAlpn(hs),
-					hsstateCertDers(hs),
-					hsstateCvPubkey(hs),
-					hsstateCrCtx(hs),
-				)
-				return drainEncHsMsgs(ctx, cfg, cred, bag0, hs1, tq, loMs, hiMs, outCap)
+				return r.ok(alTail(sp))
 			}
 		}
 	}
 }
 
-// Process one 5-byte-framed wire record during handshake (ignoring middlebox CCS type 20).
+// Decrypt one encrypted server handshake record (type 23) and push its inner HS fragment onto the piece stack.
 // local
-func stepSingleHsRec(ctx SansIoCoreCtx, cfg SansIoCfg, cred *SansIoClientCred, rec string, tq int64, loMs int64, hiMs int64, outCap int64) SansIoStep {
-	cid := sansiocorectxCtxId(ctx)
-	if (alTruthy(sansiocorectxWiped(ctx)) ||
-		(sansiocorectxEpoch(ctx) > 0) ||
-		(sansiocorectxSlotHandle(ctx) <= 0)) {
-		sansioWipeCtxSlotsBang(ctx)
-		return SansStepFatal{CtxId: cid, Code: "ERR_STATE"}
-	} else if ((alLen(rec) == 6) &&
-		(alAt(rec, 0) == 20) &&
-		(alAt(rec, 1) == 3) &&
-		(alAt(rec, 2) == 3) &&
-		(alAt(rec, 3) == 0) &&
-		(alAt(rec, 4) == 1) &&
-		(alAt(rec, 5) == 1)) {
-		return SansStepOk{Ctx: ctx, OutBytes: "", Ev: SansEvNone{}}
+func stepEncHsRecord(ctx SansIoCoreCtx, cfg SansIoCfg, cred *SansIoClientCred, bag0 SlotBag, hs HsState, rec string, tq int64, loMs int64, hiMs int64, outCap int64) r.Result[struct{ Head HsState; Tail r.Option[SansIoStep] }, string] {
+	seq := hsstateHsRxSeq(hs)
+	fl := hsstateFragLen(hs)
+	_ = decryptHsFrag(bag0, seq, fl, rec)
+	if false {
+		return r.err(e)
+	}
+	if false {
+		return drainEncHsMsgs(
+			ctx,
+			cfg,
+			cred,
+			bag0,
+			makeHsstate(
+				hsstateStage(hs),
+				hsstateKexHybrid(hs),
+				alWrap((seq + 1)),
+				hsstateWrappedSec(hs),
+				hsstateTranscript(hs),
+				fragPiecePush(hsstateFragPieces(hs), frag),
+				alWrap((fl + alLen(frag))),
+				hsstateAlpn(hs),
+				hsstateCertDers(hs),
+				hsstateCvPubkey(hs),
+				hsstateCrCtx(hs),
+			),
+			tq,
+			loMs,
+			hiMs,
+			outCap,
+		)
+	}
+	panic("non-exhaustive")
+}
+
+// Zero-reencode fast path for encrypted HS records when dec is nil and hs-state has empty embedded frag-buf:
+// partial fragments update only ctx.(rx-seq, hs-frag-pieces, hs-frag-len) in O(log N); decodes hs-state only once ready.
+// local
+func stepEncHsFast(ctx SansIoCoreCtx, cfg SansIoCfg, cred *SansIoClientCred, bag0 SlotBag, cseq int64, ps0 []string, fl0 int64, rec string, tq int64, loMs int64, hiMs int64, outCap int64) r.Result[struct{ Head SansIoCoreCtx; Tail r.Option[struct{ Head HsState; Tail r.Option[SansIoStep] }] }, string] {
+	if (!alTruthy(ctxFragsValidP(ctx))) {
+		return r.err("ERR_STATE")
 	} else {
-		dec := decodeHsBlob(sansiocorectxHsState(ctx))
-		if (dec == nil) {
-			sansioWipeCtxSlotsBang(ctx)
-			return SansStepFatal{CtxId: cid, Code: "ERR_STATE"}
-		} else {
-			bag0 := alHead(dec)
-			hs := alTail(dec)
-			if ((hsstateStage(hs) == sansioStageChSent()) || (hsstateStage(hs) == sansioStageHrrSent())) {
-				return stepServerHello(ctx, cfg, bag0, hs, rec, outCap)
+		_ = decryptHsFrag(bag0, cseq, fl0, rec)
+		if false {
+			return r.err(e)
+		}
+		if false {
+			ps1 := fragPiecePush(ps0, frag)
+			fl1 := alWrap((fl0 + alLen(frag)))
+			nseq := alWrap((cseq + 1))
+			if (fl1 < 4) {
+				return r.ok(alCons(ctxWithFrags(ctx, nseq, ps1, fl1), r.none()))
 			} else {
-				return stepEncHsRecord(ctx, cfg, cred, bag0, hs, rec, tq, loMs, hiMs, outCap)
+				mlen := fragPeekMlen(ps1)
+				if (mlen > maxHsFrag()) {
+					return r.err("ERR_SIZE")
+				} else if (fl1 < mlen) {
+					return r.ok(alCons(ctxWithFrags(ctx, nseq, ps1, fl1), r.none()))
+				} else {
+					blob := sansiocorectxHsState(ctx)
+					hs0 := decodeHsState(alSub(blob, 34, alLen(blob)))
+					if (hs0 == nil) {
+						return r.err("ERR_STATE")
+					} else {
+						_ = drainEncHsMsgs(
+							ctx,
+							cfg,
+							cred,
+							bag0,
+							makeHsstate(
+								hsstateStage(hs0),
+								hsstateKexHybrid(hs0),
+								nseq,
+								hsstateWrappedSec(hs0),
+								hsstateTranscript(hs0),
+								ps1,
+								fl1,
+								hsstateAlpn(hs0),
+								hsstateCertDers(hs0),
+								hsstateCvPubkey(hs0),
+								hsstateCrCtx(hs0),
+							),
+							tq,
+							loMs,
+							hiMs,
+							outCap,
+						)
+						if false {
+							return r.err(e)
+						}
+						if false {
+							return r.ok(alCons(ctx, r.some(pr)))
+						}
+						panic("non-exhaustive")
+					}
+				}
 			}
 		}
+		panic("non-exhaustive")
 	}
 }
 
@@ -2711,71 +2972,210 @@ func ccsRecordP(rec string) bool {
 		(alAt(rec, 5) == 1))
 }
 
-// Loop over one or more concatenated 5-byte-framed handshake records; after HRR emits ClientHello2,
-// only trailing middlebox CCS records are tolerated (any other trailing record fails closed).
+// Finalize a terminal SansIoStep returned by drain-enc-hs-msgs, rejecting trailing bytes on Done/Ok fail-closed.
 // local
-func onHsRecordsLoop(ctx SansIoCoreCtx, cfg SansIoCfg, cred *SansIoClientCred, buf string, off int64, outAcc string, tq int64, loMs int64, hiMs int64, outCap int64) SansIoStep {
+func finishEncStep(step SansIoStep, ctx SansIoCoreCtx, dec *struct{ Head SlotBag; Tail HsState }, bag0 SlotBag, hs0 *HsState, cid int64, end int64, n int64, outAcc string) SansIoStep {
+	__xar_m := step
+	if __xar_v, ok := __xar_m.(SansStepDone); ok {
+		ctxRdy := __xar_v.Ctx
+		_ = ctxRdy
+		cfin := __xar_v.OutBytes
+		_ = cfin
+		pinfo := __xar_v.Peer
+		_ = pinfo
+		if ((end == n) && (alLen(outAcc) == 0)) {
+			return SansStepDone{Ctx: ctxRdy, OutBytes: cfin, Peer: pinfo}
+		} else {
+			return failStep(ctxRdy, "ERR_NET_PROTO")
+		}
+	}
+	if __xar_v, ok := __xar_m.(SansStepRetry); ok {
+		code := __xar_v.Code
+		_ = code
+		return SansStepRetry{Ctx: func() any { if ((dec == nil) || (hs0 == nil)) { return ctx }; return ctxWithHs(ctx, bag0, hs0) }(), Code: code}
+	}
+	if __xar_v, ok := __xar_m.(SansStepFatal); ok {
+		code := __xar_v.Code
+		_ = code
+		return failStep(ctx, code)
+	}
+	if __xar_v, ok := __xar_m.(SansStepOk); ok {
+		ctx1 := __xar_v.Ctx
+		_ = ctx1
+		out1 := __xar_v.OutBytes
+		_ = out1
+		if (end == n) {
+			return SansStepOk{Ctx: ctx1, OutBytes: out1, Ev: SansEvNone{}}
+		} else {
+			return failStep(ctx1, "ERR_NET_PROTO")
+		}
+	}
+	panic("non-exhaustive")
+}
+
+// Loop over one or more concatenated 5-byte-framed handshake records, retaining structured fragments across
+// both batched records and single-record provider calls with zero per-record closure or hs-state re-encoding.
+// local
+func onHsRecordsLoop(ctx SansIoCoreCtx, cfg SansIoCfg, cred *SansIoClientCred, buf string, off int64, outAcc string, dec *struct{ Head SlotBag; Tail HsState }, tq int64, loMs int64, hiMs int64, outCap int64) SansIoStep {
 	n := alLen(buf)
 	cid := sansiocorectxCtxId(ctx)
 	if (off == n) {
-		return SansStepOk{Ctx: ctx, OutBytes: outAcc, Ev: SansEvNone{}}
+		return SansStepOk{Ctx: func() any { if (dec == nil) { return ctx }; return ctxWithHs(ctx, alHead(dec), alTail(dec)) }(), OutBytes: outAcc, Ev: SansEvNone{}}
 	} else if (alWrap((off + 5)) > n) {
-		sansioWipeCtxSlotsBang(ctx)
-		return SansStepFatal{CtxId: cid, Code: "ERR_NET_PROTO"}
+		return failStep(ctx, "ERR_NET_PROTO")
 	} else {
 		plen := tc.u16BeAt(buf, alWrap((off + 3)))
 		end := alWrap((alWrap((off + 5)) + plen))
 		if ((plen > maxCiphertext()) || (end > n)) {
-			sansioWipeCtxSlotsBang(ctx)
-			return SansStepFatal{CtxId: cid, Code: "ERR_NET_PROTO"}
+			return failStep(ctx, "ERR_NET_PROTO")
+		} else if (alTruthy(sansiocorectxWiped(ctx)) ||
+			(sansiocorectxEpoch(ctx) > 0) ||
+			(sansiocorectxSlotHandle(ctx) <= 0)) {
+			return failStep(ctx, "ERR_STATE")
 		} else {
 			rec := alSub(buf, off, end)
 			if ((alLen(outAcc) > 0) && (!alTruthy(ccsRecordP(rec)))) {
-				sansioWipeCtxSlotsBang(ctx)
-				return SansStepFatal{CtxId: cid, Code: "ERR_NET_PROTO"}
+				return failStep(ctx, "ERR_NET_PROTO")
+			} else if alTruthy(ccsRecordP(rec)) {
+				if ((dec == nil) && (!alTruthy(ctxFragsValidP(ctx)))) {
+					return failStep(ctx, "ERR_STATE")
+				} else {
+					return onHsRecordsLoop(ctx, cfg, cred, buf, end, outAcc, dec, tq, loMs, hiMs, outCap)
+				}
 			} else {
-				__xar_m := stepSingleHsRec(ctx, cfg, cred, rec, tq, loMs, hiMs, outCap)
-				if __xar_v, ok := __xar_m.(SansStepOk); ok {
-					ctx1 := __xar_v.Ctx
-					_ = ctx1
-					out1 := __xar_v.OutBytes
-					_ = out1
-					acc1 := func() any { if (alLen(out1) == 0) { return outAcc }; return alCat(outAcc, out1) }()
-					if (end == n) {
-						return SansStepOk{Ctx: ctx1, OutBytes: acc1, Ev: SansEvNone{}}
+				hsBlob := sansiocorectxHsState(ctx)
+				bagF := func() any { if (dec == nil) { return decodeSlotBag(hsBlob, 72) }; return nil }()
+				bseq := func() any { if (bagF == nil) { return -1 }; return encHsFastSeq(hsBlob) }()
+				cseq := sansiocorectxRxSeq(ctx)
+				if ((dec == nil) && (!(bagF == nil)) && (bseq >= 0) && (cseq >= bseq)) {
+					_ = stepEncHsFast(
+						ctx,
+						cfg,
+						cred,
+						bagF,
+						cseq,
+						sansiocorectxHsFragPieces(ctx),
+						sansiocorectxHsFragLen(ctx),
+						rec,
+						tq,
+						loMs,
+						hiMs,
+						outCap,
+					)
+					if false {
+						wipeSlotBagBang(bagF)
+						return failStep(ctx, e)
+					}
+					if false {
+						_ = alTail(fr)
+						if false {
+							return onHsRecordsLoop(alHead(fr), cfg, cred, buf, end, outAcc, nil, tq, loMs, hiMs, outCap)
+						}
+						if false {
+							_ = alTail(pr)
+							if false {
+								return onHsRecordsLoop(
+									ctx,
+									cfg,
+									cred,
+									buf,
+									end,
+									outAcc,
+									alCons(bagF, alHead(pr)),
+									tq,
+									loMs,
+									hiMs,
+									outCap,
+								)
+							}
+							if false {
+								return finishEncStep(step, ctx, nil, bagF, nil, cid, end, n, outAcc)
+							}
+							panic("non-exhaustive")
+						}
+						panic("non-exhaustive")
+					}
+					panic("non-exhaustive")
+				} else {
+					cur := func() any { if (dec == nil) { return decodeCtxHs(ctx) }; return dec }()
+					if (cur == nil) {
+						return failStep(ctx, "ERR_STATE")
 					} else {
-						return onHsRecordsLoop(ctx1, cfg, cred, buf, end, acc1, tq, loMs, hiMs, outCap)
+						bag0 := alHead(cur)
+						hs := alTail(cur)
+						if ((hsstateStage(hs) == sansioStageChSent()) || (hsstateStage(hs) == sansioStageHrrSent())) {
+							__xar_m := stepServerHello(ctx, cfg, bag0, hs, rec, outCap)
+							if __xar_v, ok := __xar_m.(SansStepOk); ok {
+								ctx1 := __xar_v.Ctx
+								_ = ctx1
+								out1 := __xar_v.OutBytes
+								_ = out1
+								return onHsRecordsLoop(
+									ctx1,
+									cfg,
+									cred,
+									buf,
+									end,
+									func() any { if (alLen(out1) == 0) { return outAcc }; return alCat(outAcc, out1) }(),
+									nil,
+									tq,
+									loMs,
+									hiMs,
+									outCap,
+								)
+							}
+							if __xar_v, ok := __xar_m.(SansStepDone); ok {
+								ctxRdy := __xar_v.Ctx
+								_ = ctxRdy
+								return failStep(ctxRdy, "ERR_NET_PROTO")
+							}
+							if __xar_v, ok := __xar_m.(SansStepRetry); ok {
+								ctxR := __xar_v.Ctx
+								_ = ctxR
+								code := __xar_v.Code
+								_ = code
+								return SansStepRetry{Ctx: ctxR, Code: code}
+							}
+							if __xar_v, ok := __xar_m.(SansStepFatal); ok {
+								fid := __xar_v.CtxId
+								_ = fid
+								code := __xar_v.Code
+								_ = code
+								return SansStepFatal{CtxId: fid, Code: code}
+							}
+							panic("non-exhaustive")
+						} else {
+							_ = stepEncHsRecord(ctx, cfg, cred, bag0, hs, rec, tq, loMs, hiMs, outCap)
+							if false {
+								wipeSlotBagBang(bag0)
+								return failStep(ctx, e)
+							}
+							if false {
+								_ = alTail(pr)
+								if false {
+									return onHsRecordsLoop(
+										ctx,
+										cfg,
+										cred,
+										buf,
+										end,
+										outAcc,
+										alCons(bag0, alHead(pr)),
+										tq,
+										loMs,
+										hiMs,
+										outCap,
+									)
+								}
+								if false {
+									return finishEncStep(step, ctx, dec, bag0, hs, cid, end, n, outAcc)
+								}
+								panic("non-exhaustive")
+							}
+							panic("non-exhaustive")
+						}
 					}
 				}
-				if __xar_v, ok := __xar_m.(SansStepDone); ok {
-					ctxRdy := __xar_v.Ctx
-					_ = ctxRdy
-					cfin := __xar_v.OutBytes
-					_ = cfin
-					pinfo := __xar_v.Peer
-					_ = pinfo
-					if ((end == n) && (alLen(outAcc) == 0)) {
-						return SansStepDone{Ctx: ctxRdy, OutBytes: cfin, Peer: pinfo}
-					} else {
-						sansioWipeCtxSlotsBang(ctxRdy)
-						return SansStepFatal{CtxId: cid, Code: "ERR_NET_PROTO"}
-					}
-				}
-				if __xar_v, ok := __xar_m.(SansStepRetry); ok {
-					ctxR := __xar_v.Ctx
-					_ = ctxR
-					code := __xar_v.Code
-					_ = code
-					return SansStepRetry{Ctx: ctxR, Code: code}
-				}
-				if __xar_v, ok := __xar_m.(SansStepFatal); ok {
-					fid := __xar_v.CtxId
-					_ = fid
-					code := __xar_v.Code
-					_ = code
-					return SansStepFatal{CtxId: fid, Code: code}
-				}
-				panic("non-exhaustive")
 			}
 		}
 	}
@@ -2792,7 +3192,7 @@ func sansioOnHsRecordMtls(ctx SansIoCoreCtx, cfg SansIoCfg, cred *SansIoClientCr
 		if (alTruthy(multi) && (outCap < minCap)) {
 			return SansStepRetry{Ctx: ctx, Code: "ERR_SIZE"}
 		} else {
-			return onHsRecordsLoop(ctx, cfg, cred, recBytes, 0, "", tq, loMs, hiMs, outCap)
+			return onHsRecordsLoop(ctx, cfg, cred, recBytes, 0, "", nil, tq, loMs, hiMs, outCap)
 		}
 	}
 }
@@ -2837,13 +3237,6 @@ func validNstP(body string) bool {
 	return validNstLoop(body, 0, alLen(body), 0)
 }
 
-// Wipe all live SecretSlots on ctx and return a terminal SansStepFatal with zero hot-path closure allocation.
-// local
-func failStep(ctx SansIoCoreCtx, code string) SansIoStep {
-	sansioWipeCtxSlotsBang(ctx)
-	return SansStepFatal{CtxId: sansiocorectxCtxId(ctx), Code: code}
-}
-
 // Decrypt and authenticate one post-handshake ApplicationData record (type 23) via SecretSlot.
 // Uses cached epoch RX key/IV/AES-GCM schedule with zero-copy in-place RFC 8446 §5.4 padding strip inside
 // secret-slot-tls13-open; advances rx-seq (or rotates RX half on KeyUpdate); wipes on fatal error/alert.
@@ -2882,6 +3275,8 @@ func sansioOpenApp(ctx SansIoCoreCtx, recBytes string, outCap int64) SansIoStep 
 					nil,
 					pairSl,
 					"",
+					nil,
+					0,
 				)
 				if (ict == 23) {
 					if (alLen(body) > maxPlaintext()) {
@@ -2936,6 +3331,8 @@ func sansioOpenApp(ctx SansIoCoreCtx, recBytes string, outCap int64) SansIoStep 
 								nil,
 								newPair,
 								"",
+								nil,
+								0,
 							)
 							return SansStepOk{Ctx: ctxKu, OutBytes: "", Ev: SansEvKeyUpdate{UpdateReq: req}}
 						}
@@ -2959,30 +3356,25 @@ func sealInnerRecord(ctx SansIoCoreCtx, ict int64, body string, outCap int64) Sa
 	pairSl := sansiocorectxSlotHandle(ctx)
 	need := alWrap((22 + alLen(body)))
 	if (alTruthy(sansiocorectxWiped(ctx)) || (pairSl <= 0)) {
-		sansioWipeCtxSlotsBang(ctx)
-		return SansStepFatal{CtxId: cid, Code: "ERR_STATE"}
+		return failStep(ctx, "ERR_STATE")
 	} else if (sansiocorectxEpoch(ctx) < 1) {
 		return SansStepRetry{Ctx: ctx, Code: "ERR_STATE"}
 	} else {
 		stag := readySlotStag(ctx)
 		if (stag <= 0) {
-			sansioWipeCtxSlotsBang(ctx)
-			return SansStepFatal{CtxId: cid, Code: "ERR_STATE"}
+			return failStep(ctx, "ERR_STATE")
 		} else if ((sansiocorectxTxSeq(ctx) < 0) || (sansiocorectxTxSeq(ctx) >= sansiocorectxAeadLimit(ctx))) {
-			sansioWipeCtxSlotsBang(ctx)
-			return SansStepFatal{CtxId: cid, Code: "ERR_LIMIT"}
+			return failStep(ctx, "ERR_LIMIT")
 		} else if (alLen(body) > maxPlaintext()) {
-			sansioWipeCtxSlotsBang(ctx)
-			return SansStepFatal{CtxId: cid, Code: "ERR_SIZE"}
+			return failStep(ctx, "ERR_SIZE")
 		} else if (outCap < need) {
 			return SansStepRetry{Ctx: ctx, Code: "ERR_SIZE"}
 		} else {
 			wire := secretSlotTls13Seal(stag, pairSl, sansiocorectxTxSeq(ctx), ict, body)
 			if (!(alLen(wire) == need)) {
-				sansioWipeCtxSlotsBang(ctx)
-				return SansStepFatal{CtxId: cid, Code: "ERR_STATE"}
+				return failStep(ctx, "ERR_STATE")
 			} else {
-				ctx1 := makeSansiocorectx(
+				return SansStepOk{Ctx: makeSansiocorectx(
 					cid,
 					sansiocorectxEpoch(ctx),
 					alWrap((sansiocorectxTxSeq(ctx) + 1)),
@@ -2992,8 +3384,9 @@ func sealInnerRecord(ctx SansIoCoreCtx, ict int64, body string, outCap int64) Sa
 					nil,
 					pairSl,
 					"",
-				)
-				return SansStepOk{Ctx: ctx1, OutBytes: wire, Ev: SansEvNone{}}
+					nil,
+					0,
+				), OutBytes: wire, Ev: SansEvNone{}}
 			}
 		}
 	}
@@ -3010,8 +3403,7 @@ func sansioSealKeyUpdate(ctx SansIoCoreCtx, updateReq bool, outCap int64) SansIo
 	pairSl := sansiocorectxSlotHandle(ctx)
 	kuBody := hsMsg(24, bytesByte(func() any { if alTruthy(updateReq) { return 1 }; return 0 }()))
 	if (!alTruthy(sansioCtxSlotsLiveP(ctx))) {
-		sansioWipeCtxSlotsBang(ctx)
-		return SansStepFatal{CtxId: cid, Code: "ERR_STATE"}
+		return failStep(ctx, "ERR_STATE")
 	} else if (outCap < 27) {
 		return SansStepRetry{Ctx: ctx, Code: "ERR_SIZE"}
 	} else {
@@ -3019,8 +3411,7 @@ func sansioSealKeyUpdate(ctx SansIoCoreCtx, updateReq bool, outCap int64) SansIo
 		if __xar_v, ok := __xar_m.(SansStepOk); ok {
 			wire := __xar_v.OutBytes
 			_ = wire
-			plen := secretSlotLen(pairSl)
-			cipher := readySlotCipher(sansiocorectxSuiteId(ctx), plen)
+			cipher := readySlotCipher(sansiocorectxSuiteId(ctx), secretSlotLen(pairSl))
 			hl := tc.tlsCipherHashLen(cipher)
 			halg := cipherToHalg(cipher)
 			txSec := secretSlotSlice(pairSl, 0, hl)
@@ -3029,11 +3420,10 @@ func sansioSealKeyUpdate(ctx SansIoCoreCtx, updateReq bool, outCap int64) SansIo
 			newPair := func() any { if ((ntxSec > 0) && (rxSec > 0)) { return secretSlotConcat(ntxSec, rxSec) }; return 0 }()
 			_w := pqc.tlsSlotWipeAllBang(txSec, rxSec, ntxSec, 0)
 			if (newPair <= 0) {
-				sansioWipeCtxSlotsBang(ctx)
-				return SansStepFatal{CtxId: cid, Code: "ERR_STATE"}
+				return failStep(ctx, "ERR_STATE")
 			} else {
 				secretSlotWipeBang(pairSl)
-				ctx1 := makeSansiocorectx(
+				return SansStepOk{Ctx: makeSansiocorectx(
 					cid,
 					alWrap((sansiocorectxEpoch(ctx) + 1)),
 					0,
@@ -3043,8 +3433,9 @@ func sansioSealKeyUpdate(ctx SansIoCoreCtx, updateReq bool, outCap int64) SansIo
 					nil,
 					newPair,
 					"",
-				)
-				return SansStepOk{Ctx: ctx1, OutBytes: wire, Ev: SansEvNone{}}
+					nil,
+					0,
+				), OutBytes: wire, Ev: SansEvNone{}}
 			}
 		}
 		if __xar_v, ok := __xar_m.(SansStepRetry); ok {
@@ -3062,8 +3453,7 @@ func sansioSealKeyUpdate(ctx SansIoCoreCtx, updateReq bool, outCap int64) SansIo
 			return SansStepFatal{CtxId: fid, Code: code}
 		}
 		if _, ok := __xar_m.(SansStepDone); ok {
-			sansioWipeCtxSlotsBang(ctx)
-			return SansStepFatal{CtxId: cid, Code: "ERR_STATE"}
+			return failStep(ctx, "ERR_STATE")
 		}
 		panic("non-exhaustive")
 	}
@@ -3072,8 +3462,7 @@ func sansioSealKeyUpdate(ctx SansIoCoreCtx, updateReq bool, outCap int64) SansIo
 // Seal a TLS 1.3 authenticated close_notify alert (level=1 warning, desc=0) under the current TX key.
 func sansioSealCloseNotify(ctx SansIoCoreCtx, outCap int64) SansIoStep {
 	if (!alTruthy(sansioCtxSlotsLiveP(ctx))) {
-		sansioWipeCtxSlotsBang(ctx)
-		return SansStepFatal{CtxId: sansiocorectxCtxId(ctx), Code: "ERR_STATE"}
+		return failStep(ctx, "ERR_STATE")
 	} else {
 		return sealInnerRecord(ctx, 21, alCat(bytesByte(1), bytesByte(0)), outCap)
 	}
@@ -3092,25 +3481,21 @@ func sansioScrubCtxBang(ctx SansIoCoreCtx) SansIoCoreCtx {
 		true,
 		0,
 		"",
+		nil,
+		0,
 	)
 }
 
 // Build an RFC 8446 ServerHello handshake message for (sh-rand, cipher, group, server-share).
 // local
 func buildServerHelloMsg(shRand string, cipher int64, grp int64, share string) string {
-	svExt := tlsExt(43, alCat(bytesByte(3), bytesByte(4)))
-	ksExt := tlsExt(51, encodeKeyShareEntry(grp, share))
-	exts := alCat(svExt, ksExt)
+	exts := alCat(tlsExt(43, alCat(bytesByte(3), bytesByte(4))), tlsExt(51, encodeKeyShareEntry(grp, share)))
 	var sb Strbuf = strbufNew(alWrap((48 + alLen(exts)))) // !unique
-	var sb_2 Strbuf = strbufPushByteBang(sb, 3) // !unique
-	var sb_3 Strbuf = strbufPushByteBang(sb_2, 3) // !unique
-	var sb_4 Strbuf = strbufPushStrBang(sb_3, shRand) // !unique
-	var sb_5 Strbuf = strbufPushByteBang(sb_4, 0) // !unique
-	var sb_6 Strbuf = pushU16Be(sb_5, cipher) // !unique
-	var sb_7 Strbuf = strbufPushByteBang(sb_6, 0) // !unique
-	var sb_8 Strbuf = pushU16Be(sb_7, alLen(exts)) // !unique
-	var sb_9 Strbuf = strbufPushStrBang(sb_8, exts) // !unique
-	return hsMsg(2, strbufToStr(sb_9))
+	var sb_2 Strbuf = strbufPushByteBang(strbufPushByteBang(sb, 3), 3) // !unique
+	var sb_3 Strbuf = strbufPushByteBang(strbufPushStrBang(sb_2, shRand), 0) // !unique
+	var sb_4 Strbuf = strbufPushByteBang(pushU16Be(sb_3, cipher), 0) // !unique
+	var sb_5 Strbuf = strbufPushStrBang(pushU16Be(sb_4, alLen(exts)), exts) // !unique
+	return hsMsg(2, strbufToStr(sb_5))
 }
 
 // Build an RFC 8446 Certificate handshake message from DER cert list.
@@ -3121,10 +3506,8 @@ func buildCertEntriesLoop(ders []string, sb Strbuf) string {
 		return strbufToStr(sb)
 	} else {
 		d := alHead(ders)
-		var s1 Strbuf = pushU24Be(sb, alLen(d)) // !unique
-		var s2 Strbuf = strbufPushStrBang(s1, d) // !unique
-		var s3 Strbuf = pushU16Be(s2, 0) // !unique
-		return buildCertEntriesLoop(alTail(ders), s3)
+		var s1 Strbuf = pushU16Be(strbufPushStrBang(pushU24Be(sb, alLen(d)), d), 0) // !unique
+		return buildCertEntriesLoop(alTail(ders), s1)
 	}
 }
 
@@ -3132,11 +3515,11 @@ func buildCertEntriesLoop(ders []string, sb Strbuf) string {
 // local
 func buildCertMsg(ders []string) string {
 	entries := buildCertEntriesLoop(ders, strbufNew(256))
-	var sb Strbuf = strbufNew(alWrap((4 + alLen(entries)))) // !unique
-	var sb_2 Strbuf = strbufPushByteBang(sb, 0) // !unique
-	var sb_3 Strbuf = pushU24Be(sb_2, alLen(entries)) // !unique
-	var sb_4 Strbuf = strbufPushStrBang(sb_3, entries) // !unique
-	return hsMsg(11, strbufToStr(sb_4))
+	var sb Strbuf = strbufPushStrBang(
+		pushU24Be(strbufPushByteBang(strbufNew(alWrap((4 + alLen(entries)))), 0), alLen(entries)),
+		entries,
+	) // !unique
+	return hsMsg(11, strbufToStr(sb))
 }
 
 // Parse ClientHello record header & first key_share entry with full bounds checks.
@@ -3152,18 +3535,15 @@ func extractChFirstKex(chRec string) r.Result[[]any, string] {
 		if ((clen < 42) || (!(alAt(chMsg, 0) == 1)) || (!(alWrap((4 + tc.u24BeAt(chMsg, 1))) == clen))) {
 			return r.err("ERR_NET_PROTO")
 		} else {
-			sidLen := alAt(chMsg, 38)
-			csOff := alWrap((39 + sidLen))
+			csOff := alWrap((39 + alAt(chMsg, 38)))
 			if (alWrap((csOff + 2)) > clen) {
 				return r.err("ERR_NET_PROTO")
 			} else {
-				csLen := tc.u16BeAt(chMsg, csOff)
-				compOff := alWrap((alWrap((csOff + 2)) + csLen))
+				compOff := alWrap((alWrap((csOff + 2)) + tc.u16BeAt(chMsg, csOff)))
 				if (alWrap((compOff + 1)) > clen) {
 					return r.err("ERR_NET_PROTO")
 				} else {
-					compLen := alAt(chMsg, compOff)
-					extOff := alWrap((alWrap((compOff + 1)) + compLen))
+					extOff := alWrap((alWrap((compOff + 1)) + alAt(chMsg, compOff)))
 					if (extOff > clen) {
 						return r.err("ERR_NET_PROTO")
 					} else {
@@ -3253,8 +3633,7 @@ func sansioBuildServerFlight(chRec string, cipher int64, alpn string, certDers [
 				trSh := alCat(chMsg, shMsg)
 				thSh := tc.tlsHash(hl, trSh)
 				sHs := tc.hkdfExpandLabelH(hl, hsSec, "s hs traffic", thSh, hl)
-				dHs := tc.hkdfExpandLabelH(hl, hsSec, "derived", emptyH, hl)
-				master := tc.hkdfExtractH(hl, dHs, z)
+				master := tc.hkdfExtractH(hl, tc.hkdfExpandLabelH(hl, hsSec, "derived", emptyH, hl), z)
 				eeExts := buildAlpnExt(alpn)
 				eeMsg := hsMsg(8, alCat(tc.bytesU16Be(alLen(eeExts)), eeExts))
 				certMsg := buildCertMsg(certDers)
@@ -3271,8 +3650,7 @@ func sansioBuildServerFlight(chRec string, cipher int64, alpn string, certDers [
 					thCv := tc.tlsHash(hl, trCv)
 					sfk := tc.hkdfExpandLabelH(hl, sHs, "finished", "", hl)
 					sfinMsg := hsMsg(20, tc.tlsHmac(hl, sfk, thCv))
-					trSf := alCat(trCv, sfinMsg)
-					thSf := tc.tlsHash(hl, trSf)
+					thSf := tc.tlsHash(hl, alCat(trCv, sfinMsg))
 					sAp := tc.hkdfExpandLabelH(hl, master, "s ap traffic", thSf, hl)
 					cAp := tc.hkdfExpandLabelH(hl, master, "c ap traffic", thSf, hl)
 					inner := alCat(eeMsg, alCat(certMsg, alCat(cvMsg, alCat(sfinMsg, bytesByte(22)))))
@@ -3290,9 +3668,7 @@ func sansioBuildServerFlight(chRec string, cipher int64, alpn string, certDers [
 						if (!(alLen(ct) == alWrap((alLen(inner) + 16)))) {
 							return r.err("ERR_STATE")
 						} else {
-							shRec := sansioBuildRecord(22, 3, shMsg)
-							flight := alCat(shRec, alCat(aad, ct))
-							return r.ok(alCons(flight, alCons(sAp, cAp)))
+							return r.ok(alCons(alCat(sansioBuildRecord(22, 3, shMsg), alCat(aad, ct)), alCons(sAp, cAp)))
 						}
 					}
 				}
@@ -3367,11 +3743,9 @@ func sansioSelfTestFixture() struct{ Head string; Tail string } {
 		return struct{ Head string; Tail string }{Head: "", Tail: ""}
 	}
 	if false {
-		ctx0 := alHead(initPr)
-		chRec := alTail(initPr)
-		_w := sansioScrubCtxBang(ctx0)
+		_w := sansioScrubCtxBang(alHead(initPr))
 		_ = sansioBuildServerFlight(
-			chRec,
+			alTail(initPr),
 			sansioCsAes128Gcm(),
 			"http/1.1",
 			[]any{certDer},
