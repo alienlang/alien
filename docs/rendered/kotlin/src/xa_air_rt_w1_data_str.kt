@@ -1817,14 +1817,24 @@ private fun xaAirRtW1dSlicePart05(): Any? {
             "val",
             listOf(
                 "\$x9",
-                listOf("last_idx", listOf("-", "nlen", 1L), "mm", "m_in"),
+                listOf(
+                    "last_idx",
+                    listOf("-", "nlen", 1L),
+                    "mm",
+                    "m_in",
+                    "work",
+                    0L,
+                    "wlim",
+                    listOf("select", listOf(">=", "step", 16L), listOf("shl", "step", 2L), 256L)
+                ),
                 listOf(
                     "while",
                     listOf("!=", "mm", 0L),
                     listOf(
-                        "let",
+                        "let*",
                         listOf(
-                            listOf("cand", "ptr", listOf("ptr+", "hp", listOf("+", "pos", listOf("ctz", "mm")))),
+                            listOf("off", "i64", listOf("ctz", "mm")),
+                            listOf("cand", "ptr", listOf("ptr+", "hp", listOf("+", "pos", "off"))),
                             listOf("j", "i64", 1L)
                         ),
                         listOf(
@@ -1858,10 +1868,18 @@ private fun xaAirRtW1dSlicePart05(): Any? {
                         listOf(
                             "\$x14",
                             listOf("==", "j", "last_idx"),
-                            listOf(
-                                "fix-word",
-                                listOf("shl", listOf("-", listOf("ptr->i64", "cand"), listOf("ptr->i64", "hp")), 3L)
-                            )
+                            listOf("fix-word", listOf("shl", listOf("+", "pos", "off"), 3L))
+                        ),
+                        listOf("set!", "work", listOf("+", "work", "j")),
+                        listOf(
+                            "\$x16",
+                            listOf(">", "work", "wlim"),
+                            "rt_w1d_sfind_twoway",
+                            "hp",
+                            "np",
+                            listOf("+", listOf("+", "pos", "off"), 1L),
+                            "lim",
+                            "nlen"
                         )
                     ),
                     listOf("set!", "mm", listOf("and", "mm", listOf("-", "mm", 1L)))
@@ -1941,7 +1959,11 @@ private fun xaAirRtW1dSlicePart05(): Any? {
                                 ),
                                 listOf("tailcall", "rt_w1d_sfind_tail", "hp", "np", "nxt", "lim", "nlen")
                             ),
-                            listOf("portable", listOf("tailcall", "rt_w1d_sfind_tail", "hp", "np", "nxt", "lim", "nlen"))
+                            listOf(
+                                "portable",
+                                listOf("\$x16", listOf(">=", "span", 7L), "rt_w1d_sfind_swar", "hp", "np", "nxt", "lim", "nlen"),
+                                listOf("tailcall", "rt_w1d_sfind_tail", "hp", "np", "nxt", "lim", "nlen")
+                            )
                         )
                     )
                 )
@@ -2444,7 +2466,9 @@ private fun xaAirRtW1dSlicePart06b(): Any? {
                     "swar_lim",
                     listOf("-", "lim", 7L),
                     "pos",
-                    "si"
+                    "si",
+                    "work",
+                    0L
                 ),
                 listOf(
                     "while",
@@ -2529,6 +2553,26 @@ private fun xaAirRtW1dSlicePart06b(): Any? {
                                                     "if",
                                                     listOf("!=", "ok", 0L),
                                                     listOf("ret", listOf("fix-word", listOf("shl", "cand", 3L)))
+                                                ),
+                                                listOf("set!", "work", listOf("+", "work", "k")),
+                                                listOf(
+                                                    "\$x16",
+                                                    listOf(
+                                                        ">",
+                                                        "work",
+                                                        listOf(
+                                                            "select",
+                                                            listOf(">", listOf("-", "pos", "si"), 64L),
+                                                            listOf("shl", listOf("-", "pos", "si"), 2L),
+                                                            256L
+                                                        )
+                                                    ),
+                                                    "rt_w1d_sfind_twoway",
+                                                    "hp",
+                                                    "np",
+                                                    listOf("+", "cand", 1L),
+                                                    "lim",
+                                                    "nlen"
                                                 )
                                             )
                                         )

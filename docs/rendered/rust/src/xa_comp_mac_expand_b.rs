@@ -1163,7 +1163,7 @@ fn xa_fev_thread_loop(cur: Val, steps: Val) -> Val {
 fn xa_fev_bi_arity_ok_p(hn: Val, argc: Val) -> Val {
     match xa_kv_code(
     hn,
-    " list:* append:* cat:* string-append:* car:1 cdr:1 caar:1 cadr:1 cdar:1 cddr:1 reverse:1 null:1 not:1 pairp:1 symbolp:1 stringp:1 numberp:1 f64p:1 vecp:1 str:1 symbol-to-string:1 sym:1 string-to-symbol:1 string-downcase:1 len:1 length:1 string-length:1 bytes-concat:1 bytes-byte:1 bytes-u32:1 format-sexp:1 error:1 __xam_spl:1 xa-std-proper-list-p:1 cons:2 nth:2 eq:2 equal:2 member:2 assoc:2 char-code-at:2 at:2 byte:2 fx+:2 fx-:2 fx*:2 fx/:2 fxmod:2 fx=:2 fx<:2 fx>:2 fx<=:2 fx>=:2 -:2 /:2 mod:2 =:2 <:2 >:2 <=:2 >=:2 __xam_mg:2 __xam_len:2 __xam_drop:2 +:+ *:+ sub:3 substring:3 string-find:3 string-eq-at:3 "
+    " list:* __xa_b_list:* append:* __xa_b_append:* cat:* __xa_b_cat:* string-append:* car:1 cdr:1 caar:1 cadr:1 cdar:1 cddr:1 reverse:1 null:1 not:1 pairp:1 symbolp:1 stringp:1 numberp:1 f64p:1 vecp:1 str:1 symbol-to-string:1 sym:1 string-to-symbol:1 string-downcase:1 len:1 length:1 string-length:1 bytes-concat:1 bytes-byte:1 bytes-u32:1 format-sexp:1 __xa_b_format-sexp:1 error:1 __xa_b_error:1 __xam_spl:1 xa-std-proper-list-p:1 cons:2 __xa_b_cons:2 nth:2 eq:2 equal:2 member:2 assoc:2 char-code-at:2 at:2 byte:2 fx+:2 fx-:2 fx*:2 fx/:2 fxmod:2 fx=:2 fx<:2 fx>:2 fx<=:2 fx>=:2 -:2 /:2 mod:2 =:2 <:2 >:2 <=:2 >=:2 __xam_mg:2 __xam_len:2 __xam_drop:2 +:+ *:+ sub:3 substring:3 string-find:3 string-eq-at:3 "
 ) {
         42 => {
             true
@@ -1386,6 +1386,10 @@ fn xa_fev_prep_ev(e: Val, lex: Val, harity: Val, kstk: Val) -> Val {
             } else {
                 None
             }
+        } else if ((hn.len() > 7) &&
+            al_truthy(&(string_eq_at(hn, 0, "__xa_b_"))) &&
+            al_truthy(&(xa_fev_bi_arity_ok_p(hn, xa_fev_plen(args, 0))))) {
+            xa_fev_prep_list(args, lex, harity, cons(vec![1, hd], kstk))
         } else if lex.contains_key(hn) {
             xa_fev_prep_list(args, lex, harity, cons(vec![1, hd], kstk))
         } else if harity.contains_key(hn) {
@@ -1856,9 +1860,14 @@ fn xa_fev_bi_list_acc(hn: Val, ty: Val) -> Val {
     }
 }
 
-/// Static type check + result type for builtin `hn` applied to `atys`; returns type string or `nil` on mismatch.
+/// Static type check + result type for builtin `hn0` applied to `atys`; strips `__xa_b_` prefix emitted by `xa-qq-expand-args`.
 // local
-fn xa_fev_bi_tchk(hn: Val, atys: Val) -> Val {
+fn xa_fev_bi_tchk(hn0: Val, atys: Val) -> Val {
+    let hn = if ((hn0.len() > 7) && al_truthy(&(string_eq_at(hn0, 0, "__xa_b_")))) {
+        (&hn0[7..hn0.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    } else {
+        hn0
+    };
     if (hn == "error") {
         "bot"
     } else if al_truthy(&(xa_str_in(hn, "cat", "string-append", "string-downcase"))) {
@@ -2765,7 +2774,16 @@ fn xa_fev_bind_cargs(pnames: Val, vals: Val, env: Val) -> Val {
 /// Apply evaluated call `(hd . vals)` to a lexical closure, helper in `fn-map`, or pure builtin with tail-call frame reuse.
 // local
 fn xa_fev_apply_call(hd: Val, vals: Val, env: Val, fn_map: Val, fuel: Val, mem: Val, depth: Val, kstk: Val) -> Val {
-    let ehit = xa_fev_env_find(hd, env);
+    let ehit = if (al_eq(hd, sym("__xa_b_list")) ||
+            al_eq(hd, sym("__xa_b_append")) ||
+            al_eq(hd, sym("__xa_b_cons")) ||
+            al_eq(hd, sym("__xa_b_cat")) ||
+            al_eq(hd, sym("__xa_b_format-sexp")) ||
+            al_eq(hd, sym("__xa_b_error"))) {
+        None
+    } else {
+        xa_fev_env_find(hd, env)
+    };
     if (!ehit.is_none()) {
         let clo = tail(ehit);
         if (!al_truthy(&(xa_fev_clo_p(clo)))) {
