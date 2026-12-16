@@ -87,9 +87,9 @@ xa_air_rt_full_data_forms_pal(Pal) ->
         nil
     ).
 
-%% Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w2p routine lists (eager or lazy).
+%% Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w2s/w2p routine lists (eager or lazy).
 % local
-xa_air_rt_full_merged_forms_with(W1nRs, W1dRs, W2pRs) ->
+xa_air_rt_full_merged_forms_with(W1nRs, W1dRs, W2sRs, W2pRs) ->
     Dlist = xa_air_rt_full_data_forms(),
     RoutineLists = [
         xa_air_rt_core_routines(),
@@ -98,7 +98,7 @@ xa_air_rt_full_merged_forms_with(W1nRs, W1dRs, W2pRs) ->
         xa_air_rt_w1s_routines(),
         xa_air_rt_w1f_routines(),
         xa_air_rt_w1u_routines(),
-        xa_air_rt_w2s_routines(),
+        W2sRs,
         W2pRs,
         xa_air_rt_pal_routines()
     ],
@@ -110,14 +110,16 @@ xa_air_rt_full_merged_forms() ->
     xa_air_rt_full_merged_forms_with(
         xa_air_rt_w1n_routines(),
         xa_air_rt_w1d_routines(),
+        xa_air_rt_w2s_routines(),
         xa_air_rt_w2p_routines()
     ).
 
-%% Lazy variant keeping w1_num, w1_data_bytes, and w2_par compact routine bodies unexpanded until actually reachable.
+%% Lazy variant keeping w1_num, w1_data_bytes, w2_sb, and w2_par compact routine bodies unexpanded until actually reachable.
 xa_air_rt_full_merged_forms_lazy() ->
     xa_air_rt_full_merged_forms_with(
         xa_air_rt_w1n_routines_lazy(),
         xa_air_rt_w1d_routines_lazy(),
+        xa_air_rt_w2s_routines_lazy(),
         xa_air_rt_w2p_routines_lazy()
     ).
 
@@ -194,7 +196,10 @@ xa_air_rt_full_merged_forms_for_opt(Target, LazyP) ->
             xa_air_rt_w1s_routines(),
             xa_air_rt_w1f_routines(),
             xa_air_rt_w1u_routines(),
-            xa_air_rt_w2s_routines(),
+            case al_truthy(LazyP) of
+                true -> xa_air_rt_w2s_routines_lazy();
+                false -> xa_air_rt_w2s_routines()
+            end,
             case al_truthy(LazyP) of
                 true -> xa_air_rt_w2p_routines_lazy();
                 false -> xa_air_rt_w2p_routines()
