@@ -479,6 +479,32 @@
       ((and (sh/file-p alt) (sh/exec-p alt)) (exec-out (cons alt args)))
       (t r1))))
 
+;; Verify Mach-O `__TEXT,__const` section header invariants: non-empty, 16-byte aligned, S_REGULAR, and 0 relocs.
+(def- macho-const-sec-ok-p ((mf macho/MachoFile)) -> bool
+  (match (macho/macho-section-by-name mf "__TEXT" "__const")
+    ((r/None) nil)
+    ((r/Some sc)
+     (and (> (macho/machosection64-size sc) 0)
+          (> (macho/machosection64-offset sc) 0)
+          (fx= (macho/machosection64-align sc) 4)
+          (fx= (macho/machosection64-reloff sc) 0)
+          (fx= (macho/machosection64-nreloc sc) 0)
+          (fx= (macho/machosection64-flags sc) 0)))))
+
+;; Verify all defined N_SECT Mach-O symbols carry valid 1..nsects ordinals and populate both __const (2) and __data (3).
+(def- macho-sym-ords-ok-p ((syms (vec macho/MachoSym)) (nsects i64) (i i64) (seen-ro bool) (seen-da bool)) -> bool
+  (if (fx>= i (len syms))
+    (and seen-ro seen-da)
+    (let* ((s (at syms i))
+           (ty (macho/machosym-n-type s))
+           (nsec (macho/machosym-n-sect s))
+           (is-def (and (fx= (fxand ty 224) 0) (fx= (fxand ty 14) 14))))
+      (if (and is-def (or (fx< nsec 1) (fx> nsec nsects)))
+        nil
+        (macho-sym-ords-ok-p syms nsects (fx+ i 1)
+          (or seen-ro (and is-def (fx= nsec 2)))
+          (or seen-da (and is-def (fx= nsec 3))))))))
+
 ;; Verify Alien's Mach-O 64 arm64 .o structurally and against objdump -h and nm when Mach-O-capable tools exist.
 (def- verify-macho-obj ((objdump str) (nm-bin str) (label str) (path str) (fails (list str)))
   -> (list str) (!io !fs-ro !exec)
@@ -489,16 +515,19 @@
        (match doc
          ((bf/BfMacho mf _ _ _)
           (let* ((secs (macho/machosegment64-sections (at (macho/machofile-segments mf) 0)))
+                 (syms (macho/machofile-syms mf))
                  (f0 (->> fails
                        (chk (equal (macho/macho-cputype-name (macho/machoheader-cputype (macho/machofile-header mf))) "arm64")
                          (cat label ": expected arm64 cputype"))
                        (chk (fx= (len secs) 4) (cat label ": expected 4 Mach-O sections"))
                        (chk (r/some-p (macho/macho-section-by-name mf "__TEXT" "__text")) (cat label ": missing __text"))
-                       (chk (r/some-p (macho/macho-section-by-name mf "__TEXT" "__const")) (cat label ": missing __const"))
+                       (chk (macho-const-sec-ok-p mf) (cat label ": invalid or missing __TEXT,__const"))
                        (chk (r/some-p (macho/macho-section-by-name mf "__DATA" "__data")) (cat label ": missing __data"))
                        (chk (r/some-p (macho/macho-section-by-name mf "__DATA" "__bss")) (cat label ": missing __bss"))
+                       (chk (macho-sym-ords-ok-p syms (len secs) 0 nil nil)
+                         (cat label ": invalid Mach-O n_sect ordinals or missing __const/__data symbols"))
                        (chk (r/some-p (macho/machofile-build-version mf)) (cat label ": missing LC_BUILD_VERSION"))
-                       (chk (fx> (len (macho/machofile-syms mf)) 10) (cat label ": too few macho syms"))))
+                       (chk (fx> (len syms) 10) (cat label ": too few macho syms"))))
                  (od (exec-macho-tool objdump "/usr/local/bin/objdump" (list "-h" path)))
                  (nmr (exec-macho-tool nm-bin "/usr/local/bin/nm" (list path))))
             (if (and (car od) (car nmr))
@@ -525,6 +554,17 @@
       (check-macho-secs label secs (cdr rows) (fx+ i 1)
         (chk ok (cat label ": macho sec[" (str i) "] mismatch (" (macho/machosection64-sectname sc) ")") fails)))))
 
+;; Verify COFF `.rdata` section invariants: non-empty, CNT_INITIALIZED_DATA|MEM_READ (no WRITE/EXEC/CODE/UNINIT), 0 relocs.
+(def- coff-rdata-ok-p ((pf pe/PeFile)) -> bool
+  (match (pe/pe-section-by-name pf ".rdata")
+    ((r/None) nil)
+    ((r/Some sc)
+     (and (> (pe/pesection-raw-size sc) 0)
+          (> (pe/pesection-raw-ptr sc) 0)
+          (fx= (pe/pesection-nrelocs sc) 0)
+          (fx= (pe/pesection-reloc-ptr sc) 0)
+          (fx= (fxand (pe/pesection-characteristics sc) 3758096608) 1073741888)))))
+
 ;; Verify Alien's PE/COFF x86-64 .obj against objdump -h and nm.
 (def- verify-coff-obj ((objdump str) (nm-bin str) (label str) (path str) (fails (list str))) -> (list str) (!fs-ro !exec)
   (let ((bytes (read-file path)))
@@ -537,7 +577,8 @@
                  (nmr (exec-out (list nm-bin path)))
                  (secs (pe/pefile-sections pf))
                  (od-rows (parse-objdump-secs (s/split-lines (cdr od)) nil))
-                 (f1 (chk (and (car od) (car nmr)) (cat label ": objdump/nm exec failed") fails))
+                 (f0 (chk (coff-rdata-ok-p pf) (cat label ": invalid or missing COFF .rdata") fails))
+                 (f1 (chk (and (car od) (car nmr)) (cat label ": objdump/nm exec failed") f0))
                  (f2 (chk (fx= (len secs) (length od-rows))
                        (cat label ": coff section count " (str (len secs)) " vs " (str (length od-rows))) f1))
                  (f3 (if (fx= (len secs) (length od-rows))
