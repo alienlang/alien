@@ -1833,7 +1833,7 @@
          (dset (if (and (fx>= i-ae 0) (fx< i-ae n))
                  (xa-air-ra-opnds-add-defs (vec-ref (vec-ref minsts i-ae) 2) (map))
                  (map))))
-    (xa-air-ra-chk-ae-live-locs (map-keys live-after) dset loc-map vrep-m (map))))
+    (xa-air-ra-chk-ae-live-locs-map live-after dset loc-map vrep-m)))
 
 ;; True when any `h.arena.exit` in `ae-list` resides in a block carrying abnormal catch edges (slot 9 present).
 (def xa-air-ra-ae-any-abn-p (ae-list blks ord-rem blk-spans)

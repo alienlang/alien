@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 200 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 202 fns, 0 structs | 0 effectful]
 % effects: pmap=3
 -module(alien_mod).
 -export([xa_air_opt_r4_sink_b0_cmp_fn/1, xa_air_opt_r4_spec_rec_d2_fns/1, xa_air_r4ss_sub_blks/5, xa_air_opt_r4_simp_select_store_fn/1, xa_air_r4_resolve_sub/3, xa_air_r4sp_db_params/3, xa_air_r4sp_db_insts/5, xa_air_opt_r4_promote_loop_slot_fn/1, xa_air_opt_r4_push_jparam_fn/1, xa_air_opt_r4_rec_mv_leaf_fn/1, xa_air_opt_r4_i32_sar3_fn/1, xa_air_opt_r4_sroa_cons_fn/1, xa_air_opt_r4_split_enum_fn/1, xa_air_opt_r4_ptw_dead_ret_fns/1, xa_air_opt_r4_post_fn/1, xa_air_opt_r4_unbox_fix_param_fns/1, xa_air_opt_r4_post_mod_data/2, xa_air_opt_r7_fuse_bitmask_or_fn/1, xa_air_r8ua_scan_sars_rpo/4, xa_air_r8ua_scan_off_blks/5, xa_air_r8ua_cnt_uses_blks/7, xa_air_r8ua_mk_syn/6, xa_air_r8ua_ins_syn_blks/5]).
@@ -226,7 +226,7 @@ xa_air_r4sb0_can_append_p(Iv, I, N, Dset) ->
         false ->
             Ins = al_at(Iv, I),
             case ((not al_truthy(xa_air_r4sb0_nontrap_alu_p(al_str(xa_air_inst_op(Ins))))) orelse
-                al_truthy(xa_air_sroa_any_in_p(maps:keys(Dset), xa_air_r4_inst_vars(Ins, #{})))) of
+                al_truthy(xa_air_r4uf_ops_in_m_p(xa_air_inst_args(Ins), Dset))) of
                 true -> nil;
                 false -> xa_air_r4sb0_can_append_p(Iv, al_wrap((I + 1)), N, Dset)
             end
@@ -6244,7 +6244,7 @@ xa_air_r4uf_iv_self_calls_ok(Iv, I, N, Fname, Pidx, Np, FwM) ->
 % local
 % -spec xa_air_r4uf_check_vb(any(), list(), integer(), any(), integer(), integer(), any()) -> any().
 xa_air_r4uf_check_vb(Fn, Blks, Nb, Fname, Pidx, Np, Vb) ->
-    ARes = xa_air_r4uf_scan_vb(Blks, 0, Nb, Vb, #{}, #{}, true),
+    ARes = xa_air_r4uf_scan_vb(Blks, 0, Nb, Vb, al_put(#{}, Vb, true), #{}, #{}, true),
     case ((not al_truthy(al_nth(0, ARes))) orelse
         (not al_truthy(xa_air_r2u_facts_clean_p(Fn, Blks, al_nth(2, ARes)))) orelse
         (not al_truthy(xa_air_r2u_facts_clean_p(Fn, Blks, al_nth(1, ARes))))) of
@@ -6266,35 +6266,34 @@ xa_air_r4uf_check_vb(Fn, Blks, Nb, Fname, Pidx, Np, Vb) ->
     end.
 
 % local
-% -spec xa_air_r4uf_scan_vb(list(), integer(), integer(), any(), any(), any(), any()) -> any().
-xa_air_r4uf_scan_vb(Blks, B, Nb, Vb, AddM, SarM, Ok) ->
+% -spec xa_air_r4uf_scan_vb(list(), integer(), integer(), any(), any(), any(), any(), any()) -> any().
+xa_air_r4uf_scan_vb(Blks, B, Nb, Vb, VbM, AddM, SarM, Ok) ->
     case ((not al_truthy(Ok)) orelse (B >= Nb)) of
         true -> [Ok, AddM, SarM];
         false ->
             Blk = al_at(Blks, B),
             Tm = xa_air_blk_term(Blk),
             case ((not (Tm =:= nil orelse Tm =:= [])) andalso
-                maps:is_key(Vb, xa_air_r4_collect_vars_ops(xa_air_term_args(Tm), #{}))) of
+                al_truthy(xa_air_r4uf_ops_in_m_p(xa_air_term_args(Tm), VbM))) of
                 true -> [nil, AddM, SarM];
                 false ->
-                    R = xa_air_r4uf_scan_vb_iv(xa_air_blk_insts(Blk), 0, al_len(xa_air_blk_insts(Blk)), Vb, AddM, SarM),
-                    xa_air_r4uf_scan_vb(Blks, al_wrap((B + 1)), Nb, Vb, al_nth(1, R), al_nth(2, R), al_nth(0, R))
+                    R = xa_air_r4uf_scan_vb_iv(xa_air_blk_insts(Blk), 0, al_len(xa_air_blk_insts(Blk)), Vb, VbM, AddM, SarM),
+                    xa_air_r4uf_scan_vb(Blks, al_wrap((B + 1)), Nb, Vb, VbM, al_nth(1, R), al_nth(2, R), al_nth(0, R))
             end
     end.
 
 % local
-% -spec xa_air_r4uf_scan_vb_iv(list(), integer(), integer(), any(), any(), any()) -> any().
-xa_air_r4uf_scan_vb_iv(Iv, I, N, Vb, AddM, SarM) ->
+% -spec xa_air_r4uf_scan_vb_iv(list(), integer(), integer(), any(), any(), any(), any()) -> any().
+xa_air_r4uf_scan_vb_iv(Iv, I, N, Vb, VbM, AddM, SarM) ->
     case (I >= N) of
         true -> [true, AddM, SarM];
         false ->
             Ins = al_at(Iv, I),
-            Vs = xa_air_r4_inst_vars(Ins, #{}),
-            case (not maps:is_key(Vb, Vs)) of
-                true -> xa_air_r4uf_scan_vb_iv(Iv, al_wrap((I + 1)), N, Vb, AddM, SarM);
+            As = xa_air_inst_args(Ins),
+            case (not al_truthy(xa_air_r4uf_ops_in_m_p(As, VbM))) of
+                true -> xa_air_r4uf_scan_vb_iv(Iv, al_wrap((I + 1)), N, Vb, VbM, AddM, SarM);
                 false ->
                     Op = al_str(xa_air_inst_op(Ins)),
-                    As = xa_air_inst_args(Ins),
                     D = xa_air_sroa_dst1(Ins),
                     case ((Op =:= "l.sar") andalso
                         (not (D =:= nil orelse D =:= [])) andalso
@@ -6304,7 +6303,7 @@ xa_air_r4uf_scan_vb_iv(Iv, I, N, Vb, AddM, SarM) ->
                         (xa_air_v_op_arg1(al_nth(0, As)) =:= Vb) andalso
                         (xa_air_v_op_tag(al_nth(1, As)) =:= 'imm-i') andalso
                         (xa_air_v_op_arg1(al_nth(1, As)) =:= 3)) of
-                        true -> xa_air_r4uf_scan_vb_iv(Iv, al_wrap((I + 1)), N, Vb, AddM, al_put(SarM, D, true));
+                        true -> xa_air_r4uf_scan_vb_iv(Iv, al_wrap((I + 1)), N, Vb, VbM, AddM, al_put(SarM, D, true));
                         false -> case (al_truthy(xa_air_r4uf_cmp_op_p(Op)) andalso
                             (not (D =:= nil orelse D =:= [])) andalso
                             al_null(xa_air_inst_facts(Ins)) andalso
@@ -6317,7 +6316,7 @@ xa_air_r4uf_scan_vb_iv(Iv, I, N, Vb, AddM, SarM) ->
                                 M = xa_air_v_op_arg1(al_nth(1, As)),
                                 ((M >= -1000000000000000) andalso (M =< 1000000000000000) andalso ((M band 7) =:= 0))
                             end)) of
-                            true -> xa_air_r4uf_scan_vb_iv(Iv, al_wrap((I + 1)), N, Vb, AddM, SarM);
+                            true -> xa_air_r4uf_scan_vb_iv(Iv, al_wrap((I + 1)), N, Vb, VbM, AddM, SarM);
                             false -> case ((Op =:= "l.add") andalso
                                 (not (D =:= nil orelse D =:= [])) andalso
                                 al_null(xa_air_inst_facts(Ins)) andalso
@@ -6335,6 +6334,7 @@ xa_air_r4uf_scan_vb_iv(Iv, I, N, Vb, AddM, SarM) ->
                                     al_wrap((I + 1)),
                                     N,
                                     Vb,
+                                    VbM,
                                     al_put(AddM, D, al_div(xa_air_v_op_arg1(al_nth(1, As)), 8)),
                                     SarM
                                 );
@@ -6343,6 +6343,52 @@ xa_air_r4uf_scan_vb_iv(Iv, I, N, Vb, AddM, SarM) ->
                         end
                     end
             end
+    end.
+
+%% Zero-allocation O(arity) check returning `t` when any variable operand in `ops` (including `blk-ref`/`sw-arm`) is in `m`.
+% local
+xa_air_r4uf_ops_in_m_wl(Ops, Wl, M) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> case (Wl =:= nil orelse Wl =:= []) of
+            true -> nil;
+            false -> xa_air_r4uf_ops_in_m_wl(al_car(Wl), al_cdr(Wl), M)
+        end;
+        false -> A = al_car(Ops),
+        Tg = xa_air_v_op_tag(A),
+        case (Tg =:= var) of
+            true -> case maps:is_key(xa_air_v_op_arg1(A), M) of
+                true -> true;
+                false -> xa_air_r4uf_ops_in_m_wl(al_cdr(Ops), Wl, M)
+            end;
+            false -> case (Tg =:= 'blk-ref') of
+                true -> xa_air_r4uf_ops_in_m_wl(
+                    xa_air_v_op_arg2(A),
+                    case al_null(al_cdr(Ops)) of
+                        true -> Wl;
+                        false -> al_cons(al_cdr(Ops), Wl)
+                    end,
+                    M
+                );
+                false -> case (Tg =:= 'sw-arm') of
+                    true -> xa_air_r4uf_ops_in_m_wl(
+                        [al_nth(2, A)],
+                        case al_null(al_cdr(Ops)) of
+                            true -> Wl;
+                            false -> al_cons(al_cdr(Ops), Wl)
+                        end,
+                        M
+                    );
+                    false -> xa_air_r4uf_ops_in_m_wl(al_cdr(Ops), Wl, M)
+                end
+            end
+        end
+    end.
+
+% local
+xa_air_r4uf_ops_in_m_p(Ops, M) ->
+    case ((Ops =:= nil orelse Ops =:= []) orelse (al_len(M) =:= 0)) of
+        true -> nil;
+        false -> xa_air_r4uf_ops_in_m_wl(Ops, nil, M)
     end.
 
 % local
@@ -6354,7 +6400,7 @@ xa_air_r4uf_scan_adds(Blks, B, Nb, AddM, FwM, Ok) ->
             Blk = al_at(Blks, B),
             Tm = xa_air_blk_term(Blk),
             case ((not (Tm =:= nil orelse Tm =:= [])) andalso
-                al_truthy(xa_air_sroa_any_in_p(maps:keys(AddM), xa_air_r4_collect_vars_ops(xa_air_term_args(Tm), #{})))) of
+                al_truthy(xa_air_r4uf_ops_in_m_p(xa_air_term_args(Tm), AddM))) of
                 true -> al_cons(nil, FwM);
                 false ->
                     R = xa_air_r4uf_scan_adds_iv(xa_air_blk_insts(Blk), 0, al_len(xa_air_blk_insts(Blk)), AddM, FwM),
@@ -6369,12 +6415,11 @@ xa_air_r4uf_scan_adds_iv(Iv, I, N, AddM, FwM) ->
         true -> al_cons(true, FwM);
         false ->
             Ins = al_at(Iv, I),
-            Vs = xa_air_r4_inst_vars(Ins, #{}),
-            case (not al_truthy(xa_air_sroa_any_in_p(maps:keys(AddM), Vs))) of
+            As = xa_air_inst_args(Ins),
+            case (not al_truthy(xa_air_r4uf_ops_in_m_p(As, AddM))) of
                 true -> xa_air_r4uf_scan_adds_iv(Iv, al_wrap((I + 1)), N, AddM, FwM);
                 false ->
                     Op = al_str(xa_air_inst_op(Ins)),
-                    As = xa_air_inst_args(Ins),
                     D = xa_air_sroa_dst1(Ins),
                     case ((Op =:= "l.fix.word") andalso
                         (not (D =:= nil orelse D =:= [])) andalso
@@ -6404,7 +6449,7 @@ xa_air_r4uf_scan_fws(Blks, B, Nb, Fname, Pidx, FwM) ->
             Blk = al_at(Blks, B),
             Tm = xa_air_blk_term(Blk),
             case ((not (Tm =:= nil orelse Tm =:= [])) andalso
-                al_truthy(xa_air_sroa_any_in_p(maps:keys(FwM), xa_air_r4_collect_vars_ops(xa_air_term_args(Tm), #{})))) of
+                al_truthy(xa_air_r4uf_ops_in_m_p(xa_air_term_args(Tm), FwM))) of
                 true -> nil;
                 false -> case al_truthy(xa_air_r4uf_scan_fws_iv(xa_air_blk_insts(Blk), 0, al_len(xa_air_blk_insts(Blk)), Fname, Pidx, FwM)) of
                     true -> xa_air_r4uf_scan_fws(Blks, al_wrap((B + 1)), Nb, Fname, Pidx, FwM);
@@ -6420,12 +6465,11 @@ xa_air_r4uf_scan_fws_iv(Iv, I, N, Fname, Pidx, FwM) ->
         true -> true;
         false ->
             Ins = al_at(Iv, I),
-            Vs = xa_air_r4_inst_vars(Ins, #{}),
-            case (not al_truthy(xa_air_sroa_any_in_p(maps:keys(FwM), Vs))) of
+            As = xa_air_inst_args(Ins),
+            case (not al_truthy(xa_air_r4uf_ops_in_m_p(As, FwM))) of
                 true -> xa_air_r4uf_scan_fws_iv(Iv, al_wrap((I + 1)), N, Fname, Pidx, FwM);
                 false ->
                     Op = al_str(xa_air_inst_op(Ins)),
-                    As = xa_air_inst_args(Ins),
                     case ((Op =:= "call") andalso
                         (is_list(As) andalso As =/= []) andalso
                         (xa_air_v_op_tag(al_car(As)) =:= 'imm-sym') andalso
@@ -6433,10 +6477,7 @@ xa_air_r4uf_scan_fws_iv(Iv, I, N, Fname, Pidx, FwM) ->
                         (xa_list_len(al_cdr(As)) > Pidx) andalso
                         (xa_air_v_op_tag(al_nth(Pidx, al_cdr(As))) =:= var) andalso
                         maps:is_key(xa_air_v_op_arg1(al_nth(Pidx, al_cdr(As))), FwM) andalso
-                        (not al_truthy(xa_air_sroa_any_in_p(
-                            maps:keys(FwM),
-                            xa_air_r4_collect_vars_ops(xa_air_r4d2_drop_nth(al_cdr(As), Pidx, 0, nil), #{})
-                        )))) of
+                        (not al_truthy(xa_air_r4uf_ops_in_m_p(xa_air_r4d2_drop_nth(al_cdr(As), Pidx, 0, nil), FwM)))) of
                         true -> xa_air_r4uf_scan_fws_iv(Iv, al_wrap((I + 1)), N, Fname, Pidx, FwM);
                         false -> nil
                     end

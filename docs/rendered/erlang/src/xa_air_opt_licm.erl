@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 249 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 250 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_licm_opstr/1, xa_air_opt_licm_pure_ops/0, xa_air_opt_licm_pvec_kind_p/1, xa_air_opt_licm_sandbox_tc_p/2, xa_air_opt_licm_vec_len_args_p/2, xa_air_opt_licm_str_kind_p/1, xa_air_opt_licm_op_class/1, xa_air_opt_licm_free_op_p/1, xa_air_opt_licm_var_p/1, xa_air_opt_licm_no_vars_p/1, xa_air_opt_licm_width_mask/1, xa_air_opt_licm_nonzero_imm_p/2, xa_air_opt_licm_tag_p/2, xa_air_opt_licm_facts_of/2, xa_air_opt_licm_type_of/2, xa_air_opt_licm_facts_sub_p/2, xa_air_opt_licm_nonptr_facts_p/1, xa_air_opt_licm_fresh/5, xa_air_opt_licm_fresh_blk/3, xa_air_opt_licm_nonptr_def_p/2, xa_air_opt_licm_any_le_p/2, xa_air_opt_licm_has_retreat_p/4, xa_air_opt_licm_be_succs/4, xa_air_opt_licm_backedges/5, xa_air_opt_licm_headers/3, xa_air_opt_licm_body_wl/4, xa_air_opt_licm_body_order/3, xa_air_opt_licm_outside_preds/3, xa_air_opt_licm_sum_op/2, xa_air_opt_licm_sum_insts/4, xa_air_opt_licm_summary/4, xa_air_opt_licm_refs_to/3, xa_air_opt_licm_edge_args/4, xa_air_opt_licm_all_pass_p/3, xa_air_opt_licm_all_same_p/3, xa_air_opt_licm_inv_params/12, xa_air_opt_licm_mk_cx_ex/13, xa_air_opt_licm_resolve/3, xa_air_opt_licm_param_has_p/2, xa_air_opt_licm_site/3, xa_air_opt_licm_dblk/2, xa_air_opt_licm_outside_p/2, xa_air_opt_licm_nonptr_vn_p/2, xa_air_opt_licm_map_opnd/3, xa_air_opt_licm_map_args/4, xa_air_opt_licm_facts_ok_p/3, xa_air_opt_licm_stable_p/3, xa_air_opt_licm_all_stable_p/3, xa_air_opt_licm_class_ok_p/5, xa_air_opt_licm_cand/4, xa_air_opt_licm_cand_op/7, xa_air_opt_licm_prefix_safe_p/1, xa_air_opt_licm_sel_insts/7, xa_air_opt_licm_fconst_p/1, xa_air_opt_licm_sel_blks/6, xa_air_opt_licm_add_uses/2, xa_air_opt_licm_add_fact_uses/2, xa_air_opt_licm_keep/4, xa_air_opt_licm_drop_insts/6, xa_air_opt_licm_drop_blks/3, xa_air_opt_licm_vec_append/5, xa_air_opt_licm_loop_info/9, xa_air_opt_licm_loop_info_dom/10, xa_air_opt_licm_pre_jump_p/2, xa_air_opt_licm_one/10, xa_air_opt_licm_optional/3, xa_air_opt_licm_optional_loop/3, xa_air_opt_licm_need_set/2, xa_air_opt_licm_commit/7, xa_air_opt_licm_loops/10, xa_air_opt_licm_bm_init/4, xa_air_opt_licm_blks_from_bm/5, xa_air_opt_licm_rename_params/5, xa_air_opt_licm_entry_pre/4, xa_air_opt_licm_vec_to_list/3, xa_air_opt_licm_run/4, xa_air_opt_licm_fn/1, xa_air_opt_licm_iota/3, xa_air_opt_licm_dd_key/1, xa_air_opt_licm_dedupe/5, xa_air_opt_licm_dst_names/3, xa_air_opt_licm_merge_kept/3, xa_air_opt_licm_merge_dups/3, xa_air_opt_licm_gp_cap/0, xa_air_opt_licm_fp_cap/0, xa_air_opt_licm_rclass/1, xa_air_opt_licm_term_vars/2, xa_air_opt_licm_moved_p/2, xa_air_opt_licm_lv_insts/7, xa_air_opt_licm_lv_add_uses/4, xa_air_opt_licm_lv_blk/7, xa_air_opt_licm_lv_split/4, xa_air_opt_licm_lv_sums/8, xa_air_opt_licm_lv_exits/7, xa_air_opt_licm_lv_union/4, xa_air_opt_licm_lv_out/5, xa_air_opt_licm_lv_pass/4, xa_air_opt_licm_lv_fix/4, xa_air_opt_licm_pk_add/4, xa_air_opt_licm_pk_kill/3, xa_air_opt_licm_pk_mark/1, xa_air_opt_licm_pk_back/6, xa_air_opt_licm_pk_blks/10, xa_air_opt_licm_pressure/8, xa_air_opt_licm_victims/8, xa_air_opt_licm_reads_p/2, xa_air_opt_licm_facts_read_p/2, xa_air_opt_licm_uses_dropped_p/2, xa_air_opt_licm_drop_idx/5, xa_air_opt_licm_budget/7, xa_air_opt_licm_small_p/4, xa_air_opt_licm_drop_opt/4, xa_air_opt_licm_budget_measure/7, xa_air_opt_licm_loop_reads/6, xa_air_opt_licm_reads_insts/6, xa_air_opt_licm_merge_subst/2, xa_air_opt_licm_sink_var_is_p/2, xa_air_opt_licm_sink_imm_is_p/2, xa_air_opt_licm_sink_dst/1, xa_air_opt_licm_sink_box_at/3, xa_air_opt_licm_sink_bad_op_p/1, xa_air_opt_licm_sink_pdefs/3, xa_air_opt_licm_sink_scan_insts/5, xa_air_opt_licm_sink_alloc_op_p/1, xa_air_opt_licm_sink_has_box_insts_p/3, xa_air_opt_licm_sink_has_box_p/3, xa_air_opt_licm_sink_young_params_p/1, xa_air_opt_licm_sink_scan/4, xa_air_opt_licm_sink_fact_ops/2, xa_air_opt_licm_sink_ops/6, xa_air_opt_licm_sink_use_insts/7, xa_air_opt_licm_sink_uses/6, xa_air_opt_licm_sink_pfact_ops/2, xa_air_opt_licm_sink_nca/5, xa_air_opt_licm_sink_cyc_p/6, xa_air_opt_licm_sink_target/8, xa_air_opt_licm_sink_ptr_ok_p/2, xa_air_opt_licm_sink_entry_ok_p/2, xa_air_opt_licm_sink_avoid_p/6, xa_air_opt_licm_sink_ret_p/1, xa_air_opt_licm_sink_rm_add/4, xa_air_opt_licm_sink_targets/10, xa_air_opt_licm_sink_leaders/1, xa_air_opt_licm_sink_leaders_loop/5, xa_air_opt_licm_sink_tmaps/4, xa_air_opt_licm_sink_batch_of/4, xa_air_opt_licm_sink_batch_with_p/3, xa_air_opt_licm_sink_colder_p/4, xa_air_opt_licm_sink_batch_ok_p/6, xa_air_opt_licm_sink_plan/6, xa_air_opt_licm_sink_pfx/3, xa_air_opt_licm_sink_rw_insts/7, xa_air_opt_licm_sink_push_tris/2, xa_air_opt_licm_sink_rw_blk/3, xa_air_opt_licm_sink_apply/6, xa_air_opt_licm_sink_want/2, xa_air_opt_licm_sink_xmap/3, xa_air_opt_licm_sink_unbox_of/2, xa_air_opt_licm_sink_fwd_insts/6, xa_air_opt_licm_sink_fwd/5, xa_air_opt_licm_sink_fwd_counts/2, xa_air_opt_licm_sink_fwd_plan/5, xa_air_opt_licm_sink_clean_cands/5, xa_air_opt_licm_sink_run/5, xa_air_opt_licm_sink_finish/8, xa_air_opt_licm_sink_fn/1, xa_air_opt_licm_st_find_fn/2, xa_air_opt_l_sbpos_try_split_hdr/8, xa_air_opt_l_fn_fast_cfg/1, xa_air_opt_l_fn_core_light/1, xa_air_r17sp_all_st_blks/6, xa_air_r18_ret_terms_ok_p/5, xa_air_r18_build_callees/2, xa_air_r18_calls_any_p/2, xa_air_opt_l_norm_idx_fn/1, xa_air_opt_kd_stamp_fix_fn/2, xa_air_r8us_inv_op_p/4, xa_air_r8us_fresh_ps/5, xa_air_r8us_find_pre/3, xa_air_r8_unswitch_loop_fn/1, xa_air_r8_fixed_pvec_p/1, xa_air_r8_hdr_clean_blks/4, xa_air_r8_gfp_loop/6, xa_air_r8_gfp_prep/5, xa_air_r8_lr_in_blks/4, xa_air_r8_collect_h_lpres/1]).
+-export([xa_air_opt_licm_opstr/1, xa_air_opt_licm_pure_ops/0, xa_air_opt_licm_pvec_kind_p/1, xa_air_opt_licm_sandbox_tc_p/2, xa_air_opt_licm_vec_len_args_p/2, xa_air_opt_licm_str_kind_p/1, xa_air_opt_licm_op_class/1, xa_air_opt_licm_free_op_p/1, xa_air_opt_licm_var_p/1, xa_air_opt_licm_no_vars_p/1, xa_air_opt_licm_width_mask/1, xa_air_opt_licm_nonzero_imm_p/2, xa_air_opt_licm_tag_p/2, xa_air_opt_licm_facts_of/2, xa_air_opt_licm_type_of/2, xa_air_opt_licm_facts_sub_p/2, xa_air_opt_licm_nonptr_facts_p/1, xa_air_opt_licm_fresh/5, xa_air_opt_licm_fresh_blk/3, xa_air_opt_licm_nonptr_def_p/2, xa_air_opt_licm_any_le_p/2, xa_air_opt_licm_has_retreat_p/4, xa_air_opt_licm_be_succs/4, xa_air_opt_licm_backedges/5, xa_air_opt_licm_headers/3, xa_air_opt_licm_body_wl/4, xa_air_opt_licm_body_order/3, xa_air_opt_licm_outside_preds/3, xa_air_opt_licm_sum_op/2, xa_air_opt_licm_sum_insts/4, xa_air_opt_licm_summary/4, xa_air_opt_licm_refs_to/3, xa_air_opt_licm_edge_args/4, xa_air_opt_licm_all_pass_p/3, xa_air_opt_licm_all_same_p/3, xa_air_opt_licm_inv_params/12, xa_air_opt_licm_mk_cx_ex/13, xa_air_opt_licm_resolve/3, xa_air_opt_licm_param_has_p/2, xa_air_opt_licm_site/3, xa_air_opt_licm_dblk/2, xa_air_opt_licm_outside_p/2, xa_air_opt_licm_nonptr_vn_p/2, xa_air_opt_licm_map_opnd/3, xa_air_opt_licm_map_args/4, xa_air_opt_licm_facts_ok_p/3, xa_air_opt_licm_stable_p/3, xa_air_opt_licm_all_stable_p/3, xa_air_opt_licm_class_ok_p/5, xa_air_opt_licm_cand/4, xa_air_opt_licm_cand_op/7, xa_air_opt_licm_prefix_safe_p/1, xa_air_opt_licm_sel_insts/7, xa_air_opt_licm_fconst_p/1, xa_air_opt_licm_sel_blks/6, xa_air_opt_licm_add_uses/2, xa_air_opt_licm_add_fact_uses/2, xa_air_opt_licm_keep/4, xa_air_opt_licm_drop_insts/6, xa_air_opt_licm_drop_blks/3, xa_air_opt_licm_vec_append/5, xa_air_opt_licm_loop_info/9, xa_air_opt_licm_loop_info_dom/10, xa_air_opt_licm_pre_jump_p/2, xa_air_opt_licm_one/10, xa_air_opt_licm_optional/3, xa_air_opt_licm_optional_loop/3, xa_air_opt_licm_need_set/2, xa_air_opt_licm_commit/7, xa_air_opt_licm_loops/10, xa_air_opt_licm_bm_init/4, xa_air_opt_licm_blks_from_bm/5, xa_air_opt_licm_rename_params/5, xa_air_opt_licm_entry_pre/4, xa_air_opt_licm_vec_to_list/3, xa_air_opt_licm_run/4, xa_air_opt_licm_fn/1, xa_air_opt_licm_iota/3, xa_air_opt_licm_dd_key/1, xa_air_opt_licm_dedupe/5, xa_air_opt_licm_dst_names/3, xa_air_opt_licm_merge_kept/3, xa_air_opt_licm_merge_dups/3, xa_air_opt_licm_gp_cap/0, xa_air_opt_licm_fp_cap/0, xa_air_opt_licm_rclass/1, xa_air_opt_licm_term_vars/2, xa_air_opt_licm_moved_p/2, xa_air_opt_licm_lv_insts/7, xa_air_opt_licm_lv_add_uses/4, xa_air_opt_licm_lv_blk/7, xa_air_opt_licm_lv_split/4, xa_air_opt_licm_lv_sums/8, xa_air_opt_licm_lv_exits/7, xa_air_opt_licm_lv_fold_diff/3, xa_air_opt_licm_lv_out/5, xa_air_opt_licm_lv_pass/4, xa_air_opt_licm_lv_fix/4, xa_air_opt_licm_pk_add/4, xa_air_opt_licm_pk_kill/3, xa_air_opt_licm_pk_mark/1, xa_air_opt_licm_pk_back/6, xa_air_opt_licm_pk_blks/10, xa_air_opt_licm_pressure/8, xa_air_opt_licm_victims/8, xa_air_opt_licm_reads_p/2, xa_air_opt_licm_facts_read_p/2, xa_air_opt_licm_uses_dropped_p/2, xa_air_opt_licm_drop_idx/5, xa_air_opt_licm_budget/7, xa_air_opt_licm_small_p/4, xa_air_opt_licm_drop_opt/4, xa_air_opt_licm_budget_measure/7, xa_air_opt_licm_loop_reads/6, xa_air_opt_licm_reads_insts/6, xa_air_opt_licm_merge_subst/2, xa_air_opt_licm_sink_var_is_p/2, xa_air_opt_licm_sink_imm_is_p/2, xa_air_opt_licm_sink_dst/1, xa_air_opt_licm_sink_box_at/3, xa_air_opt_licm_sink_bad_op_p/1, xa_air_opt_licm_sink_pdefs/3, xa_air_opt_licm_sink_scan_insts/5, xa_air_opt_licm_sink_alloc_op_p/1, xa_air_opt_licm_sink_has_box_insts_p/3, xa_air_opt_licm_sink_has_box_p/3, xa_air_opt_licm_sink_young_params_p/1, xa_air_opt_licm_sink_scan/4, xa_air_opt_licm_sink_fact_ops/2, xa_air_opt_licm_sink_ops/6, xa_air_opt_licm_sink_use_insts/7, xa_air_opt_licm_sink_uses/6, xa_air_opt_licm_sink_pfact_ops/2, xa_air_opt_licm_sink_nca/5, xa_air_opt_licm_sink_cyc_p/6, xa_air_opt_licm_sink_target/8, xa_air_opt_licm_sink_ptr_ok_p/2, xa_air_opt_licm_sink_entry_ok_p/2, xa_air_opt_licm_sink_avoid_p/6, xa_air_opt_licm_sink_ret_p/1, xa_air_opt_licm_sink_rm_add/4, xa_air_opt_licm_sink_targets/10, xa_air_opt_licm_sink_leaders/1, xa_air_opt_licm_sink_leaders_loop/5, xa_air_opt_licm_sink_tmaps/4, xa_air_opt_licm_sink_batch_of/4, xa_air_opt_licm_sink_batch_with_p/3, xa_air_opt_licm_sink_colder_p/4, xa_air_opt_licm_sink_batch_ok_p/6, xa_air_opt_licm_sink_plan/6, xa_air_opt_licm_sink_pfx/3, xa_air_opt_licm_sink_rw_insts/7, xa_air_opt_licm_sink_push_tris/2, xa_air_opt_licm_sink_rw_blk/3, xa_air_opt_licm_sink_apply/6, xa_air_opt_licm_sink_want/2, xa_air_opt_licm_sink_xmap/3, xa_air_opt_licm_sink_unbox_of/2, xa_air_opt_licm_sink_fwd_insts/6, xa_air_opt_licm_sink_fwd/5, xa_air_opt_licm_sink_fwd_counts/2, xa_air_opt_licm_sink_fwd_plan/5, xa_air_opt_licm_sink_clean_cands/5, xa_air_opt_licm_sink_run/5, xa_air_opt_licm_sink_finish/8, xa_air_opt_licm_sink_fn/1, xa_air_opt_licm_st_find_fn/2, xa_air_opt_l_sbpos_try_split_hdr/8, xa_air_opt_l_fn_fast_cfg/1, xa_air_opt_l_fn_core_light/1, xa_air_r17sp_all_st_blks/6, xa_air_r18_ret_terms_ok_p/5, xa_air_r18_build_callees/2, xa_air_r18_calls_any_p/2, xa_air_opt_l_norm_idx_fn/1, xa_air_opt_kd_stamp_fix_fn/2, xa_air_r8us_inv_op_p/4, xa_air_r8us_fresh_ps/5, xa_air_r8us_find_pre/3, xa_air_r8_unswitch_loop_fn/1, xa_air_r8_fixed_pvec_p/1, xa_air_r8_hdr_clean_blks/4, xa_air_r8_gfp_loop/6, xa_air_r8_gfp_prep/5, xa_air_r8_lr_in_blks/4, xa_air_r8_collect_h_lpres/1]).
 
 %% Normalizes an AIR opcode (string or symbol) to its string spelling.
 xa_air_opt_licm_opstr(Op) ->
@@ -1946,14 +1946,15 @@ xa_air_opt_licm_lv_exits(Es, Bm, Blocks, Blkidx, Body, Msub, Sums) ->
         end
     end.
 
-%% Adds every key of `src` to the set `dst` unless `minus` holds it.
-xa_air_opt_licm_lv_union(Ks, Src, Minus, Dst) ->
-    case (Ks =:= nil orelse Ks =:= []) of
+%% Unions every key of `src` not in `minus` into `dst` via expected-O(|src|) unordered `map-fold` (zero `map-keys` sort).
+xa_air_opt_licm_lv_fold_diff(Src, Minus, Dst) ->
+    case ((Src =:= nil orelse Src =:= []) orelse (al_len(Src) =:= 0)) of
         true -> Dst;
-        false -> case (maps:is_key(al_car(Ks), Minus) orelse maps:is_key(al_car(Ks), Dst)) of
-            true -> xa_air_opt_licm_lv_union(al_cdr(Ks), Src, Minus, Dst);
-            false -> xa_air_opt_licm_lv_union(al_cdr(Ks), Src, Minus, al_put(Dst, al_car(Ks), true))
-        end
+        false ->
+            al_map_fold(fun(D, K, _V) -> case (maps:is_key(K, Minus) orelse maps:is_key(K, D)) of
+        true -> D;
+        false -> al_put(D, K, true)
+    end end, Dst, Src)
     end.
 
 %% Live-out set of a block: the live-in sets of its body successors and the uses of its exit blocks.
@@ -1967,7 +1968,7 @@ xa_air_opt_licm_lv_out(Succs, Exits, Sums, Lin, Acc) ->
             Lin,
             case (Li =:= nil orelse Li =:= []) of
                 true -> Acc;
-                false -> xa_air_opt_licm_lv_union(maps:keys(Li), Li, #{}, Acc)
+                false -> xa_air_opt_licm_lv_fold_diff(Li, #{}, Acc)
             end
         );
         false -> case (not (Exits =:= nil orelse Exits =:= [])) of
@@ -1979,7 +1980,7 @@ xa_air_opt_licm_lv_out(Succs, Exits, Sums, Lin, Acc) ->
                 Lin,
                 case (Eu =:= nil orelse Eu =:= []) of
                     true -> Acc;
-                    false -> xa_air_opt_licm_lv_union(maps:keys(Eu), Eu, #{}, Acc)
+                    false -> xa_air_opt_licm_lv_fold_diff(Eu, #{}, Acc)
                 end
             );
             false -> Acc
@@ -1996,12 +1997,7 @@ xa_air_opt_licm_lv_pass(Rbids, Sums, Lin, Chg) ->
             S = maps:get(B, Sums, nil),
             Old = maps:get(B, Lin, nil),
             Out = xa_air_opt_licm_lv_out(al_at(S, 2), al_at(S, 3), Sums, Lin, #{}),
-            Li = xa_air_opt_licm_lv_union(
-                maps:keys(Out),
-                Out,
-                al_at(S, 1),
-                xa_air_opt_licm_lv_union(maps:keys(al_at(S, 0)), al_at(S, 0), #{}, #{})
-            ),
+            Li = xa_air_opt_licm_lv_fold_diff(Out, al_at(S, 1), al_at(S, 0)),
             Grew = ((Old =:= nil orelse Old =:= []) orelse (not (al_len(Li) =:= al_len(Old)))),
             xa_air_opt_licm_lv_pass(
                 al_cdr(Rbids),
@@ -2124,6 +2120,32 @@ xa_air_opt_licm_pk_back(Insts, I, Hs, Msub, Valtbl, Pk) ->
             )
     end.
 
+%% Adds every live-out key of map `out` directly into pressure counters `pk` via unordered `map-fold` (zero `map-keys` sort).
+% local
+xa_air_opt_licm_pk_add_map(Out, Valtbl, Pk) ->
+    case ((Out =:= nil orelse Out =:= []) orelse (al_len(Out) =:= 0)) of
+        true -> Pk;
+        false ->
+            al_map_fold(fun(Cur, V, _Val) -> case maps:is_key(V, al_at(Cur, 0)) of
+        true -> Cur;
+        false ->
+            C = xa_air_opt_licm_rclass(xa_air_opt_licm_type_of(V, Valtbl)),
+            al_vec([
+                al_put(al_at(Cur, 0), V, true),
+                case (C =:= gp) of
+                    true -> al_wrap((al_at(Cur, 1) + 1));
+                    false -> al_at(Cur, 1)
+                end,
+                case (C =:= fp) of
+                    true -> al_wrap((al_at(Cur, 2) + 1));
+                    false -> al_at(Cur, 2)
+                end,
+                al_at(Cur, 3),
+                al_at(Cur, 4)
+            ])
+    end end, Pk, Out)
+    end.
+
 %% Peak GP/FP live counts `(gp . fp)` over the non-cold body blocks, from each block's live-out set backwards.
 % -spec xa_air_opt_licm_pk_blks(any(), any(), any(), any(), any(), any(), any(), any(), integer(), integer()) -> any().
 xa_air_opt_licm_pk_blks(Bids, Bm, Blocks, Sums, Lin, Hs, Msub, Valtbl, Gpk, Fpk) ->
@@ -2139,9 +2161,8 @@ xa_air_opt_licm_pk_blks(Bids, Bm, Blocks, Sums, Lin, Hs, Msub, Valtbl, Gpk, Fpk)
                     Out = xa_air_opt_licm_lv_out(al_at(S, 2), al_at(S, 3), Sums, Lin, #{}),
                     Term = xa_air_blk_term(Blk),
                     Pk0 = xa_air_opt_licm_pk_mark(
-                        xa_air_opt_licm_pk_add(
-                            maps:keys(Out),
-                            #{},
+                        xa_air_opt_licm_pk_add_map(
+                            Out,
                             Valtbl,
                             xa_air_opt_licm_pk_add(
                                 case (Term =:= nil orelse Term =:= []) of
@@ -6810,6 +6831,10 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
+
+al_map_fold(Fn, Init, M) when is_function(Fn, 3), is_map(M) ->
+    maps:fold(fun(K, V, Acc) -> Fn(Acc, K, V) end, Init, M);
+al_map_fold(_, _, _) -> erlang:error(badarg).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->

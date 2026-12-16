@@ -4062,23 +4062,24 @@ fun xaAirOptLoopWfConds(wf: Any?, am: Any?, ms: Any?, terms: Any?, fx: Any?): An
         fx
     )
     val cs = xaAirOptLoopEmit(sb.second, "lv_sbok", "b1", "l.ne", listOf(sb.first, listOf("imm-i", 2L)), fx)
-    return xaAirOptLoopWrConds(nth(1L, wf), am, cs.second, append(terms, listOf(cs.first)), fx)
+    val r = xaAirOptLoopWrCondsRec(nth(1L, wf), am, cs.second, listOf(cs.first), null, fx)
+    return Pair(xaAppendFast(terms, reverse(r.first)), r.second)
 }
 
-// Emit pairwise `vw != prev` disjointness terms so `lv-wdisp` never enters an unchecked multi-container clone on aliases.
-private fun xaAirOptLoopWrDisj(vw: Any?, prevs: Any?, ms: Any?, terms: Any?, fx: Any?): Any? {
+// Emit pairwise `vw != prev` disjointness terms onto reversed `rterms` in O(N) (zero quadratic `append`).
+private fun xaAirOptLoopWrDisj(vw: Any?, prevs: Any?, ms: Any?, rterms: Any?, fx: Any?): Any? {
     if (prevs == null) {
-        return Pair(terms, ms)
+        return Pair(rterms, ms)
     } else {
         val dj = xaAirOptLoopEmit(ms, "lv_wdj", "b1", "l.ne", listOf(vw, prevs.first), fx)
-        return xaAirOptLoopWrDisj(vw, prevs.second, dj.second, append(terms, listOf(dj.first)), fx)
+        return xaAirOptLoopWrDisj(vw, prevs.second, dj.second, Pair(dj.first, rterms), fx)
     }
 }
 
-// Per-parameter ownership and pairwise disjointness probes over container parameter names `hps`.
-private fun xaAirOptLoopWrCondsRec(hps: Any?, am: Any?, ms: Any?, terms: Any?, prevs: Any?, fx: Any?): Any? {
+// Per-parameter ownership and pairwise disjointness probes over container parameter names `hps` onto reversed `rterms`.
+private fun xaAirOptLoopWrCondsRec(hps: Any?, am: Any?, ms: Any?, rterms: Any?, prevs: Any?, fx: Any?): Any? {
     if (hps == null) {
-        return Pair(terms, ms)
+        return Pair(rterms, ms)
     } else {
         val vw = xaAirOptLoopEmit(ms, "lv_vw", "i64", "l.val.bits", listOf(am[hps.first]), fx)
         val ob = xaAirOptLoopEmit(vw.second, "lv_ob", "i64", "l.sub", listOf(vw.first, listOf("imm-i", 5L)), fx)
@@ -4091,14 +4092,15 @@ private fun xaAirOptLoopWrCondsRec(hps: Any?, am: Any?, ms: Any?, terms: Any?, p
             fx
         )
         val cw = xaAirOptLoopEmit(ow.second, "lv_wok", "b1", "l.ne", listOf(ow.first, listOf("imm-i", 0L)), fx)
-        val dj = xaAirOptLoopWrDisj(vw.first, prevs, cw.second, append(terms, listOf(cw.first)), fx)
+        val dj = xaAirOptLoopWrDisj(vw.first, prevs, cw.second, Pair(cw.first, rterms), fx)
         return xaAirOptLoopWrCondsRec(hps.second, am, dj.second, dj.first, Pair(vw.first, prevs), fx)
     }
 }
 
 // Per-parameter ownership probes of xa-air-opt-loop-wf-conds over the container parameter names `hps`.
 fun xaAirOptLoopWrConds(hps: Any?, am: Any?, ms: Any?, terms: Any?, fx: Any?): Any? {
-    return xaAirOptLoopWrCondsRec(hps, am, ms, terms, null, fx)
+    val r = xaAirOptLoopWrCondsRec(hps, am, ms, null, null, fx)
+    return Pair(xaAppendFast(terms, reverse(r.first)), r.second)
 }
 
 // Build `(hmap . wmap)` indexing cloned check-block drop counts and probe-block names for O(N) `wf-force`.

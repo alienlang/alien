@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 266 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 267 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -486,6 +486,16 @@ template <typename M> inline auto al_map_keys(const M& m) {
     for (const auto& kv : m) out.push_back(kv.first);
     return out;
   } else { (void)m; return std::vector<AlVal>{}; }
+}
+template <typename F, typename A, typename M> inline auto al_map_fold(F&& fn, A acc, const M& m) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    for (const auto& kv : m) acc = fn(acc, kv.first, kv.second);
+    return acc;
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_map_fold(std::forward<F>(fn), std::move(acc), *mp);
+    throw std::runtime_error("Expected map");
+  } else { (void)fn; (void)acc; (void)m; throw std::runtime_error("Expected map"); }
 }
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
@@ -4766,7 +4776,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Union of the live-in sets lin of the blocks of the successor list ss, added to acc.
+/// Union of the live-in sets lin of the blocks of the successor list ss, added to acc (O(K) unordered `map-fold`).
 [[nodiscard]] AlVal xa_air_pwf_gc_out(auto ss, auto lin, auto acc) {
   if (al_is_null(ss)) {
     return acc;
@@ -4775,7 +4785,19 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return xa_air_pwf_gc_out(
       al_tail(ss),
       lin,
-      al_if(al_is_null(s), [&]() { return acc; }, [&]() { return xa_air_opt_licm_optional_loop(al_map_keys(s), AlMap{}, acc); })
+      [&]() -> AlVal {
+        if (al_is_null(s) || (al_len(s) == int64_t{0})) {
+          return acc;
+        } else {
+          return al_map_fold([=](auto d, auto k, [[maybe_unused]] auto _v) -> AlVal {
+            if (al_has(d, k)) {
+              return d;
+            } else {
+              return al_put(d, k, true);
+            }
+          }, acc, s);
+        }
+      }()
     );
   }
 }
@@ -4784,15 +4806,37 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// not define (ubdm: block -> `(ub . db)`, lin: block -> live-in set).
 [[nodiscard]] AlVal xa_air_pwf_gc_top(int64_t b, std::vector<AlVal> blocks, auto blkidx, auto ubdm, auto lin) {
   const auto ud = al_get(ubdm, b);
-  return xa_air_opt_licm_optional_loop(
-    al_map_keys(xa_air_pwf_gc_out(
-      xa_air_opt_blk_succs_opt(al_vec_ref(blocks, b), blkidx, nullptr),
-      lin,
-      AlMap{}
-    )),
-    al_tail(ud),
-    al_head(ud)
+  const auto out = xa_air_pwf_gc_out(
+    xa_air_opt_blk_succs_opt(al_vec_ref(blocks, b), blkidx, nullptr),
+    lin,
+    AlMap{}
   );
+  const auto db = al_tail(ud);
+  if (al_len(out) == int64_t{0}) {
+    return al_head(ud);
+  } else {
+    return al_map_fold([=](auto d, auto k, [[maybe_unused]] auto _v) -> AlVal {
+      if (al_has(db, k) || al_has(d, k)) {
+        return d;
+      } else {
+        return al_put(d, k, true);
+      }
+    }, al_head(ud), out);
+  }
+}
+
+/// Removes block parameters `ps` from live set `m` in O(|ps|) without copying or sorting `m`.
+// local
+[[nodiscard]] AlVal xa_air_pwf_gc_del_params(auto ps, auto m) {
+  if (al_is_null(ps) || (al_len(m) == int64_t{0})) {
+    return m;
+  } else {
+    const auto nm = xa_air_v_param_name(al_head(ps));
+    return xa_air_pwf_gc_del_params(
+      al_tail(ps),
+      al_if(al_has(m, nm), [&]() { return al_del(m, nm); }, [&]() { return m; })
+    );
+  }
 }
 
 /// One backward liveness round over the block list ord; returns `(lin . changed)`. A block's live-in set is its top
@@ -4803,11 +4847,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else {
     const auto b = al_head(ord);
     const auto top = xa_air_pwf_gc_top(b, blocks, blkidx, ubdm, lin);
-    const auto in = xa_air_opt_licm_optional_loop(
-      al_map_keys(top),
-      xa_be_leaf_nnz_pmap(xa_air_blk_params(al_vec_ref(blocks, b)), AlMap{}),
-      AlMap{}
-    );
+    const auto in = xa_air_pwf_gc_del_params(xa_air_blk_params(al_vec_ref(blocks, b)), top);
     const auto old = al_get(lin, b);
     if (al_len(in) > al_if(al_is_null(old), [&]() { return int64_t{0}; }, [&]() { return al_len(old); })) {
       return xa_air_pwf_gc_live_round(al_tail(ord), blocks, blkidx, ubdm, al_put(lin, b, in), true);

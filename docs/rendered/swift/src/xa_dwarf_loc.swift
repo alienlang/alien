@@ -2294,16 +2294,16 @@ func xaDwlClipOuter(_ done: Any?, _ nm: Any?, _ innerS: Any?, _ innerE: Any?, _ 
 /// any overlapping earlier binding of the same name while preserving disjoint sibling-branch bindings.
 func xaDwlResolveShadows(_ raws: Any?, _ seen: Any?, _ done: Any?) -> Any? {
     if raws == nil {
-        return done
+        return reverse(done)
     } else {
         let it = raws.0
         let nm = it[0]
         if (seen.index(forKey: nm) != nil) {
             let done1 = xaDwlClipOuter(done, nm, it[4], it[5], nil)
             let nit = [it[0], it[1], it[2], it[3], it[4], it[5], it[6], true]
-            return xaDwlResolveShadows(raws.1, seen, append(done1, [nit]))
+            return xaDwlResolveShadows(raws.1, seen, (nit, done1))
         } else {
-            return xaDwlResolveShadows(raws.1, seen.merging([nm: true]) { _, new in new }, append(done, [it]))
+            return xaDwlResolveShadows(raws.1, seen.merging([nm: true]) { _, new in new }, (it, done))
         }
     }
 }

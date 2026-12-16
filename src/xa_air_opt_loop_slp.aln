@@ -1088,21 +1088,34 @@
     (t (xa-air-opt-lv-ms-gpairs gs (cdr rest)
          (xa-air-opt-lv-pair+ (list 'var (nth 1 (vec-ref (car gs) 2))) (list 'var (nth 1 (vec-ref (car rest) 2))) ps)))))
 
-;; Value trees of every lane group of `gs`, appended in group order.
+;; Value trees of every lane group of `gs`, collected in O(N) via `xa-rev-prepend` + `reverse`.
+(def- xa-air-opt-lv-ms-trees-rev (gs rev-acc)
+  (if (null gs) (reverse rev-acc) (xa-air-opt-lv-ms-trees-rev (cdr gs) (xa-rev-prepend (vec-ref (car gs) 4) rev-acc))))
 (def xa-air-opt-lv-ms-trees (gs acc)
-  (if (null gs) acc (xa-air-opt-lv-ms-trees (cdr gs) (append acc (vec-ref (car gs) 4)))))
+  (let ((ts (xa-air-opt-lv-ms-trees-rev gs nil)))
+    (if (null acc) ts (xa-append-fast acc ts))))
+
+;; Adds `(nth 1 leaf)` for every load leaf in `lds` to set `m`.
+(def- xa-air-opt-lv-ms-lds-put (lds m)
+  (if (null lds) m (xa-air-opt-lv-ms-lds-put (cdr lds) (put m (nth 1 (car lds)) t))))
+
+;; Backward suffix walk for `xa-air-opt-lv-ms-early`: O(G) total tree visits instead of O(G^2).
+(def- xa-air-opt-lv-ms-early-rev (rgs mode later acc)
+  (if (null rgs) acc
+    (let* ((gr (car rgs))
+           (ok (and (eq mode 's) (not (has later (vec-ref gr 2)))))
+           (later1 (if (and (eq mode 's) (not (null (cdr rgs))))
+                     (xa-air-opt-lv-ms-lds-put (car (xa-air-opt-lv-vt-leaves (vec-ref gr 4) nil nil)) later)
+                     later)))
+      (xa-air-opt-lv-ms-early-rev (cdr rgs) mode later1
+        (cons (vec (vec-ref gr 0) (vec-ref gr 1) (vec-ref gr 2) (vec-ref gr 3) (vec-ref gr 4) (vec-ref gr 5) (vec-ref gr 6) ok)
+              acc)))))
 
 ;; Lane groups `gs` with field 7 set: true when a single-latch group's vector no later group's value trees load, so
 ;; its stores may follow its own values at once (other vectors are proven distinct); two-latch groups store last.
 (def xa-air-opt-lv-ms-early (gs mode acc)
-  (if (null gs) (reverse acc)
-    (let* ((gr (car gs))
-           (ok (and (eq mode 's)
-                    (not (xa-air-opt-lv-mmt-ref-p (car (xa-air-opt-lv-vt-leaves (xa-air-opt-lv-ms-trees (cdr gs) nil) nil nil))
-                           (vec-ref gr 2))))))
-      (xa-air-opt-lv-ms-early (cdr gs) mode
-        (cons (vec (vec-ref gr 0) (vec-ref gr 1) (vec-ref gr 2) (vec-ref gr 3) (vec-ref gr 4) (vec-ref gr 5) (vec-ref gr 6) ok)
-              acc)))))
+  (let ((res (xa-air-opt-lv-ms-early-rev (reverse gs) mode (map) nil)))
+    (if (null acc) res (xa-append-fast (reverse acc) res))))
 
 ;; Invariant first operands (deduplicated) of the `v.add`/`v.mul` nodes of the value trees in worklist `wl`.
 (def xa-air-opt-lv-nn-scan (wl acc)

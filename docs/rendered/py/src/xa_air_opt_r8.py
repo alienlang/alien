@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 211 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 213 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3443,7 +3443,7 @@ def xa_r8ml_scz_apply(fn, blocks: list[Any], al_i: int, vi_i: int, cz_i: int):
             xa_air_blk_term(al),
             xa_air_blk_attrs(al)
         )
-        nvis = xa_r8ml_scz_merge_vi(vis, 0, al_wrap((nv - 2)), zis, 0, nz, ld_h, st_h, {}, None)
+        nvis = xa_r8ml_scz_merge_vi(vis, 0, al_wrap((nv - 2)), zis, 0, nz, ld_h, st_h, {}, xa_air_fn_valtbl(fn), {}, None)
         __th_1 = xa_air_mk_blk(
             xa_air_blk_id(vi),
             xa_air_blk_name(vi),
@@ -3456,17 +3456,42 @@ def xa_r8ml_scz_apply(fn, blocks: list[Any], al_i: int, vi_i: int, cz_i: int):
         __th_3 = xa_air_opt_rebuild_fn(fn, __th_2)
         return xa_air_opt_l_fn_core(__th_3)
 
+# Allocate a fresh SSA name `(cat pfx (str tag))` absent from `vt` and `taken`; returns `(list nm next-tag taken1)`.
+# local
+def xa_r8_fresh_var(pfx: str, tag: int, vt, taken):
+    cand = (pfx + str(tag))
+    if ((mapp(vt) and (cand in vt)) or (cand in taken)):
+        return xa_r8_fresh_var(pfx, al_wrap((tag + 1)), vt, taken)
+    else:
+        return [cand, al_wrap((tag + 1)), map_put(taken, cand, True)]
+
+# Pick the smallest `tag >= tag0` whose `mlc<tag>_` and `mlz<tag>_` prefixes are absent from `vt` and `bidx`.
+# local
+def xa_r8ml_pick_tag(tag: int, vt, bidx) -> int:
+    s = str(tag)
+    pc = ("mlc" + (s + "_"))
+    pz = ("mlz" + (s + "_"))
+    if (((not mapp(vt)) or
+            (al_truthy(xa_air_opt_bw_pfx_free_m(vt, pc)) and al_truthy(xa_air_opt_bw_pfx_free_m(vt, pz)))) and
+        ((not mapp(bidx)) or
+            (al_truthy(xa_air_opt_bw_pfx_free_m(bidx, pc)) and
+                al_truthy(xa_air_opt_bw_pfx_free_m(bidx, pz))))):
+        return tag
+    else:
+        return xa_r8ml_pick_tag(al_wrap((tag + 1)), vt, bidx)
+
 # Splice `vis[0..nv2)`, then freshly-named copy of `zis[0..nz)`, then `ld-h`, `st-h` into one instruction vector.
 # local
-def xa_r8ml_scz_merge_vi(vis: list[Any], i: int, nv2: int, zis: list[Any], j: int, nz: int, ld_h, st_h, rmap, acc):
+def xa_r8ml_scz_merge_vi(vis: list[Any], i: int, nv2: int, zis: list[Any], j: int, nz: int, ld_h, st_h, rmap, vt, taken, acc):
     if (i < nv2):
-        return xa_r8ml_scz_merge_vi(vis, al_wrap((i + 1)), nv2, zis, j, nz, ld_h, st_h, rmap, cons(al_vec_ref(vis, i), acc))
+        return xa_r8ml_scz_merge_vi(vis, al_wrap((i + 1)), nv2, zis, j, nz, ld_h, st_h, rmap, vt, taken, cons(al_vec_ref(vis, i), acc))
     elif (j < nz):
         zi = xa_air_opt_subst_inst(al_vec_ref(zis, j), rmap)
         ds = xa_air_inst_dsts(zi)
         if (pairp(ds) and (tail(ds) is None)):
             old = xa_air_v_dst_name(head(ds))
-            nw = ("scz_" + old)
+            fr = xa_r8_fresh_var(("scz_" + (old + "_")), 0, vt, taken)
+            nw = nth(0, fr)
             nzi = xa_air_mk_inst(
                 [[nw, xa_air_v_param_type(head(ds))]],
                 xa_air_inst_op(zi),
@@ -3475,9 +3500,9 @@ def xa_r8ml_scz_merge_vi(vis: list[Any], i: int, nv2: int, zis: list[Any], j: in
                 xa_air_inst_src(zi),
                 xa_air_inst_attrs(zi)
             )
-            return xa_r8ml_scz_merge_vi(vis, i, nv2, zis, al_wrap((j + 1)), nz, ld_h, st_h, map_put(rmap, old, [sym("var"), nw]), cons(nzi, acc))
+            return xa_r8ml_scz_merge_vi(vis, i, nv2, zis, al_wrap((j + 1)), nz, ld_h, st_h, map_put(rmap, old, [sym("var"), nw]), vt, nth(2, fr), cons(nzi, acc))
         else:
-            return xa_r8ml_scz_merge_vi(vis, i, nv2, zis, al_wrap((j + 1)), nz, ld_h, st_h, rmap, cons(zi, acc))
+            return xa_r8ml_scz_merge_vi(vis, i, nv2, zis, al_wrap((j + 1)), nz, ld_h, st_h, rmap, vt, taken, cons(zi, acc))
     else:
         return xa_air_list_to_vec(reverse(cons(st_h, cons(ld_h, acc))))
 
@@ -3493,14 +3518,15 @@ def xa_r8ml_rounds(fn, tag: int, rem: int, chg):
         blocks = xa_air_fn_blocks(fn)
         nb = al_len(blocks)
         sc = xa_r8ml_scan_blks(blocks, 0, nb, {}, {})
-        nf = xa_r8ml_scan_round(fn, 0, tag, head(sc), tail(sc))
+        tag1 = xa_r8ml_pick_tag(tag, xa_air_fn_valtbl(fn), xa_air_fn_blkidx(fn))
+        nf = xa_r8ml_scan_round(fn, 0, tag1, head(sc), tail(sc))
         if (nf is None):
             if al_truthy(chg):
                 return xa_air_opt_l_fn_core(xa_air_opt_dce_fn(xa_r8ml_sched_copy_zero(fn)))
             else:
                 return fn
         else:
-            return xa_r8ml_rounds(nf, al_wrap((tag + 1)), al_wrap((rem - 1)), True)
+            return xa_r8ml_rounds(nf, al_wrap((tag1 + 1)), al_wrap((rem - 1)), True)
 
 # True when no instruction result in `insts[i..n)` is referenced outside `skip` blocks.
 # local
@@ -4154,13 +4180,17 @@ def xa_r8se_uses_insts(insts: list[Any], i: int, n: int, vn, c: int):
         return xa_r8se_uses_insts(insts, al_wrap((i + 1)), n, vn, xa_r8se_cnt_ops(xa_air_inst_args(al_vec_ref(insts, i)), vn, c))
 
 # Prepend freshly-renamed copies of `(i-shr i-and)` into exclusive single-pred child `ub`, rewrite uses, and mark `cold`.
+# Returns `(list blocks1 next-tag taken1)` with SSA names proven absent from `vt` and `taken`.
 # local
-def xa_r8se_splice_into(blocks: list[Any], ub: int, i_shr, i_and, shr_nm, and_nm, tag):
+def xa_r8se_splice_into(blocks: list[Any], ub: int, i_shr, i_and, shr_nm, and_nm, tag: int, vt, taken):
     blk = al_vec_ref(blocks, ub)
     iv = xa_air_blk_insts(blk)
     tm = xa_air_blk_term(blk)
-    ns = (shr_nm + ("_sk" + str(tag)))
-    na = (and_nm + ("_sk" + str(tag)))
+    fs = xa_r8_fresh_var((shr_nm + "_sk"), tag, vt, taken)
+    ns = nth(0, fs)
+    fa = xa_r8_fresh_var((and_nm + "_sk"), tag, vt, nth(2, fs))
+    na = nth(0, fa)
+    nt = (nth(1, fs) if (nth(1, fs) > nth(1, fa)) else nth(1, fa))
     i1 = xa_air_mk_inst([[ns, "i64"]], "l.shr", xa_air_inst_args(i_shr), None, None, None)
     i2 = xa_air_mk_inst(
         [[na, "i64"]],
@@ -4175,11 +4205,15 @@ def xa_r8se_splice_into(blocks: list[Any], ub: int, i_shr, i_and, shr_nm, and_nm
     ntm = (None if (tm is None) else xa_air_opt_subst_term(tm, sm))
     at = xa_air_blk_attrs(blk)
     nat = (at if al_truthy(xa_air_v_has_attr_p(at, "cold")) else cons("cold", at))
-    return vec_set(
-        blocks,
-        ub,
-        xa_air_mk_blk(xa_air_blk_id(blk), xa_air_blk_name(blk), xa_air_blk_params(blk), niv, ntm, nat)
-    )
+    return [
+        vec_set(
+            blocks,
+            ub,
+            xa_air_mk_blk(xa_air_blk_id(blk), xa_air_blk_name(blk), xa_air_blk_params(blk), niv, ntm, nat)
+        ),
+        nt,
+        nth(2, fa)
+    ]
 
 # Substitute `sm` across `insts[i..n)` onto reversed prefix `acc`.
 # local
@@ -4189,12 +4223,13 @@ def xa_r8se_rw_insts(insts: list[Any], i: int, n: int, sm, acc):
     else:
         return xa_r8se_rw_insts(insts, al_wrap((i + 1)), n, sm, cons(xa_air_opt_subst_inst(al_vec_ref(insts, i), sm), acc))
 
-# True when every block in `ubs` is a single-pred non-loop block distinct from `src-b` (and not a loop-header).
+# True when every block in `ubs` is a non-entry single-pred non-loop block distinct from `src-b`.
 # local
 def xa_r8se_ubs_ok_p(ubs, src_b: int, blocks: list[Any], pc_m):
     if (ubs is None):
         return True
-    elif (al_num_eq(head(ubs), src_b) or
+    elif ((head(ubs) <= 0) or
+        al_num_eq(head(ubs), src_b) or
         al_truthy((
             lambda b:
                 al_or(
@@ -4293,17 +4328,18 @@ def xa_r8se_scan(fn, blocks: list[Any], b: int, nb: int, pc_m, tag: int):
                             xa_air_blk_attrs(blk)
                         )
                     )
-                    b1 = xa_r8se_splice_all(ubs, b0, i0, i1, sn, an, tag)
-                    nfn = xa_air_opt_rebuild_fn(fn, b1)
-                    return xa_r8se_scan(nfn, xa_air_fn_blocks(nfn), al_wrap((b + 1)), nb, pc_m, al_wrap((tag + 2)))
+                    sr = xa_r8se_splice_all(ubs, b0, i0, i1, sn, an, tag, xa_air_fn_valtbl(fn), {})
+                    nfn = xa_air_opt_rebuild_fn(fn, nth(0, sr))
+                    return xa_r8se_scan(nfn, xa_air_fn_blocks(nfn), al_wrap((b + 1)), nb, pc_m, nth(1, sr))
 
-# Splice `(i0, i1)` into each target block in `ubs`.
+# Splice `(i0, i1)` into each target block in `ubs`; returns `(list blocks1 next-tag taken1)`.
 # local
-def xa_r8se_splice_all(ubs, blocks: list[Any], i0, i1, sn, an, tag: int):
+def xa_r8se_splice_all(ubs, blocks: list[Any], i0, i1, sn, an, tag: int, vt, taken):
     if (ubs is None):
-        return blocks
+        return [blocks, tag, taken]
     else:
-        return xa_r8se_splice_all(tail(ubs), xa_r8se_splice_into(blocks, head(ubs), i0, i1, sn, an, tag), i0, i1, sn, an, al_wrap((tag + 1)))
+        r = xa_r8se_splice_into(blocks, head(ubs), i0, i1, sn, an, tag, vt, taken)
+        return xa_r8se_splice_all(tail(ubs), nth(0, r), i0, i1, sn, an, nth(1, r), vt, nth(2, r))
 
 # General-purpose pass sinking unused leading bitfield extracts out of branch headers into exclusive cold children.
 def xa_air_opt_r8_sink_extract_fn(fn):
@@ -4524,7 +4560,7 @@ def xa_r8ic_match_arm(inc_blk, jref):
 
 # Scan blocks rewriting `(br cmp (blk-ref B_inc nil) (blk-ref B_join args-f))` into branchless `l.zext` + `l.add`.
 # local
-def xa_r8ic_scan(blocks, i: int, n: int, bidx, pc_m, drop_m, tag: int, acc, chg):
+def xa_r8ic_scan(blocks, i: int, n: int, bidx, pc_m, vt, drop_m, tag: int, taken, acc, chg):
     if (i >= n):
         if al_truthy(chg):
             return cons(xa_r8ic_prune(reverse(acc), drop_m, 0, None), True)
@@ -4535,7 +4571,7 @@ def xa_r8ic_scan(blocks, i: int, n: int, bidx, pc_m, drop_m, tag: int, acc, chg)
         bn = xa_air_blk_name(blk)
         tm = xa_air_blk_term(blk)
         if ((bn in drop_m) or (tm is None) or (not al_equal(str(xa_air_term_op(tm)), "br"))):
-            return xa_r8ic_scan(blocks, al_wrap((i + 1)), n, bidx, pc_m, drop_m, tag, cons(blk, acc), chg)
+            return xa_r8ic_scan(blocks, al_wrap((i + 1)), n, bidx, pc_m, vt, drop_m, tag, taken, cons(blk, acc), chg)
         else:
             tas = xa_air_term_args(tm)
             c_op = nth(0, tas)
@@ -4551,15 +4587,16 @@ def xa_r8ic_scan(blocks, i: int, n: int, bidx, pc_m, drop_m, tag: int, acc, chg)
                     (tnm in bidx))
                 else -1
             )
-            m = (xa_r8ic_match_arm(al_vec_ref(blocks, tid), fref) if (tid >= 0) else None)
+            m = (xa_r8ic_match_arm(al_vec_ref(blocks, tid), fref) if (tid > 0) else None)
             if (m is None):
-                return xa_r8ic_scan(blocks, al_wrap((i + 1)), n, bidx, pc_m, drop_m, tag, cons(blk, acc), chg)
+                return xa_r8ic_scan(blocks, al_wrap((i + 1)), n, bidx, pc_m, vt, drop_m, tag, taken, cons(blk, acc), chg)
             else:
                 v1 = nth(0, m)
                 v_op = nth(1, m)
                 args_t = nth(2, m)
-                vz = ("_r8ic_" + str(tag))
-                i_z = xa_air_mk_inst([[vz, "i64"]], "l.zext", [c_op], None, None, None)
+                fr = xa_r8_fresh_var("_r8ic_", tag, vt, taken)
+                vz = nth(0, fr)
+                i_z = xa_air_mk_inst([[vz, "i64"]], "l.zext", [[sym("imm-type"), "i64"], c_op], None, None, None)
                 i_a = xa_air_mk_inst([[v1, "i64"]], "l.add", [v_op, [sym("var"), vz]], None, None, None)
                 iv = xa_air_blk_insts(blk)
                 niv = xa_air_opt_licm_vec_append(iv, 0, al_len(iv), [i_z, i_a], None)
@@ -4570,7 +4607,7 @@ def xa_r8ic_scan(blocks, i: int, n: int, bidx, pc_m, drop_m, tag: int, acc, chg)
                     xa_air_term_attrs(tm)
                 )
                 nblk = xa_air_mk_blk(xa_air_blk_id(blk), bn, xa_air_blk_params(blk), niv, ntm, xa_air_blk_attrs(blk))
-                return xa_r8ic_scan(blocks, al_wrap((i + 1)), n, bidx, pc_m, map_put(drop_m, tnm, True), al_wrap((tag + 1)), cons(nblk, acc), True)
+                return xa_r8ic_scan(blocks, al_wrap((i + 1)), n, bidx, pc_m, vt, map_put(drop_m, tnm, True), nth(1, fr), nth(2, fr), cons(nblk, acc), True)
 
 # Drop eliminated `B_inc` blocks in `drop-m` and renumber block IDs sequentially.
 # local
@@ -4608,7 +4645,7 @@ def xa_air_opt_r8_ifconv_inc_fn(fn):
         return fn
     else:
         pc_m = tail(xa_r8ml_scan_blks(blocks, 0, nb, {}, {}))
-        r = xa_r8ic_scan(blocks, 0, nb, bidx, pc_m, {}, 0, None, None)
+        r = xa_r8ic_scan(blocks, 0, nb, bidx, pc_m, xa_air_fn_valtbl(fn), {}, 0, {}, None, None)
         if al_truthy(tail(r)):
             return xa_air_opt_rebuild_fn(fn, head(r))
         else:

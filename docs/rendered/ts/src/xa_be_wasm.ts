@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 249 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 252 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -37,6 +37,13 @@ function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_map_fold(fn: any, init: any, m: any): any { // unordered fold calling fn(acc, k, v) for each entry
+  if (typeof fn !== "function") throw new TypeError("map-fold: expected function");
+  if (!(m instanceof Map)) throw new TypeError("map-fold: expected map");
+  let acc = init;
+  for (const [k, v] of m.entries()) acc = fn(acc, k, v);
+  return acc;
 }
 function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
@@ -1487,18 +1494,18 @@ export function xaBeWasmFilterVals(names: unknown, valtbl: unknown, acc: unknown
   }
 }
 
-/** Remove a list of names from a set map. */
+/** Remove a list of names from a set map, short-circuiting empty maps in O(1). */
 export function xaBeWasmSetDelList(names: unknown, m: unknown): unknown {
-  if ((names === null)) {
+  if (((names === null) || (al_len(m) === 0n))) {
     return m;
   } else {
     return xaBeWasmSetDelList(tail(names), mapDel(m, head(names)));
   }
 }
 
-/** Union of set maps b into a. */
+/** Union of set maps `a` and `b` in O(min(|a|, |b|)), returning immediately on empty or `eq` sets. */
 export function xaBeWasmSetUnion(a: unknown, b: unknown): unknown {
-  return xaObjX64StrSet(mapKeys(b), a);
+  return xaBeWasmSetUnionFast(a, b);
 }
 
 /** Names of an instruction's destinations. */
@@ -1617,9 +1624,9 @@ export function xaBeWasmLiveSweep(infos: unknown, livein: unknown, i: unknown, c
   } else {
     const inf = (infos.get(i) ?? null);
     const out = xaBeWasmLiveOut(nth(0n, inf), livein, new Map());
-    const in_ = xaBeWasmSetUnion(nth(1n, inf), xaBeWasmSetDelList(mapKeys(nth(2n, inf)), out));
+    const in_ = xaBeWasmSetUnion(nth(1n, inf), xaBeWasmSetDiff(out, nth(2n, inf)));
     const old = xaBeWasmSetOf(livein, i);
-    const same = al_bool((al_len(mapKeys(in_)) === al_len(mapKeys(old))));
+    const same = al_bool((al_len(in_) === al_len(old)));
     if (al_truthy(same)) {
       return xaBeWasmLiveSweep(infos, livein, al_wrap((i - 1n)), changed);
     } else {
@@ -1942,7 +1949,7 @@ export function xaBeWasmSsyncMeet(ps: unknown, outs: unknown, found: unknown, ac
   } else if ((!al_truthy(found))) {
     return xaBeWasmSsyncMeet(tail(ps), outs, true, head((outs.get(head(ps)) ?? null)));
   } else {
-    return xaBeWasmSsyncMeet(tail(ps), outs, true, xaBeWasmSsyncInter(mapKeys(acc), head((outs.get(head(ps)) ?? null)), new Map()));
+    return xaBeWasmSsyncMeet(tail(ps), outs, true, xaBeWasmSsyncMeetPair(acc, head((outs.get(head(ps)) ?? null))));
   }
 }
 
@@ -4512,6 +4519,74 @@ export function xaBeWasmGlobals(memlim: unknown, ffiBase: unknown, ffiLimit: unk
     );
   } else {
     return g1;
+  }
+}
+
+/** Set difference `out \ kill` in O(min(|out|, |kill|)) via unordered `map-fold`, short-circuiting empty maps in O(1). */
+// local
+function xaBeWasmSetDiff(out: unknown, kill: unknown): unknown {
+  const no = al_len(out);
+  const nk = al_len(kill);
+  if (((no === 0n) || (nk === 0n))) {
+    return out;
+  } else if ((no <= nk)) {
+    return al_map_fold(((acc, k, _v) => {
+      if (kill.has(k)) {
+        return acc;
+      } else {
+        return mapPut(acc, k, true);
+      }
+    }), new Map(), out);
+  } else {
+    return al_map_fold(((acc, k, _v) => {
+      return mapDel(acc, k);
+    }), out, kill);
+  }
+}
+
+/** Union of set maps `a` and `b` in O(min(|a|, |b|)) via unordered `map-fold`, returning immediately on empty or `eq` sets. */
+// local
+function xaBeWasmSetUnionFast(a: unknown, b: unknown): unknown {
+  if (al_eq(a, b)) {
+    return a;
+  } else if ((al_len(a) === 0n)) {
+    return b;
+  } else if ((al_len(b) === 0n)) {
+    return a;
+  } else if ((al_len(a) < al_len(b))) {
+    return al_map_fold(((acc, k, _v) => {
+      return mapPut(acc, k, true);
+    }), b, a);
+  } else {
+    return al_map_fold(((acc, k, _v) => {
+      return mapPut(acc, k, true);
+    }), a, b);
+  }
+}
+
+/** Intersect two sync sets `acc` and `p` in O(min(|acc|, |p|)) via unordered `map-fold`, short-circuiting `eq` or empty maps in O(1). */
+// local
+function xaBeWasmSsyncMeetPair(acc: unknown, p: unknown): unknown {
+  if ((al_eq(acc, p) || (al_len(acc) === 0n))) {
+    return acc;
+  } else if ((al_len(p) === 0n)) {
+    return p;
+  } else if ((al_len(acc) <= al_len(p))) {
+    return al_map_fold(((m, k, _v) => {
+      if (((p.get(k) ?? null) === null)) {
+        return m;
+      } else {
+        return mapPut(m, k, true);
+      }
+    }), new Map(), acc);
+  } else {
+    return al_map_fold(((m, k, _v) => {
+      if (((acc.get(k) ?? null) === null)) {
+        return m;
+      } else {
+        return mapPut(m, k, true);
+      }
+    }), new Map(), p);
   }
 }
 

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 38 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 39 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -398,9 +398,11 @@ def xa_obj_leaf_twin_bytes_p(b):
         )
     )
 
-# Manifest text of bundle b: `(alien-leaf-manifest 1 (locals ...) (globals ...) (exts ...) (trelocs ...))`, each
-# symbol `("name" sec off kind)` and each relocation `(off kind skind "name" addend)`.
+# Manifest text of bundle b: `(alien-leaf-manifest 1 (locals ...) (globals ...) (exts ...) (trelocs ...) [(pad-ends ...)])`,
+# each symbol `("name" sec off kind)`, each relocation `(off kind skind "name" addend)`, and each compiler-proven
+# dead inter-function `(align16-pad)` entry `(entry_off pad_bytes)` sorted by `entry_off` (omitted when empty).
 def xa_obj_leaf_manifest(b):
+    pe = xa_obj_b_pad_ends(b)
     return bytes_concat(
         [
             "(alien-leaf-manifest 1\n (locals",
@@ -411,9 +413,21 @@ def xa_obj_leaf_manifest(b):
             xa_obj_leaf_mf_strs(xa_obj_b_exts(b), None),
             ")\n (trelocs",
             xa_obj_leaf_mf_rels(xa_obj_b_trelocs(b), None),
-            "))\n"
+            ")",
+            (
+                ""
+                if ((pe is None) or al_num_eq(al_len(pe), 0))
+                else ("\n (pad-ends" + xa_obj_leaf_mf_pads(xa_macho_sort_ints_asc(map_keys(pe)), pe, None) + ")")
+            ),
+            ")\n"
         ]
     )
+
+def xa_obj_leaf_mf_pads(ks, pe, acc):
+    if (ks is None):
+        return bytes_concat(reverse(acc))
+    else:
+        return xa_obj_leaf_mf_pads(tail(ks), pe, cons(("\n  (" + str(head(ks)) + " " + str(pe.get(head(ks))) + ")"), acc))
 
 def xa_obj_leaf_mf_q(s):
     return ("\"" + str(s) + "\"")

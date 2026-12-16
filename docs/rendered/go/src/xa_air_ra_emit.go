@@ -152,6 +152,13 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
+func alMapFold[A any, K comparable, V any](fn func(A, K, V) A, init A, m map[K]V) A {
+	acc := init
+	for k, v := range m {
+		acc = fn(acc, k, v)
+	}
+	return acc
+}
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -1585,57 +1592,42 @@ func xaAirRaChkPlanHasP(ents any, loc any, rk any) any {
 	}
 }
 
-// Checks the vregs live across one checker-visited instruction (independent of the interval builder): across a call
-// or safepoint they need a location legal there (R1/R2 rules with both crossing flags set); across a cold safepoint a
-// caller-saved register must be saved by the plan (never a SIMD value); and no clobbered register may hold them.
-func xaAirRaChkPreciseVids(vids any, defs any, spP any, callP any, cspP any, clobs any, ents any, locMap any, vrepM any, target any, countedP any, ipos any, errs any) any {
-	if (vids == nil) {
+// Checks the vregs live across one checker-visited instruction via unordered `map-fold` (zero `map-keys` sort):
+// across a call or safepoint they need a location legal there (R1/R2 rules with both crossing flags set); across a
+// cold safepoint a caller-saved register must be saved by the plan (never a SIMD value); and no clobbered register
+// may hold them.
+func xaAirRaChkPreciseVids(live any, defs any, spP any, callP any, cspP any, clobs any, ents any, locMap any, vrepM any, target any, countedP any, ipos any, errs any) any {
+	if ((live == nil) || (alLen(live) == 0)) {
 		return errs
 	} else {
-		vid := alHead(vids)
-		loc := alGet(locMap, vid)
-		rk := xaAirRaRepKind(alGet(vrepM, vid))
-		csaveP := alAnd(
-			cspP,
-			func() any {
-				return alAnd(
-					stringp(loc),
-					func() any {
-						return alOr(xaAirRaTgtIsScratchP(target, loc), func() any { return xaAirRaTgtIsFpP(target, loc) })
-					},
-				)
-			},
-		)
-		errs1 := func() any {
+		return alMapFold(func(es any, vid any, _v any) any {
+			loc := alGet(locMap, vid)
+			rk := xaAirRaRepKind(alGet(vrepM, vid))
+			csaveP := alAnd(
+				cspP,
+				func() any {
+					return alAnd(
+						stringp(loc),
+						func() any {
+							return alOr(xaAirRaTgtIsScratchP(target, loc), func() any { return xaAirRaTgtIsFpP(target, loc) })
+						},
+					)
+				},
+			)
 			if ((loc == nil) || alHas(defs, vid)) {
-				return errs
+				return es
 			} else if ((alTruthy(spP) || alTruthy(callP) || (alTruthy(cspP) && (!alTruthy(csaveP)))) &&
 				(!(alTruthy(xaAirRaChkLocAllowedP(rk, alOr(spP, func() any { return cspP }), callP, countedP, loc, target))))) {
-				return alCons(alCat("live-across violation on vreg ", alCat(alStr(vid), alCat(" loc=", alCat(formatSexp(loc), alCat(" at pos ", alStr(ipos)))))), errs)
+				return alCons(alCat("live-across violation on vreg ", alCat(alStr(vid), alCat(" loc=", alCat(formatSexp(loc), alCat(" at pos ", alStr(ipos)))))), es)
 			} else if (stringp(loc) && alTruthy(xaAirRaInListP(loc, clobs))) {
-				return alCons(alCat("live-across clobber of vreg ", alCat(alStr(vid), alCat(" reg=", alCat(loc, alCat(" at pos ", alStr(ipos)))))), errs)
+				return alCons(alCat("live-across clobber of vreg ", alCat(alStr(vid), alCat(" reg=", alCat(loc, alCat(" at pos ", alStr(ipos)))))), es)
 			} else if (alTruthy(csaveP) &&
 				(alEq(rk, alSym("simd")) || (!(alTruthy(xaAirRaChkPlanHasP(ents, loc, rk)))))) {
-				return alCons(alCat("cold-safepoint save missing for vreg ", alCat(alStr(vid), alCat(" reg=", alCat(loc, alCat(" at pos ", alStr(ipos)))))), errs)
+				return alCons(alCat("cold-safepoint save missing for vreg ", alCat(alStr(vid), alCat(" reg=", alCat(loc, alCat(" at pos ", alStr(ipos)))))), es)
 			} else {
-				return errs
+				return es
 			}
-		}()
-		return xaAirRaChkPreciseVids(
-			alTail(vids),
-			defs,
-			spP,
-			callP,
-			cspP,
-			clobs,
-			ents,
-			locMap,
-			vrepM,
-			target,
-			countedP,
-			ipos,
-			errs1,
-		)
+		}, errs, live)
 	}
 }
 
@@ -1985,20 +1977,20 @@ func xaAirRaChkParamInterf(params any, live any, occ any, locMap any, ccm any, s
 }
 
 // Reports locations holding two live vregs (pure copies of one value) across a call, safepoint, cold safepoint or
-// clobbering instruction, where save plans, scrubs and GC root updates assume one vreg per location.
-func xaAirRaChkColoc(vids any, live any, occ any, locMap any, ipos any, errs any) any {
-	if (vids == nil) {
+// clobbering instruction via unordered `map-fold` (zero `map-keys` sort), where save plans, scrubs and GC root
+// updates assume one vreg per location.
+func xaAirRaChkColoc(live any, liveAfter any, occ any, locMap any, ipos any, errs any) any {
+	if ((live == nil) || (alLen(live) == 0)) {
 		return errs
 	} else {
-		loc := alGet(locMap, alHead(vids))
-		return xaAirRaChkColoc(
-			alTail(vids),
-			live,
-			occ,
-			locMap,
-			ipos,
-			func() any { if ((!(loc == nil)) && (xaAirRaChkLiveCount(alGet(occ, loc), live, 0) > 1)) { return alCons(alCat("interference: co-located copies live across pos ", alCat(alStr(ipos), alCat(" in ", formatSexp(loc)))), errs) }; return errs }(),
-		)
+		return alMapFold(func(es any, vid any, _v any) any {
+			loc := alGet(locMap, vid)
+			if ((!(loc == nil)) && (xaAirRaChkLiveCount(alGet(occ, loc), liveAfter, 0) > 1)) {
+				return alCons(alCat("interference: co-located copies live across pos ", alCat(alStr(ipos), alCat(" in ", formatSexp(loc)))), es)
+			} else {
+				return es
+			}
+		}, errs, live)
 	}
 }
 
@@ -2036,20 +2028,19 @@ func xaAirRaChkPlanEnts(ents any, dset any, live any, occ any, vrepM any, seen a
 	}
 }
 
-// Locations of the `val` vregs among `vids` that are not defined by the instruction (live across an arena exit).
-func xaAirRaChkAeLiveLocs(vids any, dset any, locMap any, vrepM any, m any) any {
-	if (vids == nil) {
-		return m
+// Collects live `val` locations directly from `live` map via O(K) unordered `map-fold` (zero `map-keys` sort).
+func xaAirRaChkAeLiveLocsMap(live any, dset any, locMap any, vrepM any) any {
+	if ((live == nil) || (alLen(live) == 0)) {
+		return map[any]any{}
 	} else {
-		v := alHead(vids)
-		loc := alGet(locMap, v)
-		return xaAirRaChkAeLiveLocs(
-			alTail(vids),
-			dset,
-			locMap,
-			vrepM,
-			func() any { if ((!(loc == nil)) && (!(alHas(dset, v))) && alEq(xaAirRaRepKind(alGet(vrepM, v)), alSym("val"))) { return alPut(m, loc, true) }; return m }(),
-		)
+		return alMapFold(func(m any, v any, _val any) any {
+			loc := alGet(locMap, v)
+			if ((!(loc == nil)) && (!(alHas(dset, v))) && alEq(xaAirRaRepKind(alGet(vrepM, v)), alSym("val"))) {
+				return alPut(m, loc, true)
+			} else {
+				return m
+			}
+		}, map[any]any{}, live)
 	}
 }
 
@@ -2074,6 +2065,7 @@ func xaAirRaChkPreciseInsts(minsts any, i any, blkStart any, live any, occ any, 
 		defs := alVecRef(mi, 2)
 		uses := alVecRef(mi, 1)
 		dset := xaAirRaOpndsAddDefs(defs, map[any]any{})
+		live1 := xaAirRaChkLiveKill(defs, live)
 		specialP := alOr(
 			(!(clobs == nil)),
 			func() any {
@@ -2091,7 +2083,7 @@ func xaAirRaChkPreciseInsts(minsts any, i any, blkStart any, live any, occ any, 
 				return errs
 			} else {
 				return xaAirRaChkPreciseVids(
-					mapKeys(live),
+					live,
 					dset,
 					spP,
 					callP,
@@ -2107,7 +2099,7 @@ func xaAirRaChkPreciseInsts(minsts any, i any, blkStart any, live any, occ any, 
 				)
 			}
 		}()
-		errs1 := func() any { if (!alTruthy(colocP)) { return errs1a }; return xaAirRaChkColoc(mapKeys(live), xaAirRaChkLiveKill(defs, live), occ, locMap, ipos, errs1a) }()
+		errs1 := func() any { if (!alTruthy(colocP)) { return errs1a }; return xaAirRaChkColoc(live, live1, occ, locMap, ipos, errs1a) }()
 		errs2 := func() any {
 			__th_1 := errs1
 			__th_2 := xaAirRaChkDefInterf(defs, dset, live, occ, locMap, ccm, map[any]any{}, ipos, __th_1)
@@ -2130,12 +2122,11 @@ func xaAirRaChkPreciseInsts(minsts any, i any, blkStart any, live any, occ any, 
 							vrepM,
 						)
 					} else {
-						return xaAirRaChkAeLiveLocs(mapKeys(live), dset, locMap, vrepM, map[any]any{})
+						return xaAirRaChkAeLiveLocsMap(live, dset, locMap, vrepM)
 					}
 				}())
 			}
 		}()
-		live1 := xaAirRaChkLiveKill(defs, live)
 		live2 := xaAirRaOpndsAddDefs(uses, live1)
 		og := xaAirRaChkOccGen(
 			xaAirRaLivOpndsVids(uses, nil),

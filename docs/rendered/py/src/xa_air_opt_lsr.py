@@ -372,14 +372,14 @@ def xa_air_opt_loop_lsr_ud_map(rbids, blocks, acc):
         )
         return xa_air_opt_loop_lsr_ud_map(tail(rbids), blocks, map_put(acc, b, cons(u2, tail(ud))))
 
-# Unions `lin[s] \ defs` for every successor `s` in `ss` into `acc`.
+# Unions `lin[s] \ defs` for every successor `s` in `ss` into `acc` via unordered `map-fold` (zero `map-keys` sort).
 # local
 def xa_air_opt_loop_lsr_succs_in(ss, lin, defs, acc):
     if (ss is None):
         return acc
     else:
         li = lin.get(head(ss))
-        return xa_air_opt_loop_lsr_succs_in(tail(ss), lin, defs, (acc if (li is None) else xa_air_opt_licm_lv_union(map_keys(li), li, defs, acc)))
+        return xa_air_opt_loop_lsr_succs_in(tail(ss), lin, defs, (acc if (li is None) else xa_air_opt_licm_lv_fold_diff(li, defs, acc)))
 
 # One backward CFG liveness pass over `rbids`: `lin[b] = uses[b] U ((U_{s in succs[b]} lin[s]) \ defs[b])`.
 # local

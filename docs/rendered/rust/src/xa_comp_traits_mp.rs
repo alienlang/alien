@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 229 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 231 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3007,17 +3007,28 @@ pub fn xa_trmp_iface_inh_methods(ms: Val, tlow: Val, comp: Val, pimpl: Val, ctx:
     }
 }
 
-/// Appends `(name helper)` for each defaulted method name the method list lacks.
-pub fn xa_trmp_inh_loop(dfs: Val, ms: Val, tlow: Val, comp: Val, acc: Val) -> Val {
+/// Collects `(name helper)` for each defaulted method the method list lacks in reverse, appending once in O(N).
+// local
+fn xa_trmp_inh_loop_rev(dfs: Val, ms: Val, tlow: Val, comp: Val, add_rev: Val) -> Val {
     if pairp(dfs).is_none() {
-        acc
+        add_rev
     } else if al_truthy(&(xa_trmp_ms_has_p(xa_tr_base_name(head(dfs)), ms))) {
-        xa_trmp_inh_loop(tail(dfs), ms, tlow, comp, acc)
+        xa_trmp_inh_loop_rev(tail(dfs), ms, tlow, comp, add_rev)
     } else {
-        xa_trmp_inh_loop(tail(dfs), ms, tlow, comp, xa_append_fast(
-            acc,
-            vec![vec![xa_tr_base_name(head(dfs)), xa_tr_impl_name_c(tlow, comp, xa_tr_base_name(head(dfs)))]]
+        xa_trmp_inh_loop_rev(tail(dfs), ms, tlow, comp, cons(
+            vec![xa_tr_base_name(head(dfs)), xa_tr_impl_name_c(tlow, comp, xa_tr_base_name(head(dfs)))],
+            add_rev
         ))
+    }
+}
+
+/// Appends `(name helper)` for each defaulted method name the method list lacks in O(N).
+pub fn xa_trmp_inh_loop(dfs: Val, ms: Val, tlow: Val, comp: Val, acc: Val) -> Val {
+    let add_rev = xa_trmp_inh_loop_rev(dfs, ms, tlow, comp, None);
+    if add_rev.is_none() {
+        acc
+    } else {
+        xa_append_fast(acc, reverse(add_rev))
     }
 }
 
@@ -3039,10 +3050,11 @@ pub fn xa_trmp_iface_add_inherited(forms: Val, defs: Val) -> Val {
     xa_trmp_inh_defs(forms, forms, defs)
 }
 
-/// Walk of `xa-trmp-iface-add-inherited`.
-pub fn xa_trmp_inh_defs(fs: Val, forms: Val, acc: Val) -> Val {
+/// Linear O(N) collector for `xa-trmp-inh-defs` accumulating inherited stubs in reverse before one append.
+// local
+fn xa_trmp_inh_defs_rev(fs: Val, forms: Val, add_rev: Val) -> Val {
     if pairp(fs).is_none() {
-        acc
+        add_rev
     } else {
         let f = head(fs);
         let ok = if al_truthy(&(xa_trm_impl_form_p(f))) {
@@ -3060,7 +3072,17 @@ pub fn xa_trmp_inh_defs(fs: Val, forms: Val, acc: Val) -> Val {
         } else {
             None
         };
-        xa_trmp_inh_defs(tail(fs), forms, (if tf.is_none() { acc } else { xa_append_fast(acc, xa_trmp_inh_stubs(f, h, tf)) }))
+        xa_trmp_inh_defs_rev(tail(fs), forms, (if tf.is_none() { add_rev } else { xa_rev_prepend(xa_trmp_inh_stubs(f, h, tf), add_rev) }))
+    }
+}
+
+/// Walk of `xa-trmp-iface-add-inherited` (O(N), zero quadratic copying of `acc`).
+pub fn xa_trmp_inh_defs(fs: Val, forms: Val, acc: Val) -> Val {
+    let add_rev = xa_trmp_inh_defs_rev(fs, forms, None);
+    if add_rev.is_none() {
+        acc
+    } else {
+        xa_append_fast(acc, reverse(add_rev))
     }
 }
 

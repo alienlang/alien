@@ -2776,12 +2776,14 @@
     ((xa-air-h2l-bce-mem-p (car as) bs) (xa-air-wproof-atoms-sub-p (cdr as) bs))
     (t nil)))
 
-;; `acc` with every atom of `as` it lacks appended.
-(def xa-air-wproof-atoms-union (acc as)
+;; `acc` with every atom of `as` it lacks appended once in expected O(|acc| + |as|) using a seen-map (order preserved).
+(def- xa-air-wproof-atoms-union-rev (acc seed as seen add-rev)
   (cond
-    ((null as) acc)
-    ((xa-air-h2l-bce-mem-p (car as) acc) (xa-air-wproof-atoms-union acc (cdr as)))
-    (t (xa-air-wproof-atoms-union (xa-append-fast acc (list (car as))) (cdr as)))))
+    ((not (null seed)) (xa-air-wproof-atoms-union-rev acc (cdr seed) as (put seen (car seed) t) add-rev))
+    ((null as) (if (null add-rev) acc (xa-append-fast acc (reverse add-rev))))
+    ((has seen (car as)) (xa-air-wproof-atoms-union-rev acc nil (cdr as) seen add-rev))
+    (t (xa-air-wproof-atoms-union-rev acc nil (cdr as) (put seen (car as) t) (cons (car as) add-rev)))))
+(def xa-air-wproof-atoms-union (acc as) (if (null as) acc (xa-air-wproof-atoms-union-rev acc acc as (map) nil)))
 
 ;; Atoms of branch condition `c-op` on root `r` when true (AIR-H and AIR-L guards: `h.is` kinds, the tag, header subtag
 ;; and size tests, the vector count, a slot word against a struct symbol); nil otherwise. `h.is (kind vec)` also admits

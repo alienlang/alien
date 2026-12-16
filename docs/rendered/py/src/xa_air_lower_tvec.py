@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 281 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 282 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4254,14 +4254,26 @@ def xa_air_wproof_atoms_sub_p(as_, bs):
     else:
         return None
 
-# `acc` with every atom of `as` it lacks appended.
+# `acc` with every atom of `as` it lacks appended once in expected O(|acc| + |as|) using a seen-map (order preserved).
+# local
+def xa_air_wproof_atoms_union_rev(acc, seed, as_, seen, add_rev):
+    if (not (seed is None)):
+        return xa_air_wproof_atoms_union_rev(acc, tail(seed), as_, map_put(seen, head(seed), True), add_rev)
+    elif (as_ is None):
+        if (add_rev is None):
+            return acc
+        else:
+            return xa_append_fast(acc, reverse(add_rev))
+    elif (head(as_) in seen):
+        return xa_air_wproof_atoms_union_rev(acc, None, tail(as_), seen, add_rev)
+    else:
+        return xa_air_wproof_atoms_union_rev(acc, None, tail(as_), map_put(seen, head(as_), True), cons(head(as_), add_rev))
+
 def xa_air_wproof_atoms_union(acc, as_):
     if (as_ is None):
         return acc
-    elif al_truthy(xa_air_h2l_bce_mem_p(head(as_), acc)):
-        return xa_air_wproof_atoms_union(acc, tail(as_))
     else:
-        return xa_air_wproof_atoms_union(xa_append_fast(acc, [head(as_)]), tail(as_))
+        return xa_air_wproof_atoms_union_rev(acc, acc, as_, {}, None)
 
 # Atoms of branch condition `c-op` on root `r` when true (AIR-H and AIR-L guards: `h.is` kinds, the tag, header subtag
 # and size tests, the vector count, a slot word against a struct symbol); nil otherwise. `h.is (kind vec)` also admits

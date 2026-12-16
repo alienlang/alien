@@ -2699,7 +2699,7 @@ xa_dwl_clip_outer(Done, Nm, InnerS, InnerE, Acc) ->
 %% any overlapping earlier binding of the same name while preserving disjoint sibling-branch bindings.
 xa_dwl_resolve_shadows(Raws, Seen, Done) ->
     case (Raws =:= nil orelse Raws =:= []) of
-        true -> Done;
+        true -> lists:reverse(Done);
         false ->
             It = al_car(Raws),
             Nm = al_at(It, 0),
@@ -2716,8 +2716,8 @@ xa_dwl_resolve_shadows(Raws, Seen, Done) ->
                         al_at(It, 6),
                         true
                     ]),
-                    xa_dwl_resolve_shadows(al_cdr(Raws), Seen, (Done1 ++ [Nit]));
-                false -> xa_dwl_resolve_shadows(al_cdr(Raws), al_put(Seen, Nm, true), (Done ++ [It]))
+                    xa_dwl_resolve_shadows(al_cdr(Raws), Seen, al_cons(Nit, Done1));
+                false -> xa_dwl_resolve_shadows(al_cdr(Raws), al_put(Seen, Nm, true), al_cons(It, Done))
             end
     end.
 

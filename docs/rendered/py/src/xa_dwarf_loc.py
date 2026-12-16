@@ -2063,7 +2063,7 @@ def xa_dwl_clip_outer(done, nm, inner_s, inner_e, acc):
 # any overlapping earlier binding of the same name while preserving disjoint sibling-branch bindings.
 def xa_dwl_resolve_shadows(raws, seen, done):
     if (raws is None):
-        return done
+        return reverse(done)
     else:
         it = head(raws)
         nm = al_at(it, 0)
@@ -2079,9 +2079,9 @@ def xa_dwl_resolve_shadows(raws, seen, done):
                 al_at(it, 6),
                 True
             ]
-            return xa_dwl_resolve_shadows(tail(raws), seen, append(done1, [nit]))
+            return xa_dwl_resolve_shadows(tail(raws), seen, cons(nit, done1))
         else:
-            return xa_dwl_resolve_shadows(tail(raws), map_put(seen, nm, True), append(done, [it]))
+            return xa_dwl_resolve_shadows(tail(raws), map_put(seen, nm, True), cons(it, done))
 
 # Emit `.debug_loc` entries for shadow-resolved local records, producing
 # `#(nm file line vty loc-off expr-or-nil block-p saddr eaddr)`: `(entries pos loc rels)`.

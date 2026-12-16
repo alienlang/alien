@@ -3487,6 +3487,7 @@ function xaFfiCstrVerifyOne(fn: unknown, bsMask: unknown, strMask: unknown, fixM
   if ((al_eq(sm, sym("fail")) ||
     al_eq(bsm, sym("fail")) ||
     al_eq(fmLocal, sym("fail")) ||
+    (nth(8n, st) === null) ||
     (!(al_truthy(xaBeX64LeafAllFixP(nth(5n, st), sm)))))) {
     return sym("fail");
   } else {

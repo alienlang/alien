@@ -2741,16 +2741,16 @@ fun xaDwlClipOuter(done: Any?, nm: Any?, innerS: Any?, innerE: Any?, acc: Any?):
 // any overlapping earlier binding of the same name while preserving disjoint sibling-branch bindings.
 fun xaDwlResolveShadows(raws: Any?, seen: Any?, done: Any?): Any? {
     if (raws == null) {
-        return done
+        return reverse(done)
     } else {
         val it = raws.first
         val nm = it[0]
         if (seen.containsKey(nm)) {
             val done1 = xaDwlClipOuter(done, nm, it[4], it[5], null)
             val nit = listOf(it[0], it[1], it[2], it[3], it[4], it[5], it[6], true)
-            return xaDwlResolveShadows(raws.second, seen, append(done1, listOf(nit)))
+            return xaDwlResolveShadows(raws.second, seen, Pair(nit, done1))
         } else {
-            return xaDwlResolveShadows(raws.second, (seen + (nm to true)), append(done, listOf(it)))
+            return xaDwlResolveShadows(raws.second, (seen + (nm to true)), Pair(it, done))
         }
     }
 }

@@ -2427,16 +2427,16 @@ pub fn xa_air_ra_rpo_dfs_loop(stk: Val, blks: Val, cold_v: Val, heads: Val, nblk
     }
 }
 
-/// Appends RPO traversals of any unreachable blocks after reachable blocks so every block gets a linear span.
-pub fn xa_air_ra_rpo_unreached_loop(i: Val, nblks: Val, blks: Val, cold_v: Val, heads: Val, vis: Val, acc: Val) -> Val {
+/// Appends RPO traversals of any unreachable blocks onto reversed accumulator `acc-rev`, returning linear-time order.
+pub fn xa_air_ra_rpo_unreached_loop(i: Val, nblks: Val, blks: Val, cold_v: Val, heads: Val, vis: Val, acc_rev: Val) -> Val {
     if (i >= nblks) {
-        acc
+        reverse(acc_rev)
     } else if (!(al_truthy(&(xa_air_ra_bset_has(vis, i))))) {
         let ssuccs = xa_air_ra_rpo_order_succs(i, blks, cold_v, heads, nblks);
         let res = xa_air_ra_rpo_dfs_loop(vec![cons(i, ssuccs)], blks, cold_v, heads, nblks, xa_air_ra_bset_add(vis, i), None);
-        xa_air_ra_rpo_unreached_loop(al_wrap((i + 1)), nblks, blks, cold_v, heads, head(res), xa_append_fast(acc, tail(res)))
+        xa_air_ra_rpo_unreached_loop(al_wrap((i + 1)), nblks, blks, cold_v, heads, head(res), xa_rev_prepend(tail(res), acc_rev))
     } else {
-        xa_air_ra_rpo_unreached_loop(al_wrap((i + 1)), nblks, blks, cold_v, heads, vis, acc)
+        xa_air_ra_rpo_unreached_loop(al_wrap((i + 1)), nblks, blks, cold_v, heads, vis, acc_rev)
     }
 }
 
@@ -2483,15 +2483,14 @@ fn xa_air_ra_rpo_heads_loop_u(stk: Val, blks: Val, nblks: Val, vis: Vec<i64>, on
 }
 
 /// xa-air-ra-rpo-dfs-loop then xa-air-ra-rpo-unreached-loop over an in-place visited set `vis` (more than 60 blocks):
-/// a finished traversal `rpo` is appended to `acc`, then the next unvisited block from `i` on starts another; returns
-/// the whole order.
+/// each finished traversal `rpo` is rev-prepended onto `acc-rev`, then reversed once at the end in strictly O(B) time.
 // local
 // !unique: vis: !i64-vec
-fn xa_air_ra_rpo_dfs_all_u(stk: Val, i: Val, blks: Val, cold_v: Val, heads: Val, nblks: Val, vis: Vec<i64>, rpo: Val, acc: Val) -> Val {
+fn xa_air_ra_rpo_dfs_all_u(stk: Val, i: Val, blks: Val, cold_v: Val, heads: Val, nblks: Val, vis: Vec<i64>, rpo: Val, acc_rev: Val) -> Val {
     if stk.is_none() {
-        let acc1 = (if rpo.is_none() { acc } else { xa_append_fast(acc, rpo) });
+        let acc1 = (if rpo.is_none() { acc_rev } else { xa_rev_prepend(rpo, acc_rev) });
         if (i >= nblks) {
-            acc1
+            reverse(acc1)
         } else if ((al_vec_ref(vis, (i >> 5)) & al_wrap((1 << ((i & 31) & 63)))) == 0) {
             xa_air_ra_rpo_dfs_all_u(vec![cons(i, xa_air_ra_rpo_order_succs(i, blks, cold_v, heads, nblks))], al_wrap((i + 1)), blks, cold_v, heads, nblks, i64_vec_set(vis, (i >> 5), (al_vec_ref(vis, (i >> 5)) | al_wrap((1 << ((i & 31) & 63))))), None, acc1)
         } else {
@@ -2503,16 +2502,16 @@ fn xa_air_ra_rpo_dfs_all_u(stk: Val, i: Val, blks: Val, cold_v: Val, heads: Val,
         let bid = head(top);
         let rem_succs = tail(top);
         if rem_succs.is_none() {
-            xa_air_ra_rpo_dfs_all_u(rem_stk, i, blks, cold_v, heads, nblks, vis, cons(bid, rpo), acc)
+            xa_air_ra_rpo_dfs_all_u(rem_stk, i, blks, cold_v, heads, nblks, vis, cons(bid, rpo), acc_rev)
         } else {
             let s = head(rem_succs);
             let nstk = cons(cons(bid, tail(rem_succs)), rem_stk);
             if ((s >= 0) &&
                 (s < nblks) &&
                 ((al_vec_ref(vis, (s >> 5)) & al_wrap((1 << ((s & 31) & 63)))) == 0)) {
-                xa_air_ra_rpo_dfs_all_u(cons(cons(s, xa_air_ra_rpo_order_succs(s, blks, cold_v, heads, nblks)), nstk), i, blks, cold_v, heads, nblks, i64_vec_set(vis, (s >> 5), (al_vec_ref(vis, (s >> 5)) | al_wrap((1 << ((s & 31) & 63))))), rpo, acc)
+                xa_air_ra_rpo_dfs_all_u(cons(cons(s, xa_air_ra_rpo_order_succs(s, blks, cold_v, heads, nblks)), nstk), i, blks, cold_v, heads, nblks, i64_vec_set(vis, (s >> 5), (al_vec_ref(vis, (s >> 5)) | al_wrap((1 << ((s & 31) & 63))))), rpo, acc_rev)
             } else {
-                xa_air_ra_rpo_dfs_all_u(nstk, i, blks, cold_v, heads, nblks, vis, rpo, acc)
+                xa_air_ra_rpo_dfs_all_u(nstk, i, blks, cold_v, heads, nblks, vis, rpo, acc_rev)
             }
         }
     }
@@ -2535,7 +2534,7 @@ pub fn xa_air_ra_rpo_order_cv(mfn: Val, cold_v: Val) -> Val {
         let s0 = xa_air_ra_rpo_order_succs(0, blks, cold_v, heads, nblks);
         let res0 = xa_air_ra_rpo_dfs_loop(vec![cons(0, s0)], blks, cold_v, heads, nblks, s00, None);
         let reach_rpo = tail(res0);
-        let all_rpo = xa_air_ra_rpo_unreached_loop(1, nblks, blks, cold_v, heads, head(res0), reach_rpo);
+        let all_rpo = xa_air_ra_rpo_unreached_loop(1, nblks, blks, cold_v, heads, head(res0), reverse(reach_rpo));
         all_rpo
     }
 }

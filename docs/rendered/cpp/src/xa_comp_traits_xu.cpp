@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 114 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 116 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1786,10 +1786,11 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   return xa_trxu_inh_walk(forms, forms, ifm, defs);
 }
 
-/// Walk of `xa-trxu-iface-inh`.
-[[nodiscard]] AlVal xa_trxu_inh_walk(auto fs, auto forms, auto ifm, auto acc) {
+/// Linear O(N) collector for `xa-trxu-inh-walk` accumulating inherited stubs in reverse before one append.
+// local
+[[nodiscard]] AlVal xa_trxu_inh_walk_rev(auto fs, auto forms, auto ifm, auto add_rev) {
   if (al_is_null(al_is_pair(fs))) {
-    return acc;
+    return add_rev;
   } else {
     const auto f = al_head(fs);
     const auto ok = al_and(
@@ -1810,24 +1811,34 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       }
     }();
     const auto tf = al_if(al_is_null(tlow), [&]() { return nullptr; }, [&]() { return xa_trmp_find_trait_form(tlow, forms); });
-    return xa_trxu_inh_walk(
+    return xa_trxu_inh_walk_rev(
       al_tail(fs),
       forms,
       ifm,
       [&]() -> AlVal {
         if (al_is_null(tlow)) {
-          return acc;
+          return add_rev;
         } else if (al_truthy(tf)) {
           if (al_truthy(xa_trmp_iface_mp_impl_p(f))) {
-            return acc;
+            return add_rev;
           } else {
-            return xa_append_fast(acc, xa_trmp_inh_stubs(f, h, tf));
+            return xa_rev_prepend(xa_trmp_inh_stubs(f, h, tf), add_rev);
           }
         } else {
-          return xa_append_fast(acc, xa_trxu_xinh_stubs(f, h, tlow, ifm));
+          return xa_rev_prepend(xa_trxu_xinh_stubs(f, h, tlow, ifm), add_rev);
         }
       }()
     );
+  }
+}
+
+/// Walk of `xa-trxu-iface-inh` (O(N), zero quadratic copying of `acc`).
+[[nodiscard]] AlVal xa_trxu_inh_walk(auto fs, auto forms, auto ifm, auto acc) {
+  const auto add_rev = xa_trxu_inh_walk_rev(fs, forms, ifm, nullptr);
+  if (al_is_null(add_rev)) {
+    return acc;
+  } else {
+    return xa_append_fast(acc, al_reverse(add_rev));
   }
 }
 
@@ -2076,22 +2087,30 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
-/// Appends `("<m>" "<prefix><m>")` for each defaulted method the list does not name.
-[[nodiscard]] AlVal xa_trxu_add_inh(auto dms, auto ms, auto pfx, auto acc) {
+/// Linear O(N) collector for `xa-trxu-add-inh`.
+// local
+[[nodiscard]] AlVal xa_trxu_add_inh_rev(auto dms, auto ms, auto pfx, auto add_rev) {
   if (al_is_null(dms)) {
-    return acc;
+    return add_rev;
   } else if (al_truthy(xa_trmp_ms_has_p(al_head(dms), ms))) {
-    return xa_trxu_add_inh(al_tail(dms), ms, pfx, acc);
+    return xa_trxu_add_inh_rev(al_tail(dms), ms, pfx, add_rev);
   } else {
-    return xa_trxu_add_inh(
+    return xa_trxu_add_inh_rev(
       al_tail(dms),
       ms,
       pfx,
-      xa_append_fast(
-        acc,
-        al_list(al_list(al_head(dms), al_cat(pfx, xa_tr_zenc(al_head(dms)))))
-      )
+      al_cons(al_list(al_head(dms), al_cat(pfx, xa_tr_zenc(al_head(dms)))), add_rev)
     );
+  }
+}
+
+/// Appends `("<m>" "<prefix><m>")` for each defaulted method the list does not name in O(N).
+[[nodiscard]] AlVal xa_trxu_add_inh(auto dms, auto ms, auto pfx, auto acc) {
+  const auto add_rev = xa_trxu_add_inh_rev(dms, ms, pfx, nullptr);
+  if (al_is_null(add_rev)) {
+    return acc;
+  } else {
+    return xa_append_fast(acc, al_reverse(add_rev));
   }
 }
 

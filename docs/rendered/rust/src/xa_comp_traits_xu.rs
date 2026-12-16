@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 114 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 116 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1068,10 +1068,11 @@ pub fn xa_trxu_iface_inh(forms: Val, ifm: Val, defs: Val) -> Val {
     xa_trxu_inh_walk(forms, forms, ifm, defs)
 }
 
-/// Walk of `xa-trxu-iface-inh`.
-pub fn xa_trxu_inh_walk(fs: Val, forms: Val, ifm: Val, acc: Val) -> Val {
+/// Linear O(N) collector for `xa-trxu-inh-walk` accumulating inherited stubs in reverse before one append.
+// local
+fn xa_trxu_inh_walk_rev(fs: Val, forms: Val, ifm: Val, add_rev: Val) -> Val {
     if pairp(fs).is_none() {
-        acc
+        add_rev
     } else {
         let f = head(fs);
         let ok = (if al_truthy(&(xa_trm_impl_form_p(f))) { xa_trmp_pimpl_form_p(f).is_none() } else { None });
@@ -1082,11 +1083,21 @@ pub fn xa_trxu_inh_walk(fs: Val, forms: Val, ifm: Val, acc: Val) -> Val {
             None
         };
         let tf = (if tlow.is_none() { None } else { xa_trmp_find_trait_form(tlow, forms) });
-        xa_trxu_inh_walk(tail(fs), forms, ifm, (if tlow.is_none() { acc } else { (if al_truthy(&(tf)) { if al_truthy(&(xa_trmp_iface_mp_impl_p(f))) {
-            acc
+        xa_trxu_inh_walk_rev(tail(fs), forms, ifm, (if tlow.is_none() { add_rev } else { (if al_truthy(&(tf)) { if al_truthy(&(xa_trmp_iface_mp_impl_p(f))) {
+            add_rev
         } else {
-            xa_append_fast(acc, xa_trmp_inh_stubs(f, h, tf))
-        } } else { xa_append_fast(acc, xa_trxu_xinh_stubs(f, h, tlow, ifm)) }) }))
+            xa_rev_prepend(xa_trmp_inh_stubs(f, h, tf), add_rev)
+        } } else { xa_rev_prepend(xa_trxu_xinh_stubs(f, h, tlow, ifm), add_rev) }) }))
+    }
+}
+
+/// Walk of `xa-trxu-iface-inh` (O(N), zero quadratic copying of `acc`).
+pub fn xa_trxu_inh_walk(fs: Val, forms: Val, ifm: Val, acc: Val) -> Val {
+    let add_rev = xa_trxu_inh_walk_rev(fs, forms, ifm, None);
+    if add_rev.is_none() {
+        acc
+    } else {
+        xa_append_fast(acc, reverse(add_rev))
     }
 }
 
@@ -1322,14 +1333,25 @@ pub fn xa_trxu_mangled_pfx(e: Val) -> Val {
     }
 }
 
-/// Appends `("<m>" "<prefix><m>")` for each defaulted method the list does not name.
-pub fn xa_trxu_add_inh(dms: Val, ms: Val, pfx: Val, acc: Val) -> Val {
+/// Linear O(N) collector for `xa-trxu-add-inh`.
+// local
+fn xa_trxu_add_inh_rev(dms: Val, ms: Val, pfx: Val, add_rev: Val) -> Val {
     if dms.is_none() {
-        acc
+        add_rev
     } else if al_truthy(&(xa_trmp_ms_has_p(head(dms), ms))) {
-        xa_trxu_add_inh(tail(dms), ms, pfx, acc)
+        xa_trxu_add_inh_rev(tail(dms), ms, pfx, add_rev)
     } else {
-        xa_trxu_add_inh(tail(dms), ms, pfx, xa_append_fast(acc, vec![vec![head(dms), concat(pfx, xa_tr_zenc(head(dms)))]]))
+        xa_trxu_add_inh_rev(tail(dms), ms, pfx, cons(vec![head(dms), concat(pfx, xa_tr_zenc(head(dms)))], add_rev))
+    }
+}
+
+/// Appends `("<m>" "<prefix><m>")` for each defaulted method the list does not name in O(N).
+pub fn xa_trxu_add_inh(dms: Val, ms: Val, pfx: Val, acc: Val) -> Val {
+    let add_rev = xa_trxu_add_inh_rev(dms, ms, pfx, None);
+    if add_rev.is_none() {
+        acc
+    } else {
+        xa_append_fast(acc, reverse(add_rev))
     }
 }
 

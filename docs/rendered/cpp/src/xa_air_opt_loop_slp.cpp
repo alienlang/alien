@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 208 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 211 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3378,30 +3378,63 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Value trees of every lane group of `gs`, appended in group order.
-[[nodiscard]] AlVal xa_air_opt_lv_ms_trees(auto gs, auto acc) {
+/// Value trees of every lane group of `gs`, collected in O(N) via `xa-rev-prepend` + `reverse`.
+// local
+[[nodiscard]] AlVal xa_air_opt_lv_ms_trees_rev(auto gs, auto rev_acc) {
   if (al_is_null(gs)) {
-    return acc;
+    return al_reverse(rev_acc);
   } else {
-    return xa_air_opt_lv_ms_trees(al_tail(gs), al_append(acc, al_at_c<4>(al_head(gs))));
+    return xa_air_opt_lv_ms_trees_rev(
+      al_tail(gs),
+      xa_rev_prepend(al_at_c<4>(al_head(gs)), rev_acc)
+    );
   }
 }
 
-/// Lane groups `gs` with field 7 set: true when a single-latch group's vector no later group's value trees load, so
-/// its stores may follow its own values at once (other vectors are proven distinct); two-latch groups store last.
-[[nodiscard]] AlVal xa_air_opt_lv_ms_early(auto gs, auto mode, auto acc) {
-  if (al_is_null(gs)) {
-    return al_reverse(acc);
+[[nodiscard]] AlVal xa_air_opt_lv_ms_trees(auto gs, auto acc) {
+  const auto ts = xa_air_opt_lv_ms_trees_rev(gs, nullptr);
+  if (al_is_null(acc)) {
+    return ts;
   } else {
-    const auto gr = al_head(gs);
-    const auto ok = (al_eq(mode, al_sym("s")) &&
-      (!(al_truthy(xa_air_opt_lv_mmt_ref_p(
-        al_head(xa_air_opt_lv_vt_leaves(xa_air_opt_lv_ms_trees(al_tail(gs), nullptr), nullptr, nullptr)),
-        al_at_c<2>(gr)
-      )))));
-    return xa_air_opt_lv_ms_early(
-      al_tail(gs),
+    return xa_append_fast(acc, ts);
+  }
+}
+
+/// Adds `(nth 1 leaf)` for every load leaf in `lds` to set `m`.
+// local
+[[nodiscard]] AlVal xa_air_opt_lv_ms_lds_put(auto lds, auto m) {
+  if (al_is_null(lds)) {
+    return m;
+  } else {
+    return xa_air_opt_lv_ms_lds_put(
+      al_tail(lds),
+      al_put(m, al_nth(int64_t{1}, al_head(lds)), true)
+    );
+  }
+}
+
+/// Backward suffix walk for `xa-air-opt-lv-ms-early`: O(G) total tree visits instead of O(G^2).
+// local
+[[nodiscard]] AlVal xa_air_opt_lv_ms_early_rev(auto rgs, auto mode, auto later, auto acc) {
+  if (al_is_null(rgs)) {
+    return acc;
+  } else {
+    const auto gr = al_head(rgs);
+    const auto ok = (al_eq(mode, al_sym("s")) && (!(al_has(later, al_at_c<2>(gr)))));
+    const auto later1 = [&]() -> AlVal {
+      if (al_eq(mode, al_sym("s")) && (!al_is_null(al_tail(rgs)))) {
+        return xa_air_opt_lv_ms_lds_put(
+          al_head(xa_air_opt_lv_vt_leaves(al_at_c<4>(gr), nullptr, nullptr)),
+          later
+        );
+      } else {
+        return later;
+      }
+    }();
+    return xa_air_opt_lv_ms_early_rev(
+      al_tail(rgs),
       mode,
+      later1,
       al_cons(std::vector<AlVal>{
         al_at_c<0>(gr),
         al_at_c<1>(gr),
@@ -3413,6 +3446,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         ok,
       }, acc)
     );
+  }
+}
+
+/// Lane groups `gs` with field 7 set: true when a single-latch group's vector no later group's value trees load, so
+/// its stores may follow its own values at once (other vectors are proven distinct); two-latch groups store last.
+[[nodiscard]] AlVal xa_air_opt_lv_ms_early(auto gs, auto mode, auto acc) {
+  const auto res = xa_air_opt_lv_ms_early_rev(al_reverse(gs), mode, AlMap{}, nullptr);
+  if (al_is_null(acc)) {
+    return res;
+  } else {
+    return xa_append_fast(al_reverse(acc), res);
   }
 }
 

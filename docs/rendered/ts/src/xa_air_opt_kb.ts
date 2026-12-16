@@ -716,12 +716,11 @@ export function xaAirOptKbWidth(ty: unknown): bigint {
   }
 }
 
-/**
- * `(l.zext (type i64) x)` is in [0, 2^w - 1] and `(l.sext (type i64) x)` in [-2^(w-1), 2^(w-1) - 1] for the
- * width w of x's type.
- */
+/** `(l.zext (type i64) x)` (or 1-arg `(l.zext x)`) is in `[0, 2^w - 1]` and `(l.sext ... x)` in `[-2^(w-1), 2^(w-1) - 1]`. */
 export function xaAirOptKbExt(zextP: unknown, args: unknown, valtbl: unknown): unknown {
-  const w = xaAirOptKbWidth(xaAirVOpType(nth(1n, args), valtbl));
+  const hasTy = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
+  const src = (al_truthy(hasTy) ? (pairp(tail(args)) ? nth(1n, args) : null) : (pairp(args) ? head(args) : null));
+  const w = ((src === null) ? 0n : xaAirOptKbWidth(xaAirVOpType(src, valtbl)));
   if ((w === 0n)) {
     return null;
   } else if (al_truthy(zextP)) {

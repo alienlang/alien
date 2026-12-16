@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 38 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 39 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -420,6 +420,14 @@ template <typename M, typename K> inline auto al_get(const M& m, const K& k) {
     return AlVal{};
   } else { (void)m; (void)k; return AlVal{}; }
 }
+template <typename M> inline auto al_map_keys(const M& m) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; }) {
+    std::vector<typename DM::key_type> out; out.reserve(m.size());
+    for (const auto& kv : m) out.push_back(kv.first);
+    return out;
+  } else { (void)m; return std::vector<AlVal>{}; }
+}
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
@@ -442,6 +450,7 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
 [[nodiscard]] AlVal xa_be_leaf_gm_enc_strs(auto rs, auto acc);
 [[nodiscard]] AlVal xa_be_leaf_gm_nils(auto k, auto acc);
 [[nodiscard]] AlVal xa_obj_leaf_manifest(auto b);
+[[nodiscard]] AlVal xa_obj_leaf_mf_pads(auto ks, auto pe, auto acc);
 [[nodiscard]] AlVal xa_obj_leaf_mf_syms(auto ss, auto acc);
 [[nodiscard]] AlVal xa_obj_leaf_mf_strs(auto ss, auto acc);
 [[nodiscard]] AlVal xa_obj_leaf_mf_rels(auto rs, auto acc);
@@ -898,9 +907,11 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
       al_equal(al_sub(b, int64_t{0}, int64_t{4}), "(ali")));
 }
 
-/// Manifest text of bundle b: `(alien-leaf-manifest 1 (locals ...) (globals ...) (exts ...) (trelocs ...))`, each
-/// symbol `("name" sec off kind)` and each relocation `(off kind skind "name" addend)`.
+/// Manifest text of bundle b: `(alien-leaf-manifest 1 (locals ...) (globals ...) (exts ...) (trelocs ...) [(pad-ends ...)])`,
+/// each symbol `("name" sec off kind)`, each relocation `(off kind skind "name" addend)`, and each compiler-proven
+/// dead inter-function `(align16-pad)` entry `(entry_off pad_bytes)` sorted by `entry_off` (omitted when empty).
 [[nodiscard]] AlVal xa_obj_leaf_manifest(auto b) {
+  const auto pe = xa_obj_b_pad_ends(b);
   return al_bytes_concat(al_list(
     "(alien-leaf-manifest 1\n (locals",
     xa_obj_leaf_mf_syms(xa_obj_b_locals(b), nullptr),
@@ -910,8 +921,22 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
     xa_obj_leaf_mf_strs(xa_obj_b_exts(b), nullptr),
     ")\n (trelocs",
     xa_obj_leaf_mf_rels(xa_obj_b_trelocs(b), nullptr),
-    "))\n"
+    ")",
+    al_if((al_is_null(pe) || (al_len(pe) == int64_t{0})), [&]() { return ""; }, [&]() { return al_cat("\n (pad-ends", xa_obj_leaf_mf_pads(xa_macho_sort_ints_asc(al_map_keys(pe)), pe, nullptr), ")"); }),
+    ")\n"
   ));
+}
+
+[[nodiscard]] AlVal xa_obj_leaf_mf_pads(auto ks, auto pe, auto acc) {
+  if (al_is_null(ks)) {
+    return al_bytes_concat(al_reverse(acc));
+  } else {
+    return xa_obj_leaf_mf_pads(
+      al_tail(ks),
+      pe,
+      al_cons(al_cat("\n  (", al_str(al_head(ks)), " ", al_str(al_get(pe, al_head(ks))), ")"), acc)
+    );
+  }
 }
 
 [[nodiscard]] AlVal xa_obj_leaf_mf_q(auto s) {

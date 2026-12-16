@@ -2636,11 +2636,11 @@ fun xaAirRaRpoDfsLoop(stk: Any?, blks: Any?, coldV: Any?, heads: Any?, nblks: An
     }
 }
 
-// Appends RPO traversals of any unreachable blocks after reachable blocks so every block gets a linear span.
-fun xaAirRaRpoUnreachedLoop(i: Any?, nblks: Any?, blks: Any?, coldV: Any?, heads: Any?, vis: Any?, acc: Any?): Any? {
+// Appends RPO traversals of any unreachable blocks onto reversed accumulator `acc-rev`, returning linear-time order.
+fun xaAirRaRpoUnreachedLoop(i: Any?, nblks: Any?, blks: Any?, coldV: Any?, heads: Any?, vis: Any?, accRev: Any?): Any? {
     when {
         i >= nblks -> {
-            return acc
+            return reverse(accRev)
         }
         !((xaAirRaBsetHas(vis, i)) != null) -> {
             val ssuccs = xaAirRaRpoOrderSuccs(i, blks, coldV, heads, nblks)
@@ -2660,11 +2660,11 @@ fun xaAirRaRpoUnreachedLoop(i: Any?, nblks: Any?, blks: Any?, coldV: Any?, heads
                 coldV,
                 heads,
                 res.first,
-                xaAppendFast(acc, res.second)
+                xaRevPrepend(res.second, accRev)
             )
         }
         else -> {
-            return xaAirRaRpoUnreachedLoop(i + 1L, nblks, blks, coldV, heads, vis, acc)
+            return xaAirRaRpoUnreachedLoop(i + 1L, nblks, blks, coldV, heads, vis, accRev)
         }
     }
 }
@@ -2725,15 +2725,14 @@ private fun xaAirRaRpoHeadsLoopU(stk: Any?, blks: Any?, nblks: Any?, vis: LongAr
 }
 
 // xa-air-ra-rpo-dfs-loop then xa-air-ra-rpo-unreached-loop over an in-place visited set `vis` (more than 60 blocks):
-// a finished traversal `rpo` is appended to `acc`, then the next unvisited block from `i` on starts another; returns
-// the whole order.
+// each finished traversal `rpo` is rev-prepended onto `acc-rev`, then reversed once at the end in strictly O(B) time.
 // !unique: vis: !i64-vec
-private fun xaAirRaRpoDfsAllU(stk: Any?, i: Any?, blks: Any?, coldV: Any?, heads: Any?, nblks: Any?, vis: LongArray, rpo: Any?, acc: Any?): Any? {
+private fun xaAirRaRpoDfsAllU(stk: Any?, i: Any?, blks: Any?, coldV: Any?, heads: Any?, nblks: Any?, vis: LongArray, rpo: Any?, accRev: Any?): Any? {
     if (stk == null) {
-        val acc1 = if (rpo == null) acc else xaAppendFast(acc, rpo)
+        val acc1 = if (rpo == null) accRev else xaRevPrepend(rpo, accRev)
         when {
             i >= nblks -> {
-                return acc1
+                return reverse(acc1)
             }
             (vis[(i shr 5L).toInt()] and (1L shl (i and 31L))) == 0L -> {
                 return xaAirRaRpoDfsAllU(
@@ -2758,7 +2757,7 @@ private fun xaAirRaRpoDfsAllU(stk: Any?, i: Any?, blks: Any?, coldV: Any?, heads
         val bid = top.first
         val remSuccs = top.second
         if (remSuccs == null) {
-            return xaAirRaRpoDfsAllU(remStk, i, blks, coldV, heads, nblks, vis, Pair(bid, rpo), acc)
+            return xaAirRaRpoDfsAllU(remStk, i, blks, coldV, heads, nblks, vis, Pair(bid, rpo), accRev)
         } else {
             val s = remSuccs.first
             val nstk = Pair(Pair(bid, remSuccs.second), remStk)
@@ -2772,10 +2771,10 @@ private fun xaAirRaRpoDfsAllU(stk: Any?, i: Any?, blks: Any?, coldV: Any?, heads
                     nblks,
                     i64VecSet(vis, s shr 5L, vis[(s shr 5L).toInt()] or (1L shl (s and 31L))),
                     rpo,
-                    acc
+                    accRev
                 )
             } else {
-                return xaAirRaRpoDfsAllU(nstk, i, blks, coldV, heads, nblks, vis, rpo, acc)
+                return xaAirRaRpoDfsAllU(nstk, i, blks, coldV, heads, nblks, vis, rpo, accRev)
             }
         }
     }
@@ -2818,7 +2817,7 @@ fun xaAirRaRpoOrderCv(mfn: Any?, coldV: Any?): Any? {
             val s0 = xaAirRaRpoOrderSuccs(0L, blks, coldV, heads, nblks)
             val res0 = xaAirRaRpoDfsLoop(listOf(Pair(0L, s0)), blks, coldV, heads, nblks, s00, null)
             val reachRpo = res0.second
-            val allRpo = xaAirRaRpoUnreachedLoop(1L, nblks, blks, coldV, heads, res0.first, reachRpo)
+            val allRpo = xaAirRaRpoUnreachedLoop(1L, nblks, blks, coldV, heads, res0.first, reverse(reachRpo))
             return allRpo
         }
     }

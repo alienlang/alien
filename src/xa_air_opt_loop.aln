@@ -2181,31 +2181,33 @@
 ;; parameter `rt_w1d_vec_writable(obj) != 0` on its entry value (the setters' own probe). Returns (terms . state).
 (def xa-air-opt-loop-wf-conds (wf am ms terms fx)
   (let* ((sb (xa-air-opt-loop-emit ms "lv_sb" "i64" "l.tc.load" (list (list 'imm-type "i64") (list 'imm-sym "sandbox")) fx))
-         (cs (xa-air-opt-loop-emit (cdr sb) "lv_sbok" "b1" "l.ne" (list (car sb) (list 'imm-i 2)) fx)))
-    (xa-air-opt-loop-wr-conds (nth 1 wf) am (cdr cs) (append terms (list (car cs))) fx)))
+         (cs (xa-air-opt-loop-emit (cdr sb) "lv_sbok" "b1" "l.ne" (list (car sb) (list 'imm-i 2)) fx))
+         (r (xa-air-opt-loop-wr-conds-rec (nth 1 wf) am (cdr cs) (list (car cs)) nil fx)))
+    (cons (xa-append-fast terms (reverse (car r))) (cdr r))))
 
-;; Emit pairwise `vw != prev` disjointness terms so `lv-wdisp` never enters an unchecked multi-container clone on aliases.
-(def- xa-air-opt-loop-wr-disj (vw prevs ms terms fx)
+;; Emit pairwise `vw != prev` disjointness terms onto reversed `rterms` in O(N) (zero quadratic `append`).
+(def- xa-air-opt-loop-wr-disj (vw prevs ms rterms fx)
   (if (null prevs)
-    (cons terms ms)
+    (cons rterms ms)
     (let ((dj (xa-air-opt-loop-emit ms "lv_wdj" "b1" "l.ne" (list vw (car prevs)) fx)))
-      (xa-air-opt-loop-wr-disj vw (cdr prevs) (cdr dj) (append terms (list (car dj))) fx))))
+      (xa-air-opt-loop-wr-disj vw (cdr prevs) (cdr dj) (cons (car dj) rterms) fx))))
 
-;; Per-parameter ownership and pairwise disjointness probes over container parameter names `hps`.
-(def- xa-air-opt-loop-wr-conds-rec (hps am ms terms prevs fx)
+;; Per-parameter ownership and pairwise disjointness probes over container parameter names `hps` onto reversed `rterms`.
+(def- xa-air-opt-loop-wr-conds-rec (hps am ms rterms prevs fx)
   (if (null hps)
-    (cons terms ms)
+    (cons rterms ms)
     (let* ((vw (xa-air-opt-loop-emit ms "lv_vw" "i64" "l.val.bits" (list (get am (car hps))) fx))
            (ob (xa-air-opt-loop-emit (cdr vw) "lv_ob" "i64" "l.sub" (list (car vw) (list 'imm-i 5)) fx))
            (ow (xa-air-opt-loop-emit (cdr ob) "lv_ow" "i64" "call.rt"
                  (list (list 'imm-sym "rt_w1d_vec_writable") (car ob)) fx))
            (cw (xa-air-opt-loop-emit (cdr ow) "lv_wok" "b1" "l.ne" (list (car ow) (list 'imm-i 0)) fx))
-           (dj (xa-air-opt-loop-wr-disj (car vw) prevs (cdr cw) (append terms (list (car cw))) fx)))
+           (dj (xa-air-opt-loop-wr-disj (car vw) prevs (cdr cw) (cons (car cw) rterms) fx)))
       (xa-air-opt-loop-wr-conds-rec (cdr hps) am (cdr dj) (car dj) (cons (car vw) prevs) fx))))
 
 ;; Per-parameter ownership probes of xa-air-opt-loop-wf-conds over the container parameter names `hps`.
 (def xa-air-opt-loop-wr-conds (hps am ms terms fx)
-  (xa-air-opt-loop-wr-conds-rec hps am ms terms nil fx))
+  (let ((r (xa-air-opt-loop-wr-conds-rec hps am ms nil nil fx)))
+    (cons (xa-append-fast terms (reverse (car r))) (cdr r))))
 
 ;; Build `(hmap . wmap)` indexing cloned check-block drop counts and probe-block names for O(N) `wf-force`.
 (def- xa-air-opt-loop-wf-fmaps (sites blocks bmap hdrop hm wm)

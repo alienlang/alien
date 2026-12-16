@@ -704,17 +704,38 @@ def xa_air_opt_gvn_insts(insts: list[Any], i: int, n: int, av, cold, subst, test
                 ((facts is None) or
                     (not (al_truthy(xa_air_opt_tags_has_p(facts, "unique")) or
                         al_truthy(xa_air_opt_tags_has_p(facts, "young"))))) and
-                (not al_truthy(xa_air_opt_gvn_special_attrs_p(attrs))))
+                ((attrs is None) or (not al_truthy(xa_air_opt_gvn_special_attrs_p(attrs)))))
             else None
         )
-        key = (None if (al_truthy(cold) and al_truthy(xa_air_opt_gvn_arith_key_p(key0))) else key0)
+        key = (
+            None
+            if (al_truthy(cold) and (not (key0 is None)) and al_truthy(xa_air_opt_gvn_arith_key_p(key0)))
+            else key0
+        )
         sub_chg = (chg if al_truthy(chg) else al_bool((not al_eq(orig, ins))))
         if (key is None):
-            next = (av if (not al_truthy(av_nonempty)) else (xa_air_opt_gvn_av_empty() if al_equal(op, "h.arena.exit") else (xa_air_opt_gvn_filter_store(av, op, xa_air_inst_args(ins), valtbl) if ((not al_truthy(hi)) and
-                (attrs is None) and
-                (al_equal(op, "l.store") or al_equal(op, "l.storex"))) else (xa_air_opt_gvn_on_barrier(op, attrs, av, vctx1, valtbl) if al_truthy(xa_air_opt_gvn_barrier_p(op, attrs)) else av))))
+            is_aexit = al_equal(op, "h.arena.exit")
+            is_st = (
+                al_bool((not al_truthy(hi))) and
+                (al_bool((attrs is None)) and (al_equal(op, "l.store") or al_equal(op, "l.storex")))
+            )
+            lb1_ne = al_bool((al_len(lb1) > 0))
+            bar_p = (
+                (
+                    (xa_air_opt_gvn_barrier_p(op, attrs) if (not al_truthy(is_st)) else None)
+                    if (not al_truthy(is_aexit))
+                    else None
+                )
+                if al_truthy((av_nonempty if al_truthy(av_nonempty) else lb1_ne))
+                else None
+            )
+            next = (av if (not al_truthy(av_nonempty)) else (xa_air_opt_gvn_av_empty() if al_truthy(is_aexit) else (xa_air_opt_gvn_filter_store(av, op, xa_air_inst_args(ins), valtbl) if al_truthy(is_st) else (xa_air_opt_gvn_on_barrier(op, attrs, av, vctx1, valtbl) if al_truthy(bar_p) else av))))
             nacc = (cons(ins, acc) if al_truthy(chg) else (cons(ins, xa_air_opt_gvn_prefix(insts, 0, i, None)) if al_truthy(sub_chg) else None))
-            return xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, next, cold, subst, tests, nacc, sub_chg, hi, valtbl, vctx1, xa_air_opt_gvn_lb1_next(op, attrs, lb1))
+            return xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, next, cold, subst, tests, nacc, sub_chg, hi, valtbl, vctx1, (
+                {}
+                if (al_truthy(lb1_ne) and (al_truthy(is_aexit) or al_truthy(is_st) or al_truthy(bar_p)))
+                else lb1
+            ))
         else:
             dst = head(dsts)
             name = xa_air_v_dst_name(dst)
