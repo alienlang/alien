@@ -947,10 +947,31 @@
         (string-eq-at data pos "EXIF")
         (string-eq-at data pos "XMP ")))
 
-  ;; Parses canvas (w-1, h-1) and alpha flag from a simple VP8 or VP8L chunk payload.
+  ;; True iff any preserved WebP image/animation chunk carries frame data (VP8 , VP8L, or ANMF).
+  (def- webp-has-image? ((cs (list str))) -> bool
+    (cond
+      ((null cs) nil)
+      ((let ((c (car cs)))
+         (or (string-eq-at c 0 "VP8 ") (string-eq-at c 0 "VP8L") (string-eq-at c 0 "ANMF")))
+       t)
+      (t (webp-has-image? (cdr cs)))))
+
+  ;; Parses canvas (w-1, h-1) and alpha flag from simple VP8/VP8L chunks and validates VP8L version_number == 0.
   (def- webp-parse-simple-hdr ((data str) (pos i64) (poff i64) (clen i64)
                                (st WebpInjSt)) -> (res/Result WebpInjSt str)
     (cond
+      ((string-eq-at data pos "VP8L")
+       (if (or (fx< clen 5) (not (fx= (byte data poff) 47)))
+         (res/Err "meta: invalid simple VP8L header")
+         (let* ((bits (u32le-at data (fx+ poff 1)))
+                (wm1 (fxand bits 16383))
+                (hm1 (fxand (fxshr bits 14) 16383))
+                (alpha (not (fx= (fxand (fxshr bits 28) 1) 0))))
+           (cond
+             ((not (fx= (fxshr bits 29) 0)) (res/Err "meta: unsupported VP8L version"))
+             ((or (webpinjst-has-vp8x st) (webpinjst-has-simple-dims st)) (res/Ok st))
+             (t (res/Ok (make-webpinjst nil 0 wm1 hm1 t alpha
+                                        (webpinjst-img-chunks st) (webpinjst-unk-chunks st))))))))
       ((or (webpinjst-has-vp8x st) (webpinjst-has-simple-dims st)) (res/Ok st))
       ((string-eq-at data pos "VP8 ")
        (if (or (fx< clen 10)
@@ -965,15 +986,6 @@
              (res/Err "meta: invalid VP8 dimensions")
              (res/Ok (make-webpinjst nil 0 (fx- w 1) (fx- h 1) t nil
                                      (webpinjst-img-chunks st) (webpinjst-unk-chunks st)))))))
-      ((string-eq-at data pos "VP8L")
-       (if (or (fx< clen 5) (not (fx= (byte data poff) 47)))
-         (res/Err "meta: invalid simple VP8L header")
-         (let* ((bits (u32le-at data (fx+ poff 1)))
-                (wm1 (fxand bits 16383))
-                (hm1 (fxand (fxshr bits 14) 16383))
-                (alpha (not (fx= (fxand (fxshr bits 28) 1) 0))))
-           (res/Ok (make-webpinjst nil 0 wm1 hm1 t alpha
-                                   (webpinjst-img-chunks st) (webpinjst-unk-chunks st))))))
       (t (res/Ok st))))
 
   ;; Walks WebP RIFF chunks for injection, preserving image/animation and unknown chunks verbatim.
@@ -1051,9 +1063,13 @@
                     (unks (reverse (webpinjst-unk-chunks st)))
                     (has-meta (or (not (null icc)) (not (null exif)) (not (null xmp))))
                     (need-vp8x (or (webpinjst-has-vp8x st) has-meta)))
-               (if (and need-vp8x (not (webpinjst-has-vp8x st)) (not (webpinjst-has-simple-dims st)))
-                 (res/Err "meta: cannot promote WebP without VP8/VP8L header")
-                 (let* ((tail1 (if (null xmp) nil (list (webp-make-chunk "XMP " xmp))))
+               (cond
+                 ((and need-vp8x (not (webpinjst-has-vp8x st)) (not (webpinjst-has-simple-dims st)))
+                  (res/Err "meta: cannot promote WebP without VP8/VP8L header"))
+                 ((not (webp-has-image? imgs))
+                  (res/Err "meta: WebP missing image chunk"))
+                 (t
+                  (let* ((tail1 (if (null xmp) nil (list (webp-make-chunk "XMP " xmp))))
                         (tail2 (if (null exif) tail1 (cons (webp-make-chunk "EXIF" exif) tail1)))
                         (mid (append imgs (append unks tail2)))
                         (body
@@ -1073,7 +1089,7 @@
                               (cons vp8x with-icc))))
                         (body-len (list-str-len body 0))
                         (riff-hdr (cat "RIFF" (cat (enc-u32le (fx+ 4 body-len)) "WEBP"))))
-                   (join-checked (cons riff-hdr body) lim))))))))))
+                   (join-checked (cons riff-hdr body) lim)))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Public unified entrypoints
