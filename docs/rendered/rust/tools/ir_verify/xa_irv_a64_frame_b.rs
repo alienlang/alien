@@ -4338,15 +4338,17 @@ fn xav_a64_gc_step_stk_store(ins: Vec<Val>, st: Vec<Val>, base: i64, lo: i64, hi
     }
 }
 
-/// Invalidate ALL stack-slot copy aliases (`om[512..542]`) on any non-FP-tracked memory store (defense-in-depth).
-/// Invalidate all stack-slot copy aliases (`om[512+r]`) and slot tag-tests (`om[800+r]`, `om[850]`).
+/// Invalidate all stack-slot copy aliases (`om[512+r]`) and slot tag-tests (`om[800+r]`, `om[850]`, `om[900+r]`).
 // local
 fn xav_a64_gc_orrm_kill_all_stk(ks: Vec<Val>, om: XaiIntIntMap) -> XaiIntIntMap {
     if ks.is_none() {
         om
     } else {
         let k = head(ks);
-        xav_a64_gc_orrm_kill_all_stk(tail(ks), if (((k >= 512) && (k < 543)) || ((k >= 800) && (k < 831)) || (k == 850)) {
+        xav_a64_gc_orrm_kill_all_stk(tail(ks), if (((k >= 512) && (k < 543)) ||
+                ((k >= 800) && (k < 831)) ||
+                (k == 850) ||
+                ((k >= 900) && (k < 931))) {
             map_del(om, k)
         } else {
             om
@@ -4354,7 +4356,7 @@ fn xav_a64_gc_orrm_kill_all_stk(ks: Vec<Val>, om: XaiIntIntMap) -> XaiIntIntMap 
     }
 }
 
-/// Invalidate any stack-slot copy alias (`om[512+r]`) or slot tag-test (`om[800+r]`, `om[850]`) overlapping `[lo, hi)`.
+/// Invalidate any stack-slot copy alias (`om[512+r]`) or slot tag-test (`om[800+r]`, `om[850]`, `om[900+r]`) overlapping `[lo, hi)`.
 // local
 fn xav_a64_gc_orrm_kill_stk(ks: Vec<Val>, om: XaiIntIntMap, lo: i64, hi: i64) -> XaiIntIntMap {
     if ks.is_none() {
@@ -4363,7 +4365,10 @@ fn xav_a64_gc_orrm_kill_stk(ks: Vec<Val>, om: XaiIntIntMap, lo: i64, hi: i64) ->
         let k = head(ks);
         let w = om.get(k);
         let hit = (
-            (((k >= 512) && (k < 543)) || (((k >= 800) && (k < 831)) || (k == 850))) &&
+            (
+                ((k >= 512) && (k < 543)) ||
+                (((k >= 800) && (k < 831)) || ((k == 850) || ((k >= 900) && (k < 931))))
+            ) &&
             ((w < hi) && (al_wrap((w + 8)) > lo))
         );
         xav_a64_gc_orrm_kill_stk(tail(ks), (if al_truthy(&(hit)) { map_del(om, k) } else { om }), lo, hi)
@@ -4754,7 +4759,7 @@ fn xav_a64_gc_step_gpr_alu(ins: Vec<Val>, st0: Vec<Val>) -> Vec<Val> {
         let wm = (xav_a64_gpr_write_mask(ins) & 1073741823);
         if (wm == 0) {
             if ((al_at(st0, 13) < 0) && (!(al_at(st0, 12) == 0))) {
-                xav_a64_gc_mk(al_at(st0, 0), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), rr, nfx, am, al_at(st0, 7), al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), 0, -2, pfix, om)
+                xav_a64_gc_mk(al_at(st0, 0), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), rr, nfx, am, al_at(st0, 7), al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), 0, -2, pfix, map_del(om, 850))
             } else {
                 st0
             }
@@ -5246,7 +5251,7 @@ fn xav_a64_gc_step_inst(ins: Vec<Val>, st: Vec<Val>, meta_ngc: i64, sn: XaiStrSe
         (xav_i3(ins) == 31)) {
         (true, xav_a64_gc_mk(al_wrap((al_at(st0, 0) + al_wrap((8 * xav_i4(ins))))), None, 0, -1, rr, nfx, am, vn, HashMap::new(), cs, 0, HashMap::new(), 0, -2, pf, om), "")
     } else if (al_eq(op, sym("mov-rr")) && (xav_i1(ins) == 29) && (xav_i2(ins) == 31)) {
-        (true, xav_a64_gc_mk(al_at(st0, 0), true, al_at(st0, 0), -1, rr, nfx, am, vn, al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), 0, -2, pf, om), "")
+        (true, xav_a64_gc_mk(al_at(st0, 0), true, al_at(st0, 0), -1, rr, nfx, am, vn, al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), 0, -2, pf, xav_a64_gc_orrm_kill_all_stk(map_keys(om), om)), "")
     } else if (al_eq(op, sym("mov-rr")) && (xav_i1(ins) == 31) && (xav_i2(ins) == 29)) {
         (true, xav_a64_gc_mk(al_at(st0, 2), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), rr, nfx, am, vn, al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), 0, -2, pf, om), "")
     } else if (al_eq(op, sym("sub-i")) && (xav_i1(ins) == 31) && (xav_i2(ins) == 31)) {
@@ -5269,7 +5274,7 @@ fn xav_a64_gc_step_inst(ins: Vec<Val>, st: Vec<Val>, meta_ngc: i64, sn: XaiStrSe
         (xav_i3(ins) == 2)) {
         let rn = xav_i1(ins);
         let fm = (if ((rn >= 0) && (rn < 31)) { (xav_bit(rn) | al_map_get_or(om, rn, 0)) } else { 0 });
-        let om1 = map_del(map_del(map_del(om, 131), 640), 850);
+        let om1 = xav_a64_gc_tstbm_slot_om(map_del(map_del(om, 131), 640), rn);
         (true, xav_a64_gc_mk(al_at(st0, 0), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), rr, nfx, am, vn, al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), fm, -1, pf, om1), "")
     } else if (al_eq(op, sym("cmp-i")) &&
         al_truthy(&(fixnump(xav_i1(ins)))) &&
@@ -5640,7 +5645,9 @@ fn xav_a64_gc_wl(wl: Vec<Val>, in_m: HashMap<Val, Val>, bmap: Vec<Val>, imap: Ve
                     true
                 ),
                 top,
-                eq_p
+                eq_p,
+                xav_i1(last_ins),
+                true
             );
             let st_f = xav_a64_gc_bcond_slot_pfix(
                 xav_a64_gc_fxv_bcond(
@@ -5653,7 +5660,9 @@ fn xav_a64_gc_wl(wl: Vec<Val>, in_m: HashMap<Val, Val>, bmap: Vec<Val>, imap: Ve
                     None
                 ),
                 top,
-                ne_p
+                ne_p,
+                xav_i1(last_ins),
+                None
             );
             let (w1, m1) = (if (ti >= 0) { xav_a64_gc_push(ti, st_t, rest, in_m) } else { (rest, in_m) });
             let (w2, m2) = if (al_wrap((bi + 1)) < bmap.len()) {

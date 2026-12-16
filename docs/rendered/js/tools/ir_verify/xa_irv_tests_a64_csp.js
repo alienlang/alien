@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 95 fns, 0 structs | 3 effectful]
+// [Alien pure view (js) | 98 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -224,7 +224,7 @@ function xavA64CspFCall(fname, ins) {
 // local
 /** @returns {readonly unknown[]} */
 function xavA64CspPosCases() {
-  return append(xavA64CspPosR1074Cases(), append(xavA64CspPosTag0Cases(), append(xavA64CspPosMovwCases(), append([
+  return append(xavA64CspPosR1074Cases(), append(xavA64CspPosTag0Cases(), append(xavA64CspPosMovwCases(), append(xavA64CspPosTstbmSlotCases(), append([
     ["a64-csp-pos-trap-user", null, xavA64CspTDump("xfn_csp3", 5n, xavA64CspFTrapu("xfn_csp3"))],
     [
       "a64-csp-pos-trap-user-far-scrub",
@@ -580,7 +580,7 @@ function xavA64CspPosCases() {
       null,
       xavA64CspNeonQ2Dump("xfn_vq_p2", [[sym("stur-d"), 8n, 29n, -32n], [sym("movz"), 5n, 7n, 0n], [sym("v-dup-gpr"), sym("d2"), 8n, 5n]], [[sym("fmov-xd"), 4n, 8n]], [[sym("ldur-d"), 8n, 29n, -32n]])
     ]
-  ], xavA64PosR703Cases()))));
+  ], xavA64PosR703Cases())))));
 }
 
 /** Build an AIR-bound `-v2` dump with a verified all-fixnum quote vector `xq_r703` for R703 bounds-checked load fixtures. */
@@ -8528,6 +8528,222 @@ function xavA64CspNegFxCmpCases() {
   ];
 }
 
+/**
+ * Build a counted-frame AArch64 GC-R14 dump exercising `(tst-bm 3 ...)` on stack slot `[x29-24]` followed by `mid`,
+ * `br`, and a reload-plus-`add-i 8` store back into `[x29-24]` before `(bl "rt_b_cons")`.
+ */
+// local
+/** @param {string} fname @param {readonly unknown[]} pre @param {readonly unknown[]} mid @param {readonly unknown[]} br @param {readonly unknown[]} post @returns {readonly unknown[]} */
+function xavA64GcTstbmSlotDump(fname, pre, mid, br, post) {
+  return xavA64CspTDump(fname, 2n, append(
+    [
+      [sym("lbl"), fname],
+      [sym("stp-pre"), 29n, 30n, 31n, -2n],
+      [sym("mov-rr"), 29n, 31n],
+      [sym("sub-i"), 31n, 31n, 32n],
+      [sym("movz"), 16n, 2n, 0n],
+      [sym("stp-off"), 19n, 16n, 29n, -2n]
+    ],
+    append(
+      pre,
+      append(
+        mid,
+        append(
+          br,
+          append(
+            post,
+            [
+              [sym("lbl"), ".Lskip"],
+              [sym("ldur-x"), 19n, 29n, -16n],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          )
+        )
+      )
+    )
+  ));
+}
+
+/** Positive AArch64 GC-R14 fixtures for `tst-bm rn 0 2` stack-slot `om[850]` and `cset eq/ne` `om[900+rd]`/`om[800+rd]`. */
+// local
+/** @returns {readonly unknown[]} */
+function xavA64CspPosTstbmSlotCases() {
+  const pre = [[sym("stur-x"), 0n, 29n, -24n], [sym("ldur-x"), 3n, 29n, -24n], [sym("tst-bm"), 3n, 0n, 2n]];
+  const use = [
+    [sym("ldur-x"), 17n, 29n, -24n],
+    [sym("add-i"), 17n, 17n, 8n],
+    [sym("stur-x"), 17n, 29n, -24n],
+    [sym("movz"), 0n, 7n, 0n],
+    [sym("movz"), 1n, 7n, 0n],
+    [sym("bl"), "rt_b_cons"]
+  ];
+  return [
+    [
+      "a64-r14-pos-tstbm-cset-eq-slot-cbz",
+      null,
+      xavA64GcTstbmSlotDump("xfn_tbm_p1", pre, [[sym("cset"), 3n, "eq"], [sym("movz"), 4n, 7n, 0n]], [[sym("cbz"), 3n, ".Lskip"]], use)
+    ],
+    [
+      "a64-r14-pos-tstbm-cset-ne-slot-cbnz",
+      null,
+      xavA64GcTstbmSlotDump("xfn_tbm_p2", pre, [[sym("cset"), 3n, "ne"]], [[sym("cbnz"), 3n, ".Lskip"]], use)
+    ],
+    [
+      "a64-r14-pos-tstbm-cset-eq-slot-cbnz-taken",
+      null,
+      xavA64GcTstbmSlotDump("xfn_tbm_p3", pre, [[sym("cset"), 3n, "eq"]], [[sym("cbnz"), 3n, ".Lfx"], [sym("b"), ".Lskip"], [sym("lbl"), ".Lfx"]], use)
+    ],
+    [
+      "a64-r14-pos-tstbm-clob-reg-bcond-slot",
+      null,
+      xavA64GcTstbmSlotDump("xfn_tbm_p4", pre, [[sym("movz"), 3n, 7n, 0n]], [[sym("bcond"), "ne", ".Lskip"]], use)
+    ]
+  ];
+}
+
+/** Negative AArch64 GC-R14 fixtures pinning soundness of `tst-bm` `om[850]` and `cset` `om[900+rd]`/`om[800+rd]`. */
+// local
+/** @returns {readonly unknown[]} */
+function xavA64CspNegTstbmSlotCases() {
+  const pre = [[sym("stur-x"), 0n, 29n, -24n], [sym("ldur-x"), 3n, 29n, -24n], [sym("tst-bm"), 3n, 0n, 2n]];
+  const use = [
+    [sym("ldur-x"), 17n, 29n, -24n],
+    [sym("add-i"), 17n, 17n, 8n],
+    [sym("stur-x"), 17n, 29n, -24n],
+    [sym("movz"), 0n, 7n, 0n],
+    [sym("movz"), 1n, 7n, 0n],
+    [sym("bl"), "rt_b_cons"]
+  ];
+  const msg = "R1 violation: raw/uninit value live in GC-root slot [x29-24] at call rt_b_cons";
+  return [
+    [
+      "a64-r14-neg-tstbm-wrong-mask",
+      null,
+      xavA64GcTstbmSlotDump("xfn_tbm_n1", [[sym("stur-x"), 0n, 29n, -24n], [sym("ldur-x"), 3n, 29n, -24n], [sym("tst-bm"), 3n, 0n, 1n]], [[sym("cset"), 3n, "eq"]], [[sym("cbz"), 3n, ".Lskip"]], use),
+      msg
+    ],
+    [
+      "a64-r14-neg-tstbm-non-alias-reg",
+      null,
+      xavA64GcTstbmSlotDump("xfn_tbm_n2", [
+        [sym("stur-x"), 0n, 29n, -24n],
+        [sym("ldur-x"), 3n, 29n, -24n],
+        [sym("mov-rr"), 3n, 1n],
+        [sym("tst-bm"), 3n, 0n, 2n]
+      ], [[sym("cset"), 3n, "eq"]], [[sym("cbz"), 3n, ".Lskip"]], use),
+      msg
+    ],
+    [
+      "a64-r14-neg-tstbm-store-before-cset",
+      null,
+      xavA64GcTstbmSlotDump("xfn_tbm_n3", pre, [[sym("stur-x"), 1n, 29n, -24n], [sym("cset"), 3n, "eq"]], [[sym("cbz"), 3n, ".Lskip"]], use),
+      msg
+    ],
+    [
+      "a64-r14-neg-tstbm-store-after-cset",
+      null,
+      xavA64GcTstbmSlotDump("xfn_tbm_n4", pre, [[sym("cset"), 3n, "eq"], [sym("stur-x"), 1n, 29n, -24n]], [[sym("cbz"), 3n, ".Lskip"]], use),
+      msg
+    ],
+    [
+      "a64-r14-neg-tstbm-heap-store-after-cset",
+      null,
+      xavA64GcTstbmSlotDump("xfn_tbm_n5", pre, [[sym("cset"), 3n, "eq"], [sym("stur-x"), 1n, 2n, 0n]], [[sym("cbz"), 3n, ".Lskip"]], use),
+      msg
+    ],
+    [
+      "a64-r14-neg-tstbm-reg-clob-after-cset",
+      null,
+      xavA64GcTstbmSlotDump("xfn_tbm_n6", pre, [[sym("cset"), 3n, "eq"], [sym("movz"), 3n, 1n, 0n]], [[sym("cbz"), 3n, ".Lskip"]], use),
+      msg
+    ],
+    [
+      "a64-r14-neg-tstbm-flags-clob-before-cset",
+      null,
+      xavA64GcTstbmSlotDump("xfn_tbm_n7", pre, [[sym("cmp-i"), 1n, 0n], [sym("cset"), 3n, "eq"]], [[sym("cbz"), 3n, ".Lskip"]], use),
+      msg
+    ],
+    [
+      "a64-r14-neg-tstbm-adds-xzr-clob-before-cset",
+      null,
+      xavA64GcTstbmSlotDump("xfn_tbm_n8", pre, [[sym("adds-i"), 31n, 1n, 0n], [sym("cset"), 3n, "eq"]], [[sym("cbz"), 3n, ".Lskip"]], use),
+      msg
+    ],
+    [
+      "a64-r14-neg-tstbm-second-tstbm-clears-850",
+      null,
+      xavA64GcTstbmSlotDump("xfn_tbm_n15", pre, [[sym("tst-bm"), 1n, 0n, 2n], [sym("cset"), 3n, "eq"]], [[sym("cbz"), 3n, ".Lskip"]], use),
+      msg
+    ],
+    [
+      "a64-r14-neg-tstbm-cset-wrong-cc",
+      null,
+      xavA64GcTstbmSlotDump("xfn_tbm_n9", pre, [[sym("cset"), 3n, "gt"]], [[sym("cbz"), 3n, ".Lskip"]], use),
+      msg
+    ],
+    [
+      "a64-r14-neg-tstbm-cset-eq-wrong-pol",
+      null,
+      xavA64GcTstbmSlotDump("xfn_tbm_n10", pre, [[sym("cset"), 3n, "eq"]], [[sym("cbnz"), 3n, ".Lskip"]], use),
+      msg
+    ],
+    [
+      "a64-r14-neg-tstbm-cset-ne-wrong-pol",
+      null,
+      xavA64GcTstbmSlotDump("xfn_tbm_n11", pre, [[sym("cset"), 3n, "ne"]], [[sym("cbz"), 3n, ".Lskip"]], use),
+      msg
+    ],
+    [
+      "a64-r14-neg-tstbm-cset-eq-cmp0-inv",
+      null,
+      xavA64GcTstbmSlotDump("xfn_tbm_n12", pre, [[sym("cset"), 3n, "eq"], [sym("cmp-i"), 3n, 0n]], [[sym("bcond"), "ne", ".Lskip"]], use),
+      msg
+    ],
+    [
+      "a64-r14-neg-tstbm-call-kills-cset",
+      null,
+      xavA64CspTDump("xfn_tbm_n13", 2n, [
+        [sym("lbl"), "xfn_tbm_n13"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 32n],
+        [sym("movz"), 16n, 2n, 0n],
+        [sym("stp-off"), 19n, 16n, 29n, -2n],
+        [sym("stur-x"), 23n, 29n, -32n],
+        [sym("stur-x"), 0n, 29n, -24n],
+        [sym("ldur-x"), 3n, 29n, -24n],
+        [sym("tst-bm"), 3n, 0n, 2n],
+        [sym("cset"), 23n, "eq"],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("movz"), 1n, 7n, 0n],
+        [sym("bl"), "rt_b_cons"],
+        [sym("cbz"), 23n, ".Lskip"],
+        [sym("ldur-x"), 17n, 29n, -24n],
+        [sym("add-i"), 17n, 17n, 8n],
+        [sym("stur-x"), 17n, 29n, -24n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("movz"), 1n, 7n, 0n],
+        [sym("bl"), "rt_b_cons"],
+        [sym("lbl"), ".Lskip"],
+        [sym("ldur-x"), 23n, 29n, -32n],
+        [sym("ldur-x"), 19n, 29n, -16n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      msg
+    ],
+    [
+      "a64-r14-neg-tstbm-raw-slot-not-upgraded",
+      null,
+      xavA64GcTstbmSlotDump("xfn_tbm_n14", [[sym("add-i"), 3n, 0n, 1n], [sym("stur-x"), 3n, 29n, -24n], [sym("tst-bm"), 3n, 0n, 2n]], [[sym("cset"), 3n, "eq"]], [[sym("cbz"), 3n, ".Lskip"]], [[sym("movz"), 0n, 7n, 0n], [sym("movz"), 1n, 7n, 0n], [sym("bl"), "rt_b_cons"]]),
+      msg
+    ]
+  ];
+}
+
 /** All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures. */
 // local
 /** @returns {readonly unknown[]} */
@@ -8562,7 +8778,10 @@ function xavA64NegCspCases() {
                               xavA64CspNegStrEqCases(),
                               append(
                                 xavA64CspNegVdupQCases(),
-                                append(xavA64CspNegFxCmpCases(), append(xavA64NegWrapCases(), xavA64NegX27PinCases()))
+                                append(
+                                  xavA64CspNegFxCmpCases(),
+                                  append(xavA64CspNegTstbmSlotCases(), append(xavA64NegWrapCases(), xavA64NegX27PinCases()))
+                                )
                               )
                             )
                           )

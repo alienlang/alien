@@ -6847,8 +6847,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Invalidate ALL stack-slot copy aliases (`om[512..542]`) on any non-FP-tracked memory store (defense-in-depth).
-/// Invalidate all stack-slot copy aliases (`om[512+r]`) and slot tag-tests (`om[800+r]`, `om[850]`).
+/// Invalidate all stack-slot copy aliases (`om[512+r]`) and slot tag-tests (`om[800+r]`, `om[850]`, `om[900+r]`).
 // local
 [[nodiscard]] XaiIntIntMap xav_a64_gc_orrm_kill_all_stk(std::vector<AlVal> ks, XaiIntIntMap om) {
   if (al_list_empty(ks)) {
@@ -6860,7 +6859,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       [&]() -> AlVal {
         if (((k >= int64_t{512}) && (k < int64_t{543})) ||
           ((k >= int64_t{800}) && (k < int64_t{831})) ||
-          (k == int64_t{850})) {
+          (k == int64_t{850}) ||
+          ((k >= int64_t{900}) && (k < int64_t{931}))) {
           return al_del(om, k);
         } else {
           return om;
@@ -6870,7 +6870,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Invalidate any stack-slot copy alias (`om[512+r]`) or slot tag-test (`om[800+r]`, `om[850]`) overlapping `[lo, hi)`.
+/// Invalidate any stack-slot copy alias (`om[512+r]`) or slot tag-test (`om[800+r]`, `om[850]`, `om[900+r]`) overlapping `[lo, hi)`.
 // local
 [[nodiscard]] XaiIntIntMap xav_a64_gc_orrm_kill_stk(std::vector<AlVal> ks, XaiIntIntMap om, int64_t lo, int64_t hi) {
   if (al_list_empty(ks)) {
@@ -6880,7 +6880,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     const auto w = al_get(om, k);
     const auto hit = ((((k >= int64_t{512}) && (k < int64_t{543})) ||
         ((k >= int64_t{800}) && (k < int64_t{831})) ||
-        (k == int64_t{850})) &&
+        (k == int64_t{850}) ||
+        ((k >= int64_t{900}) && (k < int64_t{931}))) &&
       (w < hi) &&
       (al_fx_add(w, int64_t{8}) > lo));
     return xav_a64_gc_orrm_kill_stk(
@@ -7525,7 +7526,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           int64_t{0},
           int64_t{-2},
           pfix,
-          om
+          al_del(om, int64_t{850})
         );
       } else {
         return st0;
@@ -8244,7 +8245,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       int64_t{0},
       int64_t{-2},
       pf,
-      om
+      xav_a64_gc_orrm_kill_all_stk(al_map_keys(om), om)
     ), "");
   } else if (al_eq(op, al_sym("mov-rr")) &&
     al_equal(xav_i1(ins), int64_t{31}) &&
@@ -8380,7 +8381,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     al_equal(xav_i3(ins), int64_t{2})) {
     const auto rn = xav_i1(ins);
     const auto fm = al_if(((rn >= int64_t{0}) && (rn < int64_t{31})), [&]() { return (xav_bit(rn) | al_map_get_or(om, rn, int64_t{0})); }, [&]() { return int64_t{0}; });
-    const auto om1 = al_del(al_del(al_del(om, int64_t{131}), int64_t{640}), int64_t{850});
+    const auto om1 = xav_a64_gc_tstbm_slot_om(al_del(al_del(om, int64_t{131}), int64_t{640}), rn);
     return std::make_tuple(true, xav_a64_gc_mk(
       al_at_c<0>(st0),
       al_truthy(al_at_c<1>(st0)),
@@ -9056,7 +9057,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
           true
         ),
         top,
-        eq_p
+        eq_p,
+        xav_i1(last_ins),
+        true
       );
       const auto st_f = xav_a64_gc_bcond_slot_pfix(
         xav_a64_gc_fxv_bcond(
@@ -9087,7 +9090,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
           nullptr
         ),
         top,
-        ne_p
+        ne_p,
+        xav_i1(last_ins),
+        nullptr
       );
       const auto [w1, m1] = [&]() -> std::tuple<AlVal, AlVal> {
         if (ti >= int64_t{0}) {

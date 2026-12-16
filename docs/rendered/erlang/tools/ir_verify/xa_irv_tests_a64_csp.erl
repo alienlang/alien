@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 95 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 98 fns, 0 structs | 3 effectful]
 -module(alien_mod).
 -export([xav_a64_csp_t_ev/1, xav_a64_csp_real_cases/2]).
 
@@ -166,7 +166,7 @@ xav_a64_csp_f_call(Fname, Ins) ->
 % local
 % -spec xav_a64_csp_pos_cases() -> list().
 xav_a64_csp_pos_cases() ->
-    (xav_a64_csp_pos_r1074_cases() ++ (xav_a64_csp_pos_tag0_cases() ++ (xav_a64_csp_pos_movw_cases() ++ ([
+    (xav_a64_csp_pos_r1074_cases() ++ (xav_a64_csp_pos_tag0_cases() ++ (xav_a64_csp_pos_movw_cases() ++ (xav_a64_csp_pos_tstbm_slot_cases() ++ ([
     ["a64-csp-pos-trap-user", nil, xav_a64_csp_t_dump("xfn_csp3", 5, xav_a64_csp_f_trapu("xfn_csp3"))],
     [
         "a64-csp-pos-trap-user-far-scrub",
@@ -598,7 +598,7 @@ xav_a64_csp_pos_cases() ->
             [['ldur-d', 8, 29, -32]]
         )
     ]
-] ++ xav_a64_pos_r703_cases())))).
+] ++ xav_a64_pos_r703_cases()))))).
 
 %% Build an AIR-bound `-v2` dump with a verified all-fixnum quote vector `xq_r703` for R703 bounds-checked load fixtures.
 % local
@@ -8392,11 +8392,282 @@ xav_a64_csp_neg_fx_cmp_cases() ->
         ]
     ].
 
+%% Build a counted-frame AArch64 GC-R14 dump exercising `(tst-bm 3 ...)` on stack slot `[x29-24]` followed by `mid`,
+%% `br`, and a reload-plus-`add-i 8` store back into `[x29-24]` before `(bl "rt_b_cons")`.
+% local
+% -spec xav_a64_gc_tstbm_slot_dump(string(), list(), list(), list(), list()) -> list().
+xav_a64_gc_tstbm_slot_dump(Fname, Pre, Mid, Br, Post) ->
+    xav_a64_csp_t_dump(
+        Fname,
+        2,
+        ([
+            [lbl, Fname],
+            ['stp-pre', 29, 30, 31, -2],
+            ['mov-rr', 29, 31],
+            ['sub-i', 31, 31, 32],
+            [movz, 16, 2, 0],
+            ['stp-off', 19, 16, 29, -2]
+        ] ++ (Pre ++ (Mid ++ (Br ++ (Post ++ [[lbl, ".Lskip"], ['ldur-x', 19, 29, -16], ['mov-rr', 31, 29], ['ldp-post', 29, 30, 31, 2], [ret]])))))
+    ).
+
+%% Positive AArch64 GC-R14 fixtures for `tst-bm rn 0 2` stack-slot `om[850]` and `cset eq/ne` `om[900+rd]`/`om[800+rd]`.
+% local
+% -spec xav_a64_csp_pos_tstbm_slot_cases() -> list().
+xav_a64_csp_pos_tstbm_slot_cases() ->
+    Pre = [['stur-x', 0, 29, -24], ['ldur-x', 3, 29, -24], ['tst-bm', 3, 0, 2]],
+    Use = [
+        ['ldur-x', 17, 29, -24],
+        ['add-i', 17, 17, 8],
+        ['stur-x', 17, 29, -24],
+        [movz, 0, 7, 0],
+        [movz, 1, 7, 0],
+        [bl, "rt_b_cons"]
+    ],
+    [
+        [
+            "a64-r14-pos-tstbm-cset-eq-slot-cbz",
+            nil,
+            xav_a64_gc_tstbm_slot_dump(
+                "xfn_tbm_p1",
+                Pre,
+                [[cset, 3, "eq"], [movz, 4, 7, 0]],
+                [[cbz, 3, ".Lskip"]],
+                Use
+            )
+        ],
+        [
+            "a64-r14-pos-tstbm-cset-ne-slot-cbnz",
+            nil,
+            xav_a64_gc_tstbm_slot_dump("xfn_tbm_p2", Pre, [[cset, 3, "ne"]], [[cbnz, 3, ".Lskip"]], Use)
+        ],
+        [
+            "a64-r14-pos-tstbm-cset-eq-slot-cbnz-taken",
+            nil,
+            xav_a64_gc_tstbm_slot_dump(
+                "xfn_tbm_p3",
+                Pre,
+                [[cset, 3, "eq"]],
+                [[cbnz, 3, ".Lfx"], [b, ".Lskip"], [lbl, ".Lfx"]],
+                Use
+            )
+        ],
+        [
+            "a64-r14-pos-tstbm-clob-reg-bcond-slot",
+            nil,
+            xav_a64_gc_tstbm_slot_dump("xfn_tbm_p4", Pre, [[movz, 3, 7, 0]], [[bcond, "ne", ".Lskip"]], Use)
+        ]
+    ].
+
+%% Negative AArch64 GC-R14 fixtures pinning soundness of `tst-bm` `om[850]` and `cset` `om[900+rd]`/`om[800+rd]`.
+% local
+% -spec xav_a64_csp_neg_tstbm_slot_cases() -> list().
+xav_a64_csp_neg_tstbm_slot_cases() ->
+    Pre = [['stur-x', 0, 29, -24], ['ldur-x', 3, 29, -24], ['tst-bm', 3, 0, 2]],
+    Use = [
+        ['ldur-x', 17, 29, -24],
+        ['add-i', 17, 17, 8],
+        ['stur-x', 17, 29, -24],
+        [movz, 0, 7, 0],
+        [movz, 1, 7, 0],
+        [bl, "rt_b_cons"]
+    ],
+    Msg = "R1 violation: raw/uninit value live in GC-root slot [x29-24] at call rt_b_cons",
+    [
+        [
+            "a64-r14-neg-tstbm-wrong-mask",
+            nil,
+            xav_a64_gc_tstbm_slot_dump(
+                "xfn_tbm_n1",
+                [['stur-x', 0, 29, -24], ['ldur-x', 3, 29, -24], ['tst-bm', 3, 0, 1]],
+                [[cset, 3, "eq"]],
+                [[cbz, 3, ".Lskip"]],
+                Use
+            ),
+            Msg
+        ],
+        [
+            "a64-r14-neg-tstbm-non-alias-reg",
+            nil,
+            xav_a64_gc_tstbm_slot_dump(
+                "xfn_tbm_n2",
+                [['stur-x', 0, 29, -24], ['ldur-x', 3, 29, -24], ['mov-rr', 3, 1], ['tst-bm', 3, 0, 2]],
+                [[cset, 3, "eq"]],
+                [[cbz, 3, ".Lskip"]],
+                Use
+            ),
+            Msg
+        ],
+        [
+            "a64-r14-neg-tstbm-store-before-cset",
+            nil,
+            xav_a64_gc_tstbm_slot_dump(
+                "xfn_tbm_n3",
+                Pre,
+                [['stur-x', 1, 29, -24], [cset, 3, "eq"]],
+                [[cbz, 3, ".Lskip"]],
+                Use
+            ),
+            Msg
+        ],
+        [
+            "a64-r14-neg-tstbm-store-after-cset",
+            nil,
+            xav_a64_gc_tstbm_slot_dump(
+                "xfn_tbm_n4",
+                Pre,
+                [[cset, 3, "eq"], ['stur-x', 1, 29, -24]],
+                [[cbz, 3, ".Lskip"]],
+                Use
+            ),
+            Msg
+        ],
+        [
+            "a64-r14-neg-tstbm-heap-store-after-cset",
+            nil,
+            xav_a64_gc_tstbm_slot_dump(
+                "xfn_tbm_n5",
+                Pre,
+                [[cset, 3, "eq"], ['stur-x', 1, 2, 0]],
+                [[cbz, 3, ".Lskip"]],
+                Use
+            ),
+            Msg
+        ],
+        [
+            "a64-r14-neg-tstbm-reg-clob-after-cset",
+            nil,
+            xav_a64_gc_tstbm_slot_dump(
+                "xfn_tbm_n6",
+                Pre,
+                [[cset, 3, "eq"], [movz, 3, 1, 0]],
+                [[cbz, 3, ".Lskip"]],
+                Use
+            ),
+            Msg
+        ],
+        [
+            "a64-r14-neg-tstbm-flags-clob-before-cset",
+            nil,
+            xav_a64_gc_tstbm_slot_dump(
+                "xfn_tbm_n7",
+                Pre,
+                [['cmp-i', 1, 0], [cset, 3, "eq"]],
+                [[cbz, 3, ".Lskip"]],
+                Use
+            ),
+            Msg
+        ],
+        [
+            "a64-r14-neg-tstbm-adds-xzr-clob-before-cset",
+            nil,
+            xav_a64_gc_tstbm_slot_dump(
+                "xfn_tbm_n8",
+                Pre,
+                [['adds-i', 31, 1, 0], [cset, 3, "eq"]],
+                [[cbz, 3, ".Lskip"]],
+                Use
+            ),
+            Msg
+        ],
+        [
+            "a64-r14-neg-tstbm-second-tstbm-clears-850",
+            nil,
+            xav_a64_gc_tstbm_slot_dump(
+                "xfn_tbm_n15",
+                Pre,
+                [['tst-bm', 1, 0, 2], [cset, 3, "eq"]],
+                [[cbz, 3, ".Lskip"]],
+                Use
+            ),
+            Msg
+        ],
+        [
+            "a64-r14-neg-tstbm-cset-wrong-cc",
+            nil,
+            xav_a64_gc_tstbm_slot_dump("xfn_tbm_n9", Pre, [[cset, 3, "gt"]], [[cbz, 3, ".Lskip"]], Use),
+            Msg
+        ],
+        [
+            "a64-r14-neg-tstbm-cset-eq-wrong-pol",
+            nil,
+            xav_a64_gc_tstbm_slot_dump("xfn_tbm_n10", Pre, [[cset, 3, "eq"]], [[cbnz, 3, ".Lskip"]], Use),
+            Msg
+        ],
+        [
+            "a64-r14-neg-tstbm-cset-ne-wrong-pol",
+            nil,
+            xav_a64_gc_tstbm_slot_dump("xfn_tbm_n11", Pre, [[cset, 3, "ne"]], [[cbz, 3, ".Lskip"]], Use),
+            Msg
+        ],
+        [
+            "a64-r14-neg-tstbm-cset-eq-cmp0-inv",
+            nil,
+            xav_a64_gc_tstbm_slot_dump(
+                "xfn_tbm_n12",
+                Pre,
+                [[cset, 3, "eq"], ['cmp-i', 3, 0]],
+                [[bcond, "ne", ".Lskip"]],
+                Use
+            ),
+            Msg
+        ],
+        [
+            "a64-r14-neg-tstbm-call-kills-cset",
+            nil,
+            xav_a64_csp_t_dump(
+                "xfn_tbm_n13",
+                2,
+                [
+                    [lbl, "xfn_tbm_n13"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    [movz, 16, 2, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    ['stur-x', 23, 29, -32],
+                    ['stur-x', 0, 29, -24],
+                    ['ldur-x', 3, 29, -24],
+                    ['tst-bm', 3, 0, 2],
+                    [cset, 23, "eq"],
+                    [movz, 0, 7, 0],
+                    [movz, 1, 7, 0],
+                    [bl, "rt_b_cons"],
+                    [cbz, 23, ".Lskip"],
+                    ['ldur-x', 17, 29, -24],
+                    ['add-i', 17, 17, 8],
+                    ['stur-x', 17, 29, -24],
+                    [movz, 0, 7, 0],
+                    [movz, 1, 7, 0],
+                    [bl, "rt_b_cons"],
+                    [lbl, ".Lskip"],
+                    ['ldur-x', 23, 29, -32],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            Msg
+        ],
+        [
+            "a64-r14-neg-tstbm-raw-slot-not-upgraded",
+            nil,
+            xav_a64_gc_tstbm_slot_dump(
+                "xfn_tbm_n14",
+                [['add-i', 3, 0, 1], ['stur-x', 3, 29, -24], ['tst-bm', 3, 0, 2]],
+                [[cset, 3, "eq"]],
+                [[cbz, 3, ".Lskip"]],
+                [[movz, 0, 7, 0], [movz, 1, 7, 0], [bl, "rt_b_cons"]]
+            ),
+            Msg
+        ]
+    ].
+
 %% All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures.
 % local
 % -spec xav_a64_neg_csp_cases() -> list().
 xav_a64_neg_csp_cases() ->
-    (xav_a64_neg_csp_cases_a() ++ (xav_a64_neg_csp_cases_b() ++ (xav_a64_neg_csp_cases_c() ++ (xav_a64_neg_gc_r14_cases() ++ (xav_a64_neg_gc_r14_cases_b() ++ (xav_a64_neg_gc_csop_cases() ++ (xav_a64_neg_r672_cases() ++ (xav_a64_neg_gc_bm0_csel_cases() ++ (xav_a64_neg_r703_cases() ++ (xav_a64_neg_l2_cases() ++ (xav_a64_csp_neg_r1074_cases() ++ (xav_a64_csp_neg_tag0_cases() ++ (xav_a64_csp_neg_movw_cases() ++ (xav_a64_csp_neg_str_eq_cases() ++ (xav_a64_csp_neg_vdup_q_cases() ++ (xav_a64_csp_neg_fx_cmp_cases() ++ (xav_a64_neg_wrap_cases() ++ xav_a64_neg_x27_pin_cases()))))))))))))))))).
+    (xav_a64_neg_csp_cases_a() ++ (xav_a64_neg_csp_cases_b() ++ (xav_a64_neg_csp_cases_c() ++ (xav_a64_neg_gc_r14_cases() ++ (xav_a64_neg_gc_r14_cases_b() ++ (xav_a64_neg_gc_csop_cases() ++ (xav_a64_neg_r672_cases() ++ (xav_a64_neg_gc_bm0_csel_cases() ++ (xav_a64_neg_r703_cases() ++ (xav_a64_neg_l2_cases() ++ (xav_a64_csp_neg_r1074_cases() ++ (xav_a64_csp_neg_tag0_cases() ++ (xav_a64_csp_neg_movw_cases() ++ (xav_a64_csp_neg_str_eq_cases() ++ (xav_a64_csp_neg_vdup_q_cases() ++ (xav_a64_csp_neg_fx_cmp_cases() ++ (xav_a64_csp_neg_tstbm_slot_cases() ++ (xav_a64_neg_wrap_cases() ++ xav_a64_neg_x27_pin_cases())))))))))))))))))).
 
 %% `xs` without its first `k` elements.
 % local

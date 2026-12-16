@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 95 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 98 fns, 0 structs | 3 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -184,7 +184,7 @@ fn xav_a64_csp_f_call(fname: String, ins: Vec<Val>) -> Vec<Val> {
 /// Positive machine-only csp-v1 fixtures.
 // local
 fn xav_a64_csp_pos_cases() -> Vec<Val> {
-    append(xav_a64_csp_pos_r1074_cases(), append(xav_a64_csp_pos_tag0_cases(), append(xav_a64_csp_pos_movw_cases(), append(vec![
+    append(xav_a64_csp_pos_r1074_cases(), append(xav_a64_csp_pos_tag0_cases(), append(xav_a64_csp_pos_movw_cases(), append(xav_a64_csp_pos_tstbm_slot_cases(), append(vec![
         vec![
             "a64-csp-pos-trap-user",
             None,
@@ -548,7 +548,7 @@ fn xav_a64_csp_pos_cases() -> Vec<Val> {
                 vec![sym("v-dup-gpr"), sym("d2"), 8, 5]
             ], vec![vec![sym("fmov-xd"), 4, 8]], vec![vec![sym("ldur-d"), 8, 29, -32]])
         ]
-    ], xav_a64_pos_r703_cases()))))
+    ], xav_a64_pos_r703_cases())))))
 }
 
 /// Build an AIR-bound `-v2` dump with a verified all-fixnum quote vector `xq_r703` for R703 bounds-checked load fixtures.
@@ -8791,6 +8791,217 @@ fn xav_a64_csp_neg_fx_cmp_cases() -> Vec<Val> {
     ]
 }
 
+/// Build a counted-frame AArch64 GC-R14 dump exercising `(tst-bm 3 ...)` on stack slot `[x29-24]` followed by `mid`,
+/// `br`, and a reload-plus-`add-i 8` store back into `[x29-24]` before `(bl "rt_b_cons")`.
+// local
+fn xav_a64_gc_tstbm_slot_dump(fname: String, pre: Vec<Val>, mid: Vec<Val>, br: Vec<Val>, post: Vec<Val>) -> Vec<Val> {
+    xav_a64_csp_t_dump(fname, 2, append(
+        vec![
+            vec![sym("lbl"), fname],
+            vec![sym("stp-pre"), 29, 30, 31, -2],
+            vec![sym("mov-rr"), 29, 31],
+            vec![sym("sub-i"), 31, 31, 32],
+            vec![sym("movz"), 16, 2, 0],
+            vec![sym("stp-off"), 19, 16, 29, -2]
+        ],
+        append(
+            pre,
+            append(
+                mid,
+                append(
+                    br,
+                    append(
+                        post,
+                        vec![
+                            vec![sym("lbl"), ".Lskip"],
+                            vec![sym("ldur-x"), 19, 29, -16],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    )
+                )
+            )
+        )
+    ))
+}
+
+/// Positive AArch64 GC-R14 fixtures for `tst-bm rn 0 2` stack-slot `om[850]` and `cset eq/ne` `om[900+rd]`/`om[800+rd]`.
+// local
+fn xav_a64_csp_pos_tstbm_slot_cases() -> Vec<Val> {
+    let pre = vec![vec![sym("stur-x"), 0, 29, -24], vec![sym("ldur-x"), 3, 29, -24], vec![sym("tst-bm"), 3, 0, 2]];
+    let use_ = vec![
+        vec![sym("ldur-x"), 17, 29, -24],
+        vec![sym("add-i"), 17, 17, 8],
+        vec![sym("stur-x"), 17, 29, -24],
+        vec![sym("movz"), 0, 7, 0],
+        vec![sym("movz"), 1, 7, 0],
+        vec![sym("bl"), "rt_b_cons"]
+    ];
+    vec![
+        vec![
+            "a64-r14-pos-tstbm-cset-eq-slot-cbz",
+            None,
+            xav_a64_gc_tstbm_slot_dump("xfn_tbm_p1", pre, vec![vec![sym("cset"), 3, "eq"], vec![sym("movz"), 4, 7, 0]], vec![vec![sym("cbz"), 3, ".Lskip"]], use_)
+        ],
+        vec![
+            "a64-r14-pos-tstbm-cset-ne-slot-cbnz",
+            None,
+            xav_a64_gc_tstbm_slot_dump("xfn_tbm_p2", pre, vec![vec![sym("cset"), 3, "ne"]], vec![vec![sym("cbnz"), 3, ".Lskip"]], use_)
+        ],
+        vec![
+            "a64-r14-pos-tstbm-cset-eq-slot-cbnz-taken",
+            None,
+            xav_a64_gc_tstbm_slot_dump("xfn_tbm_p3", pre, vec![vec![sym("cset"), 3, "eq"]], vec![vec![sym("cbnz"), 3, ".Lfx"], vec![sym("b"), ".Lskip"], vec![sym("lbl"), ".Lfx"]], use_)
+        ],
+        vec![
+            "a64-r14-pos-tstbm-clob-reg-bcond-slot",
+            None,
+            xav_a64_gc_tstbm_slot_dump("xfn_tbm_p4", pre, vec![vec![sym("movz"), 3, 7, 0]], vec![vec![sym("bcond"), "ne", ".Lskip"]], use_)
+        ]
+    ]
+}
+
+/// Negative AArch64 GC-R14 fixtures pinning soundness of `tst-bm` `om[850]` and `cset` `om[900+rd]`/`om[800+rd]`.
+// local
+fn xav_a64_csp_neg_tstbm_slot_cases() -> Vec<Val> {
+    let pre = vec![vec![sym("stur-x"), 0, 29, -24], vec![sym("ldur-x"), 3, 29, -24], vec![sym("tst-bm"), 3, 0, 2]];
+    let use_ = vec![
+        vec![sym("ldur-x"), 17, 29, -24],
+        vec![sym("add-i"), 17, 17, 8],
+        vec![sym("stur-x"), 17, 29, -24],
+        vec![sym("movz"), 0, 7, 0],
+        vec![sym("movz"), 1, 7, 0],
+        vec![sym("bl"), "rt_b_cons"]
+    ];
+    let msg = "R1 violation: raw/uninit value live in GC-root slot [x29-24] at call rt_b_cons";
+    vec![
+        vec![
+            "a64-r14-neg-tstbm-wrong-mask",
+            None,
+            xav_a64_gc_tstbm_slot_dump("xfn_tbm_n1", vec![vec![sym("stur-x"), 0, 29, -24], vec![sym("ldur-x"), 3, 29, -24], vec![sym("tst-bm"), 3, 0, 1]], vec![vec![sym("cset"), 3, "eq"]], vec![vec![sym("cbz"), 3, ".Lskip"]], use_),
+            msg
+        ],
+        vec![
+            "a64-r14-neg-tstbm-non-alias-reg",
+            None,
+            xav_a64_gc_tstbm_slot_dump("xfn_tbm_n2", vec![
+                vec![sym("stur-x"), 0, 29, -24],
+                vec![sym("ldur-x"), 3, 29, -24],
+                vec![sym("mov-rr"), 3, 1],
+                vec![sym("tst-bm"), 3, 0, 2]
+            ], vec![vec![sym("cset"), 3, "eq"]], vec![vec![sym("cbz"), 3, ".Lskip"]], use_),
+            msg
+        ],
+        vec![
+            "a64-r14-neg-tstbm-store-before-cset",
+            None,
+            xav_a64_gc_tstbm_slot_dump("xfn_tbm_n3", pre, vec![vec![sym("stur-x"), 1, 29, -24], vec![sym("cset"), 3, "eq"]], vec![vec![sym("cbz"), 3, ".Lskip"]], use_),
+            msg
+        ],
+        vec![
+            "a64-r14-neg-tstbm-store-after-cset",
+            None,
+            xav_a64_gc_tstbm_slot_dump("xfn_tbm_n4", pre, vec![vec![sym("cset"), 3, "eq"], vec![sym("stur-x"), 1, 29, -24]], vec![vec![sym("cbz"), 3, ".Lskip"]], use_),
+            msg
+        ],
+        vec![
+            "a64-r14-neg-tstbm-heap-store-after-cset",
+            None,
+            xav_a64_gc_tstbm_slot_dump("xfn_tbm_n5", pre, vec![vec![sym("cset"), 3, "eq"], vec![sym("stur-x"), 1, 2, 0]], vec![vec![sym("cbz"), 3, ".Lskip"]], use_),
+            msg
+        ],
+        vec![
+            "a64-r14-neg-tstbm-reg-clob-after-cset",
+            None,
+            xav_a64_gc_tstbm_slot_dump("xfn_tbm_n6", pre, vec![vec![sym("cset"), 3, "eq"], vec![sym("movz"), 3, 1, 0]], vec![vec![sym("cbz"), 3, ".Lskip"]], use_),
+            msg
+        ],
+        vec![
+            "a64-r14-neg-tstbm-flags-clob-before-cset",
+            None,
+            xav_a64_gc_tstbm_slot_dump("xfn_tbm_n7", pre, vec![vec![sym("cmp-i"), 1, 0], vec![sym("cset"), 3, "eq"]], vec![vec![sym("cbz"), 3, ".Lskip"]], use_),
+            msg
+        ],
+        vec![
+            "a64-r14-neg-tstbm-adds-xzr-clob-before-cset",
+            None,
+            xav_a64_gc_tstbm_slot_dump("xfn_tbm_n8", pre, vec![vec![sym("adds-i"), 31, 1, 0], vec![sym("cset"), 3, "eq"]], vec![vec![sym("cbz"), 3, ".Lskip"]], use_),
+            msg
+        ],
+        vec![
+            "a64-r14-neg-tstbm-second-tstbm-clears-850",
+            None,
+            xav_a64_gc_tstbm_slot_dump("xfn_tbm_n15", pre, vec![vec![sym("tst-bm"), 1, 0, 2], vec![sym("cset"), 3, "eq"]], vec![vec![sym("cbz"), 3, ".Lskip"]], use_),
+            msg
+        ],
+        vec![
+            "a64-r14-neg-tstbm-cset-wrong-cc",
+            None,
+            xav_a64_gc_tstbm_slot_dump("xfn_tbm_n9", pre, vec![vec![sym("cset"), 3, "gt"]], vec![vec![sym("cbz"), 3, ".Lskip"]], use_),
+            msg
+        ],
+        vec![
+            "a64-r14-neg-tstbm-cset-eq-wrong-pol",
+            None,
+            xav_a64_gc_tstbm_slot_dump("xfn_tbm_n10", pre, vec![vec![sym("cset"), 3, "eq"]], vec![vec![sym("cbnz"), 3, ".Lskip"]], use_),
+            msg
+        ],
+        vec![
+            "a64-r14-neg-tstbm-cset-ne-wrong-pol",
+            None,
+            xav_a64_gc_tstbm_slot_dump("xfn_tbm_n11", pre, vec![vec![sym("cset"), 3, "ne"]], vec![vec![sym("cbz"), 3, ".Lskip"]], use_),
+            msg
+        ],
+        vec![
+            "a64-r14-neg-tstbm-cset-eq-cmp0-inv",
+            None,
+            xav_a64_gc_tstbm_slot_dump("xfn_tbm_n12", pre, vec![vec![sym("cset"), 3, "eq"], vec![sym("cmp-i"), 3, 0]], vec![vec![sym("bcond"), "ne", ".Lskip"]], use_),
+            msg
+        ],
+        vec![
+            "a64-r14-neg-tstbm-call-kills-cset",
+            None,
+            xav_a64_csp_t_dump("xfn_tbm_n13", 2, vec![
+                vec![sym("lbl"), "xfn_tbm_n13"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("movz"), 16, 2, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("stur-x"), 23, 29, -32],
+                vec![sym("stur-x"), 0, 29, -24],
+                vec![sym("ldur-x"), 3, 29, -24],
+                vec![sym("tst-bm"), 3, 0, 2],
+                vec![sym("cset"), 23, "eq"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("movz"), 1, 7, 0],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("cbz"), 23, ".Lskip"],
+                vec![sym("ldur-x"), 17, 29, -24],
+                vec![sym("add-i"), 17, 17, 8],
+                vec![sym("stur-x"), 17, 29, -24],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("movz"), 1, 7, 0],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("lbl"), ".Lskip"],
+                vec![sym("ldur-x"), 23, 29, -32],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            msg
+        ],
+        vec![
+            "a64-r14-neg-tstbm-raw-slot-not-upgraded",
+            None,
+            xav_a64_gc_tstbm_slot_dump("xfn_tbm_n14", vec![vec![sym("add-i"), 3, 0, 1], vec![sym("stur-x"), 3, 29, -24], vec![sym("tst-bm"), 3, 0, 2]], vec![vec![sym("cset"), 3, "eq"]], vec![vec![sym("cbz"), 3, ".Lskip"]], vec![vec![sym("movz"), 0, 7, 0], vec![sym("movz"), 1, 7, 0], vec![sym("bl"), "rt_b_cons"]]),
+            msg
+        ]
+    ]
+}
+
 /// All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures.
 // local
 fn xav_a64_neg_csp_cases() -> Vec<Val> {
@@ -8826,7 +9037,10 @@ fn xav_a64_neg_csp_cases() -> Vec<Val> {
                                                                 xav_a64_csp_neg_vdup_q_cases(),
                                                                 append(
                                                                     xav_a64_csp_neg_fx_cmp_cases(),
-                                                                    append(xav_a64_neg_wrap_cases(), xav_a64_neg_x27_pin_cases())
+                                                                    append(
+                                                                        xav_a64_csp_neg_tstbm_slot_cases(),
+                                                                        append(xav_a64_neg_wrap_cases(), xav_a64_neg_x27_pin_cases())
+                                                                    )
                                                                 )
                                                             )
                                                         )
