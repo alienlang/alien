@@ -53,7 +53,7 @@
 
 ;; Materialize f64 bits into FPR `freg` with the shortest sequence: `movi` for +0.0, one `fmov #imm8`, a deduplicated
 ;; data-pool `adrp`+`add`+`ldr d` through GPR `tmp` when move-wide needs >= 3 insns, else move-wide + `fmov`.
-(def xa-be-a64-emit-f64-bits-fpr (bits freg tmp st)
+(def- xa-be-a64-emit-f64-bits-fpr (bits freg tmp st)
   (let ((imm8 (xa-be-a64-fmov-imm8 bits)))
     (cond
       ((equal bits 0) (xa-be-a64-emit (list 'v-movi0 freg) st))
@@ -159,7 +159,7 @@
       (t nil))))
 
 ;; Scan one block's instructions for NHR eligibility, threading the dependency state (nil stops the scan).
-(def xa-be-a64-nhr-inst-deps (insts i n deps)
+(def- xa-be-a64-nhr-inst-deps (insts i n deps)
   (if (or (null deps) (fx>= i n))
     deps
     (let* ((ins (xa-air-v-inst-at insts i))
@@ -174,7 +174,7 @@
       (xa-be-a64-nhr-inst-deps insts (fx+ i 1) n d1))))
 
 ;; Scan every block (handler blocks and user traps disqualify; tail calls count as call-graph edges).
-(def xa-be-a64-nhr-blk-deps (blocks i n deps)
+(def- xa-be-a64-nhr-blk-deps (blocks i n deps)
   (if (or (null deps) (fx>= i n))
     deps
     (let* ((blk (xa-air-v-blk-at blocks i))
@@ -193,12 +193,12 @@
         (xa-be-a64-nhr-inst-deps (xa-air-blk-insts blk) 0 (xa-air-v-ninsts (xa-air-blk-insts blk)) d1)))))
 
 ;; Dependency state of one AIR-L function: t (leaf-like), a callee name list, or nil (not NHR).
-(def xa-be-a64-nhr-fn-deps (fn)
+(def- xa-be-a64-nhr-fn-deps (fn)
   (let ((blocks (xa-air-fn-blocks fn)))
     (xa-be-a64-nhr-blk-deps blocks 0 (xa-air-v-nblks blocks) t)))
 
 ;; Collect optimistic NHR candidates and their call-graph edges for greatest-fixpoint pruning.
-(def xa-be-a64-nhr-init (funcs candidates edges)
+(def- xa-be-a64-nhr-init (funcs candidates edges)
   (if (null funcs)
     (cons candidates edges)
     (let* ((fn (car funcs))
@@ -261,7 +261,7 @@
 ;;; ============================================================================
 
 ;; True when `ins` neither reads nor writes NZCV nor touches GPR `r`, so a `cset r` may move across it.
-(def xa-be-a64-peep-cset-neutral-p (ins r)
+(def- xa-be-a64-peep-cset-neutral-p (ins r)
   (case (car ins)
     ((movz movn movk adr-ldr-x adr-lbl adr-lbl-add) (not (equal (nth 1 ins) r)))
     ((mov-rr add-i sub-i neg-r mvn-r)
@@ -269,7 +269,7 @@
     (else nil)))
 
 ;; Scan up to `fuel` neutral insns after `cset r`; returns `(mids-rev . rest)` when `rest` starts with `cmp-i r 0`.
-(def xa-be-a64-peep-cset-sink-scan (xs r fuel mids-rev)
+(def- xa-be-a64-peep-cset-sink-scan (xs r fuel mids-rev)
   (cond
     ((null xs) nil)
     ((let ((ins (car xs)))
@@ -281,7 +281,7 @@
     (t nil)))
 
 ;; Forward loop sinking each `cset r cc` past flag/`r`-neutral moves so it lands next to its `cmp-i r 0` test.
-(def xa-be-a64-peep-pre-loop (xs acc)
+(def- xa-be-a64-peep-pre-loop (xs acc)
   (if (null xs)
     (reverse acc)
     (let ((ins (car xs)))
@@ -305,11 +305,11 @@
   (if (xa-be-a64-peep-has-op-p ir 'cset) (xa-be-a64-peep-pre-loop ir nil) ir))
 
 ;; True for the frame base registers whose slots are thread-private and never device memory (`x29`, `sp`).
-(def xa-be-a64-peep-frame-base-p (b)
+(def- xa-be-a64-peep-frame-base-p (b)
   (or (equal b 29) (equal b 31)))
 
 ;; Rewrite for `str/stur xR, [fb, off]; ldr/ldur xR2, [fb, off]`: `'drop` (R2 = R), a `mov-rr R2 R`, or nil (no match).
-(def xa-be-a64-peep-st-ld-rep (ins ins1)
+(def- xa-be-a64-peep-st-ld-rep (ins ins1)
   (let ((op (car ins))
         (op1 (car ins1)))
     (if (and (or (eq op 'str-x) (eq op 'stur-x))
@@ -323,14 +323,14 @@
       nil)))
 
 ;; True when `mov-rr d s` is dead because the very next instruction overwrites all of `d` without reading it.
-(def xa-be-a64-peep-dead-mov-p (ins ins1)
+(def- xa-be-a64-peep-dead-mov-p (ins ins1)
   (let ((d (nth 1 ins))
         (s (nth 2 ins)))
     (and (numberp d) (numberp s) (fx< d 29) (fx< s 31)
          (xa-be-a64-peep-kills-gpr-p ins1 d))))
 
 ;; Rewrite `cmp-i r 0; bcond cc L` (`eq`/`ne`/`lt`/`ge`/`ls`/`hi`) to `cbz`/`cbnz`/`tbnz #63`/`tbz #63` when flags are dead.
-(def xa-be-a64-peep-cmp0-br (ins ins1 rest flag-m)
+(def- xa-be-a64-peep-cmp0-br (ins ins1 rest flag-m)
   (if (and (eq (car ins) 'cmp-i) (equal (nth 2 ins) 0)
            (numberp (nth 1 ins)) (fx< (nth 1 ins) 31)
            (eq (car ins1) 'bcond))
@@ -621,7 +621,7 @@
              (xa-be-a64-peep-post-cp-step ins copy-m) (cons ins acc) chg))))))
 
 ;; True when `xs` holds any late branch, compare, bit-test, `adds`/`subs`, `mul-add`, or shift-ALU opportunity.
-(def xa-be-a64-peep-has-cmp0-br-p (xs)
+(def- xa-be-a64-peep-has-cmp0-br-p (xs)
   (cond
     ((or (null xs) (null (cdr xs))) nil)
     ((let* ((ins (car xs))
@@ -643,7 +643,7 @@
     (t (xa-be-a64-peep-has-cmp0-br-p (cdr xs)))))
 
 ;; True when `xs` holds a self/dead/foldable move, zero-store, retargetable op, `mul-add`, shift-ALU, or frame reload pair.
-(def xa-be-a64-peep-has-mov-st-p (xs)
+(def- xa-be-a64-peep-has-mov-st-p (xs)
   (cond
     ((or (null xs) (null (cdr xs))) nil)
     ((let* ((ins (car xs))
@@ -1132,7 +1132,7 @@
 ;; Input index of each output instruction xv[j, n) (input cursor `p`, `ni` input instructions), on `acc` reversed: the
 ;; object `eq` to it ahead of the cursor (128 ahead first, then the rest; the cursor moves past it), else behind the
 ;; cursor (code a pass moved up; the cursor stays), else -1 (a new object).
-(def xa-be-a64-own-match (xv j n iv p ni acc)
+(def- xa-be-a64-own-match (xv j n iv p ni acc)
   (if (fx>= j n)
     (reverse acc)
     (let* ((ins (at xv j))
@@ -1143,7 +1143,7 @@
       (xa-be-a64-own-match xv (fx+ j 1) n iv (if (fx>= q1 0) (fx+ q1 1) p) ni (cons q acc)))))
 
 ;; Set (map) of the input indices m[j, n) matched by some output instruction (kept or moved code).
-(def xa-be-a64-own-used (m j n acc)
+(def- xa-be-a64-own-used (m j n acc)
   (cond
     ((fx>= j n) acc)
     ((fx>= (at m j) 0) (xa-be-a64-own-used m (fx+ j 1) n (put acc (at m j) t)))
@@ -1153,7 +1153,7 @@
 ;; `ov` the input owners; `pa` the input index of the last forward match; `used` the matched input indices), on `acc`
 ;; reversed. A run of new objects between forward matches `pa` and `qb` replaced the input instructions D of (pa, qb)
 ;; that no output instruction is (code the pass moved elsewhere is not replaced); xa-be-a64-own-new-run assigns them.
-(def xa-be-a64-own-runs (m j n xv iv ov pa used acc)
+(def- xa-be-a64-own-runs (m j n xv iv ov pa used acc)
   (cond
     ((fx>= j n) (reverse acc))
     ((fx>= (at m j) 0)
@@ -1177,7 +1177,7 @@
 ;; takes its input's owner, else D's single owner `one`, else xa-be-a64-own-source (`j0`: the run's first new
 ;; instruction; for a run far longer than the code it replaced, `long-p`, only an instruction of an opcode D holds takes
 ;; an owner).
-(def xa-be-a64-own-new-run (xv j0 j e iv ov dv i one acc long-p)
+(def- xa-be-a64-own-new-run (xv j0 j e iv ov dv i one acc long-p)
   (if (fx>= j e)
     acc
     (let ((ins (at xv j))
@@ -1214,7 +1214,7 @@
         long-p))))
 
 ;; True when every input instruction in dv[i, ..) is a label (no real instruction was replaced in `(pa, qb)`).
-(def xa-be-a64-own-all-lbls-p (iv dv i)
+(def- xa-be-a64-own-all-lbls-p (iv dv i)
   (cond
     ((fx>= i (vec-len dv)) t)
     ((not (eq (car (at iv (at dv i))) 'lbl)) nil)
@@ -1222,13 +1222,13 @@
 
 ;; Hot AIR owner of the branch in `dv` that a fused or retargeted branch replaced: prefer the last hot branch in `dv`
 ;; sharing the preceding owner `po`'s block, else the unique block's last hot branch in `dv`, else nil.
-(def xa-be-a64-own-br-owner (iv ov dv po)
+(def- xa-be-a64-own-br-owner (iv ov dv po)
   (let* ((pblk (if (and (vecp po) (not (at po 2)) (fx>= (at po 0) 0)) (at po 0) -1))
          (same (if (fx>= pblk 0) (xa-be-a64-own-last-br-blk iv ov dv (vec-len dv) pblk) nil)))
     (if (not (null same)) same (xa-be-a64-own-uniq-br iv ov dv 0 (vec-len dv) nil))))
 
 ;; Last hot AIR-owned branch in dv[0, e) whose block id equals `blk`, or nil.
-(def xa-be-a64-own-last-br-blk (iv ov dv e blk)
+(def- xa-be-a64-own-last-br-blk (iv ov dv e blk)
   (if (fx<= e 0)
     nil
     (let* ((k (at dv (fx- e 1)))
@@ -1238,7 +1238,7 @@
         (xa-be-a64-own-last-br-blk iv ov dv (fx- e 1) blk)))))
 
 ;; Last hot AIR-owned branch in dv[i, n) when every hot AIR-owned branch in `dv` shares one block (`best`), else nil.
-(def xa-be-a64-own-uniq-br (iv ov dv i n best)
+(def- xa-be-a64-own-uniq-br (iv ov dv i n best)
   (if (fx>= i n)
     best
     (let* ((k (at dv i))
@@ -1250,15 +1250,15 @@
         (xa-be-a64-own-uniq-br iv ov dv (fx+ i 1) n best)))))
 
 ;; True when every register name of `rs` is the scratch `x16` or `x17`.
-(def xa-be-a64-ev-scratch-only-p (rs)
+(def- xa-be-a64-ev-scratch-only-p (rs)
   (cond ((null rs) t) ((member (car rs) '("x16" "x17")) (xa-be-a64-ev-scratch-only-p (cdr rs))) (t nil)))
 
 ;; Number of the instructions of xv[j, e) with opcode `op`, plus `k`.
-(def xa-be-a64-own-op-count (xv j e op k)
+(def- xa-be-a64-own-op-count (xv j e op k)
   (cond ((fx>= j e) k) ((eq (car (at xv j)) op) (xa-be-a64-own-op-count xv (fx+ j 1) e op (fx+ k 1))) (t (xa-be-a64-own-op-count xv (fx+ j 1) e op k))))
 
 ;; Number of the instructions of xv[j, e) with the same opcode and operand tail after operand 0 as `ins`, plus `k`.
-(def xa-be-a64-own-tail-count (xv j e ins k)
+(def- xa-be-a64-own-tail-count (xv j e ins k)
   (cond
     ((fx>= j e) k)
     ((and (eq (car (at xv j)) (car ins)) (pairp (cdr (cdr (at xv j)))) (equal (cdr (cdr (at xv j))) (cdr (cdr ins))))
@@ -1266,7 +1266,7 @@
     (t (xa-be-a64-own-tail-count xv (fx+ j 1) e ins k))))
 
 ;; Number of the instructions of xv[j, e) with the same opcode and immediate tail after dst/src as `ins`, plus `k`.
-(def xa-be-a64-own-imm-count (xv j e ins k)
+(def- xa-be-a64-own-imm-count (xv j e ins k)
   (cond
     ((fx>= j e) k)
     ((and (eq (car (at xv j)) (car ins)) (pairp (cdr (cdr (cdr (at xv j)))))
@@ -1275,7 +1275,7 @@
     (t (xa-be-a64-own-imm-count xv (fx+ j 1) e ins k))))
 
 ;; Input indices of (lo, i] that no output instruction matched (`used`), ascending, on `acc`.
-(def xa-be-a64-own-unused (i lo used acc)
+(def- xa-be-a64-own-unused (i lo used acc)
   (cond
     ((fx<= i lo) acc)
     ((has used i) (xa-be-a64-own-unused (fx- i 1) lo used acc))
@@ -1285,7 +1285,7 @@
 ;; move, the last writing its destination; else exact match; else the `nt`-th (or last) of the same opcode and operand
 ;; tail; else the same opcode writing the same register; else the `ni`-th (or last) of the same opcode and immediate
 ;; tail; else the `nth`-th (or last) of the same opcode; else the last writing `ins`'s destination, else the first.
-(def xa-be-a64-own-source (ins iv dv nth nt ni)
+(def- xa-be-a64-own-source (ins iv dv nth nt ni)
   (let* ((ds (xa-be-a64-ev-dst-regs ins))
          (kw (if (null ds) -1 (xa-be-a64-own-last-writes (car ds) iv dv (vec-len dv))))
          (kwn (if (or (null ds) (member (car ins) '(mov-rr fmov-dd))) -1
@@ -1320,7 +1320,7 @@
       (t (at dv 0)))))
 
 ;; Input index of the `k`-th (from 0) of dv[i, ..) with the same opcode and operand tail after operand 0 as `ins`, or -1.
-(def xa-be-a64-own-nth-same-tail (ins iv dv i k)
+(def- xa-be-a64-own-nth-same-tail (ins iv dv i k)
   (if (or (fx< k 0) (fx>= i (vec-len dv)))
     -1
     (let ((prev (at iv (at dv i))))
@@ -1331,7 +1331,7 @@
         (t (xa-be-a64-own-nth-same-tail ins iv dv (fx+ i 1) (fx- k 1)))))))
 
 ;; Input index of the last of dv[0, e) with the same opcode and identical operands after operand 0 as `ins`, or -1.
-(def xa-be-a64-own-same-tail (ins iv dv e)
+(def- xa-be-a64-own-same-tail (ins iv dv e)
   (if (fx<= e 0)
     -1
     (let ((prev (at iv (at dv (fx- e 1)))))
@@ -1340,7 +1340,7 @@
         (xa-be-a64-own-same-tail ins iv dv (fx- e 1))))))
 
 ;; Input index of the `k`-th (from 0) of dv[i, ..) with the same opcode and immediate tail after dst/src as `ins`, or -1.
-(def xa-be-a64-own-nth-same-imm (ins iv dv i k)
+(def- xa-be-a64-own-nth-same-imm (ins iv dv i k)
   (if (or (fx< k 0) (fx>= i (vec-len dv)))
     -1
     (let ((prev (at iv (at dv i))))
@@ -1352,7 +1352,7 @@
         (t (xa-be-a64-own-nth-same-imm ins iv dv (fx+ i 1) (fx- k 1)))))))
 
 ;; Input index of the last of dv[0, e) with the same opcode and identical immediate tail after dst/src as `ins`, or -1.
-(def xa-be-a64-own-same-imm (ins iv dv e)
+(def- xa-be-a64-own-same-imm (ins iv dv e)
   (if (fx<= e 0)
     -1
     (let ((prev (at iv (at dv (fx- e 1)))))
@@ -1362,7 +1362,7 @@
         (xa-be-a64-own-same-imm ins iv dv (fx- e 1))))))
 
 ;; Input index of the `k`-th (from 0) of dv[i, ..) with opcode `op`, or -1.
-(def xa-be-a64-own-nth-op (op iv dv i k)
+(def- xa-be-a64-own-nth-op (op iv dv i k)
   (cond
     ((fx>= i (vec-len dv)) -1)
     ((not (eq (car (at iv (at dv i))) op)) (xa-be-a64-own-nth-op op iv dv (fx+ i 1) k))
@@ -1370,14 +1370,14 @@
     (t (xa-be-a64-own-nth-op op iv dv (fx+ i 1) (fx- k 1)))))
 
 ;; Input index of the last of dv[0, e) with opcode `op`, or -1.
-(def xa-be-a64-own-last-op (op iv dv e)
+(def- xa-be-a64-own-last-op (op iv dv e)
   (cond
     ((fx<= e 0) -1)
     ((eq (car (at iv (at dv (fx- e 1)))) op) (at dv (fx- e 1)))
     (t (xa-be-a64-own-last-op op iv dv (fx- e 1)))))
 
 ;; Input index of the last of dv[0, e) writing register `r`, or -1.
-(def xa-be-a64-own-last-writes (r iv dv e)
+(def- xa-be-a64-own-last-writes (r iv dv e)
   (cond
     ((fx<= e 0) -1)
     ((xa-be-a64-ev-writes-p (at iv (at dv (fx- e 1))) r) (at dv (fx- e 1)))
@@ -1385,7 +1385,7 @@
 
 ;; Input index of the last non-move of dv[0, e) writing register `r`, or -1 (avoids attributing a fused ALU op to a
 ;; later deleted `mov-rr`/`fmov-dd` that reused `r`).
-(def xa-be-a64-own-last-nonmov-writes (r iv dv e)
+(def- xa-be-a64-own-last-nonmov-writes (r iv dv e)
   (if (fx<= e 0)
     -1
     (let ((ins (at iv (at dv (fx- e 1)))))
@@ -1394,15 +1394,15 @@
         (xa-be-a64-own-last-nonmov-writes r iv dv (fx- e 1))))))
 
 ;; End of the run of -1 entries of m starting at j (below n).
-(def xa-be-a64-own-run-end (m j n)
+(def- xa-be-a64-own-run-end (m j n)
   (if (or (fx>= j n) (fx>= (at m j) 0)) j (xa-be-a64-own-run-end m (fx+ j 1) n)))
 
 ;; Input index of the first forward match (greater than `pa`) of m[j, n), else `ni`.
-(def xa-be-a64-own-next-fwd (m j n pa ni)
+(def- xa-be-a64-own-next-fwd (m j n pa ni)
   (cond ((fx>= j n) ni) ((fx> (at m j) pa) (at m j)) (t (xa-be-a64-own-next-fwd m (fx+ j 1) n pa ni))))
 
 ;; `(list o)` when the owner of every input index dv[i, ..) is `equal` to `o`, else nil.
-(def xa-be-a64-own-uniq (ov dv i o)
+(def- xa-be-a64-own-uniq (ov dv i o)
   (cond
     ((fx>= i (vec-len dv)) (list o))
     ((equal (at ov (at dv i)) o) (xa-be-a64-own-uniq ov dv (fx+ i 1) o))
@@ -1432,14 +1432,14 @@
   (if ev-p (list ir-list cmod meta (xa-be-a64-csp-bind-ev ir-list bind (xa-cmod-xcmdata cmod)) (at bind 0)) (list ir-list cmod meta)))
 
 ;; Index in ev[lo, hi) of the object `eq` to `ins`, or -1.
-(def xa-be-a64-ev-find (ins ev lo hi)
+(def- xa-be-a64-ev-find (ins ev lo hi)
   (cond
     ((fx>= lo hi) -1)
     ((eq (at ev lo) ins) lo)
     (t (xa-be-a64-ev-find ins ev (fx+ lo 1) hi))))
 
 ;; True for an AArch64 MIR op whose operands are all registers and should not be matched by shrink-wrap prefix alignment.
-(def xa-be-a64-ev-reg-op-p (op)
+(def- xa-be-a64-ev-reg-op-p (op)
   (member op '(mov-rr cmp-r cmn-r tst-r smulh umulh sdiv udiv madd msub
                lslv lsrv asrv rorv fmov-dd fmov-xd fmov-dx fadd-d fsub-d fmul-d fdiv-d fcmp-d)))
 
@@ -1448,7 +1448,7 @@
 ;; of the start of the body, so each of its instructions takes the owner of the next emitted body instruction like it
 ;; (xa-be-a64-ev-same-op, from the first AIR-owned emitted instruction, 8 ahead at most; register moves, branches and
 ;; labels, which a pass may create or retarget, are left to the fill), unmatched ones nil.
-(def xa-be-a64-ev-sw-prefix (v os ev evo)
+(def- xa-be-a64-ev-sw-prefix (v os ev evo)
   (let ((pp (xa-be-a64-csp-ev-push v 0 (vec-len v)))
         (b0 (xa-be-a64-ev-first-owned evo 0 (vec-len evo))))
     (if (or (fx<= pp 4) (fx< b0 0) (xa-be-a64-ev-exit-in-p v 4 pp))
@@ -1457,15 +1457,15 @@
 
 ;; True when v[i, e) holds a return, trap or call (then the first frame push is no shrink-wrapped prologue but a cold
 ;; bridge after a frameless body).
-(def xa-be-a64-ev-exit-in-p (v i e)
+(def- xa-be-a64-ev-exit-in-p (v i e)
   (cond ((fx>= i e) nil) ((member (car (at v i)) '(ret brk bl blr)) t) (t (xa-be-a64-ev-exit-in-p v (fx+ i 1) e))))
 
 ;; Index of the first AIR-owned entry of evo[i, n), or -1.
-(def xa-be-a64-ev-first-owned (evo i n)
+(def- xa-be-a64-ev-first-owned (evo i n)
   (cond ((fx>= i n) -1) ((vecp (at evo i)) i) (t (xa-be-a64-ev-first-owned evo (fx+ i 1) n))))
 
 ;; Loop of xa-be-a64-ev-sw-prefix over the owners `os` from final index `j` (prefix end `pp`, emitted cursor `c`).
-(def xa-be-a64-ev-sw-loop (v os ev evo j pp c acc)
+(def- xa-be-a64-ev-sw-loop (v os ev evo j pp c acc)
   (cond
     ((null os) (reverse acc))
     ((or (fx< j 4) (fx>= j pp) (vecp (car os)) (xa-be-a64-ev-br-p (at v j)) (eq (car (at v j)) 'lbl))
@@ -1509,7 +1509,7 @@
 
 ;; Order key of an owner (`pos` maps a block id to its emitted position): 0 for the prologue, hot owners by (block
 ;; position, index), every cold owner after every hot one and a duplicate copy `K` keyed apart from them.
-(def xa-be-a64-ev-key (o pos)
+(def- xa-be-a64-ev-key (o pos)
   (cond
     ((not (vecp o)) 0)
     ((and (xa-be-a64-ev-dup-p o) (fx= (at o 3) 0)) 3)
@@ -1518,14 +1518,14 @@
     (t (fx+ (if (at o 2) 1099511627776 0) (fx+ (fx* (fx+ (xa-air-ipa-get-cnt pos (at o 0)) 1) 65536) (fx+ (at o 1) 1))))))
 
 ;; Hot order key of the position of owner `o` (xa-be-a64-ev-key of its main owner).
-(def xa-be-a64-ev-hot-key (o pos)
+(def- xa-be-a64-ev-hot-key (o pos)
   (fx+ (fx* (fx+ (xa-air-ipa-get-cnt pos (at o 0)) 1) 65536) (fx+ (at o 1) 1)))
 
 ;; Backward fill of unmatched owners over the reversed owners `rv` and instructions `ri`: each nil takes the owner of
 ;; the next matched instruction (`nx`), unless a label or unconditional terminator sits between them or the unmatched
 ;; instruction is a branch (pass glue ending a block, or a branch a pass retargeted, belongs to the code before it), in
 ;; which case it is left nil for xa-be-a64-ev-fill-fwd. `nl`: a label or terminator boundary was passed.
-(def xa-be-a64-ev-fill (rv ri nx nl acc)
+(def- xa-be-a64-ev-fill (rv ri nx nl acc)
   (if (null rv)
     acc
     (let* ((m (car rv))
@@ -1541,7 +1541,7 @@
 
 ;; Owners `os` of the final instructions `ir` where a cold run that does not begin with a label continues the previous
 ;; owner (`pv`): out-of-line code a pass placed right after its hot block belongs to that block's range, on `acc`.
-(def xa-be-a64-ev-cold-lbl (ir os pv acc)
+(def- xa-be-a64-ev-cold-lbl (ir os pv acc)
   (if (or (null ir) (null os))
     (reverse acc)
     (let* ((o (car os))
@@ -1639,7 +1639,7 @@
 ;; Owner vector `ov` with every machine call that no AIR call of its owner matches moved to the nearest earlier AIR call
 ;; of the same block it matches, or (when a stray block stole the run after a previous block's label) to the nearest
 ;; matching AIR call at or after the immediately preceding run's owner, from index `j`.
-(def xa-be-a64-ev-call-own (v ov afn fn-lbl-map j n)
+(def- xa-be-a64-ev-call-own (v ov afn fn-lbl-map j n)
   (if (fx>= j n)
     ov
     (let* ((m (at v j))
@@ -1664,14 +1664,14 @@
 ;; If the run of `o` containing user or `rt_b_*` call `m` at `j` follows (within up to 2 preceding hot runs) a hot owner
 ;; `po` whose block has a matching AIR call at or after `(at po 1)`, return `(rs2 . (vec bid idx nil))` so re-owning
 ;; `[rs2 .. j]` keeps the block contiguous; else nil.
-(def xa-be-a64-ev-prev-blk-call (ov j o afn m fn-lbl-map)
+(def- xa-be-a64-ev-prev-blk-call (ov j o afn m fn-lbl-map)
   (if (and (eq (car m) 'bl) (stringp (nth 1 m))
            (or (not (string-eq-at (nth 1 m) 0 "rt_")) (string-eq-at (nth 1 m) 0 "rt_b_")))
     (xa-be-a64-ev-prev-blk-call-k ov (xa-be-a64-ev-run-start ov j o) afn m fn-lbl-map 3)
     nil))
 
 ;; Walk back up to `k` preceding runs from `rs` looking for a hot owner whose block has a matching AIR call.
-(def xa-be-a64-ev-prev-blk-call-k (ov rs afn m fn-lbl-map k)
+(def- xa-be-a64-ev-prev-blk-call-k (ov rs afn m fn-lbl-map k)
   (if (or (fx<= rs 0) (fx<= k 0))
     nil
     (let ((po (at ov (fx- rs 1))))
@@ -1683,12 +1683,12 @@
         nil))))
 
 ;; `ov` with owner `nw` on every index in `[lo, hi]`.
-(def xa-be-a64-ev-reown-range (ov lo hi nw)
+(def- xa-be-a64-ev-reown-range (ov lo hi nw)
   (if (fx> lo hi) ov (xa-be-a64-ev-reown-range (put ov lo nw) (fx+ lo 1) hi nw)))
 
 ;; After re-owning v[lo, hi] to hot owner `nw`, re-own any cold trap stub whose entry label is targeted by a branch in
 ;; v[lo, hi] to `(vec (at nw 0) (at nw 1) t)` so the stub remains owned by its entering hot range.
-(def xa-be-a64-ev-reown-stubs (v ov lo hi nw n)
+(def- xa-be-a64-ev-reown-stubs (v ov lo hi nw n)
   (if (fx> lo hi)
     ov
     (let ((tg (xa-be-a64-ev-br-tgt (at v lo))))
@@ -1697,7 +1697,7 @@
         (fx+ lo 1) hi nw n))))
 
 ;; If `(lbl tg)` at index `i` starts a cold run in `ov`, re-own that cold run to `cnw`.
-(def xa-be-a64-ev-reown-stub-lbl (v ov tg cnw i n)
+(def- xa-be-a64-ev-reown-stub-lbl (v ov tg cnw i n)
   (cond
     ((fx>= i n) ov)
     ((and (eq (car (at v i)) 'lbl) (equal (nth 1 (at v i)) tg))
@@ -1706,11 +1706,11 @@
     (t (xa-be-a64-ev-reown-stub-lbl v ov tg cnw (fx+ i 1) n))))
 
 ;; First index of the contiguous run of owner `o` ending at or after `j`.
-(def xa-be-a64-ev-run-start (ov j o)
+(def- xa-be-a64-ev-run-start (ov j o)
   (if (or (fx<= j 0) (not (equal (at ov (fx- j 1)) o))) j (xa-be-a64-ev-run-start ov (fx- j 1) o)))
 
 ;; Index of the first AIR call at or after `i` in block `bid` matching machine call `m`, or -1.
-(def xa-be-a64-ev-next-call (afn bid i m fn-lbl-map)
+(def- xa-be-a64-ev-next-call (afn bid i m fn-lbl-map)
   (let ((ni (xa-air-v-ninsts (xa-air-blk-insts (xa-air-v-blk-at (xa-air-fn-blocks afn) bid)))))
     (cond
       ((fx>= i ni) -1)
@@ -1718,23 +1718,23 @@
       (t (xa-be-a64-ev-next-call afn bid (fx+ i 1) m fn-lbl-map)))))
 
 ;; Index of the nearest AIR call at or before `i` in block `bid` matching machine call `m`, or -1.
-(def xa-be-a64-ev-prev-call (afn bid i m fn-lbl-map)
+(def- xa-be-a64-ev-prev-call (afn bid i m fn-lbl-map)
   (cond
     ((fx< i 0) -1)
     ((xa-be-a64-ev-call-match-p (xa-be-a64-ev-air-ins afn bid i) m nil fn-lbl-map) i)
     (t (xa-be-a64-ev-prev-call afn bid (fx- i 1) m fn-lbl-map))))
 
 ;; `ov` with owner `nw` on index `j` and on every earlier index of the same run (owner `o`).
-(def xa-be-a64-ev-reown (ov j o nw)
+(def- xa-be-a64-ev-reown (ov j o nw)
   (if (or (fx< j 0) (not (equal (at ov j) o))) ov (xa-be-a64-ev-reown (put ov j nw) (fx- j 1) o nw)))
 
 ;; Map `block label -> bid` of the blocks of the emitted order `ord` (labels `lm`, xa-be-x64-block-label).
-(def xa-be-a64-ev-blk-lbls (lm ord m)
+(def- xa-be-a64-ev-blk-lbls (lm ord m)
   (if (null ord) m (xa-be-a64-ev-blk-lbls lm (cdr ord) (put m (xa-be-x64-block-label lm (car ord)) (car ord)))))
 
 ;; Owners `os` of the final instructions `ir` with every block label forced to the first instruction of its AIR block
 ;; (a pass may rebuild a label object, but its name keeps the block), on `acc`.
-(def xa-be-a64-ev-force-lbls (ir os bl-m acc)
+(def- xa-be-a64-ev-force-lbls (ir os bl-m acc)
   (if (or (null ir) (null os))
     (reverse acc)
     (let* ((ins (car ir))
@@ -1743,14 +1743,14 @@
 
 ;; Owners `os` with every prologue owner after the first AIR owner cleared (prologue code a pass moved into a block, such
 ;; as a cold-call bridge frame, belongs to the code it now precedes), on `acc` (`seen`: an AIR owner was passed).
-(def xa-be-a64-ev-late-pro (os seen acc)
+(def- xa-be-a64-ev-late-pro (os seen acc)
   (if (null os)
     (reverse acc)
     (let ((o (car os)))
       (xa-be-a64-ev-late-pro (cdr os) (or seen (vecp o)) (cons (if (and seen (eq o 'pro)) nil o) acc)))))
 
 ;; Forward fill of the owners xa-be-a64-ev-fill left nil with the previous owner (`pv`), on `acc`.
-(def xa-be-a64-ev-fill-fwd (os pv acc)
+(def- xa-be-a64-ev-fill-fwd (os pv acc)
   (if (null os)
     (reverse acc)
     (let ((o (if (null (car os)) pv (car os))))
@@ -1782,7 +1782,7 @@
       (xa-be-a64-ev-mono (cdr os) pos o1 (if (and ok (vecp o) (not (at o 2))) o hc) c2 (cons o1 acc))))))
 
 ;; True for a duplicate owner `(vec bid idx nil K)` (copy `K` of a hot instruction's code, xa-be-a64-ev-mark-dups).
-(def xa-be-a64-ev-dup-p (o)
+(def- xa-be-a64-ev-dup-p (o)
   (and (vecp o) (fx= (vec-len o) 4)))
 
 ;; Owners `os` of the final instructions `ir` with the code a pass copied marked as duplicates: the runs of each hot AIR
@@ -1790,7 +1790,7 @@
 ;; (xa-be-a64-ev-pos-runs); the main run is the one holding a call, else the one best placed among its block's
 ;; neighbours (xa-be-a64-ev-run-score), else the first; every other run without a call becomes copy `K` (`(vec bid
 ;; idx nil K)`, K counting from 1 in machine order).
-(def xa-be-a64-ev-mark-dups (ir os)
+(def- xa-be-a64-ev-mark-dups (ir os)
   (let* ((ov (xa-air-list-to-vec os))
          (iv (xa-air-list-to-vec ir))
          (pp (xa-be-a64-ev-sw-push iv))
@@ -1800,7 +1800,7 @@
 
 ;; Index of the frame push of a shrink-wrapped prefix (the first `stp x29, x30, [sp, #-16]!` past the entry stack check
 ;; that no label precedes: the prefix falls into it), or -1 (a push at the entry, or only trap-stub pushes).
-(def xa-be-a64-ev-sw-push (iv)
+(def- xa-be-a64-ev-sw-push (iv)
   (let ((p (xa-be-a64-csp-ev-push iv 0 (vec-len iv))))
     (if (xa-be-a64-ev-sw-join-p iv p (vec-len iv)) p -1)))
 
@@ -1814,12 +1814,12 @@
     (t (xa-be-a64-ev-stub-after-p iv (fx+ j 1) n))))
 
 ;; The runs of `runs` starting after the shrink-wrap push `pp` (the loop or body copy is the main one), else `dflt`.
-(def xa-be-a64-ev-after-runs (runs pp dflt)
+(def- xa-be-a64-ev-after-runs (runs pp dflt)
   (let ((a (xa-be-a64-ev-runs-after runs pp nil)))
     (if (or (fx< pp 0) (null a)) dflt a)))
 
 ;; The runs of `runs` starting after `pp`, on `acc` (in order).
-(def xa-be-a64-ev-runs-after (runs pp acc)
+(def- xa-be-a64-ev-runs-after (runs pp acc)
   (cond
     ((null runs) (reverse acc))
     ((fx> (car (car runs)) pp) (xa-be-a64-ev-runs-after (cdr runs) pp (cons (car runs) acc)))
@@ -1831,7 +1831,7 @@
 
 ;; Map `key -> ((start . end) ...)` (machine order) of the runs of every hot position over ov[j, n) (`cur` the open
 ;; run's key, `s` its start).
-(def xa-be-a64-ev-pos-runs (iv ov j n cur s m)
+(def- xa-be-a64-ev-pos-runs (iv ov j n cur s m)
   (if (fx>= j n)
     (xa-be-a64-ev-run-close m cur s n)
     (let ((k (if (eq (car (at iv j)) 'lbl) 'skip (xa-be-a64-ev-pos-key (at ov j)))))
@@ -1841,24 +1841,24 @@
         (t (xa-be-a64-ev-pos-runs iv ov (fx+ j 1) n k j (xa-be-a64-ev-run-close m cur s j)))))))
 
 ;; `m` with the run `(s . e)` of key `k` appended (no run when `k` is nil).
-(def xa-be-a64-ev-run-close (m k s e)
+(def- xa-be-a64-ev-run-close (m k s e)
   (if (or (null k) (fx< s 0)) m (put m k (append (if (has m k) (get m k) nil) (list (cons s e))))))
 
 ;; Main run of a position among its runs `runs`: the first holding a call, else the first of the highest
 ;; xa-be-a64-ev-run-score.
-(def xa-be-a64-ev-main-run (iv ov runs)
+(def- xa-be-a64-ev-main-run (iv ov runs)
   (let ((c (xa-be-a64-ev-call-run iv runs)))
     (if (pairp c) c (xa-be-a64-ev-best-run iv ov runs nil -1))))
 
 ;; First run of `runs` holding a call, or nil.
-(def xa-be-a64-ev-call-run (iv runs)
+(def- xa-be-a64-ev-call-run (iv runs)
   (cond
     ((null runs) nil)
     ((xa-be-a64-ev-has-call-p iv (car (car runs)) (cdr (car runs))) (car runs))
     (t (xa-be-a64-ev-call-run iv (cdr runs)))))
 
 ;; First run of the highest score in `runs` (best `b` of score `bs` so far).
-(def xa-be-a64-ev-best-run (iv ov runs b bs)
+(def- xa-be-a64-ev-best-run (iv ov runs b bs)
   (if (null runs)
     b
     (let ((sc (xa-be-a64-ev-run-score iv ov (car runs))))
@@ -1867,7 +1867,7 @@
 ;; Placement score of the run `r` = `(s . e)` of position `(bid, idx)`: one for the owned instruction before it (labels
 ;; aside) of the same block at a position not after it, one for the one after it of the same block at a position not
 ;; before it.
-(def xa-be-a64-ev-run-score (iv ov r)
+(def- xa-be-a64-ev-run-score (iv ov r)
   (let* ((o (at ov (car r)))
          (p (xa-be-a64-ev-prev-owned iv ov (fx- (car r) 1)))
          (x (xa-be-a64-ev-next-owned iv ov (cdr r) (vec-len ov))))
@@ -1875,14 +1875,14 @@
          (if (and (vecp x) (fx= (at x 0) (at o 0)) (fx>= (at x 1) (at o 1))) 1 0))))
 
 ;; Owner of the last hot-owned non-label instruction of ov[0, j], or nil.
-(def xa-be-a64-ev-prev-owned (iv ov j)
+(def- xa-be-a64-ev-prev-owned (iv ov j)
   (cond
     ((fx< j 0) nil)
     ((and (not (eq (car (at iv j)) 'lbl)) (pairp (xa-be-a64-ev-pos-key (at ov j)))) (at ov j))
     (t (xa-be-a64-ev-prev-owned iv ov (fx- j 1)))))
 
 ;; Owner of the first hot-owned non-label instruction of ov[j, n), or nil.
-(def xa-be-a64-ev-next-owned (iv ov j n)
+(def- xa-be-a64-ev-next-owned (iv ov j n)
   (cond
     ((fx>= j n) nil)
     ((and (not (eq (car (at iv j)) 'lbl)) (pairp (xa-be-a64-ev-pos-key (at ov j)))) (at ov j))
@@ -1891,7 +1891,7 @@
 ;; Owners ov[j, n) on `acc` reversed with every run of a position other than its main one (`mains`) and without a call
 ;; marked as copy `K` (`kd`: copies so far per position; a label inside a run keeps its owner); the copy of body code a
 ;; shrink-wrapped prefix runs before the frame push at `pp` is a duplicate whatever precedes it.
-(def xa-be-a64-ev-dup-apply (iv ov j n rs mains kd acc pp)
+(def- xa-be-a64-ev-dup-apply (iv ov j n rs mains kd acc pp)
   (if (fx>= j n)
     (reverse acc)
     (let* ((o (at ov j))
@@ -1918,30 +1918,30 @@
 ;; True when the opcodes of v[s, e) but labels, branches and register moves are, in order, those the main run `m` =
 ;; `(ms . me)` starts with, and some computation is copied when the run branches (the shape alien-ir-verify demands of a
 ;; duplicate range: a copy of the start of its position's code; frame pushes or glue a pass attached are no copy).
-(def xa-be-a64-ev-copy-like-p (iv s e m)
+(def- xa-be-a64-ev-copy-like-p (iv s e m)
   (let ((d (xa-be-a64-ev-ops-of iv s e nil)))
     (and (pairp m) (xa-be-a64-ev-ops-prefix-p (reverse d) (reverse (xa-be-a64-ev-ops-of iv (car m) (cdr m) nil)))
          (or (pairp d) (not (xa-be-a64-ev-br-in-p iv s e))))))
 
 ;; Opcodes of v[s, e) but labels, branches and register moves, reversed on `acc`.
-(def xa-be-a64-ev-ops-of (iv s e acc)
+(def- xa-be-a64-ev-ops-of (iv s e acc)
   (cond
     ((fx>= s e) acc)
     ((or (member (car (at iv s)) '(lbl mov-rr fmov-dd)) (xa-be-a64-ev-br-p (at iv s))) (xa-be-a64-ev-ops-of iv (fx+ s 1) e acc))
     (t (xa-be-a64-ev-ops-of iv (fx+ s 1) e (cons (car (at iv s)) acc)))))
 
 ;; True when list `a` is a prefix of list `b`.
-(def xa-be-a64-ev-ops-prefix-p (a b)
+(def- xa-be-a64-ev-ops-prefix-p (a b)
   (cond ((null a) t) ((null b) nil) ((eq (car a) (car b)) (xa-be-a64-ev-ops-prefix-p (cdr a) (cdr b))) (t nil)))
 
 ;; True when v[s, e) holds a branch.
-(def xa-be-a64-ev-br-in-p (iv s e)
+(def- xa-be-a64-ev-br-in-p (iv s e)
   (cond ((fx>= s e) nil) ((xa-be-a64-ev-br-p (at iv s)) t) (t (xa-be-a64-ev-br-in-p iv (fx+ s 1) e))))
 
 ;; Owners `ds` (marked by xa-be-a64-ev-mark-dups) with each duplicate extended over the unowned branches right after
 ;; it (`ms`: the owners before marking; no label between: the branches a pass appended to its copy), on `acc` (`pd`: the
 ;; duplicate the open copy continues).
-(def xa-be-a64-ev-dup-ext (ir ds ms pd acc)
+(def- xa-be-a64-ev-dup-ext (ir ds ms pd acc)
   (if (or (null ir) (null ds))
     (reverse acc)
     (let* ((d (car ds))
@@ -1955,7 +1955,7 @@
 ;; duplicate run of `dv` laid over it where it does not split one position's range of `bv` (the owner of `bv` right
 ;; before it and the next owner after it, labels aside, differ: the copy sits between two positions' code, not inside
 ;; one), from index `j`.
-(def xa-be-a64-ev-dup-overlay (iv bv dv j n acc pp)
+(def- xa-be-a64-ev-dup-overlay (iv bv dv j n acc pp)
   (cond
     ((fx>= j n) (xa-air-list-to-vec (reverse acc)))
     ((not (xa-be-a64-ev-dup-p (at dv j))) (xa-be-a64-ev-dup-overlay iv bv dv (fx+ j 1) n (cons (at bv j) acc) pp))
@@ -1974,7 +1974,7 @@
 ;; Final owners `ov` from index `j` with every duplicate run whose code is no copy of the start of its position's main
 ;; range (xa-be-a64-ev-copy-like-p against the final tiling) given to the code before it (`pv`: the last owner that is no
 ;; duplicate), as a vector.
-(def xa-be-a64-ev-dup-check (iv ov j n acc)
+(def- xa-be-a64-ev-dup-check (iv ov j n acc)
   (cond
     ((fx>= j n) (xa-air-list-to-vec (reverse acc)))
     ((not (xa-be-a64-ev-dup-p (at ov j)))
@@ -1989,7 +1989,7 @@
        (xa-be-a64-ev-dup-check iv ov e n (if ok (xa-air-rt-push-vec-elems ov j e acc) (xa-air-opt-h-mkbs (fx- e j) pv acc)))))))
 
 ;; First index of ov[j, n) owned by `o` (`equal`), or -1.
-(def xa-be-a64-ev-owner-at (ov o j n)
+(def- xa-be-a64-ev-owner-at (ov o j n)
   (cond ((fx>= j n) -1) ((equal (at ov j) o) j) (t (xa-be-a64-ev-owner-at ov o (fx+ j 1) n))))
 
 ;; Final owner vector of the instructions `v` (list `ir`) from the pre-fill owners `os` (`pos`: emitted block
@@ -2023,7 +2023,7 @@
     (xa-be-a64-ev-fix-cold-owners v ov0 0 n (xa-be-a64-ev-cold-set ov0 0 n (map)) (xa-be-a64-ev-hot-br-map v ov0 0 n (map)) nil)))
 
 ;; Set of `(bid . idx)` keys that currently own a cold range in `ov`.
-(def xa-be-a64-ev-cold-set (ov j n m)
+(def- xa-be-a64-ev-cold-set (ov j n m)
   (if (fx>= j n)
     m
     (let ((o (at ov j)))
@@ -2031,7 +2031,7 @@
         (if (and (vecp o) (at o 2) (fx>= (at o 0) 0)) (put m (cons (at o 0) (at o 1)) t) m)))))
 
 ;; Branch target label of instruction `ins`, or nil.
-(def xa-be-a64-ev-br-tgt (ins)
+(def- xa-be-a64-ev-br-tgt (ins)
   (let ((op (car ins)))
     (cond
       ((or (eq op 'b) (eq op 'b-far)) (nth 1 ins))
@@ -2040,14 +2040,14 @@
       (t nil))))
 
 ;; Map `lbl -> list of owners` in `ov` that branch to `lbl` (hot, cold, duplicate, or `pro`), built in one O(N) pass.
-(def xa-be-a64-ev-hot-br-map (v ov j n m)
+(def- xa-be-a64-ev-hot-br-map (v ov j n m)
   (if (fx>= j n)
     m
     (let ((tg (xa-be-a64-ev-br-tgt (at v j))))
       (xa-be-a64-ev-hot-br-map v ov (fx+ j 1) n (if (null tg) m (put m tg (cons (at ov j) (get m tg))))))))
 
 ;; True when owner list `os` contains hot AIR owner `(bid, idx)`.
-(def xa-be-a64-ev-owners-has-p (os bid idx)
+(def- xa-be-a64-ev-owners-has-p (os bid idx)
   (cond
     ((null os) nil)
     ((let ((o (car os))) (and (vecp o) (not (at o 2)) (not (xa-be-a64-ev-dup-p o)) (fx= (at o 0) bid) (fx= (at o 1) idx))) t)
@@ -2095,7 +2095,7 @@
 ;; Re-attribute any cold range `[j, e)` in `ov` that fails A-CSP cold-range ownership (its owner no longer branches to
 ;; its entry label, a non-small-trap range is entered from outside its owner, or a call-free `ret` stub was attributed
 ;; to an AIR owner) to the actual entering hot owner or prologue stub `(-1 -1 t)` when stub-safe.
-(def xa-be-a64-ev-fix-cold-owners (v ov j n cset bmap acc)
+(def- xa-be-a64-ev-fix-cold-owners (v ov j n cset bmap acc)
   (if (fx>= j n)
     (xa-air-list-to-vec (reverse acc))
     (let ((o (at ov j)))
@@ -2128,11 +2128,11 @@
 ;; labels, register moves and branches owned like its structural twin in the body v[re, n)
 ;; (xa-be-a64-ev-twin-p; the first one from the cursor `c` on, else from the body start): the renamed copy of the body
 ;; code a pass hoisted before the frame push.
-(def xa-be-a64-ev-prefix-twins (v mv j pp re n acc)
+(def- xa-be-a64-ev-prefix-twins (v mv j pp re n acc)
   (xa-be-a64-ev-twins-loop v mv j pp re n re acc))
 
 ;; Loop of xa-be-a64-ev-prefix-twins from index `j` (body cursor `c`).
-(def xa-be-a64-ev-twins-loop (v mv j pp re n c acc)
+(def- xa-be-a64-ev-twins-loop (v mv j pp re n c acc)
   (cond
     ((fx>= j (vec-len mv)) (reverse acc))
     ((or (fx>= j pp) (not (null (at mv j))) (member (car (at v j)) '(lbl mov-rr fmov-dd)) (xa-be-a64-ev-br-p (at v j)))
@@ -2145,7 +2145,7 @@
          (xa-be-a64-ev-twins-loop v mv (fx+ j 1) pp re n (fx+ q 1) (cons (at mv q) acc)))))))
 
 ;; Index of the first hot-owned instruction of v[c, e) twin to `ins` (xa-be-a64-ev-twin-p), or -1.
-(def xa-be-a64-ev-twin-at (v mv ins c e)
+(def- xa-be-a64-ev-twin-at (v mv ins c e)
   (cond
     ((fx>= c e) -1)
     ((and (pairp (xa-be-a64-ev-pos-key (at mv c))) (xa-be-a64-ev-twin-p (at v c) ins)) c)
@@ -2154,14 +2154,14 @@
 ;; True when instructions `a` and `b` have the same opcode and operand count and agree at every operand up to register
 ;; numbers (fixnums 0..30, a renamed copy); a conditional branch's target is not compared (the copy branches to the
 ;; copy's labels).
-(def xa-be-a64-ev-twin-p (a b)
+(def- xa-be-a64-ev-twin-p (a b)
   (and (eq (car a) (car b)) (fx= (xa-list-len a) (xa-list-len b))
        (if (xa-be-a64-ev-br-p a)
          (xa-be-a64-ev-twin-ops-p (reverse (cdr (reverse (cdr a)))) (reverse (cdr (reverse (cdr b)))) t)
          (xa-be-a64-ev-twin-ops-p (cdr a) (cdr b) t))))
 
 ;; Operand loop of xa-be-a64-ev-twin-p (`eq-p`: an operand agreed exactly so far).
-(def xa-be-a64-ev-twin-ops-p (a b eq-p)
+(def- xa-be-a64-ev-twin-ops-p (a b eq-p)
   (cond
     ((or (null a) (null b)) (and (null a) (null b) eq-p))
     ((equal (car a) (car b)) (xa-be-a64-ev-twin-ops-p (cdr a) (cdr b) t))
@@ -2171,7 +2171,7 @@
 
 ;; Set of the hot position keys of the owners ov[j, n) of computing instructions (no label, branch or register move:
 ;; the glue a pass attaches to a position is no copy of its code).
-(def xa-be-a64-ev-hot-keys (iv ov j n m)
+(def- xa-be-a64-ev-hot-keys (iv ov j n m)
   (if (fx>= j n)
     m
     (let ((k (if (or (member (car (at iv j)) '(lbl mov-rr fmov-dd)) (xa-be-a64-ev-br-p (at iv j))) nil (xa-be-a64-ev-pos-key (at ov j)))))
@@ -2181,7 +2181,7 @@
 ;; of a position the body also holds (`ks`) is a duplicate of it when it is that position's twin (or a branch or label
 ;; continuing such a copy), else code of no AIR owner (`(vec -1 -1 nil 0)`, glue a pass made); a position only the prefix
 ;; runs keeps its owner unless it comes back after other code (`kd`: the ones met), then glue of the code before it.
-(def xa-be-a64-ev-prefix-dups (iv ov tv j e ks bks kd acc)
+(def- xa-be-a64-ev-prefix-dups (iv ov tv j e ks bks kd acc)
   (if (fx>= j e)
     (reverse acc)
     (let* ((o (at ov j))
@@ -2200,7 +2200,7 @@
 ;; End of the prologue region of the shrink-wrapped frame push at `pp` (the push, the stores and register moves after it
 ;; and the jump into the body; a label, call, conditional branch or other AIR-owned instruction of the pre-fill owners
 ;; `mv` ends it).
-(def xa-be-a64-ev-region-end (iv mv j n)
+(def- xa-be-a64-ev-region-end (iv mv j n)
   (let ((ins (if (fx< j n) (at iv j) nil)))
     (cond
       ((or (null ins)
@@ -2212,34 +2212,34 @@
       (t (xa-be-a64-ev-region-end iv mv (fx+ j 1) n)))))
 
 ;; End of the run of owners equal to `o` in dv[j, n).
-(def xa-be-a64-ev-same-run (dv j n o)
+(def- xa-be-a64-ev-same-run (dv j n o)
   (if (or (fx>= j n) (not (equal (at dv j) o))) j (xa-be-a64-ev-same-run dv (fx+ j 1) n o)))
 
 ;; True when the last instruction of ov[0, j] with an owner (an unowned label skipped) is owned by the prologue (`pro`,
 ;; nil, or its cold code `(-1 ...)`): code a shrink-wrapped prefix reaches stays in the prologue's code.
-(def xa-be-a64-ev-pro-before-p (iv ov j)
+(def- xa-be-a64-ev-pro-before-p (iv ov j)
   (cond
     ((fx< j 0) t)
     ((and (eq (car (at iv j)) 'lbl) (not (vecp (at ov j))) (not (eq (at ov j) 'pro))) (xa-be-a64-ev-pro-before-p iv ov (fx- j 1)))
     (t (let ((o (at ov j))) (or (not (vecp o)) (fx< (at o 0) 0))))))
 
 ;; The run `(s . e)` of `runs` holding index `j`, or nil.
-(def xa-be-a64-ev-run-of-idx (runs j)
+(def- xa-be-a64-ev-run-of-idx (runs j)
   (cond ((null runs) nil) ((and (fx>= j (car (car runs))) (fx< j (cdr (car runs)))) (car runs)) (t (xa-be-a64-ev-run-of-idx (cdr runs) j))))
 
 ;; First non-label index from `s` (the first instruction a run's copy number is counted at).
-(def xa-be-a64-ev-run-first (iv s)
+(def- xa-be-a64-ev-run-first (iv s)
   (if (or (fx>= s (vec-len iv)) (not (eq (car (at iv s)) 'lbl))) s (xa-be-a64-ev-run-first iv (fx+ s 1))))
 
 ;; Maximal runs `(owner start end)` of equal owner keys `kv` over the owner vector ov[j, n) from the run opened at `s`.
-(def xa-be-a64-ev-runs (ov kv j n s acc)
+(def- xa-be-a64-ev-runs (ov kv j n s acc)
   (cond
     ((fx>= j n) (reverse (if (fx< s n) (cons (list (at ov s) s n) acc) acc)))
     ((fx= (at kv j) (at kv s)) (xa-be-a64-ev-runs ov kv (fx+ j 1) n s acc))
     (t (xa-be-a64-ev-runs ov kv (fx+ j 1) n j (cons (list (at ov s) s j) acc)))))
 
 ;; AIR instruction `idx` of block `bid` of `air-fn` (its terminator when `idx` is the instruction count), or nil.
-(def xa-be-a64-ev-air-ins (air-fn bid idx)
+(def- xa-be-a64-ev-air-ins (air-fn bid idx)
   (let* ((blks (xa-air-fn-blocks air-fn)))
     (if (or (fx< bid 0) (fx>= bid (xa-air-v-nblks blks)))
       nil
@@ -2251,7 +2251,7 @@
 ;; True when the machine call `m` (in a cold range when `cold-p`) is the call of AIR call instruction `ins`: the callee
 ;; label for `call` / `call.u`, the runtime label for `call.rt`, `blr` (hot) or `bl rt_call_clo` for `call.clo`, and
 ;; any `bl` / `blr` for `call.ext*`.
-(def xa-be-a64-ev-call-match-p (ins m cold-p fn-lbl-map)
+(def- xa-be-a64-ev-call-match-p (ins m cold-p fn-lbl-map)
   (let ((op (if (null ins) "" (xa-be-a64-op-str (xa-air-inst-op ins)))))
     (cond
       ((or (equal op "call") (equal op "call.u"))
@@ -2264,7 +2264,7 @@
       (t nil))))
 
 ;; MIR flags of AIR instruction `idx` of block `bid` in the MIR function `mfn`, or 0.
-(def xa-be-a64-ev-mflags (mfn bid idx)
+(def- xa-be-a64-ev-mflags (mfn bid idx)
   (let ((blks (xa-air-ra-mfn-blks mfn)))
     (if (or (fx< bid 0) (fx>= bid (vec-len blks)))
       0
@@ -2272,7 +2272,7 @@
         (if (or (fx< idx 0) (fx>= idx (vec-len mis))) 0 (xa-air-ra-minst-flags (vec-ref mis idx)))))))
 
 ;; Path name of owner `o` for AIR instruction `ins` (`two-p`: a `call.clo` with a cold slow path).
-(def xa-be-a64-ev-path (o two-p)
+(def- xa-be-a64-ev-path (o two-p)
   (cond
     ((and (xa-be-a64-ev-dup-p o) (fx= (at o 3) 0)) "(pro)")
     ((xa-be-a64-ev-dup-p o) (cat "(dup " (cat (str (at o 3)) ")")))
@@ -2281,29 +2281,29 @@
     (t "main")))
 
 ;; Owner keys (xa-be-a64-ev-key) of the owner vector ov[j, n), on `acc`, as a vector.
-(def xa-be-a64-ev-keys (ov pos j n acc)
+(def- xa-be-a64-ev-keys (ov pos j n acc)
   (if (fx>= j n) (xa-air-list-to-vec (reverse acc)) (xa-be-a64-ev-keys ov pos (fx+ j 1) n (cons (xa-be-a64-ev-key (at ov j) pos) acc))))
 
 ;; True when some cold run of `runs` is owned by AIR instruction `(bid, idx)`.
-(def xa-be-a64-ev-has-cold-p (runs bid idx)
+(def- xa-be-a64-ev-has-cold-p (runs bid idx)
   (cond
     ((null runs) nil)
     ((let ((o (car (car runs)))) (and (vecp o) (at o 2) (fx= (at o 0) bid) (fx= (at o 1) idx))) t)
     (t (xa-be-a64-ev-has-cold-p (cdr runs) bid idx))))
 
 ;; True when AIR instruction `(bid, idx)` of `afn` is a `call.clo` lowered with a cold slow path (`runs`).
-(def xa-be-a64-ev-two-p (afn runs bid idx)
+(def- xa-be-a64-ev-two-p (afn runs bid idx)
   (let ((ins (xa-be-a64-ev-air-ins afn bid idx)))
     (and (not (null ins)) (equal (xa-be-a64-op-str (xa-air-inst-op ins)) "call.clo") (xa-be-a64-ev-has-cold-p runs bid idx))))
 
 ;; `(blk idx path start end)` text of one range of owner `o`.
-(def xa-be-a64-ev-rng-text (bid idx path s e)
+(def- xa-be-a64-ev-rng-text (bid idx path s e)
   (xa-cat5 (xa-cat4 " (" (str bid) " " (str idx)) " " path " " (xa-cat4 (str s) " " (str e) ")")))
 
 ;; The imap entries `(owner start end)` in final order: every run, with an empty hot range (owner `(vec bid idx nil)`) at
 ;; its block's next code position for each AIR position without code (`cb`/`ni`: the open hot block and its next
 ;; position; `seen`: blocks opened), every block without code at the end `n`. The prologue region's runs are dropped.
-(def xa-be-a64-ev-seq (runs afn n cb ni seen acc)
+(def- xa-be-a64-ev-seq (runs afn n cb ni seen acc)
   (if (null runs)
     (xa-be-a64-ev-seq-rest afn 0 n seen (xa-be-a64-ev-close afn cb ni n acc))
     (let* ((r (car runs))
@@ -2319,23 +2319,23 @@
              (cons r (xa-be-a64-ev-empties (at o 0) 0 (at o 1) (nth 1 r) a1)))))))))
 
 ;; Empty hot ranges of block `bid` positions [i, k) at `pos`, consed on `acc`.
-(def xa-be-a64-ev-empties (bid i k pos acc)
+(def- xa-be-a64-ev-empties (bid i k pos acc)
   (if (fx>= i k) acc (xa-be-a64-ev-empties bid (fx+ i 1) k pos (cons (list (vec bid i nil) pos pos) acc))))
 
 ;; `acc` with the open block `cb`'s remaining positions from `ni` through its terminator as empty ranges at `pos`.
-(def xa-be-a64-ev-close (afn cb ni pos acc)
+(def- xa-be-a64-ev-close (afn cb ni pos acc)
   (if (or (null cb) (fx< cb 0))
     acc
     (xa-be-a64-ev-empties cb ni (fx+ (xa-air-v-ninsts (xa-air-blk-insts (xa-air-v-blk-at (xa-air-fn-blocks afn) cb))) 1) pos acc)))
 
 ;; `acc` (reversed entries) completed with empty ranges at `n` for every block from `b` not `seen`, in order.
-(def xa-be-a64-ev-seq-rest (afn b n seen acc)
+(def- xa-be-a64-ev-seq-rest (afn b n seen acc)
   (if (fx>= b (xa-air-v-nblks (xa-air-fn-blocks afn)))
     (reverse acc)
     (xa-be-a64-ev-seq-rest afn (fx+ b 1) n seen (if (has seen b) acc (xa-be-a64-ev-close afn b 0 n acc)))))
 
 ;; imap range texts of the sequence entries `es`, on `acc`.
-(def xa-be-a64-ev-seq-text (es afn runs acc)
+(def- xa-be-a64-ev-seq-text (es afn runs acc)
   (if (null es)
     acc
     (let ((o (nth 0 (car es))))
@@ -2345,7 +2345,7 @@
               acc)))))
 
 ;; Hot runs (`cold-p` nil) or cold runs (`cold-p` t) of `runs` with an AIR owner (prologue runs excluded from hot).
-(def xa-be-a64-ev-sel-runs (runs cold-p acc)
+(def- xa-be-a64-ev-sel-runs (runs cold-p acc)
   (if (null runs)
     (reverse acc)
     (let ((o (car (car runs))))
@@ -2357,7 +2357,7 @@
 ;; `(calls ...)` records of v[j, n) on `acc` (text) with the bound AIR calls `(j bid idx path flags)` on `bound`:
 ;; a call matching its owner's AIR call (xa-be-a64-ev-call-match-p, first match per range) gets `(air BLK IDX PATH)`
 ;; and the instruction's MIR safepoint bit, any other call its machine-shape origin (xa-be-a64-csp-ev-origin).
-(def xa-be-a64-ev-calls (v j n own kv afn mfn runs fn-lbl-map used acc bound)
+(def- xa-be-a64-ev-calls (v j n own kv afn mfn runs fn-lbl-map used acc bound)
   (if (fx>= j n)
     (cons (reverse acc) (reverse bound))
     (let* ((m (at v j))
@@ -2382,7 +2382,7 @@
 ;; `(site ...)` texts on `acc`: every recognized cold-safepoint save plan of xa-be-a64-csp-ev-plan (`(rt alloc)` slow
 ;; paths and bridge saves included), and an empty `(site J (plan))` for each bound AIR call converted to a cold
 ;; safepoint (MIR flag 256, `bound`) whose call saves nothing.
-(def xa-be-a64-ev-sites (v sp n nn bound acc)
+(def- xa-be-a64-ev-sites (v sp n nn bound acc)
   (if (null bound)
     acc
     (let* ((b (car bound))
@@ -2396,13 +2396,13 @@
 
 ;; Set of the machine call indices of the bound AIR calls `bound` (`(j bid idx path flags)`) that are no cold safepoint
 ;; (MIR flag 256 clear): their frame stores and loads are spills, never a save plan.
-(def xa-be-a64-ev-ordinary (bound m)
+(def- xa-be-a64-ev-ordinary (bound m)
   (if (null bound)
     m
     (xa-be-a64-ev-ordinary (cdr bound) (if (fx= (fxand (nth 4 (car bound)) 256) 0) (put m (nth 0 (car bound)) t) m))))
 
 ;; Index of the first instruction of v[s, e) writing register `loc` (as xa-be-a64-ev-last-def), or -1.
-(def xa-be-a64-ev-first-def (v s e loc)
+(def- xa-be-a64-ev-first-def (v s e loc)
   (cond
     ((fx>= s e) -1)
     ((xa-be-a64-ev-writes-p (at v s) loc) s)
@@ -2410,7 +2410,7 @@
 
 ;; Index of the last instruction of v[s, e) writing register `loc` ("xN" / "dN"; "" for any GPR other than x29, x30
 ;; or sp, or any FP register), or -1.
-(def xa-be-a64-ev-last-def (v s e loc)
+(def- xa-be-a64-ev-last-def (v s e loc)
   (cond
     ((fx<= e s) -1)
     ((xa-be-a64-ev-writes-p (at v (fx- e 1)) loc) (fx- e 1))
@@ -2418,7 +2418,7 @@
 
 ;; xa-be-a64-ev-last-def over an instruction's own range, where a backend call (a `bl` / `blr` in the range of an AIR
 ;; instruction that is no call, such as the `rt_alloc_clo` of an `h.clo.new`) also writes its result `x0`.
-(def xa-be-a64-ev-last-def-bl (v s e loc)
+(def- xa-be-a64-ev-last-def-bl (v s e loc)
   (cond
     ((fx<= e s) -1)
     ((xa-be-a64-ev-writes-p (at v (fx- e 1)) loc) (fx- e 1))
@@ -2426,7 +2426,7 @@
     (t (xa-be-a64-ev-last-def-bl v s (fx- e 1) loc))))
 
 ;; Register name of the RA location of AIR value `nm` (`bind` slots 7 and 8: vmap and locations), or "".
-(def xa-be-a64-ev-ra-reg (bind nm)
+(def- xa-be-a64-ev-ra-reg (bind nm)
   (let* ((vid (xa-air-ra-vmap-get (at bind 7) nm))
          (loc (if (null vid) nil (xa-be-a64-ra-loc (at bind 8) vid))))
     (if (and (stringp loc) (fx>= (len loc) 2) (or (string-eq-at loc 0 "x") (string-eq-at loc 0 "d")) (fx< (xa-be-a64-gpr-id loc) 29))
@@ -2435,7 +2435,7 @@
 
 ;; True when the register allocator gave AIR value `nm` a location (a register or a frame slot; a value fused into its
 ;; user, such as a compare feeding a branch, has none and gets no def anchor).
-(def xa-be-a64-ev-loc-p (bind nm)
+(def- xa-be-a64-ev-loc-p (bind nm)
   (let ((vid (xa-air-ra-vmap-get (at bind 7) nm)))
     (and (not (null vid)) (not (null (xa-be-a64-ra-loc (at bind 8) vid))))))
 
@@ -2483,13 +2483,13 @@
       (t jp))))
 
 ;; True when v[s, e) holds labels only (a range with no code: the block label of an instruction lowered elsewhere).
-(def xa-be-a64-ev-lbls-only-p (v s e)
+(def- xa-be-a64-ev-lbls-only-p (v s e)
   (cond ((fx>= s e) t) ((not (eq (car (at v s)) 'lbl)) nil) (t (xa-be-a64-ev-lbls-only-p v (fx+ s 1) e))))
 
 ;; Anchor of a value without an RA register (a frame slot) in the non-empty range v[s, e): the last write of the
 ;; register the range's last frame store stores (the value's bits on their way to its slot), else the last register
 ;; write that is no frame address computation (`add`/`sub` of x29 into a scratch address register), or -1.
-(def xa-be-a64-ev-spill-def (v s e)
+(def- xa-be-a64-ev-spill-def (v s e)
   (let* ((k (xa-be-a64-ev-last-store v s e))
          (r (cond
               ((fx< k 0) "")
@@ -2513,7 +2513,7 @@
     (if (equal r "") -1 (xa-be-a64-ev-last-def-bl v s k r))))
 
 ;; Index of the last non-nil-scrub 8-byte X or D store of v[s, e), or -1.
-(def xa-be-a64-ev-last-store (v s e)
+(def- xa-be-a64-ev-last-store (v s e)
   (cond
     ((fx<= e s) -1)
     ((and (member (car (at v (fx- e 1))) '(stur-x str-x stur-d str-d))
@@ -2539,27 +2539,27 @@
       (t j))))
 
 ;; RA register of the first result of the AIR instruction of owner `o` ("" for none, a terminator or a frame slot).
-(def xa-be-a64-ev-owner-reg (afn bind o)
+(def- xa-be-a64-ev-owner-reg (afn bind o)
   (let* ((ins (xa-be-a64-ev-air-ins afn (at o 0) (at o 1)))
          (ds (if (or (null ins) (xa-be-a64-ev-term-p afn (at o 0) (at o 1))) nil (xa-air-inst-dsts ins))))
     (if (pairp ds) (xa-be-a64-ev-ra-reg bind (xa-air-v-dst-name (car ds))) "")))
 
 ;; The non-empty run of `hs` holding index `j`, or nil.
-(def xa-be-a64-ev-run-of (hs j)
+(def- xa-be-a64-ev-run-of (hs j)
   (cond ((null hs) nil) ((and (fx>= j (nth 1 (car hs))) (fx< j (nth 2 (car hs)))) (car hs)) (t (xa-be-a64-ev-run-of (cdr hs) j))))
 
 ;; Key of the `claimed` map of an anchor `j` binding RA location `rloc`: the index and the register it writes for it (a
 ;; pair load anchors two values, one per register).
-(def xa-be-a64-ev-claim-key (v j rloc)
+(def- xa-be-a64-ev-claim-key (v j rloc)
   (cat (str j) (cat ":" (xa-be-a64-ev-anchor-reg (at v j) rloc))))
 
 ;; Index of the last register write of v[s, e) not `claimed` by another value's anchor, or -1.
-(def xa-be-a64-ev-last-free (v s e claimed)
+(def- xa-be-a64-ev-last-free (v s e claimed)
   (let ((j (xa-be-a64-ev-last-def v s e "")))
     (cond ((fx< j 0) -1) ((has claimed (xa-be-a64-ev-claim-key v j "")) (xa-be-a64-ev-last-free v s j claimed)) (t j))))
 
 ;; Last non-empty hot run of block `bid` ending at `s` in `hs` (the code an empty range's lowering merged into), or nil.
-(def xa-be-a64-ev-prev-run (hs bid s acc)
+(def- xa-be-a64-ev-prev-run (hs bid s acc)
   (cond
     ((null hs) acc)
     ((and (fx= (at (nth 0 (car hs)) 0) bid) (fx= (nth 2 (car hs)) s) (fx< (nth 1 (car hs)) (nth 2 (car hs))))
@@ -2567,19 +2567,19 @@
     (t (xa-be-a64-ev-prev-run (cdr hs) bid s acc))))
 
 ;; First non-empty hot run of block `bid` starting at `s` in `hs`, or nil.
-(def xa-be-a64-ev-next-run (hs bid s)
+(def- xa-be-a64-ev-next-run (hs bid s)
   (cond
     ((null hs) nil)
     ((and (fx= (at (nth 0 (car hs)) 0) bid) (fx= (nth 1 (car hs)) s) (fx< (nth 1 (car hs)) (nth 2 (car hs)))) (car hs))
     (t (xa-be-a64-ev-next-run (cdr hs) bid s))))
 
 ;; True when `ins` writes register `loc` ("" for any register of xa-be-a64-ev-dst-regs).
-(def xa-be-a64-ev-writes-p (ins loc)
+(def- xa-be-a64-ev-writes-p (ins loc)
   (let ((ds (xa-be-a64-ev-dst-regs ins))) (and (pairp ds) (or (equal loc "") (not (null (member loc ds)))))))
 
 ;; Destination register names ("xN" below x29 / "dN") of `ins`: both registers of a pair load, else its single
 ;; destination (xa-be-a64-ev-dst-reg), else nil.
-(def xa-be-a64-ev-dst-regs (ins)
+(def- xa-be-a64-ev-dst-regs (ins)
   (case (car ins)
     ((ldp-off ldp-pre ldp-post)
      (xa-be-a64-ev-gprs-below-29 (list (nth 1 ins) (nth 2 ins)) nil))
@@ -2587,7 +2587,7 @@
     (else (let ((d (xa-be-a64-ev-dst-reg ins))) (if (equal d "") nil (list d))))))
 
 ;; Names "xN" of the register numbers `rs` below 29, in order, appended to `acc` reversed.
-(def xa-be-a64-ev-gprs-below-29 (rs acc)
+(def- xa-be-a64-ev-gprs-below-29 (rs acc)
   (cond
     ((null rs) (reverse acc))
     ((and (numberp (car rs)) (fx< (car rs) 29)) (xa-be-a64-ev-gprs-below-29 (cdr rs) (cons (cat "x" (str (car rs))) acc)))
@@ -2595,12 +2595,12 @@
 
 ;; Name of the register an anchor `ins` writes for RA location `rloc`: `rloc` itself when `ins` writes it, else its
 ;; first destination (xa-be-a64-ev-dst-regs; x0 for a call), else "".
-(def xa-be-a64-ev-anchor-reg (ins rloc)
+(def- xa-be-a64-ev-anchor-reg (ins rloc)
   (let ((ds (if (member (car ins) '(bl blr)) (list "x0") (xa-be-a64-ev-dst-regs ins))))
     (cond ((null ds) "") ((and (not (equal rloc "")) (member rloc ds)) rloc) (t (car ds)))))
 
 ;; Destination register name ("xN" / "dN") of a single-destination instruction, or "".
-(def xa-be-a64-ev-dst-reg (ins)
+(def- xa-be-a64-ev-dst-reg (ins)
   (let ((op (car ins)))
     (cond
       ((and (xa-be-a64-peep-single-gpr-def-p op) (numberp (nth 1 ins)) (fx< (nth 1 ins) 29)) (cat "x" (str (nth 1 ins))))
@@ -2620,7 +2620,7 @@
       (equal op "call.ext") (equal op "call.ext.raw")))
 
 ;; `((PATH J 0) ...)` anchor texts of the bound calls of AIR instruction `(bid, idx)` in `bound`, on `acc`.
-(def xa-be-a64-ev-call-anchors (bound bid idx acc)
+(def- xa-be-a64-ev-call-anchors (bound bid idx acc)
   (cond
     ((null bound) acc)
     ((and (fx= (nth 1 (car bound)) bid) (fx= (nth 2 (car bound)) idx))
@@ -2631,14 +2631,14 @@
 ;; `(def ...)` record texts of the hot runs `hs` on `acc`: result 0 of every AIR instruction with destinations, bound
 ;; for a call to its machine calls (`x0`, or `d0` for an `f64` / `f32` result) and otherwise to the last register
 ;; write of its hot range.
-(def xa-be-a64-ev-defs (hs v afn bound acc bind)
+(def- xa-be-a64-ev-defs (hs v afn bound acc bind)
   (let ((r0 (xa-be-a64-ev-defs-loop hs hs v afn bound acc bind (map) 0)))
     (car (xa-be-a64-ev-defs-loop hs hs v afn bound (car r0) bind (cdr r0) 1))))
 
 ;; Loop of xa-be-a64-ev-defs over the hot runs `hr` (`hs` all of them): pass 0 binds the instructions with code of their
 ;; own, pass 1 the empty ranges (to a neighbour's unclaimed write), so an own-range write is never taken by a merged
 ;; neighbour; an anchor register already `claimed` (xa-be-a64-ev-claim-key) binds no other value. Returns `(acc . claimed)`.
-(def xa-be-a64-ev-defs-loop (hr hs v afn bound acc bind claimed pass)
+(def- xa-be-a64-ev-defs-loop (hr hs v afn bound acc bind claimed pass)
   (cond
     ((null hr) (cons acc claimed))
     ((not (eq (fx< (nth 1 (car hr)) (nth 2 (car hr))) (fx= pass 0)))
@@ -2700,7 +2700,7 @@
        (xa-be-a64-ev-defs-loop (cdr hr) hs v afn bound (car mv) bind (cdr mv) pass)))))
 
 ;; Anchor texts ` (dup J 0 "REG")` of the duplicate anchors `ds` (`((J . REG) ...)`), on `acc`.
-(def xa-be-a64-ev-dup-texts (ds acc)
+(def- xa-be-a64-ev-dup-texts (ds acc)
   (if (null ds)
     acc
     (xa-be-a64-ev-dup-texts (cdr ds)
@@ -2739,7 +2739,7 @@
 
 ;; `(j . path)` of the hot-path machine call bound to AIR call `(bid, idx)` in `bound` (`(j bid idx path flags)`), or
 ;; `(-1 . "main")`.
-(def xa-be-a64-ev-hot-call (bound bid idx)
+(def- xa-be-a64-ev-hot-call (bound bid idx)
   (cond
     ((null bound) (cons -1 "main"))
     ((let ((b (car bound))) (and (fx= (nth 1 b) bid) (fx= (nth 2 b) idx) (not (equal (nth 3 b) "slow"))))
@@ -2747,7 +2747,7 @@
     (t (xa-be-a64-ev-hot-call (cdr bound) bid idx))))
 
 ;; Index of the first `csel` of v[s, e) selecting register `xk` (the multi-value receive of result `k`), or -1.
-(def xa-be-a64-ev-recv-csel (v s e k)
+(def- xa-be-a64-ev-recv-csel (v s e k)
   (cond
     ((fx>= s e) -1)
     ((and (eq (car (at v s)) 'csel) (equal (nth 2 (at v s)) k)) s)
@@ -2759,7 +2759,7 @@
 
 ;; Emit `(def ...)` anchors for multi-result AIR call `dsts` from hot machine call `hc`: prefers the result's own
 ;; receive `csel`, then its last/first write (excluding another result's receive `csel`), else the call itself.
-(def xa-be-a64-ev-mv-defs (h v dsts hc bind i g f acc claimed)
+(def- xa-be-a64-ev-mv-defs (h v dsts hc bind i g f acc claimed)
   (if (or (null dsts) (fx< (car hc) 0))
     (cons acc claimed)
     (let* ((cj (car hc))
@@ -2786,7 +2786,7 @@
 
 ;; `(def ...)` texts on `acc` of the block parameters of `afn` from block `b` with a register RA location: `(main -2 0)`
 ;; records the register a parameter takes at its block's entry (where the verifier renames each edge argument).
-(def xa-be-a64-ev-param-defs (afn b bind acc)
+(def- xa-be-a64-ev-param-defs (afn b bind acc)
   (let ((blks (xa-air-fn-blocks afn)))
     (if (fx>= b (xa-air-v-nblks blks))
       acc
@@ -2794,7 +2794,7 @@
         (xa-be-a64-ev-param-defs-loop (xa-air-blk-params (xa-air-v-blk-at blks b)) bind acc)))))
 
 ;; Frame offset (`<= -16`, 8-byte aligned) of `nm`'s RA stack slot (`gc-slot`/`raw-slot`), or 0 when not frame-allocated.
-(def xa-be-a64-ev-ra-slot-off (bind nm)
+(def- xa-be-a64-ev-ra-slot-off (bind nm)
   (let* ((vid (xa-air-ra-vmap-get (at bind 7) nm))
          (loc (if (null vid) nil (xa-be-a64-ra-loc (at bind 8) vid))))
     (cond
@@ -2806,7 +2806,7 @@
       (t 0))))
 
 ;; xa-be-a64-ev-param-defs over one block's parameter list `ps` (records register or GC-slot RA location).
-(def xa-be-a64-ev-param-defs-loop (ps bind acc)
+(def- xa-be-a64-ev-param-defs-loop (ps bind acc)
   (if (null ps)
     acc
     (let* ((nm (xa-air-v-param-name (car ps)))
@@ -2819,14 +2819,14 @@
         (if (equal r "") acc (cons (xa-cat4 " (" (xa-ir-sexp-esc (str nm)) " ( (main -2 0)) " (cat (xa-ir-sexp-esc r) ")")) acc))))))
 
 ;; True when any operand in AIR argument list `args` is variable `nm`.
-(def xa-be-a64-ev-args-var-p (args nm)
+(def- xa-be-a64-ev-args-var-p (args nm)
   (cond
     ((null args) nil)
     ((and (eq (xa-air-v-op-tag (car args)) 'var) (equal (xa-air-v-op-arg1 (car args)) nm)) t)
     (t (xa-be-a64-ev-args-var-p (cdr args) nm))))
 
 ;; True when store `v[k]` inside `v[s, e)` writes to frame slot offset `soff <= -16` (direct `stur-x`, `sp`-relative, or deep `sub-i`).
-(def xa-be-a64-ev-store-to-slot-p (v s k soff fr)
+(def- xa-be-a64-ev-store-to-slot-p (v s k soff fr)
   (if (or (fx< k s) (fx> soff -16))
     nil
     (let* ((ins (at v k))
@@ -2847,11 +2847,11 @@
                                  (equal (nth 3 p2) (fxshr abs-off 12))))))))))))
 
 ;; True for two-result overflow/carry ops that `xa-be-a64-match-br-fusion` can fuse forwards into the block terminator.
-(def xa-be-a64-ev-ovf-op-p (op)
+(def- xa-be-a64-ev-ovf-op-p (op)
   (or (equal op "l.add.ovf") (equal op "l.sub.ovf") (equal op "l.mul.ovf") (equal op "l.add.c") (equal op "l.sub.c")))
 
 ;; True when `(bid, idx)` is a codeless (empty or labels-only) `l.*.ovf`/`l.*.c` fused forwards into the non-empty block terminator `(bid, idx+1)`.
-(def xa-be-a64-ev-ovf-br-fused-p (afn hs v bid idx)
+(def- xa-be-a64-ev-ovf-br-fused-p (afn hs v bid idx)
   (let* ((ins (xa-be-a64-ev-air-ins afn bid idx))
          (r (if (null ins) nil (xa-be-a64-ev-run-at hs bid idx)))
          (tr (if (and (pairp r) (xa-be-a64-ev-lbls-only-p v (nth 1 r) (nth 2 r)) (xa-be-a64-ev-term-p afn bid (fx+ idx 1)))
@@ -2900,13 +2900,13 @@
                     (not (xa-be-a64-ev-call-op-p (xa-be-a64-op-str (xa-air-inst-op cur))))))))))
 
 ;; True when v[s, e) holds a call.
-(def xa-be-a64-ev-has-call-p (v s e)
+(def- xa-be-a64-ev-has-call-p (v s e)
   (cond ((fx>= s e) nil) ((member (car (at v s)) '(bl blr)) t) (t (xa-be-a64-ev-has-call-p v (fx+ s 1) e))))
 
 ;; Anchor index in the range of the AIR instruction just before owner `o` when `o` (an empty range) is the user that
 ;; instruction's lowering computed (xa-be-a64-ev-fused-next-p): the spill-store's source write when `o` is spilled, else
 ;; the range's last register write (into `o`'s register, or the register its edge argument goes to); else -1.
-(def xa-be-a64-ev-fused-prev (afn hs bind o v)
+(def- xa-be-a64-ev-fused-prev (afn hs bind o v)
   (let* ((po (if (fx> (at o 1) 0) (vec (at o 0) (fx- (at o 1) 1) (at o 2)) nil))
          (ph (if (null po) nil (xa-be-a64-ev-run-at hs (at po 0) (at po 1))))
          (pi (if (null po) nil (xa-be-a64-ev-air-ins afn (at po 0) (at po 1))))
@@ -2925,7 +2925,7 @@
       -1)))
 
 ;; The hot run of AIR position `(bid, idx)` in `hs`, or nil.
-(def xa-be-a64-ev-run-at (hs bid idx)
+(def- xa-be-a64-ev-run-at (hs bid idx)
   (cond
     ((null hs) nil)
     ((let ((o (nth 0 (car hs)))) (and (vecp o) (fx= (at o 0) bid) (fx= (at o 1) idx))) (car hs))
@@ -2933,7 +2933,7 @@
 
 ;; Operand name of a one-operand identity AIR instruction (a bit reinterpretation, move, refinement, or `l.fix.word` of
 ;; a tag-0 word) lowered to no code, whose result therefore shares its operand's register; else nil.
-(def xa-be-a64-ev-copy-src (ins)
+(def- xa-be-a64-ev-copy-src (ins)
   (let* ((op (xa-be-a64-op-str (xa-air-inst-op ins)))
          (args (xa-air-inst-args ins))
          (a0 (if (pairp args) (car args) nil)))
@@ -2944,7 +2944,7 @@
       nil)))
 
 ;; True when `(bid, idx)` names the terminator of its block.
-(def xa-be-a64-ev-term-p (afn bid idx)
+(def- xa-be-a64-ev-term-p (afn bid idx)
   (fx= idx (xa-air-v-ninsts (xa-air-blk-insts (xa-air-v-blk-at (xa-air-fn-blocks afn) bid)))))
 
 ;; The ` (ev 1 (csp-v1 N PEND (imap (fn NAME) ...) (def ...) (use) (calls ...) (site ...) ...) [(tier2-v1 ...)])`
