@@ -517,24 +517,24 @@ The [concurrency runner](../bench/acr/conc_bench/run_conc_bench.sh) checks all 1
 
 The [protocol scorecard](../bench/acr/proto_bench/README.md) records **155 checksum-verified samples** across ten default workloads and 31 implemented cells with zero failures or skips (default `epoll` backend):
 
-- **HTTPS keep-alive:** **237,954.43 req/s** (**1.58x** Go).
-- **HTTPS server peak RSS:** **24,136 KiB**, above Go's **16,044 KiB**.
-- **Fresh TLS 1.3 handshakes:** **4,032.86 req/s** (**1.30x** Go).
-- **TLS 1.3 resumption:** **5,816.82 req/s** (**1.50x** Go, **5.73x** Node.js). Rates include native client overhead.
-- **gRPC over TLS:** **113,420.00 calls/s** (**1.91x** Go).
-- **gRPC over h2c:** **162,094.98 calls/s** (**2.55x** Go).
-- **Raft consensus (in-process):** **83,076.82 commits/s** (**1.33x** Go, **1.49x** Erlang).
+- **HTTPS keep-alive:** **299,816.92 req/s** (**1.71x** Go), p99 **409.18 us** (**3.99x** lower than Go).
+- **HTTPS server peak RSS:** **13,292 KiB** (**-17.5%** lower than Go's **16,116 KiB**).
+- **Fresh TLS 1.3 handshakes:** **3,542.10 req/s** (**1.09x** Go), **10,916 KiB** peak RSS (**-26.1%** lower than Go).
+- **TLS 1.3 resumption (Active WIP):** **4,079.44 req/s** (**4.17x** Node.js, trailing Go `4,994.86 req/s` while using less RSS `13,040` vs `14,428 KiB`). Rates include native client overhead.
+- **gRPC over TLS:** **172,262.14 calls/s** (**1.88x** Go), **11,028 KiB** peak RSS (**-29.7%** lower than Go).
+- **gRPC over h2c:** **200,303.87 calls/s** (**2.14x** Go), **11,264 KiB** peak RSS (**-25.8%** lower than Go).
+- **Raft consensus (in-process, Active WIP):** **79,113.35 commits/s** at **4,780 KiB** peak RSS (**3.04x** less than Go `14,528 KiB`, **13.4x** less than Erlang `64,168 KiB`; trailing Go `97,515.95` and Erlang `86,875.20 commits/s`).
 - **Actor scale, total wall time vs Node.js:**
-  - **100k:** **147.23 ms** (**1.56x** faster).
-  - **250k:** **325.52 ms** (**1.54x** faster).
-  - **500k:** **663.38 ms** (**1.57x** faster).
+  - **100k:** **88.70 ms** (**1.89x** faster than Node.js, **1.79x** Go).
+  - **250k:** **205.97 ms** (**1.92x** faster than Node.js, **2.09x** Go).
+  - **500k:** **383.64 ms** (**2.13x** faster than Node.js, **2.18x** Go).
 - **Actor scale, peak memory vs Node.js:**
-  - **100k:** **0.73 KiB/actor** (**3.07x** less).
-  - **250k:** **0.67 KiB/actor** (**2.63x** less).
-  - **500k:** **0.63 KiB/actor** (**2.21x** less).
+  - **100k:** **0.71 KiB/actor** (**3.13x** less than Node.js, **4.09x** Go).
+  - **250k:** **0.68 KiB/actor** (**2.60x** less than Node.js, **4.22x** Go).
+  - **500k:** **0.63 KiB/actor** (**2.21x** less than Node.js, **4.54x** Go).
 - **HTTP/3 loopback (Alien-only, unranked):**
-  - **21,453.84 GETs/s**.
-  - **7,493.88** 8 KiB echoes/s.
+  - **30,881.56 GETs/s**.
+  - **9,211.39** 8 KiB echoes/s.
 
 The shared TLS client offers hybrid `X25519MLKEM768` and `X25519` shares (HTTPS/gRPC probes negotiate ChaCha20-Poly1305 on Alien/Go and AES-256-GCM on Node.js); these are stack-default results rather than cipher-matched ablations.
 
