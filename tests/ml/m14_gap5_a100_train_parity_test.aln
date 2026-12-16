@@ -878,6 +878,23 @@
     (free-all! sess (list hl ht hloss hd hs))
     (pass! label t)))
 
+;; Runs one in-place F32 cross-entropy parity case (dlogits == logits, exercising float4 in-place overwrite).
+(def- ce-f32-inplace-case! ((sess rt/RtSession) (label str) (logits f64-vec) (ts (list i64))
+                            (n i64) (v i64) (ignore-idx i64) (gscale f64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((ref (cpu-ce-fwd-bwd logits ts n v ignore-idx gscale))
+         (hl (up-f32! sess "ce inplace f32 logits" logits))
+         (ht (ok-handle! "ce inplace f32 targets" (rt/rt-upload-i64 sess (i64v-of ts))))
+         (hloss (up-f32! sess "ce inplace f32 stale loss" (f64-vec-fill 1 99.0)))
+         (hs (alloc! sess "f32" (ce-scratch-len n v))))
+    (rpc-ce! sess hl ht hloss hl hs n v ignore-idx gscale)
+    (let ((gl (f32-vec-ref (dl-f32! sess "ce inplace f32 loss" hloss) 0))
+          (gd (dl-f32! sess "ce inplace f32 dlogits" hl)))
+      (check! (cat label " loss: got=" (str gl) " ref=" (str (car ref)))
+              (f64-close-p gl (car ref) 0.0002 0.0002))
+      (check-f32v-ref (cat label " dlogits") gd (cdr ref) 0.0002 0.0002))
+    (free-all! sess (list hl ht hloss hs))
+    (pass! label t)))
+
 ;; Checks forward-only CE (dlogits=0) matches CPU loss and leaves logits bitwise untouched.
 (def- ce-fwd-only-case! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((n 3)
@@ -912,7 +929,7 @@
     (let ((gl (f32-vec-ref (dl-f32! sess "ce bf16 loss" hloss) 0))
           (gd (dl-bf16! sess "ce bf16 dlogits" hl)))
       (check! (cat label " loss: got=" (str gl) " ref=" (str (car ref)))
-              (f64-close-p gl (car ref) 0.0005 0.0005))
+              (f64-close-p gl (car ref) 0.0001 0.0001))
       (check-f32v-ref (cat label " dlogits") gd (cdr ref) 0.0003 0.02))
     (free-all! sess (list hl ht hloss hs))
     (pass! label t)))
@@ -957,7 +974,7 @@
     (let ((gl (f32-vec-ref (dl-f32! sess "ce pad bf16 loss out" hloss) 0))
           (gd (dl-bf16! sess "ce pad bf16 dlogits out" hl)))
       (check! (cat "CE BF16 in-place V=1025 ld=1088 loss: got=" (str gl) " ref=" (str (car ref)))
-              (f64-close-p gl (car ref) 0.0005 0.0005))
+              (f64-close-p gl (car ref) 0.0001 0.0001))
       (check-padded-dlogits "CE BF16 in-place V=1025 ld=1088 dlogits" gd (cdr ref) n v ld 0.0003 0.02))
     (free-all! sess (list hl ht hloss hs))
     (pass! "CE in-place aligned BF16 V=1025 ld=1088 (NaN padding -> exact 0)" t)))
@@ -970,6 +987,101 @@
 (def- f64v-two-zone ((n i64) (split i64) (val-lo f64) (val-hi f64)) -> f64-vec
   (let* (((v0 !f64-vec) (f64-vec-fresh n val-hi)))
     (f64v-fill-range-loop v0 0 split val-lo)))
+
+;; Checks wide padded F32 CE (V=1025, ld=2048 -> ld >= V+512, full extra tile of NaN padding -> exact 0).
+(def- ce-padded-f32-wide-case! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((n 4)
+         (v 1025)
+         (ld 2048)
+         (ts (list 1024 -100 0 513))
+         (dense (gen-f64v (fx* n v) 118 2.5))
+         (padded (pack-padded-rows dense n v ld (num/f64-nan)))
+         (ref (cpu-ce-fwd-bwd dense ts n v -100 1.25))
+         (hl (up-f32! sess "ce wide pad f32 logits" padded))
+         (ht (ok-handle! "ce wide pad f32 targets" (rt/rt-upload-i64 sess (i64v-of ts))))
+         (hloss (up-f32! sess "ce wide pad f32 loss" (f64-vec-fill 1 88.0)))
+         (hd (up-f32! sess "ce wide pad f32 dlogits" (f64-vec-fill (fx* n ld) (num/f64-nan))))
+         (hs (alloc! sess "f32" (ce-scratch-len n v))))
+    (rpc-ce-ld! sess hl ht hloss hd hs n v -100 1.25 ld)
+    (let ((gl (f32-vec-ref (dl-f32! sess "ce wide pad f32 loss out" hloss) 0))
+          (gd (dl-f32! sess "ce wide pad f32 dlogits out" hd)))
+      (check! (cat "CE F32 V=1025 ld=2048 loss: got=" (str gl) " ref=" (str (car ref)))
+              (f64-close-p gl (car ref) 0.0002 0.0002))
+      (check-padded-dlogits "CE F32 V=1025 ld=2048 dlogits" gd (cdr ref) n v ld 0.0002 0.0002))
+    (free-all! sess (list hl ht hloss hd hs))
+    (pass! "CE F32 wide padded V=1025 ld=2048 (full extra NaN tile -> exact 0)" t)))
+
+;; Copies src[0..n) into dst[1..n+1) to build a +4 B misaligned f32 buffer.
+(def- shift1-f64v-loop ((src f64-vec) (dst !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) dst (shift1-f64v-loop src (put dst (fx+ i 1) (f64-vec-ref src i)) (fx+ i 1) n)))
+
+;; Checks +4 B misaligned FP32 logits/dlogits sub-views (@1) fall back cleanly from float4 to scalar.
+(def- ce-misaligned-f32-case! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((n 3)
+         (v 2048)
+         (nv (fx* n v))
+         (ts (list 1024 1025 -100))
+         (dense (gen-f64v nv 119 2.5))
+         (ref (cpu-ce-fwd-bwd dense ts n v -100 1.0))
+         ((pad0 !f64-vec) (f64-vec-fresh (fx+ nv 1) 7.0))
+         (shifted (shift1-f64v-loop dense pad0 0 nv))
+         (hl (up-f32! sess "ce misalign logits" shifted))
+         (hd (alloc! sess "f32" (fx+ nv 1)))
+         (ht (ok-handle! "ce misalign targets" (rt/rt-upload-i64 sess (i64v-of ts))))
+         (hloss (up-f32! sess "ce misalign loss" (f64-vec-fill 1 99.0)))
+         (hs (alloc! sess "f32" (ce-scratch-len n v))))
+    (rpc-ok! sess "CUDA_CROSS_ENTROPY_FWD_BWD misaligned"
+             (cat "CUDA_CROSS_ENTROPY_FWD_BWD " (str hl) "+1 " (str ht) " " (str hloss) " "
+                  (str hd) "+1 " (str hs) " " (str n) " " (str v) " -100 1.0"))
+    (let* ((gl (f32-vec-ref (dl-f32! sess "ce misalign loss out" hloss) 0))
+           (tmp (alloc! sess "f32" nv)))
+      (rpc-ok! sess "XFORM_CAST slice misalign"
+               (cat "XFORM_CAST " (str hd) "+1 " (str tmp) " " (str nv)))
+      (let ((gd (dl-f32! sess "ce misalign dlogits out" tmp)))
+        (check! (cat "CE F32 misaligned +4B loss: got=" (str gl) " ref=" (str (car ref)))
+                (f64-close-p gl (car ref) 0.0002 0.0002))
+        (check-f32v-ref "CE F32 misaligned +4B dlogits" gd (cdr ref) 0.0002 0.0002))
+      (free-all! sess (list tmp)))
+    (free-all! sess (list hl hd ht hloss hs))
+    (pass! "CE F32 misaligned +4B sub-view (+1) scalar fallback (V=2048)" t)))
+
+;; Exercises live 64-bit FP32 float4 CE (N=3, V=2^30, row 2 starts at 2^31 floats / 8 GiB, in-place dlogits)
+;; and checks exact analytical loss and row-2 target/non-target gradients on 80 GiB data-center GPUs.
+(def- ce-64bit-f32-float4-case! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((arch (info-sm-arch! sess))
+        (skip (sh/getenv "ALIEN_ML_CE_SKIP_64BIT")))
+    (cond
+      ((or (not (v2-required-arch-p arch)) (and (stringp skip) (fx> (len skip) 0)))
+       (print (cat "[SKIP] CE F32 float4 64-bit row*ld > INT32_MAX (arch=" arch ")"))
+       t)
+      (t
+       (let* ((n 3)
+              (v 1073741824)
+              (hl (rpc-i64! sess "FILL f32 64-bit CE" (cat "FILL f32 " (str (fx* n v)) " 0.0")))
+              (ht (ok-handle! "ce 64-bit f32 targets" (rt/rt-upload-i64 sess (i64v-of (list 0 1 2)))))
+              (hloss (up-f32! sess "ce 64-bit f32 loss" (f64-vec-fill 1 99.0)))
+              (hs (alloc! sess "f32" (ce-scratch-len n v)))
+              (probe (alloc! sess "f32" 4)))
+         (rpc-ce! sess hl ht hloss hl hs n v -100 1.0)
+         (let ((gl (f32-vec-ref (dl-f32! sess "ce 64-bit f32 loss out" hloss) 0))
+               (ref (mp/log (f64 v))))
+           (check! (cat "CE F32 float4 64-bit loss: got=" (str gl) " ref=" (str ref))
+                   (f64-close-p gl ref 0.0001 0.0001)))
+         ;; Read row 2 cols 0..3 at offset 2 * 2^30 = 2^31 (tgt[2] = 2 -> g[2] = (1/V - 1)/3, others (1/V)/3).
+         (rpc-ok! sess "XFORM_CAST row2 probe"
+                  (cat "XFORM_CAST " (str hl) "+2147483648 " (str probe) " 4"))
+         (let* ((gv (dl-f32! sess "ce 64-bit f32 row2 probe" probe))
+                (inv-v (f64/ 1.0 (f64 v)))
+                (g-non (f64/ inv-v 3.0))
+                (g-tgt (f64/ (f64- inv-v 1.0) 3.0)))
+           (check! (cat "CE F32 float4 64-bit row2[0]: " (str (f32-vec-ref gv 0)))
+                   (f64-close-p (f32-vec-ref gv 0) g-non 1.0e-7 1.0e-5))
+           (check! (cat "CE F32 float4 64-bit row2[2] tgt: " (str (f32-vec-ref gv 2)))
+                   (f64-close-p (f32-vec-ref gv 2) g-tgt 1.0e-6 1.0e-5))
+           (check! (cat "CE F32 float4 64-bit row2[3]: " (str (f32-vec-ref gv 3)))
+                   (f64-close-p (f32-vec-ref gv 3) g-non 1.0e-7 1.0e-5)))
+         (free-all! sess (list hl ht hloss hs probe))
+         (pass! "CE F32 float4 64-bit row*ld > INT32_MAX in-place (N=3, V=2^30, row2=2^31)" t))))))
 
 ;; Exercises 64-bit CE row*ld > INT32_MAX (N=3, V=2^30, row 2 starts at 2^31) on 80 GiB data-center GPUs.
 (def- ce-64bit-row-stride-case! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
@@ -1045,11 +1157,31 @@
                          (list 5 -100 1024 2049) 1.5)
   (ce-inplace-bf16-case! sess "CE in-place odd BF16 w/ tail (V=2051)" 112 4 2051
                          (list 0 -100 1025 2050) 1.25)
-  ;; Optional trailing logits_ld=1088 padding (F32 out-of-place and BF16 in-place aligned) with NaN padding.
+  ;; FP32 float4 packed path (V=2048, ld=2048 -> dt bits 32+64): all 4 lanes of a float4 target, ignored, invalid, scale=0.
+  (ce-f32-case! sess "CE F32 float4 V=2048 lanes 0..3 + ignore" (gen-f64v (fx* 5 2048) 113 2.5)
+                (list 1024 1025 1026 1027 -100) t 5 2048 -100 1.25)
+  (ce-f32-inplace-case! sess "CE F32 float4 in-place V=2048 lanes 0..3 + ignore" (gen-f64v (fx* 5 2048) 117 2.5)
+                        (list 1024 1025 1026 1027 -100) 5 2048 -100 1.0)
+  (ce-f32-case! sess "CE F32 float4 V=2048 invalid tgt + ignore" (gen-f64v (fx* 4 2048) 114 2.5)
+                (list 4 -1 2048 -100) t 4 2048 -100 1.0)
+  (ce-f32-case! sess "CE F32 float4 V=2048 grad_scale=0" (gen-f64v (fx* 3 2048) 115 2.5)
+                (list 0 1025 2047) t 3 2048 -100 0.0)
+  ;; Non-multiple-of-4 width fallback (V=2050, ld=2050 -> dt bit 32 unset).
+  (ce-f32-case! sess "CE F32 non-mult4 fallback V=2050" (gen-f64v (fx* 3 2050) 116 2.5)
+                (list 0 1024 2049) t 3 2050 -100 1.0)
+  ;; +Inf placed in warps 2-3 (lanes 64..127 -> cols 256..511 in float4 tile) must poison loss & row dlogits to NaN.
+  (let* ((base (gen-f64v (fx* 3 2048) 120 2.5))
+         (w23-pinf (vec-set-f64 (vec-set-f64 base (fx+ 2048 308) (num/f64-inf))
+                                (fx+ (fx* 2 2048) 460) (num/f64-inf))))
+    (ce-f32-case! sess "CE F32 float4 +Inf in warps 2-3 (V=2048)" w23-pinf (list 0 10 20) t 3 2048 -100 1.0))
+  ;; Optional trailing logits_ld=1088 and wide ld=2048 padding (F32 out-of-place & BF16 in-place) + misaligned +4B.
   (ce-padded-f32-case! sess)
+  (ce-padded-f32-wide-case! sess)
   (ce-padded-bf16-inplace-case! sess)
-  ;; Live 64-bit row*ld > INT32_MAX check (N=3, V=2^30 -> row 2 starts at 2^31).
+  (ce-misaligned-f32-case! sess)
+  ;; Live 64-bit row*ld > INT32_MAX checks (BF16 fwd + FP32 float4 in-place fwd+bwd, N=3, V=2^30 -> row 2 = 2^31).
   (ce-64bit-row-stride-case! sess)
+  (ce-64bit-f32-float4-case! sess)
   (assert-zero-handles! sess "after CE parity"))
 
 ;; ---------------------------------------------------------------------------
