@@ -381,22 +381,44 @@
   (def mat-apply-y ((m Matrix) (x f64) (y f64)) -> f64
     (f64+ (f64+ (f64* (matrix-b m) x) (f64* (matrix-d m) y)) (matrix-f m)))
 
-  ;; Inverts m, returning nil if m is singular or non-finite.
+  ;; Cold scale-invariant 3x2 affine inverse for extreme-scale matrices whose unscaled det or translation products overflow/underflow.
+  (def- mat-invert-scaled ((m Matrix)) -> (? Matrix)
+    (let* ((a (matrix-a m)) (b (matrix-b m)) (c (matrix-c m))
+           (d (matrix-d m)) (e (matrix-e m)) (f (matrix-f m))
+           (s (f64-max (f64-max (fabs a) (fabs b)) (f64-max (fabs c) (fabs d)))))
+      (if (or (not (fin? s)) (not (f64> s 0.0)))
+        nil
+        (let* ((sa (f64/ a s)) (sb (f64/ b s)) (sc (f64/ c s)) (sd (f64/ d s))
+               (sdet (f64- (f64* sa sd) (f64* sb sc))))
+          (if (or (not (fin? sdet)) (f64< (fabs sdet) 1.0e-15))
+            nil
+            (let* ((ia (f64/ (f64/ sd sdet) s))
+                   (ib (f64/ (f64/ (f64- 0.0 sb) sdet) s))
+                   (ic (f64/ (f64/ (f64- 0.0 sc) sdet) s))
+                   (id (f64/ (f64/ sa sdet) s))
+                   (ie (f64- 0.0 (f64+ (f64* ia e) (f64* ic f))))
+                   (ifv (f64- 0.0 (f64+ (f64* ib e) (f64* id f))))
+                   (res (make-matrix ia ib ic id ie ifv)))
+              (if (mat-finite? res) res nil)))))))
+
+  ;; Inverts m, returning nil if m is singular or its inverse is non-finite.
   (def mat-invert ((m Matrix)) -> (? Matrix)
     (let* ((a (matrix-a m)) (b (matrix-b m)) (c (matrix-c m))
            (d (matrix-d m)) (e (matrix-e m)) (f (matrix-f m))
            (det (f64- (f64* a d) (f64* b c))))
-      (if (or (not (f64-finite? det)) (f64< (f64-abs det) 1.0e-18))
-        nil
+      (if (or (not (fin? det)) (f64< (fabs det) 1.0e-18))
+        (mat-invert-scaled m)
         (let* ((inv (f64/ 1.0 det))
-               (res (make-matrix
-                      (f64* d inv)
-                      (f64* (f64- 0.0 b) inv)
-                      (f64* (f64- 0.0 c) inv)
-                      (f64* a inv)
-                      (f64* (f64- (f64* c f) (f64* d e)) inv)
-                      (f64* (f64- (f64* b e) (f64* a f)) inv))))
-          (if (mat-finite? res) res nil)))))
+               (r0 (f64* d inv))
+               (r1 (f64* (f64- 0.0 b) inv))
+               (r2 (f64* (f64- 0.0 c) inv))
+               (r3 (f64* a inv))
+               (r4 (f64* (f64- (f64* c f) (f64* d e)) inv))
+               (r5 (f64* (f64- (f64* b e) (f64* a f)) inv))
+               (nf (f64+ (f64+ (f64+ (f64- r0 r0) (f64- r1 r1))
+                               (f64+ (f64- r2 r2) (f64- r3 r3)))
+                         (f64+ (f64- r4 r4) (f64- r5 r5)))))
+          (if (f64= nf 0.0) (make-matrix r0 r1 r2 r3 r4 r5) (mat-invert-scaled m))))))
 
   ;; True iff every entry of m is finite.
   (def mat-finite? ((m Matrix)) -> bool
@@ -421,13 +443,13 @@
       acc
       (fast-dec-digits s (fx+ i 1) end (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
 
-  ;; Table of 10^-k for k in 0..15.
-  (def- inv-pow10 ((k i64)) -> f64
+  ;; Table of exact binary64 powers 10^k for k in 0..15 (exact division yields 0.5-ULP Clinger rounding).
+  (def- pow10 ((k i64)) -> f64
     (cond
-      ((fx= k 0) 1.0) ((fx= k 1) 0.1) ((fx= k 2) 0.01) ((fx= k 3) 0.001)
-      ((fx= k 4) 1.0e-4) ((fx= k 5) 1.0e-5) ((fx= k 6) 1.0e-6) ((fx= k 7) 1.0e-7)
-      ((fx= k 8) 1.0e-8) ((fx= k 9) 1.0e-9) ((fx= k 10) 1.0e-10) ((fx= k 11) 1.0e-11)
-      ((fx= k 12) 1.0e-12) ((fx= k 13) 1.0e-13) ((fx= k 14) 1.0e-14) (t 1.0e-15)))
+      ((fx= k 0) 1.0) ((fx= k 1) 10.0) ((fx= k 2) 100.0) ((fx= k 3) 1000.0)
+      ((fx= k 4) 10000.0) ((fx= k 5) 100000.0) ((fx= k 6) 1000000.0) ((fx= k 7) 10000000.0)
+      ((fx= k 8) 100000000.0) ((fx= k 9) 1000000000.0) ((fx= k 10) 10000000000.0) ((fx= k 11) 100000000000.0)
+      ((fx= k 12) 1000000000000.0) ((fx= k 13) 10000000000000.0) ((fx= k 14) 100000000000000.0) (t 1000000000000000.0)))
 
   ;; Scans one finite SVG/CSS decimal number at s[pos .. end) without raising.
   ;; Returns (values ok? value next-pos). Clamps end to (len s) and rejects negative pos or non-finite overflow cleanly.
@@ -460,8 +482,8 @@
                 ((and (not valid-e) (fx<= (fx+ n-int n-frac) 14))
                  (let* ((iv (fast-dec-digits s p1 i1 0))
                         (fv (if has-frac (fast-dec-digits s f0 f1 iv) iv))
-                        (mag (f64* (f64 fv) (inv-pow10 n-frac)))
-                        (val (if neg (f64- 0.0 mag) mag)))
+                        (mag (if (fx= n-frac 0) (f64 fv) (f64/ (f64 fv) (pow10 n-frac))))
+                        (val (if neg (f64* -1.0 mag) mag)))
                    (values t val fin)))
                 ((fx> (fx- fin pos) 320) (values nil 0.0 fin))
                 (t

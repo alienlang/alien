@@ -709,6 +709,57 @@
     (assert! (f64= (sp/svg-parse-f64-default "0.5px" 1.0) 1.0) "svg-parse-f64-default rejects trailing unit")
     (assert! (f64= (sp/svg-parse-f64-default "  0.25  " 1.0) 0.25) "svg-parse-f64-default accepts trimmed float")))
 
+;; Regressions for exact decimal parsing, scale-invariant mat-invert, stroke-path overflow, and extreme linear gradients.
+(def- test-math-stroke-grad-regress () -> bool
+  (let* ((chk-dec (lambda ((s str)) -> bool
+                    (bind (ok v np) (m/parse-f64-scan s 0 (len s))
+                      (and ok (fx= np (len s)) (u64= (f64->bits v) (f64->bits (f64 s)))))))
+         (i1 (m/mat-invert (m/mat-scale 1.0e-10 1.0e-10)))
+         (i2 (m/mat-invert (m/mat-scale 1.0e200 1.0e200)))
+         (i3 (m/mat-invert (m/make-matrix 1.0e200 0.0 0.0 1.0e200 1.0e200 1.0e200)))
+         (i4 (m/mat-invert (m/make-matrix 1.0e100 0.0 0.0 1.0e100 1.0e250 0.0)))
+         (is (m/mat-invert (m/make-matrix 1.0 0.0 0.0 1.0e-20 0.0 0.0)))
+         (st-res (r/stroke-path (r/path-line (r/path-empty) -1.0e308 0.0 1.0e308 0.0)
+                                (r/stroke-style 4.0 'round 'miter 4.0 nil 0.0)
+                                (r/raster-default-limits)))
+         (st-dash-res (r/stroke-path (r/path-line (r/path-empty) 1.2e308 0.0 1.2e308 1.0e300)
+                                     (r/stroke-style 1.6e308 'butt 'miter 4.0 (list 1.0e300 1.0e300) 0.0)
+                                     (r/raster-default-limits)))
+         (stops (list (r/grad-stop 0.0 (r/rgb 0 0 0)) (r/grad-stop 1.0 (r/rgb 255 0 0))))
+         (cv0 (ok-cv (r/canvas-new 10 10) "lin-ext-cv"))
+         (cv1 (ok-cv (r/canvas-fill-path cv0 (r/path-rect (r/path-empty) 0.0 0.0 10.0 10.0) 'nonzero
+                                         (r/paint-linear -1.0e200 0.0 1.0e200 0.0 stops 'pad)) "lin-ext-fill"))
+         (lr (r/color-r (r/canvas-pixel-at cv1 5 5)))
+         (cv2 (ok-cv (r/canvas-fill-path cv0 (r/path-rect (r/path-empty) 0.0 0.0 10.0 10.0) 'nonzero
+                                         (r/paint-linear 0.0 0.0 1.0e-12 0.0 stops 'repeat)) "lin-tiny-fill"))
+         (cv3 (ok-cv (r/canvas-fill-path cv0 (r/path-rect (r/path-empty) 0.0 0.0 10.0 10.0) 'nonzero
+                                         (r/paint-linear 0.0 0.0 9.0e-10 0.0 stops 'repeat)) "lin-band-fill")))
+    (assert! (and (funcall chk-dec "0.3") (funcall chk-dec "0.6") (funcall chk-dec "0.7")
+                  (funcall chk-dec "1.2") (funcall chk-dec "2.3") (funcall chk-dec "-0.3")
+                  (funcall chk-dec "-0.0") (funcall chk-dec "-0")
+                  (funcall chk-dec "12.3456789012") (funcall chk-dec "19.99") (funcall chk-dec "1.15"))
+             "parse-f64-scan matches exact IEEE-754 rounding and -0.0 sign without double-rounding error")
+    (assert! (and (not (null i1)) (f64< (m/f64-abs (f64- (m/matrix-a i1) 1.0e10)) 1.0e-4))
+             "mat-invert inverts scale(1e-10)")
+    (assert! (and (not (null i2)) (f64< (m/f64-abs (f64- (m/matrix-a i2) 1.0e-200)) 1.0e-214))
+             "mat-invert inverts scale(1e200)")
+    (assert! (and (not (null i3)) (f64< (m/f64-abs (f64+ (m/matrix-e i3) 1.0)) 1.0e-12))
+             "mat-invert inverts scale(1e200)+translate(1e200)")
+    (assert! (and (not (null i4)) (f64< (m/f64-abs (f64+ (m/matrix-e i4) 1.0e150)) 1.0e136))
+             "mat-invert avoids d*e overflow on scale(1e100)+translate(1e250)")
+    (assert! (null is) "mat-invert still rejects ill-conditioned singular matrix")
+    (assert! (res/err-p st-res) "stroke-path rejects extreme-coordinate NaN overflow cleanly")
+    (assert! (match st-dash-res ((res/Err e) (equal e "raster: stroke coordinate overflow")) (_ nil))
+             "dashed stroke-path rejects coordinate overflow cleanly")
+    (assert! (and (fx>= lr 126) (fx<= lr 129)) "extreme linear gradient [-1e200, 1e200] renders midpoint at x=5")
+    (assert! (and (fx= (r/color-r (r/canvas-pixel-at cv2 0 5)) 255)
+                  (fx= (r/color-r (r/canvas-pixel-at cv2 5 5)) 255)
+                  (fx= (r/color-r (r/canvas-pixel-at cv2 9 5)) 255)
+                  (fx= (r/color-r (r/canvas-pixel-at cv3 0 5)) 255)
+                  (fx= (r/color-r (r/canvas-pixel-at cv3 5 5)) 255)
+                  (fx= (r/color-r (r/canvas-pixel-at cv3 9 5)) 255))
+             "tiny linear gradients (2e-15..1e-9) paint solid last stop instead of repeat noise")))
+
 ;; Pure zero-capability test entry point; prints deterministic PIXEL_SHA256 and ALL_TESTS_PASSED.
 (def main () -> str
   (let* ((_1 (test-analytic-coverage))
@@ -723,7 +774,8 @@
          (_9 (test-round-joins))
          (_10 (test-fill-ops-deep-batch))
          (_11 (test-svg-grad-href-inheritance))
-         (_12 (test-svg-opacity-and-f64-strict)))
+         (_12 (test-svg-opacity-and-f64-strict))
+         (_13 (test-math-stroke-grad-regress)))
     (cat "PIXEL_SHA256=" (cat sha " ALL_TESTS_PASSED"))))
 
 ;; Real-world asset test entry point receiving (svg-bytes ttf-bytes) via --file-arg.
