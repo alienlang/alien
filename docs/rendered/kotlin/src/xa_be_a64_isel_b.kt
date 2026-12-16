@@ -680,41 +680,44 @@ fun xaBeA64EmitFcmpFlags(args: Any?, valtbl: Any?, locMap: Any?, vmap: Any?, fr:
 
 // Map IEEE-754 float predicates representable by a single ARMv8 condition code after `fcmp-d` (all except `ueq`/`one`).
 fun xaBeA64FcmpSingleCc(pred: Any?): Any? {
-    when {
-        (pred == "oeq" || pred == "eq") -> {
+    when (xaKvUint(
+        pred,
+        " oeq:0 eq:0 une:1 ne:1 olt:2 lt:2 ole:3 le:3 ogt:4 gt:4 oge:5 ge:5 ult:6 ule:7 ugt:8 uge:9 ord:10 uno:11 "
+    )) {
+        0L -> {
             return "eq"
         }
-        (pred == "une" || pred == "ne") -> {
+        1L -> {
             return "ne"
         }
-        (pred == "olt" || pred == "lt") -> {
+        2L -> {
             return "mi"
         }
-        (pred == "ole" || pred == "le") -> {
+        3L -> {
             return "ls"
         }
-        (pred == "ogt" || pred == "gt") -> {
+        4L -> {
             return "gt"
         }
-        (pred == "oge" || pred == "ge") -> {
+        5L -> {
             return "ge"
         }
-        pred == "ult" -> {
+        6L -> {
             return "lt"
         }
-        pred == "ule" -> {
+        7L -> {
             return "le"
         }
-        pred == "ugt" -> {
+        8L -> {
             return "hi"
         }
-        pred == "uge" -> {
+        9L -> {
             return "pl"
         }
-        pred == "ord" -> {
+        10L -> {
             return "vc"
         }
-        pred == "uno" -> {
+        11L -> {
             return "vs"
         }
         else -> {

@@ -2304,9 +2304,11 @@ pub fn xa_be_x64_emit_fn_body_sv_td(air_l_fn: Val, ra_res: Val, loc_map: Val, vm
         jtbl_blk_m,
         td,
         xa_be_x64_nz_ctz_map(air_l_fn),
+        None,
         None
     ];
-    let ctx = vec_set(ctx0, 15, xa_be_x64_rmw_map(air_l_fn, ctx0));
+    let ctx1 = vec_set(ctx0, 15, xa_be_x64_rmw_map(air_l_fn, ctx0));
+    let ctx = vec_set(ctx1, 16, xa_be_x64_backedge_scrub_map(air_l_fn, ctx1));
     let st0 = vec![None, None, xa_dws_x64_reset(cmod2)];
     let st1 = xa_be_x64_emit_prologue_opts(fn_lbl, entry_aliases, noguard_p, fr, st0);
     let st2 = xa_be_x64_emit_entry_params_dm(
@@ -3349,126 +3351,9 @@ fn xa_be_x64_pp_hbm_has_bt_p(xs: Val) -> bool {
 /// `xa-be-x64-noreturn-rt-p`; excludes `rt_b_error`, `rt_err_user`, `rt_fatal_str`, and returning `rt_err_i64_msg`).
 // local
 fn xa_be_x64_crf_nhr_fatal_trap_p(tgt: String) -> bool {
-    (
-        (tgt == "rt_prim_oob") ||
-        (
-            (tgt == "rt_prim_oob_val") ||
-            (
-                (tgt == "rt_div_zero") ||
-                (
-                    (tgt == "rt_gc_oom") ||
-                    (
-                        (tgt == "rt_sb_stack_err") ||
-                        (
-                            (tgt == "rt_sandbox_fuel_err") ||
-                            (
-                                (tgt == "rt_err_pair") ||
-                                (
-                                    (tgt == "rt_err_pair_val") ||
-                                    (
-                                        (tgt == "rt_err_not_num") ||
-                                        (
-                                            (tgt == "rt_err_not_num_val") ||
-                                            (
-                                                (tgt == "rt_err_not_str") ||
-                                                (
-                                                    (tgt == "rt_err_not_str_val") ||
-                                                    (
-                                                        (tgt == "rt_err_not_vec") ||
-                                                        (
-                                                            (tgt == "rt_err_arity") ||
-                                                            (
-                                                                (tgt == "rt_err_notfn") ||
-                                                                (
-                                                                    (tgt == "rt_err_type") ||
-                                                                    (
-                                                                        (tgt == "rt_err_type_val") ||
-                                                                        (
-                                                                            (tgt == "rt_err_i64raw_ovf") ||
-                                                                            (
-                                                                                (tgt == "rt_err_not_map") ||
-                                                                                (
-                                                                                    (tgt == "rt_err_not_slice") ||
-                                                                                    (
-                                                                                        (tgt == "rt_err_i32_rng") ||
-                                                                                        (
-                                                                                            (tgt == "rt_err_u8_rng") ||
-                                                                                            (
-                                                                                                (tgt == "rt_err_depth") ||
-                                                                                                (
-                                                                                                    (tgt == "rt_err_str_big") ||
-                                                                                                    (
-                                                                                                        (tgt == "rt_err_str_big_val") ||
-                                                                                                        (
-                                                                                                            (tgt == "rt_err_i64_val") ||
-                                                                                                            (
-                                                                                                                (tgt == "rt_err_expects") ||
-                                                                                                                (
-                                                                                                                    (tgt == "rt_err_arity_clo") ||
-                                                                                                                    (
-                                                                                                                        (tgt == "rt_err_len_type") ||
-                                                                                                                        (
-                                                                                                                            (tgt == "rt_err_vsz") ||
-                                                                                                                            (
-                                                                                                                                (tgt == "rt_err_not_f64") ||
-                                                                                                                                (
-                                                                                                                                    (tgt == "rt_err_not_i64v") ||
-                                                                                                                                    (
-                                                                                                                                        (tgt == "rt_err_not_f64v") ||
-                                                                                                                                        (
-                                                                                                                                            (tgt == "rt_err_not_f32v") ||
-                                                                                                                                            (
-                                                                                                                                                (tgt == "rt_err_not_i32v") ||
-                                                                                                                                                (
-                                                                                                                                                    (tgt == "rt_err_not_u8v") ||
-                                                                                                                                                    (
-                                                                                                                                                        (tgt == "rt_err_f32add_len") ||
-                                                                                                                                                        (
-                                                                                                                                                            (tgt == "rt_err_i32add_len") ||
-                                                                                                                                                            (
-                                                                                                                                                                (tgt == "rt_err_nul") ||
-                                                                                                                                                                (
-                                                                                                                                                                    (tgt == "rt_err_io") ||
-                                                                                                                                                                    ((tgt == "rt_err_f64_int") || ((tgt == "rt_err_arena_depth") || (tgt == "rt_err_catch_depth")))
-                                                                                                                                                                )
-                                                                                                                                                            )
-                                                                                                                                                        )
-                                                                                                                                                    )
-                                                                                                                                                )
-                                                                                                                                            )
-                                                                                                                                        )
-                                                                                                                                    )
-                                                                                                                                )
-                                                                                                                            )
-                                                                                                                        )
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    xa_set_has(
+        tgt,
+        " rt_prim_oob rt_prim_oob_val rt_div_zero rt_gc_oom rt_sb_stack_err rt_sandbox_fuel_err rt_err_pair rt_err_pair_val rt_err_not_num rt_err_not_num_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_type rt_err_type_val rt_err_i64raw_ovf rt_err_not_map rt_err_not_slice rt_err_i32_rng rt_err_u8_rng rt_err_depth rt_err_str_big rt_err_str_big_val rt_err_i64_val rt_err_expects rt_err_arity_clo rt_err_len_type rt_err_vsz rt_err_not_f64 rt_err_not_i64v rt_err_not_f64v rt_err_not_f32v rt_err_not_i32v rt_err_not_u8v rt_err_f32add_len rt_err_i32add_len rt_err_nul rt_err_io rt_err_f64_int rt_err_arena_depth rt_err_catch_depth "
     )
 }
 

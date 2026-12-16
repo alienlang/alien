@@ -4689,17 +4689,29 @@ func xaAirOptSroaFn(fn any) any {
 // routines (no `loop-opt`) keep the stricter rule.
 func xaAirOptSroaInlKinds(fn any, dataKinds any) any {
 	p0 := alHead(xaAirFnParams(fn))
+	attrs := xaAirFnAttrs(fn)
 	blocks := xaAirFnBlocks(fn)
 	nb := alLen(blocks)
-	if ((!(alTruthy(xaAirOptLicmTagP(xaAirFnAttrs(fn), "loop-opt")))) ||
+	szP := alOr(
+		xaAirVHasAttrP(attrs, "opt-size"),
+		func() any {
+			return xaAirVHasAttrP(attrs, "wasm-compact")
+		},
+	)
+	if ((!(alTruthy(xaAirOptLicmTagP(attrs, "loop-opt")))) ||
 		(pairp(p0) && alEqual(alStr(xaAirVParamName(p0)), "__xa_sv"))) {
 		return dataKinds
-	} else if (alTruthy(xaAirSroaTrapsColdP(blocks, 0, nb)) ||
-		alTruthy(xaAirSroaReturnsFreshP(blocks, 0, nb)) ||
-		(xaAirOptHInlineCountInstsBlks(blocks, 0, nb, 0) <= 40)) {
-		return alPut(alPut(dataKinds, alSym("rt-ok"), true), alSym("trap-ok"), true)
 	} else {
-		return alPut(dataKinds, alSym("rt-ok"), true)
+		ni := xaAirOptHInlineCountInstsBlks(blocks, 0, nb, 0)
+		d1 := alPut(dataKinds, alSym("rt-ok"), true)
+		d2 := func() any { if ((!alTruthy(szP)) && (nb <= 7) && (ni <= 75)) { return alPut(d1, alSym("bytes-rt-ok"), true) }; return d1 }()
+		if (alTruthy(xaAirSroaTrapsColdP(blocks, 0, nb)) ||
+			alTruthy(xaAirSroaReturnsFreshP(blocks, 0, nb)) ||
+			(ni <= 40)) {
+			return alPut(d2, alSym("trap-ok"), true)
+		} else {
+			return d2
+		}
 	}
 }
 
@@ -4755,48 +4767,63 @@ func xaAirOptSroaInlRtP(rtName any, dataKinds any) any {
 	return alOr(
 		xaAirOptHInlineLeafRtP(rtName),
 		func() any {
-			return alAnd(
-				(!(alGet(dataKinds, alSym("rt-ok")) == nil)),
+			return alOr(
+				alAnd(
+					(!(alGet(dataKinds, alSym("bytes-rt-ok")) == nil)),
+					func() any {
+						return alOr(
+							xaWordRtF64P(rtName),
+							func() any {
+								return (alEqual(rtName, "rt_b_bytes_u64_at") || alEqual(rtName, "rt_b_bytes_i64_at"))
+							},
+						)
+					},
+				),
 				func() any {
-					return alOr(
-						xaWordRtBitopP(rtName),
+					return alAnd(
+						(!(alGet(dataKinds, alSym("rt-ok")) == nil)),
 						func() any {
 							return alOr(
-								xaWordRtFixP(rtName),
+								xaWordRtBitopP(rtName),
 								func() any {
 									return alOr(
-										xaWordU64RtP(rtName),
+										xaWordRtFixP(rtName),
 										func() any {
-											return (alEqual(rtName, "rt_val_to_raw_i64") ||
-												alEqual(rtName, "rt_i64_to_val") ||
-												alEqual(rtName, "rt_b_vec_ref") ||
-												alEqual(rtName, "rt_b_f64") ||
-												alEqual(rtName, "rt_b_f64_i64") ||
-												alEqual(rtName, "rt_f64_from_i64_u") ||
-												alEqual(rtName, "rt_b_f64_add") ||
-												alEqual(rtName, "rt_b_f64_sub") ||
-												alEqual(rtName, "rt_b_f64_mul") ||
-												alEqual(rtName, "rt_b_f64_div") ||
-												alEqual(rtName, "rt_b_f64_lt") ||
-												alEqual(rtName, "rt_b_f64_gt") ||
-												alEqual(rtName, "rt_b_f64_eq") ||
-												alEqual(rtName, "rt_b_f64_sqrt") ||
-												alEqual(rtName, "rt_b_f64_floor") ||
-												alEqual(rtName, "rt_b_f64_ceil") ||
-												alEqual(rtName, "rt_b_f64_trunc") ||
-												alEqual(rtName, "rt_b_f64_to_int") ||
-												alEqual(rtName, "rt_b_f64_to_bits") ||
-												alEqual(rtName, "rt_b_bits_to_f64") ||
-												alEqual(rtName, "rt_b_f64_vec_ref") ||
-												alEqual(rtName, "rt_b_f32_vec_ref") ||
-												alEqual(rtName, "rt_b_i64_vec_ref") ||
-												alEqual(rtName, "rt_b_i32_vec_ref") ||
-												alEqual(rtName, "rt_b_u8_vec_ref") ||
-												alEqual(rtName, "rt_fbip_i64_vec_set") ||
-												alEqual(rtName, "rt_fbip_f64_vec_set") ||
-												alEqual(rtName, "rt_fbip_i32_vec_set") ||
-												alEqual(rtName, "rt_fbip_f32_vec_set") ||
-												alEqual(rtName, "rt_fbip_u8_vec_set"))
+											return alOr(
+												xaWordU64RtP(rtName),
+												func() any {
+													return (alEqual(rtName, "rt_val_to_raw_i64") ||
+														alEqual(rtName, "rt_i64_to_val") ||
+														alEqual(rtName, "rt_b_vec_ref") ||
+														alEqual(rtName, "rt_b_f64") ||
+														alEqual(rtName, "rt_b_f64_i64") ||
+														alEqual(rtName, "rt_f64_from_i64_u") ||
+														alEqual(rtName, "rt_b_f64_add") ||
+														alEqual(rtName, "rt_b_f64_sub") ||
+														alEqual(rtName, "rt_b_f64_mul") ||
+														alEqual(rtName, "rt_b_f64_div") ||
+														alEqual(rtName, "rt_b_f64_lt") ||
+														alEqual(rtName, "rt_b_f64_gt") ||
+														alEqual(rtName, "rt_b_f64_eq") ||
+														alEqual(rtName, "rt_b_f64_sqrt") ||
+														alEqual(rtName, "rt_b_f64_floor") ||
+														alEqual(rtName, "rt_b_f64_ceil") ||
+														alEqual(rtName, "rt_b_f64_trunc") ||
+														alEqual(rtName, "rt_b_f64_to_int") ||
+														alEqual(rtName, "rt_b_f64_to_bits") ||
+														alEqual(rtName, "rt_b_bits_to_f64") ||
+														alEqual(rtName, "rt_b_f64_vec_ref") ||
+														alEqual(rtName, "rt_b_f32_vec_ref") ||
+														alEqual(rtName, "rt_b_i64_vec_ref") ||
+														alEqual(rtName, "rt_b_i32_vec_ref") ||
+														alEqual(rtName, "rt_b_u8_vec_ref") ||
+														alEqual(rtName, "rt_fbip_i64_vec_set") ||
+														alEqual(rtName, "rt_fbip_f64_vec_set") ||
+														alEqual(rtName, "rt_fbip_i32_vec_set") ||
+														alEqual(rtName, "rt_fbip_f32_vec_set") ||
+														alEqual(rtName, "rt_fbip_u8_vec_set"))
+												},
+											)
 										},
 									)
 								},

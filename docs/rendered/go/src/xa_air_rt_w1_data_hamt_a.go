@@ -4838,7 +4838,41 @@ func xaAirRtW1dHamtPart02() any {
 			6312,
 			alSym("cnt"),
 			alSym("root"),
-			[]any{[]any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("or"), alSym("p"), 5}}}},
+			[]any{
+				[]any{
+					alSym("let"),
+					[]any{[]any{alSym("ad"), alSym("i64"), []any{alSym("tc-load"), alSym("arena-depth")}}},
+					[]any{
+						alSym("if"),
+						[]any{alSym("!="), alSym("ad"), 0},
+						[]any{
+							alSym("let"),
+							[]any{
+								[]any{
+									alSym("ep"),
+									alSym("ptr"),
+									[]any{
+										alSym("i64->ptr"),
+										[]any{
+											alSym("+"),
+											[]any{alSym("+"), []any{alSym("tc-load"), alSym("base")}, 63424},
+											[]any{alSym("shl"), []any{alSym("-"), alSym("ad"), 1}, 5},
+										},
+									},
+								},
+							},
+							[]any{
+								alSym("store"),
+								alSym("i64"),
+								alSym("ep"),
+								16,
+								[]any{alSym("or"), []any{alSym("load"), alSym("i64"), alSym("ep"), 16}, 4},
+							},
+						},
+					},
+				},
+				[]any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("or"), alSym("p"), 5}}},
+			},
 		},
 		[]any{
 			alSym("routine"),
@@ -4849,7 +4883,41 @@ func xaAirRtW1dHamtPart02() any {
 			6312,
 			alSym("cnt"),
 			alSym("root"),
-			[]any{[]any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("or"), alSym("cur"), 5}}}},
+			[]any{
+				[]any{
+					alSym("let"),
+					[]any{[]any{alSym("ad"), alSym("i64"), []any{alSym("tc-load"), alSym("arena-depth")}}},
+					[]any{
+						alSym("if"),
+						[]any{alSym("!="), alSym("ad"), 0},
+						[]any{
+							alSym("let"),
+							[]any{
+								[]any{
+									alSym("ep"),
+									alSym("ptr"),
+									[]any{
+										alSym("i64->ptr"),
+										[]any{
+											alSym("+"),
+											[]any{alSym("+"), []any{alSym("tc-load"), alSym("base")}, 63424},
+											[]any{alSym("shl"), []any{alSym("-"), alSym("ad"), 1}, 5},
+										},
+									},
+								},
+							},
+							[]any{
+								alSym("store"),
+								alSym("i64"),
+								alSym("ep"),
+								16,
+								[]any{alSym("or"), []any{alSym("load"), alSym("i64"), alSym("ep"), 16}, 4},
+							},
+						},
+					},
+				},
+				[]any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("or"), alSym("cur"), 5}}},
+			},
 			[]any{alSym("tailcall"), "rt_w1d_map_alloc_slow", alSym("cnt"), alSym("root")},
 		},
 		[]any{

@@ -809,51 +809,9 @@ function xaObjBssSecP(sec: unknown): unknown {
 /** True when `nm` is one of the standalone 16-byte-aligned runtime or static-quote `.bss` buffers moved by `xa-rt-bss-split`. */
 // local
 function xaObjRtBssPrunableP(nm: unknown): unknown {
-  return (
-    stringp(nm) &&
-    (
-      al_equal(nm, "rt_actor_buckets") ||
-      (
-        al_equal(nm, "rt_pool_l0_inline_job") ||
-        (
-          al_equal(nm, "rt_pool_l1_inline_job") ||
-          (
-            al_equal(nm, "rt_peer_buckets") ||
-            (
-              al_equal(nm, "rt_conn_pend") ||
-              (
-                al_equal(nm, "rt_hs_slots") ||
-                (
-                  al_equal(nm, "rt_unix_fd_tab") ||
-                  (
-                    al_equal(nm, "rt_shm_tab") ||
-                    (
-                      al_equal(nm, "rt_proc_tab") ||
-                      (
-                        al_equal(nm, "rt_mmap_tab") ||
-                        (
-                          al_equal(nm, "rt_uring_tab") ||
-                          (
-                            al_equal(nm, "rt_pal_futex_table") ||
-                            (
-                              al_equal(nm, "rt_lib_init_errbuf") ||
-                              (
-                                al_equal(nm, "rt_lib_pool_thr") ||
-                                (al_equal(nm, "rt_slab_pool") || al_equal(nm, "xa_qs_cells"))
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
+  return xaSetHas(
+    nm,
+    " rt_actor_buckets rt_pool_l0_inline_job rt_pool_l1_inline_job rt_peer_buckets rt_conn_pend rt_hs_slots rt_unix_fd_tab rt_shm_tab rt_proc_tab rt_mmap_tab rt_uring_tab rt_pal_futex_table rt_lib_init_errbuf rt_lib_pool_thr rt_slab_pool xa_qs_cells "
   );
 }
 
@@ -1114,168 +1072,9 @@ export function xaObjX64DataDefs(insts: unknown, dataM: unknown, grp: unknown, a
 
 /** Strict allowlist of proven-immutable AIR-RT `(data name "raw" byte-list)` constant tables (mutable/unlisted fail closed to `.data`). */
 export function xaAirRawDataRoP(nm: unknown): unknown {
-  return (
-    stringp(nm) &&
-    (
-      al_equal(nm, "rt_d_aes_rcon") ||
-      (
-        al_equal(nm, "rt_d_bit32") ||
-        (
-          al_equal(nm, "rt_d_blake2b_iv") ||
-          (
-            al_equal(nm, "rt_d_byte_strs") ||
-            (
-              al_equal(nm, "rt_d_crc32c_s8") ||
-              (
-                al_equal(nm, "rt_d_empty_map_raw") ||
-                (
-                  al_equal(nm, "rt_d_f64_pow10") ||
-                  (
-                    al_equal(nm, "rt_d_hmac_consts") ||
-                    (
-                      al_equal(nm, "rt_d_keccak_rc") ||
-                      (
-                        al_equal(nm, "rt_d_lut_delim") ||
-                        (
-                          al_equal(nm, "rt_d_lut_ws") ||
-                          (
-                            al_equal(nm, "rt_d_mask8_idx") ||
-                            (
-                              al_equal(nm, "rt_d_mldsa_zeta") ||
-                              (
-                                al_equal(nm, "rt_d_mlkem_zeta") ||
-                                (
-                                  al_equal(nm, "rt_d_pow10_16") ||
-                                  (
-                                    al_equal(nm, "rt_d_pq_mul_zeta") ||
-                                    (
-                                      al_equal(nm, "rt_d_pq_ntt_aux") ||
-                                      (
-                                        al_equal(nm, "rt_d_ryu_binv") ||
-                                        (
-                                          al_equal(nm, "rt_d_ryu_bsp") ||
-                                          (
-                                            al_equal(nm, "rt_d_ryu_cinv") ||
-                                            (
-                                              al_equal(nm, "rt_d_ryu_csp") ||
-                                              (
-                                                al_equal(nm, "rt_d_ryu_p5") ||
-                                                (
-                                                  al_equal(nm, "rt_d_ryu_pow10_u64") ||
-                                                  (
-                                                    al_equal(nm, "rt_d_sha1_iv") ||
-                                                    (
-                                                      al_equal(nm, "rt_d_sha384_iv") ||
-                                                      (
-                                                        al_equal(nm, "rt_d_sha512_iv") ||
-                                                        (
-                                                          al_equal(nm, "rt_d_sha512_k") ||
-                                                          (
-                                                            al_equal(nm, "rt_d_sha_h0") ||
-                                                            (
-                                                              al_equal(nm, "rt_d_sha_k") ||
-                                                              (
-                                                                al_equal(nm, "rt_d_sha_k64") ||
-                                                                (
-                                                                  al_equal(nm, "rt_d_simd_atom_k") ||
-                                                                  (
-                                                                    al_equal(nm, "rt_d_simd_delim") ||
-                                                                    (
-                                                                      al_equal(nm, "rt_d_simd_hmask") ||
-                                                                      (
-                                                                        al_equal(nm, "rt_d_simd_html") ||
-                                                                        (
-                                                                          al_equal(nm, "rt_d_simd_ws") ||
-                                                                          (
-                                                                            al_equal(nm, "rt_d_w1f_crc32_ieee_s8") ||
-                                                                            (
-                                                                              al_equal(nm, "rt_d_w1f_crc32_ieee_t0") ||
-                                                                              (
-                                                                                al_equal(nm, "rt_d_w1f_crc32c_tab") ||
-                                                                                (
-                                                                                  al_equal(nm, "rt_d_w1n_i100_strs") ||
-                                                                                  (
-                                                                                    al_equal(nm, "rt_d_w1n_p5div") ||
-                                                                                    (
-                                                                                      al_equal(nm, "rt_d_w1n_ryu_hot_inv") ||
-                                                                                      (
-                                                                                        al_equal(nm, "rt_d_w1n_ryu_hot_pos") ||
-                                                                                        (
-                                                                                          al_equal(nm, "rt_d_w1r5_qrecip") ||
-                                                                                          (
-                                                                                            al_equal(nm, "rt_d_w1s_pl_delim") ||
-                                                                                            (
-                                                                                              al_equal(nm, "rt_d_w2p_lc256") ||
-                                                                                              (
-                                                                                                al_equal(nm, "rt_d_w2p_mask8") ||
-                                                                                                (
-                                                                                                  al_equal(nm, "rt_d_w2p_nsec_lbl_c") ||
-                                                                                                  (
-                                                                                                    al_equal(nm, "rt_d_w2p_nsec_lbl_s") ||
-                                                                                                    (
-                                                                                                      al_equal(nm, "rt_d_w2p_nsec_magic") ||
-                                                                                                      (
-                                                                                                        al_equal(nm, "acr_d_down_error") ||
-                                                                                                        (
-                                                                                                          al_equal(nm, "acr_d_down_normal") ||
-                                                                                                          (
-                                                                                                            al_equal(nm, "acr_d_node_lbl_c") ||
-                                                                                                            (
-                                                                                                              al_equal(nm, "acr_d_node_lbl_s") ||
-                                                                                                              (al_equal(nm, "acr_d_node_magic") || al_equal(nm, "acr_d_probe_bytes"))
-                                                                                                            )
-                                                                                                          )
-                                                                                                        )
-                                                                                                      )
-                                                                                                    )
-                                                                                                  )
-                                                                                                )
-                                                                                              )
-                                                                                            )
-                                                                                          )
-                                                                                        )
-                                                                                      )
-                                                                                    )
-                                                                                  )
-                                                                                )
-                                                                              )
-                                                                            )
-                                                                          )
-                                                                        )
-                                                                      )
-                                                                    )
-                                                                  )
-                                                                )
-                                                              )
-                                                            )
-                                                          )
-                                                        )
-                                                      )
-                                                    )
-                                                  )
-                                                )
-                                              )
-                                            )
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
+  return xaSetHas(
+    nm,
+    " rt_d_aes_rcon rt_d_bit32 rt_d_blake2b_iv rt_d_byte_strs rt_d_crc32c_s8 rt_d_empty_map_raw rt_d_f64_pow10 rt_d_hmac_consts rt_d_keccak_rc rt_d_lut_delim rt_d_lut_ws rt_d_mask8_idx rt_d_mldsa_zeta rt_d_mlkem_zeta rt_d_pow10_16 rt_d_pq_mul_zeta rt_d_pq_ntt_aux rt_d_ryu_binv rt_d_ryu_bsp rt_d_ryu_cinv rt_d_ryu_csp rt_d_ryu_p5 rt_d_ryu_pow10_u64 rt_d_sha1_iv rt_d_sha384_iv rt_d_sha512_iv rt_d_sha512_k rt_d_sha_h0 rt_d_sha_k rt_d_sha_k64 rt_d_simd_atom_k rt_d_simd_delim rt_d_simd_hmask rt_d_simd_html rt_d_simd_ws rt_d_w1f_crc32_ieee_s8 rt_d_w1f_crc32_ieee_t0 rt_d_w1f_crc32c_tab rt_d_w1n_i100_strs rt_d_w1n_p5div rt_d_w1n_ryu_hot_inv rt_d_w1n_ryu_hot_pos rt_d_w1r5_qrecip rt_d_w1s_pl_delim rt_d_w2p_lc256 rt_d_w2p_mask8 rt_d_w2p_nsec_lbl_c rt_d_w2p_nsec_lbl_s rt_d_w2p_nsec_magic acr_d_down_error acr_d_down_normal acr_d_node_lbl_c acr_d_node_lbl_s acr_d_node_magic acr_d_probe_bytes "
   );
 }
 
@@ -1305,11 +1104,11 @@ function xaObjRoSymCls(nm: unknown): unknown {
       ((n >= 9n) && al_truthy(stringEqAt(nm, 0n, "m4b_cstr_"))))) {
       return 1n;
     } else if ((((n >= 10n) && al_truthy(stringEqAt(nm, 0n, "m4b_shani_"))) ||
-      (al_equal(nm, "a64_sha256_k64") ||
-        al_equal(nm, "Lr5pf_shuf") ||
-        al_equal(nm, "Lr5v_lpf_consts") ||
-        al_equal(nm, "Lr5vf_fl16") ||
-        al_equal(nm, "Lr5v_ntu_tab")))) {
+      al_equal(nm, "a64_sha256_k64") ||
+      al_equal(nm, "Lr5pf_shuf") ||
+      al_equal(nm, "Lr5v_lpf_consts") ||
+      al_equal(nm, "Lr5vf_fl16") ||
+      al_equal(nm, "Lr5v_ntu_tab"))) {
       return 16n;
     } else if ((((n >= 5n) && al_truthy(stringEqAt(nm, 0n, "xstr_"))) ||
       ((n >= 8n) &&

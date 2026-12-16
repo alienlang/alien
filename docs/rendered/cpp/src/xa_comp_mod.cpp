@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 164 fns, 0 structs | 5 effectful]
+// [Alien pure view (cpp) | 166 fns, 0 structs | 5 effectful]
 
 #include <any>
 #include <cstddef>
@@ -189,6 +189,7 @@ template <typename T> inline bool al_is_null(const T& x) {
   else { (void)x; return false; }
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
+template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }
 template <typename A, typename F> inline AlVal al_or(const A& a, F&& b) { return al_truthy(a) ? AlVal(a) : AlVal(b()); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   using R1 = std::decay_t<std::invoke_result_t<F1>>;
@@ -484,6 +485,11 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 inline std::string al_string_downcase(std::string s) {
   for (char& c : s) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32); }
   return s;
+}
+inline int64_t al_string_find(const std::string& s, const std::string& pat, int64_t start) {
+  if (start < 0 || static_cast<std::size_t>(start) > s.size()) return -1;
+  const auto pos = s.find(pat, static_cast<std::size_t>(start));
+  return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);
 }
 inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string& pat) {
   if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;
@@ -2712,35 +2718,116 @@ using XaCompPred = std::function<bool(A)>;
   }
 }
 
-/// Pool large backend-generated numeric constants, leaving addresses, strings, boxed data and mutable globals alone.
-/// Both native backends emit an align8/xb*_dr_ label/qword run for an address of an immutable raw data literal.
+/// True when `s` consists solely of ASCII digits from index `i` through `n - 1`.
+// local
+[[nodiscard]] AlVal xa_air_pool_digits_p(auto s, auto i, auto n) {
+  if (i >= n) {
+    return true;
+  } else {
+    const auto c = al_at(s, i);
+    return al_and(
+      (c >= int64_t{48}),
+      [&]() -> AlVal {
+        return al_and(
+          (c <= int64_t{57}),
+          [&]() -> AlVal {
+            return xa_air_pool_digits_p(s, al_fx_add(i, int64_t{1}), n);
+          }
+        );
+      }
+    );
+  }
+}
+
+/// True when `nm` ends with `<pfx><digits>` for an immutable backend FP/SIMD pool label.
+// local
+[[nodiscard]] AlVal xa_air_pool_fp_pfx_p(auto nm, auto pfx) {
+  const auto p = al_string_find(nm, pfx, int64_t{0});
+  const auto st = al_fx_add(p, al_len(pfx));
+  const auto n = al_len(nm);
+  return al_and(
+    (p >= int64_t{0}),
+    [&]() -> AlVal {
+      return al_and((st < n), [&]() -> AlVal { return xa_air_pool_digits_p(nm, st, n); });
+    }
+  );
+}
+
+/// Pool immutable backend-generated numeric constants (large `xb*_dr_` tables and 1..2-qword FP/SIMD pool slots),
+/// leaving addresses, strings, boxed data and mutable globals alone.
 [[nodiscard]] AlVal xa_air_pool_raw_data_loop(auto xs, auto table, auto aliases, auto acc) {
   if (al_is_null(xs)) {
     return al_cons(aliases, acc);
   } else {
     const auto f = al_head(xs);
     const auto lab = al_head(al_tail(xs));
-    const auto nm = al_if(al_eq(al_head(lab), int64_t{0}), [&]() { return al_head(al_tail(lab)); }, [&]() { return nullptr; });
+    const auto nm = al_if((al_is_pair(lab) && al_eq(al_head(lab), int64_t{0})), [&]() { return al_head(al_tail(lab)); }, [&]() { return nullptr; });
     const auto body = al_tail(al_tail(xs));
-    if (al_eq(al_head(f), int64_t{50}) &&
-      al_is_str(nm) &&
-      (al_string_eq_at(nm, int64_t{0}, "xbx_dr_") || al_string_eq_at(nm, int64_t{0}, "xba_dr_")) &&
+    const auto fp_p = al_and(
+      al_eq(al_head(f), int64_t{50}),
+      [&]() -> AlVal {
+        return al_and(
+          al_is_str(nm),
+          [&]() -> AlVal {
+            return al_or(
+              xa_air_pool_fp_pfx_p(nm, "xbx_dfk_"),
+              [&]() -> AlVal {
+                return al_or(
+                  xa_air_pool_fp_pfx_p(nm, "xba_dfk_"),
+                  [&]() -> AlVal {
+                    return xa_air_pool_fp_pfx_p(nm, "xbx_vb16_");
+                  }
+                );
+              }
+            );
+          }
+        );
+      }
+    );
+    const auto dr_p = al_and(
+      al_eq(al_head(f), int64_t{50}),
+      [&]() -> AlVal {
+        return al_and(
+          al_is_str(nm),
+          [&]() -> AlVal {
+            return al_and(
+              (!al_truthy(fp_p)),
+              [&]() -> AlVal {
+                return (al_string_eq_at(nm, int64_t{0}, "xbx_dr_") || al_string_eq_at(nm, int64_t{0}, "xba_dr_"));
+              }
+            );
+          }
+        );
+      }
+    );
+    if ((al_truthy(fp_p) || al_truthy(dr_p)) &&
+      al_is_pair(body) &&
       al_eq(al_head(al_head(body)), int64_t{46})) {
       const auto run = xa_air_pool_qwords(body, nullptr);
       const auto words = al_head(run);
+      const auto nw = xa_list_len(words);
       const auto rest = al_tail(run);
       const auto acc1 = al_cons(lab, al_cons(f, acc));
-      if ((xa_list_len(words) >= int64_t{16}) &&
+      if (al_truthy((al_truthy(fp_p) ? ((nw >= int64_t{1}) && (nw <= int64_t{2})) : (nw >= int64_t{16}))) &&
         (al_is_null(rest) ||
           al_eq(al_head(al_head(rest)), int64_t{50}) ||
           al_eq(al_head(al_head(rest)), int64_t{0}))) {
+        const auto ro_p = al_and(
+          fp_p,
+          [&]() -> AlVal {
+            return (al_string_eq_at(nm, int64_t{0}, "xbx_dfk_") ||
+              al_string_eq_at(nm, int64_t{0}, "xba_dfk_") ||
+              al_string_eq_at(nm, int64_t{0}, "xbx_vb16_"));
+          }
+        );
+        const auto wkey = al_if(al_truthy(fp_p), [&]() { return al_cons((al_truthy(ro_p) ? int64_t{1} : int64_t{2}), words); }, [&]() { return words; });
         const auto key = al_head(al_tail(al_head(body)));
         const auto bucket = al_get(table, key);
-        const auto canon = xa_air_pool_qwords_find(words, bucket);
+        const auto canon = xa_air_pool_qwords_find(wkey, bucket);
         if (al_is_null(canon)) {
           return xa_air_pool_raw_data_loop(
             rest,
-            al_put(table, key, al_cons(al_cons(words, nm), bucket)),
+            al_put(table, key, al_cons(al_cons(wkey, nm), bucket)),
             aliases,
             xa_x64_compact_tc_prefix(body, rest, acc1)
           );

@@ -738,46 +738,9 @@ pub fn xa_uq_join_vals(v1: Val, v2: Val) -> Val {
 
 /// Unary read-only builtins (predicates, lengths, sums) that borrow a `!T` argument without consuming ownership.
 pub fn xa_uq_ro_1arg_p(hn: Val) -> Val {
-    xa_str_in(
+    xa_set_has(
         hn,
-        "null",
-        "not",
-        "pairp",
-        "symbolp",
-        "stringp",
-        "numberp",
-        "functionp",
-        "futurep",
-        "vecp",
-        "pvecp",
-        "__xa_plain_vec_p",
-        "mapp",
-        "pidp",
-        "slicep",
-        "f64p",
-        "i64-vecp",
-        "f64-vecp",
-        "f32-vecp",
-        "i32-vecp",
-        "u8-vecp",
-        "len",
-        "length",
-        "vec-len",
-        "i64-vec-len",
-        "f64-vec-len",
-        "f32-vec-len",
-        "i32-vec-len",
-        "u8-vec-len",
-        "map-len",
-        "map-keys",
-        "strbuf-len",
-        "strbuf-to-str",
-        "strbufp",
-        "i64-vec-sum",
-        "f64-vec-sum",
-        "f32-vec-sum",
-        "i32-vec-sum",
-        "u8-vec-sum"
+        " null not pairp symbolp stringp numberp functionp futurep vecp pvecp __xa_plain_vec_p mapp pidp slicep f64p i64-vecp f64-vecp f32-vecp i32-vecp u8-vecp len length vec-len i64-vec-len f64-vec-len f32-vec-len i32-vec-len u8-vec-len map-len map-keys strbuf-len strbuf-to-str strbufp i64-vec-sum f64-vec-sum f32-vec-sum i32-vec-sum u8-vec-sum "
     )
 }
 

@@ -3616,7 +3616,41 @@ function xaAirRtW1dHamtPart02(): unknown {
       6312n,
       sym("cnt"),
       sym("root"),
-      [[sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5n]]]]
+      [
+        [
+          sym("let"),
+          [[sym("ad"), sym("i64"), [sym("tc-load"), sym("arena-depth")]]],
+          [
+            sym("if"),
+            [sym("!="), sym("ad"), 0n],
+            [
+              sym("let"),
+              [
+                [
+                  sym("ep"),
+                  sym("ptr"),
+                  [
+                    sym("i64->ptr"),
+                    [
+                      sym("+"),
+                      [sym("+"), [sym("tc-load"), sym("base")], 63424n],
+                      [sym("shl"), [sym("-"), sym("ad"), 1n], 5n]
+                    ]
+                  ]
+                ]
+              ],
+              [
+                sym("store"),
+                sym("i64"),
+                sym("ep"),
+                16n,
+                [sym("or"), [sym("load"), sym("i64"), sym("ep"), 16n], 4n]
+              ]
+            ]
+          ]
+        ],
+        [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5n]]]
+      ]
     ],
     [
       sym("routine"),
@@ -3627,7 +3661,41 @@ function xaAirRtW1dHamtPart02(): unknown {
       6312n,
       sym("cnt"),
       sym("root"),
-      [[sym("ret"), [sym("i64->val"), [sym("or"), sym("cur"), 5n]]]],
+      [
+        [
+          sym("let"),
+          [[sym("ad"), sym("i64"), [sym("tc-load"), sym("arena-depth")]]],
+          [
+            sym("if"),
+            [sym("!="), sym("ad"), 0n],
+            [
+              sym("let"),
+              [
+                [
+                  sym("ep"),
+                  sym("ptr"),
+                  [
+                    sym("i64->ptr"),
+                    [
+                      sym("+"),
+                      [sym("+"), [sym("tc-load"), sym("base")], 63424n],
+                      [sym("shl"), [sym("-"), sym("ad"), 1n], 5n]
+                    ]
+                  ]
+                ]
+              ],
+              [
+                sym("store"),
+                sym("i64"),
+                sym("ep"),
+                16n,
+                [sym("or"), [sym("load"), sym("i64"), sym("ep"), 16n], 4n]
+              ]
+            ]
+          ]
+        ],
+        [sym("ret"), [sym("i64->val"), [sym("or"), sym("cur"), 5n]]]
+      ],
       [sym("tailcall"), "rt_w1d_map_alloc_slow", sym("cnt"), sym("root")]
     ],
     [

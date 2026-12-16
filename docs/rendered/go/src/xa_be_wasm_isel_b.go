@@ -1316,88 +1316,18 @@ func xaBeWasmSwitchArms(scrut any, valp any, arms any, dflt any, bi any, d any, 
 // Ops the lowering dispatcher implements (used by the fail-closed pre-scan).
 func xaBeWasmOpSupportedP(op any) any {
 	return alOr(
-		alEqual(op, "h.const"),
+		xaSetHas(
+			op,
+			" h.const h.refine h.clo.new h.arena.enter h.arena.exit h.mv.call call call.u call.rt call.clo call.ext call.ext.raw v.load v.store v.zeroupper ",
+		),
 		func() any {
 			return alOr(
-				alEqual(op, "h.refine"),
+				xaBeWasmSimdOpP(op),
 				func() any {
-					return alOr(
-						alEqual(op, "h.clo.new"),
-						func() any {
-							return alOr(
-								alEqual(op, "h.arena.enter"),
-								func() any {
-									return alOr(
-										alEqual(op, "h.arena.exit"),
-										func() any {
-											return alOr(
-												alEqual(op, "h.mv.call"),
-												func() any {
-													return alOr(
-														alEqual(op, "call"),
-														func() any {
-															return alOr(
-																alEqual(op, "call.u"),
-																func() any {
-																	return alOr(
-																		alEqual(op, "call.rt"),
-																		func() any {
-																			return alOr(
-																				alEqual(op, "call.clo"),
-																				func() any {
-																					return alOr(
-																						alEqual(op, "call.ext"),
-																						func() any {
-																							return alOr(
-																								alEqual(op, "call.ext.raw"),
-																								func() any {
-																									return alOr(
-																										alEqual(op, "v.load"),
-																										func() any {
-																											return alOr(
-																												alEqual(op, "v.store"),
-																												func() any {
-																													return alOr(
-																														alEqual(op, "v.zeroupper"),
-																														func() any {
-																															return alOr(
-																																xaBeWasmSimdOpP(op),
-																																func() any {
-																																	return ((alLen(op) >= 2) &&
-																																		alEqual(alSub(op, 0, 2), "l.") &&
-																																		(!(xaAirOpInfo(op) == nil)) &&
-																																		(!(alEqual(op, "l.alloca.dyn"))) &&
-																																		(!(alEqual(op, "l.load.vol"))) &&
-																																		(!(alEqual(op, "l.store.vol"))) &&
-																																		(!(alEqual(op, "l.isa"))))
-																																},
-																															)
-																														},
-																													)
-																												},
-																											)
-																										},
-																									)
-																								},
-																							)
-																						},
-																					)
-																				},
-																			)
-																		},
-																	)
-																},
-															)
-														},
-													)
-												},
-											)
-										},
-									)
-								},
-							)
-						},
-					)
+					return ((alLen(op) >= 2) &&
+						alEqual(alSub(op, 0, 2), "l.") &&
+						(!(xaAirOpInfo(op) == nil)) &&
+						(!(alTruthy(xaSetHas(op, " l.alloca.dyn l.load.vol l.store.vol l.isa ")))))
 				},
 			)
 		},

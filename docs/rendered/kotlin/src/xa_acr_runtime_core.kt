@@ -201,6 +201,16 @@ private fun xaAcrRtCoreEnvAndTcCleanup(): Any? {
                 "if",
                 listOf("!=", listOf("@l", listOf("+", "tc", 70080L), 0L), 0L),
                 listOf("@s", listOf("+", "tc", 70080L), 0L, 0L)
+            ),
+            listOf(
+                "if",
+                listOf("!=", listOf("@l", listOf("+", "tc", 73816L), 0L), 0L),
+                listOf("@s", listOf("+", "tc", 73816L), 0L, 0L)
+            ),
+            listOf(
+                "if",
+                listOf("!=", listOf("@l", listOf("+", "tc", 73824L), 0L), 0L),
+                listOf("@s", listOf("+", "tc", 73824L), 0L, 0L)
             )
         )
     )
@@ -1451,6 +1461,16 @@ private fun xaAcrRtCoreTcPoolState(): Any? {
                 ),
                 listOf("@s", listOf("+", "tc", 122992L), 0L, 0L),
                 listOf("@s", listOf("+", "tc", 123000L), 0L, 0L),
+                listOf(
+                    "if",
+                    listOf("!=", listOf("@l", listOf("+", "tc", 73816L), 0L), 0L),
+                    listOf("@s", listOf("+", "tc", 73816L), 0L, 0L)
+                ),
+                listOf(
+                    "if",
+                    listOf("!=", listOf("@l", listOf("+", "tc", 73824L), 0L), 0L),
+                    listOf("@s", listOf("+", "tc", 73824L), 0L, 0L)
+                ),
                 listOf(
                     "if",
                     listOf("<=", listOf("@gla", "acr_pool_cap"), 16L),

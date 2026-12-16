@@ -3590,7 +3590,7 @@ def xa_air_h2l_emit_f64_unbox(x_op, known_f64, dst, st):
         al_truthy(xa_sb_has_p(dst, xa_air_h2l_st_localf(st)))):
         return xa_air_h2l_st_set_subst(st, xa_sb_put(dst, uv, xa_air_h2l_st_subst(st)))
     elif (not (uv is None)):
-        return xa_air_h2l_emit_dst(dst, "f64", "l.fsub", [[sym("var"), uv], [sym("imm-f"), "0.0"]], None, st)
+        return xa_air_h2l_emit_dst(dst, "f64", "l.bitcast", [[sym("imm-type"), "f64"], [sym("var"), uv]], None, st)
     elif al_truthy(known_f64):
         return xa_air_h2l_emit_dst(
             dst,
@@ -4911,14 +4911,21 @@ def xa_air_h2l_lower_rt_access(ins, dsts, orig_args, args, facts, src, attrs, va
             st0
         )
     elif al_truthy(xa_air_h2l_word_b2f_p(cname, args, valtbl)):
-        return xa_air_h2l_word_emit_b2f(
-            nth(1, args),
-            xa_air_h2l_arg_fix_p(1, ak1, orig_args, args, kmap, valtbl, blocks),
-            dst,
-            facts,
-            attrs,
-            st0
-        )
+        cb = xa_word_b2f_const_bits(nth(1, args), nth(1, orig_args), valtbl, blocks, xa_air_h2l_st_dkmap(st0))
+        if (cb is None):
+            return xa_air_h2l_word_emit_b2f(
+                nth(1, args),
+                xa_air_h2l_arg_fix_p(1, ak1, orig_args, args, kmap, valtbl, blocks),
+                dst,
+                facts,
+                attrs,
+                st0
+            )
+        elif (dst is None):
+            return st0
+        else:
+            fr = xa_air_h2l_emit_fresh("f64", "l.bitcast", [[sym("imm-type"), "f64"], [sym("imm-i"), tail(cb)]], st0)
+            return tail(xa_air_h2l_box_f64_to(head(fr), dst, facts, attrs, tail(fr)))
     elif al_truthy(xa_air_h2l_word_f64_p(cname, args, valtbl)):
         return xa_air_h2l_word_emit_f64(
             cname,

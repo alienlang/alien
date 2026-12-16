@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 98 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 101 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_emit_scrub_list/3, xa_be_x64_find_scrub_locs/2, xa_be_x64_imm_op_p/2, xa_be_x64_backedge_scrub_locs/3, xa_be_x64_move_stage_to_dsts/7, xa_be_x64_emit_arena_exit/9, xa_be_x64_emit_catch_enter/4, xa_be_x64_emit_clz_clean/7, xa_be_x64_load_op_xmm_typed/8, xa_be_x64_emit_xmm_binop_ex/12, xa_be_x64_emit_fcmp_flags/7, xa_be_x64_emit_fcmp/8, xa_be_x64_emit_cpuid_bit/8, xa_be_x64_emit_cpu_has/4, xa_be_x64_emit_tc_load/8, xa_be_x64_emit_tc_store_direct/7, xa_be_x64_emit_tc_store/6, xa_be_x64_sub64_mask/1, xa_be_x64_emit_sub64_atomic/9, xa_be_x64_vec_info/1, xa_be_x64_emit_v_load/8, xa_be_x64_emit_v_store/7, xa_be_x64_const_bcast_rep64/2, xa_be_x64_emit_v_broadcast/8, xa_be_x64_simd_lane_step/9, xa_be_x64_simd_lane_loop/11, xa_be_x64_emit_v_lane_op/11, xa_be_x64_emit_v_binop/9, xa_be_x64_op_xmm_reg/4, xa_be_x64_emit_f16/7, xa_be_x64_emit_hw_fma_ex/12, xa_be_x64_emit_v_fma/9, xa_be_x64_pack_movemask_loop/6, xa_be_x64_emit_v_movemask/8, xa_be_x64_simd_red_float_step/6, xa_be_x64_simd_red_float_loop/9, xa_be_x64_simd_red_int_loop/8, xa_be_x64_emit_v_reduce/8, xa_be_x64_cmp_op_p/1, xa_be_x64_cmp_op_cc/1, xa_be_x64_sel_op_gpr/4, xa_be_x64_sel_arm_ok_p/4, xa_be_x64_const_flags_safe_p/1, xa_be_x64_emit_sel_load_gpr/5, xa_be_x64_emit_sel_cmov/7, xa_be_x64_emit_sel_branch/9, xa_be_x64_emit_select/9, xa_be_x64_emit_memcpy_imm_qwords/3, xa_be_x64_emit_memcpy_imm_bytes/3, xa_be_x64_emit_memcpy_imm/3, xa_be_x64_v_op_xid/4, xa_be_x64_v_bytes/1, xa_be_x64_v_binop_opc/3, xa_be_x64_v_fast_binop/9, xa_be_x64_v_float_p/1, xa_be_x64_v_fast_fma/7, xa_be_x64_v_fast_broadcast/7, xa_be_x64_emit_v_fast/9, xa_be_x64_v_fast_extract/9, xa_be_x64_v_wide_inst_p/4, xa_be_x64_emit_v_extract_mem/10, xa_be_x64_emit_v_widen_mem/8, xa_be_x64_emit_v_widen_lanes/7, xa_be_x64_v_fast_i32_ext/8, xa_be_x64_v_i32_ext_loop/7, xa_be_x64_emit_v_i32_ext/9]).
+-export([xa_be_x64_emit_scrub_list/3, xa_be_x64_find_scrub_locs/2, xa_be_x64_imm_op_p/2, xa_be_x64_backedge_scrub_map/2, xa_be_x64_backedge_scrub_locs/3, xa_be_x64_move_stage_to_dsts/7, xa_be_x64_emit_arena_exit/9, xa_be_x64_emit_catch_enter/4, xa_be_x64_emit_clz_clean/7, xa_be_x64_load_op_xmm_typed/8, xa_be_x64_emit_xmm_binop_ex/12, xa_be_x64_emit_fcmp_flags/7, xa_be_x64_emit_fcmp/8, xa_be_x64_emit_cpuid_bit/8, xa_be_x64_emit_cpu_has/4, xa_be_x64_emit_tc_load/8, xa_be_x64_emit_tc_store_direct/7, xa_be_x64_emit_tc_store/6, xa_be_x64_sub64_mask/1, xa_be_x64_emit_sub64_atomic/9, xa_be_x64_vec_info/1, xa_be_x64_emit_v_load/8, xa_be_x64_emit_v_store/7, xa_be_x64_const_bcast_rep64/2, xa_be_x64_emit_v_broadcast/8, xa_be_x64_simd_lane_step/9, xa_be_x64_simd_lane_loop/11, xa_be_x64_emit_v_lane_op/11, xa_be_x64_emit_v_binop/9, xa_be_x64_op_xmm_reg/4, xa_be_x64_emit_f16/7, xa_be_x64_emit_hw_fma_ex/12, xa_be_x64_emit_v_fma/9, xa_be_x64_pack_movemask_loop/6, xa_be_x64_emit_v_movemask/8, xa_be_x64_simd_red_float_step/6, xa_be_x64_simd_red_float_loop/9, xa_be_x64_simd_red_int_loop/8, xa_be_x64_emit_v_reduce/8, xa_be_x64_cmp_op_p/1, xa_be_x64_cmp_op_cc/1, xa_be_x64_sel_op_gpr/4, xa_be_x64_sel_arm_ok_p/4, xa_be_x64_const_flags_safe_p/1, xa_be_x64_emit_sel_load_gpr/5, xa_be_x64_emit_sel_cmov/7, xa_be_x64_emit_sel_branch/9, xa_be_x64_emit_select/9, xa_be_x64_emit_memcpy_imm_qwords/3, xa_be_x64_emit_memcpy_imm_bytes/3, xa_be_x64_emit_memcpy_imm/3, xa_be_x64_v_op_xid/4, xa_be_x64_v_bytes/1, xa_be_x64_v_binop_opc/3, xa_be_x64_v_fast_binop/9, xa_be_x64_v_float_p/1, xa_be_x64_v_fast_fma/7, xa_be_x64_v_fast_broadcast/7, xa_be_x64_emit_v_fast/9, xa_be_x64_v_fast_extract/9, xa_be_x64_v_wide_inst_p/4, xa_be_x64_emit_v_extract_mem/10, xa_be_x64_emit_v_widen_mem/8, xa_be_x64_emit_v_widen_lanes/7, xa_be_x64_v_fast_i32_ext/8, xa_be_x64_v_i32_ext_loop/7, xa_be_x64_emit_v_i32_ext/9]).
 
 %% Write tagged nil into RA-scheduled dead GC slots before arena exit so stale arena pointers are not evacuated.
 xa_be_x64_emit_scrub_list(Locs, Fr, St) ->
@@ -520,9 +520,65 @@ xa_be_x64_written_gc_in_loop(Ivs, Lo, Hi, LocMap, NonimmSlotM, WrM) ->
             end
     end.
 
-%% Return dead `(gc-slot k)` locations (excluding callee-saved root slots) to scrub on an edge into a `"loop-header"` block,
-%% ONLY when full RA ran (`mode != 'fast`) and `[t-pos, loop-end)` has a GC safepoint and writes to a GC slot that may hold a heap pointer.
-xa_be_x64_backedge_scrub_locs(Bref, AirFn, Ctx) ->
+%% Collect `(dst-bid t-pos loop-end dblk)` entries for every `"loop-header"` block whose loop body has a safepoint/csp.
+% local
+% -spec xa_be_x64_scrub_lh_scan(any(), integer(), integer(), any(), any(), any(), any(), any()) -> any().
+xa_be_x64_scrub_lh_scan(Blks, I, Nb, BlkSpans, BjoinM, Sps, Csps, Acc) ->
+    case (I >= Nb) of
+        true -> Acc;
+        false ->
+            Dblk = xa_air_v_blk_at(Blks, I),
+            Battrs = xa_air_blk_attrs(Dblk),
+            Acc1 = case (not ((is_list(Battrs) andalso Battrs =/= []) andalso
+                al_truthy(xa_air_v_has_attr_p(Battrs, "loop-header")))) of
+                true -> Acc;
+                false ->
+                    Sp = maps:get(I, BlkSpans, nil),
+                    case (Sp =:= nil orelse Sp =:= []) of
+                        true -> Acc;
+                        false ->
+                            TPos = al_car(Sp),
+                            TgtName = xa_air_blk_name(Dblk),
+                            LoopEnd = xa_be_x64_loop_max_end(Blks, 0, Nb, TgtName, TPos, BlkSpans, BjoinM, al_cdr(Sp)),
+                            case (al_truthy(xa_be_x64_has_sp_in_range_p(Sps, TPos, LoopEnd)) orelse
+                                al_truthy(xa_be_x64_has_sp_in_range_p(Csps, TPos, LoopEnd))) of
+                                true -> al_cons([I, TPos, LoopEnd, Dblk], Acc);
+                                false -> Acc
+                            end
+                    end
+            end,
+            xa_be_x64_scrub_lh_scan(Blks, al_wrap((I + 1)), Nb, BlkSpans, BjoinM, Sps, Csps, Acc1)
+    end.
+
+%% Populate `dst-bid -> slocs` for each qualifying loop header, reusing function-invariant `nonimm-m`.
+% local
+% -spec xa_be_x64_scrub_lh_fill(any(), any(), any(), any(), any(), integer(), integer(), any()) -> any().
+xa_be_x64_scrub_lh_fill(Lhs, Ivs, LocMap, Vmap, NonimmM, KRoots, NGc, Acc) ->
+    case (Lhs =:= nil orelse Lhs =:= []) of
+        true -> Acc;
+        false ->
+            Ent = al_car(Lhs),
+            DstBid = al_nth(0, Ent),
+            TPos = al_nth(1, Ent),
+            LoopEnd = al_nth(2, Ent),
+            Dblk = al_nth(3, Ent),
+            WrM = xa_be_x64_written_gc_in_loop(Ivs, TPos, LoopEnd, LocMap, NonimmM, #{}),
+            Acc1 = case (al_len(WrM) =:= 0) of
+                true -> Acc;
+                false ->
+                    Live0 = xa_be_x64_live_gc_at_ivs(Ivs, TPos, LocMap, #{}),
+                    Live1 = xa_be_x64_live_gc_bparams(xa_air_blk_params(Dblk), Vmap, LocMap, Live0),
+                    Slocs = xa_be_x64_collect_dead_gc(KRoots, NGc, Live1, WrM, nil),
+                    case (Slocs =:= nil orelse Slocs =:= []) of
+                        true -> Acc;
+                        false -> al_put(Acc, DstBid, Slocs)
+                    end
+            end,
+            xa_be_x64_scrub_lh_fill(al_cdr(Lhs), Ivs, LocMap, Vmap, NonimmM, KRoots, NGc, Acc1)
+    end.
+
+%% Precompute `dst-bid -> slocs` once per function (computing `imm-m` & `nonimm-m` at most once instead of per edge).
+xa_be_x64_backedge_scrub_map(AirFn, Ctx) ->
     Fr = al_at(Ctx, 4),
     RaRes = al_at(Ctx, 5),
     NGc = xa_be_x64_fr_n_gc_ra(Fr),
@@ -530,50 +586,112 @@ xa_be_x64_backedge_scrub_locs(Bref, AirFn, Ctx) ->
     case ((not al_truthy(xa_be_x64_fr_counted_p(Fr))) orelse
         (NGc =< KRoots) orelse
         (xa_air_ra_res_mode(RaRes) =:= fast)) of
-        true -> nil;
+        true -> #{};
         false ->
-            TgtName = xa_air_v_op_arg1(Bref),
-            DstBid = maps:get(TgtName, al_at(Ctx, 7), nil),
-            Blks = xa_air_fn_blocks(AirFn),
-            Dblk = xa_air_v_blk_at(Blks, DstBid),
-            Battrs = xa_air_blk_attrs(Dblk),
-            case (not ((is_list(Battrs) andalso Battrs =/= []) andalso
-                al_truthy(xa_air_v_has_attr_p(Battrs, "loop-header")))) of
+            Ivinfo = xa_air_ra_res_ivinfo(RaRes),
+            BlkSpans = case (Ivinfo =:= nil orelse Ivinfo =:= []) of
+                true -> nil;
+                false -> xa_air_ra_ivinfo_blk_spans(Ivinfo)
+            end,
+            case (BlkSpans =:= nil orelse BlkSpans =:= []) of
+                true -> #{};
+                false ->
+                    Blks = xa_air_fn_blocks(AirFn),
+                    Nb = xa_air_v_nblks(Blks),
+                    BjoinM = case (al_len(Ctx) > 9) of
+                        true -> al_at(Ctx, 9);
+                        false -> nil
+                    end,
+                    Lhs = xa_be_x64_scrub_lh_scan(
+                        Blks,
+                        0,
+                        Nb,
+                        BlkSpans,
+                        BjoinM,
+                        xa_air_ra_ivinfo_safepoints(Ivinfo),
+                        xa_air_ra_ivinfo_csps(Ivinfo),
+                        nil
+                    ),
+                    case (Lhs =:= nil orelse Lhs =:= []) of
+                        true -> #{};
+                        false ->
+                            Ivs = xa_air_ra_ivinfo_ivs(Ivinfo),
+                            LocMap = al_at(Ctx, 2),
+                            Vmap = al_at(Ctx, 3),
+                            ImmM = xa_be_x64_imm_vid_map(AirFn, Vmap),
+                            NonimmM = xa_be_x64_nonimm_gc_slots(Ivs, LocMap, ImmM, #{}),
+                            xa_be_x64_scrub_lh_fill(Lhs, Ivs, LocMap, Vmap, NonimmM, KRoots, NGc, #{})
+                    end
+            end
+    end.
+
+%% Return dead `(gc-slot k)` locations (excluding callee-saved root slots) to scrub on an edge into a `"loop-header"` block,
+%% ONLY when full RA ran (`mode != 'fast`) and `[t-pos, loop-end)` has a GC safepoint and writes to a GC slot that may hold a heap pointer.
+xa_be_x64_backedge_scrub_locs(Bref, AirFn, Ctx) ->
+    case (al_len(Ctx) > 16) of
+        true ->
+            Sm = al_at(Ctx, 16),
+            case ((Sm =:= nil orelse Sm =:= []) orelse (al_len(Sm) =:= 0)) of
+                true -> nil;
+                false -> maps:get(maps:get(xa_air_v_op_arg1(Bref), al_at(Ctx, 7), nil), Sm, nil)
+            end;
+        false ->
+            Fr = al_at(Ctx, 4),
+            RaRes = al_at(Ctx, 5),
+            NGc = xa_be_x64_fr_n_gc_ra(Fr),
+            KRoots = xa_list_len(xa_be_x64_fr_saved_roots(Fr)),
+            case ((not al_truthy(xa_be_x64_fr_counted_p(Fr))) orelse
+                (NGc =< KRoots) orelse
+                (xa_air_ra_res_mode(RaRes) =:= fast)) of
                 true -> nil;
                 false ->
-                    Ivinfo = xa_air_ra_res_ivinfo(RaRes),
-                    BlkSpans = case (Ivinfo =:= nil orelse Ivinfo =:= []) of
-                        true -> nil;
-                        false -> xa_air_ra_ivinfo_blk_spans(Ivinfo)
-                    end,
-                    Sp = case (BlkSpans =:= nil orelse BlkSpans =:= []) of
-                        true -> nil;
-                        false -> maps:get(DstBid, BlkSpans, nil)
-                    end,
-                    case (Sp =:= nil orelse Sp =:= []) of
+                    TgtName = xa_air_v_op_arg1(Bref),
+                    DstBid = maps:get(TgtName, al_at(Ctx, 7), nil),
+                    case (DstBid =:= nil orelse DstBid =:= []) of
                         true -> nil;
                         false ->
-                            TPos = al_car(Sp),
-                            BjoinM = case (al_len(Ctx) > 9) of
-                                true -> al_at(Ctx, 9);
-                                false -> nil
-                            end,
-                            LoopEnd = xa_be_x64_loop_max_end(Blks, 0, xa_air_v_nblks(Blks), TgtName, TPos, BlkSpans, BjoinM, al_cdr(Sp)),
-                            case (not (al_truthy(xa_be_x64_has_sp_in_range_p(xa_air_ra_ivinfo_safepoints(Ivinfo), TPos, LoopEnd)) orelse
-                                al_truthy(xa_be_x64_has_sp_in_range_p(xa_air_ra_ivinfo_csps(Ivinfo), TPos, LoopEnd)))) of
+                            Blks = xa_air_fn_blocks(AirFn),
+                            Dblk = xa_air_v_blk_at(Blks, DstBid),
+                            Battrs = xa_air_blk_attrs(Dblk),
+                            case (not ((is_list(Battrs) andalso Battrs =/= []) andalso
+                                al_truthy(xa_air_v_has_attr_p(Battrs, "loop-header")))) of
                                 true -> nil;
                                 false ->
-                                    Ivs = xa_air_ra_ivinfo_ivs(Ivinfo),
-                                    LocMap = al_at(Ctx, 2),
-                                    ImmM = xa_be_x64_imm_vid_map(AirFn, al_at(Ctx, 3)),
-                                    NonimmM = xa_be_x64_nonimm_gc_slots(Ivs, LocMap, ImmM, #{}),
-                                    WrM = xa_be_x64_written_gc_in_loop(Ivs, TPos, LoopEnd, LocMap, NonimmM, #{}),
-                                    case (al_len(WrM) =:= 0) of
+                                    Ivinfo = xa_air_ra_res_ivinfo(RaRes),
+                                    BlkSpans = case (Ivinfo =:= nil orelse Ivinfo =:= []) of
+                                        true -> nil;
+                                        false -> xa_air_ra_ivinfo_blk_spans(Ivinfo)
+                                    end,
+                                    Sp = case (BlkSpans =:= nil orelse BlkSpans =:= []) of
+                                        true -> nil;
+                                        false -> maps:get(DstBid, BlkSpans, nil)
+                                    end,
+                                    case (Sp =:= nil orelse Sp =:= []) of
                                         true -> nil;
                                         false ->
-                                            Live0 = xa_be_x64_live_gc_at_ivs(Ivs, TPos, LocMap, #{}),
-                                            Live1 = xa_be_x64_live_gc_bparams(xa_air_blk_params(Dblk), al_at(Ctx, 3), LocMap, Live0),
-                                            xa_be_x64_collect_dead_gc(KRoots, NGc, Live1, WrM, nil)
+                                            TPos = al_car(Sp),
+                                            BjoinM = case (al_len(Ctx) > 9) of
+                                                true -> al_at(Ctx, 9);
+                                                false -> nil
+                                            end,
+                                            LoopEnd = xa_be_x64_loop_max_end(Blks, 0, xa_air_v_nblks(Blks), TgtName, TPos, BlkSpans, BjoinM, al_cdr(Sp)),
+                                            case (not (al_truthy(xa_be_x64_has_sp_in_range_p(xa_air_ra_ivinfo_safepoints(Ivinfo), TPos, LoopEnd)) orelse
+                                                al_truthy(xa_be_x64_has_sp_in_range_p(xa_air_ra_ivinfo_csps(Ivinfo), TPos, LoopEnd)))) of
+                                                true -> nil;
+                                                false ->
+                                                    Ivs = xa_air_ra_ivinfo_ivs(Ivinfo),
+                                                    LocMap = al_at(Ctx, 2),
+                                                    ImmM = xa_be_x64_imm_vid_map(AirFn, al_at(Ctx, 3)),
+                                                    NonimmM = xa_be_x64_nonimm_gc_slots(Ivs, LocMap, ImmM, #{}),
+                                                    WrM = xa_be_x64_written_gc_in_loop(Ivs, TPos, LoopEnd, LocMap, NonimmM, #{}),
+                                                    case (al_len(WrM) =:= 0) of
+                                                        true -> nil;
+                                                        false ->
+                                                            Live0 = xa_be_x64_live_gc_at_ivs(Ivs, TPos, LocMap, #{}),
+                                                            Live1 = xa_be_x64_live_gc_bparams(xa_air_blk_params(Dblk), al_at(Ctx, 3), LocMap, Live0),
+                                                            xa_be_x64_collect_dead_gc(KRoots, NGc, Live1, WrM, nil)
+                                                    end
+                                            end
                                     end
                             end
                     end

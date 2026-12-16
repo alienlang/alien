@@ -3860,22 +3860,11 @@ private func xaFsBuildOutputs(_ cfg: Any?, _ structs: Any?, _ leaves: Any?, _ lf
 
 /// Return `t` when AIR-L op `op` accepts a non-imm32 `i64` immediate suitable for freestanding loop hoisting on `is-x64`.
 private func xaFsHlOpP(_ op: Any?, _ isX64: Any?) -> Any? {
-    return (op == "l.mul" ||
-        op == "l.mulh" ||
-        op == "l.umulh" ||
-        op == "l.add" ||
-        op == "l.sub" ||
-        op == "l.eq" ||
-        op == "l.ne" ||
-        op == "l.lt" ||
-        op == "l.le" ||
-        op == "l.gt" ||
-        op == "l.ge" ||
-        op == "l.ult" ||
-        op == "l.ule" ||
-        op == "l.ugt" ||
-        op == "l.uge" ||
-        (isX64 != nil && (op == "l.and" || op == "l.or" || op == "l.xor")))
+    return ((xaSetHas(
+            op,
+            " l.mul l.mulh l.umulh l.add l.sub l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge "
+        )) != nil ||
+        (isX64 != nil && (xaSetHas(op, " l.and l.or l.xor ")) != nil))
 }
 
 /// Return `c` when operand `arg` is a non-imm32 `i64` immediate (excluding `l.add` with `0`), else `nil`.

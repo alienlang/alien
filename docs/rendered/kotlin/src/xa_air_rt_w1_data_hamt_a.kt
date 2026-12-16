@@ -3194,7 +3194,35 @@ private fun xaAirRtW1dHamtPart02(): Any? {
             6312L,
             "cnt",
             "root",
-            listOf(listOf("ret", listOf("i64->val", listOf("or", "p", 5L))))
+            listOf(
+                listOf(
+                    "let",
+                    listOf(listOf("ad", "i64", listOf("tc-load", "arena-depth"))),
+                    listOf(
+                        "if",
+                        listOf("!=", "ad", 0L),
+                        listOf(
+                            "let",
+                            listOf(
+                                listOf(
+                                    "ep",
+                                    "ptr",
+                                    listOf(
+                                        "i64->ptr",
+                                        listOf(
+                                            "+",
+                                            listOf("+", listOf("tc-load", "base"), 63424L),
+                                            listOf("shl", listOf("-", "ad", 1L), 5L)
+                                        )
+                                    )
+                                )
+                            ),
+                            listOf("store", "i64", "ep", 16L, listOf("or", listOf("load", "i64", "ep", 16L), 4L))
+                        )
+                    )
+                ),
+                listOf("ret", listOf("i64->val", listOf("or", "p", 5L)))
+            )
         ),
         listOf(
             "routine",
@@ -3205,7 +3233,35 @@ private fun xaAirRtW1dHamtPart02(): Any? {
             6312L,
             "cnt",
             "root",
-            listOf(listOf("ret", listOf("i64->val", listOf("or", "cur", 5L)))),
+            listOf(
+                listOf(
+                    "let",
+                    listOf(listOf("ad", "i64", listOf("tc-load", "arena-depth"))),
+                    listOf(
+                        "if",
+                        listOf("!=", "ad", 0L),
+                        listOf(
+                            "let",
+                            listOf(
+                                listOf(
+                                    "ep",
+                                    "ptr",
+                                    listOf(
+                                        "i64->ptr",
+                                        listOf(
+                                            "+",
+                                            listOf("+", listOf("tc-load", "base"), 63424L),
+                                            listOf("shl", listOf("-", "ad", 1L), 5L)
+                                        )
+                                    )
+                                )
+                            ),
+                            listOf("store", "i64", "ep", 16L, listOf("or", listOf("load", "i64", "ep", 16L), 4L))
+                        )
+                    )
+                ),
+                listOf("ret", listOf("i64->val", listOf("or", "cur", 5L)))
+            ),
             listOf("tailcall", "rt_w1d_map_alloc_slow", "cnt", "root")
         ),
         listOf(
