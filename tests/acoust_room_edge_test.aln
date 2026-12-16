@@ -145,10 +145,48 @@
          (tr (ok (duct/acoust-duct-tmm (vec c0 hn c0 c0 hm c0) 215.0 1.2 343.0 lim)))
          (vals (ok (duct/acoust-transfer-values tr))))
     (and (finite-lanes? vals 0) (f64> (f64-vec-ref vals 8) 0.0))))
+;; Exact quarter-wave resonance at (f, c, l) must preserve stub/cylinder poles (both direct and post-horn re-entry).
+(def- exact-qwave-pole? ((f f64) (c f64) (l f64) (lim room/AcoustLimits)) -> bool
+  (let* ((st (ok (duct/acoust-stub l 0.01)))
+         (cy (ok (duct/acoust-cylinder l 0.01 0.0)))
+         (hn (ok (duct/acoust-horn 'cone 0.5 0.01 0.02)))
+         (q-st (ok (duct/acoust-duct-tmm (vec st) f 1.2 c lim)))
+         (q-re (ok (duct/acoust-duct-tmm (vec hn st) f 1.2 c lim)))
+         (q-cy (ok (duct/acoust-duct-tmm (vec cy) f 1.2 c lim)))
+         (z0 (f64* 1.2 (f64/ c 0.01))))
+    (and (r/none-p (ok (duct/acoust-transmission-loss q-st z0 z0)))
+         (f64= (f64-vec-ref (ok (duct/acoust-transfer-values q-st)) 8) 0.0)
+         (r/none-p (ok (duct/acoust-transmission-loss q-re z0 z0)))
+         (f64= (f64-vec-ref (ok (duct/acoust-transfer-values q-re)) 8) 0.0)
+         (r/err-p (duct/acoust-input-impedance q-cy 'open 0.0 0.0)))))
+;; High-harmonic acoust-pipe-mode resonances must preserve exact stub/cylinder poles.
+(def- high-mode-pole-one? ((mode i64) (l f64) (lim room/AcoustLimits)) -> bool
+  (exact-qwave-pole? (ok (duct/acoust-pipe-mode 'closed-open mode l 343.0)) 343.0 l lim))
+;; Tiny subnormal frequency-to-speed ratio must bail to exact slow path and preserve Z_open accuracy.
+(def- subnormal-freq-ok? ((lim room/AcoustLimits)) -> bool
+  (let* ((cy (ok (duct/acoust-cylinder 1.0e14 0.01 0.0)))
+         (tr (ok (duct/acoust-duct-tmm (vec cy) 7.4e-309 1.2 1.0e15 lim)))
+         (z (ok (duct/acoust-input-impedance tr 'open 0.0 0.0)))
+         (ref 5.57946855277548e-292)
+         (diff (f64- (f64-vec-ref z 1) ref))
+         (aerr (if (f64< diff 0.0) (f64- 0.0 diff) diff)))
+    (and (f64= (f64-vec-ref z 0) 0.0) (f64< (f64/ aerr ref) 1e-12))))
+;; Verify exact quarter-wave and half-wave poles across harmonics where t16 rounding exceeds 1e-13 or 3.16e-16*t16.
+(def- high-mode-poles-ok? ((lim room/AcoustLimits)) -> bool
+  (let* ((fo (ok (duct/acoust-pipe-mode 'open-open 16 0.3 343.0)))
+         (cy (ok (duct/acoust-cylinder 0.3 0.01 0.0)))
+         (q-oo (ok (duct/acoust-duct-tmm (vec cy) fo 1.2 343.0 lim))))
+    (and (high-mode-pole-one? 18 0.3 lim)
+         (high-mode-pole-one? 24 0.75 lim)
+         (high-mode-pole-one? 500001 0.75 lim)
+         (exact-qwave-pole? 873854933390215.1 320.95019856830214 1.6500184821628736e-08 lim)
+         (subnormal-freq-ok? lim)
+         (r/err-p (duct/acoust-input-impedance q-oo 'closed 0.0 0.0)))))
 ;; Verify exact quarter-wave pole invariance across densities, near-integer RIR peak accuracy, O(1) duct re-entry, mixed cascades, and MUSIC scaling.
 (def- audit-regressions? ((lim room/AcoustLimits)) -> bool
   (and (qwave-pole-ok? 1.0 lim) (qwave-pole-ok? 1.2 lim) (qwave-pole-ok? 1.21 lim)
        (qwave-pole-ok? 1.225 lim) (qwave-pole-ok? 0.9 lim)
+       (high-mode-poles-ok? lim)
        (near-int-rir-ok? 7.999999999999998 8 lim) (near-int-rir-ok? 99.99999999999999 100 lim)
        (duct-slow-reenter-ok? lim) (duct-mixed-cascade-ok? lim) (music-snapshot-scale-ok? lim)))
 ;; The marker is emitted only after all checks have succeeded under the current heap configuration.
