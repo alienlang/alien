@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 164 fns, 0 structs | 5 effectful]
+// [Alien pure view (rust) | 166 fns, 0 structs | 5 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1811,31 +1811,87 @@ pub fn xa_air_pool_qwords_find(words: Val, bucket: Val) -> Val {
     }
 }
 
-/// Pool large backend-generated numeric constants, leaving addresses, strings, boxed data and mutable globals alone.
-/// Both native backends emit an align8/xb*_dr_ label/qword run for an address of an immutable raw data literal.
+/// True when `s` consists solely of ASCII digits from index `i` through `n - 1`.
+// local
+fn xa_air_pool_digits_p(s: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        true
+    } else {
+        let c = al_at(s, i);
+        if (c >= 48) {
+            (if (c <= 57) { xa_air_pool_digits_p(s, al_wrap((i + 1)), n) } else { None })
+        } else {
+            None
+        }
+    }
+}
+
+/// True when `nm` ends with `<pfx><digits>` for an immutable backend FP/SIMD pool label.
+// local
+fn xa_air_pool_fp_pfx_p(nm: Val, pfx: Val) -> Val {
+    let p = string_find(nm, pfx, 0);
+    let st = al_wrap((p + pfx.len()));
+    let n = nm.len();
+    (if (p >= 0) { (if (st < n) { xa_air_pool_digits_p(nm, st, n) } else { None }) } else { None })
+}
+
+/// Pool immutable backend-generated numeric constants (large `xb*_dr_` tables and 1..2-qword FP/SIMD pool slots),
+/// leaving addresses, strings, boxed data and mutable globals alone.
 pub fn xa_air_pool_raw_data_loop(xs: Val, table: Val, aliases: Val, acc: Val) -> Val {
     if xs.is_none() {
         cons(aliases, acc)
     } else {
         let f = head(xs);
         let lab = head(tail(xs));
-        let nm = (if al_eq(head(lab), 0) { head(tail(lab)) } else { None });
+        let nm = (if (pairp(lab) && al_eq(head(lab), 0)) { head(tail(lab)) } else { None });
         let body = tail(tail(xs));
-        if (al_eq(head(f), 50) &&
-            stringp(nm) &&
-            (al_truthy(&(string_eq_at(nm, 0, "xbx_dr_"))) || al_truthy(&(string_eq_at(nm, 0, "xba_dr_")))) &&
-            al_eq(caar(body), 46)) {
+        let fp_p = if al_eq(head(f), 50) {
+            if stringp(nm) {
+                al_or(
+                    xa_air_pool_fp_pfx_p(nm, "xbx_dfk_"),
+                    || al_or(xa_air_pool_fp_pfx_p(nm, "xba_dfk_"), || xa_air_pool_fp_pfx_p(nm, "xbx_vb16_"))
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let dr_p = if al_eq(head(f), 50) {
+            if stringp(nm) {
+                if (!al_truthy(&(fp_p))) {
+                    al_or(string_eq_at(nm, 0, "xbx_dr_"), || string_eq_at(nm, 0, "xba_dr_"))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if ((al_truthy(&(fp_p)) || al_truthy(&(dr_p))) && pairp(body) && al_eq(caar(body), 46)) {
             let run = xa_air_pool_qwords(body, None);
             let words = head(run);
+            let nw = xa_list_len(words);
             let rest = tail(run);
             let acc1 = cons(lab, cons(f, acc));
-            if ((xa_list_len(words) >= 16) &&
+            if (al_truthy(&((if al_truthy(&(fp_p)) { ((nw >= 1) && (nw <= 2)) } else { (nw >= 16) }))) &&
                 (rest.is_none() || al_eq(caar(rest), 50) || al_eq(caar(rest), 0))) {
+                let ro_p = if al_truthy(&(fp_p)) {
+                    al_or(
+                        string_eq_at(nm, 0, "xbx_dfk_"),
+                        || al_or(string_eq_at(nm, 0, "xba_dfk_"), || string_eq_at(nm, 0, "xbx_vb16_"))
+                    )
+                } else {
+                    None
+                };
+                let wkey = (if al_truthy(&(fp_p)) { cons((if al_truthy(&(ro_p)) { 1 } else { 2 }), words) } else { words });
                 let key = head(tail(head(body)));
                 let bucket = table.get(key);
-                let canon = xa_air_pool_qwords_find(words, bucket);
+                let canon = xa_air_pool_qwords_find(wkey, bucket);
                 if canon.is_none() {
-                    xa_air_pool_raw_data_loop(rest, map_put(table, key, cons(cons(words, nm), bucket)), aliases, xa_x64_compact_tc_prefix(body, rest, acc1))
+                    xa_air_pool_raw_data_loop(rest, map_put(table, key, cons(cons(wkey, nm), bucket)), aliases, xa_x64_compact_tc_prefix(body, rest, acc1))
                 } else {
                     xa_air_pool_raw_data_loop(rest, table, map_put(aliases, canon, cons(lab, aliases.get(canon))), cons(f, acc))
                 }

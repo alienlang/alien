@@ -808,31 +808,36 @@ func xaBeA64EmitFcmpFlags(args any, valtbl any, locMap any, vmap any, fr any, da
 
 // Map IEEE-754 float predicates representable by a single ARMv8 condition code after `fcmp-d` (all except `ueq`/`one`).
 func xaBeA64FcmpSingleCc(pred any) any {
-	if (alEqual(pred, "oeq") || alEqual(pred, "eq")) {
+	__xar_case_k := xaKvUint(
+		pred,
+		" oeq:0 eq:0 une:1 ne:1 olt:2 lt:2 ole:3 le:3 ogt:4 gt:4 oge:5 ge:5 ult:6 ule:7 ugt:8 uge:9 ord:10 uno:11 ",
+	)
+	switch __xar_case_k {
+	case 0:
 		return "eq"
-	} else if (alEqual(pred, "une") || alEqual(pred, "ne")) {
+	case 1:
 		return "ne"
-	} else if (alEqual(pred, "olt") || alEqual(pred, "lt")) {
+	case 2:
 		return "mi"
-	} else if (alEqual(pred, "ole") || alEqual(pred, "le")) {
+	case 3:
 		return "ls"
-	} else if (alEqual(pred, "ogt") || alEqual(pred, "gt")) {
+	case 4:
 		return "gt"
-	} else if (alEqual(pred, "oge") || alEqual(pred, "ge")) {
+	case 5:
 		return "ge"
-	} else if alEqual(pred, "ult") {
+	case 6:
 		return "lt"
-	} else if alEqual(pred, "ule") {
+	case 7:
 		return "le"
-	} else if alEqual(pred, "ugt") {
+	case 8:
 		return "hi"
-	} else if alEqual(pred, "uge") {
+	case 9:
 		return "pl"
-	} else if alEqual(pred, "ord") {
+	case 10:
 		return "vc"
-	} else if alEqual(pred, "uno") {
+	case 11:
 		return "vs"
-	} else {
+	default:
 		return nil
 	}
 }

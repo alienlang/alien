@@ -3321,7 +3321,7 @@ xa_air_h2l_emit_f64_unbox(XOp, KnownF64, Dst, St) ->
         al_truthy(xa_sb_has_p(Dst, xa_air_h2l_st_localf(St)))) of
         true -> xa_air_h2l_st_set_subst(St, xa_sb_put(Dst, Uv, xa_air_h2l_st_subst(St)));
         false -> case (not (Uv =:= nil orelse Uv =:= [])) of
-            true -> xa_air_h2l_emit_dst(Dst, "f64", "l.fsub", [[var, Uv], ['imm-f', "0.0"]], nil, St);
+            true -> xa_air_h2l_emit_dst(Dst, "f64", "l.bitcast", [['imm-type', "f64"], [var, Uv]], nil, St);
             false -> case al_truthy(KnownF64) of
                 true -> xa_air_h2l_emit_dst(Dst, "f64", "l.load", [['imm-type', "f64"], XOp, ['imm-i', 3]], nil, St);
                 false -> Src = xa_air_h2l_st_src(St),
@@ -5097,14 +5097,28 @@ xa_air_h2l_lower_rt_access(Ins, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl,
                                                                     St0
                                                                 );
                                                                 false -> case al_truthy(xa_air_h2l_word_b2f_p(Cname, Args, Valtbl)) of
-                                                                    true -> xa_air_h2l_word_emit_b2f(
+                                                                    true -> Cb = xa_word_b2f_const_bits(
                                                                         al_nth(1, Args),
-                                                                        xa_air_h2l_arg_fix_p(1, Ak1, OrigArgs, Args, Kmap, Valtbl, Blocks),
-                                                                        Dst,
-                                                                        Facts,
-                                                                        Attrs,
-                                                                        St0
-                                                                    );
+                                                                        al_nth(1, OrigArgs),
+                                                                        Valtbl,
+                                                                        Blocks,
+                                                                        xa_air_h2l_st_dkmap(St0)
+                                                                    ),
+                                                                    case (Cb =:= nil orelse Cb =:= []) of
+                                                                        true -> xa_air_h2l_word_emit_b2f(
+                                                                            al_nth(1, Args),
+                                                                            xa_air_h2l_arg_fix_p(1, Ak1, OrigArgs, Args, Kmap, Valtbl, Blocks),
+                                                                            Dst,
+                                                                            Facts,
+                                                                            Attrs,
+                                                                            St0
+                                                                        );
+                                                                        false -> case (Dst =:= nil orelse Dst =:= []) of
+                                                                            true -> St0;
+                                                                            false -> Fr = xa_air_h2l_emit_fresh("f64", "l.bitcast", [['imm-type', "f64"], ['imm-i', al_cdr(Cb)]], St0),
+                                                                            al_cdr(xa_air_h2l_box_f64_to(al_car(Fr), Dst, Facts, Attrs, al_cdr(Fr)))
+                                                                        end
+                                                                    end;
                                                                     false -> case al_truthy(xa_air_h2l_word_f64_p(Cname, Args, Valtbl)) of
                                                                         true -> xa_air_h2l_word_emit_f64(
                                                                             Cname,

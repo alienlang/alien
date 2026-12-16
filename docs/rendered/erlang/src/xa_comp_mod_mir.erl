@@ -1680,33 +1680,10 @@ xa_comp_rt_scan_visited(Ks, Gmask, Rtds) ->
 % local
 xa_comp_rt_live_w1n(Visited, Acc, Em) ->
     S0 = xa_comp_rt_live_from_forms(
-        [
-            [
-                data,
-                "rt_d_msg_f64_int",
-                "string",
-                "f64->int: value is NaN, infinite, or outside the 64-bit integer range\n"
-            ],
-            [
-                data,
-                "rt_d_msg_bits_f64",
-                "string",
-                "bits->f64 expects an integer from 0 to 18446744073709551615\n"
-            ],
-            [data, "rt_d_nan", "string", "nan"],
-            [data, "rt_d_inf", "string", "inf"],
-            [data, "rt_d_neg_inf", "string", "-inf"],
-            [data, "rt_d_pos_zero", "string", "0.0"],
-            [data, "rt_d_neg_zero", "string", "-0.0"],
-            [data, "rt_d_zero_str", "string", "0"],
-            [data, "rt_d_w1n_sb_mem", "string", "Sandbox memory limit exceeded"],
-            [
-                data,
-                "rt_d_digits100",
-                "string",
-                "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
-            ]
-        ],
+        begin
+            Ds = "rt_d_msg_f64_int\tf64->int: value is NaN, infinite, or outside the 64-bit integer range\n|rt_d_msg_bits_f64\tbits->f64 expects an integer from 0 to 18446744073709551615\n|rt_d_nan\tnan|rt_d_inf\tinf|rt_d_neg_inf\t-inf|rt_d_pos_zero\t0.0|rt_d_neg_zero\t-0.0|rt_d_zero_str\t0|rt_d_w1n_sb_mem\tSandbox memory limit exceeded|rt_d_digits100\t00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899|",
+            lists:reverse(xa_air_rt_parse_str_data_rev(Ds, 0, al_len(Ds), nil))
+        end,
         nil,
         Visited,
         nil,
@@ -2105,33 +2082,17 @@ xa_comp_rt_live_w1d_subs(Visited, Acc, Em) ->
         false -> al_cons(Acc, Em)
     end,
     S1 = xa_comp_rt_live_from_forms(
-        [
-            [data, "rt_d_aead_hw_flags", "raw", [0, 0, 0, 0, 0, 0, 0, 0]],
-            [data, "rt_d_aead_no_hw", "string", "ALIEN_NO_HW_AEAD"],
-            [data, "rt_d_a64_sha2", "string", "ALIEN_A64_SHA2"],
-            [data, "rt_d_sha_hw_probed", "raw", [0, 0, 0, 0, 0, 0, 0, 0]],
-            [data, "rt_d_aead_bad_key", "string", "AEAD: invalid key length\n"],
-            [data, "rt_d_aead_bad_nonce", "string", "AEAD: invalid nonce length\n"],
-            [data, "rt_d_aead_bad_blk", "string", "AES-128-ECB: block must be 16 bytes\n"],
-            [data, "rt_d_aes256_ecb_bad_key", "string", "AES-256-ECB: key must be 32 bytes\n"],
-            [data, "rt_d_aes256_ecb_bad_blk", "string", "AES-256-ECB: block must be 16 bytes\n"],
-            [data, "rt_d_aes128_dec_bad_key", "string", "AES-128-ECB-decrypt: key must be 16 bytes\n"],
-            [data, "rt_d_aes128_dec_bad_blk", "string", "AES-128-ECB-decrypt: block must be 16 bytes\n"],
-            [data, "rt_d_aes256_dec_bad_key", "string", "AES-256-ECB-decrypt: key must be 32 bytes\n"],
-            [data, "rt_d_aes256_dec_bad_blk", "string", "AES-256-ECB-decrypt: block must be 16 bytes\n"],
-            [data, "rt_d_aes128_cbc_bad_key", "string", "AES-128-CBC-MAC: key must be 16 bytes\n"],
-            [data, "rt_d_aes128_cbc_bad_iv", "string", "AES-128-CBC-MAC: iv must be 16 bytes\n"],
-            [
-                data,
-                "rt_d_aes128_cbc_bad_blks",
-                "string",
-                "AES-128-CBC-MAC: blocks length must be a multiple of 16 bytes\n"
-            ],
-            [data, "rt_d_aes128_ctr_bad_key", "string", "AES-128-CTR32BE: key must be 16 bytes\n"],
-            [data, "rt_d_aes128_ctr_bad_iv", "string", "AES-128-CTR32BE: iv must be 16 bytes\n"],
-            [data, "rt_d_aead_too_long", "string", "AEAD: plaintext exceeds the per-nonce length limit\n"],
-            [data, "rt_d_aes_rcon", "raw", [1, 2, 4, 8, 16, 32, 64, 128, 27, 54, 0, 0, 0, 0, 0, 0]]
-        ],
+        begin
+            Da0 = [[data, "rt_d_aead_hw_flags", "raw", [0, 0, 0, 0, 0, 0, 0, 0]]],
+            Ds1 = "rt_d_aead_no_hw\tALIEN_NO_HW_AEAD|rt_d_a64_sha2\tALIEN_A64_SHA2|",
+            Da1 = xa_air_rt_parse_str_data_rev(Ds1, 0, al_len(Ds1), Da0),
+            Da2 = al_cons([data, "rt_d_sha_hw_probed", "raw", [0, 0, 0, 0, 0, 0, 0, 0]], Da1),
+            Ds3 = "rt_d_aead_bad_key\tAEAD: invalid key length\n|rt_d_aead_bad_nonce\tAEAD: invalid nonce length\n|rt_d_aead_bad_blk\tAES-128-ECB: block must be 16 bytes\n|rt_d_aes256_ecb_bad_key\tAES-256-ECB: key must be 32 bytes\n|rt_d_aes256_ecb_bad_blk\tAES-256-ECB: block must be 16 bytes\n|rt_d_aes128_dec_bad_key\tAES-128-ECB-decrypt: key must be 16 bytes\n|rt_d_aes128_dec_bad_blk\tAES-128-ECB-decrypt: block must be 16 bytes\n|rt_d_aes256_dec_bad_key\tAES-256-ECB-decrypt: key must be 32 bytes\n|rt_d_aes256_dec_bad_blk\tAES-256-ECB-decrypt: block must be 16 bytes\n|rt_d_aes128_cbc_bad_key\tAES-128-CBC-MAC: key must be 16 bytes\n|rt_d_aes128_cbc_bad_iv\tAES-128-CBC-MAC: iv must be 16 bytes\n|rt_d_aes128_cbc_bad_blks\tAES-128-CBC-MAC: blocks length must be a multiple of 16 bytes\n|rt_d_aes128_ctr_bad_key\tAES-128-CTR32BE: key must be 16 bytes\n|rt_d_aes128_ctr_bad_iv\tAES-128-CTR32BE: iv must be 16 bytes\n|rt_d_aead_too_long\tAEAD: plaintext exceeds the per-nonce length limit\n|",
+            _Th1 = Da2,
+            _Th2 = xa_air_rt_parse_str_data_rev(Ds3, 0, al_len(Ds3), _Th1),
+            _Th3 = al_cons([data, "rt_d_aes_rcon", "raw", [1, 2, 4, 8, 16, 32, 64, 128, 27, 54, 0, 0, 0, 0, 0, 0]], _Th2),
+            lists:reverse(_Th3)
+        end,
         nil,
         Visited,
         nil,
@@ -2190,39 +2151,17 @@ xa_comp_rt_live_w1d_subs(Visited, Acc, Em) ->
 xa_comp_rt_live_w1d(Visited, Acc, Em) ->
     S0 = xa_comp_rt_live_w1d_raws(Visited, Acc, Em),
     S1 = xa_comp_rt_live_from_forms(
-        [
-            [data, "rt_d_msg_not_map", "string", "Expected map\n"],
-            [data, "rt_d_msg_not_slice", "string", "Expected slice\n"],
-            [data, "rt_d_msg_depth", "string", "Maximum recursion depth exceeded\n"],
-            [
-                data,
-                "rt_d_msg_i32_rng",
-                "string",
-                "i32 element out of range (expected -2147483648..2147483647)\n"
-            ],
-            [data, "rt_d_msg_u8_rng", "string", "u8 element out of range (expected 0..255)\n"],
-            [data, "rt_d_msg_f32add_len", "string", "f32-vec-add length mismatch\n"],
-            [data, "rt_d_msg_i32add_len", "string", "i32-vec-add length mismatch\n"],
-            [data, "rt_d_msg_nul", "string", "Path contains interior NUL byte\n"],
-            [data, "rt_d_msg_map_odd", "string", "map expects even number of key/value arguments\n"],
-            [data, "rt_d_fmt_map_pfx", "string", "#<map:"],
-            [data, "rt_d_fmt_pid_pfx", "string", "#<pid:"],
-            [data, "rt_d_fmt_fut", "string", "#<future>"],
-            [data, "rt_d_fmt_f64v_pfx", "string", "#<f64-vec:"],
-            [data, "rt_d_fmt_i64v_pfx", "string", "#<i64-vec:"],
-            [data, "rt_d_fmt_f32v_pfx", "string", "#<f32-vec:"],
-            [data, "rt_d_fmt_i32v_pfx", "string", "#<i32-vec:"],
-            [data, "rt_d_fmt_u8v_pfx", "string", "#<u8-vec:"],
-            [data, "rt_d_ef_strbuf", "string", "strbuf: expected builder, got "],
-            [data, "rt_d_fmt_gt", "string", ">"],
-            [data, "rt_d_fmt_squote", "string", "'"],
-            [data, "rt_d_fmt_dotch", "string", "."],
-            [data, "rt_d_fmt_bar", "string", "|"],
-            [data, "rt_d_fmt_esc_nl", "string", "\\n"],
-            [data, "rt_d_fmt_esc_tab", "string", "\\t"],
-            [data, "rt_d_fmt_esc_cr", "string", "\\r"],
-            [data, "rt_d_w1d_io", "string", "File I/O error\n"]
-        ],
+        begin
+            Ds0 = "rt_d_msg_not_map\tExpected map\n|rt_d_msg_not_slice\tExpected slice\n|rt_d_msg_depth\tMaximum recursion depth exceeded\n|rt_d_msg_i32_rng\ti32 element out of range (expected -2147483648..2147483647)\n|rt_d_msg_u8_rng\tu8 element out of range (expected 0..255)\n|rt_d_msg_f32add_len\tf32-vec-add length mismatch\n|rt_d_msg_i32add_len\ti32-vec-add length mismatch\n|rt_d_msg_nul\tPath contains interior NUL byte\n|rt_d_msg_map_odd\tmap expects even number of key/value arguments\n|rt_d_fmt_map_pfx\t#<map:|rt_d_fmt_pid_pfx\t#<pid:|rt_d_fmt_fut\t#<future>|rt_d_fmt_f64v_pfx\t#<f64-vec:|rt_d_fmt_i64v_pfx\t#<i64-vec:|rt_d_fmt_f32v_pfx\t#<f32-vec:|rt_d_fmt_i32v_pfx\t#<i32-vec:|rt_d_fmt_u8v_pfx\t#<u8-vec:|rt_d_ef_strbuf\tstrbuf: expected builder, got |rt_d_fmt_gt\t>|rt_d_fmt_squote\t'|rt_d_fmt_dotch\t.|",
+            Da0 = xa_air_rt_parse_str_data_rev(Ds0, 0, al_len(Ds0), nil),
+            Da1 = al_cons([data, "rt_d_fmt_bar", "string", "|"], Da0),
+            Ds2 = "rt_d_fmt_esc_nl\t\\n|",
+            Da2 = xa_air_rt_parse_str_data_rev(Ds2, 0, al_len(Ds2), Da1),
+            Da3 = al_cons([data, "rt_d_fmt_esc_tab", "string", "\\t"], Da2),
+            Ds4 = "rt_d_fmt_esc_cr\t\\r|rt_d_w1d_io\tFile I/O error\n|",
+            Da4 = xa_air_rt_parse_str_data_rev(Ds4, 0, al_len(Ds4), Da3),
+            lists:reverse(Da4)
+        end,
         nil,
         Visited,
         nil,

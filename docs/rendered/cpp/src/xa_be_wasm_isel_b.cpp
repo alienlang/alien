@@ -1839,88 +1839,18 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// Ops the lowering dispatcher implements (used by the fail-closed pre-scan).
 [[nodiscard]] AlVal xa_be_wasm_op_supported_p(auto op) {
   return al_or(
-    al_equal(op, "h.const"),
+    xa_set_has(
+      op,
+      " h.const h.refine h.clo.new h.arena.enter h.arena.exit h.mv.call call call.u call.rt call.clo call.ext call.ext.raw v.load v.store v.zeroupper "
+    ),
     [&]() -> AlVal {
       return al_or(
-        al_equal(op, "h.refine"),
+        xa_be_wasm_simd_op_p(op),
         [&]() -> AlVal {
-          return al_or(
-            al_equal(op, "h.clo.new"),
-            [&]() -> AlVal {
-              return al_or(
-                al_equal(op, "h.arena.enter"),
-                [&]() -> AlVal {
-                  return al_or(
-                    al_equal(op, "h.arena.exit"),
-                    [&]() -> AlVal {
-                      return al_or(
-                        al_equal(op, "h.mv.call"),
-                        [&]() -> AlVal {
-                          return al_or(
-                            al_equal(op, "call"),
-                            [&]() -> AlVal {
-                              return al_or(
-                                al_equal(op, "call.u"),
-                                [&]() -> AlVal {
-                                  return al_or(
-                                    al_equal(op, "call.rt"),
-                                    [&]() -> AlVal {
-                                      return al_or(
-                                        al_equal(op, "call.clo"),
-                                        [&]() -> AlVal {
-                                          return al_or(
-                                            al_equal(op, "call.ext"),
-                                            [&]() -> AlVal {
-                                              return al_or(
-                                                al_equal(op, "call.ext.raw"),
-                                                [&]() -> AlVal {
-                                                  return al_or(
-                                                    al_equal(op, "v.load"),
-                                                    [&]() -> AlVal {
-                                                      return al_or(
-                                                        al_equal(op, "v.store"),
-                                                        [&]() -> AlVal {
-                                                          return al_or(
-                                                            al_equal(op, "v.zeroupper"),
-                                                            [&]() -> AlVal {
-                                                              return al_or(
-                                                                xa_be_wasm_simd_op_p(op),
-                                                                [&]() -> AlVal {
-                                                                  return ((al_len(op) >= int64_t{2}) &&
-                                                                    al_equal(al_sub(op, int64_t{0}, int64_t{2}), "l.") &&
-                                                                    (!al_is_null(xa_air_op_info(op))) &&
-                                                                    (!(al_equal(op, "l.alloca.dyn"))) &&
-                                                                    (!(al_equal(op, "l.load.vol"))) &&
-                                                                    (!(al_equal(op, "l.store.vol"))) &&
-                                                                    (!(al_equal(op, "l.isa"))));
-                                                                }
-                                                              );
-                                                            }
-                                                          );
-                                                        }
-                                                      );
-                                                    }
-                                                  );
-                                                }
-                                              );
-                                            }
-                                          );
-                                        }
-                                      );
-                                    }
-                                  );
-                                }
-                              );
-                            }
-                          );
-                        }
-                      );
-                    }
-                  );
-                }
-              );
-            }
-          );
+          return ((al_len(op) >= int64_t{2}) &&
+            al_equal(al_sub(op, int64_t{0}, int64_t{2}), "l.") &&
+            (!al_is_null(xa_air_op_info(op))) &&
+            (!(al_truthy(xa_set_has(op, " l.alloca.dyn l.load.vol l.store.vol l.isa ")))));
         }
       );
     }

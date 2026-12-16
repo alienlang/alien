@@ -1346,29 +1346,36 @@
     ((equal words (caar bucket)) (cdar bucket))
     (t (xa-air-pool-qwords-find words (cdr bucket)))))
 
-;; Pool large backend-generated numeric constants, leaving addresses, strings, boxed data and mutable globals alone.
-;; Both native backends emit an align8/xb*_dr_ label/qword run for an address of an immutable raw data literal.
+;; True when `s` consists solely of ASCII digits from index `i` through `n - 1`.
+(def- xa-air-pool-digits-p (s i n)
+  (if (fx>= i n) t (let ((c (at s i))) (and (fx>= c 48) (fx<= c 57) (xa-air-pool-digits-p s (fx+ i 1) n)))))
+
+;; True when `nm` ends with `<pfx><digits>` for an immutable backend FP/SIMD pool label.
+(def- xa-air-pool-fp-pfx-p (nm pfx)
+  (let* ((p (string-find nm pfx 0)) (st (fx+ p (len pfx))) (n (len nm)))
+    (and (fx>= p 0) (fx< st n) (xa-air-pool-digits-p nm st n))))
+
+;; Pool immutable backend-generated numeric constants (large `xb*_dr_` tables and 1..2-qword FP/SIMD pool slots),
+;; leaving addresses, strings, boxed data and mutable globals alone.
 (def xa-air-pool-raw-data-loop (xs table aliases acc)
   (if (null xs)
     (cons aliases acc)
-    (let* ((f (car xs))
-           (lab (cadr xs))
-           (nm (if (eq (car lab) 0) (cadr lab) nil))
-           (body (cddr xs)))
-      (if (and (eq (car f) 50) (stringp nm)
-               (or (string-eq-at nm 0 "xbx_dr_") (string-eq-at nm 0 "xba_dr_"))
-               (eq (caar body) 46))
-        (let* ((run (xa-air-pool-qwords body nil))
-               (words (car run))
-               (rest (cdr run))
-               (acc1 (cons lab (cons f acc))))
-          (if (and (fx>= (xa-list-len words) 16)
+    (let* ((f (car xs)) (lab (cadr xs)) (nm (if (and (pairp lab) (eq (car lab) 0)) (cadr lab) nil)) (body (cddr xs))
+           (fp-p (and (eq (car f) 50) (stringp nm)
+                      (or (xa-air-pool-fp-pfx-p nm "xbx_dfk_") (xa-air-pool-fp-pfx-p nm "xba_dfk_")
+                          (xa-air-pool-fp-pfx-p nm "xbx_vb16_"))))
+           (dr-p (and (eq (car f) 50) (stringp nm) (not fp-p)
+                      (or (string-eq-at nm 0 "xbx_dr_") (string-eq-at nm 0 "xba_dr_")))))
+      (if (and (or fp-p dr-p) (pairp body) (eq (caar body) 46))
+        (let* ((run (xa-air-pool-qwords body nil)) (words (car run)) (nw (xa-list-len words))
+               (rest (cdr run)) (acc1 (cons lab (cons f acc))))
+          (if (and (if fp-p (and (fx>= nw 1) (fx<= nw 2)) (fx>= nw 16))
                    (or (null rest) (eq (caar rest) 50) (eq (caar rest) 0)))
-            (let* ((key (cadr (car body)))
-                   (bucket (get table key))
-                   (canon (xa-air-pool-qwords-find words bucket)))
+            (let* ((ro-p (and fp-p (or (string-eq-at nm 0 "xbx_dfk_") (string-eq-at nm 0 "xba_dfk_") (string-eq-at nm 0 "xbx_vb16_"))))
+                   (wkey (if fp-p (cons (if ro-p 1 2) words) words))
+                   (key (cadr (car body))) (bucket (get table key)) (canon (xa-air-pool-qwords-find wkey bucket)))
               (if (null canon)
-                (xa-air-pool-raw-data-loop rest (put table key (cons (cons words nm) bucket)) aliases
+                (xa-air-pool-raw-data-loop rest (put table key (cons (cons wkey nm) bucket)) aliases
                   (xa-x64-compact-tc-prefix body rest acc1))
                 (xa-air-pool-raw-data-loop rest table (put aliases canon (cons lab (get aliases canon))) (cons f acc))))
             (xa-air-pool-raw-data-loop rest table aliases (xa-x64-compact-tc-prefix body rest acc1))))

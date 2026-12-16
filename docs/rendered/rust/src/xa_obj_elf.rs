@@ -778,48 +778,9 @@ fn xa_obj_bss_sec_p(sec: Val) -> Val {
 /// True when `nm` is one of the standalone 16-byte-aligned runtime or static-quote `.bss` buffers moved by `xa-rt-bss-split`.
 // local
 fn xa_obj_rt_bss_prunable_p(nm: Val) -> Val {
-    (
-        stringp(nm) &&
-        (
-            (nm == "rt_actor_buckets") ||
-            (
-                (nm == "rt_pool_l0_inline_job") ||
-                (
-                    (nm == "rt_pool_l1_inline_job") ||
-                    (
-                        (nm == "rt_peer_buckets") ||
-                        (
-                            (nm == "rt_conn_pend") ||
-                            (
-                                (nm == "rt_hs_slots") ||
-                                (
-                                    (nm == "rt_unix_fd_tab") ||
-                                    (
-                                        (nm == "rt_shm_tab") ||
-                                        (
-                                            (nm == "rt_proc_tab") ||
-                                            (
-                                                (nm == "rt_mmap_tab") ||
-                                                (
-                                                    (nm == "rt_uring_tab") ||
-                                                    (
-                                                        (nm == "rt_pal_futex_table") ||
-                                                        (
-                                                            (nm == "rt_lib_init_errbuf") ||
-                                                            ((nm == "rt_lib_pool_thr") || ((nm == "rt_slab_pool") || (nm == "xa_qs_cells")))
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    xa_set_has(
+        nm,
+        " rt_actor_buckets rt_pool_l0_inline_job rt_pool_l1_inline_job rt_peer_buckets rt_conn_pend rt_hs_slots rt_unix_fd_tab rt_shm_tab rt_proc_tab rt_mmap_tab rt_uring_tab rt_pal_futex_table rt_lib_init_errbuf rt_lib_pool_thr rt_slab_pool xa_qs_cells "
     )
 }
 
@@ -1073,165 +1034,9 @@ pub fn xa_obj_x64_data_defs(insts: Val, data_m: Val, grp: Val, acc: Val) -> Val 
 
 /// Strict allowlist of proven-immutable AIR-RT `(data name "raw" byte-list)` constant tables (mutable/unlisted fail closed to `.data`).
 pub fn xa_air_raw_data_ro_p(nm: Val) -> Val {
-    (
-        stringp(nm) &&
-        (
-            (nm == "rt_d_aes_rcon") ||
-            (
-                (nm == "rt_d_bit32") ||
-                (
-                    (nm == "rt_d_blake2b_iv") ||
-                    (
-                        (nm == "rt_d_byte_strs") ||
-                        (
-                            (nm == "rt_d_crc32c_s8") ||
-                            (
-                                (nm == "rt_d_empty_map_raw") ||
-                                (
-                                    (nm == "rt_d_f64_pow10") ||
-                                    (
-                                        (nm == "rt_d_hmac_consts") ||
-                                        (
-                                            (nm == "rt_d_keccak_rc") ||
-                                            (
-                                                (nm == "rt_d_lut_delim") ||
-                                                (
-                                                    (nm == "rt_d_lut_ws") ||
-                                                    (
-                                                        (nm == "rt_d_mask8_idx") ||
-                                                        (
-                                                            (nm == "rt_d_mldsa_zeta") ||
-                                                            (
-                                                                (nm == "rt_d_mlkem_zeta") ||
-                                                                (
-                                                                    (nm == "rt_d_pow10_16") ||
-                                                                    (
-                                                                        (nm == "rt_d_pq_mul_zeta") ||
-                                                                        (
-                                                                            (nm == "rt_d_pq_ntt_aux") ||
-                                                                            (
-                                                                                (nm == "rt_d_ryu_binv") ||
-                                                                                (
-                                                                                    (nm == "rt_d_ryu_bsp") ||
-                                                                                    (
-                                                                                        (nm == "rt_d_ryu_cinv") ||
-                                                                                        (
-                                                                                            (nm == "rt_d_ryu_csp") ||
-                                                                                            (
-                                                                                                (nm == "rt_d_ryu_p5") ||
-                                                                                                (
-                                                                                                    (nm == "rt_d_ryu_pow10_u64") ||
-                                                                                                    (
-                                                                                                        (nm == "rt_d_sha1_iv") ||
-                                                                                                        (
-                                                                                                            (nm == "rt_d_sha384_iv") ||
-                                                                                                            (
-                                                                                                                (nm == "rt_d_sha512_iv") ||
-                                                                                                                (
-                                                                                                                    (nm == "rt_d_sha512_k") ||
-                                                                                                                    (
-                                                                                                                        (nm == "rt_d_sha_h0") ||
-                                                                                                                        (
-                                                                                                                            (nm == "rt_d_sha_k") ||
-                                                                                                                            (
-                                                                                                                                (nm == "rt_d_sha_k64") ||
-                                                                                                                                (
-                                                                                                                                    (nm == "rt_d_simd_atom_k") ||
-                                                                                                                                    (
-                                                                                                                                        (nm == "rt_d_simd_delim") ||
-                                                                                                                                        (
-                                                                                                                                            (nm == "rt_d_simd_hmask") ||
-                                                                                                                                            (
-                                                                                                                                                (nm == "rt_d_simd_html") ||
-                                                                                                                                                (
-                                                                                                                                                    (nm == "rt_d_simd_ws") ||
-                                                                                                                                                    (
-                                                                                                                                                        (nm == "rt_d_w1f_crc32_ieee_s8") ||
-                                                                                                                                                        (
-                                                                                                                                                            (nm == "rt_d_w1f_crc32_ieee_t0") ||
-                                                                                                                                                            (
-                                                                                                                                                                (nm == "rt_d_w1f_crc32c_tab") ||
-                                                                                                                                                                (
-                                                                                                                                                                    (nm == "rt_d_w1n_i100_strs") ||
-                                                                                                                                                                    (
-                                                                                                                                                                        (nm == "rt_d_w1n_p5div") ||
-                                                                                                                                                                        (
-                                                                                                                                                                            (nm == "rt_d_w1n_ryu_hot_inv") ||
-                                                                                                                                                                            (
-                                                                                                                                                                                (nm == "rt_d_w1n_ryu_hot_pos") ||
-                                                                                                                                                                                (
-                                                                                                                                                                                    (nm == "rt_d_w1r5_qrecip") ||
-                                                                                                                                                                                    (
-                                                                                                                                                                                        (nm == "rt_d_w1s_pl_delim") ||
-                                                                                                                                                                                        (
-                                                                                                                                                                                            (nm == "rt_d_w2p_lc256") ||
-                                                                                                                                                                                            (
-                                                                                                                                                                                                (nm == "rt_d_w2p_mask8") ||
-                                                                                                                                                                                                (
-                                                                                                                                                                                                    (nm == "rt_d_w2p_nsec_lbl_c") ||
-                                                                                                                                                                                                    (
-                                                                                                                                                                                                        (nm == "rt_d_w2p_nsec_lbl_s") ||
-                                                                                                                                                                                                        (
-                                                                                                                                                                                                            (nm == "rt_d_w2p_nsec_magic") ||
-                                                                                                                                                                                                            (
-                                                                                                                                                                                                                (nm == "acr_d_down_error") ||
-                                                                                                                                                                                                                (
-                                                                                                                                                                                                                    (nm == "acr_d_down_normal") ||
-                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                        (nm == "acr_d_node_lbl_c") ||
-                                                                                                                                                                                                                        ((nm == "acr_d_node_lbl_s") || ((nm == "acr_d_node_magic") || (nm == "acr_d_probe_bytes")))
-                                                                                                                                                                                                                    )
-                                                                                                                                                                                                                )
-                                                                                                                                                                                                            )
-                                                                                                                                                                                                        )
-                                                                                                                                                                                                    )
-                                                                                                                                                                                                )
-                                                                                                                                                                                            )
-                                                                                                                                                                                        )
-                                                                                                                                                                                    )
-                                                                                                                                                                                )
-                                                                                                                                                                            )
-                                                                                                                                                                        )
-                                                                                                                                                                    )
-                                                                                                                                                                )
-                                                                                                                                                            )
-                                                                                                                                                        )
-                                                                                                                                                    )
-                                                                                                                                                )
-                                                                                                                                            )
-                                                                                                                                        )
-                                                                                                                                    )
-                                                                                                                                )
-                                                                                                                            )
-                                                                                                                        )
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    xa_set_has(
+        nm,
+        " rt_d_aes_rcon rt_d_bit32 rt_d_blake2b_iv rt_d_byte_strs rt_d_crc32c_s8 rt_d_empty_map_raw rt_d_f64_pow10 rt_d_hmac_consts rt_d_keccak_rc rt_d_lut_delim rt_d_lut_ws rt_d_mask8_idx rt_d_mldsa_zeta rt_d_mlkem_zeta rt_d_pow10_16 rt_d_pq_mul_zeta rt_d_pq_ntt_aux rt_d_ryu_binv rt_d_ryu_bsp rt_d_ryu_cinv rt_d_ryu_csp rt_d_ryu_p5 rt_d_ryu_pow10_u64 rt_d_sha1_iv rt_d_sha384_iv rt_d_sha512_iv rt_d_sha512_k rt_d_sha_h0 rt_d_sha_k rt_d_sha_k64 rt_d_simd_atom_k rt_d_simd_delim rt_d_simd_hmask rt_d_simd_html rt_d_simd_ws rt_d_w1f_crc32_ieee_s8 rt_d_w1f_crc32_ieee_t0 rt_d_w1f_crc32c_tab rt_d_w1n_i100_strs rt_d_w1n_p5div rt_d_w1n_ryu_hot_inv rt_d_w1n_ryu_hot_pos rt_d_w1r5_qrecip rt_d_w1s_pl_delim rt_d_w2p_lc256 rt_d_w2p_mask8 rt_d_w2p_nsec_lbl_c rt_d_w2p_nsec_lbl_s rt_d_w2p_nsec_magic acr_d_down_error acr_d_down_normal acr_d_node_lbl_c acr_d_node_lbl_s acr_d_node_magic acr_d_probe_bytes "
     )
 }
 
@@ -1261,11 +1066,11 @@ fn xa_obj_ro_sym_cls(nm: Val) -> Val {
             ((n >= 9) && al_truthy(&(string_eq_at(nm, 0, "m4b_cstr_"))))) {
             1
         } else if (((n >= 10) && al_truthy(&(string_eq_at(nm, 0, "m4b_shani_")))) ||
-            ((nm == "a64_sha256_k64") ||
-                (nm == "Lr5pf_shuf") ||
-                (nm == "Lr5v_lpf_consts") ||
-                (nm == "Lr5vf_fl16") ||
-                (nm == "Lr5v_ntu_tab"))) {
+            (nm == "a64_sha256_k64") ||
+            (nm == "Lr5pf_shuf") ||
+            (nm == "Lr5v_lpf_consts") ||
+            (nm == "Lr5vf_fl16") ||
+            (nm == "Lr5v_ntu_tab")) {
             16
         } else if (((n >= 5) && al_truthy(&(string_eq_at(nm, 0, "xstr_")))) ||
             ((n >= 8) &&

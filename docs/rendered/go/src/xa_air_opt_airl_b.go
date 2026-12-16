@@ -181,100 +181,10 @@ func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k
 // Fast-path predicate for common pure/read-only AIR-H and AIR-L ops that never act as GVN memory/GC barriers
 // when carrying no attribute overrides, dispatching by 1st and 3rd character to avoid xa-air-op-info scans.
 func xaAirOptGvnNonbarrierFastP(op any) any {
-	if (alLen(op) < 3) {
-		return nil
-	} else {
-		c0 := alAt(op, 0)
-		c2 := alAt(op, 2)
-		if (c0 == 104) {
-			if (c2 == 99) {
-				return (alEqual(op, "h.const") || alEqual(op, "h.car") || alEqual(op, "h.cdr"))
-			} else if (c2 == 101) {
-				return alEqual(op, "h.eq")
-			} else if (c2 == 102) {
-				return (alEqual(op, "h.fx.add") ||
-					alEqual(op, "h.fx.sub") ||
-					alEqual(op, "h.fx.mul") ||
-					alEqual(op, "h.fx.and") ||
-					alEqual(op, "h.fx.or") ||
-					alEqual(op, "h.fx.xor") ||
-					alEqual(op, "h.fx.shl") ||
-					alEqual(op, "h.fx.shr") ||
-					alEqual(op, "h.fx.eq") ||
-					alEqual(op, "h.fx.lt") ||
-					alEqual(op, "h.fx.gt") ||
-					alEqual(op, "h.fx.le") ||
-					alEqual(op, "h.fx.ge"))
-			} else if (c2 == 105) {
-				return alEqual(op, "h.is")
-			} else if (c2 == 110) {
-				return alEqual(op, "h.null?")
-			} else if (c2 == 114) {
-				return alEqual(op, "h.refine")
-			} else if (c2 == 115) {
-				return (alEqual(op, "h.str.len") || alEqual(op, "h.str.byte"))
-			} else if (c2 == 118) {
-				return (alEqual(op, "h.vec.len") || alEqual(op, "h.vec.ref"))
-			} else {
-				return nil
-			}
-		} else if (!(c0 == 108)) {
-			return nil
-		} else if (c2 == 97) {
-			return (alEqual(op, "l.add") || alEqual(op, "l.and") || alEqual(op, "l.add.ovf"))
-		} else if (c2 == 101) {
-			return alEqual(op, "l.eq")
-		} else if (c2 == 102) {
-			return (alEqual(op, "l.fix.word") ||
-				alEqual(op, "l.fadd") ||
-				alEqual(op, "l.fsub") ||
-				alEqual(op, "l.fmul") ||
-				alEqual(op, "l.fdiv") ||
-				alEqual(op, "l.fsqrt") ||
-				alEqual(op, "l.ffloor") ||
-				alEqual(op, "l.fceil") ||
-				alEqual(op, "l.ftrunc") ||
-				alEqual(op, "l.fma") ||
-				alEqual(op, "l.fmsub") ||
-				alEqual(op, "l.fcmp") ||
-				alEqual(op, "l.fmin") ||
-				alEqual(op, "l.fmax"))
-		} else if (c2 == 103) {
-			return (alEqual(op, "l.gt") || alEqual(op, "l.ge"))
-		} else if (c2 == 108) {
-			return (alEqual(op, "l.load") ||
-				alEqual(op, "l.loadx") ||
-				alEqual(op, "l.load.imm") ||
-				alEqual(op, "l.lt") ||
-				alEqual(op, "l.le"))
-		} else if (c2 == 109) {
-			return (alEqual(op, "l.mul") || alEqual(op, "l.mul.ovf"))
-		} else if (c2 == 110) {
-			return (alEqual(op, "l.ne") || alEqual(op, "l.neg") || alEqual(op, "l.not"))
-		} else if (c2 == 111) {
-			return alEqual(op, "l.or")
-		} else if (c2 == 115) {
-			return (alEqual(op, "l.sub") ||
-				alEqual(op, "l.sub.ovf") ||
-				alEqual(op, "l.shl") ||
-				alEqual(op, "l.shr") ||
-				alEqual(op, "l.sar") ||
-				alEqual(op, "l.select") ||
-				alEqual(op, "l.sext"))
-		} else if (c2 == 116) {
-			return (alEqual(op, "l.tag") || alEqual(op, "l.tc.load"))
-		} else if (c2 == 117) {
-			return (alEqual(op, "l.ult") || alEqual(op, "l.ule") || alEqual(op, "l.ugt") || alEqual(op, "l.uge"))
-		} else if (c2 == 118) {
-			return alEqual(op, "l.val.bits")
-		} else if (c2 == 120) {
-			return alEqual(op, "l.xor")
-		} else if (c2 == 122) {
-			return alEqual(op, "l.zext")
-		} else {
-			return nil
-		}
-	}
+	return xaSetHas(
+		op,
+		" h.const h.car h.cdr h.eq h.fx.add h.fx.sub h.fx.mul h.fx.and h.fx.or h.fx.xor h.fx.shl h.fx.shr h.fx.eq h.fx.lt h.fx.gt h.fx.le h.fx.ge h.is h.null? h.refine h.str.len h.str.byte h.vec.len h.vec.ref l.add l.and l.add.ovf l.eq l.fix.word l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc l.fma l.fmsub l.fcmp l.fmin l.fmax l.gt l.ge l.load l.loadx l.load.imm l.lt l.le l.mul l.mul.ovf l.ne l.neg l.not l.or l.sub l.sub.ovf l.shl l.shr l.sar l.select l.sext l.tag l.tc.load l.ult l.ule l.ugt l.uge l.val.bits l.xor l.zext ",
+	)
 }
 
 // Reuse is bounded by calls, allocation, mutation, synchronization and GC. In particular,

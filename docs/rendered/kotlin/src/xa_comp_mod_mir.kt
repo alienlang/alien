@@ -1508,33 +1508,10 @@ private fun xaCompRtScanVisited(ks: Any?, gmask: Any?, rtds: Any?): Any? {
 // Materialize only the live `w1n` numeric runtime data records in exact `xa-air-rt-w1n-data` order.
 private fun xaCompRtLiveW1n(visited: Any?, acc: Any?, em: Any?): Any? {
     val s0 = xaCompRtLiveFromForms(
-        listOf(
-            listOf(
-                "data",
-                "rt_d_msg_f64_int",
-                "string",
-                "f64->int: value is NaN, infinite, or outside the 64-bit integer range\n"
-            ),
-            listOf(
-                "data",
-                "rt_d_msg_bits_f64",
-                "string",
-                "bits->f64 expects an integer from 0 to 18446744073709551615\n"
-            ),
-            listOf("data", "rt_d_nan", "string", "nan"),
-            listOf("data", "rt_d_inf", "string", "inf"),
-            listOf("data", "rt_d_neg_inf", "string", "-inf"),
-            listOf("data", "rt_d_pos_zero", "string", "0.0"),
-            listOf("data", "rt_d_neg_zero", "string", "-0.0"),
-            listOf("data", "rt_d_zero_str", "string", "0"),
-            listOf("data", "rt_d_w1n_sb_mem", "string", "Sandbox memory limit exceeded"),
-            listOf(
-                "data",
-                "rt_d_digits100",
-                "string",
-                "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
-            )
-        ),
+        run {
+            val ds = "rt_d_msg_f64_int\tf64->int: value is NaN, infinite, or outside the 64-bit integer range\n|rt_d_msg_bits_f64\tbits->f64 expects an integer from 0 to 18446744073709551615\n|rt_d_nan\tnan|rt_d_inf\tinf|rt_d_neg_inf\t-inf|rt_d_pos_zero\t0.0|rt_d_neg_zero\t-0.0|rt_d_zero_str\t0|rt_d_w1n_sb_mem\tSandbox memory limit exceeded|rt_d_digits100\t00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899|"
+            reverse(xaAirRtParseStrDataRev(ds, 0L, ds.length, null))
+        },
         null,
         visited,
         null,
@@ -1875,63 +1852,22 @@ private fun xaCompRtLiveW1dRaws(visited: Any?, acc: Any?, em: Any?): Any? {
 private fun xaCompRtLiveW1dSubs(visited: Any?, acc: Any?, em: Any?): Any? {
     val s0 = if (visited.containsKey("rt_d_simd_html")) xaCompRtLiveFromForms(xaAirRtW1dHtmlData(), null, visited, null, acc, em) else Pair(acc, em)
     val s1 = xaCompRtLiveFromForms(
-        listOf(
-            listOf("data", "rt_d_aead_hw_flags", "raw", listOf(0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L)),
-            listOf("data", "rt_d_aead_no_hw", "string", "ALIEN_NO_HW_AEAD"),
-            listOf("data", "rt_d_a64_sha2", "string", "ALIEN_A64_SHA2"),
-            listOf("data", "rt_d_sha_hw_probed", "raw", listOf(0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L)),
-            listOf("data", "rt_d_aead_bad_key", "string", "AEAD: invalid key length\n"),
-            listOf("data", "rt_d_aead_bad_nonce", "string", "AEAD: invalid nonce length\n"),
-            listOf("data", "rt_d_aead_bad_blk", "string", "AES-128-ECB: block must be 16 bytes\n"),
-            listOf("data", "rt_d_aes256_ecb_bad_key", "string", "AES-256-ECB: key must be 32 bytes\n"),
-            listOf("data", "rt_d_aes256_ecb_bad_blk", "string", "AES-256-ECB: block must be 16 bytes\n"),
-            listOf(
-                "data",
-                "rt_d_aes128_dec_bad_key",
-                "string",
-                "AES-128-ECB-decrypt: key must be 16 bytes\n"
-            ),
-            listOf(
-                "data",
-                "rt_d_aes128_dec_bad_blk",
-                "string",
-                "AES-128-ECB-decrypt: block must be 16 bytes\n"
-            ),
-            listOf(
-                "data",
-                "rt_d_aes256_dec_bad_key",
-                "string",
-                "AES-256-ECB-decrypt: key must be 32 bytes\n"
-            ),
-            listOf(
-                "data",
-                "rt_d_aes256_dec_bad_blk",
-                "string",
-                "AES-256-ECB-decrypt: block must be 16 bytes\n"
-            ),
-            listOf("data", "rt_d_aes128_cbc_bad_key", "string", "AES-128-CBC-MAC: key must be 16 bytes\n"),
-            listOf("data", "rt_d_aes128_cbc_bad_iv", "string", "AES-128-CBC-MAC: iv must be 16 bytes\n"),
-            listOf(
-                "data",
-                "rt_d_aes128_cbc_bad_blks",
-                "string",
-                "AES-128-CBC-MAC: blocks length must be a multiple of 16 bytes\n"
-            ),
-            listOf("data", "rt_d_aes128_ctr_bad_key", "string", "AES-128-CTR32BE: key must be 16 bytes\n"),
-            listOf("data", "rt_d_aes128_ctr_bad_iv", "string", "AES-128-CTR32BE: iv must be 16 bytes\n"),
-            listOf(
-                "data",
-                "rt_d_aead_too_long",
-                "string",
-                "AEAD: plaintext exceeds the per-nonce length limit\n"
-            ),
-            listOf(
+        run {
+            val da0 = Pair(listOf("data", "rt_d_aead_hw_flags", "raw", listOf(0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L)), null)
+            val ds1 = "rt_d_aead_no_hw\tALIEN_NO_HW_AEAD|rt_d_a64_sha2\tALIEN_A64_SHA2|"
+            val da1 = xaAirRtParseStrDataRev(ds1, 0L, ds1.length, da0)
+            val da2 = Pair(listOf("data", "rt_d_sha_hw_probed", "raw", listOf(0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L)), da1)
+            val ds3 = "rt_d_aead_bad_key\tAEAD: invalid key length\n|rt_d_aead_bad_nonce\tAEAD: invalid nonce length\n|rt_d_aead_bad_blk\tAES-128-ECB: block must be 16 bytes\n|rt_d_aes256_ecb_bad_key\tAES-256-ECB: key must be 32 bytes\n|rt_d_aes256_ecb_bad_blk\tAES-256-ECB: block must be 16 bytes\n|rt_d_aes128_dec_bad_key\tAES-128-ECB-decrypt: key must be 16 bytes\n|rt_d_aes128_dec_bad_blk\tAES-128-ECB-decrypt: block must be 16 bytes\n|rt_d_aes256_dec_bad_key\tAES-256-ECB-decrypt: key must be 32 bytes\n|rt_d_aes256_dec_bad_blk\tAES-256-ECB-decrypt: block must be 16 bytes\n|rt_d_aes128_cbc_bad_key\tAES-128-CBC-MAC: key must be 16 bytes\n|rt_d_aes128_cbc_bad_iv\tAES-128-CBC-MAC: iv must be 16 bytes\n|rt_d_aes128_cbc_bad_blks\tAES-128-CBC-MAC: blocks length must be a multiple of 16 bytes\n|rt_d_aes128_ctr_bad_key\tAES-128-CTR32BE: key must be 16 bytes\n|rt_d_aes128_ctr_bad_iv\tAES-128-CTR32BE: iv must be 16 bytes\n|rt_d_aead_too_long\tAEAD: plaintext exceeds the per-nonce length limit\n|"
+            val __th_1 = da2
+            val __th_2 = xaAirRtParseStrDataRev(ds3, 0L, ds3.length, __th_1)
+            val __th_3 = Pair(listOf(
                 "data",
                 "rt_d_aes_rcon",
                 "raw",
                 listOf(1L, 2L, 4L, 8L, 16L, 32L, 64L, 128L, 27L, 54L, 0L, 0L, 0L, 0L, 0L, 0L)
-            )
-        ),
+            ), __th_2)
+            reverse(__th_3)
+        },
         null,
         visited,
         null,
@@ -1985,39 +1921,17 @@ private fun xaCompRtLiveW1dSubs(visited: Any?, acc: Any?, em: Any?): Any? {
 private fun xaCompRtLiveW1d(visited: Any?, acc: Any?, em: Any?): Any? {
     val s0 = xaCompRtLiveW1dRaws(visited, acc, em)
     val s1 = xaCompRtLiveFromForms(
-        listOf(
-            listOf("data", "rt_d_msg_not_map", "string", "Expected map\n"),
-            listOf("data", "rt_d_msg_not_slice", "string", "Expected slice\n"),
-            listOf("data", "rt_d_msg_depth", "string", "Maximum recursion depth exceeded\n"),
-            listOf(
-                "data",
-                "rt_d_msg_i32_rng",
-                "string",
-                "i32 element out of range (expected -2147483648..2147483647)\n"
-            ),
-            listOf("data", "rt_d_msg_u8_rng", "string", "u8 element out of range (expected 0..255)\n"),
-            listOf("data", "rt_d_msg_f32add_len", "string", "f32-vec-add length mismatch\n"),
-            listOf("data", "rt_d_msg_i32add_len", "string", "i32-vec-add length mismatch\n"),
-            listOf("data", "rt_d_msg_nul", "string", "Path contains interior NUL byte\n"),
-            listOf("data", "rt_d_msg_map_odd", "string", "map expects even number of key/value arguments\n"),
-            listOf("data", "rt_d_fmt_map_pfx", "string", "#<map:"),
-            listOf("data", "rt_d_fmt_pid_pfx", "string", "#<pid:"),
-            listOf("data", "rt_d_fmt_fut", "string", "#<future>"),
-            listOf("data", "rt_d_fmt_f64v_pfx", "string", "#<f64-vec:"),
-            listOf("data", "rt_d_fmt_i64v_pfx", "string", "#<i64-vec:"),
-            listOf("data", "rt_d_fmt_f32v_pfx", "string", "#<f32-vec:"),
-            listOf("data", "rt_d_fmt_i32v_pfx", "string", "#<i32-vec:"),
-            listOf("data", "rt_d_fmt_u8v_pfx", "string", "#<u8-vec:"),
-            listOf("data", "rt_d_ef_strbuf", "string", "strbuf: expected builder, got "),
-            listOf("data", "rt_d_fmt_gt", "string", ">"),
-            listOf("data", "rt_d_fmt_squote", "string", "'"),
-            listOf("data", "rt_d_fmt_dotch", "string", "."),
-            listOf("data", "rt_d_fmt_bar", "string", "|"),
-            listOf("data", "rt_d_fmt_esc_nl", "string", "\\n"),
-            listOf("data", "rt_d_fmt_esc_tab", "string", "\\t"),
-            listOf("data", "rt_d_fmt_esc_cr", "string", "\\r"),
-            listOf("data", "rt_d_w1d_io", "string", "File I/O error\n")
-        ),
+        run {
+            val ds0 = "rt_d_msg_not_map\tExpected map\n|rt_d_msg_not_slice\tExpected slice\n|rt_d_msg_depth\tMaximum recursion depth exceeded\n|rt_d_msg_i32_rng\ti32 element out of range (expected -2147483648..2147483647)\n|rt_d_msg_u8_rng\tu8 element out of range (expected 0..255)\n|rt_d_msg_f32add_len\tf32-vec-add length mismatch\n|rt_d_msg_i32add_len\ti32-vec-add length mismatch\n|rt_d_msg_nul\tPath contains interior NUL byte\n|rt_d_msg_map_odd\tmap expects even number of key/value arguments\n|rt_d_fmt_map_pfx\t#<map:|rt_d_fmt_pid_pfx\t#<pid:|rt_d_fmt_fut\t#<future>|rt_d_fmt_f64v_pfx\t#<f64-vec:|rt_d_fmt_i64v_pfx\t#<i64-vec:|rt_d_fmt_f32v_pfx\t#<f32-vec:|rt_d_fmt_i32v_pfx\t#<i32-vec:|rt_d_fmt_u8v_pfx\t#<u8-vec:|rt_d_ef_strbuf\tstrbuf: expected builder, got |rt_d_fmt_gt\t>|rt_d_fmt_squote\t'|rt_d_fmt_dotch\t.|"
+            val da0 = xaAirRtParseStrDataRev(ds0, 0L, ds0.length, null)
+            val da1 = Pair(listOf("data", "rt_d_fmt_bar", "string", "|"), da0)
+            val ds2 = "rt_d_fmt_esc_nl\t\\n|"
+            val da2 = xaAirRtParseStrDataRev(ds2, 0L, ds2.length, da1)
+            val da3 = Pair(listOf("data", "rt_d_fmt_esc_tab", "string", "\\t"), da2)
+            val ds4 = "rt_d_fmt_esc_cr\t\\r|rt_d_w1d_io\tFile I/O error\n|"
+            val da4 = xaAirRtParseStrDataRev(ds4, 0L, ds4.length, da3)
+            reverse(da4)
+        },
         null,
         visited,
         null,

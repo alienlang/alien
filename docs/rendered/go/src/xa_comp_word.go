@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 196 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 197 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2463,6 +2463,17 @@ func xaAirH2lWordEmitB2f(xOp any, kf any, dst any, facts any, attrs any, st any)
 		fvr := xaAirH2lFreshVal(st5)
 		st6 := xaAirH2lOpenBlk(jblk, []any{[]any{alHead(fvr), "f64", nil}}, nil, alTail(fvr))
 		return alTail(xaAirH2lBoxF64To(alHead(fvr), dst, facts, attrs, st6))
+	}
+}
+
+// Exact signed 64-bit pattern `(t . i64)` for a constant canonical `[0, 2^64 - 1]` operand of `bits->f64`, else nil.
+func xaWordB2fConstBits(xOp any, origX any, valtbl any, blocks any, dkmap any) any {
+	if alTruthy(xaWordU64ConstCanon(xOp, valtbl, blocks, dkmap)) {
+		return xaWordU64ConstI64(xOp, valtbl, blocks, dkmap)
+	} else if ((!(alEq(origX, xOp))) && alTruthy(xaWordU64ConstCanon(origX, valtbl, blocks, dkmap))) {
+		return xaWordU64ConstI64(origX, valtbl, blocks, dkmap)
+	} else {
+		return nil
 	}
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 117 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 118 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2364,17 +2364,20 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
-/// Closed-world static-ELF aliases for minimal programs with no arenas, vectors, or file writes.
-// local
-[[nodiscard]] AlVal xa_air_rt_cli_min_elf_alts() {
+/// Closed-world static-ELF aliases for programs with no reachable with-arena entry or parallel tasks.
+[[nodiscard]] AlVal xa_air_rt_no_arena_elf_alts() {
   return sexp(
     al_cons("rt_arena_unwind_to", "rt_pal_futex_table_destroy"),
     al_cons("rt_arena_unwind_to_depth", "rt_pal_futex_table_destroy"),
     al_cons("rt_w1s_sync_arenas", "rt_pal_futex_table_destroy"),
-    al_cons("rt_w1s_arena_grow", "rt_pal_futex_table_init"),
-    al_cons("rt_b_vec", "rt_pal_futex_table_init"),
-    al_cons("rt_w1s_file_str_storage", "rt_pal_futex_table_init")
+    al_cons("rt_w1s_arena_grow", "rt_pal_futex_table_init")
   );
+}
+
+/// Closed-world static-ELF aliases for minimal programs with no arenas, vectors, or file writes.
+// local
+[[nodiscard]] AlVal xa_air_rt_cli_min_elf_alts() {
+  return al_cons(al_cons("rt_b_vec", "rt_pal_futex_table_init"), al_cons(al_cons("rt_w1s_file_str_storage", "rt_pal_futex_table_init"), xa_air_rt_no_arena_elf_alts()));
 }
 
 /// Closed-world static-ELF subtype and pool-kind aliases, each family bound to its own exclusive 3-6 B target.

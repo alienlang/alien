@@ -5734,6 +5734,7 @@ xa_be_wasm_eb_names() ->
         "rt_w1s_gc_scan_major_loop",
         "rt_w1s_gc_scan_minor_loop",
         "rt_w1s_arena_evac_val",
+        "rt_w1s_arena_evac_nur",
         "rt_w1s_evac_slots",
         "rt_w1s_remset_ptr_obj_p",
         "rt_w1s_gc_scan_obj_2gen",

@@ -2319,71 +2319,14 @@ fun xaBeWasmFidx(nm: Any?, mc: Any?): Any? {
 
 // Hot-offset 64-bit load helper specs (single i64 base arg -> i64) for common Alien object/struct offsets.
 fun xaBeWasmLd64Specs(): Any? {
-    return listOf(
-        listOf("__wasm_ld64", listOf("i64"), listOf("i64"), listOf(126L), listOf(126L)),
-        listOf("__wasm_ld64_o", listOf("i64", "i64"), listOf("i64"), listOf(126L, 126L), listOf(126L)),
-        listOf("__wasm_ld64_m5", listOf("i64"), listOf("i64"), listOf(126L), listOf(126L)),
-        listOf("__wasm_ld64_3", listOf("i64"), listOf("i64"), listOf(126L), listOf(126L)),
-        listOf("__wasm_ld64_6", listOf("i64"), listOf("i64"), listOf(126L), listOf(126L)),
-        listOf("__wasm_ld64_7", listOf("i64"), listOf("i64"), listOf(126L), listOf(126L)),
-        listOf("__wasm_ld64_8", listOf("i64"), listOf("i64"), listOf(126L), listOf(126L)),
-        listOf("__wasm_ld64_11", listOf("i64"), listOf("i64"), listOf(126L), listOf(126L)),
-        listOf("__wasm_ld64_14", listOf("i64"), listOf("i64"), listOf(126L), listOf(126L)),
-        listOf("__wasm_ld64_15", listOf("i64"), listOf("i64"), listOf(126L), listOf(126L)),
-        listOf("__wasm_ld64_16", listOf("i64"), listOf("i64"), listOf(126L), listOf(126L)),
-        listOf("__wasm_ld64_19", listOf("i64"), listOf("i64"), listOf(126L), listOf(126L)),
-        listOf("__wasm_ld64_24", listOf("i64"), listOf("i64"), listOf(126L), listOf(126L)),
-        listOf("__wasm_ld64_27", listOf("i64"), listOf("i64"), listOf(126L), listOf(126L)),
-        listOf("__wasm_ld8", listOf("i64"), listOf("i64"), listOf(126L), listOf(126L)),
-        listOf("__wasm_ld8_o", listOf("i64", "i64"), listOf("i64"), listOf(126L, 126L), listOf(126L)),
-        listOf("__wasm_st8", listOf("i64", "i64"), null, listOf(126L, 126L), null),
-        listOf("__wasm_st8_o", listOf("i64", "i64", "i64"), null, listOf(126L, 126L, 126L), null)
-    )
+    return xaBeWasmParseStubsStr("__wasm_ld64:6:6 __wasm_ld64_o:66:6 __wasm_ld64_m5:6:6 __wasm_ld64_3:6:6 __wasm_ld64_6:6:6 __wasm_ld64_7:6:6 __wasm_ld64_8:6:6 __wasm_ld64_11:6:6 __wasm_ld64_14:6:6 __wasm_ld64_15:6:6 __wasm_ld64_16:6:6 __wasm_ld64_19:6:6 __wasm_ld64_24:6:6 __wasm_ld64_27:6:6 __wasm_ld8:6:6 __wasm_ld8_o:66:6 __wasm_st8:66:- __wasm_st8_o:666:- ")
 }
 
 // Outlined bounds-checked store, address-check, shadow-frame, and bump-alloc helper specs (placed at low indices < 128).
 fun xaBeWasmCompactSpecs(): Any? {
     return xaAppendFast(
-        xaBeWasmLd64Specs(),
-        xaAppendFast(
-            xaBeWasmDietStubSpecs(),
-            listOf(
-                listOf("__wasm_st64", listOf("i64", "i64"), null, listOf(126L, 126L), null),
-                listOf("__wasm_st64_o", listOf("i64", "i64", "i64"), null, listOf(126L, 126L, 126L), null),
-                listOf("__wasm_st64_8", listOf("i64", "i64"), null, listOf(126L, 126L), null),
-                listOf("__wasm_st64_16", listOf("i64", "i64"), null, listOf(126L, 126L), null),
-                listOf("__wasm_st64_24", listOf("i64", "i64"), null, listOf(126L, 126L), null),
-                listOf("__wasm_st64_32", listOf("i64", "i64"), null, listOf(126L, 126L), null),
-                listOf("__wasm_chk1", listOf("i64"), listOf("i32"), listOf(126L), listOf(127L)),
-                listOf("__wasm_chk2", listOf("i64"), listOf("i32"), listOf(126L), listOf(127L)),
-                listOf("__wasm_chk4", listOf("i64"), listOf("i32"), listOf(126L), listOf(127L)),
-                listOf("__wasm_chk8", listOf("i64"), listOf("i32"), listOf(126L), listOf(127L)),
-                listOf("__wasm_chk16", listOf("i64"), listOf("i32"), listOf(126L), listOf(127L)),
-                listOf(
-                    "__wasm_chk16_off",
-                    listOf("i64", "i64"),
-                    listOf("i32"),
-                    listOf(126L, 126L),
-                    listOf(127L)
-                ),
-                listOf("__wasm_pro", listOf("i32", "i32"), listOf("i32"), listOf(127L, 127L), listOf(127L)),
-                listOf("__wasm_pro_ng", listOf("i32", "i32"), listOf("i32"), listOf(127L, 127L), listOf(127L)),
-                listOf("__wasm_pro_v", listOf("i32", "i32"), null, listOf(127L, 127L), null),
-                listOf("__wasm_pro_v_ng", listOf("i32", "i32"), null, listOf(127L, 127L), null),
-                listOf("__wasm_pro0", null, null, null, null),
-                listOf("__wasm_pro0_ng", null, null, null, null),
-                listOf("__wasm_epi", null, null, null, null),
-                listOf("__wasm_epi1", null, null, null, null),
-                listOf("__wasm_try_alloc", listOf("i64"), listOf("i64"), listOf(126L), listOf(126L)),
-                listOf(
-                    "__wasm_alloc_hdr",
-                    listOf("i64", "i64"),
-                    listOf("i64"),
-                    listOf(126L, 126L),
-                    listOf(126L)
-                )
-            )
-        )
+        xaAppendFast(xaBeWasmLd64Specs(), xaBeWasmDietStubSpecs()),
+        xaBeWasmParseStubsStr("__wasm_st64:66:- __wasm_st64_o:666:- __wasm_st64_8:66:- __wasm_st64_16:66:- __wasm_st64_24:66:- __wasm_st64_32:66:- __wasm_chk1:6:3 __wasm_chk2:6:3 __wasm_chk4:6:3 __wasm_chk8:6:3 __wasm_chk16:6:3 __wasm_chk16_off:66:3 __wasm_pro:33:3 __wasm_pro_ng:33:3 __wasm_pro_v:33:- __wasm_pro_v_ng:33:- __wasm_pro0:-:- __wasm_pro0_ng:-:- __wasm_epi:-:- __wasm_epi1:-:- __wasm_try_alloc:6:6 __wasm_alloc_hdr:66:6 ")
     )
 }
 
@@ -2391,79 +2334,7 @@ fun xaBeWasmCompactSpecs(): Any? {
 fun xaBeWasmStubSpecs(): Any? {
     return xaAppendFast(
         xaBeWasmCompactSpecs(),
-        listOf(
-            listOf("rt_gc_entry", null, null, null, null),
-            listOf(
-                "rt_call_clo",
-                listOf("val", "i64", "ptr"),
-                listOf("val"),
-                listOf(126L, 126L, 126L),
-                listOf(126L)
-            ),
-            listOf("rt_call_clo_vec", listOf("val", "val"), listOf("val"), listOf(126L, 126L), listOf(126L)),
-            listOf(
-                "rt_sha256_blocks_shani",
-                listOf("i64", "i64", "i64"),
-                null,
-                listOf(126L, 126L, 126L),
-                null
-            ),
-            listOf(
-                "rt_crc32c_hw",
-                listOf("i64", "i64", "i64"),
-                listOf("i64"),
-                listOf(126L, 126L, 126L),
-                listOf(126L)
-            ),
-            listOf("rt_wasm_memory_size", null, listOf("i64"), null, listOf(126L)),
-            listOf("rt_wasm_memory_grow", listOf("i64"), listOf("i64"), listOf(126L), listOf(126L)),
-            listOf(
-                "rt_wasm_host_write",
-                listOf("i64", "i64", "i64"),
-                listOf("i64"),
-                listOf(126L, 126L, 126L),
-                listOf(126L)
-            ),
-            listOf(
-                "rt_wasm_host_read",
-                listOf("i64", "i64", "i64"),
-                listOf("i64"),
-                listOf(126L, 126L, 126L),
-                listOf(126L)
-            ),
-            listOf("rt_wasm_host_exit", listOf("i64"), null, listOf(126L), null),
-            listOf("rt_wasm_clock_ns", listOf("i64"), listOf("i64"), listOf(126L), listOf(126L)),
-            listOf("rt_wasm_wall_ns", null, listOf("i64"), null, listOf(126L)),
-            listOf("rt_sb_longjmp", listOf("i64"), null, listOf(126L), null),
-            listOf(
-                "rt_jit_invoke_tramp",
-                listOf("i64", "i64", "i64", "i64", "i64", "i64", "i64"),
-                listOf("val"),
-                listOf(126L, 126L, 126L, 126L, 126L, 126L, 126L),
-                listOf(126L)
-            ),
-            listOf(
-                "rt_clone_thread",
-                listOf("i64", "i64", "i64", "i64"),
-                listOf("i64"),
-                listOf(126L, 126L, 126L, 126L),
-                listOf(126L)
-            ),
-            listOf("rt_lib_run_init_on_tc", listOf("i64"), listOf("i64"), listOf(126L), listOf(126L)),
-            listOf("rt_wasm_oob_trap", null, null, null, null),
-            listOf("rt_wasm_stack_trap", null, null, null, null),
-            listOf("rt_wasm_reset_state", null, null, null, null),
-            listOf(
-                "rt_wasm_restore_state",
-                listOf("i64", "i64", "i64", "i64", "i64", "i64"),
-                null,
-                listOf(126L, 126L, 126L, 126L, 126L, 126L),
-                null
-            ),
-            listOf("rt_wasm_host_return", null, null, null, null),
-            listOf("rt_wasm_sync_memlim", null, null, null, null),
-            listOf("rt_wasm_leaf_cold", listOf("i32"), null, listOf(127L), null)
-        )
+        xaBeWasmParseStubsStr("rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- ")
     )
 }
 

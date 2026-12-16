@@ -598,32 +598,49 @@ pub fn xa_be_a64_emit_fcmp_flags(args: Val, valtbl: Val, loc_map: Val, vmap: Val
 
 /// Map IEEE-754 float predicates representable by a single ARMv8 condition code after `fcmp-d` (all except `ueq`/`one`).
 pub fn xa_be_a64_fcmp_single_cc(pred: Val) -> Val {
-    if ((pred == "oeq") || (pred == "eq")) {
-        "eq"
-    } else if ((pred == "une") || (pred == "ne")) {
-        "ne"
-    } else if ((pred == "olt") || (pred == "lt")) {
-        "mi"
-    } else if ((pred == "ole") || (pred == "le")) {
-        "ls"
-    } else if ((pred == "ogt") || (pred == "gt")) {
-        "gt"
-    } else if ((pred == "oge") || (pred == "ge")) {
-        "ge"
-    } else if (pred == "ult") {
-        "lt"
-    } else if (pred == "ule") {
-        "le"
-    } else if (pred == "ugt") {
-        "hi"
-    } else if (pred == "uge") {
-        "pl"
-    } else if (pred == "ord") {
-        "vc"
-    } else if (pred == "uno") {
-        "vs"
-    } else {
-        None
+    match xa_kv_uint(
+    pred,
+    " oeq:0 eq:0 une:1 ne:1 olt:2 lt:2 ole:3 le:3 ogt:4 gt:4 oge:5 ge:5 ult:6 ule:7 ugt:8 uge:9 ord:10 uno:11 "
+) {
+        0 => {
+            "eq"
+        }
+        1 => {
+            "ne"
+        }
+        2 => {
+            "mi"
+        }
+        3 => {
+            "ls"
+        }
+        4 => {
+            "gt"
+        }
+        5 => {
+            "ge"
+        }
+        6 => {
+            "lt"
+        }
+        7 => {
+            "le"
+        }
+        8 => {
+            "hi"
+        }
+        9 => {
+            "pl"
+        }
+        10 => {
+            "vc"
+        }
+        11 => {
+            "vs"
+        }
+        _ => {
+            None
+        }
     }
 }
 

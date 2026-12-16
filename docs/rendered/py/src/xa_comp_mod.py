@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 164 fns, 0 structs | 5 effectful]
+# [Alien pure view (python) | 166 fns, 0 structs | 5 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1560,31 +1560,80 @@ def xa_air_pool_qwords_find(words, bucket):
     else:
         return xa_air_pool_qwords_find(words, tail(bucket))
 
-# Pool large backend-generated numeric constants, leaving addresses, strings, boxed data and mutable globals alone.
-# Both native backends emit an align8/xb*_dr_ label/qword run for an address of an immutable raw data literal.
+# True when `s` consists solely of ASCII digits from index `i` through `n - 1`.
+# local
+def xa_air_pool_digits_p(s, i, n):
+    if (i >= n):
+        return True
+    else:
+        c = al_at(s, i)
+        return ((xa_air_pool_digits_p(s, al_wrap((i + 1)), n) if (c <= 57) else None) if (c >= 48) else None)
+
+# True when `nm` ends with `<pfx><digits>` for an immutable backend FP/SIMD pool label.
+# local
+def xa_air_pool_fp_pfx_p(nm, pfx):
+    p = string_find(nm, pfx, 0)
+    st = al_wrap((p + al_len(pfx)))
+    n = al_len(nm)
+    return ((xa_air_pool_digits_p(nm, st, n) if (st < n) else None) if (p >= 0) else None)
+
+# Pool immutable backend-generated numeric constants (large `xb*_dr_` tables and 1..2-qword FP/SIMD pool slots),
+# leaving addresses, strings, boxed data and mutable globals alone.
 def xa_air_pool_raw_data_loop(xs, table, aliases, acc):
     if (xs is None):
         return cons(aliases, acc)
     else:
         f = head(xs)
         lab = head(tail(xs))
-        nm = (head(tail(lab)) if al_eq(head(lab), 0) else None)
+        nm = (head(tail(lab)) if (pairp(lab) and al_eq(head(lab), 0)) else None)
         body = tail(tail(xs))
-        if (al_eq(head(f), 50) and
-            stringp(nm) and
-            (al_truthy(string_eq_at(nm, 0, "xbx_dr_")) or al_truthy(string_eq_at(nm, 0, "xba_dr_"))) and
-            al_eq(caar(body), 46)):
+        fp_p = (
+            (
+                al_or(
+                    xa_air_pool_fp_pfx_p(nm, "xbx_dfk_"),
+                    lambda: al_or(xa_air_pool_fp_pfx_p(nm, "xba_dfk_"), lambda: xa_air_pool_fp_pfx_p(nm, "xbx_vb16_"))
+                )
+                if stringp(nm)
+                else None
+            )
+            if al_eq(head(f), 50)
+            else None
+        )
+        dr_p = (
+            (
+                (
+                    al_or(string_eq_at(nm, 0, "xbx_dr_"), lambda: string_eq_at(nm, 0, "xba_dr_"))
+                    if (not al_truthy(fp_p))
+                    else None
+                )
+                if stringp(nm)
+                else None
+            )
+            if al_eq(head(f), 50)
+            else None
+        )
+        if ((al_truthy(fp_p) or al_truthy(dr_p)) and pairp(body) and al_eq(caar(body), 46)):
             run = xa_air_pool_qwords(body, None)
             words = head(run)
+            nw = xa_list_len(words)
             rest = tail(run)
             acc1 = cons(lab, cons(f, acc))
-            if ((xa_list_len(words) >= 16) and
+            if (al_truthy(((al_bool((nw >= 1)) and al_bool((nw <= 2))) if al_truthy(fp_p) else al_bool((nw >= 16)))) and
                 ((rest is None) or al_eq(caar(rest), 50) or al_eq(caar(rest), 0))):
+                ro_p = (
+                    al_or(
+                        string_eq_at(nm, 0, "xbx_dfk_"),
+                        lambda: al_or(string_eq_at(nm, 0, "xba_dfk_"), lambda: string_eq_at(nm, 0, "xbx_vb16_"))
+                    )
+                    if al_truthy(fp_p)
+                    else None
+                )
+                wkey = (cons((1 if al_truthy(ro_p) else 2), words) if al_truthy(fp_p) else words)
                 key = head(tail(head(body)))
                 bucket = table.get(key)
-                canon = xa_air_pool_qwords_find(words, bucket)
+                canon = xa_air_pool_qwords_find(wkey, bucket)
                 if (canon is None):
-                    return xa_air_pool_raw_data_loop(rest, map_put(table, key, cons(cons(words, nm), bucket)), aliases, xa_x64_compact_tc_prefix(body, rest, acc1))
+                    return xa_air_pool_raw_data_loop(rest, map_put(table, key, cons(cons(wkey, nm), bucket)), aliases, xa_x64_compact_tc_prefix(body, rest, acc1))
                 else:
                     return xa_air_pool_raw_data_loop(rest, table, map_put(aliases, canon, cons(lab, aliases.get(canon))), cons(f, acc))
             else:

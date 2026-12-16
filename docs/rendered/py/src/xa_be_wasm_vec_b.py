@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 125 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 127 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -445,14 +445,25 @@ def xa_be_wasm_stub_tys(s, i: int, end: int, syms, bytes):
         return cons(reverse(syms), reverse(bytes))
     else:
         c = al_at(s, i)
-        if al_num_eq(c, 45):
-            return cons(None, None)
-        elif al_num_eq(c, 51):
+        if al_num_eq(c, 51):
             return xa_be_wasm_stub_tys(s, al_wrap((i + 1)), end, cons("i32", syms), cons(127, bytes))
         elif al_num_eq(c, 54):
             return xa_be_wasm_stub_tys(s, al_wrap((i + 1)), end, cons("i64", syms), cons(126, bytes))
-        else:
+        elif al_num_eq(c, 102):
             return xa_be_wasm_stub_tys(s, al_wrap((i + 1)), end, cons("f64", syms), cons(124, bytes))
+        elif al_num_eq(c, 118):
+            return xa_be_wasm_stub_tys(s, al_wrap((i + 1)), end, cons("val", syms), cons(126, bytes))
+        elif al_num_eq(c, 112):
+            return xa_be_wasm_stub_tys(s, al_wrap((i + 1)), end, cons("ptr", syms), cons(126, bytes))
+        else:
+            return None
+
+# local
+def xa_be_wasm_stub_fld(s, lo: int, hi: int):
+    if (al_num_eq(al_wrap((hi - lo)), 1) and al_num_eq(al_at(s, lo), 45)):
+        return cons(None, None)
+    else:
+        return xa_be_wasm_stub_tys(s, lo, hi, None, None)
 
 # local
 def xa_be_wasm_parse_stubs(s, i: int, n: int, acc):
@@ -462,10 +473,19 @@ def xa_be_wasm_parse_stubs(s, i: int, n: int, acc):
         sp = string_find(s, " ", i)
         end = (n if (sp < 0) else sp)
         c1 = string_find(s, ":", i)
-        c2 = string_find(s, ":", al_wrap((c1 + 1)))
-        ps = xa_be_wasm_stub_tys(s, al_wrap((c1 + 1)), c2, None, None)
-        rs = xa_be_wasm_stub_tys(s, al_wrap((c2 + 1)), end, None, None)
-        return xa_be_wasm_parse_stubs(s, al_wrap((end + 1)), n, cons([al_sub(s, i, c1), head(ps), head(rs), tail(ps), tail(rs)], acc))
+        c2 = (string_find(s, ":", al_wrap((c1 + 1))) if ((c1 > i) and (c1 < end)) else -1)
+        if ((c2 > al_wrap((c1 + 1))) and (al_wrap((c2 + 1)) < end)):
+            ps = xa_be_wasm_stub_fld(s, al_wrap((c1 + 1)), c2)
+            rs = xa_be_wasm_stub_fld(s, al_wrap((c2 + 1)), end)
+            if (al_truthy(ps) and al_truthy(rs)):
+                return xa_be_wasm_parse_stubs(s, al_wrap((end + 1)), n, cons([al_sub(s, i, c1), head(ps), head(rs), tail(ps), tail(rs)], acc))
+            else:
+                return xa_be_wasm_parse_stubs(s, al_wrap((end + 1)), n, acc)
+        else:
+            return xa_be_wasm_parse_stubs(s, al_wrap((end + 1)), n, acc)
+
+def xa_be_wasm_parse_stubs_str(s):
+    return xa_be_wasm_parse_stubs(s, 0, al_len(s), None)
 
 def xa_be_wasm_diet_stub_specs():
     s = "__wasm_pro_nat:3:- __wasm_pro_nat_ng:3:- __wasm_epi_ssp:3:- __wasm_pro_ssp384:-:- __wasm_pro_ssp384_ng:-:- __wasm_epi_ssp384:-:- __wasm_ld32:6:6 __wasm_ld32_o:66:6 __wasm_st32:66:- __wasm_st32_o:666:- __wasm_ld64_x8:666:6 __wasm_st64_x8:6666:- __wasm_ld64_x8_11:66:6 __wasm_st64_x8_11:666:- __wasm_ld32_x4:666:6 __wasm_st32_x4:6666:- __wasm_ld32_x4_11:66:6 __wasm_st32_x4_11:666:- __wasm_ld8u:6:6 __wasm_ld8u_o:66:6 __wasm_ld8_x1_14:66:6 __wasm_ld8u_x1_14:66:6 __wasm_ld8_x1_11:66:6 __wasm_ld8u_x1_11:66:6 __wasm_st8_x1_11:666:- __wasm_st8_x1_19:666:- __wasm_tag1_ne:6:3 __wasm_tag1_eq:6:3 __wasm_tag5_ne:6:3 __wasm_tag5_eq:6:3 __wasm_tag2_ne:6:3 __wasm_tag2_eq:6:3 __wasm_vec_wr:6:6 __wasm_shl3_ovf:6:36 __wasm_shl3_ok:6:36 __wasm_sdiv:66:6 __wasm_udiv:66:6 __wasm_srem:66:6 __wasm_urem:66:6 __wasm_f64_to_i64:f:6 __wasm_memcpy:666:- __wasm_memset:636:- __wasm_chk32:6:3 __wasm_chk32_off:66:3 rt_wasm_qs_unpack:333333:- __wasm_r0:-:6 __wasm_r1:-:6 __wasm_r2:-:6 __wasm_r3:-:6 __wasm_r4:-:6 __wasm_r5:-:6 __wasm_r6:-:6 __wasm_r7:-:6 __wasm_r8:-:6 __wasm_r9:-:6 __wasm_r10:-:6 __wasm_r11:-:6 __wasm_r12:-:6 __wasm_r13:-:6 __wasm_r14:-:6 __wasm_r15:-:6 __wasm_w0:6:- __wasm_w1:6:- __wasm_w2:6:- __wasm_w3:6:- __wasm_w4:6:- __wasm_w5:6:- __wasm_w6:6:- __wasm_w7:6:- __wasm_w8:6:- __wasm_w9:6:- __wasm_w10:6:- __wasm_w11:6:- __wasm_w12:6:- __wasm_w13:6:- __wasm_w14:6:- __wasm_w15:6:- __wasm_r01:-:66 __wasm_r012:-:666 __wasm_r23:-:66 __wasm_w01:66:- __wasm_w012:666:- __wasm_w23:66:- "

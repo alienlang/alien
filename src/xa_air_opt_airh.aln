@@ -2022,7 +2022,7 @@
 ;; Tailcall-aware RPO clone used by the fast-path / cold-slow-path AIR-H inliner: identical to
 ;; `xa-air-opt-h-inline-clone-blks-rpo` but threads `callee-frets` through `xa-air-opt-h-inline-clone-term-tc`
 ;; so block-ending `tailcall` / `tailcall.u` terminators are lowered into `(call g ...)` + `(jump post-bname ...)`.
-(def xa-air-opt-h-inline-clone-blks-rpo-tc (crpo cblocks bname-map post-bname call-src callee-frets mv-exact-p
+(def xa-air-opt-h-inline-clone-blks-rpo-tc (crpo cblocks bname-map post-bname call-src callee-frets mv-exact-p cold-tc-p
                                             used-names cur-vt cnt inl-subst next-bid extra-blks-m)
   (if (null crpo)
     (list used-names cur-vt cnt inl-subst next-bid extra-blks-m)
@@ -2045,10 +2045,13 @@
            (cnt2 (nth 4 tr))
            (ninsts (xa-air-list-to-vec
                      (reverse (if (null tc-extra) (nth 4 cl)
-                                (cons (car tc-extra) (nth 4 cl)))))))
-      (xa-air-opt-h-inline-clone-blks-rpo-tc (cdr crpo) cblocks bname-map post-bname call-src callee-frets mv-exact-p
+                                (cons (car tc-extra) (nth 4 cl))))))
+           (battrs0 (xa-air-blk-attrs cblk))
+           (battrs (if (and cold-tc-p (not (null tc-extra)) (not (fx= cb 0)) (not (xa-air-v-has-attr-p battrs0 "cold")))
+                     (cons "cold" battrs0) battrs0)))
+      (xa-air-opt-h-inline-clone-blks-rpo-tc (cdr crpo) cblocks bname-map post-bname call-src callee-frets mv-exact-p cold-tc-p
         u2 vt2 cnt2 (nth 3 cl) (fx+ next-bid 1)
-        (put extra-blks-m next-bid (xa-air-mk-blk next-bid new-bn nbparams ninsts nterm (xa-air-blk-attrs cblk)))))))
+        (put extra-blks-m next-bid (xa-air-mk-blk next-bid new-bn nbparams ninsts nterm battrs))))))
 
 ;; Operand is provably "fix"-tagged: fixnum-fitting `imm-i`, or SSA `var` whose valtbl facts carry "fix".
 (def xa-air-opt-h-op-proven-fix-p (opnd valtbl)
@@ -2282,6 +2285,8 @@
                            (xa-air-fn-rets callee)
                            (and (not (null (xa-air-v-get-attr (xa-air-inst-attrs ins) "mv-exact")))
                                 (fx= (xa-list-len dsts) (xa-list-len (xa-air-fn-rets callee))))
+                           (let ((fr (xa-air-fn-rets callee)))
+                             (and (pairp fr) (null (cdr fr)) (equal (str (car fr)) "f64")))
                            u1 vt1 cnt1 inl-sub1 next-bid ex1))
                     (u2 (nth 0 clb))
                     (vt2 (nth 1 clb))

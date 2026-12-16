@@ -509,103 +509,10 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 /// Fast-path predicate for common pure/read-only AIR-H and AIR-L ops that never act as GVN memory/GC barriers
 /// when carrying no attribute overrides, dispatching by 1st and 3rd character to avoid xa-air-op-info scans.
 [[nodiscard]] AlVal xa_air_opt_gvn_nonbarrier_fast_p(auto op) {
-  if (al_len(op) < int64_t{3}) {
-    return nullptr;
-  } else {
-    const auto c0 = al_at_c<0>(op);
-    const auto c2 = al_at_c<2>(op);
-    if (c0 == int64_t{104}) {
-      if (c2 == int64_t{99}) {
-        return (al_equal(op, "h.const") || al_equal(op, "h.car") || al_equal(op, "h.cdr"));
-      } else if (c2 == int64_t{101}) {
-        return al_equal(op, "h.eq");
-      } else if (c2 == int64_t{102}) {
-        return (al_equal(op, "h.fx.add") ||
-          al_equal(op, "h.fx.sub") ||
-          al_equal(op, "h.fx.mul") ||
-          al_equal(op, "h.fx.and") ||
-          al_equal(op, "h.fx.or") ||
-          al_equal(op, "h.fx.xor") ||
-          al_equal(op, "h.fx.shl") ||
-          al_equal(op, "h.fx.shr") ||
-          al_equal(op, "h.fx.eq") ||
-          al_equal(op, "h.fx.lt") ||
-          al_equal(op, "h.fx.gt") ||
-          al_equal(op, "h.fx.le") ||
-          al_equal(op, "h.fx.ge"));
-      } else if (c2 == int64_t{105}) {
-        return al_equal(op, "h.is");
-      } else if (c2 == int64_t{110}) {
-        return al_equal(op, "h.null?");
-      } else if (c2 == int64_t{114}) {
-        return al_equal(op, "h.refine");
-      } else if (c2 == int64_t{115}) {
-        return (al_equal(op, "h.str.len") || al_equal(op, "h.str.byte"));
-      } else if (c2 == int64_t{118}) {
-        return (al_equal(op, "h.vec.len") || al_equal(op, "h.vec.ref"));
-      } else {
-        return nullptr;
-      }
-    } else if (!(c0 == int64_t{108})) {
-      return nullptr;
-    } else if (c2 == int64_t{97}) {
-      return (al_equal(op, "l.add") || al_equal(op, "l.and") || al_equal(op, "l.add.ovf"));
-    } else if (c2 == int64_t{101}) {
-      return al_equal(op, "l.eq");
-    } else if (c2 == int64_t{102}) {
-      return (al_equal(op, "l.fix.word") ||
-        al_equal(op, "l.fadd") ||
-        al_equal(op, "l.fsub") ||
-        al_equal(op, "l.fmul") ||
-        al_equal(op, "l.fdiv") ||
-        al_equal(op, "l.fsqrt") ||
-        al_equal(op, "l.ffloor") ||
-        al_equal(op, "l.fceil") ||
-        al_equal(op, "l.ftrunc") ||
-        al_equal(op, "l.fma") ||
-        al_equal(op, "l.fmsub") ||
-        al_equal(op, "l.fcmp") ||
-        al_equal(op, "l.fmin") ||
-        al_equal(op, "l.fmax"));
-    } else if (c2 == int64_t{103}) {
-      return (al_equal(op, "l.gt") || al_equal(op, "l.ge"));
-    } else if (c2 == int64_t{108}) {
-      return (al_equal(op, "l.load") ||
-        al_equal(op, "l.loadx") ||
-        al_equal(op, "l.load.imm") ||
-        al_equal(op, "l.lt") ||
-        al_equal(op, "l.le"));
-    } else if (c2 == int64_t{109}) {
-      return (al_equal(op, "l.mul") || al_equal(op, "l.mul.ovf"));
-    } else if (c2 == int64_t{110}) {
-      return (al_equal(op, "l.ne") || al_equal(op, "l.neg") || al_equal(op, "l.not"));
-    } else if (c2 == int64_t{111}) {
-      return al_equal(op, "l.or");
-    } else if (c2 == int64_t{115}) {
-      return (al_equal(op, "l.sub") ||
-        al_equal(op, "l.sub.ovf") ||
-        al_equal(op, "l.shl") ||
-        al_equal(op, "l.shr") ||
-        al_equal(op, "l.sar") ||
-        al_equal(op, "l.select") ||
-        al_equal(op, "l.sext"));
-    } else if (c2 == int64_t{116}) {
-      return (al_equal(op, "l.tag") || al_equal(op, "l.tc.load"));
-    } else if (c2 == int64_t{117}) {
-      return (al_equal(op, "l.ult") ||
-        al_equal(op, "l.ule") ||
-        al_equal(op, "l.ugt") ||
-        al_equal(op, "l.uge"));
-    } else if (c2 == int64_t{118}) {
-      return al_equal(op, "l.val.bits");
-    } else if (c2 == int64_t{120}) {
-      return al_equal(op, "l.xor");
-    } else if (c2 == int64_t{122}) {
-      return al_equal(op, "l.zext");
-    } else {
-      return nullptr;
-    }
-  }
+  return xa_set_has(
+    op,
+    " h.const h.car h.cdr h.eq h.fx.add h.fx.sub h.fx.mul h.fx.and h.fx.or h.fx.xor h.fx.shl h.fx.shr h.fx.eq h.fx.lt h.fx.gt h.fx.le h.fx.ge h.is h.null? h.refine h.str.len h.str.byte h.vec.len h.vec.ref l.add l.and l.add.ovf l.eq l.fix.word l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc l.fma l.fmsub l.fcmp l.fmin l.fmax l.gt l.ge l.load l.loadx l.load.imm l.lt l.le l.mul l.mul.ovf l.ne l.neg l.not l.or l.sub l.sub.ovf l.shl l.shr l.sar l.select l.sext l.tag l.tc.load l.ult l.ule l.ugt l.uge l.val.bits l.xor l.zext "
+  );
 }
 
 /// Reuse is bounded by calls, allocation, mutation, synchronization and GC. In particular,
