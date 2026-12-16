@@ -3627,15 +3627,27 @@ pub fn xav_a64_xstr_pay_rem(c: i64) -> i64 {
     }
 }
 
-/// True when `v` is a spillable closure, `xba_dfk_*`, or bounded `xstr_*` marker for `4000+off` frame slots.
+/// True when `v` is a spillable closure, `xba_dfk_*`, or bounded/unshifted `xstr_*` marker for `4000+off` frame slots.
 pub fn xav_a64_ro_mark_p(v: i64) -> bool {
     if (v == -281474976710667) {
         true
     } else {
-        al_or(
-            xav_a64_sclo_mark_p(v),
-            || ((xav_a64_xstr_base_len(v) > 0) || (xav_a64_xstr_pay_rem(v) > 0))
-        )
+        if (v == -281474976710668) {
+            true
+        } else {
+            if (v == -281474976710669) {
+                true
+            } else {
+                if (v == -281474976720000) {
+                    true
+                } else {
+                    al_or(
+                        xav_a64_sclo_mark_p(v),
+                        || ((xav_a64_xstr_base_len(v) > 0) || (xav_a64_xstr_pay_rem(v) > 0))
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -4725,7 +4737,7 @@ pub fn xav_a64_sa_sum_used8(sv: Vec<Val>) -> i64 {
     (u3 | ((f1 & 255) | (((f1 >> 10) & 255) | (((f1 >> 20) & 255) | ((f1 >> 30) & 255)))))
 }
 
-/// Exact equality of two 8-element function summaries.
+/// Exact equality of two 10-element function summaries.
 pub fn xav_a64_sa_sum_eq_p(a: Vec<Val>, b: Vec<Val>) -> bool {
     (
         (al_at(a, 0) == al_at(b, 0)) &&
@@ -4737,7 +4749,13 @@ pub fn xav_a64_sa_sum_eq_p(a: Vec<Val>, b: Vec<Val>) -> bool {
                     (al_at(a, 3) == al_at(b, 3)) &&
                     (
                         (al_at(a, 4) == al_at(b, 4)) &&
-                        ((al_at(a, 5) == al_at(b, 5)) && ((al_at(a, 6) == al_at(b, 6)) && (al_at(a, 7) == al_at(b, 7))))
+                        (
+                            (al_at(a, 5) == al_at(b, 5)) &&
+                            (
+                                (al_at(a, 6) == al_at(b, 6)) &&
+                                ((al_at(a, 7) == al_at(b, 7)) && ((al_at(a, 8) == al_at(b, 8)) && (al_at(a, 9) == al_at(b, 9))))
+                            )
+                        )
                     )
                 )
             )
@@ -4745,7 +4763,7 @@ pub fn xav_a64_sa_sum_eq_p(a: Vec<Val>, b: Vec<Val>) -> bool {
     )
 }
 
-/// True when an 8-element function summary is completely empty (all provenance & TC-read words zero).
+/// True when a 10-element function summary is completely empty (all provenance, TC-read, oc & cs words zero).
 pub fn xav_a64_sa_sum_zero_p(s: Vec<Val>) -> bool {
     (
         (al_at(s, 0) == 0) &&
@@ -4753,7 +4771,13 @@ pub fn xav_a64_sa_sum_zero_p(s: Vec<Val>) -> bool {
             (al_at(s, 1) == 0) &&
             (
                 (al_at(s, 2) == 0) &&
-                ((al_at(s, 3) == 0) && ((al_at(s, 4) == 0) && ((al_at(s, 5) == 0) && (al_at(s, 7) == 0))))
+                (
+                    (al_at(s, 3) == 0) &&
+                    (
+                        (al_at(s, 4) == 0) &&
+                        ((al_at(s, 5) == 0) && ((al_at(s, 7) == 0) && ((al_at(s, 8) == 0) && (al_at(s, 9) == 0))))
+                    )
+                )
             )
         )
     )

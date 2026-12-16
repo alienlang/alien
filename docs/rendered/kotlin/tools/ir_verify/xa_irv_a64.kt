@@ -1442,7 +1442,13 @@ private fun xavA64StMerge(a: List<Any?>, b: List<Any?>, fnName: String, blk: Lon
                     }
                 }
             }
-            val consts = xavA64MergeDiscConsts(consts0, a[13], b[13], a[23], b[23], a[25], b[25])
+            val consts = xavA64MergeOcConsts(
+                xavA64MergeDiscConsts(consts0, a[13], b[13], a[23], b[23], a[25], b[25]),
+                a[13],
+                b[13],
+                a[25],
+                b[25]
+            )
             val hpRem = if (a[10] < b[10]) a[10] else b[10]
             val sameX9s = (a[21] < 0L && a[21] == b[21])
             val nx9s = if (sameX9s != null) a[21] else 0L
@@ -2218,18 +2224,13 @@ private fun xavA64StepConsts(ins: List<Any?>, consts: XaiIntIntMap, wmask: Long,
             (xavAmirUserNsP(xavI2(ins), "xba_dfk_")) != null) -> {
             return (c0 + (xavI1(ins) to -281474976710667L))
         }
-        (roP &&
-            op == "adr-lbl-add" &&
+        (op == "adr-lbl-add" &&
             xavI1(ins) < 31L &&
             xavI3(ins) == 2L &&
             stringp(xavI2(ins)) &&
             (xavAmirUserNsP(xavI2(ins), "xstr_")) != null) -> {
             val bl = xlens.getOrDefault(xavI2(ins), -1L)
-            if (bl > 0L && bl <= 16777215L) {
-                return (c0 + (xavI1(ins) to -281474976720000L - bl))
-            } else {
-                return xavA64DelMaskLoop(c0, wmask, 0L)
-            }
+            return (c0 + (xavI1(ins) to if (bl >= 0L && bl <= 16777215L) -281474976720000L - bl else -281474976710668L))
         }
         ((op == "add-i" || op == "add-i12") &&
             xavI1(ins) < 31L &&

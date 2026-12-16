@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 205 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 215 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_a64_csp_recognize/4, xav_a64_csp_check_ev/4, xav_a64_csp_check/4, xav_t2_phi_base_p/1, xav_t2_phi_has_p/2, xav_t2_phi_meet/2, xav_t2_val_key_p/1, xav_t2_phi_can_mint_p/3, xav_t2_drop_tok_sub/3, xav_t2_drop_hclean/1, xav_t2_us_meet/2, xav_t2_air_us_fix/3, xav_t2_us_key_p/1, xav_t2_tmap_meet_us2/4, xav_t2_air_pc_fix/6, xav_a64_csp_entry_fix_ptw/3]).
+-export([xav_a64_csp_recognize/4, xav_a64_csp_check_ev/4, xav_a64_csp_check/4, xav_t2_phi_base_p/1, xav_t2_phi_has_p/2, xav_t2_phi_meet/2, xav_t2_val_key_p/1, xav_t2_phi_can_mint_p/3, xav_t2_drop_tok_sub/3, xav_t2_drop_hclean/1, xav_t2_us_meet/2, xav_t2_air_us_fix/3, xav_t2_us_key_p/1, xav_t2_tmap_meet_us2/4, xav_t2_air_pc_fix/6, xav_a64_csp_entry_fix_ptw/3, xav_a64_sa_may_use_cs_p/5, xav_a64_sa_pack_cs/2, xav_a64_sa_call_cs/12, xav_a64_sa_cs_bad_store_word/2, xav_a64_sa_cs_bad_store/2, xav_a64_sa_cs_pack_word/3, xav_a64_sa_cs_pack/3]).
 
 %% Leader flags of v[i, n): index 0, every label and every instruction after a branch, return or trap.
 % local
@@ -6060,6 +6060,393 @@ xav_a64_csp_entry_fix_filt(Af, Eqv, Bid, Fuel, Skip, M) ->
                     end;
                 false -> M
             end
+    end.
+
+%% True when `ins` names a callee-saved/high GPR in `19..27` or calls a target whose `sv[9]` (`cs`) summary is non-zero.
+% local
+% -spec xav_a64_sa_ins_cs_p(list(), map(), integer()) -> boolean().
+xav_a64_sa_ins_cs_p(Ins, Sums, CloCs) ->
+    Op = al_car(Ins),
+    A1 = xav_i1(Ins),
+    A2 = xav_i2(Ins),
+    A3 = xav_i3(Ins),
+    case ((al_truthy(fixnump(A1)) andalso (A1 >= 19) andalso (A1 =< 27)) orelse
+        (al_truthy(fixnump(A2)) andalso (A2 >= 19) andalso (A2 =< 27)) orelse
+        (al_truthy(fixnump(A3)) andalso (A3 >= 19) andalso (A3 =< 27))) of
+        true -> true;
+        false -> case al_truthy(case Op of
+            AlCase_1 when AlCase_1 =:= blr; AlCase_1 =:= br -> true;
+            _ -> nil
+        end) of
+            true -> (not (CloCs =:= 0));
+            false -> case al_truthy(case Op of
+                AlCase_2 when AlCase_2 =:= bl; AlCase_2 =:= b; AlCase_2 =:= 'b-far'; AlCase_2 =:= bcond; AlCase_2 =:= 'bcond-far'; AlCase_2 =:= cbz; AlCase_2 =:= 'cbz-far'; AlCase_2 =:= cbnz; AlCase_2 =:= 'cbnz-far'; AlCase_2 =:= tbz; AlCase_2 =:= 'tbz-far'; AlCase_2 =:= tbnz; AlCase_2 =:= 'tbnz-far' -> true;
+                _ -> nil
+            end) of
+                true -> Tg = case Op of
+                    AlCase_3 when AlCase_3 =:= bl; AlCase_3 =:= b; AlCase_3 =:= 'b-far' -> A1;
+                    AlCase_4 when AlCase_4 =:= tbz; AlCase_4 =:= 'tbz-far'; AlCase_4 =:= tbnz; AlCase_4 =:= 'tbnz-far' -> A3;
+                    _ -> A2
+                end,
+                case (not is_list(Tg)) of
+                    true -> nil;
+                    false -> case ((Tg =:= "rt_call_clo") orelse
+                        (Tg =:= "rt_b_funcall") orelse
+                        (Tg =:= "rt_b_apply") orelse
+                        (Tg =:= "rt_tail_guard")) of
+                        true -> (not (CloCs =:= 0));
+                        false -> Sv = al_map_get_or(Sums, Tg, nil),
+                        ((is_tuple(Sv) andalso element(1, Sv) =:= al_vec) andalso
+                            (al_len(Sv) >= 10) andalso
+                            (not (al_at(Sv, 9) =:= 0)))
+                    end
+                end;
+                false -> nil
+            end
+        end
+    end.
+
+%% True when any instruction in `imap[i..n)` may read `x19..x27` or invoke a callee with non-zero `sv[9]` (`cs`) summary.
+% -spec xav_a64_sa_may_use_cs_p(list(), integer(), integer(), map(), integer()) -> boolean().
+xav_a64_sa_may_use_cs_p(Imap, I, N, Sums, CloCs) ->
+    case (I >= N) of
+        true -> nil;
+        false -> case al_truthy(xav_a64_sa_ins_cs_p(al_at(Imap, I), Sums, CloCs)) of
+            true -> true;
+            false -> xav_a64_sa_may_use_cs_p(Imap, al_wrap((I + 1)), N, Sums, CloCs)
+        end
+    end.
+
+%% Pack 57-bit `sv[9]` callee-saved GPR (`x19..x27`, bits `0..8`) summary from normal `res-cs` and `no-oc` probe `rno-cs`.
+% -spec xav_a64_sa_pack_cs(list(), list()) -> integer().
+xav_a64_sa_pack_cs(ResCs, RnoCs) ->
+    RetG = (xav_a64_sa_sum_p10_union(al_at(ResCs, 1), al_at(ResCs, 2)) band 511),
+    RetF = ((xav_a64_sa_sum_p10_union(al_at(ResCs, 3), al_at(ResCs, 4)) bor ((al_at(ResCs, 5) bsr 20) band 1023)) band 511),
+    RetTc = ((al_at(ResCs, 5) bsr 10) band 511),
+    CsRet = (RetG bor (RetF bor RetTc)),
+    CsStin = (al_at(ResCs, 5) band 511),
+    Oc0 = al_at(ResCs, 8),
+    OcS0 = (Oc0 band 511),
+    OcV0 = ((Oc0 bsr 10) band 511),
+    OcAll = (OcS0 bor OcV0),
+    OcWr = case (OcAll =:= 0) of
+        true -> 0;
+        false -> ((al_at(RnoCs, 5) band 511) band OcAll)
+    end,
+    RgNo = case (OcAll =:= 0) of
+        true -> 0;
+        false -> (xav_a64_sa_sum_p10_union(al_at(RnoCs, 1), al_at(RnoCs, 2)) band 511)
+    end,
+    RfNo = case (OcAll =:= 0) of
+        true -> 0;
+        false -> ((xav_a64_sa_sum_p10_union(al_at(RnoCs, 3), al_at(RnoCs, 4)) bor ((al_at(RnoCs, 5) bsr 20) band 1023)) band 511)
+    end,
+    RtcNo = case (OcAll =:= 0) of
+        true -> 0;
+        false -> ((al_at(RnoCs, 5) bsr 10) band 511)
+    end,
+    OcRet = case (OcAll =:= 0) of
+        true -> 0;
+        false -> ((RgNo bor (RfNo bor RtcNo)) band OcAll)
+    end,
+    Keep = (OcWr bor OcRet),
+    OcS = (OcS0 band Keep),
+    OcV = (OcV0 band Keep),
+    Rfp = case ((RetF bor (RfNo band OcAll)) =:= 0) of
+        true -> 0;
+        false -> 18014398509481984
+    end,
+    Rtc = case ((RetTc bor (RtcNo band OcAll)) =:= 0) of
+        true -> 0;
+        false -> 36028797018963968
+    end,
+    Rsh = case ((not (CsRet =:= 0)) andalso (not (((Oc0 bsr 40) band 511) =:= 0))) of
+        true -> 72057594037927936;
+        false -> 0
+    end,
+    (CsRet bor (al_wrap((CsStin bsl 9)) bor (al_wrap((OcS bsl 18)) bor (al_wrap((OcV bsl 27)) bor (al_wrap((OcWr bsl 36)) bor (al_wrap((OcRet bsl 45)) bor (Rfp bor (Rtc bor Rsh)))))))).
+
+%% Fold callee `sv[9]` across caller's `x19..x27` (`k = 0..8`), returning `(values bwr bret ns nv out-sh mv-hit)`.
+% local
+% -spec xav_a64_sa_call_cs_loop(integer(), integer(), integer(), integer(), integer(), xai_int_int_map() | nil, boolean(), integer(), integer(), integer(), integer(), integer(), boolean()) -> {integer(), integer(), integer(), integer(), integer(), boolean()}.
+xav_a64_sa_call_cs_loop(K, Cs9, P3, P4, P5, SpOff, NoOc, Bwr, Bret, Ns, Nv, Osh, Mvh) ->
+    case (K >= 9) of
+        true -> {values, Bwr, Bret, Ns, Nv, Osh, Mvh};
+        false ->
+            R = al_wrap((19 + K)),
+            Kb = xav_bit(K),
+            Pr = xav_a64_p_get(R, 0, 0, 0, P3, P4, P5),
+            case (Pr =:= 0) of
+                true -> xav_a64_sa_call_cs_loop(al_wrap((K + 1)), Cs9, P3, P4, P5, SpOff, NoOc, Bwr, Bret, Ns, Nv, Osh, Mvh);
+                false ->
+                    InRet = (not ((Cs9 band Kb) =:= 0)),
+                    InSt = (not (((Cs9 bsr 9) band Kb) =:= 0)),
+                    InS = (not (((Cs9 bsr 18) band Kb) =:= 0)),
+                    InV = (not (((Cs9 bsr 27) band Kb) =:= 0)),
+                    InOwr = (not (((Cs9 bsr 36) band Kb) =:= 0)),
+                    InOret = (not (((Cs9 bsr 45) band Kb) =:= 0)),
+                    P10 = (Pr band 1023),
+                    MvP = (not ((Pr band 2048) =:= 0)),
+                    GenP = (not ((Pr band 1024) =:= 0)),
+                    Ck = case (SpOff =:= nil orelse SpOff =:= []) of
+                        true -> 0;
+                        false -> al_map_get_or(SpOff, al_wrap((300 + R)), 0)
+                    end,
+                    RshIn = xav_a64_sa_reg_shifted_p(SpOff, R),
+                    GenBad = case al_truthy(GenP) of
+                        true ->
+                            case case al_truthy(InS) of true -> (not al_truthy(xav_a64_sa_str_base_mark_p(Ck))); false -> nil end of
+                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                _ ->
+                                    case al_truthy(InV) of true -> (not al_truthy(xav_a64_sa_vec_base_mark_p(Ck))); false -> nil end
+                            end;
+                        false -> nil
+                    end,
+                    ShP = case (not (P10 =:= 0)) of
+                        true ->
+                            case NoOc of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> RshIn end;
+                        false -> nil
+                    end,
+                    Bk = (case al_truthy(GenBad) of
+    true -> 1024;
+    false -> 0
+end bor case al_truthy(ShP) of
+    true -> P10;
+    false -> 0
+end),
+                    Bwr1 = (Bwr bor (case al_truthy(InSt) of
+    true ->
+        (P10 bor case al_truthy(MvP) of
+    true -> 512;
+    false -> 0
+end);
+    false -> 0
+end bor case ((al_truthy(InS) orelse al_truthy(InV)) andalso al_truthy(InOwr)) of
+    true -> (Bk band 1023);
+    false -> 0
+end)),
+                    Bret1 = (Bret bor (case al_truthy(InRet) of
+    true -> Pr;
+    false -> 0
+end bor case ((al_truthy(InS) orelse al_truthy(InV)) andalso al_truthy(InOret)) of
+    true -> Bk;
+    false -> 0
+end)),
+                    Ns1 = case ((not al_truthy(NoOc)) andalso
+                        al_truthy(InS) andalso
+                        (al_truthy(InOwr) orelse al_truthy(InOret)) andalso
+                        (not al_truthy(ShP))) of
+                        true -> (Ns bor P10);
+                        false -> Ns
+                    end,
+                    Nv1 = case ((not al_truthy(NoOc)) andalso
+                        al_truthy(InV) andalso
+                        (al_truthy(InOwr) orelse al_truthy(InOret)) andalso
+                        (not al_truthy(ShP))) of
+                        true -> (Nv bor P10);
+                        false -> Nv
+                    end,
+                    Osh1 = case (al_truthy(InRet) andalso (al_truthy(RshIn) orelse (not ((Cs9 band 72057594037927936) =:= 0)))) of
+                        true ->
+                            (Osh bor (255 bor case ((Cs9 band 36028797018963968) =:= 0) of
+    true -> 0;
+    false -> 256
+end));
+                        false -> Osh
+                    end,
+                    Mvh1 = case Mvh of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case al_truthy(InSt) of true -> MvP; false -> nil end
+                    end,
+                    xav_a64_sa_call_cs_loop(
+                        al_wrap((K + 1)),
+                        Cs9,
+                        P3,
+                        P4,
+                        P5,
+                        SpOff,
+                        NoOc,
+                        Bwr1,
+                        Bret1,
+                        Ns1,
+                        Nv1,
+                        Osh1,
+                        Mvh1
+                    )
+            end
+    end.
+
+%% Propagate callee `sv[9]` (`x19..x27` implicit-arg contract) in summary pass, returning `(values np0 np1 nfp0 nfp1 ntc acc osh)`.
+% -spec xav_a64_sa_call_cs(list() | nil, integer(), integer(), integer(), xai_int_int_map() | nil, integer(), integer(), integer(), integer(), {xai_int_int_map(), integer()} | nil, boolean(), list()) -> {integer(), integer(), integer(), integer(), {xai_int_int_map(), integer()} | nil, list(), integer()}.
+xav_a64_sa_call_cs(Sv, P3, P4, P5, SpOff, Np0, Np1, Nfp0, Nfp1, Ntc, NoOc, Acc) ->
+    case ((Sv =:= nil orelse Sv =:= []) orelse
+        (al_len(Sv) < 10) orelse
+        (al_at(Sv, 9) =:= 0) orelse
+        ((P3 =:= 0) andalso (P4 =:= 0) andalso (P5 =:= 0))) of
+        true -> {values, Np0, Np1, Nfp0, Nfp1, Ntc, Acc, 0};
+        false ->
+            Cs9 = al_at(Sv, 9),
+            {values, Bwr, Bret, Ns, Nv, Osh, Mvh} = xav_a64_sa_call_cs_loop(0, Cs9, P3, P4, P5, SpOff, NoOc, 0, 0, 0, 0, 0, nil),
+            P5w = case (Bret =:= 0) of
+                true -> 0;
+                false -> (Bret bor (al_wrap((Bret bsl 12)) bor (al_wrap((Bret bsl 24)) bor (al_wrap((Bret bsl 36)) bor al_wrap((Bret bsl 48))))))
+            end,
+            P3w = case (Bret =:= 0) of
+                true -> 0;
+                false -> (Bret bor (al_wrap((Bret bsl 12)) bor al_wrap((Bret bsl 24))))
+            end,
+            T0 = case (Bret =:= 0) of
+                true -> Np0;
+                false -> (Np0 bor P5w)
+            end,
+            T1 = case (Bret =:= 0) of
+                true -> Np1;
+                false -> (Np1 bor P3w)
+            end,
+            Tfp0 = case ((not (Bret =:= 0)) andalso (not ((Cs9 band 18014398509481984) =:= 0))) of
+                true -> (Nfp0 bor P5w);
+                false -> Nfp0
+            end,
+            Tfp1 = case ((not (Bret =:= 0)) andalso (not ((Cs9 band 18014398509481984) =:= 0))) of
+                true -> (Nfp1 bor P3w);
+                false -> Nfp1
+            end,
+            Ttc = case ((not (Bret =:= 0)) andalso (not ((Cs9 band 36028797018963968) =:= 0))) of
+                true -> xav_a64_sa_tc_or_unk(Ntc, Bret);
+                false -> Ntc
+            end,
+            Acc0 = case (Bwr =:= 0) of
+                true -> Acc;
+                false -> al_put(Acc, 5, (al_at(Acc, 5) bor Bwr))
+            end,
+            Acc0b = case al_truthy(Mvh) of
+                true -> al_put(Acc0, 7, (al_at(Acc0, 7) bor 4294967296));
+                false -> Acc0
+            end,
+            Noc = case al_truthy(NoOc) of
+                true -> 0;
+                false -> (Ns bor al_wrap((Nv bsl 10)))
+            end,
+            Acc1 = case (Noc =:= 0) of
+                true -> Acc0b;
+                false -> al_put(Acc0b, 8, (al_at(Acc0b, 8) bor Noc))
+            end,
+            {values, T0, T1, Tfp0, Tfp1, Ttc, Acc1, Osh}
+    end.
+
+%% Loop over `x19..x27` (`k = 0..8`) returning 9-bit mask of tainted registers violating `oc-s`/`oc-v` in `consts`.
+% local
+% -spec xav_a64_sa_cs_oc_bad_loop(integer(), integer(), integer(), integer(), xai_int_int_map(), integer()) -> integer().
+xav_a64_sa_cs_oc_bad_loop(K, SaCs, OcS, OcV, Consts, Bad) ->
+    case (K >= 9) of
+        true -> Bad;
+        false ->
+            Kb = xav_bit(K),
+            case ((SaCs band Kb) =:= 0) of
+                true -> xav_a64_sa_cs_oc_bad_loop(al_wrap((K + 1)), SaCs, OcS, OcV, Consts, Bad);
+                false ->
+                    Ck = al_map_get_or(Consts, al_wrap((19 + K)), 0),
+                    Fail = (((not ((OcS band Kb) =:= 0)) andalso (not al_truthy(xav_a64_sa_str_base_mark_p(Ck)))) orelse
+                        ((not ((OcV band Kb) =:= 0)) andalso (not al_truthy(xav_a64_sa_vec_base_mark_p(Ck))))),
+                    xav_a64_sa_cs_oc_bad_loop(
+                        al_wrap((K + 1)),
+                        SaCs,
+                        OcS,
+                        OcV,
+                        Consts,
+                        case al_truthy(Fail) of
+                            true -> (Bad bor Kb);
+                            false -> Bad
+                        end
+                    )
+            end
+    end.
+
+%% Return bits `19..27` of `x19..x27` violating direct store-sink (`cs-stin`) or `cs-oc-wr` of `cs9` in main pass `st`.
+% -spec xav_a64_sa_cs_bad_store_word(integer(), list()) -> integer().
+xav_a64_sa_cs_bad_store_word(Cs9, St) ->
+    case (Cs9 =:= 0) of
+        true -> 0;
+        false ->
+            SaRaw = al_at(St, 25),
+            SaCs = ((((SaRaw band 1073741823) bor (SaRaw bsr 30)) bsr 19) band 511),
+            case (SaCs =:= 0) of
+                true -> 0;
+                false ->
+                    H0 = (SaCs band ((Cs9 bsr 9) band 511)),
+                    OcWr = ((Cs9 bsr 36) band 511),
+                    H1 = case (OcWr =:= 0) of
+                        true -> 0;
+                        false ->
+                            (xav_a64_sa_cs_oc_bad_loop(
+    0,
+    SaCs,
+    ((Cs9 bsr 18) band 511),
+    ((Cs9 bsr 27) band 511),
+    al_at(St, 13),
+    0
+) band OcWr)
+                    end,
+                    al_wrap(((H0 bor H1) bsl 19))
+            end
+    end.
+
+%% Wrapper around `xav-a64-sa-cs-bad-store-word` extracting `sv[9]` from nullable summary `sv`.
+% -spec xav_a64_sa_cs_bad_store(list() | nil, list()) -> integer().
+xav_a64_sa_cs_bad_store(Sv, St) ->
+    case ((is_tuple(Sv) andalso element(1, Sv) =:= al_vec) andalso (al_len(Sv) >= 10)) of
+        true -> xav_a64_sa_cs_bad_store_word(al_at(Sv, 9), St);
+        false -> 0
+    end.
+
+%% Override `xav-a64-call-sa-pack` result `pack` when caller's tainted `x19..x27` hits `cs-ret` or violates `cs-oc-ret` in `cs9`.
+% -spec xav_a64_sa_cs_pack_word(integer(), list(), integer()) -> integer().
+xav_a64_sa_cs_pack_word(Cs9, St, Pack) ->
+    case (Cs9 =:= 0) of
+        true -> Pack;
+        false ->
+            SaRaw = al_at(St, 25),
+            SaCs = ((((SaRaw band 1073741823) bor (SaRaw bsr 30)) bsr 19) band 511),
+            case (SaCs =:= 0) of
+                true -> Pack;
+                false ->
+                    H0 = (SaCs band (Cs9 band 511)),
+                    OcRet = ((Cs9 bsr 45) band 511),
+                    H1 = case ((not (H0 =:= 0)) orelse (OcRet =:= 0)) of
+                        true -> 0;
+                        false ->
+                            (xav_a64_sa_cs_oc_bad_loop(
+    0,
+    SaCs,
+    ((Cs9 bsr 18) band 511),
+    ((Cs9 bsr 27) band 511),
+    al_at(St, 13),
+    0
+) band OcRet)
+                    end,
+                    case ((H0 bor H1) =:= 0) of
+                        true -> Pack;
+                        false ->
+                            FpB = case ((Cs9 band 18014398509481984) =:= 0) of
+                                true -> 0;
+                                false -> al_wrap((4294902015 bsl 8))
+                            end,
+                            TcB = case ((Cs9 band 36028797018963968) =:= 0) of
+                                true -> 0;
+                                false -> 1099511627776
+                            end,
+                            ((Pack band 1152914907537080319) bor (255 bor (FpB bor TcB)))
+                    end
+            end
+    end.
+
+%% Wrapper around `xav-a64-sa-cs-pack-word` extracting `sv[9]` from nullable summary `sv`.
+% -spec xav_a64_sa_cs_pack(list() | nil, list(), integer()) -> integer().
+xav_a64_sa_cs_pack(Sv, St, Pack) ->
+    case ((is_tuple(Sv) andalso element(1, Sv) =:= al_vec) andalso (al_len(Sv) >= 10)) of
+        true -> xav_a64_sa_cs_pack_word(al_at(Sv, 9), St, Pack);
+        false -> Pack
     end.
 
 %% Alien semantics helpers

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 191 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 187 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4412,7 +4412,7 @@ func xavA64SaAccRet(p0 int64, p1 int64, fp0 int64, fp1 int64, fph int64, tc any,
 	if ((fp0 == 0) && (fp1 == 0) && (fph == 0)) {
 		gn18 := func() any { if ((tco & 1024) == 0) { return gn8 }; return (gn8 | 1099511627776) }()
 		meta1 := func() any { if ((tco & 1023) == 0) { return meta0 }; return (meta0 | alWrap(alShl((tco & 1023), 10))) }()
-		return []any{gn18, g08, g18, f00, f10, meta1, ek1, tcr0}
+		return []any{gn18, g08, g18, f00, f10, meta1, ek1, tcr0, alAt(acc, 8), alAt(acc, 9)}
 	} else {
 		gn9, f01, f11 := xavA64SaAccFp(0, (fp0 & 4095), gn8, f00, f10)
 		gn10, f02, f12 := xavA64SaAccFp(1, (alShr(fp0, 12) & 4095), gn9, f01, f11)
@@ -4423,20 +4423,20 @@ func xavA64SaAccRet(p0 int64, p1 int64, fp0 int64, fp1 int64, fph int64, tc any,
 		gn15, f07, f17 := xavA64SaAccFp(6, (alShr(fp1, 12) & 4095), gn14, f06, f16)
 		gn16, f08, f18 := xavA64SaAccFp(7, (alShr(fp1, 24) & 4095), gn15, f07, f17)
 		fg := (fph & 65535)
-		fi := alShr(fph, 16)
+		fi := (alShr(fph, 16) & 65535)
 		up := (alShr(fp1, 36) & 4095)
 		gn17 := func() any { if ((!(fg == 0)) && (!((up & 1024) == 0))) { return (gn16 | alWrap(alShl(fg, 24))) }; return gn16 }()
 		gn18 := func() any { if ((tco & 1024) == 0) { return gn17 }; return (gn17 | 1099511627776) }()
 		fhiPt := (func() any { if (fg == 0) { return 0 }; return (up & 1023) }() | func() any { if (fi == 0) { return 0 }; return 256 }())
 		fhiM := (func() any { if ((up & 1023) == 0) { return 0 }; return fg }() | fi)
 		meta1 := (meta0 | (alWrap(alShl((tco & 1023), 10)) | (alWrap(alShl(fhiPt, 20)) | alWrap(alShl(fhiM, 30)))))
-		return []any{gn18, g08, g18, f08, f18, meta1, ek1, tcr0}
+		return []any{gn18, g08, g18, f08, f18, meta1, ek1, tcr0, alAt(acc, 8), alAt(acc, 9)}
 	}
 }
 
 // Resolve summary `(values is-user sv rt-pm)` for direct target `tgt` (handling `rt_tail_guard`, `rt_*`, and arity-scoped
-// `clo-gen`/`clo-stin`).
-func xavA64SaResolveTgt(tgt any, sums map[any]any, cloGen int64, cloStin int64, cloAstin XaiIntIntMap, imap any, idx int64) (bool, any, int64) {
+// `clo-gen`/`clo-stin`/`clo-cs`).
+func xavA64SaResolveTgt(tgt any, sums map[any]any, cloGen int64, cloStin int64, cloAstin XaiIntIntMap, cloCs int64, imap any, idx int64) (bool, *[]any, int64) {
 	ar := func() any {
 		if (vecp(imap) && alEqual(tgt, "rt_call_clo")) {
 			k := xavA64SaFindMovz(
@@ -4482,6 +4482,8 @@ func xavA64SaResolveTgt(tgt any, sums map[any]any, cloGen int64, cloStin int64, 
 		cs,
 		-281474976710657,
 		func() any { if ((cs & 512) == 0) { return 0 }; return 8589934591 }(),
+		561850441793536,
+		cloCs,
 	}
 	if (!stringp(tgt)) {
 		return nil, indSv, 0
@@ -5464,59 +5466,15 @@ func xavA64SaLdSpoff(op AlSym, ins []any, d int64, off int64, spOff any, spm1a i
 	return so1, spm1, tcm1
 }
 
-// Update `tcm[30..58]` across `(ldp-off/ldp-post r1 r2 b imm)`, clearing overwritten `r1`/`r2` bits and restoring `380`.
-func xavA64SaLdpTcm(op AlSym, r1 int64, r2 int64, b int64, off int64, spOff any, tcm0 int64) int64 {
-	t1 := xavA64TcmSetNt5(xavA64TcmSetNt5(tcm0, r1, nil), r2, nil)
-	if (alEq(op, alSym("ldp-off")) && alEqual(b, 29) && (!(spOff == nil)) && alHas(spOff, 380)) {
-		if (alGet(spOff, 380) == off) {
-			return xavA64TcmSetNt5(t1, r1, true)
-		} else if (alGet(spOff, 380) == alWrap((off + 8))) {
-			return xavA64TcmSetNt5(t1, r2, true)
-		} else {
-			return t1
-		}
-	} else {
-		return t1
-	}
-}
-
-// Scan backward from `j` down to `s` (stopping at any label, call, or write to `x1`) to find a spill `(stur-x 1 29 off)`
-// matching `off < 0` so a `:ok`/`:err` MV-discriminant clearing `x1` also clears its spilled frame copy.
-func xavA64SaFindX1Spill(imap []any, s int64, j int64) int64 {
-	if (j < s) {
-		return 0
-	} else {
-		ins := alAt(imap, j)
-		op := alHead(ins)
-		if ((alEq(op, alSym("stur-x")) || alEq(op, alSym("str-x"))) &&
-			alEqual(xavI1(ins), 1) &&
-			alEqual(xavI2(ins), 29) &&
-			alTruthy(fixnump(xavI3(ins))) &&
-			(xavI3(ins) < 0)) {
-			return xavI3(ins)
-		} else if (alEq(op, alSym("lbl")) ||
-			alEq(op, alSym("bl")) ||
-			alEq(op, alSym("blr")) ||
-			alEq(op, alSym("b")) ||
-			alEq(op, alSym("br")) ||
-			alEq(op, alSym("ret"))) {
-			return 0
-		} else if (!((xavA64GprWriteMask(ins) & 2) == 0)) {
-			return 0
-		} else {
-			return xavA64SaFindX1Spill(imap, s, alWrap((j - 1)))
-		}
-	}
-}
-
 // Apply callee summary `sv` (returns, FP, TC-out, store sinks) to caller's provenance state, or runtime field-reader mask
 // `rt-pm`; when `staged-p` holds (`rt_call_clo`, `rt_b_funcall`, `rt_b_apply`), GPR args come from `sp-staged`.
 func xavA64SaCallEffect(sv any, rtPm int64, p0 int64, p1 int64, fp0 int64, fp1 int64, fph int64, tc any, stagedP bool, spStaged int64, tcProbe int64) (int64, int64, int64, int64, int64, any, int64, int64) {
 	d815 := (fp1 & 1152640029630136320)
+	fph815 := (fph & 281470681743360)
 	if (!(rtPm == 0)) {
-		return xavA64SaApplyDep(rtPm, p0, p1, 0, 0), 0, 0, d815, 0, tc, 0, 0
+		return xavA64SaApplyDep(rtPm, p0, p1, 0, 0), 0, 0, d815, fph815, tc, 0, 0
 	} else if (sv == nil) {
-		return 0, 0, 0, d815, 0, tc, 0, 0
+		return 0, 0, 0, d815, fph815, tc, 0, 0
 	} else {
 		afp := xavA64FpCallerUnion(fp0, fp1, fph)
 		trRaw := func() any { if (alLen(sv) >= 8) { return alAt(sv, 7) }; return 8589934591 }()
@@ -5553,7 +5511,7 @@ func xavA64SaCallEffect(sv any, rtPm int64, p0 int64, p1 int64, fp0 int64, fp1 i
 		fhiM := (alShr(meta, 30) & 65535)
 		fhiP := xavA64SaApplyDep((alShr(meta, 20) & 1023), p0, p1, afp, atc)
 		fhiV := (func() any { if (fhiG == 0) { return 0 }; return 1024 }() | fhiP)
-		nfph := (fhiG | func() any { if (fhiP == 0) { return 0 }; return fhiM }())
+		nfph := (fph815 | (fhiG | func() any { if (fhiP == 0) { return 0 }; return fhiM }()))
 		nfp1 := (d5 | (alWrap(alShl(d6, 12)) | (alWrap(alShl(d7, 24)) | (alWrap(alShl(fhiV, 36)) | d815))))
 		tcv := (func() any { if ((gen & 1099511627776) == 0) { return 0 }; return 1024 }() | xavA64SaApplyDep((alShr(meta, 10) & 1023), p0, p1, afp, atc))
 		ntc := xavA64SaTcOrUnk(tc, tcv)
@@ -5624,16 +5582,28 @@ func xavA64SpoffDel(so any, r int64) any {
 				return s3
 			}
 		}()
-		if (alLen(s4) == 0) {
+		s5 := func() any {
+			if alHas(s4, 395) {
+				sh := (alGet(s4, 395) & (xavBit(r) ^ 8589934591))
+				if (sh == 0) {
+					return alDel(s4, 395)
+				} else {
+					return alPut(s4, 395, sh)
+				}
+			} else {
+				return s4
+			}
+		}()
+		if (alLen(s5) == 0) {
 			return nil
 		} else {
-			return s4
+			return s5
 		}
 	}
 }
 
-// Drop `sp-off` alias keys (`100..200`) and spilled-marker keys (`3000..3999`, encoding `4000+off`) whose `x29` word
-// overlaps `[lo, hi)` (or every such key when `drop-all` is set for an unknown-offset frame alias).
+// Drop `sp-off` alias keys (`100..209`), spilled-marker keys (`3000..3999`), spilled-bound keys (`6000..6999`),
+// and fully overwritten shifted-slot keys (`7000..7999`, never cleared on `drop-all` or partial overlap).
 func xavA64SpoffInvalSlot(so any, lo int64, hi int64, dropAll bool) any {
 	if (so == nil) {
 		return nil
@@ -5646,6 +5616,12 @@ func xavA64SpoffInvalSlot(so any, lo int64, hi int64, dropAll bool) any {
 			} else if ((k >= 6000) &&
 				(k < 7000) &&
 				(alTruthy(dropAll) || ((alWrap((k - 7000)) < hi) && (alWrap((k - 6992)) > lo)))) {
+				return alNarrow[map[any]any](alDel(m, k))
+			} else if ((!alTruthy(dropAll)) &&
+				(k >= 7000) &&
+				(k < 8000) &&
+				(lo <= alWrap((k - 8000))) &&
+				(hi >= alWrap((k - 7992)))) {
 				return alNarrow[map[any]any](alDel(m, k))
 			} else if ((k >= 100) &&
 				(k < 210) &&
@@ -5674,92 +5650,67 @@ func xavA64SpoffDelMask(so any, wm int64) any {
 	}
 }
 
-// Join two `sp-off` maps: exact agreement on offsets/markers and `max` on `500..529` unsigned upper bounds.
+// Join two `sp-off` maps: exact agreement on offsets/markers, `max` on `500..529`/`6000..6999` bounds,
+// bit-OR on `395`, and union on `7000..7999` shifted frame slots.
 func xavA64SpoffJoin(a any, b any) any {
 	if alEq(a, b) {
 		return a
-	} else if ((a == nil) || (b == nil)) {
-		return nil
 	} else {
-		m := alMapFold(func(acc map[any]any, k int64, v int64) map[any]any {
-			if (!(alHas(b, k))) {
-				return acc
+		sh := (func() any { if (a == nil) { return 0 }; return alMapGetOr(a, 395, 0) }() | func() any { if (b == nil) { return 0 }; return alMapGetOr(b, 395, 0) }())
+		m0 := func() any {
+			if ((a == nil) || (b == nil)) {
+				return map[any]any{}
 			} else {
-				vb := alGet(b, k)
-				if (vb == v) {
-					return alNarrow[map[any]any](alPut(acc, k, v))
-				} else if ((k >= 500) && (k < 530) && (v < 2147483648) && (vb < 2147483648)) {
-					return alNarrow[map[any]any](alPut(acc, k, func() any { if (v > vb) { return v }; return vb }()))
-				} else if ((k >= 6000) && (k < 7000) && (v < 2147483648) && (vb < 2147483648)) {
-					return alNarrow[map[any]any](alPut(acc, k, func() any { if (v > vb) { return v }; return vb }()))
-				} else {
-					return acc
-				}
+				return alMapFold(func(acc map[any]any, k int64, v int64) map[any]any {
+					if ((k == 395) || ((k >= 7000) && (k < 8000)) || (!(alHas(b, k)))) {
+						return acc
+					} else {
+						vb := alGet(b, k)
+						if (vb == v) {
+							return alNarrow[map[any]any](alPut(acc, k, v))
+						} else if ((k >= 500) && (k < 530) && (v < 2147483648) && (vb < 2147483648)) {
+							return alNarrow[map[any]any](alPut(acc, k, func() any { if (v > vb) { return v }; return vb }()))
+						} else if ((k >= 6000) && (k < 7000) && (v < 2147483648) && (vb < 2147483648)) {
+							return alNarrow[map[any]any](alPut(acc, k, func() any { if (v > vb) { return v }; return vb }()))
+						} else {
+							return acc
+						}
+					}
+				}, map[any]any{}, a)
 			}
-		}, map[any]any{}, a)
+		}()
+		m1 := func() any {
+			if ((a == nil) || ((sh & 4294967296) == 0)) {
+				return m0
+			} else {
+				return alMapFold(func(acc map[any]any, k int64, v int64) map[any]any {
+					if ((k >= 7000) && (k < 8000)) {
+						return alNarrow[map[any]any](alPut(acc, k, v))
+					} else {
+						return acc
+					}
+				}, m0, a)
+			}
+		}()
+		m2 := func() any {
+			if ((b == nil) || ((sh & 4294967296) == 0)) {
+				return m1
+			} else {
+				return alMapFold(func(acc map[any]any, k int64, v int64) map[any]any {
+					if ((k >= 7000) && (k < 8000)) {
+						return alNarrow[map[any]any](alPut(acc, k, v))
+					} else {
+						return acc
+					}
+				}, m1, b)
+			}
+		}()
+		m := func() any { if (sh == 0) { return m2 }; return alPut(m2, 395, sh) }()
 		if (alLen(m) == 0) {
 			return nil
 		} else {
 			return m
 		}
-	}
-}
-
-// Extract the effective TC store-sink mask from summary slot `tr` (using probed `tsink[0..7]` when bit 41 is set,
-// probed `tsink[8..15]` when bit 50 is set, preserving high slot count `hi-n` in bits 51..58, and falling back otherwise).
-func xavA64SaTsinkMask(tr int64) int64 {
-	lo := func() any { if (!((tr & 2199023255552) == 0)) { return (alShr(tr, 33) & 255) }; return (tr & 255) }()
-	hi := func() any { if (!((tr & 1125899906842624) == 0)) { return alWrap(alShl((alShr(tr, 42) & 255), 8)) }; return (tr & 65280) }()
-	hn := alWrap(alShl((alShr(tr, 51) & 255), 51))
-	return (lo | (hi | (hn | (tr & 8589869056))))
-}
-
-// Update `sp-off` across generic `stp-off` frame-slot spills for `380` (`may-t5 == 0` slot), only recording `380` when
-// the spilled register actually carries `gen` (bit 10) AND `nt5` in `tcm`.
-func xavA64SaGenericSpoff(op AlSym, ins []any, spOff any, tcm int64, p0 int64, p1 int64, p2 int64, p3 int64, p4 int64, p5 int64) any {
-	if (alEq(op, alSym("stp-off")) &&
-		alEqual(xavI3(ins), 29) &&
-		alTruthy(fixnump(xavI4(ins))) &&
-		(xavI4(ins) < 0)) {
-		o1 := alWrap((8 * xavI4(ins)))
-		o2 := alWrap((o1 + 8))
-		r1 := xavI1(ins)
-		r2 := xavI2(ins)
-		k2 := alAnd(
-			fixnump(r2),
-			func() any {
-				return alAnd(
-					xavA64TcmNt5P(tcm, r2),
-					func() any {
-						return (!((xavA64PGet(r2, p0, p1, p2, p3, p4, p5) & 1024) == 0))
-					},
-				)
-			},
-		)
-		k1 := alAnd(
-			fixnump(r1),
-			func() any {
-				return alAnd(
-					xavA64TcmNt5P(tcm, r1),
-					func() any {
-						return (!((xavA64PGet(r1, p0, p1, p2, p3, p4, p5) & 1024) == 0))
-					},
-				)
-			},
-		)
-		if alTruthy(k2) {
-			return alPut(func() any { if (spOff == nil) { return map[any]any{} }; return spOff }(), 380, o2)
-		} else if alTruthy(k1) {
-			return alPut(func() any { if (spOff == nil) { return map[any]any{} }; return spOff }(), 380, o1)
-		} else if ((!(spOff == nil)) &&
-			alHas(spOff, 380) &&
-			((alGet(spOff, 380) == o1) || (alGet(spOff, 380) == o2))) {
-			return alDel(spOff, 380)
-		} else {
-			return spOff
-		}
-	} else {
-		return spOff
 	}
 }
 

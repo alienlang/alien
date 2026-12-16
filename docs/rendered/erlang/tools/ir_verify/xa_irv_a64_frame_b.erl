@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 151 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 147 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_a64_step_post/4, xav_a64_hdlv_post/3, xav_a64_hdlv_merge/2, xav_a64_refine_branch_mv/5, xav_a64_sa_ind_store_err/6, xav_a64_sa_find_movz/4, xav_a64_sa_bl_wr_reg/4, xav_a64_merge_disc_keep/5, xav_a64_disc_match_dr/3, xav_a64_csel_disc_consts/5, xav_a64_build_sa_ret/6, xav_a64_call_sa_pack/3, xav_a64_gc_air_gfp_fixret/1, xav_a64_gc_r14_verify_mod/4]).
 
@@ -591,16 +591,18 @@ xav_a64_sa_scan_fn(Imap, I, N, M, Nm, Cfgm, Ataken, ExtClo) ->
             end
     end.
 
-%% Reject a direct call or tail transfer to user callee `tgt` when a static-label-tainted argument (GPR `x0..x7` in
-%% either `sa-m` half, FP, or TC word read by `tgt`) enters a parameter lane that `tgt` (or a transitive callee) stores through.
+%% Reject a direct call or tail transfer to user callee `tgt` when a static-label-tainted argument (GPR `x0..x7` or
+%% `x19..x27` in either `sa-m` half, FP `d0..d31`, or TC word read by `tgt`) enters a sink lane of `tgt`.
 % local
 % -spec xav_a64_sa_param_store_err(string(), list(), list(), string(), integer()) -> string().
 xav_a64_sa_param_store_err(Tgt, St, Ctx, FnName, Idx) ->
     SaRaw = al_at(St, 25),
-    Sa8 = (((SaRaw band 1073741823) bor (SaRaw bsr 30)) band 255),
-    Fsa = (al_at(St, 28) band 4294902015),
+    SaAll = ((SaRaw band 1073741823) bor (SaRaw bsr 30)),
+    Sa8 = (SaAll band 255),
+    SaCs = ((SaAll bsr 19) band 511),
+    Fsa = al_at(St, 28),
     Tcf = al_at(St, 24),
-    case ((Sa8 =:= 0) andalso (Fsa =:= 0) andalso (al_len(Tcf) =:= 0)) of
+    case ((Sa8 =:= 0) andalso (SaCs =:= 0) andalso (Fsa =:= 0) andalso (al_len(Tcf) =:= 0)) of
         true -> "";
         false ->
             Sv = al_map_get_or(al_at(al_at(Ctx, 9), 0), Tgt, nil),
@@ -608,7 +610,12 @@ xav_a64_sa_param_store_err(Tgt, St, Ctx, FnName, Idx) ->
                 true -> 0;
                 false -> (al_at(Sv, 5) band 1023)
             end,
-            case (Stin =:= 0) of
+            OcW = case ((is_tuple(Sv) andalso element(1, Sv) =:= al_vec) andalso (al_len(Sv) >= 9)) of
+                true -> ((al_at(Sv, 8) bsr 20) band 1023);
+                false -> 0
+            end,
+            CsH = xav_a64_sa_cs_bad_store(Sv, St),
+            case ((Stin =:= 0) andalso (OcW =:= 0) andalso (CsH =:= 0)) of
                 true -> "";
                 false ->
                     Tr = case (al_len(Sv) >= 8) of
@@ -620,10 +627,21 @@ xav_a64_sa_param_store_err(Tgt, St, Ctx, FnName, Idx) ->
                         true -> 512;
                         false -> 0
                     end,
-                    Hit = ((Sa8 bor (case (Fsa =:= 0) of
-    true -> 0;
-    false -> 256
-end bor Tcin)) band Stin),
+                    TcinOc = case ((not ((OcW band 512) =:= 0)) andalso al_truthy(xav_a64_tcf_hits_rd_p(Tcf, 8589934591))) of
+                        true -> 512;
+                        false -> 0
+                    end,
+                    Hit = (CsH bor xav_a64_sa_oc_hit(
+    Sv,
+    St,
+    Sa8,
+    Fsa,
+    TcinOc,
+    ((Sa8 bor (case (Fsa =:= 0) of
+        true -> 0;
+        false -> 256
+    end bor Tcin)) band Stin)
+)),
                     case (Hit =:= 0) of
                         true -> "";
                         false -> xav_a64_sa_sink_msg(Hit, Tgt, FnName, Idx)
@@ -632,16 +650,21 @@ end bor Tcin)) band Stin),
     end.
 
 %% Reject an indirect closure call (`blr`, closure tail `br`, or closure `rt_tail_guard`) when any active static-tainted
-%% argument (`arg-mask` of `x0..x7`, FP, or TC) hits the closure store-through-parameter mask (exact target mask when `x9`
-%% carries a local static closure `consts` marker `<= -281474976711000`, else arity-scoped `clo-astin` / `clo-stin`).
+%% argument (`arg-mask` of `x0..x7`, `x19..x27`, FP `d0..d31`, or TC) hits the closure store-through-parameter mask.
 % -spec xav_a64_sa_ind_store_err(list(), list(), integer(), string(), integer(), string()) -> string().
 xav_a64_sa_ind_store_err(St, Ctx, ArgMask, FnName, Idx, Who) ->
     SaInfo = al_at(Ctx, 9),
     Cstin0 = al_at(SaInfo, 4),
-    case (Cstin0 =:= 0) of
-        true -> "";
-        false ->
-            Imap = al_at(Ctx, 3),
+    CloCs = case (al_len(SaInfo) >= 11) of
+        true -> al_at(SaInfo, 10);
+        false -> 0
+    end,
+    CsH = xav_a64_sa_cs_bad_store_word(CloCs, St),
+    case (not (CsH =:= 0)) of
+        true -> xav_a64_sa_sink_msg(CsH, Who, FnName, Idx);
+        false -> case (Cstin0 =:= 0) of
+            true -> "";
+            false -> Imap = al_at(Ctx, 3),
             C9 = al_map_get_or(al_at(St, 13), 9, 0),
             ScOk = xav_a64_sclo_mark_p(C9),
             Ar = case ((not al_truthy(ScOk)) andalso (is_tuple(Imap) andalso element(1, Imap) =:= al_vec)) of
@@ -665,7 +688,7 @@ xav_a64_sa_ind_store_err(St, Ctx, ArgMask, FnName, Idx, Who) ->
                 false ->
                     SaRaw = al_at(St, 25),
                     Sa8 = ((((SaRaw band 1073741823) bor (SaRaw bsr 30)) band 255) band ArgMask),
-                    Fsa = case ((al_at(St, 28) band 4294902015) =:= 0) of
+                    Fsa = case (al_at(St, 28) =:= 0) of
                         true -> 0;
                         false -> 256
                     end,
@@ -679,6 +702,7 @@ xav_a64_sa_ind_store_err(St, Ctx, ArgMask, FnName, Idx, Who) ->
                         false -> xav_a64_sa_sink_msg(Hit, Who, FnName, Idx)
                     end
             end
+        end
     end.
 
 %% Check whether any staged argument `j` in `0..narg-1` at `[boff + (skip + j)*8]` carries static-label taint (`eslots`
@@ -710,10 +734,16 @@ xav_a64_sa_staged_hit_p(Es, Boff, Skip, J, Narg, Cstin) ->
 xav_a64_sa_ind_disp_err(Tgt, St, Ctx, Creg, Areg, Skip, FnName, Idx) ->
     SaInfo = al_at(Ctx, 9),
     Cstin0 = al_at(SaInfo, 4),
-    case (Cstin0 =:= 0) of
-        true -> "";
-        false ->
-            HasK = (maps:is_key(Creg, al_at(St, 13)) andalso (maps:get(Creg, al_at(St, 13), nil) >= 0)),
+    CloCs = case (al_len(SaInfo) >= 11) of
+        true -> al_at(SaInfo, 10);
+        false -> 0
+    end,
+    CsH = xav_a64_sa_cs_bad_store_word(CloCs, St),
+    case (not (CsH =:= 0)) of
+        true -> xav_a64_sa_sink_msg(CsH, Tgt, FnName, Idx);
+        false -> case (Cstin0 =:= 0) of
+            true -> "";
+            false -> HasK = (maps:is_key(Creg, al_at(St, 13)) andalso (maps:get(Creg, al_at(St, 13), nil) >= 0)),
             K = case al_truthy(HasK) of
                 true -> maps:get(Creg, al_at(St, 13), nil);
                 false -> 8
@@ -745,7 +775,7 @@ xav_a64_sa_ind_disp_err(Tgt, St, Ctx, Creg, Areg, Skip, FnName, Idx) ->
             case (Cstin =:= 0) of
                 true -> "";
                 false ->
-                    Fsa = case ((al_at(St, 28) band 4294902015) =:= 0) of
+                    Fsa = case (al_at(St, 28) =:= 0) of
                         true -> 0;
                         false -> 256
                     end,
@@ -787,6 +817,7 @@ xav_a64_sa_ind_disp_err(Tgt, St, Ctx, Creg, Areg, Skip, FnName, Idx) ->
                         end
                     end
             end
+        end
     end.
 
 %% Scan `imap[s..i)` backward up to 8 instructions for a constant `(movz r imm 0)` setting register `r`, or -1.
@@ -1021,7 +1052,7 @@ xav_a64_sa_step_generic(Ins, P0, P1, P2, P3, P4, P5, Fp0, Fp1, Fph, Spm, Tcm, Tc
         true -> Spm;
         false ->
             S0 = ((Spm band (W30 bxor 2147483647)) bor 536870912),
-            S1 = case (not ((Vrm band (Spm band 2147483647)) =:= 0)) of
+            S1 = case (not ((Vrm band ((Spm band 2147483647) bor 2147483648)) =:= 0)) of
                 true -> (S0 bor W30);
                 false -> S0
             end,
@@ -1553,8 +1584,8 @@ xav_a64_sa_bl_wr_reg(Tgt, Imap, S, I) ->
 
 %% Step a non-tail `bl` or `blr` call in `xav-a64-sa-blk-step`, returning `(values call-vec acc1)`.
 % local
-% -spec xav_a64_sa_step_call(list(), atom(), list(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), any(), any(), integer(), any(), list()) -> {list(), list()}.
-xav_a64_sa_step_call(Fctx, Op, Ins, S, I, P0, P1, Fp0, Fp1, Fph, Spm, Tcm, Tc, SpSa, SpUnk, SpOff, Acc) ->
+% -spec xav_a64_sa_step_call(list(), atom(), list(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), any(), any(), integer(), any(), list()) -> {list(), list()}.
+xav_a64_sa_step_call(Fctx, Op, Ins, S, I, P0, P1, P3, P4, P5, Fp0, Fp1, Fph, Spm, Tcm, Tc, SpSa, SpUnk, SpOff, Acc) ->
     Imap = al_at(Fctx, 0),
     IsBl = (Op =:= bl),
     Tgt = case al_truthy(IsBl) of
@@ -1562,7 +1593,17 @@ xav_a64_sa_step_call(Fctx, Op, Ins, S, I, P0, P1, Fp0, Fp1, Fph, Spm, Tcm, Tc, S
         false -> nil
     end,
     {values, _U, Sv, RtPm} = case al_truthy(IsBl) of
-        true -> xav_a64_sa_resolve_tgt(Tgt, al_at(Fctx, 2), al_at(Fctx, 3), al_at(Fctx, 5), al_at(Fctx, 7), Imap, I);
+        true ->
+            xav_a64_sa_resolve_tgt(
+                Tgt,
+                al_at(Fctx, 2),
+                al_at(Fctx, 3),
+                al_at(Fctx, 5),
+                al_at(Fctx, 7),
+                al_at(Fctx, 10),
+                Imap,
+                I
+            );
         false ->
             Ar = xav_a64_sa_ind_call_arity(
                 Imap,
@@ -1584,7 +1625,9 @@ xav_a64_sa_step_call(Fctx, Op, Ins, S, I, P0, P1, Fp0, Fp1, Fph, Spm, Tcm, Tc, S
     case ((Cs band 512) =:= 0) of
         true -> 0;
         false -> 8589934591
-    end
+    end,
+    561850441793536,
+    al_at(Fctx, 10)
 ]), 0}
     end,
     StP = case al_truthy(IsBl) of
@@ -1592,7 +1635,8 @@ xav_a64_sa_step_call(Fctx, Op, Ins, S, I, P0, P1, Fp0, Fp1, Fph, Spm, Tcm, Tc, S
             ((Tgt =:= "rt_call_clo") orelse (Tgt =:= "rt_b_funcall") orelse (Tgt =:= "rt_b_apply"));
         false -> nil
     end,
-    {values, Np0a, Np1, Nfp0, Nfp1, Nfph, Ntc, Nstin, Ptcr} = xav_a64_sa_call_effect(
+    NoOc = (not ((al_at(Fctx, 9) band 4) =:= 0)),
+    {values, Np0a, Np1a, Nfp0a, Nfp1a, Nfph, Ntca, Nstin, Ptcr} = xav_a64_sa_call_effect(
         Sv,
         RtPm,
         P0,
@@ -1621,20 +1665,22 @@ xav_a64_sa_step_call(Fctx, Op, Ins, S, I, P0, P1, Fp0, Fp1, Fph, Spm, Tcm, Tc, S
         end,
         al_at(Fctx, 6)
     ),
+    {values, Np0b, Np1b, Nfp0b, Nfp1b, Ntcb, AccOc} = xav_a64_sa_call_oc(Sv, P0, P1, Fp0, Fp1, Fph, Tc, SpOff, Np0a, Np1a, Nfp0a, Nfp1a, Ntca, NoOc, Acc),
+    {values, Np0c, Np1, Nfp0, Nfp1, Ntc, AccCs, OshCs} = xav_a64_sa_call_cs(Sv, P3, P4, P5, SpOff, Np0b, Np1b, Nfp0b, Nfp1b, Ntcb, NoOc, AccOc),
     Np0 = case (al_truthy(IsBl) andalso
         ((Tgt =:= "rt_b_at") orelse (Tgt =:= "rt_b_vec_ref")) andalso
         ((P0 band 1023) =:= 0) andalso
         ((not ((Spm band 8796093022208) =:= 0)) orelse al_truthy(xav_a64_tcm_nt5_p(Tcm, 0)))) of
         true -> 0;
-        false -> Np0a
+        false -> Np0c
     end,
     {values, Wr, Wsl} = case al_truthy(IsBl) of
         true -> xav_a64_sa_bl_wr_info(Tgt, Imap, S, I, SpOff);
         false -> {values, 31, 0}
     end,
     Acc0 = case (Nstin =:= 0) of
-        true -> Acc;
-        false -> al_put(Acc, 5, (al_at(Acc, 5) bor Nstin))
+        true -> AccCs;
+        false -> al_put(AccCs, 5, (al_at(AccCs, 5) bor Nstin))
     end,
     Acc1 = case (Ptcr =:= 0) of
         true -> Acc0;
@@ -1665,7 +1711,7 @@ end)),
         true -> nil;
         false -> xav_a64_spoff_del_mask(SpOff, 524287)
     end,
-    So1 = case (Wsl < 0) of
+    So1a = case (Wsl < 0) of
         true ->
             al_put(case (So0 =:= nil orelse So0 =:= []) of
     true -> #{};
@@ -1673,6 +1719,7 @@ end)),
 end, 200, Wsl);
         false -> So0
     end,
+    So1 = xav_a64_sa_sh_apply_call(So1a, (OshCs bor xav_a64_sa_call_ret_sh(Sv, RtPm, SpOff, Np0, Np1, Ntc))),
     {values, al_vec([Np0, Np1, Nfp0, Nfp1, Nfph, Spm1, Tcm1, Ntc, So1]), Acc1}.
 
 %% Step a terminator branch (`b`, `bcond`, `cbz`, `cbnz`, `tbz`, `tbnz`, `br`) in `xav-a64-sa-blk-step`, folding
@@ -1697,39 +1744,34 @@ xav_a64_sa_step_branch(Fctx, Op, Ins, S, I, P0, P1, P2, P3, P4, P5, Fp0, Fp1, Fp
                         end
                     ),
                     Cs = xav_a64_sa_cstin_for(al_at(Fctx, 5), al_at(Fctx, 7), Ar),
-                    {values, Np0, Np1, Nfp0, Nfp1, Nfph, Ntc, Nstin, Ptcr} = xav_a64_sa_call_effect(
-                        al_vec([
-                            al_at(Fctx, 3),
-                            0,
-                            0,
-                            0,
-                            0,
-                            Cs,
-                            -281474976710657,
-                            case ((Cs band 512) =:= 0) of
-                                true -> 0;
-                                false -> 8589934591
-                            end
-                        ]),
+                    Isv = al_vec([
+                        al_at(Fctx, 3),
                         0,
-                        P0,
-                        P1,
-                        Fp0,
-                        Fp1,
-                        Fph,
-                        Tc,
-                        nil,
                         0,
-                        al_at(Fctx, 6)
-                    ),
+                        0,
+                        0,
+                        Cs,
+                        -281474976710657,
+                        case ((Cs band 512) =:= 0) of
+                            true -> 0;
+                            false -> 8589934591
+                        end,
+                        561850441793536,
+                        al_at(Fctx, 10)
+                    ]),
+                    NoOc = (not ((al_at(Fctx, 9) band 4) =:= 0)),
+                    {values, Np0a, Np1a, Nfp0a, Nfp1a, Nfph, Ntca, Nstin, Ptcr} = xav_a64_sa_call_effect(Isv, 0, P0, P1, Fp0, Fp1, Fph, Tc, nil, 0, al_at(Fctx, 6)),
+                    {values, Np0, Np1, Nfp0, Nfp1, Ntc, AccCs, OshCs} = xav_a64_sa_call_cs(Isv, P3, P4, P5, SpOff, Np0a, Np1a, Nfp0a, Nfp1a, Ntca, NoOc, Acc),
                     Acc0 = case (Nstin =:= 0) of
-                        true -> Acc;
-                        false -> al_put(Acc, 5, (al_at(Acc, 5) bor Nstin))
+                        true -> AccCs;
+                        false -> al_put(AccCs, 5, (al_at(AccCs, 5) bor Nstin))
                     end,
                     Acc0b = case (Ptcr =:= 0) of
                         true -> Acc0;
                         false -> al_put(Acc0, 7, xav_a64_sa_tr_or(al_at(Acc0, 7), Ptcr))
                     end,
+                    Osh = ((OshCs bor xav_a64_sa_call_ret_sh(Isv, 0, SpOff, Np0, Np1, Ntc)) band ((al_at(Fctx, 4) band 255) bor 256)),
+                    Acc0c = xav_a64_sa_acc_sh(Acc0b, al_wrap((Osh bsl 40))),
                     Nt5 = (((al_at(Fctx, 3) band 2199023255552) =:= 0) andalso ((Np0 band 1023) =:= 0)),
                     Nt51 = (((al_at(Fctx, 3) band 4398046511104) =:= 0) andalso (((Np0 bsr 12) band 1023) =:= 0)),
                     Acc1 = xav_a64_sa_acc_ret(
@@ -1743,7 +1785,7 @@ xav_a64_sa_step_branch(Fctx, Op, Ins, S, I, P0, P1, P2, P3, P4, P5, Fp0, Fp1, Fp
                         Nt5,
                         Nt51,
                         al_at(Fctx, 4),
-                        Acc0b
+                        Acc0c
                     ),
                     {values, StOut, Acc1, true}
             end;
@@ -1757,9 +1799,19 @@ xav_a64_sa_step_branch(Fctx, Op, Ins, S, I, P0, P1, P2, P3, P4, P5, Fp0, Fp1, Fp
                 (not maps:is_key(xav_lbl_key(Tgt), al_at(Fctx, 1))) andalso
                 (not al_truthy(xav_a64_trap_lbl_p(Tgt)))) of
                 true ->
-                    {values, _U, Sv, RtPm} = xav_a64_sa_resolve_tgt(Tgt, al_at(Fctx, 2), al_at(Fctx, 3), al_at(Fctx, 5), al_at(Fctx, 7), Imap, I),
+                    {values, _U, Sv, RtPm} = xav_a64_sa_resolve_tgt(
+                        Tgt,
+                        al_at(Fctx, 2),
+                        al_at(Fctx, 3),
+                        al_at(Fctx, 5),
+                        al_at(Fctx, 7),
+                        al_at(Fctx, 10),
+                        Imap,
+                        I
+                    ),
                     StP = ((Tgt =:= "rt_call_clo") orelse (Tgt =:= "rt_b_funcall") orelse (Tgt =:= "rt_b_apply")),
-                    {values, Np0_1, Np1_1, Nfp0_1, Nfp1_1, Nfph_1, Ntc_1, Nstin_1, Ptcr_1} = xav_a64_sa_call_effect(
+                    NoOc_1 = (not ((al_at(Fctx, 9) band 4) =:= 0)),
+                    {values, Np0a_1, Np1a_1, Nfp0a_1, Nfp1a_1, Nfph_1, Ntca_1, Nstin_1, Ptcr_1} = xav_a64_sa_call_effect(
                         Sv,
                         RtPm,
                         P0,
@@ -1788,14 +1840,34 @@ xav_a64_sa_step_branch(Fctx, Op, Ins, S, I, P0, P1, P2, P3, P4, P5, Fp0, Fp1, Fp
                         end,
                         al_at(Fctx, 6)
                     ),
+                    {values, Np0b, Np1b, Nfp0b, Nfp1b, Ntcb, AccOc} = xav_a64_sa_call_oc(
+                        Sv,
+                        P0,
+                        P1,
+                        Fp0,
+                        Fp1,
+                        Fph,
+                        Tc,
+                        SpOff,
+                        Np0a_1,
+                        Np1a_1,
+                        Nfp0a_1,
+                        Nfp1a_1,
+                        Ntca_1,
+                        NoOc_1,
+                        Acc
+                    ),
+                    {values, Np0_1, Np1_1, Nfp0_1, Nfp1_1, Ntc_1, AccCs_1, OshCs_1} = xav_a64_sa_call_cs(Sv, P3, P4, P5, SpOff, Np0b, Np1b, Nfp0b, Nfp1b, Ntcb, NoOc_1, AccOc),
                     Acc0_1 = case (Nstin_1 =:= 0) of
-                        true -> Acc;
-                        false -> al_put(Acc, 5, (al_at(Acc, 5) bor Nstin_1))
+                        true -> AccCs_1;
+                        false -> al_put(AccCs_1, 5, (al_at(AccCs_1, 5) bor Nstin_1))
                     end,
                     Acc0b_1 = case (Ptcr_1 =:= 0) of
                         true -> Acc0_1;
                         false -> al_put(Acc0_1, 7, xav_a64_sa_tr_or(al_at(Acc0_1, 7), Ptcr_1))
                     end,
+                    Osh_1 = ((OshCs_1 bor xav_a64_sa_call_ret_sh(Sv, RtPm, SpOff, Np0_1, Np1_1, Ntc_1)) band ((al_at(Fctx, 4) band 255) bor 256)),
+                    Acc0c_1 = xav_a64_sa_acc_sh(Acc0b_1, al_wrap((Osh_1 bsl 40))),
                     Tk = case ((is_tuple(Sv) andalso element(1, Sv) =:= al_vec) andalso (al_len(Sv) >= 7)) of
                         true -> al_at(Sv, 6);
                         false -> -281474976710657
@@ -1829,7 +1901,7 @@ xav_a64_sa_step_branch(Fctx, Op, Ins, S, I, P0, P1, P2, P3, P4, P5, Fp0, Fp1, Fp
                         Nt5_1,
                         Nt51_1,
                         al_at(Fctx, 4),
-                        Acc0b_1
+                        Acc0c_1
                     ),
                     {values, StOut, Acc1_1, (Op =:= b)};
                 false ->
@@ -1877,14 +1949,13 @@ xav_a64_sa_step_adr(Op, Ins, Imap, S, I, Spm, SpOff, Tcm, Xlens, FnFl) ->
         is_list(xav_i2(Ins)) andalso
         al_truthy(xav_amir_user_ns_p(xav_i2(Ins), "xstr_"))) of
         true -> Bl = al_map_get_or(Xlens, xav_i2(Ins), -1),
-        case ((Bl > 0) andalso (Bl =< 16777215)) of
-            true ->
-                al_put(case (So0 =:= nil orelse So0 =:= []) of
+        al_put(case (So0 =:= nil orelse So0 =:= []) of
     true -> #{};
     false -> So0
-end, al_wrap((300 + D)), al_wrap((-281474976720000 - Bl)));
-            false -> So0
-        end;
+end, al_wrap((300 + D)), case ((Bl >= 0) andalso (Bl =< 16777215)) of
+    true -> al_wrap((-281474976720000 - Bl));
+    false -> -281474976710668
+end);
         false -> case ((Op =:= 'adr-lbl') andalso
             al_truthy(fixnump(D)) andalso
             (D >= 0) andalso
@@ -2147,7 +2218,8 @@ end bor case (al_truthy(fixnump(S2)) andalso (S2 >= 0) andalso (S2 < 31)) of
 end),
     V = (xav_a64_p_get(S1, P0, P1, P2, P3, P4, P5) bor xav_a64_p_get(S2, P0, P1, P2, P3, P4, P5)),
     Ns0 = ((Spm band (K bor 35182224605184)) bor 536870912),
-    Ns1 = case ((not ((Spm band Bm) =:= 0)) orelse (S1 =:= 31) orelse (S2 =:= 31)) of
+    S1Sp = ((S1 =:= 31) andalso ((Op =:= 'add-ext') orelse (Op =:= 'sub-ext'))),
+    Ns1 = case ((not ((Spm band Bm) =:= 0)) orelse al_truthy(S1Sp)) of
         true -> (Ns0 bor Db);
         false -> Ns0
     end,
@@ -2176,56 +2248,15 @@ end),
         true -> nil;
         false -> xav_a64_spoff_del(SpOff, D)
     end,
-    So1 = case (Op =:= csel) of
+    So1a = case (Op =:= csel) of
         true -> xav_a64_sa_csel_pair_so(Imap, S, I, D, S1, S2, xav_i4(Ins), P0, P1, P2, P3, P4, P5, So0);
         false -> So0
     end,
+    So1 = xav_a64_sa_sh_alu2(Op, D, S1, S2, V, SpOff, So1a),
     {values, V, Ns, Tcm1, So1, case (D =:= 0) of
     true -> -281474976710657;
     false -> X0k
 end}.
-
-%% Compute `x0k` after a 1-source ALU op writing `d` from `sr` (propagating `sp-off[390]` on `mov-rr 0 1` across blocks).
-% local
-% -spec xav_a64_sa_alu1_x0k(atom(), integer(), any(), list(), integer(), any(), integer()) -> integer().
-xav_a64_sa_alu1_x0k(Op, D, Sr, Imap, I, SpOff, X0k) ->
-    case (not (D =:= 0)) of
-        true -> X0k;
-        false -> case ((Op =:= 'mov-rr') andalso
-            (Sr =:= 1) andalso
-            (not (SpOff =:= nil orelse SpOff =:= [])) andalso
-            maps:is_key(390, SpOff)) of
-            true -> maps:get(390, SpOff, nil);
-            false -> case ((Op =:= 'mov-rr') andalso al_truthy(fixnump(Sr)) andalso (Sr >= 0) andalso (Sr < 30)) of
-                true -> xav_a64_sa_find_k48(
-                    Imap,
-                    al_wrap((I - 1)),
-                    case (al_wrap((I - 12)) > 0) of
-                        true -> al_wrap((I - 12));
-                        false -> 0
-                    end,
-                    Sr
-                );
-                false -> -281474976710657
-            end
-        end
-    end.
-
-%% Resolve `x1` error-discriminant `x0` constant at `ret`: direct `x0k`, else `sp-off[391]` when `(391, 392, 393=0)` covers `x1`.
-% local
-% -spec xav_a64_sa_ret_errk(integer(), any()) -> integer().
-xav_a64_sa_ret_errk(X0k, SpOff) ->
-    case al_truthy(xav_a64_k48_p(X0k)) of
-        true -> X0k;
-        false -> case ((not (SpOff =:= nil orelse SpOff =:= [])) andalso
-            maps:is_key(391, SpOff) andalso
-            maps:is_key(392, SpOff) andalso
-            (al_map_get_or(SpOff, 393, 1) =:= 0) andalso
-            (not ((maps:get(392, SpOff, nil) band 2) =:= 0))) of
-            true -> maps:get(391, SpOff, nil);
-            false -> X0k
-        end
-    end.
 
 %% Step provenance state across block `imap[i..e)` (where `fctx` is `(vec imap l2b sums clo-gen ret-m clo-stin tc-probe clo-astin)`),
 %% accumulating return, downward-store, TC-read, and `x0`-discriminant summary into 8-vec `acc`.
@@ -2312,7 +2343,7 @@ xav_a64_sa_blk_step(Fctx, S, I, E, P0, P1, P2, P3, P4, P5, Fp0, Fp1, Fph, Spm, T
                         end,
                         IsBm = ((Op =:= 'and-bm') orelse (Op =:= ubfm) orelse (Op =:= sbfm)),
                         Ns0 = ((Spm band (K bor 35182224605184)) bor 536870912),
-                        Ns1 = case ((not ((Spm band Sb) =:= 0)) orelse ((Sr =:= 31) andalso (not al_truthy(IsBm)))) of
+                        Ns1 = case ((not ((Spm band Sb) =:= 0)) orelse ((Sr =:= 31) andalso al_truthy(xav_a64_sa_alu1_sp_p(Op)))) of
                             true -> (Ns0 bor Db);
                             false -> Ns0
                         end,
@@ -2327,6 +2358,7 @@ xav_a64_sa_blk_step(Fctx, S, I, E, P0, P1, P2, P3, P4, P5, Fp0, Fp1, Fph, Spm, T
                             false -> xav_a64_sa_alu1_tcm(Op, Ins, D, Sr, V, IsBm, Tcm)
                         end,
                         Xk1 = xav_a64_sa_alu1_x0k(Op, D, Sr, Imap, I, SpOff, X0k),
+                        So2 = xav_a64_sa_sh_alu1(Op, D, Sr, V, SpOff, So1),
                         case (V =:= xav_a64_p_get(D, P0, P1, P2, P3, P4, P5)) of
                             true ->
                                 xav_a64_sa_blk_step(
@@ -2349,7 +2381,7 @@ xav_a64_sa_blk_step(Fctx, S, I, E, P0, P1, P2, P3, P4, P5, Fp0, Fp1, Fph, Spm, T
                                     SpSa,
                                     SpUnk,
                                     Sr1,
-                                    So1,
+                                    So2,
                                     Xk1,
                                     Acc
                                 );
@@ -2375,7 +2407,7 @@ xav_a64_sa_blk_step(Fctx, S, I, E, P0, P1, P2, P3, P4, P5, Fp0, Fp1, Fph, Spm, T
                                     SpSa,
                                     SpUnk,
                                     Sr1,
-                                    So1,
+                                    So2,
                                     Xk1,
                                     Acc
                                 )
@@ -2457,13 +2489,22 @@ xav_a64_sa_blk_step(Fctx, S, I, E, P0, P1, P2, P3, P4, P5, Fp0, Fp1, Fph, Spm, T
                             SpOff,
                             al_at(Fctx, 6)
                         ),
-                        V_1 = case al_truthy(xav_a64_sa_str_len_ld_p(Op, Off, xav_i2(Ins), al_at(Fctx, 8), Spm, Tcm, SpOff, Imap, I)) of
+                        Ock = case (not ((FnFl band 4) =:= 0)) of
+                            true -> 0;
+                            false -> xav_a64_sa_str_len_ld_k(Op, Off, xav_i2(Ins), V0, al_at(Fctx, 8), Spm, Tcm, SpOff, Imap, I)
+                        end,
+                        V_1 = case (Ock > 0) of
                             true -> 0;
                             false -> V0
                         end,
-                        Acc1 = case (Tr =:= 0) of
+                        So2_1 = xav_a64_sa_sh_load_mem(D_1, xav_i2(Ins), Off, V_1, SpRel, Spm, Tcm, SpOff, So1_1),
+                        Acc0 = case (Ock =:= 0) of
                             true -> Acc;
-                            false -> al_put(Acc, 7, xav_a64_sa_tr_or(al_at(Acc, 7), Tr))
+                            false -> xav_a64_sa_oc_record(Acc, Ock, V0)
+                        end,
+                        Acc1 = case (Tr =:= 0) of
+                            true -> Acc0;
+                            false -> al_put(Acc0, 7, xav_a64_sa_tr_or(al_at(Acc0, 7), Tr))
                         end,
                         case (V_1 =:= xav_a64_p_get(D_1, P0, P1, P2, P3, P4, P5)) of
                             true ->
@@ -2487,7 +2528,7 @@ xav_a64_sa_blk_step(Fctx, S, I, E, P0, P1, P2, P3, P4, P5, Fp0, Fp1, Fph, Spm, T
                                     SpSa,
                                     SpUnk,
                                     SpRel,
-                                    So1_1,
+                                    So2_1,
                                     Xk1_1,
                                     Acc1
                                 );
@@ -2513,7 +2554,7 @@ xav_a64_sa_blk_step(Fctx, S, I, E, P0, P1, P2, P3, P4, P5, Fp0, Fp1, Fph, Spm, T
                                     SpSa,
                                     SpUnk,
                                     SpRel,
-                                    So1_1,
+                                    So2_1,
                                     Xk1_1,
                                     Acc1
                                 )
@@ -2569,19 +2610,27 @@ xav_a64_sa_blk_step(Fctx, S, I, E, P0, P1, P2, P3, P4, P5, Fp0, Fp1, Fph, Spm, T
     true -> 0;
     false -> 512
 end),
-                Acc0 = case (StM =:= 0) of
+                Acc0_1 = case (StM =:= 0) of
                     true -> Acc;
                     false -> al_put(Acc, 5, (al_at(Acc, 5) bor StM))
                 end,
                 Acc1_1 = case ((St1 band 2048) =:= 0) of
-                    true -> Acc0;
-                    false -> al_put(Acc0, 7, (al_at(Acc0, 7) bor 4294967296))
+                    true -> Acc0_1;
+                    false -> al_put(Acc0_1, 7, (al_at(Acc0_1, 7) bor 4294967296))
                 end,
-                So1_2 = xav_a64_sa_spoff_ub_store(
+                So1_2 = xav_a64_sa_sh_store(
                     Op,
                     Ins,
+                    SpRel,
+                    Spm,
+                    Tcm,
                     SpOff,
-                    xav_a64_sa_spoff_store(Op, Ins, SpRel, SpOff, Spm, Tcm, P0, P1, P2, P3, P4, P5)
+                    xav_a64_sa_spoff_ub_store(
+                        Op,
+                        Ins,
+                        SpOff,
+                        xav_a64_sa_spoff_store(Op, Ins, SpRel, SpOff, Spm, Tcm, P0, P1, P2, P3, P4, P5)
+                    )
                 ),
                 xav_a64_sa_blk_step(
                     Fctx,
@@ -2761,6 +2810,9 @@ end, 390, al_wrap((xav_i2(Ins) bsl (al_wrap((xav_i3(Ins) * 16)) band 63))));
                             I,
                             P0,
                             P1,
+                            P3,
+                            P4,
+                            P5,
                             Fp0,
                             Fp1,
                             Fph,
@@ -2915,7 +2967,17 @@ end, 390, al_wrap((xav_i2(Ins) bsl (al_wrap((xav_i3(Ins) * 16)) band 63))));
                     SpSa,
                     SpUnk,
                     Sr1_1,
-                    So1_4,
+                    xav_a64_sa_sh_load_mem(
+                        R2,
+                        B,
+                        al_wrap((Off_1 + 8)),
+                        V2,
+                        SpRel,
+                        Spm,
+                        Tcm,
+                        SpOff,
+                        xav_a64_sa_sh_load_mem(R1, B, Off_1, V1, SpRel, Spm, Tcm, SpOff, So1_4)
+                    ),
                     Xk1_3,
                     Acc1_3
                 );
@@ -3021,7 +3083,7 @@ end, 390, al_wrap((xav_i2(Ins) bsl (al_wrap((xav_i3(Ins) * 16)) band 63))));
             xav_a64_tcm_nt5_p(Tcm, 1)
     end,
     al_at(Fctx, 4),
-    Acc
+    xav_a64_sa_acc_sh(Acc, xav_a64_sa_ret_sh_bits(P0, P1, Tc, SpOff, al_at(Fctx, 4)))
 ), true};
                 brk -> {values, al_vec([P0, P1, P2, P3, P4, P5, Fp0, Fp1, Fph, Spm, Tcm, Tc, SpSa, SpUnk, SpRel, SpOff, X0k]), Acc, true};
                 AlCase_10 when AlCase_10 =:= 'adr-lbl'; AlCase_10 =:= 'adr-lbl-add' -> D_4 = xav_i1(Ins),
@@ -3082,11 +3144,27 @@ end, 390, al_wrap((xav_i2(Ins) bsl (al_wrap((xav_i3(Ins) * 16)) band 63))));
                     SpSa,
                     SpUnk,
                     SpRel,
-                    xav_a64_sa_movk_spoff(Ins, D_5, SpOff),
+                    xav_a64_sa_sh_movk(D_5, xav_a64_sa_movk_spoff(Ins, D_5, SpOff), P0, P1, P2, P3, P4, P5),
                     xav_a64_sa_step_x0k(Op, Ins, X0k),
                     Acc
                 );
-                _ -> {values, Nv, St1_1, Tr1_1} = xav_a64_sa_step_generic(
+                _ -> Vb0 = case ((Op =:= 'ldr-rb') orelse (Op =:= 'ldr-rx') orelse (Op =:= 'ldr-rw') orelse (Op =:= 'ldr-rh')) of
+                    true -> xav_a64_p_get(xav_i2(Ins), P0, P1, P2, P3, P4, P5);
+                    false -> 0
+                end,
+                Pk = xav_a64_sa_str_pay_ld_k(
+                    Op,
+                    Ins,
+                    Imap,
+                    I,
+                    SpOff,
+                    al_at(Fctx, 8),
+                    Vb0,
+                    (not ((FnFl band 4) =:= 0)),
+                    al_at(Fctx, 1),
+                    al_at(Fctx, 11)
+                ),
+                {values, Nv, St1_1, Tr1_1} = xav_a64_sa_step_generic(
                     Ins,
                     P0,
                     P1,
@@ -3105,37 +3183,9 @@ end, 390, al_wrap((xav_i2(Ins) bsl (al_wrap((xav_i3(Ins) * 16)) band 63))));
                     SpRel,
                     SpOff,
                     al_at(Fctx, 6),
-                    xav_a64_sa_str_pay_ld_p(Op, Ins, Imap, I, SpOff, al_at(Fctx, 8), al_at(Fctx, 1), al_at(Fctx, 10))
+                    (Pk > 0)
                 ),
-                StM_1 = ((St1_1 band 1023) bor case ((St1_1 band 2048) =:= 0) of
-    true -> 0;
-    false -> 512
-end),
-                TrM = case ((St1_1 band 2048) =:= 0) of
-                    true -> Tr1_1;
-                    false -> (Tr1_1 bor 4294967296)
-                end,
-                Acc0_1 = case (StM_1 =:= 0) of
-                    true -> Acc;
-                    false -> al_put(Acc, 5, (al_at(Acc, 5) bor StM_1))
-                end,
-                Acc1_4 = case (TrM =:= 0) of
-                    true -> Acc0_1;
-                    false -> al_put(Acc0_1, 7, xav_a64_sa_tr_or(al_at(Acc0_1, 7), TrM))
-                end,
-                So1_7 = xav_a64_sa_step_u8idx(
-                    Op,
-                    Ins,
-                    SpOff,
-                    case al_truthy(IsRo) of
-                        true -> xav_a64_sa_step_ro_ubnd(Op, Ins, Imap, I, SpOff, al_at(Nv, 15));
-                        false -> al_at(Nv, 15)
-                    end
-                ),
-                Xk1_5 = case ((xav_a64_gpr_write_mask(Ins) band 1) =:= 0) of
-                    true -> X0k;
-                    false -> -281474976710657
-                end,
+                {values, So1_7, Acc1_4, Xk1_5} = xav_a64_sa_blk_gen_post(Op, Ins, Imap, I, IsRo, SpOff, SpRel, Nv, St1_1, Tr1_1, Pk, Vb0, X0k, Acc),
                 xav_a64_sa_blk_step(
                     Fctx,
                     S,
@@ -3530,21 +3580,6 @@ xav_a64_sa_edge_nt5_p(Imap, S, I0, EqEdge) ->
         false -> nil
     end.
 
-%% Full fail-closed 8-element top summary for GPR return mask `rm` (taints every return lane, FP, TC, may-t5, sinks & TC reads).
-% local
-% -spec xav_a64_sa_top_sum(integer()) -> list().
-xav_a64_sa_top_sum(Rm) ->
-    al_vec([
-        (Rm bor (al_wrap((4294902015 bsl 8)) bor (1099511627776 bor 6597069766656))),
-        1099511627775,
-        1099511627775,
-        1099511627775,
-        1099511627775,
-        (1048575 bor (al_wrap((1023 bsl 20)) bor al_wrap((65535 bsl 30)))),
-        -281474976710657,
-        8589934591
-    ]).
-
 %% Min-block-id worklist solver for `xav-a64-sa-eval-fn`: visits sequential diamond CFGs in 1 pass (never O(D^2) waves)
 %% and cold-path loops without sweep exhaustion, failing closed to full return + store-sink summary on fuel exhaustion.
 % local
@@ -3798,13 +3833,57 @@ xav_a64_sa_solve(Inq, InM, Cfg, Fctx, Acc, Fuel) ->
         end
     end.
 
-%% Evaluate 8-element summary `(vec gen gout0 gout1 fout0 fout1 meta err-k tc-rd)` of `cfg` in linear time; when multiple
-%% exact TC slots `512..568` are read without wildcard bit 32, prune slots proven never to reach any return/store/TC-out.
+%% Run one CFG summary pass over `cfg` under `fctx` from entry state `(p0, p1, p3, p4, p5, fp0, fp1, fph, spm0, tcm0)`.
 % local
-% -spec xav_a64_sa_eval_fn(list(), map(), integer(), integer(), xai_int_int_map(), integer(), boolean(), xai_str_int_map(), integer()) -> list().
-xav_a64_sa_eval_fn(Cfg, Sums, CloGen, CloStin, CloAstin, RetM, HasFp, Xlens, FnFl) ->
+% -spec xav_a64_sa_run_pass(list(), list(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer()) -> list().
+xav_a64_sa_run_pass(Cfg, Fctx, P0, P1, P3, P4, P5, Fp0, Fp1, Fph, Spm0, Tcm0) ->
+    Acc0 = al_vec([0, 0, 0, 0, 0, 0, -281474976710658, 0, 0, 0]),
+    case (al_nth(2, Cfg) =:= 1) of
+        true ->
+            Br = al_at(al_nth(1, Cfg), 0),
+            {values, _St, Acc1, _D} = xav_a64_sa_blk_step(
+                Fctx,
+                al_car(Br),
+                al_car(Br),
+                al_cdr(Br),
+                P0,
+                P1,
+                0,
+                P3,
+                P4,
+                P5,
+                Fp0,
+                Fp1,
+                Fph,
+                Spm0,
+                Tcm0,
+                nil,
+                nil,
+                0,
+                1,
+                nil,
+                -281474976710657,
+                Acc0
+            ),
+            Acc1;
+        false ->
+            St0 = al_vec([P0, P1, 0, P3, P4, P5, Fp0, Fp1, Fph, Spm0, Tcm0, nil, nil, 0, 1, nil, -281474976710657]),
+            xav_a64_sa_solve(
+                [0],
+                al_put(#{}, 0, St0),
+                Cfg,
+                Fctx,
+                Acc0,
+                al_wrap((256 + al_wrap((al_nth(2, Cfg) * 48))))
+            )
+    end.
+
+%% Evaluate 10-element summary `(vec gen gout0 gout1 fout0 fout1 meta err-k tc-rd oc cs)` of `cfg` in linear time.
+% local
+% -spec xav_a64_sa_eval_fn(list(), map(), integer(), integer(), xai_int_int_map(), integer(), integer(), boolean(), xai_str_int_map(), integer()) -> list().
+xav_a64_sa_eval_fn(Cfg, Sums, CloGen, CloStin, CloAstin, CloCs, RetM, HasFp, Xlens, FnFl) ->
     case ((not (is_list(Cfg) andalso Cfg =/= [])) orelse (al_nth(2, Cfg) =< 0)) of
-        true -> al_vec([0, 0, 0, 0, 0, 0, -281474976710658, 0]);
+        true -> al_vec([0, 0, 0, 0, 0, 0, -281474976710658, 0, 0, 0]);
         false ->
             P0 = 4504149450301441,
             P1 = 2147745824,
@@ -3817,10 +3896,12 @@ xav_a64_sa_eval_fn(Cfg, Sums, CloGen, CloStin, CloAstin, RetM, HasFp, Xlens, FnF
                 false -> 0
             end,
             Fph = case al_truthy(HasFp) of
-                true -> 4294901760;
+                true -> 280379759984640;
                 false -> 0
             end,
             Spm0 = xav_a64_spm_pack(536870912, 0, 31, 0, 31),
+            Tcm0 = 576460751498117120,
+            IndBlks = al_cons(al_nth(4, Cfg), al_at(al_nth(5, Cfg), 0)),
             Fctx = al_vec([
                 al_nth(0, Cfg),
                 al_nth(3, Cfg),
@@ -3832,49 +3913,10 @@ xav_a64_sa_eval_fn(Cfg, Sums, CloGen, CloStin, CloAstin, RetM, HasFp, Xlens, FnF
                 CloAstin,
                 Xlens,
                 FnFl,
-                al_cons(al_nth(4, Cfg), al_at(al_nth(5, Cfg), 0))
+                CloCs,
+                IndBlks
             ]),
-            Acc0 = al_vec([0, 0, 0, 0, 0, 0, -281474976710658, 0]),
-            Tcm0 = 576460751498117120,
-            Res = case (al_nth(2, Cfg) =:= 1) of
-                true ->
-                    Br = al_at(al_nth(1, Cfg), 0),
-                    {values, _St, Acc1, _D} = xav_a64_sa_blk_step(
-                        Fctx,
-                        al_car(Br),
-                        al_car(Br),
-                        al_cdr(Br),
-                        P0,
-                        P1,
-                        0,
-                        0,
-                        0,
-                        0,
-                        Fp0,
-                        Fp1,
-                        Fph,
-                        Spm0,
-                        Tcm0,
-                        nil,
-                        nil,
-                        0,
-                        1,
-                        nil,
-                        -281474976710657,
-                        Acc0
-                    ),
-                    Acc1;
-                false ->
-                    St0 = al_vec([P0, P1, 0, 0, 0, 0, Fp0, Fp1, Fph, Spm0, Tcm0, nil, nil, 0, 1, nil, -281474976710657]),
-                    xav_a64_sa_solve(
-                        [0],
-                        al_put(#{}, 0, St0),
-                        Cfg,
-                        Fctx,
-                        Acc0,
-                        al_wrap((256 + al_wrap((al_nth(2, Cfg) * 48))))
-                    )
-            end,
+            Res = xav_a64_sa_run_pass(Cfg, Fctx, P0, P1, 0, 0, 0, Fp0, Fp1, Fph, Spm0, Tcm0),
             Tr0 = al_at(Res, 7),
             Tr8 = (Tr0 band 255),
             Thi = al_wrap((((Tr0 bsr 51) band 255) bsl 51)),
@@ -3897,48 +3939,10 @@ xav_a64_sa_eval_fn(Cfg, Sums, CloGen, CloStin, CloAstin, RetM, HasFp, Xlens, FnF
                                 CloAstin,
                                 Xlens,
                                 FnFl,
-                                al_cons(al_nth(4, Cfg), al_at(al_nth(5, Cfg), 0))
+                                CloCs,
+                                IndBlks
                             ]),
-                            Acc2 = al_vec([0, 0, 0, 0, 0, 0, -281474976710658, 0]),
-                            Pr = case (al_nth(2, Cfg) =:= 1) of
-                                true ->
-                                    Br_1 = al_at(al_nth(1, Cfg), 0),
-                                    {values, _St_1, A1, _D_1} = xav_a64_sa_blk_step(
-                                        Fctx2,
-                                        al_car(Br_1),
-                                        al_car(Br_1),
-                                        al_cdr(Br_1),
-                                        0,
-                                        0,
-                                        0,
-                                        0,
-                                        0,
-                                        0,
-                                        0,
-                                        0,
-                                        0,
-                                        Spm0,
-                                        268435456,
-                                        nil,
-                                        nil,
-                                        0,
-                                        1,
-                                        nil,
-                                        -281474976710657,
-                                        Acc2
-                                    ),
-                                    A1;
-                                false ->
-                                    St2 = al_vec([0, 0, 0, 0, 0, 0, 0, 0, 0, Spm0, 268435456, nil, nil, 0, 1, nil, -281474976710657]),
-                                    xav_a64_sa_solve(
-                                        [0],
-                                        al_put(#{}, 0, St2),
-                                        Cfg,
-                                        Fctx2,
-                                        Acc2,
-                                        al_wrap((256 + al_wrap((al_nth(2, Cfg) * 48))))
-                                    )
-                            end,
+                            Pr = xav_a64_sa_run_pass(Cfg, Fctx2, 0, 0, 0, 0, 0, 0, 0, 0, Spm0, 268435456),
                             U8 = xav_a64_sa_sum_used8(Pr),
                             S8 = (al_at(Pr, 5) band 255),
                             (Thi bor (((Tr0 band 8589934336) bor (Tr8 band U8)) bor (2199023255552 bor al_wrap(((Tr8 band S8) bsl 33)))))
@@ -3962,108 +3966,91 @@ xav_a64_sa_eval_fn(Cfg, Sums, CloGen, CloStin, CloAstin, RetM, HasFp, Xlens, FnF
                                 CloAstin,
                                 Xlens,
                                 FnFl,
-                                al_cons(al_nth(4, Cfg), al_at(al_nth(5, Cfg), 0))
+                                CloCs,
+                                IndBlks
                             ]),
-                            Acc3 = al_vec([0, 0, 0, 0, 0, 0, -281474976710658, 0]),
-                            Prh = case (al_nth(2, Cfg) =:= 1) of
-                                true ->
-                                    Br_2 = al_at(al_nth(1, Cfg), 0),
-                                    {values, _St_2, A1_1, _D_2} = xav_a64_sa_blk_step(
-                                        Fctx3,
-                                        al_car(Br_2),
-                                        al_car(Br_2),
-                                        al_cdr(Br_2),
-                                        0,
-                                        0,
-                                        0,
-                                        0,
-                                        0,
-                                        0,
-                                        0,
-                                        0,
-                                        0,
-                                        Spm0,
-                                        268435456,
-                                        nil,
-                                        nil,
-                                        0,
-                                        1,
-                                        nil,
-                                        -281474976710657,
-                                        Acc3
-                                    ),
-                                    A1_1;
-                                false ->
-                                    St3 = al_vec([0, 0, 0, 0, 0, 0, 0, 0, 0, Spm0, 268435456, nil, nil, 0, 1, nil, -281474976710657]),
-                                    xav_a64_sa_solve(
-                                        [0],
-                                        al_put(#{}, 0, St3),
-                                        Cfg,
-                                        Fctx3,
-                                        Acc3,
-                                        al_wrap((256 + al_wrap((al_nth(2, Cfg) * 48))))
-                                    )
-                            end,
+                            Prh = xav_a64_sa_run_pass(Cfg, Fctx3, 0, 0, 0, 0, 0, 0, 0, 0, Spm0, 268435456),
                             Sh = (al_at(Prh, 5) band 255),
                             (Tr1 bor (1125899906842624 bor al_wrap(((Trh band Sh) bsl 42))))
                     end;
                 false -> Tr1
             end,
-            case (Tr2 =:= Tr0) of
+            Res1 = case (Tr2 =:= Tr0) of
                 true -> Res;
                 false -> al_put(Res, 7, Tr2)
+            end,
+            FctxOc = al_vec([
+                al_nth(0, Cfg),
+                al_nth(3, Cfg),
+                Sums,
+                CloGen,
+                RetM,
+                CloStin,
+                0,
+                CloAstin,
+                Xlens,
+                (FnFl bor 4),
+                CloCs,
+                IndBlks
+            ]),
+            Res2 = case ((al_at(Res1, 8) band 1048575) =:= 0) of
+                true -> Res1;
+                false ->
+                    xav_a64_sa_finalize_oc(
+                        Res1,
+                        xav_a64_sa_run_pass(Cfg, FctxOc, P0, P1, 0, 0, 0, Fp0, Fp1, Fph, Spm0, Tcm0)
+                    )
+            end,
+            case (not al_truthy(xav_a64_sa_may_use_cs_p(al_nth(0, Cfg), 0, al_len(al_nth(0, Cfg)), Sums, CloCs))) of
+                true -> Res2;
+                false ->
+                    Rc = xav_a64_sa_run_pass(
+                        Cfg,
+                        Fctx,
+                        0,
+                        0,
+                        281474976710656,
+                        9008298900602882,
+                        4295491648,
+                        0,
+                        0,
+                        0,
+                        Spm0,
+                        Tcm0
+                    ),
+                    RnoC = case ((al_at(Rc, 8) band 1048575) =:= 0) of
+                        true -> Rc;
+                        false ->
+                            xav_a64_sa_run_pass(
+                                Cfg,
+                                FctxOc,
+                                0,
+                                0,
+                                281474976710656,
+                                9008298900602882,
+                                4295491648,
+                                0,
+                                0,
+                                0,
+                                Spm0,
+                                Tcm0
+                            )
+                    end,
+                    Cs9 = xav_a64_sa_pack_cs(Rc, RnoC),
+                    case (Cs9 =:= 0) of
+                        true -> Res2;
+                        false -> al_put(Res2, 9, Cs9)
+                    end
             end
     end.
-
-%% Pointwise union of two 8-element function summaries (preserves exact TC-sink bits 33..50 only when both sides agree).
-% local
-% -spec xav_a64_sa_sum_or(list(), list()) -> list().
-xav_a64_sa_sum_or(A, B) ->
-    Ta = al_at(A, 7),
-    Tb = al_at(B, 7),
-    Ha = ((Ta bsr 51) band 255),
-    Hb = ((Tb bsr 51) band 255),
-    Tlo = (((Ta band 8589934591) bor (Tb band 8589934591)) bor al_wrap((case (Ha > Hb) of
-    true -> Ha;
-    false -> Hb
-end bsl 51))),
-    Pa = (not ((Ta band 2199023255552) =:= 0)),
-    Pb = (not ((Tb band 2199023255552) =:= 0)),
-    Qa = (not ((Ta band 1125899906842624) =:= 0)),
-    Qb = (not ((Tb band 1125899906842624) =:= 0)),
-    T7a = case (al_truthy(Pa) andalso al_truthy(Pb) andalso ((Tlo band 4294967296) =:= 0)) of
-        true -> (Tlo bor (2199023255552 bor al_wrap(((((Ta bsr 33) band 255) bor ((Tb bsr 33) band 255)) bsl 33))));
-        false -> Tlo
-    end,
-    T7 = case (al_truthy(Qa) andalso al_truthy(Qb) andalso ((Tlo band 4294967296) =:= 0)) of
-        true -> (T7a bor (1125899906842624 bor al_wrap(((((Ta bsr 42) band 255) bor ((Tb bsr 42) band 255)) bsl 42))));
-        false -> T7a
-    end,
-    al_vec([
-        (al_at(A, 0) bor al_at(B, 0)),
-        (al_at(A, 1) bor al_at(B, 1)),
-        (al_at(A, 2) bor al_at(B, 2)),
-        (al_at(A, 3) bor al_at(B, 3)),
-        (al_at(A, 4) bor al_at(B, 4)),
-        (al_at(A, 5) bor al_at(B, 5)),
-        xav_a64_sa_errk_join(al_at(A, 6), al_at(B, 6)),
-        T7
-    ]).
-
-%% Fail-closed top-summary fill for every function in `order` when the module fixpoint exhausts its step fuel.
-% local
-% -spec xav_a64_sa_fail_closed(list(), map()) -> {map(), integer(), integer(), xai_int_int_map()}.
-xav_a64_sa_fail_closed(Order, Sums) ->
-    Top = xav_a64_sa_top_sum(255),
-    {values, xav_list_fold(fun(Acc, Nm) -> al_put(Acc, Nm, Top) end, Sums, Order), al_at(Top, 0), 1023, al_put(#{}, -1, 1023)}.
 
 %% Amortized-O(1) callee-first FIFO worklist for module static-label summaries: runs in linear time on arbitrary DAG call
 %% chains (e.g. 2,000+ deep), converges cyclic and self-recursive call graphs, and fails closed on fuel exhaustion.
 % local
-% -spec xav_a64_sa_wl(list(), list(), xai_str_set(), map(), map(), map(), integer(), integer(), xai_int_int_map(), list(), xai_str_int_map(), list(), xai_str_set(), map(), list(), list(), integer()) -> {map(), integer(), integer(), xai_int_int_map()}.
-xav_a64_sa_wl(Qf, Qb, Inq, Cfgm, Callers, Sums, CloGen, CloStin, CloAstin, MvSets, RmvM, IcallLs, Fpfns, Ataken, Order, Wmeta, Fuel) ->
+% -spec xav_a64_sa_wl(list(), list(), xai_str_set(), map(), map(), map(), integer(), integer(), xai_int_int_map(), integer(), list(), xai_str_int_map(), list(), xai_str_set(), map(), list(), list(), integer()) -> {map(), integer(), integer(), xai_int_int_map(), integer()}.
+xav_a64_sa_wl(Qf, Qb, Inq, Cfgm, Callers, Sums, CloGen, CloStin, CloAstin, CloCs, MvSets, RmvM, IcallLs, Fpfns, Ataken, Order, Wmeta, Fuel) ->
     case ((Qf =:= nil orelse Qf =:= []) andalso (Qb =:= nil orelse Qb =:= [])) of
-        true -> {values, Sums, CloGen, CloStin, CloAstin};
+        true -> {values, Sums, CloGen, CloStin, CloAstin, CloCs};
         false -> case (Fuel =< 0) of
             true -> xav_a64_sa_fail_closed(Order, Sums);
             false -> case (Qf =:= nil orelse Qf =:= []) of
@@ -4077,6 +4064,7 @@ xav_a64_sa_wl(Qf, Qb, Inq, Cfgm, Callers, Sums, CloGen, CloStin, CloAstin, MvSet
                     CloGen,
                     CloStin,
                     CloAstin,
+                    CloCs,
                     MvSets,
                     RmvM,
                     IcallLs,
@@ -4102,6 +4090,7 @@ xav_a64_sa_wl(Qf, Qb, Inq, Cfgm, Callers, Sums, CloGen, CloStin, CloAstin, MvSet
                             CloGen,
                             CloStin,
                             CloAstin,
+                            CloCs,
                             MvSets,
                             RmvM,
                             IcallLs,
@@ -4126,6 +4115,7 @@ end),
                             CloGen,
                             CloStin,
                             CloAstin,
+                            CloCs,
                             xav_a64_sa_fn_ret_m(Nm, MvSets, RmvM),
                             maps:is_key(Nm, Fpfns),
                             al_at(Wmeta, 0),
@@ -4148,6 +4138,7 @@ end),
                                     CloGen,
                                     CloStin,
                                     CloAstin,
+                                    CloCs,
                                     MvSets,
                                     RmvM,
                                     IcallLs,
@@ -4160,10 +4151,10 @@ end),
                             false ->
                                 HasAt = (al_len(Ataken) > 0),
                                 Cg1 = case ((not al_truthy(HasAt)) orelse maps:is_key(Nm, Ataken)) of
-                                    true -> (CloGen bor al_at(Nv, 0));
+                                    true -> (CloGen bor (al_at(Nv, 0) bor xav_a64_sa_oc_ataken_gen(Nv)));
                                     false -> CloGen
                                 end,
-                                StM = (al_at(Nv, 5) band 1023),
+                                StM = ((al_at(Nv, 5) band 1023) bor xav_a64_sa_oc_ataken_stin(Nv)),
                                 Cs1 = case maps:is_key(Nm, Ataken) of
                                     true -> (CloStin bor StM);
                                     false -> CloStin
@@ -4179,12 +4170,19 @@ end),
                                         end;
                                     false -> CloAstin
                                 end,
+                                Ccs1 = case ((not al_truthy(HasAt)) orelse maps:is_key(Nm, Ataken)) of
+                                    true -> (CloCs bor al_at(Nv, 9));
+                                    false -> CloCs
+                                end,
                                 CsWl = case maps:is_key(Nm, al_at(Wmeta, 3)) of
                                     true -> al_cons(Nm, al_map_get_or(Callers, Nm, nil));
                                     false -> al_map_get_or(Callers, Nm, nil)
                                 end,
                                 {values, Qb1, Inq2} = xav_a64_sa_wl_enq(CsWl, al_at(Wmeta, 4), Qb, Inq1),
-                                {values, Qb2, Inq3} = case (((not (Cg1 =:= CloGen)) orelse (not (Cs1 =:= CloStin)) orelse (not (Ca1 =:= CloAstin))) andalso
+                                {values, Qb2, Inq3} = case (((not (Cg1 =:= CloGen)) orelse
+                                        (not (Cs1 =:= CloStin)) orelse
+                                        (not (Ca1 =:= CloAstin)) orelse
+                                        (not (Ccs1 =:= CloCs))) andalso
                                     (is_list(IcallLs) andalso IcallLs =/= [])) of
                                     true -> xav_a64_sa_wl_enq(IcallLs, al_at(Wmeta, 4), Qb1, Inq2);
                                     false -> {values, Qb1, Inq2}
@@ -4199,6 +4197,7 @@ end),
                                     Cg1,
                                     Cs1,
                                     Ca1,
+                                    Ccs1,
                                     MvSets,
                                     RmvM,
                                     IcallLs,
@@ -4288,7 +4287,7 @@ xav_a64_build_sa_ret(Cfgs, Cfgm, MvSets, RmvM, MirFns, Lmod) ->
     Selfrec = al_at(Sets3, 1),
     WrSet = al_at(Sets3, 2),
     case ((AdrFns =:= nil orelse AdrFns =:= []) andalso (not al_truthy(ExtClo))) of
-        true -> al_vec([#{}, 0, Icalls, Fpfns0, 0, #{}, T5p, RoSet, nil, #{}]);
+        true -> al_vec([#{}, 0, Icalls, Fpfns0, 0, #{}, T5p, RoSet, nil, #{}, 0]);
         false ->
             {values, Order0, Callers} = xav_a64_cg_order_callers(Cfgs, Cfgm),
             Xlens = xav_a64_build_xstr_lens(MirFns, Lmod, RoSet),
@@ -4317,7 +4316,11 @@ xav_a64_build_sa_ret(Cfgs, Cfgm, MvSets, RmvM, MirFns, Lmod) ->
                 true -> al_put(#{}, -1, 1023);
                 false -> #{}
             end,
-            {values, Sums, CloGen, CloStin, CloAstin} = xav_a64_sa_wl(
+            Ccs0 = case al_truthy(ExtClo) of
+                true -> 126100789566636031;
+                false -> 0
+            end,
+            {values, Sums, CloGen, CloStin, CloAstin, CloCs} = xav_a64_sa_wl(
                 Order,
                 nil,
                 Inq0,
@@ -4327,6 +4330,7 @@ xav_a64_build_sa_ret(Cfgs, Cfgm, MvSets, RmvM, MirFns, Lmod) ->
                 Cg0,
                 Cs0,
                 Ca0,
+                Ccs0,
                 MvSets,
                 RmvM,
                 IcallLs,
@@ -4345,26 +4349,30 @@ xav_a64_build_sa_ret(Cfgs, Cfgm, MvSets, RmvM, MirFns, Lmod) ->
             (not ((al_at(V, 0) band 1099511627776) =:= 0))
     end end, nil, Sums)
             end,
-            al_vec([Sums, CloGen, Icalls, Fpfns, CloStin, CloAstin, T5p, RoSet, HasTco, Xlens])
+            al_vec([Sums, CloGen, Icalls, Fpfns, CloStin, CloAstin, T5p, RoSet, HasTco, Xlens, CloCs])
     end.
 
 %% Packed 41-bit static-label taint returned by call `ins` (`bl` or `blr`) from state `st` and `ctx` in O(1): applies
 %% the precomputed module summary (`sums`/`clo-gen`) and runtime field-reader pass-through (`xav-a64-rt-sa-pass-mask`)
-%% to caller's tainted GPR, FP, and TC extra-argument inputs with zero per-call callee re-walks.
+%% to caller's tainted GPR (`x0..x7`, `x19..x27`), FP (`d0..d31`), and TC extra-argument inputs.
 % -spec xav_a64_call_sa_pack(list(), list(), list()) -> integer().
 xav_a64_call_sa_pack(Ins, St, Ctx) ->
     Op = al_car(Ins),
     SaInfo = al_at(Ctx, 9),
     Sums = al_at(SaInfo, 0),
     CloGen = al_at(SaInfo, 1),
+    CloCs = case (al_len(SaInfo) >= 11) of
+        true -> al_at(SaInfo, 10);
+        false -> 0
+    end,
     case (Op =:= blr) of
-        true -> CloGen;
+        true -> xav_a64_sa_cs_pack_word(CloCs, St, CloGen);
         false ->
             Tgt = xav_i1(Ins),
             case (not is_list(Tgt)) of
-                true -> CloGen;
+                true -> xav_a64_sa_cs_pack_word(CloCs, St, CloGen);
                 false -> case ((Tgt =:= "rt_call_clo") orelse (Tgt =:= "rt_b_funcall") orelse (Tgt =:= "rt_b_apply")) of
-                    true -> CloGen;
+                    true -> xav_a64_sa_cs_pack_word(CloCs, St, CloGen);
                     false -> case al_truthy(xav_str_starts_with_p(Tgt, "rt_")) of
                         true -> Pm = xav_a64_rt_sa_pass_mask(Tgt),
                         SaAll = ((al_at(St, 25) band 1073741823) bor (al_at(St, 25) bsr 30)),
@@ -4373,7 +4381,8 @@ xav_a64_call_sa_pack(Ins, St, Ctx) ->
                             false -> 0
                         end;
                         false -> Sv = al_map_get_or(Sums, Tgt, nil),
-                        FsaCs = (al_at(St, 28) band 4294902015),
+                        FsaAll = al_at(St, 28),
+                        FsaCs = (FsaAll band 4294902015),
                         FpKeep = case ((not (FsaCs =:= 0)) andalso (not maps:is_key(Tgt, al_at(SaInfo, 3)))) of
                             true -> al_wrap((FsaCs bsl 8));
                             false -> 0
@@ -4388,7 +4397,7 @@ xav_a64_call_sa_pack(Ins, St, Ctx) ->
                                     false -> (SaRaw bsr 30)
                                 end,
                                 Sa8 = (((SaRaw band 1073741823) bor SaHi) band 255),
-                                Fin = case (FsaCs =:= 0) of
+                                Fin = case (FsaAll =:= 0) of
                                     true -> 0;
                                     false -> 256
                                 end,
@@ -4418,7 +4427,18 @@ xav_a64_call_sa_pack(Ins, St, Ctx) ->
                                     true -> 4398046511104;
                                     false -> 0
                                 end,
-                                (X0Hi bor (X1Hi bor (X1GenOnly bor (FpKeep bor (xav_a64_sa_eval_sum(Sv, In10) band 1152914907537080319)))))
+                                xav_a64_sa_cs_pack(
+                                    Sv,
+                                    St,
+                                    xav_a64_sa_oc_pack(
+                                        Sv,
+                                        St,
+                                        Sa8,
+                                        FsaAll,
+                                        Tcin,
+                                        (X0Hi bor (X1Hi bor (X1GenOnly bor (FpKeep bor (xav_a64_sa_eval_sum(Sv, In10) band 1152914907537080319)))))
+                                    )
+                                )
                         end
                     end
                 end

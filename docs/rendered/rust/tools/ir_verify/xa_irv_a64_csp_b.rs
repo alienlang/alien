@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 205 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 215 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -5370,6 +5370,291 @@ fn xav_a64_csp_entry_fix_filt(af: Vec<Val>, eqv: HashMap<Val, Val>, bid: i64, fu
         } else {
             m
         }
+    }
+}
+
+/// True when `ins` names a callee-saved/high GPR in `19..27` or calls a target whose `sv[9]` (`cs`) summary is non-zero.
+// local
+fn xav_a64_sa_ins_cs_p(ins: Vec<Val>, sums: HashMap<Val, Val>, clo_cs: i64) -> bool {
+    let op = head(ins);
+    let a1 = xav_i1(ins);
+    let a2 = xav_i2(ins);
+    let a3 = xav_i3(ins);
+    if ((al_truthy(&(fixnump(a1))) && (a1 >= 19) && (a1 <= 27)) ||
+        (al_truthy(&(fixnump(a2))) && (a2 >= 19) && (a2 <= 27)) ||
+        (al_truthy(&(fixnump(a3))) && (a3 >= 19) && (a3 <= 27))) {
+        true
+    } else if al_truthy(&({
+        let __xar_case_k = op;
+        if __xar_case_k == sym("blr") || __xar_case_k == sym("br") {
+            true
+        } else {
+            None
+        }
+    })) {
+        (!(clo_cs == 0))
+    } else if al_truthy(&({
+        let __xar_case_k = op;
+        if __xar_case_k == sym("bl") || __xar_case_k == sym("b") || __xar_case_k == sym("b-far") || __xar_case_k == sym("bcond") || __xar_case_k == sym("bcond-far") || __xar_case_k == sym("cbz") || __xar_case_k == sym("cbz-far") || __xar_case_k == sym("cbnz") || __xar_case_k == sym("cbnz-far") || __xar_case_k == sym("tbz") || __xar_case_k == sym("tbz-far") || __xar_case_k == sym("tbnz") || __xar_case_k == sym("tbnz-far") {
+            true
+        } else {
+            None
+        }
+    })) {
+        let tg = {
+            let __xar_case_k = op;
+            if __xar_case_k == sym("bl") || __xar_case_k == sym("b") || __xar_case_k == sym("b-far") {
+                a1
+            } else if __xar_case_k == sym("tbz") || __xar_case_k == sym("tbz-far") || __xar_case_k == sym("tbnz") || __xar_case_k == sym("tbnz-far") {
+                a3
+            } else {
+                a2
+            }
+        };
+        if (!stringp(tg)) {
+            None
+        } else if ((tg == "rt_call_clo") ||
+            (tg == "rt_b_funcall") ||
+            (tg == "rt_b_apply") ||
+            (tg == "rt_tail_guard")) {
+            (!(clo_cs == 0))
+        } else {
+            let sv = al_map_get_or(sums, tg, None);
+            (vecp(sv) && ((sv.len() >= 10) && (!(al_at(sv, 9) == 0))))
+        }
+    } else {
+        None
+    }
+}
+
+/// True when any instruction in `imap[i..n)` may read `x19..x27` or invoke a callee with non-zero `sv[9]` (`cs`) summary.
+pub fn xav_a64_sa_may_use_cs_p(imap: Vec<Val>, i: i64, n: i64, sums: HashMap<Val, Val>, clo_cs: i64) -> bool {
+    if (i >= n) {
+        None
+    } else if al_truthy(&(xav_a64_sa_ins_cs_p(al_at(imap, i), sums, clo_cs))) {
+        true
+    } else {
+        xav_a64_sa_may_use_cs_p(imap, al_wrap((i + 1)), n, sums, clo_cs)
+    }
+}
+
+/// Pack 57-bit `sv[9]` callee-saved GPR (`x19..x27`, bits `0..8`) summary from normal `res-cs` and `no-oc` probe `rno-cs`.
+pub fn xav_a64_sa_pack_cs(res_cs: Vec<Val>, rno_cs: Vec<Val>) -> i64 {
+    let ret_g = (xav_a64_sa_sum_p10_union(al_at(res_cs, 1), al_at(res_cs, 2)) & 511);
+    let ret_f = ((xav_a64_sa_sum_p10_union(al_at(res_cs, 3), al_at(res_cs, 4)) | ((al_at(res_cs, 5) >> 20) & 1023)) & 511);
+    let ret_tc = ((al_at(res_cs, 5) >> 10) & 511);
+    let cs_ret = (ret_g | (ret_f | ret_tc));
+    let cs_stin = (al_at(res_cs, 5) & 511);
+    let oc0 = al_at(res_cs, 8);
+    let oc_s0 = (oc0 & 511);
+    let oc_v0 = ((oc0 >> 10) & 511);
+    let oc_all = (oc_s0 | oc_v0);
+    let oc_wr = (if (oc_all == 0) { 0 } else { ((al_at(rno_cs, 5) & 511) & oc_all) });
+    let rg_no = if (oc_all == 0) {
+        0
+    } else {
+        (xav_a64_sa_sum_p10_union(al_at(rno_cs, 1), al_at(rno_cs, 2)) & 511)
+    };
+    let rf_no = if (oc_all == 0) {
+        0
+    } else {
+        ((xav_a64_sa_sum_p10_union(al_at(rno_cs, 3), al_at(rno_cs, 4)) | ((al_at(rno_cs, 5) >> 20) & 1023)) & 511)
+    };
+    let rtc_no = (if (oc_all == 0) { 0 } else { ((al_at(rno_cs, 5) >> 10) & 511) });
+    let oc_ret = (if (oc_all == 0) { 0 } else { ((rg_no | (rf_no | rtc_no)) & oc_all) });
+    let keep = (oc_wr | oc_ret);
+    let oc_s = (oc_s0 & keep);
+    let oc_v = (oc_v0 & keep);
+    let rfp = (if ((ret_f | (rf_no & oc_all)) == 0) { 0 } else { 18014398509481984 });
+    let rtc = (if ((ret_tc | (rtc_no & oc_all)) == 0) { 0 } else { 36028797018963968 });
+    let rsh = (if ((!(cs_ret == 0)) && (!(((oc0 >> 40) & 511) == 0))) { 72057594037927936 } else { 0 });
+    (cs_ret | (al_wrap((cs_stin << 9)) | (al_wrap((oc_s << 18)) | (al_wrap((oc_v << 27)) | (al_wrap((oc_wr << 36)) | (al_wrap((oc_ret << 45)) | (rfp | (rtc | rsh))))))))
+}
+
+/// Fold callee `sv[9]` across caller's `x19..x27` (`k = 0..8`), returning `(values bwr bret ns nv out-sh mv-hit)`.
+// local
+fn xav_a64_sa_call_cs_loop(k: i64, cs9: i64, p3: i64, p4: i64, p5: i64, sp_off: Option<XaiIntIntMap>, no_oc: bool, bwr: i64, bret: i64, ns: i64, nv: i64, osh: i64, mvh: bool) -> (i64, i64, i64, i64, i64, bool) {
+    if (k >= 9) {
+        (bwr, bret, ns, nv, osh, mvh)
+    } else {
+        let r = al_wrap((19 + k));
+        let kb = xav_bit(k);
+        let pr = xav_a64_p_get(r, 0, 0, 0, p3, p4, p5);
+        if (pr == 0) {
+            xav_a64_sa_call_cs_loop(al_wrap((k + 1)), cs9, p3, p4, p5, sp_off, no_oc, bwr, bret, ns, nv, osh, mvh)
+        } else {
+            let in_ret = (!((cs9 & kb) == 0));
+            let in_st = (!(((cs9 >> 9) & kb) == 0));
+            let in_s = (!(((cs9 >> 18) & kb) == 0));
+            let in_v = (!(((cs9 >> 27) & kb) == 0));
+            let in_owr = (!(((cs9 >> 36) & kb) == 0));
+            let in_oret = (!(((cs9 >> 45) & kb) == 0));
+            let p10 = (pr & 1023);
+            let mv_p = (!((pr & 2048) == 0));
+            let gen_p = (!((pr & 1024) == 0));
+            let ck = (if sp_off.is_none() { 0 } else { al_map_get_or(sp_off, al_wrap((300 + r)), 0) });
+            let rsh_in = xav_a64_sa_reg_shifted_p(sp_off, r);
+            let gen_bad = if al_truthy(&(gen_p)) {
+                al_or(
+                    (if al_truthy(&(in_s)) { (!al_truthy(&(xav_a64_sa_str_base_mark_p(ck)))) } else { None }),
+                    || (if al_truthy(&(in_v)) { (!al_truthy(&(xav_a64_sa_vec_base_mark_p(ck)))) } else { None })
+                )
+            } else {
+                None
+            };
+            let sh_p = (if (!(p10 == 0)) { (if al_truthy(&(no_oc)) { no_oc } else { rsh_in }) } else { None });
+            let bk = ((if al_truthy(&(gen_bad)) { 1024 } else { 0 }) | (if al_truthy(&(sh_p)) { p10 } else { 0 }));
+            let bwr1 = (bwr | ((if al_truthy(&(in_st)) { (p10 | (if al_truthy(&(mv_p)) { 512 } else { 0 })) } else { 0 }) | if ((al_truthy(&(in_s)) || al_truthy(&(in_v))) && al_truthy(&(in_owr))) {
+                (bk & 1023)
+            } else {
+                0
+            }));
+            let bret1 = (bret | ((if al_truthy(&(in_ret)) { pr } else { 0 }) | (if ((al_truthy(&(in_s)) || al_truthy(&(in_v))) && al_truthy(&(in_oret))) { bk } else { 0 })));
+            let ns1 = if ((!al_truthy(&(no_oc))) &&
+                    al_truthy(&(in_s)) &&
+                    (al_truthy(&(in_owr)) || al_truthy(&(in_oret))) &&
+                    (!al_truthy(&(sh_p)))) {
+                (ns | p10)
+            } else {
+                ns
+            };
+            let nv1 = if ((!al_truthy(&(no_oc))) &&
+                    al_truthy(&(in_v)) &&
+                    (al_truthy(&(in_owr)) || al_truthy(&(in_oret))) &&
+                    (!al_truthy(&(sh_p)))) {
+                (nv | p10)
+            } else {
+                nv
+            };
+            let osh1 = if (al_truthy(&(in_ret)) && (al_truthy(&(rsh_in)) || (!((cs9 & 72057594037927936) == 0)))) {
+                (osh | (255 | (if ((cs9 & 36028797018963968) == 0) { 0 } else { 256 })))
+            } else {
+                osh
+            };
+            let mvh1 = (if al_truthy(&(mvh)) { mvh } else { (if al_truthy(&(in_st)) { mv_p } else { None }) });
+            xav_a64_sa_call_cs_loop(al_wrap((k + 1)), cs9, p3, p4, p5, sp_off, no_oc, bwr1, bret1, ns1, nv1, osh1, mvh1)
+        }
+    }
+}
+
+/// Propagate callee `sv[9]` (`x19..x27` implicit-arg contract) in summary pass, returning `(values np0 np1 nfp0 nfp1 ntc acc osh)`.
+pub fn xav_a64_sa_call_cs(sv: Option<Vec<Val>>, p3: i64, p4: i64, p5: i64, sp_off: Option<XaiIntIntMap>, np0: i64, np1: i64, nfp0: i64, nfp1: i64, ntc: Option<(XaiIntIntMap, i64)>, no_oc: bool, acc: Vec<Val>) -> (i64, i64, i64, i64, Option<(XaiIntIntMap, i64)>, Vec<Val>, i64) {
+    if (sv.is_none() ||
+        (sv.len() < 10) ||
+        (al_at(sv, 9) == 0) ||
+        ((p3 == 0) && (p4 == 0) && (p5 == 0))) {
+        (np0, np1, nfp0, nfp1, ntc, acc, 0)
+    } else {
+        let cs9 = al_at(sv, 9);
+        let (bwr, bret, ns, nv, osh, mvh) = xav_a64_sa_call_cs_loop(0, cs9, p3, p4, p5, sp_off, no_oc, 0, 0, 0, 0, 0, None);
+        let p5w = if (bret == 0) {
+            0
+        } else {
+            (bret | (al_wrap((bret << 12)) | (al_wrap((bret << 24)) | (al_wrap((bret << 36)) | al_wrap((bret << 48))))))
+        };
+        let p3w = (if (bret == 0) { 0 } else { (bret | (al_wrap((bret << 12)) | al_wrap((bret << 24)))) });
+        let t0 = (if (bret == 0) { np0 } else { (np0 | p5w) });
+        let t1 = (if (bret == 0) { np1 } else { (np1 | p3w) });
+        let tfp0 = (if ((!(bret == 0)) && (!((cs9 & 18014398509481984) == 0))) { (nfp0 | p5w) } else { nfp0 });
+        let tfp1 = (if ((!(bret == 0)) && (!((cs9 & 18014398509481984) == 0))) { (nfp1 | p3w) } else { nfp1 });
+        let ttc = if ((!(bret == 0)) && (!((cs9 & 36028797018963968) == 0))) {
+            xav_a64_sa_tc_or_unk(ntc, bret)
+        } else {
+            ntc
+        };
+        let acc0 = (if (bwr == 0) { acc } else { map_put(acc, 5, (al_at(acc, 5) | bwr)) });
+        let acc0b = (if al_truthy(&(mvh)) { map_put(acc0, 7, (al_at(acc0, 7) | 4294967296)) } else { acc0 });
+        let noc = (if al_truthy(&(no_oc)) { 0 } else { (ns | al_wrap((nv << 10))) });
+        let acc1 = (if (noc == 0) { acc0b } else { map_put(acc0b, 8, (al_at(acc0b, 8) | noc)) });
+        (t0, t1, tfp0, tfp1, ttc, acc1, osh)
+    }
+}
+
+/// Loop over `x19..x27` (`k = 0..8`) returning 9-bit mask of tainted registers violating `oc-s`/`oc-v` in `consts`.
+// local
+fn xav_a64_sa_cs_oc_bad_loop(k: i64, sa_cs: i64, oc_s: i64, oc_v: i64, consts: XaiIntIntMap, bad: i64) -> i64 {
+    if (k >= 9) {
+        bad
+    } else {
+        let kb = xav_bit(k);
+        if ((sa_cs & kb) == 0) {
+            xav_a64_sa_cs_oc_bad_loop(al_wrap((k + 1)), sa_cs, oc_s, oc_v, consts, bad)
+        } else {
+            let ck = al_map_get_or(consts, al_wrap((19 + k)), 0);
+            let fail = (
+                ((!((oc_s & kb) == 0)) && (!al_truthy(&(xav_a64_sa_str_base_mark_p(ck))))) ||
+                ((!((oc_v & kb) == 0)) && (!al_truthy(&(xav_a64_sa_vec_base_mark_p(ck)))))
+            );
+            xav_a64_sa_cs_oc_bad_loop(al_wrap((k + 1)), sa_cs, oc_s, oc_v, consts, (if al_truthy(&(fail)) { (bad | kb) } else { bad }))
+        }
+    }
+}
+
+/// Return bits `19..27` of `x19..x27` violating direct store-sink (`cs-stin`) or `cs-oc-wr` of `cs9` in main pass `st`.
+pub fn xav_a64_sa_cs_bad_store_word(cs9: i64, st: Vec<Val>) -> i64 {
+    if (cs9 == 0) {
+        0
+    } else {
+        let sa_raw = al_at(st, 25);
+        let sa_cs = ((((sa_raw & 1073741823) | (sa_raw >> 30)) >> 19) & 511);
+        if (sa_cs == 0) {
+            0
+        } else {
+            let h0 = (sa_cs & ((cs9 >> 9) & 511));
+            let oc_wr = ((cs9 >> 36) & 511);
+            let h1 = if (oc_wr == 0) {
+                0
+            } else {
+                (xav_a64_sa_cs_oc_bad_loop(0, sa_cs, ((cs9 >> 18) & 511), ((cs9 >> 27) & 511), al_at(st, 13), 0) & oc_wr)
+            };
+            al_wrap(((h0 | h1) << 19))
+        }
+    }
+}
+
+/// Wrapper around `xav-a64-sa-cs-bad-store-word` extracting `sv[9]` from nullable summary `sv`.
+pub fn xav_a64_sa_cs_bad_store(sv: Option<Vec<Val>>, st: Vec<Val>) -> i64 {
+    if (vecp(sv) && (sv.len() >= 10)) {
+        xav_a64_sa_cs_bad_store_word(al_at(sv, 9), st)
+    } else {
+        0
+    }
+}
+
+/// Override `xav-a64-call-sa-pack` result `pack` when caller's tainted `x19..x27` hits `cs-ret` or violates `cs-oc-ret` in `cs9`.
+pub fn xav_a64_sa_cs_pack_word(cs9: i64, st: Vec<Val>, pack: i64) -> i64 {
+    if (cs9 == 0) {
+        pack
+    } else {
+        let sa_raw = al_at(st, 25);
+        let sa_cs = ((((sa_raw & 1073741823) | (sa_raw >> 30)) >> 19) & 511);
+        if (sa_cs == 0) {
+            pack
+        } else {
+            let h0 = (sa_cs & (cs9 & 511));
+            let oc_ret = ((cs9 >> 45) & 511);
+            let h1 = if ((!(h0 == 0)) || (oc_ret == 0)) {
+                0
+            } else {
+                (xav_a64_sa_cs_oc_bad_loop(0, sa_cs, ((cs9 >> 18) & 511), ((cs9 >> 27) & 511), al_at(st, 13), 0) & oc_ret)
+            };
+            if ((h0 | h1) == 0) {
+                pack
+            } else {
+                let fp_b = (if ((cs9 & 18014398509481984) == 0) { 0 } else { al_wrap((4294902015 << 8)) });
+                let tc_b = (if ((cs9 & 36028797018963968) == 0) { 0 } else { 1099511627776 });
+                ((pack & 1152914907537080319) | (255 | (fp_b | tc_b)))
+            }
+        }
+    }
+}
+
+/// Wrapper around `xav-a64-sa-cs-pack-word` extracting `sv[9]` from nullable summary `sv`.
+pub fn xav_a64_sa_cs_pack(sv: Option<Vec<Val>>, st: Vec<Val>, pack: i64) -> i64 {
+    if (vecp(sv) && (sv.len() >= 10)) {
+        xav_a64_sa_cs_pack_word(al_at(sv, 9), st, pack)
+    } else {
+        pack
     }
 }
 
