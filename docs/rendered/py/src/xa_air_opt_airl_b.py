@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 190 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 192 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3901,4 +3901,92 @@ def xa_air_opt_gvn_neg_l_key(key):
         return ("l.ule:" + al_sub(key, 6, n))
     else:
         return None
+
+# Fast O(1) zero-allocation check: if `bref` (`(blk-ref tgt args)`) can be bypassed through a 0-param non-handler
+# 0-inst or 1-const `(jump J ...)` block in `blocks`/`blkidx`, return `J`; otherwise return `nil`.
+# local
+def xa_air_brs_arm_hop(bref, bnm, blocks, blkidx):
+    tgt = nth(1, bref)
+    args = nth(2, bref)
+    bid = (blkidx.get(tgt) if ((args is None) and (not al_equal(tgt, bnm))) else None)
+    if (bid is None):
+        return None
+    else:
+        b = al_vec_ref(blocks, bid)
+        tm = xa_air_blk_term(b)
+        tas = (None if (tm is None) else xa_air_term_args(tm))
+        if ((xa_air_blk_params(b) is None) and
+            (not al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(b), "handler"))) and
+            (not (tm is None)) and
+            al_equal(xa_air_opt_licm_opstr(xa_air_term_op(tm)), "jump") and
+            pairp(tas) and
+            (tail(tas) is None) and
+            pairp(head(tas)) and
+            al_eq(head(head(tas)), sym("blk-ref")) and
+            (not al_equal(nth(1, head(tas)), tgt)) and
+            (not al_equal(nth(1, head(tas)), bnm))):
+            ni = xa_air_v_ninsts(xa_air_blk_insts(b))
+            if (al_num_eq(ni, 0) or
+                (al_num_eq(ni, 1) and
+                    al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(xa_air_v_inst_at(xa_air_blk_insts(b), 0))), "h.const"))):
+                return nth(1, head(tas))
+            else:
+                return None
+        else:
+            return None
+
+# Fast O(nb) zero-allocation pre-check: true iff `blocks[i..nb-1]` contains at least one `br` whose two arms can
+# possibly resolve to the same join block (same-target `br` or 0/1-inst-const diamond). Sound superset of
+# `xa-air-brs-rewrite-blks`.
+def xa_air_brs_has_cand_p(blocks, blkidx, i: int, nb: int) -> bool:
+    if (i >= nb):
+        return None
+    else:
+        blk = al_vec_ref(blocks, i)
+        tm = xa_air_blk_term(blk)
+        targs = (None if (tm is None) else xa_air_term_args(tm))
+        hit = (
+            (
+                lambda bnm:
+                    (
+                        lambda t1:
+                            (
+                                lambda t2:
+                                    (
+                                        True
+                                        if (al_equal(t1, t2) and (not al_equal(t1, bnm)))
+                                        else (
+                                            lambda j1:
+                                                (
+                                                    lambda j2:
+                                                        (
+                                                            (al_bool((not (j1 is None))) and (al_equal(j1, t2) and al_bool((not al_equal(j1, bnm))))) or
+                                                            (
+                                                                (al_bool((not (j2 is None))) and (al_equal(t1, j2) and al_bool((not al_equal(j2, bnm))))) or
+                                                                (
+                                                                    al_bool((not (j1 is None))) and
+                                                                    (al_bool((not (j2 is None))) and (al_equal(j1, j2) and al_bool((not al_equal(j1, bnm)))))
+                                                                )
+                                                            )
+                                                        )
+                                                )(xa_air_brs_arm_hop(nth(2, targs), bnm, blocks, blkidx))
+                                        )(xa_air_brs_arm_hop(nth(1, targs), bnm, blocks, blkidx))
+                                    )
+                            )(nth(1, nth(2, targs)))
+                    )(nth(1, nth(1, targs)))
+            )(xa_air_blk_name(blk))
+            if ((not (tm is None)) and
+                al_equal(xa_air_opt_licm_opstr(xa_air_term_op(tm)), "br") and
+                al_num_eq(xa_list_len(targs), 3) and
+                al_truthy(xa_air_opt_licm_var_p(nth(0, targs))) and
+                pairp(nth(1, targs)) and
+                al_eq(head(nth(1, targs)), sym("blk-ref")) and
+                pairp(nth(2, targs)) and
+                al_eq(head(nth(2, targs)), sym("blk-ref")))
+            else None
+        )
+        if al_truthy(hit):
+            return True
+        else:
+            return xa_air_brs_has_cand_p(blocks, blkidx, al_wrap((i + 1)), nb)
 

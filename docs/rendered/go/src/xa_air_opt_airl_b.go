@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 190 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 192 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5621,6 +5621,86 @@ func xaAirOptGvnNegLKey(key any) any {
 		return alCat("l.ule:", alSub(key, 6, n))
 	} else {
 		return nil
+	}
+}
+
+// Fast O(1) zero-allocation check: if `bref` (`(blk-ref tgt args)`) can be bypassed through a 0-param non-handler
+// 0-inst or 1-const `(jump J ...)` block in `blocks`/`blkidx`, return `J`; otherwise return `nil`.
+// local
+func xaAirBrsArmHop(bref any, bnm any, blocks any, blkidx any) any {
+	tgt := nth(1, bref)
+	args := nth(2, bref)
+	bid := func() any { if ((args == nil) && (!(alEqual(tgt, bnm)))) { return alGet(blkidx, tgt) }; return nil }()
+	if (bid == nil) {
+		return nil
+	} else {
+		b := alVecRef(blocks, bid)
+		tm := xaAirBlkTerm(b)
+		tas := func() any { if (tm == nil) { return nil }; return xaAirTermArgs(tm) }()
+		if ((xaAirBlkParams(b) == nil) &&
+			(!(alTruthy(xaAirOptTagsHasP(xaAirBlkAttrs(b), "handler")))) &&
+			(!(tm == nil)) &&
+			alEqual(xaAirOptLicmOpstr(xaAirTermOp(tm)), "jump") &&
+			pairp(tas) &&
+			(alTail(tas) == nil) &&
+			pairp(alHead(tas)) &&
+			alEq(alHead(alHead(tas)), alSym("blk-ref")) &&
+			(!(alEqual(nth(1, alHead(tas)), tgt))) &&
+			(!(alEqual(nth(1, alHead(tas)), bnm)))) {
+			ni := xaAirVNinsts(xaAirBlkInsts(b))
+			if ((ni == 0) ||
+				((ni == 1) &&
+					alEqual(xaAirOptLicmOpstr(xaAirInstOp(xaAirVInstAt(xaAirBlkInsts(b), 0))), "h.const"))) {
+				return nth(1, alHead(tas))
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Fast O(nb) zero-allocation pre-check: true iff `blocks[i..nb-1]` contains at least one `br` whose two arms can
+// possibly resolve to the same join block (same-target `br` or 0/1-inst-const diamond). Sound superset of
+// `xa-air-brs-rewrite-blks`.
+func xaAirBrsHasCandP(blocks any, blkidx any, i int64, nb int64) bool {
+	if (i >= nb) {
+		return nil
+	} else {
+		blk := alVecRef(blocks, i)
+		tm := xaAirBlkTerm(blk)
+		targs := func() any { if (tm == nil) { return nil }; return xaAirTermArgs(tm) }()
+		hit := func() any {
+			if ((!(tm == nil)) &&
+				alEqual(xaAirOptLicmOpstr(xaAirTermOp(tm)), "br") &&
+				(xaListLen(targs) == 3) &&
+				alTruthy(xaAirOptLicmVarP(nth(0, targs))) &&
+				pairp(nth(1, targs)) &&
+				alEq(alHead(nth(1, targs)), alSym("blk-ref")) &&
+				pairp(nth(2, targs)) &&
+				alEq(alHead(nth(2, targs)), alSym("blk-ref"))) {
+				bnm := xaAirBlkName(blk)
+				t1 := nth(1, nth(1, targs))
+				t2 := nth(1, nth(2, targs))
+				if (alEqual(t1, t2) && (!(alEqual(t1, bnm)))) {
+					return true
+				} else {
+					j1 := xaAirBrsArmHop(nth(1, targs), bnm, blocks, blkidx)
+					j2 := xaAirBrsArmHop(nth(2, targs), bnm, blocks, blkidx)
+					return (((!(j1 == nil)) && alEqual(j1, t2) && (!(alEqual(j1, bnm)))) ||
+						((!(j2 == nil)) && alEqual(t1, j2) && (!(alEqual(j2, bnm)))) ||
+						((!(j1 == nil)) && (!(j2 == nil)) && alEqual(j1, j2) && (!(alEqual(j1, bnm)))))
+				}
+			} else {
+				return nil
+			}
+		}()
+		if alTruthy(hit) {
+			return true
+		} else {
+			return xaAirBrsHasCandP(blocks, blkidx, alWrap((i + 1)), nb)
+		}
 	}
 }
 
