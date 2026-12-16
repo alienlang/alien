@@ -552,10 +552,10 @@ def vdev_notify (mmio : Slice) (q : W) : Option (Prod W Slice) :=
 
 /-- Extracted from Typed Alien-S `(def blk_submit ...)`. -/
 def blk_submit (q : Slice) (qpa : W) (sector : W) (data_op : W) (n : W) : Option (Prod W Slice) :=
-  if ((BitVec.slt q.len (1024 : W)) || ((BitVec.slt qpa (0 : W)) || ((qpa &&& (1023 : W)) != (0 : W)))) then
+  if ((BitVec.slt q.len (1024 : W)) || ((BitVec.sle qpa (0 : W)) || ((qpa &&& (1023 : W)) != (0 : W)))) then
   some ((-1 : W), q)
   else
-  if ((BitVec.slt n (512 : W)) || ((BitVec.slt (1048576 : W) n) || (((n &&& (511 : W)) != (0 : W)) || ((BitVec.slt sector (0 : W)) || (BitVec.slt data_op (0 : W)))))) then
+  if ((BitVec.slt n (512 : W)) || ((BitVec.slt (1048576 : W) n) || (((n &&& (511 : W)) != (0 : W)) || ((BitVec.slt sector (0 : W)) || (BitVec.slt data_op (512 : W)))))) then
   some ((-1 : W), q)
   else
   let op_1 : W := (data_op &&& (1 : W))
@@ -594,7 +594,7 @@ def blk_done (q : Slice) : Option (Prod W Slice) :=
 
 /-- Extracted from Typed Alien-S `(def net_post ...)`. -/
 def net_post (q : Slice) (addr : W) (ln : W) (rx : W) : Option (Prod W Slice) :=
-  if ((BitVec.slt ln (26 : W)) || ((BitVec.slt (4096 : W) ln) || (BitVec.slt addr (0 : W)))) then
+  if ((BitVec.slt ln (26 : W)) || ((BitVec.slt (4096 : W) ln) || (BitVec.sle addr (0 : W)))) then
   some ((-1 : W), q)
   else
   Option.bind (vq_desc q (0 : W) addr ln (if (rx == (0 : W)) then (0 : W) else (2 : W))) (fun (cl_1, q_2) =>
