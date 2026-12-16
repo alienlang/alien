@@ -741,46 +741,46 @@
       },
       "audited_dsp_kernels_us_median": {
         "celt_imdct_960": {
-          "x64_direct": 2.61,
-          "c11": 2.78,
-          "libopus_avx2": 3.69,
-          "x64_speedup": 1.41,
-          "c11_speedup": 1.33
+          "x64_direct": 1.3,
+          "c11": 2.66,
+          "libopus_avx2": 3.02,
+          "x64_speedup": 2.32,
+          "c11_speedup": 1.11
         },
         "celt_mdct_960": {
-          "x64_direct": 3.11,
-          "c11": 3.27,
-          "libopus_avx2": 3.91,
-          "x64_speedup": 1.26,
+          "x64_direct": 1.5,
+          "c11": 2.67,
+          "libopus_avx2": 3.27,
+          "x64_speedup": 2.18,
           "c11_speedup": 1.2
         },
         "pitch_xcorr": {
-          "x64_direct": 1.22,
-          "c11": 1.34,
-          "libopus_avx2": 1.98,
-          "x64_speedup": 1.62,
-          "c11_speedup": 1.48
+          "x64_direct": 0.52,
+          "c11": 1.17,
+          "libopus_avx2": 2.11,
+          "x64_speedup": 4.06,
+          "c11_speedup": 1.79
         },
         "silk_resamp_8k": {
-          "x64_direct": 0.58,
+          "x64_direct": 0.52,
           "c11": 0.99,
-          "libopus_avx2": 3.45,
-          "x64_speedup": 5.95,
-          "c11_speedup": 3.48
+          "libopus_avx2": 2.26,
+          "x64_speedup": 4.35,
+          "c11_speedup": 2.29
         },
         "silk_resamp_12k": {
-          "x64_direct": 0.59,
-          "c11": 1.01,
-          "libopus_avx2": 3.71,
-          "x64_speedup": 6.29,
-          "c11_speedup": 3.67
+          "x64_direct": 0.52,
+          "c11": 0.98,
+          "libopus_avx2": 2.52,
+          "x64_speedup": 4.85,
+          "c11_speedup": 2.57
         },
         "silk_resamp_16k": {
-          "x64_direct": 0.65,
-          "c11": 1.14,
-          "libopus_avx2": 3.99,
-          "x64_speedup": 6.14,
-          "c11_speedup": 3.5
+          "x64_direct": 0.56,
+          "c11": 1.12,
+          "libopus_avx2": 2.8,
+          "x64_speedup": 5.0,
+          "c11_speedup": 2.51
         }
       },
       "pure_alien_codec_us_per_20ms": {
