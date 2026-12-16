@@ -925,19 +925,24 @@
 ;; never by the machine call of another AIR call.
 (def- xav-a64-csp-anchor-err ((af vec) (v vec) (ov vec) (bound map) (sp vec) (nm str) (ds list) (a list) (loc str) (hm map) (cm map)) -> (? str)
   (if (xav-a64-csp-dup-anchor-p a)
-    (xav-a64-csp-dup-anchor-err af v ov nm ds a)
+    (xav-a64-csp-dup-anchor-err af v ov nm ds a hm)
     (xav-a64-csp-main-anchor-err af v ov bound sp nm ds a loc hm cm)))
 
 ;; Diagnostic for a duplicate-range anchor `(dup J POS LOC)` of value `nm` at `(bid idx pos)`, or nil: index J lies in
-;; a duplicate range of the value's AIR instruction, which is no call or identity copy, result position 0, and writes
-;; register LOC.
-(def- xav-a64-csp-dup-anchor-err ((af vec) (v vec) (ov vec) (nm str) (ds list) (a list)) -> (? str)
+;; a duplicate range of the value's AIR instruction (or of the immediately following block terminator when `pi` is an
+;; `l.*.ovf`/`l.*.c` fused into it), which is no call or identity copy, result position 0, and writes register LOC.
+(def- xav-a64-csp-dup-anchor-err ((af vec) (v vec) (ov vec) (nm str) (ds list) (a list) (hm map)) -> (? str)
   (let* ((j (nth 1 a))
          (ow (if (and (fx>= j 0) (fx< j (vec-len v))) (at ov j) nil))
          (pi (xav-a64-csp-air-ins af (nth 0 ds) (nth 1 ds)))
          (slot (xav-a64-csp-loc-slot (nth 3 a))))
     (cond
-      ((not (and (vecp ow) (equal (at ow 2) "dup") (fx= (at ow 0) (nth 0 ds)) (fx= (at ow 1) (nth 1 ds))))
+      ((not (and (vecp ow) (equal (at ow 2) "dup") (fx= (at ow 0) (nth 0 ds))
+                 (or (fx= (at ow 1) (nth 1 ds))
+                     (and (pairp pi) (member (nth 1 pi) '("l.add.ovf" "l.sub.ovf" "l.mul.ovf" "l.add.c" "l.sub.c"))
+                          (fx= (at ow 1) (fx+ (nth 1 ds) 1))
+                          (fx= (at ow 1) (vec-len (at (at (at af 10) (nth 0 ds)) 6)))
+                          (xav-a64-csp-fused-into-p hm v (nth 0 ds) (nth 1 ds) (at ow 1))))))
        (cat "duplicate def anchor of " nm " lies outside the duplicates of its AIR instruction"))
       ((or (null pi) (xav-a64-csp-call-op-p (nth 1 pi)) (xav-a64-csp-copy-op-p (nth 1 pi)) (not (fx= (nth 2 a) 0)) (not (fx= (nth 2 ds) 0)))
        (cat "duplicate def anchor of " nm " on no computed result"))
@@ -1309,40 +1314,53 @@
             m)))
       (map) cm)))
 
-;; Spec list `((v . root) ...)` / `((k . word) ...)` for one `l.select` arm `arg`, or `'skip` for non-scalar constants.
-(def- xav-a64-csp-lsel-arm-specs (arg (eqv map) (consts map)) -> any
+;; Group scalar constant values in `consts` (`nm -> fixnum-word`) by exact machine word `cw -> ((v . root) ...)`
+;; so CSE-shared identical `h.const` registers (`nil`, `t`, fixnum) match equivalent constant `l.select` arms.
+(def- xav-a64-csp-const-groups ((consts map) (eqv map)) -> map
+  (map-fold
+    (lambda ((m map) (nm str) cw) -> map
+      (if (fixnump cw)
+        (let* ((it (cons 'v (xav-a64-csp-root eqv nm 16)))
+               (cur (get-or m cw nil)))
+          (if (member it cur) m (put m cw (cons it cur))))
+        m))
+    (map) consts))
+
+;; Spec list `((v . root) ...)` / `((k . word) ...)` for one `l.select` arm `arg`, or nil for non-scalar constants.
+(def- xav-a64-csp-lsel-arm-specs (arg (eqv map) (consts map) (cgrp map)) -> list
   (cond
-    ((null arg) (list (cons 'k 7)))
-    ((eq arg t) (list (cons 'k 15)))
+    ((null arg) (cons (cons 'k 7) (get-or cgrp 7 nil)))
+    ((eq arg t) (cons (cons 'k 15) (get-or cgrp 15 nil)))
     ((symbolp arg)
      (let* ((v (xav-a64-csp-atom arg))
             (r (xav-a64-csp-root eqv v 16)))
        (if (has consts v)
          (let ((cw (get consts v)))
-           (if (fixnump cw) (list (cons 'v r) (cons 'k cw)) 'skip))
+           (if (fixnump cw) (cons (cons 'k cw) (get-or cgrp cw (list (cons 'v r)))) nil))
          (list (cons 'v r)))))
     ((and (pairp arg) (equal (xav-a64-csp-head arg) "i") (fixnump (nth 1 arg))
           (fx>= (nth 1 arg) -35184372088832) (fx<= (nth 1 arg) 35184372088831))
-     (list (cons 'k (fxshl (nth 1 arg) 3))))
-    (t 'skip)))
+     (let ((cw (fxshl (nth 1 arg) 3))) (cons (cons 'k cw) (get-or cgrp cw nil))))
+    (t nil)))
 
 ;; Map `root -> arm-specs` for heap-pointer `val`-typed `l.select` instructions in `af` with trackable arm operands.
 (def- xav-a64-csp-lsel-map ((af vec) (eqv map) (gcs map) (consts map)) -> map
-  (xav-list-fold
-    (lambda ((m map) b) -> map
-      (xav-list-fold
-        (lambda ((m2 map) (pi list)) -> map
-          (let ((ds (nth 0 pi)) (args (nth 2 pi)))
-            (if (and (equal (nth 1 pi) "l.select") (pairp ds) (null (cdr ds)) (fx= (xav-list-len args) 3))
-              (let ((rt (xav-a64-csp-root eqv (car (car ds)) 16)))
-                (if (not (member (get-or gcs rt nil) '(t tag0)))
-                  m2
-                  (let ((s1 (xav-a64-csp-lsel-arm-specs (nth 1 args) eqv consts))
-                        (s2 (xav-a64-csp-lsel-arm-specs (nth 2 args) eqv consts)))
-                    (if (or (eq s1 'skip) (eq s2 'skip)) m2 (put m2 rt (append s1 s2))))))
-              m2)))
-        m (at b 3)))
-    (map) (at af 1)))
+  (let ((cgrp (xav-a64-csp-const-groups consts eqv)))
+    (xav-list-fold
+      (lambda ((m map) b) -> map
+        (xav-list-fold
+          (lambda ((m2 map) (pi list)) -> map
+            (let ((ds (nth 0 pi)) (args (nth 2 pi)))
+              (if (and (equal (nth 1 pi) "l.select") (pairp ds) (null (cdr ds)) (fx= (xav-list-len args) 3))
+                (let ((rt (xav-a64-csp-root eqv (car (car ds)) 16)))
+                  (if (not (member (get-or gcs rt nil) '(t tag0)))
+                    m2
+                    (let ((s1 (xav-a64-csp-lsel-arm-specs (nth 1 args) eqv consts cgrp))
+                          (s2 (xav-a64-csp-lsel-arm-specs (nth 2 args) eqv consts cgrp)))
+                      (if (or (null s1) (null s2)) m2 (put m2 rt (append s1 s2))))))
+                m2)))
+          m (at b 3)))
+      (map) (at af 1))))
 
 ;; Refine `r` (and unmodified inputs of a preceding `orr-r`, skipping pure stores) to tag0, honoring GPR write mask `wr`.
 (def- xav-a64-csp-refine-tag0-pair-wr ((st vec) (v vec) (ps i64) (idx i64) (r i64) (wr i64) (gcs map)) -> vec
