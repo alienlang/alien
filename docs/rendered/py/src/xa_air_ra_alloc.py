@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 250 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 249 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1746,28 +1746,39 @@ def xa_air_ra_rp_prefix(dv: list[int], lm, p: int, n: int, cur: int, lc: int, ac
         a = (al_wrap((acc + 1)) if ((c >= thr) and (l > 0)) else acc)
         return xa_air_ra_rp_prefix(i64_vec_set(dv, p, a), lm, al_wrap((p + 1)), n, c, l, a, thr)
 
-# Largest interval end of `ivs` (at least `m`).
-def xa_air_ra_rp_max_end(ivs, m):
+# Single-pass scan returning `(max-end . scratch-cnt)` (with `scratch-cnt` capped at `thr`).
+# When `scratch-cnt < thr`, raw scratch pressure can never reach `thr` at any position, skipping both `!i64-vec` allocations.
+# local
+def xa_air_ra_rp_max_and_cnt(ivs, m: int, cnt: int, thr: int):
     if (ivs is None):
-        return m
+        return cons(m, cnt)
     else:
-        return xa_air_ra_rp_max_end(tail(ivs), xa_air_ra_max2(m, head(ivs)[3]))
+        iv = head(ivs)
+        m1 = xa_air_ra_max2(m, iv[3])
+        c1 = (al_wrap((cnt + 1)) if ((cnt < thr) and al_truthy(xa_air_ra_rp_scratch_iv_p(iv))) else cnt)
+        return xa_air_ra_rp_max_and_cnt(tail(ivs), m1, c1, thr)
 
 # Scratch-pressure prefix counts of the intervals `ivs` (`pre[p]`: the positions up to p, inside a loop of the blocks
 # `ord` with depths `dv` and spans `spans`, where the competing intervals fill the `thr` registers raws may use), or nil
-# when no position does, `thr` is not positive or the function is empty.
-def xa_air_ra_raw_pressure(ivs, thr, ord, dv, spans):
-    maxp = xa_air_ra_rp_max_end(ivs, -1)
-    if ((thr <= 0) or (maxp < 0)):
+# when no position does, `thr` is not positive, the function is acyclic (`dv` is nil), or fewer than `thr` scratch
+# intervals exist.
+def xa_air_ra_raw_pressure_maxp(ivs, thr: int, ord, dv, spans):
+    if ((thr <= 0) or (dv is None)):
         return None
     else:
-        n = al_wrap((maxp + 1))
-        lm = xa_air_ra_rp_loop_marks(ord, dv, spans, ([0] * n))
-        pre = xa_air_ra_rp_prefix(xa_air_ra_rp_diff(ivs, ([0] * n)), lm, 0, n, 0, 0, 0, thr)
-        if al_num_eq(al_vec_ref(pre, maxp), 0):
+        mc = xa_air_ra_rp_max_and_cnt(ivs, -1, 0, thr)
+        maxp = head(mc)
+        cnt = tail(mc)
+        if ((maxp < 0) or (cnt < thr)):
             return None
         else:
-            return pre
+            n = al_wrap((maxp + 1))
+            lm = xa_air_ra_rp_loop_marks(ord, dv, spans, ([0] * n))
+            pre = xa_air_ra_rp_prefix(xa_air_ra_rp_diff(ivs, ([0] * n)), lm, 0, n, 0, 0, 0, thr)
+            if al_num_eq(al_vec_ref(pre, maxp), 0):
+                return None
+            else:
+                return pre
 
 # True when one of the ascending ranges `rs` holds a scratch-pressure position of the prefix counts `pre`.
 def xa_air_ra_raw_hot_p(pre, rs):
@@ -1792,20 +1803,6 @@ def xa_air_ra_raw_hot_p(pre, rs):
         return True
     else:
         return xa_air_ra_raw_hot_p(pre, tail(rs))
-
-# Scratch-pressure prefix counts for the linear scan of `ivs` on `target` (blocks `blks` laid out in `order` with spans
-# `spans`): only where raws may not use the root registers (`allow-raw-root-p` nil), with the threshold the size of the
-# raw candidate pool (scratch and rawsave), and only inside loops: outside one, a root register's save and restore
-# cost more than the spill it avoids, and occupant relocation still finds a root register where one pays off.
-def xa_air_ra_lx_raw_pressure(ivs, target, allow_raw_root_p, order, blks, spans):
-    if (al_truthy(allow_raw_root_p) or (spans is None)):
-        return None
-    else:
-        dv = xa_air_ra_loop_depths(order, blks)
-        if (dv is None):
-            return None
-        else:
-            return xa_air_ra_raw_pressure(ivs, xa_list_len(xa_air_ra_tgt_idx_pools_vec(target)[4]), order, dv, spans)
 
 # Binds `iv` to register index `i` (name `nm`) in `loc-map` and updates `active` and `pm`, then resumes `ls-loop-u`.
 # local
@@ -3250,15 +3247,26 @@ def xa_air_ra_allocate_opts(mfn, target, need_moves_p):
                 al_bool((not al_truthy(allow_gc_p))) and
                 al_bool((not al_truthy(xa_air_ra_mfn_may_stage_p(mfn))))
             )
+            blks = mfn[3]
+            spans = xa_air_ra_ivinfo_blk_spans(ivinfo)
+            nv = al_len(mfn[2])
+            has_ecs = (xa_air_ra_has_any_ecs_p(order, blks) if (nv < 16777216) else None)
+            want_rp = (al_bool((not al_truthy(allow_raw_root_p))) and al_bool((not (spans is None))))
+            dv = (xa_air_ra_loop_depths(order, blks) if (al_truthy(has_ecs) or al_truthy(want_rp)) else None)
             st = xa_air_ra_ls_run(sorted_ivs, xa_air_ra_lx_loop_cx(
-                xa_air_ra_lx_context(target, clob_map, allow_gc_p, allow_raw_root_p, True, xa_air_ra_lx_raw_pressure(sorted_ivs, target, allow_raw_root_p, order, mfn[3], xa_air_ra_ivinfo_blk_spans(ivinfo)), sorted_ivs),
+                xa_air_ra_lx_context(target, clob_map, allow_gc_p, allow_raw_root_p, True, (
+                    xa_air_ra_raw_pressure_maxp(sorted_ivs, xa_list_len(xa_air_ra_tgt_idx_pools_vec(target)[4]), order, dv, spans)
+                    if (al_truthy(want_rp) and (not (dv is None)))
+                    else None
+                ), sorted_ivs),
                 target,
                 order,
-                mfn[3],
-                xa_air_ra_ivinfo_blk_spans(ivinfo),
-                al_len(mfn[2]),
-                sorted_ivs
-            ), target, [sym("lazy"), order, mfn[3], mfn[2]])
+                blks,
+                spans,
+                has_ecs,
+                sorted_ivs,
+                dv
+            ), target, [sym("lazy"), order, blks, mfn[2]])
             homes = xa_air_ra_lx_spill_homes_opt(st, allow_gc_p, al_bool((not al_equal(xa_air_ra_tgt_name(target), "aarch64"))))
             return xa_air_ra_finalize_frame_and_res_live(sym("full"), mfn, target, order, ivinfo, ivs, homes[0], homes[1], homes[2], homes[3], None, need_moves_p, st[4], live_in)
 

@@ -299,13 +299,12 @@
     (cat "AOST1" (bpk-u8 0) (bpk-u16 1) (bpk-u32 (trustanchorset-trust-epoch t)) (bpk-u32 (trustanchorset-device-class t))
          (bpk-u8 (trustanchorset-thr-platform t)) (bpk-u8 (trustanchorset-thr-release t))
          (bpk-u8 (trustanchorset-thr-store t)) (bpk-u8 (trustanchorset-thr-recovery t)) (trustanchorset-aosbs1-pin t)
-         (bpk-u16 (len (trustanchorset-anchors t))) (anchors-wire (trustanchorset-anchors t) "")))
+         (bpk-u16 (len (trustanchorset-anchors t))) (anchors-wire (trustanchorset-anchors t) (strbuf-new (fx* (len (trustanchorset-anchors t)) 1985)))))
 
-  ;; Concatenated anchor entries.
-  (def- anchors-wire ((ks (list TrustKey)) (acc str)) -> str
-    (if (null ks)
-        acc
-      (anchors-wire (cdr ks) (cat acc (bpk-u8 (trustkey-role (car ks))) (trustkey-ed-pk (car ks)) (trustkey-mldsa-pk (car ks))))))
+  ;; Concatenated anchor entries into an affine strbuf.
+  (def- anchors-wire ((ks (list TrustKey)) (sb !strbuf)) -> str
+    (if (null ks) (strbuf-to-str sb)
+      (anchors-wire (cdr ks) (strbuf-push-str! (strbuf-push-str! (strbuf-push-byte! sb (fxand (trustkey-role (car ks)) 255)) (trustkey-ed-pk (car ks))) (trustkey-mldsa-pk (car ks))))))
 
   ;; Decode and structurally validate AOST1_wire (Section 4.2; key validity is os_boot_sig's): version 1,
   ;; trust_epoch >= 1, device_class >= 1, 1 <= n <= 32, roles in {1, 2, 4, 8}, platform and release thresholds
@@ -384,13 +383,12 @@
 
   ;; SigBlock = u8(count) || entries (key ids strictly ascending; the caller sorts).
   (def bpk-sigblock-encode ((es (list SigEntry))) -> str
-    (cat (bpk-u8 (len es)) (sig-entries-wire es "")))
+    (cat (bpk-u8 (len es)) (sig-entries-wire es (strbuf-new (fx* (len es) 3405)))))
 
-  ;; Concatenated SigBlock entries.
-  (def- sig-entries-wire ((es (list SigEntry)) (acc str)) -> str
-    (if (null es)
-        acc
-      (sig-entries-wire (cdr es) (cat acc (sigentry-key-id (car es)) (sigentry-ed-sig (car es)) (sigentry-mldsa-sig (car es))))))
+  ;; Concatenated SigBlock entries into an affine strbuf.
+  (def- sig-entries-wire ((es (list SigEntry)) (sb !strbuf)) -> str
+    (if (null es) (strbuf-to-str sb)
+      (sig-entries-wire (cdr es) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb (sigentry-key-id (car es))) (sigentry-ed-sig (car es))) (sigentry-mldsa-sig (car es))))))
 
   ;; Decode a SigBlock's framing (B.11): 1 <= count <= 16, exact size 1 + 3405 count, key ids strictly ascending.
   (def bpk-sigblock-decode ((b str)) -> (res/Result (list SigEntry) str)
@@ -459,14 +457,12 @@
          (releasemanifest-aosp1 m) (releasemanifest-aosbs1 m) (releasemanifest-aosn1 m) (releasemanifest-aosi1 m)
          (releasemanifest-aosd1 m) (releasemanifest-aosh1 m) (releasemanifest-trust-pkg-digest m)
          (releasemanifest-next-recovery m) (bpk-u16 (len (releasemanifest-apps m)))
-         (apps-wire (releasemanifest-apps m) "") (bpk-str (releasemanifest-version-label m))))
+         (apps-wire (releasemanifest-apps m) (strbuf-new (fx* (len (releasemanifest-apps m)) 64))) (bpk-str (releasemanifest-version-label m))))
 
-  ;; Concatenated app rows.
-  (def- apps-wire ((as (list SysBundleRef)) (acc str)) -> str
-    (if (null as)
-        acc
-      (apps-wire (cdr as) (cat acc (bpk-str (sysbundleref-app-id (car as))) (sysbundleref-aosa1 (car as))
-                               (bpk-u64 (sysbundleref-offset (car as))) (bpk-u64 (sysbundleref-len (car as)))))))
+  ;; Concatenated app rows into an affine strbuf.
+  (def- apps-wire ((as (list SysBundleRef)) (sb !strbuf)) -> str
+    (if (null as) (strbuf-to-str sb)
+      (apps-wire (cdr as) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-str! (strbuf-push-str! sb (bpk-str (sysbundleref-app-id (car as)))) (sysbundleref-aosa1 (car as))) (sysbundleref-offset (car as))) (sysbundleref-len (car as))))))
 
   ;; The manifest of AOSU1_wire w with its decoded apps and version label (u64 fields already range-checked).
   (def- aosu1-fixed ((w str) (as (list SysBundleRef)) (label str)) -> ReleaseManifest
@@ -694,9 +690,9 @@
          (bpk-u8 (uirequest-mic-sinks u)) (bpk-u16 (uirequest-max-surfaces u)) (bpk-u32 (uirequest-max-frame-bytes u))
          (bpk-str (uirequest-display-name u)) (uirequest-icon-cid u)))
 
-  ;; Concatenate f applied to every element.
-  (def- (rows-wire a) ((f (fn (a) str)) (xs (list a)) (acc str)) -> str
-    (if (null xs) acc (rows-wire f (cdr xs) (cat acc (f (car xs))))))
+  ;; Concatenate f applied to every element into an affine strbuf.
+  (def- (rows-wire a) ((f (fn (a) str)) (xs (list a)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (rows-wire f (cdr xs) (strbuf-push-str! sb (f (car xs))))))
 
   ;; Wire bytes of one entry.
   (def- entry-row ((e AppEntry)) -> str
@@ -723,13 +719,13 @@
          (bpk-u8 (appmanifest-sig-policy m)) (appmanifest-publisher-key-id m) (bpk-u8 (appmanifest-trust-class m))
          (bpk-u8 (appmanifest-isolation m)) (bpk-u8 (appmanifest-session-scope m)) (bpk-u8 (appmanifest-dom-sinks-cap m))
          (bpk-u16 (appmanifest-data-schema m))
-         (bpk-u16 (len (appmanifest-entries m))) (rows-wire entry-row (appmanifest-entries m) "")
-         (bpk-u16 (len (appmanifest-resources m))) (rows-wire res-row (appmanifest-resources m) "")
-         (bpk-u16 (len (appmanifest-fs m))) (rows-wire fs-row (appmanifest-fs m) "")
-         (bpk-u16 (len (appmanifest-net m))) (rows-wire net-row (appmanifest-net m) "")
-         (bpk-u16 (len (appmanifest-ipc m))) (rows-wire ipc-row (appmanifest-ipc m) "")
-         (bpk-u16 (len (appmanifest-ks m))) (rows-wire ks-row (appmanifest-ks m) "")
-         (bpk-u8 (len (appmanifest-ui m))) (rows-wire ui-row (appmanifest-ui m) "")
+         (bpk-u16 (len (appmanifest-entries m))) (rows-wire entry-row (appmanifest-entries m) (strbuf-new 64))
+         (bpk-u16 (len (appmanifest-resources m))) (rows-wire res-row (appmanifest-resources m) (strbuf-new 64))
+         (bpk-u16 (len (appmanifest-fs m))) (rows-wire fs-row (appmanifest-fs m) (strbuf-new 64))
+         (bpk-u16 (len (appmanifest-net m))) (rows-wire net-row (appmanifest-net m) (strbuf-new 64))
+         (bpk-u16 (len (appmanifest-ipc m))) (rows-wire ipc-row (appmanifest-ipc m) (strbuf-new 64))
+         (bpk-u16 (len (appmanifest-ks m))) (rows-wire ks-row (appmanifest-ks m) (strbuf-new 64))
+         (bpk-u8 (len (appmanifest-ui m))) (rows-wire ui-row (appmanifest-ui m) (strbuf-new 64))
          (bpk-str (appmanifest-display-name m))))
 
   ;; Read n rows with reader f from p: (rows . next), next -1 when p < 0 or any row fails (1-row fast path avoids reverse).
@@ -1156,11 +1152,12 @@
          (bpk-u32 (servicespec-window-ms v)) (bpk-u32 (servicespec-backoff-base-ms v))
          (bpk-u32 (servicespec-backoff-max-ms v)) (bpk-u32 (servicespec-ready-deadline-ms v))
          (bpk-u32 (servicespec-watchdog-ms v)) (bpk-u8 (servicespec-sinks-cap v)) (bpk-u32 (servicespec-max-frames v))
-         (bpk-u16 (servicespec-max-caps v)) (bpk-u16 (len (servicespec-requires v))) (u64s-wire (servicespec-requires v) "")))
+         (bpk-u16 (servicespec-max-caps v)) (bpk-u16 (len (servicespec-requires v)))
+         (u64s-wire (servicespec-requires v) (strbuf-new (fx* (len (servicespec-requires v)) 8)))))
 
-  ;; Concatenated u64 values.
-  (def- u64s-wire ((xs (list i64)) (acc str)) -> str
-    (if (null xs) acc (u64s-wire (cdr xs) (cat acc (bpk-u64 (car xs))))))
+  ;; Concatenated u64 values into an affine strbuf.
+  (def- u64s-wire ((xs (list i64)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (u64s-wire (cdr xs) (strbuf-push-u64! sb (car xs)))))
 
   ;; Wire bytes of one AlienFS ceiling row.
   (def- fsc-row ((c FsCeiling)) -> str
@@ -1185,13 +1182,13 @@
 
   ;; AOSI1_wire of a policy whose collections are in canonical order.
   (def bpk-aosi1-encode ((p InitPolicy)) -> str
-    (cat "AOSI1" (bpk-u8 0) (bpk-u16 1) (bpk-u16 (len (initpolicy-services p))) (rows-wire svc-row (initpolicy-services p) "")
+    (cat "AOSI1" (bpk-u8 0) (bpk-u16 1) (bpk-u16 (len (initpolicy-services p))) (rows-wire svc-row (initpolicy-services p) (strbuf-new 64))
          (bpk-u32 (initpolicy-trial-settle-ms p)) (bpk-u8 (initpolicy-install-classes p))
          (bpk-u64 (initpolicy-staging-max-bytes p)) (bpk-u32 (initpolicy-update-grant-id p))
-         (bpk-u16 (len (initpolicy-fs-ceilings p))) (rows-wire fsc-row (initpolicy-fs-ceilings p) "")
-         (bpk-u16 (len (initpolicy-net-ceilings p))) (rows-wire netc-row (initpolicy-net-ceilings p) "")
-         (bpk-u16 (len (initpolicy-ipc-ceilings p))) (rows-wire ipcc-row (initpolicy-ipc-ceilings p) "")
-         (bpk-u16 (len (initpolicy-ks-ceilings p))) (rows-wire ksc-row (initpolicy-ks-ceilings p) "")))
+         (bpk-u16 (len (initpolicy-fs-ceilings p))) (rows-wire fsc-row (initpolicy-fs-ceilings p) (strbuf-new 64))
+         (bpk-u16 (len (initpolicy-net-ceilings p))) (rows-wire netc-row (initpolicy-net-ceilings p) (strbuf-new 64))
+         (bpk-u16 (len (initpolicy-ipc-ceilings p))) (rows-wire ipcc-row (initpolicy-ipc-ceilings p) (strbuf-new 64))
+         (bpk-u16 (len (initpolicy-ks-ceilings p))) (rows-wire ksc-row (initpolicy-ks-ceilings p) (strbuf-new 64))))
 
   ;; Read n u64 values at p: (values . next), next -1 on failure.
   (def- rd-u64s ((w str) (p i64) (n i64) (acc (list i64))) -> (pair (list i64) i64)
@@ -1392,11 +1389,12 @@
 
   ;; AOSFB1 = "AOSFB1\x00" || u32 len || spec || u32 n || n x (cid || u32 len || bytes), objects ascending by CID.
   (def bpk-aosfb1-encode ((spec str) (objs (list (pair str str)))) -> str
-    (cat "AOSFB1" (bpk-u8 0) (bpk-u32 (len spec)) spec (bpk-u32 (len objs)) (objs-wire objs "")))
+    (cat "AOSFB1" (bpk-u8 0) (bpk-u32 (len spec)) spec (bpk-u32 (len objs)) (objs-wire objs (strbuf-new 64))))
 
-  ;; Concatenated factory objects.
-  (def- objs-wire ((os (list (pair str str))) (acc str)) -> str
-    (if (null os) acc (objs-wire (cdr os) (cat acc (car (car os)) (bpk-u32 (len (cdr (car os)))) (cdr (car os))))))
+  ;; Concatenated factory objects into an affine strbuf.
+  (def- objs-wire ((os (list (pair str str))) (sb !strbuf)) -> str
+    (if (null os) (strbuf-to-str sb)
+      (objs-wire (cdr os) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-str! sb (car (car os))) (len (cdr (car os)))) (cdr (car os))))))
 
   ;; The embedded BootSealedSpec bytes of an AOSFB1 frame within cap bytes (B.11: only the u32 lengths are read
   ;; first), so the caller authenticates them (AOSBS1 digest equal to aosbs1_pin) before any object is read.

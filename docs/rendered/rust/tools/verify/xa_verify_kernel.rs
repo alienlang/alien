@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 168 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 173 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -17,6 +17,7 @@ macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t {
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -596,7 +597,7 @@ pub fn xan_k_poly_lin_loop(v: Val, cs: Val, pmap: Val, acc: Val) -> Val {
 }
 
 /// Zero-trust kernel replayer verifying acyclic lin-def and mul-def polynomial substitutions against the CG bank.
-pub fn xan_k_poly_replay_defs(steps: Val, bank: Val, bank_n: Val, terms: Val, pmap: Val) -> Val {
+pub fn xan_k_poly_replay_defs(steps: Val, bank: &[Val], bank_n: Val, terms: Val, pmap: Val) -> Val {
     if steps.is_none() {
         cons(true, pmap)
     } else {
@@ -617,8 +618,8 @@ pub fn xan_k_poly_replay_defs(steps: Val, bank: Val, bank_n: Val, terms: Val, pm
                 (i2 >= bank_n)) {
                 cons(None, None)
             } else {
-                let l1 = bank.get(i1);
-                let l2 = bank.get(i2);
+                let l1 = al_at(bank, i1);
+                let l2 = al_at(bank, i2);
                 let s = xan_lin_add(l1, l2);
                 if ((head(s) == 0) && tail(s).is_none() && (xan_lin_coeff(tail(l1), v) == 1)) {
                     let pv = xan_k_poly_of_lin_rhs(v, head(l1), tail(l1), pmap);
@@ -658,7 +659,7 @@ pub fn xan_k_poly_replay_defs(steps: Val, bank: Val, bank_n: Val, terms: Val, pm
 }
 
 /// Zero-trust kernel check proving v1 = v2 via replayed linear and multiplicative polynomial definitions.
-pub fn xan_k_check_poly_def_eq(bank: Val, bank_n: Val, terms: Val, v1: Val, v2: Val, def_steps: Val) -> Val {
+pub fn xan_k_check_poly_def_eq(bank: &[Val], bank_n: Val, terms: Val, v1: Val, v2: Val, def_steps: Val) -> Val {
     if ((!(al_truthy(&(xan_term_is_int_p(v1, terms))))) ||
         (!(al_truthy(&(xan_term_is_int_p(v2, terms))))) ||
         (!al_truthy(&(xan_proper_list_p(def_steps))))) {
@@ -1016,17 +1017,18 @@ pub fn xan_k_check_teq(hyps_le: Val, hyps_teq: Val, terms: Val, pf: Val, t1: Val
 }
 
 /// Kernel CG Bank Loader & Step Replayer
-/// Load initial linear inequality hypotheses into the kernel's 0-indexed CG proof bank.
-pub fn xan_k_load_bank(hyps: Val, idx: Val, bank: Val) -> Val {
+/// Load initial linear inequality hypotheses into the kernel's 0-indexed flat `!vec` CG proof bank.
+// !unique: bank: !vec, -> !vec
+pub fn xan_k_load_bank(hyps: Val, idx: i64, bank: Vec<Val>) -> Vec<Val> {
     if hyps.is_none() {
-        cons(idx, bank)
+        bank
     } else {
-        xan_k_load_bank(tail(hyps), al_wrap((idx + 1)), map_put(bank, idx, head(hyps)))
+        xan_k_load_bank(tail(hyps), al_wrap((idx + 1)), vec_set(bank, idx, head(hyps)))
     }
 }
 
 /// Kernel check computing a strictly positive-weight Farkas linear combination of existing bank inequalities.
-pub fn xan_k_eval_comb(wlist: Val, bank: Val, bank_n: Val, acc: Val) -> Val {
+pub fn xan_k_eval_comb(wlist: Val, bank: &[Val], bank_n: Val, acc: Val) -> Val {
     if wlist.is_none() {
         cons(true, acc)
     } else if (!pairp(wlist)) {
@@ -1041,7 +1043,7 @@ pub fn xan_k_eval_comb(wlist: Val, bank: Val, bank_n: Val, acc: Val) -> Val {
             (tail(p) > 0))) {
             cons(None, None)
         } else {
-            let scaled = xan_lin_scale(bank.get(head(p)), tail(p));
+            let scaled = xan_lin_scale(al_at(bank, head(p)), tail(p));
             xan_k_eval_comb(tail(wlist), bank, bank_n, xan_lin_add(acc, scaled))
         }
     }
@@ -1063,7 +1065,7 @@ pub fn xan_k_extract_unit_bound(lin: Val, expected_v: Val) -> Val {
 }
 
 /// Kernel McCormick step: re-derive the bilinear envelope for mv = va*vb from two unit bounds in the bank (nil rejects).
-pub fn xan_k_cg_mccormick(st: Val, bank: Val, bank_n: Val, terms: Val) -> Val {
+pub fn xan_k_cg_mccormick(st: Val, bank: &[Val], bank_n: Val, terms: Val) -> Val {
     let mv = nth(1, st);
     let i1 = nth(2, st);
     let i2 = nth(3, st);
@@ -1086,8 +1088,8 @@ pub fn xan_k_cg_mccormick(st: Val, bank: Val, bank_n: Val, terms: Val) -> Val {
             if (!(al_truthy(&(xan_term_is_int_p(va, terms))) && al_truthy(&(xan_term_is_int_p(vb, terms))))) {
                 None
             } else {
-                let b1 = xan_k_extract_unit_bound(bank.get(i1), va);
-                let b2 = xan_k_extract_unit_bound(bank.get(i2), vb);
+                let b1 = xan_k_extract_unit_bound(al_at(bank, i1), va);
+                let b2 = xan_k_extract_unit_bound(al_at(bank, i2), vb);
                 if (b1.is_none() || b2.is_none()) {
                     None
                 } else {
@@ -1106,7 +1108,7 @@ pub fn xan_k_cg_mccormick(st: Val, bank: Val, bank_n: Val, terms: Val) -> Val {
 }
 
 /// Kernel mul-const step: (mul-const mvar which-arg idx-le idx-ge side) pins one factor to c by two opposite unit bounds.
-pub fn xan_k_cg_mul_const(st: Val, bank: Val, bank_n: Val, terms: Val) -> Val {
+pub fn xan_k_cg_mul_const(st: Val, bank: &[Val], bank_n: Val, terms: Val) -> Val {
     let mv = nth(1, st);
     let wa = nth(2, st);
     let i1 = nth(3, st);
@@ -1137,8 +1139,8 @@ pub fn xan_k_cg_mul_const(st: Val, bank: Val, bank_n: Val, terms: Val) -> Val {
             } else {
                 let vc = (if (wa == 0) { va } else { vb });
                 let vo = (if (wa == 0) { vb } else { va });
-                let b1 = xan_k_extract_unit_bound(bank.get(i1), vc);
-                let b2 = xan_k_extract_unit_bound(bank.get(i2), vc);
+                let b1 = xan_k_extract_unit_bound(al_at(bank, i1), vc);
+                let b2 = xan_k_extract_unit_bound(al_at(bank, i2), vc);
                 if ((!b1.is_none()) &&
                     (!b2.is_none()) &&
                     (head(b1) == 1) &&
@@ -1256,7 +1258,7 @@ pub fn xan_k_cg_fmod_c(st: Val, terms: Val) -> Val {
 }
 
 /// Kernel fdiv-var step: (fdiv-var qv rv pv idx-sign which) floor division by a sign-bounded variable divisor.
-pub fn xan_k_cg_fdiv_var(st: Val, bank: Val, bank_n: Val, terms: Val) -> Val {
+pub fn xan_k_cg_fdiv_var(st: Val, bank: &[Val], bank_n: Val, terms: Val) -> Val {
     let qv = nth(1, st);
     let rv = nth(2, st);
     let pv = nth(3, st);
@@ -1292,7 +1294,7 @@ pub fn xan_k_cg_fdiv_var(st: Val, bank: Val, bank_n: Val, terms: Val) -> Val {
         } else {
             let va = al_at(tq, 1);
             let vd = al_at(tq, 2);
-            let sb = xan_k_extract_unit_bound(bank.get(isign), vd);
+            let sb = xan_k_extract_unit_bound(al_at(bank, isign), vd);
             let is_pos = ((!sb.is_none()) && ((head(sb) == -1) && (tail(sb) >= 1)));
             let is_neg = ((!sb.is_none()) && ((head(sb) == 1) && (tail(sb) >= 1)));
             if (!(al_truthy(&(is_pos)) || al_truthy(&(is_neg)))) {
@@ -1319,7 +1321,7 @@ pub fn xan_k_cg_fdiv_var(st: Val, bank: Val, bank_n: Val, terms: Val) -> Val {
 }
 
 /// Kernel poly-eq / teq-le steps: an equality v1 = v2 justified by polynomial definitions or a term-equality proof.
-pub fn xan_k_cg_eq_step(st: Val, tag: Val, bank: Val, bank_n: Val, hyps_le: Val, hyps_teq: Val, terms: Val, depth: Val) -> Val {
+pub fn xan_k_cg_eq_step(st: Val, tag: Val, bank: &[Val], bank_n: Val, hyps_le: Val, hyps_teq: Val, terms: Val, depth: Val) -> Val {
     let v1 = nth(1, st);
     let v2 = nth(2, st);
     let pf = nth(3, st);
@@ -1354,7 +1356,7 @@ pub fn xan_k_cg_eq_step(st: Val, tag: Val, bank: Val, bank_n: Val, hyps_le: Val,
 }
 
 /// Derive the linear fact of one certificate step against the current bank, or nil when the kernel rejects it.
-pub fn xan_k_cg_step(st: Val, bank: Val, bank_n: Val, hyps_le: Val, hyps_teq: Val, terms: Val, depth: Val) -> Val {
+pub fn xan_k_cg_step(st: Val, bank: &[Val], bank_n: Val, hyps_le: Val, hyps_teq: Val, terms: Val, depth: Val) -> Val {
     let tag = (if (pairp(st) && al_truthy(&(xan_proper_list_p(st)))) { head(st) } else { None });
     let n = (if (pairp(st) && al_truthy(&(xan_proper_list_p(st)))) { xan_proper_list_len(st) } else { 0 });
     if (al_eq(tag, sym("comb")) &&
@@ -1373,7 +1375,7 @@ pub fn xan_k_cg_step(st: Val, bank: Val, bank_n: Val, hyps_le: Val, hyps_teq: Va
         if (!(numberp(idx) && numberp(d) && (idx >= 0) && (idx < bank_n) && (d > 0))) {
             None
         } else {
-            xan_lin_cg_div(bank.get(idx), d)
+            xan_lin_cg_div(al_at(bank, idx), d)
         }
     } else if (al_eq(tag, sym("mccormick")) && (n == 4)) {
         xan_k_cg_mccormick(st, bank, bank_n, terms)
@@ -1394,18 +1396,23 @@ pub fn xan_k_cg_step(st: Val, bank: Val, bank_n: Val, hyps_le: Val, hyps_teq: Va
     }
 }
 
-/// Zero-trust kernel step replayer verifying comb, div, mccormick, mul-const, mul-sq, fdiv/fmod, poly-eq, and teq-le deductions.
-pub fn xan_k_replay_cg(steps: Val, bank: Val, bank_n: Val, hyps_le: Val, hyps_teq: Val, terms: Val, depth: Val) -> Val {
+/// Zero-trust kernel step replayer verifying CG deductions in place on a flat `!vec` bank and checking `cidx`.
+// !unique: bank: !vec
+pub fn xan_k_replay_cg(steps: Val, bank: Vec<Val>, bank_n: i64, hyps_le: Val, hyps_teq: Val, terms: Val, depth: Val, cidx: Val) -> bool {
     if steps.is_none() {
-        cons(true, cons(bank_n, bank))
-    } else if (!pairp(steps)) {
-        cons(None, None)
-    } else {
-        let res = xan_k_cg_step(head(steps), bank, bank_n, hyps_le, hyps_teq, terms, depth);
-        if res.is_none() {
-            cons(None, None)
+        if (cidx >= 0) {
+            (if (cidx < bank_n) { xan_lin_is_contra_p(al_at(bank, cidx)) } else { None })
         } else {
-            xan_k_replay_cg(tail(steps), map_put(bank, bank_n, res), al_wrap((bank_n + 1)), hyps_le, hyps_teq, terms, depth)
+            None
+        }
+    } else if (!pairp(steps)) {
+        None
+    } else {
+        let res = xan_k_cg_step(head(steps), &bank, bank_n, hyps_le, hyps_teq, terms, depth);
+        if res.is_none() {
+            None
+        } else {
+            xan_k_replay_cg(tail(steps), vec_set(bank, bank_n, res), al_wrap((bank_n + 1)), hyps_le, hyps_teq, terms, depth, cidx)
         }
     }
 }
@@ -1479,12 +1486,14 @@ pub fn xan_k_check_refutation(hyps_le: Val, hyps_teq: Val, hyps_tne: Val, terms:
                     None
                 }
             } else {
-                let loaded = xan_k_load_bank(hyps_le, 0, HashMap::new());
-                let rr = xan_k_replay_cg(steps, tail(loaded), head(loaded), hyps_le, hyps_teq, terms, depth);
-                if al_truthy(&(head(rr))) {
-                    (if (cidx < head(tail(rr))) { xan_lin_is_contra_p(tail(tail(rr)).get(cidx)) } else { None })
-                } else {
+                let nh = xan_proper_list_len(hyps_le);
+                let ns = xan_proper_list_len(steps);
+                let tot = al_wrap((nh + ns));
+                if (cidx >= tot) {
                     None
+                } else {
+                    let b0: Vec<Val> = xan_k_load_bank(hyps_le, 0, vec![None; (tot) as usize]); // !unique
+                    xan_k_replay_cg(steps, b0, nh, hyps_le, hyps_teq, terms, depth, cidx)
                 }
             }
         } else if (al_eq(tag, sym("split")) && (xan_proper_list_len(cert) == 5)) {
@@ -1543,13 +1552,46 @@ pub fn xan_k_check_refutation(hyps_le: Val, hyps_teq: Val, hyps_tne: Val, terms:
     }
 }
 
-/// Append a directed equality-proof edge to one node's adjacency list in the CC proof graph.
-pub fn xan_s_adj_add_one(adj: Val, a: Val, b: Val, pf: Val) -> Val {
-    map_put(adj, a, cons(cons(b, pf), adj.get(a)))
+/// Push `n` `nil` slots onto persistent vector `pv` for dense adjacency initialization or growth.
+// local
+fn xan_s_pvec_fill_nil(n: i64, pv: Vec<Val>) -> Vec<Val> {
+    if (n <= 0) {
+        pv
+    } else {
+        xan_s_pvec_fill_nil(al_wrap((n - 1)), pvec_push(pv, None))
+    }
+}
+
+/// Construct an empty dense CC proof graph with capacity `cap` (materializing its `pvec` on first edge).
+// local
+fn xan_s_adj_empty(cap: i64) -> Vec<Val> {
+    vec![cap, None, None]
+}
+
+/// Read the incident equality-proof edge list of node `u` in `adj` (nil when absent or empty).
+// local
+fn xan_s_adj_edges(adj: Vec<Val>, u: i64) -> Vec<Val> {
+    let pv = al_at(adj, 2);
+    if (pv.is_none() || (u < 0) || (u >= al_at(adj, 0))) {
+        None
+    } else {
+        pvec_ref(pv, u)
+    }
+}
+
+/// Append a directed equality-proof edge to one node's adjacency list in the dense CC proof graph.
+pub fn xan_s_adj_add_one(adj: Vec<Val>, a: i64, b: i64, pf: Val) -> Vec<Val> {
+    let cap0 = al_at(adj, 0);
+    let cap = (if (a >= cap0) { al_wrap((a + 1)) } else { cap0 });
+    let pv0 = al_at(adj, 2);
+    let pv1 = (if pv0.is_none() { xan_s_pvec_fill_nil(cap, pvec_empty()) } else { (if (cap > cap0) { xan_s_pvec_fill_nil(al_wrap((cap - cap0)), pv0) } else { pv0 }) });
+    let old = pvec_ref(pv1, a);
+    let act = (if old.is_none() { cons(a, al_at(adj, 1)) } else { al_at(adj, 1) });
+    vec![cap, act, pvec_set(pv1, a, cons(cons(b, pf), old))]
 }
 
 /// Insert a bidirectional equality proof edge (forward and sym) into the CC proof graph.
-pub fn xan_s_adj_add(adj: Val, a: Val, b: Val, pf: Val) -> Val {
+pub fn xan_s_adj_add(adj: Vec<Val>, a: i64, b: i64, pf: Val) -> Vec<Val> {
     if (a == b) {
         adj
     } else {
@@ -1558,7 +1600,7 @@ pub fn xan_s_adj_add(adj: Val, a: Val, b: Val, pf: Val) -> Val {
 }
 
 /// Seed the congruence-closure proof graph with all path term-equality hypotheses.
-pub fn xan_s_cc_init_hyps(hyps_teq: Val, adj: Val) -> Val {
+pub fn xan_s_cc_init_hyps(hyps_teq: Val, adj: Vec<Val>) -> Vec<Val> {
     if hyps_teq.is_none() {
         adj
     } else {
@@ -1567,20 +1609,21 @@ pub fn xan_s_cc_init_hyps(hyps_teq: Val, adj: Val) -> Val {
     }
 }
 
-/// O(1) amortized two-stack BFS shortest path from src to dst in adj -> proof or nil
-pub fn xan_s_cc_bfs_step(edges: Val, cur: i64, pf: Val, qfront: Val, qback: Val, dst: i64, adj: Val, visited: XanIntuset) -> Val {
+/// O(1) amortized two-stack BFS shortest path from src to dst in dense `pv` with flat `!u8-vec` visited -> proof or nil.
+// !unique: visited: !u8-vec
+pub fn xan_s_cc_bfs_step(edges: Val, cur: i64, pf: Val, qfront: Val, qback: Val, dst: i64, pv: Val, visited: Vec<u8>) -> Val {
     if (!edges.is_none()) {
         let e = head(edges);
         let nxt = head(e);
         let epf = tail(e);
-        if visited.contains_key(nxt) {
-            xan_s_cc_bfs_step(tail(edges), cur, pf, qfront, qback, dst, adj, visited)
+        if (al_vec_ref(visited, nxt) == 1) {
+            xan_s_cc_bfs_step(tail(edges), cur, pf, qfront, qback, dst, pv, visited)
         } else {
             let npf = (if al_eq(head(pf), sym("refl")) { epf } else { vec![sym("trans"), cur, pf, epf] });
             if (nxt == dst) {
                 npf
             } else {
-                xan_s_cc_bfs_step(tail(edges), cur, pf, qfront, cons(cons(nxt, npf), qback), dst, adj, map_put(visited, nxt, true))
+                xan_s_cc_bfs_step(tail(edges), cur, pf, qfront, cons(cons(nxt, npf), qback), dst, pv, u8_vec_set(visited, nxt, 1))
             }
         }
     } else if (!qfront.is_none()) {
@@ -1590,7 +1633,7 @@ pub fn xan_s_cc_bfs_step(edges: Val, cur: i64, pf: Val, qfront: Val, qback: Val,
         if (ncur == dst) {
             npf
         } else {
-            xan_s_cc_bfs_step(adj.get(ncur), ncur, npf, tail(qfront), qback, dst, adj, visited)
+            xan_s_cc_bfs_step(pvec_ref(pv, ncur), ncur, npf, tail(qfront), qback, dst, pv, visited)
         }
     } else if (!qback.is_none()) {
         let nf = reverse(qback);
@@ -1600,7 +1643,7 @@ pub fn xan_s_cc_bfs_step(edges: Val, cur: i64, pf: Val, qfront: Val, qback: Val,
         if (ncur == dst) {
             npf
         } else {
-            xan_s_cc_bfs_step(adj.get(ncur), ncur, npf, tail(nf), None, dst, adj, visited)
+            xan_s_cc_bfs_step(pvec_ref(pv, ncur), ncur, npf, tail(nf), None, dst, pv, visited)
         }
     } else {
         None
@@ -1608,14 +1651,17 @@ pub fn xan_s_cc_bfs_step(edges: Val, cur: i64, pf: Val, qfront: Val, qback: Val,
 }
 
 /// Query the CC proof graph for a shortest certified term-equality proof between two term IDs.
-pub fn xan_s_cc_find_proof(adj: Val, src: Val, dst: Val) -> Val {
+pub fn xan_s_cc_find_proof(adj: Vec<Val>, src: i64, dst: i64) -> Val {
     if (src == dst) {
         vec![sym("refl"), src]
-    } else if ((adj.len() == 0) || adj.get(src).is_none() || adj.get(dst).is_none()) {
+    } else if ((al_at(adj, 1)).is_none() ||
+        (xan_s_adj_edges(adj, src)).is_none() ||
+        (xan_s_adj_edges(adj, dst)).is_none()) {
         None
     } else {
-        let v0: XanIntuset = map_put(HashMap::new(), src, true);
-        xan_s_cc_bfs_step(adj.get(src), src, vec![sym("refl"), src], None, None, dst, adj, v0)
+        let pv = al_at(adj, 2);
+        let v0: Vec<u8> = u8_vec_set(vec![0; (al_at(adj, 0)) as usize], src, 1); // !unique
+        xan_s_cc_bfs_step(pvec_ref(pv, src), src, vec![sym("refl"), src], None, None, dst, pv, v0)
     }
 }
 
@@ -1801,87 +1847,170 @@ pub fn xan_s_cc_check_tne(hyps_tne: Val, adj: Val) -> Val {
     }
 }
 
-/// Search for a CC equality proof between one term and any later semantically disjoint term.
-pub fn xan_s_cc_check_disjoint_inner(id1: Val, rest: Val, terms: Val, adj: Val) -> Val {
-    if rest.is_none() {
+/// Classify a term ID into its exact disjointness bucket (`0`=ctor, `1`=bool-lit, `2`=str lit, `3`=sym lit) or nil.
+// local
+fn xan_s_disjoint_tag(id: Val, terms: Val) -> Val {
+    if (!terms.contains_key(id)) {
         None
     } else {
-        let id2 = head(rest);
-        if al_truthy(&(xan_terms_disjoint_p(id1, id2, terms))) {
-            let pf = xan_s_cc_find_proof(adj, id1, id2);
-            if (!pf.is_none()) {
-                vec![sym("ctor-disjoint"), id1, id2, pf]
+        let d = terms.get(id);
+        if (!(al_eq(al_at(d, 0), sym("app")))) {
+            None
+        } else {
+            let op = al_at(d, 1);
+            if (!pairp(op)) {
+                None
             } else {
-                xan_s_cc_check_disjoint_inner(id1, tail(rest), terms, adj)
+                let hd = head(op);
+                if al_eq(hd, sym("ctor")) {
+                    cons(0, tail(op))
+                } else if al_eq(hd, sym("bool-lit")) {
+                    cons(1, tail(op))
+                } else if al_eq(hd, sym("lit")) {
+                    let k = al_at(d, 3);
+                    if al_eq(k, sym("str")) {
+                        cons(2, tail(op))
+                    } else if al_eq(k, sym("sym")) {
+                        cons(3, tail(op))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             }
-        } else {
-            xan_s_cc_check_disjoint_inner(id1, tail(rest), terms, adj)
         }
     }
 }
 
-/// Check all pairs in a term list for disjoint-constructor/constant conflicts connected in the congruence graph.
-pub fn xan_s_cc_check_disjoint_list(tids: Val, terms: Val, adj: Val) -> Val {
-    if (tids.is_none() || tail(tids).is_none()) {
-        None
+/// Record node `u` into the 4-bucket component summary `seen`; returns `(conflict-id . seen2)` (`-1` if no conflict).
+// local
+fn xan_s_disjoint_record(u: i64, terms: Val, seen: Vec<Val>) -> (i64, Vec<Val>) {
+    let tg = xan_s_disjoint_tag(u, terms);
+    if tg.is_none() {
+        cons(-1, seen)
     } else {
-        let r = xan_s_cc_check_disjoint_inner(head(tids), tail(tids), terms, adj);
-        if (!r.is_none()) {
-            r
+        let k = head(tg);
+        let val = tail(tg);
+        let hit = al_at(seen, k);
+        if hit.is_none() {
+            cons(-1, vec_set(seen, k, cons(u, val)))
+        } else if al_truthy(&((if (k <= 1) { (!(al_eq(tail(hit), val))) } else { (!(tail(hit) == val)) }))) {
+            cons(head(hit), seen)
         } else {
-            xan_s_cc_check_disjoint_list(tail(tids), terms, adj)
+            cons(-1, seen)
         }
     }
 }
 
-/// Scan all term pairs for a CC equality between distinct constructors/literals, emitting 'ctor-disjoint.
-pub fn xan_s_cc_check_disjoint(tids: Val, terms: Val, adj: Val) -> Val {
-    if (adj.len() == 0) {
-        None
-    } else {
-        xan_s_cc_check_disjoint_list(map_keys(adj), terms, adj)
-    }
-}
-
-/// Collect connected int pairs from CC to bridge into LIA
-pub fn xan_s_cc_collect_int_eqs_inner(id1: Val, rest: Val, terms: Val, adj: Val, acc: Val) -> Val {
-    if rest.is_none() {
-        acc
-    } else {
-        let id2 = head(rest);
-        if al_truthy(&(xan_term_is_int_p(id2, terms))) {
-            let pf = xan_s_cc_find_proof(adj, id1, id2);
-            if (!pf.is_none()) {
-                xan_s_cc_collect_int_eqs_inner(id1, tail(rest), terms, adj, cons(vec![id1, id2, pf], acc))
+/// Single-pass O(V+E) spanning-forest BFS detecting any semantically disjoint pair within a connected CC component.
+// local
+// !unique: visited: !u8-vec
+fn xan_s_cc_disjoint_forest(nodes: Val, edges: Val, qf: Val, qb: Val, seen: Val, terms: Val, pv: Val, visited: Vec<u8>) -> Val {
+    if (!edges.is_none()) {
+        let nxt = head(head(edges));
+        if (al_vec_ref(visited, nxt) == 1) {
+            xan_s_cc_disjoint_forest(nodes, tail(edges), qf, qb, seen, terms, pv, visited)
+        } else {
+            let rec = xan_s_disjoint_record(nxt, terms, seen);
+            if (head(rec) >= 0) {
+                cons(head(rec), nxt)
             } else {
-                xan_s_cc_collect_int_eqs_inner(id1, tail(rest), terms, adj, acc)
+                xan_s_cc_disjoint_forest(nodes, tail(edges), qf, cons(nxt, qb), tail(rec), terms, pv, u8_vec_set(visited, nxt, 1))
             }
+        }
+    } else if (!qf.is_none()) {
+        xan_s_cc_disjoint_forest(nodes, pvec_ref(pv, head(qf)), tail(qf), qb, seen, terms, pv, visited)
+    } else if (!qb.is_none()) {
+        let nf = reverse(qb);
+        xan_s_cc_disjoint_forest(nodes, pvec_ref(pv, head(nf)), tail(nf), None, seen, terms, pv, visited)
+    } else if (!nodes.is_none()) {
+        let r = head(nodes);
+        if (al_vec_ref(visited, r) == 1) {
+            xan_s_cc_disjoint_forest(tail(nodes), None, None, None, None, terms, pv, visited)
         } else {
-            xan_s_cc_collect_int_eqs_inner(id1, tail(rest), terms, adj, acc)
+            let tg = xan_s_disjoint_tag(r, terms);
+            if tg.is_none() {
+                xan_s_cc_disjoint_forest(tail(nodes), None, None, None, None, terms, pv, visited)
+            } else {
+                let s0 = vec_set(vec![None; (4) as usize], head(tg), cons(r, tail(tg)));
+                xan_s_cc_disjoint_forest(tail(nodes), pvec_ref(pv, r), None, None, s0, terms, pv, u8_vec_set(visited, r, 1))
+            }
+        }
+    } else {
+        None
+    }
+}
+
+/// Scan all connected CC components in O(V+E) for distinct constructors/literals, emitting 'ctor-disjoint on first conflict.
+pub fn xan_s_cc_check_disjoint(tids: Val, terms: Val, adj: Vec<Val>) -> Val {
+    let act = al_at(adj, 1);
+    if act.is_none() {
+        None
+    } else {
+        let hit = xan_s_cc_disjoint_forest(act, None, None, None, None, terms, al_at(adj, 2), vec![0; (al_at(adj, 0)) as usize]);
+        if hit.is_none() {
+            None
+        } else {
+            let pf = xan_s_cc_find_proof(adj, head(hit), tail(hit));
+            if pf.is_none() {
+                None
+            } else {
+                vec![sym("ctor-disjoint"), head(hit), tail(hit), pf]
+            }
         }
     }
 }
 
-/// Collect integer-typed term pairs made equal by congruence closure for Nelson-Oppen propagation into the LIA solver.
-pub fn xan_s_cc_collect_int_eqs_list(tids: Val, terms: Val, adj: Val, acc: Val) -> Val {
-    if (tids.is_none() || tail(tids).is_none()) {
-        acc
-    } else {
-        let id1 = head(tids);
-        if al_truthy(&(xan_term_is_int_p(id1, terms))) {
-            xan_s_cc_collect_int_eqs_list(tail(tids), terms, adj, xan_s_cc_collect_int_eqs_inner(id1, tail(tids), terms, adj, acc))
+/// Single-pass O(V+E) spanning-forest BFS emitting spanning-star CC equalities between integer terms per component.
+// local
+// !unique: visited: !u8-vec
+fn xan_s_cc_int_eqs_forest(nodes: Val, root: i64, edges: Val, cur: i64, pf: Val, qf: Val, qb: Val, terms: Val, pv: Val, visited: Vec<u8>, acc: Val) -> Val {
+    if (!edges.is_none()) {
+        let e = head(edges);
+        let nxt = head(e);
+        let epf = tail(e);
+        if (al_vec_ref(visited, nxt) == 1) {
+            xan_s_cc_int_eqs_forest(nodes, root, tail(edges), cur, pf, qf, qb, terms, pv, visited, acc)
         } else {
-            xan_s_cc_collect_int_eqs_list(tail(tids), terms, adj, acc)
+            let npf = (if al_eq(head(pf), sym("refl")) { epf } else { vec![sym("trans"), cur, pf, epf] });
+            let nacc = if al_truthy(&(xan_term_is_int_p(nxt, terms))) {
+                cons(vec![root, nxt, npf], acc)
+            } else {
+                acc
+            };
+            xan_s_cc_int_eqs_forest(nodes, root, tail(edges), cur, pf, qf, cons(cons(nxt, npf), qb), terms, pv, u8_vec_set(visited, nxt, 1), nacc)
         }
+    } else if (!qf.is_none()) {
+        let it = head(qf);
+        let ncur = head(it);
+        let npf = tail(it);
+        xan_s_cc_int_eqs_forest(nodes, root, pvec_ref(pv, ncur), ncur, npf, tail(qf), qb, terms, pv, visited, acc)
+    } else if (!qb.is_none()) {
+        let nf = reverse(qb);
+        let it = head(nf);
+        let ncur = head(it);
+        let npf = tail(it);
+        xan_s_cc_int_eqs_forest(nodes, root, pvec_ref(pv, ncur), ncur, npf, tail(nf), None, terms, pv, visited, acc)
+    } else if (!nodes.is_none()) {
+        let r = head(nodes);
+        if ((al_vec_ref(visited, r) == 1) || (!(al_truthy(&(xan_term_is_int_p(r, terms)))))) {
+            xan_s_cc_int_eqs_forest(tail(nodes), root, None, cur, pf, None, None, terms, pv, visited, acc)
+        } else {
+            xan_s_cc_int_eqs_forest(tail(nodes), r, pvec_ref(pv, r), r, vec![sym("refl"), r], None, None, terms, pv, u8_vec_set(visited, r, 1), acc)
+        }
+    } else {
+        acc
     }
 }
 
-/// Harvest all CC-proved equalities between integer-typed terms to bridge into the LIA solver.
-pub fn xan_s_cc_collect_int_eqs(tids: Val, terms: Val, adj: Val, acc: Val) -> Val {
-    if (adj.len() == 0) {
+/// Harvest CC-proved spanning-star equalities between integer-typed terms in O(V+E) to bridge into the LIA solver.
+pub fn xan_s_cc_collect_int_eqs(tids: Val, terms: Val, adj: Vec<Val>, acc: Val) -> Val {
+    let act = al_at(adj, 1);
+    if act.is_none() {
         acc
     } else {
-        xan_s_cc_collect_int_eqs_list(map_keys(adj), terms, adj, acc)
+        xan_s_cc_int_eqs_forest(act, 0, None, 0, None, None, None, terms, al_at(adj, 2), vec![0; (al_at(adj, 0)) as usize], acc)
     }
 }
 
@@ -2663,13 +2792,19 @@ pub fn xan_s_find_unit_eq(eqs: Val, nl_vars: Val) -> Val {
     }
 }
 
+/// Return true when dense term ID `v` is flagged as participating in a nonlinear term inside `nlv`.
+// local
+fn xan_s_nl_var_p(v: i64, nlv: Vec<u8>) -> bool {
+    ((v >= 0) && ((v < nlv.len()) && (al_vec_ref(nlv, v) == 1)))
+}
+
 /// Select the largest-ID non-NL variable with coefficient +/-1 for Gaussian unit-equality elimination.
-pub fn xan_s_pick_unit_var(cs: Val, nl_vars: Val, best: Val) -> Val {
+pub fn xan_s_pick_unit_var(cs: Val, nl_vars: Vec<u8>, best: Val) -> Val {
     if cs.is_none() {
         best
     } else {
         let p = head(cs);
-        if (((tail(p) == 1) || (tail(p) == -1)) && (!nl_vars.contains_key(head(p)))) {
+        if (((tail(p) == 1) || (tail(p) == -1)) && (!(al_truthy(&(xan_s_nl_var_p(head(p), nl_vars)))))) {
             if (best.is_none() || (head(p) > head(best))) {
                 xan_s_pick_unit_var(tail(cs), nl_vars, p)
             } else {
@@ -3079,9 +3214,21 @@ pub fn xan_s_backsub_int(trace: Val, asgn: Val) -> Val {
     }
 }
 
-/// Single-pass classification of nonlinear terms:
+/// Mark term ID `i` in a dense `!u8-vec` membership bitmap if `i` lies in bounds.
+// local
+// !unique: v: !u8-vec, -> !u8-vec
+fn xan_s_u8_mark(v: Vec<u8>, i: i64) -> Vec<u8> {
+    if ((i >= 0) && (i < v.len())) {
+        u8_vec_set(v, i, 1)
+    } else {
+        v
+    }
+}
+
+/// Single-pass classification of nonlinear terms using a dense `!u8-vec` bitmap for `nl-vars`:
 /// (vec static-nl-tids dyn-nl-tids has-mul nl-vars)
-pub fn xan_s_classify_nl_loop(tids: XanIntlist, terms: HashMap<i64, Val>, snl: XanIntlist, dnl: XanIntlist, has_mul: bool, nlv: XanIntuset) -> Vec<Val> {
+// !unique: nlv: !u8-vec
+pub fn xan_s_classify_nl_loop(tids: XanIntlist, terms: HashMap<i64, Val>, snl: XanIntlist, dnl: XanIntlist, has_mul: bool, nlv: Vec<u8>) -> Vec<Val> {
     if tids.is_none() {
         vec![reverse(snl), reverse(dnl), has_mul, nlv]
     } else {
@@ -3092,19 +3239,19 @@ pub fn xan_s_classify_nl_loop(tids: XanIntlist, terms: HashMap<i64, Val>, snl: X
             let a = al_at(td, 1);
             let b = al_at(td, 2);
             let snl1 = (if (a == b) { cons(tid, snl) } else { snl });
-            let m1: XanIntuset = map_put(nlv, tid, true);
-            let m2: XanIntuset = map_put(m1, a, true);
-            let m3: XanIntuset = map_put(m2, b, true);
+            let m1: Vec<u8> = xan_s_u8_mark(nlv, tid); // !unique
+            let m2: Vec<u8> = xan_s_u8_mark(m1, a); // !unique
+            let m3: Vec<u8> = xan_s_u8_mark(m2, b); // !unique
             xan_s_classify_nl_loop(tail(tids), terms, snl1, cons(tid, dnl), true, m3)
         } else if al_eq(tag, sym("fdiv")) {
-            let m1: XanIntuset = map_put(nlv, tid, true);
-            let m2: XanIntuset = map_put(m1, al_at(td, 1), true);
-            let m3: XanIntuset = map_put(m2, al_at(td, 2), true);
+            let m1: Vec<u8> = xan_s_u8_mark(nlv, tid); // !unique
+            let m2: Vec<u8> = xan_s_u8_mark(m1, al_at(td, 1)); // !unique
+            let m3: Vec<u8> = xan_s_u8_mark(m2, al_at(td, 2)); // !unique
             xan_s_classify_nl_loop(tail(tids), terms, snl, cons(tid, dnl), has_mul, m3)
         } else if al_eq(tag, sym("fmod")) {
-            let m1: XanIntuset = map_put(nlv, tid, true);
-            let m2: XanIntuset = map_put(m1, al_at(td, 1), true);
-            let m3: XanIntuset = map_put(m2, al_at(td, 2), true);
+            let m1: Vec<u8> = xan_s_u8_mark(nlv, tid); // !unique
+            let m2: Vec<u8> = xan_s_u8_mark(m1, al_at(td, 1)); // !unique
+            let m3: Vec<u8> = xan_s_u8_mark(m2, al_at(td, 2)); // !unique
             xan_s_classify_nl_loop(tail(tids), terms, snl, dnl, has_mul, m3)
         } else if (al_eq(tag, sym("fdiv-c")) || al_eq(tag, sym("fmod-c"))) {
             xan_s_classify_nl_loop(tail(tids), terms, cons(tid, snl), dnl, has_mul, nlv)
@@ -3115,8 +3262,8 @@ pub fn xan_s_classify_nl_loop(tids: XanIntlist, terms: HashMap<i64, Val>, snl: X
 }
 
 /// Scan all term IDs to classify nonlinear subterms (squares, products, divisions) for nonlinear bound-tightening lemmas.
-pub fn xan_s_classify_nl(all_tids: Val, terms: Val) -> Val {
-    xan_s_classify_nl_loop(all_tids, terms, None, None, None, HashMap::new())
+pub fn xan_s_classify_nl(all_tids: Val, terms: Val, next_id: i64) -> Val {
+    xan_s_classify_nl_loop(all_tids, terms, None, None, None, vec![0; ((if (next_id > 0) { next_id } else { 1 })) as usize])
 }
 
 /// Certifying single-pass interval bound propagation for nonlinear terms:
@@ -3546,10 +3693,10 @@ pub fn xan_s_add_adj_ints(ks: XanIntlist, terms: HashMap<i64, Val>, m: XanIntuse
 }
 
 /// Collect the minimal set of integer term IDs shared across congruence buckets, disequalities, and EUF edges to avoid wasteful Nelson-Oppen probing.
-pub fn xan_s_cc_relevant_ints(buckets: Vec<XanIntlist>, hyps_tne: Vec<(i64, i64)>, adj: HashMap<i64, Val>, terms: HashMap<i64, Val>) -> XanIntlist {
+pub fn xan_s_cc_relevant_ints(buckets: Vec<XanIntlist>, hyps_tne: Vec<(i64, i64)>, adj: Vec<Val>, terms: HashMap<i64, Val>) -> XanIntlist {
     let m0: XanIntuset = xan_s_add_buckets_int_args(buckets, terms, HashMap::new());
     let m1: XanIntuset = xan_s_add_tne_ints(hyps_tne, terms, m0);
-    let m2: XanIntuset = (if (adj.len() == 0) { m1 } else { xan_s_add_adj_ints(map_keys(adj), terms, m1) });
+    let m2: XanIntuset = (if (al_at(adj, 1)).is_none() { m1 } else { xan_s_add_adj_ints(al_at(adj, 1), terms, m1) });
     map_keys(m2)
 }
 
@@ -3592,9 +3739,9 @@ pub fn xan_s_cc_add_lia_eqs_loop(tids: Val, all_tids: Val, hyps_le: Val, hyps_te
 /// Returns (cons 'ok cert) | (cons 'kernel-err msg) | (cons 'unproved nil)
 pub fn xan_prove_refutation_core(hyps_le: Val, hyps_teq: Val, hyps_tne: Val, next_id: Val, terms: Val) -> Val {
     let all_tids = xan_s_collect_tids_loop(next_id, None);
-    let nl_info = xan_s_classify_nl(all_tids, terms);
+    let nl_info = xan_s_classify_nl(all_tids, terms, next_id);
     let buckets = xan_s_cc_build_buckets(all_tids, terms);
-    let adj0 = xan_s_cc_init_hyps(hyps_teq, HashMap::new());
+    let adj0 = xan_s_cc_init_hyps(hyps_teq, xan_s_adj_empty(next_id));
     let adj1 = xan_s_cc_add_struct_projs(all_tids, terms, adj0);
     let adj2 = xan_s_cc_add_vec_axioms(all_tids, all_tids, hyps_le, hyps_teq, terms, nl_info, adj1);
     let adj3 = xan_s_cc_saturate_buckets(buckets, terms, adj2, 5);

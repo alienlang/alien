@@ -56,7 +56,7 @@
 (struct Tc1Check
   (last-sec i64)
   (type-tags (vec i64))
-  (fn-tidxs (vec i64))
+  (fn-tidxs (list i64))
   (nimp i64)
   (ndef i64)
   (code-cnt i64)
@@ -78,16 +78,26 @@
     ((and (fx= pc 1) (fx= (byte b p0) 126) (fx= rc 1) (fx= (byte b p2) 126)) 3)
     (t 0)))
 
-;; Parse Section 1 (Type) entries for pre-sign TC1 check.
-(def- tc1-parse-types ((b str) (p i64) (end i64) (rem i64) (tags (vec i64))) -> (vec i64)
-  (if (fx= rem 0) (progn (need (fx= p end) "type section trailing bytes") tags)
+;; Fill a preallocated !vec backwards from a reversed i64 list in O(n) time and O(1) stack.
+(def- fill-rev-i64-vec ((xs (list i64)) (idx i64) (out (!vec i64))) -> (vec i64)
+  (if (or (null xs) (fx< idx 0))
+    out
+    (fill-rev-i64-vec (cdr xs) (fx- idx 1) (vec-set out idx (car xs)))))
+
+;; Convert a reversed i64 list of length n into a (vec i64) in O(n) time.
+(def- rev-i64-list-to-vec ((xs (list i64)) (n i64)) -> (vec i64)
+  (if (fx<= n 0) (vec) (fill-rev-i64-vec xs (fx- n 1) (vec-make n 0))))
+
+;; Parse Section 1 (Type) entries for pre-sign TC1 check in O(n) time.
+(def- tc1-parse-types ((b str) (p i64) (end i64) (rem i64) (cnt i64) (tags (list i64))) -> (vec i64)
+  (if (fx= rem 0) (progn (need (fx= p end) "type section trailing bytes") (rev-i64-list-to-vec tags cnt))
     (progn
       (need (and (fx< p end) (fx= (byte b p) 96)) "bad functype tag")
       (let* ((np (leb-u32 b (fx+ p 1) end 0 0)) (pc (at np 0)) (p0 (at np 1))
              (_ok1 (need (and (fx>= pc 0) (fx<= (fx+ p0 pc) end)) "truncated type params"))
              (nr (leb-u32 b (fx+ p0 pc) end 0 0)) (rc (at nr 0)) (p2 (at nr 1))
              (_ok2 (need (and (fx>= rc 0) (fx<= (fx+ p2 rc) end)) "truncated type results")))
-        (tc1-parse-types b (fx+ p2 rc) end (fx- rem 1) (vec-push tags (tc1-ftag b p0 pc p2 rc)))))))
+        (tc1-parse-types b (fx+ p2 rc) end (fx- rem 1) (fx+ cnt 1) (cons (tc1-ftag b p0 pc p2 rc) tags))))))
 
 ;; Parse Section 2 (Import) entries enforcing env.{port_exec,port_read,port_wait,memory} for TC1.
 (def- tc1-parse-imps ((b str) (p i64) (end i64) (rem i64) (st Tc1Check)) -> Tc1Check
@@ -108,7 +118,7 @@
                  (cat "invalid TC1 function import env." fnm))
            (tc1-parse-imps b (at ti 1) end (fx- rem 1)
              (make-tc1check (tc1check-last-sec st) (tc1check-type-tags st)
-                            (vec-push (tc1check-fn-tidxs st) (at ti 0))
+                            (cons (at ti 0) (tc1check-fn-tidxs st))
                             (fx+ (tc1check-nimp st) 1) (tc1check-ndef st) (tc1check-code-cnt st)
                             (fxor (tc1check-fn-mask st) bit)
                             (if (fx= bit 1) (at ti 0) (tc1check-pe-ti st))
@@ -129,12 +139,12 @@
                             (tc1check-init-idx st) (tc1check-step-idx st)))))
         (t (need nil "forbidden wasm import kind") st)))))
 
-;; Parse Section 3 (Function) type indices.
-(def- tc1-parse-fns ((b str) (p i64) (end i64) (rem i64) (fns (vec i64))) -> (vec i64)
+;; Parse Section 3 (Function) type indices onto reversed fn-tidxs list in O(n) time.
+(def- tc1-parse-fns ((b str) (p i64) (end i64) (rem i64) (fns (list i64))) -> (list i64)
   (if (fx= rem 0) (progn (need (fx= p end) "function section trailing bytes") fns)
     (let ((ti (leb-u32 b p end 0 0)))
       (need (fx>= (at ti 0) 0) "bad function typeidx")
-      (tc1-parse-fns b (at ti 1) end (fx- rem 1) (vec-push fns (at ti 0))))))
+      (tc1-parse-fns b (at ti 1) end (fx- rem 1) (cons (at ti 0) fns)))))
 
 ;; Parse Section 4 (Table) entries enforcing <= 1 funcref table with bounded max <= 4096.
 (def- tc1-parse-tables ((b str) (p i64) (end i64) (rem i64)) -> bool
@@ -203,7 +213,7 @@
                   ((fx= id 1)
                    (let ((c (leb-u32 b bs be 0 0)))
                      (need (fx>= (at c 0) 0) "bad type count")
-                     (make-tc1check lsec (tc1-parse-types b (at c 1) be (at c 0) (vec)) (tc1check-fn-tidxs st1)
+                     (make-tc1check lsec (tc1-parse-types b (at c 1) be (at c 0) 0 nil) (tc1check-fn-tidxs st1)
                                     (tc1check-nimp st1) (tc1check-ndef st1) (tc1check-code-cnt st1)
                                     (tc1check-fn-mask st1) (tc1check-pe-ti st1) (tc1check-pr-ti st1) (tc1check-pw-ti st1)
                                     (tc1check-mem-cnt st1) (tc1check-mem-min st1) (tc1check-mem-max st1)
@@ -255,9 +265,12 @@
              (fx= (byte b 4) 1) (fx= (byte b 5) 0)
              (fx= (byte b 6) 0) (fx= (byte b 7) 0))
         "invalid wasm 1.0 magic/version")
-  (let* ((st (tc1-scan-secs b 8 (len b) (make-tc1check 0 (vec) (vec) 0 0 -1 0 -1 -1 -1 0 0 0 -1 -1)))
-         (tags (tc1check-type-tags st)) (fidxs (tc1check-fn-tidxs st)) (nt (vec-len tags))
-         (nimp (tc1check-nimp st)) (iidx (tc1check-init-idx st)) (sidx (tc1check-step-idx st)))
+  (let* ((st (tc1-scan-secs b 8 (len b) (make-tc1check 0 (vec) nil 0 0 -1 0 -1 -1 -1 0 0 0 -1 -1)))
+         (tags (tc1check-type-tags st))
+         (nimp (tc1check-nimp st))
+         (fidxs (rev-i64-list-to-vec (tc1check-fn-tidxs st) (fx+ nimp (tc1check-ndef st))))
+         (nt (vec-len tags))
+         (iidx (tc1check-init-idx st)) (sidx (tc1check-step-idx st)))
     (need (fx= (tc1check-mem-cnt st) 1) "TC1 requires exactly 1 env.memory import")
     (need (and (fx= (tc1check-fn-mask st) 7) (fx= nimp 3)) "TC1 requires env.{port_exec,port_read,port_wait}")
     (need (tc1-fidxs-valid-p fidxs nt 0) "wasm function typeidx out of range")

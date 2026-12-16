@@ -166,15 +166,20 @@
     (let ((k (car ks)))
       (caps-to-json-loop (cdr ks) m (put acc (str k) (get m k))))))
 
-;; Convert a list of ObjectMeta rows into a JSON vector of summary maps.
-(def- rows-to-json-loop ((rs (list ObjectMeta)) (acc (vec any))) -> (vec any)
+;; Fill a preallocated !vec with JSON summary maps for ObjectMeta rows in O(n) time and O(1) stack.
+(def- rows-to-json-fill ((rs (list ObjectMeta)) (i i64) (out (!vec any))) -> (vec any)
   (if (null rs)
-    acc
+    out
     (let ((om (car rs)))
-      (rows-to-json-loop (cdr rs)
-        (vec-push acc (map "obj_id" (objectmeta-obj-id om) "label" (objectmeta-label om)
-                           "size" (objectmeta-size om) "conf_cls" (objectmeta-conf-cls om)
-                           "rev" (objectmeta-rev om)))))))
+      (rows-to-json-fill (cdr rs) (fx+ i 1)
+        (vec-set out i (map "obj_id" (objectmeta-obj-id om) "label" (objectmeta-label om)
+                            "size" (objectmeta-size om) "conf_cls" (objectmeta-conf-cls om)
+                            "rev" (objectmeta-rev om)))))))
+
+;; Convert a list of ObjectMeta rows into a JSON vector of summary maps in O(n) time.
+(def- rows-to-json ((rs (list ObjectMeta))) -> (vec any)
+  (let ((n (len rs)))
+    (if (fx<= n 0) (vec) (rows-to-json-fill rs 0 (vec-make n nil)))))
 
 ;; Re-mint root caps for all recovered non-revoked Spaces after a cold remount.
 (def- remint-all-spaces ((st FsStore) (sids (list i64)) (caps (map i64 i64))) -> (res/Result (pair FsStore (map i64 i64)) str)
@@ -404,7 +409,7 @@
                      (cons (put g "store" (car (res/ok-val rq)))
                            (json/stringify (map "ok" (json/json-true)
                                                 "total_matched" (qry/queryresult-total-matched qr)
-                                                "rows" (rows-to-json-loop (qry/queryresult-rows qr) (vec))
+                                                "rows" (rows-to-json (qry/queryresult-rows qr))
                                                 "clock_ms" now))))))))))))))
 
 ;; Handle `"snapshot"` command via `os-fs-snapshot-create`, preserving `(fsoutcome-store out)` on all outcomes.

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 173 fns, 0 structs | 21 effectful]
+// [Alien pure view (go) | 178 fns, 0 structs | 21 effectful]
 // effects: spawn=2, pmap=2
 package alien
 
@@ -2603,8 +2603,50 @@ func xalCollectTopSyms(initSyms any, symVa any, acc any) any {
 	}
 }
 
-// Pass 1a: Lay out .text & register global text_defs, recording per-idx text-off
-func xalP1Text(iobjs []XalIdxobjpair, curOff int64, symVa XalIntmap, toffsMap XalIdxintmap, initSymsRev XalStrlist, rtRev []XalIdxobjpair, nonrtRev []XalIdxobjpair, isA64 bool, venCounts any) []any {
+// Clone a shared `(vec str)` into a fresh unique `(!vec str)` for in-place updates.
+// local
+// !unique: dst: (!vec str), -> (!vec str)
+func xalStrVecCloneLoop(src []string, i int64, n int64, dst []string) []string {
+	if (i >= n) {
+		return dst
+	} else {
+		return xalStrVecCloneLoop(src, alWrap((i + 1)), n, vecSet(dst, i, alAt(src, i)))
+	}
+}
+
+// Fill `(idx . val)` pairs into a preallocated `!i64-vec` in place.
+// local
+// !unique: dst: !i64-vec, -> !i64-vec
+func xalI64VecFillPairs(ps []XalIntpair, dst []int64) []int64 {
+	if (ps == nil) {
+		return dst
+	} else {
+		return xalI64VecFillPairs(alTail(ps), i64VecSet(dst, alHead(alHead(ps)), alTail(alHead(ps))))
+	}
+}
+
+// Compare two equal-length `i64-vec` arrays element by element for AArch64 veneer fixed-point convergence.
+// local
+func xalI64VecEqLoop(a []int64, b []int64, i int64, n int64) bool {
+	if (i >= n) {
+		return true
+	} else if (alAt(a, i) == alAt(b, i)) {
+		return xalI64VecEqLoop(a, b, alWrap((i + 1)), n)
+	} else {
+		return nil
+	}
+}
+
+// Test structural equality of two per-object veneer-count arrays for fixed-point convergence.
+// local
+func xalI64VecEq(a []int64, b []int64) bool {
+	n := alLen(a)
+	return ((n == alLen(b)) && alTruthy(xalI64VecEqLoop(a, b, 0, n)))
+}
+
+// Pass 1a: Lay out .text & register global text_defs, recording per-idx text-off in a flat !i64-vec
+// !unique: toffs: !i64-vec
+func xalP1Text(iobjs []XalIdxobjpair, curOff int64, symVa XalIntmap, toffs []int64, nObjs int64, initSymsRev XalStrlist, rtRev []XalIdxobjpair, nonrtRev []XalIdxobjpair, isA64 bool, venCounts any) []any {
 	if (iobjs == nil) {
 		pad := xalAlignPad(curOff, func() any { if alTruthy(isA64) { return 32 }; return 64 }())
 		initOff := alWrap((curOff + pad))
@@ -2622,7 +2664,7 @@ func xalP1Text(iobjs []XalIdxobjpair, curOff int64, symVa XalIntmap, toffsMap Xa
 		nInit := xalListLen(initSyms)
 		symVa2 := alPut(symVa, "xa_init_program", alWrap((4194304 + initOff)))
 		initEnd := func() any { if alTruthy(isA64) { return alWrap((initOff + alWrap((28 + alWrap((nInit * 4)))))) }; return alWrap((initOff + alWrap((10 + alWrap((nInit * 5)))))) }()
-		nInitVen := func() any { if (alTruthy(isA64) && alTruthy(venCounts)) { return alMapGetOr(venCounts, -1, 0) }; return 0 }()
+		nInitVen := func() any { if (alTruthy(isA64) && alTruthy(venCounts)) { return alAt(venCounts, nObjs) }; return 0 }()
 		codeend := alWrap((initEnd + alWrap((nInitVen * 16))))
 		if (alTruthy(isA64) && (alWrap((codeend - initOff)) > 134217724)) {
 			return []any{
@@ -2638,7 +2680,7 @@ func xalP1Text(iobjs []XalIdxobjpair, curOff int64, symVa XalIntmap, toffsMap Xa
 			}
 		} else {
 			return []any{
-				toffsMap,
+				toffs,
 				initSyms,
 				initOff,
 				initEnd,
@@ -2658,7 +2700,7 @@ func xalP1Text(iobjs []XalIdxobjpair, curOff int64, symVa XalIntmap, toffsMap Xa
 		isRt := alAt(obj, 2)
 		tlen := alLen(alAt(obj, 3))
 		tdefs := alAt(obj, 7)
-		nVen := func() any { if (alTruthy(isA64) && alTruthy(venCounts)) { return alMapGetOr(venCounts, idx, 0) }; return 0 }()
+		nVen := func() any { if (alTruthy(isA64) && alTruthy(venCounts)) { return alAt(venCounts, idx) }; return 0 }()
 		vbytes := alWrap((nVen * 16))
 		if (alTruthy(isA64) && (!((tlen & 3) == 0))) {
 			return []any{
@@ -2707,7 +2749,8 @@ func xalP1Text(iobjs []XalIdxobjpair, curOff int64, symVa XalIntmap, toffsMap Xa
 					alTail(iobjs),
 					alWrap((objOff + alWrap((tlen + vbytes)))),
 					symVa2,
-					alPut(toffsMap, idx, objOff),
+					i64VecSet(toffs, idx, objOff),
+					nObjs,
 					nInits,
 					nRt,
 					nNrt,
@@ -2720,8 +2763,19 @@ func xalP1Text(iobjs []XalIdxobjpair, curOff int64, symVa XalIntmap, toffsMap Xa
 }
 
 // Start Pass 1a .text layout after the 176-byte ELF64 header and two program headers (first object aligns up to 192 = 0x4000c0).
-func xalP1TextStart(iobjs []XalIdxobjpair, isA64 bool, venCounts any) []any {
-	return xalP1Text(iobjs, 176, map[any]any{}, map[any]any{}, nil, nil, nil, isA64, venCounts)
+func xalP1TextStart(iobjs []XalIdxobjpair, nObjs int64, isA64 bool, venCounts any) []any {
+	return xalP1Text(
+		iobjs,
+		176,
+		map[any]any{},
+		i64VecMake(nObjs, 0),
+		nObjs,
+		nil,
+		nil,
+		nil,
+		isA64,
+		venCounts,
+	)
 }
 
 // AArch64 per-object x16 veneer island planner (deduplicated by target VA per object)
@@ -2809,8 +2863,9 @@ func xalA64ScanObjRels(tr string, pos int64, rlen int64, textVa int64, textVas s
 	}
 }
 
-// Compute per-object AArch64 veneer tables and slot counts across all linked objects.
-func xalA64ScanObjs(iobjs []XalIdxobjpair, toffsMap XalIdxintmap, symVa XalIntmap, thresh int64, objVmaps map[int64]XalIdxintmap, objVlists map[int64]XalIntlist, venCounts XalIdxintmap) (any, any, any) {
+// Compute per-object AArch64 veneer tables and slot counts across all linked objects using flat vectors.
+// !unique: objVmaps: !vec, objVlists: !vec, venCounts: !i64-vec
+func xalA64ScanObjs(iobjs []XalIdxobjpair, toffs []int64, symVa XalIntmap, thresh int64, objVmaps []any, objVlists []any, venCounts []int64) (any, any, any) {
 	if (iobjs == nil) {
 		return objVmaps, objVlists, venCounts
 	} else {
@@ -2820,11 +2875,11 @@ func xalA64ScanObjs(iobjs []XalIdxobjpair, toffsMap XalIdxintmap, symVa XalIntma
 		tr := alAt(obj, 11)
 		rlen := alLen(tr)
 		if (rlen == 0) {
-			return xalA64ScanObjs(alTail(iobjs), toffsMap, symVa, thresh, objVmaps, objVlists, venCounts)
+			return xalA64ScanObjs(alTail(iobjs), toffs, symVa, thresh, objVmaps, objVlists, venCounts)
 		} else {
 			rs := alAt(obj, 13)
 			textVas := xalA64TextVasLoop(rs, 0, alLen(rs), symVa, nil)
-			objOff := alGet(toffsMap, idx)
+			objOff := alAt(toffs, idx)
 			venStart := alWrap((objOff + alLen(alAt(obj, 3))))
 			vm2, vlRev, _ := xalA64ScanObjRels(
 	tr,
@@ -2838,17 +2893,17 @@ func xalA64ScanObjs(iobjs []XalIdxobjpair, toffsMap XalIdxintmap, symVa XalIntma
 	venStart,
 )
 			if (vlRev == nil) {
-				return xalA64ScanObjs(alTail(iobjs), toffsMap, symVa, thresh, objVmaps, objVlists, venCounts)
+				return xalA64ScanObjs(alTail(iobjs), toffs, symVa, thresh, objVmaps, objVlists, venCounts)
 			} else {
 				vl := reverse(vlRev)
 				return xalA64ScanObjs(
 					alTail(iobjs),
-					toffsMap,
+					toffs,
 					symVa,
 					thresh,
-					alPut(objVmaps, idx, vm2),
-					alPut(objVlists, idx, vl),
-					alPut(venCounts, idx, xalListLen(vl)),
+					vecSet(objVmaps, idx, vm2),
+					vecSet(objVlists, idx, vl),
+					i64VecSet(venCounts, idx, xalListLen(vl)),
 				)
 			}
 		}
@@ -2872,35 +2927,16 @@ func xalA64ScanInits(initSyms XalStrlist, curOff int64, symVa XalIntmap, thresh 
 }
 
 // Plan all per-object and xa_init_program AArch64 veneers for the current .text layout iteration.
-func xalCollectA64Veneers(iobjs []XalIdxobjpair, toffsMap XalIdxintmap, symVa XalIntmap, initOff int64, initSyms XalStrlist, initEnd int64, thresh int64) []any {
-	objVmaps, objVlists, vc1 := xalA64ScanObjs(iobjs, toffsMap, symVa, thresh, map[any]any{}, map[any]any{}, map[any]any{})
+func xalCollectA64Veneers(iobjs []XalIdxobjpair, nObjs int64, toffs []int64, symVa XalIntmap, initOff int64, initSyms XalStrlist, initEnd int64, thresh int64) []any {
 	initVmap, initVlRev, codeend := xalA64ScanInits(initSyms, alWrap((initOff + 16)), symVa, thresh, map[any]any{}, nil, initEnd)
 	initVl := reverse(initVlRev)
-	vc2 := func() any { if (initVl == nil) { return vc1 }; return alPut(vc1, -1, xalListLen(initVl)) }()
-	return []any{objVmaps, objVlists, initVmap, initVl, codeend, vc2}
-}
-
-// Check whether two fixnum-keyed maps hold equal values for every listed key.
-func xalMapFxKeysEq(ks XalIntlist, m1 XalIdxintmap, m2 XalIdxintmap) bool {
-	if (ks == nil) {
-		return true
-	} else {
-		k := alHead(ks)
-		if alEqual(alGet(m1, k), alGet(m2, k)) {
-			return xalMapFxKeysEq(alTail(ks), m1, m2)
-		} else {
-			panic("non-exhaustive")
-		}
-	}
-}
-
-// Test structural equality of two per-object veneer-count maps for fixed-point convergence.
-func xalMapFxEq(m1 XalIdxintmap, m2 XalIdxintmap) bool {
-	return ((alLen(m1) == alLen(m2)) && alTruthy(xalMapFxKeysEq(mapKeys(m1), m1, m2)))
+	var vc0 []int64 = i64VecSet(i64VecMake(alWrap((nObjs + 1)), 0), nObjs, xalListLen(initVl)) // !unique
+	objVmaps, objVlists, vc1 := xalA64ScanObjs(iobjs, toffs, symVa, thresh, vecMake(nObjs, nil), vecMake(nObjs, nil), vc0)
+	return []any{objVmaps, objVlists, initVmap, initVl, codeend, vc1}
 }
 
 // Iterate AArch64 .text layout and veneer planning (up to 64 rounds) until veneer counts reach a fixed point.
-func xalP1LayoutA64Loop(iobjs []XalIdxobjpair, thresh int64, venCounts XalIdxintmap, iter int64) []any {
+func xalP1LayoutA64Loop(iobjs []XalIdxobjpair, nObjs int64, thresh int64, venCounts []int64, iter int64) []any {
 	if (iter >= 64) {
 		return []any{
 			nil,
@@ -2918,12 +2954,12 @@ func xalP1LayoutA64Loop(iobjs []XalIdxobjpair, thresh int64, venCounts XalIdxint
 			"AArch64 veneer layout failed to converge",
 		}
 	} else {
-		r := xalP1TextStart(iobjs, true, venCounts)
+		r := xalP1TextStart(iobjs, nObjs, true, venCounts)
 		err1 := alAt(r, 7)
 		if alTruthy(err1) {
 			return []any{nil, nil, 0, 0, nil, nil, nil, nil, nil, nil, nil, 0, err1}
 		} else {
-			toffsMap := alAt(r, 0)
+			toffs := alAt(r, 0)
 			initSyms := alAt(r, 1)
 			initOff := alAt(r, 2)
 			initEnd := alAt(r, 3)
@@ -2931,11 +2967,11 @@ func xalP1LayoutA64Loop(iobjs []XalIdxobjpair, thresh int64, venCounts XalIdxint
 			rtIobjs := alAt(r, 5)
 			nonrtIobjs := alAt(r, 6)
 			codeend0 := alAt(r, 8)
-			vres := xalCollectA64Veneers(iobjs, toffsMap, symVa1, initOff, initSyms, initEnd, thresh)
+			vres := xalCollectA64Veneers(iobjs, nObjs, toffs, symVa1, initOff, initSyms, initEnd, thresh)
 			newVc := alAt(vres, 5)
-			if alTruthy(xalMapFxEq(venCounts, newVc)) {
+			if alTruthy(xalI64VecEq(venCounts, newVc)) {
 				return []any{
-					toffsMap,
+					toffs,
 					initSyms,
 					initOff,
 					initEnd,
@@ -2950,7 +2986,7 @@ func xalP1LayoutA64Loop(iobjs []XalIdxobjpair, thresh int64, venCounts XalIdxint
 					nil,
 				}
 			} else {
-				return xalP1LayoutA64Loop(iobjs, thresh, newVc, alWrap((iter + 1)))
+				return xalP1LayoutA64Loop(iobjs, nObjs, thresh, newVc, alWrap((iter + 1)))
 			}
 		}
 	}
@@ -2958,10 +2994,11 @@ func xalP1LayoutA64Loop(iobjs []XalIdxobjpair, thresh int64, venCounts XalIdxint
 
 // Execute Pass 1a .text layout, running iterative veneer convergence on AArch64 or a single pass on x86-64.
 func xalP1LayoutText(iobjs []XalIdxobjpair, isA64 bool, veneerThresh int64) []any {
+	nObjs := xalListLen(iobjs)
 	if alTruthy(isA64) {
-		return xalP1LayoutA64Loop(iobjs, veneerThresh, map[any]any{}, 0)
+		return xalP1LayoutA64Loop(iobjs, nObjs, veneerThresh, i64VecMake(alWrap((nObjs + 1)), 0), 0)
 	} else {
-		r := xalP1TextStart(iobjs, nil, nil)
+		r := xalP1TextStart(iobjs, nObjs, nil, nil)
 		return []any{
 			alAt(r, 0),
 			alAt(r, 1),
@@ -2981,9 +3018,11 @@ func xalP1LayoutText(iobjs []XalIdxobjpair, isA64 bool, veneerThresh int64) []an
 }
 
 // Pass 1b: Lay out cdata sections (registers ONLY non-xclo cdata defs; xclo defs resolve lazily!)
-func xalP1CdataLoop(iobjs []XalIdxobjpair, curDlen int64, datavaddr int64, symVa XalIntmap, cvaMap XalIdxintmap) []any {
+// Lay out runtime .cdata sections and return `(idx . cva)` pairs for seeding the single flat cva array.
+// local
+func xalP1CdataRtLoop(iobjs []XalIdxobjpair, curDlen int64, datavaddr int64, symVa XalIntmap, pairs []XalIntpair) []any {
 	if (iobjs == nil) {
-		return []any{curDlen, symVa, cvaMap, nil}
+		return []any{curDlen, symVa, pairs, nil}
 	} else {
 		pair := alHead(iobjs)
 		idx := alHead(pair)
@@ -2994,7 +3033,7 @@ func xalP1CdataLoop(iobjs []XalIdxobjpair, curDlen int64, datavaddr int64, symVa
 		crels := alAt(obj, 12)
 		xdefs := alAt(obj, 15)
 		if ((clen == 0) && (alLen(cdefs) == 0) && (alLen(xdefs) == 0) && (alLen(crels) == 0)) {
-			return xalP1CdataLoop(alTail(iobjs), curDlen, datavaddr, symVa, alPut(cvaMap, idx, 0))
+			return xalP1CdataRtLoop(alTail(iobjs), curDlen, datavaddr, symVa, pairs)
 		} else {
 			base := alWrap((curDlen + xalAlignPad(curDlen, 8)))
 			cva := alWrap((datavaddr + base))
@@ -3002,22 +3041,72 @@ func xalP1CdataLoop(iobjs []XalIdxobjpair, curDlen int64, datavaddr int64, symVa
 			if alTruthy(err) {
 				return []any{0, nil, nil, err}
 			} else {
-				return xalP1CdataLoop(alTail(iobjs), alWrap((base + clen)), datavaddr, symVa2, alPut(cvaMap, idx, cva))
+				return xalP1CdataRtLoop(
+					alTail(iobjs),
+					alWrap((base + clen)),
+					datavaddr,
+					symVa2,
+					alCons(alCons(idx, cva), pairs),
+				)
 			}
 		}
 	}
 }
 
-// Lay out a group of objects' .cdata sections (8-byte aligned) and register non-xclo global symbols.
-func xalP1Cdata(iobjs []XalIdxobjpair, curDlen int64, datavaddr int64, symVa XalIntmap, cvaMap XalIdxintmap) (any, any, any, any) {
-	r := xalP1CdataLoop(iobjs, curDlen, datavaddr, symVa, cvaMap)
+// Lay out runtime objects' .cdata sections (8-byte aligned) and return recorded `(idx . cva)` pairs.
+// local
+func xalP1CdataRt(iobjs []XalIdxobjpair, curDlen int64, datavaddr int64, symVa XalIntmap) (any, any, any, any) {
+	r := xalP1CdataRtLoop(iobjs, curDlen, datavaddr, symVa, nil)
 	return alAt(r, 0), alAt(r, 1), alAt(r, 2), alAt(r, 3)
 }
 
-// Pass 1c: Lay out GDATA or MDATA sections, recording base VA per idx
-func xalP1GmdataLoop(iobjs []XalIdxobjpair, byteSlot int64, defSlot int64, kind string, curDlen int64, datavaddr int64, symVa XalIntmap, vaMap XalIdxintmap) []any {
+// Lay out non-runtime .cdata sections into a preallocated `!i64-vec` and register non-xclo global symbols.
+// !unique: cvaVec: !i64-vec
+func xalP1CdataLoop(iobjs []XalIdxobjpair, curDlen int64, datavaddr int64, symVa XalIntmap, cvaVec []int64) []any {
 	if (iobjs == nil) {
-		return []any{curDlen, symVa, vaMap, nil}
+		return []any{curDlen, symVa, cvaVec, nil}
+	} else {
+		pair := alHead(iobjs)
+		idx := alHead(pair)
+		obj := alTail(pair)
+		objId := alAt(obj, 0)
+		clen := alLen(alAt(obj, 6))
+		cdefs := alAt(obj, 10)
+		crels := alAt(obj, 12)
+		xdefs := alAt(obj, 15)
+		if ((clen == 0) && (alLen(cdefs) == 0) && (alLen(xdefs) == 0) && (alLen(crels) == 0)) {
+			return xalP1CdataLoop(alTail(iobjs), curDlen, datavaddr, symVa, cvaVec)
+		} else {
+			base := alWrap((curDlen + xalAlignPad(curDlen, 8)))
+			cva := alWrap((datavaddr + base))
+			symVa2, err := xalRegDefs(cdefs, cva, clen, []any{objId, "CDATA_DEF"}, symVa)
+			if alTruthy(err) {
+				return []any{0, nil, nil, err}
+			} else {
+				return xalP1CdataLoop(
+					alTail(iobjs),
+					alWrap((base + clen)),
+					datavaddr,
+					symVa2,
+					i64VecSet(cvaVec, idx, cva),
+				)
+			}
+		}
+	}
+}
+
+// Lay out a group of objects' .cdata sections (8-byte aligned) into a flat `i64-vec` seeded with `rt-pairs`.
+func xalP1Cdata(iobjs []XalIdxobjpair, curDlen int64, datavaddr int64, symVa XalIntmap, nObjs int64, rtPairs []XalIntpair) (any, any, any, any) {
+	var cva0 []int64 = xalI64VecFillPairs(rtPairs, i64VecMake(nObjs, 0)) // !unique
+	r := xalP1CdataLoop(iobjs, curDlen, datavaddr, symVa, cva0)
+	return alAt(r, 0), alAt(r, 1), alAt(r, 2), alAt(r, 3)
+}
+
+// Pass 1c: Lay out GDATA or MDATA sections, recording base VA per idx in a flat !i64-vec
+// !unique: vaVec: !i64-vec
+func xalP1GmdataLoop(iobjs []XalIdxobjpair, byteSlot int64, defSlot int64, kind string, curDlen int64, datavaddr int64, symVa XalIntmap, vaVec []int64) []any {
+	if (iobjs == nil) {
+		return []any{curDlen, symVa, vaVec, nil}
 	} else {
 		pair := alHead(iobjs)
 		idx := alHead(pair)
@@ -3026,16 +3115,7 @@ func xalP1GmdataLoop(iobjs []XalIdxobjpair, byteSlot int64, defSlot int64, kind 
 		slen := alLen(alAt(obj, byteSlot))
 		defs := alAt(obj, defSlot)
 		if ((slen == 0) && (alLen(defs) == 0)) {
-			return xalP1GmdataLoop(
-				alTail(iobjs),
-				byteSlot,
-				defSlot,
-				kind,
-				curDlen,
-				datavaddr,
-				symVa,
-				alPut(vaMap, idx, 0),
-			)
+			return xalP1GmdataLoop(alTail(iobjs), byteSlot, defSlot, kind, curDlen, datavaddr, symVa, vaVec)
 		} else {
 			base := alWrap((curDlen + xalAlignPad(curDlen, 8)))
 			bva := alWrap((datavaddr + base))
@@ -3051,7 +3131,7 @@ func xalP1GmdataLoop(iobjs []XalIdxobjpair, byteSlot int64, defSlot int64, kind 
 					alWrap((base + slen)),
 					datavaddr,
 					symVa2,
-					alPut(vaMap, idx, bva),
+					i64VecSet(vaVec, idx, bva),
 				)
 			}
 		}
@@ -3059,7 +3139,7 @@ func xalP1GmdataLoop(iobjs []XalIdxobjpair, byteSlot int64, defSlot int64, kind 
 }
 
 // Lay out contiguous .gdata or .mdata sections across all objects and register their global symbol VAs.
-func xalP1GmdataStart(iobjs []XalIdxobjpair, spec []any, curDlen int64, datavaddr int64, symVa XalIntmap) (any, any, any, any) {
+func xalP1GmdataStart(iobjs []XalIdxobjpair, nObjs int64, spec []any, curDlen int64, datavaddr int64, symVa XalIntmap) (any, any, any, any) {
 	r := xalP1GmdataLoop(
 		iobjs,
 		alAt(spec, 0),
@@ -3068,7 +3148,7 @@ func xalP1GmdataStart(iobjs []XalIdxobjpair, spec []any, curDlen int64, datavadd
 		curDlen,
 		datavaddr,
 		symVa,
-		map[any]any{},
+		i64VecMake(nObjs, 0),
 	)
 	return alAt(r, 0), alAt(r, 1), alAt(r, 2), alAt(r, 3)
 }
@@ -3133,8 +3213,8 @@ func xalCollectExpsObj(bin string, pos int64, n int64, cinfo XalIntpair, seen Xa
 
 // Pair an object's resolved .cdata base VA with its .cdata length for packed-table field decoding.
 // local
-func xalObjCinfo(cvaMap XalIdxintmap, idx int64, obj []any) XalIntpair {
-	return alCons(alGet(cvaMap, idx), alLen(alAt(obj, 6)))
+func xalObjCinfo(cvaVec []int64, idx int64, obj []any) XalIntpair {
+	return alCons(alAt(cvaVec, idx), alLen(alAt(obj, 6)))
 }
 
 // Return an object's packed BTBL section (slot 23), or "" for objects decoded from formats without one.
@@ -3157,7 +3237,7 @@ func xalExportsTermBytes(hasBtbl bool) string {
 }
 
 // Collect all objects' exports in a single pass, producing finished xa_exports_table bytes on the fast path.
-func xalCollectExpsAll(iobjs []XalIdxobjpair, cvaMap XalIdxintmap, hasBtbl bool, seen XalStrset, dups XalVecmap, hasExt bool, nExps int64, chunks XalStrlist) []any {
+func xalCollectExpsAll(iobjs []XalIdxobjpair, cvaVec []int64, hasBtbl bool, seen XalStrset, dups XalVecmap, hasExt bool, nExps int64, chunks XalStrlist) []any {
 	if (iobjs == nil) {
 		fastBytes := func() any { if (alTruthy(hasExt) || (alLen(dups) > 0)) { return nil }; return bytesConcat(reverse(alCons(xalExportsTermBytes(hasBtbl), chunks))) }()
 		return []any{nExps, dups, hasExt, fastBytes}
@@ -3168,13 +3248,13 @@ func xalCollectExpsAll(iobjs []XalIdxobjpair, cvaMap XalIdxintmap, hasBtbl bool,
 		ebin := alAt(obj, 14)
 		elen := alLen(ebin)
 		if (elen == 0) {
-			return xalCollectExpsAll(alTail(iobjs), cvaMap, hasBtbl, seen, dups, hasExt, nExps, chunks)
+			return xalCollectExpsAll(alTail(iobjs), cvaVec, hasBtbl, seen, dups, hasExt, nExps, chunks)
 		} else {
 			r := xalCollectExpsObj(
 				ebin,
 				0,
 				elen,
-				xalObjCinfo(cvaMap, idx, obj),
+				xalObjCinfo(cvaVec, idx, obj),
 				seen,
 				dups,
 				hasExt,
@@ -3183,7 +3263,7 @@ func xalCollectExpsAll(iobjs []XalIdxobjpair, cvaMap XalIdxintmap, hasBtbl bool,
 			)
 			return xalCollectExpsAll(
 				alTail(iobjs),
-				cvaMap,
+				cvaVec,
 				hasBtbl,
 				alAt(r, 0),
 				alAt(r, 1),
@@ -3196,8 +3276,8 @@ func xalCollectExpsAll(iobjs []XalIdxobjpair, cvaMap XalIdxintmap, hasBtbl bool,
 }
 
 // Run the fast single-pass export collector and report duplicate/external flags for slow-path fallback.
-func xalCollectExpsFast(iobjs []XalIdxobjpair, cvaMap XalIdxintmap, hasBtbl bool) (any, any, any, any) {
-	r := xalCollectExpsAll(iobjs, cvaMap, hasBtbl, map[any]any{}, map[any]any{}, nil, 0, nil)
+func xalCollectExpsFast(iobjs []XalIdxobjpair, cvaVec []int64, hasBtbl bool) (any, any, any, any) {
+	r := xalCollectExpsAll(iobjs, cvaVec, hasBtbl, map[any]any{}, map[any]any{}, nil, 0, nil)
 	return alAt(r, 0), alAt(r, 1), alAt(r, 2), alAt(r, 3)
 }
 
@@ -3248,9 +3328,9 @@ func xalSlowRow(tag int64, cv any, sv any, symVa XalIntmap, mm XalStrset, mr Xal
 }
 
 // Compute the non-user code barrier VA for one object (covering runtime, init/top/hooks, and veneers), or nil if none.
-func xalObjBarrierVa(obj []any, idx int64, toffsMap XalIdxintmap, isA64 bool, objVlists any) any {
+func xalObjBarrierVa(obj []any, idx int64, toffs []int64, isA64 bool, objVlists any) any {
 	tlen := alLen(alAt(obj, 3))
-	vlist := func() any { if (alTruthy(isA64) && alTruthy(objVlists)) { return alGet(objVlists, idx) }; return nil }()
+	vlist := func() any { if (alTruthy(isA64) && alTruthy(objVlists)) { return alAt(objVlists, idx) }; return nil }()
 	vbytes := func() any { if (vlist == nil) { return 0 }; return alWrap((xalListLen(vlist) * 16)) }()
 	totTlen := alWrap((tlen + vbytes))
 	ute := func() any { if (alLen(obj) > 24) { return alAt(obj, 24) }; return nil }()
@@ -3266,7 +3346,7 @@ func xalObjBarrierVa(obj []any, idx int64, toffsMap XalIdxintmap, isA64 bool, ob
 		}
 	}()
 	if ((!(effUte == nil)) && (effUte < totTlen)) {
-		return alWrap((4194304 + alWrap((alGet(toffsMap, idx) + effUte))))
+		return alWrap((4194304 + alWrap((alAt(toffs, idx) + effUte))))
 	} else {
 		return nil
 	}
@@ -3321,7 +3401,7 @@ func xalCollectBtblExpFallback(bin string, pos int64, n int64, cinfo XalIntpair,
 }
 
 // Collect all objects' BTBL entries and non-user code barriers in a single pass, building finished BTBL bytes on the fast path.
-func xalCollectBtblAll(iobjs []XalIdxobjpair, cvaMap XalIdxintmap, toffsMap XalIdxintmap, isA64 bool, objVlists any, hasExt bool, nBt int64, chunks XalStrlist) []any {
+func xalCollectBtblAll(iobjs []XalIdxobjpair, cvaVec []int64, toffs []int64, isA64 bool, objVlists any, hasExt bool, nBt int64, chunks XalStrlist) []any {
 	if (iobjs == nil) {
 		fastBytes := func() any {
 			if (nBt == 0) {
@@ -3337,7 +3417,7 @@ func xalCollectBtblAll(iobjs []XalIdxobjpair, cvaMap XalIdxintmap, toffsMap XalI
 		pair := alHead(iobjs)
 		idx := alHead(pair)
 		obj := alTail(pair)
-		cinfo := xalObjCinfo(cvaMap, idx, obj)
+		cinfo := xalObjCinfo(cvaVec, idx, obj)
 		btbin := xalObjBtbl(obj)
 		btlen := alLen(btbin)
 		ebin := alAt(obj, 14)
@@ -3354,16 +3434,16 @@ func xalCollectBtblAll(iobjs []XalIdxobjpair, cvaMap XalIdxintmap, toffsMap XalI
 		ext1 := alAt(r, 0)
 		n1 := alAt(r, 1)
 		ch1 := alAt(r, 2)
-		barVa := xalObjBarrierVa(obj, idx, toffsMap, isA64, objVlists)
+		barVa := xalObjBarrierVa(obj, idx, toffs, isA64, objVlists)
 		n2 := func() any { if alTruthy(barVa) { return alWrap((n1 + 1)) }; return n1 }()
 		ch2 := func() any { if ((barVa == nil) || alTruthy(ext1)) { return ch1 }; return alCons(bytesU64(barVa), alCons(bytesU64(0), alCons(bytesU64(1), ch1))) }()
-		return xalCollectBtblAll(alTail(iobjs), cvaMap, toffsMap, isA64, objVlists, ext1, n2, ch2)
+		return xalCollectBtblAll(alTail(iobjs), cvaVec, toffs, isA64, objVlists, ext1, n2, ch2)
 	}
 }
 
 // Run the fast single-pass BTBL collector across all objects, returning entry count, external-ref flag, and optional finished bytes.
-func xalCollectBtblFast(iobjs []XalIdxobjpair, cvaMap XalIdxintmap, toffsMap XalIdxintmap, isA64 bool, objVlists any) (any, any, any) {
-	r := xalCollectBtblAll(iobjs, cvaMap, toffsMap, isA64, objVlists, nil, 0, nil)
+func xalCollectBtblFast(iobjs []XalIdxobjpair, cvaVec []int64, toffs []int64, isA64 bool, objVlists any) (any, any, any) {
+	r := xalCollectBtblAll(iobjs, cvaVec, toffs, isA64, objVlists, nil, 0, nil)
 	return alAt(r, 0), alAt(r, 1), alAt(r, 2)
 }
 
@@ -3414,16 +3494,17 @@ func xalResolveObj(rbin string, symVa XalIntmap, missMap XalStrset, missRev XalS
 	return alAt(r, 0), alAt(r, 1), alAt(r, 2), alAt(r, 3)
 }
 
-// Resolve external symbol VA tables for all objects, tracking which objects had unresolved symbols.
-func xalResolveAllObjsLoop(iobjs []XalIdxobjpair, symVa XalIntmap, missMap XalStrset, missRev XalStrlist, vasMap XalIdxstrmap, missIobjs []XalIdxobjpair) []any {
+// Resolve external symbol VA tables for all objects into a preallocated `(!vec str)`, tracking unresolved objects.
+// !unique: vasVec: (!vec str)
+func xalResolveAllObjsLoop(iobjs []XalIdxobjpair, symVa XalIntmap, missMap XalStrset, missRev XalStrlist, vasVec []string, missIobjs []XalIdxobjpair) []any {
 	if (iobjs == nil) {
-		return []any{vasMap, missMap, missRev, reverse(missIobjs)}
+		return []any{vasVec, missMap, missRev, reverse(missIobjs)}
 	} else {
 		pair := alHead(iobjs)
 		idx := alHead(pair)
 		rbin := alAt(alTail(pair), 13)
 		if (alLen(rbin) == 0) {
-			return xalResolveAllObjsLoop(alTail(iobjs), symVa, missMap, missRev, alPut(vasMap, idx, ""), missIobjs)
+			return xalResolveAllObjsLoop(alTail(iobjs), symVa, missMap, missRev, vasVec, missIobjs)
 		} else {
 			vbin, mm2, mr2, hmiss := xalResolveObj(rbin, symVa, missMap, missRev)
 			return xalResolveAllObjsLoop(
@@ -3431,7 +3512,7 @@ func xalResolveAllObjsLoop(iobjs []XalIdxobjpair, symVa XalIntmap, missMap XalSt
 				symVa,
 				mm2,
 				mr2,
-				alPut(vasMap, idx, vbin),
+				vecSet(vasVec, idx, vbin),
 				func() any { if alTruthy(hmiss) { return alCons(pair, missIobjs) }; return missIobjs }(),
 			)
 		}
@@ -3439,8 +3520,8 @@ func xalResolveAllObjsLoop(iobjs []XalIdxobjpair, symVa XalIntmap, missMap XalSt
 }
 
 // Run Pass 2a symbol resolution across all objects to produce per-object VA tables and missing-symbol lists.
-func xalResolveAllObjs(iobjs []XalIdxobjpair, symVa XalIntmap) (any, any, any, any) {
-	r := xalResolveAllObjsLoop(iobjs, symVa, map[any]any{}, nil, map[any]any{}, nil)
+func xalResolveAllObjs(iobjs []XalIdxobjpair, nObjs int64, symVa XalIntmap) (any, any, any, any) {
+	r := xalResolveAllObjsLoop(iobjs, symVa, map[any]any{}, nil, vecMake(nObjs, ""), nil)
 	return alAt(r, 0), alAt(r, 1), alAt(r, 2), alAt(r, 3)
 }
 
@@ -3480,7 +3561,7 @@ func xalScanXcloDefsLoop(xbin string, pos int64, n int64, cva int64, cdataLen in
 }
 
 // Lazily register only the deferred xclo:* closure VAs actually referenced by relocations or exports.
-func xalResolveLazyXclo(iobjs []XalIdxobjpair, cvaMap XalIdxintmap, needMap XalStrset, symVa XalIntmap) XalIntmap {
+func xalResolveLazyXclo(iobjs []XalIdxobjpair, cvaVec []int64, needMap XalStrset, symVa XalIntmap) XalIntmap {
 	if (iobjs == nil) {
 		return symVa
 	} else {
@@ -3490,29 +3571,38 @@ func xalResolveLazyXclo(iobjs []XalIdxobjpair, cvaMap XalIdxintmap, needMap XalS
 		xbin := alAt(obj, 15)
 		xlen := alLen(xbin)
 		if (xlen == 0) {
-			return xalResolveLazyXclo(alTail(iobjs), cvaMap, needMap, symVa)
+			return xalResolveLazyXclo(alTail(iobjs), cvaVec, needMap, symVa)
 		} else {
 			return xalResolveLazyXclo(
 				alTail(iobjs),
-				cvaMap,
+				cvaVec,
 				needMap,
-				xalScanXcloDefsLoop(xbin, 0, xlen, alGet(cvaMap, idx), alLen(alAt(obj, 6)), needMap, symVa),
+				xalScanXcloDefsLoop(xbin, 0, xlen, alAt(cvaVec, idx), alLen(alAt(obj, 6)), needMap, symVa),
 			)
 		}
 	}
 }
 
-// Re-resolve only objects that previously missed symbols after lazy xclo:* registration populates sym-va.
-func xalReresolveMissedObjs(missIobjs []XalIdxobjpair, symVa XalIntmap, vasMap XalIdxstrmap, mm XalStrset, mr XalStrlist) (any, any, any) {
+// Re-resolve only objects that previously missed symbols in place inside `vas-vec`.
+// local
+// !unique: vasVec: (!vec str)
+func xalReresolveMissedLoop(missIobjs []XalIdxobjpair, symVa XalIntmap, vasVec []string, mm XalStrset, mr XalStrlist) (any, any, any) {
 	if (missIobjs == nil) {
-		return vasMap, mm, mr
+		return vasVec, mm, mr
 	} else {
 		pair := alHead(missIobjs)
 		idx := alHead(pair)
 		rbin := alAt(alTail(pair), 13)
 		vbin, mm2, mr2, _ := xalResolveObj(rbin, symVa, mm, mr)
-		return xalReresolveMissedObjs(alTail(missIobjs), symVa, alPut(vasMap, idx, vbin), mm2, mr2)
+		return xalReresolveMissedLoop(alTail(missIobjs), symVa, vecSet(vasVec, idx, vbin), mm2, mr2)
 	}
+}
+
+// Re-resolve only objects that previously missed symbols after lazy xclo:* registration populates sym-va.
+func xalReresolveMissedObjs(missIobjs []XalIdxobjpair, symVa XalIntmap, vasVec []string, mm XalStrset, mr XalStrlist) any {
+	n := alLen(vasVec)
+	var uv []string = xalStrVecCloneLoop(vasVec, 0, n, vecMake(n, "")) // !unique
+	return xalReresolveMissedLoop(missIobjs, symVa, uv, mm, mr)
 }
 
 // Verify every symbol in a list (such as init_syms) is defined in sym-va, recording any missing entries.
@@ -3551,7 +3641,7 @@ func xalCollectExtExpObj(bin string, pos int64, n int64, cinfo XalIntpair, symVa
 }
 
 // Collect unresolved external closure/cstring symbols referenced by EXPORT tables across all objects.
-func xalCollectExtExpAll(iobjs []XalIdxobjpair, cvaMap XalIdxintmap, symVa XalIntmap, mm XalStrset, mr XalStrlist) (any, any) {
+func xalCollectExtExpAll(iobjs []XalIdxobjpair, cvaVec []int64, symVa XalIntmap, mm XalStrset, mr XalStrlist) (any, any) {
 	if (iobjs == nil) {
 		return mm, mr
 	} else {
@@ -3561,10 +3651,10 @@ func xalCollectExtExpAll(iobjs []XalIdxobjpair, cvaMap XalIdxintmap, symVa XalIn
 		ebin := alAt(obj, 14)
 		elen := alLen(ebin)
 		if (elen == 0) {
-			return xalCollectExtExpAll(alTail(iobjs), cvaMap, symVa, mm, mr)
+			return xalCollectExtExpAll(alTail(iobjs), cvaVec, symVa, mm, mr)
 		} else {
-			r := xalCollectExtExpObj(ebin, 0, elen, xalObjCinfo(cvaMap, idx, obj), symVa, mm, mr)
-			return xalCollectExtExpAll(alTail(iobjs), cvaMap, symVa, alAt(r, 0), alAt(r, 1))
+			r := xalCollectExtExpObj(ebin, 0, elen, xalObjCinfo(cvaVec, idx, obj), symVa, mm, mr)
+			return xalCollectExtExpAll(alTail(iobjs), cvaVec, symVa, alAt(r, 0), alAt(r, 1))
 		}
 	}
 }
@@ -3600,7 +3690,7 @@ func xalBuildExpsSlowObj(bin string, pos int64, n int64, cinfo XalIntpair, dups 
 }
 
 // Build the null-terminated xa_exports_table on the slow path when duplicate exports or external refs exist.
-func xalBuildExpsSlowAll(iobjs []XalIdxobjpair, cvaMap XalIdxintmap, hasBtbl bool, dups XalVecmap, dupDone XalStrset, symVa XalIntmap, mm XalStrset, mr XalStrlist, chunks XalStrlist) []any {
+func xalBuildExpsSlowAll(iobjs []XalIdxobjpair, cvaVec []int64, hasBtbl bool, dups XalVecmap, dupDone XalStrset, symVa XalIntmap, mm XalStrset, mr XalStrlist, chunks XalStrlist) []any {
 	if (iobjs == nil) {
 		return []any{
 			func() any { if alTruthy(mr) { return "" }; return bytesConcat(reverse(alCons(xalExportsTermBytes(hasBtbl), chunks))) }(),
@@ -3614,13 +3704,13 @@ func xalBuildExpsSlowAll(iobjs []XalIdxobjpair, cvaMap XalIdxintmap, hasBtbl boo
 		ebin := alAt(obj, 14)
 		elen := alLen(ebin)
 		if (elen == 0) {
-			return xalBuildExpsSlowAll(alTail(iobjs), cvaMap, hasBtbl, dups, dupDone, symVa, mm, mr, chunks)
+			return xalBuildExpsSlowAll(alTail(iobjs), cvaVec, hasBtbl, dups, dupDone, symVa, mm, mr, chunks)
 		} else {
 			r := xalBuildExpsSlowObj(
 				ebin,
 				0,
 				elen,
-				xalObjCinfo(cvaMap, idx, obj),
+				xalObjCinfo(cvaVec, idx, obj),
 				dups,
 				dupDone,
 				symVa,
@@ -3630,7 +3720,7 @@ func xalBuildExpsSlowAll(iobjs []XalIdxobjpair, cvaMap XalIdxintmap, hasBtbl boo
 			)
 			return xalBuildExpsSlowAll(
 				alTail(iobjs),
-				cvaMap,
+				cvaVec,
 				hasBtbl,
 				dups,
 				alAt(r, 0),
@@ -3677,26 +3767,26 @@ func xalCollectExtBtblBin(bin string, pos int64, n int64, cinfo XalIntpair, symV
 }
 
 // Collect unresolved external closure/cstring symbols referenced by BTBL entries across all objects.
-func xalCollectExtBtblAll(iobjs []XalIdxobjpair, cvaMap XalIdxintmap, symVa XalIntmap, mm XalStrset, mr XalStrlist) (any, any) {
+func xalCollectExtBtblAll(iobjs []XalIdxobjpair, cvaVec []int64, symVa XalIntmap, mm XalStrset, mr XalStrlist) (any, any) {
 	if (iobjs == nil) {
 		return mm, mr
 	} else {
 		pair := alHead(iobjs)
 		idx := alHead(pair)
 		obj := alTail(pair)
-		cinfo := xalObjCinfo(cvaMap, idx, obj)
+		cinfo := xalObjCinfo(cvaVec, idx, obj)
 		btbin := xalObjBtbl(obj)
 		btlen := alLen(btbin)
 		ebin := alAt(obj, 14)
 		elen := alLen(ebin)
 		if (btlen > 0) {
 			r := xalCollectExtBtblBin(btbin, 0, btlen, cinfo, symVa, mm, mr)
-			return xalCollectExtBtblAll(alTail(iobjs), cvaMap, symVa, alAt(r, 0), alAt(r, 1))
+			return xalCollectExtBtblAll(alTail(iobjs), cvaVec, symVa, alAt(r, 0), alAt(r, 1))
 		} else if ((!(alTruthy(alAt(obj, 2)))) && (elen > 0)) {
 			r := xalCollectExtExpObj(ebin, 0, elen, cinfo, symVa, mm, mr)
-			return xalCollectExtBtblAll(alTail(iobjs), cvaMap, symVa, alAt(r, 0), alAt(r, 1))
+			return xalCollectExtBtblAll(alTail(iobjs), cvaVec, symVa, alAt(r, 0), alAt(r, 1))
 		} else {
-			return xalCollectExtBtblAll(alTail(iobjs), cvaMap, symVa, mm, mr)
+			return xalCollectExtBtblAll(alTail(iobjs), cvaVec, symVa, mm, mr)
 		}
 	}
 }
@@ -3740,7 +3830,7 @@ func xalBuildBtblSlowExp(bin string, pos int64, n int64, cinfo XalIntpair, symVa
 }
 
 // Build the null-terminated BTBL section across all objects on the slow path when external BTBL symbol refs exist.
-func xalBuildBtblSlowAll(iobjs []XalIdxobjpair, cvaMap XalIdxintmap, toffsMap XalIdxintmap, isA64 bool, objVlists any, symVa XalIntmap, mm XalStrset, mr XalStrlist, chunks XalStrlist) []any {
+func xalBuildBtblSlowAll(iobjs []XalIdxobjpair, cvaVec []int64, toffs []int64, isA64 bool, objVlists any, symVa XalIntmap, mm XalStrset, mr XalStrlist, chunks XalStrlist) []any {
 	if (iobjs == nil) {
 		return []any{
 			func() any { if alTruthy(mr) { return "" }; return bytesConcat(reverse(alCons(xalZeros(24), chunks))) }(),
@@ -3751,7 +3841,7 @@ func xalBuildBtblSlowAll(iobjs []XalIdxobjpair, cvaMap XalIdxintmap, toffsMap Xa
 		pair := alHead(iobjs)
 		idx := alHead(pair)
 		obj := alTail(pair)
-		cinfo := xalObjCinfo(cvaMap, idx, obj)
+		cinfo := xalObjCinfo(cvaVec, idx, obj)
 		btbin := xalObjBtbl(obj)
 		btlen := alLen(btbin)
 		ebin := alAt(obj, 14)
@@ -3768,9 +3858,9 @@ func xalBuildBtblSlowAll(iobjs []XalIdxobjpair, cvaMap XalIdxintmap, toffsMap Xa
 		mm1 := alAt(r, 0)
 		mr1 := alAt(r, 1)
 		ch1 := alAt(r, 2)
-		barVa := xalObjBarrierVa(obj, idx, toffsMap, isA64, objVlists)
+		barVa := xalObjBarrierVa(obj, idx, toffs, isA64, objVlists)
 		ch2 := func() any { if ((barVa == nil) || alTruthy(mr1)) { return ch1 }; return alCons(bytesU64(barVa), alCons(bytesU64(0), alCons(bytesU64(1), ch1))) }()
-		return xalBuildBtblSlowAll(alTail(iobjs), cvaMap, toffsMap, isA64, objVlists, symVa, mm1, mr1, ch2)
+		return xalBuildBtblSlowAll(alTail(iobjs), cvaVec, toffs, isA64, objVlists, symVa, mm1, mr1, ch2)
 	}
 }
 
@@ -4140,9 +4230,10 @@ func xalPatchWorkerLoop(parent AlPid[any]) any {
 	}
 }
 
-// Coordinator loop collecting parallel relocation patch results and draining workers cleanly on completion or error.
+// Coordinator loop collecting parallel relocation patch results into a flat `!vec` and draining workers cleanly on completion or error.
 // !caps: !actors
-func xalPatchPoolLoop(remJobs XalVeclist, pending int64, pmap map[int64]any, firstErr any) (any, any) {
+// !unique: pmap: !vec
+func xalPatchPoolLoop(remJobs XalVeclist, pending int64, pmap []any, firstErr any) (any, any) {
 	if (pending <= 0) {
 		return pmap, firstErr
 	} else {
@@ -4151,7 +4242,7 @@ func xalPatchPoolLoop(remJobs XalVeclist, pending int64, pmap map[int64]any, fir
 		res := alTail(wrap)
 		tag := alAt(res, 0)
 		key := alAt(res, 1)
-		npmap := func() any { if alEq(tag, alSym("ok")) { return alPut(pmap, key, alAt(res, 2)) }; return pmap }()
+		var npmap []any = func() any { if alEq(tag, alSym("ok")) { return vecSet(pmap, key, alAt(res, 2)) }; return pmap }() // !unique
 		nerr := func() any { if (alEq(tag, alSym("err")) && (firstErr == nil)) { return alAt(res, 2) }; return firstErr }()
 		if ((remJobs == nil) || alTruthy(nerr)) {
 			send(wpid, nil)
@@ -4163,8 +4254,9 @@ func xalPatchPoolLoop(remJobs XalVeclist, pending int64, pmap map[int64]any, fir
 	}
 }
 
-// Run relocation patch jobs sequentially when workers <= 1 or only one job exists.
-func xalPatchSeqLoop(jobs XalVeclist, pmap map[int64]any) (any, any) {
+// Run relocation patch jobs sequentially into a flat `!vec` when workers <= 1 or only one job exists.
+// !unique: pmap: !vec
+func xalPatchSeqLoop(jobs XalVeclist, pmap []any) (any, any) {
 	if (jobs == nil) {
 		return pmap, nil
 	} else {
@@ -4172,7 +4264,7 @@ func xalPatchSeqLoop(jobs XalVeclist, pmap map[int64]any) (any, any) {
 		if alEq(alAt(res, 0), alSym("err")) {
 			return nil, alAt(res, 2)
 		} else {
-			return xalPatchSeqLoop(alTail(jobs), alPut(pmap, alAt(res, 1), alAt(res, 2)))
+			return xalPatchSeqLoop(alTail(jobs), vecSet(pmap, alAt(res, 1), alAt(res, 2)))
 		}
 	}
 }
@@ -4202,22 +4294,23 @@ func xalSumPatchWork(jobs XalVeclist, acc int64) int64 {
 
 // Execute relocation patch jobs sequentially for small links (<256 KiB reloc work) or across a work-stealing LPT actor pool.
 // !caps: !actors
-func xalRunPatchJobs(jobs XalVeclist, workers int64) any {
+func xalRunPatchJobs(jobs XalVeclist, nObjs int64, workers int64) any {
+	var pm0 []any = vecMake(alWrap(alShl(nObjs, 3)), nil) // !unique
 	if (jobs == nil) {
-		return alValues(map[any]any{}, nil)
+		return alValues(pm0, nil)
 	} else if ((workers <= 1) || (alTail(jobs) == nil) || (xalSumPatchWork(jobs, 0) < 262144)) {
-		return xalPatchSeqLoop(jobs, map[any]any{})
+		return xalPatchSeqLoop(jobs, pm0)
 	} else {
 		sorted := xalSortVdesc(jobs, 9)
 		nw := xalMin2(workers, xalListLen(sorted))
 		pids := xalSpawnPatchWorkers(self(), nw, nil)
 		rem, pend := xalDispatchInit(pids, sorted, 0)
-		return xalPatchPoolLoop(rem, pend, map[any]any{}, nil)
+		return xalPatchPoolLoop(rem, pend, pm0, nil)
 	}
 }
 
 // Split huge .text (>= 32KB rel32 = 4096 relocs) into 4 parallel slices across workers!
-func xalBuildPatchJobs(iobjs []XalIdxobjpair, toffsMap XalIdxintmap, gvaMap XalIdxintmap, mvaMap XalIdxintmap, cvaMap XalIdxintmap, vasMap XalIdxstrmap, workers int64, a64Cfg any, acc XalVeclist) XalVeclist {
+func xalBuildPatchJobs(iobjs []XalIdxobjpair, toffs []int64, gvaVec []int64, mvaVec []int64, cvaVec []int64, vasVec []string, workers int64, a64Cfg any, acc XalVeclist) XalVeclist {
 	if (iobjs == nil) {
 		return reverse(acc)
 	} else {
@@ -4230,20 +4323,20 @@ func xalBuildPatchJobs(iobjs []XalIdxobjpair, toffsMap XalIdxintmap, gvaMap XalI
 		crlen := alLen(cr)
 		work := alWrap((trlen + crlen))
 		if (work == 0) {
-			return xalBuildPatchJobs(alTail(iobjs), toffsMap, gvaMap, mvaMap, cvaMap, vasMap, workers, a64Cfg, acc)
+			return xalBuildPatchJobs(alTail(iobjs), toffs, gvaVec, mvaVec, cvaVec, vasVec, workers, a64Cfg, acc)
 		} else {
 			bvas := []any{
-				alWrap((4194304 + alGet(toffsMap, idx))),
-				alGet(gvaMap, idx),
-				alGet(mvaMap, idx),
-				alGet(cvaMap, idx),
+				alWrap((4194304 + alAt(toffs, idx))),
+				alAt(gvaVec, idx),
+				alAt(mvaVec, idx),
+				alAt(cvaVec, idx),
 			}
 			tb := alAt(obj, 3)
 			cb := alAt(obj, 6)
-			vbin := alGet(vasMap, idx)
+			vbin := alAt(vasVec, idx)
 			oid := alAt(obj, 0)
 			basek := alWrap(alShl(idx, 3))
-			jobA64 := func() any { if alTruthy(a64Cfg) { return []any{alGet(alAt(a64Cfg, 0), idx), alAt(a64Cfg, 1)} }; return nil }()
+			jobA64 := func() any { if alTruthy(a64Cfg) { return []any{alAt(alAt(a64Cfg, 0), idx), alAt(a64Cfg, 1)} }; return nil }()
 			if ((workers > 1) && (trlen >= 32768)) {
 				tlen := alLen(tb)
 				q1 := (alShr(trlen, 2) & -8)
@@ -4310,16 +4403,16 @@ func xalBuildPatchJobs(iobjs []XalIdxobjpair, toffsMap XalIdxintmap, gvaMap XalI
 					}
 					a1 := alCons(j3, alCons(j2, alCons(j1, alCons(j0, acc))))
 					a2 := func() any { if (crlen > 0) { return alCons([]any{2, alWrap((basek + 5)), nil, nil, cb, cr, bvas, vbin, oid, crlen, jobA64}, a1) }; return a1 }()
-					return xalBuildPatchJobs(alTail(iobjs), toffsMap, gvaMap, mvaMap, cvaMap, vasMap, workers, a64Cfg, a2)
+					return xalBuildPatchJobs(alTail(iobjs), toffs, gvaVec, mvaVec, cvaVec, vasVec, workers, a64Cfg, a2)
 				} else {
 					job := []any{0, basek, tb, tr, cb, cr, bvas, vbin, oid, work, jobA64}
 					return xalBuildPatchJobs(
 						alTail(iobjs),
-						toffsMap,
-						gvaMap,
-						mvaMap,
-						cvaMap,
-						vasMap,
+						toffs,
+						gvaVec,
+						mvaVec,
+						cvaVec,
+						vasVec,
 						workers,
 						a64Cfg,
 						alCons(job, acc),
@@ -4329,11 +4422,11 @@ func xalBuildPatchJobs(iobjs []XalIdxobjpair, toffsMap XalIdxintmap, gvaMap XalI
 				job := []any{0, basek, tb, tr, cb, cr, bvas, vbin, oid, work, jobA64}
 				return xalBuildPatchJobs(
 					alTail(iobjs),
-					toffsMap,
-					gvaMap,
-					mvaMap,
-					cvaMap,
-					vasMap,
+					toffs,
+					gvaVec,
+					mvaVec,
+					cvaVec,
+					vasVec,
 					workers,
 					a64Cfg,
 					alCons(job, acc),
@@ -4345,27 +4438,27 @@ func xalBuildPatchJobs(iobjs []XalIdxobjpair, toffsMap XalIdxintmap, gvaMap XalI
 
 // Final chunk assembly helpers (only ~250 whole-section chunks!)
 // Assemble aligned patched .text buffers (reassembling 4-way split slices) and AArch64 veneer islands in order.
-func xalEmitTextsPatched(iobjs []XalIdxobjpair, toffsMap XalIdxintmap, curOff int64, pmap map[int64]any, isA64 bool, objVlists any, chunks XalStrlist) (any, any) {
+func xalEmitTextsPatched(iobjs []XalIdxobjpair, toffs []int64, curOff int64, pmap []any, isA64 bool, objVlists any, chunks XalStrlist) (any, any) {
 	if (iobjs == nil) {
 		return curOff, chunks
 	} else {
 		pair := alHead(iobjs)
 		idx := alHead(pair)
 		obj := alTail(pair)
-		objOff := alGet(toffsMap, idx)
+		objOff := alAt(toffs, idx)
 		pad := alWrap((objOff - curOff))
 		c0 := func() any { if (pad > 0) { return alCons(func() any { if alTruthy(isA64) { return xalA64Nops(pad) }; return xalNops(pad) }(), chunks) }; return chunks }()
 		basek := alWrap(alShl(idx, 3))
-		s0 := pmap[alWrap((basek + 1))]
+		s0 := alAt(pmap, alWrap((basek + 1)))
 		tlen := alLen(alAt(obj, 3))
 		c1 := func() any {
 			if alTruthy(s0) {
-				s1 := pmap[alWrap((basek + 2))]
-				s2 := pmap[alWrap((basek + 3))]
-				s3 := pmap[alWrap((basek + 4))]
+				s1 := alAt(pmap, alWrap((basek + 2)))
+				s2 := alAt(pmap, alWrap((basek + 3)))
+				s3 := alAt(pmap, alWrap((basek + 4)))
 				return alCons(s3, alCons(s2, alCons(s1, alCons(s0, c0))))
 			} else {
-				pr := pmap[basek]
+				pr := alAt(pmap, basek)
 				tb := func() any { if alTruthy(pr) { return alHead(pr) }; return alAt(obj, 3) }()
 				if (tlen > 0) {
 					return alCons(tb, c0)
@@ -4375,17 +4468,12 @@ func xalEmitTextsPatched(iobjs []XalIdxobjpair, toffsMap XalIdxintmap, curOff in
 			}
 		}()
 		endOff := alWrap((objOff + tlen))
-		vlist := alAnd(
-			isA64,
-			func() any {
-				return alAnd(objVlists, func() any { return alGet(objVlists, idx) })
-			},
-		)
+		vlist := alAnd(isA64, func() any { return alAnd(objVlists, func() any { return alAt(objVlists, idx) }) })
 		if alTruthy(vlist) {
 			toffV, c2 := xalEmitA64Veneers(vlist, endOff, c1)
-			return xalEmitTextsPatched(alTail(iobjs), toffsMap, toffV, pmap, isA64, objVlists, c2)
+			return xalEmitTextsPatched(alTail(iobjs), toffs, toffV, pmap, isA64, objVlists, c2)
 		} else {
-			return xalEmitTextsPatched(alTail(iobjs), toffsMap, endOff, pmap, isA64, objVlists, c1)
+			return xalEmitTextsPatched(alTail(iobjs), toffs, endOff, pmap, isA64, objVlists, c1)
 		}
 	}
 }
@@ -4461,7 +4549,7 @@ func xalEmitA64Veneers(tvas XalIntlist, curOff int64, chunks XalStrlist) (any, a
 }
 
 // Assemble 8-byte-aligned patched .cdata sections into the ELF data segment chunk list.
-func xalEmitCdatasPatched(iobjs []XalIdxobjpair, curDlen int64, pmap map[int64]any, chunks XalStrlist) (any, any) {
+func xalEmitCdatasPatched(iobjs []XalIdxobjpair, curDlen int64, pmap []any, chunks XalStrlist) (any, any) {
 	if (iobjs == nil) {
 		return curDlen, chunks
 	} else {
@@ -4469,8 +4557,8 @@ func xalEmitCdatasPatched(iobjs []XalIdxobjpair, curDlen int64, pmap map[int64]a
 		idx := alHead(pair)
 		obj := alTail(pair)
 		basek := alWrap(alShl(idx, 3))
-		cOnly := pmap[alWrap((basek + 5))]
-		pr := func() any { if alTruthy(cOnly) { return nil }; return pmap[basek] }()
+		cOnly := alAt(pmap, alWrap((basek + 5)))
+		pr := func() any { if alTruthy(cOnly) { return nil }; return alAt(pmap, basek) }()
 		cb := func() any {
 			if alTruthy(cOnly) {
 				return cOnly
@@ -4802,6 +4890,7 @@ func xalLinkXaoObjectsWithThreshStaged(objs XalVeclist, outElf string, bssSize i
 			nil,
 			(bindOk(isA64(archErr), xalDetectArch(objs)))(
 				iobjs(xalIdxList(objs, 0, nil)),
+				nObjs(xalListLen(objs)),
 				failIf(
 					alOr(
 						xalCheckDupSyms(iobjs),
@@ -4822,7 +4911,7 @@ func xalLinkXaoObjectsWithThreshStaged(objs XalVeclist, outElf string, bssSize i
 				),
 				tlay(xalP1LayoutText(iobjs, isA64, veneerThresh)),
 				failIf(alAt(tlay, 12)),
-				toffsMap(alAt(tlay, 0)),
+				toffs(alAt(tlay, 0)),
 				initSyms(alAt(tlay, 1)),
 				initOff(alAt(tlay, 2)),
 				symVa1(alAt(tlay, 4)),
@@ -4836,32 +4925,32 @@ func xalLinkXaoObjectsWithThreshStaged(objs XalVeclist, outElf string, bssSize i
 				dataoff(func() any { if alTruthy(isA64) { return (alWrap((codeend + 65535)) & -65536) }; return xalPageAlign4096(codeend) }()),
 				datavaddr(alWrap((4194304 + dataoff))),
 				a64Cfg(func() any { if alTruthy(isA64) { return []any{objVmaps, veneerThresh} }; return nil }()),
-				bindOk(d1(symVa2, cvaMap1, err2), xalP1Cdata(rtIobjs, 0, datavaddr, symVa1, map[any]any{})),
+				bindOk(d1(symVa2, rtCvas, err2), xalP1CdataRt(rtIobjs, 0, datavaddr, symVa1)),
 				d1a(alWrap((d1 + xalAlignPad(d1, 8)))),
 				constStartVa(alWrap((datavaddr + d1a))),
 				sv2b(alPut(alPut(symVa2, "xa_user_globals_start", constStartVa), "xa_const_globals_start", constStartVa)),
 				bindOk(
-					d2(symVa3, gvaMap, err3),
-					xalP1GmdataStart(iobjs, []any{4, 8, "GDATA_DEF"}, d1a, datavaddr, sv2b),
+					d2(symVa3, gvaVec, err3),
+					xalP1GmdataStart(iobjs, nObjs, []any{4, 8, "GDATA_DEF"}, d1a, datavaddr, sv2b),
 				),
 				d2a(alWrap((d2 + xalAlignPad(d2, 8)))),
 				constEndVa(alWrap((datavaddr + d2a))),
 				sv3b(alPut(alPut(symVa3, "xa_const_globals_end", constEndVa), "xa_mut_globals_start", constEndVa)),
 				bindOk(
-					d3(symVa4, mvaMap, err4),
-					xalP1GmdataStart(iobjs, []any{5, 9, "MDATA_DEF"}, d2a, datavaddr, sv3b),
+					d3(symVa4, mvaVec, err4),
+					xalP1GmdataStart(iobjs, nObjs, []any{5, 9, "MDATA_DEF"}, d2a, datavaddr, sv3b),
 				),
 				d3a(alWrap((d3 + xalAlignPad(d3, 8)))),
 				mutEndVa(alWrap((datavaddr + d3a))),
 				sv4b(alPut(alPut(symVa4, "xa_mut_globals_end", mutEndVa), "xa_user_globals_end", mutEndVa)),
-				bindOk(d4(symVa5, cvaMap, err5), xalP1Cdata(nonrtIobjs, d3a, datavaddr, sv4b, cvaMap1)),
+				bindOk(d4(symVa5, cvaVec, err5), xalP1Cdata(nonrtIobjs, d3a, datavaddr, sv4b, nObjs, rtCvas)),
 				func() any {
-					_, _, _ = xalCollectBtblFast(iobjs, cvaMap, toffsMap, isA64, objVlists)
+					_, _, _ = xalCollectBtblFast(iobjs, cvaVec, toffs, isA64, objVlists)
 					return nil
 				}(),
 				hasBtbl((nBtbl > 0)),
 				func() any {
-					_, _, _, _ = xalCollectExpsFast(iobjs, cvaMap, hasBtbl)
+					_, _, _, _ = xalCollectExpsFast(iobjs, cvaVec, hasBtbl)
 					return nil
 				}(),
 				d4a(alWrap((d4 + xalAlignPad(d4, 8)))),
@@ -4878,21 +4967,21 @@ func xalLinkXaoObjectsWithThreshStaged(objs XalVeclist, outElf string, bssSize i
 				startVa(alGet(symVa0, "_start")),
 				failWhen((startVa == nil), "Missing entry symbol '_start'"),
 				func() any {
-					_, _, _, _ = xalResolveAllObjs(iobjs, symVa0)
+					_, _, _, _ = xalResolveAllObjs(iobjs, nObjs, symVa0)
 					return nil
 				}(),
 				func() any {
-					_, _ = func() any { if alTruthy(hasExt) { return xalCollectExtExpAll(iobjs, cvaMap, symVa0, mm1, mr1) }; return alValues(mm1, mr1) }()
+					_, _ = func() any { if alTruthy(hasExt) { return xalCollectExtExpAll(iobjs, cvaVec, symVa0, mm1, mr1) }; return alValues(mm1, mr1) }()
 					return nil
 				}(),
 				func() any {
-					_, _ = func() any { if alTruthy(hasBtExt) { return xalCollectExtBtblAll(iobjs, cvaMap, symVa0, mm1e0, mr1e0) }; return alValues(mm1e0, mr1e0) }()
+					_, _ = func() any { if alTruthy(hasBtExt) { return xalCollectExtBtblAll(iobjs, cvaVec, symVa0, mm1e0, mr1e0) }; return alValues(mm1e0, mr1e0) }()
 					return nil
 				}(),
 				needLazy(alAnd((!(mr1e == nil)), func() any { return xalHasXcloSym(mr1e) })),
-				symVa(func() any { if alTruthy(needLazy) { return xalResolveLazyXclo(iobjs, cvaMap, mm1e, symVa0) }; return symVa0 }()),
+				symVa(func() any { if alTruthy(needLazy) { return xalResolveLazyXclo(iobjs, cvaVec, mm1e, symVa0) }; return symVa0 }()),
 				func() any {
-					_, _, _ = func() any { if alTruthy(needLazy) { return xalReresolveMissedObjs(missIobjs, symVa, vasMap0, map[any]any{}, nil) }; return alValues(vasMap0, mm1, mr1) }()
+					_, _, _ = func() any { if alTruthy(needLazy) { return xalReresolveMissedObjs(missIobjs, symVa, vasVec0, map[any]any{}, nil) }; return alValues(vasVec0, mm1, mr1) }()
 					return nil
 				}(),
 				func() any {
@@ -4900,7 +4989,7 @@ func xalLinkXaoObjectsWithThreshStaged(objs XalVeclist, outElf string, bssSize i
 					return nil
 				}(),
 				func() any {
-					_, _, _ = func() any { if alTruthy(fastExpBytes) { return alValues(fastExpBytes, mm3, mr3) }; return xalBuildExpsSlow(iobjs, []any{cvaMap, dups, hasBtbl}, symVa, mm3, mr3) }()
+					_, _, _ = func() any { if alTruthy(fastExpBytes) { return alValues(fastExpBytes, mm3, mr3) }; return xalBuildExpsSlow(iobjs, []any{cvaVec, dups, hasBtbl}, symVa, mm3, mr3) }()
 					return nil
 				}(),
 				func() any {
@@ -4910,15 +4999,15 @@ func xalLinkXaoObjectsWithThreshStaged(objs XalVeclist, outElf string, bssSize i
 					} else if alTruthy(fastBtBytes) {
 						return alValues(fastBtBytes, mm4a, mr4a)
 					} else {
-						return xalBuildBtblSlow(iobjs, []any{cvaMap, toffsMap, isA64, objVlists}, symVa, mm4a, mr4a)
+						return xalBuildBtblSlow(iobjs, []any{cvaVec, toffs, isA64, objVlists}, symVa, mm4a, mr4a)
 					}
 				}()
 					return nil
 				}(),
 				failWhen(mr4, xalFormatMissing(reverse(mr4))),
 				elfTables(alCons(pubExpBytes, btBytes)),
-				pjobs(xalBuildPatchJobs(iobjs, toffsMap, gvaMap, mvaMap, cvaMap, vasMap, workers, a64Cfg, nil)),
-				bindOk(pmap(perr), xalRunPatchJobs(pjobs, workers)),
+				pjobs(xalBuildPatchJobs(iobjs, toffs, gvaVec, mvaVec, cvaVec, vasVec, workers, a64Cfg, nil)),
+				bindOk(pmap(perr), xalRunPatchJobs(pjobs, nObjs, workers)),
 			),
 			xalLinkEmitElf64(
 				[]any{
@@ -4929,7 +5018,7 @@ func xalLinkXaoObjectsWithThreshStaged(objs XalVeclist, outElf string, bssSize i
 					datasz,
 					dmemsz,
 					iobjs,
-					toffsMap,
+					toffs,
 					pmap,
 					initOff,
 					initSyms,

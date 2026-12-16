@@ -3169,8 +3169,8 @@ pub fn xa_air_ra_ecw_blks(ord: Val, blks: Val, dv: Val, m: Val) -> Val {
 /// Extends linear-scan context `cx` with slot 14 (edge-copy weights), slot 15 (partner-before-tie flag on non-x86-64),
 /// slots 16 and 17 (tie-children and edge-copy maps), and slot 18 (hot-end position excluding cold tail blocks for
 /// active-range spill density).
-pub fn xa_air_ra_lx_loop_cx(cx: Val, target: Val, ord: Val, blks: Val, blk_spans: Val, nv: Val, ivs: Val) -> Val {
-    if ((nv >= 16777216) || (!(al_truthy(&(xa_air_ra_has_any_ecs_p(ord, blks)))))) {
+pub fn xa_air_ra_lx_loop_cx(cx: Val, target: Val, ord: Val, blks: Val, blk_spans: Val, has_ecs: Val, ivs: Val, dv: Val) -> Val {
+    if (!al_truthy(&(has_ecs))) {
         cx
     } else {
         let ch = xa_air_ra_chain_maps(ivs, HashMap::new(), HashMap::new());
@@ -3189,7 +3189,7 @@ pub fn xa_air_ra_lx_loop_cx(cx: Val, target: Val, ord: Val, blks: Val, blk_spans
             cx[11],
             cx[12],
             cx[13],
-            xa_air_ra_ecw_blks(ord, blks, xa_air_ra_loop_depths(ord, blks), HashMap::new()),
+            xa_air_ra_ecw_blks(ord, blks, dv, HashMap::new()),
             (!(xa_air_ra_tgt_name(target) == "x86-64")),
             head(ch),
             tail(ch),

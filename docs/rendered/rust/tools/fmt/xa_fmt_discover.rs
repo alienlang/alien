@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 120 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 129 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2650,6 +2650,136 @@ pub fn xaf_disc_sort_cands(xs: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
     xaf_disc_merge_sort(xs, xaf_disc_cand_better_p)
 }
 
+/// True when candidate `a` ranks strictly worse than `b` (min-heap ordering with worst winner at root).
+// local
+fn xaf_disc_cand_worse_p(a: Vec<Val>, b: Vec<Val>) -> bool {
+    xaf_disc_cand_better_p(b, a)
+}
+
+/// Sift node `i` down within a size-`sz` min-heap `h` whose root holds the worst of the current top-k winners.
+// local
+// !unique: h: (!vec vec), -> (!vec vec)
+fn xaf_disc_heap_sift_down(h: Vec<Vec<Val>>, i: i64, sz: i64) -> Vec<Vec<Val>> {
+    let l = al_wrap((al_wrap((i << 1)) + 1));
+    if (l >= sz) {
+        h
+    } else {
+        let r = al_wrap((l + 1));
+        let w1 = (if al_truthy(&(xaf_disc_cand_worse_p(al_at(h, l), al_at(h, i)))) { l } else { i });
+        let w = if ((r < sz) && al_truthy(&(xaf_disc_cand_worse_p(al_at(h, r), al_at(h, w1))))) {
+            r
+        } else {
+            w1
+        };
+        if (w == i) {
+            h
+        } else {
+            let vi = al_at(h, i);
+            let vw = al_at(h, w);
+            let h1: Vec<Vec<Val>> = vec_set(h, i, vw); // !unique
+            let h2: Vec<Vec<Val>> = vec_set(h1, w, vi); // !unique
+            xaf_disc_heap_sift_down(h2, w, sz)
+        }
+    }
+}
+
+/// Build a min-heap over `h[0..sz)` bottom-up in O(sz) time.
+// local
+// !unique: h: (!vec vec), -> (!vec vec)
+fn xaf_disc_heapify(h: Vec<Vec<Val>>, i: i64, sz: i64) -> Vec<Vec<Val>> {
+    if (i < 0) {
+        h
+    } else {
+        xaf_disc_heapify(xaf_disc_heap_sift_down(h, i, sz), al_wrap((i - 1)), sz)
+    }
+}
+
+/// Split up to `k` elements off the front of `xs`, returning `(values reversed-prefix rest)`.
+// local
+fn xaf_disc_split_prefix(xs: Vec<Vec<Val>>, k: i64, acc: Vec<Vec<Val>>) -> Val {
+    if (xs.is_none() || (k <= 0)) {
+        (acc, xs)
+    } else {
+        xaf_disc_split_prefix(tail(xs), al_wrap((k - 1)), cons(head(xs), acc))
+    }
+}
+
+/// Populate `!vec` `h` from index `i` with every element of `xs`.
+// local
+// !unique: h: (!vec vec), -> (!vec vec)
+fn xaf_disc_fill_heap(xs: Vec<Vec<Val>>, i: i64, h: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
+    if xs.is_none() {
+        h
+    } else {
+        xaf_disc_fill_heap(tail(xs), al_wrap((i + 1)), vec_set(h, i, head(xs)))
+    }
+}
+
+/// Stream remaining candidates `xs` past size-`k` min-heap `h`, replacing the worst winner only when beaten.
+// local
+// !unique: h: (!vec vec), -> (!vec vec)
+fn xaf_disc_heap_scan(xs: Vec<Vec<Val>>, k: i64, h: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
+    if xs.is_none() {
+        h
+    } else {
+        let x = head(xs);
+        if al_truthy(&(xaf_disc_cand_better_p(x, al_at(h, 0)))) {
+            xaf_disc_heap_scan(tail(xs), k, xaf_disc_heap_sift_down(vec_set(h, 0, x), 0, k))
+        } else {
+            xaf_disc_heap_scan(tail(xs), k, h)
+        }
+    }
+}
+
+/// Drain min-heap `h` from worst to best so `acc` is built directly in descending best-first order.
+// local
+// !unique: h: (!vec vec)
+fn xaf_disc_heap_drain(h: Vec<Vec<Val>>, sz: i64, acc: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
+    if (sz <= 0) {
+        acc
+    } else {
+        let top = al_at(h, 0);
+        let last = al_wrap((sz - 1));
+        if (last == 0) {
+            cons(top, acc)
+        } else {
+            let lv = al_at(h, last);
+            let h1: Vec<Vec<Val>> = vec_set(h, 0, lv); // !unique
+            xaf_disc_heap_drain(xaf_disc_heap_sift_down(h1, 0, last), last, cons(top, acc))
+        }
+    }
+}
+
+/// Single-pass O(N) best-candidate scan for the `k = 1` fast path.
+// local
+fn xaf_disc_best_one(xs: Vec<Vec<Val>>, best: Vec<Val>) -> Vec<Val> {
+    if xs.is_none() {
+        best
+    } else {
+        let x = head(xs);
+        xaf_disc_best_one(tail(xs), (if al_truthy(&(xaf_disc_cand_better_p(x, best))) { x } else { best }))
+    }
+}
+
+/// Select the top `k` candidates in exact `xaf-disc-cand-better-p` order without sorting all inputs.
+pub fn xaf_disc_top_cands(xs: Vec<Vec<Val>>, k: i64) -> Vec<Vec<Val>> {
+    if (xs.is_none() || (k <= 0)) {
+        None
+    } else if (k == 1) {
+        vec![xaf_disc_best_one(tail(xs), head(xs))]
+    } else {
+        let (pfx_rev, rest) = xaf_disc_split_prefix(xs, k, None);
+        if rest.is_none() {
+            xaf_disc_sort_cands(reverse(pfx_rev))
+        } else {
+            let h0: Vec<Vec<Val>> = xaf_disc_fill_heap(pfx_rev, 0, vec![head(pfx_rev); (k) as usize]); // !unique
+            let h1: Vec<Vec<Val>> = xaf_disc_heapify(h0, al_wrap(((k >> 1) - 1)), k); // !unique
+            let h2: Vec<Vec<Val>> = xaf_disc_heap_scan(rest, k, h1); // !unique
+            xaf_disc_heap_drain(h2, k, None)
+        }
+    }
+}
+
 /// Take the top-N highest-ranked items from a list.
 pub fn xaf_disc_take_loop<A>(xs: Vec<A>, n: i64, acc: Vec<A>) -> Vec<A> {
     if (xs.is_none() || (n <= 0)) {
@@ -2716,8 +2846,7 @@ pub fn xaf_discover_sources(src_pairs: Vec<(String, String)>, dcfg: Vec<Val>) ->
         } else {
             let (site_idx, bmap, bkeys) = xaf_disc_index_sites(sites, scoped_p, HashMap::new(), HashMap::new(), None);
             let raw_cands = xaf_disc_eval_buckets(bkeys, bmap, site_idx, min_gain, scoped_p, HashMap::new(), None);
-            let sorted = xaf_disc_sort_cands(raw_cands);
-            let top = xaf_disc_take_loop(sorted, max_cnt, None);
+            let top = xaf_disc_top_cands(raw_cands, max_cnt);
             let mode = (if al_truthy(&(scoped_p)) { "--discover-higher-order" } else { "--discover-macros" });
             let hdr = concat(";; alien-fmt ", mode, ": ", xaf_list_len(top).to_string(), " candidate(s) (files=", xaf_list_len(src_pairs).to_string(), " min_gain=", min_gain.to_string(), " max=", max_cnt.to_string(), ")");
             let out = concat(hdr, xaf_disc_format_cands(top, prefix, 1, 1, used, None));

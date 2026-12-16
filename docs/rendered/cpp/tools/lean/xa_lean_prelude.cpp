@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 129 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 136 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -259,6 +259,12 @@ template <typename A, typename B> inline auto al_fx_sub(const A& a, const B& b) 
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
     return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) - static_cast<uint64_t>(static_cast<int64_t>(b)));
   } else { return AlVal(a) - AlVal(b); }
+}
+template <typename A, typename B> inline auto al_fx_mul(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) * static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) * AlVal(b); }
 }
 template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
@@ -4456,12 +4462,69 @@ template <typename K = AlVal, typename V = AlVal>
   }
 }
 
+/// Appends `n` copies of string `s` onto `sb`.
+// local
+// !unique: sb: !strbuf, -> !strbuf
+[[nodiscard]] Strbuf xal_sb_push_repeat(Strbuf sb, std::string s, int64_t n) {
+  if (n <= int64_t{0}) {
+    return sb;
+  } else {
+    return xal_sb_push_repeat(strbuf_push_str_bang(sb, s), s, al_fx_sub(n, int64_t{1}));
+  }
+}
+
+/// Appends `n` copies of byte `b` onto `sb`.
+// local
+// !unique: sb: !strbuf, -> !strbuf
+[[nodiscard]] Strbuf xal_sb_push_byte_rep(Strbuf sb, int64_t b, int64_t n) {
+  if (n <= int64_t{0}) {
+    return sb;
+  } else {
+    return xal_sb_push_byte_rep(strbuf_push_byte_bang(sb, b), b, al_fx_sub(n, int64_t{1}));
+  }
+}
+
+/// Tail-recursively appends ` <item>)` for each item in `items` onto `sb`.
+// local
+// !unique: sb: !strbuf
+[[nodiscard]] std::string xal_fold_left_tail(std::vector<std::string> items, Strbuf sb) {
+  if (al_list_empty(items)) {
+    return strbuf_to_str(sb);
+  } else {
+    const Strbuf sb1 = strbuf_push_byte_bang(sb, int64_t{32}); // !unique
+    const Strbuf sb2 = strbuf_push_str_bang(sb1, al_head(items)); // !unique
+    const Strbuf sb3 = strbuf_push_byte_bang(sb2, int64_t{41}); // !unique
+    return xal_fold_left_tail(al_tail(items), sb3);
+  }
+}
+
 /// Left-folds a binary Lean function name over emitted argument strings for variadic operators.
 [[nodiscard]] AlVal xal_fold_left(auto op, auto items, auto acc) {
   if (al_is_null(items)) {
     return acc;
   } else {
-    return xal_fold_left(op, al_tail(items), al_cat("(", op, " ", acc, " ", al_head(items), ")"));
+    const auto k = al_len(items);
+    const auto pfx = al_cat("(", op, " ");
+    const Strbuf sb0 = strbuf_new(al_fx_add(al_len(acc), al_fx_mul(k, al_fx_add(al_len(pfx), int64_t{16})))); // !unique
+    const Strbuf sb1 = xal_sb_push_repeat(sb0, pfx, k); // !unique
+    const Strbuf sb2 = strbuf_push_str_bang(sb1, acc); // !unique
+    return xal_fold_left_tail(al_narrow<std::vector<std::string>>(items), sb2);
+  }
+}
+
+/// Tail-recursively emits `(<op> <item> ` prefixes onto `sb`, then finishes with `<acc>` and `k` closing parens.
+// local
+// !unique: sb: !strbuf
+[[nodiscard]] std::string xal_fold_right_emit(std::string pfx, std::vector<std::string> items, std::string acc, int64_t k, Strbuf sb) {
+  if (al_list_empty(items)) {
+    const Strbuf sb1 = strbuf_push_str_bang(sb, acc); // !unique
+    const Strbuf sb2 = xal_sb_push_byte_rep(sb1, int64_t{41}, k); // !unique
+    return strbuf_to_str(sb2);
+  } else {
+    const Strbuf sb1 = strbuf_push_str_bang(sb, pfx); // !unique
+    const Strbuf sb2 = strbuf_push_str_bang(sb1, al_head(items)); // !unique
+    const Strbuf sb3 = strbuf_push_byte_bang(sb2, int64_t{32}); // !unique
+    return xal_fold_right_emit(pfx, al_tail(items), acc, al_fx_add(k, int64_t{1}), sb3);
   }
 }
 
@@ -4470,10 +4533,37 @@ template <typename K = AlVal, typename V = AlVal>
   if (al_is_null(ritems)) {
     return acc;
   } else {
-    return xal_fold_right_rev(
-      op,
-      al_tail(ritems),
-      al_cat("(", op, " ", al_head(ritems), " ", acc, ")")
+    const auto pfx = al_cat("(", op, " ");
+    return xal_fold_right_emit(
+      pfx,
+      al_reverse(ritems),
+      al_narrow<std::string>(acc),
+      int64_t{0},
+      strbuf_new(al_fx_add(al_len(acc), int64_t{128}))
+    );
+  }
+}
+
+/// Tail-recursively emits sequential `progn` expressions into `sb` with `k` pending closing parens.
+// local
+// !unique: sb: !strbuf
+[[nodiscard]] std::string xal_emit_progn_sb(auto exprs, auto nf, auto int_vars, auto tenv, auto bvars, int64_t k, Strbuf sb) {
+  if (al_is_null(al_tail(exprs))) {
+    const Strbuf sb1 = strbuf_push_str_bang(sb, xal_emit_expr(al_head(exprs), nf, int_vars, tenv, bvars)); // !unique
+    const Strbuf sb2 = xal_sb_push_byte_rep(sb1, int64_t{41}, k); // !unique
+    return strbuf_to_str(sb2);
+  } else {
+    const Strbuf sb1 = strbuf_push_str_bang(sb, "(let _ := "); // !unique
+    const Strbuf sb2 = strbuf_push_str_bang(sb1, xal_emit_expr(al_head(exprs), nf, int_vars, tenv, bvars)); // !unique
+    const Strbuf sb3 = strbuf_push_str_bang(sb2, "; "); // !unique
+    return xal_emit_progn_sb(
+      al_tail(exprs),
+      nf,
+      int_vars,
+      tenv,
+      bvars,
+      al_fx_add(k, int64_t{1}),
+      sb3
     );
   }
 }
@@ -4485,7 +4575,31 @@ template <typename K = AlVal, typename V = AlVal>
   } else if (al_is_null(al_tail(exprs))) {
     return xal_emit_expr(al_head(exprs), nf, int_vars, tenv, bvars);
   } else {
-    return al_cat("(let _ := ", xal_emit_expr(al_head(exprs), nf, int_vars, tenv, bvars), "; ", xal_emit_progn(al_tail(exprs), nf, int_vars, tenv, bvars), ")");
+    return xal_emit_progn_sb(
+      exprs,
+      nf,
+      int_vars,
+      tenv,
+      bvars,
+      int64_t{0},
+      strbuf_new(int64_t{128})
+    );
+  }
+}
+
+/// Tail-recursively emits short-circuiting `and` clauses into `sb` with `k` pending ` else AVal.nil)` trailers.
+// local
+// !unique: sb: !strbuf
+[[nodiscard]] std::string xal_emit_and_sb(auto args, auto nf, auto int_vars, auto tenv, auto bvars, int64_t k, Strbuf sb) {
+  if (al_is_null(al_tail(args))) {
+    const Strbuf sb1 = strbuf_push_str_bang(sb, xal_emit_expr(al_head(args), nf, int_vars, tenv, bvars)); // !unique
+    const Strbuf sb2 = xal_sb_push_repeat(sb1, " else AVal.nil)", k); // !unique
+    return strbuf_to_str(sb2);
+  } else {
+    const Strbuf sb1 = strbuf_push_str_bang(sb, "(if aTruth "); // !unique
+    const Strbuf sb2 = strbuf_push_str_bang(sb1, xal_emit_expr(al_head(args), nf, int_vars, tenv, bvars)); // !unique
+    const Strbuf sb3 = strbuf_push_str_bang(sb2, " then "); // !unique
+    return xal_emit_and_sb(al_tail(args), nf, int_vars, tenv, bvars, al_fx_add(k, int64_t{1}), sb3);
   }
 }
 
@@ -4496,7 +4610,23 @@ template <typename K = AlVal, typename V = AlVal>
   } else if (al_is_null(al_tail(args))) {
     return xal_emit_expr(al_head(args), nf, int_vars, tenv, bvars);
   } else {
-    return al_cat("(if aTruth ", xal_emit_expr(al_head(args), nf, int_vars, tenv, bvars), " then ", xal_emit_and(al_tail(args), nf, int_vars, tenv, bvars), " else AVal.nil)");
+    return xal_emit_and_sb(args, nf, int_vars, tenv, bvars, int64_t{0}, strbuf_new(int64_t{128}));
+  }
+}
+
+/// Tail-recursively emits short-circuiting `or` clauses into `sb` with `k` pending closing parens.
+// local
+// !unique: sb: !strbuf
+[[nodiscard]] std::string xal_emit_or_sb(auto args, auto nf, auto int_vars, auto tenv, auto bvars, int64_t k, Strbuf sb) {
+  if (al_is_null(al_tail(args))) {
+    const Strbuf sb1 = strbuf_push_str_bang(sb, xal_emit_expr(al_head(args), nf, int_vars, tenv, bvars)); // !unique
+    const Strbuf sb2 = xal_sb_push_byte_rep(sb1, int64_t{41}, k); // !unique
+    return strbuf_to_str(sb2);
+  } else {
+    const Strbuf sb1 = strbuf_push_str_bang(sb, "(let __xal_or := "); // !unique
+    const Strbuf sb2 = strbuf_push_str_bang(sb1, xal_emit_expr(al_head(args), nf, int_vars, tenv, bvars)); // !unique
+    const Strbuf sb3 = strbuf_push_str_bang(sb2, "; if aTruth __xal_or then __xal_or else "); // !unique
+    return xal_emit_or_sb(al_tail(args), nf, int_vars, tenv, bvars, al_fx_add(k, int64_t{1}), sb3);
   }
 }
 
@@ -4507,7 +4637,7 @@ template <typename K = AlVal, typename V = AlVal>
   } else if (al_is_null(al_tail(args))) {
     return xal_emit_expr(al_head(args), nf, int_vars, tenv, bvars);
   } else {
-    return al_cat("(let __xal_or := ", xal_emit_expr(al_head(args), nf, int_vars, tenv, bvars), "; if aTruth __xal_or then __xal_or else ", xal_emit_or(al_tail(args), nf, int_vars, tenv, bvars), ")");
+    return xal_emit_or_sb(args, nf, int_vars, tenv, bvars, int64_t{0}, strbuf_new(int64_t{128}));
   }
 }
 

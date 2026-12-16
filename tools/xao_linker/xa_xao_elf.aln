@@ -1131,8 +1131,32 @@
           (xal-collect-top-syms (cdr init-syms) sym-va (if (get sym-va tsym) (cons tsym acc) acc)))
         (xal-collect-top-syms (cdr init-syms) sym-va acc)))))
 
-;;; Pass 1a: Lay out .text & register global text_defs, recording per-idx text-off
-(def xal-p1-text ((iobjs (list xal-IdxObjPair)) (cur-off i64) (sym-va xal-IntMap) (toffs-map xal-IdxIntMap) (init-syms-rev xal-StrList) (rt-rev (list xal-IdxObjPair)) (nonrt-rev (list xal-IdxObjPair)) (is-a64 bool) ven-counts) -> vec
+;; Clone a shared `(vec str)` into a fresh unique `(!vec str)` for in-place updates.
+(def- xal-str-vec-clone-loop ((src (vec str)) (i i64) (n i64) (dst (!vec str))) -> (!vec str)
+  (if (fx>= i n)
+    dst
+    (xal-str-vec-clone-loop src (fx+ i 1) n (vec-set dst i (at src i)))))
+
+;; Fill `(idx . val)` pairs into a preallocated `!i64-vec` in place.
+(def- xal-i64-vec-fill-pairs ((ps (list xal-IntPair)) (dst !i64-vec)) -> !i64-vec
+  (if (null ps)
+    dst
+    (xal-i64-vec-fill-pairs (cdr ps) (i64-vec-set dst (car (car ps)) (cdr (car ps))))))
+
+;; Compare two equal-length `i64-vec` arrays element by element for AArch64 veneer fixed-point convergence.
+(def- xal-i64-vec-eq-loop ((a i64-vec) (b i64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx= (at a i) (at b i)) (xal-i64-vec-eq-loop a b (fx+ i 1) n))
+    (t nil)))
+
+;; Test structural equality of two per-object veneer-count arrays for fixed-point convergence.
+(def- xal-i64-vec-eq ((a i64-vec) (b i64-vec)) -> bool
+  (let ((n (len a)))
+    (and (fx= n (len b)) (xal-i64-vec-eq-loop a b 0 n))))
+
+;;; Pass 1a: Lay out .text & register global text_defs, recording per-idx text-off in a flat !i64-vec
+(def xal-p1-text ((iobjs (list xal-IdxObjPair)) (cur-off i64) (sym-va xal-IntMap) (toffs !i64-vec) (n-objs i64) (init-syms-rev xal-StrList) (rt-rev (list xal-IdxObjPair)) (nonrt-rev (list xal-IdxObjPair)) (is-a64 bool) ven-counts) -> vec
   (if (null iobjs)
     (let* ((pad (xal-align-pad cur-off (if is-a64 32 64)))
            (init-off (fx+ cur-off pad))
@@ -1149,12 +1173,12 @@
                        (fx+ init-off (fx+ 28 (fx* n-init 4)))
                        (fx+ init-off (fx+ 10 (fx* n-init 5)))))
            (n-init-ven (if (and is-a64 ven-counts)
-                         (map-get-or ven-counts -1 0)
+                         (at ven-counts n-objs)
                          0))
            (codeend (fx+ init-end (fx* n-init-ven 16))))
       (if (and is-a64 (fx> (fx- codeend init-off) 134217724))
         (vec nil nil 0 0 nil nil nil "xa_init_program: AArch64 .text + veneers exceeds 134217724 bytes" 0)
-        (vec toffs-map init-syms init-off init-end sym-va2 (reverse rt-rev) (reverse nonrt-rev) nil codeend)))
+        (vec toffs init-syms init-off init-end sym-va2 (reverse rt-rev) (reverse nonrt-rev) nil codeend)))
     (let* ((pair (car iobjs))
            (idx (car pair))
            (obj (cdr pair))
@@ -1164,7 +1188,7 @@
            (tlen (len (at obj 3)))
            (tdefs (at obj 7))
            (n-ven (if (and is-a64 ven-counts)
-                    (map-get-or ven-counts idx 0)
+                    (at ven-counts idx)
                     0))
            (vbytes (fx* n-ven 16)))
       (cond
@@ -1187,7 +1211,8 @@
                    (cdr iobjs)
                    (fx+ obj-off (fx+ tlen vbytes))
                    sym-va2
-                   (put toffs-map idx obj-off)
+                   (i64-vec-set toffs idx obj-off)
+                   n-objs
                    n-inits
                    n-rt
                    n-nrt
@@ -1195,8 +1220,8 @@
                    ven-counts))))))))))
 
 ;; Start Pass 1a .text layout after the 176-byte ELF64 header and two program headers (first object aligns up to 192 = 0x4000c0).
-(def xal-p1-text-start ((iobjs (list xal-IdxObjPair)) (is-a64 bool) ven-counts) -> vec
-  (xal-p1-text iobjs 176 (map) (map) nil nil nil is-a64 ven-counts))
+(def xal-p1-text-start ((iobjs (list xal-IdxObjPair)) (n-objs i64) (is-a64 bool) ven-counts) -> vec
+  (xal-p1-text iobjs 176 (map) (i64-vec-make n-objs 0) n-objs nil nil nil is-a64 ven-counts))
 
 ;;; AArch64 per-object x16 veneer island planner (deduplicated by target VA per object)
 ;; Reserve a 16-byte deduplicated x16 branch veneer slot when an AArch64 branch target exceeds threshold distance.
@@ -1239,8 +1264,8 @@
             (xal-a64-scan-obj-rels tr (fx+ pos 8) rlen text-va text-vas thresh vmap vlist-rev next-voff)))
         (xal-a64-scan-obj-rels tr (fx+ pos 8) rlen text-va text-vas thresh vmap vlist-rev next-voff)))))
 
-;; Compute per-object AArch64 veneer tables and slot counts across all linked objects.
-(def xal-a64-scan-objs ((iobjs (list xal-IdxObjPair)) (toffs-map xal-IdxIntMap) (sym-va xal-IntMap) (thresh i64) (obj-vmaps (map i64 xal-IdxIntMap)) (obj-vlists (map i64 xal-IntList)) (ven-counts xal-IdxIntMap))
+;; Compute per-object AArch64 veneer tables and slot counts across all linked objects using flat vectors.
+(def xal-a64-scan-objs ((iobjs (list xal-IdxObjPair)) (toffs i64-vec) (sym-va xal-IntMap) (thresh i64) (obj-vmaps !vec) (obj-vlists !vec) (ven-counts !i64-vec))
   (if (null iobjs)
     (values obj-vmaps obj-vlists ven-counts)
     (let* ((pair (car iobjs))
@@ -1249,20 +1274,20 @@
            (tr (at obj 11))
            (rlen (len tr)))
       (if (fx= rlen 0)
-        (xal-a64-scan-objs (cdr iobjs) toffs-map sym-va thresh obj-vmaps obj-vlists ven-counts)
+        (xal-a64-scan-objs (cdr iobjs) toffs sym-va thresh obj-vmaps obj-vlists ven-counts)
         (let* ((rs (at obj 13))
                (text-vas (xal-a64-text-vas-loop rs 0 (len rs) sym-va nil))
-               (obj-off (get toffs-map idx))
+               (obj-off (at toffs idx))
                (ven-start (fx+ obj-off (len (at obj 3)))))
           (bind (vm2 vl-rev _nv2) (xal-a64-scan-obj-rels tr 0 rlen (fx+ 4194304 obj-off) text-vas thresh (map) nil ven-start)
             (if (null vl-rev)
-              (xal-a64-scan-objs (cdr iobjs) toffs-map sym-va thresh obj-vmaps obj-vlists ven-counts)
+              (xal-a64-scan-objs (cdr iobjs) toffs sym-va thresh obj-vmaps obj-vlists ven-counts)
               (let ((vl (reverse vl-rev)))
                 (xal-a64-scan-objs
-                  (cdr iobjs) toffs-map sym-va thresh
-                  (put obj-vmaps idx vm2)
-                  (put obj-vlists idx vl)
-                  (put ven-counts idx (xal-list-len vl)))))))))))
+                  (cdr iobjs) toffs sym-va thresh
+                  (vec-set obj-vmaps idx vm2)
+                  (vec-set obj-vlists idx vl)
+                  (i64-vec-set ven-counts idx (xal-list-len vl)))))))))))
 
 ;; Scan synthesized xa_init_program AArch64 BL calls and reserve veneer slots for out-of-range init targets.
 (def xal-a64-scan-inits ((init-syms xal-StrList) (cur-off i64) (sym-va xal-IntMap) (thresh i64) (vmap xal-IdxIntMap) (vlist-rev xal-IntList) (next-voff i64))
@@ -1276,36 +1301,22 @@
         (xal-a64-scan-inits (cdr init-syms) (fx+ cur-off 4) sym-va thresh vmap vlist-rev next-voff)))))
 
 ;; Plan all per-object and xa_init_program AArch64 veneers for the current .text layout iteration.
-(def xal-collect-a64-veneers ((iobjs (list xal-IdxObjPair)) (toffs-map xal-IdxIntMap) (sym-va xal-IntMap) (init-off i64) (init-syms xal-StrList) (init-end i64) (thresh i64)) -> vec
-  (bind (obj-vmaps obj-vlists vc1) (xal-a64-scan-objs iobjs toffs-map sym-va thresh (map) (map) (map))
-    (bind (init-vmap init-vl-rev codeend) (xal-a64-scan-inits init-syms (fx+ init-off 16) sym-va thresh (map) nil init-end)
-      (let* ((init-vl (reverse init-vl-rev))
-             (vc2 (if (null init-vl) vc1 (put vc1 -1 (xal-list-len init-vl)))))
-        (vec obj-vmaps obj-vlists init-vmap init-vl codeend vc2)))))
-
-;; Check whether two fixnum-keyed maps hold equal values for every listed key.
-(def xal-map-fx-keys-eq ((ks xal-IntList) (m1 xal-IdxIntMap) (m2 xal-IdxIntMap)) -> bool
-  (if (null ks)
-    t
-    (let ((k (car ks)))
-      (if (equal (get m1 k) (get m2 k))
-        (xal-map-fx-keys-eq (cdr ks) m1 m2)
-        nil))))
-
-;; Test structural equality of two per-object veneer-count maps for fixed-point convergence.
-(def xal-map-fx-eq ((m1 xal-IdxIntMap) (m2 xal-IdxIntMap)) -> bool
-  (and (fx= (len m1) (len m2))
-       (xal-map-fx-keys-eq (map-keys m1) m1 m2)))
+(def xal-collect-a64-veneers ((iobjs (list xal-IdxObjPair)) (n-objs i64) (toffs i64-vec) (sym-va xal-IntMap) (init-off i64) (init-syms xal-StrList) (init-end i64) (thresh i64)) -> vec
+  (bind (init-vmap init-vl-rev codeend) (xal-a64-scan-inits init-syms (fx+ init-off 16) sym-va thresh (map) nil init-end)
+    (let* ((init-vl (reverse init-vl-rev))
+           ((vc0 !i64-vec) (i64-vec-set (i64-vec-make (fx+ n-objs 1) 0) n-objs (xal-list-len init-vl))))
+      (bind (obj-vmaps obj-vlists vc1) (xal-a64-scan-objs iobjs toffs sym-va thresh (vec-make n-objs nil) (vec-make n-objs nil) vc0)
+        (vec obj-vmaps obj-vlists init-vmap init-vl codeend vc1)))))
 
 ;; Iterate AArch64 .text layout and veneer planning (up to 64 rounds) until veneer counts reach a fixed point.
-(def xal-p1-layout-a64-loop ((iobjs (list xal-IdxObjPair)) (thresh i64) (ven-counts xal-IdxIntMap) (iter i64)) -> vec
+(def xal-p1-layout-a64-loop ((iobjs (list xal-IdxObjPair)) (n-objs i64) (thresh i64) (ven-counts i64-vec) (iter i64)) -> vec
   (if (fx>= iter 64)
     (vec nil nil 0 0 nil nil nil nil nil nil nil 0 "AArch64 veneer layout failed to converge")
-    (let* ((r (xal-p1-text-start iobjs t ven-counts))
+    (let* ((r (xal-p1-text-start iobjs n-objs t ven-counts))
            (err1 (at r 7)))
       (if err1
         (vec nil nil 0 0 nil nil nil nil nil nil nil 0 err1)
-        (let* ((toffs-map (at r 0))
+        (let* ((toffs (at r 0))
                (init-syms (at r 1))
                (init-off (at r 2))
                (init-end (at r 3))
@@ -1313,24 +1324,26 @@
                (rt-iobjs (at r 5))
                (nonrt-iobjs (at r 6))
                (codeend0 (at r 8))
-               (vres (xal-collect-a64-veneers iobjs toffs-map sym-va1 init-off init-syms init-end thresh))
+               (vres (xal-collect-a64-veneers iobjs n-objs toffs sym-va1 init-off init-syms init-end thresh))
                (new-vc (at vres 5)))
-          (if (xal-map-fx-eq ven-counts new-vc)
-            (vec toffs-map init-syms init-off init-end sym-va1 rt-iobjs nonrt-iobjs
+          (if (xal-i64-vec-eq ven-counts new-vc)
+            (vec toffs init-syms init-off init-end sym-va1 rt-iobjs nonrt-iobjs
                  (at vres 0) (at vres 1) (at vres 2) (at vres 3) codeend0 nil)
-            (xal-p1-layout-a64-loop iobjs thresh new-vc (fx+ iter 1))))))))
+            (xal-p1-layout-a64-loop iobjs n-objs thresh new-vc (fx+ iter 1))))))))
 
 ;; Execute Pass 1a .text layout, running iterative veneer convergence on AArch64 or a single pass on x86-64.
 (def xal-p1-layout-text ((iobjs (list xal-IdxObjPair)) (is-a64 bool) (veneer-thresh i64)) -> vec
-  (if is-a64
-    (xal-p1-layout-a64-loop iobjs veneer-thresh (map) 0)
-    (let ((r (xal-p1-text-start iobjs nil nil)))
-      (vec (at r 0) (at r 1) (at r 2) (at r 3) (at r 4) (at r 5) (at r 6) nil nil nil nil (at r 8) (at r 7)))))
+  (let ((n-objs (xal-list-len iobjs)))
+    (if is-a64
+      (xal-p1-layout-a64-loop iobjs n-objs veneer-thresh (i64-vec-make (fx+ n-objs 1) 0) 0)
+      (let ((r (xal-p1-text-start iobjs n-objs nil nil)))
+        (vec (at r 0) (at r 1) (at r 2) (at r 3) (at r 4) (at r 5) (at r 6) nil nil nil nil (at r 8) (at r 7))))))
 
 ;;; Pass 1b: Lay out cdata sections (registers ONLY non-xclo cdata defs; xclo defs resolve lazily!)
-(def xal-p1-cdata-loop ((iobjs (list xal-IdxObjPair)) (cur-dlen i64) (datavaddr i64) (sym-va xal-IntMap) (cva-map xal-IdxIntMap)) -> vec
+;; Lay out runtime .cdata sections and return `(idx . cva)` pairs for seeding the single flat cva array.
+(def- xal-p1-cdata-rt-loop ((iobjs (list xal-IdxObjPair)) (cur-dlen i64) (datavaddr i64) (sym-va xal-IntMap) (pairs (list xal-IntPair))) -> vec
   (if (null iobjs)
-    (vec cur-dlen sym-va cva-map nil)
+    (vec cur-dlen sym-va pairs nil)
     (let* ((pair (car iobjs))
            (idx (car pair))
            (obj (cdr pair))
@@ -1340,23 +1353,50 @@
            (crels (at obj 12))
            (xdefs (at obj 15)))
       (if (and (fx= clen 0) (fx= (len cdefs) 0) (fx= (len xdefs) 0) (fx= (len crels) 0))
-        (xal-p1-cdata-loop (cdr iobjs) cur-dlen datavaddr sym-va (put cva-map idx 0))
+        (xal-p1-cdata-rt-loop (cdr iobjs) cur-dlen datavaddr sym-va pairs)
         (let* ((base (fx+ cur-dlen (xal-align-pad cur-dlen 8)))
                (cva (fx+ datavaddr base)))
           (bind (sym-va2 err) (xal-reg-defs cdefs cva clen (vec obj-id "CDATA_DEF") sym-va)
             (if err
               (vec 0 nil nil err)
-              (xal-p1-cdata-loop (cdr iobjs) (fx+ base clen) datavaddr sym-va2 (put cva-map idx cva)))))))))
+              (xal-p1-cdata-rt-loop (cdr iobjs) (fx+ base clen) datavaddr sym-va2 (cons (cons idx cva) pairs)))))))))
 
-;; Lay out a group of objects' .cdata sections (8-byte aligned) and register non-xclo global symbols.
-(def xal-p1-cdata ((iobjs (list xal-IdxObjPair)) (cur-dlen i64) (datavaddr i64) (sym-va xal-IntMap) (cva-map xal-IdxIntMap))
-  (let ((r (xal-p1-cdata-loop iobjs cur-dlen datavaddr sym-va cva-map)))
+;; Lay out runtime objects' .cdata sections (8-byte aligned) and return recorded `(idx . cva)` pairs.
+(def- xal-p1-cdata-rt ((iobjs (list xal-IdxObjPair)) (cur-dlen i64) (datavaddr i64) (sym-va xal-IntMap))
+  (let ((r (xal-p1-cdata-rt-loop iobjs cur-dlen datavaddr sym-va nil)))
     (values (at r 0) (at r 1) (at r 2) (at r 3))))
 
-;;; Pass 1c: Lay out GDATA or MDATA sections, recording base VA per idx
-(def xal-p1-gmdata-loop ((iobjs (list xal-IdxObjPair)) (byte-slot i64) (def-slot i64) (kind str) (cur-dlen i64) (datavaddr i64) (sym-va xal-IntMap) (va-map xal-IdxIntMap)) -> vec
+;; Lay out non-runtime .cdata sections into a preallocated `!i64-vec` and register non-xclo global symbols.
+(def xal-p1-cdata-loop ((iobjs (list xal-IdxObjPair)) (cur-dlen i64) (datavaddr i64) (sym-va xal-IntMap) (cva-vec !i64-vec)) -> vec
   (if (null iobjs)
-    (vec cur-dlen sym-va va-map nil)
+    (vec cur-dlen sym-va cva-vec nil)
+    (let* ((pair (car iobjs))
+           (idx (car pair))
+           (obj (cdr pair))
+           (obj-id (at obj 0))
+           (clen (len (at obj 6)))
+           (cdefs (at obj 10))
+           (crels (at obj 12))
+           (xdefs (at obj 15)))
+      (if (and (fx= clen 0) (fx= (len cdefs) 0) (fx= (len xdefs) 0) (fx= (len crels) 0))
+        (xal-p1-cdata-loop (cdr iobjs) cur-dlen datavaddr sym-va cva-vec)
+        (let* ((base (fx+ cur-dlen (xal-align-pad cur-dlen 8)))
+               (cva (fx+ datavaddr base)))
+          (bind (sym-va2 err) (xal-reg-defs cdefs cva clen (vec obj-id "CDATA_DEF") sym-va)
+            (if err
+              (vec 0 nil nil err)
+              (xal-p1-cdata-loop (cdr iobjs) (fx+ base clen) datavaddr sym-va2 (i64-vec-set cva-vec idx cva)))))))))
+
+;; Lay out a group of objects' .cdata sections (8-byte aligned) into a flat `i64-vec` seeded with `rt-pairs`.
+(def xal-p1-cdata ((iobjs (list xal-IdxObjPair)) (cur-dlen i64) (datavaddr i64) (sym-va xal-IntMap) (n-objs i64) (rt-pairs (list xal-IntPair)))
+  (let* (((cva0 !i64-vec) (xal-i64-vec-fill-pairs rt-pairs (i64-vec-make n-objs 0)))
+         (r (xal-p1-cdata-loop iobjs cur-dlen datavaddr sym-va cva0)))
+    (values (at r 0) (at r 1) (at r 2) (at r 3))))
+
+;;; Pass 1c: Lay out GDATA or MDATA sections, recording base VA per idx in a flat !i64-vec
+(def xal-p1-gmdata-loop ((iobjs (list xal-IdxObjPair)) (byte-slot i64) (def-slot i64) (kind str) (cur-dlen i64) (datavaddr i64) (sym-va xal-IntMap) (va-vec !i64-vec)) -> vec
+  (if (null iobjs)
+    (vec cur-dlen sym-va va-vec nil)
     (let* ((pair (car iobjs))
            (idx (car pair))
            (obj (cdr pair))
@@ -1364,17 +1404,17 @@
            (slen (len (at obj byte-slot)))
            (defs (at obj def-slot)))
       (if (and (fx= slen 0) (fx= (len defs) 0))
-        (xal-p1-gmdata-loop (cdr iobjs) byte-slot def-slot kind cur-dlen datavaddr sym-va (put va-map idx 0))
+        (xal-p1-gmdata-loop (cdr iobjs) byte-slot def-slot kind cur-dlen datavaddr sym-va va-vec)
         (let* ((base (fx+ cur-dlen (xal-align-pad cur-dlen 8)))
                (bva (fx+ datavaddr base)))
           (bind (sym-va2 err) (xal-reg-defs defs bva slen (vec obj-id kind) sym-va)
             (if err
               (vec 0 nil nil err)
-              (xal-p1-gmdata-loop (cdr iobjs) byte-slot def-slot kind (fx+ base slen) datavaddr sym-va2 (put va-map idx bva)))))))))
+              (xal-p1-gmdata-loop (cdr iobjs) byte-slot def-slot kind (fx+ base slen) datavaddr sym-va2 (i64-vec-set va-vec idx bva)))))))))
 
 ;; Lay out contiguous .gdata or .mdata sections across all objects and register their global symbol VAs.
-(def xal-p1-gmdata-start ((iobjs (list xal-IdxObjPair)) (spec vec) (cur-dlen i64) (datavaddr i64) (sym-va xal-IntMap))
-  (let ((r (xal-p1-gmdata-loop iobjs (at spec 0) (at spec 1) (at spec 2) cur-dlen datavaddr sym-va (map))))
+(def xal-p1-gmdata-start ((iobjs (list xal-IdxObjPair)) (n-objs i64) (spec vec) (cur-dlen i64) (datavaddr i64) (sym-va xal-IntMap))
+  (let ((r (xal-p1-gmdata-loop iobjs (at spec 0) (at spec 1) (at spec 2) cur-dlen datavaddr sym-va (i64-vec-make n-objs 0))))
     (values (at r 0) (at r 1) (at r 2) (at r 3))))
 
 ;;; Pass 1d: Single-pass direct exports collector (ZERO exp-map HAMT & ZERO sym-va lookups on local exports!)
@@ -1416,8 +1456,8 @@
                 bin np n cinfo nseen dups ext-now (fx+ n-exps 1) nch))))))))
 
 ;; Pair an object's resolved .cdata base VA with its .cdata length for packed-table field decoding.
-(def- xal-obj-cinfo ((cva-map xal-IdxIntMap) (idx i64) (obj vec)) -> xal-IntPair
-  (cons (get cva-map idx) (len (at obj 6))))
+(def- xal-obj-cinfo ((cva-vec i64-vec) (idx i64) (obj vec)) -> xal-IntPair
+  (cons (at cva-vec idx) (len (at obj 6))))
 
 ;; Return an object's packed BTBL section (slot 23), or "" for objects decoded from formats without one.
 (def- xal-obj-btbl ((obj vec)) -> str
@@ -1430,7 +1470,7 @@
     (xal-zeros 24)))
 
 ;; Collect all objects' exports in a single pass, producing finished xa_exports_table bytes on the fast path.
-(def xal-collect-exps-all ((iobjs (list xal-IdxObjPair)) (cva-map xal-IdxIntMap) (has-btbl bool) (seen xal-StrSet) (dups xal-VecMap) (has-ext bool) (n-exps i64) (chunks xal-StrList)) -> vec
+(def xal-collect-exps-all ((iobjs (list xal-IdxObjPair)) (cva-vec i64-vec) (has-btbl bool) (seen xal-StrSet) (dups xal-VecMap) (has-ext bool) (n-exps i64) (chunks xal-StrList)) -> vec
   (if (null iobjs)
     (let ((fast-bytes (if (or has-ext (fx> (len dups) 0))
                         nil
@@ -1442,17 +1482,17 @@
            (ebin (at obj 14))
            (elen (len ebin)))
       (if (fx= elen 0)
-        (xal-collect-exps-all (cdr iobjs) cva-map has-btbl seen dups has-ext n-exps chunks)
+        (xal-collect-exps-all (cdr iobjs) cva-vec has-btbl seen dups has-ext n-exps chunks)
         (let ((r (xal-collect-exps-obj
-                   ebin 0 elen (xal-obj-cinfo cva-map idx obj)
+                   ebin 0 elen (xal-obj-cinfo cva-vec idx obj)
                    seen dups has-ext n-exps chunks)))
           (xal-collect-exps-all
-            (cdr iobjs) cva-map has-btbl
+            (cdr iobjs) cva-vec has-btbl
             (at r 0) (at r 1) (at r 2) (at r 3) (at r 4)))))))
 
 ;; Run the fast single-pass export collector and report duplicate/external flags for slow-path fallback.
-(def xal-collect-exps-fast ((iobjs (list xal-IdxObjPair)) (cva-map xal-IdxIntMap) (has-btbl bool))
-  (let ((r (xal-collect-exps-all iobjs cva-map has-btbl (map) (map) nil 0 nil)))
+(def xal-collect-exps-fast ((iobjs (list xal-IdxObjPair)) (cva-vec i64-vec) (has-btbl bool))
+  (let ((r (xal-collect-exps-all iobjs cva-vec has-btbl (map) (map) nil 0 nil)))
     (values (at r 0) (at r 1) (at r 2) (at r 3))))
 
 ;; Decode a BTBL closure/cstring field into a resolved .cdata VA or an external symbol string.
@@ -1483,9 +1523,9 @@
         (values mm2 mr2 chunks)))))
 
 ;; Compute the non-user code barrier VA for one object (covering runtime, init/top/hooks, and veneers), or nil if none.
-(def xal-obj-barrier-va ((obj vec) (idx i64) (toffs-map xal-IdxIntMap) (is-a64 bool) obj-vlists)
+(def xal-obj-barrier-va ((obj vec) (idx i64) (toffs i64-vec) (is-a64 bool) obj-vlists)
   (let* ((tlen (len (at obj 3)))
-         (vlist (if (and is-a64 obj-vlists) (get obj-vlists idx) nil))
+         (vlist (if (and is-a64 obj-vlists) (at obj-vlists idx) nil))
          (vbytes (if (null vlist) 0 (fx* (xal-list-len vlist) 16)))
          (tot-tlen (fx+ tlen vbytes))
          (ute (if (fx> (len obj) 24) (at obj 24) nil))
@@ -1496,7 +1536,7 @@
              ((fx> vbytes 0) tlen)
              (t nil))))
     (if (and (not (null eff-ute)) (fx< eff-ute tot-tlen))
-      (fx+ 4194304 (fx+ (get toffs-map idx) eff-ute))
+      (fx+ 4194304 (fx+ (at toffs idx) eff-ute))
       nil)))
 
 ;; Emit fixed-width local BTBL rows directly and fall back to the symbolic decoder for external fields.
@@ -1538,7 +1578,7 @@
           (xal-collect-btbl-exp-fallback bin (fx+ p3 4) n cinfo ext-now (fx+ n-bt 1) nch))))))
 
 ;; Collect all objects' BTBL entries and non-user code barriers in a single pass, building finished BTBL bytes on the fast path.
-(def xal-collect-btbl-all ((iobjs (list xal-IdxObjPair)) (cva-map xal-IdxIntMap) (toffs-map xal-IdxIntMap) (is-a64 bool) obj-vlists (has-ext bool) (n-bt i64) (chunks xal-StrList)) -> vec
+(def xal-collect-btbl-all ((iobjs (list xal-IdxObjPair)) (cva-vec i64-vec) (toffs i64-vec) (is-a64 bool) obj-vlists (has-ext bool) (n-bt i64) (chunks xal-StrList)) -> vec
   (if (null iobjs)
     (let ((fast-bytes
             (cond
@@ -1549,7 +1589,7 @@
     (let* ((pair (car iobjs))
            (idx (car pair))
            (obj (cdr pair))
-           (cinfo (xal-obj-cinfo cva-map idx obj))
+           (cinfo (xal-obj-cinfo cva-vec idx obj))
            (btbin (xal-obj-btbl obj))
            (btlen (len btbin))
            (ebin (at obj 14))
@@ -1563,16 +1603,16 @@
            (ext1 (at r 0))
            (n1 (at r 1))
            (ch1 (at r 2))
-           (bar-va (xal-obj-barrier-va obj idx toffs-map is-a64 obj-vlists))
+           (bar-va (xal-obj-barrier-va obj idx toffs is-a64 obj-vlists))
            (n2 (if bar-va (fx+ n1 1) n1))
            (ch2 (if (or (null bar-va) ext1)
                   ch1
                   (cons (bytes-u64 bar-va) (cons (bytes-u64 0) (cons (bytes-u64 1) ch1))))))
-      (xal-collect-btbl-all (cdr iobjs) cva-map toffs-map is-a64 obj-vlists ext1 n2 ch2))))
+      (xal-collect-btbl-all (cdr iobjs) cva-vec toffs is-a64 obj-vlists ext1 n2 ch2))))
 
 ;; Run the fast single-pass BTBL collector across all objects, returning entry count, external-ref flag, and optional finished bytes.
-(def xal-collect-btbl-fast ((iobjs (list xal-IdxObjPair)) (cva-map xal-IdxIntMap) (toffs-map xal-IdxIntMap) (is-a64 bool) obj-vlists)
-  (let ((r (xal-collect-btbl-all iobjs cva-map toffs-map is-a64 obj-vlists nil 0 nil)))
+(def xal-collect-btbl-fast ((iobjs (list xal-IdxObjPair)) (cva-vec i64-vec) (toffs i64-vec) (is-a64 bool) obj-vlists)
+  (let ((r (xal-collect-btbl-all iobjs cva-vec toffs is-a64 obj-vlists nil 0 nil)))
     (values (at r 0) (at r 1) (at r 2))))
 
 ;;; Pass 2a: Resolve external rel-syms-bin -> flat u64 VA string, with lazy xclo:* fallback!
@@ -1595,23 +1635,23 @@
   (let ((r (xal-resolve-obj-syms-loop rbin 0 (len rbin) sym-va miss-map miss-rev nil nil)))
     (values (at r 0) (at r 1) (at r 2) (at r 3))))
 
-;; Resolve external symbol VA tables for all objects, tracking which objects had unresolved symbols.
-(def xal-resolve-all-objs-loop ((iobjs (list xal-IdxObjPair)) (sym-va xal-IntMap) (miss-map xal-StrSet) (miss-rev xal-StrList) (vas-map xal-IdxStrMap) (miss-iobjs (list xal-IdxObjPair))) -> vec
+;; Resolve external symbol VA tables for all objects into a preallocated `(!vec str)`, tracking unresolved objects.
+(def xal-resolve-all-objs-loop ((iobjs (list xal-IdxObjPair)) (sym-va xal-IntMap) (miss-map xal-StrSet) (miss-rev xal-StrList) (vas-vec (!vec str)) (miss-iobjs (list xal-IdxObjPair))) -> vec
   (if (null iobjs)
-    (vec vas-map miss-map miss-rev (reverse miss-iobjs))
+    (vec vas-vec miss-map miss-rev (reverse miss-iobjs))
     (let* ((pair (car iobjs))
            (idx (car pair))
            (rbin (at (cdr pair) 13)))
       (if (fx= (len rbin) 0)
-        (xal-resolve-all-objs-loop (cdr iobjs) sym-va miss-map miss-rev (put vas-map idx "") miss-iobjs)
+        (xal-resolve-all-objs-loop (cdr iobjs) sym-va miss-map miss-rev vas-vec miss-iobjs)
         (bind (vbin mm2 mr2 hmiss) (xal-resolve-obj rbin sym-va miss-map miss-rev)
           (xal-resolve-all-objs-loop
-            (cdr iobjs) sym-va mm2 mr2 (put vas-map idx vbin)
+            (cdr iobjs) sym-va mm2 mr2 (vec-set vas-vec idx vbin)
             (if hmiss (cons pair miss-iobjs) miss-iobjs)))))))
 
 ;; Run Pass 2a symbol resolution across all objects to produce per-object VA tables and missing-symbol lists.
-(def xal-resolve-all-objs ((iobjs (list xal-IdxObjPair)) (sym-va xal-IntMap))
-  (let ((r (xal-resolve-all-objs-loop iobjs sym-va (map) nil (map) nil)))
+(def xal-resolve-all-objs ((iobjs (list xal-IdxObjPair)) (n-objs i64) (sym-va xal-IntMap))
+  (let ((r (xal-resolve-all-objs-loop iobjs sym-va (map) nil (vec-make n-objs "") nil)))
     (values (at r 0) (at r 1) (at r 2) (at r 3))))
 
 ;; Check whether any unresolved symbol starts with 'xclo:', triggering lazy closure symbol registration.
@@ -1641,7 +1681,7 @@
         (t (xal-scan-xclo-defs-loop xbin s1 n cva cdata-len need-map sym-va))))))
 
 ;; Lazily register only the deferred xclo:* closure VAs actually referenced by relocations or exports.
-(def xal-resolve-lazy-xclo ((iobjs (list xal-IdxObjPair)) (cva-map xal-IdxIntMap) (need-map xal-StrSet) (sym-va xal-IntMap)) -> xal-IntMap
+(def xal-resolve-lazy-xclo ((iobjs (list xal-IdxObjPair)) (cva-vec i64-vec) (need-map xal-StrSet) (sym-va xal-IntMap)) -> xal-IntMap
   (if (null iobjs)
     sym-va
     (let* ((pair (car iobjs))
@@ -1650,20 +1690,26 @@
            (xbin (at obj 15))
            (xlen (len xbin)))
       (if (fx= xlen 0)
-        (xal-resolve-lazy-xclo (cdr iobjs) cva-map need-map sym-va)
+        (xal-resolve-lazy-xclo (cdr iobjs) cva-vec need-map sym-va)
         (xal-resolve-lazy-xclo
-          (cdr iobjs) cva-map need-map
-          (xal-scan-xclo-defs-loop xbin 0 xlen (get cva-map idx) (len (at obj 6)) need-map sym-va))))))
+          (cdr iobjs) cva-vec need-map
+          (xal-scan-xclo-defs-loop xbin 0 xlen (at cva-vec idx) (len (at obj 6)) need-map sym-va))))))
 
-;; Re-resolve only objects that previously missed symbols after lazy xclo:* registration populates sym-va.
-(def xal-reresolve-missed-objs ((miss-iobjs (list xal-IdxObjPair)) (sym-va xal-IntMap) (vas-map xal-IdxStrMap) (mm xal-StrSet) (mr xal-StrList))
+;; Re-resolve only objects that previously missed symbols in place inside `vas-vec`.
+(def- xal-reresolve-missed-loop ((miss-iobjs (list xal-IdxObjPair)) (sym-va xal-IntMap) (vas-vec (!vec str)) (mm xal-StrSet) (mr xal-StrList))
   (if (null miss-iobjs)
-    (values vas-map mm mr)
+    (values vas-vec mm mr)
     (let* ((pair (car miss-iobjs))
            (idx (car pair))
            (rbin (at (cdr pair) 13)))
       (bind (vbin mm2 mr2 _hm) (xal-resolve-obj rbin sym-va mm mr)
-        (xal-reresolve-missed-objs (cdr miss-iobjs) sym-va (put vas-map idx vbin) mm2 mr2)))))
+        (xal-reresolve-missed-loop (cdr miss-iobjs) sym-va (vec-set vas-vec idx vbin) mm2 mr2)))))
+
+;; Re-resolve only objects that previously missed symbols after lazy xclo:* registration populates sym-va.
+(def xal-reresolve-missed-objs ((miss-iobjs (list xal-IdxObjPair)) (sym-va xal-IntMap) (vas-vec (vec str)) (mm xal-StrSet) (mr xal-StrList))
+  (let* ((n (len vas-vec))
+         ((uv (!vec str)) (xal-str-vec-clone-loop vas-vec 0 n (vec-make n ""))))
+    (xal-reresolve-missed-loop miss-iobjs sym-va uv mm mr)))
 
 ;; Verify every symbol in a list (such as init_syms) is defined in sym-va, recording any missing entries.
 (def xal-check-sym-list ((syms xal-StrList) (sym-va xal-IntMap) (miss-map xal-StrSet) (miss-rev xal-StrList))
@@ -1689,7 +1735,7 @@
             (xal-collect-ext-exp-obj bin (fx+ p3 4) n cinfo sym-va mm2 mr2)))))))
 
 ;; Collect unresolved external closure/cstring symbols referenced by EXPORT tables across all objects.
-(def xal-collect-ext-exp-all ((iobjs (list xal-IdxObjPair)) (cva-map xal-IdxIntMap) (sym-va xal-IntMap) (mm xal-StrSet) (mr xal-StrList))
+(def xal-collect-ext-exp-all ((iobjs (list xal-IdxObjPair)) (cva-vec i64-vec) (sym-va xal-IntMap) (mm xal-StrSet) (mr xal-StrList))
   (if (null iobjs)
     (values mm mr)
     (let* ((pair (car iobjs))
@@ -1698,9 +1744,9 @@
            (ebin (at obj 14))
            (elen (len ebin)))
       (if (fx= elen 0)
-        (xal-collect-ext-exp-all (cdr iobjs) cva-map sym-va mm mr)
-        (let ((r (xal-collect-ext-exp-obj ebin 0 elen (xal-obj-cinfo cva-map idx obj) sym-va mm mr)))
-          (xal-collect-ext-exp-all (cdr iobjs) cva-map sym-va (at r 0) (at r 1)))))))
+        (xal-collect-ext-exp-all (cdr iobjs) cva-vec sym-va mm mr)
+        (let ((r (xal-collect-ext-exp-obj ebin 0 elen (xal-obj-cinfo cva-vec idx obj) sym-va mm mr)))
+          (xal-collect-ext-exp-all (cdr iobjs) cva-vec sym-va (at r 0) (at r 1)))))))
 
 ;;; Slow-path export table builder (only used when duplicate exports OR external export syms exist!)
 ;;; Preserves EXACT first-seen insertion order with last-defun-wins via tiny dups & dup-done maps!
@@ -1724,7 +1770,7 @@
                 (xal-build-exps-slow-obj bin np n cinfo dups ndone sym-va mm2 mr2 ch2)))))))))
 
 ;; Build the null-terminated xa_exports_table on the slow path when duplicate exports or external refs exist.
-(def xal-build-exps-slow-all ((iobjs (list xal-IdxObjPair)) (cva-map xal-IdxIntMap) (has-btbl bool) (dups xal-VecMap) (dup-done xal-StrSet) (sym-va xal-IntMap) (mm xal-StrSet) (mr xal-StrList) (chunks xal-StrList)) -> vec
+(def xal-build-exps-slow-all ((iobjs (list xal-IdxObjPair)) (cva-vec i64-vec) (has-btbl bool) (dups xal-VecMap) (dup-done xal-StrSet) (sym-va xal-IntMap) (mm xal-StrSet) (mr xal-StrList) (chunks xal-StrList)) -> vec
   (if (null iobjs)
     (vec (if mr "" (bytes-concat (reverse (cons (xal-exports-term-bytes has-btbl) chunks)))) mm mr)
     (let* ((pair (car iobjs))
@@ -1733,10 +1779,10 @@
            (ebin (at obj 14))
            (elen (len ebin)))
       (if (fx= elen 0)
-        (xal-build-exps-slow-all (cdr iobjs) cva-map has-btbl dups dup-done sym-va mm mr chunks)
-        (let ((r (xal-build-exps-slow-obj ebin 0 elen (xal-obj-cinfo cva-map idx obj) dups dup-done sym-va mm mr chunks)))
+        (xal-build-exps-slow-all (cdr iobjs) cva-vec has-btbl dups dup-done sym-va mm mr chunks)
+        (let ((r (xal-build-exps-slow-obj ebin 0 elen (xal-obj-cinfo cva-vec idx obj) dups dup-done sym-va mm mr chunks)))
           (xal-build-exps-slow-all
-            (cdr iobjs) cva-map has-btbl dups
+            (cdr iobjs) cva-vec has-btbl dups
             (at r 0) sym-va (at r 1) (at r 2) (at r 3)))))))
 
 ;; Entrypoint for slow-path xa_exports_table construction preserving first-seen order with last-definition-wins.
@@ -1757,13 +1803,13 @@
         (xal-collect-ext-btbl-bin bin p2 n cinfo sym-va mm2 mr2)))))
 
 ;; Collect unresolved external closure/cstring symbols referenced by BTBL entries across all objects.
-(def xal-collect-ext-btbl-all ((iobjs (list xal-IdxObjPair)) (cva-map xal-IdxIntMap) (sym-va xal-IntMap) (mm xal-StrSet) (mr xal-StrList))
+(def xal-collect-ext-btbl-all ((iobjs (list xal-IdxObjPair)) (cva-vec i64-vec) (sym-va xal-IntMap) (mm xal-StrSet) (mr xal-StrList))
   (if (null iobjs)
     (values mm mr)
     (let* ((pair (car iobjs))
            (idx (car pair))
            (obj (cdr pair))
-           (cinfo (xal-obj-cinfo cva-map idx obj))
+           (cinfo (xal-obj-cinfo cva-vec idx obj))
            (btbin (xal-obj-btbl obj))
            (btlen (len btbin))
            (ebin (at obj 14))
@@ -1771,11 +1817,11 @@
       (cond
         ((fx> btlen 0)
          (let ((r (xal-collect-ext-btbl-bin btbin 0 btlen cinfo sym-va mm mr)))
-           (xal-collect-ext-btbl-all (cdr iobjs) cva-map sym-va (at r 0) (at r 1))))
+           (xal-collect-ext-btbl-all (cdr iobjs) cva-vec sym-va (at r 0) (at r 1))))
         ((and (not (at obj 2)) (fx> elen 0))
          (let ((r (xal-collect-ext-exp-obj ebin 0 elen cinfo sym-va mm mr)))
-           (xal-collect-ext-btbl-all (cdr iobjs) cva-map sym-va (at r 0) (at r 1))))
-        (t (xal-collect-ext-btbl-all (cdr iobjs) cva-map sym-va mm mr))))))
+           (xal-collect-ext-btbl-all (cdr iobjs) cva-vec sym-va (at r 0) (at r 1))))
+        (t (xal-collect-ext-btbl-all (cdr iobjs) cva-vec sym-va mm mr))))))
 
 ;; Resolve and emit one object's packed BTBL records on the slow path (when external symbol refs exist).
 (def xal-build-btbl-slow-bin ((bin str) (pos i64) (n i64) (cinfo xal-IntPair) (sym-va xal-IntMap) (mm xal-StrSet) (mr xal-StrList) (chunks xal-StrList)) -> vec
@@ -1804,13 +1850,13 @@
             (xal-build-btbl-slow-exp bin (fx+ p3 4) n cinfo sym-va mm2 mr2 ch2)))))))
 
 ;; Build the null-terminated BTBL section across all objects on the slow path when external BTBL symbol refs exist.
-(def xal-build-btbl-slow-all ((iobjs (list xal-IdxObjPair)) (cva-map xal-IdxIntMap) (toffs-map xal-IdxIntMap) (is-a64 bool) obj-vlists (sym-va xal-IntMap) (mm xal-StrSet) (mr xal-StrList) (chunks xal-StrList)) -> vec
+(def xal-build-btbl-slow-all ((iobjs (list xal-IdxObjPair)) (cva-vec i64-vec) (toffs i64-vec) (is-a64 bool) obj-vlists (sym-va xal-IntMap) (mm xal-StrSet) (mr xal-StrList) (chunks xal-StrList)) -> vec
   (if (null iobjs)
     (vec (if mr "" (bytes-concat (reverse (cons (xal-zeros 24) chunks)))) mm mr)
     (let* ((pair (car iobjs))
            (idx (car pair))
            (obj (cdr pair))
-           (cinfo (xal-obj-cinfo cva-map idx obj))
+           (cinfo (xal-obj-cinfo cva-vec idx obj))
            (btbin (xal-obj-btbl obj))
            (btlen (len btbin))
            (ebin (at obj 14))
@@ -1824,11 +1870,11 @@
            (mm1 (at r 0))
            (mr1 (at r 1))
            (ch1 (at r 2))
-           (bar-va (xal-obj-barrier-va obj idx toffs-map is-a64 obj-vlists))
+           (bar-va (xal-obj-barrier-va obj idx toffs is-a64 obj-vlists))
            (ch2 (if (or (null bar-va) mr1)
                   ch1
                   (cons (bytes-u64 bar-va) (cons (bytes-u64 0) (cons (bytes-u64 1) ch1))))))
-      (xal-build-btbl-slow-all (cdr iobjs) cva-map toffs-map is-a64 obj-vlists sym-va mm1 mr1 ch2))))
+      (xal-build-btbl-slow-all (cdr iobjs) cva-vec toffs is-a64 obj-vlists sym-va mm1 mr1 ch2))))
 
 ;; Entrypoint for slow-path BTBL construction resolving external symbol references and appending per-object barriers.
 (def xal-build-btbl-slow ((iobjs (list xal-IdxObjPair)) (cfg vec) (sym-va xal-IntMap) (mm xal-StrSet) (mr xal-StrList))
@@ -2035,8 +2081,8 @@
                        t)))))
     (if cont (xal-patch-worker-loop parent) nil)))
 
-;; Coordinator loop collecting parallel relocation patch results and draining workers cleanly on completion or error.
-(def xal-patch-pool-loop ((rem-jobs xal-VecList) (pending i64) (pmap (map i64 any)) first-err) !actors
+;; Coordinator loop collecting parallel relocation patch results into a flat `!vec` and draining workers cleanly on completion or error.
+(def xal-patch-pool-loop ((rem-jobs xal-VecList) (pending i64) (pmap !vec) first-err) !actors
   (if (fx<= pending 0)
     (values pmap first-err)
     (let* ((wrap (recv))
@@ -2044,7 +2090,7 @@
            (res (cdr wrap))
            (tag (at res 0))
            (key (at res 1))
-           (npmap (if (eq tag 'ok) (put pmap key (at res 2)) pmap))
+           ((npmap !vec) (if (eq tag 'ok) (vec-set pmap key (at res 2)) pmap))
            (nerr (if (and (eq tag 'err) (null first-err)) (at res 2) first-err)))
       (if (or (null rem-jobs) nerr)
         (progn
@@ -2054,14 +2100,14 @@
           (send wpid (car rem-jobs))
           (xal-patch-pool-loop (cdr rem-jobs) pending npmap nerr))))))
 
-;; Run relocation patch jobs sequentially when workers <= 1 or only one job exists.
-(def xal-patch-seq-loop ((jobs xal-VecList) (pmap (map i64 any)))
+;; Run relocation patch jobs sequentially into a flat `!vec` when workers <= 1 or only one job exists.
+(def xal-patch-seq-loop ((jobs xal-VecList) (pmap !vec))
   (if (null jobs)
     (values pmap nil)
     (let ((res (xal-exec-patch-job (car jobs))))
       (if (eq (at res 0) 'err)
         (values nil (at res 2))
-        (xal-patch-seq-loop (cdr jobs) (put pmap (at res 1) (at res 2)))))))
+        (xal-patch-seq-loop (cdr jobs) (vec-set pmap (at res 1) (at res 2)))))))
 
 ;; Spawn n actor workers for parallel relocation patching.
 (def xal-spawn-patch-workers ((parent pid) (n i64) (acc (list pid))) -> (list pid) !actors
@@ -2076,20 +2122,21 @@
     (xal-sum-patch-work (cdr jobs) (fx+ acc (at (car jobs) 9)))))
 
 ;; Execute relocation patch jobs sequentially for small links (<256 KiB reloc work) or across a work-stealing LPT actor pool.
-(def xal-run-patch-jobs ((jobs xal-VecList) (workers i64)) !actors
-  (cond
-    ((null jobs) (values (map) nil))
-    ((or (fx<= workers 1) (null (cdr jobs)) (fx< (xal-sum-patch-work jobs 0) 262144))
-     (xal-patch-seq-loop jobs (map)))
-    (t
-     (let* ((sorted (xal-sort-vdesc jobs 9))
-            (nw (xal-min2 workers (xal-list-len sorted)))
-            (pids (xal-spawn-patch-workers (self) nw nil)))
-       (bind (rem pend) (xal-dispatch-init pids sorted 0)
-         (xal-patch-pool-loop rem pend (map) nil))))))
+(def xal-run-patch-jobs ((jobs xal-VecList) (n-objs i64) (workers i64)) !actors
+  (let (((pm0 !vec) (vec-make (fxshl n-objs 3) nil)))
+    (cond
+      ((null jobs) (values pm0 nil))
+      ((or (fx<= workers 1) (null (cdr jobs)) (fx< (xal-sum-patch-work jobs 0) 262144))
+       (xal-patch-seq-loop jobs pm0))
+      (t
+       (let* ((sorted (xal-sort-vdesc jobs 9))
+              (nw (xal-min2 workers (xal-list-len sorted)))
+              (pids (xal-spawn-patch-workers (self) nw nil)))
+         (bind (rem pend) (xal-dispatch-init pids sorted 0)
+           (xal-patch-pool-loop rem pend pm0 nil)))))))
 
 ;;; Split huge .text (>= 32KB rel32 = 4096 relocs) into 4 parallel slices across workers!
-(def xal-build-patch-jobs ((iobjs (list xal-IdxObjPair)) (toffs-map xal-IdxIntMap) (gva-map xal-IdxIntMap) (mva-map xal-IdxIntMap) (cva-map xal-IdxIntMap) (vas-map xal-IdxStrMap) (workers i64) a64-cfg (acc xal-VecList)) -> xal-VecList
+(def xal-build-patch-jobs ((iobjs (list xal-IdxObjPair)) (toffs i64-vec) (gva-vec i64-vec) (mva-vec i64-vec) (cva-vec i64-vec) (vas-vec (vec str)) (workers i64) a64-cfg (acc xal-VecList)) -> xal-VecList
   (if (null iobjs)
     (reverse acc)
     (let* ((pair (car iobjs))
@@ -2101,17 +2148,17 @@
            (crlen (len cr))
            (work (fx+ trlen crlen)))
       (if (fx= work 0)
-        (xal-build-patch-jobs (cdr iobjs) toffs-map gva-map mva-map cva-map vas-map workers a64-cfg acc)
-        (let* ((bvas (vec (fx+ 4194304 (get toffs-map idx))
-                          (get gva-map idx)
-                          (get mva-map idx)
-                          (get cva-map idx)))
+        (xal-build-patch-jobs (cdr iobjs) toffs gva-vec mva-vec cva-vec vas-vec workers a64-cfg acc)
+        (let* ((bvas (vec (fx+ 4194304 (at toffs idx))
+                          (at gva-vec idx)
+                          (at mva-vec idx)
+                          (at cva-vec idx)))
                (tb (at obj 3))
                (cb (at obj 6))
-               (vbin (get vas-map idx))
+               (vbin (at vas-vec idx))
                (oid (at obj 0))
                (basek (fxshl idx 3))
-               (job-a64 (if a64-cfg (vec (get (at a64-cfg 0) idx) (at a64-cfg 1)) nil)))
+               (job-a64 (if a64-cfg (vec (at (at a64-cfg 0) idx) (at a64-cfg 1)) nil)))
           (if (and (fx> workers 1) (fx>= trlen 32768))
             (let* ((tlen (len tb))
                    (q1 (fxand (fxshr trlen 2) -8))
@@ -2132,40 +2179,40 @@
                        (j3 (vec 1 (fx+ basek 4) (sub tb o3 tlen) (sub tr q3 trlen) (vec o3 0 (fx- trlen q3)) nil bvas vbin oid (fx- trlen q3) job-a64))
                        (a1 (cons j3 (cons j2 (cons j1 (cons j0 acc)))))
                        (a2 (if (fx> crlen 0) (cons (vec 2 (fx+ basek 5) nil nil cb cr bvas vbin oid crlen job-a64) a1) a1)))
-                  (xal-build-patch-jobs (cdr iobjs) toffs-map gva-map mva-map cva-map vas-map workers a64-cfg a2))
+                  (xal-build-patch-jobs (cdr iobjs) toffs gva-vec mva-vec cva-vec vas-vec workers a64-cfg a2))
                 (let ((job (vec 0 basek tb tr cb cr bvas vbin oid work job-a64)))
-                  (xal-build-patch-jobs (cdr iobjs) toffs-map gva-map mva-map cva-map vas-map workers a64-cfg (cons job acc)))))
+                  (xal-build-patch-jobs (cdr iobjs) toffs gva-vec mva-vec cva-vec vas-vec workers a64-cfg (cons job acc)))))
             (let ((job (vec 0 basek tb tr cb cr bvas vbin oid work job-a64)))
-              (xal-build-patch-jobs (cdr iobjs) toffs-map gva-map mva-map cva-map vas-map workers a64-cfg (cons job acc)))))))))
+              (xal-build-patch-jobs (cdr iobjs) toffs gva-vec mva-vec cva-vec vas-vec workers a64-cfg (cons job acc)))))))))
 
 ;;; Final chunk assembly helpers (only ~250 whole-section chunks!)
 ;; Assemble aligned patched .text buffers (reassembling 4-way split slices) and AArch64 veneer islands in order.
-(def xal-emit-texts-patched ((iobjs (list xal-IdxObjPair)) (toffs-map xal-IdxIntMap) (cur-off i64) (pmap (map i64 any)) (is-a64 bool) obj-vlists (chunks xal-StrList))
+(def xal-emit-texts-patched ((iobjs (list xal-IdxObjPair)) (toffs i64-vec) (cur-off i64) (pmap vec) (is-a64 bool) obj-vlists (chunks xal-StrList))
   (if (null iobjs)
     (values cur-off chunks)
     (let* ((pair (car iobjs))
            (idx (car pair))
            (obj (cdr pair))
-           (obj-off (get toffs-map idx))
+           (obj-off (at toffs idx))
            (pad (fx- obj-off cur-off))
            (c0 (if (fx> pad 0) (cons (if is-a64 (xal-a64-nops pad) (xal-nops pad)) chunks) chunks))
            (basek (fxshl idx 3))
-           (s0 (get pmap (fx+ basek 1)))
+           (s0 (at pmap (fx+ basek 1)))
            (tlen (len (at obj 3)))
            (c1 (if s0
-                 (let ((s1 (get pmap (fx+ basek 2)))
-                       (s2 (get pmap (fx+ basek 3)))
-                       (s3 (get pmap (fx+ basek 4))))
+                 (let ((s1 (at pmap (fx+ basek 2)))
+                       (s2 (at pmap (fx+ basek 3)))
+                       (s3 (at pmap (fx+ basek 4))))
                    (cons s3 (cons s2 (cons s1 (cons s0 c0)))))
-                 (let* ((pr (get pmap basek))
+                 (let* ((pr (at pmap basek))
                         (tb (if pr (car pr) (at obj 3))))
                    (if (fx> tlen 0) (cons tb c0) c0))))
            (end-off (fx+ obj-off tlen))
-           (vlist (and is-a64 obj-vlists (get obj-vlists idx))))
+           (vlist (and is-a64 obj-vlists (at obj-vlists idx))))
       (if vlist
         (bind (toff-v c2) (xal-emit-a64-veneers vlist end-off c1)
-          (xal-emit-texts-patched (cdr iobjs) toffs-map toff-v pmap is-a64 obj-vlists c2))
-        (xal-emit-texts-patched (cdr iobjs) toffs-map end-off pmap is-a64 obj-vlists c1)))))
+          (xal-emit-texts-patched (cdr iobjs) toffs toff-v pmap is-a64 obj-vlists c2))
+        (xal-emit-texts-patched (cdr iobjs) toffs end-off pmap is-a64 obj-vlists c1)))))
 
 ;; Emit x86-64 relative CALL instructions for each unit init routine followed by leave/ret in xa_init_program.
 (def xal-emit-init-calls ((init-syms xal-StrList) (cur-off i64) (sym-va xal-IntMap) (chunks xal-StrList))
@@ -2221,15 +2268,15 @@
       (xal-emit-a64-veneers (cdr tvas) (fx+ cur-off 16) c1))))
 
 ;; Assemble 8-byte-aligned patched .cdata sections into the ELF data segment chunk list.
-(def xal-emit-cdatas-patched ((iobjs (list xal-IdxObjPair)) (cur-dlen i64) (pmap (map i64 any)) (chunks xal-StrList))
+(def xal-emit-cdatas-patched ((iobjs (list xal-IdxObjPair)) (cur-dlen i64) (pmap vec) (chunks xal-StrList))
   (if (null iobjs)
     (values cur-dlen chunks)
     (let* ((pair (car iobjs))
            (idx (car pair))
            (obj (cdr pair))
            (basek (fxshl idx 3))
-           (c-only (get pmap (fx+ basek 5)))
-           (pr (if c-only nil (get pmap basek)))
+           (c-only (at pmap (fx+ basek 5)))
+           (pr (if c-only nil (at pmap basek)))
            (cb
              (cond
                (c-only c-only)
@@ -2473,12 +2520,13 @@
      (xal-let-chain (values nil)
          ((bind-ok (is-a64 arch-err) (xal-detect-arch objs))
           (iobjs (xal-idx-list objs 0 nil))
+          (n-objs (xal-list-len objs))
           (fail-if (or (xal-check-dup-syms iobjs) (xal-verify-uniq-links iobjs) (xal-verify-abi-rels iobjs is-a64) (xal-verify-borrow-links iobjs)
                        (xal-verify-cap-links iobjs)))
-          ;; Pass 1: Layout .text and .data, build compact global sym_va HAMT
+          ;; Pass 1: Layout .text and .data, build compact global sym_va HAMT and flat index arrays
           (tlay (xal-p1-layout-text iobjs is-a64 veneer-thresh))
           (fail-if (at tlay 12))
-          (toffs-map (at tlay 0))
+          (toffs (at tlay 0))
           (init-syms (at tlay 1))
           (init-off (at tlay 2))
           (sym-va1 (at tlay 4))
@@ -2495,28 +2543,28 @@
           (datavaddr (fx+ 4194304 dataoff))
           (a64-cfg (if is-a64 (vec obj-vmaps veneer-thresh) nil))
           ;; 2a. Runtime cdata
-          (bind-ok (d1 sym-va2 cva-map1 err2) (xal-p1-cdata rt-iobjs 0 datavaddr sym-va1 (map)))
+          (bind-ok (d1 sym-va2 rt-cvas err2) (xal-p1-cdata-rt rt-iobjs 0 datavaddr sym-va1))
           ;; 2b. Contiguous user globals: GDATA then MDATA
           (d1a (fx+ d1 (xal-align-pad d1 8)))
           (const-start-va (fx+ datavaddr d1a))
           (sv2b (put (put sym-va2 "xa_user_globals_start" const-start-va)
                      "xa_const_globals_start" const-start-va))
-          (bind-ok (d2 sym-va3 gva-map err3) (xal-p1-gmdata-start iobjs #(4 8 "GDATA_DEF") d1a datavaddr sv2b))
+          (bind-ok (d2 sym-va3 gva-vec err3) (xal-p1-gmdata-start iobjs n-objs #(4 8 "GDATA_DEF") d1a datavaddr sv2b))
           (d2a (fx+ d2 (xal-align-pad d2 8)))
           (const-end-va (fx+ datavaddr d2a))
           (sv3b (put (put sym-va3 "xa_const_globals_end" const-end-va)
                      "xa_mut_globals_start" const-end-va))
-          (bind-ok (d3 sym-va4 mva-map err4) (xal-p1-gmdata-start iobjs #(5 9 "MDATA_DEF") d2a datavaddr sv3b))
+          (bind-ok (d3 sym-va4 mva-vec err4) (xal-p1-gmdata-start iobjs n-objs #(5 9 "MDATA_DEF") d2a datavaddr sv3b))
           (d3a (fx+ d3 (xal-align-pad d3 8)))
           (mut-end-va (fx+ datavaddr d3a))
           (sv4b (put (put sym-va4 "xa_mut_globals_end" mut-end-va)
                      "xa_user_globals_end" mut-end-va))
           ;; 2c. Non-runtime cdata
-          (bind-ok (d4 sym-va5 cva-map err5) (xal-p1-cdata nonrt-iobjs d3a datavaddr sv4b cva-map1))
+          (bind-ok (d4 sym-va5 cva-vec err5) (xal-p1-cdata nonrt-iobjs d3a datavaddr sv4b n-objs rt-cvas))
           ;; 2d. xa_exports_table + BTBL (single-pass direct builder!)
-          (bind (n-btbl has-bt-ext fast-bt-bytes) (xal-collect-btbl-fast iobjs cva-map toffs-map is-a64 obj-vlists))
+          (bind (n-btbl has-bt-ext fast-bt-bytes) (xal-collect-btbl-fast iobjs cva-vec toffs is-a64 obj-vlists))
           (has-btbl (fx> n-btbl 0))
-          (bind (n-exps dups has-ext fast-exp-bytes) (xal-collect-exps-fast iobjs cva-map has-btbl))
+          (bind (n-exps dups has-ext fast-exp-bytes) (xal-collect-exps-fast iobjs cva-vec has-btbl))
           (d4a (fx+ d4 (xal-align-pad d4 8)))
           (sv5b (put sym-va5 "xa_exports_table" (fx+ datavaddr d4a)))
           (exp-tbl-bytes (fx+ (fx* (fx+ n-exps 1) 24)
@@ -2533,28 +2581,28 @@
           (start-va (get sym-va0 "_start"))
           ;; 3. Validate _start, resolve external reloc syms (+ lazy xclo:*), finalize exports + BTBL
           (fail-when (null start-va) "Missing entry symbol '_start'")
-          (bind (vas-map0 mm1 mr1 miss-iobjs) (xal-resolve-all-objs iobjs sym-va0))
+          (bind (vas-vec0 mm1 mr1 miss-iobjs) (xal-resolve-all-objs iobjs n-objs sym-va0))
           (bind (mm1e0 mr1e0)
             (if has-ext
-              (xal-collect-ext-exp-all iobjs cva-map sym-va0 mm1 mr1)
+              (xal-collect-ext-exp-all iobjs cva-vec sym-va0 mm1 mr1)
               (values mm1 mr1)))
           (bind (mm1e mr1e)
             (if has-bt-ext
-              (xal-collect-ext-btbl-all iobjs cva-map sym-va0 mm1e0 mr1e0)
+              (xal-collect-ext-btbl-all iobjs cva-vec sym-va0 mm1e0 mr1e0)
               (values mm1e0 mr1e0)))
           (need-lazy (and (not (null mr1e)) (xal-has-xclo-sym mr1e)))
           (sym-va (if need-lazy
-                    (xal-resolve-lazy-xclo iobjs cva-map mm1e sym-va0)
+                    (xal-resolve-lazy-xclo iobjs cva-vec mm1e sym-va0)
                     sym-va0))
-          (bind (vas-map mm2 mr2)
+          (bind (vas-vec mm2 mr2)
             (if need-lazy
-              (xal-reresolve-missed-objs miss-iobjs sym-va vas-map0 (map) nil)
-              (values vas-map0 mm1 mr1)))
+              (xal-reresolve-missed-objs miss-iobjs sym-va vas-vec0 (map) nil)
+              (values vas-vec0 mm1 mr1)))
           (bind (mm3 mr3) (xal-check-sym-list init-syms sym-va mm2 mr2))
           (bind (pub-exp-bytes mm4a mr4a)
             (if fast-exp-bytes
               (values fast-exp-bytes mm3 mr3)
-              (xal-build-exps-slow iobjs (vec cva-map dups has-btbl) sym-va mm3 mr3)))
+              (xal-build-exps-slow iobjs (vec cva-vec dups has-btbl) sym-va mm3 mr3)))
           (bind (bt-bytes _mm4 mr4)
             (cond
               ((not has-btbl)
@@ -2562,15 +2610,15 @@
               (fast-bt-bytes
                (values fast-bt-bytes mm4a mr4a))
               (t
-               (xal-build-btbl-slow iobjs (vec cva-map toffs-map is-a64 obj-vlists) sym-va mm4a mr4a))))
+               (xal-build-btbl-slow iobjs (vec cva-vec toffs is-a64 obj-vlists) sym-va mm4a mr4a))))
           (fail-when mr4 (xal-format-missing (reverse mr4)))
           (elf-tables (cons pub-exp-bytes bt-bytes))
           ;; Pass 2: Multicore Parallel Relocation Patching (huge .text split 4-way!)
-          (pjobs (xal-build-patch-jobs iobjs toffs-map gva-map mva-map cva-map vas-map workers a64-cfg nil))
-          (bind-ok (pmap perr) (xal-run-patch-jobs pjobs workers)))
+          (pjobs (xal-build-patch-jobs iobjs toffs gva-vec mva-vec cva-vec vas-vec workers a64-cfg nil))
+          (bind-ok (pmap perr) (xal-run-patch-jobs pjobs n-objs workers)))
        (xal-link-emit-elf64
          (vec start-va codeend dataoff datavaddr datasz dmemsz
-              iobjs toffs-map pmap init-off init-syms sym-va
+              iobjs toffs pmap init-off init-syms sym-va
               rt-iobjs nonrt-iobjs elf-tables n-exps need-prof
               objs bss-size out-elf is-a64 obj-vlists init-vmap init-vlist veneer-thresh stage-info))))))
 

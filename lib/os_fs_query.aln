@@ -108,44 +108,63 @@
 
   ;; Build an opt-in inverted index over a SpaceState returning candidate obj_ids only.
   (def os-fs-query-build-index ((sp SpaceState)) -> QueryIndex
-    (let ((ids (os-fs-sort-i64 (map-keys (spacestate-entries sp)))))
-      (build-idx-loop ids sp (map) (map) (map) (map) nil 0)))
+    (build-idx-loop (map-keys (spacestate-entries sp)) sp (map) (map) (map) (map) nil 0))
+
+  ;; Prepend reversed prefix rev onto tail in O(1) stack.
+  (def- rev-append-i64 ((rev (list i64)) (tail (list i64))) -> (list i64)
+    (if (null rev) tail (rev-append-i64 (cdr rev) (cons (car rev) tail))))
+
+  ;; Two-pointer O(|a|+|b|) sorted union of strictly ascending i64 lists, deduplicating ties.
+  (def- merge-sorted-i64 ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+    (cond
+      ((null a) (rev-append-i64 acc b))
+      ((null b) (rev-append-i64 acc a))
+      (t
+       (let ((x (car a)) (y (car b)))
+         (cond
+           ((fx< x y) (merge-sorted-i64 (cdr a) b (cons x acc)))
+           ((fx> x y) (merge-sorted-i64 a (cdr b) (cons y acc)))
+           (t (merge-sorted-i64 (cdr a) (cdr b) (cons x acc))))))))
+
+  ;; Two-pointer O(|a|+|b|) sorted intersection of strictly ascending i64 lists.
+  (def- intersect-sorted-i64 ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+    (if (or (null a) (null b))
+      (reverse acc)
+      (let ((x (car a)) (y (car b)))
+        (cond
+          ((fx< x y) (intersect-sorted-i64 (cdr a) b acc))
+          ((fx> x y) (intersect-sorted-i64 a (cdr b) acc))
+          (t (intersect-sorted-i64 (cdr a) (cdr b) (cons x acc)))))))
+
+  ;; Collect sorted, deduplicated candidate obj_ids matching any set bit in masked tmask (bits 1..2048).
+  (def- type-mask-loop ((bty (map i64 (list i64))) (tmask i64) (bit i64) (acc (list i64))) -> (list i64)
+    (if (fx> bit 2048)
+      acc
+      (let ((p (if (not (fx= (fxand tmask bit) 0)) (get-or bty bit nil) nil)))
+        (type-mask-loop bty tmask (fx* bit 2)
+          (cond ((null p) acc) ((null acc) p) (t (merge-sorted-i64 acc p nil)))))))
+
+  ;; Resolve candidate obj_ids for type-mask (O(1) direct lookup for single-bit masks).
+  (def- type-mask-cands ((bty (map i64 (list i64))) (tmask i64)) -> (list i64)
+    (let ((tm (fxand tmask 4095)))
+      (cond
+        ((fx= tm 0) nil)
+        ((fx= (fxand tm (fx- tm 1)) 0) (get-or bty tm nil))
+        (t (type-mask-loop bty tm 1 nil)))))
 
   ;; Return sorted candidate obj_ids from QueryIndex matching spec (never authoritative).
-  ;; Postings built by os-fs-query-build-index are already ascending & deduplicated (O(1) tag fast path).
+  ;; Postings built by os-fs-query-build-index are already ascending & deduplicated (O(1) tag/single-type fast path).
   (def os-fs-query-candidates ((idx QueryIndex) (spec QuerySpec)) -> (list i64)
     (let* ((tag (queryspec-tag spec))
            (tmask (queryspec-type-mask spec))
-           (c0 (if (fx> (len tag) 0)
-                 (get-or (queryindex-by-tag idx) tag nil)
-                 (queryindex-all-ids idx))))
-      (if (fx<= tmask 0)
-        c0
-        (dedup-sorted-i64 (os-fs-sort-i64 (intersect-i64 c0 (type-mask-cands (queryindex-by-type idx) tmask 1 nil))) -1 nil))))
-
-  ;; Collect candidate obj_ids matching any set bit in type-mask from by-type postings.
-  (def- type-mask-cands ((bty (map i64 (list i64))) (tmask i64) (bit i64) (acc (list i64))) -> (list i64)
-    (if (fx> bit 2048) acc
-      (let ((p (get-or bty bit nil)))
-        (type-mask-cands bty tmask (fx* bit 2)
-          (if (and (not (fx= (fxand tmask bit) 0)) (not (null p))) (os-fs-union-i64 acc p) acc)))))
-
-  ;; Intersect two i64 candidate lists using a membership map.
-  (def- intersect-i64 ((a (list i64)) (b (list i64))) -> (list i64)
-    (let ((bm (list-to-set b (map)))) (filter-in-set a bm nil)))
-
-  ;; Build an i64 membership map from a list.
-  (def- list-to-set ((xs (list i64)) (acc (map i64 bool))) -> (map i64 bool)
-    (if (null xs) acc (list-to-set (cdr xs) (put acc (car xs) t))))
-
-  ;; Keep elements of xs that appear in membership map m.
-  (def- filter-in-set ((xs (list i64)) (m (map i64 bool)) (acc (list i64))) -> (list i64)
-    (if (null xs) (reverse acc) (filter-in-set (cdr xs) m (if (has m (car xs)) (cons (car xs) acc) acc))))
-
-  ;; Deduplicate and sort candidate obj_ids ascending.
-  (def- dedup-sorted-i64 ((xs (list i64)) (prev i64) (acc (list i64))) -> (list i64)
-    (cond ((null xs) (reverse acc)) ((fx= (car xs) prev) (dedup-sorted-i64 (cdr xs) prev acc))
-          (t (dedup-sorted-i64 (cdr xs) (car xs) (cons (car xs) acc)))))
+           (has-tag (fx> (len tag) 0))
+           (c0 (if has-tag (get-or (queryindex-by-tag idx) tag nil) (queryindex-all-ids idx))))
+      (cond
+        ((fx<= tmask 0) c0)
+        ((null c0) nil)
+        (t
+         (let ((tc (type-mask-cands (queryindex-by-type idx) tmask)))
+           (if (not has-tag) tc (intersect-sorted-i64 c0 tc nil)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Authoritative Filtering, Provenance Merge, Sorting & Pagination
@@ -463,7 +482,7 @@
                          (ents (if (null ents-opt) (spacestate-entries sp) ents-opt))
                          (cands (if (and live-p (not (null idx)) (query-index-valid-p idx sp space-id))
                                   (os-fs-query-candidates idx spec)
-                                  (os-fs-sort-i64 (map-keys ents))))
+                                  (map-keys ents)))
                          (fcs (spacestate-fences sp))
                          (rtag (acc/caprecord-req-tag cap))
                          (pcid (acc/caprecord-pinned-cid cap))

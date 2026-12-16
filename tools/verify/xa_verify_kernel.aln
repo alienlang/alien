@@ -404,7 +404,7 @@
           (xan-k-poly-lin-loop v (cdr cs) pmap (xan-poly-add acc term nil)))))))
 
 ;; Zero-trust kernel replayer verifying acyclic lin-def and mul-def polynomial substitutions against the CG bank.
-(def xan-k-poly-replay-defs (steps bank bank-n terms pmap)
+(def xan-k-poly-replay-defs (steps (bank &vec) bank-n terms pmap)
   (if (null steps)
     (cons t pmap)
     (let* ((st (car steps))
@@ -418,8 +418,8 @@
                    (not (numberp i1)) (not (numberp i2))
                    (< i1 0) (>= i1 bank-n) (< i2 0) (>= i2 bank-n))
              (cons nil nil)
-             (let* ((l1 (get bank i1))
-                    (l2 (get bank i2))
+             (let* ((l1 (at bank i1))
+                    (l2 (at bank i2))
                     (s (xan-lin-add l1 l2)))
                ;; l1 + l2 must be identically 0 <= 0 and coeff(l1, v) must be 1
                (if (and (= (car s) 0) (null (cdr s)) (= (xan-lin-coeff (cdr l1) v) 1))
@@ -446,7 +446,7 @@
         (t (cons nil nil))))))
 
 ;; Zero-trust kernel check proving v1 = v2 via replayed linear and multiplicative polynomial definitions.
-(def xan-k-check-poly-def-eq (bank bank-n terms v1 v2 def-steps)
+(def xan-k-check-poly-def-eq ((bank &vec) bank-n terms v1 v2 def-steps)
   (if (or (not (xan-term-is-int-p v1 terms)) (not (xan-term-is-int-p v2 terms))
           (not (xan-proper-list-p def-steps)))
     nil
@@ -643,14 +643,14 @@
         (t nil)))))
 
 ;; Kernel CG Bank Loader & Step Replayer
-;; Load initial linear inequality hypotheses into the kernel's 0-indexed CG proof bank.
-(def xan-k-load-bank (hyps idx bank)
+;; Load initial linear inequality hypotheses into the kernel's 0-indexed flat `!vec` CG proof bank.
+(def xan-k-load-bank (hyps (idx i64) (bank !vec)) -> !vec
   (if (null hyps)
-    (cons idx bank)
-    (xan-k-load-bank (cdr hyps) (fx+ idx 1) (put bank idx (car hyps)))))
+    bank
+    (xan-k-load-bank (cdr hyps) (fx+ idx 1) (vec-set bank idx (car hyps)))))
 
 ;; Kernel check computing a strictly positive-weight Farkas linear combination of existing bank inequalities.
-(def xan-k-eval-comb (wlist bank bank-n acc)
+(def xan-k-eval-comb (wlist (bank &vec) bank-n acc)
   (cond
     ((null wlist) (cons t acc))
     ((not (pairp wlist)) (cons nil nil))
@@ -660,7 +660,7 @@
                      (>= (car p) 0) (< (car p) bank-n)
                      (> (cdr p) 0)))
          (cons nil nil)
-         (let ((scaled (xan-lin-scale (get bank (car p)) (cdr p))))
+         (let ((scaled (xan-lin-scale (at bank (car p)) (cdr p))))
            (xan-k-eval-comb (cdr wlist) bank bank-n (xan-lin-add acc scaled))))))))
 
 ;; Check if inequality is strictly single-variable s*x_v + k <= 0 with s in {1, -1}
@@ -674,7 +674,7 @@
       nil)))
 
 ;; Kernel McCormick step: re-derive the bilinear envelope for mv = va*vb from two unit bounds in the bank (nil rejects).
-(def xan-k-cg-mccormick (st bank bank-n terms)
+(def xan-k-cg-mccormick (st (bank &vec) bank-n terms)
   (let ((mv (nth 1 st))
         (i1 (nth 2 st))
         (i2 (nth 3 st)))
@@ -688,8 +688,8 @@
                  (vb (at td 2)))
             (if (not (and (xan-term-is-int-p va terms) (xan-term-is-int-p vb terms)))
               nil
-              (let ((b1 (xan-k-extract-unit-bound (get bank i1) va))
-                    (b2 (xan-k-extract-unit-bound (get bank i2) vb)))
+              (let ((b1 (xan-k-extract-unit-bound (at bank i1) va))
+                    (b2 (xan-k-extract-unit-bound (at bank i2) vb)))
                 (if (or (null b1) (null b2))
                   nil
                   ;; (-s1*s2)*mv + (-s1*k2)*va + (-s2*k1)*vb + (-k1*k2) <= 0
@@ -701,7 +701,7 @@
                     (xan-lin-add l2 (xan-lin-var-c vb (- 0 (* s2 k1))))))))))))))
 
 ;; Kernel mul-const step: (mul-const mvar which-arg idx-le idx-ge side) pins one factor to c by two opposite unit bounds.
-(def xan-k-cg-mul-const (st bank bank-n terms)
+(def xan-k-cg-mul-const (st (bank &vec) bank-n terms)
   (let ((mv (nth 1 st))
         (wa (nth 2 st))
         (i1 (nth 3 st))
@@ -721,8 +721,8 @@
               nil
               (let* ((vc (if (= wa 0) va vb))
                      (vo (if (= wa 0) vb va))
-                     (b1 (xan-k-extract-unit-bound (get bank i1) vc))
-                     (b2 (xan-k-extract-unit-bound (get bank i2) vc)))
+                     (b1 (xan-k-extract-unit-bound (at bank i1) vc))
+                     (b2 (xan-k-extract-unit-bound (at bank i2) vc)))
                 (if (and (not (null b1)) (not (null b2))
                          (= (car b1) 1) (= (car b2) -1) (= (+ (cdr b1) (cdr b2)) 0))
                   (let* ((c (cdr b2))
@@ -791,7 +791,7 @@
                    (xan-lin-add (xan-lin-var-c rv -1) (xan-lin-const (+ d 1))))))))))))
 
 ;; Kernel fdiv-var step: (fdiv-var qv rv pv idx-sign which) floor division by a sign-bounded variable divisor.
-(def xan-k-cg-fdiv-var (st bank bank-n terms)
+(def xan-k-cg-fdiv-var (st (bank &vec) bank-n terms)
   (let ((qv (nth 1 st))
         (rv (nth 2 st))
         (pv (nth 3 st))
@@ -812,7 +812,7 @@
           nil
           (let* ((va (at tq 1))
                  (vd (at tq 2))
-                 (sb (xan-k-extract-unit-bound (get bank isign) vd))
+                 (sb (xan-k-extract-unit-bound (at bank isign) vd))
                  (is-pos (and (not (null sb)) (= (car sb) -1) (>= (cdr sb) 1)))
                  (is-neg (and (not (null sb)) (= (car sb) 1) (>= (cdr sb) 1))))
             (cond
@@ -825,7 +825,7 @@
                    (xan-lin-lt vd rv))))))))))
 
 ;; Kernel poly-eq / teq-le steps: an equality v1 = v2 justified by polynomial definitions or a term-equality proof.
-(def xan-k-cg-eq-step (st tag bank bank-n hyps-le hyps-teq terms depth)
+(def xan-k-cg-eq-step (st tag (bank &vec) bank-n hyps-le hyps-teq terms depth)
   (let ((v1 (nth 1 st))
         (v2 (nth 2 st))
         (pf (nth 3 st))
@@ -842,7 +842,7 @@
       nil)))
 
 ;; Derive the linear fact of one certificate step against the current bank, or nil when the kernel rejects it.
-(def xan-k-cg-step (st bank bank-n hyps-le hyps-teq terms depth)
+(def xan-k-cg-step (st (bank &vec) bank-n hyps-le hyps-teq terms depth)
   (let ((tag (if (and (pairp st) (xan-proper-list-p st)) (car st) nil))
         (n (if (and (pairp st) (xan-proper-list-p st)) (xan-proper-list-len st) 0)))
     (cond
@@ -854,7 +854,7 @@
              (d (nth 2 st)))
          (if (not (and (numberp idx) (numberp d) (>= idx 0) (< idx bank-n) (> d 0)))
            nil
-           (xan-lin-cg-div (get bank idx) d))))
+           (xan-lin-cg-div (at bank idx) d))))
       ((and (eq tag 'mccormick) (fx= n 4)) (xan-k-cg-mccormick st bank bank-n terms))
       ((and (eq tag 'mul-const) (fx= n 6)) (xan-k-cg-mul-const st bank bank-n terms))
       ((and (eq tag 'mul-sq) (fx= n 2)) (xan-k-cg-mul-sq st terms))
@@ -865,16 +865,16 @@
        (xan-k-cg-eq-step st tag bank bank-n hyps-le hyps-teq terms depth))
       (t nil))))
 
-;; Zero-trust kernel step replayer verifying comb, div, mccormick, mul-const, mul-sq, fdiv/fmod, poly-eq, and teq-le deductions.
-(def xan-k-replay-cg (steps bank bank-n hyps-le hyps-teq terms depth)
+;; Zero-trust kernel step replayer verifying CG deductions in place on a flat `!vec` bank and checking `cidx`.
+(def xan-k-replay-cg (steps (bank !vec) (bank-n i64) hyps-le hyps-teq terms depth cidx) -> bool
   (cond
-    ((null steps) (cons t (cons bank-n bank)))
-    ((not (pairp steps)) (cons nil nil))
+    ((null steps) (and (>= cidx 0) (< cidx bank-n) (xan-lin-is-contra-p (at bank cidx))))
+    ((not (pairp steps)) nil)
     (t
      (let ((res (xan-k-cg-step (car steps) bank bank-n hyps-le hyps-teq terms depth)))
        (if (null res)
-         (cons nil nil)
-         (xan-k-replay-cg (cdr steps) (put bank bank-n res) (fx+ bank-n 1) hyps-le hyps-teq terms depth))))))
+         nil
+         (xan-k-replay-cg (cdr steps) (vec-set bank bank-n res) (fx+ bank-n 1) hyps-le hyps-teq terms depth cidx))))))
 
 ;; Index the immutable hypothesis list directly for the sparse, no-derivation proof path.
 (def- xan-k-hyp-at ((hyps (list any)) (idx i64)) -> any
@@ -916,10 +916,13 @@
                      (let ((r (xan-k-comb-hyps weights hyps-le cidx (xan-lin-const 0))))
                        (and (car r) (xan-lin-is-contra-p (cdr r)))))))
              (t
-              (let* ((loaded (xan-k-load-bank hyps-le 0 (map)))
-                     (rr (xan-k-replay-cg steps (cdr loaded) (car loaded) hyps-le hyps-teq terms depth)))
-                (and (car rr) (< cidx (car (cdr rr)))
-                     (xan-lin-is-contra-p (get (cdr (cdr rr)) cidx))))))))
+              (let* ((nh (xan-proper-list-len hyps-le))
+                     (ns (xan-proper-list-len steps))
+                     (tot (fx+ nh ns)))
+                (if (>= cidx tot)
+                  nil
+                  (let (((b0 !vec) (xan-k-load-bank hyps-le 0 (vec-make tot nil))))
+                    (xan-k-replay-cg steps b0 nh hyps-le hyps-teq terms depth cidx))))))))
         ((and (eq tag 'split) (fx= (xan-proper-list-len cert) 5))
          (let ((lexpr (nth 1 cert))
                (k (nth 2 cert))
@@ -954,46 +957,68 @@
 ;;; Every certificate produced by xan-s-refute is ALWAYS independently checked
 ;;; by xan-k-check-refutation in xan-prove-vc before acceptance.
 
-;; --- 4a. Certifying Congruence Closure (Proof-Forest BFS) ---
+;; --- 4a. Certifying Congruence Closure (Proof-Forest BFS on Dense Pvec + !u8-vec) ---
 
-;; Append a directed equality-proof edge to one node's adjacency list in the CC proof graph.
-(def xan-s-adj-add-one (adj a b pf)
-  (put adj a (cons (cons b pf) (get adj a))))
+;; Push `n` `nil` slots onto persistent vector `pv` for dense adjacency initialization or growth.
+(def- xan-s-pvec-fill-nil ((n i64) (pv (pvec any))) -> (pvec any)
+  (if (fx<= n 0) pv (xan-s-pvec-fill-nil (fx- n 1) (pvec-push pv nil))))
+
+;; Construct an empty dense CC proof graph with capacity `cap` (materializing its `pvec` on first edge).
+(def- xan-s-adj-empty ((cap i64)) -> vec
+  (vec cap nil nil))
+
+;; Read the incident equality-proof edge list of node `u` in `adj` (nil when absent or empty).
+(def- xan-s-adj-edges ((adj vec) (u i64)) -> list
+  (let ((pv (at adj 2)))
+    (if (or (null pv) (fx< u 0) (fx>= u (at adj 0))) nil (pvec-ref pv u))))
+
+;; Append a directed equality-proof edge to one node's adjacency list in the dense CC proof graph.
+(def xan-s-adj-add-one ((adj vec) (a i64) (b i64) pf) -> vec
+  (let* ((cap0 (at adj 0))
+         (cap (if (fx>= a cap0) (fx+ a 1) cap0))
+         (pv0 (at adj 2))
+         (pv1 (cond
+                ((null pv0) (xan-s-pvec-fill-nil cap (pvec-empty)))
+                ((fx> cap cap0) (xan-s-pvec-fill-nil (fx- cap cap0) pv0))
+                (t pv0)))
+         (old (pvec-ref pv1 a))
+         (act (if (null old) (cons a (at adj 1)) (at adj 1))))
+    (vec cap act (pvec-set pv1 a (cons (cons b pf) old)))))
 
 ;; Insert a bidirectional equality proof edge (forward and sym) into the CC proof graph.
-(def xan-s-adj-add (adj a b pf)
+(def xan-s-adj-add ((adj vec) (a i64) (b i64) pf) -> vec
   (if (fx= a b)
     adj
     (xan-s-adj-add-one (xan-s-adj-add-one adj a b pf) b a (list 'sym pf))))
 
 ;; Seed the congruence-closure proof graph with all path term-equality hypotheses.
-(def xan-s-cc-init-hyps (hyps-teq adj)
+(def xan-s-cc-init-hyps (hyps-teq (adj vec)) -> vec
   (if (null hyps-teq)
     adj
     (let ((p (car hyps-teq)))
       (xan-s-cc-init-hyps (cdr hyps-teq) (xan-s-adj-add adj (car p) (cdr p) (list 'hyp))))))
 
-;; O(1) amortized two-stack BFS shortest path from src to dst in adj -> proof or nil
-(def xan-s-cc-bfs-step (edges (cur i64) pf qfront qback (dst i64) adj (visited xan-IntUSet))
+;; O(1) amortized two-stack BFS shortest path from src to dst in dense `pv` with flat `!u8-vec` visited -> proof or nil.
+(def xan-s-cc-bfs-step (edges (cur i64) pf qfront qback (dst i64) pv (visited !u8-vec))
   (cond
     ((not (null edges))
      (let* ((e (car edges))
             (nxt (car e))
             (epf (cdr e)))
-       (if (has visited nxt)
-         (xan-s-cc-bfs-step (cdr edges) cur pf qfront qback dst adj visited)
+       (if (fx= (u8-vec-ref visited nxt) 1)
+         (xan-s-cc-bfs-step (cdr edges) cur pf qfront qback dst pv visited)
          (let ((npf (if (eq (car pf) 'refl) epf (list 'trans cur pf epf))))
            (if (fx= nxt dst)
              npf
              (xan-s-cc-bfs-step (cdr edges) cur pf qfront (cons (cons nxt npf) qback)
-                                dst adj (put visited nxt t)))))))
+                                dst pv (u8-vec-set visited nxt 1)))))))
     ((not (null qfront))
      (let* ((item (car qfront))
             (ncur (car item))
             (npf (cdr item)))
        (if (fx= ncur dst)
          npf
-         (xan-s-cc-bfs-step (get adj ncur) ncur npf (cdr qfront) qback dst adj visited))))
+         (xan-s-cc-bfs-step (pvec-ref pv ncur) ncur npf (cdr qfront) qback dst pv visited))))
     ((not (null qback))
      (let* ((nf (reverse qback))
             (item (car nf))
@@ -1001,17 +1026,18 @@
             (npf (cdr item)))
        (if (fx= ncur dst)
          npf
-         (xan-s-cc-bfs-step (get adj ncur) ncur npf (cdr nf) nil dst adj visited))))
+         (xan-s-cc-bfs-step (pvec-ref pv ncur) ncur npf (cdr nf) nil dst pv visited))))
     (t nil)))
 
 ;; Query the CC proof graph for a shortest certified term-equality proof between two term IDs.
-(def xan-s-cc-find-proof (adj src dst)
+(def xan-s-cc-find-proof ((adj vec) (src i64) (dst i64))
   (cond
     ((fx= src dst) (list 'refl src))
-    ((or (fx= (len adj) 0) (null (get adj src)) (null (get adj dst))) nil)
+    ((or (null (at adj 1)) (null (xan-s-adj-edges adj src)) (null (xan-s-adj-edges adj dst))) nil)
     (t
-     (let (((v0 xan-IntUSet) (put (map) src t)))
-       (xan-s-cc-bfs-step (get adj src) src (list 'refl src) nil nil dst adj v0)))))
+     (let* ((pv (at adj 2))
+            ((v0 !u8-vec) (u8-vec-set (u8-vec-make (at adj 0) 0) src 1)))
+       (xan-s-cc-bfs-step (pvec-ref pv src) src (list 'refl src) nil nil dst pv v0)))))
 
 ;; Add struct-proj edges directly from terms table
 (def xan-s-cc-add-struct-projs (tids terms adj)
@@ -1140,58 +1166,120 @@
         (list 'teq-contra (car p) (cdr p) pf)
         (xan-s-cc-check-tne (cdr hyps-tne) adj)))))
 
-;; Search for a CC equality proof between one term and any later semantically disjoint term.
-(def xan-s-cc-check-disjoint-inner (id1 rest terms adj)
-  (if (null rest)
+;; Classify a term ID into its exact disjointness bucket (`0`=ctor, `1`=bool-lit, `2`=str lit, `3`=sym lit) or nil.
+(def- xan-s-disjoint-tag (id terms)
+  (if (not (has terms id))
     nil
-    (let ((id2 (car rest)))
-      (if (xan-terms-disjoint-p id1 id2 terms)
-        (let ((pf (xan-s-cc-find-proof adj id1 id2)))
-          (if (not (null pf))
-            (list 'ctor-disjoint id1 id2 pf)
-            (xan-s-cc-check-disjoint-inner id1 (cdr rest) terms adj)))
-        (xan-s-cc-check-disjoint-inner id1 (cdr rest) terms adj)))))
+    (let ((d (get terms id)))
+      (if (not (eq (at d 0) 'app))
+        nil
+        (let ((op (at d 1)))
+          (if (not (pairp op))
+            nil
+            (let ((hd (car op)))
+              (cond
+                ((eq hd 'ctor) (cons 0 (cdr op)))
+                ((eq hd 'bool-lit) (cons 1 (cdr op)))
+                ((eq hd 'lit)
+                 (let ((k (at d 3)))
+                   (cond
+                     ((eq k 'str) (cons 2 (cdr op)))
+                     ((eq k 'sym) (cons 3 (cdr op)))
+                     (t nil))))
+                (t nil)))))))))
 
-;; Check all pairs in a term list for disjoint-constructor/constant conflicts connected in the congruence graph.
-(def xan-s-cc-check-disjoint-list (tids terms adj)
-  (if (or (null tids) (null (cdr tids)))
-    nil
-    (let ((r (xan-s-cc-check-disjoint-inner (car tids) (cdr tids) terms adj)))
-      (if (not (null r)) r (xan-s-cc-check-disjoint-list (cdr tids) terms adj)))))
+;; Record node `u` into the 4-bucket component summary `seen`; returns `(conflict-id . seen2)` (`-1` if no conflict).
+(def- xan-s-disjoint-record ((u i64) terms (seen vec)) -> (pair i64 vec)
+  (let ((tg (xan-s-disjoint-tag u terms)))
+    (if (null tg)
+      (cons -1 seen)
+      (let* ((k (car tg))
+             (val (cdr tg))
+             (hit (at seen k)))
+        (cond
+          ((null hit) (cons -1 (vec-set seen k (cons u val))))
+          ((if (fx<= k 1) (not (eq (cdr hit) val)) (not (equal (cdr hit) val)))
+           (cons (car hit) seen))
+          (t (cons -1 seen)))))))
 
-;; Scan all term pairs for a CC equality between distinct constructors/literals, emitting 'ctor-disjoint.
-(def xan-s-cc-check-disjoint (tids terms adj)
-  (if (fx= (len adj) 0)
-    nil
-    (xan-s-cc-check-disjoint-list (map-keys adj) terms adj)))
+;; Single-pass O(V+E) spanning-forest BFS detecting any semantically disjoint pair within a connected CC component.
+(def- xan-s-cc-disjoint-forest (nodes edges qf qb seen terms pv (visited !u8-vec))
+  (cond
+    ((not (null edges))
+     (let ((nxt (car (car edges))))
+       (if (fx= (u8-vec-ref visited nxt) 1)
+         (xan-s-cc-disjoint-forest nodes (cdr edges) qf qb seen terms pv visited)
+         (let ((rec (xan-s-disjoint-record nxt terms seen)))
+           (if (fx>= (car rec) 0)
+             (cons (car rec) nxt)
+             (xan-s-cc-disjoint-forest nodes (cdr edges) qf (cons nxt qb) (cdr rec) terms pv
+               (u8-vec-set visited nxt 1)))))))
+    ((not (null qf))
+     (xan-s-cc-disjoint-forest nodes (pvec-ref pv (car qf)) (cdr qf) qb seen terms pv visited))
+    ((not (null qb))
+     (let ((nf (reverse qb)))
+       (xan-s-cc-disjoint-forest nodes (pvec-ref pv (car nf)) (cdr nf) nil seen terms pv visited)))
+    ((not (null nodes))
+     (let ((r (car nodes)))
+       (if (fx= (u8-vec-ref visited r) 1)
+         (xan-s-cc-disjoint-forest (cdr nodes) nil nil nil nil terms pv visited)
+         (let ((tg (xan-s-disjoint-tag r terms)))
+           (if (null tg)
+             (xan-s-cc-disjoint-forest (cdr nodes) nil nil nil nil terms pv visited)
+             (let ((s0 (vec-set (vec-make 4 nil) (car tg) (cons r (cdr tg)))))
+               (xan-s-cc-disjoint-forest (cdr nodes) (pvec-ref pv r) nil nil s0 terms pv
+                 (u8-vec-set visited r 1))))))))
+    (t nil)))
 
-;; Collect connected int pairs from CC to bridge into LIA
-(def xan-s-cc-collect-int-eqs-inner (id1 rest terms adj acc)
-  (if (null rest)
-    acc
-    (let ((id2 (car rest)))
-      (if (xan-term-is-int-p id2 terms)
-        (let ((pf (xan-s-cc-find-proof adj id1 id2)))
-          (if (not (null pf))
-            (xan-s-cc-collect-int-eqs-inner id1 (cdr rest) terms adj (cons (vec id1 id2 pf) acc))
-            (xan-s-cc-collect-int-eqs-inner id1 (cdr rest) terms adj acc)))
-        (xan-s-cc-collect-int-eqs-inner id1 (cdr rest) terms adj acc)))))
+;; Scan all connected CC components in O(V+E) for distinct constructors/literals, emitting 'ctor-disjoint on first conflict.
+(def xan-s-cc-check-disjoint (tids terms (adj vec))
+  (let ((act (at adj 1)))
+    (if (null act)
+      nil
+      (let ((hit (xan-s-cc-disjoint-forest act nil nil nil nil terms (at adj 2) (u8-vec-make (at adj 0) 0))))
+        (if (null hit)
+          nil
+          (let ((pf (xan-s-cc-find-proof adj (car hit) (cdr hit))))
+            (if (null pf) nil (list 'ctor-disjoint (car hit) (cdr hit) pf))))))))
 
-;; Collect integer-typed term pairs made equal by congruence closure for Nelson-Oppen propagation into the LIA solver.
-(def xan-s-cc-collect-int-eqs-list (tids terms adj acc)
-  (if (or (null tids) (null (cdr tids)))
-    acc
-    (let ((id1 (car tids)))
-      (if (xan-term-is-int-p id1 terms)
-        (xan-s-cc-collect-int-eqs-list (cdr tids) terms adj
-          (xan-s-cc-collect-int-eqs-inner id1 (cdr tids) terms adj acc))
-        (xan-s-cc-collect-int-eqs-list (cdr tids) terms adj acc)))))
+;; Single-pass O(V+E) spanning-forest BFS emitting spanning-star CC equalities between integer terms per component.
+(def- xan-s-cc-int-eqs-forest (nodes (root i64) edges (cur i64) pf qf qb terms pv (visited !u8-vec) acc)
+  (cond
+    ((not (null edges))
+     (let* ((e (car edges))
+            (nxt (car e))
+            (epf (cdr e)))
+       (if (fx= (u8-vec-ref visited nxt) 1)
+         (xan-s-cc-int-eqs-forest nodes root (cdr edges) cur pf qf qb terms pv visited acc)
+         (let* ((npf (if (eq (car pf) 'refl) epf (list 'trans cur pf epf)))
+                (nacc (if (xan-term-is-int-p nxt terms) (cons (vec root nxt npf) acc) acc)))
+           (xan-s-cc-int-eqs-forest nodes root (cdr edges) cur pf qf (cons (cons nxt npf) qb)
+             terms pv (u8-vec-set visited nxt 1) nacc)))))
+    ((not (null qf))
+     (let* ((it (car qf))
+            (ncur (car it))
+            (npf (cdr it)))
+       (xan-s-cc-int-eqs-forest nodes root (pvec-ref pv ncur) ncur npf (cdr qf) qb terms pv visited acc)))
+    ((not (null qb))
+     (let* ((nf (reverse qb))
+            (it (car nf))
+            (ncur (car it))
+            (npf (cdr it)))
+       (xan-s-cc-int-eqs-forest nodes root (pvec-ref pv ncur) ncur npf (cdr nf) nil terms pv visited acc)))
+    ((not (null nodes))
+     (let ((r (car nodes)))
+       (if (or (fx= (u8-vec-ref visited r) 1) (not (xan-term-is-int-p r terms)))
+         (xan-s-cc-int-eqs-forest (cdr nodes) root nil cur pf nil nil terms pv visited acc)
+         (xan-s-cc-int-eqs-forest (cdr nodes) r (pvec-ref pv r) r (list 'refl r) nil nil terms pv
+           (u8-vec-set visited r 1) acc))))
+    (t acc)))
 
-;; Harvest all CC-proved equalities between integer-typed terms to bridge into the LIA solver.
-(def xan-s-cc-collect-int-eqs (tids terms adj acc)
-  (if (fx= (len adj) 0)
-    acc
-    (xan-s-cc-collect-int-eqs-list (map-keys adj) terms adj acc)))
+;; Harvest CC-proved spanning-star equalities between integer-typed terms in O(V+E) to bridge into the LIA solver.
+(def xan-s-cc-collect-int-eqs (tids terms (adj vec) acc)
+  (let ((act (at adj 1)))
+    (if (null act)
+      acc
+      (xan-s-cc-int-eqs-forest act 0 nil 0 nil nil nil terms (at adj 2) (u8-vec-make (at adj 0) 0) acc))))
 
 ;; --- 4b. Certifying CG / Fourier-Motzkin / McCormick / Fdiv / Poly / B&B LIA Solver ---
 
@@ -1766,12 +1854,16 @@
         (vec (car uv) (cdr uv) it1 it2)
         (xan-s-find-unit-eq (cdr eqs) nl-vars)))))
 
+;; Return true when dense term ID `v` is flagged as participating in a nonlinear term inside `nlv`.
+(def- xan-s-nl-var-p ((v i64) (nlv u8-vec)) -> bool
+  (and (fx>= v 0) (fx< v (u8-vec-len nlv)) (fx= (u8-vec-ref nlv v) 1)))
+
 ;; Select the largest-ID non-NL variable with coefficient +/-1 for Gaussian unit-equality elimination.
-(def xan-s-pick-unit-var (cs nl-vars best)
+(def xan-s-pick-unit-var (cs (nl-vars u8-vec) best)
   (if (null cs)
     best
     (let ((p (car cs)))
-      (if (and (or (= (cdr p) 1) (= (cdr p) -1)) (not (has nl-vars (car p))))
+      (if (and (or (= (cdr p) 1) (= (cdr p) -1)) (not (xan-s-nl-var-p (car p) nl-vars)))
         (if (or (null best) (fx> (car p) (car best)))
           (xan-s-pick-unit-var (cdr cs) nl-vars p)
           (xan-s-pick-unit-var (cdr cs) nl-vars best))
@@ -2072,9 +2164,13 @@
              ;; Integer gap! ilo > ihi; split at k = ihi (v <= ihi vs v >= ihi + 1)
              (cons 'gap (cons v ihi)))))))))
 
-;; Single-pass classification of nonlinear terms:
+;; Mark term ID `i` in a dense `!u8-vec` membership bitmap if `i` lies in bounds.
+(def- xan-s-u8-mark ((v !u8-vec) (i i64)) -> !u8-vec
+  (if (and (fx>= i 0) (fx< i (u8-vec-len v))) (u8-vec-set v i 1) v))
+
+;; Single-pass classification of nonlinear terms using a dense `!u8-vec` bitmap for `nl-vars`:
 ;; (vec static-nl-tids dyn-nl-tids has-mul nl-vars)
-(def xan-s-classify-nl-loop ((tids xan-IntList) (terms (map i64 any)) (snl xan-IntList) (dnl xan-IntList) (has-mul bool) (nlv xan-IntUSet)) -> (vec any)
+(def xan-s-classify-nl-loop ((tids xan-IntList) (terms (map i64 any)) (snl xan-IntList) (dnl xan-IntList) (has-mul bool) (nlv !u8-vec)) -> (vec any)
   (if (null tids)
     (vec (reverse snl) (reverse dnl) has-mul nlv)
     (let* ((tid (car tids))
@@ -2085,19 +2181,19 @@
          (let* ((a (at td 1))
                 (b (at td 2))
                 (snl1 (if (fx= a b) (cons tid snl) snl))
-                ((m1 xan-IntUSet) (put nlv tid t))
-                ((m2 xan-IntUSet) (put m1 a t))
-                ((m3 xan-IntUSet) (put m2 b t)))
+                ((m1 !u8-vec) (xan-s-u8-mark nlv tid))
+                ((m2 !u8-vec) (xan-s-u8-mark m1 a))
+                ((m3 !u8-vec) (xan-s-u8-mark m2 b)))
            (xan-s-classify-nl-loop (cdr tids) terms snl1 (cons tid dnl) t m3)))
         ((eq tag 'fdiv)
-         (let* (((m1 xan-IntUSet) (put nlv tid t))
-                ((m2 xan-IntUSet) (put m1 (at td 1) t))
-                ((m3 xan-IntUSet) (put m2 (at td 2) t)))
+         (let* (((m1 !u8-vec) (xan-s-u8-mark nlv tid))
+                ((m2 !u8-vec) (xan-s-u8-mark m1 (at td 1)))
+                ((m3 !u8-vec) (xan-s-u8-mark m2 (at td 2))))
            (xan-s-classify-nl-loop (cdr tids) terms snl (cons tid dnl) has-mul m3)))
         ((eq tag 'fmod)
-         (let* (((m1 xan-IntUSet) (put nlv tid t))
-                ((m2 xan-IntUSet) (put m1 (at td 1) t))
-                ((m3 xan-IntUSet) (put m2 (at td 2) t)))
+         (let* (((m1 !u8-vec) (xan-s-u8-mark nlv tid))
+                ((m2 !u8-vec) (xan-s-u8-mark m1 (at td 1)))
+                ((m3 !u8-vec) (xan-s-u8-mark m2 (at td 2))))
            (xan-s-classify-nl-loop (cdr tids) terms snl dnl has-mul m3)))
         ((or (eq tag 'fdiv-c) (eq tag 'fmod-c))
          (xan-s-classify-nl-loop (cdr tids) terms (cons tid snl) dnl has-mul nlv))
@@ -2105,8 +2201,8 @@
          (xan-s-classify-nl-loop (cdr tids) terms snl dnl has-mul nlv))))))
 
 ;; Scan all term IDs to classify nonlinear subterms (squares, products, divisions) for nonlinear bound-tightening lemmas.
-(def xan-s-classify-nl (all-tids terms)
-  (xan-s-classify-nl-loop all-tids terms nil nil nil (map)))
+(def xan-s-classify-nl (all-tids terms (next-id i64))
+  (xan-s-classify-nl-loop all-tids terms nil nil nil (u8-vec-make (if (fx> next-id 0) next-id 1) 0)))
 
 ;; Certifying single-pass interval bound propagation for nonlinear terms:
 ;; Given active inequalities and current single-var bounds (lom/him), derive tighter
@@ -2395,10 +2491,10 @@
         (xan-s-add-adj-ints (cdr ks) terms m)))))
 
 ;; Collect the minimal set of integer term IDs shared across congruence buckets, disequalities, and EUF edges to avoid wasteful Nelson-Oppen probing.
-(def xan-s-cc-relevant-ints ((buckets (list xan-IntList)) (hyps-tne (list (pair i64 i64))) (adj (map i64 any)) (terms (map i64 any))) -> xan-IntList
+(def xan-s-cc-relevant-ints ((buckets (list xan-IntList)) (hyps-tne (list (pair i64 i64))) (adj vec) (terms (map i64 any))) -> xan-IntList
   (let* (((m0 xan-IntUSet) (xan-s-add-buckets-int-args buckets terms (map)))
          ((m1 xan-IntUSet) (xan-s-add-tne-ints hyps-tne terms m0))
-         ((m2 xan-IntUSet) (if (fx= (len adj) 0) m1 (xan-s-add-adj-ints (map-keys adj) terms m1))))
+         ((m2 xan-IntUSet) (if (null (at adj 1)) m1 (xan-s-add-adj-ints (at adj 1) terms m1))))
     (map-keys m2)))
 
 ;; Propagate LIA-proved equalities between CC-relevant int terms into CC (for congruence on app args!)
@@ -2429,9 +2525,9 @@
 ;; Returns (cons 'ok cert) | (cons 'kernel-err msg) | (cons 'unproved nil)
 (def xan-prove-refutation-core (hyps-le hyps-teq hyps-tne next-id terms)
   (let* ((all-tids (xan-s-collect-tids-loop next-id nil))
-         (nl-info (xan-s-classify-nl all-tids terms))
+         (nl-info (xan-s-classify-nl all-tids terms next-id))
          (buckets (xan-s-cc-build-buckets all-tids terms))
-         (adj0 (xan-s-cc-init-hyps hyps-teq (map)))
+         (adj0 (xan-s-cc-init-hyps hyps-teq (xan-s-adj-empty next-id)))
          (adj1 (xan-s-cc-add-struct-projs all-tids terms adj0))
          (adj2 (xan-s-cc-add-vec-axioms all-tids all-tids hyps-le hyps-teq terms nl-info adj1))
          (adj3 (xan-s-cc-saturate-buckets buckets terms adj2 5))

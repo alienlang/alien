@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 126 fns, 0 structs | 8 effectful]
+// [Alien pure view (go) | 132 fns, 0 structs | 8 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1274,17 +1274,16 @@ func xalDbaseHash(s string, i int64, n int64, acc int64) int64 {
 	}
 }
 
-// First free 64-tag slot base at or after hash slot `h` (wrapping), mirroring xa-data-alloc-base-loop; -1 if exhausted.
-func xalDbaseAlloc(h int64, cnt int64, taken XalIdxset) int64 {
+// First free 64-tag slot index at or after hash slot `h` (wrapping) in `!u8-vec` bitmap `taken`, or -1 if exhausted.
+// local
+// &borrow: taken: &u8-vec
+func xalDbaseAllocSlot(h int64, cnt int64, taken []uint8) int64 {
 	if (cnt >= 100000) {
 		return -1
+	} else if (!(alAt(taken, h) == 0)) {
+		return xalDbaseAllocSlot(alMod(alWrap((h + 1)), 100000), alWrap((cnt + 1)), taken)
 	} else {
-		base := alWrap((1000 + alWrap((h * 64))))
-		if alHas(taken, base) {
-			return xalDbaseAlloc(alMod(alWrap((h + 1)), 100000), alWrap((cnt + 1)), taken)
-		} else {
-			return base
-		}
+		return h
 	}
 }
 
@@ -1312,55 +1311,77 @@ func xalDbaseMetaNb(m string) any {
 	}
 }
 
-// Allocate one unit's data metas (declaration order) against the bases already taken; returns
-// (vec taken pin-items-rev mismatch) where mismatch is true when any allocated base differs from the interface's.
-func xalDbaseUnit(metas XalStrlist, taken XalIdxset, items XalStrlist, mismatch bool) []any {
+// Allocate one unit's data metas (declaration order) into `!u8-vec` bitmap `taken` and advance to unit `i + 1`.
+// local
+// !unique: taken: !u8-vec, pins: (!vec str)
+func xalDbasePinsUnit(i int64, n int64, imap XalIdxvecmap, metas XalStrlist, taken []uint8, items XalStrlist, mismatch bool, pins []string, anyPin bool) []string {
 	if (metas == nil) {
-		return []any{taken, items, mismatch}
+		var pins2 []string = func() any { if alTruthy(mismatch) { return vecSet(pins, i, stringJoin(reverse(items), " ")) }; return pins }() // !unique
+		return xalDbasePinsStep(
+			alWrap((i + 1)),
+			n,
+			imap,
+			taken,
+			pins2,
+			alOr(anyPin, func() any { return mismatch }),
+		)
 	} else {
 		nb := xalDbaseMetaNb(alHead(metas))
 		if (nb == nil) {
-			return xalDbaseUnit(alTail(metas), taken, items, mismatch)
+			return xalDbasePinsUnit(i, n, imap, alTail(metas), taken, items, mismatch, pins, anyPin)
 		} else {
 			nm := stringDowncase(alHead(nb))
-			cb := xalDbaseAlloc(xalDbaseHash(nm, 0, alLen(nm), 7), 0, taken)
-			return xalDbaseUnit(
+			slot := xalDbaseAllocSlot(xalDbaseHash(nm, 0, alLen(nm), 7), 0, taken)
+			cb := func() any { if (slot < 0) { return -1 }; return alWrap((1000 + alWrap((slot * 64)))) }()
+			var taken2 []uint8 = func() any { if (slot >= 0) { return u8VecSet(taken, slot, 1) }; return taken }() // !unique
+			return xalDbasePinsUnit(
+				i,
+				n,
+				imap,
 				alTail(metas),
-				alPut(taken, cb, true),
+				taken2,
 				alCons(alCat("(xif-meta (__xa_data_base ", formatSexp(nm), " ", alStr(cb), "))"), items),
 				alOr(mismatch, func() any { return (!(alEqual(cb, alTail(nb)))) }),
+				pins,
+				anyPin,
 			)
 		}
 	}
 }
 
-// Replay the whole-program tag-base allocation over units 0..n-1 in manifest order; a unit whose isolated interface
-// bases differ gets pins for ALL its data types.
-func xalDbasePinsLoop(i int64, n int64, imap XalIdxvecmap, taken XalIdxset, pins XalIdxstrmap) XalIdxstrmap {
+// Replay the whole-program tag-base allocation over units 0..n-1 in manifest order using flat `!u8-vec` and `!vec`.
+// local
+// !unique: taken: !u8-vec, pins: (!vec str)
+func xalDbasePinsStep(i int64, n int64, imap XalIdxvecmap, taken []uint8, pins []string, anyPin bool) []string {
 	if (i >= n) {
-		return pins
+		if alTruthy(anyPin) {
+			return pins
+		} else {
+			return []any{}
+		}
 	} else {
 		rec := alGet(imap, i)
-		r := xalDbaseUnit(
+		return xalDbasePinsUnit(
+			i,
+			n,
+			imap,
 			func() any { if (rec == nil) { return nil }; return alAt(rec, 1) }(),
 			taken,
 			nil,
 			nil,
-		)
-		return xalDbasePinsLoop(
-			alWrap((i + 1)),
-			n,
-			imap,
-			alAt(r, 0),
-			func() any { if alTruthy(alAt(r, 2)) { return alPut(pins, i, stringJoin(reverse(alAt(r, 1)), " ")) }; return pins }(),
+			pins,
+			anyPin,
 		)
 	}
 }
 
-// Unit index -> space-joined `(xif-meta (__xa_data_base ...))` pin items for every unit whose phase-1 interface bases
-// are not the whole-program ones (empty map in the common no-collision case).
-func xalDbasePins(imap XalIdxvecmap, n int64) XalIdxstrmap {
-	return xalDbasePinsLoop(0, n, imap, map[any]any{}, map[any]any{})
+// Unit index -> space-joined `(xif-meta (__xa_data_base ...))` pin items vector (length 0 in the common no-collision case).
+func xalDbasePins(imap XalIdxvecmap, n int64) []string {
+	if (n <= 0) {
+		return []any{}
+	} else {
+		return xalDbasePinsStep(0, n, imap, u8VecMake(100000, 0), vecMake(n, ""), nil)
+	}
 }
 
 // Splice pin items into a "(item ...)\n" interface item list (creating the list when it is empty).
@@ -1374,8 +1395,8 @@ func xalXifItemsWithPins(txt string, pin string) string {
 	}
 }
 
-// Interface context extended with the unit index -> pin items map (slot 5) for object compiles.
-func xalXifWithPins(ictx []any, pins XalIdxstrmap) []any {
+// Interface context extended with the unit index -> pin items vector (slot 5) for object compiles.
+func xalXifWithPins(ictx []any, pins []string) []any {
 	return []any{
 		alAt(ictx, 0),
 		alAt(ictx, 1),
@@ -1387,13 +1408,46 @@ func xalXifWithPins(ictx []any, pins XalIdxstrmap) []any {
 	}
 }
 
+// Lookup string entry for unit `idx` in either a dense `(vec str)` or a legacy `xal-IdxStrMap`.
+// local
+func xalXifStrAt(tbl any, idx int64) string {
+	if (tbl == nil) {
+		return ""
+	} else if vecp(tbl) {
+		if (idx < 0) {
+			return ""
+		} else {
+			return alVecGetOr(tbl, idx, "")
+		}
+	} else {
+		return alNarrow[string](alMapGetOr(tbl, idx, ""))
+	}
+}
+
 // Pin items of unit `idx` from an interface context ("" when the context carries none).
 func xalXifPinFor(ictx []any, idx int64) string {
-	pm := alVecGetOr(ictx, 5, nil)
-	if (pm == nil) {
-		return ""
+	return xalXifStrAt(alVecGetOr(ictx, 5, nil), idx)
+}
+
+// Copy a `(vec str)` into a fresh unique `(!vec str)` for in-place updates across refinement rounds.
+// local
+// !unique: dst: (!vec str), -> (!vec str)
+func xalXifStrVecClone(src []string, i int64, n int64, dst []string) []string {
+	if (i >= n) {
+		return dst
 	} else {
-		return alNarrow[string](alMapGetOr(pm, idx, ""))
+		return xalXifStrVecClone(src, alWrap((i + 1)), n, vecSet(dst, i, alVecGetOr(src, i, "")))
+	}
+}
+
+// Convert `prev-items` (dense `(vec str)` or empty legacy map) into a mutable length-`n` `(!vec str)`.
+// local
+// !unique: -> (!vec str)
+func xalXifPrevUvec(prev any, n int64) []string {
+	if vecp(prev) {
+		return xalXifStrVecClone(prev, 0, n, vecMake(n, ""))
+	} else {
+		return vecMake(n, "")
 	}
 }
 
@@ -1402,13 +1456,14 @@ func xalXifPinFor(ictx []any, idx int64) string {
 // struct/data metas reference a sibling trigger or that imports sibling modules and publishes an interface, skipping
 // units whose effective item string is unchanged from `prev-items`. Returns (values jobs plan next-prev-items).
 // !caps: (!fs-ro !try)
-func xalXifRefinePlan(idx any, mode any, pins any, imap any, ictx any, sums any, origPaths any, paths any, hashes any, sizes any, compKey any, cacheDir any, compilerBin any, secret any, srcMap any, prevItems any, jobs any, plan any) (any, any, any) {
+// !unique: prevItems: (!vec str)
+func xalXifRefinePlan(idx any, mode any, pins any, imap any, ictx any, sums any, origPaths any, paths any, hashes any, sizes any, compKey any, cacheDir any, compilerBin any, secret any, srcMap any, prevItems []string, jobs any, plan any) (any, any, any) {
 	if (paths == nil) {
 		return reverse(jobs), reverse(plan), prevItems
 	} else {
 		rec := alGet(imap, idx)
 		sum := alHead(sums)
-		pin := alMapGetOr(pins, idx, "")
+		pin := xalXifStrAt(pins, idx)
 		hasIface := alAnd(rec, func() any { return ((!(alAt(rec, 1) == nil)) || (!(alAt(rec, 2) == nil))) })
 		needsSib := alAnd(
 			(!(alEq(mode, alSym("pin")))),
@@ -1448,7 +1503,7 @@ func xalXifRefinePlan(idx any, mode any, pins any, imap any, ictx any, sums any,
 		}()
 		unchanged := ((!(alEq(mode, alSym("pin")))) &&
 			(alLen(items) > 0) &&
-			alEqual(alMapGetOr(prevItems, idx, ""), items))
+			alEqual(alVecGetOr(prevItems, idx, ""), items))
 		if ((alLen(items) == 0) || alTruthy(unchanged)) {
 			return xalXifRefinePlan(
 				alWrap((idx + 1)),
@@ -1475,7 +1530,7 @@ func xalXifRefinePlan(idx any, mode any, pins any, imap any, ictx any, sums any,
 			h16 := alHead(hashes)
 			cachedSrc := func() any { if alTruthy(srcMap) { return alGet(srcMap, idx) }; return nil }()
 			src := alOr(cachedSrc, func() any { return xalReadMatchingSource(p, h16) })
-			nprev := func() any { if alEq(mode, alSym("pin")) { return prevItems }; return alPut(prevItems, idx, items) }()
+			var nprev []string = func() any { if alEq(mode, alSym("pin")) { return prevItems }; return vecSet(prevItems, idx, items) }() // !unique
 			hkey, _ := xalIfaceHeaderKey(src, h16)
 			xp := xalXifPath(cacheDir, compKey, xalHash16Multi([]any{"xifr3", hkey, items}))
 			txt := xalReadAuthentic(secret, xp)
@@ -1579,6 +1634,7 @@ func xalXifRefineLoad(plan any, imap any, secret any, changed any) (any, any, an
 // Run one planned interface re-derivation round (`mode` 'pin or 'rest) and load its interfaces into `imap`.
 // !caps: (!io !fs !exec !actors !try)
 func xalXifRefineRound(mode any, pins any, imap any, ictx any, sums any, origPaths any, paths any, hashes any, sizes any, compKey any, cacheDir any, compilerBin any, secret any, srcMap any, prevItems any, nw any) (any, any, any, any) {
+	var pv0 []string = xalXifPrevUvec(prevItems, xalListLen(paths)) // !unique
 	jobs, plan, nprev := xalXifRefinePlan(
 	0,
 	mode,
@@ -1595,7 +1651,7 @@ func xalXifRefineRound(mode any, pins any, imap any, ictx any, sums any, origPat
 	compilerBin,
 	secret,
 	srcMap,
-	prevItems,
+	pv0,
 	nil,
 	nil,
 )
@@ -1691,7 +1747,7 @@ func xalXifRefine(imap any, ictx any, sums any, origPaths any, paths any, hashes
 			compilerBin,
 			secret,
 			srcMap,
-			map[any]any{},
+			vecMake(n, ""),
 			nw,
 		)
 	} else {
@@ -1710,7 +1766,7 @@ func xalXifRefine(imap any, ictx any, sums any, origPaths any, paths any, hashes
 	compilerBin,
 	secret,
 	srcMap,
-	map[any]any{},
+	vecMake(n, ""),
 	nw,
 )
 		if alTruthy(perr) {
@@ -1732,7 +1788,7 @@ func xalXifRefine(imap any, ictx any, sums any, origPaths any, paths any, hashes
 				compilerBin,
 				secret,
 				srcMap,
-				map[any]any{},
+				vecMake(n, ""),
 				nw,
 			)
 		}
@@ -2600,9 +2656,71 @@ func xalXifCars[A any, B any](xs []struct{ Head A; Tail B }, acc []A) []A {
 	}
 }
 
-// Sort a list of unit indices ascending for deterministic XIF1 metadata ordering and cache keys.
+// Scan `xs` for `(values min-v max-v count)` so `xal-xif-sort-fx` can select the bitmap fast path.
+// local
+func xalXifFxBounds(xs XalIntlist, mn int64, mx int64, cnt int64) (any, any, any) {
+	if (xs == nil) {
+		return mn, mx, cnt
+	} else {
+		x := alHead(xs)
+		return xalXifFxBounds(
+			alTail(xs),
+			func() any { if (x < mn) { return x }; return mn }(),
+			func() any { if (x > mx) { return x }; return mx }(),
+			alWrap((cnt + 1)),
+		)
+	}
+}
+
+// Mark each `x - base` in `!u8-vec` bitmap `bm`, returning an empty `u8-vec` if a duplicate forces merge-sort fallback.
+// local
+// !unique: bm: !u8-vec
+func xalXifBmMark(xs XalIntlist, base int64, bm []uint8) []uint8 {
+	if (xs == nil) {
+		return bm
+	} else {
+		k := alWrap((alHead(xs) - base))
+		if (!(alAt(bm, k) == 0)) {
+			return u8VecMake(0, 0)
+		} else {
+			return xalXifBmMark(alTail(xs), base, u8VecSet(bm, k, 1))
+		}
+	}
+}
+
+// Sweep bitmap `bm` downward from `i` to `0`, consing `base + i` for each set byte into an ascending list.
+// local
+func xalXifBmSweep(bm []uint8, base int64, i int64, acc XalIntlist) XalIntlist {
+	if (i < 0) {
+		return acc
+	} else {
+		return xalXifBmSweep(
+			bm,
+			base,
+			alWrap((i - 1)),
+			func() any { if (alAt(bm, i) == 0) { return acc }; return alCons(alWrap((base + i)), acc) }(),
+		)
+	}
+}
+
+// Sort a list of unit indices ascending via `!u8-vec` bitmap sweep for dense non-negative IDs, falling back to merge sort otherwise.
 func xalXifSortFx(xs XalIntlist) XalIntlist {
-	return xalXifCars(xalSortByCarFx(xalXifPairs(xs, nil)), nil)
+	if ((xs == nil) || (alTail(xs) == nil)) {
+		return xs
+	} else {
+		mn, mx, cnt := xalXifFxBounds(alTail(xs), alHead(xs), alHead(xs), 1)
+		span := func() any { if ((mn >= 0) && (alWrap((mx - mn)) <= 65535)) { return alWrap((alWrap((mx - mn)) + 1)) }; return -1 }()
+		if ((span > 0) && (span <= alWrap((alWrap((cnt * 16)) + 256)))) {
+			bm := xalXifBmMark(xs, mn, u8VecMake(span, 0))
+			if (alLen(bm) == 0) {
+				return xalXifCars(xalSortByCarFx(xalXifPairs(xs, nil)), nil)
+			} else {
+				return xalXifBmSweep(bm, mn, alWrap((span - 1)), nil)
+			}
+		} else {
+			return xalXifCars(xalSortByCarFx(xalXifPairs(xs, nil)), nil)
+		}
+	}
 }
 
 // Explicit-stack walk collecting the lowercased names of every non-nil symbol in a parsed S-expression.
@@ -2830,21 +2948,10 @@ func xalXifModsFor(self int64, cbin string, pbin string, ibin string, ictx []any
 		xalTgenBinNames(pbin, 0, alLen(pbin), map[any]any{}),
 	)
 	mods := alAt(tg, 0)
-	mk := xalXifMarkSigNames(
-		xalXifModsMetas(xalXifSortFx(mapKeys(mods)), alAt(ictx, 0), nil),
-		alAt(ictx, 2),
-		map[any]any{},
-	)
+	modMetas := xalXifModsMetas(xalXifSortFx(mapKeys(mods)), alAt(ictx, 0), nil)
+	mk := xalXifMarkSigNames(modMetas, alAt(ictx, 2), map[any]any{})
 	snames2 := xalSortStrList(mapKeys(xalXifUnionKeys(mapKeys(mk), alAt(tg, 1))))
-	impls := xalSortStrList(
-		mapKeys(
-			xalXifImplNames(
-				xalXifModsMetas(xalXifSortFx(mapKeys(mods)), alAt(ictx, 0), nil),
-				alAt(ictx, 2),
-				map[any]any{},
-			),
-		),
-	)
+	impls := xalSortStrList(mapKeys(xalXifImplNames(modMetas, alAt(ictx, 2), map[any]any{})))
 	xnames := xalSortStrList(mapKeys(xalXifUnionKeys(impls, xalXifUnionKeys(mapKeys(mk), alAt(tg, 2)))))
 	return []any{
 		mods,

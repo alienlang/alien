@@ -381,29 +381,59 @@
   ;; ---------------------------------------------------------------------------
   ;; 3. Canonical Sorting, Tombstone Overflow Folding, & 142-B Header Body Codec
   ;; ---------------------------------------------------------------------------
-  (def- ins-mem ((m VaultPqMember) (xs (list VaultPqMember))) -> (list VaultPqMember)
-    (cond ((null xs) (list m))
-          ((str-lt (vaultpqmember-dev-id m) (vaultpqmember-dev-id (car xs))) (cons m xs))
-          (t (cons (car xs) (ins-mem m (cdr xs))))))
+  ;; Prepend reversed prefix rev onto tail in O(1) stack.
+  (def- (ms-rev-onto a) ((rev (list a)) (tail (list a))) -> (list a)
+    (if (null rev) tail (ms-rev-onto (cdr rev) (cons (car rev) tail))))
 
+  ;; Merge two sorted lists under le? (<=) in O(|a|+|b|) time and O(1) stack.
+  (def- (ms-merge a) ((xs (list a)) (ys (list a)) (le? (fn (a a) bool)) (acc (list a))) -> (list a)
+    (cond
+      ((null xs) (ms-rev-onto acc ys))
+      ((null ys) (ms-rev-onto acc xs))
+      ((funcall le? (car xs) (car ys)) (ms-merge (cdr xs) ys le? (cons (car xs) acc)))
+      (t (ms-merge xs (cdr ys) le? (cons (car ys) acc)))))
+
+  ;; Pairwise-sort elements into 1- or 2-element sorted runs in O(1) stack.
+  (def- (ms-init-runs a) ((xs (list a)) (le? (fn (a a) bool)) (acc (list (list a)))) -> (list (list a))
+    (cond
+      ((null xs) (reverse acc))
+      ((null (cdr xs)) (reverse (cons xs acc)))
+      (t
+       (let ((x (car xs)) (y (car (cdr xs))))
+         (ms-init-runs (cdr (cdr xs)) le? (cons (if (funcall le? x y) (list x y) (list y x)) acc))))))
+
+  ;; Run one pairwise merge pass over sorted runs in O(1) stack.
+  (def- (ms-merge-pass a) ((runs (list (list a))) (le? (fn (a a) bool)) (acc (list (list a)))) -> (list (list a))
+    (cond
+      ((null runs) (reverse acc))
+      ((null (cdr runs)) (reverse (cons (car runs) acc)))
+      (t (ms-merge-pass (cdr (cdr runs)) le? (cons (ms-merge (car runs) (car (cdr runs)) le? nil) acc)))))
+
+  ;; Repeatedly merge sorted runs until one sorted list remains in O(N log N) time and O(1) stack.
+  (def- (ms-merge-all a) ((runs (list (list a))) (le? (fn (a a) bool))) -> (list a)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (ms-merge-all (ms-merge-pass runs le? nil) le?))))
+
+  ;; Tail-recursive O(N log N) stable bottom-up merge sort under comparator le?.
+  (def- (msort a) ((xs (list a)) (le? (fn (a a) bool))) -> (list a)
+    (ms-merge-all (ms-init-runs xs le? nil) le?))
+
+  ;; Sort VaultPqMember entries canonically ascending by dev_id.
   (def- sort-mems ((xs (list VaultPqMember))) -> (list VaultPqMember)
-    (if (null xs) nil (ins-mem (car xs) (sort-mems (cdr xs)))))
+    (msort xs (lambda ((a VaultPqMember) (b VaultPqMember)) -> bool
+                (not (str-lt (vaultpqmember-dev-id b) (vaultpqmember-dev-id a))))))
 
-  (def- ins-tomb ((tb VaultPqTombstone) (xs (list VaultPqTombstone))) -> (list VaultPqTombstone)
-    (cond ((null xs) (list tb))
-          ((str-lt (vaultpqtombstone-dev-id tb) (vaultpqtombstone-dev-id (car xs))) (cons tb xs))
-          (t (cons (car xs) (ins-tomb tb (cdr xs))))))
-
+  ;; Sort VaultPqTombstone entries canonically ascending by dev_id.
   (def- sort-tombs ((xs (list VaultPqTombstone))) -> (list VaultPqTombstone)
-    (if (null xs) nil (ins-tomb (car xs) (sort-tombs (cdr xs)))))
+    (msort xs (lambda ((a VaultPqTombstone) (b VaultPqTombstone)) -> bool
+                (not (str-lt (vaultpqtombstone-dev-id b) (vaultpqtombstone-dev-id a))))))
 
-  (def- ins-wrap ((w VaultPqEpochWrap) (xs (list VaultPqEpochWrap))) -> (list VaultPqEpochWrap)
-    (cond ((null xs) (list w))
-          ((str-lt (vaultpqepochwrap-dev-id w) (vaultpqepochwrap-dev-id (car xs))) (cons w xs))
-          (t (cons (car xs) (ins-wrap w (cdr xs))))))
-
+  ;; Sort VaultPqEpochWrap entries canonically ascending by dev_id.
   (def- sort-wraps ((xs (list VaultPqEpochWrap))) -> (list VaultPqEpochWrap)
-    (if (null xs) nil (ins-wrap (car xs) (sort-wraps (cdr xs)))))
+    (msort xs (lambda ((a VaultPqEpochWrap) (b VaultPqEpochWrap)) -> bool
+                (not (str-lt (vaultpqepochwrap-dev-id b) (vaultpqepochwrap-dev-id a))))))
 
   (def- mem-to-tomb ((m VaultPqMember)) -> VaultPqTombstone
     (make-vaultpqtombstone (vaultpqmember-dev-id m) (vaultpqmember-ed-pk m) (vaultpqmember-x-pk m)
@@ -675,7 +705,7 @@
   ;;  1. Control structure, field widths, canonical body digest, PoPs, uniqueness, and wrap bijection;
   ;;  2. Pinned checkpoint trust anchor: EITHER ep == ckpt-ep with exact ctrl_digest == ckpt-dg,
   ;;     OR ep == ckpt-ep + 1 with parent_digest == ckpt-dg AND valid proposer signature by parent roster
-  ;;     AND valid parent-quorum votes (strictly closing uncertified bootstrap attacks — Sol H6!);
+  ;;     AND valid parent-quorum votes (strictly closing uncertified bootstrap attacks; Sol H6!);
   ;;  3. Local ML-KEM-768 + X25519 hybrid epoch-key unwrap + key_commit match!
   (def vlt-pq-join-from-cert ((my VaultPqDeviceKeys) (ctrl VaultPqEpochCtrl) (ckpt-ep i64) (ckpt-dg str)
                               (parent-mems (list VaultPqMember)) (votes (list VaultPqSigEntry)))
@@ -1244,7 +1274,7 @@
   (def- read-u32-le ((s str) (off i64)) -> i64
     (if (or (fx< off 0) (fx> (fx+ off 4) (len s))) -1 (bytes-u32-at s off)))
 
-  ;; Shared strict field validator across encode/decode (zero encode-decode disagreement — Sol M8 / Neon M11!).
+  ;; Shared strict field validator across encode/decode (zero encode-decode disagreement; Sol M8 / Neon M11!).
   (def- data-frame-fields-valid-p ((fr VaultPqDataFrame)) -> bool
     (let ((ep (vaultpqdataframe-epoch fr)) (dseq (vaultpqdataframe-dev-seq fr))
           (hlc (vaultpqdataframe-hlc-ms fr)) (opk (vaultpqdataframe-op-kind fr))
@@ -1315,15 +1345,7 @@
                 (res/Ok (make-vaultpqdataframe "AOSVLTSYNC2" uuid ep cdig kc (fx= pqb 1)
                           sid dseq hlc opk eu n12 (sub raw ct0 ct1) (sub raw ct1 n))))))))))
 
-  ;; Canonical ASCII-sort helper for rx-seq-map keys.
-  (def- ins-str ((s str) (xs (list str))) -> (list str)
-    (cond ((null xs) (list s))
-          ((str-lt s (car xs)) (cons s xs))
-          (t (cons (car xs) (ins-str s (cdr xs))))))
-
-  (def- sort-strs ((xs (list str))) -> (list str)
-    (if (null xs) nil (ins-str (car xs) (sort-strs (cdr xs)))))
-
+  ;; Encode rx-seq-map entries in canonical byte-lexicographic key order.
   (def- encode-rx-seq-loop ((ks (list str)) (rxm (map str i64)) (acc (list str))) -> (res/Result str str)
     (if (null ks) (res/Ok (bytes-concat (reverse acc)))
       (let* ((sid (car ks)) (seq (get rxm sid)))
@@ -1360,7 +1382,7 @@
            (lvd-raw (vaultpqstate-last-voted-digest st))
            (lvd (if hv lvd-raw (zero32)))
            (rxm (vaultpqstate-rx-seq-map st))
-           (rks (sort-strs (map-keys rxm))))
+           (rks (map-keys rxm)))
       (cond
         ((or (not (fx= (len uuid) 16)) (not (fx= (len cdig) 32)) (not (fx= (len kc) 32))
              (and hv (not (fx= (len lvd-raw) 32))))

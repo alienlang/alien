@@ -43,32 +43,13 @@
         "worker.mjs" "wasm_bridge.mjs" "opfs_adapter.mjs" "admp_codec.mjs"
         "profile_full.wasm" "profile_seal.wasm" "playground_manifest.json"))
 
-;; Convert raw 32-byte SHA-256 string to 64-char lowercase hex.
-(def- bytes-to-hex-loop ((b str) (i i64) (n i64) (sb any)) -> str
-  (if (fx>= i n)
-    (strbuf-to-str sb)
-    (let* ((v (byte b i))
-           (hx "0123456789abcdef"))
-      (bytes-to-hex-loop b (fx+ i 1) n
-                         (strbuf-push-byte! (strbuf-push-byte! sb (byte hx (fxshr v 4)))
-                                            (byte hx (fxand v 15)))))))
-
 ;; Compute lowercase hex SHA-256 digest of raw bytes.
 (def- sha256-hex ((raw str)) -> str
-  (let ((h (sha256 raw)))
-    (bytes-to-hex-loop h 0 (len h) (strbuf-new 64))))
+  (s/bytes-to-hex (sha256 raw)))
 
-;; Lowercase ASCII copy of string src.
-(def- ascii-lower-loop ((src str) (i i64) (n i64) (sb any)) -> str
-  (if (fx>= i n)
-    (strbuf-to-str sb)
-    (let ((b (byte src i)))
-      (ascii-lower-loop src (fx+ i 1) n
-                        (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
-
-;; Convert ASCII uppercase characters in src to lowercase.
+;; Convert ASCII uppercase characters in src to lowercase via native bytes-ascii-downcase.
 (def- ascii-lower ((src str)) -> str
-  (ascii-lower-loop src 0 (len src) (strbuf-new (len src))))
+  (bytes-ascii-downcase src))
 
 ;; Check whether byte c matches [a-z0-9_.-].
 (def- safe-fname-byte-p ((c i64)) -> bool
@@ -173,8 +154,8 @@
 (def- lower-alpha-p ((c i64)) -> bool
   (and (fx>= c 97) (fx<= c 122)))
 
-;; Collapse runs of ASCII whitespace in s[i..n) into single spaces, trimming ends.
-(def- norm-ws-loop ((s str) (i i64) (n i64) (in-ws bool) (sb any)) -> str
+;; Collapse runs of ASCII whitespace in s[i..n) into single spaces via linear !strbuf, trimming ends.
+(def- norm-ws-loop ((s str) (i i64) (n i64) (in-ws bool) (sb !strbuf)) -> str
   (if (fx>= i n)
     (s/trim (strbuf-to-str sb))
     (let ((c (byte s i)))
@@ -184,7 +165,8 @@
 
 ;; Normalize internal whitespace in s.
 (def- norm-ws ((s str)) -> str
-  (norm-ws-loop (s/trim s) 0 (len (s/trim s)) nil (strbuf-new (len s))))
+  (let ((t0 (s/trim s)))
+    (norm-ws-loop t0 0 (len t0) nil (strbuf-new (len t0)))))
 
 ;; Extract an HTML attribute value (quoted with " or ') from tag string tag-raw using lowercased tag-lo, or "".
 (def- extract-html-attr ((tag-raw str) (tag-lo str) (attr-name str)) -> str

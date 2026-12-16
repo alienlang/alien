@@ -252,22 +252,28 @@
   (def- page-all-ff-p ((s str) (i i64) (end i64)) -> bool
     (cond ((fx<= (fx+ i 4) end) (if (fx= (bytes-u32-at s i) 4294967295) (page-all-ff-p s (fx+ i 4) end) nil))
           ((fx>= i end) t) ((not (fx= (at s i) 255)) nil) (t (page-all-ff-p s (fx+ i 1) end))))
-  ;; Split flat bytes into a sparse 4 KiB page map, omitting virgin all-0xFF pages.
-  (def- split-pages-loop ((raw str) (pi i64) (off i64) (n i64) (acc (map i64 str))) -> (map i64 str)
+  ;; Split flat bytes into a sparse 4 KiB page map in place via affine !map, omitting virgin all-0xFF pages.
+  (def- split-pages-loop ((raw str) (pi i64) (off i64) (n i64) (acc (!map i64 str))) -> (map i64 str)
     (if (fx>= off n) acc
       (let ((e (if (fx< (fx+ off 4096) n) (fx+ off 4096) n)))
         (split-pages-loop raw (fx+ pi 1) e n (if (page-all-ff-p raw off e) acc (put acc pi (sub raw off e)))))))
   ;; Convert flat image bytes into a canonical sparse 4 KiB SimMedia page map.
-  (def os-fs-sim-pages-from-bytes ((raw str)) -> (map i64 str) (split-pages-loop raw 0 0 (len raw) (map)))
-  ;; Materialize logical pages [i..np) into sb, expanding absent pages from b4k.
-  (def- join-pages-loop ((ps (map i64 str)) (i i64) (np i64) (usable i64) (b4k str) (sb !strbuf)) -> str
+  (def os-fs-sim-pages-from-bytes ((raw str)) -> (map i64 str) (let (((m0 (!map i64 str)) (make-map))) (split-pages-loop raw 0 0 (len raw) m0)))
+  ;; Materialize logical pages [i..np) from flat page vector pv into sb.
+  (def- join-pages-loop ((pv (vec str)) (i i64) (np i64) (usable i64) (sb !strbuf)) -> str
     (if (fx>= i np) (strbuf-to-str sb)
       (let* ((rem (fx- usable (fx* i 4096))) (pl (if (fx> rem 4096) 4096 rem)))
-        (join-pages-loop ps (fx+ i 1) np usable b4k (strbuf-push-slice! sb (if (has ps i) (get ps i) b4k) 0 pl)))))
-  ;; Materialize the full flat byte image of a sparse paged SimMedia (cold export/test path).
+        (join-pages-loop pv (fx+ i 1) np usable (strbuf-push-slice! sb (vec-ref pv i) 0 pl)))))
+  ;; Scatter present pages from sparse page map ps into pre-sized affine page vector pv.
+  (def- fill-pages-vec ((ks (list i64)) (ps (map i64 str)) (np i64) (pv (!vec str))) -> (vec str)
+    (if (null ks) pv
+      (let ((k (car ks))) (fill-pages-vec (cdr ks) ps np (if (and (fx>= k 0) (fx< k np)) (vec-set pv k (get ps k)) pv)))))
+  ;; Materialize the full flat byte image of a sparse paged SimMedia via a flat page vector.
   (def simmedia-bytes ((sm SimMedia)) -> str
     (let ((us (simmedia-usable sm)))
-      (if (fx<= us 0) "" (join-pages-loop (simmedia-pages sm) 0 (fx/ (fx+ us 4095) 4096) us (os-fs-blank-4k) (strbuf-new us)))))
+      (if (fx<= us 0) ""
+        (let* ((np (fx/ (fx+ us 4095) 4096)) (ps (simmedia-pages sm)) ((pv0 (!vec str)) (vec-make np (os-fs-blank-4k))))
+          (join-pages-loop (fill-pages-vec (map-keys ps) ps np pv0) 0 np us (strbuf-new us))))))
   ;; Wrap raw flat image bytes into a clean sparse paged SimMedia struct.
   (def os-fs-sim-media-from-bytes ((raw str)) -> SimMedia
     (make-simmedia (os-fs-sim-pages-from-bytes raw) (len raw) (map) nil nil (map) nil "" -1 0 0 0 0 nil 1 ""))
@@ -1956,23 +1962,19 @@
                    (let ((k (rd-u32-le bb 0)))
                      (if (or (not (fx= k exp-k)) (fx< k 2) (fx> k 64) (not (fx= (fx+ 4 (fx* k 32)) (len bb))))
                        (res/Err "ERR_CORRUPT: invalid")
-                       (let* ((i0 (fx/ want-start child-span)) (i1 (fx/ (fx- want-end 1) child-span)))
-                         (read-range-children-lvl bb i0 i1 k child-span rem-size get-node cs (fx- level 1) want-start want-end "")))))))))))))
-
+                       (let* ((i0 (fx/ want-start child-span)) (i1 (fx/ (fx- want-end 1) child-span))
+                              (hint (fx- want-end want-start)) (cap (if (fx> hint 65536) 65536 hint)))
+                         (read-range-children-lvl bb i0 i1 k child-span rem-size get-node cs (fx- level 1) want-start want-end (strbuf-new cap))))))))))))))
+  ;; Read verified range slices for child nodes [idx..last-idx] into an affine strbuf.
   (def- read-range-children-lvl ((bb str) (idx i64) (last-idx i64) (k i64) (child-span i64) (rem-size i64)
-                                 (get-node (fn (str) (res/Result str str))) (cs i64) (sub-lvl i64)
-                                 (want-start i64) (want-end i64) (acc str)) -> (res/Result str str)
-    (if (or (fx> idx last-idx) (fx>= idx k)) (res/Ok acc)
+                                 (get-node (fn (str) (res/Result str str))) (cs i64) (sub-lvl i64) (want-start i64) (want-end i64) (sb !strbuf)) -> (res/Result str str)
+    (if (or (fx> idx last-idx) (fx>= idx k)) (res/Ok (strbuf-to-str sb))
       (let* ((c-off (fx+ 4 (fx* idx 32))) (ccid (sub bb c-off (fx+ c-off 32)))
-             (c-start (fx* idx child-span))
-             (c-sz (if (fx= (fx+ idx 1) k) (fx- rem-size c-start) child-span))
-             (lo (if (fx> want-start c-start) (fx- want-start c-start) 0))
-             (c-end (fx+ c-start c-sz))
-             (hi (if (fx< want-end c-end) (fx- want-end c-start) c-sz))
-             (rr (read-range-at-level ccid get-node cs sub-lvl c-sz lo hi)))
+             (c-start (fx* idx child-span)) (c-sz (if (fx= (fx+ idx 1) k) (fx- rem-size c-start) child-span))
+             (lo (if (fx> want-start c-start) (fx- want-start c-start) 0)) (c-end (fx+ c-start c-sz))
+             (hi (if (fx< want-end c-end) (fx- want-end c-start) c-sz)) (rr (read-range-at-level ccid get-node cs sub-lvl c-sz lo hi)))
         (if (res/err-p rr) rr
-          (read-range-children-lvl bb (fx+ idx 1) last-idx k child-span rem-size get-node cs sub-lvl
-                                   want-start want-end (cat acc (res/ok-val rr)))))))
+          (read-range-children-lvl bb (fx+ idx 1) last-idx k child-span rem-size get-node cs sub-lvl want-start want-end (strbuf-push-str! sb (res/ok-val rr)))))))
 
   ;; Read verified slice [off..off+max-len) in O(log_64 N) via on-demand node resolver.
   (def os-fs-read-blob-range-with ((cid str) (get-node (fn (str) (res/Result str str))) (cs i64) (total-size i64)

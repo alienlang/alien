@@ -2111,7 +2111,7 @@
       (bind (mp1 mp2 msplit) (xar-cpp-partition-scope body 0 raw-vals nil nil (map))
         (let* ((need-fwd (xar-cpp-find-fwd-types body 0 last-ty all-tys (map) menv stbl (map)))
                (type-fwds (xar-cpp-emit-fwd-types-loop body 0 last-ty need-fwd menv stbl nil)))
-          (bind (menv1 mp1-str msplit-st) (xar-cpp-render-pass1 mp1 last-ty all-tys need-fwd (map) msplit (map) stbl annotate menv docmap doc-pfx nil)
+          (bind (menv1 mp1-str msplit-st) (xar-cpp-render-pass1 mp1 last-ty need-fwd all-tys msplit (map) stbl annotate menv docmap doc-pfx nil)
             (let* ((p1-inner (cat type-fwds mp1-str))
                    (p1-code (if (fx= (len p1-inner) 0)
                               ""
@@ -2119,8 +2119,8 @@
                    (state (vec ns body menv1 last-val mp2 msplit msplit-st doc-pfx (fx> (len p1-code) 0))))
               (values p1-code state))))))))
 
-;; Render Pass 1 forms (exports, imports, types, and modules in source order) before function forward decls.
-(def xar-cpp-render-pass1 (items last-ty all-tys fwd-types defined split-mods split-states stbl annotate env docmap doc-pfx acc)
+;; Render Pass 1 forms (exports, imports, types, and modules in source order) before function forward decls, threading `undef-set` linearly.
+(def xar-cpp-render-pass1 (items last-ty fwd-types undef-set split-mods split-states stbl annotate env docmap doc-pfx acc)
   (if (null items)
     (values env (bytes-concat (reverse acc)) split-states)
     (let* ((item (car items))
@@ -2138,28 +2138,28 @@
                                   (equal (str (car (cdr (car rem)))) "import")))
                 (code2 (if (and (not next-is-imp) (fx> (len code) 0)) (cat code "\n") code))
                 (ann (if annotate (xar-cpp-annotate-line f) "")))
-           (xar-cpp-render-pass1 rem last-ty all-tys fwd-types defined split-mods split-states stbl annotate env2 docmap doc-pfx
+           (xar-cpp-render-pass1 rem last-ty fwd-types undef-set split-mods split-states stbl annotate env2 docmap doc-pfx
              (cons code2 (cons ann acc)))))
         ((equal hn "export")
          (let ((code (cat "// export: " (xar-cpp-sanitize-comment (string-join (xar-export-names (cdr f) nil) ", ") nil) "\n\n"))
                (ann (if annotate (xar-cpp-annotate-line f) "")))
-           (xar-cpp-render-pass1 rem last-ty all-tys fwd-types defined split-mods split-states stbl annotate env docmap doc-pfx
+           (xar-cpp-render-pass1 rem last-ty fwd-types undef-set split-mods split-states stbl annotate env docmap doc-pfx
              (cons code (cons ann acc)))))
         ((equal hn "extern-c")
          (let ((code (xar-render-extern-c f env "cpp"))
                (ann (if annotate (xar-cpp-annotate-line f) "")))
-           (xar-cpp-render-pass1 rem last-ty all-tys fwd-types defined split-mods split-states stbl annotate env docmap doc-pfx
+           (xar-cpp-render-pass1 rem last-ty fwd-types undef-set split-mods split-states stbl annotate env docmap doc-pfx
              (cons code (cons ann acc)))))
         ((equal hn "export-c")
          (let ((code (xar-render-export-c f env "cpp"))
                (ann (if annotate (xar-cpp-annotate-line f) "")))
-           (xar-cpp-render-pass1 rem last-ty all-tys fwd-types defined split-mods split-states stbl annotate env docmap doc-pfx
+           (xar-cpp-render-pass1 rem last-ty fwd-types undef-set split-mods split-states stbl annotate env docmap doc-pfx
              (cons code (cons ann acc)))))
         ((xar-trait-form-p f)
          (let ((code (xar-cpp-render-trait-env f env stbl))
                (ann (if annotate (xar-cpp-annotate-line f) ""))
                (doc (xar-cpp-render-docblock-for f docmap doc-pfx idx)))
-           (xar-cpp-render-pass1 rem last-ty all-tys fwd-types defined split-mods split-states stbl annotate env docmap doc-pfx
+           (xar-cpp-render-pass1 rem last-ty fwd-types undef-set split-mods split-states stbl annotate env docmap doc-pfx
              (cons code (cons doc (cons ann acc))))))
         ((equal hn "module")
          (let ((cpfx (if (equal doc-pfx "t:") (cat "m:" (str idx) ":") "")))
@@ -2168,20 +2168,19 @@
                (let* ((ann (if (and annotate (fx> (len p1-code) 0)) (xar-cpp-annotate-line f) ""))
                       (doc (if (fx> (len p1-code) 0) (xar-cpp-render-docblock-for f docmap doc-pfx idx) ""))
                       (acc2 (if (fx> (len p1-code) 0) (cons p1-code (cons doc (cons ann acc))) acc)))
-                 (xar-cpp-render-pass1 rem last-ty all-tys fwd-types defined split-mods (put split-states idx mstate) stbl annotate env docmap doc-pfx acc2)))
+                 (xar-cpp-render-pass1 rem last-ty fwd-types undef-set split-mods (put split-states idx mstate) stbl annotate env docmap doc-pfx acc2)))
              (let* ((code (xar-cpp-render-module-env f env stbl annotate docmap cpfx))
                     (ann (if annotate (xar-cpp-annotate-line f) ""))
                     (doc (xar-cpp-render-docblock-for f docmap doc-pfx idx)))
-               (xar-cpp-render-pass1 rem last-ty all-tys fwd-types defined split-mods split-states stbl annotate env docmap doc-pfx
+               (xar-cpp-render-pass1 rem last-ty fwd-types undef-set split-mods split-states stbl annotate env docmap doc-pfx
                  (cons code (cons doc (cons ann acc))))))))
         (t
          (bind (_ts traw _tps) (xar-split-type-hdr (cadr f))
            (let ((cn (xar-cpp-decl-pascal traw cm stbl kw))
                  (tlow (string-downcase traw)))
              (if (not (equal (get last-ty cn) idx))
-               (xar-cpp-render-pass1 rem last-ty all-tys fwd-types defined split-mods split-states stbl annotate env docmap doc-pfx acc)
-               (let* ((undef-set (xar-cpp-diff-sets (map-keys all-tys) defined (map)))
-                      (code (cond
+               (xar-cpp-render-pass1 rem last-ty fwd-types undef-set split-mods split-states stbl annotate env docmap doc-pfx acc)
+               (let* ((code (cond
                               ((xar-str-eq2 hn "struct" "defstruct")
                                (xar-cpp-render-defstruct-env f env stbl fwd-types undef-set))
                               ((xar-str-eq2 hn "data" "deftype")
@@ -2191,7 +2190,7 @@
                               (t (xar-cpp-render-type-alias-env f env stbl))))
                       (ann (if annotate (xar-cpp-annotate-line f) ""))
                       (doc (xar-cpp-render-docblock-for f docmap doc-pfx idx)))
-                 (xar-cpp-render-pass1 rem last-ty all-tys fwd-types (put defined tlow t) split-mods split-states stbl annotate env docmap doc-pfx
+                 (xar-cpp-render-pass1 rem last-ty fwd-types (del undef-set tlow) split-mods split-states stbl annotate env docmap doc-pfx
                    (cons code (cons doc (cons ann acc)))))))))))))
 
 ;; Add both bare symbol and trailing `/member` suffix into `acc` so cross-module references match split-module forward decls.
@@ -2205,6 +2204,50 @@
                  (put a1 (sub s (fx+ sl 1) (len s)) t)
                  a1)))
       (xar-cpp-add-member-refs (cdr ks) a2))))
+
+;; Insert symbol `s` and its trailing `/member` suffix (if any) into `acc` when `s` is not yet recorded.
+(def- xar-cpp-put-member-ref (s acc)
+  (if (has acc s)
+    acc
+    (let* ((sl (xar-last-slash-loop s 0 (len s) -1))
+           (a1 (put acc s t)))
+      (if (and (fx> sl 0) (fx< (fx+ sl 1) (len s)))
+        (put a1 (sub s (fx+ sl 1) (len s)) t)
+        a1))))
+
+;; Walk unquoted subexpressions inside quasiquote, inserting referenced symbols and `/member` suffixes into `acc`.
+(def- xar-cpp-collect-qq-member-refs (expr depth acc)
+  (if (not (pairp expr))
+    acc
+    (let ((a (car expr)))
+      (cond
+        ((and (symbolp a) (or (eq a 'unquote) (eq a 'unquote-splicing)) (pairp (cdr expr)))
+         (if (fx= depth 1)
+           (xar-cpp-collect-member-refs (cadr expr) acc)
+           (xar-cpp-collect-qq-member-refs (cadr expr) (fx- depth 1) acc)))
+        ((and (symbolp a) (eq a 'quasiquote) (pairp (cdr expr)))
+         (xar-cpp-collect-qq-member-refs (cadr expr) (fx+ depth 1) acc))
+        ((pairp a)
+         (xar-cpp-collect-qq-member-refs (cdr expr) depth (xar-cpp-collect-qq-member-refs a depth acc)))
+        (t (xar-cpp-collect-qq-member-refs (cdr expr) depth acc))))))
+
+;; Incrementally collect every referenced symbol and its trailing `/member` suffix in `expr` into `acc` (O(|expr|)).
+(def- xar-cpp-collect-member-refs (expr acc)
+  (cond
+    ((pairp expr)
+     (let ((a (car expr)))
+       (cond
+         ((symbolp a)
+          (cond
+            ((eq a 'quote) acc)
+            ((eq a 'quasiquote)
+             (if (pairp (cdr expr)) (xar-cpp-collect-qq-member-refs (cadr expr) 1 acc) acc))
+            (t (xar-cpp-collect-member-refs (cdr expr) (xar-cpp-put-member-ref (str a) acc)))))
+         ((pairp a)
+          (xar-cpp-collect-member-refs (cdr expr) (xar-cpp-collect-member-refs a acc)))
+         (t (xar-cpp-collect-member-refs (cdr expr) acc)))))
+    ((symbolp expr) (xar-cpp-put-member-ref (str expr) acc))
+    (t acc)))
 
 ;; Collect prototypes for functions inside a split module referenced by any earlier form in the enclosing scope.
 (def xar-cpp-collect-mod-needed-protos (body idx last-val want-refs menv stbl acc)
@@ -2222,7 +2265,7 @@
           (xar-cpp-collect-mod-needed-protos (cdr body) (fx+ idx 1) last-val want-refs menv stbl acc2))))))
 
 ;; Emit `namespace M { protos... }` forward decls for split modules whose functions are referenced by earlier enclosing forms.
-(def xar-cpp-emit-split-mod-fwds (forms idx split-mods split-states seen-refs stbl acc)
+(def xar-cpp-emit-split-mod-fwds (forms idx split-mods split-states want-refs stbl acc)
   (if (null forms)
     (bytes-concat (reverse acc))
     (let ((f (car forms))
@@ -2233,17 +2276,16 @@
                (body (at st 1))
                (menv1 (at st 2))
                (mlast-val (at st 3))
-               (want (xar-cpp-add-member-refs (map-keys seen-refs) (map)))
-               (protos (xar-cpp-collect-mod-needed-protos body 0 mlast-val want menv1 stbl nil))
+               (protos (xar-cpp-collect-mod-needed-protos body 0 mlast-val want-refs menv1 stbl nil))
                (blk (if (fx= (len protos) 0)
                       ""
                       (cat "namespace " ns " {\n" protos "}  // namespace " ns "\n\n")))
-               (seen2 (xar-cpp-collect-form-refs f seen-refs)))
-          (xar-cpp-emit-split-mod-fwds rem (fx+ idx 1) split-mods split-states seen2 stbl
+               (want2 (xar-cpp-collect-member-refs f want-refs)))
+          (xar-cpp-emit-split-mod-fwds rem (fx+ idx 1) split-mods split-states want2 stbl
             (if (fx> (len blk) 0) (cons blk acc) acc)))
         (let* ((skip (and (pairp f) (symbolp (car f)) (or (eq (car f) 'export) (eq (car f) 'import))))
-               (seen2 (if skip seen-refs (xar-cpp-collect-form-refs f seen-refs))))
-          (xar-cpp-emit-split-mod-fwds rem (fx+ idx 1) split-mods split-states seen2 stbl acc))))))
+               (want2 (if skip want-refs (xar-cpp-collect-member-refs f want-refs))))
+          (xar-cpp-emit-split-mod-fwds rem (fx+ idx 1) split-mods split-states want2 stbl acc))))))
 
 ;; Render the Pass 2 (value definitions, internal forward decls, and init blocks) half of a split `(module ...)`.
 (def xar-cpp-render-module-p2 (mstate stbl annotate docmap)
@@ -2335,7 +2377,7 @@
     (bind (p1 p2 split-mods) (xar-cpp-partition-scope forms 0 raw-vals nil nil (map))
       (let* ((need-fwd (xar-cpp-find-fwd-types forms 0 last-ty all-tys (map) env stbl (map)))
              (type-fwds (xar-cpp-emit-fwd-types-loop forms 0 last-ty need-fwd env stbl nil)))
-        (bind (env1 p1-str split-states) (xar-cpp-render-pass1 p1 last-ty all-tys need-fwd (map) split-mods (map) stbl annotate env docmap doc-pfx nil)
+        (bind (env1 p1-str split-states) (xar-cpp-render-pass1 p1 last-ty need-fwd all-tys split-mods (map) stbl annotate env docmap doc-pfx nil)
           (let ((t15-specs (xar-t15-cpp-collect-impl-decls forms env1 stbl nil)))
             (bind (fn-fwds0 fwd-set) (xar-cpp-collect-fwd-decls-loop forms 0 last-val raw-vals (map) env1 stbl nil (map))
               (let* ((fn-fwds (if (fx= (len fn-fwds0) 0)

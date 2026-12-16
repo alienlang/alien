@@ -36,7 +36,7 @@
   (seen-mask i64)
   (last-sec i64)
   (type-tags (vec i64))
-  (fn-tidxs (vec i64))
+  (fn-tidxs (list i64))
   (nimp i64)
   (ndef-fns i64)
   (code-cnt i64)
@@ -151,8 +151,18 @@
     ((and (fx= pcnt 1) (fx= (byte b p0) 126) (fx= rcnt 1) (fx= (byte b p2) 126)) 3)
     (t 0)))
 
+;; Fill a preallocated !vec backwards from a reversed i64 list in O(n) time and O(1) stack.
+(def- fill-rev-i64-vec ((xs (list i64)) (idx i64) (out (!vec i64))) -> (vec i64)
+  (if (or (null xs) (fx< idx 0))
+    out
+    (fill-rev-i64-vec (cdr xs) (fx- idx 1) (vec-set out idx (car xs)))))
+
+;; Convert a reversed i64 list of length n into a (vec i64) in O(n) time.
+(def- rev-i64-list-to-vec ((xs (list i64)) (n i64)) -> (vec i64)
+  (if (fx<= n 0) (vec) (fill-rev-i64-vec xs (fx- n 1) (vec-make n 0))))
+
 ;; Parse Section 1 (Type) entries and tag ()->i32 as 1, (i64,i64)->i64 as 2, and (i64)->i64 as 3.
-(def- parse-type-entries ((b str) (p i64) (end i64) (rem i64) (tags (vec i64))) -> (res/Result (pair (vec i64) i64) str)
+(def- parse-type-entries ((b str) (p i64) (end i64) (rem i64) (tags (list i64))) -> (res/Result (pair (list i64) i64) str)
   (cond
     ((fx= rem 0) (res/Ok (cons tags p)))
     ((or (fx>= p end) (not (fx= (byte b p) 96)))
@@ -166,18 +176,18 @@
            (if (or (fx< rcnt 0) (fx> (fx+ p2 rcnt) end))
              (res/Err "wasm type section truncated results")
              (let ((tag (functype-tag b p0 pcnt p2 rcnt)))
-               (parse-type-entries b (fx+ p2 rcnt) end (fx- rem 1) (vec-push tags tag))))))))))
+               (parse-type-entries b (fx+ p2 rcnt) end (fx- rem 1) (cons tag tags))))))))))
 
 ;; Parse Section 1 (Type) body and verify exact section end.
 (def- parse-type-sec ((b str) (start i64) (end i64) (st WasmScan)) -> WasmScan
   (let* ((cnt (leb-u32 b start end 0 0)) (n (at cnt 0)) (p (at cnt 1)))
     (if (fx< n 0) (scan-fail st "wasm type section bad count")
-      (match (parse-type-entries b p end n (wasmscan-type-tags st))
+      (match (parse-type-entries b p end n nil)
         ((res/Err e) (scan-fail st e))
         ((res/Ok pr)
          (if (not (fx= (cdr pr) end)) (scan-fail st "wasm type section trailing bytes")
            (make-wasmscan t "" (wasmscan-seen-mask st) (wasmscan-last-sec st)
-                          (car pr) (wasmscan-fn-tidxs st)
+                          (rev-i64-list-to-vec (car pr) n) (wasmscan-fn-tidxs st)
                           (wasmscan-nimp st) (wasmscan-ndef-fns st) (wasmscan-code-cnt st)
                           (wasmscan-fn-mask st) (wasmscan-pe-tidx st) (wasmscan-pr-tidx st) (wasmscan-pw-tidx st)
                           (wasmscan-mem-cnt st) (wasmscan-mem-min st) (wasmscan-mem-max st)
@@ -193,7 +203,7 @@
 ;; Record a validated TC1 env.port_* function import and its type index on WasmScan.
 (def- scan-add-port-imp ((st WasmScan) (bit i64) (tidx i64)) -> WasmScan
   (make-wasmscan t "" (wasmscan-seen-mask st) (wasmscan-last-sec st)
-                 (wasmscan-type-tags st) (vec-push (wasmscan-fn-tidxs st) tidx)
+                 (wasmscan-type-tags st) (cons tidx (wasmscan-fn-tidxs st))
                  (fx+ (wasmscan-nimp st) 1) (wasmscan-ndef-fns st) (wasmscan-code-cnt st)
                  (fxor (wasmscan-fn-mask st) bit)
                  (if (fx= bit 1) tidx (wasmscan-pe-tidx st))
@@ -246,12 +256,12 @@
     (if (fx< n 0) (scan-fail st "wasm import section bad count")
       (parse-imp-entries b p end n st))))
 
-;; Parse Section 3 (Function) type indices and append to fn-tidxs.
-(def- parse-fn-entries ((b str) (p i64) (end i64) (rem i64) (fns (vec i64))) -> (res/Result (pair (vec i64) i64) str)
+;; Parse Section 3 (Function) type indices and prepend onto reversed fn-tidxs list in O(n) time.
+(def- parse-fn-entries ((b str) (p i64) (end i64) (rem i64) (fns (list i64))) -> (res/Result (pair (list i64) i64) str)
   (if (fx= rem 0) (res/Ok (cons fns p))
     (let ((ti (leb-u32 b p end 0 0)))
       (if (fx< (at ti 0) 0) (res/Err "wasm function section bad typeidx")
-        (parse-fn-entries b (at ti 1) end (fx- rem 1) (vec-push fns (at ti 0)))))))
+        (parse-fn-entries b (at ti 1) end (fx- rem 1) (cons (at ti 0) fns))))))
 
 ;; Parse Section 3 (Function) body and verify exact section end.
 (def- parse-fn-sec ((b str) (start i64) (end i64) (st WasmScan)) -> WasmScan
@@ -451,10 +461,12 @@
             (not (fx= (byte b 4) 1)) (not (fx= (byte b 5) 0))
             (not (fx= (byte b 6) 0)) (not (fx= (byte b 7) 0)))
       (res/Err "invalid wasm 1.0 magic/version")
-      (let* ((st0 (make-wasmscan t "" 0 0 (vec) (vec) 0 0 -1 0 -1 -1 -1 0 0 0 -1 -1))
+      (let* ((st0 (make-wasmscan t "" 0 0 (vec) nil 0 0 -1 0 -1 -1 -1 0 0 0 -1 -1))
              (st (scan-sections b 8 n st0))
-             (tags (wasmscan-type-tags st)) (fidxs (wasmscan-fn-tidxs st))
-             (nimp (wasmscan-nimp st)) (iidx (wasmscan-init-idx st)) (sidx (wasmscan-step-idx st)))
+             (tags (wasmscan-type-tags st))
+             (nimp (wasmscan-nimp st))
+             (fidxs (rev-i64-list-to-vec (wasmscan-fn-tidxs st) (fx+ nimp (wasmscan-ndef-fns st))))
+             (iidx (wasmscan-init-idx st)) (sidx (wasmscan-step-idx st)))
         (cond
           ((not (wasmscan-ok st)) (res/Err (wasmscan-err st)))
           ((not (fx= (wasmscan-mem-cnt st) 1)) (res/Err "TC1 requires exactly 1 env.memory import"))

@@ -1,5 +1,6 @@
 # [Alien pure view (python) | 187 fns, 0 structs | 6 effectful]
 from __future__ import annotations
+from collections.abc import Sequence
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1641,21 +1642,25 @@ def xae_wire_pack(val):
         return val
 
 # Resolves a DAG wire slot (0 . literal) or (1 . node-id) against the unpacked node table.
-def xae_dag_resolve(sl, tbl: dict[Any, Any]):
+def xae_dag_resolve(sl, tbl: Sequence[Any]):
     if al_num_eq(head(sl), 0):
         return tail(sl)
     else:
-        return tbl.get(tail(sl))
+        id = tail(sl)
+        if (al_truthy(fixnump(id)) and (id >= 0) and (id < al_len(tbl))):
+            return al_at(tbl, id)
+        else:
+            return None
 
 # Resolves a list of DAG wire slots into a proper list of unpacked element values.
-def xae_dag_resolve_list(sls: list[Any], tbl: dict[Any, Any], acc: list[Any]) -> list[Any]:
+def xae_dag_resolve_list(sls: list[Any], tbl: Sequence[Any], acc: list[Any]) -> list[Any]:
     if (sls is None):
         return reverse(acc)
     else:
         return xae_dag_resolve_list(tail(sls), tbl, cons(xae_dag_resolve(head(sls), tbl), acc))
 
 # Resolves a list of (k-slot . v-slot) pairs into a native host map.
-def xae_dag_resolve_map(kvs: list[Any], tbl: dict[Any, Any], acc: dict[Any, Any]) -> dict[Any, Any]:
+def xae_dag_resolve_map(kvs: list[Any], tbl: Sequence[Any], acc: dict[Any, Any]) -> dict[Any, Any]:
     if (kvs is None):
         return acc
     else:
@@ -1663,7 +1668,7 @@ def xae_dag_resolve_map(kvs: list[Any], tbl: dict[Any, Any], acc: dict[Any, Any]
         return xae_dag_resolve_map(tail(kvs), tbl, map_put(acc, xae_dag_resolve(head(kv), tbl), xae_dag_resolve(tail(kv), tbl)))
 
 # Resolves a list of (k-slot . v-slot) pairs into a (key . val) entry list for a nan-map.
-def xae_dag_resolve_entries(kvs: list[Any], tbl: dict[Any, Any], acc: list[Any]) -> list[Any]:
+def xae_dag_resolve_entries(kvs: list[Any], tbl: Sequence[Any], acc: list[Any]) -> list[Any]:
     if (kvs is None):
         return reverse(acc)
     else:
@@ -1671,14 +1676,15 @@ def xae_dag_resolve_entries(kvs: list[Any], tbl: dict[Any, Any], acc: list[Any])
         return xae_dag_resolve_entries(tail(kvs), tbl, cons(cons(xae_dag_resolve(head(kv), tbl), xae_dag_resolve(tail(kv), tbl)), acc))
 
 # Iteratively reconstructs a shared DAG from its bottom-up wire node table in O(N) steps without recursion.
-def xae_wire_unpack_dag_loop(nodes: list[Any], i: int, n: int, tbl: dict[Any, Any]) -> dict[Any, Any]:
+# !unique: tbl: !vec
+def xae_wire_unpack_dag_loop(nodes: list[Any], i: int, n: int, tbl: list[Any]) -> list[Any]:
     if (i >= n):
         return tbl
     else:
         nd = al_at(nodes, i)
         tag = al_at(nd, 0)
         v = (xae_make_raw_struct(al_at(nd, 1), al_at(nd, 2)) if al_num_eq(tag, 0) else (cons(xae_dag_resolve(al_at(nd, 1), tbl), xae_dag_resolve(al_at(nd, 2), tbl)) if al_num_eq(tag, 1) else (vec(*(xae_dag_resolve_list(al_at(nd, 1), tbl, None))) if al_num_eq(tag, 2) else (xae_dag_resolve_map(al_at(nd, 1), tbl, {}) if al_num_eq(tag, 3) else xae_make_nan_map(xae_dag_resolve_map(al_at(nd, 1), tbl, {}), xae_dag_resolve_entries(al_at(nd, 2), tbl, None))))))
-        return xae_wire_unpack_dag_loop(nodes, al_wrap((i + 1)), n, map_put(tbl, i, v))
+        return xae_wire_unpack_dag_loop(nodes, al_wrap((i + 1)), n, vec_set(tbl, i, v))
 
 # Decodes a wire-packed DAG payload back into live evaluator values with an O(1) root check when unpacked.
 def xae_wire_unpack(val):
@@ -1687,7 +1693,8 @@ def xae_wire_unpack(val):
         al_eq(al_at(val, 0), sym("__xae_wire_dag")) and
         vecp(al_at(val, 2))):
         nodes = al_at(val, 2)
-        tbl = xae_wire_unpack_dag_loop(nodes, 0, al_len(nodes), {})
+        n = al_len(nodes)
+        tbl = xae_wire_unpack_dag_loop(nodes, 0, n, ([None] * n))
         return xae_dag_resolve(al_at(val, 1), tbl)
     else:
         return val

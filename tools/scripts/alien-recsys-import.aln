@@ -184,6 +184,78 @@
                    (passed (and (json/json-true-p (get p "passed")) (json/json-true-p (get delta "passed")))))
               (cons 'ok (put (put p "vs_fp32" delta) "passed" (json/json-bool passed))))))))))
 
+;; Swaps two indices inside an affine `!i64-vec` in place.
+(def- i64-swap ((v !i64-vec) (i i64) (j i64)) -> !i64-vec
+  (if (fx= i j)
+    v
+    (let* ((a (at v i))
+           (b (at v j))
+           ((v1 !i64-vec) (i64-vec-set v i b)))
+      (i64-vec-set v1 j a))))
+
+;; Returns the median of three i64 values for Quickselect pivot selection.
+(def- med3-i64 ((a i64) (b i64) (c i64)) -> i64
+  (cond
+    ((fx<= a b) (cond ((fx<= b c) b) ((fx<= a c) c) (t a)))
+    ((fx<= a c) a)
+    ((fx<= b c) c)
+    (t b)))
+
+;; Max-heap sift-down within subrange `v[base..base+sz)` for Introselect fallback heapsort.
+(def- heap-sift-max ((v !i64-vec) (base i64) (i i64) (sz i64)) -> !i64-vec
+  (let ((l (fx+ (fxshl i 1) 1)))
+    (if (fx>= l sz)
+      v
+      (let* ((r (fx+ l 1))
+             (b1 (if (fx> (at v (fx+ base l)) (at v (fx+ base i))) l i))
+             (big (if (and (fx< r sz) (fx> (at v (fx+ base r)) (at v (fx+ base b1)))) r b1)))
+        (if (fx= big i)
+          v
+          (heap-sift-max (i64-swap v (fx+ base i) (fx+ base big)) base big sz))))))
+
+;; Builds a max-heap over `v[base..base+sz)` bottom-up.
+(def- heap-build ((v !i64-vec) (base i64) (i i64) (sz i64)) -> !i64-vec
+  (if (fx< i 0)
+    v
+    (heap-build (heap-sift-max v base i sz) base (fx- i 1) sz)))
+
+;; Drains a max-heap over `v[base..base+sz)` into ascending sorted order in place.
+(def- heap-drain ((v !i64-vec) (base i64) (sz i64)) -> !i64-vec
+  (if (fx<= sz 1)
+    v
+    (let* ((last (fx- sz 1))
+           ((v1 !i64-vec) (i64-swap v base (fx+ base last))))
+      (heap-drain (heap-sift-max v1 base 0 last) base last))))
+
+;; Sorts `v[lo..hi]` ascending in place in O(N log N) worst-case time as Introselect fallback.
+(def- heapsort-range ((v !i64-vec) (lo i64) (hi i64)) -> !i64-vec
+  (let* ((sz (fx+ (fx- hi lo) 1))
+         ((vh !i64-vec) (heap-build v lo (fx- (fxshr sz 1) 1) sz)))
+    (heap-drain vh lo sz)))
+
+;; Three-way Dutch National Flag partition step for in-place Introselect returning the partitioned `!i64-vec`.
+(def- qsel-part ((v !i64-vec) (lo i64) (hi i64) (k i64) (budget i64) (piv i64) (lt i64) (i i64) (gt i64)) -> !i64-vec
+  (if (fx> i gt)
+    (cond
+      ((fx< k lt) (qsel-range v lo (fx- lt 1) k (fx- budget 1)))
+      ((fx> k gt) (qsel-range v (fx+ gt 1) hi k (fx- budget 1)))
+      (t v))
+    (let ((x (at v i)))
+      (cond
+        ((fx< x piv) (qsel-part (i64-swap v lt i) lo hi k budget piv (fx+ lt 1) (fx+ i 1) gt))
+        ((fx> x piv) (qsel-part (i64-swap v i gt) lo hi k budget piv lt i (fx- gt 1)))
+        (t (qsel-part v lo hi k budget piv lt (fx+ i 1) gt))))))
+
+;; Partitions `v[lo..hi]` in place so `v[k]` holds the exact `k`-th smallest element and `v[k+1..hi] >= v[k]`.
+(def- qsel-range ((v !i64-vec) (lo i64) (hi i64) (k i64) (budget i64)) -> !i64-vec
+  (cond
+    ((fx>= lo hi) v)
+    ((fx<= budget 0) (heapsort-range v lo hi))
+    (t
+     (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
+            (piv (med3-i64 (at v lo) (at v mid) (at v hi))))
+       (qsel-part v lo hi k budget piv lo lo hi)))))
+
 ;; Collects warm end-to-end daemon times (upload, plan run, and download) and threads the plan cache.
 (def- samples! ((link (sq/RtLink (!io !fs !fs-ro !net !try))) (model sq/ServeModel)
                  (req rs/PredictRequest) (n i64) (acc (list i64))) -> (pair sym any) (!io !fs !fs-ro !net !try)
@@ -195,14 +267,22 @@
       (cond
         ((eq (car r) 'err) (cons 'err (cons model (cdr r))))
         ((fx= n 1)
-         (cons 'ok (cons (nth 1 (cdr r)) (sx/sort-i64s (cons ns acc)))))
+         (cons 'ok (cons (nth 1 (cdr r)) (cons ns acc))))
         (t (samples! link (nth 1 (cdr r)) req (fx- n 1) (cons ns acc)))))))
 
-;; Calculates nearest-rank percentiles; speedup is not fabricated if a baseline was not supplied.
+;; Calculates nearest-rank percentiles via in-place `!i64-vec` Introselect; speedup is not fabricated without a baseline.
 (def- latency-report ((times (list i64)) (gold (list any))) -> (map str any)
   (if (null times) (map)
-    (let* ((n (len times)) (p50 (f64/ (f64 (nth (fx/ n 2) times)) 1000.0))
-           (p95 (f64/ (f64 (nth (fx- (fx/ (fx+ (fx* n 95) 99) 100) 1) times)) 1000.0))
+    (let* (((v0 !i64-vec) (i64-vec-from-list times))
+           (n (len v0))
+           (k50 (fx/ n 2))
+           (k95 (fx- (fx/ (fx+ (fx* n 95) 99) 100) 1))
+           ((v1 !i64-vec) (qsel-range v0 0 (fx- n 1) k50 64))
+           (val50 (at v1 k50))
+           ((v2 !i64-vec) (if (fx> k95 k50) (qsel-range v1 (fx+ k50 1) (fx- n 1) k95 64) v1))
+           (val95 (at v2 k95))
+           (p50 (f64/ (f64 val50) 1000.0))
+           (p95 (f64/ (f64 val95) 1000.0))
            (base (if (null gold) nil (nth 3 gold)))
            (m (put (put (put (map) "samples" n) "daemon_p50_us" p50) "daemon_p95_us" p95)))
       (if (and base (f64> p50 0.0)) (put (put m "torch_median_us" (f64 base)) "speedup" (f64/ (f64 base) p50)) m))))

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 40 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 52 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -286,27 +286,219 @@ pub fn xal_as_fresh_slots(slots: Vec<(String, Symbol)>, live: HashMap<String, St
     }
 }
 
-/// Formats an indented block by prefixing `pad` to every line of `s`.
-pub fn xal_as_indent(s: String, pad: String) -> String {
-    xal_as_indent_loop(s, 0, s.len(), pad, vec![pad])
+/// Advances index `i` past a maximal contiguous run of Lean identifier bytes in `src`.
+// local
+fn xal_as_scan_ident_end(src: String, slen: i64, i: i64) -> i64 {
+    if ((i < slen) && al_truthy(&(xal_as_ident_byte_p(al_at(src, i))))) {
+        xal_as_scan_ident_end(src, slen, al_wrap((i + 1)))
+    } else {
+        i
+    }
 }
 
-/// Tail-recursively inserts `pad` after each newline in `s`.
+/// Collects all whole-token Lean identifiers occurring outside double-quoted strings in `src` into `acc`.
 // local
-fn xal_as_indent_loop(s: String, i: i64, n: i64, pad: String, acc: Vec<String>) -> String {
-    let hit = bytes_find_byte(s, i, 10);
-    if (hit < 0) {
-        bytes_concat(reverse(cons((&s[i..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)))
-    } else if (al_wrap((hit + 1)) == n) {
-        bytes_concat(reverse(cons((&s[i..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)))
+fn xal_as_collect_idents_loop(src: String, slen: i64, i: i64, in_str: bool, acc: HashMap<String, bool>) -> HashMap<String, bool> {
+    if (i >= slen) {
+        acc
     } else {
-        xal_as_indent_loop(s, al_wrap((hit + 1)), n, pad, cons(
-            pad,
-            cons(
-                (&s[i..al_wrap((hit + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                acc
-            )
-        ))
+        let c = al_at(src, i);
+        if al_truthy(&(in_str)) {
+            if (c == 92) {
+                xal_as_collect_idents_loop(src, slen, al_wrap((i + 2)), true, acc)
+            } else if (c == 34) {
+                xal_as_collect_idents_loop(src, slen, al_wrap((i + 1)), None, acc)
+            } else {
+                xal_as_collect_idents_loop(src, slen, al_wrap((i + 1)), true, acc)
+            }
+        } else if (c == 34) {
+            xal_as_collect_idents_loop(src, slen, al_wrap((i + 1)), true, acc)
+        } else if al_truthy(&(xal_as_ident_byte_p(c))) {
+            let j = xal_as_scan_ident_end(src, slen, al_wrap((i + 1)));
+            let tok = (&src[i..j] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            let acc2 = (if acc.contains_key(tok) { acc } else { map_put(acc, tok, true) });
+            xal_as_collect_idents_loop(src, slen, j, None, acc2)
+        } else {
+            xal_as_collect_idents_loop(src, slen, al_wrap((i + 1)), None, acc)
+        }
+    }
+}
+
+/// Returns `nm` when present in `used`, else `"_"` to suppress unused-variable warnings.
+// local
+fn xal_as_blank_from_set(nm: String, used: HashMap<String, bool>) -> String {
+    if ((nm.len() > 0) && (!(nm == "_")) && used.contains_key(nm)) {
+        nm
+    } else {
+        "_"
+    }
+}
+
+/// Appends `n` closing parentheses onto `sb`.
+// local
+// !unique: sb: !strbuf, -> !strbuf
+fn xal_as_push_rparens(sb: Strbuf, n: i64) -> Strbuf {
+    if (n <= 0) {
+        sb
+    } else {
+        xal_as_push_rparens(strbuf_push_byte_bang(sb, 41), al_wrap((n - 1)))
+    }
+}
+
+/// Tail-recursively formats a right-nested Lean tuple pattern into `sb`, blanking names absent from `used`.
+// local
+// !unique: sb: !strbuf
+fn xal_as_tuple_pat_sb(vs: Vec<String>, used: HashMap<String, bool>, opens: i64, sb: Strbuf) -> String {
+    if tail(vs).is_none() {
+        let sb1: Strbuf = strbuf_push_str_bang(sb, xal_as_blank_from_set(head(vs), used)); // !unique
+        let sb2: Strbuf = xal_as_push_rparens(sb1, opens); // !unique
+        strbuf_to_str(sb2)
+    } else {
+        let sb1: Strbuf = strbuf_push_byte_bang(sb, 40); // !unique
+        let sb2: Strbuf = strbuf_push_str_bang(sb1, xal_as_blank_from_set(head(vs), used)); // !unique
+        let sb3: Strbuf = strbuf_push_str_bang(sb2, ", "); // !unique
+        xal_as_tuple_pat_sb(tail(vs), used, al_wrap((opens + 1)), sb3)
+    }
+}
+
+/// Formats a right-nested Lean pattern tuple blanking any variable absent from `used`.
+// local
+fn xal_as_tuple_pat_set(vs: Vec<String>, used: HashMap<String, bool>) -> String {
+    if vs.is_none() {
+        "_"
+    } else if tail(vs).is_none() {
+        xal_as_blank_from_set(head(vs), used)
+    } else {
+        xal_as_tuple_pat_sb(vs, used, 0, strbuf_new(64))
+    }
+}
+
+/// Appends `n` ASCII space bytes onto `sb` in 64-byte chunks.
+// local
+// !unique: sb: !strbuf, -> !strbuf
+fn xal_as_push_spaces(sb: Strbuf, n: i64) -> Strbuf {
+    let sp64 = "                                                                ";
+    if (n <= 0) {
+        sb
+    } else if (n >= 64) {
+        xal_as_push_spaces(strbuf_push_str_bang(sb, sp64), al_wrap((n - 64)))
+    } else {
+        strbuf_push_slice_bang(sb, sp64, 0, n)
+    }
+}
+
+/// Tail-recursively appends `s[i..n)` into `sb`, inserting `sp` spaces after every internal newline.
+// local
+// !unique: sb: !strbuf, -> !strbuf
+fn xal_as_push_indented_loop(sb: Strbuf, s: String, i: i64, n: i64, sp: i64) -> Strbuf {
+    let hit = bytes_find_byte(s, i, 10);
+    if ((hit < 0) || (al_wrap((hit + 1)) == n)) {
+        strbuf_push_slice_bang(sb, s, i, n)
+    } else {
+        let sb1: Strbuf = strbuf_push_slice_bang(sb, s, i, al_wrap((hit + 1))); // !unique
+        let sb2: Strbuf = xal_as_push_spaces(sb1, sp); // !unique
+        xal_as_push_indented_loop(sb2, s, al_wrap((hit + 1)), n, sp)
+    }
+}
+
+/// Appends `s` into `sb` with `sp` leading spaces on its first line and after every internal newline.
+// local
+// !unique: sb: !strbuf, -> !strbuf
+fn xal_as_push_indented(sb: Strbuf, s: String, sp: i64) -> Strbuf {
+    if (sp <= 0) {
+        strbuf_push_str_bang(sb, s)
+    } else {
+        xal_as_push_indented_loop(xal_as_push_spaces(sb, sp), s, 0, s.len(), sp)
+    }
+}
+
+/// Tail-recursively appends `s[i..n)` into `sb`, inserting `pad` after every internal newline.
+// local
+// !unique: sb: !strbuf
+fn xal_as_indent_sb(sb: Strbuf, s: String, i: i64, n: i64, pad: String) -> String {
+    let hit = bytes_find_byte(s, i, 10);
+    if ((hit < 0) || (al_wrap((hit + 1)) == n)) {
+        strbuf_to_str(strbuf_push_slice_bang(sb, s, i, n))
+    } else {
+        let sb1: Strbuf = strbuf_push_slice_bang(sb, s, i, al_wrap((hit + 1))); // !unique
+        let sb2: Strbuf = strbuf_push_str_bang(sb1, pad); // !unique
+        xal_as_indent_sb(sb2, s, al_wrap((hit + 1)), n, pad)
+    }
+}
+
+/// Formats an indented block by prefixing `pad` to every line of `s`.
+pub fn xal_as_indent(s: String, pad: String) -> String {
+    let n = s.len();
+    xal_as_indent_sb(strbuf_push_str_bang(strbuf_new(al_wrap((n + pad.len()))), pad), s, 0, n, pad)
+}
+
+/// Builds `(cons header-str adds-indent-p)` for one step against the live `used` identifier set, or `(cons "" nil)` for unknown tags.
+// local
+fn xal_as_step_header(st: Vec<Val>, used: HashMap<String, bool>) -> (String, bool) {
+    let tag = al_at(st, 0);
+    if al_eq(tag, sym("let-val")) {
+        cons(
+            concat("let ", xal_as_blank_from_set(al_at(st, 1), used), " : ", al_at(st, 2), " := ", al_at(st, 3), "\n"),
+            None
+        )
+    } else if al_eq(tag, sym("let-tuple")) {
+        cons(concat("let ", xal_as_tuple_pat_set(al_at(st, 1), used), " := ", al_at(st, 2), "\n"), None)
+    } else if al_eq(tag, sym("opt-val")) {
+        cons(
+            concat("match ", al_at(st, 2), " with\n", "| none => SRes.trap ", al_at(st, 3), "\n", "| some ", xal_as_blank_from_set(al_at(st, 1), used), " =>\n"),
+            true
+        )
+    } else if al_eq(tag, sym("opt-pair")) {
+        cons(
+            concat("match ", al_at(st, 3), " with\n", "| none => SRes.trap ", al_at(st, 4), "\n", "| some (", xal_as_blank_from_set(al_at(st, 1), used), ", ", xal_as_blank_from_set(al_at(st, 2), used), ") =>\n"),
+            true
+        )
+    } else if al_eq(tag, sym("sres-sub")) {
+        cons(
+            concat("match ", al_at(st, 3), " with\n", "| SRes.trap ms_t => SRes.trap ms_t\n", "| SRes.outOfFuel ms_o => SRes.outOfFuel ms_o\n", "| SRes.ok ", xal_as_blank_from_set(al_at(st, 1), used), " ", xal_as_tuple_pat_set(al_at(st, 2), used), " =>\n"),
+            true
+        )
+    } else if al_eq(tag, sym("sres-call")) {
+        cons(
+            concat("match ", al_at(st, 1), " with\n", "| SRes.trap ", al_at(st, 3), " => SRes.trap ", al_at(st, 4), "\n", "| SRes.outOfFuel ", al_at(st, 5), " => SRes.outOfFuel ", al_at(st, 6), "\n", "| SRes.ok ", xal_as_blank_from_set(al_at(st, 2), used), " ", xal_as_tuple_pat_set(al_at(st, 7), used), " =>\n"),
+            true
+        )
+    } else {
+        cons("", None)
+    }
+}
+
+/// Resolves innermost-first `steps` into outermost-first `(header . adds-indent-p)` items while accumulating used identifiers.
+// local
+fn xal_as_resolve_steps(steps: Vec<Vec<Val>>, used: HashMap<String, bool>, acc: Vec<(String, bool)>) -> Vec<(String, bool)> {
+    if steps.is_none() {
+        acc
+    } else {
+        let item = xal_as_step_header(head(steps), used);
+        let hdr = head(item);
+        if (hdr.len() == 0) {
+            xal_as_resolve_steps(tail(steps), used, acc)
+        } else {
+            xal_as_resolve_steps(tail(steps), xal_as_collect_idents_loop(hdr, hdr.len(), 0, None, used), cons(item, acc))
+        }
+    }
+}
+
+/// Emits outermost-first step headers and final `body` into `sb` directly at each line's exact indentation depth.
+// local
+// !unique: sb: !strbuf
+fn xal_as_emit_steps_sb(items: Vec<(String, bool)>, depth: i64, body: String, sb: Strbuf) -> String {
+    if items.is_none() {
+        if (body.len() == 0) {
+            strbuf_to_str(sb)
+        } else {
+            strbuf_to_str(xal_as_push_indented(sb, body, al_wrap((depth * 2))))
+        }
+    } else {
+        let it = head(items);
+        let sb1: Strbuf = xal_as_push_indented(sb, head(it), al_wrap((depth * 2))); // !unique
+        let nd = (if al_truthy(&(tail(it))) { al_wrap((depth + 1)) } else { depth });
+        xal_as_emit_steps_sb(tail(items), nd, body, sb1)
     }
 }
 
@@ -315,10 +507,13 @@ pub fn xal_as_wrap_steps(steps: Vec<Vec<Val>>, body: String) -> String {
     if steps.is_none() {
         body
     } else {
-        let st = head(steps);
-        let tag = al_at(st, 0);
-        let next = (if al_eq(tag, sym("let-val")) { concat("let ", xal_as_blank_unused(al_at(st, 1), body), " : ", al_at(st, 2), " := ", al_at(st, 3), "\n", body) } else { (if al_eq(tag, sym("let-tuple")) { concat("let ", xal_as_tuple_pat(al_at(st, 1), body), " := ", al_at(st, 2), "\n", body) } else { (if al_eq(tag, sym("opt-val")) { concat("match ", al_at(st, 2), " with\n", "| none => SRes.trap ", al_at(st, 3), "\n", "| some ", xal_as_blank_unused(al_at(st, 1), body), " =>\n", xal_as_indent(body, "  ")) } else { (if al_eq(tag, sym("opt-pair")) { concat("match ", al_at(st, 3), " with\n", "| none => SRes.trap ", al_at(st, 4), "\n", "| some (", xal_as_blank_unused(al_at(st, 1), body), ", ", xal_as_blank_unused(al_at(st, 2), body), ") =>\n", xal_as_indent(body, "  ")) } else { (if al_eq(tag, sym("sres-sub")) { concat("match ", al_at(st, 3), " with\n", "| SRes.trap ms_t => SRes.trap ms_t\n", "| SRes.outOfFuel ms_o => SRes.outOfFuel ms_o\n", "| SRes.ok ", xal_as_blank_unused(al_at(st, 1), body), " ", xal_as_tuple_pat(al_at(st, 2), body), " =>\n", xal_as_indent(body, "  ")) } else { (if al_eq(tag, sym("sres-call")) { concat("match ", al_at(st, 1), " with\n", "| SRes.trap ", al_at(st, 3), " => SRes.trap ", al_at(st, 4), "\n", "| SRes.outOfFuel ", al_at(st, 5), " => SRes.outOfFuel ", al_at(st, 6), "\n", "| SRes.ok ", xal_as_blank_unused(al_at(st, 2), body), " ", xal_as_tuple_pat(al_at(st, 7), body), " =>\n", xal_as_indent(body, "  ")) } else { body }) }) }) }) }) });
-        xal_as_wrap_steps(tail(steps), next)
+        let used = xal_as_collect_idents_loop(body, body.len(), 0, None, HashMap::new());
+        let items = xal_as_resolve_steps(steps, used, None);
+        if items.is_none() {
+            body
+        } else {
+            xal_as_emit_steps_sb(items, 0, body, strbuf_new(al_wrap((body.len() + 256))))
+        }
     }
 }
 
