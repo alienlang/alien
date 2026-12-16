@@ -46,7 +46,8 @@ pub mod acr_h2_hpack {
         HpackStrErr(String),
     }
 
-    /// RFC 7541 HPACK dynamic table state stored as an O(1)-indexed sequence map [tail..head) (head - 1 is newest).
+    /// RFC 7541 HPACK dynamic table state stored as an O(1)-indexed sequence map [tail..head) (head - 1 is newest)
+    /// with reverse name and (name, value) newest-seq maps for O(1) encoder lookups.
     pub struct HpackCtx {
         pub table: HashMap<i64, (String, String)>,
         pub tail: i64,
@@ -57,10 +58,12 @@ pub mod acr_h2_hpack {
         pub huff: H2HuffTable,
         pub pending_upd: i64,
         pub static_names: HashMap<String, i64>,
+        pub by_name: HashMap<String, i64>,
+        pub by_pair: HashMap<String, HashMap<String, i64>>,
     }
 
-    pub fn make_hpackctx(table: HashMap<i64, (String, String)>, tail: i64, head: i64, size: i64, max_size: i64, proto_max_size: i64, huff: H2HuffTable, pending_upd: i64, static_names: HashMap<String, i64>) -> HpackCtx {
-        HpackCtx { table, tail, head, size, max_size, proto_max_size, huff, pending_upd, static_names }
+    pub fn make_hpackctx(table: HashMap<i64, (String, String)>, tail: i64, head: i64, size: i64, max_size: i64, proto_max_size: i64, huff: H2HuffTable, pending_upd: i64, static_names: HashMap<String, i64>, by_name: HashMap<String, i64>, by_pair: HashMap<String, HashMap<String, i64>>) -> HpackCtx {
+        HpackCtx { table, tail, head, size, max_size, proto_max_size, huff, pending_upd, static_names, by_name, by_pair }
     }
 
     /// Internal result of decoding an HPACK header block (mirrors HpackDecodeRes).
@@ -797,91 +800,85 @@ pub mod acr_h2_hpack {
         ]
     }
 
-    /// Count how many Huffman symbols have each bit length 1..30.
+    /// Count how many Huffman symbols have each bit length 1..30 in place.
     // local
+    // !unique: counts: !i64-vec
     fn huff_count_lens(lens: Vec<i64>, i: i64, counts: Vec<i64>) -> Vec<i64> {
         if (i >= 257) {
             counts
         } else {
             let bl = al_at(lens, i);
-            let c1 = i64_vec_set(counts, bl, al_wrap((al_vec_ref(counts, bl) + 1)));
+            let c1: Vec<i64> = i64_vec_set(counts, bl, al_wrap((al_vec_ref(counts, bl) + 1))); // !unique
             huff_count_lens(lens, al_wrap((i + 1)), c1)
         }
     }
 
-    /// Compute the starting canonical Huffman code for each bit length 1..30.
+    /// Compute the starting canonical Huffman code for each bit length 1..30 in place.
     // local
-    fn huff_next_codes(counts: Vec<i64>, bl: i64, code: i64, next_c: Vec<i64>) -> Vec<i64> {
+    // !unique: next_c: !i64-vec, -> !i64-vec
+    fn huff_next_codes(counts: &[i64], bl: i64, code: i64, next_c: Vec<i64>) -> Vec<i64> {
         if (bl > 30) {
             next_c
         } else {
             let nc = al_wrap((al_wrap((code + al_vec_ref(counts, al_wrap((bl - 1))))) << 1));
-            let next_c1 = i64_vec_set(next_c, bl, nc);
+            let next_c1: Vec<i64> = i64_vec_set(next_c, bl, nc); // !unique
             huff_next_codes(counts, al_wrap((bl + 1)), nc, next_c1)
         }
     }
 
-    /// Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order.
+    /// Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order in place.
     // local
+    // !unique: next_c: !i64-vec, codes: !i64-vec
     fn huff_assign_codes(lens: Vec<i64>, next_c: Vec<i64>, i: i64, codes: Vec<i64>) -> Vec<i64> {
         if (i >= 257) {
             codes
         } else {
             let bl = al_at(lens, i);
             let c = al_vec_ref(next_c, bl);
-            let codes1 = i64_vec_set(codes, i, c);
-            let next_c1 = i64_vec_set(next_c, bl, al_wrap((c + 1)));
+            let codes1: Vec<i64> = i64_vec_set(codes, i, c); // !unique
+            let next_c1: Vec<i64> = i64_vec_set(next_c, bl, al_wrap((c + 1))); // !unique
             huff_assign_codes(lens, next_c1, al_wrap((i + 1)), codes1)
         }
     }
 
-    /// Insert one Huffman symbol codeword into the binary decode trie, returning updated HuffTrieAcc.
+    /// Populate the 520-node Huffman decode trie in place across all 257 symbols (self-tail, zero COW).
     // local
-    fn huff_trie_insert_bits(left: Vec<i64>, right: Vec<i64>, syms: Vec<i64>, node: i64, code: i64, bit_idx: i64, sym_2: i64, alloc: i64) -> HuffTrieAcc {
-        if (bit_idx < 0) {
-            make_hufftrieacc(left, right, i64_vec_set(syms, node, sym_2), alloc)
+    // !unique: left: !i64-vec, right: !i64-vec, syms: !i64-vec
+    fn huff_trie_build(codes: Vec<i64>, lens: Vec<i64>, left: Vec<i64>, right: Vec<i64>, syms: Vec<i64>, i: i64, node: i64, code: i64, bit_idx: i64, alloc: i64) -> H2HuffTable {
+        if (i >= 257) {
+            make_h2hufftable(codes, lens, left, right, syms)
+        } else if (bit_idx < 0) {
+            let syms1: Vec<i64> = i64_vec_set(syms, node, i); // !unique
+            let ni = al_wrap((i + 1));
+            if (ni >= 257) {
+                make_h2hufftable(codes, lens, left, right, syms1)
+            } else {
+                huff_trie_build(codes, lens, left, right, syms1, ni, 0, al_vec_ref(codes, ni), al_wrap((al_at(lens, ni) - 1)), alloc)
+            }
         } else {
             let b = ((code >> (bit_idx & 63)) & 1);
             let child = (if (b == 0) { al_vec_ref(left, node) } else { al_vec_ref(right, node) });
             if (child >= 0) {
-                huff_trie_insert_bits(left, right, syms, child, code, al_wrap((bit_idx - 1)), sym_2, alloc)
+                huff_trie_build(codes, lens, left, right, syms, i, child, code, al_wrap((bit_idx - 1)), alloc)
             } else {
                 let nn = alloc;
                 if (b == 0) {
-                    huff_trie_insert_bits(i64_vec_set(left, node, nn), right, syms, nn, code, al_wrap((bit_idx - 1)), sym_2, al_wrap((alloc + 1)))
+                    huff_trie_build(codes, lens, i64_vec_set(left, node, nn), right, syms, i, nn, code, al_wrap((bit_idx - 1)), al_wrap((alloc + 1)))
                 } else {
-                    huff_trie_insert_bits(left, i64_vec_set(right, node, nn), syms, nn, code, al_wrap((bit_idx - 1)), sym_2, al_wrap((alloc + 1)))
+                    huff_trie_build(codes, lens, left, i64_vec_set(right, node, nn), syms, i, nn, code, al_wrap((bit_idx - 1)), al_wrap((alloc + 1)))
                 }
             }
         }
     }
 
-    /// Populate the Huffman decode trie for all 257 symbols (0..255 + EOS=256).
-    // local
-    fn huff_trie_build(codes: Vec<i64>, lens: Vec<i64>, left: Vec<i64>, right: Vec<i64>, syms: Vec<i64>, i: i64, alloc: i64) -> HuffTrieAcc {
-        if (i >= 257) {
-            make_hufftrieacc(left, right, syms, alloc)
-        } else {
-            let acc1 = huff_trie_insert_bits(left, right, syms, 0, al_vec_ref(codes, i), al_wrap((al_at(lens, i) - 1)), i, alloc);
-            huff_trie_build(codes, lens, hufftrieacc_left(acc1), hufftrieacc_right(acc1), hufftrieacc_syms(acc1), al_wrap((i + 1)), hufftrieacc_alloc(acc1))
-        }
-    }
-
-    /// Construct the complete RFC 7541 Appendix B Huffman encode and decode tables.
+    /// Construct the complete RFC 7541 Appendix B Huffman encode and decode tables with zero COW copies.
     // local
     fn build_huff_table() -> H2HuffTable {
         let lens = huff_bitlens_vec();
         let counts = huff_count_lens(lens, 0, vec![0; (32) as usize]);
-        let next_c = huff_next_codes(counts, 1, 0, vec![0; (32) as usize]);
+        let next_c: Vec<i64> = huff_next_codes(&counts, 1, 0, vec![0; (32) as usize]); // !unique
         let codes = huff_assign_codes(lens, next_c, 0, vec![0; (257) as usize]);
-        let tacc = huff_trie_build(codes, lens, vec![-1; (520) as usize], vec![-1; (520) as usize], vec![-1; (520) as usize], 0, 1);
-        make_h2hufftable(
-            codes,
-            lens,
-            hufftrieacc_left(tacc),
-            hufftrieacc_right(tacc),
-            hufftrieacc_syms(tacc)
-        )
+        huff_trie_build(codes, lens, vec![-1; (520) as usize], vec![-1; (520) as usize], vec![-1; (520) as usize], 0, 0, codes[0], al_wrap((al_at(lens, 0) - 1)), 1)
     }
 
     /// Drain the up-to-four trailing bytes (lowest byte first) and join output once.
@@ -1050,26 +1047,52 @@ pub mod acr_h2_hpack {
             msz,
             build_huff_table(),
             -1,
-            hpack_index_names(61, HashMap::new())
+            hpack_index_names(61, HashMap::new()),
+            HashMap::new(),
+            HashMap::new()
         )
     }
 
-    /// Evict oldest entries in O(1) per evicted entry until dynamic table size fits within target-max;
-    /// emptying the table resets sequence indices to 0 in O(1) to prevent O(N^2) churn and 61-bit growth.
+    /// Drop an evicted entry's reverse-index binding from by-pair when seq is still the newest binding.
     // local
-    fn hpack_evict(tbl: HashMap<i64, (String, String)>, tail_2: i64, head_2: i64, sz: i64, target_max: i64) -> (HashMap<i64, (String, String)>, i64, i64, i64) {
+    fn hpack_unindex_pair(bp: HashMap<String, HashMap<String, i64>>, name: String, val: String, seq: i64) -> HashMap<String, HashMap<String, i64>> {
+        if (!bp.contains_key(name)) {
+            bp
+        } else {
+            let vm = bp.get(name);
+            if (!(al_map_get_or(vm, val, -1) == seq)) {
+                bp
+            } else {
+                let vm1 = map_del(vm, val);
+                if (vm1.len() == 0) {
+                    map_del(bp, name)
+                } else {
+                    map_put(bp, name, vm1)
+                }
+            }
+        }
+    }
+
+    /// Evict oldest entries in O(1) per evicted entry until dynamic table size fits within target-max;
+    /// emptying the table resets sequence indices and reverse maps to empty in O(1).
+    // local
+    fn hpack_evict(tbl: HashMap<i64, (String, String)>, bn: HashMap<String, i64>, bp: HashMap<String, HashMap<String, i64>>, tail_2: i64, head_2: i64, sz: i64, target_max: i64) -> (HashMap<i64, (String, String)>, HashMap<String, i64>, HashMap<String, HashMap<String, i64>>, i64, i64, i64) {
         if ((target_max <= 0) || (tail_2 >= head_2)) {
-            (HashMap::new(), 0, 0, 0)
+            (HashMap::new(), HashMap::new(), HashMap::new(), 0, 0, 0)
         } else if (sz <= target_max) {
-            (tbl, tail_2, head_2, sz)
+            (tbl, bn, bp, tail_2, head_2, sz)
         } else {
             let old = tbl.get(tail_2);
-            let esz = hpack_entry_size(head(old), tail(old));
+            let on = head(old);
+            let ov = tail(old);
+            let esz = hpack_entry_size(on, ov);
             let ntail = al_wrap((tail_2 + 1));
             if (ntail >= head_2) {
-                (HashMap::new(), 0, 0, 0)
+                (HashMap::new(), HashMap::new(), HashMap::new(), 0, 0, 0)
             } else {
-                hpack_evict(map_del(tbl, tail_2), ntail, head_2, al_wrap((sz - esz)), target_max)
+                let bn1 = (if (al_map_get_or(bn, on, -1) == tail_2) { map_del(bn, on) } else { bn });
+                let bp1 = hpack_unindex_pair(bp, on, ov, tail_2);
+                hpack_evict(map_del(tbl, tail_2), bn1, bp1, ntail, head_2, al_wrap((sz - esz)), target_max)
             }
         }
     }
@@ -1077,7 +1100,7 @@ pub mod acr_h2_hpack {
     /// Update the HPACK context's active max dynamic table size (clamped >= 0), evicting entries as needed.
     pub fn acr_h2_hpack_set_max_size(ctx: HpackCtx, new_max: i64) -> HpackCtx {
         let nm = (if (new_max < 0) { 0 } else { new_max });
-        let (tbl, tail_2, head_2, sz): (HashMap<i64, (String, String)>, i64, i64, i64) = hpack_evict(hpackctx_table(ctx), hpackctx_tail(ctx), hpackctx_head(ctx), hpackctx_size(ctx), nm);
+        let (tbl, bn, bp, tail_2, head_2, sz): (HashMap<i64, (String, String)>, HashMap<String, i64>, HashMap<String, HashMap<String, i64>>, i64, i64, i64) = hpack_evict(hpackctx_table(ctx), hpackctx_by_name(ctx), hpackctx_by_pair(ctx), hpackctx_tail(ctx), hpackctx_head(ctx), hpackctx_size(ctx), nm);
         make_hpackctx(
             tbl,
             tail_2,
@@ -1087,7 +1110,9 @@ pub mod acr_h2_hpack {
             hpackctx_proto_max_size(ctx),
             hpackctx_huff(ctx),
             hpackctx_pending_upd(ctx),
-            hpackctx_static_names(ctx)
+            hpackctx_static_names(ctx),
+            bn,
+            bp
         )
     }
 
@@ -1098,7 +1123,7 @@ pub mod acr_h2_hpack {
         let old_max = hpackctx_max_size(ctx);
         let eff_max = fx_min(old_max, pm);
         let pend = (if (eff_max == old_max) { hpackctx_pending_upd(ctx) } else { eff_max });
-        let (tbl, tail_2, head_2, sz): (HashMap<i64, (String, String)>, i64, i64, i64) = hpack_evict(hpackctx_table(ctx), hpackctx_tail(ctx), hpackctx_head(ctx), hpackctx_size(ctx), eff_max);
+        let (tbl, bn, bp, tail_2, head_2, sz): (HashMap<i64, (String, String)>, HashMap<String, i64>, HashMap<String, HashMap<String, i64>>, i64, i64, i64) = hpack_evict(hpackctx_table(ctx), hpackctx_by_name(ctx), hpackctx_by_pair(ctx), hpackctx_tail(ctx), hpackctx_head(ctx), hpackctx_size(ctx), eff_max);
         make_hpackctx(
             tbl,
             tail_2,
@@ -1108,13 +1133,16 @@ pub mod acr_h2_hpack {
             pm,
             hpackctx_huff(ctx),
             pend,
-            hpackctx_static_names(ctx)
+            hpackctx_static_names(ctx),
+            bn,
+            bp
         )
     }
 
-    /// Insert (name . val) at the front of the HPACK dynamic table per RFC 7541 Section 4.4 in amortized O(1).
+    /// Insert (name . val) at the front of the HPACK dynamic table per RFC 7541 Section 4.4 in amortized O(1);
+    /// idx maintains the encoder-only reverse maps (decoder inserts skip them; bindings always name live entries).
     // local
-    fn hpack_insert(ctx: HpackCtx, name: String, val: String) -> HpackCtx {
+    fn hpack_insert(ctx: HpackCtx, name: String, val: String, idx: bool) -> HpackCtx {
         let esz = hpack_entry_size(name, val);
         let msz = hpackctx_max_size(ctx);
         let pmsz = hpackctx_proto_max_size(ctx);
@@ -1129,10 +1157,17 @@ pub mod acr_h2_hpack {
                 pmsz,
                 ht,
                 hpackctx_pending_upd(ctx),
-                hpackctx_static_names(ctx)
+                hpackctx_static_names(ctx),
+                HashMap::new(),
+                HashMap::new()
             )
         } else {
-            let (tbl, tail_2, head_2, sz): (HashMap<i64, (String, String)>, i64, i64, i64) = hpack_evict(hpackctx_table(ctx), hpackctx_tail(ctx), hpackctx_head(ctx), hpackctx_size(ctx), al_wrap((msz - esz)));
+            let (tbl, bn, bp, tail_2, head_2, sz): (HashMap<i64, (String, String)>, HashMap<String, i64>, HashMap<String, HashMap<String, i64>>, i64, i64, i64) = hpack_evict(hpackctx_table(ctx), hpackctx_by_name(ctx), hpackctx_by_pair(ctx), hpackctx_tail(ctx), hpackctx_head(ctx), hpackctx_size(ctx), al_wrap((msz - esz)));
+            let bp1 = if al_truthy(&(idx)) {
+                map_put(bp, name, map_put((if bp.contains_key(name) { bp.get(name) } else { HashMap::new() }), val, head_2))
+            } else {
+                bp
+            };
             make_hpackctx(
                 map_put(tbl, head_2, cons(name, val)),
                 tail_2,
@@ -1142,7 +1177,9 @@ pub mod acr_h2_hpack {
                 pmsz,
                 ht,
                 hpackctx_pending_upd(ctx),
-                hpackctx_static_names(ctx)
+                hpackctx_static_names(ctx),
+                (if al_truthy(&(idx)) { map_put(bn, name, head_2) } else { bn }),
+                bp1
             )
         }
     }
@@ -1183,26 +1220,27 @@ pub mod acr_h2_hpack {
         }
     }
 
-    /// Search dynamic table entries from seq down to tail (newest first) for exact or name-only match.
+    /// Look up (name, val) or name-only in dynamic reverse maps in O(1), preferring static name index first.
     // local
-    fn hpack_find_dynamic(tbl: HashMap<i64, (String, String)>, seq: i64, tail_2: i64, name: String, val: String, idx: i64, name_idx: i64) -> (i64, bool) {
-        if (seq < tail_2) {
-            cons(name_idx, None)
+    fn hpack_find_dynamic(ctx: HpackCtx, name: String, val: String, first: i64) -> (i64, bool) {
+        let head1 = al_wrap((hpackctx_head(ctx) - 1));
+        let bp = hpackctx_by_pair(ctx);
+        let pseq = (if bp.contains_key(name) { al_map_get_or(bp.get(name), val, -1) } else { -1 });
+        if (pseq >= 0) {
+            cons(al_wrap((62 + al_wrap((head1 - pseq)))), true)
+        } else if (first > 0) {
+            cons(first, None)
         } else {
-            let e = tbl.get(seq);
-            if (head(e) == name) {
-                if (tail(e) == val) {
-                    cons(idx, true)
-                } else {
-                    hpack_find_dynamic(tbl, al_wrap((seq - 1)), tail_2, name, val, al_wrap((idx + 1)), (if (name_idx == 0) { idx } else { name_idx }))
-                }
+            let nseq = al_map_get_or(hpackctx_by_name(ctx), name, -1);
+            if (nseq >= 0) {
+                cons(al_wrap((62 + al_wrap((head1 - nseq)))), None)
             } else {
-                hpack_find_dynamic(tbl, al_wrap((seq - 1)), tail_2, name, val, al_wrap((idx + 1)), name_idx)
+                cons(0, None)
             }
         }
     }
 
-    /// Search static then dynamic table for (name . val), returning (cons index exact-match-p).
+    /// Search static then dynamic table for (name . val) in O(1), returning (cons index exact-match-p).
     // local
     fn hpack_find(ctx: HpackCtx, name: String, val: String) -> (i64, bool) {
         let first = al_map_get_or(hpackctx_static_names(ctx), name, 0);
@@ -1210,7 +1248,7 @@ pub mod acr_h2_hpack {
         if (exact > 0) {
             cons(exact, true)
         } else {
-            hpack_find_dynamic(hpackctx_table(ctx), al_wrap((hpackctx_head(ctx) - 1)), hpackctx_tail(ctx), name, val, 62, first)
+            hpack_find_dynamic(ctx, name, val, first)
         }
     }
 
@@ -1243,12 +1281,12 @@ pub mod acr_h2_hpack {
                 hpack_encode_loop(ctx, tail(hdrs), use_huffman, cons(wire, acc))
             } else if (idx > 0) {
                 let chunks = hpack_encode_str(ht, val, use_huffman, cons(acr_h2_hpack_int_encode(idx, 64, 6), acc));
-                let ctx1 = hpack_insert(ctx, name, val);
+                let ctx1 = hpack_insert(ctx, name, val, true);
                 hpack_encode_loop(ctx1, tail(hdrs), use_huffman, chunks)
             } else {
                 let name_chunks = hpack_encode_str(ht, name, use_huffman, cons(bytes_byte(64), acc));
                 let chunks = hpack_encode_str(ht, val, use_huffman, name_chunks);
-                let ctx1 = hpack_insert(ctx, name, val);
+                let ctx1 = hpack_insert(ctx, name, val, true);
                 hpack_encode_loop(ctx1, tail(hdrs), use_huffman, chunks)
             }
         }
@@ -1269,7 +1307,9 @@ pub mod acr_h2_hpack {
                 hpackctx_proto_max_size(ctx),
                 hpackctx_huff(ctx),
                 -1,
-                hpackctx_static_names(ctx)
+                hpackctx_static_names(ctx),
+                hpackctx_by_name(ctx),
+                hpackctx_by_pair(ctx)
             );
             hpack_encode_loop(ctx1, headers, use_huffman, vec![acr_h2_hpack_int_encode(pend, 32, 5)])
         }
@@ -1434,7 +1474,7 @@ pub mod acr_h2_hpack {
                     if (used1 > acr_h2_max_header_list()) {
                         acr_h2_hpack::HpDecRes::HpDecErr(hpack_list_err())
                     } else {
-                        hpack_decode_loop((if al_truthy(&(do_index)) { hpack_insert(ctx, name, val) } else { ctx }), block, p2, blen, -1, cons(cons(name, val), acc), used1)
+                        hpack_decode_loop((if al_truthy(&(do_index)) { hpack_insert(ctx, name, val, None) } else { ctx }), block, p2, blen, -1, cons(cons(name, val), acc), used1)
                     }
                 }
             }

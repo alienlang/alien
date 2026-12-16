@@ -816,12 +816,12 @@
                                (dup-f64 (at out 2) 0 w (f64-vec-make w 0.0)))))))))))))))
 
   ;; One Schur-complement entry of a dense Cholesky factor (at most 32 terms).
-  (def- chol-dot ((l f64-vec) (i i64) (j i64) (k i64) (n i64) (s f64)) -> f64
+  (def- chol-dot ((l &f64-vec) (i i64) (j i64) (k i64) (n i64) (s f64)) -> f64
     (if (fx>= k j) s
       (chol-dot l i j (fx+ k 1) n (f64- s (f64* (f64-vec-ref l (fx+ (fx* i n) k)) (f64-vec-ref l (fx+ (fx* j n) k)))))))
 
-  ;; Uses a row-relative pivot floor with allowance for up to n rounded Schur-complement terms.
-  (def- cholesky ((a f64-vec) (l f64-vec) (i i64) (j i64) (n i64)) -> f64-vec
+  ;; Uses a row-relative pivot floor with allowance for up to n rounded Schur-complement terms in place.
+  (def- cholesky ((a &f64-vec) (l !f64-vec) (i i64) (j i64) (n i64)) -> f64-vec
     (if (fx>= i n) l
       (let* ((k (fx+ (fx* i n) j)) (s (chol-dot l i j 0 n (f64-vec-ref a k))))
         (if (fx= i j)

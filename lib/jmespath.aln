@@ -1005,7 +1005,7 @@
 
   ;; floor(log2 n).
   (def- log2 ((n i64) (acc i64)) -> i64
-    (if (fx<= n 1) acc (log2 (fxshr n 1) (fx+ acc 1))))
+    (if (fx<= n 1) acc (fx+ acc (fx- 63 (i64-clz n)))))
 
   ;; Fused sum(l[*].r) avoiding intermediate projected array allocation while preserving exact step/type semantics.
   (def- ev-sum-proj ((cx Cx) (l ps/Jm) (r ps/Jm) (cur jp/JVal) (s i64)) -> ER

@@ -5,8 +5,9 @@
 %% Decoded RFC 9113 HTTP/2 frame header and payload bytes.
 -record(h2frame, {ftype, flags, stream_id, payload}).
 
-%% RFC 7541 HPACK dynamic table state stored as an O(1)-indexed sequence map [tail..head) (head - 1 is newest).
--record(hpackctx, {table, tail, head, size, max_size, proto_max_size, huff, pending_upd, static_names}).
+%% RFC 7541 HPACK dynamic table state stored as an O(1)-indexed sequence map [tail..head) (head - 1 is newest)
+%% with reverse name and (name, value) newest-seq maps for O(1) encoder lookups.
+-record(hpackctx, {table, tail, head, size, max_size, proto_max_size, huff, pending_upd, static_names, by_name, by_pair}).
 
 %% Parsed SETTINGS frame values threaded across updates, tracking minimum HEADER_TABLE_SIZE and
 %% peak INITIAL_WINDOW_SIZE across duplicate entries in one frame (RFC 9113 Section 6.5.3).
@@ -40,7 +41,7 @@ h2frame_with_stream_id(Rec, Val) -> Rec#h2frame{stream_id = Val}.
 h2frame_payload(#h2frame{payload = Val}) -> Val.
 h2frame_with_payload(Rec, Val) -> Rec#h2frame{payload = Val}.
 
-make_hpackctx(Table, Tail, Head, Size, MaxSize, ProtoMaxSize, Huff, PendingUpd, StaticNames) -> #hpackctx{table = Table, tail = Tail, head = Head, size = Size, max_size = MaxSize, proto_max_size = ProtoMaxSize, huff = Huff, pending_upd = PendingUpd, static_names = StaticNames}.
+make_hpackctx(Table, Tail, Head, Size, MaxSize, ProtoMaxSize, Huff, PendingUpd, StaticNames, ByName, ByPair) -> #hpackctx{table = Table, tail = Tail, head = Head, size = Size, max_size = MaxSize, proto_max_size = ProtoMaxSize, huff = Huff, pending_upd = PendingUpd, static_names = StaticNames, by_name = ByName, by_pair = ByPair}.
 hpackctx_p(X) -> is_record(X, hpackctx).
 hpackctx_table(#hpackctx{table = Val}) -> Val.
 hpackctx_with_table(Rec, Val) -> Rec#hpackctx{table = Val}.
@@ -60,6 +61,10 @@ hpackctx_pending_upd(#hpackctx{pending_upd = Val}) -> Val.
 hpackctx_with_pending_upd(Rec, Val) -> Rec#hpackctx{pending_upd = Val}.
 hpackctx_static_names(#hpackctx{static_names = Val}) -> Val.
 hpackctx_with_static_names(Rec, Val) -> Rec#hpackctx{static_names = Val}.
+hpackctx_by_name(#hpackctx{by_name = Val}) -> Val.
+hpackctx_with_by_name(Rec, Val) -> Rec#hpackctx{by_name = Val}.
+hpackctx_by_pair(#hpackctx{by_pair = Val}) -> Val.
+hpackctx_with_by_pair(Rec, Val) -> Rec#hpackctx{by_pair = Val}.
 
 make_h2settingsvals(Ok, ErrCode, HdrTbl, InitWin, MaxFrame, MaxStreams, MinHdrTbl, PeakInitWin) -> #h2settingsvals{ok = Ok, err_code = ErrCode, hdr_tbl = HdrTbl, init_win = InitWin, max_frame = MaxFrame, max_streams = MaxStreams, min_hdr_tbl = MinHdrTbl, peak_init_win = PeakInitWin}.
 h2settingsvals_p(X) -> is_record(X, h2settingsvals).
@@ -867,8 +872,9 @@ huff_bitlens_vec() ->
         30
     ]).
 
-%% Count how many Huffman symbols have each bit length 1..30.
+%% Count how many Huffman symbols have each bit length 1..30 in place.
 % local
+% !unique: Counts: !i64-vec
 % -spec huff_count_lens(list(integer()), integer(), list(integer())) -> list(integer()).
 huff_count_lens(Lens, I, Counts) ->
     case (I >= 257) of
@@ -879,8 +885,10 @@ huff_count_lens(Lens, I, Counts) ->
             huff_count_lens(Lens, al_wrap((I + 1)), C1)
     end.
 
-%% Compute the starting canonical Huffman code for each bit length 1..30.
+%% Compute the starting canonical Huffman code for each bit length 1..30 in place.
 % local
+% !unique: NextC: !i64-vec, -> !i64-vec
+% &borrow: Counts: &i64-vec
 % -spec huff_next_codes(list(integer()), integer(), integer(), list(integer())) -> list(integer()).
 huff_next_codes(Counts, Bl, Code, NextC) ->
     case (Bl > 30) of
@@ -891,8 +899,9 @@ huff_next_codes(Counts, Bl, Code, NextC) ->
             huff_next_codes(Counts, al_wrap((Bl + 1)), Nc, NextC1)
     end.
 
-%% Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order.
+%% Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order in place.
 % local
+% !unique: NextC: !i64-vec, Codes: !i64-vec
 % -spec huff_assign_codes(list(integer()), list(integer()), integer(), list(integer())) -> list(integer()).
 huff_assign_codes(Lens, NextC, I, Codes) ->
     case (I >= 257) of
@@ -905,78 +914,74 @@ huff_assign_codes(Lens, NextC, I, Codes) ->
             huff_assign_codes(Lens, NextC1, al_wrap((I + 1)), Codes1)
     end.
 
-%% Insert one Huffman symbol codeword into the binary decode trie, returning updated HuffTrieAcc.
+%% Populate the 520-node Huffman decode trie in place across all 257 symbols (self-tail, zero COW).
 % local
-% -spec huff_trie_insert_bits(list(integer()), list(integer()), list(integer()), integer(), integer(), integer(), integer(), integer()) -> hufftrieacc().
-huff_trie_insert_bits(Left, Right, Syms, Node, Code, BitIdx, Sym, Alloc) ->
-    case (BitIdx < 0) of
-        true -> make_hufftrieacc(Left, Right, i64_vec_set(Syms, Node, Sym), Alloc);
-        false ->
-            B = ((Code bsr (BitIdx band 63)) band 1),
+% !unique: Left: !i64-vec, Right: !i64-vec, Syms: !i64-vec
+% -spec huff_trie_build(list(integer()), list(integer()), list(integer()), list(integer()), list(integer()), integer(), integer(), integer(), integer(), integer()) -> h2hufftable().
+huff_trie_build(Codes, Lens, Left, Right, Syms, I, Node, Code, BitIdx, Alloc) ->
+    case (I >= 257) of
+        true -> make_h2hufftable(Codes, Lens, Left, Right, Syms);
+        false -> case (BitIdx < 0) of
+            true -> Syms1 = i64_vec_set(Syms, Node, I),
+            Ni = al_wrap((I + 1)),
+            case (Ni >= 257) of
+                true -> make_h2hufftable(Codes, Lens, Left, Right, Syms1);
+                false ->
+                    huff_trie_build(
+                        Codes,
+                        Lens,
+                        Left,
+                        Right,
+                        Syms1,
+                        Ni,
+                        0,
+                        al_at(Codes, Ni),
+                        al_wrap((al_at(Lens, Ni) - 1)),
+                        Alloc
+                    )
+            end;
+            false -> B = ((Code bsr (BitIdx band 63)) band 1),
             Child = case (B =:= 0) of
                 true -> al_at(Left, Node);
                 false -> al_at(Right, Node)
             end,
             case (Child >= 0) of
-                true -> huff_trie_insert_bits(Left, Right, Syms, Child, Code, al_wrap((BitIdx - 1)), Sym, Alloc);
+                true -> huff_trie_build(Codes, Lens, Left, Right, Syms, I, Child, Code, al_wrap((BitIdx - 1)), Alloc);
                 false ->
                     Nn = Alloc,
                     case (B =:= 0) of
                         true ->
-                            huff_trie_insert_bits(
+                            huff_trie_build(
+                                Codes,
+                                Lens,
                                 i64_vec_set(Left, Node, Nn),
                                 Right,
                                 Syms,
+                                I,
                                 Nn,
                                 Code,
                                 al_wrap((BitIdx - 1)),
-                                Sym,
                                 al_wrap((Alloc + 1))
                             );
                         false ->
-                            huff_trie_insert_bits(
+                            huff_trie_build(
+                                Codes,
+                                Lens,
                                 Left,
                                 i64_vec_set(Right, Node, Nn),
                                 Syms,
+                                I,
                                 Nn,
                                 Code,
                                 al_wrap((BitIdx - 1)),
-                                Sym,
                                 al_wrap((Alloc + 1))
                             )
                     end
             end
+        end
     end.
 
-%% Populate the Huffman decode trie for all 257 symbols (0..255 + EOS=256).
-% local
-% -spec huff_trie_build(list(integer()), list(integer()), list(integer()), list(integer()), list(integer()), integer(), integer()) -> hufftrieacc().
-huff_trie_build(Codes, Lens, Left, Right, Syms, I, Alloc) ->
-    case (I >= 257) of
-        true -> make_hufftrieacc(Left, Right, Syms, Alloc);
-        false ->
-            Acc1 = huff_trie_insert_bits(
-                Left,
-                Right,
-                Syms,
-                0,
-                al_at(Codes, I),
-                al_wrap((al_at(Lens, I) - 1)),
-                I,
-                Alloc
-            ),
-            huff_trie_build(
-                Codes,
-                Lens,
-                hufftrieacc_left(Acc1),
-                hufftrieacc_right(Acc1),
-                hufftrieacc_syms(Acc1),
-                al_wrap((I + 1)),
-                hufftrieacc_alloc(Acc1)
-            )
-    end.
-
-%% Construct the complete RFC 7541 Appendix B Huffman encode and decode tables.
+%% Construct the complete RFC 7541 Appendix B Huffman encode and decode tables with zero COW copies.
 % local
 % -spec build_huff_table() -> h2hufftable().
 build_huff_table() ->
@@ -984,21 +989,17 @@ build_huff_table() ->
     Counts = huff_count_lens(Lens, 0, al_vec(lists:duplicate(32, 0))),
     NextC = huff_next_codes(Counts, 1, 0, al_vec(lists:duplicate(32, 0))),
     Codes = huff_assign_codes(Lens, NextC, 0, al_vec(lists:duplicate(257, 0))),
-    Tacc = huff_trie_build(
+    huff_trie_build(
         Codes,
         Lens,
         al_vec(lists:duplicate(520, -1)),
         al_vec(lists:duplicate(520, -1)),
         al_vec(lists:duplicate(520, -1)),
         0,
+        0,
+        al_at(Codes, 0),
+        al_wrap((al_at(Lens, 0) - 1)),
         1
-    ),
-    make_h2hufftable(
-        Codes,
-        Lens,
-        hufftrieacc_left(Tacc),
-        hufftrieacc_right(Tacc),
-        hufftrieacc_syms(Tacc)
     ).
 
 %% Drain the up-to-four trailing bytes (lowest byte first) and join output once.
@@ -1328,23 +1329,50 @@ acr_h2_hpack_new(MaxTableSize) ->
         true -> 0;
         false -> MaxTableSize
     end,
-    make_hpackctx(#{}, 0, 0, 0, Msz, Msz, build_huff_table(), -1, hpack_index_names(61, #{})).
+    make_hpackctx(#{}, 0, 0, 0, Msz, Msz, build_huff_table(), -1, hpack_index_names(61, #{}), #{}, #{}).
+
+%% Drop an evicted entry's reverse-index binding from by-pair when seq is still the newest binding.
+% local
+% -spec hpack_unindex_pair(#{string() => #{string() => integer()}}, string(), string(), integer()) -> #{string() => #{string() => integer()}}.
+hpack_unindex_pair(Bp, Name, Val, Seq) ->
+    case (not maps:is_key(Name, Bp)) of
+        true -> Bp;
+        false ->
+            Vm = maps:get(Name, Bp, nil),
+            case (not (al_map_get_or(Vm, Val, -1) =:= Seq)) of
+                true -> Bp;
+                false ->
+                    Vm1 = maps:remove(Val, Vm),
+                    case (al_len(Vm1) =:= 0) of
+                        true -> maps:remove(Name, Bp);
+                        false -> al_put(Bp, Name, Vm1)
+                    end
+            end
+    end.
 
 %% Evict oldest entries in O(1) per evicted entry until dynamic table size fits within target-max;
-%% emptying the table resets sequence indices to 0 in O(1) to prevent O(N^2) churn and 61-bit growth.
+%% emptying the table resets sequence indices and reverse maps to empty in O(1).
 % local
-% -spec hpack_evict(#{integer() => {string(), string()}}, integer(), integer(), integer(), integer()) -> {#{integer() => {string(), string()}}, integer(), integer(), integer()}.
-hpack_evict(Tbl, Tail, Head, Sz, TargetMax) ->
+% -spec hpack_evict(#{integer() => {string(), string()}}, #{string() => integer()}, #{string() => #{string() => integer()}}, integer(), integer(), integer(), integer()) -> {#{integer() => {string(), string()}}, #{string() => integer()}, #{string() => #{string() => integer()}}, integer(), integer(), integer()}.
+hpack_evict(Tbl, Bn, Bp, Tail, Head, Sz, TargetMax) ->
     case ((TargetMax =< 0) orelse (Tail >= Head)) of
-        true -> {values, #{}, 0, 0, 0};
+        true -> {values, #{}, #{}, #{}, 0, 0, 0};
         false -> case (Sz =< TargetMax) of
-            true -> {values, Tbl, Tail, Head, Sz};
+            true -> {values, Tbl, Bn, Bp, Tail, Head, Sz};
             false -> Old = maps:get(Tail, Tbl, nil),
-            Esz = hpack_entry_size(al_car(Old), al_cdr(Old)),
+            On = al_car(Old),
+            Ov = al_cdr(Old),
+            Esz = hpack_entry_size(On, Ov),
             Ntail = al_wrap((Tail + 1)),
             case (Ntail >= Head) of
-                true -> {values, #{}, 0, 0, 0};
-                false -> hpack_evict(maps:remove(Tail, Tbl), Ntail, Head, al_wrap((Sz - Esz)), TargetMax)
+                true -> {values, #{}, #{}, #{}, 0, 0, 0};
+                false ->
+                    Bn1 = case (al_map_get_or(Bn, On, -1) =:= Tail) of
+                        true -> maps:remove(On, Bn);
+                        false -> Bn
+                    end,
+                    Bp1 = hpack_unindex_pair(Bp, On, Ov, Tail),
+                    hpack_evict(maps:remove(Tail, Tbl), Bn1, Bp1, Ntail, Head, al_wrap((Sz - Esz)), TargetMax)
             end
         end
     end.
@@ -1356,7 +1384,15 @@ acr_h2_hpack_set_max_size(Ctx, NewMax) ->
         true -> 0;
         false -> NewMax
     end,
-    {values, Tbl, Tail, Head, Sz} = hpack_evict(hpackctx_table(Ctx), hpackctx_tail(Ctx), hpackctx_head(Ctx), hpackctx_size(Ctx), Nm),
+    {values, Tbl, Bn, Bp, Tail, Head, Sz} = hpack_evict(
+        hpackctx_table(Ctx),
+        hpackctx_by_name(Ctx),
+        hpackctx_by_pair(Ctx),
+        hpackctx_tail(Ctx),
+        hpackctx_head(Ctx),
+        hpackctx_size(Ctx),
+        Nm
+    ),
     make_hpackctx(
         Tbl,
         Tail,
@@ -1366,7 +1402,9 @@ acr_h2_hpack_set_max_size(Ctx, NewMax) ->
         hpackctx_proto_max_size(Ctx),
         hpackctx_huff(Ctx),
         hpackctx_pending_upd(Ctx),
-        hpackctx_static_names(Ctx)
+        hpackctx_static_names(Ctx),
+        Bn,
+        Bp
     ).
 
 %% Apply a peer SETTINGS_HEADER_TABLE_SIZE to an encoder context (clamped >= 0); a shrink evicts entries and
@@ -1383,27 +1421,71 @@ acr_h2_hpack_set_proto_max(Ctx, ProtoMax) ->
         true -> hpackctx_pending_upd(Ctx);
         false -> EffMax
     end,
-    {values, Tbl, Tail, Head, Sz} = hpack_evict(hpackctx_table(Ctx), hpackctx_tail(Ctx), hpackctx_head(Ctx), hpackctx_size(Ctx), EffMax),
-    make_hpackctx(Tbl, Tail, Head, Sz, EffMax, Pm, hpackctx_huff(Ctx), Pend, hpackctx_static_names(Ctx)).
+    {values, Tbl, Bn, Bp, Tail, Head, Sz} = hpack_evict(
+        hpackctx_table(Ctx),
+        hpackctx_by_name(Ctx),
+        hpackctx_by_pair(Ctx),
+        hpackctx_tail(Ctx),
+        hpackctx_head(Ctx),
+        hpackctx_size(Ctx),
+        EffMax
+    ),
+    make_hpackctx(
+        Tbl,
+        Tail,
+        Head,
+        Sz,
+        EffMax,
+        Pm,
+        hpackctx_huff(Ctx),
+        Pend,
+        hpackctx_static_names(Ctx),
+        Bn,
+        Bp
+    ).
 
-%% Insert (name . val) at the front of the HPACK dynamic table per RFC 7541 Section 4.4 in amortized O(1).
+%% Insert (name . val) at the front of the HPACK dynamic table per RFC 7541 Section 4.4 in amortized O(1);
+%% idx maintains the encoder-only reverse maps (decoder inserts skip them; bindings always name live entries).
 % local
-% -spec hpack_insert(hpackctx(), string(), string()) -> hpackctx().
-hpack_insert(Ctx, Name, Val) ->
+% -spec hpack_insert(hpackctx(), string(), string(), boolean()) -> hpackctx().
+hpack_insert(Ctx, Name, Val, Idx) ->
     Esz = hpack_entry_size(Name, Val),
     Msz = hpackctx_max_size(Ctx),
     Pmsz = hpackctx_proto_max_size(Ctx),
     Ht = hpackctx_huff(Ctx),
     case (Esz > Msz) of
-        true -> make_hpackctx(#{}, 0, 0, 0, Msz, Pmsz, Ht, hpackctx_pending_upd(Ctx), hpackctx_static_names(Ctx));
+        true ->
+            make_hpackctx(
+                #{},
+                0,
+                0,
+                0,
+                Msz,
+                Pmsz,
+                Ht,
+                hpackctx_pending_upd(Ctx),
+                hpackctx_static_names(Ctx),
+                #{},
+                #{}
+            );
         false ->
-            {values, Tbl, Tail, Head, Sz} = hpack_evict(
+            {values, Tbl, Bn, Bp, Tail, Head, Sz} = hpack_evict(
                 hpackctx_table(Ctx),
+                hpackctx_by_name(Ctx),
+                hpackctx_by_pair(Ctx),
                 hpackctx_tail(Ctx),
                 hpackctx_head(Ctx),
                 hpackctx_size(Ctx),
                 al_wrap((Msz - Esz))
             ),
+            Bp1 = case al_truthy(Idx) of
+                true ->
+                    al_put(Bp, Name, al_put(case maps:is_key(Name, Bp) of
+    true -> maps:get(Name, Bp, nil);
+    false -> #{}
+end, Val, Head));
+                false -> Bp
+            end,
             make_hpackctx(
                 al_put(Tbl, Head, al_cons(Name, Val)),
                 Tail,
@@ -1413,7 +1495,12 @@ hpack_insert(Ctx, Name, Val) ->
                 Pmsz,
                 Ht,
                 hpackctx_pending_upd(Ctx),
-                hpackctx_static_names(Ctx)
+                hpackctx_static_names(Ctx),
+                case al_truthy(Idx) of
+                    true -> al_put(Bn, Name, Head);
+                    false -> Bn
+                end,
+                Bp1
             )
     end.
 
@@ -1452,37 +1539,29 @@ hpack_static_exact(Name, Val, Idx) ->
             end
     end.
 
-%% Search dynamic table entries from seq down to tail (newest first) for exact or name-only match.
+%% Look up (name, val) or name-only in dynamic reverse maps in O(1), preferring static name index first.
 % local
-% -spec hpack_find_dynamic(#{integer() => {string(), string()}}, integer(), integer(), string(), string(), integer(), integer()) -> {integer(), boolean()}.
-hpack_find_dynamic(Tbl, Seq, Tail, Name, Val, Idx, NameIdx) ->
-    case (Seq < Tail) of
-        true -> [NameIdx];
-        false ->
-            E = maps:get(Seq, Tbl, nil),
-            case (al_car(E) =:= Name) of
-                true ->
-                    case (al_cdr(E) =:= Val) of
-                        true -> al_cons(Idx, true);
-                        false ->
-                            hpack_find_dynamic(
-                                Tbl,
-                                al_wrap((Seq - 1)),
-                                Tail,
-                                Name,
-                                Val,
-                                al_wrap((Idx + 1)),
-                                case (NameIdx =:= 0) of
-                                    true -> Idx;
-                                    false -> NameIdx
-                                end
-                            )
-                    end;
-                false -> hpack_find_dynamic(Tbl, al_wrap((Seq - 1)), Tail, Name, Val, al_wrap((Idx + 1)), NameIdx)
+% -spec hpack_find_dynamic(hpackctx(), string(), string(), integer()) -> {integer(), boolean()}.
+hpack_find_dynamic(Ctx, Name, Val, First) ->
+    Head1 = al_wrap((hpackctx_head(Ctx) - 1)),
+    Bp = hpackctx_by_pair(Ctx),
+    Pseq = case maps:is_key(Name, Bp) of
+        true -> al_map_get_or(maps:get(Name, Bp, nil), Val, -1);
+        false -> -1
+    end,
+    case (Pseq >= 0) of
+        true -> al_cons(al_wrap((62 + al_wrap((Head1 - Pseq)))), true);
+        false -> case (First > 0) of
+            true -> [First];
+            false -> Nseq = al_map_get_or(hpackctx_by_name(Ctx), Name, -1),
+            case (Nseq >= 0) of
+                true -> [al_wrap((62 + al_wrap((Head1 - Nseq))))];
+                false -> [0]
             end
+        end
     end.
 
-%% Search static then dynamic table for (name . val), returning (cons index exact-match-p).
+%% Search static then dynamic table for (name . val) in O(1), returning (cons index exact-match-p).
 % local
 % -spec hpack_find(hpackctx(), string(), string()) -> {integer(), boolean()}.
 hpack_find(Ctx, Name, Val) ->
@@ -1493,16 +1572,7 @@ hpack_find(Ctx, Name, Val) ->
     end,
     case (Exact > 0) of
         true -> al_cons(Exact, true);
-        false ->
-            hpack_find_dynamic(
-                hpackctx_table(Ctx),
-                al_wrap((hpackctx_head(Ctx) - 1)),
-                hpackctx_tail(Ctx),
-                Name,
-                Val,
-                62,
-                First
-            )
+        false -> hpack_find_dynamic(Ctx, Name, Val, First)
     end.
 
 %% Add the HPACK literal's prefix and body to the reverse wire list without copying the body.
@@ -1537,11 +1607,11 @@ hpack_encode_loop(Ctx, Hdrs, UseHuffman, Acc) ->
                 hpack_encode_loop(Ctx, al_cdr(Hdrs), UseHuffman, al_cons(Wire, Acc));
                 false -> case (Idx > 0) of
                     true -> Chunks = hpack_encode_str(Ht, Val, UseHuffman, al_cons(acr_h2_hpack_int_encode(Idx, 64, 6), Acc)),
-                    Ctx1 = hpack_insert(Ctx, Name, Val),
+                    Ctx1 = hpack_insert(Ctx, Name, Val, true),
                     hpack_encode_loop(Ctx1, al_cdr(Hdrs), UseHuffman, Chunks);
                     false -> NameChunks = hpack_encode_str(Ht, Name, UseHuffman, al_cons(bytes_byte(64), Acc)),
                     Chunks_1 = hpack_encode_str(Ht, Val, UseHuffman, NameChunks),
-                    Ctx1_1 = hpack_insert(Ctx, Name, Val),
+                    Ctx1_1 = hpack_insert(Ctx, Name, Val, true),
                     hpack_encode_loop(Ctx1_1, al_cdr(Hdrs), UseHuffman, Chunks_1)
                 end
             end
@@ -1563,7 +1633,9 @@ acr_h2_hpack_encode(Ctx, Headers, UseHuffman) ->
                 hpackctx_proto_max_size(Ctx),
                 hpackctx_huff(Ctx),
                 -1,
-                hpackctx_static_names(Ctx)
+                hpackctx_static_names(Ctx),
+                hpackctx_by_name(Ctx),
+                hpackctx_by_pair(Ctx)
             ),
             hpack_encode_loop(Ctx1, Headers, UseHuffman, [acr_h2_hpack_int_encode(Pend, 32, 5)])
     end.
@@ -1716,7 +1788,7 @@ hpack_decode_loop(Ctx, Block, Pos, Blen, UpdsLeft, Acc, Used) ->
                                 false ->
                                     hpack_decode_loop(
                                         case al_truthy(DoIndex) of
-                                            true -> hpack_insert(Ctx, Name, Val);
+                                            true -> hpack_insert(Ctx, Name, Val, nil);
                                             false -> Ctx
                                         end,
                                         Block,

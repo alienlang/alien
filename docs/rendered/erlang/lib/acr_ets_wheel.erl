@@ -106,7 +106,10 @@ w_max_pcap() ->
 next_pow2(N, P) ->
     case ((P >= N) orelse (P >= w_max_pcap())) of
         true -> P;
-        false -> next_pow2(N, al_wrap((P bsl 1)))
+        false -> case (N >= w_max_pcap()) of
+            true -> w_max_pcap();
+            false -> al_wrap((1 bsl (al_wrap((64 - i64_clz(al_wrap((N - 1))))) band 63)))
+        end
     end.
 
 %% Initialize all 161 bucket heads to -1 (empty).

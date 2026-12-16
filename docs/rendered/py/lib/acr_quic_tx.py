@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 80 fns, 10 structs | 11 effectful]
+# [Alien pure view (python) | 82 fns, 10 structs | 12 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -141,17 +141,34 @@ def acr_quic_tx__tx_gso_send(fd: int, ip: str, port: int, acc: list[str], g: Acr
     else:
         return acr_quic_tx__tx_gso_loop(fd, ip, port, reverse(acc), g)
 
-# Non-blocking drain of up to n additional ready UDP datagrams on a GRO socket.
+# Prepend elements of xs onto rev in reverse order in O(|xs|).
+# local
+def acr_quic_tx__gro_rev_onto(xs: list[tuple[str, tuple[str, list[int]]]], rev: list[tuple[str, tuple[str, list[int]]]]) -> list[tuple[str, tuple[str, list[int]]]]:
+    if (xs is None):
+        return rev
+    else:
+        return acr_quic_tx__gro_rev_onto(tail(xs), cons(head(xs), rev))
+
+# Tail-recursive O(N) GRO drain loop accumulating batches in reverse order.
+# local
+# !caps: !io
+def acr_quic_tx__gro_drain_rev(fd: int, n: int, rev: list[tuple[str, tuple[str, list[int]]]]) -> list[tuple[str, tuple[str, list[int]]]]:
+    if (n <= 0):
+        return reverse(rev)
+    else:
+        more = net.acr_udp_recv_gro(fd, 65535, 0)
+        if (more is None):
+            return reverse(rev)
+        else:
+            return acr_quic_tx__gro_drain_rev(fd, al_wrap((n - 1)), acr_quic_tx__gro_rev_onto(more, rev))
+
+# Non-blocking drain of up to n additional ready UDP datagrams on a GRO socket in O(N).
 # !caps: !io
 def acr_quic_tx__gro_drain(fd: int, n: int, acc: list[tuple[str, tuple[str, list[int]]]]) -> list[tuple[str, tuple[str, list[int]]]]:
     if (n <= 0):
         return acc
     else:
-        more = net.acr_udp_recv_gro(fd, 65535, 0)
-        if (more is None):
-            return acc
-        else:
-            return acr_quic_tx__gro_drain(fd, al_wrap((n - 1)), append(acc, more))
+        return acr_quic_tx__gro_drain_rev(fd, n, reverse(acc))
 
 # Per-connection 1-RTT Key Update secrets, phase bits, previous read keys, and AEAD limit counters.
 @dataclass(frozen=True)

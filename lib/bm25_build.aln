@@ -189,7 +189,7 @@
 
   ;; Smallest power of two >= cap starting from p.
   (def- next-pow2 ((cap i64) (p i64)) -> i64
-    (if (fx>= p cap) p (next-pow2 cap (fxshl p 1))))
+    (if (fx>= p cap) p (fxshl 1 (fx- 64 (i64-clz (fx- cap 1))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Zero-spill 8-byte SWAR per-doc scanner, L1-cache aggregator, and compact flush loops

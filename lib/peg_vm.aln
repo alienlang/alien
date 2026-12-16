@@ -1558,7 +1558,9 @@
 
   ;; Rounds n up to a power of two >= 4, bounded by hi.
   (def- next-pow2 ((v i64) (n i64) (hi i64)) -> i64
-    (if (or (fx>= v n) (fx>= v hi)) (syn/min-i64 v hi) (next-pow2 (fxshl v 1) n hi)))
+    (let ((lim (syn/min-i64 n hi)))
+      (if (fx>= v lim) (syn/min-i64 v hi)
+        (syn/min-i64 (fxshl 1 (fx- 64 (i64-clz (fx- lim 1)))) hi))))
 
   ;; Computes 2-way memo bucket count (power of 2) sized proportionally to input length and capped by max-memo-entries.
   (def- calc-memo-buckets ((inp-len i64) (max-entries i64) (memo-on bool)) -> i64

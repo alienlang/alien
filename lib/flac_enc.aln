@@ -169,7 +169,7 @@
 
   ;; Number of significant bits of a non-negative x (0 for 0).
   (def- bitlen ((x i64) (acc i64)) -> i64
-    (cond ((fx>= x 256) (bitlen (fxshr x 8) (fx+ acc 8))) ((fx= x 0) acc) (t (bitlen (fxshr x 1) (fx+ acc 1)))))
+    (if (fx<= x 0) acc (fx+ acc (fx- 64 (i64-clz x)))))
 
   ;; Zigzag fold of a residual, branch-free: (r << 1) xor (r >> 60) on a 61-bit fixnum.
   (defmacro fold (r) `(let ((r# ,r)) (fxxor (fxshl r# 1) (fxshr r# 60))))

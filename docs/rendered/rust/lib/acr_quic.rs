@@ -808,7 +808,7 @@ pub mod acr_quic {
         pub sp1: QSpace,
         pub sp2: QSpace,
         pub streams: HashMap<i64, Qstream>,
-        pub sendq: Vec<i64>,
+        pub sendq: Sidq,
         pub new_streams: Vec<i64>,
         pub flow: Qflow,
         pub cc: Qcong,
@@ -847,7 +847,7 @@ pub mod acr_quic {
         pub app_goaway: i64,
     }
 
-    pub fn make_qconn(client: bool, fd: i64, ip: String, port: i64, dcid: String, scid: String, odcid: String, cfg: QuicConfig, state: i64, sp0: QSpace, sp1: QSpace, sp2: QSpace, streams: HashMap<i64, Qstream>, sendq: Vec<i64>, new_streams: Vec<i64>, flow: Qflow, cc: Qcong, cnt: Qcnt, hs: Qhs, reads: Vec<QPend>, accepts: Vec<QPend>, readys: Vec<QPend>, endpoint: Option<Pid<QMsg>>, early: Vec<String>, last_rx: i64, err_code: i64, err_reason: String, peer_code: i64, local_code: i64, close_req: Option<QPend>, close_code: i64, close_reason: String, close_dgram: String, close_resends: i64, close_due: bool, linger: i64, discard: i64, announced: bool, born: i64, rx_bytes: i64, tx_bytes: i64, validated: bool, path_resps: i64, path: qcc::Qpath, cids: qcc::Qcids, rd: Option<Pid<QMsg>>, ku: qtx::Qslotku, ku_prev_exp: i64, gso: qtx::Qgso, app_goaway: i64) -> QConn {
+    pub fn make_qconn(client: bool, fd: i64, ip: String, port: i64, dcid: String, scid: String, odcid: String, cfg: QuicConfig, state: i64, sp0: QSpace, sp1: QSpace, sp2: QSpace, streams: HashMap<i64, Qstream>, sendq: Sidq, new_streams: Vec<i64>, flow: Qflow, cc: Qcong, cnt: Qcnt, hs: Qhs, reads: Vec<QPend>, accepts: Vec<QPend>, readys: Vec<QPend>, endpoint: Option<Pid<QMsg>>, early: Vec<String>, last_rx: i64, err_code: i64, err_reason: String, peer_code: i64, local_code: i64, close_req: Option<QPend>, close_code: i64, close_reason: String, close_dgram: String, close_resends: i64, close_due: bool, linger: i64, discard: i64, announced: bool, born: i64, rx_bytes: i64, tx_bytes: i64, validated: bool, path_resps: i64, path: qcc::Qpath, cids: qcc::Qcids, rd: Option<Pid<QMsg>>, ku: qtx::Qslotku, ku_prev_exp: i64, gso: qtx::Qgso, app_goaway: i64) -> QConn {
         QConn { client, fd, ip, port, dcid, scid, odcid, cfg, state, sp0, sp1, sp2, streams, sendq, new_streams, flow, cc, cnt, hs, reads, accepts, readys, endpoint, early, last_rx, err_code, err_reason, peer_code, local_code, close_req, close_code, close_reason, close_dgram, close_resends, close_due, linger, discard, announced, born, rx_bytes, tx_bytes, validated, path_resps, path, cids, rd, ku, ku_prev_exp, gso, app_goaway }
     }
 
@@ -926,7 +926,7 @@ pub mod acr_quic {
             new_space(no_keys(), no_keys()),
             new_space(no_keys(), no_keys()),
             HashMap::new(),
-            None,
+            sidq_empty(),
             None,
             flow,
             qcc::cubic_new_cong(),
@@ -1455,14 +1455,10 @@ pub mod acr_quic {
         qconn_with_streams(c, map_put(qconn_streams(c), qstream_id(st), st))
     }
 
-    /// Append sid to the round-robin send queue unless already present.
+    /// Append sid to the round-robin send queue in O(1) amortized unless already present.
     // local
     fn enqueue_send(c: QConn, sid: i64) -> QConn {
-        if al_truthy(&(member(sid, qconn_sendq(c)))) {
-            c
-        } else {
-            qconn_with_sendq(c, append(qconn_sendq(c), vec![sid]))
-        }
+        qconn_with_sendq(c, sidq_push(qconn_sendq(c), sid))
     }
 
     /// Re-enqueue every stream with pending data (after a MAX_DATA credit increase).
@@ -2441,7 +2437,7 @@ pub mod acr_quic {
         let res = (if (mode == 0) { cons(debug_mig_loop(c0, ds, 1000), "") } else { (if (mode == 1) { build_packet(qconn_with_ku(c0, qtx::qslotku_with_tx_pkts(ku0, conf_lim)), 2, vec![acr_quic::QFrame::FPing], 1000) } else { {
             let c1 = qconn_with_sendq(
                 put_stream(c0, qtx::stream_append_tx(new_stream(1, 65536, 65536), zeros(2000), None)),
-                vec![1]
+                sidq_single(1)
             );
             let np = next_packet(c1, 2);
             build_packet(head(np), 2, tail(np), 1000)
@@ -2482,15 +2478,16 @@ pub mod acr_quic {
         }
     }
 
-    /// Pack STREAM frames round-robin; blocked streams rejoin on MAX_DATA or MAX_STREAM_DATA.
+    /// Pack STREAM frames round-robin in O(1) amortized per pop/requeue; blocked streams rejoin on MAX_DATA or MAX_STREAM_DATA.
     // local
     fn fill_streams(c: QConn, room: i64, acc: Vec<QFrame>, tries: i64) -> (QConn, Vec<QFrame>) {
         let q = qconn_sendq(c);
-        if (q.is_none() || (room < 48) || (tries > 64)) {
+        if (al_truthy(&(sidq_empty_p(q))) || (room < 48) || (tries > 64)) {
             cons(c, acc)
         } else {
-            let sid = head(q);
-            let rest = tail(q);
+            let pr = sidq_pop(q);
+            let sid = head(pr);
+            let rest = tail(pr);
             if (!qconn_streams(c).contains_key(sid)) {
                 fill_streams(qconn_with_sendq(c, rest), room, acc, tries)
             } else {
@@ -2498,7 +2495,7 @@ pub mod acr_quic {
                 if (!al_truthy(&(qtx::fillstep_ok(fs)))) {
                     fill_streams(qconn_with_sendq(c, rest), room, acc, al_wrap((tries + 1)))
                 } else {
-                    let nq = (if al_truthy(&(qtx::fillstep_more(fs))) { append(rest, vec![sid]) } else { rest });
+                    let nq = (if al_truthy(&(qtx::fillstep_more(fs))) { sidq_push(rest, sid) } else { rest });
                     let c1 = qconn_with_flow(qconn_with_sendq(put_stream(c, qtx::fillstep_st(fs)), nq), qtx::fillstep_fl(fs));
                     let c2 = (if al_truthy(&(qtx::fillstep_fin(fs))) { maybe_gc(c1, sid) } else { c1 });
                     fill_streams(c2, al_wrap((room - qtx::fillstep_used(fs))), cons(
@@ -2541,7 +2538,10 @@ pub mod acr_quic {
         } else {
             c0
         };
-        let fr = if (al_truthy(&(can)) && (i == 2) && (qconn_state(c) == 1) && (!qconn_sendq(c1).is_none())) {
+        let fr = if (al_truthy(&(can)) &&
+                (i == 2) &&
+                (qconn_state(c) == 1) &&
+                (!al_truthy(&(sidq_empty_p(qconn_sendq(c1)))))) {
             fill_streams(c1, al_wrap((room - (if taken.is_none() { 0 } else { quic_encode_frames(taken).len() }))), None, 0)
         } else {
             cons(c1, None)
@@ -3134,10 +3134,11 @@ pub mod acr_quic {
     // !caps: (!io !actors)
     fn check_close(c: QConn, now: i64) -> QConn {
         let cr = qconn_close_req(c);
-        let done_all = (
-            qconn_sendq(c).is_none() &&
+        let done_all = if al_truthy(&(sidq_empty_p(qconn_sendq(c)))) {
             (qspace_pending(qconn_sp2(c)).is_none() && (sn_count(qspace_sent(qconn_sp2(c))) == 0))
-        );
+        } else {
+            None
+        };
         let c1 = (if ((qconn_err_code(c) >= 0) && (qconn_state(c) < 2)) { local_close(c, None, qconn_err_code(c), qconn_err_reason(c), now) } else { (if ((!cr.is_none()) &&
             (qconn_state(c) < 2) &&
             ((qconn_state(c) == 0) || al_truthy(&(done_all)) || (qpend_deadline(cr) <= now))) { local_close(c, true, qconn_close_code(c), qconn_close_reason(c), now) } else { c }) });
@@ -3714,7 +3715,7 @@ pub mod acr_quic {
         pub cfg: QuicConfig,
         pub conns: HashMap<String, Pid<QMsg>>,
         pub live: HashMap<Pid<QMsg>, i64>,
-        pub ready: Vec<Pid<QMsg>>,
+        pub ready: Fifoq<Pid<QMsg>>,
         pub waiters: Vec<QPend>,
         pub stopping: Option<QPend>,
         pub kills: i64,
@@ -3722,7 +3723,7 @@ pub mod acr_quic {
         pub no_mig: bool,
     }
 
-    pub fn make_qep(fd: i64, port: i64, cfg: QuicConfig, conns: HashMap<String, Pid<QMsg>>, live: HashMap<Pid<QMsg>, i64>, ready: Vec<Pid<QMsg>>, waiters: Vec<QPend>, stopping: Option<QPend>, kills: i64, cipher_pref: i64, no_mig: bool) -> QEp {
+    pub fn make_qep(fd: i64, port: i64, cfg: QuicConfig, conns: HashMap<String, Pid<QMsg>>, live: HashMap<Pid<QMsg>, i64>, ready: Fifoq<Pid<QMsg>>, waiters: Vec<QPend>, stopping: Option<QPend>, kills: i64, cipher_pref: i64, no_mig: bool) -> QEp {
         QEp { fd, port, cfg, conns, live, ready, waiters, stopping, kills, cipher_pref, no_mig }
     }
 
@@ -3849,7 +3850,7 @@ pub mod acr_quic {
                 qep_with_conns(ep, map_del_keys(conns, map_keys_for(conns, map_keys(conns), p, None))),
                 (if live.contains_key(p) { map_del(live, p) } else { live })
             ),
-            list_drop_eq(qep_ready(ep), p, None)
+            fifoq_drop_eq(qep_ready(ep), p)
         )
     }
 
@@ -3862,12 +3863,13 @@ pub mod acr_quic {
         } else {
             let w = head(ws);
             let rd = qep_ready(ep);
-            if ((!rd.is_none()) || (qpend_deadline(w) <= now)) {
-                send(
-                    qpend_reply(w),
-                    acr_quic::QReply::QRConn(qpend_tag(w), (if rd.is_none() { None } else { head(rd) }))
-                );
-                ep_service((if rd.is_none() { ep } else { qep_with_ready(ep, tail(rd)) }), tail(ws), keep, now)
+            if (!al_truthy(&(fifoq_empty_p(rd)))) {
+                let pr = fifoq_pop(rd);
+                send(qpend_reply(w), acr_quic::QReply::QRConn(qpend_tag(w), head(pr)));
+                ep_service(qep_with_ready(ep, tail(pr)), tail(ws), keep, now)
+            } else if (qpend_deadline(w) <= now) {
+                send(qpend_reply(w), acr_quic::QReply::QRConn(qpend_tag(w), None));
+                ep_service(ep, tail(ws), keep, now)
             } else {
                 ep_service(ep, tail(ws), cons(w, keep), now)
             }
@@ -3894,7 +3896,7 @@ pub mod acr_quic {
             if al_truthy(&(clean)) {
                 acr_net::acr_udp_close(qep_fd(ep));
             }
-            ep_service(qep_with_ready(ep, None), qep_waiters(ep), None, al_wrap((now + 1000000000000000)));
+            ep_service(qep_with_ready(ep, fifoq_empty()), qep_waiters(ep), None, al_wrap((now + 1000000000000000)));
             send(qpend_reply(st), acr_quic::QReply::QRBool(qpend_tag(st), clean));
             sym("stopped")
         } else if ((!st.is_none()) && (qpend_deadline(st) <= now)) {
@@ -3923,7 +3925,7 @@ pub mod acr_quic {
                         ep_loop(ep_route_run(ep, ds, None, None), rd)
                     } else if matches!(__xar_m, acr_quic::QMsg::QConnUp(..)) {
                         let p = __xar_m.conn;
-                        ep_loop(ep_service(qep_with_ready(ep, append(qep_ready(ep), vec![p])), qep_waiters(ep), None, sys_time_ns()), rd)
+                        ep_loop(ep_service(qep_with_ready(ep, fifoq_push(qep_ready(ep), p)), qep_waiters(ep), None, sys_time_ns()), rd)
                     } else if matches!(__xar_m, acr_quic::QMsg::QConnDown(..)) {
                         let cids = __xar_m.cids;
                         ep_loop(qep_with_conns(ep, map_del_keys(qep_conns(ep), cids)), rd)
@@ -3982,7 +3984,19 @@ pub mod acr_quic {
             None
         );
         monitor(rd);
-        ep_loop(make_qep(fd, port, cfg, HashMap::new(), HashMap::new(), None, None, None, 0, cipher_pref, no_mig), rd)
+        ep_loop(make_qep(
+            fd,
+            port,
+            cfg,
+            HashMap::new(),
+            HashMap::new(),
+            fifoq_empty(),
+            None,
+            None,
+            0,
+            cipher_pref,
+            no_mig
+        ), rd)
     }
 
     /// Bind a UDP socket on host:port and start a QUIC listener with optional cipher preference and disable_active_migration.

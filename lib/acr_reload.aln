@@ -1712,12 +1712,16 @@
   (struct (FleetItem s q r k x)
     (worker (ReloadSrvPid s q r k x)) (reserved bool) (upgrade sym) (error str))
 
-  ;; True when some pid occurs twice in the worker list.
+  ;; Scan workers against seen map in O(N) to detect duplicate pids.
+  (def- (fleet-dup-go s q r k x) ((workers (list (ReloadSrvPid s q r k x)))
+                                  (seen (map (ReloadSrvPid s q r k x) bool))) -> bool
+    (if (null workers) nil
+      (let ((w (car workers)))
+        (if (has seen w) t (fleet-dup-go (cdr workers) (put seen w t))))))
+
+  ;; True when some pid occurs twice in the worker list in O(N).
   (def- (fleet-dup-p s q r k x) ((workers (list (ReloadSrvPid s q r k x)))) -> bool
-    (cond
-      ((null workers) nil)
-      ((member (car workers) (cdr workers)) t)
-      (t (fleet-dup-p (cdr workers)))))
+    (fleet-dup-go workers (map)))
 
   ;; Reserve and query every worker before starting migration; nil status is a failure, not a skip.
   (def- (fleet-reserve s q r k x) ((workers (list (ReloadSrvPid s q r k x))) (owner (pid sym))

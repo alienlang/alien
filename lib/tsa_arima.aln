@@ -460,8 +460,12 @@
               ((or (fx= z 0) (and (fx>= z a) (fx>= z w))) 1.0)
               (t 0.0))))))
 
-  ;; Stack the last value, first difference, etc., retaining known (zero-variance) integration anchors.
-  (def- add-anchors ((x f64-vec) (i i64) (w i64) (k i64) (out f64-vec)) -> f64-vec
+  ;; Copies the first w elements of s into a fresh affine !f64-vec of length k.
+  (def- copy-prefix-f64 ((s f64-vec) (i i64) (w i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i w) out (copy-prefix-f64 s (fx+ i 1) w (f64-vec-set out i (f64-vec-ref s i)))))
+
+  ;; Stack the last value, first difference, etc., retaining known (zero-variance) integration anchors in place.
+  (def- add-anchors ((x f64-vec) (i i64) (w i64) (k i64) (out !f64-vec)) -> f64-vec
     (if (fx= i k) out
       (let ((v (f64-vec-ref x (fx- (len x) 1))))
         (add-anchors (if (fx= (fx+ i 1) k) x (difference x 1)) (fx+ i 1) w k (f64-vec-set out i v)))))
@@ -495,7 +499,7 @@
   (def- start-forecast ((y f64-vec) (model TsaArima) (s f64-vec) (h i64) (z f64)) -> (r/Result f64-vec str)
     (let* ((ar (tsaarima-ar model)) (ma (tsaarima-ma model)) (d (c/ctrl-lane (tsaarima-order model)))
            (w (width (len ar) (len ma))) (k (fx+ w d)) (mu (tsaarima-location model))
-           (a (add-anchors y w w k (b/tsa-tabulate k (lambda ((i i64)) -> f64 (if (fx< i w) (f64-vec-ref s i) 0.0)))))
+           (a (add-anchors y w w k (copy-prefix-f64 s 0 w (f64-vec-make k 0.0))))
            (p (b/tsa-tabulate (fx* k k) (lambda ((i i64)) -> f64
                 (let ((u (fx/ i k)) (v (fxmod i k)))
                   (if (and (fx< u w) (fx< v w)) (f64-vec-ref s (fx+ w (fx+ (fx* u w) v))) 0.0)))))
@@ -660,13 +664,17 @@
   (def- positive? ((y f64-vec) (i i64) (n i64)) -> bool
     (or (fx= i n) (and (f64> (f64-vec-ref y i) 0.0) (positive? y (fx+ i 1) n))))
 
-  ;; Update classical additive trend and additive or multiplicative seasonality one observation at a time.
-  (def- hw-loop ((y f64-vec) (season f64-vec) (i i64) (n i64) (p i64) (h i64) (mult bool)
+  ;; Fills h Holt-Winters forecast steps from terminal level l, slope, and affine seasonal ring in place.
+  (def- hw-forecast ((season &f64-vec) (i i64) (p i64) (j i64) (h i64) (mult bool) (l f64) (slope f64) (out !f64-vec)) -> f64-vec
+    (if (fx>= j h) out
+      (let ((v (f64+ l (f64* (f64 (fx+ j 1)) slope))) (s (f64-vec-ref season (fxmod (fx+ i j) p))))
+        (hw-forecast season i p (fx+ j 1) h mult l slope (f64-vec-set out j (if mult (f64* v s) (f64+ v s)))))))
+
+  ;; Update classical additive trend and additive or multiplicative seasonality one observation at a time in place.
+  (def- hw-loop ((y f64-vec) (season !f64-vec) (i i64) (n i64) (p i64) (h i64) (mult bool)
                  (alpha f64) (beta f64) (gamma f64) (l f64) (slope f64)) -> (r/Result f64-vec str)
     (if (fx= i n)
-      (let ((out (b/tsa-tabulate h (lambda ((j i64)) -> f64
-                   (let ((v (f64+ l (f64* (f64 (fx+ j 1)) slope))) (s (f64-vec-ref season (fxmod (fx+ i j) p))))
-                     (if mult (f64* v s) (f64+ v s)))))))
+      (let ((out (hw-forecast season i p 0 h mult l slope (f64-vec-make h 0.0))))
         (if (c/ctrl-vec-finite? out) (r/Ok out) (r/Err "tsa: Holt-Winters forecast overflow")))
       (let* ((j (fxmod i p)) (s (f64-vec-ref season j)) (x (f64-vec-ref y i))
              (y0 (if mult (f64/ x s) (f64- x s)))
@@ -678,14 +686,24 @@
           (r/Err "tsa: invalid Holt-Winters state")
           (hw-loop y (f64-vec-set season j ns) (fx+ i 1) n p h mult alpha beta gamma nl nb)))))
 
+  ;; Initializes p seasonal indices from the first two full seasons directly into an affine !f64-vec.
+  (def- hw-init-season ((y f64-vec) (i i64) (p i64) (mult bool) (u f64) (v f64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i p) out
+      (let ((x (f64-vec-ref y i)) (z (f64-vec-ref y (fx+ i p))))
+        (hw-init-season y (fx+ i 1) p mult u v
+          (f64-vec-set out i (f64* 0.5 (if mult (f64+ (f64/ x u) (f64/ z v)) (f64+ (f64- x u) (f64- z v)))))))))
+
+  ;; True when every lane of affine seasonal vector s[i..n) is finite (and strictly positive when mult is true).
+  (def- hw-season-ok? ((s &f64-vec) (i i64) (n i64) (mult bool)) -> bool
+    (or (fx>= i n)
+      (let ((x (f64-vec-ref s i)))
+        (and (c/ctrl-finite? x) (or (not mult) (f64> x 0.0)) (hw-season-ok? s (fx+ i 1) n mult)))))
+
   ;; Use the first two seasonal means, average same-phase deviations and start updating at season three.
   (def- hw-init ((y f64-vec) (p i64) (h i64) (mult bool) (alpha f64) (beta f64) (gamma f64)) -> (r/Result f64-vec str)
     (let* ((pp (fx* 2 p)) (pa (f64 p)) (u (seasonal-mean y 0 p pa)) (v (seasonal-mean y p pp pa))
-           (s (b/tsa-tabulate p (lambda ((i i64)) -> f64
-                (let ((x (f64-vec-ref y i)) (z (f64-vec-ref y (fx+ i p))))
-                  (f64* 0.5 (if mult (f64+ (f64/ x u) (f64/ z v)) (f64+ (f64- x u) (f64- z v)))))))))
-      (if (not (and (c/ctrl-finite? u) (c/ctrl-finite? v) (c/ctrl-vec-finite? s)
-                    (or (not mult) (and (f64> v 0.0) (positive? s 0 p)))))
+           ((s !f64-vec) (hw-init-season y 0 p mult u v (f64-vec-make p 0.0))))
+      (if (not (and (c/ctrl-finite? u) (c/ctrl-finite? v) (or (not mult) (f64> v 0.0)) (hw-season-ok? s 0 p mult)))
         (r/Err "tsa: invalid Holt-Winters initializer")
         (hw-loop y s pp (len y) p h mult alpha beta gamma v (f64/ (f64- v u) pa)))))
 

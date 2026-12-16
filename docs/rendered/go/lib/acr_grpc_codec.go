@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 76 fns, 3 structs | 0 effectful]
+// [Alien pure view (go) | 90 fns, 6 structs | 0 effectful]
 package acr_grpc_codec
 
 // Alien semantics helpers used below
@@ -178,10 +178,17 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
+	return out
+}
 
 // module acr_grpc_codec
 
-// export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gsflood, gs-flood-new, gs-flood-ctl, gs-flood-open, gs-flood-reset, gs-parse-hdrs, gs-req-hdrs, gs-hdr-clen, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok, grpcsettings, grpcsettings-err, grpcsettings-has-ht, grpcsettings-ht, grpcsettings-min-ht, grpcsettings-iw, grpcsettings-mf, grpcsettings-ms, grpc-settings-has-iws-p, grpc-parse-settings
+// export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gsflood, gs-flood-new, gs-flood-ctl, gs-flood-open, gs-flood-reset, gs-parse-hdrs, gs-req-hdrs, gs-hdr-clen, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok, grpcsettings, grpcsettings-err, grpcsettings-has-ht, grpcsettings-ht, grpcsettings-min-ht, grpcsettings-iw, grpcsettings-mf, grpcsettings-ms, grpc-settings-has-iws-p, grpc-parse-settings, dlheap, dltip, dl-empty-p, dl-top-at, dl-top-sid, dl-push, dl-pop, gsstreamidx, make-gsstreamidx, gsstreamidx-dl, gsstreamidx-dl-n, gsstreamidx-busy, gsstreamidx-out-sids, gs-idx-empty, gs-idx-drop, gs-idx-put, gs-idx-pop, gs-idx-with-dl
 
 // import acr_h2 as h2
 
@@ -1338,5 +1345,243 @@ func grpcParseSettings(p string, oldIw int64, maxWin int64, oldMf int64, oldMs i
 	} else {
 		return parseSettingsGo(p, 0, n, oldIw, maxWin, fromServer, nil, 0, 0, oldIw, oldMf, oldMs)
 	}
+}
+
+// Persistent leftist min-heap ordered by (at-ns, sid) for O(1) earliest-deadline peek.
+type DlHeap interface {
+	isDlHeap()
+}
+
+type DlTip struct{}
+
+func (DlTip) isDlHeap() {}
+
+type DlNode struct {
+	At int64
+	Sid int64
+	Rank int64
+	L DlHeap
+	R DlHeap
+}
+
+func (DlNode) isDlHeap() {}
+
+// Spine frame pushed during tail-recursive leftist merge so stack usage stays O(1).
+type DlFrame struct {
+	At int64
+	Sid int64
+	L DlHeap
+}
+
+func makeDlframe(at int64, sid int64, l DlHeap) DlFrame {
+	return DlFrame{At: at, Sid: sid, L: l}
+}
+
+// Right-spine rank of a leftist heap node (0 for empty).
+// local
+func dlRank(h DlHeap) int64 {
+	__xar_m := h
+	if __xar_v, ok := __xar_m.(DlNode); ok {
+		r := __xar_v.Rank
+		_ = r
+		return r
+	}
+	return 0
+}
+
+// Build a leftist heap node preserving rank(left) >= rank(right).
+// local
+func dlMk(at int64, sid int64, a DlHeap, b DlHeap) DlHeap {
+	ra := dlRank(a)
+	rb := dlRank(b)
+	if (ra >= rb) {
+		return DlNode{At: at, Sid: sid, Rank: alWrap((rb + 1)), L: a, R: b}
+	} else {
+		return DlNode{At: at, Sid: sid, Rank: alWrap((ra + 1)), L: b, R: a}
+	}
+}
+
+// Rebuild merged spine bottom-up in O(1) stack.
+// local
+func dlUnwind(fs []DlFrame, acc DlHeap) DlHeap {
+	if (fs == nil) {
+		return acc
+	} else {
+		f := alHead(fs)
+		return dlUnwind(alTail(fs), dlMk(dlframeAt(f), dlframeSid(f), dlframeL(f), acc))
+	}
+}
+
+// Strictly self-tail-recursive leftist heap merge ordered by ascending (at, sid).
+// local
+func dlMergeGo(a DlHeap, b DlHeap, fs []DlFrame) DlHeap {
+	__xar_m := a
+	if _, ok := __xar_m.(DlTip); ok {
+		return dlUnwind(fs, b)
+	}
+	if __xar_v, ok := __xar_m.(DlNode); ok {
+		aa := __xar_v.At
+		_ = aa
+		as := __xar_v.Sid
+		_ = as
+		al := __xar_v.L
+		_ = al
+		ar := __xar_v.R
+		_ = ar
+		__xar_m_2 := b
+		if _, ok := __xar_m_2.(DlTip); ok {
+			return dlUnwind(fs, a)
+		}
+		if __xar_v_2, ok := __xar_m_2.(DlNode); ok {
+			ba := __xar_v_2.At
+			_ = ba
+			bs := __xar_v_2.Sid
+			_ = bs
+			bl := __xar_v_2.L
+			_ = bl
+			br := __xar_v_2.R
+			_ = br
+			if ((aa < ba) || ((aa == ba) && (as <= bs))) {
+				return dlMergeGo(ar, b, alCons(makeDlframe(aa, as, al), fs))
+			} else {
+				return dlMergeGo(a, br, alCons(makeDlframe(ba, bs, bl), fs))
+			}
+		}
+		panic("non-exhaustive")
+	}
+	panic("non-exhaustive")
+}
+
+// True when deadline heap h is empty.
+func dlEmptyP(h DlHeap) bool {
+	__xar_m := h
+	if _, ok := __xar_m.(DlTip); ok {
+		return true
+	}
+	return nil
+}
+
+// Earliest deadline timestamp at the root of h (0 when empty).
+func dlTopAt(h DlHeap) int64 {
+	__xar_m := h
+	if __xar_v, ok := __xar_m.(DlNode); ok {
+		at := __xar_v.At
+		_ = at
+		return at
+	}
+	return 0
+}
+
+// Stream id of the earliest deadline entry at the root of h (0 when empty).
+func dlTopSid(h DlHeap) int64 {
+	__xar_m := h
+	if __xar_v, ok := __xar_m.(DlNode); ok {
+		sid := __xar_v.Sid
+		_ = sid
+		return sid
+	}
+	return 0
+}
+
+// Push (at, sid) into the persistent deadline min-heap in O(log S).
+func dlPush(h DlHeap, at int64, sid int64) DlHeap {
+	return dlMergeGo(h, DlNode{At: at, Sid: sid, Rank: 1, L: DlTip{}, R: DlTip{}}, nil)
+}
+
+// Drop the minimum entry from the persistent deadline min-heap in O(log S).
+func dlPop(h DlHeap) DlHeap {
+	__xar_m := h
+	if __xar_v, ok := __xar_m.(DlNode); ok {
+		l := __xar_v.L
+		_ = l
+		r := __xar_v.R
+		_ = r
+		return dlMergeGo(l, r, nil)
+	}
+	return h
+}
+
+// Per-connection O(1) stream index: lazy deadline min-heap, live busy-handler count, and pending-output stream set.
+type GsStreamIdx struct {
+	Dl DlHeap
+	DlN int64
+	Busy int64
+	OutSids map[int64]bool
+}
+
+func makeGsstreamidx(dl DlHeap, dlN int64, busy int64, outSids map[int64]bool) GsStreamIdx {
+	return GsStreamIdx{Dl: dl, DlN: dlN, Busy: busy, OutSids: outSids}
+}
+
+// Empty stream index for a fresh gRPC server connection.
+func gsIdxEmpty() GsStreamIdx {
+	return makeGsstreamidx(DlTip{}, 0, 0, map[any]any{})
+}
+
+// Replace the deadline heap and entry count while keeping busy count and pending-output set.
+func gsIdxWithDl(ix GsStreamIdx, h DlHeap, n int64) GsStreamIdx {
+	return makeGsstreamidx(h, n, gsstreamidxBusy(ix), gsstreamidxOutSids(ix))
+}
+
+// Pop one entry from the deadline heap of ix.
+func gsIdxPop(ix GsStreamIdx) GsStreamIdx {
+	n1 := alWrap((gsstreamidxDlN(ix) - 1))
+	return makeGsstreamidx(
+		dlPop(gsstreamidxDl(ix)),
+		func() any { if (n1 < 0) { return 0 }; return n1 }(),
+		gsstreamidxBusy(ix),
+		gsstreamidxOutSids(ix),
+	)
+}
+
+// Update stream index when removing sid (resets lazy deadline heap when last stream closes).
+func gsIdxDrop(ix GsStreamIdx, sid int64, wasBusy bool, nowEmpty bool) GsStreamIdx {
+	b1 := func() any { if alTruthy(wasBusy) { return alWrap((gsstreamidxBusy(ix) - 1)) }; return gsstreamidxBusy(ix) }()
+	os0 := gsstreamidxOutSids(ix)
+	os1 := func() any { if alHas(os0, sid) { return alDel(os0, sid) }; return os0 }()
+	return makeGsstreamidx(
+		func() any { if alTruthy(nowEmpty) { return DlTip{} }; return gsstreamidxDl(ix) }(),
+		func() any { if alTruthy(nowEmpty) { return 0 }; return gsstreamidxDlN(ix) }(),
+		func() any { if (b1 < 0) { return 0 }; return b1 }(),
+		os1,
+	)
+}
+
+// Update stream index on stream insert/mutation with O(1) busy/out tracking and O(log S) deadline push.
+func gsIdxPut(ix GsStreamIdx, sid int64, oldBusy bool, newBusy bool, newOut bool, addD bool, d int64, addA bool, a int64) GsStreamIdx {
+	b1 := alWrap((gsstreamidxBusy(ix) + func() any {
+		if alTruthy(newBusy) {
+			if alTruthy(oldBusy) {
+				return 0
+			} else {
+				return 1
+			}
+		} else if alTruthy(oldBusy) {
+			return -1
+		} else {
+			return 0
+		}
+	}()))
+	os0 := gsstreamidxOutSids(ix)
+	os1 := func() any {
+		if alTruthy(newOut) {
+			if alHas(os0, sid) {
+				return os0
+			} else {
+				return alPut(os0, sid, true)
+			}
+		} else if alHas(os0, sid) {
+			return alDel(os0, sid)
+		} else {
+			return os0
+		}
+	}()
+	h0 := gsstreamidxDl(ix)
+	n0 := gsstreamidxDlN(ix)
+	h1 := func() any { if alTruthy(addD) { return dlPush(h0, d, sid) }; return h0 }()
+	n1 := func() any { if alTruthy(addD) { return alWrap((n0 + 1)) }; return n0 }()
+	h2_2 := func() any { if alTruthy(addA) { return dlPush(h1, a, sid) }; return h1 }()
+	n2 := func() any { if alTruthy(addA) { return alWrap((n1 + 1)) }; return n1 }()
+	return makeGsstreamidx(h2_2, n2, func() any { if (b1 < 0) { return 0 }; return b1 }(), os1)
 }
 
