@@ -1,6 +1,7 @@
-;;; R79 regressions: Stan metric-window schedule, tail ESS for tied/odd chains, and W7-C NUTS fast paths.
+;;; R79 regressions: Stan metric-window schedule, tail ESS for tied/odd chains, W7-C NUTS fast paths, and SMC Newton tempering.
 (import bayes_nuts :as n)
 (import bayes_core :as b)
+(import bayes_smc :as smc)
 (import ml.math_pure :as m)
 (import result :as r)
 
@@ -109,9 +110,59 @@
                       ((r/Err _) nil))))))
     (and exp-ok sub-ok d100-ok d16-ok)))
 
+;; Absolute value helper for pure SMC regression checks.
+(def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Checks one sharp-likelihood SMC scenario reaches beta=1 with stage-1 ESS >= 2.0 within ess-tol of floor.
+(def- smc-sharp-case? ((d0 f64) (d1 f64) (seed i64) (ess-tol f64)) -> bool
+  (let* ((l (n/bayes-default-limits))
+         (bank (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 0.0) 1 1.0) 2 2.0) 3 3.0))
+         (prior (lambda ((q f64-vec)) -> f64 0.0))
+         (like (lambda ((q f64-vec)) -> f64
+                 (let ((x (f64-vec-ref q 0)))
+                   (cond
+                     ((f64< (absf x) 0.001) 0.0)
+                     ((f64< (absf (f64- x 1.0)) 0.001) d0)
+                     ((f64< (absf (f64- x 2.0)) 0.001) d0)
+                     ((f64< (absf (f64- x 3.0)) 0.001) d0)
+                     ((and (f64> x 0.1) (f64< x 0.7)) d1)
+                     (t 0.0))))))
+    (match (smc/bayes-smc-options 10 1 0.5 0.5)
+      ((r/Err _) nil)
+      ((r/Ok o)
+       (match (smc/bayes-smc prior like bank 1 o seed l)
+         ((r/Err _) nil)
+         ((r/Ok fit)
+          (let* ((path (at fit 2)) (hist (at fit 3)) (plen (f64-vec-len path)) (h1 (f64-vec-ref hist 1)))
+            (and (fx>= plen 4)
+                 (f64= (f64-vec-ref path (fx- plen 1)) 1.0)
+                 (f64> (f64-vec-ref path 2) (f64-vec-ref path 1))
+                 (or (f64> h1 2.0) (f64= h1 2.0))
+                 (f64< (f64- h1 2.0) ess-tol)
+                 (b/finite? (at fit 1))))))))))
+
+;; Checks zero-feasible-increment SMC still fails closed cleanly when all non-peak particles have -Inf likelihood.
+(def- smc-ninf-err? () -> bool
+  (let* ((l (n/bayes-default-limits))
+         (bank (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 0.0) 1 1.0) 2 2.0) 3 3.0))
+         (prior (lambda ((q f64-vec)) -> f64 0.0))
+         (like (lambda ((q f64-vec)) -> f64
+                 (if (f64< (absf (f64-vec-ref q 0)) 0.001) 0.0 (f64/ -1.0 0.0)))))
+    (match (smc/bayes-smc-options 10 1 0.5 0.5)
+      ((r/Err _) nil)
+      ((r/Ok o) (r/err-p (smc/bayes-smc prior like bank 1 o 7 l))))))
+
+;; Verifies SMC Newton-bisection tempering near beta=1 (1-beta < 2^-40), at mid-beta sharp jumps, and on -Inf fail-closed.
+(def- smc-temper-ok? () -> bool
+  (and (smc-sharp-case? -1.8662640412598053 1.0e13 7 0.01)
+       (smc-sharp-case? -1.8662640412598053 1.0e13 10 0.01)
+       (smc-sharp-case? -3.732528082517744 3.5e12 7 2.0)
+       (smc-sharp-case? -3.732528082517744 4.0e12 7 0.1)
+       (smc-ninf-err?)))
+
 ;; Prints one marker only when all checks pass.
 (def main () -> str
-  (let ((w (windows-ok?)) (ts (tails-ok?)) (w7c (nuts-w7c-ok?)))
-    (if (and w w7c (car ts) (car (cdr ts)) (car (cddr ts)) (car (cdr (cddr ts))) (car (cddr (cddr ts))))
+  (let ((w (windows-ok?)) (ts (tails-ok?)) (w7c (nuts-w7c-ok?)) (st (smc-temper-ok?)))
+    (if (and w w7c st (car ts) (car (cdr ts)) (car (cddr ts)) (car (cdr (cddr ts))) (car (cddr (cddr ts))))
       "BAYES_R79_OK checks=6 ALL_TESTS_PASSED"
-      (cat "BAYES_R79_FAIL windows=" (str w) " w7c=" (str w7c) " tails=" (str ts)))))
+      (cat "BAYES_R79_FAIL windows=" (str w) " w7c=" (str w7c) " smc=" (str st) " tails=" (str ts)))))
