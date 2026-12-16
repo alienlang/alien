@@ -802,9 +802,10 @@ Summary of the [six-language harness](../bench/acr/conc_bench/README.md) above:
 
 The [protocol and scale scorecard](../bench/acr/proto_bench/README.md) verifies ten workloads, including fresh and resumed TLS 1.3, gRPC, Raft, actor scale, and an unranked Alien-only HTTP/3 showcase.
 
-- **Raft, three in-process replicas:** **83,076.82 commits/s** (**1.33x** Go).
-- **500,000 live actors:** **663.38 ms** total (**1.57x** faster than Node.js).
-- **500,000 live actors, peak memory:** **0.63 KiB/actor** (**2.21x** less than Node.js).
+- **HTTPS keep-alive:** **299,816.92 req/s** (**1.71x** Go), **13,292 KiB** peak RSS (**-17.5%** lower than Go).
+- **Raft, three in-process replicas (Active WIP):** **79,113.35 commits/s** at **4,780 KiB** peak RSS (**3.04x** less than Go; throughput trailing Go `97,515.95` / Erlang `86,875.20`).
+- **500,000 live actors:** **383.64 ms** total (**2.13x** faster than Node.js, **2.18x** Go).
+- **500,000 live actors, peak memory:** **0.63 KiB/actor** (**2.21x** less than Node.js, **4.54x** Go).
 
 See the [ACR reference](ACR.md#5-verification-results-and-head-to-head-benchmarks) for stock OS-thread and Linux `io_uring` comparisons.
 
