@@ -4209,7 +4209,7 @@ fun xaAirVCheckOpCapsEff(op: Any?, args: Any?, attrs: Any?, src: Any?, privP: An
         xaAirVOpTag(args.first) == "imm-i" &&
         run {
             val n = xaAirVOpArg1(args.first)
-            (numberp(n) && !f64p(n) && n >= 1L && n <= 256L)
+            (numberp(n) && !f64p(n) && n >= 1L && n <= 2048L)
         })
     val e0 = run {
         if (fullPrivP == null && ffiI2pP == null && leafAllocaP == null && !((opFlags and 1024L) == 0L)) {

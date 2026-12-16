@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 92 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 96 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -39,58 +39,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 def xa_be_x64_leaf_flags_may_write_p(ins):
     op = (head(ins) if pairp(ins) else None)
     return al_bool((not (numberp(op) and
-        al_truthy(xa_be_x64_leaf_in_p(
-            op,
-            [
-                1,
-                2,
-                3,
-                4,
-                14,
-                15,
-                16,
-                38,
-                39,
-                40,
-                41,
-                42,
-                43,
-                44,
-                45,
-                51,
-                52,
-                56,
-                62,
-                76,
-                79,
-                80,
-                94,
-                95,
-                96,
-                114,
-                115,
-                120,
-                135,
-                136,
-                138,
-                140,
-                141,
-                142,
-                143,
-                144,
-                145,
-                148,
-                187,
-                188,
-                196,
-                197,
-                207,
-                245,
-                246,
-                247,
-                248
-            ]
-        )))))
+        al_truthy((lambda __xar_k: (True if al_equal(__xar_k, 1) or al_equal(__xar_k, 2) or al_equal(__xar_k, 3) or al_equal(__xar_k, 4) or al_equal(__xar_k, 14) or al_equal(__xar_k, 15) or al_equal(__xar_k, 16) or al_equal(__xar_k, 38) or al_equal(__xar_k, 39) or al_equal(__xar_k, 40) or al_equal(__xar_k, 41) or al_equal(__xar_k, 42) or al_equal(__xar_k, 43) or al_equal(__xar_k, 44) or al_equal(__xar_k, 45) or al_equal(__xar_k, 51) or al_equal(__xar_k, 52) or al_equal(__xar_k, 56) or al_equal(__xar_k, 62) or al_equal(__xar_k, 76) or al_equal(__xar_k, 79) or al_equal(__xar_k, 80) or al_equal(__xar_k, 94) or al_equal(__xar_k, 95) or al_equal(__xar_k, 96) or al_equal(__xar_k, 114) or al_equal(__xar_k, 115) or al_equal(__xar_k, 120) or al_equal(__xar_k, 135) or al_equal(__xar_k, 136) or al_equal(__xar_k, 138) or al_equal(__xar_k, 140) or al_equal(__xar_k, 141) or al_equal(__xar_k, 142) or al_equal(__xar_k, 143) or al_equal(__xar_k, 144) or al_equal(__xar_k, 145) or al_equal(__xar_k, 148) or al_equal(__xar_k, 187) or al_equal(__xar_k, 188) or al_equal(__xar_k, 196) or al_equal(__xar_k, 197) or al_equal(__xar_k, 207) or al_equal(__xar_k, 245) or al_equal(__xar_k, 246) or al_equal(__xar_k, 247) or al_equal(__xar_k, 248) else None))(op)))))
 
 # May AArch64 MIR instruction ins write OR leave undefined any NZCV bit? Explicit non-writer allowlist (literal
 # opcode names, never a suffix match); `adds-*`, `subs-*`, `cmp-*`, `cmn-*`, `tst-*` (including `tst-bm` and
@@ -98,117 +47,7 @@ def xa_be_x64_leaf_flags_may_write_p(ins):
 def xa_be_a64_leaf_nzcv_may_write_p(ins):
     op = (head(ins) if pairp(ins) else None)
     return al_bool((not (symbolp(op) and
-        al_truthy(xa_be_x64_leaf_in_p(
-            op,
-            [
-                sym("nop"),
-                sym("movz"),
-                sym("movn"),
-                sym("movk"),
-                sym("mov-rr"),
-                sym("neg-r"),
-                sym("mvn-r"),
-                sym("clz"),
-                sym("rbit"),
-                sym("rev"),
-                sym("rev32"),
-                sym("add-i"),
-                sym("sub-i"),
-                sym("add-i12"),
-                sym("sub-i12"),
-                sym("ror-i32"),
-                sym("ubfm"),
-                sym("sbfm"),
-                sym("and-bm"),
-                sym("orr-bm"),
-                sym("eor-bm"),
-                sym("and-bm0"),
-                sym("orr-bm0"),
-                sym("eor-bm0"),
-                sym("add-r"),
-                sym("sub-r"),
-                sym("and-r"),
-                sym("bic-r"),
-                sym("orr-r"),
-                sym("orn-r"),
-                sym("eor-r"),
-                sym("add-r-lsl"),
-                sym("add-r-lsr"),
-                sym("add-r-asr"),
-                sym("sub-r-lsl"),
-                sym("sub-r-lsr"),
-                sym("sub-r-asr"),
-                sym("and-r-lsl"),
-                sym("and-r-lsr"),
-                sym("and-r-asr"),
-                sym("orr-r-lsl"),
-                sym("orr-r-lsr"),
-                sym("orr-r-asr"),
-                sym("eor-r-lsl"),
-                sym("eor-r-lsr"),
-                sym("eor-r-asr"),
-                sym("lslv"),
-                sym("lsrv"),
-                sym("asrv"),
-                sym("rorv"),
-                sym("rorv32"),
-                sym("csel"),
-                sym("csinc"),
-                sym("csinv"),
-                sym("csneg"),
-                sym("cset"),
-                sym("adr-lbl-add"),
-                sym("ldr-x"),
-                sym("str-x"),
-                sym("ldr-w"),
-                sym("str-w"),
-                sym("ldrsw-x"),
-                sym("ldr-h"),
-                sym("str-h"),
-                sym("ldrsh-x"),
-                sym("ldr-b"),
-                sym("str-b"),
-                sym("ldrsb-x"),
-                sym("ldr-d"),
-                sym("str-d"),
-                sym("ldr-s"),
-                sym("str-s"),
-                sym("ldur-x"),
-                sym("stur-x"),
-                sym("ldur-w"),
-                sym("stur-w"),
-                sym("ldursw-x"),
-                sym("ldur-h"),
-                sym("stur-h"),
-                sym("ldursh-x"),
-                sym("ldur-b"),
-                sym("stur-b"),
-                sym("ldursb-x"),
-                sym("ldur-d"),
-                sym("stur-d"),
-                sym("ldur-s"),
-                sym("stur-s"),
-                sym("ldr-rx"),
-                sym("str-rx"),
-                sym("ldr-rw"),
-                sym("str-rw"),
-                sym("ldr-rh"),
-                sym("str-rh"),
-                sym("ldr-rb"),
-                sym("str-rb"),
-                sym("ldrsw-rx"),
-                sym("ldrsh-rx"),
-                sym("ldrsb-rx"),
-                sym("ldr-rd"),
-                sym("str-rd"),
-                sym("ldr-rs"),
-                sym("str-rs"),
-                sym("ldp-off"),
-                sym("stp-off"),
-                sym("fcvt-ds"),
-                sym("fcvt-sd")
-            ]
-        )))))
+        al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("nop")) or al_equal(__xar_k, sym("movz")) or al_equal(__xar_k, sym("movn")) or al_equal(__xar_k, sym("movk")) or al_equal(__xar_k, sym("mov-rr")) or al_equal(__xar_k, sym("neg-r")) or al_equal(__xar_k, sym("mvn-r")) or al_equal(__xar_k, sym("clz")) or al_equal(__xar_k, sym("rbit")) or al_equal(__xar_k, sym("rev")) or al_equal(__xar_k, sym("rev32")) or al_equal(__xar_k, sym("add-i")) or al_equal(__xar_k, sym("sub-i")) or al_equal(__xar_k, sym("add-i12")) or al_equal(__xar_k, sym("sub-i12")) or al_equal(__xar_k, sym("ror-i32")) or al_equal(__xar_k, sym("ubfm")) or al_equal(__xar_k, sym("sbfm")) or al_equal(__xar_k, sym("and-bm")) or al_equal(__xar_k, sym("orr-bm")) or al_equal(__xar_k, sym("eor-bm")) or al_equal(__xar_k, sym("and-bm0")) or al_equal(__xar_k, sym("orr-bm0")) or al_equal(__xar_k, sym("eor-bm0")) or al_equal(__xar_k, sym("add-r")) or al_equal(__xar_k, sym("sub-r")) or al_equal(__xar_k, sym("and-r")) or al_equal(__xar_k, sym("bic-r")) or al_equal(__xar_k, sym("orr-r")) or al_equal(__xar_k, sym("orn-r")) or al_equal(__xar_k, sym("eor-r")) or al_equal(__xar_k, sym("add-r-lsl")) or al_equal(__xar_k, sym("add-r-lsr")) or al_equal(__xar_k, sym("add-r-asr")) or al_equal(__xar_k, sym("sub-r-lsl")) or al_equal(__xar_k, sym("sub-r-lsr")) or al_equal(__xar_k, sym("sub-r-asr")) or al_equal(__xar_k, sym("and-r-lsl")) or al_equal(__xar_k, sym("and-r-lsr")) or al_equal(__xar_k, sym("and-r-asr")) or al_equal(__xar_k, sym("orr-r-lsl")) or al_equal(__xar_k, sym("orr-r-lsr")) or al_equal(__xar_k, sym("orr-r-asr")) or al_equal(__xar_k, sym("eor-r-lsl")) or al_equal(__xar_k, sym("eor-r-lsr")) or al_equal(__xar_k, sym("eor-r-asr")) or al_equal(__xar_k, sym("lslv")) or al_equal(__xar_k, sym("lsrv")) or al_equal(__xar_k, sym("asrv")) or al_equal(__xar_k, sym("rorv")) or al_equal(__xar_k, sym("rorv32")) or al_equal(__xar_k, sym("csel")) or al_equal(__xar_k, sym("csinc")) or al_equal(__xar_k, sym("csinv")) or al_equal(__xar_k, sym("csneg")) or al_equal(__xar_k, sym("cset")) or al_equal(__xar_k, sym("adr-lbl-add")) or al_equal(__xar_k, sym("ldr-x")) or al_equal(__xar_k, sym("str-x")) or al_equal(__xar_k, sym("ldr-w")) or al_equal(__xar_k, sym("str-w")) or al_equal(__xar_k, sym("ldrsw-x")) or al_equal(__xar_k, sym("ldr-h")) or al_equal(__xar_k, sym("str-h")) or al_equal(__xar_k, sym("ldrsh-x")) or al_equal(__xar_k, sym("ldr-b")) or al_equal(__xar_k, sym("str-b")) or al_equal(__xar_k, sym("ldrsb-x")) or al_equal(__xar_k, sym("ldr-d")) or al_equal(__xar_k, sym("str-d")) or al_equal(__xar_k, sym("ldr-s")) or al_equal(__xar_k, sym("str-s")) or al_equal(__xar_k, sym("ldur-x")) or al_equal(__xar_k, sym("stur-x")) or al_equal(__xar_k, sym("ldur-w")) or al_equal(__xar_k, sym("stur-w")) or al_equal(__xar_k, sym("ldursw-x")) or al_equal(__xar_k, sym("ldur-h")) or al_equal(__xar_k, sym("stur-h")) or al_equal(__xar_k, sym("ldursh-x")) or al_equal(__xar_k, sym("ldur-b")) or al_equal(__xar_k, sym("stur-b")) or al_equal(__xar_k, sym("ldursb-x")) or al_equal(__xar_k, sym("ldur-d")) or al_equal(__xar_k, sym("stur-d")) or al_equal(__xar_k, sym("ldur-s")) or al_equal(__xar_k, sym("stur-s")) or al_equal(__xar_k, sym("ldr-rx")) or al_equal(__xar_k, sym("str-rx")) or al_equal(__xar_k, sym("ldr-rw")) or al_equal(__xar_k, sym("str-rw")) or al_equal(__xar_k, sym("ldr-rh")) or al_equal(__xar_k, sym("str-rh")) or al_equal(__xar_k, sym("ldr-rb")) or al_equal(__xar_k, sym("str-rb")) or al_equal(__xar_k, sym("ldrsw-rx")) or al_equal(__xar_k, sym("ldrsh-rx")) or al_equal(__xar_k, sym("ldrsb-rx")) or al_equal(__xar_k, sym("ldr-rd")) or al_equal(__xar_k, sym("str-rd")) or al_equal(__xar_k, sym("ldr-rs")) or al_equal(__xar_k, sym("str-rs")) or al_equal(__xar_k, sym("ldp-off")) or al_equal(__xar_k, sym("stp-off")) or al_equal(__xar_k, sym("fcvt-ds")) or al_equal(__xar_k, sym("fcvt-sd")) else None))(op)))))
 
 # Index every label of the code vector: label -> instruction index.
 def xa_be_leaf_mir_labels(code, i, lbl_op, m):
@@ -295,67 +134,10 @@ def xa_be_leaf_priv_slot_p(off, frame_lo, frame_hi):
 def xa_be_x64_leaf_pre_ins_ex_p(ins, frame_lo, frame_hi):
     return (
         al_or(
-            xa_be_x64_leaf_in_p(
-                head(ins),
-                [
-                    0,
-                    1,
-                    4,
-                    5,
-                    6,
-                    7,
-                    8,
-                    10,
-                    11,
-                    12,
-                    13,
-                    14,
-                    15,
-                    21,
-                    22,
-                    23,
-                    24,
-                    25,
-                    26,
-                    27,
-                    28,
-                    29,
-                    30,
-                    31,
-                    32,
-                    33,
-                    34,
-                    35,
-                    36,
-                    37,
-                    51,
-                    52,
-                    56,
-                    57,
-                    58,
-                    61,
-                    62,
-                    63,
-                    64,
-                    67,
-                    76,
-                    77,
-                    78,
-                    137,
-                    138,
-                    139,
-                    140,
-                    141,
-                    145,
-                    148,
-                    163,
-                    183,
-                    191,
-                    207,
-                    263,
-                    266,
-                    267
-                ]
+            (
+                (lambda __xar_k: (True if al_equal(__xar_k, 0) or al_equal(__xar_k, 1) or al_equal(__xar_k, 4) or al_equal(__xar_k, 5) or al_equal(__xar_k, 6) or al_equal(__xar_k, 7) or al_equal(__xar_k, 8) or al_equal(__xar_k, 10) or al_equal(__xar_k, 11) or al_equal(__xar_k, 12) or al_equal(__xar_k, 13) or al_equal(__xar_k, 14) or al_equal(__xar_k, 15) or al_equal(__xar_k, 21) or al_equal(__xar_k, 22) or al_equal(__xar_k, 23) or al_equal(__xar_k, 24) or al_equal(__xar_k, 25) or al_equal(__xar_k, 26) or al_equal(__xar_k, 27) or al_equal(__xar_k, 28) or al_equal(__xar_k, 29) or al_equal(__xar_k, 30) or al_equal(__xar_k, 31) or al_equal(__xar_k, 32) or al_equal(__xar_k, 33) or al_equal(__xar_k, 34) or al_equal(__xar_k, 35) or al_equal(__xar_k, 36) or al_equal(__xar_k, 37) or al_equal(__xar_k, 51) or al_equal(__xar_k, 52) or al_equal(__xar_k, 56) or al_equal(__xar_k, 57) or al_equal(__xar_k, 58) or al_equal(__xar_k, 61) or al_equal(__xar_k, 62) or al_equal(__xar_k, 63) or al_equal(__xar_k, 64) or al_equal(__xar_k, 67) or al_equal(__xar_k, 76) or al_equal(__xar_k, 77) or al_equal(__xar_k, 78) or al_equal(__xar_k, 137) or al_equal(__xar_k, 138) or al_equal(__xar_k, 139) or al_equal(__xar_k, 140) or al_equal(__xar_k, 141) or al_equal(__xar_k, 145) or al_equal(__xar_k, 148) or al_equal(__xar_k, 163) or al_equal(__xar_k, 183) or al_equal(__xar_k, 191) or al_equal(__xar_k, 207) or al_equal(__xar_k, 263) or al_equal(__xar_k, 266) or al_equal(__xar_k, 267) else None))(head(ins))
+                if numberp(head(ins))
+                else None
             ),
             lambda: al_or(
                 (
@@ -365,7 +147,7 @@ def xa_be_x64_leaf_pre_ins_ex_p(ins, frame_lo, frame_hi):
                 ),
                 lambda: (
                     (xa_be_leaf_priv_slot_p(nth(2, ins), frame_lo, frame_hi) if al_equal(nth(1, ins), 5) else None)
-                    if al_truthy(xa_be_x64_leaf_in_p(head(ins), [3, 142]))
+                    if (al_equal(head(ins), 3) or al_equal(head(ins), 142))
                     else None
                 )
             )
@@ -405,108 +187,15 @@ def xa_be_leaf_a64_sp_priv_off(ins, flo, fhi):
 def xa_be_a64_leaf_pre_ins_ex_p(ins, frame_lo, frame_hi):
     return (
         al_or(
-            xa_be_x64_leaf_in_p(
-                head(ins),
-                [
-                    sym("lbl"),
-                    sym("nop"),
-                    sym("ret"),
-                    sym("b"),
-                    sym("bcond"),
-                    sym("cbz"),
-                    sym("cbnz"),
-                    sym("tbz"),
-                    sym("tbnz"),
-                    sym("movz"),
-                    sym("movn"),
-                    sym("movk"),
-                    sym("mov-rr"),
-                    sym("neg-r"),
-                    sym("mvn-r"),
-                    sym("clz"),
-                    sym("rbit"),
-                    sym("rev"),
-                    sym("rev32"),
-                    sym("add-i"),
-                    sym("sub-i"),
-                    sym("add-i12"),
-                    sym("sub-i12"),
-                    sym("ror-i32"),
-                    sym("ror-i64"),
-                    sym("ubfm"),
-                    sym("sbfm"),
-                    sym("and-bm"),
-                    sym("orr-bm"),
-                    sym("eor-bm"),
-                    sym("and-bm0"),
-                    sym("orr-bm0"),
-                    sym("eor-bm0"),
-                    sym("add-r"),
-                    sym("sub-r"),
-                    sym("and-r"),
-                    sym("bic-r"),
-                    sym("orr-r"),
-                    sym("orn-r"),
-                    sym("eor-r"),
-                    sym("mul"),
-                    sym("smulh"),
-                    sym("umulh"),
-                    sym("lslv"),
-                    sym("lsrv"),
-                    sym("asrv"),
-                    sym("rorv"),
-                    sym("rorv32"),
-                    sym("madd"),
-                    sym("msub"),
-                    sym("add-r-lsl"),
-                    sym("add-r-lsr"),
-                    sym("add-r-asr"),
-                    sym("sub-r-lsl"),
-                    sym("sub-r-lsr"),
-                    sym("sub-r-asr"),
-                    sym("and-r-lsl"),
-                    sym("and-r-lsr"),
-                    sym("and-r-asr"),
-                    sym("orr-r-lsl"),
-                    sym("orr-r-lsr"),
-                    sym("orr-r-asr"),
-                    sym("eor-r-lsl"),
-                    sym("eor-r-lsr"),
-                    sym("eor-r-asr"),
-                    sym("adds-r"),
-                    sym("subs-r"),
-                    sym("adds-i"),
-                    sym("subs-i"),
-                    sym("adds-i12"),
-                    sym("subs-i12"),
-                    sym("cmp-i"),
-                    sym("cmn-i"),
-                    sym("cmp-i12"),
-                    sym("cmn-i12"),
-                    sym("tst-bm"),
-                    sym("tst-bm0"),
-                    sym("cmp-r"),
-                    sym("cmp-r-asr63"),
-                    sym("tst-r"),
-                    sym("cmp-r-lsl"),
-                    sym("cmp-r-lsr"),
-                    sym("cmp-r-asr"),
-                    sym("tst-r-lsl"),
-                    sym("tst-r-lsr"),
-                    sym("tst-r-asr"),
-                    sym("ccmp-i"),
-                    sym("csel"),
-                    sym("csinc"),
-                    sym("csinv"),
-                    sym("csneg"),
-                    sym("cset"),
-                    sym("adr-lbl-add")
-                ]
+            (
+                (lambda __xar_k: (True if al_equal(__xar_k, sym("lbl")) or al_equal(__xar_k, sym("nop")) or al_equal(__xar_k, sym("ret")) or al_equal(__xar_k, sym("b")) or al_equal(__xar_k, sym("bcond")) or al_equal(__xar_k, sym("cbz")) or al_equal(__xar_k, sym("cbnz")) or al_equal(__xar_k, sym("tbz")) or al_equal(__xar_k, sym("tbnz")) or al_equal(__xar_k, sym("movz")) or al_equal(__xar_k, sym("movn")) or al_equal(__xar_k, sym("movk")) or al_equal(__xar_k, sym("mov-rr")) or al_equal(__xar_k, sym("neg-r")) or al_equal(__xar_k, sym("mvn-r")) or al_equal(__xar_k, sym("clz")) or al_equal(__xar_k, sym("rbit")) or al_equal(__xar_k, sym("rev")) or al_equal(__xar_k, sym("rev32")) or al_equal(__xar_k, sym("add-i")) or al_equal(__xar_k, sym("sub-i")) or al_equal(__xar_k, sym("add-i12")) or al_equal(__xar_k, sym("sub-i12")) or al_equal(__xar_k, sym("ror-i32")) or al_equal(__xar_k, sym("ror-i64")) or al_equal(__xar_k, sym("ubfm")) or al_equal(__xar_k, sym("sbfm")) or al_equal(__xar_k, sym("and-bm")) or al_equal(__xar_k, sym("orr-bm")) or al_equal(__xar_k, sym("eor-bm")) or al_equal(__xar_k, sym("and-bm0")) or al_equal(__xar_k, sym("orr-bm0")) or al_equal(__xar_k, sym("eor-bm0")) or al_equal(__xar_k, sym("add-r")) or al_equal(__xar_k, sym("sub-r")) or al_equal(__xar_k, sym("and-r")) or al_equal(__xar_k, sym("bic-r")) or al_equal(__xar_k, sym("orr-r")) or al_equal(__xar_k, sym("orn-r")) or al_equal(__xar_k, sym("eor-r")) or al_equal(__xar_k, sym("mul")) or al_equal(__xar_k, sym("smulh")) or al_equal(__xar_k, sym("umulh")) or al_equal(__xar_k, sym("lslv")) or al_equal(__xar_k, sym("lsrv")) or al_equal(__xar_k, sym("asrv")) or al_equal(__xar_k, sym("rorv")) or al_equal(__xar_k, sym("rorv32")) or al_equal(__xar_k, sym("madd")) or al_equal(__xar_k, sym("msub")) or al_equal(__xar_k, sym("add-r-lsl")) or al_equal(__xar_k, sym("add-r-lsr")) or al_equal(__xar_k, sym("add-r-asr")) or al_equal(__xar_k, sym("sub-r-lsl")) or al_equal(__xar_k, sym("sub-r-lsr")) or al_equal(__xar_k, sym("sub-r-asr")) or al_equal(__xar_k, sym("and-r-lsl")) or al_equal(__xar_k, sym("and-r-lsr")) or al_equal(__xar_k, sym("and-r-asr")) or al_equal(__xar_k, sym("orr-r-lsl")) or al_equal(__xar_k, sym("orr-r-lsr")) or al_equal(__xar_k, sym("orr-r-asr")) or al_equal(__xar_k, sym("eor-r-lsl")) or al_equal(__xar_k, sym("eor-r-lsr")) or al_equal(__xar_k, sym("eor-r-asr")) or al_equal(__xar_k, sym("adds-r")) or al_equal(__xar_k, sym("subs-r")) or al_equal(__xar_k, sym("adds-i")) or al_equal(__xar_k, sym("subs-i")) or al_equal(__xar_k, sym("adds-i12")) or al_equal(__xar_k, sym("subs-i12")) or al_equal(__xar_k, sym("cmp-i")) or al_equal(__xar_k, sym("cmn-i")) or al_equal(__xar_k, sym("cmp-i12")) or al_equal(__xar_k, sym("cmn-i12")) or al_equal(__xar_k, sym("tst-bm")) or al_equal(__xar_k, sym("tst-bm0")) or al_equal(__xar_k, sym("cmp-r")) or al_equal(__xar_k, sym("cmp-r-asr63")) or al_equal(__xar_k, sym("tst-r")) or al_equal(__xar_k, sym("cmp-r-lsl")) or al_equal(__xar_k, sym("cmp-r-lsr")) or al_equal(__xar_k, sym("cmp-r-asr")) or al_equal(__xar_k, sym("tst-r-lsl")) or al_equal(__xar_k, sym("tst-r-lsr")) or al_equal(__xar_k, sym("tst-r-asr")) or al_equal(__xar_k, sym("ccmp-i")) or al_equal(__xar_k, sym("csel")) or al_equal(__xar_k, sym("csinc")) or al_equal(__xar_k, sym("csinv")) or al_equal(__xar_k, sym("csneg")) or al_equal(__xar_k, sym("cset")) or al_equal(__xar_k, sym("adr-lbl-add")) else None))(head(ins))
+                if symbolp(head(ins))
+                else None
             ),
             lambda: al_or(
                 (
                     (xa_be_leaf_priv_slot_p(nth(3, ins), frame_lo, frame_hi) if al_equal(nth(2, ins), 29) else None)
-                    if al_truthy(xa_be_x64_leaf_in_p(head(ins), [sym("ldur-x"), sym("stur-x")]))
+                    if (al_eq(head(ins), sym("ldur-x")) or al_eq(head(ins), sym("stur-x")))
                     else None
                 ),
                 lambda: (
@@ -519,7 +208,7 @@ def xa_be_a64_leaf_pre_ins_ex_p(ins, frame_lo, frame_hi):
                         if (not (xa_be_leaf_a64_sp_priv_off(ins, frame_lo, frame_hi) is None))
                         else None
                     )
-                    if al_truthy(xa_be_x64_leaf_in_p(head(ins), [sym("ldr-x"), sym("str-x")]))
+                    if (al_eq(head(ins), sym("ldr-x")) or al_eq(head(ins), sym("str-x")))
                     else None
                 )
             )
@@ -534,10 +223,12 @@ def xa_be_leaf_tag_stk_sz(tag):
         return 1
     elif (al_equal(tag, "raw-i32") or al_equal(tag, "raw-u32")):
         return 4
-    elif al_truthy(member(
-        tag,
-        ["raw-f64", "raw-u64-mod", "tagged-61-signed", "tagged-60-unsigned", "tagged-56-ptr", "raw-ptr56"]
-    )):
+    elif (al_equal(tag, "raw-f64") or
+        al_equal(tag, "raw-u64-mod") or
+        al_equal(tag, "tagged-61-signed") or
+        al_equal(tag, "tagged-60-unsigned") or
+        al_equal(tag, "tagged-56-ptr") or
+        al_equal(tag, "raw-ptr56")):
         return 8
     else:
         return 0
@@ -977,7 +668,7 @@ def xa_be_a64_leaf_reg_dead_wl(code, wl, r, lbls, bail, seen):
             op = (head(ins) if pairp(ins) else None)
             s1 = map_put(seen, i, True)
             l = xa_be_leaf_mir_br_lbl(ins, "aarch64")
-            bail_p = (al_bool((not (bail is None))) and al_equal(l, bail))
+            bail_p = xa_be_leaf_bail_any_p(l, bail)
             if (not symbolp(op)):
                 return None
             elif al_eq(op, sym("lbl")):
@@ -1290,48 +981,168 @@ def xa_be_leaf_a64_stk_at(code, i, stk_desc, flo, fhi, lbls, bail):
             else:
                 return sym("bad")
 
+# Return the validated per-block `R8e` map from `wits` (`('ro-err . blk-map)`), or nil when none exists.
+def xa_be_leaf_wits_ro_err_blks(wits):
+    if (pairp(wits) and
+        pairp(head(wits)) and
+        al_eq(head(head(wits)), sym("ro-err")) and
+        mapp(tail(head(wits))) and
+        (al_len(tail(head(wits))) > 0)):
+        return tail(head(wits))
+    else:
+        return None
+
+# True when MIR instruction `ins` at `pt` (from `xa-be-leaf-prov-map`, already bounds-verified) is a replayable
+# GPR-only private `l.alloca` base+disp or constant-index load/store (zero caller memory, zero FP ops/flags,
+# zero unknown-index or unknown-offset accesses, zero FP/SP destinations).
+def xa_be_leaf_pre_prov_mem_p(ins, isa, pt):
+    if (not (mapp(pt) and pairp(ins))):
+        return None
+    else:
+        op = head(ins)
+        if al_equal(isa, "x86-64"):
+            return (
+                (
+                    (lambda __xar_k: ((lambda a: (pairp(a) and al_eq(head(a), sym("al"))))(pt.get(nth(2, ins))) if al_equal(__xar_k, 2) or al_equal(__xar_k, 38) or al_equal(__xar_k, 135) or al_equal(__xar_k, 143) or al_equal(__xar_k, 245) else ((
+                        lambda a, b:
+                            (
+                                (pairp(a) and (al_eq(head(a), sym("al")) and (pairp(b) and al_eq(head(b), sym("k"))))) or
+                                (pairp(b) and (al_eq(head(b), sym("al")) and (pairp(a) and al_eq(head(a), sym("k")))))
+                            )
+                    )(pt.get(nth(2, ins)), pt.get(nth(3, ins))) if al_equal(__xar_k, 40) or al_equal(__xar_k, 42) or al_equal(__xar_k, 44) or al_equal(__xar_k, 120) or al_equal(__xar_k, 187) or al_equal(__xar_k, 246) or al_equal(__xar_k, 247) else ((lambda a: (pairp(a) and al_eq(head(a), sym("al"))))(pt.get(nth(1, ins))) if al_equal(__xar_k, 3) or al_equal(__xar_k, 39) or al_equal(__xar_k, 136) or al_equal(__xar_k, 144) or al_equal(__xar_k, 142) else ((
+                        lambda a, b:
+                            (
+                                (pairp(a) and (al_eq(head(a), sym("al")) and (pairp(b) and al_eq(head(b), sym("k"))))) or
+                                (pairp(b) and (al_eq(head(b), sym("al")) and (pairp(a) and al_eq(head(a), sym("k")))))
+                            )
+                    )(pt.get(nth(1, ins)), pt.get(nth(2, ins))) if al_equal(__xar_k, 41) or al_equal(__xar_k, 43) or al_equal(__xar_k, 45) or al_equal(__xar_k, 188) or al_equal(__xar_k, 248) else None)))))(op)
+                    if (not al_truthy(xa_be_leaf_x64_touches_fp_sp_p(ins)))
+                    else None
+                )
+                if numberp(op)
+                else None
+            )
+        else:
+            return (
+                (
+                    (lambda __xar_k: ((lambda a: (pairp(a) and al_eq(head(a), sym("al"))))(pt.get(nth(2, ins))) if al_equal(__xar_k, sym("ldr-x")) or al_equal(__xar_k, sym("ldr-w")) or al_equal(__xar_k, sym("ldrsw-x")) or al_equal(__xar_k, sym("ldr-h")) or al_equal(__xar_k, sym("ldrsh-x")) or al_equal(__xar_k, sym("ldr-b")) or al_equal(__xar_k, sym("ldrsb-x")) or al_equal(__xar_k, sym("ldur-x")) or al_equal(__xar_k, sym("ldur-w")) or al_equal(__xar_k, sym("ldursw-x")) or al_equal(__xar_k, sym("ldur-h")) or al_equal(__xar_k, sym("ldursh-x")) or al_equal(__xar_k, sym("ldur-b")) or al_equal(__xar_k, sym("ldursb-x")) or al_equal(__xar_k, sym("str-x")) or al_equal(__xar_k, sym("str-w")) or al_equal(__xar_k, sym("str-h")) or al_equal(__xar_k, sym("str-b")) or al_equal(__xar_k, sym("stur-x")) or al_equal(__xar_k, sym("stur-w")) or al_equal(__xar_k, sym("stur-h")) or al_equal(__xar_k, sym("stur-b")) else ((
+                        lambda a, b:
+                            (
+                                (pairp(a) and (al_eq(head(a), sym("al")) and (pairp(b) and al_eq(head(b), sym("k"))))) or
+                                (pairp(b) and (al_eq(head(b), sym("al")) and (pairp(a) and al_eq(head(a), sym("k")))))
+                            )
+                    )(pt.get(nth(2, ins)), pt.get(nth(3, ins))) if al_equal(__xar_k, sym("ldr-rx")) or al_equal(__xar_k, sym("ldr-rw")) or al_equal(__xar_k, sym("ldr-rh")) or al_equal(__xar_k, sym("ldr-rb")) or al_equal(__xar_k, sym("ldrsw-rx")) or al_equal(__xar_k, sym("ldrsh-rx")) or al_equal(__xar_k, sym("ldrsb-rx")) or al_equal(__xar_k, sym("str-rx")) or al_equal(__xar_k, sym("str-rw")) or al_equal(__xar_k, sym("str-rh")) or al_equal(__xar_k, sym("str-rb")) else ((lambda a: (pairp(a) and al_eq(head(a), sym("al"))))(pt.get(nth(3, ins))) if al_equal(__xar_k, sym("ldp-off")) or al_equal(__xar_k, sym("stp-off")) else None))))(op)
+                    if (not al_truthy(xa_be_leaf_a64_touches_fp_sp_p(ins)))
+                    else None
+                )
+                if symbolp(op)
+                else None
+            )
+
+# True when MIR instruction `ins` is a read-only integer load (never FP, never store, never frame/stack):
+# admitted strictly ahead of per-site `R8e` `.Lleaf_bail_ro_<c-sym>` exits (never strict `.Lleaf_bail_<c-sym>`).
+def xa_be_leaf_pre_ro_load_p(ins, isa):
+    return (
+        (
+            (
+                (
+                    (lambda __xar_k: (True if al_equal(__xar_k, 2) or al_equal(__xar_k, 38) or al_equal(__xar_k, 40) or al_equal(__xar_k, 42) or al_equal(__xar_k, 44) or al_equal(__xar_k, 120) or al_equal(__xar_k, 135) or al_equal(__xar_k, 143) or al_equal(__xar_k, 187) or al_equal(__xar_k, 245) or al_equal(__xar_k, 246) or al_equal(__xar_k, 247) else None))(head(ins))
+                    if (not al_truthy(xa_be_leaf_x64_touches_fp_sp_p(ins)))
+                    else None
+                )
+                if numberp(head(ins))
+                else None
+            )
+            if al_equal(isa, "x86-64")
+            else (
+                (
+                    (lambda __xar_k: (True if al_equal(__xar_k, sym("ldr-x")) or al_equal(__xar_k, sym("ldr-w")) or al_equal(__xar_k, sym("ldrsw-x")) or al_equal(__xar_k, sym("ldr-h")) or al_equal(__xar_k, sym("ldrsh-x")) or al_equal(__xar_k, sym("ldr-b")) or al_equal(__xar_k, sym("ldrsb-x")) or al_equal(__xar_k, sym("ldur-x")) or al_equal(__xar_k, sym("ldur-w")) or al_equal(__xar_k, sym("ldursw-x")) or al_equal(__xar_k, sym("ldur-h")) or al_equal(__xar_k, sym("ldursh-x")) or al_equal(__xar_k, sym("ldur-b")) or al_equal(__xar_k, sym("ldursb-x")) or al_equal(__xar_k, sym("ldr-rx")) or al_equal(__xar_k, sym("ldr-rw")) or al_equal(__xar_k, sym("ldr-rh")) or al_equal(__xar_k, sym("ldr-rb")) or al_equal(__xar_k, sym("ldrsw-rx")) or al_equal(__xar_k, sym("ldrsh-rx")) or al_equal(__xar_k, sym("ldrsb-rx")) or al_equal(__xar_k, sym("ldp-off")) else None))(head(ins))
+                    if (not al_truthy(xa_be_leaf_a64_touches_fp_sp_p(ins)))
+                    else None
+                )
+                if symbolp(head(ins))
+                else None
+            )
+        )
+        if pairp(ins)
+        else None
+    )
+
 # Forward OR fixpoint of `touched` (a NON_PRE instruction executed) AND caller-stack load verification (Section 3.5)
-# over the clone CFG from entry (index 0, synthetic incoming `false`). When `div-pre-ok-p` is `t` (passed ONLY after
-# `xa-be-x64-leaf-div-ok-p` / `xa-be-a64-leaf-div-ok-p` proved every division in `code` non-trapping and witness-bound),
-# verified non-trapping `div`/`idiv`/`sdiv`/`udiv` stay replayable in `PRE` (zero memory, zero FP, zero `#DE`).
+# over the clone CFG from entry (index 0, synthetic incoming state `0`). Backward-compatible 8-arg entry.
 def xa_be_leaf_prefix_ok_ex2_p(code, isa, bail, stk_desc, flo, fhi, win64_p, div_pre_ok_p):
+    return xa_be_leaf_prefix_ok_ex3_p(code, isa, bail, stk_desc, flo, fhi, win64_p, div_pre_ok_p, None, 0, None)
+
+# Extended replayable-prefix check with 3-state monotone lattice `0 = strict-PRE < 1 = ro-load < 2 = NON_PRE`:
+# strict `.Lleaf_bail_<c-sym>` exits require state `0`, while validated per-site `R8e` `.Lleaf_bail_ro_<c-sym>`
+# exits (carried in `(cons strict-bail ro-bail)` when `ro-err-p` is true) accept state `<= 1`. Foreign stores,
+# FP ops, `popcnt`, probes, and unwitnessed divisions always transition to state `2` and reject every bailout.
+def xa_be_leaf_prefix_ok_ex3_p(code, isa, bail, stk_desc, flo, fhi, win64_p, div_pre_ok_p, mem_mode, ra_s, ro_err_p):
     if (not al_truthy(xa_be_leaf_stk_desc_ok_p(stk_desc, isa, flo, fhi, win64_p))):
         return None
     else:
-        x64_p = al_equal(isa, "x86-64")
-        lbl_op = (0 if al_truthy(x64_p) else sym("lbl"))
-        lbls = xa_be_leaf_mir_labels(code, 0, lbl_op, {})
-        tails0 = (xa_be_x64_leaf_label_tails(xa_be_leaf_vec_slice(code, 0), {}) if al_truthy(x64_p) else None)
-        tails = (map_put(tails0, bail, [[21]]) if (al_truthy(x64_p) and (not (bail is None))) else tails0)
-        ctx = [code, isa, bail, lbls, stk_desc, flo, fhi, win64_p, tails, div_pre_ok_p]
-        lbl0_p = (al_bool((al_len(code) > 0)) and (pairp(code[0]) and al_equal(head(code[0]), lbl_op)))
-        loop0_p = (
-            (xa_be_leaf_mir_has_br_to_p(code, 0, isa, nth(1, code[0])) if pairp(stk_desc) else None)
-            if al_truthy(lbl0_p)
-            else None
-        )
-        r0 = (
-            sym("fail")
-            if al_truthy(loop0_p)
-            else xa_be_leaf_prefix_blk_ex(ctx, (1 if al_truthy(lbl0_p) else 0), None, True, {}, {}, None)
-        )
-        if al_eq(r0, sym("fail")):
+        pt_map = xa_be_leaf_prov_map(code, isa, mem_mode, fhi, ra_s, bail)
+        if al_eq(pt_map, sym("fail")):
             return None
         else:
-            return xa_be_leaf_prefix_wl_ex(ctx, r0, map_put({}, 0, None))
+            x64_p = al_equal(isa, "x86-64")
+            lbl_op = (0 if al_truthy(x64_p) else sym("lbl"))
+            lbls = xa_be_leaf_mir_labels(code, 0, lbl_op, {})
+            tails0 = (xa_be_x64_leaf_label_tails(xa_be_leaf_vec_slice(code, 0), {}) if al_truthy(x64_p) else None)
+            tails = (
+                (
+                    lambda v:
+                        (
+                            map_put(map_put(tails0, head(bail), v), tail(bail), v)
+                            if pairp(bail)
+                            else map_put(tails0, bail, v)
+                        )
+                )([[21]])
+                if (al_truthy(x64_p) and (not (bail is None)))
+                else tails0
+            )
+            ctx = [
+                code,
+                isa,
+                bail,
+                lbls,
+                stk_desc,
+                flo,
+                fhi,
+                win64_p,
+                tails,
+                div_pre_ok_p,
+                pt_map,
+                ((pairp(bail) and al_bool((not (tail(bail) is None)))) if al_truthy(ro_err_p) else None)
+            ]
+            lbl0_p = (al_bool((al_len(code) > 0)) and (pairp(code[0]) and al_equal(head(code[0]), lbl_op)))
+            loop0_p = (
+                (xa_be_leaf_mir_has_br_to_p(code, 0, isa, nth(1, code[0])) if pairp(stk_desc) else None)
+                if al_truthy(lbl0_p)
+                else None
+            )
+            r0 = (
+                sym("fail")
+                if al_truthy(loop0_p)
+                else xa_be_leaf_prefix_blk_ex(ctx, (1 if al_truthy(lbl0_p) else 0), 0, True, {}, {}, None)
+            )
+            if al_eq(r0, sym("fail")):
+                return None
+            else:
+                return xa_be_leaf_prefix_wl_ex(ctx, r0, map_put({}, 0, 0))
 
-# Worklist over `(index . touched)` block-start states (every queued block after index 0 runs with in-entry-p = nil).
+# Worklist over `(index . state)` block-start states (`0`/`1`/`2`; every queued block after index 0 has `ie-p = nil`).
 def xa_be_leaf_prefix_wl_ex(ctx, wl, st):
     if (wl is None):
         return True
     else:
         i = head(head(wl))
         tin = tail(head(wl))
-        old = (st.get(i) if (i in st) else sym("none"))
-        if (al_equal(old, True) or (al_equal(old, None) and (tin is None))):
+        old = (st.get(i) if (i in st) else -1)
+        if (old >= tin):
             return xa_be_leaf_prefix_wl_ex(ctx, tail(wl), st)
         else:
-            nt = (tin if al_truthy(tin) else al_equal(old, True))
+            nt = (tin if (tin > old) else old)
             r = xa_be_leaf_prefix_blk_ex(ctx, al_wrap((i + 1)), nt, None, None, None, tail(wl))
             if al_eq(r, sym("fail")):
                 return None
@@ -1451,6 +1262,8 @@ def xa_be_leaf_prefix_blk_ex(ctx, i, tin, ie_p, loaded, lgprs, wl):
     win64_p = ctx[7]
     tails = ctx[8]
     div_pre_p = ctx[9]
+    pt_map = ctx[10]
+    ro_err_p = ctx[11]
     if (i >= al_len(code)):
         if (al_truthy(ie_p) and (not al_truthy(xa_be_leaf_stk_all_loaded_p(stk_desc, loaded)))):
             return sym("fail")
@@ -1461,13 +1274,19 @@ def xa_be_leaf_prefix_blk_ex(ctx, i, tin, ie_p, loaded, lgprs, wl):
         x64_p = al_equal(isa, "x86-64")
         lbl_p = (pairp(ins) and al_equal(head(ins), (0 if al_truthy(x64_p) else sym("lbl"))))
         l = xa_be_leaf_mir_br_lbl(ins, isa)
-        bail_p = (al_bool((not (bail is None))) and al_equal(l, bail))
+        bail_s_p = (al_bool((not (l is None))) and al_equal(l, (head(bail) if pairp(bail) else bail)))
+        bail_r_p = (
+            al_bool((not (l is None))) and
+            (pairp(bail) and (al_bool((not (tail(bail) is None))) and al_equal(l, tail(bail))))
+        )
+        bail_p = (bail_s_p if al_truthy(bail_s_p) else bail_r_p)
         if (al_truthy(lbl_p) and (i > 0)):
             if (al_truthy(ie_p) and (not al_truthy(xa_be_leaf_stk_all_loaded_p(stk_desc, loaded)))):
                 return sym("fail")
             else:
                 return cons(cons(i, tin), wl)
-        elif (al_truthy(bail_p) and al_truthy(tin)):
+        elif ((al_truthy(bail_s_p) and (tin > 0)) or
+            (al_truthy(bail_r_p) and ((not al_truthy(ro_err_p)) or (tin > 1)))):
             return sym("fail")
         else:
             stk = (
@@ -1482,15 +1301,15 @@ def xa_be_leaf_prefix_blk_ex(ctx, i, tin, ie_p, loaded, lgprs, wl):
                 disp = nth(1, stk)
                 wgprs = nth(2, stk)
                 hgpr = nth(3, stk)
-                if (al_truthy(tin) or
+                if ((tin > 0) or
                     (not al_truthy(ie_p)) or
                     (disp in loaded) or
                     al_truthy(xa_air_sroa_any_in_p(wgprs, lgprs))):
                     return sym("fail")
                 else:
-                    return xa_be_leaf_prefix_blk_ex(ctx, al_wrap((i + ulen)), None, ie_p, map_put(loaded, disp, True), (lgprs if (hgpr is None) else map_put(lgprs, hgpr, True)), wl)
+                    return xa_be_leaf_prefix_blk_ex(ctx, al_wrap((i + ulen)), 0, ie_p, map_put(loaded, disp, True), (lgprs if (hgpr is None) else map_put(lgprs, hgpr, True)), wl)
             else:
-                pre_ok = al_or(
+                strict_ok = al_or(
                     (
                         xa_be_x64_leaf_pre_ins_ex_p(ins, flo, fhi)
                         if al_truthy(x64_p)
@@ -1510,16 +1329,19 @@ def xa_be_leaf_prefix_blk_ex(ctx, i, tin, ie_p, loaded, lgprs, wl):
                             if al_truthy(div_pre_p)
                             else None
                         ),
-                        lambda: (
-                            (xa_be_leaf_entry_fpr_copy_p(ins, isa, win64_p, flo, fhi) if (not al_truthy(tin)) else None)
-                            if al_truthy(ie_p)
-                            else None
+                        lambda: al_or(
+                            (xa_be_leaf_pre_prov_mem_p(ins, isa, pt_map.get(i)) if mapp(pt_map) else None),
+                            lambda: (
+                                (xa_be_leaf_entry_fpr_copy_p(ins, isa, win64_p, flo, fhi) if al_num_eq(tin, 0) else None)
+                                if al_truthy(ie_p)
+                                else None
+                            )
                         )
                     )
                 )
-                t1 = (tin if al_truthy(tin) else al_bool((not al_truthy(pre_ok))))
+                t1 = (tin if al_truthy(strict_ok) else ((1 if (tin < 1) else tin) if (al_truthy(ro_err_p) and al_truthy(xa_be_leaf_pre_ro_load_p(ins, isa))) else 2))
                 ie1 = (
-                    (al_bool((l is None)) and (al_bool((not al_truthy(lbl_p))) and al_bool((not al_truthy(t1)))))
+                    (al_bool((l is None)) and (al_bool((not al_truthy(lbl_p))) and al_bool(al_num_eq(t1, 0))))
                     if al_truthy(ie_p)
                     else None
                 )

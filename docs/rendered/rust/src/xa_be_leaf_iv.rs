@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 267 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 268 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -829,9 +829,24 @@ pub fn xa_be_leaf_iv_cmp_eval(op: Val, x: Val, y: Val) -> Val {
 
 /// True when op is an integer compare the domain refines.
 pub fn xa_be_leaf_iv_cmp_op_p(op: Val) -> Val {
-    xa_be_x64_leaf_in_p(
-        op,
-        vec!["l.eq", "l.ne", "l.lt", "l.le", "l.gt", "l.ge", "l.ult", "l.ule", "l.ugt", "l.uge"]
+    (
+        (op == "l.eq") ||
+        (
+            (op == "l.ne") ||
+            (
+                (op == "l.lt") ||
+                (
+                    (op == "l.le") ||
+                    (
+                        (op == "l.gt") ||
+                        (
+                            (op == "l.ge") ||
+                            ((op == "l.ult") || ((op == "l.ule") || ((op == "l.ugt") || (op == "l.uge"))))
+                        )
+                    )
+                )
+            )
+        )
     )
 }
 
@@ -1679,6 +1694,52 @@ pub fn xa_be_leaf_iv_ro_load(st: Val, env: Val, cfg: Val, op: Val, dty: Val, as_
     }
 }
 
+/// Exact round-trip identity `(l.sext|l.zext i64 (l.trunc i8|i16|i32 x)) == x` when `x`'s proven interval fits width `w`.
+pub fn xa_be_leaf_iv_trunc_id_p(st: Val, env: Val, cfg: Val, se: Val, x: Val) -> Val {
+    let sn = (if (pairp(se) && al_eq(head(se), sym("var"))) { nth(1, se) } else { None });
+    let xn = (if (pairp(x) && al_eq(head(x), sym("var"))) { nth(1, x) } else { None });
+    let si = (if (al_truthy(&(sn)) && al_truthy(&(xn))) { xa_be_leaf_iv_def(cfg, sn) } else { None });
+    let sop = (if al_truthy(&(si)) { xa_air_inst_op(si).to_string() } else { "" });
+    let sas = (if al_truthy(&(si)) { xa_air_inst_args(si) } else { None });
+    let tn = if (((sop == "l.sext") || (sop == "l.zext")) &&
+            (xa_list_len(sas) == 2) &&
+            pairp(nth(0, sas)) &&
+            al_eq(head(nth(0, sas)), sym("imm-type")) &&
+            ((nth(1, nth(0, sas))).to_string() == "i64") &&
+            pairp(nth(1, sas)) &&
+            al_eq(head(nth(1, sas)), sym("var"))) {
+        nth(1, nth(1, sas))
+    } else {
+        None
+    };
+    let ti = (if al_truthy(&(tn)) { xa_be_leaf_iv_def(cfg, tn) } else { None });
+    let tas = if (al_truthy(&(ti)) && (xa_air_inst_op(ti).to_string() == "l.trunc")) {
+        xa_air_inst_args(ti)
+    } else {
+        None
+    };
+    let wty = if ((xa_list_len(tas) == 2) &&
+            pairp(nth(0, tas)) &&
+            al_eq(head(nth(0, tas)), sym("imm-type")) &&
+            pairp(nth(1, tas)) &&
+            al_eq(head(nth(1, tas)), sym("var")) &&
+            (nth(1, nth(1, tas)) == xn)) {
+        (nth(1, nth(0, tas))).to_string()
+    } else {
+        ""
+    };
+    let av = (if (wty.len() > 0) { xa_be_leaf_iv_opv_env(st, env, x) } else { None });
+    if vecp(av) {
+        if (sop == "l.sext") {
+            (if (wty == "i8") { ((xa_be_leaf_iv_lo(av) >= -128) && (xa_be_leaf_iv_hi(av) <= 127)) } else { (if (wty == "i16") { ((xa_be_leaf_iv_lo(av) >= -32768) && (xa_be_leaf_iv_hi(av) <= 32767)) } else { (if (wty == "i32") { ((xa_be_leaf_iv_lo(av) >= -2147483648) && (xa_be_leaf_iv_hi(av) <= 2147483647)) } else { None }) }) })
+        } else {
+            (if (wty == "i8") { (xa_be_leaf_iv_uhi(av) <= 255) } else { (if (wty == "i16") { (xa_be_leaf_iv_uhi(av) <= 65535) } else { (if (wty == "i32") { (xa_be_leaf_iv_uhi(av) <= 4294967295) } else { None }) }) })
+        }
+    } else {
+        None
+    }
+}
+
 /// Abstract result of one instruction under env: a list of `('av key AV)` / `('bc name const)` facts.
 pub fn xa_be_leaf_iv_inst_eval(st: Val, env: Val, ins: Val) -> Val {
     let cfg = st.get("cfg");
@@ -1732,11 +1793,14 @@ pub fn xa_be_leaf_iv_inst_eval(st: Val, env: Val, ins: Val) -> Val {
         if (al_truthy(&(xa_be_leaf_iv_cmp_op_p(op))) &&
             (xa_be_leaf_iv_oty(cfg, oa) == "i64") &&
             (xa_be_leaf_iv_oty(cfg, ob) == "i64")) {
+            let c0 = xa_be_leaf_iv_cmp_eval(op, xa_be_leaf_iv_opv_env(st, env, oa), xa_be_leaf_iv_opv_env(st, env, ob));
             vec![
                 vec![
                     sym("bc"),
                     d0,
-                    xa_be_leaf_iv_cmp_eval(op, xa_be_leaf_iv_opv_env(st, env, oa), xa_be_leaf_iv_opv_env(st, env, ob))
+                    (if al_truthy(&(c0)) { c0 } else { (if (((op == "l.eq") || (op == "l.ne")) &&
+                        (al_truthy(&(xa_be_leaf_iv_trunc_id_p(st, env, cfg, oa, ob))) ||
+                            al_truthy(&(xa_be_leaf_iv_trunc_id_p(st, env, cfg, ob, oa))))) { (if (op == "l.eq") { sym("true") } else { sym("false") }) } else { None }) })
                 ]
             ]
         } else {
@@ -1750,7 +1814,15 @@ pub fn xa_be_leaf_iv_inst_eval(st: Val, env: Val, ins: Val) -> Val {
             vec![
                 sym("av"),
                 d0,
-                (if (sym_2 == "rt_ffi_find_byte") { xa_be_leaf_iv_sv(true, -8, 2147483648, true) } else { (if (sym_2 == "rt_ffi_crc32c") { xa_be_leaf_iv_sv(true, 0, 34359738360, true) } else { (if ((sym_2 == "rt_ffi_memset") || (sym_2 == "rt_ffi_memcpy") || (sym_2 == "rt_ffi_copy_at")) { xa_be_leaf_iv_sv(true, 0, 2147483648, true) } else { xa_be_leaf_iv_top() }) }) })
+                (if ((sym_2 == "rt_ffi_find_byte") ||
+                    (sym_2 == "rt_ffi_read_leb128_to") ||
+                    (sym_2 == "rt_ffi_read_zigzag_to") ||
+                    (sym_2 == "rt_ffi_write_leb128") ||
+                    (sym_2 == "rt_ffi_write_zigzag")) { xa_be_leaf_iv_sv(true, -8, 2147483648, true) } else { (if (sym_2 == "rt_ffi_crc32c") { xa_be_leaf_iv_sv(true, 0, 34359738360, true) } else { (if ((sym_2 == "rt_ffi_memset") ||
+                    (sym_2 == "rt_ffi_memcpy") ||
+                    (sym_2 == "rt_ffi_copy_at") ||
+                    (sym_2 == "rt_ffi_skip_json_ws") ||
+                    (sym_2 == "rt_ffi_find_json_special")) { xa_be_leaf_iv_sv(true, 0, 2147483648, true) } else { xa_be_leaf_iv_top() }) }) })
             ]
         ]
     } else if ((op == "l.select") && (!((dty == "i64") || (dty == "val")))) {
@@ -3579,7 +3651,8 @@ pub fn xa_be_leaf_iv_match_loop(cfg: Val, idom: Val, h: Val, backs: Val, ents: V
     let ci = (if al_truthy(&(cv)) { xa_be_leaf_iv_def(cfg, cv) } else { None });
     let op0 = (if al_truthy(&(ci)) { xa_air_inst_op(ci).to_string() } else { "" });
     let as_ = (if al_truthy(&(ci)) { xa_air_inst_args(ci) } else { None });
-    let ord_p = if al_truthy(&(xa_be_x64_leaf_in_p(op0, vec!["l.lt", "l.le", "l.gt", "l.ge"]))) {
+    let ord_p = (
+        ((op0 == "l.lt") || ((op0 == "l.le") || ((op0 == "l.gt") || (op0 == "l.ge")))) &&
         (
             pairp(as_) &&
             (
@@ -3587,9 +3660,7 @@ pub fn xa_be_leaf_iv_match_loop(cfg: Val, idom: Val, h: Val, backs: Val, ents: V
                 ((xa_be_leaf_iv_oty(cfg, head(as_)) == "i64") && (xa_be_leaf_iv_oty(cfg, nth(1, as_)) == "i64"))
             )
         )
-    } else {
-        None
-    };
+    );
     let m0 = (if al_truthy(&(ord_p)) { xa_be_leaf_iv_hdr_phi(cfg, ps, pass, head(as_)) } else { None });
     let m1 = if (al_truthy(&(ord_p)) && m0.is_none()) {
         xa_be_leaf_iv_hdr_phi(cfg, ps, pass, nth(1, as_))
