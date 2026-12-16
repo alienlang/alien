@@ -594,8 +594,8 @@
       (tcpconn-family c) (tcpconn-local-ip c) (tcpconn-local-port c)
       (tcpconn-peer-ip c) (tcpconn-peer-port c)
       (tcpconn-rcv-nxt c) (tcpconn-snd-nxt c)
-      (fx+ now-ms (TCP-TIME-WAIT-MS))
-      (fx+ now-ms (fx* 2 (TCP-TIME-WAIT-MS)))
+      (sat-add-ms now-ms (TCP-TIME-WAIT-MS))
+      (sat-add-ms now-ms (fx* 2 (TCP-TIME-WAIT-MS)))
       eff-lease-exp-ms nil t))
 
   ;; Update TcpConn fields via helper (preserving all unchanged fields and Karn RTT tracking).
@@ -736,7 +736,7 @@
                       (tcpconn-rx-cap c) 0 (ta/os-net-tcp-min2 (tcpconn-rx-cap c) 65535)
                       (tcpconn-tx-cap c) 0 0 "" nil "" nil
                       0 0 (TCP-RTO-INIT-MS) 0 0 (ta/os-net-tcp-iw local-mss (tcpconn-tx-cap c))
-                      (tcpconn-tx-cap c) 0 now-ms 0 0 nil (fx+ now-ms (TCP-RTO-INIT-MS))
+                      (tcpconn-tx-cap c) 0 now-ms 0 0 nil (sat-add-ms now-ms (TCP-RTO-INIT-MS))
                       (l2/l2l3-rate-window-new now-ms (TCP-MAX-CHALLENGE-PER-SEC))
                       is-tls nil nil nil nil nil nil nil 0 t))
                 (perm (classify-emit-permit c2 (ta/TCP-OUT-CTRL) 1))
@@ -768,7 +768,7 @@
          (if (fx= nxt-st (ta/TCP-CLOSED))
            (finish-closed c tbl nil "ERR_NET_RESET")
            (let* ((idle-arm (and (fx= (len (tcpconn-tx-buf c)) 0) (fx= (len (tcpconn-rx-buf c)) 0)))
-                  (texp (if idle-arm (fx+ now-ms (TCP-CLOSE-WAIT-IDLE-MS)) (tcpconn-timer-exp-ms c)))
+                  (texp (if idle-arm (sat-add-ms now-ms (TCP-CLOSE-WAIT-IDLE-MS)) (tcpconn-timer-exp-ms c)))
                   (c2 (conn-with-flags c nxt-st (tcpconn-persist-armed c) texp
                                        t t (tcpconn-fin-queued c) (tcpconn-fin-sent c) t
                                        (tcpconn-caller-close-witness c)))
@@ -951,7 +951,7 @@
                (used2 (fx- (tcpconn-rx-credit-used c) take))
                (idle-arm (and (fx= (tcpconn-state c) (ta/TCP-CLOSE-WAIT))
                               (fx= (len (tcpconn-tx-buf c)) 0) (fx= (len rem) 0)))
-               (texp (if idle-arm (fx+ now-ms (TCP-CLOSE-WAIT-IDLE-MS)) (tcpconn-timer-exp-ms c)))
+               (texp (if idle-arm (sat-add-ms now-ms (TCP-CLOSE-WAIT-IDLE-MS)) (tcpconn-timer-exp-ms c)))
                (c2 (conn-set-core c (tcpconn-state c) (tcpconn-snd-una c) (tcpconn-snd-nxt c)
                                   (tcpconn-snd-wnd c) (tcpconn-snd-wl1 c) (tcpconn-snd-wl2 c)
                                   (tcpconn-max-snd-wnd c) (tcpconn-rcv-nxt c) (tcpconn-rcv-right-edge c)
@@ -1462,7 +1462,7 @@
          (make-tcpstepout c1 tbl (append cmds ack-cmd) "tls_fin_pending"))
         ((fx= nxt-st (ta/TCP-CLOSE-WAIT))
          (let* ((idle-arm (and (fx= (len (tcpconn-tx-buf c1)) 0) (fx= (len (tcpconn-rx-buf c1)) 0)))
-                (texp (if idle-arm (fx+ now-ms (TCP-CLOSE-WAIT-IDLE-MS)) (tcpconn-timer-exp-ms c1)))
+                (texp (if idle-arm (sat-add-ms now-ms (TCP-CLOSE-WAIT-IDLE-MS)) (tcpconn-timer-exp-ms c1)))
                 (c2 (conn-set-core c1 nxt-st (tcpconn-snd-una c1) (tcpconn-snd-nxt c1)
                                    (tcpconn-snd-wnd c1) (tcpconn-snd-wl1 c1) (tcpconn-snd-wl2 c1)
                                    (tcpconn-max-snd-wnd c1) rnxt2 (tcpconn-rcv-right-edge c1)
@@ -1545,17 +1545,17 @@
                         (cons c1 nil)))
                   (c2 (car dr))
                   (data-cmds (cdr dr))
+                  (fin-seq (ta/os-net-tcp-u32 (fx+ (tcpsegment-seq seg) plen)))
+                  (fin-inseq (and is-fin (not (tcpconn-peer-fin c2))
+                                  (fx= fin-seq (ta/os-net-tcp-u32 (tcpconn-rcv-nxt c2)))))
                   (data-perm (ctrl-permit-for c2 ctrl-budget))
-                  (data-ack (if (and can-rx (not is-fin) (fx> data-perm 0))
+                  (data-ack (if (and can-rx (not fin-inseq) (fx> data-perm 0))
                               (list (TcpEmitSeg (tcpconn-tcp-id c2) (tcpconn-tcp-gen c2)
                                                 (tcpconn-ifc-epoch c2) (tcpconn-snd-nxt c2)
                                                 (tcpconn-rcv-nxt c2) (TCP-FLAG-ACK)
                                                 (tcpconn-rcv-wnd c2) 0 "" data-perm))
                               nil))
-                  (cmds1 (append ack-cmds (append data-cmds data-ack)))
-                  (fin-seq (ta/os-net-tcp-u32 (fx+ (tcpsegment-seq seg) plen)))
-                  (fin-inseq (and is-fin (not (tcpconn-peer-fin c2))
-                                  (fx= fin-seq (ta/os-net-tcp-u32 (tcpconn-rcv-nxt c2))))))
+                  (cmds1 (append ack-cmds (append data-cmds data-ack))))
              (cond
                (fin-inseq (handle-inseq-fin c2 tbl fin-acked now-ms eff-lease-exp-ms ctrl-budget cmds1))
                (fin-acked
@@ -1570,7 +1570,7 @@
                                               (tcpconn-srtt-ms c2) (tcpconn-rttvar-ms c2) (tcpconn-rto-ms c2)
                                               (tcpconn-cwnd c2) (tcpconn-ssthresh c2) (tcpconn-dup-acks c2)
                                               (tcpconn-last-tx-ms c2) (tcpconn-retx-count c2) (tcpconn-zwp-count c2)
-                                              nil (fx+ now-ms (TCP-FIN-WAIT-2-TIMEOUT-MS))
+                                              nil (sat-add-ms now-ms (TCP-FIN-WAIT-2-TIMEOUT-MS))
                                               (tcpconn-challenge-win c2) nil (tcpconn-read-closed c2)
                                               (tcpconn-fin-queued c2) (tcpconn-fin-sent c2) (tcpconn-peer-fin c2)
                                               (tcpconn-caller-close-witness c2) (tcpconn-hs-bytes-used c2))))
@@ -1621,7 +1621,7 @@
                                      (tcpconn-tx-buf c) (tcpconn-tx-ranges c) (tcpconn-rx-buf c) (tcpconn-ooo-segs c)
                                      (tcpconn-srtt-ms c) (tcpconn-rttvar-ms c) rto2
                                      (tcpconn-cwnd c) (tcpconn-ssthresh c) 0 now-ms
-                                     (fx+ (tcpconn-retx-count c) 1) 0 nil (fx+ now-ms rto2)
+                                     (fx+ (tcpconn-retx-count c) 1) 0 nil (sat-add-ms now-ms rto2)
                                      (tcpconn-challenge-win c) nil nil nil nil nil nil 0))
                   (perm (ctrl-permit-for c2 ctrl-budget))
                   (syn (if (fx> perm 0)
@@ -1653,7 +1653,7 @@
                                      (tcpconn-srtt-ms c) (tcpconn-rttvar-ms c) rto2
                                      (tcpconn-cwnd c) (tcpconn-ssthresh c) (tcpconn-dup-acks c)
                                      (tcpconn-last-tx-ms c) (tcpconn-retx-count c)
-                                     (fx+ (tcpconn-zwp-count c) 1) t (fx+ now-ms rto2)
+                                     (fx+ (tcpconn-zwp-count c) 1) t (sat-add-ms now-ms rto2)
                                      (tcpconn-challenge-win c) (tcpconn-conn-open c) (tcpconn-read-closed c)
                                      (tcpconn-fin-queued c) (tcpconn-fin-sent c) (tcpconn-peer-fin c)
                                      (tcpconn-caller-close-witness c) (tcpconn-hs-bytes-used c)))
@@ -1685,7 +1685,7 @@
                                       (tcpconn-rx-credit-used c) (tcpconn-tx-sent-data c) (tcpconn-tx-acked-data c)
                                       (tcpconn-tx-buf c) (tcpconn-tx-ranges c) (tcpconn-rx-buf c) (tcpconn-ooo-segs c)
                                       (tcpconn-srtt-ms c) (tcpconn-rttvar-ms c) rto2 cwnd2 ssth2 0 now-ms
-                                      (fx+ (tcpconn-retx-count c) 1) (tcpconn-zwp-count c) nil (fx+ now-ms rto2)
+                                      (fx+ (tcpconn-retx-count c) 1) (tcpconn-zwp-count c) nil (sat-add-ms now-ms rto2)
                                       (tcpconn-challenge-win c) (tcpconn-conn-open c) (tcpconn-read-closed c)
                                       (tcpconn-fin-queued c) (tcpconn-fin-sent c) (tcpconn-peer-fin c)
                                       (tcpconn-caller-close-witness c) (tcpconn-hs-bytes-used c)))
