@@ -53,7 +53,9 @@ def acr_tls_sansio__to_core_ctx(ctx: tls.Tlscryptoctx) -> core.Sansiocorectx:
         tls.tlscryptoctx_cipher_suite_id(ctx),
         tls.tlscryptoctx_wiped(ctx),
         tls.tlscryptoctx_slot_handle(ctx),
-        tls.tlscryptoctx_hs_state(ctx)
+        tls.tlscryptoctx_hs_state(ctx),
+        tls.tlscryptoctx_hs_frag_pieces(ctx),
+        tls.tlscryptoctx_hs_frag_len(ctx)
     )
 
 # Project core SansIoCoreCtx back into TlsCryptoCtx.
@@ -68,7 +70,9 @@ def acr_tls_sansio__from_core_ctx(c: core.Sansiocorectx) -> tls.Tlscryptoctx:
         core.sansiocorectx_suite_id(c),
         core.sansiocorectx_wiped(c),
         core.sansiocorectx_slot_handle(c),
-        core.sansiocorectx_hs_state(c)
+        core.sansiocorectx_hs_state(c),
+        core.sansiocorectx_hs_frag_pieces(c),
+        core.sansiocorectx_hs_frag_len(c)
     )
 
 # Project core SansIoPeerInfo into os_net_tls_native TlsPeerFacts.

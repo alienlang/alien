@@ -115,18 +115,29 @@ object AcrTlsCrypto {
         return x and 4294967295L
     }
 
-    // Build n zero bytes eight at a time; private so its recursion skips the exported entry checks.
-    private fun zeroBytesRun(n: Long): String {
-        if (n <= 8L) {
-            return sub(bytesU64(0L), 0L, n)
-        } else {
-            return bytesU64(0L) + zeroBytesRun(n - 8L)
+    // Fill n zero bytes into an exact-sized affine strbuf (CT-clean, zero bytes-u64 or sub calls).
+    // !unique: sb: !strbuf
+    private fun zeroBytesLoop(n: Long, sb: Strbuf): String {
+        when {
+            n <= 0L -> {
+                return strbufToStr(sb)
+            }
+            n >= 4L -> {
+                return zeroBytesLoop(n - 4L, strbufPushU32Bang(sb, 0L))
+            }
+            else -> {
+                return zeroBytesLoop(n - 1L, strbufPushByteBang(sb, 0L))
+            }
         }
     }
 
-    // Build the few zero padding bytes needed by HKDF, SHA-512 and AEAD.
+    // Build the zero padding bytes needed by HKDF, SHA-512 and AEAD.
     fun zeroBytes(n: Long): String {
-        return zeroBytesRun(n)
+        if (n <= 0L) {
+            return ""
+        } else {
+            return zeroBytesLoop(n, strbufNew(n))
+        }
     }
 
     // AEAD key length of a supported TLS 1.3 suite: 16 for TLS_AES_128_GCM_SHA256 (0x1301), else 32
@@ -213,22 +224,40 @@ object AcrTlsCrypto {
         return hmacSha256(salt, ikm)
     }
 
-    // Derive HKDF blocks with a one-byte counter that terminates before it can wrap.
-    private fun hkdfExpandLoop(hl: Long, prk: String, info: String, n: Long, i: Long, prev: String, acc: String): String {
-        if (acc.length >= n) {
-            return sub(acc, 0L, n)
+    // Derive HKDF blocks with a one-byte counter into an exact-sized affine strbuf (zero 1-byte sub interning).
+    // !unique: sb: !strbuf
+    private fun hkdfExpandLoop(hl: Long, bsz: Long, prk: String, info: String, n: Long, done: Long, i: Long, prev: String, sb: Strbuf): String {
+        if (done >= n) {
+            return strbufToStr(sb)
         } else {
-            val block = tlsHmac(hl, prk, prev + info + bytesByte(i))
-            return hkdfExpandLoop(hl, prk, info, n, i + 1L, block, acc + block)
+            val mb: Strbuf = strbufNew((prev.length + info.length) + 1L) // !unique
+            val mb_2: Strbuf = strbufPushStrBang(mb, prev) // !unique
+            val mb_3: Strbuf = strbufPushStrBang(mb_2, info) // !unique
+            val mb_4: Strbuf = strbufPushByteBang(mb_3, i) // !unique
+            val block = tlsHmac(hl, prk, strbufToStr(mb_4))
+            val rem = n - done
+            if (rem >= bsz) {
+                val sb1: Strbuf = strbufPushStrBang(sb, block) // !unique
+                return hkdfExpandLoop(hl, bsz, prk, info, n, done + bsz, i + 1L, block, sb1)
+            } else {
+                val sb1: Strbuf = strbufPushSliceBang(sb, block, 0L, rem) // !unique
+                return strbufToStr(sb1)
+            }
         }
     }
 
-    // Expand up to 255 hash blocks as required by RFC 5869.
+    // Expand up to 255 hash blocks as required by RFC 5869 (SHA-256 hl=32 or SHA-384 hl=48).
     private fun hkdfExpandH(hl: Long, prk: String, info: String, length: Long): String {
-        if (length < 0L || length > (255L * hl)) {
-            error("Invalid HKDF output length")
-        } else {
-            return hkdfExpandLoop(hl, prk, info, length, 1L, "", "")
+        when {
+            !(hl == 32L || hl == 48L) -> {
+                error("Invalid HKDF hash length")
+            }
+            (length < 0L || length > (255L * hl)) -> {
+                error("Invalid HKDF output length")
+            }
+            else -> {
+                return hkdfExpandLoop(hl, hl, prk, info, length, 0L, 1L, "", strbufNew(length))
+            }
         }
     }
 
@@ -239,20 +268,26 @@ object AcrTlsCrypto {
 
     // Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding, with the hl-byte hash.
     fun hkdfExpandLabelH(hl: Long, secret: String, label: String, context: String, length: Long): String {
-        val tlsLabel = "tls13 " + label
-        if (label == "" ||
-            tlsLabel.length > 255L ||
-            context.length > 255L ||
-            length < 0L ||
-            length > (255L * hl)) {
-            error("Invalid TLS HKDF label or length")
+        if (!(hl == 32L || hl == 48L)) {
+            error("Invalid HKDF hash length")
         } else {
-            return hkdfExpandH(
-                hl,
-                secret,
-                bytesU16Be(length) + bytesByte(tlsLabel.length) + tlsLabel + bytesByte(context.length) + context,
-                length
-            )
+            val tlsLabel = "tls13 " + label
+            if (label == "" ||
+                tlsLabel.length > 255L ||
+                context.length > 255L ||
+                length < 0L ||
+                length > (255L * hl)) {
+                error("Invalid TLS HKDF label or length")
+            } else {
+                val ib: Strbuf = strbufNew(4L + (tlsLabel.length + context.length)) // !unique
+                val ib_2: Strbuf = strbufPushByteBang(ib, (length shr 8L) and 255L) // !unique
+                val ib_3: Strbuf = strbufPushByteBang(ib_2, length and 255L) // !unique
+                val ib_4: Strbuf = strbufPushByteBang(ib_3, tlsLabel.length) // !unique
+                val ib_5: Strbuf = strbufPushStrBang(ib_4, tlsLabel) // !unique
+                val ib_6: Strbuf = strbufPushByteBang(ib_5, context.length) // !unique
+                val ib_7: Strbuf = strbufPushStrBang(ib_6, context) // !unique
+                return hkdfExpandH(hl, secret, strbufToStr(ib_7), length)
+            }
         }
     }
 

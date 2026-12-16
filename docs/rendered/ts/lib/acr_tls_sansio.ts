@@ -67,7 +67,9 @@ export namespace acr_tls_sansio {
       tls.tlscryptoctxCipherSuiteId(ctx),
       tls.tlscryptoctxWiped(ctx),
       tls.tlscryptoctxSlotHandle(ctx),
-      tls.tlscryptoctxHsState(ctx)
+      tls.tlscryptoctxHsState(ctx),
+      tls.tlscryptoctxHsFragPieces(ctx),
+      tls.tlscryptoctxHsFragLen(ctx)
     );
   }
 
@@ -83,7 +85,9 @@ export namespace acr_tls_sansio {
       core.sansiocorectxSuiteId(c),
       core.sansiocorectxWiped(c),
       core.sansiocorectxSlotHandle(c),
-      core.sansiocorectxHsState(c)
+      core.sansiocorectxHsState(c),
+      core.sansiocorectxHsFragPieces(c),
+      core.sansiocorectxHsFragLen(c)
     );
   }
 

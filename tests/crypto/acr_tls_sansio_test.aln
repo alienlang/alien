@@ -970,6 +970,298 @@
          (ok (run-hrr-suite "PQ-HYBRID-COOKIE-ONLY" (core/SANSIO-CS-AES128-GCM) 1 0 "pq-cookie-only" t srv-der ed-seed ok)))
     (suite-mtls-port-v2-and-hostile srv-der ed-seed cli-der cli-seed ok)))
 
+;; Seal a list of raw handshake fragment chunks into sequential encrypted TLS 1.3 handshake records.
+(def- seal-hs-chunks ((cipher i64) (s-hs str) (seq i64) (chunks (list str)) (acc (list str))) -> (list str)
+  (if (null chunks)
+    (reverse acc)
+    (seal-hs-chunks cipher s-hs (fx+ seq 1) (cdr chunks)
+                    (cons (peer-seal-record cipher s-hs seq 22 (car chunks)) acc))))
+
+;; Split bytes s[off..end) into n single-byte chunks followed by the tail slice s[off+n..end).
+(def- split-n-1byte-chunks ((s str) (off i64) (n i64) (end i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= off end) (reverse acc))
+    ((fx<= n 0) (reverse (cons (sub s off end) acc)))
+    (t (split-n-1byte-chunks s (fx+ off 1) (fx- n 1) end (cons (sub s off (fx+ off 1)) acc)))))
+
+;; Feed a list of encrypted HS records one-by-one into sansio-on-hs-record, returning final SansIoStep.
+(def- feed-hs-recs-seq ((ctx core/SansIoCoreCtx) (cfg core/SansIoCfg) (recs (list str))) -> core/SansIoStep
+  (if (null recs)
+    (core/SansStepFatal (core/sansiocorectx-ctx-id ctx) "ERR_EMPTY")
+    (let ((st (core/sansio-on-hs-record ctx cfg (car recs) 3 1700000100000 1700000200000 4096)))
+      (match st
+        ((core/SansStepOk ctx1 _ _)
+         (if (null (cdr recs)) st (feed-hs-recs-seq ctx1 cfg (cdr recs))))
+        (_ st)))))
+
+;; Build a valid RFC 8446 EncryptedExtensions message with ALPN "h2c" of exact total byte length tot (even, >= 26).
+(def- mk-padded-ee-msg ((tot i64)) -> str
+  (let* ((alpn-ext (mk-ext 16 (cat (tc/bytes-u16-be 4) (cat (bytes-byte 3) "h2c"))))
+         (grp-bytes (fx- tot 22))
+         (ext-body (cat (tc/bytes-u16-be grp-bytes) (tc/zero-bytes grp-bytes)))
+         (exts (cat alpn-ext (mk-ext 10 ext-body))))
+    (mk-hs 8 (cat (tc/bytes-u16-be (len exts)) exts))))
+
+;; Build a complete encrypted server HS payload (padded EE + Cert + CV + Fin) and return (s-hs . raw-hs-bytes).
+(def- mk-c8-flight ((cipher i64) (tr-sh str) (shared str) (ee-bytes i64) (der str) (ed-seed str))
+  -> (pair str (pair str (pair i64 i64)))
+  (let* ((hl (tc/tls-cipher-hash-len cipher))
+         (z (tc/zero-bytes hl)) (eh (tc/tls-hash hl ""))
+         (early (tc/hkdf-extract-h hl z z))
+         (hs-sec (tc/hkdf-extract-h hl (tc/hkdf-expand-label-h hl early "derived" eh hl) shared))
+         (s-hs (tc/hkdf-expand-label-h hl hs-sec "s hs traffic" (tc/tls-hash hl tr-sh) hl))
+         (ee-msg (mk-padded-ee-msg ee-bytes))
+         (ce (cat (bytes-byte (fxand (fxshr (len der) 16) 255))
+                  (cat (bytes-byte (fxand (fxshr (len der) 8) 255))
+                       (cat (bytes-byte (fxand (len der) 255)) (cat der (tc/bytes-u16-be 0))))))
+         (clen (len ce))
+         (cert-msg (mk-hs 11 (cat (bytes-byte 0)
+                    (cat (bytes-byte (fxand (fxshr clen 16) 255))
+                         (cat (bytes-byte (fxand (fxshr clen 8) 255))
+                              (cat (bytes-byte (fxand clen 255)) ce))))))
+         (tr-c (cat tr-sh (cat ee-msg cert-msg)))
+         (cv-in (cat "                                                                "
+                     (cat "TLS 1.3, server CertificateVerify" (cat (bytes-byte 0) (tc/tls-hash hl tr-c)))))
+         (sig (res/ok-val (c/ed25519-sign ed-seed cv-in)))
+         (cv-msg (mk-hs 15 (cat (tc/bytes-u16-be 2055) (cat (tc/bytes-u16-be (len sig)) sig))))
+         (tr-cv (cat tr-c cv-msg))
+         (sfk (tc/hkdf-expand-label-h hl s-hs "finished" "" hl))
+         (fin-msg (mk-hs 20 (tc/tls-hmac hl sfk (tc/tls-hash hl tr-cv))))
+         (all-hs (cat ee-msg (cat cert-msg (cat cv-msg fin-msg))))
+         (cv-off (fx+ (len ee-msg) (len cert-msg))))
+    (cons s-hs (cons all-hs (cons (len ee-msg) cv-off)))))
+
+;; Take the first k elements of a list (returns reversed prefix if rev is t, else preserves order).
+(def- take-list ((xs (list str)) (k i64) (acc (list str))) -> (list str)
+  (if (or (fx<= k 0) (null xs)) (reverse acc) (take-list (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+;; Drop the first k elements of a list.
+(def- drop-list ((xs (list str)) (k i64)) -> (list str)
+  (if (or (fx<= k 0) (null xs)) xs (drop-list (cdr xs) (fx- k 1))))
+
+;; Feed encrypted HS records one-by-one into live os_net_tls_native/tls-sans-io-feed-ciphertext.
+(def- feed-native-recs-seq ((st tls/TlsSansIoState) (recs (list str)) (iv abi/NetTimeInterval)) -> tls/TlsFeedOutcome
+  (if (null recs)
+    (tls/tls-sans-io-feed-ciphertext st "" 0 nil iv)
+    (let* ((r (car recs))
+           (fo (tls/tls-sans-io-feed-ciphertext st r (len r) nil iv)))
+      (if (or (not (equal (tls/tlsfeedoutcome-err-code fo) "")) (null (cdr recs)))
+        fo
+        (feed-native-recs-seq (tls/tlsfeedoutcome-state fo) (cdr recs) iv)))))
+
+;; Regression C8/Codex M2: verify single-record calls (both core sansio-on-hs-record AND live os_net_tls_native)
+;; retain structured O(log N) hs-frag-pieces with ZERO flattening or hs-state re-encoding across 56 partial records,
+;; and fail closed on tampered hs-frag-len mismatches.
+(def- suite-c8-single-record-no-flatten ((cfg core/SansIoCfg) (sh-rec str) (recs1 (list str))
+                                         (ctx-sh core/SansIoCoreCtx) (der str) (cli-seed str)
+                                         (srv-xsk str) (cipher i64) (ed-seed str) (acc bool)) -> bool !io
+  (let* ((prefix56 (take-list recs1 56 nil))
+         (tail4 (drop-list recs1 56))
+         (hs0-blob (core/sansiocorectx-hs-state ctx-sh))
+         ;; 1. Core API: 56 single-record calls keep structured hs-frag-pieces + byte-identical hs-state!
+         (st-mid (feed-hs-recs-seq ctx-sh cfg prefix56))
+         (core-mid-ok
+          (match st-mid
+            ((core/SansStepOk cm _ _)
+             (let* ((np (len (core/sansiocorectx-hs-frag-pieces cm)))
+                    (mid-ok (and (fx= (core/sansiocorectx-hs-frag-len cm) 15588)
+                                 (fx> np 1) (fx<= np 14)
+                                 (fx= (core/sansiocorectx-rx-seq cm) 56)
+                                 (eq (core/sansiocorectx-hs-state cm) hs0-blob)))
+                    (st-fin (feed-hs-recs-seq cm cfg tail4)))
+               (match st-fin
+                 ((core/SansStepDone cr cfin _)
+                  (let ((rdy-ok (and (core/sansio-ctx-slots-live-p cr)
+                                     (equal (core/sansiocorectx-hs-state cr) "")
+                                     (null (core/sansiocorectx-hs-frag-pieces cr))
+                                     (fx= (core/sansiocorectx-hs-frag-len cr) 0)
+                                     (fx> (len cfin) 40))))
+                    (core/sansio-wipe-ctx-slots! cr)
+                    (and mid-ok rdy-ok)))
+                 (_ nil))))
+            (_ nil)))
+         (ok (chk core-mid-ok
+                  "S8 M2: 56x single-record core calls keep structured hs-frag-pieces (no flatten/hs-state copy) + finish" acc))
+         ;; 2. Live os_net_tls_native adapter (lib/os_net_tls_native.aln:788): 1 record per call keeps TlsCryptoCtx structured!
+         (port (sans/acr-tls-sansio-port-v2))
+         (ncfg (tls/make-tlssansioconfig 1 1 "c8.example" "h2c" (list der) nil nil nil 100))
+         (iv (abi/make-nettimeinterval 3 1700000100000 1700000200000))
+         (st0 (res/ok-val (tls/os-net-tls-native-open-with-port-v2
+                            port ncfg 1 (prof/PROFILE-T2) nil (tls/tls-backing-bufs-new) cli-seed 11 22 1)))
+         (fo-sh (tls/tls-sans-io-feed-ciphertext st0 sh-rec (len sh-rec) nil iv))
+         (st-sh (tls/tlsfeedoutcome-state fo-sh))
+         (n-hs0 (match (tls/tlssansiostate-ctx-v2 st-sh) ((res/Some c) (tls/tlscryptoctx-hs-state c)) ((res/None) "")))
+         (fo-mid (feed-native-recs-seq st-sh prefix56 iv))
+         (st-nmid (tls/tlsfeedoutcome-state fo-mid))
+         (n-mid-ok
+          (match (tls/tlssansiostate-ctx-v2 st-nmid)
+            ((res/Some cm)
+             (let ((np (len (tls/tlscryptoctx-hs-frag-pieces cm))))
+               (and (equal (tls/tlsfeedoutcome-err-code fo-mid) "")
+                    (fx= (tls/tlscryptoctx-hs-frag-len cm) 15588)
+                    (fx> np 1) (fx<= np 14)
+                    (fx= (tls/tlscryptoctx-rx-seq cm) 56)
+                    (eq (tls/tlscryptoctx-hs-state cm) n-hs0))))
+            ((res/None) nil)))
+         (fo-fin (feed-native-recs-seq st-nmid tail4 iv))
+         (st-nfin (tls/tlsfeedoutcome-state fo-fin))
+         (n-fin-ok
+          (and (equal (tls/tlsfeedoutcome-err-code fo-fin) "")
+               (fx= (tls/tlsfeedoutcome-status fo-fin) (tls/TLS-FEED-HANDSHAKE-DONE))
+               (match (tls/tlssansiostate-ctx-v2 st-nfin)
+                 ((res/Some cr)
+                  (and (equal (tls/tlscryptoctx-hs-state cr) "")
+                       (null (tls/tlscryptoctx-hs-frag-pieces cr))
+                       (fx= (tls/tlscryptoctx-hs-frag-len cr) 0)))
+                 ((res/None) nil))))
+         (_scn (tls/tls-sans-io-scrub st-nfin))
+         (ok (chk (and n-mid-ok n-fin-ok)
+                  "S8 M2: live os_net_tls_native 60x single-record dispatch keeps TlsCryptoCtx structured + HANDSHAKE_DONE" ok))
+         ;; 3. Tampered hs-frag-len mismatch fails closed ERR_STATE + wipes SecretSlot!
+         (i-bad (res/ok-val (core/sansio-init-ch cfg cli-seed 4096)))
+         (st-bsh (core/sansio-on-hs-record (car i-bad) cfg sh-rec 3 1700000100000 1700000200000 4096))
+         (ctx-bsh (match st-bsh ((core/SansStepOk c _ _) c) (_ (error "c8 bad sh"))))
+         (ctx-tamper (core/make-sansiocorectx
+                       (core/sansiocorectx-ctx-id ctx-bsh) 0 0 0
+                       (core/sansiocorectx-aead-limit ctx-bsh) (core/sansiocorectx-suite-id ctx-bsh)
+                       nil (core/sansiocorectx-slot-handle ctx-bsh) (core/sansiocorectx-hs-state ctx-bsh)
+                       (list "A") 999))
+         (st-bad (core/sansio-on-hs-record ctx-tamper cfg (car recs1) 3 1700000100000 1700000200000 4096))
+         (ok (chk (and (match st-bad ((core/SansStepFatal _ e) (equal e "ERR_STATE")) (_ nil))
+                       (not (secret-slot-live-p (core/sansiocorectx-slot-handle ctx-bsh))))
+                  "S8 M2: tampered hs-frag-len mismatch rejected ERR_STATE + slot wiped" ok))
+         ;; 4. Truncated hs-state blob right after empty frag-buf fails closed ERR_STATE (Codex M2)!
+         (i-tr (res/ok-val (core/sansio-init-ch cfg cli-seed 4096)))
+         (ctx-tr0 (match (core/sansio-on-hs-record (car i-tr) cfg sh-rec 3 1700000100000 1700000200000 4096)
+                    ((core/SansStepOk c _ _) c) (_ (error "c8 tr sh"))))
+         (bl-tr (core/sansiocorectx-hs-state ctx-tr0))
+         (ctx-tr (core/make-sansiocorectx
+                   (core/sansiocorectx-ctx-id ctx-tr0) 0 0 0
+                   (core/sansiocorectx-aead-limit ctx-tr0) (core/sansiocorectx-suite-id ctx-tr0)
+                   nil (core/sansiocorectx-slot-handle ctx-tr0) (sub bl-tr 0 (fx- (len bl-tr) 4)) nil 0))
+         (st-tr (core/sansio-on-hs-record ctx-tr cfg (car recs1) 3 1700000100000 1700000200000 4096))
+         (ok (chk (and (match st-tr ((core/SansStepFatal _ e) (equal e "ERR_STATE")) (_ nil))
+                       (not (secret-slot-live-p (core/sansiocorectx-slot-handle ctx-tr0))))
+                  "S8 M2: truncated hs-state blob fails closed ERR_STATE + slot wiped" ok))
+         ;; 5. Dummy CCS with tampered hs-frag-len fails closed ERR_STATE (Codex L1)!
+         (i-cc (res/ok-val (core/sansio-init-ch cfg cli-seed 4096)))
+         (ctx-cc0 (match (core/sansio-on-hs-record (car i-cc) cfg sh-rec 3 1700000100000 1700000200000 4096)
+                    ((core/SansStepOk c _ _) c) (_ (error "c8 cc sh"))))
+         (ccs (cat (bytes-byte 20) (bytes-byte 3) (bytes-byte 3) (bytes-byte 0) (bytes-byte 1) (bytes-byte 1)))
+         (ctx-cc (core/make-sansiocorectx
+                   (core/sansiocorectx-ctx-id ctx-cc0) 0 0 0
+                   (core/sansiocorectx-aead-limit ctx-cc0) (core/sansiocorectx-suite-id ctx-cc0)
+                   nil (core/sansiocorectx-slot-handle ctx-cc0) (core/sansiocorectx-hs-state ctx-cc0) (list "A") 99))
+         (st-cc (core/sansio-on-hs-record ctx-cc cfg ccs 3 1700000100000 1700000200000 4096))
+         (ok (chk (and (match st-cc ((core/SansStepFatal _ e) (equal e "ERR_STATE")) (_ nil))
+                       (not (secret-slot-live-p (core/sansiocorectx-slot-handle ctx-cc0))))
+                  "S8 L1: dummy CCS with tampered hs-frag-len rejected ERR_STATE + slot wiped" ok))
+         ;; 6. Rollback rx-seq=0 with live hs-frag-pieces & nonzero blob bseq fails closed ERR_STATE (Codex M1)!
+         (i-rb (res/ok-val (core/sansio-init-ch cfg cli-seed 4096)))
+         (ctx-rb0 (match (core/sansio-on-hs-record (car i-rb) cfg sh-rec 3 1700000100000 1700000200000 4096)
+                    ((core/SansStepOk c _ _) c) (_ (error "c8 rb sh"))))
+         (bl-rb (core/sansiocorectx-hs-state ctx-rb0))
+         (bl-rb1 (cat (sub bl-rb 0 36) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 5)
+                      (sub bl-rb 40 (len bl-rb))))
+         (ctx-rb (core/make-sansiocorectx
+                   (core/sansiocorectx-ctx-id ctx-rb0) 0 0 0
+                   (core/sansiocorectx-aead-limit ctx-rb0) (core/sansiocorectx-suite-id ctx-rb0)
+                   nil (core/sansiocorectx-slot-handle ctx-rb0) bl-rb1 (list "A") 1))
+         (st-rb (core/sansio-on-hs-record ctx-rb cfg (car recs1) 3 1700000100000 1700000200000 4096)))
+    (chk (and (match st-rb ((core/SansStepFatal _ e) (equal e "ERR_STATE")) (_ nil))
+              (not (secret-slot-live-p (core/sansiocorectx-slot-handle ctx-rb0))))
+         "S8 M1: live hs-frag-pieces with rx-seq=0 < blob bseq fails closed ERR_STATE + slot wiped" ok)))
+
+;; Regression C8: 1-byte fragmented encrypted TLS 1.3 HS records near/at MAX-HS-FRAG (16,384 B),
+;; multi-message + partial-tail boundaries, MAX-HS-FRAG overflow rejection, and 64-record anti-DoS cap.
+(def- suite-c8-fragmented-hs-reassembly ((acc bool)) -> bool !io
+  (let* ((ed-seed (cat "C8FragSrvEd25519" "0123456789abcdef"))
+         (srv-xsk (cat "C8FragSrvX25519!" "fedcba9876543210"))
+         (srv-mlm (cat "C8FragSrvMlkemM!" "0123456789abcdef"))
+         (cli-seed (cat "C8FragCliSeed!!!" "0123456789abcdef"))
+         (der (car (mk-ed25519-cert ed-seed "c8.example" 1700000000 1700000500)))
+         (cfg (core/make-sansiocfg 1 1 "c8.example" "h2c" (list der) nil 100))
+         (cipher (core/SANSIO-CS-AES128-GCM))
+         (sh-rand (cat "C8ServerRandom!!" "0123456789abcdef"))
+         ;; Helper starting fresh hybrid PQ CH + SH -> (ctx-sh . (tr-sh . (shared . sh-rec)))
+         (start-sh
+          (lambda () -> (pair core/SansIoCoreCtx (pair str (pair str str)))
+            (let* ((i0 (res/ok-val (core/sansio-init-ch cfg cli-seed 4096)))
+                   (ch-rec (cdr i0))
+                   (ch-msg (sub ch-rec 5 (len ch-rec)))
+                   (ks (cdr (parse-ch-kex ch-rec)))
+                   (enc (res/ok-val (kem/x25519-mlkem768-server-encaps (cdr ks) srv-mlm srv-xsk)))
+                   (sh-msg (mk-sh-msg sh-rand cipher 4588 (kem/kemenc-ct enc)))
+                   (sh-rec (core/sansio-build-record 22 3 sh-msg))
+                   (st1 (core/sansio-on-hs-record (car i0) cfg sh-rec 3 1700000100000 1700000200000 4096))
+                   (ctx1 (match st1 ((core/SansStepOk c _ _) c) (_ (error "c8 sh")))))
+              (cons ctx1 (cons (cat ch-msg sh-msg) (cons (kem/kemenc-ss enc) sh-rec))))))
+         ;; 1. Near MAX-HS-FRAG (15,600 B EE) split into 60 encrypted records:
+         ;;    4x 1-byte header + 4 large chunks + 48x 1-byte chunks + coalesced (EE-tail+Cert+2B CV) + 2x 1B CV hdr + tail!
+         (p1 (funcall start-sh))
+         (sh-rec (cdr (cdr (cdr p1))))
+         (fl1 (mk-c8-flight cipher (car (cdr p1)) (car (cdr (cdr p1))) 15600 der ed-seed))
+         (s-hs1 (car fl1)) (raw1 (car (cdr fl1))) (ee-end1 (car (cdr (cdr fl1)))) (cv-off1 (cdr (cdr (cdr fl1))))
+         (chunks1
+          (append (split-n-1byte-chunks raw1 0 4 4 nil)
+                  (list (sub raw1 4 3804) (sub raw1 3804 7604) (sub raw1 7604 11404) (sub raw1 11404 15540))
+                  (split-n-1byte-chunks raw1 15540 48 15588 nil)
+                  (list (sub raw1 15588 (fx+ cv-off1 2))
+                        (sub raw1 (fx+ cv-off1 2) (fx+ cv-off1 3))
+                        (sub raw1 (fx+ cv-off1 3) (fx+ cv-off1 4))
+                        (sub raw1 (fx+ cv-off1 4) (len raw1)))))
+         (recs1 (seal-hs-chunks cipher s-hs1 0 chunks1 nil))
+         (st-batch (core/sansio-on-hs-record (car p1) cfg (bytes-concat recs1) 3 1700000100000 1700000200000 4096))
+         (ok (chk (match st-batch
+                    ((core/SansStepDone cr cfin _)
+                     (let ((live (core/sansio-ctx-slots-live-p cr)))
+                       (core/sansio-wipe-ctx-slots! cr)
+                       (and live (fx> (len cfin) 40))))
+                    (_ nil))
+                  "S8 C8: 60 fragmented records (54x 1B + 15.6 KB EE + multi-msg partial tail) batch completes" acc))
+         ;; 2. Same 60 records fed one-by-one in 60 separate calls (core + live os_net_tls_native + tamper check)
+         (p2 (funcall start-sh))
+         (ok (suite-c8-single-record-no-flatten cfg sh-rec recs1 (car p2) der cli-seed srv-xsk cipher ed-seed ok))
+         ;; 3. Exact MAX-HS-FRAG boundary (16,384 B EE split across 16,380 B + 4x 1-byte records + Cert/CV/Fin)
+         (p3 (funcall start-sh))
+         (fl3 (mk-c8-flight cipher (car (cdr p3)) (car (cdr (cdr p3))) 16384 der ed-seed))
+         (s-hs3 (car fl3)) (raw3 (car (cdr fl3)))
+         (chunks3 (append (list (sub raw3 0 16380))
+                          (split-n-1byte-chunks raw3 16380 4 16384 nil)
+                          (list (sub raw3 16384 (len raw3)))))
+         (recs3 (seal-hs-chunks cipher s-hs3 0 chunks3 nil))
+         (st-exact (core/sansio-on-hs-record (car p3) cfg (bytes-concat recs3) 3 1700000100000 1700000200000 4096))
+         (ok (chk (match st-exact
+                    ((core/SansStepDone cr _ _)
+                     (let ((live (core/sansio-ctx-slots-live-p cr)))
+                       (core/sansio-wipe-ctx-slots! cr) live))
+                    (_ nil))
+                  "S8 C8: exact MAX-HS-FRAG (16,384 B) fragmented EE succeeds cleanly" ok))
+         ;; 4. Exceeding MAX-HS-FRAG on fragment push (16,380 B + 5 B = 16,385 B) MUST fail closed ERR_SIZE + wipe
+         (p4 (funcall start-sh))
+         (bad-hdr (cat (bytes-byte 8) (cat (bytes-byte 0) (cat (bytes-byte 63) (bytes-byte 252)))))
+         (ov-chunks (list (cat bad-hdr (tc/zero-bytes 16376)) "12345"))
+         (ov-recs (seal-hs-chunks cipher s-hs3 0 ov-chunks nil))
+         (st-ov (core/sansio-on-hs-record (car p4) cfg (bytes-concat ov-recs) 3 1700000100000 1700000200000 4096))
+         (ok (chk (and (match st-ov ((core/SansStepFatal _ e) (equal e "ERR_SIZE")) (_ nil))
+                       (not (secret-slot-live-p (core/sansiocorectx-slot-handle (car p4)))))
+                  "S8 C8: fragment sum > MAX-HS-FRAG (16,385 B) rejected ERR_SIZE + slot wiped" ok))
+         ;; 5. Header mlen > MAX-HS-FRAG delivered via 4x 1-byte records MUST fail closed ERR_SIZE on byte 4
+         (p5 (funcall start-sh))
+         (big-hdr (cat (bytes-byte 8) (cat (bytes-byte 0) (cat (bytes-byte 64) (bytes-byte 0)))))
+         (bh-recs (seal-hs-chunks cipher s-hs3 0 (split-n-1byte-chunks big-hdr 0 4 4 nil) nil))
+         (st-bh (core/sansio-on-hs-record (car p5) cfg (bytes-concat bh-recs) 3 1700000100000 1700000200000 4096))
+         (ok (chk (and (match st-bh ((core/SansStepFatal _ e) (equal e "ERR_SIZE")) (_ nil))
+                       (not (secret-slot-live-p (core/sansiocorectx-slot-handle (car p5)))))
+                  "S8 C8: 4x 1-byte header declaring mlen=16,388 > MAX-HS-FRAG rejected ERR_SIZE + slot wiped" ok))
+         ;; 6. 65x 1-byte encrypted HS records MUST still fail closed ERR_LIMIT (64-record anti-DoS cap preserved!)
+         (p6 (funcall start-sh))
+         (lim-recs (seal-hs-chunks cipher s-hs3 0 (split-n-1byte-chunks raw3 0 65 65 nil) nil))
+         (st-lim (core/sansio-on-hs-record (car p6) cfg (bytes-concat lim-recs) 3 1700000100000 1700000200000 4096)))
+    (chk (and (match st-lim ((core/SansStepFatal _ e) (equal e "ERR_LIMIT")) (_ nil))
+              (not (secret-slot-live-p (core/sansiocorectx-slot-handle (car p6)))))
+         "S8 C8: 65x 1-byte encrypted HS records rejected ERR_LIMIT + slot wiped" ok)))
+
 ;; Test suite entry point invoked by run_verify_crypto.aln (--run xa-cli-main) and direct CLI.
 (def main () -> i64 !io
   (let* ((ok (suite-boot-qualification t))
@@ -981,7 +1273,8 @@
          (ok (suite-fragmented-and-hostile ok))
          (ok (suite-t1-tls-production-integration ok))
          (ok (suite-hrr-mtls-and-ct ok))
-         (ok (suite-hrr-mtls-extended ok)))
+         (ok (suite-hrr-mtls-extended ok))
+         (ok (suite-c8-fragmented-hs-reassembly ok)))
     (if ok
       (progn (print "ACR_TLS_SANSIO_TESTS_PASSED") 0)
       1)))

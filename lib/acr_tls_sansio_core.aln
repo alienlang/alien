@@ -37,6 +37,7 @@
     sansiocorectx-ctx-id sansiocorectx-epoch sansiocorectx-tx-seq sansiocorectx-rx-seq
     sansiocorectx-aead-limit sansiocorectx-suite-id sansiocorectx-wiped
     sansiocorectx-slot-handle sansiocorectx-hs-state
+    sansiocorectx-hs-frag-pieces sansiocorectx-hs-frag-len
     SansIoAppEv SansEvNone SansEvPlaintext SansEvCloseNotify SansEvKeyUpdate SansEvFatalAlert
     SansIoStep SansStepOk SansStepDone SansStepRetry SansStepFatal
     ;; Slot-handle packing & wiping
@@ -135,11 +136,12 @@
     (cert-count i64) (cert-chain-bytes i64)
     (cert-bounds (list (pair i64 i64))) (aead-limit i64))
 
-  ;; Core affine session context mirroring TlsCryptoCtx + opaque non-secret hs-state.
+  ;; Core affine session context mirroring TlsCryptoCtx + opaque non-secret hs-state + structured HS fragments.
   (struct SansIoCoreCtx
     (ctx-id i64) (epoch i64) (tx-seq i64) (rx-seq i64)
     (aead-limit i64) (suite-id i64) (wiped bool)
-    (slot-handle i64) (hs-state str))
+    (slot-handle i64) (hs-state str)
+    (hs-frag-pieces (list str)) (hs-frag-len i64))
 
   ;; Decrypted post-handshake application/control event emitted ONLY post-AEAD.
   (data SansIoAppEv
@@ -157,9 +159,10 @@
     (SansStepFatal (ctx-id i64) (code str)))
 
   ;; Internal unpacked handshake progress blob (zero plaintext secret keys; cr-ctx is "" or "1"||req-ctx).
+  ;; Pending encrypted HS fragments are stored as a reversed piece stack (newest first) + exact byte length.
   (struct HsState
     (stage i64) (kex-hybrid bool) (hs-rx-seq i64)
-    (wrapped-sec str) (transcript str) (frag-buf str)
+    (wrapped-sec str) (transcript str) (frag-pieces (list str)) (frag-len i64)
     (alpn str) (cert-ders (list str)) (cv-pubkey str) (cr-ctx str))
 
   ;; Unpacked 4-slot SecretSlot handle bag + 2-bit cipher tag (zero secret bytes).
@@ -226,14 +229,7 @@
 
   ;; Append a 64-bit big-endian integer (56-bit SecretSlot handle) to an affine strbuf.
   (def- push-u64-be ((sb !strbuf) (v i64)) -> !strbuf
-    (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 56) 255)))
-           ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 48) 255)))
-           ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 40) 255)))
-           ((s4 !strbuf) (strbuf-push-byte! s3 (fxand (fxshr v 32) 255)))
-           ((s5 !strbuf) (strbuf-push-byte! s4 (fxand (fxshr v 24) 255)))
-           ((s6 !strbuf) (strbuf-push-byte! s5 (fxand (fxshr v 16) 255)))
-           ((s7 !strbuf) (strbuf-push-byte! s6 (fxand (fxshr v 8) 255))))
-      (strbuf-push-byte! s7 (fxand v 255))))
+    (push-u32-be (push-u32-be sb (fxshr v 32)) v))
 
   ;; Decode an unsigned 64-bit big-endian integer (56-bit SecretSlot handle) from s at offset i.
   (def- u64-be-at ((s str) (i i64)) -> i64
@@ -319,6 +315,8 @@
       (if (or (sansiocorectx-wiped ctx)
               (fx< (sansiocorectx-epoch ctx) 1)
               (not (equal (sansiocorectx-hs-state ctx) ""))
+              (not (null (sansiocorectx-hs-frag-pieces ctx)))
+              (not (fx= (sansiocorectx-hs-frag-len ctx) 0))
               (fx<= sh 0)
               (not (secret-slot-live-p sh)))
         0
@@ -429,7 +427,8 @@
       (r/Err "ERR_STATE")
       (decode-der-list-loop blob 2 (tc/u16-be-at blob 0) nil)))
 
-  ;; Encode non-secret HsState into an opaque binary string stored on TlsCryptoCtx during handshake.
+  ;; Encode non-secret HsState into an opaque binary string stored on TlsCryptoCtx during handshake;
+  ;; live pending fragments stay structured on SansIoCoreCtx.hs-frag-pieces (embedded frag-buf stays empty).
   (def- encode-hs-state ((hs HsState)) -> str
     (let* ((cd-blob (encode-der-list (hsstate-cert-ders hs)))
            ((sb !strbuf) (strbuf-new 256))
@@ -438,7 +437,7 @@
            ((sb !strbuf) (push-u32-be sb (hsstate-hs-rx-seq hs)))
            ((sb !strbuf) (push-lv32 sb (hsstate-wrapped-sec hs)))
            ((sb !strbuf) (push-lv32 sb (hsstate-transcript hs)))
-           ((sb !strbuf) (push-lv32 sb (hsstate-frag-buf hs)))
+           ((sb !strbuf) (push-u32-be sb 0))
            ((sb !strbuf) (push-lv32 sb (hsstate-alpn hs)))
            ((sb !strbuf) (push-lv32 sb cd-blob))
            ((sb !strbuf) (push-lv32 sb (hsstate-cv-pubkey hs)))
@@ -466,8 +465,10 @@
           (match (decode-der-list (car p5))
             ((r/Err _) nil)
             ((r/Ok ders)
-             (make-hsstate stage hyb rx-seq (car p1) (car p2)
-                           (car p3) (car p4) ders (car p6) (car p7))))))))
+             (let ((fl (len (car p3))))
+               (make-hsstate stage hyb rx-seq (car p1) (car p2)
+                             (if (fx= fl 0) nil (list (car p3))) fl
+                             (car p4) ders (car p6) (car p7)))))))))
 
   ;; Decode 34-byte 'H' SlotBag + HsState from ctx.hs-state; returns nil on any error.
   (def- decode-hs-blob ((s str)) -> (? (pair SlotBag HsState))
@@ -1102,10 +1103,10 @@
                           (r/Err "ERR_STATE"))
                    (let* ((cid (seed->ctx-id seed32))
                           (bag0 (make-slotbag 0 eph-slot 0 0 0))
-                          (hs0 (make-hsstate (SANSIO-STAGE-CH-SENT) nil 0 wrapped ch-msg "" "" nil "" ""))
+                          (hs0 (make-hsstate (SANSIO-STAGE-CH-SENT) nil 0 wrapped ch-msg nil 0 "" nil "" ""))
                           (ctx0 (make-sansiocorectx
                                   cid 0 0 0 (SANSIO-LIMIT-GCM) (SANSIO-SUITE-GCM) nil
-                                  eph-slot (encode-hs-blob bag0 hs0))))
+                                  eph-slot (encode-hs-blob bag0 hs0) nil 0)))
                      (r/Ok (cons ctx0 ch-rec))))))))))))
 
   ;; Compute KEX shared secret (X25519MLKEM768 or X25519) from unwrapped seed32 and ServerHello share.
@@ -1159,10 +1160,10 @@
                             (tr-hrr (cat mh-msg (cat sh-msg ch2-msg)))
                             (hrr-pin (fxor (fxshl cipher 16) grp))
                             (hs1 (make-hsstate (SANSIO-STAGE-HRR-SENT) nil hrr-pin
-                                               (hsstate-wrapped-sec hs) tr-hrr "" "" nil "" ""))
+                                               (hsstate-wrapped-sec hs) tr-hrr nil 0 "" nil "" ""))
                             (ctx1 (make-sansiocorectx
                                     cid 0 0 0 (cipher->aead-limit cipher)
-                                    (cipher->suite-id cipher) nil eph-slot (encode-hs-blob bag0 hs1))))
+                                    (cipher->suite-id cipher) nil eph-slot (encode-hs-blob bag0 hs1) nil 0)))
                        (SansStepOk ctx1 ch2-rec (SansEvNone)))))))))))))
 
   ;; Process a plaintext ServerHello (or HelloRetryRequest) record (type 22) in stage CH_SENT or HRR_SENT.
@@ -1237,11 +1238,11 @@
                              (let* ((hs1 (make-hsstate
                                            (SANSIO-STAGE-SH-DONE)
                                            (fx= (parsedsh-group psh) (GRP-X25519-MLKEM768))
-                                           0 wrapped-chs tr1 "" "" nil "" ""))
+                                           0 wrapped-chs tr1 nil 0 "" nil "" ""))
                                     (ctx1 (make-sansiocorectx
                                             cid 0 0 0 (cipher->aead-limit cipher)
                                             (cipher->suite-id cipher) nil (slotbag-s3 bag1)
-                                            (encode-hs-blob bag1 hs1))))
+                                            (encode-hs-blob bag1 hs1) nil 0)))
                                (SansStepOk ctx1 "" (SansEvNone)))))))))))))))))
 
   ;; Verify server Finished verify_data in constant time directly inside SecretSlots.
@@ -1370,12 +1371,101 @@
                              (SansStepFatal cid "ERR_STATE")
                              (let ((ctx-rdy (make-sansiocorectx
                                               cid 1 0 0 (cipher->aead-limit cipher)
-                                              (cipher->suite-id cipher) nil pair-sl "")))
+                                              (cipher->suite-id cipher) nil pair-sl "" nil 0)))
                                (SansStepDone ctx-rdy cfin-rec pinfo))))))))))))))))
+
+  ;; Push fragment s onto reversed piece stack (newest first), keeping O(log N) pieces and O(N log N) copies.
+  (def- frag-piece-push ((pieces (list str)) (s str)) -> (list str)
+    (if (and (not (null pieces)) (fx< (len (car pieces)) (fx* 2 (len s))))
+      (frag-piece-push (cdr pieces) (cat (car pieces) s))
+      (cons s pieces)))
+
+  ;; Sum byte lengths across piece stack (O(log N) <= 14 pieces) to validate hs-frag-len integrity.
+  (def- frag-pieces-sum ((ps (list str)) (acc i64)) -> i64
+    (if (null ps) acc (frag-pieces-sum (cdr ps) (fx+ acc (len (car ps))))))
+
+  ;; Collect the first need (<= 4) bytes from oldest-first piece list into sb without flattening large fragments.
+  (def- frag-head4 ((ps (list str)) (need i64) (sb !strbuf)) -> str
+    (if (or (fx<= need 0) (null ps))
+      (strbuf-to-str sb)
+      (let* ((p (car ps)) (pl (len p)) (k (if (fx< pl need) pl need)))
+        (frag-head4 (cdr ps) (fx- need k) (strbuf-push-str! sb (if (fx= k pl) p (sub p 0 k)))))))
+
+  ;; Read 4 + u24_be(frag[1..4]) from reversed piece stack (requires frag-len >= 4) without joining the full buffer.
+  (def- frag-peek-mlen ((pieces (list str))) -> i64
+    (let* ((rev (reverse pieces))
+           (h (if (fx>= (len (car rev)) 4) (car rev) (frag-head4 rev 4 (strbuf-new 4)))))
+      (fx+ 4 (tc/u24-be-at h 1))))
+
+  ;; Flatten reversed piece stack into one contiguous string (O(1) for 0/1 pieces, single bytes-concat otherwise).
+  (def- frag-join ((pieces (list str))) -> str
+    (cond ((null pieces) "") ((null (cdr pieces)) (car pieces)) (t (bytes-concat (reverse pieces)))))
+
+  ;; True iff stage is one of the post-ServerHello encrypted handshake stages.
+  (def- enc-hs-stage-p ((st i64)) -> bool
+    (or (fx= st (SANSIO-STAGE-SH-DONE)) (fx= st (SANSIO-STAGE-EE-DONE)) (fx= st (SANSIO-STAGE-CERT-DONE)) (fx= st (SANSIO-STAGE-CV-DONE)) (fx= st (SANSIO-STAGE-CR-DONE))))
+
+  ;; Advance past one u32-be length-prefixed field in s[off..lim), returning next offset or -1 on error.
+  (def- skip-lv32 ((s str) (off i64) (lim i64)) -> i64
+    (if (or (fx< off 0) (fx> (fx+ off 4) lim)) -1
+      (let* ((l (u32-be-at s off)) (nxt (fx+ (fx+ off 4) l))) (if (or (fx< l 0) (fx> nxt lim)) -1 nxt))))
+
+  ;; Zero-alloc structural validation of an encoded DER certificate list inside s[off..lim).
+  (def- der-list-valid-loop ((s str) (off i64) (lim i64) (rem i64)) -> bool
+    (if (fx<= rem 0) (fx= off lim)
+      (let ((nxt (skip-lv32 s off lim))) (if (fx< nxt 0) nil (der-list-valid-loop s nxt lim (fx- rem 1))))))
+
+  ;; True iff ctx's structured hs-frag-pieces/hs-frag-len invariants hold (checked before CCS and HS fast paths).
+  (def- ctx-frags-valid-p ((ctx SansIoCoreCtx)) -> bool
+    (let ((ps (sansiocorectx-hs-frag-pieces ctx)) (fl (sansiocorectx-hs-frag-len ctx)))
+      (and (fx>= fl 0) (fx<= fl (MAX-HS-FRAG)) (fx= (frag-pieces-sum ps 0) fl))))
+
+  ;; O(1) zero-alloc probe: validate full HsState framing (p1..p7 + DER list + exact end) in an encrypted HS stage
+  ;; with empty embedded frag-buf; return blob rx-seq, or -1 if malformed/non-fast.
+  (def- enc-hs-fast-seq ((s str)) -> i64
+    (let ((n (len s)))
+      (if (or (fx< n 44) (not (enc-hs-stage-p (byte s 34)))) -1
+        (let* ((o1 (skip-lv32 s 40 n)) (o2 (if (fx< o1 0) -1 (skip-lv32 s o1 n)))
+               (o3 (if (and (fx>= o2 0) (fx<= (fx+ o2 4) n) (fx= (u32-be-at s o2) 0)) (fx+ o2 4) -1))
+               (o4 (if (fx< o3 0) -1 (skip-lv32 s o3 n))) (o5 (if (fx< o4 0) -1 (skip-lv32 s o4 n)))
+               (o6 (if (fx< o5 0) -1 (skip-lv32 s o5 n))) (o7 (if (fx< o6 0) -1 (skip-lv32 s o6 n))) (d5s (fx+ o4 4)))
+          (if (and (fx= o7 n) (fx>= (fx- o5 d5s) 2) (der-list-valid-loop s (fx+ d5s 2) o5 (tc/u16-be-at s d5s)))
+            (u32-be-at s 36) -1)))))
+
+  ;; Decode (bag . hs) from ctx, merging live structured hs-frag-pieces/rx-seq or honoring an embedded frag-buf.
+  (def- decode-ctx-hs ((ctx SansIoCoreCtx)) -> (? (pair SlotBag HsState))
+    (let ((cur (decode-hs-blob (sansiocorectx-hs-state ctx))))
+      (if (null cur) nil
+        (let* ((bag (car cur)) (hs (cdr cur)) (st (hsstate-stage hs))
+               (cseq (sansiocorectx-rx-seq ctx)) (bseq (hsstate-hs-rx-seq hs))
+               (cps (sansiocorectx-hs-frag-pieces ctx)) (cfl (sansiocorectx-hs-frag-len ctx))
+               (has-live (or (not (null cps)) (not (fx= cfl 0)))))
+          (cond
+            ((or (fx< cseq 0) (fx< cfl 0) (fx> cfl (MAX-HS-FRAG))) nil)
+            ((not (enc-hs-stage-p st)) (if has-live nil cur))
+            ((and (or has-live (fx> cseq 0)) (fx< cseq bseq)) nil)
+            ((and has-live (or (fx> (hsstate-frag-len hs) 0) (not (fx= (frag-pieces-sum cps 0) cfl)))) nil)
+            (t
+             (cons bag (make-hsstate st (hsstate-kex-hybrid hs) (if (fx> cseq bseq) cseq bseq) (hsstate-wrapped-sec hs)
+                                     (hsstate-transcript hs) (if has-live cps (hsstate-frag-pieces hs))
+                                     (if has-live cfl (hsstate-frag-len hs)) (hsstate-alpn hs)
+                                     (hsstate-cert-ders hs) (hsstate-cv-pubkey hs) (hsstate-cr-ctx hs)))))))))
+
+  ;; Return ctx updated with serialized (bag, hs) metadata (empty embedded frag-buf) + structured hs-frag-pieces.
+  (def- ctx-with-hs ((ctx SansIoCoreCtx) (bag SlotBag) (hs HsState)) -> SansIoCoreCtx
+    (make-sansiocorectx (sansiocorectx-ctx-id ctx) 0 0 (hsstate-hs-rx-seq hs) (sansiocorectx-aead-limit ctx) (sansiocorectx-suite-id ctx) nil (sansiocorectx-slot-handle ctx) (encode-hs-blob bag hs) (hsstate-frag-pieces hs) (hsstate-frag-len hs)))
+
+  ;; Advance only rx-seq + structured hs-frag-pieces/hs-frag-len on partial HS records, reusing hs-state by pointer.
+  (def- ctx-with-frags ((ctx SansIoCoreCtx) (rx-seq i64) (ps (list str)) (fl i64)) -> SansIoCoreCtx
+    (make-sansiocorectx (sansiocorectx-ctx-id ctx) 0 0 rx-seq (sansiocorectx-aead-limit ctx) (sansiocorectx-suite-id ctx) nil (sansiocorectx-slot-handle ctx) (sansiocorectx-hs-state ctx) ps fl))
+
+  ;; Wipe all live SecretSlots on ctx and return a terminal SansStepFatal with zero hot-path closure allocation.
+  (def- fail-step ((ctx SansIoCoreCtx) (code str)) -> SansIoStep
+    (progn (sansio-wipe-ctx-slots! ctx) (SansStepFatal (sansiocorectx-ctx-id ctx) code)))
 
   ;; Consume one complete 4-byte-framed encrypted handshake message in strict RFC 8446 order (incl. optional CR).
   (def- apply-enc-hs-msg ((ctx SansIoCoreCtx) (cfg SansIoCfg) (cred (? SansIoClientCred))
-                          (bag0 SlotBag) (hs HsState) (msg str) (rest-frag str)
+                          (bag0 SlotBag) (hs HsState) (msg str) (rest-ps (list str)) (rest-len i64)
                           (tq i64) (lo-ms i64) (hi-ms i64) (out-cap i64)) -> (r/Result (pair HsState (r/Option SansIoStep)) str)
     (let* ((stage (hsstate-stage hs))
            (typ (byte msg 0))
@@ -1385,196 +1475,204 @@
         ((fx> (len tr1) (MAX-TRANSCRIPT)) (r/Err "ERR_SIZE"))
         ((and (fx= stage (SANSIO-STAGE-SH-DONE)) (fx= typ 8))
          (let ((alpn (parse-encrypted-exts msg (sansiocfg-alpn cfg))))
-           (if (null alpn)
-             (r/Err "ERR_NET_PROTO")
-             (r/Ok (cons (make-hsstate (SANSIO-STAGE-EE-DONE) (hsstate-kex-hybrid hs)
-                                       (hsstate-hs-rx-seq hs) (hsstate-wrapped-sec hs)
-                                       tr1 rest-frag alpn nil "" "")
-                         (r/None))))))
+           (if (null alpn) (r/Err "ERR_NET_PROTO")
+             (r/Ok (cons (make-hsstate (SANSIO-STAGE-EE-DONE) (hsstate-kex-hybrid hs) (hsstate-hs-rx-seq hs)
+                                       (hsstate-wrapped-sec hs) tr1 rest-ps rest-len alpn nil "" "") (r/None))))))
         ((and (fx= stage (SANSIO-STAGE-EE-DONE)) (fx= typ 13))
          (let ((cr (parse-cert-req msg)))
-           (if (or (null cr) (and (not (null cred)) (not (cdr cr))))
-             (r/Err "ERR_NET_PROTO")
-             (r/Ok (cons (make-hsstate (SANSIO-STAGE-CR-DONE) (hsstate-kex-hybrid hs)
-                                       (hsstate-hs-rx-seq hs) (hsstate-wrapped-sec hs)
-                                       tr1 rest-frag (hsstate-alpn hs) nil "" (cat "1" (car cr)))
-                         (r/None))))))
+           (if (or (null cr) (and (not (null cred)) (not (cdr cr)))) (r/Err "ERR_NET_PROTO")
+             (r/Ok (cons (make-hsstate (SANSIO-STAGE-CR-DONE) (hsstate-kex-hybrid hs) (hsstate-hs-rx-seq hs)
+                                       (hsstate-wrapped-sec hs) tr1 rest-ps rest-len (hsstate-alpn hs) nil "" (cat "1" (car cr))) (r/None))))))
         ((and (or (fx= stage (SANSIO-STAGE-EE-DONE)) (fx= stage (SANSIO-STAGE-CR-DONE))) (fx= typ 11))
          (let ((ders (parse-cert-msg msg)))
-           (if (null ders)
-             (r/Err "ERR_NET_PROTO")
-             (r/Ok (cons (make-hsstate (SANSIO-STAGE-CERT-DONE) (hsstate-kex-hybrid hs)
-                                       (hsstate-hs-rx-seq hs) (hsstate-wrapped-sec hs)
-                                       tr1 rest-frag (hsstate-alpn hs) ders "" (hsstate-cr-ctx hs))
-                         (r/None))))))
+           (if (null ders) (r/Err "ERR_NET_PROTO")
+             (r/Ok (cons (make-hsstate (SANSIO-STAGE-CERT-DONE) (hsstate-kex-hybrid hs) (hsstate-hs-rx-seq hs)
+                                       (hsstate-wrapped-sec hs) tr1 rest-ps rest-len (hsstate-alpn hs) ders "" (hsstate-cr-ctx hs)) (r/None))))))
         ((and (fx= stage (SANSIO-STAGE-CERT-DONE)) (fx= typ 15))
          (let* ((cv (parse-cert-verify-msg msg))
                 (ders (hsstate-cert-ders hs))
                 (hl (tc/tls-cipher-hash-len (ctag->cipher (slotbag-ctag bag0)))))
-           (if (or (null cv) (null ders))
-             (r/Err "ERR_NET_PROTO")
+           (if (or (null cv) (null ders)) (r/Err "ERR_NET_PROTO")
              (match (x509/x509-parse-der (car ders))
                ((r/Err _) (r/Err "ERR_NET_PROTO"))
                ((r/Ok leaf)
                 (let* ((pub (xext/x509cert-spki leaf))
                        (th-cert (tc/tls-hash hl tr0)))
-                  (if (not (verify-server-cv (car cv) (cdr cv) pub th-cert))
-                    (r/Err "ERR_NET_PROTO")
-                    (r/Ok (cons (make-hsstate (SANSIO-STAGE-CV-DONE) (hsstate-kex-hybrid hs)
-                                              (hsstate-hs-rx-seq hs) (hsstate-wrapped-sec hs)
-                                              tr1 rest-frag (hsstate-alpn hs) ders
-                                              (spki-canonical-bytes pub) (hsstate-cr-ctx hs))
-                                (r/None))))))))))
+                  (if (not (verify-server-cv (car cv) (cdr cv) pub th-cert)) (r/Err "ERR_NET_PROTO")
+                    (r/Ok (cons (make-hsstate (SANSIO-STAGE-CV-DONE) (hsstate-kex-hybrid hs) (hsstate-hs-rx-seq hs)
+                                              (hsstate-wrapped-sec hs) tr1 rest-ps rest-len (hsstate-alpn hs) ders
+                                              (spki-canonical-bytes pub) (hsstate-cr-ctx hs)) (r/None))))))))))
         ((and (fx= stage (SANSIO-STAGE-CV-DONE)) (fx= typ 20))
          ;; RFC 8446 Section 5.1: Server Finished must not have trailing unparsed HS bytes.
-         (if (fx> (len rest-frag) 0)
-           (r/Err "ERR_NET_PROTO")
+         (if (fx> rest-len 0) (r/Err "ERR_NET_PROTO")
            (r/Ok (cons hs (r/Some (finish-handshake ctx cfg cred bag0 hs msg tq lo-ms hi-ms out-cap))))))
         (t (r/Err "ERR_NET_PROTO")))))
 
-  ;; Drain all complete 4-byte-framed handshake messages currently buffered in hs.frag-buf.
+  ;; Drain all complete 4-byte-framed handshake messages buffered in hs.frag-pieces, joining only once ready.
   (def- drain-enc-hs-msgs ((ctx SansIoCoreCtx) (cfg SansIoCfg) (cred (? SansIoClientCred))
                             (bag0 SlotBag) (hs HsState)
-                            (tq i64) (lo-ms i64) (hi-ms i64) (out-cap i64)) -> SansIoStep
-    (let* ((fb (hsstate-frag-buf hs))
-           (fl (len fb))
-           (cid (sansiocorectx-ctx-id ctx))
-           (sh (sansiocorectx-slot-handle ctx)))
-      (cond
-        ((fx< fl 4)
-         (let ((ctx1 (make-sansiocorectx
-                       cid 0 0 0 (sansiocorectx-aead-limit ctx)
-                       (sansiocorectx-suite-id ctx) nil sh (encode-hs-blob bag0 hs))))
-           (SansStepOk ctx1 "" (SansEvNone))))
-        (t
-         (let ((mlen (fx+ 4 (tc/u24-be-at fb 1))))
-           (cond
-             ((fx> mlen (MAX-HS-FRAG))
-              (progn (wipe-slot-bag! bag0) (SansStepFatal cid "ERR_SIZE")))
-             ((fx< fl mlen)
-              (let ((ctx1 (make-sansiocorectx
-                            cid 0 0 0 (sansiocorectx-aead-limit ctx)
-                            (sansiocorectx-suite-id ctx) nil sh (encode-hs-blob bag0 hs))))
-                (SansStepOk ctx1 "" (SansEvNone))))
-             (t
-              (let ((msg (sub fb 0 mlen))
-                    (rest (sub fb mlen fl)))
-                (match (apply-enc-hs-msg ctx cfg cred bag0 hs msg rest tq lo-ms hi-ms out-cap)
-                  ((r/Err e) (progn (wipe-slot-bag! bag0) (SansStepFatal cid e)))
-                  ((r/Ok pr)
-                   (match (cdr pr)
-                     ((r/Some done) done)
-                     ((r/None) (drain-enc-hs-msgs ctx cfg cred bag0 (car pr) tq lo-ms hi-ms out-cap)))))))))))))
+                            (tq i64) (lo-ms i64) (hi-ms i64) (out-cap i64))
+    -> (r/Result (pair HsState (r/Option SansIoStep)) str)
+    (let ((fl (hsstate-frag-len hs)))
+      (if (fx< fl 4)
+        (r/Ok (cons hs (r/None)))
+        (let ((mlen (frag-peek-mlen (hsstate-frag-pieces hs))))
+          (cond
+            ((fx> mlen (MAX-HS-FRAG)) (r/Err "ERR_SIZE"))
+            ((fx< fl mlen) (r/Ok (cons hs (r/None))))
+            (t
+             (let* ((fb (frag-join (hsstate-frag-pieces hs)))
+                    (msg (sub fb 0 mlen))
+                    (rem (fx- fl mlen))
+                    (rest-ps (if (fx= rem 0) nil (list (sub fb mlen fl)))))
+               (match (apply-enc-hs-msg ctx cfg cred bag0 hs msg rest-ps rem tq lo-ms hi-ms out-cap)
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok pr)
+                  (match (cdr pr)
+                    ((r/Some done) (r/Ok pr))
+                    ((r/None) (drain-enc-hs-msgs ctx cfg cred bag0 (car pr) tq lo-ms hi-ms out-cap))))))))))))
 
-  ;; Decrypt one encrypted server handshake record (type 23) and feed its inner HS bytes to the reassembler.
-  (def- step-enc-hs-record ((ctx SansIoCoreCtx) (cfg SansIoCfg) (cred (? SansIoClientCred))
-                            (bag0 SlotBag) (hs HsState) (rec str)
-                            (tq i64) (lo-ms i64) (hi-ms i64) (out-cap i64)) -> SansIoStep
-    (let* ((cid (sansiocorectx-ctx-id ctx))
-           (ctag (slotbag-ctag bag0))
-           (cipher (ctag->cipher ctag))
-           (halg (cipher->halg cipher))
-           (s-shs (slotbag-s2 bag0))
-           (s-shk (slotbag-s3 bag0))
-           (fail! (lambda ((code str)) -> SansIoStep
-                    (progn (wipe-slot-bag! bag0) (SansStepFatal cid code)))))
+  ;; Decrypt and validate one encrypted server handshake record (type 23), returning its non-empty HS fragment.
+  (def- decrypt-hs-frag ((bag0 SlotBag) (seq i64) (fl i64) (rec str)) -> (r/Result str str)
+    (let* ((cipher (ctag->cipher (slotbag-ctag bag0)))
+           (halg (cipher->halg cipher)) (s-shs (slotbag-s2 bag0)) (s-shk (slotbag-s3 bag0)))
       (cond
-        ((or (fx< (len rec) 22) (not (fx= (byte rec 0) 23))
-             (not (fx= (byte rec 1) 3)) (not (fx= (byte rec 2) 3))
-             (not (fx= (fx+ 5 (tc/u16-be-at rec 3)) (len rec)))
-             (fx> (tc/u16-be-at rec 3) (MAX-CIPHERTEXT))
+        ((or (fx< (len rec) 22) (not (fx= (byte rec 0) 23)) (not (fx= (byte rec 1) 3)) (not (fx= (byte rec 2) 3))
+             (not (fx= (fx+ 5 (tc/u16-be-at rec 3)) (len rec))) (fx> (tc/u16-be-at rec 3) (MAX-CIPHERTEXT))
              (fx<= cipher 0) (fx<= s-shs 0) (fx<= s-shk 0)
              (not (secret-slot-live-p s-shs)) (not (secret-slot-live-p s-shk)))
-         (fail! "ERR_NET_PROTO"))
-        ((fx>= (hsstate-hs-rx-seq hs) 64)
-         (fail! "ERR_LIMIT"))
+         (r/Err "ERR_NET_PROTO"))
+        ((fx>= seq 64) (r/Err "ERR_LIMIT"))
         (t
-         (let* ((hdr (sub rec 0 5))
-                (ct (sub rec 5 (len rec)))
+         (let* ((hdr (sub rec 0 5)) (ct (sub rec 5 (len rec)))
                 (iv (secret-slot-hkdf-iv12 halg s-shs (sansio-hkdf-label 12 "iv" "")))
-                (seq (hsstate-hs-rx-seq hs))
-                (inner (if (fx= (len iv) 12)
-                         (pqc/tls-slot-open cipher s-shk (sansio-tls-nonce iv seq) hdr ct)
-                         nil)))
-           (if (null inner)
-             (fail! "ERR_TLS_BAD_RECORD_MAC")
+                (inner (if (fx= (len iv) 12) (pqc/tls-slot-open cipher s-shk (sansio-tls-nonce iv seq) hdr ct) nil)))
+           (if (null inner) (r/Err "ERR_TLS_BAD_RECORD_MAC")
              (let ((sp (strip-inner inner)))
                (cond
-                 ((null sp) (fail! "ERR_NET_PROTO"))
-                 ((not (fx= (car sp) 22)) (fail! "ERR_NET_PROTO"))
+                 ((or (null sp) (not (fx= (car sp) 22))) (r/Err "ERR_NET_PROTO"))
                  ;; RFC 8446 Section 5.1/5.2: Handshake fragments must be non-empty and <= 2^14 B.
-                 ((or (fx= (len (cdr sp)) 0) (fx> (len (cdr sp)) (MAX-PLAINTEXT)))
-                  (fail! "ERR_NET_PROTO"))
-                 ((fx> (fx+ (len (hsstate-frag-buf hs)) (len (cdr sp))) (MAX-HS-FRAG))
-                  (fail! "ERR_SIZE"))
-                 (t
-                  (let ((hs1 (make-hsstate
-                               (hsstate-stage hs) (hsstate-kex-hybrid hs) (fx+ seq 1)
-                               (hsstate-wrapped-sec hs) (hsstate-transcript hs)
-                               (cat (hsstate-frag-buf hs) (cdr sp))
-                               (hsstate-alpn hs) (hsstate-cert-ders hs)
-                               (hsstate-cv-pubkey hs) (hsstate-cr-ctx hs))))
-                    (drain-enc-hs-msgs ctx cfg cred bag0 hs1 tq lo-ms hi-ms out-cap)))))))))))
+                 ((or (fx= (len (cdr sp)) 0) (fx> (len (cdr sp)) (MAX-PLAINTEXT))) (r/Err "ERR_NET_PROTO"))
+                 ((fx> (fx+ fl (len (cdr sp))) (MAX-HS-FRAG)) (r/Err "ERR_SIZE"))
+                 (t (r/Ok (cdr sp)))))))))))
 
-  ;; Process one 5-byte-framed wire record during handshake (ignoring middlebox CCS type 20).
-  (def- step-single-hs-rec ((ctx SansIoCoreCtx) (cfg SansIoCfg) (cred (? SansIoClientCred)) (rec str)
-                            (tq i64) (lo-ms i64) (hi-ms i64) (out-cap i64)) -> SansIoStep
-    (let ((cid (sansiocorectx-ctx-id ctx)))
-      (cond
-        ((or (sansiocorectx-wiped ctx) (fx> (sansiocorectx-epoch ctx) 0)
-             (fx<= (sansiocorectx-slot-handle ctx) 0))
-         (progn (sansio-wipe-ctx-slots! ctx) (SansStepFatal cid "ERR_STATE")))
-        ((and (fx= (len rec) 6) (fx= (byte rec 0) 20) (fx= (byte rec 1) 3)
-              (fx= (byte rec 2) 3) (fx= (byte rec 3) 0) (fx= (byte rec 4) 1)
-              (fx= (byte rec 5) 1))
-         (SansStepOk ctx "" (SansEvNone)))
-        (t
-         (let ((dec (decode-hs-blob (sansiocorectx-hs-state ctx))))
-           (if (null dec)
-             (progn (sansio-wipe-ctx-slots! ctx) (SansStepFatal cid "ERR_STATE"))
-             (let ((bag0 (car dec))
-                   (hs (cdr dec)))
-               (if (or (fx= (hsstate-stage hs) (SANSIO-STAGE-CH-SENT))
-                       (fx= (hsstate-stage hs) (SANSIO-STAGE-HRR-SENT)))
-                 (step-server-hello ctx cfg bag0 hs rec out-cap)
-                 (step-enc-hs-record ctx cfg cred bag0 hs rec tq lo-ms hi-ms out-cap)))))))))
+  ;; Decrypt one encrypted server handshake record (type 23) and push its inner HS fragment onto the piece stack.
+  (def- step-enc-hs-record ((ctx SansIoCoreCtx) (cfg SansIoCfg) (cred (? SansIoClientCred))
+                            (bag0 SlotBag) (hs HsState) (rec str) (tq i64) (lo-ms i64) (hi-ms i64) (out-cap i64))
+    -> (r/Result (pair HsState (r/Option SansIoStep)) str)
+    (let ((seq (hsstate-hs-rx-seq hs)) (fl (hsstate-frag-len hs)))
+      (match (decrypt-hs-frag bag0 seq fl rec)
+        ((r/Err e) (r/Err e))
+        ((r/Ok frag)
+         (drain-enc-hs-msgs ctx cfg cred bag0
+           (make-hsstate (hsstate-stage hs) (hsstate-kex-hybrid hs) (fx+ seq 1) (hsstate-wrapped-sec hs)
+                         (hsstate-transcript hs) (frag-piece-push (hsstate-frag-pieces hs) frag) (fx+ fl (len frag))
+                         (hsstate-alpn hs) (hsstate-cert-ders hs) (hsstate-cv-pubkey hs) (hsstate-cr-ctx hs))
+           tq lo-ms hi-ms out-cap)))))
+
+  ;; Zero-reencode fast path for encrypted HS records when dec is nil and hs-state has empty embedded frag-buf:
+  ;; partial fragments update only ctx.(rx-seq, hs-frag-pieces, hs-frag-len) in O(log N); decodes hs-state only once ready.
+  (def- step-enc-hs-fast ((ctx SansIoCoreCtx) (cfg SansIoCfg) (cred (? SansIoClientCred))
+                          (bag0 SlotBag) (cseq i64) (ps0 (list str)) (fl0 i64) (rec str)
+                          (tq i64) (lo-ms i64) (hi-ms i64) (out-cap i64))
+    -> (r/Result (pair SansIoCoreCtx (r/Option (pair HsState (r/Option SansIoStep)))) str)
+    (if (not (ctx-frags-valid-p ctx)) (r/Err "ERR_STATE")
+      (match (decrypt-hs-frag bag0 cseq fl0 rec)
+        ((r/Err e) (r/Err e))
+        ((r/Ok frag)
+         (let* ((ps1 (frag-piece-push ps0 frag)) (fl1 (fx+ fl0 (len frag))) (nseq (fx+ cseq 1)))
+           (if (fx< fl1 4) (r/Ok (cons (ctx-with-frags ctx nseq ps1 fl1) (r/None)))
+             (let ((mlen (frag-peek-mlen ps1)))
+               (cond
+                 ((fx> mlen (MAX-HS-FRAG)) (r/Err "ERR_SIZE"))
+                 ((fx< fl1 mlen) (r/Ok (cons (ctx-with-frags ctx nseq ps1 fl1) (r/None))))
+                 (t
+                  (let* ((blob (sansiocorectx-hs-state ctx)) (hs0 (decode-hs-state (sub blob 34 (len blob)))))
+                    (if (null hs0) (r/Err "ERR_STATE")
+                      (match (drain-enc-hs-msgs ctx cfg cred bag0
+                               (make-hsstate (hsstate-stage hs0) (hsstate-kex-hybrid hs0) nseq (hsstate-wrapped-sec hs0)
+                                             (hsstate-transcript hs0) ps1 fl1 (hsstate-alpn hs0)
+                                             (hsstate-cert-ders hs0) (hsstate-cv-pubkey hs0) (hsstate-cr-ctx hs0))
+                               tq lo-ms hi-ms out-cap)
+                        ((r/Err e) (r/Err e))
+                        ((r/Ok pr) (r/Ok (cons ctx (r/Some pr))))))))))))))))
 
   ;; True iff rec is the 6-byte RFC 8446 Section D.4 middlebox ChangeCipherSpec dummy record.
   (def- ccs-record-p ((rec str)) -> bool
-    (and (fx= (len rec) 6) (fx= (byte rec 0) 20) (fx= (byte rec 1) 3)
-         (fx= (byte rec 2) 3) (fx= (byte rec 3) 0) (fx= (byte rec 4) 1) (fx= (byte rec 5) 1)))
+    (and (fx= (len rec) 6) (fx= (byte rec 0) 20) (fx= (byte rec 1) 3) (fx= (byte rec 2) 3)
+         (fx= (byte rec 3) 0) (fx= (byte rec 4) 1) (fx= (byte rec 5) 1)))
 
-  ;; Loop over one or more concatenated 5-byte-framed handshake records; after HRR emits ClientHello2,
-  ;; only trailing middlebox CCS records are tolerated (any other trailing record fails closed).
+  ;; Finalize a terminal SansIoStep returned by drain-enc-hs-msgs, rejecting trailing bytes on Done/Ok fail-closed.
+  (def- finish-enc-step ((step SansIoStep) (ctx SansIoCoreCtx) (dec (? (pair SlotBag HsState)))
+                         (bag0 SlotBag) (hs0 (? HsState)) (cid i64) (end i64) (n i64) (out-acc str)) -> SansIoStep
+    (match step
+      ((SansStepDone ctx-rdy cfin pinfo)
+       (if (and (fx= end n) (fx= (len out-acc) 0)) (SansStepDone ctx-rdy cfin pinfo) (fail-step ctx-rdy "ERR_NET_PROTO")))
+      ((SansStepRetry _ code) (SansStepRetry (if (or (null dec) (null hs0)) ctx (ctx-with-hs ctx bag0 hs0)) code))
+      ((SansStepFatal _ code) (fail-step ctx code))
+      ((SansStepOk ctx1 out1 _) (if (fx= end n) (SansStepOk ctx1 out1 (SansEvNone)) (fail-step ctx1 "ERR_NET_PROTO")))))
+
+  ;; Loop over one or more concatenated 5-byte-framed handshake records, retaining structured fragments across
+  ;; both batched records and single-record provider calls with zero per-record closure or hs-state re-encoding.
   (def- on-hs-records-loop ((ctx SansIoCoreCtx) (cfg SansIoCfg) (cred (? SansIoClientCred))
-                            (buf str) (off i64) (out-acc str)
+                            (buf str) (off i64) (out-acc str) (dec (? (pair SlotBag HsState)))
                             (tq i64) (lo-ms i64) (hi-ms i64) (out-cap i64)) -> SansIoStep
-    (let ((n (len buf))
-          (cid (sansiocorectx-ctx-id ctx)))
+    (let ((n (len buf)) (cid (sansiocorectx-ctx-id ctx)))
       (cond
-        ((fx= off n) (SansStepOk ctx out-acc (SansEvNone)))
-        ((fx> (fx+ off 5) n)
-         (progn (sansio-wipe-ctx-slots! ctx) (SansStepFatal cid "ERR_NET_PROTO")))
+        ((fx= off n) (SansStepOk (if (null dec) ctx (ctx-with-hs ctx (car dec) (cdr dec))) out-acc (SansEvNone)))
+        ((fx> (fx+ off 5) n) (fail-step ctx "ERR_NET_PROTO"))
         (t
-         (let* ((plen (tc/u16-be-at buf (fx+ off 3)))
-                (end (fx+ (fx+ off 5) plen)))
-           (if (or (fx> plen (MAX-CIPHERTEXT)) (fx> end n))
-             (progn (sansio-wipe-ctx-slots! ctx) (SansStepFatal cid "ERR_NET_PROTO"))
-             (let ((rec (sub buf off end)))
-               (if (and (fx> (len out-acc) 0) (not (ccs-record-p rec)))
-                 (progn (sansio-wipe-ctx-slots! ctx) (SansStepFatal cid "ERR_NET_PROTO"))
-                 (match (step-single-hs-rec ctx cfg cred rec tq lo-ms hi-ms out-cap)
-                   ((SansStepOk ctx1 out1 _)
-                    (let ((acc1 (if (fx= (len out1) 0) out-acc (cat out-acc out1))))
-                      (if (fx= end n)
-                        (SansStepOk ctx1 acc1 (SansEvNone))
-                        (on-hs-records-loop ctx1 cfg cred buf end acc1 tq lo-ms hi-ms out-cap))))
-                   ((SansStepDone ctx-rdy cfin pinfo)
-                    (if (and (fx= end n) (fx= (len out-acc) 0))
-                      (SansStepDone ctx-rdy cfin pinfo)
-                      (progn (sansio-wipe-ctx-slots! ctx-rdy) (SansStepFatal cid "ERR_NET_PROTO"))))
-                   ((SansStepRetry ctx-r code) (SansStepRetry ctx-r code))
-                   ((SansStepFatal fid code) (SansStepFatal fid code)))))))))))
+         (let* ((plen (tc/u16-be-at buf (fx+ off 3))) (end (fx+ (fx+ off 5) plen)))
+           (cond
+             ((or (fx> plen (MAX-CIPHERTEXT)) (fx> end n)) (fail-step ctx "ERR_NET_PROTO"))
+             ((or (sansiocorectx-wiped ctx) (fx> (sansiocorectx-epoch ctx) 0) (fx<= (sansiocorectx-slot-handle ctx) 0))
+              (fail-step ctx "ERR_STATE"))
+             (t
+              (let ((rec (sub buf off end)))
+                (cond
+                  ((and (fx> (len out-acc) 0) (not (ccs-record-p rec))) (fail-step ctx "ERR_NET_PROTO"))
+                  ((ccs-record-p rec)
+                   (if (and (null dec) (not (ctx-frags-valid-p ctx))) (fail-step ctx "ERR_STATE")
+                     (on-hs-records-loop ctx cfg cred buf end out-acc dec tq lo-ms hi-ms out-cap)))
+                  (t
+                   (let* ((hs-blob (sansiocorectx-hs-state ctx))
+                          (bag-f (if (null dec) (decode-slot-bag hs-blob 72) nil))
+                          (bseq (if (null bag-f) -1 (enc-hs-fast-seq hs-blob)))
+                          (cseq (sansiocorectx-rx-seq ctx)))
+                     (if (and (null dec) (not (null bag-f)) (fx>= bseq 0) (fx>= cseq bseq))
+                       (match (step-enc-hs-fast ctx cfg cred bag-f cseq (sansiocorectx-hs-frag-pieces ctx)
+                                                (sansiocorectx-hs-frag-len ctx) rec tq lo-ms hi-ms out-cap)
+                         ((r/Err e) (progn (wipe-slot-bag! bag-f) (fail-step ctx e)))
+                         ((r/Ok fr)
+                          (match (cdr fr)
+                            ((r/None)
+                             (on-hs-records-loop (car fr) cfg cred buf end out-acc nil tq lo-ms hi-ms out-cap))
+                            ((r/Some pr)
+                             (match (cdr pr)
+                               ((r/None)
+                                (on-hs-records-loop ctx cfg cred buf end out-acc (cons bag-f (car pr)) tq lo-ms hi-ms out-cap))
+                               ((r/Some step)
+                                (finish-enc-step step ctx nil bag-f nil cid end n out-acc)))))))
+                       (let ((cur (if (null dec) (decode-ctx-hs ctx) dec)))
+                         (if (null cur) (fail-step ctx "ERR_STATE")
+                           (let ((bag0 (car cur)) (hs (cdr cur)))
+                             (if (or (fx= (hsstate-stage hs) (SANSIO-STAGE-CH-SENT))
+                                     (fx= (hsstate-stage hs) (SANSIO-STAGE-HRR-SENT)))
+                               (match (step-server-hello ctx cfg bag0 hs rec out-cap)
+                                 ((SansStepOk ctx1 out1 _)
+                                  (on-hs-records-loop ctx1 cfg cred buf end (if (fx= (len out1) 0) out-acc (cat out-acc out1))
+                                                      nil tq lo-ms hi-ms out-cap))
+                                 ((SansStepDone ctx-rdy _ _) (fail-step ctx-rdy "ERR_NET_PROTO"))
+                                 ((SansStepRetry ctx-r code) (SansStepRetry ctx-r code))
+                                 ((SansStepFatal fid code) (SansStepFatal fid code)))
+                               (match (step-enc-hs-record ctx cfg cred bag0 hs rec tq lo-ms hi-ms out-cap)
+                                 ((r/Err e) (progn (wipe-slot-bag! bag0) (fail-step ctx e)))
+                                 ((r/Ok pr)
+                                  (match (cdr pr)
+                                    ((r/None)
+                                     (on-hs-records-loop ctx cfg cred buf end out-acc (cons bag0 (car pr)) tq lo-ms hi-ms out-cap))
+                                    ((r/Some step)
+                                     (finish-enc-step step ctx dec bag0 hs cid end n out-acc)))))))))))))))))))))
 
   ;; Advance the sans-I/O TLS 1.3 handshake with optional mTLS client credential (handles HRR and CertificateRequest).
   (def sansio-on-hs-record-mtls ((ctx SansIoCoreCtx) (cfg SansIoCfg) (cred (? SansIoClientCred))
@@ -1587,7 +1685,7 @@
              (min-cap (if (null cred) 352 (fx+ 432 (len (sansioclientcred-cert-der cred))))))
         (if (and multi (fx< out-cap min-cap))
           (SansStepRetry ctx "ERR_SIZE")
-          (on-hs-records-loop ctx cfg cred rec-bytes 0 "" tq lo-ms hi-ms out-cap)))))
+          (on-hs-records-loop ctx cfg cred rec-bytes 0 "" nil tq lo-ms hi-ms out-cap)))))
 
   ;; Advance the sans-I/O TLS 1.3 handshake by one record (or a concatenated multi-record flight).
   (def sansio-on-hs-record ((ctx SansIoCoreCtx) (cfg SansIoCfg) (rec-bytes str)
@@ -1622,10 +1720,6 @@
   (def- valid-nst-p ((body str)) -> bool
     (valid-nst-loop body 0 (len body) 0))
 
-  ;; Wipe all live SecretSlots on ctx and return a terminal SansStepFatal with zero hot-path closure allocation.
-  (def- fail-step ((ctx SansIoCoreCtx) (code str)) -> SansIoStep
-    (progn (sansio-wipe-ctx-slots! ctx) (SansStepFatal (sansiocorectx-ctx-id ctx) code)))
-
   ;; Decrypt and authenticate one post-handshake ApplicationData record (type 23) via SecretSlot.
   ;; Uses cached epoch RX key/IV/AES-GCM schedule with zero-copy in-place RFC 8446 §5.4 padding strip inside
   ;; secret-slot-tls13-open; advances rx-seq (or rotates RX half on KeyUpdate); wipes on fatal error/alert.
@@ -1655,7 +1749,7 @@
                                    cid (sansiocorectx-epoch ctx) (sansiocorectx-tx-seq ctx)
                                    (fx+ (sansiocorectx-rx-seq ctx) 1)
                                    (sansiocorectx-aead-limit ctx) (sansiocorectx-suite-id ctx)
-                                   nil pair-sl "")))
+                                   nil pair-sl "" nil 0)))
                    (cond
                      ;; Inner ApplicationData (23)
                      ((fx= ict 23)
@@ -1703,7 +1797,7 @@
                                                cid (fx+ (sansiocorectx-epoch ctx) 1)
                                                (sansiocorectx-tx-seq ctx) 0
                                                (sansiocorectx-aead-limit ctx)
-                                               (sansiocorectx-suite-id ctx) nil new-pair "")))
+                                               (sansiocorectx-suite-id ctx) nil new-pair "" nil 0)))
                                  (SansStepOk ctx-ku "" (SansEvKeyUpdate req)))))))
                         ((valid-nst-p body) (SansStepOk ctx-next "" (SansEvNone)))
                         (t (fail-step ctx "ERR_NET_PROTO"))))
@@ -1711,35 +1805,24 @@
 
   ;; Seal an inner plaintext with content type ict using cached TX key/IV/AES-GCM schedule for pair-slot at tx-seq.
   (def- seal-inner-record ((ctx SansIoCoreCtx) (ict i64) (body str) (out-cap i64)) -> SansIoStep
-    (let* ((cid (sansiocorectx-ctx-id ctx))
-           (pair-sl (sansiocorectx-slot-handle ctx))
-           (need (fx+ 22 (len body))))
+    (let ((cid (sansiocorectx-ctx-id ctx)) (pair-sl (sansiocorectx-slot-handle ctx)) (need (fx+ 22 (len body))))
       (cond
-        ((or (sansiocorectx-wiped ctx) (fx<= pair-sl 0))
-         (progn (sansio-wipe-ctx-slots! ctx) (SansStepFatal cid "ERR_STATE")))
-        ((fx< (sansiocorectx-epoch ctx) 1)
-         (SansStepRetry ctx "ERR_STATE"))
+        ((or (sansiocorectx-wiped ctx) (fx<= pair-sl 0)) (fail-step ctx "ERR_STATE"))
+        ((fx< (sansiocorectx-epoch ctx) 1) (SansStepRetry ctx "ERR_STATE"))
         (t
          (let ((stag (ready-slot-stag ctx)))
            (cond
-             ((fx<= stag 0)
-              (progn (sansio-wipe-ctx-slots! ctx) (SansStepFatal cid "ERR_STATE")))
-             ((or (fx< (sansiocorectx-tx-seq ctx) 0)
-                  (fx>= (sansiocorectx-tx-seq ctx) (sansiocorectx-aead-limit ctx)))
-              (progn (sansio-wipe-ctx-slots! ctx) (SansStepFatal cid "ERR_LIMIT")))
-             ((fx> (len body) (MAX-PLAINTEXT))
-              (progn (sansio-wipe-ctx-slots! ctx) (SansStepFatal cid "ERR_SIZE")))
-             ((fx< out-cap need)
-              (SansStepRetry ctx "ERR_SIZE"))
+             ((fx<= stag 0) (fail-step ctx "ERR_STATE"))
+             ((or (fx< (sansiocorectx-tx-seq ctx) 0) (fx>= (sansiocorectx-tx-seq ctx) (sansiocorectx-aead-limit ctx)))
+              (fail-step ctx "ERR_LIMIT"))
+             ((fx> (len body) (MAX-PLAINTEXT)) (fail-step ctx "ERR_SIZE"))
+             ((fx< out-cap need) (SansStepRetry ctx "ERR_SIZE"))
              (t
               (let ((wire (secret-slot-tls13-seal stag pair-sl (sansiocorectx-tx-seq ctx) ict body)))
-                (if (not (fx= (len wire) need))
-                  (progn (sansio-wipe-ctx-slots! ctx) (SansStepFatal cid "ERR_STATE"))
-                  (let ((ctx1 (make-sansiocorectx
-                                cid (sansiocorectx-epoch ctx) (fx+ (sansiocorectx-tx-seq ctx) 1)
+                (if (not (fx= (len wire) need)) (fail-step ctx "ERR_STATE")
+                  (SansStepOk (make-sansiocorectx cid (sansiocorectx-epoch ctx) (fx+ (sansiocorectx-tx-seq ctx) 1)
                                 (sansiocorectx-rx-seq ctx) (sansiocorectx-aead-limit ctx)
-                                (sansiocorectx-suite-id ctx) nil pair-sl "")))
-                    (SansStepOk ctx1 wire (SansEvNone))))))))))))
+                                (sansiocorectx-suite-id ctx) nil pair-sl "" nil 0) wire (SansEvNone)))))))))))
 
   ;; Seal one application plaintext record (type 23) enforcing pre-Ready refusal, AEAD limits, and out-cap.
   (def sansio-seal-app ((ctx SansIoCoreCtx) (pt str) (out-cap i64)) -> SansIoStep
@@ -1747,56 +1830,41 @@
 
   ;; Seal a TLS 1.3 KeyUpdate record under the current TX key, then advance TX half of pair-slot strictly after sealing.
   (def sansio-seal-key-update ((ctx SansIoCoreCtx) (update-req bool) (out-cap i64)) -> SansIoStep
-    (let* ((cid (sansiocorectx-ctx-id ctx))
-           (pair-sl (sansiocorectx-slot-handle ctx))
-           (ku-body (hs-msg 24 (bytes-byte (if update-req 1 0)))))
+    (let ((cid (sansiocorectx-ctx-id ctx)) (pair-sl (sansiocorectx-slot-handle ctx))
+          (ku-body (hs-msg 24 (bytes-byte (if update-req 1 0)))))
       (cond
-        ((not (sansio-ctx-slots-live-p ctx))
-         (progn (sansio-wipe-ctx-slots! ctx) (SansStepFatal cid "ERR_STATE")))
+        ((not (sansio-ctx-slots-live-p ctx)) (fail-step ctx "ERR_STATE"))
         ((fx< out-cap 27) (SansStepRetry ctx "ERR_SIZE"))
         (t
          (match (seal-inner-record ctx 22 ku-body out-cap)
            ((SansStepOk _ wire _)
-            (let* ((plen (secret-slot-len pair-sl))
-                   (cipher (ready-slot-cipher (sansiocorectx-suite-id ctx) plen))
-                   (hl (tc/tls-cipher-hash-len cipher))
-                   (halg (cipher->halg cipher))
-                   (tx-sec (secret-slot-slice pair-sl 0 hl))
-                   (rx-sec (secret-slot-slice pair-sl hl hl))
+            (let* ((cipher (ready-slot-cipher (sansiocorectx-suite-id ctx) (secret-slot-len pair-sl)))
+                   (hl (tc/tls-cipher-hash-len cipher)) (halg (cipher->halg cipher))
+                   (tx-sec (secret-slot-slice pair-sl 0 hl)) (rx-sec (secret-slot-slice pair-sl hl hl))
                    (ntx-sec (if (fx> tx-sec 0)
-                              (secret-slot-hkdf-expand halg tx-sec (sansio-hkdf-label hl "traffic upd" "") hl)
-                              0))
-                   (new-pair (if (and (fx> ntx-sec 0) (fx> rx-sec 0))
-                               (secret-slot-concat ntx-sec rx-sec)
-                               0))
+                              (secret-slot-hkdf-expand halg tx-sec (sansio-hkdf-label hl "traffic upd" "") hl) 0))
+                   (new-pair (if (and (fx> ntx-sec 0) (fx> rx-sec 0)) (secret-slot-concat ntx-sec rx-sec) 0))
                    (_w (pqc/tls-slot-wipe-all! tx-sec rx-sec ntx-sec 0)))
-              (if (fx<= new-pair 0)
-                (progn (sansio-wipe-ctx-slots! ctx) (SansStepFatal cid "ERR_STATE"))
+              (if (fx<= new-pair 0) (fail-step ctx "ERR_STATE")
                 (progn
                   (secret-slot-wipe! pair-sl)
-                  (let ((ctx1 (make-sansiocorectx
-                                cid (fx+ (sansiocorectx-epoch ctx) 1) 0 (sansiocorectx-rx-seq ctx)
+                  (SansStepOk (make-sansiocorectx cid (fx+ (sansiocorectx-epoch ctx) 1) 0 (sansiocorectx-rx-seq ctx)
                                 (sansiocorectx-aead-limit ctx) (sansiocorectx-suite-id ctx)
-                                nil new-pair "")))
-                    (SansStepOk ctx1 wire (SansEvNone)))))))
+                                nil new-pair "" nil 0) wire (SansEvNone))))))
            ((SansStepRetry ctx-r code) (SansStepRetry ctx-r code))
            ((SansStepFatal fid code) (SansStepFatal fid code))
-           ((SansStepDone _ _ _) (progn (sansio-wipe-ctx-slots! ctx) (SansStepFatal cid "ERR_STATE"))))))))
+           ((SansStepDone _ _ _) (fail-step ctx "ERR_STATE")))))))
 
   ;; Seal a TLS 1.3 authenticated close_notify alert (level=1 warning, desc=0) under the current TX key.
   (def sansio-seal-close-notify ((ctx SansIoCoreCtx) (out-cap i64)) -> SansIoStep
-    (if (not (sansio-ctx-slots-live-p ctx))
-      (progn (sansio-wipe-ctx-slots! ctx)
-             (SansStepFatal (sansiocorectx-ctx-id ctx) "ERR_STATE"))
+    (if (not (sansio-ctx-slots-live-p ctx)) (fail-step ctx "ERR_STATE")
       (seal-inner-record ctx 21 (cat (bytes-byte 1) (bytes-byte 0)) out-cap)))
 
   ;; Unconditionally wipe every SecretSlot referenced by ctx and return an idempotently scrubbed ctx.
   (def sansio-scrub-ctx! ((ctx SansIoCoreCtx)) -> SansIoCoreCtx
     (let ((_w (sansio-wipe-ctx-slots! ctx)))
-      (make-sansiocorectx
-        (sansiocorectx-ctx-id ctx) (sansiocorectx-epoch ctx)
-        (sansiocorectx-tx-seq ctx) (sansiocorectx-rx-seq ctx)
-        (sansiocorectx-aead-limit ctx) (sansiocorectx-suite-id ctx) t 0 "")))
+      (make-sansiocorectx (sansiocorectx-ctx-id ctx) (sansiocorectx-epoch ctx) (sansiocorectx-tx-seq ctx)
+        (sansiocorectx-rx-seq ctx) (sansiocorectx-aead-limit ctx) (sansiocorectx-suite-id ctx) t 0 "" nil 0)))
 
   ;; ---------------------------------------------------------------------------
   ;; 8. Deterministic RFC 8446 + X25519MLKEM768 Server Flight Builder & Self-Test Fixture
@@ -1804,37 +1872,24 @@
 
   ;; Build an RFC 8446 ServerHello handshake message for (sh-rand, cipher, group, server-share).
   (def- build-server-hello-msg ((sh-rand str) (cipher i64) (grp i64) (share str)) -> str
-    (let* ((sv-ext (tls-ext 43 (cat (bytes-byte 3) (bytes-byte 4))))
-           (ks-ext (tls-ext 51 (encode-key-share-entry grp share)))
-           (exts (cat sv-ext ks-ext))
+    (let* ((exts (cat (tls-ext 43 (cat (bytes-byte 3) (bytes-byte 4))) (tls-ext 51 (encode-key-share-entry grp share))))
            ((sb !strbuf) (strbuf-new (fx+ 48 (len exts))))
-           ((sb !strbuf) (strbuf-push-byte! sb 3))
-           ((sb !strbuf) (strbuf-push-byte! sb 3))
-           ((sb !strbuf) (strbuf-push-str! sb sh-rand))
-           ((sb !strbuf) (strbuf-push-byte! sb 0))
-           ((sb !strbuf) (push-u16-be sb cipher))
-           ((sb !strbuf) (strbuf-push-byte! sb 0))
-           ((sb !strbuf) (push-u16-be sb (len exts)))
-           ((sb !strbuf) (strbuf-push-str! sb exts)))
+           ((sb !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb 3) 3))
+           ((sb !strbuf) (strbuf-push-byte! (strbuf-push-str! sb sh-rand) 0))
+           ((sb !strbuf) (strbuf-push-byte! (push-u16-be sb cipher) 0))
+           ((sb !strbuf) (strbuf-push-str! (push-u16-be sb (len exts)) exts)))
       (hs-msg 2 (strbuf-to-str sb))))
 
   ;; Build an RFC 8446 Certificate handshake message from DER cert list.
   (def- build-cert-entries-loop ((ders (list str)) (sb !strbuf)) -> str
-    (if (null ders)
-      (strbuf-to-str sb)
-      (let* ((d (car ders))
-             ((s1 !strbuf) (push-u24-be sb (len d)))
-             ((s2 !strbuf) (strbuf-push-str! s1 d))
-             ((s3 !strbuf) (push-u16-be s2 0)))
-        (build-cert-entries-loop (cdr ders) s3))))
+    (if (null ders) (strbuf-to-str sb)
+      (let* ((d (car ders)) ((s1 !strbuf) (push-u16-be (strbuf-push-str! (push-u24-be sb (len d)) d) 0)))
+        (build-cert-entries-loop (cdr ders) s1))))
 
   ;; Encode an RFC 8446 Certificate handshake message with empty context.
   (def- build-cert-msg ((ders (list str))) -> str
     (let* ((entries (build-cert-entries-loop ders (strbuf-new 256)))
-           ((sb !strbuf) (strbuf-new (fx+ 4 (len entries))))
-           ((sb !strbuf) (strbuf-push-byte! sb 0))
-           ((sb !strbuf) (push-u24-be sb (len entries)))
-           ((sb !strbuf) (strbuf-push-str! sb entries)))
+           ((sb !strbuf) (strbuf-push-str! (push-u24-be (strbuf-push-byte! (strbuf-new (fx+ 4 (len entries))) 0) (len entries)) entries)))
       (hs-msg 11 (strbuf-to-str sb))))
 
   ;; Parse ClientHello record header & first key_share entry with full bounds checks.
@@ -1842,33 +1897,21 @@
     (if (or (fx< (len ch-rec) 50) (not (fx= (byte ch-rec 0) 22))
             (not (fx= (fx+ 5 (tc/u16-be-at ch-rec 3)) (len ch-rec))))
       (r/Err "ERR_NET_PROTO")
-      (let* ((ch-msg (sub ch-rec 5 (len ch-rec)))
-             (clen (len ch-msg)))
-        (if (or (fx< clen 42) (not (fx= (byte ch-msg 0) 1))
-                (not (fx= (fx+ 4 (tc/u24-be-at ch-msg 1)) clen)))
+      (let* ((ch-msg (sub ch-rec 5 (len ch-rec))) (clen (len ch-msg)))
+        (if (or (fx< clen 42) (not (fx= (byte ch-msg 0) 1)) (not (fx= (fx+ 4 (tc/u24-be-at ch-msg 1)) clen)))
           (r/Err "ERR_NET_PROTO")
-          (let* ((sid-len (byte ch-msg 38))
-                 (cs-off (fx+ 39 sid-len)))
-            (if (fx> (fx+ cs-off 2) clen)
-              (r/Err "ERR_NET_PROTO")
-              (let* ((cs-len (tc/u16-be-at ch-msg cs-off))
-                     (comp-off (fx+ (fx+ cs-off 2) cs-len)))
-                (if (fx> (fx+ comp-off 1) clen)
-                  (r/Err "ERR_NET_PROTO")
-                  (let* ((comp-len (byte ch-msg comp-off))
-                         (ext-off (fx+ (fx+ comp-off 1) comp-len)))
-                    (if (fx> ext-off clen)
-                      (r/Err "ERR_NET_PROTO")
+          (let ((cs-off (fx+ 39 (byte ch-msg 38))))
+            (if (fx> (fx+ cs-off 2) clen) (r/Err "ERR_NET_PROTO")
+              (let ((comp-off (fx+ (fx+ cs-off 2) (tc/u16-be-at ch-msg cs-off))))
+                (if (fx> (fx+ comp-off 1) clen) (r/Err "ERR_NET_PROTO")
+                  (let ((ext-off (fx+ (fx+ comp-off 1) (byte ch-msg comp-off))))
+                    (if (fx> ext-off clen) (r/Err "ERR_NET_PROTO")
                       (let ((exts (parse-exts-exact ch-msg ext-off)))
-                        (if (or (null exts) (not (has exts 51)))
-                          (r/Err "ERR_NET_PROTO")
+                        (if (or (null exts) (not (has exts 51))) (r/Err "ERR_NET_PROTO")
                           (let ((ks (get exts 51)))
-                            (if (fx< (len ks) 6)
-                              (r/Err "ERR_NET_PROTO")
-                              (let ((grp (tc/u16-be-at ks 2))
-                                    (klen (tc/u16-be-at ks 4)))
-                                (if (or (fx<= klen 0) (fx> (fx+ 6 klen) (len ks)))
-                                  (r/Err "ERR_NET_PROTO")
+                            (if (fx< (len ks) 6) (r/Err "ERR_NET_PROTO")
+                              (let ((grp (tc/u16-be-at ks 2)) (klen (tc/u16-be-at ks 4)))
+                                (if (or (fx<= klen 0) (fx> (fx+ 6 klen) (len ks))) (r/Err "ERR_NET_PROTO")
                                   (r/Ok (vec ch-msg grp (sub ks 6 (fx+ 6 klen))))))))))))))))))))
 
   ;; Build a complete RFC 8446 + X25519MLKEM768 server flight (ServerHello rec || Encrypted EE+Cert+CV+Fin rec)
@@ -1881,73 +1924,54 @@
       (match (extract-ch-first-kex ch-rec)
         ((r/Err e) (r/Err e))
         ((r/Ok parsed)
-         (let* ((ch-msg (at parsed 0))
-                (grp (at parsed 1))
-                (c-share (at parsed 2))
+         (let* ((ch-msg (at parsed 0)) (grp (at parsed 1)) (c-share (at parsed 2))
                 (sh-rand (tc/hkdf-expand-label-h 32 srv-seed32 "srv sh rand" "" 32))
                 (sx-sk (tc/hkdf-expand-label-h 32 srv-seed32 "srv x25519 sk" "" 32))
                 (ml-m (tc/hkdf-expand-label-h 32 srv-seed32 "srv mlkem m" "" 32))
                 (kex-r (if (fx= grp (GRP-X25519-MLKEM768))
                          (match (kem/x25519-mlkem768-server-encaps c-share ml-m sx-sk)
-                           ((r/Err e) (r/Err e))
-                           ((r/Ok enc) (r/Ok (cons (kem/kemenc-ct enc) (kem/kemenc-ss enc)))))
+                           ((r/Err e) (r/Err e)) ((r/Ok enc) (r/Ok (cons (kem/kemenc-ct enc) (kem/kemenc-ss enc)))))
                          (match (c/x25519-base sx-sk)
                            ((r/Err e) (r/Err e))
-                           ((r/Ok spub)
-                            (match (c/x25519 sx-sk c-share)
-                              ((r/Err e) (r/Err e))
-                              ((r/Ok sh) (r/Ok (cons spub sh)))))))))
+                           ((r/Ok spub) (match (c/x25519 sx-sk c-share) ((r/Err e) (r/Err e)) ((r/Ok sh) (r/Ok (cons spub sh)))))))))
            (match kex-r
              ((r/Err _) (r/Err "ERR_STATE"))
              ((r/Ok kpr)
-              (let* ((s-share (car kpr))
-                     (shared (cdr kpr))
+              (let* ((s-share (car kpr)) (shared (cdr kpr))
                      (sh-msg (build-server-hello-msg sh-rand cipher grp s-share))
-                     (hl (tc/tls-cipher-hash-len cipher))
-                     (z (tc/zero-bytes hl))
-                     (empty-h (tc/tls-hash hl ""))
+                     (hl (tc/tls-cipher-hash-len cipher)) (z (tc/zero-bytes hl)) (empty-h (tc/tls-hash hl ""))
                      (early (tc/hkdf-extract-h hl z z))
                      (d-early (tc/hkdf-expand-label-h hl early "derived" empty-h hl))
                      (hs-sec (tc/hkdf-extract-h hl d-early shared))
-                     (tr-sh (cat ch-msg sh-msg))
-                     (th-sh (tc/tls-hash hl tr-sh))
+                     (tr-sh (cat ch-msg sh-msg)) (th-sh (tc/tls-hash hl tr-sh))
                      (s-hs (tc/hkdf-expand-label-h hl hs-sec "s hs traffic" th-sh hl))
-                     (d-hs (tc/hkdf-expand-label-h hl hs-sec "derived" empty-h hl))
-                     (master (tc/hkdf-extract-h hl d-hs z))
+                     (master (tc/hkdf-extract-h hl (tc/hkdf-expand-label-h hl hs-sec "derived" empty-h hl) z))
                      (ee-exts (build-alpn-ext alpn))
                      (ee-msg (hs-msg 8 (cat (tc/bytes-u16-be (len ee-exts)) ee-exts)))
                      (cert-msg (build-cert-msg cert-ders))
-                     (tr-cert (cat tr-sh (cat ee-msg cert-msg)))
-                     (th-cert (tc/tls-hash hl tr-cert))
+                     (tr-cert (cat tr-sh (cat ee-msg cert-msg))) (th-cert (tc/tls-hash hl tr-cert))
                      (cv-input (cat "                                                                "
                                     (cat "TLS 1.3, server CertificateVerify" (cat (bytes-byte 0) th-cert)))))
                 (match (c/ed25519-sign ed25519-seed32 cv-input)
                   ((r/Err _) (r/Err "ERR_STATE"))
                   ((r/Ok cv-sig)
-                   (let* ((cv-msg (hs-msg 15 (cat (tc/bytes-u16-be 2055)
-                                                  (cat (tc/bytes-u16-be (len cv-sig)) cv-sig))))
-                          (tr-cv (cat tr-cert cv-msg))
-                          (th-cv (tc/tls-hash hl tr-cv))
+                   (let* ((cv-msg (hs-msg 15 (cat (tc/bytes-u16-be 2055) (cat (tc/bytes-u16-be (len cv-sig)) cv-sig))))
+                          (tr-cv (cat tr-cert cv-msg)) (th-cv (tc/tls-hash hl tr-cv))
                           (sfk (tc/hkdf-expand-label-h hl s-hs "finished" "" hl))
                           (sfin-msg (hs-msg 20 (tc/tls-hmac hl sfk th-cv)))
-                          (tr-sf (cat tr-cv sfin-msg))
-                          (th-sf (tc/tls-hash hl tr-sf))
+                          (th-sf (tc/tls-hash hl (cat tr-cv sfin-msg)))
                           (s-ap (tc/hkdf-expand-label-h hl master "s ap traffic" th-sf hl))
                           (c-ap (tc/hkdf-expand-label-h hl master "c ap traffic" th-sf hl))
                           (inner (cat ee-msg (cat cert-msg (cat cv-msg (cat sfin-msg (bytes-byte 22))))))
                           (skey-sl (pqc/tls-slot-from-key (tc/tls-traffic-key cipher s-hs)))
                           (siv (tc/tls-traffic-iv cipher s-hs))
-                          (aad (cat (bytes-byte 23) (cat (bytes-byte 3) (cat (bytes-byte 3)
-                                                         (tc/bytes-u16-be (fx+ (len inner) 16)))))))
+                          (aad (cat (bytes-byte 23) (cat (bytes-byte 3) (cat (bytes-byte 3) (tc/bytes-u16-be (fx+ (len inner) 16)))))))
                      (if (or (fx<= skey-sl 0) (not (fx= (len siv) 12)))
                        (progn (if (fx> skey-sl 0) (secret-slot-wipe! skey-sl) nil) (r/Err "ERR_STATE"))
                        (let* ((ct (pqc/tls-slot-seal cipher skey-sl (sansio-tls-nonce siv 0) aad inner))
                               (_w (secret-slot-wipe! skey-sl)))
-                         (if (not (fx= (len ct) (fx+ (len inner) 16)))
-                           (r/Err "ERR_STATE")
-                           (let* ((sh-rec (sansio-build-record 22 3 sh-msg))
-                                  (flight (cat sh-rec (cat aad ct))))
-                             (r/Ok (cons flight (cons s-ap c-ap))))))))))))))))))
+                         (if (not (fx= (len ct) (fx+ (len inner) 16))) (r/Err "ERR_STATE")
+                           (r/Ok (cons (cat (sansio-build-record 22 3 sh-msg) (cat aad ct)) (cons s-ap c-ap)))))))))))))))))
 
   ;; Build the deterministic RFC 8446 + X25519MLKEM768 boot self-test fixture matching
   ;; os_net_tls_native/tls-sans-io-port-self-test-p (sni="selftest.lan", alpn="http/1.1", seed32).
@@ -1957,28 +1981,17 @@
            (srv-kex-seed (cat "SelftestKexSeed!" "9876543210fedcba"))
            (cli-seed32 (cat "0123456789abcdef" "fedcba9876543210"))
            (ed-pub (match (c/ed25519-public-key srv-ed-seed) ((r/Ok p) p) ((r/Err _) "")))
-           (spec (x509/make-certbuildspec
-                   1
-                   (list (cons "CN" "selftest.lan"))
-                   (list (cons "CN" "selftest.lan"))
-                   1700000000 1700000500
-                   nil nil 0 (xext/ku-digital-signature)
-                   (list (xext/oid-eku-server-auth))
-                   (list "selftest.lan") nil nil nil nil nil nil nil))
-           (cert-der (match (x509/x509-build-self-signed spec (x509/PrivEd25519 srv-ed-seed ed-pub))
-                       ((r/Ok d) d)
-                       ((r/Err _) "")))
-           (pin32 (match (sansio-x509-pubkey-pin (xext/PkEd25519 ed-pub))
-                    ((r/Ok p) p)
-                    ((r/Err _) "")))
+           (spec (x509/make-certbuildspec 1 (list (cons "CN" "selftest.lan")) (list (cons "CN" "selftest.lan"))
+                   1700000000 1700000500 nil nil 0 (xext/ku-digital-signature)
+                   (list (xext/oid-eku-server-auth)) (list "selftest.lan") nil nil nil nil nil nil nil))
+           (cert-der (match (x509/x509-build-self-signed spec (x509/PrivEd25519 srv-ed-seed ed-pub)) ((r/Ok d) d) ((r/Err _) "")))
+           (pin32 (match (sansio-x509-pubkey-pin (xext/PkEd25519 ed-pub)) ((r/Ok p) p) ((r/Err _) "")))
            (cfg (make-sansiocfg 3 1 "selftest.lan" "http/1.1" nil (list pin32) 100)))
       (match (sansio-init-ch cfg cli-seed32 4096)
         ((r/Err _) (cons "" ""))
         ((r/Ok init-pr)
-         (let* ((ctx0 (car init-pr))
-                (ch-rec (cdr init-pr))
-                (_w (sansio-scrub-ctx! ctx0)))
-           (match (sansio-build-server-flight
-                    ch-rec (SANSIO-CS-AES128-GCM) "http/1.1" (list cert-der) srv-ed-seed srv-kex-seed)
+         (let ((_w (sansio-scrub-ctx! (car init-pr))))
+           (match (sansio-build-server-flight (cdr init-pr) (SANSIO-CS-AES128-GCM) "http/1.1"
+                    (list cert-der) srv-ed-seed srv-kex-seed)
              ((r/Err _) (cons "" ""))
              ((r/Ok tup) (cons pin32 (car tup))))))))))

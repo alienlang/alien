@@ -106,13 +106,16 @@
   ;; Mask a fixnum to the low 32 bits.
   (def u32 ((x i64)) -> i64 (fxand x 4294967295))
 
-  ;; Build n zero bytes eight at a time; private so its recursion skips the exported entry checks.
-  (def- zero-bytes-run ((n i64)) -> str
-    (if (fx<= n 8) (sub (bytes-u64 0) 0 n)
-      (cat (bytes-u64 0) (zero-bytes-run (fx- n 8)))))
+  ;; Fill n zero bytes into an exact-sized affine strbuf (CT-clean, zero bytes-u64 or sub calls).
+  (def- zero-bytes-loop ((n i64) (sb !strbuf)) -> str
+    (cond
+      ((fx<= n 0) (strbuf-to-str sb))
+      ((fx>= n 4) (zero-bytes-loop (fx- n 4) (strbuf-push-u32! sb 0)))
+      (t (zero-bytes-loop (fx- n 1) (strbuf-push-byte! sb 0)))))
 
-  ;; Build the few zero padding bytes needed by HKDF, SHA-512 and AEAD.
-  (def zero-bytes ((n i64)) -> str (zero-bytes-run n))
+  ;; Build the zero padding bytes needed by HKDF, SHA-512 and AEAD.
+  (def zero-bytes ((n i64)) -> str
+    (if (fx<= n 0) "" (zero-bytes-loop n (strbuf-new n))))
 
   ;; ============================================================
   ;; 3. TLS 1.3 AEAD suite parameters
@@ -166,16 +169,29 @@
   (def hkdf-extract-impl ((salt str) (ikm str)) -> str
     (hmac-sha256 salt ikm))
 
-  ;; Derive HKDF blocks with a one-byte counter that terminates before it can wrap.
-  (def- hkdf-expand-loop ((hl i64) (prk str) (info str) (n i64) (i i64) (prev str) (acc str)) -> str
-    (if (fx>= (len acc) n) (sub acc 0 n)
-      (let ((block (tls-hmac hl prk (cat prev info (bytes-byte i)))))
-        (hkdf-expand-loop hl prk info n (fx+ i 1) block (cat acc block)))))
+  ;; Derive HKDF blocks with a one-byte counter into an exact-sized affine strbuf (zero 1-byte sub interning).
+  (def- hkdf-expand-loop ((hl i64) (bsz i64) (prk str) (info str) (n i64) (done i64) (i i64) (prev str) (sb !strbuf)) -> str
+    (if (fx>= done n)
+      (strbuf-to-str sb)
+      (let* (((mb !strbuf) (strbuf-new (fx+ (fx+ (len prev) (len info)) 1)))
+             ((mb !strbuf) (strbuf-push-str! mb prev))
+             ((mb !strbuf) (strbuf-push-str! mb info))
+             ((mb !strbuf) (strbuf-push-byte! mb i))
+             (block (tls-hmac hl prk (strbuf-to-str mb)))
+             (rem (fx- n done)))
+        (if (fx>= rem bsz)
+          (let (((sb1 !strbuf) (strbuf-push-str! sb block)))
+            (hkdf-expand-loop hl bsz prk info n (fx+ done bsz) (fx+ i 1) block sb1))
+          (let (((sb1 !strbuf) (strbuf-push-slice! sb block 0 rem)))
+            (strbuf-to-str sb1))))))
 
-  ;; Expand up to 255 hash blocks as required by RFC 5869.
+  ;; Expand up to 255 hash blocks as required by RFC 5869 (SHA-256 hl=32 or SHA-384 hl=48).
   (def- hkdf-expand-h ((hl i64) (prk str) (info str) (length i64)) -> str
-    (if (or (< length 0) (> length (fx* 255 hl))) (error "Invalid HKDF output length")
-      (hkdf-expand-loop hl prk info length 1 "" "")))
+    (cond
+      ((not (or (fx= hl 32) (fx= hl 48))) (error "Invalid HKDF hash length"))
+      ((or (fx< length 0) (fx> length (fx* 255 hl)))
+       (error "Invalid HKDF output length"))
+      (t (hkdf-expand-loop hl hl prk info length 0 1 "" (strbuf-new length)))))
 
   ;; Expand up to 255 SHA-256 blocks as required by RFC 5869.
   (def hkdf-expand-impl ((prk str) (info str) (length i64)) -> str
@@ -183,11 +199,18 @@
 
   ;; Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding, with the hl-byte hash.
   (def hkdf-expand-label-h ((hl i64) (secret str) (label str) (context str) (length i64)) -> str
-    (let ((tls-label (cat "tls13 " label)))
-      (if (or (equal label "") (fx> (len tls-label) 255) (fx> (len context) 255)
-              (< length 0) (> length (fx* 255 hl))) (error "Invalid TLS HKDF label or length")
-        (hkdf-expand-h hl secret (cat (bytes-u16-be length) (bytes-byte (len tls-label))
-                                   tls-label (bytes-byte (len context)) context) length))))
+    (if (not (or (fx= hl 32) (fx= hl 48))) (error "Invalid HKDF hash length")
+      (let ((tls-label (cat "tls13 " label)))
+        (if (or (equal label "") (fx> (len tls-label) 255) (fx> (len context) 255)
+                (fx< length 0) (fx> length (fx* 255 hl))) (error "Invalid TLS HKDF label or length")
+          (let* (((ib !strbuf) (strbuf-new (fx+ 4 (fx+ (len tls-label) (len context)))))
+                 ((ib !strbuf) (strbuf-push-byte! ib (fxand (fxshr length 8) 255)))
+                 ((ib !strbuf) (strbuf-push-byte! ib (fxand length 255)))
+                 ((ib !strbuf) (strbuf-push-byte! ib (len tls-label)))
+                 ((ib !strbuf) (strbuf-push-str! ib tls-label))
+                 ((ib !strbuf) (strbuf-push-byte! ib (len context)))
+                 ((ib !strbuf) (strbuf-push-str! ib context)))
+            (hkdf-expand-h hl secret (strbuf-to-str ib) length))))))
 
   ;; Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding (SHA-256).
   (def hkdf-expand-label-impl ((secret str) (label str) (context str) (length i64)) -> str

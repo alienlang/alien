@@ -232,19 +232,26 @@ pub mod acr_tls_crypto {
         (x & 4294967295)
     }
 
-    /// Build n zero bytes eight at a time; private so its recursion skips the exported entry checks.
+    /// Fill n zero bytes into an exact-sized affine strbuf (CT-clean, zero bytes-u64 or sub calls).
     // local
-    fn zero_bytes_run(n: i64) -> String {
-        if (n <= 8) {
-            (&bytes_u64(0)[0..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    // !unique: sb: !strbuf
+    fn zero_bytes_loop(n: i64, sb: Strbuf) -> String {
+        if (n <= 0) {
+            strbuf_to_str(sb)
+        } else if (n >= 4) {
+            zero_bytes_loop(al_wrap((n - 4)), strbuf_push_u32_bang(sb, 0))
         } else {
-            concat(bytes_u64(0), zero_bytes_run(al_wrap((n - 8))))
+            zero_bytes_loop(al_wrap((n - 1)), strbuf_push_byte_bang(sb, 0))
         }
     }
 
-    /// Build the few zero padding bytes needed by HKDF, SHA-512 and AEAD.
+    /// Build the zero padding bytes needed by HKDF, SHA-512 and AEAD.
     pub fn zero_bytes(n: i64) -> String {
-        zero_bytes_run(n)
+        if (n <= 0) {
+            ""
+        } else {
+            zero_bytes_loop(n, strbuf_new(n))
+        }
     }
 
     /// AEAD key length of a supported TLS 1.3 suite: 16 for TLS_AES_128_GCM_SHA256 (0x1301), else 32
@@ -327,24 +334,38 @@ pub mod acr_tls_crypto {
         hmac_sha256(salt, ikm)
     }
 
-    /// Derive HKDF blocks with a one-byte counter that terminates before it can wrap.
+    /// Derive HKDF blocks with a one-byte counter into an exact-sized affine strbuf (zero 1-byte sub interning).
     // local
-    fn hkdf_expand_loop(hl: i64, prk: String, info: String, n: i64, i: i64, prev: String, acc: String) -> String {
-        if (acc.len() >= n) {
-            (&acc[0..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    // !unique: sb: !strbuf
+    fn hkdf_expand_loop(hl: i64, bsz: i64, prk: String, info: String, n: i64, done: i64, i: i64, prev: String, sb: Strbuf) -> String {
+        if (done >= n) {
+            strbuf_to_str(sb)
         } else {
-            let block = tls_hmac(hl, prk, concat(prev, info, bytes_byte(i)));
-            hkdf_expand_loop(hl, prk, info, n, al_wrap((i + 1)), block, concat(acc, block))
+            let mb: Strbuf = strbuf_new(al_wrap((al_wrap((prev.len() + info.len())) + 1))); // !unique
+            let mb_2: Strbuf = strbuf_push_str_bang(mb, prev); // !unique
+            let mb_3: Strbuf = strbuf_push_str_bang(mb_2, info); // !unique
+            let mb_4: Strbuf = strbuf_push_byte_bang(mb_3, i); // !unique
+            let block = tls_hmac(hl, prk, strbuf_to_str(mb_4));
+            let rem = al_wrap((n - done));
+            if (rem >= bsz) {
+                let sb1: Strbuf = strbuf_push_str_bang(sb, block); // !unique
+                hkdf_expand_loop(hl, bsz, prk, info, n, al_wrap((done + bsz)), al_wrap((i + 1)), block, sb1)
+            } else {
+                let sb1: Strbuf = strbuf_push_slice_bang(sb, block, 0, rem); // !unique
+                strbuf_to_str(sb1)
+            }
         }
     }
 
-    /// Expand up to 255 hash blocks as required by RFC 5869.
+    /// Expand up to 255 hash blocks as required by RFC 5869 (SHA-256 hl=32 or SHA-384 hl=48).
     // local
     fn hkdf_expand_h(hl: i64, prk: String, info: String, length: i64) -> String {
-        if ((length < 0) || (length > al_wrap((255 * hl)))) {
+        if (!((hl == 32) || (hl == 48))) {
+            panic!("{}", "Invalid HKDF hash length");
+        } else if ((length < 0) || (length > al_wrap((255 * hl)))) {
             panic!("{}", "Invalid HKDF output length");
         } else {
-            hkdf_expand_loop(hl, prk, info, length, 1, "", "")
+            hkdf_expand_loop(hl, hl, prk, info, length, 0, 1, "", strbuf_new(length))
         }
     }
 
@@ -355,15 +376,26 @@ pub mod acr_tls_crypto {
 
     /// Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding, with the hl-byte hash.
     pub fn hkdf_expand_label_h(hl: i64, secret: String, label: String, context: String, length: i64) -> String {
-        let tls_label = concat("tls13 ", label);
-        if ((label == "") ||
-            (tls_label.len() > 255) ||
-            (context.len() > 255) ||
-            (length < 0) ||
-            (length > al_wrap((255 * hl)))) {
-            panic!("{}", "Invalid TLS HKDF label or length");
+        if (!((hl == 32) || (hl == 48))) {
+            panic!("{}", "Invalid HKDF hash length");
         } else {
-            hkdf_expand_h(hl, secret, concat(bytes_u16_be(length), bytes_byte(tls_label.len()), tls_label, bytes_byte(context.len()), context), length)
+            let tls_label = concat("tls13 ", label);
+            if ((label == "") ||
+                (tls_label.len() > 255) ||
+                (context.len() > 255) ||
+                (length < 0) ||
+                (length > al_wrap((255 * hl)))) {
+                panic!("{}", "Invalid TLS HKDF label or length");
+            } else {
+                let ib: Strbuf = strbuf_new(al_wrap((4 + al_wrap((tls_label.len() + context.len()))))); // !unique
+                let ib_2: Strbuf = strbuf_push_byte_bang(ib, ((length >> 8) & 255)); // !unique
+                let ib_3: Strbuf = strbuf_push_byte_bang(ib_2, (length & 255)); // !unique
+                let ib_4: Strbuf = strbuf_push_byte_bang(ib_3, tls_label.len()); // !unique
+                let ib_5: Strbuf = strbuf_push_str_bang(ib_4, tls_label); // !unique
+                let ib_6: Strbuf = strbuf_push_byte_bang(ib_5, context.len()); // !unique
+                let ib_7: Strbuf = strbuf_push_str_bang(ib_6, context); // !unique
+                hkdf_expand_h(hl, secret, strbuf_to_str(ib_7), length)
+            }
         }
     }
 
