@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 78 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 80 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_macho_pack_ver/3, xa_macho_align_up/2, xa_macho_platform_id/1, xa_macho_default_minos/1, xa_macho_sec_ord/2, xa_macho_sec_base/2, xa_macho_push_u32/2, xa_macho_push_u64/2, xa_macho_push_str_loop/4, xa_macho_push_fixed_str/3, xa_macho_vec_to_list_loop/4, xa_macho_join_done/1, xa_macho_blist_str_loop/4, xa_macho_bytes_str/1, xa_macho_zeros_str/1, xa_macho_u64_str/1, xa_macho_dedup_strs_loop/3, xa_macho_merge_strs/3, xa_macho_merge_str_runs/2, xa_macho_wrap_runs/2, xa_macho_sort_str_runs/1, xa_macho_sort_dedup_strs/1, xa_macho_merge_relocs/3, xa_macho_merge_reloc_runs/2, xa_macho_sort_reloc_runs/1, xa_macho_relocs_desc_p/2, xa_macho_take_eq_relocs/3, xa_macho_reloc_runs_loop/4, xa_macho_sort_relocs_desc/1, xa_macho_merge_ints_asc/3, xa_macho_merge_int_runs/2, xa_macho_sort_int_runs/1, xa_macho_sort_ints_asc/1, xa_macho_merge_spans_asc/3, xa_macho_merge_span_runs/2, xa_macho_sort_span_runs/1, xa_macho_sort_spans_asc/1, xa_macho_u32_at/2, xa_macho_sext/3, xa_macho_a64_term_p/1, xa_macho_i64v_has_loop/4, xa_macho_i64v_has_p/2, xa_macho_i64v_floor_loop/5, xa_macho_i64v_floor/2, xa_macho_collect_trel_offs/2, xa_macho_adv_ints/2, xa_macho_collect_text_cands/3, xa_macho_add_span/5, xa_macho_scan_word_span/7, xa_macho_scan_spans/10, xa_macho_adv_spans/3, xa_macho_sweep_roots/4, xa_macho_dec_root_idx/3, xa_macho_drain_trels_ge/7, xa_macho_stream_b26_back/16, xa_macho_has_unaligned_text_p/1, xa_macho_analyze_text/5, xa_macho_pos_key/2, xa_macho_scan_sym_defs/6, xa_macho_atom_root_p/4, xa_macho_add_anchors/10, xa_macho_sec_size/2, xa_macho_build_locals/12, xa_macho_build_globals/11, xa_macho_build_exts/5, xa_macho_reloc_word1/5, xa_macho_chk_addend24/2, xa_macho_resolve_target/5, xa_macho_encode_trelocs/6, xa_macho_encode_drelocs/7, xa_macho_build_strtab/4, xa_macho_push_sect64/10, xa_macho_relocs_str_loop/4, xa_macho_nlists_str_loop/4, xa_macho_build_header/25, xa_obj_macho_emit/1]).
+-export([xa_macho_pack_ver/3, xa_macho_align_up/2, xa_macho_platform_id/1, xa_macho_default_minos/1, xa_macho_sec_ord/2, xa_macho_sec_base/2, xa_macho_push_u32/2, xa_macho_push_u64/2, xa_macho_push_str_loop/4, xa_macho_push_fixed_str/3, xa_macho_vec_to_list_loop/4, xa_macho_join_done/1, xa_macho_blist_str_loop/4, xa_macho_bytes_str/1, xa_macho_zeros_str/1, xa_macho_u64_str/1, xa_macho_dedup_strs_loop/3, xa_macho_merge_strs/3, xa_macho_merge_str_runs/2, xa_macho_wrap_runs/2, xa_macho_sort_str_runs/1, xa_macho_sort_dedup_strs/1, xa_macho_merge_relocs/3, xa_macho_merge_reloc_runs/2, xa_macho_sort_reloc_runs/1, xa_macho_relocs_desc_p/2, xa_macho_take_eq_relocs/3, xa_macho_reloc_runs_loop/4, xa_macho_sort_relocs_desc/1, xa_macho_merge_ints_asc/3, xa_macho_merge_int_runs/2, xa_macho_sort_int_runs/1, xa_macho_sort_ints_asc/1, xa_macho_merge_spans_asc/3, xa_macho_merge_span_runs/2, xa_macho_sort_span_runs/1, xa_macho_sort_spans_asc/1, xa_macho_u32_at/2, xa_macho_sext/3, xa_macho_a64_term_p/1, xa_macho_i64v_has_loop/4, xa_macho_i64v_has_p/2, xa_macho_i64v_floor_loop/5, xa_macho_i64v_floor/2, xa_macho_collect_trel_offs/2, xa_macho_adv_ints/2, xa_macho_collect_text_cands/3, xa_macho_add_span/5, xa_macho_scan_word_span/7, xa_macho_all_nops_p/3, xa_macho_scan_spans/11, xa_macho_adv_spans/3, xa_macho_sweep_roots/4, xa_macho_dec_root_idx/3, xa_macho_drain_trels_ge/7, xa_macho_stream_b26_back/16, xa_macho_has_unaligned_text_p/1, xa_macho_analyze_text_ex/6, xa_macho_analyze_text/5, xa_macho_pos_key/2, xa_macho_scan_sym_defs/6, xa_macho_atom_root_p/4, xa_macho_add_anchors/10, xa_macho_sec_size/2, xa_macho_build_locals/12, xa_macho_build_globals/11, xa_macho_build_exts/5, xa_macho_reloc_word1/5, xa_macho_chk_addend24/2, xa_macho_resolve_target/5, xa_macho_encode_trelocs/6, xa_macho_encode_drelocs/7, xa_macho_build_strtab/4, xa_macho_push_sect64/10, xa_macho_relocs_str_loop/4, xa_macho_nlists_str_loop/4, xa_macho_build_header/25, xa_obj_macho_emit/1]).
 
 %% Pack a major.minor.patch Apple version tuple into LC_BUILD_VERSION u32 format.
 xa_macho_pack_ver(Major, Minor, Patch) ->
@@ -567,13 +567,58 @@ xa_macho_scan_word_span(W, Pos, End, CurStart, CurNext, CandsVec, Spans) ->
         end
     end.
 
+%% True when every 4-byte word in `[lo, hi)` of `s` is an AArch64 `NOP` (`0xD503201F`).
+% -spec xa_macho_all_nops_p(any(), integer(), integer()) -> boolean().
+xa_macho_all_nops_p(S, Lo, Hi) ->
+    case (Lo >= Hi) of
+        true -> true;
+        false -> case (xa_macho_u32_at(S, Lo) =:= 3573751839) of
+            true -> xa_macho_all_nops_p(S, al_wrap((Lo + 4)), Hi);
+            false -> nil
+        end
+    end.
+
 %% Scan __TEXT,__text in Pass 1 to collect fall-through and cross-candidate non-relocatable merge spans.
-xa_macho_scan_spans(S, Pos, End, RemCands, CurStart, CurNext, RemTrels, CandsVec, PrevW, Spans) ->
+%% Optional `pad-ends` (`{entry_off -> pad_bytes}`) carries compiler-proven dead `(align16-pad)` spans, re-checked
+%% against `cur-start`, a preceding terminator word, and exact `NOP` bytes before suppressing a fall-through edge.
+xa_macho_scan_spans(S, Pos, End, RemCands, CurStart, CurNext, RemTrels, CandsVec, PadEnds, PrevW, Spans) ->
     case (al_wrap((Pos + 4)) > End) of
         true -> Spans;
         false ->
             HitCand = ((is_list(RemCands) andalso RemCands =/= []) andalso (Pos =:= al_car(RemCands))),
-            Spans0 = case (al_truthy(HitCand) andalso (Pos > 0) andalso (not al_truthy(xa_macho_a64_term_p(PrevW)))) of
+            PadN = case (al_truthy(HitCand) andalso (not (PadEnds =:= nil orelse PadEnds =:= []))) of
+                true -> maps:get(Pos, PadEnds, nil);
+                false -> nil
+            end,
+            PadOk = case is_number(PadN) of
+                true ->
+                    case (PadN > 0) of
+                        true ->
+                            case ((PadN band 3) =:= 0) of
+                                true ->
+                                    case (al_wrap((Pos - PadN)) > CurStart) of
+                                        true ->
+                                            case (Pos >= al_wrap((PadN + 4))) of
+                                                true ->
+                                                    case al_truthy(xa_macho_a64_term_p(xa_macho_u32_at(S, al_wrap((Pos - al_wrap((PadN + 4))))))) of
+                                                        true ->
+                                                            xa_macho_all_nops_p(S, al_wrap((Pos - PadN)), Pos);
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            Spans0 = case (al_truthy(HitCand) andalso
+                (Pos > 0) andalso
+                (not al_truthy(xa_macho_a64_term_p(PrevW))) andalso
+                (not al_truthy(PadOk))) of
                 true -> al_cons(al_cons(al_wrap((Pos - 4)), Pos), Spans);
                 false -> Spans
             end,
@@ -613,6 +658,7 @@ xa_macho_scan_spans(S, Pos, End, RemCands, CurStart, CurNext, RemTrels, CandsVec
                 CurNext1,
                 RemTr2,
                 CandsVec,
+                PadEnds,
                 W,
                 Spans1
             )
@@ -863,9 +909,8 @@ xa_macho_has_unaligned_text_p(Defs) ->
         end
     end.
 
-%% Analyze __TEXT,__text to compute safe MH_SUBSECTIONS_VIA_SYMBOLS atom roots as flat i64-vecs (zero HAMT churn).
-%% Fails closed to root 0 only (with no BRANCH26 synthesis) if __text size or any text symbol is not 4-byte aligned.
-xa_macho_analyze_text(TextStr, TextSz, Locals, Globals, Trelocs) ->
+%% Analyze __TEXT,__text with optional compiler-proven dead `(align16-pad)` map `pad-ends`.
+xa_macho_analyze_text_ex(TextStr, TextSz, Locals, Globals, Trelocs, PadEnds) ->
     case (TextSz =< 0) of
         true -> al_cons(al_vec(nil), al_vec(nil));
         false -> case ((not ((TextSz band 3) =:= 0)) orelse
@@ -880,12 +925,28 @@ xa_macho_analyze_text(TextStr, TextSz, Locals, Globals, Trelocs) ->
                 true -> al_car(al_cdr(Cands));
                 false -> TextSz
             end,
-            Spans0 = xa_macho_scan_spans(TextStr, 0, TextSz, al_cdr(Cands), 0, CNext, TrelOffs, CandsVec, 0, nil),
+            Spans0 = xa_macho_scan_spans(
+                TextStr,
+                0,
+                TextSz,
+                al_cdr(Cands),
+                0,
+                CNext,
+                TrelOffs,
+                CandsVec,
+                PadEnds,
+                0,
+                nil
+            ),
             Spans = xa_macho_sort_spans_asc(Spans0),
             Roots = xa_macho_sweep_roots(Cands, Spans, -1, nil),
             al_cons(al_vec(Roots), CandsVec)
         end
     end.
+
+%% Analyze __TEXT,__text without explicit padding provenance (strictly conservative on every NOP word).
+xa_macho_analyze_text(TextStr, TextSz, Locals, Globals, Trelocs) ->
+    xa_macho_analyze_text_ex(TextStr, TextSz, Locals, Globals, Trelocs, nil).
 
 %% Encode a (section-ordinal, section-offset) pair into a unique non-negative integer key (3 bits for ord 1..4).
 xa_macho_pos_key(Ord, Off) ->
@@ -1521,7 +1582,7 @@ end)),
         true -> al_vec([TextSz, RoSz, DataSz, BssSz]);
         false -> al_vec([TextSz, DataSz, BssSz])
     end,
-    TAna = xa_macho_analyze_text(TextStr, TextSz, LocalsIn, GlobalsIn, TrelocsIn),
+    TAna = xa_macho_analyze_text_ex(TextStr, TextSz, LocalsIn, GlobalsIn, TrelocsIn, xa_obj_b_pad_ends(Bundle)),
     RootsVec = al_car(TAna),
     CandsVec = al_cdr(TAna),
     Rlen = al_len(RootsVec),

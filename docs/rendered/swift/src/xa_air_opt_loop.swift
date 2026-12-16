@@ -3132,6 +3132,7 @@ func xaAirOptLoopBceApply(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: Any?, _ cks:
         let cb3 = xaAirOptLoopTagBceFh(cb3d, fh, nil)
         let dps = xaAirSroaParamVars(dk[1], nil)
         let sp = xaAirOptLoopSplit(reverse(ms[0]), cr[2], nil)
+        let fbr = xaAirOptLoopFoldFfiBase(cb3, sp.1, fcks, fn, fx, cl[3])
         let tn = xaAirOptLoopFreshBlk(dk[0], "_t", 0, fx[1], cl[3])
         let d0 = xaAirMkBlk(
             -1,
@@ -3145,11 +3146,11 @@ func xaAirOptLoopBceApply(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: Any?, _ cks:
             -1,
             tn,
             nil,
-            xaAirListToVec(sp.1),
+            xaAirListToVec(fbr.1),
             xaAirMkTerm("br", [cr[0], ["blk-ref", fh, dps], ["blk-ref", hn, dps]], nil, nil),
             (wf == nil ? nil : ["lv-wdisp"])
         )
-        return (xaAirOptLoopAssemble(fn, fx, lp, rm, (d0, (d1, cb3)), dk[0]), [hn, fh])
+        return (xaAirOptLoopAssemble(fn, fx, lp, rm, (d0, (d1, fbr.0)), dk[0]), [hn, fh])
     }
 }
 

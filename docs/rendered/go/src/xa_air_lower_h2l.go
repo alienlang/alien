@@ -1149,7 +1149,7 @@ func xaAirLR1wBlks(blocks any, b any, nb any, tm any, acc any, chg any) any {
 	}
 }
 
-// Scan `insts[i..n)` for R1W necessity bitmask: bit 1 `l.mul`/`l.mul.ovf`, bit 2 `l.fix.word`, bit 4 `l.sar`.
+// Scan `insts[i..n)` for R1W necessity bitmask: bit 1 `l.mul`/`l.mul.ovf`, bit 2 `l.fix.word`, bit 4 `(l.sar _ 3)`.
 // local
 func xaAirLR1wNeedInsts(insts any, i int64, n int64, mask int64) int64 {
 	if ((i >= n) || (mask == 7)) {
@@ -1158,13 +1158,20 @@ func xaAirLR1wNeedInsts(insts any, i int64, n int64, mask int64) int64 {
 		ins := alVecRef(insts, i)
 		o0 := func() any { if vecp(ins) { return alVecRef(ins, 2) }; return xaAirInstOp(ins) }()
 		op := func() any { if stringp(o0) { return o0 }; return alStr(o0) }()
+		c0 := func() any { if (alLen(op) >= 5) { return alAt(op, 0) }; return 0 }()
+		c2 := func() any { if (c0 == 108) { return alAt(op, 2) }; return 0 }()
 		m1 := func() any {
-			if (alEqual(op, "l.mul") || alEqual(op, "l.mul.ovf")) {
+			if ((c2 == 109) && (alEqual(op, "l.mul") || alEqual(op, "l.mul.ovf"))) {
 				return (mask | 1)
-			} else if alEqual(op, "l.fix.word") {
+			} else if ((c2 == 102) && alEqual(op, "l.fix.word")) {
 				return (mask | 2)
-			} else if alEqual(op, "l.sar") {
-				return (mask | 4)
+			} else if ((c2 == 115) && alEqual(op, "l.sar") && ((mask & 4) == 0)) {
+				as := xaAirInstArgs(ins)
+				if (pairp(as) && pairp(alTail(as)) && alEqual(nth(1, as), []any{alSym("imm-i"), 3})) {
+					return (mask | 4)
+				} else {
+					return mask
+				}
 			} else {
 				return mask
 			}
@@ -1195,21 +1202,28 @@ func xaAirLR1wNeedsMask(blocks any, b int64, nb int64, mask int64) int64 {
 // shift, through block parameters too; each `l.fix.word` of a tainted value loses `tag0`, so the backend masks it.
 // Also folds proven-`tag0` `(l.sar w 3)` + `(l.mul sr (i 8*c))` -> `(l.mul w (i c))` (xa-air-l-r1w-sarmul-run).
 func xaAirLR1wFn(fn any) any {
+	return xaAirLR1wFnEx(fn, nil)
+}
+
+// Extended R1W legalization (`rt0-p = t` enables runtime-checked `tag0` facts from `(w & 7) == 0` branches on x86-64).
+func xaAirLR1wFnEx(fn any, rt0P any) any {
 	blocks := xaAirFnBlocks(fn)
 	nb := xaAirVNblks(blocks)
 	mask := func() any { if (nb == 0) { return 0 }; return xaAirLR1wNeedsMask(blocks, 0, nb, 0) }()
 	if ((!((mask & 3) == 3)) && (!((mask & 5) == 5))) {
 		return fn
 	} else {
-		fxIn := xaAirLR1wFxRun(blocks, nb, xaAirFnBlkidx(fn))
-		smBs := func() any { if ((mask & 4) == 0) { return nil }; return xaAirLR1wSarmulRun(blocks, nb, fxIn, xaAirFnBlkidx(fn)) }()
+		needSm := (!((mask & 4) == 0))
+		smR := func() any { if (!alTruthy(needSm)) { return nil }; return xaAirLR1wSarmulRun(blocks, nb, xaAirFnBlkidx(fn)) }()
+		smBs := func() any { if pairp(smR) { return alHead(smR) }; return nil }()
+		smFx := func() any { if pairp(smR) { return alTail(smR) }; return nil }()
 		fn1 := func() any { if (smBs == nil) { return fn }; return xaAirOptRebuildFnBi(fn, smBs, xaAirFnBlkidx(fn)) }()
 		bs1 := xaAirFnBlocks(fn1)
-		fxIn1 := func() any { if ((smBs == nil) || (!((mask & 3) == 3))) { return fxIn }; return xaAirLR1wFxRun(bs1, nb, xaAirFnBlkidx(fn1)) }()
 		tm := func() any {
 			if (!((mask & 3) == 3)) {
 				return map[any]any{}
 			} else {
+				fxIn1 := func() any { if ((!alTruthy(rt0P)) && (smBs == nil) && (!(smFx == nil))) { return smFx }; return xaAirLR1wFxRunEx(bs1, nb, xaAirFnBlkidx(fn1), rt0P) }()
 				var preds0 map[any]any = alPut(map[any]any{}, xaAirBlkName(alVecRef(bs1, 0)), alCons(1, -1)) // !unique
 				preds := xaAirLR1wPreds(bs1, 0, nb, preds0)
 				return xaAirLR1wTaintFix(bs1, nb, fn1, preds, map[any]any{}, fxIn1)
@@ -2013,10 +2027,19 @@ func xaAirH2lBuildDataKinds(data any, acc any) any {
 						u64 := alMod(nv, alBigInt("18446744073709551616"))
 						i64v := func() any { if (u64 >= alBigInt("9223372036854775808")) { return (u64 - alBigInt("18446744073709551616")) }; return u64 }()
 						acc2 := xaSbPut(alCat("$i:", nth(0, d)), i64v, acc1)
+						acc3 := func() any {
+							if (nv < -1152921504606846976) {
+								return xaSbPut("$has-bs", true, xaSbPut(alCat("$bs:", nth(0, d)), -1, acc2))
+							} else if (nv > 1152921504606846975) {
+								return xaSbPut("$has-bs", true, xaSbPut(alCat("$bs:", nth(0, d)), 1, acc2))
+							} else {
+								return acc2
+							}
+						}()
 						if ((nv >= 0) && (nv < alBigInt("18446744073709551616"))) {
-							return xaSbPut(alCat("$u:", nth(0, d)), true, acc2)
+							return xaSbPut(alCat("$u:", nth(0, d)), true, acc3)
 						} else {
-							return acc2
+							return acc3
 						}
 					} else {
 						return acc1
@@ -3472,63 +3495,6 @@ func xaAirH2lEmitGenArith(info any, aOp any, bOp any, dst any, aFix any, bFix an
 			nil,
 			xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(svr)}, src), alTail(svr)),
 		)
-	}
-}
-
-// Lower generic numeric comparisons into an inline fixnum comparison fast path with cold runtime fallback.
-func xaAirH2lEmitGenCmp(info any, aOp any, bOp any, dst any, aFix any, bFix any, aConst any, bConst any, st any) any {
-	if (alTruthy(xaAirH2lStSzP(st)) &&
-		(!alTruthy(xaAirH2lStSzWasmP(st))) &&
-		(!(alTruthy(aFix) && alTruthy(bFix)))) {
-		return xaAirH2lEmitGenCmpRt(nth(1, info), aOp, bOp, dst, st)
-	} else {
-		lcmp := nth(0, info)
-		rtLbl := nth(1, info)
-		src := xaAirH2lStSrc(st)
-		ar := xaAirH2lFxUnbox(aOp, aConst, st)
-		waOp := alHead(ar)
-		br := xaAirH2lFxUnbox(bOp, bConst, alTail(ar))
-		wbOp := alHead(br)
-		cr := xaAirH2lFxTagCond(waOp, wbOp, aFix, bFix, alTail(br))
-		okV := alHead(cr)
-		st1 := alTail(cr)
-		if (okV == nil) {
-			return xaAirH2lEmitDst(dst, "b1", lcmp, []any{waOp, wbOp}, nil, st1)
-		} else {
-			brf := xaAirH2lFreshBlk(st1)
-			fblk := alHead(brf)
-			brs := xaAirH2lFreshBlk(alTail(brf))
-			sblk := alHead(brs)
-			brj := xaAirH2lFreshBlk(alTail(brs))
-			jblk := alHead(brj)
-			st3 := xaAirH2lOpenBlk(
-				fblk,
-				nil,
-				nil,
-				xaAirH2lCloseBlk(xaAirH2lBrTerm(okV, fblk, nil, sblk, nil, src), alTail(brj)),
-			)
-			fcr := xaAirH2lEmitFresh("b1", lcmp, []any{waOp, wbOp}, st3)
-			st5 := xaAirH2lOpenBlk(
-				sblk,
-				nil,
-				[]any{"cold"},
-				xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(fcr)}, src), alTail(fcr)),
-			)
-			srr := xaAirH2lEmitFresh("val", "call.rt", []any{[]any{alSym("imm-sym"), rtLbl}, aOp, bOp}, st5)
-			swr := xaAirH2lEmitFresh("i64", "l.val.bits", []any{[]any{alSym("var"), alHead(srr)}}, alTail(srr))
-			scr := xaAirH2lEmitFresh(
-				"b1",
-				"l.ne",
-				[]any{[]any{alSym("var"), alHead(swr)}, []any{alSym("imm-i"), 7}},
-				alTail(swr),
-			)
-			return xaAirH2lOpenBlk(
-				jblk,
-				[]any{[]any{dst, "b1", nil}},
-				nil,
-				xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(scr)}, src), alTail(scr)),
-			)
-		}
 	}
 }
 

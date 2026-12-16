@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 103 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 104 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_x64_emit_scrub_list/3, xa_be_x64_find_scrub_locs/2, xa_be_x64_imm_op_p/2, xa_be_x64_backedge_scrub_map/2, xa_be_x64_backedge_scrub_locs/3, xa_be_x64_move_stage_to_dsts/7, xa_be_x64_emit_arena_exit/9, xa_be_x64_emit_catch_enter/4, xa_be_x64_emit_clz_clean/7, xa_be_x64_load_op_xmm_typed/8, xa_be_x64_emit_xmm_binop_ex/12, xa_be_x64_emit_fcmp_flags/7, xa_be_x64_emit_fcmp/8, xa_be_x64_emit_cpuid_bit/8, xa_be_x64_emit_cpu_has/4, xa_be_x64_emit_tc_load/8, xa_be_x64_emit_tc_store_direct/7, xa_be_x64_emit_tc_store/6, xa_be_x64_sub64_mask/1, xa_be_x64_emit_sub64_atomic/9, xa_be_x64_vec_info/1, xa_be_x64_emit_v_load/8, xa_be_x64_emit_v_store/7, xa_be_x64_const_bcast_rep64/2, xa_be_x64_emit_v_broadcast/8, xa_be_x64_simd_lane_step/9, xa_be_x64_simd_lane_loop/11, xa_be_x64_emit_v_lane_op/11, xa_be_x64_emit_v_binop/9, xa_be_x64_op_xmm_reg/4, xa_be_x64_emit_f16/7, xa_be_x64_emit_hw_fma_ex/12, xa_be_x64_emit_v_fma/9, xa_be_x64_pack_movemask_loop/6, xa_be_x64_emit_v_movemask/8, xa_be_x64_simd_red_float_step/6, xa_be_x64_simd_red_float_loop/9, xa_be_x64_simd_red_int_loop/8, xa_be_x64_emit_v_reduce/8, xa_be_x64_cmp_op_p/1, xa_be_x64_cmp_op_cc/1, xa_be_x64_sel_op_gpr/4, xa_be_x64_sel_arm_ok_p/4, xa_be_x64_const_flags_safe_p/1, xa_be_x64_emit_sel_load_gpr/5, xa_be_x64_emit_sel_cmov/7, xa_be_x64_emit_sel_branch/9, xa_be_x64_emit_select/9, xa_be_x64_emit_memcpy_imm_qwords/3, xa_be_x64_emit_memcpy_imm_bytes/3, xa_be_x64_emit_memcpy_imm/3, xa_be_x64_v_op_xid/4, xa_be_x64_v_bytes/1, xa_be_x64_v_binop_opc/3, xa_be_x64_v_fast_binop/9, xa_be_x64_v_float_p/1, xa_be_x64_v_fast_fma/7, xa_be_x64_v_fast_broadcast/7, xa_be_x64_emit_v_fast/9, xa_be_x64_v_fast_extract/9, xa_be_x64_v_wide_inst_p/4, xa_be_x64_emit_v_extract_mem/10, xa_be_x64_emit_v_widen_mem/8, xa_be_x64_emit_v_widen_lanes/7, xa_be_x64_v_fast_i32_ext/8, xa_be_x64_v_i32_ext_loop/7, xa_be_x64_emit_v_i32_ext/9]).
 
@@ -3359,22 +3359,37 @@ xa_be_x64_v_binop_opc(Opstr, Ety, Tb) ->
                                     true -> 268;
                                     false -> case (Ety =:= "i32") of
                                         true -> 269;
-                                        false -> case (Ety =:= "f64") of
-                                            true -> vcmpgtpd;
-                                            false -> nil
+                                        false -> case (Ety =:= "i64") of
+                                            true -> 277;
+                                            false -> case (Ety =:= "f64") of
+                                                true -> vcmpgtpd;
+                                                false -> nil
+                                            end
                                         end
                                     end
                                 end;
-                                false -> case (Opstr =:= "v.or") of
-                                    true -> 174;
-                                    false -> case (Opstr =:= "v.and") of
-                                        true -> 250;
-                                        false -> case (Opstr =:= "v.xor") of
-                                            true -> case al_truthy(xa_be_x64_v_float_p(Ety)) of
-                                                true -> nil;
-                                                false -> 113
-                                            end;
+                                false -> case (Opstr =:= "v.min") of
+                                    true -> case (Ety =:= "i64") of
+                                        true -> vpminsq;
+                                        false -> nil
+                                    end;
+                                    false -> case (Opstr =:= "v.max") of
+                                        true -> case (Ety =:= "i64") of
+                                            true -> vpmaxsq;
                                             false -> nil
+                                        end;
+                                        false -> case (Opstr =:= "v.or") of
+                                            true -> 174;
+                                            false -> case (Opstr =:= "v.and") of
+                                                true -> 250;
+                                                false -> case (Opstr =:= "v.xor") of
+                                                    true -> case al_truthy(xa_be_x64_v_float_p(Ety)) of
+                                                        true -> nil;
+                                                        false -> 113
+                                                    end;
+                                                    false -> nil
+                                                end
+                                            end
                                         end
                                     end
                                 end
@@ -3388,6 +3403,43 @@ xa_be_x64_v_binop_opc(Opstr, Ety, Tb) ->
             true -> xa_be_x64_v_binop_opc_16(Opstr, Ety);
             false -> nil
         end
+    end.
+
+%% Register-resident 32-byte `(vec i64 4)` `v.min`/`v.max` via `vpcmpgtq` (277) + `vpblendvb` (278).
+%% Reuses `dx` as compare mask when distinct from `ax`/`bx`, else picks an allocator-approved temp with 32B save/restore
+%% when live/nonvolatile (preserving Win64 callee-saved `xmm6..xmm15` and leaf volatile-only candidates).
+% local
+xa_be_x64_v_fast_i64_minmax(MinP, Dx, Ax, Bx, Fr, St) ->
+    Ca = case al_truthy(MinP) of
+        true -> Bx;
+        false -> Ax
+    end,
+    Cb = case al_truthy(MinP) of
+        true -> Ax;
+        false -> Bx
+    end,
+    case ((not (Dx =:= Ax)) andalso (not (Dx =:= Bx))) of
+        true ->
+            _Th1 = St,
+            _Th2 = xa_be_x64_emit([277, Dx, Ca, Cb], _Th1),
+            xa_be_x64_emit([278, Dx, Bx, Ax, Dx], _Th2);
+        false ->
+            T0 = xa_be_x64_pick_xmm_temp(Fr, [Dx, Ax, Bx]),
+            F0 = xa_be_x64_xmm_free_p(Fr, T0),
+            Tmp3 = xa_be_x64_fr_tmp3(Fr),
+            S0 = case al_truthy(F0) of
+                true -> St;
+                false -> xa_be_x64_emit([128, 5, Tmp3, T0], St)
+            end,
+            S1 = begin
+                _Th1_1 = S0,
+                _Th2_1 = xa_be_x64_emit([277, T0, Ca, Cb], _Th1_1),
+                xa_be_x64_emit([278, Dx, Bx, Ax, T0], _Th2_1)
+            end,
+            case al_truthy(F0) of
+                true -> S1;
+                false -> xa_be_x64_emit([127, T0, 5, Tmp3], S1)
+            end
     end.
 
 %% Register-resident vector binop: 32-byte forms are 3-operand VEX; 16-byte forms are 2-address SSE, computing
@@ -3418,7 +3470,13 @@ xa_be_x64_v_fast_binop(Opstr, Args, D0Xloc, D0Ty, Valtbl, LocMap, Vmap, Fr, St) 
                             true -> xa_be_x64_emit([270, Dx, Ax, Bx, 0], St);
                             false -> case (Opc =:= vcmpgtpd) of
                                 true -> xa_be_x64_emit([270, Dx, Bx, Ax, 1], St);
-                                false -> xa_be_x64_emit([Opc, Dx, Ax, Bx], St)
+                                false -> case (Opc =:= vpmaxsq) of
+                                    true -> xa_be_x64_v_fast_i64_minmax(nil, Dx, Ax, Bx, Fr, St);
+                                    false -> case (Opc =:= vpminsq) of
+                                        true -> xa_be_x64_v_fast_i64_minmax(true, Dx, Ax, Bx, Fr, St);
+                                        false -> xa_be_x64_emit([Opc, Dx, Ax, Bx], St)
+                                    end
+                                end
                             end
                         end;
                         false -> case (Dx =:= Ax) of

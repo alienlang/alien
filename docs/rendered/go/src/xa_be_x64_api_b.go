@@ -2213,15 +2213,10 @@ func xaBeX64R1wRtVk1P(tgt any) any {
 	return alAnd(
 		stringp(tgt),
 		func() any {
-			return func() any {
-				__xar_case_k := tgt
-				switch __xar_case_k {
-				case "rt_b_bytes_skip_ws", "rt_b_bytes_scan_atom", "rt_b_bytes_find_byte", "rt_b_bytes_find_byte_in", "rt_b_bytes_find_html_special", "rt_b_len", "rt_b_vec_len", "rt_b_str_len", "rt_b_map_len", "rt_b_at", "rt_b_vec_ref", "rt_b_car", "rt_b_cdr", "rt_b_nth", "rt_b_map_get", "rt_b_map_get_id_sub", "rt_b_map_get_sym_raw", "rt_b_map_has_sym_raw", "rt_b_map_get_str_sub", "rt_add2", "rt_sub2", "rt_mul2", "rt_div2", "rt_mod2", "rt_neg", "rt_add2_fold", "rt_sub2_fold", "rt_mul2_fold", "rt_i64_to_val", "rt_u64_to_val", "rt_str_range_to_sym", "rt_str_range_to_str":
-					return true
-				default:
-					return nil
-				}
-			}()
+			return xaSetHas(
+				tgt,
+				" rt_b_bytes_skip_ws rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_find_html_special rt_b_len rt_b_vec_len rt_b_str_len rt_b_map_len rt_b_at rt_b_vec_ref rt_b_car rt_b_cdr rt_b_nth rt_b_map_get rt_b_map_get_id_sub rt_b_map_get_sym_raw rt_b_map_has_sym_raw rt_b_map_get_str_sub rt_add2 rt_sub2 rt_mul2 rt_div2 rt_mod2 rt_neg rt_add2_fold rt_sub2_fold rt_mul2_fold rt_i64_to_val rt_u64_to_val rt_str_range_to_sym rt_str_range_to_str rt_ffi_read_i64_fx rt_ffi_read_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_read_u32_be rt_ffi_read_u64_be rt_ffi_read_u8 rt_ffi_ptr_add rt_ffi_crc32 rt_ffi_crc32c ",
+			)
 		},
 	)
 }
@@ -3142,10 +3137,10 @@ func xaBeX64R1wPostRaFix(airFn any, mir any, ra any, fastRaP any, checkP any, ta
 // (xa-air-l-r1w-fn), vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn), RA runs, and post-RA
 // unguarded-param R1 legalization fires only if an unguarded-param `i64` actually lost `vkind = 1` via raw spill.
 func xaBeX64RaRematCore(airFn00 any, fastRaP any, checkP any, target any, nogcFns any, ipraM any, fnLblMap any) any {
-	airFn0a := xaAirLR1wFn(airFn00)
+	airFn0a := xaAirLR1wFnEx(airFn00, (!alTruthy(fastRaP)))
 	airFn0 := xaBeX64VsibFoldFn(airFn0a)
 	airFn1 := func() any { if alTruthy(fastRaP) { return airFn0 }; return xaAirRaRematPresplit(airFn0, target) }()
-	airFn := func() any { if alEq(airFn1, airFn0a) { return airFn1 }; return xaAirLR1wFn(airFn1) }()
+	airFn := func() any { if alEq(airFn1, airFn0a) { return airFn1 }; return xaAirLR1wFnEx(airFn1, (!alTruthy(fastRaP))) }()
 	r0 := xaBeX64RaRematOnce(airFn, fastRaP, checkP, target, nogcFns, ipraM)
 	return xaBeX64R1wPostRaFix(
 		nth(0, r0),

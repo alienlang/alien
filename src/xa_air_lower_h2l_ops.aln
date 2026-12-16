@@ -2834,7 +2834,7 @@
            ((not (null gai))
             (xa-air-h2l-emit-gen-arith gai (nth 0 args) (nth 1 args) dst kfix0 kfix1 a-const b-const st0))
            ((not (null gci))
-            (xa-air-h2l-emit-gen-cmp gci (nth 0 args) (nth 1 args) dst kfix0 kfix1 a-const b-const st0))
+            (xa-air-h2l-emit-gen-cmp gci (nth 0 args) (nth 1 args) dst kfix0 kfix1 a-const b-const valtbl blocks st0))
            ((or (equal op "h.div") (equal op "h.mod"))
             (xa-air-h2l-emit-gen-divmod (equal op "h.div") (nth 0 args) (nth 1 args) dst kfix0 kfix1 a-const b-const st0))
            (t

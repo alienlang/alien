@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 103 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 104 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2958,8 +2958,20 @@ def xa_be_x64_v_binop_opc(opstr, ety, tb):
                 return 268
             elif al_equal(ety, "i32"):
                 return 269
+            elif al_equal(ety, "i64"):
+                return 277
             elif al_equal(ety, "f64"):
                 return sym("vcmpgtpd")
+            else:
+                return None
+        elif al_equal(opstr, "v.min"):
+            if al_equal(ety, "i64"):
+                return sym("vpminsq")
+            else:
+                return None
+        elif al_equal(opstr, "v.max"):
+            if al_equal(ety, "i64"):
+                return sym("vpmaxsq")
             else:
                 return None
         elif al_equal(opstr, "v.or"):
@@ -2977,6 +2989,34 @@ def xa_be_x64_v_binop_opc(opstr, ety, tb):
         return xa_be_x64_v_binop_opc_16(opstr, ety)
     else:
         return None
+
+# Register-resident 32-byte `(vec i64 4)` `v.min`/`v.max` via `vpcmpgtq` (277) + `vpblendvb` (278).
+# Reuses `dx` as compare mask when distinct from `ax`/`bx`, else picks an allocator-approved temp with 32B save/restore
+# when live/nonvolatile (preserving Win64 callee-saved `xmm6..xmm15` and leaf volatile-only candidates).
+# local
+def xa_be_x64_v_fast_i64_minmax(min_p, dx, ax, bx, fr, st):
+    ca = (bx if al_truthy(min_p) else ax)
+    cb = (ax if al_truthy(min_p) else bx)
+    if ((not al_num_eq(dx, ax)) and (not al_num_eq(dx, bx))):
+        __th_1 = st
+        __th_2 = xa_be_x64_emit([277, dx, ca, cb], __th_1)
+        return xa_be_x64_emit([278, dx, bx, ax, dx], __th_2)
+    else:
+        t0 = xa_be_x64_pick_xmm_temp(fr, [dx, ax, bx])
+        f0 = xa_be_x64_xmm_free_p(fr, t0)
+        tmp3 = xa_be_x64_fr_tmp3(fr)
+        s0 = (st if al_truthy(f0) else xa_be_x64_emit([128, 5, tmp3, t0], st))
+        s1 = (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        xa_be_x64_emit([278, dx, bx, ax, t0], __th_2)
+                )(xa_be_x64_emit([277, t0, ca, cb], __th_1))
+        )(s0)
+        if al_truthy(f0):
+            return s1
+        else:
+            return xa_be_x64_emit([127, t0, 5, tmp3], s1)
 
 # Register-resident vector binop: 32-byte forms are 3-operand VEX; 16-byte forms are 2-address SSE, computing
 # `a op b` in place when dst = a, after a register copy when dst is distinct, and commuted for integer lanes or the
@@ -3008,6 +3048,10 @@ def xa_be_x64_v_fast_binop(opstr, args, d0_xloc, d0_ty, valtbl, loc_map, vmap, f
             return xa_be_x64_emit([270, dx, ax, bx, 0], st)
         elif al_eq(opc, sym("vcmpgtpd")):
             return xa_be_x64_emit([270, dx, bx, ax, 1], st)
+        elif al_eq(opc, sym("vpmaxsq")):
+            return xa_be_x64_v_fast_i64_minmax(None, dx, ax, bx, fr, st)
+        elif al_eq(opc, sym("vpminsq")):
+            return xa_be_x64_v_fast_i64_minmax(True, dx, ax, bx, fr, st)
         else:
             return xa_be_x64_emit([opc, dx, ax, bx], st)
     elif al_num_eq(dx, ax):

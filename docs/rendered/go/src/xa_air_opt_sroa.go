@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 297 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 299 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5353,6 +5353,52 @@ func xaAirBswScanBlks(blocks []any, b int64, nb int64, defs any, hasCand any) an
 	}
 }
 
+// Zero-allocation 5-bit pair mask check in `insts[i..n)` (1=or/xor, 2=shl/shr, 4=zext, 8=sar/trunc, 16=bswap):
+// `xa-air-opt-l-bswap-fn` can only rewrite when `(m & 3) == 3`, `(m & 12) == 12`, or `(m & 16) != 0`.
+// local
+func xaAirBswCandInsts(insts []any, i int64, n int64, m int64) int64 {
+	if ((i >= n) || ((m & 3) == 3) || ((m & 12) == 12) || (!((m & 16) == 0))) {
+		return m
+	} else {
+		ins := alVecRef(insts, i)
+		op := xaAirBswOp(ins)
+		c2 := func() any { if ((alLen(op) >= 4) && (alAt(op, 0) == 108)) { return alAt(op, 2) }; return 0 }()
+		bit := func() any {
+			if ((c2 == 111) && alEqual(op, "l.or")) {
+				return 1
+			} else if ((c2 == 120) && alEqual(op, "l.xor")) {
+				return 1
+			} else if ((c2 == 115) && (alEqual(op, "l.shl") || alEqual(op, "l.shr"))) {
+				return 2
+			} else if ((c2 == 122) && alEqual(op, "l.zext")) {
+				return 4
+			} else if ((c2 == 115) && alEqual(op, "l.sar")) {
+				return 8
+			} else if ((c2 == 116) && alEqual(op, "l.trunc")) {
+				return 8
+			} else if ((c2 == 98) && alEqual(op, "l.bswap")) {
+				return 16
+			} else {
+				return 0
+			}
+		}()
+		return xaAirBswCandInsts(insts, alWrap((i + 1)), n, (m | bit))
+	}
+}
+
+// Zero-allocation early-exit check across `blocks[b..nb)` before allocating the `defs` HAMT map.
+// local
+func xaAirBswCandBlks(blocks []any, b int64, nb int64, m int64) bool {
+	if (((m & 3) == 3) || ((m & 12) == 12) || (!((m & 16) == 0))) {
+		return true
+	} else if (b >= nb) {
+		return nil
+	} else {
+		insts := xaAirBlkInsts(alVecRef(blocks, b))
+		return xaAirBswCandBlks(blocks, alWrap((b + 1)), nb, xaAirBswCandInsts(insts, 0, alLen(insts), m))
+	}
+}
+
 // Scan one block's instructions for `xa-air-bsw-scan-blks`.
 // local
 func xaAirBswScanInsts(insts []any, i int64, n int64, defs any, hasCand any) any {
@@ -5371,7 +5417,11 @@ func xaAirBswScanInsts(insts []any, i int64, n int64, defs any, hasCand any) any
 				hasCand,
 				func() any {
 					return ((!(d == nil)) &&
-						(alEqual(op, "l.or") || alEqual(op, "l.xor") || alEqual(op, "l.trunc") || alEqual(op, "l.sar")))
+						(alEqual(op, "l.or") ||
+							alEqual(op, "l.xor") ||
+							alEqual(op, "l.trunc") ||
+							alEqual(op, "l.sar") ||
+							alEqual(op, "l.bswap")))
 				},
 			),
 		)
@@ -5507,6 +5557,50 @@ func xaAirBswRwInsts(insts []any, i int64, n int64, defs any, valtbl any, nid in
 					alOr(chg, func() any { return (!(alEq(ins, ins0))) }),
 				)
 			}
+		} else if ((!(d == nil)) &&
+			alEqual(op, "l.bswap") &&
+			(xaAirInstFacts(ins) == nil) &&
+			(xaListLen(as) == 1) &&
+			(!(xaAirVsumVar(alHead(as)) == nil))) {
+			bi := alGet(defs, xaAirVsumVar(alHead(as)))
+			bty := func() any { if ((!(bi == nil)) && alEqual(xaAirBswOp(bi), "l.bswap") && pairp(xaAirInstDsts(bi))) { return alStr(xaAirVParamType(alHead(xaAirInstDsts(bi)))) }; return "" }()
+			bas := func() any { if alEqual(bty, dty) { return xaAirInstArgs(bi) }; return nil }()
+			xv := func() any { if (pairp(bas) && (alTail(bas) == nil)) { return xaAirVsumVar(alHead(bas)) }; return nil }()
+			xdi := func() any { if (xv == nil) { return nil }; return alGet(defs, xv) }()
+			xty := func() any {
+				if (xv == nil) {
+					return ""
+				} else if (!(xdi == nil)) {
+					return alStr(xaAirVParamType(alHead(xaAirInstDsts(xdi))))
+				} else {
+					return alStr(xaAirVOpType([]any{alSym("var"), xv}, valtbl))
+				}
+			}()
+			if ((!(xv == nil)) && alEqual(xty, dty)) {
+				return xaAirBswRwInsts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					defs,
+					valtbl,
+					nid,
+					alPut(sub, d, []any{alSym("var"), xv}),
+					acc,
+					true,
+				)
+			} else {
+				return xaAirBswRwInsts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					alPut(defs, d, ins),
+					valtbl,
+					nid,
+					sub,
+					alCons(ins, acc),
+					alOr(chg, func() any { return (!(alEq(ins, ins0))) }),
+				)
+			}
 		} else {
 			return xaAirBswRwInsts(
 				insts,
@@ -5578,7 +5672,7 @@ func xaAirBswRwBlks(blocks []any, b int64, nb int64, defs any, valtbl any, nid i
 func xaAirOptLBswapFn(fn any) any {
 	blocks := xaAirFnBlocks(fn)
 	nb := func() any { if vecp(blocks) { return alLen(blocks) }; return 0 }()
-	if (nb == 0) {
+	if ((nb == 0) || (!(alTruthy(xaAirBswCandBlks(blocks, 0, nb, 0))))) {
 		return fn
 	} else {
 		sc := xaAirBswScanBlks(blocks, 0, nb, map[any]any{}, nil)

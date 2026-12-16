@@ -1960,7 +1960,7 @@ private func xaAirRtW1fPart02() -> Any? {
             [["envp", "i64"]],
             "->",
             ["i64"],
-            ["attrs", "noguard", "noinline", "x64-hw-leaf", "a64-media-hw"],
+            ["attrs", "noguard", "no-tc", "noinline", "x64-hw-leaf", "a64-media-hw"],
             ["ret", 1]
         ],
         [
@@ -1969,7 +1969,7 @@ private func xaAirRtW1fPart02() -> Any? {
             [["seed", "i64"], ["base", "i64"], ["len", "i64"], ["mode", "i64"]],
             "->",
             ["i64"],
-            ["attrs", "noguard", "noinline", "x64-hw-leaf", "a64-media-hw"],
+            ["attrs", "noguard", "no-tc", "noinline", "x64-hw-leaf", "a64-media-hw"],
             ["ret", 0]
         ],
         [
@@ -1993,7 +1993,7 @@ private func xaAirRtW1fPart03() -> Any? {
             nil,
             "->",
             ["i64"],
-            ["attrs", "noguard"],
+            ["attrs", "noguard", "no-tc"],
             [
                 "impl",
                 ["wasm32", ["ret", ["call", "rt_media_hw_probe", 0]]],
@@ -2186,7 +2186,7 @@ private func xaAirRtW1fPart03() -> Any? {
             [["seed", "i64"], ["base", "i64"], ["len", "i64"]],
             "->",
             ["i64"],
-            ["attrs", "noguard"],
+            ["attrs", "noguard", "no-tc"],
             [
                 "impl",
                 [
@@ -2347,7 +2347,7 @@ private func xaAirRtW1fPart03() -> Any? {
             [["seed", "i64"], ["base", "i64"], ["len", "i64"], ["f", "i64"]],
             "->",
             ["i64"],
-            ["attrs", "noguard", "noinline"],
+            ["attrs", "noguard", "no-tc", "noinline"],
             ["if", ["==", "f", 0], ["set!", "f", ["call", "rt_w1f_media_hw_flags"]]],
             [
                 "if",
@@ -2376,7 +2376,7 @@ private func xaAirRtW1fPart03() -> Any? {
             [["seed", "i64"], ["base", "i64"], ["len", "i64"]],
             "->",
             ["i64"],
-            ["attrs", "noguard"],
+            ["attrs", "noguard", "no-tc"],
             [
                 "impl",
                 ["wasm32", ["tailcall", "rt_crc32_ieee_sw", "seed", "base", "len"]],
@@ -3020,16 +3020,28 @@ private func xaAirRtW1fPart05() -> Any? {
                             ["u>", "n", 32],
                             [
                                 "let",
+                                [["v2", ["vec", "i8", 16], ["vload", ["vec", "i8", 16], "sp", 16]]],
                                 [
-                                    ["v2", ["vec", "i8", 16], ["vload", ["vec", "i8", 16], "sp", 16]],
-                                    ["v3", ["vec", "i8", 16], ["vload", ["vec", "i8", 16], "sp", ["-", "n", 32]]]
+                                    "if",
+                                    ["u>", "n", 48],
+                                    [
+                                        "let",
+                                        [["v3", ["vec", "i8", 16], ["vload", ["vec", "i8", 16], "sp", 32]]],
+                                        ["vstore", ["vec", "i8", 16], "dp", ["-", "n", 16], "v1"],
+                                        ["vstore", ["vec", "i8", 16], "dp", 32, "v3"],
+                                        ["vstore", ["vec", "i8", 16], "dp", 16, "v2"],
+                                        ["vstore", ["vec", "i8", 16], "dp", 0, "v0"],
+                                        ["ret", "dst"]
+                                    ]
                                 ],
+                                ["vstore", ["vec", "i8", 16], "dp", ["-", "n", 16], "v1"],
                                 ["vstore", ["vec", "i8", 16], "dp", 16, "v2"],
-                                ["vstore", ["vec", "i8", 16], "dp", ["-", "n", 32], "v3"]
+                                ["vstore", ["vec", "i8", 16], "dp", 0, "v0"],
+                                ["ret", "dst"]
                             ]
                         ],
-                        ["vstore", ["vec", "i8", 16], "dp", 0, "v0"],
                         ["vstore", ["vec", "i8", 16], "dp", ["-", "n", 16], "v1"],
+                        ["vstore", ["vec", "i8", 16], "dp", 0, "v0"],
                         ["ret", "dst"]
                     ]
                 ],

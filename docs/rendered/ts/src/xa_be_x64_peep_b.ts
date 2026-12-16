@@ -673,6 +673,8 @@ function xaBeX64ExtDefMask(ins: unknown): unknown {
     case 274n:
     case 275n:
     case 276n:
+    case 277n:
+    case 278n:
     {
       return 0n;
     }
@@ -5339,6 +5341,7 @@ export function xaBeX64ChkAvx2IntOk(op: unknown, ins: unknown): unknown {
             case 257n:
             case 270n:
             case 276n:
+            case 278n:
             {
               return 5n;
             }
@@ -5362,6 +5365,7 @@ export function xaBeX64ChkAvx2IntOk(op: unknown, ins: unknown): unknown {
                       case 268n:
                       case 269n:
                       case 273n:
+                      case 277n:
                       {
                         return xaBeX64ChkRegP(nth(3n, ins));
                       }
@@ -5431,6 +5435,10 @@ export function xaBeX64ChkAvx2IntOk(op: unknown, ins: unknown): unknown {
                             )
                             : null
                         );
+                      }
+                      case 278n:
+                      {
+                        return (al_truthy(xaBeX64ChkRegP(nth(3n, ins))) ? xaBeX64ChkRegP(nth(4n, ins)) : null);
                       }
                       default:
                       {

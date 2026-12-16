@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 297 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 299 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4548,6 +4548,38 @@ function xaAirBswScanBlks(blocks, b, nb, defs, hasCand) {
   }
 }
 
+/**
+ * Zero-allocation 5-bit pair mask check in `insts[i..n)` (1=or/xor, 2=shl/shr, 4=zext, 8=sar/trunc, 16=bswap):
+ * `xa-air-opt-l-bswap-fn` can only rewrite when `(m & 3) == 3`, `(m & 12) == 12`, or `(m & 16) != 0`.
+ */
+// local
+/** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n @param {bigint} m @returns {bigint} */
+function xaAirBswCandInsts(insts, i, n, m) {
+  if (((i >= n) || ((m & 3n) === 3n) || ((m & 12n) === 12n) || (!((m & 16n) === 0n)))) {
+    return m;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op = xaAirBswOp(ins);
+    const c2 = (((al_len(op) >= 4n) && (al_at(op, 0n) === 108n)) ? al_at(op, 2n) : 0n);
+    const bit = (((c2 === 111n) && al_equal(op, "l.or")) ? 1n : (((c2 === 120n) && al_equal(op, "l.xor")) ? 1n : (((c2 === 115n) && (al_equal(op, "l.shl") || al_equal(op, "l.shr"))) ? 2n : (((c2 === 122n) && al_equal(op, "l.zext")) ? 4n : (((c2 === 115n) && al_equal(op, "l.sar")) ? 8n : (((c2 === 116n) && al_equal(op, "l.trunc")) ? 8n : (((c2 === 98n) && al_equal(op, "l.bswap")) ? 16n : 0n)))))));
+    return xaAirBswCandInsts(insts, al_wrap((i + 1n)), n, (m | bit));
+  }
+}
+
+/** Zero-allocation early-exit check across `blocks[b..nb)` before allocating the `defs` HAMT map. */
+// local
+/** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb @param {bigint} m @returns {boolean} */
+function xaAirBswCandBlks(blocks, b, nb, m) {
+  if ((((m & 3n) === 3n) || ((m & 12n) === 12n) || (!((m & 16n) === 0n)))) {
+    return true;
+  } else if ((b >= nb)) {
+    return null;
+  } else {
+    const insts = xaAirBlkInsts(al_vec_ref(blocks, b));
+    return xaAirBswCandBlks(blocks, al_wrap((b + 1n)), nb, xaAirBswCandInsts(insts, 0n, al_len(insts), m));
+  }
+}
+
 /** Scan one block's instructions for `xa-air-bsw-scan-blks`. */
 // local
 /** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n */
@@ -4565,7 +4597,10 @@ function xaAirBswScanInsts(insts, i, n, defs, hasCand) {
           al_bool((!(d === null))) &&
           (
             al_equal(op, "l.or") ||
-            (al_equal(op, "l.xor") || (al_equal(op, "l.trunc") || al_equal(op, "l.sar")))
+            (
+              al_equal(op, "l.xor") ||
+              (al_equal(op, "l.trunc") || (al_equal(op, "l.sar") || al_equal(op, "l.bswap")))
+            )
           )
         )
     ));
@@ -4632,6 +4667,26 @@ function xaAirBswRwInsts(insts, i, n, defs, valtbl, nid, sub, acc, chg) {
       } else {
         return xaAirBswRwInsts(insts, al_wrap((i + 1n)), n, mapPut(defs, d, ins), valtbl, nid, sub, cons(ins, acc), (al_truthy(chg) ? chg : al_bool((!(al_eq(ins, ins0))))));
       }
+    } else if (((!(d === null)) &&
+      al_equal(op, "l.bswap") &&
+      (xaAirInstFacts(ins) === null) &&
+      (xaListLen(as) === 1n) &&
+      (!(xaAirVsumVar(head(as)) === null)))) {
+      const bi = (defs.get(xaAirVsumVar(head(as))) ?? null);
+      const bty = (
+        ((!(bi === null)) && al_equal(xaAirBswOp(bi), "l.bswap") && pairp(xaAirInstDsts(bi)))
+          ? al_str(xaAirVParamType(head(xaAirInstDsts(bi))))
+          : ""
+      );
+      const bas = (al_equal(bty, dty) ? xaAirInstArgs(bi) : null);
+      const xv = ((pairp(bas) && (tail(bas) === null)) ? xaAirVsumVar(head(bas)) : null);
+      const xdi = ((xv === null) ? null : (defs.get(xv) ?? null));
+      const xty = ((xv === null) ? "" : ((!(xdi === null)) ? al_str(xaAirVParamType(head(xaAirInstDsts(xdi)))) : al_str(xaAirVOpType([sym("var"), xv], valtbl))));
+      if (((!(xv === null)) && al_equal(xty, dty))) {
+        return xaAirBswRwInsts(insts, al_wrap((i + 1n)), n, defs, valtbl, nid, mapPut(sub, d, [sym("var"), xv]), acc, true);
+      } else {
+        return xaAirBswRwInsts(insts, al_wrap((i + 1n)), n, mapPut(defs, d, ins), valtbl, nid, sub, cons(ins, acc), (al_truthy(chg) ? chg : al_bool((!(al_eq(ins, ins0))))));
+      }
     } else {
       return xaAirBswRwInsts(insts, al_wrap((i + 1n)), n, ((d === null) ? defs : mapPut(defs, d, ins)), valtbl, nid, sub, cons(ins, acc), (al_truthy(chg) ? chg : al_bool((!(al_eq(ins, ins0))))));
     }
@@ -4675,7 +4730,7 @@ function xaAirBswRwBlks(blocks, b, nb, defs, valtbl, nid, sub, acc, chg) {
 function xaAirOptLBswapFn(fn) {
   const blocks = xaAirFnBlocks(fn);
   const nb = (vecp(blocks) ? al_len(blocks) : 0n);
-  if ((nb === 0n)) {
+  if (((nb === 0n) || (!(al_truthy(xaAirBswCandBlks(blocks, 0n, nb, 0n)))))) {
     return fn;
   } else {
     const sc = xaAirBswScanBlks(blocks, 0n, nb, new Map(), null);

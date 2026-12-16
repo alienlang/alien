@@ -5150,6 +5150,7 @@ function xaAirOptLvTryLoop(fn, fx, lp, iv) {
   const step = (al_truthy(al_vec_ref(iv, 2n)) ? 8n : 1n);
   const s1P = al_bool((al_vec_ref(iv, 5n) === step));
   const s2P = al_bool((al_vec_ref(iv, 5n) === al_wrap((2n * step))));
+  const s8P = al_bool((al_vec_ref(iv, 5n) === al_wrap((8n * step))));
   const hblk = al_vec_ref(al_vec_ref(fx, 0n), al_vec_ref(lp, 0n));
   const closed = xaAirOptLoopClosedP(
     al_vec_ref(lp, 2n),
@@ -5165,9 +5166,17 @@ function xaAirOptLvTryLoop(fn, fx, lp, iv) {
   );
   const noMap = xaAirOptLicmTagP(xaAirFnAttrs(fn), "acr-preempt");
   if ((!(al_eq(al_vec_ref(iv, 8n), sym("add")) &&
-    (al_truthy(s1P) || al_truthy(s2P)) &&
+    (al_truthy(s1P) || al_truthy(s2P) || al_truthy(s8P)) &&
     al_truthy(xaAirOptLvPureBlkP(hblk))))) {
     return null;
+  } else if (al_truthy(s8P)) {
+    if ((al_truthy(closedTrap) &&
+      al_truthy(xaAirCapAllowedP(xaAirCapBit("ffi"), xaAirFnCaps(fn))) &&
+      al_truthy(xaAirOptLicmTagP(xaAirBlkAttrs(hblk), "lv-bce-fh")))) {
+      return xaAirOptLvTryFfiI64Red(fn, fx, lp, iv);
+    } else {
+      return null;
+    }
   } else if (al_truthy(s2P)) {
     const mm2 = (al_truthy(closed) ? xaAirOptLvMatchFltMm(lp, iv, fx) : null);
     if ((!(mm2 === null))) {

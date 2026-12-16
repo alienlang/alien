@@ -5357,6 +5357,8 @@ xa_air_h2l_lower_arith_or_rt(Ins, Op, Dsts, OrigArgs, Args, Facts, Src, Attrs, V
                         Kfix1,
                         AConst,
                         BConst,
+                        Valtbl,
+                        Blocks,
                         St0
                     );
                     false -> case ((Op =:= "h.div") orelse (Op =:= "h.mod")) of

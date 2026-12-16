@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 78 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 80 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -604,13 +604,55 @@ pub fn xa_macho_scan_word_span(w: Val, pos: Val, end: Val, cur_start: Val, cur_n
     }
 }
 
+/// True when every 4-byte word in `[lo, hi)` of `s` is an AArch64 `NOP` (`0xD503201F`).
+pub fn xa_macho_all_nops_p(s: Val, lo: i64, hi: i64) -> bool {
+    if (lo >= hi) {
+        true
+    } else if (xa_macho_u32_at(s, lo) == 3573751839) {
+        xa_macho_all_nops_p(s, al_wrap((lo + 4)), hi)
+    } else {
+        None
+    }
+}
+
 /// Scan __TEXT,__text in Pass 1 to collect fall-through and cross-candidate non-relocatable merge spans.
-pub fn xa_macho_scan_spans(s: Val, pos: Val, end: Val, rem_cands: Val, cur_start: Val, cur_next: Val, rem_trels: Val, cands_vec: Val, prev_w: Val, spans: Val) -> Val {
+/// Optional `pad-ends` (`{entry_off -> pad_bytes}`) carries compiler-proven dead `(align16-pad)` spans, re-checked
+/// against `cur-start`, a preceding terminator word, and exact `NOP` bytes before suppressing a fall-through edge.
+pub fn xa_macho_scan_spans(s: Val, pos: Val, end: Val, rem_cands: Val, cur_start: Val, cur_next: Val, rem_trels: Val, cands_vec: Val, pad_ends: Val, prev_w: Val, spans: Val) -> Val {
     if (al_wrap((pos + 4)) > end) {
         spans
     } else {
         let hit_cand = (pairp(rem_cands) && (pos == head(rem_cands)));
-        let spans0 = if (al_truthy(&(hit_cand)) && (pos > 0) && (!al_truthy(&(xa_macho_a64_term_p(prev_w))))) {
+        let pad_n = (if (al_truthy(&(hit_cand)) && (!pad_ends.is_none())) { pad_ends.get(pos) } else { None });
+        let pad_ok = if numberp(pad_n) {
+            if (pad_n > 0) {
+                if ((pad_n & 3) == 0) {
+                    if (al_wrap((pos - pad_n)) > cur_start) {
+                        if (pos >= al_wrap((pad_n + 4))) {
+                            if al_truthy(&(xa_macho_a64_term_p(xa_macho_u32_at(s, al_wrap((pos - al_wrap((pad_n + 4)))))))) {
+                                xa_macho_all_nops_p(s, al_wrap((pos - pad_n)), pos)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let spans0 = if (al_truthy(&(hit_cand)) &&
+                (pos > 0) &&
+                (!al_truthy(&(xa_macho_a64_term_p(prev_w)))) &&
+                (!al_truthy(&(pad_ok)))) {
             cons(cons(al_wrap((pos - 4)), pos), spans)
         } else {
             spans
@@ -627,7 +669,7 @@ pub fn xa_macho_scan_spans(s: Val, pos: Val, end: Val, rem_cands: Val, cur_start
         } else {
             xa_macho_scan_word_span(w, pos, end, cur_start1, cur_next1, cands_vec, spans0)
         };
-        xa_macho_scan_spans(s, al_wrap((pos + 4)), end, rem1, cur_start1, cur_next1, rem_tr2, cands_vec, w, spans1)
+        xa_macho_scan_spans(s, al_wrap((pos + 4)), end, rem1, cur_start1, cur_next1, rem_tr2, cands_vec, pad_ends, w, spans1)
     }
 }
 
@@ -766,9 +808,8 @@ pub fn xa_macho_has_unaligned_text_p(defs: Val) -> Val {
     }
 }
 
-/// Analyze __TEXT,__text to compute safe MH_SUBSECTIONS_VIA_SYMBOLS atom roots as flat i64-vecs (zero HAMT churn).
-/// Fails closed to root 0 only (with no BRANCH26 synthesis) if __text size or any text symbol is not 4-byte aligned.
-pub fn xa_macho_analyze_text(text_str: Val, text_sz: Val, locals: Val, globals: Val, trelocs: Val) -> Val {
+/// Analyze __TEXT,__text with optional compiler-proven dead `(align16-pad)` map `pad-ends`.
+pub fn xa_macho_analyze_text_ex(text_str: Val, text_sz: Val, locals: Val, globals: Val, trelocs: Val, pad_ends: Val) -> Val {
     if (text_sz <= 0) {
         cons(None.clone(), None.clone())
     } else if ((!((text_sz & 3) == 0)) ||
@@ -781,11 +822,16 @@ pub fn xa_macho_analyze_text(text_str: Val, text_sz: Val, locals: Val, globals: 
         let cands_vec = cands.clone();
         let trel_offs = xa_macho_sort_ints_asc(xa_macho_collect_trel_offs(trelocs, None));
         let c_next = (if pairp(tail(cands)) { head(tail(cands)) } else { text_sz });
-        let spans0 = xa_macho_scan_spans(text_str, 0, text_sz, tail(cands), 0, c_next, trel_offs, cands_vec, 0, None);
+        let spans0 = xa_macho_scan_spans(text_str, 0, text_sz, tail(cands), 0, c_next, trel_offs, cands_vec, pad_ends, 0, None);
         let spans = xa_macho_sort_spans_asc(spans0);
         let roots = xa_macho_sweep_roots(cands, spans, -1, None);
         cons(roots.clone(), cands_vec)
     }
+}
+
+/// Analyze __TEXT,__text without explicit padding provenance (strictly conservative on every NOP word).
+pub fn xa_macho_analyze_text(text_str: Val, text_sz: Val, locals: Val, globals: Val, trelocs: Val) -> Val {
+    xa_macho_analyze_text_ex(text_str, text_sz, locals, globals, trelocs, None)
 }
 
 /// Encode a (section-ordinal, section-offset) pair into a unique non-negative integer key (3 bits for ord 1..4).
@@ -1298,7 +1344,7 @@ pub fn xa_obj_macho_emit(bundle0: Val) -> Val {
     } else {
         vec![text_sz, data_sz, bss_sz]
     };
-    let t_ana = xa_macho_analyze_text(text_str, text_sz, locals_in, globals_in, trelocs_in);
+    let t_ana = xa_macho_analyze_text_ex(text_str, text_sz, locals_in, globals_in, trelocs_in, xa_obj_b_pad_ends(bundle));
     let roots_vec = head(t_ana);
     let cands_vec = tail(t_ana);
     let rlen = roots_vec.len();

@@ -6802,35 +6802,64 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     return m;
   } else {
     const auto op = al_str(xa_air_inst_op(al_vec_ref(insts, i)));
+    const auto c0 = al_if((al_len(op) >= int64_t{4}), [&]() { return al_at_c<0>(op); }, [&]() { return int64_t{0}; });
+    const auto c2 = al_if((al_len(op) >= int64_t{4}), [&]() { return al_at_c<2>(op); }, [&]() { return int64_t{0}; });
     const auto bit = [&]() -> AlVal {
-      if (al_equal(op, "l.sar")) {
-        return int64_t{4};
-      } else if (al_equal(op, "l.ult")) {
-        return int64_t{8};
-      } else if (al_equal(op, "l.loadx")) {
-        return int64_t{16};
-      } else if (al_equal(op, "l.load")) {
-        return int64_t{128};
-      } else if (al_equal(op, "l.or") || al_equal(op, "l.xor") || al_equal(op, "l.trunc")) {
+      if (c0 == int64_t{104}) {
+        if ((c2 == int64_t{102}) && (al_equal(op, "h.f64.box") || al_equal(op, "h.f64.unbox"))) {
+          return int64_t{32};
+        } else {
+          return int64_t{0};
+        }
+      } else if (!(c0 == int64_t{108})) {
+        return int64_t{0};
+      } else if (c2 == int64_t{115}) {
+        if (al_equal(op, "l.sar")) {
+          return int64_t{4};
+        } else if (al_equal(op, "l.sdiv")) {
+          return int64_t{64};
+        } else {
+          return int64_t{0};
+        }
+      } else if (c2 == int64_t{117}) {
+        if (al_equal(op, "l.ult")) {
+          return int64_t{8};
+        } else if (al_equal(op, "l.udiv")) {
+          return int64_t{64};
+        } else {
+          return int64_t{0};
+        }
+      } else if (c2 == int64_t{108}) {
+        if (al_equal(op, "l.load")) {
+          return int64_t{128};
+        } else if (al_equal(op, "l.loadx")) {
+          return int64_t{16};
+        } else {
+          return int64_t{0};
+        }
+      } else if (c2 == int64_t{102}) {
+        if (al_equal(op, "l.fcmp") ||
+          al_equal(op, "l.fmin") ||
+          al_equal(op, "l.fmax") ||
+          al_equal(op, "l.fsub") ||
+          al_equal(op, "l.fneg") ||
+          al_equal(op, "l.fabs") ||
+          al_equal(op, "l.fadd") ||
+          al_equal(op, "l.fmul") ||
+          al_equal(op, "l.fdiv") ||
+          al_equal(op, "l.fsqrt") ||
+          al_equal(op, "l.ffloor") ||
+          al_equal(op, "l.fceil") ||
+          al_equal(op, "l.ftrunc")) {
+          return int64_t{32};
+        } else {
+          return int64_t{0};
+        }
+      } else if (((c2 == int64_t{111}) && al_equal(op, "l.or")) ||
+        ((c2 == int64_t{120}) && al_equal(op, "l.xor")) ||
+        ((c2 == int64_t{116}) && al_equal(op, "l.trunc")) ||
+        ((c2 == int64_t{98}) && al_equal(op, "l.bswap"))) {
         return int64_t{256};
-      } else if (al_equal(op, "l.sdiv") || al_equal(op, "l.udiv")) {
-        return int64_t{64};
-      } else if (al_equal(op, "l.fcmp") ||
-        al_equal(op, "l.fmin") ||
-        al_equal(op, "l.fmax") ||
-        al_equal(op, "l.fsub") ||
-        al_equal(op, "l.fneg") ||
-        al_equal(op, "l.fabs") ||
-        al_equal(op, "l.fadd") ||
-        al_equal(op, "l.fmul") ||
-        al_equal(op, "l.fdiv") ||
-        al_equal(op, "l.fsqrt") ||
-        al_equal(op, "l.ffloor") ||
-        al_equal(op, "l.fceil") ||
-        al_equal(op, "l.ftrunc") ||
-        al_equal(op, "h.f64.box") ||
-        al_equal(op, "h.f64.unbox")) {
-        return int64_t{32};
       } else {
         return int64_t{0};
       }

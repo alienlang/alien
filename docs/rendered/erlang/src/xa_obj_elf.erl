@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 167 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 169 fns, 0 structs | 1 effectful]
 -module(alien_mod).
--export([xa_obj_mk_bundle/15, xa_obj_b_arch/1, xa_obj_b_os/1, xa_obj_b_fmt/1, xa_obj_b_lib_p/1, xa_obj_b_lib_pfx/1, xa_obj_b_minos/1, xa_obj_b_sdk/1, xa_obj_b_text/1, xa_obj_b_data/1, xa_obj_b_bss/1, xa_obj_b_trelocs/1, xa_obj_b_drelocs/1, xa_obj_b_locals/1, xa_obj_b_globals/1, xa_obj_b_exts/1, xa_obj_mk_treloc/6, xa_obj_tr_off/1, xa_obj_tr_kind/1, xa_obj_tr_skind/1, xa_obj_tr_sname/1, xa_obj_tr_addend/1, xa_obj_tr_nextoff/1, xa_obj_mk_dreloc/4, xa_obj_dr_off/1, xa_obj_dr_skind/1, xa_obj_dr_sname/1, xa_obj_dr_addend/1, xa_obj_mk_sym/5, xa_obj_sym_name/1, xa_obj_sym_sec/1, xa_obj_sym_off/1, xa_obj_sym_size/1, xa_obj_sym_kind/1, xa_obj_lbl_name/1, xa_obj_lbl_off/2, xa_obj_num_lbl_def/5, xa_obj_map_num_trelocs/6, xa_obj_map_num_drelocs/6, xa_obj_elf_push_u16/2, xa_obj_elf_push_u32/2, xa_obj_elf_push_u64/2, xa_obj_elf_push_cstr/2, xa_obj_elf_close_blk/2, xa_obj_elf_join_done/1, xa_obj_elf_u64_str/1, xa_obj_elf_blist_str_loop/4, xa_obj_elf_vec_str_loop/6, xa_obj_elf_payload_str/1, xa_obj_elf_zeros_str/1, xa_obj_elf_push_bytes_list/2, xa_obj_elf_payload_len/1, xa_obj_elf_align/2, xa_obj_elf_sec_shndx/1, xa_obj_elf_sym_type/1, xa_obj_elf_sort_unique_strs/2, xa_obj_sym_name_valid_p/1, xa_obj_elf_check_exts/2, xa_obj_elf_push_rela/5, xa_obj_elf_chk_pic_addend/2, xa_obj_elf_resolve_local/3, xa_obj_elf_resolve_ext/2, xa_obj_elf_decode_x64_treloc/4, xa_obj_elf_emit_x64_treloc/5, xa_obj_elf_push_ehdr/5, xa_obj_elf_push_shdr/11, xa_obj_elf_private_lbl_p/1, xa_obj_elf_merge_ints/3, xa_obj_elf_merge_runs/2, xa_obj_elf_sort_runs/1, xa_obj_elf_sort_ints/1, xa_obj_elf_singletons/2, xa_obj_elf_next_map/3, xa_obj_bss_drop/2, xa_obj_prune_bss_bundle/1, xa_obj_mark_ro_ok/1, xa_obj_x64_data_defs/4, xa_air_raw_data_ro_p/1, xa_obj_rodata_sec_p/1, xa_obj_split_rodata_bundle/1, xa_obj_elf_emit/1, xa_obj_bytes_to_strs/2, xa_obj_write_file/2, xa_ffi_cstr_saved_regs/2, xa_ffi_cstr_clone_one/7]).
+-export([xa_obj_mk_bundle/15, xa_obj_b_arch/1, xa_obj_b_os/1, xa_obj_b_fmt/1, xa_obj_b_lib_p/1, xa_obj_b_lib_pfx/1, xa_obj_b_minos/1, xa_obj_b_sdk/1, xa_obj_b_text/1, xa_obj_b_data/1, xa_obj_b_bss/1, xa_obj_b_trelocs/1, xa_obj_b_drelocs/1, xa_obj_b_locals/1, xa_obj_b_globals/1, xa_obj_b_exts/1, xa_obj_mk_treloc/6, xa_obj_tr_off/1, xa_obj_tr_kind/1, xa_obj_tr_skind/1, xa_obj_tr_sname/1, xa_obj_tr_addend/1, xa_obj_tr_nextoff/1, xa_obj_mk_dreloc/4, xa_obj_dr_off/1, xa_obj_dr_skind/1, xa_obj_dr_sname/1, xa_obj_dr_addend/1, xa_obj_mk_sym/5, xa_obj_sym_name/1, xa_obj_sym_sec/1, xa_obj_sym_off/1, xa_obj_sym_size/1, xa_obj_sym_kind/1, xa_obj_lbl_name/1, xa_obj_lbl_off/2, xa_obj_num_lbl_def/5, xa_obj_map_num_trelocs/6, xa_obj_map_num_drelocs/6, xa_obj_elf_push_u16/2, xa_obj_elf_push_u32/2, xa_obj_elf_push_u64/2, xa_obj_elf_push_cstr/2, xa_obj_elf_close_blk/2, xa_obj_elf_join_done/1, xa_obj_elf_u64_str/1, xa_obj_elf_blist_str_loop/4, xa_obj_elf_vec_str_loop/6, xa_obj_elf_payload_str/1, xa_obj_elf_zeros_str/1, xa_obj_elf_push_bytes_list/2, xa_obj_elf_payload_len/1, xa_obj_elf_align/2, xa_obj_elf_sec_shndx/1, xa_obj_elf_sym_type/1, xa_obj_elf_sort_unique_strs/2, xa_obj_sym_name_valid_p/1, xa_obj_elf_check_exts/2, xa_obj_elf_push_rela/5, xa_obj_elf_chk_pic_addend/2, xa_obj_elf_resolve_local/3, xa_obj_elf_resolve_ext/2, xa_obj_elf_decode_x64_treloc/4, xa_obj_elf_emit_x64_treloc/5, xa_obj_elf_push_ehdr/5, xa_obj_elf_push_shdr/11, xa_obj_elf_private_lbl_p/1, xa_obj_elf_merge_ints/3, xa_obj_elf_merge_runs/2, xa_obj_elf_sort_runs/1, xa_obj_elf_sort_ints/1, xa_obj_elf_singletons/2, xa_obj_elf_next_map/3, xa_obj_bss_drop/2, xa_obj_prune_bss_bundle/1, xa_obj_mark_ro_ok/1, xa_obj_set_pad_ends/2, xa_obj_b_pad_ends/1, xa_obj_x64_data_defs/4, xa_air_raw_data_ro_p/1, xa_obj_rodata_sec_p/1, xa_obj_split_rodata_bundle/1, xa_obj_elf_emit/1, xa_obj_bytes_to_strs/2, xa_obj_write_file/2, xa_ffi_cstr_saved_regs/2, xa_ffi_cstr_clone_one/7]).
 
 %% Construct a unified relocatable object bundle consumed by ELF64 and Mach-O emitters.
 xa_obj_mk_bundle(Arch, Os, ObjFmt, LibP, LibPfx, Minos, Sdk, TextBytes, DataBytes, BssSize, TextRelocs, DataRelocs, LocalDefs, GlobalDefs, ExtSyms) ->
@@ -940,6 +940,25 @@ xa_obj_set_field(Xs, N, V, I, Acc) ->
 %% Mark a compiler-lowered ObjBundle (field 18 = `'ro-split-ok`) as obeying Alien's whole-bundle `.data` layout contract.
 xa_obj_mark_ro_ok(B) ->
     xa_obj_set_field(B, 18, 'ro-split-ok', 0, nil).
+
+%% Attach optional compiler-proven dead inter-function alignment padding map `{entry_off -> pad_bytes}` (field 19).
+xa_obj_set_pad_ends(B, Pm) ->
+    case (Pm =:= nil orelse Pm =:= []) of
+        true -> B;
+        false -> xa_obj_set_field(B, 19, Pm, 0, nil)
+    end.
+
+%% Return optional dead inter-function alignment padding map (field 19) of an ObjBundle, or nil.
+xa_obj_b_pad_ends(B) ->
+    case (xa_list_len(B) > 19) of
+        true ->
+            M = al_nth(19, B),
+            case is_map(M) of
+                true -> M;
+                false -> nil
+            end;
+        false -> nil
+    end.
 
 %% Sum exact x86-64 `.data` payload bytes up to an explicit label/align terminator (op 0/50/51); unknown opcodes fail closed to 0.
 % local
@@ -2105,7 +2124,7 @@ xa_obj_split_rodata_bundle(Bundle) ->
                                                 false -> xa_obj_ro_remap_drels(Drelocs, KeptIvs, al_len(KeptIvs), RoSet, nil)
                                             end,
                                             Tail0 = xa_obj_bss_drop(Bundle, 15),
-                                            Nb = xa_append_fast(
+                                            Nb0 = xa_append_fast(
                                                 xa_obj_mk_bundle(
                                                     xa_obj_b_arch(Bundle),
                                                     xa_obj_b_os(Bundle),
@@ -2136,6 +2155,7 @@ xa_obj_split_rodata_bundle(Bundle) ->
                                                     false -> nil
                                                 end
                                             ),
+                                            Nb = xa_obj_set_pad_ends(Nb0, xa_obj_b_pad_ends(Bundle)),
                                             al_cons(RoStr, Nb)
                                     end
                             end

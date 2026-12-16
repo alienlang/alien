@@ -1204,6 +1204,7 @@ fn xav_a64_csp_rt_nogc_names() -> Vec<Val> {
         "rt_ffi_write_zigzag_array",
         "rt_ffi_write_bytes",
         "rt_ffi_write_i64_dec",
+        "rt_ffi_crc32",
         "rt_ffi_crc32c",
         "rt_ffi_find_byte",
         "rt_ffi_write_i32_vec",

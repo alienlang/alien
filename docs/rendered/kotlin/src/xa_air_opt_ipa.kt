@@ -4401,7 +4401,7 @@ private fun xaBeX64OvfSlotSafeP(op: Any?, ins: Any?): Any? {
             op == 264L ||
             op == 265L ||
             (op >= 268L && op <= 270L) ||
-            (op >= 273L && op <= 276L)) -> {
+            (op >= 273L && op <= 278L)) -> {
             return true
         }
         (op == 79L || op == 81L || op == 92L || op == 95L || op == 97L || op == 114L || op == 259L) -> {
@@ -4661,7 +4661,7 @@ private fun xaBeX64TcOvfBadRbpOpP(op: Any?, ins: Any?): Any? {
                 op == 264L ||
                 op == 265L ||
                 (op >= 268L && op <= 270L) ||
-                (op >= 273L && op <= 276L)) -> {
+                (op >= 273L && op <= 278L)) -> {
                 true
             }
             (op == 18L ||

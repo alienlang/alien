@@ -2412,7 +2412,8 @@
             (cons (xa-air-opt-kb-st-check (not (null (car (xa-air-verify-mod m0)))) "p2-audit-fixture-verify")
               (append (xa-air-opt-p2-st-checks m-iso "p2-iso")
                 (append (xa-air-opt-p2-st-checks m-full "p2-full")
-                  (append (xa-air-opt-p2-r2-reg-checks) (xa-air-opt-u64-ct-reg-checks)))))
+                  (append (xa-air-opt-p2-r2-reg-checks)
+                    (append (xa-air-opt-u64-ct-reg-checks) (xa-air-opt-h3-audit-checks))))))
             nil))))))
 
 ;; Count instructions with opcode `op` inside the named block `bnm` of function `fn` (-1 if block absent).
@@ -2623,3 +2624,97 @@
                                            (fx= (xa-air-opt-u64-rt-cnt f-copy "rt_w1d_i64_to_val") 0)
                                            (fx= (xa-air-opt-u64-rt-cnt f-copy "rt_i64_to_val") 1))
                 "u64-copy-popcnt-elided-rt-i64"))))))))
+
+;; Scan Mach-O 64-bit little-endian `LC_SYMTAB` entries in `m` and return `n_desc` of symbol `want` (or -1).
+(def- xa-air-opt-h3-macho-sym-ndesc-loop (m (p i64) (n i64) (stroff i64) want) -> i64
+  (if (fx<= n 0)
+    -1
+    (let* ((strx (xa-macho-u32-at m p))
+           (spos (fx+ stroff strx))
+           (wl (len want)))
+      (if (and (fx<= (fx+ spos (fx+ wl 1)) (len m))
+               (string-eq-at m spos want)
+               (fx= (byte m (fx+ spos wl)) 0))
+        (fxor (fxand (byte m (fx+ p 6)) 255) (fxshl (fxand (byte m (fx+ p 7)) 255) 8))
+        (xa-air-opt-h3-macho-sym-ndesc-loop m (fx+ p 16) (fx- n 1) stroff want)))))
+
+(def- xa-air-opt-h3-macho-sym-ndesc-cmd (m (off i64) (rem i64) want) -> i64
+  (if (fx<= rem 0)
+    -1
+    (let ((cmd (xa-macho-u32-at m off))
+          (csz (xa-macho-u32-at m (fx+ off 4))))
+      (if (fx= cmd 2)
+        (xa-air-opt-h3-macho-sym-ndesc-loop m (xa-macho-u32-at m (fx+ off 8))
+          (xa-macho-u32-at m (fx+ off 12)) (xa-macho-u32-at m (fx+ off 16)) want)
+        (xa-air-opt-h3-macho-sym-ndesc-cmd m (fx+ off csz) (fx- rem 1) want)))))
+
+;; Structural unit checks for Wave H-3: Mach-O explicit `pad-ends` provenance splitting vs live entry/middle/branch NOP
+;; fallthrough preservation (including end-to-end `xa-obj-macho-emit` with `__const` split + N_ALT_ENTRY), Leaf CSE, and --lib -O2 align16.
+(def- xa-air-opt-h3-audit-checks ()
+  (let* ((code-ent (bytes-concat (list (bytes-u32 3573751839) (bytes-u32 3596551104))))
+         (code-nop (bytes-concat (list (bytes-u32 3596551104) (bytes-u32 3573751839) (bytes-u32 3596551104))))
+         (code-fwd (bytes-concat (list (bytes-u32 335544322) (bytes-u32 3596551104) (bytes-u32 3573751839) (bytes-u32 3596551104))))
+         (g2 (list (xa-obj-mk-sym "f0" 'text 0 4 'func) (xa-obj-mk-sym "f8" 'text 8 4 'func)))
+         (ge (list (xa-obj-mk-sym "f0" 'text 0 4 'func) (xa-obj-mk-sym "f4" 'text 4 4 'func)))
+         (g3 (list (xa-obj-mk-sym "f0" 'text 0 4 'func) (xa-obj-mk-sym "f4" 'text 4 4 'func)
+                   (xa-obj-mk-sym "f8" 'text 8 4 'func)))
+         (gf (list (xa-obj-mk-sym "f0" 'text 0 4 'func) (xa-obj-mk-sym "f12" 'text 12 4 'func)))
+         (pe8 (put (map) 8 4))
+         (ro-loc (list (xa-obj-mk-sym "xstr_h3" 'data 0 8 'obj)))
+         (b-pad (xa-obj-set-pad-ends
+                  (xa-obj-mark-ro-ok (xa-obj-mk-bundle "aarch64" "darwin" "macho64" t "" 0 0 code-nop "hello_h3" 0 nil nil ro-loc g2 nil))
+                  pe8))
+         (sp-pad (xa-obj-split-rodata-bundle b-pad))
+         (mo-pad (xa-obj-macho-emit b-pad))
+         (nd-f8 (xa-air-opt-h3-macho-sym-ndesc-cmd mo-pad 32 (xa-macho-u32-at mo-pad 16) "_f8"))
+         (b-ent (xa-obj-set-pad-ends
+                  (xa-obj-mark-ro-ok (xa-obj-mk-bundle "aarch64" "darwin" "macho64" t "" 0 0 code-ent "hello_h3" 0 nil nil ro-loc ge nil))
+                  (put (map) 4 4)))
+         (mo-ent (xa-obj-macho-emit b-ent))
+         (nd-f4 (xa-air-opt-h3-macho-sym-ndesc-cmd mo-ent 32 (xa-macho-u32-at mo-ent 16) "_f4"))
+         (r-raw (car (xa-macho-analyze-text code-nop 12 nil g2 nil)))
+         (r-nop (car (xa-macho-analyze-text-ex code-nop 12 nil g3 nil pe8)))
+         (r-fwd (car (xa-macho-analyze-text code-fwd 16 nil gf nil)))
+         (cse-src (cat "(air-module h3_cse\n"
+                       "  (func f ((p i64)) -> (i64)\n"
+                       "    (attrs (caps ffi))\n"
+                       "    (block entry ((p i64))\n"
+                       "      (= (q1 i64) (l.shr p (i 3)))\n"
+                       "      (= (q2 i64) (l.shr p (i 3)))\n"
+                       "      (= (r i64) (l.add q1 q2))\n"
+                       "      (ret r))))\n"))
+         (cpr (xa-air-parse-str cse-src))
+         (cfn (if (xa-air-err-p cpr) nil (xa-be-leaf-cse-fn (car (xa-air-mod-funcs (cdr cpr))))))
+         (cm0 (xa-cmod-new))
+         (cm-o2 (xa-cmod-set-o2 cm0 t))
+         (cm-os (xa-cmod-set-o2 cm0 'size))
+         (uir (list '((0 "xfn_h3") (4 0 7) (21))))
+         (uir-a64 (list '((lbl "xfn_h3") (ret))))
+         (lmod (if (xa-air-err-p cpr) nil (cdr cpr)))
+         (al-o2 (if (null lmod) nil (xa-obj-align-uirs-if t cm-o2 lmod uir nil)))
+         (al-a64 (if (null lmod) nil (xa-obj-align-uirs-if t cm-o2 lmod uir-a64 t)))
+         (al-o1 (if (null lmod) nil (xa-obj-align-uirs-if t cm0 lmod uir nil)))
+         (al-os (if (null lmod) nil (xa-obj-align-uirs-if t cm-os lmod uir nil)))
+         (al-sa (if (null lmod) nil (xa-obj-align-uirs-if nil cm-o2 lmod uir nil))))
+    (list
+      (xa-air-opt-kb-st-check (and (fx> (len (car sp-pad)) 0)
+                                   (equal (xa-obj-b-pad-ends (cdr sp-pad)) pe8)
+                                   (not (and (fx> (xa-list-len (cdr sp-pad)) 18) (eq (nth 18 (cdr sp-pad)) 'ro-split-ok)))
+                                   (string-eq-at mo-pad 184 "__const") (fx= (byte mo-pad 191) 0)
+                                   (fx= nd-f8 0)
+                                   (fx= (i64-vec-len r-raw) 1) (fx= (i64-vec-ref r-raw 0) 0))
+        "h3-macho-align16-pad-e2e-const-split-preserves-pad-ends")
+      (xa-air-opt-kb-st-check (fx= nd-f4 512)
+        "h3-macho-entry-nop-e2e-keeps-n-alt-entry")
+      (xa-air-opt-kb-st-check (and (fx= (i64-vec-len r-nop) 2) (fx= (i64-vec-ref r-nop 0) 0) (fx= (i64-vec-ref r-nop 1) 4))
+        "h3-macho-sym-on-nop-refuses-pad-split")
+      (xa-air-opt-kb-st-check (and (fx= (i64-vec-len r-fwd) 1) (fx= (i64-vec-ref r-fwd 0) 0))
+        "h3-macho-fwd-br-to-nop-keeps-fallthrough")
+      (xa-air-opt-kb-st-check (and (not (null cfn))
+                                   (fx= (xa-air-opt-loop-st-nop-insts (xa-air-blk-insts (vec-ref (xa-air-fn-blocks cfn) 0))
+                                          0 (vec-len (xa-air-blk-insts (vec-ref (xa-air-fn-blocks cfn) 0))) "l.shr" 0) 1))
+        "h3-leaf-cse-dedups-shr")
+      (xa-air-opt-kb-st-check (and (pairp al-o2) (equal (car (car al-o2)) '(51))
+                                   (pairp al-a64) (equal (car (car al-a64)) '(align16-pad))
+                                   (equal al-o1 uir) (equal al-os uir) (equal al-sa uir))
+        "h3-lib-o2-strict-align16-only"))))

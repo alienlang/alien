@@ -673,7 +673,9 @@ function xaBeA64RtFixedArity1(rtName) {
           al_equal(rtName, "rt_equal_bool") ||
           al_equal(rtName, "rt_ffi_crc32c"))) {
           return 2n;
-        } else if ((al_equal(rtName, "rt_b_map_fold") || al_equal(rtName, "rt_ryu_format"))) {
+        } else if ((al_equal(rtName, "rt_b_map_fold") ||
+          al_equal(rtName, "rt_ryu_format") ||
+          al_equal(rtName, "rt_ffi_crc32"))) {
           return 3n;
         } else {
           return -1n;

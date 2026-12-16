@@ -864,72 +864,22 @@ fun xaAirOptLCfgDce(fn: Any?): Any? {
 // Every folded predicate becomes a compile-time b1 constant without extending any SSA live range (MIR Rule R1).
 // True for FFI runtime calls that enforce the Tier-1 `sandbox == 2` trap on entry and never mutate TC[sandbox].
 fun xaAirOptLSbposRtGatedP(rtn: Any?): Any? {
-    return (rtn == "rt_ffi_find_json_special" ||
-        rtn == "rt_ffi_skip_json_ws" ||
-        rtn == "rt_ffi_span_eq" ||
-        rtn == "rt_ffi_memeq" ||
-        rtn == "rt_ffi_copy_at" ||
-        rtn == "rt_ffi_memcpy" ||
-        rtn == "rt_ffi_memset" ||
-        rtn == "rt_ffi_read_u8" ||
-        rtn == "rt_ffi_write_u8" ||
-        rtn == "rt_ffi_read_i64" ||
-        rtn == "rt_ffi_read_i64_fx" ||
-        rtn == "rt_ffi_write_i64" ||
-        rtn == "rt_ffi_read_i32" ||
-        rtn == "rt_ffi_read_u32" ||
-        rtn == "rt_ffi_write_i32" ||
-        rtn == "rt_ffi_read_u32_be" ||
-        rtn == "rt_ffi_write_u32_be" ||
-        rtn == "rt_ffi_read_u64_be" ||
-        rtn == "rt_ffi_write_u64_be" ||
-        rtn == "rt_ffi_read_f64" ||
-        rtn == "rt_ffi_write_f64" ||
-        rtn == "rt_ffi_read_f32" ||
-        rtn == "rt_ffi_write_f32" ||
-        rtn == "rt_ffi_f64_dot_ptr_u" ||
-        rtn == "rt_ffi_parse_f64_to" ||
-        rtn == "rt_ffi_scan_copy_json_str" ||
-        rtn == "rt_ffi_parse_i64_to" ||
-        rtn == "rt_ffi_read_leb128_to" ||
-        rtn == "rt_ffi_read_zigzag_to" ||
-        rtn == "rt_ffi_read_zigzag_array" ||
-        rtn == "rt_ffi_write_leb128" ||
-        rtn == "rt_ffi_write_zigzag" ||
-        rtn == "rt_ffi_write_zigzag_from" ||
-        rtn == "rt_ffi_write_zigzag_array" ||
-        rtn == "rt_ffi_write_bytes" ||
-        rtn == "rt_ffi_write_i64_dec" ||
-        rtn == "rt_ffi_crc32c" ||
-        rtn == "rt_ffi_xxh64" ||
-        rtn == "rt_ffi_find_byte" ||
-        rtn == "rt_ffi_write_i32_vec")
+    return (stringp(rtn) &&
+        (stringEqAt(rtn, 0L, "rt_ffi_")) != null &&
+        (xaSetHas(
+            rtn,
+            " rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_f64_dot_ptr_u rt_ffi_parse_f64_to rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec "
+        )) != null)
 }
 
 // True for verified call.rt targets that cannot mutate TC[sandbox] (Tier-1 FFI, read-only scan/string, pure numeric).
 fun xaAirOptLSbposRtPureP(rtn: Any?): Any? {
     return (xaAirOptLSbposRtGatedP(rtn) != null ||
-        rtn == "rt_b_bytes_find_json_special" ||
-        rtn == "rt_b_bytes_skip_json_ws" ||
-        rtn == "rt_b_bytes_find_byte" ||
-        rtn == "rt_b_bytes_find_byte_in" ||
-        rtn == "rt_b_bytes_find_html_special" ||
-        rtn == "rt_b_bytes_u32_at" ||
-        rtn == "rt_b_string_eq_at" ||
-        rtn == "rt_b_str_eq" ||
-        rtn == "rt_b_char_code_at" ||
-        rtn == "rt_add2" ||
-        rtn == "rt_sub2" ||
-        rtn == "rt_mul2" ||
-        rtn == "rt_add2_fold" ||
-        rtn == "rt_sub2_fold" ||
-        rtn == "rt_mul2_fold" ||
-        rtn == "rt_b_lt" ||
-        rtn == "rt_b_le" ||
-        rtn == "rt_b_gt" ||
-        rtn == "rt_b_ge" ||
-        rtn == "rt_b_eq" ||
-        rtn == "rt_f64_unbox")
+        (stringp(rtn) &&
+            (xaSetHas(
+                rtn,
+                " rt_b_bytes_find_json_special rt_b_bytes_skip_json_ws rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_find_html_special rt_b_bytes_u32_at rt_b_string_eq_at rt_b_str_eq rt_b_char_code_at rt_add2 rt_sub2 rt_mul2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_b_lt rt_b_le rt_b_gt rt_b_ge rt_b_eq rt_f64_unbox "
+            )) != null))
 }
 
 // Allowlist of non-call AIR-L/AIR-H instructions that cannot mutate TC[sandbox] (all stores/calls clear by default).
@@ -1166,31 +1116,12 @@ fun xaAirOptLSbposRtNzArgs(rtn: Any?, args: Any?, zeroM: Any?, nzM: Any?): Any? 
             val m1 = (nzM + (p1 to true))
             return xaAirOptLSbposMaybePut(m1, xaAirOptLSbposNthVarName(args, 4L))
         }
-        (rtn == "rt_ffi_read_u8" ||
-            rtn == "rt_ffi_write_u8" ||
-            rtn == "rt_ffi_read_i64" ||
-            rtn == "rt_ffi_read_i64_fx" ||
-            rtn == "rt_ffi_write_i64" ||
-            rtn == "rt_ffi_read_i32" ||
-            rtn == "rt_ffi_read_u32" ||
-            rtn == "rt_ffi_write_i32" ||
-            rtn == "rt_ffi_read_u32_be" ||
-            rtn == "rt_ffi_write_u32_be" ||
-            rtn == "rt_ffi_read_u64_be" ||
-            rtn == "rt_ffi_write_u64_be" ||
-            rtn == "rt_ffi_read_f64" ||
-            rtn == "rt_ffi_write_f64" ||
-            rtn == "rt_ffi_read_f32" ||
-            rtn == "rt_ffi_write_f32" ||
-            rtn == "rt_ffi_write_leb128" ||
-            rtn == "rt_ffi_write_zigzag" ||
-            rtn == "rt_ffi_write_bytes" ||
-            rtn == "rt_ffi_write_i64_dec" ||
-            rtn == "rt_ffi_crc32c" ||
-            rtn == "rt_ffi_xxh64" ||
-            rtn == "rt_ffi_find_byte" ||
-            rtn == "rt_ffi_write_i32_vec" ||
-            rtn == "rt_ffi_ptr_add") -> {
+        (stringp(rtn) &&
+            (stringEqAt(rtn, 0L, "rt_ffi_")) != null &&
+            (xaSetHas(
+                rtn,
+                " rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec rt_ffi_ptr_add "
+            )) != null) -> {
             return (nzM + (p1 to true))
         }
         else -> {
@@ -1201,28 +1132,12 @@ fun xaAirOptLSbposRtNzArgs(rtn: Any?, args: Any?, zeroM: Any?, nzM: Any?): Any? 
 
 // True when a `call.rt` target is verified to return a tagged fixnum on every normal-return path.
 fun xaAirOptLSbposRtFixRetP(rtn: Any?): Any? {
-    return (rtn == "rt_ffi_read_u8" ||
-        rtn == "rt_ffi_read_i64_fx" ||
-        rtn == "rt_ffi_read_i32" ||
-        rtn == "rt_ffi_read_u32" ||
-        rtn == "rt_ffi_read_u32_be" ||
-        rtn == "rt_ffi_scan_copy_json_str" ||
-        rtn == "rt_ffi_parse_i64_to" ||
-        rtn == "rt_ffi_parse_f64_to" ||
-        rtn == "rt_ffi_read_leb128_to" ||
-        rtn == "rt_ffi_read_zigzag_to" ||
-        rtn == "rt_ffi_read_zigzag_array" ||
-        rtn == "rt_ffi_write_leb128" ||
-        rtn == "rt_ffi_write_zigzag" ||
-        rtn == "rt_ffi_write_zigzag_from" ||
-        rtn == "rt_ffi_write_zigzag_array" ||
-        rtn == "rt_ffi_write_bytes" ||
-        rtn == "rt_ffi_write_i64_dec" ||
-        rtn == "rt_ffi_crc32c" ||
-        rtn == "rt_ffi_find_byte" ||
-        rtn == "rt_ffi_write_i32_vec" ||
-        rtn == "rt_ffi_find_json_special" ||
-        rtn == "rt_ffi_skip_json_ws")
+    return (stringp(rtn) &&
+        (stringEqAt(rtn, 0L, "rt_ffi_")) != null &&
+        (xaSetHas(
+            rtn,
+            " rt_ffi_read_u8 rt_ffi_read_i64_fx rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_read_u32_be rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_parse_f64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_find_byte rt_ffi_write_i32_vec rt_ffi_find_json_special rt_ffi_skip_json_ws "
+        )) != null)
 }
 
 // True when operand `opnd` is a proven fixnum SSA variable under `fix-v` (raw `'imm-i` immediates are never

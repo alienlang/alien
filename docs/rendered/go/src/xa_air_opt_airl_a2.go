@@ -1072,46 +1072,20 @@ func xaAirOptLCfgDce(fn any) any {
 // Every folded predicate becomes a compile-time b1 constant without extending any SSA live range (MIR Rule R1).
 // True for FFI runtime calls that enforce the Tier-1 `sandbox == 2` trap on entry and never mutate TC[sandbox].
 func xaAirOptLSbposRtGatedP(rtn any) any {
-	return (alEqual(rtn, "rt_ffi_find_json_special") ||
-		alEqual(rtn, "rt_ffi_skip_json_ws") ||
-		alEqual(rtn, "rt_ffi_span_eq") ||
-		alEqual(rtn, "rt_ffi_memeq") ||
-		alEqual(rtn, "rt_ffi_copy_at") ||
-		alEqual(rtn, "rt_ffi_memcpy") ||
-		alEqual(rtn, "rt_ffi_memset") ||
-		alEqual(rtn, "rt_ffi_read_u8") ||
-		alEqual(rtn, "rt_ffi_write_u8") ||
-		alEqual(rtn, "rt_ffi_read_i64") ||
-		alEqual(rtn, "rt_ffi_read_i64_fx") ||
-		alEqual(rtn, "rt_ffi_write_i64") ||
-		alEqual(rtn, "rt_ffi_read_i32") ||
-		alEqual(rtn, "rt_ffi_read_u32") ||
-		alEqual(rtn, "rt_ffi_write_i32") ||
-		alEqual(rtn, "rt_ffi_read_u32_be") ||
-		alEqual(rtn, "rt_ffi_write_u32_be") ||
-		alEqual(rtn, "rt_ffi_read_u64_be") ||
-		alEqual(rtn, "rt_ffi_write_u64_be") ||
-		alEqual(rtn, "rt_ffi_read_f64") ||
-		alEqual(rtn, "rt_ffi_write_f64") ||
-		alEqual(rtn, "rt_ffi_read_f32") ||
-		alEqual(rtn, "rt_ffi_write_f32") ||
-		alEqual(rtn, "rt_ffi_f64_dot_ptr_u") ||
-		alEqual(rtn, "rt_ffi_parse_f64_to") ||
-		alEqual(rtn, "rt_ffi_scan_copy_json_str") ||
-		alEqual(rtn, "rt_ffi_parse_i64_to") ||
-		alEqual(rtn, "rt_ffi_read_leb128_to") ||
-		alEqual(rtn, "rt_ffi_read_zigzag_to") ||
-		alEqual(rtn, "rt_ffi_read_zigzag_array") ||
-		alEqual(rtn, "rt_ffi_write_leb128") ||
-		alEqual(rtn, "rt_ffi_write_zigzag") ||
-		alEqual(rtn, "rt_ffi_write_zigzag_from") ||
-		alEqual(rtn, "rt_ffi_write_zigzag_array") ||
-		alEqual(rtn, "rt_ffi_write_bytes") ||
-		alEqual(rtn, "rt_ffi_write_i64_dec") ||
-		alEqual(rtn, "rt_ffi_crc32c") ||
-		alEqual(rtn, "rt_ffi_xxh64") ||
-		alEqual(rtn, "rt_ffi_find_byte") ||
-		alEqual(rtn, "rt_ffi_write_i32_vec"))
+	return alAnd(
+		stringp(rtn),
+		func() any {
+			return alAnd(
+				stringEqAt(rtn, 0, "rt_ffi_"),
+				func() any {
+					return xaSetHas(
+						rtn,
+						" rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_f64_dot_ptr_u rt_ffi_parse_f64_to rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec ",
+					)
+				},
+			)
+		},
+	)
 }
 
 // True for verified call.rt targets that cannot mutate TC[sandbox] (Tier-1 FFI, read-only scan/string, pure numeric).
@@ -1119,27 +1093,15 @@ func xaAirOptLSbposRtPureP(rtn any) any {
 	return alOr(
 		xaAirOptLSbposRtGatedP(rtn),
 		func() any {
-			return (alEqual(rtn, "rt_b_bytes_find_json_special") ||
-				alEqual(rtn, "rt_b_bytes_skip_json_ws") ||
-				alEqual(rtn, "rt_b_bytes_find_byte") ||
-				alEqual(rtn, "rt_b_bytes_find_byte_in") ||
-				alEqual(rtn, "rt_b_bytes_find_html_special") ||
-				alEqual(rtn, "rt_b_bytes_u32_at") ||
-				alEqual(rtn, "rt_b_string_eq_at") ||
-				alEqual(rtn, "rt_b_str_eq") ||
-				alEqual(rtn, "rt_b_char_code_at") ||
-				alEqual(rtn, "rt_add2") ||
-				alEqual(rtn, "rt_sub2") ||
-				alEqual(rtn, "rt_mul2") ||
-				alEqual(rtn, "rt_add2_fold") ||
-				alEqual(rtn, "rt_sub2_fold") ||
-				alEqual(rtn, "rt_mul2_fold") ||
-				alEqual(rtn, "rt_b_lt") ||
-				alEqual(rtn, "rt_b_le") ||
-				alEqual(rtn, "rt_b_gt") ||
-				alEqual(rtn, "rt_b_ge") ||
-				alEqual(rtn, "rt_b_eq") ||
-				alEqual(rtn, "rt_f64_unbox"))
+			return alAnd(
+				stringp(rtn),
+				func() any {
+					return xaSetHas(
+						rtn,
+						" rt_b_bytes_find_json_special rt_b_bytes_skip_json_ws rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_find_html_special rt_b_bytes_u32_at rt_b_string_eq_at rt_b_str_eq rt_b_char_code_at rt_add2 rt_sub2 rt_mul2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_b_lt rt_b_le rt_b_gt rt_b_ge rt_b_eq rt_f64_unbox ",
+					)
+				},
+			)
 		},
 	)
 }
@@ -1364,31 +1326,12 @@ func xaAirOptLSbposRtNzArgs(rtn any, args any, zeroM any, nzM any) any {
 		alEqual(rtn, "rt_ffi_read_zigzag_array")) {
 		m1 := alPut(nzM, p1, true)
 		return xaAirOptLSbposMaybePut(m1, xaAirOptLSbposNthVarName(args, 4))
-	} else if (alEqual(rtn, "rt_ffi_read_u8") ||
-		alEqual(rtn, "rt_ffi_write_u8") ||
-		alEqual(rtn, "rt_ffi_read_i64") ||
-		alEqual(rtn, "rt_ffi_read_i64_fx") ||
-		alEqual(rtn, "rt_ffi_write_i64") ||
-		alEqual(rtn, "rt_ffi_read_i32") ||
-		alEqual(rtn, "rt_ffi_read_u32") ||
-		alEqual(rtn, "rt_ffi_write_i32") ||
-		alEqual(rtn, "rt_ffi_read_u32_be") ||
-		alEqual(rtn, "rt_ffi_write_u32_be") ||
-		alEqual(rtn, "rt_ffi_read_u64_be") ||
-		alEqual(rtn, "rt_ffi_write_u64_be") ||
-		alEqual(rtn, "rt_ffi_read_f64") ||
-		alEqual(rtn, "rt_ffi_write_f64") ||
-		alEqual(rtn, "rt_ffi_read_f32") ||
-		alEqual(rtn, "rt_ffi_write_f32") ||
-		alEqual(rtn, "rt_ffi_write_leb128") ||
-		alEqual(rtn, "rt_ffi_write_zigzag") ||
-		alEqual(rtn, "rt_ffi_write_bytes") ||
-		alEqual(rtn, "rt_ffi_write_i64_dec") ||
-		alEqual(rtn, "rt_ffi_crc32c") ||
-		alEqual(rtn, "rt_ffi_xxh64") ||
-		alEqual(rtn, "rt_ffi_find_byte") ||
-		alEqual(rtn, "rt_ffi_write_i32_vec") ||
-		alEqual(rtn, "rt_ffi_ptr_add")) {
+	} else if (stringp(rtn) &&
+		alTruthy(stringEqAt(rtn, 0, "rt_ffi_")) &&
+		alTruthy(xaSetHas(
+			rtn,
+			" rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec rt_ffi_ptr_add ",
+		))) {
 		return alPut(nzM, p1, true)
 	} else {
 		return nzM
@@ -1397,28 +1340,20 @@ func xaAirOptLSbposRtNzArgs(rtn any, args any, zeroM any, nzM any) any {
 
 // True when a `call.rt` target is verified to return a tagged fixnum on every normal-return path.
 func xaAirOptLSbposRtFixRetP(rtn any) any {
-	return (alEqual(rtn, "rt_ffi_read_u8") ||
-		alEqual(rtn, "rt_ffi_read_i64_fx") ||
-		alEqual(rtn, "rt_ffi_read_i32") ||
-		alEqual(rtn, "rt_ffi_read_u32") ||
-		alEqual(rtn, "rt_ffi_read_u32_be") ||
-		alEqual(rtn, "rt_ffi_scan_copy_json_str") ||
-		alEqual(rtn, "rt_ffi_parse_i64_to") ||
-		alEqual(rtn, "rt_ffi_parse_f64_to") ||
-		alEqual(rtn, "rt_ffi_read_leb128_to") ||
-		alEqual(rtn, "rt_ffi_read_zigzag_to") ||
-		alEqual(rtn, "rt_ffi_read_zigzag_array") ||
-		alEqual(rtn, "rt_ffi_write_leb128") ||
-		alEqual(rtn, "rt_ffi_write_zigzag") ||
-		alEqual(rtn, "rt_ffi_write_zigzag_from") ||
-		alEqual(rtn, "rt_ffi_write_zigzag_array") ||
-		alEqual(rtn, "rt_ffi_write_bytes") ||
-		alEqual(rtn, "rt_ffi_write_i64_dec") ||
-		alEqual(rtn, "rt_ffi_crc32c") ||
-		alEqual(rtn, "rt_ffi_find_byte") ||
-		alEqual(rtn, "rt_ffi_write_i32_vec") ||
-		alEqual(rtn, "rt_ffi_find_json_special") ||
-		alEqual(rtn, "rt_ffi_skip_json_ws"))
+	return alAnd(
+		stringp(rtn),
+		func() any {
+			return alAnd(
+				stringEqAt(rtn, 0, "rt_ffi_"),
+				func() any {
+					return xaSetHas(
+						rtn,
+						" rt_ffi_read_u8 rt_ffi_read_i64_fx rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_read_u32_be rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_parse_f64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_find_byte rt_ffi_write_i32_vec rt_ffi_find_json_special rt_ffi_skip_json_ws ",
+					)
+				},
+			)
+		},
+	)
 }
 
 // True when operand `opnd` is a proven fixnum SSA variable under `fix-v` (raw `'imm-i` immediates are never

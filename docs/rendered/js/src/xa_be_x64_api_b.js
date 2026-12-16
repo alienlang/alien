@@ -2137,49 +2137,10 @@ function xaBeX64R1wPreservesVk1P(ins, okVal, okI64, gb, decM) {
 function xaBeX64R1wRtVk1P(tgt) {
   return (
     stringp(tgt)
-      ? (() => {
-        switch (tgt) {
-          case "rt_b_bytes_skip_ws":
-          case "rt_b_bytes_scan_atom":
-          case "rt_b_bytes_find_byte":
-          case "rt_b_bytes_find_byte_in":
-          case "rt_b_bytes_find_html_special":
-          case "rt_b_len":
-          case "rt_b_vec_len":
-          case "rt_b_str_len":
-          case "rt_b_map_len":
-          case "rt_b_at":
-          case "rt_b_vec_ref":
-          case "rt_b_car":
-          case "rt_b_cdr":
-          case "rt_b_nth":
-          case "rt_b_map_get":
-          case "rt_b_map_get_id_sub":
-          case "rt_b_map_get_sym_raw":
-          case "rt_b_map_has_sym_raw":
-          case "rt_b_map_get_str_sub":
-          case "rt_add2":
-          case "rt_sub2":
-          case "rt_mul2":
-          case "rt_div2":
-          case "rt_mod2":
-          case "rt_neg":
-          case "rt_add2_fold":
-          case "rt_sub2_fold":
-          case "rt_mul2_fold":
-          case "rt_i64_to_val":
-          case "rt_u64_to_val":
-          case "rt_str_range_to_sym":
-          case "rt_str_range_to_str":
-          {
-            return true;
-          }
-          default:
-          {
-            return null;
-          }
-        }
-      })()
+      ? xaSetHas(
+        tgt,
+        " rt_b_bytes_skip_ws rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_find_html_special rt_b_len rt_b_vec_len rt_b_str_len rt_b_map_len rt_b_at rt_b_vec_ref rt_b_car rt_b_cdr rt_b_nth rt_b_map_get rt_b_map_get_id_sub rt_b_map_get_sym_raw rt_b_map_has_sym_raw rt_b_map_get_str_sub rt_add2 rt_sub2 rt_mul2 rt_div2 rt_mod2 rt_neg rt_add2_fold rt_sub2_fold rt_mul2_fold rt_i64_to_val rt_u64_to_val rt_str_range_to_sym rt_str_range_to_str rt_ffi_read_i64_fx rt_ffi_read_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_read_u32_be rt_ffi_read_u64_be rt_ffi_read_u8 rt_ffi_ptr_add rt_ffi_crc32 rt_ffi_crc32c "
+      )
       : null
   );
 }
@@ -2938,10 +2899,10 @@ function xaBeX64R1wPostRaFix(airFn, mir, ra, fastRaP, checkP, target, nogcFns, i
  * unguarded-param R1 legalization fires only if an unguarded-param `i64` actually lost `vkind = 1` via raw spill.
  */
 function xaBeX64RaRematCore(airFn00, fastRaP, checkP, target, nogcFns, ipraM, fnLblMap) {
-  const airFn0a = xaAirLR1wFn(airFn00);
+  const airFn0a = xaAirLR1wFnEx(airFn00, al_bool((!al_truthy(fastRaP))));
   const airFn0 = xaBeX64VsibFoldFn(airFn0a);
   const airFn1 = (al_truthy(fastRaP) ? airFn0 : xaAirRaRematPresplit(airFn0, target));
-  const airFn = (al_eq(airFn1, airFn0a) ? airFn1 : xaAirLR1wFn(airFn1));
+  const airFn = (al_eq(airFn1, airFn0a) ? airFn1 : xaAirLR1wFnEx(airFn1, al_bool((!al_truthy(fastRaP)))));
   const r0 = xaBeX64RaRematOnce(airFn, fastRaP, checkP, target, nogcFns, ipraM);
   return xaBeX64R1wPostRaFix(nth(0n, r0), nth(1n, r0), nth(2n, r0), fastRaP, checkP, target, nogcFns, ipraM, fnLblMap, 3n);
 }

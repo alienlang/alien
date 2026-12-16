@@ -4435,21 +4435,32 @@ def xa_air_m4b_l_op_mask_insts(insts: list[Any], i: int, n: int, m: int) -> int:
         return m
     else:
         op = str(xa_air_inst_op(al_vec_ref(insts, i)))
-        bit = (4 if al_equal(op, "l.sar") else (8 if al_equal(op, "l.ult") else (16 if al_equal(op, "l.loadx") else (128 if al_equal(op, "l.load") else (256 if (al_equal(op, "l.or") or al_equal(op, "l.xor") or al_equal(op, "l.trunc")) else (64 if (al_equal(op, "l.sdiv") or al_equal(op, "l.udiv")) else (32 if (al_equal(op, "l.fcmp") or
-            al_equal(op, "l.fmin") or
-            al_equal(op, "l.fmax") or
-            al_equal(op, "l.fsub") or
-            al_equal(op, "l.fneg") or
-            al_equal(op, "l.fabs") or
-            al_equal(op, "l.fadd") or
-            al_equal(op, "l.fmul") or
-            al_equal(op, "l.fdiv") or
-            al_equal(op, "l.fsqrt") or
-            al_equal(op, "l.ffloor") or
-            al_equal(op, "l.fceil") or
-            al_equal(op, "l.ftrunc") or
-            al_equal(op, "h.f64.box") or
-            al_equal(op, "h.f64.unbox")) else 0)))))))
+        c0 = (al_at(op, 0) if (al_len(op) >= 4) else 0)
+        c2 = (al_at(op, 2) if (al_len(op) >= 4) else 0)
+        bit = ((
+            32
+            if (al_num_eq(c2, 102) and (al_equal(op, "h.f64.box") or al_equal(op, "h.f64.unbox")))
+            else 0
+        ) if al_num_eq(c0, 104) else (0 if (not al_num_eq(c0, 108)) else ((4 if al_equal(op, "l.sar") else (64 if al_equal(op, "l.sdiv") else 0)) if al_num_eq(c2, 115) else ((8 if al_equal(op, "l.ult") else (64 if al_equal(op, "l.udiv") else 0)) if al_num_eq(c2, 117) else ((128 if al_equal(op, "l.load") else (16 if al_equal(op, "l.loadx") else 0)) if al_num_eq(c2, 108) else ((
+            32
+            if (al_equal(op, "l.fcmp") or
+                al_equal(op, "l.fmin") or
+                al_equal(op, "l.fmax") or
+                al_equal(op, "l.fsub") or
+                al_equal(op, "l.fneg") or
+                al_equal(op, "l.fabs") or
+                al_equal(op, "l.fadd") or
+                al_equal(op, "l.fmul") or
+                al_equal(op, "l.fdiv") or
+                al_equal(op, "l.fsqrt") or
+                al_equal(op, "l.ffloor") or
+                al_equal(op, "l.fceil") or
+                al_equal(op, "l.ftrunc"))
+            else 0
+        ) if al_num_eq(c2, 102) else (256 if ((al_num_eq(c2, 111) and al_equal(op, "l.or")) or
+            (al_num_eq(c2, 120) and al_equal(op, "l.xor")) or
+            (al_num_eq(c2, 116) and al_equal(op, "l.trunc")) or
+            (al_num_eq(c2, 98) and al_equal(op, "l.bswap"))) else 0)))))))
         return xa_air_m4b_l_op_mask_insts(insts, al_wrap((i + 1)), n, (m | bit))
 
 # Single-pass O(insts) feature bitmask across `blocks[b..nb)` (bit 1=cold/pwf-cold, 2=loop-header, 4..256=opcodes).

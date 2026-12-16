@@ -69,7 +69,7 @@
       ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
       ffi-read-i64-vec ffi-write-i64-vec
       ffi-read-i32-vec ffi-read-i32-vec-into! ffi-write-i32-vec
-      ffi-read-bytes-into! ffi-crc32c ffi-xxh64 ffi-find-byte
+      ffi-read-bytes-into! ffi-crc32 ffi-crc32c ffi-xxh64 ffi-find-byte
       ffi-f64-dot-ptr ffi-f64-dot-norm-ptr
       ffi-alloc-buf ffi-free-buf ffi-state-get ffi-state-set ffi-secret-alloc ffi-zeroize! secret-slot-from-ffi
       ffi-aes128-gcm-seal ffi-aes128-gcm-open ffi-aes256-gcm-seal ffi-aes256-gcm-open
@@ -488,7 +488,7 @@
                  ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
                  ffi-read-i64-vec ffi-write-i64-vec
                  ffi-read-i32-vec ffi-read-i32-vec-into! ffi-write-i32-vec
-                 ffi-read-bytes-into! ffi-crc32c ffi-xxh64 ffi-find-byte
+                 ffi-read-bytes-into! ffi-crc32 ffi-crc32c ffi-xxh64 ffi-find-byte
                  ffi-f64-dot-ptr ffi-f64-dot-norm-ptr
                  ffi-alloc-buf ffi-free-buf ffi-state-get ffi-state-set ffi-secret-alloc ffi-zeroize! secret-slot-from-ffi
                  ffi-aes128-gcm-seal ffi-aes128-gcm-open ffi-aes256-gcm-seal ffi-aes256-gcm-open
@@ -521,7 +521,7 @@
                  ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
                  ffi-read-i64-vec ffi-write-i64-vec
                  ffi-read-i32-vec ffi-read-i32-vec-into! ffi-write-i32-vec
-                 ffi-read-bytes-into! ffi-crc32c ffi-xxh64 ffi-find-byte
+                 ffi-read-bytes-into! ffi-crc32 ffi-crc32c ffi-xxh64 ffi-find-byte
                  ffi-f64-dot-ptr ffi-f64-dot-norm-ptr
                  ffi-alloc-buf ffi-free-buf ffi-state-get ffi-state-set ffi-secret-alloc ffi-zeroize! secret-slot-from-ffi
                  ffi-aes128-gcm-seal ffi-aes128-gcm-open ffi-aes256-gcm-seal ffi-aes256-gcm-open

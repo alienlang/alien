@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 297 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 299 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -6557,6 +6557,62 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Zero-allocation 5-bit pair mask check in `insts[i..n)` (1=or/xor, 2=shl/shr, 4=zext, 8=sar/trunc, 16=bswap):
+/// `xa-air-opt-l-bswap-fn` can only rewrite when `(m & 3) == 3`, `(m & 12) == 12`, or `(m & 16) != 0`.
+// local
+[[nodiscard]] int64_t xa_air_bsw_cand_insts(std::vector<AlVal> insts, int64_t i, int64_t n, int64_t m) {
+  if ((i >= n) ||
+    ((m & int64_t{3}) == int64_t{3}) ||
+    ((m & int64_t{12}) == int64_t{12}) ||
+    (!((m & int64_t{16}) == int64_t{0}))) {
+    return m;
+  } else {
+    const auto ins = al_vec_ref(insts, i);
+    const auto op = xa_air_bsw_op(ins);
+    const auto c2 = al_if(((al_len(op) >= int64_t{4}) && (al_at_c<0>(op) == int64_t{108})), [&]() { return al_at_c<2>(op); }, [&]() { return int64_t{0}; });
+    const auto bit = [&]() -> AlVal {
+      if ((c2 == int64_t{111}) && al_equal(op, "l.or")) {
+        return int64_t{1};
+      } else if ((c2 == int64_t{120}) && al_equal(op, "l.xor")) {
+        return int64_t{1};
+      } else if ((c2 == int64_t{115}) && (al_equal(op, "l.shl") || al_equal(op, "l.shr"))) {
+        return int64_t{2};
+      } else if ((c2 == int64_t{122}) && al_equal(op, "l.zext")) {
+        return int64_t{4};
+      } else if ((c2 == int64_t{115}) && al_equal(op, "l.sar")) {
+        return int64_t{8};
+      } else if ((c2 == int64_t{116}) && al_equal(op, "l.trunc")) {
+        return int64_t{8};
+      } else if ((c2 == int64_t{98}) && al_equal(op, "l.bswap")) {
+        return int64_t{16};
+      } else {
+        return int64_t{0};
+      }
+    }();
+    return xa_air_bsw_cand_insts(insts, al_fx_add(i, int64_t{1}), n, (m | bit));
+  }
+}
+
+/// Zero-allocation early-exit check across `blocks[b..nb)` before allocating the `defs` HAMT map.
+// local
+[[nodiscard]] bool xa_air_bsw_cand_blks(std::vector<AlVal> blocks, int64_t b, int64_t nb, int64_t m) {
+  if (((m & int64_t{3}) == int64_t{3}) ||
+    ((m & int64_t{12}) == int64_t{12}) ||
+    (!((m & int64_t{16}) == int64_t{0}))) {
+    return true;
+  } else if (b >= nb) {
+    return false;
+  } else {
+    const auto insts = xa_air_blk_insts(al_vec_ref(blocks, b));
+    return xa_air_bsw_cand_blks(
+      blocks,
+      al_fx_add(b, int64_t{1}),
+      nb,
+      xa_air_bsw_cand_insts(insts, int64_t{0}, al_len(insts), m)
+    );
+  }
+}
+
 /// Scan one block's instructions for `xa-air-bsw-scan-blks`.
 // local
 [[nodiscard]] AlVal xa_air_bsw_scan_insts(std::vector<AlVal> insts, int64_t i, int64_t n, auto defs, auto has_cand) {
@@ -6578,7 +6634,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             (al_equal(op, "l.or") ||
               al_equal(op, "l.xor") ||
               al_equal(op, "l.trunc") ||
-              al_equal(op, "l.sar")));
+              al_equal(op, "l.sar") ||
+              al_equal(op, "l.bswap")));
         }
       )
     );
@@ -6714,6 +6771,58 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           al_or(chg, [&]() -> AlVal { return (!(al_eq(ins, ins0))); })
         );
       }
+    } else if ((!al_is_null(d)) &&
+      al_equal(op, "l.bswap") &&
+      al_is_null(xa_air_inst_facts(ins)) &&
+      (xa_list_len(as) == int64_t{1}) &&
+      (!al_is_null(xa_air_vsum_var(al_head(as))))) {
+      const auto bi = al_get(defs, xa_air_vsum_var(al_head(as)));
+      const auto bty = [&]() -> AlVal {
+        if ((!al_is_null(bi)) &&
+          al_equal(xa_air_bsw_op(bi), "l.bswap") &&
+          al_is_pair(xa_air_inst_dsts(bi))) {
+          return al_str(xa_air_v_param_type(al_head(xa_air_inst_dsts(bi))));
+        } else {
+          return "";
+        }
+      }();
+      const auto bas = al_if(al_equal(bty, dty), [&]() { return xa_air_inst_args(bi); }, [&]() { return nullptr; });
+      const auto xv = al_if((al_is_pair(bas) && al_is_null(al_tail(bas))), [&]() { return xa_air_vsum_var(al_head(bas)); }, [&]() { return nullptr; });
+      const auto xdi = al_if(al_is_null(xv), [&]() { return nullptr; }, [&]() { return al_get(defs, xv); });
+      const auto xty = [&]() -> AlVal {
+        if (al_is_null(xv)) {
+          return "";
+        } else if (!al_is_null(xdi)) {
+          return al_str(xa_air_v_param_type(al_head(xa_air_inst_dsts(xdi))));
+        } else {
+          return al_str(xa_air_v_op_type(al_list(al_sym("var"), xv), valtbl));
+        }
+      }();
+      if ((!al_is_null(xv)) && al_equal(xty, dty)) {
+        return xa_air_bsw_rw_insts(
+          insts,
+          al_fx_add(i, int64_t{1}),
+          n,
+          defs,
+          valtbl,
+          nid,
+          al_put(sub, d, al_list(al_sym("var"), xv)),
+          acc,
+          true
+        );
+      } else {
+        return xa_air_bsw_rw_insts(
+          insts,
+          al_fx_add(i, int64_t{1}),
+          n,
+          al_put(defs, d, ins),
+          valtbl,
+          nid,
+          sub,
+          al_cons(ins, acc),
+          al_or(chg, [&]() -> AlVal { return (!(al_eq(ins, ins0))); })
+        );
+      }
     } else {
       return xa_air_bsw_rw_insts(
         insts,
@@ -6798,7 +6907,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_opt_l_bswap_fn(auto fn) {
   const auto blocks = xa_air_fn_blocks(fn);
   const auto nb = (al_is_vec(blocks) ? al_len(blocks) : int64_t{0});
-  if (nb == int64_t{0}) {
+  if ((nb == int64_t{0}) || (!(xa_air_bsw_cand_blks(blocks, int64_t{0}, nb, int64_t{0})))) {
     return fn;
   } else {
     const auto sc = xa_air_bsw_scan_blks(blocks, int64_t{0}, nb, AlMap{}, nullptr);

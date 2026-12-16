@@ -3669,6 +3669,7 @@ function xaBeA64ChkOneInstG2(ins, idx, errs, op) {
     case sym("nop"):
     case sym("align8"):
     case sym("align16"):
+    case sym("align16-pad"):
     case sym("align32"):
     case sym("dmb-oshld"):
     case sym("dmb-osh"):

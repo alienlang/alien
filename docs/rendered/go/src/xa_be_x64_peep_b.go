@@ -800,7 +800,7 @@ func xaBeX64ExtDefMask(ins any) any {
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 0, 3, 5, 6, 7, 8, 10, 13, 18, 20, 21, 22, 28, 263, 39, 41, 43, 45, 50, 51, 71, 75, 136, 142, 144, 186, 188, 190, 191, 267, 210, 211, 248, 268, 269, 270, 273, 274, 275, 276:
+	case 0, 3, 5, 6, 7, 8, 10, 13, 18, 20, 21, 22, 28, 263, 39, 41, 43, 45, 50, 51, 71, 75, 136, 142, 144, 186, 188, 190, 191, 267, 210, 211, 248, 268, 269, 270, 273, 274, 275, 276, 277, 278:
 		return 0
 	case 17:
 		return 2048
@@ -5843,7 +5843,7 @@ func xaBeX64ChkAvx2IntOk(op any, ins any) any {
 					switch __xar_case_k {
 					case 256, 259, 260, 271, 272:
 						return 3
-					case 257, 270, 276:
+					case 257, 270, 276, 278:
 						return 5
 					default:
 						return 4
@@ -5859,7 +5859,7 @@ func xaBeX64ChkAvx2IntOk(op any, ins any) any {
 									return func() any {
 										__xar_case_k := op
 										switch __xar_case_k {
-										case 249, 250, 251, 252, 264, 268, 269, 273:
+										case 249, 250, 251, 252, 264, 268, 269, 273, 277:
 											return xaBeX64ChkRegP(nth(3, ins))
 										case 253, 254, 255, 265, 274, 275:
 											return (numberp(nth(3, ins)) && (!(f64p(nth(3, ins)))) && (nth(3, ins) >= 0) && (nth(3, ins) <= 255))
@@ -5886,6 +5886,8 @@ func xaBeX64ChkAvx2IntOk(op any, ins any) any {
 													return (numberp(nth(4, ins)) && (!(f64p(nth(4, ins)))) && (nth(4, ins) >= 0) && (nth(4, ins) <= 255))
 												},
 											)
+										case 278:
+											return alAnd(xaBeX64ChkRegP(nth(3, ins)), func() any { return xaBeX64ChkRegP(nth(4, ins)) })
 										default:
 											return true
 										}

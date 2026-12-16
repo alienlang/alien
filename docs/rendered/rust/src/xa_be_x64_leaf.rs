@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 231 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 232 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1124,12 +1124,12 @@ pub fn xa_be_x64_leaf_index(funcs: Val, irs: Val, m: Val) -> Val {
 }
 
 /// Tail-recursively emit each export's trampoline, emitting shared cold TC/gs helpers only when at least one declined
-/// export actually references them (`used-out-p`).
+/// export actually references them (`used-out-p`). When `align-p` (`--lib -O2` only), 16B-align each export entry.
 pub fn xa_be_x64_emit_export_c_tramps_loop_opt(exps: Val, lib_pfx: Val, td: Val, fn_lbl_map: Val, idx: Val, out_p: Val, acc: Val) -> Val {
-    xa_be_x64_emit_export_c_tramps_loop_opt2(exps, lib_pfx, td, fn_lbl_map, idx, out_p, None, acc)
+    xa_be_x64_emit_export_c_tramps_loop_opt2(exps, lib_pfx, td, fn_lbl_map, idx, out_p, None, None, acc)
 }
 
-pub fn xa_be_x64_emit_export_c_tramps_loop_opt2(exps: Val, lib_pfx: Val, td: Val, fn_lbl_map: Val, idx: Val, out_p: Val, used_out_p: Val, acc: Val) -> Val {
+pub fn xa_be_x64_emit_export_c_tramps_loop_opt2(exps: Val, lib_pfx: Val, td: Val, fn_lbl_map: Val, idx: Val, out_p: Val, used_out_p: Val, align_p: Val, acc: Val) -> Val {
     if exps.is_none() {
         let base = xa_obj_flatten_irs_rev(reverse(acc), None);
         if (al_truthy(&(out_p)) && al_truthy(&(used_out_p))) {
@@ -1144,19 +1144,23 @@ pub fn xa_be_x64_emit_export_c_tramps_loop_opt2(exps: Val, lib_pfx: Val, td: Val
         let d = head(exps);
         let flbl = xa_obj_resolve_fn_lbl(xa_ffi_exp_alien_fn(d), fn_lbl_map);
         let lir = (if idx.is_none() { None } else { xa_ffi_cstr_leaf_or_scalar(d, flbl, fn_lbl_map, idx, td) });
-        let tir = if lir.is_none() {
+        let tir0 = if lir.is_none() {
             xa_be_x64_emit_export_c_tramp_lbl_td_opt(d, lib_pfx, flbl, td, out_p)
         } else {
             lir
         };
-        xa_be_x64_emit_export_c_tramps_loop_opt2(tail(exps), lib_pfx, td, fn_lbl_map, idx, out_p, true, cons(tir, acc))
+        let tir = if (al_truthy(&(align_p)) && pairp(tir0) && (!(head(tir0) == vec![51]))) {
+            cons(vec![51], tir0)
+        } else {
+            tir0
+        };
+        xa_be_x64_emit_export_c_tramps_loop_opt2(tail(exps), lib_pfx, td, fn_lbl_map, idx, out_p, true, align_p, cons(tir, acc))
     }
 }
 
-/// Emit the export-c trampolines of an x86-64 relocatable object for target td: on x86-64 Linux --lib objects every
-/// qualifying export gets the TC-free leaf entry in front of its general trampoline, and non-Win64 objects share
-/// outlined cold TC save/restore and `gs:` restore helpers across exports.
-pub fn xa_be_x64_emit_export_c_tramps_td_data(exps: Val, lib_pfx: Val, td: Val, fn_lbl_map: Val, lib_p: Val, funcs: Val, irs: Val, mod_data: Val) -> Val {
+/// Emit the export-c trampolines of an x86-64 relocatable object for target td, optionally 16B-aligning each export
+/// entry under strict `--lib -O2` (`align-p`).
+pub fn xa_be_x64_emit_export_c_tramps_td_data_opt(exps: Val, lib_pfx: Val, td: Val, fn_lbl_map: Val, lib_p: Val, funcs: Val, irs: Val, mod_data: Val, align_p: Val) -> Val {
     let out_p = (pairp(exps) && (!((!td.is_none()) && al_truthy(&(xa_tgt_win64_abi_p(td))))));
     let idx0 = if (al_truthy(&(lib_p)) && al_truthy(&(xa_be_x64_leaf_target_p(td)))) {
         xa_be_x64_leaf_index(funcs, irs, HashMap::new())
@@ -1169,7 +1173,11 @@ pub fn xa_be_x64_emit_export_c_tramps_td_data(exps: Val, lib_pfx: Val, td: Val, 
     } else {
         idx0
     };
-    xa_be_x64_emit_export_c_tramps_loop_opt(exps, lib_pfx, td, fn_lbl_map, idx, out_p, None)
+    xa_be_x64_emit_export_c_tramps_loop_opt2(exps, lib_pfx, td, fn_lbl_map, idx, out_p, None, align_p, None)
+}
+
+pub fn xa_be_x64_emit_export_c_tramps_td_data(exps: Val, lib_pfx: Val, td: Val, fn_lbl_map: Val, lib_p: Val, funcs: Val, irs: Val, mod_data: Val) -> Val {
+    xa_be_x64_emit_export_c_tramps_td_data_opt(exps, lib_pfx, td, fn_lbl_map, lib_p, funcs, irs, mod_data, None)
 }
 
 pub fn xa_be_x64_emit_export_c_tramps_td(exps: Val, lib_pfx: Val, td: Val, fn_lbl_map: Val, lib_p: Val, funcs: Val, irs: Val) -> Val {
@@ -1798,6 +1806,8 @@ pub fn xa_be_x64_wide_inst_bad_p(ins: Val, valtbl: Val, vmap: Val, loc_map: Val)
         (opstr == "v.sub") ||
         (opstr == "v.mul") ||
         (opstr == "v.div") ||
+        (opstr == "v.min") ||
+        (opstr == "v.max") ||
         (opstr == "v.cmpeq") ||
         (opstr == "v.cmpgt") ||
         (opstr == "v.xor") ||

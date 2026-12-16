@@ -1999,7 +1999,7 @@ fun xaBeA64EncTextXaoLoop(forms: Any?, pos: Any?, tbl: Any?, chs: Any?, defs: An
                     rels
                 )
             }
-            (op == "align8" || op == "align16" || op == "align32") -> {
+            (op == "align8" || op == "align16" || op == "align16-pad" || op == "align32") -> {
                 val pad = xaBeA64AlignPad(
                     pos,
                     run {
@@ -2007,7 +2007,7 @@ fun xaBeA64EncTextXaoLoop(forms: Any?, pos: Any?, tbl: Any?, chs: Any?, defs: An
                             op == "align32" -> {
                                 32L
                             }
-                            op == "align16" -> {
+                            (op == "align16" || op == "align16-pad") -> {
                                 16L
                             }
                             else -> {
@@ -3976,33 +3976,32 @@ private fun xaBeA64LeafChkOrGrp(ps: Any?, i: Any?, ptr56P: Any?, first: Any?, sl
             return xaBeA64LeafChkOrGrp(ps.second, i, ptr56P, first, slow, acc)
         } else {
             val hit = if (ptr56P != null) (fty == "leaf-ptr56" || fty == "leaf-rawptr56") else (fty == "u64" || fty == "c-ptr")
-            if (!(hit != null)) {
-                return xaBeA64LeafChkOrGrp(ps.second, i + 1L, ptr56P, first, slow, acc)
-            } else {
-                when {
-                    first == null -> {
-                        return xaBeA64LeafChkOrGrp(ps.second, i + 1L, ptr56P, i, slow, acc)
-                    }
-                    numberp(first) -> {
-                        return xaBeA64LeafChkOrGrp(
-                            ps.second,
-                            i + 1L,
-                            ptr56P,
-                            "many",
-                            slow,
-                            Pair(listOf("orr-r", 9L, first, i), acc)
-                        )
-                    }
-                    else -> {
-                        return xaBeA64LeafChkOrGrp(
-                            ps.second,
-                            i + 1L,
-                            ptr56P,
-                            "many",
-                            slow,
-                            Pair(listOf("orr-r", 9L, 9L, i), acc)
-                        )
-                    }
+            when {
+                !(hit != null) -> {
+                    return xaBeA64LeafChkOrGrp(ps.second, i + 1L, ptr56P, first, slow, acc)
+                }
+                first == null -> {
+                    return xaBeA64LeafChkOrGrp(ps.second, i + 1L, ptr56P, i, slow, acc)
+                }
+                numberp(first) -> {
+                    return xaBeA64LeafChkOrGrp(
+                        ps.second,
+                        i + 1L,
+                        ptr56P,
+                        "many",
+                        slow,
+                        Pair(listOf("orr-r", 9L, first, i), acc)
+                    )
+                }
+                else -> {
+                    return xaBeA64LeafChkOrGrp(
+                        ps.second,
+                        i + 1L,
+                        ptr56P,
+                        "many",
+                        slow,
+                        Pair(listOf("orr-r", 9L, 9L, i), acc)
+                    )
                 }
             }
         }
@@ -4012,9 +4011,10 @@ private fun xaBeA64LeafChkOrGrp(ps: Any?, i: Any?, ptr56P: Any?, first: Any?, sl
 // Reject out-of-range integer/pointer args before touching any incoming C
 // register (`f64` params stay in `d0..d7` without advancing GPR index `i`).
 fun xaBeA64LeafCheckArgs(ps: Any?, i: Any?, slow: Any?, acc: Any?): Any? {
-    val a0 = xaBeA64LeafChkOrGrp(ps, i, true, null, slow, acc)
-    val a1 = xaBeA64LeafChkOrGrp(ps, i, null, null, slow, a0)
-    return xaBeA64LeafCheckI64(ps, i, slow, a1)
+    val __th_1 = acc
+    val __th_2 = xaBeA64LeafChkOrGrp(ps, i, true, null, slow, __th_1)
+    val __th_3 = xaBeA64LeafChkOrGrp(ps, i, null, null, slow, __th_2)
+    return xaBeA64LeafCheckI64(ps, i, slow, __th_3)
 }
 
 private fun xaBeA64LeafCheckI64(ps: Any?, i: Any?, slow: Any?, acc: Any?): Any? {
@@ -4081,7 +4081,10 @@ fun xaBeA64LeafFirstLbl(ir: Any?): Any? {
             return nth(1L, ir.first)
         }
         (pairp(ir.first) &&
-            (xaBeX64LeafInP(ir.first.first, listOf("align", "align8", "align16", "align32", "p2align"))) != null) -> {
+            (xaBeX64LeafInP(
+                ir.first.first,
+                listOf("align", "align8", "align16", "align16-pad", "align32", "p2align")
+            )) != null) -> {
             return xaBeA64LeafFirstLbl(ir.second)
         }
         else -> {
@@ -4225,8 +4228,7 @@ private fun xaA64mdProbeIr(lbl: Any?): Any? {
             val __th_31 = Pair(listOf("movz", 0L, 7L, 0L), __th_30)
             val __th_32 = Pair(listOf("lbl", ".La_md_ret"), __th_31)
             val __th_33 = Pair(listOf("add-i", 31L, 31L, 32L), __th_32)
-            val __th_34 = Pair(listOf("str-x", 31L, 28L, 224L), __th_33)
-            Pair(listOf("ret"), __th_34)
+            Pair(listOf("ret"), __th_33)
         }
     )
 }
@@ -4354,8 +4356,7 @@ private fun xaA64mdCrc32IeeeIr(lbl: Any?): Any? {
             val __th_9 = Pair(listOf("ubfm", 0L, 0L, 32L, 63L), __th_8)
             val __th_10 = Pair(listOf("mvn-r", 0L, 0L), __th_9)
             val __th_11 = Pair(listOf("ubfm", 0L, 0L, 0L, 31L), __th_10)
-            val __th_12 = Pair(listOf("str-x", 31L, 28L, 224L), __th_11)
-            Pair(listOf("ret"), __th_12)
+            Pair(listOf("ret"), __th_11)
         }
     )
 }

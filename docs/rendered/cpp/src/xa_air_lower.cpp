@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 241 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 244 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4649,7 +4649,7 @@ using XaAirLEffMap = std::unordered_map<std::string, int64_t>;
   return al_or(
     xa_air_l_rt_bi_tbl(
       hn,
-      " len:1 length:1 at:2 elt:2 append:0:-1:: assoc:2 del:2:2:rt_b_map_del: has:2:2:rt_b_map_has: apply:2:-1::dyn funcall:1:-1::dyn char-code:1 int:1 f64:1 f64->int:1 f64->str:1 f64+:2:2:rt_b_f64_add: f64-:2:2:rt_b_f64_sub: f64*:2:2:rt_b_f64_mul: f64/:2:2:rt_b_f64_div: f64sqrt:1:1:rt_b_f64_sqrt: f64-floor:1 f64-ceil:1 f64-trunc:1 f64<:2:2:rt_b_f64_lt: f64>:2:2:rt_b_f64_gt: f64=:2:2:rt_b_f64_eq: format-sexp:1 ffi-ptr-add:2:F ffi-read-bytes:2:F ffi-write-bytes:3:F ffi-read-str:2:F ffi-read-cstr:2:F ffi-read-i64:2:F ffi-read-i64-fx:2:F ffi-write-i64:3:F ffi-read-i32:2:F ffi-read-u32:2:F ffi-write-i32:3:F ffi-read-f64:2:F ffi-write-f64:3:F ffi-read-f32:2:F ffi-write-f32:3:F ffi-read-u32-be:2:F ffi-write-u32-be:3:F ffi-read-u64-be:2:F ffi-write-u64-be:3:F ffi-alloc-buf:1:F ffi-free-buf:2:F ffi-state-get:0:F ffi-state-set:1:F ffi-handle-new:1:F ffi-handle-get:1:F ffi-handle-set:2:F ffi-handle-take:1:F ffi-handle-put:2:F ffi-handle-poison:1:F ffi-handle-free:1:F ffi-handle-valid-p:1:F ffi-secret-alloc:1:F ffi-zeroize!:2:F ffi-read-u8:2:F ffi-write-u8:3:F ffi-memcpy:3:F ffi-memset:3:F ffi-find-json-special:3:F ffi-skip-json-ws:3:F ffi-span-eq:3:F ffi-copy-at:5:F ffi-scan-copy-json-str:6:F ffi-parse-i64-to:5:F ffi-parse-f64-to:5:F ffi-memeq:5:F ffi-read-leb128-to:5:F ffi-read-zigzag-to:5:F ffi-read-zigzag-array:5:F ffi-write-leb128:4:F ffi-write-zigzag:4:F ffi-write-i64-dec:4:F ffi-write-zigzag-from:5:F ffi-write-zigzag-array:5:F ffi-f64-dot-ptr:3:F ffi-f64-dot-norm-ptr:3:F ffi-read-f64-vec:2:F ffi-read-f64-vec-into!:3:F ffi-write-f64-vec:3:F ffi-read-i64-vec:2:F ffi-write-i64-vec:3:F ffi-read-i32-vec:2:F ffi-read-i32-vec-into!:3:F ffi-write-i32-vec:3:F ffi-read-bytes-into!:3:F ffi-crc32c:2:F ffi-xxh64:3:F ffi-find-byte:4:F cli-args:0:0::io append-file:2:2::fs-rw fd-open:3:3::fs-rw fd-close:1:1::fs-rw fd-size:1:1::fs-ro fd-pread:3:3::fs-ro fd-pwrite:3:3::fs-rw fd-write-append:2:2::fs-rw fd-pread-u8:3:3::fs-ro fd-pwrite-u8:5:5::fs-rw fd-pwrite-u8-slice:5:5:rt_b_fd_pwrite_u8:fs-rw crc32c-u8-vec:4 crc32c-str:4 crc32-ieee-u8-vec:4 crc32-ieee-str:4 adler32-update:4 adler32-combine:3 fd-fdatasync:1:1::fs-rw fd-ftruncate:2:2::fs-rw fd-fallocate:3:3::fs-rw fd-fallocate-keep-size:3:3::fs-rw fd-fsync-dir:1:1::fs-rw fd-flock:2:2::fs-rw fd-mmap-ro:3:3::fs-ro fd-munmap:1:1::fs-ro fd-mmap-len:1:1::fs-ro fd-mmap-read-u8:3:3::fs-ro fd-mmap-read-i64:2:2::fs-ro fd-mmap-read-i64-vec:3:3::fs-ro fd-mmap-read-f64-vec:3:3::fs-ro fd-mmap-read-i32-vec:3:3::fs-ro fd-mmap-read-f32-vec:3:3::fs-ro bytes-crc32c:3 bytes-to-i64-vec:3 bytes-to-f64-vec:3 bytes-to-i32-vec:3 bytes-to-f32-vec:3 bytes-from-tvec:3 i32-vec-filter-range:5 f64-vec-filter-sel:5 i32-vec-hist:4 f64-vec-scatter-add:5 i64-vec-radix-part8:4 i32-vec-pack-cond:7 i64-vec-count-distinct-sel:2 i64-vec-hash-sum:4 f64-vec-mul-add1:3 f64-vec-scatter-add2:6 i32-vec-filter-sel:4 f64-vec-dot-sel:3 i32-vec-mask-range:5 f64-vec-mask-filter:6 f64-vec-mask-dot:4 __xa_b_f64:1:1:rt_b_f64: __xa_slice_chk:3:3:rt_slice_chk: __xa_str_range_to_str:3:3:rt_str_range_to_str: __xa_str_range_to_sym:3:3:rt_str_range_to_sym: __xa_map_get_str_range:4:4:rt_map_get_str_range: __xa_str_range_eq:4:4:rt_str_range_eq: "
+      " len:1 length:1 at:2 elt:2 append:0:-1:: assoc:2 del:2:2:rt_b_map_del: has:2:2:rt_b_map_has: apply:2:-1::dyn funcall:1:-1::dyn char-code:1 int:1 f64:1 f64->int:1 f64->str:1 f64+:2:2:rt_b_f64_add: f64-:2:2:rt_b_f64_sub: f64*:2:2:rt_b_f64_mul: f64/:2:2:rt_b_f64_div: f64sqrt:1:1:rt_b_f64_sqrt: f64-floor:1 f64-ceil:1 f64-trunc:1 f64<:2:2:rt_b_f64_lt: f64>:2:2:rt_b_f64_gt: f64=:2:2:rt_b_f64_eq: format-sexp:1 ffi-ptr-add:2:F ffi-read-bytes:2:F ffi-write-bytes:3:F ffi-read-str:2:F ffi-read-cstr:2:F ffi-read-i64:2:F ffi-read-i64-fx:2:F ffi-write-i64:3:F ffi-read-i32:2:F ffi-read-u32:2:F ffi-write-i32:3:F ffi-read-f64:2:F ffi-write-f64:3:F ffi-read-f32:2:F ffi-write-f32:3:F ffi-read-u32-be:2:F ffi-write-u32-be:3:F ffi-read-u64-be:2:F ffi-write-u64-be:3:F ffi-alloc-buf:1:F ffi-free-buf:2:F ffi-state-get:0:F ffi-state-set:1:F ffi-handle-new:1:F ffi-handle-get:1:F ffi-handle-set:2:F ffi-handle-take:1:F ffi-handle-put:2:F ffi-handle-poison:1:F ffi-handle-free:1:F ffi-handle-valid-p:1:F ffi-secret-alloc:1:F ffi-zeroize!:2:F ffi-read-u8:2:F ffi-write-u8:3:F ffi-memcpy:3:F ffi-memset:3:F ffi-find-json-special:3:F ffi-skip-json-ws:3:F ffi-span-eq:3:F ffi-copy-at:5:F ffi-scan-copy-json-str:6:F ffi-parse-i64-to:5:F ffi-parse-f64-to:5:F ffi-memeq:5:F ffi-read-leb128-to:5:F ffi-read-zigzag-to:5:F ffi-read-zigzag-array:5:F ffi-write-leb128:4:F ffi-write-zigzag:4:F ffi-write-i64-dec:4:F ffi-write-zigzag-from:5:F ffi-write-zigzag-array:5:F ffi-f64-dot-ptr:3:F ffi-f64-dot-norm-ptr:3:F ffi-read-f64-vec:2:F ffi-read-f64-vec-into!:3:F ffi-write-f64-vec:3:F ffi-read-i64-vec:2:F ffi-write-i64-vec:3:F ffi-read-i32-vec:2:F ffi-read-i32-vec-into!:3:F ffi-write-i32-vec:3:F ffi-read-bytes-into!:3:F ffi-crc32:3:F ffi-crc32c:2:F ffi-xxh64:3:F ffi-find-byte:4:F cli-args:0:0::io append-file:2:2::fs-rw fd-open:3:3::fs-rw fd-close:1:1::fs-rw fd-size:1:1::fs-ro fd-pread:3:3::fs-ro fd-pwrite:3:3::fs-rw fd-write-append:2:2::fs-rw fd-pread-u8:3:3::fs-ro fd-pwrite-u8:5:5::fs-rw fd-pwrite-u8-slice:5:5:rt_b_fd_pwrite_u8:fs-rw crc32c-u8-vec:4 crc32c-str:4 crc32-ieee-u8-vec:4 crc32-ieee-str:4 adler32-update:4 adler32-combine:3 fd-fdatasync:1:1::fs-rw fd-ftruncate:2:2::fs-rw fd-fallocate:3:3::fs-rw fd-fallocate-keep-size:3:3::fs-rw fd-fsync-dir:1:1::fs-rw fd-flock:2:2::fs-rw fd-mmap-ro:3:3::fs-ro fd-munmap:1:1::fs-ro fd-mmap-len:1:1::fs-ro fd-mmap-read-u8:3:3::fs-ro fd-mmap-read-i64:2:2::fs-ro fd-mmap-read-i64-vec:3:3::fs-ro fd-mmap-read-f64-vec:3:3::fs-ro fd-mmap-read-i32-vec:3:3::fs-ro fd-mmap-read-f32-vec:3:3::fs-ro bytes-crc32c:3 bytes-to-i64-vec:3 bytes-to-f64-vec:3 bytes-to-i32-vec:3 bytes-to-f32-vec:3 bytes-from-tvec:3 i32-vec-filter-range:5 f64-vec-filter-sel:5 i32-vec-hist:4 f64-vec-scatter-add:5 i64-vec-radix-part8:4 i32-vec-pack-cond:7 i64-vec-count-distinct-sel:2 i64-vec-hash-sum:4 f64-vec-mul-add1:3 f64-vec-scatter-add2:6 i32-vec-filter-sel:4 f64-vec-dot-sel:3 i32-vec-mask-range:5 f64-vec-mask-filter:6 f64-vec-mask-dot:4 __xa_b_f64:1:1:rt_b_f64: __xa_slice_chk:3:3:rt_slice_chk: __xa_str_range_to_str:3:3:rt_str_range_to_str: __xa_str_range_to_sym:3:3:rt_str_range_to_sym: __xa_map_get_str_range:4:4:rt_map_get_str_range: __xa_str_range_eq:4:4:rt_str_range_eq: "
     ),
     [&]() -> AlVal {
       return al_or(
@@ -6395,5 +6395,264 @@ using XaAirLEffMap = std::unordered_map<std::string, int64_t>;
     fn_sigs
   );
   return xa_air_l_apply_retcnt_defs(rest, fn_ret_map, exact_m, nsigs, al_cons(nd, acc));
+}
+
+/// Return `-1` (strictly `< -2^60`) or `1` (strictly `> 2^60 - 1`) when `opnd` is a static BigInt constant outside
+/// 61-bit fixnum range, else nil.
+[[nodiscard]] AlVal xa_air_h2l_const_bigint_sign(auto opnd, auto valtbl, auto blocks, auto dkmap) {
+  if (al_is_null(dkmap) || (!(al_eq(xa_air_v_op_tag(opnd), al_sym("var"))))) {
+    return nullptr;
+  } else {
+    const auto ve = xa_air_v_val_entry(xa_air_v_op_arg1(opnd), valtbl);
+    if (al_is_null(ve)) {
+      return nullptr;
+    } else {
+      const auto def_site = al_tail(al_tail(al_tail(ve)));
+      const auto def_inst = al_tail(def_site);
+      const auto op0 = al_head(al_tail(def_inst));
+      if (!(al_equal(al_if(al_is_str(op0), [&]() { return op0; }, [&]() { return al_str(op0); }), "h.const"))) {
+        return nullptr;
+      } else {
+        const auto b = al_head(def_site);
+        const auto i = al_head(def_inst);
+        if ((b >= int64_t{0}) && (b < al_len(blocks)) && (i >= int64_t{0})) {
+          const auto insts = xa_air_blk_insts(al_vec_ref(blocks, b));
+          if (i < al_len(insts)) {
+            const auto inst = al_vec_ref(insts, i);
+            const auto iargs = al_if(al_is_vec(inst), [&]() { return al_at_c<3>(inst); }, [&]() { return xa_air_inst_args(inst); });
+            if (al_is_pair(iargs) && al_eq(xa_air_v_op_tag(al_head(iargs)), al_sym("imm-data"))) {
+              return xa_sb_get_val(al_cat("$bs:", xa_air_v_op_arg1(al_head(iargs))), dkmap);
+            } else {
+              return nullptr;
+            }
+          } else {
+            return nullptr;
+          }
+        } else {
+          return nullptr;
+        }
+      }
+    }
+  }
+}
+
+/// Lower `lcmp` between `x-op` and an out-of-fixnum-range static BigInt constant (`bi-sign` in `{-1, 1}`):
+/// proven fixnums fold directly to a `b1` constant; unproven values emit a 2-insn tag-0 fast path with cold fallback.
+// local
+[[nodiscard]] AlVal xa_air_h2l_emit_fix_vs_bi_cmp(auto lcmp, auto rt_lbl, auto x_op, auto x_fix, auto a_op, auto b_op, auto bi_sign, auto bi_rhs_p, auto dst, auto st) {
+  const auto res_p = [&]() -> AlVal {
+    if (al_equal(lcmp, "l.eq")) {
+      return nullptr;
+    } else if (al_truthy(bi_rhs_p)) {
+      if (al_equal(lcmp, "l.lt") || al_equal(lcmp, "l.le")) {
+        return (bi_sign > int64_t{0});
+      } else {
+        return (bi_sign < int64_t{0});
+      }
+    } else {
+      if (al_equal(lcmp, "l.lt") || al_equal(lcmp, "l.le")) {
+        return (bi_sign < int64_t{0});
+      } else {
+        return (bi_sign > int64_t{0});
+      }
+    }
+  }();
+  const auto c_imm = al_list(al_sym("imm-i"), (al_truthy(res_p) ? int64_t{0} : int64_t{1}));
+  if (al_truthy(x_fix)) {
+    return xa_air_h2l_emit_dst(
+      dst,
+      "b1",
+      "l.eq",
+      al_list(al_list(al_sym("imm-i"), int64_t{0}), c_imm),
+      nullptr,
+      st
+    );
+  } else {
+    const auto src = xa_air_h2l_st_src(st);
+    const auto wx = xa_air_h2l_emit_fresh("i64", "l.val.bits", al_list(x_op), st);
+    const auto tg = xa_air_h2l_emit_fresh(
+      "i64",
+      "l.and",
+      al_list(al_list(al_sym("var"), al_head(wx)), al_list(al_sym("imm-i"), int64_t{7})),
+      al_tail(wx)
+    );
+    const auto ok = xa_air_h2l_emit_fresh(
+      "b1",
+      "l.eq",
+      al_list(al_list(al_sym("var"), al_head(tg)), al_list(al_sym("imm-i"), int64_t{0})),
+      al_tail(tg)
+    );
+    const auto brf = xa_air_h2l_fresh_blk(al_tail(ok));
+    const auto fblk = al_head(brf);
+    const auto brs = xa_air_h2l_fresh_blk(al_tail(brf));
+    const auto sblk = al_head(brs);
+    const auto brj = xa_air_h2l_fresh_blk(al_tail(brs));
+    const auto jblk = al_head(brj);
+    const auto st1 = xa_air_h2l_close_blk(
+      xa_air_h2l_br_term(al_head(ok), fblk, nullptr, sblk, nullptr, src),
+      al_tail(brj)
+    );
+    const auto st2 = xa_air_h2l_open_blk(fblk, nullptr, nullptr, st1);
+    const auto fcr = xa_air_h2l_emit_fresh(
+      "b1",
+      "l.eq",
+      al_list(al_list(al_sym("imm-i"), int64_t{0}), c_imm),
+      st2
+    );
+    const auto st3 = xa_air_h2l_close_blk(
+      xa_air_h2l_jump_term(jblk, al_list(al_head(fcr)), src),
+      al_tail(fcr)
+    );
+    const auto st4 = xa_air_h2l_open_blk(sblk, nullptr, al_list("cold"), st3);
+    const auto srr = xa_air_h2l_emit_fresh(
+      "val",
+      "call.rt",
+      al_list(al_list(al_sym("imm-sym"), rt_lbl), a_op, b_op),
+      st4
+    );
+    const auto swr = xa_air_h2l_emit_fresh(
+      "i64",
+      "l.val.bits",
+      al_list(al_list(al_sym("var"), al_head(srr))),
+      al_tail(srr)
+    );
+    const auto scr = xa_air_h2l_emit_fresh(
+      "b1",
+      "l.ne",
+      al_list(al_list(al_sym("var"), al_head(swr)), al_list(al_sym("imm-i"), int64_t{7})),
+      al_tail(swr)
+    );
+    const auto st5 = xa_air_h2l_close_blk(
+      xa_air_h2l_jump_term(jblk, al_list(al_head(scr)), src),
+      al_tail(scr)
+    );
+    return xa_air_h2l_open_blk(jblk, al_list(al_list(dst, "b1", nullptr)), nullptr, st5);
+  }
+}
+
+/// Lower generic numeric comparisons into an inline fixnum comparison fast path with cold runtime
+/// fallback for bignums/f64. Out-of-fixnum-range static BigInt constants short-circuit for fixnums.
+[[nodiscard]] AlVal xa_air_h2l_emit_gen_cmp(auto info, auto a_op, auto b_op, auto dst, auto a_fix, auto b_fix, auto a_const, auto b_const, auto valtbl, auto blocks, auto st) {
+  const auto lcmp = al_nth(int64_t{0}, info);
+  const auto rt_lbl = al_nth(int64_t{1}, info);
+  const auto dkmap = xa_air_h2l_st_dkmap(st);
+  const auto has_bs = al_and(
+    (!(al_truthy(a_fix) && al_truthy(b_fix))),
+    [&]() -> AlVal {
+      return al_and((!al_is_null(dkmap)), [&]() -> AlVal { return xa_sb_get_val("$has-bs", dkmap); });
+    }
+  );
+  const auto b_bi = al_if((al_truthy(has_bs) && (!al_truthy(b_fix)) && al_is_null(b_const)), [&]() { return xa_air_h2l_const_bigint_sign(b_op, valtbl, blocks, dkmap); }, [&]() { return nullptr; });
+  const auto a_bi = al_if((al_truthy(has_bs) && (!al_truthy(a_fix)) && al_is_null(b_bi) && al_is_null(a_const)), [&]() { return xa_air_h2l_const_bigint_sign(a_op, valtbl, blocks, dkmap); }, [&]() { return nullptr; });
+  if ((!al_is_null(b_bi)) && al_truthy(a_fix)) {
+    return xa_air_h2l_emit_fix_vs_bi_cmp(
+      lcmp,
+      rt_lbl,
+      a_op,
+      a_fix,
+      a_op,
+      b_op,
+      b_bi,
+      true,
+      dst,
+      st
+    );
+  } else if ((!al_is_null(a_bi)) && al_truthy(b_fix)) {
+    return xa_air_h2l_emit_fix_vs_bi_cmp(
+      lcmp,
+      rt_lbl,
+      b_op,
+      b_fix,
+      a_op,
+      b_op,
+      a_bi,
+      nullptr,
+      dst,
+      st
+    );
+  } else if (al_truthy(xa_air_h2l_st_sz_p(st)) &&
+    (!al_truthy(xa_air_h2l_st_sz_wasm_p(st))) &&
+    (!(al_truthy(a_fix) && al_truthy(b_fix)))) {
+    return xa_air_h2l_emit_gen_cmp_rt(rt_lbl, a_op, b_op, dst, st);
+  } else if (!al_is_null(b_bi)) {
+    return xa_air_h2l_emit_fix_vs_bi_cmp(
+      lcmp,
+      rt_lbl,
+      a_op,
+      a_fix,
+      a_op,
+      b_op,
+      b_bi,
+      true,
+      dst,
+      st
+    );
+  } else if (!al_is_null(a_bi)) {
+    return xa_air_h2l_emit_fix_vs_bi_cmp(
+      lcmp,
+      rt_lbl,
+      b_op,
+      b_fix,
+      a_op,
+      b_op,
+      a_bi,
+      nullptr,
+      dst,
+      st
+    );
+  } else {
+    const auto src = xa_air_h2l_st_src(st);
+    const auto ar = xa_air_h2l_fx_unbox(a_op, a_const, st);
+    const auto wa_op = al_head(ar);
+    const auto br = xa_air_h2l_fx_unbox(b_op, b_const, al_tail(ar));
+    const auto wb_op = al_head(br);
+    const auto cr = xa_air_h2l_fx_tag_cond(wa_op, wb_op, a_fix, b_fix, al_tail(br));
+    const auto ok_v = al_head(cr);
+    const auto st1 = al_tail(cr);
+    if (al_is_null(ok_v)) {
+      return xa_air_h2l_emit_dst(dst, "b1", lcmp, al_list(wa_op, wb_op), nullptr, st1);
+    } else {
+      const auto brf = xa_air_h2l_fresh_blk(st1);
+      const auto fblk = al_head(brf);
+      const auto brs = xa_air_h2l_fresh_blk(al_tail(brf));
+      const auto sblk = al_head(brs);
+      const auto brj = xa_air_h2l_fresh_blk(al_tail(brs));
+      const auto jblk = al_head(brj);
+      const auto st2 = xa_air_h2l_close_blk(
+        xa_air_h2l_br_term(ok_v, fblk, nullptr, sblk, nullptr, src),
+        al_tail(brj)
+      );
+      const auto st3 = xa_air_h2l_open_blk(fblk, nullptr, nullptr, st2);
+      const auto fcr = xa_air_h2l_emit_fresh("b1", lcmp, al_list(wa_op, wb_op), st3);
+      const auto st4 = xa_air_h2l_close_blk(
+        xa_air_h2l_jump_term(jblk, al_list(al_head(fcr)), src),
+        al_tail(fcr)
+      );
+      const auto st5 = xa_air_h2l_open_blk(sblk, nullptr, al_list("cold"), st4);
+      const auto srr = xa_air_h2l_emit_fresh(
+        "val",
+        "call.rt",
+        al_list(al_list(al_sym("imm-sym"), rt_lbl), a_op, b_op),
+        st5
+      );
+      const auto swr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.val.bits",
+        al_list(al_list(al_sym("var"), al_head(srr))),
+        al_tail(srr)
+      );
+      const auto scr = xa_air_h2l_emit_fresh(
+        "b1",
+        "l.ne",
+        al_list(al_list(al_sym("var"), al_head(swr)), al_list(al_sym("imm-i"), int64_t{7})),
+        al_tail(swr)
+      );
+      const auto st6 = xa_air_h2l_close_blk(
+        xa_air_h2l_jump_term(jblk, al_list(al_head(scr)), src),
+        al_tail(scr)
+      );
+      return xa_air_h2l_open_blk(jblk, al_list(al_list(dst, "b1", nullptr)), nullptr, st6);
+    }
+  }
 }
 

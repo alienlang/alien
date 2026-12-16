@@ -754,119 +754,16 @@ def xa_air_opt_l_cfg_dce(fn):
 # True for FFI runtime calls that enforce the Tier-1 `sandbox == 2` trap on entry and never mutate TC[sandbox].
 def xa_air_opt_l_sbpos_rt_gated_p(rtn):
     return (
-        al_equal(rtn, "rt_ffi_find_json_special") or
         (
-            al_equal(rtn, "rt_ffi_skip_json_ws") or
-            (
-                al_equal(rtn, "rt_ffi_span_eq") or
-                (
-                    al_equal(rtn, "rt_ffi_memeq") or
-                    (
-                        al_equal(rtn, "rt_ffi_copy_at") or
-                        (
-                            al_equal(rtn, "rt_ffi_memcpy") or
-                            (
-                                al_equal(rtn, "rt_ffi_memset") or
-                                (
-                                    al_equal(rtn, "rt_ffi_read_u8") or
-                                    (
-                                        al_equal(rtn, "rt_ffi_write_u8") or
-                                        (
-                                            al_equal(rtn, "rt_ffi_read_i64") or
-                                            (
-                                                al_equal(rtn, "rt_ffi_read_i64_fx") or
-                                                (
-                                                    al_equal(rtn, "rt_ffi_write_i64") or
-                                                    (
-                                                        al_equal(rtn, "rt_ffi_read_i32") or
-                                                        (
-                                                            al_equal(rtn, "rt_ffi_read_u32") or
-                                                            (
-                                                                al_equal(rtn, "rt_ffi_write_i32") or
-                                                                (
-                                                                    al_equal(rtn, "rt_ffi_read_u32_be") or
-                                                                    (
-                                                                        al_equal(rtn, "rt_ffi_write_u32_be") or
-                                                                        (
-                                                                            al_equal(rtn, "rt_ffi_read_u64_be") or
-                                                                            (
-                                                                                al_equal(rtn, "rt_ffi_write_u64_be") or
-                                                                                (
-                                                                                    al_equal(rtn, "rt_ffi_read_f64") or
-                                                                                    (
-                                                                                        al_equal(rtn, "rt_ffi_write_f64") or
-                                                                                        (
-                                                                                            al_equal(rtn, "rt_ffi_read_f32") or
-                                                                                            (
-                                                                                                al_equal(rtn, "rt_ffi_write_f32") or
-                                                                                                (
-                                                                                                    al_equal(rtn, "rt_ffi_f64_dot_ptr_u") or
-                                                                                                    (
-                                                                                                        al_equal(rtn, "rt_ffi_parse_f64_to") or
-                                                                                                        (
-                                                                                                            al_equal(rtn, "rt_ffi_scan_copy_json_str") or
-                                                                                                            (
-                                                                                                                al_equal(rtn, "rt_ffi_parse_i64_to") or
-                                                                                                                (
-                                                                                                                    al_equal(rtn, "rt_ffi_read_leb128_to") or
-                                                                                                                    (
-                                                                                                                        al_equal(rtn, "rt_ffi_read_zigzag_to") or
-                                                                                                                        (
-                                                                                                                            al_equal(rtn, "rt_ffi_read_zigzag_array") or
-                                                                                                                            (
-                                                                                                                                al_equal(rtn, "rt_ffi_write_leb128") or
-                                                                                                                                (
-                                                                                                                                    al_equal(rtn, "rt_ffi_write_zigzag") or
-                                                                                                                                    (
-                                                                                                                                        al_equal(rtn, "rt_ffi_write_zigzag_from") or
-                                                                                                                                        (
-                                                                                                                                            al_equal(rtn, "rt_ffi_write_zigzag_array") or
-                                                                                                                                            (
-                                                                                                                                                al_equal(rtn, "rt_ffi_write_bytes") or
-                                                                                                                                                (
-                                                                                                                                                    al_equal(rtn, "rt_ffi_write_i64_dec") or
-                                                                                                                                                    (
-                                                                                                                                                        al_equal(rtn, "rt_ffi_crc32c") or
-                                                                                                                                                        (
-                                                                                                                                                            al_equal(rtn, "rt_ffi_xxh64") or
-                                                                                                                                                            (al_equal(rtn, "rt_ffi_find_byte") or al_equal(rtn, "rt_ffi_write_i32_vec"))
-                                                                                                                                                        )
-                                                                                                                                                    )
-                                                                                                                                                )
-                                                                                                                                            )
-                                                                                                                                        )
-                                                                                                                                    )
-                                                                                                                                )
-                                                                                                                            )
-                                                                                                                        )
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
+            xa_set_has(
+                rtn,
+                " rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_f64_dot_ptr_u rt_ffi_parse_f64_to rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec "
             )
+            if al_truthy(string_eq_at(rtn, 0, "rt_ffi_"))
+            else None
         )
+        if stringp(rtn)
+        else None
     )
 
 # True for verified call.rt targets that cannot mutate TC[sandbox] (Tier-1 FFI, read-only scan/string, pure numeric).
@@ -874,59 +771,12 @@ def xa_air_opt_l_sbpos_rt_pure_p(rtn):
     return al_or(
         xa_air_opt_l_sbpos_rt_gated_p(rtn),
         lambda: (
-            al_equal(rtn, "rt_b_bytes_find_json_special") or
-            (
-                al_equal(rtn, "rt_b_bytes_skip_json_ws") or
-                (
-                    al_equal(rtn, "rt_b_bytes_find_byte") or
-                    (
-                        al_equal(rtn, "rt_b_bytes_find_byte_in") or
-                        (
-                            al_equal(rtn, "rt_b_bytes_find_html_special") or
-                            (
-                                al_equal(rtn, "rt_b_bytes_u32_at") or
-                                (
-                                    al_equal(rtn, "rt_b_string_eq_at") or
-                                    (
-                                        al_equal(rtn, "rt_b_str_eq") or
-                                        (
-                                            al_equal(rtn, "rt_b_char_code_at") or
-                                            (
-                                                al_equal(rtn, "rt_add2") or
-                                                (
-                                                    al_equal(rtn, "rt_sub2") or
-                                                    (
-                                                        al_equal(rtn, "rt_mul2") or
-                                                        (
-                                                            al_equal(rtn, "rt_add2_fold") or
-                                                            (
-                                                                al_equal(rtn, "rt_sub2_fold") or
-                                                                (
-                                                                    al_equal(rtn, "rt_mul2_fold") or
-                                                                    (
-                                                                        al_equal(rtn, "rt_b_lt") or
-                                                                        (
-                                                                            al_equal(rtn, "rt_b_le") or
-                                                                            (
-                                                                                al_equal(rtn, "rt_b_gt") or
-                                                                                (al_equal(rtn, "rt_b_ge") or (al_equal(rtn, "rt_b_eq") or al_equal(rtn, "rt_f64_unbox")))
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
+            xa_set_has(
+                rtn,
+                " rt_b_bytes_find_json_special rt_b_bytes_skip_json_ws rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_find_html_special rt_b_bytes_u32_at rt_b_string_eq_at rt_b_str_eq rt_b_char_code_at rt_add2 rt_sub2 rt_mul2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_b_lt rt_b_le rt_b_gt rt_b_ge rt_b_eq rt_f64_unbox "
             )
+            if stringp(rtn)
+            else None
         )
     )
 
@@ -1217,31 +1067,12 @@ def xa_air_opt_l_sbpos_rt_nz_args(rtn, args, zero_m, nz_m):
         al_equal(rtn, "rt_ffi_read_zigzag_array")):
         m1 = map_put(nz_m, p1, True)
         return xa_air_opt_l_sbpos_maybe_put(m1, xa_air_opt_l_sbpos_nth_var_name(args, 4))
-    elif (al_equal(rtn, "rt_ffi_read_u8") or
-        al_equal(rtn, "rt_ffi_write_u8") or
-        al_equal(rtn, "rt_ffi_read_i64") or
-        al_equal(rtn, "rt_ffi_read_i64_fx") or
-        al_equal(rtn, "rt_ffi_write_i64") or
-        al_equal(rtn, "rt_ffi_read_i32") or
-        al_equal(rtn, "rt_ffi_read_u32") or
-        al_equal(rtn, "rt_ffi_write_i32") or
-        al_equal(rtn, "rt_ffi_read_u32_be") or
-        al_equal(rtn, "rt_ffi_write_u32_be") or
-        al_equal(rtn, "rt_ffi_read_u64_be") or
-        al_equal(rtn, "rt_ffi_write_u64_be") or
-        al_equal(rtn, "rt_ffi_read_f64") or
-        al_equal(rtn, "rt_ffi_write_f64") or
-        al_equal(rtn, "rt_ffi_read_f32") or
-        al_equal(rtn, "rt_ffi_write_f32") or
-        al_equal(rtn, "rt_ffi_write_leb128") or
-        al_equal(rtn, "rt_ffi_write_zigzag") or
-        al_equal(rtn, "rt_ffi_write_bytes") or
-        al_equal(rtn, "rt_ffi_write_i64_dec") or
-        al_equal(rtn, "rt_ffi_crc32c") or
-        al_equal(rtn, "rt_ffi_xxh64") or
-        al_equal(rtn, "rt_ffi_find_byte") or
-        al_equal(rtn, "rt_ffi_write_i32_vec") or
-        al_equal(rtn, "rt_ffi_ptr_add")):
+    elif (stringp(rtn) and
+        al_truthy(string_eq_at(rtn, 0, "rt_ffi_")) and
+        al_truthy(xa_set_has(
+            rtn,
+            " rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec rt_ffi_ptr_add "
+        ))):
         return map_put(nz_m, p1, True)
     else:
         return nz_m
@@ -1249,65 +1080,16 @@ def xa_air_opt_l_sbpos_rt_nz_args(rtn, args, zero_m, nz_m):
 # True when a `call.rt` target is verified to return a tagged fixnum on every normal-return path.
 def xa_air_opt_l_sbpos_rt_fix_ret_p(rtn):
     return (
-        al_equal(rtn, "rt_ffi_read_u8") or
         (
-            al_equal(rtn, "rt_ffi_read_i64_fx") or
-            (
-                al_equal(rtn, "rt_ffi_read_i32") or
-                (
-                    al_equal(rtn, "rt_ffi_read_u32") or
-                    (
-                        al_equal(rtn, "rt_ffi_read_u32_be") or
-                        (
-                            al_equal(rtn, "rt_ffi_scan_copy_json_str") or
-                            (
-                                al_equal(rtn, "rt_ffi_parse_i64_to") or
-                                (
-                                    al_equal(rtn, "rt_ffi_parse_f64_to") or
-                                    (
-                                        al_equal(rtn, "rt_ffi_read_leb128_to") or
-                                        (
-                                            al_equal(rtn, "rt_ffi_read_zigzag_to") or
-                                            (
-                                                al_equal(rtn, "rt_ffi_read_zigzag_array") or
-                                                (
-                                                    al_equal(rtn, "rt_ffi_write_leb128") or
-                                                    (
-                                                        al_equal(rtn, "rt_ffi_write_zigzag") or
-                                                        (
-                                                            al_equal(rtn, "rt_ffi_write_zigzag_from") or
-                                                            (
-                                                                al_equal(rtn, "rt_ffi_write_zigzag_array") or
-                                                                (
-                                                                    al_equal(rtn, "rt_ffi_write_bytes") or
-                                                                    (
-                                                                        al_equal(rtn, "rt_ffi_write_i64_dec") or
-                                                                        (
-                                                                            al_equal(rtn, "rt_ffi_crc32c") or
-                                                                            (
-                                                                                al_equal(rtn, "rt_ffi_find_byte") or
-                                                                                (
-                                                                                    al_equal(rtn, "rt_ffi_write_i32_vec") or
-                                                                                    (al_equal(rtn, "rt_ffi_find_json_special") or al_equal(rtn, "rt_ffi_skip_json_ws"))
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
+            xa_set_has(
+                rtn,
+                " rt_ffi_read_u8 rt_ffi_read_i64_fx rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_read_u32_be rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_parse_f64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_find_byte rt_ffi_write_i32_vec rt_ffi_find_json_special rt_ffi_skip_json_ws "
             )
+            if al_truthy(string_eq_at(rtn, 0, "rt_ffi_"))
+            else None
         )
+        if stringp(rtn)
+        else None
     )
 
 # True when operand `opnd` is a proven fixnum SSA variable under `fix-v` (raw `'imm-i` immediates are never

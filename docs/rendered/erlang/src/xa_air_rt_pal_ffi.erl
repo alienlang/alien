@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 55 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 56 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_pal_ffi_sub/2, xa_air_rt_sub_rows/4, xa_air_rt_pal_ffi_expand/1, xa_air_rt_pal_ffi_routines/0, xa_air_rt_pal_ffi_routines_lazy/0, xa_air_rt_pal_ffi_bmi2_nonx64_stubs/0, xa_air_rt_pal_ffi_scan_routines/0, xa_air_rt_pal_ffi_scan_routines_lazy/0]).
 
@@ -5501,7 +5501,111 @@ xa_air_rt_pal_ffi_be_f32_routines() ->
     ).
 
 %% Scan routines for foreign-memory JSON parsing, copy-at, memeq, and LEB128/ZigZag codecs.
-%% Raw compacted FFI scan/JSON/LEB128 tail routines.
+%% Zero-copy hardware-accelerated IEEE CRC32 over foreign buffers (`ffi-crc32`, `rt_ffi_crc32_slow`, `rt_lib_ffi_crc32`).
+% local
+xa_air_rt_pal_ffi_crc32_routines() ->
+    [
+        [
+            routine,
+            "rt_ffi_crc32",
+            [[pv, val], [nv, val], [sv, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            '__sb__',
+            [
+                impl,
+                [wasm32, [tailcall, "rt_ffi_crc32_slow", pv, nv, sv]],
+                [
+                    portable,
+                    [
+                        'let',
+                        [[wp, i64, ['val->i64', pv]], [wn, i64, ['val->i64', nv]], [ws, i64, ['val->i64', sv]]],
+                        [
+                            'if',
+                            ['and', ['==', ['and', ['or', ['or', wp, wn], ws], 7], 0], ['>', wp, 0], ['u<=', wn, 2147483648]],
+                            [
+                                'let',
+                                [[seed, i64, ['and', [sar, ws, 3], 4294967295]], [n, i64, [shr, wn, 3]]],
+                                ['if', ['==', n, 0], [ret, ['fix-word', [shl, seed, 3]]]],
+                                [
+                                    'let',
+                                    [[c, i64, [call, "rt_crc32_ieee_raw", seed, [shr, wp, 3], n]]],
+                                    [ret, ['fix-word', [shl, ['and', c, 4294967295], 3]]]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ],
+            [tailcall, "rt_ffi_crc32_slow", pv, nv, sv]
+        ],
+        [
+            routine,
+            "rt_ffi_crc32_slow",
+            [[pv, val], [nv, val], [sv, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [p, i64, [call, "rt_ffi_val_to_u64", pv]],
+                    [n, i64, [call, "rt_ffi_val_to_i64", nv]],
+                    [tk, i64, ['and', ['val->i64', sv], 7]]
+                ],
+                ['if', ['and', ['!=', tk, 0], ['!=', tk, 6]], [tailcall, "rt_w1d_err_not_num_val"]],
+                [
+                    'let',
+                    [
+                        [
+                            seed,
+                            i64,
+                            [
+                                'and',
+                                ['if', ['==', tk, 0], [sar, ['val->i64', sv], 3], [call, "rt_w1d_val_to_low_u64", sv]],
+                                4294967295
+                            ]
+                        ]
+                    ],
+                    ['if', ['==', p, 0], '__nul__'],
+                    ['if', ['or', ['<', n, 0], ['u>', n, 268435456]], '__oob__'],
+                    ['if', ['>', n, 0], [call, "rt_ffi_ptr_add_raw", p, n]],
+                    ['if', ['==', n, 0], [ret, ['fix-word', [shl, seed, 3]]]],
+                    [ret, ['fix-word', [shl, ['and', [call, "rt_crc32_ieee_raw", seed, p, n], 4294967295], 3]]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_lib_ffi_crc32",
+            [[pv, val], [nv, val], [sv, val]],
+            '->',
+            [val],
+            [attrs, noguard, 'no-tc'],
+            [
+                'let',
+                [[wp, i64, ['val->i64', pv]], [wn, i64, ['val->i64', nv]], [ws, i64, ['val->i64', sv]]],
+                [
+                    'if',
+                    ['or', ['!=', ['and', ['or', ['or', wp, wn], ws], 7], 0], ['<=', wp, 0], ['u>', wn, 2147483648]],
+                    [ret, ['i64->val', 15]]
+                ],
+                [
+                    'let',
+                    [[seed, i64, ['and', [sar, ws, 3], 4294967295]], [n, i64, [shr, wn, 3]]],
+                    ['if', ['==', n, 0], [ret, ['fix-word', [shl, seed, 3]]]],
+                    [
+                        'let',
+                        [[c, i64, [call, "rt_crc32_ieee_raw", seed, [shr, wp, 3], n]]],
+                        [ret, ['fix-word', [shl, ['and', c, 4294967295], 3]]]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Raw compacted FFI scan/JSON/LEB128/CRC32 tail routines.
 % local
 xa_air_rt_pal_ffi_scan_tail_raw() ->
     _Th1_1 = xa_air_rt_pal_ffi_expand(
@@ -5519,7 +5623,8 @@ xa_air_rt_pal_ffi_scan_tail_raw() ->
     ),
     _Th2_1 = xa_append_fast(xa_air_rt_pal_ffi_json_long(), _Th1_1),
     _Th3_1 = xa_append_fast(xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_json_entry()), _Th2_1),
-    xa_append_fast(xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_scan_slow_routines()), _Th3_1).
+    _Th4_1 = xa_append_fast(xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_scan_slow_routines()), _Th3_1),
+    xa_append_fast(xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_crc32_routines()), _Th4_1).
 
 %% Assemble FFI scan routines with caller-supplied tail (eager or lazy).
 % local

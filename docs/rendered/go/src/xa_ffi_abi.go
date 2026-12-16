@@ -2899,6 +2899,8 @@ func xaFfiCstrRtMap(nm any) any {
 		return "rt_lib_cstr_find_html_special"
 	} else if alEqual(nm, "rt_ffi_find_byte") {
 		return "rt_lib_ffi_find_byte"
+	} else if alEqual(nm, "rt_ffi_crc32") {
+		return "rt_lib_ffi_crc32"
 	} else if alEqual(nm, "rt_ffi_crc32c") {
 		return "rt_lib_ffi_crc32c"
 	} else if alEqual(nm, "rt_ffi_memeq") {
@@ -2930,6 +2932,7 @@ func xaFfiCstrRtFixP(nm any) any {
 			"rt_b_bytes_find_json_special",
 			"rt_b_bytes_find_html_special",
 			"rt_ffi_find_byte",
+			"rt_ffi_crc32",
 			"rt_ffi_crc32c",
 			"rt_ffi_memcpy",
 			"rt_ffi_memset",

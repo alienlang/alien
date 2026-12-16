@@ -2204,6 +2204,33 @@
            (r (xa-air-bsw-scan-insts insts 0 (vec-len insts) defs has-cand)))
       (xa-air-bsw-scan-blks blocks (fx+ b 1) nb (car r) (cdr r)))))
 
+;; Zero-allocation 5-bit pair mask check in `insts[i..n)` (1=or/xor, 2=shl/shr, 4=zext, 8=sar/trunc, 16=bswap):
+;; `xa-air-opt-l-bswap-fn` can only rewrite when `(m & 3) == 3`, `(m & 12) == 12`, or `(m & 16) != 0`.
+(def- xa-air-bsw-cand-insts ((insts vec) (i i64) (n i64) (m i64)) -> i64
+  (if (or (fx>= i n) (fx= (fxand m 3) 3) (fx= (fxand m 12) 12) (not (fx= (fxand m 16) 0)))
+    m
+    (let* ((ins (vec-ref insts i))
+           (op (xa-air-bsw-op ins))
+           (c2 (if (and (fx>= (len op) 4) (fx= (char-code-at op 0) 108)) (char-code-at op 2) 0))
+           (bit (cond
+                  ((and (fx= c2 111) (equal op "l.or")) 1)
+                  ((and (fx= c2 120) (equal op "l.xor")) 1)
+                  ((and (fx= c2 115) (or (equal op "l.shl") (equal op "l.shr"))) 2)
+                  ((and (fx= c2 122) (equal op "l.zext")) 4)
+                  ((and (fx= c2 115) (equal op "l.sar")) 8)
+                  ((and (fx= c2 116) (equal op "l.trunc")) 8)
+                  ((and (fx= c2 98) (equal op "l.bswap")) 16)
+                  (t 0))))
+      (xa-air-bsw-cand-insts insts (fx+ i 1) n (fxor m bit)))))
+
+;; Zero-allocation early-exit check across `blocks[b..nb)` before allocating the `defs` HAMT map.
+(def- xa-air-bsw-cand-blks ((blocks vec) (b i64) (nb i64) (m i64)) -> bool
+  (cond
+    ((or (fx= (fxand m 3) 3) (fx= (fxand m 12) 12) (not (fx= (fxand m 16) 0))) t)
+    ((fx>= b nb) nil)
+    (t (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
+         (xa-air-bsw-cand-blks blocks (fx+ b 1) nb (xa-air-bsw-cand-insts insts 0 (vec-len insts) m))))))
+
 ;; Scan one block's instructions for `xa-air-bsw-scan-blks`.
 (def- xa-air-bsw-scan-insts ((insts vec) (i i64) (n i64) defs has-cand)
   (if (fx>= i n)
@@ -2213,7 +2240,8 @@
            (op (xa-air-bsw-op ins)))
       (xa-air-bsw-scan-insts insts (fx+ i 1) n
         (if (null d) defs (put defs d ins))
-        (or has-cand (and (not (null d)) (or (equal op "l.or") (equal op "l.xor") (equal op "l.trunc") (equal op "l.sar"))))))))
+        (or has-cand (and (not (null d))
+                          (or (equal op "l.or") (equal op "l.xor") (equal op "l.trunc") (equal op "l.sar") (equal op "l.bswap"))))))))
 
 ;; Rewrite SWAR bswap32/bswap16 trees and narrow `(sar (shl (zext x) 3) 3)` / `(trunc (zext x))` round-trips in one block.
 (def- xa-air-bsw-rw-insts ((insts vec) (i i64) (n i64) defs valtbl (nid i64) sub acc chg)
@@ -2259,6 +2287,22 @@
            (if (and (not (null xv)) (equal xty dty))
              (xa-air-bsw-rw-insts insts (fx+ i 1) n defs valtbl nid (put sub d (list 'var xv)) acc t)
              (xa-air-bsw-rw-insts insts (fx+ i 1) n (put defs d ins) valtbl nid sub (cons ins acc) (or chg (not (eq ins ins0)))))))
+        ;; Fold involution `(l.bswap (l.bswap x))` -> `x` when original, intermediate, and final widths all match.
+        ((and (not (null d)) (equal op "l.bswap") (null (xa-air-inst-facts ins)) (fx= (xa-list-len as) 1)
+              (not (null (xa-air-vsum-var (car as)))))
+         (let* ((bi (get defs (xa-air-vsum-var (car as))))
+                (bty (if (and (not (null bi)) (equal (xa-air-bsw-op bi) "l.bswap") (pairp (xa-air-inst-dsts bi)))
+                       (str (xa-air-v-param-type (car (xa-air-inst-dsts bi)))) ""))
+                (bas (if (equal bty dty) (xa-air-inst-args bi) nil))
+                (xv (if (and (pairp bas) (null (cdr bas))) (xa-air-vsum-var (car bas)) nil))
+                (xdi (if (null xv) nil (get defs xv)))
+                (xty (cond
+                       ((null xv) "")
+                       ((not (null xdi)) (str (xa-air-v-param-type (car (xa-air-inst-dsts xdi)))))
+                       (t (str (xa-air-v-op-type (list 'var xv) valtbl))))))
+           (if (and (not (null xv)) (equal xty dty))
+             (xa-air-bsw-rw-insts insts (fx+ i 1) n defs valtbl nid (put sub d (list 'var xv)) acc t)
+             (xa-air-bsw-rw-insts insts (fx+ i 1) n (put defs d ins) valtbl nid sub (cons ins acc) (or chg (not (eq ins ins0)))))))
         (t
          (xa-air-bsw-rw-insts insts (fx+ i 1) n (if (null d) defs (put defs d ins)) valtbl nid sub
            (cons ins acc) (or chg (not (eq ins ins0)))))))))
@@ -2286,7 +2330,7 @@
 (def xa-air-opt-l-bswap-fn (fn)
   (let* ((blocks (xa-air-fn-blocks fn))
          (nb (if (vecp blocks) (vec-len blocks) 0)))
-    (if (fx= nb 0)
+    (if (or (fx= nb 0) (not (xa-air-bsw-cand-blks blocks 0 nb 0)))
       fn
       (let ((sc (xa-air-bsw-scan-blks blocks 0 nb (map) nil)))
         (if (not (cdr sc))

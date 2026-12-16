@@ -1537,46 +1537,20 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Every folded predicate becomes a compile-time b1 constant without extending any SSA live range (MIR Rule R1).
 /// True for FFI runtime calls that enforce the Tier-1 `sandbox == 2` trap on entry and never mutate TC[sandbox].
 [[nodiscard]] AlVal xa_air_opt_l_sbpos_rt_gated_p(auto rtn) {
-  return (al_equal(rtn, "rt_ffi_find_json_special") ||
-    al_equal(rtn, "rt_ffi_skip_json_ws") ||
-    al_equal(rtn, "rt_ffi_span_eq") ||
-    al_equal(rtn, "rt_ffi_memeq") ||
-    al_equal(rtn, "rt_ffi_copy_at") ||
-    al_equal(rtn, "rt_ffi_memcpy") ||
-    al_equal(rtn, "rt_ffi_memset") ||
-    al_equal(rtn, "rt_ffi_read_u8") ||
-    al_equal(rtn, "rt_ffi_write_u8") ||
-    al_equal(rtn, "rt_ffi_read_i64") ||
-    al_equal(rtn, "rt_ffi_read_i64_fx") ||
-    al_equal(rtn, "rt_ffi_write_i64") ||
-    al_equal(rtn, "rt_ffi_read_i32") ||
-    al_equal(rtn, "rt_ffi_read_u32") ||
-    al_equal(rtn, "rt_ffi_write_i32") ||
-    al_equal(rtn, "rt_ffi_read_u32_be") ||
-    al_equal(rtn, "rt_ffi_write_u32_be") ||
-    al_equal(rtn, "rt_ffi_read_u64_be") ||
-    al_equal(rtn, "rt_ffi_write_u64_be") ||
-    al_equal(rtn, "rt_ffi_read_f64") ||
-    al_equal(rtn, "rt_ffi_write_f64") ||
-    al_equal(rtn, "rt_ffi_read_f32") ||
-    al_equal(rtn, "rt_ffi_write_f32") ||
-    al_equal(rtn, "rt_ffi_f64_dot_ptr_u") ||
-    al_equal(rtn, "rt_ffi_parse_f64_to") ||
-    al_equal(rtn, "rt_ffi_scan_copy_json_str") ||
-    al_equal(rtn, "rt_ffi_parse_i64_to") ||
-    al_equal(rtn, "rt_ffi_read_leb128_to") ||
-    al_equal(rtn, "rt_ffi_read_zigzag_to") ||
-    al_equal(rtn, "rt_ffi_read_zigzag_array") ||
-    al_equal(rtn, "rt_ffi_write_leb128") ||
-    al_equal(rtn, "rt_ffi_write_zigzag") ||
-    al_equal(rtn, "rt_ffi_write_zigzag_from") ||
-    al_equal(rtn, "rt_ffi_write_zigzag_array") ||
-    al_equal(rtn, "rt_ffi_write_bytes") ||
-    al_equal(rtn, "rt_ffi_write_i64_dec") ||
-    al_equal(rtn, "rt_ffi_crc32c") ||
-    al_equal(rtn, "rt_ffi_xxh64") ||
-    al_equal(rtn, "rt_ffi_find_byte") ||
-    al_equal(rtn, "rt_ffi_write_i32_vec"));
+  return al_and(
+    al_is_str(rtn),
+    [&]() -> AlVal {
+      return al_and(
+        al_string_eq_at(rtn, int64_t{0}, "rt_ffi_"),
+        [&]() -> AlVal {
+          return xa_set_has(
+            rtn,
+            " rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_f64_dot_ptr_u rt_ffi_parse_f64_to rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec "
+          );
+        }
+      );
+    }
+  );
 }
 
 /// True for verified call.rt targets that cannot mutate TC[sandbox] (Tier-1 FFI, read-only scan/string, pure numeric).
@@ -1584,27 +1558,15 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   return al_or(
     xa_air_opt_l_sbpos_rt_gated_p(rtn),
     [&]() -> AlVal {
-      return (al_equal(rtn, "rt_b_bytes_find_json_special") ||
-        al_equal(rtn, "rt_b_bytes_skip_json_ws") ||
-        al_equal(rtn, "rt_b_bytes_find_byte") ||
-        al_equal(rtn, "rt_b_bytes_find_byte_in") ||
-        al_equal(rtn, "rt_b_bytes_find_html_special") ||
-        al_equal(rtn, "rt_b_bytes_u32_at") ||
-        al_equal(rtn, "rt_b_string_eq_at") ||
-        al_equal(rtn, "rt_b_str_eq") ||
-        al_equal(rtn, "rt_b_char_code_at") ||
-        al_equal(rtn, "rt_add2") ||
-        al_equal(rtn, "rt_sub2") ||
-        al_equal(rtn, "rt_mul2") ||
-        al_equal(rtn, "rt_add2_fold") ||
-        al_equal(rtn, "rt_sub2_fold") ||
-        al_equal(rtn, "rt_mul2_fold") ||
-        al_equal(rtn, "rt_b_lt") ||
-        al_equal(rtn, "rt_b_le") ||
-        al_equal(rtn, "rt_b_gt") ||
-        al_equal(rtn, "rt_b_ge") ||
-        al_equal(rtn, "rt_b_eq") ||
-        al_equal(rtn, "rt_f64_unbox"));
+      return al_and(
+        al_is_str(rtn),
+        [&]() -> AlVal {
+          return xa_set_has(
+            rtn,
+            " rt_b_bytes_find_json_special rt_b_bytes_skip_json_ws rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_find_html_special rt_b_bytes_u32_at rt_b_string_eq_at rt_b_str_eq rt_b_char_code_at rt_add2 rt_sub2 rt_mul2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_b_lt rt_b_le rt_b_gt rt_b_ge rt_b_eq rt_f64_unbox "
+          );
+        }
+      );
     }
   );
 }
@@ -1832,31 +1794,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     al_equal(rtn, "rt_ffi_read_zigzag_array")) {
     const auto m1 = al_put(nz_m, p1, true);
     return xa_air_opt_l_sbpos_maybe_put(m1, xa_air_opt_l_sbpos_nth_var_name(args, int64_t{4}));
-  } else if (al_equal(rtn, "rt_ffi_read_u8") ||
-    al_equal(rtn, "rt_ffi_write_u8") ||
-    al_equal(rtn, "rt_ffi_read_i64") ||
-    al_equal(rtn, "rt_ffi_read_i64_fx") ||
-    al_equal(rtn, "rt_ffi_write_i64") ||
-    al_equal(rtn, "rt_ffi_read_i32") ||
-    al_equal(rtn, "rt_ffi_read_u32") ||
-    al_equal(rtn, "rt_ffi_write_i32") ||
-    al_equal(rtn, "rt_ffi_read_u32_be") ||
-    al_equal(rtn, "rt_ffi_write_u32_be") ||
-    al_equal(rtn, "rt_ffi_read_u64_be") ||
-    al_equal(rtn, "rt_ffi_write_u64_be") ||
-    al_equal(rtn, "rt_ffi_read_f64") ||
-    al_equal(rtn, "rt_ffi_write_f64") ||
-    al_equal(rtn, "rt_ffi_read_f32") ||
-    al_equal(rtn, "rt_ffi_write_f32") ||
-    al_equal(rtn, "rt_ffi_write_leb128") ||
-    al_equal(rtn, "rt_ffi_write_zigzag") ||
-    al_equal(rtn, "rt_ffi_write_bytes") ||
-    al_equal(rtn, "rt_ffi_write_i64_dec") ||
-    al_equal(rtn, "rt_ffi_crc32c") ||
-    al_equal(rtn, "rt_ffi_xxh64") ||
-    al_equal(rtn, "rt_ffi_find_byte") ||
-    al_equal(rtn, "rt_ffi_write_i32_vec") ||
-    al_equal(rtn, "rt_ffi_ptr_add")) {
+  } else if (al_is_str(rtn) &&
+    al_string_eq_at(rtn, int64_t{0}, "rt_ffi_") &&
+    al_truthy(xa_set_has(
+      rtn,
+      " rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec rt_ffi_ptr_add "
+    ))) {
     return al_put(nz_m, p1, true);
   } else {
     return nz_m;
@@ -1865,28 +1808,20 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// True when a `call.rt` target is verified to return a tagged fixnum on every normal-return path.
 [[nodiscard]] AlVal xa_air_opt_l_sbpos_rt_fix_ret_p(auto rtn) {
-  return (al_equal(rtn, "rt_ffi_read_u8") ||
-    al_equal(rtn, "rt_ffi_read_i64_fx") ||
-    al_equal(rtn, "rt_ffi_read_i32") ||
-    al_equal(rtn, "rt_ffi_read_u32") ||
-    al_equal(rtn, "rt_ffi_read_u32_be") ||
-    al_equal(rtn, "rt_ffi_scan_copy_json_str") ||
-    al_equal(rtn, "rt_ffi_parse_i64_to") ||
-    al_equal(rtn, "rt_ffi_parse_f64_to") ||
-    al_equal(rtn, "rt_ffi_read_leb128_to") ||
-    al_equal(rtn, "rt_ffi_read_zigzag_to") ||
-    al_equal(rtn, "rt_ffi_read_zigzag_array") ||
-    al_equal(rtn, "rt_ffi_write_leb128") ||
-    al_equal(rtn, "rt_ffi_write_zigzag") ||
-    al_equal(rtn, "rt_ffi_write_zigzag_from") ||
-    al_equal(rtn, "rt_ffi_write_zigzag_array") ||
-    al_equal(rtn, "rt_ffi_write_bytes") ||
-    al_equal(rtn, "rt_ffi_write_i64_dec") ||
-    al_equal(rtn, "rt_ffi_crc32c") ||
-    al_equal(rtn, "rt_ffi_find_byte") ||
-    al_equal(rtn, "rt_ffi_write_i32_vec") ||
-    al_equal(rtn, "rt_ffi_find_json_special") ||
-    al_equal(rtn, "rt_ffi_skip_json_ws"));
+  return al_and(
+    al_is_str(rtn),
+    [&]() -> AlVal {
+      return al_and(
+        al_string_eq_at(rtn, int64_t{0}, "rt_ffi_"),
+        [&]() -> AlVal {
+          return xa_set_has(
+            rtn,
+            " rt_ffi_read_u8 rt_ffi_read_i64_fx rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_read_u32_be rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_parse_f64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_find_byte rt_ffi_write_i32_vec rt_ffi_find_json_special rt_ffi_skip_json_ws "
+          );
+        }
+      );
+    }
+  );
 }
 
 /// True when operand `opnd` is a proven fixnum SSA variable under `fix-v` (raw `'imm-i` immediates are never

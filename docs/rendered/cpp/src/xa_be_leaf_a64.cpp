@@ -4533,7 +4533,7 @@ inline std::string al_string_downcase(std::string s) {
     if (al_is_null(u)) {
       return nullptr;
     } else {
-      const auto lfn = al_nth(int64_t{0}, u);
+      const auto lfn = xa_be_leaf_cse_fn(al_nth(int64_t{0}, u));
       const auto tags = al_nth(int64_t{1}, u);
       const auto wits = al_nth(int64_t{2}, u);
       const auto mdata = xa_be_leaf_idx_mod_data(idx);

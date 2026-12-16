@@ -3860,6 +3860,7 @@ func xaAirOptLoopBceApply(fn any, fx any, lp any, iv any, cks any, fcks any, rm 
 		cb3 := xaAirOptLoopTagBceFh(cb3d, fh, nil)
 		dps := xaAirSroaParamVars(alVecRef(dk, 1), nil)
 		sp := xaAirOptLoopSplit(reverse(alVecRef(ms, 0)), alVecRef(cr, 2), nil)
+		fbr := xaAirOptLoopFoldFfiBase(cb3, alTail(sp), fcks, fn, fx, alVecRef(cl, 3))
 		tn := xaAirOptLoopFreshBlk(alVecRef(dk, 0), "_t", 0, alVecRef(fx, 1), alVecRef(cl, 3))
 		d0 := xaAirMkBlk(
 			-1,
@@ -3878,7 +3879,7 @@ func xaAirOptLoopBceApply(fn any, fx any, lp any, iv any, cks any, fcks any, rm 
 			-1,
 			tn,
 			nil,
-			xaAirListToVec(alTail(sp)),
+			xaAirListToVec(alTail(fbr)),
 			xaAirMkTerm(
 				"br",
 				[]any{alVecRef(cr, 0), []any{alSym("blk-ref"), fh, dps}, []any{alSym("blk-ref"), hn, dps}},
@@ -3887,7 +3888,7 @@ func xaAirOptLoopBceApply(fn any, fx any, lp any, iv any, cks any, fcks any, rm 
 			),
 			func() any { if (wf == nil) { return nil }; return []any{"lv-wdisp"} }(),
 		)
-		return alCons(xaAirOptLoopAssemble(fn, fx, lp, rm, alCons(d0, alCons(d1, cb3)), alVecRef(dk, 0)), []any{hn, fh})
+		return alCons(xaAirOptLoopAssemble(fn, fx, lp, rm, alCons(d0, alCons(d1, alHead(fbr))), alVecRef(dk, 0)), []any{hn, fh})
 	}
 }
 

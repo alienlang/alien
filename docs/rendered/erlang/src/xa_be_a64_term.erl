@@ -3913,7 +3913,7 @@ xa_be_a64_chk_one_inst_g2(Ins, Idx, Errs, Op) ->
             true -> Errs;
             false -> al_cons(("invalid sysreg operand at #" ++ al_str(Idx)), Errs)
         end;
-        AlCase_8 when AlCase_8 =:= ret; AlCase_8 =:= nop; AlCase_8 =:= align8; AlCase_8 =:= align16; AlCase_8 =:= align32; AlCase_8 =:= 'dmb-oshld'; AlCase_8 =:= 'dmb-osh'; AlCase_8 =:= 'dmb-ishld'; AlCase_8 =:= 'dmb-ish'; AlCase_8 =:= 'dsb-ish'; AlCase_8 =:= 'dsb-ishst'; AlCase_8 =:= 'dsb-sy'; AlCase_8 =:= isb; AlCase_8 =:= wfi; AlCase_8 =:= yield; AlCase_8 =:= clrex -> Errs;
+        AlCase_8 when AlCase_8 =:= ret; AlCase_8 =:= nop; AlCase_8 =:= align8; AlCase_8 =:= align16; AlCase_8 =:= 'align16-pad'; AlCase_8 =:= align32; AlCase_8 =:= 'dmb-oshld'; AlCase_8 =:= 'dmb-osh'; AlCase_8 =:= 'dmb-ishld'; AlCase_8 =:= 'dmb-ish'; AlCase_8 =:= 'dsb-ish'; AlCase_8 =:= 'dsb-ishst'; AlCase_8 =:= 'dsb-sy'; AlCase_8 =:= isb; AlCase_8 =:= wfi; AlCase_8 =:= yield; AlCase_8 =:= clrex -> Errs;
         AlCase_9 when AlCase_9 =:= svc; AlCase_9 =:= hvc; AlCase_9 =:= smc; AlCase_9 =:= brk -> case (al_truthy(xa_be_a64_chk_fx_p(al_nth(1, Ins))) andalso
             (al_nth(1, Ins) >= 0) andalso
             (al_nth(1, Ins) =< 65535)) of

@@ -4317,12 +4317,16 @@ function xaAirFfiNogcP(nm) {
                                                                                                                                 al_equal(nm, "rt_ffi_write_i64_dec")
                                                                                                                                   ? true
                                                                                                                                   : (
-                                                                                                                                    al_equal(nm, "rt_ffi_crc32c")
+                                                                                                                                    al_equal(nm, "rt_ffi_crc32")
                                                                                                                                       ? true
                                                                                                                                       : (
-                                                                                                                                        al_equal(nm, "rt_ffi_find_byte")
+                                                                                                                                        al_equal(nm, "rt_ffi_crc32c")
                                                                                                                                           ? true
-                                                                                                                                          : (al_equal(nm, "rt_ffi_write_i32_vec") ? true : xaWordRtZcFfiP(nm))
+                                                                                                                                          : (
+                                                                                                                                            al_equal(nm, "rt_ffi_find_byte")
+                                                                                                                                              ? true
+                                                                                                                                              : (al_equal(nm, "rt_ffi_write_i32_vec") ? true : xaWordRtZcFfiP(nm))
+                                                                                                                                          )
                                                                                                                                       )
                                                                                                                                   )
                                                                                                                               )
