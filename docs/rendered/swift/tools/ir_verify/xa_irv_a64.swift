@@ -1269,7 +1269,13 @@ private func xavA64StMerge(_ a: [Any], _ b: [Any], _ fnName: String, _ blk: Int6
                 return xavA64MapEqInterLoop(mapKeys(a[13]), a[13], b[13], [:])
             }
         }())
-        let consts = xavA64MergeDiscConsts(consts0, a[13], b[13], a[23], b[23], a[25], b[25])
+        let consts = xavA64MergeOcConsts(
+            xavA64MergeDiscConsts(consts0, a[13], b[13], a[23], b[23], a[25], b[25]),
+            a[13],
+            b[13],
+            a[25],
+            b[25]
+        )
         let hpRem = (a[10] < b[10] ? a[10] : b[10])
         let sameX9s = (a[21] < 0 && a[21] == b[21])
         let nx9s = (sameX9s != nil ? a[21] : 0)
@@ -1959,18 +1965,13 @@ private func xavA64StepConsts(_ ins: [Any], _ consts: XaiIntIntMap, _ wmask: Int
         stringp(xavI2(ins)) &&
         (xavAmirUserNsP(xavI2(ins), "xba_dfk_")) != nil) {
         return c0.merging([xavI1(ins): -281474976710667]) { _, new in new }
-    } else if (roP &&
-        op == "adr-lbl-add" &&
+    } else if (op == "adr-lbl-add" &&
         xavI1(ins) < 31 &&
         xavI3(ins) == 2 &&
         stringp(xavI2(ins)) &&
         (xavAmirUserNsP(xavI2(ins), "xstr_")) != nil) {
         let bl = xlens[xavI2(ins), default: -1]
-        if (bl > 0 && bl <= 16777215) {
-            return c0.merging([xavI1(ins): -281474976720000 - bl]) { _, new in new }
-        } else {
-            return xavA64DelMaskLoop(c0, wmask, 0)
-        }
+        return c0.merging([xavI1(ins): ((bl >= 0 && bl <= 16777215) ? -281474976720000 - bl : -281474976710668)]) { _, new in new }
     } else if ((op == "add-i" || op == "add-i12") &&
         xavI1(ins) < 31 &&
         xavI2(ins) < 31 &&

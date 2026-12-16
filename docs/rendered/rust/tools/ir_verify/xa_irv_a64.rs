@@ -1645,12 +1645,18 @@ fn xav_a64_st_merge(a: Vec<Val>, b: Vec<Val>, fn_name: String, blk: i64) -> (boo
         let cs_saves = (if al_eq(al_at(a, 5), al_at(b, 5)) { al_at(a, 5) } else { (if (((al_at(a, 5)).len() == 0) || ((al_at(b, 5)).len() == 0)) { HashMap::new() } else { xav_a64_map_eq_inter_loop(map_keys(al_at(a, 5)), al_at(a, 5), al_at(b, 5), HashMap::new()) }) });
         let hp_pre = xav_a64_hp_pre_merge(al_at(a, 8), al_at(b, 8));
         let consts0 = (if al_eq(al_at(a, 13), al_at(b, 13)) { al_at(a, 13) } else { (if (((al_at(a, 13)).len() == 0) || ((al_at(b, 13)).len() == 0)) { HashMap::new() } else { xav_a64_map_eq_inter_loop(map_keys(al_at(a, 13)), al_at(a, 13), al_at(b, 13), HashMap::new()) }) });
-        let consts = xav_a64_merge_disc_consts(
-            consts0,
+        let consts = xav_a64_merge_oc_consts(
+            xav_a64_merge_disc_consts(
+                consts0,
+                al_at(a, 13),
+                al_at(b, 13),
+                al_at(a, 23),
+                al_at(b, 23),
+                al_at(a, 25),
+                al_at(b, 25)
+            ),
             al_at(a, 13),
             al_at(b, 13),
-            al_at(a, 23),
-            al_at(b, 23),
             al_at(a, 25),
             al_at(b, 25)
         );
@@ -2412,18 +2418,17 @@ fn xav_a64_step_consts(ins: Vec<Val>, consts: XaiIntIntMap, wmask: i64, fn_entri
         stringp(xav_i2(ins)) &&
         al_truthy(&(xav_amir_user_ns_p(xav_i2(ins), "xba_dfk_")))) {
         map_put(c0, xav_i1(ins), -281474976710667)
-    } else if (al_truthy(&(ro_p)) &&
-        al_eq(op, sym("adr-lbl-add")) &&
+    } else if (al_eq(op, sym("adr-lbl-add")) &&
         (xav_i1(ins) < 31) &&
         (xav_i3(ins) == 2) &&
         stringp(xav_i2(ins)) &&
         al_truthy(&(xav_amir_user_ns_p(xav_i2(ins), "xstr_")))) {
         let bl = al_map_get_or(xlens, xav_i2(ins), -1);
-        if ((bl > 0) && (bl <= 16777215)) {
-            map_put(c0, xav_i1(ins), al_wrap((-281474976720000 - bl)))
+        map_put(c0, xav_i1(ins), if ((bl >= 0) && (bl <= 16777215)) {
+            al_wrap((-281474976720000 - bl))
         } else {
-            xav_a64_del_mask_loop(c0, wmask, 0)
-        }
+            -281474976710668
+        })
     } else if ((al_eq(op, sym("add-i")) || al_eq(op, sym("add-i12"))) &&
         (xav_i1(ins) < 31) &&
         (xav_i2(ins) < 31) &&

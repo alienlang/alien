@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 151 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 147 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -579,20 +579,24 @@ fn xav_a64_sa_scan_fn(imap: Vec<Val>, i: i64, n: i64, m: i64, nm: String, cfgm: 
     }
 }
 
-/// Reject a direct call or tail transfer to user callee `tgt` when a static-label-tainted argument (GPR `x0..x7` in
-/// either `sa-m` half, FP, or TC word read by `tgt`) enters a parameter lane that `tgt` (or a transitive callee) stores through.
+/// Reject a direct call or tail transfer to user callee `tgt` when a static-label-tainted argument (GPR `x0..x7` or
+/// `x19..x27` in either `sa-m` half, FP `d0..d31`, or TC word read by `tgt`) enters a sink lane of `tgt`.
 // local
 fn xav_a64_sa_param_store_err(tgt: String, st: Vec<Val>, ctx: Vec<Val>, fn_name: String, idx: i64) -> String {
     let sa_raw = al_at(st, 25);
-    let sa8 = (((sa_raw & 1073741823) | (sa_raw >> 30)) & 255);
-    let fsa = (al_at(st, 28) & 4294902015);
+    let sa_all = ((sa_raw & 1073741823) | (sa_raw >> 30));
+    let sa8 = (sa_all & 255);
+    let sa_cs = ((sa_all >> 19) & 511);
+    let fsa = al_at(st, 28);
     let tcf = al_at(st, 24);
-    if ((sa8 == 0) && (fsa == 0) && (tcf.len() == 0)) {
+    if ((sa8 == 0) && (sa_cs == 0) && (fsa == 0) && (tcf.len() == 0)) {
         ""
     } else {
         let sv = al_map_get_or(al_at(al_at(ctx, 9), 0), tgt, None);
         let stin = (if sv.is_none() { 0 } else { (al_at(sv, 5) & 1023) });
-        if (stin == 0) {
+        let oc_w = (if (vecp(sv) && (sv.len() >= 9)) { ((al_at(sv, 8) >> 20) & 1023) } else { 0 });
+        let cs_h = xav_a64_sa_cs_bad_store(sv, st);
+        if ((stin == 0) && (oc_w == 0) && (cs_h == 0)) {
             ""
         } else {
             let tr = (if (sv.len() >= 8) { al_at(sv, 7) } else { 8589934591 });
@@ -602,7 +606,19 @@ fn xav_a64_sa_param_store_err(tgt: String, st: Vec<Val>, ctx: Vec<Val>, fn_name:
             } else {
                 0
             };
-            let hit = ((sa8 | ((if (fsa == 0) { 0 } else { 256 }) | tcin)) & stin);
+            let tcin_oc = if ((!((oc_w & 512) == 0)) && al_truthy(&(xav_a64_tcf_hits_rd_p(tcf, 8589934591)))) {
+                512
+            } else {
+                0
+            };
+            let hit = (cs_h | xav_a64_sa_oc_hit(
+                sv,
+                st,
+                sa8,
+                fsa,
+                tcin_oc,
+                ((sa8 | ((if (fsa == 0) { 0 } else { 256 }) | tcin)) & stin)
+            ));
             if (hit == 0) {
                 ""
             } else {
@@ -613,12 +629,15 @@ fn xav_a64_sa_param_store_err(tgt: String, st: Vec<Val>, ctx: Vec<Val>, fn_name:
 }
 
 /// Reject an indirect closure call (`blr`, closure tail `br`, or closure `rt_tail_guard`) when any active static-tainted
-/// argument (`arg-mask` of `x0..x7`, FP, or TC) hits the closure store-through-parameter mask (exact target mask when `x9`
-/// carries a local static closure `consts` marker `<= -281474976711000`, else arity-scoped `clo-astin` / `clo-stin`).
+/// argument (`arg-mask` of `x0..x7`, `x19..x27`, FP `d0..d31`, or TC) hits the closure store-through-parameter mask.
 pub fn xav_a64_sa_ind_store_err(st: Vec<Val>, ctx: Vec<Val>, arg_mask: i64, fn_name: String, idx: i64, who: String) -> String {
     let sa_info = al_at(ctx, 9);
     let cstin0 = al_at(sa_info, 4);
-    if (cstin0 == 0) {
+    let clo_cs = (if (sa_info.len() >= 11) { al_at(sa_info, 10) } else { 0 });
+    let cs_h = xav_a64_sa_cs_bad_store_word(clo_cs, st);
+    if (!(cs_h == 0)) {
+        xav_a64_sa_sink_msg(cs_h, who, fn_name, idx)
+    } else if (cstin0 == 0) {
         ""
     } else {
         let imap = al_at(ctx, 3);
@@ -643,7 +662,7 @@ pub fn xav_a64_sa_ind_store_err(st: Vec<Val>, ctx: Vec<Val>, arg_mask: i64, fn_n
         } else {
             let sa_raw = al_at(st, 25);
             let sa8 = ((((sa_raw & 1073741823) | (sa_raw >> 30)) & 255) & arg_mask);
-            let fsa = (if ((al_at(st, 28) & 4294902015) == 0) { 0 } else { 256 });
+            let fsa = (if (al_at(st, 28) == 0) { 0 } else { 256 });
             let tcin = (if al_truthy(&(xav_a64_tcf_has_sa_p(al_at(st, 24)))) { 512 } else { 0 });
             let hit = ((sa8 | (fsa | tcin)) & cstin);
             if (hit == 0) {
@@ -680,7 +699,11 @@ fn xav_a64_sa_staged_hit_p(es: XaiIntIntMap, boff: i64, skip: i64, j: i64, narg:
 fn xav_a64_sa_ind_disp_err(tgt: String, st: Vec<Val>, ctx: Vec<Val>, creg: i64, areg: i64, skip: i64, fn_name: String, idx: i64) -> String {
     let sa_info = al_at(ctx, 9);
     let cstin0 = al_at(sa_info, 4);
-    if (cstin0 == 0) {
+    let clo_cs = (if (sa_info.len() >= 11) { al_at(sa_info, 10) } else { 0 });
+    let cs_h = xav_a64_sa_cs_bad_store_word(clo_cs, st);
+    if (!(cs_h == 0)) {
+        xav_a64_sa_sink_msg(cs_h, tgt, fn_name, idx)
+    } else if (cstin0 == 0) {
         ""
     } else {
         let has_k = ((al_at(st, 13)).contains_key(creg) && ((al_at(st, 13)).get(creg) >= 0));
@@ -708,7 +731,7 @@ fn xav_a64_sa_ind_disp_err(tgt: String, st: Vec<Val>, ctx: Vec<Val>, creg: i64, 
         if (cstin == 0) {
             ""
         } else {
-            let fsa = (if ((al_at(st, 28) & 4294902015) == 0) { 0 } else { 256 });
+            let fsa = (if (al_at(st, 28) == 0) { 0 } else { 256 });
             let tcin = (if al_truthy(&(xav_a64_tcf_has_sa_p(al_at(st, 24)))) { 512 } else { 0 });
             let hit0 = ((fsa | tcin) & cstin);
             if (!(hit0 == 0)) {
@@ -929,7 +952,7 @@ fn xav_a64_sa_step_generic(ins: Vec<Val>, p0: i64, p1: i64, p2: i64, p3: i64, p4
     } else {
         {
             let s0 = ((spm & (w30 ^ 2147483647)) | 536870912);
-            let s1 = (if (!((vrm & (spm & 2147483647)) == 0)) { (s0 | w30) } else { s0 });
+            let s1 = (if (!((vrm & ((spm & 2147483647) | 2147483648)) == 0)) { (s0 | w30) } else { s0 });
             let z0 = (if (((w30 & 1) == 0) && (!((spm & 2147483648) == 0))) { 1 } else { 0 });
             let wr0 = ((spm >> 32) & 31);
             let wr = (if ((wr0 >= 31) || (!((w30 & (1 | xav_bit(wr0))) == 0))) { 31 } else { wr0 });
@@ -1248,12 +1271,21 @@ pub fn xav_a64_sa_bl_wr_reg(tgt: Val, imap: Vec<Val>, s: i64, i: i64) -> i64 {
 
 /// Step a non-tail `bl` or `blr` call in `xav-a64-sa-blk-step`, returning `(values call-vec acc1)`.
 // local
-fn xav_a64_sa_step_call(fctx: Vec<Val>, op: Symbol, ins: Vec<Val>, s: i64, i: i64, p0: i64, p1: i64, fp0: i64, fp1: i64, fph: i64, spm: i64, tcm: i64, tc: Val, sp_sa: Val, sp_unk: i64, sp_off: Val, acc: Vec<Val>) -> (Vec<Val>, Vec<Val>) {
+fn xav_a64_sa_step_call(fctx: Vec<Val>, op: Symbol, ins: Vec<Val>, s: i64, i: i64, p0: i64, p1: i64, p3: i64, p4: i64, p5: i64, fp0: i64, fp1: i64, fph: i64, spm: i64, tcm: i64, tc: Val, sp_sa: Val, sp_unk: i64, sp_off: Val, acc: Vec<Val>) -> (Vec<Val>, Vec<Val>) {
     let imap = al_at(fctx, 0);
     let is_bl = al_eq(op, sym("bl"));
     let tgt = (if al_truthy(&(is_bl)) { xav_i1(ins) } else { None });
     let (_u, sv, rt_pm) = if al_truthy(&(is_bl)) {
-    xav_a64_sa_resolve_tgt(tgt, al_at(fctx, 2), al_at(fctx, 3), al_at(fctx, 5), al_at(fctx, 7), imap, i)
+    xav_a64_sa_resolve_tgt(
+        tgt,
+        al_at(fctx, 2),
+        al_at(fctx, 3),
+        al_at(fctx, 5),
+        al_at(fctx, 7),
+        al_at(fctx, 10),
+        imap,
+        i
+    )
 } else {
     {
         let ar = xav_a64_sa_ind_call_arity(
@@ -1270,7 +1302,9 @@ fn xav_a64_sa_step_call(fctx: Vec<Val>, op: Symbol, ins: Vec<Val>, s: i64, i: i6
             0,
             cs,
             -281474976710657,
-            (if ((cs & 512) == 0) { 0 } else { 8589934591 })
+            (if ((cs & 512) == 0) { 0 } else { 8589934591 }),
+            561850441793536,
+            al_at(fctx, 10)
         ], 0)
     }
 };
@@ -1279,7 +1313,8 @@ fn xav_a64_sa_step_call(fctx: Vec<Val>, op: Symbol, ins: Vec<Val>, s: i64, i: i6
     } else {
         None
     };
-    let (np0a, np1, nfp0, nfp1, nfph, ntc, nstin, ptcr) = xav_a64_sa_call_effect(
+    let no_oc = (!((al_at(fctx, 9) & 4) == 0));
+    let (np0a, np1a, nfp0a, nfp1a, nfph, ntca, nstin, ptcr) = xav_a64_sa_call_effect(
     sv,
     rt_pm,
     p0,
@@ -1296,16 +1331,34 @@ fn xav_a64_sa_step_call(fctx: Vec<Val>, op: Symbol, ins: Vec<Val>, s: i64, i: i6
     },
     al_at(fctx, 6)
 );
+    let (np0b, np1b, nfp0b, nfp1b, ntcb, acc_oc) = xav_a64_sa_call_oc(
+    sv,
+    p0,
+    p1,
+    fp0,
+    fp1,
+    fph,
+    tc,
+    sp_off,
+    np0a,
+    np1a,
+    nfp0a,
+    nfp1a,
+    ntca,
+    no_oc,
+    acc
+);
+    let (np0c, np1, nfp0, nfp1, ntc, acc_cs, osh_cs) = xav_a64_sa_call_cs(sv, p3, p4, p5, sp_off, np0b, np1b, nfp0b, nfp1b, ntcb, no_oc, acc_oc);
     let np0 = if (al_truthy(&(is_bl)) &&
             ((tgt == "rt_b_at") || (tgt == "rt_b_vec_ref")) &&
             ((p0 & 1023) == 0) &&
             ((!((spm & 8796093022208) == 0)) || al_truthy(&(xav_a64_tcm_nt5_p(tcm, 0))))) {
         0
     } else {
-        np0a
+        np0c
     };
     let (wr, wsl) = (if al_truthy(&(is_bl)) { xav_a64_sa_bl_wr_info(tgt, imap, s, i, sp_off) } else { (31, 0) });
-    let acc0 = (if (nstin == 0) { acc } else { map_put(acc, 5, (al_at(acc, 5) | nstin)) });
+    let acc0 = (if (nstin == 0) { acc_cs } else { map_put(acc_cs, 5, (al_at(acc_cs, 5) | nstin)) });
     let acc1 = (if (ptcr == 0) { acc0 } else { map_put(acc0, 7, xav_a64_sa_tr_or(al_at(acc0, 7), ptcr)) });
     let nt5 = if (vecp(sv) &&
             ((al_at(sv, 0) & 2199023255552) == 0) &&
@@ -1325,11 +1378,12 @@ fn xav_a64_sa_step_call(fctx: Vec<Val>, op: Symbol, ins: Vec<Val>, s: i64, i: i6
     let nhi = (((tcm >> 30) & 536346624) | ((if ((!(nt5 == 0)) || ((np0 & 2047) == 0)) { 1 } else { 0 }) | (if ((!(nt5_1 == 0)) || (((np0 >> 12) & 2047) == 0)) { 2 } else { 0 })));
     let tcm1 = ((((tcm & 1073741823) & 1073217536) | 268435456) | al_wrap((nhi << 30)));
     let so0 = (if sp_off.is_none() { None } else { xav_a64_spoff_del_mask(sp_off, 524287) });
-    let so1 = if (wsl < 0) {
+    let so1a = if (wsl < 0) {
         map_put((if so0.is_none() { HashMap::new() } else { so0 }), 200, wsl)
     } else {
         so0
     };
+    let so1 = xav_a64_sa_sh_apply_call(so1a, (osh_cs | xav_a64_sa_call_ret_sh(sv, rt_pm, sp_off, np0, np1, ntc)));
     (vec![np0, np1, nfp0, nfp1, nfph, spm1, tcm1, ntc, so1], acc1)
 }
 
@@ -1350,30 +1404,25 @@ fn xav_a64_sa_step_branch(fctx: Vec<Val>, op: Symbol, ins: Vec<Val>, s: i64, i: 
                 (if (al_wrap((i - 16)) > s) { al_wrap((i - 16)) } else { s })
             );
             let cs = xav_a64_sa_cstin_for(al_at(fctx, 5), al_at(fctx, 7), ar);
-            let (np0, np1, nfp0, nfp1, nfph, ntc, nstin, ptcr) = xav_a64_sa_call_effect(
-    vec![
-        al_at(fctx, 3),
-        0,
-        0,
-        0,
-        0,
-        cs,
-        -281474976710657,
-        (if ((cs & 512) == 0) { 0 } else { 8589934591 })
-    ],
-    0,
-    p0,
-    p1,
-    fp0,
-    fp1,
-    fph,
-    tc,
-    None,
-    0,
-    al_at(fctx, 6)
-);
-            let acc0 = (if (nstin == 0) { acc } else { map_put(acc, 5, (al_at(acc, 5) | nstin)) });
+            let isv = vec![
+                al_at(fctx, 3),
+                0,
+                0,
+                0,
+                0,
+                cs,
+                -281474976710657,
+                (if ((cs & 512) == 0) { 0 } else { 8589934591 }),
+                561850441793536,
+                al_at(fctx, 10)
+            ];
+            let no_oc = (!((al_at(fctx, 9) & 4) == 0));
+            let (np0a, np1a, nfp0a, nfp1a, nfph, ntca, nstin, ptcr) = xav_a64_sa_call_effect(isv, 0, p0, p1, fp0, fp1, fph, tc, None, 0, al_at(fctx, 6));
+            let (np0, np1, nfp0, nfp1, ntc, acc_cs, osh_cs) = xav_a64_sa_call_cs(isv, p3, p4, p5, sp_off, np0a, np1a, nfp0a, nfp1a, ntca, no_oc, acc);
+            let acc0 = (if (nstin == 0) { acc_cs } else { map_put(acc_cs, 5, (al_at(acc_cs, 5) | nstin)) });
             let acc0b = (if (ptcr == 0) { acc0 } else { map_put(acc0, 7, xav_a64_sa_tr_or(al_at(acc0, 7), ptcr)) });
+            let osh = ((osh_cs | xav_a64_sa_call_ret_sh(isv, 0, sp_off, np0, np1, ntc)) & ((al_at(fctx, 4) & 255) | 256));
+            let acc0c = xav_a64_sa_acc_sh(acc0b, al_wrap((osh << 40)));
             let nt5 = (((al_at(fctx, 3) & 2199023255552) == 0) && ((np0 & 1023) == 0));
             let nt5_1 = (((al_at(fctx, 3) & 4398046511104) == 0) && (((np0 >> 12) & 1023) == 0));
             let acc1 = xav_a64_sa_acc_ret(
@@ -1387,7 +1436,7 @@ fn xav_a64_sa_step_branch(fctx: Vec<Val>, op: Symbol, ins: Vec<Val>, s: i64, i: 
                 nt5,
                 nt5_1,
                 al_at(fctx, 4),
-                acc0b
+                acc0c
             );
             (st_out, acc1, true)
         }
@@ -1405,9 +1454,19 @@ fn xav_a64_sa_step_branch(fctx: Vec<Val>, op: Symbol, ins: Vec<Val>, s: i64, i: 
         if (stringp(tgt) &&
             (!((al_at(fctx, 1)).contains_key(xav_lbl_key(tgt)))) &&
             (!al_truthy(&(xav_a64_trap_lbl_p(tgt))))) {
-            let (_u, sv, rt_pm) = xav_a64_sa_resolve_tgt(tgt, al_at(fctx, 2), al_at(fctx, 3), al_at(fctx, 5), al_at(fctx, 7), imap, i);
+            let (_u, sv, rt_pm) = xav_a64_sa_resolve_tgt(
+    tgt,
+    al_at(fctx, 2),
+    al_at(fctx, 3),
+    al_at(fctx, 5),
+    al_at(fctx, 7),
+    al_at(fctx, 10),
+    imap,
+    i
+);
             let st_p = ((tgt == "rt_call_clo") || ((tgt == "rt_b_funcall") || (tgt == "rt_b_apply")));
-            let (np0, np1, nfp0, nfp1, nfph, ntc, nstin, ptcr) = xav_a64_sa_call_effect(
+            let no_oc = (!((al_at(fctx, 9) & 4) == 0));
+            let (np0a, np1a, nfp0a, nfp1a, nfph, ntca, nstin, ptcr) = xav_a64_sa_call_effect(
     sv,
     rt_pm,
     p0,
@@ -1424,8 +1483,28 @@ fn xav_a64_sa_step_branch(fctx: Vec<Val>, op: Symbol, ins: Vec<Val>, s: i64, i: 
     },
     al_at(fctx, 6)
 );
-            let acc0 = (if (nstin == 0) { acc } else { map_put(acc, 5, (al_at(acc, 5) | nstin)) });
+            let (np0b, np1b, nfp0b, nfp1b, ntcb, acc_oc) = xav_a64_sa_call_oc(
+    sv,
+    p0,
+    p1,
+    fp0,
+    fp1,
+    fph,
+    tc,
+    sp_off,
+    np0a,
+    np1a,
+    nfp0a,
+    nfp1a,
+    ntca,
+    no_oc,
+    acc
+);
+            let (np0, np1, nfp0, nfp1, ntc, acc_cs, osh_cs) = xav_a64_sa_call_cs(sv, p3, p4, p5, sp_off, np0b, np1b, nfp0b, nfp1b, ntcb, no_oc, acc_oc);
+            let acc0 = (if (nstin == 0) { acc_cs } else { map_put(acc_cs, 5, (al_at(acc_cs, 5) | nstin)) });
             let acc0b = (if (ptcr == 0) { acc0 } else { map_put(acc0, 7, xav_a64_sa_tr_or(al_at(acc0, 7), ptcr)) });
+            let osh = ((osh_cs | xav_a64_sa_call_ret_sh(sv, rt_pm, sp_off, np0, np1, ntc)) & ((al_at(fctx, 4) & 255) | 256));
+            let acc0c = xav_a64_sa_acc_sh(acc0b, al_wrap((osh << 40)));
             let tk = (if (vecp(sv) && (sv.len() >= 7)) { al_at(sv, 6) } else { -281474976710657 });
             let nt5 = if vecp(sv) {
                 if ((al_at(sv, 0) & 2199023255552) == 0) {
@@ -1445,7 +1524,7 @@ fn xav_a64_sa_step_branch(fctx: Vec<Val>, op: Symbol, ins: Vec<Val>, s: i64, i: 
             } else {
                 None
             };
-            let acc1 = xav_a64_sa_acc_ret(np0, np1, nfp0, nfp1, nfph, ntc, tk, nt5, nt5_1, al_at(fctx, 4), acc0b);
+            let acc1 = xav_a64_sa_acc_ret(np0, np1, nfp0, nfp1, nfph, ntc, tk, nt5, nt5_1, al_at(fctx, 4), acc0c);
             (st_out, acc1, al_eq(op, sym("b")))
         } else {
             (st_out, acc, if al_eq(op, sym("b")) {
@@ -1477,11 +1556,11 @@ fn xav_a64_sa_step_adr(op: Symbol, ins: Vec<Val>, imap: Vec<Val>, s: i64, i: i64
         stringp(xav_i2(ins)) &&
         al_truthy(&(xav_amir_user_ns_p(xav_i2(ins), "xstr_")))) { {
         let bl = al_map_get_or(xlens, xav_i2(ins), -1);
-        if ((bl > 0) && (bl <= 16777215)) {
-            map_put((if so0.is_none() { HashMap::new() } else { so0 }), al_wrap((300 + d)), al_wrap((-281474976720000 - bl)))
+        map_put((if so0.is_none() { HashMap::new() } else { so0 }), al_wrap((300 + d)), if ((bl >= 0) && (bl <= 16777215)) {
+            al_wrap((-281474976720000 - bl))
         } else {
-            so0
-        }
+            -281474976710668
+        })
     } } else { (if (al_eq(op, sym("adr-lbl")) &&
         al_truthy(&(fixnump(d))) &&
         (d >= 0) &&
@@ -1684,7 +1763,8 @@ fn xav_a64_sa_step_alu2(op: Val, ins: Vec<Val>, imap: Vec<Val>, s: i64, i: i64, 
     let bm = ((if (al_truthy(&(fixnump(s1))) && (s1 >= 0) && (s1 < 31)) { xav_bit(s1) } else { 0 }) | (if (al_truthy(&(fixnump(s2))) && (s2 >= 0) && (s2 < 31)) { xav_bit(s2) } else { 0 }));
     let v = (xav_a64_p_get(s1, p0, p1, p2, p3, p4, p5) | xav_a64_p_get(s2, p0, p1, p2, p3, p4, p5));
     let ns0 = ((spm & (k | 35182224605184)) | 536870912);
-    let ns1 = (if ((!((spm & bm) == 0)) || (s1 == 31) || (s2 == 31)) { (ns0 | db) } else { ns0 });
+    let s1_sp = ((s1 == 31) && (al_eq(op, sym("add-ext")) || al_eq(op, sym("sub-ext"))));
+    let ns1 = (if ((!((spm & bm) == 0)) || al_truthy(&(s1_sp))) { (ns0 | db) } else { ns0 });
     let ns = if (al_truthy(&(has_wr)) || (d == 0) || (d == 1) || (d == 11)) {
         xav_a64_spm_meta_step(op, ins, imap, s, i, ns1, d)
     } else {
@@ -1705,47 +1785,13 @@ fn xav_a64_sa_step_alu2(op: Val, ins: Vec<Val>, imap: Vec<Val>, s: i64, i: i64, 
         (if (!(((tcm & 1073741823) & bm) == 0)) { (nt0 | db) } else { nt0 })
     );
     let so0 = (if sp_off.is_none() { None } else { xav_a64_spoff_del(sp_off, d) });
-    let so1 = if al_eq(op, sym("csel")) {
+    let so1a = if al_eq(op, sym("csel")) {
         xav_a64_sa_csel_pair_so(imap, s, i, d, s1, s2, xav_i4(ins), p0, p1, p2, p3, p4, p5, so0)
     } else {
         so0
     };
+    let so1 = xav_a64_sa_sh_alu2(op, d, s1, s2, v, sp_off, so1a);
     (v, ns, tcm1, so1, (if (d == 0) { -281474976710657 } else { x0k }))
-}
-
-/// Compute `x0k` after a 1-source ALU op writing `d` from `sr` (propagating `sp-off[390]` on `mov-rr 0 1` across blocks).
-// local
-fn xav_a64_sa_alu1_x0k(op: Symbol, d: i64, sr: Val, imap: Vec<Val>, i: i64, sp_off: Val, x0k: i64) -> i64 {
-    if (!(d == 0)) {
-        x0k
-    } else if (al_eq(op, sym("mov-rr")) && (sr == 1) && (!sp_off.is_none()) && sp_off.contains_key(390)) {
-        sp_off.get(390)
-    } else if (al_eq(op, sym("mov-rr")) && al_truthy(&(fixnump(sr))) && (sr >= 0) && (sr < 30)) {
-        xav_a64_sa_find_k48(
-            imap,
-            al_wrap((i - 1)),
-            (if (al_wrap((i - 12)) > 0) { al_wrap((i - 12)) } else { 0 }),
-            sr
-        )
-    } else {
-        -281474976710657
-    }
-}
-
-/// Resolve `x1` error-discriminant `x0` constant at `ret`: direct `x0k`, else `sp-off[391]` when `(391, 392, 393=0)` covers `x1`.
-// local
-fn xav_a64_sa_ret_errk(x0k: i64, sp_off: Val) -> i64 {
-    if al_truthy(&(xav_a64_k48_p(x0k))) {
-        x0k
-    } else if ((!sp_off.is_none()) &&
-        sp_off.contains_key(391) &&
-        sp_off.contains_key(392) &&
-        (al_map_get_or(sp_off, 393, 1) == 0) &&
-        (!((sp_off.get(392) & 2) == 0))) {
-        sp_off.get(391)
-    } else {
-        x0k
-    }
 }
 
 /// Step provenance state across block `imap[i..e)` (where `fctx` is `(vec imap l2b sums clo-gen ret-m clo-stin tc-probe clo-astin)`),
@@ -1810,7 +1856,7 @@ fn xav_a64_sa_blk_step(fctx: Vec<Val>, s: i64, i: i64, e: i64, p0: i64, p1: i64,
                 };
                 let is_bm = (al_eq(op, sym("and-bm")) || (al_eq(op, sym("ubfm")) || al_eq(op, sym("sbfm"))));
                 let ns0 = ((spm & (k | 35182224605184)) | 536870912);
-                let ns1 = if ((!((spm & sb) == 0)) || ((sr == 31) && (!al_truthy(&(is_bm))))) {
+                let ns1 = if ((!((spm & sb) == 0)) || ((sr == 31) && al_truthy(&(xav_a64_sa_alu1_sp_p(op))))) {
                     (ns0 | db)
                 } else {
                     ns0
@@ -1828,11 +1874,12 @@ fn xav_a64_sa_blk_step(fctx: Vec<Val>, s: i64, i: i64, e: i64, p0: i64, p1: i64,
                     xav_a64_sa_alu1_tcm(op, ins, d, sr, v, is_bm, tcm)
                 };
                 let xk1 = xav_a64_sa_alu1_x0k(op, d, sr, imap, i, sp_off, x0k);
+                let so2 = xav_a64_sa_sh_alu1(op, d, sr, v, sp_off, so1);
                 if (v == xav_a64_p_get(d, p0, p1, p2, p3, p4, p5)) {
-                    xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, ns, nt, tc, sp_sa, sp_unk, sr1, so1, xk1, acc)
+                    xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, ns, nt, tc, sp_sa, sp_unk, sr1, so2, xk1, acc)
                 } else {
                     let (q0, q1, q2, q3, q4, q5) = xav_a64_p_set(d, v, p0, p1, p2, p3, p4, p5);
-                    xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, q0, q1, q2, q3, q4, q5, fp0, fp1, fph, ns, nt, tc, sp_sa, sp_unk, sr1, so1, xk1, acc)
+                    xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, q0, q1, q2, q3, q4, q5, fp0, fp1, fph, ns, nt, tc, sp_sa, sp_unk, sr1, so2, xk1, acc)
                 }
             } else {
                 xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm, tcm, tc, sp_sa, sp_unk, sr1, so1, x0k, acc)
@@ -1867,17 +1914,20 @@ fn xav_a64_sa_blk_step(fctx: Vec<Val>, s: i64, i: i64, e: i64, p0: i64, p1: i64,
                     }
                 );
                 let (v0, tr) = xav_a64_sa_loadw(xav_i2(ins), off, w, p0, p1, p2, p3, p4, p5, spm, tcm, tc, sp_sa, sp_unk, sp_rel, sp_off, al_at(fctx, 6));
-                let v = if al_truthy(&(xav_a64_sa_str_len_ld_p(op, off, xav_i2(ins), al_at(fctx, 8), spm, tcm, sp_off, imap, i))) {
+                let ock = if (!((fn_fl & 4) == 0)) {
                     0
                 } else {
-                    v0
+                    xav_a64_sa_str_len_ld_k(op, off, xav_i2(ins), v0, al_at(fctx, 8), spm, tcm, sp_off, imap, i)
                 };
-                let acc1 = (if (tr == 0) { acc } else { map_put(acc, 7, xav_a64_sa_tr_or(al_at(acc, 7), tr)) });
+                let v = (if (ock > 0) { 0 } else { v0 });
+                let so2 = xav_a64_sa_sh_load_mem(d, xav_i2(ins), off, v, sp_rel, spm, tcm, sp_off, so1);
+                let acc0 = (if (ock == 0) { acc } else { xav_a64_sa_oc_record(acc, ock, v0) });
+                let acc1 = (if (tr == 0) { acc0 } else { map_put(acc0, 7, xav_a64_sa_tr_or(al_at(acc0, 7), tr)) });
                 if (v == xav_a64_p_get(d, p0, p1, p2, p3, p4, p5)) {
-                    xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm1, tcm1, tc, sp_sa, sp_unk, sp_rel, so1, xk1, acc1)
+                    xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm1, tcm1, tc, sp_sa, sp_unk, sp_rel, so2, xk1, acc1)
                 } else {
                     let (q0, q1, q2, q3, q4, q5) = xav_a64_p_set(d, v, p0, p1, p2, p3, p4, p5);
-                    xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, q0, q1, q2, q3, q4, q5, fp0, fp1, fph, spm1, tcm1, tc, sp_sa, sp_unk, sp_rel, so1, xk1, acc1)
+                    xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, q0, q1, q2, q3, q4, q5, fp0, fp1, fph, spm1, tcm1, tc, sp_sa, sp_unk, sp_rel, so2, xk1, acc1)
                 }
             } else {
                 xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm, tcm, tc, sp_sa, sp_unk, sp_rel, sp_off, x0k, acc)
@@ -1887,11 +1937,19 @@ fn xav_a64_sa_blk_step(fctx: Vec<Val>, s: i64, i: i64, e: i64, p0: i64, p1: i64,
             let st_m = ((st1 & 1023) | (if ((st1 & 2048) == 0) { 0 } else { 512 }));
             let acc0 = (if (st_m == 0) { acc } else { map_put(acc, 5, (al_at(acc, 5) | st_m)) });
             let acc1 = (if ((st1 & 2048) == 0) { acc0 } else { map_put(acc0, 7, (al_at(acc0, 7) | 4294967296)) });
-            let so1 = xav_a64_sa_spoff_ub_store(
+            let so1 = xav_a64_sa_sh_store(
                 op,
                 ins,
+                sp_rel,
+                spm,
+                tcm,
                 sp_off,
-                xav_a64_sa_spoff_store(op, ins, sp_rel, sp_off, spm, tcm, p0, p1, p2, p3, p4, p5)
+                xav_a64_sa_spoff_ub_store(
+                    op,
+                    ins,
+                    sp_off,
+                    xav_a64_sa_spoff_store(op, ins, sp_rel, sp_off, spm, tcm, p0, p1, p2, p3, p4, p5)
+                )
             );
             xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm, tcm, tc1, sp1, su1, sp_rel, so1, x0k, acc1)
         } else if __xar_case_k == sym("bcond") || __xar_case_k == sym("b") || __xar_case_k == sym("cbz") || __xar_case_k == sym("cbnz") || __xar_case_k == sym("tbz") || __xar_case_k == sym("tbnz") || __xar_case_k == sym("br") {
@@ -1937,7 +1995,7 @@ fn xav_a64_sa_blk_step(fctx: Vec<Val>, s: i64, i: i64, e: i64, p0: i64, p1: i64,
             if (al_eq(op, sym("bl")) && stringp(xav_i1(ins)) && al_truthy(&(xav_a64_trap_lbl_p(xav_i1(ins))))) {
                 (vec![p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm, tcm, tc, sp_sa, sp_unk, sp_rel, sp_off, x0k], acc, true)
             } else {
-                let (cv, acc1) = xav_a64_sa_step_call(fctx, op, ins, s, i, p0, p1, fp0, fp1, fph, spm, tcm, tc, sp_sa, sp_unk, sp_off, acc);
+                let (cv, acc1) = xav_a64_sa_step_call(fctx, op, ins, s, i, p0, p1, p3, p4, p5, fp0, fp1, fph, spm, tcm, tc, sp_sa, sp_unk, sp_off, acc);
                 xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, al_at(cv, 0), al_at(cv, 1), 0, (p3 & 1152640029630136320), p4, p5, al_at(cv, 2), al_at(cv, 3), al_at(cv, 4), al_at(cv, 5), al_at(cv, 6), al_at(cv, 7), sp_sa, sp_unk, sp_rel, al_at(cv, 8), -281474976710657, acc1)
             }
         } else if __xar_case_k == sym("ldp-off") || __xar_case_k == sym("ldp-post") {
@@ -1988,7 +2046,17 @@ fn xav_a64_sa_blk_step(fctx: Vec<Val>, s: i64, i: i64, e: i64, p0: i64, p1: i64,
             };
             let (a0, a1, a2, a3, a4, a5) = xav_a64_p_set(r1, v1, p0, p1, p2, p3, p4, p5);
             let (q0, q1, q2, q3, q4, q5) = xav_a64_p_set(r2, v2, a0, a1, a2, a3, a4, a5);
-            xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, q0, q1, q2, q3, q4, q5, fp0, fp1, fph, spm1, tcm1, tc, sp_sa, sp_unk, sr1, so1, xk1, acc1)
+            xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, q0, q1, q2, q3, q4, q5, fp0, fp1, fph, spm1, tcm1, tc, sp_sa, sp_unk, sr1, xav_a64_sa_sh_load_mem(
+                r2,
+                b,
+                al_wrap((off + 8)),
+                v2,
+                sp_rel,
+                spm,
+                tcm,
+                sp_off,
+                xav_a64_sa_sh_load_mem(r1, b, off, v1, sp_rel, spm, tcm, sp_off, so1)
+            ), xk1, acc1)
         } else if __xar_case_k == sym("add-r") || __xar_case_k == sym("sub-r") || __xar_case_k == sym("adds-r") || __xar_case_k == sym("subs-r") || __xar_case_k == sym("orr-r") || __xar_case_k == sym("eor-r") || __xar_case_k == sym("and-r") || __xar_case_k == sym("bic-r") || __xar_case_k == sym("mul") || __xar_case_k == sym("sdiv") || __xar_case_k == sym("udiv") || __xar_case_k == sym("lsl-r") || __xar_case_k == sym("lsr-r") || __xar_case_k == sym("asr-r") || __xar_case_k == sym("add-r-lsl") || __xar_case_k == sym("add-r-lsr") || __xar_case_k == sym("add-r-asr") || __xar_case_k == sym("sub-r-lsl") || __xar_case_k == sym("orr-r-lsl") || __xar_case_k == sym("add-ext") || __xar_case_k == sym("sub-ext") || __xar_case_k == sym("csel") {
             let d = xav_i1(ins);
             if (al_truthy(&(fixnump(d))) && (d >= 0) && (d < 30)) {
@@ -2014,7 +2082,7 @@ fn xav_a64_sa_blk_step(fctx: Vec<Val>, s: i64, i: i64, e: i64, p0: i64, p1: i64,
                 (if (!((spm & 8796093022208) == 0)) { true } else { xav_a64_tcm_nt5_p(tcm, 0) }),
                 (if (!((spm & 17592186044416) == 0)) { true } else { xav_a64_tcm_nt5_p(tcm, 1) }),
                 al_at(fctx, 4),
-                acc
+                xav_a64_sa_acc_sh(acc, xav_a64_sa_ret_sh_bits(p0, p1, tc, sp_off, al_at(fctx, 4)))
             ), true)
         } else if __xar_case_k == sym("brk") {
             (vec![p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm, tcm, tc, sp_sa, sp_unk, sp_rel, sp_off, x0k], acc, true)
@@ -2033,24 +2101,30 @@ fn xav_a64_sa_blk_step(fctx: Vec<Val>, s: i64, i: i64, e: i64, p0: i64, p1: i64,
                 xav_a64_tcm_set_nt5(tcm, d, None)
             } else {
                 tcm
-            }, tc, sp_sa, sp_unk, sp_rel, xav_a64_sa_movk_spoff(ins, d, sp_off), xav_a64_sa_step_x0k(op, ins, x0k), acc)
+            }, tc, sp_sa, sp_unk, sp_rel, xav_a64_sa_sh_movk(d, xav_a64_sa_movk_spoff(ins, d, sp_off), p0, p1, p2, p3, p4, p5), xav_a64_sa_step_x0k(op, ins, x0k), acc)
         } else {
-            let (nv, st1, tr1) = xav_a64_sa_step_generic(ins, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm, tcm, tc, sp_sa, sp_unk, sp_rel, sp_off, al_at(fctx, 6), xav_a64_sa_str_pay_ld_p(op, ins, imap, i, sp_off, al_at(fctx, 8), al_at(fctx, 1), al_at(fctx, 10)));
-            let st_m = ((st1 & 1023) | (if ((st1 & 2048) == 0) { 0 } else { 512 }));
-            let tr_m = (if ((st1 & 2048) == 0) { tr1 } else { (tr1 | 4294967296) });
-            let acc0 = (if (st_m == 0) { acc } else { map_put(acc, 5, (al_at(acc, 5) | st_m)) });
-            let acc1 = (if (tr_m == 0) { acc0 } else { map_put(acc0, 7, xav_a64_sa_tr_or(al_at(acc0, 7), tr_m)) });
-            let so1 = xav_a64_sa_step_u8idx(
+            let vb0 = if (al_eq(op, sym("ldr-rb")) ||
+                    al_eq(op, sym("ldr-rx")) ||
+                    al_eq(op, sym("ldr-rw")) ||
+                    al_eq(op, sym("ldr-rh"))) {
+                xav_a64_p_get(xav_i2(ins), p0, p1, p2, p3, p4, p5)
+            } else {
+                0
+            };
+            let pk = xav_a64_sa_str_pay_ld_k(
                 op,
                 ins,
+                imap,
+                i,
                 sp_off,
-                if al_truthy(&(is_ro)) {
-                    xav_a64_sa_step_ro_ubnd(op, ins, imap, i, sp_off, al_at(nv, 15))
-                } else {
-                    al_at(nv, 15)
-                }
+                al_at(fctx, 8),
+                vb0,
+                (!((fn_fl & 4) == 0)),
+                al_at(fctx, 1),
+                al_at(fctx, 11)
             );
-            let xk1 = (if ((xav_a64_gpr_write_mask(ins) & 1) == 0) { x0k } else { -281474976710657 });
+            let (nv, st1, tr1) = xav_a64_sa_step_generic(ins, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm, tcm, tc, sp_sa, sp_unk, sp_rel, sp_off, al_at(fctx, 6), (pk > 0));
+            let (so1, acc1, xk1) = xav_a64_sa_blk_gen_post(op, ins, imap, i, is_ro, sp_off, sp_rel, nv, st1, tr1, pk, vb0, x0k, acc);
             xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, al_at(nv, 0), al_at(nv, 1), al_at(nv, 2), al_at(nv, 3), al_at(nv, 4), al_at(nv, 5), al_at(nv, 6), al_at(nv, 7), al_at(nv, 8), al_at(nv, 9), al_at(nv, 10), al_at(nv, 11), al_at(nv, 12), al_at(nv, 13), al_at(nv, 14), so1, xk1, acc1)
         }
     }
@@ -2348,21 +2422,6 @@ fn xav_a64_sa_edge_nt5_p(imap: Vec<Val>, s: i64, i0: i64, eq_edge: bool) -> bool
     }
 }
 
-/// Full fail-closed 8-element top summary for GPR return mask `rm` (taints every return lane, FP, TC, may-t5, sinks & TC reads).
-// local
-fn xav_a64_sa_top_sum(rm: i64) -> Vec<Val> {
-    vec![
-        (rm | (al_wrap((4294902015 << 8)) | (1099511627776 | 6597069766656))),
-        1099511627775,
-        1099511627775,
-        1099511627775,
-        1099511627775,
-        (1048575 | (al_wrap((1023 << 20)) | al_wrap((65535 << 30)))),
-        -281474976710657,
-        8589934591
-    ]
-}
-
 /// Min-block-id worklist solver for `xav-a64-sa-eval-fn`: visits sequential diamond CFGs in 1 pass (never O(D^2) waves)
 /// and cold-path loops without sweep exhaustion, failing closed to full return + store-sink summary on fuel exhaustion.
 // local
@@ -2559,19 +2618,34 @@ fn xav_a64_sa_solve(inq: Vec<Val>, in_m: HashMap<Val, Val>, cfg: Vec<Val>, fctx:
     }
 }
 
-/// Evaluate 8-element summary `(vec gen gout0 gout1 fout0 fout1 meta err-k tc-rd)` of `cfg` in linear time; when multiple
-/// exact TC slots `512..568` are read without wildcard bit 32, prune slots proven never to reach any return/store/TC-out.
+/// Run one CFG summary pass over `cfg` under `fctx` from entry state `(p0, p1, p3, p4, p5, fp0, fp1, fph, spm0, tcm0)`.
 // local
-fn xav_a64_sa_eval_fn(cfg: Vec<Val>, sums: HashMap<Val, Val>, clo_gen: i64, clo_stin: i64, clo_astin: XaiIntIntMap, ret_m: i64, has_fp: bool, xlens: XaiStrIntMap, fn_fl: i64) -> Vec<Val> {
+fn xav_a64_sa_run_pass(cfg: Vec<Val>, fctx: Vec<Val>, p0: i64, p1: i64, p3: i64, p4: i64, p5: i64, fp0: i64, fp1: i64, fph: i64, spm0: i64, tcm0: i64) -> Vec<Val> {
+    let acc0 = vec![0, 0, 0, 0, 0, 0, -281474976710658, 0, 0, 0];
+    if (nth(2, cfg) == 1) {
+        let br = al_at(nth(1, cfg), 0);
+        let (_st, acc1, _d) = xav_a64_sa_blk_step(fctx, head(br), head(br), tail(br), p0, p1, 0, p3, p4, p5, fp0, fp1, fph, spm0, tcm0, None, None, 0, 1, None, -281474976710657, acc0);
+        acc1
+    } else {
+        let st0 = vec![p0, p1, 0, p3, p4, p5, fp0, fp1, fph, spm0, tcm0, None, None, 0, 1, None, -281474976710657];
+        xav_a64_sa_solve(vec![0], map_put(HashMap::new(), 0, st0), cfg, fctx, acc0, al_wrap((256 + al_wrap((nth(2, cfg) * 48)))))
+    }
+}
+
+/// Evaluate 10-element summary `(vec gen gout0 gout1 fout0 fout1 meta err-k tc-rd oc cs)` of `cfg` in linear time.
+// local
+fn xav_a64_sa_eval_fn(cfg: Vec<Val>, sums: HashMap<Val, Val>, clo_gen: i64, clo_stin: i64, clo_astin: XaiIntIntMap, clo_cs: i64, ret_m: i64, has_fp: bool, xlens: XaiStrIntMap, fn_fl: i64) -> Vec<Val> {
     if ((!pairp(cfg)) || (nth(2, cfg) <= 0)) {
-        vec![0, 0, 0, 0, 0, 0, -281474976710658, 0]
+        vec![0, 0, 0, 0, 0, 0, -281474976710658, 0, 0, 0]
     } else {
         let p0 = 4504149450301441;
         let p1 = 2147745824;
         let fp0 = (if al_truthy(&(has_fp)) { 72075190519988480 } else { 0 });
         let fp1 = (if al_truthy(&(has_fp)) { 17596482060544 } else { 0 });
-        let fph = (if al_truthy(&(has_fp)) { 4294901760 } else { 0 });
+        let fph = (if al_truthy(&(has_fp)) { 280379759984640 } else { 0 });
         let spm0 = xav_a64_spm_pack(536870912, 0, 31, 0, 31);
+        let tcm0 = 576460751498117120;
+        let ind_blks = cons(nth(4, cfg), al_at(nth(5, cfg), 0));
         let fctx = vec![
             nth(0, cfg),
             nth(3, cfg),
@@ -2583,22 +2657,10 @@ fn xav_a64_sa_eval_fn(cfg: Vec<Val>, sums: HashMap<Val, Val>, clo_gen: i64, clo_
             clo_astin,
             xlens,
             fn_fl,
-            cons(nth(4, cfg), al_at(nth(5, cfg), 0))
+            clo_cs,
+            ind_blks
         ];
-        let acc0 = vec![0, 0, 0, 0, 0, 0, -281474976710658, 0];
-        let tcm0 = 576460751498117120;
-        let res = if (nth(2, cfg) == 1) {
-            {
-                let br = al_at(nth(1, cfg), 0);
-                let (_st, acc1, _d) = xav_a64_sa_blk_step(fctx, head(br), head(br), tail(br), p0, p1, 0, 0, 0, 0, fp0, fp1, fph, spm0, tcm0, None, None, 0, 1, None, -281474976710657, acc0);
-                acc1
-            }
-        } else {
-            {
-                let st0 = vec![p0, p1, 0, 0, 0, 0, fp0, fp1, fph, spm0, tcm0, None, None, 0, 1, None, -281474976710657];
-                xav_a64_sa_solve(vec![0], map_put(HashMap::new(), 0, st0), cfg, fctx, acc0, al_wrap((256 + al_wrap((nth(2, cfg) * 48)))))
-            }
-        };
+        let res = xav_a64_sa_run_pass(cfg, fctx, p0, p1, 0, 0, 0, fp0, fp1, fph, spm0, tcm0);
         let tr0 = al_at(res, 7);
         let tr8 = (tr0 & 255);
         let thi = al_wrap((((tr0 >> 51) & 255) << 51));
@@ -2619,21 +2681,10 @@ fn xav_a64_sa_eval_fn(cfg: Vec<Val>, sums: HashMap<Val, Val>, clo_gen: i64, clo_
                         clo_astin,
                         xlens,
                         fn_fl,
-                        cons(nth(4, cfg), al_at(nth(5, cfg), 0))
+                        clo_cs,
+                        ind_blks
                     ];
-                    let acc2 = vec![0, 0, 0, 0, 0, 0, -281474976710658, 0];
-                    let pr = if (nth(2, cfg) == 1) {
-                        {
-                            let br = al_at(nth(1, cfg), 0);
-                            let (_st, a1, _d) = xav_a64_sa_blk_step(fctx2, head(br), head(br), tail(br), 0, 0, 0, 0, 0, 0, 0, 0, 0, spm0, 268435456, None, None, 0, 1, None, -281474976710657, acc2);
-                            a1
-                        }
-                    } else {
-                        {
-                            let st2 = vec![0, 0, 0, 0, 0, 0, 0, 0, 0, spm0, 268435456, None, None, 0, 1, None, -281474976710657];
-                            xav_a64_sa_solve(vec![0], map_put(HashMap::new(), 0, st2), cfg, fctx2, acc2, al_wrap((256 + al_wrap((nth(2, cfg) * 48)))))
-                        }
-                    };
+                    let pr = xav_a64_sa_run_pass(cfg, fctx2, 0, 0, 0, 0, 0, 0, 0, 0, spm0, 268435456);
                     let u8 = xav_a64_sa_sum_used8(pr);
                     let s8 = (al_at(pr, 5) & 255);
                     (thi | (((tr0 & 8589934336) | (tr8 & u8)) | (2199023255552 | al_wrap(((tr8 & s8) << 33)))))
@@ -2659,21 +2710,10 @@ fn xav_a64_sa_eval_fn(cfg: Vec<Val>, sums: HashMap<Val, Val>, clo_gen: i64, clo_
                         clo_astin,
                         xlens,
                         fn_fl,
-                        cons(nth(4, cfg), al_at(nth(5, cfg), 0))
+                        clo_cs,
+                        ind_blks
                     ];
-                    let acc3 = vec![0, 0, 0, 0, 0, 0, -281474976710658, 0];
-                    let prh = if (nth(2, cfg) == 1) {
-                        {
-                            let br = al_at(nth(1, cfg), 0);
-                            let (_st, a1, _d) = xav_a64_sa_blk_step(fctx3, head(br), head(br), tail(br), 0, 0, 0, 0, 0, 0, 0, 0, 0, spm0, 268435456, None, None, 0, 1, None, -281474976710657, acc3);
-                            a1
-                        }
-                    } else {
-                        {
-                            let st3 = vec![0, 0, 0, 0, 0, 0, 0, 0, 0, spm0, 268435456, None, None, 0, 1, None, -281474976710657];
-                            xav_a64_sa_solve(vec![0], map_put(HashMap::new(), 0, st3), cfg, fctx3, acc3, al_wrap((256 + al_wrap((nth(2, cfg) * 48)))))
-                        }
-                    };
+                    let prh = xav_a64_sa_run_pass(cfg, fctx3, 0, 0, 0, 0, 0, 0, 0, 0, spm0, 268435456);
                     let sh = (al_at(prh, 5) & 255);
                     (tr1 | (1125899906842624 | al_wrap(((trh & sh) << 42))))
                 }
@@ -2681,94 +2721,81 @@ fn xav_a64_sa_eval_fn(cfg: Vec<Val>, sums: HashMap<Val, Val>, clo_gen: i64, clo_
         } else {
             tr1
         };
-        if (tr2 == tr0) {
-            res
+        let res1 = (if (tr2 == tr0) { res } else { map_put(res, 7, tr2) });
+        let fctx_oc = vec![
+            nth(0, cfg),
+            nth(3, cfg),
+            sums,
+            clo_gen,
+            ret_m,
+            clo_stin,
+            0,
+            clo_astin,
+            xlens,
+            (fn_fl | 4),
+            clo_cs,
+            ind_blks
+        ];
+        let res2 = if ((al_at(res1, 8) & 1048575) == 0) {
+            res1
         } else {
-            map_put(res, 7, tr2)
+            xav_a64_sa_finalize_oc(
+                res1,
+                xav_a64_sa_run_pass(cfg, fctx_oc, p0, p1, 0, 0, 0, fp0, fp1, fph, spm0, tcm0)
+            )
+        };
+        if (!(al_truthy(&(xav_a64_sa_may_use_cs_p(nth(0, cfg), 0, (nth(0, cfg)).len(), sums, clo_cs))))) {
+            res2
+        } else {
+            let rc = xav_a64_sa_run_pass(cfg, fctx, 0, 0, 281474976710656, 9008298900602882, 4295491648, 0, 0, 0, spm0, tcm0);
+            let rno_c = if ((al_at(rc, 8) & 1048575) == 0) {
+                rc
+            } else {
+                xav_a64_sa_run_pass(cfg, fctx_oc, 0, 0, 281474976710656, 9008298900602882, 4295491648, 0, 0, 0, spm0, tcm0)
+            };
+            let cs9 = xav_a64_sa_pack_cs(rc, rno_c);
+            if (cs9 == 0) {
+                res2
+            } else {
+                map_put(res2, 9, cs9)
+            }
         }
     }
-}
-
-/// Pointwise union of two 8-element function summaries (preserves exact TC-sink bits 33..50 only when both sides agree).
-// local
-fn xav_a64_sa_sum_or(a: Vec<Val>, b: Vec<Val>) -> Vec<Val> {
-    let ta = al_at(a, 7);
-    let tb = al_at(b, 7);
-    let ha = ((ta >> 51) & 255);
-    let hb = ((tb >> 51) & 255);
-    let tlo = (((ta & 8589934591) | (tb & 8589934591)) | al_wrap(((if (ha > hb) { ha } else { hb }) << 51)));
-    let pa = (!((ta & 2199023255552) == 0));
-    let pb = (!((tb & 2199023255552) == 0));
-    let qa = (!((ta & 1125899906842624) == 0));
-    let qb = (!((tb & 1125899906842624) == 0));
-    let t7a = if (al_truthy(&(pa)) && al_truthy(&(pb)) && ((tlo & 4294967296) == 0)) {
-        (tlo | (2199023255552 | al_wrap(((((ta >> 33) & 255) | ((tb >> 33) & 255)) << 33))))
-    } else {
-        tlo
-    };
-    let t7 = if (al_truthy(&(qa)) && al_truthy(&(qb)) && ((tlo & 4294967296) == 0)) {
-        (t7a | (1125899906842624 | al_wrap(((((ta >> 42) & 255) | ((tb >> 42) & 255)) << 42))))
-    } else {
-        t7a
-    };
-    vec![
-        (al_at(a, 0) | al_at(b, 0)),
-        (al_at(a, 1) | al_at(b, 1)),
-        (al_at(a, 2) | al_at(b, 2)),
-        (al_at(a, 3) | al_at(b, 3)),
-        (al_at(a, 4) | al_at(b, 4)),
-        (al_at(a, 5) | al_at(b, 5)),
-        xav_a64_sa_errk_join(al_at(a, 6), al_at(b, 6)),
-        t7
-    ]
-}
-
-/// Fail-closed top-summary fill for every function in `order` when the module fixpoint exhausts its step fuel.
-// local
-fn xav_a64_sa_fail_closed(order: Vec<Val>, sums: HashMap<Val, Val>) -> (HashMap<Val, Val>, i64, i64, XaiIntIntMap) {
-    let top = xav_a64_sa_top_sum(255);
-    (xav_list_fold(
-        (|acc: HashMap<Val, Val>, nm| -> HashMap<Val, Val> {
-            map_put(acc, nm, top)
-        }),
-        sums,
-        order
-    ), al_at(top, 0), 1023, map_put(HashMap::new(), -1, 1023))
 }
 
 /// Amortized-O(1) callee-first FIFO worklist for module static-label summaries: runs in linear time on arbitrary DAG call
 /// chains (e.g. 2,000+ deep), converges cyclic and self-recursive call graphs, and fails closed on fuel exhaustion.
 // local
-fn xav_a64_sa_wl(qf: Vec<Val>, qb: Vec<Val>, inq: XaiStrSet, cfgm: HashMap<Val, Val>, callers: HashMap<Val, Val>, sums: HashMap<Val, Val>, clo_gen: i64, clo_stin: i64, clo_astin: XaiIntIntMap, mv_sets: Vec<Val>, rmv_m: XaiStrIntMap, icall_ls: Vec<Val>, fpfns: XaiStrSet, ataken: HashMap<Val, Val>, order: Vec<Val>, wmeta: Vec<Val>, fuel: i64) -> (HashMap<Val, Val>, i64, i64, XaiIntIntMap) {
+fn xav_a64_sa_wl(qf: Vec<Val>, qb: Vec<Val>, inq: XaiStrSet, cfgm: HashMap<Val, Val>, callers: HashMap<Val, Val>, sums: HashMap<Val, Val>, clo_gen: i64, clo_stin: i64, clo_astin: XaiIntIntMap, clo_cs: i64, mv_sets: Vec<Val>, rmv_m: XaiStrIntMap, icall_ls: Vec<Val>, fpfns: XaiStrSet, ataken: HashMap<Val, Val>, order: Vec<Val>, wmeta: Vec<Val>, fuel: i64) -> (HashMap<Val, Val>, i64, i64, XaiIntIntMap, i64) {
     if (qf.is_none() && qb.is_none()) {
-        (sums, clo_gen, clo_stin, clo_astin)
+        (sums, clo_gen, clo_stin, clo_astin, clo_cs)
     } else if (fuel <= 0) {
         xav_a64_sa_fail_closed(order, sums)
     } else if qf.is_none() {
-        xav_a64_sa_wl(reverse(qb), None, inq, cfgm, callers, sums, clo_gen, clo_stin, clo_astin, mv_sets, rmv_m, icall_ls, fpfns, ataken, order, wmeta, fuel)
+        xav_a64_sa_wl(reverse(qb), None, inq, cfgm, callers, sums, clo_gen, clo_stin, clo_astin, clo_cs, mv_sets, rmv_m, icall_ls, fpfns, ataken, order, wmeta, fuel)
     } else {
         let nm = head(qf);
         let qf1 = tail(qf);
         let inq1 = map_del(inq, nm);
         let cfg = al_map_get_or(cfgm, nm, None);
         if ((!pairp(cfg)) || (nth(2, cfg) <= 0)) {
-            xav_a64_sa_wl(qf1, qb, inq1, cfgm, callers, sums, clo_gen, clo_stin, clo_astin, mv_sets, rmv_m, icall_ls, fpfns, ataken, order, wmeta, al_wrap((fuel - 1)))
+            xav_a64_sa_wl(qf1, qb, inq1, cfgm, callers, sums, clo_gen, clo_stin, clo_astin, clo_cs, mv_sets, rmv_m, icall_ls, fpfns, ataken, order, wmeta, al_wrap((fuel - 1)))
         } else {
             let old = al_map_get_or(sums, nm, None);
             let fn_fl = ((if (al_at(wmeta, 1)).contains_key(nm) { 1 } else { 0 }) | (if (al_at(wmeta, 2)).contains_key(nm) { 2 } else { 0 }));
-            let raw = xav_a64_sa_eval_fn(cfg, sums, clo_gen, clo_stin, clo_astin, xav_a64_sa_fn_ret_m(nm, mv_sets, rmv_m), fpfns.contains_key(nm), al_at(wmeta, 0), fn_fl);
+            let raw = xav_a64_sa_eval_fn(cfg, sums, clo_gen, clo_stin, clo_astin, clo_cs, xav_a64_sa_fn_ret_m(nm, mv_sets, rmv_m), fpfns.contains_key(nm), al_at(wmeta, 0), fn_fl);
             let nv = (if old.is_none() { raw } else { xav_a64_sa_sum_or(old, raw) });
             if ((old.is_none() && al_truthy(&(xav_a64_sa_sum_zero_p(nv)))) ||
                 ((!old.is_none()) && al_truthy(&(xav_a64_sa_sum_eq_p(nv, old))))) {
-                xav_a64_sa_wl(qf1, qb, inq1, cfgm, callers, sums, clo_gen, clo_stin, clo_astin, mv_sets, rmv_m, icall_ls, fpfns, ataken, order, wmeta, al_wrap((fuel - 1)))
+                xav_a64_sa_wl(qf1, qb, inq1, cfgm, callers, sums, clo_gen, clo_stin, clo_astin, clo_cs, mv_sets, rmv_m, icall_ls, fpfns, ataken, order, wmeta, al_wrap((fuel - 1)))
             } else {
                 let has_at = (ataken.len() > 0);
                 let cg1 = if ((!al_truthy(&(has_at))) || ataken.contains_key(nm)) {
-                    (clo_gen | al_at(nv, 0))
+                    (clo_gen | (al_at(nv, 0) | xav_a64_sa_oc_ataken_gen(nv)))
                 } else {
                     clo_gen
                 };
-                let st_m = (al_at(nv, 5) & 1023);
+                let st_m = ((al_at(nv, 5) & 1023) | xav_a64_sa_oc_ataken_stin(nv));
                 let cs1 = (if ataken.contains_key(nm) { (clo_stin | st_m) } else { clo_stin });
                 let ca1 = if (ataken.contains_key(nm) && (!(st_m == 0))) {
                     {
@@ -2784,18 +2811,27 @@ fn xav_a64_sa_wl(qf: Vec<Val>, qb: Vec<Val>, inq: XaiStrSet, cfgm: HashMap<Val, 
                 } else {
                     clo_astin
                 };
+                let ccs1 = if ((!al_truthy(&(has_at))) || ataken.contains_key(nm)) {
+                    (clo_cs | al_at(nv, 9))
+                } else {
+                    clo_cs
+                };
                 let cs_wl = if (al_at(wmeta, 3)).contains_key(nm) {
                     cons(nm, al_map_get_or(callers, nm, None))
                 } else {
                     al_map_get_or(callers, nm, None)
                 };
                 let (qb1, inq2) = xav_a64_sa_wl_enq(cs_wl, al_at(wmeta, 4), qb, inq1);
-                let (qb2, inq3) = if (((!(cg1 == clo_gen)) || (!(cs1 == clo_stin)) || (!(al_eq(ca1, clo_astin)))) && pairp(icall_ls)) {
+                let (qb2, inq3) = if (((!(cg1 == clo_gen)) ||
+            (!(cs1 == clo_stin)) ||
+            (!(al_eq(ca1, clo_astin))) ||
+            (!(ccs1 == clo_cs))) &&
+        pairp(icall_ls)) {
     xav_a64_sa_wl_enq(icall_ls, al_at(wmeta, 4), qb1, inq2)
 } else {
     (qb1, inq2)
 };
-                xav_a64_sa_wl(qf1, qb2, inq3, cfgm, callers, map_put(sums, nm, nv), cg1, cs1, ca1, mv_sets, rmv_m, icall_ls, fpfns, ataken, order, wmeta, al_wrap((fuel - 1)))
+                xav_a64_sa_wl(qf1, qb2, inq3, cfgm, callers, map_put(sums, nm, nv), cg1, cs1, ca1, ccs1, mv_sets, rmv_m, icall_ls, fpfns, ataken, order, wmeta, al_wrap((fuel - 1)))
             }
         }
     }
@@ -2828,7 +2864,7 @@ pub fn xav_a64_build_sa_ret(cfgs: Vec<Val>, cfgm: HashMap<Val, Val>, mv_sets: Ve
     let selfrec = al_at(sets3, 1);
     let wr_set = al_at(sets3, 2);
     if (adr_fns.is_none() && (!al_truthy(&(ext_clo)))) {
-        vec![HashMap::new(), 0, icalls, fpfns0, 0, HashMap::new(), t5p, ro_set, None, HashMap::new()]
+        vec![HashMap::new(), 0, icalls, fpfns0, 0, HashMap::new(), t5p, ro_set, None, HashMap::new(), 0]
     } else {
         let (order0, callers) = xav_a64_cg_order_callers(cfgs, cfgm);
         let xlens = xav_a64_build_xstr_lens(mir_fns, lmod, ro_set);
@@ -2854,7 +2890,8 @@ pub fn xav_a64_build_sa_ret(cfgs: Vec<Val>, cfgm: HashMap<Val, Val>, mv_sets: Ve
         let cg0 = (if al_truthy(&(ext_clo)) { al_at(xav_a64_sa_top_sum(255), 0) } else { 0 });
         let cs0 = (if al_truthy(&(ext_clo)) { 1023 } else { 0 });
         let ca0 = (if al_truthy(&(ext_clo)) { map_put(HashMap::new(), -1, 1023) } else { HashMap::new() });
-        let (sums, clo_gen, clo_stin, clo_astin) = xav_a64_sa_wl(order, None, inq0, cfgm, callers, HashMap::new(), cg0, cs0, ca0, mv_sets, rmv_m, icall_ls, fpfns, ataken, order, wmeta, al_wrap((256 + al_wrap((32 * xav_list_len(order))))));
+        let ccs0 = (if al_truthy(&(ext_clo)) { 126100789566636031 } else { 0 });
+        let (sums, clo_gen, clo_stin, clo_astin, clo_cs) = xav_a64_sa_wl(order, None, inq0, cfgm, callers, HashMap::new(), cg0, cs0, ca0, ccs0, mv_sets, rmv_m, icall_ls, fpfns, ataken, order, wmeta, al_wrap((256 + al_wrap((32 * xav_list_len(order))))));
         let has_tco = if (!((clo_gen & 1099511627776) == 0)) {
             true
         } else {
@@ -2862,26 +2899,27 @@ pub fn xav_a64_build_sa_ret(cfgs: Vec<Val>, cfgm: HashMap<Val, Val>, mv_sets: Ve
                 (if al_truthy(&(b)) { b } else { (!((al_at(v, 0) & 1099511627776) == 0)) })
             }), None, sums)
         };
-        vec![sums, clo_gen, icalls, fpfns, clo_stin, clo_astin, t5p, ro_set, has_tco, xlens]
+        vec![sums, clo_gen, icalls, fpfns, clo_stin, clo_astin, t5p, ro_set, has_tco, xlens, clo_cs]
     }
 }
 
 /// Packed 41-bit static-label taint returned by call `ins` (`bl` or `blr`) from state `st` and `ctx` in O(1): applies
 /// the precomputed module summary (`sums`/`clo-gen`) and runtime field-reader pass-through (`xav-a64-rt-sa-pass-mask`)
-/// to caller's tainted GPR, FP, and TC extra-argument inputs with zero per-call callee re-walks.
+/// to caller's tainted GPR (`x0..x7`, `x19..x27`), FP (`d0..d31`), and TC extra-argument inputs.
 pub fn xav_a64_call_sa_pack(ins: Vec<Val>, st: Vec<Val>, ctx: Vec<Val>) -> i64 {
     let op = head(ins);
     let sa_info = al_at(ctx, 9);
     let sums = al_at(sa_info, 0);
     let clo_gen = al_at(sa_info, 1);
+    let clo_cs = (if (sa_info.len() >= 11) { al_at(sa_info, 10) } else { 0 });
     if al_eq(op, sym("blr")) {
-        clo_gen
+        xav_a64_sa_cs_pack_word(clo_cs, st, clo_gen)
     } else {
         let tgt = xav_i1(ins);
         if (!stringp(tgt)) {
-            clo_gen
+            xav_a64_sa_cs_pack_word(clo_cs, st, clo_gen)
         } else if ((tgt == "rt_call_clo") || (tgt == "rt_b_funcall") || (tgt == "rt_b_apply")) {
-            clo_gen
+            xav_a64_sa_cs_pack_word(clo_cs, st, clo_gen)
         } else if al_truthy(&(xav_str_starts_with_p(tgt, "rt_"))) {
             let pm = xav_a64_rt_sa_pass_mask(tgt);
             let sa_all = ((al_at(st, 25) & 1073741823) | (al_at(st, 25) >> 30));
@@ -2892,7 +2930,8 @@ pub fn xav_a64_call_sa_pack(ins: Vec<Val>, st: Vec<Val>, ctx: Vec<Val>) -> i64 {
             }
         } else {
             let sv = al_map_get_or(sums, tgt, None);
-            let fsa_cs = (al_at(st, 28) & 4294902015);
+            let fsa_all = al_at(st, 28);
+            let fsa_cs = (fsa_all & 4294902015);
             let fp_keep = if ((!(fsa_cs == 0)) && (!((al_at(sa_info, 3)).contains_key(tgt)))) {
                 al_wrap((fsa_cs << 8))
             } else {
@@ -2905,7 +2944,7 @@ pub fn xav_a64_call_sa_pack(ins: Vec<Val>, st: Vec<Val>, ctx: Vec<Val>) -> i64 {
                 let t5_trap = (al_map_get_or(al_at(sa_info, 6), tgt, 0) == 2);
                 let sa_hi = (if al_truthy(&(t5_trap)) { ((sa_raw >> 30) & 1073741822) } else { (sa_raw >> 30) });
                 let sa8 = (((sa_raw & 1073741823) | sa_hi) & 255);
-                let fin = (if (fsa_cs == 0) { 0 } else { 256 });
+                let fin = (if (fsa_all == 0) { 0 } else { 256 });
                 let tr_sv = if (sv.len() >= 8) {
                     {
                         let tr7 = al_at(sv, 7);
@@ -2933,7 +2972,18 @@ pub fn xav_a64_call_sa_pack(ins: Vec<Val>, st: Vec<Val>, ctx: Vec<Val>) -> i64 {
                 } else {
                     0
                 };
-                (x0_hi | (x1_hi | (x1_gen_only | (fp_keep | (xav_a64_sa_eval_sum(sv, in10) & 1152914907537080319)))))
+                xav_a64_sa_cs_pack(
+                    sv,
+                    st,
+                    xav_a64_sa_oc_pack(
+                        sv,
+                        st,
+                        sa8,
+                        fsa_all,
+                        tcin,
+                        (x0_hi | (x1_hi | (x1_gen_only | (fp_keep | (xav_a64_sa_eval_sum(sv, in10) & 1152914907537080319)))))
+                    )
+                )
             }
         }
     }

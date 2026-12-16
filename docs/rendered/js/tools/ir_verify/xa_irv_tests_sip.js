@@ -10167,7 +10167,16 @@ function xavA64NegR191iCases() {
       ],
       "forbidden static code/data label address passed in x0 to xfn_jws (stores through parameter)"
     ]
-  ], append(xavA64NegR536Cases(ltmSink), xavA64NegR672SipCases()));
+  ], append(
+    xavA64NegR536Cases(ltmSink),
+    append(
+      xavA64NegR672SipCases(),
+      append(
+        xavA64NegSaOcCases(),
+        append(xavA64NegSaOcBcsCases(), append(xavA64NegSaOcXzrCsCases(), xavA64NegSaOcMutCases()))
+      )
+    )
+  ));
 }
 
 /** Negative AArch64 fixtures (R536): pin `393` join disagreement, `.Ltm` x0/x1 rewrites, Err1/Ok/Err2 order, and `390`. */
@@ -12078,7 +12087,7 @@ function xavA64NegR191hTail() {
   );
 }
 
-/** Positive AArch64 fixtures (R191h/R191i/R191j): add-i bound tightening, `movk hw=1` controls, `-O2` `.Ltm` MV epilogue, BCE & `7000+off`. */
+/** Positive AArch64 fixtures: add-i bound tightening, `movk hw=1` controls, `-O2` `.Ltm` MV epilogue, BCE, `7000+off`, and `sa-oc`. */
 /** @returns {readonly unknown[]} */
 function xavA64R191hPosCases() {
   return append([
@@ -12798,6 +12807,6 @@ function xavA64R191hPosCases() {
         ]
       ]
     ]
-  ], xavA64BcePosCases());
+  ], append(xavA64BcePosCases(), xavA64PosSaOcCases()));
 }
 

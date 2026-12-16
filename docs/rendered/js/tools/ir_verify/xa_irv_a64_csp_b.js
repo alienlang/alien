@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 205 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 215 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5722,6 +5722,325 @@ function xavA64CspEntryFixFilt(af, eqv, bid, fuel, skip, m) {
     } else {
       return m;
     }
+  }
+}
+
+/** True when `ins` names a callee-saved/high GPR in `19..27` or calls a target whose `sv[9]` (`cs`) summary is non-zero. */
+// local
+/** @param {readonly unknown[]} ins @param {ReadonlyMap<unknown, unknown>} sums @param {bigint} cloCs @returns {boolean} */
+function xavA64SaInsCsP(ins, sums, cloCs) {
+  const op = head(ins);
+  const a1 = xavI1(ins);
+  const a2 = xavI2(ins);
+  const a3 = xavI3(ins);
+  if (((al_truthy(fixnump(a1)) && (a1 >= 19n) && (a1 <= 27n)) ||
+    (al_truthy(fixnump(a2)) && (a2 >= 19n) && (a2 <= 27n)) ||
+    (al_truthy(fixnump(a3)) && (a3 >= 19n) && (a3 <= 27n)))) {
+    return true;
+  } else if (al_truthy((() => {
+    switch (op) {
+      case sym("blr"):
+      case sym("br"):
+      {
+        return true;
+      }
+      default:
+      {
+        return null;
+      }
+    }
+  })())) {
+    return al_bool((!(cloCs === 0n)));
+  } else if (al_truthy((() => {
+    switch (op) {
+      case sym("bl"):
+      case sym("b"):
+      case sym("b-far"):
+      case sym("bcond"):
+      case sym("bcond-far"):
+      case sym("cbz"):
+      case sym("cbz-far"):
+      case sym("cbnz"):
+      case sym("cbnz-far"):
+      case sym("tbz"):
+      case sym("tbz-far"):
+      case sym("tbnz"):
+      case sym("tbnz-far"):
+      {
+        return true;
+      }
+      default:
+      {
+        return null;
+      }
+    }
+  })())) {
+    const tg = (() => {
+      switch (op) {
+        case sym("bl"):
+        case sym("b"):
+        case sym("b-far"):
+        {
+          return a1;
+        }
+        case sym("tbz"):
+        case sym("tbz-far"):
+        case sym("tbnz"):
+        case sym("tbnz-far"):
+        {
+          return a3;
+        }
+        default:
+        {
+          return a2;
+        }
+      }
+    })();
+    if ((!stringp(tg))) {
+      return null;
+    } else if ((al_equal(tg, "rt_call_clo") ||
+      al_equal(tg, "rt_b_funcall") ||
+      al_equal(tg, "rt_b_apply") ||
+      al_equal(tg, "rt_tail_guard"))) {
+      return al_bool((!(cloCs === 0n)));
+    } else {
+      const sv = al_map_get_or(sums, tg, null);
+      return (vecp(sv) && (al_bool((al_len(sv) >= 10n)) && al_bool((!(al_at(sv, 9n) === 0n)))));
+    }
+  } else {
+    return null;
+  }
+}
+
+/** True when any instruction in `imap[i..n)` may read `x19..x27` or invoke a callee with non-zero `sv[9]` (`cs`) summary. */
+/** @param {readonly unknown[]} imap @param {bigint} i @param {bigint} n @param {ReadonlyMap<unknown, unknown>} sums @param {bigint} cloCs @returns {boolean} */
+function xavA64SaMayUseCsP(imap, i, n, sums, cloCs) {
+  if ((i >= n)) {
+    return null;
+  } else if (al_truthy(xavA64SaInsCsP(al_at(imap, i), sums, cloCs))) {
+    return true;
+  } else {
+    return xavA64SaMayUseCsP(imap, al_wrap((i + 1n)), n, sums, cloCs);
+  }
+}
+
+/** Pack 57-bit `sv[9]` callee-saved GPR (`x19..x27`, bits `0..8`) summary from normal `res-cs` and `no-oc` probe `rno-cs`. */
+/** @param {readonly unknown[]} resCs @param {readonly unknown[]} rnoCs @returns {bigint} */
+function xavA64SaPackCs(resCs, rnoCs) {
+  const retG = (xavA64SaSumP10Union(al_at(resCs, 1n), al_at(resCs, 2n)) & 511n);
+  const retF = ((xavA64SaSumP10Union(al_at(resCs, 3n), al_at(resCs, 4n)) | ((al_at(resCs, 5n) >> 20n) & 1023n)) & 511n);
+  const retTc = ((al_at(resCs, 5n) >> 10n) & 511n);
+  const csRet = (retG | (retF | retTc));
+  const csStin = (al_at(resCs, 5n) & 511n);
+  const oc0 = al_at(resCs, 8n);
+  const ocS0 = (oc0 & 511n);
+  const ocV0 = ((oc0 >> 10n) & 511n);
+  const ocAll = (ocS0 | ocV0);
+  const ocWr = ((ocAll === 0n) ? 0n : ((al_at(rnoCs, 5n) & 511n) & ocAll));
+  const rgNo = ((ocAll === 0n) ? 0n : (xavA64SaSumP10Union(al_at(rnoCs, 1n), al_at(rnoCs, 2n)) & 511n));
+  const rfNo = (
+    (ocAll === 0n)
+      ? 0n
+      : ((xavA64SaSumP10Union(al_at(rnoCs, 3n), al_at(rnoCs, 4n)) | ((al_at(rnoCs, 5n) >> 20n) & 1023n)) & 511n)
+  );
+  const rtcNo = ((ocAll === 0n) ? 0n : ((al_at(rnoCs, 5n) >> 10n) & 511n));
+  const ocRet = ((ocAll === 0n) ? 0n : ((rgNo | (rfNo | rtcNo)) & ocAll));
+  const keep = (ocWr | ocRet);
+  const ocS = (ocS0 & keep);
+  const ocV = (ocV0 & keep);
+  const rfp = (((retF | (rfNo & ocAll)) === 0n) ? 0n : 18014398509481984n);
+  const rtc = (((retTc | (rtcNo & ocAll)) === 0n) ? 0n : 36028797018963968n);
+  const rsh = (((!(csRet === 0n)) && (!(((oc0 >> 40n) & 511n) === 0n))) ? 72057594037927936n : 0n);
+  return (csRet | (al_wrap((csStin << 9n)) | (al_wrap((ocS << 18n)) | (al_wrap((ocV << 27n)) | (al_wrap((ocWr << 36n)) | (al_wrap((ocRet << 45n)) | (rfp | (rtc | rsh))))))));
+}
+
+/** Fold callee `sv[9]` across caller's `x19..x27` (`k = 0..8`), returning `(values bwr bret ns nv out-sh mv-hit)`. */
+// local
+/** @param {bigint} k @param {bigint} cs9 @param {bigint} p3 @param {bigint} p4 @param {bigint} p5 @param {(XaiIntIntMap | null)} spOff @param {boolean} noOc @param {bigint} bwr @param {bigint} bret @param {bigint} ns @param {bigint} nv @param {bigint} osh @param {boolean} mvh @returns {[bigint, bigint, bigint, bigint, bigint, boolean]} */
+function xavA64SaCallCsLoop(k, cs9, p3, p4, p5, spOff, noOc, bwr, bret, ns, nv, osh, mvh) {
+  if ((k >= 9n)) {
+    return [bwr, bret, ns, nv, osh, mvh];
+  } else {
+    const r = al_wrap((19n + k));
+    const kb = xavBit(k);
+    const pr = xavA64PGet(r, 0n, 0n, 0n, p3, p4, p5);
+    if ((pr === 0n)) {
+      return xavA64SaCallCsLoop(al_wrap((k + 1n)), cs9, p3, p4, p5, spOff, noOc, bwr, bret, ns, nv, osh, mvh);
+    } else {
+      const inRet = al_bool((!((cs9 & kb) === 0n)));
+      const inSt = al_bool((!(((cs9 >> 9n) & kb) === 0n)));
+      const inS = al_bool((!(((cs9 >> 18n) & kb) === 0n)));
+      const inV = al_bool((!(((cs9 >> 27n) & kb) === 0n)));
+      const inOwr = al_bool((!(((cs9 >> 36n) & kb) === 0n)));
+      const inOret = al_bool((!(((cs9 >> 45n) & kb) === 0n)));
+      const p10 = (pr & 1023n);
+      const mvP = al_bool((!((pr & 2048n) === 0n)));
+      const genP = al_bool((!((pr & 1024n) === 0n)));
+      const ck = ((spOff === null) ? 0n : al_map_get_or(spOff, al_wrap((300n + r)), 0n));
+      const rshIn = xavA64SaRegShiftedP(spOff, r);
+      const genBad = (
+        al_truthy(genP)
+          ? al_or(
+            (al_truthy(inS) ? al_bool((!al_truthy(xavA64SaStrBaseMarkP(ck)))) : null),
+            () => (al_truthy(inV) ? al_bool((!al_truthy(xavA64SaVecBaseMarkP(ck)))) : null)
+          )
+          : null
+      );
+      const shP = ((!(p10 === 0n)) ? (al_truthy(noOc) ? noOc : rshIn) : null);
+      const bk = ((al_truthy(genBad) ? 1024n : 0n) | (al_truthy(shP) ? p10 : 0n));
+      const bwr1 = (bwr | ((al_truthy(inSt) ? (p10 | (al_truthy(mvP) ? 512n : 0n)) : 0n) | (((al_truthy(inS) || al_truthy(inV)) && al_truthy(inOwr)) ? (bk & 1023n) : 0n)));
+      const bret1 = (bret | ((al_truthy(inRet) ? pr : 0n) | (((al_truthy(inS) || al_truthy(inV)) && al_truthy(inOret)) ? bk : 0n)));
+      const ns1 = (
+        ((!al_truthy(noOc)) &&
+          al_truthy(inS) &&
+          (al_truthy(inOwr) || al_truthy(inOret)) &&
+          (!al_truthy(shP)))
+          ? (ns | p10)
+          : ns
+      );
+      const nv1 = (
+        ((!al_truthy(noOc)) &&
+          al_truthy(inV) &&
+          (al_truthy(inOwr) || al_truthy(inOret)) &&
+          (!al_truthy(shP)))
+          ? (nv | p10)
+          : nv
+      );
+      const osh1 = (
+        (al_truthy(inRet) && (al_truthy(rshIn) || (!((cs9 & 72057594037927936n) === 0n))))
+          ? (osh | (255n | (((cs9 & 36028797018963968n) === 0n) ? 0n : 256n)))
+          : osh
+      );
+      const mvh1 = (al_truthy(mvh) ? mvh : (al_truthy(inSt) ? mvP : null));
+      return xavA64SaCallCsLoop(al_wrap((k + 1n)), cs9, p3, p4, p5, spOff, noOc, bwr1, bret1, ns1, nv1, osh1, mvh1);
+    }
+  }
+}
+
+/** Propagate callee `sv[9]` (`x19..x27` implicit-arg contract) in summary pass, returning `(values np0 np1 nfp0 nfp1 ntc acc osh)`. */
+/** @param {(readonly unknown[] | null)} sv @param {bigint} p3 @param {bigint} p4 @param {bigint} p5 @param {(XaiIntIntMap | null)} spOff @param {bigint} np0 @param {bigint} np1 @param {bigint} nfp0 @param {bigint} nfp1 @param {([XaiIntIntMap, bigint] | null)} ntc @param {boolean} noOc @param {readonly unknown[]} acc @returns {[bigint, bigint, bigint, bigint, ([XaiIntIntMap, bigint] | null), readonly unknown[], bigint]} */
+function xavA64SaCallCs(sv, p3, p4, p5, spOff, np0, np1, nfp0, nfp1, ntc, noOc, acc) {
+  if (((sv === null) ||
+    (al_len(sv) < 10n) ||
+    (al_at(sv, 9n) === 0n) ||
+    ((p3 === 0n) && (p4 === 0n) && (p5 === 0n)))) {
+    return [np0, np1, nfp0, nfp1, ntc, acc, 0n];
+  } else {
+    const cs9 = al_at(sv, 9n);
+    const [bwr, bret, ns, nv, osh, mvh] = xavA64SaCallCsLoop(0n, cs9, p3, p4, p5, spOff, noOc, 0n, 0n, 0n, 0n, 0n, null);
+    const p5w = (
+      (bret === 0n)
+        ? 0n
+        : (bret | (al_wrap((bret << 12n)) | (al_wrap((bret << 24n)) | (al_wrap((bret << 36n)) | al_wrap((bret << 48n))))))
+    );
+    const p3w = ((bret === 0n) ? 0n : (bret | (al_wrap((bret << 12n)) | al_wrap((bret << 24n)))));
+    const t0 = ((bret === 0n) ? np0 : (np0 | p5w));
+    const t1 = ((bret === 0n) ? np1 : (np1 | p3w));
+    const tfp0 = (((!(bret === 0n)) && (!((cs9 & 18014398509481984n) === 0n))) ? (nfp0 | p5w) : nfp0);
+    const tfp1 = (((!(bret === 0n)) && (!((cs9 & 18014398509481984n) === 0n))) ? (nfp1 | p3w) : nfp1);
+    const ttc = (
+      ((!(bret === 0n)) && (!((cs9 & 36028797018963968n) === 0n)))
+        ? xavA64SaTcOrUnk(ntc, bret)
+        : ntc
+    );
+    const acc0 = ((bwr === 0n) ? acc : mapPut(acc, 5n, (al_at(acc, 5n) | bwr)));
+    const acc0b = (al_truthy(mvh) ? mapPut(acc0, 7n, (al_at(acc0, 7n) | 4294967296n)) : acc0);
+    const noc = (al_truthy(noOc) ? 0n : (ns | al_wrap((nv << 10n))));
+    const acc1 = ((noc === 0n) ? acc0b : mapPut(acc0b, 8n, (al_at(acc0b, 8n) | noc)));
+    return [t0, t1, tfp0, tfp1, ttc, acc1, osh];
+  }
+}
+
+/** Loop over `x19..x27` (`k = 0..8`) returning 9-bit mask of tainted registers violating `oc-s`/`oc-v` in `consts`. */
+// local
+/** @param {bigint} k @param {bigint} saCs @param {bigint} ocS @param {bigint} ocV @param {XaiIntIntMap} consts @param {bigint} bad @returns {bigint} */
+function xavA64SaCsOcBadLoop(k, saCs, ocS, ocV, consts, bad) {
+  if ((k >= 9n)) {
+    return bad;
+  } else {
+    const kb = xavBit(k);
+    if (((saCs & kb) === 0n)) {
+      return xavA64SaCsOcBadLoop(al_wrap((k + 1n)), saCs, ocS, ocV, consts, bad);
+    } else {
+      const ck = al_map_get_or(consts, al_wrap((19n + k)), 0n);
+      const fail = (
+        (al_bool((!((ocS & kb) === 0n))) && al_bool((!al_truthy(xavA64SaStrBaseMarkP(ck))))) ||
+        (al_bool((!((ocV & kb) === 0n))) && al_bool((!al_truthy(xavA64SaVecBaseMarkP(ck)))))
+      );
+      return xavA64SaCsOcBadLoop(al_wrap((k + 1n)), saCs, ocS, ocV, consts, (al_truthy(fail) ? (bad | kb) : bad));
+    }
+  }
+}
+
+/** Return bits `19..27` of `x19..x27` violating direct store-sink (`cs-stin`) or `cs-oc-wr` of `cs9` in main pass `st`. */
+/** @param {bigint} cs9 @param {readonly unknown[]} st @returns {bigint} */
+function xavA64SaCsBadStoreWord(cs9, st) {
+  if ((cs9 === 0n)) {
+    return 0n;
+  } else {
+    const saRaw = al_at(st, 25n);
+    const saCs = ((((saRaw & 1073741823n) | (saRaw >> 30n)) >> 19n) & 511n);
+    if ((saCs === 0n)) {
+      return 0n;
+    } else {
+      const h0 = (saCs & ((cs9 >> 9n) & 511n));
+      const ocWr = ((cs9 >> 36n) & 511n);
+      const h1 = (
+        (ocWr === 0n)
+          ? 0n
+          : (xavA64SaCsOcBadLoop(0n, saCs, ((cs9 >> 18n) & 511n), ((cs9 >> 27n) & 511n), al_at(st, 13n), 0n) & ocWr)
+      );
+      return al_wrap(((h0 | h1) << 19n));
+    }
+  }
+}
+
+/** Wrapper around `xav-a64-sa-cs-bad-store-word` extracting `sv[9]` from nullable summary `sv`. */
+/** @param {(readonly unknown[] | null)} sv @param {readonly unknown[]} st @returns {bigint} */
+function xavA64SaCsBadStore(sv, st) {
+  if ((vecp(sv) && (al_len(sv) >= 10n))) {
+    return xavA64SaCsBadStoreWord(al_at(sv, 9n), st);
+  } else {
+    return 0n;
+  }
+}
+
+/** Override `xav-a64-call-sa-pack` result `pack` when caller's tainted `x19..x27` hits `cs-ret` or violates `cs-oc-ret` in `cs9`. */
+/** @param {bigint} cs9 @param {readonly unknown[]} st @param {bigint} pack @returns {bigint} */
+function xavA64SaCsPackWord(cs9, st, pack) {
+  if ((cs9 === 0n)) {
+    return pack;
+  } else {
+    const saRaw = al_at(st, 25n);
+    const saCs = ((((saRaw & 1073741823n) | (saRaw >> 30n)) >> 19n) & 511n);
+    if ((saCs === 0n)) {
+      return pack;
+    } else {
+      const h0 = (saCs & (cs9 & 511n));
+      const ocRet = ((cs9 >> 45n) & 511n);
+      const h1 = (
+        ((!(h0 === 0n)) || (ocRet === 0n))
+          ? 0n
+          : (xavA64SaCsOcBadLoop(0n, saCs, ((cs9 >> 18n) & 511n), ((cs9 >> 27n) & 511n), al_at(st, 13n), 0n) & ocRet)
+      );
+      if (((h0 | h1) === 0n)) {
+        return pack;
+      } else {
+        const fpB = (((cs9 & 18014398509481984n) === 0n) ? 0n : al_wrap((4294902015n << 8n)));
+        const tcB = (((cs9 & 36028797018963968n) === 0n) ? 0n : 1099511627776n);
+        return ((pack & 1152914907537080319n) | (255n | (fpB | tcB)));
+      }
+    }
+  }
+}
+
+/** Wrapper around `xav-a64-sa-cs-pack-word` extracting `sv[9]` from nullable summary `sv`. */
+/** @param {(readonly unknown[] | null)} sv @param {readonly unknown[]} st @param {bigint} pack @returns {bigint} */
+function xavA64SaCsPack(sv, st, pack) {
+  if ((vecp(sv) && (al_len(sv) >= 10n))) {
+    return xavA64SaCsPackWord(al_at(sv, 9n), st, pack);
+  } else {
+    return pack;
   }
 }
 

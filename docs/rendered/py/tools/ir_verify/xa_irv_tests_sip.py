@@ -9871,7 +9871,19 @@ def xav_a64_neg_r191i_cases() -> list[Any]:
             ],
             "forbidden static code/data label address passed in x0 to xfn_jws (stores through parameter)"
         ]
-    ], append(xav_a64_neg_r536_cases(ltm_sink), xav_a64_neg_r672_sip_cases()))
+    ], append(
+        xav_a64_neg_r536_cases(ltm_sink),
+        append(
+            xav_a64_neg_r672_sip_cases(),
+            append(
+                xav_a64_neg_sa_oc_cases(),
+                append(
+                    xav_a64_neg_sa_oc_bcs_cases(),
+                    append(xav_a64_neg_sa_oc_xzr_cs_cases(), xav_a64_neg_sa_oc_mut_cases())
+                )
+            )
+        )
+    ))
 
 # Negative AArch64 fixtures (R536): pin `393` join disagreement, `.Ltm` x0/x1 rewrites, Err1/Ok/Err2 order, and `390`.
 def xav_a64_neg_r536_cases(ltm_sink: list[Any]) -> list[Any]:
@@ -11755,7 +11767,7 @@ def xav_a64_neg_r191h_tail() -> list[Any]:
         xav_a64_bce_neg_cases()
     )
 
-# Positive AArch64 fixtures (R191h/R191i/R191j): add-i bound tightening, `movk hw=1` controls, `-O2` `.Ltm` MV epilogue, BCE & `7000+off`.
+# Positive AArch64 fixtures: add-i bound tightening, `movk hw=1` controls, `-O2` `.Ltm` MV epilogue, BCE, `7000+off`, and `sa-oc`.
 def xav_a64_r191h_pos_cases() -> list[Any]:
     return append([
         [
@@ -12474,5 +12486,5 @@ def xav_a64_r191h_pos_cases() -> list[Any]:
                 ]
             ]
         ]
-    ], xav_a64_bce_pos_cases())
+    ], append(xav_a64_bce_pos_cases(), xav_a64_pos_sa_oc_cases()))
 

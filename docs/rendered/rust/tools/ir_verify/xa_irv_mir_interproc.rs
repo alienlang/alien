@@ -4569,9 +4569,9 @@ pub fn xav_a64_tcf_has_sa_p(tcf: XaiIntIntMap) -> bool {
     }
 }
 
-/// Format diagnostic when static-label-tainted input mask `hit` (bits 0..7 GPR, bit 8 FP, bit 9 TC) enters `who`.
+/// Format diagnostic when static-label-tainted input mask `hit` (bits 0..7 GPR, 8 FP, 9 TC, 19..27 CS GPR) enters `who`.
 pub fn xav_a64_sa_sink_msg(hit: i64, who: String, fn_name: String, idx: i64) -> String {
-    concat(fn_name, "@", idx.to_string(), ": forbidden static code/data label address passed in ", (if (!((hit & 255) == 0)) { concat("x", (xav_a64_first_bit((hit & 255), 0)).to_string()) } else { (if (!((hit & 256) == 0)) { "fp" } else { "tc" }) }), " to ", who, " (stores through parameter)")
+    concat(fn_name, "@", idx.to_string(), ": forbidden static code/data label address passed in ", (if (!((hit & 255) == 0)) { concat("x", (xav_a64_first_bit((hit & 255), 0)).to_string()) } else { (if (!((hit & 267911168) == 0)) { concat("x", (xav_a64_first_bit((hit & 267911168), 0)).to_string()) } else { (if (!((hit & 256) == 0)) { "fp" } else { "tc" }) }) }), " to ", who, " (stores through parameter)")
 }
 
 /// Clear clean-overwrite bit 16 on every key in `tcf` when a callee sets sentinel `-16` (`tc-out`).
@@ -4738,7 +4738,7 @@ pub fn xav_a64_p_set_mask(wm: i64, v: i64, p0: i64, p1: i64, p2: i64, p3: i64, p
     }
 }
 
-/// Read 12-bit provenance of FP register `d` (0..31) from `(fp0, fp1, fph)`.
+/// Read 12-bit provenance of FP register `d` (0..31) from `(fp0, fp1, fph)` (fph[32..47] tracks `d8..d15`).
 pub fn xav_a64_fp_get(d: i64, fp0: i64, fp1: i64, fph: i64) -> i64 {
     if ((d < 0) || (d >= 32)) {
         0
@@ -4747,7 +4747,7 @@ pub fn xav_a64_fp_get(d: i64, fp0: i64, fp1: i64, fph: i64) -> i64 {
     } else if (d < 8) {
         ((fp1 >> (al_wrap((al_wrap((d - 5)) * 12)) & 63)) & 4095)
     } else if (d < 16) {
-        ((fp1 >> 48) & 4095)
+        ((if ((fph & xav_bit(al_wrap((d + 24)))) == 0) { 0 } else { ((fp1 >> 48) & 4095) }) | (if ((fph & xav_bit(al_wrap((d + 32)))) == 0) { 0 } else { 256 }))
     } else {
         ((if ((fph & xav_bit(al_wrap((d - 16)))) == 0) { 0 } else { ((fp1 >> 36) & 4095) }) | (if ((fph & xav_bit(d)) == 0) { 0 } else { 256 }))
     }
@@ -4772,13 +4772,18 @@ pub fn xav_a64_fp_set(d: i64, v: i64, fp0: i64, fp1: i64, fph: i64) -> (i64, i64
     } else if (d < 8) {
         (fp0, xav_a64_p_put_w(fp1, al_wrap((d - 5)), v), fph)
     } else if (d < 16) {
-        (fp0, (fp1 | al_wrap(((v & 4095) << 48))), fph)
+        let gb = xav_bit(al_wrap((d + 24)));
+        let h0 = (fph & (xav_bit(al_wrap((d + 32))) ^ 281474976710655));
+        if (v == 0) {
+            (fp0, fp1, (h0 & (gb ^ 281474976710655)))
+        } else {
+            (fp0, (fp1 | al_wrap(((v & 4095) << 48))), (h0 | gb))
+        }
     } else {
         let gb = xav_bit(al_wrap((d - 16)));
-        let ib = xav_bit(d);
-        let h0 = (fph & (ib ^ 4294967295));
+        let h0 = (fph & (xav_bit(d) ^ 281474976710655));
         if (v == 0) {
-            (fp0, fp1, (h0 & (gb ^ 4294967295)))
+            (fp0, fp1, (h0 & (gb ^ 281474976710655)))
         } else {
             (fp0, (fp1 | al_wrap(((v & 4095) << 36))), (h0 | gb))
         }
@@ -4796,9 +4801,9 @@ pub fn xav_a64_fp_set_mask(dm: i64, v: i64, fp0: i64, fp1: i64, fph: i64) -> (i6
     }
 }
 
-/// Union of all caller-saved FP provenances (`d0..d7` and active `d16..d31`) for passing `fp-in` into a callee.
+/// Union of all FP provenances (`d0..d7`, `d8..d15`, and `d16..d31`) for passing `fp-in` into a callee.
 pub fn xav_a64_fp_caller_union(fp0: i64, fp1: i64, fph: i64) -> i64 {
-    ((fp0 & 4095) | (((fp0 >> 12) & 4095) | (((fp0 >> 24) & 4095) | (((fp0 >> 36) & 4095) | (((fp0 >> 48) & 4095) | ((fp1 & 4095) | (((fp1 >> 12) & 4095) | (((fp1 >> 24) & 4095) | ((if ((fph & 65535) == 0) { 0 } else { ((fp1 >> 36) & 4095) }) | (if ((fph >> 16) == 0) { 0 } else { 256 }))))))))))
+    ((fp0 & 4095) | (((fp0 >> 12) & 4095) | (((fp0 >> 24) & 4095) | (((fp0 >> 36) & 4095) | (((fp0 >> 48) & 4095) | ((fp1 & 4095) | (((fp1 >> 12) & 4095) | (((fp1 >> 24) & 4095) | ((if ((fph & 65535) == 0) { 0 } else { ((fp1 >> 36) & 4095) }) | ((if (((fph >> 32) & 255) == 0) { 0 } else { ((fp1 >> 48) & 4095) }) | (if ((((fph >> 16) & 65535) | ((fph >> 40) & 255)) == 0) { 0 } else { 256 })))))))))))
 }
 
 /// Apply a 10-bit callee input dependency mask `dep` to caller's current `(p0, p1, afp, atc)` -> 12-bit provenance.
