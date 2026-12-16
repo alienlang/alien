@@ -179,6 +179,13 @@ static int text_quant_a8(const ampk_model *m, const float *src, uint32_t n, uint
     return q32 ? m->tier->quant_a8_32(src, n, dst) : m->tier->quant_a8_256(src, n, dst);
 }
 
+#if defined(__clang__)
+#define AMPK_NO_UNROLL _Pragma("clang loop unroll(disable)")
+#define AMPK_NO_UNROLL_VEC _Pragma("clang loop unroll(disable) vectorize(disable)")
+#else
+#define AMPK_NO_UNROLL
+#define AMPK_NO_UNROLL_VEC
+#endif
 #include "ampk_text_gemm.h"
 
 /* Resolve a validated tensor view `vid` (including layout-0 row slices). */
@@ -455,39 +462,20 @@ static void matmul_fill_ptrs(const matmul_ctx *c, uint32_t t0, uint32_t mt,
     }
 }
 
-/* Batched 4-wide SIMD store of n_rg row-groups x mt tokens x rg_rows rows (tk-outer contiguous writes). */
+/* Cold fallback for matmul_store_tile_rg when check_finite is set, rg_rows is non-SIMD, or tail < rg_rows. */
 AMPK_COLD_OP
-static int matmul_store_tile_rg(const matmul_ctx *c, float *const *out_ptrs, uint32_t mt,
-                                uint32_t r0, uint32_t n_rg, uint32_t rg_rows, uint32_t nr, const float *y) {
+static int matmul_store_tile_rg_slow(const matmul_ctx *c, float *const *out_ptrs, uint32_t mt,
+                                     uint32_t r0, uint32_t n_rg, uint32_t rg_rows, uint32_t nr, const float *y) {
     const float *bias = c->bias;
     size_t rg_floats = (size_t)mt * rg_rows;
     int cf = c->check_finite;
     for (uint32_t tk = 0u; tk < mt; tk++) {
-        float *out_p = out_ptrs[tk];
-        const float *yt = y + (size_t)tk * rg_rows;
+        float *out_p = out_ptrs[tk]; const float *yt = y + (size_t)tk * rg_rows;
         for (uint32_t ri = 0u; ri < n_rg; ri++) {
-            uint32_t rr = r0 + ri * rg_rows;
-            uint32_t cnt = (nr - rr < rg_rows) ? (nr - rr) : rg_rows;
-            const float *ys = yt + (size_t)ri * rg_floats;
+            uint32_t rr = r0 + ri * rg_rows, cnt = (nr - rr < rg_rows) ? (nr - rr) : rg_rows;
+            const float *ys = yt + (size_t)ri * rg_floats, *bs = bias ? (bias + rr) : NULL;
             float *ds = out_p + rr;
-            const float *bs = bias ? (bias + rr) : NULL;
-            uint32_t j = 0u;
-#if defined(__aarch64__) || defined(__wasm_simd128__)
-            if (__builtin_expect(!cf, 1)) {
-                for (; j + 4u <= cnt; j += 4u) {
-#if defined(__aarch64__)
-                    float32x4_t v = vld1q_f32(ys + j);
-                    if (bs) v = vaddq_f32(v, vld1q_f32(bs + j));
-                    vst1q_f32(ds + j, v);
-#else
-                    v128_t v = wasm_v128_load(ys + j);
-                    if (bs) v = wasm_f32x4_add(v, wasm_v128_load(bs + j));
-                    wasm_v128_store(ds + j, v);
-#endif
-                }
-            }
-#endif
-            for (; j < cnt; j++) {
+            for (uint32_t j = 0u; j < cnt; j++) {
                 float v = bs ? (ys[j] + bs[j]) : ys[j];
                 if (cf && !ampk_is_finite(v)) return AMPK_ERR_NONFINITE;
                 ds[j] = v;
@@ -497,13 +485,52 @@ static int matmul_store_tile_rg(const matmul_ctx *c, float *const *out_ptrs, uin
     return AMPK_OK;
 }
 
+#if defined(__aarch64__)
+#define AMPK_ST4(D, Y) vst1q_f32((D), vld1q_f32(Y))
+#define AMPK_ST4B(D, Y, B) vst1q_f32((D), vaddq_f32(vld1q_f32(Y), vld1q_f32(B)))
+#elif defined(__wasm_simd128__)
+#define AMPK_ST4(D, Y) wasm_v128_store((D), wasm_v128_load(Y))
+#define AMPK_ST4B(D, Y, B) wasm_v128_store((D), wasm_f32x4_add(wasm_v128_load(Y), wasm_v128_load(B)))
+#endif
+
+/* Batched 4-wide SIMD store of n_rg row-groups x mt tokens x rg_rows rows (tk-outer contiguous writes). */
+__attribute__((noinline))
+static int matmul_store_tile_rg(const matmul_ctx *c, float *const *out_ptrs, uint32_t mt,
+                                uint32_t r0, uint32_t n_rg, uint32_t rg_rows, uint32_t nr, const float *y) {
+#if defined(__aarch64__) || defined(__wasm_simd128__)
+    if (__builtin_expect(!c->check_finite && (uint64_t)r0 + (uint64_t)n_rg * rg_rows <= nr &&
+                         (rg_rows == 4u || rg_rows == 8u), 1)) {
+        const float *bias = c->bias;
+        size_t rg_floats = (size_t)mt * rg_rows;
+        if (!bias) {
+            AMPK_NO_UNROLL_VEC for (uint32_t tk = 0u; tk < mt; tk++) {
+                float *out_p = out_ptrs[tk]; size_t yo = (size_t)tk * rg_rows; uint32_t rr = r0;
+                AMPK_NO_UNROLL_VEC for (uint32_t ri = 0u; ri < n_rg; ri++, rr += rg_rows, yo += rg_floats) {
+                    AMPK_ST4(out_p + rr, y + yo);
+                    if (rg_rows == 8u) AMPK_ST4(out_p + rr + 4u, y + yo + 4u);
+                }
+            }
+        } else {
+            AMPK_NO_UNROLL_VEC for (uint32_t tk = 0u; tk < mt; tk++) {
+                float *out_p = out_ptrs[tk]; size_t yo = (size_t)tk * rg_rows; uint32_t rr = r0;
+                AMPK_NO_UNROLL_VEC for (uint32_t ri = 0u; ri < n_rg; ri++, rr += rg_rows, yo += rg_floats) {
+                    AMPK_ST4B(out_p + rr, y + yo, bias + rr);
+                    if (rg_rows == 8u) AMPK_ST4B(out_p + rr + 4u, y + yo + 4u, bias + rr + 4u);
+                }
+            }
+        }
+        return AMPK_OK;
+    }
+#endif
+    return matmul_store_tile_rg_slow(c, out_ptrs, mt, r0, n_rg, rg_rows, nr, y);
+}
+
 /* Single-token vectorized store wrapper. */
 AMPK_COLD_OP
 static int matmul_store_rows(const matmul_ctx *c, float *out_p, uint32_t r0, const float *y, uint32_t cnt) {
     float *ptrs[1] = {out_p};
     return matmul_store_tile_rg(c, ptrs, 1u, r0, 1u, cnt, r0 + cnt, y);
 }
-
 
 /* Cache-tiled F16 MATMUL fast path (0-ULP bit-exact, [begin, end4) multiple of 4):
  * AArch64 uses 4-row x 4-token tiles with 96-token outer blocking; Wasm32 uses 1-row x 6-token tiles. */
@@ -512,6 +539,8 @@ static int matmul_f16_4x3_worker(const matmul_ctx *c, uint32_t begin, uint32_t e
     uint32_t k = c->wt.d0;
     size_t w_stride = (size_t)2u * k;
 #if defined(__aarch64__)
+    const float *bias = c->bias;
+    int cf = c->check_finite;
     for (uint32_t tb = 0u; tb < c->n_rows; tb += 96u) {
         uint32_t tb_len = (c->n_rows - tb < 96u) ? (c->n_rows - tb) : 96u;
         const uint8_t *a_blk[96];
@@ -519,6 +548,7 @@ static int matmul_f16_4x3_worker(const matmul_ctx *c, uint32_t begin, uint32_t e
         matmul_fill_ptrs(c, tb, tb_len, a_blk, out_blk);
         for (uint32_t r = begin; r < end4; r += 4u) {
             const uint8_t *w4 = c->wt.q + (uint64_t)r * w_stride;
+            float32x4_t b4 = bias ? vld1q_f32(bias + r) : vdupq_n_f32(0.0f);
 #if defined(__GNUC__) || defined(__clang__)
             if (r + 4u < end4) {
                 const uint8_t *wn = w4 + 4u * w_stride;
@@ -533,15 +563,36 @@ static int matmul_f16_4x3_worker(const matmul_ctx *c, uint32_t begin, uint32_t e
                     f_ptrs[tk] = (const float *)(const void *)a_blk[t0 + ((tk < mt) ? tk : 0u)];
                 }
                 dot_f16_f32_4x4_neon(w4, w_stride, f_ptrs, k, y16);
-                for (uint32_t tk = 0u; tk < mt; tk++) {
-                    float y4[4] = {y16[0u + tk], y16[4u + tk], y16[8u + tk], y16[12u + tk]};
-                    int rc = matmul_store_rows(c, out_blk[t0 + tk], r, y4, 4u);
-                    if (rc != AMPK_OK) return rc;
+                if (__builtin_expect(!cf, 1)) {
+                    float32x4_t r0 = vld1q_f32(y16 + 0u), r1 = vld1q_f32(y16 + 4u);
+                    float32x4_t r2 = vld1q_f32(y16 + 8u), r3 = vld1q_f32(y16 + 12u);
+                    float32x4_t u0 = vtrn1q_f32(r0, r1), u1 = vtrn2q_f32(r0, r1);
+                    float32x4_t u2 = vtrn1q_f32(r2, r3), u3 = vtrn2q_f32(r2, r3);
+                    float32x4_t c0 = vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(u0), vreinterpretq_f64_f32(u2)));
+                    float32x4_t c1 = vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(u1), vreinterpretq_f64_f32(u3)));
+                    float32x4_t c2 = vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(u0), vreinterpretq_f64_f32(u2)));
+                    float32x4_t c3 = vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(u1), vreinterpretq_f64_f32(u3)));
+                    if (bias) {
+                        c0 = vaddq_f32(c0, b4); c1 = vaddq_f32(c1, b4);
+                        c2 = vaddq_f32(c2, b4); c3 = vaddq_f32(c3, b4);
+                    }
+                    vst1q_f32(out_blk[t0] + r, c0);
+                    if (mt > 1u) vst1q_f32(out_blk[t0 + 1u] + r, c1);
+                    if (mt > 2u) vst1q_f32(out_blk[t0 + 2u] + r, c2);
+                    if (mt > 3u) vst1q_f32(out_blk[t0 + 3u] + r, c3);
+                } else {
+                    for (uint32_t tk = 0u; tk < mt; tk++) {
+                        float y4[4] = {y16[0u + tk], y16[4u + tk], y16[8u + tk], y16[12u + tk]};
+                        int rc = matmul_store_rows(c, out_blk[t0 + tk], r, y4, 4u);
+                        if (rc != AMPK_OK) return rc;
+                    }
                 }
             }
         }
     }
 #elif defined(__wasm_simd128__)
+    const float *bias = c->bias;
+    int cf = c->check_finite;
     for (uint32_t t0 = 0u; t0 < c->n_rows; t0 += 6u) {
         uint32_t mt = (c->n_rows - t0 < 6u) ? (c->n_rows - t0) : 6u;
         const uint8_t *a_raw[6];
@@ -557,11 +608,16 @@ static int matmul_f16_4x3_worker(const matmul_ctx *c, uint32_t begin, uint32_t e
             if (mt >= 3u) f16_1x6_body_wasm(wr, f_ptrs, k, y6);
             else if (mt == 1u) y6[0] = text_dot_f16_f32(wr, f_ptrs[0], k);
             else ampk_dot_f16_f32_mt(wr, f_ptrs, mt, k, y6);
-            float br = c->bias ? c->bias[r] : 0.0f;
-            for (uint32_t tk = 0u; tk < mt; tk++) {
-                float v = c->bias ? (y6[tk] + br) : y6[tk];
-                if (c->check_finite && !ampk_is_finite(v)) return AMPK_ERR_NONFINITE;
-                out_ptrs[tk][r] = v;
+            if (__builtin_expect(!cf, 1)) {
+                if (!bias) { for (uint32_t tk = 0u; tk < mt; tk++) out_ptrs[tk][r] = y6[tk]; }
+                else { float br = bias[r]; for (uint32_t tk = 0u; tk < mt; tk++) out_ptrs[tk][r] = y6[tk] + br; }
+            } else {
+                float br = bias ? bias[r] : 0.0f;
+                for (uint32_t tk = 0u; tk < mt; tk++) {
+                    float v = bias ? (y6[tk] + br) : y6[tk];
+                    if (!ampk_is_finite(v)) return AMPK_ERR_NONFINITE;
+                    out_ptrs[tk][r] = v;
+                }
             }
         }
     }
@@ -1049,7 +1105,11 @@ static int text_silu_swiglu_scalar_n(const float *gate, const float *up, float *
 }
 
 /* Compact 4-wide SIMD 0-ULP SiLU (up == NULL) and SwiGLU (up != NULL) row helper. */
+#if defined(__wasm_simd128__)
 AMPK_COLD_OP
+#else
+__attribute__((noinline))
+#endif
 static int exec_silu_swiglu_row(const float *gate, const float *up, float *dst, uint32_t n) {
     uint32_t j = 0u;
 #if defined(__aarch64__)
@@ -1065,7 +1125,7 @@ static int exec_silu_swiglu_row(const float *gate, const float *up, float *dst, 
             if (rc != AMPK_OK) return rc;
             continue;
         }
-        float32x4_t ys = vmulq_f32(vg, text_sigmoid_f32x4_fast(vg));
+        float32x4_t ys = vmulq_f32(vg, ampk_sigmoid_f32x4_fast(vg));
         if (up) ys = vmulq_f32(ys, vu);
         vst1q_f32(dst + j, ys);
     }
@@ -1596,9 +1656,7 @@ static inline void attn_acc_v_q8_16_qc_neon(float *ot, uint32_t off, const uint8
     float32x4_t vd1 = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16))), dv);
     float32x4_t vd2 = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16))), dv);
     float32x4_t vd3 = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16))), dv);
-#if defined(__clang__)
-#pragma clang loop unroll(disable)
-#endif
+AMPK_NO_UNROLL
     for (uint32_t ci = 0u; ci < qc; ci++) {
         float *oh = ot + (size_t)ci * 64u + off;
         float e = ej[ci];
@@ -1644,9 +1702,7 @@ static void attn_acc_v_q8_0_qc(float *ot, const uint8_t *vp, const float *ej, ui
     for (uint32_t b = 0u; b < nb; b++) {
         const uint8_t *vb = vp + (uint64_t)b * AMPK_Q8_0_BYTES;
         float dv = ampk_neon_f16_to_f32(ampk_load_u16(vb));
-#if defined(__clang__)
-#pragma clang loop unroll(disable)
-#endif
+AMPK_NO_UNROLL
         for (uint32_t h = 0u; h < 2u; h++) {
             attn_acc_v_q8_16_qc_neon(ot, 32u * b + h * 16u, vb + 2u + h * 16u, dv, ej, qc);
         }
