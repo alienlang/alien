@@ -687,20 +687,20 @@ function xaBeA64ParseMajorLoop(s: unknown, i: unknown, n: unknown, acc: unknown)
   }
 }
 
-/** Extract the major version integer from a packed `major<<16|...` minos int or `"major.minor..."` string (default 17). */
+/** Extract the major version integer from a packed `major<<16|...` minos int or `"major.minor..."` string (default 16). */
 export function xaBeA64MinosMajor(v: unknown): unknown {
   if ((v === null)) {
-    return 17n;
+    return 16n;
   } else if (numberp(v)) {
     if ((v > 0n)) {
       return (v >> 16n);
     } else {
-      return 17n;
+      return 16n;
     }
   } else if ((stringp(v) && (al_len(v) > 0n))) {
     return xaBeA64ParseMajorLoop(v, 0n, al_len(v), 0n);
   } else {
-    return 17n;
+    return 16n;
   }
 }
 
@@ -773,7 +773,8 @@ export function xaBeA64CmodWithLse(cmod: unknown, lseMode: unknown): unknown {
 
 /**
  * Return true when `cmod` should emit ARMv8.1-A LSE atomics (explicit `--a64-lse`/`--no-a64-lse`, else auto on
- * Darwin, iOS-sim, and iOS with `minos >= 16`; iOS `< 16` and Linux/Android default to ARMv8.0 LL/SC).
+ * Darwin, iOS-sim, and iOS with `minos >= 26` [A12+ floor matching Apple Clang]; iOS `< 26` [incl. default 16.0
+ * for A9 iPadOS 16 and 17/18 for A10/A10X iPadOS 17/18] and Linux/Android default to ARMv8.0 LL/SC).
  */
 export function xaBeA64UseLseP(cmod: unknown): unknown {
   if ((cmod === null)) {
@@ -794,7 +795,7 @@ export function xaBeA64UseLseP(cmod: unknown): unknown {
         if ((al_equal(os, "darwin") || al_equal(os, "ios-sim"))) {
           return true;
         } else if (al_equal(os, "ios")) {
-          return al_bool((xaBeA64MinosMajor((pairp(mo) ? xaNthSafe(4n, mo) : null)) >= 16n));
+          return al_bool((xaBeA64MinosMajor((pairp(mo) ? xaNthSafe(4n, mo) : null)) >= 26n));
         } else {
           return null;
         }

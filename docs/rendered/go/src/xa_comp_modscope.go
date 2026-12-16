@@ -1854,7 +1854,7 @@ func xaObjFsX64RetErr(retTy any, onErr any, acc any) any {
 	}
 }
 
-// Emit the 5 x86-64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
+// Emit the 6 core x86-64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
 // local
 func xaObjFsX64Lifecycle(libPfx any) any {
 	pfx := func() any { if stringp(libPfx) { return libPfx }; return "" }()
@@ -2922,7 +2922,7 @@ func xaObjFsA64RetErr(retTy any, onErr any, acc any) any {
 	}
 }
 
-// Emit the 5 AArch64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
+// Emit the 6 core AArch64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
 // local
 func xaObjFsA64Lifecycle(libPfx any) any {
 	pfx := func() any { if stringp(libPfx) { return libPfx }; return "" }()

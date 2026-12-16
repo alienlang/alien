@@ -726,7 +726,7 @@ export function xaFfiTgtHasEbHostP(tgtDesc: unknown): unknown {
   );
 }
 
-/** Return the 18 logical C lifecycle export names (5 core + 13 R2 ext-bytes) with `--lib-prefix` applied. */
+/** Return the 19 logical C lifecycle export names (6 core + 13 R2 ext-bytes) with `--lib-prefix` applied. */
 export function xaFfiLifecycleNames(libPfx: unknown): unknown {
   return xaAppendFast(
     xaFfiLifecycleNamesCore(libPfx),
@@ -748,7 +748,7 @@ export function xaFfiLifecycleNames(libPfx: unknown): unknown {
   );
 }
 
-/** Target-aware lifecycle export list: 18 names on POSIX native targets, 5 core names on Win64 and Wasm32. */
+/** Target-aware lifecycle export list: 19 names on POSIX native targets, 6 core names on Win64 and Wasm32. */
 export function xaFfiLifecycleNamesForTgt(libPfx: unknown, tgtDesc: unknown): unknown {
   if (al_truthy(xaFfiTgtHasEbHostP(tgtDesc))) {
     return xaFfiLifecycleNames(libPfx);
@@ -2441,7 +2441,7 @@ export function xaFfiEmitHeaderExt(exports: unknown, externs: unknown, libPfx: u
   return xaFfiEmitHeaderForTgt(exports, externs, libPfx, null);
 }
 
-/** Emit a deterministic, C99/C++-compatible header declaring the 5 lifecycle exports and every `(export-c ...)` entry. */
+/** Emit a deterministic, C99/C++-compatible header declaring the 6 lifecycle exports and every `(export-c ...)` entry. */
 export function xaFfiEmitHeader(exports: unknown, libPfx: unknown): unknown {
   return xaFfiEmitHeaderExt(exports, null, libPfx);
 }

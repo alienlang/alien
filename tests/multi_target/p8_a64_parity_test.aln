@@ -407,11 +407,13 @@
                          (fx= (fxand w3 4278190111) 3036676096)
                          (fx= (p8-u32-at bs (fx+ foff (fx+ pc 16))) 3531604032)
                          (fx= (p8-u32-at bs (fx+ foff (fx+ pc 20))) 4177527296)))
-           (hit-sha (and (fx< sha-pc 0)
+           (hit-sha (and (fx< sha-pc 0) (fx<= (fx+ pc 32) lim)
                          (fx= (fxand w0 2667577375) 2415919128)
                          (fx= (fxand w1 4290774015) 2432697112)
                          (fx= w2 2853635056)
-                         (fx= w3 3370122752))))
+                         (fx= w3 3370122752)
+                         (fx= (fxand (p8-u32-at bs (fx+ foff (fx+ pc 16))) 4278190111) 3036676096)
+                         (fx= (p8-u32-at bs (fx+ foff (fx+ pc 28))) 2432710656))))
       (p8-macho-find-hw-pcs bs foff (fx+ pc 4) lim (if hit-sha pc sha-pc) (if hit-sse pc sse-pc)))))
 
 ;; Resolve `ARM64_RELOC_PAGE21` (`r_type == 3`, `r_extern == 1`) symbol indices at `sha-pc` and `sse-pc`.
@@ -460,34 +462,40 @@
             (list (p8-macho-read-data-sym bs (nth 0 sym) (nth 1 sym) dat (nth 0 syms))
                   (p8-macho-read-data-sym bs (nth 0 sym) (nth 1 sym) dat (nth 1 syms)))))))))
 
-;; Pillar 5: Verify iOS --minos < 16 gates rt_has_sse42=2 (A7/A8/A9 lack optional ARMv8.0 CRC32) while --minos >= 16 sets 1.
+;; Pillar 5: Verify iOS --minos < 17 (incl. default 16.0) gates rt_has_sse42=2 (A7/A8/A9 lack optional ARMv8.0 CRC32) while --minos >= 17 sets 1 (A10+).
 (def- p8-test-ios-minos-crc32 ((st any) (tmp str)) -> any (!io !fs !exec)
   (let* ((src-file (cat tmp "/ios_minos.aln"))
-         (o15 (cat tmp "/ios_15.o"))
+         (odef (cat tmp "/ios_def.o"))
          (o16 (cat tmp "/ios_16.o"))
+         (o17 (cat tmp "/ios_17.o"))
          (osim (cat tmp "/ios_sim.o"))
          (odar (cat tmp "/darwin.o"))
          (src "(def f ((x i64)) -> i64 (fx+ (crc32c-str x \"abc\" 0 3) (len (sha256 \"abc\"))))\n(export-c \"ios_crc\" f ((x i64)) -> i64)\n")
          (_w (write-file src-file src))
-         (r15 (sys-exec (list "build/alien" "--file" src-file "-O2" "--lib" "--target" "aarch64-apple-ios" "--minos" "15.0" "--out-obj" o15) ""))
+         (rdef (sys-exec (list "build/alien" "--file" src-file "-O2" "--lib" "--target" "aarch64-apple-ios" "--out-obj" odef) ""))
          (r16 (sys-exec (list "build/alien" "--file" src-file "-O2" "--lib" "--target" "aarch64-apple-ios" "--minos" "16.0" "--out-obj" o16) ""))
+         (r17 (sys-exec (list "build/alien" "--file" src-file "-O2" "--lib" "--target" "aarch64-apple-ios" "--minos" "17.0" "--out-obj" o17) ""))
          (rsim (sys-exec (list "build/alien" "--file" src-file "-O2" "--lib" "--target" "aarch64-apple-ios-sim" "--minos" "15.0" "--out-obj" osim) ""))
          (rdar (sys-exec (list "build/alien" "--file" src-file "-O2" "--lib" "--target" "aarch64-apple-darwin" "--out-obj" odar) ""))
-         (ok-build (and (fx= (nth 0 r15) 0) (fx= (nth 0 r16) 0) (fx= (nth 0 rsim) 0) (fx= (nth 0 rdar) 0)))
-         (s0 (p8-check st "emit Apple Mach-O objects for iOS minos 15/16, ios-sim, darwin" ok-build
-               (cat (nth 2 r15) " " (nth 2 r16) " " (nth 2 rsim) " " (nth 2 rdar)))))
+         (ok-build (and (fx= (nth 0 rdef) 0) (fx= (nth 0 r16) 0) (fx= (nth 0 r17) 0) (fx= (nth 0 rsim) 0) (fx= (nth 0 rdar) 0)))
+         (s0 (p8-check st "emit Apple Mach-O objects for iOS default/16/17, ios-sim, darwin" ok-build
+               (cat (nth 2 rdef) " " (nth 2 r16) " " (nth 2 r17) " " (nth 2 rsim) " " (nth 2 rdar)))))
     (if (not ok-build)
       s0
-      (let* ((f15 (p8-read-hw-flags o15))
+      (let* ((fdef (p8-read-hw-flags odef))
              (f16 (p8-read-hw-flags o16))
+             (f17 (p8-read-hw-flags o17))
              (fsim (p8-read-hw-flags osim))
              (fdar (p8-read-hw-flags odar))
-             (s1 (p8-check s0 "aarch64-apple-ios --minos 15.0 emits rt_has_sha_ni=1, rt_has_sse42=2"
-                   (and (fx= (nth 0 f15) 1) (fx= (nth 1 f15) 2))
-                   (cat "got sha=" (str (nth 0 f15)) " crc=" (str (nth 1 f15)))))
-             (s2 (p8-check s1 "aarch64-apple-ios --minos 16.0 emits rt_has_sha_ni=1, rt_has_sse42=1"
-                   (and (fx= (nth 0 f16) 1) (fx= (nth 1 f16) 1))
+             (s0d (p8-check s0 "aarch64-apple-ios default (no --minos, 16.0) emits rt_has_sha_ni=1, rt_has_sse42=2 (A9 safe)"
+                    (and (fx= (nth 0 fdef) 1) (fx= (nth 1 fdef) 2))
+                    (cat "got sha=" (str (nth 0 fdef)) " crc=" (str (nth 1 fdef)))))
+             (s1 (p8-check s0d "aarch64-apple-ios --minos 16.0 emits rt_has_sha_ni=1, rt_has_sse42=2 (A9 safe)"
+                   (and (fx= (nth 0 f16) 1) (fx= (nth 1 f16) 2))
                    (cat "got sha=" (str (nth 0 f16)) " crc=" (str (nth 1 f16)))))
+             (s2 (p8-check s1 "aarch64-apple-ios --minos 17.0 emits rt_has_sha_ni=1, rt_has_sse42=1 (A10+)"
+                   (and (fx= (nth 0 f17) 1) (fx= (nth 1 f17) 1))
+                   (cat "got sha=" (str (nth 0 f17)) " crc=" (str (nth 1 f17)))))
              (s3 (p8-check s2 "aarch64-apple-ios-sim & darwin emit rt_has_sha_ni=1, rt_has_sse42=1"
                    (and (fx= (nth 0 fsim) 1) (fx= (nth 1 fsim) 1)
                         (fx= (nth 0 fdar) 1) (fx= (nth 1 fdar) 1))

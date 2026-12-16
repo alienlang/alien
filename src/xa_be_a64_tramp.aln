@@ -66,7 +66,7 @@
 (def xa-be-a64-emit-export-c-tramp (export-decl lib-pfx tgt-desc)
   (xa-be-a64-emit-export-c-tramp-lbl export-decl lib-pfx tgt-desc (str (xa-ffi-exp-alien-fn export-decl))))
 
-;; Emit the 5 core C-ABI library lifecycle wrapper symbols (plus 13 R2 ext-bytes wrappers when `eb-p`) plus rt_lib_run_init_on_tc.
+;; Emit the 6 core C-ABI library lifecycle wrapper symbols (plus 13 R2 ext-bytes wrappers when `eb-p`) plus rt_lib_run_init_on_tc.
 (def xa-be-a64-emit-lib-lifecycle-wrappers-opt (lib-pfx eb-p)
   (let* ((pfx (if (stringp lib-pfx) lib-pfx ""))
          (saved-regs (xa-append-fast (list (cons 29 32) (cons 30 40))
@@ -195,7 +195,7 @@
               (cons (list 'ret)))))
     (reverse a)))
 
-;; Compatibility wrapper emitting all 18 AArch64 `--lib` lifecycle wrappers (5 core + 13 ext-bytes).
+;; Compatibility wrapper emitting all 19 AArch64 `--lib` lifecycle wrappers (6 core + 13 ext-bytes).
 (def xa-be-a64-emit-lib-lifecycle-wrappers (lib-pfx)
   (xa-be-a64-emit-lib-lifecycle-wrappers-opt lib-pfx t))
 

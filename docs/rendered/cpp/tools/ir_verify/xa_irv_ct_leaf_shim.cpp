@@ -2270,7 +2270,7 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
     } else if (al_equal(tnm, "__xa_a64_tramp_tc_rest") &&
       (al_eq(sub, al_sym("exit")) || al_eq(sub, al_sym("catch-r")))) {
       return al_sym("tc-rest");
-    } else if (al_equal(tnm, "rt_ffi_set_last_err_val") &&
+    } else if ((al_equal(tnm, "rt_ffi_set_last_err_val") || al_equal(tnm, "rt_ffi_set_last_err_val_h")) &&
       (al_eq(sub, al_sym("catch-f")) || al_eq(sub, al_sym("catch-r")))) {
       return al_sym("cleanup-err");
     } else if (al_equal(tnm, "rt_arena_unwind_to_depth") &&
@@ -2310,7 +2310,7 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
     } else {
       return al_sym("export");
     }
-  } else if (al_equal(tnm, "rt_ffi_set_last_err_val")) {
+  } else if (al_equal(tnm, "rt_ffi_set_last_err_val") || al_equal(tnm, "rt_ffi_set_last_err_val_h")) {
     return al_sym("cleanup-err");
   } else if (al_equal(tnm, "rt_arena_unwind_to_depth")) {
     return al_sym("cleanup-arena");

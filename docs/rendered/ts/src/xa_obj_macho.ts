@@ -93,12 +93,12 @@ export function xaMachoPlatformId(os: unknown): unknown {
   }
 }
 
-/** Return the default LC_BUILD_VERSION minos value for an Apple OS (14.0.0 macOS, 17.0.0 iOS/iOS-sim). */
+/** Return the default LC_BUILD_VERSION minos value for an Apple OS (14.0.0 macOS, 16.0.0 iOS/iOS-sim). */
 export function xaMachoDefaultMinos(os: unknown): unknown {
   if (al_equal(os, "darwin")) {
     return xaMachoPackVer(14n, 0n, 0n);
   } else {
-    return xaMachoPackVer(17n, 0n, 0n);
+    return xaMachoPackVer(16n, 0n, 0n);
   }
 }
 

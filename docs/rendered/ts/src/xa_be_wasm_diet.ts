@@ -7905,8 +7905,7 @@ export function xaBeWasmBuildRtMode(td: unknown, lmod: unknown, cmod: unknown, d
       : r3a
   );
   const r3 = (
-    (al_truthy(xaTgtImplHasP(r0, "rt_ffi_handle_take")) ||
-      al_truthy(xaTgtImplHasP(r0, "rt_ffi_handle_new")))
+    al_truthy(xaTgtImplHasP(r0, "rt_ffi_handle_take"))
       ? cons("rt_ffi_handle_poison_busy", r3b)
       : r3b
   );

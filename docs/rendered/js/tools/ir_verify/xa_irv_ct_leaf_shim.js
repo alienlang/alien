@@ -1503,7 +1503,7 @@ function xclShimCallKind(arch, pol, tnm) {
     } else if ((al_equal(tnm, "__xa_a64_tramp_tc_rest") &&
       (al_eq(sub, sym("exit")) || al_eq(sub, sym("catch-r"))))) {
       return sym("tc-rest");
-    } else if ((al_equal(tnm, "rt_ffi_set_last_err_val") &&
+    } else if (((al_equal(tnm, "rt_ffi_set_last_err_val") || al_equal(tnm, "rt_ffi_set_last_err_val_h")) &&
       (al_eq(sub, sym("catch-f")) || al_eq(sub, sym("catch-r"))))) {
       return sym("cleanup-err");
     } else if ((al_equal(tnm, "rt_arena_unwind_to_depth") &&
@@ -1542,7 +1542,7 @@ function xclShimCallKind(arch, pol, tnm) {
     } else {
       return sym("export");
     }
-  } else if (al_equal(tnm, "rt_ffi_set_last_err_val")) {
+  } else if ((al_equal(tnm, "rt_ffi_set_last_err_val") || al_equal(tnm, "rt_ffi_set_last_err_val_h"))) {
     return sym("cleanup-err");
   } else if (al_equal(tnm, "rt_arena_unwind_to_depth")) {
     return sym("cleanup-arena");

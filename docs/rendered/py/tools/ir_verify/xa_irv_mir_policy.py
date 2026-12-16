@@ -932,10 +932,13 @@ def xav_amir_rt_ffi_allow_p(lbl: str) -> bool:
                         (
                             al_equal(lbl, "rt_ffi_set_last_err_val") or
                             (
-                                al_equal(lbl, "rt_ffi_skip_json_ws") or
+                                al_equal(lbl, "rt_ffi_set_last_err_val_h") or
                                 (
-                                    al_equal(lbl, "rt_ffi_span_eq") or
-                                    (al_equal(lbl, "rt_ffi_state_get") or al_equal(lbl, "rt_ffi_state_set"))
+                                    al_equal(lbl, "rt_ffi_skip_json_ws") or
+                                    (
+                                        al_equal(lbl, "rt_ffi_span_eq") or
+                                        (al_equal(lbl, "rt_ffi_state_get") or al_equal(lbl, "rt_ffi_state_set"))
+                                    )
                                 )
                             )
                         )
@@ -2135,6 +2138,7 @@ def xav_amir_rt_arity_ffi(nm: str) -> int:
                 return 0
             elif (al_equal(nm, "rt_ffi_secret_alloc") or
                 al_equal(nm, "rt_ffi_set_last_err_val") or
+                al_equal(nm, "rt_ffi_set_last_err_val_h") or
                 al_equal(nm, "rt_ffi_state_set")):
                 return 1
             elif al_equal(nm, "rt_ffi_set_last_err"):

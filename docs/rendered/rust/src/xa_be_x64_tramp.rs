@@ -341,7 +341,7 @@ pub fn xa_be_x64_emit_eb_lifecycle_wrappers(pfx: Val) -> Val {
     ]
 }
 
-/// Emit the 5 core C-ABI library lifecycle wrappers (plus 13 R2 ext-bytes wrappers when `eb-p`), `rt_lib_enter`, and `rt_lib_run_init_on_tc`.
+/// Emit the 6 core C-ABI library lifecycle wrappers (plus 13 R2 ext-bytes wrappers when `eb-p`), `rt_lib_enter`, and `rt_lib_run_init_on_tc`.
 pub fn xa_be_x64_emit_lib_lifecycle_wrappers_opt(lib_pfx: Val, eb_p: Val) -> Val {
     let pfx = (if stringp(lib_pfx) { lib_pfx } else { "" });
     xa_append_fast(
@@ -607,7 +607,7 @@ fn xa_be_x64_emit_gs_run_trim_gc() -> Val {
     ]
 }
 
-/// Compatibility wrapper emitting all 18 x86-64 `--lib` lifecycle wrappers (5 core + 13 ext-bytes).
+/// Compatibility wrapper emitting all 19 x86-64 `--lib` lifecycle wrappers (6 core + 13 ext-bytes).
 pub fn xa_be_x64_emit_lib_lifecycle_wrappers(lib_pfx: Val) -> Val {
     xa_be_x64_emit_lib_lifecycle_wrappers_opt(lib_pfx, true)
 }

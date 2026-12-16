@@ -655,7 +655,7 @@ pub fn xa_ffi_tgt_has_eb_host_p(tgt_desc: Val) -> Val {
     )
 }
 
-/// Return the 18 logical C lifecycle export names (5 core + 13 R2 ext-bytes) with `--lib-prefix` applied.
+/// Return the 19 logical C lifecycle export names (6 core + 13 R2 ext-bytes) with `--lib-prefix` applied.
 pub fn xa_ffi_lifecycle_names(lib_pfx: Val) -> Val {
     xa_append_fast(
         xa_ffi_lifecycle_names_core(lib_pfx),
@@ -677,7 +677,7 @@ pub fn xa_ffi_lifecycle_names(lib_pfx: Val) -> Val {
     )
 }
 
-/// Target-aware lifecycle export list: 18 names on POSIX native targets, 5 core names on Win64 and Wasm32.
+/// Target-aware lifecycle export list: 19 names on POSIX native targets, 6 core names on Win64 and Wasm32.
 pub fn xa_ffi_lifecycle_names_for_tgt(lib_pfx: Val, tgt_desc: Val) -> Val {
     if al_truthy(&(xa_ffi_tgt_has_eb_host_p(tgt_desc))) {
         xa_ffi_lifecycle_names(lib_pfx)
@@ -2382,7 +2382,7 @@ pub fn xa_ffi_emit_header_ext(exports: Val, externs: Val, lib_pfx: Val) -> Val {
     xa_ffi_emit_header_for_tgt(exports, externs, lib_pfx, None)
 }
 
-/// Emit a deterministic, C99/C++-compatible header declaring the 5 lifecycle exports and every `(export-c ...)` entry.
+/// Emit a deterministic, C99/C++-compatible header declaring the 6 lifecycle exports and every `(export-c ...)` entry.
 pub fn xa_ffi_emit_header(exports: Val, lib_pfx: Val) -> Val {
     xa_ffi_emit_header_ext(exports, None, lib_pfx)
 }

@@ -135,14 +135,14 @@
     nil))
 
 ;; Return true when `tgt-desc` and `minos` statically guarantee optional ARMv8.0 / mandatory ARMv8.1 CRC32
-;; (macOS, iOS simulator, or iOS with `--minos >= 16`; iOS `< 16` includes A7/A8/A9 which lack CRC32).
+;; (macOS, iOS simulator, or iOS with `--minos >= 17`; iOS `< 17` includes A7/A8/A9 which lack CRC32).
 (def- xa-be-a64-static-crc32-p (tgt-desc minos)
   (if (null tgt-desc)
     nil
     (let ((os (xa-tgt-os tgt-desc)))
       (cond
         ((or (equal os "darwin") (equal os "ios-sim")) t)
-        ((equal os "ios") (fx>= (xa-be-a64-minos-major minos) 16))
+        ((equal os "ios") (fx>= (xa-be-a64-minos-major minos) 17))
         (t nil)))))
 
 ;; Emit AArch64 hardware feature flags, optional SHA-256 K64 table, and CPU-override env prefixes.

@@ -1751,7 +1751,7 @@ private fun xaObjFsX64RetErr(retTy: Any?, onErr: Any?, acc: Any?): Any? {
     }
 }
 
-// Emit the 5 x86-64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
+// Emit the 6 core x86-64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
 private fun xaObjFsX64Lifecycle(libPfx: Any?): Any? {
     val pfx = if (stringp(libPfx)) libPfx else ""
     return listOf(
@@ -2805,7 +2805,7 @@ private fun xaObjFsA64RetErr(retTy: Any?, onErr: Any?, acc: Any?): Any? {
     }
 }
 
-// Emit the 5 AArch64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
+// Emit the 6 core AArch64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
 private fun xaObjFsA64Lifecycle(libPfx: Any?): Any? {
     val pfx = if (stringp(libPfx)) libPfx else ""
     return listOf(

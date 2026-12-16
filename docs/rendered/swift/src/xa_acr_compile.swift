@@ -3144,11 +3144,15 @@ func xaAcrCompileX64ObjTdFpc(_ forms: Any?, _ td: Any?, _ o2P: Any?, _ preemptP:
             let exps = (pairp(ffi) ? ffi.1 : nil)
             let cbs = xaFfiCollectCallbacks(cmod0b)
             let hasFfi = (exps != nil || exts != nil || cbs != nil)
+            let htakeP = xaObjRefsUseHtakeP(uRefs, bcloFlbls)
             let extraRoots = xaAppendFast(
-                (pairp(exps) ? ["rt_lib_exit_maybe_trim"] : nil),
+                (htakeP != nil ? ["rt_ffi_set_last_err_val_h"] : nil),
                 xaAppendFast(
-                    (libP != nil ? xaFfiEbRtRoots() : nil),
-                    xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP, hasFfi, bcloFlbls))
+                    (pairp(exps) ? ["rt_lib_exit_maybe_trim"] : nil),
+                    xaAppendFast(
+                        (libP != nil ? xaFfiEbRtRoots() : nil),
+                        xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP, hasFfi, bcloFlbls))
+                    )
                 )
             )
             let rtPr = xaAirRtShakenModAndLblMapOpts(td1, nil, extraRoots, nil)
@@ -3176,20 +3180,29 @@ func xaAcrCompileX64ObjTdFpc(_ forms: Any?, _ td: Any?, _ o2P: Any?, _ preemptP:
             let t2 = xaAirM4bTrampParSbIrTd(t1, true, true)
             let t3 = xaAcrX64ShaniTrampIr(t2, rtMod, optFns, userLfuncs)
             let trampIr = xaAcrX64AppendHwLeaves(xaAppendFast(xaAcrCGcRunGateX64(reverse(t3), nil, nil), pswap.1), rtMod)
-            let expIr = xaBeX64EmitExportCTrampsTd(exps, pfx, td1, fnLblMap, libP, userLfuncs, uIrs)
-            let cbIr = xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, nil), td1, fnLblMap)
+            let expIr = xaObjX64UseErrH(
+                htakeP,
+                xaBeX64EmitExportCTrampsTd(exps, pfx, td1, fnLblMap, libP, userLfuncs, uIrs)
+            )
+            let cbIr = xaObjX64UseErrH(
+                htakeP,
+                xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, nil), td1, fnLblMap)
+            )
             let saP = xaObjSaAnchorP(libP, exps, cbs)
             let cbEnterIr = (saP != nil ? xaObjX64StandaloneCbEnterIr(true) : nil)
             let mainIr0 = (libP != nil ? nil : xaBeX64EmitX64CMainTd(xaObjPickEntryLbl(fnLblMap), td1, nurseryBytes))
-            let entryIr = ({
-                if libP != nil {
-                    return xaAcrLibShutdownGateX64(xaBeX64EmitLibLifecycleWrappersTd(pfx, td1), nil)
-                } else if saP != nil {
-                    return xaObjX64SaAnchorMain(mainIr0, true)
-                } else {
-                    return mainIr0
-                }
-            }())
+            let entryIr = xaObjX64UseErrH(
+                htakeP,
+                ({
+                    if libP != nil {
+                        return xaAcrLibShutdownGateX64(xaBeX64EmitLibLifecycleWrappersTd(pfx, td1), nil)
+                    } else if saP != nil {
+                        return xaObjX64SaAnchorMain(mainIr0, true)
+                    } else {
+                        return mainIr0
+                    }
+                }())
+            )
             let codeAll = xaObjFlattenIrsRev(
                 [
                     entryIr,

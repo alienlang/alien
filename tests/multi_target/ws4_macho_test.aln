@@ -519,7 +519,7 @@
          (b-darwin (xa-be-a64-emit-obj-bundle code-all data-all 8192 globals-darwin exts-darwin td-darwin
                      '((lib-p . nil) (lib-pfx . "ws4_") (minos . 0) (sdk . 0))))
          (m-darwin (xa-ws4-macho-bytes b-darwin))
-         ;; 2. iOS ARM64 library object (default minos=17.0.0, sdk=17.4.0)
+         ;; 2. iOS ARM64 library object (default minos=16.0.0, sdk=17.4.0)
          (sdk-17-4 (xa-macho-pack-ver 17 4 0))
          (code-ios (xa-append-fast ir-tramp (xa-append-fast ir-life (xa-append-fast ir-raw ir-stubs))))
          (globals-ios '("ws4_compute" "ws4_alien_abi_version" "ws4_alien_lib_init"
@@ -541,7 +541,7 @@
                     '((lib-p . t) (lib-pfx . "ws4_")))))
     ;; Verify all 4 Mach-O binaries with pure-Alien parser
     (xa-ws4-verify-macho m-darwin 1 (xa-macho-pack-ver 14 0 0) 0)
-    (xa-ws4-verify-macho m-ios 2 (xa-macho-pack-ver 17 0 0) sdk-17-4)
+    (xa-ws4-verify-macho m-ios 2 (xa-macho-pack-ver 16 0 0) sdk-17-4)
     (xa-ws4-verify-macho m-iossim 7 minos-18 0)
     (xa-ws4-verify-macho m-nodata 1 (xa-macho-pack-ver 14 0 0) 0)
     (xa-ws4-assert (equal (xa-obj-b-fmt b-linux) "elf64") "linux ObjBundle fmt != elf64")

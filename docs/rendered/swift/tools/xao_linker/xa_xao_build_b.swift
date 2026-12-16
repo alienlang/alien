@@ -2683,9 +2683,9 @@ private func xalExtEnsureObj(_ target: String, _ topoIdxs: [Int64], _ fvec: [Any
 private func xalExtLinkPlanJson(_ target: String, _ outPath: String, _ objPath: String, _ parseHits: Int64, _ parseMisses: Int64, _ objHit: Bool, _ dbgP: Bool) -> String {
     let cmd = ({
         if target == "aarch64-apple-ios" {
-            return ["clang", "-arch", "arm64", "-mios-version-min=17.0", "-Wl,-dead_strip", outPath]
+            return ["clang", "-arch", "arm64", "-mios-version-min=16.0", "-Wl,-dead_strip", outPath]
         } else if target == "aarch64-apple-ios-sim" {
-            return ["clang", "-arch", "arm64", "-mios-simulator-version-min=17.0", "-Wl,-dead_strip", outPath]
+            return ["clang", "-arch", "arm64", "-mios-simulator-version-min=16.0", "-Wl,-dead_strip", outPath]
         } else if dbgP {
             return [
                 "lld-link",

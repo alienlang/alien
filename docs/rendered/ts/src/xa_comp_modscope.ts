@@ -1630,7 +1630,7 @@ function xaObjFsX64RetErr(retTy: unknown, onErr: unknown, acc: unknown): unknown
   }
 }
 
-/** Emit the 5 x86-64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`). */
+/** Emit the 6 core x86-64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`). */
 // local
 function xaObjFsX64Lifecycle(libPfx: unknown): unknown {
   const pfx = (stringp(libPfx) ? libPfx : "");
@@ -2706,7 +2706,7 @@ function xaObjFsA64RetErr(retTy: unknown, onErr: unknown, acc: unknown): unknown
   }
 }
 
-/** Emit the 5 AArch64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`). */
+/** Emit the 6 core AArch64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`). */
 // local
 function xaObjFsA64Lifecycle(libPfx: unknown): unknown {
   const pfx = (stringp(libPfx) ? libPfx : "");

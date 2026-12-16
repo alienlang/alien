@@ -120,7 +120,7 @@ pub fn xa_be_a64_emit_export_c_tramp(export_decl: Val, lib_pfx: Val, tgt_desc: V
     xa_be_a64_emit_export_c_tramp_lbl(export_decl, lib_pfx, tgt_desc, xa_ffi_exp_alien_fn(export_decl).to_string())
 }
 
-/// Emit the 5 core C-ABI library lifecycle wrapper symbols (plus 13 R2 ext-bytes wrappers when `eb-p`) plus rt_lib_run_init_on_tc.
+/// Emit the 6 core C-ABI library lifecycle wrapper symbols (plus 13 R2 ext-bytes wrappers when `eb-p`) plus rt_lib_run_init_on_tc.
 pub fn xa_be_a64_emit_lib_lifecycle_wrappers_opt(lib_pfx: Val, eb_p: Val) -> Val {
     let pfx = (if stringp(lib_pfx) { lib_pfx } else { "" });
     let saved_regs = xa_append_fast(vec![cons(29, 32), cons(30, 40)], xa_be_a64_tramp_reg_pairs(19, 28, 48, None));
@@ -294,7 +294,7 @@ fn xa_be_a64_emit_run_trim_gc() -> Val {
     reverse(a)
 }
 
-/// Compatibility wrapper emitting all 18 AArch64 `--lib` lifecycle wrappers (5 core + 13 ext-bytes).
+/// Compatibility wrapper emitting all 19 AArch64 `--lib` lifecycle wrappers (6 core + 13 ext-bytes).
 pub fn xa_be_a64_emit_lib_lifecycle_wrappers(lib_pfx: Val) -> Val {
     xa_be_a64_emit_lib_lifecycle_wrappers_opt(lib_pfx, true)
 }
