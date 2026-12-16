@@ -2377,7 +2377,11 @@ private fun xaAcrRtSchedWorkerSleep(): Any? {
                         listOf("@s", "lg_p", 0L, 4L)
                     )
                 ),
-                listOf("@sr", "w", 176L, 0L),
+                listOf(
+                    "if",
+                    listOf("!=", listOf("xchg", "i64", listOf("i64->ptr", "w"), 176L, 0L), 0L),
+                    listOf("xadd", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_w_asleep")), 0L, -1L)
+                ),
                 listOf("call-void", "rt_acr_sleep_bit", listOf("@l", "w", 72L), 0L),
                 listOf("set!", "act", listOf("@l", "oa_i", 0L)),
                 listOf("if", listOf("==", "act", 0L), listOf("continue"))
@@ -2410,7 +2414,11 @@ private fun xaAcrRtSchedWorkerSleep(): Any? {
                     listOf("@s", "lg_p", 0L, 4L)
                 )
             ),
-            listOf("@sr", "w", 176L, 0L),
+            listOf(
+                "if",
+                listOf("!=", listOf("xchg", "i64", listOf("i64->ptr", "w"), 176L, 0L), 0L),
+                listOf("xadd", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_w_asleep")), 0L, -1L)
+            ),
             listOf("call-void", "rt_acr_sleep_bit", listOf("@l", "w", 72L), 0L),
             listOf("continue")
         )
@@ -2463,7 +2471,11 @@ private fun xaAcrRtSchedWorkerIdle(): Any? {
                 listOf("xadd", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tc_attached")), 0L, "td")
             )
         )
-    ), listOf("call-void", "rt_acr_sleep_bit", listOf("@l", "w", 72L), 1L), listOf("let-mv", listOf(listOf("_sf_old", "i64"), listOf("_sf_ok", "b1")), listOf("cas", "i64", listOf("i64->ptr", "w"), 176L, 0L, "smode"), listOf("call-void", "rt_spin_lock", "w"), xaAcrClFlushLoadLockedForm("w", "tc"), listOf(
+    ), listOf("call-void", "rt_acr_sleep_bit", listOf("@l", "w", 72L), 1L), listOf("let-mv", listOf(listOf("_sf_old", "i64"), listOf("_sf_ok", "b1")), listOf("cas", "i64", listOf("i64->ptr", "w"), 176L, 0L, "smode"), listOf(
+        "if",
+        "_sf_ok",
+        listOf("xadd", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_w_asleep")), 0L, 1L)
+    ), listOf("call-void", "rt_spin_lock", "w"), xaAcrClFlushLoadLockedForm("w", "tc"), listOf(
         "let*",
         listOf(
             listOf("local_head", "i64", listOf("@l", "w", 8L)),
@@ -2521,7 +2533,11 @@ private fun xaAcrRtSchedWorkerIdle(): Any? {
             ),
             listOf(
                 "progn",
-                listOf("@sr", "w", 176L, 0L),
+                listOf(
+                    "if",
+                    listOf("!=", listOf("xchg", "i64", listOf("i64->ptr", "w"), 176L, 0L), 0L),
+                    listOf("xadd", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_w_asleep")), 0L, -1L)
+                ),
                 listOf("call-void", "rt_acr_sleep_bit", listOf("@l", "w", 72L), 0L),
                 listOf("continue")
             )
@@ -2541,7 +2557,11 @@ private fun xaAcrRtSchedWorkerIdle(): Any? {
                 ),
                 listOf(
                     "progn",
-                    listOf("@sr", "w", 176L, 0L),
+                    listOf(
+                        "if",
+                        listOf("!=", listOf("xchg", "i64", listOf("i64->ptr", "w"), 176L, 0L), 0L),
+                        listOf("xadd", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_w_asleep")), 0L, -1L)
+                    ),
                     listOf("call-void", "rt_acr_sleep_bit", listOf("@l", "w", 72L), 0L),
                     listOf("continue")
                 )
@@ -2609,7 +2629,11 @@ private fun xaAcrRtSchedWorkerIdle(): Any? {
                     listOf("!=", "cand", 0L),
                     listOf("xadd", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_idle_sleepers")), 0L, -1L)
                 ),
-                listOf("@sr", "w", 176L, 0L),
+                listOf(
+                    "if",
+                    listOf("!=", listOf("xchg", "i64", listOf("i64->ptr", "w"), 176L, 0L), 0L),
+                    listOf("xadd", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_w_asleep")), 0L, -1L)
+                ),
                 listOf("call-void", "rt_acr_sleep_bit", listOf("@l", "w", 72L), 0L)
             ),
             listOf(
@@ -4128,10 +4152,31 @@ private fun xaAcrRtSchedStartup(): Any? {
         "let*",
         listOf(
             listOf("ncpu", "i64", listOf("call", "rt_w2p_count_online_cpus")),
+            listOf("ncpu_al", "i64", listOf("call", "rt_w2p_count_allowed_cpus")),
+            listOf(
+                "ncpu_eff",
+                "i64",
+                listOf(
+                    "if",
+                    listOf("<=", "ncpu_al", 0L),
+                    0L,
+                    listOf(
+                        "if",
+                        listOf("and", listOf(">", "ncpu", 0L), listOf("<", "ncpu", "ncpu_al")),
+                        "ncpu",
+                        "ncpu_al"
+                    )
+                )
+            ),
             listOf(
                 "def_w",
                 "i64",
-                listOf("if", listOf("<=", "ncpu", 0L), 1L, listOf("if", listOf(">", "ncpu", 4L), 4L, "ncpu"))
+                listOf(
+                    "if",
+                    listOf(">", "ncpu_eff", 0L),
+                    listOf("if", listOf(">", "ncpu_eff", 4L), 4L, "ncpu_eff"),
+                    listOf("if", listOf("<=", "ncpu", 0L), 1L, listOf("if", listOf(">", "ncpu", 4L), 4L, "ncpu"))
+                )
             ),
             listOf("sim_seed", "i64", listOf("call", "rt_acr_parse_sim_seed")),
             listOf(
@@ -4495,6 +4540,8 @@ private fun xaAcrRtSchedStartup(): Any? {
         listOf("@gsr", "acr_pool_cap", "pool_cap"),
         listOf("@gsr", "acr_steal_enabled", "steal_en"),
         listOf("@gsr", "acr_nworkers", "nw"),
+        listOf("@gsr", "acr_allowed_cpus", "ncpu_eff"),
+        listOf("@gsr", "acr_w_asleep", 0L),
         listOf("@gsr", "acr_nur_budget", "nur_budget"),
         listOf("@gsr", "acr_slice_budget", "budget"),
         listOf("@gsr", "acr_stack_bytes", "stk_bytes"),

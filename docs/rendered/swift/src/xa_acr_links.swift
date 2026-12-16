@@ -3933,7 +3933,12 @@ private func xaAcrLinksNurPoolCore() -> Any? {
                     ["and", [">=", "b", 0], [">", "cap", 0]],
                     [
                         "$x9",
-                        ["mslot", ["call", "rt_acr_mag_slot", ["+", 130176, ["shl", "b", 4]]], "wcap", ["shr", 8, "b"]],
+                        [
+                            "mslot",
+                            ["call", "rt_acr_mag_slot", ["+", 130176, ["shl", "b", 4]]],
+                            "wcap",
+                            ["if", ["==", "b", 0], 2, 1]
+                        ],
                         [
                             "if",
                             ["!=", "mslot", 0],
@@ -3969,6 +3974,19 @@ private func xaAcrLinksNurPoolCore() -> Any? {
                                     ["+", ["sym-addr", "acr_nur_pool_free"], ["shl", "b", 3]],
                                     "cp",
                                     ["+", ["sym-addr", "acr_nur_pool_cnt"], ["shl", "b", 3]]
+                                ],
+                                [
+                                    "if",
+                                    ["u>", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_nur_pool_bytes"]], 0], 1048576],
+                                    [
+                                        "let",
+                                        [["pg", "i64", ["call", "rt_acr_pagesz"]]],
+                                        [
+                                            "if",
+                                            ["and", [">=", "pg", 4096], ["u<", "pg", "sz"]],
+                                            ["call-void", "rt_acr_madvise_inward", ["+", "p", "pg"], ["+", "p", "sz"]]
+                                        ]
+                                    ]
                                 ],
                                 [
                                     "if",
@@ -5407,6 +5425,40 @@ func xaAcrLinksWorkerSpin() -> Any? {
                             ["!=", ["load", "i64", ["i64->ptr", "pdl_i"], 0], 0]
                         ],
                         ["set!", "spin_ok", 0]
+                    ]
+                ]
+            ],
+            [
+                "let*",
+                [
+                    ["ac", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_allowed_cpus"]], 0]],
+                    ["nw_a", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_nworkers"]], 0]]
+                ],
+                [
+                    "if",
+                    [
+                        "and",
+                        [">", "ac", 0],
+                        [">=", "nw_a", "ac"],
+                        [">=", ["-", "nw_a", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_w_asleep"]], 0]], "ac"]
+                    ],
+                    [
+                        "let",
+                        [["ma", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_main_act"]], 0]]],
+                        [
+                            "if",
+                            [
+                                "and",
+                                ["!=", "ma", 0],
+                                [
+                                    "or",
+                                    ["==", ["load-acq", "i64", ["i64->ptr", "ma"], 120], 0],
+                                    ["!=", ["load-acq", "i64", ["i64->ptr", "ma"], 168], 0],
+                                    ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_mlane_head"]], 0], 0]
+                                ]
+                            ],
+                            ["set!", "spin_ok", 0]
+                        ]
                     ]
                 ]
             ],
