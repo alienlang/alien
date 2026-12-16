@@ -671,7 +671,7 @@
                        es1)))
            (if (fx>= (length es2) max-e)
              (cons nil c)
-             (let* ((ent (make-ndpentry ip "" 1 ep (fx+ now-ms 60000) now-ms))
+             (let* ((ent (make-ndpentry ip "" 1 ep (ndp-expiry-at now-ms) now-ms))
                     (c2 (make-ndpcache max-e (ndpcache-max-pending c)
                                        (ndpcache-t1-mode c) ep now-ms
                                        (cons ent es2)
@@ -848,13 +848,19 @@
              (t
               (let* ((es1 (remove-entry (ndpcache-entries c) target nil))
                      (ent (make-ndpentry target tlla-mac (NDP-STATE-RESOLVED)
-                                         (ndpcache-ifc-epoch c) (fx+ now-ms (NDP-TTL-MS)) now-ms))
+                                         (ndpcache-ifc-epoch c) (ndp-expiry-at now-ms) now-ms))
                      (c2 (make-ndpcache (ndpcache-max-entries c) (ndpcache-max-pending c)
                                         (ndpcache-t1-mode c) (ndpcache-ifc-epoch c) now-ms
                                         (cons ent es1)
                                         (ndpcache-solicit-rate c) (ndpcache-ctrl-rate c)
                                         (ndpcache-echo-rate c))))
                 (Ipv6RxNdpNaResolved target tlla-mac c2)))))))))
+
+  ;; Compute saturated 60 s NDP entry expiry timestamp (prevents 61-bit fixnum wraparound).
+  (def- ndp-expiry-at ((now-ms i64)) -> i64
+    (let ((hi 1152921504606846975)
+          (ttl (NDP-TTL-MS)))
+      (if (fx> now-ms (fx- hi ttl)) hi (fx+ now-ms ttl))))
 
   ;; Handle incoming ICMPv6 Echo Request (128): rate-limited reply to on-link unicast non-DENY sources.
   (def- handle-icmpv6-echo ((lf LinkFactsV6) (c NdpCache) (eth-src-mac str)
