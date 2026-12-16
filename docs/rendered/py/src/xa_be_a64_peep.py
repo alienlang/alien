@@ -877,6 +877,8 @@ def xa_be_a64_peep_post_loop_ex(xs, ref_m, flag_m, back_m, x16_ok_p, copy_m, acc
             return xa_be_a64_peep_post_loop_ex(cons(xa_be_a64_peep_fold_shift_alu_ex(ins, ins1, tail(rest)), tail(rest)), ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, True)
         elif (not (xa_be_a64_peep_unscale_narrow(ins, rest) is None)):
             return xa_be_a64_peep_post_loop_ex(xa_be_a64_peep_unscale_narrow(ins, rest), ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, True)
+        elif (not (xa_be_a64_peep_post_rw(ins, ins1, rest) is None)):
+            return xa_be_a64_peep_post_loop_ex(xa_be_a64_peep_post_rw(ins, ins1, rest), ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, True)
         elif ((not al_eq(op, sym("movk"))) and
             al_truthy(xa_be_a64_peep_single_gpr_def_p(op)) and
             (not (xa_be_a64_peep_try_retarget(ins, rest) is None))):

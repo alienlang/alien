@@ -1471,6 +1471,13 @@
           (if (fx= d rn)
             (xa-be-a64-peep-run-r6 r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt cmp-sig mvclr-p edge-m acc)
             (xa-be-a64-peep-run-r6 (cons (list 'mov-rr d rn) r1) cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt cmp-sig mvclr-p edge-m acc)))
+         ;; (sbfm|ubfm d rn 0 w) followed by (ubfm d d 0 w2) with w2 <= w -> single (ubfm d rn 0 w2)
+         ((and (fx= immr 0) (fx< d 31) (fx< rn 31)
+               (pairp r1) (eq (car (car r1)) 'ubfm)
+               (equal (nth 1 (car r1)) d) (equal (nth 2 (car r1)) d)
+               (equal (nth 3 (car r1)) 0) (fx<= (nth 4 (car r1)) imms))
+          (xa-be-a64-peep-run-r6 (cons (list 'ubfm d rn 0 (nth 4 (car r1))) (cdr r1))
+            cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt cmp-sig mvclr-p edge-m acc))
          ;; lsl #k followed by redundant low-bit clear and-bm (~((1<<m)-1)) where m <= k (e.g. lsl #3; and #-8)
          ((and is-lsl (fx< d 31) (fx< rn 31)
                (pairp r1) (eq (car (car r1)) 'and-bm)
@@ -1819,6 +1826,51 @@
     ((equal (cdr (car al)) sig) (car (car al)))
     (t (xa-be-a64-peep-al-find-sig sig (cdr al)))))
 
+;; True when `ins` is a 4-field single-GPR load from `[d + imm]` overwriting `d`.
+(def- xa-be-a64-peep-load-same-reg-p (ins d)
+  (case (car ins)
+    ((ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x ldr-b ldur-b ldrsb-x ldursb-x)
+     (and (equal (nth 1 ins) d) (equal (nth 2 ins) d)))
+    (else nil)))
+
+;; Deduplicate `add-i12`/`sub-i12` via `and-m` and share page-base GPR across adjacent `(add-i12 d rn hi); (ldr d [d, lo]); (add-i12 d2 rn hi)`.
+(def xa-be-a64-peep-add12-cse (op ins r1 and-m)
+  (let* ((d (nth 1 ins))
+         (rn (nth 2 ins))
+         (imm (nth 3 ins)))
+    (cond
+      ((and (fx= d rn) (fx= imm 0)) (cons t r1))
+      ((and (fx< d 31) (fx< rn 31) (not (fx= d rn)) (not (fx= d 29)) (not (fx= rn 29)))
+       (let* ((sig (list rn op imm))
+              (prev-r (if (null and-m) -1 (xa-be-a64-peep-al-find-sig sig and-m))))
+         (cond
+           ((and (fx>= prev-r 0) (fx= prev-r d)) (cons t r1))
+           ((and (fx>= prev-r 0) (pairp r1) (xa-be-a64-peep-load-same-reg-p (car r1) d))
+            (cons t (cons (list (car (car r1)) d prev-r (nth 3 (car r1))) (cdr r1))))
+           ((and (fx< prev-r 0) (pairp r1) (pairp (cdr r1)) (xa-be-a64-peep-load-same-reg-p (car r1) d))
+            (let ((i1 (car r1)) (i2 (cadr r1)))
+              (if (and (eq (car i2) op) (equal (nth 2 i2) rn) (equal (nth 3 i2) imm)
+                       (fx< (nth 1 i2) 26) (not (fx= (nth 1 i2) d)) (not (fx= (nth 1 i2) rn)))
+                (let ((d2 (nth 1 i2)))
+                  (cons t (cons (list op d2 rn imm) (cons (list (car i1) d d2 (nth 3 i1)) (cdr (cdr r1))))))
+                nil)))
+           (t nil))))
+      (t nil))))
+
+;; Late post-peephole local rewrites: `(movn 16 0 0); (sub-r d 16 s) -> (mvn-r d s)` and post-reload `add-i12`/`sub-i12` page-base sharing.
+(def xa-be-a64-peep-post-rw (ins ins1 rest)
+  (let ((op (car ins)))
+    (cond
+      ((and (eq op 'movn) (equal (nth 1 ins) 16) (equal (nth 2 ins) 0) (equal (nth 3 ins) 0)
+            (eq (car ins1) 'sub-r) (equal (nth 2 ins1) 16)
+            (fx< (nth 3 ins1) 31) (not (equal (nth 3 ins1) 16))
+            (or (equal (nth 1 ins1) 16) (xa-be-a64-peep-gpr-dead-in-p (cdr rest) 16 8)))
+       (cons (list 'mvn-r (nth 1 ins1) (nth 3 ins1)) (cdr rest)))
+      ((or (eq op 'add-i12) (eq op 'sub-i12))
+       (let ((a12 (xa-be-a64-peep-add12-cse op ins rest nil)))
+         (if (null a12) nil (cdr a12))))
+      (t nil))))
+
 ;; Dispatch group 7 of `xa-be-a64-peep-run-r6` covering `adr-ldr-x` CSE and the single-GPR-def catch-all arm.
 (def- xa-be-a64-peep-run-r6-g7 (cfg safe-slot-min fpd-env copy-m and-m ext-m kt cmp-sig mvclr-p edge-m acc ins r1 op slot-m qslot-m fpd1)
   (case op
@@ -1856,19 +1908,22 @@
       ldr-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x
       ldr-b ldur-b ldrsb-x ldursb-x
       ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx)
-     (let* ((swr (if (eq op 'orr-bm) (xa-be-a64-peep-fold-swidth-range ins r1 (vec-ref cfg 1) (vec-ref cfg 5) copy-m) nil))
-            (csb (if (and (null swr) (eq op 'cset) (pairp r1))
+     (let* ((a12 (if (or (eq op 'add-i12) (eq op 'sub-i12)) (xa-be-a64-peep-add12-cse op ins r1 and-m) nil))
+            (swr (if (and (null a12) (eq op 'orr-bm)) (xa-be-a64-peep-fold-swidth-range ins r1 (vec-ref cfg 1) (vec-ref cfg 5) copy-m) nil))
+            (csb (if (and (null a12) (null swr) (eq op 'cset) (pairp r1))
                    (xa-be-a64-peep-fold-cset-bitop ins (car r1) (cdr r1) ext-m)
                    nil))
-            (cs-same (and (null swr) (null csb) (eq op 'csel)
+            (cs-same (and (null a12) (null swr) (null csb) (eq op 'csel)
                           (equal (nth 2 ins) (nth 3 ins)) (fx< (nth 1 ins) 29)))
-            (id-bin (and (null swr) (null csb) (not cs-same)
+            (id-bin (and (null a12) (null swr) (null csb) (not cs-same)
                          (or (eq op 'orr-r) (eq op 'and-r) (eq op 'eor-r) (eq op 'sub-r))
                          (equal (nth 2 ins) (nth 3 ins)) (fx< (nth 1 ins) 29) (fx< (nth 2 ins) 31)))
-            (retgt (if (or (not (null swr)) (not (null csb)) cs-same id-bin (eq op 'movk))
+            (retgt (if (or (not (null a12)) (not (null swr)) (not (null csb)) cs-same id-bin (eq op 'movk))
                      nil
                      (xa-be-a64-peep-try-retarget ins r1))))
        (cond
+         ((not (null a12))
+          (xa-be-a64-peep-run-r6 (cdr a12) cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt cmp-sig mvclr-p edge-m acc))
          ((not (null swr))
           (xa-be-a64-peep-run-r6 swr cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt cmp-sig mvclr-p edge-m acc))
          ((not (null csb))
@@ -1891,11 +1946,16 @@
           (let* ((d (nth 1 ins))
                  (cm1 (if (and (fx< d 31) (not (null copy-m))) (xa-be-a64-peep-al-del-copy d copy-m nil) copy-m))
                  (am0 (if (and (fx< d 31) (not (null and-m))) (xa-be-a64-peep-al-del-and d and-m nil) and-m))
-                 (am1 (if (and (eq op 'orr-r) (fx< d 31) (not (fx= d 29))
-                               (fx< (nth 2 ins) 31) (fx< (nth 3 ins) 31)
-                               (not (fx= (nth 2 ins) d)) (not (fx= (nth 3 ins) d)))
-                        (cons (cons d (list (nth 2 ins) 'orr-r (nth 3 ins))) am0)
-                        am0))
+                 (am1 (cond
+                        ((and (eq op 'orr-r) (fx< d 31) (not (fx= d 29))
+                              (fx< (nth 2 ins) 31) (fx< (nth 3 ins) 31)
+                              (not (fx= (nth 2 ins) d)) (not (fx= (nth 3 ins) d)))
+                         (cons (cons d (list (nth 2 ins) 'orr-r (nth 3 ins))) am0))
+                        ((and (or (eq op 'add-i12) (eq op 'sub-i12))
+                              (fx< d 31) (not (fx= d 29)) (fx< (nth 2 ins) 31)
+                              (not (fx= (nth 2 ins) 29)) (not (fx= (nth 2 ins) d)))
+                         (cons (cons d (list (nth 2 ins) op (nth 3 ins))) am0))
+                        (t am0)))
                  (fp-ref (or (and (case op
                                     ((add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12
                                       sub-r adds-r subs-r add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr) t)
@@ -1977,7 +2037,7 @@
           (114 ;; 'r': exact 8B-aligned rt_* .data globals
            (if (or (fx< n 8) (not (fx= (at lbl 1) 116)) (not (fx= (at lbl 2) 95)))
              nil
-             (xa-set-has lbl " rt_actor_lock rt_actor_buckets rt_arena_epoch_gen rt_cli_argc rt_cli_argv rt_cli_envp rt_conn_pend rt_cpend_next rt_const_frozen rt_cli_call_args rt_dead_thr_head rt_dead_thr_lock rt_ext_bytes_state rt_ext_bytes_reg_ptr rt_ext_bytes_default_reg rt_ffi_state_root rt_ffi_handle_next_gen rt_hs_next rt_hs_slots rt_hash_seed rt_has_sse42 rt_has_sha_ni rt_has_avx2_fma rt_jit_symtab rt_listen_fd rt_listen_port rt_mmap_tab rt_mon_fl_lock rt_mon_freelist rt_msg_slab_cnt rt_msg_slab_head rt_msg_slab_lock rt_mut_bytes_gen rt_main_stk_limit rt_media_hw_flags rt_multicore_active rt_node_id rt_nur_rsv_end rt_nur_rsv_base rt_next_local_id rt_opt_sbworker rt_perm_end rt_perm_ptr rt_proc_tab rt_peer_lock rt_perm_lock rt_pool_lock rt_proc_lock rt_pool_inited rt_pool_l0_gen rt_pool_l0_job rt_pool_l1_job rt_peer_buckets rt_pool_l0_done rt_pool_l0_lock rt_pool_l1_done rt_pool_l1_lock rt_pool_fut_head rt_pool_fut_lock rt_pool_fut_ring rt_pool_fut_tail rt_pool_nworkers rt_pool_wake_seq rt_pool_l0_scratch rt_pool_l1_helpers rt_proc_generation rt_pool_l0_inline_job rt_pool_l1_inline_job rt_remote_pend rt_rl_stdin_poison rt_shm_tab rt_sym_lock rt_semi_size rt_slab_pool rt_str_empty rt_sym_buckets rt_shm_generation rt_static_roots_end rt_static_roots_start rt_tcp_conn_cnt rt_uring_tab rt_ux_fd_lock rt_unix_fd_tab rt_user_cli_list rt_ux_fd_generation rt_val_t rt_val_empty_str rt_weak_swept rt_xf_blk_cnt rt_xf_blk_head rt_xf_blk_lock ")))
+             (xa-set-has lbl " rt_actor_lock rt_actor_buckets rt_arena_epoch_gen rt_cli_argc rt_cli_argv rt_cli_envp rt_conn_pend rt_cpend_next rt_const_frozen rt_cli_call_args rt_dead_thr_head rt_dead_thr_lock rt_ext_bytes_state rt_ext_bytes_reg_ptr rt_ext_bytes_default_reg rt_ffi_state_root rt_ffi_handle_next_gen rt_hs_next rt_hs_slots rt_hash_seed rt_has_fsgsbase rt_has_sse42 rt_has_sha_ni rt_has_avx2_fma rt_jit_symtab rt_lib_err_active rt_lib_init_errbuf rt_lib_init_owner rt_lib_init_state rt_lib_lifecycle_lock rt_lib_orphan_msgs rt_lib_pool_thr rt_lib_stopping rt_lib_tc_count rt_lib_tc_key rt_lib_thr_live rt_listen_fd rt_listen_port rt_mmap_tab rt_mon_fl_lock rt_mon_freelist rt_msg_slab_cnt rt_msg_slab_head rt_msg_slab_lock rt_mut_bytes_gen rt_main_stk_limit rt_media_hw_flags rt_multicore_active rt_node_id rt_nur_rsv_end rt_nur_rsv_base rt_next_local_id rt_opt_sbworker rt_perm_chunk_head rt_perm_end rt_perm_ptr rt_pool_stop rt_proc_tab rt_peer_lock rt_perm_lock rt_pool_lock rt_proc_lock rt_pool_inited rt_pool_l0_gen rt_pool_l0_job rt_pool_l1_job rt_peer_buckets rt_pool_l0_done rt_pool_l0_lock rt_pool_l1_done rt_pool_l1_lock rt_pool_fut_head rt_pool_fut_lock rt_pool_fut_ring rt_pool_fut_tail rt_pool_nworkers rt_pool_wake_seq rt_pool_l0_scratch rt_pool_l1_helpers rt_proc_generation rt_pool_l0_inline_job rt_pool_l1_inline_job rt_remote_pend rt_rl_stdin_poison rt_shm_tab rt_sym_lock rt_semi_size rt_slab_pool rt_str_empty rt_sym_buckets rt_shm_generation rt_static_roots_end rt_static_roots_start rt_tcp_conn_cnt rt_uring_tab rt_ux_fd_lock rt_unix_fd_tab rt_user_cli_list rt_ux_fd_generation rt_val_t rt_val_empty_str rt_weak_swept rt_xf_blk_cnt rt_xf_blk_head rt_xf_blk_lock ")))
           (else nil))))))
 
 ;; Identify known noreturn runtime error labels (reads at most `x0`, never returns to caller).
