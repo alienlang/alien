@@ -382,6 +382,55 @@
       (cat (bits g1) ":" (bits g2) ":" (bits c1) ":" (bits c2) ":" (bits k1) ":" (bits k2))
       (error "cubic reciprocal off-diagonal lanes must be +0.0"))))
 
+;; Deterministic 31-bit LCG step for the exact-bit reciprocal/minimum-image sweep.
+(def- pin-lcg ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; Uniform double in [0, 1) from the high 24 bits of an LCG state.
+(def- pin-u ((s i64)) -> f64 (f64* (f64 (fxshr s 7)) 5.960464477539063e-8))
+
+;; Chains the raw bits of every lane of a packed vector into an xxh64 accumulator.
+(def- pin-fold ((v f64-vec) (h int)) -> int
+  (let ((b (bytes-from-tvec v 0 (len v)))) (bytes-xxh64 b 0 (len b) h)))
+
+;; Sweep cell i: right-angle cells whose a/b lengths step ulp by ulp around a 1e8 bound sum (below, equal, above and
+;; both summation orders), cells whose a pivot straddles 1e-8 ulp by ulp, and general triclinic cells.
+(def- pin-cell ((i i64) (s i64)) -> (r/Result l/CrystCell str)
+  (let* ((s1 (pin-lcg s)) (s2 (pin-lcg s1)) (s3 (pin-lcg s2)) (s4 (pin-lcg s3)) (s5 (pin-lcg s4)) (s6 (pin-lcg s5))
+         (m (fx/ i 4)) (k (f64 (fx- (fxmod m 17) 8))) (j (f64 (fx- (fxmod (fx/ m 17) 9) 4)))
+         (right 1.5707963267948966) (big 33333333.333333332) (u 3.725290298461914e-9))
+    (case (fxmod i 4)
+      ((0) (l/cryst-cell (f64+ big (f64* k u)) (f64+ big (f64* j u)) big right right right))
+      ((1) (l/cryst-cell (f64+ 1e-8 (f64* (f64 (fx- (fxmod i 17) 8)) 1.6543612251060553e-24)) (f64+ 1.0 (pin-u s1)) (f64+ 2.0 (pin-u s2))
+             right (f64+ 1.0 (f64* 1.1 (pin-u s3))) right))
+      (t (l/cryst-cell (f64+ 1.0 (f64* 20.0 (pin-u s1))) (f64+ 1.0 (f64* 20.0 (pin-u s2))) (f64+ 1.0 (f64* 20.0 (pin-u s3)))
+           (f64+ 0.9 (f64* 1.4 (pin-u s4))) (f64+ 0.9 (f64* 1.4 (pin-u s5))) (f64+ 0.9 (f64* 1.4 (pin-u s6))))))))
+
+;; Minimum-image distance, or -1 on Err (never expected for the valid sweep cells).
+(def- pin-mi ((c l/CrystCell) (x f64) (y f64) (z f64)) -> f64
+  (match (l/cryst-min-image c x y z) ((r/Ok v) v) ((r/Err e) -1.0)))
+
+;; Folds one sweep cell's reciprocal lanes and four minimum-image distances (fast, tie, cold, near-image).
+(def- pin-step ((i i64) (s i64) (h int)) -> int
+  (match (pin-cell i s)
+    ((r/Err e) (bytes-xxh64 "E" 0 1 h))
+    ((r/Ok c)
+     (let* ((u1 (f64- (pin-u (pin-lcg (fx+ s 7))) 0.5)) (u2 (f64- (pin-u (pin-lcg (fx+ s 11))) 0.5))
+            (u3 (f64- (pin-u (pin-lcg (fx+ s 13))) 0.5))
+            (h1 (match (l/cryst-reciprocal c) ((r/Ok v) (pin-fold v h)) ((r/Err e) (bytes-xxh64 "R" 0 1 h))))
+            (d (f64-vec-from-list (list (pin-mi c (f64* 1.8 u1) (f64* 1.8 u2) (f64* 1.8 u3)) (pin-mi c 0.5 -0.5 u3)
+                                        (pin-mi c (f64+ 2.25 u1) (f64- u2 3.5) (f64* 9.0 u3))
+                                        (pin-mi c (f64+ 1.0 (f64* 1e-9 u1)) (f64* 1e-12 u2) -1.0)))))
+       (pin-fold d h1)))))
+
+;; Runs sweep cells [i, n), threading the LCG state and the hash.
+(def- pin-sweep ((i i64) (n i64) (s i64) (h int)) -> int
+  (if (fx>= i n) h (pin-sweep (fx+ i 1) n (pin-lcg (pin-lcg s)) (pin-step i s h))))
+
+;; Exact-bit pin: cross-mode transcript parity alone cannot see a reassociation or a moved fast-path cutoff.
+(def- review-bit-pins () -> str
+  (let ((h (pin-sweep 0 2048 20261215 0)))
+    (if (= h 3636915563249996977) (cat "BITPIN_OK " (str h)) (error (cat "cryst reciprocal/min-image bit pin drifted: " (str h))))))
+
 ;; Runs every oracle and emits the underlying values, not just a fixed success string.
 (def main () -> str
   (let ((lim (l/cryst-default-limits)))
@@ -390,7 +439,7 @@
       (more-lattice lim) "\n" (powder lim) "\n" (bands lim) "\n" (delta-comb) "\n"
       (review-neutral) "\n" (review-lp) "\n" (review-cell) "\n" (review-obtuse-triclinic) "\n"
       (review-xrd-edges lim) "\n" (review-xrd-fastpaths lim) "\n" (review-xrd-extreme-pattern lim) "\n"
-      (review-fastpath-boundaries) "\n"
+      (review-fastpath-boundaries) "\n" (review-bit-pins) "\n"
       (review-scale-trig-pins) "\n"
       (review-reduction) "\n" (review-entropy) "\n"
       (debye '((0.0001 2.3378181848160585e-10 5.8445454620401462e-15 7.7927272827201950e-11)
