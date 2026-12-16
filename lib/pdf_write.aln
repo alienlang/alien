@@ -588,29 +588,43 @@
   ;; True for start-of-frame markers (C0..CF except C4 DHT, C8 JPG and CC DAC).
   (def- sof? ((m i64)) -> bool (and (fx>= m 192) (fx<= m 207) (not (fx= m 196)) (not (fx= m 200)) (not (fx= m 204))))
 
-  ;; Walks JPEG marker segments from offset p until a SOF (or SOS/EOI) is found.
-  (def- jpeg-walk ((s str) (p i64) (adobe bool) (k i64)) -> Jpeg
-    (let ((n (len s)))
+  ;; Walks JPEG marker segments from offset p until SOS or EOI, capturing the frame header and Adobe APP14 flag.
+  (def- jpeg-walk ((s str) (p i64) (found Jpeg) (adobe bool) (k i64)) -> Jpeg
+    (let ((n (len s))
+          (no-sof (make-jpeg -1 0 0 0 nil adobe))
+          (done (if (fx>= (jpeg-w found) 0) (jpeg-with-adobe found adobe) (make-jpeg -1 0 0 0 nil adobe))))
       (cond
-        ((or (fx> k 10000) (fx>= (fx+ p 4) n)) (make-jpeg -1 0 0 0 nil adobe))
-        ((not (fx= (byte s p) 255)) (make-jpeg -1 0 0 0 nil adobe))
-        ((fx= (byte s (fx+ p 1)) 255) (jpeg-walk s (fx+ p 1) adobe (fx+ k 1)))
-        (t (let* ((m (byte s (fx+ p 1))) (seg (bytes-u16be-at s (fx+ p 2))))
+        ((fx= p n) done)
+        ((or (fx> k 10000) (fx>= (fx+ p 1) n)) no-sof)
+        ((not (fx= (byte s p) 255)) no-sof)
+        ((fx= (byte s (fx+ p 1)) 255) (jpeg-walk s (fx+ p 1) found adobe (fx+ k 1)))
+        (t (let ((m (byte s (fx+ p 1))))
              (cond
-               ((or (fx= m 216) (and (fx>= m 208) (fx<= m 215)) (fx= m 1)) (jpeg-walk s (fx+ p 2) adobe (fx+ k 1)))
-               ((or (fx= m 217) (fx= m 218)) (make-jpeg -1 0 0 0 nil adobe))
-               ((fx< seg 2) (make-jpeg -1 0 0 0 nil adobe))
-               ((sof? m) (if (or (fx< seg 8) (fx> (fx+ (fx+ p 2) seg) n) (not (fx= seg (fx+ 8 (fx* 3 (byte s (fx+ p 9)))))))
-                           (make-jpeg -1 0 0 0 nil adobe)
-                           (make-jpeg (bytes-u16be-at s (fx+ p 7)) (bytes-u16be-at s (fx+ p 5)) (byte s (fx+ p 9)) (byte s (fx+ p 4))
-                                      (fx= m 194) adobe)))
-               ((fx= m 238) (jpeg-walk s (fx+ (fx+ p 2) seg) (or adobe (and (fx>= seg 7) (fx<= (fx+ p 9) n) (string-eq-at s (fx+ p 4) "Adobe"))) (fx+ k 1)))
-               (t (jpeg-walk s (fx+ (fx+ p 2) seg) adobe (fx+ k 1)))))))))
+               ((fx= m 0) no-sof)
+               ((or (fx= m 217) (fx= m 218)) done)
+               ((or (fx= m 216) (and (fx>= m 208) (fx<= m 215)) (fx= m 1))
+                (jpeg-walk s (fx+ p 2) found adobe (fx+ k 1)))
+               ((fx> (fx+ p 4) n) no-sof)
+               (t (let* ((seg (bytes-u16be-at s (fx+ p 2)))
+                         (nxt (fx+ (fx+ p 2) seg)))
+                    (cond
+                      ((or (fx< seg 2) (fx> nxt n)) no-sof)
+                      ((sof? m)
+                       (if (or (fx>= (jpeg-w found) 0) (fx< seg 8) (not (fx= seg (fx+ 8 (fx* 3 (byte s (fx+ p 9)))))))
+                         no-sof
+                         (jpeg-walk s nxt
+                                    (make-jpeg (bytes-u16be-at s (fx+ p 7)) (bytes-u16be-at s (fx+ p 5))
+                                               (byte s (fx+ p 9)) (byte s (fx+ p 4)) (fx= m 194) adobe)
+                                    adobe (fx+ k 1))))
+                      ((fx= m 238)
+                       (let ((ad (or adobe (and (fx>= seg 7) (string-eq-at s (fx+ p 4) "Adobe")))))
+                         (jpeg-walk s nxt found ad (fx+ k 1))))
+                      (t (jpeg-walk s nxt found adobe (fx+ k 1))))))))))))
 
   ;; Parses a JPEG's frame header (SOF0, SOF1, SOF2 and the other SOFn markers) directly from its bytes.
   (def jpeg-info ((s str)) -> (r/Result Jpeg str)
     (if (or (fx< (len s) 4) (not (fx= (byte s 0) 255)) (not (fx= (byte s 1) 216))) (r/Err "pdf: not a JPEG file")
-      (let ((j (jpeg-walk s 2 nil 0)))
+      (let ((j (jpeg-walk s 2 (make-jpeg -1 0 0 0 nil nil) nil 0)))
         (cond ((fx< (jpeg-w j) 0) (r/Err "pdf: JPEG frame header not found"))
               ((or (fx< (jpeg-w j) 1) (fx< (jpeg-h j) 1)) (r/Err "pdf: invalid JPEG dimensions"))
               ((not (or (fx= (jpeg-comps j) 1) (fx= (jpeg-comps j) 3) (fx= (jpeg-comps j) 4))) (r/Err "pdf: unsupported JPEG component count"))
