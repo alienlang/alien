@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 95 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 98 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -356,7 +356,7 @@ func xavA64CspFCall(fname string, ins []any) []any {
 // Positive machine-only csp-v1 fixtures.
 // local
 func xavA64CspPosCases() []any {
-	return append(xavA64CspPosR1074Cases(), append(xavA64CspPosTag0Cases(), append(xavA64CspPosMovwCases(), append([]any{
+	return append(xavA64CspPosR1074Cases(), append(xavA64CspPosTag0Cases(), append(xavA64CspPosMovwCases(), append(xavA64CspPosTstbmSlotCases(), append([]any{
 		[]any{"a64-csp-pos-trap-user", nil, xavA64CspTDump("xfn_csp3", 5, xavA64CspFTrapu("xfn_csp3"))},
 		[]any{
 			"a64-csp-pos-trap-user-far-scrub",
@@ -798,7 +798,7 @@ func xavA64CspPosCases() []any {
 				[]any{[]any{alSym("ldur-d"), 8, 29, -32}},
 			),
 		},
-	}, xavA64PosR703Cases()))))
+	}, xavA64PosR703Cases())))))
 }
 
 // Build an AIR-bound `-v2` dump with a verified all-fixnum quote vector `xq_r703` for R703 bounds-checked load fixtures.
@@ -10328,6 +10328,353 @@ func xavA64CspNegFxCmpCases() []any {
 	}
 }
 
+// Build a counted-frame AArch64 GC-R14 dump exercising `(tst-bm 3 ...)` on stack slot `[x29-24]` followed by `mid`,
+// `br`, and a reload-plus-`add-i 8` store back into `[x29-24]` before `(bl "rt_b_cons")`.
+// local
+func xavA64GcTstbmSlotDump(fname string, pre []any, mid []any, br []any, post []any) []any {
+	return xavA64CspTDump(
+		fname,
+		2,
+		append(
+			[]any{
+				[]any{alSym("lbl"), fname},
+				[]any{alSym("stp-pre"), 29, 30, 31, -2},
+				[]any{alSym("mov-rr"), 29, 31},
+				[]any{alSym("sub-i"), 31, 31, 32},
+				[]any{alSym("movz"), 16, 2, 0},
+				[]any{alSym("stp-off"), 19, 16, 29, -2},
+			},
+			append(
+				pre,
+				append(
+					mid,
+					append(
+						br,
+						append(
+							post,
+							[]any{
+								[]any{alSym("lbl"), ".Lskip"},
+								[]any{alSym("ldur-x"), 19, 29, -16},
+								[]any{alSym("mov-rr"), 31, 29},
+								[]any{alSym("ldp-post"), 29, 30, 31, 2},
+								[]any{alSym("ret")},
+							},
+						),
+					),
+				),
+			),
+		),
+	)
+}
+
+// Positive AArch64 GC-R14 fixtures for `tst-bm rn 0 2` stack-slot `om[850]` and `cset eq/ne` `om[900+rd]`/`om[800+rd]`.
+// local
+func xavA64CspPosTstbmSlotCases() []any {
+	pre := []any{
+		[]any{alSym("stur-x"), 0, 29, -24},
+		[]any{alSym("ldur-x"), 3, 29, -24},
+		[]any{alSym("tst-bm"), 3, 0, 2},
+	}
+	use := []any{
+		[]any{alSym("ldur-x"), 17, 29, -24},
+		[]any{alSym("add-i"), 17, 17, 8},
+		[]any{alSym("stur-x"), 17, 29, -24},
+		[]any{alSym("movz"), 0, 7, 0},
+		[]any{alSym("movz"), 1, 7, 0},
+		[]any{alSym("bl"), "rt_b_cons"},
+	}
+	return []any{
+		[]any{
+			"a64-r14-pos-tstbm-cset-eq-slot-cbz",
+			nil,
+			xavA64GcTstbmSlotDump(
+				"xfn_tbm_p1",
+				pre,
+				[]any{[]any{alSym("cset"), 3, "eq"}, []any{alSym("movz"), 4, 7, 0}},
+				[]any{[]any{alSym("cbz"), 3, ".Lskip"}},
+				use,
+			),
+		},
+		[]any{
+			"a64-r14-pos-tstbm-cset-ne-slot-cbnz",
+			nil,
+			xavA64GcTstbmSlotDump(
+				"xfn_tbm_p2",
+				pre,
+				[]any{[]any{alSym("cset"), 3, "ne"}},
+				[]any{[]any{alSym("cbnz"), 3, ".Lskip"}},
+				use,
+			),
+		},
+		[]any{
+			"a64-r14-pos-tstbm-cset-eq-slot-cbnz-taken",
+			nil,
+			xavA64GcTstbmSlotDump(
+				"xfn_tbm_p3",
+				pre,
+				[]any{[]any{alSym("cset"), 3, "eq"}},
+				[]any{[]any{alSym("cbnz"), 3, ".Lfx"}, []any{alSym("b"), ".Lskip"}, []any{alSym("lbl"), ".Lfx"}},
+				use,
+			),
+		},
+		[]any{
+			"a64-r14-pos-tstbm-clob-reg-bcond-slot",
+			nil,
+			xavA64GcTstbmSlotDump(
+				"xfn_tbm_p4",
+				pre,
+				[]any{[]any{alSym("movz"), 3, 7, 0}},
+				[]any{[]any{alSym("bcond"), "ne", ".Lskip"}},
+				use,
+			),
+		},
+	}
+}
+
+// Negative AArch64 GC-R14 fixtures pinning soundness of `tst-bm` `om[850]` and `cset` `om[900+rd]`/`om[800+rd]`.
+// local
+func xavA64CspNegTstbmSlotCases() []any {
+	pre := []any{
+		[]any{alSym("stur-x"), 0, 29, -24},
+		[]any{alSym("ldur-x"), 3, 29, -24},
+		[]any{alSym("tst-bm"), 3, 0, 2},
+	}
+	use := []any{
+		[]any{alSym("ldur-x"), 17, 29, -24},
+		[]any{alSym("add-i"), 17, 17, 8},
+		[]any{alSym("stur-x"), 17, 29, -24},
+		[]any{alSym("movz"), 0, 7, 0},
+		[]any{alSym("movz"), 1, 7, 0},
+		[]any{alSym("bl"), "rt_b_cons"},
+	}
+	msg := "R1 violation: raw/uninit value live in GC-root slot [x29-24] at call rt_b_cons"
+	return []any{
+		[]any{
+			"a64-r14-neg-tstbm-wrong-mask",
+			nil,
+			xavA64GcTstbmSlotDump(
+				"xfn_tbm_n1",
+				[]any{
+					[]any{alSym("stur-x"), 0, 29, -24},
+					[]any{alSym("ldur-x"), 3, 29, -24},
+					[]any{alSym("tst-bm"), 3, 0, 1},
+				},
+				[]any{[]any{alSym("cset"), 3, "eq"}},
+				[]any{[]any{alSym("cbz"), 3, ".Lskip"}},
+				use,
+			),
+			msg,
+		},
+		[]any{
+			"a64-r14-neg-tstbm-non-alias-reg",
+			nil,
+			xavA64GcTstbmSlotDump(
+				"xfn_tbm_n2",
+				[]any{
+					[]any{alSym("stur-x"), 0, 29, -24},
+					[]any{alSym("ldur-x"), 3, 29, -24},
+					[]any{alSym("mov-rr"), 3, 1},
+					[]any{alSym("tst-bm"), 3, 0, 2},
+				},
+				[]any{[]any{alSym("cset"), 3, "eq"}},
+				[]any{[]any{alSym("cbz"), 3, ".Lskip"}},
+				use,
+			),
+			msg,
+		},
+		[]any{
+			"a64-r14-neg-tstbm-store-before-cset",
+			nil,
+			xavA64GcTstbmSlotDump(
+				"xfn_tbm_n3",
+				pre,
+				[]any{[]any{alSym("stur-x"), 1, 29, -24}, []any{alSym("cset"), 3, "eq"}},
+				[]any{[]any{alSym("cbz"), 3, ".Lskip"}},
+				use,
+			),
+			msg,
+		},
+		[]any{
+			"a64-r14-neg-tstbm-store-after-cset",
+			nil,
+			xavA64GcTstbmSlotDump(
+				"xfn_tbm_n4",
+				pre,
+				[]any{[]any{alSym("cset"), 3, "eq"}, []any{alSym("stur-x"), 1, 29, -24}},
+				[]any{[]any{alSym("cbz"), 3, ".Lskip"}},
+				use,
+			),
+			msg,
+		},
+		[]any{
+			"a64-r14-neg-tstbm-heap-store-after-cset",
+			nil,
+			xavA64GcTstbmSlotDump(
+				"xfn_tbm_n5",
+				pre,
+				[]any{[]any{alSym("cset"), 3, "eq"}, []any{alSym("stur-x"), 1, 2, 0}},
+				[]any{[]any{alSym("cbz"), 3, ".Lskip"}},
+				use,
+			),
+			msg,
+		},
+		[]any{
+			"a64-r14-neg-tstbm-reg-clob-after-cset",
+			nil,
+			xavA64GcTstbmSlotDump(
+				"xfn_tbm_n6",
+				pre,
+				[]any{[]any{alSym("cset"), 3, "eq"}, []any{alSym("movz"), 3, 1, 0}},
+				[]any{[]any{alSym("cbz"), 3, ".Lskip"}},
+				use,
+			),
+			msg,
+		},
+		[]any{
+			"a64-r14-neg-tstbm-flags-clob-before-cset",
+			nil,
+			xavA64GcTstbmSlotDump(
+				"xfn_tbm_n7",
+				pre,
+				[]any{[]any{alSym("cmp-i"), 1, 0}, []any{alSym("cset"), 3, "eq"}},
+				[]any{[]any{alSym("cbz"), 3, ".Lskip"}},
+				use,
+			),
+			msg,
+		},
+		[]any{
+			"a64-r14-neg-tstbm-adds-xzr-clob-before-cset",
+			nil,
+			xavA64GcTstbmSlotDump(
+				"xfn_tbm_n8",
+				pre,
+				[]any{[]any{alSym("adds-i"), 31, 1, 0}, []any{alSym("cset"), 3, "eq"}},
+				[]any{[]any{alSym("cbz"), 3, ".Lskip"}},
+				use,
+			),
+			msg,
+		},
+		[]any{
+			"a64-r14-neg-tstbm-second-tstbm-clears-850",
+			nil,
+			xavA64GcTstbmSlotDump(
+				"xfn_tbm_n15",
+				pre,
+				[]any{[]any{alSym("tst-bm"), 1, 0, 2}, []any{alSym("cset"), 3, "eq"}},
+				[]any{[]any{alSym("cbz"), 3, ".Lskip"}},
+				use,
+			),
+			msg,
+		},
+		[]any{
+			"a64-r14-neg-tstbm-cset-wrong-cc",
+			nil,
+			xavA64GcTstbmSlotDump(
+				"xfn_tbm_n9",
+				pre,
+				[]any{[]any{alSym("cset"), 3, "gt"}},
+				[]any{[]any{alSym("cbz"), 3, ".Lskip"}},
+				use,
+			),
+			msg,
+		},
+		[]any{
+			"a64-r14-neg-tstbm-cset-eq-wrong-pol",
+			nil,
+			xavA64GcTstbmSlotDump(
+				"xfn_tbm_n10",
+				pre,
+				[]any{[]any{alSym("cset"), 3, "eq"}},
+				[]any{[]any{alSym("cbnz"), 3, ".Lskip"}},
+				use,
+			),
+			msg,
+		},
+		[]any{
+			"a64-r14-neg-tstbm-cset-ne-wrong-pol",
+			nil,
+			xavA64GcTstbmSlotDump(
+				"xfn_tbm_n11",
+				pre,
+				[]any{[]any{alSym("cset"), 3, "ne"}},
+				[]any{[]any{alSym("cbz"), 3, ".Lskip"}},
+				use,
+			),
+			msg,
+		},
+		[]any{
+			"a64-r14-neg-tstbm-cset-eq-cmp0-inv",
+			nil,
+			xavA64GcTstbmSlotDump(
+				"xfn_tbm_n12",
+				pre,
+				[]any{[]any{alSym("cset"), 3, "eq"}, []any{alSym("cmp-i"), 3, 0}},
+				[]any{[]any{alSym("bcond"), "ne", ".Lskip"}},
+				use,
+			),
+			msg,
+		},
+		[]any{
+			"a64-r14-neg-tstbm-call-kills-cset",
+			nil,
+			xavA64CspTDump(
+				"xfn_tbm_n13",
+				2,
+				[]any{
+					[]any{alSym("lbl"), "xfn_tbm_n13"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 32},
+					[]any{alSym("movz"), 16, 2, 0},
+					[]any{alSym("stp-off"), 19, 16, 29, -2},
+					[]any{alSym("stur-x"), 23, 29, -32},
+					[]any{alSym("stur-x"), 0, 29, -24},
+					[]any{alSym("ldur-x"), 3, 29, -24},
+					[]any{alSym("tst-bm"), 3, 0, 2},
+					[]any{alSym("cset"), 23, "eq"},
+					[]any{alSym("movz"), 0, 7, 0},
+					[]any{alSym("movz"), 1, 7, 0},
+					[]any{alSym("bl"), "rt_b_cons"},
+					[]any{alSym("cbz"), 23, ".Lskip"},
+					[]any{alSym("ldur-x"), 17, 29, -24},
+					[]any{alSym("add-i"), 17, 17, 8},
+					[]any{alSym("stur-x"), 17, 29, -24},
+					[]any{alSym("movz"), 0, 7, 0},
+					[]any{alSym("movz"), 1, 7, 0},
+					[]any{alSym("bl"), "rt_b_cons"},
+					[]any{alSym("lbl"), ".Lskip"},
+					[]any{alSym("ldur-x"), 23, 29, -32},
+					[]any{alSym("ldur-x"), 19, 29, -16},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+			),
+			msg,
+		},
+		[]any{
+			"a64-r14-neg-tstbm-raw-slot-not-upgraded",
+			nil,
+			xavA64GcTstbmSlotDump(
+				"xfn_tbm_n14",
+				[]any{
+					[]any{alSym("add-i"), 3, 0, 1},
+					[]any{alSym("stur-x"), 3, 29, -24},
+					[]any{alSym("tst-bm"), 3, 0, 2},
+				},
+				[]any{[]any{alSym("cset"), 3, "eq"}},
+				[]any{[]any{alSym("cbz"), 3, ".Lskip"}},
+				[]any{
+					[]any{alSym("movz"), 0, 7, 0},
+					[]any{alSym("movz"), 1, 7, 0},
+					[]any{alSym("bl"), "rt_b_cons"},
+				},
+			),
+			msg,
+		},
+	}
+}
+
 // All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures.
 // local
 func xavA64NegCspCases() []any {
@@ -10361,7 +10708,10 @@ func xavA64NegCspCases() []any {
 															xavA64CspNegStrEqCases(),
 															append(
 																xavA64CspNegVdupQCases(),
-																append(xavA64CspNegFxCmpCases(), append(xavA64NegWrapCases(), xavA64NegX27PinCases())),
+																append(
+																	xavA64CspNegFxCmpCases(),
+																	append(xavA64CspNegTstbmSlotCases(), append(xavA64NegWrapCases(), xavA64NegX27PinCases())),
+																),
 															),
 														),
 													),

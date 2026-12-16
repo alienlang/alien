@@ -5073,8 +5073,7 @@ private fun xavA64GcStepStkStore(ins: List<Any?>, st: List<Any?>, base: Long, lo
     }
 }
 
-// Invalidate ALL stack-slot copy aliases (`om[512..542]`) on any non-FP-tracked memory store (defense-in-depth).
-// Invalidate all stack-slot copy aliases (`om[512+r]`) and slot tag-tests (`om[800+r]`, `om[850]`).
+// Invalidate all stack-slot copy aliases (`om[512+r]`) and slot tag-tests (`om[800+r]`, `om[850]`, `om[900+r]`).
 private fun xavA64GcOrrmKillAllStk(ks: List<Any?>, om: XaiIntIntMap): XaiIntIntMap {
     if (ks == null) {
         return om
@@ -5082,19 +5081,21 @@ private fun xavA64GcOrrmKillAllStk(ks: List<Any?>, om: XaiIntIntMap): XaiIntIntM
         val k = ks.first
         return xavA64GcOrrmKillAllStk(
             ks.second,
-            if ((k >= 512L && k < 543L) || (k >= 800L && k < 831L) || k == 850L) (om - k) else om
+            if ((k >= 512L && k < 543L) || (k >= 800L && k < 831L) || k == 850L || (k >= 900L && k < 931L)) (om - k) else om
         )
     }
 }
 
-// Invalidate any stack-slot copy alias (`om[512+r]`) or slot tag-test (`om[800+r]`, `om[850]`) overlapping `[lo, hi)`.
+// Invalidate any stack-slot copy alias (`om[512+r]`) or slot tag-test (`om[800+r]`, `om[850]`, `om[900+r]`) overlapping `[lo, hi)`.
 private fun xavA64GcOrrmKillStk(ks: List<Any?>, om: XaiIntIntMap, lo: Long, hi: Long): XaiIntIntMap {
     if (ks == null) {
         return om
     } else {
         val k = ks.first
         val w = om[k]
-        val hit = (((k >= 512L && k < 543L) || (k >= 800L && k < 831L) || k == 850L) && w < hi && (w + 8L) > lo)
+        val hit = (((k >= 512L && k < 543L) || (k >= 800L && k < 831L) || k == 850L || (k >= 900L && k < 931L)) &&
+            w < hi &&
+            (w + 8L) > lo)
         return xavA64GcOrrmKillStk(ks.second, if (hit != null) (om - k) else om, lo, hi)
     }
 }
@@ -5463,7 +5464,7 @@ private fun xavA64GcStepGprAlu(ins: List<Any?>, st0: List<Any?>): List<Any?> {
                         0L,
                         -2L,
                         pfix,
-                        om
+                        (om - 850L)
                     )
                 } else {
                     return st0
@@ -5994,7 +5995,7 @@ private fun xavA64GcStepInst(ins: List<Any?>, st: List<Any?>, metaNgc: Long, sn:
                 0L,
                 -2L,
                 pf,
-                om
+                xavA64GcOrrmKillAllStk(mapKeys(om), om)
             ), "")
         }
         (op == "mov-rr" && xavI1(ins) == 31L && xavI2(ins) == 29L) -> {
@@ -6124,7 +6125,7 @@ private fun xavA64GcStepInst(ins: List<Any?>, st: List<Any?>, metaNgc: Long, sn:
         (op == "tst-bm" && fixnump(xavI1(ins)) != null && xavI2(ins) == 0L && xavI3(ins) == 2L) -> {
             val rn = xavI1(ins)
             val fm = if (rn >= 0L && rn < 31L) xavBit(rn) or om.getOrDefault(rn, 0L) else 0L
-            val om1 = (((om - 131L) - 640L) - 850L)
+            val om1 = xavA64GcTstbmSlotOm(((om - 131L) - 640L), rn)
             return Triple(true, xavA64GcMk(
                 st0[0],
                 st0[1],
@@ -6648,7 +6649,9 @@ private fun xavA64GcWl(wl: List<Any?>, inM: Map<Any?, Any?>, bmap: List<Any?>, i
                             true
                         ),
                         top,
-                        eqP
+                        eqP,
+                        xavI1(lastIns),
+                        true
                     )
                     val stF = xavA64GcBcondSlotPfix(
                         xavA64GcFxvBcond(
@@ -6679,7 +6682,9 @@ private fun xavA64GcWl(wl: List<Any?>, inM: Map<Any?, Any?>, bmap: List<Any?>, i
                             null
                         ),
                         top,
-                        neP
+                        neP,
+                        xavI1(lastIns),
+                        null
                     )
                     val (w1, m1) = if (ti >= 0L) xavA64GcPush(ti, stT, rest, inM) else Pair(rest, inM)
                     val (w2, m2) = if ((bi + 1L) < bmap.size) xavA64GcPush(bi + 1L, stF, w1, m1) else Pair(w1, m1)
