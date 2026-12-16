@@ -137,12 +137,20 @@
        (match (ar/acoust-music-snapshots x y2 (vec l0) lim)
          ((r/Err _) nil)
          ((r/Ok s2) (and (f64= (f64-vec-ref s1 0) 1.0e28) (f64= (f64-vec-ref s2 0) 1.0e28))))))))
-;; Verify exact quarter-wave pole invariance across densities, near-integer RIR peak accuracy, O(1) duct re-entry, and MUSIC snapshot scaling.
+;; Verifies mixed lossless+horn+Helmholtz cascade resumes slow path at failing index and re-enters fast path cleanly.
+(def- duct-mixed-cascade-ok? ((lim room/AcoustLimits)) -> bool
+  (let* ((c0 (ok (duct/acoust-cylinder 0.3 0.01 0.0)))
+         (hn (ok (duct/acoust-horn 'cone 0.5 0.01 0.02)))
+         (hm (ok (duct/acoust-helmholtz-branch 0.03125 0.0078125 0.25 0.0)))
+         (tr (ok (duct/acoust-duct-tmm (vec c0 hn c0 c0 hm c0) 215.0 1.2 343.0 lim)))
+         (vals (ok (duct/acoust-transfer-values tr))))
+    (and (finite-lanes? vals 0) (f64> (f64-vec-ref vals 8) 0.0))))
+;; Verify exact quarter-wave pole invariance across densities, near-integer RIR peak accuracy, O(1) duct re-entry, mixed cascades, and MUSIC scaling.
 (def- audit-regressions? ((lim room/AcoustLimits)) -> bool
   (and (qwave-pole-ok? 1.0 lim) (qwave-pole-ok? 1.2 lim) (qwave-pole-ok? 1.21 lim)
        (qwave-pole-ok? 1.225 lim) (qwave-pole-ok? 0.9 lim)
        (near-int-rir-ok? 7.999999999999998 8 lim) (near-int-rir-ok? 99.99999999999999 100 lim)
-       (duct-slow-reenter-ok? lim) (music-snapshot-scale-ok? lim)))
+       (duct-slow-reenter-ok? lim) (duct-mixed-cascade-ok? lim) (music-snapshot-scale-ok? lim)))
 ;; The marker is emitted only after all checks have succeeded under the current heap configuration.
 (def main () -> str
   (let ((lim (room/acoust-default-limits))
