@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 182 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 188 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1653,6 +1653,39 @@ function xaBeA64BuildXlocs(vregs, i, n, locs, fr, acc) {
   }
 }
 
+/** True when block instruction vector `insts` contains any op (`l.cas`/`l.xchg`/`l.xadd`/`l.icache.flush`) that shifts SP. */
+// local
+function xaBeA64BlkHasAtomicP(insts, i, n) {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const op = xaBeA64OpStr(xaAirInstOp(xaAirVInstAt(insts, i)));
+    if ((al_equal(op, "l.cas") ||
+      al_equal(op, "l.xchg") ||
+      al_equal(op, "l.xadd") ||
+      al_equal(op, "l.icache.flush"))) {
+      return true;
+    } else {
+      return xaBeA64BlkHasAtomicP(insts, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/** True when any block in `blks` contains an op (`l.cas`/`l.xchg`/`l.xadd`/`l.icache.flush`) that shifts SP in body code. */
+// local
+function xaBeA64FnHasAtomicP(blks, i, n) {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const insts = xaAirBlkInsts(xaAirVBlkAt(blks, i));
+    if (al_truthy(xaBeA64BlkHasAtomicP(insts, 0n, xaAirVNinsts(insts)))) {
+      return true;
+    } else {
+      return xaBeA64FnHasAtomicP(blks, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
 /** Compute the complete 16B-aligned AArch64 stack frame layout using a precomputed `(max-stage has-call has-sw has-fp)` scan. */
 function xaBeA64BuildFrameWithScan(airFn, mfn, raRes, vrepM, fscan, forceFrameP) {
   const blks = xaAirFnBlocks(airFn);
@@ -1806,7 +1839,13 @@ function xaBeA64BuildFrameWithScan(airFn, mfn, raRes, vrepM, fscan, forceFrameP)
                   al_bool((!al_truthy(hasAlloca))) &&
                   (
                     al_bool((profFid === null)) &&
-                    (al_bool((t2Out === 0n)) && (al_bool((totalBelow > 256n)) && al_bool((totalBelow <= 4080n))))
+                    (
+                      al_bool((t2Out === 0n)) &&
+                      (
+                        al_bool((totalBelow > 256n)) &&
+                        (al_bool((totalBelow <= 4080n)) && al_bool((!(al_truthy(xaBeA64FnHasAtomicP(blks, 0n, nb))))))
+                      )
+                    )
                   )
                 )
               )
@@ -1904,9 +1943,17 @@ function xaBeA64ResolveLocTyped(loc, simdP, fr) {
     } else if (al_eq(tag, sym("scratch-slot"))) {
       return xaBeA64MemXloc(xaBeA64FrTmp0(fr), fr);
     } else if (al_eq(tag, sym("fp-tmp"))) {
-      return cons(sym("mem-16tmp"), xaBeA64FrTmp0(fr));
+      if (al_truthy(xaBeA64FrHasSimd(fr))) {
+        return cons(sym("mem-16tmp"), xaBeA64FrTmp0(fr));
+      } else {
+        return xaBeA64MemXloc(xaBeA64FrTmp0(fr), fr);
+      }
     } else if (al_eq(tag, sym("fp-tmp2"))) {
-      return cons(sym("mem-16tmp"), xaBeA64FrTmp1(fr));
+      if (al_truthy(xaBeA64FrHasSimd(fr))) {
+        return cons(sym("mem-16tmp"), xaBeA64FrTmp1(fr));
+      } else {
+        return xaBeA64MemXloc(xaBeA64FrTmp1(fr), fr);
+      }
     } else if (al_eq(tag, sym("simd-tmp"))) {
       return cons(sym("mem-simd"), xaBeA64FrTmp0(fr));
     } else if (al_eq(tag, sym("simd-tmp2"))) {
@@ -2233,16 +2280,63 @@ function xaBeA64ResolveParcopyFast(pairs) {
   }
 }
 
-/** Lower a cycle-free RA parallel-copy move list into AArch64 instructions. */
-function xaBeA64EmitParcopyMovs(movs, fr, st) {
+/** True when RA location `loc` is an FP parcopy scratch marker (`fp-tmp` or `fp-tmp2`). */
+// local
+function xaBeA64FpTmpLocP(loc) {
+  return (pairp(loc) && (al_eq(head(loc), sym("fp-tmp")) || al_eq(head(loc), sym("fp-tmp2"))));
+}
+
+/** True when any move in `movs` pairs a GPR with `fp-tmp`/`fp-tmp2` (mixed GPR/FP cycle that must use memory temps). */
+// local
+function xaBeA64MovsGprFptmpP(movs) {
+  if ((movs === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const m = head(movs);
+    const d = nth(1n, m);
+    const s = nth(2n, m);
+    return al_or(
+      (al_truthy(xaBeA64FpTmpLocP(d)) ? (stringp(s) && al_bool((xaBeA64GprId(s) >= 0n))) : null),
+      () => (al_truthy(xaBeA64FpTmpLocP(s)) ? (stringp(d) && al_bool((xaBeA64GprId(d) >= 0n))) : null)
+    );
+  })())) {
+    return true;
+  } else {
+    return xaBeA64MovsGprFptmpP(tail(movs));
+  }
+}
+
+/**
+ * Resolve one parcopy endpoint; when `reg-fp-p`, lower `fp-tmp`/`fp-tmp2` to reserved scratch FPRs `d31`/`d30`
+ * so FPR cycles and scalar FP slot swaps preserve full 128-bit lanes and 64-bit scalar A-CSP tokens without `stur-q`/`ldur-q`.
+ */
+// local
+function xaBeA64ResolveParcopyLoc(loc, regFpP, fr) {
+  if ((al_truthy(regFpP) && pairp(loc) && al_eq(head(loc), sym("fp-tmp")))) {
+    return cons(sym("fpr"), 31n);
+  } else if ((al_truthy(regFpP) && pairp(loc) && al_eq(head(loc), sym("fp-tmp2")))) {
+    return cons(sym("fpr"), 30n);
+  } else {
+    return xaBeA64ResolveLoc(loc, fr);
+  }
+}
+
+/** Tail loop lowering resolved parcopy `movs` with `reg-fp-p` controlling `d31`/`d30` vs memory temps. */
+// local
+function xaBeA64EmitParcopyMovsLoop(movs, regFpP, fr, st) {
   if ((movs === null)) {
     return st;
   } else {
     const m = head(movs);
-    const dloc = xaBeA64ResolveLoc(nth(1n, m), fr);
-    const sloc = xaBeA64ResolveLoc(nth(2n, m), fr);
-    return xaBeA64EmitParcopyMovs(tail(movs), fr, xaBeA64MovXloc(dloc, sloc, fr, st));
+    const dloc = xaBeA64ResolveParcopyLoc(nth(1n, m), regFpP, fr);
+    const sloc = xaBeA64ResolveParcopyLoc(nth(2n, m), regFpP, fr);
+    return xaBeA64EmitParcopyMovsLoop(tail(movs), regFpP, fr, xaBeA64MovXloc(dloc, sloc, fr, st));
   }
+}
+
+/** Lower a cycle-free RA parallel-copy move list into AArch64 instructions. */
+function xaBeA64EmitParcopyMovs(movs, fr, st) {
+  return xaBeA64EmitParcopyMovsLoop(movs, al_bool((!al_truthy(xaBeA64MovsGprFptmpP(movs)))), fr, st);
 }
 
 /** Emit an 8B-aligned immutable f64 heap box (header 4312 + bits) in `.data` and load its tag-5 pointer. */

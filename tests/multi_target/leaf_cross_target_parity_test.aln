@@ -48,6 +48,32 @@
          "    a0))\n"
          "(export-c \"" csym "\" " nm " " cparams " -> u64)\n")))
 
+;; Generate K linear bindings `(t_i (u64+ prev c_i))` keeping all K values live across a caller-stack division.
+(def- gen-div-binds ((i i64) (k i64) (prev str) (acc str)) -> str
+  (if (fx>= i k)
+    acc
+    (let ((nm (cat "t" (str i)))
+          (c (str (fx+ (fxmod (fx+ (fx* i 13) 3) 4000) 1))))
+      (gen-div-binds (fx+ i 1) k nm (cat acc " (" nm " (u64+ " prev " " c "))")))))
+
+;; Fold t_{k-1}..t_0 via xor in reverse order so all K bindings stay live through the deep frame.
+(def- gen-div-fold ((i i64) (prev str) (acc str)) -> str
+  (if (fx< i 0)
+    acc
+    (let ((nm (cat "u" (str i))))
+      (gen-div-fold (fx- i 1) nm (cat acc " (" nm " (u64-xor " prev " t" (str i) "))")))))
+
+;; Emit a deep SP-relative frame export whose caller-stack dividend is spilled across a W2 nonzero-guarded u64-div.
+(def- gen-deep-spdiv-fn ((nm str) (csym str) (k i64)) -> str
+  (let* ((binds (gen-div-binds 0 k "r" ""))
+         (fbinds (gen-div-fold (fx- k 1) (cat "t" (str (fx- k 1))) "")))
+    (cat "(def " nm " ((a0 int) (a1 int) (a2 int) (a3 int) (a4 int) (a5 int) (a6 int) (a7 int) (d int) (num int)) -> int\n"
+         "  (if (= d 0) 0\n"
+         "    (let* ((r (u64+ (u64+ (u64+ a0 a1) (u64+ a2 a3)) (u64+ (u64+ a4 a5) (u64+ a6 a7))))" binds fbinds ")\n"
+         "      (u64+ u0 (u64-div num d)))))\n"
+         "(export-c \"" csym "\" " nm " ((a0 u64) (a1 u64) (a2 u64) (a3 u64) (a4 u64) (a5 u64) (a6 u64) (a7 u64) (d u64) (num u64)) -> u64)\n")))
+
+;; Build the multi-target parity fixture source covering all leaf parity exports.
 (def- fixture-src () -> str
   (cat
     ;; Fix 1: Tier-1 and Tier-2 f64 constants (+0.0 -> pxor on x86-64, v-movi0 on AArch64;
@@ -70,6 +96,7 @@
     (gen-deep-fn "par-deep-t2-1k" "par_deep_t2_1k" 136 t nil)
     (gen-deep-fn "par-deep-stk-t2" "par_deep_stk_t2" 56 t t)
     (gen-deep-fn "par-deep-t1-over" "par_deep_t1_over" 530 nil nil)
+    (gen-deep-spdiv-fn "par-deep-spdiv-t1" "par_deep_spdiv_t1" 65)
     ;; Fix 3: Win64 and AArch64 entry-parcopy private FPR spill/reload (7 live f64 params, 9 total params).
     "(def par-fpr-spill-t1 ((s int) (a1 f64) (a2 int) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64) (a8 f64)) -> f64\n"
     "  (let* ((x (f64+ (f64+ a4 a5) (f64+ a6 a7)))\n"
@@ -99,6 +126,14 @@
     "  uint64_t acc = r;\n"
     "  for (int i = k - 1; i >= 0; i--) acc = (acc + ts[i]) ^ (acc >> 5);\n"
     "  return acc;\n"
+    "}\n"
+    "static uint64_t ref_deep_spdiv(uint64_t r, int k, uint64_t d, uint64_t num) {\n"
+    "  if (d == 0) return 0;\n"
+    "  uint64_t ts[80], p = r;\n"
+    "  for (int i = 0; i < k; i++) { p = p + (uint64_t)(((i * 13 + 3) % 4000) + 1); ts[i] = p; }\n"
+    "  uint64_t acc = ts[k - 1];\n"
+    "  for (int i = k - 1; i >= 0; i--) acc ^= ts[i];\n"
+    "  return acc + (num / d);\n"
     "}\n"
     "static double ref_c0_t1(double a) { return a > 0.0 ? a + 1.0 : a - (-2.5); }\n"
     "static double ref_c0_t2(int64_t s, double a) {\n"
@@ -135,6 +170,8 @@
     "  FAST_U(par_deep_stk_t2(3, 1,2,3,4,5,6,7,8,9), ref_deep(49, 56));\n"
     "  SLOW_U(par_deep_stk_t2(ovf, 1,2,3,4,5,6,7,8,9), ref_deep(45ULL + (uint64_t)ovf + 1ULL, 56));\n"
     "  CHECK_U(par_deep_t1_over(5, 7, 11), ref_deep(23, 530));\n"
+    "  FAST_U(par_deep_spdiv_t1(1,2,3,4,5,6,7,8, 7, 1000), ref_deep_spdiv(36, 65, 7, 1000));\n"
+    "  FAST_U(par_deep_spdiv_t1(1,2,3,4,5,6,7,8, 0, 1000), 0);\n"
     "  FAST_D(par_fpr_spill_t1(1, 1.5, 9, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0), ref_fpr_t1(1, 1.5, 9, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0));\n"
     "  FAST_D(par_fpr_spill_t1(-2, 1.5, 9, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0), ref_fpr_t1(-2, 1.5, 9, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0));\n"
     "  FAST_D(par_fpr_spill_t2(4, 1.5, 9, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0), ref_fpr_t2(4, 1.5, 9, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0));\n"
@@ -154,6 +191,7 @@
     "uint64_t par_deep_t2_1k(int64_t, uint64_t, uint64_t, uint64_t);\n"
     "uint64_t par_deep_stk_t2(int64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);\n"
     "uint64_t par_deep_t1_over(uint64_t, uint64_t, uint64_t);\n"
+    "uint64_t par_deep_spdiv_t1(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);\n"
     "double par_fpr_spill_t1(int64_t, double, int64_t, double, double, double, double, double, double);\n"
     "double par_fpr_spill_t2(int64_t, double, int64_t, double, double, double, double, double, double);\n"))
 
@@ -212,7 +250,7 @@
     (cat "par_f64_zero_t1=1,par_f64_zero_t2=2,"
          "par_f64_c0_t1=" (if a64 "1" "0") ",par_f64_c0_t2=" (if a64 "2" "0") ","
          "par_deep_t1=1,par_deep_t2_mid=2,par_deep_t2_1k=" (if w64 "0" "2") ","
-         "par_deep_stk_t2=2,par_deep_t1_over=0,"
+         "par_deep_stk_t2=2,par_deep_t1_over=0,par_deep_spdiv_t1=1,"
          "par_fpr_spill_t1=1,par_fpr_spill_t2=2")))
 
 (def- run-qualify ((st (pair i64 i64)) (src str) (target str)) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -229,12 +267,174 @@
       (let* ((d1 (at (sh/exec-cmd (list od "-d" "--disassemble-symbols=xa_lf_fast_par_f64_c0_t1" a64-obj) "") 1))
              (d2 (at (sh/exec-cmd (list od "-d" "--disassemble-symbols=xa_lf_fast_par_deep_t2_mid" a64-obj) "") 1))
              (d3 (at (sh/exec-cmd (list od "-d" "--disassemble-symbols=xa_lf_fast_par_deep_t2_1k" a64-obj) "") 1))
+             (d4 (at (sh/exec-cmd (list od "-d" "--disassemble-symbols=xa_lf_fast_par_deep_spdiv_t1" a64-obj) "") 1))
              (st1 (check st (and (s/contains d1 "movi") (s/contains d1 "fmov"))
                     "aarch64-linux: par_f64_c0_t1 fast body uses movi (v-movi0) and fmov (fmov-di)" d1))
              (st2 (check st1 (and (s/contains d2 "sub\tsp, sp,") (s/contains d2 "[sp"))
-                    "aarch64-linux: par_deep_t2_mid fast body uses SP-relative scaled spills" d2)))
-        (check st2 (and (s/contains d3 "sub\tsp, sp,") (s/contains d3 "[sp"))
-          "aarch64-linux: par_deep_t2_1k fast body uses SP-relative scaled spills" d3)))))
+                    "aarch64-linux: par_deep_t2_mid fast body uses SP-relative scaled spills" d2))
+             (st3 (check st2 (and (s/contains d3 "sub\tsp, sp,") (s/contains d3 "[sp"))
+                    "aarch64-linux: par_deep_t2_1k fast body uses SP-relative scaled spills" d3)))
+        (check st3 (and (s/contains d4 "sub\tsp, sp,") (s/contains d4 "[sp") (s/contains d4 "udiv"))
+          "aarch64-linux: par_deep_spdiv_t1 fast body uses SP-relative spills and udiv" d4)))))
+
+;; Call one compiler predicate via `--call` and check its trimmed stdout against `want`.
+(def- check-call ((st (pair i64 i64)) (name str) (fn-nm str) (args str) (want str)) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((r (sh/exec-cmd (list "build/alien-compiler" "--call" fn-nm "--args" args) ""))
+         (got (s/trim (at r 1))))
+    (check st (and (fx= (at r 0) 0) (equal got want)) name
+      (cat "rc=" (str (at r 0)) " got=" got " want=" want " err=" (at r 2)))))
+
+;; Call one compiler predicate via `--call` and check whether its trimmed stdout contains `sub` (and omits `forb`).
+(def- check-call-sub ((st (pair i64 i64)) (name str) (fn-nm str) (args str) (sub str) (forb str)) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((r (sh/exec-cmd (list "build/alien-compiler" "--call" fn-nm "--args" args) ""))
+         (got (s/trim (at r 1)))
+         (ok (and (fx= (at r 0) 0) (s/contains got sub) (or (equal forb "") (not (s/contains got forb))))))
+    (check st ok name
+      (cat "rc=" (str (at r 0)) " got=" got " want-sub=" sub " forb=" forb " err=" (at r 2)))))
+
+;; Build `--args` for `xa-be-a64-build-frame-with-scan` with one instruction opcode `op` and a 41-slot raw frame.
+(def- mk-atomic-frame-args ((op str)) -> str
+  (cat "((air-fn \"f\" nil nil nil nil #(#(blk \"b0\" nil nil #(#(inst nil \"" op "\" nil nil nil)) nil)) nil nil nil nil nil) "
+       "#(mfn \"f\" #(#(0 \"v0\" \"i64\")) #()) "
+       "#(ra-res nil nil nil #((raw-slot 40)) nil 0 nil nil nil 0 0 nil nil nil nil #(ivinfo nil nil nil) nil) "
+       "nil (0 nil nil nil) t)"))
+
+;; Pin SP-relative tmp0..tmp2 routing, atomic RMW sp-rel-p exclusion, and ra-s > 256 re-verification.
+(def- run-sprel-isel-unit-checks ((st (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((fr "#(a64-frame nil nil 0 0 0 0 nil nil nil nil nil -464 -480 -496 -512 512 nil nil nil nil 0 0 nil nil #((mem-sp -304 . 208) (mem-sp -312 . 200)) nil 0 t)")
+         (st (check-call-sub st "sprel: emit-divrem routes tmp0/tmp1 via SP"
+               "xa-be-a64-emit-divrem"
+               (cat "(\"l.urem\" \"i32\" (mem-sp -304 . 208) (imm-i 10) (imm-i 3) ((\"nz\" . t)) nil nil " fr " nil (nil 0 nil))")
+               "(str-x 11 31 48)" "(sub-i 17 29"))
+         (st (check-call-sub st "sprel: emit-addr-add routes tmp2 via SP"
+               "xa-be-a64-emit-addr-add"
+               (cat "(17 (imm-i 1) (sym \"x\") nil nil " fr " nil (nil 0 nil))")
+               "(str-x 11 31 16)" "(sub-i 17 29"))
+         (st (check-call-sub st "sprel: emit-store b1 routes tmp1 via SP"
+               "xa-be-a64-emit-store"
+               (cat "(((imm-type \"b1\") (imm-i 100) (imm-i 5000) (imm-i 1)) nil nil nil " fr " nil (nil 0 nil))")
+               "(str-x 11 31 32)" "(sub-i 17 29"))
+         (st (check-call-sub st "sprel: emit-store i64 routes tmp1 via SP"
+               "xa-be-a64-emit-store"
+               (cat "(((imm-type \"i64\") (imm-i 100) (imm-i 40000) (imm-i 7)) nil nil nil " fr " nil (nil 0 nil))")
+               "(str-x 11 31 32)" "(sub-i 17 29"))
+         (st (check-call-sub st "sprel: emit-idx-addr routes tmp1 via SP"
+               "xa-be-a64-emit-idx-addr"
+               (cat "(16 (imm-i 1) (imm-i 2) (imm-i 3) (imm-i 0) nil nil " fr " nil (nil 0 nil))")
+               "(str-x 11 31 32)" "(sub-i 17 29"))
+         (st (check-call-sub st "sprel: emit-mul-ovf-core routes tmp0 via SP"
+               "xa-be-a64-emit-mul-ovf-core"
+               (cat "((mem-sp -304 . 208) nil nil -1 -1 (imm-i 3) (imm-i 5) -1 -1 nil nil " fr " nil (nil 0 nil))")
+               "(str-x 11 31 48)" "(sub-i 17 29"))
+         (st (check-call-sub st "sprel: build-frame enables sp-rel-p for non-atomic deep frame"
+               "xa-be-a64-build-frame-with-scan" (mk-atomic-frame-args "l.add") "(mem-sp -336 . 64)" "(mem . -336)"))
+         (st (check-call-sub st "sprel: build-frame excludes l.cas from sp-rel-p"
+               "xa-be-a64-build-frame-with-scan" (mk-atomic-frame-args "l.cas") "(mem . -336)" "mem-sp"))
+         (st (check-call-sub st "sprel: build-frame excludes l.xchg from sp-rel-p"
+               "xa-be-a64-build-frame-with-scan" (mk-atomic-frame-args "l.xchg") "(mem . -336)" "mem-sp"))
+         (st (check-call-sub st "sprel: build-frame excludes l.xadd from sp-rel-p"
+               "xa-be-a64-build-frame-with-scan" (mk-atomic-frame-args "l.xadd") "(mem . -336)" "mem-sp"))
+         (st (check-call-sub st "sprel: build-frame excludes l.icache.flush from sp-rel-p"
+               "xa-be-a64-build-frame-with-scan" (mk-atomic-frame-args "l.icache.flush") "(mem . -336)" "mem-sp")))
+    (check-call st "mir: a64 u-assemble re-verifies body1 when ra-s > 256 and n <= 256"
+      "xa-be-a64-leaf-u-assemble"
+      "(\"f\" nil #(((lbl \"L0\") (ldur-d 8 29 -16) (b \".Lleaf_bail_f\") (ret)) 2 nil 16 16 nil t 512 nil nil) nil nil)"
+      "nil")))
+
+;; Pin MIR verifier soundness (simm9 bounds, fp/sp clobber, callee-saved FPR, SP stur-x) and SP-rel div binding.
+(def- run-mir-unit-checks ((st (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((st (check-call st "mir: a64 pre-ins rejects ldur-x off < -256"
+               "xa-be-a64-leaf-pre-ins-ex-p" "((ldur-x 0 29 -304) -4080 -8)" "nil"))
+         (st (check-call st "mir: a64 pre-ins rejects ldur-x into x29"
+               "xa-be-a64-leaf-pre-ins-ex-p" "((ldur-x 29 29 -16) -4080 -8)" "nil"))
+         (st (check-call st "mir: a64 pre-ins rejects ldur-x into sp"
+               "xa-be-a64-leaf-pre-ins-ex-p" "((ldur-x 31 29 -16) -4080 -8)" "nil"))
+         (st (check-call st "mir: a64 pre-ins rejects stur-x from x29"
+               "xa-be-a64-leaf-pre-ins-ex-p" "((stur-x 29 29 -16) -4080 -8)" "nil"))
+         (st (check-call st "mir: a64 prefix rejects ldur-x off < -256"
+               "xa-be-leaf-prefix-ok-ex2-p" "(#((lbl \"L0\") (ldur-x 0 29 -304) (b \"B\") (ret)) \"aarch64\" \"B\" nil -4080 -8 nil t)" "nil"))
+         (st (check-call st "mir: a64 prefix rejects callee-saved ldur-d d8"
+               "xa-be-leaf-prefix-ok-ex2-p" "(#((lbl \"L0\") (ldur-d 8 29 -16) (ret)) \"aarch64\" \"B\" nil -4080 -8 nil t)" "nil"))
+         (st (check-call st "mir: a64 prefix rejects stur-d off < -256"
+               "xa-be-leaf-prefix-ok-ex2-p" "(#((lbl \"L0\") (stur-d 0 29 -304) (b \"B\") (ret)) \"aarch64\" \"B\" nil -4080 -8 nil t)" "nil"))
+         (st (check-call st "mir: a64 entry-fpr rejects stur-d off < -256"
+               "xa-be-leaf-entry-fpr-copy-p" "((stur-d 0 29 -304) \"aarch64\" nil -4080 -8)" "nil"))
+         (st (check-call st "mir: win64 prefix rejects callee-saved movsd xmm6"
+               "xa-be-leaf-prefix-ok-ex2-p" "(#((0 \"L0\") (95 6 5 -16) (21)) \"x86-64\" \"B\" nil -256 -8 t t)" "nil"))
+         (st (check-call st "mir: win64 prefix rejects callee-saved movsd store xmm6"
+               "xa-be-leaf-prefix-ok-ex2-p" "(#((0 \"L0\") (96 5 -16 6) (21)) \"x86-64\" \"B\" nil -256 -8 t t)" "nil"))
+         (st (check-call st "mir: a64 slot-written catches SP stur-x"
+               "xa-be-a64-leaf-slot-written-s-p" "((stur-x 0 31 0) -304 512)" "t"))
+         (st (check-call st "mir: a64 slot-written catches non-numeric x29 stur-x"
+               "xa-be-a64-leaf-slot-written-s-p" "((stur-x 0 29 nil) -16 0)" "t"))
+         (st (check-call st "mir: a64 slot-written fails closed on non-frame stur-x"
+               "xa-be-a64-leaf-slot-written-s-p" "((stur-x 0 1 0) -16 0)" "t"))
+         (st (check-call st "mir: a64 slot-written fails closed on str-rx"
+               "xa-be-a64-leaf-slot-written-s-p" "((str-rx 0 9 10 0) -16 0)" "t"))
+         (st (check-call st "mir: a64 slot-written fails closed on str-rw"
+               "xa-be-a64-leaf-slot-written-s-p" "((str-rw 0 9 10 0) -16 0)" "t"))
+         (st (check-call st "mir: a64 slot-written fails closed on str-q"
+               "xa-be-a64-leaf-slot-written-s-p" "((str-q 0 29 -32) -16 0)" "t"))
+         (st (check-call st "mir: a64 slot-written allows disjoint SP str-x"
+               "xa-be-a64-leaf-slot-written-s-p" "((str-x 0 31 216) -304 512)" "nil"))
+         (st (check-call st "mir: promo-step keeps a64 v-movi0"
+               "xa-be-leaf-promo-step" "((v-movi0 0) \"aarch64\" 16)" "keep"))
+         (st (check-call st "mir: promo-step keeps a64 fmov-di"
+               "xa-be-leaf-promo-step" "((fmov-di 0 112) \"aarch64\" 16)" "keep"))
+         (st (check-call st "mir: op-tag-loc maps mem-sp to mem offset"
+               "xa-be-leaf-op-tag-loc" "((var \"d\") (mem-sp -304 . 208))" "(mem . -304)"))
+         (st (check-call st "mir: a64 div-ok accepts x29 ldur-x spilled divisor"
+               "xa-be-a64-leaf-div-ok-s-p"
+               "(((lbl \"L0\") (cbz 2 \"B\") (stur-x 2 29 -16) (ldur-x 16 29 -16) (udiv 0 1 16 (xa-div \"v0\" (gpr . 1) (mem . -16))) (ret)) ((\"v0\" w2 . nil)) nil 0)"
+               "t"))
+         (st (check-call st "mir: a64 div-ok accepts SP-rel spilled divisor"
+               "xa-be-a64-leaf-div-ok-s-p"
+               "(((lbl \"L0\") (cbz 2 \"B\") (str-x 2 31 208) (ldr-x 16 31 208) (udiv 0 1 16 (xa-div \"v0\" (gpr . 1) (mem . -304))) (ret)) ((\"v0\" w2 . nil)) nil 512)"
+               "t"))
+         (st (check-call st "mir: a64 div-ok rejects clobbered SP-rel divisor"
+               "xa-be-a64-leaf-div-ok-s-p"
+               "(((lbl \"L0\") (cbz 2 \"B\") (str-x 2 31 208) (str-x 3 31 208) (ldr-x 16 31 208) (udiv 0 1 16 (xa-div \"v0\" (gpr . 1) (mem . -304))) (ret)) ((\"v0\" w2 . nil)) nil 512)"
+               "nil"))
+         (st (check-call st "mir: a64 div-ok rejects post-reload SP-rel slot clobber"
+               "xa-be-a64-leaf-div-ok-s-p"
+               "(((lbl \"L0\") (cbz 2 \"B\") (str-x 2 31 208) (ldr-x 16 31 208) (str-x 3 31 208) (udiv 0 1 16 (xa-div \"v0\" (gpr . 1) (mem . -304))) (ret)) ((\"v0\" w2 . nil)) nil 512)"
+               "nil"))
+         (st (check-call st "mir: a64 div-ok rejects SP stur-x clobber"
+               "xa-be-a64-leaf-div-ok-s-p"
+               "(((lbl \"L0\") (cbz 2 \"B\") (str-x 2 31 208) (stur-x 3 31 0) (ldr-x 16 31 208) (udiv 0 1 16 (xa-div \"v0\" (gpr . 1) (mem . -304))) (ret)) ((\"v0\" w2 . nil)) nil 512)"
+               "nil"))
+         (st (check-call st "mir: a64 div-ok rejects divisor clobber via sub-i frame ptr"
+               "xa-be-a64-leaf-div-ok-s-p"
+               "(((lbl \"L0\") (cbz 2 \"B\") (stur-x 2 29 -16) (sub-i 9 29 16) (stur-x 31 9 0) (ldur-x 16 29 -16) (udiv 0 1 16 (xa-div \"v0\" (gpr . 1) (mem . -16))) (ret)) ((\"v0\" w2 . nil)) nil 0)"
+               "nil"))
+         (st (check-call st "mir: a64 div-ok rejects dividend clobber via sub-i frame ptr"
+               "xa-be-a64-leaf-div-ok-s-p"
+               "(((lbl \"L0\") (cbz 2 \"B\") (stur-x 1 29 -16) (sub-i 9 29 16) (stur-x 31 9 0) (ldur-x 16 29 -16) (udiv 0 16 2 (xa-div \"v0\" (gpr . 1) (gpr . 2))) (ret)) ((\"v0\" w2 . nil)) nil 0)"
+               "nil"))
+         (st (check-call st "mir: a64 div-ok rejects unclassified str-rx clobber"
+               "xa-be-a64-leaf-div-ok-s-p"
+               "(((lbl \"L0\") (cbz 2 \"B\") (stur-x 2 29 -16) (str-rx 31 9 10 0) (ldur-x 16 29 -16) (udiv 0 1 16 (xa-div \"v0\" (gpr . 1) (mem . -16))) (ret)) ((\"v0\" w2 . nil)) nil 0)"
+               "nil"))
+         (st (check-call st "mir: a64 div-ok rejects unclassified str-rw clobber"
+               "xa-be-a64-leaf-div-ok-s-p"
+               "(((lbl \"L0\") (cbz 2 \"B\") (stur-x 1 29 -16) (str-rw 31 9 10 0) (ldur-x 16 29 -16) (udiv 0 16 2 (xa-div \"v0\" (gpr . 1) (gpr . 2))) (ret)) ((\"v0\" w2 . nil)) nil 0)"
+               "nil"))
+         (st (check-call st "mir: a64 div-ok rejects chain-src stur-w dividend slot clobber"
+               "xa-be-a64-leaf-div-ok-s-p"
+               "(((lbl \"L0\") (cbz 2 \"B\") (stur-x 1 29 -16) (stur-w 3 29 -16) (ldur-x 16 29 -16) (udiv 0 16 2 (xa-div \"v0\" (gpr . 1) (gpr . 2))) (ret)) ((\"v0\" w2 . nil)) nil 0)"
+               "nil"))
+         (st (check-call st "mir: a64 div-ok accepts matching-slot copy-into-loc reload"
+               "xa-be-a64-leaf-div-ok-s-p"
+               "(((lbl \"L0\") (cbz 2 \"B\") (stur-x 1 29 -16) (ldur-x 1 29 -16) (ldur-x 16 29 -16) (udiv 0 16 2 (xa-div \"v0\" (gpr . 1) (gpr . 2))) (ret)) ((\"v0\" w2 . nil)) nil 0)"
+               "t"))
+         (st (check-call st "mir: a64 div-ok rejects wrong-slot copy-into-loc reload"
+               "xa-be-a64-leaf-div-ok-s-p"
+               "(((lbl \"L0\") (cbz 2 \"B\") (stur-x 1 29 -16) (ldur-x 1 29 -24) (ldur-x 16 29 -16) (udiv 0 16 2 (xa-div \"v0\" (gpr . 1) (gpr . 2))) (ret)) ((\"v0\" w2 . nil)) nil 0)"
+               "nil")))
+    (check-call st "mir: a64 div-ok rejects wrong SP-rel slot reload"
+      "xa-be-a64-leaf-div-ok-s-p"
+      "(((lbl \"L0\") (cbz 2 \"B\") (str-x 2 31 208) (ldr-x 16 31 216) (udiv 0 1 16 (xa-div \"v0\" (gpr . 1) (mem . -304))) (ret)) ((\"v0\" w2 . nil)) nil 512)"
+      "nil")))
 
 (def- run-x64-live ((st (pair i64 i64)) (wd str) (src str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (let* ((o (sh/path-join wd "x64.o"))
@@ -294,7 +494,9 @@
            (st (check st (fx= (at ra 0) 0) "aarch64-linux: compile parity object" (at ra 2)))
            (st (if (fx= (at ra 0) 0) (check-a64-dis st a64-obj) st))
            (st (run-x64-live st wd src))
-           (st (if (fx= (at ra 0) 0) (run-a64-live st wd a64-obj) st)))
+           (st (if (fx= (at ra 0) 0) (run-a64-live st wd a64-obj) st))
+           (st (run-mir-unit-checks st))
+           (st (run-sprel-isel-unit-checks st)))
       (sh/rm-rf wd)
       (print (cat "=== leaf_cross_target_parity_test: PASS=" (str (car st)) " FAIL=" (str (cdr st)) " ==="))
       (if (fx= (cdr st) 0) 0 1))))

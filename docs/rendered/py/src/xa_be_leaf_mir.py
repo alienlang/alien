@@ -194,7 +194,27 @@ def xa_be_a64_leaf_pre_ins_ex_p(ins, frame_lo, frame_hi):
             ),
             lambda: al_or(
                 (
-                    (xa_be_leaf_priv_slot_p(nth(3, ins), frame_lo, frame_hi) if al_equal(nth(2, ins), 29) else None)
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        al_bool((not al_truthy(xa_be_leaf_a64_fp_sp_p(nth(1, ins)))))
+                                        if al_eq(head(ins), sym("ldur-x"))
+                                        else al_bool((not al_truthy(xa_be_leaf_a64_fp_p(nth(1, ins)))))
+                                    )
+                                    if al_truthy(xa_be_leaf_priv_slot_p(nth(3, ins), frame_lo, frame_hi))
+                                    else None
+                                )
+                                if (nth(3, ins) >= -256)
+                                else None
+                            )
+                            if numberp(nth(3, ins))
+                            else None
+                        )
+                        if al_equal(nth(2, ins), 29)
+                        else None
+                    )
                     if (al_eq(head(ins), sym("ldur-x")) or al_eq(head(ins), sym("stur-x")))
                     else None
                 ),
@@ -818,8 +838,8 @@ def xa_be_leaf_x64_stk_at(code, i, stk_desc, flo, fhi, win64_p, tails):
             al_truthy(xa_be_leaf_priv_slot_p(tail(rm), flo, fhi)) and
             ((al_num_eq(op, 2) and (not al_truthy(xa_be_leaf_x64_fp_sp_p(nth(1, ins))))) or
                 (al_num_eq(op, 3) and (not al_truthy(xa_be_leaf_x64_fp_sp_p(nth(3, ins))))) or
-                al_num_eq(op, 95) or
-                al_num_eq(op, 96) or
+                (al_num_eq(op, 95) and al_truthy(xa_be_leaf_stk_fpr_ok_p(nth(1, ins), "x86-64", win64_p))) or
+                (al_num_eq(op, 96) and al_truthy(xa_be_leaf_stk_fpr_ok_p(nth(3, ins), "x86-64", win64_p))) or
                 al_num_eq(op, 142))):
             return 0
         else:
@@ -924,11 +944,12 @@ def xa_be_leaf_a64_stk_at(code, i, stk_desc, flo, fhi, lbls, bail):
     elif ((not numberp(tail(rm))) or (tail(rm) < 0)):
         op = head(ins)
         if (numberp(tail(rm)) and
+            (tail(rm) >= -256) and
             al_truthy(xa_be_leaf_priv_slot_p(tail(rm), flo, fhi)) and
             ((al_eq(op, sym("ldur-x")) and (not al_truthy(xa_be_leaf_a64_fp_sp_p(nth(1, ins))))) or
                 (al_eq(op, sym("stur-x")) and (not al_truthy(xa_be_leaf_a64_fp_p(nth(1, ins))))) or
-                al_eq(op, sym("ldur-d")) or
-                al_eq(op, sym("stur-d")))):
+                (al_truthy(xa_be_x64_leaf_in_p(op, [sym("ldur-d"), sym("stur-d")])) and
+                    al_truthy(xa_be_leaf_stk_fpr_ok_p(nth(1, ins), "aarch64", None))))):
             return 0
         else:
             return sym("bad")
@@ -1220,8 +1241,16 @@ def xa_be_leaf_entry_fpr_copy_p(ins, isa, win64_p, flo, fhi):
                         (
                             (
                                 (
-                                    xa_be_leaf_stk_fpr_ok_p(nth(1, ins), isa, None)
-                                    if al_truthy(xa_be_leaf_priv_slot_p(nth(3, ins), flo, fhi))
+                                    (
+                                        (
+                                            xa_be_leaf_stk_fpr_ok_p(nth(1, ins), isa, None)
+                                            if al_truthy(xa_be_leaf_priv_slot_p(nth(3, ins), flo, fhi))
+                                            else None
+                                        )
+                                        if (nth(3, ins) >= -256)
+                                        else None
+                                    )
+                                    if numberp(nth(3, ins))
                                     else None
                                 )
                                 if al_equal(nth(2, ins), 29)

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 192 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 193 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4539,6 +4539,79 @@ function xaAirBrsHasCandP(blocks, blkidx, i, nb) {
       return true;
     } else {
       return xaAirBrsHasCandP(blocks, blkidx, al_wrap((i + 1n)), nb);
+    }
+  }
+}
+
+/**
+ * Check if block `blk` is a pure 3-inst fixnum type-guard (`l.val.bits p; l.and 7; l.eq 0; br c next trap`).
+ * Accepts both local 0-arg trap blocks and Wave S5b shared 1-arg parameterized `i64` trap blocks passing `p`.
+ * Returns `(list pnm next-id bits-inst m1-nm c2-nm)` or nil.
+ */
+function xaAirOptLSlFixGuard(blk, blks, blkidx) {
+  const insts = xaAirBlkInsts(blk);
+  const tm = xaAirBlkTerm(blk);
+  if (((!(al_len(insts) === 3n)) ||
+    (tm === null) ||
+    al_truthy(xaAirOptTagsHasP(xaAirBlkAttrs(blk), "handler")) ||
+    (!(al_equal(al_str(xaAirTermOp(tm)), "br"))))) {
+    return null;
+  } else {
+    const i0 = al_vec_ref(insts, 0n);
+    const i1 = al_vec_ref(insts, 1n);
+    const i2 = al_vec_ref(insts, 2n);
+    const targs = xaAirTermArgs(tm);
+    if ((al_equal(al_str(xaAirInstOp(i0)), "l.val.bits") &&
+      al_equal(al_str(xaAirInstOp(i1)), "l.and") &&
+      al_equal(al_str(xaAirInstOp(i2)), "l.eq") &&
+      (xaListLen(targs) === 3n) &&
+      al_eq(xaAirVOpTag(nth(1n, targs)), sym("blk-ref")) &&
+      (nth(2n, nth(1n, targs)) === null) &&
+      pairp(xaAirInstArgs(i0)) &&
+      al_eq(xaAirVOpTag(head(xaAirInstArgs(i0))), sym("var")) &&
+      al_eq(xaAirVOpTag(nth(2n, targs)), sym("blk-ref")) &&
+      al_truthy((() => {
+        const fa = nth(2n, nth(2n, targs));
+        return (
+          al_bool((fa === null)) ||
+          (pairp(fa) && (al_bool((tail(fa) === null)) && al_equal(head(fa), head(xaAirInstArgs(i0)))))
+        );
+      })()))) {
+      const b0 = xaAirVDstName(head(xaAirInstDsts(i0)));
+      const a1 = xaAirInstArgs(i1);
+      const m1 = xaAirVDstName(head(xaAirInstDsts(i1)));
+      const a2 = xaAirInstArgs(i2);
+      const c2 = xaAirVDstName(head(xaAirInstDsts(i2)));
+      const tid = (blkidx.get(nth(1n, nth(1n, targs))) ?? null);
+      const fid = (blkidx.get(nth(1n, nth(2n, targs))) ?? null);
+      if ((pairp(a1) &&
+        pairp(tail(a1)) &&
+        al_equal(nth(0n, a1), [sym("var"), b0]) &&
+        al_equal(nth(1n, a1), [sym("imm-i"), 7n]) &&
+        pairp(a2) &&
+        pairp(tail(a2)) &&
+        al_equal(nth(0n, a2), [sym("var"), m1]) &&
+        al_equal(nth(1n, a2), [sym("imm-i"), 0n]) &&
+        al_equal(nth(0n, targs), [sym("var"), c2]) &&
+        numberp(tid) &&
+        numberp(fid) &&
+        al_truthy((() => {
+          const fb = al_vec_ref(blks, fid);
+          const ft = xaAirBlkTerm(fb);
+          return (
+            al_bool((al_len(xaAirBlkInsts(fb)) === 0n)) &&
+            (
+              al_bool((xaListLen(xaAirBlkParams(fb)) === xaListLen(nth(2n, nth(2n, targs))))) &&
+              (al_bool((!(ft === null))) && al_equal(al_str(xaAirTermOp(ft)), "trap"))
+            )
+          );
+        })()))) {
+        return [xaAirVOpArg1(head(xaAirInstArgs(i0))), tid, i0, m1, c2];
+      } else {
+        return null;
+      }
+    } else {
+      return null;
     }
   }
 }

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 142 fns, 0 structs | 8 effectful]
+// [Alien pure view (js) | 144 fns, 0 structs | 8 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3192,21 +3192,119 @@ function xaBeA64LeafStackTail(xs) {
 }
 
 /**
+ * Skip a short label-free, branch-free cold trap-edge stub ending in `(b|b-far L_trap)` (`L_trap != tgt`)
+ * immediately followed by `(lbl tgt)`, returning the tail after `(lbl tgt)` or `nil`.
+ */
+// local
+function xaBeA64LeafSkipColdEdge(xs, tgt, left) {
+  if (((xs === null) || (left < 0n))) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = (pairp(ins) ? head(ins) : null);
+    if (al_eq(op, sym("lbl"))) {
+      return null;
+    } else if (((al_eq(op, sym("b")) || al_eq(op, sym("b-far"))) &&
+      (!(al_equal(nth(1n, ins), tgt))) &&
+      pairp(tail(xs)) &&
+      al_equal(head(tail(xs)), [sym("lbl"), tgt]))) {
+      return tail(tail(xs));
+    } else if (((!(xaBeA64LeafBranchPos(op) === null)) ||
+      al_eq(op, sym("b-far")) ||
+      al_eq(op, sym("ret")) ||
+      al_eq(op, sym("bl")) ||
+      al_eq(op, sym("blr")) ||
+      al_eq(op, sym("br")) ||
+      al_eq(op, sym("brk")))) {
+      return null;
+    } else {
+      return xaBeA64LeafSkipColdEdge(tail(xs), tgt, al_wrap((left - 1n)));
+    }
+  }
+}
+
+/** True when any instruction in `xs` references label `tgt` as a branch, address, or jump-table target. */
+// local
+function xaBeA64LeafLblTargetedP(xs, tgt) {
+  if ((xs === null)) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const idx = (() => {
+      switch ((pairp(ins) ? head(ins) : null)) {
+        case sym("b"):
+        case sym("b-far"):
+        case sym("u64-lbl"):
+        case sym("addr"):
+        {
+          return 1n;
+        }
+        case sym("bcond"):
+        case sym("bcond-far"):
+        case sym("cbz"):
+        case sym("cbz-far"):
+        case sym("cbnz"):
+        case sym("cbnz-far"):
+        case sym("adr-lbl"):
+        case sym("adr-lbl-add"):
+        case sym("adr-ldr-x"):
+        {
+          return 2n;
+        }
+        case sym("tbz"):
+        case sym("tbz-far"):
+        case sym("tbnz"):
+        case sym("tbnz-far"):
+        case sym("adr-str-x"):
+        {
+          return 3n;
+        }
+        default:
+        {
+          return null;
+        }
+      }
+    })();
+    if (((!(idx === null)) && al_equal(nth(idx, ins), tgt))) {
+      return true;
+    } else {
+      return xaBeA64LeafLblTargetedP(tail(xs), tgt);
+    }
+  }
+}
+
+/**
  * Remove only entry tag-check branches on proven fixnum arguments/copies.
  * Do not carry facts beyond the straight-line prefix. The MIR walk below
  * starts with *no* valid NZCV or scratch values, including any from a removed guard.
  */
 function xaBeA64LeafStripHead(xs, fixr, acc) {
-  const ins = head(xs);
-  const op = head(ins);
-  const r = nth(1n, ins);
-  const next = nth(1n, xs);
+  const ins = (pairp(xs) ? head(xs) : null);
+  const op = (pairp(ins) ? head(ins) : null);
+  const r = ((pairp(ins) && pairp(tail(ins))) ? nth(1n, ins) : null);
+  const next = ((pairp(xs) && pairp(tail(xs))) ? nth(1n, xs) : null);
   if ((al_eq(op, sym("tst-bm")) &&
     al_equal(ins, [sym("tst-bm"), r, 0n, 2n]) &&
     al_truthy(xaBeA64InListP(r, fixr)) &&
-    al_eq(head(next), sym("bcond")) &&
+    pairp(next) &&
+    (al_eq(head(next), sym("bcond")) || al_eq(head(next), sym("bcond-far"))) &&
     al_equal(nth(1n, next), "ne"))) {
     return xaBeA64LeafStripHead(tail(tail(xs)), fixr, acc);
+  } else if ((al_eq(op, sym("tst-bm")) &&
+    al_equal(ins, [sym("tst-bm"), r, 0n, 2n]) &&
+    al_truthy(xaBeA64InListP(r, fixr)) &&
+    pairp(next) &&
+    (al_eq(head(next), sym("bcond")) || al_eq(head(next), sym("bcond-far"))) &&
+    al_equal(nth(1n, next), "eq"))) {
+    const tgt = nth(2n, next);
+    const tail_2 = xaBeA64LeafSkipColdEdge(tail(tail(xs)), tgt, 8n);
+    if ((tail_2 === null)) {
+      return xaRevPrepend(acc, xs);
+    } else if (al_truthy(xaBeA64LeafLblTargetedP(tail_2, tgt))) {
+      return xaRevPrepend(acc, cons([sym("lbl"), tgt], tail_2));
+    } else {
+      return xaBeA64LeafStripHead(tail_2, fixr, acc);
+    }
   } else if (al_eq(op, sym("mov-rr"))) {
     const new_ = xaBeX64LeafDropReg(r, fixr, null);
     return xaBeA64LeafStripHead(tail(xs), (al_truthy(xaBeA64InListP(nth(2n, ins), fixr)) ? cons(r, new_) : new_), cons(ins, acc));

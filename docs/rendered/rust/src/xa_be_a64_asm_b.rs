@@ -228,8 +228,9 @@ pub fn xa_be_a64_peep_fold_select_ex(br: Val, r1: Val, tgt: Val, ref_m: Val, bac
             cons(vec![sel0], tail(r1))
         }
     } else if (al_truthy(&(xa_be_x64_peep_local_lbl_p(tgt))) &&
+        (back_m.is_none() || (!back_m.contains_key(tgt))) &&
+        (!ref_m.is_none()) &&
         (ref_m.get(tgt) == 1) &&
-        (!back_m.contains_key(tgt)) &&
         pairp(tail(r1)) &&
         al_eq(head(head(tail(r1))), sym("b")) &&
         pairp(tail(tail(r1))) &&
@@ -864,7 +865,7 @@ fn xa_be_a64_peep_build_cmpbr(xs: Val, back_m: Val, m: Val) -> Val {
         let r1 = tail(xs);
         if (al_eq(head(ins), sym("lbl")) &&
             al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(1, ins)))) &&
-            (!(back_m.contains_key(nth(1, ins))))) {
+            (back_m.is_none() || (!(back_m.contains_key(nth(1, ins)))))) {
             let lbl = nth(1, ins);
             let body = xa_be_a64_peep_skip_lbls(r1);
             let i1 = (if pairp(body) { head(body) } else { None });
@@ -947,14 +948,14 @@ fn xa_be_a64_peep_thread_cmpbr(tgt: Val, kt: Val, cmpbr_m: Val, flag_m: Val) -> 
             (!(btgt == tgt)) &&
             ((!(al_eq(kind, sym("cmp")))) ||
                 (!al_truthy(&(xa_be_x64_peep_local_lbl_p(btgt)))) ||
-                flag_m.contains_key(btgt))) {
+                ((!flag_m.is_none()) && flag_m.contains_key(btgt)))) {
             btgt
         } else if (al_eq(stat, sym("f")) &&
             (!fl.is_none()) &&
             (!(fl == tgt)) &&
             ((!(al_eq(kind, sym("cmp")))) ||
                 (!al_truthy(&(xa_be_x64_peep_local_lbl_p(fl)))) ||
-                flag_m.contains_key(fl))) {
+                ((!flag_m.is_none()) && flag_m.contains_key(fl)))) {
             fl
         } else {
             None
@@ -967,14 +968,18 @@ fn xa_be_a64_peep_thread_cmpbr(tgt: Val, kt: Val, cmpbr_m: Val, flag_m: Val) -> 
 // local
 fn xa_be_a64_peep_cfg_retarget(cfg: Val, old_tgt: Val, new_tgt: Val) -> Val {
     let rm0 = cfg[0];
-    let rc = rm0.get(old_tgt);
-    let rm1 = (if (rc == 1) { map_del(rm0, old_tgt) } else { rm0 });
-    let rm2 = if al_truthy(&(xa_be_x64_peep_local_lbl_p(new_tgt))) {
-        map_put(rm1, new_tgt, (if rm1.contains_key(new_tgt) { 2 } else { 1 }))
+    if rm0.is_none() {
+        cfg
     } else {
-        rm1
-    };
-    vec![rm2, cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7]]
+        let rc = rm0.get(old_tgt);
+        let rm1 = (if (rc == 1) { map_del(rm0, old_tgt) } else { rm0 });
+        let rm2 = if al_truthy(&(xa_be_x64_peep_local_lbl_p(new_tgt))) {
+            map_put(rm1, new_tgt, (if rm1.contains_key(new_tgt) { 2 } else { 1 }))
+        } else {
+            rm1
+        };
+        vec![rm2, cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7]]
+    }
 }
 
 /// Look up known low-3-bit tag `0..7` for GPR `r` (treating `xzr=31` as 0), or nil if unknown.
@@ -1604,7 +1609,9 @@ pub fn xa_be_a64_peep_dedup_traps(xs: Val) -> Val {
 /// Record/intersect forward-only incoming edge state `(copy and slot ext const tag csig mvclr)` at local label `tgt`.
 /// Strip `x16`/`x17` from every register-tracked map to preserve strict intra-block scratch register discipline.
 pub fn xa_be_a64_peep_record_edge(tgt: Val, copy_m: Val, and_m: Val, slot_m: Val, ext_m: Val, kt: Val, cmp_sig: Val, mvclr_p: Val, back_m: Val, edge_m: Val) -> Val {
-    if ((!al_truthy(&(xa_be_x64_peep_local_lbl_p(tgt)))) || back_m.contains_key(tgt)) {
+    if ((!al_truthy(&(xa_be_x64_peep_local_lbl_p(tgt)))) ||
+        ((!back_m.is_none()) && back_m.contains_key(tgt)) ||
+        edge_m.is_none()) {
         edge_m
     } else {
         let cm0 = if copy_m.is_none() {
@@ -1770,10 +1777,13 @@ pub fn xa_be_a64_peep_run_r6(xs: Val, cfg: Val, safe_slot_min: Val, fpd_env: Val
                 }))))
             );
             let acc1 = xa_be_a64_peep_trim_acc_lbl(acc, lbl);
-            if (al_truthy(&(xa_be_x64_peep_local_lbl_p(lbl))) && (!ref_m.contains_key(lbl))) {
+            if (al_truthy(&(xa_be_x64_peep_local_lbl_p(lbl))) &&
+                (!ref_m.is_none()) &&
+                (!ref_m.contains_key(lbl))) {
                 xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc1)
             } else if (al_truthy(&(xa_be_x64_peep_local_lbl_p(lbl))) &&
-                (!back_m.contains_key(lbl)) &&
+                (back_m.is_none() || (!back_m.contains_key(lbl))) &&
+                (!edge_m.is_none()) &&
                 edge_m.contains_key(lbl)) {
                 let ec = edge_m.get(lbl);
                 let cm_in = if al_truthy(&(fall_p)) {
@@ -2099,7 +2109,10 @@ fn xa_be_a64_peep_run_r6_g3(cfg: Val, safe_slot_min: Val, fpd_env: Val, copy_m: 
                     } else if (al_eq(raw, true) &&
                         al_truthy(&({
                             let btgt = nth(2, head(r1));
-                            ((!al_truthy(&(xa_be_x64_peep_local_lbl_p(btgt)))) || flag_m.contains_key(btgt))
+                            (
+                                (!al_truthy(&(xa_be_x64_peep_local_lbl_p(btgt)))) ||
+                                ((!flag_m.is_none()) && flag_m.contains_key(btgt))
+                            )
                         }))) {
                         true
                     } else {
@@ -2196,7 +2209,8 @@ fn xa_be_a64_peep_run_r6_g3(cfg: Val, safe_slot_min: Val, fpd_env: Val, copy_m: 
                     xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, vec![ins, r, -1], mvclr_p, edge_m, cons(ins, acc))
                 }
             } else if ((cc1 == "cs") || (cc1 == "hs") || (cc1 == "ae")) {
-                if ((!al_truthy(&(xa_be_x64_peep_local_lbl_p(tgt1)))) || flag_m.contains_key(tgt1)) {
+                if ((!al_truthy(&(xa_be_x64_peep_local_lbl_p(tgt1)))) ||
+                    ((!flag_m.is_none()) && flag_m.contains_key(tgt1))) {
                     xa_be_a64_peep_run_r6(cons(vec![sym("b"), tgt1], tail(r1)), cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
                 } else {
                     xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, vec![ins, r, -1], mvclr_p, edge_m, cons(ins, acc))
@@ -2230,7 +2244,8 @@ fn xa_be_a64_peep_run_r6_g3(cfg: Val, safe_slot_min: Val, fpd_env: Val, copy_m: 
                     let taken = (if (nth(1, head(r1)) == "ne") { (!(tv == 0)) } else { (tv == 0) });
                     let btgt = nth(2, head(r1));
                     if (al_truthy(&(taken)) &&
-                        ((!al_truthy(&(xa_be_x64_peep_local_lbl_p(btgt)))) || flag_m.contains_key(btgt))) {
+                        ((!al_truthy(&(xa_be_x64_peep_local_lbl_p(btgt)))) ||
+                            ((!flag_m.is_none()) && flag_m.contains_key(btgt)))) {
                         true
                     } else if ((!al_truthy(&(taken))) && al_truthy(&(xa_be_a64_peep_flags_dead_next_p(tail(r1), flag_m, 16)))) {
                         sym("f")

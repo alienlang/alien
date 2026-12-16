@@ -314,6 +314,9 @@ fun xaBeLeafOpTagLoc(op: Any?, xloc: Any?): Any? {
             numberp(xloc.second)) -> {
             return Pair(xloc.first, xloc.second)
         }
+        (pairp(xloc) && xloc.first == "mem-sp" && pairp(xloc.second) && numberp(xloc.second.first)) -> {
+            return Pair("mem", xloc.second.first)
+        }
         else -> {
             return listOf("unk")
         }
@@ -1755,7 +1758,7 @@ fun xaBeLeafPromoStep(ins: Any?, isa: Any?, scratch: Any?): Any? {
             }
             else -> {
                 when (op) {
-                    "lbl", "nop", "ret", "b", "bcond", "cbz", "cbnz", "tbz", "tbnz", "cmp-i", "cmn-i", "cmp-i12", "cmn-i12", "tst-bm", "tst-bm0", "ccmp-i", "cmp-r", "cmp-r-asr63", "tst-r", "cmp-r-lsl", "cmp-r-lsr", "cmp-r-asr", "tst-r-lsl", "tst-r-lsr", "tst-r-asr", "str-x", "str-w", "str-h", "str-b", "stur-x", "stur-w", "stur-h", "stur-b", "str-rx", "str-rw", "str-rh", "str-rb", "stp-off", "ldr-d", "ldr-s", "ldur-d", "ldur-s", "str-d", "str-s", "stur-d", "stur-s", "ldr-rd", "ldr-rs", "str-rd", "str-rs", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fsqrt-d", "frintm-d", "frintp-d", "frintz-d", "fmov-dd", "fcvt-ds", "fcvt-sd", "fmadd-d", "fmsub-d", "fcmp-d", "fcsel-d", "fmov-dx", "scvtf-dx" -> {
+                    "lbl", "nop", "ret", "b", "bcond", "cbz", "cbnz", "tbz", "tbnz", "cmp-i", "cmn-i", "cmp-i12", "cmn-i12", "tst-bm", "tst-bm0", "ccmp-i", "cmp-r", "cmp-r-asr63", "tst-r", "cmp-r-lsl", "cmp-r-lsr", "cmp-r-asr", "tst-r-lsl", "tst-r-lsr", "tst-r-asr", "str-x", "str-w", "str-h", "str-b", "stur-x", "stur-w", "stur-h", "stur-b", "str-rx", "str-rw", "str-rh", "str-rb", "stp-off", "ldr-d", "ldr-s", "ldur-d", "ldur-s", "str-d", "str-s", "stur-d", "stur-s", "ldr-rd", "ldr-rs", "str-rd", "str-rs", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fsqrt-d", "frintm-d", "frintp-d", "frintz-d", "fmov-dd", "fcvt-ds", "fcvt-sd", "fmadd-d", "fmsub-d", "fcmp-d", "fcsel-d", "fmov-dx", "scvtf-dx", "v-movi0", "fmov-di" -> {
                         return "keep"
                     }
                     "ldp-off" -> {

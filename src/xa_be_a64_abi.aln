@@ -685,6 +685,24 @@
                    (xa-be-a64-resolve-loc-typed loc (equal (xa-air-ra-vreg-rep vr) "simd") fr))))
       (xa-be-a64-build-xlocs vregs (fx+ i 1) n locs fr (cons xloc acc)))))
 
+;; True when block instruction vector `insts` contains any op (`l.cas`/`l.xchg`/`l.xadd`/`l.icache.flush`) that shifts SP.
+(def- xa-be-a64-blk-has-atomic-p (insts i n)
+  (if (fx>= i n)
+    nil
+    (let ((op (xa-be-a64-op-str (xa-air-inst-op (xa-air-v-inst-at insts i)))))
+      (if (or (equal op "l.cas") (equal op "l.xchg") (equal op "l.xadd") (equal op "l.icache.flush"))
+        t
+        (xa-be-a64-blk-has-atomic-p insts (fx+ i 1) n)))))
+
+;; True when any block in `blks` contains an op (`l.cas`/`l.xchg`/`l.xadd`/`l.icache.flush`) that shifts SP in body code.
+(def- xa-be-a64-fn-has-atomic-p (blks i n)
+  (if (fx>= i n)
+    nil
+    (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks i))))
+      (if (xa-be-a64-blk-has-atomic-p insts 0 (xa-air-v-ninsts insts))
+        t
+        (xa-be-a64-fn-has-atomic-p blks (fx+ i 1) n)))))
+
 ;; Compute the complete 16B-aligned AArch64 stack frame layout using a precomputed `(max-stage has-call has-sw has-fp)` scan.
 (def xa-be-a64-build-frame-with-scan (air-fn mfn ra-res vrep-m fscan force-frame-p)
   (let* ((blks (xa-air-fn-blocks air-fn))
@@ -788,7 +806,8 @@
          (sp-rel-p (and force-frame-p (not frameless-p) (not eff-counted) (not isr-p)
                         (not has-call) (not has-simd) (not has-alloca)
                         (null prof-fid) (fx= t2-out 0)
-                        (fx> total-below 256) (fx<= total-below 4080)))
+                        (fx> total-below 256) (fx<= total-below 4080)
+                        (not (xa-be-a64-fn-has-atomic-p blks 0 nb))))
          (fr (vec 'a64-frame
              eff-counted frameless-p eff-ngc-ra max-stage n-tot stage-start
              saved-roots saved-raw-offs saved-rawsave-offs saved-fpsave-offs rmap1
@@ -837,8 +856,14 @@
               (error (cat "Missing simd-slot offset: " (str (nth 1 loc))))
               (cons 'mem-simd off))))
          ((eq tag 'scratch-slot) (xa-be-a64-mem-xloc (xa-be-a64-fr-tmp0 fr) fr))
-         ((eq tag 'fp-tmp) (cons 'mem-16tmp (xa-be-a64-fr-tmp0 fr)))
-         ((eq tag 'fp-tmp2) (cons 'mem-16tmp (xa-be-a64-fr-tmp1 fr)))
+         ((eq tag 'fp-tmp)
+          (if (xa-be-a64-fr-has-simd fr)
+            (cons 'mem-16tmp (xa-be-a64-fr-tmp0 fr))
+            (xa-be-a64-mem-xloc (xa-be-a64-fr-tmp0 fr) fr)))
+         ((eq tag 'fp-tmp2)
+          (if (xa-be-a64-fr-has-simd fr)
+            (cons 'mem-16tmp (xa-be-a64-fr-tmp1 fr))
+            (xa-be-a64-mem-xloc (xa-be-a64-fr-tmp1 fr) fr)))
          ((eq tag 'simd-tmp) (cons 'mem-simd (xa-be-a64-fr-tmp0 fr)))
          ((eq tag 'simd-tmp2) (cons 'mem-simd (xa-be-a64-fr-tmp1 fr)))
          (t (error (cat "Unsupported A64 loc: " (format-sexp loc)))))))
@@ -1077,14 +1102,40 @@
          (list (list 'mov (car p) (cdr p))))))
     (t (xa-air-ra-resolve-parcopy pairs "x16"))))
 
-;; Lower a cycle-free RA parallel-copy move list into AArch64 instructions.
-(def xa-be-a64-emit-parcopy-movs (movs fr st)
+;; True when RA location `loc` is an FP parcopy scratch marker (`fp-tmp` or `fp-tmp2`).
+(def- xa-be-a64-fp-tmp-loc-p (loc)
+  (and (pairp loc) (or (eq (car loc) 'fp-tmp) (eq (car loc) 'fp-tmp2))))
+
+;; True when any move in `movs` pairs a GPR with `fp-tmp`/`fp-tmp2` (mixed GPR/FP cycle that must use memory temps).
+(def- xa-be-a64-movs-gpr-fptmp-p (movs)
+  (cond
+    ((null movs) nil)
+    ((let* ((m (car movs)) (d (nth 1 m)) (s (nth 2 m)))
+       (or (and (xa-be-a64-fp-tmp-loc-p d) (stringp s) (fx>= (xa-be-a64-gpr-id s) 0))
+           (and (xa-be-a64-fp-tmp-loc-p s) (stringp d) (fx>= (xa-be-a64-gpr-id d) 0))))
+     t)
+    (t (xa-be-a64-movs-gpr-fptmp-p (cdr movs)))))
+
+;; Resolve one parcopy endpoint; when `reg-fp-p`, lower `fp-tmp`/`fp-tmp2` to reserved scratch FPRs `d31`/`d30`
+;; so FPR cycles and scalar FP slot swaps preserve full 128-bit lanes and 64-bit scalar A-CSP tokens without `stur-q`/`ldur-q`.
+(def- xa-be-a64-resolve-parcopy-loc (loc reg-fp-p fr)
+  (cond
+    ((and reg-fp-p (pairp loc) (eq (car loc) 'fp-tmp)) (cons 'fpr 31))
+    ((and reg-fp-p (pairp loc) (eq (car loc) 'fp-tmp2)) (cons 'fpr 30))
+    (t (xa-be-a64-resolve-loc loc fr))))
+
+;; Tail loop lowering resolved parcopy `movs` with `reg-fp-p` controlling `d31`/`d30` vs memory temps.
+(def- xa-be-a64-emit-parcopy-movs-loop (movs reg-fp-p fr st)
   (if (null movs)
     st
     (let* ((m (car movs))
-           (dloc (xa-be-a64-resolve-loc (nth 1 m) fr))
-           (sloc (xa-be-a64-resolve-loc (nth 2 m) fr)))
-      (xa-be-a64-emit-parcopy-movs (cdr movs) fr (xa-be-a64-mov-xloc dloc sloc fr st)))))
+           (dloc (xa-be-a64-resolve-parcopy-loc (nth 1 m) reg-fp-p fr))
+           (sloc (xa-be-a64-resolve-parcopy-loc (nth 2 m) reg-fp-p fr)))
+      (xa-be-a64-emit-parcopy-movs-loop (cdr movs) reg-fp-p fr (xa-be-a64-mov-xloc dloc sloc fr st)))))
+
+;; Lower a cycle-free RA parallel-copy move list into AArch64 instructions.
+(def xa-be-a64-emit-parcopy-movs (movs fr st)
+  (xa-be-a64-emit-parcopy-movs-loop movs (not (xa-be-a64-movs-gpr-fptmp-p movs)) fr st))
 
 ;; Emit an 8B-aligned immutable f64 heap box (header 4312 + bits) in `.data` and load its tag-5 pointer.
 (def xa-be-a64-emit-static-f64-box (bits reg st)

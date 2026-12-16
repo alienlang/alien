@@ -6341,15 +6341,15 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         return xa_be_a64_emit(al_list(al_sym("cmp-r-asr63"), int64_t{16}, dg), _x_th_5);
       } else {
         const auto t0 = xa_be_a64_pick_gpr_temp(nullptr);
-        const auto tmp0 = xa_be_a64_fr_tmp0(fr);
+        const auto tmp0 = xa_be_a64_mem_xloc(xa_be_a64_fr_tmp0(fr), fr);
         [[maybe_unused]] const auto _x_th_1 = st;
-        [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit_store_off(al_sym("x"), t0, int64_t{29}, tmp0, int64_t{17}, _x_th_1);
+        [[maybe_unused]] const auto _x_th_2 = xa_be_a64_store_gpr(tmp0, t0, _x_th_1);
         [[maybe_unused]] const auto _x_th_3 = xa_be_a64_load_op_gpr(lhs, t0, loc_map, vmap, fr, nullptr, data_map, _x_th_2);
         [[maybe_unused]] const auto _x_th_4 = xa_be_a64_load_op_gpr(rhs, int64_t{17}, loc_map, vmap, fr, nullptr, data_map, _x_th_3);
         [[maybe_unused]] const auto _x_th_5 = xa_be_a64_emit(al_list(al_sym("smulh"), int64_t{16}, t0, int64_t{17}), _x_th_4);
         [[maybe_unused]] const auto _x_th_6 = xa_be_a64_emit(al_list(al_sym("mul"), int64_t{17}, t0, int64_t{17}), _x_th_5);
         [[maybe_unused]] const auto _x_th_7 = xa_be_a64_emit(al_list(al_sym("cmp-r-asr63"), int64_t{16}, int64_t{17}), _x_th_6);
-        return xa_be_a64_emit_load_off(al_sym("x"), t0, int64_t{29}, tmp0, int64_t{17}, _x_th_7);
+        return xa_be_a64_load_gpr(tmp0, t0, _x_th_7);
       }
     }();
     const auto s_st = [&]() -> AlVal {

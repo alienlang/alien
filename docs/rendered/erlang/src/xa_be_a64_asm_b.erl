@@ -221,8 +221,9 @@ xa_be_a64_peep_fold_select_ex(Br, R1, Tgt, RefM, BackM, FlagM, X16OkP) ->
                 false -> al_cons([Sel0], al_cdr(R1))
             end;
             false -> case (al_truthy(xa_be_x64_peep_local_lbl_p(Tgt)) andalso
+                ((BackM =:= nil orelse BackM =:= []) orelse (not maps:is_key(Tgt, BackM))) andalso
+                (not (RefM =:= nil orelse RefM =:= [])) andalso
                 (maps:get(Tgt, RefM, nil) =:= 1) andalso
-                (not maps:is_key(Tgt, BackM)) andalso
                 al_pairp(al_cdr(R1)) andalso
                 (al_car(al_car(al_cdr(R1))) =:= b) andalso
                 al_pairp(al_cdr(al_cdr(R1))) andalso
@@ -912,7 +913,7 @@ xa_be_a64_peep_build_cmpbr(Xs, BackM, M) ->
             R1 = al_cdr(Xs),
             case ((al_car(Ins) =:= lbl) andalso
                 al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(1, Ins))) andalso
-                (not maps:is_key(al_nth(1, Ins), BackM))) of
+                ((BackM =:= nil orelse BackM =:= []) orelse (not maps:is_key(al_nth(1, Ins), BackM)))) of
                 true ->
                     Lbl = al_nth(1, Ins),
                     Body = xa_be_a64_peep_skip_lbls(R1),
@@ -1046,14 +1047,14 @@ xa_be_a64_peep_thread_cmpbr(Tgt, Kt, CmpbrM, FlagM) ->
                 (not (Btgt =:= Tgt)) andalso
                 ((not (Kind =:= cmp)) orelse
                     (not al_truthy(xa_be_x64_peep_local_lbl_p(Btgt))) orelse
-                    maps:is_key(Btgt, FlagM))) of
+                    ((not (FlagM =:= nil orelse FlagM =:= [])) andalso maps:is_key(Btgt, FlagM)))) of
                 true -> Btgt;
                 false -> case ((Stat =:= f) andalso
                     (not (Fl =:= nil orelse Fl =:= [])) andalso
                     (not (Fl =:= Tgt)) andalso
                     ((not (Kind =:= cmp)) orelse
                         (not al_truthy(xa_be_x64_peep_local_lbl_p(Fl))) orelse
-                        maps:is_key(Fl, FlagM))) of
+                        ((not (FlagM =:= nil orelse FlagM =:= [])) andalso maps:is_key(Fl, FlagM)))) of
                     true -> Fl;
                     false -> nil
                 end
@@ -1065,29 +1066,33 @@ xa_be_a64_peep_thread_cmpbr(Tgt, Kt, CmpbrM, FlagM) ->
 % local
 xa_be_a64_peep_cfg_retarget(Cfg, OldTgt, NewTgt) ->
     Rm0 = al_at(Cfg, 0),
-    Rc = maps:get(OldTgt, Rm0, nil),
-    Rm1 = case (Rc =:= 1) of
-        true -> maps:remove(OldTgt, Rm0);
-        false -> Rm0
-    end,
-    Rm2 = case al_truthy(xa_be_x64_peep_local_lbl_p(NewTgt)) of
-        true ->
-            al_put(Rm1, NewTgt, case maps:is_key(NewTgt, Rm1) of
+    case (Rm0 =:= nil orelse Rm0 =:= []) of
+        true -> Cfg;
+        false ->
+            Rc = maps:get(OldTgt, Rm0, nil),
+            Rm1 = case (Rc =:= 1) of
+                true -> maps:remove(OldTgt, Rm0);
+                false -> Rm0
+            end,
+            Rm2 = case al_truthy(xa_be_x64_peep_local_lbl_p(NewTgt)) of
+                true ->
+                    al_put(Rm1, NewTgt, case maps:is_key(NewTgt, Rm1) of
     true -> 2;
     false -> 1
 end);
-        false -> Rm1
-    end,
-    al_vec([
-        Rm2,
-        al_at(Cfg, 1),
-        al_at(Cfg, 2),
-        al_at(Cfg, 3),
-        al_at(Cfg, 4),
-        al_at(Cfg, 5),
-        al_at(Cfg, 6),
-        al_at(Cfg, 7)
-    ]).
+                false -> Rm1
+            end,
+            al_vec([
+                Rm2,
+                al_at(Cfg, 1),
+                al_at(Cfg, 2),
+                al_at(Cfg, 3),
+                al_at(Cfg, 4),
+                al_at(Cfg, 5),
+                al_at(Cfg, 6),
+                al_at(Cfg, 7)
+            ])
+    end.
 
 %% Look up known low-3-bit tag `0..7` for GPR `r` (treating `xzr=31` as 0), or nil if unknown.
 % local
@@ -1778,7 +1783,9 @@ xa_be_a64_peep_dedup_traps(Xs) ->
 %% Record/intersect forward-only incoming edge state `(copy and slot ext const tag csig mvclr)` at local label `tgt`.
 %% Strip `x16`/`x17` from every register-tracked map to preserve strict intra-block scratch register discipline.
 xa_be_a64_peep_record_edge(Tgt, CopyM, AndM, SlotM, ExtM, Kt, CmpSig, MvclrP, BackM, EdgeM) ->
-    case ((not al_truthy(xa_be_x64_peep_local_lbl_p(Tgt))) orelse maps:is_key(Tgt, BackM)) of
+    case ((not al_truthy(xa_be_x64_peep_local_lbl_p(Tgt))) orelse
+        ((not (BackM =:= nil orelse BackM =:= [])) andalso maps:is_key(Tgt, BackM)) orelse
+        (EdgeM =:= nil orelse EdgeM =:= [])) of
         true -> EdgeM;
         false ->
             Cm0 = case (CopyM =:= nil orelse CopyM =:= []) of
@@ -1969,7 +1976,9 @@ xa_be_a64_peep_run_r6(Xs, Cfg, SafeSlotMin, FpdEnv, Fpd, CopyM, AndM, SlotM0, Qs
                         _ -> nil
                     end))),
                 Acc1 = xa_be_a64_peep_trim_acc_lbl(Acc, Lbl),
-                case (al_truthy(xa_be_x64_peep_local_lbl_p(Lbl)) andalso (not maps:is_key(Lbl, RefM))) of
+                case (al_truthy(xa_be_x64_peep_local_lbl_p(Lbl)) andalso
+                    (not (RefM =:= nil orelse RefM =:= [])) andalso
+                    (not maps:is_key(Lbl, RefM))) of
                     true -> xa_be_a64_peep_run_r6(
                         R1,
                         Cfg,
@@ -1988,7 +1997,8 @@ xa_be_a64_peep_run_r6(Xs, Cfg, SafeSlotMin, FpdEnv, Fpd, CopyM, AndM, SlotM0, Qs
                         Acc1
                     );
                     false -> case (al_truthy(xa_be_x64_peep_local_lbl_p(Lbl)) andalso
-                        (not maps:is_key(Lbl, BackM)) andalso
+                        ((BackM =:= nil orelse BackM =:= []) orelse (not maps:is_key(Lbl, BackM))) andalso
+                        (not (EdgeM =:= nil orelse EdgeM =:= [])) andalso
                         maps:is_key(Lbl, EdgeM)) of
                         true -> Ec = maps:get(Lbl, EdgeM, nil),
                         CmIn = case al_truthy(FallP) of
@@ -2845,7 +2855,8 @@ xa_be_a64_peep_run_r6_g3(Cfg, SafeSlotMin, FpdEnv, CopyM, AndM, ExtM, Kt, CmpSig
                             false -> case ((Raw =:= true) andalso
                                 al_truthy(begin
                                     Btgt = al_nth(2, al_car(R1)),
-                                    ((not al_truthy(xa_be_x64_peep_local_lbl_p(Btgt))) orelse maps:is_key(Btgt, FlagM))
+                                    ((not al_truthy(xa_be_x64_peep_local_lbl_p(Btgt))) orelse
+                                        ((not (FlagM =:= nil orelse FlagM =:= [])) andalso maps:is_key(Btgt, FlagM)))
                                 end)) of
                                 true -> true;
                                 false -> unk
@@ -3037,7 +3048,8 @@ xa_be_a64_peep_run_r6_g3(Cfg, SafeSlotMin, FpdEnv, CopyM, AndM, ExtM, Kt, CmpSig
                                             )
                                     end;
                                     false -> case ((Cc1_2 =:= "cs") orelse (Cc1_2 =:= "hs") orelse (Cc1_2 =:= "ae")) of
-                                        true -> case ((not al_truthy(xa_be_x64_peep_local_lbl_p(Tgt1))) orelse maps:is_key(Tgt1, FlagM)) of
+                                        true -> case ((not al_truthy(xa_be_x64_peep_local_lbl_p(Tgt1))) orelse
+                                            ((not (FlagM =:= nil orelse FlagM =:= [])) andalso maps:is_key(Tgt1, FlagM))) of
                                             true ->
                                                 xa_be_a64_peep_run_r6(
                                                     al_cons([b, Tgt1], al_cdr(R1)),
@@ -3187,7 +3199,8 @@ xa_be_a64_peep_run_r6_g3(Cfg, SafeSlotMin, FpdEnv, CopyM, AndM, ExtM, Kt, CmpSig
                         end,
                         Btgt_1 = al_nth(2, al_car(R1)),
                         case (al_truthy(Taken) andalso
-                            ((not al_truthy(xa_be_x64_peep_local_lbl_p(Btgt_1))) orelse maps:is_key(Btgt_1, FlagM_1))) of
+                            ((not al_truthy(xa_be_x64_peep_local_lbl_p(Btgt_1))) orelse
+                                ((not (FlagM_1 =:= nil orelse FlagM_1 =:= [])) andalso maps:is_key(Btgt_1, FlagM_1)))) of
                             true -> true;
                             false -> case ((not al_truthy(Taken)) andalso
                                 al_truthy(xa_be_a64_peep_flags_dead_next_p(al_cdr(R1), FlagM_1, 16))) of

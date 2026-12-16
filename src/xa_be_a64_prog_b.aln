@@ -2320,15 +2320,57 @@
     (cdr (cdr (cdr xs)))
     xs))
 
+;; Skip a short label-free, branch-free cold trap-edge stub ending in `(b|b-far L_trap)` (`L_trap != tgt`)
+;; immediately followed by `(lbl tgt)`, returning the tail after `(lbl tgt)` or `nil`.
+(def- xa-be-a64-leaf-skip-cold-edge (xs tgt left)
+  (if (or (null xs) (fx< left 0))
+    nil
+    (let* ((ins (car xs)) (op (if (pairp ins) (car ins) nil)))
+      (cond
+        ((eq op 'lbl) nil)
+        ((and (or (eq op 'b) (eq op 'b-far)) (not (equal (nth 1 ins) tgt))
+              (pairp (cdr xs)) (equal (car (cdr xs)) (list 'lbl tgt)))
+         (cdr (cdr xs)))
+        ((or (not (null (xa-be-a64-leaf-branch-pos op)))
+             (eq op 'b-far) (eq op 'ret) (eq op 'bl) (eq op 'blr) (eq op 'br) (eq op 'brk))
+         nil)
+        (t (xa-be-a64-leaf-skip-cold-edge (cdr xs) tgt (fx- left 1)))))))
+
+;; True when any instruction in `xs` references label `tgt` as a branch, address, or jump-table target.
+(def- xa-be-a64-leaf-lbl-targeted-p (xs tgt)
+  (if (null xs)
+    nil
+    (let* ((ins (car xs))
+           (idx (case (if (pairp ins) (car ins) nil)
+                  ((b b-far u64-lbl addr) 1)
+                  ((bcond bcond-far cbz cbz-far cbnz cbnz-far adr-lbl adr-lbl-add adr-ldr-x) 2)
+                  ((tbz tbz-far tbnz tbnz-far adr-str-x) 3)
+                  (else nil))))
+      (if (and (not (null idx)) (equal (nth idx ins) tgt))
+        t
+        (xa-be-a64-leaf-lbl-targeted-p (cdr xs) tgt)))))
+
 ;; Remove only entry tag-check branches on proven fixnum arguments/copies.
 ;; Do not carry facts beyond the straight-line prefix. The MIR walk below
 ;; starts with *no* valid NZCV or scratch values, including any from a removed guard.
 (def xa-be-a64-leaf-strip-head (xs fixr acc)
-  (let* ((ins (car xs)) (op (car ins)) (r (nth 1 ins)) (next (nth 1 xs)))
+  (let* ((ins (if (pairp xs) (car xs) nil))
+         (op (if (pairp ins) (car ins) nil))
+         (r (if (and (pairp ins) (pairp (cdr ins))) (nth 1 ins) nil))
+         (next (if (and (pairp xs) (pairp (cdr xs))) (nth 1 xs) nil)))
     (cond
       ((and (eq op 'tst-bm) (equal ins (list 'tst-bm r 0 2)) (xa-be-a64-in-list-p r fixr)
-            (eq (car next) 'bcond) (equal (nth 1 next) "ne"))
+            (pairp next) (or (eq (car next) 'bcond) (eq (car next) 'bcond-far)) (equal (nth 1 next) "ne"))
        (xa-be-a64-leaf-strip-head (cdr (cdr xs)) fixr acc))
+      ((and (eq op 'tst-bm) (equal ins (list 'tst-bm r 0 2)) (xa-be-a64-in-list-p r fixr)
+            (pairp next) (or (eq (car next) 'bcond) (eq (car next) 'bcond-far)) (equal (nth 1 next) "eq"))
+       (let* ((tgt (nth 2 next))
+              (tail (xa-be-a64-leaf-skip-cold-edge (cdr (cdr xs)) tgt 8)))
+         (cond
+           ((null tail) (xa-rev-prepend acc xs))
+           ((xa-be-a64-leaf-lbl-targeted-p tail tgt)
+            (xa-rev-prepend acc (cons (list 'lbl tgt) tail)))
+           (t (xa-be-a64-leaf-strip-head tail fixr acc)))))
       ((eq op 'mov-rr)
        (let ((new (xa-be-x64-leaf-drop-reg r fixr nil)))
          (xa-be-a64-leaf-strip-head (cdr xs)

@@ -284,6 +284,8 @@ func xaBeLeafOpTagLoc(_ op: Any?, _ xloc: Any?) -> Any? {
         return ("imm", xaBeLeafIvWord(xaAirVOpArg1(op)).1)
     } else if (pairp(xloc) && (xaBeX64LeafInP(xloc.0, ["gpr", "mem"])) != nil && numberp(xloc.1)) {
         return (xloc.0, xloc.1)
+    } else if (pairp(xloc) && xloc.0 == "mem-sp" && pairp(xloc.1) && numberp(xloc.1.0)) {
+        return ("mem", xloc.1.0)
     } else {
         return ["unk"]
     }
@@ -1486,7 +1488,7 @@ func xaBeLeafPromoStep(_ ins: Any?, _ isa: Any?, _ scratch: Any?) -> Any? {
             return "bad"
         } else {
             switch op {
-            case "lbl", "nop", "ret", "b", "bcond", "cbz", "cbnz", "tbz", "tbnz", "cmp-i", "cmn-i", "cmp-i12", "cmn-i12", "tst-bm", "tst-bm0", "ccmp-i", "cmp-r", "cmp-r-asr63", "tst-r", "cmp-r-lsl", "cmp-r-lsr", "cmp-r-asr", "tst-r-lsl", "tst-r-lsr", "tst-r-asr", "str-x", "str-w", "str-h", "str-b", "stur-x", "stur-w", "stur-h", "stur-b", "str-rx", "str-rw", "str-rh", "str-rb", "stp-off", "ldr-d", "ldr-s", "ldur-d", "ldur-s", "str-d", "str-s", "stur-d", "stur-s", "ldr-rd", "ldr-rs", "str-rd", "str-rs", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fsqrt-d", "frintm-d", "frintp-d", "frintz-d", "fmov-dd", "fcvt-ds", "fcvt-sd", "fmadd-d", "fmsub-d", "fcmp-d", "fcsel-d", "fmov-dx", "scvtf-dx":
+            case "lbl", "nop", "ret", "b", "bcond", "cbz", "cbnz", "tbz", "tbnz", "cmp-i", "cmn-i", "cmp-i12", "cmn-i12", "tst-bm", "tst-bm0", "ccmp-i", "cmp-r", "cmp-r-asr63", "tst-r", "cmp-r-lsl", "cmp-r-lsr", "cmp-r-asr", "tst-r-lsl", "tst-r-lsr", "tst-r-asr", "str-x", "str-w", "str-h", "str-b", "stur-x", "stur-w", "stur-h", "stur-b", "str-rx", "str-rw", "str-rh", "str-rb", "stp-off", "ldr-d", "ldr-s", "ldur-d", "ldur-s", "str-d", "str-s", "stur-d", "stur-s", "ldr-rd", "ldr-rs", "str-rd", "str-rs", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fsqrt-d", "frintm-d", "frintp-d", "frintz-d", "fmov-dd", "fcvt-ds", "fcvt-sd", "fmadd-d", "fmsub-d", "fcmp-d", "fcsel-d", "fmov-dx", "scvtf-dx", "v-movi0", "fmov-di":
                 return "keep"
             case "ldp-off":
                 if (nth(1, ins) == scratch || nth(2, ins) == scratch) {

@@ -1160,8 +1160,8 @@ function xaBeA64EmitDivrem(opstr, d0Ty, dstXloc, opA, opB, attrs, locMap, vmap, 
   const loadA = al_bool((!(ra === ag)));
   const loadB = al_bool((!(rb === bg)));
   const rD = ((dg >= 0n) ? dg : 16n);
-  const s0 = (al_truthy(saveT0) ? xaBeA64EmitStoreOff(sym("x"), ra, 29n, tmp0, 17n, st) : st);
-  const s1 = (al_truthy(saveT1) ? xaBeA64EmitStoreOff(sym("x"), rb, 29n, tmp1, 17n, s0) : s0);
+  const s0 = (al_truthy(saveT0) ? xaBeA64StoreGpr(xaBeA64MemXloc(tmp0, fr), ra, st) : st);
+  const s1 = (al_truthy(saveT1) ? xaBeA64StoreGpr(xaBeA64MemXloc(tmp1, fr), rb, s0) : s0);
   const s2 = (
     al_truthy(loadA)
       ? (() => {
@@ -1203,16 +1203,8 @@ function xaBeA64EmitDivrem(opstr, d0Ty, dstXloc, opA, opB, attrs, locMap, vmap, 
       : xaBeA64Emit([divOp, rD, ra, rb], s4)
   );
   const s6 = xaBeA64WrapRegWidth(rD, wty, true, s5);
-  const s7 = (
-    (al_truthy(saveT1) && (!(rb === rD)))
-      ? xaBeA64EmitLoadOff(sym("x"), rb, 29n, tmp1, 17n, s6)
-      : s6
-  );
-  const s8 = (
-    (al_truthy(saveT0) && (!(ra === rD)))
-      ? xaBeA64EmitLoadOff(sym("x"), ra, 29n, tmp0, 17n, s7)
-      : s7
-  );
+  const s7 = ((al_truthy(saveT1) && (!(rb === rD))) ? xaBeA64LoadGpr(xaBeA64MemXloc(tmp1, fr), rb, s6) : s6);
+  const s8 = ((al_truthy(saveT0) && (!(ra === rD))) ? xaBeA64LoadGpr(xaBeA64MemXloc(tmp0, fr), ra, s7) : s7);
   return xaBeA64StoreGpr(dstXloc, rD, s8);
 }
 
@@ -1243,13 +1235,13 @@ function xaBeA64EmitAddrAdd(addrReg, opBase, opOff, locMap, vmap, fr, dataMap, s
       return xaBeA64Emit([sym("add-r"), addrReg, addrReg, 17n], __th_3);
     } else {
       const t0 = xaBeA64PickGprTemp(((bg >= 0n) ? [addrReg, bg] : [addrReg]));
-      const tmp2 = xaBeA64FrTmp2(fr);
+      const tmp2 = xaBeA64MemXloc(xaBeA64FrTmp2(fr), fr);
       const __th_1 = st;
-      const __th_2 = xaBeA64EmitStoreOff(sym("x"), t0, 29n, tmp2, 17n, __th_1);
+      const __th_2 = xaBeA64StoreGpr(tmp2, t0, __th_1);
       const __th_3 = xaBeA64LoadOpGpr(opOff, t0, locMap, vmap, fr, null, dataMap, __th_2);
       const __th_4 = xaBeA64LoadOpGpr(opBase, addrReg, locMap, vmap, fr, null, dataMap, __th_3);
       const __th_5 = xaBeA64Emit([sym("add-r"), addrReg, addrReg, t0], __th_4);
-      return xaBeA64EmitLoadOff(sym("x"), t0, 29n, tmp2, 17n, __th_5);
+      return xaBeA64LoadGpr(tmp2, t0, __th_5);
     }
   }
 }
@@ -1539,14 +1531,14 @@ function xaBeA64StoreToMem(ty, baseReg, disp, opVal, atomP, locMap, vmap, fr, da
       return xaBeA64EmitStoreOff(sym("b"), 17n, baseReg, disp, 17n, __th_4);
     } else {
       const t0 = xaBeA64PickGprTemp([baseReg]);
-      const tmp1 = xaBeA64FrTmp1(fr);
+      const tmp1 = xaBeA64MemXloc(xaBeA64FrTmp1(fr), fr);
       const __th_1 = st;
-      const __th_2 = xaBeA64EmitStoreOff(sym("x"), t0, 29n, tmp1, 17n, __th_1);
+      const __th_2 = xaBeA64StoreGpr(tmp1, t0, __th_1);
       const __th_3 = xaBeA64LoadOpGpr(opVal, t0, locMap, vmap, fr, null, dataMap, __th_2);
       const __th_4 = xaBeA64Emit([sym("cmp-i"), t0, 0n], __th_3);
       const __th_5 = xaBeA64Emit([sym("cset"), t0, "ne"], __th_4);
       const __th_6 = xaBeA64EmitStoreOff(sym("b"), t0, baseReg, disp, th, __th_5);
-      return xaBeA64EmitLoadOff(sym("x"), t0, 29n, tmp1, 17n, __th_6);
+      return xaBeA64LoadGpr(tmp1, t0, __th_6);
     }
   } else {
     const wk = (al_equal(ty, "i8") ? sym("b") : (al_equal(ty, "i16") ? sym("h") : (al_equal(ty, "i32") ? sym("w") : sym("x"))));
@@ -1565,12 +1557,12 @@ function xaBeA64StoreToMem(ty, baseReg, disp, opVal, atomP, locMap, vmap, fr, da
       return xaBeA64EmitStoreOff(wk, 17n, baseReg, disp, 17n, __th_2);
     } else {
       const t0 = xaBeA64PickGprTemp([baseReg]);
-      const tmp1 = xaBeA64FrTmp1(fr);
+      const tmp1 = xaBeA64MemXloc(xaBeA64FrTmp1(fr), fr);
       const __th_1 = st;
-      const __th_2 = xaBeA64EmitStoreOff(sym("x"), t0, 29n, tmp1, 17n, __th_1);
+      const __th_2 = xaBeA64StoreGpr(tmp1, t0, __th_1);
       const __th_3 = xaBeA64LoadOpGpr(opVal, t0, locMap, vmap, fr, null, dataMap, __th_2);
       const __th_4 = xaBeA64EmitStoreOff(wk, t0, baseReg, disp, th, __th_3);
-      return xaBeA64EmitLoadOff(sym("x"), t0, 29n, tmp1, 17n, __th_4);
+      return xaBeA64LoadGpr(tmp1, t0, __th_4);
     }
   }
 }
@@ -1680,8 +1672,8 @@ function xaBeA64EmitIdxAddr(areg, opBase, opIdx, opSc, opDisp, locMap, vmap, fr,
     const forb1 = ((sg >= 0n) ? cons(sg, forb0) : forb0);
     const forb = ((dg >= 0n) ? cons(dg, forb1) : forb1);
     const t0 = xaBeA64PickGprTemp(forb);
-    const tmp1 = xaBeA64FrTmp1(fr);
-    const s0 = xaBeA64EmitStoreOff(sym("x"), t0, 29n, tmp1, 17n, st);
+    const tmp1 = xaBeA64MemXloc(xaBeA64FrTmp1(fr), fr);
+    const s0 = xaBeA64StoreGpr(tmp1, t0, st);
     const s1 = xaBeA64LoadOpGpr(opIdx, t0, locMap, vmap, fr, null, dataMap, s0);
     const s2 = ((scVal === 1n) ? s1 : ((scVal === 2n) ? xaBeA64Emit([sym("ubfm"), t0, t0, 63n, 62n], s1) : ((scVal === 4n) ? xaBeA64Emit([sym("ubfm"), t0, t0, 62n, 61n], s1) : ((scVal === 8n) ? xaBeA64Emit([sym("ubfm"), t0, t0, 61n, 60n], s1) : ((scVal >= 0n) ? (() => {
       const __th_1 = s1;
@@ -1711,7 +1703,7 @@ function xaBeA64EmitIdxAddr(areg, opBase, opIdx, opSc, opDisp, locMap, vmap, fr,
         ? xaBeA64EmitAddOff(areg, areg, dispVal, 17n, s4)
         : s4
     );
-    return xaBeA64EmitLoadOff(sym("x"), t0, 29n, tmp1, 17n, s5);
+    return xaBeA64LoadGpr(tmp1, t0, s5);
   }
 }
 

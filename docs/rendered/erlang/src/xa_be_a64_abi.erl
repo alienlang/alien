@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 182 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 188 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_a64_rt_variadic_p/1, xa_be_a64_rt_nogc_p/1, xa_be_a64_rt_fixed_arity_1/1, xa_be_a64_gpr_id/1, xa_be_a64_fpr_id/1, xa_be_a64_fr_counted_p/1, xa_be_a64_fr_frameless_p/1, xa_be_a64_fr_n_tot/1, xa_be_a64_fr_stage_start/1, xa_be_a64_fr_saved_roots/1, xa_be_a64_fr_saved_raw_offs/1, xa_be_a64_fr_saved_rawsave/1, xa_be_a64_fr_saved_fpsave/1, xa_be_a64_fr_raw_map/1, xa_be_a64_fr_tmp0/1, xa_be_a64_fr_tmp1/1, xa_be_a64_fr_tmp2/1, xa_be_a64_fr_tmp3/1, xa_be_a64_fr_tot_below/1, xa_be_a64_fr_vrep_m/1, xa_be_a64_fr_has_simd/1, xa_be_a64_fr_live_m/1, xa_be_a64_fr_prof_fid/1, xa_be_a64_fr_prof_off/1, xa_be_a64_fr_alloca_base/1, xa_be_a64_fr_alloca_map/1, xa_be_a64_fr_pos_after_prof/1, xa_be_a64_fr_tier2_out_bytes/1, xa_be_a64_fr_csp_call_sites/1, xa_be_a64_fr_sp_rel_p/1, xa_be_a64_attr_flag_p/2, xa_be_a64_switch_jtbl_scan/4, xa_be_a64_switch_jtbl_info_fn/3, xa_be_a64_switch_jtbl_info/2, xa_be_a64_scan_raw_slots/6, xa_be_a64_vregs_has_simd_p/3, xa_be_a64_split_raw_slots/5, xa_be_a64_map_16b_slots/3, xa_be_a64_map_8b_slots/3, xa_be_a64_extract_root_regs/2, xa_be_a64_map_saved_regs/3, xa_be_a64_count_args_kinds/4, xa_be_a64_term_stage_need/1, xa_be_a64_movs_need_tmp_p/1, xa_be_a64_parcopies_need_tmp_p/1, xa_be_a64_term_may_use_tmp_p/3, xa_be_a64_fn_uses_tmp_p/5, xa_be_a64_scan_blk_frame/6, xa_be_a64_scan_fn_frame/7, xa_be_a64_ra_loc/2, xa_be_a64_build_frame_with_scan/6, xa_be_a64_mem_xloc/2, xa_be_a64_resolve_loc_typed/3, xa_be_a64_resolve_loc/2, xa_be_a64_gc_slot_off/1, xa_be_a64_stage_slot_off/2, xa_be_a64_stage_argv_off/2, xa_be_a64_emit/2, xa_be_a64_emit_cold/2, xa_be_a64_new_lbl/2, xa_be_a64_new_data_lbl/2, xa_be_a64_emit_imm64/3, xa_be_a64_emit_add_off/5, xa_be_a64_emit_load_off/6, xa_be_a64_emit_store_off/6, xa_be_a64_emit_bitm/7, xa_be_a64_op_fpr_id/1, xa_be_a64_pick_temp_loop/2, xa_be_a64_pick_gpr_temp/1, xa_be_a64_pick_fpr_temp/1, xa_be_a64_load_gpr/3, xa_be_a64_store_gpr/3, xa_be_a64_load_fpr/4, xa_be_a64_fpr_save_st/5, xa_be_a64_fpr_rest_st/5, xa_be_a64_store_fpr/4, xa_be_a64_mov_xloc/4, xa_be_a64_resolve_parcopy_fast/1, xa_be_a64_emit_parcopy_movs/3, xa_be_a64_emit_static_f64_box/3, xa_be_a64_emit_raw_str_data/3, xa_be_a64_emit_byte_list_data/2, xa_be_a64_emit_i32_list_data/2, xa_be_a64_load_const_reg/5, xa_be_a64_vreg_loc/4, xa_be_a64_load_op_gpr/8, xa_be_a64_load_op_fpr_with_tmp/8, xa_be_a64_load_op_fpr/7, xa_be_a64_store_const_xloc/5, xa_be_a64_move_op_to_xloc/8, xa_be_a64_mir_use_kind/1, xa_be_a64_mir_mk_use_cfg/5, xa_be_a64_rep_fp_simd_p/1, xa_be_a64_mir_add_uses_nofixed/4, xa_be_a64_mir_add_uses_raw/9, xa_be_a64_mir_build_defs_loop/12, xa_be_a64_mir_build_defs/11, xa_be_a64_alloc_const_fast_p/1, xa_be_a64_use_cnt_get/2, xa_be_a64_use_cnt_has/2, xa_be_a64_count_fn_uses_v/4, xa_be_a64_build_mir_with_scan_nhr_csp/5, xa_be_a64_build_mir/2, xa_be_a64_lower_inst_op_c/7, xa_be_a64_lower_call_core/7, xa_be_a64_csp_call_op_p/1, xa_be_a64_csp_insts_ok_p/3, xa_be_a64_csp_blks_ok_p/3, xa_be_a64_csp_count_eq/5, xa_be_a64_csp_count_eq_insts/5, xa_be_a64_csp_cold_unshared_p/5, xa_be_a64_csp_blks_unshared_p/3, xa_be_a64_cold_csp_ok_p/1, xa_be_a64_csp_mode_ok_p/3, xa_be_a64_mir_cold_call/2, xa_be_a64_csp_sites_insts/7, xa_be_a64_csp_sites_blks/6, xa_be_a64_csp_call_sites/2, xa_be_a64_t2_collect_ro_lbls/2, xa_be_a64_t2_rodata_scan/4, xa_be_a64_t2_fmt_rodata/2, xa_be_a64_mir_dump_root/0, xa_be_a64_mir_dump_ev_data/3, xa_be_a64_mir_dump_ev/2, xa_be_a64_mir_dump_head/3, xa_be_a64_csp_ev_cut_p/1, xa_be_a64_csp_ev_noreturn_p/1, xa_be_a64_csp_ev_const/5, xa_be_a64_csp_ev_push/3, xa_be_a64_csp_ev_st_span/1, xa_be_a64_csp_ev_fspan/2, xa_be_a64_csp_ev_xb_drop/2, xa_be_a64_csp_ev_xb_drop_acc/3, xa_be_a64_csp_ev_xb_step/2, xa_be_a64_csp_ev_vnil_p/4, xa_be_a64_csp_ev_pro_src_ok/5, xa_be_a64_csp_ev_fpsave_p/1, xa_be_a64_csp_ev_pro_op_p/1, xa_be_a64_csp_ev_pro_p/4, xa_be_a64_csp_ev_pro_end/5, xa_be_a64_csp_ev_hdr/4, xa_be_a64_csp_ev_pend/6, xa_be_a64_csp_ev_hdr_count/3, xa_be_a64_csp_ev_frame_from/3, xa_be_a64_csp_ev_frame/1, xa_be_a64_csp_ev_ret_ahead_p/3, xa_be_a64_csp_ev_fwd_p/3, xa_be_a64_csp_ev_scrub_end/3, xa_be_a64_csp_ev_origin/3, xa_be_a64_csp_ev_calls/4, xa_be_a64_csp_ev_cs_p/2, xa_be_a64_csp_ev_axb/2, xa_be_a64_csp_ev_spans/6, xa_be_a64_csp_ev_mv_cut_p/1, xa_be_a64_csp_ev_scut_p/1, xa_be_a64_csp_ev_acc_ents/4, xa_be_a64_csp_ev_saves/5, xa_be_a64_csp_ev_run_start/2, xa_be_a64_csp_ev_sp_hits_p/3, xa_be_a64_csp_ev_ld_span/1, xa_be_a64_csp_ev_word_src/4, xa_be_a64_csp_ev_last_store/4, xa_be_a64_csp_ev_no_load_p/4, xa_be_a64_csp_ev_first_touch/6, xa_be_a64_csp_ev_site_p/7, xa_be_a64_csp_ev_nil_src_p/4, xa_be_a64_csp_ev_class/2, xa_be_a64_csp_ev_plan/8, xa_be_a64_csp_ev_plan_text/3, xa_be_a64_csp_ev_sites/7, xa_be_a64_csp_ev_text/1]).
 
@@ -1266,6 +1266,35 @@ xa_be_a64_build_xlocs(Vregs, I, N, Locs, Fr, Acc) ->
             xa_be_a64_build_xlocs(Vregs, al_wrap((I + 1)), N, Locs, Fr, al_cons(Xloc, Acc))
     end.
 
+%% True when block instruction vector `insts` contains any op (`l.cas`/`l.xchg`/`l.xadd`/`l.icache.flush`) that shifts SP.
+% local
+xa_be_a64_blk_has_atomic_p(Insts, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false ->
+            Op = xa_be_a64_op_str(xa_air_inst_op(xa_air_v_inst_at(Insts, I))),
+            case ((Op =:= "l.cas") orelse
+                (Op =:= "l.xchg") orelse
+                (Op =:= "l.xadd") orelse
+                (Op =:= "l.icache.flush")) of
+                true -> true;
+                false -> xa_be_a64_blk_has_atomic_p(Insts, al_wrap((I + 1)), N)
+            end
+    end.
+
+%% True when any block in `blks` contains an op (`l.cas`/`l.xchg`/`l.xadd`/`l.icache.flush`) that shifts SP in body code.
+% local
+xa_be_a64_fn_has_atomic_p(Blks, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false ->
+            Insts = xa_air_blk_insts(xa_air_v_blk_at(Blks, I)),
+            case al_truthy(xa_be_a64_blk_has_atomic_p(Insts, 0, xa_air_v_ninsts(Insts))) of
+                true -> true;
+                false -> xa_be_a64_fn_has_atomic_p(Blks, al_wrap((I + 1)), N)
+            end
+    end.
+
 %% Compute the complete 16B-aligned AArch64 stack frame layout using a precomputed `(max-stage has-call has-sw has-fp)` scan.
 xa_be_a64_build_frame_with_scan(AirFn, Mfn, RaRes, VrepM, Fscan, ForceFrameP) ->
     Blks = xa_air_fn_blocks(AirFn),
@@ -1439,7 +1468,8 @@ xa_be_a64_build_frame_with_scan(AirFn, Mfn, RaRes, VrepM, Fscan, ForceFrameP) ->
                 (ProfFid =:= nil orelse ProfFid =:= []) andalso
                 (T2Out =:= 0) andalso
                 (TotalBelow > 256) andalso
-                (TotalBelow =< 4080));
+                (TotalBelow =< 4080) andalso
+                (not al_truthy(xa_be_a64_fn_has_atomic_p(Blks, 0, Nb))));
         false -> nil
     end,
     Fr = al_vec([
@@ -1526,9 +1556,15 @@ xa_be_a64_resolve_loc_typed(Loc, SimdP, Fr) ->
                         false -> case (Tag =:= 'scratch-slot') of
                             true -> xa_be_a64_mem_xloc(xa_be_a64_fr_tmp0(Fr), Fr);
                             false -> case (Tag =:= 'fp-tmp') of
-                                true -> al_cons('mem-16tmp', xa_be_a64_fr_tmp0(Fr));
+                                true -> case al_truthy(xa_be_a64_fr_has_simd(Fr)) of
+                                    true -> al_cons('mem-16tmp', xa_be_a64_fr_tmp0(Fr));
+                                    false -> xa_be_a64_mem_xloc(xa_be_a64_fr_tmp0(Fr), Fr)
+                                end;
                                 false -> case (Tag =:= 'fp-tmp2') of
-                                    true -> al_cons('mem-16tmp', xa_be_a64_fr_tmp1(Fr));
+                                    true -> case al_truthy(xa_be_a64_fr_has_simd(Fr)) of
+                                        true -> al_cons('mem-16tmp', xa_be_a64_fr_tmp1(Fr));
+                                        false -> xa_be_a64_mem_xloc(xa_be_a64_fr_tmp1(Fr), Fr)
+                                    end;
                                     false -> case (Tag =:= 'simd-tmp') of
                                         true -> al_cons('mem-simd', xa_be_a64_fr_tmp0(Fr));
                                         false -> case (Tag =:= 'simd-tmp2') of
@@ -1877,16 +1913,69 @@ xa_be_a64_resolve_parcopy_fast(Pairs) ->
         end
     end.
 
-%% Lower a cycle-free RA parallel-copy move list into AArch64 instructions.
-xa_be_a64_emit_parcopy_movs(Movs, Fr, St) ->
+%% True when RA location `loc` is an FP parcopy scratch marker (`fp-tmp` or `fp-tmp2`).
+% local
+xa_be_a64_fp_tmp_loc_p(Loc) ->
+    ((is_list(Loc) andalso Loc =/= []) andalso
+        ((al_car(Loc) =:= 'fp-tmp') orelse (al_car(Loc) =:= 'fp-tmp2'))).
+
+%% True when any move in `movs` pairs a GPR with `fp-tmp`/`fp-tmp2` (mixed GPR/FP cycle that must use memory temps).
+% local
+xa_be_a64_movs_gpr_fptmp_p(Movs) ->
+    case (Movs =:= nil orelse Movs =:= []) of
+        true -> nil;
+        false -> case al_truthy(begin
+            M = al_car(Movs),
+            D = al_nth(1, M),
+            S = al_nth(2, M),
+            case case al_truthy(xa_be_a64_fp_tmp_loc_p(D)) of
+                true ->
+                    (is_list(S) andalso (xa_be_a64_gpr_id(S) >= 0));
+                false -> nil
+            end of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case al_truthy(xa_be_a64_fp_tmp_loc_p(S)) of
+                        true ->
+                            (is_list(D) andalso (xa_be_a64_gpr_id(D) >= 0));
+                        false -> nil
+                    end
+            end
+        end) of
+            true -> true;
+            false -> xa_be_a64_movs_gpr_fptmp_p(al_cdr(Movs))
+        end
+    end.
+
+%% Resolve one parcopy endpoint; when `reg-fp-p`, lower `fp-tmp`/`fp-tmp2` to reserved scratch FPRs `d31`/`d30`
+%% so FPR cycles and scalar FP slot swaps preserve full 128-bit lanes and 64-bit scalar A-CSP tokens without `stur-q`/`ldur-q`.
+% local
+xa_be_a64_resolve_parcopy_loc(Loc, RegFpP, Fr) ->
+    case (al_truthy(RegFpP) andalso (is_list(Loc) andalso Loc =/= []) andalso (al_car(Loc) =:= 'fp-tmp')) of
+        true -> al_cons(fpr, 31);
+        false -> case (al_truthy(RegFpP) andalso
+            (is_list(Loc) andalso Loc =/= []) andalso
+            (al_car(Loc) =:= 'fp-tmp2')) of
+            true -> al_cons(fpr, 30);
+            false -> xa_be_a64_resolve_loc(Loc, Fr)
+        end
+    end.
+
+%% Tail loop lowering resolved parcopy `movs` with `reg-fp-p` controlling `d31`/`d30` vs memory temps.
+% local
+xa_be_a64_emit_parcopy_movs_loop(Movs, RegFpP, Fr, St) ->
     case (Movs =:= nil orelse Movs =:= []) of
         true -> St;
         false ->
             M = al_car(Movs),
-            Dloc = xa_be_a64_resolve_loc(al_nth(1, M), Fr),
-            Sloc = xa_be_a64_resolve_loc(al_nth(2, M), Fr),
-            xa_be_a64_emit_parcopy_movs(al_cdr(Movs), Fr, xa_be_a64_mov_xloc(Dloc, Sloc, Fr, St))
+            Dloc = xa_be_a64_resolve_parcopy_loc(al_nth(1, M), RegFpP, Fr),
+            Sloc = xa_be_a64_resolve_parcopy_loc(al_nth(2, M), RegFpP, Fr),
+            xa_be_a64_emit_parcopy_movs_loop(al_cdr(Movs), RegFpP, Fr, xa_be_a64_mov_xloc(Dloc, Sloc, Fr, St))
     end.
+
+%% Lower a cycle-free RA parallel-copy move list into AArch64 instructions.
+xa_be_a64_emit_parcopy_movs(Movs, Fr, St) ->
+    xa_be_a64_emit_parcopy_movs_loop(Movs, (not al_truthy(xa_be_a64_movs_gpr_fptmp_p(Movs))), Fr, St).
 
 %% Emit an 8B-aligned immutable f64 heap box (header 4312 + bits) in `.data` and load its tag-5 pointer.
 xa_be_a64_emit_static_f64_box(Bits, Reg, St) ->

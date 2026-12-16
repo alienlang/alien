@@ -342,42 +342,6 @@
 ;;; Post-If-Conversion Pure Straight-Line AIR-L Inliner
 ;;; ============================================================================
 
-;; Check if block `blk` is a pure 3-inst fixnum type-guard (`l.val.bits p; l.and 7; l.eq 0; br c next trap`).
-;; Returns `(list pnm next-id bits-inst m1-nm c2-nm)` or nil.
-(def xa-air-opt-l-sl-fix-guard (blk blks blkidx)
-  (let* ((insts (xa-air-blk-insts blk))
-         (tm (xa-air-blk-term blk)))
-    (if (or (not (fx= (vec-len insts) 3)) (null tm)
-            (xa-air-opt-tags-has-p (xa-air-blk-attrs blk) "handler")
-            (not (equal (str (xa-air-term-op tm)) "br")))
-      nil
-      (let* ((i0 (vec-ref insts 0)) (i1 (vec-ref insts 1)) (i2 (vec-ref insts 2))
-             (targs (xa-air-term-args tm)))
-        (if (and (equal (str (xa-air-inst-op i0)) "l.val.bits")
-                 (equal (str (xa-air-inst-op i1)) "l.and")
-                 (equal (str (xa-air-inst-op i2)) "l.eq")
-                 (fx= (xa-list-len targs) 3)
-                 (eq (xa-air-v-op-tag (nth 1 targs)) 'blk-ref) (null (nth 2 (nth 1 targs)))
-                 (eq (xa-air-v-op-tag (nth 2 targs)) 'blk-ref) (null (nth 2 (nth 2 targs)))
-                 (pairp (xa-air-inst-args i0)) (eq (xa-air-v-op-tag (car (xa-air-inst-args i0))) 'var))
-          (let* ((b0 (xa-air-v-dst-name (car (xa-air-inst-dsts i0))))
-                 (a1 (xa-air-inst-args i1))
-                 (m1 (xa-air-v-dst-name (car (xa-air-inst-dsts i1))))
-                 (a2 (xa-air-inst-args i2))
-                 (c2 (xa-air-v-dst-name (car (xa-air-inst-dsts i2))))
-                 (tid (get blkidx (nth 1 (nth 1 targs))))
-                 (fid (get blkidx (nth 1 (nth 2 targs)))))
-            (if (and (pairp a1) (pairp (cdr a1)) (equal (nth 0 a1) (list 'var b0)) (equal (nth 1 a1) (list 'imm-i 7))
-                     (pairp a2) (pairp (cdr a2)) (equal (nth 0 a2) (list 'var m1)) (equal (nth 1 a2) (list 'imm-i 0))
-                     (equal (nth 0 targs) (list 'var c2))
-                     (numberp tid) (numberp fid)
-                     (let* ((fb (vec-ref blks fid)) (ft (xa-air-blk-term fb)))
-                       (and (fx= (vec-len (xa-air-blk-insts fb)) 0)
-                            (not (null ft)) (equal (str (xa-air-term-op ft)) "trap"))))
-              (list (xa-air-v-op-arg1 (car (xa-air-inst-args i0))) tid i0 m1 c2)
-              nil))
-          nil)))))
-
 ;; True when none of the dropped peeled-guard temporary SSA names in `drops` are referenced by `insts` or `rv`.
 (def- xa-air-opt-l-sl-drops-unused-p (drops insts rv)
   (cond
@@ -2388,19 +2352,36 @@
 
 ;; Extract `(list var 'lo|'hi bound)` from a single-sided signed `i64` comparison against an imm32, else nil.
 (def- xa-air-opt-l-af-sbnd (cn fdef valtbl)
-  (let* ((di (get fdef cn)) (as (if (null di) nil (xa-air-inst-args di))))
-    (if (not (fx= (xa-list-len as) 2)) nil
-      (let* ((op (str (xa-air-inst-op di))) (a0 (nth 0 as)) (a1 (nth 1 as))
-             (v0 (eq (xa-air-v-op-tag a0) 'var)) (i1 (eq (xa-air-v-op-tag a1) 'imm-i))
-             (i0 (eq (xa-air-v-op-tag a0) 'imm-i)) (v1 (eq (xa-air-v-op-tag a1) 'var))
+  (let* ((di (get fdef cn))
+         (as (if (null di) nil (xa-air-inst-args di))))
+    (if (not (fx= (xa-list-len as) 2))
+      nil
+      (let* ((op (str (xa-air-inst-op di)))
+             (a0 (nth 0 as))
+             (a1 (nth 1 as))
+             (v0 (eq (xa-air-v-op-tag a0) 'var))
+             (i1 (eq (xa-air-v-op-tag a1) 'imm-i))
+             (i0 (eq (xa-air-v-op-tag a0) 'imm-i))
+             (v1 (eq (xa-air-v-op-tag a1) 'var))
              (x (cond ((and v0 i1) (xa-air-v-op-arg1 a0)) ((and i0 v1) (xa-air-v-op-arg1 a1)) (t nil)))
              (k (cond ((and v0 i1) (xa-air-v-op-arg1 a1)) ((and i0 v1) (xa-air-v-op-arg1 a0)) (t nil)))
-             (nop (if v0 op (cond ((equal op "l.ge") "l.le") ((equal op "l.gt") "l.lt") ((equal op "l.le") "l.ge") ((equal op "l.lt") "l.gt") (t "")))))
-        (if (or (null x) (not (numberp k)) (f64p k) (not (xa-air-opt-kb-imm32-p k))
-                (not (equal (str (xa-air-v-op-type (list 'var x) valtbl)) "i64"))) nil
-          (cond ((equal nop "l.ge") (list x 'lo k)) ((and (equal nop "l.gt") (< k 2147483647)) (list x 'lo (+ k 1)))
-                ((equal nop "l.le") (list x 'hi k)) ((and (equal nop "l.lt") (> k -2147483648)) (list x 'hi (- k 1)))
-                (t nil)))))))
+             (nop
+               (cond
+                 (v0 op)
+                 ((equal op "l.ge") "l.le")
+                 ((equal op "l.gt") "l.lt")
+                 ((equal op "l.le") "l.ge")
+                 ((equal op "l.lt") "l.gt")
+                 (t ""))))
+        (cond
+          ((or (null x) (not (numberp k)) (f64p k) (not (xa-air-opt-kb-imm32-p k))
+               (not (equal (str (xa-air-v-op-type (list 'var x) valtbl)) "i64")))
+           nil)
+          ((equal nop "l.ge") (list x 'lo k))
+          ((and (equal nop "l.gt") (< k 2147483647)) (list x 'lo (+ k 1)))
+          ((equal nop "l.le") (list x 'hi k))
+          ((and (equal nop "l.lt") (> k -2147483648)) (list x 'hi (- k 1)))
+          (t nil))))))
 
 ;; True when `op` is a `var` defined as `(h.const nil)` (or `'sym` `"t"` when `want-t` is true).
 (def- xa-air-opt-l-af-hconst-p (op fdef want-t)
