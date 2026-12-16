@@ -704,7 +704,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       o2_p,
       preempt_p,
       target,
-      xa_stream_add_fn_ir(ir, int64_t{4194304}, sst),
+      xa_stream_add_fn_ir_fused(ir, int64_t{4194304}, sst),
       xa_acr_c_max_frame(mf, ir)
     );
   }

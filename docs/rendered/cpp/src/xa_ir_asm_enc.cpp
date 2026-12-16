@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 247 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 250 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -617,7 +617,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_enc_aluri_raw(auto op, auto dst, auto imm, auto acc);
 [[nodiscard]] AlVal xa_relax_p1_align16(auto ins, auto rem, auto oldp, auto newp, auto vbase, auto acnt, auto tbla, auto tbl1, auto acc);
 [[nodiscard]] AlVal xa_relax_p1_align8(auto ins, auto rem, auto oldp, auto newp, auto vbase, auto acnt, auto tbla, auto tbl1, auto acc);
-[[nodiscard]] AlVal xa_stream_pass1_align_cursor(auto insts, auto pos, auto origin, auto evts, auto meta);
+[[nodiscard]] AlVal xa_stream_pass1_align_cursor(auto insts, auto pos, auto origin, auto evts, auto meta, auto fuse_p);
 [[nodiscard]] AlVal xa_stream_add_fn_ir(auto insts, auto vbase, auto sst);
 [[nodiscard]] AlVal xa_stream_resolve_loop(auto revacc, auto tbl, auto out);
 [[nodiscard]] AlVal xa_stream_finish_elf_parts(auto sst, auto rtdata, auto udata, auto bsssize, auto note_desc);
@@ -5734,16 +5734,43 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
+/// True when `insts` contains no explicit short-branch opcodes `6` (`jcc-s`) or `8` (`jmp-s`),
+/// so fusing `(1 4 5) (19 5)` into 1-byte `leave` cannot shift an explicit short branch across an alignment directive.
+[[nodiscard]] AlVal xa_stream_no_short_br_p(auto insts) {
+  if (al_is_null(insts)) {
+    return true;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto op = al_head(al_head(insts));
+    return (al_equal(op, int64_t{6}) || al_equal(op, int64_t{8}));
+  }())) {
+    return nullptr;
+  } else {
+    return xa_stream_no_short_br_p(al_tail(insts));
+  }
+}
+
 /// Fused pass-1 scan over one function's numeric IR. The public cursor is a byte run since the last event;
 /// the inner loop keeps the run's origin fixed and only computes its length when it records an event.
-[[nodiscard]] AlVal xa_stream_pass1_align_fn(auto insts, auto pos, auto run, auto evts, auto meta) {
-  return xa_stream_pass1_align_cursor(insts, pos, al_fx_sub(pos, run), evts, meta);
+[[nodiscard]] AlVal xa_stream_pass1_align_fn(auto insts, auto pos, auto run, auto evts, auto meta, auto fuse_p) {
+  return xa_stream_pass1_align_cursor(insts, pos, al_fx_sub(pos, run), evts, meta, fuse_p);
+}
+
+/// True when `ins` is `(1 4 5)` (`mov rsp, rbp`) immediately followed by `(19 5)` (`pop rbp`),
+/// which encodes identically as 1-byte `leave` (`0xC9`) on System V x86-64 ELF64 (saving 3 B).
+// local
+[[nodiscard]] AlVal xa_stream_leave_pair_p(auto ins, auto rest) {
+  return ((al_head(al_tail(ins)) == int64_t{4}) &&
+    (al_head(al_tail(al_tail(ins))) == int64_t{5}) &&
+    al_is_pair(rest) &&
+    al_is_pair(al_head(rest)) &&
+    al_equal(al_head(al_head(rest)), int64_t{19}) &&
+    al_equal(al_head(al_tail(al_head(rest))), int64_t{5}));
 }
 
 /// Sizes instructions and records compact label, branch and alignment events. `meta` packs
 /// hasbr|acnt<<1|nlbls<<21. Returns nil if symbolic opcodes require normalization.
 // local
-[[nodiscard]] AlVal xa_stream_pass1_align_cursor(auto insts, auto pos, auto origin, auto evts, auto meta) {
+[[nodiscard]] AlVal xa_stream_pass1_align_cursor(auto insts, auto pos, auto origin, auto evts, auto meta, auto fuse_p) {
   if (al_is_null(insts)) {
     return al_list(
       pos,
@@ -5768,10 +5795,32 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             pos,
             pos,
             al_cons(al_cons(al_shl(al_fx_sub(pos, origin), int64_t{6}), al_cons(pa, lbl)), evts),
-            al_fx_add(meta, int64_t{2097152})
+            al_fx_add(meta, int64_t{2097152}),
+            fuse_p
           );
         }
         case int64_t{1}:
+        {
+          if (al_truthy(fuse_p) && al_truthy(xa_stream_leave_pair_p(ins, rest))) {
+            return xa_stream_pass1_align_cursor(
+              al_tail(rest),
+              al_fx_add(pos, int64_t{1}),
+              origin,
+              evts,
+              meta,
+              fuse_p
+            );
+          } else {
+            return xa_stream_pass1_align_cursor(
+              rest,
+              al_fx_add(pos, int64_t{3}),
+              origin,
+              evts,
+              meta,
+              fuse_p
+            );
+          }
+        }
         case int64_t{22}:
         case int64_t{23}:
         case int64_t{24}:
@@ -5782,7 +5831,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         case int64_t{29}:
         case int64_t{30}:
         {
-          return xa_stream_pass1_align_cursor(rest, al_fx_add(pos, int64_t{3}), origin, evts, meta);
+          return xa_stream_pass1_align_cursor(
+            rest,
+            al_fx_add(pos, int64_t{3}),
+            origin,
+            evts,
+            meta,
+            fuse_p
+          );
         }
         case int64_t{2}:
         case int64_t{14}:
@@ -5801,7 +5857,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
               return al_fx_add(int64_t{7}, sib);
             }
           }();
-          return xa_stream_pass1_align_cursor(rest, al_fx_add(pos, sz), origin, evts, meta);
+          return xa_stream_pass1_align_cursor(rest, al_fx_add(pos, sz), origin, evts, meta, fuse_p);
         }
         case int64_t{3}:
         case int64_t{39}:
@@ -5819,13 +5875,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
               return al_fx_add(int64_t{7}, sib);
             }
           }();
-          return xa_stream_pass1_align_cursor(rest, al_fx_add(pos, sz), origin, evts, meta);
+          return xa_stream_pass1_align_cursor(rest, al_fx_add(pos, sz), origin, evts, meta, fuse_p);
         }
         case int64_t{4}:
         {
           const auto t1 = al_tail(ins);
           const auto sz = xa_movri_size(al_head(t1), al_head(al_tail(t1)));
-          return xa_stream_pass1_align_cursor(rest, al_fx_add(pos, sz), origin, evts, meta);
+          return xa_stream_pass1_align_cursor(rest, al_fx_add(pos, sz), origin, evts, meta, fuse_p);
         }
         case int64_t{5}:
         {
@@ -5837,13 +5893,21 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             next,
             next,
             al_cons(al_cons((al_shl(al_fx_sub(pos, origin), int64_t{6}) | int64_t{5}), al_cons(pa, lbl)), evts),
-            (meta | int64_t{1})
+            (meta | int64_t{1}),
+            fuse_p
           );
         }
         case int64_t{6}:
         case int64_t{8}:
         {
-          return xa_stream_pass1_align_cursor(rest, al_fx_add(pos, int64_t{2}), origin, evts, meta);
+          return xa_stream_pass1_align_cursor(
+            rest,
+            al_fx_add(pos, int64_t{2}),
+            origin,
+            evts,
+            meta,
+            fuse_p
+          );
         }
         case int64_t{7}:
         {
@@ -5855,12 +5919,20 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             next,
             next,
             al_cons(al_cons((al_shl(al_fx_sub(pos, origin), int64_t{6}) | int64_t{7}), al_cons(pa, lbl)), evts),
-            (meta | int64_t{1})
+            (meta | int64_t{1}),
+            fuse_p
           );
         }
         case int64_t{9}:
         {
-          return xa_stream_pass1_align_cursor(rest, al_fx_add(pos, int64_t{5}), origin, evts, meta);
+          return xa_stream_pass1_align_cursor(
+            rest,
+            al_fx_add(pos, int64_t{5}),
+            origin,
+            evts,
+            meta,
+            fuse_p
+          );
         }
         case int64_t{10}:
         case int64_t{11}:
@@ -5872,29 +5944,43 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         {
           const auto args = al_tail(ins);
           const auto sz = al_if((op == int64_t{266}), [&]() { return xa_add32ri_size(al_head(args), al_head(al_tail(args))); }, [&]() { return xa_aluri_size(al_head(args), al_head(al_tail(args))); });
-          return xa_stream_pass1_align_cursor(rest, al_fx_add(pos, sz), origin, evts, meta);
+          return xa_stream_pass1_align_cursor(rest, al_fx_add(pos, sz), origin, evts, meta, fuse_p);
         }
         case int64_t{13}:
         {
           const auto t1 = al_tail(ins);
           const auto sz = xa_testri_size(al_head(t1), al_head(al_tail(t1)));
-          return xa_stream_pass1_align_cursor(rest, al_fx_add(pos, sz), origin, evts, meta);
+          return xa_stream_pass1_align_cursor(rest, al_fx_add(pos, sz), origin, evts, meta, fuse_p);
         }
         case int64_t{15}:
         case int64_t{16}:
         case int64_t{17}:
         {
-          return xa_stream_pass1_align_cursor(rest, al_fx_add(pos, int64_t{7}), origin, evts, meta);
+          return xa_stream_pass1_align_cursor(
+            rest,
+            al_fx_add(pos, int64_t{7}),
+            origin,
+            evts,
+            meta,
+            fuse_p
+          );
         }
         case int64_t{18}:
         case int64_t{19}:
         {
           const auto sz = ((al_head(al_tail(ins)) >= int64_t{8}) ? int64_t{2} : int64_t{1});
-          return xa_stream_pass1_align_cursor(rest, al_fx_add(pos, sz), origin, evts, meta);
+          return xa_stream_pass1_align_cursor(rest, al_fx_add(pos, sz), origin, evts, meta, fuse_p);
         }
         case int64_t{21}:
         {
-          return xa_stream_pass1_align_cursor(rest, al_fx_add(pos, int64_t{1}), origin, evts, meta);
+          return xa_stream_pass1_align_cursor(
+            rest,
+            al_fx_add(pos, int64_t{1}),
+            origin,
+            evts,
+            meta,
+            fuse_p
+          );
         }
         case int64_t{34}:
         case int64_t{35}:
@@ -5905,12 +5991,20 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             al_fx_add(pos, xa_shiftri_size(al_nth(int64_t{2}, ins))),
             origin,
             evts,
-            meta
+            meta,
+            fuse_p
           );
         }
         case int64_t{37}:
         {
-          return xa_stream_pass1_align_cursor(rest, al_fx_add(pos, int64_t{4}), origin, evts, meta);
+          return xa_stream_pass1_align_cursor(
+            rest,
+            al_fx_add(pos, int64_t{4}),
+            origin,
+            evts,
+            meta,
+            fuse_p
+          );
         }
         case int64_t{50}:
         case int64_t{51}:
@@ -5921,13 +6015,16 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             next,
             next,
             al_cons((al_shl(al_fx_sub(pos, origin), int64_t{6}) | op), evts),
-            al_fx_add(meta, int64_t{2})
+            al_fx_add(meta, int64_t{2}),
+            fuse_p
           );
         }
         default: break;
       }
     }
-    if (((op == int64_t{191}) || (op == int64_t{267})) && al_is_null(al_tail(ins))) {
+    if (al_is_int(op) &&
+      ((op == int64_t{191}) || (op == int64_t{267})) &&
+      al_is_null(al_tail(ins))) {
       const auto m = ((op == int64_t{267}) ? int64_t{63} : int64_t{31});
       const auto next = al_fx_add(pos, (al_fx_sub(int64_t{0}, pos) & m));
       return xa_stream_pass1_align_cursor(
@@ -5935,7 +6032,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         next,
         next,
         al_cons((al_shl(al_fx_sub(pos, origin), int64_t{6}) | m), evts),
-        al_fx_add(meta, ((op == int64_t{267}) ? int64_t{10} : int64_t{6}))
+        al_fx_add(meta, ((op == int64_t{267}) ? int64_t{10} : int64_t{6})),
+        fuse_p
       );
     } else if (al_is_int(op)) {
       return xa_stream_pass1_align_cursor(
@@ -5943,7 +6041,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         al_fx_add(pos, xa_inst_size(ins, pos)),
         origin,
         evts,
-        meta
+        meta,
+        fuse_p
       );
     } else {
       return nullptr;
@@ -6316,15 +6415,26 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         }
         case int64_t{1}:
         {
-          const auto fields = al_tail(ins);
-          return xa_stream_fn_pass2_loop(
-            rest,
-            al_fx_add(va, int64_t{3}),
-            gtbl,
-            ltbl,
-            brflags,
-            al_cons(xa_enc_rr_word(int64_t{137}, al_head(fields), al_head(al_tail(fields))), acc)
-          );
+          if (al_truthy(xa_stream_leave_pair_p(ins, rest))) {
+            return xa_stream_fn_pass2_loop(
+              al_tail(rest),
+              al_fx_add(va, int64_t{1}),
+              gtbl,
+              ltbl,
+              brflags,
+              al_cons(int64_t{72057594037928137LL}, acc)
+            );
+          } else {
+            const auto fields = al_tail(ins);
+            return xa_stream_fn_pass2_loop(
+              rest,
+              al_fx_add(va, int64_t{3}),
+              gtbl,
+              ltbl,
+              brflags,
+              al_cons(xa_enc_rr_word(int64_t{137}, al_head(fields), al_head(al_tail(fields))), acc)
+            );
+          }
         }
         case int64_t{2}:
         case int64_t{14}:
@@ -6921,8 +7031,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Fallback pass-2 loop for rare unaligned `vbase` values where `align8`/`align16` padding depends on `pos` rather than `vbase + pos`.
-[[nodiscard]] AlVal xa_stream_fn_pass2_unaligned(auto insts, auto pos, auto vbase, auto gtbl, auto ltbl, auto brflags, auto acc) {
+/// Fallback pass-2 loop for rare unaligned `vbase` values or functions with explicit short branches (`fuse-p = nil`).
+[[nodiscard]] AlVal xa_stream_fn_pass2_unaligned(auto insts, auto pos, auto vbase, auto gtbl, auto ltbl, auto brflags, auto acc, auto fuse_p) {
   if (al_is_null(insts)) {
     return acc;
   } else {
@@ -6933,6 +7043,33 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto xar_case_k = op;
     if (al_is_int(xar_case_k)) {
       switch (al_int(xar_case_k)) {
+        case int64_t{1}:
+        {
+          if (al_truthy(fuse_p) && al_truthy(xa_stream_leave_pair_p(ins, rest))) {
+            return xa_stream_fn_pass2_unaligned(
+              al_tail(rest),
+              al_fx_add(pos, int64_t{1}),
+              vbase,
+              gtbl,
+              ltbl,
+              brflags,
+              al_cons(int64_t{72057594037928137LL}, acc),
+              fuse_p
+            );
+          } else {
+            const auto fields = al_tail(ins);
+            return xa_stream_fn_pass2_unaligned(
+              rest,
+              al_fx_add(pos, int64_t{3}),
+              vbase,
+              gtbl,
+              ltbl,
+              brflags,
+              al_cons(xa_enc_rr_word(int64_t{137}, al_head(fields), al_head(al_tail(fields))), acc),
+              fuse_p
+            );
+          }
+        }
         case int64_t{50}:
         {
           const auto pad = xa_align8_pad(al_narrow<int64_t>(pos));
@@ -6943,7 +7080,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             gtbl,
             ltbl,
             brflags,
-            xa_push_zeros_raw(pad, acc)
+            xa_push_zeros_raw(pad, acc),
+            fuse_p
           );
         }
         case int64_t{51}:
@@ -6968,7 +7106,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             gtbl,
             ltbl,
             brflags,
-            xa_push_nops_raw(pad, acc)
+            xa_push_nops_raw(pad, acc),
+            fuse_p
           );
         }
         case int64_t{5}:
@@ -6992,7 +7131,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                 va,
                 al_if(al_is_int(lbl), [&]() { return ltbl; }, [&]() { return gtbl; }),
                 acc
-              )
+              ),
+              fuse_p
             );
           } else {
             return xa_stream_fn_pass2_unaligned(
@@ -7008,7 +7148,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                 va,
                 al_if(al_is_int(lbl), [&]() { return ltbl; }, [&]() { return gtbl; }),
                 acc
-              )
+              ),
+              fuse_p
             );
           }
         }
@@ -7030,7 +7171,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                 va,
                 al_if(al_is_int(lbl), [&]() { return ltbl; }, [&]() { return gtbl; }),
                 acc
-              )
+              ),
+              fuse_p
             );
           } else {
             return xa_stream_fn_pass2_unaligned(
@@ -7046,7 +7188,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                 va,
                 al_if(al_is_int(lbl), [&]() { return ltbl; }, [&]() { return gtbl; }),
                 acc
-              )
+              ),
+              fuse_p
             );
           }
         }
@@ -7055,7 +7198,16 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     }
     const auto sz = xa_inst_size(ins, pos);
     const auto nacc = xa_stream_fn_enc_inst(ins, va, gtbl, ltbl, acc);
-    return xa_stream_fn_pass2_unaligned(rest, al_fx_add(pos, sz), vbase, gtbl, ltbl, brflags, nacc);
+    return xa_stream_fn_pass2_unaligned(
+      rest,
+      al_fx_add(pos, sz),
+      vbase,
+      gtbl,
+      ltbl,
+      brflags,
+      nacc,
+      fuse_p
+    );
   }
 }
 
@@ -7075,23 +7227,31 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Dispatch pass-2 encoding to the aligned fast path (when `vbase` satisfies `xa-align-req-mask`) or unaligned fallback.
+/// Dispatch pass-2 encoding to the aligned fast path (when `fuse-p` and `vbase` satisfies `xa-align-req-mask`) or fallback.
 // local
-[[nodiscard]] AlVal xa_stream_fn_pass2(auto insts, auto pos, auto vbase, auto gtbl, auto ltbl, auto brflags, auto acc) {
-  if (((vbase & int64_t{63}) == int64_t{0}) ||
-    ((vbase & xa_align_req_mask(insts, int64_t{15})) == int64_t{0})) {
+[[nodiscard]] AlVal xa_stream_fn_pass2(auto insts, auto pos, auto vbase, auto gtbl, auto ltbl, auto brflags, auto acc, auto fuse_p) {
+  if (al_truthy(fuse_p) &&
+    (((vbase & int64_t{63}) == int64_t{0}) ||
+      ((vbase & xa_align_req_mask(insts, int64_t{15})) == int64_t{0}))) {
     return xa_stream_fn_pass2_loop(insts, al_fx_add(vbase, pos), gtbl, ltbl, brflags, acc);
   } else {
-    return xa_stream_fn_pass2_unaligned(insts, pos, vbase, gtbl, ltbl, brflags, acc);
+    return xa_stream_fn_pass2_unaligned(insts, pos, vbase, gtbl, ltbl, brflags, acc, fuse_p);
   }
 }
 
 /// Per-function streaming assembler: runs pass-1 sizing (normalizing symbolic IR on demand), applies fast-path
-/// or relaxed label layout, and encodes pass-2 bytes.
-[[nodiscard]] AlVal xa_stream_add_fn_ir_norm(auto ninsts, auto pos, auto vbase, auto gtbl, auto acc) {
-  const auto p1 = xa_stream_pass1_align_fn(ninsts, pos, int64_t{0}, nullptr, int64_t{0});
+/// or relaxed label layout, and encodes pass-2 bytes. `fuse-p` enables 1-byte `leave` fusion for compiler-generated streams.
+[[nodiscard]] AlVal xa_stream_add_fn_ir_norm(auto ninsts, auto pos, auto vbase, auto gtbl, auto acc, auto fuse_p) {
+  const auto p1 = xa_stream_pass1_align_fn(ninsts, pos, int64_t{0}, nullptr, int64_t{0}, fuse_p);
   if (al_is_null(p1)) {
-    return xa_stream_add_fn_ir_norm(xa_norm_insts_loop(ninsts, nullptr), pos, vbase, gtbl, acc);
+    return xa_stream_add_fn_ir_norm(
+      xa_norm_insts_loop(ninsts, nullptr),
+      pos,
+      vbase,
+      gtbl,
+      acc,
+      fuse_p
+    );
   } else {
     const auto endpos = al_nth(int64_t{0}, p1);
     const auto tailrun = al_nth(int64_t{1}, p1);
@@ -7102,7 +7262,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       return al_list(
         endpos,
         gtbl,
-        xa_stream_fn_pass2(ninsts, pos, vbase, gtbl, nullptr, nullptr, acc)
+        xa_stream_fn_pass2(ninsts, pos, vbase, gtbl, nullptr, nullptr, acc, fuse_p)
       );
     } else if (al_is_null(hasbr)) {
       const auto fevts = al_reverse(evts);
@@ -7116,8 +7276,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       );
       const auto gtbl1 = al_head(tp);
       const auto ltbl1 = al_tail(tp);
-      const auto nacc = xa_stream_fn_pass2(ninsts, pos, vbase, gtbl1, ltbl1, nullptr, acc);
-      return al_list(endpos, gtbl1, nacc);
+      return al_list(
+        endpos,
+        gtbl1,
+        xa_stream_fn_pass2(ninsts, pos, vbase, gtbl1, ltbl1, nullptr, acc, fuse_p)
+      );
     } else {
       const auto fevts = al_reverse(evts);
       const auto usemap = (nlbls > int64_t{8});
@@ -7134,10 +7297,20 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       );
       const auto newpos = al_fx_add(al_head(rel), tailrun);
       const auto gtbl1 = al_nth(int64_t{1}, rel);
-      const auto ltbl1 = al_nth(int64_t{2}, rel);
-      const auto brflags = al_nth(int64_t{3}, rel);
-      const auto nacc = xa_stream_fn_pass2(ninsts, pos, vbase, gtbl1, ltbl1, brflags, acc);
-      return al_list(newpos, gtbl1, nacc);
+      return al_list(
+        newpos,
+        gtbl1,
+        xa_stream_fn_pass2(
+          ninsts,
+          pos,
+          vbase,
+          gtbl1,
+          al_nth(int64_t{2}, rel),
+          al_nth(int64_t{3}, rel),
+          acc,
+          fuse_p
+        )
+      );
     }
   }
 }
@@ -7149,7 +7322,21 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     al_head(sst),
     vbase,
     al_nth(int64_t{1}, sst),
-    al_nth(int64_t{2}, sst)
+    al_nth(int64_t{2}, sst),
+    nullptr
+  );
+}
+
+/// Stream-encode compiler-generated AIR->x64 IR, enabling 1-byte `leave` fusion when no explicit short branches appear.
+[[nodiscard]] AlVal xa_stream_add_fn_ir_fused(auto insts, auto vbase, auto sst) {
+  const auto ninsts = xa_x64_compact_tc_stores(xa_norm_insts(insts));
+  return xa_stream_add_fn_ir_norm(
+    ninsts,
+    al_head(sst),
+    vbase,
+    al_nth(int64_t{1}, sst),
+    al_nth(int64_t{2}, sst),
+    xa_stream_no_short_br_p(ninsts)
   );
 }
 

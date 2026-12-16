@@ -1283,7 +1283,7 @@ func xaInitParQuotesLoop(quos any, slot any, o2p any, qenv any, csst any) any {
 		a1 := xaInitEmitQvalDst(qv, 0, slot, qenv, nil)
 		a2 := alCons([]any{17, qlbl, 0}, a1)
 		ir := reverse(a2)
-		nsst := xaStreamAddFnIrNorm(ir, alHead(csst), 0, nth(1, csst), nth(2, csst))
+		nsst := xaStreamAddFnIrNorm(ir, alHead(csst), 0, nth(1, csst), nth(2, csst), nil)
 		return xaInitParQuotesLoop(alTail(quos), slot, o2p, qenv, nsst)
 	}
 }
@@ -1351,7 +1351,7 @@ func xaInitStreamSeqQuotes(quos any, slot any, qenv any, vbase any, sst any) any
 		qlbl := xaInitQenvLbl("xq_", alHead(ent), alAt(qenv, 3))
 		a1 := xaInitEmitQvalDst(alTail(ent), 0, slot, qenv, nil)
 		ir := reverse(alCons([]any{17, qlbl, 0}, a1))
-		nsst := xaStreamAddFnIrNorm(ir, alHead(sst), vbase, nth(1, sst), nth(2, sst))
+		nsst := xaStreamAddFnIrNorm(ir, alHead(sst), vbase, nth(1, sst), nth(2, sst), nil)
 		return xaInitStreamSeqQuotes(alTail(quos), slot, qenv, vbase, nsst)
 	}
 }
@@ -2630,14 +2630,20 @@ func xaParStreamFn(insts0 any, sst any, sdefs any) any {
 	pos := alHead(sst)
 	gtbl := nth(1, sst)
 	acc := nth(2, sst)
-	p1 := xaStreamPass1AlignFn(insts, pos, 0, nil, 0)
+	fuseP := xaStreamNoShortBrP(insts)
+	p1 := xaStreamPass1AlignFn(insts, pos, 0, nil, 0, fuseP)
 	if (p1 == nil) {
-		out := xaStreamAddFnIr(insts, 0, sst)
-		return alCons(out, xaParCollectStrDefs(insts, nth(1, out), sdefs))
+		ninsts := xaNormInsts(insts)
+		out := xaStreamAddFnIrFused(ninsts, 0, sst)
+		return alCons(out, xaParCollectStrDefs(ninsts, nth(1, out), sdefs))
 	} else {
 		nlbls := nth(3, p1)
 		if (nlbls == 0) {
-			return alCons([]any{alHead(p1), gtbl, xaStreamFnPass2Loop(insts, pos, gtbl, nil, nil, acc)}, sdefs)
+			return alCons([]any{
+				alHead(p1),
+				gtbl,
+				func() any { if alTruthy(fuseP) { return xaStreamFnPass2Loop(insts, pos, gtbl, nil, nil, acc) }; return xaStreamFnPass2Unaligned(insts, pos, 0, gtbl, nil, nil, acc, nil) }(),
+			}, sdefs)
 		} else {
 			evts := reverse(nth(2, p1))
 			usemap := (nlbls > 8)
@@ -2653,7 +2659,7 @@ func xaParStreamFn(insts0 any, sst any, sdefs any) any {
 				}
 			}()
 			g1 := nth(1, lay)
-			a1 := xaStreamFnPass2Loop(insts, pos, g1, nth(2, lay), nth(3, lay), acc)
+			a1 := func() any { if alTruthy(fuseP) { return xaStreamFnPass2Loop(insts, pos, g1, nth(2, lay), nth(3, lay), acc) }; return xaStreamFnPass2Unaligned(insts, pos, 0, g1, nth(2, lay), nth(3, lay), acc, nil) }()
 			return alCons([]any{alHead(lay), g1, a1}, xaParAddEventDefs(evts, g1, sdefs))
 		}
 	}

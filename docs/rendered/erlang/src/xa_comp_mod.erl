@@ -1121,7 +1121,7 @@ xa_init_par_quotes_loop(Quos, Slot, O2p, Qenv, Csst) ->
             A1 = xa_init_emit_qval_dst(Qv, 0, Slot, Qenv, nil),
             A2 = al_cons([17, Qlbl, 0], A1),
             Ir = lists:reverse(A2),
-            Nsst = xa_stream_add_fn_ir_norm(Ir, al_car(Csst), 0, al_nth(1, Csst), al_nth(2, Csst)),
+            Nsst = xa_stream_add_fn_ir_norm(Ir, al_car(Csst), 0, al_nth(1, Csst), al_nth(2, Csst), nil),
             xa_init_par_quotes_loop(al_cdr(Quos), Slot, O2p, Qenv, Nsst)
     end.
 
@@ -1191,7 +1191,7 @@ xa_init_stream_seq_quotes(Quos, Slot, Qenv, Vbase, Sst) ->
             Qlbl = xa_init_qenv_lbl("xq_", al_car(Ent), al_at(Qenv, 3)),
             A1 = xa_init_emit_qval_dst(al_cdr(Ent), 0, Slot, Qenv, nil),
             Ir = lists:reverse(al_cons([17, Qlbl, 0], A1)),
-            Nsst = xa_stream_add_fn_ir_norm(Ir, al_car(Sst), Vbase, al_nth(1, Sst), al_nth(2, Sst)),
+            Nsst = xa_stream_add_fn_ir_norm(Ir, al_car(Sst), Vbase, al_nth(1, Sst), al_nth(2, Sst), nil),
             xa_init_stream_seq_quotes(al_cdr(Quos), Slot, Qenv, Vbase, Nsst)
     end.
 
@@ -2479,15 +2479,25 @@ xa_par_stream_fn(Insts0, Sst, Sdefs) ->
     Pos = al_car(Sst),
     Gtbl = al_nth(1, Sst),
     Acc = al_nth(2, Sst),
-    P1 = xa_stream_pass1_align_fn(Insts, Pos, 0, nil, 0),
+    FuseP = xa_stream_no_short_br_p(Insts),
+    P1 = xa_stream_pass1_align_fn(Insts, Pos, 0, nil, 0, FuseP),
     case (P1 =:= nil orelse P1 =:= []) of
         true ->
-            Out = xa_stream_add_fn_ir(Insts, 0, Sst),
-            al_cons(Out, xa_par_collect_str_defs(Insts, al_nth(1, Out), Sdefs));
+            Ninsts = xa_norm_insts(Insts),
+            Out = xa_stream_add_fn_ir_fused(Ninsts, 0, Sst),
+            al_cons(Out, xa_par_collect_str_defs(Ninsts, al_nth(1, Out), Sdefs));
         false ->
             Nlbls = al_nth(3, P1),
             case (Nlbls =:= 0) of
-                true -> al_cons([al_car(P1), Gtbl, xa_stream_fn_pass2_loop(Insts, Pos, Gtbl, nil, nil, Acc)], Sdefs);
+                true ->
+                    al_cons([
+    al_car(P1),
+    Gtbl,
+    case al_truthy(FuseP) of
+        true -> xa_stream_fn_pass2_loop(Insts, Pos, Gtbl, nil, nil, Acc);
+        false -> xa_stream_fn_pass2_unaligned(Insts, Pos, 0, Gtbl, nil, nil, Acc, nil)
+    end
+], Sdefs);
                 false ->
                     Evts = lists:reverse(al_nth(2, P1)),
                     Usemap = (Nlbls > 8),
@@ -2508,7 +2518,10 @@ xa_par_stream_fn(Insts0, Sst, Sdefs) ->
                             [al_car(P1), al_car(Tp), al_cdr(Tp), nil]
                     end,
                     G1 = al_nth(1, Lay),
-                    A1 = xa_stream_fn_pass2_loop(Insts, Pos, G1, al_nth(2, Lay), al_nth(3, Lay), Acc),
+                    A1 = case al_truthy(FuseP) of
+                        true -> xa_stream_fn_pass2_loop(Insts, Pos, G1, al_nth(2, Lay), al_nth(3, Lay), Acc);
+                        false -> xa_stream_fn_pass2_unaligned(Insts, Pos, 0, G1, al_nth(2, Lay), al_nth(3, Lay), Acc, nil)
+                    end,
                     al_cons([al_car(Lay), G1, A1], xa_par_add_event_defs(Evts, G1, Sdefs))
             end
     end.

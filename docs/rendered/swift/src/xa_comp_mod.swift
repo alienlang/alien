@@ -1047,7 +1047,7 @@ func xaInitParQuotesLoop(_ quos: Any?, _ slot: Any?, _ o2p: Any?, _ qenv: Any?, 
         let a1 = xaInitEmitQvalDst(qv, 0, slot, qenv, nil)
         let a2 = ([17, qlbl, 0], a1)
         let ir = reverse(a2)
-        let nsst = xaStreamAddFnIrNorm(ir, csst.0, 0, nth(1, csst), nth(2, csst))
+        let nsst = xaStreamAddFnIrNorm(ir, csst.0, 0, nth(1, csst), nth(2, csst), nil)
         return xaInitParQuotesLoop(quos.1, slot, o2p, qenv, nsst)
     }
 }
@@ -1108,7 +1108,7 @@ func xaInitStreamSeqQuotes(_ quos: Any?, _ slot: Any?, _ qenv: Any?, _ vbase: An
         let qlbl = xaInitQenvLbl("xq_", ent.0, qenv[3])
         let a1 = xaInitEmitQvalDst(ent.1, 0, slot, qenv, nil)
         let ir = reverse(([17, qlbl, 0], a1))
-        let nsst = xaStreamAddFnIrNorm(ir, sst.0, vbase, nth(1, sst), nth(2, sst))
+        let nsst = xaStreamAddFnIrNorm(ir, sst.0, vbase, nth(1, sst), nth(2, sst), nil)
         return xaInitStreamSeqQuotes(quos.1, slot, qenv, vbase, nsst)
     }
 }
@@ -2260,14 +2260,20 @@ func xaParStreamFn(_ insts0: Any?, _ sst: Any?, _ sdefs: Any?) -> Any? {
     let pos = sst.0
     let gtbl = nth(1, sst)
     let acc = nth(2, sst)
-    let p1 = xaStreamPass1AlignFn(insts, pos, 0, nil, 0)
+    let fuseP = xaStreamNoShortBrP(insts)
+    let p1 = xaStreamPass1AlignFn(insts, pos, 0, nil, 0, fuseP)
     if p1 == nil {
-        let out = xaStreamAddFnIr(insts, 0, sst)
-        return (out, xaParCollectStrDefs(insts, nth(1, out), sdefs))
+        let ninsts = xaNormInsts(insts)
+        let out = xaStreamAddFnIrFused(ninsts, 0, sst)
+        return (out, xaParCollectStrDefs(ninsts, nth(1, out), sdefs))
     } else {
         let nlbls = nth(3, p1)
         if nlbls == 0 {
-            return ([p1.0, gtbl, xaStreamFnPass2Loop(insts, pos, gtbl, nil, nil, acc)], sdefs)
+            return ([
+                p1.0,
+                gtbl,
+                (fuseP != nil ? xaStreamFnPass2Loop(insts, pos, gtbl, nil, nil, acc) : xaStreamFnPass2Unaligned(insts, pos, 0, gtbl, nil, nil, acc, nil))
+            ], sdefs)
         } else {
             let evts = reverse(nth(2, p1))
             let usemap = nlbls > 8
@@ -2283,7 +2289,7 @@ func xaParStreamFn(_ insts0: Any?, _ sst: Any?, _ sdefs: Any?) -> Any? {
                 }
             }())
             let g1 = nth(1, lay)
-            let a1 = xaStreamFnPass2Loop(insts, pos, g1, nth(2, lay), nth(3, lay), acc)
+            let a1 = (fuseP != nil ? xaStreamFnPass2Loop(insts, pos, g1, nth(2, lay), nth(3, lay), acc) : xaStreamFnPass2Unaligned(insts, pos, 0, g1, nth(2, lay), nth(3, lay), acc, nil))
             return ([lay.0, g1, a1], xaParAddEventDefs(evts, g1, sdefs))
         }
     }
