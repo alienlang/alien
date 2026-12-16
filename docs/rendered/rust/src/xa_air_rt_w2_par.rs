@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 50 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 51 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -6595,6 +6595,21 @@ pub fn xa_air_rt_w2p_routines() -> Val {
         xa_air_rt_w2p_actor_routines(),
         xa_air_rt_w2p_tcp_routines(),
         xa_air_rt_w2p_pool_grow_routines(),
+        xa_air_rt_w2p_sym_sweep_routines(),
+        xa_air_rt_w2p_st_sym_core()
+    ])
+}
+
+/// Lazy Wave 2 Parallel routine aggregator keeping lock/xfer/pool/tcp/grow bodies unexpanded until reachable.
+pub fn xa_air_rt_w2p_routines_lazy() -> Val {
+    xa_air_rt_w2p_concat(vec![
+        xa_air_rt_w2p_lock_codec_routines_lazy(),
+        xa_air_rt_w2p_xfer_routines_lazy(),
+        xa_air_rt_w2p_sym_routines(),
+        xa_air_rt_w2p_pool_routines_lazy(),
+        xa_air_rt_w2p_actor_routines(),
+        xa_air_rt_w2p_tcp_routines_lazy(),
+        xa_air_rt_w2p_pool_grow_routines_lazy(),
         xa_air_rt_w2p_sym_sweep_routines(),
         xa_air_rt_w2p_st_sym_core()
     ])

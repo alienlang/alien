@@ -1194,7 +1194,17 @@ func xaAirRtW1nLazyList(rs any, kind any, ntbl any, acc any) any {
 func xaAirRtW1nExpandLazyTag(ltag any) any {
 	kind := alHead(alTail(ltag))
 	it := alHead(alTail(alTail(ltag)))
-	ntbl := func() any { if alEq(kind, alSym("w1n")) { return xaAirRtW1nNtbl() }; return xaAirRtW1dBytesNtbl() }()
+	ntbl := func() any {
+		if alEq(kind, alSym("w1n")) {
+			return xaAirRtW1nNtbl()
+		} else if alEq(kind, alSym("w1d")) {
+			return xaAirRtW1dBytesNtbl()
+		} else if alEq(kind, alSym("w2p")) {
+			return nil
+		} else {
+			panic("xa-air-rt-w1n: unknown lazy routine kind")
+		}
+	}()
 	nvec := xaAirRtW1nFillNmap(ntbl, map[any]any{})
 	smap := xaAirRtW1nMakeSmap(xaAirRtW1nStmpl())
 	return xaAirRtW1nExpandOne(it, nvec, smap)
