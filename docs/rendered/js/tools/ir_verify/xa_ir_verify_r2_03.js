@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 52 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 56 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2210,6 +2210,45 @@ function xavAirNegStrEqCases() {
   ];
 }
 
+/**
+ * Walk backward in `[s, j]` from a fixnum tag test on `tr` to find a preceding `(25 tr r2)` (`or tr, r2`),
+ * skipping only aligned 8-byte `[rbp+off]` frame-slot stores (`op 3` / `op 142`, recording every overwritten
+ * offset in `killed`) and pure non-store single-GPR ops (`xav-fx-slot-skip-p`, recording every written GPR
+ * bit in `ekm`). Returns `(values or-idx ekm killed)`, with `or-idx = -1` if no sound `or` is reached.
+ */
+/** @param {XaiInstVec} imap @param {bigint} s @param {bigint} j @param {bigint} tr @param {bigint} ekm @param {XaiIntList} killed @returns {[bigint, bigint, XaiIntList]} */
+function xavFxGuardFindOr(imap, s, j, tr, ekm, killed) {
+  if ((j < s)) {
+    return [-1n, ekm, killed];
+  } else {
+    const ins = al_at(imap, j);
+    const op = head(ins);
+    if (((op === 25n) &&
+      al_equal(xavI1(ins), tr) &&
+      al_truthy(fixnump(xavI2(ins))) &&
+      (xavI2(ins) >= 0n) &&
+      (xavI2(ins) < 16n))) {
+      return [j, ekm, killed];
+    } else if ((((op === 3n) || (op === 142n)) && al_equal(xavI1(ins), 5n))) {
+      const off = xavI2(ins);
+      if ((numberp(off) && ((off & 7n) === 0n) && (off <= -16n))) {
+        return xavFxGuardFindOr(imap, s, al_wrap((j - 1n)), tr, ekm, cons(off, killed));
+      } else {
+        return [-1n, ekm, killed];
+      }
+    } else if (al_truthy(xavFxSlotSkipP(ins, tr))) {
+      const wm = xavGprWriteSuperset(ins);
+      if (((wm === 65535n) || (!((wm & (xavBitm(tr) | 32n)) === 0n)))) {
+        return [-1n, ekm, killed];
+      } else {
+        return xavFxGuardFindOr(imap, s, al_wrap((j - 1n)), tr, (ekm | wm), killed);
+      }
+    } else {
+      return [-1n, ekm, killed];
+    }
+  }
+}
+
 /** Expected rejection reasons for `xav-air-neg-str-eq-cases`. */
 /** @returns {XaiStrPairList} */
 function xavAirNegStrEqExpected() {
@@ -2225,6 +2264,211 @@ function xavAirNegStrEqExpected() {
     cons(
       "air-mir-neg-rt-b-str-eq-raw-gc-root",
       "xfn_streq_neg_3@11: R1 violation: raw/uninit value live in GC-root slot at call rt_b_str_eq"
+    )
+  ];
+}
+
+/**
+ * Positive MIR fixtures for `xav-fx-guard-find-or`: a fused `(or tr, r2) ... (test|and tr, 7)` fixnum guard with an
+ * intervening aligned `[rbp+off]` spill (exact `run_media_tests.aln` `xfn_433` shape) or pure unrelated GPR op.
+ */
+/** @returns {readonly unknown[]} */
+function xavAirMirPosOrSpill() {
+  return [
+    xavAmirPos(
+      "air-mir-pos-or-spill-slot-and-reg",
+      "xfn_orsp_pos_1",
+      2n,
+      true,
+      [0n, "xfn_orsp_pos_1"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 2n],
+      [18n, 3n],
+      [20n, 7n],
+      [12n, 4n, 64n],
+      [4n, 11n, 7n],
+      [28n, 7n, 7n],
+      [5n, "e", 10n],
+      [1n, 11n, 7n],
+      [0n, 10n],
+      [3n, 5n, -40n, 11n],
+      [25n, 11n, 2n],
+      [3n, 5n, -48n, 11n],
+      [13n, 11n, 7n],
+      [5n, "ne", 20n],
+      [1n, 0n, 2n],
+      [2n, 11n, 5n, -40n],
+      [23n, 0n, 11n],
+      [3n, 5n, -40n, 0n],
+      [2n, 2n, 5n, -40n],
+      [1n, 6n, 2n],
+      [4n, 7n, 7n],
+      [9n, "rt_add2"],
+      [0n, 20n],
+      [2n, 3n, 5n, -16n],
+      [1n, 4n, 5n],
+      [19n, 5n],
+      [21n]
+    ),
+    xavAmirPos(
+      "air-mir-pos-or-spill-and7-reg",
+      "xfn_orsp_pos_2",
+      2n,
+      true,
+      [0n, "xfn_orsp_pos_2"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 2n],
+      [18n, 3n],
+      [20n, 7n],
+      [12n, 4n, 64n],
+      [4n, 2n, 7n],
+      [28n, 7n, 7n],
+      [5n, "e", 10n],
+      [1n, 2n, 7n],
+      [0n, 10n],
+      [1n, 11n, 6n],
+      [25n, 11n, 2n],
+      [3n, 5n, -48n, 11n],
+      [4n, 9n, 0n],
+      [31n, 11n, 7n],
+      [5n, "ne", 20n],
+      [23n, 2n, 2n],
+      [1n, 6n, 2n],
+      [4n, 7n, 7n],
+      [9n, "rt_add2"],
+      [0n, 20n],
+      [2n, 3n, 5n, -16n],
+      [1n, 4n, 5n],
+      [19n, 5n],
+      [21n]
+    ),
+    xavAmirPos(
+      "air-mir-pos-or-spill-r2-slot",
+      "xfn_orsp_pos_3",
+      2n,
+      true,
+      [0n, "xfn_orsp_pos_3"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 2n],
+      [18n, 3n],
+      [20n, 7n],
+      [12n, 4n, 64n],
+      [4n, 2n, 7n],
+      [28n, 7n, 7n],
+      [5n, "e", 10n],
+      [1n, 2n, 7n],
+      [0n, 10n],
+      [3n, 5n, -40n, 2n],
+      [1n, 11n, 6n],
+      [25n, 11n, 2n],
+      [3n, 5n, -48n, 11n],
+      [13n, 11n, 7n],
+      [5n, "ne", 20n],
+      [2n, 0n, 5n, -40n],
+      [23n, 0n, 0n],
+      [1n, 6n, 0n],
+      [4n, 7n, 7n],
+      [9n, "rt_add2"],
+      [0n, 20n],
+      [2n, 3n, 5n, -16n],
+      [1n, 4n, 5n],
+      [19n, 5n],
+      [21n]
+    ),
+    xavAmirPos(
+      "air-mir-pos-or-spill-post-or-copy",
+      "xfn_orsp_pos_4",
+      2n,
+      true,
+      [0n, "xfn_orsp_pos_4"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 2n],
+      [18n, 3n],
+      [20n, 7n],
+      [12n, 4n, 64n],
+      [4n, 2n, 7n],
+      [28n, 7n, 7n],
+      [5n, "e", 10n],
+      [1n, 2n, 7n],
+      [0n, 10n],
+      [1n, 11n, 6n],
+      [25n, 11n, 2n],
+      [1n, 9n, 11n],
+      [13n, 11n, 7n],
+      [5n, "ne", 20n],
+      [1n, 0n, 9n],
+      [23n, 0n, 9n],
+      [1n, 6n, 0n],
+      [4n, 7n, 7n],
+      [9n, "rt_add2"],
+      [0n, 20n],
+      [2n, 3n, 5n, -16n],
+      [1n, 4n, 5n],
+      [19n, 5n],
+      [21n]
+    )
+  ];
+}
+
+/** Hostile negative MIR fixtures pinning every soundness guard in `xav-fx-guard-find-or`. */
+/** @returns {readonly unknown[]} */
+function xavAirNegOrSpillCases() {
+  return [
+    xavAmirNeg("air-mir-neg-or-spill-clobber-slot-op3", "xfn_orsp_neg_1", 2n, true, [0n, "xfn_orsp_neg_1"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 6n, 7n], [4n, 11n, 7n], [28n, 7n, 7n], [5n, "e", 10n], [1n, 11n, 7n], [0n, 10n], [3n, 5n, -40n, 11n], [25n, 11n, 2n], [3n, 5n, -40n, 6n], [13n, 11n, 7n], [5n, "ne", 20n], [1n, 0n, 2n], [2n, 11n, 5n, -40n], [23n, 0n, 11n], [1n, 6n, 0n], [4n, 7n, 7n], [9n, "rt_add2"], [0n, 20n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-or-spill-clobber-slot-op142", "xfn_orsp_neg_2", 2n, true, [0n, "xfn_orsp_neg_2"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 11n, 7n], [28n, 7n, 7n], [5n, "e", 10n], [1n, 11n, 7n], [0n, 10n], [3n, 5n, -40n, 11n], [25n, 11n, 2n], [142n, 5n, -40n, 7n], [13n, 11n, 7n], [5n, "ne", 20n], [1n, 0n, 2n], [2n, 11n, 5n, -40n], [23n, 0n, 11n], [1n, 6n, 0n], [4n, 7n, 7n], [9n, "rt_add2"], [0n, 20n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-or-spill-clobber-r2", "xfn_orsp_neg_3", 2n, true, [0n, "xfn_orsp_neg_3"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 11n, 7n], [25n, 11n, 2n], [4n, 2n, 7n], [13n, 11n, 7n], [5n, "ne", 20n], [23n, 2n, 2n], [1n, 6n, 2n], [4n, 7n, 7n], [9n, "rt_add2"], [0n, 20n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-or-spill-clobber-copy", "xfn_orsp_neg_4", 2n, true, [0n, "xfn_orsp_neg_4"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 10n, 2n], [1n, 11n, 7n], [25n, 11n, 2n], [4n, 10n, 7n], [13n, 11n, 7n], [5n, "ne", 20n], [23n, 10n, 10n], [1n, 6n, 10n], [4n, 7n, 7n], [9n, "rt_add2"], [0n, 20n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-or-spill-clobber-tr", "xfn_orsp_neg_5", 2n, true, [0n, "xfn_orsp_neg_5"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 2n, 7n], [1n, 11n, 7n], [25n, 11n, 2n], [4n, 11n, 0n], [13n, 11n, 7n], [5n, "ne", 20n], [23n, 2n, 2n], [1n, 6n, 2n], [4n, 7n, 7n], [9n, "rt_add2"], [0n, 20n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-or-spill-rsp-alias-store", "xfn_orsp_neg_6", 2n, true, [0n, "xfn_orsp_neg_6"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 6n, 7n], [4n, 11n, 7n], [28n, 7n, 7n], [5n, "e", 10n], [1n, 11n, 7n], [0n, 10n], [3n, 5n, -40n, 11n], [25n, 11n, 2n], [3n, 4n, 48n, 6n], [13n, 11n, 7n], [5n, "ne", 20n], [1n, 0n, 2n], [2n, 11n, 5n, -40n], [23n, 0n, 11n], [1n, 6n, 0n], [4n, 7n, 7n], [9n, "rt_add2"], [0n, 20n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-or-spill-partial-store", "xfn_orsp_neg_7", 2n, true, [0n, "xfn_orsp_neg_7"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 6n, 7n], [4n, 11n, 7n], [28n, 7n, 7n], [5n, "e", 10n], [1n, 11n, 7n], [0n, 10n], [3n, 5n, -40n, 11n], [25n, 11n, 2n], [39n, 5n, -40n, 6n], [13n, 11n, 7n], [5n, "ne", 20n], [1n, 0n, 2n], [2n, 11n, 5n, -40n], [23n, 0n, 11n], [1n, 6n, 0n], [4n, 7n, 7n], [9n, "rt_add2"], [0n, 20n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-or-spill-clobber-r2-slot", "xfn_orsp_neg_8", 2n, true, [0n, "xfn_orsp_neg_8"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 2n, 7n], [28n, 7n, 7n], [5n, "e", 10n], [1n, 2n, 7n], [0n, 10n], [3n, 5n, -40n, 2n], [1n, 11n, 6n], [25n, 11n, 2n], [142n, 5n, -40n, 7n], [13n, 11n, 7n], [5n, "ne", 20n], [2n, 0n, 5n, -40n], [23n, 0n, 0n], [1n, 6n, 0n], [4n, 7n, 7n], [9n, "rt_add2"], [0n, 20n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-or-spill-or-other-dst", "xfn_orsp_neg_9", 2n, true, [0n, "xfn_orsp_neg_9"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 2n, 7n], [28n, 7n, 7n], [5n, "e", 10n], [1n, 2n, 7n], [0n, 10n], [1n, 11n, 6n], [25n, 9n, 2n], [13n, 11n, 7n], [5n, "ne", 20n], [23n, 2n, 2n], [1n, 6n, 2n], [4n, 7n, 7n], [9n, "rt_add2"], [0n, 20n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n])
+  ];
+}
+
+/** Expected rejection reasons for `xav-air-neg-or-spill-cases`. */
+/** @returns {XaiStrPairList} */
+function xavAirNegOrSpillExpected() {
+  return [
+    cons(
+      "air-mir-neg-or-spill-clobber-slot-op3",
+      "xfn_orsp_neg_1@23: raw/unboxed value passed in rsi to rt_add2"
+    ),
+    cons(
+      "air-mir-neg-or-spill-clobber-slot-op142",
+      "xfn_orsp_neg_2@22: raw/unboxed value passed in rsi to rt_add2"
+    ),
+    cons(
+      "air-mir-neg-or-spill-clobber-r2",
+      "xfn_orsp_neg_3@15: raw/unboxed value passed in rsi to rt_add2"
+    ),
+    cons(
+      "air-mir-neg-or-spill-clobber-copy",
+      "xfn_orsp_neg_4@16: raw/unboxed value passed in rsi to rt_add2"
+    ),
+    cons(
+      "air-mir-neg-or-spill-clobber-tr",
+      "xfn_orsp_neg_5@16: raw/unboxed value passed in rsi to rt_add2"
+    ),
+    cons(
+      "air-mir-neg-or-spill-rsp-alias-store",
+      "xfn_orsp_neg_6@23: raw/unboxed value passed in rsi to rt_add2"
+    ),
+    cons(
+      "air-mir-neg-or-spill-partial-store",
+      "xfn_orsp_neg_7@23: raw/unboxed value passed in rsi to rt_add2"
+    ),
+    cons(
+      "air-mir-neg-or-spill-clobber-r2-slot",
+      "xfn_orsp_neg_8@22: raw/unboxed value passed in rsi to rt_add2"
+    ),
+    cons(
+      "air-mir-neg-or-spill-or-other-dst",
+      "xfn_orsp_neg_9@19: raw/unboxed value passed in rsi to rt_add2"
     )
   ];
 }

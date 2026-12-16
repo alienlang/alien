@@ -1456,7 +1456,8 @@ export function xavAirMirPositiveTests(): unknown {
       xavAirMirPosGroup09(),
       xavAirMirPosGroup10(),
       xavAirMirPosNilm(),
-      xavAirMirPosStrEq()
+      xavAirMirPosStrEq(),
+      xavAirMirPosOrSpill()
     ],
     null
   );
@@ -5425,7 +5426,8 @@ export function xavAirNegExpected(): XaiStrPairList {
       xavAirNegExpectedSoundness(),
       xavAirNegExpectedLeaf(),
       xavAirNegNilmExpected(),
-      xavAirNegStrEqExpected()
+      xavAirNegStrEqExpected(),
+      xavAirNegOrSpillExpected()
     ],
     null
   );
@@ -5737,7 +5739,7 @@ function xavStV2DumpErr(rtTbls: readonly unknown[]): string | null {
  */
 // local
 function xavAirMirPosCount(): bigint {
-  return 128n;
+  return 132n;
 }
 
 /** First string of `xs` already in `seen` (a repeated fixture name), or nil. */
