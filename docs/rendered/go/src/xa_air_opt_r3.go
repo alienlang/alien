@@ -10460,6 +10460,10 @@ func xaAirR3mbVerHdrs(hdrs any, fn any, blocks []any, nb int64, predsM any, hm a
 				(!(alHead(outs) == h)) &&
 				alTruthy(xaAirVHasAttrP(hat, "loop-header")) &&
 				(!(alTruthy(xaAirVHasAttrP(hat, "r3mlb-done")))) &&
+				(!(alTruthy(xaAirVHasAttrP(hat, "lv-bce-fh")))) &&
+				(!(alTruthy(xaAirVHasAttrP(hat, "lv-wfh")))) &&
+				(!(alHas(bi, alCat(hnm, "_lf0")))) &&
+				(!(alHas(bi, alCat(hnm, "_lve0")))) &&
 				(!(alTruthy(xaAirVHasAttrP(hat, "cold")))) &&
 				(!(alTruthy(xaAirVHasAttrP(hat, "handler")))) &&
 				(!(alHas(it, hnm))) &&

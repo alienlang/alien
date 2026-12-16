@@ -1160,7 +1160,7 @@ private func xaAirR1OvfWalk(_ wl: Any?, _ tid: Int64, _ defM: Any?, _ vt: Any?, 
     }
 }
 
-/// Collect single-pred signed `l.lt` branch facts (`x -> (list (tid . y) ...)`) and overflow guards into `(lt-m . ovf-m)`.
+/// Collect single-pred signed `<` facts from `l.lt`/`l.gt` (true arm) and `l.ge`/`l.le` (false arm), plus overflow guards.
 func xaAirR1CollectLt(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ blkidx: Any?, _ predCnt: Any?, _ defM: Any?, _ vt: Any?, _ m8M: Any?, _ swM: Any?, _ ltM: Any?, _ ovfM: Any?) -> Any? {
     if b >= nb {
         return (ltM, ovfM)
@@ -1173,34 +1173,24 @@ func xaAirR1CollectLt(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ blkidx: Any?, 
             let tas = xaAirTermArgs(tm)
             let ok = (xaListLen(tas) == 3 &&
                 xaAirVOpTag(nth(0, tas)) == "var" &&
-                xaAirVOpTag(nth(1, tas)) == "blk-ref")
+                xaAirVOpTag(nth(1, tas)) == "blk-ref" &&
+                xaAirVOpTag(nth(2, tas)) == "blk-ref")
             let tid = (ok != nil ? blkidx[xaAirVOpArg1(nth(1, tas))] : nil)
-            if (tid == nil || !(predCnt[tid] == 1)) {
+            let fid = (ok != nil ? blkidx[xaAirVOpArg1(nth(2, tas))] : nil)
+            let tOk = (tid != nil && predCnt[tid] == 1)
+            let fOk = (fid != nil && predCnt[fid] == 1)
+            if (!(tOk != nil) && !(fOk != nil)) {
                 return xaAirR1CollectLt(blocks, b + 1, nb, blkidx, predCnt, defM, vt, m8M, swM, ltM, ovfM)
             } else {
                 let cn = xaAirVOpArg1(nth(0, tas))
                 let ci = defM[cn]
-                let ovf1 = xaAirR1OvfWalk([(cn, 10)], tid, defM, vt, ovfM)
-                let lt1 = ({
-                    if (ci != nil &&
-                        String(xaAirInstOp(ci)) == "l.lt" &&
-                        xaListLen(xaAirInstArgs(ci)) == 2 &&
-                        xaAirVOpTag(nth(0, xaAirInstArgs(ci))) == "var" &&
-                        xaAirVOpTag(nth(1, xaAirInstArgs(ci))) == "var") {
-                        let vx = xaAirVOpArg1(nth(0, xaAirInstArgs(ci)))
-                        let vy = xaAirVOpArg1(nth(1, xaAirInstArgs(ci)))
-                        if (String(xaAirVValType(vx, vt)) == "i64" &&
-                            String(xaAirVValType(vy, vt)) == "i64" &&
-                            ((m8M.index(forKey: vy) != nil) || xaAirR1OpSw(["var", vy], swM) <= 61)) {
-                            return ltM.merging([vx: ((tid, vy), ltM[vx])]) { _, new in new }
-                        } else {
-                            return ltM
-                        }
-                    } else {
-                        return ltM
-                    }
-                }())
-                return xaAirR1CollectLt(blocks, b + 1, nb, blkidx, predCnt, defM, vt, m8M, swM, lt1, ovf1)
+                let ovf1 = (tOk != nil ? xaAirR1OvfWalk([(cn, 10)], tid, defM, vt, ovfM) : ovfM)
+                let cop = (ci == nil ? "" : String(xaAirInstOp(ci)))
+                let cas = (ci == nil ? nil : xaAirInstArgs(ci))
+                let cat = (ci == nil ? nil : xaAirInstAttrs(ci))
+                let lt1 = ((tOk != nil && xaListLen(cas) == 2 && (cop == "l.lt" || cop == "l.gt")) ? xaAirR1LtRec(cop, nth(0, cas), nth(1, cas), cat, tid, vt, m8M, swM, ltM) : ltM)
+                let lt2 = ((fOk != nil && xaListLen(cas) == 2 && (cop == "l.ge" || cop == "l.le")) ? xaAirR1LtRec(cop, nth(0, cas), nth(1, cas), cat, fid, vt, m8M, swM, lt1) : lt1)
+                return xaAirR1CollectLt(blocks, b + 1, nb, blkidx, predCnt, defM, vt, m8M, swM, lt2, ovf1)
             }
         }
     }
@@ -1256,7 +1246,7 @@ private func xaAirR1YhScan(_ es: Any?, _ b: Int64, _ defM: Any?, _ ovfM: Any?, _
     }
 }
 
-/// True when `v` has a dominating `(l.lt v y)` at block `b` with proven signed headroom `>= k`.
+/// True when `v` has a dominating signed `v < y` at block `b` with proven signed headroom `>= k`.
 /// On raw path (`raw-p` true), require `sw(y) <= 61` (never accept `m8-m`-only tagged bounds).
 func xaAirR1LtOkP(_ es: Any?, _ k: Int64, _ b: Int64, _ rawP: Any?, _ swM: Any?, _ defM: Any?, _ ovfM: Any?, _ idom: Any?, _ nb: Int64) -> Any? {
     if es == nil {
@@ -1264,10 +1254,16 @@ func xaAirR1LtOkP(_ es: Any?, _ k: Int64, _ b: Int64, _ rawP: Any?, _ swM: Any?,
     } else if ({
         let vy = es.0.1
         return ((xaAirR1DomP(es.0.0, b, idom, nb)) != nil &&
-            (!(rawP != nil) || xaAirR1OpSw(["var", vy], swM) <= 61) &&
-            (k == 1 ||
-                (!(rawP != nil) && xaAirR1OpSw(["var", vy], swM) <= 61) ||
-                xaAirR1YHeadroom(vy, b, rawP, defM, ovfM, idom, nb, 3) >= k))
+            ({
+                if (pairp(vy) && vy.0 == "imm") {
+                    return xaAirR1LtImmOkP(vy.1, k, rawP)
+                } else {
+                    return ((!(rawP != nil) || xaAirR1OpSw(["var", vy], swM) <= 61) &&
+                        (k == 1 ||
+                            (!(rawP != nil) && xaAirR1OpSw(["var", vy], swM) <= 61) ||
+                            xaAirR1YHeadroom(vy, b, rawP, defM, ovfM, idom, nb, 3) >= k))
+                }
+            }()) != nil)
     }()) != nil {
         return true
     } else {

@@ -5101,17 +5101,18 @@ private func xaAirOptR1Sar3Once(_ fn: Any?) -> Any? {
     let idom = nth(2, pri)
     let sc = xaAirR1ScanBlks(blocks, 0, nb, [:], [:], [:], [:])
     let inM = xaAirR1CollectIn(blocks, 0, nb, blkidx, [:])
-    let p1 = xaAirR1PropBlks(blocks, 0, nb, [:], [:], vt)
+    let ur = xaAirR1UcntBlks(blocks, 0, nb, [:], [:])
+    let m80 = xaAirR1SeedM8Guards(blocks, 0, nb, blkidx, nth(0, sc), nth(1, sc), ur.0, [:])
+    let p1 = xaAirR1PropBlks(blocks, 0, nb, [:], m80, vt)
     let sw1b = xaAirR1PropBparams(blocks, 0, nb, inM, p1.0)
     let p2 = xaAirR1PropBlks(blocks, 0, nb, sw1b, p1.1, vt)
-    let sw2b = xaAirR1PropBparams(blocks, 0, nb, inM, p2.0)
+    let sw2b = xaAirR1PropBparams(blocks, 0, nb, inM, xaAirR1PropBparams(blocks, 0, nb, inM, p2.0))
     let lenM = xaAirBpObjlenDefBlk(blocks, 0, nb, vt, [:])
     let predCnt = xaAirOptLDpPredCounts(blocks, 0, nb, blkidx, [:])
     let ultM = xaAirR1CollectUlt(blocks, 0, nb, blkidx, predCnt, lenM, [:])
     let caps = xaAirFnCaps(fn)
     let ffiP = (numberp(caps) && !((caps & 512) == 0))
     let lto = (ffiP != nil ? ([:], [:]) : xaAirR1CollectLt(blocks, 0, nb, blkidx, predCnt, nth(0, sc), vt, p2.1, sw2b, [:], [:]))
-    let ur = xaAirR1UcntBlks(blocks, 0, nb, [:], [:])
     let ctx = [
         nth(0, sc),
         sw2b,
@@ -5400,8 +5401,15 @@ private func xaAirR2S3FactorFn(_ fn: Any?, _ postP: Any?) -> Any? {
     let vt = xaAirFnValtbl(fn)
     let sc = xaAirR1ScanBlks(blocks, 0, nb, [:], [:], [:], [:])
     let inM = xaAirR1CollectIn(blocks, 0, nb, xaAirFnBlkidx(fn), [:])
-    let p1 = xaAirR1PropBlks(blocks, 0, nb, [:], [:], vt)
-    let sw1b = xaAirR1PropBparams(blocks, 0, nb, inM, p1.0)
+    let p1 = xaAirR1PropBlks(
+        blocks,
+        0,
+        nb,
+        [:],
+        xaAirR1SeedM8Guards(blocks, 0, nb, xaAirFnBlkidx(fn), nth(0, sc), nth(1, sc), nil, [:]),
+        vt
+    )
+    let sw1b = xaAirR1PropBparams(blocks, 0, nb, inM, xaAirR1PropBparams(blocks, 0, nb, inM, p1.0))
     let caps = xaAirFnCaps(fn)
     let allowLh = (!numberp(caps) || (caps & 512) == 0)
     let cntM = xaAirR2S3fCount(

@@ -5606,7 +5606,8 @@ private func xaAirUiv2ApplyHdr(_ fn: Any?, _ blocks: [Any], _ hbid: Int64, _ hna
     let tmM = nth(1, er)
     let tid0 = nth(2, er)
     let preB = idom[hbid]
-    let hiv = xaAirBlkInsts(blocks[Int(hbid)])
+    let hblk = blocks[Int(hbid)]
+    let hiv = xaAirBlkInsts(hblk)
     let hr = ({
         if (bodyKs != nil && preB != nil && !(preB == hbid)) {
             return xaAirUiv2HoistInvFix(
@@ -5618,6 +5619,7 @@ private func xaAirUiv2ApplyHdr(_ fn: Any?, _ blocks: [Any], _ hbid: Int64, _ hna
                 valtbl,
                 idom,
                 shlByP,
+                xaAirUiv2CollectFixOps(hiv, 0, Int64(hiv.count), [:]),
                 tid0,
                 nil,
                 [:],
@@ -5627,9 +5629,50 @@ private func xaAirUiv2ApplyHdr(_ fn: Any?, _ blocks: [Any], _ hbid: Int64, _ hna
             return [nil, [:], [:], tid0]
         }
     }())
-    let addM = ((nth(0, hr)) == nil ? addM0 : addM0.merging([preB: xaAppendFast(addM0[preB], reverse(nth(0, hr)))]) { _, new in new })
+    let hc = ({
+        if (bodyKs != nil && preB != nil && !(preB == hbid)) {
+            return xaAirUiv2HoistInvCmp(
+                hiv,
+                0,
+                Int64(hiv.count),
+                preB,
+                hbid,
+                valtbl,
+                idom,
+                shlByP,
+                nth(3, hr),
+                nth(0, hr),
+                [:],
+                nth(1, hr)
+            )
+        } else {
+            return [nth(0, hr), [:], nth(3, hr)]
+        }
+    }())
+    let hsub = nth(1, hc)
+    let blks0 = ({
+        if Int64(hsub.count) == 0 {
+            return blocks
+        } else {
+            return xaAirR2ApplyEdits(
+                blocks,
+                0,
+                nb,
+                [:].merging([hbid: xaAirMkBlk(
+                    hbid,
+                    xaAirBlkName(hblk),
+                    xaAirBlkParams(hblk),
+                    xaAirUiv2SubHiv(hiv, 0, Int64(hiv.count), hsub, nil),
+                    xaAirBlkTerm(hblk),
+                    xaAirBlkAttrs(hblk)
+                )]) { _, new in new },
+                nil
+            )
+        }
+    }())
+    let addM = ((nth(0, hc)) == nil ? addM0 : addM0.merging([preB: xaAppendFast(addM0[preB], reverse(nth(0, hc)))]) { _, new in new })
     let br = xaAirUiv2RwBlks(
-        blocks,
+        blks0,
         0,
         nb,
         hbid,
@@ -5640,7 +5683,7 @@ private func xaAirUiv2ApplyHdr(_ fn: Any?, _ blocks: [Any], _ hbid: Int64, _ hna
         addM,
         tmM,
         valtbl,
-        nth(3, hr),
+        nth(2, hc),
         nth(1, hr),
         nil
     )
@@ -5650,8 +5693,8 @@ private func xaAirUiv2ApplyHdr(_ fn: Any?, _ blocks: [Any], _ hbid: Int64, _ hna
     return (xaAirOptRebuildFnBi(fn, bv, xaAirFnBlkidx(fn)), f601)
 }
 
-/// Hoists loop-invariant `(l.val.bits q)` (`q` a dominating `val (fix)`) from `H` to `pre-b` for cmp untagging.
-private func xaAirUiv2HoistInvFix(_ iv: [Any], _ i: Int64, _ n: Int64, _ preB: Int64, _ hbid: Int64, _ valtbl: Any?, _ idom: Any?, _ shlByP: Any?, _ tid: Int64, _ adds: Any?, _ sub: Any?, _ qseen: Any?) -> Any? {
+/// Hoists loop-invariant `(l.val.bits q)` (`q` a dominating `val (fix)` or `(attr k0/k1 "fix")` operand) from `H` to `pre-b`.
+private func xaAirUiv2HoistInvFix(_ iv: [Any], _ i: Int64, _ n: Int64, _ preB: Int64, _ hbid: Int64, _ valtbl: Any?, _ idom: Any?, _ shlByP: Any?, _ fixOps: Any?, _ tid: Int64, _ adds: Any?, _ sub: Any?, _ qseen: Any?) -> Any? {
     if i >= n {
         return [adds, sub, qseen, tid]
     } else {
@@ -5667,7 +5710,21 @@ private func xaAirUiv2HoistInvFix(_ iv: [Any], _ i: Int64, _ n: Int64, _ preB: I
             xaAirVOpTag(`as`.0) == "var" &&
             !(shlByP.index(forKey: xaAirVOpArg1(`as`.0)) != nil))
         if !(ok != nil) {
-            return xaAirUiv2HoistInvFix(iv, i + 1, n, preB, hbid, valtbl, idom, shlByP, tid, adds, sub, qseen)
+            return xaAirUiv2HoistInvFix(
+                iv,
+                i + 1,
+                n,
+                preB,
+                hbid,
+                valtbl,
+                idom,
+                shlByP,
+                fixOps,
+                tid,
+                adds,
+                sub,
+                qseen
+            )
         } else {
             let qn = xaAirVOpArg1(`as`.0)
             let dn = xaAirVDstName(ds.0)
@@ -5682,21 +5739,36 @@ private func xaAirUiv2HoistInvFix(_ iv: [Any], _ i: Int64, _ n: Int64, _ preB: I
                     valtbl,
                     idom,
                     shlByP,
+                    fixOps,
                     tid,
                     adds,
                     sub.merging([dn: ["var", prev]]) { _, new in new },
                     qseen
                 )
             } else {
-                let qfs = xaAirVValFacts(qn, valtbl)
                 let qe = xaAirVValEntry(qn, valtbl)
                 let qdef = (pairp(qe) ? nth(3, qe) : nil)
-                let inv = ((xaAirVHasFactP(qfs, "fix")) != nil &&
-                    numberp(qdef) &&
+                let inv = (numberp(qdef) &&
                     !(qdef == hbid) &&
-                    (xaAirVDomP(qdef, preB, idom)) != nil)
+                    (xaAirVDomP(qdef, preB, idom)) != nil &&
+                    ((fixOps.index(forKey: dn) != nil) ||
+                        (xaAirVHasFactP(xaAirVValFacts(qn, valtbl), "fix")) != nil))
                 if !(inv != nil) {
-                    return xaAirUiv2HoistInvFix(iv, i + 1, n, preB, hbid, valtbl, idom, shlByP, tid, adds, sub, qseen)
+                    return xaAirUiv2HoistInvFix(
+                        iv,
+                        i + 1,
+                        n,
+                        preB,
+                        hbid,
+                        valtbl,
+                        idom,
+                        shlByP,
+                        fixOps,
+                        tid,
+                        adds,
+                        sub,
+                        qseen
+                    )
                 } else {
                     let f1 = xaAirOptFreshVar("uiv2ib_", tid, valtbl)
                     let bn = f1.0
@@ -5716,6 +5788,7 @@ private func xaAirUiv2HoistInvFix(_ iv: [Any], _ i: Int64, _ n: Int64, _ preB: I
                         valtbl,
                         idom,
                         shlByP,
+                        fixOps,
                         f3.1,
                         (i3, (i2, (i1, adds))),
                         sub.merging([dn: ["var", sn]]) { _, new in new },

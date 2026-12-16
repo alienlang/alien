@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 144 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 148 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -688,7 +688,7 @@ pub fn xa_be_a64_ccsw_cold_callee_p(lbl: Val) -> Val {
                     if (al_at(lbl, 2) == 95) {
                         xa_set_has(
                             lbl,
-                            " rt_b_char_code_at rt_b_vec_ref rt_b_string_ref rt_alloc rt_alloc_slow rt_alloc_big rt_add2 rt_sub2 rt_mul2 rt_div2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_mod2 rt_neg rt_cmp rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_at rt_rem_slot rt_b_bytes_skip_ws rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_error rt_b_error_str "
+                            " rt_b_char_code_at rt_b_vec_ref rt_b_string_ref rt_alloc rt_alloc_slow rt_alloc_big rt_add2 rt_sub2 rt_mul2 rt_div2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_mod2 rt_neg rt_cmp rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_at rt_rem_slot rt_b_bytes_skip_ws rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_find_html_special rt_b_error rt_b_error_str rt_i64_to_val rt_u64_to_val rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_read_u32_be rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_read_u64_be rt_ffi_write_i32 rt_ffi_write_i64 rt_ffi_write_u32_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_read_f32 rt_ffi_write_f64 rt_ffi_write_f32 rt_ffi_ptr_add rt_ffi_crc32 rt_ffi_crc32c "
                         )
                     } else {
                         None
@@ -704,6 +704,67 @@ pub fn xa_be_a64_ccsw_cold_callee_p(lbl: Val) -> Val {
         }
     } else {
         None
+    }
+}
+
+/// True when `ins` is a local-target conditional branch (`bcond`/`cbz`/`cbnz`/`tbz`/`tbnz`) safe after bridge teardown.
+// local
+fn xa_be_a64_ccsw_local_cbr_p(ins: Val) -> Val {
+    let op = head(ins);
+    if al_eq(op, sym("bcond")) {
+        xa_be_x64_peep_local_lbl_p(nth(2, ins))
+    } else if (al_eq(op, sym("cbz")) || al_eq(op, sym("cbnz"))) {
+        if (nth(1, ins) >= 0) {
+            (if (nth(1, ins) < 29) { xa_be_x64_peep_local_lbl_p(nth(2, ins)) } else { None })
+        } else {
+            None
+        }
+    } else if (al_eq(op, sym("tbz")) || al_eq(op, sym("tbnz"))) {
+        if (nth(1, ins) >= 0) {
+            (if (nth(1, ins) < 29) { xa_be_x64_peep_local_lbl_p(nth(3, ins)) } else { None })
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Parse the fallthrough tail after a post-call local conditional branch (`0..4` pure non-fp/sp/lr insns ending in a
+/// local `b` or canonical framed epilogue), returning `(cons (cons 'br2 tail-insns) rest-after)` or nil.
+// local
+fn xa_be_a64_ccsw_parse_br2(cbr: Val, xs: Val, post2_rev: Val, m: Val) -> Val {
+    if (xs.is_none() || (m > 4)) {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let r1 = tail(xs);
+        if (al_eq(op, sym("b")) && al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(1, ins))))) {
+            cons(cons(sym("br2"), cons(cbr, reverse(cons(ins, post2_rev)))), r1)
+        } else if al_truthy(&(xa_be_a64_rcs_uses_fp_sp_lr_p(ins))) {
+            let ep = xa_be_a64_ccsw_match_hot_epi(xs, 0);
+            if ep.is_none() {
+                None
+            } else {
+                cons(cons(sym("br2"), cons(cbr, reverse(cons(head(ep), post2_rev)))), tail(ep))
+            }
+        } else if al_truthy(&({
+            let __xar_case_k = op;
+            if __xar_case_k == sym("lbl") || __xar_case_k == sym("bl") || __xar_case_k == sym("blr") || __xar_case_k == sym("br") || __xar_case_k == sym("b") || __xar_case_k == sym("b-far") || __xar_case_k == sym("bcond") || __xar_case_k == sym("bcond-far") || __xar_case_k == sym("cbz") || __xar_case_k == sym("cbz-far") || __xar_case_k == sym("cbnz") || __xar_case_k == sym("cbnz-far") || __xar_case_k == sym("tbz") || __xar_case_k == sym("tbz-far") || __xar_case_k == sym("tbnz") || __xar_case_k == sym("tbnz-far") || __xar_case_k == sym("ret") || __xar_case_k == sym("brk") || __xar_case_k == sym("svc") || __xar_case_k == sym("stp-pre") || __xar_case_k == sym("ldp-post") {
+                true
+            } else {
+                None
+            }
+        })) {
+            None
+        } else if (!al_truthy(&(xa_be_a64_rcs_known_op_p(op)))) {
+            None
+        } else if (al_eq(op, sym("adr-lbl")) && al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(2, ins))))) {
+            None
+        } else {
+            xa_be_a64_ccsw_parse_br2(cbr, r1, cons(ins, post2_rev), al_wrap((m + 1)))
+        }
     }
 }
 
@@ -769,6 +830,23 @@ pub fn xa_be_a64_ccsw_parse_cold_blk(lbl: Val, xs: Val, seen_bl: Val, setup_rev:
             al_eq(op, sym("b")) &&
             al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(1, ins))))) {
             vec![sym("cold"), lbl, setup_rev, nth(1, callee), reverse(post_rev), ins, uses_fp, r1, callee]
+        } else if (al_truthy(&(seen_bl)) && al_truthy(&(xa_be_a64_ccsw_local_cbr_p(ins)))) {
+            let br2 = xa_be_a64_ccsw_parse_br2(ins, r1, None, 0);
+            if br2.is_none() {
+                None
+            } else {
+                vec![
+                    sym("cold"),
+                    lbl,
+                    setup_rev,
+                    nth(1, callee),
+                    reverse(post_rev),
+                    head(br2),
+                    uses_fp,
+                    tail(br2),
+                    callee
+                ]
+            }
         } else if (al_truthy(&(seen_bl)) &&
             (ins == vec![sym("mov-rr"), 31, 29]) &&
             pairp(r1) &&
@@ -938,7 +1016,7 @@ pub fn xa_be_a64_ccsw_partition(xs: Val, prev_term: Val, n_cold: Val, any_fp: Va
 pub fn xa_be_a64_ccsw_rt_arg_mask(lbl: Val) -> Val {
     let v = xa_kv_uint(
         lbl,
-        " rt_neg:1 rt_b_char_code_at:3 rt_b_vec_ref:3 rt_b_string_ref:3 rt_add2:3 rt_sub2:3 rt_mul2:3 rt_div2:3 rt_mod2:3 rt_add2_fold:3 rt_sub2_fold:3 rt_mul2_fold:3 rt_cmp:3 rt_b_lt:3 rt_b_gt:3 rt_b_le:3 rt_b_ge:3 rt_b_num_eq:3 rt_b_at:3 rt_b_bytes_skip_ws:7 rt_b_bytes_scan_atom:7 rt_b_bytes_find_byte:15 "
+        " rt_neg:1 rt_i64_to_val:1 rt_u64_to_val:1 rt_b_char_code_at:3 rt_b_vec_ref:3 rt_b_string_ref:3 rt_add2:3 rt_sub2:3 rt_mul2:3 rt_div2:3 rt_mod2:3 rt_add2_fold:3 rt_sub2_fold:3 rt_mul2_fold:3 rt_cmp:3 rt_b_lt:3 rt_b_gt:3 rt_b_le:3 rt_b_ge:3 rt_b_num_eq:3 rt_b_at:3 rt_b_bytes_find_html_special:3 rt_ffi_read_u8:3 rt_ffi_read_i32:3 rt_ffi_read_u32:3 rt_ffi_read_u32_be:3 rt_ffi_read_i64:3 rt_ffi_read_i64_fx:3 rt_ffi_read_u64_be:3 rt_ffi_read_f64:3 rt_ffi_read_f32:3 rt_ffi_ptr_add:3 rt_ffi_crc32c:3 rt_b_bytes_skip_ws:7 rt_b_bytes_scan_atom:7 rt_ffi_write_u8:7 rt_ffi_write_i32:7 rt_ffi_write_i64:7 rt_ffi_write_u32_be:7 rt_ffi_write_u64_be:7 rt_ffi_write_f64:7 rt_ffi_write_f32:7 rt_ffi_crc32:7 rt_b_bytes_find_byte:15 rt_b_bytes_find_byte_in:15 "
     );
     if (v >= 0) {
         v
@@ -947,7 +1025,27 @@ pub fn xa_be_a64_ccsw_rt_arg_mask(lbl: Val) -> Val {
     }
 }
 
-/// Collect the 29-bit mask of all GPRs touched across partitioned items (including call argument masks for cold `bl`s).
+/// Return external callee argument GPR bitmask for `(b ext_lbl)` tail calls, else 0.
+// local
+fn xa_be_a64_ccsw_ext_b_mask(ins: Val, call_use_m: Val) -> Val {
+    if (al_eq(head(ins), sym("b")) && (!(al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(1, ins))))))) {
+        let tgt = nth(1, ins);
+        if ((!call_use_m.is_none()) && call_use_m.contains_key(tgt)) {
+            let v = call_use_m.get(tgt);
+            if pairp(v) {
+                head(v)
+            } else {
+                v
+            }
+        } else {
+            xa_be_a64_ccsw_rt_arg_mask(tgt)
+        }
+    } else {
+        0
+    }
+}
+
+/// Collect the 29-bit mask of all GPRs touched across partitioned items (including call and tail-call argument masks).
 pub fn xa_be_a64_ccsw_items_mask(items: Val, call_use_m: Val, mask: Val) -> Val {
     if items.is_none() {
         mask
@@ -972,22 +1070,29 @@ pub fn xa_be_a64_ccsw_items_mask(items: Val, call_use_m: Val, mask: Val) -> Val 
                 xa_be_a64_ccsw_rt_arg_mask(nth(3, it))
             };
             let m2 = xa_be_a64_ccsw_insns_mask(nth(4, it), call_use_m, (m1 | (cm | 1)));
-            xa_be_a64_ccsw_items_mask(tail(items), call_use_m, m2)
+            let tm = nth(5, it);
+            let m3 = if (pairp(tm) && al_eq(head(tm), sym("br2"))) {
+                xa_be_a64_ccsw_insns_mask(tail(tm), call_use_m, m2)
+            } else {
+                (m2 | xa_be_a64_ccsw_ext_b_mask(tm, call_use_m))
+            };
+            xa_be_a64_ccsw_items_mask(tail(items), call_use_m, m3)
         } else {
             let ud = xa_be_a64_peep_live_ud(it, 0, 0, call_use_m);
-            let m1 = (mask | ((ud & 536870911) | (ud >> 29)));
+            let m1 = (mask | ((ud & 536870911) | ((ud >> 29) | xa_be_a64_ccsw_ext_b_mask(it, call_use_m))));
             xa_be_a64_ccsw_items_mask(tail(items), call_use_m, m1)
         }
     }
 }
 
-/// Accumulate 29-bit touched GPR mask over a flat instruction list.
+/// Accumulate 29-bit touched GPR mask over a flat instruction list (including external tail-call argument masks).
 pub fn xa_be_a64_ccsw_insns_mask(xs: Val, call_use_m: Val, mask: Val) -> Val {
     if xs.is_none() {
         mask
     } else {
-        let ud = xa_be_a64_peep_live_ud(head(xs), 0, 0, call_use_m);
-        let m1 = (mask | ((ud & 536870911) | (ud >> 29)));
+        let ins = head(xs);
+        let ud = xa_be_a64_peep_live_ud(ins, 0, 0, call_use_m);
+        let m1 = (mask | ((ud & 536870911) | ((ud >> 29) | xa_be_a64_ccsw_ext_b_mask(ins, call_use_m))));
         xa_be_a64_ccsw_insns_mask(tail(xs), call_use_m, m1)
     }
 }
@@ -1207,12 +1312,12 @@ pub fn xa_be_a64_ccsw_emit_loads(pairs: Val, acc: Val) -> Val {
     }
 }
 
-/// Emit `k` nil initializations `(stur-x 16 29 off)` starting at `off` (stepping by -8) onto reversed `acc`.
+/// Emit `k` nil initializations `(stur-x 16 29 off)` ascending by +8 from `off` (deepest slot up to -16) onto reversed `acc`.
 pub fn xa_be_a64_ccsw_emit_nils(k: Val, off: Val, acc: Val) -> Val {
     if (k <= 0) {
         acc
     } else {
-        xa_be_a64_ccsw_emit_nils(al_wrap((k - 1)), al_wrap((off - 8)), cons(vec![sym("stur-x"), 16, 29, off], acc))
+        xa_be_a64_ccsw_emit_nils(al_wrap((k - 1)), al_wrap((off + 8)), cons(vec![sym("stur-x"), 16, 29, off], acc))
     }
 }
 
@@ -1223,6 +1328,20 @@ pub fn xa_be_a64_ccsw_subst_list(xs: Val, remap_m: Val, acc: Val) -> Val {
     } else {
         let rw = xa_be_a64_rcs_subst_ins(head(xs), remap_m);
         xa_be_a64_ccsw_subst_list(tail(xs), remap_m, (if al_eq(rw, sym("drop")) { acc } else { cons(rw, acc) }))
+    }
+}
+
+/// Emit a cold bridge terminator (single `b`/`ret` or `'br2` conditional branch + pure tail) onto reversed `acc`.
+// local
+fn xa_be_a64_ccsw_emit_term(term: Val, remap_m: Val, acc: Val) -> Val {
+    if (pairp(term) && al_eq(head(term), sym("br2"))) {
+        if (remap_m.len() == 0) {
+            xa_rev_prepend(tail(term), acc)
+        } else {
+            xa_be_a64_ccsw_subst_list(tail(term), remap_m, acc)
+        }
+    } else {
+        cons(term, acc)
     }
 }
 
@@ -1241,12 +1360,11 @@ pub fn xa_be_a64_ccsw_emit_bridge_a(cb: Val, fr: Val, cs_gc: Val, cs_raw: Val, r
         cons(None, -16)
     };
     let gc_saves = head(gc_pr);
-    let n_gc_used = xa_list_len(gc_saves);
-    let n_nil = (if al_truthy(&(counted_p)) { al_wrap((n_tot - n_gc_used)) } else { 0 });
-    let raw_off0 = al_wrap((-16 - al_wrap((8 * n_tot))));
+    let pad_raw = ((n_tot == 1) && (gc_saves.is_none() && (!cs_raw.is_none())));
+    let raw_off0 = al_wrap(((if al_truthy(&(pad_raw)) { -24 } else { -16 }) - al_wrap((8 * n_tot))));
     let raw_pr = xa_be_a64_ccsw_slot_pairs(cs_raw, live_after, remap_m, raw_off0, None);
     let raw_saves = head(raw_pr);
-    let tot_slots = al_wrap((n_tot + xa_list_len(raw_saves)));
+    let tot_slots = al_wrap((n_tot + al_wrap(((if al_truthy(&(pad_raw)) { 1 } else { 0 }) + xa_list_len(raw_saves)))));
     let frame_sz = xa_be_a64_align_up(al_wrap((8 + al_wrap((8 * tot_slots)))), 16);
     let a0 = cons(
         vec![sym("sub-i"), 31, 31, frame_sz],
@@ -1255,26 +1373,24 @@ pub fn xa_be_a64_ccsw_emit_bridge_a(cb: Val, fr: Val, cs_gc: Val, cs_raw: Val, r
             cons(vec![sym("stp-pre"), 29, 30, 31, -2], cons(vec![sym("lbl"), lbl], acc))
         )
     );
-    let a1 = if (n_tot > 0) {
-        cons(vec![sym("stur-x"), 16, 29, -8], cons(vec![sym("movz"), 16, n_tot, 0], a0))
+    let __th_1 = if (n_tot > 0) {
+        xa_be_a64_ccsw_emit_nils(n_tot, al_wrap((-8 * al_wrap((n_tot + 1)))), cons(
+            vec![sym("movz"), 16, 7, 0],
+            cons(vec![sym("stur-x"), 16, 29, -8], cons(vec![sym("movz"), 16, n_tot, 0], a0))
+        ))
     } else {
         cons(vec![sym("stur-x"), 31, 29, -8], a0)
     };
-    let a2 = xa_be_a64_ccsw_emit_saves(gc_saves, a1);
-    let __th_1 = if (n_nil > 0) {
-        xa_be_a64_ccsw_emit_nils(n_nil, tail(gc_pr), cons(vec![sym("movz"), 16, 7, 0], a2))
-    } else {
-        a2
-    };
-    let __th_2 = xa_be_a64_ccsw_emit_saves(raw_saves, __th_1);
-    let __th_3 = xa_be_a64_ccsw_subst_list(setup, remap_m, __th_2);
-    let __th_4 = cons(xa_be_a64_ccsw_bl(cb, 8), __th_3);
-    let __th_5 = xa_be_a64_ccsw_emit_loads(gc_saves, __th_4);
-    let __th_6 = xa_be_a64_ccsw_emit_loads(raw_saves, __th_5);
-    let __th_7 = xa_be_a64_ccsw_subst_list(post, remap_m, __th_6);
-    let __th_8 = cons(vec![sym("mov-rr"), 31, 29], __th_7);
-    let __th_9 = cons(vec![sym("ldp-post"), 29, 30, 31, 2], __th_8);
-    cons(term, __th_9)
+    let __th_2 = xa_be_a64_ccsw_emit_saves(gc_saves, __th_1);
+    let __th_3 = xa_be_a64_ccsw_emit_saves(raw_saves, __th_2);
+    let __th_4 = xa_be_a64_ccsw_subst_list(setup, remap_m, __th_3);
+    let __th_5 = cons(xa_be_a64_ccsw_bl(cb, 8), __th_4);
+    let __th_6 = xa_be_a64_ccsw_emit_loads(gc_saves, __th_5);
+    let __th_7 = xa_be_a64_ccsw_emit_loads(raw_saves, __th_6);
+    let __th_8 = xa_be_a64_ccsw_subst_list(post, remap_m, __th_7);
+    let __th_9 = cons(vec![sym("mov-rr"), 31, 29], __th_8);
+    let __th_10 = cons(vec![sym("ldp-post"), 29, 30, 31, 2], __th_9);
+    xa_be_a64_ccsw_emit_term(term, remap_m, __th_10)
 }
 
 /// The call instruction of cold-block spec `cb`: its original object (element `k`) when kept, else a fresh
@@ -1311,7 +1427,7 @@ pub fn xa_be_a64_ccsw_emit_items(items: Val, fr: Val, pro: Val, any_fp: Val, cs_
                 let a1 = xa_rev_prepend(nth(2, it), a0);
                 let a2 = cons(xa_be_a64_ccsw_bl(it, 8), a1);
                 let a3 = xa_rev_prepend(nth(4, it), a2);
-                let a4 = cons(nth(5, it), cons(vec![sym("ldp-post"), 29, 30, 31, 2], cons(vec![sym("mov-rr"), 31, 29], a3)));
+                let a4 = xa_be_a64_ccsw_emit_term(nth(5, it), remap_m, cons(vec![sym("ldp-post"), 29, 30, 31, 2], cons(vec![sym("mov-rr"), 31, 29], a3)));
                 xa_be_a64_ccsw_emit_items(tail(items), fr, pro, any_fp, cs_gc, cs_raw, remap_m, cold_live_m, a4)
             } else {
                 let a1 = xa_be_a64_ccsw_emit_bridge_a(it, fr, cs_gc, cs_raw, remap_m, cold_live_m.get(nth(1, it)), acc);

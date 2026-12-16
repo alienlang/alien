@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 202 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 201 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -5875,7 +5875,8 @@ fn xa_air_opt_sf_insts(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, uses_m: Val
             let cm1 = map_put(cm_m, d0, vec![
                 op,
                 (if nargs.is_none() { a0 } else { nth(0, nargs) }),
-                (if nargs.is_none() { a1 } else { nth(1, nargs) })
+                (if nargs.is_none() { a1 } else { nth(1, nargs) }),
+                (if nargs.is_none() { attrs } else { None })
             ]);
             if (!nargs.is_none()) {
                 let nins = xa_air_mk_inst(dsts, op, nargs, facts, xa_air_inst_src(ins), None);
@@ -5885,57 +5886,6 @@ fn xa_air_opt_sf_insts(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, uses_m: Val
             }
         } else {
             xa_air_opt_sf_insts(insts, al_wrap((i + 1)), n, valtbl, uses_m, sar3_m, shl0, fit1, fit01, lt_m, ge0_m, cm_m, len1, ak1, subst, tid, kacc, schg)
-        }
-    }
-}
-
-/// Derive `(lt-m . ge0-m)` refinements along single-pred edge `from -> tgt` of `br c T F`.
-// local
-fn xa_air_opt_sf_edge_lt(ci: Val, pol: Val, lt_m: Val, ge0_m: Val, f61: Val, len_m: Val, ak_m: Val) -> Val {
-    if (!pairp(ci)) {
-        cons(lt_m, ge0_m)
-    } else {
-        let op0 = nth(0, ci);
-        let op = (if al_truthy(&(pol)) { op0 } else { xa_air_opt_l_dp_neg_cmp(op0) });
-        let a = nth(1, ci);
-        let b = nth(2, ci);
-        let av = (if al_eq(xa_air_v_op_tag(a), sym("var")) { xa_air_v_op_arg1(a) } else { None });
-        let bv = (if al_eq(xa_air_v_op_tag(b), sym("var")) { xa_air_v_op_arg1(b) } else { None });
-        if ((op == "l.lt") &&
-            (!av.is_none()) &&
-            (!bv.is_none()) &&
-            f61.contains_key(av) &&
-            f61.contains_key(bv)) {
-            let lt1 = (if (lt_m.contains_key(av) && (lt_m.get(av) >= 1)) { lt_m } else { map_put(lt_m, av, 1) });
-            let g1 = (if ge0_m.contains_key(av) { map_put(ge0_m, bv, true) } else { ge0_m });
-            cons(lt1, g1)
-        } else if ((op == "l.gt") &&
-            (!av.is_none()) &&
-            (!bv.is_none()) &&
-            f61.contains_key(av) &&
-            f61.contains_key(bv)) {
-            let lt1 = (if (lt_m.contains_key(bv) && (lt_m.get(bv) >= 1)) { lt_m } else { map_put(lt_m, bv, 1) });
-            let g1 = (if ge0_m.contains_key(bv) { map_put(ge0_m, av, true) } else { ge0_m });
-            cons(lt1, g1)
-        } else if ((op == "l.ult") && (!av.is_none()) && (!bv.is_none()) && len_m.contains_key(bv)) {
-            let lt1 = (if (lt_m.contains_key(av) && (lt_m.get(av) >= 1)) { lt_m } else { map_put(lt_m, av, 1) });
-            let g1 = map_put(ge0_m, av, true);
-            let ak = ak_m.get(av);
-            if (pairp(ak) && f61.contains_key(head(ak))) {
-                let mx = al_wrap((tail(ak) + 1));
-                cons(
-                    if (lt1.contains_key(head(ak)) && (lt1.get(head(ak)) >= mx)) {
-                        lt1
-                    } else {
-                        map_put(lt1, head(ak), mx)
-                    },
-                    g1
-                )
-            } else {
-                cons(lt1, g1)
-            }
-        } else {
-            cons(lt_m, ge0_m)
         }
     }
 }
@@ -5954,7 +5904,15 @@ fn xa_air_opt_sf_rpo(rpo: Val, blocks: Vec<Val>, blkidx: Val, idom: Val, pred_cn
         let hnd = al_or(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"), || inst_tgts.contains_key(bn));
         let d = (if ((b > 0) && (!al_truthy(&(hnd)))) { idom.get(b) } else { None });
         let inh = (if al_truthy(&(hnd)) { None } else { (if edge_m.contains_key(b) { edge_m.get(b) } else { (if (!d.is_none()) { st_em.get(d) } else { None }) }) });
-        let shl_ok = (if al_truthy(&(nomv)) { nomv } else { (pred_cnt.get(b) == 1) });
+        let shl_ok = if al_truthy(&(nomv)) {
+            nomv
+        } else {
+            if (pred_cnt.get(b) == 1) {
+                true
+            } else {
+                xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "lv-bce-fh")
+            }
+        };
         let shl0 = (if (al_truthy(&(shl_ok)) && pairp(inh)) { nth(0, inh) } else { HashMap::new() });
         let f61a = (if pairp(inh) { nth(1, inh) } else { f60_seed });
         let f60a = (if pairp(inh) { nth(2, inh) } else { f60_seed });
@@ -6006,8 +5964,26 @@ fn xa_air_opt_sf_rpo(rpo: Val, blocks: Vec<Val>, blkidx: Val, idom: Val, pred_cn
                 };
                 let tbi = (if tbn.is_none() { None } else { blkidx.get(tbn) });
                 let fbi = (if fbn.is_none() { None } else { blkidx.get(fbn) });
-                let pt = xa_air_opt_sf_edge_lt(ci, true, nth(7, r), nth(8, r), nth(5, r), nth(10, r), nth(11, r));
-                let pf = xa_air_opt_sf_edge_lt(ci, None, nth(7, r), nth(8, r), nth(5, r), nth(10, r), nth(11, r));
+                let pt = xa_air_opt_sf_edge_lt_ex(
+                    ci,
+                    true,
+                    nth(7, r),
+                    nth(8, r),
+                    nth(5, r),
+                    nth(4, r),
+                    nth(10, r),
+                    nth(11, r)
+                );
+                let pf = xa_air_opt_sf_edge_lt_ex(
+                    ci,
+                    None,
+                    nth(7, r),
+                    nth(8, r),
+                    nth(5, r),
+                    nth(4, r),
+                    nth(10, r),
+                    nth(11, r)
+                );
                 let t_neg_ok = if (!tbi.is_none()) {
                     if (!fbi.is_none()) {
                         if (pred_cnt.get(tbi) == 2) {

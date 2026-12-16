@@ -6375,10 +6375,12 @@ xa_air_opt_r1_sar3_once(Fn) ->
     Idom = al_nth(2, Pri),
     Sc = xa_air_r1_scan_blks(Blocks, 0, Nb, #{}, #{}, #{}, #{}),
     InM = xa_air_r1_collect_in(Blocks, 0, Nb, Blkidx, #{}),
-    P1 = xa_air_r1_prop_blks(Blocks, 0, Nb, #{}, #{}, Vt),
+    Ur = xa_air_r1_ucnt_blks(Blocks, 0, Nb, #{}, #{}),
+    M80 = xa_air_r1_seed_m8_guards(Blocks, 0, Nb, Blkidx, al_nth(0, Sc), al_nth(1, Sc), al_car(Ur), #{}),
+    P1 = xa_air_r1_prop_blks(Blocks, 0, Nb, #{}, M80, Vt),
     Sw1b = xa_air_r1_prop_bparams(Blocks, 0, Nb, InM, al_car(P1)),
     P2 = xa_air_r1_prop_blks(Blocks, 0, Nb, Sw1b, al_cdr(P1), Vt),
-    Sw2b = xa_air_r1_prop_bparams(Blocks, 0, Nb, InM, al_car(P2)),
+    Sw2b = xa_air_r1_prop_bparams(Blocks, 0, Nb, InM, xa_air_r1_prop_bparams(Blocks, 0, Nb, InM, al_car(P2))),
     LenM = xa_air_bp_objlen_def_blk(Blocks, 0, Nb, Vt, #{}),
     PredCnt = xa_air_opt_l_dp_pred_counts(Blocks, 0, Nb, Blkidx, #{}),
     UltM = xa_air_r1_collect_ult(Blocks, 0, Nb, Blkidx, PredCnt, LenM, #{}),
@@ -6388,7 +6390,6 @@ xa_air_opt_r1_sar3_once(Fn) ->
         true -> al_cons(#{}, #{});
         false -> xa_air_r1_collect_lt(Blocks, 0, Nb, Blkidx, PredCnt, al_nth(0, Sc), Vt, al_cdr(P2), Sw2b, #{}, #{})
     end,
-    Ur = xa_air_r1_ucnt_blks(Blocks, 0, Nb, #{}, #{}),
     Ctx = al_vec([
         al_nth(0, Sc),
         Sw2b,
@@ -6728,8 +6729,24 @@ xa_air_r2_s3_factor_fn(Fn, PostP) ->
     Vt = xa_air_fn_valtbl(Fn),
     Sc = xa_air_r1_scan_blks(Blocks, 0, Nb, #{}, #{}, #{}, #{}),
     InM = xa_air_r1_collect_in(Blocks, 0, Nb, xa_air_fn_blkidx(Fn), #{}),
-    P1 = xa_air_r1_prop_blks(Blocks, 0, Nb, #{}, #{}, Vt),
-    Sw1b = xa_air_r1_prop_bparams(Blocks, 0, Nb, InM, al_car(P1)),
+    P1 = xa_air_r1_prop_blks(
+        Blocks,
+        0,
+        Nb,
+        #{},
+        xa_air_r1_seed_m8_guards(
+            Blocks,
+            0,
+            Nb,
+            xa_air_fn_blkidx(Fn),
+            al_nth(0, Sc),
+            al_nth(1, Sc),
+            nil,
+            #{}
+        ),
+        Vt
+    ),
+    Sw1b = xa_air_r1_prop_bparams(Blocks, 0, Nb, InM, xa_air_r1_prop_bparams(Blocks, 0, Nb, InM, al_car(P1))),
     Caps = xa_air_fn_caps(Fn),
     AllowLh = ((not is_number(Caps)) orelse ((Caps band 512) =:= 0)),
     CntM = xa_air_r2_s3f_count(

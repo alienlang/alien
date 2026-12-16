@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 259 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 258 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_opt_loop_enabled_p/1, xa_air_opt_loop_ref_p/1, xa_air_opt_loop_imm/1, xa_air_opt_loop_def/2, xa_air_opt_loop_dblk/2, xa_air_opt_loop_def_op/2, xa_air_opt_loop_def_args/2, xa_air_opt_loop_kind_p/2, xa_air_opt_loop_param_idx/3, xa_air_opt_loop_fresh_blk/5, xa_air_opt_loop_blk_refs/1, xa_air_opt_loop_edge_args/2, xa_air_opt_loop_retarget/4, xa_air_opt_loop_jump/1, xa_air_opt_loop_closed_p/5, xa_air_opt_loop_fcx/1, xa_air_opt_loop_nested_p/3, xa_air_opt_loop_rec/2, xa_air_opt_loop_rec_n/3, xa_air_opt_loop_ms/1, xa_air_opt_loop_emit/6, xa_air_opt_loop_emit2/8, xa_air_opt_loop_mat/6, xa_air_opt_loop_inv_p/3, xa_air_opt_loop_x_p/4, xa_air_opt_loop_plain_step/4, xa_air_opt_loop_iv/2, xa_air_opt_loop_name_vals/4, xa_air_opt_loop_ren_ds/3, xa_air_opt_loop_ren_params/3, xa_air_opt_loop_clone/4, xa_air_opt_loop_cur_blks/4, xa_air_opt_loop_find_named/2, xa_air_opt_loop_disp/3, xa_air_opt_loop_assemble/6, xa_air_opt_loop_blk_list/6, xa_air_opt_loop_disp_blk/3, xa_air_opt_loop_b0/4, xa_air_opt_loop_all/3, xa_air_opt_loop_fold/4, xa_air_opt_loop_all_latches_inv_p/5, xa_air_opt_loop_u_p/4, xa_air_opt_loop_inv_i64_p/3, xa_air_opt_loop_idx/4, xa_air_opt_loop_semit/6, xa_air_opt_loop_good/5, xa_air_opt_loop_ovf/5, xa_air_opt_loop_mat_ts/6, xa_air_opt_loop_tsum/4, xa_air_opt_loop_gend/7, xa_air_opt_loop_split/3, xa_air_opt_loop_defs/3, xa_air_opt_loop_dset_insts/4, xa_air_opt_loop_dset/2, xa_air_opt_loop_out_uses/6, xa_air_opt_loop_force/5, xa_air_opt_loop_ck_bids/2, xa_air_opt_loop_region/2, xa_air_opt_loop_find_ivx/4, xa_air_opt_loop_bce_apply/11, xa_air_opt_loop_in_args/5, xa_air_opt_loop_lenstable_p/3, xa_air_opt_loop_wf_sites/8, xa_air_opt_loop_wf_plan/5, xa_air_opt_loop_wf_conds/5, xa_air_opt_loop_wf_force/5, xa_air_opt_loop_mark_fh/2, xa_air_opt_loop_attr_any_p/4, xa_air_opt_loop_dce_blks/6, xa_air_opt_loop_unforce_fn/1, xa_air_opt_loop_fix_param_p/3, xa_air_opt_loop_sr_names/8, xa_air_opt_loop_lsr/4, xa_air_opt_loop_no_cold_p/2, xa_air_opt_loop_no_lh/2, xa_air_opt_loop_fn_ok_p/1, xa_air_opt_loop_canon_entry/2, xa_air_opt_loop_phase_c/6, xa_air_opt_loop_phases/1, xa_air_opt_loop_fn/1, xa_air_opt_lv_mmt_sel_same_p/4, xa_air_opt_lv_mmt_i32/6, xa_air_opt_lv_i32_guard_loads/8, xa_air_opt_lv_i32_st_val_p/3, xa_air_opt_lv_pow2/2, xa_air_opt_lv_i64_const/2]).
 
@@ -2689,12 +2689,6 @@ xa_air_opt_loop_has_clen_p(Cks) ->
         end
     end.
 
-%% True when a read-only loop (`wf` nil) merits a low short-trip cutoff (`mt = 2`): constant-length LUT checks
-%% where eliminating invariant string checks also unlocks LICM hoisting of the LUT decode chain.
-% local
-xa_air_opt_loop_low_mt_p(Cks, Wf, Lp, Iv, Fx) ->
-    case (Wf =:= nil orelse Wf =:= []) of true -> xa_air_opt_loop_has_clen_p(Cks); false -> nil end.
-
 %% Emit pure unsigned remainder `rd mod c` (`c > 1`, non-power-of-two) via Granlund-Montgomery `l.umulh`+shifts so
 %% exact strided BCE works on every function regardless of whether its effect set carries `div`.
 % local
@@ -2735,16 +2729,7 @@ xa_air_opt_loop_bce_cond_ex(Cks, Fcks, Wf, Lp, Iv, Fx, Dk, TrapOk) ->
         (Cks =:= nil orelse Cks =:= []) andalso
         (Fcks =:= nil orelse Fcks =:= [])) of
         true -> 1;
-        false -> case (not (Wf =:= nil orelse Wf =:= [])) of
-            true -> 2;
-            false -> case (xa_list_len(Cks) >= 4) of
-                true -> 3;
-                false -> case al_truthy(xa_air_opt_loop_low_mt_p(Cks, Wf, Lp, Iv, Fx)) of
-                    true -> 2;
-                    false -> 8
-                end
-            end
-        end
+        false -> 2
     end,
     Le = case (Ml =:= nil orelse Ml =:= []) of
         true -> nil;
@@ -2796,8 +2781,13 @@ xa_air_opt_loop_bce_cond_ex(Cks, Fcks, Wf, Lp, Iv, Fx, Dk, TrapOk) ->
                 Lv = xa_air_opt_loop_imm(Lim),
                 case is_number(Lv) of
                     true -> (al_mod(Lv, 8) == 0);
-                    false -> xa_air_opt_tag0_i64_p(al_at(Iv, 4), Fx)
+                    false -> xa_air_opt_tag0_lim_p(al_at(Iv, 4), al_at(Iv, 12), Fx)
                 end
+            end,
+            B0T0 = case (al_car(B0) =:= ['imm-i', 0]) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_air_opt_tags_has_p(xa_air_opt_licm_facts_of(al_at(Iv, 1), al_at(Fx, 2)), "fix")
             end,
             T0S8 = case al_truthy(Pval) of
                 true ->
@@ -2807,7 +2797,7 @@ xa_air_opt_loop_bce_cond_ex(Cks, Fcks, Wf, Lp, Iv, Fx, Dk, TrapOk) ->
                                 true ->
                                     case (al_at(Iv, 14) =:= 0) of
                                         true ->
-                                            case (al_car(B0) =:= ['imm-i', 0]) of true -> LimT0; false -> nil end;
+                                            case al_truthy(B0T0) of true -> LimT0; false -> nil end;
                                         false -> nil
                                     end;
                                 false -> nil
@@ -3484,10 +3474,10 @@ xa_air_opt_loop_bce_n(Fn, Fx, Lp, Iv, Mn) ->
             end
     end.
 
-%% Versioned region (set . ids): every block the header dominates when that subtree is small (its values are used
-%% nowhere else, so cloning it needs no SSA repair), else the loop body plus the terminal exits entered only from it.
+%% Versioned region (set . ids): every block the header dominates when that subtree is small and contains no outside
+%% loop header or prior BCE clone (so cloning needs no SSA repair and never duplicates another loop), else body + sinks.
 xa_air_opt_loop_region(Lp, Fx) ->
-    Dt = xa_air_opt_loop_domtree(al_at(Fx, 4), al_at(Lp, 0), Fx, #{}, nil, 0),
+    Dt = xa_air_opt_loop_domtree(al_at(Fx, 4), al_at(Lp, 0), al_at(Lp, 1), Fx, #{}, nil, 0),
     case (is_list(Dt) andalso Dt =/= []) of
         true -> Dt;
         false ->
@@ -3501,24 +3491,37 @@ xa_air_opt_loop_region(Lp, Fx) ->
             )
     end.
 
-%% Blocks of `rpo` dominated by `h` as (set . ids), or nil above 40 blocks or 400 instructions.
+%% Blocks of `rpo` dominated by `h` as (set . ids), or nil above 40 blocks / 400 insns or if an outside loop is hit.
 % local
-% -spec xa_air_opt_loop_domtree(any(), any(), any(), any(), any(), integer()) -> any().
-xa_air_opt_loop_domtree(Rpo, H, Fx, Set, Rev, Ni) ->
+% -spec xa_air_opt_loop_domtree(any(), any(), any(), any(), any(), any(), integer()) -> any().
+xa_air_opt_loop_domtree(Rpo, H, Body, Fx, Set, Rev, Ni) ->
     case ((xa_list_len(Rev) > 40) orelse (Ni > 400)) of
         true -> nil;
         false -> case (Rpo =:= nil orelse Rpo =:= []) of
             true -> al_cons(Set, lists:reverse(Rev));
             false -> case al_truthy(xa_air_v_dom_p(H, al_car(Rpo), al_at(Fx, 5))) of
-                true -> xa_air_opt_loop_domtree(
-                    al_cdr(Rpo),
-                    H,
-                    Fx,
-                    al_put(Set, al_car(Rpo), true),
-                    al_cons(al_car(Rpo), Rev),
-                    al_wrap((Ni + al_len(xa_air_blk_insts(al_at(al_at(Fx, 0), al_car(Rpo))))))
-                );
-                false -> xa_air_opt_loop_domtree(al_cdr(Rpo), H, Fx, Set, Rev, Ni)
+                true -> B = al_car(Rpo),
+                Blk = al_at(al_at(Fx, 0), B),
+                At = xa_air_blk_attrs(Blk),
+                case ((not maps:is_key(B, Body)) andalso
+                    (maps:is_key(B, al_at(Fx, 6)) orelse
+                        al_truthy(xa_air_v_has_attr_p(At, "loop-header")) orelse
+                        al_truthy(xa_air_v_has_attr_p(At, "lv-bce-fh")) orelse
+                        al_truthy(xa_air_v_has_attr_p(At, "lv-wfh")) orelse
+                        al_truthy(xa_air_v_has_attr_p(At, "lv-wdisp")))) of
+                    true -> nil;
+                    false ->
+                        xa_air_opt_loop_domtree(
+                            al_cdr(Rpo),
+                            H,
+                            Body,
+                            Fx,
+                            al_put(Set, B, true),
+                            al_cons(B, Rev),
+                            al_wrap((Ni + al_len(xa_air_blk_insts(Blk))))
+                        )
+                end;
+                false -> xa_air_opt_loop_domtree(al_cdr(Rpo), H, Body, Fx, Set, Rev, Ni)
             end
         end
     end.
@@ -5696,7 +5699,9 @@ xa_air_opt_loop_try(Kind, Hdrs, Fn, Fx, Done) ->
         true -> nil;
         false ->
             H = al_car(Hdrs),
-            Hn = xa_air_blk_name(al_at(al_at(Fx, 0), H)),
+            Hblk = al_at(al_at(Fx, 0), H),
+            Hn = xa_air_blk_name(Hblk),
+            Hat = xa_air_blk_attrs(Hblk),
             Bi = al_at(Fx, 1),
             Key = (al_str(Kind) ++ (":" ++ Hn)),
             Bce = ((Kind =:= bce) orelse (Kind =:= mbce) orelse (Kind =:= wbce)),
@@ -5705,10 +5710,26 @@ xa_air_opt_loop_try(Kind, Hdrs, Fn, Fx, Done) ->
                 _ ->
                     case case al_truthy(Bce) of
                         true ->
-                            (maps:is_key((Hn ++ "_lf0"), Bi) orelse maps:is_key((Hn ++ "_lve0"), Bi));
+                            case maps:is_key((Hn ++ "_lf0"), Bi) of
+                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                _ ->
+                                    case maps:is_key((Hn ++ "_lve0"), Bi) of
+                                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                        _ ->
+                                            case xa_air_v_has_attr_p(Hat, "lv-bce-fh") of
+                                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                                _ ->
+                                                    case xa_air_v_has_attr_p(Hat, "lv-wfh") of
+                                                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                                        _ ->
+                                                            xa_air_v_has_attr_p(Hat, "r3mlb-done")
+                                                    end
+                                            end
+                                    end
+                            end;
                         false -> nil
                     end of
-                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
                         _ ->
                             ((Kind =:= unroll) andalso maps:is_key((Hn ++ "_lu0"), Bi))
                     end

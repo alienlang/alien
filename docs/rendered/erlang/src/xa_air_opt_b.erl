@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 202 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 201 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_opt_h_facts_disjoint_p/2, xa_air_opt_h_facts_is_nil_p/1, xa_air_opt_h_facts_non_nil_p/1, xa_air_opt_h_note_cond_src/4, xa_air_opt_h_lowtag_test/2, xa_air_opt_h_facts_inst_class/4, xa_air_opt_h_facts_test_spec/4, xa_air_opt_h_facts_test_truth/3, xa_air_opt_h_facts_test_source/5, xa_air_opt_dce_rpo_loop_u/5, xa_air_opt_dce_rpo_loop/4, xa_air_opt_dce_with_rpo/3, xa_air_opt_dce_after_prune/2, xa_air_opt_dce_core/2, xa_air_opt_dce_fn/1, xa_air_opt_l_fmm_pred/1, xa_air_opt_l_fmm_def/3, xa_air_opt_l_fmm_diff/4, xa_air_opt_l_fmm_sel/5, xa_air_opt_l_fmm_put/5, xa_air_opt_l_fmm_path/2, xa_air_opt_l_fmm_at/2, xa_air_opt_l_fmm_set/3, xa_air_opt_l_fmm_arm/3, xa_air_opt_l_fmm_shape/5, xa_air_opt_l_fmm_dest/4, xa_air_opt_l_fmm_flow_args/4, xa_air_opt_l_fmm_flow_refs/5, xa_air_opt_l_fmm_flows/6, xa_air_opt_l_fmm_carried_p/7, xa_air_opt_l_fmm_reach/5, xa_air_opt_l_fmm_def_inst/3, xa_air_opt_l_fmm_base/4, xa_air_opt_l_fmm_imm/1, xa_air_opt_l_fmm_lin/5, xa_air_opt_l_fmm_lin_m/6, xa_air_opt_l_fmm_lin_memo/6, xa_air_opt_l_fmm_lin_name/6, xa_air_opt_l_fmm_lin_bin/7, xa_air_opt_l_fmm_lin_ok/1, xa_air_opt_l_fmm_lin_arith/3, xa_air_opt_l_fmm_lin_sum/3, xa_air_opt_l_fmm_lin_param/6, xa_air_opt_l_fmm_lin_in/9, xa_air_opt_l_fmm_lin_join/6, xa_air_opt_l_fmm_param_pos/3, xa_air_opt_l_fmm_edge_args/4, xa_air_opt_l_fmm_iv_step/5, xa_air_opt_l_fmm_all_in/6, xa_air_opt_l_fmm_steps/7, xa_air_opt_l_fmm_addr/4, xa_air_opt_l_fmm_blk_stores/7, xa_air_opt_l_fmm_mem_scan/7, xa_air_opt_l_fmm_loads/7, xa_air_opt_l_fmm_var_names/2, xa_air_opt_l_fmm_lag_p/5, xa_air_opt_l_fmm_any_lag_p/6, xa_air_opt_l_fmm_mem_carried_p/6, xa_air_opt_l_fmm_match/4, xa_air_opt_l_fmm_rewrite/3, xa_air_opt_l_fmm_fresh/3, xa_air_opt_l_fmm_scan/8, xa_air_opt_l_fminmax_fn/1, xa_air_opt_l_dp_count_ops/3, xa_air_opt_l_dp_count_insts/5, xa_air_opt_l_dp_pred_counts_noh/5, xa_air_opt_l_dp_pred_counts/5, xa_air_opt_l_dp_after_p/4, xa_air_opt_l_dp_plain_i64_p/2, xa_air_opt_l_dp_eq_pair/4, xa_air_opt_l_dp_noncall_nogc_p/2, xa_air_opt_l_dp_nogc_call_p/2, xa_air_opt_l_dp_ptr_key/1, xa_air_opt_l_dp_add_key/1, xa_air_opt_l_dp_subst_inst/3, xa_air_opt_l_dp_subst_term/3, xa_air_opt_l_dp_add_meta/5, xa_air_opt_l_dp_u32_op_p/3, xa_air_opt_l_dp_i64_op_p/2, xa_air_opt_l_dp_op_srng/2, xa_air_opt_l_dp_srng_tighten/4, xa_air_opt_l_dp_srng_inst/5, xa_air_opt_l_dp_eval_srng_cmp/4, xa_air_opt_l_dp_neg_cmp/1, xa_air_opt_l_dp_srng_edge/4, xa_air_opt_l_dp_loop_entry_p/4, xa_air_opt_l_dp_insts/11, xa_air_opt_l_dp_subst_bref/3, xa_air_opt_l_dp_push_edge/5, xa_air_opt_l_dp_term/6, xa_air_opt_l_dp_rpo/9, xa_air_opt_l_dom_prop_core_rel/2, xa_air_opt_l_dom_prop_core/1, xa_air_opt_l_dom_prop_fn/1, xa_air_opt_tag0_i64_p/2, xa_air_opt_low20/1, xa_air_opt_or_disjoint_p/3, xa_air_ipa_fix_term_site_p/3, xa_air_ipa_fix_rw_term/7, xa_air_opt_h_fuse_mutual_tc_fns/2, xa_air_opt_lv_f64_search_fn/1, xa_air_opt_loop_vec_phase_all/4, xa_air_opt_l_inline_ro_loop_fns/1, xa_air_opt_l_fwd_id_names/3, xa_air_opt_l_fwd_id_cand/1, xa_air_opt_l_cbr_candidate/1, xa_air_opt_l_cbr_single_uses_p/2, xa_air_opt_licm_dconst_p/1, xa_air_opt_licm_want_p/3, xa_air_opt_licm_small_hot_p/5, xa_air_opt_licm_alias_map/5, xa_air_opt_licm_trim_opt/7, xa_air_opt_l_match_sar3_add_ext/4, xa_air_opt_sf_param_pos/3, xa_air_opt_l_shl_factor_core_ex/2, xa_air_opt_l_shl_factor_core/1, xa_air_opt_l_o2_post_pre/1, xa_air_opt_l_shl_factor_fn/1, xa_air_opt_l_lut_pick_groups/5, xa_air_opt_l_lut_all_bids/2, xa_air_opt_l_lut_emit_conds/5, xa_air_opt_gvn_lb1_next/3, xa_air_opt_gvn_branch_ex/4, xa_air_opt_gvn_branch_lb1/4, xa_air_ipa_fresh_cls/2, xa_air_opt_h_refine_prefix_ok_p/4]).
 
@@ -7285,6 +7285,10 @@ xa_air_opt_sf_insts(Insts, I, N, Valtbl, UsesM, Sar3M, ShlM, Fit61M, Fit60M, LtM
     case (Nargs =:= nil orelse Nargs =:= []) of
         true -> A1;
         false -> al_nth(1, Nargs)
+    end,
+    case (Nargs =:= nil orelse Nargs =:= []) of
+        true -> Attrs;
+        false -> nil
     end
 ]),
                             case (not (Nargs =:= nil orelse Nargs =:= [])) of
@@ -7361,80 +7365,6 @@ xa_air_opt_sf_insts(Insts, I, N, Valtbl, UsesM, Sar3M, ShlM, Fit61M, Fit60M, LtM
             end
     end.
 
-%% Derive `(lt-m . ge0-m)` refinements along single-pred edge `from -> tgt` of `br c T F`.
-% local
-xa_air_opt_sf_edge_lt(Ci, Pol, LtM, Ge0M, F61, LenM, AkM) ->
-    case (not (is_list(Ci) andalso Ci =/= [])) of
-        true -> al_cons(LtM, Ge0M);
-        false ->
-            Op0 = al_nth(0, Ci),
-            Op = case al_truthy(Pol) of
-                true -> Op0;
-                false -> xa_air_opt_l_dp_neg_cmp(Op0)
-            end,
-            A = al_nth(1, Ci),
-            B = al_nth(2, Ci),
-            Av = case (xa_air_v_op_tag(A) =:= var) of
-                true -> xa_air_v_op_arg1(A);
-                false -> nil
-            end,
-            Bv = case (xa_air_v_op_tag(B) =:= var) of
-                true -> xa_air_v_op_arg1(B);
-                false -> nil
-            end,
-            case ((Op =:= "l.lt") andalso
-                (not (Av =:= nil orelse Av =:= [])) andalso
-                (not (Bv =:= nil orelse Bv =:= [])) andalso
-                maps:is_key(Av, F61) andalso
-                maps:is_key(Bv, F61)) of
-                true -> Lt1 = case (maps:is_key(Av, LtM) andalso (maps:get(Av, LtM, nil) >= 1)) of
-                    true -> LtM;
-                    false -> al_put(LtM, Av, 1)
-                end,
-                G1 = case maps:is_key(Av, Ge0M) of
-                    true -> al_put(Ge0M, Bv, true);
-                    false -> Ge0M
-                end,
-                al_cons(Lt1, G1);
-                false -> case ((Op =:= "l.gt") andalso
-                    (not (Av =:= nil orelse Av =:= [])) andalso
-                    (not (Bv =:= nil orelse Bv =:= [])) andalso
-                    maps:is_key(Av, F61) andalso
-                    maps:is_key(Bv, F61)) of
-                    true -> Lt1_1 = case (maps:is_key(Bv, LtM) andalso (maps:get(Bv, LtM, nil) >= 1)) of
-                        true -> LtM;
-                        false -> al_put(LtM, Bv, 1)
-                    end,
-                    G1_1 = case maps:is_key(Bv, Ge0M) of
-                        true -> al_put(Ge0M, Av, true);
-                        false -> Ge0M
-                    end,
-                    al_cons(Lt1_1, G1_1);
-                    false -> case ((Op =:= "l.ult") andalso
-                        (not (Av =:= nil orelse Av =:= [])) andalso
-                        (not (Bv =:= nil orelse Bv =:= [])) andalso
-                        maps:is_key(Bv, LenM)) of
-                        true -> Lt1_2 = case (maps:is_key(Av, LtM) andalso (maps:get(Av, LtM, nil) >= 1)) of
-                            true -> LtM;
-                            false -> al_put(LtM, Av, 1)
-                        end,
-                        G1_2 = al_put(Ge0M, Av, true),
-                        Ak = maps:get(Av, AkM, nil),
-                        case ((is_list(Ak) andalso Ak =/= []) andalso maps:is_key(al_car(Ak), F61)) of
-                            true ->
-                                Mx = al_wrap((al_cdr(Ak) + 1)),
-                                al_cons(case (maps:is_key(al_car(Ak), Lt1_2) andalso (maps:get(al_car(Ak), Lt1_2, nil) >= Mx)) of
-    true -> Lt1_2;
-    false -> al_put(Lt1_2, al_car(Ak), Mx)
-end, G1_2);
-                            false -> al_cons(Lt1_2, G1_2)
-                        end;
-                        false -> al_cons(LtM, Ge0M)
-                    end
-                end
-            end
-    end.
-
 %% Dominator-tree RPO walk applying cross-block shift factoring and collecting edits + deferred substitutions.
 % local
 % -spec xa_air_opt_sf_rpo(any(), list(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), integer(), any()) -> any().
@@ -7469,7 +7399,11 @@ xa_air_opt_sf_rpo(Rpo, Blocks, Blkidx, Idom, PredCnt, Valtbl, UsesM, Sar3M, F60S
             ShlOk = case Nomv of
                 AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                 _ ->
-                    (maps:get(B, PredCnt, nil) =:= 1)
+                    case (maps:get(B, PredCnt, nil) =:= 1) of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            xa_air_v_has_attr_p(xa_air_blk_attrs(Blk), "lv-bce-fh")
+                    end
             end,
             Shl0 = case (al_truthy(ShlOk) andalso (is_list(Inh) andalso Inh =/= [])) of
                 true -> al_nth(0, Inh);
@@ -7542,7 +7476,7 @@ xa_air_opt_sf_rpo(Rpo, Blocks, Blkidx, Idom, PredCnt, Valtbl, UsesM, Sar3M, F60S
                 false -> xa_air_opt_subst_term(Tm0, Nsubst)
             end,
             Bchg = case al_nth(3, R) of
-                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
                 _ ->
                     (not (Ntm =:= Tm0))
             end,
@@ -7584,21 +7518,23 @@ xa_air_opt_sf_rpo(Rpo, Blocks, Blkidx, Idom, PredCnt, Valtbl, UsesM, Sar3M, F60S
                         true -> nil;
                         false -> maps:get(Fbn, Blkidx, nil)
                     end,
-                    Pt = xa_air_opt_sf_edge_lt(
+                    Pt = xa_air_opt_sf_edge_lt_ex(
                         Ci,
                         true,
                         al_nth(7, R),
                         al_nth(8, R),
                         al_nth(5, R),
+                        al_nth(4, R),
                         al_nth(10, R),
                         al_nth(11, R)
                     ),
-                    Pf = xa_air_opt_sf_edge_lt(
+                    Pf = xa_air_opt_sf_edge_lt_ex(
                         Ci,
                         nil,
                         al_nth(7, R),
                         al_nth(8, R),
                         al_nth(5, R),
+                        al_nth(4, R),
                         al_nth(10, R),
                         al_nth(11, R)
                     ),
