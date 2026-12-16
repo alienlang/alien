@@ -3342,6 +3342,32 @@ fn xa_air_rt_w1d_ecc_dispatch() -> Val {
             ]
         ],
         vec![
+            sym("if"),
+            vec![sym("=="), sym("op"), 28],
+            vec![
+                sym("if"),
+                vec![
+                    sym("and"),
+                    vec![sym("=="), sym("f"), 0],
+                    vec![sym("u<="), vec![sym("+"), sym("d"), 60], sym("n")],
+                    vec![sym("u<="), vec![sym("+"), sym("a"), 8], sym("n")]
+                ],
+                vec![
+                    sym("progn"),
+                    vec![
+                        sym("call-void"),
+                        "rt_w1d_ecc_x25519_ladder",
+                        vec![sym("+"), sym("sb"), vec![sym("shl"), sym("d"), 3]],
+                        vec![sym("+"), sym("sb"), vec![sym("shl"), sym("a"), 3]],
+                        sym("hw"),
+                        vec![sym("+"), sym("cx"), 32]
+                    ],
+                    vec![sym("ret"), 1]
+                ],
+                vec![sym("ret"), 0]
+            ]
+        ],
+        vec![
             sym("let*"),
             vec![
                 vec![
@@ -3620,7 +3646,7 @@ fn xa_air_rt_w1d_ecc_vm_run() -> Val {
                         sym("or"),
                         vec![sym("<"), sym("u_lo"), 0],
                         vec![sym("<"), sym("u_hi"), 0],
-                        vec![sym(">="), sym("u_hi"), 8192],
+                        vec![sym(">="), sym("u_hi"), 16384],
                         vec![sym(">"), sym("u_lo"), sym("r_hi")],
                         vec![
                             sym("u>"),
@@ -3694,7 +3720,15 @@ fn xa_air_rt_w1d_ecc_vm_entry() -> Val {
                                 ]
                             ]
                         ],
-                        vec![sym("call-void"), "rt_w1d_ecc_scrub_stack"],
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym("or"),
+                                vec![sym("=="), vec![sym("and"), sym("u_hi"), 8192], 0],
+                                vec![sym("=="), sym("ok"), 0]
+                            ],
+                            vec![sym("call-void"), "rt_w1d_ecc_scrub_stack"]
+                        ],
                         vec![
                             sym("if"),
                             vec![sym("=="), sym("ok"), 0],
@@ -3838,6 +3872,11 @@ fn xa_air_rt_w1d_ecc_vm_entry() -> Val {
                             sym("if"),
                             vec![sym("=="), sym("op"), 27],
                             vec![sym("set!"), sym("cost"), vec![sym("+"), sym("cost"), 1120]]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), sym("op"), 28],
+                            vec![sym("set!"), sym("cost"), vec![sym("+"), sym("cost"), 20480]]
                         ],
                         vec![
                             sym("if"),

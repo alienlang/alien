@@ -666,7 +666,9 @@ xae_env_lookup(Sym, Lenv, Genv) ->
                         false -> case al_truthy(xae_lazy_pure_bi_p(Sym)) of
                             true -> xae_make_builtin(Sym);
                             false -> case ((not (al_pairp(al_at(Genv, 7)) andalso (al_car(al_at(Genv, 7)) =:= 'pure-env'))) andalso
-                                al_truthy(xae_lazy_ffi_bi_p(Sym))) of
+                                (al_truthy(xae_lazy_ffi_bi_p(Sym)) orelse
+                                    (Sym =:= 'secret-slot-random') orelse
+                                    (Sym =:= 'sys-random-bytes'))) of
                                 true -> xae_make_builtin(Sym);
                                 false -> Spec = xae_xat_spec_lookup(Sym, Genv),
                                 case (Spec =:= nil orelse Spec =:= []) of

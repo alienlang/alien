@@ -4432,6 +4432,32 @@ func xaAirRtW1dEccDispatch() any {
 			},
 		},
 		[]any{
+			alSym("if"),
+			[]any{alSym("=="), alSym("op"), 28},
+			[]any{
+				alSym("if"),
+				[]any{
+					alSym("and"),
+					[]any{alSym("=="), alSym("f"), 0},
+					[]any{alSym("u<="), []any{alSym("+"), alSym("d"), 60}, alSym("n")},
+					[]any{alSym("u<="), []any{alSym("+"), alSym("a"), 8}, alSym("n")},
+				},
+				[]any{
+					alSym("progn"),
+					[]any{
+						alSym("call-void"),
+						"rt_w1d_ecc_x25519_ladder",
+						[]any{alSym("+"), alSym("sb"), []any{alSym("shl"), alSym("d"), 3}},
+						[]any{alSym("+"), alSym("sb"), []any{alSym("shl"), alSym("a"), 3}},
+						alSym("hw"),
+						[]any{alSym("+"), alSym("cx"), 32},
+					},
+					[]any{alSym("ret"), 1},
+				},
+				[]any{alSym("ret"), 0},
+			},
+		},
+		[]any{
 			alSym("let*"),
 			[]any{
 				[]any{
@@ -4782,7 +4808,7 @@ func xaAirRtW1dEccVmRun() any {
 							alSym("or"),
 							[]any{alSym("<"), alSym("u_lo"), 0},
 							[]any{alSym("<"), alSym("u_hi"), 0},
-							[]any{alSym(">="), alSym("u_hi"), 8192},
+							[]any{alSym(">="), alSym("u_hi"), 16384},
 							[]any{alSym(">"), alSym("u_lo"), alSym("r_hi")},
 							[]any{
 								alSym("u>"),
@@ -4879,7 +4905,15 @@ func xaAirRtW1dEccVmEntry() any {
 								},
 							},
 						},
-						[]any{alSym("call-void"), "rt_w1d_ecc_scrub_stack"},
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("or"),
+								[]any{alSym("=="), []any{alSym("and"), alSym("u_hi"), 8192}, 0},
+								[]any{alSym("=="), alSym("ok"), 0},
+							},
+							[]any{alSym("call-void"), "rt_w1d_ecc_scrub_stack"},
+						},
 						[]any{
 							alSym("if"),
 							[]any{alSym("=="), alSym("ok"), 0},
@@ -5031,6 +5065,11 @@ func xaAirRtW1dEccVmEntry() any {
 							alSym("if"),
 							[]any{alSym("=="), alSym("op"), 27},
 							[]any{alSym("set!"), alSym("cost"), []any{alSym("+"), alSym("cost"), 1120}},
+						},
+						[]any{
+							alSym("if"),
+							[]any{alSym("=="), alSym("op"), 28},
+							[]any{alSym("set!"), alSym("cost"), []any{alSym("+"), alSym("cost"), 20480}},
 						},
 						[]any{
 							alSym("if"),

@@ -3036,6 +3036,32 @@ def xa_air_rt_w1d_ecc_dispatch():
             ]
         ],
         [
+            sym("if"),
+            [sym("=="), sym("op"), 28],
+            [
+                sym("if"),
+                [
+                    sym("and"),
+                    [sym("=="), sym("f"), 0],
+                    [sym("u<="), [sym("+"), sym("d"), 60], sym("n")],
+                    [sym("u<="), [sym("+"), sym("a"), 8], sym("n")]
+                ],
+                [
+                    sym("progn"),
+                    [
+                        sym("call-void"),
+                        "rt_w1d_ecc_x25519_ladder",
+                        [sym("+"), sym("sb"), [sym("shl"), sym("d"), 3]],
+                        [sym("+"), sym("sb"), [sym("shl"), sym("a"), 3]],
+                        sym("hw"),
+                        [sym("+"), sym("cx"), 32]
+                    ],
+                    [sym("ret"), 1]
+                ],
+                [sym("ret"), 0]
+            ]
+        ],
+        [
             sym("let*"),
             [
                 [
@@ -3298,7 +3324,7 @@ def xa_air_rt_w1d_ecc_vm_run():
                             sym("or"),
                             [sym("<"), sym("u_lo"), 0],
                             [sym("<"), sym("u_hi"), 0],
-                            [sym(">="), sym("u_hi"), 8192],
+                            [sym(">="), sym("u_hi"), 16384],
                             [sym(">"), sym("u_lo"), sym("r_hi")],
                             [
                                 sym("u>"),
@@ -3360,7 +3386,11 @@ def xa_air_rt_w1d_ecc_vm_entry():
                                 ]
                             ]
                         ],
-                        [sym("call-void"), "rt_w1d_ecc_scrub_stack"],
+                        [
+                            sym("if"),
+                            [sym("or"), [sym("=="), [sym("and"), sym("u_hi"), 8192], 0], [sym("=="), sym("ok"), 0]],
+                            [sym("call-void"), "rt_w1d_ecc_scrub_stack"]
+                        ],
                         [
                             sym("if"),
                             [sym("=="), sym("ok"), 0],
@@ -3461,6 +3491,7 @@ def xa_air_rt_w1d_ecc_vm_entry():
                         ],
                         [sym("if"), [sym("=="), sym("op"), 26], [sym("set!"), sym("cost"), [sym("+"), sym("cost"), 24576]]],
                         [sym("if"), [sym("=="), sym("op"), 27], [sym("set!"), sym("cost"), [sym("+"), sym("cost"), 1120]]],
+                        [sym("if"), [sym("=="), sym("op"), 28], [sym("set!"), sym("cost"), [sym("+"), sym("cost"), 20480]]],
                         [
                             sym("if"),
                             [

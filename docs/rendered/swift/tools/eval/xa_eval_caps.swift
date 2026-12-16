@@ -563,7 +563,8 @@ func xaeBiCapName(_ nm: String) -> Any? {
         nm == "sys-lstat" ||
         nm == "sys-readlink" ||
         nm == "sys-getcwd" ||
-        nm == "sys-random-bytes") {
+        nm == "sys-random-bytes" ||
+        nm == "secret-slot-random") {
         return "fs-ro"
     } else if (nm == "write-file" ||
         nm == "append-file" ||
@@ -610,10 +611,11 @@ func xaeBiCapName2(_ nm: String) -> Any? {
         return "io+fs-rw"
     } else if (nm == "sys-fd-read-ptr" || nm == "sys-fd-read-exact-ptr" || nm == "sys-fd-write-ptr") {
         return "io+ffi"
-    } else if ((xaeStrPfxP(nm, "ffi-")) != nil &&
-        !(nm == "ffi-null-ptr") &&
-        !(nm == "ffi-ptr-null?") &&
-        !(nm == "ffi-callback")) {
+    } else if (nm == "secret-slot-from-ffi" ||
+        ((xaeStrPfxP(nm, "ffi-")) != nil &&
+            !(nm == "ffi-null-ptr") &&
+            !(nm == "ffi-ptr-null?") &&
+            !(nm == "ffi-callback"))) {
         return "ffi"
     } else if (nm == "fd-pread" ||
         nm == "fd-pread-u8" ||

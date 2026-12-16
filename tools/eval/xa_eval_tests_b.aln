@@ -2104,7 +2104,22 @@
       "bytes-hmac-sha384-mac: state must be 128 bytes" (xae-make-env))
     (xae-assert-err-msg "bytes-aes128-ccm-star-bad-key"
       "(bytes-aes128-ccm-star-seal \"short\" \"0123456789abc\" \"\" \"hi\" 8)"
-      "AES-128-CCM*: invalid key" (xae-make-env))))
+      "AES-128-CCM*: invalid key" (xae-make-env))
+    (xae-assert-run "crypto-first-class-18-eval-parity"
+      "(let* ((f-siv-s bytes-aes256-gcm-siv-seal) (f-siv-o bytes-aes256-gcm-siv-open) (f-from secret-slot-from-bytes) (f-rnd secret-slot-random) (f-sysrnd sys-random-bytes) (f-len secret-slot-len) (f-live secret-slot-live-p) (f-sl secret-slot-slice) (f-cat secret-slot-concat) (f-wp secret-slot-wipe!) (f-as secret-slot-aead-seal) (f-ao secret-slot-aead-open) (f-ts secret-slot-tls13-seal) (f-to secret-slot-tls13-open) (f-hm secret-slot-hmac-into) (f-hk secret-slot-hkdf-expand) (f-iv secret-slot-hkdf-iv12) (f-ecb secret-slot-aes128-ecb) (f-eq secret-slot-ct-eq) (k16 \"0123456789abcdef\") (k32 \"0123456789abcdef0123456789abcdef\") (iv \"0123456789ab\") (pt \"fc18-eval\") (ct (funcall f-siv-s k32 iv \"a\" pt)) (op (apply f-siv-o (list k32 iv \"a\" ct))) (s16 (funcall f-from k16)) (s32 (funcall f-from k32)) (sr (funcall f-rnd 16)) (tr (xa-try (lambda () (funcall f-rnd 16)))) (rb (funcall f-sysrnd 16)) (trb (xa-try (lambda () (funcall f-sysrnd 16)))) (sc (funcall f-cat s16 s32)) (ss (apply f-sl (list sc 16 32))) (act (funcall f-as 1 s16 iv \"a\" pt)) (aop (apply f-ao (list 1 s16 iv \"a\" act))) (tp (funcall f-cat s32 s32)) (trec (funcall f-ts 1 tp 0 23 pt)) (top (apply f-to (list 1 tp 0 trec))) (hm (funcall f-hm 1 s32 \"m\")) (hk (apply f-hk (list 1 s32 \"i\" 32))) (ivd (funcall f-iv 1 s32 \"v\")) (eb (apply f-ecb (list s16 \"0011223344556677\"))) (ok (and (equal op pt) (equal aop pt) (funcall f-live sr) (fx= (funcall f-len sr) 16) (eq (at tr 0) 'ok) (funcall f-live (at tr 1)) (fx= (len rb) 16) (eq (at trb 0) 'ok) (fx= (len (at trb 1)) 16) (fx= (funcall f-len sc) 48) (funcall f-eq ss s32) (not (funcall f-eq s16 s32)) (pairp top) (fx= (car top) 23) (equal (cdr top) pt) (fx= (funcall f-len hm) 32) (fx= (funcall f-len hk) 32) (fx= (len ivd) 12) (fx= (len eb) 16)))) (funcall f-wp s16) (funcall f-wp s32) (funcall f-wp sr) (funcall f-wp (at tr 1)) (funcall f-wp sc) (funcall f-wp ss) (funcall f-wp tp) (funcall f-wp hm) (funcall f-wp hk) (and ok (not (funcall f-live sr))))"
+      t (xae-make-env))
+    (xae-assert-err-msg "secret-slot-random-pure-rejected"
+      "(let ((f secret-slot-random)) (funcall f 16))"
+      "Unbound symbol: secret-slot-random" (xae-make-pure-env))
+    (xae-assert-err-msg "secret-slot-random-caps-rejected"
+      "(def main () -> i64 (let ((f secret-slot-random)) (funcall f 16))) (main)"
+      "Capability error: secret-slot-random requires !fs-ro" (xae-make-env))
+    (xae-assert-err-msg "sys-random-bytes-pure-rejected"
+      "(let ((f sys-random-bytes)) (funcall f 16))"
+      "Unbound symbol: sys-random-bytes" (xae-make-pure-env))
+    (xae-assert-err-msg "sys-random-bytes-caps-rejected"
+      "(def main () -> str (let ((f sys-random-bytes)) (funcall f 16))) (main)"
+      "Capability error: sys-random-bytes requires !fs-ro" (xae-make-env))))
 
 ;; Verifies NaN-wrapped maps in T15/T18 record guards/patterns and T12e refined map/vec contracts (including raw structs).
 (def- xae-parity-nan-map-and-raw-vec-guards () -> bool (!io !fs !net !exec !actors !jit !try)

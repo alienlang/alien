@@ -1399,7 +1399,19 @@
     (run-crypto-strict-reject repo-dir alien tmp-dir "rej_crypto_apply_sha1_list.aln"
       "strict apply bytes-sha1 rejects typed (list i64) spread"
       "(def f ((xs (list i64))) -> str (apply bytes-sha1 xs)) (def main () -> str (f (list 42)))"
-      "Type error in f: argument to apply expected str, got i64")))
+      "Type error in f: argument to apply expected str, got i64")
+    (run-crypto-strict-reject repo-dir alien tmp-dir "rej_crypto_fc_sslot_rnd_cap.aln"
+      "first-class secret-slot-random rejected without !dyn"
+      "(def main () -> i64 (let ((f secret-slot-random)) (funcall f 16)))"
+      "secret-slot-random cannot escape as first-class value without !dyn")
+    (run-crypto-strict-reject repo-dir alien tmp-dir "rej_crypto_fc_sslot_rnd_fsro.aln"
+      "first-class secret-slot-random rejected without !fs-ro even with !dyn"
+      "(def main () -> i64 !dyn (let ((f secret-slot-random)) (funcall f 16)))"
+      "Capability error in main: requires !fs-ro not in !dyn")
+    (run-crypto-strict-reject repo-dir alien tmp-dir "rej_crypto_fc_sys_rnd_cap.aln"
+      "first-class sys-random-bytes rejected without !dyn"
+      "(def main () -> str (let ((f sys-random-bytes)) (funcall f 16)))"
+      "sys-random-bytes cannot escape as first-class value without !dyn")))
 
 ;; Compile the zero-capability module and run functional crypto checks in native, GC and AArch64 modes.
 (def- crypto-modules ()
@@ -1557,7 +1569,7 @@
     (run-linked-crypto repo-dir alien tmp-dir "modexp_ct_test"
       "PASS MODEXP-CT: 324-case sweep (48690 B, 8..4096 bits), RSA-2048 CRT+full, KATs, and 10 error checks")
     (run-linked-crypto-gradual repo-dir alien tmp-dir "crypto_builtin_guard_test"
-      "PASS CRYPTO-BUILTIN-GUARDS: 8 apply + 8 direct dynamic wrong-type traps")
+      "PASS CRYPTO-BUILTIN-GUARDS: 8 apply + 8 direct dynamic wrong-type traps + 18 first-class @crypto closures")
     (run-crypto-strict-apply-rejects repo-dir alien tmp-dir)
     (run-linked-crypto repo-dir alien tmp-dir "pqc_simd_parity_test"
       "PASS PQC SIMD parity: Keccak-4x, NTT and pqmul transcripts, expanded ML-KEM / ML-DSA / Ed25519 keys")
