@@ -754,7 +754,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return (!(al_truthy(xa_air_rt_in_list_p("rt_w2s_jit_cli_exec", extra_roots))));
     }
   );
-  const auto a0 = al_cons(al_cons("rt_w1n_fmt_u64_long", "rt_w1n_fmt_u64_long_diet"), xa_air_rt_standalone_jit_alts());
+  const auto a0 = al_cons(al_cons("rt_w1n_fmt_u64_long", "rt_w1n_fmt_u64_long_diet"), [&]() -> AlVal {
+    if (al_truthy(xa_air_rt_in_list_p("rt_ffi_alloc_buf", u_both)) ||
+      al_truthy(xa_air_rt_in_list_p("rt_clo_ffi_alloc_buf", u_both)) ||
+      al_truthy(xa_air_rt_in_list_p("rt_ffi_alloc_buf", extra_roots))) {
+      return xa_air_rt_standalone_jit_alts();
+    } else {
+      return al_cons(al_cons("rt_ffi_slab_shutdown", "rt_lib_stop_threads_nopar"), al_cons(al_cons("rt_ffi_slab_free", "rt_ffi_slab_free_none"), xa_air_rt_standalone_jit_alts()));
+    }
+  }());
   const auto a1 = [&]() -> AlVal {
     if (al_truthy(par_p)) {
       return a0;
@@ -1071,7 +1079,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       );
     }
   );
-  const auto a1b = al_if(al_truthy(daemon_obj_p), [&]() { return a1a; }, [&]() { return al_cons(al_cons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"), a1a); });
+  const auto a1b0 = al_if(al_truthy(daemon_obj_p), [&]() { return a1a; }, [&]() { return al_cons(al_cons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"), a1a); });
+  const auto a1b = [&]() -> AlVal {
+    if (al_truthy(xa_air_rt_in_list_p("rt_ffi_alloc_buf", u_refs)) ||
+      al_truthy(xa_air_rt_in_list_p("rt_clo_ffi_alloc_buf", u_refs)) ||
+      al_truthy(xa_air_rt_in_list_p("rt_ffi_alloc_buf", extra_roots))) {
+      return a1b0;
+    } else {
+      return al_cons(al_cons("rt_ffi_slab_shutdown", "rt_lib_stop_threads_nopar"), al_cons(al_cons("rt_ffi_slab_free", "rt_ffi_slab_free_none"), a1b0));
+    }
+  }();
   const auto a1 = [&]() -> AlVal {
     if (!al_truthy(lib_p)) {
       return a1b;

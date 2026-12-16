@@ -477,7 +477,19 @@ pub fn xa_air_rt_compact_elf_alts_ext(u_refs: Val, u_all: Val, extra_roots: Val,
     } else {
         None
     };
-    let a0 = cons(cons("rt_w1n_fmt_u64_long", "rt_w1n_fmt_u64_long_diet"), xa_air_rt_standalone_jit_alts());
+    let a0 = cons(
+        cons("rt_w1n_fmt_u64_long", "rt_w1n_fmt_u64_long_diet"),
+        if (al_truthy(&(xa_air_rt_in_list_p("rt_ffi_alloc_buf", u_both))) ||
+                al_truthy(&(xa_air_rt_in_list_p("rt_clo_ffi_alloc_buf", u_both))) ||
+                al_truthy(&(xa_air_rt_in_list_p("rt_ffi_alloc_buf", extra_roots)))) {
+            xa_air_rt_standalone_jit_alts()
+        } else {
+            cons(
+                cons("rt_ffi_slab_shutdown", "rt_lib_stop_threads_nopar"),
+                cons(cons("rt_ffi_slab_free", "rt_ffi_slab_free_none"), xa_air_rt_standalone_jit_alts())
+            )
+        }
+    );
     let a1 = if al_truthy(&(par_p)) {
         a0
     } else {
@@ -819,10 +831,20 @@ pub fn xa_air_rt_compact_obj_alts_ext(u_refs: Val, extra_roots: Val, lib_p: Val,
     } else {
         None
     };
-    let a1b = if al_truthy(&(daemon_obj_p)) {
+    let a1b0 = if al_truthy(&(daemon_obj_p)) {
         a1a
     } else {
         cons(cons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"), a1a)
+    };
+    let a1b = if (al_truthy(&(xa_air_rt_in_list_p("rt_ffi_alloc_buf", u_refs))) ||
+            al_truthy(&(xa_air_rt_in_list_p("rt_clo_ffi_alloc_buf", u_refs))) ||
+            al_truthy(&(xa_air_rt_in_list_p("rt_ffi_alloc_buf", extra_roots)))) {
+        a1b0
+    } else {
+        cons(
+            cons("rt_ffi_slab_shutdown", "rt_lib_stop_threads_nopar"),
+            cons(cons("rt_ffi_slab_free", "rt_ffi_slab_free_none"), a1b0)
+        )
     };
     let a1 = if (!al_truthy(&(lib_p))) {
         a1b

@@ -3485,6 +3485,7 @@ def xa_air_rt_pal_win_shutdown_and_error():
                 ],
                 [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_const_frozen"]], 0, 0],
                 [sym("call-void"), "rt_lib_free_perm_slabs"],
+                [sym("call-void"), "rt_ffi_slab_shutdown"],
                 [sym("call-void"), "rt_pal_futex_table_destroy"],
                 [sym("call-void"), "rt_lib_lock_release"],
                 [sym("ret"), 0]
@@ -3497,6 +3498,36 @@ def xa_air_rt_pal_win_shutdown_and_error():
             sym("->"),
             [sym("i64")],
             [sym("attrs"), sym("noguard"), sym("no-tc")],
+            [
+                sym("if"),
+                [
+                    sym("=="),
+                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_init_state"]], 0],
+                    1
+                ],
+                [
+                    sym("$x8"),
+                    [
+                        sym("key"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_tc_key"]], 0],
+                        sym("tc"),
+                        [sym("call-ext-raw"), "TlsGetValue", 0, sym("key")]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("!="), sym("tc"), 0],
+                        [
+                            sym("ret"),
+                            [
+                                sym("if"),
+                                [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70048]], 0], 0],
+                                [sym("+"), sym("tc"), 65536],
+                                0
+                            ]
+                        ]
+                    ]
+                ]
+            ],
             [sym("call-void"), "rt_lib_lock_acquire"],
             [
                 sym("$x9"),
