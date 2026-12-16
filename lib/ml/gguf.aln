@@ -314,6 +314,8 @@
         ((or (null st) (nth 3 st)) (cons 'err (cat "gguf-open-rt: not a file: " path)))
         ((not (path-protocol-safe-p path))
          (cons 'err "gguf-open-rt: the daemon protocol cannot carry whitespace or control bytes in paths"))
+        ((fx< (car st) 24)
+         (cons 'err (cat "gguf-open-rt " path ": gguf: truncated or malformed file")))
         (t (open-rt-loop sess path (car st) (if (fx< (car st) 16777216) (car st) 16777216))))))
 
   ;; Integer metadata value of key, or dflt when absent or not an integer.

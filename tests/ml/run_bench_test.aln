@@ -226,6 +226,10 @@
     (expect (invoke dir infer-bin nil '("--call" "xa-cli-main" "--" "--out")) 2 "--out requires a path")
     (expect (invoke dir infer-bin nil '("--call" "xa-cli-main" "--" "--json")) 2 "--json requires a path")
     (expect (invoke dir infer-bin nil '("--out")) 2 "--out requires a path")
+    ;; Empty values for --out, --json, and --rt-bin must fail closed with exit 2 (not index out of bounds).
+    (expect (invoke dir infer-bin nil '("--call" "xa-cli-main" "--" "--out" "")) 2 "--out requires a non-empty path")
+    (expect (invoke dir infer-bin nil '("--call" "xa-cli-main" "--" "--json" "")) 2 "--json requires a non-empty path")
+    (expect (invoke dir infer-bin nil '("--call" "xa-cli-main" "--" "--rt-bin" "")) 2 "--rt-bin requires a non-empty path")
     ;; Flag-as-value must fail closed and never create a file named like a flag.
     (expect (invoke dir infer-bin nil '("--call" "xa-cli-main" "--" "--out" "--json" "./a.json"))
       2 "--out requires a path, not a flag: --json")

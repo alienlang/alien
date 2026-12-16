@@ -633,7 +633,7 @@
      (let* ((flag (car args))
             (seen (cond ((equal flag "--out") out) ((equal flag "--json") json) (t rt-bin))))
        (cond
-         ((null (cdr args)) (cons 'err (cat flag " requires a non-empty path")))
+         ((null (cdr args)) (cons 'err (cat flag " requires a path")))
          ((fx= (len (car (cdr args))) 0) (cons 'err (cat flag " requires a non-empty path")))
          ((strx/starts-with (car (cdr args)) "-") (cons 'err (cat flag " requires a path, not a flag: " (car (cdr args)))))
          ((not (null seen)) (cons 'err (cat flag " given more than once")))
