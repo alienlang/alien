@@ -738,13 +738,15 @@
             "L_RD_RET:"
             "  ret; }")))))
 
-  ;; Return all 10 PTX kernels for arch ("sm_80" or "sm_90").
+  ;; Return all 14 PTX kernels for arch ("sm_80" or "sm_90"): w2 + w1 TensorCore (bf16/f16 x contig/paged) + generic split/reduce.
   (def ffd-all-kernels-for ((arch str)) -> (list FfdKernel)
     (check-arch! arch)
     (append
       (flatmap (lambda ((dt sym))
                  (list (make-ffdkernel (tc/ffd-tc-name dt nil) (tc/ffd-tc-ptx arch dt nil) (tc/ffd-tc-threads))
-                       (make-ffdkernel (tc/ffd-tc-name dt t) (tc/ffd-tc-ptx arch dt t) (tc/ffd-tc-threads))))
+                       (make-ffdkernel (tc/ffd-tc-name dt t) (tc/ffd-tc-ptx arch dt t) (tc/ffd-tc-threads))
+                       (make-ffdkernel (tc/ffd-tc-w1-name dt nil) (tc/ffd-tc-w1-ptx arch dt nil) (tc/ffd-tc-w1-threads))
+                       (make-ffdkernel (tc/ffd-tc-w1-name dt t) (tc/ffd-tc-w1-ptx arch dt t) (tc/ffd-tc-w1-threads))))
                (list 'bf16 'f16))
       (flatmap (lambda ((dt sym))
                  (list (make-ffdkernel (ffd-split-name dt) (ffd-split-ptx arch dt) 128)
@@ -782,8 +784,12 @@
                         (fx>= gqa 1) (fx<= gqa 8) (fx= hq (fx* gqa hkv))
                         (not (f64> (flashdecodecfg-softcap c) 7.006492321624085e-46))
                         (or (not pg) (and (fx>= ps 16) (fx= (fxmod ps 16) 0)))))
+           (use-w1 (and use-tc (tc/ffd-tc-use-w1-p b hkv s)))
            (p5 (if use-tc
-                 (mr/pe-klaunch "ffd" p4 kids (tc/ffd-tc-name dt pg) (list s hkv b) (tc/ffd-tc-threads)
+                 (mr/pe-klaunch "ffd" p4 kids
+                   (if use-w1 (tc/ffd-tc-w1-name dt pg) (tc/ffd-tc-name dt pg))
+                   (list s hkv b)
+                   (if use-w1 (tc/ffd-tc-w1-threads) (tc/ffd-tc-threads))
                    (if pg
                      (list (rd dt rq) (rd dt rk) (rd dt rv) (cat "r:i32:" rbt)
                            (cat "w:f32:" (mr/pe-rref r-po)) (cat "w:f32:" (mr/pe-rref r-pl))
@@ -821,8 +827,12 @@
     (let* ((dt (flashdecodecfg-dt c)) (pg (flashdecodecfg-paged c))
            (base-ks (list (make-ffdkernel (ffd-split-name dt) (ffd-split-ptx arch dt) 128)
                           (make-ffdkernel (ffd-reduce-name dt) (ffd-reduce-ptx arch dt) 128)))
+           (use-w1 (tc/ffd-tc-use-w1-p (flashdecodecfg-batch c) (flashdecodecfg-n-kv-heads c) (flashdecodecfg-n-splits c)))
            (ks (if (or (eq dt 'bf16) (eq dt 'f16))
-                 (cons (make-ffdkernel (tc/ffd-tc-name dt pg) (tc/ffd-tc-ptx arch dt pg) (tc/ffd-tc-threads)) base-ks)
+                 (cons (if use-w1
+                         (make-ffdkernel (tc/ffd-tc-w1-name dt pg) (tc/ffd-tc-w1-ptx arch dt pg) (tc/ffd-tc-w1-threads))
+                         (make-ffdkernel (tc/ffd-tc-name dt pg) (tc/ffd-tc-ptx arch dt pg) (tc/ffd-tc-threads)))
+                       base-ks)
                  base-ks))
            (lr (load-ks! load-k ks (map))))
       (if (not (eq (car lr) 'ok)) lr
