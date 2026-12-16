@@ -654,8 +654,13 @@
                       (t (let ((sv (cond
                                      (scan-sum (cell-live-val ctx ssidx cell))
                                      (same-rng cv)
-                                     (t (eval-cell-at ctx ssidx (fx+ sr1 (fx- rr r1)) (fx+ sc1 (fx- cc c1)))))))
+                                     (t (let ((tr (fx+ sr1 (fx- rr r1)))
+                                              (tc (fx+ sc1 (fx- cc c1))))
+                                          (if (or (fx> tr 1048576) (fx> tc 16384))
+                                            (t/XEmpty)
+                                            (eval-cell-at ctx ssidx tr tc)))))))
                            (match sv
+                             ((t/XErr ec) (values (t/XErr ec) nv))
                              ((t/XNum x)
                               (let ((na (f64+ acc x)))
                                 (if (not (t/xlsx-f64-finite? na))
@@ -685,8 +690,10 @@
                (cond
                  ((fx< nv0 0) (values (t/XErr "#NUM!") -1))
                  (em
-                  (let* ((sr2 (fx+ sr1 (fx- r2 r1)))
-                         (sc2 (fx+ sc1 (fx- c2 c1)))
+                  (let* ((r20 (fx+ sr1 (fx- r2 r1)))
+                         (c20 (fx+ sc1 (fx- c2 c1)))
+                         (sr2 (if (fx> r20 1048576) 1048576 r20))
+                         (sc2 (if (fx> c20 16384) 16384 c20))
                          (scells (at (evalctx-col-sheets ctx) ssidx))
                          (st (t/xlsx-col-lower-bound scells sc1 sr1)))
                     (sumif-col-loop ctx csidx ssidx scells st (len scells) sr1 sc1 sr2 sc2 r1 c1 nil t spec 0.0 nv0)))
