@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 66 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 67 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1088,8 +1088,11 @@ func xaAirRtShakenRawFromRefsOpts(target any, uRefs any, extraRoots any, linkMod
 	}()
 	aliasM := func() any { if (alts == nil) { return aliasM0 }; return alTail(xaAirRtStandaloneJitAliases(alts, nil, aliasM0)) }()
 	bcloTbl := xaAirRtBcloTable()
-	visited := func() any { if alTruthy(linkMode) { return xaAirRtRawWorklistIndexed(wl0, map[any]any{}, aliasM, bodyM, target, bcloTbl, index) }; return xaAirRtRawWorklist(wl0, map[any]any{}, aliasM, bodyM, target, bcloTbl) }()
-	keptForms0 := xaAirRtRawFilterForms(forms, visited, nil)
+	visPr := func() any { if alTruthy(linkMode) { return xaAirRtRawWorklistIndexedExp(wl0, map[any]any{}, aliasM, bodyM, target, bcloTbl, index) }; return alCons(xaAirRtRawWorklist(wl0, map[any]any{}, aliasM, bodyM, target, bcloTbl), alCons(nil, nil)) }()
+	visited := alHead(visPr)
+	expM := alHead(alTail(visPr))
+	expCache := alTail(alTail(visPr))
+	keptForms0 := xaAirRtRawFilterFormsCached(forms, visited, expM, expCache, nil)
 	keptForms := func() any {
 		if alTruthy(xaAirRtStaticTargetP(target)) {
 			return xaAirRtDropPalData(
@@ -1758,23 +1761,33 @@ func xaAirRtMergeRoutineGroupsIndexed(groups any) any {
 // Compute raw runtime reachability, also recording references to non-routine labels for static-data liveness.
 // Tail worklist helper threading the lazy-expansion table cache across indexed raw routines.
 // local
-func xaAirRtRawWorklistIndexedLoop(wl any, visited any, aliasM any, bodyM any, target any, bcloTbl any, index any, cache any) any {
+func xaAirRtRawWorklistIndexedLoop(wl any, visited any, aliasM any, bodyM any, target any, bcloTbl any, index any, cache any, expM any) any {
 	if (wl == nil) {
-		return visited
+		return alCons(visited, alCons(expM, cache))
 	} else {
 		sym := alHead(wl)
 		rest := alTail(wl)
 		canon := func() any { if stringp(sym) { return xaSbGetVal(sym, aliasM) }; return nil }()
 		key := func() any { if (canon == nil) { return sym }; return canon }()
 		if ((!stringp(key)) || alTruthy(xaSbHasP(key, visited))) {
-			return xaAirRtRawWorklistIndexedLoop(rest, visited, aliasM, bodyM, target, bcloTbl, index, cache)
+			return xaAirRtRawWorklistIndexedLoop(rest, visited, aliasM, bodyM, target, bcloTbl, index, cache, expM)
 		} else {
 			visited1 := xaSbPut(key, true, visited)
 			deps := func() any { if (canon == nil) { return nil }; return xaAirM4bTmplDeps(index, canon, rest) }()
 			if (canon == nil) {
 				clo := func() any { if ((alLen(key) >= 7) && alEqual(alSub(key, 0, 7), "rt_clo_")) { return xaSbGetVal(key, bcloTbl) }; return nil }()
 				next := func() any { if (clo == nil) { return xaAirRtTrampDeps(key, rest) }; return alCons(alHead(clo), rest) }()
-				return xaAirRtRawWorklistIndexedLoop(next, visited1, aliasM, bodyM, target, bcloTbl, index, cache)
+				return xaAirRtRawWorklistIndexedLoop(
+					next,
+					visited1,
+					aliasM,
+					bodyM,
+					target,
+					bcloTbl,
+					index,
+					cache,
+					expM,
+				)
 			} else if alTruthy(deps) {
 				return xaAirRtRawWorklistIndexedLoop(
 					alTail(deps),
@@ -1785,19 +1798,65 @@ func xaAirRtRawWorklistIndexedLoop(wl any, visited any, aliasM any, bodyM any, t
 					bcloTbl,
 					index,
 					cache,
+					expM,
 				)
 			} else {
-				bc := xaAirRtW1nExpandLazyBodyCached(xaSbGetVal(canon, bodyM), cache)
-				next := xaAirRtRawScanBody(alHead(bc), target, bcloTbl, rest)
-				return xaAirRtRawWorklistIndexedLoop(next, visited1, aliasM, bodyM, target, bcloTbl, index, alTail(bc))
+				rawBody := xaSbGetVal(canon, bodyM)
+				b0 := func() any { if pairp(rawBody) { return alHead(rawBody) }; return nil }()
+				if (pairp(b0) && alEq(alHead(b0), alSym("xa-lazy-rt"))) {
+					ec := xaAirRtW1nExpandLazyTagCached(b0, cache)
+					ef := alHead(ec)
+					r5 := alTail(alTail(alTail(alTail(alTail(ef)))))
+					eb := func() any { if (pairp(r5) && pairp(alHead(r5)) && alEq(alHead(alHead(r5)), alSym("attrs"))) { return alTail(r5) }; return r5 }()
+					next := xaAirRtRawScanBody(eb, target, bcloTbl, rest)
+					return xaAirRtRawWorklistIndexedLoop(
+						next,
+						visited1,
+						aliasM,
+						bodyM,
+						target,
+						bcloTbl,
+						index,
+						alTail(ec),
+						func() any { if (expM == nil) { return nil }; return xaSbPut(canon, ef, expM) }(),
+					)
+				} else {
+					next := xaAirRtRawScanBody(rawBody, target, bcloTbl, rest)
+					return xaAirRtRawWorklistIndexedLoop(
+						next,
+						visited1,
+						aliasM,
+						bodyM,
+						target,
+						bcloTbl,
+						index,
+						cache,
+						expM,
+					)
+				}
 			}
 		}
 	}
 }
 
+// Indexed worklist returning `(visited . (exp-m . cache))` so kept lazy routines are never expanded twice.
+func xaAirRtRawWorklistIndexedExp(wl any, visited any, aliasM any, bodyM any, target any, bcloTbl any, index any) any {
+	return xaAirRtRawWorklistIndexedLoop(
+		wl,
+		visited,
+		aliasM,
+		bodyM,
+		target,
+		bcloTbl,
+		index,
+		nil,
+		map[any]any{},
+	)
+}
+
 // Indexed variant of `xa-air-rt-raw-worklist`: uses template deps when available and scans raw bodies otherwise.
 func xaAirRtRawWorklistIndexed(wl any, visited any, aliasM any, bodyM any, target any, bcloTbl any, index any) any {
-	return xaAirRtRawWorklistIndexedLoop(wl, visited, aliasM, bodyM, target, bcloTbl, index, nil)
+	return alHead(xaAirRtRawWorklistIndexedLoop(wl, visited, aliasM, bodyM, target, bcloTbl, index, nil, nil))
 }
 
 // Filter portable data by label; only data referenced by a kept routine needs eager interning in a static ELF.

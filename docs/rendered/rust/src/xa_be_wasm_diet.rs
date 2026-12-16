@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 130 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 133 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -8339,26 +8339,33 @@ fn xa_be_wasm_generic_f64_hub_p(nm: Val) -> Val {
     )
 }
 
-/// True when any non-hub surviving raw routine in `ks` calls `rt_f64_box` or `rt_w1d_f64_box`.
+/// True when any non-hub surviving raw routine in `ks` calls `rt_f64_box` or `rt_w1d_f64_box` (threading a shared lazy cache).
 // local
-fn xa_be_wasm_raw_has_f64_prod_p(ks: Val, body_m: Val, td: Val, bclo_tbl: Val) -> Val {
+fn xa_be_wasm_raw_has_f64_prod_loop(ks: Val, body_m: Val, td: Val, bclo_tbl: Val, cache: Val) -> Val {
     if ks.is_none() {
         None
     } else {
         let nm = head(ks);
         let bh = (if al_truthy(&(xa_be_wasm_generic_f64_hub_p(nm))) { None } else { xa_sb_get(nm, body_m) });
-        let refs = if bh.is_none() {
-            None
+        if bh.is_none() {
+            xa_be_wasm_raw_has_f64_prod_loop(tail(ks), body_m, td, bclo_tbl, cache)
         } else {
-            xa_air_rt_raw_scan_body(xa_air_rt_w1n_expand_lazy_body(tail(bh)), td, bclo_tbl, None)
-        };
-        if (al_truthy(&(xa_air_v_in_list_p("rt_f64_box", refs))) ||
-            al_truthy(&(xa_air_v_in_list_p("rt_w1d_f64_box", refs)))) {
-            true
-        } else {
-            xa_be_wasm_raw_has_f64_prod_p(tail(ks), body_m, td, bclo_tbl)
+            let bc = xa_air_rt_w1n_expand_lazy_body_cached(tail(bh), cache);
+            let refs = xa_air_rt_raw_scan_body(head(bc), td, bclo_tbl, None);
+            if (al_truthy(&(xa_air_v_in_list_p("rt_f64_box", refs))) ||
+                al_truthy(&(xa_air_v_in_list_p("rt_w1d_f64_box", refs)))) {
+                true
+            } else {
+                xa_be_wasm_raw_has_f64_prod_loop(tail(ks), body_m, td, bclo_tbl, tail(bc))
+            }
         }
     }
+}
+
+/// Wrapper calling `xa-be-wasm-raw-has-f64-prod-loop` with an empty initial lazy-expansion cache.
+// local
+fn xa_be_wasm_raw_has_f64_prod_p(ks: Val, body_m: Val, td: Val, bclo_tbl: Val) -> Val {
+    xa_be_wasm_raw_has_f64_prod_loop(ks, body_m, td, bclo_tbl, None)
 }
 
 /// Set capability key `k` in `m` when already set or any runtime producer in `prods` survived in `rt-set`.
@@ -8479,7 +8486,9 @@ fn xa_be_wasm_refine_caps_raw(caps0: Val, visited: Val, body_m: Val, td: Val, bc
                 true
             } else {
                 if ((!visited.get("rt_f64_box").is_none()) || (!visited.get("rt_w1d_f64_box").is_none())) {
-                    xa_be_wasm_raw_has_f64_prod_p(map_keys(visited), body_m, td, bclo_tbl)
+                    xa_be_wasm_raw_has_f64_prod_p(al_map_fold((|acc, k, _v| {
+                        cons(k, acc)
+                    }), None, visited), body_m, td, bclo_tbl)
                 } else {
                     None
                 }
@@ -8688,7 +8697,7 @@ fn xa_be_wasm_all_fast_ok_p(ks: Val, own_alias: Val) -> Val {
 
 /// Filter routine forms in `forms` to those visited in `vis` and matching `want-ovr` membership in `ovr-set`.
 // local
-fn xa_be_wasm_pick_forms(forms: Val, vis: Val, ovr_set: Val, want_ovr: Val, acc: Val) -> Val {
+fn xa_be_wasm_pick_forms_loop(forms: Val, vis: Val, ovr_set: Val, want_ovr: Val, cache: Val, acc: Val) -> Val {
     if forms.is_none() {
         reverse(acc)
     } else {
@@ -8696,33 +8705,61 @@ fn xa_be_wasm_pick_forms(forms: Val, vis: Val, ovr_set: Val, want_ovr: Val, acc:
         if (pairp(f) && (xa_air_rt_kw_str(head(f)) == "routine")) {
             let nm = xa_air_rt_routine_name(f);
             let keep = ((!vis.get(nm).is_none()) && al_eq((!ovr_set.get(nm).is_none()), want_ovr));
-            xa_be_wasm_pick_forms(tail(forms), vis, ovr_set, want_ovr, (if al_truthy(&(keep)) { cons(xa_air_rt_w1n_expand_if_lazy(f), acc) } else { acc }))
+            if al_truthy(&(keep)) {
+                let ec = xa_air_rt_w1n_expand_if_lazy_cached(f, cache);
+                xa_be_wasm_pick_forms_loop(tail(forms), vis, ovr_set, want_ovr, tail(ec), cons(head(ec), acc))
+            } else {
+                xa_be_wasm_pick_forms_loop(tail(forms), vis, ovr_set, want_ovr, cache, acc)
+            }
         } else {
-            xa_be_wasm_pick_forms(tail(forms), vis, ovr_set, want_ovr, acc)
+            xa_be_wasm_pick_forms_loop(tail(forms), vis, ovr_set, want_ovr, cache, acc)
         }
     }
 }
 
+/// Pick visited non-override or override routine forms with a shared lazy-expansion cache.
+// local
+fn xa_be_wasm_pick_forms(forms: Val, vis: Val, ovr_set: Val, want_ovr: Val, acc: Val) -> Val {
+    xa_be_wasm_pick_forms_loop(forms, vis, ovr_set, want_ovr, None, acc)
+}
+
 /// Collect visited own/override forms from `form-m` in deterministic order `names` (deduplicated via `seen`).
 // local
-fn xa_be_wasm_pick_own(names: Val, vis: Val, form_m: Val, seen: Val, acc: Val) -> Val {
+fn xa_be_wasm_pick_own_loop(names: Val, vis: Val, form_m: Val, seen: Val, cache: Val, acc: Val) -> Val {
     if names.is_none() {
         reverse(acc)
     } else {
         let nm = head(names);
         if (vis.get(nm).is_none() || (!seen.get(nm).is_none())) {
-            xa_be_wasm_pick_own(tail(names), vis, form_m, seen, acc)
+            xa_be_wasm_pick_own_loop(tail(names), vis, form_m, seen, cache, acc)
         } else {
             let f = form_m.get(nm);
-            xa_be_wasm_pick_own(tail(names), vis, form_m, map_put(seen, nm, true), (if f.is_none() { acc } else { cons(xa_air_rt_w1n_expand_if_lazy(f), acc) }))
+            if f.is_none() {
+                xa_be_wasm_pick_own_loop(tail(names), vis, form_m, map_put(seen, nm, true), cache, acc)
+            } else {
+                let ec = xa_air_rt_w1n_expand_if_lazy_cached(f, cache);
+                xa_be_wasm_pick_own_loop(tail(names), vis, form_m, map_put(seen, nm, true), tail(ec), cons(head(ec), acc))
+            }
         }
     }
 }
 
-/// True when maps `m1` and `m2` contain the exact same key set (used for monotonic fixpoint convergence).
+/// Wrapper calling `xa-be-wasm-pick-own-loop` with an empty initial lazy-expansion cache.
+// local
+fn xa_be_wasm_pick_own(names: Val, vis: Val, form_m: Val, seen: Val, acc: Val) -> Val {
+    xa_be_wasm_pick_own_loop(names, vis, form_m, seen, None, acc)
+}
+
+/// True when maps `m1` and `m2` contain the exact same key set (expected O(K) unordered `map-fold`, zero `map-keys` sort).
 // local
 fn xa_be_wasm_map_eq_p(m1: Val, m2: Val) -> Val {
-    (if (m1.len() == m2.len()) { xa_be_wasm_nf_all_in_p(map_keys(m1), m2) } else { None })
+    if (m1.len() == m2.len()) {
+        al_map_fold((|ok, k, _v| {
+            (if al_truthy(&(ok)) { (!m2.get(k).is_none()) } else { None })
+        }), true, m1)
+    } else {
+        None
+    }
 }
 
 /// Compute exact raw-shaking roots for one fixpoint iteration given base `roots`, current `caps`, and previous `vis`.

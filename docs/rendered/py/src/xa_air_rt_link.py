@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 119 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 120 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -143,31 +143,21 @@ def xa_air_rt_full_data_forms_pal(pal):
         None
     )
 
-# Internal helper assembling merged runtime forms with caller-supplied core/w1n/w1d/w1s/w2s/w2p/pal routine lists (eager or lazy).
+# Internal helper assembling merged runtime forms with caller-supplied core/w1n/w1d/w1s/w1f/w2s/w2p/pal routine lists (eager or lazy).
 # local
-def xa_air_rt_full_merged_forms_with(core_rs, w1n_rs, w1d_rs, w1s_rs, w2s_rs, w2p_rs, pal_rs):
+def xa_air_rt_full_merged_forms_with(core_rs, w1n_rs, w1d_rs, w1s_rs, w1f_rs, w2s_rs, w2p_rs, pal_rs):
     dlist = xa_air_rt_full_data_forms()
-    routine_lists = [
-        core_rs,
-        w1n_rs,
-        w1d_rs,
-        w1s_rs,
-        xa_air_rt_w1f_routines(),
-        xa_air_rt_w1u_routines(),
-        w2s_rs,
-        w2p_rs,
-        pal_rs
-    ]
+    routine_lists = [core_rs, w1n_rs, w1d_rs, w1s_rs, w1f_rs, xa_air_rt_w1u_routines(), w2s_rs, w2p_rs, pal_rs]
     routines = xa_air_rt_merge_routine_groups(routine_lists, None)
     return xa_append_fast(dlist, routines)
 
 # Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
 def xa_air_rt_full_merged_forms():
-    return xa_air_rt_full_merged_forms_with(xa_air_rt_core_routines(), xa_air_rt_w1n_routines(), xa_air_rt_w1d_routines(), xa_air_rt_w1s_routines(), xa_air_rt_w2s_routines(), xa_air_rt_w2p_routines(), xa_air_rt_pal_routines())
+    return xa_air_rt_full_merged_forms_with(xa_air_rt_core_routines(), xa_air_rt_w1n_routines(), xa_air_rt_w1d_routines(), xa_air_rt_w1s_routines(), xa_air_rt_w1f_routines(), xa_air_rt_w2s_routines(), xa_air_rt_w2p_routines(), xa_air_rt_pal_routines())
 
-# Lazy variant keeping core, w1_num, w1_data, w1_sys, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
+# Lazy variant keeping core, w1_num, w1_data, w1_sys, w1_fd, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
 def xa_air_rt_full_merged_forms_lazy():
-    return xa_air_rt_full_merged_forms_with(xa_air_rt_core_routines_lazy(), xa_air_rt_w1n_routines_lazy(), xa_air_rt_w1d_routines_lazy(), xa_air_rt_w1s_routines_lazy(), xa_air_rt_w2s_routines_lazy(), xa_air_rt_w2p_routines_lazy(), xa_air_rt_pal_routines_lazy())
+    return xa_air_rt_full_merged_forms_with(xa_air_rt_core_routines_lazy(), xa_air_rt_w1n_routines_lazy(), xa_air_rt_w1d_routines_lazy(), xa_air_rt_w1s_routines_lazy(), xa_air_rt_w1f_routines_lazy(), xa_air_rt_w2s_routines_lazy(), xa_air_rt_w2p_routines_lazy(), xa_air_rt_pal_routines_lazy())
 
 # Adds the arch-specific hand-assembled trampolines (GC, closure call, try/unwind, clone, JIT, longjmp) to a label map.
 # local
@@ -240,7 +230,7 @@ def xa_air_rt_full_merged_forms_for_opt(target, lazy_p):
             xa_air_rt_w1d_aead_nonx64_stubs(),
             xa_air_rt_w1d_modexp_nonx64_stubs(),
             (xa_air_rt_w1s_routines_lazy() if al_truthy(lazy_p) else xa_air_rt_w1s_routines()),
-            xa_air_rt_w1f_routines(),
+            (xa_air_rt_w1f_routines_lazy() if al_truthy(lazy_p) else xa_air_rt_w1f_routines()),
             xa_air_rt_w1u_routines(),
             (xa_air_rt_w2s_routines_lazy() if al_truthy(lazy_p) else xa_air_rt_w2s_routines()),
             (xa_air_rt_w2p_routines_lazy() if al_truthy(lazy_p) else xa_air_rt_w2p_routines()),
@@ -1292,16 +1282,33 @@ def xa_air_rt_raw_worklist(wl, visited, alias_m, body_m, target, bclo_tbl):
     return xa_air_rt_raw_worklist_loop(wl, visited, alias_m, body_m, target, bclo_tbl, None)
 
 # Keeps all static data forms and only the reachable raw routine forms selected by pre-lowering tree shaking.
-def xa_air_rt_raw_filter_forms(forms, visited, acc):
+# Cached helper for `xa-air-rt-raw-filter-forms`: reuses pre-expanded forms from `exp-m` (when present)
+# and threads a single lazy-expansion table `cache` across all kept routines (O(N), zero per-routine table rebuilds).
+def xa_air_rt_raw_filter_forms_cached(forms, visited, exp_m, cache, acc):
     if (forms is None):
         return reverse(acc)
     else:
         f = head(forms)
         if (pairp(f) and al_equal(xa_air_rt_kw_str(head(f)), "routine")):
             nm = xa_air_rt_routine_name(f)
-            return xa_air_rt_raw_filter_forms(tail(forms), visited, (acc if (xa_sb_get(nm, visited) is None) else cons(xa_air_rt_w1n_expand_if_lazy(f), acc)))
+            if (xa_sb_get(nm, visited) is None):
+                return xa_air_rt_raw_filter_forms_cached(tail(forms), visited, exp_m, cache, acc)
+            else:
+                lt = xa_air_rt_w1n_form_lazy_tag(f)
+                pre = (None if ((lt is None) or (exp_m is None)) else xa_sb_get_val(nm, exp_m))
+                if (not (pre is None)):
+                    return xa_air_rt_raw_filter_forms_cached(tail(forms), visited, exp_m, cache, cons(pre, acc))
+                elif (lt is None):
+                    return xa_air_rt_raw_filter_forms_cached(tail(forms), visited, exp_m, cache, cons(f, acc))
+                else:
+                    ec = xa_air_rt_w1n_expand_lazy_tag_cached(lt, cache)
+                    return xa_air_rt_raw_filter_forms_cached(tail(forms), visited, exp_m, tail(ec), cons(head(ec), acc))
         else:
-            return xa_air_rt_raw_filter_forms(tail(forms), visited, cons(f, acc))
+            return xa_air_rt_raw_filter_forms_cached(tail(forms), visited, exp_m, cache, cons(f, acc))
+
+# Retains only visited `(routine ...)` forms (expanding lazy bodies with a shared cache) plus all non-routine forms.
+def xa_air_rt_raw_filter_forms(forms, visited, acc):
+    return xa_air_rt_raw_filter_forms_cached(forms, visited, None, None, acc)
 
 # Reports whether target lowers runtime impl arms through the static zero-libc chain (legacy static ELF builds).
 def xa_air_rt_static_target_p(target):

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 130 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 133 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -122,6 +122,13 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
+func alMapFold[A any, K comparable, V any](fn func(A, K, V) A, init A, m map[K]V) A {
+	acc := init
+	for k, v := range m {
+		acc = fn(acc, k, v)
+	}
+	return acc
+}
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -9979,21 +9986,32 @@ func xaBeWasmGenericF64HubP(nm any) any {
 	)
 }
 
-// True when any non-hub surviving raw routine in `ks` calls `rt_f64_box` or `rt_w1d_f64_box`.
+// True when any non-hub surviving raw routine in `ks` calls `rt_f64_box` or `rt_w1d_f64_box` (threading a shared lazy cache).
 // local
-func xaBeWasmRawHasF64ProdP(ks any, bodyM any, td any, bcloTbl any) any {
+func xaBeWasmRawHasF64ProdLoop(ks any, bodyM any, td any, bcloTbl any, cache any) any {
 	if (ks == nil) {
 		return nil
 	} else {
 		nm := alHead(ks)
 		bh := func() any { if alTruthy(xaBeWasmGenericF64HubP(nm)) { return nil }; return xaSbGet(nm, bodyM) }()
-		refs := func() any { if (bh == nil) { return nil }; return xaAirRtRawScanBody(xaAirRtW1nExpandLazyBody(alTail(bh)), td, bcloTbl, nil) }()
-		if (alTruthy(xaAirVInListP("rt_f64_box", refs)) || alTruthy(xaAirVInListP("rt_w1d_f64_box", refs))) {
-			return true
+		if (bh == nil) {
+			return xaBeWasmRawHasF64ProdLoop(alTail(ks), bodyM, td, bcloTbl, cache)
 		} else {
-			return xaBeWasmRawHasF64ProdP(alTail(ks), bodyM, td, bcloTbl)
+			bc := xaAirRtW1nExpandLazyBodyCached(alTail(bh), cache)
+			refs := xaAirRtRawScanBody(alHead(bc), td, bcloTbl, nil)
+			if (alTruthy(xaAirVInListP("rt_f64_box", refs)) || alTruthy(xaAirVInListP("rt_w1d_f64_box", refs))) {
+				return true
+			} else {
+				return xaBeWasmRawHasF64ProdLoop(alTail(ks), bodyM, td, bcloTbl, alTail(bc))
+			}
 		}
 	}
+}
+
+// Wrapper calling `xa-be-wasm-raw-has-f64-prod-loop` with an empty initial lazy-expansion cache.
+// local
+func xaBeWasmRawHasF64ProdP(ks any, bodyM any, td any, bcloTbl any) any {
+	return xaBeWasmRawHasF64ProdLoop(ks, bodyM, td, bcloTbl, nil)
 }
 
 // Set capability key `k` in `m` when already set or any runtime producer in `prods` survived in `rt-set`.
@@ -10171,7 +10189,14 @@ func xaBeWasmRefineCapsRaw(caps0 any, visited any, bodyM any, td any, bcloTbl an
 							return alAnd(
 								((!(alGet(visited, "rt_f64_box") == nil)) || (!(alGet(visited, "rt_w1d_f64_box") == nil))),
 								func() any {
-									return xaBeWasmRawHasF64ProdP(mapKeys(visited), bodyM, td, bcloTbl)
+									return xaBeWasmRawHasF64ProdP(
+										alMapFold(func(acc any, k any, _v any) any {
+											return alCons(k, acc)
+										}, nil, visited),
+										bodyM,
+										td,
+										bcloTbl,
+									)
 								},
 							)
 						},
@@ -10411,7 +10436,7 @@ func xaBeWasmAllFastOkP(ks any, ownAlias any) any {
 
 // Filter routine forms in `forms` to those visited in `vis` and matching `want-ovr` membership in `ovr-set`.
 // local
-func xaBeWasmPickForms(forms any, vis any, ovrSet any, wantOvr any, acc any) any {
+func xaBeWasmPickFormsLoop(forms any, vis any, ovrSet any, wantOvr any, cache any, acc any) any {
 	if (forms == nil) {
 		return reverse(acc)
 	} else {
@@ -10419,45 +10444,69 @@ func xaBeWasmPickForms(forms any, vis any, ovrSet any, wantOvr any, acc any) any
 		if (pairp(f) && alEqual(xaAirRtKwStr(alHead(f)), "routine")) {
 			nm := xaAirRtRoutineName(f)
 			keep := ((!(alGet(vis, nm) == nil)) && alEq((!(alGet(ovrSet, nm) == nil)), wantOvr))
-			return xaBeWasmPickForms(
-				alTail(forms),
-				vis,
-				ovrSet,
-				wantOvr,
-				func() any { if alTruthy(keep) { return alCons(xaAirRtW1nExpandIfLazy(f), acc) }; return acc }(),
-			)
+			if alTruthy(keep) {
+				ec := xaAirRtW1nExpandIfLazyCached(f, cache)
+				return xaBeWasmPickFormsLoop(alTail(forms), vis, ovrSet, wantOvr, alTail(ec), alCons(alHead(ec), acc))
+			} else {
+				return xaBeWasmPickFormsLoop(alTail(forms), vis, ovrSet, wantOvr, cache, acc)
+			}
 		} else {
-			return xaBeWasmPickForms(alTail(forms), vis, ovrSet, wantOvr, acc)
+			return xaBeWasmPickFormsLoop(alTail(forms), vis, ovrSet, wantOvr, cache, acc)
 		}
 	}
 }
 
+// Pick visited non-override or override routine forms with a shared lazy-expansion cache.
+// local
+func xaBeWasmPickForms(forms any, vis any, ovrSet any, wantOvr any, acc any) any {
+	return xaBeWasmPickFormsLoop(forms, vis, ovrSet, wantOvr, nil, acc)
+}
+
 // Collect visited own/override forms from `form-m` in deterministic order `names` (deduplicated via `seen`).
 // local
-func xaBeWasmPickOwn(names any, vis any, formM any, seen any, acc any) any {
+func xaBeWasmPickOwnLoop(names any, vis any, formM any, seen any, cache any, acc any) any {
 	if (names == nil) {
 		return reverse(acc)
 	} else {
 		nm := alHead(names)
 		if ((alGet(vis, nm) == nil) || (!(alGet(seen, nm) == nil))) {
-			return xaBeWasmPickOwn(alTail(names), vis, formM, seen, acc)
+			return xaBeWasmPickOwnLoop(alTail(names), vis, formM, seen, cache, acc)
 		} else {
 			f := alGet(formM, nm)
-			return xaBeWasmPickOwn(
-				alTail(names),
-				vis,
-				formM,
-				alPut(seen, nm, true),
-				func() any { if (f == nil) { return acc }; return alCons(xaAirRtW1nExpandIfLazy(f), acc) }(),
-			)
+			if (f == nil) {
+				return xaBeWasmPickOwnLoop(alTail(names), vis, formM, alPut(seen, nm, true), cache, acc)
+			} else {
+				ec := xaAirRtW1nExpandIfLazyCached(f, cache)
+				return xaBeWasmPickOwnLoop(
+					alTail(names),
+					vis,
+					formM,
+					alPut(seen, nm, true),
+					alTail(ec),
+					alCons(alHead(ec), acc),
+				)
+			}
 		}
 	}
 }
 
-// True when maps `m1` and `m2` contain the exact same key set (used for monotonic fixpoint convergence).
+// Wrapper calling `xa-be-wasm-pick-own-loop` with an empty initial lazy-expansion cache.
+// local
+func xaBeWasmPickOwn(names any, vis any, formM any, seen any, acc any) any {
+	return xaBeWasmPickOwnLoop(names, vis, formM, seen, nil, acc)
+}
+
+// True when maps `m1` and `m2` contain the exact same key set (expected O(K) unordered `map-fold`, zero `map-keys` sort).
 // local
 func xaBeWasmMapEqP(m1 any, m2 any) any {
-	return alAnd((alLen(m1) == alLen(m2)), func() any { return xaBeWasmNfAllInP(mapKeys(m1), m2) })
+	return alAnd(
+		(alLen(m1) == alLen(m2)),
+		func() any {
+			return alMapFold(func(ok any, k any, _v any) any {
+				return alAnd(ok, func() any { return (!(alGet(m2, k) == nil)) })
+			}, true, m1)
+		},
+	)
 }
 
 // Compute exact raw-shaking roots for one fixpoint iteration given base `roots`, current `caps`, and previous `vis`.

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 33 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 38 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 from typing import Annotated
 # Alien semantics helpers used below
@@ -10875,28 +10875,87 @@ def xa_air_rt_w1f_part_16():
         1
     ]]
 
+# Expand a single `w1_fd` routine item `it` on demand using `tmpls` (called by `'w1f` lazy tag expansion).
+def xa_air_rt_w1f_expand_one(it, tmpls):
+    r = (
+        it
+        if al_eq(nth(3, it), sym("->"))
+        else (
+            lambda e:
+                head(xa_air_rt_sub_rows(nth(2, e), nth(1, e), [cons(nth(1, it), tail(tail(tail(it))))], None))
+        )(xa_air_rt_w1f_find(nth(2, it), tmpls))
+    )
+    return xa_air_rt_w1f_walk(r, None, None, tmpls)
+
+# Public accessor returning the combined `w1_fd` template table for on-demand `'w1f` lazy expansion.
+def xa_air_rt_w1f_tmpls():
+    return xa_append_fast(xa_air_rt_w1f_tmpls_1(), xa_air_rt_w1f_tmpls_2())
+
+# Zero-body-walk lazy wrapper for `w1_fd` part lists: verbatim `(routine ... -> ...)` headers are wrapped with
+# `(xa-lazy-rt w1f it)` without walking bodies; template-headed items expand only their 1-line routine header.
+# local
+def xa_air_rt_w1f_lazy_expand(parts, items, tmpls, acc):
+    if (not (items is None)):
+        it = head(items)
+        r = (
+            (
+                lambda r5:
+                    (
+                        lambda at:
+                            (
+                                lambda ltag:
+                                    (
+                                        [sym("routine"), nth(1, it), nth(2, it), sym("->"), nth(4, it), ltag]
+                                        if (at is None)
+                                        else [sym("routine"), nth(1, it), nth(2, it), sym("->"), nth(4, it), at, ltag]
+                                    )
+                            )([sym("xa-lazy-rt"), sym("w1f"), it])
+                    )((head(r5) if (pairp(r5) and pairp(head(r5)) and al_eq(head(head(r5)), sym("attrs"))) else None))
+            )(tail(tail(tail(tail(tail(it))))))
+            if al_eq(nth(3, it), sym("->"))
+            else xa_air_rt_w1f_expand_one(it, tmpls)
+        )
+        return xa_air_rt_w1f_lazy_expand(parts, tail(items), tmpls, cons(r, acc))
+    elif (parts is None):
+        return reverse(acc)
+    else:
+        return xa_air_rt_w1f_lazy_expand(tail(parts), head(parts), tmpls, acc)
+
+# Returns the 16 `w1_fd` part lists in canonical order.
+# local
+def xa_air_rt_w1f_parts():
+    return [
+        xa_air_rt_w1f_part_01(),
+        xa_air_rt_w1f_part_02(),
+        xa_air_rt_w1f_part_03(),
+        xa_air_rt_w1f_part_04(),
+        xa_air_rt_w1f_part_05(),
+        xa_air_rt_w1f_part_06(),
+        xa_air_rt_w1f_part_07(),
+        xa_air_rt_w1f_part_08(),
+        xa_air_rt_w1f_part_09(),
+        xa_air_rt_w1f_part_10(),
+        xa_air_rt_w1f_part_11(),
+        xa_air_rt_w1f_part_12(),
+        xa_air_rt_w1f_part_13(),
+        xa_air_rt_w1f_part_14(),
+        xa_air_rt_w1f_part_15(),
+        xa_air_rt_w1f_part_16()
+    ]
+
 # Assembles all fd I/O, CRC32C, IEEE CRC-32, Adler-32, u8-vec word/copy/fill, and R4 byte-lane routines into one flat list.
 def xa_air_rt_w1f_routines():
-    tmpls = xa_append_fast(xa_air_rt_w1f_tmpls_1(), xa_air_rt_w1f_tmpls_2())
+    tmpls = xa_air_rt_w1f_tmpls()
     return xa_append_fast(
-        xa_air_rt_w1f_expand([
-            xa_air_rt_w1f_part_01(),
-            xa_air_rt_w1f_part_02(),
-            xa_air_rt_w1f_part_03(),
-            xa_air_rt_w1f_part_04(),
-            xa_air_rt_w1f_part_05(),
-            xa_air_rt_w1f_part_06(),
-            xa_air_rt_w1f_part_07(),
-            xa_air_rt_w1f_part_08(),
-            xa_air_rt_w1f_part_09(),
-            xa_air_rt_w1f_part_10(),
-            xa_air_rt_w1f_part_11(),
-            xa_air_rt_w1f_part_12(),
-            xa_air_rt_w1f_part_13(),
-            xa_air_rt_w1f_part_14(),
-            xa_air_rt_w1f_part_15(),
-            xa_air_rt_w1f_part_16()
-        ], None, tmpls, None),
+        xa_air_rt_w1f_expand(xa_air_rt_w1f_parts(), None, tmpls, None),
+        xa_air_rt_w1r5_routines()
+    )
+
+# Lazy variant keeping verbatim `w1_fd` routine bodies unwalked until actually reachable.
+def xa_air_rt_w1f_routines_lazy():
+    tmpls = xa_air_rt_w1f_tmpls()
+    return xa_append_fast(
+        xa_air_rt_w1f_lazy_expand(xa_air_rt_w1f_parts(), None, tmpls, None),
         xa_air_rt_w1r5_routines()
     )
 

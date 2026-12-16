@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 56 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 57 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5894,48 +5894,37 @@ func xaAirRtPalFfiState() any {
 // past every static check. So do the c-str marshalers (rt_ffi_val_to_cstr_buf, rt_ffi_cstr_to_val), behind the gate
 // air-lower emits ahead of every extern-c call and ffi-callback address. ffi-ptr-add, ffi-null-ptr, ffi-ptr-null?
 // and the scalar marshalers only compute, compare or convert integers and floats.
-// Raw compacted FFI routine bundle.
+// Raw unexpanded FFI routine bundle (containing both __SB__/__NUL__/__OOB__/__OVF__ and $x* shorthands).
 // local
-func xaAirRtPalFfiRaw() any {
-	__th_1 := xaAirRtPalFfiExpand(
-		func() any {
-			__th_1 := xaAirRtPalFfiFdBuffers()
-			__th_2 := xaAppendFast(xaAirRtPalFfiState(), __th_1)
-			return xaAppendFast(xaAirRtPalFfiDotAndAllocation(), __th_2)
-		}(),
-	)
-	__th_2 := xaAppendFast(xaAirRtPalFfiDotNormSse(), __th_1)
-	__th_3 := xaAppendFast(xaAirRtPalFfiDotNormAvx(), __th_2)
-	__th_4 := xaAppendFast(xaAirRtPalFfiDotSse(), __th_3)
-	__th_5 := xaAppendFast(xaAirRtPalFfiDotAvx(), __th_4)
-	__th_6 := xaAppendFast(
-		xaAirRtPalFfiExpand(
-			func() any {
-				__th_6 := xaAirRtPalFfiF64Vectors()
-				__th_7 := xaAppendFast(xaAirRtPalFfiByteMemory(), __th_6)
-				__th_8 := xaAppendFast(xaAirRtPalFfiSecretMemory(), __th_7)
-				__th_9 := xaAppendFast(xaAirRtPalFfiWideScalars(), __th_8)
-				__th_10 := xaAppendFast(xaAirRtPalFfiBytesSlow(), __th_9)
-				return xaAppendFast(xaAirRtPalFfiBytesAndStrings(), __th_10)
-			}(),
-		),
-		__th_5,
-	)
-	__th_7 := xaAppendFast(xaAirRtPalFfiErrorsAndPointers(), __th_6)
-	__th_8 := xaAppendFast(xaAirRtPalFfiExpand(xaAirRtPalFfiCstrCleanup()), __th_7)
-	__th_9 := xaAppendFast(xaAirRtPalFfiExpand(xaAirRtPalFfiCbytes()), __th_8)
-	__th_10 := xaAppendFast(xaAirRtPalFfiExpand(xaAirRtPalFfiStringsAndCleanup()), __th_9)
-	return xaAppendFast(xaAirRtPalFfiScalars(), __th_10)
+func xaAirRtPalFfiRawUnexp() any {
+	__th_1 := xaAirRtPalFfiFdBuffers()
+	__th_2 := xaAppendFast(xaAirRtPalFfiState(), __th_1)
+	__th_3 := xaAppendFast(xaAirRtPalFfiDotAndAllocation(), __th_2)
+	__th_4 := xaAppendFast(xaAirRtPalFfiDotNormSse(), __th_3)
+	__th_5 := xaAppendFast(xaAirRtPalFfiDotNormAvx(), __th_4)
+	__th_6 := xaAppendFast(xaAirRtPalFfiDotSse(), __th_5)
+	__th_7 := xaAppendFast(xaAirRtPalFfiDotAvx(), __th_6)
+	__th_8 := xaAppendFast(xaAirRtPalFfiF64Vectors(), __th_7)
+	__th_9 := xaAppendFast(xaAirRtPalFfiByteMemory(), __th_8)
+	__th_10 := xaAppendFast(xaAirRtPalFfiSecretMemory(), __th_9)
+	__th_11 := xaAppendFast(xaAirRtPalFfiWideScalars(), __th_10)
+	__th_12 := xaAppendFast(xaAirRtPalFfiBytesSlow(), __th_11)
+	__th_13 := xaAppendFast(xaAirRtPalFfiBytesAndStrings(), __th_12)
+	__th_14 := xaAppendFast(xaAirRtPalFfiErrorsAndPointers(), __th_13)
+	__th_15 := xaAppendFast(xaAirRtPalFfiCstrCleanup(), __th_14)
+	__th_16 := xaAppendFast(xaAirRtPalFfiCbytes(), __th_15)
+	__th_17 := xaAppendFast(xaAirRtPalFfiStringsAndCleanup(), __th_16)
+	return xaAppendFast(xaAirRtPalFfiScalars(), __th_17)
 }
 
 // Public export assembling all FFI routines (eagerly expanded).
 func xaAirRtPalFfiRoutines() any {
-	return xaAirRtW1nExpandList(xaAirRtPalFfiRaw(), nil, xaAirRtW1nStmpl(), nil)
+	return xaAirRtW1nExpandList(xaAirRtPalFfiExpand(xaAirRtPalFfiRawUnexp()), nil, xaAirRtW1nStmpl(), nil)
 }
 
-// Lazy FFI routines keeping compacted bodies unexpanded until reachable.
+// Lazy FFI routines deferring both pal-ffi-expand and $x* expansion until actually reachable.
 func xaAirRtPalFfiRoutinesLazy() any {
-	return xaAirRtW1nLazyList(xaAirRtPalFfiRaw(), alSym("w2p"), nil, nil)
+	return xaAirRtW1nLazyList(xaAirRtPalFfiRawUnexp(), alSym("ffi"), nil, nil)
 }
 
 // Scan the remaining JSON string with bounded word loads, then copy only after validation.
@@ -10791,32 +10780,34 @@ func xaAirRtPalFfiCrc32Routines() any {
 	}
 }
 
-// Raw compacted FFI scan/JSON/LEB128/CRC32 tail routines.
+// Raw unexpanded FFI scan/JSON/LEB128/CRC32 tail routines.
 // local
 func xaAirRtPalFfiScanTailRaw() any {
-	__th_1 := xaAirRtPalFfiExpand(
-		func() any {
-			__th_1 := xaAirRtPalFfiBeF32Routines()
-			__th_2 := xaAppendFast(xaAirRtPalFfiWriteI64DecRoutines(), __th_1)
-			__th_3 := xaAppendFast(xaAirRtPalFfiLeb128WriteArrayRoutines(), __th_2)
-			__th_4 := xaAppendFast(xaAirRtPalFfiLeb128ReadArrayRoutines(), __th_3)
-			__th_5 := xaAppendFast(xaAirRtPalFfiLeb128WriteRoutines(), __th_4)
-			__th_6 := xaAppendFast(xaAirRtPalFfiLeb128ReadRoutines(), __th_5)
-			__th_7 := xaAppendFast(xaAirRtPalFfiMemeqRoutines(), __th_6)
-			__th_8 := xaAppendFast(xaAirRtPalFfiParseI64Routines(), __th_7)
-			return xaAppendFast(xaAirRtPalFfiParseF64Routines(), __th_8)
-		}(),
-	)
-	__th_2 := xaAppendFast(xaAirRtPalFfiJsonLong(), __th_1)
-	__th_3 := xaAppendFast(xaAirRtPalFfiExpand(xaAirRtPalFfiJsonEntry()), __th_2)
-	__th_4 := xaAppendFast(xaAirRtPalFfiExpand(xaAirRtPalFfiScanSlowRoutines()), __th_3)
-	return xaAppendFast(xaAirRtPalFfiExpand(xaAirRtPalFfiCrc32Routines()), __th_4)
+	__th_1 := xaAirRtPalFfiBeF32Routines()
+	__th_2 := xaAppendFast(xaAirRtPalFfiWriteI64DecRoutines(), __th_1)
+	__th_3 := xaAppendFast(xaAirRtPalFfiLeb128WriteArrayRoutines(), __th_2)
+	__th_4 := xaAppendFast(xaAirRtPalFfiLeb128ReadArrayRoutines(), __th_3)
+	__th_5 := xaAppendFast(xaAirRtPalFfiLeb128WriteRoutines(), __th_4)
+	__th_6 := xaAppendFast(xaAirRtPalFfiLeb128ReadRoutines(), __th_5)
+	__th_7 := xaAppendFast(xaAirRtPalFfiMemeqRoutines(), __th_6)
+	__th_8 := xaAppendFast(xaAirRtPalFfiParseI64Routines(), __th_7)
+	__th_9 := xaAppendFast(xaAirRtPalFfiParseF64Routines(), __th_8)
+	__th_10 := xaAppendFast(xaAirRtPalFfiJsonLong(), __th_9)
+	__th_11 := xaAppendFast(xaAirRtPalFfiJsonEntry(), __th_10)
+	__th_12 := xaAppendFast(xaAirRtPalFfiScanSlowRoutines(), __th_11)
+	return xaAppendFast(xaAirRtPalFfiCrc32Routines(), __th_12)
 }
 
 // Assemble FFI scan routines with caller-supplied tail (eager or lazy).
 // local
-func xaAirRtPalFfiScanWith(tail any) any {
-	return xaAppendFast(xaAirRtPalFfiExpand([]any{[]any{alSym("routine"), "rt_ffi_memcpy_raw", []any{
+func xaAirRtPalFfiScanWith(headRaw any, tail any) any {
+	return xaAppendFast(headRaw, tail)
+}
+
+// Raw unexpanded FFI scan head routines.
+// local
+func xaAirRtPalFfiScanHeadRaw() any {
+	return []any{[]any{alSym("routine"), "rt_ffi_memcpy_raw", []any{
 		[]any{alSym("d"), alSym("i64")},
 		[]any{alSym("s"), alSym("i64")},
 		[]any{alSym("n"), alSym("i64")},
@@ -11623,16 +11614,27 @@ func xaAirRtPalFfiScanWith(tail any) any {
 				},
 			},
 		},
-	}}), tail)
+	}}
 }
 
 // Public export assembling FFI scan routines (eagerly expanded).
 func xaAirRtPalFfiScanRoutines() any {
-	return xaAirRtPalFfiScanWith(xaAirRtW1nExpandList(xaAirRtPalFfiScanTailRaw(), nil, xaAirRtW1nStmpl(), nil))
+	return xaAirRtPalFfiScanWith(
+		xaAirRtPalFfiExpand(xaAirRtPalFfiScanHeadRaw()),
+		xaAirRtW1nExpandList(
+			xaAirRtPalFfiExpand(xaAirRtPalFfiScanTailRaw()),
+			nil,
+			xaAirRtW1nStmpl(),
+			nil,
+		),
+	)
 }
 
-// Lazy FFI scan routines keeping compacted tail bodies unexpanded until reachable.
+// Lazy FFI scan routines deferring both pal-ffi-expand and $x* expansion until reachable.
 func xaAirRtPalFfiScanRoutinesLazy() any {
-	return xaAirRtPalFfiScanWith(xaAirRtW1nLazyList(xaAirRtPalFfiScanTailRaw(), alSym("w2p"), nil, nil))
+	return xaAirRtPalFfiScanWith(
+		xaAirRtW1nLazyList(xaAirRtPalFfiScanHeadRaw(), alSym("ffi"), nil, nil),
+		xaAirRtW1nLazyList(xaAirRtPalFfiScanTailRaw(), alSym("ffi"), nil, nil),
+	)
 }
 
