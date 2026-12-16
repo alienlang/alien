@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 91 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 97 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3800,11 +3800,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Returns the generated x86-64 elementwise kernels (AVX2 and SSE2 variants) behind the f64/f32/i32 vector add/mul/
-/// scale lane routines.
-[[nodiscard]] AlVal xa_air_rt_w1d_x64_ew_routines() {
-  return al_list(
-    xa_air_rt_w1d_x64_ew_routine(
+/// Static parameter specs for the 12 generated x86-64 elementwise SIMD kernels.
+// local
+[[nodiscard]] AlVal xa_air_rt_w1d_x64_ew_specs() {
+  return sexp(
+    sexp(
       "rt_w1x_f64_add_avx",
       al_sym("vadd"),
       sexp(al_sym("vec"), al_sym("f64"), int64_t{4}),
@@ -3827,7 +3827,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       ),
       true
     ),
-    xa_air_rt_w1d_x64_ew_routine(
+    sexp(
       "rt_w1x_f64_add_sse",
       al_sym("vadd"),
       sexp(al_sym("vec"), al_sym("f64"), int64_t{2}),
@@ -3850,7 +3850,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       ),
       true
     ),
-    xa_air_rt_w1d_x64_ew_routine(
+    sexp(
       "rt_w1x_f64_mul_avx",
       al_sym("vmul"),
       sexp(al_sym("vec"), al_sym("f64"), int64_t{4}),
@@ -3873,7 +3873,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       ),
       true
     ),
-    xa_air_rt_w1d_x64_ew_routine(
+    sexp(
       "rt_w1x_f64_mul_sse",
       al_sym("vmul"),
       sexp(al_sym("vec"), al_sym("f64"), int64_t{2}),
@@ -3896,7 +3896,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       ),
       true
     ),
-    xa_air_rt_w1d_x64_ew_routine(
+    sexp(
       "rt_w1x_f64_scale_avx",
       al_sym("vmul"),
       sexp(al_sym("vec"), al_sym("f64"), int64_t{4}),
@@ -3919,7 +3919,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       ),
       nullptr
     ),
-    xa_air_rt_w1d_x64_ew_routine(
+    sexp(
       "rt_w1x_f64_scale_sse",
       al_sym("vmul"),
       sexp(al_sym("vec"), al_sym("f64"), int64_t{2}),
@@ -3942,7 +3942,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       ),
       nullptr
     ),
-    xa_air_rt_w1d_x64_ew_routine(
+    sexp(
       "rt_w1x_f32_add_avx",
       al_sym("vadd"),
       sexp(al_sym("vec"), al_sym("f32"), int64_t{8}),
@@ -3965,7 +3965,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       ),
       true
     ),
-    xa_air_rt_w1d_x64_ew_routine(
+    sexp(
       "rt_w1x_f32_add_sse",
       al_sym("vadd"),
       sexp(al_sym("vec"), al_sym("f32"), int64_t{4}),
@@ -3988,7 +3988,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       ),
       true
     ),
-    xa_air_rt_w1d_x64_ew_routine(
+    sexp(
       "rt_w1x_f32_scale_avx",
       al_sym("vmul"),
       sexp(al_sym("vec"), al_sym("f32"), int64_t{8}),
@@ -4011,7 +4011,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       ),
       true
     ),
-    xa_air_rt_w1d_x64_ew_routine(
+    sexp(
       "rt_w1x_f32_scale_sse",
       al_sym("vmul"),
       sexp(al_sym("vec"), al_sym("f32"), int64_t{4}),
@@ -4034,7 +4034,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       ),
       true
     ),
-    xa_air_rt_w1d_x64_ew_routine(
+    sexp(
       "rt_w1x_i32_add_avx",
       al_sym("vadd"),
       sexp(al_sym("vec"), al_sym("i32"), int64_t{8}),
@@ -4069,7 +4069,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       ),
       true
     ),
-    xa_air_rt_w1d_x64_ew_routine(
+    sexp(
       "rt_w1x_i32_add_sse",
       al_sym("vadd"),
       sexp(al_sym("vec"), al_sym("i32"), int64_t{4}),
@@ -4105,6 +4105,89 @@ template <typename C> inline auto al_reverse(const C& xs) {
       true
     )
   );
+}
+
+/// Public helper expanding one x86-64 elementwise SIMD kernel spec on demand.
+[[nodiscard]] AlVal xa_air_rt_w1d_x64_ew_expand_one(auto s) {
+  return xa_air_rt_w1d_x64_ew_routine(
+    al_nth(int64_t{0}, s),
+    al_nth(int64_t{1}, s),
+    al_nth(int64_t{2}, s),
+    al_nth(int64_t{3}, s),
+    al_nth(int64_t{4}, s),
+    al_nth(int64_t{5}, s),
+    al_nth(int64_t{6}, s),
+    al_nth(int64_t{7}, s),
+    al_nth(int64_t{8}, s),
+    al_nth(int64_t{9}, s),
+    al_nth(int64_t{10}, s)
+  );
+}
+
+/// Eagerly expand x86-64 elementwise kernel specs into AIR routines.
+// local
+[[nodiscard]] AlVal xa_air_rt_w1d_x64_ew_loop(auto xs, auto acc) {
+  if (al_is_null(xs)) {
+    return al_reverse(acc);
+  } else {
+    return xa_air_rt_w1d_x64_ew_loop(
+      al_tail(xs),
+      al_cons(xa_air_rt_w1d_x64_ew_expand_one(al_head(xs)), acc)
+    );
+  }
+}
+
+/// Wrap x86-64 elementwise kernel specs as lazy `'x64-ew` routine shells preserving exact ABI headers.
+// local
+[[nodiscard]] AlVal xa_air_rt_w1d_x64_ew_lazy_loop(auto xs, auto acc) {
+  if (al_is_null(xs)) {
+    return al_reverse(acc);
+  } else {
+    const auto s = al_head(xs);
+    const auto bcast = al_nth(int64_t{8}, s);
+    const auto ret_res = al_nth(int64_t{10}, s);
+    const auto base_ps = [&]() -> AlVal {
+      if (al_truthy(bcast)) {
+        return sexp(
+          sexp(al_sym("dp"), al_sym("i64")),
+          sexp(al_sym("xp"), al_sym("i64")),
+          sexp(al_sym("n"), al_sym("i64")),
+          sexp(al_sym("sc"), al_sym("f64"))
+        );
+      } else {
+        return sexp(
+          sexp(al_sym("dp"), al_sym("i64")),
+          sexp(al_sym("xp"), al_sym("i64")),
+          sexp(al_sym("yp"), al_sym("i64")),
+          sexp(al_sym("n"), al_sym("i64"))
+        );
+      }
+    }();
+    const auto ps = al_if(al_truthy(ret_res), [&]() { return al_append(base_ps, sexp(sexp(al_sym("res"), al_sym("val")))); }, [&]() { return base_ps; });
+    const auto rets = al_if(al_truthy(ret_res), [&]() { return sexp(al_sym("val")); }, [&]() { return nullptr; });
+    return xa_air_rt_w1d_x64_ew_lazy_loop(
+      al_tail(xs),
+      al_cons(al_list(
+        al_sym("routine"),
+        al_head(s),
+        ps,
+        al_sym("->"),
+        rets,
+        sexp(al_sym("attrs"), al_sym("noguard")),
+        al_list(al_sym("xa-lazy-rt"), al_sym("x64-ew"), s)
+      ), acc)
+    );
+  }
+}
+
+/// Returns the generated x86-64 elementwise kernels (AVX2 and SSE2 variants) eagerly expanded.
+[[nodiscard]] AlVal xa_air_rt_w1d_x64_ew_routines() {
+  return xa_air_rt_w1d_x64_ew_loop(xa_air_rt_w1d_x64_ew_specs(), nullptr);
+}
+
+/// Lazy x86-64 elementwise kernels deferring kernel construction until actually reachable.
+[[nodiscard]] AlVal xa_air_rt_w1d_x64_ew_routines_lazy() {
+  return xa_air_rt_w1d_x64_ew_lazy_loop(xa_air_rt_w1d_x64_ew_specs(), nullptr);
 }
 
 /// Names of the 16-byte SSE2 kernels whose x86-64 body is also their AArch64 (NEON) arm, unchanged.
@@ -10076,9 +10159,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Assembles all register-resident SIMD kernels behind the vector, equality, fill, and byte-scan primitives.
-/// Raw compacted x64 SIMD tail routines (after share-x64-arms).
+/// Raw compacted x64 SIMD prefix routines before mask-f64 (after share-x64-arms).
 // local
-[[nodiscard]] AlVal xa_air_rt_w1d_x64_simd_tail_raw() {
+[[nodiscard]] AlVal xa_air_rt_w1d_x64_simd_head_raw() {
   return xa_air_rt_w1d_share_x64_arms(
     xa_air_rt_w1d_a64_shared(),
     xa_air_rt_w1d_concat(
@@ -10091,38 +10174,64 @@ template <typename C> inline auto al_reverse(const C& xs) {
         xa_air_rt_w1d_simd_part_09(),
         xa_air_rt_w1d_simd_filter_i32(),
         xa_air_rt_w1d_simd_cmp_bytes(),
-        xa_air_rt_w1d_simd_filter_i32b(),
-        xa_air_rt_w1d_simd_mask_f64(),
-        xa_air_rt_w1d_simd_extra_a(),
-        xa_air_rt_w1d_simd_extra_b()
+        xa_air_rt_w1d_simd_filter_i32b()
       )
     ),
     nullptr
   );
 }
 
-/// Public export assembling x64 SIMD routines (eagerly expanded).
+/// Raw compacted x64 SIMD suffix routines after mask-f64.
+// local
+[[nodiscard]] AlVal xa_air_rt_w1d_x64_simd_extra_raw() {
+  return xa_append_fast(xa_air_rt_w1d_simd_extra_a(), xa_air_rt_w1d_simd_extra_b());
+}
+
+/// Public export assembling x64 SIMD routines in exact template order (eagerly expanded).
 [[nodiscard]] AlVal xa_air_rt_w1d_x64_simd_routines() {
-  return xa_append_fast(
-    xa_air_rt_w1d_x64_ew_routines(),
-    xa_air_rt_w1n_expand_list(
-      xa_air_rt_w1d_x64_simd_tail_raw(),
-      nullptr,
-      xa_air_rt_w1n_stmpl(),
-      nullptr
+  return xa_air_rt_w1d_concat(
+    al_list(
+      xa_air_rt_w1d_x64_ew_routines(),
+      xa_air_rt_w1n_expand_list(
+        xa_air_rt_w1d_x64_simd_head_raw(),
+        nullptr,
+        xa_air_rt_w1n_stmpl(),
+        nullptr
+      ),
+      xa_air_rt_w1d_simd_mask_f64(),
+      xa_air_rt_w1n_expand_list(
+        xa_air_rt_w1d_x64_simd_extra_raw(),
+        nullptr,
+        xa_air_rt_w1n_stmpl(),
+        nullptr
+      )
     )
   );
 }
 
-/// Lazy x64 SIMD routines keeping compacted tail bodies unexpanded until reachable.
+/// Lazy x64 SIMD routines keeping ew, head, mask-f64, and extra bodies unexpanded until reachable (exact order).
 [[nodiscard]] AlVal xa_air_rt_w1d_x64_simd_routines_lazy() {
-  return xa_append_fast(
-    xa_air_rt_w1d_x64_ew_routines(),
-    xa_air_rt_w1n_lazy_list(
-      xa_air_rt_w1d_x64_simd_tail_raw(),
-      al_sym("w2p"),
-      nullptr,
-      nullptr
+  return xa_air_rt_w1d_concat(
+    al_list(
+      xa_air_rt_w1d_x64_ew_routines_lazy(),
+      xa_air_rt_w1n_lazy_list(
+        xa_air_rt_w1d_x64_simd_head_raw(),
+        al_sym("w2p"),
+        nullptr,
+        nullptr
+      ),
+      xa_air_rt_w1n_lazy_list(
+        xa_air_rt_w1d_simd_mask_f64_raw(),
+        al_sym("w1d"),
+        xa_air_rt_w1d_bytes_ntbl(),
+        nullptr
+      ),
+      xa_air_rt_w1n_lazy_list(
+        xa_air_rt_w1d_x64_simd_extra_raw(),
+        al_sym("w2p"),
+        nullptr,
+        nullptr
+      )
     )
   );
 }
@@ -11973,13 +12082,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Internal helper assembling Wave 1 Data routines with caller-supplied eager or lazy groups.
 // local
-[[nodiscard]] AlVal xa_air_rt_w1d_routines_with(auto hlp_rs, auto map_rs, auto slice_rs, auto vec_rs, auto u8_2d_rs, auto simd_rs, auto bytes_rs, auto beam_rs, auto crypto_rs, auto aead_rs) {
+[[nodiscard]] AlVal xa_air_rt_w1d_routines_with(auto hlp_rs, auto map_rs, auto slice_rs, auto vec_rs, auto pvec_rs, auto u8_2d_rs, auto simd_rs, auto bytes_rs, auto beam_rs, auto crypto_rs, auto aead_rs) {
   [[maybe_unused]] const auto _x_th_1 = hlp_rs;
   [[maybe_unused]] const auto _x_th_2 = xa_append_fast(map_rs, _x_th_1);
   [[maybe_unused]] const auto _x_th_3 = xa_append_fast(slice_rs, _x_th_2);
   [[maybe_unused]] const auto _x_th_4 = xa_append_fast(vec_rs, _x_th_3);
   [[maybe_unused]] const auto _x_th_5 = xa_append_fast(xa_air_rt_w1d_strbuf_freeze_routines(), _x_th_4);
-  [[maybe_unused]] const auto _x_th_6 = xa_append_fast(xa_air_rt_w1d_pvec_routines(), _x_th_5);
+  [[maybe_unused]] const auto _x_th_6 = xa_append_fast(pvec_rs, _x_th_5);
   [[maybe_unused]] const auto _x_th_7 = xa_append_fast(u8_2d_rs, _x_th_6);
   [[maybe_unused]] const auto _x_th_8 = xa_append_fast(simd_rs, _x_th_7);
   [[maybe_unused]] const auto _x_th_9 = xa_append_fast(bytes_rs, _x_th_8);
@@ -12020,6 +12129,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     xa_air_rt_w1d_map_routines(),
     xa_air_rt_w1d_slice_routines(),
     xa_air_rt_w1d_vec_make_routines(),
+    xa_air_rt_w1d_pvec_routines(),
     xa_air_rt_w1d_u8_2d_routines(),
     xa_air_rt_w1d_x64_simd_routines(),
     xa_air_rt_w1d_bytes_routines(),
@@ -12045,6 +12155,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     xa_air_rt_w1d_map_routines_lazy(),
     xa_air_rt_w1d_slice_routines_lazy(),
     xa_air_rt_w1d_vec_make_routines_lazy(),
+    xa_air_rt_w1d_pvec_routines_lazy(),
     xa_air_rt_w1d_u8_2d_routines_lazy(),
     xa_air_rt_w1d_x64_simd_routines_lazy(),
     xa_air_rt_w1d_bytes_routines_lazy(),

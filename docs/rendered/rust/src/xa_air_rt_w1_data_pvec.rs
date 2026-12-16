@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 24 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 31 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -10483,36 +10483,368 @@ fn xa_air_rt_w1d_pvec_p17() -> Val {
 }
 
 /// Pure-OSS SIMD batch runtime builtins: `i32-vec-simd-batch`, `i32-vec-cms3-add`, `i32-vec-cms3-sum` + `rt_simd_batch_hw`.
+/// Named SIMD batch / CMS3 specs `(name params rets attrs src)` parsed on demand in lazy mode.
 // local
-fn xa_air_rt_w1d_simd_batch() -> Val {
-    xa_std_parse_lisp(concat("(routine \"rt_simd_batch_hw\"((o i64)(a i64)(b i64)(c i64)(d i64)(e i64))->(i64)(attrs noguard noinline x64-hw-leaf a64-media-hw)(ret 0))", "(routine \"rt_w1d_sb_pdate_ok\"((p i64))->(i64)(attrs noguard)(let*((y i64(sar p 9))(m i64(and(sar p 5)15))(d i64(and p 31)))(if(or(u>(+ y 3199)203199)(u>(- m 1)11)(u>(- d 1)30))(ret 0))(if(<= d 28)(ret 1))(let((k i64 30))(if(== m 2)(let*((s i64(+ y 3200))(c i64(shr(*(shr s 2)83887)21)))(set! k(+ 28(if(and(==(and s 3)0)(or(!=(* c 100)s)(==(and c 3)0)))1 0))))(set! k(+ 30(and(+ m(shr m 3))1))))(ret(if(<= d k)1 0)))))", "(routine \"rt_w1d_sb_vec_sw\"((o i64)(dp i64)(ap i64)(bp i64)(st i64)(n i64))->()(attrs noguard)(let((i i64 st))(while(< i n)(let((f i64(shl i 2))(va i64(sext i64(load i32(i64->ptr(+ ap(shl i 2)))0)))(r i64 0))(if(== o 0)(let*((n1 i64(+(shl(+ va 1888244)2)3))(c i64(shr(* n1 30103606)42))(n2 i64(or(- n1(* c 146097))3))(yc i64(shr(* n2 2939745)32))(n3 i64(+(*(shr(- n2(* yc 1461))2)2141)197913))(mm i64(shr n3 16))(d i64(+(shr(*(and n3 65535)31345)26)1))(j i64(shr(+ mm 3)4)))(set! r(or(shl(-(+(+(* c 100)yc)j)3200)9)(or(shl(- mm(* j 12))5)d))))(if(== o 1)(let*((y i64(sar va 9))(m i64(and(sar va 5)15))(d i64(and va 31))(j i64(if(<= m 2)1 0))(ym i64(+(- y j)3200))(q4 i64(shr ym 2))(c i64(shr(* q4 83887)21))(mp i64(+(- m 3)(* j 12))))(set! r(-(+(+(+(* ym 365)(+(- q4 c)(shr c 2)))(shr(*(+(* mp 153)2)13108)16))d)1888245)))(if(== o 2)(let((s i64(+ va(+(sext i64(load i32(i64->ptr(+ bp f))0))2147483648))))(set! r(if(> s 2147483647)2147483647 s)))(if(== o 3)(let((vb i64(sext i64(load i32(i64->ptr(+ bp f))0))))(set! r(if(< vb va)vb va)))(set! r(if(== o 4)(sar va 9)(if(== o 5)(and(sar va 5)15)(and va 31))))))))(store i32(i64->ptr(+ dp f))0(trunc i32 r))(set! i(+ i 1))))(ret)))", "(routine \"rt_w1d_i32_simd_batch\"((ov val)(dv val)(av val)(bv val)(nv val)(af i64))->(val)(attrs noguard)(let*((ow i64(val->i64 ov))(dw i64(val->i64 dv))(aw i64(val->i64 av))(bw i64(val->i64 bv))(cw i64(val->i64 nv))(sb i64(tc-load sandbox)))(if(or(!=(and ow 7)0)(!=(and cw 7)0))(tailcall \"rt_prim_oob_val\"))(if(or(!=(and dw 7)5)(!=(and(load i64(i64->ptr dw)-5)248)184))(tailcall \"rt_w1d_err_not_i32v_val\" dw))(if(or(!=(and aw 7)5)(!=(and(load i64(i64->ptr aw)-5)248)184))(tailcall \"rt_w1d_err_not_i32v_val\" aw))(if(or(!=(and bw 7)5)(!=(and(load i64(i64->ptr bw)-5)248)184))(tailcall \"rt_w1d_err_not_i32v_val\" bw))(let*((op i64(sar ow 3))(n i64(sar cw 3))(dl i64(load i64(i64->ptr dw)3))(al i64(load i64(i64->ptr aw)3))(bl i64(load i64(i64->ptr bw)3)))(if(or(u> op 6)(u> n dl)(u> n al)(and(or(== op 2)(== op 3))(u> n bl)))(tailcall \"rt_prim_oob_val\"))(if(== n 0)(ret dv))(if(== sb 2)(call-void \"rt_w1d_sb_charge\"(+ 1(shr n 4))))(let((hm i64 0)(nv2 i64 0))(impl(wasm32(progn))(windows(progn))(aarch64(if(!=(and(call \"rt_w1f_media_hw_flags\")4)0)(progn(set! hm 1)(set! nv2(and n -4)))))(portable(let((fl i64(call \"rt_w1f_media_hw_flags\")))(if(!=(and fl 32)0)(progn(set! hm 3)(set! nv2(and n -16)))(if(!=(and fl 4)0)(progn(set! hm 2)(set! nv2(and n -8))))))))(if(or(== op 0)(== op 1))(let((j i64 nv2)(ap0 i64(+ aw 11)))(while(< j n)(let((v0 i64(sext i64(load i32(i64->ptr(+ ap0(shl j 2)))0))))(if(== op 0)(if(u>(+ v0 1887938)74217275)(tailcall \"rt_w1d_err_i32_rng_val\"))(if(==(call \"rt_w1d_sb_pdate_ok\" v0)0)(tailcall \"rt_w1d_err_i32_rng_val\"))))(set! j(+ j 1)))))(let*((out val(if(and(!= af 0)(!= sb 2)(==(call \"rt_w1d_vec_writable\"(- dw 5))1))dv(call \"rt_w1f_clone_i32v\" dv dl sb)))(dp i64(+(val->i64 out)11))(ap i64(+(val->i64 av)11))(bp i64(+(val->i64 bv)11))(dn i64 0))(if(and(!= hm 0)(> nv2 0))(let((hd i64(call \"rt_simd_batch_hw\"(or op(shl hm 8))dp ap bp nv2 0)))(if(< hd 0)(tailcall \"rt_w1d_err_i32_rng_val\"))(set! dn hd)))(if(< dn n)(call-void \"rt_w1d_sb_vec_sw\" op dp ap bp dn n))(ret out))))))", "(routine \"rt_b_i32_vec_simd_batch\"((o val)(d val)(a val)(b val)(c val))->(val)(attrs noguard)(tailcall \"rt_w1d_i32_simd_batch\" o d a b c 0))", "(routine \"rt_fbip_i32_vec_simd_batch\"((o val)(d val)(a val)(b val)(c val))->(val)(attrs noguard)(tailcall \"rt_w1d_i32_simd_batch\" o d a b c 1))", "(routine \"rt_w1d_sb_cms3_sw\"((cp i64)(kp i64)(w i64)(sd i64)(wt i64)(st i64)(kn i64)(ap i64))->(i64)(attrs noguard)(let((i i64 st)(ac i64 0)(m1 i64(+(shl 4283543511 32)3981806797))(m2 i64(+(shl 3301882366 32)444984403)))(while(< i kn)(let((h i64(xor(load i64(i64->ptr(+ kp(shl i 3)))0)sd)))(set! h(*(xor h(shr h 33))m1))(set! h(*(xor h(shr h 33))m2))(set! h(xor h(shr h 33)))(let((x i64(and h 4294967295))(s2 i64(or(shr h 32)1))(r i64 0)(bt i64 2147483647))(while(< r 3)(let*((a i64(and(*(xor x(shr x 16))2246822507)4294967295))(b i64(and(*(xor a(shr a 13))3266489909)4294967295))(ce ptr(i64->ptr(+ cp(shl(+(* r w)(shr(* w(xor b(shr b 16)))32))2))))(cu i64(sext i64(load i32 ce 0))))(if(!= ap 0)(let((nv i64(+ cu wt)))(store i32 ce 0(trunc i32(if(> nv 2147483647)2147483647 nv))))(if(< cu bt)(set! bt cu)))(set! x(and(+ x s2)4294967295))(set! r(+ r 1))))(if(== ap 0)(set! ac(+ ac(+ bt 2147483648))))))(set! i(+ i 1)))(ret ac)))", "(routine \"rt_w1d_i32_cms3_add\"((cv val)(kv val)(wv val)(sv val)(tv val)(md i64))->(val)(attrs noguard)(let*((cw i64(val->i64 cv))(kw i64(val->i64 kv))(ww i64(val->i64 wv))(sw i64(val->i64 sv))(tw i64(val->i64 tv))(sb i64(tc-load sandbox)))(if(or(!=(and cw 7)5)(!=(and(load i64(i64->ptr cw)-5)248)184))(tailcall \"rt_w1d_err_not_i32v_val\" cw))(if(or(!=(and kw 7)5)(!=(and(load i64(i64->ptr kw)-5)248)136))(tailcall \"rt_w1d_err_not_i64v_val\" kw))(if(or(!=(and ww 7)0)(!=(and sw 7)0)(!=(and tw 7)0))(tailcall \"rt_prim_oob_val\"))(let*((w i64(sar ww 3))(sd i64(sar sw 3))(wt i64(sar tw 3))(ap i64(if(< md 2)1 0))(cl i64(load i64(i64->ptr cw)3))(kn i64(load i64(i64->ptr kw)3)))(if(or(< w 1)(> w 1048576)(!= cl(* w 3))(and(!= ap 0)(u> wt 4294967295)))(tailcall \"rt_prim_oob_val\"))(if(or(== kn 0)(and(!= ap 0)(== wt 0)))(ret(if(!= ap 0)cv(fix-word 0))))(if(== sb 2)(call-void \"rt_w1d_sb_charge\"(+ 1(shr kn 3))))(let*((out val(if(or(== ap 0)(and(== md 1)(!= sb 2)(==(call \"rt_w1d_vec_writable\"(- cw 5))1)))cv(call \"rt_w1f_clone_i32v\" cv cl sb)))(cp i64(+(val->i64 out)11))(kp i64(+(val->i64 kv)11))(dn i64 0)(ac i64 0)(sp ptr(alloca 16)))(store i64 sp 0 sd)(store i64 sp 8 wt)(let((p4 i64(if(!= ap 0)(ptr->i64 sp)sd))(op i64(if(!= ap 0)7 8)))(impl(wasm32(progn))(windows(progn))(aarch64(if(and(!=(and(call \"rt_w1f_media_hw_flags\")4)0)(>= kn 4))(progn(set! dn(and kn -4))(set! ac(call \"rt_simd_batch_hw\"(or op 256)cp kp w dn p4)))))(portable(let((fl i64(call \"rt_w1f_media_hw_flags\")))(if(and(!=(and fl 4)0)(>= kn 8))(progn(set! dn(and kn -8))(set! ac(call \"rt_simd_batch_hw\"(or op(if(!=(and fl 64)0)1024 512))cp kp w dn p4))))))))(if(< dn kn)(set! ac(+ ac(call \"rt_w1d_sb_cms3_sw\" cp kp w sd wt dn kn ap))))(ret(if(!= ap 0)out(fix-word(shl ac 3))))))))", "(routine \"rt_b_i32_vec_cms3_add\"((c val)(k val)(w val)(s val)(t val))->(val)(attrs noguard)(tailcall \"rt_w1d_i32_cms3_add\" c k w s t 0))", "(routine \"rt_fbip_i32_vec_cms3_add\"((c val)(k val)(w val)(s val)(t val))->(val)(attrs noguard)(tailcall \"rt_w1d_i32_cms3_add\" c k w s t 1))", "(routine \"rt_b_i32_vec_cms3_sum\"((c val)(k val)(w val)(s val))->(val)(attrs noguard)(tailcall \"rt_w1d_i32_cms3_add\" c k w s(fix-word 0)2))"))
+fn xa_air_rt_w1d_simd_batch_specs() -> Val {
+    vec![
+        vec![
+            "rt_simd_batch_hw",
+            vec![
+                vec![sym("o"), sym("i64")],
+                vec![sym("a"), sym("i64")],
+                vec![sym("b"), sym("i64")],
+                vec![sym("c"), sym("i64")],
+                vec![sym("d"), sym("i64")],
+                vec![sym("e"), sym("i64")]
+            ],
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard"), sym("noinline"), sym("x64-hw-leaf"), sym("a64-media-hw")],
+            "(routine \"rt_simd_batch_hw\"((o i64)(a i64)(b i64)(c i64)(d i64)(e i64))->(i64)(attrs noguard noinline x64-hw-leaf a64-media-hw)(ret 0))"
+        ],
+        vec![
+            "rt_w1d_sb_pdate_ok",
+            vec![vec![sym("p"), sym("i64")]],
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            "(routine \"rt_w1d_sb_pdate_ok\"((p i64))->(i64)(attrs noguard)(let*((y i64(sar p 9))(m i64(and(sar p 5)15))(d i64(and p 31)))(if(or(u>(+ y 3199)203199)(u>(- m 1)11)(u>(- d 1)30))(ret 0))(if(<= d 28)(ret 1))(let((k i64 30))(if(== m 2)(let*((s i64(+ y 3200))(c i64(shr(*(shr s 2)83887)21)))(set! k(+ 28(if(and(==(and s 3)0)(or(!=(* c 100)s)(==(and c 3)0)))1 0))))(set! k(+ 30(and(+ m(shr m 3))1))))(ret(if(<= d k)1 0)))))"
+        ],
+        vec![
+            "rt_w1d_sb_vec_sw",
+            vec![
+                vec![sym("o"), sym("i64")],
+                vec![sym("dp"), sym("i64")],
+                vec![sym("ap"), sym("i64")],
+                vec![sym("bp"), sym("i64")],
+                vec![sym("st"), sym("i64")],
+                vec![sym("n"), sym("i64")]
+            ],
+            None,
+            vec![sym("attrs"), sym("noguard")],
+            "(routine \"rt_w1d_sb_vec_sw\"((o i64)(dp i64)(ap i64)(bp i64)(st i64)(n i64))->()(attrs noguard)(let((i i64 st))(while(< i n)(let((f i64(shl i 2))(va i64(sext i64(load i32(i64->ptr(+ ap(shl i 2)))0)))(r i64 0))(if(== o 0)(let*((n1 i64(+(shl(+ va 1888244)2)3))(c i64(shr(* n1 30103606)42))(n2 i64(or(- n1(* c 146097))3))(yc i64(shr(* n2 2939745)32))(n3 i64(+(*(shr(- n2(* yc 1461))2)2141)197913))(mm i64(shr n3 16))(d i64(+(shr(*(and n3 65535)31345)26)1))(j i64(shr(+ mm 3)4)))(set! r(or(shl(-(+(+(* c 100)yc)j)3200)9)(or(shl(- mm(* j 12))5)d))))(if(== o 1)(let*((y i64(sar va 9))(m i64(and(sar va 5)15))(d i64(and va 31))(j i64(if(<= m 2)1 0))(ym i64(+(- y j)3200))(q4 i64(shr ym 2))(c i64(shr(* q4 83887)21))(mp i64(+(- m 3)(* j 12))))(set! r(-(+(+(+(* ym 365)(+(- q4 c)(shr c 2)))(shr(*(+(* mp 153)2)13108)16))d)1888245)))(if(== o 2)(let((s i64(+ va(+(sext i64(load i32(i64->ptr(+ bp f))0))2147483648))))(set! r(if(> s 2147483647)2147483647 s)))(if(== o 3)(let((vb i64(sext i64(load i32(i64->ptr(+ bp f))0))))(set! r(if(< vb va)vb va)))(set! r(if(== o 4)(sar va 9)(if(== o 5)(and(sar va 5)15)(and va 31))))))))(store i32(i64->ptr(+ dp f))0(trunc i32 r))(set! i(+ i 1))))(ret)))"
+        ],
+        vec![
+            "rt_w1d_i32_simd_batch",
+            vec![
+                vec![sym("ov"), sym("val")],
+                vec![sym("dv"), sym("val")],
+                vec![sym("av"), sym("val")],
+                vec![sym("bv"), sym("val")],
+                vec![sym("nv"), sym("val")],
+                vec![sym("af"), sym("i64")]
+            ],
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            "(routine \"rt_w1d_i32_simd_batch\"((ov val)(dv val)(av val)(bv val)(nv val)(af i64))->(val)(attrs noguard)(let*((ow i64(val->i64 ov))(dw i64(val->i64 dv))(aw i64(val->i64 av))(bw i64(val->i64 bv))(cw i64(val->i64 nv))(sb i64(tc-load sandbox)))(if(or(!=(and ow 7)0)(!=(and cw 7)0))(tailcall \"rt_prim_oob_val\"))(if(or(!=(and dw 7)5)(!=(and(load i64(i64->ptr dw)-5)248)184))(tailcall \"rt_w1d_err_not_i32v_val\" dw))(if(or(!=(and aw 7)5)(!=(and(load i64(i64->ptr aw)-5)248)184))(tailcall \"rt_w1d_err_not_i32v_val\" aw))(if(or(!=(and bw 7)5)(!=(and(load i64(i64->ptr bw)-5)248)184))(tailcall \"rt_w1d_err_not_i32v_val\" bw))(let*((op i64(sar ow 3))(n i64(sar cw 3))(dl i64(load i64(i64->ptr dw)3))(al i64(load i64(i64->ptr aw)3))(bl i64(load i64(i64->ptr bw)3)))(if(or(u> op 6)(u> n dl)(u> n al)(and(or(== op 2)(== op 3))(u> n bl)))(tailcall \"rt_prim_oob_val\"))(if(== n 0)(ret dv))(if(== sb 2)(call-void \"rt_w1d_sb_charge\"(+ 1(shr n 4))))(let((hm i64 0)(nv2 i64 0))(impl(wasm32(progn))(windows(progn))(aarch64(if(!=(and(call \"rt_w1f_media_hw_flags\")4)0)(progn(set! hm 1)(set! nv2(and n -4)))))(portable(let((fl i64(call \"rt_w1f_media_hw_flags\")))(if(!=(and fl 32)0)(progn(set! hm 3)(set! nv2(and n -16)))(if(!=(and fl 4)0)(progn(set! hm 2)(set! nv2(and n -8))))))))(if(or(== op 0)(== op 1))(let((j i64 nv2)(ap0 i64(+ aw 11)))(while(< j n)(let((v0 i64(sext i64(load i32(i64->ptr(+ ap0(shl j 2)))0))))(if(== op 0)(if(u>(+ v0 1887938)74217275)(tailcall \"rt_w1d_err_i32_rng_val\"))(if(==(call \"rt_w1d_sb_pdate_ok\" v0)0)(tailcall \"rt_w1d_err_i32_rng_val\"))))(set! j(+ j 1)))))(let*((out val(if(and(!= af 0)(!= sb 2)(==(call \"rt_w1d_vec_writable\"(- dw 5))1))dv(call \"rt_w1f_clone_i32v\" dv dl sb)))(dp i64(+(val->i64 out)11))(ap i64(+(val->i64 av)11))(bp i64(+(val->i64 bv)11))(dn i64 0))(if(and(!= hm 0)(> nv2 0))(let((hd i64(call \"rt_simd_batch_hw\"(or op(shl hm 8))dp ap bp nv2 0)))(if(< hd 0)(tailcall \"rt_w1d_err_i32_rng_val\"))(set! dn hd)))(if(< dn n)(call-void \"rt_w1d_sb_vec_sw\" op dp ap bp dn n))(ret out))))))"
+        ],
+        vec![
+            "rt_b_i32_vec_simd_batch",
+            vec![
+                vec![sym("o"), sym("val")],
+                vec![sym("d"), sym("val")],
+                vec![sym("a"), sym("val")],
+                vec![sym("b"), sym("val")],
+                vec![sym("c"), sym("val")]
+            ],
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            "(routine \"rt_b_i32_vec_simd_batch\"((o val)(d val)(a val)(b val)(c val))->(val)(attrs noguard)(tailcall \"rt_w1d_i32_simd_batch\" o d a b c 0))"
+        ],
+        vec![
+            "rt_fbip_i32_vec_simd_batch",
+            vec![
+                vec![sym("o"), sym("val")],
+                vec![sym("d"), sym("val")],
+                vec![sym("a"), sym("val")],
+                vec![sym("b"), sym("val")],
+                vec![sym("c"), sym("val")]
+            ],
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            "(routine \"rt_fbip_i32_vec_simd_batch\"((o val)(d val)(a val)(b val)(c val))->(val)(attrs noguard)(tailcall \"rt_w1d_i32_simd_batch\" o d a b c 1))"
+        ],
+        vec![
+            "rt_w1d_sb_cms3_sw",
+            vec![
+                vec![sym("cp"), sym("i64")],
+                vec![sym("kp"), sym("i64")],
+                vec![sym("w"), sym("i64")],
+                vec![sym("sd"), sym("i64")],
+                vec![sym("wt"), sym("i64")],
+                vec![sym("st"), sym("i64")],
+                vec![sym("kn"), sym("i64")],
+                vec![sym("ap"), sym("i64")]
+            ],
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            "(routine \"rt_w1d_sb_cms3_sw\"((cp i64)(kp i64)(w i64)(sd i64)(wt i64)(st i64)(kn i64)(ap i64))->(i64)(attrs noguard)(let((i i64 st)(ac i64 0)(m1 i64(+(shl 4283543511 32)3981806797))(m2 i64(+(shl 3301882366 32)444984403)))(while(< i kn)(let((h i64(xor(load i64(i64->ptr(+ kp(shl i 3)))0)sd)))(set! h(*(xor h(shr h 33))m1))(set! h(*(xor h(shr h 33))m2))(set! h(xor h(shr h 33)))(let((x i64(and h 4294967295))(s2 i64(or(shr h 32)1))(r i64 0)(bt i64 2147483647))(while(< r 3)(let*((a i64(and(*(xor x(shr x 16))2246822507)4294967295))(b i64(and(*(xor a(shr a 13))3266489909)4294967295))(ce ptr(i64->ptr(+ cp(shl(+(* r w)(shr(* w(xor b(shr b 16)))32))2))))(cu i64(sext i64(load i32 ce 0))))(if(!= ap 0)(let((nv i64(+ cu wt)))(store i32 ce 0(trunc i32(if(> nv 2147483647)2147483647 nv))))(if(< cu bt)(set! bt cu)))(set! x(and(+ x s2)4294967295))(set! r(+ r 1))))(if(== ap 0)(set! ac(+ ac(+ bt 2147483648))))))(set! i(+ i 1)))(ret ac)))"
+        ],
+        vec![
+            "rt_w1d_i32_cms3_add",
+            vec![
+                vec![sym("cv"), sym("val")],
+                vec![sym("kv"), sym("val")],
+                vec![sym("wv"), sym("val")],
+                vec![sym("sv"), sym("val")],
+                vec![sym("tv"), sym("val")],
+                vec![sym("md"), sym("i64")]
+            ],
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            "(routine \"rt_w1d_i32_cms3_add\"((cv val)(kv val)(wv val)(sv val)(tv val)(md i64))->(val)(attrs noguard)(let*((cw i64(val->i64 cv))(kw i64(val->i64 kv))(ww i64(val->i64 wv))(sw i64(val->i64 sv))(tw i64(val->i64 tv))(sb i64(tc-load sandbox)))(if(or(!=(and cw 7)5)(!=(and(load i64(i64->ptr cw)-5)248)184))(tailcall \"rt_w1d_err_not_i32v_val\" cw))(if(or(!=(and kw 7)5)(!=(and(load i64(i64->ptr kw)-5)248)136))(tailcall \"rt_w1d_err_not_i64v_val\" kw))(if(or(!=(and ww 7)0)(!=(and sw 7)0)(!=(and tw 7)0))(tailcall \"rt_prim_oob_val\"))(let*((w i64(sar ww 3))(sd i64(sar sw 3))(wt i64(sar tw 3))(ap i64(if(< md 2)1 0))(cl i64(load i64(i64->ptr cw)3))(kn i64(load i64(i64->ptr kw)3)))(if(or(< w 1)(> w 1048576)(!= cl(* w 3))(and(!= ap 0)(u> wt 4294967295)))(tailcall \"rt_prim_oob_val\"))(if(or(== kn 0)(and(!= ap 0)(== wt 0)))(ret(if(!= ap 0)cv(fix-word 0))))(if(== sb 2)(call-void \"rt_w1d_sb_charge\"(+ 1(shr kn 3))))(let*((out val(if(or(== ap 0)(and(== md 1)(!= sb 2)(==(call \"rt_w1d_vec_writable\"(- cw 5))1)))cv(call \"rt_w1f_clone_i32v\" cv cl sb)))(cp i64(+(val->i64 out)11))(kp i64(+(val->i64 kv)11))(dn i64 0)(ac i64 0)(sp ptr(alloca 16)))(store i64 sp 0 sd)(store i64 sp 8 wt)(let((p4 i64(if(!= ap 0)(ptr->i64 sp)sd))(op i64(if(!= ap 0)7 8)))(impl(wasm32(progn))(windows(progn))(aarch64(if(and(!=(and(call \"rt_w1f_media_hw_flags\")4)0)(>= kn 4))(progn(set! dn(and kn -4))(set! ac(call \"rt_simd_batch_hw\"(or op 256)cp kp w dn p4)))))(portable(let((fl i64(call \"rt_w1f_media_hw_flags\")))(if(and(!=(and fl 4)0)(>= kn 8))(progn(set! dn(and kn -8))(set! ac(call \"rt_simd_batch_hw\"(or op(if(!=(and fl 64)0)1024 512))cp kp w dn p4))))))))(if(< dn kn)(set! ac(+ ac(call \"rt_w1d_sb_cms3_sw\" cp kp w sd wt dn kn ap))))(ret(if(!= ap 0)out(fix-word(shl ac 3))))))))"
+        ],
+        vec![
+            "rt_b_i32_vec_cms3_add",
+            vec![
+                vec![sym("c"), sym("val")],
+                vec![sym("k"), sym("val")],
+                vec![sym("w"), sym("val")],
+                vec![sym("s"), sym("val")],
+                vec![true, sym("val")]
+            ],
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            "(routine \"rt_b_i32_vec_cms3_add\"((c val)(k val)(w val)(s val)(t val))->(val)(attrs noguard)(tailcall \"rt_w1d_i32_cms3_add\" c k w s t 0))"
+        ],
+        vec![
+            "rt_fbip_i32_vec_cms3_add",
+            vec![
+                vec![sym("c"), sym("val")],
+                vec![sym("k"), sym("val")],
+                vec![sym("w"), sym("val")],
+                vec![sym("s"), sym("val")],
+                vec![true, sym("val")]
+            ],
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            "(routine \"rt_fbip_i32_vec_cms3_add\"((c val)(k val)(w val)(s val)(t val))->(val)(attrs noguard)(tailcall \"rt_w1d_i32_cms3_add\" c k w s t 1))"
+        ],
+        vec![
+            "rt_b_i32_vec_cms3_sum",
+            vec![
+                vec![sym("c"), sym("val")],
+                vec![sym("k"), sym("val")],
+                vec![sym("w"), sym("val")],
+                vec![sym("s"), sym("val")]
+            ],
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            "(routine \"rt_b_i32_vec_cms3_sum\"((c val)(k val)(w val)(s val))->(val)(attrs noguard)(tailcall \"rt_w1d_i32_cms3_add\" c k w s(fix-word 0)2))"
+        ]
+    ]
+}
+
+/// Eagerly parse all SIMD batch / CMS3 specs into AIR routine forms.
+// local
+fn xa_air_rt_w1d_simd_batch_loop(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        xa_air_rt_w1d_simd_batch_loop(tail(xs), cons(head(xa_std_parse_lisp(nth(4, head(xs)))), acc))
+    }
+}
+
+/// Wrap SIMD batch / CMS3 specs as lazy `'parse-one` routine shells preserving exact ABI headers.
+// local
+fn xa_air_rt_w1d_simd_batch_lazy_loop(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let s = head(xs);
+        xa_air_rt_w1d_simd_batch_lazy_loop(tail(xs), cons(
+            vec![
+                sym("routine"),
+                nth(0, s),
+                nth(1, s),
+                sym("->"),
+                nth(2, s),
+                nth(3, s),
+                vec![sym("xa-lazy-rt"), sym("parse-one"), nth(4, s)]
+            ],
+            acc
+        ))
+    }
+}
+
+/// Exact ABI header map `{tmpl-sym -> (params rets attrs)}` for packed typed vector lazy shells.
+// local
+fn xa_air_rt_w1d_pvec_hdr_map() -> Val {
+    xa_air_rt_w1n_index_tmpls(
+        vec![
+            vec![
+                sym("vecp"),
+                vec![vec![sym("x"), sym("val")]],
+                vec![sym("val")],
+                vec![sym("attrs"), sym("noguard")]
+            ],
+            vec![
+                sym("len"),
+                vec![vec![sym("v"), sym("val")]],
+                vec![sym("val")],
+                vec![sym("attrs"), sym("noguard")]
+            ],
+            vec![sym("from-list"), vec![vec![sym("lst"), sym("val")]], vec![sym("val")], None],
+            vec![sym("from-list-z"), vec![vec![sym("lst"), sym("val")]], vec![sym("val")], None],
+            vec![
+                sym("ref"),
+                vec![vec![sym("v"), sym("val")], vec![sym("idx"), sym("val")]],
+                vec![sym("val")],
+                vec![sym("attrs"), sym("noguard")]
+            ],
+            vec![
+                sym("set-slow"),
+                vec![sym("app-p3"), vec![sym("v"), sym("val")], vec![sym("i"), sym("i64")]],
+                vec![sym("val")],
+                None
+            ],
+            vec![
+                sym("set"),
+                vec![vec![sym("v"), sym("val")], vec![sym("idx"), sym("val")], vec![sym("val_v"), sym("val")]],
+                vec![sym("val")],
+                vec![sym("attrs"), sym("noguard")]
+            ],
+            vec![
+                sym("set-int"),
+                vec![vec![sym("v"), sym("val")], vec![sym("idx"), sym("val")], vec![sym("val_v"), sym("val")]],
+                vec![sym("val")],
+                vec![sym("attrs"), sym("noguard")]
+            ],
+            vec![
+                sym("fbip-slow"),
+                vec![vec![sym("v"), sym("val")], vec![sym("i"), sym("i64")], vec![sym("val_v"), sym("val")]],
+                vec![sym("val")],
+                None
+            ],
+            vec![
+                sym("fbip"),
+                vec![vec![sym("v"), sym("val")], vec![sym("idx"), sym("val")], vec![sym("val_v"), sym("val")]],
+                vec![sym("val")],
+                vec![sym("attrs"), sym("noguard")]
+            ],
+            vec![
+                sym("fbip-int"),
+                vec![vec![sym("v"), sym("val")], vec![sym("idx"), sym("val")], vec![sym("val_v"), sym("val")]],
+                vec![sym("val")],
+                vec![sym("attrs"), sym("noguard")]
+            ],
+            vec![
+                sym("ew-lanes"),
+                vec![
+                    vec![sym("dp"), sym("i64")],
+                    vec![sym("pa"), sym("i64")],
+                    vec![sym("pb"), sym("i64")],
+                    vec![sym("n"), sym("i64")],
+                    vec![sym("res"), sym("val")]
+                ],
+                vec![sym("val")],
+                vec![sym("attrs"), sym("noguard")]
+            ],
+            vec![
+                sym("add32-slow"),
+                vec![vec![sym("a"), sym("val")], vec![sym("b"), sym("val")]],
+                vec![sym("val")],
+                None
+            ],
+            vec![
+                sym("ew-fast-32"),
+                vec![vec![sym("a"), sym("val")], vec![sym("b"), sym("val")]],
+                vec![sym("val")],
+                vec![sym("attrs"), sym("noguard")]
+            ],
+            vec![
+                sym("ew-fast-64"),
+                vec![vec![sym("a"), sym("val")], vec![sym("b"), sym("val")]],
+                vec![sym("val")],
+                vec![sym("attrs"), sym("noguard")]
+            ],
+            vec![
+                sym("make32-slow"),
+                vec![vec![sym("n"), sym("i64")], vec![sym("init"), sym("val")]],
+                vec![sym("val")],
+                None
+            ],
+            vec![sym("sum-sb"), vec![vec![sym("v"), sym("val")]], vec![sym("val")], None],
+            vec![
+                sym("vec-sum-fast"),
+                vec![vec![sym("v"), sym("val")]],
+                vec![sym("val")],
+                vec![sym("attrs"), sym("noguard")]
+            ]
+        ],
+        HashMap::new()
+    )
+}
+
+/// Public indexed template map for lazy packed typed vector routine expansion (expected O(1) lookup).
+pub fn xa_air_rt_w1d_pvec_tmpls() -> Val {
+    xa_air_rt_w1n_index_tmpls(
+        xa_append_fast(xa_air_rt_w1d_pvec_tmpls_a(), xa_air_rt_w1d_pvec_tmpls_b()),
+        HashMap::new()
+    )
+}
+
+/// Public helper expanding a single packed typed vector template item on demand (expected O(1) map lookup).
+pub fn xa_air_rt_w1d_pvec_expand_one(it: Val, tmpls_m: Val) -> Val {
+    if al_eq(nth(3, it), sym("->")) {
+        it
+    } else {
+        let e = tmpls_m.get(nth(2, it));
+        if e.is_none() {
+            panic!("{}", "xa-air-rt-w1d-pvec-find: unknown template");
+        }
+        head(xa_air_rt_sub_rows(nth(2, e), nth(1, e), vec![cons(nth(1, it), tail(tail(tail(it))))], None))
+    }
+}
+
+/// Raw list of Group D packed vector parts 01..17.
+// local
+fn xa_air_rt_w1d_pvec_parts() -> Val {
+    vec![
+        xa_air_rt_w1d_pvec_p01(),
+        xa_air_rt_w1d_pvec_p02(),
+        xa_air_rt_w1d_pvec_p03(),
+        xa_air_rt_w1d_pvec_p04(),
+        xa_air_rt_w1d_pvec_p05(),
+        xa_air_rt_w1d_pvec_p06(),
+        xa_air_rt_w1d_pvec_p07(),
+        xa_air_rt_w1d_pvec_p08(),
+        xa_air_rt_w1d_pvec_p09(),
+        xa_air_rt_w1d_pvec_p10(),
+        xa_air_rt_w1d_pvec_p11(),
+        xa_air_rt_w1d_pvec_p12(),
+        xa_air_rt_w1d_pvec_p13(),
+        xa_air_rt_w1d_pvec_p14(),
+        xa_air_rt_w1d_pvec_p15(),
+        xa_air_rt_w1d_pvec_p16(),
+        xa_air_rt_w1d_pvec_p17()
+    ]
 }
 
 /// Returns Wave 1 Data packed typed vector routines (i64, f64, f32, i32, u8),
-/// FBIP in-place mutators, and chunked arithmetic/reduction/dot/axpy kernels.
+/// FBIP in-place mutators, and chunked arithmetic/reduction/dot/axpy kernels (eagerly expanded).
 pub fn xa_air_rt_w1d_pvec_routines() -> Val {
     cons(
         xa_air_rt_w1d_find_byte_raw_routine(),
-        xa_air_rt_w1d_pvec_expand(vec![
-            xa_air_rt_w1d_pvec_p01(),
-            xa_air_rt_w1d_pvec_p02(),
-            xa_air_rt_w1d_pvec_p03(),
-            xa_air_rt_w1d_pvec_p04(),
-            xa_air_rt_w1d_pvec_p05(),
-            xa_air_rt_w1d_pvec_p06(),
-            xa_air_rt_w1d_pvec_p07(),
-            xa_air_rt_w1d_pvec_p08(),
-            xa_air_rt_w1d_pvec_p09(),
-            xa_air_rt_w1d_pvec_p10(),
-            xa_air_rt_w1d_pvec_p11(),
-            xa_air_rt_w1d_pvec_p12(),
-            xa_air_rt_w1d_pvec_p13(),
-            xa_air_rt_w1d_pvec_p14(),
-            xa_air_rt_w1d_pvec_p15(),
-            xa_air_rt_w1d_pvec_p16(),
-            xa_air_rt_w1d_pvec_p17(),
-            xa_air_rt_w1d_simd_batch()
-        ], None, xa_append_fast(xa_air_rt_w1d_pvec_tmpls_a(), xa_air_rt_w1d_pvec_tmpls_b()), None)
+        xa_append_fast(
+            xa_air_rt_w1d_pvec_expand(xa_air_rt_w1d_pvec_parts(), None, xa_append_fast(xa_air_rt_w1d_pvec_tmpls_a(), xa_air_rt_w1d_pvec_tmpls_b()), None),
+            xa_air_rt_w1d_simd_batch_loop(xa_air_rt_w1d_simd_batch_specs(), None)
+        )
+    )
+}
+
+/// Lazy Wave 1 Data packed typed vector routines deferring template expansion and parse-lisp until reachable.
+pub fn xa_air_rt_w1d_pvec_routines_lazy() -> Val {
+    cons(
+        xa_air_rt_w1d_find_byte_raw_routine(),
+        xa_append_fast(
+            xa_air_rt_w1n_lazy_tmpl_parts(
+                xa_air_rt_w1d_pvec_parts(),
+                None,
+                sym("pvec"),
+                xa_air_rt_w1d_pvec_hdr_map(),
+                None
+            ),
+            xa_air_rt_w1d_simd_batch_lazy_loop(xa_air_rt_w1d_simd_batch_specs(), None)
+        )
     )
 }
 

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 23 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 27 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w1d_map_routines/0, xa_air_rt_w1d_map_routines_lazy/0]).
+-export([xa_air_rt_w1d_hamt_b_tmpls/0, xa_air_rt_w1d_hamt_b_expand_one/2, xa_air_rt_w1d_map_routines/0, xa_air_rt_w1d_map_routines_lazy/0]).
 
 %% Static quoted HAMT AIR routine template table expanded by xa-air-rt-w1d-hamt-expand.
 % local
@@ -5098,40 +5098,79 @@ xa_air_rt_w1d_map_tail_raw() ->
         ]
     ).
 
-%% Internal helper assembling HAMT map routines with caller-supplied hamt-a and tail (eager or lazy).
+%% Exact ABI header map `{tmpl-sym -> (params rets attrs)}` for HAMT-B lazy shells.
 % local
-xa_air_rt_w1d_map_routines_with(HamtARs, TailRs) ->
-    xa_air_rt_w1d_concat(
+xa_air_rt_w1d_hamt_b_hdr_map() ->
+    xa_air_rt_w1n_index_tmpls(
         [
-            HamtARs,
-            xa_air_rt_w1d_hamt_expand(
-                [
-                    xa_air_rt_w1d_hamt_p17(),
-                    xa_air_rt_w1d_hamt_p18(),
-                    xa_air_rt_w1d_hamt_p19(),
-                    xa_air_rt_w1d_hamt_p20(),
-                    xa_air_rt_w1d_hamt_p21(),
-                    xa_air_rt_w1d_hamt_p22()
-                ],
-                nil,
-                xa_air_rt_w1d_hamt_tmpls(),
-                nil
-            ),
-            TailRs
-        ]
+            [split, [[m, val], [k, val], [v, val], [h, i64], [sflag, i64]], [val], [attrs, noguard]],
+            [leaf, ['app-ev', [m, val], [k, val], [v, val], [h, i64], [sflag, i64]], [val], [attrs, noguard]],
+            [lvl2, [[m, val], [k, val], [v, val], [h, i64], [r_slot, i64]], [val], [attrs, noguard]],
+            [fbip, [[m, val], [k, val], [v, val], [h, i64], [r_slot, i64]], [val], [attrs, noguard]],
+            [mid, [[m, val], [k, val], [v, val], [slen, i64]], [val], [attrs, noguard]],
+            [upd, ['app-p3', [m, val], [k, val], [v, val]], [val], [attrs, noguard]]
+        ],
+        #{}
     ).
+
+%% Public indexed template map for lazy HAMT-B routine expansion (expected O(1) lookup).
+xa_air_rt_w1d_hamt_b_tmpls() ->
+    xa_air_rt_w1n_index_tmpls(xa_air_rt_w1d_hamt_tmpls(), #{}).
+
+%% Public helper expanding a single HAMT-B template item on demand (expected O(1) map lookup).
+xa_air_rt_w1d_hamt_b_expand_one(It, TmplsM) ->
+    case (al_nth(3, It) =:= '->') of
+        true -> It;
+        false ->
+            E = maps:get(al_nth(2, It), TmplsM, nil),
+            case (E =:= nil orelse E =:= []) of
+                true -> error("xa-air-rt-w1d-hamt-find: unknown template");
+                false -> nil
+            end,
+            al_car(xa_air_rt_sub_rows(
+    al_nth(2, E),
+    al_nth(1, E),
+    [al_cons(al_nth(1, It), al_cdr(al_cdr(al_cdr(It))))],
+    nil
+))
+    end.
+
+%% Raw HAMT-B template part list (parts 17..22).
+% local
+xa_air_rt_w1d_hamt_b_parts() ->
+    [
+        xa_air_rt_w1d_hamt_p17(),
+        xa_air_rt_w1d_hamt_p18(),
+        xa_air_rt_w1d_hamt_p19(),
+        xa_air_rt_w1d_hamt_p20(),
+        xa_air_rt_w1d_hamt_p21(),
+        xa_air_rt_w1d_hamt_p22()
+    ].
+
+%% Internal helper assembling HAMT map routines with caller-supplied hamt-a, mid, and tail (eager or lazy).
+% local
+xa_air_rt_w1d_map_routines_with(HamtARs, MidRs, TailRs) ->
+    xa_air_rt_w1d_concat([HamtARs, MidRs, TailRs]).
 
 %% Returns Wave 1 Data persistent 32-way HAMT map routines (eagerly expanded).
 xa_air_rt_w1d_map_routines() ->
     xa_air_rt_w1d_map_routines_with(
         xa_air_rt_w1d_hamt_a_routines(),
+        xa_air_rt_w1d_hamt_expand(xa_air_rt_w1d_hamt_b_parts(), nil, xa_air_rt_w1d_hamt_tmpls(), nil),
         xa_air_rt_w1n_expand_list(xa_air_rt_w1d_map_tail_raw(), nil, xa_air_rt_w1n_stmpl(), nil)
     ).
 
-%% Lazy HAMT map routines keeping compacted hamt-a and tail bodies unexpanded until reachable.
+%% Lazy HAMT map routines keeping hamt-a, hamt-b template parts, and tail bodies unexpanded until reachable.
 xa_air_rt_w1d_map_routines_lazy() ->
     xa_air_rt_w1d_map_routines_with(
         xa_air_rt_w1d_hamt_a_routines_lazy(),
+        xa_air_rt_w1n_lazy_tmpl_parts(
+            xa_air_rt_w1d_hamt_b_parts(),
+            nil,
+            'hamt-b',
+            xa_air_rt_w1d_hamt_b_hdr_map(),
+            nil
+        ),
         xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_map_tail_raw(), w2p, nil, nil)
     ).
 

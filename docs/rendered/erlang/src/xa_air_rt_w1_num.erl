@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 79 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 83 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w1n_ryu_bsp_list/0, xa_air_rt_w1n_ryu_binv_list/0, xa_air_rt_w1n_ryu_csp_list/0, xa_air_rt_w1n_ryu_cinv_list/0, xa_air_rt_w1n_p5_list_loop/3, xa_air_rt_w1n_ryu_hot/5, xa_air_rt_w1n_p5div_list/4, xa_air_rt_w1n_f64_pow10_list/0, xa_air_rt_w1n_pow10_u64_list/0, xa_air_rt_w1n_i100_strs_rev/2, xa_air_rt_w1n_data/0, xa_air_rt_w1n_parse_fixnum_fast_routine/0, xa_air_rt_w1n_scan_dec_exp_routine/0, xa_air_rt_w1n_swar8_binds/2, xa_air_rt_w1n_dlen8/1, xa_air_rt_w1n_put_d8/3, xa_air_rt_w1n_expand_list/4, xa_air_rt_w1n_lazy_list/4, xa_air_rt_w1n_expand_lazy_tag_cached/2, xa_air_rt_w1n_expand_lazy_tag/1, xa_air_rt_w1n_form_lazy_tag/1, xa_air_rt_w1n_expand_if_lazy_cached/2, xa_air_rt_w1n_expand_if_lazy/1, xa_air_rt_w1n_expand_lazy_body_cached/2, xa_air_rt_w1n_expand_lazy_body/1, xa_air_rt_w1n_expand_lazy_forms/2, xa_air_rt_w1n_ntbl/0, xa_air_rt_w1n_stmpl/0, xa_air_rt_w1n_routines/0, xa_air_rt_w1n_routines_lazy/0]).
+-export([xa_air_rt_w1n_ryu_bsp_list/0, xa_air_rt_w1n_ryu_binv_list/0, xa_air_rt_w1n_ryu_csp_list/0, xa_air_rt_w1n_ryu_cinv_list/0, xa_air_rt_w1n_p5_list_loop/3, xa_air_rt_w1n_ryu_hot/5, xa_air_rt_w1n_p5div_list/4, xa_air_rt_w1n_f64_pow10_list/0, xa_air_rt_w1n_pow10_u64_list/0, xa_air_rt_w1n_i100_strs_rev/2, xa_air_rt_w1n_data/0, xa_air_rt_w1n_parse_fixnum_fast_routine/0, xa_air_rt_w1n_scan_dec_exp_routine/0, xa_air_rt_w1n_swar8_binds/2, xa_air_rt_w1n_dlen8/1, xa_air_rt_w1n_put_d8/3, xa_air_rt_w1n_expand_list/4, xa_air_rt_w1n_lazy_list/4, xa_air_rt_w1n_index_tmpls/2, xa_air_rt_w1n_lazy_tmpl_parts/5, xa_air_rt_w1n_expand_lazy_tag_cached/2, xa_air_rt_w1n_expand_lazy_tag/1, xa_air_rt_w1n_form_lazy_tag/1, xa_air_rt_w1n_expand_if_lazy_cached/2, xa_air_rt_w1n_expand_if_lazy/1, xa_air_rt_w1n_expand_lazy_body_cached/2, xa_air_rt_w1n_expand_lazy_body/1, xa_air_rt_w1n_expand_lazy_forms/2, xa_air_rt_w1n_ntbl/0, xa_air_rt_w1n_stmpl/0, xa_air_rt_w1n_routines/0, xa_air_rt_w1n_routines_lazy/0]).
 
 %% Returns the Ryu compressed 128-bit positive power-of-5 base table (26 u64 words) for f64 formatting.
 xa_air_rt_w1n_ryu_bsp_list() ->
@@ -917,70 +917,164 @@ xa_air_rt_w1n_lazy_list(Rs, Kind, Ntbl, Acc) ->
     end,
     xa_air_rt_w1n_lazy_loop(Rs, Kind, Nvec, Acc).
 
-%% Expand a single (xa-lazy-rt kind it) marker with an immutable 5-tuple cache `(smap w1n-nv w1d-nv empty-nv w1f-tmpls)`.
-%% Returns `(expanded-form . updated-cache)`, building each table at most once on demand.
+%% Index an alist of `(key ...)` template entries into an expected O(1) symbol-keyed map.
+xa_air_rt_w1n_index_tmpls(Xs, M) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> M;
+        false -> xa_air_rt_w1n_index_tmpls(al_cdr(Xs), al_put(M, al_car(al_car(Xs)), al_car(Xs)))
+    end.
+
+%% Build a lazy routine shell preserving exact `params`, `rets`, and optional `(attrs ...)`.
+% local
+xa_air_rt_w1n_make_shell(Nm, Params, Rets, Attrs, Kind, It) ->
+    Tag = ['xa-lazy-rt', Kind, It],
+    case (Attrs =:= nil orelse Attrs =:= []) of
+        true -> [routine, Nm, Params, '->', Rets, Tag];
+        false -> [routine, Nm, Params, '->', Rets, Attrs, Tag]
+    end.
+
+%% Public helper wrapping template-based routine parts (hamt-a, hamt-b, pvec) as lazy AIR shells
+%% with exact `(params -> rets)` and `(attrs ...)` preserved from `hdr-m` (or from `it` when `hdr-m` is nil).
+xa_air_rt_w1n_lazy_tmpl_parts(Parts, Items, Kind, HdrM, Acc) ->
+    case (not (Items =:= nil orelse Items =:= [])) of
+        true -> It = al_car(Items),
+        R = case (al_nth(3, It) =:= '->') of
+            true ->
+                case (HdrM =:= nil orelse HdrM =:= []) of
+                    true ->
+                        R5 = al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(It))))),
+                        At = case ((is_list(R5) andalso R5 =/= []) andalso
+                            al_pairp(al_car(R5)) andalso
+                            (al_car(al_car(R5)) =:= attrs)) of
+                            true -> al_car(R5);
+                            false -> nil
+                        end,
+                        xa_air_rt_w1n_make_shell(al_nth(1, It), al_nth(2, It), al_nth(4, It), At, Kind, It);
+                    false -> It
+                end;
+            false ->
+                H = maps:get(al_nth(2, It), HdrM, nil),
+                _ = case (H =:= nil orelse H =:= []) of
+                    true -> error("xa-air-rt-w1n-lazy-tmpl-parts: unknown template");
+                    false -> nil
+                end,
+                P0 = al_nth(1, H),
+                Ps = case (P0 =:= arg0) of
+                    true -> al_nth(3, It);
+                    false -> case ((is_list(P0) andalso P0 =/= []) andalso (al_car(P0) =:= 'app-p3')) of
+                        true -> (al_cdr(P0) ++ [al_nth(3, It)]);
+                        false -> case ((is_list(P0) andalso P0 =/= []) andalso (al_car(P0) =:= 'app-ev')) of
+                            true -> (al_cdr(P0) ++ [[al_nth(3, It), val]]);
+                            false -> P0
+                        end
+                    end
+                end,
+                xa_air_rt_w1n_make_shell(al_nth(1, It), Ps, al_nth(2, H), al_nth(3, H), Kind, It)
+        end,
+        xa_air_rt_w1n_lazy_tmpl_parts(Parts, al_cdr(Items), Kind, HdrM, al_cons(R, Acc));
+        false -> case (Parts =:= nil orelse Parts =:= []) of
+            true -> lists:reverse(Acc);
+            false -> xa_air_rt_w1n_lazy_tmpl_parts(al_cdr(Parts), al_car(Parts), Kind, HdrM, Acc)
+        end
+    end.
+
+%% Expand a single `(xa-lazy-rt kind it)` for `$x*` / `ffi` kinds with expected O(1) map cache (zero hit pair allocs).
+% local
+xa_air_rt_w1n_expand_x_cached(Kind, It, Cm) ->
+    S0 = maps:get("smap", Cm, nil),
+    Smap1 = case (S0 =:= nil orelse S0 =:= []) of
+        true -> xa_air_rt_w1n_make_smap(xa_air_rt_w1n_stmpl());
+        false -> S0
+    end,
+    Cm1 = case (S0 =:= nil orelse S0 =:= []) of
+        true -> al_put(Cm, "smap", Smap1);
+        false -> Cm
+    end,
+    Src = case (Kind =:= ffi) of
+        true -> xa_air_rt_pal_ffi_expand(It);
+        false -> It
+    end,
+    case (Kind =:= w1n) of
+        true -> V0 = maps:get("w1n", Cm1, nil),
+        case (V0 =:= nil orelse V0 =:= []) of
+            true ->
+                V1 = xa_air_rt_w1n_fill_nmap(xa_air_rt_w1n_ntbl(), #{}),
+                al_cons(xa_air_rt_w1n_expand_one(Src, V1, Smap1), al_put(Cm1, "w1n", V1));
+            false -> al_cons(xa_air_rt_w1n_expand_one(Src, V0, Smap1), Cm1)
+        end;
+        false -> case (Kind =:= w1d) of
+            true -> V0_1 = maps:get("w1d", Cm1, nil),
+            case (V0_1 =:= nil orelse V0_1 =:= []) of
+                true ->
+                    V1_1 = xa_air_rt_w1n_fill_nmap(xa_air_rt_w1d_bytes_ntbl(), #{}),
+                    al_cons(xa_air_rt_w1n_expand_one(Src, V1_1, Smap1), al_put(Cm1, "w1d", V1_1));
+                false -> al_cons(xa_air_rt_w1n_expand_one(Src, V0_1, Smap1), Cm1)
+            end;
+            false -> case ((Kind =:= w2p) orelse (Kind =:= ffi)) of
+                true -> V0_2 = maps:get("emp", Cm1, nil),
+                case (V0_2 =:= nil orelse V0_2 =:= []) of
+                    true ->
+                        V1_2 = #{},
+                        al_cons(xa_air_rt_w1n_expand_one(Src, V1_2, Smap1), al_put(Cm1, "emp", V1_2));
+                    false -> al_cons(xa_air_rt_w1n_expand_one(Src, V0_2, Smap1), Cm1)
+                end;
+                false -> error("xa-air-rt-w1n: unknown lazy routine kind")
+            end
+        end
+    end.
+
+%% Expand a single (xa-lazy-rt kind it) marker with an immutable map cache.
+%% Returns `(expanded-form . updated-cache)`, indexing each lookup table at most once (zero throwaway pairs on hits).
 xa_air_rt_w1n_expand_lazy_tag_cached(Ltag, Cache) ->
     Kind = al_car(al_cdr(Ltag)),
     It = al_car(al_cdr(al_cdr(Ltag))),
-    Smap0 = case (Cache =:= nil orelse Cache =:= []) of
-        true -> nil;
-        false -> al_car(Cache)
-    end,
-    W1n0 = case (Cache =:= nil orelse Cache =:= []) of
-        true -> nil;
-        false -> al_car(al_cdr(Cache))
-    end,
-    W1d0 = case (Cache =:= nil orelse Cache =:= []) of
-        true -> nil;
-        false -> al_car(al_cdr(al_cdr(Cache)))
-    end,
-    Emp0 = case (Cache =:= nil orelse Cache =:= []) of
-        true -> nil;
-        false -> al_car(al_cdr(al_cdr(al_cdr(Cache))))
-    end,
-    W1f0 = case (Cache =:= nil orelse Cache =:= []) of
-        true -> nil;
-        false -> al_car(al_cdr(al_cdr(al_cdr(al_cdr(Cache)))))
+    Cm = case (Cache =:= nil orelse Cache =:= []) of
+        true -> #{};
+        false -> Cache
     end,
     case (Kind =:= w1f) of
-        true ->
-            W1f1 = case (W1f0 =:= nil orelse W1f0 =:= []) of
-                true -> xa_air_rt_w1f_tmpls();
-                false -> W1f0
-            end,
-            [xa_air_rt_w1f_expand_one(It, W1f1) | [Smap0, W1n0, W1d0, Emp0, W1f1]];
-        false ->
-            Smap1 = case (Smap0 =:= nil orelse Smap0 =:= []) of
-                true -> xa_air_rt_w1n_make_smap(xa_air_rt_w1n_stmpl());
-                false -> Smap0
-            end,
-            W1n1 = case ((Kind =:= w1n) andalso (W1n0 =:= nil orelse W1n0 =:= [])) of
-                true -> xa_air_rt_w1n_fill_nmap(xa_air_rt_w1n_ntbl(), #{});
-                false -> W1n0
-            end,
-            W1d1 = case ((Kind =:= w1d) andalso (W1d0 =:= nil orelse W1d0 =:= [])) of
-                true -> xa_air_rt_w1n_fill_nmap(xa_air_rt_w1d_bytes_ntbl(), #{});
-                false -> W1d0
-            end,
-            Emp1 = case (((Kind =:= w2p) orelse (Kind =:= ffi)) andalso (Emp0 =:= nil orelse Emp0 =:= [])) of
-                true -> #{};
-                false -> Emp0
-            end,
-            Nvec = case (Kind =:= w1n) of
-                true -> W1n1;
-                false -> case (Kind =:= w1d) of
-                    true -> W1d1;
-                    false -> case ((Kind =:= w2p) orelse (Kind =:= ffi)) of
-                        true -> Emp1;
-                        false -> error("xa-air-rt-w1n: unknown lazy routine kind")
+        true -> V0 = maps:get("w1f", Cm, nil),
+        case (V0 =:= nil orelse V0 =:= []) of
+            true ->
+                V1 = xa_air_rt_w1f_tmpls(),
+                al_cons(xa_air_rt_w1f_expand_one(It, V1), al_put(Cm, "w1f", V1));
+            false -> al_cons(xa_air_rt_w1f_expand_one(It, V0), Cm)
+        end;
+        false -> case ((Kind =:= 'hamt-a') orelse (Kind =:= 'hamt-a3')) of
+            true -> V0_1 = maps:get("hamt-a", Cm, nil),
+            P3 = (Kind =:= 'hamt-a3'),
+            case (V0_1 =:= nil orelse V0_1 =:= []) of
+                true ->
+                    V1_1 = xa_air_rt_w1d_hamt_a_tmpls_ctx(),
+                    al_cons(xa_air_rt_w1d_hamt_a_expand_one(It, V1_1, P3), al_put(Cm, "hamt-a", V1_1));
+                false -> al_cons(xa_air_rt_w1d_hamt_a_expand_one(It, V0_1, P3), Cm)
+            end;
+            false -> case (Kind =:= 'hamt-b') of
+                true -> V0_2 = maps:get("hamt-b", Cm, nil),
+                case (V0_2 =:= nil orelse V0_2 =:= []) of
+                    true ->
+                        V1_2 = xa_air_rt_w1d_hamt_b_tmpls(),
+                        al_cons(xa_air_rt_w1d_hamt_b_expand_one(It, V1_2), al_put(Cm, "hamt-b", V1_2));
+                    false -> al_cons(xa_air_rt_w1d_hamt_b_expand_one(It, V0_2), Cm)
+                end;
+                false -> case (Kind =:= pvec) of
+                    true -> V0_3 = maps:get("pvec", Cm, nil),
+                    case (V0_3 =:= nil orelse V0_3 =:= []) of
+                        true ->
+                            V1_3 = xa_air_rt_w1d_pvec_tmpls(),
+                            al_cons(xa_air_rt_w1d_pvec_expand_one(It, V1_3), al_put(Cm, "pvec", V1_3));
+                        false -> al_cons(xa_air_rt_w1d_pvec_expand_one(It, V0_3), Cm)
+                    end;
+                    false -> case (Kind =:= 'parse-one') of
+                        true -> al_cons(al_car(xa_std_parse_lisp(It)), Cm);
+                        false -> case (Kind =:= 'x64-ew') of
+                            true -> al_cons(xa_air_rt_w1d_x64_ew_expand_one(It), Cm);
+                            false -> xa_air_rt_w1n_expand_x_cached(Kind, It, Cm)
+                        end
                     end
                 end
-            end,
-            Src = case (Kind =:= ffi) of
-                true -> xa_air_rt_pal_ffi_expand(It);
-                false -> It
-            end,
-            [xa_air_rt_w1n_expand_one(Src, Nvec, Smap1) | [Smap1, W1n1, W1d1, Emp1, W1f0]]
+            end
+        end
     end.
 
 %% Expand a single (xa-lazy-rt kind it) marker into its full AIR routine form.
@@ -5903,6 +5997,13 @@ al_put({al_vec, L}, I, V) ->
     K = case I < 0 of true -> Len + I; false -> I end,
     {Prefix, [_ | Suffix]} = lists:split(K, L),
     {al_vec, Prefix ++ [V | Suffix]}.
+
+al_nth(I, L) when is_list(L), I >= 0 ->
+    case I < length(L) of
+        true -> lists:nth(I + 1, L);
+        false -> nil
+    end;
+al_nth(_, _) -> nil.
 
 al_cons(H, nil) -> [H];
 al_cons(H, T) -> [H | T].

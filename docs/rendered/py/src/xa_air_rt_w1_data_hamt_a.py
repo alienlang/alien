@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 28 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 31 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -6656,13 +6656,128 @@ def xa_air_rt_w1d_hamt_a_with(p01, p16):
         ]
     )
 
+# Exact ABI header map `{tmpl-sym -> (params-or-arg0 rets attrs)}` for HAMT-A lazy shells.
+# local
+def xa_air_rt_w1d_hamt_a_hdr_map():
+    return xa_air_rt_w1n_index_tmpls(
+        [
+            [sym("alloc-s"), sym("arg0"), [sym("val")], [sym("attrs"), sym("noguard")]],
+            [sym("alloc-f"), sym("arg0"), [sym("val")], [sym("attrs"), sym("noguard")]],
+            [sym("str-leaf"), sym("arg0"), [sym("val")], [sym("attrs"), sym("noguard")]],
+            [
+                sym("map-str"),
+                [[sym("root"), sym("val")], [sym("k"), sym("val")]],
+                [sym("val")],
+                [sym("attrs"), sym("noguard")]
+            ],
+            [
+                sym("map-str-sub"),
+                [[sym("node"), sym("val")], [sym("k"), sym("val")], [sym("h0"), sym("i64")]],
+                [sym("val")],
+                [sym("attrs"), sym("noguard")]
+            ],
+            [sym("no-nan"), [[sym("hn"), sym("val")]], [sym("i64")], [sym("attrs"), sym("noguard")]],
+            [sym("no-nan-sb"), [[sym("hn"), sym("val")]], [sym("i64")], [sym("attrs"), sym("noguard")]],
+            [
+                sym("hnode-eq"),
+                [
+                    [sym("hn1"), sym("val")],
+                    [sym("hn2"), sym("val")],
+                    [sym("rem"), sym("i64")],
+                    [sym("slim"), sym("i64")]
+                ],
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")]
+            ],
+            [
+                sym("hnode-eq-sb"),
+                [
+                    [sym("hn1"), sym("val")],
+                    [sym("hn2"), sym("val")],
+                    [sym("rem"), sym("i64")],
+                    [sym("slim"), sym("i64")]
+                ],
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")]
+            ],
+            [
+                sym("map-raw"),
+                [[sym("m"), sym("val")], [sym("k"), sym("val")]],
+                [sym("val")],
+                [sym("attrs"), sym("noguard")]
+            ],
+            [
+                sym("map-chk"),
+                [[sym("m"), sym("val")], [sym("k"), sym("val")]],
+                [sym("val")],
+                [sym("attrs"), sym("noguard")]
+            ],
+            [
+                sym("map-sym"),
+                [[sym("m"), sym("val")], [sym("k"), sym("val")]],
+                [sym("val")],
+                [sym("attrs"), sym("noguard")]
+            ],
+            [
+                sym("map-id-sub"),
+                [[sym("node"), sym("val")], [sym("k"), sym("val")], [sym("h0"), sym("i64")]],
+                [sym("val")],
+                [sym("attrs"), sym("noguard")]
+            ]
+        ],
+        {}
+    )
+
+# Public helper building the HAMT-A indexed template context `(list tmpls-map fk fv)` on demand.
+def xa_air_rt_w1d_hamt_a_tmpls_ctx():
+    fg = xa_air_rt_w1d_hamt_a_frags()
+    fk = head(fg)
+    fv = [tail(fg)]
+    t0 = xa_air_rt_w1d_concat([xa_air_rt_w1d_hamt_a_tmpls_1(), xa_air_rt_w1d_hamt_a_tmpls_2()])
+    t1 = head(xa_air_rt_sub_rows(t0, fk, fv, None))
+    tmpls = head(xa_air_rt_sub_rows(t1, fk, fv, None))
+    return [xa_air_rt_w1n_index_tmpls(tmpls, {}), fk, fv]
+
+# Public helper expanding a single HAMT-A routine item (expected O(1) template map lookup).
+def xa_air_rt_w1d_hamt_a_expand_one(it, ctx, is_p03):
+    it1 = (head(xa_air_rt_sub_rows(it, nth(1, ctx), nth(2, ctx), None)) if al_truthy(is_p03) else it)
+    if al_eq(nth(3, it1), sym("->")):
+        return it1
+    else:
+        e = (nth(0, ctx)).get(nth(2, it1))
+        if (e is None):
+            raise RuntimeError("xa-air-rt-w1d-hamt-a-find: unknown template")
+        return head(xa_air_rt_sub_rows(nth(2, e), nth(1, e), [cons(nth(1, it1), tail(tail(tail(it1))))], None))
+
 # Returns the first half of the Group B persistent HAMT map routine bundle (eagerly expanded).
 def xa_air_rt_w1d_hamt_a_routines():
     return xa_air_rt_w1d_hamt_a_with(xa_air_rt_w1n_expand_list(xa_air_rt_w1d_hamt_part_01(), None, xa_air_rt_w1n_stmpl(), None), xa_air_rt_w1n_expand_list(xa_air_rt_w1d_hamt_part_16(), None, xa_air_rt_w1n_stmpl(), None))
 
-# Lazy first half of the Group B persistent HAMT map routine bundle keeping part-01 and part-16 compact until reachable.
+# Lazy first half of the Group B persistent HAMT map routine bundle keeping all compacted and templated parts lazy.
 def xa_air_rt_w1d_hamt_a_routines_lazy():
-    return xa_air_rt_w1d_hamt_a_with(xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_hamt_part_01(), sym("w2p"), None, None), xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_hamt_part_16(), sym("w2p"), None, None))
+    hm = xa_air_rt_w1d_hamt_a_hdr_map()
+    return xa_air_rt_w1d_concat(
+        [
+            xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_hamt_part_01(), sym("w2p"), None, None),
+            [xa_air_rt_w1d_hash_d_form(), xa_air_rt_w1d_hash_d_pack_form()],
+            xa_air_rt_w1n_lazy_tmpl_parts([xa_air_rt_w1d_hamt_part_02()], None, sym("hamt-a"), hm, None),
+            xa_air_rt_w1n_lazy_tmpl_parts([xa_air_rt_w1d_hamt_part_03()], None, sym("hamt-a3"), None, None),
+            xa_air_rt_w1n_lazy_tmpl_parts(
+                [
+                    xa_air_rt_w1d_hamt_part_05(),
+                    xa_air_rt_w1d_hamt_part_06(),
+                    xa_air_rt_w1d_hamt_part_08(),
+                    xa_air_rt_w1d_hamt_part_11(),
+                    xa_air_rt_w1d_hamt_part_12()
+                ],
+                None,
+                sym("hamt-a"),
+                hm,
+                None
+            ),
+            xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_hamt_part_16(), sym("w2p"), None, None)
+        ]
+    )
 
 # Pure 4-arg `(ext-bytes-f32-beam-search q eb meta s)` copying & FBIP in-place builtin entrypoints.
 def xa_air_rt_w1d_ext_bytes_f32_beam_api():
