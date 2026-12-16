@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 224 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 226 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -802,6 +802,25 @@ def xa_sb_has_p(s, sb):
 # Record a label's address/entry in the assembler label map, lazily creating the map if nil.
 def xa_lbl_put(lbl, v, ltbl):
     return map_put(({} if (ltbl is None) else ltbl), lbl, v)
+
+# Insert `lbl -> v` into map `ltbl`, failing closed on duplicate label definitions instead of silently overwriting.
+def xa_lbl_put_strict(lbl, v, ltbl):
+    if ((not (ltbl is None)) and (lbl in ltbl)):
+        raise RuntimeError(("xa-asm: duplicate label definition: " + str(lbl)))
+    else:
+        return map_put(({} if (ltbl is None) else ltbl), lbl, v)
+
+# Insert local numeric label `lbl -> v` into a map (`usemap`) or short alist (`<=8` labels), rejecting duplicates.
+def xa_lbl_local_put_strict(lbl, v, usemap, ltbl):
+    if al_truthy(usemap):
+        if (lbl in ltbl):
+            raise RuntimeError(("xa-asm: duplicate label definition: " + str(lbl)))
+        else:
+            return map_put(ltbl, lbl, v)
+    elif (not (assoc(lbl, ltbl) is None)):
+        raise RuntimeError(("xa-asm: duplicate label definition: " + str(lbl)))
+    else:
+        return cons(cons(lbl, v), ltbl)
 
 # Map x86-64 GPR number 0..15 to its 64-bit Intel/GAS register name (rax..r15).
 def xa_reg_name(r: int) -> str:

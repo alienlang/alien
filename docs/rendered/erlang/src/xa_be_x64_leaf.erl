@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 232 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 233 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_leaf_int_fty_p/1, xa_be_x64_leaf_fix_regs/3, xa_be_x64_leaf_in_p/2, xa_be_x64_leaf_air_op_ok_p/1, xa_be_x64_leaf_add_defs/2, xa_be_x64_leaf_names/2, xa_be_x64_leaf_inst_rule/4, xa_be_x64_leaf_air_insts/5, xa_be_x64_leaf_bref_p/1, xa_be_x64_leaf_air_blks/5, xa_be_x64_leaf_zip_srcs/3, xa_be_x64_leaf_edge_srcs/3, xa_be_x64_leaf_bparam_rules/3, xa_be_x64_leaf_param_rules/3, xa_be_x64_leaf_fix_opnd_p/2, xa_be_x64_leaf_all_fix_p/2, xa_be_x64_leaf_fm_init/2, xa_be_x64_leaf_fm_sweep/3, xa_be_x64_leaf_fm_fix/3, xa_be_x64_leaf_all_val_p/1, xa_be_x64_leaf_air_ok_p/3, xa_be_x64_leaf_reg_ok_p_win/2, xa_be_x64_leaf_reg_ok_p/1, xa_be_x64_leaf_xmm_ok_p/2, xa_be_x64_leaf_mins_ok_p_opts/3, xa_be_x64_leaf_flags_use_p/1, xa_be_x64_leaf_all_flags/0, xa_be_x64_leaf_flags_def/1, xa_be_x64_leaf_minus/3, xa_be_x64_leaf_label_tails/2, xa_be_x64_leaf_flags_dead_p/4, xa_be_x64_leaf_reads_reg_p/2, xa_be_x64_leaf_stack_chk_p/1, xa_be_x64_leaf_tag_chk_p/2, xa_be_x64_leaf_drop_reg/3, xa_be_x64_leaf_strip_head/5, xa_be_x64_leaf_strip_dbg/2, xa_be_x64_leaf_strip_gs224/2, xa_be_x64_leaf_label_map/5, xa_be_x64_leaf_refs_p/2, xa_be_x64_leaf_split/4, xa_be_x64_leaf_blk_map/2, xa_be_x64_leaf_next_map/2, xa_be_x64_leaf_blk_succs/3, xa_be_x64_leaf_reach/5, xa_be_x64_leaf_ret_conv/1, xa_be_x64_leaf_emit_insts/6, xa_be_x64_leaf_emit_blks/6, xa_be_x64_leaf_ends_p/1, xa_be_x64_leaf_clone_ir_opts/7, xa_be_x64_leaf_target_p/1, xa_be_x64_leaf_first_lbl/1, xa_be_x64_leaf_index/3, xa_be_x64_emit_export_c_tramps_loop_opt/7, xa_be_x64_emit_export_c_tramps_loop_opt2/9, xa_be_x64_emit_export_c_tramps_td_data_opt/9, xa_be_x64_emit_export_c_tramps_td_data/8, xa_be_x64_emit_export_c_tramps_td/7, xa_be_x64_win64_life_wrap0/2, xa_be_x64_emit_lib_lifecycle_wrappers_td_opt/3, xa_be_x64_emit_lib_lifecycle_wrappers_td/2, xa_be_x64_emit_x64_c_main_td/3, xa_be_x64_resolve_cb_lbl/2, xa_be_x64_cb_norm_params/2, xa_be_x64_emit_callback_tramps_loop/4, xa_be_x64_emit_callback_tramps/3, xa_be_x64_v_binop_opc_16/2, xa_be_x64_v_fast_sqrt/7, xa_be_x64_emit_v_sqrt_mem/7, xa_be_x64_v_mem_form/6, xa_be_x64_v_mem_addr/7, xa_be_x64_ra_op_gpr/3, xa_be_x64_ra_op_xmm/3, xa_be_x64_wide_inst_bad_p/4, xa_be_x64_wide_bcast_bad_p/4, xa_be_x64_wide_mem_bad_p/4, xa_be_x64_wide_unlowered_p/3, xa_be_x64_wide_spill_loop/4, xa_be_x64_wide_unlowered_blks/6, xa_be_x64_wide_unlowered_insts/5, xa_be_x64_v_kind/2, xa_be_x64_v_ext_disp/1, xa_be_x64_v_mem_emit/5, xa_be_x64_v_addr/7, xa_be_x64_v_fast_i32_mul/5, xa_be_x64_v_fast_i32_minmax/6, xa_be_x64_v_fast_broadcast_16/7, xa_be_x64_simd_int_minmax/3, xa_be_x64_simd_flt_lane_opc/2, xa_be_x64_simd_flt_lane_binop/7, xa_be_x64_vsib_fold_fn/1, xa_be_x64_vsf_blks/7, xa_be_x64_vsf_cand/2, xa_be_x64_vsf_off_var/1, xa_be_x64_vsf_pick/7, xa_be_x64_vsf_keep/5, xa_be_x64_vsf_insts/5, xa_be_x64_tier2_max_insts/5, xa_be_x64_tier2_max_blks/5, xa_be_x64_tier2_out_bytes_tgt/2, xa_be_x64_tier2_out_bytes/1, xa_be_x64_ir_has_tier2_in_p/1, xa_be_x64_tier2_in_p_tgt/2, xa_be_x64_tier2_in_p/1, xa_be_x64_entry_split_v2/11, xa_be_x64_load_tier2_params/3, xa_be_x64_emit_entry_params_v2/8, xa_be_x64_split_call_args_lay/11, xa_be_x64_store_tier2_args/6, xa_be_x64_emit_abi_args_setup/11, xa_be_x64_emit_recv_raw_mv/5, xa_be_x64_lower_abi_call/10, xa_be_x64_raw_mv_fp_limit/1, xa_be_x64_mir_dump_root/0, xa_be_x64_t2_join/2, xa_be_x64_t2_fmt_layout/4, xa_be_x64_t2_scan_entry/5, xa_be_x64_t2_scan_calls/4, xa_be_t2_in_vid_map/4, xa_be_t2_op_vid/1, xa_be_t2_call_vid_map/4, xa_be_t2_collect_air_calls/5, xa_be_t2_collect_air_calls_i/5, xa_be_x64_t2_fmt_entry_rows/3, xa_be_x64_t2_fmt_call_slots/3, xa_be_x64_t2_fmt_calls/3, xa_be_t2_fmt_section/5, xa_be_t2_str_list/2, xa_be_x64_t2_collect_ro_lbls/2, xa_be_x64_t2_rodata_scan/4, xa_be_x64_t2_fmt_rodata/2, xa_be_x64_tier2_dump_ev_tgt_data/4, xa_be_x64_tier2_dump_ev_data/3, xa_be_x64_lower_isa/8, xa_md_bytes_loop/2, xa_md_rex/2, xa_md_modrm/2, xa_x64_media_leaf_ir/1, xa_x64_compile_media_leaf/2, xa_be_x64_sha1_hw_ir/3, xa_be_x64_fpx_preconds/1, xa_be_x64_fpx_user_table/0, xa_be_x64_legalize_fpx/3, xa_be_x64_lower_fma_op/4, xa_be_x64_fpx_require/2, xa_be_x64_sdot_temp/1, xa_be_x64_emit_vsdot/8, xa_be_x64_mir_dump_rt_air/1]).
+-export([xa_be_x64_leaf_int_fty_p/1, xa_be_x64_leaf_fix_regs/3, xa_be_x64_leaf_in_p/2, xa_be_x64_leaf_air_op_ok_p/1, xa_be_x64_leaf_add_defs/2, xa_be_x64_leaf_names/2, xa_be_x64_leaf_inst_rule/4, xa_be_x64_leaf_air_insts/5, xa_be_x64_leaf_bref_p/1, xa_be_x64_leaf_air_blks/5, xa_be_x64_leaf_zip_srcs/3, xa_be_x64_leaf_edge_srcs/3, xa_be_x64_leaf_bparam_rules/3, xa_be_x64_leaf_param_rules/3, xa_be_x64_leaf_fix_opnd_p/2, xa_be_x64_leaf_all_fix_p/2, xa_be_x64_leaf_fm_init/2, xa_be_x64_leaf_fm_sweep/3, xa_be_x64_leaf_fm_fix/3, xa_be_x64_leaf_all_val_p/1, xa_be_x64_leaf_air_ok_p/3, xa_be_x64_leaf_reg_ok_p_win/2, xa_be_x64_leaf_reg_ok_p/1, xa_be_x64_leaf_xmm_ok_p/2, xa_be_x64_leaf_mins_ok_p_opts/3, xa_be_x64_leaf_flags_use_p/1, xa_be_x64_leaf_all_flags/0, xa_be_x64_leaf_flags_def/1, xa_be_x64_leaf_minus/3, xa_be_x64_leaf_label_tails/2, xa_be_x64_leaf_flags_dead_p/4, xa_be_x64_leaf_reads_reg_p/2, xa_be_x64_leaf_stack_chk_p/1, xa_be_x64_leaf_tag_chk_p/2, xa_be_x64_leaf_drop_reg/3, xa_be_x64_leaf_strip_head/5, xa_be_x64_leaf_strip_dbg/2, xa_be_x64_leaf_strip_gs224/2, xa_be_x64_leaf_label_map/5, xa_be_x64_leaf_refs_p/2, xa_be_x64_leaf_split/4, xa_be_x64_leaf_blk_map/2, xa_be_x64_leaf_next_map/2, xa_be_x64_leaf_blk_succs/3, xa_be_x64_leaf_reach/5, xa_be_x64_leaf_ret_conv/1, xa_be_x64_leaf_emit_insts/6, xa_be_x64_leaf_emit_blks/6, xa_be_x64_leaf_ends_p/1, xa_be_x64_leaf_clone_ir_opts/7, xa_be_x64_leaf_target_p/1, xa_be_x64_leaf_first_lbl/1, xa_be_x64_leaf_index/3, xa_be_x64_emit_export_c_tramps_loop_opt/7, xa_be_x64_emit_export_c_tramps_loop_opt2/9, xa_be_x64_emit_export_c_tramps_td_data_opt/9, xa_be_x64_emit_export_c_tramps_td_data/8, xa_be_x64_emit_export_c_tramps_td/7, xa_be_x64_win64_life_wrap0/2, xa_be_x64_emit_lib_lifecycle_wrappers_td_opt/3, xa_be_x64_emit_lib_lifecycle_wrappers_td/2, xa_be_x64_emit_x64_c_main_td/3, xa_be_x64_resolve_cb_lbl/2, xa_be_x64_cb_norm_params/2, xa_be_x64_emit_callback_tramps_loop/4, xa_be_x64_emit_callback_tramps/3, xa_be_x64_v_binop_opc_16/2, xa_be_x64_v_fast_sqrt/7, xa_be_x64_emit_v_sqrt_mem/7, xa_be_x64_v_mem_form/6, xa_be_x64_v_mem_addr/7, xa_be_x64_ra_op_gpr/3, xa_be_x64_ra_op_xmm/3, xa_be_x64_wide_inst_bad_p/4, xa_be_x64_wide_bcast_bad_p/4, xa_be_x64_wide_mem_bad_p/4, xa_be_x64_wide_unlowered_p/3, xa_be_x64_wide_spill_loop/4, xa_be_x64_wide_unlowered_blks/6, xa_be_x64_wide_unlowered_insts/5, xa_be_x64_v_kind/2, xa_be_x64_v_ext_disp/1, xa_be_x64_v_mem_emit/5, xa_be_x64_v_addr/7, xa_be_x64_v_fast_i32_mul/5, xa_be_x64_v_fast_i32_minmax/6, xa_be_x64_v_fast_broadcast_16/7, xa_be_x64_simd_int_minmax/3, xa_be_x64_simd_flt_lane_opc/2, xa_be_x64_simd_flt_lane_binop/7, xa_be_x64_vsib_fold_fn/1, xa_be_x64_vsf_blks/7, xa_be_x64_vsf_cand/2, xa_be_x64_vsf_off_var/1, xa_be_x64_vsf_pick/7, xa_be_x64_vsf_keep/5, xa_be_x64_vsf_insts/5, xa_be_x64_tier2_max_insts/5, xa_be_x64_tier2_max_blks/5, xa_be_x64_tier2_out_bytes_tgt/2, xa_be_x64_tier2_out_bytes/1, xa_be_x64_ir_has_tier2_in_p/1, xa_be_x64_tier2_in_p_tgt/2, xa_be_x64_tier2_in_p/1, xa_be_x64_entry_split_v2/11, xa_be_x64_load_tier2_params/3, xa_be_x64_emit_entry_params_v2/8, xa_be_x64_split_call_args_lay/11, xa_be_x64_store_tier2_args/6, xa_be_x64_emit_abi_args_setup/11, xa_be_x64_emit_recv_raw_mv/5, xa_be_x64_lower_abi_call/10, xa_be_x64_raw_mv_fp_limit/1, xa_be_x64_mir_dump_root/0, xa_be_x64_t2_join/2, xa_be_x64_t2_fmt_layout/4, xa_be_x64_t2_scan_entry/5, xa_be_x64_t2_scan_calls/4, xa_be_t2_in_vid_map/4, xa_be_t2_op_vid/1, xa_be_t2_call_vid_map/4, xa_be_t2_collect_air_calls/5, xa_be_t2_collect_air_calls_i/5, xa_be_x64_t2_fmt_entry_rows/3, xa_be_x64_t2_fmt_call_slots/3, xa_be_x64_t2_fmt_calls/3, xa_be_t2_fmt_section/5, xa_be_t2_str_list/2, xa_be_x64_t2_collect_ro_lbls/2, xa_be_x64_t2_rodata_scan/4, xa_be_x64_t2_fmt_rodata/2, xa_be_x64_tier2_dump_ev_tgt_data/4, xa_be_x64_tier2_dump_ev_data/3, xa_be_x64_lower_isa/8, xa_md_bytes_loop/2, xa_md_rex/2, xa_md_modrm/2, xa_x64_media_leaf_ir/1, xa_md_rebase_lbls/6, xa_x64_compile_media_leaf/2, xa_be_x64_sha1_hw_ir/3, xa_be_x64_fpx_preconds/1, xa_be_x64_fpx_user_table/0, xa_be_x64_legalize_fpx/3, xa_be_x64_lower_fma_op/4, xa_be_x64_fpx_require/2, xa_be_x64_sdot_temp/1, xa_be_x64_emit_vsdot/8, xa_be_x64_mir_dump_rt_air/1]).
 
 %% Report whether an FFI scalar type is one the leaf entry tags in place: i64/int and u64/c-ptr after a 61-bit range
 %% check, i32/u32 always.
@@ -5270,34 +5270,57 @@ xa_x64_media_leaf_ir(Fname) ->
         end
     end.
 
-%% Shift every numeric local label (0=label, 5=jcc, 7=jmp) in a media leaf IR by `base` so labels stay unique across chunks.
+%% Validate numeric local label `n` lies inside `[0, lim)` for `x64-hw-leaf` `fname` and shift by `base`.
 % local
-xa_md_rebase_lbls(Ir, Base, Acc) ->
+xa_md_rebase_num(N, Base, Lim, Fname) ->
+    case ((N < 0) orelse (N >= Lim)) of
+        true -> error(("xa-x64-compile-media-leaf: label " ++ (al_str(N) ++ (" out of reserved range in " ++ Fname))));
+        false -> al_wrap((Base + N))
+    end.
+
+%% Shift every numeric local label (0=label, 5=jcc, 6=jcc-s, 7=jmp, 8=jmp-s, 9=call) in a media leaf IR by `base`,
+%% rejecting out-of-range numeric labels (`[0, lim)`) and duplicate label definitions inside the leaf.
+xa_md_rebase_lbls(Ir, Base, Lim, Fname, Seen, Acc) ->
     case (Ir =:= nil orelse Ir =:= []) of
         true -> lists:reverse(Acc);
         false ->
             Ins = al_car(Ir),
             Op = al_car(Ins),
-            Ni = case (((Op =:= 0) orelse (Op =:= 7)) andalso is_number(al_nth(1, Ins))) of
-                true -> [Op, al_wrap((Base + al_nth(1, Ins)))];
-                false -> case ((Op =:= 5) andalso is_number(al_nth(2, Ins))) of
-                    true -> [Op, al_nth(1, Ins), al_wrap((Base + al_nth(2, Ins)))];
+            Seen1 = case (Op =:= 0) of
+                true ->
+                    Lbl = al_nth(1, Ins),
+                    case ((not (Seen =:= nil orelse Seen =:= [])) andalso maps:is_key(Lbl, Seen)) of
+                        true -> error(("xa-x64-compile-media-leaf: duplicate label " ++ (al_str(Lbl) ++ (" in " ++ Fname))));
+                        false ->
+                            al_put(case (Seen =:= nil orelse Seen =:= []) of
+    true -> #{};
+    false -> Seen
+end, Lbl, true)
+                    end;
+                false -> Seen
+            end,
+            Ni = case (((Op =:= 0) orelse (Op =:= 7) orelse (Op =:= 8) orelse (Op =:= 9)) andalso
+                is_number(al_nth(1, Ins))) of
+                true -> [Op, xa_md_rebase_num(al_nth(1, Ins), Base, Lim, Fname)];
+                false -> case (((Op =:= 5) orelse (Op =:= 6)) andalso is_number(al_nth(2, Ins))) of
+                    true -> [Op, al_nth(1, Ins), xa_md_rebase_num(al_nth(2, Ins), Base, Lim, Fname)];
                     false -> Ins
                 end
             end,
-            xa_md_rebase_lbls(al_cdr(Ir), Base, al_cons(Ni, Acc))
+            xa_md_rebase_lbls(al_cdr(Ir), Base, Lim, Fname, Seen1, al_cons(Ni, Acc))
     end.
 
 %% Compile one `x64-hw-leaf` media routine, reserving 2048 unique numeric labels in `cmod` so XAO and .o bundles never collide.
 xa_x64_compile_media_leaf(Fname, Cmod) ->
-    Bl = xa_be_x64_reserve_blk_lbls(2048, Cmod),
+    Lim = 2048,
+    Bl = xa_be_x64_reserve_blk_lbls(Lim, Cmod),
     Base = al_car(Bl),
     Cmod2 = al_cdr(Bl),
     Cmod3 = case (Fname =:= "rt_r5_vp8_lpf_hw") of
         true -> xa_r5x_vp8_p4_shuf_data(Cmod2);
         false -> Cmod2
     end,
-    Ir = xa_md_rebase_lbls(xa_x64_media_leaf_ir(Fname), Base, nil),
+    Ir = xa_md_rebase_lbls(xa_x64_media_leaf_ir(Fname), Base, Lim, Fname, #{}, nil),
     xa_air_ok([Ir, Cmod3, [0, 0, 0, fast, [nil, 0, true, 0]]]).
 
 %% Emit one 4-round Intel SHA-NI SHA-1 group g (0..19) with interleaved message-schedule expansion onto reversed acc.

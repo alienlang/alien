@@ -27,7 +27,7 @@ pub fn xa_be_x64_leaf_flags_may_write_p(ins: Val) -> Val {
     (!(numberp(op) &&
         al_truthy(&({
             match op {
-                1 | 2 | 3 | 4 | 14 | 15 | 16 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 45 | 51 | 52 | 56 | 62 | 76 | 79 | 80 | 94 | 95 | 96 | 114 | 115 | 120 | 135 | 136 | 138 | 140 | 141 | 142 | 143 | 144 | 145 | 148 | 187 | 188 | 196 | 197 | 207 | 245 | 246 | 247 | 248 => {
+                1 | 2 | 3 | 4 | 14 | 15 | 16 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 45 | 51 | 52 | 56 | 62 | 76 | 79 | 80 | 94 | 95 | 96 | 114 | 115 | 120 | 135 | 136 | 138 | 140 | 141 | 142 | 143 | 144 | 145 | 148 | 187 | 188 | 196 | 197 | 207 | 245 | 246 | 247 | 248 | 261 => {
                     true
                 }
                 _ => {
@@ -594,7 +594,7 @@ pub fn xa_be_leaf_x64_rbp_mem(ins: Val) -> Val {
     let op = (if pairp(ins) { head(ins) } else { None });
     if (!numberp(op)) {
         None
-    } else if (al_truthy(&(xa_be_x64_leaf_in_p(op, vec![2, 38, 95, 114, 135, 143, 245]))) &&
+    } else if (al_truthy(&(xa_be_x64_leaf_in_p(op, vec![2, 38, 95, 114, 135, 143, 245, 261]))) &&
         (nth(2, ins) == 5)) {
         cons(sym("load"), nth(3, ins))
     } else if (al_truthy(&(xa_be_x64_leaf_in_p(op, vec![3, 39, 96, 115, 136, 142, 144]))) &&
@@ -1168,7 +1168,7 @@ pub fn xa_be_leaf_pre_prov_mem_p(ins: Val, isa: Val, pt: Val) -> Val {
                 if (!al_truthy(&(xa_be_leaf_x64_touches_fp_sp_p(ins)))) {
                     {
                         match op {
-                            2 | 38 | 135 | 143 | 245 => {
+                            2 | 38 | 135 | 143 | 245 | 261 => {
                                 let a = pt.get(nth(2, ins));
                                 (pairp(a) && al_eq(head(a), sym("al")))
                             }
@@ -1244,7 +1244,7 @@ pub fn xa_be_leaf_pre_ro_load_p(ins: Val, isa: Val) -> Val {
                 if (!al_truthy(&(xa_be_leaf_x64_touches_fp_sp_p(ins)))) {
                     {
                         match head(ins) {
-                            2 | 38 | 40 | 42 | 44 | 120 | 135 | 143 | 187 | 245 | 246 | 247 => {
+                            2 | 38 | 40 | 42 | 44 | 120 | 135 | 143 | 187 | 245 | 246 | 247 | 261 => {
                                 true
                             }
                             _ => {
@@ -1624,7 +1624,7 @@ pub fn xa_be_x64_leaf_writes_p(ins: Val, r: Val) -> Val {
             76 | 140 | 145 => {
                 (nth(2, ins) == r)
             }
-            1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 77 | 78 | 80 | 120 | 135 | 137 | 138 | 139 | 141 | 143 | 148 | 163 | 183 | 187 | 189 | 207 | 245 | 246 | 247 | 266 => {
+            1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 77 | 78 | 80 | 120 | 135 | 137 | 138 | 139 | 141 | 143 | 148 | 163 | 183 | 187 | 189 | 207 | 245 | 246 | 247 | 261 | 266 => {
                 (nth(1, ins) == r)
             }
             _ => {
@@ -2556,7 +2556,7 @@ pub fn xa_be_x64_leaf_rdx_kill_p(ins: Val) -> Val {
         (nth(1, ins) == 2)
     } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![24, 27, 163]))) {
         ((nth(1, ins) == 2) && (nth(2, ins) == 2))
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![1, 2, 14, 38, 56, 69, 77, 135, 143, 245]))) {
+    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![1, 2, 14, 38, 56, 69, 77, 135, 143, 245, 261]))) {
         ((nth(1, ins) == 2) && (!(nth(2, ins) == 2)))
     } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![40, 42, 44, 120, 148, 187, 246, 247]))) {
         ((nth(1, ins) == 2) && ((!(nth(2, ins) == 2)) && (!(nth(3, ins) == 2))))

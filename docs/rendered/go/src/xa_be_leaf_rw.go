@@ -2926,6 +2926,7 @@ func xaBeLeafRwR8eBlkOkP(ref any, b any) any {
 													alEqual(rs, "rt_prim_oob") ||
 													alEqual(rs, "rt_prim_oob_val") ||
 													alEqual(rs, "rt_ffi_trap_msg") ||
+													alEqual(rs, "rt_ffi_err_int_ovf") ||
 													alEqual(rs, "rt_ffi_sb_cap_val") ||
 													alEqual(rs, "rt_ffi_sb_cap_i64") ||
 													alEqual(rs, "rt_w1d_err_not_num_val") ||
@@ -2999,6 +3000,8 @@ func xaBeLeafRwScalarFfiFbP(rs any) any {
 			alEqual(rs, "rt_ffi_read_u64_be") ||
 			alEqual(rs, "rt_ffi_read_f32") ||
 			alEqual(rs, "rt_ffi_read_f64") ||
+			alEqual(rs, "rt_ffi_read_f32_u") ||
+			alEqual(rs, "rt_ffi_read_f64_u") ||
 			alEqual(rs, "rt_ffi_write_u8") ||
 			alEqual(rs, "rt_ffi_write_u16") ||
 			alEqual(rs, "rt_ffi_write_i32") ||
@@ -3007,6 +3010,8 @@ func xaBeLeafRwScalarFfiFbP(rs any) any {
 			alEqual(rs, "rt_ffi_write_u64_be") ||
 			alEqual(rs, "rt_ffi_write_f32") ||
 			alEqual(rs, "rt_ffi_write_f64") ||
+			alEqual(rs, "rt_ffi_write_f32_u") ||
+			alEqual(rs, "rt_ffi_write_f64_u") ||
 			alEqual(rs, "rt_ffi_ptr_add")))
 }
 

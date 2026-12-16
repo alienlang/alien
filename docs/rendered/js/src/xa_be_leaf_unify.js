@@ -264,49 +264,58 @@ function xaBeLeafUbDeferIsP(ref, is, hasBigs) {
       al_equal(op, "l.alloc")
         ? true
         : (
-          (al_equal(rs, "rt_b_u8_vec_make") ||
-            al_equal(rs, "rt_b_i32_vec_make") ||
-            al_equal(rs, "rt_b_i64_vec_make") ||
-            al_equal(rs, "rt_b_f64_vec_make"))
+          al_equal(rs, "rt_b_u8_vec_make")
             ? true
-            : al_or(
-              xaBeLeafRwR17SymP(rs),
-              () => (
-                al_truthy(hasBigs)
-                  ? al_or(
-                    (
-                      pairp(a0)
-                        ? (
-                          al_eq(head(a0), sym("imm-data"))
-                            ? (() => {
-                              const bv = ((ref.get("bigs") ?? null).get(al_str(nth(1n, a0))) ?? null);
-                              return (
-                                numberp(bv) &&
-                                (al_bool((bv >= -9223372036854775808n)) && al_bool((bv <= 18446744073709551615n)))
-                              );
-                            })()
-                            : null
+            : (
+              al_equal(rs, "rt_b_i32_vec_make")
+                ? true
+                : (
+                  al_equal(rs, "rt_b_i64_vec_make")
+                    ? true
+                    : (
+                      al_equal(rs, "rt_b_f64_vec_make")
+                        ? true
+                        : al_or(
+                          xaBeLeafRwR17SymP(rs),
+                          () => (
+                            al_truthy(hasBigs)
+                              ? al_or(
+                                (
+                                  pairp(a0)
+                                    ? (
+                                      al_eq(head(a0), sym("imm-data"))
+                                        ? (() => {
+                                          const bv = ((ref.get("bigs") ?? null).get(al_str(nth(1n, a0))) ?? null);
+                                          return (
+                                            numberp(bv) &&
+                                            (al_bool((bv >= -9223372036854775808n)) && al_bool((bv <= 18446744073709551615n)))
+                                          );
+                                        })()
+                                        : null
+                                    )
+                                    : null
+                                ),
+                                () => (
+                                  (al_equal(rs, "rt_div2") ||
+                                    al_equal(rs, "rt_sub2") ||
+                                    al_equal(rs, "rt_mul2") ||
+                                    al_equal(rs, "rt_add2"))
+                                    ? (
+                                      (xaListLen(xaAirInstArgs(i)) === 3n)
+                                        ? al_or(
+                                          xaBeLeafRwR5u64aBig(ref, xaBeLeafRwVname(xaBeLeafRwArg(i, 1n))),
+                                          () => xaBeLeafRwR5u64aBig(ref, xaBeLeafRwVname(xaBeLeafRwArg(i, 2n)))
+                                        )
+                                        : null
+                                    )
+                                    : null
+                                )
+                              )
+                              : null
+                          )
                         )
-                        : null
-                    ),
-                    () => (
-                      (al_equal(rs, "rt_div2") ||
-                        al_equal(rs, "rt_sub2") ||
-                        al_equal(rs, "rt_mul2") ||
-                        al_equal(rs, "rt_add2"))
-                        ? (
-                          (xaListLen(xaAirInstArgs(i)) === 3n)
-                            ? al_or(
-                              xaBeLeafRwR5u64aBig(ref, xaBeLeafRwVname(xaBeLeafRwArg(i, 1n))),
-                              () => xaBeLeafRwR5u64aBig(ref, xaBeLeafRwVname(xaBeLeafRwArg(i, 2n)))
-                            )
-                            : null
-                        )
-                        : null
                     )
-                  )
-                  : null
-              )
+                )
             )
         )
     );
@@ -415,7 +424,7 @@ function xaBeLeafUbIsRtsymP(is, syms) {
 }
 
 function xaBeLeafUbR3Cands(ref) {
-  if ((!(al_truthy(xaBeLeafUbHasRtsymP(ref, (ref.get("order") ?? null), ["rt_ffi_read_i64", "rt_ffi_read_u64_be"]))))) {
+  if ((!(al_truthy(xaBeLeafUbHasRtsymP(ref, (ref.get("order") ?? null), ["rt_ffi_read_i64", "rt_ffi_read_u64_be", "rt_i64_to_val"]))))) {
     return null;
   } else {
     return xaBeLeafUbR3CandsAcc(ref, (ref.get("order") ?? null), xaBeLeafRwPredCounts(ref), null);
@@ -877,7 +886,12 @@ function xaBeLeafUbRound(s, r) {
   const s6 = xaBeLeafUbDce(s5, r, 128n);
   const s7 = xaBeLeafUbTryDps(s6, r, xaBeLeafUbDeadParams(nth(0n, s6), tail(((nth(0n, s6)).get("order") ?? null)), null));
   const s8 = ((al_truthy(hasSa) && al_truthy(nth(2n, s7))) ? s7 : xaBeLeafUbBailStep(s7, r));
-  return s8;
+  if ((((r === 1n) || al_truthy(nth(2n, s8))) &&
+    pairp(xaBeLeafRwPendingF64(nth(0n, s8), ((nth(0n, s8)).get("params") ?? null))))) {
+    return xaBeLeafUbTry(s8, [r, sym("r11f")]);
+  } else {
+    return s8;
+  }
 }
 
 /** Candidate jump blocks whose target has incoming pred-count == 1 (bottom-up over block order). */

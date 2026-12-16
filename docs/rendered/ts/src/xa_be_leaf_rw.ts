@@ -2479,20 +2479,23 @@ export function xaBeLeafRwR8eBlkOkP(ref: unknown, b: unknown): unknown {
                                         (
                                           al_equal(rs, "rt_ffi_trap_msg") ||
                                           (
-                                            al_equal(rs, "rt_ffi_sb_cap_val") ||
+                                            al_equal(rs, "rt_ffi_err_int_ovf") ||
                                             (
-                                              al_equal(rs, "rt_ffi_sb_cap_i64") ||
+                                              al_equal(rs, "rt_ffi_sb_cap_val") ||
                                               (
-                                                al_equal(rs, "rt_w1d_err_not_num_val") ||
+                                                al_equal(rs, "rt_ffi_sb_cap_i64") ||
                                                 (
-                                                  al_equal(rs, "rt_w1d_err_vsz_val") ||
+                                                  al_equal(rs, "rt_w1d_err_not_num_val") ||
                                                   (
-                                                    al_equal(rs, "rt_w1d_err_not_i32v_val") ||
+                                                    al_equal(rs, "rt_w1d_err_vsz_val") ||
                                                     (
-                                                      al_equal(rs, "rt_w1d_err_not_i64v_val") ||
+                                                      al_equal(rs, "rt_w1d_err_not_i32v_val") ||
                                                       (
-                                                        al_equal(rs, "rt_w1d_err_not_u8v_val") ||
-                                                        (al_equal(rs, "rt_w1d_err_not_f64v_val") || al_equal(rs, "rt_w1d_err_i32_rng_val"))
+                                                        al_equal(rs, "rt_w1d_err_not_i64v_val") ||
+                                                        (
+                                                          al_equal(rs, "rt_w1d_err_not_u8v_val") ||
+                                                          (al_equal(rs, "rt_w1d_err_not_f64v_val") || al_equal(rs, "rt_w1d_err_i32_rng_val"))
+                                                        )
                                                       )
                                                     )
                                                   )
@@ -2581,20 +2584,32 @@ export function xaBeLeafRwScalarFfiFbP(rs: unknown): unknown {
                         (
                           al_equal(rs, "rt_ffi_read_f64") ||
                           (
-                            al_equal(rs, "rt_ffi_write_u8") ||
+                            al_equal(rs, "rt_ffi_read_f32_u") ||
                             (
-                              al_equal(rs, "rt_ffi_write_u16") ||
+                              al_equal(rs, "rt_ffi_read_f64_u") ||
                               (
-                                al_equal(rs, "rt_ffi_write_i32") ||
+                                al_equal(rs, "rt_ffi_write_u8") ||
                                 (
-                                  al_equal(rs, "rt_ffi_write_u32_be") ||
+                                  al_equal(rs, "rt_ffi_write_u16") ||
                                   (
-                                    al_equal(rs, "rt_ffi_write_i64") ||
+                                    al_equal(rs, "rt_ffi_write_i32") ||
                                     (
-                                      al_equal(rs, "rt_ffi_write_u64_be") ||
+                                      al_equal(rs, "rt_ffi_write_u32_be") ||
                                       (
-                                        al_equal(rs, "rt_ffi_write_f32") ||
-                                        (al_equal(rs, "rt_ffi_write_f64") || al_equal(rs, "rt_ffi_ptr_add"))
+                                        al_equal(rs, "rt_ffi_write_i64") ||
+                                        (
+                                          al_equal(rs, "rt_ffi_write_u64_be") ||
+                                          (
+                                            al_equal(rs, "rt_ffi_write_f32") ||
+                                            (
+                                              al_equal(rs, "rt_ffi_write_f64") ||
+                                              (
+                                                al_equal(rs, "rt_ffi_write_f32_u") ||
+                                                (al_equal(rs, "rt_ffi_write_f64_u") || al_equal(rs, "rt_ffi_ptr_add"))
+                                              )
+                                            )
+                                          )
+                                        )
                                       )
                                     )
                                   )
@@ -3064,42 +3079,34 @@ export function xaBeLeafRwR17Eis(p: unknown, env: unknown, ss: unknown, acc: unk
           })()
       );
       const eas0 = xaBeLeafRwR17Eas(p, env, (al_truthy(mop) ? tail(tail(s)) : tail(tail(tail(s)))), null);
-      const eas = (
-        (al_truthy((() => {
-            switch (so) {
-              case sym("ld8"):
-              case sym("ld32"):
-              case sym("ld64"):
-              {
-                return true;
-              }
-              default:
-              {
-                return null;
-              }
+      const eas = ((al_truthy((() => {
+          switch (so) {
+            case sym("ld8"):
+            case sym("ld32"):
+            case sym("ld64"):
+            {
+              return true;
             }
-          })()) &&
-          (xaListLen(eas0) === 2n))
-          ? xaAppendFast(eas0, [[sym("imm-i"), 1n], [sym("imm-i"), 0n]])
-          : (
-            (al_truthy((() => {
-                switch (so) {
-                  case sym("st8"):
-                  case sym("st64"):
-                  {
-                    return true;
-                  }
-                  default:
-                  {
-                    return null;
-                  }
-                }
-              })()) &&
-              (xaListLen(eas0) === 3n))
-              ? [nth(0n, eas0), nth(1n, eas0), [sym("imm-i"), 1n], [sym("imm-i"), 0n], nth(2n, eas0)]
-              : eas0
-          )
-      );
+            default:
+            {
+              return null;
+            }
+          }
+        })()) &&
+        (xaListLen(eas0) === 2n)) ? xaAppendFast(eas0, [[sym("imm-i"), 1n], [sym("imm-i"), 0n]]) : ((al_truthy((() => {
+          switch (so) {
+            case sym("st8"):
+            case sym("st64"):
+            {
+              return true;
+            }
+            default:
+            {
+              return null;
+            }
+          }
+        })()) &&
+        (xaListLen(eas0) === 3n)) ? [nth(0n, eas0), nth(1n, eas0), [sym("imm-i"), 1n], [sym("imm-i"), 0n], nth(2n, eas0)] : eas0));
       const as = (() => {
         switch (so) {
           case sym("z64"):

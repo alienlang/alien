@@ -1337,13 +1337,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
   const auto s2 = xa_air_h2l_open_blk(fail, nullptr, al_list("cold"), s1);
   const auto cattrs = al_if(al_is_null(attrs), [&]() { return al_list(al_list("cap", "ffi")); }, [&]() { return attrs; });
-  const auto cv = xa_air_h2l_emit_fresh_attrs("val", "call.rt", args, cattrs, s2);
-  const auto uv = xa_air_h2l_emit_fresh(
-    "f64",
-    "call.rt",
-    al_list(al_list(al_sym("imm-sym"), "rt_f64_unbox"), al_list(al_sym("var"), al_head(cv))),
-    al_tail(cv)
-  );
+  const auto uargs = al_cons(al_list(
+    al_sym("imm-sym"),
+    (al_truthy(f32_p) ? "rt_ffi_read_f32_u" : "rt_ffi_read_f64_u")
+  ), al_tail(args));
+  const auto uv = xa_air_h2l_emit_fresh_attrs("f64", "call.rt", uargs, cattrs, s2);
   const auto s3 = xa_air_h2l_close_blk(
     xa_air_h2l_jump_term(al_head(join), al_list(al_head(uv)), src),
     al_tail(uv)
@@ -1364,8 +1362,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_h2l_emit_ffi_f64_write(auto f32_p, auto args, auto orig_args, auto valtbl, auto blocks, auto kmap, auto dst, auto attrs, auto st0) {
   const auto x_op = al_nth(int64_t{3}, args);
   const auto uv_x = xa_air_h2l_lookup_unboxed_f64(x_op, st0);
+  const auto kx = al_or(
+    (!al_is_null(uv_x)),
+    [&]() -> AlVal {
+      return xa_air_h2l_arg_kind_p(int64_t{3}, nullptr, orig_args, args, kmap, "f64");
+    }
+  );
   const auto src = xa_air_h2l_st_src(st0);
-  const auto slow = xa_air_h2l_fresh_blk(st0);
+  const auto pre_fr = al_if((al_truthy(kx) && al_is_null(uv_x)), [&]() { return xa_air_h2l_unbox_f64_chk(x_op, true, nullptr, src, st0); }, [&]() { return al_cons(uv_x, st0); });
+  const auto fval = al_head(pre_fr);
+  const auto slow = xa_air_h2l_fresh_blk(al_tail(pre_fr));
   const auto fail = al_head(slow);
   const auto join = xa_air_h2l_fresh_blk(al_tail(slow));
   const auto sbm = xa_air_h2l_emit_fresh(
@@ -1400,13 +1406,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     src,
     s0
   );
-  const auto kx = al_or(
-    (!al_is_null(uv_x)),
-    [&]() -> AlVal {
-      return xa_air_h2l_arg_kind_p(int64_t{3}, nullptr, orig_args, args, kmap, "f64");
-    }
-  );
-  const auto fr = xa_air_h2l_unbox_f64_chk(x_op, kx, fail, src, al_nth(int64_t{2}, bo));
+  const auto fr = al_if((!al_is_null(fval)), [&]() { return al_cons(fval, al_nth(int64_t{2}, bo)); }, [&]() { return xa_air_h2l_unbox_f64_chk(x_op, nullptr, fail, src, al_nth(int64_t{2}, bo)); });
   const auto lane = [&]() -> AlVal {
     if (al_truthy(f32_p)) {
       return xa_air_h2l_emit_fresh(
@@ -1443,19 +1443,21 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto s3 = xa_air_h2l_open_blk(fail, nullptr, al_list("cold"), s2);
   const auto cattrs = al_if(al_is_null(attrs), [&]() { return al_list(al_list("cap", "ffi")); }, [&]() { return attrs; });
   const auto ret = [&]() -> AlVal {
-    if (!al_is_null(uv_x)) {
-      const auto bx = xa_air_h2l_box_f64_to(uv_x, nullptr, nullptr, nullptr, s3);
+    if (!al_is_null(fval)) {
       return xa_air_h2l_emit_fresh_attrs(
         "val",
         "call.rt",
         al_list(
-          al_nth(int64_t{0}, args),
+          al_list(
+            al_sym("imm-sym"),
+            (al_truthy(f32_p) ? "rt_ffi_write_f32_u" : "rt_ffi_write_f64_u")
+          ),
           al_nth(int64_t{1}, args),
           al_nth(int64_t{2}, args),
-          al_list(al_sym("var"), al_head(bx))
+          al_list(al_sym("var"), fval)
         ),
         cattrs,
-        al_tail(bx)
+        s3
       );
     } else {
       return xa_air_h2l_emit_fresh_attrs("val", "call.rt", args, cattrs, s3);
@@ -8636,9 +8638,41 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 // local
 [[nodiscard]] AlVal xa_air_h2l_lower_arith_or_rt(auto ins, auto op, auto dsts, auto orig_args, auto args, auto facts, auto src, auto attrs, auto valtbl, auto blocks, auto st0, auto kmap, auto dst, auto has_a0, auto has_a1, auto ak0, auto ak1) {
   const auto fx_p = al_string_eq_at(op, int64_t{0}, "h.fx.");
+  const auto gfl = al_if(al_truthy(fx_p), [&]() { return nullptr; }, [&]() { return xa_air_h2l_gen_f64_lop(op); });
+  const auto gfc = al_if(al_truthy(fx_p), [&]() { return nullptr; }, [&]() { return xa_air_h2l_gen_f64_cpred(op); });
   const auto gai = al_if(al_truthy(fx_p), [&]() { return nullptr; }, [&]() { return xa_air_h2l_gen_arith_info_attrs(op, attrs); });
   const auto gci = al_if(al_truthy(fx_p), [&]() { return nullptr; }, [&]() { return xa_air_h2l_gen_cmp_info(op); });
-  if ((al_truthy(fx_p) &&
+  if (((!al_is_null(gfl)) || (!al_is_null(gfc))) &&
+    al_truthy(has_a0) &&
+    al_truthy(has_a1) &&
+    (!al_is_null(dst)) &&
+    ((!(al_is_null(xa_air_h2l_lookup_unboxed_f64(al_nth(int64_t{0}, args), st0)))) ||
+      al_truthy(xa_air_h2l_arg_kind_p(int64_t{0}, ak0, orig_args, args, kmap, "f64"))) &&
+    ((!(al_is_null(xa_air_h2l_lookup_unboxed_f64(al_nth(int64_t{1}, args), st0)))) ||
+      al_truthy(xa_air_h2l_arg_kind_p(int64_t{1}, ak1, orig_args, args, kmap, "f64")))) {
+    if (!al_is_null(gfl)) {
+      return xa_air_h2l_emit_f64_bin(
+        gfl,
+        xa_air_h2l_gen_f64_rt(op),
+        al_nth(int64_t{0}, args),
+        al_nth(int64_t{1}, args),
+        true,
+        true,
+        dst,
+        facts,
+        nullptr,
+        st0
+      );
+    } else {
+      return xa_air_h2l_emit_gen_f64_cmp(
+        gfc,
+        al_nth(int64_t{0}, args),
+        al_nth(int64_t{1}, args),
+        dst,
+        st0
+      );
+    }
+  } else if ((al_truthy(fx_p) &&
       ((!al_is_null(xa_air_h2l_fx_bin_l_op(op))) ||
         (!al_is_null(xa_air_h2l_fx_cmp_l_op(op))) ||
         al_equal(op, "h.fx.mul") ||
@@ -8826,7 +8860,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     );
   } else if (al_equal(op, "h.f64.box") &&
     (xa_list_len(args) == int64_t{1}) &&
-    al_equal(xa_air_v_op_type(al_nth(int64_t{0}, args), valtbl), "f64") &&
+    (al_equal(xa_air_v_op_type(al_nth(int64_t{0}, args), valtbl), "f64") ||
+      (al_is_pair(orig_args) &&
+        al_equal(xa_air_v_op_type(al_nth(int64_t{0}, orig_args), valtbl), "f64"))) &&
     (al_is_null(d0ty) || al_equal(d0ty, "val"))) {
     return xa_air_h2l_lower_f64_box_op(dsts, args, facts, attrs, st0, dst);
   } else if (al_equal(op, "h.f64.unbox") &&

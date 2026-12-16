@@ -737,13 +737,8 @@ private fun xaAirH2lEmitFfiF64Read(f32P: Any?, args: Any?, origArgs: Any?, valtb
     val s1 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(join.first, listOf(fr.first), src), fr.second)
     val s2 = xaAirH2lOpenBlk(fail, null, listOf("cold"), s1)
     val cattrs = if (attrs == null) listOf(listOf("cap", "ffi")) else attrs
-    val cv = xaAirH2lEmitFreshAttrs("val", "call.rt", args, cattrs, s2)
-    val uv = xaAirH2lEmitFresh(
-        "f64",
-        "call.rt",
-        listOf(listOf("imm-sym", "rt_f64_unbox"), listOf("var", cv.first)),
-        cv.second
-    )
+    val uargs = Pair(listOf("imm-sym", if (f32P != null) "rt_ffi_read_f32_u" else "rt_ffi_read_f64_u"), args.second)
+    val uv = xaAirH2lEmitFreshAttrs("f64", "call.rt", uargs, cattrs, s2)
     val s3 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(join.first, listOf(uv.first), src), uv.second)
     val fvr = xaAirH2lFreshVal(s3)
     val s4 = xaAirH2lOpenBlk(join.first, listOf(listOf(fvr.first, "f64", null)), null, fvr.second)
@@ -755,8 +750,11 @@ private fun xaAirH2lEmitFfiF64Read(f32P: Any?, args: Any?, origArgs: Any?, valtb
 private fun xaAirH2lEmitFfiF64Write(f32P: Any?, args: Any?, origArgs: Any?, valtbl: Any?, blocks: Any?, kmap: Any?, dst: Any?, attrs: Any?, st0: Any?): Any? {
     val xOp = nth(3L, args)
     val uvX = xaAirH2lLookupUnboxedF64(xOp, st0)
+    val kx = (uvX != null || (xaAirH2lArgKindP(3L, null, origArgs, args, kmap, "f64")) != null)
     val src = xaAirH2lStSrc(st0)
-    val slow = xaAirH2lFreshBlk(st0)
+    val preFr = if (kx != null && uvX == null) xaAirH2lUnboxF64Chk(xOp, true, null, src, st0) else Pair(uvX, st0)
+    val fval = preFr.first
+    val slow = xaAirH2lFreshBlk(preFr.second)
     val fail = slow.first
     val join = xaAirH2lFreshBlk(slow.second)
     val sbm = xaAirH2lEmitFresh(
@@ -780,8 +778,7 @@ private fun xaAirH2lEmitFfiF64Write(f32P: Any?, args: Any?, origArgs: Any?, valt
     val kp = xaAirH2lArgFixP(1L, null, origArgs, args, kmap, valtbl, blocks)
     val koff = xaAirH2lArgFixP(2L, null, origArgs, args, kmap, valtbl, blocks)
     val bo = xaAirH2lEmitFfiBaseOff(nth(1L, args), nth(2L, args), kp, koff, fail, src, s0)
-    val kx = (uvX != null || (xaAirH2lArgKindP(3L, null, origArgs, args, kmap, "f64")) != null)
-    val fr = xaAirH2lUnboxF64Chk(xOp, kx, fail, src, nth(2L, bo))
+    val fr = if (fval != null) Pair(fval, nth(2L, bo)) else xaAirH2lUnboxF64Chk(xOp, null, fail, src, nth(2L, bo))
     val lane = if (f32P != null) xaAirH2lEmitFresh("f32", "l.cvt.f32.f64", listOf(listOf("var", fr.first)), fr.second) else fr
     val mty = if (f32P != null) "f32" else "f64"
     val s1 = xaAirH2lEmitFacts(
@@ -804,14 +801,18 @@ private fun xaAirH2lEmitFfiF64Write(f32P: Any?, args: Any?, origArgs: Any?, valt
     val s3 = xaAirH2lOpenBlk(fail, null, listOf("cold"), s2)
     val cattrs = if (attrs == null) listOf(listOf("cap", "ffi")) else attrs
     val ret = run {
-        if (uvX != null) {
-            val bx = xaAirH2lBoxF64To(uvX, null, null, null, s3)
+        if (fval != null) {
             xaAirH2lEmitFreshAttrs(
                 "val",
                 "call.rt",
-                listOf(nth(0L, args), nth(1L, args), nth(2L, args), listOf("var", bx.first)),
+                listOf(
+                    listOf("imm-sym", if (f32P != null) "rt_ffi_write_f32_u" else "rt_ffi_write_f64_u"),
+                    nth(1L, args),
+                    nth(2L, args),
+                    listOf("var", fval)
+                ),
                 cattrs,
-                bx.second
+                s3
             )
         } else {
             xaAirH2lEmitFreshAttrs("val", "call.rt", args, cattrs, s3)
@@ -5825,9 +5826,36 @@ private fun xaAirH2lLowerRtCall(ins: Any?, dsts: Any?, origArgs: Any?, args: Any
 // Specialize arithmetic and comparisons, or emit the runtime or unchanged instruction fallback.
 private fun xaAirH2lLowerArithOrRt(ins: Any?, op: Any?, dsts: Any?, origArgs: Any?, args: Any?, facts: Any?, src: Any?, attrs: Any?, valtbl: Any?, blocks: Any?, st0: Any?, kmap: Any?, dst: Any?, hasA0: Any?, hasA1: Any?, ak0: Any?, ak1: Any?): Any? {
     val fxP = stringEqAt(op, 0L, "h.fx.")
+    val gfl = if (fxP != null) null else xaAirH2lGenF64Lop(op)
+    val gfc = if (fxP != null) null else xaAirH2lGenF64Cpred(op)
     val gai = if (fxP != null) null else xaAirH2lGenArithInfoAttrs(op, attrs)
     val gci = if (fxP != null) null else xaAirH2lGenCmpInfo(op)
     when {
+        ((gfl != null || gfc != null) &&
+            hasA0 != null &&
+            hasA1 != null &&
+            dst != null &&
+            ((xaAirH2lLookupUnboxedF64(nth(0L, args), st0)) != null ||
+                (xaAirH2lArgKindP(0L, ak0, origArgs, args, kmap, "f64")) != null) &&
+            ((xaAirH2lLookupUnboxedF64(nth(1L, args), st0)) != null ||
+                (xaAirH2lArgKindP(1L, ak1, origArgs, args, kmap, "f64")) != null)) -> {
+            if (gfl != null) {
+                return xaAirH2lEmitF64Bin(
+                    gfl,
+                    xaAirH2lGenF64Rt(op),
+                    nth(0L, args),
+                    nth(1L, args),
+                    true,
+                    true,
+                    dst,
+                    facts,
+                    null,
+                    st0
+                )
+            } else {
+                return xaAirH2lEmitGenF64Cmp(gfc, nth(0L, args), nth(1L, args), dst, st0)
+            }
+        }
         ((fxP != null &&
                 (xaAirH2lFxBinLOp(op) != null ||
                     xaAirH2lFxCmpLOp(op) != null ||
@@ -5945,7 +5973,8 @@ fun xaAirH2lInstSlow(ins: Any?, op: Any?, dsts: Any?, origArgs: Any?, args: Any?
         }
         (op == "h.f64.box" &&
             xaListLen(args) == 1L &&
-            xaAirVOpType(nth(0L, args), valtbl) == "f64" &&
+            (xaAirVOpType(nth(0L, args), valtbl) == "f64" ||
+                (pairp(origArgs) && xaAirVOpType(nth(0L, origArgs), valtbl) == "f64")) &&
             (d0ty == null || d0ty == "val")) -> {
             return xaAirH2lLowerF64BoxOp(dsts, args, facts, attrs, st0, dst)
         }

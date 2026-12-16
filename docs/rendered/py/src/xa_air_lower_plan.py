@@ -1024,47 +1024,7 @@ def xa_air_l_emit_ffi_scalar(rt_name, vnames, st):
         )
         return xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf)
     elif (al_equal(rt_name, "rt_ffi_read_i64") or al_equal(rt_name, "rt_ffi_read_i64_fx")):
-        gr = xa_air_l_emit_ffi_addr_guard(wp, base, offv, None, b_cold, st0)
-        bo = xa_air_l_emit_ffi_base_off(nth(1, gr), nth(2, gr), nth(3, gr))
-        raw = xa_air_l_emit1(
-            "ffv",
-            "i64",
-            "l.loadx",
-            [
-                [sym("imm-type"), "i64"],
-                [sym("var"), nth(0, bo)],
-                [sym("var"), nth(1, bo)],
-                [sym("imm-i"), 1],
-                [sym("imm-i"), 0]
-            ],
-            nth(2, bo)
-        )
-        sh = xa_air_l_emit1("ffh", "i64", "l.shl", [[sym("var"), head(raw)], [sym("imm-i"), 3]], tail(raw))
-        chk = xa_air_l_emit1("ffk", "i64", "l.sar", [[sym("var"), head(sh)], [sym("imm-i"), 3]], tail(sh))
-        fits = xa_air_l_emit1("ffq", "b1", "l.eq", [[sym("var"), head(chk)], [sym("var"), head(raw)]], tail(chk))
-        bok = xa_air_l_fresh_blk("ffok_", tail(fits))
-        st1 = xa_air_l_close_blk(
-            xa_air_mk_term(
-                "br",
-                [[sym("var"), head(fits)], [sym("blk-ref"), head(bok), None], [sym("blk-ref"), b_cold, None]],
-                None,
-                None
-            ),
-            tail(bok)
-        )
-        fwr = xa_air_l_emit1_attrs(
-            "ffx",
-            "val",
-            "l.fix.word",
-            [[sym("var"), head(sh)]],
-            [["tag0", True]],
-            xa_air_l_open_blk(head(bok), None, None, st1)
-        )
-        stf = xa_air_l_close_blk(
-            xa_air_mk_term("jump", [[sym("blk-ref"), b_join, [[sym("var"), head(fwr)]]]], None, None),
-            tail(fwr)
-        )
-        return xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf)
+        return xa_air_l_emit_ffi_i64_read(rt_name, wp, base, offv, vnames, b_cold, b_join, st0)
     elif al_equal(rt_name, "rt_ffi_write_i64"):
         gr = xa_air_l_emit_ffi_addr_guard(wp, base, offv, None, b_cold, st0)
         vr = xa_air_l_emit_ffi_val_guard(nth(2, vnames), None, b_cold, nth(3, gr))

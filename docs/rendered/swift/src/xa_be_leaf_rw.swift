@@ -2518,6 +2518,7 @@ func xaBeLeafRwR8eBlkOkP(_ ref: Any?, _ b: Any?) -> Any? {
                         rs == "rt_prim_oob" ||
                         rs == "rt_prim_oob_val" ||
                         rs == "rt_ffi_trap_msg" ||
+                        rs == "rt_ffi_err_int_ovf" ||
                         rs == "rt_ffi_sb_cap_val" ||
                         rs == "rt_ffi_sb_cap_i64" ||
                         rs == "rt_w1d_err_not_num_val" ||
@@ -2583,6 +2584,8 @@ func xaBeLeafRwScalarFfiFbP(_ rs: Any?) -> Any? {
             rs == "rt_ffi_read_u64_be" ||
             rs == "rt_ffi_read_f32" ||
             rs == "rt_ffi_read_f64" ||
+            rs == "rt_ffi_read_f32_u" ||
+            rs == "rt_ffi_read_f64_u" ||
             rs == "rt_ffi_write_u8" ||
             rs == "rt_ffi_write_u16" ||
             rs == "rt_ffi_write_i32" ||
@@ -2591,6 +2594,8 @@ func xaBeLeafRwScalarFfiFbP(_ rs: Any?) -> Any? {
             rs == "rt_ffi_write_u64_be" ||
             rs == "rt_ffi_write_f32" ||
             rs == "rt_ffi_write_f64" ||
+            rs == "rt_ffi_write_f32_u" ||
+            rs == "rt_ffi_write_f64_u" ||
             rs == "rt_ffi_ptr_add"))
 }
 

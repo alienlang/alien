@@ -1721,6 +1721,12 @@ def xa_air_h2l_inst_kind(op, args, facts, kind_map, data_map):
         return "vec"
     elif al_equal(op, "h.f64.box"):
         return "f64"
+    elif ((not (xa_air_h2l_gen_f64_lop(op) is None)) and
+        pairp(args) and
+        pairp(tail(args)) and
+        al_truthy(xa_air_h2l_op_is_kind_p(nth(0, args), kind_map, "f64")) and
+        al_truthy(xa_air_h2l_op_is_kind_p(nth(1, args), kind_map, "f64"))):
+        return "f64"
     elif (al_equal(op, "h.map.put") or al_equal(op, "h.map.put.reuse")):
         return "map"
     elif ((al_truthy(string_eq_at(op, 0, "h.fx.")) and
@@ -1920,11 +1926,12 @@ def xa_air_h2l_emit_is(kind, x_op, dst_opt, st):
                 dst_opt,
                 xa_air_h2l_emit_dst(dst_opt, "b1", "l.eq", [[sym("imm-i"), 0], [sym("imm-i"), 1]], None, st)
             )
-    elif (al_eq(head(spec), sym("number")) and
-        (al_equal(known, "fix") or
-            al_equal(known, "bigint") or
-            al_equal(known, "f64") or
-            al_equal(known, "number"))):
+    elif (al_equal(known, kind) or
+        (al_eq(head(spec), sym("number")) and
+            (al_equal(known, "fix") or
+                al_equal(known, "bigint") or
+                al_equal(known, "f64") or
+                al_equal(known, "number")))):
         if (dst_opt is None):
             return xa_air_h2l_emit_fresh("b1", "l.eq", [[sym("imm-i"), 0], [sym("imm-i"), 0]], st)
         else:

@@ -1723,7 +1723,7 @@ fun xaBeX64LeafPureDefP(ins: Any?, r: Any?): Any? {
         (xaBeX64LeafInP(op, listOf(4L, 16L, 80L))) != null -> {
             return true
         }
-        (xaBeX64LeafInP(op, listOf(1L, 2L, 14L, 38L, 56L, 77L, 135L, 143L, 245L))) != null -> {
+        (xaBeX64LeafInP(op, listOf(1L, 2L, 14L, 38L, 56L, 77L, 135L, 143L, 245L, 261L))) != null -> {
             return !(nth(2L, ins) == r)
         }
         (xaBeX64LeafInP(op, listOf(40L, 42L, 44L, 120L, 148L, 187L, 246L, 247L))) != null -> {

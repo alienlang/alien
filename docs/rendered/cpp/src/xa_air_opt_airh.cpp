@@ -1074,15 +1074,21 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Infers an opcode's result fact, including fixnum add/sub when the range evidence rules out overflow.
+/// Infers an opcode's result fact, including `(kind f64)` on generic arithmetic over two proven `f64` operands
+/// and fixnum add/sub when range evidence rules out overflow.
 // local
-[[nodiscard]] AlVal xa_air_opt_h_facts_result(auto single_dst, auto opstr, auto args, auto cint_m, auto shr1_m) {
+[[nodiscard]] AlVal xa_air_opt_h_facts_result(auto single_dst, auto opstr, auto args, auto cint_m, auto shr1_m, auto fm) {
   const auto pf0 = al_if(al_truthy(single_dst), [&]() { return xa_air_opt_h_def_proven_fact(opstr, args); }, [&]() { return nullptr; });
-  if (al_is_null(pf0) &&
-    al_truthy(single_dst) &&
-    (al_equal(opstr, "h.add") || al_equal(opstr, "h.sub")) &&
-    al_is_pair(args) &&
-    al_is_pair(al_tail(args))) {
+  if ((!al_is_null(pf0)) ||
+    (!al_truthy(single_dst)) ||
+    (!al_is_pair(args)) ||
+    (!al_is_pair(al_tail(args)))) {
+    return pf0;
+  } else if ((!al_is_null(xa_air_h2l_gen_f64_lop(opstr))) &&
+    al_truthy(xa_air_opt_h_facts_satisfy_p(xa_air_opt_h_op_facts(al_nth(int64_t{0}, args), fm), "f64")) &&
+    al_truthy(xa_air_opt_h_facts_satisfy_p(xa_air_opt_h_op_facts(al_nth(int64_t{1}, args), fm), "f64"))) {
+    return al_list("kind", "f64");
+  } else if (al_equal(opstr, "h.add") || al_equal(opstr, "h.sub")) {
     const auto a0 = al_nth(int64_t{0}, args);
     const auto a1 = al_nth(int64_t{1}, args);
     if ((al_truthy(xa_air_opt_h_op_small_const_p(a0, cint_m)) &&
@@ -1094,7 +1100,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return nullptr;
     }
   } else {
-    return pf0;
+    return nullptr;
   }
 }
 
@@ -1378,7 +1384,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     } else {
       const auto single_dst = (al_is_pair(dsts) && al_is_null(al_tail(dsts)));
-      const auto pf = xa_air_opt_h_facts_result(single_dst, opstr, args, cint_m, shr1_m);
+      const auto pf = xa_air_opt_h_facts_result(single_dst, opstr, args, cint_m, shr1_m, fm);
       const auto nfacts = al_if(al_is_null(pf), [&]() { return facts0; }, [&]() { return xa_air_opt_facts_add(facts0, pf); });
       const auto er = xa_air_opt_h_enrich_consumer(opstr, args, attrs, fm);
       const auto nattrs = al_if(al_is_null(er), [&]() { return attrs; }, [&]() { return al_head(er); });

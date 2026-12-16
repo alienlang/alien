@@ -1693,7 +1693,7 @@ function xaBeX64LeafPureDefP(ins, r) {
     return null;
   } else if (al_truthy(xaBeX64LeafInP(op, [4n, 16n, 80n]))) {
     return true;
-  } else if (al_truthy(xaBeX64LeafInP(op, [1n, 2n, 14n, 38n, 56n, 77n, 135n, 143n, 245n]))) {
+  } else if (al_truthy(xaBeX64LeafInP(op, [1n, 2n, 14n, 38n, 56n, 77n, 135n, 143n, 245n, 261n]))) {
     return al_bool((!(al_equal(nth(2n, ins), r))));
   } else if (al_truthy(xaBeX64LeafInP(op, [40n, 42n, 44n, 120n, 148n, 187n, 246n, 247n]))) {
     return (al_bool((!(al_equal(nth(2n, ins), r)))) && al_bool((!(al_equal(nth(3n, ins), r)))));

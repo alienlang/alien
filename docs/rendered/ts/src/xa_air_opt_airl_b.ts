@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 194 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 197 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -4777,6 +4777,116 @@ export function xaAirOptLSlFixGuard(blk: unknown, blks: unknown, blkidx: unknown
       }
     } else {
       return null;
+    }
+  }
+}
+
+/**
+ * Simultaneously bind block params `params` from incoming `eargs` for a single boolean fact set `old-s` (optionally
+ * also seeding `(facts fix)` params when `fix-fact-p` is true), clearing unmatched params so backedges stay sound.
+ */
+export function xaAirOptLSbposBindSetLoop(params: unknown, eargs: unknown, oldS: unknown, curS: unknown, fixFactP: unknown): unknown {
+  if ((params === null)) {
+    return curS;
+  } else {
+    const p = head(params);
+    const pn = xaAirVParamName(p);
+    const pt = xaAirVParamType(p);
+    const ok = al_or(
+      (al_truthy(fixFactP) ? xaAirVHasFactP(xaAirVParamFacts(p), "fix") : null),
+      () => xaAirOptLSbposOpIsFixP(head(eargs), pt, oldS)
+    );
+    const ns = (al_truthy(ok) ? xaAirOptLSbposSetPut(curS, pn) : xaAirOptLSbposSetDel(curS, pn));
+    return xaAirOptLSbposBindSetLoop(tail(params), tail(eargs), oldS, ns, fixFactP);
+  }
+}
+
+/** Applies incoming edge argument list `eargs` to target block parameters `bparams` on 7-slot state `st`. */
+export function xaAirOptLSbposWithEdgeParams(st: unknown, bparams: unknown, eargs: unknown): unknown {
+  if ((bparams === null)) {
+    return st;
+  } else {
+    const same = al_bool((xaListLen(bparams) === xaListLen(eargs)));
+    const o4 = nth(4n, st);
+    const o5 = nth(5n, st);
+    const o6 = nth(6n, st);
+    const n4 = (
+      al_truthy(same)
+        ? xaAirOptLSbposBindSetLoop(bparams, eargs, o4, o4, true)
+        : xaAirOptLSbposDelParams(bparams, o4)
+    );
+    const n5 = (
+      al_truthy(same)
+        ? xaAirOptLSbposBindSetLoop(bparams, eargs, o5, o5, true)
+        : xaAirOptLSbposDelParams(bparams, o5)
+    );
+    const n6 = (
+      al_truthy(same)
+        ? xaAirOptLSbposBindSetLoop(bparams, eargs, o6, o6, null)
+        : xaAirOptLSbposDelParams(bparams, o6)
+    );
+    return [nth(0n, st), nth(1n, st), nth(2n, st), nth(3n, st), n4, n5, n6];
+  }
+}
+
+/**
+ * Refines a `br` predecessor's exit state for its true (`is-true-p=t`) or false arm when `bt != bf`, propagating
+ * `sandbox != 2`, positive pointer facts, `fix`, `int` (`fix || bigint`), and deduced `bigint` (`int && !fix`).
+ */
+export function xaAirOptLSbposBrArmState(outPair: unknown, cOp: unknown, isTrueP: unknown, bt: unknown, bf: unknown, info: unknown): unknown {
+  const st = head(outPair);
+  const sbEq2s = tail(outPair);
+  if (((!(al_eq(xaAirVOpTag(cOp), sym("var")))) || (bt === null) || (bf === null) || (bt === bf))) {
+    return st;
+  } else {
+    const cn = xaAirVOpArg1(cOp);
+    const sb = nth(0n, st);
+    const posM = nth(1n, st);
+    const posV = nth(2n, st);
+    const nzV = nth(3n, st);
+    const fixV = nth(4n, st);
+    const intV = nth(5n, st);
+    const bgV = nth(6n, st);
+    const vbM = nth(2n, info);
+    const fixM = nth(3n, info);
+    const nfixM = nth(4n, info);
+    const gt0M = nth(5n, info);
+    const bgM = nth(7n, info);
+    if ((!al_truthy(isTrueP))) {
+      const sb1 = (sbEq2s.has(cn) ? true : sb);
+      const fp = (fixM.get(cn) ?? null);
+      const nfp = (nfixM.get(cn) ?? null);
+      const fx1 = ((nfp === null) ? fixV : xaAirOptLSbposSetPut(fixV, nfp));
+      const in1 = ((nfp === null) ? intV : xaAirOptLSbposSetPut(intV, nfp));
+      const bg1 = (
+        ((!(fp === null)) && al_truthy(xaAirOptLSbposSetHasP(intV, fp)))
+          ? xaAirOptLSbposSetPut(bgV, fp)
+          : bgV
+      );
+      if ((al_eq(sb1, sb) && al_eq(fx1, fixV) && al_eq(in1, intV) && al_eq(bg1, bgV))) {
+        return st;
+      } else {
+        return [sb1, posM, posV, nzV, fx1, in1, bg1];
+      }
+    } else {
+      const gv = (gt0M.get(cn) ?? null);
+      const gp = ((gv === null) ? null : (vbM.get(gv) ?? null));
+      const pos1 = ((gv === null) ? posM : xaAirOptLSbposSetPut(posM, gv));
+      const pv1 = ((gp === null) ? posV : xaAirOptLSbposSetPut(posV, gp));
+      const nz1 = ((gp === null) ? nzV : xaAirOptLSbposSetPut(nzV, gp));
+      const fp = (fixM.get(cn) ?? null);
+      const bp = (bgM.get(cn) ?? null);
+      const nfp = (nfixM.get(cn) ?? null);
+      const fx1 = ((fp === null) ? fixV : xaAirOptLSbposSetPut(fixV, fp));
+      const in0 = ((fp === null) ? intV : xaAirOptLSbposSetPut(intV, fp));
+      const in1 = ((bp === null) ? in0 : xaAirOptLSbposSetPut(in0, bp));
+      const bg0 = ((bp === null) ? bgV : xaAirOptLSbposSetPut(bgV, bp));
+      const bg1 = (
+        ((!(nfp === null)) && al_truthy(xaAirOptLSbposSetHasP(intV, nfp)))
+          ? xaAirOptLSbposSetPut(bg0, nfp)
+          : bg0
+      );
+      return [sb, pos1, pv1, nz1, fx1, in1, bg1];
     }
   }
 }

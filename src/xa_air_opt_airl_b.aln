@@ -2934,3 +2934,66 @@
               (list (xa-air-v-op-arg1 (car (xa-air-inst-args i0))) tid i0 m1 c2)
               nil))
           nil)))))
+
+;; Simultaneously bind block params `params` from incoming `eargs` for a single boolean fact set `old-s` (optionally
+;; also seeding `(facts fix)` params when `fix-fact-p` is true), clearing unmatched params so backedges stay sound.
+(def xa-air-opt-l-sbpos-bind-set-loop (params eargs old-s cur-s fix-fact-p)
+  (if (null params)
+    cur-s
+    (let* ((p (car params))
+           (pn (xa-air-v-param-name p))
+           (pt (xa-air-v-param-type p))
+           (ok (or (and fix-fact-p (xa-air-v-has-fact-p (xa-air-v-param-facts p) "fix"))
+                   (xa-air-opt-l-sbpos-op-is-fix-p (car eargs) pt old-s)))
+           (ns (if ok (xa-air-opt-l-sbpos-set-put cur-s pn) (xa-air-opt-l-sbpos-set-del cur-s pn))))
+      (xa-air-opt-l-sbpos-bind-set-loop (cdr params) (cdr eargs) old-s ns fix-fact-p))))
+
+;; Applies incoming edge argument list `eargs` to target block parameters `bparams` on 7-slot state `st`.
+(def xa-air-opt-l-sbpos-with-edge-params (st bparams eargs)
+  (if (null bparams)
+    st
+    (let* ((same (fx= (xa-list-len bparams) (xa-list-len eargs)))
+           (o4 (nth 4 st)) (o5 (nth 5 st)) (o6 (nth 6 st))
+           (n4 (if same (xa-air-opt-l-sbpos-bind-set-loop bparams eargs o4 o4 t) (xa-air-opt-l-sbpos-del-params bparams o4)))
+           (n5 (if same (xa-air-opt-l-sbpos-bind-set-loop bparams eargs o5 o5 t) (xa-air-opt-l-sbpos-del-params bparams o5)))
+           (n6 (if same (xa-air-opt-l-sbpos-bind-set-loop bparams eargs o6 o6 nil) (xa-air-opt-l-sbpos-del-params bparams o6))))
+      (list (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) n4 n5 n6))))
+
+;; Refines a `br` predecessor's exit state for its true (`is-true-p=t`) or false arm when `bt != bf`, propagating
+;; `sandbox != 2`, positive pointer facts, `fix`, `int` (`fix || bigint`), and deduced `bigint` (`int && !fix`).
+(def xa-air-opt-l-sbpos-br-arm-state (out-pair c-op is-true-p bt bf info)
+  (let ((st (car out-pair))
+        (sb-eq2s (cdr out-pair)))
+    (if (or (not (eq (xa-air-v-op-tag c-op) 'var)) (null bt) (null bf) (fx= bt bf))
+      st
+      (let ((cn (xa-air-v-op-arg1 c-op))
+            (sb (nth 0 st)) (pos-m (nth 1 st)) (pos-v (nth 2 st)) (nz-v (nth 3 st))
+            (fix-v (nth 4 st)) (int-v (nth 5 st)) (bg-v (nth 6 st))
+            (vb-m (nth 2 info)) (fix-m (nth 3 info)) (nfix-m (nth 4 info))
+            (gt0-m (nth 5 info)) (bg-m (nth 7 info)))
+        (if (not is-true-p)
+          (let* ((sb1 (if (has sb-eq2s cn) t sb))
+                 (fp (get fix-m cn))
+                 (nfp (get nfix-m cn))
+                 (fx1 (if (null nfp) fix-v (xa-air-opt-l-sbpos-set-put fix-v nfp)))
+                 (in1 (if (null nfp) int-v (xa-air-opt-l-sbpos-set-put int-v nfp)))
+                 (bg1 (if (and (not (null fp)) (xa-air-opt-l-sbpos-set-has-p int-v fp))
+                        (xa-air-opt-l-sbpos-set-put bg-v fp) bg-v)))
+            (if (and (eq sb1 sb) (eq fx1 fix-v) (eq in1 int-v) (eq bg1 bg-v))
+              st
+              (list sb1 pos-m pos-v nz-v fx1 in1 bg1)))
+          (let* ((gv (get gt0-m cn))
+                 (gp (if (null gv) nil (get vb-m gv)))
+                 (pos1 (if (null gv) pos-m (xa-air-opt-l-sbpos-set-put pos-m gv)))
+                 (pv1 (if (null gp) pos-v (xa-air-opt-l-sbpos-set-put pos-v gp)))
+                 (nz1 (if (null gp) nz-v (xa-air-opt-l-sbpos-set-put nz-v gp)))
+                 (fp (get fix-m cn))
+                 (bp (get bg-m cn))
+                 (nfp (get nfix-m cn))
+                 (fx1 (if (null fp) fix-v (xa-air-opt-l-sbpos-set-put fix-v fp)))
+                 (in0 (if (null fp) int-v (xa-air-opt-l-sbpos-set-put int-v fp)))
+                 (in1 (if (null bp) in0 (xa-air-opt-l-sbpos-set-put in0 bp)))
+                 (bg0 (if (null bp) bg-v (xa-air-opt-l-sbpos-set-put bg-v bp)))
+                 (bg1 (if (and (not (null nfp)) (xa-air-opt-l-sbpos-set-has-p int-v nfp))
+                        (xa-air-opt-l-sbpos-set-put bg0 nfp) bg0)))
+            (list sb pos1 pv1 nz1 fx1 in1 bg1)))))))

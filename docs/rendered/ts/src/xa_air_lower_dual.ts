@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 242 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 245 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -548,36 +548,37 @@ export function xaAirLRccAttachDirect(names: unknown, pm: unknown, rset: unknown
 }
 
 /**
- * True when dual entries may be built: not for an `.xao` unit (other units call its names directly), `--lib`,
+ * True when dual entries may be built: not for an `.xao` unit (other units call its names directly),
  * the sandbox (its step budget counts calls), `--profile` (counters are kept per name) or `--check-contracts`.
+ * `--lib` and `--lib --lib-prefix` compile one closed unit with local `xfn_*` workers while preserving boxed wrappers.
  */
 export function xaAirLDualOnP(cmod: unknown): unknown {
   const op = xaCmodXcmobjpfx(cmod);
-  const lp = xaCmodLibPrefix(cmod);
   return (
     (al_bool((op === null)) || al_equal(al_len(op), 0n)) &&
     (
-      (al_bool((lp === null)) || al_equal(al_len(lp), 0n)) &&
-      (
-        al_bool((xaCmodXcmprof(cmod) === null)) &&
-        (al_bool((!al_truthy(xaCmodSandboxP(cmod)))) && al_bool((!al_truthy(xaCmodContractsP(cmod)))))
-      )
+      al_bool((xaCmodXcmprof(cmod) === null)) &&
+      (al_bool((!al_truthy(xaCmodSandboxP(cmod)))) && al_bool((!al_truthy(xaCmodContractsP(cmod)))))
     )
   );
 }
 
 /**
- * True when W13-B closed-world `raw-mv` / `raw-f64-v2` promotion is enabled for `cmod`: off for `.xao`, `--lib`,
+ * True when W13-B closed-world `raw-mv` / `raw-f64-v2` promotion is enabled for `cmod`: off for `.xao`, `--lib-prefix`,
  * JIT host builds, `--trace`, `--no-typecheck`, `--profile*`, `--check-contracts` and sandboxed builds.
  */
 export function xaAirW13bModeOnP(cmod: unknown): unknown {
+  const lp = xaCmodLibPrefix(cmod);
   return (
     al_truthy(xaAirLDualOnP(cmod))
       ? (
-        al_bool((xaCmodTraceFn(cmod) === null)) &&
+        (al_bool((lp === null)) || al_equal(al_len(lp), 0n)) &&
         (
-          al_bool((!al_truthy(xaCmodNoTypecheckP(cmod)))) &&
-          al_bool((!al_truthy(xaAirM4bPreJitP(cmod))))
+          al_bool((xaCmodTraceFn(cmod) === null)) &&
+          (
+            al_bool((!al_truthy(xaCmodNoTypecheckP(cmod)))) &&
+            al_bool((!al_truthy(xaAirM4bPreJitP(cmod))))
+          )
         )
       )
       : null
@@ -1194,10 +1195,69 @@ function xaAirLDualSyms(names: unknown, acc: unknown): unknown {
  */
 // local
 function xaAirLDualSharedSet(defs: unknown): unknown {
-  const dn = xaAirLDualDefSet(defs, new Map());
+  const dn0 = xaAirLDualDefSet(defs, new Map());
+  const dn = xaAirLDualMarkSafeDefs(defs, dn0, new Map(), dn0);
   const lk = xaAirLDualLeakMap(defs, dn, new Map());
   const cls = xaAirLDualClassFix(defs, dn, lk, new Map(), al_wrap((al_wrap((2n * xaListLen(defs))) + 4n)));
   return xaAirLDualFilter(mapKeys(cls), cls, true, new Map());
+}
+
+/**
+ * Collect parameter indices of `names` as a hash set (`idx -> t`) whose every occurrence in `body` is a direct unboxed
+ * `f64` builtin operand (`occ == safe`, zero escapes, zero tail returns), in a single O(|names| + |body|) pass.
+ */
+// local
+function xaAirLDualPureF64Params(names: unknown, body: unknown, dn0: unknown): unknown {
+  const tmap = xaAirLDualNameSet(names, new Map());
+  if ((al_len(tmap) === 0n)) {
+    return null;
+  } else {
+    const cs = xaAirLDualCountAll(body, tmap, dn0, new Map(), new Map(), new Map(), new Map());
+    const m = xaAirLDualPureF64Pick(names, head(cs), tail(cs), 0n, new Map());
+    if ((al_len(m) > 0n)) {
+      return m;
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Pick indices `i` of `names` with `occ[pn] > 0` and `occ[pn] == safe[pn]` into hash map `acc`. */
+// local
+function xaAirLDualPureF64Pick(names: unknown, occ: unknown, safe: unknown, i: unknown, acc: unknown): unknown {
+  if ((!pairp(names))) {
+    return acc;
+  } else {
+    const pn = head(names);
+    const o = (stringp(pn) ? xaAirLDualCntGet(occ, pn) : 0n);
+    const s = (stringp(pn) ? xaAirLDualCntGet(safe, pn) : 0n);
+    return xaAirLDualPureF64Pick(tail(names), occ, safe, al_wrap((i + 1n)), (((o > 0n) && (o === s)) ? mapPut(acc, i, true) : acc));
+  }
+}
+
+/**
+ * Enrich `dn` (`name -> t`) with `name -> safe-param-index-map` for unique pure/`!ffi` non-shadowed definitions that
+ * consume those parameters strictly via direct unboxed `f64` builtins (so calls like `(fin? x)` never escape `x`).
+ */
+// local
+function xaAirLDualMarkSafeDefs(defs: unknown, dn0: unknown, seen: unknown, acc: unknown): unknown {
+  if ((defs === null)) {
+    return acc;
+  } else {
+    const d = head(defs);
+    const nm = nth(0n, d);
+    if ((!stringp(nm))) {
+      return xaAirLDualMarkSafeDefs(tail(defs), dn0, seen, acc);
+    } else if (al_truthy(xaSbHasP(nm, seen))) {
+      return xaAirLDualMarkSafeDefs(tail(defs), dn0, seen, xaSbPut(nm, true, acc));
+    } else if (((al_equal(nth(3n, d), 0n) || al_equal(nth(3n, d), xaAirCapBit("ffi"))) &&
+      (!al_truthy(xaAirLDualShadowP(d))))) {
+      const ps = xaAirLDualPureF64Params(nth(9n, d), (pairp(nth(4n, d)) ? nth(4n, d) : null), dn0);
+      return xaAirLDualMarkSafeDefs(tail(defs), dn0, xaSbPut(nm, true, seen), (mapp(ps) ? xaSbPut(nm, ps, acc) : acc));
+    } else {
+      return xaAirLDualMarkSafeDefs(tail(defs), dn0, xaSbPut(nm, true, seen), acc);
+    }
+  }
 }
 
 /**
@@ -1311,7 +1371,8 @@ function xaAirLDualClassRound(defs: unknown, dn: unknown, lk: unknown, cls: unkn
     const d = head(defs);
     const nm = nth(0n, d);
     const old = (stringp(nm) ? xaSbGetVal(nm, cls) : null);
-    const new_ = (((!stringp(nm)) || al_eq(old, sym("all"))) ? old : (((!(al_equal(nth(3n, d), 0n))) || al_truthy(xaAirLDualShadowP(d))) ? sym("all") : xaAirLDualUnleaked(xaAirLDualClassP(xaAirLDualTailItems(d), dn, cls, old), xaSbGetVal(nm, lk))));
+    const new_ = (((!stringp(nm)) || al_eq(old, sym("all"))) ? old : (((!(al_equal(nth(3n, d), 0n) || al_equal(nth(3n, d), xaAirCapBit("ffi")))) ||
+      al_truthy(xaAirLDualShadowP(d))) ? sym("all") : xaAirLDualUnleaked(xaAirLDualClassP(xaAirLDualTailItems(d), dn, cls, old), xaSbGetVal(nm, lk))));
     const grew = al_bool((!(al_equal(new_, old))));
     return xaAirLDualClassRound(tail(defs), dn, lk, (al_truthy(grew) ? xaSbPut(nm, new_, cls) : cls), (al_truthy(changed) ? changed : grew));
   }
@@ -1362,28 +1423,46 @@ function xaAirLDualLeakMap(defs: unknown, dn: unknown, acc: unknown): unknown {
   }
 }
 
-/** Indices from `i` of the names of `names` with another use in the forms `body` (xa-air-l-dual-leak-map), onto `acc`. */
+/**
+ * Indices from `i` of the names of `names` with another use in the forms `body` (xa-air-l-dual-leak-map), onto `acc`,
+ * computing `occ`, `safe`, `tailc`, and `tailargs` for all parameters in O(|names| + |body|).
+ */
 // local
 function xaAirLDualLeaky(names: unknown, body: unknown, dn: unknown, i: unknown, acc: unknown): unknown {
+  const tmap = xaAirLDualNameSet(names, new Map());
+  if ((al_len(tmap) === 0n)) {
+    return acc;
+  } else {
+    const rb = xaAirLDualCollectBinders(body, new Map());
+    const cs = xaAirLDualCountAll(body, tmap, dn, tmap, rb, new Map(), new Map());
+    const tl = xaAirLDualPushLast(body, null);
+    const tc = xaAirLDualCountTailc(tl, tmap, new Map());
+    const ta = xaAirLDualCountTailargs(tl, tmap, dn, new Map());
+    return xaAirLDualLeakyPick(names, head(cs), tail(cs), tc, ta, i, acc);
+  }
+}
+
+/** Collect indices from `i` where `occ[nm] != safe[nm] + tailc[nm] + tailargs[nm]`. */
+// local
+function xaAirLDualLeakyPick(names: unknown, occ: unknown, safe: unknown, tc: unknown, ta: unknown, i: unknown, acc: unknown): unknown {
   if ((!pairp(names))) {
     return acc;
   } else {
-    return xaAirLDualLeaky(tail(names), body, dn, al_wrap((i + 1n)), (
-      (stringp(head(names)) &&
-        (!(xaAirLDualOcc(body, head(names), 0n) === al_wrap((xaAirLDualSafe(body, head(names), dn, 0n) + al_wrap((xaAirLDualTailc(xaAirLDualPushLast(body, null), head(names), 0n) + xaAirLDualTailargs(xaAirLDualPushLast(body, null), head(names), dn, 0n))))))))
-        ? cons(i, acc)
-        : acc
-    ));
+    const nm = head(names);
+    const leak = (
+      stringp(nm) &&
+      al_bool((!(xaAirLDualCntGet(occ, nm) === al_wrap((xaAirLDualCntGet(safe, nm) + al_wrap((xaAirLDualCntGet(tc, nm) + xaAirLDualCntGet(ta, nm))))))))
+    );
+    return xaAirLDualLeakyPick(tail(names), occ, safe, tc, ta, al_wrap((i + 1n)), (al_truthy(leak) ? cons(i, acc) : acc));
   }
 }
 
 /**
- * Arguments that are the symbol named `n` of the calls of definitions of `dn` in the tail positions of worklist `stk`
- * that end the function (not a `cond` test or an `and`/`or` operand before the last), onto `acc`: such a call hands
- * the argument back only as its callee's class says.
+ * Single-pass O(|tail|) counter for arguments in `targets` of calls to definitions of `dn` in the tail positions of
+ * worklist `stk` that end the function (not a `cond` test or an `and`/`or` operand before the last), onto map `acc`.
  */
 // local
-function xaAirLDualTailargs(stk: unknown, n: unknown, dn: unknown, acc: unknown): unknown {
+function xaAirLDualCountTailargs(stk: unknown, targets: unknown, dn: unknown, acc: unknown): unknown {
   if ((stk === null)) {
     return acc;
   } else {
@@ -1392,23 +1471,23 @@ function xaAirLDualTailargs(stk: unknown, n: unknown, dn: unknown, acc: unknown)
     const h = ((pairp(e) && symbolp(head(e)) && (!(head(e) === null))) ? symbolToString(head(e)) : "");
     const args = (pairp(e) ? tail(e) : null);
     if ((!pairp(e))) {
-      return xaAirLDualTailargs(rem, n, dn, acc);
+      return xaAirLDualCountTailargs(rem, targets, dn, acc);
     } else if (al_equal(h, "if")) {
-      return xaAirLDualTailargs(xaAirLRccPushAll((pairp(args) ? tail(args) : null), rem), n, dn, acc);
+      return xaAirLDualCountTailargs(xaAirLRccPushAll((pairp(args) ? tail(args) : null), rem), targets, dn, acc);
     } else if (al_equal(h, "cond")) {
-      return xaAirLDualTailargs(xaAirLDualBodyLasts(args, rem), n, dn, acc);
+      return xaAirLDualCountTailargs(xaAirLDualBodyLasts(args, rem), targets, dn, acc);
     } else if (al_equal(h, "case")) {
-      return xaAirLDualTailargs(xaAirLDualBodyLasts((pairp(args) ? tail(args) : null), rem), n, dn, acc);
+      return xaAirLDualCountTailargs(xaAirLDualBodyLasts((pairp(args) ? tail(args) : null), rem), targets, dn, acc);
     } else if ((al_equal(h, "progn") || al_equal(h, "and") || al_equal(h, "or"))) {
-      return xaAirLDualTailargs(xaAirLDualPushLast(args, rem), n, dn, acc);
+      return xaAirLDualCountTailargs(xaAirLDualPushLast(args, rem), targets, dn, acc);
     } else if ((al_equal(h, "when") || al_equal(h, "unless") || al_equal(h, "let") || al_equal(h, "let*"))) {
-      return xaAirLDualTailargs(xaAirLDualPushLast((pairp(args) ? tail(args) : null), rem), n, dn, acc);
+      return xaAirLDualCountTailargs(xaAirLDualPushLast((pairp(args) ? tail(args) : null), rem), targets, dn, acc);
     } else if ((al_equal(h, "mv-let") || al_equal(h, "bind"))) {
-      return xaAirLDualTailargs(xaAirLDualPushLast(((pairp(args) && pairp(tail(args))) ? tail(tail(args)) : null), rem), n, dn, acc);
+      return xaAirLDualCountTailargs(xaAirLDualPushLast(((pairp(args) && pairp(tail(args))) ? tail(tail(args)) : null), rem), targets, dn, acc);
     } else if (al_truthy(xaSbHasP(h, dn))) {
-      return xaAirLDualTailargs(rem, n, dn, xaAirLDualOccArgs(args, n, acc));
+      return xaAirLDualCountTailargs(rem, targets, dn, xaAirLDualCountAllArgs(args, targets, acc));
     } else {
-      return xaAirLDualTailargs(rem, n, dn, acc);
+      return xaAirLDualCountTailargs(rem, targets, dn, acc);
     }
   }
 }
@@ -1578,38 +1657,44 @@ function xaAirLDualFreshOpP(bn: unknown): unknown {
             (
               al_equal(bn, "f64sqrt") ||
               (
-                al_equal(bn, "f64-floor") ||
+                al_equal(bn, "f64-fma") ||
                 (
-                  al_equal(bn, "f64-ceil") ||
+                  al_equal(bn, "f32-fma") ||
                   (
-                    al_equal(bn, "f64-trunc") ||
+                    al_equal(bn, "f64-floor") ||
                     (
-                      al_equal(bn, "f64-vec-ref") ||
+                      al_equal(bn, "f64-ceil") ||
                       (
-                        al_equal(bn, "f32-vec-ref") ||
+                        al_equal(bn, "f64-trunc") ||
                         (
-                          al_equal(bn, "f64-vec-dot") ||
+                          al_equal(bn, "f64-vec-ref") ||
                           (
-                            al_equal(bn, "f32-vec-dot") ||
+                            al_equal(bn, "f32-vec-ref") ||
                             (
-                              al_equal(bn, "f32-vec-dot-at") ||
+                              al_equal(bn, "f64-vec-dot") ||
                               (
-                                al_equal(bn, "f64-vec-sum") ||
+                                al_equal(bn, "f32-vec-dot") ||
                                 (
-                                  al_equal(bn, "f32-vec-sum") ||
+                                  al_equal(bn, "f32-vec-dot-at") ||
                                   (
-                                    al_equal(bn, "ext-bytes-f32-dot-at") ||
+                                    al_equal(bn, "f64-vec-sum") ||
                                     (
-                                      al_equal(bn, "ext-bytes-f32-l2-at") ||
+                                      al_equal(bn, "f32-vec-sum") ||
                                       (
-                                        al_equal(bn, "__xa_raw_f64_ref") ||
+                                        al_equal(bn, "ext-bytes-f32-dot-at") ||
                                         (
-                                          al_equal(bn, "bits->f64") ||
+                                          al_equal(bn, "ext-bytes-f32-l2-at") ||
                                           (
-                                            al_equal(bn, "bytes-f64-at") ||
+                                            al_equal(bn, "__xa_raw_f64_ref") ||
                                             (
-                                              al_equal(bn, "ffi-read-f64") ||
-                                              (al_equal(bn, "ffi-read-f32") || (al_equal(bn, "ffi-f64-dot-ptr") || al_equal(bn, "error")))
+                                              al_equal(bn, "bits->f64") ||
+                                              (
+                                                al_equal(bn, "bytes-f64-at") ||
+                                                (
+                                                  al_equal(bn, "ffi-read-f64") ||
+                                                  (al_equal(bn, "ffi-read-f32") || (al_equal(bn, "ffi-f64-dot-ptr") || al_equal(bn, "error")))
+                                                )
+                                              )
                                             )
                                           )
                                         )
@@ -1743,22 +1828,70 @@ function xaAirLDualLetBinds(bs: unknown, body: unknown, star: unknown, bd0: unkn
   if ((!pairp(bs))) {
     return bd;
   } else {
-    const b = head(bs);
-    const n = xaAirLDualBinderName(b);
-    const v = (
-      (stringp(n) &&
-        pairp(b) &&
-        pairp(tail(b)) &&
-        (tail(tail(b)) === null) &&
-        al_truthy(xaAirLDualClearP(n, xaAppendFast(tail(bs), body), body, dn)))
-        ? cons(sym("let"), cons(nth(1n, b), (al_truthy(star) ? bd : bd0)))
-        : true
-    );
-    return xaAirLDualLetBinds(tail(bs), body, star, bd0, (stringp(n) ? xaSbPut(n, v, bd) : bd), dn);
+    const tmap = xaAirLDualLetTmap(bs, new Map());
+    const rb = xaAirLDualCollectBinders(xaAppendFast(bs, body), tmap);
+    const cs0 = xaAirLDualCountAll(body, tmap, dn, bd, rb, new Map(), new Map());
+    const tc0 = xaAirLDualCountTailc(xaAirLDualPushLast(body, null), tmap, new Map());
+    const clrs = xaAirLDualLetClearRev(reverse(bs), tmap, dn, bd, rb, head(cs0), tail(cs0), tc0, null);
+    return xaAirLDualLetBindApply(bs, clrs, star, bd0, bd);
   }
 }
 
-/** Name a binder (`name`, `(name init)` or `((name type) init)`) introduces, or nil. */
+/** Hash set of binder names introduced by `let`/`let*` bindings `bs`. */
+// local
+function xaAirLDualLetTmap(bs: unknown, acc: unknown): unknown {
+  if ((!pairp(bs))) {
+    return acc;
+  } else {
+    const n = xaAirLDualBinderName(head(bs));
+    return xaAirLDualLetTmap(tail(bs), (stringp(n) ? xaSbPut(n, true, acc) : acc));
+  }
+}
+
+/** Walk reversed `let`/`let*` bindings right-to-left in one O(|bs| + |body|) pass, returning per-binder clear flags. */
+// local
+function xaAirLDualLetClearRev(rbs: unknown, tmap: unknown, dn: unknown, bd: unknown, rb: unknown, occ: unknown, safe: unknown, tc: unknown, acc: unknown): unknown {
+  if ((!pairp(rbs))) {
+    return acc;
+  } else {
+    const b = head(rbs);
+    const n = xaAirLDualBinderName(b);
+    const clr = (
+      stringp(n) &&
+      (
+        pairp(b) &&
+        (
+          pairp(tail(b)) &&
+          (
+            al_bool((tail(tail(b)) === null)) &&
+            al_bool((xaAirLDualCntGet(occ, n) === al_wrap((xaAirLDualCntGet(safe, n) + xaAirLDualCntGet(tc, n)))))
+          )
+        )
+      )
+    );
+    const cs1 = xaAirLDualCountAll([b], tmap, dn, bd, rb, occ, safe);
+    return xaAirLDualLetClearRev(tail(rbs), tmap, dn, bd, rb, head(cs1), tail(cs1), tc, cons(clr, acc));
+  }
+}
+
+/** Apply precomputed per-binder clear flags onto `bd` in original left-to-right binding order. */
+// local
+function xaAirLDualLetBindApply(bs: unknown, clrs: unknown, star: unknown, bd0: unknown, bd: unknown): unknown {
+  if ((!pairp(bs))) {
+    return bd;
+  } else {
+    const b = head(bs);
+    const n = xaAirLDualBinderName(b);
+    const v = (
+      al_truthy(head(clrs))
+        ? cons(sym("let"), cons(nth(1n, b), (al_truthy(star) ? bd : bd0)))
+        : true
+    );
+    return xaAirLDualLetBindApply(tail(bs), tail(clrs), star, bd0, (stringp(n) ? xaSbPut(n, v, bd) : bd));
+  }
+}
+
+/** Name a binder (`name`, `(name init)` or `((name type) init)` ) introduces, or nil. */
 export function xaAirLDualBinderName(b: unknown): unknown {
   if (stringp(b)) {
     return b;
@@ -1772,75 +1905,46 @@ export function xaAirLDualBinderName(b: unknown): unknown {
 }
 
 /**
- * True when every occurrence of the variable named `n` in the forms `scope` (the later binders and the body) is a
- * tail result of `body` or a direct operand of an unboxed f64 builtin, so its object can leave only as the result. Any
- * other use, a rebinding included, counts against it.
+ * Single-pass O(|stk|) counter for all symbol names in `targets`, returning `(occ-map . safe-map)` where `safe-map`
+ * counts direct unboxed `f64` builtin operands and non-escaping `dn` helper arguments (using O(1) shadow/rebind maps).
  */
 // local
-function xaAirLDualClearP(n: unknown, scope: unknown, body: unknown, dn: unknown): unknown {
-  return al_bool((xaAirLDualOcc(scope, n, 0n) === al_wrap((xaAirLDualSafe(scope, n, dn, 0n) + xaAirLDualTailc(xaAirLDualPushLast(body, null), n, 0n)))));
-}
-
-/** Occurrences of the symbol named `n` anywhere in the forms of worklist `stk`, onto `acc`. */
-// local
-function xaAirLDualOcc(stk: unknown, n: unknown, acc: unknown): unknown {
+function xaAirLDualCountAll(stk: unknown, targets: unknown, dn: unknown, bd: unknown, rb: unknown, occ: unknown, safe: unknown): unknown {
   if ((stk === null)) {
-    return acc;
-  } else if (pairp(head(stk))) {
-    return xaAirLDualOcc(xaAirLRccPushAll(head(stk), tail(stk)), n, acc);
-  } else if (al_truthy(xaAirLDualSymIsP(head(stk), n))) {
-    return xaAirLDualOcc(tail(stk), n, al_wrap((acc + 1n)));
-  } else {
-    return xaAirLDualOcc(tail(stk), n, acc);
-  }
-}
-
-/**
- * Occurrences of the symbol named `n` in the forms of worklist `stk` as a direct operand of an f64 builtin that the
- * unboxed convention consumes unboxed (xa-air-l-rcc-f64-op-class) and that neither keeps nor returns it.
- */
-// local
-function xaAirLDualSafe(stk: unknown, n: unknown, dn: unknown, acc: unknown): unknown {
-  if ((stk === null)) {
-    return acc;
+    return cons(occ, safe);
   } else if ((!pairp(head(stk)))) {
-    return xaAirLDualSafe(tail(stk), n, dn, acc);
+    const s = head(stk);
+    const nm = ((symbolp(s) && (!(s === null))) ? symbolToString(s) : null);
+    return xaAirLDualCountAll(tail(stk), targets, dn, bd, rb, ((stringp(nm) && al_truthy(xaSbHasP(nm, targets))) ? xaAirLDualCntInc(occ, nm) : occ), safe);
   } else {
     const e = head(stk);
     const hd = ((symbolp(head(e)) && (!(head(e) === null))) ? symbolToString(head(e)) : null);
-    const k = (
-      (stringp(hd) &&
-        (!(al_truthy(xaSbHasP(hd, dn)))) &&
-        (xaAirLRccF64OpClass(xaBiName(hd), null) > 0n))
-        ? xaAirLDualOccArgs(tail(e), n, 0n)
-        : 0n
-    );
-    return xaAirLDualSafe(xaAirLRccPushAll(e, tail(stk)), n, dn, al_wrap((acc + k)));
+    const dv = (stringp(hd) ? xaSbGetVal(hd, dn) : null);
+    const bn = ((stringp(hd) && (dv === null)) ? xaBiName(hd) : null);
+    const nsafe = ((mapp(dv) && (!(al_truthy(xaSbHasP(hd, bd)))) && (!(al_truthy(xaSbHasP(hd, rb))))) ? xaAirLDualCountSafeArgs(tail(e), targets, dv, 0n, safe) : ((bn === null) ? safe : ((xaAirLRccF64OpClass(bn, null) > 0n) ? xaAirLDualCountAllArgs(tail(e), targets, safe) : (((al_equal(bn, "ffi-write-f64") ||
+        al_equal(bn, "ffi-write-f32") ||
+        al_equal(bn, "f64-vec-set") ||
+        al_equal(bn, "f32-vec-set")) &&
+      (xaListLen(e) === 4n) &&
+      symbolp(nth(3n, e)) &&
+      (!(nth(3n, e) === null))) ? (() => {
+      const an = symbolToString(nth(3n, e));
+      if (al_truthy(xaSbHasP(an, targets))) {
+        return xaAirLDualCntInc(safe, an);
+      } else {
+        return safe;
+      }
+    })() : safe))));
+    return xaAirLDualCountAll(xaAirLRccPushAll(e, tail(stk)), targets, dn, bd, rb, occ, nsafe);
   }
-}
-
-/** Elements of `xs` that are the symbol named `n`, onto `acc`. */
-// local
-function xaAirLDualOccArgs(xs: unknown, n: unknown, acc: unknown): unknown {
-  if ((!pairp(xs))) {
-    return acc;
-  } else {
-    return xaAirLDualOccArgs(tail(xs), n, (al_truthy(xaAirLDualSymIsP(head(xs), n)) ? al_wrap((acc + 1n)) : acc));
-  }
-}
-
-/** True when `x` is the symbol named `n`. */
-// local
-function xaAirLDualSymIsP(x: unknown, n: unknown): unknown {
-  return (symbolp(x) && (al_bool((!(x === null))) && al_equal(symbolToString(x), n)));
 }
 
 /**
- * Tail results of the forms of worklist `stk` that are the symbol named `n`, onto `acc` (the tail positions of
- * xa-air-l-dual-tails).
+ * Single-pass O(|tail|) counter for tail results of worklist `stk` matching symbols in `targets`, onto map `acc`
+ * (exact tail positions of xa-air-l-dual-tails, including `cond`/`case` test-only clauses, `and`/`or` operands, and `->>`).
  */
 // local
-function xaAirLDualTailc(stk: unknown, n: unknown, acc: unknown): unknown {
+function xaAirLDualCountTailc(stk: unknown, targets: unknown, acc: unknown): unknown {
   if ((stk === null)) {
     return acc;
   } else {
@@ -1849,25 +1953,26 @@ function xaAirLDualTailc(stk: unknown, n: unknown, acc: unknown): unknown {
     const h = ((pairp(e) && symbolp(head(e)) && (!(head(e) === null))) ? symbolToString(head(e)) : "");
     const args = (pairp(e) ? tail(e) : null);
     if ((!pairp(e))) {
-      return xaAirLDualTailc(rem, n, (al_truthy(xaAirLDualSymIsP(e, n)) ? al_wrap((acc + 1n)) : acc));
+      const nm = ((symbolp(e) && (!(e === null))) ? symbolToString(e) : null);
+      return xaAirLDualCountTailc(rem, targets, ((stringp(nm) && al_truthy(xaSbHasP(nm, targets))) ? xaAirLDualCntInc(acc, nm) : acc));
     } else if (al_equal(h, "if")) {
-      return xaAirLDualTailc(xaAirLRccPushAll((pairp(args) ? tail(args) : null), rem), n, acc);
+      return xaAirLDualCountTailc(xaAirLRccPushAll((pairp(args) ? tail(args) : null), rem), targets, acc);
     } else if (al_equal(h, "cond")) {
-      return xaAirLDualTailc(xaAirLDualClauseLasts(args, rem), n, acc);
+      return xaAirLDualCountTailc(xaAirLDualClauseLasts(args, rem), targets, acc);
     } else if (al_equal(h, "case")) {
-      return xaAirLDualTailc(xaAirLDualClauseLasts((pairp(args) ? tail(args) : null), rem), n, acc);
+      return xaAirLDualCountTailc(xaAirLDualClauseLasts((pairp(args) ? tail(args) : null), rem), targets, acc);
     } else if (al_equal(h, "progn")) {
-      return xaAirLDualTailc(xaAirLDualPushLast(args, rem), n, acc);
+      return xaAirLDualCountTailc(xaAirLDualPushLast(args, rem), targets, acc);
     } else if ((al_equal(h, "when") || al_equal(h, "unless") || al_equal(h, "let") || al_equal(h, "let*"))) {
-      return xaAirLDualTailc(xaAirLDualPushLast((pairp(args) ? tail(args) : null), rem), n, acc);
+      return xaAirLDualCountTailc(xaAirLDualPushLast((pairp(args) ? tail(args) : null), rem), targets, acc);
     } else if ((al_equal(h, "mv-let") || al_equal(h, "bind"))) {
-      return xaAirLDualTailc(xaAirLDualPushLast(((pairp(args) && pairp(tail(args))) ? tail(tail(args)) : null), rem), n, acc);
+      return xaAirLDualCountTailc(xaAirLDualPushLast(((pairp(args) && pairp(tail(args))) ? tail(tail(args)) : null), rem), targets, acc);
     } else if ((al_equal(h, "and") || al_equal(h, "or"))) {
-      return xaAirLDualTailc(xaAirLRccPushAll(args, rem), n, acc);
+      return xaAirLDualCountTailc(xaAirLRccPushAll(args, rem), targets, acc);
     } else if ((al_equal(h, "->>") && pairp(args) && (tail(args) === null))) {
-      return xaAirLDualTailc(cons(head(args), rem), n, acc);
+      return xaAirLDualCountTailc(cons(head(args), rem), targets, acc);
     } else {
-      return xaAirLDualTailc(rem, n, acc);
+      return xaAirLDualCountTailc(rem, targets, acc);
     }
   }
 }

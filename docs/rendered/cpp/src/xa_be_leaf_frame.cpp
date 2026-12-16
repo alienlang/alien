@@ -1887,6 +1887,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       case int64_t{135}:
       case int64_t{143}:
       case int64_t{245}:
+      case int64_t{261}:
       {
         if (al_truthy(xa_be_x64_leaf_i32_p(al_nth(int64_t{3}, ins)))) {
           return xa_be_x64_leaf_rbits(ins, sexp(int64_t{1}, int64_t{2}), rmask, int64_t{0});
@@ -2689,6 +2690,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             case int64_t{245}:
             case int64_t{246}:
             case int64_t{247}:
+            case int64_t{261}:
             case int64_t{266}:
             {
               if (al_equal(al_nth(int64_t{1}, ins), scratch)) {
@@ -3439,6 +3441,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       case int64_t{114}:
       case int64_t{115}:
       case int64_t{197}:
+      case int64_t{261}:
       {
         return int64_t{4};
       }
@@ -3599,6 +3602,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         case int64_t{135}:
         case int64_t{143}:
         case int64_t{245}:
+        case int64_t{261}:
         case int64_t{95}:
         case int64_t{114}:
         {

@@ -733,7 +733,7 @@ private fun xavAmirRtFfiAllowP(lbl: String): Boolean {
                     lbl == "rt_ffi_cstr_to_val")
             }
             101L -> {
-                return lbl == "rt_ffi_ext_bytes_wrap"
+                return (lbl == "rt_ffi_err_int_ovf" || lbl == "rt_ffi_ext_bytes_wrap")
             }
             102L -> {
                 return (lbl == "rt_ffi_f64_dot_norm_ptr" ||
@@ -773,7 +773,9 @@ private fun xavAmirRtFfiAllowP(lbl: String): Boolean {
                     lbl == "rt_ffi_read_bytes_into" ||
                     lbl == "rt_ffi_read_cstr" ||
                     lbl == "rt_ffi_read_f32" ||
+                    lbl == "rt_ffi_read_f32_u" ||
                     lbl == "rt_ffi_read_f64" ||
+                    lbl == "rt_ffi_read_f64_u" ||
                     lbl == "rt_ffi_read_f64_vec" ||
                     lbl == "rt_ffi_read_f64_vec_into" ||
                     lbl == "rt_ffi_read_i32" ||
@@ -819,7 +821,9 @@ private fun xavAmirRtFfiAllowP(lbl: String): Boolean {
             119L -> {
                 return (lbl == "rt_ffi_write_bytes" ||
                     lbl == "rt_ffi_write_f32" ||
+                    lbl == "rt_ffi_write_f32_u" ||
                     lbl == "rt_ffi_write_f64" ||
+                    lbl == "rt_ffi_write_f64_u" ||
                     lbl == "rt_ffi_write_f64_vec" ||
                     lbl == "rt_ffi_write_i32" ||
                     lbl == "rt_ffi_write_i32_vec" ||
@@ -2100,10 +2104,16 @@ private fun xavAmirRtArityFfi(nm: String): Long {
                 }
             }
             101L -> {
-                if (nm == "rt_ffi_ext_bytes_wrap") {
-                    return 1L
-                } else {
-                    return -1L
+                when {
+                    nm == "rt_ffi_err_int_ovf" -> {
+                        return 0L
+                    }
+                    nm == "rt_ffi_ext_bytes_wrap" -> {
+                        return 1L
+                    }
+                    else -> {
+                        return -1L
+                    }
                 }
             }
             102L -> {
@@ -2198,7 +2208,9 @@ private fun xavAmirRtArityFfi(nm: String): Long {
                     (nm == "rt_ffi_read_bytes" ||
                         nm == "rt_ffi_read_cstr" ||
                         nm == "rt_ffi_read_f32" ||
+                        nm == "rt_ffi_read_f32_u" ||
                         nm == "rt_ffi_read_f64" ||
+                        nm == "rt_ffi_read_f64_u" ||
                         nm == "rt_ffi_read_f64_vec" ||
                         nm == "rt_ffi_read_i32" ||
                         nm == "rt_ffi_read_i32_vec" ||
@@ -2274,6 +2286,9 @@ private fun xavAmirRtArityFfi(nm: String): Long {
             }
             119L -> {
                 when {
+                    (nm == "rt_ffi_write_f32_u" || nm == "rt_ffi_write_f64_u") -> {
+                        return 2L
+                    }
                     (nm == "rt_ffi_write_bytes" ||
                         nm == "rt_ffi_write_f32" ||
                         nm == "rt_ffi_write_f64" ||

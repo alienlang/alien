@@ -891,7 +891,7 @@ func xavAmirRtFfiAllowP(lbl string) bool {
 				alEqual(lbl, "rt_ffi_crc32c") ||
 				alEqual(lbl, "rt_ffi_cstr_to_val"))
 		case 101:
-			return alEqual(lbl, "rt_ffi_ext_bytes_wrap")
+			return (alEqual(lbl, "rt_ffi_err_int_ovf") || alEqual(lbl, "rt_ffi_ext_bytes_wrap"))
 		case 102:
 			return (alEqual(lbl, "rt_ffi_f64_dot_norm_ptr") ||
 				alEqual(lbl, "rt_ffi_f64_dot_ptr") ||
@@ -924,7 +924,9 @@ func xavAmirRtFfiAllowP(lbl string) bool {
 				alEqual(lbl, "rt_ffi_read_bytes_into") ||
 				alEqual(lbl, "rt_ffi_read_cstr") ||
 				alEqual(lbl, "rt_ffi_read_f32") ||
+				alEqual(lbl, "rt_ffi_read_f32_u") ||
 				alEqual(lbl, "rt_ffi_read_f64") ||
+				alEqual(lbl, "rt_ffi_read_f64_u") ||
 				alEqual(lbl, "rt_ffi_read_f64_vec") ||
 				alEqual(lbl, "rt_ffi_read_f64_vec_into") ||
 				alEqual(lbl, "rt_ffi_read_i32") ||
@@ -966,7 +968,9 @@ func xavAmirRtFfiAllowP(lbl string) bool {
 		case 119:
 			return (alEqual(lbl, "rt_ffi_write_bytes") ||
 				alEqual(lbl, "rt_ffi_write_f32") ||
+				alEqual(lbl, "rt_ffi_write_f32_u") ||
 				alEqual(lbl, "rt_ffi_write_f64") ||
+				alEqual(lbl, "rt_ffi_write_f64_u") ||
 				alEqual(lbl, "rt_ffi_write_f64_vec") ||
 				alEqual(lbl, "rt_ffi_write_i32") ||
 				alEqual(lbl, "rt_ffi_write_i32_vec") ||
@@ -2033,7 +2037,9 @@ func xavAmirRtArityFfi(nm string) int64 {
 				return -1
 			}
 		case 101:
-			if alEqual(nm, "rt_ffi_ext_bytes_wrap") {
+			if alEqual(nm, "rt_ffi_err_int_ovf") {
+				return 0
+			} else if alEqual(nm, "rt_ffi_ext_bytes_wrap") {
 				return 1
 			} else {
 				return -1
@@ -2104,7 +2110,9 @@ func xavAmirRtArityFfi(nm string) int64 {
 			if (alEqual(nm, "rt_ffi_read_bytes") ||
 				alEqual(nm, "rt_ffi_read_cstr") ||
 				alEqual(nm, "rt_ffi_read_f32") ||
+				alEqual(nm, "rt_ffi_read_f32_u") ||
 				alEqual(nm, "rt_ffi_read_f64") ||
+				alEqual(nm, "rt_ffi_read_f64_u") ||
 				alEqual(nm, "rt_ffi_read_f64_vec") ||
 				alEqual(nm, "rt_ffi_read_i32") ||
 				alEqual(nm, "rt_ffi_read_i32_vec") ||
@@ -2166,7 +2174,9 @@ func xavAmirRtArityFfi(nm string) int64 {
 				return -1
 			}
 		case 119:
-			if (alEqual(nm, "rt_ffi_write_bytes") ||
+			if (alEqual(nm, "rt_ffi_write_f32_u") || alEqual(nm, "rt_ffi_write_f64_u")) {
+				return 2
+			} else if (alEqual(nm, "rt_ffi_write_bytes") ||
 				alEqual(nm, "rt_ffi_write_f32") ||
 				alEqual(nm, "rt_ffi_write_f64") ||
 				alEqual(nm, "rt_ffi_write_f64_vec") ||

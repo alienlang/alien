@@ -488,14 +488,17 @@ private func xaAirOptHFactsCheckSource(_ xvar: Any?, _ kf: Any?, _ carcdrM: Any?
     }
 }
 
-/// Infers an opcode's result fact, including fixnum add/sub when the range evidence rules out overflow.
-private func xaAirOptHFactsResult(_ singleDst: Any?, _ opstr: Any?, _ args: Any?, _ cintM: Any?, _ shr1M: Any?) -> Any? {
+/// Infers an opcode's result fact, including `(kind f64)` on generic arithmetic over two proven `f64` operands
+/// and fixnum add/sub when range evidence rules out overflow.
+private func xaAirOptHFactsResult(_ singleDst: Any?, _ opstr: Any?, _ args: Any?, _ cintM: Any?, _ shr1M: Any?, _ fm: Any?) -> Any? {
     let pf0 = (singleDst != nil ? xaAirOptHDefProvenFact(opstr, args) : nil)
-    if (pf0 == nil &&
-        singleDst != nil &&
-        (opstr == "h.add" || opstr == "h.sub") &&
-        pairp(args) &&
-        pairp(args.1)) {
+    if (pf0 != nil || !(singleDst != nil) || !pairp(args) || !pairp(args.1)) {
+        return pf0
+    } else if (xaAirH2lGenF64Lop(opstr) != nil &&
+        (xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(0, args), fm), "f64")) != nil &&
+        (xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(1, args), fm), "f64")) != nil) {
+        return ["kind", "f64"]
+    } else if (opstr == "h.add" || opstr == "h.sub") {
         let a0 = nth(0, args)
         let a1 = nth(1, args)
         if (((xaAirOptHOpSmallConstP(a0, cintM)) != nil && (xaAirOptHOpShr1P(a1, shr1M)) != nil) ||
@@ -505,7 +508,7 @@ private func xaAirOptHFactsResult(_ singleDst: Any?, _ opstr: Any?, _ args: Any?
             return nil
         }
     } else {
-        return pf0
+        return nil
     }
 }
 
@@ -766,7 +769,7 @@ private func xaAirOptHFactsInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ fm: A
             }
         } else {
             let singleDst = (pairp(dsts) && dsts.1 == nil)
-            let pf = xaAirOptHFactsResult(singleDst, opstr, args, cintM, shr1M)
+            let pf = xaAirOptHFactsResult(singleDst, opstr, args, cintM, shr1M, fm)
             let nfacts = (pf == nil ? facts0 : xaAirOptFactsAdd(facts0, pf))
             let er = xaAirOptHEnrichConsumer(opstr, args, attrs, fm)
             let nattrs = (er == nil ? attrs : er.0)

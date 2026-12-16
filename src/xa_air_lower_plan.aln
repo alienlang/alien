@@ -564,25 +564,7 @@
               (stf (xa-air-l-close-blk (xa-air-mk-term "jump" (list (list 'blk-ref b-join (list (list 'var (car fwr))))) nil nil) (cdr fwr))))
          (xa-air-l-emit-ffi-cold-join rt-name vnames b-cold b-join stf)))
       ((or (equal rt-name "rt_ffi_read_i64") (equal rt-name "rt_ffi_read_i64_fx"))
-       (let* ((gr (xa-air-l-emit-ffi-addr-guard wp base offv nil b-cold st0))
-              (bo (xa-air-l-emit-ffi-base-off (nth 1 gr) (nth 2 gr) (nth 3 gr)))
-              (raw (xa-air-l-emit1 "ffv" "i64" "l.loadx"
-                     (list (list 'imm-type "i64") (list 'var (nth 0 bo)) (list 'var (nth 1 bo))
-                           (list 'imm-i 1) (list 'imm-i 0)) (nth 2 bo)))
-              (sh (xa-air-l-emit1 "ffh" "i64" "l.shl" (list (list 'var (car raw)) (list 'imm-i 3)) (cdr raw)))
-              (chk (xa-air-l-emit1 "ffk" "i64" "l.sar" (list (list 'var (car sh)) (list 'imm-i 3)) (cdr sh)))
-              (fits (xa-air-l-emit1 "ffq" "b1" "l.eq" (list (list 'var (car chk)) (list 'var (car raw))) (cdr chk)))
-              (bok (xa-air-l-fresh-blk "ffok_" (cdr fits)))
-              (st1 (xa-air-l-close-blk
-                     (xa-air-mk-term "br"
-                       (list (list 'var (car fits)) (list 'blk-ref (car bok) nil) (list 'blk-ref b-cold nil))
-                       nil nil)
-                     (cdr bok)))
-              (fwr (xa-air-l-emit1-attrs "ffx" "val" "l.fix.word"
-                     (list (list 'var (car sh))) (list (list "tag0" t))
-                     (xa-air-l-open-blk (car bok) nil nil st1)))
-              (stf (xa-air-l-close-blk (xa-air-mk-term "jump" (list (list 'blk-ref b-join (list (list 'var (car fwr))))) nil nil) (cdr fwr))))
-         (xa-air-l-emit-ffi-cold-join rt-name vnames b-cold b-join stf)))
+       (xa-air-l-emit-ffi-i64-read rt-name wp base offv vnames b-cold b-join st0))
       ((equal rt-name "rt_ffi_write_i64")
        (let* ((gr (xa-air-l-emit-ffi-addr-guard wp base offv nil b-cold st0))
               (vr (xa-air-l-emit-ffi-val-guard (nth 2 vnames) nil b-cold (nth 3 gr)))

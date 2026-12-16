@@ -287,24 +287,25 @@
 ;;; at its direct calls (xa-air-m4b-inline-plan-duals), so a call site it skips still enters the worker, never the boxed
 ;;; wrapper.
 
-;; True when dual entries may be built: not for an `.xao` unit (other units call its names directly), `--lib`,
+;; True when dual entries may be built: not for an `.xao` unit (other units call its names directly),
 ;; the sandbox (its step budget counts calls), `--profile` (counters are kept per name) or `--check-contracts`.
+;; `--lib` and `--lib --lib-prefix` compile one closed unit with local `xfn_*` workers while preserving boxed wrappers.
 (def xa-air-l-dual-on-p (cmod)
-  (let ((op (xa-cmod-xcmobjpfx cmod))
-        (lp (xa-cmod-lib-prefix cmod)))
+  (let ((op (xa-cmod-xcmobjpfx cmod)))
     (and (or (null op) (equal (len op) 0))
-         (or (null lp) (equal (len lp) 0))
          (null (xa-cmod-xcmprof cmod))
          (not (xa-cmod-sandbox-p cmod))
          (not (xa-cmod-contracts-p cmod)))))
 
-;; True when W13-B closed-world `raw-mv` / `raw-f64-v2` promotion is enabled for `cmod`: off for `.xao`, `--lib`,
+;; True when W13-B closed-world `raw-mv` / `raw-f64-v2` promotion is enabled for `cmod`: off for `.xao`, `--lib-prefix`,
 ;; JIT host builds, `--trace`, `--no-typecheck`, `--profile*`, `--check-contracts` and sandboxed builds.
 (def xa-air-w13b-mode-on-p (cmod)
-  (and (xa-air-l-dual-on-p cmod)
-       (null (xa-cmod-trace-fn cmod))
-       (not (xa-cmod-no-typecheck-p cmod))
-       (not (xa-air-m4b-pre-jit-p cmod))))
+  (let ((lp (xa-cmod-lib-prefix cmod)))
+    (and (xa-air-l-dual-on-p cmod)
+         (or (null lp) (equal (len lp) 0))
+         (null (xa-cmod-trace-fn cmod))
+         (not (xa-cmod-no-typecheck-p cmod))
+         (not (xa-air-m4b-pre-jit-p cmod)))))
 
 ;; Name of the raw worker of dual-entry function `nm`.
 (def- xa-air-l-dual-wname (nm)
@@ -653,10 +654,48 @@
 ;; Set of the definitions of `defs` whose result may be an existing object (class not empty): the least fixpoint of the
 ;; classes, so a cycle of definitions with fresh leaves stays fresh. When the fuel runs out every definition counts.
 (def- xa-air-l-dual-shared-set (defs)
-  (let* ((dn (xa-air-l-dual-def-set defs (map)))
+  (let* ((dn0 (xa-air-l-dual-def-set defs (map)))
+         (dn (xa-air-l-dual-mark-safe-defs defs dn0 (map) dn0))
          (lk (xa-air-l-dual-leak-map defs dn (map)))
          (cls (xa-air-l-dual-class-fix defs dn lk (map) (fx+ (fx* 2 (xa-list-len defs)) 4))))
     (xa-air-l-dual-filter (map-keys cls) cls t (map))))
+
+;; Collect parameter indices of `names` as a hash set (`idx -> t`) whose every occurrence in `body` is a direct unboxed
+;; `f64` builtin operand (`occ == safe`, zero escapes, zero tail returns), in a single O(|names| + |body|) pass.
+(def- xa-air-l-dual-pure-f64-params (names body dn0)
+  (let ((tmap (xa-air-l-dual-name-set names (map))))
+    (if (fx= (map-len tmap) 0)
+      nil
+      (let* ((cs (xa-air-l-dual-count-all body tmap dn0 (map) (map) (map) (map)))
+             (m (xa-air-l-dual-pure-f64-pick names (car cs) (cdr cs) 0 (map))))
+        (if (fx> (map-len m) 0) m nil)))))
+
+;; Pick indices `i` of `names` with `occ[pn] > 0` and `occ[pn] == safe[pn]` into hash map `acc`.
+(def- xa-air-l-dual-pure-f64-pick (names occ safe i acc)
+  (if (not (pairp names))
+    acc
+    (let* ((pn (car names))
+           (o (if (stringp pn) (xa-air-l-dual-cnt-get occ pn) 0))
+           (s (if (stringp pn) (xa-air-l-dual-cnt-get safe pn) 0)))
+      (xa-air-l-dual-pure-f64-pick (cdr names) occ safe (fx+ i 1)
+        (if (and (fx> o 0) (fx= o s)) (put acc i t) acc)))))
+
+;; Enrich `dn` (`name -> t`) with `name -> safe-param-index-map` for unique pure/`!ffi` non-shadowed definitions that
+;; consume those parameters strictly via direct unboxed `f64` builtins (so calls like `(fin? x)` never escape `x`).
+(def- xa-air-l-dual-mark-safe-defs (defs dn0 seen acc)
+  (if (null defs)
+    acc
+    (let* ((d (car defs))
+           (nm (nth 0 d)))
+      (cond
+        ((not (stringp nm)) (xa-air-l-dual-mark-safe-defs (cdr defs) dn0 seen acc))
+        ((xa-sb-has-p nm seen) (xa-air-l-dual-mark-safe-defs (cdr defs) dn0 seen (xa-sb-put nm t acc)))
+        ((and (or (equal (nth 3 d) 0) (equal (nth 3 d) (xa-air-cap-bit "ffi")))
+              (not (xa-air-l-dual-shadow-p d)))
+         (let ((ps (xa-air-l-dual-pure-f64-params (nth 9 d) (if (pairp (nth 4 d)) (nth 4 d) nil) dn0)))
+           (xa-air-l-dual-mark-safe-defs (cdr defs) dn0 (xa-sb-put nm t seen)
+             (if (mapp ps) (xa-sb-put nm ps acc) acc))))
+        (t (xa-air-l-dual-mark-safe-defs (cdr defs) dn0 (xa-sb-put nm t seen) acc))))))
 
 ;; The definitions of `defs` whose classes those of the definitions named `ks` can depend on: those and, transitively,
 ;; every definition whose name occurs in their bodies.
@@ -731,7 +770,9 @@
            (old (if (stringp nm) (xa-sb-get-val nm cls) nil))
            (new (cond
                   ((or (not (stringp nm)) (eq old 'all)) old)
-                  ((or (not (equal (nth 3 d) 0)) (xa-air-l-dual-shadow-p d)) 'all)
+                  ((or (not (or (equal (nth 3 d) 0) (equal (nth 3 d) (xa-air-cap-bit "ffi"))))
+                       (xa-air-l-dual-shadow-p d))
+                   'all)
                   (t (xa-air-l-dual-unleaked (xa-air-l-dual-class-p (xa-air-l-dual-tail-items d) dn cls old)
                        (xa-sb-get-val nm lk)))))
            (grew (not (equal new old))))
@@ -758,23 +799,33 @@
             acc)
           acc)))))
 
-;; Indices from `i` of the names of `names` with another use in the forms `body` (xa-air-l-dual-leak-map), onto `acc`.
+;; Indices from `i` of the names of `names` with another use in the forms `body` (xa-air-l-dual-leak-map), onto `acc`,
+;; computing `occ`, `safe`, `tailc`, and `tailargs` for all parameters in O(|names| + |body|).
 (def- xa-air-l-dual-leaky (names body dn i acc)
+  (let ((tmap (xa-air-l-dual-name-set names (map))))
+    (if (fx= (map-len tmap) 0)
+      acc
+      (let* ((rb (xa-air-l-dual-collect-binders body (map)))
+             (cs (xa-air-l-dual-count-all body tmap dn tmap rb (map) (map)))
+             (tl (xa-air-l-dual-push-last body nil))
+             (tc (xa-air-l-dual-count-tailc tl tmap (map)))
+             (ta (xa-air-l-dual-count-tailargs tl tmap dn (map))))
+        (xa-air-l-dual-leaky-pick names (car cs) (cdr cs) tc ta i acc)))))
+
+;; Collect indices from `i` where `occ[nm] != safe[nm] + tailc[nm] + tailargs[nm]`.
+(def- xa-air-l-dual-leaky-pick (names occ safe tc ta i acc)
   (if (not (pairp names))
     acc
-    (xa-air-l-dual-leaky (cdr names) body dn (fx+ i 1)
-      (if (and (stringp (car names))
-               (not (fx= (xa-air-l-dual-occ body (car names) 0)
-                         (fx+ (xa-air-l-dual-safe body (car names) dn 0)
-                              (fx+ (xa-air-l-dual-tailc (xa-air-l-dual-push-last body nil) (car names) 0)
-                                   (xa-air-l-dual-tailargs (xa-air-l-dual-push-last body nil) (car names) dn 0))))))
-        (cons i acc)
-        acc))))
+    (let* ((nm (car names))
+           (leak (and (stringp nm)
+                      (not (fx= (xa-air-l-dual-cnt-get occ nm)
+                                (fx+ (xa-air-l-dual-cnt-get safe nm)
+                                     (fx+ (xa-air-l-dual-cnt-get tc nm) (xa-air-l-dual-cnt-get ta nm))))))))
+      (xa-air-l-dual-leaky-pick (cdr names) occ safe tc ta (fx+ i 1) (if leak (cons i acc) acc)))))
 
-;; Arguments that are the symbol named `n` of the calls of definitions of `dn` in the tail positions of worklist `stk`
-;; that end the function (not a `cond` test or an `and`/`or` operand before the last), onto `acc`: such a call hands
-;; the argument back only as its callee's class says.
-(def- xa-air-l-dual-tailargs (stk n dn acc)
+;; Single-pass O(|tail|) counter for arguments in `targets` of calls to definitions of `dn` in the tail positions of
+;; worklist `stk` that end the function (not a `cond` test or an `and`/`or` operand before the last), onto map `acc`.
+(def- xa-air-l-dual-count-tailargs (stk targets dn acc)
   (if (null stk)
     acc
     (let* ((e (car stk))
@@ -782,20 +833,20 @@
            (h (if (and (pairp e) (symbolp (car e)) (not (null (car e)))) (symbol-to-string (car e)) ""))
            (args (if (pairp e) (cdr e) nil)))
       (cond
-        ((not (pairp e)) (xa-air-l-dual-tailargs rem n dn acc))
-        ((equal h "if") (xa-air-l-dual-tailargs (xa-air-l-rcc-push-all (if (pairp args) (cdr args) nil) rem) n dn acc))
-        ((equal h "cond") (xa-air-l-dual-tailargs (xa-air-l-dual-body-lasts args rem) n dn acc))
+        ((not (pairp e)) (xa-air-l-dual-count-tailargs rem targets dn acc))
+        ((equal h "if") (xa-air-l-dual-count-tailargs (xa-air-l-rcc-push-all (if (pairp args) (cdr args) nil) rem) targets dn acc))
+        ((equal h "cond") (xa-air-l-dual-count-tailargs (xa-air-l-dual-body-lasts args rem) targets dn acc))
         ((equal h "case")
-         (xa-air-l-dual-tailargs (xa-air-l-dual-body-lasts (if (pairp args) (cdr args) nil) rem) n dn acc))
+         (xa-air-l-dual-count-tailargs (xa-air-l-dual-body-lasts (if (pairp args) (cdr args) nil) rem) targets dn acc))
         ((or (equal h "progn") (equal h "and") (equal h "or"))
-         (xa-air-l-dual-tailargs (xa-air-l-dual-push-last args rem) n dn acc))
+         (xa-air-l-dual-count-tailargs (xa-air-l-dual-push-last args rem) targets dn acc))
         ((or (equal h "when") (equal h "unless") (equal h "let") (equal h "let*"))
-         (xa-air-l-dual-tailargs (xa-air-l-dual-push-last (if (pairp args) (cdr args) nil) rem) n dn acc))
+         (xa-air-l-dual-count-tailargs (xa-air-l-dual-push-last (if (pairp args) (cdr args) nil) rem) targets dn acc))
         ((or (equal h "mv-let") (equal h "bind"))
-         (xa-air-l-dual-tailargs
-           (xa-air-l-dual-push-last (if (and (pairp args) (pairp (cdr args))) (cdr (cdr args)) nil) rem) n dn acc))
-        ((xa-sb-has-p h dn) (xa-air-l-dual-tailargs rem n dn (xa-air-l-dual-occ-args args n acc)))
-        (t (xa-air-l-dual-tailargs rem n dn acc))))))
+         (xa-air-l-dual-count-tailargs
+           (xa-air-l-dual-push-last (if (and (pairp args) (pairp (cdr args))) (cdr (cdr args)) nil) rem) targets dn acc))
+        ((xa-sb-has-p h dn) (xa-air-l-dual-count-tailargs rem targets dn (xa-air-l-dual-count-all-args args targets acc)))
+        (t (xa-air-l-dual-count-tailargs rem targets dn acc))))))
 
 ;; Worklist `stk` plus the last form of each clause of `cls` that has a body (a test-only `cond` clause has none).
 (def- xa-air-l-dual-body-lasts (cls stk)
@@ -880,6 +931,7 @@
 (def- xa-air-l-dual-fresh-op-p (bn)
   (and (stringp bn)
        (or (equal bn "f64+") (equal bn "f64-") (equal bn "f64*") (equal bn "f64/") (equal bn "f64sqrt")
+           (equal bn "f64-fma") (equal bn "f32-fma")
            (equal bn "f64-floor") (equal bn "f64-ceil") (equal bn "f64-trunc")
            (equal bn "f64-vec-ref") (equal bn "f32-vec-ref") (equal bn "f64-vec-dot") (equal bn "f32-vec-dot")
            (equal bn "f32-vec-dot-at") (equal bn "f64-vec-sum") (equal bn "f32-vec-sum")
@@ -940,15 +992,42 @@
 (def- xa-air-l-dual-let-binds (bs body star bd0 bd dn)
   (if (not (pairp bs))
     bd
+    (let* ((tmap (xa-air-l-dual-let-tmap bs (map)))
+           (rb (xa-air-l-dual-collect-binders (xa-append-fast bs body) tmap))
+           (cs0 (xa-air-l-dual-count-all body tmap dn bd rb (map) (map)))
+           (tc0 (xa-air-l-dual-count-tailc (xa-air-l-dual-push-last body nil) tmap (map)))
+           (clrs (xa-air-l-dual-let-clear-rev (reverse bs) tmap dn bd rb (car cs0) (cdr cs0) tc0 nil)))
+      (xa-air-l-dual-let-bind-apply bs clrs star bd0 bd))))
+
+;; Hash set of binder names introduced by `let`/`let*` bindings `bs`.
+(def- xa-air-l-dual-let-tmap (bs acc)
+  (if (not (pairp bs))
+    acc
+    (let ((n (xa-air-l-dual-binder-name (car bs))))
+      (xa-air-l-dual-let-tmap (cdr bs) (if (stringp n) (xa-sb-put n t acc) acc)))))
+
+;; Walk reversed `let`/`let*` bindings right-to-left in one O(|bs| + |body|) pass, returning per-binder clear flags.
+(def- xa-air-l-dual-let-clear-rev (rbs tmap dn bd rb occ safe tc acc)
+  (if (not (pairp rbs))
+    acc
+    (let* ((b (car rbs))
+           (n (xa-air-l-dual-binder-name b))
+           (clr (and (stringp n) (pairp b) (pairp (cdr b)) (null (cdr (cdr b)))
+                     (fx= (xa-air-l-dual-cnt-get occ n)
+                          (fx+ (xa-air-l-dual-cnt-get safe n) (xa-air-l-dual-cnt-get tc n)))))
+           (cs1 (xa-air-l-dual-count-all (list b) tmap dn bd rb occ safe)))
+      (xa-air-l-dual-let-clear-rev (cdr rbs) tmap dn bd rb (car cs1) (cdr cs1) tc (cons clr acc)))))
+
+;; Apply precomputed per-binder clear flags onto `bd` in original left-to-right binding order.
+(def- xa-air-l-dual-let-bind-apply (bs clrs star bd0 bd)
+  (if (not (pairp bs))
+    bd
     (let* ((b (car bs))
            (n (xa-air-l-dual-binder-name b))
-           (v (if (and (stringp n) (pairp b) (pairp (cdr b)) (null (cdr (cdr b)))
-                       (xa-air-l-dual-clear-p n (xa-append-fast (cdr bs) body) body dn))
-                (cons 'let (cons (nth 1 b) (if star bd bd0)))
-                t)))
-      (xa-air-l-dual-let-binds (cdr bs) body star bd0 (if (stringp n) (xa-sb-put n v bd) bd) dn))))
+           (v (if (car clrs) (cons 'let (cons (nth 1 b) (if star bd bd0))) t)))
+      (xa-air-l-dual-let-bind-apply (cdr bs) (cdr clrs) star bd0 (if (stringp n) (xa-sb-put n v bd) bd)))))
 
-;; Name a binder (`name`, `(name init)` or `((name type) init)`) introduces, or nil.
+;; Name a binder (`name`, `(name init)` or `((name type) init)` ) introduces, or nil.
 (def xa-air-l-dual-binder-name (b)
   (cond
     ((stringp b) b)
@@ -956,48 +1035,40 @@
     ((pairp b) (xa-air-l-dual-binder-name (car b)))
     (t nil)))
 
-;; True when every occurrence of the variable named `n` in the forms `scope` (the later binders and the body) is a
-;; tail result of `body` or a direct operand of an unboxed f64 builtin, so its object can leave only as the result. Any
-;; other use, a rebinding included, counts against it.
-(def- xa-air-l-dual-clear-p (n scope body dn)
-  (fx= (xa-air-l-dual-occ scope n 0)
-       (fx+ (xa-air-l-dual-safe scope n dn 0) (xa-air-l-dual-tailc (xa-air-l-dual-push-last body nil) n 0))))
-
-;; Occurrences of the symbol named `n` anywhere in the forms of worklist `stk`, onto `acc`.
-(def- xa-air-l-dual-occ (stk n acc)
+;; Single-pass O(|stk|) counter for all symbol names in `targets`, returning `(occ-map . safe-map)` where `safe-map`
+;; counts direct unboxed `f64` builtin operands and non-escaping `dn` helper arguments (using O(1) shadow/rebind maps).
+(def- xa-air-l-dual-count-all (stk targets dn bd rb occ safe)
   (cond
-    ((null stk) acc)
-    ((pairp (car stk)) (xa-air-l-dual-occ (xa-air-l-rcc-push-all (car stk) (cdr stk)) n acc))
-    ((xa-air-l-dual-sym-is-p (car stk) n) (xa-air-l-dual-occ (cdr stk) n (fx+ acc 1)))
-    (t (xa-air-l-dual-occ (cdr stk) n acc))))
-
-;; Occurrences of the symbol named `n` in the forms of worklist `stk` as a direct operand of an f64 builtin that the
-;; unboxed convention consumes unboxed (xa-air-l-rcc-f64-op-class) and that neither keeps nor returns it.
-(def- xa-air-l-dual-safe (stk n dn acc)
-  (cond
-    ((null stk) acc)
-    ((not (pairp (car stk))) (xa-air-l-dual-safe (cdr stk) n dn acc))
+    ((null stk) (cons occ safe))
+    ((not (pairp (car stk)))
+     (let* ((s (car stk))
+            (nm (if (and (symbolp s) (not (null s))) (symbol-to-string s) nil)))
+       (xa-air-l-dual-count-all (cdr stk) targets dn bd rb
+         (if (and (stringp nm) (xa-sb-has-p nm targets)) (xa-air-l-dual-cnt-inc occ nm) occ)
+         safe)))
     (t
      (let* ((e (car stk))
             (hd (if (and (symbolp (car e)) (not (null (car e)))) (symbol-to-string (car e)) nil))
-            (k (if (and (stringp hd) (not (xa-sb-has-p hd dn)) (fx> (xa-air-l-rcc-f64-op-class (xa-bi-name hd) nil) 0))
-                 (xa-air-l-dual-occ-args (cdr e) n 0)
-                 0)))
-       (xa-air-l-dual-safe (xa-air-l-rcc-push-all e (cdr stk)) n dn (fx+ acc k))))))
+            (dv (if (stringp hd) (xa-sb-get-val hd dn) nil))
+            (bn (if (and (stringp hd) (null dv)) (xa-bi-name hd) nil))
+            (nsafe (cond
+                     ((and (mapp dv) (not (xa-sb-has-p hd bd)) (not (xa-sb-has-p hd rb)))
+                      (xa-air-l-dual-count-safe-args (cdr e) targets dv 0 safe))
+                     ((null bn) safe)
+                     ((fx> (xa-air-l-rcc-f64-op-class bn nil) 0)
+                      (xa-air-l-dual-count-all-args (cdr e) targets safe))
+                     ((and (or (equal bn "ffi-write-f64") (equal bn "ffi-write-f32")
+                               (equal bn "f64-vec-set") (equal bn "f32-vec-set"))
+                           (fx= (xa-list-len e) 4)
+                           (symbolp (nth 3 e)) (not (null (nth 3 e))))
+                      (let ((an (symbol-to-string (nth 3 e))))
+                        (if (xa-sb-has-p an targets) (xa-air-l-dual-cnt-inc safe an) safe)))
+                     (t safe))))
+       (xa-air-l-dual-count-all (xa-air-l-rcc-push-all e (cdr stk)) targets dn bd rb occ nsafe)))))
 
-;; Elements of `xs` that are the symbol named `n`, onto `acc`.
-(def- xa-air-l-dual-occ-args (xs n acc)
-  (if (not (pairp xs))
-    acc
-    (xa-air-l-dual-occ-args (cdr xs) n (if (xa-air-l-dual-sym-is-p (car xs) n) (fx+ acc 1) acc))))
-
-;; True when `x` is the symbol named `n`.
-(def- xa-air-l-dual-sym-is-p (x n)
-  (and (symbolp x) (not (null x)) (equal (symbol-to-string x) n)))
-
-;; Tail results of the forms of worklist `stk` that are the symbol named `n`, onto `acc` (the tail positions of
-;; xa-air-l-dual-tails).
-(def- xa-air-l-dual-tailc (stk n acc)
+;; Single-pass O(|tail|) counter for tail results of worklist `stk` matching symbols in `targets`, onto map `acc`
+;; (exact tail positions of xa-air-l-dual-tails, including `cond`/`case` test-only clauses, `and`/`or` operands, and `->>`).
+(def- xa-air-l-dual-count-tailc (stk targets acc)
   (if (null stk)
     acc
     (let* ((e (car stk))
@@ -1005,19 +1076,22 @@
            (h (if (and (pairp e) (symbolp (car e)) (not (null (car e)))) (symbol-to-string (car e)) ""))
            (args (if (pairp e) (cdr e) nil)))
       (cond
-        ((not (pairp e)) (xa-air-l-dual-tailc rem n (if (xa-air-l-dual-sym-is-p e n) (fx+ acc 1) acc)))
-        ((equal h "if") (xa-air-l-dual-tailc (xa-air-l-rcc-push-all (if (pairp args) (cdr args) nil) rem) n acc))
-        ((equal h "cond") (xa-air-l-dual-tailc (xa-air-l-dual-clause-lasts args rem) n acc))
-        ((equal h "case") (xa-air-l-dual-tailc (xa-air-l-dual-clause-lasts (if (pairp args) (cdr args) nil) rem) n acc))
-        ((equal h "progn") (xa-air-l-dual-tailc (xa-air-l-dual-push-last args rem) n acc))
+        ((not (pairp e))
+         (let ((nm (if (and (symbolp e) (not (null e))) (symbol-to-string e) nil)))
+           (xa-air-l-dual-count-tailc rem targets
+             (if (and (stringp nm) (xa-sb-has-p nm targets)) (xa-air-l-dual-cnt-inc acc nm) acc))))
+        ((equal h "if") (xa-air-l-dual-count-tailc (xa-air-l-rcc-push-all (if (pairp args) (cdr args) nil) rem) targets acc))
+        ((equal h "cond") (xa-air-l-dual-count-tailc (xa-air-l-dual-clause-lasts args rem) targets acc))
+        ((equal h "case") (xa-air-l-dual-count-tailc (xa-air-l-dual-clause-lasts (if (pairp args) (cdr args) nil) rem) targets acc))
+        ((equal h "progn") (xa-air-l-dual-count-tailc (xa-air-l-dual-push-last args rem) targets acc))
         ((or (equal h "when") (equal h "unless") (equal h "let") (equal h "let*"))
-         (xa-air-l-dual-tailc (xa-air-l-dual-push-last (if (pairp args) (cdr args) nil) rem) n acc))
+         (xa-air-l-dual-count-tailc (xa-air-l-dual-push-last (if (pairp args) (cdr args) nil) rem) targets acc))
         ((or (equal h "mv-let") (equal h "bind"))
-         (xa-air-l-dual-tailc (xa-air-l-dual-push-last (if (and (pairp args) (pairp (cdr args))) (cdr (cdr args)) nil) rem)
-           n acc))
-        ((or (equal h "and") (equal h "or")) (xa-air-l-dual-tailc (xa-air-l-rcc-push-all args rem) n acc))
-        ((and (equal h "->>") (pairp args) (null (cdr args))) (xa-air-l-dual-tailc (cons (car args) rem) n acc))
-        (t (xa-air-l-dual-tailc rem n acc))))))
+         (xa-air-l-dual-count-tailc (xa-air-l-dual-push-last (if (and (pairp args) (pairp (cdr args))) (cdr (cdr args)) nil) rem)
+           targets acc))
+        ((or (equal h "and") (equal h "or")) (xa-air-l-dual-count-tailc (xa-air-l-rcc-push-all args rem) targets acc))
+        ((and (equal h "->>") (pairp args) (null (cdr args))) (xa-air-l-dual-count-tailc (cons (car args) rem) targets acc))
+        (t (xa-air-l-dual-count-tailc rem targets acc))))))
 
 ;; Worklist `stk` plus the last form of each clause of `cls` (its test when it has no body).
 (def- xa-air-l-dual-clause-lasts (cls stk)

@@ -3592,6 +3592,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                           al_equal(rs, "rt_prim_oob") ||
                           al_equal(rs, "rt_prim_oob_val") ||
                           al_equal(rs, "rt_ffi_trap_msg") ||
+                          al_equal(rs, "rt_ffi_err_int_ovf") ||
                           al_equal(rs, "rt_ffi_sb_cap_val") ||
                           al_equal(rs, "rt_ffi_sb_cap_i64") ||
                           al_equal(rs, "rt_w1d_err_not_num_val") ||
@@ -3671,6 +3672,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_equal(rs, "rt_ffi_read_u64_be") ||
       al_equal(rs, "rt_ffi_read_f32") ||
       al_equal(rs, "rt_ffi_read_f64") ||
+      al_equal(rs, "rt_ffi_read_f32_u") ||
+      al_equal(rs, "rt_ffi_read_f64_u") ||
       al_equal(rs, "rt_ffi_write_u8") ||
       al_equal(rs, "rt_ffi_write_u16") ||
       al_equal(rs, "rt_ffi_write_i32") ||
@@ -3679,6 +3682,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_equal(rs, "rt_ffi_write_u64_be") ||
       al_equal(rs, "rt_ffi_write_f32") ||
       al_equal(rs, "rt_ffi_write_f64") ||
+      al_equal(rs, "rt_ffi_write_f32_u") ||
+      al_equal(rs, "rt_ffi_write_f64_u") ||
       al_equal(rs, "rt_ffi_ptr_add")));
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 224 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 226 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1333,6 +1333,30 @@ func xaSbHasP(s any, sb any) any {
 // Record a label's address/entry in the assembler label map, lazily creating the map if nil.
 func xaLblPut(lbl any, v any, ltbl any) any {
 	return alPut(func() any { if (ltbl == nil) { return map[any]any{} }; return ltbl }(), lbl, v)
+}
+
+// Insert `lbl -> v` into map `ltbl`, failing closed on duplicate label definitions instead of silently overwriting.
+func xaLblPutStrict(lbl any, v any, ltbl any) any {
+	if ((!(ltbl == nil)) && alHas(ltbl, lbl)) {
+		panic(alCat("xa-asm: duplicate label definition: ", alStr(lbl)))
+	} else {
+		return alPut(func() any { if (ltbl == nil) { return map[any]any{} }; return ltbl }(), lbl, v)
+	}
+}
+
+// Insert local numeric label `lbl -> v` into a map (`usemap`) or short alist (`<=8` labels), rejecting duplicates.
+func xaLblLocalPutStrict(lbl any, v any, usemap any, ltbl any) any {
+	if alTruthy(usemap) {
+		if alHas(ltbl, lbl) {
+			panic(alCat("xa-asm: duplicate label definition: ", alStr(lbl)))
+		} else {
+			return alPut(ltbl, lbl, v)
+		}
+	} else if (!(assoc(lbl, ltbl) == nil)) {
+		panic(alCat("xa-asm: duplicate label definition: ", alStr(lbl)))
+	} else {
+		return alCons(alCons(lbl, v), ltbl)
+	}
 }
 
 // Map x86-64 GPR number 0..15 to its 64-bit Intel/GAS register name (rax..r15).

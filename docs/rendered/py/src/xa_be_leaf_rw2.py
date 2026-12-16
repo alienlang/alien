@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 300 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 308 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1777,6 +1777,129 @@ def xa_be_leaf_rw_f64_retype(ref, ks):
         d = xa_be_leaf_rw_def(ref, head(ks))
         return xa_be_leaf_rw_f64_retype((ref if (d is None) else (xa_be_leaf_rw_retype_param(ref, head(ks), "f64") if al_eq(tail(d), sym("param")) else (xa_be_leaf_rw_retype_dst(ref, head(ks), "f64", None) if al_equal(xa_be_leaf_rw_op(tail(d)), "l.select") else ref))), tail(ks))
 
+# Build hash set of `qs` and deduplicated set of blocks in `useb` across `qs` in O(Q + sum |useb[q]|).
+# local
+def xa_be_leaf_rw_f64_cl_prep(useb, qs, qset, bset):
+    if (qs is None):
+        return cons(qset, bset)
+    else:
+        bm = useb.get(head(qs))
+        return xa_be_leaf_rw_f64_cl_prep(useb, tail(qs), map_put(qset, head(qs), True), xa_be_leaf_rw_f64_cl_add_blks((map_keys(bm) if mapp(bm) else bm), bset))
+
+# Insert block names `bs` into deduplicated hash set `bset`.
+# local
+def xa_be_leaf_rw_f64_cl_add_blks(bs, bset):
+    if (bs is None):
+        return bset
+    else:
+        return xa_be_leaf_rw_f64_cl_add_blks(tail(bs), (bset if (head(bs) in bset) else map_put(bset, head(bs), True)))
+
+# True when operand `op` is a variable present in hash set `qset`.
+# local
+def xa_be_leaf_rw_f64_op_in_p(op, qset):
+    return (pairp(op) and (al_eq(head(op), sym("var")) and al_bool((nth(1, op) in qset))))
+
+# True when any operand in `ops` is a variable present in `qset`.
+# local
+def xa_be_leaf_rw_f64_any_in_p(ops, qset):
+    if (ops is None):
+        return None
+    elif al_truthy(xa_be_leaf_rw_f64_op_in_p(head(ops), qset)):
+        return True
+    else:
+        return xa_be_leaf_rw_f64_any_in_p(tail(ops), qset)
+
+# True when instruction `i` keeps no forbidden old-`val` read of any carrier in `qset` (admitting raw `f64` value
+# operands of `l.store`/`l.storex` and `rt_ffi_write_f{32,64}_u`, never base pointers or `l.val.bits`/`h.refine`/`l.load`).
+# local
+def xa_be_leaf_rw_f64_inst_ok_p(i, qset):
+    o = xa_be_leaf_rw_op(i)
+    as_ = xa_air_inst_args(i)
+    if (al_equal(o, "l.val.bits") or
+        al_equal(o, "h.refine") or
+        al_equal(o, "l.load") or
+        al_equal(o, "l.loadx")):
+        return al_bool((not al_truthy(xa_be_leaf_rw_f64_any_in_p(as_, qset))))
+    elif al_equal(o, "l.store"):
+        return (
+            True
+            if (not al_truthy(xa_be_leaf_rw_f64_any_in_p(as_, qset)))
+            else (
+                (
+                    al_bool((not al_truthy(xa_be_leaf_rw_f64_op_in_p(nth(1, as_), qset))))
+                    if al_truthy(xa_be_leaf_op_ty_p(nth(0, as_), "f64"))
+                    else None
+                )
+                if al_num_eq(xa_list_len(as_), 4)
+                else None
+            )
+        )
+    elif al_equal(o, "l.storex"):
+        return (
+            True
+            if (not al_truthy(xa_be_leaf_rw_f64_any_in_p(as_, qset)))
+            else (
+                (
+                    (
+                        al_bool((not al_truthy(xa_be_leaf_rw_f64_op_in_p(nth(1, as_), qset)))) and
+                        al_bool((not al_truthy(xa_be_leaf_rw_f64_op_in_p(nth(2, as_), qset))))
+                    )
+                    if al_truthy(xa_be_leaf_op_ty_p(nth(0, as_), "f64"))
+                    else None
+                )
+                if al_num_eq(xa_list_len(as_), 6)
+                else None
+            )
+        )
+    elif al_equal(o, "call.rt"):
+        return (
+            True
+            if (not al_truthy(xa_be_leaf_rw_f64_any_in_p(as_, qset)))
+            else (
+                lambda rs:
+                    (
+                        (al_equal(rs, "rt_ffi_write_f64_u") or al_equal(rs, "rt_ffi_write_f32_u")) and
+                        (
+                            al_bool(al_num_eq(xa_list_len(as_), 4)) and
+                            (
+                                al_bool((not al_truthy(xa_be_leaf_rw_f64_op_in_p(nth(1, as_), qset)))) and
+                                al_bool((not al_truthy(xa_be_leaf_rw_f64_op_in_p(nth(2, as_), qset))))
+                            )
+                        )
+                    )
+            )(xa_be_leaf_rw_rt_sym(i))
+        )
+    else:
+        return True
+
+# Scan instructions `is` of one block once in O(|is|).
+# local
+def xa_be_leaf_rw_f64_is_ok_p(is_, qset):
+    if (is_ is None):
+        return True
+    elif (not al_truthy(xa_be_leaf_rw_f64_inst_ok_p(head(is_), qset))):
+        return None
+    else:
+        return xa_be_leaf_rw_f64_is_ok_p(tail(is_), qset)
+
+# Scan each deduplicated block in `bs` once in O(sum_{b in bs} |insts(b)|).
+# local
+def xa_be_leaf_rw_f64_bs_ok_p(ref, bs, qset):
+    if (bs is None):
+        return True
+    elif (not al_truthy(xa_be_leaf_rw_f64_is_ok_p(xa_be_leaf_rb_insts(xa_be_leaf_rw_blk(ref, head(bs))), qset))):
+        return None
+    else:
+        return xa_be_leaf_rw_f64_bs_ok_p(ref, tail(bs), qset)
+
+# True when no retyped `raw-f64` carrier in `qs` keeps an old-`val` read, in O(Q + sum_{b in bset} |insts(b)|).
+def xa_be_leaf_rw_f64_closure_empty_p(ref, qs):
+    if (qs is None):
+        return True
+    else:
+        p = xa_be_leaf_rw_f64_cl_prep(ref.get("useb"), qs, {}, {})
+        return xa_be_leaf_rw_f64_bs_ok_p(ref, map_keys(tail(p)), head(p))
+
 # Joint `raw-f64` R11 batch over the pending `f64` parameters FP (or, with FP empty, a pure R5f transaction) together
 # with every fresh box and every value they promote: fold the provenance-true checks, remove the false-edge blocks
 # under (a), require the whole use closure to be admitted, then apply; all-or-nothing. The admission is recomputed on
@@ -1808,7 +1931,7 @@ def xa_be_leaf_rw_f64_tx_with(ref, fpend, rule, inc_f64s):
             return sym("fail")
         else:
             r2 = xa_be_leaf_rw_f64_apply(r1, adm1, trues1, xa_be_leaf_rw_boxes_opt(r1, inc_f64s), rule)
-            if ((not al_truthy(xa_be_leaf_rw_closure_empty_p(r2, xa_be_leaf_rw_f64_live(r2, map_keys(adm1))))) or
+            if ((not al_truthy(xa_be_leaf_rw_f64_closure_empty_p(r2, xa_be_leaf_rw_f64_live(r2, map_keys(adm1))))) or
                 (not al_truthy(xa_be_leaf_rw_boxes_gone_p(r2, boxes)))):
                 return sym("fail")
             else:

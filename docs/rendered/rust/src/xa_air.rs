@@ -4237,64 +4237,84 @@ pub fn xa_air_ffi_nogc_p(nm: Val) -> Val {
                                                                         if (nm == "rt_ffi_write_f32") {
                                                                             true
                                                                         } else {
-                                                                            if (nm == "rt_ffi_read_u32_be") {
+                                                                            if (nm == "rt_ffi_read_f64_u") {
                                                                                 true
                                                                             } else {
-                                                                                if (nm == "rt_ffi_write_u32_be") {
+                                                                                if (nm == "rt_ffi_read_f32_u") {
                                                                                     true
                                                                                 } else {
-                                                                                    if (nm == "rt_ffi_write_u64_be") {
+                                                                                    if (nm == "rt_ffi_write_f64_u") {
                                                                                         true
                                                                                     } else {
-                                                                                        if (nm == "rt_ffi_f64_dot_ptr_u") {
+                                                                                        if (nm == "rt_ffi_write_f32_u") {
                                                                                             true
                                                                                         } else {
-                                                                                            if (nm == "rt_ffi_scan_copy_json_str") {
+                                                                                            if (nm == "rt_ffi_err_int_ovf") {
                                                                                                 true
                                                                                             } else {
-                                                                                                if (nm == "rt_ffi_parse_i64_to") {
+                                                                                                if (nm == "rt_ffi_read_u32_be") {
                                                                                                     true
                                                                                                 } else {
-                                                                                                    if (nm == "rt_ffi_parse_f64_to") {
+                                                                                                    if (nm == "rt_ffi_write_u32_be") {
                                                                                                         true
                                                                                                     } else {
-                                                                                                        if (nm == "rt_ffi_read_leb128_to") {
+                                                                                                        if (nm == "rt_ffi_write_u64_be") {
                                                                                                             true
                                                                                                         } else {
-                                                                                                            if (nm == "rt_ffi_read_zigzag_to") {
+                                                                                                            if (nm == "rt_ffi_f64_dot_ptr_u") {
                                                                                                                 true
                                                                                                             } else {
-                                                                                                                if (nm == "rt_ffi_read_zigzag_array") {
+                                                                                                                if (nm == "rt_ffi_scan_copy_json_str") {
                                                                                                                     true
                                                                                                                 } else {
-                                                                                                                    if (nm == "rt_ffi_write_leb128") {
+                                                                                                                    if (nm == "rt_ffi_parse_i64_to") {
                                                                                                                         true
                                                                                                                     } else {
-                                                                                                                        if (nm == "rt_ffi_write_zigzag") {
+                                                                                                                        if (nm == "rt_ffi_parse_f64_to") {
                                                                                                                             true
                                                                                                                         } else {
-                                                                                                                            if (nm == "rt_ffi_write_zigzag_from") {
+                                                                                                                            if (nm == "rt_ffi_read_leb128_to") {
                                                                                                                                 true
                                                                                                                             } else {
-                                                                                                                                if (nm == "rt_ffi_write_zigzag_array") {
+                                                                                                                                if (nm == "rt_ffi_read_zigzag_to") {
                                                                                                                                     true
                                                                                                                                 } else {
-                                                                                                                                    if (nm == "rt_ffi_write_bytes") {
+                                                                                                                                    if (nm == "rt_ffi_read_zigzag_array") {
                                                                                                                                         true
                                                                                                                                     } else {
-                                                                                                                                        if (nm == "rt_ffi_write_i64_dec") {
+                                                                                                                                        if (nm == "rt_ffi_write_leb128") {
                                                                                                                                             true
                                                                                                                                         } else {
-                                                                                                                                            if (nm == "rt_ffi_crc32") {
+                                                                                                                                            if (nm == "rt_ffi_write_zigzag") {
                                                                                                                                                 true
                                                                                                                                             } else {
-                                                                                                                                                if (nm == "rt_ffi_crc32c") {
+                                                                                                                                                if (nm == "rt_ffi_write_zigzag_from") {
                                                                                                                                                     true
                                                                                                                                                 } else {
-                                                                                                                                                    if (nm == "rt_ffi_find_byte") {
+                                                                                                                                                    if (nm == "rt_ffi_write_zigzag_array") {
                                                                                                                                                         true
                                                                                                                                                     } else {
-                                                                                                                                                        (if (nm == "rt_ffi_write_i32_vec") { true } else { xa_word_rt_zc_ffi_p(nm) })
+                                                                                                                                                        if (nm == "rt_ffi_write_bytes") {
+                                                                                                                                                            true
+                                                                                                                                                        } else {
+                                                                                                                                                            if (nm == "rt_ffi_write_i64_dec") {
+                                                                                                                                                                true
+                                                                                                                                                            } else {
+                                                                                                                                                                if (nm == "rt_ffi_crc32") {
+                                                                                                                                                                    true
+                                                                                                                                                                } else {
+                                                                                                                                                                    if (nm == "rt_ffi_crc32c") {
+                                                                                                                                                                        true
+                                                                                                                                                                    } else {
+                                                                                                                                                                        if (nm == "rt_ffi_find_byte") {
+                                                                                                                                                                            true
+                                                                                                                                                                        } else {
+                                                                                                                                                                            (if (nm == "rt_ffi_write_i32_vec") { true } else { xa_word_rt_zc_ffi_p(nm) })
+                                                                                                                                                                        }
+                                                                                                                                                                    }
+                                                                                                                                                                }
+                                                                                                                                                            }
+                                                                                                                                                        }
                                                                                                                                                     }
                                                                                                                                                 }
                                                                                                                                             }

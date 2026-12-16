@@ -931,13 +931,11 @@ func xaAirH2lEmitFfiF64Read(f32P any, args any, origArgs any, valtbl any, blocks
 	s1 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(alHead(join), []any{alHead(fr)}, src), alTail(fr))
 	s2 := xaAirH2lOpenBlk(fail, nil, []any{"cold"}, s1)
 	cattrs := func() any { if (attrs == nil) { return []any{[]any{"cap", "ffi"}} }; return attrs }()
-	cv := xaAirH2lEmitFreshAttrs("val", "call.rt", args, cattrs, s2)
-	uv := xaAirH2lEmitFresh(
-		"f64",
-		"call.rt",
-		[]any{[]any{alSym("imm-sym"), "rt_f64_unbox"}, []any{alSym("var"), alHead(cv)}},
-		alTail(cv),
-	)
+	uargs := alCons([]any{
+		alSym("imm-sym"),
+		func() any { if alTruthy(f32P) { return "rt_ffi_read_f32_u" }; return "rt_ffi_read_f64_u" }(),
+	}, alTail(args))
+	uv := xaAirH2lEmitFreshAttrs("f64", "call.rt", uargs, cattrs, s2)
 	s3 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(alHead(join), []any{alHead(uv)}, src), alTail(uv))
 	fvr := xaAirH2lFreshVal(s3)
 	s4 := xaAirH2lOpenBlk(alHead(join), []any{[]any{alHead(fvr), "f64", nil}}, nil, alTail(fvr))
@@ -950,8 +948,16 @@ func xaAirH2lEmitFfiF64Read(f32P any, args any, origArgs any, valtbl any, blocks
 func xaAirH2lEmitFfiF64Write(f32P any, args any, origArgs any, valtbl any, blocks any, kmap any, dst any, attrs any, st0 any) any {
 	xOp := nth(3, args)
 	uvX := xaAirH2lLookupUnboxedF64(xOp, st0)
+	kx := alOr(
+		(!(uvX == nil)),
+		func() any {
+			return xaAirH2lArgKindP(3, nil, origArgs, args, kmap, "f64")
+		},
+	)
 	src := xaAirH2lStSrc(st0)
-	slow := xaAirH2lFreshBlk(st0)
+	preFr := func() any { if (alTruthy(kx) && (uvX == nil)) { return xaAirH2lUnboxF64Chk(xOp, true, nil, src, st0) }; return alCons(uvX, st0) }()
+	fval := alHead(preFr)
+	slow := xaAirH2lFreshBlk(alTail(preFr))
 	fail := alHead(slow)
 	join := xaAirH2lFreshBlk(alTail(slow))
 	sbm := xaAirH2lEmitFresh(
@@ -975,13 +981,7 @@ func xaAirH2lEmitFfiF64Write(f32P any, args any, origArgs any, valtbl any, block
 	kp := xaAirH2lArgFixP(1, nil, origArgs, args, kmap, valtbl, blocks)
 	koff := xaAirH2lArgFixP(2, nil, origArgs, args, kmap, valtbl, blocks)
 	bo := xaAirH2lEmitFfiBaseOff(nth(1, args), nth(2, args), kp, koff, fail, src, s0)
-	kx := alOr(
-		(!(uvX == nil)),
-		func() any {
-			return xaAirH2lArgKindP(3, nil, origArgs, args, kmap, "f64")
-		},
-	)
-	fr := xaAirH2lUnboxF64Chk(xOp, kx, fail, src, nth(2, bo))
+	fr := func() any { if (!(fval == nil)) { return alCons(fval, nth(2, bo)) }; return xaAirH2lUnboxF64Chk(xOp, nil, fail, src, nth(2, bo)) }()
 	lane := func() any { if alTruthy(f32P) { return xaAirH2lEmitFresh("f32", "l.cvt.f32.f64", []any{[]any{alSym("var"), alHead(fr)}}, alTail(fr)) }; return fr }()
 	mty := func() any { if alTruthy(f32P) { return "f32" }; return "f64" }()
 	s1 := xaAirH2lEmitFacts(
@@ -1004,14 +1004,21 @@ func xaAirH2lEmitFfiF64Write(f32P any, args any, origArgs any, valtbl any, block
 	s3 := xaAirH2lOpenBlk(fail, nil, []any{"cold"}, s2)
 	cattrs := func() any { if (attrs == nil) { return []any{[]any{"cap", "ffi"}} }; return attrs }()
 	ret := func() any {
-		if (!(uvX == nil)) {
-			bx := xaAirH2lBoxF64To(uvX, nil, nil, nil, s3)
+		if (!(fval == nil)) {
 			return xaAirH2lEmitFreshAttrs(
 				"val",
 				"call.rt",
-				[]any{nth(0, args), nth(1, args), nth(2, args), []any{alSym("var"), alHead(bx)}},
+				[]any{
+					[]any{
+						alSym("imm-sym"),
+						func() any { if alTruthy(f32P) { return "rt_ffi_write_f32_u" }; return "rt_ffi_write_f64_u" }(),
+					},
+					nth(1, args),
+					nth(2, args),
+					[]any{alSym("var"), fval},
+				},
 				cattrs,
-				alTail(bx),
+				s3,
 			)
 		} else {
 			return xaAirH2lEmitFreshAttrs("val", "call.rt", args, cattrs, s3)
@@ -6824,9 +6831,35 @@ func xaAirH2lLowerRtCall(ins any, dsts any, origArgs any, args any, facts any, s
 // local
 func xaAirH2lLowerArithOrRt(ins any, op any, dsts any, origArgs any, args any, facts any, src any, attrs any, valtbl any, blocks any, st0 any, kmap any, dst any, hasA0 any, hasA1 any, ak0 any, ak1 any) any {
 	fxP := stringEqAt(op, 0, "h.fx.")
+	gfl := func() any { if alTruthy(fxP) { return nil }; return xaAirH2lGenF64Lop(op) }()
+	gfc := func() any { if alTruthy(fxP) { return nil }; return xaAirH2lGenF64Cpred(op) }()
 	gai := func() any { if alTruthy(fxP) { return nil }; return xaAirH2lGenArithInfoAttrs(op, attrs) }()
 	gci := func() any { if alTruthy(fxP) { return nil }; return xaAirH2lGenCmpInfo(op) }()
-	if ((alTruthy(fxP) &&
+	if (((!(gfl == nil)) || (!(gfc == nil))) &&
+		alTruthy(hasA0) &&
+		alTruthy(hasA1) &&
+		(!(dst == nil)) &&
+		((!(xaAirH2lLookupUnboxedF64(nth(0, args), st0) == nil)) ||
+			alTruthy(xaAirH2lArgKindP(0, ak0, origArgs, args, kmap, "f64"))) &&
+		((!(xaAirH2lLookupUnboxedF64(nth(1, args), st0) == nil)) ||
+			alTruthy(xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "f64")))) {
+		if (!(gfl == nil)) {
+			return xaAirH2lEmitF64Bin(
+				gfl,
+				xaAirH2lGenF64Rt(op),
+				nth(0, args),
+				nth(1, args),
+				true,
+				true,
+				dst,
+				facts,
+				nil,
+				st0,
+			)
+		} else {
+			return xaAirH2lEmitGenF64Cmp(gfc, nth(0, args), nth(1, args), dst, st0)
+		}
+	} else if ((alTruthy(fxP) &&
 			((!(xaAirH2lFxBinLOp(op) == nil)) ||
 				(!(xaAirH2lFxCmpLOp(op) == nil)) ||
 				alEqual(op, "h.fx.mul") ||
@@ -6945,7 +6978,8 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 		return xaAirH2lLowerMapGetOp(origArgs, args, valtbl, blocks, st0, kmap, dst, hasA1, ak1)
 	} else if (alEqual(op, "h.f64.box") &&
 		(xaListLen(args) == 1) &&
-		alEqual(xaAirVOpType(nth(0, args), valtbl), "f64") &&
+		(alEqual(xaAirVOpType(nth(0, args), valtbl), "f64") ||
+			(pairp(origArgs) && alEqual(xaAirVOpType(nth(0, origArgs), valtbl), "f64"))) &&
 		((d0ty == nil) || alEqual(d0ty, "val"))) {
 		return xaAirH2lLowerF64BoxOp(dsts, args, facts, attrs, st0, dst)
 	} else if (alEqual(op, "h.f64.unbox") &&

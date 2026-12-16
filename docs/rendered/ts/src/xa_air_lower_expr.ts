@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 156 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 164 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -4222,6 +4222,107 @@ export function xaAirLowerModFormsExt(modName: unknown, forms0: unknown, topFnNa
         return xaAirOk(xaAirMkMod(mn, data, fns, mattrs));
       }
     }
+  }
+}
+
+/** Build hash set of all string names in `names` in O(|names|). */
+export function xaAirLDualNameSet(names: unknown, acc: unknown): unknown {
+  if ((!pairp(names))) {
+    return acc;
+  } else {
+    return xaAirLDualNameSet(tail(names), (stringp(head(names)) ? xaSbPut(head(names), true, acc) : acc));
+  }
+}
+
+/** Read integer counter for key `k` from map `m` (0 when absent). */
+export function xaAirLDualCntGet(m: unknown, k: unknown): unknown {
+  const v = xaSbGetVal(k, m);
+  if ((v === null)) {
+    return 0n;
+  } else {
+    return v;
+  }
+}
+
+/** Increment integer counter for key `k` in map `m` by 1. */
+export function xaAirLDualCntInc(m: unknown, k: unknown): unknown {
+  return xaSbPut(k, al_wrap((xaAirLDualCntGet(m, k) + 1n)), m);
+}
+
+/** Increment `safe` counters for arguments in `xs` (from index `i`) that are target symbols at indices in map `ps` (O(1) per arg). */
+export function xaAirLDualCountSafeArgs(xs: unknown, targets: unknown, ps: unknown, i: unknown, safe: unknown): unknown {
+  if ((!pairp(xs))) {
+    return safe;
+  } else {
+    const a = head(xs);
+    const nm = ((symbolp(a) && (!(a === null))) ? symbolToString(a) : null);
+    const ns = (
+      (stringp(nm) && al_truthy(xaSbHasP(nm, targets)) && ps.has(i))
+        ? xaAirLDualCntInc(safe, nm)
+        : safe
+    );
+    return xaAirLDualCountSafeArgs(tail(xs), targets, ps, al_wrap((i + 1n)), ns);
+  }
+}
+
+/** Increment `m` counters for every argument in `xs` that is a symbol in `targets`. */
+export function xaAirLDualCountAllArgs(xs: unknown, targets: unknown, m: unknown): unknown {
+  if ((!pairp(xs))) {
+    return m;
+  } else {
+    const a = head(xs);
+    const nm = ((symbolp(a) && (!(a === null))) ? symbolToString(a) : null);
+    return xaAirLDualCountAllArgs(tail(xs), targets, ((stringp(nm) && al_truthy(xaSbHasP(nm, targets))) ? xaAirLDualCntInc(m, nm) : m));
+  }
+}
+
+/** Collect pattern variable names from `match` clauses `cs` into `acc`. */
+// local
+function xaAirLDualMatchBinders(cs: unknown, acc: unknown): unknown {
+  if ((!pairp(cs))) {
+    return acc;
+  } else {
+    const c = head(cs);
+    return xaAirLDualMatchBinders(tail(cs), (pairp(c) ? xaAirLDualPatBinders([head(c)], acc) : acc));
+  }
+}
+
+/** Collect identifier symbols appearing in `match` pattern worklist `stk` into `acc`. */
+// local
+function xaAirLDualPatBinders(stk: unknown, acc: unknown): unknown {
+  if ((stk === null)) {
+    return acc;
+  } else if (pairp(head(stk))) {
+    const p = head(stk);
+    return xaAirLDualPatBinders((
+      (symbolp(head(p)) && al_equal(symbolToString(head(p)), "quote"))
+        ? tail(stk)
+        : xaAirLRccPushAll(tail(p), tail(stk))
+    ), acc);
+  } else if ((symbolp(head(stk)) && (!(head(stk) === null)))) {
+    const s = symbolToString(head(stk));
+    return xaAirLDualPatBinders(tail(stk), (al_equal(s, "_") ? acc : xaSbPut(s, true, acc)));
+  } else {
+    return xaAirLDualPatBinders(tail(stk), acc);
+  }
+}
+
+/** Collect every name bound by `let`/`let*`/`mv-let`/`bind`/`lambda`/`match` anywhere in `stk` into `acc` in O(|stk|). */
+export function xaAirLDualCollectBinders(stk: unknown, acc: unknown): unknown {
+  if ((stk === null)) {
+    return acc;
+  } else if ((!pairp(head(stk)))) {
+    return xaAirLDualCollectBinders(tail(stk), acc);
+  } else {
+    const e = head(stk);
+    const h = ((symbolp(head(e)) && (!(head(e) === null))) ? symbolToString(head(e)) : "");
+    const acc1 = (((al_equal(h, "let") ||
+        al_equal(h, "let*") ||
+        al_equal(h, "mv-let") ||
+        al_equal(h, "bind") ||
+        al_equal(h, "lambda")) &&
+      pairp(tail(e))) ? xaAirLDualBindNames(nth(1n, e), acc) : ((al_equal(h, "match") && pairp(tail(e))) ? xaAirLDualMatchBinders(tail(tail(e)), acc) : acc));
+    return xaAirLDualCollectBinders(xaAirLRccPushAll(e, tail(stk)), acc1);
   }
 }
 

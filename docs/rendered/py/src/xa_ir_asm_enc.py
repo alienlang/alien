@@ -2073,7 +2073,7 @@ def xa_pass1_loop(insts, pos, vbase, tbl):
         op = head(ins)
         __xar_case_k = op
         if al_equal(__xar_case_k, 0):
-            return xa_pass1_loop(rest, pos, vbase, xa_lbl_put(head(tail(ins)), al_wrap((vbase + pos)), tbl))
+            return xa_pass1_loop(rest, pos, vbase, xa_lbl_put_strict(head(tail(ins)), al_wrap((vbase + pos)), tbl))
         elif al_equal(__xar_case_k, 46) or al_equal(__xar_case_k, 47):
             return xa_pass1_loop(rest, al_wrap((pos + 8)), vbase, tbl)
         elif al_equal(__xar_case_k, 48):
@@ -2242,7 +2242,7 @@ def xa_pass1_align_loop(insts, pos, vbase, acnt, tbl):
         ins = head(insts)
         op = head(ins)
         if al_num_eq(op, 0):
-            return xa_pass1_align_loop(tail(insts), pos, vbase, acnt, xa_lbl_put(nth(1, ins), cons(al_wrap((vbase + pos)), acnt), tbl))
+            return xa_pass1_align_loop(tail(insts), pos, vbase, acnt, xa_lbl_put_strict(nth(1, ins), cons(al_wrap((vbase + pos)), acnt), tbl))
         else:
             sz = xa_inst_size(ins, pos)
             if (al_num_eq(op, 51) or al_num_eq(op, 50)):
@@ -2281,7 +2281,7 @@ def xa_relax_pass1_loop(insts, oldp, newp, vbase, acnt, tbla, tbl1, acc):
         ins = head(insts)
         op = head(ins)
         if al_num_eq(op, 0):
-            return xa_relax_pass1_loop(tail(insts), oldp, newp, vbase, acnt, tbla, xa_lbl_put(nth(1, ins), al_wrap((vbase + newp)), tbl1), cons(ins, acc))
+            return xa_relax_pass1_loop(tail(insts), oldp, newp, vbase, acnt, tbla, xa_lbl_put_strict(nth(1, ins), al_wrap((vbase + newp)), tbl1), cons(ins, acc))
         elif al_num_eq(op, 51):
             return xa_relax_p1_align16(ins, tail(insts), oldp, newp, vbase, acnt, tbla, tbl1, acc)
         elif al_num_eq(op, 50):
@@ -2620,9 +2620,9 @@ def xa_apply_evts_nobr(fevts, vbase, usemap, gtbl, ltbl):
             pos = (head(pa) if pairp(pa) else (pa >> 20))
             addr = al_wrap((vbase + pos))
             if numberp(lbl):
-                return xa_apply_evts_nobr(tail(fevts), vbase, usemap, gtbl, (map_put(ltbl, lbl, addr) if al_truthy(usemap) else cons(cons(lbl, addr), ltbl)))
+                return xa_apply_evts_nobr(tail(fevts), vbase, usemap, gtbl, xa_lbl_local_put_strict(lbl, addr, usemap, ltbl))
             else:
-                return xa_apply_evts_nobr(tail(fevts), vbase, usemap, map_put(({} if (gtbl is None) else gtbl), lbl, addr), ltbl)
+                return xa_apply_evts_nobr(tail(fevts), vbase, usemap, xa_lbl_put_strict(lbl, addr, gtbl), ltbl)
         else:
             return xa_apply_evts_nobr(tail(fevts), vbase, usemap, gtbl, ltbl)
 
@@ -2649,9 +2649,9 @@ def xa_relax_fn_events(evts, newp, vbase, tbla, usemap, gtbl, ltbl, brflags):
             if al_equal(__xar_case_k, 0):
                 addr = al_wrap((vbase + p0))
                 if numberp(lbl):
-                    return xa_relax_fn_events(rest, p0, vbase, tbla, usemap, gtbl, (map_put(ltbl, lbl, addr) if al_truthy(usemap) else cons(cons(lbl, addr), ltbl)), brflags)
+                    return xa_relax_fn_events(rest, p0, vbase, tbla, usemap, gtbl, xa_lbl_local_put_strict(lbl, addr, usemap, ltbl), brflags)
                 else:
-                    return xa_relax_fn_events(rest, p0, vbase, tbla, usemap, map_put(({} if (gtbl is None) else gtbl), lbl, addr), ltbl, brflags)
+                    return xa_relax_fn_events(rest, p0, vbase, tbla, usemap, xa_lbl_put_strict(lbl, addr, gtbl), ltbl, brflags)
             elif al_equal(__xar_case_k, 5):
                 oldp = (head(pa) if pairp(pa) else (pa >> 20))
                 acnt = (tail(pa) if pairp(pa) else (pa & 1048575))

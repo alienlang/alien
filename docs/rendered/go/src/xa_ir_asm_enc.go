@@ -2799,7 +2799,7 @@ func xaPass1Loop(insts any, pos any, vbase any, tbl any) any {
 		__xar_case_k := op
 		switch __xar_case_k {
 		case 0:
-			return xaPass1Loop(rest, pos, vbase, xaLblPut(alHead(alTail(ins)), alWrap((vbase + pos)), tbl))
+			return xaPass1Loop(rest, pos, vbase, xaLblPutStrict(alHead(alTail(ins)), alWrap((vbase + pos)), tbl))
 		case 46, 47:
 			return xaPass1Loop(rest, alWrap((pos + 8)), vbase, tbl)
 		case 48:
@@ -3016,7 +3016,7 @@ func xaPass1AlignLoop(insts any, pos any, vbase any, acnt any, tbl any) any {
 				pos,
 				vbase,
 				acnt,
-				xaLblPut(nth(1, ins), alCons(alWrap((vbase + pos)), acnt), tbl),
+				xaLblPutStrict(nth(1, ins), alCons(alWrap((vbase + pos)), acnt), tbl),
 			)
 		} else {
 			sz := xaInstSize(ins, pos)
@@ -3077,7 +3077,7 @@ func xaRelaxPass1Loop(insts any, oldp any, newp any, vbase any, acnt any, tbla a
 				vbase,
 				acnt,
 				tbla,
-				xaLblPut(nth(1, ins), alWrap((vbase + newp)), tbl1),
+				xaLblPutStrict(nth(1, ins), alWrap((vbase + newp)), tbl1),
 				alCons(ins, acc),
 			)
 		} else if (op == 51) {
@@ -3569,16 +3569,10 @@ func xaApplyEvtsNobr(fevts any, vbase any, usemap any, gtbl any, ltbl any) any {
 					vbase,
 					usemap,
 					gtbl,
-					func() any { if alTruthy(usemap) { return alPut(ltbl, lbl, addr) }; return alCons(alCons(lbl, addr), ltbl) }(),
+					xaLblLocalPutStrict(lbl, addr, usemap, ltbl),
 				)
 			} else {
-				return xaApplyEvtsNobr(
-					alTail(fevts),
-					vbase,
-					usemap,
-					alPut(func() any { if (gtbl == nil) { return map[any]any{} }; return gtbl }(), lbl, addr),
-					ltbl,
-				)
+				return xaApplyEvtsNobr(alTail(fevts), vbase, usemap, xaLblPutStrict(lbl, addr, gtbl), ltbl)
 			}
 		} else {
 			return xaApplyEvtsNobr(alTail(fevts), vbase, usemap, gtbl, ltbl)
@@ -3618,20 +3612,11 @@ func xaRelaxFnEvents(evts any, newp any, vbase any, tbla any, usemap any, gtbl a
 						tbla,
 						usemap,
 						gtbl,
-						func() any { if alTruthy(usemap) { return alPut(ltbl, lbl, addr) }; return alCons(alCons(lbl, addr), ltbl) }(),
+						xaLblLocalPutStrict(lbl, addr, usemap, ltbl),
 						brflags,
 					)
 				} else {
-					return xaRelaxFnEvents(
-						rest,
-						p0,
-						vbase,
-						tbla,
-						usemap,
-						alPut(func() any { if (gtbl == nil) { return map[any]any{} }; return gtbl }(), lbl, addr),
-						ltbl,
-						brflags,
-					)
+					return xaRelaxFnEvents(rest, p0, vbase, tbla, usemap, xaLblPutStrict(lbl, addr, gtbl), ltbl, brflags)
 				}
 			case 5:
 				oldp := func() any { if pairp(pa) { return alHead(pa) }; return alShr(pa, 20) }()

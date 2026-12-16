@@ -1025,18 +1025,23 @@ xa_air_ra_lx_fits_class_p(Occ, Rs, S, Cls) ->
         end
     end.
 
-%% True when pure copy `iv` may take its source's register (occupancy `occ`): it crosses no call, safepoint, or cold
-%% safepoint (explicit arithmetic clobbers are excluded by `cm` at the caller) and conflicts only with its copy class.
+%% True when pure copy `iv` may take its source's register (`occ`): crosses no call, safepoint, `'csp`, or list `xp`
+%% (explicit arithmetic clobbers are excluded by `cm` at the caller) and conflicts only with its copy class.
 % local
 xa_air_ra_lx_copy_fits_p(Occ, Iv, Rs, S) ->
     R = xa_air_ra_iv_croot(Iv),
+    Xp = xa_air_ra_iv_xp(Iv),
     case (not (R =:= nil orelse R =:= [])) of
         true ->
             case al_null(al_at(Iv, 4)) of
                 true ->
-                    case (not (xa_air_ra_iv_xp(Iv) =:= csp)) of
+                    case (not (Xp =:= csp)) of
                         true ->
-                            xa_air_ra_lx_fits_class_p(Occ, Rs, S, R);
+                            case (not (is_list(Xp) andalso Xp =/= [])) of
+                                true ->
+                                    xa_air_ra_lx_fits_class_p(Occ, Rs, S, R);
+                                false -> nil
+                            end;
                         false -> nil
                     end;
                 false -> nil
@@ -1341,19 +1346,27 @@ xa_air_ra_sb_alloc(Bk, Iv, Rs, S, E, GcP, Locs, HoleOk) ->
     end.
 
 %% Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
-%% (unconditionally skips intervals crossing any safepoint or `'csp` to satisfy `xa-air-ra-chk-coloc` in both GC
-%% and `nogc` functions, and separates `'gc`/`'raw` banks when `allow-gc-p` is set).
+%% (unconditionally skips intervals crossing any safepoint, `'csp`, or non-compact position list to satisfy
+%% `xa-air-ra-chk-coloc` in both GC and `nogc` functions, skips arena-born GC intervals so they never inherit
+%% a non-arena copy's hole-reused slot, and separates `'gc`/`'raw` banks when `allow-gc-p` is set).
 % local
 xa_air_ra_spill_cc_key(Iv, AllowGcP) ->
     Rk = xa_air_ra_rep_kind(al_at(Iv, 1)),
+    Xp = xa_air_ra_iv_xp(Iv),
     case ((Rk =:= simd) orelse (al_len(Iv) < 6)) of
         true -> nil;
-        false -> case (al_truthy(al_at(Iv, 4)) orelse (xa_air_ra_iv_xp(Iv) =:= csp)) of
+        false -> case (al_truthy(al_at(Iv, 4)) orelse (Xp =:= csp) orelse (is_list(Xp) andalso Xp =/= [])) of
             true -> nil;
-            false -> al_cons(xa_air_ra_iv_class(Iv), case (al_truthy(AllowGcP) andalso (Rk =:= val)) of
+            false -> case (al_truthy(AllowGcP) andalso
+                (Rk =:= val) andalso
+                (al_len(Iv) > 8) andalso
+                (not al_null(al_at(Iv, 8)))) of
+                true -> nil;
+                false -> al_cons(xa_air_ra_iv_class(Iv), case (al_truthy(AllowGcP) andalso (Rk =:= val)) of
     true -> gc;
     false -> raw
 end)
+            end
         end
     end.
 

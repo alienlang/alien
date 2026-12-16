@@ -2085,78 +2085,7 @@ inline std::string al_string_downcase(std::string s) {
     );
     return xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf);
   } else if (al_equal(rt_name, "rt_ffi_read_i64") || al_equal(rt_name, "rt_ffi_read_i64_fx")) {
-    const auto gr = xa_air_l_emit_ffi_addr_guard(wp, base, offv, nullptr, b_cold, st0);
-    const auto bo = xa_air_l_emit_ffi_base_off(
-      al_nth(int64_t{1}, gr),
-      al_nth(int64_t{2}, gr),
-      al_nth(int64_t{3}, gr)
-    );
-    const auto raw = xa_air_l_emit1(
-      "ffv",
-      "i64",
-      "l.loadx",
-      al_list(
-        al_list(al_sym("imm-type"), "i64"),
-        al_list(al_sym("var"), al_nth(int64_t{0}, bo)),
-        al_list(al_sym("var"), al_nth(int64_t{1}, bo)),
-        al_list(al_sym("imm-i"), int64_t{1}),
-        al_list(al_sym("imm-i"), int64_t{0})
-      ),
-      al_nth(int64_t{2}, bo)
-    );
-    const auto sh = xa_air_l_emit1(
-      "ffh",
-      "i64",
-      "l.shl",
-      al_list(al_list(al_sym("var"), al_head(raw)), al_list(al_sym("imm-i"), int64_t{3})),
-      al_tail(raw)
-    );
-    const auto chk = xa_air_l_emit1(
-      "ffk",
-      "i64",
-      "l.sar",
-      al_list(al_list(al_sym("var"), al_head(sh)), al_list(al_sym("imm-i"), int64_t{3})),
-      al_tail(sh)
-    );
-    const auto fits = xa_air_l_emit1(
-      "ffq",
-      "b1",
-      "l.eq",
-      al_list(al_list(al_sym("var"), al_head(chk)), al_list(al_sym("var"), al_head(raw))),
-      al_tail(chk)
-    );
-    const auto bok = xa_air_l_fresh_blk("ffok_", al_tail(fits));
-    const auto st1 = xa_air_l_close_blk(
-      xa_air_mk_term(
-        "br",
-        al_list(
-          al_list(al_sym("var"), al_head(fits)),
-          al_list(al_sym("blk-ref"), al_head(bok), nullptr),
-          al_list(al_sym("blk-ref"), b_cold, nullptr)
-        ),
-        nullptr,
-        nullptr
-      ),
-      al_tail(bok)
-    );
-    const auto fwr = xa_air_l_emit1_attrs(
-      "ffx",
-      "val",
-      "l.fix.word",
-      al_list(al_list(al_sym("var"), al_head(sh))),
-      al_list(al_list("tag0", true)),
-      xa_air_l_open_blk(al_head(bok), nullptr, nullptr, st1)
-    );
-    const auto stf = xa_air_l_close_blk(
-      xa_air_mk_term(
-        "jump",
-        al_list(al_list(al_sym("blk-ref"), b_join, al_list(al_list(al_sym("var"), al_head(fwr))))),
-        nullptr,
-        nullptr
-      ),
-      al_tail(fwr)
-    );
-    return xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf);
+    return xa_air_l_emit_ffi_i64_read(rt_name, wp, base, offv, vnames, b_cold, b_join, st0);
   } else if (al_equal(rt_name, "rt_ffi_write_i64")) {
     const auto gr = xa_air_l_emit_ffi_addr_guard(wp, base, offv, nullptr, b_cold, st0);
     const auto vr = xa_air_l_emit_ffi_val_guard(

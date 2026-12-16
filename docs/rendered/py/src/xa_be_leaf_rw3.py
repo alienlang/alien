@@ -48,7 +48,11 @@ def xa_be_leaf_rw_av(an, bn, o):
 # or `l.fix.word w`), or 2 cold-sunk ops (`l.add/l.sub w (i 8*d)` + `l.fix.word`) used solely as the call's arg 2.
 def xa_be_leaf_rw_r3_cold_call(ref, cb):
     ci = (xa_be_leaf_rb_insts(cb) if (al_truthy(cb) and al_truthy(xa_be_leaf_rw_cold_p(cb))) else None)
-    if (pairp(ci) and (tail(ci) is None) and al_num_eq(xa_list_len(xa_air_inst_args(head(ci))), 3)):
+    if (pairp(ci) and
+        (tail(ci) is None) and
+        (al_num_eq(xa_list_len(xa_air_inst_args(head(ci))), 3) or
+            (al_num_eq(xa_list_len(xa_air_inst_args(head(ci))), 2) and
+                al_equal(xa_be_leaf_rw_rt_sym(head(ci)), "rt_i64_to_val")))):
         return head(ci)
     elif (pairp(ci) and pairp(tail(ci)) and (tail(tail(ci)) is None)):
         c0 = head(ci)
@@ -140,7 +144,9 @@ def xa_be_leaf_rw_r3_match(ref, jn):
     )
     if (al_truthy(ln) and
         al_truthy(call) and
-        (al_equal(sym_2, "rt_ffi_read_i64") or al_equal(sym_2, "rt_ffi_read_u64_be")) and
+        (al_equal(sym_2, "rt_ffi_read_i64") or
+            al_equal(sym_2, "rt_ffi_read_u64_be") or
+            al_equal(sym_2, "rt_i64_to_val")) and
         al_truthy(xa_be_leaf_rw_single_entry_p(ref, on, ln, 1)) and
         al_truthy(xa_be_leaf_rw_single_entry_p(ref, cn, ln, 2)) and
         al_equal(xa_be_leaf_rw_jump_tgt(xa_be_leaf_rb_term(cb), xa_be_leaf_rw_d0(call)), jn)):
@@ -150,7 +156,8 @@ def xa_be_leaf_rw_r3_match(ref, jn):
 
 # Match the load block ln, the exact pure `ffok_` arm on, the fits test and the load/address/endian flow.
 def xa_be_leaf_rw_r3_match_load(ref, jn, ln, on, cn, sym_2, call):
-    signed_p = al_equal(sym_2, "rt_ffi_read_i64")
+    box_p = al_equal(sym_2, "rt_i64_to_val")
+    signed_p = (box_p if al_truthy(box_p) else al_equal(sym_2, "rt_ffi_read_i64"))
     lb = xa_be_leaf_rw_blk(ref, ln)
     lta = xa_air_term_args(xa_be_leaf_rb_term(lb))
     fits = (xa_be_leaf_rw_vname(head(lta)) if al_equal(xa_be_leaf_rw_top(lb), "br") else None)
@@ -164,6 +171,11 @@ def xa_be_leaf_rw_r3_match_load(ref, jn, ln, on, cn, sym_2, call):
         lambda bs:
             (xa_be_leaf_rw_vname(xa_be_leaf_rw_arg(bs, 0)) if al_truthy(bs) else None)
     )(xa_be_leaf_rw_dop(ref, w, "l.bswap"))))
+    box_ok = (
+        True
+        if (not al_truthy(box_p))
+        else (xa_be_leaf_rw_var_p(xa_be_leaf_rw_arg(call, 1), w) if al_truthy(w) else None)
+    )
     u64_arm_ok = (
         signed_p
         if al_truthy(signed_p)
@@ -172,12 +184,23 @@ def xa_be_leaf_rw_r3_match_load(ref, jn, ln, on, cn, sym_2, call):
     if (al_truthy(x) and
         al_truthy(w) and
         al_truthy(ld) and
+        al_truthy(box_ok) and
         al_truthy(u64_arm_ok) and
         al_truthy(xa_be_leaf_rw_jump_tgt(xa_be_leaf_rb_term(ob), x)) and
         al_equal(xa_be_leaf_rw_jump_tgt(xa_be_leaf_rb_term(ob), x), jn) and
         (nth(2, nth(1, lta)) is None) and
         (nth(2, nth(2, lta)) is None)):
-        return [ln, on, cn, sym_2, w, ld, fits, xa_be_leaf_rw_arg(call, 1), xa_be_leaf_rw_arg(call, 2)]
+        return [
+            ln,
+            on,
+            cn,
+            ("rt_ffi_read_i64" if al_truthy(box_p) else sym_2),
+            w,
+            ld,
+            fits,
+            (sym("raw-box") if al_truthy(box_p) else xa_be_leaf_rw_arg(call, 1)),
+            (None if al_truthy(box_p) else xa_be_leaf_rw_arg(call, 2))
+        ]
     else:
         return None
 
@@ -396,11 +419,17 @@ def xa_be_leaf_rw_addr_safe_p(ref, an, lbn, ad, pv, ov):
         else None
     )
 
-# Nontrapping-read proof (N1)-(N3) at the load block (N0 is Invariant I1).
+# Nontrapping-read proof (N1)-(N3) at the load block (N0 is Invariant I1). When the cold arm is a pure
+# `rt_i64_to_val(w)` boxing of the already-loaded word (`'raw-box`), no memory re-read occurs and verifying the
+# FFI load provenance is sufficient.
 def xa_be_leaf_rw_r3_safe_p(ref, an, m):
     ld = nth(5, m)
-    lbn = head(xa_be_leaf_rw_def(ref, ld))
-    return xa_be_leaf_rw_addr_safe_p(ref, an, lbn, xa_be_leaf_rw_load_addr(ref, ld), nth(7, m), nth(8, m))
+    ad = xa_be_leaf_rw_load_addr(ref, ld)
+    if al_eq(nth(7, m), sym("raw-box")):
+        return al_bool((not (ad is None)))
+    else:
+        lbn = head(xa_be_leaf_rw_def(ref, ld))
+        return xa_be_leaf_rw_addr_safe_p(ref, an, lbn, ad, nth(7, m), nth(8, m))
 
 # True when some `(= s (l.add a b))` with a congruent to the base word and b congruent to the offset word (or the
 # immediate 8n), defined in a block that DOMINATES the load block, has `S(s) lo > 0` at the load block (a surviving
