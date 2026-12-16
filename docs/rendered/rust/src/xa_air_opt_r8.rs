@@ -5714,19 +5714,14 @@ fn xa_air_rt_s_sum3_stmt(s: Val, a: Val, b: Val, c: Val, bnd: Val, st: Val) -> V
                 (d == 0)) {
                 let r = xa_air_rt_s_sum3_stmts(tail(tail(s)), a, b, c, bnd, cons(0, cons(head(head(bs)).to_string(), cs)));
                 if (pairp(r) && numberp(head(r))) {
-                    cons(head(r), cons(sn, tail(tail(r))))
+                    cons(head(r), cons(None, tail(tail(r))))
                 } else if al_eq(r, sym("exit")) {
                     sym("exit")
                 } else {
                     sym("bad")
                 }
             } else {
-                let r = xa_air_rt_s_sum3_stmts(tail(tail(s)), a, b, c, bnd, st);
-                if (pairp(r) && numberp(head(r))) {
-                    cons(head(r), cons(sn, tail(tail(r))))
-                } else {
-                    r
-                }
+                xa_air_rt_s_sum3_stmts(tail(tail(s)), a, b, c, bnd, st)
             }
         } else if (al_eq(op, sym("while")) && (n >= 3)) {
             if ((!sn.is_none()) &&

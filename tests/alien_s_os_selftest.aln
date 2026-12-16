@@ -1543,6 +1543,86 @@
           (if (= (bit-and (shr 5188146764422578175 (- c 64)) 1) 0) (return 0)))
         (return 1)))))
 
+;; Negative soundness tests for `sum3` nested `let` snapshot handling (must never resurrect stale or mutated snapshots).
+(def- xa-os-s-s2-opt-probe-src-c ()
+  '(;; Nested non-snapshot `let` consumes `st`; outer `let` exit must NOT resurrect stale `st` for a second `p - st` add.
+    (def s2_opt_let_resurrect_bad ((w (slice u8)) (off i64) (n i64)) -> i64
+      (if (or (< n 1) (> n 253) (< off 0)) (return 0))
+      (let ((end i64 (+ off n)))
+        (if (> end (len w)) (return 0))
+        (let ((p i64 off) (lbl i64 0) (lstart i64 off) (dots i64 0))
+          (while (< p end)
+            (if (= n 200)
+              (progn (set! lbl 0) (set! lstart (+ p 1)) (set! p (+ p 1)))
+              (let ((st i64 p))
+                (let ((d i64 0))
+                  (set! p (+ p 1))
+                  (set! lbl (+ lbl (- p st))))
+                (while (< p end) (set! p (+ p 1)))
+                (set! lbl (+ lbl (- p st)))))
+            (set! dots (+ dots 1)))
+          (if (or (= dots 0) (= lbl 0)) (return 0))
+          (if (>= lbl 5) (return (at w (+ lstart 4))))
+          (return 0))))
+
+    ;; Nested `let` mutates `st` to -100; exiting inner `let` must NOT resurrect `st`, preventing +50B positive OOB escape.
+    (def s2_opt_let_mut_snap_bad ((w (slice u8)) (off i64) (n i64)) -> i64
+      (if (or (< n 1) (> n 253) (< off 0)) (return 0))
+      (let ((end i64 (+ off n)))
+        (if (> end (len w)) (return 0))
+        (let ((p i64 off) (lbl i64 0) (lstart i64 off) (dots i64 0))
+          (while (< p end)
+            (if (= n 200)
+              (progn (set! lbl 0) (set! lstart (+ p 1)) (set! p (+ p 1)))
+              (let ((st i64 p))
+                (let ((d i64 0))
+                  (set! st -100))
+                (while (< p end) (set! p (+ p 1)))
+                (set! lbl (+ lbl (- p st)))))
+            (set! dots (+ dots 1)))
+          (if (or (= dots 0) (= lbl 0)) (return 0))
+          (if (>= lbl 51) (return (at w (+ lstart 50))))
+          (return 0))))
+
+    ;; Nested snapshot `let` advances `p` and consumes `st2`; exiting must NOT resurrect outer `st` (now stale).
+    (def s2_opt_nested_snap_bad ((w (slice u8)) (off i64) (n i64)) -> i64
+      (if (or (< n 1) (> n 253) (< off 0)) (return 0))
+      (let ((end i64 (+ off n)))
+        (if (> end (len w)) (return 0))
+        (let ((p i64 off) (lbl i64 0) (lstart i64 off) (dots i64 0))
+          (while (< p end)
+            (if (= n 200)
+              (progn (set! lbl 0) (set! lstart (+ p 1)) (set! p (+ p 1)))
+              (let ((st i64 p))
+                (let ((st2 i64 p))
+                  (set! p (+ p 1))
+                  (set! lbl (+ lbl (- p st2))))
+                (while (< p end) (set! p (+ p 1)))
+                (set! lbl (+ lbl (- p st)))))
+            (set! dots (+ dots 1)))
+          (if (or (= dots 0) (= lbl 0)) (return 0))
+          (if (>= lbl 5) (return (at w (+ lstart 4))))
+          (return 0))))
+
+    ;; Nested `let` mutates `st` to 1000 making `lbl` negative (-996); `sum3` must NOT inject `0 <= lbl` or drop trap.
+    (def s2_opt_neg_lbl_oob_bad ((w (slice u8)) (off i64) (n i64)) -> i64
+      (if (or (< n 1) (> n 253) (< off 0)) (return 0))
+      (let ((end i64 (+ off n)))
+        (if (> end (len w)) (return 0))
+        (let ((p i64 off) (lbl i64 0) (lstart i64 off) (dots i64 0))
+          (while (< p end)
+            (if (= n 200)
+              (progn (set! lbl 0) (set! lstart (+ p 1)) (set! p (+ p 1)))
+              (let ((st i64 p))
+                (let ((d i64 0))
+                  (set! st 1000))
+                (while (< p end) (set! p (+ p 1)))
+                (set! lbl (+ lbl (- p st)))))
+            (set! dots (+ dots 1)))
+          (if (or (= dots 0) (= lbl 0)) (return 0))
+          (if (< lbl (len w)) (return (at w lbl)))
+          (return 0))))))
+
 ;; True when any instruction in `ir` matches opcode `op-id`.
 (def- xa-os-s-s2o-ir-has-op-p (ir (op-id i64))
   (cond ((null ir) nil) ((and (pairp (car ir)) (fx= (car (car ir)) op-id)) t) (t (xa-os-s-s2o-ir-has-op-p (cdr ir) op-id))))
@@ -1596,11 +1676,18 @@
       (if (= mode 5) (return (call-leaf s2_opt_h3_snap_escape_bad w 1 1 0)))
       (if (= mode 6) (return (call-leaf s2_opt_m1_pipe_ident_bad w 0 1)))
       (if (= mode 7) (return (call-leaf s2_opt_h4_sum_mut_bad w 0 1 4)))
+      (if (= mode 8) (return (call-leaf s2_opt_let_resurrect_bad w 0 4)))
+      (if (= mode 9) (return (call-leaf s2_opt_let_mut_snap_bad w 0 4)))
+      (if (= mode 10) (return (call-leaf s2_opt_nested_snap_bad w 0 4)))
+      (if (= mode 11) (return (call-leaf s2_opt_neg_lbl_oob_bad w 0 4)))
       (return 1))))
 
-;; Emit native x86-64 / AArch64 ELF exercising S2 opt pass parity (`mode=0` -> 42) and OOB trap probes (`mode=1..7` -> 99).
+;; Emit native x86-64 / AArch64 ELF exercising S2 opt pass parity (`mode=0` -> 42) and OOB trap probes (`mode=1..11` -> 99).
 (def xa-os-s-emit-s2-opt-probe (target mode out) !fs-rw
-  (let* ((rs (xa-air-rt-s-expand-mod (append (xa-os-s-s2-opt-probe-src) (append (xa-os-s-s2-opt-probe-src-b) (xa-os-s-s2-opt-e2e-src)))))
+  (let* ((rs (xa-air-rt-s-expand-mod
+               (append (xa-os-s-s2-opt-probe-src)
+                 (append (xa-os-s-s2-opt-probe-src-b)
+                   (append (xa-os-s-s2-opt-probe-src-c) (xa-os-s-s2-opt-e2e-src))))))
          (m0 (xa-os-s-lower-and-verify rs target))
          (opt (xa-air-opt-l-mod m0))
          (_ok (if (xa-air-err-p opt) (error (cat "s2-opt e2e opt failed: " (str (cdr opt)))) t))
@@ -1650,7 +1737,9 @@
 ;; Verifies S2 optimization passes (sum3+zero-trip BCE, C1/C2/H1/H3/H4/H5/M1/M2/M3 soundness, SIMD, constprop, bt).
 (def xa-os-s-check-s2-opt-passes ()
   (let* ((_h1m3 (xa-os-s-s2o-check-h1-m3))
-         (rs (xa-air-rt-s-expand-mod (append (xa-os-s-s2-opt-probe-src) (xa-os-s-s2-opt-probe-src-b))))
+         (rs (xa-air-rt-s-expand-mod
+               (append (xa-os-s-s2-opt-probe-src)
+                 (append (xa-os-s-s2-opt-probe-src-b) (xa-os-s-s2-opt-probe-src-c)))))
          (labels (xa-os-s-build-labels rs (map)))
          (ox (xa-air-opt-l-mod (xa-os-s-lower-and-verify rs "x86-64")))
          (oa (xa-air-opt-l-mod (xa-os-s-lower-and-verify rs "aarch64")))
@@ -1676,6 +1765,10 @@
              (_h3 (xa-os-s-s2o-assert-has-trap fns "s2_opt_h3_snap_escape_bad"))
              (_h4 (xa-os-s-s2o-assert-has-trap fns "s2_opt_h4_sum_mut_bad"))
              (_m1 (xa-os-s-s2o-assert-has-trap fns "s2_opt_m1_pipe_ident_bad"))
+             (_lr (xa-os-s-s2o-assert-has-trap fns "s2_opt_let_resurrect_bad"))
+             (_lm (xa-os-s-s2o-assert-has-trap fns "s2_opt_let_mut_snap_bad"))
+             (_ns (xa-os-s-s2o-assert-has-trap fns "s2_opt_nested_snap_bad"))
+             (_nl (xa-os-s-s2o-assert-has-trap fns "s2_opt_neg_lbl_oob_bad"))
              (n-vld (xa-air-opt-loop-st-n mx "s2_opt_copy_zero" "v.load"))
              (n-vst (xa-air-opt-loop-st-n mx "s2_opt_copy_zero" "v.store"))
              (cx (xa-be-x64-compile-mod-opts mx labels (xa-cmod-new) nil t))

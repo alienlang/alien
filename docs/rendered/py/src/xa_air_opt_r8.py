@@ -5033,17 +5033,13 @@ def xa_air_rt_s_sum3_stmt(s, a, b, c, bnd, st):
                 al_equal(d, 0)):
                 r = xa_air_rt_s_sum3_stmts(tail(tail(s)), a, b, c, bnd, cons(0, cons(str(head(head(bs))), cs)))
                 if (pairp(r) and numberp(head(r))):
-                    return cons(head(r), cons(sn, tail(tail(r))))
+                    return cons(head(r), cons(None, tail(tail(r))))
                 elif al_eq(r, sym("exit")):
                     return sym("exit")
                 else:
                     return sym("bad")
             else:
-                r = xa_air_rt_s_sum3_stmts(tail(tail(s)), a, b, c, bnd, st)
-                if (pairp(r) and numberp(head(r))):
-                    return cons(head(r), cons(sn, tail(tail(r))))
-                else:
-                    return r
+                return xa_air_rt_s_sum3_stmts(tail(tail(s)), a, b, c, bnd, st)
         elif (al_eq(op, sym("while")) and (n >= 3)):
             if ((not (sn is None)) and
                 (al_equal(d, 0) or al_eq(d, sym("snap"))) and

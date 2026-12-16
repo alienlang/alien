@@ -85,7 +85,15 @@
          (run-driver-ok st-bin "xa-os-s-emit-s2-opt-probe" (cat "(\"" arch "\" 6 " qelf ")"))
          (run-elf-expect elf runner (cat arch " s2-opt MEDIUM-1 pipe-ident sum trap") 99)
          (run-driver-ok st-bin "xa-os-s-emit-s2-opt-probe" (cat "(\"" arch "\" 7 " qelf ")"))
-         (run-elf-expect elf runner (cat arch " s2-opt H4 mutated sum component trap") 99))))
+         (run-elf-expect elf runner (cat arch " s2-opt H4 mutated sum component trap") 99)
+         (run-driver-ok st-bin "xa-os-s-emit-s2-opt-probe" (cat "(\"" arch "\" 8 " qelf ")"))
+         (run-elf-expect elf runner (cat arch " s2-opt sum3 let-resurrect stale snapshot trap") 99)
+         (run-driver-ok st-bin "xa-os-s-emit-s2-opt-probe" (cat "(\"" arch "\" 9 " qelf ")"))
+         (run-elf-expect elf runner (cat arch " s2-opt sum3 let-mutated snapshot trap") 99)
+         (run-driver-ok st-bin "xa-os-s-emit-s2-opt-probe" (cat "(\"" arch "\" 10 " qelf ")"))
+         (run-elf-expect elf runner (cat arch " s2-opt sum3 nested snapshot resurrect trap") 99)
+         (run-driver-ok st-bin "xa-os-s-emit-s2-opt-probe" (cat "(\"" arch "\" 11 " qelf ")"))
+         (run-elf-expect elf runner (cat arch " s2-opt sum3 negative lbl OOB trap") 99))))
 
 ;; Share the exact MIR file inventory between stale-file cleanup and strict verification.
 ;; Both AArch64 and x86-64 verify all 31/31 functions unfiltered (19+11+1).
