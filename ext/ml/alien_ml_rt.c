@@ -4950,6 +4950,8 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  "fa4_fwd_fp8_cg2_launches=%" PRIu64 " "
                  "gqa16_tc_launches=%" PRIu64 " flash_bwd_v2_ready=%d flash_bwd_v2_launches=%" PRIu64 " "
                  "flash_det_bwd_launches=%" PRIu64 " xform_det_embed_launches=%" PRIu64 " sk_swiglu_avail=%d "
+                 "sk_swiglu_m32_avail=%d sk_swiglu_128x80_avail=%d sk_swiglu_m32_hits=%" PRIu64 " "
+                 "sk_f32_inplace_hits=%" PRIu64 " sk_f32_inplace_last_splitk=%d lt_graph_ws_recycled=%" PRIu64 " "
                  "vram_free=%zu vram_total=%zu cp_ac=%d nccl_pg_mask=%u capturing=%d live_graphs=%d deterministic=%d cublas_workspaces=%d "
                  "dist_colls=%" PRIu64 " dist_coll_ns=%" PRIu64 " dist_fx_inline=%" PRIu64 " dist_fx_hdr=%" PRIu64
                  " dist_fx_trusted=%" PRIu64 " dist_fx_audit_notes=%" PRIu64 " dist_fx_lane_audits=%" PRIu64
@@ -4992,6 +4994,8 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  (st->cu.flash.bwd_v2_fn[0] != NULL && st->cu.flash.bwd_v2_fn[1] != NULL) ? 1 : 0,
                  st->cu.flash.bwd_v2_launches,
                  st->cu.flash.det_launches, st->cu.xform_det_launches, rt_sk_swiglu_avail(st),
+                 rt_sk_swiglu_m32_avail(st), rt_sk_swiglu_128x80_avail(st), rt_sk_swiglu_m32_hits(st),
+                 rt_sk_f32_inplace_hits(st), rt_sk_f32_inplace_last_splitk(st), rt_lt_graph_ws_recycled(st),
                  vram_free, vram_total, cp_ac_mode, nccl_pg_mask, st->cu.is_capturing ? 1 : 0, live_graphs,
                  st->deterministic ? 1 : 0, st->cublas.n_ws,
                  g_fx.colls, g_fx.coll_ns, g_fx.n_inline, g_fx.n_hdr, g_fx.n_trusted, g_fx.n_audit_notes,
@@ -6465,10 +6469,17 @@ int main(int argc, char **argv) {
             return rc == RT_VULKAN_ERR_UNAVAILABLE ? RT_VULKAN_EXIT_UNAVAILABLE : 1;
         }
     }
-    if (!cpu && !metal && !vulkan && !rt_cuda_init(st, cuda || device_set, device_id, errbuf, sizeof(errbuf))) {
-        fprintf(stderr, "[alien-ml-rt] cuda init failed: %s\n", errbuf);
-        free(st);
-        return 1;
+    if (!cpu && !metal && !vulkan) {
+        RtCudaInitStatus cu_rc = rt_cuda_init_ex(st, cuda || device_set, device_id, errbuf, sizeof(errbuf));
+        if (cu_rc != RT_CUDA_INIT_OK) {
+            const char *code = (cu_rc == RT_CUDA_INIT_UNAVAILABLE)
+                ? "ERR_NO_CUDA UNAVAILABLE" : "ERR_CUDA_INIT_FAIL";
+            printf("%s: %s\n", code, errbuf);
+            fflush(stdout);
+            fprintf(stderr, "[alien-ml-rt] %s: %s\n", code, errbuf);
+            free(st);
+            return 1;
+        }
     }
 
 #if defined(ALIEN_ML_WITH_VULKAN) && !defined(__APPLE__)

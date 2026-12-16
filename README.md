@@ -304,7 +304,15 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 **Alien-ML (`lib/ml/`, 319 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
 - **LLM Serving (A100, 2xH100 & 4xB300 Blackwell, full numerical parity):**
-  - **Single-GPU A100:** **1.05x-4.32x** faster Llama-3 than PyTorch `gpt-fast` (60 wins, 0 losses), **1.69x** faster `Gemma-4-31B` NVFP4 (`1.95x` less VRAM), and **2.06x** faster `GPT-OSS-120B` MXFP4 ([results](bench/ml/results_msl_gpt_oss_120b_mxfp4_oss.json))
+  - **Single-GPU A100:**
+    - **1.05x-4.32x** faster Llama-3 than PyTorch `gpt-fast`
+    - **60/60** Llama-3 cells won vs PyTorch `gpt-fast`
+    - **1.034x-5.586x** faster across cross-framework OSS GPU cells vs JAX, ONNX Runtime, `llama.cpp`, and vLLM
+    - **111/111** cross-framework cells won across JAX, ONNX Runtime, `llama.cpp`, and vLLM
+    - **1.17x-2.06x** cross-framework geomean speedup ([OSS results](bench/ml/results_a100_oss_frameworks.json), `baseline_provenance`)
+    - **1.69x** faster `Gemma-4-31B` NVFP4 ([results](bench/ml/results_msl_gemma4_31b_nvfp4_oss.json))
+    - **1.95x** less model-resident VRAM on `Gemma-4-31B` NVFP4
+    - **2.06x** faster `GPT-OSS-120B` MXFP4 ([results](bench/ml/results_msl_gpt_oss_120b_mxfp4_oss.json))
   - **4xB300 Blackwell (`sm_103`, vs PyTorch `2.9` · [results](bench/ml/results_msl_4xgb300_blackwell_oss.json)):** **1.95x-2.04x** TP4 70B (`3,191 tok/s`), **1.37x** TP4 405B, and **1.28x-2.81x** single-GPU NVFP4 (6 microkernel cells Active WIP)
   - **2xH100 & 4x/8xA100:** **1.15x-1.29x** 2xH100 70B TP2 (`1,682 tok/s` FP8, [results](bench/ml/results_msl_2xh100_sm90a_oss.json)) and **1.54x** 8xA100 TP8 & 4xA100 speculative 70B ([results](bench/ml/results_8gpu_70b_oss.json))
   - **Live 4xA100 HTTP/SSE serving vs vLLM & SGLang ([70B AWQ](bench/ml/results_msl_4gpu_live_serving_oss.json) · [235B MoE](bench/ml/results_msl_4gpu_235b_live_serving_oss.json)):**

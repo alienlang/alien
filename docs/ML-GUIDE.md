@@ -2066,10 +2066,47 @@ On `NVIDIA A100-SXM4-80GB` (`sm_80`, TF32 disabled, 3 independent processes per 
   - Strict IEEE `FP32`: **15 / 0 / 0** clean sweep (**1.05x-2.10x**; `8B S=512` at `405.11` vs `427.40 ms`, `91.3%` FP32 peak; `8B B=1` at `18.82` vs `20.28 ms`, `78.3%` HBM2e).
 - **Key kernel optimizations**:
   - Quantized MMA & GEMV: W8A16/W4A16 tensor-core MMA GEMM (`M > 8`) and batched 4-bit Turbo GEMV.
-  - Prefill & attention: native-BSHD `FLASH_ATTN_FWD`, fused BF16 `XFORM_GEMM_SWIGLU` (`128x80`, `180` CTAs across `108` SMs on 8B), fused GQA `XFORM_ROPE_QKV_BSHD`, 64-candidate cuBLASLt cold-L2 autotuning, and 64-row CTA FP32 FlashAttention forward.
+  - Prefill & attention:
+    - Native-BSHD `FLASH_ATTN_FWD` and fused GQA `XFORM_ROPE_QKV_BSHD`.
+    - Fused BF16 `XFORM_GEMM_SWIGLU` `128x80` tile covers `33 <= M <= 128`.
+    - Fused BF16 `XFORM_GEMM_SWIGLU` `m32` tile covers `16 <= M <= 32`.
+    - `m32` CTA occupancy: `8` warps per CTA.
+    - `m32` static shared memory: `12 KiB` per CTA.
+    - cuBLASLt autotuning evaluates up to `64` candidates.
+    - `RT_LT_RED_ALL` exposes INPLACE split-K candidates for eligible `DT_F32` `M >= 256` prefill plans.
+    - FP32 FlashAttention forward kernel processes `64` query rows per CTA.
   - Opt-in `XFORM_STATIC_WEIGHTS 1`: caches K-major FP32 linear weights when NN times faster (up to `2x` FP32 linear-weight VRAM).
-  - Revoking with `XFORM_STATIC_WEIGHTS 0` advances `static_epoch`: prior static-weight graphs must be freed and recaptured (`CGRAPH_RUN` returns `ERR_STALE_HANDLE`), and `1 -> 0 -> 1` while an old graph stays live can briefly hold old and new copies until freed.
-  - Fused decode: `ROPE_PAGED_KV_WRITE`, 128-bit BF16/FP32 GEMV (`M=1`), skinny-M split-K MMA/FFMA (`M=2..8`), and fused residual RMSNorm + SwiGLU.
+  - Revoking with `XFORM_STATIC_WEIGHTS 0` advances `static_epoch`: graphs that captured those cached K-major copies must be freed and recaptured (`CGRAPH_RUN` returns `ERR_STALE_HANDLE`), and `1 -> 0 -> 1` while an old graph stays live can briefly hold old and new copies until freed.
+  - Fused decode:
+    - `ROPE_PAGED_KV_WRITE` and fused residual RMSNorm + SwiGLU.
+    - Vectorized BF16/FP32 GEMV (`M=1`) uses 128-bit loads.
+    - Skinny-M split-K MMA/FFMA covers `2 <= M <= 8`.
+    - Fused BF16 `XFORM_GEMM_SWIGLU` decode covers `16 <= M <= 32`.
+- **Cross-framework A100-80GB OSS GPU scorecard ([`results_a100_oss_frameworks.json`](../bench/ml/results_a100_oss_frameworks.json)):**
+  - **Per-cell speedup range:** **1.034x-5.586x** faster
+  - **Cross-framework geomean range:** **1.17x-2.06x** faster
+  - **Cells won:** **111/111**
+  - **Ties:** `0`
+  - **Framework wins:** `0`
+  - **JAX (`0.12.1`):**
+    - Geomean speedup: **1.171x** faster
+    - Cells won: **30/30**
+  - **ONNX Runtime (`1.32.0`):**
+    - Geomean speedup: **1.202x** faster
+    - Cells won: **21/21**
+  - **`llama.cpp` (`ggml-cuda`):**
+    - Geomean speedup: **2.064x** faster
+    - Peak per-cell speedup: **5.586x** faster
+    - Cells won: **45/45**
+  - **vLLM (`0.34.0`):**
+    - Geomean speedup: **1.548x** faster
+    - Cells won: **15/15**
+  - **Capture trials:** Fresh 3-process Alien-ML captures paired with carried-forward same-host baselines in `baseline_provenance`.
+  - **Decode KV depth:** `ctx=512`
+  - **Handle hygiene:** `active_handles == 0` after every Alien-ML run.
+  - **Narrowest JAX margins (same-window re-runs need a JAX-equipped A100 host):**
+    - Narrowest 4 JAX margins: **1.034x-1.045x**
+    - Minimum margin (`1B FP32 S=128` and `8B BF16 B=8`): **1.034x** faster
 - **Parity & leak gate**: **7/7** parity cases PASS (`f32`/`bf16`/`w8a16`/`w4a16` on `1B`, `f32`/`bf16` on `3B`, `bf16` on `8B`), `active_handles == 0` on every run. See the full 60-cell breakdown in [`docs/benchmarks.md`](benchmarks.md#51-nvidia-a100-80gb-60-cell-llama-3-inference-scorecard).
 - **Single-GPU A100-80GB LLM pre-training scorecard ([`bench/ml/results_a100_train.json`](../bench/ml/results_a100_train.json), `8/8` parity-verified wins, `24/24` fresh-process reps PASS vs PyTorch `2.15.0+cu132` `max-autotune-no-cudagraphs` + CUDA Graph + FlashAttention-2 + fused AdamW)**:
   - **`gpt-f32` (strict IEEE FP32, `3/3` exact 5-step reps PASS):** **126.48 ms** (`83.1%` MFU) vs `127.64 ms` (**1.009x**, 5-step grad cosine `1.00000000`, gnorm self-consistency `<= 2.1e-7`, update rel-L2 `<= 5.3e-4`).
