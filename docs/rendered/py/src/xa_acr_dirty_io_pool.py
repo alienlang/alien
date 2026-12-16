@@ -1460,7 +1460,7 @@ def xa_acr_dio_pool_line_readiness():
                         [sym("!="), [sym("call"), "rt_acr_dio_cancelled", sym("job")], 0],
                         [sym("progn"), [sym("set!"), sym("rc"), 0], [sym("break")]]
                     ],
-                    [sym("store"), sym("i32"), [sym("i64->ptr"), sym("pfd")], 0, [sym("trunc"), sym("i32"), sym("fd")]],
+                    [sym("$x51"), sym("pfd"), 0, [sym("trunc"), sym("i32"), sym("fd")]],
                     [
                         sym("store"),
                         sym("i16"),
@@ -1635,7 +1635,7 @@ def xa_acr_dio_pool_line_readiness():
                             sym("m"),
                             1
                         ],
-                        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("cell")], 0, sym("m")]
+                        [sym("$x48"), sym("cell"), 0, sym("m")]
                     ]
                 ],
                 [sym("call-void"), "rt_spin_unlock", sym("lk")],
@@ -1708,7 +1708,7 @@ def xa_acr_dio_pool_lines():
             [
                 sym("if"),
                 [sym("=="), sym("ctx"), 0],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_rl_stdin_poison"]], 0, 1],
+                [sym("$x45"), [sym("sym-addr"), "rt_rl_stdin_poison"], 0, 1],
                 [
                     sym("let"),
                     [
@@ -1748,18 +1748,13 @@ def xa_acr_dio_pool_lines():
             [
                 sym("$x11"),
                 [sym("and"), [sym(">="), sym("sb_rem"), 0], [sym("u>"), 65536, sym("sb_rem")]],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88, 2],
+                [sym("$x45"), sym("job"), 88, 2],
                 [sym("ret")]
             ],
             [
                 sym("let"),
                 [[sym("buf"), sym("i64"), [sym("call"), "rt_w1s_mmap_anon", 65536, 0]]],
-                [
-                    sym("$x11"),
-                    [sym("<="), sym("buf"), 0],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88, 1],
-                    [sym("ret")]
-                ],
+                [sym("$x11"), [sym("<="), sym("buf"), 0], [sym("$x45"), sym("job"), 88, 1], [sym("ret")]],
                 [
                     sym("$x9"),
                     [sym("cap"), 65536, sym("n"), 0, sym("got"), 0, sym("lim"), 0],
@@ -1786,7 +1781,7 @@ def xa_acr_dio_pool_lines():
                                         [sym("u>"), [sym("+"), sym("cap"), sym("ncap")], sym("sb_rem")]
                                     ],
                                     [sym("sys-void"), sym("munmap"), sym("buf"), sym("cap")],
-                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88, 2],
+                                    [sym("$x45"), sym("job"), 88, 2],
                                     [sym("ret")]
                                 ],
                                 [
@@ -1796,7 +1791,7 @@ def xa_acr_dio_pool_lines():
                                         sym("$x11"),
                                         [sym("<="), sym("nbuf"), 0],
                                         [sym("sys-void"), sym("munmap"), sym("buf"), sym("cap")],
-                                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88, 1],
+                                        [sym("$x45"), sym("job"), 88, 1],
                                         [sym("ret")]
                                     ],
                                     [sym("call-void"), "rt_acr_dio_memcpy", sym("nbuf"), sym("buf"), sym("n")],
@@ -1861,7 +1856,7 @@ def xa_acr_dio_pool_lines():
                         [sym("=="), sym("lim"), 3],
                         [sym("sys-void"), sym("munmap"), sym("buf"), sym("cap")],
                         [sym("call-void"), "rt_acr_dio_rl_poison", sym("ctx")],
-                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88, 3],
+                        [sym("$x45"), sym("job"), 88, 3],
                         [sym("ret")]
                     ],
                     [sym("if"), [sym("=="), sym("lim"), 4], [sym("set!"), sym("got"), 0]],
@@ -2263,7 +2258,7 @@ def xa_acr_dio_pool_exec_failure():
                     [sym("or"), [sym("<="), sym("ob"), 0], [sym("<="), sym("eb"), 0]],
                     [sym("if"), [sym(">"), sym("ob"), 0], [sym("sys-void"), sym("munmap"), sym("ob"), 65536]],
                     [sym("if"), [sym(">"), sym("eb"), 0], [sym("sys-void"), sym("munmap"), sym("eb"), 65536]],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88, 1],
+                    [sym("$x45"), sym("job"), 88, 1],
                     [sym("ret")]
                 ],
                 [
@@ -2764,7 +2759,7 @@ def xa_acr_dio_pool_child_state():
                     0
                 ],
                 [sym("call-void"), "rt_spin_lock", sym("mlk")],
-                [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("job")], 120, sym("pid")],
+                [sym("$x48"), sym("job"), 120, sym("pid")],
                 [
                     sym("$x15"),
                     [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("act")], 192], 2],
@@ -2798,7 +2793,7 @@ def xa_acr_dio_pool_child_state():
             sym("->"),
             None,
             [sym("attrs"), sym("noguard")],
-            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("job")], 120, -1],
+            [sym("$x48"), sym("job"), 120, -1],
             [
                 sym("$x9"),
                 [sym("act"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 8]],
@@ -2826,8 +2821,8 @@ def xa_acr_dio_pool_child_state():
                     sym("impl"),
                     [
                         sym("apple"),
-                        [sym("store"), sym("i32"), [sym("i64->ptr"), sym("si")], 0, [sym("trunc"), sym("i32"), 0]],
-                        [sym("store"), sym("i32"), [sym("i64->ptr"), sym("si")], 12, [sym("trunc"), sym("i32"), 0]],
+                        [sym("$x51"), sym("si"), 0, [sym("trunc"), sym("i32"), 0]],
+                        [sym("$x51"), sym("si"), 12, [sym("trunc"), sym("i32"), 0]],
                         [
                             sym("$x9"),
                             [sym("nh"), [sym("call"), "rt_pal_waitid_exited_nowait_nohang", sym("pid"), sym("si")]],
@@ -2863,7 +2858,7 @@ def xa_acr_dio_pool_child_state():
                     ],
                     [
                         sym("portable"),
-                        [sym("store"), sym("i32"), [sym("i64->ptr"), sym("si")], 0, [sym("trunc"), sym("i32"), 0]],
+                        [sym("$x51"), sym("si"), 0, [sym("trunc"), sym("i32"), 0]],
                         [
                             sym("$x9"),
                             [sym("nh"), [sym("sys"), sym("waitid"), 1, sym("pid"), sym("si"), 16777221, 0]],
@@ -3242,16 +3237,16 @@ def xa_acr_dio_pool_proc_pipes():
                         sym("$x11"),
                         [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sp_i")], 0], sym("hi")],
                         [sym("call-void"), "rt_w1s_proc_unlock"],
-                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88, 5],
+                        [sym("$x45"), sym("job"), 88, 5],
                         [sym("ret")]
                     ],
                     [
                         sym("$x9"),
                         [sym("old_fd"), [sym("$x6"), sym("sp_i"), 16]],
-                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("sp_i")], 16, -1],
+                        [sym("$x45"), sym("sp_i"), 16, -1],
                         [sym("call-void"), "rt_w1s_proc_unlock"],
                         [sym("if"), [sym(">="), sym("old_fd"), 0], [sym("sys-void"), sym("close"), sym("old_fd")]],
-                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88, 0],
+                        [sym("$x45"), sym("job"), 88, 0],
                         [sym("ret")]
                     ]
                 ],
@@ -3260,7 +3255,7 @@ def xa_acr_dio_pool_proc_pipes():
                     sym("$x11"),
                     [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sp_i")], 0], sym("hi")],
                     [sym("call-void"), "rt_w1s_proc_unlock"],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88, 5],
+                    [sym("$x45"), sym("job"), 88, 5],
                     [sym("ret")]
                 ],
                 [
@@ -3270,7 +3265,7 @@ def xa_acr_dio_pool_proc_pipes():
                         sym("$x11"),
                         [sym("<"), sym("fd"), 0],
                         [sym("call-void"), "rt_w1s_proc_unlock"],
-                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88, 1],
+                        [sym("$x45"), sym("job"), 88, 1],
                         [sym("ret")]
                     ],
                     [
@@ -3280,7 +3275,7 @@ def xa_acr_dio_pool_proc_pipes():
                             sym("$x11"),
                             [sym("<"), sym("dupfd"), 0],
                             [sym("call-void"), "rt_w1s_proc_unlock"],
-                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88, 1],
+                            [sym("$x45"), sym("job"), 88, 1],
                             [sym("ret")]
                         ],
                         [
@@ -3307,13 +3302,7 @@ def xa_acr_dio_pool_proc_pipes():
                                 0,
                                 -1
                             ],
-                            [
-                                sym("store"),
-                                sym("i64"),
-                                [sym("i64->ptr"), sym("job")],
-                                88,
-                                [sym("if"), [sym("<"), sym("rc"), 0], 1, 0]
-                            ],
+                            [sym("$x45"), sym("job"), 88, [sym("if"), [sym("<"), sym("rc"), 0], 1, 0]],
                             [
                                 sym("$x11"),
                                 [sym("!="), [sym("call"), "rt_acr_dio_cancelled", sym("job")], 0],
@@ -3349,7 +3338,7 @@ def xa_acr_dio_pool_proc_pipes():
                     sym("$x11"),
                     [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sp_i")], 0], sym("hi")],
                     [sym("call-void"), "rt_w1s_proc_unlock"],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88, 5],
+                    [sym("$x45"), sym("job"), 88, 5],
                     [sym("ret")]
                 ],
                 [
@@ -3359,14 +3348,14 @@ def xa_acr_dio_pool_proc_pipes():
                         sym("$x11"),
                         [sym("<"), sym("fd"), 0],
                         [sym("call-void"), "rt_w1s_proc_unlock"],
-                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88, 1],
+                        [sym("$x45"), sym("job"), 88, 1],
                         [sym("ret")]
                     ],
                     [
                         sym("$x11"),
                         [sym("!="), [sym("shr"), sym("fd"), 32], 0],
                         [sym("call-void"), "rt_w1s_proc_unlock"],
-                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88, 3],
+                        [sym("$x45"), sym("job"), 88, 3],
                         [sym("ret")]
                     ],
                     [
@@ -3376,7 +3365,7 @@ def xa_acr_dio_pool_proc_pipes():
                             sym("$x11"),
                             [sym("<"), sym("dupfd"), 0],
                             [sym("call-void"), "rt_w1s_proc_unlock"],
-                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88, 1],
+                            [sym("$x45"), sym("job"), 88, 1],
                             [sym("ret")]
                         ],
                         [
@@ -3423,7 +3412,7 @@ def xa_acr_dio_pool_proc_pipes():
                                 ],
                                 [sym("$x3"), [sym("i64->ptr"), sym("job")], 56, 0, 64, 0, 72, 0, 80, 0],
                                 [sym("call-void"), "rt_acr_dio_cancel_proc", sym("job"), sym("hi")],
-                                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88, 6]
+                                [sym("$x45"), sym("job"), 88, 6]
                             ]
                         ]
                     ]
@@ -3531,7 +3520,7 @@ def xa_acr_dio_pool_proc_wait():
                     sym("e0"),
                     [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 88]
                 ],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 24, sym("hi")],
+                [sym("$x45"), sym("job"), 24, sym("hi")],
                 [sym("call-void"), "rt_acr_dio_exec_proc_wait", sym("job")],
                 [sym("$x3"), [sym("i64->ptr"), sym("job")], 24, sym("a0"), 56, sym("r0"), 88, sym("e0")]
             ]
@@ -3558,7 +3547,7 @@ def xa_acr_dio_pool_proc_wait():
                     sym("$x11"),
                     [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sp_i")], 0], sym("hi")],
                     [sym("call-void"), "rt_w1s_proc_unlock"],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88, 5],
+                    [sym("$x45"), sym("job"), 88, 5],
                     [sym("ret")]
                 ],
                 [
@@ -3605,7 +3594,7 @@ def xa_acr_dio_pool_proc_wait():
                     [
                         sym("$x9"),
                         [sym("wst"), [sym("ptr->i64"), [sym("alloca"), 8]], sym("wrc"), 0],
-                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("wst")], 0, 0],
+                        [sym("$x45"), sym("wst"), 0, 0],
                         [
                             sym("set!"),
                             sym("wrc"),
@@ -3613,14 +3602,9 @@ def xa_acr_dio_pool_proc_wait():
                         ],
                         [sym("if"), [sym(">="), sym("out_r"), 0], [sym("sys-void"), sym("close"), sym("out_r")]],
                         [sym("call-void"), "rt_w1s_proc_lock"],
-                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("sp_i")], 0, 0],
+                        [sym("$x45"), sym("sp_i"), 0, 0],
                         [sym("call-void"), "rt_w1s_proc_unlock"],
-                        [
-                            sym("$x11"),
-                            [sym("<"), sym("wrc"), 0],
-                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88, 1],
-                            [sym("ret")]
-                        ],
+                        [sym("$x11"), [sym("<"), sym("wrc"), 0], [sym("$x45"), sym("job"), 88, 1], [sym("ret")]],
                         [
                             sym("$x8"),
                             [
@@ -4396,7 +4380,7 @@ def xa_acr_dio_pool_fd():
                         [sym("set!"), sym("rc"), [sym("call"), "rt_acr_dio_sync_dir", sym("arg0")]]
                     ]
                 ],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 56, sym("rc")]
+                [sym("$x45"), sym("job"), 56, sym("rc")]
             ]
         ]
     ]
@@ -4707,18 +4691,18 @@ def xa_acr_dio_pool_queues():
             sym("->"),
             None,
             [sym("attrs"), sym("noguard")],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 0, 0],
+            [sym("$x45"), sym("job"), 0, 0],
             [
                 sym("$x9"),
                 [sym("prev"), [sym("$x6"), sym("tail"), 0]],
                 [
                     sym("if"),
                     [sym("=="), sym("prev"), 0],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("head")], 0, sym("job")],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("prev")], 0, sym("job")]
+                    [sym("$x45"), sym("head"), 0, sym("job")],
+                    [sym("$x45"), sym("prev"), 0, sym("job")]
                 ]
             ],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("tail")], 0, sym("job")]
+            [sym("$x45"), sym("tail"), 0, sym("job")]
         ],
         [
             sym("routine"),
@@ -4730,19 +4714,9 @@ def xa_acr_dio_pool_queues():
             [
                 sym("$x9"),
                 [sym("next"), [sym("$x6"), sym("job"), 0]],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 0, 0],
-                [
-                    sym("store"),
-                    sym("i64"),
-                    [sym("i64->ptr"), [sym("if"), [sym("=="), sym("prev"), 0], sym("head"), sym("prev")]],
-                    0,
-                    sym("next")
-                ],
-                [
-                    sym("if"),
-                    [sym("=="), sym("next"), 0],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("tail")], 0, sym("prev")]
-                ]
+                [sym("$x45"), sym("job"), 0, 0],
+                [sym("$x45"), [sym("if"), [sym("=="), sym("prev"), 0], sym("head"), sym("prev")], 0, sym("next")],
+                [sym("if"), [sym("=="), sym("next"), 0], [sym("$x45"), sym("tail"), 0, sym("prev")]]
             ]
         ],
         [
@@ -4808,17 +4782,13 @@ def xa_acr_dio_pool_queues():
                                 sym("step"),
                                 [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 104]
                             ],
-                            [
-                                sym("if"),
-                                [sym("<"), sym("step"), 4],
-                                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 104, [sym("+"), sym("step"), 1]]
-                            ],
+                            [sym("if"), [sym("<"), sym("step"), 4], [sym("$x45"), sym("job"), 104, [sym("+"), sym("step"), 1]]],
                             [
                                 sym("if"),
                                 [sym("or"), [sym("<"), sym("step"), 4], [sym("=="), sym("n"), 0]],
                                 [
                                     sym("progn"),
-                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 96, [sym("+"), sym("now"), 5000000]],
+                                    [sym("$x45"), sym("job"), 96, [sym("+"), sym("now"), 5000000]],
                                     [
                                         sym("call-void"),
                                         "rt_acr_dio_append_locked",
@@ -4829,7 +4799,7 @@ def xa_acr_dio_pool_queues():
                                 ],
                                 [
                                     sym("progn"),
-                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 96, [sym("+"), sym("now"), 25000000]],
+                                    [sym("$x45"), sym("job"), 96, [sym("+"), sym("now"), 25000000]],
                                     [
                                         sym("call-void"),
                                         "rt_acr_dio_append_locked",
@@ -4839,7 +4809,7 @@ def xa_acr_dio_pool_queues():
                                     ]
                                 ]
                             ],
-                            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("dcnt")], 0, [sym("+"), sym("n"), 1]]
+                            [sym("$x48"), sym("dcnt"), 0, [sym("+"), sym("n"), 1]]
                         ]
                     ],
                     [sym("call-void"), "rt_spin_unlock", sym("qlk")],
@@ -4962,7 +4932,7 @@ def xa_acr_dio_pool_worker():
                     [
                         sym("$x13"),
                         [sym("$x6"), sym("dcnt"), 0],
-                        [sym("$x12"), sym("who"), [sym("store"), sym("i64"), [sym("i64->ptr"), sym("owner")], 0, 0]],
+                        [sym("$x12"), sym("who"), [sym("$x45"), sym("owner"), 0, 0]],
                         [
                             sym("let-mv"),
                             [[sym("head_job"), sym("i64")], [sym("head_cell"), sym("i64")], [sym("tail_cell"), sym("i64")]],
@@ -5029,7 +4999,7 @@ def xa_acr_dio_pool_worker():
                 [
                     sym("$x11"),
                     [sym("!="), sym("first"), 0],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("owner")], 0, 0],
+                    [sym("$x45"), sym("owner"), 0, 0],
                     [sym("set!"), sym("wake_retry"), 1],
                     [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("qft")], 0, 1]
                 ]
@@ -5058,13 +5028,13 @@ def xa_acr_dio_pool_worker():
                         [
                             sym("progn"),
                             [sym("$x10"), sym("job"), sym("first"), sym("blk"), 0, sym("last_ready"), 0],
-                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("owner")], 0, sym("token")],
+                            [sym("$x45"), sym("owner"), 0, sym("token")],
                             [sym("set!"), sym("picked_cnt"), sym("dcnt")],
                             [sym("call-void"), "rt_acr_dio_unlink_locked", sym("job"), 0, sym("dhead"), sym("dtail")]
                         ],
                         [
                             sym("progn"),
-                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("owner")], 0, [sym("-"), 0, sym("token")]],
+                            [sym("$x45"), sym("owner"), 0, [sym("-"), 0, sym("token")]],
                             [
                                 sym("set!"),
                                 sym("wait_ns"),
@@ -5080,13 +5050,7 @@ def xa_acr_dio_pool_worker():
             sym("job"),
             [
                 sym("progn"),
-                [
-                    sym("store-rel"),
-                    sym("i64"),
-                    [sym("i64->ptr"), sym("picked_cnt")],
-                    0,
-                    [sym("-"), [sym("$x6"), sym("picked_cnt"), 0], 1]
-                ],
+                [sym("$x48"), sym("picked_cnt"), 0, [sym("-"), [sym("$x6"), sym("picked_cnt"), 0], 1]],
                 [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("rcnt")], 0, 1],
                 [
                     sym("if"),
@@ -5119,7 +5083,7 @@ def xa_acr_dio_pool_worker():
         [
             sym("$x9"),
             [sym("act"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 8]],
-            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("job")], 120, -1],
+            [sym("$x48"), sym("job"), 120, -1],
             [
                 sym("$x12"),
                 sym("can_cancel"),
@@ -5144,11 +5108,11 @@ def xa_acr_dio_pool_worker():
                     sym("$x9"),
                     [sym("rc"), [sym("call"), "rt_acr_dio_defer_flock", sym("job")]],
                     [sym("if"), [sym("=="), sym("rc"), 0], [sym("continue")]],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 56, sym("rc")]
+                    [sym("$x45"), sym("job"), 56, sym("rc")]
                 ]
             ],
             [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("act")], 208, 1],
-            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("job")], 120, 1],
+            [sym("$x48"), sym("job"), 120, 1],
             [sym("call-void"), "rt_acr_wake_from_io", sym("act")],
             [sym("call-void"), "rt_acr_desc_release", sym("act")]
         ]
@@ -5238,13 +5202,7 @@ def xa_acr_dio_pool_submit():
                 ],
                 [sym("call-void"), "rt_spin_lock", sym("qlk")],
                 [sym("call-void"), "rt_acr_dio_append_locked", sym("job"), sym("qhd"), sym("qtl")],
-                [
-                    sym("store-rel"),
-                    sym("i64"),
-                    [sym("i64->ptr"), sym("qcnt")],
-                    0,
-                    [sym("+"), [sym("$x6"), sym("qcnt"), 0], 1]
-                ],
+                [sym("$x48"), sym("qcnt"), 0, [sym("+"), [sym("$x6"), sym("qcnt"), 0], 1]],
                 [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("qft")], 0, 1],
                 [sym("call-void"), "rt_spin_unlock", sym("qlk")],
                 [sym("sys-void"), sym("futex"), sym("qft"), 129, 1, 0, 0, 0]
@@ -5267,17 +5225,13 @@ def xa_acr_dio_pool_submit():
                     [sym("call-void"), "rt_acr_dio_ensure"]
                 ],
                 [sym("$x3"), [sym("i64->ptr"), sym("job")], 8, sym("act"), 120, 0],
-                [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("act")], 216, 0],
+                [sym("$x48"), sym("act"), 216, 0],
                 [
                     sym("$x9"),
                     [sym("mlk"), [sym("+"), sym("act"), 64], sym("tc"), 0],
                     [sym("call-void"), "rt_spin_lock", sym("mlk")],
                     [sym("set!"), sym("tc"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 32]],
-                    [
-                        sym("if"),
-                        [sym("!="), sym("tc"), 0],
-                        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122984]], 0, sym("job")]
-                    ],
+                    [sym("if"), [sym("!="), sym("tc"), 0], [sym("$x48"), [sym("+"), sym("tc"), 122984], 0, sym("job")]],
                     [sym("call-void"), "rt_spin_unlock", sym("mlk")]
                 ],
                 [sym("call-void"), "rt_acr_dio_enqueue", sym("job"), sym("fast")],
@@ -5307,7 +5261,7 @@ def xa_acr_dio_pool_submit():
                                 [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122984]], 0],
                                 sym("job")
                             ],
-                            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122984]], 0, 0]
+                            [sym("$x48"), [sym("+"), sym("tc"), 122984], 0, 0]
                         ]
                     ],
                     [sym("call-void"), "rt_spin_unlock", sym("mlk")]

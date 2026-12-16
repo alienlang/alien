@@ -44,9 +44,8 @@ private func xaAcrUpbRingRoutines() -> Any? {
                 ["$x15", ["==", "v", 1], "v", 256],
                 ["while", ["<=", ["shl", "n", 1], "v"], ["set!", "n", ["shl", "n", 1]]],
                 [
-                    "store-rel",
-                    "i64",
-                    ["i64->ptr", ["sym-addr", "acr_uring_pbuf_on"]],
+                    "$x48",
+                    ["sym-addr", "acr_uring_pbuf_on"],
                     0,
                     ["if", ["<", "v", 2], 0, ["$x20", "n", "sa", 16]]
                 ],
@@ -63,8 +62,8 @@ private func xaAcrUpbRingRoutines() -> Any? {
                             0
                         ]
                     ],
-                    ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_uring_batch_on"]], 0, "batch"],
-                    ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_uring_accept_ok"]], 0, "accept"]
+                    ["$x48", ["sym-addr", "acr_uring_batch_on"], 0, "batch"],
+                    ["$x48", ["sym-addr", "acr_uring_accept_ok"], 0, "accept"]
                 ],
                 [
                     "$x9",
@@ -80,24 +79,12 @@ private func xaAcrUpbRingRoutines() -> Any? {
                             8388608
                         ]
                     ],
-                    [
-                        "store-rel",
-                        "i64",
-                        ["i64->ptr", ["sym-addr", "acr_upb_stg_cap"]],
-                        0,
-                        ["+", ["shr", "pc", 16], 1]
-                    ]
+                    ["$x48", ["sym-addr", "acr_upb_stg_cap"], 0, ["+", ["shr", "pc", 16], 1]]
                 ],
                 [
                     "$x9",
                     ["p3", ["call", "rt_acr_p3_probe"]],
-                    [
-                        "store-rel",
-                        "i64",
-                        ["i64->ptr", ["sym-addr", "acr_uring_p3_ok"]],
-                        0,
-                        ["and", "p3", ["if", ["<", "v", 2], 2, 6]]
-                    ]
+                    ["$x48", ["sym-addr", "acr_uring_p3_ok"], 0, ["and", "p3", ["if", ["<", "v", 2], 2, 6]]]
                 ],
                 ["ret", 12801]
             ]
@@ -138,16 +125,16 @@ private func xaAcrUpbRingRoutines() -> Any? {
                         [
                             "$x9",
                             ["e", ["+", "st", ["shl", "i", 4]]],
-                            ["store", "i64", ["i64->ptr", "e"], 0, ["+", "base", ["shl", "i", 12]]],
-                            ["store", "i32", ["i64->ptr", "e"], 8, ["trunc", "i32", 4096]],
+                            ["$x45", "e", 0, ["+", "base", ["shl", "i", 12]]],
+                            ["$x51", "e", 8, ["trunc", "i32", 4096]],
                             ["store", "i16", ["i64->ptr", "e"], 12, ["trunc", "i16", "i"]]
                         ],
                         ["set!", "i", ["+", "i", 1]]
                     ],
                     ["store-rel", "i16", ["i64->ptr", "st"], 14, ["trunc", "i16", "n"]],
                     ["memset", ["i64->ptr", "reg"], 0, 40],
-                    ["store", "i64", ["i64->ptr", "reg"], 0, "st"],
-                    ["store", "i32", ["i64->ptr", "reg"], 8, ["trunc", "i32", "n"]],
+                    ["$x45", "reg", 0, "st"],
+                    ["$x51", "reg", 8, ["trunc", "i32", "n"]],
                     ["store", "i16", ["i64->ptr", "reg"], 12, ["trunc", "i16", 1]],
                     [
                         "$x11",
@@ -189,7 +176,7 @@ private func xaAcrUpbRingRoutines() -> Any? {
                         ["memset", ["i64->ptr", "reg"], 0, 40],
                         ["store", "i16", ["i64->ptr", "reg"], 12, ["trunc", "i16", 1]],
                         ["call", "rt_acr_sys_io_uring_register", ["$x6", "r", 0], 23, "reg", 1],
-                        ["store", "i64", ["i64->ptr", "r"], 4064, 0]
+                        ["$x45", "r", 4064, 0]
                     ]
                 ],
                 ["$x12", "es", ["sys-void", "munmap", "es", ["$x6", "r", 48]]],
@@ -235,13 +222,13 @@ private func xaAcrUpbRingRoutines() -> Any? {
                     "e",
                     ["+", "ring", ["shl", ["and", "tail", ["-", ["load", "i64", ["i64->ptr", "r"], 376], 1]], 4]]
                 ],
-                ["store", "i64", ["i64->ptr", "e"], 0, ["+", ["$x6", "r", 4072], ["shl", "bid", 12]]],
-                ["store", "i32", ["i64->ptr", "e"], 8, ["trunc", "i32", 4096]],
+                ["$x45", "e", 0, ["+", ["$x6", "r", 4072], ["shl", "bid", 12]]],
+                ["$x51", "e", 8, ["trunc", "i32", 4096]],
                 ["store", "i16", ["i64->ptr", "e"], 12, ["trunc", "i16", "bid"]],
                 ["set!", "tail", ["and", ["+", "tail", 1], 65535]],
-                ["store", "i64", ["i64->ptr", "r"], 4080, "tail"],
+                ["$x45", "r", 4080, "tail"],
                 ["store-rel", "i16", ["i64->ptr", "ring"], 14, ["trunc", "i16", "tail"]],
-                ["store", "i64", ["i64->ptr", "r"], 344, ["+", ["$x6", "r", 344], 1]]
+                ["$x45", "r", 344, ["+", ["$x6", "r", 344], 1]]
             ]
         ],
         [
@@ -345,7 +332,7 @@ private func xaAcrUpbAcceptProbeRoutines() -> Any? {
                 "$x9",
                 ["sa", ["ptr->i64", ["alloca", 16]], "alen", ["ptr->i64", ["alloca", 8]], "ok", 0],
                 ["$x3", ["i64->ptr", "sa"], 0, ["$x20", 2, 16777343, 32], 8, 0],
-                ["store", "i32", ["i64->ptr", "alen"], 0, ["trunc", "i32", 16]],
+                ["$x51", "alen", 0, ["trunc", "i32", 16]],
                 [
                     "if",
                     [
@@ -495,10 +482,10 @@ private func xaAcrUpbAcceptTableRoutines() -> Any? {
                         [
                             "$x11",
                             ["or", ["<=", "m", 0], ["u>", "m", -4096]],
-                            ["store", "i64", ["i64->ptr", "r"], 4192, ["+", ["$x6", "r", 4192], 1]],
+                            ["$x45", "r", 4192, ["+", ["$x6", "r", 4192], 1]],
                             ["ret", 0]
                         ],
-                        ["store", "i64", ["i64->ptr", "r"], 4096, "m"]
+                        ["$x45", "r", 4096, "m"]
                     ]
                 ],
                 [
@@ -507,14 +494,14 @@ private func xaAcrUpbAcceptTableRoutines() -> Any? {
                     [
                         "$x11",
                         ["or", ["<=", "a", 0], ["u>", "a", -4096]],
-                        ["store", "i64", ["i64->ptr", "r"], 4192, ["+", ["$x6", "r", 4192], 1]],
+                        ["$x45", "r", 4192, ["+", ["$x6", "r", 4192], 1]],
                         ["ret", 0]
                     ],
-                    ["store", "i64", ["i64->ptr", "a"], 0, "head"],
-                    ["if", ["!=", "head", 0], ["store", "i64", ["i64->ptr", "head"], 8, "a"]],
+                    ["$x45", "a", 0, "head"],
+                    ["if", ["!=", "head", 0], ["$x45", "head", 8, "a"]],
                     ["$x3", ["i64->ptr", "a"], 16, "fd", 56, "h"],
-                    ["store", "i64", ["i64->ptr", "r"], 4104, "a"],
-                    ["store", "i64", ["i64->ptr", ["+", "m", ["shl", "fd", 3]]], 0, "a"],
+                    ["$x45", "r", 4104, "a"],
+                    ["$x45", ["+", "m", ["shl", "fd", 3]], 0, "a"],
                     ["ret", "a"]
                 ]
             ]
@@ -534,9 +521,9 @@ private func xaAcrUpbAcceptTableRoutines() -> Any? {
                     "if",
                     ["==", ["+", "head", 1], "end"],
                     ["progn", ["$x3", ["i64->ptr", "a"], 40, 0, 48, 0]],
-                    ["store", "i64", ["i64->ptr", "a"], 40, ["+", "head", 1]]
+                    ["$x45", "a", 40, ["+", "head", 1]]
                 ],
-                ["$x12", "r", ["store", "i64", ["i64->ptr", "r"], 4176, ["-", ["$x6", "r", 4176], 1]]],
+                ["$x12", "r", ["$x45", "r", 4176, ["-", ["$x6", "r", 4176], 1]]],
                 ["ret", ["$x29", ["i64->ptr", ["+", "a", ["shl", ["and", "head", 65535], 2]]], 64]]
             ]
         ],
@@ -551,15 +538,9 @@ private func xaAcrUpbAcceptTableRoutines() -> Any? {
                 "$x9",
                 ["head", ["load", "i64", ["i64->ptr", "a"], 40], "tail", ["load", "i64", ["i64->ptr", "a"], 48]],
                 ["$x11", [">=", ["-", "tail", "head"], 65536], ["sys-void", "close", "fd"], ["ret"]],
-                [
-                    "store",
-                    "i32",
-                    ["i64->ptr", ["+", "a", ["shl", ["and", "tail", 65535], 2]]],
-                    64,
-                    ["trunc", "i32", "fd"]
-                ],
-                ["store", "i64", ["i64->ptr", "a"], 48, ["+", "tail", 1]],
-                ["$x12", "r", ["store", "i64", ["i64->ptr", "r"], 4176, ["+", ["$x6", "r", 4176], 1]]]
+                ["$x51", ["+", "a", ["shl", ["and", "tail", 65535], 2]], 64, ["trunc", "i32", "fd"]],
+                ["$x45", "a", 48, ["+", "tail", 1]],
+                ["$x12", "r", ["$x45", "r", 4176, ["+", ["$x6", "r", 4176], 1]]]
             ]
         ],
         [
@@ -572,14 +553,9 @@ private func xaAcrUpbAcceptTableRoutines() -> Any? {
             [
                 "$x9",
                 ["next", ["$x6", "a", 0], "prev", ["$x6", "a", 8], "fd", ["$x6", "a", 16]],
-                [
-                    "if",
-                    ["==", "prev", 0],
-                    ["store", "i64", ["i64->ptr", "r"], 4104, "next"],
-                    ["store", "i64", ["i64->ptr", "prev"], 0, "next"]
-                ],
-                ["if", ["!=", "next", 0], ["store", "i64", ["i64->ptr", "next"], 8, "prev"]],
-                ["store", "i64", ["i64->ptr", ["+", ["$x6", "r", 4096], ["shl", "fd", 3]]], 0, 0]
+                ["if", ["==", "prev", 0], ["$x45", "r", 4104, "next"], ["$x45", "prev", 0, "next"]],
+                ["if", ["!=", "next", 0], ["$x45", "next", 8, "prev"]],
+                ["$x45", ["+", ["$x6", "r", 4096], ["shl", "fd", 3]], 0, 0]
             ]
         ],
         [
@@ -613,11 +589,7 @@ private func xaAcrUpbAcceptTableRoutines() -> Any? {
                 "$x13",
                 ["and", ["load", "i64", ["i64->ptr", "a"], 32], 8],
                 ["sys-void", "munmap", "a", 266240],
-                [
-                    "progn",
-                    ["store", "i64", ["i64->ptr", "a"], 0, ["$x6", "sb", 56]],
-                    ["store-rel", "i64", ["i64->ptr", "sb"], 56, "a"]
-                ]
+                ["progn", ["$x45", "a", 0, ["$x6", "sb", 56]], ["$x48", "sb", 56, "a"]]
             ]
         ],
         [
@@ -640,7 +612,7 @@ private func xaAcrUpbAcceptTableRoutines() -> Any? {
             [
                 "$x9",
                 ["a", ["$x6", "sb", 56]],
-                ["store-rel", "i64", ["i64->ptr", "sb"], 56, 0],
+                ["$x48", "sb", 56, 0],
                 ["call-void", "rt_spin_unlock", "sb"],
                 [
                     "while",
@@ -676,7 +648,7 @@ private func xaAcrUpbAcceptCqeRoutines() -> Any? {
                     ["or", ["==", "id", 65536], ["==", ["call", "rt_acr_uring_enqueue_locked", "r", "id", 0], 0]],
                     ["ret", 0]
                 ],
-                ["store", "i64", ["i64->ptr", "a"], 24, "id"],
+                ["$x45", "a", 24, "id"],
                 [
                     "if",
                     ["==", ["call", "rt_acr_uring_local_p", "sb"], 0],
@@ -711,15 +683,11 @@ private func xaAcrUpbAcceptCqeRoutines() -> Any? {
                         ["call", "rt_acr_uring_put_locked", "r", 13, "fd", ["if", ["==", "mode", 0], 1, 0], "id"],
                         ["ret", 0]
                     ],
-                    ["if", ["!=", "mode", 0], ["store", "i64", ["i64->ptr", "r"], 4232, 0]],
-                    [
-                        "$x12",
-                        ["and", "f", 4],
-                        ["store", "i64", ["i64->ptr", "r"], 4144, ["+", ["$x6", "r", 4144], 1]]
-                    ],
-                    ["store", "i64", ["i64->ptr", "a"], 32, ["or", "f", ["if", ["==", "mode", 2], 69, 5]]]
+                    ["if", ["!=", "mode", 0], ["$x45", "r", 4232, 0]],
+                    ["$x12", ["and", "f", 4], ["$x45", "r", 4144, ["+", ["$x6", "r", 4144], 1]]],
+                    ["$x45", "a", 32, ["or", "f", ["if", ["==", "mode", 2], 69, 5]]]
                 ],
-                ["store", "i64", ["i64->ptr", "r"], 4120, ["+", ["$x6", "r", 4120], 1]],
+                ["$x45", "r", 4120, ["+", ["$x6", "r", 4120], 1]],
                 ["ret", 1]
             ]
         ],
@@ -734,14 +702,14 @@ private func xaAcrUpbAcceptCqeRoutines() -> Any? {
                 "$x9",
                 ["id", ["load", "i64", ["i64->ptr", "a"], 24], "f", ["load", "i64", ["i64->ptr", "a"], 32]],
                 ["if", ["or", ["==", "id", 0], ["!=", ["and", "f", 18], 0]], ["ret"]],
-                ["$x13", ["and", "f", 1], ["progn", ["store", "i64", ["i64->ptr", "a"], 24, 0], ["ret"]]],
+                ["$x13", ["and", "f", 1], ["progn", ["$x45", "a", 24, 0], ["ret"]]],
                 [
                     "$x12",
                     ["call", "rt_acr_uring_cancel_token_locked", "r", "id"],
                     [
                         "progn",
-                        ["store", "i64", ["i64->ptr", "a"], 32, ["or", "f", 16]],
-                        ["store", "i64", ["i64->ptr", "r"], 4152, ["+", ["$x6", "r", 4152], 1]],
+                        ["$x45", "a", 32, ["or", "f", 16]],
+                        ["$x45", "r", 4152, ["+", ["$x6", "r", 4152], 1]],
                         [
                             "if",
                             ["==", ["call", "rt_acr_uring_local_p", "sb"], 0],
@@ -776,7 +744,7 @@ private func xaAcrUpbAcceptCqeRoutines() -> Any? {
             nil,
             ["attrs", "noguard"],
             ["$x13", ["$x6", "r", 4200], ["ret"]],
-            ["store-rel", "i64", ["i64->ptr", "r"], 4200, 0],
+            ["$x48", "r", 4200, 0],
             [
                 "$x9",
                 ["a", ["$x6", "r", 4104]],
@@ -942,9 +910,9 @@ private func xaAcrUpbAcceptCqeRoutines() -> Any? {
                     [
                         "$x11",
                         [">=", "res", 0],
-                        ["store", "i64", ["i64->ptr", "r"], 4128, ["+", ["$x6", "r", 4128], 1]],
-                        ["$x12", "terminal", ["store", "i64", ["i64->ptr", "r"], 4224, ["+", ["$x6", "r", 4224], 1]]],
-                        ["store", "i64", ["i64->ptr", "r"], 272, 1],
+                        ["$x45", "r", 4128, ["+", ["$x6", "r", 4128], 1]],
+                        ["$x12", "terminal", ["$x45", "r", 4224, ["+", ["$x6", "r", 4224], 1]]],
+                        ["$x45", "r", 272, 1],
                         [
                             "if",
                             ["u>=", "res", 1048576],
@@ -1150,10 +1118,10 @@ private func xaAcrUpbAcceptActorRoutines() -> Any? {
                     [
                         "if",
                         ["!=", ["and", "f", 16], 0],
-                        ["store", "i64", ["i64->ptr", "a"], 32, ["or", "f", 32]],
+                        ["$x45", "a", 32, ["or", "f", 32]],
                         ["call", "rt_acr_upb_accept_arm_locked", "sb", "r", "a"]
                     ],
-                    ["store-rel", "i64", ["i64->ptr", "r"], 4200, 1]
+                    ["$x48", "r", 4200, 1]
                 ]
             ]
         ],
@@ -1187,7 +1155,7 @@ private func xaAcrUpbAcceptActorRoutines() -> Any? {
                         [
                             "$x11",
                             [">=", "cfd", 0],
-                            ["store", "i64", ["i64->ptr", "r"], 4136, ["+", ["$x6", "r", 4136], 1]],
+                            ["$x45", "r", 4136, ["+", ["$x6", "r", 4136], 1]],
                             ["call-void", "rt_acr_upb_accept_resume_locked", "sb", "r", "a"]
                         ]
                     ]
@@ -1246,7 +1214,7 @@ private func xaAcrUpbAcceptActorRoutines() -> Any? {
                             [["deadline", "i64"], ["end", "i64"]],
                             ["call", "rt_acr_net_wait_dl", ["load", "i64", ["i64->ptr", "dp"], 0], "tmo"],
                             ["$x11", ["<", "end", 0], ["call-void", "rt_spin_unlock", "sb"], ["ret", -11]],
-                            ["store", "i64", ["i64->ptr", "dp"], 0, "deadline"],
+                            ["$x45", "dp", 0, "deadline"],
                             ["set!", "dl", "end"]
                         ]
                     ],
@@ -1255,9 +1223,9 @@ private func xaAcrUpbAcceptActorRoutines() -> Any? {
                         ["call", "rt_acr_upb_accept_arm_locked", "sb", "r", "a"],
                         ["progn", ["call-void", "rt_spin_unlock", "sb"], ["ret", -1000]]
                     ],
-                    ["store-rel", "i64", ["i64->ptr", "r"], 4200, 1],
+                    ["$x48", "r", 4200, 1],
                     ["call-void", "rt_acr_upb_fill", "w", "fd", "h", 13, 0, "dl"],
-                    ["store", "i64", ["i64->ptr", "w"], 112, 6],
+                    ["$x45", "w", 112, 6],
                     [
                         "let",
                         [["rc", "i64", ["call", "rt_acr_upb_park", "sb", "w", 0]]],
@@ -1369,12 +1337,7 @@ private func xaAcrUpbAcceptActorRoutines() -> Any? {
                                 [
                                     "progn",
                                     ["set!", "out", ["call", "rt_acr_upb_accept_pop_locked", 0, "a"]],
-                                    [
-                                        "$x11",
-                                        ["<", "out", 0],
-                                        ["store-rel", "i64", ["i64->ptr", "ep"], 32, 0],
-                                        ["sys-void", "munmap", "a", 266240]
-                                    ]
+                                    ["$x11", ["<", "out", 0], ["$x48", "ep", 32, 0], ["sys-void", "munmap", "a", 266240]]
                                 ],
                                 ["progn", ["call-void", "rt_acr_upb_accept_push_locked", 0, "a", "fd"], ["set!", "out", "fd"]]
                             ]
@@ -1428,14 +1391,14 @@ private func xaAcrUpbAcceptCloseRoutines() -> Any? {
                             ["call-void", "rt_spin_unlock", "sb"],
                             ["ret", 0]
                         ],
-                        ["store", "i64", ["i64->ptr", "a"], 32, ["or", "bits", 2]],
+                        ["$x45", "a", 32, ["or", "bits", 2]],
                         ["call-void", "rt_acr_upb_accept_clear_locked", "r", "a"],
                         [
                             "$x13",
                             ["and", "bits", 16],
                             [
                                 "progn",
-                                ["store", "i64", ["i64->ptr", "r"], 4152, ["+", ["$x6", "r", 4152], 1]],
+                                ["$x45", "r", 4152, ["+", ["$x6", "r", 4152], 1]],
                                 ["call", "rt_acr_uring_cancel_token_locked", "r", "id"]
                             ]
                         ]
@@ -1485,7 +1448,7 @@ private func xaAcrUpbAcceptCloseRoutines() -> Any? {
                             "$x11",
                             [">=", "tries", 64],
                             ["sys-void", "shutdown", "fd", 2],
-                            ["store", "i64", ["i64->ptr", "a"], 32, ["or", ["load", "i64", ["i64->ptr", "a"], 32], 8]],
+                            ["$x45", "a", 32, ["or", ["load", "i64", ["i64->ptr", "a"], 32], 8]],
                             ["call-void", "rt_acr_uring_kick", "sb"],
                             ["call-void", "rt_spin_unlock", "sb"],
                             ["ret", 1]
@@ -1577,7 +1540,7 @@ private func xaAcrUpbAcceptCloseRoutines() -> Any? {
                             [
                                 "$x13",
                                 "old",
-                                ["store-rel", "i64", ["i64->ptr", "ep"], 32, "a"],
+                                ["$x48", "ep", 32, "a"],
                                 [
                                     "progn",
                                     [
@@ -2457,7 +2420,7 @@ private func xaAcrUpbCancelRoutines() -> Any? {
                         "$x9",
                         ["r", ["$x6", "sb", 40]],
                         ["$x3", ["i64->ptr", "w"], 72, 7, 0, ["$x6", "r", 144]],
-                        ["store", "i64", ["i64->ptr", "r"], 144, "w"],
+                        ["$x45", "r", 144, "w"],
                         ["call-void", "rt_acr_uring_queue_locked", "sb", "w"]
                     ]
                 ]
@@ -2489,7 +2452,7 @@ private func xaAcrUpbCancelRoutines() -> Any? {
             "rt_acr_upb_retire_locked",
             [["$x7", "sb", "r", "wake0"]],
             "i64",
-            ["store", "i64", ["i64->ptr", "r"], 4304, 1],
+            ["$x45", "r", 4304, 1],
             ["call-void", "rt_acr_p3_discard_sq", "r"],
             [
                 "$x8",
@@ -2538,7 +2501,7 @@ private func xaAcrUpbCancelRoutines() -> Any? {
                                         "end",
                                         ["if", ["or", [">", "got", 0], ["!=", "kind", 4]], 0, ["load", "i64", ["i64->ptr", "e"], 24]]
                                     ],
-                                    ["if", ["!=", "end", 0], ["store", "i64", ["i64->ptr", "e"], 24, 0]],
+                                    ["if", ["!=", "end", 0], ["$x45", "e", 24, 0]],
                                     ["call-void", "rt_acr_reactor_unlink_locked", "whd", "w"],
                                     [
                                         "$x3",
@@ -2660,7 +2623,7 @@ private func xaAcrUpbCancelRoutines() -> Any? {
                                     ["!=", "r", 0],
                                     [">", ["$x6", "r", 160], 0]
                                 ],
-                                ["store", "i64", ["i64->ptr", "r"], 4320, ["if", ["==", "which", 54], 1, ["-", "which", 55]]],
+                                ["$x45", "r", 4320, ["if", ["==", "which", 54], 1, ["-", "which", 55]]],
                                 ["set!", "n", ["+", "n", 1]]
                             ],
                             [
@@ -2671,8 +2634,8 @@ private func xaAcrUpbCancelRoutines() -> Any? {
                                     ["!=", "r", 0],
                                     [">", ["$x6", "r", 160], 0]
                                 ],
-                                ["if", ["==", "which", 53], ["store", "i64", ["i64->ptr", "r"], 4312, 1]],
-                                ["store-rel", "i64", ["i64->ptr", "r"], 216, 1],
+                                ["if", ["==", "which", 53], ["$x45", "r", 4312, 1]],
+                                ["$x48", "r", 216, 1],
                                 ["call-void", "rt_acr_uring_kick", "sb"],
                                 ["set!", "n", ["+", "n", 1]]
                             ],
@@ -2692,11 +2655,7 @@ private func xaAcrUpbCancelRoutines() -> Any? {
                                 [
                                     "if",
                                     ["or", ["==", "which", 37], ["==", "which", 39]],
-                                    [
-                                        "progn",
-                                        ["store", "i64", ["i64->ptr", "r"], 4232, ["if", ["==", "which", 39], 2, 1]],
-                                        ["set!", "n", ["+", "n", 1]]
-                                    ],
+                                    ["progn", ["$x45", "r", 4232, ["if", ["==", "which", 39], 2, 1]], ["set!", "n", ["+", "n", 1]]],
                                     ["$x23", "n", ["call", "rt_acr_upb_accept_stat_locked", "r", "which"]]
                                 ]
                             ]
@@ -2779,7 +2738,7 @@ private func xaAcrUpbBeginRoutines() -> Any? {
                         [
                             "$x9",
                             ["n", ["call", "rt_acr_upb_setup", "r"]],
-                            ["store", "i64", ["i64->ptr", "r"], 376, ["if", ["==", "n", 0], -1, "n"]]
+                            ["$x45", "r", 376, ["if", ["==", "n", 0], -1, "n"]]
                         ]
                     ],
                     [
@@ -2877,7 +2836,7 @@ private func xaAcrUpbOpRoutines() -> Any? {
                         ["ret", -9]
                     ]
                 ],
-                ["$x12", "defer_rel", ["progn", ["set!", "dl", 0], ["store", "i64", ["i64->ptr", "w"], 32, 0]]],
+                ["$x12", "defer_rel", ["progn", ["set!", "dl", 0], ["$x45", "w", 32, 0]]],
                 ["$x3", ["i64->ptr", "w"], 48, 0, 56, 0, 72, 0, 80, 0, 88, 0, 104, 0, 160, 0],
                 [
                     "$x12",
@@ -2889,10 +2848,10 @@ private func xaAcrUpbOpRoutines() -> Any? {
                             ["call", "rt_acr_upb_token_locked", "r", ["load", "i64", ["i64->ptr", "w"], 16], "subtype"]
                         ],
                         ["$x11", ["==", "tok", 0], ["call-void", "rt_acr_upb_unlock_wake", "sb", "wk"], ["ret", -1000]],
-                        ["store", "i64", ["i64->ptr", "w"], 104, "tok"]
+                        ["$x45", "w", 104, "tok"]
                     ]
                 ],
-                ["store-rel", "i64", ["i64->ptr", "act"], 216, 0],
+                ["$x48", "act", 216, 0],
                 [
                     "$x11",
                     ["and", ["!=", "dl", 0], ["<", ["call", "rt_acr_reactor_heap_push", "sb", "w"], 0]],
@@ -2916,7 +2875,7 @@ private func xaAcrUpbOpRoutines() -> Any? {
                     ["ret", -1000]
                 ],
                 ["call-void", "rt_acr_reactor_link_locked", ["+", "sb", 24], "w"],
-                ["$x12", "op", ["store", "i64", ["i64->ptr", "r"], 368, ["+", ["$x6", "r", 368], 1]]],
+                ["$x12", "op", ["$x45", "r", 368, ["+", ["$x6", "r", 368], 1]]],
                 [
                     "$x12",
                     "defer_rel",
@@ -2937,14 +2896,14 @@ private func xaAcrUpbOpRoutines() -> Any? {
                                         [
                                             "let",
                                             [["ln", "i64", ["load", "i64", ["i64->ptr", ["+", "stc", 126464]], 0]]],
-                                            ["store", "i64", ["i64->ptr", ["+", "stc", 127512]], 0, ["if", [">", "ln", 0], "ln", 1]]
+                                            ["$x45", ["+", "stc", 127512], 0, ["if", [">", "ln", 0], "ln", 1]]
                                         ]
                                     ],
-                                    ["store-rel", "i64", ["i64->ptr", "sb"], 80, ["or", "sbf", 2]]
+                                    ["$x48", "sb", 80, ["or", "sbf", 2]]
                                 ]
                             ]
                         ],
-                        ["store-rel", "i64", ["i64->ptr", "sb"], 0, 0]
+                        ["$x48", "sb", 0, 0]
                     ],
                     ["call-void", "rt_acr_reactor_publish_wait", "sb", "owner", "dl", 2]
                 ],
@@ -2966,13 +2925,8 @@ private func xaAcrUpbOpRoutines() -> Any? {
             [
                 "$x9",
                 ["gen", ["+", ["$x6", "r", 128], 1]],
-                [
-                    "$x11",
-                    [">=", "gen", 8796093022208],
-                    ["store-rel", "i64", ["i64->ptr", "r"], 216, 1],
-                    ["ret", 0]
-                ],
-                ["store", "i64", ["i64->ptr", "r"], 128, "gen"],
+                ["$x11", [">=", "gen", 8796093022208], ["$x48", "r", 216, 1], ["ret", 0]],
+                ["$x45", "r", 128, "gen"],
                 ["ret", ["or", ["$x20", ["shl", ["+", 4, "kind"], 60], "gen", 17], ["+", "fd", 1]]]
             ]
         ],
@@ -3118,7 +3072,7 @@ private func xaAcrUpbReadRoutines() -> Any? {
                         [
                             "$x11",
                             ["!=", "end", 0],
-                            ["store", "i64", ["i64->ptr", "e"], 24, 0],
+                            ["$x45", "e", 24, 0],
                             ["call-void", "rt_acr_upb_unlock_wake", "sb", "wk"],
                             ["ret", ["if", ["==", "end", 1], -2000, "end"]]
                         ]
@@ -3152,7 +3106,7 @@ private func xaAcrUpbReadRoutines() -> Any? {
                                 ["call-void", "rt_acr_upb_unlock_wake", "sb", "wk"],
                                 ["ret", -1000]
                             ],
-                            ["store", "i64", ["i64->ptr", "e"], 0, "tok"],
+                            ["$x45", "e", 0, "tok"],
                             [
                                 "if",
                                 [
@@ -3200,7 +3154,7 @@ private func xaAcrUpbReadRoutines() -> Any? {
                 ],
                 ["call-void", "rt_acr_upb_fill", "w", "fd", "th", 27, "rel", 0],
                 ["$x3", ["i64->ptr", "w"], 184, "stg", 192, ["if", [">", "max_b", 65536], 65536, "max_b"]],
-                ["if", ["==", "tmo_ms", 0], ["store", "i64", ["i64->ptr", "w"], 32, -1]],
+                ["if", ["==", "tmo_ms", 0], ["$x45", "w", 32, -1]],
                 [
                     "if",
                     ["and", ["==", ["and", "sbl", 1], 0], ["!=", "rel", 0]],
@@ -3274,7 +3228,7 @@ private func xaAcrUpbReadRoutines() -> Any? {
                                     ["shl", ["and", "th", 1048575], 6]
                                 ]
                             ],
-                            ["store", "i64", ["i64->ptr", "tslot"], 16, 0],
+                            ["$x45", "tslot", 16, 0],
                             [
                                 "set!",
                                 "rc",
@@ -3485,7 +3439,7 @@ private func xaAcrUpbSpillRoutines() -> Any? {
                     [
                         "if",
                         ["or", ["<=", "p", 0], ["u>", "p", -4096]],
-                        ["progn", ["store-rel", "i64", ["i64->ptr", "ep"], 32, 1], ["set!", "p", 0]],
+                        ["progn", ["$x48", "ep", 32, 1], ["set!", "p", 0]],
                         [
                             "progn",
                             [
@@ -3511,10 +3465,10 @@ private func xaAcrUpbSpillRoutines() -> Any? {
                                 ]
                             ],
                             ["call", "rt_acr_upb_take_locked", "r", "e", ["+", ["+", "p", 32], "olen"], "n"],
-                            ["store-rel", "i64", ["i64->ptr", "ep"], 32, "p"]
+                            ["$x48", "ep", 32, "p"]
                         ]
                     ],
-                    ["store", "i64", ["i64->ptr", "e"], 24, 0],
+                    ["$x45", "e", 24, 0],
                     ["call-void", "rt_spin_unlock", "lk"],
                     ["if", ["u>", "old", 1], ["sys-void", "munmap", "old", ["$x6", "old", 0]]]
                 ]
@@ -3567,12 +3521,12 @@ private func xaAcrUpbSpillRoutines() -> Any? {
                                     [">", "k", 0],
                                     ["memcpy", ["i64->ptr", "dst"], ["i64->ptr", ["+", ["+", "p", 32], "off"]], "k"]
                                 ],
-                                ["store", "i64", ["i64->ptr", "p"], 16, ["+", "off", "k"]],
+                                ["$x45", "p", 16, ["+", "off", "k"]],
                                 ["set!", "rc", ["if", [">", "k", 0], "k", ["if", ["==", "end", 1], -2000, "end"]]],
                                 [
                                     "$x11",
                                     ["or", ["==", "k", 0], ["and", ["==", "k", "left"], ["==", "end", 0]]],
-                                    ["store-rel", "i64", ["i64->ptr", "ep"], 32, 0],
+                                    ["$x48", "ep", 32, 0],
                                     ["set!", "dead", "p"]
                                 ]
                             ]
@@ -3656,7 +3610,7 @@ private func xaAcrUpbSpliceRoutines() -> Any? {
                                     ["+", "th", 1],
                                     ["+", "sh", 1]
                                 ],
-                                ["store", "i64", ["i64->ptr", "stp"], 8, "d2"],
+                                ["$x45", "stp", 8, "d2"],
                                 ["if", ["<=", "wr", 0], ["ret", 0]]
                             ],
                             ["continue"]
@@ -3679,7 +3633,7 @@ private func xaAcrUpbSpliceRoutines() -> Any? {
                 ["$x13", "sbl", ["ret", -1000]],
                 ["call-void", "rt_acr_upb_fill", "w", "sfd", "sh", 27, 0, ["if", ["<", "dl", 0], 0, "dl"]],
                 ["$x3", ["i64->ptr", "w"], 168, 1, 184, "stg", 192, "want"],
-                ["$x13", ["$x6", "stp", 0], ["store", "i64", ["i64->ptr", "w"], 32, -1]],
+                ["$x13", ["$x6", "stp", 0], ["$x45", "w", 32, -1]],
                 ["tailcall", "rt_acr_upb_recv_locked", ["and", "sbl", -2], "w", "sfd", ["and", "sbl", 1]]
             ]
         ],
@@ -3786,7 +3740,7 @@ private func xaAcrUpbSpliceRoutines() -> Any? {
                     [["pre", "i64"], ["pst", "i64"]],
                     ["call", "rt_acr_upb_splice_pre", "th", "fd", "sh", "sfd", "cnt", "stp"],
                     ["$x12", "pst", ["ret", ["if", ["==", "pst", 1], "pre", -1]]],
-                    ["store", "i64", ["i64->ptr", "stp"], 16, "pre"],
+                    ["$x45", "stp", 16, "pre"],
                     ["ret", ["call", "rt_acr_upb_splice_pipe", "th", "fd", "sh", "sfd", "cnt", "stp"]]
                 ]
             ]
@@ -4452,7 +4406,7 @@ private func xaAcrUpbZcCqeRoutines() -> Any? {
                 ["p", ["-", ["load", "i64", ["i64->ptr", "w"], 184], 32]],
                 ["$x3", ["i64->ptr", "p"], 0, ["$x6", "r", 4240], 8, "id", 16, 1, 24, 0],
                 ["$x3", ["i64->ptr", "r"], 4240, "p", 4248, ["+", ["$x6", "r", 4248], 1]],
-                ["store", "i64", ["i64->ptr", "w"], 200, 1],
+                ["$x45", "w", 200, 1],
                 ["call-void", "rt_acr_p3_stat", "r", 48, 1],
                 ["call-void", "rt_acr_p3_stat", "r", 51, 1]
             ]
@@ -4513,11 +4467,11 @@ private func xaAcrUpbZcCqeRoutines() -> Any? {
                         [
                             "$x12",
                             ["and", "refs", 3],
-                            ["store", "i64", ["i64->ptr", "p"], 16, "refs"],
+                            ["$x45", "p", 16, "refs"],
                             [
                                 "progn",
-                                ["store", "i64", ["i64->ptr", "link"], 0, ["load", "i64", ["i64->ptr", "p"], 0]],
-                                ["store", "i64", ["i64->ptr", "r"], 4248, ["-", ["$x6", "r", 4248], 1]],
+                                ["$x45", "link", 0, ["load", "i64", ["i64->ptr", "p"], 0]],
+                                ["$x45", "r", 4248, ["-", ["$x6", "r", 4248], 1]],
                                 ["call-void", "rt_acr_p3_stat", "r", 51, -1],
                                 ["call-void", "rt_acr_upb_stg_put", "p"]
                             ]
@@ -4756,7 +4710,7 @@ private func xaAcrUpbUdpStateRoutines() -> Any? {
                         "progn",
                         ["set!", "idx", ["sys", "mmap", 0, 524288, 3, 34, -1, 0]],
                         ["if", ["<=", "idx", 0], ["ret", 0]],
-                        ["store", "i64", ["i64->ptr", "r"], 4272, "idx"]
+                        ["$x45", "r", 4272, "idx"]
                     ]
                 ],
                 [
@@ -4767,14 +4721,14 @@ private func xaAcrUpbUdpStateRoutines() -> Any? {
                         "let",
                         [["m", "i64", ["sys", "mmap", 0, 4096, 3, 34, -1, 0]]],
                         ["$x11", ["<=", "m", 0], ["call-void", "rt_acr_udp_free_fifo", "a"], ["ret", 0]],
-                        ["store", "i32", ["i64->ptr", "m"], 8, ["trunc", "i32", 28]],
-                        ["store", "i64", ["i64->ptr", "a"], 64, "m"]
+                        ["$x51", "m", 8, ["trunc", "i32", 28]],
+                        ["$x45", "a", 64, "m"]
                     ],
-                    ["store", "i64", ["i64->ptr", "a"], 0, "first"],
-                    ["if", ["!=", "first", 0], ["store", "i64", ["i64->ptr", "first"], 8, "a"]],
+                    ["$x45", "a", 0, "first"],
+                    ["if", ["!=", "first", 0], ["$x45", "first", 8, "a"]],
                     ["$x3", ["i64->ptr", "a"], 16, "fd", 56, "th"],
-                    ["store", "i64", ["i64->ptr", "r"], 4256, "a"],
-                    ["store", "i64", ["i64->ptr", ["+", "idx", ["shl", "fd", 3]]], 0, "a"],
+                    ["$x45", "r", 4256, "a"],
+                    ["$x45", ["+", "idx", ["shl", "fd", 3]], 0, "a"],
                     ["ret", "a"]
                 ]
             ]
@@ -4789,13 +4743,8 @@ private func xaAcrUpbUdpStateRoutines() -> Any? {
             [
                 "$x9",
                 ["next", ["$x6", "a", 0], "prev", ["$x6", "a", 8]],
-                [
-                    "if",
-                    ["==", "prev", 0],
-                    ["store", "i64", ["i64->ptr", "r"], 4256, "next"],
-                    ["store", "i64", ["i64->ptr", "prev"], 0, "next"]
-                ],
-                ["if", ["!=", "next", 0], ["store", "i64", ["i64->ptr", "next"], 8, "prev"]]
+                ["if", ["==", "prev", 0], ["$x45", "r", 4256, "next"], ["$x45", "prev", 0, "next"]],
+                ["if", ["!=", "next", 0], ["$x45", "next", 8, "prev"]]
             ]
         ],
         [
@@ -4840,16 +4789,16 @@ private func xaAcrUpbUdpStateRoutines() -> Any? {
                 "$x9",
                 ["id", ["load", "i64", ["i64->ptr", "a"], 24], "f", ["load", "i64", ["i64->ptr", "a"], 32]],
                 ["if", ["or", ["==", "id", 0], ["!=", ["and", "f", 2], 0]], ["ret", 0]],
-                ["$x13", ["and", "f", 1], ["progn", ["store", "i64", ["i64->ptr", "a"], 24, 0], ["ret", 0]]],
+                ["$x13", ["and", "f", 1], ["progn", ["$x45", "a", 24, 0], ["ret", 0]]],
                 [
                     "$x13",
                     ["call", "rt_acr_uring_cancel_token_locked", "r", "id"],
                     ["progn", ["call-void", "rt_acr_uring_kick", "sb"], ["ret", 2]]
                 ],
-                ["store", "i64", ["i64->ptr", "a"], 32, ["or", "f", 2]],
-                ["store", "i64", ["i64->ptr", "r"], 208, ["+", ["$x6", "r", 208], 1]],
+                ["$x45", "a", 32, ["or", "f", 2]],
+                ["$x45", "r", 208, ["+", ["$x6", "r", 208], 1]],
                 ["$x12", ["call", "rt_acr_uring_local_p", "sb"], ["ret", 1]],
-                ["store", "i64", ["i64->ptr", "r"], 248, ["+", ["$x6", "r", 248], 1]],
+                ["$x45", "r", 248, ["+", ["$x6", "r", 248], 1]],
                 ["call-void", "rt_acr_uring_kick", "sb"],
                 ["ret", 0]
             ]
@@ -4863,8 +4812,8 @@ private func xaAcrUpbUdpStateRoutines() -> Any? {
                 "$x9",
                 ["a", ["call", "rt_acr_udp_state", "r", "fd"]],
                 ["if", ["==", "a", 0], ["ret", 0]],
-                ["store", "i64", ["i64->ptr", ["+", ["$x6", "r", 4272], ["shl", "fd", 3]]], 0, 0],
-                ["store", "i64", ["i64->ptr", "a"], 32, ["or", ["load", "i64", ["i64->ptr", "a"], 32], 4]],
+                ["$x45", ["+", ["$x6", "r", 4272], ["shl", "fd", 3]], 0, 0],
+                ["$x45", "a", 32, ["or", ["load", "i64", ["i64->ptr", "a"], 32], 4]],
                 [
                     "$x9",
                     ["q", ["call", "rt_acr_udp_cancel", "sb", "r", "a"]],
@@ -4913,12 +4862,12 @@ private func xaAcrUpbUdpStateRoutines() -> Any? {
                     ["call", "rt_acr_udp_ring_setup", "r"],
                     [
                         "progn",
-                        ["store", "i64", ["i64->ptr", "a"], 32, 8],
+                        ["$x45", "a", 32, 8],
                         ["ret", ["$x13", ["call", "rt_acr_uring_put_locked", "r", 0, -1, 0, "id"], 0, 1]]
                     ]
                 ],
                 ["$x13", ["call", "rt_acr_udp_sqe", "r", "fd", ["$x6", "a", 64], "id"], ["ret", 0]],
-                ["store", "i64", ["i64->ptr", "a"], 32, 1],
+                ["$x45", "a", 32, 1],
                 ["$x3", ["i64->ptr", "r"], 4264, ["+", ["$x6", "r", 4264], 1], 192, ["+", ["$x6", "r", 192], 1]],
                 ["call-void", "rt_acr_p3_stat", "r", 43, 1],
                 ["call-void", "rt_acr_p3_stat", "r", 46, 1],
@@ -4988,7 +4937,7 @@ private func xaAcrUpbUdpCqeRoutines() -> Any? {
                                     ["i64->ptr", ["+", ["load", "i64", ["i64->ptr", "w"], 184], ["shl", "n", 6]]],
                                     ["$x6", "w", 168]
                                 ],
-                                ["store", "i64", ["i64->ptr", "w"], 176, ["+", "n", 1]],
+                                ["$x45", "w", 176, ["+", "n", 1]],
                                 ["ret", 1]
                             ]
                         ]
@@ -5006,13 +4955,9 @@ private func xaAcrUpbUdpCqeRoutines() -> Any? {
                         ["+", "off", "bytes"]
                     ],
                     ["memcpy", ["i64->ptr", ["+", ["+", "a", 4096], "off"]], "src", "bytes"],
-                    [
-                        "if",
-                        [">", "hi", ["load", "i64", ["i64->ptr", "a"], 88]],
-                        ["store", "i64", ["i64->ptr", "a"], 88, "hi"]
-                    ]
+                    ["if", [">", "hi", ["load", "i64", ["i64->ptr", "a"], 88]], ["$x45", "a", 88, "hi"]]
                 ],
-                ["store", "i64", ["i64->ptr", "a"], 48, ["+", "tail", 1]],
+                ["$x45", "a", 48, ["+", "tail", 1]],
                 ["ret", 1]
             ]
         ],
@@ -5047,8 +4992,8 @@ private func xaAcrUpbUdpCqeRoutines() -> Any? {
             nil,
             ["attrs", "noguard"],
             ["$x12", ["$x6", "a", 72], ["ret"]],
-            ["store", "i64", ["i64->ptr", "a"], 72, ["or", ["$x6", "r", 4328], 1]],
-            ["store", "i64", ["i64->ptr", "r"], 4328, "a"],
+            ["$x45", "a", 72, ["or", ["$x6", "r", 4328], 1]],
+            ["$x45", "r", 4328, "a"],
             [
                 "if",
                 ["!=", ["load", "i64", ["i64->ptr", "a"], 40], ["load", "i64", ["i64->ptr", "a"], 48]],
@@ -5064,7 +5009,7 @@ private func xaAcrUpbUdpCqeRoutines() -> Any? {
                     [
                         "while",
                         ["!=", "w", 0],
-                        ["$x11", ["==", ["$x6", "w", 112], 8], ["store", "i64", ["i64->ptr", "a"], 80, "w"], ["ret"]],
+                        ["$x11", ["==", ["$x6", "w", 112], 8], ["$x45", "a", 80, "w"], ["ret"]],
                         ["set!", "w", ["$x6", ["+", "w", "noff"], 0]]
                     ]
                 ]
@@ -5078,7 +5023,7 @@ private func xaAcrUpbUdpCqeRoutines() -> Any? {
             [
                 "$x9",
                 ["a", ["$x6", "r", 4328], "wake", "wake0"],
-                ["store", "i64", ["i64->ptr", "r"], 4328, 0],
+                ["$x45", "r", 4328, 0],
                 [
                     "while",
                     ["!=", "a", 0],
@@ -5107,7 +5052,7 @@ private func xaAcrUpbUdpCqeRoutines() -> Any? {
                                     ["==", ["$x6", "r", 4304], 0],
                                     ["==", ["load-acq", "i64", ["i64->ptr", "r"], 216], 0]
                                 ],
-                                ["store", "i64", ["i64->ptr", "a"], 32, ["or", ["load", "i64", ["i64->ptr", "a"], 32], 16]],
+                                ["$x45", "a", 32, ["or", ["load", "i64", ["i64->ptr", "a"], 32], 16]],
                                 ["call", "rt_acr_udp_cancel", "sb", "r", "a"]
                             ],
                             [
@@ -5192,30 +5137,25 @@ private func xaAcrUpbUdpCqeRoutines() -> Any? {
                     ["call-void", "rt_acr_p3_stat", "r", 47, -1]
                 ],
                 ["if", ["==", "a", 0], ["ret", "wake"]],
-                [
-                    "$x12",
-                    ["and", "flags", 2],
-                    ["store", "i64", ["i64->ptr", "r"], 200, ["+", ["$x6", "r", 200], 1]]
-                ],
+                ["$x12", ["and", "flags", 2], ["$x45", "r", 200, ["+", ["$x6", "r", 200], 1]]],
                 [
                     "$x13",
                     ["and", "flags", 2],
                     [
                         "progn",
-                        ["store", "i64", ["i64->ptr", "a"], 24, 0],
+                        ["$x45", "a", 24, 0],
                         [
                             "$x12",
                             ["and", "f", 1],
                             [
                                 "progn",
-                                ["store", "i64", ["i64->ptr", "r"], 4264, ["-", ["$x6", "r", 4264], 1]],
+                                ["$x45", "r", 4264, ["-", ["$x6", "r", 4264], 1]],
                                 ["call-void", "rt_acr_p3_stat", "r", 46, -1]
                             ]
                         ],
                         [
-                            "store",
-                            "i64",
-                            ["i64->ptr", "a"],
+                            "$x45",
+                            "a",
                             32,
                             [
                                 "or",
@@ -5279,10 +5219,10 @@ private func xaAcrUpbUdpSpillRoutines() -> Any? {
                                         ["and", ["!=", "ep", 0], ["==", ["load", "i64", ["i64->ptr", "ep"], 24], 2]],
                                         ["call-void", "rt_acr_udp_unlink", "r", "a"],
                                         ["call-void", "rt_acr_udp_release_msg", "a"],
-                                        ["store", "i64", ["i64->ptr", "a"], 64, 0],
-                                        ["store", "i64", ["i64->ptr", ["+", ["$x6", "r", 4272], ["shl", ["$x6", "a", 16], 3]]], 0, 0],
-                                        ["store-rel", "i64", ["i64->ptr", "ep"], 32, "a"],
-                                        ["store-rel", "i64", ["i64->ptr", "ep"], 16, 1]
+                                        ["$x45", "a", 64, 0],
+                                        ["$x45", ["+", ["$x6", "r", 4272], ["shl", ["$x6", "a", 16], 3]], 0, 0],
+                                        ["$x48", "ep", 32, "a"],
+                                        ["$x48", "ep", 16, 1]
                                     ]
                                 ],
                                 ["call-void", "rt_spin_unlock", "lk"]
@@ -5345,7 +5285,7 @@ private func xaAcrUpbUdpSpillRoutines() -> Any? {
                         ]
                     ]
                 ],
-                ["store-rel", "i64", ["i64->ptr", "ep"], 16, 1],
+                ["$x48", "ep", 16, 1],
                 ["call", "rt_acr_udp_forget", "sb", "r", "fd"]
             ]
         ]

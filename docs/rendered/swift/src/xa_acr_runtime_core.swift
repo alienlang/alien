@@ -1058,13 +1058,7 @@ private func xaAcrRtCoreTcPoolGet() -> Any? {
                     "$x11",
                     ["==", "pg", 0],
                     ["set!", "pg", ["call", "rt_acr_probe_pagesz"]],
-                    [
-                        "store-rel",
-                        "i64",
-                        ["i64->ptr", ["sym-addr", "acr_tc_pgsz"]],
-                        0,
-                        ["if", ["==", "pg", 0], -1, "pg"]
-                    ]
+                    ["$x48", ["sym-addr", "acr_tc_pgsz"], 0, ["if", ["==", "pg", 0], -1, "pg"]]
                 ],
                 ["ret", ["if", ["<", "pg", 0], 0, "pg"]]
             ]
@@ -1816,11 +1810,11 @@ private func xaAcrRtCoreMsgPool() -> Any? {
                                 [
                                     "$x9",
                                     ["ca", ["sym-addr", "acr_msg_cnt"], "ga", ["sym-addr", "acr_msg_gact"]],
-                                    ["store", "i64", ["i64->ptr", "ca"], 0, ["-", ["$x6", "ca", 0], 1]],
-                                    ["store", "i64", ["i64->ptr", "ga"], 0, ["+", ["$x6", "ga", 0], 1]]
+                                    ["$x45", "ca", 0, ["-", ["$x6", "ca", 0], 1]],
+                                    ["$x45", "ga", 0, ["+", ["$x6", "ga", 0], 1]]
                                 ]
                             ],
-                            ["store-rel", "i64", ["i64->ptr", "lk"], 0, 0],
+                            ["$x48", "lk", 0, 0],
                             ["$x16", ["!=", "n", 0], "rt_acr_msg_node_init", "n", "nsz"]
                         ]
                     ]
@@ -1850,13 +1844,7 @@ private func xaAcrRtCoreMsgPool() -> Any? {
                     [
                         "while",
                         ["<", "k", ["-", "nper", 1]],
-                        [
-                            "store",
-                            "i64",
-                            ["i64->ptr", ["+", "bm", ["shl", "k", "nsh"]]],
-                            0,
-                            ["+", "bm", ["shl", ["+", "k", 1], "nsh"]]
-                        ],
+                        ["$x45", ["+", "bm", ["shl", "k", "nsh"]], 0, ["+", "bm", ["shl", ["+", "k", 1], "nsh"]]],
                         ["set!", "k", ["+", "k", 1]]
                     ]
                 ],
@@ -1893,23 +1881,13 @@ private func xaAcrRtCoreMsgPool() -> Any? {
                             [
                                 "$x9",
                                 ["ga", ["sym-addr", "acr_msg_gact"]],
-                                [
-                                    "store",
-                                    "i64",
-                                    ["i64->ptr", ["+", "bm", ["-", 65536, "nsz"]]],
-                                    0,
-                                    ["load", "i64", ["i64->ptr", "hd"], 0]
-                                ],
-                                ["store", "i64", ["i64->ptr", "hd"], 0, ["+", "bm", "nsz"]],
-                                ["store", "i64", ["i64->ptr", "ca"], 0, ["+", "cnt", ["-", "nper", 1]]],
-                                ["store", "i64", ["i64->ptr", "ga"], 0, ["+", ["$x6", "ga", 0], 1]],
-                                ["store-rel", "i64", ["i64->ptr", "lk"], 0, 0]
+                                ["$x45", ["+", "bm", ["-", 65536, "nsz"]], 0, ["load", "i64", ["i64->ptr", "hd"], 0]],
+                                ["$x45", "hd", 0, ["+", "bm", "nsz"]],
+                                ["$x45", "ca", 0, ["+", "cnt", ["-", "nper", 1]]],
+                                ["$x45", "ga", 0, ["+", ["$x6", "ga", 0], 1]],
+                                ["$x48", "lk", 0, 0]
                             ],
-                            [
-                                "progn",
-                                ["store-rel", "i64", ["i64->ptr", "lk"], 0, 0],
-                                ["sys-void", "munmap", ["+", "bm", "nsz"], ["-", 65536, "nsz"]]
-                            ]
+                            ["progn", ["$x48", "lk", 0, 0], ["sys-void", "munmap", ["+", "bm", "nsz"], ["-", 65536, "nsz"]]]
                         ]
                     ]
                 ],
@@ -1950,7 +1928,7 @@ private func xaAcrRtCoreMsgPool() -> Any? {
                             [
                                 "$x9",
                                 ["c", ["+", ["load", "i64", ["i64->ptr", "ms"], 8], 1]],
-                                ["store", "i64", ["i64->ptr", "msg"], 0, ["$x6", "ms", 0]],
+                                ["$x45", "msg", 0, ["$x6", "ms", 0]],
                                 ["$x3", ["i64->ptr", "ms"], 0, "msg", 8, "c"],
                                 ["if", ["<", "c", ["if", ["==", ["arch-id"], 1], 16, 64]], ["ret"]],
                                 ["tailcall", "rt_acr_msg_spill", "ms", "cap", "nsz"]
@@ -1980,16 +1958,16 @@ private func xaAcrRtCoreMsgPool() -> Any? {
                                     [
                                         "$x9",
                                         ["ga", ["sym-addr", "acr_msg_gact"]],
-                                        ["store", "i64", ["i64->ptr", "msg"], 0, ["load", "i64", ["i64->ptr", "hd"], 0]],
-                                        ["store", "i64", ["i64->ptr", "hd"], 0, "msg"],
-                                        ["store", "i64", ["i64->ptr", "ca"], 0, ["+", "cnt", 1]],
-                                        ["store", "i64", ["i64->ptr", "ga"], 0, ["+", ["$x6", "ga", 0], 1]],
-                                        ["store-rel", "i64", ["i64->ptr", "lk"], 0, 0],
+                                        ["$x45", "msg", 0, ["load", "i64", ["i64->ptr", "hd"], 0]],
+                                        ["$x45", "hd", 0, "msg"],
+                                        ["$x45", "ca", 0, ["+", "cnt", 1]],
+                                        ["$x45", "ga", 0, ["+", ["$x6", "ga", 0], 1]],
+                                        ["$x48", "lk", 0, 0],
                                         ["ret"]
                                     ]
                                 ]
                             ],
-                            ["store-rel", "i64", ["i64->ptr", "lk"], 0, 0]
+                            ["$x48", "lk", 0, 0]
                         ]
                     ]
                 ],
@@ -2048,7 +2026,7 @@ private func xaAcrRtCoreMsgPool() -> Any? {
                             [
                                 "let",
                                 [["old_fl", "i64", ["load", "i64", ["i64->ptr", "fmsg"], 16]]],
-                                ["store", "i64", ["i64->ptr", "fmsg"], 16, ["or", ["and", "old_fl", ["shl", 1, 60]], "used"]],
+                                ["$x45", "fmsg", 16, ["or", ["and", "old_fl", ["shl", 1, 60]], "used"]],
                                 ["ret", "fmsg"]
                             ]
                         ],
@@ -2114,12 +2092,12 @@ private func xaAcrRtCoreMsgPoolMaint() -> Any? {
                     ["while", ["!=", ["load-acq", "i64", "lp", 0], 0], ["spin-hint"]]
                 ],
                 ["$x10", "cur", ["load", "i64", ["i64->ptr", "hd"], 0], "bat", ["$x6", "gb", 0]],
-                ["store", "i64", ["i64->ptr", "hd"], 0, 0],
-                ["store", "i64", ["i64->ptr", "gb"], 0, 0],
-                ["store", "i64", ["i64->ptr", ["sym-addr", "acr_msg_cnt"]], 0, 0],
-                ["store", "i64", ["i64->ptr", ["sym-addr", "acr_msg_gact"]], 0, 0],
-                ["store", "i64", ["i64->ptr", ["sym-addr", "acr_msg_trim_act"]], 0, 0],
-                ["store", "i64", ["i64->ptr", ["sym-addr", "acr_msg_trim_ns"]], 0, 0],
+                ["$x45", "hd", 0, 0],
+                ["$x45", "gb", 0, 0],
+                ["$x45", ["sym-addr", "acr_msg_cnt"], 0, 0],
+                ["$x45", ["sym-addr", "acr_msg_gact"], 0, 0],
+                ["$x45", ["sym-addr", "acr_msg_trim_act"], 0, 0],
+                ["$x45", ["sym-addr", "acr_msg_trim_ns"], 0, 0],
                 ["store-rel", "i64", "lp", 0, 0],
                 [
                     "while",
@@ -2176,8 +2154,8 @@ private func xaAcrRtCoreMsgPoolMaint() -> Any? {
                         ["==", "ts", 0],
                         ["!=", "act", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_msg_trim_act"]], 0]]
                     ],
-                    ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_msg_trim_act"]], 0, "act"],
-                    ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_msg_trim_ns"]], 0, "now"],
+                    ["$x48", ["sym-addr", "acr_msg_trim_act"], 0, "act"],
+                    ["$x48", ["sym-addr", "acr_msg_trim_ns"], 0, "now"],
                     ["ret", 0]
                 ],
                 ["ret", ["if", [">=", ["-", "now", "ts"], 250000000], 1, 0]]
@@ -2243,9 +2221,9 @@ private func xaAcrRtCoreMsgPoolMaint() -> Any? {
                     [
                         "$x11",
                         ["and", [">", "cnt", "keep"], ["!=", "b", 0], ["==", ["load", "i64", ["i64->ptr", "hd"], 0], 0]],
-                        ["store", "i64", ["i64->ptr", "gb"], 0, ["load", "i64", ["i64->ptr", "b"], 8]],
-                        ["store", "i64", ["i64->ptr", "ca"], 0, ["-", "cnt", ["if", ["==", ["arch-id"], 1], 8, 32]]],
-                        ["store-rel", "i64", ["i64->ptr", "lk"], 0, 0],
+                        ["$x45", "gb", 0, ["load", "i64", ["i64->ptr", "b"], 8]],
+                        ["$x45", "ca", 0, ["-", "cnt", ["if", ["==", ["arch-id"], 1], 8, 32]]],
+                        ["$x48", "lk", 0, 0],
                         ["ret", "b"]
                     ],
                     [
@@ -2257,17 +2235,17 @@ private func xaAcrRtCoreMsgPoolMaint() -> Any? {
                             [
                                 "let",
                                 [["nxt", "i64", ["load", "i64", ["i64->ptr", "cur"], 0]]],
-                                ["store", "i64", ["i64->ptr", "cur"], 0, "batch"],
+                                ["$x45", "cur", 0, "batch"],
                                 ["$x10", "batch", "cur", "cur", "nxt"],
                                 ["set!", "cnt", ["-", "cnt", 1]],
                                 ["set!", "n", ["+", "n", 1]]
                             ]
                         ],
-                        ["store", "i64", ["i64->ptr", "hd"], 0, "cur"],
-                        ["store", "i64", ["i64->ptr", "ca"], 0, "cnt"]
+                        ["$x45", "hd", 0, "cur"],
+                        ["$x45", "ca", 0, "cnt"]
                     ]
                 ],
-                ["store-rel", "i64", ["i64->ptr", "lk"], 0, 0],
+                ["$x48", "lk", 0, 0],
                 ["ret", "batch"]
             ]
         ],
@@ -2392,14 +2370,8 @@ private func xaAcrRtCoreSparseSnapshot() -> Any? {
                                 "$x8",
                                 ["bit", ["+", "bit0", "i"], "wp", ["+", "bm", ["shl", ["shr", "bit", 6], 3]]],
                                 ["if", ["u>", ["+", "q", 8], "lim"], ["ret", 0]],
-                                [
-                                    "store",
-                                    "i64",
-                                    ["i64->ptr", "wp"],
-                                    0,
-                                    ["$x20", ["load", "i64", ["i64->ptr", "wp"], 0], 1, ["and", "bit", 63]]
-                                ],
-                                ["store", "i64", ["i64->ptr", "q"], 0, "v"],
+                                ["$x45", "wp", 0, ["$x20", ["load", "i64", ["i64->ptr", "wp"], 0], 1, ["and", "bit", 63]]],
+                                ["$x45", "q", 0, "v"],
                                 ["set!", "q", ["+", "q", 8]]
                             ]
                         ]
@@ -2498,7 +2470,7 @@ private func xaAcrRtCoreSparseSnapshot() -> Any? {
                     "q4",
                     ["call", "rt_acr_spk_unpack", ["+", "tc", 69632], 21, "s", 89, "q3"]
                 ],
-                ["store", "i64", ["i64->ptr", "tc"], 0, "tc"],
+                ["$x45", "tc", 0, "tc"],
                 ["ret", "q4"]
             ]
         ]
@@ -2697,7 +2669,7 @@ private func xaAcrRtCoreStackAttach() -> Any? {
                         ]
                     ]
                 ],
-                ["store", "i64", ["i64->ptr", "act"], 248, 0],
+                ["$x45", "act", 248, 0],
                 ["call-void", "rt_acr_cblk_free", "blk"]
             ]
         ],
@@ -2805,27 +2777,26 @@ private func xaAcrRtCoreStackAttach() -> Any? {
                                 "$x9",
                                 ["ofp", ["load", "i64", ["i64->ptr", "slot"], 0]],
                                 ["$x13", "ofp", ["break"]],
-                                ["store", "i64", ["i64->ptr", "slot"], 0, ["+", "ofp", "delta"]],
+                                ["$x45", "slot", 0, ["+", "ofp", "delta"]],
                                 ["set!", "slot", ["+", "ofp", "delta"]]
                             ]
                         ],
                         [
                             "$x9",
                             ["sv", ["$x6", ["+", "ntc", 122920], 0], "mvm", ["$x6", ["+", "ntc", 224], 0]],
-                            ["store", "i64", ["i64->ptr", ["+", "ntc", 122920]], 0, ["+", "sv", "delta"]],
+                            ["$x45", ["+", "ntc", 122920], 0, ["+", "sv", "delta"]],
                             [
                                 "if",
                                 ["and", ["u>=", "mvm", "ostk"], ["u<", "mvm", "otop"]],
-                                ["store", "i64", ["i64->ptr", ["+", "ntc", 224]], 0, ["+", "mvm", "delta"]]
+                                ["$x45", ["+", "ntc", 224], 0, ["+", "mvm", "delta"]]
                             ]
                         ],
-                        ["store", "i64", ["i64->ptr", ["+", "ntc", 16]], 0, "ns"],
-                        ["store", "i64", ["i64->ptr", ["+", "ntc", 24]], 0, ["+", "ns", "nsz"]],
-                        ["store", "i64", ["i64->ptr", ["+", "ntc", 120]], 0, "rb"],
+                        ["$x45", ["+", "ntc", 16], 0, "ns"],
+                        ["$x45", ["+", "ntc", 24], 0, ["+", "ns", "nsz"]],
+                        ["$x45", ["+", "ntc", 120], 0, "rb"],
                         [
-                            "store",
-                            "i64",
-                            ["i64->ptr", ["+", "ntc", 504]],
+                            "$x45",
+                            ["+", "ntc", 504],
                             0,
                             ["+", "stk", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_guard_bytes"]], 0]]
                         ],
@@ -2833,41 +2804,23 @@ private func xaAcrRtCoreStackAttach() -> Any? {
                             "$x9",
                             ["hd", ["call", "rt_acr_park_heap_direct", "ntc", "blk", "srsp", "ns"]],
                             [
-                                "store",
-                                "i64",
-                                ["i64->ptr", ["+", "srsp", ["if", ["!=", "x64", 0], 24, 80]]],
+                                "$x45",
+                                ["+", "srsp", ["if", ["!=", "x64", 0], 24, 80]],
                                 0,
                                 ["+", "ns", ["$x12", "hd", ["$x6", "blk", 16], 0]]
                             ],
-                            [
-                                "store",
-                                "i64",
-                                ["i64->ptr", ["+", "srsp", ["if", ["!=", "x64", 0], 16, 72]]],
-                                0,
-                                ["+", "ns", "nsz"]
-                            ],
-                            ["store", "i64", ["i64->ptr", "blk"], 24, 0],
-                            [
-                                "$x11",
-                                ["!=", "hd", 0],
-                                ["store", "i64", ["i64->ptr", "act"], 248, 0],
-                                ["call-void", "rt_acr_cblk_free", "blk"]
-                            ]
+                            ["$x45", ["+", "srsp", ["if", ["!=", "x64", 0], 16, 72]], 0, ["+", "ns", "nsz"]],
+                            ["$x45", "blk", 24, 0],
+                            ["$x11", ["!=", "hd", 0], ["$x45", "act", 248, 0], ["call-void", "rt_acr_cblk_free", "blk"]]
                         ],
                         [
                             "let",
                             [["pol", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_nursery_max"]], 0]]],
-                            [
-                                "store",
-                                "i64",
-                                ["i64->ptr", ["+", "ntc", 122992]],
-                                0,
-                                ["if", ["<", "pol", 0], ["-", 0, "pol"], "pol"]
-                            ]
+                            ["$x45", ["+", "ntc", 122992], 0, ["if", ["<", "pol", 0], ["-", 0, "pol"], "pol"]]
                         ],
-                        ["store", "i64", ["i64->ptr", ["+", "ntc", 123000]], 0, 0],
+                        ["$x45", ["+", "ntc", 123000], 0, 0],
                         ["$x3", ["i64->ptr", "act"], 24, "srsp", 40, "stk"],
-                        ["store-rel", "i64", ["i64->ptr", "act"], 32, "ntc"],
+                        ["$x48", "act", 32, "ntc"],
                         ["ret", 1]
                     ]
                 ]
@@ -3022,12 +2975,12 @@ private func xaAcrRtCoreSpawnArgs() -> Any? {
                                                         "progn",
                                                         ["set!", "p", "nm"],
                                                         ["impl", ["acr-lib", ["call-void", "rt_acr_lib_track", "nm", 1048576]]],
-                                                        ["store", "i64", ["i64->ptr", ["sym-addr", "acr_sarg_end"]], 0, ["+", "nm", 1048576]]
+                                                        ["$x45", ["sym-addr", "acr_sarg_end"], 0, ["+", "nm", 1048576]]
                                                     ]
                                                 ]
                                             ]
                                         ],
-                                        ["store", "i64", ["i64->ptr", ["sym-addr", "acr_sarg_ptr"]], 0, ["+", "p", 256]],
+                                        ["$x45", ["sym-addr", "acr_sarg_ptr"], 0, ["+", "p", 256]],
                                         ["set!", "c", "p"]
                                     ]
                                 ],
@@ -3069,8 +3022,8 @@ private func xaAcrRtCoreSpawnArgs() -> Any? {
                     ["ret"]
                 ],
                 ["call-void", "rt_spin_lock", "lk"],
-                ["store", "i64", ["i64->ptr", "m"], 0, ["load", "i64", ["i64->ptr", "fp"], 0]],
-                ["store", "i64", ["i64->ptr", "fp"], 0, "m"],
+                ["$x45", "m", 0, ["load", "i64", ["i64->ptr", "fp"], 0]],
+                ["$x45", "fp", 0, "m"],
                 ["call-void", "rt_spin_unlock", "lk"]
             ]
         ]
@@ -3127,7 +3080,7 @@ private func xaAcrRtCoreDescriptors() -> Any? {
                     "b",
                     [
                         "progn",
-                        ["store", "i64", ["i64->ptr", "gbatch"], 0, ["$x6", ["+", "b", "blink"], 0]],
+                        ["$x45", "gbatch", 0, ["$x6", ["+", "b", "blink"], 0]],
                         [
                             "if",
                             ["==", "gbatch", ["sym-addr", "acr_slab_batches"]],
@@ -3153,18 +3106,12 @@ private func xaAcrRtCoreDescriptors() -> Any? {
             "->",
             nil,
             ["attrs", "noguard"],
-            [
-                "store",
-                "i64",
-                ["i64->ptr", ["+", "node", "link"]],
-                0,
-                ["load", "i64", ["i64->ptr", "slot"], 0]
-            ],
-            ["store", "i64", ["i64->ptr", "slot"], 0, "node"],
+            ["$x45", ["+", "node", "link"], 0, ["load", "i64", ["i64->ptr", "slot"], 0]],
+            ["$x45", "slot", 0, "node"],
             [
                 "$x9",
                 ["c", ["+", ["load", "i64", ["i64->ptr", "slot"], 8], 1]],
-                ["$x11", ["<", "c", 64], ["store", "i64", ["i64->ptr", "slot"], 8, "c"], ["ret"]],
+                ["$x11", ["<", "c", 64], ["$x45", "slot", 8, "c"], ["ret"]],
                 [
                     "$x9",
                     ["last", "node", "i", 1],
@@ -3175,10 +3122,10 @@ private func xaAcrRtCoreDescriptors() -> Any? {
                         ["set!", "i", ["+", "i", 1]]
                     ],
                     ["$x3", ["i64->ptr", "slot"], 0, ["$x6", ["+", "last", "link"], 0], 8, 32],
-                    ["store", "i64", ["i64->ptr", ["+", "last", "link"]], 0, 0],
+                    ["$x45", ["+", "last", "link"], 0, 0],
                     ["call-void", "rt_acr_pool_lock", "glock"],
-                    ["store", "i64", ["i64->ptr", ["+", "node", "blink"]], 0, ["$x6", "gbatch", 0]],
-                    ["store", "i64", ["i64->ptr", "gbatch"], 0, "node"],
+                    ["$x45", ["+", "node", "blink"], 0, ["$x6", "gbatch", 0]],
+                    ["$x45", "gbatch", 0, "node"],
                     [
                         "if",
                         ["==", "gbatch", ["sym-addr", "acr_slab_batches"]],
@@ -3223,12 +3170,7 @@ private func xaAcrRtCoreDescriptors() -> Any? {
                         [
                             "$x12",
                             "mp",
-                            [
-                                "progn",
-                                ["call-void", "rt_acr_clear_desc", "mp"],
-                                ["store-rel", "i64", ["i64->ptr", "mp"], 208, 1],
-                                ["ret", "mp"]
-                            ]
+                            ["progn", ["call-void", "rt_acr_clear_desc", "mp"], ["$x48", "mp", 208, 1], ["ret", "mp"]]
                         ]
                     ]
                 ],
@@ -3243,7 +3185,7 @@ private func xaAcrRtCoreDescriptors() -> Any? {
                             "progn",
                             ["call-void", "rt_spin_unlock", "lk"],
                             ["call-void", "rt_acr_clear_desc", "free"],
-                            ["store-rel", "i64", ["i64->ptr", "free"], 208, 1],
+                            ["$x48", "free", 208, 1],
                             ["ret", "free"]
                         ]
                     ]
@@ -3284,12 +3226,12 @@ private func xaAcrRtCoreDescriptors() -> Any? {
                                     "progn",
                                     ["$x10", "p", "m", "e", ["+", "m", 1048576]],
                                     ["impl", ["acr-lib", ["call-void", "rt_acr_lib_track", "m", 1048576]]],
-                                    ["store", "i64", ["i64->ptr", "pe"], 0, "e"]
+                                    ["$x45", "pe", 0, "e"]
                                 ]
                             ]
                         ]
                     ],
-                    ["store", "i64", ["i64->ptr", "pp"], 0, ["+", "p", "want"]],
+                    ["$x45", "pp", 0, ["+", "p", "want"]],
                     ["call-void", "rt_spin_unlock", "lk"],
                     ["if", ["!=", "drop_m", 0], ["sys-void", "munmap", "drop_m", 1048576]],
                     [
@@ -3304,14 +3246,14 @@ private func xaAcrRtCoreDescriptors() -> Any? {
                                 [
                                     "$x9",
                                     ["d", ["+", "p", ["*", "i", 256]]],
-                                    ["store", "i64", ["i64->ptr", "d"], 160, ["if", ["<", "i", 31], ["+", "d", 256], 0]]
+                                    ["$x45", "d", 160, ["if", ["<", "i", 31], ["+", "d", 256], 0]]
                                 ],
                                 ["set!", "i", ["+", "i", 1]]
                             ],
                             ["$x3", ["i64->ptr", "slot"], 0, ["+", "p", 256], 8, 31]
                         ]
                     ],
-                    ["store-rel", "i64", ["i64->ptr", "p"], 208, 1],
+                    ["$x48", "p", 208, 1],
                     ["ret", "p"]
                 ]
             ]
@@ -3351,8 +3293,8 @@ private func xaAcrRtCoreDescriptors() -> Any? {
                     ["ret"]
                 ],
                 ["call-void", "rt_spin_lock", "lk"],
-                ["store", "i64", ["i64->ptr", "act"], 160, ["load", "i64", ["i64->ptr", "fp"], 0]],
-                ["store", "i64", ["i64->ptr", "fp"], 0, "act"],
+                ["$x45", "act", 160, ["load", "i64", ["i64->ptr", "fp"], 0]],
+                ["$x45", "fp", 0, "act"],
                 ["call-void", "rt_spin_unlock", "lk"]
             ]
         ]
@@ -3385,7 +3327,7 @@ private func xaAcrRtCoreActorTable() -> Any? {
                             ["or", ["<=", "m", 0], ["u>", "m", -4096]],
                             ["progn", ["call-void", "rt_spin_unlock", "lk"], ["call-void", "rt_gc_oom"], ["ret", 0]]
                         ],
-                        ["store-rel", "i64", ["i64->ptr", "tp"], 0, "m"],
+                        ["$x48", "tp", 0, "m"],
                         ["call-void", "rt_spin_unlock", "lk"],
                         ["ret", "m"]
                     ]
@@ -3418,9 +3360,9 @@ private func xaAcrRtCoreActorTable() -> Any? {
                         ["!=", ["xchg", "i64", ["i64->ptr", "lk"], 0, 1], 0],
                         ["call-void", "rt_spin_lock", "lk"]
                     ],
-                    ["store", "i64", ["i64->ptr", "act"], 160, ["loadx", "i64", ["i64->ptr", "tbl"], "bkt", 8, 0]],
-                    ["store-rel", "i64", ["i64->ptr", ["+", "tbl", ["shl", "bkt", 3]]], 0, "act"],
-                    ["store-rel", "i64", ["i64->ptr", "lk"], 0, 0]
+                    ["$x45", "act", 160, ["loadx", "i64", ["i64->ptr", "tbl"], "bkt", 8, 0]],
+                    ["$x48", ["+", "tbl", ["shl", "bkt", 3]], 0, "act"],
+                    ["$x48", "lk", 0, 0]
                 ]
             ]
         ],
@@ -3676,15 +3618,15 @@ private func xaAcrRtCoreActorTableUnlink() -> Any? {
                                     [
                                         "$x9",
                                         ["sq", ["$x6", "lk", 8]],
-                                        ["store-rel", "i64", ["i64->ptr", "lk"], 8, ["+", "sq", 1]],
+                                        ["$x48", "lk", 8, ["+", "sq", 1]],
                                         [
                                             "if",
                                             ["==", "prev", 0],
-                                            ["store-rel", "i64", ["i64->ptr", ["+", "tbl", ["shl", "bkt", 3]]], 0, "nxt"],
-                                            ["store-rel", "i64", ["i64->ptr", "prev"], 160, "nxt"]
+                                            ["$x48", ["+", "tbl", ["shl", "bkt", 3]], 0, "nxt"],
+                                            ["$x48", "prev", 160, "nxt"]
                                         ],
-                                        ["store-rel", "i64", ["i64->ptr", "act"], 160, 0],
-                                        ["store-rel", "i64", ["i64->ptr", "lk"], 8, ["+", "sq", 2]],
+                                        ["$x48", "act", 160, 0],
+                                        ["$x48", "lk", 8, ["+", "sq", 2]],
                                         ["break"]
                                     ]
                                 ],
@@ -3692,7 +3634,7 @@ private func xaAcrRtCoreActorTableUnlink() -> Any? {
                             ]
                         ]
                     ],
-                    ["store-rel", "i64", ["i64->ptr", "lk"], 0, 0]
+                    ["$x48", "lk", 0, 0]
                 ]
             ]
         ]
@@ -3721,7 +3663,7 @@ private func xaAcrRtCoreTimerHeap() -> Any? {
                         "if",
                         ["==", "tl", 0],
                         ["progn", ["$x3", "wp", 8, "act", 16, "act"]],
-                        ["progn", ["store", "i64", ["i64->ptr", "tl"], 56, "act"], ["store", "i64", "wp", 16, "act"]]
+                        ["progn", ["$x45", "tl", 56, "act"], ["store", "i64", "wp", 16, "act"]]
                     ]
                 ]
             ]
@@ -3748,14 +3690,14 @@ private func xaAcrRtCoreTimerHeap() -> Any? {
                             ["pact", ["loadx", "i64", "hp", ["shl", "p", 1], 8, 24]],
                             ["storex", "i64", "hp", ["shl", "j", 1], 8, 16, "pdl"],
                             ["storex", "i64", "hp", ["shl", "j", 1], 8, 24, "pact"],
-                            ["store", "i64", ["i64->ptr", "pact"], 136, "j"]
+                            ["$x45", "pact", 136, "j"]
                         ],
                         ["set!", "j", "p"]
                     ]
                 ],
                 ["storex", "i64", "hp", ["shl", "j", 1], 8, 16, "dl"],
                 ["storex", "i64", "hp", ["shl", "j", 1], 8, 24, "act"],
-                ["store", "i64", ["i64->ptr", "act"], 136, "j"]
+                ["$x45", "act", 136, "j"]
             ]
         ],
         [
@@ -3796,7 +3738,7 @@ private func xaAcrRtCoreTimerHeap() -> Any? {
                                 ["cact", ["loadx", "i64", "hp", ["shl", "c", 1], 8, 24]],
                                 ["storex", "i64", "hp", ["shl", "j", 1], 8, 16, "cdl"],
                                 ["storex", "i64", "hp", ["shl", "j", 1], 8, 24, "cact"],
-                                ["store", "i64", ["i64->ptr", "cact"], 136, "j"]
+                                ["$x45", "cact", 136, "j"]
                             ],
                             ["set!", "j", "c"]
                         ]
@@ -3804,7 +3746,7 @@ private func xaAcrRtCoreTimerHeap() -> Any? {
                 ],
                 ["storex", "i64", "hp", ["shl", "j", 1], 8, 16, "dl"],
                 ["storex", "i64", "hp", ["shl", "j", 1], 8, 24, "act"],
-                ["store", "i64", ["i64->ptr", "act"], 136, "j"]
+                ["$x45", "act", 136, "j"]
             ]
         ],
         [
@@ -3882,17 +3824,17 @@ private func xaAcrRtCoreTimerHeap() -> Any? {
                             ],
                             ["sys-void", "munmap", "h", "obytes"]
                         ],
-                        ["store", "i64", ["i64->ptr", "m"], 8, ["-", ["shr", "nbytes", 4], 1]],
-                        ["store", "i64", ["i64->ptr", "w"], 24, "m"],
+                        ["$x45", "m", 8, ["-", ["shr", "nbytes", 4], 1]],
+                        ["$x45", "w", 24, "m"],
                         ["set!", "h", "m"]
                     ]
                 ],
                 ["xadd", "i64", ["i64->ptr", "act"], 208, 1],
-                ["store", "i64", ["i64->ptr", "act"], 144, 1],
+                ["$x45", "act", 144, 1],
                 [
                     "$x9",
                     ["n", ["load", "i64", ["i64->ptr", "h"], 0]],
-                    ["store", "i64", ["i64->ptr", "h"], 0, ["+", "n", 1]],
+                    ["$x45", "h", 0, ["+", "n", 1]],
                     ["call-void", "rt_acr_theap_up", "h", "n", "dl", "act"]
                 ],
                 ["ret", 1]
@@ -3966,7 +3908,7 @@ private func xaAcrRtCoreRunqueuePop() -> Any? {
             [
                 "$x9",
                 ["l", ["-", ["load", "i64", ["i64->ptr", "w"], 152], "n"]],
-                ["store", "i64", ["i64->ptr", "w"], 152, "l"],
+                ["$x45", "w", 152, "l"],
                 [
                     "$x13",
                     "l",
@@ -4066,12 +4008,7 @@ private func xaAcrRtCoreRunqueuePop() -> Any? {
                             [
                                 "$x9",
                                 ["nxt", ["$x6", "cur", 56]],
-                                [
-                                    "if",
-                                    ["==", "prev", 0],
-                                    ["store", "i64", "wp", 8, "nxt"],
-                                    ["store", "i64", ["i64->ptr", "prev"], 56, "nxt"]
-                                ],
+                                ["if", ["==", "prev", 0], ["store", "i64", "wp", 8, "nxt"], ["$x45", "prev", 56, "nxt"]],
                                 ["store", "i64", "wp", 152, ["-", ["load", "i64", "wp", 152], 1]],
                                 [
                                     "$x13",
@@ -4707,7 +4644,7 @@ private func xaAcrRtCoreIoWake() -> Any? {
                                     0
                                 ]
                             ],
-                            ["store-rel", "i64", ["i64->ptr", "sh"], 0, 0],
+                            ["$x48", "sh", 0, 0],
                             ["ret", "act"]
                         ]
                     ]
@@ -4740,7 +4677,7 @@ private func xaAcrRtCoreIoWake() -> Any? {
                         [
                             "$x11",
                             [">=", "evfd", 0],
-                            ["store", "i64", ["i64->ptr", "one"], 0, 1],
+                            ["$x45", "one", 0, 1],
                             [
                                 "$x9",
                                 ["rc", ["sys", "write", "evfd", "one", 8]],
@@ -4785,7 +4722,7 @@ private func xaAcrRtCoreIoWake() -> Any? {
                 ["call-void", "rt_spin_unlock", "w"],
                 ["ret", 0]
             ],
-            ["store-rel", "i64", ["i64->ptr", "waiter"], 56, 1],
+            ["$x48", "waiter", 56, 1],
             ["$x3", ["i64->ptr", "act"], 128, 1, 16, ["$x12", "take", 1, 0]],
             ["$x13", "take", ["call-void", "rt_acr_runq_push_locked", "w", "act"]],
             ["call-void", "rt_spin_unlock", "w"],
@@ -4834,11 +4771,7 @@ private func xaAcrRtCoreIoWakeBatch() -> Any? {
                     [
                         "if",
                         ["and", ["!=", "act", 0], ["==", "act", "self_act"]],
-                        [
-                            "progn",
-                            ["store-rel", "i64", ["i64->ptr", "act"], 216, 1],
-                            ["store-rel", "i64", ["i64->ptr", "cur"], 56, 1]
-                        ],
+                        ["progn", ["$x48", "act", 216, 1], ["$x48", "cur", 56, 1]],
                         [
                             "if",
                             [
@@ -4850,7 +4783,7 @@ private func xaAcrRtCoreIoWakeBatch() -> Any? {
                             [
                                 "$x9",
                                 ["take", ["if", ["and", ["==", "first_act", 0], ["!=", "take_first", 0]], 1, 0]],
-                                ["store-rel", "i64", ["i64->ptr", "cur"], 56, 1],
+                                ["$x48", "cur", 56, 1],
                                 ["$x3", ["i64->ptr", "act"], 128, 1, 16, "take"],
                                 [
                                     "$x12",
@@ -4858,8 +4791,8 @@ private func xaAcrRtCoreIoWakeBatch() -> Any? {
                                     ["set!", "first_act", "act"],
                                     [
                                         "progn",
-                                        ["store", "i64", ["i64->ptr", "act"], 56, 0],
-                                        ["$x13", "bt", ["set!", "bh", "act"], ["store", "i64", ["i64->ptr", "bt"], 56, "act"]],
+                                        ["$x45", "act", 56, 0],
+                                        ["$x13", "bt", ["set!", "bh", "act"], ["$x45", "bt", 56, "act"]],
                                         ["set!", "bt", "act"],
                                         ["$x23", "bc", 1]
                                     ]
@@ -4867,13 +4800,8 @@ private func xaAcrRtCoreIoWakeBatch() -> Any? {
                             ],
                             [
                                 "progn",
-                                ["store", "i64", ["i64->ptr", "cur"], 0, 0],
-                                [
-                                    "$x13",
-                                    "rest_tail",
-                                    ["set!", "rest_head", "cur"],
-                                    ["store", "i64", ["i64->ptr", "rest_tail"], 0, "cur"]
-                                ],
+                                ["$x45", "cur", 0, 0],
+                                ["$x13", "rest_tail", ["set!", "rest_head", "cur"], ["$x45", "rest_tail", 0, "cur"]],
                                 ["set!", "rest_tail", "cur"]
                             ]
                         ]
@@ -4888,18 +4816,13 @@ private func xaAcrRtCoreIoWakeBatch() -> Any? {
                     "let",
                     [["wp", "ptr", ["i64->ptr", "w"]], ["tl", "i64", ["load", "i64", ["i64->ptr", "w"], 16]]],
                     ["store", "i64", "wp", 152, ["+", ["load", "i64", "wp", 152], "bc"]],
-                    [
-                        "if",
-                        ["==", "tl", 0],
-                        ["store", "i64", "wp", 8, "bh"],
-                        ["store", "i64", ["i64->ptr", "tl"], 56, "bh"]
-                    ],
+                    ["if", ["==", "tl", 0], ["store", "i64", "wp", 8, "bh"], ["$x45", "tl", 56, "bh"]],
                     ["store", "i64", "wp", 16, "bt"],
                     ["set!", "pushed_w", 1]
                 ]
             ]
         ],
-        ["store-rel", "i64", ["i64->ptr", "w"], 0, 0],
+        ["$x48", "w", 0, 0],
         ["set!", "cur", "rest_head"],
         [
             "while",
@@ -4942,8 +4865,8 @@ private func xaAcrRtCoreIoWakeBatch() -> Any? {
                     ]
                 ],
                 ["if", ["!=", "act", 0], ["xadd", "i64", ["i64->ptr", "act"], 208, 1]],
-                ["store", "i64", ["i64->ptr", "cur"], 0, 0],
-                ["store-rel", "i64", ["i64->ptr", "cur"], 56, 1],
+                ["$x45", "cur", 0, 0],
+                ["$x48", "cur", 56, 1],
                 [
                     "$x12",
                     "act",
@@ -4951,7 +4874,7 @@ private func xaAcrRtCoreIoWakeBatch() -> Any? {
                         "let",
                         [["mlk", "i64", ["+", "act", 64]]],
                         ["call-void", "rt_spin_lock", "mlk"],
-                        ["store-rel", "i64", ["i64->ptr", "act"], 216, 1],
+                        ["$x48", "act", 216, 1],
                         [
                             "let",
                             [["widx", "i64", ["load-acq", "i64", ["i64->ptr", "act"], 8]]],
@@ -4982,22 +4905,22 @@ private func xaAcrRtCoreIoWakeBatch() -> Any? {
                                                     [
                                                         "$x11",
                                                         ["==", ["load", "i64", ["i64->ptr", "act"], 16], 5],
-                                                        ["store", "i64", ["i64->ptr", "act"], 128, 0],
+                                                        ["$x45", "act", 128, 0],
                                                         [
                                                             "$x11",
                                                             ["and", ["!=", "ow", "w"], ["==", ["load", "i64", ["i64->ptr", "act"], 144], 0]],
-                                                            ["store-rel", "i64", ["i64->ptr", "act"], 8, "wid"],
-                                                            ["store", "i64", ["i64->ptr", "ow"], 56, ["-", ["$x6", "ow", 56], 1]],
+                                                            ["$x48", "act", 8, "wid"],
+                                                            ["$x45", "ow", 56, ["-", ["$x6", "ow", 56], 1]],
                                                             ["call-void", "rt_spin_unlock", "ow"],
                                                             ["set!", "ow", "w"],
                                                             ["call-void", "rt_spin_lock", "ow"],
-                                                            ["store", "i64", ["i64->ptr", "w"], 56, ["+", ["load", "i64", ["i64->ptr", "w"], 56], 1]]
+                                                            ["$x45", "w", 56, ["+", ["load", "i64", ["i64->ptr", "w"], 56], 1]]
                                                         ],
                                                         [
                                                             "if",
                                                             ["and", ["==", "ow", "w"], ["!=", "take_first", 0], ["==", "first_act", 0]],
-                                                            ["progn", ["store", "i64", ["i64->ptr", "act"], 16, 1], ["$x10", "first_act", "act", "taken", 1]],
-                                                            ["progn", ["store", "i64", ["i64->ptr", "act"], 16, 0], ["call-void", "rt_acr_runq_push_locked", "ow", "act"], ["if", ["==", "ow", "w"], ["set!", "pushed_w", 1], ["progn", ["$x10", "wake_peer", 1, "need_wake", ["call", "rt_acr_claim_worker_wake_ex", "ow"]], ["$x15", ["and", ["!=", "need_wake", 0], ["==", ["$x6", "ow", 8], ["$x6", "ow", 16]]], "wake_peer", 0]]]]
+                                                            ["progn", ["$x45", "act", 16, 1], ["$x10", "first_act", "act", "taken", 1]],
+                                                            ["progn", ["$x45", "act", 16, 0], ["call-void", "rt_acr_runq_push_locked", "ow", "act"], ["if", ["==", "ow", "w"], ["set!", "pushed_w", 1], ["progn", ["$x10", "wake_peer", 1, "need_wake", ["call", "rt_acr_claim_worker_wake_ex", "ow"]], ["$x15", ["and", ["!=", "need_wake", 0], ["==", ["$x6", "ow", 8], ["$x6", "ow", 16]]], "wake_peer", 0]]]]
                                                         ]
                                                     ],
                                                     ["call-void", "rt_spin_unlock", "ow"],
@@ -5358,7 +5281,7 @@ private func xaAcrRtCoreCapCopy() -> Any? {
                                 [
                                     "if",
                                     ["and", ["!=", "pend", 0], ["!=", "pend", 1], ["!=", "pend", 2]],
-                                    ["store-rel", "i64", ["i64->ptr", ["+", "pend", 64]], 0, 1]
+                                    ["$x48", ["+", "pend", 64], 0, 1]
                                 ]
                             ]
                         ],
@@ -5404,16 +5327,16 @@ private func xaAcrRtCoreCapCopy() -> Any? {
                                 [
                                     "if",
                                     ["and", ["!=", "pend", 0], ["!=", "pend", 1], ["!=", "pend", 2]],
-                                    ["store-rel", "i64", ["i64->ptr", ["+", "pend", 64]], 0, 1]
+                                    ["$x48", ["+", "pend", 64], 0, 1]
                                 ]
                             ]
                         ],
                         [
                             "$x9",
                             ["nv", ["or", "dst", "tg"]],
-                            ["store", "i64", ["i64->ptr", "bump_slot"], 0, ["+", "dst", "totb"]],
+                            ["$x45", "bump_slot", 0, ["+", "dst", "totb"]],
                             ["$x3", ["i64->ptr", ["+", "tab", ["shl", "idx", 4]]], 0, "obj", 8, "nv"],
-                            ["store", "i64", ["i64->ptr", "cnt_slot"], 0, ["+", "cnt", 1]],
+                            ["$x45", "cnt_slot", 0, ["+", "cnt", 1]],
                             ["memcpy", ["i64->ptr", "dst"], ["i64->ptr", "obj"], "totb"],
                             [
                                 "if",
@@ -5439,196 +5362,199 @@ private func xaAcrRtCoreCapCopy() -> Any? {
                 ]
             ]
         ]
-    ], ["routine", "rt_acr_copy_capture", [["clo", "val"], ["dst_tc", "i64"]], "->", ["val", "i64", "i64", "i64"], ["attrs", "noguard"], [
-        "let*",
+    ], [
+        "routine",
+        "rt_acr_copy_capture",
+        [["clo", "val"], ["dst_tc", "i64"]],
+        "->",
+        ["val", "i64", "i64", "i64"],
+        ["attrs", "noguard"],
         [
+            "let*",
             [
-                "$x2",
-                "cw",
-                ["val->i64", "clo"],
-                "cobj",
-                ["-", "cw", 4],
-                "ns",
-                ["tc-load", "nursery-start"],
-                "hp",
-                ["hp-get"],
-                "os",
-                ["tc-load", "old-start"],
-                "ob",
-                ["tc-load", "old-bump"]
+                [
+                    "$x2",
+                    "cw",
+                    ["val->i64", "clo"],
+                    "cobj",
+                    ["-", "cw", 4],
+                    "ns",
+                    ["tc-load", "nursery-start"],
+                    "hp",
+                    ["hp-get"],
+                    "os",
+                    ["tc-load", "old-start"],
+                    "ob",
+                    ["tc-load", "old-bump"]
+                ],
+                ["in_n", "b1", ["and", ["!=", "ns", 0], ["u>=", "cobj", "ns"], ["u<", "cobj", "hp"]]],
+                ["in_o", "b1", ["and", ["!=", "os", 0], ["u>=", "cobj", "os"], ["u<", "cobj", "ob"]]]
             ],
-            ["in_n", "b1", ["and", ["!=", "ns", 0], ["u>=", "cobj", "ns"], ["u<", "cobj", "hp"]]],
-            ["in_o", "b1", ["and", ["!=", "os", 0], ["u>=", "cobj", "os"], ["u<", "cobj", "ob"]]]
-        ],
-        ["if", ["not", ["or", "in_n", "in_o"]], ["ret", "clo", 0, 0, 0]],
-        [
-            "$x8",
-            ["pgz", ["call", "rt_acr_cap_pgz"], "blk", ["call", "rt_acr_cap_alloc"]],
-            ["$x16", ["==", "blk", 0], "rt_w2p_copy_capture", "clo", "dst_tc"],
+            ["if", ["not", ["or", "in_n", "in_o"]], ["ret", "clo", 0, 0, 0]],
             [
                 "$x8",
+                ["pgz", ["call", "rt_acr_cap_pgz"], "blk", ["call", "rt_acr_cap_alloc"]],
+                ["$x16", ["==", "blk", 0], "rt_w2p_copy_capture", "clo", "dst_tc"],
                 [
-                    "tab",
-                    ["ptr->i64", ["alloca", 1024]],
-                    "cnt_slot",
-                    ["ptr->i64", ["alloca", 8]],
-                    "bump_slot",
-                    ["ptr->i64", ["alloca", 8]],
-                    "end_lim",
-                    ["+", "blk", "pgz"],
-                    "zi",
-                    0
-                ],
-                [
-                    "while",
-                    ["<", "zi", 1024],
-                    ["store", "i64", ["i64->ptr", ["+", "tab", "zi"]], 0, 0],
-                    ["$x23", "zi", 16]
-                ],
-                ["store", "i64", ["i64->ptr", "cnt_slot"], 0, 0],
-                ["store", "i64", ["i64->ptr", "bump_slot"], 0, "blk"],
-                [
-                    "$x9",
+                    "$x8",
                     [
-                        "ncw",
-                        [
-                            "call",
-                            "rt_acr_cap_copy_one_small",
-                            "cw",
-                            "ns",
-                            "hp",
-                            "os",
-                            "ob",
-                            "tab",
-                            "cnt_slot",
-                            "bump_slot",
-                            "end_lim",
-                            "dst_tc"
-                        ],
-                        "ovf",
+                        "tab",
+                        ["ptr->i64", ["alloca", 1024]],
+                        "cnt_slot",
+                        ["ptr->i64", ["alloca", 8]],
+                        "bump_slot",
+                        ["ptr->i64", ["alloca", 8]],
+                        "end_lim",
+                        ["+", "blk", "pgz"],
+                        "zi",
                         0
                     ],
-                    [
-                        "$x11",
-                        ["or", ["==", "ncw", -1], ["==", "ncw", -3]],
-                        ["call-void", "rt_acr_cap_release", "blk", "pgz"],
-                        ["ret", [nil], "ncw", 0, 0]
-                    ],
-                    ["$x15", ["==", "ncw", -2], "ovf", 1],
+                    ["while", ["<", "zi", 1024], ["$x45", ["+", "tab", "zi"], 0, 0], ["$x23", "zi", 16]],
+                    ["$x45", "cnt_slot", 0, 0],
+                    ["$x45", "bump_slot", 0, "blk"],
                     [
                         "$x9",
-                        ["scan", "blk"],
                         [
-                            "while",
-                            ["and", ["==", "ovf", 0], ["u<", "scan", ["load", "i64", ["i64->ptr", "bump_slot"], 0]]],
+                            "ncw",
                             [
-                                "$x8",
+                                "call",
+                                "rt_acr_cap_copy_one_small",
+                                "cw",
+                                "ns",
+                                "hp",
+                                "os",
+                                "ob",
+                                "tab",
+                                "cnt_slot",
+                                "bump_slot",
+                                "end_lim",
+                                "dst_tc"
+                            ],
+                            "ovf",
+                            0
+                        ],
+                        [
+                            "$x11",
+                            ["or", ["==", "ncw", -1], ["==", "ncw", -3]],
+                            ["call-void", "rt_acr_cap_release", "blk", "pgz"],
+                            ["ret", [nil], "ncw", 0, 0]
+                        ],
+                        ["$x15", ["==", "ncw", -2], "ovf", 1],
+                        [
+                            "$x9",
+                            ["scan", "blk"],
+                            [
+                                "while",
+                                ["and", ["==", "ovf", 0], ["u<", "scan", ["load", "i64", ["i64->ptr", "bump_slot"], 0]]],
                                 [
-                                    "hdr",
-                                    ["load", "i64", ["i64->ptr", "scan"], 0],
-                                    "sub",
-                                    ["and", "hdr", 248],
-                                    "totb",
-                                    ["shr", "hdr", 8],
-                                    "sbeg",
-                                    0,
-                                    "send",
-                                    0
-                                ],
-                                [
-                                    "if",
-                                    ["==", "sub", 8],
-                                    ["progn", ["set!", "sbeg", ["+", "scan", 8]], ["set!", "send", ["+", "scan", 24]]],
+                                    "$x8",
+                                    [
+                                        "hdr",
+                                        ["load", "i64", ["i64->ptr", "scan"], 0],
+                                        "sub",
+                                        ["and", "hdr", 248],
+                                        "totb",
+                                        ["shr", "hdr", 8],
+                                        "sbeg",
+                                        0,
+                                        "send",
+                                        0
+                                    ],
                                     [
                                         "if",
-                                        [
-                                            "or",
-                                            ["==", "sub", 24],
-                                            ["==", "sub", 64],
-                                            ["==", "sub", 120],
-                                            ["==", "sub", 152],
-                                            ["==", "sub", 176],
-                                            ["==", "sub", 200]
-                                        ],
-                                        ["progn", ["set!", "sbeg", ["+", "scan", 8]], ["set!", "send", ["+", "scan", 16]]],
+                                        ["==", "sub", 8],
+                                        ["progn", ["set!", "sbeg", ["+", "scan", 8]], ["set!", "send", ["+", "scan", 24]]],
                                         [
                                             "if",
-                                            ["==", "sub", 168],
-                                            ["progn", ["set!", "sbeg", ["+", "scan", 16]], ["set!", "send", ["+", "scan", 24]]],
+                                            [
+                                                "or",
+                                                ["==", "sub", 24],
+                                                ["==", "sub", 64],
+                                                ["==", "sub", 120],
+                                                ["==", "sub", 152],
+                                                ["==", "sub", 176],
+                                                ["==", "sub", 200]
+                                            ],
+                                            ["progn", ["set!", "sbeg", ["+", "scan", 8]], ["set!", "send", ["+", "scan", 16]]],
                                             [
                                                 "if",
-                                                ["==", "sub", 32],
-                                                ["progn", ["set!", "sbeg", ["+", "scan", 32]], ["set!", "send", ["+", "scan", "totb"]]],
+                                                ["==", "sub", 168],
+                                                ["progn", ["set!", "sbeg", ["+", "scan", 16]], ["set!", "send", ["+", "scan", 24]]],
                                                 [
                                                     "if",
-                                                    ["or", ["==", "sub", 104], ["==", "sub", 232]],
-                                                    ["progn", ["set!", "sbeg", ["+", "scan", 16]], ["set!", "send", ["+", "scan", "totb"]]]
+                                                    ["==", "sub", 32],
+                                                    ["progn", ["set!", "sbeg", ["+", "scan", 32]], ["set!", "send", ["+", "scan", "totb"]]],
+                                                    [
+                                                        "if",
+                                                        ["or", ["==", "sub", 104], ["==", "sub", 232]],
+                                                        ["progn", ["set!", "sbeg", ["+", "scan", 16]], ["set!", "send", ["+", "scan", "totb"]]]
+                                                    ]
                                                 ]
                                             ]
                                         ]
-                                    ]
-                                ],
-                                [
-                                    "let",
-                                    [["p", "i64", "sbeg"]],
+                                    ],
                                     [
-                                        "while",
-                                        ["u<", "p", "send"],
+                                        "let",
+                                        [["p", "i64", "sbeg"]],
                                         [
-                                            "$x8",
+                                            "while",
+                                            ["u<", "p", "send"],
                                             [
-                                                "ov",
-                                                ["load", "i64", ["i64->ptr", "p"], 0],
-                                                "nv",
+                                                "$x8",
                                                 [
-                                                    "call",
-                                                    "rt_acr_cap_copy_one_small",
                                                     "ov",
-                                                    "ns",
-                                                    "hp",
-                                                    "os",
-                                                    "ob",
-                                                    "tab",
-                                                    "cnt_slot",
-                                                    "bump_slot",
-                                                    "end_lim",
-                                                    "dst_tc"
-                                                ]
+                                                    ["load", "i64", ["i64->ptr", "p"], 0],
+                                                    "nv",
+                                                    [
+                                                        "call",
+                                                        "rt_acr_cap_copy_one_small",
+                                                        "ov",
+                                                        "ns",
+                                                        "hp",
+                                                        "os",
+                                                        "ob",
+                                                        "tab",
+                                                        "cnt_slot",
+                                                        "bump_slot",
+                                                        "end_lim",
+                                                        "dst_tc"
+                                                    ]
+                                                ],
+                                                [
+                                                    "$x11",
+                                                    ["or", ["==", "nv", -1], ["==", "nv", -3]],
+                                                    ["call-void", "rt_acr_cap_release", "blk", "pgz"],
+                                                    ["ret", [nil], "nv", 0, 0]
+                                                ],
+                                                ["$x11", ["==", "nv", -2], ["set!", "ovf", 1], ["break"]],
+                                                ["$x45", "p", 0, "nv"]
                                             ],
-                                            [
-                                                "$x11",
-                                                ["or", ["==", "nv", -1], ["==", "nv", -3]],
-                                                ["call-void", "rt_acr_cap_release", "blk", "pgz"],
-                                                ["ret", [nil], "nv", 0, 0]
-                                            ],
-                                            ["$x11", ["==", "nv", -2], ["set!", "ovf", 1], ["break"]],
-                                            ["store", "i64", ["i64->ptr", "p"], 0, "nv"]
-                                        ],
-                                        ["set!", "p", ["+", "p", 8]]
-                                    ]
-                                ],
-                                ["set!", "scan", ["+", "scan", "totb"]]
+                                            ["set!", "p", ["+", "p", 8]]
+                                        ]
+                                    ],
+                                    ["set!", "scan", ["+", "scan", "totb"]]
+                                ]
                             ]
-                        ]
-                    ],
-                    [
-                        "$x12",
-                        "ovf",
+                        ],
                         [
-                            "progn",
-                            ["call-void", "rt_w2p_sbin_release_all_tc", "dst_tc", 1],
-                            ["call-void", "rt_w1s_fut_weak_release_all", "dst_tc", 0],
-                            ["call-void", "rt_w2p_fut_drain_dead", "dst_tc"],
-                            ["call-void", "rt_w1s_fut_weak_unmap_tab", "dst_tc"],
-                            ["call-void", "rt_acr_cap_release", "blk", "pgz"],
-                            ["tailcall", "rt_w2p_copy_capture", "clo", "dst_tc"]
-                        ]
-                    ],
-                    ["ret", ["i64->val", "ncw"], "blk", ["load", "i64", ["i64->ptr", "bump_slot"], 0], "end_lim"]
+                            "$x12",
+                            "ovf",
+                            [
+                                "progn",
+                                ["call-void", "rt_w2p_sbin_release_all_tc", "dst_tc", 1],
+                                ["call-void", "rt_w1s_fut_weak_release_all", "dst_tc", 0],
+                                ["call-void", "rt_w2p_fut_drain_dead", "dst_tc"],
+                                ["call-void", "rt_w1s_fut_weak_unmap_tab", "dst_tc"],
+                                ["call-void", "rt_acr_cap_release", "blk", "pgz"],
+                                ["tailcall", "rt_w2p_copy_capture", "clo", "dst_tc"]
+                            ]
+                        ],
+                        ["ret", ["i64->val", "ncw"], "blk", ["load", "i64", ["i64->ptr", "bump_slot"], 0], "end_lim"]
+                    ]
                 ]
             ]
         ]
-    ]]]
+    ]]
 }
 
 /// Emit the ACR old-gen slab pool's size classes (buckets: 64K, 128K, 256K, 512K, 1M, 2M), the promotion limit of a
@@ -5788,7 +5714,7 @@ private func xaAcrRtCoreOldPool() -> Any? {
                                             8,
                                             ["-", ["load", "i64", ["i64->ptr", "mslot"], 8], 1]
                                         ],
-                                        ["store", "i64", ["i64->ptr", "hd"], 0, 0],
+                                        ["$x45", "hd", 0, 0],
                                         ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_old_pool_bytes"]], 0, ["-", 0, "sz"]],
                                         ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_old_pool_hits"]], 0, 1],
                                         ["ret", "hd"]
@@ -5823,16 +5749,16 @@ private func xaAcrRtCoreOldPool() -> Any? {
                                     [
                                         "$x11",
                                         ["!=", "hd", 0],
-                                        ["store", "i64", ["i64->ptr", "fp"], 0, ["load", "i64", ["i64->ptr", "hd"], 0]],
-                                        ["store", "i64", ["i64->ptr", "cp"], 0, ["-", ["load", "i64", ["i64->ptr", "cp"], 0], 1]],
-                                        ["store-rel", "i64", ["i64->ptr", "lk"], 0, 0],
-                                        ["store", "i64", ["i64->ptr", "hd"], 0, 0],
+                                        ["$x45", "fp", 0, ["load", "i64", ["i64->ptr", "hd"], 0]],
+                                        ["$x45", "cp", 0, ["-", ["load", "i64", ["i64->ptr", "cp"], 0], 1]],
+                                        ["$x48", "lk", 0, 0],
+                                        ["$x45", "hd", 0, 0],
                                         ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_old_pool_bytes"]], 0, ["-", 0, "sz"]],
                                         ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_old_pool_hits"]], 0, 1],
                                         ["ret", "hd"]
                                     ]
                                 ],
-                                ["store-rel", "i64", ["i64->ptr", "lk"], 0, 0]
+                                ["$x48", "lk", 0, 0]
                             ]
                         ]
                     ],
@@ -5855,7 +5781,7 @@ private func xaAcrRtCoreOldPool() -> Any? {
                         "$x8",
                         ["st", ["sym-addr", "acr_old_pool_dnz"], "v", ["load-acq", "i64", ["i64->ptr", "st"], 0]],
                         ["$x14", ["!=", "v", 0], ["if", ["==", "v", 1], 1, 0]],
-                        ["store", "i64", ["i64->ptr", "p"], 0, -1],
+                        ["$x45", "p", 0, -1],
                         [
                             "$x8",
                             [
@@ -5864,8 +5790,8 @@ private func xaAcrRtCoreOldPool() -> Any? {
                                 "ok",
                                 ["if", ["and", ["==", "rc", 0], ["==", ["load", "i64", ["i64->ptr", "p"], 0], 0]], 1, 0]
                             ],
-                            ["if", ["==", "ok", 0], ["store", "i64", ["i64->ptr", "p"], 0, 0]],
-                            ["store-rel", "i64", ["i64->ptr", "st"], 0, ["if", ["==", "ok", 0], 2, 1]],
+                            ["if", ["==", "ok", 0], ["$x45", "p", 0, 0]],
+                            ["$x48", "st", 0, ["if", ["==", "ok", 0], 2, 1]],
                             ["ret", "ok"]
                         ]
                     ]
@@ -5961,7 +5887,7 @@ private func xaAcrRtCoreOldPool() -> Any? {
                                         "$x11",
                                         ["<", "cnt", "wcap"],
                                         ["if", [">", "zlen", 0], ["memset", ["i64->ptr", "p"], ["trunc", "i8", 0], "zlen"]],
-                                        ["store", "i64", ["i64->ptr", "p"], 0, ["load", "i64", ["i64->ptr", "mslot"], 0]],
+                                        ["$x45", "p", 0, ["load", "i64", ["i64->ptr", "mslot"], 0]],
                                         ["$x3", ["i64->ptr", "mslot"], 0, "p", 8, ["+", "cnt", 1]],
                                         ["ret"]
                                     ]
@@ -5983,10 +5909,10 @@ private func xaAcrRtCoreOldPool() -> Any? {
                                     ["!=", ["xchg", "i64", ["i64->ptr", "lk"], 0, 1], 0],
                                     ["call-void", "rt_spin_lock", "lk"]
                                 ],
-                                ["store", "i64", ["i64->ptr", "p"], 0, ["load", "i64", ["i64->ptr", "fp"], 0]],
-                                ["store", "i64", ["i64->ptr", "fp"], 0, "p"],
-                                ["store", "i64", ["i64->ptr", "cp"], 0, ["+", ["load", "i64", ["i64->ptr", "cp"], 0], 1]],
-                                ["store-rel", "i64", ["i64->ptr", "lk"], 0, 0]
+                                ["$x45", "p", 0, ["load", "i64", ["i64->ptr", "fp"], 0]],
+                                ["$x45", "fp", 0, "p"],
+                                ["$x45", "cp", 0, ["+", ["load", "i64", ["i64->ptr", "cp"], 0], 1]],
+                                ["$x48", "lk", 0, 0]
                             ],
                             [
                                 "if",
