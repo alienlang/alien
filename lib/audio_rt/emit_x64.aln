@@ -489,38 +489,58 @@
                    (_ nil))))
         (or bad (any-blk-wire-out-p (cdr sts) (cdr sws))))))
 
-  ;; Bulk YMM (8-wide + scalar tail) copy for one `SKBlock` `WireIn` channel: `_adsp_io_in[ch][sstart..sstart+slen)`
-  ;; -> `slab[rn][c0..c0+slen)` (`r8d=c0`, `r9d=slen`, `r10d=sstart`).
-  (def- emit-bulk-blk-chans ((b enc/X64Buf) (p sc/Program) (rns (list str)) (ws (list sc/Wire))) -> enc/X64Buf
+  ;; Bulk YMM (8-wide + scalar tail) copy for one `SKBlock` `WireIn` channel: `_adsp_io_in[ch]` (or host `in[ch]` when
+  ;; `direct-in`) `[sstart..sstart+slen)` -> `slab[rn][c0..c0+slen)` (`r8d=c0`, `r9d=slen`, `r10d=sstart`).
+  (def- emit-bulk-blk-chans ((b enc/X64Buf) (p sc/Program) (rns (list str)) (ws (list sc/Wire)) (direct-in bool)) -> enc/X64Buf
     (if (null rns) b
       (let* ((ch (match (car ws) ((sc/WireIn c) c) (_ 0)))
              (maxf (ir/kernel-max-frames (sc/program-kernel p)))
              (src-base (fx+ (slab-off p (sc/program-io-in p)) (fx* (fx* ch maxf) 4)))
              (dst-base (slab-off p (car rns)))
-             (b0 (enc/x-alu-rr b 6 0 (enc/RCX) (enc/RCX)))
+             (b0a (if direct-in
+                    (enc/x-lea-rsib (enc/x-mov-rm b 1 (enc/RSI) (enc/R12) (fx* ch 8)) (enc/RSI) (enc/RSI) (enc/R10) 4 0)
+                    b))
+             (b0b (enc/x-mov-rr (enc/x-alu-rr b0a 6 0 (enc/RCX) (enc/RCX)) 0 (enc/RDX) (enc/R8)))
+             (b0 (if direct-in b0b (enc/x-mov-rr b0b 0 (enc/RAX) (enc/R10))))
              (lv-p (enc/buf-new-lbl b0)) (l-v (car lv-p)) (b1 (cdr lv-p))
-             (ls-p (enc/buf-new-lbl b1)) (l-s (car ls-p)) (b2 (cdr ls-p))
+             (l8-p (enc/buf-new-lbl b1)) (l-8 (car l8-p)) (b1a (cdr l8-p))
+             (ls-p (enc/buf-new-lbl b1a)) (l-s (car ls-p)) (b2 (cdr ls-p))
              (ld-p (enc/buf-new-lbl b2)) (l-d (car ld-p)) (b3 (cdr ld-p))
-             ;; 8-wide YMM loop: while ecx + 8 <= r9d
-             (b4 (enc/x-alu-ri (enc/x-mov-rr (enc/buf-def-lbl b3 l-v) 0 (enc/RAX) (enc/RCX)) 0 0 (enc/RAX) 8))
-             (b5 (enc/x-jcc (enc/x-alu-rr b4 7 0 (enc/RAX) (enc/R9)) (enc/CC-A) l-s))
-             (b6 (enc/x-alu-rr (enc/x-mov-rr b5 0 (enc/RAX) (enc/R10)) 0 0 (enc/RAX) (enc/RCX)))
-             (b7 (enc/x-alu-rr (enc/x-mov-rr b6 0 (enc/RDX) (enc/R8)) 0 0 (enc/RDX) (enc/RCX)))
-             (b8 (enc/x-vmov256-rsib b7 16 0 (enc/RBX) (enc/RAX) 4 src-base))
-             (b9 (enc/x-vmov256-sibr b8 16 (enc/RBX) (enc/RDX) 4 dst-base 0))
-             (b10 (enc/x-jmp (enc/x-alu-ri b9 0 0 (enc/RCX) 8) l-v))
-             ;; Scalar tail: while ecx < r9d
-             (b11 (enc/x-jcc (enc/x-alu-rr (enc/buf-def-lbl b10 l-s) 7 0 (enc/RCX) (enc/R9)) (enc/CC-AE) l-d))
-             (b12 (enc/x-alu-rr (enc/x-mov-rr b11 0 (enc/RAX) (enc/R10)) 0 0 (enc/RAX) (enc/RCX)))
-             (b13 (enc/x-alu-rr (enc/x-mov-rr b12 0 (enc/RDX) (enc/R8)) 0 0 (enc/RDX) (enc/RCX)))
-             (b14 (enc/x-vmov-rsib b13 4 0 (enc/RBX) (enc/RAX) 4 src-base))
+             ;; 16-wide (2x YMM) loop: pre-check `slen >= 16`, bottom-tested `jbe l_v` (`r11d = slen - 16`).
+             (b3a (enc/x-jcc (enc/x-alu-ri b3 7 0 (enc/R9) 16) (enc/CC-B) l-8))
+             (b3b (enc/x-alu-ri (enc/x-mov-rr b3a 0 (enc/R11) (enc/R9)) 5 0 (enc/R11) 16))
+             (b4 (enc/buf-def-lbl b3b l-v))
+             (b5 (if direct-in
+                   (enc/x-vmov256-rsib (enc/x-vmov256-rsib b4 16 0 (enc/RSI) (enc/RCX) 4 0) 16 1 (enc/RSI) (enc/RCX) 4 32)
+                   (enc/x-vmov256-rsib (enc/x-vmov256-rsib b4 16 0 (enc/RBX) (enc/RAX) 4 src-base)
+                                       16 1 (enc/RBX) (enc/RAX) 4 (fx+ src-base 32))))
+             (b6 (enc/x-vmov256-sibr (enc/x-vmov256-sibr b5 16 (enc/RBX) (enc/RDX) 4 dst-base 0)
+                                     16 (enc/RBX) (enc/RDX) 4 (fx+ dst-base 32) 1))
+             (b7 (if direct-in b6 (enc/x-alu-ri b6 0 0 (enc/RAX) 16)))
+             (b8 (enc/x-alu-ri (enc/x-alu-ri b7 0 0 (enc/RDX) 16) 0 0 (enc/RCX) 16))
+             (b9 (enc/x-jcc (enc/x-alu-rr b8 7 0 (enc/RCX) (enc/R11)) (enc/CC-BE) l-v))
+             ;; Optional single straight-line 8-float YMM chunk (zero extra back-edges!).
+             (b9a (enc/x-alu-ri (enc/x-mov-rr (enc/buf-def-lbl b9 l-8) 0 (enc/R11) (enc/RCX)) 0 0 (enc/R11) 8))
+             (b9b (enc/x-jcc (enc/x-alu-rr b9a 7 0 (enc/R11) (enc/R9)) (enc/CC-A) l-s))
+             (b9c (if direct-in
+                    (enc/x-vmov256-rsib b9b 16 0 (enc/RSI) (enc/RCX) 4 0)
+                    (enc/x-vmov256-rsib b9b 16 0 (enc/RBX) (enc/RAX) 4 src-base)))
+             (b9d (enc/x-vmov256-sibr b9c 16 (enc/RBX) (enc/RDX) 4 dst-base 0))
+             (b9e (if direct-in b9d (enc/x-alu-ri b9d 0 0 (enc/RAX) 8)))
+             (b9f (enc/x-alu-ri (enc/x-alu-ri b9e 0 0 (enc/RDX) 8) 0 0 (enc/RCX) 8))
+             ;; Scalar tail: while ecx < r9d (`rax = r10 + ecx`, `rdx = r8 + ecx` already hold!)
+             (b11 (enc/x-jcc (enc/x-alu-rr (enc/buf-def-lbl b9f l-s) 7 0 (enc/RCX) (enc/R9)) (enc/CC-AE) l-d))
+             (b14 (if direct-in
+                    (enc/x-vmov-rsib b11 4 0 (enc/RSI) (enc/RCX) 4 0)
+                    (enc/x-vmov-rsib b11 4 0 (enc/RBX) (enc/RAX) 4 src-base)))
              (b15 (enc/x-vmov-sibr b14 4 (enc/RBX) (enc/RDX) 4 dst-base 0))
-             (b16 (enc/x-jmp (enc/x-alu-ri b15 0 0 (enc/RCX) 1) l-s)))
-        (emit-bulk-blk-chans (enc/buf-def-lbl b16 l-d) p (cdr rns) (cdr ws)))))
+             (b15a (if direct-in b15 (enc/x-alu-ri b15 0 0 (enc/RAX) 1)))
+             (b16 (enc/x-jmp (enc/x-alu-ri (enc/x-alu-ri b15a 0 0 (enc/RDX) 1) 0 0 (enc/RCX) 1) l-s)))
+        (emit-bulk-blk-chans (enc/buf-def-lbl b16 l-d) p (cdr rns) (cdr ws) direct-in))))
 
   ;; Bulk segment-end push for `WireIn`-only `SKBlock` steps and `SKControl` counters (`tmp-off + 44/48`).
   (def- emit-seg-bulk-periodic ((b enc/X64Buf) (p sc/Program) (sts (list ir/Step)) (sws (list (list sc/Wire)))
-                                (tmp-off i64) (si i64) (bi i64) (ci i64) (nb i64)) -> enc/X64Buf
+                                (tmp-off i64) (si i64) (bi i64) (ci i64) (nb i64) (direct-in bool)) -> enc/X64Buf
     (if (null sts) b
       (let ((nd (len (sc/program-delays p)))
             (soff (slab-off p (sc/program-sched p))))
@@ -533,17 +553,17 @@
                     (b2 (enc/x-mov-rr b1 0 (enc/R8) (enc/RCX)))
                     (b3 (enc/x-mov-rm b2 0 (enc/R9) (enc/RSP) (fx+ tmp-off 48)))
                     (b4 (enc/x-mov-rm b3 0 (enc/R10) (enc/RSP) (fx+ tmp-off 44)))
-                    (b5 (emit-bulk-blk-chans b4 p rns (car sws)))
+                    (b5 (emit-bulk-blk-chans b4 p rns (car sws) direct-in))
                     (b6 (enc/x-mov-mr (enc/x-alu-rr b5 0 0 (enc/R8) (enc/R9)) 0 (enc/RBX) coff (enc/R8))))
-               (emit-seg-bulk-periodic b6 p (cdr sts) (cdr sws) tmp-off (fx+ si 1) (fx+ bi 1) ci nb))
-             (emit-seg-bulk-periodic b p (cdr sts) (cdr sws) tmp-off (fx+ si 1) (fx+ bi 1) ci nb)))
+               (emit-seg-bulk-periodic b6 p (cdr sts) (cdr sws) tmp-off (fx+ si 1) (fx+ bi 1) ci nb direct-in))
+             (emit-seg-bulk-periodic b p (cdr sts) (cdr sws) tmp-off (fx+ si 1) (fx+ bi 1) ci nb direct-in)))
           ((ir/SKControl per)
            (let* ((coff (fx+ soff (fx* (fx+ 1 (fx+ nd (fx+ nb ci))) 4)))
                   (b1 (emit-clamp-ctr (enc/x-mov-rm b 0 (enc/RCX) (enc/RBX) coff) per))
                   (b1a (enc/x-mov-rm b1 0 (enc/RAX) (enc/RSP) (fx+ tmp-off 48)))
                   (b3 (enc/x-mov-mr (enc/x-alu-rr b1a 0 0 (enc/RCX) (enc/RAX)) 0 (enc/RBX) coff (enc/RCX))))
-             (emit-seg-bulk-periodic b3 p (cdr sts) (cdr sws) tmp-off (fx+ si 1) bi (fx+ ci 1) nb)))
-          (_ (emit-seg-bulk-periodic b p (cdr sts) (cdr sws) tmp-off (fx+ si 1) bi ci nb))))))
+             (emit-seg-bulk-periodic b3 p (cdr sts) (cdr sws) tmp-off (fx+ si 1) bi (fx+ ci 1) nb direct-in)))
+          (_ (emit-seg-bulk-periodic b p (cdr sts) (cdr sws) tmp-off (fx+ si 1) bi ci nb direct-in))))))
 
   ;; Per-frame periodic counter advance + block sample capture (only for `WireOut`-dependent `SKBlock` steps).
   (def- emit-per-frame-periodic ((b enc/X64Buf) (p sc/Program) (ctx ex/StepCtx) (sts (list ir/Step))
@@ -942,7 +962,7 @@
            (b37 (emit-per-frame-periodic b36 p ctx-io sts (sc/program-step-wires p) 0 0 0 nb))
            (b38a (flush-delay-regs (enc/buf-def-lbl (enc/x-jmp (enc/x-alu-ri b37 0 0 (enc/R15) 1) l-fr) l-fdn) dsls))
            (rfl (emit-seg-flush b38a p plans eval-base loc-base out-base out-map dmap (cdr rf) stride pin-p))
-           (b39 (emit-seg-bulk-periodic (car rfl) p sts (sc/program-step-wires p) tmp-off 0 0 0 nb)))
+           (b39 (emit-seg-bulk-periodic (car rfl) p sts (sc/program-step-wires p) tmp-off 0 0 0 nb nil)))
       (cons b39 (cdr rfl))))
 
   ;; ---- Main `_process` / `_process_interleaved` Core & Frame Builder ----
@@ -953,7 +973,11 @@
                            (loc-base i64) (out-map (map i64 i64)) (xf-map (map i64 i64))
                            (dmap (map str i64)) (ctx-io ex/StepCtx) (lp ex/LocPool) (stride i64)
                            (l-slab i64) (l-arg i64) (l-ret i64)) -> (pair enc/X64Buf ex/LocPool)
-    (let* ((b1 (rt/emit-check-slab b p (enc/RBX) l-slab))
+    (let* ((sfi-hit (try-sfi p))
+           (cas-hit (if (null sfi-hit) (vec/x64-try-cascade p) nil))
+           (ro-hit (if (and (null sfi-hit) (null cas-hit)) (vec/try-bulk-readout p) nil))
+           (direct-blk-io (and (not interleaved) (not (null ro-hit))))
+           (b1 (rt/emit-check-slab b p (enc/RBX) l-slab))
            (b2 (enc/x-jcc (enc/x-alu-ri b1 7 0 (enc/R14) maxf) (enc/CC-A) l-arg))
            ;; `frames == 0` -> return `0`
            (lnz-p (enc/buf-new-lbl b2)) (l-nz (car lnz-p)) (b3 (cdr lnz-p))
@@ -972,8 +996,11 @@
                                                         1 (enc/R13) 3) (enc/CC-NE) l-arg))
                  (t (emit-check-planar-ptrs (enc/x-jcc (enc/x-test-rr b6 1 (enc/R13) (enc/R13)) (enc/CC-E) l-arg)
                                             (enc/R13) 0 co l-arg))))
-           ;; Copy input samples -> `_adsp_io_in`
-           (b8 (if interleaved (emit-copy-in-interleaved b7 p ci) (emit-copy-in-planar b7 p 0 ci)))
+           ;; Copy input samples -> `_adsp_io_in` (skipped when planar bulk-readout copies directly `in[c] -> _adsp_blk`)
+           (b8 (cond
+                 (direct-blk-io b7)
+                 (interleaved (emit-copy-in-interleaved b7 p ci))
+                 (t (emit-copy-in-planar b7 p 0 ci))))
            ;; Load `pos` @ 260 into `r15d`, save `next_pos = pos + frames` @ `tmp-off + 40`, drain ring!
            (b9 (enc/x-mov-rm b8 0 (enc/R15) (enc/RBX) 260))
            (b10 (enc/x-mov-mr (enc/x-alu-rr (enc/x-mov-rr b9 0 (enc/RAX) (enc/R15)) 0 0 (enc/RAX) (enc/R14))
@@ -1016,9 +1043,6 @@
            (b29 (enc/x-mov-mr (enc/x-alu-rr (enc/x-mov-rm b28 0 (enc/RCX) (enc/RSP) (fx+ tmp-off 44)) 0 0 (enc/RAX) (enc/RCX))
                               0 (enc/RSP) (fx+ tmp-off 52) (enc/RAX)))
            ;; 3+4. Exact 0-ULP interchanged `SFor`, cascade-stage wavefront, bulk YMM readout, OR general hoisted + frame-loop segment
-           (sfi-hit (try-sfi p))
-           (cas-hit (if (null sfi-hit) (vec/x64-try-cascade p) nil))
-           (ro-hit (if (and (null sfi-hit) (null cas-hit)) (vec/try-bulk-readout p) nil))
            (rseg
              (cond
                ((not (null sfi-hit))
@@ -1041,9 +1065,14 @@
                   (vec/emit-x64-cas-seg b29 p cas-hit eval-base loc-base out-base tmp-off
                                         out-map dmap (cdr rev) stride pin-p)))
                ((not (null ro-hit))
-                (let* ((bro (vec/emit-x64-bulk-readout b29 p ro-hit tmp-off))
-                       (bper (emit-seg-bulk-periodic bro p sts (sc/program-step-wires p) tmp-off 0 0 0 nb)))
-                  (cons bper (cdr rev))))
+                (if direct-blk-io
+                  ;; Copy `in[c] -> _adsp_blk` FIRST so in-place `in[c] == out[c]` is never clobbered before read!
+                  (let* ((bper (emit-seg-bulk-periodic b29 p sts (sc/program-step-wires p) tmp-off 0 0 0 nb t))
+                         (bro (vec/emit-x64-bulk-readout-direct bper p ro-hit tmp-off)))
+                    (cons bro (cdr rev)))
+                  (let* ((bro (vec/emit-x64-bulk-readout b29 p ro-hit tmp-off))
+                         (bper (emit-seg-bulk-periodic bro p sts (sc/program-step-wires p) tmp-off 0 0 0 nb nil)))
+                    (cons bper (cdr rev)))))
                (t
                 (emit-gen-seg b29 p sts nb eval-base loc-base out-base tmp-off
                               out-map xf-map dmap ctx-io (cdr rev) stride pin-p))))
@@ -1054,8 +1083,11 @@
            ;; Advance `seg_start = seg_end` (`[rsp + tmp-off + 52]`)
            (b39 (enc/x-mov-mr (enc/x-mov-rm (car rpr) 0 (enc/RAX) (enc/RSP) (fx+ tmp-off 52)) 0 (enc/RSP) (fx+ tmp-off 44) (enc/RAX)))
            (b40 (enc/buf-def-lbl (enc/x-jmp b39 l-seg) l-sdn))
-           ;; Copy `_adsp_io_out` -> host output buffers, THEN publish `next_pos` @ `[rbx + 260]`, return 0!
-           (b41 (if interleaved (emit-copy-out-interleaved b40 p co) (emit-copy-out-planar b40 p 0 co)))
+           ;; Copy `_adsp_io_out` -> host output buffers (skipped when direct readout already wrote `out[c]`), THEN publish `next_pos`!
+           (b41 (cond
+                  (direct-blk-io b40)
+                  (interleaved (emit-copy-out-interleaved b40 p co))
+                  (t (emit-copy-out-planar b40 p 0 co))))
            (b42 (enc/x-mov-mr (enc/x-mov-rm b41 0 (enc/RAX) (enc/RSP) (fx+ tmp-off 40)) 0 (enc/RBX) 260 (enc/RAX)))
            (b43 (enc/x-jmp (enc/x-alu-rr b42 6 0 (enc/RAX) (enc/RAX)) l-ret)))
       (cons b43 (cdr rpr))))

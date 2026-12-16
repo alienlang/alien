@@ -510,7 +510,34 @@
 (def- rep-f64 ((n i64) (v f64) (acc (list f64))) -> (list f64)
   (if (fx<= n 0) acc (rep-f64 (fx- n 1) v (cons v acc))))
 
-;; Verify `adsp_opus_pitch_xcorr` via `audio_rt.sched`: unit step inputs `[1..1]` -> exact lag dot = `128.0`.
+;; Generate sinusoidal `f64` list of length `n` starting at index `i`.
+(def- sin-list ((i i64) (n i64) (freq f64) (ph f64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    (reverse acc)
+    (sin-list (fx+ i 1) n freq ph (cons (f64* 0.35 (mp/sin (f64+ ph (f64* freq (f64 i))))) acc))))
+
+;; Copy `(list f64)` into `f64-vec` starting at offset `off`.
+(def- list-into-f64v ((xs (list f64)) (v !f64-vec) (i i64)) -> f64-vec
+  (if (null xs) v (list-into-f64v (cdr xs) (f64-vec-set v i (car xs)) (fx+ i 1))))
+
+;; Exact scalar dot product `sum_{k=0}^{127} x[k] * y[lag + k]`.
+(def- ref-xcorr-dot ((x f64-vec) (y f64-vec) (lag i64) (k i64) (acc f64)) -> f64
+  (if (fx>= k 128)
+    acc
+    (ref-xcorr-dot x y lag (fx+ k 1) (f64+ acc (f64* (f64-vec-ref x k) (f64-vec-ref y (fx+ lag k)))))))
+
+;; Verify all 128 lags and 128 zero tail slots of `adsp_opus_pitch_xcorr` against exact scalar dot product.
+(def- check-xcorr-lags-ok ((got (list f64)) (xv f64-vec) (yv f64-vec) (lag i64)) -> bool
+  (cond
+    ((fx>= lag 256) t)
+    ((null got) nil)
+    ((fx< lag 128)
+     (let* ((d (f64- (car got) (ref-xcorr-dot xv yv lag 0 0.0)))
+            (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+       (and (f64< ad 1e-4) (check-xcorr-lags-ok (cdr got) xv yv (fx+ lag 1)))))
+    (t (and (f64= (car got) 0.0) (check-xcorr-lags-ok (cdr got) xv yv (fx+ lag 1))))))
+
+;; Verify `adsp_opus_pitch_xcorr` via `audio_rt.sched` on both unit step and non-constant 128-lag sinusoids.
 (def- check-xcorr-sched () -> bool
   (let* ((p (dk/adsp-opus-pitch-xcorr t))
          (s0 (cdr (sc/sched-init p (sc/sched-empty p) 48000)))
@@ -518,11 +545,59 @@
          (o1 (sc/sched-process p s0 (list ones ones) 256))
          (o2 (sc/sched-process p (sc/schedout-state o1) (list ones ones) 256))
          (ch0 (car (sc/schedout-outs o2)))
-         (v0 (car ch0))
-         (d0 (f64- v0 128.0)))
+         (d0 (f64- (car ch0) 128.0))
+         (xl (sin-list 0 256 0.13 0.2 nil))
+         (yl (sin-list 0 256 0.17 0.9 nil))
+         (xv (list-into-f64v xl (f64-vec-make 256 0.0) 0))
+         (yv (list-into-f64v yl (f64-vec-make 256 0.0) 0))
+         (s1 (cdr (sc/sched-init p (sc/sched-empty p) 48000)))
+         (m1 (sc/sched-process p s1 (list xl yl) 256))
+         (m2 (sc/sched-process p (sc/schedout-state m1) (list xl yl) 256)))
     (and (fx= (sc/schedout-status o1) 0)
          (fx= (sc/schedout-status o2) 0)
-         (f64< (if (f64< d0 0.0) (f64- 0.0 d0) d0) 1e-4))))
+         (f64< (if (f64< d0 0.0) (f64- 0.0 d0) d0) 1e-4)
+         (fx= (sc/schedout-status m1) 0)
+         (fx= (sc/schedout-status m2) 0)
+         (check-xcorr-lags-ok (car (sc/schedout-outs m2)) xv yv 0))))
+
+;; Verify list `got` matches `ref[0..n)` within tolerance `tol`.
+(def- list-vec-err-ok ((got (list f64)) (ref f64-vec) (i i64) (n i64) (tol f64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((null got) nil)
+    (t (let* ((d (f64- (car got) (f64-vec-ref ref i)))
+              (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+         (and (f64< ad tol) (list-vec-err-ok (cdr got) ref (fx+ i 1) n tol))))))
+
+;; Verify `adsp_opus_celt_mdct_<blk>` and `adsp_opus_celt_imdct_<blk>` against pure-Alien CELT MDCT/IMDCT reference.
+(def- check-celt-dsp-ref ((pm sc/Program) (pi sc/Program) (blk i64)) -> bool
+  (let* ((win (ct/celt-window120))
+         (x1 (sin-list 0 blk 0.051 0.3 nil))
+         (x2 (sin-list 0 blk 0.073 1.1 nil))
+         (sm0 (cdr (sc/sched-init pm (sc/sched-empty pm) 48000)))
+         (mo1 (sc/sched-process pm sm0 (list x1) blk))
+         (mo2 (sc/sched-process pm (sc/schedout-state mo1) (list x2) blk))
+         (mo3 (sc/sched-process pm (sc/schedout-state mo2) (list x2) blk))
+         (in-f1 (list-into-f64v x1 (f64-vec-make (fx+ blk 120) 0.0) 120))
+         (ref-m1 (ct/celt-mdct-forward in-f1 0 (f64-vec-make blk 0.0) 0 win blk 1))
+         ((in-f2a !f64-vec) (f64-vec-make (fx+ blk 120) 0.0))
+         ((in-f2b !f64-vec) (copy-tail-120 in-f1 blk in-f2a 0))
+         (in-f2 (list-into-f64v x2 in-f2b 120))
+         (ref-m2 (ct/celt-mdct-forward in-f2 0 (f64-vec-make blk 0.0) 0 win blk 1))
+         (si0 (cdr (sc/sched-init pi (sc/sched-empty pi) 48000)))
+         (io1 (sc/sched-process pi si0 (list x1) blk))
+         (io2 (sc/sched-process pi (sc/schedout-state io1) (list x2) blk))
+         (xv1 (list-into-f64v x1 (f64-vec-make blk 0.0) 0))
+         (ref-i1 (ct/celt-mdct-backward xv1 0 (f64-vec-make (fx+ blk 120) 0.0) 0 win blk 1)))
+    (and (fx= (sc/schedout-status mo3) 0)
+         (fx= (sc/schedout-status io2) 0)
+         (list-vec-err-ok (car (sc/schedout-outs mo2)) ref-m1 0 blk 1e-4)
+         (list-vec-err-ok (car (sc/schedout-outs mo3)) ref-m2 0 blk 1e-4)
+         (list-vec-err-ok (car (sc/schedout-outs io2)) ref-i1 0 blk 1e-3))))
+
+;; Copy last 120 samples `src[blk .. blk + 120)` into `dst[0 .. 120)` for second-frame MDCT overlap reference.
+(def- copy-tail-120 ((src f64-vec) (blk i64) (dst !f64-vec) (i i64)) -> !f64-vec
+  (if (fx>= i 120) dst (copy-tail-120 src blk (f64-vec-set dst i (f64-vec-ref src (fx+ blk i))) (fx+ i 1))))
 
 ;; Verify `adsp_opus_silk_resamp_16_to_48k` DC unity gain via `audio_rt.sched`.
 (def- check-resamp-sched () -> bool
@@ -538,10 +613,12 @@
     (and (fx= (sc/schedout-status o3) 0)
          (f64< (if (f64< d 0.0) (f64- 0.0 d) d) 1e-5))))
 
-;; Test all 12 Opus DSP kernels across IR verifiers, 4 backends, and `sched` math.
+;; Test all 12 Opus DSP kernels across IR verifiers, 4 backends, and `sched` math references.
 (def- test-group-5-dsp () -> bool
   (and (audit-all-12 (dk/opus-dsp-all-programs t) (dk/opus-dsp-all-programs nil))
        (check-xcorr-sched)
+       (check-celt-dsp-ref (dk/adsp-opus-celt-mdct-240 t) (dk/adsp-opus-celt-imdct-240 t) 240)
+       (check-celt-dsp-ref (dk/adsp-opus-celt-mdct-960 t) (dk/adsp-opus-celt-imdct-960 t) 960)
        (check-resamp-sched)))
 
 ;; ===========================================================================

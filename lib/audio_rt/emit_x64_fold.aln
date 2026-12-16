@@ -5,10 +5,11 @@
   (export
     drop-rdi-ixc update-rdi-ixc expr-rdi-clean-p
     ib-prune-sums-for ib-put-var loop-exit-ib drop-vars-from-cse
-    expr-f32-i32-bounds emit-clamp-gpr-bd
+    expr-f32-i32-bounds build-kconst-i32-map lookup-kconst-i32-bounds emit-clamp-gpr-bd try-emit-pack4-shuf
     scaled-u32-ivar resolve-sib-fast mem-src-of commutable-mem-p t0-safe-rhs-p)
 
   (import audio_rt.ir :as ir)
+  (import audio_rt.eval :as ev)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.layout :as lay)
   (import audio_rt.sched :as sc)
@@ -296,6 +297,82 @@
            (if-some (ph2 (match-fclamp-side nn (ir/FPmin) b))
              (if (fx<= lo2 (cdr ph2)) (cons lo2 (cdr ph2)) nil) nil)
            nil)))
+      (_ nil)))
+
+  ;; Scan `ev/VI` values in `vs` to compute exact `(min . max)` signed 32-bit bounds, or `nil` if empty/non-i32.
+  (def- scan-const-i32-bounds ((vs (list ev/Val)) (has bool) (lo i64) (hi i64)) -> (? (pair i64 i64))
+    (if (null vs)
+      (if has (cons lo hi) nil)
+      (match (car vs)
+        ((ev/VI v)
+         (if (and (fixnump v) (fx>= v -2147483648) (fx<= v 2147483647))
+           (if has
+             (scan-const-i32-bounds (cdr vs) t (if (fx< v lo) v lo) (if (fx> v hi) v hi))
+             (scan-const-i32-bounds (cdr vs) t v v))
+           nil))
+        (_ nil))))
+
+  ;; Precompute `(region-name -> (min . max))` for all `KConst EI32` tables in `cs` in a single O(N) pass.
+  (def- build-kconst-i32-loop ((k ir/Kernel) (cs (list sc/ConstInit)) (acc (map str (pair i64 i64))))
+      -> (map str (pair i64 i64))
+    (if (null cs) acc
+      (let* ((ci (car cs)) (rn (sc/constinit-region ci)) (r (ir/kernel-find-region k rn)))
+        (if (and (not (null r)) (ir/rkind-const-p (ir/region-kind r)) (equal (ir/region-elem r) (ir/EI32)))
+          (if-some (bd (scan-const-i32-bounds (sc/constinit-values ci) nil 0 0))
+            (build-kconst-i32-loop k (cdr cs) (map-put acc rn bd))
+            (build-kconst-i32-loop k (cdr cs) acc))
+          (build-kconst-i32-loop k (cdr cs) acc)))))
+
+  ;; Build O(1) lookup map of exact `(min . max)` signed 32-bit bounds for every `KConst EI32` region of `p`.
+  (def build-kconst-i32-map ((p sc/Program)) -> (map str (pair i64 i64))
+    (build-kconst-i32-loop (sc/program-kernel p) (sc/program-consts p) (map)))
+
+  ;; O(1) lookup of exact `(min . max)` signed 32-bit bounds when `e` is `(XLoad TI32 rn _)` on a `KConst EI32` region.
+  (def lookup-kconst-i32-bounds ((km (map str (pair i64 i64))) (e ir/Expr)) -> (? (pair i64 i64))
+    (match e
+      ((ir/XLoad (ir/TI32) rn _) (map-get km rn))
+      (_ nil)))
+
+  ;; Match `(XExtract TF32x4 lane (XVar nm))` where `nm` is a register-resident `TF32x4` in `env` -> `(reg . lane)` or `nil`.
+  (def- match-v4-ext-reg ((env (map str ra/LocSlot)) (e ir/Expr)) -> (? (pair i64 i64))
+    (match e
+      ((ir/XExtract (ir/TF32x4) lane (ir/XVar nm))
+       (if-some (sl (map-get env nm))
+         (if (and (ra/LocSlot-is-reg sl) (equal (ra/LocSlot-ty sl) (ir/TF32x4)) (fx>= lane 0) (fx<= lane 3))
+           (cons (ra/LocSlot-idx sl) lane)
+           nil)
+         nil))
+      (_ nil)))
+
+  ;; Emit 1- or 2-instruction `vpermilps`/`vshufps` for `pack4` of 4 register-resident `XExtract TF32x4` lanes, or `nil`.
+  (def try-emit-pack4-shuf ((b enc/X64Buf) (env (map str ra/LocSlot)) (e ir/Expr) (dst i64)) -> (? enc/X64Buf)
+    (match e
+      ((ir/XInsert (ir/TF32x4) 3
+         (ir/XInsert (ir/TF32x4) 2
+           (ir/XInsert (ir/TF32x4) 1
+             (ir/XInsert (ir/TF32x4) 0 _ e0)
+             e1)
+           e2)
+         e3)
+       (if-some (p0 (match-v4-ext-reg env e0))
+         (if-some (p1 (match-v4-ext-reg env e1))
+           (if-some (p2 (match-v4-ext-reg env e2))
+             (if-some (p3 (match-v4-ext-reg env e3))
+               (let ((r0 (car p0)) (l0 (cdr p0)) (r1 (car p1)) (l1 (cdr p1))
+                     (r2 (car p2)) (l2 (cdr p2)) (r3 (car p3)) (l3 (cdr p3)))
+                 (cond
+                   ((and (fx= r0 r1) (fx= r0 r2) (fx= r0 r3))
+                    (enc/x-vpermilps b dst r0 (fxor l0 (fxor (fxshl l1 2) (fxor (fxshl l2 4) (fxshl l3 6))))))
+                   ((and (fx= r0 r1) (fx= r2 r3))
+                    (enc/x-vshufps b dst r0 r2 (fxor l0 (fxor (fxshl l1 2) (fxor (fxshl l2 4) (fxshl l3 6))))))
+                   ((and (fx= r0 r2) (fx= r1 r3))
+                    (let ((imm (fxor l0 (fxor (fxshl l2 2) (fxor (fxshl l1 4) (fxshl l3 6))))))
+                      (enc/x-vpermilps (enc/x-vshufps b dst r0 r1 imm) dst dst 216)))
+                   (t nil)))
+               nil)
+             nil)
+           nil)
+         nil))
       (_ nil)))
 
   ;; Emit signed 32-bit `dst = clamp(ra, lo, hi)` omitting provably redundant lower/upper checks from `bd`.
