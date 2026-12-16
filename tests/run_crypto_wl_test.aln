@@ -1284,6 +1284,81 @@
          (raw (bytes-concat (list (cdr r0) (cdr rp) (cdr rmax) (cdr rc) (cdr rr)))))
     (cons ok raw)))
 
+;; Check that all lanes [i..end) in v equal the corresponding lanes in w.
+(def- i64v-range-eq ((v i64-vec) (w i64-vec) (i i64) (end i64)) -> bool
+  (cond ((fx>= i end) t)
+        ((not (fx= (i64-vec-ref v i) (i64-vec-ref w i))) nil)
+        (t (i64v-range-eq v w (fx+ i 1) end))))
+
+;; Check that all lanes [i..end) in v are zero.
+(def- i64v-range-zero ((v i64-vec) (i i64) (end i64)) -> bool
+  (cond ((fx>= i end) t)
+        ((not (fx= (i64-vec-ref v i) 0)) nil)
+        (t (i64v-range-zero v (fx+ i 1) end))))
+
+;; Exercise the production flag-clear in-place X25519 op 28 + 100-lane ldc wipe (0..99) on a unique !i64-vec
+;; and verify all raw secret lanes 0..99 are zeroed in place before any sanitization copy.
+(def- test-x25519-inplace-wipe100 () -> bool
+  (let* ((w-lad (vm/ecc-w 0 'x25519-ladder 0 92 0 0 0))
+         (w-ux  (vm/ecc-w 0 'unpack 100 4 0 0 0))
+         (code  (vm/ecc-assemble
+                  (list (cons 'p (list w-lad w-ux
+                                       (vm/ecc-w 0 'ldc 0 0 0 4 0) (vm/ecc-w 0 'ldc 16 0 0 4 0)
+                                       (vm/ecc-w 0 'ldc 32 0 0 4 0) (vm/ecc-w 0 'ldc 48 0 0 4 0)
+                                       (vm/ecc-w 0 'ldc 64 0 0 4 0) (vm/ecc-w 0 'ldc 80 0 0 4 0)
+                                       (vm/ecc-w 0 'ldc 96 0 0 1 0))))
+                  (list (cons 'zeros '(0 0 0 0)))))
+         ((st !i64-vec) (put (put (put (put (put (i64-vec-make 105 0) 0 9) 4 1) 12 9) 16 1) 56 121665))
+         ((st !i64-vec) (put (put (put (put st 64 777) 79 888) 80 999) 91 1111))
+         ((st !i64-vec) (put (put (put st 92 40) 95 -1) 99 1073741824))
+         ((res i64-vec) (i64-vec-ecc st code 0 9)))
+    (and (i64v-range-zero res 0 100) (not (i64v-range-zero res 100 105)))))
+
+;; Verify fused X25519 op 28 (RFC 7748 KATs, full unpacked X2/Z2 overlap & high-bit truncation parity,
+;; production in-place 100-lane ldc secret wipe, bounds negatives) and bit-13 ECC_NO_SCRUB.
+(def- test-x25519-op28-and-noscrub () -> bool (!io !try)
+  (let* ((k1 (hx "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4"))
+         (u1 (hx "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c"))
+         (e1 (hx "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552"))
+         (k2 (hx "4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d"))
+         (u2 (hx "e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493"))
+         (e2 (hx "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957"))
+         (g9 (cat (bytes-byte 9) (mk-rep 0 31)))
+         (r1 (res/ok-val (cr/x25519 k1 u1)))
+         (r2 (res/ok-val (cr/x25519 k2 u2)))
+         (pub1 (res/ok-val (cr/x25519-base k1)))
+         (pub1-raw (res/ok-val (cr/x25519 k1 g9)))
+         ;; Raw VM op 28: unpack full 5-limb X2 (68..72) and Z2 (73..77), plus verify flag-clear 100-lane wipe.
+         (w-dis (vm/ecc-w 0 'x25519-ladder 0 60 0 0 0))
+         (w-ovl (vm/ecc-w 0 'x25519-ladder 0 20 0 0 0))
+         (w-ux  (vm/ecc-w 0 'unpack 68 4 0 0 0))
+         (w-uz  (vm/ecc-w 0 'unpack 73 8 0 0 0))
+         (c-dis (vm/ecc-assemble (list (cons 'p (list w-dis w-ux w-uz))) nil))
+         (c-ovl (vm/ecc-assemble (list (cons 'p (list w-ovl w-ux w-uz))) nil))
+         (mk-st (lambda (sc-off hi-junk)
+                  (let* ((s (i64-vec-make 78 0))
+                         (s (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set s 0 9) 4 1) 12 9) 16 1))
+                         (s (i64-vec-set s 56 121665)))
+                    (i64-vec-set (i64-vec-set s sc-off (fxor 40 hi-junk))
+                                 (fx+ sc-off 7) (fxor 1073741824 hi-junk)))))
+         (o-dis (i64-vec-ecc (funcall mk-st 60 0) c-dis 0 4099))
+         (o-ovl (i64-vec-ecc (funcall mk-st 20 0) c-ovl 0 4099))
+         (o-hib (i64-vec-ecc (funcall mk-st 60 34359738368) c-dis 0 4099))
+         (o-ns  (i64-vec-ecc (funcall mk-st 60 0) c-dis 0 (fx+ 8192 4099)))
+         (wp-ok (test-x25519-inplace-wipe100))
+         (ov-ok (and (i64v-range-eq o-dis o-ovl 68 78)
+                     (i64v-range-eq o-dis o-hib 68 78)
+                     (i64v-range-eq o-dis o-ns 68 78)
+                     wp-ok))
+         ;; Negative bounds checks for op 28 (f=1, d+60>n, a+8>n) and hi >= 16384 / bad op with ECC_NO_SCRUB.
+         (bad-f (vm-err-p 68 (vm/ecc-assemble (list (cons 'p (list (vm/ecc-w 1 'x25519-ladder 0 60 0 0 0)))) nil)))
+         (bad-d (vm-err-p 59 (vm/ecc-assemble (list (cons 'p (list (vm/ecc-w 0 'x25519-ladder 0 0 0 0 0)))) nil)))
+         (bad-a (vm-err-p 67 (vm/ecc-assemble (list (cons 'p (list (vm/ecc-w 0 'x25519-ladder 0 60 0 0 0)))) nil)))
+         (bad-hi (eq (at (xa-try (lambda () (i64-vec-ecc (i64-vec-make 78 0) c-dis 0 16384))) 0) 'err))
+         (bad-ns (eq (at (xa-try (lambda () (i64-vec-ecc (i64-vec-make 59 0) c-dis 0 (fx+ 8192 1)))) 0) 'err)))
+    (chk (and (equal r1 e1) (equal r2 e2) (equal pub1 pub1-raw) ov-ok bad-f bad-d bad-a bad-hi bad-ns)
+         "X25519 op 28 RFC 7748 KATs, base parity, full unpacked overlap/hi-bits/ldc-wipe, bounds negatives & bit-13 ECC_NO_SCRUB" t)))
+
 ;; Entry point running all C-WL1..C-WL6 vector, HW/portable AES, P-256 edge, and P-384 raw-VM regression suites.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
   (let* ((ok t)
@@ -1297,6 +1372,7 @@
          (ok (and (test-hmac384-and-kdfs) ok))
          (ok (and (test-hmac384-large-x64) ok))
          (ok (and (test-ecc-p256-and-p384) ok))
+         (ok (and (test-x25519-op28-and-noscrub) ok))
          (ok (and (test-p256-invalid-curve-and-sswu) ok))
          (ok (and (test-rfc9380-sswu-j1-j2) ok))
          (ok (and (test-hw-aes-and-p256-edges) ok))

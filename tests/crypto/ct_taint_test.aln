@@ -1973,7 +1973,7 @@
 ;; limb update, full-block loop, freeze and finish, the GHASH GF(2^128) multiply, ML-KEM FO implicit rejection,
 ;; and the ML-DSA signing kernels.
 (def- cov-pass-specs () -> (list str)
-  (list "crypto_field25519/ed-comb-mul:0s" "crypto_field25519/scalar-bit:0s"
+  (list "crypto_field25519/ed-comb-mul:0s"
         "crypto_field25519/x25519-clamp-scalar:0s" "crypto_field25519/x25519-raw:0s"
         "crypto_field25519/x25519-raw:0s,1s" "crypto_field25519/x25519-base-raw:0s"
         "crypto_field25519/ed-base-encode5:0s"

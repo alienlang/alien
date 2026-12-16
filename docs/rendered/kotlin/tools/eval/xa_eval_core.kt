@@ -656,7 +656,8 @@ private fun xaeEnvLookup(sym: String, lenv: XaeLenv, genv: List<Any?>): Any? {
             xaeLazyPureBiP(sym) != null -> {
                 return xaeMakeBuiltin(sym)
             }
-            (!(pairp(genv[7]) && genv[7].first == "pure-env") && xaeLazyFfiBiP(sym) != null) -> {
+            (!(pairp(genv[7]) && genv[7].first == "pure-env") &&
+                (xaeLazyFfiBiP(sym) != null || sym == "secret-slot-random" || sym == "sys-random-bytes")) -> {
                 return xaeMakeBuiltin(sym)
             }
             else -> {

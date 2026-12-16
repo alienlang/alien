@@ -2215,6 +2215,27 @@ private func xaAirRtW1dEccDispatch() -> Any? {
             ]
         ],
         [
+            "if",
+            ["==", "op", 28],
+            [
+                "if",
+                ["and", ["==", "f", 0], ["u<=", ["+", "d", 60], "n"], ["u<=", ["+", "a", 8], "n"]],
+                [
+                    "progn",
+                    [
+                        "call-void",
+                        "rt_w1d_ecc_x25519_ladder",
+                        ["+", "sb", ["shl", "d", 3]],
+                        ["+", "sb", ["shl", "a", 3]],
+                        "hw",
+                        ["+", "cx", 32]
+                    ],
+                    ["ret", 1]
+                ],
+                ["ret", 0]
+            ]
+        ],
+        [
             "let*",
             [
                 ["code", "i64", ["select", ["or", ["==", "op", 8], ["==", "op", 9]], 1, 0]],
@@ -2438,7 +2459,7 @@ private func xaAirRtW1dEccVmRun() -> Any? {
                             "or",
                             ["<", "u_lo", 0],
                             ["<", "u_hi", 0],
-                            [">=", "u_hi", 8192],
+                            [">=", "u_hi", 16384],
                             [">", "u_lo", "r_hi"],
                             ["u>", "r_hi", ["shr", ["load", "i64", ["i64->ptr", ["-", "wc", 2]], 8], 3]]
                         ],
@@ -2491,7 +2512,11 @@ private func xaAirRtW1dEccVmEntry() -> Any? {
                                 ]
                             ]
                         ],
-                        ["call-void", "rt_w1d_ecc_scrub_stack"],
+                        [
+                            "if",
+                            ["or", ["==", ["and", "u_hi", 8192], 0], ["==", "ok", 0]],
+                            ["call-void", "rt_w1d_ecc_scrub_stack"]
+                        ],
                         ["if", ["==", "ok", 0], ["call-void", "rt_fatal_str", ["data", "rt_d_ecc_bad"]]]
                     ]
                 ],
@@ -2550,6 +2575,7 @@ private func xaAirRtW1dEccVmEntry() -> Any? {
                         ],
                         ["if", ["==", "op", 26], ["set!", "cost", ["+", "cost", 24576]]],
                         ["if", ["==", "op", 27], ["set!", "cost", ["+", "cost", 1120]]],
+                        ["if", ["==", "op", 28], ["set!", "cost", ["+", "cost", 20480]]],
                         [
                             "if",
                             [

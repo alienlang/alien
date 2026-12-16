@@ -556,7 +556,8 @@ pub fn xae_bi_cap_name(nm: String) -> Val {
         (nm == "sys-lstat") ||
         (nm == "sys-readlink") ||
         (nm == "sys-getcwd") ||
-        (nm == "sys-random-bytes")) {
+        (nm == "sys-random-bytes") ||
+        (nm == "secret-slot-random")) {
         "fs-ro"
     } else if ((nm == "write-file") ||
         (nm == "append-file") ||
@@ -603,10 +604,11 @@ pub fn xae_bi_cap_name_2(nm: String) -> Val {
         "io+fs-rw"
     } else if ((nm == "sys-fd-read-ptr") || (nm == "sys-fd-read-exact-ptr") || (nm == "sys-fd-write-ptr")) {
         "io+ffi"
-    } else if (al_truthy(&(xae_str_pfx_p(nm, "ffi-"))) &&
-        (!(nm == "ffi-null-ptr")) &&
-        (!(nm == "ffi-ptr-null?")) &&
-        (!(nm == "ffi-callback"))) {
+    } else if ((nm == "secret-slot-from-ffi") ||
+        (al_truthy(&(xae_str_pfx_p(nm, "ffi-"))) &&
+            (!(nm == "ffi-null-ptr")) &&
+            (!(nm == "ffi-ptr-null?")) &&
+            (!(nm == "ffi-callback")))) {
         "ffi"
     } else if ((nm == "fd-pread") ||
         (nm == "fd-pread-u8") ||

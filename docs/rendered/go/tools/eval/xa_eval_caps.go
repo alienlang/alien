@@ -794,7 +794,8 @@ func xaeBiCapName(nm string) any {
 		alEqual(nm, "sys-lstat") ||
 		alEqual(nm, "sys-readlink") ||
 		alEqual(nm, "sys-getcwd") ||
-		alEqual(nm, "sys-random-bytes")) {
+		alEqual(nm, "sys-random-bytes") ||
+		alEqual(nm, "secret-slot-random")) {
 		return "fs-ro"
 	} else if (alEqual(nm, "write-file") ||
 		alEqual(nm, "append-file") ||
@@ -843,10 +844,11 @@ func xaeBiCapName2(nm string) any {
 		alEqual(nm, "sys-fd-read-exact-ptr") ||
 		alEqual(nm, "sys-fd-write-ptr")) {
 		return "io+ffi"
-	} else if (alTruthy(xaeStrPfxP(nm, "ffi-")) &&
-		(!(alEqual(nm, "ffi-null-ptr"))) &&
-		(!(alEqual(nm, "ffi-ptr-null?"))) &&
-		(!(alEqual(nm, "ffi-callback")))) {
+	} else if (alEqual(nm, "secret-slot-from-ffi") ||
+		(alTruthy(xaeStrPfxP(nm, "ffi-")) &&
+			(!(alEqual(nm, "ffi-null-ptr"))) &&
+			(!(alEqual(nm, "ffi-ptr-null?"))) &&
+			(!(alEqual(nm, "ffi-callback"))))) {
 		return "ffi"
 	} else if (alEqual(nm, "fd-pread") ||
 		alEqual(nm, "fd-pread-u8") ||
