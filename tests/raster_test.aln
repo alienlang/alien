@@ -13,6 +13,7 @@
 (import raster_scan :as sc)
 (import raster :as r)
 (import ttf :as ttf)
+(import svg_parse :as sp)
 (import svg :as svg)
 
 ;; Unwraps Ok Canvas or raises with context label.
@@ -621,6 +622,93 @@
          (px-seq (run-ops-seq ops (sc/px32-make 16 16 bg) 16 16)))
     (assert! (px32-eq? px-batch px-seq 0 (fx* 16 16)) "px32-fill-ops 160-op chunked batch matches px32-fill-edges")))
 
+;; Regression: cross-kind gradient href preserves own geometry and radial child cx/cy defaults unset fx/fy to itself.
+(def- test-svg-grad-href-inheritance () -> bool
+  (let* ((svg-r-from-l
+           (cat "<svg width=\"20\" height=\"20\"><defs>"
+                "<linearGradient id=\"lg\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"0\">"
+                "<stop offset=\"0\" stop-color=\"#ff0000\"/><stop offset=\"1\" stop-color=\"#0000ff\"/></linearGradient>"
+                "<radialGradient id=\"rg\" href=\"#lg\"/></defs>"
+                "<rect width=\"20\" height=\"20\" fill=\"url(#rg)\"/></svg>"))
+         (svg-r-direct
+           (cat "<svg width=\"20\" height=\"20\"><defs>"
+                "<radialGradient id=\"rg\">"
+                "<stop offset=\"0\" stop-color=\"#ff0000\"/><stop offset=\"1\" stop-color=\"#0000ff\"/></radialGradient></defs>"
+                "<rect width=\"20\" height=\"20\" fill=\"url(#rg)\"/></svg>"))
+         (svg-l-from-r
+           (cat "<svg width=\"20\" height=\"20\"><defs>"
+                "<radialGradient id=\"rg\" cx=\"0.5\" cy=\"0.5\" r=\"0.5\">"
+                "<stop offset=\"0\" stop-color=\"#ff0000\"/><stop offset=\"1\" stop-color=\"#0000ff\"/></radialGradient>"
+                "<linearGradient id=\"lg\" href=\"#rg\"/></defs>"
+                "<rect width=\"20\" height=\"20\" fill=\"url(#lg)\"/></svg>"))
+         (svg-l-direct
+           (cat "<svg width=\"20\" height=\"20\"><defs>"
+                "<linearGradient id=\"lg\">"
+                "<stop offset=\"0\" stop-color=\"#ff0000\"/><stop offset=\"1\" stop-color=\"#0000ff\"/></linearGradient></defs>"
+                "<rect width=\"20\" height=\"20\" fill=\"url(#lg)\"/></svg>"))
+         (svg-r-child-cx
+           (cat "<svg width=\"20\" height=\"20\"><defs>"
+                "<radialGradient id=\"rp\" cx=\"0.8\" cy=\"0.8\" r=\"0.4\">"
+                "<stop offset=\"0\" stop-color=\"#ff0000\"/><stop offset=\"1\" stop-color=\"#0000ff\"/></radialGradient>"
+                "<radialGradient id=\"rc\" cx=\"0.2\" cy=\"0.2\" href=\"#rp\"/></defs>"
+                "<rect width=\"20\" height=\"20\" fill=\"url(#rc)\"/></svg>"))
+         (svg-r-child-direct
+           (cat "<svg width=\"20\" height=\"20\"><defs>"
+                "<radialGradient id=\"rc\" cx=\"0.2\" cy=\"0.2\" r=\"0.4\">"
+                "<stop offset=\"0\" stop-color=\"#ff0000\"/><stop offset=\"1\" stop-color=\"#0000ff\"/></radialGradient></defs>"
+                "<rect width=\"20\" height=\"20\" fill=\"url(#rc)\"/></svg>"))
+         (cv-rl (ok-cv (svg/svg-render svg-r-from-l) "grad-rl"))
+         (cv-rd (ok-cv (svg/svg-render svg-r-direct) "grad-rd"))
+         (cv-lr (ok-cv (svg/svg-render svg-l-from-r) "grad-lr"))
+         (cv-ld (ok-cv (svg/svg-render svg-l-direct) "grad-ld"))
+         (cv-rc (ok-cv (svg/svg-render svg-r-child-cx) "grad-rc"))
+         (cv-rcd (ok-cv (svg/svg-render svg-r-child-direct) "grad-rcd")))
+    (assert! (equal (canvas-sha256-hex cv-rl) (canvas-sha256-hex cv-rd))
+             "radialGradient href=#linearGradient keeps default radial center")
+    (assert! (equal (canvas-sha256-hex cv-lr) (canvas-sha256-hex cv-ld))
+             "linearGradient href=#radialGradient keeps default linear x1/y1")
+    (assert! (equal (canvas-sha256-hex cv-rc) (canvas-sha256-hex cv-rcd))
+             "radialGradient child overriding cx/cy defaults unset fx/fy to child center")))
+
+;; Regression: SVG opacity accepts CSS percentages, rejects trailing junk, and stroke-dashoffset honors length units.
+(def- test-svg-opacity-and-f64-strict () -> bool
+  (let* ((svg-pct "<svg width=\"10\" height=\"10\"><rect width=\"10\" height=\"10\" fill=\"#ff0000\" fill-opacity=\"50%\"/></svg>")
+         (svg-bad "<svg width=\"10\" height=\"10\"><rect width=\"10\" height=\"10\" fill=\"#ff0000\" opacity=\"0.2px\"/></svg>")
+         (svg-stop-pct
+           (cat "<svg width=\"10\" height=\"10\"><defs><linearGradient id=\"g\">"
+                "<stop offset=\"0\" stop-color=\"#ff0000\" stop-opacity=\"50%\"/>"
+                "<stop offset=\"1\" stop-color=\"#ff0000\" stop-opacity=\"50%\"/>"
+                "</linearGradient></defs><rect width=\"10\" height=\"10\" fill=\"url(#g)\"/></svg>"))
+         (svg-doff-pct
+           (cat "<svg width=\"20\" height=\"10\" viewBox=\"0 0 20 10\">"
+                "<line x1=\"0\" y1=\"5\" x2=\"20\" y2=\"5\" stroke=\"#00ff00\" stroke-width=\"4\" "
+                "stroke-dasharray=\"10 10\" stroke-dashoffset=\"10px\"/></svg>"))
+         (svg-so-pct "<svg width=\"10\" height=\"10\"><line x1=\"0\" y1=\"5\" x2=\"10\" y2=\"5\" stroke=\"#ff0000\" stroke-width=\"10\" stroke-opacity=\"50%\"/></svg>")
+         (svg-doff-in
+           (cat "<svg width=\"20\" height=\"10\" viewBox=\"0 0 20 10\">"
+                "<line x1=\"0\" y1=\"5\" x2=\"20\" y2=\"5\" stroke=\"#00ff00\" stroke-width=\"4\" "
+                "stroke-dasharray=\"96 96\" stroke-dashoffset=\"1in\"/></svg>"))
+         (cv-pct (ok-cv (svg/svg-render svg-pct) "op-pct"))
+         (cv-bad (ok-cv (svg/svg-render svg-bad) "op-bad"))
+         (cv-stop (ok-cv (svg/svg-render svg-stop-pct) "op-stop-pct"))
+         (cv-so (ok-cv (svg/svg-render svg-so-pct) "op-so-pct"))
+         (cv-dp (ok-cv (svg/svg-render svg-doff-pct) "doff-px"))
+         (cv-di (ok-cv (svg/svg-render svg-doff-in) "doff-in"))
+         (ap (r/color-a (r/canvas-pixel-at cv-pct 5 5)))
+         (ab (r/color-a (r/canvas-pixel-at cv-bad 5 5)))
+         (as (r/color-a (r/canvas-pixel-at cv-stop 5 5)))
+         (aso (r/color-a (r/canvas-pixel-at cv-so 5 5)))
+         (gp (r/color-g (r/canvas-pixel-at cv-dp 5 5)))
+         (gi (r/color-g (r/canvas-pixel-at cv-di 5 5))))
+    (assert! (and (fx>= ap 126) (fx<= ap 129)) "fill-opacity=50% renders ~50% alpha, not clamped 100%")
+    (assert! (fx= ab 255) "invalid opacity=0.2px falls back to default 1.0")
+    (assert! (and (fx>= as 126) (fx<= as 129)) "stop-opacity=50% renders ~50% alpha")
+    (assert! (and (fx>= aso 126) (fx<= aso 129)) "stroke-opacity=50% renders ~50% alpha")
+    (assert! (fx= gp 0) "stroke-dashoffset=10px shifts first 10px into gap")
+    (assert! (fx= gi 0) "stroke-dashoffset=1in resolves 96px unit and shifts into gap")
+    (assert! (f64= (sp/svg-parse-f64-default "0.5px" 1.0) 1.0) "svg-parse-f64-default rejects trailing unit")
+    (assert! (f64= (sp/svg-parse-f64-default "  0.25  " 1.0) 0.25) "svg-parse-f64-default accepts trimmed float")))
+
 ;; Pure zero-capability test entry point; prints deterministic PIXEL_SHA256 and ALL_TESTS_PASSED.
 (def main () -> str
   (let* ((_1 (test-analytic-coverage))
@@ -633,7 +721,9 @@
          (_7 (test-scan-safety))
          (_8 (test-fill-ops-parity))
          (_9 (test-round-joins))
-         (_10 (test-fill-ops-deep-batch)))
+         (_10 (test-fill-ops-deep-batch))
+         (_11 (test-svg-grad-href-inheritance))
+         (_12 (test-svg-opacity-and-f64-strict)))
     (cat "PIXEL_SHA256=" (cat sha " ALL_TESTS_PASSED"))))
 
 ;; Real-world asset test entry point receiving (svg-bytes ttf-bytes) via --file-arg.
