@@ -618,6 +618,45 @@
          (chk "dv-str neg idx" (equal (mf/dv-str row -1) ""))
          (chk "dv-bool neg idx" (not (mf/dv-bool row -1))))))
 
+;; Build a Plan with n ordered preconditions, ops, and shard deltas via plan-add-*.
+(def- build-seq-plan ((i i64) (n i64) (p mf/Plan)) -> mf/Plan
+  (if (fx>= i n) p
+    (let* ((sh (fx+ 1 (fxmod i 16)))
+           (p1 (mf/plan-add-pre p (mf/make-ppre 902 i (fx+ i 1) -1 (dbt/DbNull))))
+           (p2 (mf/plan-add-op p1 (mf/PDel 902 i)))
+           (p3 (mf/plan-add-delta p2 sh (if (fx= (fxmod i 2) 0) 2 -1))))
+      (build-seq-plan (fx+ i 1) n p3))))
+
+;; Verify preconditions have exact ascending pk = expect..end-1.
+(def- pre-pks-seq-p ((ps (list mf/PPre)) (expect i64)) -> bool
+  (if (null ps) t
+    (and (fx= (mf/ppre-pk (car ps)) expect) (pre-pks-seq-p (cdr ps) (fx+ expect 1)))))
+
+;; Verify ops are PDel with exact ascending pk = expect..end-1.
+(def- op-pks-seq-p ((ops (list mf/POp)) (expect i64)) -> bool
+  (if (null ops) t
+    (match (car ops)
+      ((mf/PDel _ pk) (and (fx= pk expect) (op-pks-seq-p (cdr ops) (fx+ expect 1))))
+      (_ nil))))
+
+;; Verify P2-CR6 reversed-cons Plan preserves exact insertion order across add, merge, make-plan, and N=200 scale.
+(def- test-plan-order-and-scale () -> bool
+  (let* ((p200 (build-seq-plan 0 200 (mf/plan-empty)))
+         (pa (build-seq-plan 0 50 (mf/plan-empty)))
+         (pb (build-seq-plan 50 100 (mf/plan-empty)))
+         (pm (mf/plan-merge pa pb))
+         (md (mf/plan-merge-deltas (mf/plan-merge-deltas (mf/plan-merge-deltas nil 3 1 nil) 7 2 nil) 3 -4 nil))
+         (mp (mf/make-plan (mf/plan-pre pa) (mf/plan-ops pa) (mf/plan-deltas pa))))
+    (and (chk "plan N=200 pre exact order" (and (fx= (len (mf/plan-pre p200)) 200) (pre-pks-seq-p (mf/plan-pre p200) 0)))
+         (chk "plan N=200 ops exact order" (and (fx= (len (mf/plan-ops p200)) 200) (op-pks-seq-p (mf/plan-ops p200) 0)))
+         (chk "plan N=200 shard delta count" (fx= (len (mf/plan-deltas p200)) 16))
+         (chk "plan-merge exact order" (and (fx= (len (mf/plan-pre pm)) 100) (pre-pks-seq-p (mf/plan-pre pm) 0)
+                                            (fx= (len (mf/plan-ops pm)) 100) (op-pks-seq-p (mf/plan-ops pm) 0)))
+         (chk "plan-merge-deltas preserves first-seen order" (equal md (list (cons 3 -3) (cons 7 2))))
+         (chk "make-plan round-trip exact" (and (equal (mf/plan-pre mp) (mf/plan-pre pa))
+                                                (equal (mf/plan-ops mp) (mf/plan-ops pa))
+                                                (equal (mf/plan-deltas mp) (mf/plan-deltas pa)))))))
+
 ;; Run every section; 42 on success.
 (def main () -> i64
   (let ((ks (must "keys" (ac/auth-keys-derive (master) 1 nil 0))))
@@ -631,6 +670,7 @@
     (test-table)
     (test-gcra)
     (test-plans)
+    (test-plan-order-and-scale)
     (test-login-record)
     (test-oidc)
     (test-bounds-safety)

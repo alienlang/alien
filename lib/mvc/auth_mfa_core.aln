@@ -413,8 +413,9 @@
     (PAssert (tid i64) (pk i64) (col i64))
     (PSetRole (uid i64) (role str)))
 
-  ;; A batch under construction: preconditions, ops and per-shard row deltas (merged into one write per shard).
-  (struct Plan (pre (list PPre)) (ops (list POp)) (deltas (list (pair i64 i64))))
+  ;; A batch under construction: preconditions and ops stored reversed for O(1) append, plus HAMT shard deltas.
+  (data Plan
+    (PlanData (pre-rev (list PPre)) (ops-rev (list POp)) (dmap (map i64 i64)) (dkeys-rev (list i64))))
 
   ;; Observed counter shard (ver 0 when its row is absent).
   (struct Ctr (shard i64) (rows i64) (ver i64))
@@ -422,24 +423,64 @@
   ;; Capacity bands: challenge rows, rotation session rows and anonymous revocation rows (each a multiple of 16).
   (struct AuthCaps (chal i64) (sess i64) (anon i64))
 
+  ;; Prepend reversed PPre list acc onto tail in O(|acc|).
+  (def- rev-append-pre ((acc (list PPre)) (tail (list PPre))) -> (list PPre)
+    (if (null acc) tail (rev-append-pre (cdr acc) (cons (car acc) tail))))
+
+  ;; Prepend reversed POp list acc onto tail in O(|acc|).
+  (def- rev-append-op ((acc (list POp)) (tail (list POp))) -> (list POp)
+    (if (null acc) tail (rev-append-op (cdr acc) (cons (car acc) tail))))
+
+  ;; Prepend reversed shard-delta list acc onto tail in O(|acc|).
+  (def- rev-append-deltas ((acc (list (pair i64 i64))) (tail (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null acc) tail (rev-append-deltas (cdr acc) (cons (car acc) tail))))
+
+  ;; Materialize shard deltas in first-seen shard order from reversed key list kr and delta map dm.
+  (def- deltas-from-keys ((kr (list i64)) (dm (map i64 i64)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null kr) acc
+      (let ((k (car kr)))
+        (deltas-from-keys (cdr kr) dm (cons (cons k (get-or dm k 0)) acc)))))
+
+  ;; Build a Plan from forward-ordered preconditions, ops, and per-shard row deltas.
+  (def make-plan ((pre (list PPre)) (ops (list POp)) (deltas (list (pair i64 i64)))) -> Plan
+    (merge-ds (PlanData (reverse pre) (reverse ops) (map) nil) deltas))
+
+  ;; Return preconditions in insertion order (reversed once on read).
+  (def plan-pre ((p Plan)) -> (list PPre)
+    (match p ((PlanData pr _ _ _) (reverse pr))))
+
+  ;; Return ops in insertion order (reversed once on read).
+  (def plan-ops ((p Plan)) -> (list POp)
+    (match p ((PlanData _ op _ _) (reverse op))))
+
+  ;; Return per-shard row deltas in first-seen shard order.
+  (def plan-deltas ((p Plan)) -> (list (pair i64 i64))
+    (match p ((PlanData _ _ dm kr) (deltas-from-keys kr dm nil))))
+
   ;; Empty plan.
-  (def plan-empty () -> Plan (make-plan nil nil nil))
+  (def plan-empty () -> Plan (PlanData nil nil (map) nil))
 
-  ;; Append one precondition.
-  (def plan-add-pre ((p Plan) (x PPre)) -> Plan (make-plan (append (plan-pre p) (list x)) (plan-ops p) (plan-deltas p)))
+  ;; Append one precondition in O(1) via reversed-cons.
+  (def plan-add-pre ((p Plan) (x PPre)) -> Plan
+    (match p ((PlanData pr op dm kr) (PlanData (cons x pr) op dm kr))))
 
-  ;; Append one op.
-  (def plan-add-op ((p Plan) (x POp)) -> Plan (make-plan (plan-pre p) (append (plan-ops p) (list x)) (plan-deltas p)))
+  ;; Append one op in O(1) via reversed-cons.
+  (def plan-add-op ((p Plan) (x POp)) -> Plan
+    (match p ((PlanData pr op dm kr) (PlanData pr (cons x op) dm kr))))
 
-  ;; Add delta d to shard s.
+  ;; Add delta d to shard s in O(1) amortized HAMT time, preserving first-seen shard order.
   (def plan-add-delta ((p Plan) (s i64) (d i64)) -> Plan
-    (make-plan (plan-pre p) (plan-ops p) (plan-merge-deltas (plan-deltas p) s d nil)))
+    (match p
+      ((PlanData pr op dm kr)
+       (if (has dm s)
+         (PlanData pr op (put dm s (fx+ (get-or dm s 0) d)) kr)
+         (PlanData pr op (put dm s d) (cons s kr))))))
 
-  ;; Merge (s . d) into an association list of shard deltas.
+  ;; Merge (s . d) into an association list of shard deltas without quadratic append.
   (def plan-merge-deltas ((ds (list (pair i64 i64))) (s i64) (d i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
     (cond
       ((null ds) (reverse (cons (cons s d) acc)))
-      ((fx= (car (car ds)) s) (append (reverse acc) (cons (cons s (fx+ (cdr (car ds)) d)) (cdr ds))))
+      ((fx= (car (car ds)) s) (rev-append-deltas acc (cons (cons s (fx+ (cdr (car ds)) d)) (cdr ds))))
       (t (plan-merge-deltas (cdr ds) s d (cons (car ds) acc)))))
 
   ;; Pinned consume of an observed challenge row: (rv, bind-tag) precondition, delete and shard decrement.
@@ -502,7 +543,9 @@
 
   ;; Close a plan: one net counter write per shard with its capacity check.
   (def plan-finish ((p Plan) (base i64) (cs (list Ctr)) (caps AuthCaps)) -> (res/Result Plan str)
-    (finish-loop (make-plan (plan-pre p) (plan-ops p) nil) base (plan-deltas p) cs caps))
+    (match p
+      ((PlanData pr op dm kr)
+       (finish-loop (PlanData pr op (map) nil) base (deltas-from-keys kr dm nil) cs caps))))
 
   ;; Rotation inputs: the old sid S1 (its slot, owner tag, observed stepup-ok and pending rows, absolute expiry and
   ;; uid), the epoch to pin (ep-tid, uid, epoch; uid 0 skips), the consumed pending row, the new sid S2 (slot pk,
@@ -550,9 +593,14 @@
                 (x (rotin-extra r)))
            (res/Ok (plan-merge p9 x)))))))
 
-  ;; Concatenate two plans (preconditions, ops, shard deltas summed).
+  ;; Concatenate two plans in O(|x|) (preconditions, ops, shard deltas summed in insertion order).
   (def plan-merge ((a Plan) (x Plan)) -> Plan
-    (merge-ds (make-plan (append (plan-pre a) (plan-pre x)) (append (plan-ops a) (plan-ops x)) (plan-deltas a)) (plan-deltas x)))
+    (match a
+      ((PlanData apr aop adm akr)
+       (match x
+         ((PlanData xpr xop xdm xkr)
+          (merge-ds (PlanData (rev-append-pre (reverse xpr) apr) (rev-append-op (reverse xop) aop) adm akr)
+            (deltas-from-keys xkr xdm nil)))))))
 
   ;; Fold a shard delta list into p.
   (def- merge-ds ((p Plan) (ds (list (pair i64 i64)))) -> Plan

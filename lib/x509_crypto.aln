@@ -105,19 +105,79 @@
       ((or (fx< width 0) (fx> width 4096)) (r/Err "x509_crypto: invalid integer byte width"))
       (t (uint->bytes-loop x width nil))))
 
-  ;; Count significant bits of a positive 32-bit fixnum.
-  (def- fx-bit-len ((v i64) (acc i64)) -> i64
-    (if (fx<= v 0) acc (fx-bit-len (fxshr v 1) (fx+ acc 1))))
+  ;; Frozen power-of-two BigInt thresholds 2^60..2^3840 for O(log W) binary bit-length search.
+  (def- pow2-60 () -> int 1152921504606846976)
 
-  ;; Compute the exact bit length of a non-negative integer (0 for x <= 0).
-  (def- int-bit-len-loop ((x int) (bits i64)) -> i64
-    (if (< x 4294967296)
-      (fx+ bits (fx-bit-len (narrow-i64 x) 0))
-      (int-bit-len-loop (/ x 4294967296) (fx+ bits 32))))
+  ;; Threshold 2^120.
+  (def- pow2-120 () -> int 1329227995784915872903807060280344576)
 
-  ;; Return the exact bit length of non-negative exact integer x.
+  ;; Threshold 2^240.
+  (def- pow2-240 () -> int 1766847064778384329583297500742918515827483896875618958121606201292619776)
+
+  ;; Threshold 2^480.
+  (def- pow2-480 () -> int 3121748550315992231381597229793166305748598142664971150859156959625371738819765620120306103063491971159826931121406622895447975679288285306290176)
+
+  ;; Threshold 2^960.
+  (def- pow2-960 () -> int 9745314011399999080353382387875188310876226857595007526867906457212948690766426102465615065882010259225304916231408668183459169865203094046577987296312653419531277699956473029870789655490053648352799593479218378873685597925394874945746363615468965612827738803104277547081828589991914110976)
+
+  ;; Threshold 2^1920.
+  (def- pow2-1920 () -> int 94971145180789141405469863695884969990692470634685116742800956330585166286696033875105787408321105016172948848387979899381078776548058719274153038481919330076987462588432197778346974895637755344856609332899271782077461008182119361693275785914457910967149403472811089067095457018656127063791202559391107981952290497413671516189054715030212151457729925746607341068107450556036691253445520158175442766273106804460580598760425795931407058821363012979657287013264796313022267140908229491284859997425339970007394059640858536497878915778164024704513828250590897948604589281308443672576)
+
+  ;; Threshold 2^3840.
+  (def- pow2-3840 () -> int 9019518416950528558373478086511232658951474842525520401496114928154304263954966638953020103274038169821978036310387105187439981983038679543190552246151273693942430142430214083685203206060500793611640634047888641084801170845605063334103743639179436252101154643375533557849579891726251950146428978850105516362034204960607121369958942503226437204196452448471269253300696978879636095437453409277681885696982308658433120767281076066105051771156066244607221345945266065486445664418226651139092674586681359212098059833861221228710626721320869724746184863955622162546234638825771342548855451709230916475881564603234959416156932444801211659142200921408360597108039135985669806212057156206663539212378905677937882406546561037396635425165843343857133953586158290319569289376437788637610819165094090272546217161805776234786903154610120291328498719159205664801129636695538349715728280593823253491223728898318034697583114552626234434370877814140762055366083260852745620423716424511260012738181745813374647152733067517775871845874530787928515094116349419316639753203075339289947427722432809910728602878067223827332337510877965115796034585470544985654584014864170694475776)
+
+  ;; Count significant bits of a positive 60-bit fixnum in O(1) via hardware i64-clz.
+  (def- fx-bit-len ((v i64)) -> i64
+    (if (fx<= v 0) 0 (fx- 64 (i64-clz v))))
+
+  ;; Descend frozen power-of-two thresholds from idx down to 0, dividing only when x >= 2^s.
+  (def- int-bit-len-desc-tab ((x int) (idx i64) (s i64) (bits i64)) -> i64
+    (cond
+      ((fixnump x) (fx+ bits (fx-bit-len x)))
+      ((fx< idx 0) (fx+ bits (fx-bit-len (if (fixnump x) x 0))))
+      (t
+       (let ((p (case idx
+                  (0 (pow2-60)) (1 (pow2-120)) (2 (pow2-240))
+                  (3 (pow2-480)) (4 (pow2-960)) (else (pow2-1920)))))
+         (if (< x p)
+           (int-bit-len-desc-tab x (fx- idx 1) (fxshr s 1) bits)
+           (int-bit-len-desc-tab (/ x p) (fx- idx 1) (fxshr s 1) (fx+ bits s)))))))
+
+  ;; Descend dynamically squared thresholds (>= 2^3840) before handing off to the frozen table.
+  (def- int-bit-len-desc-dyn ((x int) (stk (list (pair i64 int))) (bits i64)) -> i64
+    (cond
+      ((fixnump x) (fx+ bits (fx-bit-len x)))
+      ((null stk) (int-bit-len-desc-tab x 5 1920 bits))
+      (t
+       (let* ((e (car stk)) (s (car e)) (p (cdr e)))
+         (if (< x p)
+           (int-bit-len-desc-dyn x (cdr stk) bits)
+           (int-bit-len-desc-dyn (/ x p) (cdr stk) (fx+ bits s)))))))
+
+  ;; Ascend beyond 2^7680 for arbitrarily wide BigInts without computing an unused top square.
+  (def- int-bit-len-asc-dyn ((x int) (s i64) (p int) (stk (list (pair i64 int)))) -> i64
+    (let ((q (/ x p)))
+      (if (< q p)
+        (int-bit-len-desc-dyn q stk s)
+        (int-bit-len-asc-dyn x (fx+ s s) (* p p) (cons (cons s p) stk)))))
+
+  ;; Return the exact bit length of non-negative exact integer x (0 for x <= 0), O(1) for fixnums and O(log W) for BigInts.
   (def int-bit-len ((x int)) -> i64
-    (if (<= x 0) 0 (int-bit-len-loop x 0)))
+    (cond
+      ((<= x 0) 0)
+      ((fixnump x) (fx- 64 (i64-clz x)))
+      ((< x (pow2-120)) (let ((q (/ x (pow2-60)))) (fx+ 60 (fx-bit-len (if (fixnump q) q 0)))))
+      ((< x (pow2-240)) (int-bit-len-desc-tab (/ x (pow2-120)) 0 60 120))
+      ((< x (pow2-480)) (int-bit-len-desc-tab (/ x (pow2-240)) 1 120 240))
+      ((< x (pow2-960)) (int-bit-len-desc-tab (/ x (pow2-480)) 2 240 480))
+      ((< x (pow2-1920)) (int-bit-len-desc-tab (/ x (pow2-960)) 3 480 960))
+      ((< x (pow2-3840)) (int-bit-len-desc-tab (/ x (pow2-1920)) 4 960 1920))
+      (t
+       (let* ((p3840 (pow2-3840))
+              (q (/ x p3840)))
+         (if (< q p3840)
+           (int-bit-len-desc-tab q 5 1920 3840)
+           (int-bit-len-asc-dyn x 7680 (* p3840 p3840) (list (cons 3840 p3840))))))))
 
   ;; Repeat modular squaring count times without division or parity checks.
   (def- mod-sqrs ((x int) (count i64) (m int)) -> int

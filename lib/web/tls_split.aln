@@ -22,7 +22,7 @@
     TlsAccMsg TlsStopReply
     TlsWebServer make-tlswebserver tlswebserver-port tlswebserver-stop-pids
     tls-web-server-start tls-web-server-start-opts tls-web-server-port
-    tls-web-server-stop tls-web-server-stop-deadline)
+    tls-web-server-stop tls-web-server-stop-deadline tls-head-scan-chunk)
 
   (import result :as res)
   (import crypto :as crypto)
@@ -143,29 +143,38 @@
         ((fx= n 22) (equal lk "x-content-type-options"))
         (t nil))))
 
-  ;; Convert response header pairs into a lowercase H2 map: strips forbidden headers, comma-joins Vary and the
-  ;; validated :early-hint Link values (into the :early-hints key acr_h2 turns into an interim 103 HEADERS frame),
-  ;; and fails closed if >1 Set-Cookie is present (acr_h2 H2RespMap is map-keyed and cannot carry multiple Set-Cookie).
-  (def- pairs-to-h2-map ((hs (list (pair str str))) (acc (map str str)) (sc-cnt i64)) -> (res/Result (map str str) str)
+  ;; Linear inner loop for pairs-to-h2-map, collecting Vary and :early-hints in reversed lists to avoid O(K^2) cat.
+  (def- pairs-to-h2-map-loop ((hs (list (pair str str))) (acc (map str str)) (sc-cnt i64)
+                              (vary-rev (list str)) (eh-rev (list str))) -> (res/Result (map str str) str)
     (if (null hs)
-      (res/Ok acc)
+      (let* ((a1 (if (null vary-rev) acc
+                   (put acc "vary" (if (null (cdr vary-rev)) (car vary-rev) (string-join (reverse vary-rev) ", ")))))
+             (a2 (if (null eh-rev) a1
+                   (put a1 ":early-hints" (if (null (cdr eh-rev)) (car eh-rev) (string-join (reverse eh-rev) ", "))))))
+        (res/Ok a2))
       (let* ((kv (car hs))
              (lk (hdr-lower (car kv)))
              (v (cdr kv)))
         (cond
           ((h2-strip-hdr-p lk)
-           (pairs-to-h2-map (cdr hs) acc sc-cnt))
+           (pairs-to-h2-map-loop (cdr hs) acc sc-cnt vary-rev eh-rev))
           ((equal lk "set-cookie")
            (if (fx>= sc-cnt 1)
              (res/Err "h2: multiple Set-Cookie headers unsupported by map-keyed acr_h2 transport")
-             (pairs-to-h2-map (cdr hs) (put acc lk v) (fx+ sc-cnt 1))))
+             (pairs-to-h2-map-loop (cdr hs) (put acc lk v) (fx+ sc-cnt 1) vary-rev eh-rev)))
           ((equal lk "vary")
-           (let ((prev (get acc "vary")))
-             (pairs-to-h2-map (cdr hs) (put acc "vary" (if (null prev) v (cat prev ", " v))) sc-cnt)))
+           (pairs-to-h2-map-loop (cdr hs) acc sc-cnt (cons v vary-rev) eh-rev))
           ((wt/early-hint-field-p lk)
-           (let ((prev (get acc ":early-hints")))
-             (pairs-to-h2-map (cdr hs) (put acc ":early-hints" (if (null prev) v (cat prev ", " v))) sc-cnt)))
-          (t (pairs-to-h2-map (cdr hs) (put acc lk v) sc-cnt))))))
+           (pairs-to-h2-map-loop (cdr hs) acc sc-cnt vary-rev (cons v eh-rev)))
+          (t (pairs-to-h2-map-loop (cdr hs) (put acc lk v) sc-cnt vary-rev eh-rev))))))
+
+  ;; Convert response header pairs into a lowercase H2 map: strips forbidden headers, comma-joins Vary and the
+  ;; validated :early-hint Link values (into the :early-hints key acr_h2 turns into an interim 103 HEADERS frame),
+  ;; and fails closed if >1 Set-Cookie is present (acr_h2 H2RespMap is map-keyed and cannot carry multiple Set-Cookie).
+  (def- pairs-to-h2-map ((hs (list (pair str str))) (acc (map str str)) (sc-cnt i64)) -> (res/Result (map str str) str)
+    (let ((v0 (get acc "vary"))
+          (e0 (get acc ":early-hints")))
+      (pairs-to-h2-map-loop hs acc sc-cnt (if (null v0) nil (list v0)) (if (null e0) nil (list e0)))))
 
   ;; Fail-closed plain-text H2 response carrying the canonical nosniff header.
   (def- h2-plain-resp ((st i64) (msg str)) -> h2/H2RespMap
@@ -253,7 +262,25 @@
         (h2fastctx-trace-resp ctx)
         (webresp-to-h2 meth (funcall handler (h2-to-webreq hreq peer-cert ctx) (tls-req-env wall-off-s)) ctx))))
 
-  ;; Incremental O(N) TLS header reader: scans only 3-byte overlap tail + new chunk, concatenating ONCE on delimiter.
+  ;; Scan one incoming TLS header chunk against the <=3-byte overlap tail without copying cstr.
+  ;; Returns (hend . next-tail): hend >= 0 is the exact stream offset of "\r\n\r\n", or -1 if absent.
+  (def tls-head-scan-chunk ((tail str) (cstr str) (tot i64)) -> (pair i64 str)
+    (let* ((tl (len tail))
+           (cl (len cstr))
+           (bridge (if (fx= tl 0) "" (cat tail (if (fx> cl 3) (sub cstr 0 3) cstr))))
+           (bhit (if (fx= tl 0) -1 (string-find bridge "\r\n\r\n" 0))))
+      (if (fx>= bhit 0)
+        (cons (fx+ (fx- tot tl) bhit) "")
+        (let ((chit (string-find cstr "\r\n\r\n" 0)))
+          (if (fx>= chit 0)
+            (cons (fx+ tot chit) "")
+            (let ((ntail (cond
+                           ((fx>= cl 3) (sub cstr (fx- cl 3) cl))
+                           ((fx= tl 0) cstr)
+                           (t (let ((bl (len bridge))) (if (fx>= bl 3) (sub bridge (fx- bl 3) bl) bridge))))))
+              (cons -1 ntail)))))))
+
+  ;; Incremental O(N) TLS header reader: scans a <=6-byte boundary bridge + cstr in-place and flattens once via bytes-concat.
   (def- tls-read-head ((conn tls/TLSConnection) (chunks (list str)) (tail str) (tot i64) (max-bytes i64) (dl-ns i64))
     -> (pair (? tls/TLSConnection) (res/Result (pair str i64) i64)) !io
     (if (fx>= tot max-bytes)
@@ -266,17 +293,16 @@
               (cons (if (null rd) nil (car rd)) (res/Err 0))
               (let* ((c1 (car rd))
                      (cstr (cdr rd))
-                     (probe (if (fx= (len tail) 0) cstr (cat tail cstr)))
-                     (phit (string-find probe "\r\n\r\n" 0))
+                     (sc (tls-head-scan-chunk tail cstr tot))
+                     (hend (car sc))
                      (chunks1 (cons cstr chunks))
                      (tot1 (fx+ tot (len cstr))))
-                (if (fx>= phit 0)
-                  (let* ((full (bytes-concat (reverse chunks1)))
-                         (hend (fx+ (fx- tot (len tail)) phit)))
-                    (if (fx> hend max-bytes) (cons c1 (res/Err 431)) (cons c1 (res/Ok (cons full hend)))))
-                  (let* ((plen (len probe))
-                         (ntail (if (fx>= plen 3) (sub probe (fx- plen 3) plen) probe)))
-                    (tls-read-head c1 chunks1 ntail tot1 max-bytes dl-ns))))))))))
+                (if (fx>= hend 0)
+                  (if (fx> hend max-bytes)
+                    (cons c1 (res/Err 431))
+                    (let ((full (if (null chunks) cstr (bytes-concat (reverse chunks1)))))
+                      (cons c1 (res/Ok (cons full hend)))))
+                  (tls-read-head c1 chunks1 (cdr sc) tot1 max-bytes dl-ns)))))))))
 
   ;; Check initial leftover buffer first before reading more TLS records for header delimiter.
   (def- tls-read-head-init ((conn tls/TLSConnection) (buf str) (max-bytes i64) (dl-ns i64))
