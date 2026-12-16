@@ -1,0 +1,165 @@
+;;; tests/multi_target/fixtures/leaf_cabi/pc_g2w3.aln -- Wave G2-3 leaf C-ABI live fixture (8 Tier-1 + 3 Tier-2 + 2 Tier-0 neg):
+;;;   1. R18cse pure-op CSE across 4-lane pointer reads (`g2w3_ptr4_sum` -> Tier 1, single shr per iter).
+;;;   2. Rule (g) guarded `ffi-ptr-add` co-advancing pointer loops (`g2w3_two_ptr_sum` & `g2w3_two_ptr_r0` -> Tier 1).
+;;;   3. `l.cvt.i64.f64` leaf support & IEEE-754 >2^53 outward rounding (`g2w3_f64_to_i64` & `g2w3_f64_near_p53` -> Tier 1).
+;;;   4. Caller-stack params in `"leaf-c-abi"` (`g2w3_nine_arg_t2`, `g2w3_nine_arg_used_t2`, `g2w3_nine_arg_live9_t2` -> Tier 2).
+;;;   5. Coalesced signed 61-bit `i64`/`int` entry guards (`g2w3_six_i64_coal`, `g2w3_four_i64_w64`, `g2w3_mixed_fp_i64` -> Tier 1).
+;;;   6. Fail-closed Tier-0 negative controls (`g2w3_neg_fp_then_bail`, `g2w3_neg_unbounded_ptr`).
+
+;; 1. R18cse: 4-lane pointer read loop with shared tagged pointer `q` -> Tier 1 across all 3 arches.
+(def- g2w3-ptr4-loop ((q int) (qend int) (acc int)) -> i64 !ffi
+  (if (>= q qend)
+    (let ((af (u64-and acc 1152921504606846975))) (if (fixnump af) af 0))
+    (let* ((w0 (u64 (ffi-read-i64 q 0)))
+           (w1 (u64 (ffi-read-i64 q 8)))
+           (w2 (u64 (ffi-read-i64 q 16)))
+           (w3 (u64 (ffi-read-i64 q 24))))
+      (if (u64= (u64-shr (u64-or (u64-or w0 w1) (u64-or w2 w3)) 40) 0)
+        (g2w3-ptr4-loop (ffi-ptr-add q 32) qend (u64+ acc (u64+ (u64+ w0 w1) (u64+ w2 w3))))
+        -2))))
+
+(def g2w3-ptr4-sum-fn ((p int) (n int)) -> int !ffi
+  (if (or (= p 0) (<= n 0) (> n 64)) -1
+    (let ((n4 (if (fixnump n) (fxand n -4) 0)))
+      (g2w3-ptr4-loop (ffi-ptr-add p 0) (ffi-ptr-add p (fxshl n4 3)) (u64 0)))))
+
+;; 2a. Rule (g) guarded `ffi-ptr-add`: two co-advancing pointers bounded by one guard -> Tier 1 across all 3 arches.
+(def- g2w3-two-ptr-loop ((qa int) (qb int) (qmid int) (alo int) (ahi int)) -> i64 !ffi
+  (if (>= qa qmid)
+    (let ((lf (u64-and (u64+ alo ahi) 1152921504606846975))) (if (fixnump lf) lf 0))
+    (let* ((w0 (u64 (ffi-read-i64 qa 0)))
+           (w1 (u64 (ffi-read-i64 qa 8)))
+           (w2 (u64 (ffi-read-i64 qb 0)))
+           (w3 (u64 (ffi-read-i64 qb 8))))
+      (if (u64= (u64-shr (u64-or (u64-or w0 w1) (u64-or w2 w3)) 40) 0)
+        (g2w3-two-ptr-loop (ffi-ptr-add qa 16) (ffi-ptr-add qb 16) qmid (u64+ alo (u64+ w0 w1)) (u64+ ahi (u64+ w2 w3)))
+        -2))))
+
+(def g2w3-two-ptr-sum-fn ((p int) (n int)) -> int !ffi
+  (if (or (= p 0) (<= n 0) (> n 64)) -1
+    (let* ((n4 (if (fixnump n) (fxand n -4) 0))
+           (qmid (ffi-ptr-add p (fxshl n4 2))))
+      (g2w3-two-ptr-loop (ffi-ptr-add p 0) qmid qmid (u64 0) (u64 0)))))
+
+;; 2b. Rule (g) guarded `ffi-ptr-add` on compact byte loop (`jump` loop header + R0-split fallback) -> Tier 1.
+(def- g2w3-two-u8-loop ((qa int) (qb int) (qmid int) (acc i64)) -> i64 !ffi
+  (if (>= qa qmid) acc
+    (let* ((b0 (ffi-read-u8 qa 0))
+           (b1 (ffi-read-u8 qb 0)))
+      (g2w3-two-u8-loop (ffi-ptr-add qa 8) (ffi-ptr-add qb 8) qmid (fx+ acc (fx+ b0 (fx* b1 3)))))))
+
+(def g2w3-two-ptr-r0-fn ((p int) (n int)) -> int !ffi
+  (if (or (= p 0) (<= n 0) (> n 64)) -1
+    (let* ((n8 (if (fixnump n) (fxand n -8) 0))
+           (qmid (ffi-ptr-add p (fxshr n8 1))))
+      (g2w3-two-u8-loop (ffi-ptr-add p 0) qmid qmid 0))))
+
+;; 3. `l.cvt.i64.f64` pure Tier-1 leaf via FP-reciprocal `(f64/ 2^52 (f64 d))` + linear `(f64+ (f64* (f64 d) 2.5) 0.25)` -> Tier 1.
+(def g2w3-f64-to-i64-fn ((d int) (bias int)) -> int
+  (if (and (fixnump d) (fx>= d 3) (fx<= d 1000000) (fixnump bias) (fx>= bias -1000000) (fx<= bias 1000000))
+    (let ((q (f64->int (f64/ 4503599627370496.0 (f64 d))))
+          (s (f64->int (f64+ (f64* (f64 d) 2.5) 0.25))))
+      (fx+ (if (fixnump q) (fxand q 1048575) 0) (fx+ (if (fixnump s) s 0) bias)))
+    -1))
+
+;; 4a. 9-arg Tier-2 export with dead caller-stack args (`g, h, i` unused) -> Tier 2 across x86-64/Win64/AArch64.
+(def g2w3-nine-arg-t2-fn ((a int) (b int) (c int) (d int) (e int) (f int) (g int) (h int) (i int)) -> int !ffi
+  (if (or (not (fixnump b)) (fx< b 0) (fx> b 4096) (= a 0))
+    -1
+    (if (fx<= b 8)
+      (fx+ (ffi-read-u8 a 0) (if (fixnump b) b 0))
+      (len (ffi-read-str a b)))))
+
+;; 4b. 9-arg Tier-2 export mixing live (`g`, `h`) and dead (`i`) caller-stack args -> Tier 2 across all 3 arches.
+(def g2w3-nine-arg-used-t2-fn ((a int) (b int) (c int) (d int) (e int) (f int) (g int) (h int) (i int)) -> int !ffi
+  (if (or (not (fixnump b)) (fx< b 0) (fx> b 4096) (= a 0))
+    -1
+    (if (fx<= b 8)
+      (let ((gv (if (and (fixnump g) (fx>= g -100000) (fx<= g 100000)) g 0))
+            (hv (if (and (fixnump h) (fx>= h -100000) (fx<= h 100000)) h 0)))
+        (fx+ (ffi-read-u8 a 0) (fx+ gv (fx* hv 3))))
+      (len (ffi-read-str a b)))))
+
+;; 5a. Coalesced signed 61-bit `i64` entry check on 6-GPR SysV (all 6 args `i64`) -> Tier 1 across all 3 arches.
+(def g2w3-six-i64-coal-fn ((a int) (b int) (c int) (d int) (e int) (f int)) -> int
+  (if (and (fixnump a) (fixnump b) (fixnump c) (fixnump d) (fixnump e) (fixnump f))
+    (fx+ (fxand a 65535)
+         (fx+ (fxand b 65535)
+              (fx+ (fxand c 65535)
+                   (fx+ (fxand d 65535)
+                        (fx+ (fxand e 65535) (fxand f 65535))))))
+    -99))
+
+;; 5b. Coalesced signed 61-bit `i64` entry check on 4-GPR Win64 / SysV / AArch64 -> Tier 1 across all 3 arches.
+(def g2w3-four-i64-w64-fn ((a int) (b int) (c int) (d int)) -> int
+  (if (and (fixnump a) (fixnump b) (fixnump c) (fixnump d))
+    (fx+ (fxand a 65535)
+         (fx+ (fxand b 65535)
+              (fx+ (fxand c 65535) (fxand d 65535))))
+    -88))
+
+;; 3b. `l.cvt.i64.f64` IEEE-754 outward rounding regression near `2^53` and `2^59`:
+;; at `x = 2^59 - 1`, `(f64 x)` rounds up to `2^59`, so `(fx> q 576460752303423487)` MUST evaluate true (`+1`), not fold!
+(def g2w3-f64-near-p53-fn ((x int)) -> int
+  (if (and (fixnump x) (fx>= x 0) (fx<= x 576460752303423487))
+    (let ((q (f64->int (f64 x))))
+      (if (fixnump q)
+        (if (fx> q 576460752303423487) (fx+ q 1) q)
+        -2))
+    -1))
+
+;; 4c. 9-arg Tier-2 export with LIVE 9th caller-stack argument (`i`, live `[x29+16]` on AArch64) -> Tier 2 across all 3 arches.
+(def g2w3-nine-arg-live9-t2-fn ((a int) (b int) (c int) (d int) (e int) (f int) (g int) (h int) (i int)) -> int !ffi
+  (if (or (not (fixnump b)) (fx< b 0) (fx> b 4096) (= a 0))
+    -1
+    (if (fx<= b 8)
+      (let ((iv (if (and (fixnump i) (fx>= i -100000) (fx<= i 100000)) i 0)))
+        (fx+ (ffi-read-u8 a 0) (fx* iv 5)))
+      (len (ffi-read-str a b)))))
+
+;; 5c. Coalesced signed 61-bit `i64` entry check with interleaved `f64` arguments (positional Win64 / independent GPR SysV & AArch64).
+(def g2w3-mixed-fp-i64-fn ((x f64) (a int) (y f64) (b int)) -> int
+  (if (and (fixnump a) (fixnump b))
+    (let ((z (f64+ x y)))
+      (fx+ (if (f64> z 0.0) 7 3) (fx+ (fxand a 65535) (fxand b 65535))))
+    -66))
+
+;; 6a. Fail-closed Tier-0 negative: unbounded `f64` param converted by `f64->int` before bailout -> Tier 0.
+(def g2w3-neg-fp-then-bail-fn ((x f64) (p int)) -> int !ffi
+  (if (not (= p 0))
+    (let ((q (f64->int x)))
+      (if (and (fixnump q) (fx> q 0))
+        (fx+ (fxand q 65535) (ffi-read-u8 p 0))
+        (len (ffi-read-str p 16))))
+    -1))
+
+;; 6b. Fail-closed Tier-0 negative: unbounded co-advancing pointer with unchecked slow pred -> Tier 0.
+(def- g2w3-neg-unb-loop ((qa int) (qb int) (qmid int) (acc i64)) -> i64 !ffi
+  (if (>= qa qmid) acc
+    (let ((w0 (ffi-read-u8 qa 0))
+          (w1 (ffi-read-u8 qb 0)))
+      (g2w3-neg-unb-loop (ffi-ptr-add qa 1) (ffi-ptr-add qb 1048576) qmid (fx+ acc (fx+ w0 w1))))))
+
+(def g2w3-neg-unbounded-ptr-fn ((p int) (n int)) -> int !ffi
+  (if (or (= p 0) (<= n 0) (> n 64)) -1
+    (g2w3-neg-unb-loop (ffi-ptr-add p 0) (ffi-ptr-add p 0) (ffi-ptr-add p n) 0)))
+
+(export-c "g2w3_ptr4_sum"         g2w3-ptr4-sum-fn         ((p c-ptr) (n i64)) -> i64 :on-error -77)
+(export-c "g2w3_two_ptr_sum"      g2w3-two-ptr-sum-fn      ((p c-ptr) (n i64)) -> i64 :on-error -77)
+(export-c "g2w3_two_ptr_r0"       g2w3-two-ptr-r0-fn       ((p c-ptr) (n i64)) -> i64 :on-error -77)
+(export-c "g2w3_f64_to_i64"       g2w3-f64-to-i64-fn       ((d i64) (bias i64)) -> i64 :on-error -77)
+(export-c "g2w3_f64_near_p53"     g2w3-f64-near-p53-fn     ((x i64)) -> i64 :on-error -77)
+(export-c "g2w3_nine_arg_t2"      g2w3-nine-arg-t2-fn
+  ((a c-ptr) (b int) (c c-ptr) (d int) (e int) (f int) (g c-ptr) (h int) (i c-ptr)) -> int :on-error -77)
+(export-c "g2w3_nine_arg_used_t2" g2w3-nine-arg-used-t2-fn
+  ((a c-ptr) (b int) (c c-ptr) (d int) (e int) (f int) (g int) (h int) (i c-ptr)) -> int :on-error -77)
+(export-c "g2w3_nine_arg_live9_t2" g2w3-nine-arg-live9-t2-fn
+  ((a c-ptr) (b int) (c c-ptr) (d int) (e int) (f int) (g c-ptr) (h int) (i int)) -> int :on-error -77)
+(export-c "g2w3_six_i64_coal"     g2w3-six-i64-coal-fn
+  ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64 :on-error -77)
+(export-c "g2w3_four_i64_w64"     g2w3-four-i64-w64-fn
+  ((a i64) (b i64) (c i64) (d i64)) -> i64 :on-error -77)
+(export-c "g2w3_mixed_fp_i64"     g2w3-mixed-fp-i64-fn
+  ((x f64) (a i64) (y f64) (b i64)) -> i64 :on-error -77)
+(export-c "g2w3_neg_fp_then_bail" g2w3-neg-fp-then-bail-fn ((x f64) (p c-ptr)) -> i64 :on-error -77)
+(export-c "g2w3_neg_unbounded_ptr" g2w3-neg-unbounded-ptr-fn ((p c-ptr) (n i64)) -> i64 :on-error -77)

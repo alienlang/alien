@@ -54,6 +54,7 @@
 (import leaf_cabi_w4h :as w4h)
 (import leaf_cabi_g2w1 :as g2w1)
 (import leaf_cabi_g2w2 :as g2w2)
+(import leaf_cabi_g2w3 :as g2w3)
 
 ;; Record one check into (pass fail mand-skip opt-skip) counters and print PASS or FAIL.
 (def- lc-chk ((st (list i64)) (name str) (ok bool)) -> (list i64) !io
@@ -1302,7 +1303,9 @@
          (_h11 (print "=== Expanded Leaf Promoter: R8e Cold-Error Outlining, R5a 2048B/f64-vec, R17 XXH64/JSON/LEB128 ==="))
          (s3i (g2w1/g2w1-run s3h comp alien dir))
          (_h12 (print "=== Wave G2-2: R3 Dynamic/Loop-Disp, R5a u8-vec Words, Wide .rodata LUT, R5u64 Imm, R8ncro & Coalesced Entry Guards ==="))
-         (s3 (g2w2/g2w2-run s3i comp alien dir)))
+         (s3j (g2w2/g2w2-run s3i comp alien dir))
+         (_h13 (print "=== Wave G2-3: R18cse Pure-Op CSE, Guarded Lockstep ffi-ptr-add, l.cvt.i64.f64, 9-Arg Dead Stack Params & Coalesced Signed i64 Guards ==="))
+         (s3 (g2w3/g2w3-run s3j comp alien dir)))
     (sh/rm-rf dir)
     (print (cat "=== leaf_cabi_test: PASS=" (str (nth 0 s3)) " FAIL=" (str (nth 1 s3))
                 " SKIP=" (str (fx+ (nth 2 s3) (nth 3 s3))) " ==="))
