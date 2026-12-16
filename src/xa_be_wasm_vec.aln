@@ -677,7 +677,7 @@
          (ufn-set (cdr idx))
          (lbl-rev (xa-be-wasm-ufn-lbl-rev fn-lbl-map (map-keys fn-lbl-map) (map)))
          (r0 (xa-air-ipa-fwd-names cbs (xa-be-wasm-exp-targets exps nil)))
-         (r1 (if (and (stringp top-fn) (not (null (get ufn-set top-fn))))
+         (r1 (if (and (not (null (xa-cmod-xcmtops cmod))) (stringp top-fn) (not (null (get ufn-set top-fn))))
                (cons top-fn r0) r0))
          (r2 (if lib-p
                r1

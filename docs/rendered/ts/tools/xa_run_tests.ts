@@ -2877,6 +2877,7 @@ export function xrtMtMlJobs(cfg: unknown): unknown {
     xrtCmdJob("rt-gc-hamt-pvec-speed", "", xrtAlnScript(repo, "tests/multi_target/rt_gc_hamt_pvec_speed_test.aln", null), env, wd, 180n),
     xrtCmdJob("r2-ext-bytes", "", xrtAlnScript(repo, "tests/multi_target/r2_ext_bytes_test.aln", null), env, wd, 180n),
     xrtCmdJob("lib-bss-gc-cap", "", xrtAlnScript(repo, "tests/multi_target/lib_bss_gc_cap_test.aln", null), env, wd, 180n),
+    xrtCmdJob("lib-os-rt-floor", "", xrtAlnScript(repo, "tests/multi_target/lib_os_rt_floor_test.aln", null), env, wd, 180n),
     xrtCmdJob("p5-a64-leaf-export", "", xrtAlnScript(repo, "tests/multi_target/p5_a64_leaf_export_test.aln", null), env, wd, 180n),
     xrtCmdJob("p7-leaf-export-parity", "", xrtAlnScript(repo, "tests/multi_target/p7_leaf_export_parity_test.aln", null), env, wd, 180n),
     xrtCmdJob("leaf-cabi", "", xrtAlnScript(repo, "tests/multi_target/leaf_cabi_test.aln", null), env, wd, 180n),

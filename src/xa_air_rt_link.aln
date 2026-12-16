@@ -476,8 +476,8 @@
                   (cons "rt_b_u8_vec_len"
                     (cons "rt_b_slice_ref" (cons "rt_w1d_hnode_eq" acc))))))))))))
 
-;; Extracts all direct and implicit runtime routine dependencies from one lowered AIR instruction for tree shaking.
-(def xa-air-rt-shake-fn-refs-inst (ins acc)
+;; Extracts all direct and implicit runtime routine dependencies from one lowered AIR instruction (`fpx-soft-p` = nil on AArch64).
+(def- xa-air-rt-shake-fn-refs-inst-opts (ins fpx-soft-p acc)
   (let* ((op0 (xa-air-inst-op ins))
          (op (if (stringp op0) op0 (str op0)))
          (args (xa-air-inst-args ins)))
@@ -529,17 +529,23 @@
        (cons "rt_div_zero" acc))
       ((or (equal op "l.fma") (equal op "l.fmsub") (equal op "v.fma") (equal op "l.f16.widen") (equal op "l.f16.narrow")
            (equal op "v.f16.widen") (equal op "v.f16.narrow") (equal op "l.ffloor") (equal op "l.fceil") (equal op "l.ftrunc"))
-       (let* ((ty (nth 1 (car (xa-air-inst-dsts ins))))
-              (lane (if (pairp ty) (str (nth 1 ty)) ty))
-              (lanes (if (pairp ty) (nth 2 ty) 1))
-              (rt (xa-air-fpx-soft-helper op lane lanes)))
-         ;; Wasm legalizes vector conversions into per-lane calls, rather than the native scratch ABI.
-         (cond
-           ((equal op "v.f16.widen") (cons rt (cons "rt_f16_to_f32" acc)))
-           ((equal op "v.f16.narrow") (cons rt (cons "rt_f32_to_f16" acc)))
-           (rt (cons rt acc))
-           (t acc))))
+       (if (not fpx-soft-p)
+         acc
+         (let* ((ty (nth 1 (car (xa-air-inst-dsts ins))))
+                (lane (if (pairp ty) (str (nth 1 ty)) ty))
+                (lanes (if (pairp ty) (nth 2 ty) 1))
+                (rt (xa-air-fpx-soft-helper op lane lanes)))
+           ;; Wasm legalizes vector conversions into per-lane calls, rather than the native scratch ABI.
+           (cond
+             ((equal op "v.f16.widen") (cons rt (cons "rt_f16_to_f32" acc)))
+             ((equal op "v.f16.narrow") (cons rt (cons "rt_f32_to_f16" acc)))
+             (rt (cons rt acc))
+             (t acc)))))
       (t acc))))
+
+;; Extracts all direct and implicit runtime routine dependencies from one lowered AIR instruction for tree shaking.
+(def xa-air-rt-shake-fn-refs-inst (ins acc)
+  (xa-air-rt-shake-fn-refs-inst-opts ins t acc))
 
 ;; Extracts direct and implicit runtime routine dependencies from a block terminator (tailcalls, catch-ret, traps).
 (def xa-air-rt-shake-fn-refs-term (tm acc)
@@ -569,31 +575,47 @@
         ((equal op "unreachable") (cons "rt_err_type" acc))
         (t acc)))))
 
-;; Collects runtime routine references across all instructions in a basic block.
-(def xa-air-rt-shake-scan-insts (insts i n acc)
+;; Collects runtime routine references across all instructions in a basic block (`fpx-soft-p` = nil on AArch64).
+(def- xa-air-rt-shake-scan-insts-opts (insts i n fpx-soft-p acc)
   (if (fx>= i n)
     acc
-    (xa-air-rt-shake-scan-insts insts (fx+ i 1) n
-      (xa-air-rt-shake-fn-refs-inst (xa-air-v-inst-at insts i) acc))))
+    (xa-air-rt-shake-scan-insts-opts insts (fx+ i 1) n fpx-soft-p
+      (xa-air-rt-shake-fn-refs-inst-opts (xa-air-v-inst-at insts i) fpx-soft-p acc))))
 
-;; Collects runtime routine references across all blocks and terminators of an AIR function.
-(def xa-air-rt-shake-scan-blks (blks i n acc)
+;; Collects runtime routine references across all instructions in a basic block.
+(def xa-air-rt-shake-scan-insts (insts i n acc)
+  (xa-air-rt-shake-scan-insts-opts insts i n t acc))
+
+;; Collects runtime routine references across all blocks and terminators of an AIR function with explicit `fpx-soft-p`.
+(def- xa-air-rt-shake-scan-blks-opts (blks i n fpx-soft-p acc)
   (if (fx>= i n)
     acc
     (let* ((blk (xa-air-v-blk-at blks i))
            (insts (xa-air-blk-insts blk)))
       (->> acc
-        (xa-air-rt-shake-scan-insts insts 0 (xa-air-v-ninsts insts))
+        (xa-air-rt-shake-scan-insts-opts insts 0 (xa-air-v-ninsts insts) fpx-soft-p)
         (xa-air-rt-shake-fn-refs-term (xa-air-blk-term blk))
-        (xa-air-rt-shake-scan-blks blks (fx+ i 1) n)))))
+        (xa-air-rt-shake-scan-blks-opts blks (fx+ i 1) n fpx-soft-p)))))
 
-;; Scans every function in a user AIR module to seed the runtime tree-shaker root set.
-(def xa-air-rt-shake-scan-mod-fns (fns acc)
+;; Collects runtime routine references across all blocks and terminators of an AIR function.
+(def xa-air-rt-shake-scan-blks (blks i n acc)
+  (xa-air-rt-shake-scan-blks-opts blks i n t acc))
+
+;; Scans every function in a user AIR module to seed the runtime tree-shaker root set (`fpx-soft-p` = nil on AArch64).
+(def- xa-air-rt-shake-scan-mod-fns-opts (fns fpx-soft-p acc)
   (if (null fns)
     acc
     (let ((blks (xa-air-fn-blocks (car fns))))
-      (xa-air-rt-shake-scan-mod-fns (cdr fns)
-        (xa-air-rt-shake-scan-blks blks 0 (xa-air-v-nblks blks) acc)))))
+      (xa-air-rt-shake-scan-mod-fns-opts (cdr fns) fpx-soft-p
+        (xa-air-rt-shake-scan-blks-opts blks 0 (xa-air-v-nblks blks) fpx-soft-p acc)))))
+
+;; Scans every function in a user AIR module to seed the runtime tree-shaker root set.
+(def xa-air-rt-shake-scan-mod-fns (fns acc)
+  (xa-air-rt-shake-scan-mod-fns-opts fns t acc))
+
+;; Scans every function in a user AIR module for AArch64 (omitting x86-64/Wasm32 soft-FMA/floor/f16 fallback roots).
+(def xa-air-rt-shake-scan-mod-fns-nofpx (fns acc)
+  (xa-air-rt-shake-scan-mod-fns-opts fns nil acc))
 
 ;; True when integer `n` fits in a 61-bit tagged fixnum without needing a `xbig_*` / `rt_cstr_to_num` slot.
 (def- xa-air-rt-fixnum-fits-p (n)
@@ -1177,7 +1199,7 @@
   (let* ((b0 (if (or (xa-air-rt-diet-has-sub-p nm "f64") (xa-air-rt-diet-has-sub-p nm "f32")
                      (xa-air-rt-diet-has-sub-p nm "f16") (xa-air-rt-diet-has-sub-p nm "ryu")
                      (xa-air-rt-diet-has-sub-p nm "parse_lisp")
-                     (xa-air-rt-diet-has-sub-p nm "ffi_") (xa-air-rt-diet-has-sub-p nm "json")
+                     (xa-air-rt-diet-has-sub-p nm "json")
                      (xa-air-rt-diet-has-sub-p nm "raws") (xa-air-rt-diet-has-sub-p nm "adc_")
                      (xa-air-rt-diet-has-sub-p nm "beam_") (xa-air-rt-diet-has-sub-p nm "rng_")
                      (xa-air-rt-diet-has-sub-p nm "code_rows")

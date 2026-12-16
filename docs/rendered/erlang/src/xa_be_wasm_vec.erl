@@ -1225,7 +1225,9 @@ xa_obj_shake_user_lmod_pair(Lmod, Cmod, TopFn, FnLblMap, LibP, Exps, Cbs) ->
     UfnSet = al_cdr(Idx),
     LblRev = xa_be_wasm_ufn_lbl_rev(FnLblMap, maps:keys(FnLblMap), #{}),
     R0 = xa_air_ipa_fwd_names(Cbs, xa_be_wasm_exp_targets(Exps, nil)),
-    R1 = case (is_list(TopFn) andalso (not al_null(maps:get(TopFn, UfnSet, nil)))) of
+    R1 = case ((not al_null(xa_cmod_xcmtops(Cmod))) andalso
+        is_list(TopFn) andalso
+        (not al_null(maps:get(TopFn, UfnSet, nil)))) of
         true -> al_cons(TopFn, R0);
         false -> R0
     end,

@@ -220,6 +220,7 @@ func xaBeX64RtNhrP(_ callee: Any?) -> Any? {
         !(callee == "rt_b_recv_stash_put") &&
         !(callee == "rt_ffi_memset") &&
         !(callee == "rt_fatal_str") &&
+        !(callee == "rt_b_error_str") &&
         !(callee == "rt_w1d_in_nursery") &&
         !(callee == "rt_w1d_vec_writable") &&
         !(callee == "rt_w1d_hash_seed") &&

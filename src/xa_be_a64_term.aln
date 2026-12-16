@@ -1322,7 +1322,9 @@
             (xa-be-a64-emit-trap-call (xa-be-a64-trap-label kind) fr)))
          (t (xa-be-a64-emit-trap-call (xa-be-a64-trap-label kind) fr st)))))
     ((equal opstr "unreachable")
-     (xa-be-a64-emit-trap-call "rt_err_type" fr st))
+     (if (and (pairp (car st)) (equal (car (car st)) '(bl "rt_b_error_str")))
+       (xa-be-a64-emit '(brk 0) st)
+       (xa-be-a64-emit-trap-call "rt_err_type" fr st)))
     (t (error (cat "Unknown AIR terminator in xa_be_a64: " opstr)))))
 
 ;; Gather RA locations, resolved AArch64 operands, and liveness flags for a catch handler block's parameters.

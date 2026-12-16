@@ -1991,7 +1991,7 @@
 ;; True when the `tailcall.rt` target `cname` outside the module is a runtime routine returning tagged values: a closure
 ;; dispatcher or an `rt_b_*` builtin other than `rt_b_error`, which never returns.
 (def xa-air-v-rt-tagged-val-name-p (cname)
-  (and (stringp cname) (not (equal cname "rt_b_error"))
+  (and (stringp cname) (not (equal cname "rt_b_error")) (not (equal cname "rt_b_error_str"))
        (or (equal cname "rt_call_clo") (equal cname "rt_call_clo_vec")
            (and (fx>= (len cname) 5) (equal (sub cname 0 5) "rt_b_")))))
 

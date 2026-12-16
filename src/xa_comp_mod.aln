@@ -1991,13 +1991,10 @@
           (cons e acc)
           acc)))))
 
-;; Shake unreferenced pre-interned `xq_*` quotes (and dead `xsym_*`/`xstr_*`/`xbig_*` literals not referenced by
-;; compiled code, data tables, or surviving quotes) from `cmod` before compiling `xa_init_program`.
-(def xa-air-m4b-shake-cmod-lits (cmod sst top-cres)
-  (let* ((m0 (xa-air-m4b-collect-udata-lbls (xa-cmod-xcmdata cmod)
-               (xa-air-m4b-collect-codeacc-lbls (nth 2 sst) (map))))
-         (live-m (if (null top-cres) m0 (xa-m4b-lit-rels (nth 3 top-cres) m0)))
-         (quos0 (xa-cmod-xcmquos cmod))
+;; Shake unreferenced pre-interned `xq_*` quotes and dead `xsym_*`/`xstr_*`/`xbig_*` literals not referenced in
+;; `live-m` (or by surviving quotes) from `cmod` before compiling `xa_init_program` and user data.
+(def xa-obj-shake-cmod-lits-from-refs (cmod live-m)
+  (let* ((quos0 (xa-cmod-xcmquos cmod))
          (quos1 (xa-m4b-filter-quos quos0 cmod live-m nil))
          (qs (xa-m4b-scan-qvals (xa-m4b-quos-vals quos1 nil) (map) (map) (map))))
     (if (eq qs 'bail)
@@ -2006,3 +2003,11 @@
              (strs1 (xa-m4b-filter-ord (xa-cmod-xcmstrord cmod) "xstr_" cmod live-m (nth 1 qs) nil))
              (bigs1 (xa-m4b-filter-ord (xa-cmod-xcmbigord cmod) "xbig_" cmod live-m (nth 2 qs) nil)))
         (xa-cmod-upd cmod :quos quos1 :symord syms1 :strord strs1 :bigord bigs1)))))
+
+;; Shake unreferenced pre-interned `xq_*` quotes (and dead `xsym_*`/`xstr_*`/`xbig_*` literals not referenced by
+;; compiled code, data tables, or surviving quotes) from `cmod` before compiling `xa_init_program`.
+(def xa-air-m4b-shake-cmod-lits (cmod sst top-cres)
+  (let* ((m0 (xa-air-m4b-collect-udata-lbls (xa-cmod-xcmdata cmod)
+               (xa-air-m4b-collect-codeacc-lbls (nth 2 sst) (map))))
+         (live-m (if (null top-cres) m0 (xa-m4b-lit-rels (nth 3 top-cres) m0))))
+    (xa-obj-shake-cmod-lits-from-refs cmod live-m)))

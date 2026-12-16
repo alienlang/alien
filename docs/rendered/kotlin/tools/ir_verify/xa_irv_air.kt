@@ -4250,6 +4250,7 @@ fun xavAirRtReturnsValP(cn: String?, sigm: Map<String, Any?>): Boolean {
 private fun xavAirRtTaggedValNameP(cn: String?): Boolean {
     return (stringp(cn) &&
         !(cn == "rt_b_error") &&
+        !(cn == "rt_b_error_str") &&
         (cn == "rt_call_clo" ||
             cn == "rt_call_clo_vec" ||
             (cn.length >= 5L && sub(cn, 0L, 5L) == "rt_b_")))

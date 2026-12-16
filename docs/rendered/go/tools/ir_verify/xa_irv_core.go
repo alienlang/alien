@@ -1429,6 +1429,7 @@ func xavTrapLabelP(lbl any) bool {
 		switch __xar_case_k {
 		case 98:
 			return (alEqual(lbl, "rt_b_error") ||
+				alEqual(lbl, "rt_b_error_str") ||
 				alEqual(lbl, "rt_b_error_sb") ||
 				alEqual(lbl, "rt_bytes_notstr") ||
 				alEqual(lbl, "rt_bad_ret"))
@@ -2156,6 +2157,7 @@ func xavRtXmmPreserveSet() XaiStrSet {
 			"rt_b_write_stdout",
 			"rt_b_print_str",
 			"rt_b_print_err_str",
+			"rt_b_error_str",
 			"rt_b_append_file",
 			"rt_b_write_elf_raw",
 			"rt_b_cli_args",

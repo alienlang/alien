@@ -2506,6 +2506,7 @@ def xrt_mt_ml_jobs(cfg):
         xrt_cmd_job("rt-gc-hamt-pvec-speed", "", xrt_aln_script(repo, "tests/multi_target/rt_gc_hamt_pvec_speed_test.aln", None), env, wd, 180),
         xrt_cmd_job("r2-ext-bytes", "", xrt_aln_script(repo, "tests/multi_target/r2_ext_bytes_test.aln", None), env, wd, 180),
         xrt_cmd_job("lib-bss-gc-cap", "", xrt_aln_script(repo, "tests/multi_target/lib_bss_gc_cap_test.aln", None), env, wd, 180),
+        xrt_cmd_job("lib-os-rt-floor", "", xrt_aln_script(repo, "tests/multi_target/lib_os_rt_floor_test.aln", None), env, wd, 180),
         xrt_cmd_job("p5-a64-leaf-export", "", xrt_aln_script(repo, "tests/multi_target/p5_a64_leaf_export_test.aln", None), env, wd, 180),
         xrt_cmd_job("p7-leaf-export-parity", "", xrt_aln_script(repo, "tests/multi_target/p7_leaf_export_parity_test.aln", None), env, wd, 180),
         xrt_cmd_job("leaf-cabi", "", xrt_aln_script(repo, "tests/multi_target/leaf_cabi_test.aln", None), env, wd, 180),

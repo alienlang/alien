@@ -346,7 +346,10 @@ pub fn xav_a64_csp_noreturn_p(lbl: Val) -> bool {
                                 (lbl == "rt_sb_stack_err") ||
                                 (
                                     (lbl == "rt_sandbox_fuel_err") ||
-                                    ((lbl == "rt_sb_cap_err") || ((lbl == "rt_gc_oom") || (lbl == "rt_fatal_str")))
+                                    (
+                                        (lbl == "rt_sb_cap_err") ||
+                                        ((lbl == "rt_gc_oom") || ((lbl == "rt_fatal_str") || (lbl == "rt_b_error_str")))
+                                    )
                                 )
                             )
                         )
@@ -1286,6 +1289,7 @@ fn xav_a64_csp_rt_nhr_excl_p(c: String) -> bool {
                 "rt_b_print",
                 "rt_b_apply",
                 "rt_b_error",
+                "rt_b_error_str",
                 "rt_b_append",
                 "rt_b_funcall",
                 "rt_b_map_new",

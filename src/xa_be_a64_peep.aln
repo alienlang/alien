@@ -119,6 +119,7 @@
        (not (equal callee "rt_b_recv_stash_put"))
        (not (equal callee "rt_ffi_memset"))
        (not (equal callee "rt_fatal_str"))
+       (not (equal callee "rt_b_error_str"))
        (not (equal callee "rt_w1d_in_nursery"))
        (not (equal callee "rt_w1d_vec_writable"))
        (not (equal callee "rt_w1d_hash_seed"))

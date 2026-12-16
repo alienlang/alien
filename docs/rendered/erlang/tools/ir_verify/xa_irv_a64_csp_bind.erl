@@ -1731,6 +1731,7 @@ xav_a64_csp_rt_val_ret_p(Sym) ->
             "rt_b_print",
             "rt_b_print_err",
             "rt_b_print_str",
+            "rt_b_error_str",
             "rt_b_print_err_str",
             "rt_b_proc_read_line",
             "rt_b_proc_spawn",
