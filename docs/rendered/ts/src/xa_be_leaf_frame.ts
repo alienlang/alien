@@ -332,6 +332,11 @@ export function xaBeLeafOpTagLoc(op: unknown, xloc: unknown): unknown {
     al_truthy(xaBeX64LeafInP(head(xloc), [sym("gpr"), sym("mem")])) &&
     numberp(tail(xloc)))) {
     return cons(head(xloc), tail(xloc));
+  } else if ((pairp(xloc) &&
+    al_eq(head(xloc), sym("mem-sp")) &&
+    pairp(tail(xloc)) &&
+    numberp(head(tail(xloc))))) {
+    return cons(sym("mem"), head(tail(xloc)));
   } else {
     return [sym("unk")];
   }
@@ -1965,6 +1970,8 @@ export function xaBeLeafPromoStep(ins: unknown, isa: unknown, scratch: unknown):
         case sym("fcsel-d"):
         case sym("fmov-dx"):
         case sym("scvtf-dx"):
+        case sym("v-movi0"):
+        case sym("fmov-di"):
         {
           return sym("keep");
         }

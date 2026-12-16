@@ -474,6 +474,11 @@ func xaBeLeafOpTagLoc(op any, xloc any) any {
 		alTruthy(xaBeX64LeafInP(alHead(xloc), []any{alSym("gpr"), alSym("mem")})) &&
 		numberp(alTail(xloc))) {
 		return alCons(alHead(xloc), alTail(xloc))
+	} else if (pairp(xloc) &&
+		alEq(alHead(xloc), alSym("mem-sp")) &&
+		pairp(alTail(xloc)) &&
+		numberp(alHead(alTail(xloc)))) {
+		return alCons(alSym("mem"), alHead(alTail(xloc)))
 	} else {
 		return []any{alSym("unk")}
 	}
@@ -1913,7 +1918,7 @@ func xaBeLeafPromoStep(ins any, isa any, scratch any) any {
 		} else {
 			__xar_case_k := op
 			switch __xar_case_k {
-			case alSym("lbl"), alSym("nop"), alSym("ret"), alSym("b"), alSym("bcond"), alSym("cbz"), alSym("cbnz"), alSym("tbz"), alSym("tbnz"), alSym("cmp-i"), alSym("cmn-i"), alSym("cmp-i12"), alSym("cmn-i12"), alSym("tst-bm"), alSym("tst-bm0"), alSym("ccmp-i"), alSym("cmp-r"), alSym("cmp-r-asr63"), alSym("tst-r"), alSym("cmp-r-lsl"), alSym("cmp-r-lsr"), alSym("cmp-r-asr"), alSym("tst-r-lsl"), alSym("tst-r-lsr"), alSym("tst-r-asr"), alSym("str-x"), alSym("str-w"), alSym("str-h"), alSym("str-b"), alSym("stur-x"), alSym("stur-w"), alSym("stur-h"), alSym("stur-b"), alSym("str-rx"), alSym("str-rw"), alSym("str-rh"), alSym("str-rb"), alSym("stp-off"), alSym("ldr-d"), alSym("ldr-s"), alSym("ldur-d"), alSym("ldur-s"), alSym("str-d"), alSym("str-s"), alSym("stur-d"), alSym("stur-s"), alSym("ldr-rd"), alSym("ldr-rs"), alSym("str-rd"), alSym("str-rs"), alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fsqrt-d"), alSym("frintm-d"), alSym("frintp-d"), alSym("frintz-d"), alSym("fmov-dd"), alSym("fcvt-ds"), alSym("fcvt-sd"), alSym("fmadd-d"), alSym("fmsub-d"), alSym("fcmp-d"), alSym("fcsel-d"), alSym("fmov-dx"), alSym("scvtf-dx"):
+			case alSym("lbl"), alSym("nop"), alSym("ret"), alSym("b"), alSym("bcond"), alSym("cbz"), alSym("cbnz"), alSym("tbz"), alSym("tbnz"), alSym("cmp-i"), alSym("cmn-i"), alSym("cmp-i12"), alSym("cmn-i12"), alSym("tst-bm"), alSym("tst-bm0"), alSym("ccmp-i"), alSym("cmp-r"), alSym("cmp-r-asr63"), alSym("tst-r"), alSym("cmp-r-lsl"), alSym("cmp-r-lsr"), alSym("cmp-r-asr"), alSym("tst-r-lsl"), alSym("tst-r-lsr"), alSym("tst-r-asr"), alSym("str-x"), alSym("str-w"), alSym("str-h"), alSym("str-b"), alSym("stur-x"), alSym("stur-w"), alSym("stur-h"), alSym("stur-b"), alSym("str-rx"), alSym("str-rw"), alSym("str-rh"), alSym("str-rb"), alSym("stp-off"), alSym("ldr-d"), alSym("ldr-s"), alSym("ldur-d"), alSym("ldur-s"), alSym("str-d"), alSym("str-s"), alSym("stur-d"), alSym("stur-s"), alSym("ldr-rd"), alSym("ldr-rs"), alSym("str-rd"), alSym("str-rs"), alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fsqrt-d"), alSym("frintm-d"), alSym("frintp-d"), alSym("frintz-d"), alSym("fmov-dd"), alSym("fcvt-ds"), alSym("fcvt-sd"), alSym("fmadd-d"), alSym("fmsub-d"), alSym("fcmp-d"), alSym("fcsel-d"), alSym("fmov-dx"), alSym("scvtf-dx"), alSym("v-movi0"), alSym("fmov-di"):
 				return alSym("keep")
 			case alSym("ldp-off"):
 				if (alEqual(nth(1, ins), scratch) || alEqual(nth(2, ins), scratch)) {

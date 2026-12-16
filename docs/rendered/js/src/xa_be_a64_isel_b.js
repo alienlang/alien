@@ -4203,15 +4203,15 @@ function xaBeA64EmitMulOvfCore(dRes, dFlag, matFlagP, dg, fg, lhs, rhs, ag, bg, 
       return xaBeA64Emit([sym("cmp-r-asr63"), 16n, dg], __th_5);
     })() : (() => {
       const t0 = xaBeA64PickGprTemp(null);
-      const tmp0 = xaBeA64FrTmp0(fr);
+      const tmp0 = xaBeA64MemXloc(xaBeA64FrTmp0(fr), fr);
       const __th_1 = st;
-      const __th_2 = xaBeA64EmitStoreOff(sym("x"), t0, 29n, tmp0, 17n, __th_1);
+      const __th_2 = xaBeA64StoreGpr(tmp0, t0, __th_1);
       const __th_3 = xaBeA64LoadOpGpr(lhs, t0, locMap, vmap, fr, null, dataMap, __th_2);
       const __th_4 = xaBeA64LoadOpGpr(rhs, 17n, locMap, vmap, fr, null, dataMap, __th_3);
       const __th_5 = xaBeA64Emit([sym("smulh"), 16n, t0, 17n], __th_4);
       const __th_6 = xaBeA64Emit([sym("mul"), 17n, t0, 17n], __th_5);
       const __th_7 = xaBeA64Emit([sym("cmp-r-asr63"), 16n, 17n], __th_6);
-      return xaBeA64EmitLoadOff(sym("x"), t0, 29n, tmp0, 17n, __th_7);
+      return xaBeA64LoadGpr(tmp0, t0, __th_7);
     })()))));
     const sSt = (
       (dg < 0n)

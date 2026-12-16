@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 142 fns, 0 structs | 8 effectful]
+// [Alien pure view (rust) | 144 fns, 0 structs | 8 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3228,20 +3228,93 @@ pub fn xa_be_a64_leaf_stack_tail(xs: Val) -> Val {
     }
 }
 
+/// Skip a short label-free, branch-free cold trap-edge stub ending in `(b|b-far L_trap)` (`L_trap != tgt`)
+/// immediately followed by `(lbl tgt)`, returning the tail after `(lbl tgt)` or `nil`.
+// local
+fn xa_be_a64_leaf_skip_cold_edge(xs: Val, tgt: Val, left: Val) -> Val {
+    if (xs.is_none() || (left < 0)) {
+        None
+    } else {
+        let ins = head(xs);
+        let op = (if pairp(ins) { head(ins) } else { None });
+        if al_eq(op, sym("lbl")) {
+            None
+        } else if ((al_eq(op, sym("b")) || al_eq(op, sym("b-far"))) &&
+            (!(nth(1, ins) == tgt)) &&
+            pairp(tail(xs)) &&
+            (head(tail(xs)) == vec![sym("lbl"), tgt])) {
+            tail(tail(xs))
+        } else if ((!xa_be_a64_leaf_branch_pos(op).is_none()) ||
+            al_eq(op, sym("b-far")) ||
+            al_eq(op, sym("ret")) ||
+            al_eq(op, sym("bl")) ||
+            al_eq(op, sym("blr")) ||
+            al_eq(op, sym("br")) ||
+            al_eq(op, sym("brk"))) {
+            None
+        } else {
+            xa_be_a64_leaf_skip_cold_edge(tail(xs), tgt, al_wrap((left - 1)))
+        }
+    }
+}
+
+/// True when any instruction in `xs` references label `tgt` as a branch, address, or jump-table target.
+// local
+fn xa_be_a64_leaf_lbl_targeted_p(xs: Val, tgt: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else {
+        let ins = head(xs);
+        let idx = {
+            let __xar_case_k = (if pairp(ins) { head(ins) } else { None });
+            if __xar_case_k == sym("b") || __xar_case_k == sym("b-far") || __xar_case_k == sym("u64-lbl") || __xar_case_k == sym("addr") {
+                1
+            } else if __xar_case_k == sym("bcond") || __xar_case_k == sym("bcond-far") || __xar_case_k == sym("cbz") || __xar_case_k == sym("cbz-far") || __xar_case_k == sym("cbnz") || __xar_case_k == sym("cbnz-far") || __xar_case_k == sym("adr-lbl") || __xar_case_k == sym("adr-lbl-add") || __xar_case_k == sym("adr-ldr-x") {
+                2
+            } else if __xar_case_k == sym("tbz") || __xar_case_k == sym("tbz-far") || __xar_case_k == sym("tbnz") || __xar_case_k == sym("tbnz-far") || __xar_case_k == sym("adr-str-x") {
+                3
+            } else {
+                None
+            }
+        };
+        if ((!idx.is_none()) && (nth(idx, ins) == tgt)) {
+            true
+        } else {
+            xa_be_a64_leaf_lbl_targeted_p(tail(xs), tgt)
+        }
+    }
+}
+
 /// Remove only entry tag-check branches on proven fixnum arguments/copies.
 /// Do not carry facts beyond the straight-line prefix. The MIR walk below
 /// starts with *no* valid NZCV or scratch values, including any from a removed guard.
 pub fn xa_be_a64_leaf_strip_head(xs: Val, fixr: Val, acc: Val) -> Val {
-    let ins = head(xs);
-    let op = head(ins);
-    let r = nth(1, ins);
-    let next = nth(1, xs);
+    let ins = (if pairp(xs) { head(xs) } else { None });
+    let op = (if pairp(ins) { head(ins) } else { None });
+    let r = (if (pairp(ins) && pairp(tail(ins))) { nth(1, ins) } else { None });
+    let next = (if (pairp(xs) && pairp(tail(xs))) { nth(1, xs) } else { None });
     if (al_eq(op, sym("tst-bm")) &&
         (ins == vec![sym("tst-bm"), r, 0, 2]) &&
         al_truthy(&(xa_be_a64_in_list_p(r, fixr))) &&
-        al_eq(head(next), sym("bcond")) &&
+        pairp(next) &&
+        (al_eq(head(next), sym("bcond")) || al_eq(head(next), sym("bcond-far"))) &&
         (nth(1, next) == "ne")) {
         xa_be_a64_leaf_strip_head(tail(tail(xs)), fixr, acc)
+    } else if (al_eq(op, sym("tst-bm")) &&
+        (ins == vec![sym("tst-bm"), r, 0, 2]) &&
+        al_truthy(&(xa_be_a64_in_list_p(r, fixr))) &&
+        pairp(next) &&
+        (al_eq(head(next), sym("bcond")) || al_eq(head(next), sym("bcond-far"))) &&
+        (nth(1, next) == "eq")) {
+        let tgt = nth(2, next);
+        let tail_2 = xa_be_a64_leaf_skip_cold_edge(tail(tail(xs)), tgt, 8);
+        if tail_2.is_none() {
+            xa_rev_prepend(acc, xs)
+        } else if al_truthy(&(xa_be_a64_leaf_lbl_targeted_p(tail_2, tgt))) {
+            xa_rev_prepend(acc, cons(vec![sym("lbl"), tgt], tail_2))
+        } else {
+            xa_be_a64_leaf_strip_head(tail_2, fixr, acc)
+        }
     } else if al_eq(op, sym("mov-rr")) {
         let new = xa_be_x64_leaf_drop_reg(r, fixr, None);
         xa_be_a64_leaf_strip_head(tail(xs), (if al_truthy(&(xa_be_a64_in_list_p(nth(2, ins), fixr))) { cons(r, new) } else { new }), cons(ins, acc))

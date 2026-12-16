@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 189 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 188 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -509,65 +509,6 @@ def xa_air_opt_l_demanded_mask_fn(fn):
             return fn
         else:
             return xa_air_opt_dce_fn(xa_air_opt_rebuild_fn_bi(fn, head(t0r), bi))
-
-# Check if block `blk` is a pure 3-inst fixnum type-guard (`l.val.bits p; l.and 7; l.eq 0; br c next trap`).
-# Returns `(list pnm next-id bits-inst m1-nm c2-nm)` or nil.
-def xa_air_opt_l_sl_fix_guard(blk, blks, blkidx):
-    insts = xa_air_blk_insts(blk)
-    tm = xa_air_blk_term(blk)
-    if ((not al_num_eq(al_len(insts), 3)) or
-        (tm is None) or
-        al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(blk), "handler")) or
-        (not al_equal(str(xa_air_term_op(tm)), "br"))):
-        return None
-    else:
-        i0 = insts[0]
-        i1 = insts[1]
-        i2 = insts[2]
-        targs = xa_air_term_args(tm)
-        if (al_equal(str(xa_air_inst_op(i0)), "l.val.bits") and
-            al_equal(str(xa_air_inst_op(i1)), "l.and") and
-            al_equal(str(xa_air_inst_op(i2)), "l.eq") and
-            al_num_eq(xa_list_len(targs), 3) and
-            al_eq(xa_air_v_op_tag(nth(1, targs)), sym("blk-ref")) and
-            (nth(2, nth(1, targs)) is None) and
-            al_eq(xa_air_v_op_tag(nth(2, targs)), sym("blk-ref")) and
-            (nth(2, nth(2, targs)) is None) and
-            pairp(xa_air_inst_args(i0)) and
-            al_eq(xa_air_v_op_tag(head(xa_air_inst_args(i0))), sym("var"))):
-            b0 = xa_air_v_dst_name(head(xa_air_inst_dsts(i0)))
-            a1 = xa_air_inst_args(i1)
-            m1 = xa_air_v_dst_name(head(xa_air_inst_dsts(i1)))
-            a2 = xa_air_inst_args(i2)
-            c2 = xa_air_v_dst_name(head(xa_air_inst_dsts(i2)))
-            tid = blkidx.get(nth(1, nth(1, targs)))
-            fid = blkidx.get(nth(1, nth(2, targs)))
-            if (pairp(a1) and
-                pairp(tail(a1)) and
-                al_equal(nth(0, a1), [sym("var"), b0]) and
-                al_equal(nth(1, a1), [sym("imm-i"), 7]) and
-                pairp(a2) and
-                pairp(tail(a2)) and
-                al_equal(nth(0, a2), [sym("var"), m1]) and
-                al_equal(nth(1, a2), [sym("imm-i"), 0]) and
-                al_equal(nth(0, targs), [sym("var"), c2]) and
-                numberp(tid) and
-                numberp(fid) and
-                al_truthy((
-                    lambda fb:
-                        (
-                            lambda ft:
-                                (
-                                    al_bool(al_num_eq(al_len(xa_air_blk_insts(fb)), 0)) and
-                                    (al_bool((not (ft is None))) and al_equal(str(xa_air_term_op(ft)), "trap"))
-                                )
-                        )(xa_air_blk_term(fb))
-                )(al_vec_ref(blks, fid)))):
-                return [xa_air_v_op_arg1(head(xa_air_inst_args(i0))), tid, i0, m1, c2]
-            else:
-                return None
-        else:
-            return None
 
 # True when none of the dropped peeled-guard temporary SSA names in `drops` are referenced by `insts` or `rv`.
 # local
@@ -3816,28 +3757,23 @@ def xa_air_opt_l_af_sbnd(cn, fdef, valtbl):
         v1 = al_eq(xa_air_v_op_tag(a1), sym("var"))
         x = (xa_air_v_op_arg1(a0) if (al_truthy(v0) and al_truthy(i1)) else (xa_air_v_op_arg1(a1) if (al_truthy(i0) and al_truthy(v1)) else None))
         k = (xa_air_v_op_arg1(a1) if (al_truthy(v0) and al_truthy(i1)) else (xa_air_v_op_arg1(a0) if (al_truthy(i0) and al_truthy(v1)) else None))
-        nop = (
-            op
-            if al_truthy(v0)
-            else ("l.le" if al_equal(op, "l.ge") else ("l.lt" if al_equal(op, "l.gt") else ("l.ge" if al_equal(op, "l.le") else ("l.gt" if al_equal(op, "l.lt") else ""))))
-        )
+        nop = (op if al_truthy(v0) else ("l.le" if al_equal(op, "l.ge") else ("l.lt" if al_equal(op, "l.gt") else ("l.ge" if al_equal(op, "l.le") else ("l.gt" if al_equal(op, "l.lt") else "")))))
         if ((x is None) or
             (not numberp(k)) or
             f64p(k) or
             (not al_truthy(xa_air_opt_kb_imm32_p(k))) or
             (not al_equal(str(xa_air_v_op_type([sym("var"), x], valtbl)), "i64"))):
             return None
+        elif al_equal(nop, "l.ge"):
+            return [x, sym("lo"), k]
+        elif (al_equal(nop, "l.gt") and (k < 2147483647)):
+            return [x, sym("lo"), (k + 1)]
+        elif al_equal(nop, "l.le"):
+            return [x, sym("hi"), k]
+        elif (al_equal(nop, "l.lt") and (k > -2147483648)):
+            return [x, sym("hi"), (k - 1)]
         else:
-            if al_equal(nop, "l.ge"):
-                return [x, sym("lo"), k]
-            elif (al_equal(nop, "l.gt") and (k < 2147483647)):
-                return [x, sym("lo"), (k + 1)]
-            elif al_equal(nop, "l.le"):
-                return [x, sym("hi"), k]
-            elif (al_equal(nop, "l.lt") and (k > -2147483648)):
-                return [x, sym("hi"), (k - 1)]
-            else:
-                return None
+            return None
 
 # True when `op` is a `var` defined as `(h.const nil)` (or `'sym` `"t"` when `want-t` is true).
 # local

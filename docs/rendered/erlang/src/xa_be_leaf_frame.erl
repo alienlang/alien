@@ -303,7 +303,13 @@ xa_be_leaf_op_tag_loc(Op, Xloc) ->
             al_truthy(xa_be_x64_leaf_in_p(al_car(Xloc), [gpr, mem])) andalso
             is_number(al_cdr(Xloc))) of
             true -> al_cons(al_car(Xloc), al_cdr(Xloc));
-            false -> [unk]
+            false -> case ((is_list(Xloc) andalso Xloc =/= []) andalso
+                (al_car(Xloc) =:= 'mem-sp') andalso
+                al_pairp(al_cdr(Xloc)) andalso
+                is_number(al_car(al_cdr(Xloc)))) of
+                true -> al_cons(mem, al_car(al_cdr(Xloc)));
+                false -> [unk]
+            end
         end
     end.
 
@@ -1743,7 +1749,7 @@ xa_be_leaf_promo_step(Ins, Isa, Scratch) ->
                 false -> case (not is_atom(Op)) of
                     true -> bad;
                     false -> case Op of
-                        AlCase_5 when AlCase_5 =:= lbl; AlCase_5 =:= nop; AlCase_5 =:= ret; AlCase_5 =:= b; AlCase_5 =:= bcond; AlCase_5 =:= cbz; AlCase_5 =:= cbnz; AlCase_5 =:= tbz; AlCase_5 =:= tbnz; AlCase_5 =:= 'cmp-i'; AlCase_5 =:= 'cmn-i'; AlCase_5 =:= 'cmp-i12'; AlCase_5 =:= 'cmn-i12'; AlCase_5 =:= 'tst-bm'; AlCase_5 =:= 'tst-bm0'; AlCase_5 =:= 'ccmp-i'; AlCase_5 =:= 'cmp-r'; AlCase_5 =:= 'cmp-r-asr63'; AlCase_5 =:= 'tst-r'; AlCase_5 =:= 'cmp-r-lsl'; AlCase_5 =:= 'cmp-r-lsr'; AlCase_5 =:= 'cmp-r-asr'; AlCase_5 =:= 'tst-r-lsl'; AlCase_5 =:= 'tst-r-lsr'; AlCase_5 =:= 'tst-r-asr'; AlCase_5 =:= 'str-x'; AlCase_5 =:= 'str-w'; AlCase_5 =:= 'str-h'; AlCase_5 =:= 'str-b'; AlCase_5 =:= 'stur-x'; AlCase_5 =:= 'stur-w'; AlCase_5 =:= 'stur-h'; AlCase_5 =:= 'stur-b'; AlCase_5 =:= 'str-rx'; AlCase_5 =:= 'str-rw'; AlCase_5 =:= 'str-rh'; AlCase_5 =:= 'str-rb'; AlCase_5 =:= 'stp-off'; AlCase_5 =:= 'ldr-d'; AlCase_5 =:= 'ldr-s'; AlCase_5 =:= 'ldur-d'; AlCase_5 =:= 'ldur-s'; AlCase_5 =:= 'str-d'; AlCase_5 =:= 'str-s'; AlCase_5 =:= 'stur-d'; AlCase_5 =:= 'stur-s'; AlCase_5 =:= 'ldr-rd'; AlCase_5 =:= 'ldr-rs'; AlCase_5 =:= 'str-rd'; AlCase_5 =:= 'str-rs'; AlCase_5 =:= 'fadd-d'; AlCase_5 =:= 'fsub-d'; AlCase_5 =:= 'fmul-d'; AlCase_5 =:= 'fdiv-d'; AlCase_5 =:= 'fsqrt-d'; AlCase_5 =:= 'frintm-d'; AlCase_5 =:= 'frintp-d'; AlCase_5 =:= 'frintz-d'; AlCase_5 =:= 'fmov-dd'; AlCase_5 =:= 'fcvt-ds'; AlCase_5 =:= 'fcvt-sd'; AlCase_5 =:= 'fmadd-d'; AlCase_5 =:= 'fmsub-d'; AlCase_5 =:= 'fcmp-d'; AlCase_5 =:= 'fcsel-d'; AlCase_5 =:= 'fmov-dx'; AlCase_5 =:= 'scvtf-dx' -> keep;
+                        AlCase_5 when AlCase_5 =:= lbl; AlCase_5 =:= nop; AlCase_5 =:= ret; AlCase_5 =:= b; AlCase_5 =:= bcond; AlCase_5 =:= cbz; AlCase_5 =:= cbnz; AlCase_5 =:= tbz; AlCase_5 =:= tbnz; AlCase_5 =:= 'cmp-i'; AlCase_5 =:= 'cmn-i'; AlCase_5 =:= 'cmp-i12'; AlCase_5 =:= 'cmn-i12'; AlCase_5 =:= 'tst-bm'; AlCase_5 =:= 'tst-bm0'; AlCase_5 =:= 'ccmp-i'; AlCase_5 =:= 'cmp-r'; AlCase_5 =:= 'cmp-r-asr63'; AlCase_5 =:= 'tst-r'; AlCase_5 =:= 'cmp-r-lsl'; AlCase_5 =:= 'cmp-r-lsr'; AlCase_5 =:= 'cmp-r-asr'; AlCase_5 =:= 'tst-r-lsl'; AlCase_5 =:= 'tst-r-lsr'; AlCase_5 =:= 'tst-r-asr'; AlCase_5 =:= 'str-x'; AlCase_5 =:= 'str-w'; AlCase_5 =:= 'str-h'; AlCase_5 =:= 'str-b'; AlCase_5 =:= 'stur-x'; AlCase_5 =:= 'stur-w'; AlCase_5 =:= 'stur-h'; AlCase_5 =:= 'stur-b'; AlCase_5 =:= 'str-rx'; AlCase_5 =:= 'str-rw'; AlCase_5 =:= 'str-rh'; AlCase_5 =:= 'str-rb'; AlCase_5 =:= 'stp-off'; AlCase_5 =:= 'ldr-d'; AlCase_5 =:= 'ldr-s'; AlCase_5 =:= 'ldur-d'; AlCase_5 =:= 'ldur-s'; AlCase_5 =:= 'str-d'; AlCase_5 =:= 'str-s'; AlCase_5 =:= 'stur-d'; AlCase_5 =:= 'stur-s'; AlCase_5 =:= 'ldr-rd'; AlCase_5 =:= 'ldr-rs'; AlCase_5 =:= 'str-rd'; AlCase_5 =:= 'str-rs'; AlCase_5 =:= 'fadd-d'; AlCase_5 =:= 'fsub-d'; AlCase_5 =:= 'fmul-d'; AlCase_5 =:= 'fdiv-d'; AlCase_5 =:= 'fsqrt-d'; AlCase_5 =:= 'frintm-d'; AlCase_5 =:= 'frintp-d'; AlCase_5 =:= 'frintz-d'; AlCase_5 =:= 'fmov-dd'; AlCase_5 =:= 'fcvt-ds'; AlCase_5 =:= 'fcvt-sd'; AlCase_5 =:= 'fmadd-d'; AlCase_5 =:= 'fmsub-d'; AlCase_5 =:= 'fcmp-d'; AlCase_5 =:= 'fcsel-d'; AlCase_5 =:= 'fmov-dx'; AlCase_5 =:= 'scvtf-dx'; AlCase_5 =:= 'v-movi0'; AlCase_5 =:= 'fmov-di' -> keep;
                         'ldp-off' -> case ((al_nth(1, Ins) =:= Scratch) orelse (al_nth(2, Ins) =:= Scratch)) of
                             true -> kill;
                             false -> keep

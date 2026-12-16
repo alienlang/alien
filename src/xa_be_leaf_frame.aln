@@ -188,6 +188,8 @@
     ((and (eq (xa-air-v-op-tag op) 'imm-i) (numberp (xa-air-v-op-arg1 op)) (not (f64p (xa-air-v-op-arg1 op))))
      (cons 'imm (cdr (xa-be-leaf-iv-word (xa-air-v-op-arg1 op)))))
     ((and (pairp xloc) (xa-be-x64-leaf-in-p (car xloc) '(gpr mem)) (numberp (cdr xloc))) (cons (car xloc) (cdr xloc)))
+    ((and (pairp xloc) (eq (car xloc) 'mem-sp) (pairp (cdr xloc)) (numberp (car (cdr xloc))))
+     (cons 'mem (car (cdr xloc))))
     (t (list 'unk))))
 
 ;; x86-64 selector hook: tag the division just emitted for AIR operands op-a (dividend) and op-b (divisor).
@@ -816,7 +818,8 @@
              cmp-r cmp-r-asr63 tst-r cmp-r-lsl cmp-r-lsr cmp-r-asr tst-r-lsl tst-r-lsr tst-r-asr
              str-x str-w str-h str-b stur-x stur-w stur-h stur-b str-rx str-rw str-rh str-rb stp-off
              ldr-d ldr-s ldur-d ldur-s str-d str-s stur-d stur-s ldr-rd ldr-rs str-rd str-rs
-             fadd-d fsub-d fmul-d fdiv-d fsqrt-d frintm-d frintp-d frintz-d fmov-dd fcvt-ds fcvt-sd fmadd-d fmsub-d fcmp-d fcsel-d fmov-dx scvtf-dx)
+             fadd-d fsub-d fmul-d fdiv-d fsqrt-d frintm-d frintp-d frintz-d fmov-dd fcvt-ds fcvt-sd fmadd-d fmsub-d fcmp-d fcsel-d fmov-dx scvtf-dx
+             v-movi0 fmov-di)
             'keep)
            ((ldp-off) (if (or (equal (nth 1 ins) scratch) (equal (nth 2 ins) scratch)) 'kill 'keep))
            ((mov-rr movz movn movk neg-r mvn-r clz rbit rev rev32 add-i sub-i add-i12 sub-i12 ror-i32 ror-i64 ubfm sbfm

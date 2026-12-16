@@ -2784,15 +2784,15 @@
                     (xa-be-a64-emit (list 'cmp-r-asr63 16 dg))))
                  (t
                   (let ((t0 (xa-be-a64-pick-gpr-temp nil))
-                        (tmp0 (xa-be-a64-fr-tmp0 fr)))
+                        (tmp0 (xa-be-a64-mem-xloc (xa-be-a64-fr-tmp0 fr) fr)))
                     (->> st
-                      (xa-be-a64-emit-store-off 'x t0 29 tmp0 17)
+                      (xa-be-a64-store-gpr tmp0 t0)
                       (xa-be-a64-load-op-gpr lhs t0 loc-map vmap fr nil data-map)
                       (xa-be-a64-load-op-gpr rhs 17 loc-map vmap fr nil data-map)
                       (xa-be-a64-emit (list 'smulh 16 t0 17))
                       (xa-be-a64-emit (list 'mul 17 t0 17))
                       (xa-be-a64-emit (list 'cmp-r-asr63 16 17))
-                      (xa-be-a64-emit-load-off 'x t0 29 tmp0 17))))))
+                      (xa-be-a64-load-gpr tmp0 t0))))))
              (s-st (if (fx< dg 0)
                      (->> s-core (xa-be-a64-emit (list 'mov-rr 16 17)) (xa-be-a64-store-gpr d-res 16))
                      s-core)))

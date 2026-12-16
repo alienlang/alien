@@ -1612,11 +1612,11 @@ xa_be_a64_emit_divrem(Opstr, D0Ty, DstXloc, OpA, OpB, Attrs, LocMap, Vmap, Fr, D
         false -> 16
     end,
     S0 = case al_truthy(SaveT0) of
-        true -> xa_be_a64_emit_store_off(x, Ra, 29, Tmp0, 17, St);
+        true -> xa_be_a64_store_gpr(xa_be_a64_mem_xloc(Tmp0, Fr), Ra, St);
         false -> St
     end,
     S1 = case al_truthy(SaveT1) of
-        true -> xa_be_a64_emit_store_off(x, Rb, 29, Tmp1, 17, S0);
+        true -> xa_be_a64_store_gpr(xa_be_a64_mem_xloc(Tmp1, Fr), Rb, S0);
         false -> S0
     end,
     S2 = case al_truthy(LoadA) of
@@ -1659,11 +1659,11 @@ xa_be_a64_emit_divrem(Opstr, D0Ty, DstXloc, OpA, OpB, Attrs, LocMap, Vmap, Fr, D
     end,
     S6 = xa_be_a64_wrap_reg_width(RD, Wty, true, S5),
     S7 = case (al_truthy(SaveT1) andalso (not (Rb =:= RD))) of
-        true -> xa_be_a64_emit_load_off(x, Rb, 29, Tmp1, 17, S6);
+        true -> xa_be_a64_load_gpr(xa_be_a64_mem_xloc(Tmp1, Fr), Rb, S6);
         false -> S6
     end,
     S8 = case (al_truthy(SaveT0) andalso (not (Ra =:= RD))) of
-        true -> xa_be_a64_emit_load_off(x, Ra, 29, Tmp0, 17, S7);
+        true -> xa_be_a64_load_gpr(xa_be_a64_mem_xloc(Tmp0, Fr), Ra, S7);
         false -> S7
     end,
     xa_be_a64_store_gpr(DstXloc, RD, S8).
@@ -1728,13 +1728,13 @@ xa_be_a64_emit_addr_add(AddrReg, OpBase, OpOff, LocMap, Vmap, Fr, DataMap, St) -
                             false -> [AddrReg]
                         end
                     ),
-                    Tmp2 = xa_be_a64_fr_tmp2(Fr),
+                    Tmp2 = xa_be_a64_mem_xloc(xa_be_a64_fr_tmp2(Fr), Fr),
                     _Th1_3 = St,
-                    _Th2_3 = xa_be_a64_emit_store_off(x, T0, 29, Tmp2, 17, _Th1_3),
+                    _Th2_3 = xa_be_a64_store_gpr(Tmp2, T0, _Th1_3),
                     _Th3_1 = xa_be_a64_load_op_gpr(OpOff, T0, LocMap, Vmap, Fr, nil, DataMap, _Th2_3),
                     _Th4 = xa_be_a64_load_op_gpr(OpBase, AddrReg, LocMap, Vmap, Fr, nil, DataMap, _Th3_1),
                     _Th5 = xa_be_a64_emit(['add-r', AddrReg, AddrReg, T0], _Th4),
-                    xa_be_a64_emit_load_off(x, T0, 29, Tmp2, 17, _Th5)
+                    xa_be_a64_load_gpr(Tmp2, T0, _Th5)
                 end
             end
         end
@@ -2211,14 +2211,14 @@ xa_be_a64_store_to_mem(Ty, BaseReg, Disp, OpVal, AtomP, LocMap, Vmap, Fr, DataMa
                             _Th4_1 = xa_be_a64_emit([cset, 17, "ne"], _Th3_3),
                             xa_be_a64_emit_store_off(b, 17, BaseReg, Disp, 17, _Th4_1);
                             false -> T0_1 = xa_be_a64_pick_gpr_temp([BaseReg]),
-                            Tmp1_1 = xa_be_a64_fr_tmp1(Fr),
+                            Tmp1_1 = xa_be_a64_mem_xloc(xa_be_a64_fr_tmp1(Fr), Fr),
                             _Th1_11 = St,
-                            _Th2_11 = xa_be_a64_emit_store_off(x, T0_1, 29, Tmp1_1, 17, _Th1_11),
+                            _Th2_11 = xa_be_a64_store_gpr(Tmp1_1, T0_1, _Th1_11),
                             _Th3_4 = xa_be_a64_load_op_gpr(OpVal, T0_1, LocMap, Vmap, Fr, nil, DataMap, _Th2_11),
                             _Th4_2 = xa_be_a64_emit(['cmp-i', T0_1, 0], _Th3_4),
                             _Th5 = xa_be_a64_emit([cset, T0_1, "ne"], _Th4_2),
                             _Th6 = xa_be_a64_emit_store_off(b, T0_1, BaseReg, Disp, Th, _Th5),
-                            xa_be_a64_emit_load_off(x, T0_1, 29, Tmp1_1, 17, _Th6)
+                            xa_be_a64_load_gpr(Tmp1_1, T0_1, _Th6)
                         end
                     end;
                     false -> Wk = case (Ty =:= "i8") of
@@ -2248,12 +2248,12 @@ xa_be_a64_store_to_mem(Ty, BaseReg, Disp, OpVal, AtomP, LocMap, Vmap, Fr, DataMa
                                     _Th2_13 = xa_be_a64_load_op_gpr(OpVal, 17, LocMap, Vmap, Fr, nil, DataMap, _Th1_13),
                                     xa_be_a64_emit_store_off(Wk, 17, BaseReg, Disp, 17, _Th2_13);
                                     false -> T0_2 = xa_be_a64_pick_gpr_temp([BaseReg]),
-                                    Tmp1_2 = xa_be_a64_fr_tmp1(Fr),
+                                    Tmp1_2 = xa_be_a64_mem_xloc(xa_be_a64_fr_tmp1(Fr), Fr),
                                     _Th1_14 = St,
-                                    _Th2_14 = xa_be_a64_emit_store_off(x, T0_2, 29, Tmp1_2, 17, _Th1_14),
+                                    _Th2_14 = xa_be_a64_store_gpr(Tmp1_2, T0_2, _Th1_14),
                                     _Th3_5 = xa_be_a64_load_op_gpr(OpVal, T0_2, LocMap, Vmap, Fr, nil, DataMap, _Th2_14),
                                     _Th4_3 = xa_be_a64_emit_store_off(Wk, T0_2, BaseReg, Disp, Th_1, _Th3_5),
-                                    xa_be_a64_emit_load_off(x, T0_2, 29, Tmp1_2, 17, _Th4_3)
+                                    xa_be_a64_load_gpr(Tmp1_2, T0_2, _Th4_3)
                                 end
                             end
                         end
@@ -2480,8 +2480,8 @@ xa_be_a64_emit_idx_addr(Areg, OpBase, OpIdx, OpSc, OpDisp, LocMap, Vmap, Fr, Dat
                 false -> Forb1
             end,
             T0 = xa_be_a64_pick_gpr_temp(Forb),
-            Tmp1 = xa_be_a64_fr_tmp1(Fr),
-            S0_1 = xa_be_a64_emit_store_off(x, T0, 29, Tmp1, 17, St),
+            Tmp1 = xa_be_a64_mem_xloc(xa_be_a64_fr_tmp1(Fr), Fr),
+            S0_1 = xa_be_a64_store_gpr(Tmp1, T0, St),
             S1_1 = xa_be_a64_load_op_gpr(OpIdx, T0, LocMap, Vmap, Fr, nil, DataMap, S0_1),
             S2_1 = case (ScVal =:= 1) of
                 true -> S1_1;
@@ -2519,7 +2519,7 @@ xa_be_a64_emit_idx_addr(Areg, OpBase, OpIdx, OpSc, OpDisp, LocMap, Vmap, Fr, Dat
                 true -> xa_be_a64_emit_add_off(Areg, Areg, DispVal, 17, S4);
                 false -> S4
             end,
-            xa_be_a64_emit_load_off(x, T0, 29, Tmp1, 17, S5)
+            xa_be_a64_load_gpr(Tmp1, T0, S5)
     end.
 
 %% Extract an i32-bounded immediate displacement for indexed addressing, or nil if dynamic.

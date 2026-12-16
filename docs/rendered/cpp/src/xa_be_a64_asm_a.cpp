@@ -946,7 +946,7 @@ template <typename V = AlVal>
 
 /// Check whether `xs` contains any unreferenced local `(lbl L)` entry.
 [[nodiscard]] AlVal xa_be_a64_peep_has_unref_lbl_p(auto xs, auto ref_m) {
-  if (al_is_null(xs)) {
+  if (al_is_null(xs) || al_is_null(ref_m)) {
     return nullptr;
   } else if (al_eq(al_head(al_head(xs)), al_sym("lbl")) &&
     al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(int64_t{1}, al_head(xs)))) &&
@@ -968,7 +968,7 @@ template <typename V = AlVal>
 
 /// Skip consecutive unreferenced local `(lbl ...)` entries at the front of `xs`.
 [[nodiscard]] AlVal xa_be_a64_peep_skip_unref_lbls(auto xs, auto ref_m) {
-  if (al_is_null(xs)) {
+  if (al_is_null(xs) || al_is_null(ref_m)) {
     return xs;
   } else if (al_eq(al_head(al_head(xs)), al_sym("lbl")) &&
     al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(int64_t{1}, al_head(xs)))) &&
@@ -4468,6 +4468,7 @@ template <typename V = AlVal>
         al_eq(op1, al_sym("tst-bm0"))) &&
       al_equal(al_nth(int64_t{1}, ins1), d) &&
       al_eq(al_head(ins2), al_sym("bcond")) &&
+      (!al_is_null(ret1_m)) &&
       al_has(ret1_m, al_nth(int64_t{2}, ins2))) {
       const auto f3 = xa_be_a64_peep_fold_mov_op(d, s, ins3);
       if (al_is_null(f3)) {
@@ -5202,10 +5203,10 @@ template <typename V = AlVal>
 /// Hoist an identical-tail branch diamond (`br L_mid; S; b L_j; L_mid: T; S; (b|lbl) L_j`) into
 /// `(inv br) L_mid; T; L_mid: S; (b|lbl) L_j`, eliminating duplicate edge copies and an unconditional branch.
 [[nodiscard]] AlVal xa_be_a64_peep_fold_tail_diamond(auto br, auto r1, auto tgt, auto ref_m, auto back_m) {
-  if (al_is_null(ref_m) ||
-    (!al_truthy(xa_be_x64_peep_local_lbl_p(tgt))) ||
+  if ((!al_truthy(xa_be_x64_peep_local_lbl_p(tgt))) ||
+    ((!al_is_null(back_m)) && al_has(back_m, tgt)) ||
+    al_is_null(ref_m) ||
     (!(al_equal(al_get(ref_m, tgt), int64_t{1}))) ||
-    al_has(back_m, tgt) ||
     al_is_null(xa_be_a64_peep_invert_br(br, tgt))) {
     return nullptr;
   } else {

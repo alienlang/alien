@@ -4824,15 +4824,15 @@ func xaBeA64EmitMulOvfCore(dRes any, dFlag any, matFlagP any, dg any, fg any, lh
 				return xaBeA64Emit([]any{alSym("cmp-r-asr63"), 16, dg}, __th_5)
 			} else {
 				t0 := xaBeA64PickGprTemp(nil)
-				tmp0 := xaBeA64FrTmp0(fr)
+				tmp0 := xaBeA64MemXloc(xaBeA64FrTmp0(fr), fr)
 				__th_1 := st
-				__th_2 := xaBeA64EmitStoreOff(alSym("x"), t0, 29, tmp0, 17, __th_1)
+				__th_2 := xaBeA64StoreGpr(tmp0, t0, __th_1)
 				__th_3 := xaBeA64LoadOpGpr(lhs, t0, locMap, vmap, fr, nil, dataMap, __th_2)
 				__th_4 := xaBeA64LoadOpGpr(rhs, 17, locMap, vmap, fr, nil, dataMap, __th_3)
 				__th_5 := xaBeA64Emit([]any{alSym("smulh"), 16, t0, 17}, __th_4)
 				__th_6 := xaBeA64Emit([]any{alSym("mul"), 17, t0, 17}, __th_5)
 				__th_7 := xaBeA64Emit([]any{alSym("cmp-r-asr63"), 16, 17}, __th_6)
-				return xaBeA64EmitLoadOff(alSym("x"), t0, 29, tmp0, 17, __th_7)
+				return xaBeA64LoadGpr(tmp0, t0, __th_7)
 			}
 		}()
 		sSt := func() any {

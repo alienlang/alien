@@ -205,7 +205,10 @@ fun xaBeA64LeafPreInsExP(ins: Any?, frameLo: Any?, frameHi: Any?): Any? {
                 }) != null) ||
             ((ins.first == "ldur-x" || ins.first == "stur-x") &&
                 nth(2L, ins) == 29L &&
-                (xaBeLeafPrivSlotP(nth(3L, ins), frameLo, frameHi)) != null) ||
+                numberp(nth(3L, ins)) &&
+                nth(3L, ins) >= -256L &&
+                (xaBeLeafPrivSlotP(nth(3L, ins), frameLo, frameHi)) != null &&
+                if (ins.first == "ldur-x") !((xaBeLeafA64FpSpP(nth(1L, ins))) != null) else !((xaBeLeafA64FpP(nth(1L, ins))) != null)) ||
             ((ins.first == "ldr-x" || ins.first == "str-x") &&
                 (xaBeLeafA64SpPrivOff(ins, frameLo, frameHi)) != null &&
                 if (ins.first == "ldr-x") !((xaBeLeafA64FpSpP(nth(1L, ins))) != null) else !((xaBeLeafA64FpP(nth(1L, ins))) != null))))
@@ -903,8 +906,8 @@ fun xaBeLeafX64StkAt(code: Any?, i: Any?, stkDesc: Any?, flo: Any?, fhi: Any?, w
                 (xaBeLeafPrivSlotP(rm.second, flo, fhi)) != null &&
                 ((op == 2L && !((xaBeLeafX64FpSpP(nth(1L, ins))) != null)) ||
                     (op == 3L && !((xaBeLeafX64FpSpP(nth(3L, ins))) != null)) ||
-                    op == 95L ||
-                    op == 96L ||
+                    (op == 95L && (xaBeLeafStkFprOkP(nth(1L, ins), "x86-64", win64P)) != null) ||
+                    (op == 96L && (xaBeLeafStkFprOkP(nth(3L, ins), "x86-64", win64P)) != null) ||
                     op == 142L)) {
                 return 0L
             } else {
@@ -1048,11 +1051,12 @@ fun xaBeLeafA64StkAt(code: Any?, i: Any?, stkDesc: Any?, flo: Any?, fhi: Any?, l
         (!numberp(rm.second) || rm.second < 0L) -> {
             val op = ins.first
             if (numberp(rm.second) &&
+                rm.second >= -256L &&
                 (xaBeLeafPrivSlotP(rm.second, flo, fhi)) != null &&
                 ((op == "ldur-x" && !((xaBeLeafA64FpSpP(nth(1L, ins))) != null)) ||
                     (op == "stur-x" && !((xaBeLeafA64FpP(nth(1L, ins))) != null)) ||
-                    op == "ldur-d" ||
-                    op == "stur-d")) {
+                    ((xaBeX64LeafInP(op, listOf("ldur-d", "stur-d"))) != null &&
+                        (xaBeLeafStkFprOkP(nth(1L, ins), "aarch64", null)) != null))) {
                 return 0L
             } else {
                 return "bad"
@@ -1353,6 +1357,8 @@ fun xaBeLeafEntryFprCopyP(ins: Any?, isa: Any?, win64P: Any?, flo: Any?, fhi: An
                     (xaListLen(ins) == 4L &&
                         (xaBeX64LeafInP(ins.first, listOf("stur-d", "ldur-d"))) != null &&
                         nth(2L, ins) == 29L &&
+                        numberp(nth(3L, ins)) &&
+                        nth(3L, ins) >= -256L &&
                         (xaBeLeafPrivSlotP(nth(3L, ins), flo, fhi)) != null &&
                         (xaBeLeafStkFprOkP(nth(1L, ins), isa, null)) != null) ||
                     ((xaBeX64LeafInP(ins.first, listOf("str-d", "ldr-d"))) != null &&

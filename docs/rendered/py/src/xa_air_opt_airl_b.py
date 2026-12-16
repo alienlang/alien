@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 192 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 193 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3989,4 +3989,73 @@ def xa_air_brs_has_cand_p(blocks, blkidx, i: int, nb: int) -> bool:
             return True
         else:
             return xa_air_brs_has_cand_p(blocks, blkidx, al_wrap((i + 1)), nb)
+
+# Check if block `blk` is a pure 3-inst fixnum type-guard (`l.val.bits p; l.and 7; l.eq 0; br c next trap`).
+# Accepts both local 0-arg trap blocks and Wave S5b shared 1-arg parameterized `i64` trap blocks passing `p`.
+# Returns `(list pnm next-id bits-inst m1-nm c2-nm)` or nil.
+def xa_air_opt_l_sl_fix_guard(blk, blks, blkidx):
+    insts = xa_air_blk_insts(blk)
+    tm = xa_air_blk_term(blk)
+    if ((not al_num_eq(al_len(insts), 3)) or
+        (tm is None) or
+        al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(blk), "handler")) or
+        (not al_equal(str(xa_air_term_op(tm)), "br"))):
+        return None
+    else:
+        i0 = insts[0]
+        i1 = insts[1]
+        i2 = insts[2]
+        targs = xa_air_term_args(tm)
+        if (al_equal(str(xa_air_inst_op(i0)), "l.val.bits") and
+            al_equal(str(xa_air_inst_op(i1)), "l.and") and
+            al_equal(str(xa_air_inst_op(i2)), "l.eq") and
+            al_num_eq(xa_list_len(targs), 3) and
+            al_eq(xa_air_v_op_tag(nth(1, targs)), sym("blk-ref")) and
+            (nth(2, nth(1, targs)) is None) and
+            pairp(xa_air_inst_args(i0)) and
+            al_eq(xa_air_v_op_tag(head(xa_air_inst_args(i0))), sym("var")) and
+            al_eq(xa_air_v_op_tag(nth(2, targs)), sym("blk-ref")) and
+            al_truthy((
+                lambda fa:
+                    (
+                        al_bool((fa is None)) or
+                        (pairp(fa) and (al_bool((tail(fa) is None)) and al_equal(head(fa), head(xa_air_inst_args(i0)))))
+                    )
+            )(nth(2, nth(2, targs))))):
+            b0 = xa_air_v_dst_name(head(xa_air_inst_dsts(i0)))
+            a1 = xa_air_inst_args(i1)
+            m1 = xa_air_v_dst_name(head(xa_air_inst_dsts(i1)))
+            a2 = xa_air_inst_args(i2)
+            c2 = xa_air_v_dst_name(head(xa_air_inst_dsts(i2)))
+            tid = blkidx.get(nth(1, nth(1, targs)))
+            fid = blkidx.get(nth(1, nth(2, targs)))
+            if (pairp(a1) and
+                pairp(tail(a1)) and
+                al_equal(nth(0, a1), [sym("var"), b0]) and
+                al_equal(nth(1, a1), [sym("imm-i"), 7]) and
+                pairp(a2) and
+                pairp(tail(a2)) and
+                al_equal(nth(0, a2), [sym("var"), m1]) and
+                al_equal(nth(1, a2), [sym("imm-i"), 0]) and
+                al_equal(nth(0, targs), [sym("var"), c2]) and
+                numberp(tid) and
+                numberp(fid) and
+                al_truthy((
+                    lambda fb:
+                        (
+                            lambda ft:
+                                (
+                                    al_bool(al_num_eq(al_len(xa_air_blk_insts(fb)), 0)) and
+                                    (
+                                        al_bool(al_num_eq(xa_list_len(xa_air_blk_params(fb)), xa_list_len(nth(2, nth(2, targs))))) and
+                                        (al_bool((not (ft is None))) and al_equal(str(xa_air_term_op(ft)), "trap"))
+                                    )
+                                )
+                        )(xa_air_blk_term(fb))
+                )(al_vec_ref(blks, fid)))):
+                return [xa_air_v_op_arg1(head(xa_air_inst_args(i0))), tid, i0, m1, c2]
+            else:
+                return None
+        else:
+            return None
 

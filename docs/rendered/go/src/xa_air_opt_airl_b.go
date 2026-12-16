@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 192 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 193 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5700,6 +5700,72 @@ func xaAirBrsHasCandP(blocks any, blkidx any, i int64, nb int64) bool {
 			return true
 		} else {
 			return xaAirBrsHasCandP(blocks, blkidx, alWrap((i + 1)), nb)
+		}
+	}
+}
+
+// Check if block `blk` is a pure 3-inst fixnum type-guard (`l.val.bits p; l.and 7; l.eq 0; br c next trap`).
+// Accepts both local 0-arg trap blocks and Wave S5b shared 1-arg parameterized `i64` trap blocks passing `p`.
+// Returns `(list pnm next-id bits-inst m1-nm c2-nm)` or nil.
+func xaAirOptLSlFixGuard(blk any, blks any, blkidx any) any {
+	insts := xaAirBlkInsts(blk)
+	tm := xaAirBlkTerm(blk)
+	if ((!(alLen(insts) == 3)) ||
+		(tm == nil) ||
+		alTruthy(xaAirOptTagsHasP(xaAirBlkAttrs(blk), "handler")) ||
+		(!(alEqual(alStr(xaAirTermOp(tm)), "br")))) {
+		return nil
+	} else {
+		i0 := alVecRef(insts, 0)
+		i1 := alVecRef(insts, 1)
+		i2 := alVecRef(insts, 2)
+		targs := xaAirTermArgs(tm)
+		if (alEqual(alStr(xaAirInstOp(i0)), "l.val.bits") &&
+			alEqual(alStr(xaAirInstOp(i1)), "l.and") &&
+			alEqual(alStr(xaAirInstOp(i2)), "l.eq") &&
+			(xaListLen(targs) == 3) &&
+			alEq(xaAirVOpTag(nth(1, targs)), alSym("blk-ref")) &&
+			(nth(2, nth(1, targs)) == nil) &&
+			pairp(xaAirInstArgs(i0)) &&
+			alEq(xaAirVOpTag(alHead(xaAirInstArgs(i0))), alSym("var")) &&
+			alEq(xaAirVOpTag(nth(2, targs)), alSym("blk-ref")) &&
+			alTruthy(func() any {
+				fa := nth(2, nth(2, targs))
+				return ((fa == nil) ||
+					(pairp(fa) && (alTail(fa) == nil) && alEqual(alHead(fa), alHead(xaAirInstArgs(i0)))))
+			}())) {
+			b0 := xaAirVDstName(alHead(xaAirInstDsts(i0)))
+			a1 := xaAirInstArgs(i1)
+			m1 := xaAirVDstName(alHead(xaAirInstDsts(i1)))
+			a2 := xaAirInstArgs(i2)
+			c2 := xaAirVDstName(alHead(xaAirInstDsts(i2)))
+			tid := alGet(blkidx, nth(1, nth(1, targs)))
+			fid := alGet(blkidx, nth(1, nth(2, targs)))
+			if (pairp(a1) &&
+				pairp(alTail(a1)) &&
+				alEqual(nth(0, a1), []any{alSym("var"), b0}) &&
+				alEqual(nth(1, a1), []any{alSym("imm-i"), 7}) &&
+				pairp(a2) &&
+				pairp(alTail(a2)) &&
+				alEqual(nth(0, a2), []any{alSym("var"), m1}) &&
+				alEqual(nth(1, a2), []any{alSym("imm-i"), 0}) &&
+				alEqual(nth(0, targs), []any{alSym("var"), c2}) &&
+				numberp(tid) &&
+				numberp(fid) &&
+				alTruthy(func() any {
+					fb := alVecRef(blks, fid)
+					ft := xaAirBlkTerm(fb)
+					return ((alLen(xaAirBlkInsts(fb)) == 0) &&
+						(xaListLen(xaAirBlkParams(fb)) == xaListLen(nth(2, nth(2, targs)))) &&
+						(!(ft == nil)) &&
+						alEqual(alStr(xaAirTermOp(ft)), "trap"))
+				}())) {
+				return []any{xaAirVOpArg1(alHead(xaAirInstArgs(i0))), tid, i0, m1, c2}
+			} else {
+				return nil
+			}
+		} else {
+			return nil
 		}
 	}
 }

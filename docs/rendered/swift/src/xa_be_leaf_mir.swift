@@ -179,7 +179,10 @@ func xaBeA64LeafPreInsExP(_ ins: Any?, _ frameLo: Any?, _ frameHi: Any?) -> Any?
                 }()) != nil) ||
             ((ins.0 == "ldur-x" || ins.0 == "stur-x") &&
                 nth(2, ins) == 29 &&
-                (xaBeLeafPrivSlotP(nth(3, ins), frameLo, frameHi)) != nil) ||
+                numberp(nth(3, ins)) &&
+                nth(3, ins) >= -256 &&
+                (xaBeLeafPrivSlotP(nth(3, ins), frameLo, frameHi)) != nil &&
+                (ins.0 == "ldur-x" ? !((xaBeLeafA64FpSpP(nth(1, ins))) != nil) : !((xaBeLeafA64FpP(nth(1, ins))) != nil))) ||
             ((ins.0 == "ldr-x" || ins.0 == "str-x") &&
                 (xaBeLeafA64SpPrivOff(ins, frameLo, frameHi)) != nil &&
                 (ins.0 == "ldr-x" ? !((xaBeLeafA64FpSpP(nth(1, ins))) != nil) : !((xaBeLeafA64FpP(nth(1, ins))) != nil)))))
@@ -779,8 +782,8 @@ func xaBeLeafX64StkAt(_ code: Any?, _ i: Any?, _ stkDesc: Any?, _ flo: Any?, _ f
             (xaBeLeafPrivSlotP(rm.1, flo, fhi)) != nil &&
             ((op == 2 && !((xaBeLeafX64FpSpP(nth(1, ins))) != nil)) ||
                 (op == 3 && !((xaBeLeafX64FpSpP(nth(3, ins))) != nil)) ||
-                op == 95 ||
-                op == 96 ||
+                (op == 95 && (xaBeLeafStkFprOkP(nth(1, ins), "x86-64", win64P)) != nil) ||
+                (op == 96 && (xaBeLeafStkFprOkP(nth(3, ins), "x86-64", win64P)) != nil) ||
                 op == 142)) {
             return 0
         } else {
@@ -896,11 +899,12 @@ func xaBeLeafA64StkAt(_ code: Any?, _ i: Any?, _ stkDesc: Any?, _ flo: Any?, _ f
     } else if (!numberp(rm.1) || rm.1 < 0) {
         let op = ins.0
         if (numberp(rm.1) &&
+            rm.1 >= -256 &&
             (xaBeLeafPrivSlotP(rm.1, flo, fhi)) != nil &&
             ((op == "ldur-x" && !((xaBeLeafA64FpSpP(nth(1, ins))) != nil)) ||
                 (op == "stur-x" && !((xaBeLeafA64FpP(nth(1, ins))) != nil)) ||
-                op == "ldur-d" ||
-                op == "stur-d")) {
+                ((xaBeX64LeafInP(op, ["ldur-d", "stur-d"])) != nil &&
+                    (xaBeLeafStkFprOkP(nth(1, ins), "aarch64", nil)) != nil))) {
             return 0
         } else {
             return "bad"
@@ -1172,6 +1176,8 @@ func xaBeLeafEntryFprCopyP(_ ins: Any?, _ isa: Any?, _ win64P: Any?, _ flo: Any?
                     (xaListLen(ins) == 4 &&
                         (xaBeX64LeafInP(ins.0, ["stur-d", "ldur-d"])) != nil &&
                         nth(2, ins) == 29 &&
+                        numberp(nth(3, ins)) &&
+                        nth(3, ins) >= -256 &&
                         (xaBeLeafPrivSlotP(nth(3, ins), flo, fhi)) != nil &&
                         (xaBeLeafStkFprOkP(nth(1, ins), isa, nil)) != nil) ||
                     ((xaBeX64LeafInP(ins.0, ["str-d", "ldr-d"])) != nil &&

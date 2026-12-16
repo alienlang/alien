@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 192 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 193 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4523,6 +4523,77 @@ pub fn xa_air_brs_has_cand_p(blocks: Val, blkidx: Val, i: i64, nb: i64) -> bool 
             true
         } else {
             xa_air_brs_has_cand_p(blocks, blkidx, al_wrap((i + 1)), nb)
+        }
+    }
+}
+
+/// Check if block `blk` is a pure 3-inst fixnum type-guard (`l.val.bits p; l.and 7; l.eq 0; br c next trap`).
+/// Accepts both local 0-arg trap blocks and Wave S5b shared 1-arg parameterized `i64` trap blocks passing `p`.
+/// Returns `(list pnm next-id bits-inst m1-nm c2-nm)` or nil.
+pub fn xa_air_opt_l_sl_fix_guard(blk: Val, blks: Val, blkidx: Val) -> Val {
+    let insts = xa_air_blk_insts(blk);
+    let tm = xa_air_blk_term(blk);
+    if ((!(insts.len() == 3)) ||
+        tm.is_none() ||
+        al_truthy(&(xa_air_opt_tags_has_p(xa_air_blk_attrs(blk), "handler"))) ||
+        (!(xa_air_term_op(tm).to_string() == "br"))) {
+        None
+    } else {
+        let i0 = insts[0];
+        let i1 = insts[1];
+        let i2 = insts[2];
+        let targs = xa_air_term_args(tm);
+        if ((xa_air_inst_op(i0).to_string() == "l.val.bits") &&
+            (xa_air_inst_op(i1).to_string() == "l.and") &&
+            (xa_air_inst_op(i2).to_string() == "l.eq") &&
+            (xa_list_len(targs) == 3) &&
+            al_eq(xa_air_v_op_tag(nth(1, targs)), sym("blk-ref")) &&
+            (nth(2, nth(1, targs))).is_none() &&
+            pairp(xa_air_inst_args(i0)) &&
+            al_eq(xa_air_v_op_tag(head(xa_air_inst_args(i0))), sym("var")) &&
+            al_eq(xa_air_v_op_tag(nth(2, targs)), sym("blk-ref")) &&
+            al_truthy(&({
+                let fa = nth(2, nth(2, targs));
+                (
+                    fa.is_none() ||
+                    (pairp(fa) && (tail(fa).is_none() && (head(fa) == head(xa_air_inst_args(i0)))))
+                )
+            }))) {
+            let b0 = xa_air_v_dst_name(head(xa_air_inst_dsts(i0)));
+            let a1 = xa_air_inst_args(i1);
+            let m1 = xa_air_v_dst_name(head(xa_air_inst_dsts(i1)));
+            let a2 = xa_air_inst_args(i2);
+            let c2 = xa_air_v_dst_name(head(xa_air_inst_dsts(i2)));
+            let tid = blkidx.get(nth(1, nth(1, targs)));
+            let fid = blkidx.get(nth(1, nth(2, targs)));
+            if (pairp(a1) &&
+                pairp(tail(a1)) &&
+                (nth(0, a1) == vec![sym("var"), b0]) &&
+                (nth(1, a1) == vec![sym("imm-i"), 7]) &&
+                pairp(a2) &&
+                pairp(tail(a2)) &&
+                (nth(0, a2) == vec![sym("var"), m1]) &&
+                (nth(1, a2) == vec![sym("imm-i"), 0]) &&
+                (nth(0, targs) == vec![sym("var"), c2]) &&
+                numberp(tid) &&
+                numberp(fid) &&
+                al_truthy(&({
+                    let fb = al_vec_ref(blks, fid);
+                    let ft = xa_air_blk_term(fb);
+                    (
+                        (xa_air_blk_insts(fb).len() == 0) &&
+                        (
+                            (xa_list_len(xa_air_blk_params(fb)) == xa_list_len(nth(2, nth(2, targs)))) &&
+                            ((!ft.is_none()) && (xa_air_term_op(ft).to_string() == "trap"))
+                        )
+                    )
+                }))) {
+                vec![xa_air_v_op_arg1(head(xa_air_inst_args(i0))), tid, i0, m1, c2]
+            } else {
+                None
+            }
+        } else {
+            None
         }
     }
 }
