@@ -542,6 +542,15 @@
                     (fx= (pe/glyph-cp "u10FFFF") 1114111)))
           (chk "inverted CMap bfrange array does not emit bogus mappings"
                (fx= (len (tx/parse-cmap "beginbfrange <0005> <0001> [<0041>] endbfrange")) 0))
+          (chk "CMap bfrange array stops at upper bound hi and does not clobber codes past hi"
+               (let ((cm (tx/parse-cmap
+                           (cat "beginbfchar <0003> <0058> <0004> <0059> endbfchar\n"
+                                "beginbfrange <0001> <0002> [<0041> <0042> <0043> <0044>] endbfrange\n"))))
+                 (and (fx= (len cm) 4)
+                      (equal (get-or cm 1 "") "A")
+                      (equal (get-or cm 2 "") "B")
+                      (equal (get-or cm 3 "") "X")
+                      (equal (get-or cm 4 "") "Y"))))
           (chk "PDF Q restores saved font space width (spw) for subsequent TJ kerning"
                (let* ((pdf-q (cat "%PDF-1.4\n"
                                   "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"

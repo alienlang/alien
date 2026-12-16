@@ -284,12 +284,12 @@
                              (t nan))))
               (if (m/f64-finite? scaled) scaled default-val)))))))
 
-  ;; Parses a single finite f64 from raw, returning default-val if missing or invalid (zero alloc).
+  ;; Parses a single finite f64 from raw, rejecting trailing non-whitespace tokens and returning default-val if invalid.
   (def svg-parse-f64-default ((raw str) (default-val f64)) -> f64
-    (let* ((n (len raw)) (a (skip-ws raw 0 n)))
-      (if (fx>= a n) default-val
-        (bind (ok v _) (m/parse-f64-scan raw a n)
-          (if ok v default-val)))))
+    (let* ((n (len raw)) (a (skip-ws raw 0 n)) (b (rskip-ws raw a n)))
+      (if (fx>= a b) default-val
+        (bind (ok v np) (m/parse-f64-scan raw a b)
+          (if (and ok (fx= np b)) v default-val)))))
 
   ;; Scans up to max-n whitespace/comma-separated finite floats from s.
   (def- scan-num-list ((s str) (pos i64) (n i64) (rem i64) (acc (list f64))) -> (list f64)
