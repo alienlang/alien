@@ -1513,10 +1513,14 @@ func xaBeWasmSlotMult(_ ks: Any?, _ slots: Any?, _ m: Any?) -> Any? {
     }
 }
 
-/// Assign compacted shadow slots starting at `k` via greedy interference-graph coloring over `across`, returning `(slot-map . K)`.
+/// Assign compacted shadow slots starting at `k`, returning `(slot-map . K)`.
+/// Uses exact interference-graph coloring when `sum |across[sp]|^2 <= 2^20` (zero binary-size growth on real apps)
+/// and dispatches to the O(M + S log S + V log V) safepoint-interval linear-scan allocator above `2^20`.
 func xaBeWasmAssignSlots(_ keys: Any?, _ across: Any?, _ m: Any?, _ k: Any?) -> Any? {
     if keys == nil {
         return (m, k)
+    } else if (xaBeWasmSlotWorkOverP(keys, across, 0, 1048576)) != nil {
+        return xaBeWasmSlotScanAssign(keys, across, m, k)
     } else {
         let adj = xaBeWasmBuildAdj(keys, across, [:])
         return xaBeWasmColorLoop(mapKeys(adj), adj, m, k, k)

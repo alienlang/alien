@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 127 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 142 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -5191,6 +5191,220 @@ pub fn xa_be_wasm_color_loop(names: Val, adj: Val, m: Val, base: Val, k: Val) ->
         let k1 = (if (c >= k) { al_wrap((c + 1)) } else { k });
         xa_be_wasm_color_loop(tail(names), adj, map_put(m, u, c), base, k1)
     }
+}
+
+/// Return t iff exact interference-graph work `sum |across[sp]|^2` exceeds `limit`, exiting early in O(M).
+pub fn xa_be_wasm_slot_work_over_p(keys: Val, across: Val, acc: Val, limit: Val) -> Val {
+    if keys.is_none() {
+        None
+    } else {
+        let k = xa_list_len(across.get(head(keys)));
+        let rem = al_wrap((limit - acc));
+        if (k > 1073741823) {
+            true
+        } else {
+            let k2 = al_wrap((k * k));
+            if (k2 > rem) {
+                true
+            } else {
+                xa_be_wasm_slot_work_over_p(tail(keys), across, al_wrap((acc + k2)), limit)
+            }
+        }
+    }
+}
+
+/// Unwind explicit spine stack `stk` of `(val . left)` frames onto merged skew min-heap `res` (tail-recursive).
+// local
+fn xa_be_wasm_fh_unwind(res: Val, stk: Val) -> Val {
+    if stk.is_none() {
+        res
+    } else {
+        let fr = head(stk);
+        xa_be_wasm_fh_unwind(vec![head(fr), res, tail(fr)], tail(stk))
+    }
+}
+
+/// Merge two persistent skew min-heaps `a` and `b` in amortized O(log K) (100% tail-recursive).
+// local
+fn xa_be_wasm_fh_merge(a: Val, b: Val, stk: Val) -> Val {
+    if a.is_none() {
+        xa_be_wasm_fh_unwind(b, stk)
+    } else if b.is_none() {
+        xa_be_wasm_fh_unwind(a, stk)
+    } else if (head(a) <= head(b)) {
+        xa_be_wasm_fh_merge(nth(2, a), b, cons(cons(head(a), nth(1, a)), stk))
+    } else {
+        xa_be_wasm_fh_merge(a, nth(2, b), cons(cons(head(b), nth(1, b)), stk))
+    }
+}
+
+/// Wrap safepoint keys as `(key . key)` pairs for O(S log S) ascending sort via `xa-air-ra-sort-car`.
+// local
+fn xa_be_wasm_slot_key_pairs(keys: Val, acc: Val) -> Val {
+    if keys.is_none() {
+        acc
+    } else {
+        xa_be_wasm_slot_key_pairs(tail(keys), cons(cons(head(keys), head(keys)), acc))
+    }
+}
+
+/// Record safepoint ordinal `idx` into `first` and `last` span maps for every `val` name in `xs`.
+// local
+fn xa_be_wasm_slot_span_xs(xs: Val, idx: Val, first: Val, last: Val) -> Val {
+    if xs.is_none() {
+        cons(first, last)
+    } else {
+        let u = head(xs);
+        let f1 = (if first.get(u).is_none() { map_put(first, u, idx) } else { first });
+        xa_be_wasm_slot_span_xs(tail(xs), idx, f1, map_put(last, u, idx))
+    }
+}
+
+/// Walk sorted safepoint pairs `skeys` computing `(first . last)` ordinal span maps in O(sum |across[sp]|).
+// local
+fn xa_be_wasm_slot_spans(skeys: Val, across: Val, idx: Val, first: Val, last: Val) -> Val {
+    if skeys.is_none() {
+        cons(first, last)
+    } else {
+        let xs = across.get(head(head(skeys)));
+        let r = xa_be_wasm_slot_span_xs(xs, idx, first, last);
+        xa_be_wasm_slot_spans(tail(skeys), across, al_wrap((idx + 1)), head(r), tail(r))
+    }
+}
+
+/// Bucket unassigned variable names `ks` into `(l-starts l-ends s-starts s-ends)` maps in O(V):
+/// short intervals (`last - first <= 2`, <= 3 safepoints) use the recycled short pool `s-*`;
+/// long intervals (`last - first >= 3`, >= 4 safepoints) use the residency-protected long pool `l-*`.
+// local
+fn xa_be_wasm_slot_buckets(ks: Val, first: Val, last: Val, m: Val, lstarts: Val, lends: Val, sstarts: Val, sends: Val) -> Val {
+    if ks.is_none() {
+        vec![lstarts, lends, sstarts, sends]
+    } else {
+        let u = head(ks);
+        if (!m.get(u).is_none()) {
+            xa_be_wasm_slot_buckets(tail(ks), first, last, m, lstarts, lends, sstarts, sends)
+        } else {
+            let fi = first.get(u);
+            let li = last.get(u);
+            if (al_wrap((li - fi)) <= 2) {
+                let sv = sstarts.get(fi);
+                let sev = sends.get(li);
+                xa_be_wasm_slot_buckets(tail(ks), first, last, m, lstarts, lends, map_put(sstarts, fi, cons(u, (if sv.is_none() { None } else { sv }))), map_put(sends, li, cons(u, (if sev.is_none() { None } else { sev }))))
+            } else {
+                let lv = lstarts.get(fi);
+                let ev = lends.get(li);
+                xa_be_wasm_slot_buckets(tail(ks), first, last, m, map_put(lstarts, fi, cons(u, (if lv.is_none() { None } else { lv }))), map_put(lends, li, cons(u, (if ev.is_none() { None } else { ev }))), sstarts, sends)
+            }
+        }
+    }
+}
+
+/// Collect all slot indices already occupied by pre-assigned entries in `m` into `acc`.
+// local
+fn xa_be_wasm_slot_pre_used(ks: Val, m: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        xa_be_wasm_slot_pre_used(tail(ks), m, map_put(acc, m.get(head(ks)), true))
+    }
+}
+
+/// Advance fresh slot counter `nk` past any pre-assigned slot index present in `pre-used`.
+// local
+fn xa_be_wasm_slot_next_free(nk: Val, pre_used: Val) -> Val {
+    if pre_used.get(nk).is_none() {
+        nk
+    } else {
+        xa_be_wasm_slot_next_free(al_wrap((nk + 1)), pre_used)
+    }
+}
+
+/// Assign minimum available shadow slots to all variables starting at safepoint ordinal `idx`.
+// local
+fn xa_be_wasm_slot_alloc_starts(us: Val, m: Val, fh: Val, nk: Val, pre_used: Val) -> Val {
+    if us.is_none() {
+        vec![m, fh, nk]
+    } else {
+        let u = head(us);
+        if fh.is_none() {
+            let c = xa_be_wasm_slot_next_free(nk, pre_used);
+            xa_be_wasm_slot_alloc_starts(tail(us), map_put(m, u, c), None, al_wrap((c + 1)), pre_used)
+        } else {
+            xa_be_wasm_slot_alloc_starts(tail(us), map_put(m, u, head(fh)), xa_be_wasm_fh_merge(nth(1, fh), nth(2, fh), None), nk, pre_used)
+        }
+    }
+}
+
+/// Release shadow slots of ending intervals back into skew min-heap `fh`.
+// local
+fn xa_be_wasm_slot_free_ends(us: Val, m: Val, fh: Val) -> Val {
+    if us.is_none() {
+        fh
+    } else {
+        xa_be_wasm_slot_free_ends(tail(us), m, xa_be_wasm_fh_merge(vec![m.get(head(us)), None, None], fh, None))
+    }
+}
+
+/// Release ending long intervals: retire as exclusive (`mult == 1`) while `excl > 0`, else push to `fhl`.
+// local
+fn xa_be_wasm_slot_free_long(us: Val, m: Val, fhl: Val, excl: Val) -> Val {
+    if us.is_none() {
+        cons(fhl, excl)
+    } else if (excl > 0) {
+        xa_be_wasm_slot_free_long(tail(us), m, fhl, al_wrap((excl - 1)))
+    } else {
+        xa_be_wasm_slot_free_long(tail(us), m, xa_be_wasm_fh_merge(vec![m.get(head(us)), None, None], fhl, None), 0)
+    }
+}
+
+/// Sweep safepoint ordinals `idx..n-1` with disjoint long/short slot pools so long vals keep `mult == 1`.
+// local
+fn xa_be_wasm_slot_sweep(idx: Val, n: Val, lstarts: Val, lends: Val, sstarts: Val, sends: Val, m: Val, fhl: Val, fhs: Val, nk: Val, excl: Val, pre_used: Val) -> Val {
+    if (idx >= n) {
+        cons(m, nk)
+    } else {
+        let ls = lstarts.get(idx);
+        let r1 = if ls.is_none() {
+            vec![m, fhl, nk]
+        } else {
+            xa_be_wasm_slot_alloc_starts(ls, m, fhl, nk, pre_used)
+        };
+        let ss = sstarts.get(idx);
+        let r2 = if ss.is_none() {
+            vec![nth(0, r1), fhs, nth(2, r1)]
+        } else {
+            xa_be_wasm_slot_alloc_starts(ss, nth(0, r1), fhs, nth(2, r1), pre_used)
+        };
+        let m2 = nth(0, r2);
+        let se = sends.get(idx);
+        let fhs2 = (if se.is_none() { nth(1, r2) } else { xa_be_wasm_slot_free_ends(se, m2, nth(1, r2)) });
+        let le = lends.get(idx);
+        let fr = if le.is_none() {
+            cons(nth(1, r1), excl)
+        } else {
+            xa_be_wasm_slot_free_long(le, m2, nth(1, r1), excl)
+        };
+        xa_be_wasm_slot_sweep(al_wrap((idx + 1)), n, lstarts, lends, sstarts, sends, m2, head(fr), fhs2, nth(2, r2), tail(fr), pre_used)
+    }
+}
+
+/// O(M + S log S + V log V) residency-aware bucketed linear-scan allocator with exclusive-slot cap `excl-cap`.
+pub fn xa_be_wasm_slot_scan_assign_cap(keys: Val, across: Val, m: Val, base: Val, excl_cap: Val) -> Val {
+    let skeys = xa_air_ra_sort_car(xa_be_wasm_slot_key_pairs(keys, None));
+    let n = xa_list_len(skeys);
+    let sp = xa_be_wasm_slot_spans(skeys, across, 0, HashMap::new(), HashMap::new());
+    let bk = xa_be_wasm_slot_buckets(map_keys(head(sp)), head(sp), tail(sp), m, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
+    let pre_used = if (m.len() == 0) {
+        HashMap::new()
+    } else {
+        xa_be_wasm_slot_pre_used(map_keys(m), m, HashMap::new())
+    };
+    xa_be_wasm_slot_sweep(0, n, nth(0, bk), nth(1, bk), nth(2, bk), nth(3, bk), m, None, None, base, excl_cap, pre_used)
+}
+
+/// O(M + S log S + V log V) residency-aware linear-scan shadow-slot allocator over sorted safepoint intervals.
+pub fn xa_be_wasm_slot_scan_assign(keys: Val, across: Val, m: Val, base: Val) -> Val {
+    xa_be_wasm_slot_scan_assign_cap(keys, across, m, base, 512)
 }
 
 /// Build map `slot-idx -> owner-val-name` for all variables in safepoint `xs`.

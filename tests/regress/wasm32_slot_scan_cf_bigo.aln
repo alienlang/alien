@@ -1,0 +1,119 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wasm32 Big-O and soundness regression for O(M + S log S + V log V) shadow-slot linear-scan allocation,
+;; O(N) reverse-indexed copy forwarding, and O(min(|a|, |b|)) liveness set-union / O(1) map-len check.
+
+;; Trim trailing CR/LF characters from a string.
+(def- wsc-trim ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (fx> n 0) (or (fx= (byte s (fx- n 1)) 10) (fx= (byte s (fx- n 1)) 13)))
+      (wsc-trim (sub s 0 (fx- n 1)))
+      s)))
+
+;; Run a command via sys-exec, requiring exit code 0 and returning stdout.
+(def- wsc-exec-ok ((lbl str) (cmd (list str))) -> str !exec
+  (let* ((r (sys-exec cmd ""))
+         (rc (at r 0))
+         (out (at r 1))
+         (err (at r 2)))
+    (if (fx= rc 0)
+      out
+      (error (cat "wasm32_slot_scan_cf_bigo: " lbl " failed (rc=" (str rc) "): " err "\n" out)))))
+
+;; Discover an optional host executable via PATH.
+(def- wsc-find-bin ((name str)) -> str !exec
+  (let ((r (sys-exec (list "/bin/sh" "-c" (cat "command -v " name " 2>/dev/null || true")) "")))
+    (wsc-trim (at r 1))))
+
+;; Resolve SELFTEST_COMPILER from the environment, defaulting to `./build/alien-compiler-selftest`.
+(def- wsc-selftest-bin () -> str !exec
+  (let* ((r (sys-exec (list "/bin/sh" "-c" "printf '%s' \"${SELFTEST_COMPILER:-}\"") ""))
+         (v (wsc-trim (at r 1))))
+    (if (fx> (len v) 0) v "./build/alien-compiler-selftest")))
+
+;; Build `n` live heap-value bindings in O(n) using reversed chunk accumulation + bytes-concat.
+(def- wsc-gen-binds ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (wsc-gen-binds (fx+ i 1) n
+      (cons (cat "    (v" (str i) " (mk (fx+ x " (str i) ")))\n") acc))))
+
+;; Build sum tail reading all `n` live heap values in O(n) after every safepoint has completed.
+(def- wsc-gen-sums ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (wsc-gen-sums (fx+ i 1) n
+      (cons (cat "    (s" (str (fx+ i 1)) " (fx+ s" (str i) " (car v" (str i) ")))\n") acc))))
+
+;; End-to-end Wasm32 + x86-64 differential fixture exercising slot compaction under GC pressure.
+(def- wsc-e2e-src ((n i64)) -> str
+  (cat
+    "(def mk ((i i64)) -> (list i64)\n"
+    "  (let ((a (cons i nil)))\n"
+    "    (cons (car a) (cons (fx+ i 1) nil))))\n"
+    "(def churn ((k i64) (acc (list i64))) -> (list i64)\n"
+    "  (if (fx<= k 0) acc (churn (fx- k 1) (cons k nil))))\n"
+    "(def live-sum ((x i64)) -> i64\n"
+    "  (let* (\n"
+    (wsc-gen-binds 0 n nil)
+    "    (_g (churn 2000 nil))\n"
+    "    (s0 0)\n"
+    (wsc-gen-sums 0 n nil)
+    "    (res s" (str n) "))\n"
+    "    res))\n"
+    "(def xa-cli-main () (!io)\n"
+    "  (print (live-sum 3))\n"
+    "  0)\n"))
+
+;; Node.js runner that executes `main` of a `wasm32-unknown-unknown` binary and prints captured stdout.
+(def- wsc-node-script ((wpath str)) -> str
+  (cat
+    "const fs=require('fs');"
+    "WebAssembly.instantiate(fs.readFileSync(" (format-sexp wpath) "),{}).then(({instance})=>{"
+    "const rc=instance.exports.main();"
+    "if(rc!==0){console.error('rc='+rc);process.exit(1);}"
+    "process.stdout.write(Buffer.from(instance.exports.memory.buffer,"
+    "instance.exports.alien_out_ptr(),instance.exports.alien_out_len()));"
+    "}).catch(e=>{console.error(e);process.exit(1);});"))
+
+;; Verify Wasm32 output in Node against native output and enforce `.wasm` byte-size ceiling `max-bytes`.
+(def- wsc-check-wasm ((node str) (src str) (wpath str) (want str) (flags (list str)) (max-bytes i64) (lbl str)) -> i64 (!fs !exec)
+  (let* ((_c (wsc-exec-ok (cat "compile " lbl)
+               (append (list "./build/alien" "--target" "wasm32-unknown-unknown")
+                 (append flags (list "--verify-ir" "--file" src "--out-obj" wpath)))))
+         (sz (len (read-file wpath)))
+         (got (wsc-trim (wsc-exec-ok (cat "run " lbl) (list node "-e" (wsc-node-script wpath))))))
+    (cond
+      ((not (equal got want))
+       (error (cat "wasm32_slot_scan_cf_bigo: " lbl " mismatch: got " got " want " want)))
+      ((fx> sz max-bytes)
+       (error (cat "wasm32_slot_scan_cf_bigo: " lbl " size blowup: " (str sz) " B > " (str max-bytes) " B")))
+      (t 0))))
+
+;; Main entrypoint: run selftest scale + soundness checks and Wasm32 vs native e2e parity (above 2^20 threshold).
+(def main () -> i64 (!io !fs !exec)
+  (let* ((st-bin (wsc-selftest-bin))
+         (st-chk (sys-exec (list "/bin/sh" "-c" (cat "test -x " st-bin)) "")))
+    (if (fx= (at st-chk 0) 0)
+      (let ((sout (wsc-exec-ok "selftest" (list st-bin "--call" "xa-be-wasm-linear-alloc-cf-selftest-cli"))))
+        (if (fx>= (string-find sout "[PASS] xa-be-wasm-linear-alloc-cf-selftest-cli" 0) 0)
+          0
+          (error (cat "wasm32_slot_scan_cf_bigo: selftest did not pass:\n" sout))))
+      (error (cat "wasm32_slot_scan_cf_bigo: missing selftest compiler " st-bin)))
+    (let* ((td (wsc-trim (wsc-exec-ok "mktemp" (list "mktemp" "-d" "/tmp/alien-wsc-XXXXXX"))))
+           (src (cat td "/e2e.aln"))
+           (nat (cat td "/e2e_nat"))
+           (w1 (cat td "/e2e_o1.wasm"))
+           (w2 (cat td "/e2e_o2c.wasm"))
+           (_w (write-file src (wsc-e2e-src 150)))
+           (_cn (wsc-exec-ok "compile-nat" (list "./build/alien" "-O2" "--file" src "--out-elf" nat)))
+           (want (wsc-trim (wsc-exec-ok "run-nat" (list nat "--gc-size" "65536"))))
+           (node (wsc-find-bin "node")))
+      (if (fx> (len node) 0)
+        (progn
+          (wsc-check-wasm node src w1 want (list "-O1") 90000 "wasm-o1")
+          (wsc-check-wasm node src w2 want (list "-O2" "--wasm-compact") 50000 "wasm-o2-compact"))
+        0)
+      (let ((_rm (sys-exec (list "rm" "-rf" td) "")))
+        (if (equal want "11625")
+          (progn (print 42) 0)
+          (error (cat "wasm32_slot_scan_cf_bigo: unexpected native sum " want)))))))

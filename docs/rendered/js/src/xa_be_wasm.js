@@ -1758,10 +1758,16 @@ function xaBeWasmSlotMult(ks, slots, m) {
   }
 }
 
-/** Assign compacted shadow slots starting at `k` via greedy interference-graph coloring over `across`, returning `(slot-map . K)`. */
+/**
+ * Assign compacted shadow slots starting at `k`, returning `(slot-map . K)`.
+ * Uses exact interference-graph coloring when `sum |across[sp]|^2 <= 2^20` (zero binary-size growth on real apps)
+ * and dispatches to the O(M + S log S + V log V) safepoint-interval linear-scan allocator above `2^20`.
+ */
 function xaBeWasmAssignSlots(keys, across, m, k) {
   if ((keys === null)) {
     return cons(m, k);
+  } else if (al_truthy(xaBeWasmSlotWorkOverP(keys, across, 0n, 1048576n))) {
+    return xaBeWasmSlotScanAssign(keys, across, m, k);
   } else {
     const adj = xaBeWasmBuildAdj(keys, across, new Map());
     return xaBeWasmColorLoop(mapKeys(adj), adj, m, k, k);

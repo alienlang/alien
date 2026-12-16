@@ -1411,13 +1411,17 @@ xa_be_wasm_slot_mult(Ks, Slots, M) ->
             xa_be_wasm_slot_mult(al_cdr(Ks), Slots, al_put(M, Sl, al_wrap((C + 1))))
     end.
 
-%% Assign compacted shadow slots starting at `k` via greedy interference-graph coloring over `across`, returning `(slot-map . K)`.
+%% Assign compacted shadow slots starting at `k`, returning `(slot-map . K)`.
+%% Uses exact interference-graph coloring when `sum |across[sp]|^2 <= 2^20` (zero binary-size growth on real apps)
+%% and dispatches to the O(M + S log S + V log V) safepoint-interval linear-scan allocator above `2^20`.
 xa_be_wasm_assign_slots(Keys, Across, M, K) ->
     case (Keys =:= nil orelse Keys =:= []) of
         true -> al_cons(M, K);
-        false ->
-            Adj = xa_be_wasm_build_adj(Keys, Across, #{}),
+        false -> case al_truthy(xa_be_wasm_slot_work_over_p(Keys, Across, 0, 1048576)) of
+            true -> xa_be_wasm_slot_scan_assign(Keys, Across, M, K);
+            false -> Adj = xa_be_wasm_build_adj(Keys, Across, #{}),
             xa_be_wasm_color_loop(maps:keys(Adj), Adj, M, K, K)
+        end
     end.
 
 %% Tagged word of an h.const operand that is a single i64.const (nil or a fixnum), or nil.

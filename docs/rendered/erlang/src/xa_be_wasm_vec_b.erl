@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 127 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 142 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_wasm_push_cmp/6, xa_be_wasm_push_br_cond/5, xa_be_wasm_emit_tree/5, xa_be_wasm_parse_stubs_str/1, xa_be_wasm_diet_stub_specs/0, xa_be_wasm_slot_fidx_map/5, xa_be_wasm_diet_stub_body/2, xa_be_wasm_divrem_norm/4, xa_be_wasm_divrem_diet/5, xa_be_wasm_emit_loadx_diet/4, xa_be_wasm_fcmp_diet/4, xa_be_wasm_emit_storex_diet/4, xa_be_wasm_w256_fn/2, xa_be_wasm_vpair_plan/7, xa_be_wasm_emit_vpair/7, xa_be_wasm_nloops/4, xa_be_wasm_emit_nloop_br/5, xa_be_wasm_emit_nloop_back/5, xa_be_wasm_gd_scan_blks/5, xa_be_wasm_gd_tag_tail/2, xa_be_wasm_gd_err_str/1, xa_be_wasm_gd_prefix_rev/4, xa_be_wasm_gd_keep_tail/7, xa_be_wasm_gd_fresh/4, xa_be_wasm_diet_guards_mod/3, xa_be_wasm_verify_bin_opts/2, xa_be_wasm_v_max_slots/1, xa_be_wasm_v_avail_bytes/1, xa_be_wasm_verify_ir_mod/3, xa_be_wasm_adj_peers/3, xa_be_wasm_adj_set/3, xa_be_wasm_build_adj/3, xa_be_wasm_used_colors/3, xa_be_wasm_first_free_color/2, xa_be_wasm_color_loop/5, xa_be_wasm_ssync_owners/3, xa_be_wasm_ssync_kill_clob/4]).
+-export([xa_be_wasm_push_cmp/6, xa_be_wasm_push_br_cond/5, xa_be_wasm_emit_tree/5, xa_be_wasm_parse_stubs_str/1, xa_be_wasm_diet_stub_specs/0, xa_be_wasm_slot_fidx_map/5, xa_be_wasm_diet_stub_body/2, xa_be_wasm_divrem_norm/4, xa_be_wasm_divrem_diet/5, xa_be_wasm_emit_loadx_diet/4, xa_be_wasm_fcmp_diet/4, xa_be_wasm_emit_storex_diet/4, xa_be_wasm_w256_fn/2, xa_be_wasm_vpair_plan/7, xa_be_wasm_emit_vpair/7, xa_be_wasm_nloops/4, xa_be_wasm_emit_nloop_br/5, xa_be_wasm_emit_nloop_back/5, xa_be_wasm_gd_scan_blks/5, xa_be_wasm_gd_tag_tail/2, xa_be_wasm_gd_err_str/1, xa_be_wasm_gd_prefix_rev/4, xa_be_wasm_gd_keep_tail/7, xa_be_wasm_gd_fresh/4, xa_be_wasm_diet_guards_mod/3, xa_be_wasm_verify_bin_opts/2, xa_be_wasm_v_max_slots/1, xa_be_wasm_v_avail_bytes/1, xa_be_wasm_verify_ir_mod/3, xa_be_wasm_adj_peers/3, xa_be_wasm_adj_set/3, xa_be_wasm_build_adj/3, xa_be_wasm_used_colors/3, xa_be_wasm_first_free_color/2, xa_be_wasm_color_loop/5, xa_be_wasm_slot_work_over_p/4, xa_be_wasm_slot_scan_assign_cap/5, xa_be_wasm_slot_scan_assign/4, xa_be_wasm_ssync_owners/3, xa_be_wasm_ssync_kill_clob/4]).
 
 %% Push a pure unary op expression onto the Wasm stack; returns `(list acc mc valtype)`.
 % local
@@ -5458,6 +5458,277 @@ xa_be_wasm_color_loop(Names, Adj, M, Base, K) ->
             xa_be_wasm_color_loop(al_cdr(Names), Adj, al_put(M, U, C), Base, K1)
         end
     end.
+
+%% Return t iff exact interference-graph work `sum |across[sp]|^2` exceeds `limit`, exiting early in O(M).
+xa_be_wasm_slot_work_over_p(Keys, Across, Acc, Limit) ->
+    case (Keys =:= nil orelse Keys =:= []) of
+        true -> nil;
+        false ->
+            K = xa_list_len(maps:get(al_car(Keys), Across, nil)),
+            Rem = al_wrap((Limit - Acc)),
+            case (K > 1073741823) of
+                true -> true;
+                false ->
+                    K2 = al_wrap((K * K)),
+                    case (K2 > Rem) of
+                        true -> true;
+                        false -> xa_be_wasm_slot_work_over_p(al_cdr(Keys), Across, al_wrap((Acc + K2)), Limit)
+                    end
+            end
+    end.
+
+%% Unwind explicit spine stack `stk` of `(val . left)` frames onto merged skew min-heap `res` (tail-recursive).
+% local
+xa_be_wasm_fh_unwind(Res, Stk) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Res;
+        false ->
+            Fr = al_car(Stk),
+            xa_be_wasm_fh_unwind([al_car(Fr), Res, al_cdr(Fr)], al_cdr(Stk))
+    end.
+
+%% Merge two persistent skew min-heaps `a` and `b` in amortized O(log K) (100% tail-recursive).
+% local
+xa_be_wasm_fh_merge(A, B, Stk) ->
+    case (A =:= nil orelse A =:= []) of
+        true -> xa_be_wasm_fh_unwind(B, Stk);
+        false -> case (B =:= nil orelse B =:= []) of
+            true -> xa_be_wasm_fh_unwind(A, Stk);
+            false -> case (al_car(A) =< al_car(B)) of
+                true -> xa_be_wasm_fh_merge(al_nth(2, A), B, al_cons(al_cons(al_car(A), al_nth(1, A)), Stk));
+                false -> xa_be_wasm_fh_merge(A, al_nth(2, B), al_cons(al_cons(al_car(B), al_nth(1, B)), Stk))
+            end
+        end
+    end.
+
+%% Wrap safepoint keys as `(key . key)` pairs for O(S log S) ascending sort via `xa-air-ra-sort-car`.
+% local
+xa_be_wasm_slot_key_pairs(Keys, Acc) ->
+    case (Keys =:= nil orelse Keys =:= []) of
+        true -> Acc;
+        false -> xa_be_wasm_slot_key_pairs(al_cdr(Keys), al_cons(al_cons(al_car(Keys), al_car(Keys)), Acc))
+    end.
+
+%% Record safepoint ordinal `idx` into `first` and `last` span maps for every `val` name in `xs`.
+% local
+xa_be_wasm_slot_span_xs(Xs, Idx, First, Last) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> al_cons(First, Last);
+        false ->
+            U = al_car(Xs),
+            F1 = case al_null(maps:get(U, First, nil)) of
+                true -> al_put(First, U, Idx);
+                false -> First
+            end,
+            xa_be_wasm_slot_span_xs(al_cdr(Xs), Idx, F1, al_put(Last, U, Idx))
+    end.
+
+%% Walk sorted safepoint pairs `skeys` computing `(first . last)` ordinal span maps in O(sum |across[sp]|).
+% local
+xa_be_wasm_slot_spans(Skeys, Across, Idx, First, Last) ->
+    case (Skeys =:= nil orelse Skeys =:= []) of
+        true -> al_cons(First, Last);
+        false ->
+            Xs = maps:get(al_car(al_car(Skeys)), Across, nil),
+            R = xa_be_wasm_slot_span_xs(Xs, Idx, First, Last),
+            xa_be_wasm_slot_spans(al_cdr(Skeys), Across, al_wrap((Idx + 1)), al_car(R), al_cdr(R))
+    end.
+
+%% Bucket unassigned variable names `ks` into `(l-starts l-ends s-starts s-ends)` maps in O(V):
+%% short intervals (`last - first <= 2`, <= 3 safepoints) use the recycled short pool `s-*`;
+%% long intervals (`last - first >= 3`, >= 4 safepoints) use the residency-protected long pool `l-*`.
+% local
+xa_be_wasm_slot_buckets(Ks, First, Last, M, Lstarts, Lends, Sstarts, Sends) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> [Lstarts, Lends, Sstarts, Sends];
+        false ->
+            U = al_car(Ks),
+            case (not al_null(maps:get(U, M, nil))) of
+                true -> xa_be_wasm_slot_buckets(al_cdr(Ks), First, Last, M, Lstarts, Lends, Sstarts, Sends);
+                false ->
+                    Fi = maps:get(U, First, nil),
+                    Li = maps:get(U, Last, nil),
+                    case (al_wrap((Li - Fi)) =< 2) of
+                        true ->
+                            Sv = maps:get(Fi, Sstarts, nil),
+                            Sev = maps:get(Li, Sends, nil),
+                            xa_be_wasm_slot_buckets(
+                                al_cdr(Ks),
+                                First,
+                                Last,
+                                M,
+                                Lstarts,
+                                Lends,
+                                al_put(Sstarts, Fi, al_cons(U, case (Sv =:= nil orelse Sv =:= []) of
+                                    true -> nil;
+                                    false -> Sv
+                                end)),
+                                al_put(Sends, Li, al_cons(U, case (Sev =:= nil orelse Sev =:= []) of
+                                    true -> nil;
+                                    false -> Sev
+                                end))
+                            );
+                        false ->
+                            Lv = maps:get(Fi, Lstarts, nil),
+                            Ev = maps:get(Li, Lends, nil),
+                            xa_be_wasm_slot_buckets(
+                                al_cdr(Ks),
+                                First,
+                                Last,
+                                M,
+                                al_put(Lstarts, Fi, al_cons(U, case (Lv =:= nil orelse Lv =:= []) of
+                                    true -> nil;
+                                    false -> Lv
+                                end)),
+                                al_put(Lends, Li, al_cons(U, case (Ev =:= nil orelse Ev =:= []) of
+                                    true -> nil;
+                                    false -> Ev
+                                end)),
+                                Sstarts,
+                                Sends
+                            )
+                    end
+            end
+    end.
+
+%% Collect all slot indices already occupied by pre-assigned entries in `m` into `acc`.
+% local
+xa_be_wasm_slot_pre_used(Ks, M, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false -> xa_be_wasm_slot_pre_used(al_cdr(Ks), M, al_put(Acc, maps:get(al_car(Ks), M, nil), true))
+    end.
+
+%% Advance fresh slot counter `nk` past any pre-assigned slot index present in `pre-used`.
+% local
+xa_be_wasm_slot_next_free(Nk, PreUsed) ->
+    case al_null(maps:get(Nk, PreUsed, nil)) of
+        true -> Nk;
+        false -> xa_be_wasm_slot_next_free(al_wrap((Nk + 1)), PreUsed)
+    end.
+
+%% Assign minimum available shadow slots to all variables starting at safepoint ordinal `idx`.
+% local
+xa_be_wasm_slot_alloc_starts(Us, M, Fh, Nk, PreUsed) ->
+    case (Us =:= nil orelse Us =:= []) of
+        true -> [M, Fh, Nk];
+        false ->
+            U = al_car(Us),
+            case (Fh =:= nil orelse Fh =:= []) of
+                true ->
+                    C = xa_be_wasm_slot_next_free(Nk, PreUsed),
+                    xa_be_wasm_slot_alloc_starts(al_cdr(Us), al_put(M, U, C), nil, al_wrap((C + 1)), PreUsed);
+                false ->
+                    xa_be_wasm_slot_alloc_starts(
+                        al_cdr(Us),
+                        al_put(M, U, al_car(Fh)),
+                        xa_be_wasm_fh_merge(al_nth(1, Fh), al_nth(2, Fh), nil),
+                        Nk,
+                        PreUsed
+                    )
+            end
+    end.
+
+%% Release shadow slots of ending intervals back into skew min-heap `fh`.
+% local
+xa_be_wasm_slot_free_ends(Us, M, Fh) ->
+    case (Us =:= nil orelse Us =:= []) of
+        true -> Fh;
+        false ->
+            xa_be_wasm_slot_free_ends(
+                al_cdr(Us),
+                M,
+                xa_be_wasm_fh_merge([maps:get(al_car(Us), M, nil), nil, nil], Fh, nil)
+            )
+    end.
+
+%% Release ending long intervals: retire as exclusive (`mult == 1`) while `excl > 0`, else push to `fhl`.
+% local
+xa_be_wasm_slot_free_long(Us, M, Fhl, Excl) ->
+    case (Us =:= nil orelse Us =:= []) of
+        true -> al_cons(Fhl, Excl);
+        false -> case (Excl > 0) of
+            true -> xa_be_wasm_slot_free_long(al_cdr(Us), M, Fhl, al_wrap((Excl - 1)));
+            false -> xa_be_wasm_slot_free_long(
+                al_cdr(Us),
+                M,
+                xa_be_wasm_fh_merge([maps:get(al_car(Us), M, nil), nil, nil], Fhl, nil),
+                0
+            )
+        end
+    end.
+
+%% Sweep safepoint ordinals `idx..n-1` with disjoint long/short slot pools so long vals keep `mult == 1`.
+% local
+xa_be_wasm_slot_sweep(Idx, N, Lstarts, Lends, Sstarts, Sends, M, Fhl, Fhs, Nk, Excl, PreUsed) ->
+    case (Idx >= N) of
+        true -> al_cons(M, Nk);
+        false ->
+            Ls = maps:get(Idx, Lstarts, nil),
+            R1 = case (Ls =:= nil orelse Ls =:= []) of
+                true -> [M, Fhl, Nk];
+                false -> xa_be_wasm_slot_alloc_starts(Ls, M, Fhl, Nk, PreUsed)
+            end,
+            Ss = maps:get(Idx, Sstarts, nil),
+            R2 = case (Ss =:= nil orelse Ss =:= []) of
+                true -> [al_nth(0, R1), Fhs, al_nth(2, R1)];
+                false -> xa_be_wasm_slot_alloc_starts(Ss, al_nth(0, R1), Fhs, al_nth(2, R1), PreUsed)
+            end,
+            M2 = al_nth(0, R2),
+            Se = maps:get(Idx, Sends, nil),
+            Fhs2 = case (Se =:= nil orelse Se =:= []) of
+                true -> al_nth(1, R2);
+                false -> xa_be_wasm_slot_free_ends(Se, M2, al_nth(1, R2))
+            end,
+            Le = maps:get(Idx, Lends, nil),
+            Fr = case (Le =:= nil orelse Le =:= []) of
+                true -> al_cons(al_nth(1, R1), Excl);
+                false -> xa_be_wasm_slot_free_long(Le, M2, al_nth(1, R1), Excl)
+            end,
+            xa_be_wasm_slot_sweep(
+                al_wrap((Idx + 1)),
+                N,
+                Lstarts,
+                Lends,
+                Sstarts,
+                Sends,
+                M2,
+                al_car(Fr),
+                Fhs2,
+                al_nth(2, R2),
+                al_cdr(Fr),
+                PreUsed
+            )
+    end.
+
+%% O(M + S log S + V log V) residency-aware bucketed linear-scan allocator with exclusive-slot cap `excl-cap`.
+xa_be_wasm_slot_scan_assign_cap(Keys, Across, M, Base, ExclCap) ->
+    Skeys = xa_air_ra_sort_car(xa_be_wasm_slot_key_pairs(Keys, nil)),
+    N = xa_list_len(Skeys),
+    Sp = xa_be_wasm_slot_spans(Skeys, Across, 0, #{}, #{}),
+    Bk = xa_be_wasm_slot_buckets(maps:keys(al_car(Sp)), al_car(Sp), al_cdr(Sp), M, #{}, #{}, #{}, #{}),
+    PreUsed = case (al_len(M) =:= 0) of
+        true -> #{};
+        false -> xa_be_wasm_slot_pre_used(maps:keys(M), M, #{})
+    end,
+    xa_be_wasm_slot_sweep(
+        0,
+        N,
+        al_nth(0, Bk),
+        al_nth(1, Bk),
+        al_nth(2, Bk),
+        al_nth(3, Bk),
+        M,
+        nil,
+        nil,
+        Base,
+        ExclCap,
+        PreUsed
+    ).
+
+%% O(M + S log S + V log V) residency-aware linear-scan shadow-slot allocator over sorted safepoint intervals.
+xa_be_wasm_slot_scan_assign(Keys, Across, M, Base) ->
+    xa_be_wasm_slot_scan_assign_cap(Keys, Across, M, Base, 512).
 
 %% Build map `slot-idx -> owner-val-name` for all variables in safepoint `xs`.
 xa_be_wasm_ssync_owners(Xs, Slots, M) ->

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 127 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 142 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5140,6 +5140,210 @@ function xaBeWasmColorLoop(names, adj, m, base, k) {
     const k1 = ((c >= k) ? al_wrap((c + 1n)) : k);
     return xaBeWasmColorLoop(tail(names), adj, mapPut(m, u, c), base, k1);
   }
+}
+
+/** Return t iff exact interference-graph work `sum |across[sp]|^2` exceeds `limit`, exiting early in O(M). */
+function xaBeWasmSlotWorkOverP(keys, across, acc, limit) {
+  if ((keys === null)) {
+    return null;
+  } else {
+    const k = xaListLen((across.get(head(keys)) ?? null));
+    const rem = al_wrap((limit - acc));
+    if ((k > 1073741823n)) {
+      return true;
+    } else {
+      const k2 = al_wrap((k * k));
+      if ((k2 > rem)) {
+        return true;
+      } else {
+        return xaBeWasmSlotWorkOverP(tail(keys), across, al_wrap((acc + k2)), limit);
+      }
+    }
+  }
+}
+
+/** Unwind explicit spine stack `stk` of `(val . left)` frames onto merged skew min-heap `res` (tail-recursive). */
+// local
+function xaBeWasmFhUnwind(res, stk) {
+  if ((stk === null)) {
+    return res;
+  } else {
+    const fr = head(stk);
+    return xaBeWasmFhUnwind([head(fr), res, tail(fr)], tail(stk));
+  }
+}
+
+/** Merge two persistent skew min-heaps `a` and `b` in amortized O(log K) (100% tail-recursive). */
+// local
+function xaBeWasmFhMerge(a, b, stk) {
+  if ((a === null)) {
+    return xaBeWasmFhUnwind(b, stk);
+  } else if ((b === null)) {
+    return xaBeWasmFhUnwind(a, stk);
+  } else if ((head(a) <= head(b))) {
+    return xaBeWasmFhMerge(nth(2n, a), b, cons(cons(head(a), nth(1n, a)), stk));
+  } else {
+    return xaBeWasmFhMerge(a, nth(2n, b), cons(cons(head(b), nth(1n, b)), stk));
+  }
+}
+
+/** Wrap safepoint keys as `(key . key)` pairs for O(S log S) ascending sort via `xa-air-ra-sort-car`. */
+// local
+function xaBeWasmSlotKeyPairs(keys, acc) {
+  if ((keys === null)) {
+    return acc;
+  } else {
+    return xaBeWasmSlotKeyPairs(tail(keys), cons(cons(head(keys), head(keys)), acc));
+  }
+}
+
+/** Record safepoint ordinal `idx` into `first` and `last` span maps for every `val` name in `xs`. */
+// local
+function xaBeWasmSlotSpanXs(xs, idx, first, last) {
+  if ((xs === null)) {
+    return cons(first, last);
+  } else {
+    const u = head(xs);
+    const f1 = (((first.get(u) ?? null) === null) ? mapPut(first, u, idx) : first);
+    return xaBeWasmSlotSpanXs(tail(xs), idx, f1, mapPut(last, u, idx));
+  }
+}
+
+/** Walk sorted safepoint pairs `skeys` computing `(first . last)` ordinal span maps in O(sum |across[sp]|). */
+// local
+function xaBeWasmSlotSpans(skeys, across, idx, first, last) {
+  if ((skeys === null)) {
+    return cons(first, last);
+  } else {
+    const xs = (across.get(head(head(skeys))) ?? null);
+    const r = xaBeWasmSlotSpanXs(xs, idx, first, last);
+    return xaBeWasmSlotSpans(tail(skeys), across, al_wrap((idx + 1n)), head(r), tail(r));
+  }
+}
+
+/**
+ * Bucket unassigned variable names `ks` into `(l-starts l-ends s-starts s-ends)` maps in O(V):
+ * short intervals (`last - first <= 2`, <= 3 safepoints) use the recycled short pool `s-*`;
+ * long intervals (`last - first >= 3`, >= 4 safepoints) use the residency-protected long pool `l-*`.
+ */
+// local
+function xaBeWasmSlotBuckets(ks, first, last, m, lstarts, lends, sstarts, sends) {
+  if ((ks === null)) {
+    return [lstarts, lends, sstarts, sends];
+  } else {
+    const u = head(ks);
+    if ((!((m.get(u) ?? null) === null))) {
+      return xaBeWasmSlotBuckets(tail(ks), first, last, m, lstarts, lends, sstarts, sends);
+    } else {
+      const fi = (first.get(u) ?? null);
+      const li = (last.get(u) ?? null);
+      if ((al_wrap((li - fi)) <= 2n)) {
+        const sv = (sstarts.get(fi) ?? null);
+        const sev = (sends.get(li) ?? null);
+        return xaBeWasmSlotBuckets(tail(ks), first, last, m, lstarts, lends, mapPut(sstarts, fi, cons(u, ((sv === null) ? null : sv))), mapPut(sends, li, cons(u, ((sev === null) ? null : sev))));
+      } else {
+        const lv = (lstarts.get(fi) ?? null);
+        const ev = (lends.get(li) ?? null);
+        return xaBeWasmSlotBuckets(tail(ks), first, last, m, mapPut(lstarts, fi, cons(u, ((lv === null) ? null : lv))), mapPut(lends, li, cons(u, ((ev === null) ? null : ev))), sstarts, sends);
+      }
+    }
+  }
+}
+
+/** Collect all slot indices already occupied by pre-assigned entries in `m` into `acc`. */
+// local
+function xaBeWasmSlotPreUsed(ks, m, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    return xaBeWasmSlotPreUsed(tail(ks), m, mapPut(acc, (m.get(head(ks)) ?? null), true));
+  }
+}
+
+/** Advance fresh slot counter `nk` past any pre-assigned slot index present in `pre-used`. */
+// local
+function xaBeWasmSlotNextFree(nk, preUsed) {
+  if (((preUsed.get(nk) ?? null) === null)) {
+    return nk;
+  } else {
+    return xaBeWasmSlotNextFree(al_wrap((nk + 1n)), preUsed);
+  }
+}
+
+/** Assign minimum available shadow slots to all variables starting at safepoint ordinal `idx`. */
+// local
+function xaBeWasmSlotAllocStarts(us, m, fh, nk, preUsed) {
+  if ((us === null)) {
+    return [m, fh, nk];
+  } else {
+    const u = head(us);
+    if ((fh === null)) {
+      const c = xaBeWasmSlotNextFree(nk, preUsed);
+      return xaBeWasmSlotAllocStarts(tail(us), mapPut(m, u, c), null, al_wrap((c + 1n)), preUsed);
+    } else {
+      return xaBeWasmSlotAllocStarts(tail(us), mapPut(m, u, head(fh)), xaBeWasmFhMerge(nth(1n, fh), nth(2n, fh), null), nk, preUsed);
+    }
+  }
+}
+
+/** Release shadow slots of ending intervals back into skew min-heap `fh`. */
+// local
+function xaBeWasmSlotFreeEnds(us, m, fh) {
+  if ((us === null)) {
+    return fh;
+  } else {
+    return xaBeWasmSlotFreeEnds(tail(us), m, xaBeWasmFhMerge([(m.get(head(us)) ?? null), null, null], fh, null));
+  }
+}
+
+/** Release ending long intervals: retire as exclusive (`mult == 1`) while `excl > 0`, else push to `fhl`. */
+// local
+function xaBeWasmSlotFreeLong(us, m, fhl, excl) {
+  if ((us === null)) {
+    return cons(fhl, excl);
+  } else if ((excl > 0n)) {
+    return xaBeWasmSlotFreeLong(tail(us), m, fhl, al_wrap((excl - 1n)));
+  } else {
+    return xaBeWasmSlotFreeLong(tail(us), m, xaBeWasmFhMerge([(m.get(head(us)) ?? null), null, null], fhl, null), 0n);
+  }
+}
+
+/** Sweep safepoint ordinals `idx..n-1` with disjoint long/short slot pools so long vals keep `mult == 1`. */
+// local
+function xaBeWasmSlotSweep(idx, n, lstarts, lends, sstarts, sends, m, fhl, fhs, nk, excl, preUsed) {
+  if ((idx >= n)) {
+    return cons(m, nk);
+  } else {
+    const ls = (lstarts.get(idx) ?? null);
+    const r1 = ((ls === null) ? [m, fhl, nk] : xaBeWasmSlotAllocStarts(ls, m, fhl, nk, preUsed));
+    const ss = (sstarts.get(idx) ?? null);
+    const r2 = (
+      (ss === null)
+        ? [nth(0n, r1), fhs, nth(2n, r1)]
+        : xaBeWasmSlotAllocStarts(ss, nth(0n, r1), fhs, nth(2n, r1), preUsed)
+    );
+    const m2 = nth(0n, r2);
+    const se = (sends.get(idx) ?? null);
+    const fhs2 = ((se === null) ? nth(1n, r2) : xaBeWasmSlotFreeEnds(se, m2, nth(1n, r2)));
+    const le = (lends.get(idx) ?? null);
+    const fr = ((le === null) ? cons(nth(1n, r1), excl) : xaBeWasmSlotFreeLong(le, m2, nth(1n, r1), excl));
+    return xaBeWasmSlotSweep(al_wrap((idx + 1n)), n, lstarts, lends, sstarts, sends, m2, head(fr), fhs2, nth(2n, r2), tail(fr), preUsed);
+  }
+}
+
+/** O(M + S log S + V log V) residency-aware bucketed linear-scan allocator with exclusive-slot cap `excl-cap`. */
+function xaBeWasmSlotScanAssignCap(keys, across, m, base, exclCap) {
+  const skeys = xaAirRaSortCar(xaBeWasmSlotKeyPairs(keys, null));
+  const n = xaListLen(skeys);
+  const sp = xaBeWasmSlotSpans(skeys, across, 0n, new Map(), new Map());
+  const bk = xaBeWasmSlotBuckets(mapKeys(head(sp)), head(sp), tail(sp), m, new Map(), new Map(), new Map(), new Map());
+  const preUsed = ((al_len(m) === 0n) ? new Map() : xaBeWasmSlotPreUsed(mapKeys(m), m, new Map()));
+  return xaBeWasmSlotSweep(0n, n, nth(0n, bk), nth(1n, bk), nth(2n, bk), nth(3n, bk), m, null, null, base, exclCap, preUsed);
+}
+
+/** O(M + S log S + V log V) residency-aware linear-scan shadow-slot allocator over sorted safepoint intervals. */
+function xaBeWasmSlotScanAssign(keys, across, m, base) {
+  return xaBeWasmSlotScanAssignCap(keys, across, m, base, 512n);
 }
 
 /** Build map `slot-idx -> owner-val-name` for all variables in safepoint `xs`. */
