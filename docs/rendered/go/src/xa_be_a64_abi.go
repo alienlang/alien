@@ -571,6 +571,7 @@ func xaBeA64RtFixedArity1(rtName any) any {
 			} else if (alEqual(rtName, "rt_b_bytes_u32") ||
 				alEqual(rtName, "rt_b_bytes_u64") ||
 				alEqual(rtName, "rt_b_char_code") ||
+				alEqual(rtName, "rt_b_error_str") ||
 				alEqual(rtName, "rt_b_functionp") ||
 				alEqual(rtName, "rt_b_mmap_file") ||
 				alEqual(rtName, "rt_b_print_str") ||

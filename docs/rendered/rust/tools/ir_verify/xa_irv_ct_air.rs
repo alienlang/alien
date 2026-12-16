@@ -1744,34 +1744,38 @@ pub fn xct_rt_abort_p(name: String) -> bool {
                         if (name == "rt_b_error") {
                             true
                         } else {
-                            if (name == "rt_sb_stack_err") {
+                            if (name == "rt_b_error_str") {
                                 true
                             } else {
-                                if (name == "rt_sb_cap_err") {
+                                if (name == "rt_sb_stack_err") {
                                     true
                                 } else {
-                                    if (name == "rt_sandbox_fuel_err") {
+                                    if (name == "rt_sb_cap_err") {
                                         true
                                     } else {
-                                        if (name == "rt_sandbox_stack_err") {
+                                        if (name == "rt_sandbox_fuel_err") {
                                             true
                                         } else {
-                                            if (name == "rt_sandbox_mem_err") {
+                                            if (name == "rt_sandbox_stack_err") {
                                                 true
                                             } else {
-                                                if (name == "rt_gc_oom") {
+                                                if (name == "rt_sandbox_mem_err") {
                                                     true
                                                 } else {
-                                                    if (name == "rt_fatal_str") {
+                                                    if (name == "rt_gc_oom") {
                                                         true
                                                     } else {
-                                                        if (name == "rt_fatal_str_plain") {
+                                                        if (name == "rt_fatal_str") {
                                                             true
                                                         } else {
-                                                            if (name == "rt_bad_ret") {
+                                                            if (name == "rt_fatal_str_plain") {
                                                                 true
                                                             } else {
-                                                                (if (name == "rt_bytes_notstr") { true } else { xct_rt_err_abort_p(name) })
+                                                                if (name == "rt_bad_ret") {
+                                                                    true
+                                                                } else {
+                                                                    (if (name == "rt_bytes_notstr") { true } else { xct_rt_err_abort_p(name) })
+                                                                }
                                                             }
                                                         }
                                                     }

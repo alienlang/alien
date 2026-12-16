@@ -711,7 +711,6 @@ function xaAirOptHFactsInsts(insts: readonly unknown[], i: bigint, n: bigint, fm
     const op = xaAirInstOp(ins0);
     const args = xaAirInstArgs(ins0);
     const facts0 = xaAirInstFacts(ins0);
-    const isrc = xaAirInstSrc(ins0);
     const attrs = xaAirInstAttrs(ins0);
     const opstr = (stringp(op) ? op : al_str(op));
     const d0 = (pairp(dsts) ? xaAirVDstName(head(dsts)) : null);
@@ -736,20 +735,20 @@ function xaAirOptHFactsInsts(insts: readonly unknown[], i: bigint, n: bigint, fm
         } else {
           const kf = xaAirOptHKindToFact(kind);
           const nfacts = ((kf === null) ? facts0 : xaAirOptFactsAdd(facts0, kf));
-          const nins = xaAirMkInst(dsts, "h.const", [xOp], nfacts, isrc, attrs);
+          const nins = xaAirMkInst(dsts, "h.const", [xOp], nfacts, xaAirInstSrc(ins0), attrs);
           const nfm = xaAirOptFmapAddList(fm, d0, nfacts);
-          return xaAirOptHFactsInsts(insts, al_wrap((i + 1n)), n, nfm, chkM, condM, carcdrM, cintM, shr1M, subst, npreFm, npreChk, nhasCe, xaAirOptLSrAcc(insts, i, nins, acc, chg, true), true, mvM);
+          return xaAirOptHFactsInsts(insts, al_wrap((i + 1n)), n, nfm, chkM, condM, carcdrM, cintM, shr1M, subst, npreFm, npreChk, nhasCe, (al_truthy(chg) ? cons(nins, acc) : cons(nins, xaAirOptGvnPrefix(insts, 0n, i, null))), true, mvM);
         }
       } else {
         const kf = xaAirOptHKindToFact(kind);
         const nfacts = ((kf === null) ? facts0 : xaAirOptFactsAdd(facts0, kf));
         const fchg = al_bool((!(al_equal(nfacts, facts0))));
-        const nins = (al_truthy(fchg) ? xaAirMkInst(dsts, op, args, nfacts, isrc, attrs) : ins0);
+        const nins = (al_truthy(fchg) ? xaAirMkInst(dsts, op, args, nfacts, xaAirInstSrc(ins0), attrs) : ins0);
         const fm1 = xaAirOptFmapAddList(fm, d0, nfacts);
         const xvar = (al_eq(xaAirVOpTag(xOp), sym("var")) ? xaAirVOpArg1(xOp) : null);
         const fm2 = xaAirOptHFactsCheckSource(xvar, kf, carcdrM, fm1);
         const nchk = (stringp(xvar) ? xaAirOptFmapPutOnce(chkM, xaAirOptHChkKey(xvar, kind), [d0]) : chkM);
-        return xaAirOptHFactsInsts(insts, al_wrap((i + 1n)), n, fm2, nchk, condM, carcdrM, cintM, shr1M, subst, npreFm, npreChk, nhasCe, xaAirOptLSrAcc(insts, i, nins, acc, chg, (al_truthy(subChg) ? subChg : fchg)), (al_truthy(chg) ? chg : (al_truthy(subChg) ? subChg : fchg)), mvM);
+        return xaAirOptHFactsInsts(insts, al_wrap((i + 1n)), n, fm2, nchk, condM, carcdrM, cintM, shr1M, subst, npreFm, npreChk, nhasCe, (al_truthy(chg) ? cons(nins, acc) : ((al_truthy(subChg) || al_truthy(fchg)) ? cons(nins, xaAirOptGvnPrefix(insts, 0n, i, null)) : null)), (al_truthy(chg) ? chg : (al_truthy(subChg) ? subChg : fchg)), mvM);
       }
     } else if (al_truthy(class_)) {
       const spec = xaAirOptHFactsTestSpec(class_, opstr, args, condM);
@@ -759,10 +758,10 @@ function xaAirOptHFactsInsts(insts: readonly unknown[], i: bigint, n: bigint, fm
       const truth = xaAirOptHFactsTestTruth(class_, xf, kind);
       if (al_eq(truth, sym("unknown"))) {
         const ncond = xaAirOptHFactsTestSource(class_, condM, d0, xOp, kind);
-        return xaAirOptHFactsInsts(insts, al_wrap((i + 1n)), n, fm, chkM, ncond, carcdrM, cintM, shr1M, subst, npreFm, npreChk, nhasCe, xaAirOptLSrAcc(insts, i, ins0, acc, chg, subChg), (al_truthy(chg) ? chg : subChg), mvM);
+        return xaAirOptHFactsInsts(insts, al_wrap((i + 1n)), n, fm, chkM, ncond, carcdrM, cintM, shr1M, subst, npreFm, npreChk, nhasCe, (al_truthy(chg) ? cons(ins0, acc) : (al_truthy(subChg) ? cons(ins0, xaAirOptGvnPrefix(insts, 0n, i, null)) : null)), (al_truthy(chg) ? chg : subChg), mvM);
       } else {
-        const nins = xaAirOptHB1FoldInst(dsts, isrc, attrs, truth);
-        return xaAirOptHFactsInsts(insts, al_wrap((i + 1n)), n, fm, chkM, mapPut(condM, d0, [sym("k"), truth]), carcdrM, cintM, shr1M, subst, npreFm, npreChk, nhasCe, xaAirOptLSrAcc(insts, i, nins, acc, chg, true), true, mvM);
+        const nins = xaAirOptHB1FoldInst(dsts, xaAirInstSrc(ins0), attrs, truth);
+        return xaAirOptHFactsInsts(insts, al_wrap((i + 1n)), n, fm, chkM, mapPut(condM, d0, [sym("k"), truth]), carcdrM, cintM, shr1M, subst, npreFm, npreChk, nhasCe, (al_truthy(chg) ? cons(nins, acc) : cons(nins, xaAirOptGvnPrefix(insts, 0n, i, null))), true, mvM);
       }
     } else {
       const singleDst = (pairp(dsts) && al_bool((tail(dsts) === null)));
@@ -772,22 +771,28 @@ function xaAirOptHFactsInsts(insts: readonly unknown[], i: bigint, n: bigint, fm
       const nattrs = ((er === null) ? attrs : head(er));
       const postFact = tail(er);
       const fchg = (al_bool((!(al_equal(nfacts, facts0)))) || al_bool((!(al_equal(nattrs, attrs)))));
-      const nins = (al_truthy(fchg) ? xaAirMkInst(dsts, op, args, nfacts, isrc, nattrs) : ins0);
-      const nfm = xaAirOptHMvSeedFm(
-        opstr,
-        dsts,
-        args,
-        nattrs,
-        mvM,
-        xaAirOptHFactsDefMap(opstr, d0, args, nfacts, postFact, carcdrM, fm)
+      const nins = (al_truthy(fchg) ? xaAirMkInst(dsts, op, args, nfacts, xaAirInstSrc(ins0), nattrs) : ins0);
+      const fm0 = xaAirOptHFactsDefMap(opstr, d0, args, nfacts, postFact, carcdrM, fm);
+      const nfm = (
+        ((!(mvM === null)) && (!al_truthy(singleDst)) && pairp(dsts))
+          ? xaAirOptHMvSeedFm(opstr, dsts, args, nattrs, mvM, fm0)
+          : fm0
       );
       const isAexit = al_equal(opstr, "h.arena.exit");
       const nchk = (al_truthy(isAexit) ? xaAirOptFmapEmpty() : chkM);
       const npreChk2 = ((al_truthy(isAexit) && al_truthy(nhasCe)) ? xaAirOptFmapEmpty() : npreChk);
       const ncarcdr = xaAirOptHFactsCarcdrMap(isAexit, singleDst, opstr, d0, args, carcdrM);
-      const ncint = xaAirOptHFactsCintMap(opstr, d0, args, cintM);
-      const nshr1 = xaAirOptHFactsShr1Map(opstr, d0, args, cintM, shr1M);
-      return xaAirOptHFactsInsts(insts, al_wrap((i + 1n)), n, nfm, nchk, xaAirOptHNoteCondSrc(condM, opstr, d0, args), ncarcdr, ncint, nshr1, subst, npreFm, npreChk2, nhasCe, xaAirOptLSrAcc(insts, i, nins, acc, chg, (al_truthy(subChg) ? subChg : fchg)), (al_truthy(chg) ? chg : (al_truthy(subChg) ? subChg : fchg)), mvM);
+      const ncint = (
+        (stringp(d0) && al_equal(opstr, "h.const"))
+          ? xaAirOptHFactsCintMap(opstr, d0, args, cintM)
+          : cintM
+      );
+      const nshr1 = (
+        (stringp(d0) && (al_equal(opstr, "h.fx.shr") || al_equal(opstr, "h.refine")))
+          ? xaAirOptHFactsShr1Map(opstr, d0, args, cintM, shr1M)
+          : shr1M
+      );
+      return xaAirOptHFactsInsts(insts, al_wrap((i + 1n)), n, nfm, nchk, xaAirOptHNoteCondSrc(condM, opstr, d0, args), ncarcdr, ncint, nshr1, subst, npreFm, npreChk2, nhasCe, (al_truthy(chg) ? cons(nins, acc) : ((al_truthy(subChg) || al_truthy(fchg)) ? cons(nins, xaAirOptGvnPrefix(insts, 0n, i, null)) : null)), (al_truthy(chg) ? chg : (al_truthy(subChg) ? subChg : fchg)), mvM);
     }
   }
 }

@@ -326,7 +326,8 @@ xav_a64_csp_noreturn_p(Lbl) ->
                                 (Lbl =:= "rt_sandbox_fuel_err") orelse
                                 (Lbl =:= "rt_sb_cap_err") orelse
                                 (Lbl =:= "rt_gc_oom") orelse
-                                (Lbl =:= "rt_fatal_str"))
+                                (Lbl =:= "rt_fatal_str") orelse
+                                (Lbl =:= "rt_b_error_str"))
                     end;
                 false -> nil
             end;
@@ -1286,6 +1287,7 @@ xav_a64_csp_rt_nhr_excl_p(C) ->
                     "rt_b_print",
                     "rt_b_apply",
                     "rt_b_error",
+                    "rt_b_error_str",
                     "rt_b_append",
                     "rt_b_funcall",
                     "rt_b_map_new",

@@ -214,40 +214,43 @@ pub fn xa_be_x64_rt_nhr_p(callee: Val) -> Val {
                             (
                                 (!(callee == "rt_fatal_str")) &&
                                 (
-                                    (!(callee == "rt_w1d_in_nursery")) &&
+                                    (!(callee == "rt_b_error_str")) &&
                                     (
-                                        (!(callee == "rt_w1d_vec_writable")) &&
+                                        (!(callee == "rt_w1d_in_nursery")) &&
                                         (
-                                            (!(callee == "rt_w1d_hash_seed")) &&
+                                            (!(callee == "rt_w1d_vec_writable")) &&
                                             (
-                                                (!(callee == "rt_w1d_strbuf_writable")) &&
+                                                (!(callee == "rt_w1d_hash_seed")) &&
                                                 (
-                                                    (!(callee == "rt_b_equal")) &&
+                                                    (!(callee == "rt_w1d_strbuf_writable")) &&
                                                     (
-                                                        (!(callee == "rt_equal_bool")) &&
+                                                        (!(callee == "rt_b_equal")) &&
                                                         (
-                                                            (!(callee == "rt_b_map_get")) &&
+                                                            (!(callee == "rt_equal_bool")) &&
                                                             (
-                                                                (!(callee == "rt_b_map_has")) &&
+                                                                (!(callee == "rt_b_map_get")) &&
                                                                 (
-                                                                    (!(callee == "rt_b_map_get_raw")) &&
+                                                                    (!(callee == "rt_b_map_has")) &&
                                                                     (
-                                                                        (!(callee == "rt_b_map_get_id_sub")) &&
+                                                                        (!(callee == "rt_b_map_get_raw")) &&
                                                                         (
-                                                                            (!(callee == "rt_b_map_has_raw")) &&
+                                                                            (!(callee == "rt_b_map_get_id_sub")) &&
                                                                             (
-                                                                                (!(callee == "rt_b_map_get_str_sub")) &&
+                                                                                (!(callee == "rt_b_map_has_raw")) &&
                                                                                 (
-                                                                                    (!(callee == "rt_b_map_get_sym_raw")) &&
+                                                                                    (!(callee == "rt_b_map_get_str_sub")) &&
                                                                                     (
-                                                                                        (!(callee == "rt_b_map_has_sym_raw")) &&
+                                                                                        (!(callee == "rt_b_map_get_sym_raw")) &&
                                                                                         (
-                                                                                            (!(callee == "rt_map_get_str_range")) &&
+                                                                                            (!(callee == "rt_b_map_has_sym_raw")) &&
                                                                                             (
-                                                                                                (!(callee == "rt_b_fx_add")) &&
+                                                                                                (!(callee == "rt_map_get_str_range")) &&
                                                                                                 (
-                                                                                                    (!(callee == "rt_b_fx_sub")) &&
-                                                                                                    ((!(callee == "rt_b_fx_mul")) && ((!(callee == "rt_b_fx_div")) && (!(callee == "rt_b_fx_mod"))))
+                                                                                                    (!(callee == "rt_b_fx_add")) &&
+                                                                                                    (
+                                                                                                        (!(callee == "rt_b_fx_sub")) &&
+                                                                                                        ((!(callee == "rt_b_fx_mul")) && ((!(callee == "rt_b_fx_div")) && (!(callee == "rt_b_fx_mod"))))
+                                                                                                    )
                                                                                                 )
                                                                                             )
                                                                                         )

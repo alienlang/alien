@@ -3921,7 +3921,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_equal(lbl, "rt_sandbox_fuel_err") ||
       al_equal(lbl, "rt_gc_oom") ||
       al_equal(lbl, "rt_fatal_str") ||
-      al_equal(lbl, "rt_b_error")));
+      al_equal(lbl, "rt_b_error") ||
+      al_equal(lbl, "rt_b_error_str")));
 }
 
 /// Produce a 1-to-1 same-index shadow instruction list for `xa-gcd-run` where any `(75)` (`pause`) immediately after

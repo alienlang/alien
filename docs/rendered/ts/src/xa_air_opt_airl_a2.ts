@@ -1403,76 +1403,69 @@ function xaAirOptLSbposPrescanU(rpo: unknown, blocks: readonly unknown[], insts:
     const ins = al_vec_ref(insts, i);
     const op0 = xaAirInstOp(ins);
     const op = (stringp(op0) ? op0 : al_str(op0));
-    const c0 = ((al_len(op) > 2n) ? al_at(op, 0n) : 0n);
-    const c2 = ((al_len(op) > 2n) ? al_at(op, 2n) : 0n);
-    if ((!(((c0 === 104n) && (c2 === 99n)) ||
-      ((c0 === 108n) &&
-        ((c2 === 118n) ||
-          (c2 === 97n) ||
-          (c2 === 101n) ||
-          (c2 === 110n) ||
-          (c2 === 103n) ||
-          (c2 === 108n) ||
-          (c2 === 116n)))))) {
-      return xaAirOptLSbposPrescanU(rpo, blocks, insts, al_wrap((i + 1n)), ni, hasCand, hasSb, zeroM, vbM, a7M, fixM, nfixM, gt0M);
-    } else {
+    const olen = al_len(op);
+    const c0 = ((olen >= 4n) ? al_at(op, 0n) : 0n);
+    const i1 = al_wrap((i + 1n));
+    if (((c0 === 104n) && (olen === 7n) && al_equal(op, "h.const"))) {
       const dsts = xaAirInstDsts(ins);
-      const d0 = ((pairp(dsts) && (tail(dsts) === null)) ? xaAirVDstName(head(dsts)) : null);
-      const args = xaAirInstArgs(ins);
-      const zHit = (
-        al_bool((!(d0 === null))) &&
+      const args = ((pairp(dsts) && (tail(dsts) === null)) ? xaAirInstArgs(ins) : null);
+      const zh = (
+        pairp(args) &&
         (
-          al_bool((c0 === 104n)) &&
-          (
-            al_equal(op, "h.const") &&
-            (
-              pairp(args) &&
-              (
-                al_bool((tail(args) === null)) &&
-                (al_eq(xaAirVOpTag(head(args)), sym("imm-i")) && al_equal(xaAirVOpArg1(head(args)), 0n))
-              )
-            )
-          )
+          al_bool((tail(args) === null)) &&
+          (al_eq(xaAirVOpTag(head(args)), sym("imm-i")) && al_equal(xaAirVOpArg1(head(args)), 0n))
         )
       );
-      const vbHit = (
-        al_bool((!(d0 === null))) &&
-        (
-          al_bool((c2 === 118n)) &&
-          (
-            al_equal(op, "l.val.bits") &&
-            (pairp(args) && (al_bool((tail(args) === null)) && al_eq(xaAirVOpTag(head(args)), sym("var"))))
-          )
-        )
-      );
-      const vb1: ReadonlyMap<unknown, unknown> = (al_truthy(vbHit) ? mapPut(vbM, d0, xaAirVOpArg1(head(args))) : vbM); // !unique
-      const a7v = (
-        ((!(d0 === null)) && (c2 === 97n) && al_equal(op, "l.and"))
-          ? xaAirOptLSbposVarImm(args, 7n)
-          : null
-      );
-      const a71: ReadonlyMap<unknown, unknown> = (((!(a7v === null)) && vb1.has(a7v)) ? mapPut(a7M, d0, (vb1.get(a7v) ?? null)) : a7M); // !unique
-      const eq0v = (
-        ((!(d0 === null)) && (c2 === 101n) && al_equal(op, "l.eq"))
-          ? xaAirOptLSbposVarImm(args, 0n)
-          : null
-      );
-      const fixVal = ((!(eq0v === null)) ? (a71.get(eq0v) ?? null) : null);
-      const fixHit = al_bool((!(fixVal === null)));
-      const ne0v = (
-        ((!(d0 === null)) && (c2 === 110n) && al_equal(op, "l.ne"))
-          ? xaAirOptLSbposVarImm(args, 0n)
-          : null
-      );
-      const nfixVal = ((!(ne0v === null)) ? (a71.get(ne0v) ?? null) : null);
-      const nfixHit = al_bool((!(nfixVal === null)));
-      const gtv = ((((c2 === 103n) || (c2 === 108n)) && (!(d0 === null))) ? xaAirOptLSbposGt0Var(op, args) : null);
-      const sbHit = ((c2 === 116n) ? xaAirOptLSbposTcSbP(op, args, xaAirInstAttrs(ins)) : null);
-      return xaAirOptLSbposPrescanU(rpo, blocks, insts, al_wrap((i + 1n)), ni, (
-        al_truthy(hasCand)
-          ? hasCand
-          : (al_truthy(sbHit) ? sbHit : ((!(gtv === null)) ? true : (al_truthy(fixHit) ? fixHit : nfixHit)))
-      ), (al_truthy(hasSb) ? hasSb : sbHit), (al_truthy(zHit) ? mapPut(zeroM, d0, true) : zeroM), vb1, a71, (al_truthy(fixHit) ? mapPut(fixM, d0, fixVal) : fixM), (al_truthy(nfixHit) ? mapPut(nfixM, d0, nfixVal) : nfixM), ((!(gtv === null)) ? mapPut(gt0M, d0, gtv) : gt0M));
+      return xaAirOptLSbposPrescanU(rpo, blocks, insts, i1, ni, hasCand, hasSb, (al_truthy(zh) ? mapPut(zeroM, xaAirVDstName(head(dsts)), true) : zeroM), vbM, a7M, fixM, nfixM, gt0M);
+    } else if ((!(c0 === 108n))) {
+      return xaAirOptLSbposPrescanU(rpo, blocks, insts, i1, ni, hasCand, hasSb, zeroM, vbM, a7M, fixM, nfixM, gt0M);
+    } else {
+      switch (al_at(op, 2n)) {
+        case 118n:
+        {
+          const dsts = (((olen === 10n) && al_equal(op, "l.val.bits")) ? xaAirInstDsts(ins) : null);
+          const args = ((pairp(dsts) && (tail(dsts) === null)) ? xaAirInstArgs(ins) : null);
+          const vh = (pairp(args) && (al_bool((tail(args) === null)) && al_eq(xaAirVOpTag(head(args)), sym("var"))));
+          return xaAirOptLSbposPrescanU(rpo, blocks, insts, i1, ni, hasCand, hasSb, zeroM, (al_truthy(vh) ? mapPut(vbM, xaAirVDstName(head(dsts)), xaAirVOpArg1(head(args))) : vbM), a7M, fixM, nfixM, gt0M);
+        }
+        case 97n:
+        {
+          const dsts = (((olen === 5n) && (al_len(vbM) > 0n) && al_equal(op, "l.and")) ? xaAirInstDsts(ins) : null);
+          const a7v = ((pairp(dsts) && (tail(dsts) === null)) ? xaAirOptLSbposVarImm(xaAirInstArgs(ins), 7n) : null);
+          const vbv = ((a7v === null) ? null : (vbM.get(a7v) ?? null));
+          return xaAirOptLSbposPrescanU(rpo, blocks, insts, i1, ni, hasCand, hasSb, zeroM, vbM, ((vbv === null) ? a7M : mapPut(a7M, xaAirVDstName(head(dsts)), vbv)), fixM, nfixM, gt0M);
+        }
+        case 101n:
+        {
+          const dsts = (((olen === 4n) && (al_len(a7M) > 0n) && al_equal(op, "l.eq")) ? xaAirInstDsts(ins) : null);
+          const ev = ((pairp(dsts) && (tail(dsts) === null)) ? xaAirOptLSbposVarImm(xaAirInstArgs(ins), 0n) : null);
+          const fv = ((ev === null) ? null : (a7M.get(ev) ?? null));
+          return xaAirOptLSbposPrescanU(rpo, blocks, insts, i1, ni, (al_truthy(hasCand) ? hasCand : al_bool((!(fv === null)))), hasSb, zeroM, vbM, a7M, ((fv === null) ? fixM : mapPut(fixM, xaAirVDstName(head(dsts)), fv)), nfixM, gt0M);
+        }
+        case 110n:
+        {
+          const dsts = (((olen === 4n) && (al_len(a7M) > 0n) && al_equal(op, "l.ne")) ? xaAirInstDsts(ins) : null);
+          const nv = ((pairp(dsts) && (tail(dsts) === null)) ? xaAirOptLSbposVarImm(xaAirInstArgs(ins), 0n) : null);
+          const nfv = ((nv === null) ? null : (a7M.get(nv) ?? null));
+          return xaAirOptLSbposPrescanU(rpo, blocks, insts, i1, ni, (al_truthy(hasCand) ? hasCand : al_bool((!(nfv === null)))), hasSb, zeroM, vbM, a7M, fixM, ((nfv === null) ? nfixM : mapPut(nfixM, xaAirVDstName(head(dsts)), nfv)), gt0M);
+        }
+        case 103n:
+        case 108n:
+        {
+          const dsts = ((olen === 4n) ? xaAirInstDsts(ins) : null);
+          const gv = ((pairp(dsts) && (tail(dsts) === null)) ? xaAirOptLSbposGt0Var(op, xaAirInstArgs(ins)) : null);
+          return xaAirOptLSbposPrescanU(rpo, blocks, insts, i1, ni, (al_truthy(hasCand) ? hasCand : al_bool((!(gv === null)))), hasSb, zeroM, vbM, a7M, fixM, nfixM, ((gv === null) ? gt0M : mapPut(gt0M, xaAirVDstName(head(dsts)), gv)));
+        }
+        case 116n:
+        {
+          const sh = ((olen === 9n) ? xaAirOptLSbposTcSbP(op, xaAirInstArgs(ins), xaAirInstAttrs(ins)) : null);
+          return xaAirOptLSbposPrescanU(rpo, blocks, insts, i1, ni, (al_truthy(hasCand) ? hasCand : sh), (al_truthy(hasSb) ? hasSb : sh), zeroM, vbM, a7M, fixM, nfixM, gt0M);
+        }
+        default:
+        {
+          return xaAirOptLSbposPrescanU(rpo, blocks, insts, i1, ni, hasCand, hasSb, zeroM, vbM, a7M, fixM, nfixM, gt0M);
+        }
+      }
     }
   } else if ((rpo === null)) {
     return [hasCand, zeroM, vbM, fixM, nfixM, gt0M, hasSb];
@@ -2535,7 +2528,7 @@ export function xaAirOptLSbPosCore(blocks: unknown, blkidx: unknown, rrOpt: unkn
   } else {
     const rr = ((rrOpt === null) ? xaAirOptBlksRpoOpt(blocks, blkidx, hasHnd) : rrOpt);
     const rpo = head(rr);
-    const info = xaAirOptLSbposPrescanRpo(rpo, blocks, null, new Map(), new Map(), new Map(), new Map(), new Map(), new Map());
+    const info = xaAirOptLSbposPrescanRpo(rpo, blocks, null, null, null, null, null, null, null);
     if ((!(al_truthy(nth(0n, info))))) {
       return cons(blocks, null);
     } else {
@@ -5071,7 +5064,7 @@ function xaAirIpaSvnmRtSetFlat(s: unknown, i: bigint, n: bigint, m: unknown): un
 }
 
 export function xaAirIpaSvnmX64RtMap(): unknown {
-  const s = "rt_prim_oob rt_prim_oob_val rt_err_i32_rng rt_err_u8_rng rt_err_type rt_err_type_val rt_err_pair rt_err_pair_val rt_err_not_num rt_err_not_num_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_i64_val rt_err_len_type rt_err_str_big rt_div_zero rt_sb_stack_err rt_sb_cap_err rt_b_error rt_fatal_str rt_rem_slot rt_alloc rt_alloc_slow rt_alloc_clo rt_cons_slow rt_str_alloc rt_str_alloc_slow rt_vec_slow rt_f64_box rt_i64_to_val rt_val_to_i64 rt_val_to_raw_i64 rt_try_unbox_i64 rt_w1d_vec_writable rt_w1d_in_nursery rt_arena_enter rt_arena_exit rt_b_car rt_b_cdr rt_b_list rt_b_length rt_b_len rt_b_nth rt_b_elt rt_b_append rt_b_member rt_b_assoc rt_b_vec rt_b_vec_len rt_b_vec_set rt_fbip_vec_set rt_b_list_to_vec rt_b_put rt_b_make_map rt_b_map_has rt_b_map_del rt_b_map_keys rt_b_map_len rt_fbip_map_put rt_b_string_length rt_b_string_append rt_b_string_join rt_b_string_ref rt_b_char_code rt_b_char_code_at rt_b_string_downcase rt_b_string_eq_at rt_b_str_eq rt_b_string_find rt_b_symbol_to_string rt_b_string_to_symbol rt_b_number_to_string rt_b_string_to_number rt_b_int rt_b_str rt_b_sym rt_b_f64 rt_b_format_sexp rt_b_format_program rt_b_parse_lisp rt_b_print rt_b_print_str rt_b_print_err rt_b_print_err_str rt_b_write_stdout rt_b_read_file rt_b_write_file rt_b_read_line rt_b_bytes_write_file rt_b_write_elf_raw rt_b_sys_time_ns rt_b_sys_wall_seconds rt_b_sys_argv rt_b_cli_args rt_b_sys_stat rt_b_sys_exec rt_b_add rt_b_sub rt_b_mul rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_numberp rt_b_null rt_b_not rt_b_pairp rt_b_symbolp rt_b_stringp rt_b_functionp rt_b_vecp rt_b_eq rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_fxmulhi rt_b_i64_vec_make rt_b_i64_vec_len rt_b_i64_vec_ref rt_b_i64_vec_set rt_fbip_i64_vec_set rt_b_i32_vec_make rt_b_i32_vec_len rt_b_i32_vec_ref rt_b_i32_vec_set rt_fbip_i32_vec_set rt_b_u8_vec_make rt_b_u8_vec_len rt_b_u8_vec_ref rt_b_u8_vec_set rt_fbip_u8_vec_set rt_b_u8_vec_copy rt_fbip_u8_vec_copy rt_b_f64_vec_make rt_b_f64_vec_len rt_b_f64_vec_ref rt_b_f64_vec_set rt_fbip_f64_vec_set rt_b_f32_vec_make rt_b_f32_vec_len rt_b_f32_vec_ref rt_b_f32_vec_set rt_fbip_f32_vec_set rt_b_strbuf_make rt_b_strbuf_push rt_b_strbuf_push_byte rt_b_strbuf_finish rt_fbip_strbuf_push rt_fbip_strbuf_push_byte rt_b_bytes_len rt_b_bytes_byte rt_b_bytes_concat rt_b_bytes_u32 rt_b_bytes_u64 rt_b_bytes_from_str rt_b_bytes_to_str rt_b_bytes_sub rt_b_pvec_make rt_b_pvec_len rt_b_pvec_get rt_b_pvec_set rt_b_pvec_push rt_b_slice_len rt_b_slice_ref rt_b_slice_to_string ";
+  const s = "rt_prim_oob rt_prim_oob_val rt_err_i32_rng rt_err_u8_rng rt_err_type rt_err_type_val rt_err_pair rt_err_pair_val rt_err_not_num rt_err_not_num_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_i64_val rt_err_len_type rt_err_str_big rt_div_zero rt_sb_stack_err rt_sb_cap_err rt_b_error rt_b_error_str rt_fatal_str rt_rem_slot rt_alloc rt_alloc_slow rt_alloc_clo rt_cons_slow rt_str_alloc rt_str_alloc_slow rt_vec_slow rt_f64_box rt_i64_to_val rt_val_to_i64 rt_val_to_raw_i64 rt_try_unbox_i64 rt_w1d_vec_writable rt_w1d_in_nursery rt_arena_enter rt_arena_exit rt_b_car rt_b_cdr rt_b_list rt_b_length rt_b_len rt_b_nth rt_b_elt rt_b_append rt_b_member rt_b_assoc rt_b_vec rt_b_vec_len rt_b_vec_set rt_fbip_vec_set rt_b_list_to_vec rt_b_put rt_b_make_map rt_b_map_has rt_b_map_del rt_b_map_keys rt_b_map_len rt_fbip_map_put rt_b_string_length rt_b_string_append rt_b_string_join rt_b_string_ref rt_b_char_code rt_b_char_code_at rt_b_string_downcase rt_b_string_eq_at rt_b_str_eq rt_b_string_find rt_b_symbol_to_string rt_b_string_to_symbol rt_b_number_to_string rt_b_string_to_number rt_b_int rt_b_str rt_b_sym rt_b_f64 rt_b_format_sexp rt_b_format_program rt_b_parse_lisp rt_b_print rt_b_print_str rt_b_print_err rt_b_print_err_str rt_b_write_stdout rt_b_read_file rt_b_write_file rt_b_read_line rt_b_bytes_write_file rt_b_write_elf_raw rt_b_sys_time_ns rt_b_sys_wall_seconds rt_b_sys_argv rt_b_cli_args rt_b_sys_stat rt_b_sys_exec rt_b_add rt_b_sub rt_b_mul rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_numberp rt_b_null rt_b_not rt_b_pairp rt_b_symbolp rt_b_stringp rt_b_functionp rt_b_vecp rt_b_eq rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_fxmulhi rt_b_i64_vec_make rt_b_i64_vec_len rt_b_i64_vec_ref rt_b_i64_vec_set rt_fbip_i64_vec_set rt_b_i32_vec_make rt_b_i32_vec_len rt_b_i32_vec_ref rt_b_i32_vec_set rt_fbip_i32_vec_set rt_b_u8_vec_make rt_b_u8_vec_len rt_b_u8_vec_ref rt_b_u8_vec_set rt_fbip_u8_vec_set rt_b_u8_vec_copy rt_fbip_u8_vec_copy rt_b_f64_vec_make rt_b_f64_vec_len rt_b_f64_vec_ref rt_b_f64_vec_set rt_fbip_f64_vec_set rt_b_f32_vec_make rt_b_f32_vec_len rt_b_f32_vec_ref rt_b_f32_vec_set rt_fbip_f32_vec_set rt_b_strbuf_make rt_b_strbuf_push rt_b_strbuf_push_byte rt_b_strbuf_finish rt_fbip_strbuf_push rt_fbip_strbuf_push_byte rt_b_bytes_len rt_b_bytes_byte rt_b_bytes_concat rt_b_bytes_u32 rt_b_bytes_u64 rt_b_bytes_from_str rt_b_bytes_to_str rt_b_bytes_sub rt_b_pvec_make rt_b_pvec_len rt_b_pvec_get rt_b_pvec_set rt_b_pvec_push rt_b_slice_len rt_b_slice_ref rt_b_slice_to_string ";
   return xaAirIpaSvnmRtSetFlat(s, 0n, al_len(s), new Map());
 }
 

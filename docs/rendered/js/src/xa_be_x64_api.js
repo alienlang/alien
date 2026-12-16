@@ -2920,7 +2920,13 @@ function xaBeX64GcdNoreturnLblP(lbl) {
                   al_equal(lbl, "rt_sb_stack_err") ||
                   (
                     al_equal(lbl, "rt_sandbox_fuel_err") ||
-                    (al_equal(lbl, "rt_gc_oom") || (al_equal(lbl, "rt_fatal_str") || al_equal(lbl, "rt_b_error")))
+                    (
+                      al_equal(lbl, "rt_gc_oom") ||
+                      (
+                        al_equal(lbl, "rt_fatal_str") ||
+                        (al_equal(lbl, "rt_b_error") || al_equal(lbl, "rt_b_error_str"))
+                      )
+                    )
                   )
                 )
               )

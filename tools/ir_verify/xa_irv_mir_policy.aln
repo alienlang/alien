@@ -727,6 +727,7 @@
                (equal nm "rt_b_crc32_ieee_str") (equal nm "rt_b_crc32_ieee_u8_vec")) 4)
           (t -1)))
     (101 (cond
+           ((equal nm "rt_b_error_str") 1)
            ((or (equal nm "rt_b_eq") (equal nm "rt_b_equal") (equal nm "rt_b_elt")) 2)
            ((equal nm "rt_b_ext_bytes_f32_beam_search") 4)
            ((equal nm "rt_b_ext_bytes_f32_certify_slab") 5)

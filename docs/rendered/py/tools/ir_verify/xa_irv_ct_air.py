@@ -1564,32 +1564,36 @@ def xct_rt_abort_p(name: str) -> bool:
                             if al_equal(name, "rt_b_error")
                             else (
                                 True
-                                if al_equal(name, "rt_sb_stack_err")
+                                if al_equal(name, "rt_b_error_str")
                                 else (
                                     True
-                                    if al_equal(name, "rt_sb_cap_err")
+                                    if al_equal(name, "rt_sb_stack_err")
                                     else (
                                         True
-                                        if al_equal(name, "rt_sandbox_fuel_err")
+                                        if al_equal(name, "rt_sb_cap_err")
                                         else (
                                             True
-                                            if al_equal(name, "rt_sandbox_stack_err")
+                                            if al_equal(name, "rt_sandbox_fuel_err")
                                             else (
                                                 True
-                                                if al_equal(name, "rt_sandbox_mem_err")
+                                                if al_equal(name, "rt_sandbox_stack_err")
                                                 else (
                                                     True
-                                                    if al_equal(name, "rt_gc_oom")
+                                                    if al_equal(name, "rt_sandbox_mem_err")
                                                     else (
                                                         True
-                                                        if al_equal(name, "rt_fatal_str")
+                                                        if al_equal(name, "rt_gc_oom")
                                                         else (
                                                             True
-                                                            if al_equal(name, "rt_fatal_str_plain")
+                                                            if al_equal(name, "rt_fatal_str")
                                                             else (
                                                                 True
-                                                                if al_equal(name, "rt_bad_ret")
-                                                                else (True if al_equal(name, "rt_bytes_notstr") else xct_rt_err_abort_p(name))
+                                                                if al_equal(name, "rt_fatal_str_plain")
+                                                                else (
+                                                                    True
+                                                                    if al_equal(name, "rt_bad_ret")
+                                                                    else (True if al_equal(name, "rt_bytes_notstr") else xct_rt_err_abort_p(name))
+                                                                )
                                                             )
                                                         )
                                                     )

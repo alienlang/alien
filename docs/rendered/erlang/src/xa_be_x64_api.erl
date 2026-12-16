@@ -2775,7 +2775,8 @@ xa_be_x64_gcd_noreturn_lbl_p(Lbl) ->
             (Lbl =:= "rt_sandbox_fuel_err") orelse
             (Lbl =:= "rt_gc_oom") orelse
             (Lbl =:= "rt_fatal_str") orelse
-            (Lbl =:= "rt_b_error"))).
+            (Lbl =:= "rt_b_error") orelse
+            (Lbl =:= "rt_b_error_str"))).
 
 %% Produce a 1-to-1 same-index shadow instruction list for `xa-gcd-run` where any `(75)` (`pause`) immediately after
 %% a fatal trap call becomes `(46 0)` (an unreachable exit event in `xa-gcd-fwd`), preventing GC-slot liveness from

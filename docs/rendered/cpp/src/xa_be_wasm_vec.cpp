@@ -1948,14 +1948,22 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 
 /// Shake dead user AIR functions from entry roots (`main`/`xa-cli-main`, `top-fn`, `export-c` and `ffi-callback`
 /// targets) before codegen & runtime lowering. Returns `(list shaken-lmod kept-fn-map kept-flbl-map)`.
-[[nodiscard]] AlVal xa_obj_shake_user_lmod_pair(auto lmod, [[maybe_unused]] auto cmod, auto top_fn, auto fn_lbl_map, auto lib_p, auto exps, auto cbs) {
+[[nodiscard]] AlVal xa_obj_shake_user_lmod_pair(auto lmod, auto cmod, auto top_fn, auto fn_lbl_map, auto lib_p, auto exps, auto cbs) {
   const auto ufns = xa_air_mod_funcs(lmod);
   const auto idx = xa_be_wasm_index_fns(ufns, AlMap{}, AlMap{});
   const auto fn_m = al_head(idx);
   const auto ufn_set = al_tail(idx);
   const auto lbl_rev = xa_be_wasm_ufn_lbl_rev(fn_lbl_map, al_map_keys(fn_lbl_map), AlMap{});
   const auto r0 = xa_air_ipa_fwd_names(cbs, xa_be_wasm_exp_targets(exps, nullptr));
-  const auto r1 = al_if((al_is_str(top_fn) && (!(al_is_null(al_get(ufn_set, top_fn))))), [&]() { return al_cons(top_fn, r0); }, [&]() { return r0; });
+  const auto r1 = [&]() -> AlVal {
+    if ((!al_is_null(xa_cmod_xcmtops(cmod))) &&
+      al_is_str(top_fn) &&
+      (!(al_is_null(al_get(ufn_set, top_fn))))) {
+      return al_cons(top_fn, r0);
+    } else {
+      return r0;
+    }
+  }();
   const auto r2 = [&]() -> AlVal {
     if (al_truthy(lib_p)) {
       return r1;

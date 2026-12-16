@@ -671,7 +671,6 @@ xa_air_opt_h_facts_insts(Insts, I, N, Fm, ChkM, CondM, CarcdrM, CintM, Shr1M, Su
             Op = xa_air_inst_op(Ins0),
             Args = xa_air_inst_args(Ins0),
             Facts0 = xa_air_inst_facts(Ins0),
-            Isrc = xa_air_inst_src(Ins0),
             Attrs = xa_air_inst_attrs(Ins0),
             Opstr = case is_list(Op) of
                 true -> Op;
@@ -733,7 +732,7 @@ xa_air_opt_h_facts_insts(Insts, I, N, Fm, ChkM, CondM, CarcdrM, CintM, Shr1M, Su
                                     true -> Facts0;
                                     false -> xa_air_opt_facts_add(Facts0, Kf)
                                 end,
-                                Nins = xa_air_mk_inst(Dsts, "h.const", [XOp], Nfacts, Isrc, Attrs),
+                                Nins = xa_air_mk_inst(Dsts, "h.const", [XOp], Nfacts, xa_air_inst_src(Ins0), Attrs),
                                 Nfm = xa_air_opt_fmap_add_list(Fm, D0, Nfacts),
                                 xa_air_opt_h_facts_insts(
                                     Insts,
@@ -749,7 +748,10 @@ xa_air_opt_h_facts_insts(Insts, I, N, Fm, ChkM, CondM, CarcdrM, CintM, Shr1M, Su
                                     NpreFm,
                                     NpreChk,
                                     NhasCe,
-                                    xa_air_opt_l_sr_acc(Insts, I, Nins, Acc, Chg, true),
+                                    case al_truthy(Chg) of
+                                        true -> al_cons(Nins, Acc);
+                                        false -> al_cons(Nins, xa_air_opt_gvn_prefix(Insts, 0, I, nil))
+                                    end,
                                     true,
                                     MvM
                                 )
@@ -762,7 +764,7 @@ xa_air_opt_h_facts_insts(Insts, I, N, Fm, ChkM, CondM, CarcdrM, CintM, Shr1M, Su
                         end,
                         Fchg = (not (Nfacts_1 =:= Facts0)),
                         Nins_1 = case al_truthy(Fchg) of
-                            true -> xa_air_mk_inst(Dsts, Op, Args, Nfacts_1, Isrc, Attrs);
+                            true -> xa_air_mk_inst(Dsts, Op, Args, Nfacts_1, xa_air_inst_src(Ins0), Attrs);
                             false -> Ins0
                         end,
                         Fm1 = xa_air_opt_fmap_add_list(Fm, D0, Nfacts_1),
@@ -789,18 +791,17 @@ xa_air_opt_h_facts_insts(Insts, I, N, Fm, ChkM, CondM, CarcdrM, CintM, Shr1M, Su
                             NpreFm,
                             NpreChk,
                             NhasCe,
-                            xa_air_opt_l_sr_acc(
-                                Insts,
-                                I,
-                                Nins_1,
-                                Acc,
-                                Chg,
-                                case SubChg of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> Fchg end
-                            ),
+                            case al_truthy(Chg) of
+                                true -> al_cons(Nins_1, Acc);
+                                false -> case (al_truthy(SubChg) orelse al_truthy(Fchg)) of
+                                    true -> al_cons(Nins_1, xa_air_opt_gvn_prefix(Insts, 0, I, nil));
+                                    false -> nil
+                                end
+                            end,
                             case Chg of
-                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                                 _ ->
-                                    case SubChg of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> Fchg end
+                                    case SubChg of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> Fchg end
                             end,
                             MvM
                         )
@@ -828,12 +829,18 @@ xa_air_opt_h_facts_insts(Insts, I, N, Fm, ChkM, CondM, CarcdrM, CintM, Shr1M, Su
                                 NpreFm,
                                 NpreChk,
                                 NhasCe,
-                                xa_air_opt_l_sr_acc(Insts, I, Ins0, Acc, Chg, SubChg),
-                                case Chg of AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5; _ -> SubChg end,
+                                case al_truthy(Chg) of
+                                    true -> al_cons(Ins0, Acc);
+                                    false -> case al_truthy(SubChg) of
+                                        true -> al_cons(Ins0, xa_air_opt_gvn_prefix(Insts, 0, I, nil));
+                                        false -> nil
+                                    end
+                                end,
+                                case Chg of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> SubChg end,
                                 MvM
                             );
                         false ->
-                            Nins_2 = xa_air_opt_h_b1_fold_inst(Dsts, Isrc, Attrs, Truth),
+                            Nins_2 = xa_air_opt_h_b1_fold_inst(Dsts, xa_air_inst_src(Ins0), Attrs, Truth),
                             xa_air_opt_h_facts_insts(
                                 Insts,
                                 al_wrap((I + 1)),
@@ -848,7 +855,10 @@ xa_air_opt_h_facts_insts(Insts, I, N, Fm, ChkM, CondM, CarcdrM, CintM, Shr1M, Su
                                 NpreFm,
                                 NpreChk,
                                 NhasCe,
-                                xa_air_opt_l_sr_acc(Insts, I, Nins_2, Acc, Chg, true),
+                                case al_truthy(Chg) of
+                                    true -> al_cons(Nins_2, Acc);
+                                    false -> al_cons(Nins_2, xa_air_opt_gvn_prefix(Insts, 0, I, nil))
+                                end,
                                 true,
                                 MvM
                             )
@@ -867,17 +877,16 @@ xa_air_opt_h_facts_insts(Insts, I, N, Fm, ChkM, CondM, CarcdrM, CintM, Shr1M, Su
                     PostFact = al_cdr(Er),
                     Fchg_1 = ((not (Nfacts_2 =:= Facts0)) orelse (not (Nattrs =:= Attrs))),
                     Nins_3 = case al_truthy(Fchg_1) of
-                        true -> xa_air_mk_inst(Dsts, Op, Args, Nfacts_2, Isrc, Nattrs);
+                        true -> xa_air_mk_inst(Dsts, Op, Args, Nfacts_2, xa_air_inst_src(Ins0), Nattrs);
                         false -> Ins0
                     end,
-                    Nfm_1 = xa_air_opt_h_mv_seed_fm(
-                        Opstr,
-                        Dsts,
-                        Args,
-                        Nattrs,
-                        MvM,
-                        xa_air_opt_h_facts_def_map(Opstr, D0, Args, Nfacts_2, PostFact, CarcdrM, Fm)
-                    ),
+                    Fm0 = xa_air_opt_h_facts_def_map(Opstr, D0, Args, Nfacts_2, PostFact, CarcdrM, Fm),
+                    Nfm_1 = case ((not (MvM =:= nil orelse MvM =:= [])) andalso
+                        (not al_truthy(SingleDst)) andalso
+                        (is_list(Dsts) andalso Dsts =/= [])) of
+                        true -> xa_air_opt_h_mv_seed_fm(Opstr, Dsts, Args, Nattrs, MvM, Fm0);
+                        false -> Fm0
+                    end,
                     IsAexit = (Opstr =:= "h.arena.exit"),
                     Nchk_1 = case al_truthy(IsAexit) of
                         true -> xa_air_opt_fmap_empty();
@@ -888,8 +897,14 @@ xa_air_opt_h_facts_insts(Insts, I, N, Fm, ChkM, CondM, CarcdrM, CintM, Shr1M, Su
                         false -> NpreChk
                     end,
                     Ncarcdr = xa_air_opt_h_facts_carcdr_map(IsAexit, SingleDst, Opstr, D0, Args, CarcdrM),
-                    Ncint = xa_air_opt_h_facts_cint_map(Opstr, D0, Args, CintM),
-                    Nshr1 = xa_air_opt_h_facts_shr1_map(Opstr, D0, Args, CintM, Shr1M),
+                    Ncint = case (is_list(D0) andalso (Opstr =:= "h.const")) of
+                        true -> xa_air_opt_h_facts_cint_map(Opstr, D0, Args, CintM);
+                        false -> CintM
+                    end,
+                    Nshr1 = case (is_list(D0) andalso ((Opstr =:= "h.fx.shr") orelse (Opstr =:= "h.refine"))) of
+                        true -> xa_air_opt_h_facts_shr1_map(Opstr, D0, Args, CintM, Shr1M);
+                        false -> Shr1M
+                    end,
                     xa_air_opt_h_facts_insts(
                         Insts,
                         al_wrap((I + 1)),
@@ -904,18 +919,17 @@ xa_air_opt_h_facts_insts(Insts, I, N, Fm, ChkM, CondM, CarcdrM, CintM, Shr1M, Su
                         NpreFm,
                         NpreChk2,
                         NhasCe,
-                        xa_air_opt_l_sr_acc(
-                            Insts,
-                            I,
-                            Nins_3,
-                            Acc,
-                            Chg,
-                            case SubChg of AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6; _ -> Fchg_1 end
-                        ),
+                        case al_truthy(Chg) of
+                            true -> al_cons(Nins_3, Acc);
+                            false -> case (al_truthy(SubChg) orelse al_truthy(Fchg_1)) of
+                                true -> al_cons(Nins_3, xa_air_opt_gvn_prefix(Insts, 0, I, nil));
+                                false -> nil
+                            end
+                        end,
                         case Chg of
-                            AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                            AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
                             _ ->
-                                case SubChg of AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8; _ -> Fchg_1 end
+                                case SubChg of AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6; _ -> Fchg_1 end
                         end,
                         MvM
                     )

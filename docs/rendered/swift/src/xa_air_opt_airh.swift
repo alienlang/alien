@@ -615,7 +615,6 @@ private func xaAirOptHFactsInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ fm: A
         let op = xaAirInstOp(ins0)
         let args = xaAirInstArgs(ins0)
         let facts0 = xaAirInstFacts(ins0)
-        let isrc = xaAirInstSrc(ins0)
         let attrs = xaAirInstAttrs(ins0)
         let opstr = (stringp(op) ? op : String(op))
         let d0 = (pairp(dsts) ? xaAirVDstName(dsts.0) : nil)
@@ -653,7 +652,7 @@ private func xaAirOptHFactsInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ fm: A
                 } else {
                     let kf = xaAirOptHKindToFact(kind)
                     let nfacts = (kf == nil ? facts0 : xaAirOptFactsAdd(facts0, kf))
-                    let nins = xaAirMkInst(dsts, "h.const", [xOp], nfacts, isrc, attrs)
+                    let nins = xaAirMkInst(dsts, "h.const", [xOp], nfacts, xaAirInstSrc(ins0), attrs)
                     let nfm = xaAirOptFmapAddList(fm, d0, nfacts)
                     return xaAirOptHFactsInsts(
                         insts,
@@ -669,7 +668,7 @@ private func xaAirOptHFactsInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ fm: A
                         npreFm,
                         npreChk,
                         nhasCe,
-                        xaAirOptLSrAcc(insts, i, nins, acc, chg, true),
+                        (chg != nil ? (nins, acc) : (nins, xaAirOptGvnPrefix(insts, 0, i, nil))),
                         true,
                         mvM
                     )
@@ -678,7 +677,7 @@ private func xaAirOptHFactsInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ fm: A
                 let kf = xaAirOptHKindToFact(kind)
                 let nfacts = (kf == nil ? facts0 : xaAirOptFactsAdd(facts0, kf))
                 let fchg = !(nfacts == facts0)
-                let nins = (fchg != nil ? xaAirMkInst(dsts, op, args, nfacts, isrc, attrs) : ins0)
+                let nins = (fchg != nil ? xaAirMkInst(dsts, op, args, nfacts, xaAirInstSrc(ins0), attrs) : ins0)
                 let fm1 = xaAirOptFmapAddList(fm, d0, nfacts)
                 let xvar = (xaAirVOpTag(xOp) == "var" ? xaAirVOpArg1(xOp) : nil)
                 let fm2 = xaAirOptHFactsCheckSource(xvar, kf, carcdrM, fm1)
@@ -697,7 +696,15 @@ private func xaAirOptHFactsInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ fm: A
                     npreFm,
                     npreChk,
                     nhasCe,
-                    xaAirOptLSrAcc(insts, i, nins, acc, chg, (subChg != nil || fchg != nil)),
+                    ({
+                        if chg != nil {
+                            return (nins, acc)
+                        } else if (subChg != nil || fchg != nil) {
+                            return (nins, xaAirOptGvnPrefix(insts, 0, i, nil))
+                        } else {
+                            return nil
+                        }
+                    }()),
                     (chg != nil || subChg != nil || fchg != nil),
                     mvM
                 )
@@ -724,12 +731,20 @@ private func xaAirOptHFactsInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ fm: A
                     npreFm,
                     npreChk,
                     nhasCe,
-                    xaAirOptLSrAcc(insts, i, ins0, acc, chg, subChg),
+                    ({
+                        if chg != nil {
+                            return (ins0, acc)
+                        } else if subChg != nil {
+                            return (ins0, xaAirOptGvnPrefix(insts, 0, i, nil))
+                        } else {
+                            return nil
+                        }
+                    }()),
                     (chg != nil || subChg != nil),
                     mvM
                 )
             } else {
-                let nins = xaAirOptHB1FoldInst(dsts, isrc, attrs, truth)
+                let nins = xaAirOptHB1FoldInst(dsts, xaAirInstSrc(ins0), attrs, truth)
                 return xaAirOptHFactsInsts(
                     insts,
                     i + 1,
@@ -744,7 +759,7 @@ private func xaAirOptHFactsInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ fm: A
                     npreFm,
                     npreChk,
                     nhasCe,
-                    xaAirOptLSrAcc(insts, i, nins, acc, chg, true),
+                    (chg != nil ? (nins, acc) : (nins, xaAirOptGvnPrefix(insts, 0, i, nil))),
                     true,
                     mvM
                 )
@@ -757,21 +772,15 @@ private func xaAirOptHFactsInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ fm: A
             let nattrs = (er == nil ? attrs : er.0)
             let postFact = er.1
             let fchg = (!(nfacts == facts0) || !(nattrs == attrs))
-            let nins = (fchg != nil ? xaAirMkInst(dsts, op, args, nfacts, isrc, nattrs) : ins0)
-            let nfm = xaAirOptHMvSeedFm(
-                opstr,
-                dsts,
-                args,
-                nattrs,
-                mvM,
-                xaAirOptHFactsDefMap(opstr, d0, args, nfacts, postFact, carcdrM, fm)
-            )
+            let nins = (fchg != nil ? xaAirMkInst(dsts, op, args, nfacts, xaAirInstSrc(ins0), nattrs) : ins0)
+            let fm0 = xaAirOptHFactsDefMap(opstr, d0, args, nfacts, postFact, carcdrM, fm)
+            let nfm = ((mvM != nil && !(singleDst != nil) && pairp(dsts)) ? xaAirOptHMvSeedFm(opstr, dsts, args, nattrs, mvM, fm0) : fm0)
             let isAexit = opstr == "h.arena.exit"
             let nchk = (isAexit != nil ? xaAirOptFmapEmpty() : chkM)
             let npreChk2 = ((isAexit != nil && nhasCe != nil) ? xaAirOptFmapEmpty() : npreChk)
             let ncarcdr = xaAirOptHFactsCarcdrMap(isAexit, singleDst, opstr, d0, args, carcdrM)
-            let ncint = xaAirOptHFactsCintMap(opstr, d0, args, cintM)
-            let nshr1 = xaAirOptHFactsShr1Map(opstr, d0, args, cintM, shr1M)
+            let ncint = ((stringp(d0) && opstr == "h.const") ? xaAirOptHFactsCintMap(opstr, d0, args, cintM) : cintM)
+            let nshr1 = ((stringp(d0) && (opstr == "h.fx.shr" || opstr == "h.refine")) ? xaAirOptHFactsShr1Map(opstr, d0, args, cintM, shr1M) : shr1M)
             return xaAirOptHFactsInsts(
                 insts,
                 i + 1,
@@ -786,7 +795,15 @@ private func xaAirOptHFactsInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ fm: A
                 npreFm,
                 npreChk2,
                 nhasCe,
-                xaAirOptLSrAcc(insts, i, nins, acc, chg, (subChg != nil || fchg != nil)),
+                ({
+                    if chg != nil {
+                        return (nins, acc)
+                    } else if (subChg != nil || fchg != nil) {
+                        return (nins, xaAirOptGvnPrefix(insts, 0, i, nil))
+                    } else {
+                        return nil
+                    }
+                }()),
                 (chg != nil || subChg != nil || fchg != nil),
                 mvM
             )

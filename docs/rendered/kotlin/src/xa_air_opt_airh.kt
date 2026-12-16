@@ -719,7 +719,6 @@ private fun xaAirOptHFactsInsts(insts: List<Any?>, i: Long, n: Long, fm: Any?, c
         val op = xaAirInstOp(ins0)
         val args = xaAirInstArgs(ins0)
         val facts0 = xaAirInstFacts(ins0)
-        val isrc = xaAirInstSrc(ins0)
         val attrs = xaAirInstAttrs(ins0)
         val opstr = if (stringp(op)) op else op.toString()
         val d0 = if (pairp(dsts)) xaAirVDstName(dsts.first) else null
@@ -758,7 +757,7 @@ private fun xaAirOptHFactsInsts(insts: List<Any?>, i: Long, n: Long, fm: Any?, c
                     } else {
                         val kf = xaAirOptHKindToFact(kind)
                         val nfacts = if (kf == null) facts0 else xaAirOptFactsAdd(facts0, kf)
-                        val nins = xaAirMkInst(dsts, "h.const", listOf(xOp), nfacts, isrc, attrs)
+                        val nins = xaAirMkInst(dsts, "h.const", listOf(xOp), nfacts, xaAirInstSrc(ins0), attrs)
                         val nfm = xaAirOptFmapAddList(fm, d0, nfacts)
                         return xaAirOptHFactsInsts(
                             insts,
@@ -774,7 +773,7 @@ private fun xaAirOptHFactsInsts(insts: List<Any?>, i: Long, n: Long, fm: Any?, c
                             npreFm,
                             npreChk,
                             nhasCe,
-                            xaAirOptLSrAcc(insts, i, nins, acc, chg, true),
+                            if (chg != null) Pair(nins, acc) else Pair(nins, xaAirOptGvnPrefix(insts, 0L, i, null)),
                             true,
                             mvM
                         )
@@ -783,7 +782,7 @@ private fun xaAirOptHFactsInsts(insts: List<Any?>, i: Long, n: Long, fm: Any?, c
                     val kf = xaAirOptHKindToFact(kind)
                     val nfacts = if (kf == null) facts0 else xaAirOptFactsAdd(facts0, kf)
                     val fchg = !(nfacts == facts0)
-                    val nins = if (fchg != null) xaAirMkInst(dsts, op, args, nfacts, isrc, attrs) else ins0
+                    val nins = if (fchg != null) xaAirMkInst(dsts, op, args, nfacts, xaAirInstSrc(ins0), attrs) else ins0
                     val fm1 = xaAirOptFmapAddList(fm, d0, nfacts)
                     val xvar = if (xaAirVOpTag(xOp) == "var") xaAirVOpArg1(xOp) else null
                     val fm2 = xaAirOptHFactsCheckSource(xvar, kf, carcdrM, fm1)
@@ -802,7 +801,19 @@ private fun xaAirOptHFactsInsts(insts: List<Any?>, i: Long, n: Long, fm: Any?, c
                         npreFm,
                         npreChk,
                         nhasCe,
-                        xaAirOptLSrAcc(insts, i, nins, acc, chg, (subChg != null || fchg != null)),
+                        run {
+                            when {
+                                chg != null -> {
+                                    Pair(nins, acc)
+                                }
+                                (subChg != null || fchg != null) -> {
+                                    Pair(nins, xaAirOptGvnPrefix(insts, 0L, i, null))
+                                }
+                                else -> {
+                                    null
+                                }
+                            }
+                        },
                         (chg != null || subChg != null || fchg != null),
                         mvM
                     )
@@ -830,12 +841,24 @@ private fun xaAirOptHFactsInsts(insts: List<Any?>, i: Long, n: Long, fm: Any?, c
                         npreFm,
                         npreChk,
                         nhasCe,
-                        xaAirOptLSrAcc(insts, i, ins0, acc, chg, subChg),
+                        run {
+                            when {
+                                chg != null -> {
+                                    Pair(ins0, acc)
+                                }
+                                subChg != null -> {
+                                    Pair(ins0, xaAirOptGvnPrefix(insts, 0L, i, null))
+                                }
+                                else -> {
+                                    null
+                                }
+                            }
+                        },
                         (chg != null || subChg != null),
                         mvM
                     )
                 } else {
-                    val nins = xaAirOptHB1FoldInst(dsts, isrc, attrs, truth)
+                    val nins = xaAirOptHB1FoldInst(dsts, xaAirInstSrc(ins0), attrs, truth)
                     return xaAirOptHFactsInsts(
                         insts,
                         i + 1L,
@@ -850,7 +873,7 @@ private fun xaAirOptHFactsInsts(insts: List<Any?>, i: Long, n: Long, fm: Any?, c
                         npreFm,
                         npreChk,
                         nhasCe,
-                        xaAirOptLSrAcc(insts, i, nins, acc, chg, true),
+                        if (chg != null) Pair(nins, acc) else Pair(nins, xaAirOptGvnPrefix(insts, 0L, i, null)),
                         true,
                         mvM
                     )
@@ -864,21 +887,15 @@ private fun xaAirOptHFactsInsts(insts: List<Any?>, i: Long, n: Long, fm: Any?, c
                 val nattrs = if (er == null) attrs else er.first
                 val postFact = er.second
                 val fchg = (!(nfacts == facts0) || !(nattrs == attrs))
-                val nins = if (fchg != null) xaAirMkInst(dsts, op, args, nfacts, isrc, nattrs) else ins0
-                val nfm = xaAirOptHMvSeedFm(
-                    opstr,
-                    dsts,
-                    args,
-                    nattrs,
-                    mvM,
-                    xaAirOptHFactsDefMap(opstr, d0, args, nfacts, postFact, carcdrM, fm)
-                )
+                val nins = if (fchg != null) xaAirMkInst(dsts, op, args, nfacts, xaAirInstSrc(ins0), nattrs) else ins0
+                val fm0 = xaAirOptHFactsDefMap(opstr, d0, args, nfacts, postFact, carcdrM, fm)
+                val nfm = if (mvM != null && !(singleDst != null) && pairp(dsts)) xaAirOptHMvSeedFm(opstr, dsts, args, nattrs, mvM, fm0) else fm0
                 val isAexit = opstr == "h.arena.exit"
                 val nchk = if (isAexit != null) xaAirOptFmapEmpty() else chkM
                 val npreChk2 = if (isAexit != null && nhasCe != null) xaAirOptFmapEmpty() else npreChk
                 val ncarcdr = xaAirOptHFactsCarcdrMap(isAexit, singleDst, opstr, d0, args, carcdrM)
-                val ncint = xaAirOptHFactsCintMap(opstr, d0, args, cintM)
-                val nshr1 = xaAirOptHFactsShr1Map(opstr, d0, args, cintM, shr1M)
+                val ncint = if (stringp(d0) && opstr == "h.const") xaAirOptHFactsCintMap(opstr, d0, args, cintM) else cintM
+                val nshr1 = if (stringp(d0) && (opstr == "h.fx.shr" || opstr == "h.refine")) xaAirOptHFactsShr1Map(opstr, d0, args, cintM, shr1M) else shr1M
                 return xaAirOptHFactsInsts(
                     insts,
                     i + 1L,
@@ -893,7 +910,19 @@ private fun xaAirOptHFactsInsts(insts: List<Any?>, i: Long, n: Long, fm: Any?, c
                     npreFm,
                     npreChk2,
                     nhasCe,
-                    xaAirOptLSrAcc(insts, i, nins, acc, chg, (subChg != null || fchg != null)),
+                    run {
+                        when {
+                            chg != null -> {
+                                Pair(nins, acc)
+                            }
+                            (subChg != null || fchg != null) -> {
+                                Pair(nins, xaAirOptGvnPrefix(insts, 0L, i, null))
+                            }
+                            else -> {
+                                null
+                            }
+                        }
+                    },
                     (chg != null || subChg != null || fchg != null),
                     mvM
                 )

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 67 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 70 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -530,7 +530,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     [&]() -> AlVal {
       return xa_set_has(
         nm,
-        " rt_b_print_str rt_b_print_err_str rt_b_write_stdout rt_b_null rt_b_not rt_b_eq rt_div_zero rt_prim_oob rt_sb_stack_err rt_err_type rt_err_i64_val rt_err_not_num rt_err_pair rt_err_arity rt_err_notfn rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_string_length rt_b_char_code_at rt_b_string_eq_at rt_b_str_eq rt_b_string_find rt_write_all rt_write_cstr "
+        " rt_b_print_str rt_b_print_err_str rt_b_error_str rt_b_write_stdout rt_b_null rt_b_not rt_b_eq rt_div_zero rt_prim_oob rt_sb_stack_err rt_err_type rt_err_i64_val rt_err_not_num rt_err_pair rt_err_arity rt_err_notfn rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_string_length rt_b_char_code_at rt_b_string_eq_at rt_b_str_eq rt_b_string_find rt_write_all rt_write_cstr "
       );
     }
   );
@@ -600,6 +600,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_equal(nm, "rt_str_range_to_sym") ||
         al_equal(nm, "rt_b_parse_lisp") ||
         al_equal(nm, "rt_clo_parse_lisp") ||
+        al_equal(nm, "rt_parse_lisp") ||
+        al_equal(nm, "rt_b_format_program") ||
+        al_equal(nm, "rt_clo_format_program") ||
         al_equal(nm, "rt_cli_aln_file_arg") ||
         al_equal(nm, "rt_cli_aln_manifest")));
   }())) {
@@ -609,7 +612,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// True when any symbol in `refs` interns symbols on user hot paths (so the L1/L2/L3-cached interner stays live).
+/// True when any symbol in `refs` interns symbols on user hot paths or runtime helpers after init.
 // local
 [[nodiscard]] AlVal xa_air_rt_refs_use_hot_sym_p(auto refs) {
   if (al_is_null(refs)) {
@@ -625,7 +628,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_equal(nm, "rt_clo_slice_to_symbol") ||
         al_equal(nm, "rt_str_range_to_sym") ||
         al_equal(nm, "rt_b_parse_lisp") ||
-        al_equal(nm, "rt_clo_parse_lisp")));
+        al_equal(nm, "rt_clo_parse_lisp") ||
+        al_equal(nm, "rt_parse_lisp") ||
+        al_equal(nm, "rt_b_format_program") ||
+        al_equal(nm, "rt_clo_format_program") ||
+        al_equal(nm, "rt_cli_aln_file_arg") ||
+        al_equal(nm, "rt_cli_aln_manifest")));
   }())) {
     return true;
   } else {
@@ -633,7 +641,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// True when any symbol in `refs` can create an `ext-bytes` or `mut-bytes` handle.
+/// True when any symbol in `refs` can create an `ext-bytes` or `mut-bytes` handle (including host-registered `--lib` views).
 // local
 [[nodiscard]] AlVal xa_air_rt_refs_use_eb_p(auto refs) {
   if (al_is_null(refs)) {
@@ -646,11 +654,168 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_equal(nm, "rt_ffi_ext_bytes_wrap") ||
         al_equal(nm, "rt_clo_ffi_ext_bytes_wrap") ||
         al_equal(nm, "rt_ffi_cmutbytes_to_val") ||
-        al_equal(nm, "rt_b_ext_bytes_from_str")));
+        al_equal(nm, "rt_b_ext_bytes_from_str") ||
+        al_equal(nm, "rt_lib_ext_bytes_register")));
   }())) {
     return true;
   } else {
     return xa_air_rt_refs_use_eb_p(al_tail(refs));
+  }
+}
+
+/// Conservative predicate: true when runtime symbol `nm` can produce a tag-6 BigInt value.
+// local
+[[nodiscard]] AlVal xa_air_rt_ref_uses_big_p(auto nm) {
+  return al_and(
+    al_is_str(nm),
+    [&]() -> AlVal {
+      return al_or(
+        xa_air_rt_diet_has_sub_p(nm, "big"),
+        [&]() -> AlVal {
+          return al_or(
+            xa_air_rt_diet_has_sub_p(nm, "i64_to_val"),
+            [&]() -> AlVal {
+              return al_or(
+                xa_air_rt_diet_has_sub_p(nm, "u64_to_val"),
+                [&]() -> AlVal {
+                  return al_or(
+                    xa_air_rt_diet_has_sub_p(nm, "u64"),
+                    [&]() -> AlVal {
+                      return al_or(
+                        xa_air_rt_diet_has_sub_p(nm, "i64_at"),
+                        [&]() -> AlVal {
+                          return al_or(
+                            xa_air_rt_diet_has_sub_p(nm, "cstr_to_num"),
+                            [&]() -> AlVal {
+                              return al_or(
+                                xa_air_rt_diet_has_sub_p(nm, "string_to_number"),
+                                [&]() -> AlVal {
+                                  return al_or(
+                                    xa_air_rt_diet_has_sub_p(nm, "parse_lisp"),
+                                    [&]() -> AlVal {
+                                      return al_or(
+                                        xa_air_rt_diet_has_sub_p(nm, "f64_to_int"),
+                                        [&]() -> AlVal {
+                                          return al_or(
+                                            xa_air_rt_diet_has_sub_p(nm, "f64_to_bits"),
+                                            [&]() -> AlVal {
+                                              return al_or(
+                                                xa_air_rt_diet_has_sub_p(nm, "read_i64"),
+                                                [&]() -> AlVal {
+                                                  return al_or(
+                                                    xa_air_rt_diet_has_sub_p(nm, "ptr_add"),
+                                                    [&]() -> AlVal {
+                                                      return al_or(
+                                                        xa_air_rt_diet_has_sub_p(nm, "alloc_buf"),
+                                                        [&]() -> AlVal {
+                                                          return al_or(
+                                                            xa_air_rt_diet_has_sub_p(nm, "secret_alloc"),
+                                                            [&]() -> AlVal {
+                                                              return al_or(
+                                                                xa_air_rt_diet_has_sub_p(nm, "sys_time"),
+                                                                [&]() -> AlVal {
+                                                                  return al_or(
+                                                                    xa_air_rt_diet_has_sub_p(nm, "sys_wall"),
+                                                                    [&]() -> AlVal {
+                                                                      return al_or(
+                                                                        xa_air_rt_diet_has_sub_p(nm, "sys_stat"),
+                                                                        [&]() -> AlVal {
+                                                                          return al_or(
+                                                                            xa_air_rt_diet_has_sub_p(nm, "sys_lstat"),
+                                                                            [&]() -> AlVal {
+                                                                              return al_or(
+                                                                                xa_air_rt_diet_has_sub_p(nm, "fd_size"),
+                                                                                [&]() -> AlVal {
+                                                                                  return al_or(
+                                                                                    xa_air_rt_diet_has_sub_p(nm, "fd_mmap"),
+                                                                                    [&]() -> AlVal {
+                                                                                      return al_or(
+                                                                                        xa_air_rt_diet_has_sub_p(nm, "fd_write"),
+                                                                                        [&]() -> AlVal {
+                                                                                          return al_or(
+                                                                                            xa_air_rt_diet_has_sub_p(nm, "uring"),
+                                                                                            [&]() -> AlVal {
+                                                                                              return al_or(
+                                                                                                xa_air_rt_diet_has_sub_p(nm, "proc_spawn"),
+                                                                                                [&]() -> AlVal {
+                                                                                                  return al_or(
+                                                                                                    xa_air_rt_diet_has_sub_p(nm, "shm_ring"),
+                                                                                                    [&]() -> AlVal {
+                                                                                                      return al_or(
+                                                                                                        xa_air_rt_diet_has_sub_p(nm, "xxh64"),
+                                                                                                        [&]() -> AlVal {
+                                                                                                          return al_or(
+                                                                                                            xa_air_rt_diet_has_sub_p(nm, "i128"),
+                                                                                                            [&]() -> AlVal {
+                                                                                                              return xa_set_has(
+                                                                                                                nm,
+                                                                                                                " rt_add2 rt_sub2 rt_mul2 rt_div2 rt_mod2 rt_neg rt_add2_fold rt_sub2_fold rt_mul2_fold rt_variadic_add rt_variadic_mul rt_b_add rt_b_sub rt_b_mul rt_b_int rt_clo_add rt_clo_sub rt_clo_mul rt_clo_div rt_clo_mod rt_clo_int rt_b_i32_vec_dot rt_clo_i32_vec_dot rt_b_i32_vec_sum rt_clo_i32_vec_sum rt_vref_i64s rt_b_pfold rt_clo_pfold "
+                                                                                                              );
+                                                                                                            }
+                                                                                                          );
+                                                                                                        }
+                                                                                                      );
+                                                                                                    }
+                                                                                                  );
+                                                                                                }
+                                                                                              );
+                                                                                            }
+                                                                                          );
+                                                                                        }
+                                                                                      );
+                                                                                    }
+                                                                                  );
+                                                                                }
+                                                                              );
+                                                                            }
+                                                                          );
+                                                                        }
+                                                                      );
+                                                                    }
+                                                                  );
+                                                                }
+                                                              );
+                                                            }
+                                                          );
+                                                        }
+                                                      );
+                                                    }
+                                                  );
+                                                }
+                                              );
+                                            }
+                                          );
+                                        }
+                                      );
+                                    }
+                                  );
+                                }
+                              );
+                            }
+                          );
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+}
+
+/// True when any symbol in `refs` can construct a tag-6 BigInt value.
+// local
+[[nodiscard]] AlVal xa_air_rt_refs_use_big_p(auto refs) {
+  if (al_is_null(refs)) {
+    return nullptr;
+  } else if (al_truthy(xa_air_rt_ref_uses_big_p(al_head(refs)))) {
+    return true;
+  } else {
+    return xa_air_rt_refs_use_big_p(al_tail(refs));
   }
 }
 
@@ -985,8 +1150,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Build closed-world compact aliases for relocatable `.o`/Mach-O/Win64 `.obj` objects with module context.
-[[nodiscard]] AlVal xa_air_rt_compact_obj_alts_ext(auto u_refs, auto extra_roots, auto lib_p, auto has_ffi, auto all_val_p, auto ffi_flt_p, auto cmod) {
+/// Build closed-world compact aliases for relocatable `.o`/Mach-O/Win64 `.obj` objects with module & BTBL context.
+[[nodiscard]] AlVal xa_air_rt_compact_obj_alts_ext_btbl(auto u_refs, auto extra_roots, auto lib_p, auto has_ffi, auto all_val_p, auto ffi_flt_p, auto cmod, auto btbl_p) {
   const auto par_p = al_or(
     xa_air_rt_refs_use_par_p(u_refs),
     [&]() -> AlVal {
@@ -1089,19 +1254,22 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return al_cons(al_cons("rt_ffi_slab_shutdown", "rt_lib_stop_threads_nopar"), al_cons(al_cons("rt_ffi_slab_free", "rt_ffi_slab_free_none"), a1b0));
     }
   }();
-  const auto a1 = [&]() -> AlVal {
+  const auto a1c = [&]() -> AlVal {
     if (!al_truthy(lib_p)) {
       return a1b;
     } else {
       return xa_append_fast(
         sexp(
           al_cons("rt_w1s_env_flag1", "rt_lib_stop_threads_nopar"),
-          al_cons("rt_w1s_env_old_va_cap", "rt_lib_stop_threads_nopar")
+          al_cons("rt_w1s_env_old_va_cap", "rt_lib_stop_threads_nopar"),
+          al_cons("rt_w1s_env_max_heap", "rt_ret_neg1"),
+          al_cons("rt_w1s_promote_init_prefix", "rt_lib_stop_threads_nopar")
         ),
         a1b
       );
     }
   }();
+  const auto a1 = al_if((al_truthy(lib_p) && (!al_truthy(btbl_p))), [&]() { return al_cons(al_cons("rt_print_backtrace", "rt_lib_stop_threads_nopar"), a1c); }, [&]() { return a1c; });
   const auto i64_err_p = al_or(
     xa_air_rt_in_list_p("rt_err_i64_val", u_refs),
     [&]() -> AlVal {
@@ -1126,6 +1294,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     }
   }();
   const auto a2c = al_if((al_truthy(lib_p) || al_truthy(has_ffi) || al_truthy(par_p) || al_truthy(try_p)), [&]() { return a2b; }, [&]() { return al_cons(al_cons("rt_fatal_str", "rt_fatal_str_plain"), a2b); });
+  const auto bits0 = xa_air_rt_diet_scan_bits(extra_roots, xa_air_rt_diet_scan_bits(u_refs, int64_t{0}));
+  const auto bits = al_if(al_truthy(ffi_flt_p), [&]() { return (bits0 | int64_t{1}); }, [&]() { return bits0; });
   const auto no_consts = ((!al_is_null(cmod)) &&
     al_is_null(xa_cmod_xcmsymord(cmod)) &&
     al_is_null(xa_cmod_xcmbigord(cmod)) &&
@@ -1137,9 +1307,21 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_is_null(xa_cmod_xcmsymord(cmod)) &&
     (!al_truthy(xa_air_rt_refs_use_sym_p(u_refs))) &&
     (!al_truthy(xa_air_rt_refs_use_sym_p(extra_roots))));
-  const auto a2d = al_if(al_truthy(no_sym_p), [&]() { return al_cons(al_cons("rt_intern_buf", "rt_intern_t_only"), al_cons(al_cons("rt_w1s_gc_sweep_syms_2gen", "rt_freeze_noop"), a2c)); }, [&]() { return a2c; });
-  const auto bits0 = xa_air_rt_diet_scan_bits(extra_roots, xa_air_rt_diet_scan_bits(u_refs, int64_t{0}));
-  const auto bits = al_if(al_truthy(ffi_flt_p), [&]() { return (bits0 | int64_t{1}); }, [&]() { return bits0; });
+  const auto st_sym_p = ((!al_truthy(no_sym_p)) &&
+    (!al_truthy(par_p)) &&
+    ((bits & int64_t{16384}) == int64_t{0}) &&
+    (!(al_truthy(lib_p) && (al_truthy(try_p) || al_truthy(all_val_p)))) &&
+    (!al_truthy(xa_air_rt_refs_use_hot_sym_p(u_refs))) &&
+    (!al_truthy(xa_air_rt_refs_use_hot_sym_p(extra_roots))));
+  const auto a2d = [&]() -> AlVal {
+    if (al_truthy(no_sym_p)) {
+      return al_cons(al_cons("rt_intern_buf", "rt_intern_t_only"), al_cons(al_cons("rt_w1s_gc_sweep_syms_2gen", "rt_freeze_noop"), a2c));
+    } else if (al_truthy(st_sym_p)) {
+      return al_cons(al_cons("rt_intern_buf", "rt_st_intern_buf_ptr"), al_cons(al_cons("rt_intern_buf_ptr", "rt_st_intern_buf_ptr"), al_cons(al_cons("rt_b_string_to_symbol", "rt_st_string_to_symbol"), a2c)));
+    } else {
+      return a2c;
+    }
+  }();
   const auto no_alloc_p = al_and(
     no_consts,
     [&]() -> AlVal {
@@ -1202,30 +1384,54 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return a2d;
     } else if (al_truthy(no_alloc_p)) {
       return al_cons(al_cons("rt_freeze_const_globals", "rt_freeze_noop"), al_cons(al_cons("rt_lib_exit_maybe_trim", "rt_freeze_noop"), a2d));
+    } else if (al_truthy(lib_p)) {
+      return al_cons(al_cons("rt_freeze_const_globals", "rt_freeze_noop"), a2d);
     } else {
       return al_cons(al_cons("rt_freeze_const_globals", "rt_freeze_soft_init"), a2d);
     }
   }();
+  const auto eb_p = al_or(
+    xa_air_rt_refs_use_eb_p(u_refs),
+    [&]() -> AlVal {
+      return xa_air_rt_refs_use_eb_p(extra_roots);
+    }
+  );
+  const auto a2f = al_if((al_truthy(lib_p) && (!al_truthy(eb_p))), [&]() { return al_cons(al_cons("rt_lib_eb_revoke_slot", "rt_lib_stop_threads_nopar"), a2e); }, [&]() { return a2e; });
   if (!((bits & int64_t{16384}) == int64_t{0})) {
-    return a2e;
+    return a2f;
   } else {
-    const auto a3 = al_if(((bits & int64_t{2}) == int64_t{0}), [&]() { return xa_append_fast(xa_air_rt_no_fut_elf_alts(), a2e); }, [&]() { return a2e; });
+    const auto a3 = al_if(((bits & int64_t{2}) == int64_t{0}), [&]() { return xa_append_fast(xa_air_rt_no_fut_elf_alts(), a2f); }, [&]() { return a2f; });
     if (al_truthy(all_val_p)) {
       return a3;
     } else {
-      const auto eb_p = al_or(
-        xa_air_rt_refs_use_eb_p(u_refs),
-        [&]() -> AlVal {
-          return xa_air_rt_refs_use_eb_p(extra_roots);
-        }
-      );
       const auto a3b = al_if(al_truthy(eb_p), [&]() { return a3; }, [&]() { return al_cons(al_cons("rt_ext_bytes_prescan_no_host", "rt_aot_jit_unwind"), al_cons(al_cons("rt_ext_bytes_prescan_no_host_chk", "rt_lib_stop_threads_nopar"), a3)); });
       const auto a3c = al_if(((!al_truthy(par_p)) && (!al_truthy(eb_p)) && ((bits & int64_t{258}) == int64_t{0})), [&]() { return al_cons(al_cons("rt_w1d_fmt_cold", "rt_w1d_fmt_obj_str"), a3b); }, [&]() { return a3b; });
       const auto a4 = al_if(((bits & int64_t{1}) == int64_t{0}), [&]() { return xa_append_fast(xa_air_rt_no_flt_elf_alts(), a3c); }, [&]() { return a3c; });
-      const auto a4b = al_if(((bits & int64_t{508}) == int64_t{0}), [&]() { return al_cons(al_cons("rt_w1d_eq_rec_pack", "rt_lib_stop_threads_nopar"), al_cons(al_cons("rt_w1d_hash_d_pack", "rt_lib_stop_threads_nopar"), al_cons(al_cons("rt_w1d_key_cmp_pack", "rt_lib_stop_threads_nopar"), a4))); }, [&]() { return a4; });
+      const auto no_big_p = ((!al_truthy(par_p)) &&
+        ((bits & int64_t{16656}) == int64_t{0}) &&
+        (!al_is_null(cmod)) &&
+        al_is_null(xa_cmod_xcmbigord(cmod)) &&
+        (!al_truthy(xa_air_rt_refs_use_big_p(u_refs))) &&
+        (!al_truthy(xa_air_rt_refs_use_big_p(extra_roots))));
+      const auto a4a = al_if(al_truthy(no_big_p), [&]() { return al_cons(al_cons("rt_w1n_fmt_big", "rt_err_type"), a4); }, [&]() { return a4; });
+      const auto a4b = al_if(((bits & int64_t{508}) == int64_t{0}), [&]() { return al_cons(al_cons("rt_w1d_eq_rec_pack", "rt_lib_stop_threads_nopar"), al_cons(al_cons("rt_w1d_hash_d_pack", "rt_lib_stop_threads_nopar"), al_cons(al_cons("rt_w1d_key_cmp_pack", "rt_lib_stop_threads_nopar"), a4a))); }, [&]() { return a4a; });
       return xa_air_rt_append_sub_obj_alts(bits, a4b);
     }
   }
+}
+
+/// Build closed-world compact aliases for relocatable `.o`/Mach-O/Win64 `.obj` objects (keeping backtraces live).
+[[nodiscard]] AlVal xa_air_rt_compact_obj_alts_ext(auto u_refs, auto extra_roots, auto lib_p, auto has_ffi, auto all_val_p, auto ffi_flt_p, auto cmod) {
+  return xa_air_rt_compact_obj_alts_ext_btbl(
+    u_refs,
+    extra_roots,
+    lib_p,
+    has_ffi,
+    all_val_p,
+    ffi_flt_p,
+    cmod,
+    true
+  );
 }
 
 /// True when a runtime symbol name can invoke a closure indirectly through `rt_call_clo` / `rt_call_clo_vec`.

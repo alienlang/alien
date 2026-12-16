@@ -370,6 +370,7 @@ xa_be_a64_rt_fixed_arity_1(RtName) ->
                                                         false -> case ((RtName =:= "rt_b_bytes_u32") orelse
                                                             (RtName =:= "rt_b_bytes_u64") orelse
                                                             (RtName =:= "rt_b_char_code") orelse
+                                                            (RtName =:= "rt_b_error_str") orelse
                                                             (RtName =:= "rt_b_functionp") orelse
                                                             (RtName =:= "rt_b_mmap_file") orelse
                                                             (RtName =:= "rt_b_print_str") orelse

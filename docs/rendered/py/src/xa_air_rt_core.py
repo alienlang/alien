@@ -662,6 +662,15 @@ def xa_air_rt_core_io_err_part_1b():
             [sym("attrs"), sym("noguard")],
             [sym("ret")]
         ],
+        [
+            sym("routine"),
+            "rt_ret_neg1",
+            None,
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard"), sym("no-tc")],
+            [sym("ret"), -1]
+        ],
         [sym("routine"), "rt_cli_noop_id", [[sym("x"), sym("val")]], sym("val"), [sym("ret"), sym("x")]],
         [
             sym("routine"),

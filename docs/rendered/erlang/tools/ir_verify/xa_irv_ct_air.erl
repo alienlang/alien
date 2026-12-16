@@ -2015,37 +2015,41 @@ xct_rt_abort_p(Name) ->
                                             case (Name =:= "rt_b_error") of
                                                 AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
                                                 _ ->
-                                                    case (Name =:= "rt_sb_stack_err") of
+                                                    case (Name =:= "rt_b_error_str") of
                                                         AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
                                                         _ ->
-                                                            case (Name =:= "rt_sb_cap_err") of
+                                                            case (Name =:= "rt_sb_stack_err") of
                                                                 AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
                                                                 _ ->
-                                                                    case (Name =:= "rt_sandbox_fuel_err") of
+                                                                    case (Name =:= "rt_sb_cap_err") of
                                                                         AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
                                                                         _ ->
-                                                                            case (Name =:= "rt_sandbox_stack_err") of
+                                                                            case (Name =:= "rt_sandbox_fuel_err") of
                                                                                 AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
                                                                                 _ ->
-                                                                                    case (Name =:= "rt_sandbox_mem_err") of
+                                                                                    case (Name =:= "rt_sandbox_stack_err") of
                                                                                         AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
                                                                                         _ ->
-                                                                                            case (Name =:= "rt_gc_oom") of
+                                                                                            case (Name =:= "rt_sandbox_mem_err") of
                                                                                                 AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
                                                                                                 _ ->
-                                                                                                    case (Name =:= "rt_fatal_str") of
+                                                                                                    case (Name =:= "rt_gc_oom") of
                                                                                                         AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
                                                                                                         _ ->
-                                                                                                            case (Name =:= "rt_fatal_str_plain") of
+                                                                                                            case (Name =:= "rt_fatal_str") of
                                                                                                                 AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
                                                                                                                 _ ->
-                                                                                                                    case (Name =:= "rt_bad_ret") of
+                                                                                                                    case (Name =:= "rt_fatal_str_plain") of
                                                                                                                         AlOr_13 when AlOr_13 =/= nil, AlOr_13 =/= false -> AlOr_13;
                                                                                                                         _ ->
-                                                                                                                            case (Name =:= "rt_bytes_notstr") of
+                                                                                                                            case (Name =:= "rt_bad_ret") of
                                                                                                                                 AlOr_14 when AlOr_14 =/= nil, AlOr_14 =/= false -> AlOr_14;
                                                                                                                                 _ ->
-                                                                                                                                    xct_rt_err_abort_p(Name)
+                                                                                                                                    case (Name =:= "rt_bytes_notstr") of
+                                                                                                                                        AlOr_15 when AlOr_15 =/= nil, AlOr_15 =/= false -> AlOr_15;
+                                                                                                                                        _ ->
+                                                                                                                                            xct_rt_err_abort_p(Name)
+                                                                                                                                    end
                                                                                                                             end
                                                                                                                     end
                                                                                                             end

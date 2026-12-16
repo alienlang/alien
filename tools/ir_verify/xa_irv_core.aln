@@ -741,7 +741,7 @@
   (if (not (and (stringp lbl) (fx>= (len lbl) 6) (string-eq-at lbl 0 "rt_")))
     nil
     (case (at lbl 3)
-      (98 (or (equal lbl "rt_b_error") (equal lbl "rt_b_error_sb")
+      (98 (or (equal lbl "rt_b_error") (equal lbl "rt_b_error_str") (equal lbl "rt_b_error_sb")
               (equal lbl "rt_bytes_notstr") (equal lbl "rt_bad_ret")))
       (99 (or (equal lbl "rt_cap_err") (equal lbl "rt_contract_err")))
       (100 (equal lbl "rt_div_zero"))
@@ -937,7 +937,7 @@
       ;; Static empty map & pointer-equality symbol-id sub-lookup
       "rt_b_make_map" "rt_b_map_get_id_sub"
       ;; Non-GC I/O / OS / socket / process helpers proven XMM-clean
-      "rt_b_write_file" "rt_b_write_stdout" "rt_b_print_str" "rt_b_print_err_str" "rt_b_append_file" "rt_b_write_elf_raw"
+      "rt_b_write_file" "rt_b_write_stdout" "rt_b_print_str" "rt_b_print_err_str" "rt_b_error_str" "rt_b_append_file" "rt_b_write_elf_raw"
       "rt_b_cli_args" "rt_b_sys_mkdir" "rt_b_sys_rename" "rt_b_sys_unlink"
       "rt_b_unix_accept" "rt_b_unix_close" "rt_b_unix_connect" "rt_b_unix_listen"
       "rt_b_unix_write" "rt_b_unix_write_bounded" "rt_b_proc_write" "rt_b_proc_wait")
