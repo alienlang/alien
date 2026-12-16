@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 100 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 102 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_sba_du/4, xa_sba_s/2, xa_be_a64_pair_gap1_store/2, xa_be_a64_pp_re_pair/3, xa_be_a64_pp_fold_shift_pub/8, xa_be_a64_pp_ext_rule/8, xa_be_a64_pp_try_cset_gap/8, xa_be_a64_pp_val_cse/1, xa_be_a64_pp_fwd_fp_reloads/2, xa_be_a64_lh_regoff_op_p/1, xa_be_a64_lh_regoff_st_p/1, xa_be_a64_lh_jmp_tgt/1, xa_be_a64_lh_live_at/3, xa_be_a64_lh_index_pub/5, xa_be_a64_pp_hoist_base_off/6, xa_be_a64_pp_hoist_arg_base/6, xa_be_a64_peep_fold_csel_fuse3/3]).
 
@@ -94,6 +94,36 @@ xa_sba_slp(S, I, N, Acc) ->
                     ub -> al_cons(ubfm, R);
                     sb -> al_cons(sbfm, R);
                     ru -> al_cons('raw-u32', R);
+                    lq -> al_cons('ldr-q', R);
+                    sq -> al_cons('str-q', R);
+                    cz -> al_cons(cbz, R);
+                    nz -> al_cons(cbnz, R);
+                    lv -> al_cons(lslv, R);
+                    'or' -> al_cons('orr-r', R);
+                    q0 -> xa_r4a_r2(3175088128, al_car(R), al_car(al_cdr(R)));
+                    q1 -> xa_r4a_r2(789095424, al_car(R), al_car(al_cdr(R)));
+                    q2 -> xa_r4a_r2(773924864, al_car(R), al_car(al_cdr(R)));
+                    q3 -> xa_r4a_r2(1308756992, al_car(R), al_car(al_cdr(R)));
+                    q4 -> xa_r4a_r2(4248829952, al_car(R), al_car(al_cdr(R)));
+                    q5 -> xa_r4a_r2(1862837248, al_car(R), al_car(al_cdr(R)));
+                    q6 -> xa_r4a_r2(1847666688, al_car(R), al_car(al_cdr(R)));
+                    q7 -> xa_r4a_r2(1019282432, al_car(R), al_car(al_cdr(R)));
+                    q8 -> xa_r4a_r2(1308691456, al_car(R), al_car(al_cdr(R)));
+                    q9 -> xa_r4a_r2(1308888064, al_car(R), al_car(al_cdr(R)));
+                    qa -> xa_r4a_r2(1015088128, al_car(R), al_car(al_cdr(R)));
+                    qb -> xa_r4a_r2(252748800, al_car(R), al_car(al_cdr(R)));
+                    qc -> xa_r4a_r2(1326490624, al_car(R), al_car(al_cdr(R)));
+                    qd -> xa_r4a_r2(3170893824, al_car(R), al_car(al_cdr(R)));
+                    qe -> xa_r4a_r2(1309162496, al_car(R), al_car(al_cdr(R)));
+                    qf -> xa_r4a_r2(4244635648, al_car(R), al_car(al_cdr(R)));
+                    p0 -> xa_r4a_r3(1319146496, al_car(R), al_car(al_cdr(R)), al_nth(2, R));
+                    p1 -> xa_r4a_r3(1314954240, al_car(R), al_car(al_cdr(R)), al_nth(2, R));
+                    p2 -> xa_r4a_r3(1847591936, al_car(R), al_car(al_cdr(R)), al_nth(2, R));
+                    p3 -> xa_r4a_r3(1847620608, al_car(R), al_car(al_cdr(R)), al_nth(2, R));
+                    p4 -> xa_r4a_r3(1317021696, al_car(R), al_car(al_cdr(R)), al_nth(2, R));
+                    p5 -> xa_r4a_r3(1317038080, al_car(R), al_car(al_cdr(R)), al_nth(2, R));
+                    p6 -> xa_r4a_r3(1319115776, al_car(R), al_car(al_cdr(R)), al_nth(2, R));
+                    p7 -> xa_r4a_r3(1319148544, al_car(R), al_car(al_cdr(R)), al_nth(2, R));
                     _ -> Ins
                 end, Acc)
             )
@@ -126,13 +156,9 @@ xa_r5a_png_st_px(L23, Lnext, Lloop, Acc) ->
 % local
 xa_r5a_png_bpp1_onto(Acc) ->
     _Th1 = Acc,
-    _Th2 = xa_sba_s(
-        "l .Lr5p_b1;cbz 4 .Lr5p_zero;ci 0 1;bc eq .Lr5p_b1sub;ci 0 6;bc eq .Lr5p_b1sub;ci 0 3;bc eq .Lr5p_b1avg;ci 0 5;bc eq .Lr5p_b1favg;ci 0 4;bc ne .Lr5p_zero;mz 6 0 0;mz 7 0 0;mr 8 4;l .Lr5p_b1plp;lb 9 3 0;sr 10 9 7;sr 11 6 7;ar 12 10 11;ci 10 0;bc ge .Lr5p_b1pa;sr 10 31 10;l .Lr5p_b1pa;ci 11 0;bc ge .Lr5p_b1pb;sr 11 31 11;l .Lr5p_b1pb;ci 12 0;bc ge .Lr5p_b1pc;sr 12 31 12;l .Lr5p_b1pc;mr 13 6;cr 11 10;bc ge .Lr5p_b1nb;mr 10 11;mr 13 9;l .Lr5p_b1nb;cr 12 10;bc ge .Lr5p_b1nc;mr 13 7;l .Lr5p_b1nc;lb 14 2 0;ar 13 13 14;ub 6 13 0 7;str-b 6 1 0;mr 7 9;ai 1 1 1;ai 2 2 1;ai 3 3 1;si 8 8 1;cbnz 8 .Lr5p_b1plp;mr 0 4;b .Lr5p_ret;l .Lr5p_b1sub;mz 6 0 0;mr 7 4;l .Lr5p_b1slp;lb 8 2 0;ar 6 6 8;ub 6 6 0 7;str-b 6 1 0;ai 1 1 1;ai 2 2 1;si 7 7 1;cbnz 7 .Lr5p_b1slp;mr 0 4;b .Lr5p_ret;l .Lr5p_b1avg;mz 6 0 0;mr 7 4;l .Lr5p_b1alp;lb 8 2 0;lb 9 3 0;ar 6 6 9;ub 6 6 1 63;ar 6 6 8;ub 6 6 0 7;str-b 6 1 0;ai 1 1 1",
-        _Th1
-    ),
     xa_sba_s(
-        "ai 2 2 1;ai 3 3 1;si 7 7 1;cbnz 7 .Lr5p_b1alp;mr 0 4;b .Lr5p_ret;l .Lr5p_b1favg;mz 6 0 0;mr 7 4;l .Lr5p_b1flp;lb 8 2 0;ub 6 6 1 63;ar 6 6 8;ub 6 6 0 7;str-b 6 1 0;ai 1 1 1;ai 2 2 1;si 7 7 1;cbnz 7 .Lr5p_b1flp;mr 0 4;b .Lr5p_ret",
-        _Th2
+        "l .Lq0m;cz 4 .Lqc;ci 0 1;bc eq .LqC;ci 0 6;bc eq .LqC;ci 0 3;bc eq .Lq0n;ci 0 5;bc eq .Lq0o;ci 0 4;bc ne .Lqc;mz 6 0 0;mz 7 0 0;mr 8 4;l .Lq0p;lb 9 3 0;sr 10 9 7;sr 11 6 7;ar 12 10 11;ci 10 0;bc ge .Lq0q;sr 10 31 10;l .Lq0q;ci 11 0;bc ge .Lq0r;sr 11 31 11;l .Lq0r;ci 12 0;bc ge .Lq0s;sr 12 31 12;l .Lq0s;mr 13 6;cr 11 10;bc ge .Lq0t;mr 10 11;mr 13 9;l .Lq0t;cr 12 10;bc ge .Lq0u;mr 13 7;l .Lq0u;lb 14 2 0;ar 13 13 14;ub 6 13 0 7;str-b 6 1 0;mr 7 9;ai 1 1 1;ai 2 2 1;ai 3 3 1;si 8 8 1;nz 8 .Lq0p;mr 0 4;b .Lq4;l .LqC;mz 6 0 0;mr 7 4;l .Lq0v;lb 8 2 0;ar 6 6 8;ub 6 6 0 7;str-b 6 1 0;ai 1 1 1;ai 2 2 1;si 7 7 1;nz 7 .Lq0v;mr 0 4;b .Lq4;l .Lq0n;mz 6 0 0;mr 7 4;l .Lq0w;lb 8 2 0;lb 9 3 0;ar 6 6 9;ub 6 6 1 63;ar 6 6 8;ub 6 6 0 7;str-b 6 1 0;ai 1 1 1;ai 2 2 1;ai 3 3 1;si 7 7 1;nz 7 .Lq0w;mr 0 4;b .Lq4;l .Lq0o;mz 6 0 0;mr 7 4;l .Lq0x;lb 8 2 0;ub 6 6 1 63;ar 6 6 8;ub 6 6 0 7;str-b 6 1 0;ai 1 1 1;ai 2 2 1;si 7 7 1;nz 7 .Lq0x;mr 0 4;b .Lq4",
+        _Th1
     ).
 
 %% Emit AArch64 `flt 7` (pal8 RGB24 single/multi-row, nrows=x15), `flt 8` (pal8 RGBA32), `flt 12` (i32->u8 + bpp=3 2-lit pack).
@@ -140,17 +166,9 @@ xa_r5a_png_bpp1_onto(Acc) ->
 % local
 xa_r5a_png_ext_onto(Acc) ->
     _Th1 = Acc,
-    _Th2 = xa_sba_s(
-        "l .Lr5a_pal8_rgb;mz 10 0 0;l .Lr5a_p8_row;cbz 15 .Lr5a_p8_go;lb 6 2 0;cbnz 6 .Lr5a_p8_oob;ai 2 2 1;l .Lr5a_p8_go;mr 9 4;l .Lr5a_p8_q;ci 9 5;bc lo .Lr5a_p8_t;lb 11 2 0;ldr-rw 12 3 11 1;orr-r 10 10 12;sw 12 1 0;lb 11 2 1;ldr-rw 12 3 11 1;orr-r 10 10 12;ai 6 1 3;sw 12 6 0;lb 11 2 2;ldr-rw 12 3 11 1;orr-r 10 10 12;ai 6 1 6;sw 12 6 0;lb 11 2 3;ldr-rw 12 3 11 1;orr-r 10 10 12;ai 6 1 9;sw 12 6 0;ai 2 2 4;ai 1 1 12;si 9 9 4;b .Lr5a_p8_q;l .Lr5a_p8_t;cbz 9 .Lr5a_p8_rdn;lb 11 2 0;ldr-rw 12 3 11 1;orr-r 10 10 12;str-h 12 1 0;ub 13 12 16 23;str-b 13 1 2;ai 2 2 1;ai 1 1 3;si 9 9 1;b .Lr5a_p8_t;l .Lr5a_p8_rdn;ci 15 1;bc le .Lr5a_p8_end;si 15 15 1;b .Lr5a_p8_row;l .Lr5a_p8_end;sb 10 10 0 31;ci 10 0;bc lt .Lr5a_p8_oob;mr 0 4;b .Lr5a_ext_r;l .Lr5a_p8_oob;mz 0 1 0;sr 0 31 0;b .Lr5a_ext_r;l .Lr5a_pal8_rgba;mr 9 4;l .Lr5a_p8a_q;ci 9 4;bc lo .Lr5a_p8a_t;lb 11 2 0;ldr-rw 12 3 11 1;sw 12 1 0;lb 11 2 1",
-        _Th1
-    ),
-    _Th3 = xa_sba_s(
-        "ldr-rw 12 3 11 1;sw 12 1 4;lb 11 2 2;ldr-rw 12 3 11 1;sw 12 1 8;lb 11 2 3;ldr-rw 12 3 11 1;sw 12 1 12;ai 2 2 4;ai 1 1 16;si 9 9 4;b .Lr5a_p8a_q;l .Lr5a_p8a_t;cbz 9 .Lr5a_p8a_end;lb 11 2 0;ldr-rw 12 3 11 1;sw 12 1 0;ai 2 2 1;ai 1 1 4;si 9 9 1;b .Lr5a_p8a_t;l .Lr5a_p8a_end;mr 0 4;b .Lr5a_ext_r;l .Lr5a_i32u8;ci 5 0;bc eq .Lr5a_i32c;ci 5 3;bc ne .Lr5a_i32sw;l .Lr5a_i32c;mr 7 1;mr 9 4;l .Lr5a_i32q;ci 9 4;bc lo .Lr5a_i32s;r2 1019282432 0 2;r2 1015088128 0 1;si 9 9 4;b .Lr5a_i32q;l .Lr5a_i32s;cbz 9 .Lr5a_i32p2;lw 11 2 0;sw 11 1 0;ai 2 2 4;ai 1 1 4;si 9 9 1;b .Lr5a_i32s;l .Lr5a_i32p2;ci 5 3;bc ne .Lr5a_i32dn;mz 9 2047 0;mz 14 256 1;mz 15 512 1;l .Lr5a_p2lp;ldr-rw 11 7 9 1;sr 12 11 14;cr 12 14;bc hs .Lr5a_p2nx;ub 12 11 0 3;ci 12 10;bc hi .Lr5a_p2nx;lsrv 13 9 12;ldr-rw 13 7 13 1;sr 16 13 14;cr 16 14;bc hs .Lr5a_p2nx;ub 16 13 0 3;ar 12 12 16;ci 12 11;bc hi .Lr5a_p2nx;ub 11 11 8 15",
-        _Th2
-    ),
     xa_sba_s(
-        "orr-r-lsl 12 12 11 8;ub 13 13 8 15;orr-r-lsl 12 12 13 16;orr-r 12 12 15;str-rw 12 7 9 1;l .Lr5a_p2nx;si 9 9 1;ci 9 0;bc ge .Lr5a_p2lp;l .Lr5a_i32dn;mr 0 4;b .Lr5a_ext_r;l .Lr5a_i32sw;mr 9 4;l .Lr5a_swlp;cbz 9 .Lr5a_i32dn;lw 11 2 0;ub 12 11 0 7;ub 13 11 8 15;ub 14 11 16 23;ub 15 11 24 31;ci 5 2;bc ne .Lr5a_swnog;ar 12 12 13;ub 12 12 0 7;ar 14 14 13;ub 14 14 0 7;l .Lr5a_swnog;orr-r-lsl 14 14 13 8;orr-r-lsl 14 14 12 16;orr-r-lsl 14 14 15 24;sw 14 1 0;ai 2 2 4;ai 1 1 4;si 9 9 1;b .Lr5a_swlp",
-        _Th3
+        "l .Lq0y;mz 10 0 0;l .Lq0z;cz 15 .Lq0A;lb 6 2 0;nz 6 .LqE;ai 2 2 1;l .Lq0A;mr 9 4;l .Lq0B;ci 9 5;bc lo .LqF;lb 11 2 0;ldr-rw 12 3 11 1;or 10 10 12;sw 12 1 0;lb 11 2 1;ldr-rw 12 3 11 1;or 10 10 12;ai 6 1 3;sw 12 6 0;lb 11 2 2;ldr-rw 12 3 11 1;or 10 10 12;ai 6 1 6;sw 12 6 0;lb 11 2 3;ldr-rw 12 3 11 1;or 10 10 12;ai 6 1 9;sw 12 6 0;ai 2 2 4;ai 1 1 12;si 9 9 4;b .Lq0B;l .LqF;cz 9 .Lq0C;lb 11 2 0;ldr-rw 12 3 11 1;or 10 10 12;str-h 12 1 0;ub 13 12 16 23;str-b 13 1 2;ai 2 2 1;ai 1 1 3;si 9 9 1;b .LqF;l .Lq0C;ci 15 1;bc le .Lq0D;si 15 15 1;b .Lq0z;l .Lq0D;sb 10 10 0 31;ci 10 0;bc lt .LqE;mr 0 4;b .Lqk;l .LqE;mz 0 1 0;sr 0 31 0;b .Lqk;l .Lq0E;mr 9 4;l .Lq0F;ci 9 4;bc lo .LqG;lb 11 2 0;ldr-rw 12 3 11 1;sw 12 1 0;lb 11 2 1;ldr-rw 12 3 11 1;sw 12 1 4;lb 11 2 2;ldr-rw 12 3 11 1;sw 12 1 8;lb 11 2 3;ldr-rw 12 3 11 1;sw 12 1 12;ai 2 2 4;ai 1 1 16;si 9 9 4;b .Lq0F;l .LqG;cz 9 .Lq0G;lb 11 2 0;ldr-rw 12 3 11 1;sw 12 1 0;ai 2 2 1;ai 1 1 4;si 9 9 1;b .LqG;l .Lq0G;mr 0 4;b .Lqk;l .Lq0H;ci 5 0;bc eq .Lq0I;ci 5 3;bc ne .Lq0J;l .Lq0I;mr 7 1;mr 9 4;l .Lq0K;ci 9 4;bc lo .LqH;q7 0 2;qa 0 1;si 9 9 4;b .Lq0K;l .LqH;cz 9 .Lq0L;lw 11 2 0;sw 11 1 0;ai 2 2 4;ai 1 1 4;si 9 9 1;b .LqH;l .Lq0L;ci 5 3;bc ne .LqI;mz 9 2047 0;mz 14 256 1;mz 15 512 1;l .Lq0M;ldr-rw 11 7 9 1;sr 12 11 14;cr 12 14;bc hs .Lql;ub 12 11 0 3;ci 12 10;bc hi .Lql;lsrv 13 9 12;ldr-rw 13 7 13 1;sr 16 13 14;cr 16 14;bc hs .Lql;ub 16 13 0 3;ar 12 12 16;ci 12 11;bc hi .Lql;ub 11 11 8 15;orr-r-lsl 12 12 11 8;ub 13 13 8 15;orr-r-lsl 12 12 13 16;or 12 12 15;str-rw 12 7 9 1;l .Lql;si 9 9 1;ci 9 0;bc ge .Lq0M;l .LqI;mr 0 4;b .Lqk;l .Lq0J;mr 9 4;l .Lq0N;cz 9 .LqI;lw 11 2 0;ub 12 11 0 7;ub 13 11 8 15;ub 14 11 16 23;ub 15 11 24 31;ci 5 2;bc ne .Lq0O;ar 12 12 13;ub 12 12 0 7;ar 14 14 13;ub 14 14 0 7;l .Lq0O;orr-r-lsl 14 14 13 8;orr-r-lsl 14 14 12 16;orr-r-lsl 14 14 15 24;sw 14 1 0;ai 2 2 4;ai 1 1 4;si 9 9 1;b .Lq0N",
+        _Th1
     ).
 
 %% Emit one unrolled branchless 1-lit/2-lit 11-bit lookup step for AArch64 flt 13 (x9=bb, x10=bc, x3=lt, x7=out).
@@ -172,23 +190,15 @@ xa_r5a_inf_lit_step(Mlbl, Acc) ->
 xa_r5a_inflate_onto(Acc) ->
     _Th1 = Acc,
     _Th2 = xa_sba_s(
-        "l .Lr5a_inf;ar 4 1 4;lx 11 4 0;lx 7 4 8;lx 6 4 16;lx 8 4 24;ar 7 1 7;ar 8 1 8;ub 6 6 3 63;ar 6 2 6;ub 5 11 3 63;ar 5 2 5;mz 9 0 0;mz 10 0 0;ub 12 11 0 2;cbz 12 .Lr5a_inf_go;lb 9 5 0;lsrv 9 9 12;mz 10 8 0;sr 10 10 12;ai 5 5 1;l .Lr5a_inf_go;mz 17 256 1;mz 16 512 1;l .Lr5a_inf_lp;cr 5 6;bc hi .Lr5a_inf_dn;cr 7 8;bc hi .Lr5a_inf_dn;lx 12 5 0;lslv 12 12 10;orr-r 9 9 12;mz 12 63 0;sr 12 12 10;ub 12 12 3 63;ar 5 5 12;mz 12 56 0;orr-r 10 10 12",
+        "l .Lq5q;ar 4 1 4;lx 11 4 0;lx 7 4 8;lx 6 4 16;lx 8 4 24;ar 7 1 7;ar 8 1 8;ub 6 6 3 63;ar 6 2 6;ub 5 11 3 63;ar 5 2 5;mz 9 0 0;mz 10 0 0;ub 12 11 0 2;cz 12 .Lq0P;lb 9 5 0;lsrv 9 9 12;mz 10 8 0;sr 10 10 12;ai 5 5 1;l .Lq0P;mz 17 256 1;mz 16 512 1;l .Lq5;cr 5 6;bc hi .Lq0;cr 7 8;bc hi .Lq0;lx 12 5 0;lv 12 12 10;or 9 9 12;mz 12 63 0;sr 12 12 10;ub 12 12 3 63;ar 5 5 12;mz 12 56 0;or 10 10 12",
         _Th1
     ),
-    _Th3 = xa_r5a_inf_lit_step(".Lr5a_inf_m0", _Th2),
-    _Th4 = xa_r5a_inf_lit_step(".Lr5a_inf_m", _Th3),
-    _Th5 = xa_r5a_inf_lit_step(".Lr5a_inf_m", _Th4),
-    _Th6 = xa_sba_s(
-        "b .Lr5a_inf_lp;l .Lr5a_inf_m;mz 12 2048 1;cr 11 12;bc lo .Lr5a_inf_dn;ci 10 44;bc hs .Lr5a_inf_mr;cr 5 6;bc hi .Lr5a_inf_dn;lx 12 5 0;lslv 12 12 10;orr-r 9 9 12;mz 12 63 0;sr 12 12 10;ub 12 12 3 63;ar 5 5 12;mz 12 56 0;orr-r 10 10 12;b .Lr5a_inf_mr;l .Lr5a_inf_m0;mz 12 2048 1;cr 11 12;bc lo .Lr5a_inf_dn;l .Lr5a_inf_mr;mz 12 8192 1;cr 11 12;bc lo .Lr5a_inf_mgo;ub 12 11 0 3;ci 12 1;bc lo .Lr5a_inf_dn;ci 12 4;bc hi .Lr5a_inf_dn;ub 13 11 4 15;mz 14 1 0;lslv 14 14 12;si 14 14 1;ub 15 9 11 63;and-r 15 15 14;ar 13 13 15;ci 13 3072;bc hs .Lr5a_inf_dn;ldr-rw 11 3 13 1;mz 12 2048 1;cr 11 12;bc hs .Lr5a_inf_mgo;sr 12 11 17;cr 12 17;bc hs .Lr5a_inf_dn;ub 12 11 0 3;ci 12 12;bc lo .Lr5a_inf_dn;ub 13 11 8 15;str-b 13 7 0;ai 7 7 1;lsrv 9 9 12;sr 10 10 12;b .Lr5a_inf_lp;l .Lr5a_inf_mgo;mz 12 4096 1;cr 11 12;bc hs .Lr5a_inf_dn;ub 12 11 0 3;cbz 12 .Lr5a_inf_dn;ub 13 11 22 24;lsrv 14 9 12;ar 15 12 13",
-        _Th5
-    ),
-    _Th7 = xa_sba_s(
-        "mz 0 1 0;lslv 0 0 13;si 0 0 1;and-r 14 14 0;ub 11 11 13 21;ar 11 11 14;si 12 11 1;ci 12 257;bc hi .Lr5a_inf_dn;lsrv 14 9 15;ub 12 14 0 9;add-i12 13 3 3;ldr-rw 12 13 12 1;si 13 12 1;mz 0 4096 1;si 0 0 1;cr 13 0;bc hs .Lr5a_inf_dn;ub 13 12 0 3;cbz 13 .Lr5a_inf_dn;lsrv 14 14 13;ub 0 12 24 27;ar 15 15 13;ar 15 15 0;cr 15 10;bc hi .Lr5a_inf_dn;mz 13 1 0;lslv 13 13 0;si 13 13 1;and-r 14 14 13;ub 12 12 9 23;ar 12 12 14;cbz 12 .Lr5a_inf_dn;sr 13 7 1;cr 12 13;bc hi .Lr5a_inf_dn;lsrv 9 9 15;sr 10 10 15;mr 14 7;ar 7 7 11;sr 13 14 12;ci 12 16;bc lo .Lr5a_inf_csm;r2 1019282432 0 13;r2 1015088128 0 14;ci 11 16;bc le .Lr5a_inf_lp;l .Lr5a_inf_c16;si 11 11 16;r2 1019282432 0 13;r2 1015088128 0 14;ci 11 16;bc gt .Lr5a_inf_c16;b .Lr5a_inf_lp;l .Lr5a_inf_csm;ci 12 1;bc ne .Lr5a_inf_d2;lb 15 13 0;r2 1308691456 0 15;b .Lr5a_inf_rle;l .Lr5a_inf_d2;ci 12 2;bc ne .Lr5a_inf_d4;ldr-h 15 13 0;r2 1308756992 0 15",
-        _Th6
-    ),
+    _Th3 = xa_r5a_inf_lit_step(".Lq0Q", _Th2),
+    _Th4 = xa_r5a_inf_lit_step(".LqK", _Th3),
+    _Th5 = xa_r5a_inf_lit_step(".LqK", _Th4),
     xa_sba_s(
-        "b .Lr5a_inf_rle;l .Lr5a_inf_d4;ci 12 4;bc ne .Lr5a_inf_d3;lw 15 13 0;r2 1308888064 0 15;l .Lr5a_inf_rle;r2 1015088128 0 14;ci 11 16;bc le .Lr5a_inf_lp;l .Lr5a_inf_rlp;si 11 11 16;r2 1015088128 0 14;ci 11 16;bc gt .Lr5a_inf_rlp;b .Lr5a_inf_lp;l .Lr5a_inf_d3;ci 12 3;bc ne .Lr5a_inf_d8;lw 15 13 0;ub 15 15 0 23;orr-r-lsl 15 15 15 24;l .Lr5a_inf_r3;sx 15 14 0;ai 14 14 6;si 11 11 6;ci 11 0;bc gt .Lr5a_inf_r3;b .Lr5a_inf_lp;l .Lr5a_inf_d8;ci 12 8;bc lo .Lr5a_inf_d1;l .Lr5a_inf_c8;lx 15 13 0;sx 15 14 0;ai 13 13 8;ai 14 14 8;si 11 11 8;ci 11 0;bc gt .Lr5a_inf_c8;b .Lr5a_inf_lp;l .Lr5a_inf_d1;lb 15 13 0;str-b 15 14 0;ai 13 13 1;ai 14 14 1;si 11 11 1;ci 11 0;bc gt .Lr5a_inf_d1;b .Lr5a_inf_lp;l .Lr5a_inf_dn;sr 5 5 2;ub 5 5 61 60;sr 5 5 10;sx 5 4 0;sr 7 7 1;sx 7 4 8;mz 0 1 0;b .Lr5a_inf_r",
-        _Th7
+        "b .Lq5;l .LqK;mz 12 2048 1;cr 11 12;bc lo .Lq0;ci 10 44;bc hs .LqL;cr 5 6;bc hi .Lq0;lx 12 5 0;lv 12 12 10;or 9 9 12;mz 12 63 0;sr 12 12 10;ub 12 12 3 63;ar 5 5 12;mz 12 56 0;or 10 10 12;b .LqL;l .Lq0Q;mz 12 2048 1;cr 11 12;bc lo .Lq0;l .LqL;mz 12 8192 1;cr 11 12;bc lo .LqM;ub 12 11 0 3;ci 12 1;bc lo .Lq0;ci 12 4;bc hi .Lq0;ub 13 11 4 15;mz 14 1 0;lv 14 14 12;si 14 14 1;ub 15 9 11 63;and-r 15 15 14;ar 13 13 15;ci 13 3072;bc hs .Lq0;ldr-rw 11 3 13 1;mz 12 2048 1;cr 11 12;bc hs .LqM;sr 12 11 17;cr 12 17;bc hs .Lq0;ub 12 11 0 3;ci 12 12;bc lo .Lq0;ub 13 11 8 15;str-b 13 7 0;ai 7 7 1;lsrv 9 9 12;sr 10 10 12;b .Lq5;l .LqM;mz 12 4096 1;cr 11 12;bc hs .Lq0;ub 12 11 0 3;cz 12 .Lq0;ub 13 11 22 24;lsrv 14 9 12;ar 15 12 13;mz 0 1 0;lv 0 0 13;si 0 0 1;and-r 14 14 0;ub 11 11 13 21;ar 11 11 14;si 12 11 1;ci 12 257;bc hi .Lq0;lsrv 14 9 15;ub 12 14 0 9;add-i12 13 3 3;ldr-rw 12 13 12 1;si 13 12 1;mz 0 4096 1;si 0 0 1;cr 13 0;bc hs .Lq0;ub 13 12 0 3;cz 13 .Lq0;lsrv 14 14 13;ub 0 12 24 27;ar 15 15 13;ar 15 15 0;cr 15 10;bc hi .Lq0;mz 13 1 0;lv 13 13 0;si 13 13 1;and-r 14 14 13;ub 12 12 9 23;ar 12 12 14;cz 12 .Lq0;sr 13 7 1;cr 12 13;bc hi .Lq0;lsrv 9 9 15;sr 10 10 15;mr 14 7;ar 7 7 11;sr 13 14 12;ci 12 16;bc lo .Lq0R;q7 0 13;qa 0 14;ci 11 16;bc le .Lq5;l .Lq0S;si 11 11 16;q7 0 13;qa 0 14;ci 11 16;bc gt .Lq0S;b .Lq5;l .Lq0R;ci 12 1;bc ne .Lq0T;lb 15 13 0;q8 0 15;b .LqN;l .Lq0T;ci 12 2;bc ne .Lq0U;ldr-h 15 13 0;q3 0 15;b .LqN;l .Lq0U;ci 12 4;bc ne .Lq0V;lw 15 13 0;q9 0 15;l .LqN;qa 0 14;ci 11 16;bc le .Lq5;l .Lq0W;si 11 11 16;qa 0 14;ci 11 16;bc gt .Lq0W;b .Lq5;l .Lq0V;ci 12 3;bc ne .Lq0X;lw 15 13 0;ub 15 15 0 23;orr-r-lsl 15 15 15 24;l .Lq0Y;sx 15 14 0;ai 14 14 6;si 11 11 6;ci 11 0;bc gt .Lq0Y;b .Lq5;l .Lq0X;ci 12 8;bc lo .LqP;l .Lq0Z;lx 15 13 0;sx 15 14 0;ai 13 13 8;ai 14 14 8;si 11 11 8;ci 11 0;bc gt .Lq0Z;b .Lq5;l .LqP;lb 15 13 0;str-b 15 14 0;ai 13 13 1;ai 14 14 1;si 11 11 1;ci 11 0;bc gt .LqP;b .Lq5;l .Lq0;sr 5 5 2;ub 5 5 61 60;sr 5 5 10;sx 5 4 0;sr 7 7 1;sx 7 4 8;mz 0 1 0;b .Lq10",
+        _Th5
     ).
 
 %% Broadcast 32-bit signed constant `c` into NEON `vd.4s` using x14 (`movz`/`movk` + `dup.4s`).
@@ -203,74 +213,68 @@ xa_r5a_dup_s4_full(Vd, C, Acc) ->
     end,
     al_cons(xa_r4a_r2(1308888064, Vd, 14), A0).
 
+%% Hoist exact 32-bit JPEG BT.601 constants into v20..v23, v25 (.4s): 91881, -22554, -46802, 116130, 32768.
+% local
+xa_r5a_hoist_jpeg_ycc(Acc) ->
+    _Th1 = Acc,
+    _Th2 = xa_r5a_dup_s4_full(20, 91881, _Th1),
+    _Th3 = xa_r5a_dup_s4_full(21, -22554, _Th2),
+    _Th4 = xa_r5a_dup_s4_full(22, -46802, _Th3),
+    _Th5 = xa_r5a_dup_s4_full(23, 116130, _Th4),
+    xa_r5a_dup_s4_full(25, 32768, _Th5).
+
 %% Fancy 4:2:0 chroma upsample (8+2 bytes at [r0] & [r1] -> 16 u16 pixels in v_lo.8h & v_hi.8h; optional -128 if sub128).
-%% Clobbers v0, v1, v28, v29, v30, v31; uses hoisted v27 = 8 (8h), v26 = 128 (8h). Preserves v2!
+%% Clobbers v0, v1, v28, v29, v30, v31; uses hoisted v27 = 8 (8h), v26 = 128 (8h), v24 = odd-bias delta (8h, when sub128). Preserves v2!
 % local
 xa_r5a_fancy_ch(R0, R1, VLo, VHi, Sub128, Acc) ->
     A0 = begin
         _Th1 = Acc,
         _Th2 = al_cons(['ldr-d', 0, R0, 0], _Th1),
         _Th3 = al_cons(['ldr-d', 1, R1, 0], _Th2),
-        _Th4 = xa_sba_s(
-            "r2 789095424 0 0;r2 789095424 1 1;v-add h8 28 0 0;v-add h8 28 28 0;v-add h8 28 28 1",
-            _Th3
-        ),
+        _Th4 = xa_sba_s("q1 0 0;q1 1 1;v-add h8 28 0 0;v-add h8 28 28 0;v-add h8 28 28 1", _Th3),
         _Th5 = al_cons(['add-i', 14, R0, 2], _Th4),
         _Th6 = al_cons(['add-i', 15, R1, 2], _Th5),
         xa_sba_s(
-            "ldr-d 0 14 0;ldr-d 1 15 0;r2 789095424 0 0;r2 789095424 1 1;v-add h8 30 0 0;v-add h8 30 30 0;v-add h8 30 30 1;v-ext 29 28 30 2;ru 1847486429;v-add h8 31 29 29;v-add h8 31 31 29;v-add h8 31 31 27;v-add h8 28 31 28;r2 1864107008 28 28;v-add h8 30 31 30",
+            "ldr-d 0 14 0;ldr-d 1 15 0;q1 0 0;q1 1 1;v-add h8 30 0 0;v-add h8 30 30 0;v-add h8 30 30 1;v-ext 29 28 30 2;ru 1847486429;v-add h8 31 29 29;v-add h8 31 31 29;v-add h8 31 31 27;v-add h8 28 31 28;r2 1864107008 28 28;v-add h8 30 31 30",
             _Th6
         )
     end,
     A1 = case al_truthy(Sub128) of
-        true ->
-            _Th1_1 = A0,
-            xa_sba_s("r2 1308756992 31 13;v-add h8 30 30 31;r2 1864107008 30 30", _Th1_1);
+        true -> xa_sba_s("v-add h8 30 30 24;r2 1864107008 30 30", A0);
         false -> al_cons(xa_r4a_r2(1864107008, 30, 30), A0)
     end,
     A2 = begin
-        _Th1_2 = A1,
-        _Th2_1 = al_cons(xa_r4a_r3(1312831488, VLo, 28, 30), _Th1_2),
+        _Th1_1 = A1,
+        _Th2_1 = al_cons(xa_r4a_r3(1312831488, VLo, 28, 30), _Th1_1),
         al_cons(xa_r4a_r3(1312847872, VHi, 28, 30), _Th2_1)
     end,
     case al_truthy(Sub128) of
         true ->
-            _Th1_3 = A2,
-            _Th2_2 = al_cons(['v-sub', h8, VLo, VLo, 26], _Th1_3),
+            _Th1_2 = A2,
+            _Th2_2 = al_cons(['v-sub', h8, VLo, VLo, 26], _Th1_2),
             al_cons(['v-sub', h8, VHi, VHi, 26], _Th2_2);
         false -> A2
     end.
 
-%% Convert 8 pixels (vy.8h, vcb.8h signed, vcr.8h signed) -> R/G/B in v28/v29/v30 (8h) using exact 32b JPEG BT.601!
-%% Hoisted constants: v20=91881, v21=-22554, v22=-46802, v23=116130, v24=32768.
+%% Convert 8 pixels (vy.8h, vcb.8h signed, vcr.8h signed) -> R/G/B in v28/v29/v30 (.8h) via native s4 mla + uzp2.8h!
+%% Hoisted .4s constants: v20=91881, v21=-22554, v22=-46802, v23=116130, v25=32768. Zero sshr, zero sqxtn, bit-exact!
 % local
 xa_r5a_jpeg_ycc8(Vy, Vcb, Vcr, Acc) ->
-    Half = fun(A, IsHi) -> Wop = case al_truthy(IsHi) of
-            true -> 1326490624;
-            false -> 252748800
-        end,
-        Uop = case al_truthy(IsHi) of
-            true -> 1863361536;
-            false -> 789619712
-        end,
-        Nop = case al_truthy(IsHi) of
-            true -> 1314998272;
-            false -> 241256448
-        end,
-        _Th1 = A,
-        _Th2 = al_cons(xa_r4a_r2(Uop, 2, Vy), _Th1),
-        _Th3 = al_cons(xa_r4a_r2(Wop, 3, Vcb), _Th2),
-        _Th4 = al_cons(xa_r4a_r2(Wop, 31, Vcr), _Th3),
-        _Th5 = xa_sba_s("v-mov 25 24;r3 1319146496 25 31 20;r2 1328546816 25 25;a 25 25 2", _Th4),
-        _Th6 = al_cons(xa_r4a_r2(Nop, 28, 25), _Th5),
-        _Th7 = xa_sba_s(
-            "v-mov 25 24;r3 1319146496 25 3 21;r3 1319146496 25 31 22;r2 1328546816 25 25;a 25 25 2",
-            _Th6
-        ),
-        _Th8 = al_cons(xa_r4a_r2(Nop, 29, 25), _Th7),
-        _Th9 = xa_sba_s("v-mov 25 24;r3 1319146496 25 3 23;r2 1328546816 25 25;a 25 25 2", _Th8),
-        al_cons(xa_r4a_r2(Nop, 30, 25), _Th9) end,
-    Half(Half(Acc, nil), true).
+    _Th1 = Acc,
+    _Th2 = al_cons(xa_r4a_r2(789619712, 2, Vy), _Th1),
+    _Th3 = xa_sba_s("r2 1328567296 2 2;a 2 2 25", _Th2),
+    _Th4 = al_cons(xa_r4a_r2(252748800, 3, Vcb), _Th3),
+    _Th5 = al_cons(xa_r4a_r2(252748800, 31, Vcr), _Th4),
+    _Th6 = xa_sba_s("v-mov 28 2;p0 28 31 20;v-mov 29 2;p0 29 3 21;p0 29 31 22;v-mov 30 2;p0 30 3 23", _Th5),
+    _Th7 = al_cons(xa_r4a_r2(1863361536, 2, Vy), _Th6),
+    _Th8 = xa_sba_s("r2 1328567296 2 2;a 2 2 25", _Th7),
+    _Th9 = al_cons(xa_r4a_r2(1326490624, 31, Vcr), _Th8),
+    _Th10 = xa_sba_s("v-mov 3 2;p0 3 31 20;r3 1312839680 28 28 3", _Th9),
+    _Th11 = al_cons(xa_r4a_r2(1326490624, 3, Vcb), _Th10),
+    xa_sba_s(
+        "m 31 31 22;p0 31 3 21;a 31 31 2;r3 1312839680 29 29 31;p0 2 3 23;r3 1312839680 30 30 2",
+        _Th11
+    ).
 
 %% Convert 8 pixels (vy.8h, vu.8h, vv.8h unsigned) -> R/G/B in v28/v29/v30 (8h) using exact 32b VP8 ITU-R BT.601!
 %% Hoisted constants: v20=19077, v21=26149, v22=6419, v23=13320, v24=33050, v25=-14234, v26=8708, v19=255(16b).
@@ -286,20 +290,17 @@ xa_r5a_vp8_yuv8(Vy, Vu, Vv, Acc) ->
         end,
         _Th1 = A,
         _Th2 = al_cons(xa_r4a_r2(Uop, 2, Vy), _Th1),
-        _Th3 = xa_sba_s("r3 1319148544 2 2 20;r2 1329071104 2 2", _Th2),
+        _Th3 = xa_sba_s("p7 2 2 20;r2 1329071104 2 2", _Th2),
         _Th4 = al_cons(xa_r4a_r2(Uop, 3, Vu), _Th3),
         _Th5 = al_cons(xa_r4a_r2(Uop, 31, Vv), _Th4),
-        _Th6 = xa_sba_s(
-            "r3 1319148544 16 31 21;r2 1329071104 16 16;a 16 16 2;a 16 16 25;r2 1329202176 16 16",
-            _Th5
-        ),
+        _Th6 = xa_sba_s("p7 16 31 21;r2 1329071104 16 16;a 16 16 2;a 16 16 25;r2 1329202176 16 16", _Th5),
         _Th7 = al_cons(xa_r4a_r2(Nop, 28, 16), _Th6),
         _Th8 = xa_sba_s(
-            "r3 1319148544 16 3 22;r2 1329071104 16 16;r3 1319148544 17 31 23;r2 1329071104 17 17;s 16 2 16;s 16 16 17;a 16 16 26;r2 1329202176 16 16",
+            "p7 16 3 22;r2 1329071104 16 16;p7 17 31 23;r2 1329071104 17 17;s 16 2 16;s 16 16 17;a 16 16 26;r2 1329202176 16 16",
             _Th7
         ),
         _Th9 = al_cons(xa_r4a_r2(Nop, 29, 16), _Th8),
-        _Th10 = xa_sba_s("r3 1319148544 16 3 24;r2 1329071104 16 16;a 16 16 2;a 16 16 18;r2 1329202176 16 16", _Th9),
+        _Th10 = xa_sba_s("p7 16 3 24;r2 1329071104 16 16;a 16 16 2;a 16 16 18;r2 1329202176 16 16", _Th9),
         al_cons(xa_r4a_r2(Nop, 30, 16), _Th10) end,
     Half(Half(Acc, nil), true).
 
@@ -338,84 +339,67 @@ xa_r5a_vp8_yuv8_h8(Vy, Vu, Vv, IsHi, Acc) ->
 xa_r5a_color_onto(Acc) ->
     _Th1 = Acc,
     _Th2 = xa_sba_s(
-        "l .Lr5a_color;ci 4 20;bc lo .Lr5a_col_z;si 6 4 4;ub 6 6 4 63;ub 6 6 60 59;cbz 6 .Lr5a_col_z;ub 7 15 0 3;ub 8 15 4 27;ci 5 11;bc eq .Lr5a_c420;ci 5 12;bc eq .Lr5a_c4pl;ci 5 15;bc eq .Lr5a_vp8f;ci 5 14;bc eq .Lr5a_vfpl;b .Lr5a_col_z;l .Lr5a_c4pl;lx 9 3 8;lx 10 3 16;lx 11 3 24;lx 3 3 0;b .Lr5a_c4pgo;l .Lr5a_c420;mr 9 3;ci 7 1;bc ne .Lr5a_c4m2;ar 9 3 8;b .Lr5a_c4go;l .Lr5a_c4m2;ci 7 2;bc ne .Lr5a_c4go;sr 9 3 8;l .Lr5a_c4go;al 10 3 8 3;al 11 9 8 3;l .Lr5a_c4pgo;ai 1 1 6;ai 2 2 2;mr 12 6",
+        "l .Lq11;ci 4 20;bc lo .Lq2;si 6 4 4;ub 6 6 4 63;ub 6 6 60 59;cz 6 .Lq2;ub 7 15 0 3;ub 8 15 4 27;ci 5 11;bc eq .Lq12;ci 5 12;bc eq .Lq13;ci 5 15;bc eq .Lq14;ci 5 14;bc eq .Lq15;b .Lq2;l .Lq13;lx 9 3 8;lx 10 3 16;lx 11 3 24;lx 3 3 0;b .Lq16;l .Lq12;mr 9 3;ci 7 1;bc ne .Lq17;ar 9 3 8;b .LqQ;l .Lq17;ci 7 2;bc ne .LqQ;sr 9 3 8;l .LqQ;al 10 3 8 3;al 11 9 8 3;l .Lq16;ai 1 1 6;ai 2 2 2;mr 12 6",
         _Th1
     ),
-    _Th3 = xa_r5a_dup_s4_full(20, 91881, _Th2),
-    _Th4 = xa_r5a_dup_s4_full(21, -22554, _Th3),
-    _Th5 = xa_r5a_dup_s4_full(22, -46802, _Th4),
-    _Th6 = xa_r5a_dup_s4_full(23, 116130, _Th5),
-    _Th7 = xa_r5a_dup_s4_full(24, 32768, _Th6),
-    _Th8 = xa_sba_s(
-        "mz 14 128 0;r2 1308756992 26 14;mz 14 8 0;movn 13 0 0;ci 7 3;bc ne .Lr5a_c4bi;mz 14 7 0;mz 13 1 0;l .Lr5a_c4bi;r2 1308756992 27 14;l .Lr5a_c4lp",
-        _Th7
+    _Th3 = xa_r5a_hoist_jpeg_ycc(_Th2),
+    _Th4 = xa_sba_s(
+        "mz 14 128 0;q3 26 14;mz 14 8 0;movn 13 0 0;ci 7 3;bc ne .Lq18;mz 14 7 0;mz 13 1 0;l .Lq18;q3 27 14;q3 24 13;l .Lq19",
+        _Th3
     ),
-    _Th9 = xa_r5a_fancy_ch(3, 9, 4, 5, true, _Th8),
-    _Th10 = xa_r5a_fancy_ch(10, 11, 6, 7, true, _Th9),
-    _Th11 = xa_sba_s("r2 1019282432 0 2;r2 1862837248 1 0;r2 789095424 0 0", _Th10),
-    _Th12 = xa_r5a_jpeg_ycc8(0, 4, 6, _Th11),
-    _Th13 = xa_sba_s("r2 773924864 16 28;r2 773924864 17 29;r2 773924864 18 30", _Th12),
-    _Th14 = xa_r5a_jpeg_ycc8(1, 5, 7, _Th13),
-    _Th15 = xa_sba_s(
-        "r2 1847666688 16 28;r2 1847666688 17 29;r2 1847666688 18 30;ru 1285505072;ai 3 3 8;ai 9 9 8;ai 10 10 8;ai 11 11 8;si 12 12 16;cbnz 12 .Lr5a_c4lp;mr 0 6;b .Lr5a_col_r;l .Lr5a_vfpl;lx 9 3 8;lx 10 3 16;lx 11 3 24;lx 3 3 0;b .Lr5a_vfpgo;l .Lr5a_vp8f;mr 9 3;ci 7 1;bc ne .Lr5a_vfm2;ar 9 3 8;b .Lr5a_vfgo;l .Lr5a_vfm2;ci 7 2;bc ne .Lr5a_vfgo;sr 9 3 8;l .Lr5a_vfgo;al 14 8 8 2;ar 14 14 14;ar 10 3 14;ar 11 9 14;l .Lr5a_vfpgo;ai 1 1 8;ai 2 2 2;mr 12 6;mz 14 19077 0;v-dup-gpr h8 20 14;mz 14 26149 0;v-dup-gpr h8 21 14;mz 14 6419 0;v-dup-gpr h8 22 14;mz 14 13320 0;v-dup-gpr h8 23 14;mz 14 282 0;v-dup-gpr h8 24 14;mz 14 51302 0;v-dup-gpr h8 25 14;mz 14 8708 0;v-dup-gpr h8 26 14;mz 14 47851 0;v-dup-gpr h8 2 14;mz 14 8 0;v-dup-gpr h8 27 14;ru 1325918195;l .Lr5a_vflp;ci 7 3;bc eq .Lr5a_vfnr",
-        _Th14
+    _Th5 = xa_r5a_fancy_ch(3, 9, 4, 5, true, _Th4),
+    _Th6 = xa_r5a_fancy_ch(10, 11, 6, 7, true, _Th5),
+    _Th7 = xa_sba_s("q7 0 2;q5 1 0;q1 0 0", _Th6),
+    _Th8 = xa_r5a_jpeg_ycc8(0, 4, 6, _Th7),
+    _Th9 = xa_sba_s("q2 16 28;q2 17 29;q2 18 30", _Th8),
+    _Th10 = xa_r5a_jpeg_ycc8(1, 5, 7, _Th9),
+    _Th11 = xa_sba_s(
+        "q6 16 28;q6 17 29;q6 18 30;ru 1285505072;ai 3 3 8;ai 9 9 8;ai 10 10 8;ai 11 11 8;si 12 12 16;nz 12 .Lq19;mr 0 6;b .Lq9;l .Lq15;lx 9 3 8;lx 10 3 16;lx 11 3 24;lx 3 3 0;b .Lq1a;l .Lq14;mr 9 3;ci 7 1;bc ne .Lq1b;ar 9 3 8;b .LqR;l .Lq1b;ci 7 2;bc ne .LqR;sr 9 3 8;l .LqR;al 14 8 8 2;ar 14 14 14;ar 10 3 14;ar 11 9 14;l .Lq1a;ai 1 1 8;ai 2 2 2;mr 12 6;mz 14 19077 0;v-dup-gpr h8 20 14;mz 14 26149 0;v-dup-gpr h8 21 14;mz 14 6419 0;v-dup-gpr h8 22 14;mz 14 13320 0;v-dup-gpr h8 23 14;mz 14 282 0;v-dup-gpr h8 24 14;mz 14 51302 0;v-dup-gpr h8 25 14;mz 14 8708 0;v-dup-gpr h8 26 14;mz 14 47851 0;v-dup-gpr h8 2 14;mz 14 8 0;v-dup-gpr h8 27 14;ru 1325918195;l .Lq1c;ci 7 3;bc eq .Lq1d",
+        _Th10
     ),
-    _Th16 = xa_r5a_fancy_ch(3, 9, 4, 5, nil, _Th15),
-    _Th17 = xa_r5a_fancy_ch(10, 11, 6, 7, nil, _Th16),
-    _Th18 = xa_sba_s(
-        "b .Lr5a_vfcv;l .Lr5a_vfnr;ai 14 3 1;ldr-d 4 14 0;ai 15 10 1;ldr-d 6 15 0;ru 1308899460;ru 1309030598;r2 1862837248 5 4;r2 789095424 4 4;r2 1862837248 7 6;r2 789095424 6 6;l .Lr5a_vfcv;r2 1019282432 0 2;r2 1862837248 1 0;r2 789095424 0 0",
-        _Th17
+    _Th12 = xa_r5a_fancy_ch(3, 9, 4, 5, nil, _Th11),
+    _Th13 = xa_r5a_fancy_ch(10, 11, 6, 7, nil, _Th12),
+    _Th14 = xa_sba_s(
+        "b .Lq1e;l .Lq1d;ai 14 3 1;ldr-d 4 14 0;ai 15 10 1;ldr-d 6 15 0;ru 1308899460;ru 1309030598;q5 5 4;q1 4 4;q5 7 6;q1 6 6;l .Lq1e;q7 0 2;q5 1 0;q1 0 0",
+        _Th13
     ),
-    _Th19 = xa_r5a_vp8_yuv8_h8(0, 4, 6, nil, _Th18),
-    _Th20 = xa_r5a_vp8_yuv8_h8(1, 5, 7, true, _Th19),
+    _Th15 = xa_r5a_vp8_yuv8_h8(0, 4, 6, nil, _Th14),
+    _Th16 = xa_r5a_vp8_yuv8_h8(1, 5, 7, true, _Th15),
     xa_sba_s(
-        "ru 1285488688;ai 3 3 8;ai 9 9 8;ai 10 10 8;ai 11 11 8;si 12 12 16;cbnz 12 .Lr5a_vflp;mr 0 6;b .Lr5a_col_r",
-        _Th20
+        "ru 1285488688;ai 3 3 8;ai 9 9 8;ai 10 10 8;ai 11 11 8;si 12 12 16;nz 12 .Lq1c;mr 0 6;b .Lq9",
+        _Th16
     ).
 
 %% Emit inline AArch64 MSB-aligned SWAR big-endian 32-bit JPEG refill into (x24=bb_msb, x25=bc) from x22=src (x23=safe_end).
-%% Uses x0, x1, x2, x6 scratch; reads send_ptr from [sp+536].
+%% Uses hoisted SWAR 0xFF constants x12=0x01010101, x13=0x80808080 and calls shared `.Lqm`. Clobbers x0, x1, x2, x6 (and x30 on slow path).
 % local
-xa_r5a_jdec_refill(Pfx, Acc) ->
+xa_r5a_jdec_refill_ex(Pfx, SendOff, Acc) ->
     Lok = (Pfx ++ "_ok"),
     Lsl = (Pfx ++ "_sl"),
-    Llp = (Pfx ++ "_lp"),
-    Lff = (Pfx ++ "_ff"),
-    Ldb = (Pfx ++ "_db"),
-    Ldn = (Pfx ++ "_dn"),
-    _Th1 = Acc,
-    _Th2 = xa_sba_s("ci 25 29", _Th1),
-    _Th3 = al_cons([bcond, "hs", Lok], _Th2),
-    _Th4 = xa_sba_s("cr 22 23", _Th3),
-    _Th5 = al_cons([bcond, "hi", Lsl], _Th4),
-    _Th6 = xa_sba_s(
-        "lw 0 22 0;ru 1522534400;mz 6 65535 0;movk 6 65535 1;eor-r 6 0 6;mz 1 257 0;movk 1 257 1;sr 6 6 1;and-r 6 6 0;mz 1 32896 0;movk 1 32896 1;and-r 6 6 1",
-        _Th5
-    ),
-    _Th7 = al_cons([cbnz, 6, Lsl], _Th6),
-    _Th8 = xa_sba_s("mz 1 32 0;sr 1 1 25;lslv 0 0 1;orr-r 24 24 0;ai 25 25 32;ai 22 22 4", _Th7),
-    _Th9 = al_cons([b, Lok], _Th8),
-    _Th10 = al_cons([lbl, Lsl], _Th9),
-    _Th11 = xa_sba_s("lx 2 31 536", _Th10),
-    _Th12 = al_cons([lbl, Llp], _Th11),
-    _Th13 = xa_sba_s("ci 25 52", _Th12),
-    _Th14 = al_cons([bcond, "hi", Ldn], _Th13),
-    _Th15 = xa_sba_s("cr 22 2", _Th14),
-    _Th16 = al_cons([bcond, "hs", Ldn], _Th15),
-    _Th17 = xa_sba_s("lb 0 22 0;ai 22 22 1;ci 0 255", _Th16),
-    _Th18 = al_cons([bcond, "ne", Lff], _Th17),
-    _Th19 = xa_sba_s("cr 22 2", _Th18),
-    _Th20 = al_cons([bcond, "hs", Ldb], _Th19),
-    _Th21 = xa_sba_s("lb 6 22 0", _Th20),
-    _Th22 = al_cons([cbnz, 6, Ldb], _Th21),
-    _Th23 = xa_sba_s("ai 22 22 1", _Th22),
-    _Th24 = al_cons([lbl, Lff], _Th23),
-    _Th25 = xa_sba_s("mz 1 56 0;sr 1 1 25;lslv 0 0 1;orr-r 24 24 0;ai 25 25 8", _Th24),
-    _Th26 = al_cons([b, Llp], _Th25),
-    _Th27 = al_cons([lbl, Ldb], _Th26),
-    _Th28 = xa_sba_s("si 22 22 1", _Th27),
-    _Th29 = al_cons([lbl, Ldn], _Th28),
-    al_cons([lbl, Lok], _Th29).
+    A0 = begin
+        _Th1 = Acc,
+        _Th2 = xa_sba_s("ci 25 29", _Th1),
+        _Th3 = al_cons([bcond, "hs", Lok], _Th2),
+        _Th4 = xa_sba_s("cr 22 23", _Th3),
+        _Th5 = al_cons([bcond, "hi", Lsl], _Th4),
+        _Th6 = xa_sba_s("lw 0 22 0;ru 1522534400;mvn-r 6 0;sr 6 6 12;and-r 6 6 0;and-r 6 6 13", _Th5),
+        _Th7 = al_cons([cbnz, 6, Lsl], _Th6),
+        _Th8 = xa_sba_s("mz 1 32 0;sr 1 1 25;lv 0 0 1;or 24 24 0;ai 25 25 32;ai 22 22 4", _Th7),
+        _Th9 = al_cons([b, Lok], _Th8),
+        al_cons([lbl, Lsl], _Th9)
+    end,
+    A1 = case (SendOff >= 0) of
+        true -> al_cons(['ldr-x', 2, 31, SendOff], A0);
+        false -> xa_sba_s("mr 2 21", A0)
+    end,
+    _Th1_1 = A1,
+    _Th2_1 = xa_sba_s("bl .Lqm", _Th1_1),
+    al_cons([lbl, Lok], _Th2_1).
+
+%% Emit inline 32-bit SWAR JPEG refill for `.Lq1f` (send_ptr at [sp+536]).
+% local
+xa_r5a_jdec_refill(Pfx, Acc) ->
+    xa_r5a_jdec_refill_ex(Pfx, 536, Acc).
 
 %% Emit inline 1..16-bit canonical JPEG Huffman slow decode from MSB-aligned x24 (tbl-off=0 for DC, 512 for AC).
 % local
@@ -428,12 +412,12 @@ xa_r5a_jdec_slow(TblOff, Pfx, Lgot, Acc) ->
     _Th4 = xa_sba_s("mz 6 1 0", _Th3),
     _Th5 = al_cons([lbl, Llp], _Th4),
     _Th6 = xa_sba_s(
-        "ci 6 16;bc hi .Lr5a_jd_rb;cr 6 25;bc hi .Lr5a_jd_rb;si 2 6 1;al 2 11 2 2;lw 9 2 0;sb 9 9 0 31;mz 1 64 0;sr 1 1 6;lsrv 0 24 1;cr 0 9",
+        "ci 6 16;bc hi .Lq1;cr 6 25;bc hi .Lq1;si 2 6 1;al 2 11 2 2;lw 9 2 0;sb 9 9 0 31;mz 1 64 0;sr 1 1 6;lsrv 0 24 1;cr 0 9",
         _Th5
     ),
     _Th7 = al_cons([bcond, "ge", Lnx], _Th6),
     _Th8 = xa_sba_s(
-        "lslv 24 24 6;sr 25 25 6;lw 9 2 64;sb 9 9 0 31;ar 0 0 9;ci 0 0;bc lt .Lr5a_jd_rb;ci 0 255;bc hi .Lr5a_jd_rb;ar 0 11 0;lb 0 0 128",
+        "lv 24 24 6;sr 25 25 6;lw 9 2 64;sb 9 9 0 31;ar 0 0 9;ci 0 0;bc lt .Lq1;ci 0 255;bc hi .Lq1;ar 0 11 0;lb 0 0 128",
         _Th7
     ),
     _Th9 = al_cons([b, Lgot], _Th8),
@@ -441,89 +425,41 @@ xa_r5a_jdec_slow(TblOff, Pfx, Lgot, Acc) ->
     _Th11 = xa_sba_s("ai 6 6 1", _Th10),
     al_cons([b, Llp], _Th11).
 
-%% Emit AArch64 Baseline JPEG DC + AC Huffman decode into s32[64] at [sp+256..511] (sets x17=has_ac, [sp+672]=dc0).
+%% Emit AArch64 Baseline JPEG DC + AC Huffman decode into s16[64] at [sp+256..383] (sets x17=has_ac, x14=bs, [sp+672]=dc0).
 % local
 xa_r5a_jdec_huff(Acc) ->
-    Z0 = begin
-        _Th1 = Acc,
-        xa_sba_s(
-            "mz 17 0 0;lx 6 31 752;ci 6 1;bc eq .Lr5a_jd_zsk;v-movi0 0;ai 6 31 256;ru 2894135488;ru 2894135488;ru 2894135488;ru 2894135488;ru 2894135488;ru 2894135488;ru 2894135488;ru 2894135488;l .Lr5a_jd_zsk",
-            _Th1
-        )
-    end,
-    A1 = xa_r5a_jdec_refill(".Lr5a_jdr", Z0),
-    A2 = begin
-        _Th1_1 = A1,
-        xa_sba_s(
-            "ci 25 10;bc lo .Lr5a_jdc_sl;ub 0 24 54 63;lx 11 31 656;ldr-rw 0 11 0 1;cbz 0 .Lr5a_jdc_sl;ub 1 0 0 4;cr 1 25;bc hi .Lr5a_jd_rb;lslv 24 24 1;sr 25 25 1;ub 6 0 5 5;cbz 6 .Lr5a_jdc_unf;ub 0 0 10 31;si 0 0 2048;b .Lr5a_jdc_hv;l .Lr5a_jdc_sl",
-            _Th1_1
-        )
-    end,
-    A2s = xa_r5a_jdec_slow(0, ".Lr5a_jdcs", ".Lr5a_jdc_sym", A2),
-    A2u = begin
-        _Th1_2 = A2s,
-        xa_sba_s(
-            "l .Lr5a_jdc_unf;ub 0 0 6 31;l .Lr5a_jdc_sym;ci 0 11;bc hi .Lr5a_jd_rb;cbz 0 .Lr5a_jdc_hv;mr 9 0",
-            _Th1_2
-        )
-    end,
-    A3 = xa_r5a_jdec_refill(".Lr5a_jd2", A2u),
-    A4 = begin
-        _Th1_3 = A3,
-        xa_sba_s(
-            "cr 9 25;bc hi .Lr5a_jd_rb;mz 1 64 0;sr 1 1 9;lsrv 0 24 1;ci 24 0;bc lt .Lr5a_jdc_p;r3 2854223872 2 31 24;lsrv 2 2 1;sr 0 31 2;l .Lr5a_jdc_p;lslv 24 24 9;sr 25 25 9;l .Lr5a_jdc_hv;lx 7 31 624;ai 11 31 592;al 11 11 7 3;lx 2 11 0;ar 0 0 2;sx 0 11 0;lx 15 31 648;ldr-h 2 15 2;sb 2 2 0 15;mul 0 0 2;sx 0 31 672;sw 0 31 256;mz 16 1 0;lx 10 31 656;add-i12 10 10 1;l .Lr5a_jda_lp;ci 16 64;bc hs .Lr5a_jda_end",
-            _Th1_3
-        )
-    end,
-    A5 = xa_r5a_jdec_refill(".Lr5a_ja1", A4),
-    A6 = begin
-        _Th1_4 = A5,
-        xa_sba_s(
-            "ci 25 10;bc lo .Lr5a_jda_sl;ub 0 24 54 63;ldr-rw 0 10 0 1;cbz 0 .Lr5a_jda_sl;ub 1 0 0 4;cr 1 25;bc hi .Lr5a_jd_rb;lslv 24 24 1;sr 25 25 1;ub 6 0 5 5;cbz 6 .Lr5a_jda_unf;ub 6 0 6 9;ar 16 16 6;ci 16 64;bc hs .Lr5a_jd_rb;ub 0 0 10 31;si 0 0 2048;b .Lr5a_jda_st;l .Lr5a_jda_sl",
-            _Th1_4
-        )
-    end,
-    A6s = xa_r5a_jdec_slow(512, ".Lr5a_jacs", ".Lr5a_jda_sym", A6),
-    _Th1_6 = begin
-        _Th1_5 = A6s,
-        xa_sba_s(
-            "l .Lr5a_jda_unf;ub 0 0 6 31;l .Lr5a_jda_sym;cbz 0 .Lr5a_jda_end;ci 0 240;bc ne .Lr5a_jda_rs;ai 16 16 16;ci 16 64;bc hi .Lr5a_jd_rb;bc eq .Lr5a_jda_end;b .Lr5a_jda_lp;l .Lr5a_jda_rs;ub 9 0 0 3;cbz 9 .Lr5a_jd_rb;ci 9 11;bc hi .Lr5a_jd_rb;ub 6 0 4 7;ar 16 16 6;ci 16 64;bc hs .Lr5a_jd_rb",
-            _Th1_5
-        )
-    end,
-    _Th2 = xa_r5a_jdec_refill(".Lr5a_ja2", _Th1_6),
-    _Th3 = al_cons(['cmp-r', 9, 25], _Th2),
-    _Th4 = al_cons([bcond, "hi", ".Lr5a_jd_rb"], _Th3),
-    _Th5 = al_cons([movz, 1, 64, 0], _Th4),
-    _Th6 = al_cons(['sub-r', 1, 1, 9], _Th5),
-    _Th7 = al_cons([lsrv, 0, 24, 1], _Th6),
-    _Th8 = al_cons(['cmp-i', 24, 0], _Th7),
-    _Th9 = al_cons([bcond, "lt", ".Lr5a_jda_p"], _Th8),
-    _Th10 = al_cons(xa_r4a_r3(2854223872, 2, 31, 24), _Th9),
-    _Th11 = al_cons([lsrv, 2, 2, 1], _Th10),
-    _Th12 = al_cons(['sub-r', 0, 31, 2], _Th11),
-    _Th13 = al_cons([lbl, ".Lr5a_jda_p"], _Th12),
-    _Th14 = al_cons([lslv, 24, 24, 9], _Th13),
-    _Th15 = al_cons(['sub-r', 25, 25, 9], _Th14),
-    _Th16 = al_cons([lbl, ".Lr5a_jda_st"], _Th15),
-    _Th17 = al_cons(['ldr-x', 6, 31, 752], _Th16),
-    _Th18 = al_cons(['cmp-i', 6, 1], _Th17),
-    _Th19 = al_cons([bcond, "eq", ".Lr5a_jda_sk1"], _Th18),
-    _Th20 = al_cons(['ldr-rw', 2, 15, 16, 1], _Th19),
-    _Th21 = al_cons([ubfm, 6, 2, 0, 15], _Th20),
-    _Th22 = al_cons([sbfm, 2, 2, 16, 31], _Th21),
-    _Th23 = al_cons([mul, 0, 0, 2], _Th22),
-    _Th24 = al_cons(['add-i', 11, 0, 1024], _Th23),
-    _Th25 = al_cons(['cmp-i', 11, 2047], _Th24),
-    _Th26 = al_cons([bcond, "hi", ".Lr5a_jd_rb"], _Th25),
-    _Th27 = al_cons(['add-i', 11, 31, 256], _Th26),
-    _Th28 = al_cons(['add-r-lsl', 11, 11, 6, 1], _Th27),
-    _Th29 = al_cons(['str-w', 0, 11, 0], _Th28),
-    _Th30 = al_cons([movz, 17, 1, 0], _Th29),
-    _Th31 = al_cons([lbl, ".Lr5a_jda_sk1"], _Th30),
-    _Th32 = al_cons(['add-i', 16, 16, 1], _Th31),
-    _Th33 = al_cons([b, ".Lr5a_jda_lp"], _Th32),
-    al_cons([lbl, ".Lr5a_jda_end"], _Th33).
+    _Th1 = Acc,
+    _Th2 = xa_sba_s(
+        "mz 17 0 0;lx 14 31 752;ci 14 1;bc eq .Lq1g;v-movi0 0;mr 6 8;ru 2894135488;ru 2894135488;ru 2894135488;ru 2894135488;l .Lq1g",
+        _Th1
+    ),
+    _Th3 = xa_r5a_jdec_refill(".Lq5r", _Th2),
+    _Th4 = xa_sba_s(
+        "ci 25 10;bc lo .LqS;ub 0 24 54 63;lx 11 31 656;ldr-rw 0 11 0 1;cbz 0 .LqS;ub 1 0 0 4;cr 1 25;bc hi .Lq1;lslv 24 24 1;sr 25 25 1;ub 6 0 5 5;cbz 6 .Lq1h;ub 0 0 10 31;si 0 0 2048;b .LqT;l .LqS",
+        _Th3
+    ),
+    _Th5 = xa_r5a_jdec_slow(0, ".Lq5s", ".Lq1i", _Th4),
+    _Th6 = xa_sba_s("l .Lq1h;ub 0 0 6 31;l .Lq1i;ci 0 11;bc hi .Lq1;cbz 0 .LqT;mr 9 0", _Th5),
+    _Th7 = xa_r5a_jdec_refill(".Lq5t", _Th6),
+    _Th8 = xa_sba_s(
+        "cr 9 25;bc hi .Lq1;mz 1 64 0;sr 1 1 9;lsrv 0 24 1;ci 24 0;bc lt .Lq1j;r3 2854223872 2 31 24;lsrv 2 2 1;sr 0 31 2;l .Lq1j;lslv 24 24 9;sr 25 25 9;l .LqT;lx 7 31 624;ai 11 31 592;al 11 11 7 3;lx 2 11 0;ar 0 0 2;sx 0 11 0;lx 15 31 648;ldr-h 2 15 2;sb 2 2 0 15;mul 0 0 2;sx 0 31 672;str-h 0 8 0;mz 16 1 0;lx 10 31 656;add-i12 10 10 1;l .LqU;ci 16 64;bc hs .Lqp",
+        _Th7
+    ),
+    _Th9 = xa_r5a_jdec_refill(".Lq5u", _Th8),
+    _Th10 = xa_sba_s(
+        "ci 25 10;bc lo .LqV;ub 0 24 54 63;ldr-rw 0 10 0 1;cbz 0 .LqV;ub 1 0 0 4;cr 1 25;bc hi .Lq1;lslv 24 24 1;sr 25 25 1;ub 6 0 5 5;cbz 6 .Lq1k;ub 6 0 6 9;ar 16 16 6;ci 16 64;bc hs .Lq1;ub 0 0 10 31;si 0 0 2048;b .Lq1l;l .LqV",
+        _Th9
+    ),
+    _Th11 = xa_r5a_jdec_slow(512, ".Lq5v", ".Lq1m", _Th10),
+    _Th12 = xa_sba_s(
+        "l .Lq1k;ub 0 0 6 31;l .Lq1m;cbz 0 .Lqp;ci 0 240;bc ne .Lq1n;ai 16 16 16;ci 16 64;bc hi .Lq1;bc eq .Lqp;b .LqU;l .Lq1n;ub 9 0 0 3;cbz 9 .Lq1;ci 9 11;bc hi .Lq1;ub 6 0 4 7;ar 16 16 6;ci 16 64;bc hs .Lq1",
+        _Th11
+    ),
+    _Th13 = xa_r5a_jdec_refill(".Lq5w", _Th12),
+    xa_sba_s(
+        "cr 9 25;bc hi .Lq1;mz 1 64 0;sr 1 1 9;lsrv 0 24 1;ci 24 0;bc lt .Lq1o;r3 2854223872 2 31 24;lsrv 2 2 1;sr 0 31 2;l .Lq1o;lv 24 24 9;sr 25 25 9;l .Lq1l;ci 14 1;bc eq .Lq1p;ldr-rw 2 15 16 1;ub 6 2 0 15;sb 2 2 16 31;mul 0 0 2;ai 11 0 1024;ci 11 2047;bc hi .Lq1;ar 11 8 6;str-h 0 11 0;mz 17 1 0;l .Lq1p;ai 16 16 1;b .LqU;l .Lqp",
+        _Th13
+    ).
 
 %% Emit one NEON exact s4 4x4 scaled IDCT pass (IJG jidctred) from [sp+256] to [sp+0] (ncol_b=32 for Pass 1, 16 for Pass 2).
 % local
@@ -535,7 +471,7 @@ xa_r5a_idct4_pass_onto(Acc, Pfx, NcolB, Bias, Shift) ->
         _Th2 = xa_sba_s("mz 6 0 0", _Th1),
         _Th3 = al_cons([lbl, Lhead], _Th2),
         _Th4 = xa_sba_s(
-            "ai 7 31 256;ar 7 7 6;ldr-q 0 7 0;ldr-q 1 7 32;ldr-q 2 7 64;ldr-q 3 7 96;ldr-q 5 7 160;ldr-q 6 7 192;ldr-q 7 7 224",
+            "ai 7 31 256;ar 7 7 6;lq 0 7 0;lq 1 7 32;lq 2 7 64;lq 3 7 96;lq 5 7 160;lq 6 7 192;lq 7 7 224",
             _Th3
         ),
         _Th5 = xa_r5a_dup_s4(28, 16384, _Th4),
@@ -553,18 +489,18 @@ xa_r5a_idct4_pass_onto(Acc, Pfx, NcolB, Bias, Shift) ->
             false -> al_cons([movz, 14, (Bias bsr 16), 1], A2)
         end,
         _Th1_1 = B0,
-        xa_sba_s("r2 1308888064 28 14;a 20 20 28;a 22 22 28", _Th1_1)
+        xa_sba_s("q9 28 14;a 20 20 28;a 22 22 28", _Th1_1)
     end,
     _Th1_2 = A3,
     _Th2_1 = xa_sba_s("ai 7 31 0;ar 7 7 6;a 0 20 25", _Th1_2),
     _Th3_1 = al_cons(xa_r4a_r2(SshrBase, 0, 0), _Th2_1),
-    _Th4_1 = xa_sba_s("str-q 0 7 0;a 0 22 24", _Th3_1),
+    _Th4_1 = xa_sba_s("sq 0 7 0;a 0 22 24", _Th3_1),
     _Th5_1 = al_cons(xa_r4a_r2(SshrBase, 0, 0), _Th4_1),
-    _Th6_1 = xa_sba_s("str-q 0 7 32;s 0 22 24", _Th5_1),
+    _Th6_1 = xa_sba_s("sq 0 7 32;s 0 22 24", _Th5_1),
     _Th7_1 = al_cons(xa_r4a_r2(SshrBase, 0, 0), _Th6_1),
-    _Th8_1 = xa_sba_s("str-q 0 7 64;s 0 20 25", _Th7_1),
+    _Th8_1 = xa_sba_s("sq 0 7 64;s 0 20 25", _Th7_1),
     _Th9_1 = al_cons(xa_r4a_r2(SshrBase, 0, 0), _Th8_1),
-    _Th10 = xa_sba_s("str-q 0 7 96;ai 6 6 16", _Th9_1),
+    _Th10 = xa_sba_s("sq 0 7 96;ai 6 6 16", _Th9_1),
     _Th11 = al_cons(['cmp-i', 6, NcolB], _Th10),
     al_cons([bcond, "lo", Lhead], _Th11).
 
@@ -577,10 +513,7 @@ xa_r5a_idct2_pass_onto(Acc, Pfx, NcolB, Bias, Shift) ->
         _Th1 = Acc,
         _Th2 = xa_sba_s("mz 6 0 0", _Th1),
         _Th3 = al_cons([lbl, Lhead], _Th2),
-        _Th4 = xa_sba_s(
-            "ai 7 31 256;ar 7 7 6;ldr-q 0 7 0;ldr-q 1 7 32;ldr-q 3 7 96;ldr-q 5 7 160;ldr-q 7 7 224",
-            _Th3
-        ),
+        _Th4 = xa_sba_s("ai 7 31 256;ar 7 7 6;lq 0 7 0;lq 1 7 32;lq 3 7 96;lq 5 7 160;lq 7 7 224", _Th3),
         _Th5 = xa_r5a_dup_s4(28, 32768, _Th4),
         xa_sba_s("m 20 0 28", _Th5)
     end,
@@ -591,14 +524,14 @@ xa_r5a_idct2_pass_onto(Acc, Pfx, NcolB, Bias, Shift) ->
             false -> al_cons([movz, 14, (Bias bsr 16), 1], A1)
         end,
         _Th1_1 = B0,
-        xa_sba_s("r2 1308888064 28 14;a 20 20 28", _Th1_1)
+        xa_sba_s("q9 28 14;a 20 20 28", _Th1_1)
     end,
     _Th1_2 = A2,
     _Th2_1 = xa_sba_s("ai 7 31 0;ar 7 7 6;a 0 20 24", _Th1_2),
     _Th3_1 = al_cons(xa_r4a_r2(SshrBase, 0, 0), _Th2_1),
-    _Th4_1 = xa_sba_s("str-q 0 7 0;s 0 20 24", _Th3_1),
+    _Th4_1 = xa_sba_s("sq 0 7 0;s 0 20 24", _Th3_1),
     _Th5_1 = al_cons(xa_r4a_r2(SshrBase, 0, 0), _Th4_1),
-    _Th6 = xa_sba_s("str-q 0 7 32;ai 6 6 16", _Th5_1),
+    _Th6 = xa_sba_s("sq 0 7 32;ai 6 6 16", _Th5_1),
     _Th7 = al_cons(['cmp-i', 6, NcolB], _Th6),
     al_cons([bcond, "lo", Lhead], _Th7).
 
@@ -614,11 +547,11 @@ xa_r5a_jenc_put64(Pfx, Acc) ->
     _Th1 = Acc,
     _Th2 = xa_sba_s("ar 2 25 1;ci 2 64", _Th1),
     _Th3 = al_cons([bcond, "hs", Lfl], _Th2),
-    _Th4 = xa_sba_s("lslv 24 24 1;orr-r 24 24 0;mr 25 2", _Th3),
+    _Th4 = xa_sba_s("lv 24 24 1;or 24 24 0;mr 25 2", _Th3),
     _Th5 = al_cons([b, Lnf], _Th4),
     _Th6 = al_cons([lbl, Lfl], _Th5),
     _Th7 = xa_sba_s(
-        "si 2 2 64;mz 6 64 0;sr 6 6 25;lslv 24 24 6;lsrv 6 0 2;orr-r 24 24 6;ru 3670019840;mz 6 65535 0;movk 6 65535 1;movk 6 65535 2;movk 6 65535 3;eor-r 6 0 6;mz 7 257 0;movk 7 257 1;movk 7 257 2;movk 7 257 3;sr 6 6 7;and-r 6 6 0;mz 7 32896 0;movk 7 32896 1;movk 7 32896 2;movk 7 32896 3;and-r 6 6 7",
+        "si 2 2 64;mz 6 64 0;sr 6 6 25;lv 24 24 6;lsrv 6 0 2;or 24 24 6;ru 3670019840;mz 6 65535 0;movk 6 65535 1;movk 6 65535 2;movk 6 65535 3;eor-r 6 0 6;mz 7 257 0;movk 7 257 1;movk 7 257 2;movk 7 257 3;sr 6 6 7;and-r 6 6 0;mz 7 32896 0;movk 7 32896 1;movk 7 32896 2;movk 7 32896 3;and-r 6 6 7",
         _Th6
     ),
     _Th8 = al_cons([cbnz, 6, Lsl], _Th7),
@@ -636,7 +569,7 @@ xa_r5a_jenc_put64(Pfx, Acc) ->
     _Th20 = al_cons([lbl, Lff], _Th19),
     _Th21 = xa_sba_s("mr 25 2", _Th20),
     _Th22 = al_cons([cbz, 2, (Pfx ++ "_zr")], _Th21),
-    _Th23 = xa_sba_s("mz 6 64 0;sr 6 6 2;lslv 24 15 6;lsrv 24 24 6", _Th22),
+    _Th23 = xa_sba_s("mz 6 64 0;sr 6 6 2;lv 24 15 6;lsrv 24 24 6", _Th22),
     _Th24 = al_cons([b, Lnf], _Th23),
     _Th25 = al_cons([lbl, (Pfx ++ "_zr")], _Th24),
     _Th26 = xa_sba_s("mz 24 0 0", _Th25),
@@ -649,45 +582,41 @@ xa_r5a_jenc_huff(Acc) ->
     A0 = begin
         _Th1 = Acc,
         xa_sba_s(
-            "mz 0 0 0;ub 11 27 0 0;cbz 11 .Lr5a_je_dcz;ldr-h 0 31 512;sb 0 0 0 15;l .Lr5a_je_dcz;lx 7 31 1064;ai 11 31 1072;al 11 11 7 3;lx 2 11 0;sx 0 11 0;sr 0 0 2;ai 6 0 1023;ci 6 2046;bc hi .Lr5a_je_dbig;add-i12 11 21 1;ai 11 11 2052;ldr-rw 2 11 6 1;ub 1 2 16 31;ub 2 2 0 15;b .Lr5a_je_dem;l .Lr5a_je_dbig;ai 6 0 2047;ci 6 4094;bc hi .Lr5a_je_err;mz 1 11 0;sb 6 0 63 63;ar 2 0 6;ub 2 2 0 10;l .Lr5a_je_dem;mz 11 0 0;cbz 7 .Lr5a_je_db0;mz 11 16 0;l .Lr5a_je_db0;ar 11 11 1;ai 6 21 1792;al 6 6 11 3;lw 0 6 0;lw 1 6 4;orr-r 0 0 2;mr 15 0",
+            "mz 0 0 0;ub 11 27 0 0;cz 11 .Lq1q;ldr-h 0 31 512;sb 0 0 0 15;l .Lq1q;lx 7 31 1064;ai 11 31 1072;al 11 11 7 3;lx 2 11 0;sx 0 11 0;sr 0 0 2;ai 6 0 1023;ci 6 2046;bc hi .Lq1r;add-i12 11 21 1;ai 11 11 2052;ldr-rw 2 11 6 1;ub 1 2 16 31;ub 2 2 0 15;b .Lq1s;l .Lq1r;ai 6 0 2047;ci 6 4094;bc hi .Lqn;mz 1 11 0;sb 6 0 63 63;ar 2 0 6;ub 2 2 0 10;l .Lq1s;mz 11 0 0;cz 7 .Lq1t;mz 11 16 0;l .Lq1t;ar 11 11 1;ai 6 21 1792;al 6 6 11 3;lw 0 6 0;lw 1 6 4;or 0 0 2;mr 15 0",
             _Th1
         )
     end,
-    A1 = xa_r5a_jenc_put64(".Lr5a_jedc", A0),
+    A1 = xa_r5a_jenc_put64(".Lq5x", A0),
     A2 = begin
         _Th1_1 = A1,
         xa_sba_s(
-            "lx 7 31 1064;add-i12 10 21 3;ai 10 10 2048;cbz 7 .Lr5a_je_ab0;ai 10 10 2048;l .Lr5a_je_ab0;add-i12 12 21 2;ai 12 12 2048;ub 27 27 1 63;mz 13 0 0;cbz 27 .Lr5a_je_aend;l .Lr5a_je_alp;ru 3670016872;ru 3670020360;si 11 27 1;and-r 27 27 11;sr 9 8 13;ai 13 8 1;ai 11 31 514;al 11 11 8 1;ldr-h 14 11 0;sb 14 14 0 15;l .Lr5a_je_zrl;ci 9 16;bc lo .Lr5a_je_asym;si 9 9 16;lw 0 10 1920;lw 1 10 1924;mr 15 0",
+            "lx 7 31 1064;add-i12 10 21 3;ai 10 10 2048;cz 7 .Lq1u;ai 10 10 2048;l .Lq1u;add-i12 12 21 2;ai 12 12 2048;ub 27 27 1 63;mz 13 0 0;cz 27 .Lq1v;l .Lq1w;ru 3670016872;ru 3670020360;si 11 27 1;and-r 27 27 11;sr 9 8 13;ai 13 8 1;ai 11 31 514;al 11 11 8 1;ldr-h 14 11 0;sb 14 14 0 15;l .Lq1x;ci 9 16;bc lo .Lq1y;si 9 9 16;lw 0 10 1920;lw 1 10 1924;mr 15 0",
             _Th1_1
         )
     end,
-    A3 = xa_r5a_jenc_put64(".Lr5a_jezr", A2),
+    A3 = xa_r5a_jenc_put64(".Lq5y", A2),
     A4 = begin
         _Th1_2 = A3,
         xa_sba_s(
-            "b .Lr5a_je_zrl;l .Lr5a_je_asym;ai 6 14 1023;ci 6 2046;bc hi .Lr5a_je_err;al 11 12 14 2;lw 2 11 0;ub 1 2 16 31;ub 2 2 0 15;orr-r-lsl 11 1 9 4;al 11 10 11 3;lw 0 11 0;lw 1 11 4;orr-r 0 0 2;mr 15 0",
+            "b .Lq1x;l .Lq1y;ai 6 14 1023;ci 6 2046;bc hi .Lqn;al 11 12 14 2;lw 2 11 0;ub 1 2 16 31;ub 2 2 0 15;orr-r-lsl 11 1 9 4;al 11 10 11 3;lw 0 11 0;lw 1 11 4;or 0 0 2;mr 15 0",
             _Th1_2
         )
     end,
-    A5 = xa_r5a_jenc_put64(".Lr5a_jeac", A4),
+    A5 = xa_r5a_jenc_put64(".Lq5z", A4),
     A6 = begin
         _Th1_3 = A5,
-        xa_sba_s(
-            "cbnz 27 .Lr5a_je_alp;l .Lr5a_je_aend;ci 13 63;bc ge .Lr5a_je_bdn;lw 0 10 0;lw 1 10 4;mr 15 0",
-            _Th1_3
-        )
+        xa_sba_s("nz 27 .Lq1w;l .Lq1v;ci 13 63;bc ge .Lqq;lw 0 10 0;lw 1 10 4;mr 15 0", _Th1_3)
     end,
-    xa_r5a_jenc_put64(".Lr5a_jeeb", A6).
+    xa_r5a_jenc_put64(".Lq5A", A6).
 
 %% Emit the AArch64 JPEG encoder epilogue: MCU loop advance, fast-mode bit-buffer drain, state storeback, and restore.
 % local
 xa_r5a_jenc_row_epilogue(Acc) ->
     _Th1 = Acc,
-    _Th2 = xa_sba_s(
-        "l .Lr5a_je_bdn;lx 5 31 1024;cbz 5 .Lr5a_jem_nx;ci 5 4;bc eq .Lr5a_jem_nx;mz 0 3 0;ci 5 12;bc eq .Lr5a_jeb_c;ci 5 13;bc eq .Lr5a_jeb_c;mz 0 6 0;l .Lr5a_jeb_c;lx 7 31 1056;ai 7 7 1;sx 7 31 1056;cr 7 0;bc lo .Lr5a_jeb_lp;l .Lr5a_jem_nx;ai 26 26 1;b .Lr5a_jem_lp;l .Lr5a_je_err;mz 0 2 0;sw 0 19 24;l .Lr5a_je_dn;lx 0 31 1048;cbnz 0 .Lr5a_je_st2;l .Lr5a_je_dr;ci 25 8;bc lo .Lr5a_je_st;si 25 25 8;lsrv 0 24 25;ub 0 0 0 7;str-b 0 22 0;ai 22 22 1;ci 0 255;bc ne .Lr5a_je_dr;str-b 31 22 0;ai 22 22 1;b .Lr5a_je_dr;l .Lr5a_je_st;mz 0 1 0;lslv 0 0 25;si 0 0 1;and-r 24 24 0;l .Lr5a_je_st2;sr 22 22 19;sw 22 19 0;stur-x 24 19 12;sw 25 19 20;lx 0 31 1072;ai 0 0 2048;sw 0 19 28;lx 0 31 1080;ai 0 0 2048;sw 0 19 32;lx 0 31 1088;ai 0 0 2048;sw 0 19 36;sw 26 19 56;lx 19 31 1120;lx 20 31 1128;lx 21 31 1136;lx 22 31 1144;lx 23 31 1152;lx 24 31 1160;lx 25 31 1168;lx 26 31 1176;lx 27 31 1184;ai 31 31 1216;mz 0 1 0",
+    xa_sba_s(
+        "l .Lqq;lx 5 31 1024;cz 5 .LqW;ci 5 4;bc eq .LqW;mz 0 3 0;ci 5 12;bc eq .LqX;ci 5 13;bc eq .LqX;mz 0 6 0;l .LqX;lx 7 31 1056;ai 7 7 1;sx 7 31 1056;cr 7 0;bc lo .Lq1z;l .LqW;ai 26 26 1;b .Lq1A;l .Lqn;mz 0 2 0;sw 0 19 24;l .LqY;lx 0 31 1048;nz 0 .Lq1B;l .LqZ;ci 25 8;bc lo .Lq1C;si 25 25 8;lsrv 0 24 25;ub 0 0 0 7;str-b 0 22 0;ai 22 22 1;ci 0 255;bc ne .LqZ;str-b 31 22 0;ai 22 22 1;b .LqZ;l .Lq1C;mz 0 1 0;lv 0 0 25;si 0 0 1;and-r 24 24 0;l .Lq1B;sr 22 22 19;sw 22 19 0;stur-x 24 19 12;sw 25 19 20;lx 0 31 1072;ai 0 0 2048;sw 0 19 28;lx 0 31 1080;ai 0 0 2048;sw 0 19 32;lx 0 31 1088;ai 0 0 2048;sw 0 19 36;sw 26 19 56;lx 19 31 1120;lx 20 31 1128;lx 21 31 1136;lx 22 31 1144;lx 23 31 1152;lx 24 31 1160;lx 25 31 1168;lx 26 31 1176;lx 27 31 1184;ai 31 31 1216;mz 0 1 0;b .Lq00",
         _Th1
-    ),
-    xa_sba_s("b .Lr5a_je_r", _Th2).
+    ).
 
 %% NEON Up (16B/iter), bpp=1 tight loops, bpp in {2,3,4} Sub/Avg/FirstAvg/Paeth, plus flt 7/8/10/12/13/15 ARM64 kernels!
 % local
@@ -695,28 +624,28 @@ xa_r5a_png_unfilter_ir(Lbl) ->
     lists:reverse(begin
     _Th1 = [[lbl, Lbl]],
     _Th2 = xa_sba_s(
-        "ub 15 0 12 63;ub 5 0 4 7;ub 0 0 0 3;ci 0 2;bc eq .Lr5p_up;ci 5 1;bc eq .Lr5p_b1;ci 4 4;bc lo .Lr5p_zero;ci 5 2;bc eq .Lr5p_ok;ci 5 3;bc eq .Lr5p_ok;ci 5 4;bc ne .Lr5p_zero;l .Lr5p_ok;ci 0 4;bc eq .Lr5p_paeth;ci 0 1;bc eq .Lr5p_sub;ci 0 6;bc eq .Lr5p_sub;ci 0 3;bc eq .Lr5p_avg;ci 0 5;bc eq .Lr5p_favg;b .Lr5p_zero;l .Lr5p_up;ci 4 16;bc lo .Lr5p_zero;ub 6 4 4 63;ub 6 6 60 59;mr 0 6;l .Lr5p_uplp;r2 1019282432 0 2;r2 1019282432 1 3;v-add b16 0 0 1;r2 1015088128 0 1;si 6 6 16;cbnz 6 .Lr5p_uplp;b .Lr5p_ret;l .Lr5p_sub;v-movi0 0;mz 6 0 0;l .Lr5p_sublp;r2 3175088128 1 2;v-add b16 0 0 1;v-umov-s 12 0 0",
+        "ub 15 0 12 63;ub 5 0 4 7;ub 0 0 0 3;ci 0 2;bc eq .Lq1D;ci 5 1;bc eq .Lq0m;ci 4 4;bc lo .Lqc;ci 5 2;bc eq .Lq01;ci 5 3;bc eq .Lq01;ci 5 4;bc ne .Lqc;l .Lq01;ci 0 4;bc eq .Lq1E;ci 0 1;bc eq .Lq02;ci 0 6;bc eq .Lq02;ci 0 3;bc eq .Lq1F;ci 0 5;bc eq .Lq1G;b .Lqc;l .Lq1D;ci 4 16;bc lo .Lqc;ub 6 4 4 63;ub 6 6 60 59;mr 0 6;l .Lq1H;q7 0 2;q7 1 3;v-add b16 0 0 1;qa 0 1;si 6 6 16;nz 6 .Lq1H;b .Lq4;l .Lq02;v-movi0 0;mz 6 0 0;l .Lq1I;q0 1 2;v-add b16 0 0 1;v-umov-s 12 0 0",
         _Th1
     ),
-    _Th3 = xa_r5a_png_st_px(".Lr5p_sub4", ".Lr5p_subn", ".Lr5p_sublp", _Th2),
+    _Th3 = xa_r5a_png_st_px(".Lq5B", ".Lq5C", ".Lq1I", _Th2),
     _Th4 = xa_sba_s(
-        "mr 0 6;b .Lr5p_ret;l .Lr5p_avg;v-movi0 0;mz 6 0 0;l .Lr5p_avglp;r2 3175088128 1 2;r2 3175088128 2 3;r3 1847591936 0 0 2;v-add b16 0 0 1;v-umov-s 12 0 0",
+        "mr 0 6;b .Lq4;l .Lq1F;v-movi0 0;mz 6 0 0;l .Lq1J;q0 1 2;q0 2 3;p2 0 0 2;v-add b16 0 0 1;v-umov-s 12 0 0",
         _Th3
     ),
-    _Th5 = xa_r5a_png_st_px(".Lr5p_avg4", ".Lr5p_avgn", ".Lr5p_avglp", _Th4),
+    _Th5 = xa_r5a_png_st_px(".Lq5D", ".Lq5E", ".Lq1J", _Th4),
     _Th6 = xa_sba_s(
-        "mr 0 6;b .Lr5p_ret;l .Lr5p_favg;v-movi0 0;v-movi0 2;mz 6 0 0;l .Lr5p_favglp;r2 3175088128 1 2;r3 1847591936 0 0 2;v-add b16 0 0 1;v-umov-s 12 0 0",
+        "mr 0 6;b .Lq4;l .Lq1G;v-movi0 0;v-movi0 2;mz 6 0 0;l .Lq1K;q0 1 2;p2 0 0 2;v-add b16 0 0 1;v-umov-s 12 0 0",
         _Th5
     ),
-    _Th7 = xa_r5a_png_st_px(".Lr5p_favg4", ".Lr5p_favgn", ".Lr5p_favglp", _Th6),
+    _Th7 = xa_r5a_png_st_px(".Lq5F", ".Lq5G", ".Lq1K", _Th6),
     _Th8 = xa_sba_s(
-        "mr 0 6;b .Lr5p_ret;l .Lr5p_paeth;v-movi0 0;v-movi0 1;mz 6 0 0;l .Lr5p_plp;r2 3175088128 2 2;r2 3175088128 3 3;r2 789095424 16 2;r2 789095424 17 3;v-sub h8 4 17 1;v-sub h8 5 0 1;v-add h8 6 4 5;r2 1314961408 4 4;r2 1314961408 5 5;r2 1314961408 6 6;v-smin h8 7 4 5;v-smin h8 7 7 6;v-cmeq h8 18 4 7;v-cmeq h8 19 5 7;v-bsl b16 19 17 1;v-bsl b16 18 0 19;v-add h8 18 16 18;r2 237053952 20 18;r2 789095424 0 20;v-mov 1 17;v-umov-s 12 20 0",
+        "mr 0 6;b .Lq4;l .Lq1E;v-movi0 0;v-movi0 1;mz 6 0 0;l .Lq1L;q0 2 2;q0 3 3;q1 16 2;q1 17 3;v-sub h8 4 17 1;v-sub h8 5 0 1;v-add h8 6 4 5;r2 1314961408 4 4;r2 1314961408 5 5;r2 1314961408 6 6;v-smin h8 7 4 5;v-smin h8 7 7 6;v-cmeq h8 18 4 7;v-cmeq h8 19 5 7;v-bsl b16 19 17 1;v-bsl b16 18 0 19;v-add h8 18 16 18;r2 237053952 20 18;q1 0 20;v-mov 1 17;v-umov-s 12 20 0",
         _Th7
     ),
-    _Th9 = xa_r5a_png_st_px(".Lr5p_p4", ".Lr5p_pn", ".Lr5p_plp", _Th8),
-    _Th10 = xa_sba_s("mr 0 6;b .Lr5p_ret", _Th9),
+    _Th9 = xa_r5a_png_st_px(".Lq5H", ".Lq5I", ".Lq1L", _Th8),
+    _Th10 = xa_sba_s("mr 0 6;b .Lq4", _Th9),
     _Th11 = xa_r5a_png_bpp1_onto(_Th10),
-    xa_sba_s("l .Lr5p_zero;mz 0 0 0;l .Lr5p_ret;sx 31 28 224;ret", _Th11)
+    xa_sba_s("l .Lqc;mz 0 0 0;l .Lq4;sx 31 28 224;ret", _Th11)
 end).
 
 %% Split per-codec AArch64 NEON R5 leaves so single-codec mobile `.so`/`.dylib` builds only link their own NEON kernels.
@@ -725,11 +654,11 @@ xa_r5a_media_ext_ir(Lbl) ->
     lists:reverse(begin
     _Th1 = [[lbl, Lbl]],
     _Th2 = xa_sba_s(
-        "ub 15 0 12 63;ub 5 0 4 7;ub 0 0 0 3;ci 0 12;bc eq .Lr5a_i32u8;ci 0 7;bc eq .Lr5a_pal8_rgb;ci 0 8;bc eq .Lr5a_pal8_rgba;b .Lr5a_ext_z",
+        "ub 15 0 12 63;ub 5 0 4 7;ub 0 0 0 3;ci 0 12;bc eq .Lq0H;ci 0 7;bc eq .Lq0y;ci 0 8;bc eq .Lq0E;b .Lq1M",
         _Th1
     ),
     _Th3 = xa_r5a_png_ext_onto(_Th2),
-    xa_sba_s("l .Lr5a_ext_z;mz 0 0 0;l .Lr5a_ext_r;sx 31 28 224;ret", _Th3)
+    xa_sba_s("l .Lq1M;mz 0 0 0;l .Lqk;sx 31 28 224;ret", _Th3)
 end).
 
 % local
@@ -738,20 +667,16 @@ xa_r5a_inflate_ir(Lbl) ->
     _Th1 = [[lbl, Lbl]],
     _Th2 = xa_sba_s("ub 15 0 12 63;ub 5 0 4 7;ub 0 0 0 3", _Th1),
     _Th3 = xa_r5a_inflate_onto(_Th2),
-    xa_sba_s("l .Lr5a_inf_r;sx 31 28 224;ret", _Th3)
+    xa_sba_s("l .Lq10;sx 31 28 224;ret", _Th3)
 end).
 
 %% Emit NEON VP8L remaining serial modes 5, 6, 10 (uhadd) and 12, 13 (uxtl + sqxtun exact clamp).
 % local
 xa_r5a_vp8l_ext_onto(Acc) ->
     _Th1 = Acc,
-    _Th2 = xa_sba_s(
-        "l .Lr5v_m5;mr 0 3;si 8 1 4;r2 3175088128 0 8;l .Lr5v_m5lp;ai 8 2 8;r2 3175088128 1 8;ai 8 2 4;r2 3175088128 2 8;r2 3175088128 3 1;r3 1847591936 0 0 1;r3 1847591936 0 0 2;v-add b16 0 0 3;r2 3170893824 0 1;ai 1 1 4;ai 2 2 4;si 3 3 1;cbnz 3 .Lr5v_m5lp;b .Lr5v_ret;l .Lr5v_m6;mr 0 3;si 8 1 4;r2 3175088128 0 8;l .Lr5v_m6lp;r2 3175088128 1 2;r2 3175088128 3 1;r3 1847591936 0 0 1;v-add b16 0 0 3;r2 3170893824 0 1;ai 1 1 4;ai 2 2 4;si 3 3 1;cbnz 3 .Lr5v_m6lp;b .Lr5v_ret;l .Lr5v_m10;mr 0 3;si 8 1 4;r2 3175088128 0 8;l .Lr5v_m10lp;r2 3175088128 1 2;ai 8 2 4;r2 3175088128 2 8;ai 8 2 8;r2 3175088128 4 8;r2 3175088128 3 1;r3 1847591936 0 0 1;r3 1847591936 2 2 4;r3 1847591936 0 0 2;v-add b16 0 0 3;r2 3170893824 0 1;ai 1 1 4;ai 2 2 4;si 3 3 1;cbnz 3 .Lr5v_m10lp;b .Lr5v_ret;l .Lr5v_m12;mr 0 3;si 8 1 4;r2 3175088128 0 8;l .Lr5v_m12lp;r2 3175088128 1 2;ai 8 2 4;r2 3175088128 2 8;r2 3175088128 3 1",
-        _Th1
-    ),
     xa_sba_s(
-        "r2 789095424 0 0;r2 789095424 1 1;r2 789095424 2 2;v-add h8 0 0 2;v-sub h8 0 0 1;r2 773924864 0 0;v-add b16 0 0 3;r2 3170893824 0 1;ai 1 1 4;ai 2 2 4;si 3 3 1;cbnz 3 .Lr5v_m12lp;b .Lr5v_ret;l .Lr5v_m13;mr 0 3;si 8 1 4;r2 3175088128 0 8;l .Lr5v_m13lp;r2 3175088128 1 2;ai 8 2 4;r2 3175088128 2 8;r2 3175088128 3 1;r3 1847591936 0 0 2;r2 789095424 0 0;r2 789095424 1 1;v-sub h8 4 0 1;v-ushr h8 5 4 15;v-add h8 4 4 5;v-sshr h8 4 4 1;v-add h8 0 0 4;r2 773924864 0 0;v-add b16 0 0 3;r2 3170893824 0 1;ai 1 1 4;ai 2 2 4;si 3 3 1;cbnz 3 .Lr5v_m13lp;b .Lr5v_ret",
-        _Th2
+        "l .Lq1N;mr 0 3;si 8 1 4;q0 0 8;l .Lq1O;ai 8 2 8;q0 1 8;ai 8 2 4;q0 2 8;q0 3 1;p2 0 0 1;p2 0 0 2;v-add b16 0 0 3;qd 0 1;ai 1 1 4;ai 2 2 4;si 3 3 1;nz 3 .Lq1O;b .Lq3;l .Lq1P;mr 0 3;si 8 1 4;q0 0 8;l .Lq1Q;q0 1 2;q0 3 1;p2 0 0 1;v-add b16 0 0 3;qd 0 1;ai 1 1 4;ai 2 2 4;si 3 3 1;nz 3 .Lq1Q;b .Lq3;l .Lq1R;mr 0 3;si 8 1 4;q0 0 8;l .Lq1S;q0 1 2;ai 8 2 4;q0 2 8;ai 8 2 8;q0 4 8;q0 3 1;p2 0 0 1;p2 2 2 4;p2 0 0 2;v-add b16 0 0 3;qd 0 1;ai 1 1 4;ai 2 2 4;si 3 3 1;nz 3 .Lq1S;b .Lq3;l .Lq1T;mr 0 3;si 8 1 4;q0 0 8;l .Lq1U;q0 1 2;ai 8 2 4;q0 2 8;q0 3 1;q1 0 0;q1 1 1;q1 2 2;v-add h8 0 0 2;v-sub h8 0 0 1;q2 0 0;v-add b16 0 0 3;qd 0 1;ai 1 1 4;ai 2 2 4;si 3 3 1;nz 3 .Lq1U;b .Lq3;l .Lq1V;mr 0 3;si 8 1 4;q0 0 8;l .Lq1W;q0 1 2;ai 8 2 4;q0 2 8;q0 3 1;p2 0 0 2;q1 0 0;q1 1 1;v-sub h8 4 0 1;v-ushr h8 5 4 15;v-add h8 4 4 5;v-sshr h8 4 4 1;v-add h8 0 0 4;q2 0 0;v-add b16 0 0 3;qd 0 1;ai 1 1 4;ai 2 2 4;si 3 3 1;nz 3 .Lq1W;b .Lq3",
+        _Th1
     ).
 
 %% Emit `rt_r5_vp8l_xform_hw(x0=opm, x1=dp, x2=pp, x3=px) -> x0=done`.
@@ -765,19 +690,11 @@ xa_r5a_vp8l_xform_ir(Lbl) ->
     lists:reverse(begin
     _Th1_1 = A0,
     _Th2 = xa_sba_s(
-        "ub 0 0 0 7;ci 0 0;bc eq .Lr5v_g;ci 0 14;bc eq .Lr5v_cc;ci 0 11;bc eq .Lr5v_m11;ci 0 1;bc eq .Lr5v_m1;ci 0 7;bc eq .Lr5v_m7;ci 0 5;bc eq .Lr5v_m5;ci 0 6;bc eq .Lr5v_m6;ci 0 10;bc eq .Lr5v_m10;ci 0 12;bc eq .Lr5v_m12;ci 0 13;bc eq .Lr5v_m13;ci 0 2;bc eq .Lr5v_m2;ci 0 3;bc eq .Lr5v_m3;ci 0 4;bc eq .Lr5v_vec;ci 0 8;bc eq .Lr5v_avg;ci 0 9;bc eq .Lr5v_m9;b .Lr5v_zero;l .Lr5v_m2;ai 2 2 4;b .Lr5v_vec;l .Lr5v_m3;ai 2 2 8;b .Lr5v_vec;l .Lr5v_m9;ai 2 2 4;b .Lr5v_avg;l .Lr5v_g;ci 3 4;bc lo .Lr5v_zero;mz 5 65281 0;movk 5 65281 1;movk 5 65285 2;movk 5 65285 3;mz 6 65289 0;movk 6 65289 1;movk 6 65293 2;movk 6 65293 3;sx 5 31 0;sx 6 31 8;ldr-q 2 31 0;ub 7 3 2 63;ub 7 7 62 61;mr 0 7;l .Lr5v_glp;ldr-q 0 1 0;r3 1308622848 1 0 2;v-add b16 0 0 1;r2 1015088128 0 1;si 7 7 4;cbnz 7 .Lr5v_glp;b .Lr5v_ret;l .Lr5v_cc;ci 3 4;bc lo .Lr5v_zero;lb 5 2 0;sb 5 5 0 7;ub 5 5 0 15;r2 1308888064 3 5;lb 5 2 1;sb 5 5 0 7",
+        "ub 0 0 0 7;ci 0 0;bc eq .Lq1X;ci 0 14;bc eq .Lq1Y;ci 0 11;bc eq .Lq1Z;ci 0 1;bc eq .Lq20;ci 0 7;bc eq .Lq21;ci 0 5;bc eq .Lq1N;ci 0 6;bc eq .Lq1P;ci 0 10;bc eq .Lq1R;ci 0 12;bc eq .Lq1T;ci 0 13;bc eq .Lq1V;ci 0 2;bc eq .Lq22;ci 0 3;bc eq .Lq23;ci 0 4;bc eq .Lqr;ci 0 8;bc eq .Lq03;ci 0 9;bc eq .Lq24;b .Lqi;l .Lq22;ai 2 2 4;b .Lqr;l .Lq23;ai 2 2 8;b .Lqr;l .Lq24;ai 2 2 4;b .Lq03;l .Lq1X;ci 3 4;bc lo .Lqi;mz 5 65281 0;movk 5 65281 1;movk 5 65285 2;movk 5 65285 3;mz 6 65289 0;movk 6 65289 1;movk 6 65293 2;movk 6 65293 3;sx 5 31 0;sx 6 31 8;lq 2 31 0;ub 7 3 2 63;ub 7 7 62 61;mr 0 7;l .Lq25;lq 0 1 0;r3 1308622848 1 0 2;v-add b16 0 0 1;qa 0 1;si 7 7 4;nz 7 .Lq25;b .Lq3;l .Lq1Y;ci 3 4;bc lo .Lqi;lb 5 2 0;sb 5 5 0 7;ub 5 5 0 15;q9 3 5;lb 5 2 1;sb 5 5 0 7;ub 5 5 0 15;q9 4 5;lb 5 2 2;sb 5 5 0 7;ub 5 5 0 15;q9 5 5;mz 5 255 1;q9 6 5;mz 5 255 0;q9 7 5;ub 7 3 2 63;ub 7 7 62 61;mr 0 7;l .Lq26;lq 0 1 0;r2 1326973952 1 0;p1 2 1 3;r2 1327170560 2 2;r2 1328567296 2 2;r3 1310727168 2 2 6;v-add b16 0 0 2;p1 1 1 4;r2 1327170560 1 1;r2 1326994432 2 0;r2 1326973952 2 2;r2 1865417728 2 2;p1 2 2 5;r2 1327170560 2 2;r3 1314948096 1 1 2;r3 1310727168 1 1 7;v-add b16 0 0 1;qa 0 1;si 7 7 4;nz 7 .Lq26;b .Lq3;l .Lqr;ci 3 4;bc lo .Lqi;ub 7 3 2 63;ub 7 7 62 61;mr 0 7;l .Lq27;lq 0 1 0;q7 1 2;v-add b16 0 0 1;qa 0 1;si 7 7 4;nz 7 .Lq27;b .Lq3;l .Lq03;ci 3 4;bc lo .Lqi;ub 7 3 2 63;ub 7 7 62 61;mr 0 7;l .Lq28;lq 0 1 0;lq 1 2 0;ldur-q 2 2 4;p2 1 1 2;v-add b16 0 0 1;qa 0 1;ai 2 2 16;si 7 7 4;nz 7 .Lq28;b .Lq3;l .Lq1Z;mr 0 3;si 8 1 4;q0 0 8;l .Lq29;q0 1 2;ai 8 2 4;q0 2 8;q0 3 1;p3 4 2 1;r2 774912000 4 4;v-umov-s 9 4 0;p3 5 0 1;r2 774912000 5 5;v-umov-s 10 5 0;cr 9 10;bc lo .Lq2a;v-mov 0 2;l .Lq2a;v-add b16 0 0 3;qd 0 1;ai 1 1 4;ai 2 2 4;si 3 3 1;nz 3 .Lq29;b .Lq3;l .Lq20;mr 0 3;si 8 1 4;q0 0 8;l .Lq2b;q0 1 1;v-add b16 0 0 1;qd 0 1;ai 1 1 4;si 3 3 1;nz 3 .Lq2b;b .Lq3;l .Lq21;mr 0 3;si 8 1 4;q0 0 8;l .Lq2c;ai 8 2 4;q0 1 8;q0 2 1;p2 0 0 1;v-add b16 0 0 2;qd 0 1;ai 1 1 4;ai 2 2 4;si 3 3 1;nz 3 .Lq2c;b .Lq3",
         _Th1_1
     ),
-    _Th3 = xa_sba_s(
-        "ub 5 5 0 15;r2 1308888064 4 5;lb 5 2 2;sb 5 5 0 7;ub 5 5 0 15;r2 1308888064 5 5;mz 5 255 1;r2 1308888064 6 5;mz 5 255 0;r2 1308888064 7 5;ub 7 3 2 63;ub 7 7 62 61;mr 0 7;l .Lr5v_cclp;ldr-q 0 1 0;r2 1326973952 1 0;r3 1314954240 2 1 3;r2 1327170560 2 2;r2 1328567296 2 2;r3 1310727168 2 2 6;v-add b16 0 0 2;r3 1314954240 1 1 4;r2 1327170560 1 1;r2 1326994432 2 0;r2 1326973952 2 2;r2 1865417728 2 2;r3 1314954240 2 2 5;r2 1327170560 2 2;r3 1314948096 1 1 2;r3 1310727168 1 1 7;v-add b16 0 0 1;r2 1015088128 0 1;si 7 7 4;cbnz 7 .Lr5v_cclp;b .Lr5v_ret;l .Lr5v_vec;ci 3 4;bc lo .Lr5v_zero;ub 7 3 2 63;ub 7 7 62 61;mr 0 7;l .Lr5v_veclp;ldr-q 0 1 0;r2 1019282432 1 2;v-add b16 0 0 1;r2 1015088128 0 1;si 7 7 4;cbnz 7 .Lr5v_veclp;b .Lr5v_ret;l .Lr5v_avg;ci 3 4;bc lo .Lr5v_zero;ub 7 3 2 63;ub 7 7 62 61;mr 0 7;l .Lr5v_avglp;ldr-q 0 1 0;ldr-q 1 2 0;ldur-q 2 2 4;r3 1847591936 1 1 2;v-add b16 0 0 1",
-        _Th2
-    ),
-    _Th4 = xa_sba_s(
-        "r2 1015088128 0 1;ai 2 2 16;si 7 7 4;cbnz 7 .Lr5v_avglp;b .Lr5v_ret;l .Lr5v_m11;mr 0 3;si 8 1 4;r2 3175088128 0 8;l .Lr5v_m11lp;r2 3175088128 1 2;ai 8 2 4;r2 3175088128 2 8;r2 3175088128 3 1;r3 1847620608 4 2 1;r2 774912000 4 4;v-umov-s 9 4 0;r3 1847620608 5 0 1;r2 774912000 5 5;v-umov-s 10 5 0;cr 9 10;bc lo .Lr5v_m11l;v-mov 0 2;l .Lr5v_m11l;v-add b16 0 0 3;r2 3170893824 0 1;ai 1 1 4;ai 2 2 4;si 3 3 1;cbnz 3 .Lr5v_m11lp;b .Lr5v_ret;l .Lr5v_m1;mr 0 3;si 8 1 4;r2 3175088128 0 8;l .Lr5v_m1lp;r2 3175088128 1 1;v-add b16 0 0 1;r2 3170893824 0 1;ai 1 1 4;si 3 3 1;cbnz 3 .Lr5v_m1lp;b .Lr5v_ret;l .Lr5v_m7;mr 0 3;si 8 1 4;r2 3175088128 0 8;l .Lr5v_m7lp;ai 8 2 4;r2 3175088128 1 8;r2 3175088128 2 1;r3 1847591936 0 0 1;v-add b16 0 0 2;r2 3170893824 0 1;ai 1 1 4;ai 2 2 4;si 3 3 1;cbnz 3 .Lr5v_m7lp;b .Lr5v_ret",
-        _Th3
-    ),
-    _Th5 = xa_r5a_vp8l_ext_onto(_Th4),
-    xa_sba_s("l .Lr5v_zero;mz 0 0 0;l .Lr5v_ret;ai 31 31 16;sx 31 28 224;ret", _Th5)
+    _Th3 = xa_r5a_vp8l_ext_onto(_Th2),
+    xa_sba_s("l .Lqi;mz 0 0 0;l .Lq3;ai 31 31 16;sx 31 28 224;ret", _Th3)
 end).
 
 %% Emit `rt_r5_idct8x8_hw(x0=dp, x1=stride4, x2=cp, x3=mode) -> x0=1` (or `x0=0` if any |c| > 1023).
@@ -787,23 +704,23 @@ xa_r5a_idct8x8_ir(Lbl) ->
     A0 = begin
         _Th1 = [[lbl, Lbl]],
         xa_sba_s(
-            "si 31 31 512;ai 4 31 256;mr 5 2;mz 6 64 0;mz 8 0 0;l .Lr5i_ld;lx 7 5 0;ai 9 7 1024;orr-r 8 8 9;sw 7 4 0;ai 5 5 8;ai 4 4 4;si 6 6 1;cbnz 6 .Lr5i_ld;ub 8 8 11 63;cbnz 8 .Lr5i_fail",
+            "si 31 31 512;ai 4 31 256;mr 5 2;mz 6 64 0;mz 8 0 0;l .Lq2d;lx 7 5 0;ai 9 7 1024;or 8 8 9;sw 7 4 0;ai 5 5 8;ai 4 4 4;si 6 6 1;nz 6 .Lq2d;ub 8 8 11 63;nz 8 .Lq2e",
             _Th1
         )
     end,
-    A1 = xa_r5a_idct_pass_onto(A0, ".Lr5i_p1", 256, 0, 1024, 11),
+    A1 = xa_r5a_idct_pass_onto(A0, ".Lq5J", 256, 0, 1024, 11),
     A2 = begin
         _Th1_1 = A1,
         xa_sba_s(
-            "mz 6 0 0;l .Lr5i_tr;ub 7 6 3 5;ub 8 6 0 2;ub 9 6 62 61;ai 10 31 0;ar 10 10 9;lw 11 10 0;ub 12 8 61 60;ar 12 12 7;ub 12 12 62 61;ai 10 31 256;ar 10 10 12;sw 11 10 0;ai 6 6 1;ci 6 64;bc lo .Lr5i_tr",
+            "mz 6 0 0;l .Lq2f;ub 7 6 3 5;ub 8 6 0 2;ub 9 6 62 61;ai 10 31 0;ar 10 10 9;lw 11 10 0;ub 12 8 61 60;ar 12 12 7;ub 12 12 62 61;ai 10 31 256;ar 10 10 12;sw 11 10 0;ai 6 6 1;ci 6 64;bc lo .Lq2f",
             _Th1_1
         )
     end,
-    A3 = xa_r5a_idct_pass_onto(A2, ".Lr5i_p2", 256, 0, 131072, 18),
+    A3 = xa_r5a_idct_pass_onto(A2, ".Lq5K", 256, 0, 131072, 18),
     lists:reverse(begin
     _Th1_2 = A3,
     xa_sba_s(
-        "ub 1 1 62 61;mz 6 0 0;l .Lr5i_st;mz 7 0 0;l .Lr5i_stc;ub 8 7 61 60;ar 8 8 6;ub 8 8 62 61;ai 9 31 0;ar 9 9 8;lw 10 9 0;sb 10 10 0 31;ai 10 10 128;ci 10 0;bc ge .Lr5i_hi;mz 10 0 0;l .Lr5i_hi;ci 10 255;bc le .Lr5i_ok;mz 10 255 0;l .Lr5i_ok;ar 11 0 7;str-b 10 11 0;ai 7 7 1;ci 7 8;bc lo .Lr5i_stc;ar 0 0 1;ai 6 6 1;ci 6 8;bc lo .Lr5i_st;mz 0 1 0;b .Lr5i_ret;l .Lr5i_fail;mz 0 0 0;l .Lr5i_ret;ai 31 31 512;sx 31 28 224;ret",
+        "ub 1 1 62 61;mz 6 0 0;l .Lq2g;mz 7 0 0;l .Lq2h;ub 8 7 61 60;ar 8 8 6;ub 8 8 62 61;ai 9 31 0;ar 9 9 8;lw 10 9 0;sb 10 10 0 31;ai 10 10 128;ci 10 0;bc ge .Lq2i;mz 10 0 0;l .Lq2i;ci 10 255;bc le .Lq2j;mz 10 255 0;l .Lq2j;ar 11 0 7;str-b 10 11 0;ai 7 7 1;ci 7 8;bc lo .Lq2h;ar 0 0 1;ai 6 6 1;ci 6 8;bc lo .Lq2g;mz 0 1 0;b .Lq2k;l .Lq2e;mz 0 0 0;l .Lq2k;ai 31 31 512;sx 31 28 224;ret",
         _Th1_2
     )
 end).
@@ -842,7 +759,7 @@ xa_r5a_idct_pass_onto(Acc, Pfx, InOff, OutOff, Bias, Shift) ->
         _Th3 = al_cons([lbl, Lhead], _Th2),
         _Th4 = al_cons(['add-i', 7, 31, InOff], _Th3),
         _Th5 = xa_sba_s(
-            "ar 7 7 6;ldr-q 0 7 0;ldr-q 1 7 32;ldr-q 2 7 64;ldr-q 3 7 96;ldr-q 4 7 128;ldr-q 5 7 160;ldr-q 6 7 192;ldr-q 7 7 224;a 16 0 4;s 17 0 4",
+            "ar 7 7 6;lq 0 7 0;lq 1 7 32;lq 2 7 64;lq 3 7 96;lq 4 7 128;lq 5 7 160;lq 6 7 192;lq 7 7 224;a 16 0 4;s 17 0 4",
             _Th4
         ),
         _Th6 = xa_r5a_dup_s4(28, 8192, _Th5),
@@ -864,27 +781,27 @@ xa_r5a_idct_pass_onto(Acc, Pfx, InOff, OutOff, Bias, Shift) ->
             false -> al_cons([movz, 14, (Bias bsr 16), 1], A4)
         end,
         _Th1_1 = B0,
-        xa_sba_s("r2 1308888064 28 14;a 20 20 28;a 21 21 28;a 22 22 28;a 23 23 28", _Th1_1)
+        xa_sba_s("q9 28 14;a 20 20 28;a 21 21 28;a 22 22 28;a 23 23 28", _Th1_1)
     end,
     _Th1_2 = A5,
     _Th2_1 = al_cons(['add-i', 7, 31, OutOff], _Th1_2),
     _Th3_1 = xa_sba_s("ar 7 7 6;a 0 20 27", _Th2_1),
     _Th4_1 = al_cons(xa_r4a_r2(SshrBase, 0, 0), _Th3_1),
-    _Th5_1 = xa_sba_s("str-q 0 7 0;s 0 20 27", _Th4_1),
+    _Th5_1 = xa_sba_s("sq 0 7 0;s 0 20 27", _Th4_1),
     _Th6_1 = al_cons(xa_r4a_r2(SshrBase, 0, 0), _Th5_1),
-    _Th7_1 = xa_sba_s("str-q 0 7 224;a 0 22 26", _Th6_1),
+    _Th7_1 = xa_sba_s("sq 0 7 224;a 0 22 26", _Th6_1),
     _Th8_1 = al_cons(xa_r4a_r2(SshrBase, 0, 0), _Th7_1),
-    _Th9_1 = xa_sba_s("str-q 0 7 32;s 0 22 26", _Th8_1),
+    _Th9_1 = xa_sba_s("sq 0 7 32;s 0 22 26", _Th8_1),
     _Th10_1 = al_cons(xa_r4a_r2(SshrBase, 0, 0), _Th9_1),
-    _Th11_1 = xa_sba_s("str-q 0 7 192;a 0 23 25", _Th10_1),
+    _Th11_1 = xa_sba_s("sq 0 7 192;a 0 23 25", _Th10_1),
     _Th12_1 = al_cons(xa_r4a_r2(SshrBase, 0, 0), _Th11_1),
-    _Th13 = xa_sba_s("str-q 0 7 64;s 0 23 25", _Th12_1),
+    _Th13 = xa_sba_s("sq 0 7 64;s 0 23 25", _Th12_1),
     _Th14 = al_cons(xa_r4a_r2(SshrBase, 0, 0), _Th13),
-    _Th15 = xa_sba_s("str-q 0 7 160;a 0 21 24", _Th14),
+    _Th15 = xa_sba_s("sq 0 7 160;a 0 21 24", _Th14),
     _Th16 = al_cons(xa_r4a_r2(SshrBase, 0, 0), _Th15),
-    _Th17 = xa_sba_s("str-q 0 7 96;s 0 21 24", _Th16),
+    _Th17 = xa_sba_s("sq 0 7 96;s 0 21 24", _Th16),
     _Th18 = al_cons(xa_r4a_r2(SshrBase, 0, 0), _Th17),
-    _Th19 = xa_sba_s("str-q 0 7 128;ai 6 6 16;ci 6 32", _Th18),
+    _Th19 = xa_sba_s("sq 0 7 128;ai 6 6 16;ci 6 32", _Th18),
     al_cons([bcond, "lo", Lhead], _Th19).
 
 %% Emit one NEON 8-col (2 x 4-col) exact s4 FDCT pass from [sp+in-off] to [sp+out-off] (Pass 1 when p2=nil, Pass 2 when p2=t).
@@ -908,7 +825,7 @@ xa_r5a_fdct_pass_onto(Acc, Pfx, InOff, OutOff, P2) ->
         _Th3 = al_cons([lbl, Lhead], _Th2),
         _Th4 = al_cons(['add-i', 7, 31, InOff], _Th3),
         _Th5 = xa_sba_s(
-            "ar 7 7 6;ldr-q 0 7 0;ldr-q 1 7 32;ldr-q 2 7 64;ldr-q 3 7 96;ldr-q 4 7 128;ldr-q 5 7 160;ldr-q 6 7 192;ldr-q 7 7 224;a 16 0 7;s 20 0 7;a 17 1 6;s 21 1 6;a 18 2 5;s 22 2 5;a 19 3 4;s 23 3 4;a 0 16 19;s 1 16 19;a 2 17 18;s 3 17 18",
+            "ar 7 7 6;lq 0 7 0;lq 1 7 32;lq 2 7 64;lq 3 7 96;lq 4 7 128;lq 5 7 160;lq 6 7 192;lq 7 7 224;a 16 0 7;s 20 0 7;a 17 1 6;s 21 1 6;a 18 2 5;s 22 2 5;a 19 3 4;s 23 3 4;a 0 16 19;s 1 16 19;a 2 17 18;s 3 17 18",
             _Th4
         ),
         _Th6 = al_cons(['add-i', 7, 31, OutOff], _Th5),
@@ -928,7 +845,7 @@ xa_r5a_fdct_pass_onto(Acc, Pfx, InOff, OutOff, P2) ->
     end,
     A2 = begin
         _Th1_3 = A1,
-        _Th2_3 = xa_sba_s("str-q 4 7 0;str-q 5 7 128", _Th1_3),
+        _Th2_3 = xa_sba_s("sq 4 7 0;sq 5 7 128", _Th1_3),
         _Th3_2 = xa_r5a_dup_s4(28, 4433, _Th2_3),
         _Th4_2 = xa_sba_s("m 4 3 28;m 5 1 28", _Th3_2),
         _Th5_1 = xa_r5a_dup_s4(28, 10703, _Th4_2),
@@ -939,7 +856,7 @@ xa_r5a_fdct_pass_onto(Acc, Pfx, InOff, OutOff, P2) ->
         _Th10 = xa_sba_s("a 4 4 28;a 5 5 28", _Th9),
         _Th11 = al_cons(xa_r4a_r2(SshrAc, 4, 4), _Th10),
         _Th12 = al_cons(xa_r4a_r2(SshrAc, 5, 5), _Th11),
-        xa_sba_s("str-q 4 7 64;str-q 5 7 192", _Th12)
+        xa_sba_s("sq 4 7 64;sq 5 7 192", _Th12)
     end,
     A3 = xa_r5a_s4_dot4(A2, 24, 23, -11363, 22, 9633, 21, -6436, 20, 2260),
     A4 = xa_r5a_s4_dot4(A3, 25, 23, 9633, 22, 2261, 21, -11362, 20, 6437),
@@ -949,13 +866,13 @@ xa_r5a_fdct_pass_onto(Acc, Pfx, InOff, OutOff, P2) ->
     _Th2_4 = xa_r5a_dup_s4(28, Bias, _Th1_4),
     _Th3_3 = xa_sba_s("a 24 24 28", _Th2_4),
     _Th4_3 = al_cons(xa_r4a_r2(SshrAc, 24, 24), _Th3_3),
-    _Th5_2 = xa_sba_s("str-q 24 7 224;a 25 25 28", _Th4_3),
+    _Th5_2 = xa_sba_s("sq 24 7 224;a 25 25 28", _Th4_3),
     _Th6_2 = al_cons(xa_r4a_r2(SshrAc, 25, 25), _Th5_2),
-    _Th7_1 = xa_sba_s("str-q 25 7 160;a 26 26 28", _Th6_2),
+    _Th7_1 = xa_sba_s("sq 25 7 160;a 26 26 28", _Th6_2),
     _Th8_1 = al_cons(xa_r4a_r2(SshrAc, 26, 26), _Th7_1),
-    _Th9_1 = xa_sba_s("str-q 26 7 96;a 27 27 28", _Th8_1),
+    _Th9_1 = xa_sba_s("sq 26 7 96;a 27 27 28", _Th8_1),
     _Th10_1 = al_cons(xa_r4a_r2(SshrAc, 27, 27), _Th9_1),
-    _Th11_1 = xa_sba_s("str-q 27 7 32;ai 6 6 16;ci 6 32", _Th10_1),
+    _Th11_1 = xa_sba_s("sq 27 7 32;ai 6 6 16;ci 6 32", _Th10_1),
     al_cons([bcond, "lo", Lhead], _Th11_1).
 
 %% Emit `rt_r5_fdct8x8_hw(x0=wsp, x1=coff, x2=sp, x3=stride, x4=qp, x5=rtab) -> x0=1` (zero divides, zero x16).
@@ -964,23 +881,23 @@ xa_r5a_fdct8x8_ir(Lbl) ->
     A0 = begin
         _Th1 = [[lbl, Lbl]],
         xa_sba_s(
-            "si 31 31 512;mz 6 0 0;l .Lr5f_ldr;mz 7 0 0;l .Lr5f_ldc;ar 8 2 7;lb 9 8 0;si 9 9 128;ub 10 7 61 60;ar 10 10 6;ub 10 10 62 61;ai 11 31 256;ar 11 11 10;sw 9 11 0;ai 7 7 1;ci 7 8;bc lo .Lr5f_ldc;ar 2 2 3;ai 6 6 1;ci 6 8;bc lo .Lr5f_ldr",
+            "si 31 31 512;mz 6 0 0;l .Lq2l;mz 7 0 0;l .Lq2m;ar 8 2 7;lb 9 8 0;si 9 9 128;ub 10 7 61 60;ar 10 10 6;ub 10 10 62 61;ai 11 31 256;ar 11 11 10;sw 9 11 0;ai 7 7 1;ci 7 8;bc lo .Lq2m;ar 2 2 3;ai 6 6 1;ci 6 8;bc lo .Lq2l",
             _Th1
         )
     end,
-    A1 = xa_r5a_fdct_pass_onto(A0, ".Lr5f_p1", 256, 0, nil),
+    A1 = xa_r5a_fdct_pass_onto(A0, ".Lq5L", 256, 0, nil),
     A2 = begin
         _Th1_1 = A1,
         xa_sba_s(
-            "mz 6 0 0;l .Lr5f_tr;ub 7 6 3 5;ub 8 6 0 2;ub 9 6 62 61;ai 10 31 0;ar 10 10 9;lw 11 10 0;ub 12 8 61 60;ar 12 12 7;ub 12 12 62 61;ai 10 31 256;ar 10 10 12;sw 11 10 0;ai 6 6 1;ci 6 64;bc lo .Lr5f_tr",
+            "mz 6 0 0;l .Lq2n;ub 7 6 3 5;ub 8 6 0 2;ub 9 6 62 61;ai 10 31 0;ar 10 10 9;lw 11 10 0;ub 12 8 61 60;ar 12 12 7;ub 12 12 62 61;ai 10 31 256;ar 10 10 12;sw 11 10 0;ai 6 6 1;ci 6 64;bc lo .Lq2n",
             _Th1_1
         )
     end,
-    A3 = xa_r5a_fdct_pass_onto(A2, ".Lr5f_p2", 256, 0, true),
+    A3 = xa_r5a_fdct_pass_onto(A2, ".Lq5M", 256, 0, true),
     lists:reverse(begin
     _Th1_2 = A3,
     xa_sba_s(
-        "ub 1 1 61 60;ar 1 0 1;mz 6 0 0;mz 15 0 0;l .Lr5f_q;ub 7 6 62 61;ai 8 31 0;ar 8 8 7;lw 9 8 0;sb 9 9 0 31;ub 7 6 61 60;ar 8 4 7;lx 10 8 0;mz 11 0 0;ci 9 0;bc ge .Lr5f_pos;sr 9 31 9;mz 11 1 0;l .Lr5f_pos;ub 12 10 62 61;ar 9 9 12;ub 9 9 3 63;ar 12 5 12;lw 12 12 0;mul 9 9 12;ub 9 9 24 63;cbz 11 .Lr5f_sgn;sr 9 31 9;l .Lr5f_sgn;ub 12 6 3 5;ub 13 6 0 2;ar 14 12 13;ci 14 7;bc gt .Lr5f_hi;ai 7 14 1;mul 7 14 7;ub 7 7 1 63;ub 10 14 0 0;cbnz 10 .Lr5f_lo1;ar 7 7 13;b .Lr5f_zok;l .Lr5f_lo1;ar 7 7 12;b .Lr5f_zok;l .Lr5f_hi;mz 7 14 0;sr 7 7 14;ai 8 7 1;ai 10 7 2;mul 8 8 10;ub 8 8 1 63;mz 7 64 0;sr 7 7 8;si 10 14 7;ub 8 14 0 0;cbnz 8 .Lr5f_hi1;sr 13 13 10;ar 7 7 13;b .Lr5f_zok;l .Lr5f_hi1;sr 12 12 10;ar 7 7 12;l .Lr5f_zok;ub 8 7 61 60;ar 8 1 8;sx 9 8 0;cbz 9 .Lr5f_nq;cr 7 15;bc le .Lr5f_nq;mr 15 7;l .Lr5f_nq;ai 6 6 1;ci 6 64;bc lo .Lr5f_q;sx 15 0 0;ai 31 31 512;mz 0 1 0;sx 31 28 224;ret",
+        "ub 1 1 61 60;ar 1 0 1;mz 6 0 0;mz 15 0 0;l .Lq2o;ub 7 6 62 61;ai 8 31 0;ar 8 8 7;lw 9 8 0;sb 9 9 0 31;ub 7 6 61 60;ar 8 4 7;lx 10 8 0;mz 11 0 0;ci 9 0;bc ge .Lq2p;sr 9 31 9;mz 11 1 0;l .Lq2p;ub 12 10 62 61;ar 9 9 12;ub 9 9 3 63;ar 12 5 12;lw 12 12 0;mul 9 9 12;ub 9 9 24 63;cz 11 .Lq2q;sr 9 31 9;l .Lq2q;ub 12 6 3 5;ub 13 6 0 2;ar 14 12 13;ci 14 7;bc gt .Lq2r;ai 7 14 1;mul 7 14 7;ub 7 7 1 63;ub 10 14 0 0;nz 10 .Lq2s;ar 7 7 13;b .Lqs;l .Lq2s;ar 7 7 12;b .Lqs;l .Lq2r;mz 7 14 0;sr 7 7 14;ai 8 7 1;ai 10 7 2;mul 8 8 10;ub 8 8 1 63;mz 7 64 0;sr 7 7 8;si 10 14 7;ub 8 14 0 0;nz 8 .Lq2t;sr 13 13 10;ar 7 7 13;b .Lqs;l .Lq2t;sr 12 12 10;ar 7 7 12;l .Lqs;ub 8 7 61 60;ar 8 1 8;sx 9 8 0;cz 9 .Lq04;cr 7 15;bc le .Lq04;mr 15 7;l .Lq04;ai 6 6 1;ci 6 64;bc lo .Lq2o;sx 15 0 0;ai 31 31 512;mz 0 1 0;sx 31 28 224;ret",
         _Th1_2
     )
 end).
@@ -1007,7 +924,7 @@ xa_r5a_lpf_mb_delta(Fac, Acc) ->
     _Th1 = Acc,
     _Th2 = al_cons([movz, 14, Fac, 0], _Th1),
     xa_sba_s(
-        "r2 1308756992 28 14;r3 1314954240 20 18 28;r3 1314954240 28 19 28;v-add h8 20 20 21;v-add h8 28 28 21;r2 1327039488 20 20;r2 1327039488 28 28;r2 237062144 20 20;r2 1310803968 20 28",
+        "q3 28 14;p1 20 18 28;p1 28 19 28;v-add h8 20 20 21;v-add h8 28 28 21;r2 1327039488 20 20;r2 1327039488 28 28;r2 237062144 20 20;r2 1310803968 20 28",
         _Th2
     ).
 
@@ -1016,7 +933,7 @@ xa_r5a_lpf_mb_delta(Fac, Acc) ->
 xa_r5a_lpf_tr8x8(Acc) ->
     _Th1 = Acc,
     xa_sba_s(
-        "r3 1308633088 16 0 1;r3 1308649472 17 0 1;r3 1308633088 18 2 3;r3 1308649472 19 2 3;r3 1308633088 20 4 5;r3 1308649472 21 4 5;r3 1308633088 22 6 7;r3 1308649472 23 6 7;r3 1312827392 0 16 18;r3 1312843776 2 16 18;r3 1312827392 1 17 19;r3 1312843776 3 17 19;r3 1312827392 4 20 22;r3 1312843776 6 20 22;r3 1312827392 5 21 23;r3 1312843776 7 21 23;r3 1317021696 16 0 4;r3 1317038080 20 0 4;r3 1317021696 17 1 5;r3 1317038080 21 1 5;r3 1317021696 18 2 6;r3 1317038080 22 2 6;r3 1317021696 19 3 7;r3 1317038080 23 3 7;v-mov 0 16;v-mov 1 17;v-mov 2 18;v-mov 3 19;v-mov 4 20;v-mov 5 21;v-mov 6 22;v-mov 7 23",
+        "r3 1308633088 16 0 1;r3 1308649472 17 0 1;r3 1308633088 18 2 3;r3 1308649472 19 2 3;r3 1308633088 20 4 5;r3 1308649472 21 4 5;r3 1308633088 22 6 7;r3 1308649472 23 6 7;r3 1312827392 0 16 18;r3 1312843776 2 16 18;r3 1312827392 1 17 19;r3 1312843776 3 17 19;r3 1312827392 4 20 22;r3 1312843776 6 20 22;r3 1312827392 5 21 23;r3 1312843776 7 21 23;p4 16 0 4;p5 20 0 4;p4 17 1 5;p5 21 1 5;p4 18 2 6;p5 22 2 6;p4 19 3 7;p5 23 3 7;v-mov 0 16;v-mov 1 17;v-mov 2 18;v-mov 3 19;v-mov 4 20;v-mov 5 21;v-mov 6 22;v-mov 7 23",
         _Th1
     ).
 
@@ -1042,21 +959,18 @@ xa_r5a_lpf_core(Pfx, Lskip, EightOnly, Acc) ->
     Ldone = (Pfx ++ "_dn"),
     _Th1 = Acc,
     _Th2 = xa_sba_s(
-        "v-movi0 30;mz 14 128 0;r2 1308691456 29 14;r3 1847620608 16 2 3;r3 1847620608 17 4 5;r3 1847616512 18 16 17;r2 1308691456 28 8;r3 1847602176 24 18 28;v-cmeq b16 24 24 30;v-cmeq b16 28 30 30;e 24 24 28;r3 1847620608 16 1 2;r3 1847616512 18 18 16;r3 1847620608 16 5 6;r3 1847616512 18 18 16;r3 1847620608 16 0 1;r3 1847616512 18 18 16;r3 1847620608 16 6 7;r3 1847616512 18 18 16;r2 1308691456 28 5;r3 1847602176 25 18 28;v-cmeq b16 25 25 30;r3 1847620608 16 3 4;r3 1847620608 17 2 5;ai 14 6 1;r2 1308756992 28 14;r2 789095424 18 16;r2 789095424 19 17;r2 1326601216 18 18;v-add h8 18 18 19;r3 1314927616 20 28 18;r2 1862837248 18 16;r2 1862837248 19 17;r2 1326601216 18 18;v-add h8 18 18 19;r3 1314927616 21 28 18;r2 237062144 26 20;r2 1310803968 26 21;n 25 25 26",
+        "v-movi0 30;mz 14 128 0;q8 29 14;p3 16 2 3;p3 17 4 5;r3 1847616512 18 16 17;q8 28 8;r3 1847602176 24 18 28;v-cmeq b16 24 24 30;v-cmeq b16 28 30 30;e 24 24 28;p3 16 1 2;r3 1847616512 18 18 16;p3 16 5 6;r3 1847616512 18 18 16;p3 16 0 1;r3 1847616512 18 18 16;p3 16 6 7;r3 1847616512 18 18 16;q8 28 5;r3 1847602176 25 18 28;v-cmeq b16 25 25 30;p3 16 3 4;p3 17 2 5;ai 14 6 1;q3 28 14;q1 18 16;q1 19 17;r2 1326601216 18 18;v-add h8 18 18 19;r3 1314927616 20 28 18;q5 18 16;q5 19 17;r2 1326601216 18 18;v-add h8 18 18 19;r3 1314927616 21 28 18;r2 237062144 26 20;r2 1310803968 26 21;n 25 25 26",
         _Th1
     ),
     _Th3 = xa_r5a_lpf_mask8(EightOnly, L8, _Th2),
     _Th4 = xa_sba_s("r2 1848682496 28 25;v-umov-s 14 28 0", _Th3),
     _Th5 = al_cons([cbz, 14, Lskip], _Th4),
     _Th6 = xa_sba_s(
-        "r3 1314921472 26 25 24;r2 1848682496 28 26;v-umov-s 12 28 0;e 18 2 29;e 19 5 29;r3 1310731264 20 18 19;r2 252224512 18 20;r2 1325966336 19 20;mz 14 3 0;r2 1308756992 28 14;r2 789095424 16 4;r2 789095424 20 3;v-sub h8 16 16 20;r3 1314954240 16 16 28;r2 1862837248 17 4;r2 1862837248 20 3;v-sub h8 17 17 20;r3 1314954240 17 17 28;v-add h8 18 18 16;v-add h8 19 19 17;r2 237062144 27 18;r2 1310803968 27 19;n 27 27 25;mz 14 4 0;r2 1308691456 28 14;r3 1310723072 22 27 28;r2 1326253056 22 22;mz 14 3 0;r2 1308691456 28 14;r3 1310723072 23 27 28;r2 1326253056 23 23",
+        "r3 1314921472 26 25 24;r2 1848682496 28 26;v-umov-s 12 28 0;e 18 2 29;e 19 5 29;r3 1310731264 20 18 19;r2 252224512 18 20;r2 1325966336 19 20;mz 14 3 0;q3 28 14;q1 16 4;q1 20 3;v-sub h8 16 16 20;p1 16 16 28;q5 17 4;q5 20 3;v-sub h8 17 17 20;p1 17 17 28;v-add h8 18 18 16;v-add h8 19 19 17;r2 237062144 27 18;r2 1310803968 27 19;n 27 27 25;mz 14 4 0;q8 28 14;r3 1310723072 22 27 28;r2 1326253056 22 22;mz 14 3 0;q8 28 14;r3 1310723072 23 27 28;r2 1326253056 23 23",
         _Th5
     ),
     _Th7 = al_cons([cbz, 10, Lin], _Th6),
-    _Th8 = xa_sba_s(
-        "r3 1314921472 26 27 24;r2 252224512 18 26;r2 1325966336 19 26;mz 14 63 0;r2 1308756992 21 14",
-        _Th7
-    ),
+    _Th8 = xa_sba_s("r3 1314921472 26 27 24;r2 252224512 18 26;r2 1325966336 19 26;mz 14 63 0;q3 21 14", _Th7),
     _Th9 = xa_r5a_lpf_mb_delta(27, _Th8),
     _Th10 = xa_sba_s("v-mov 28 24;v-bsl b16 28 23 20", _Th9),
     _Th11 = xa_r5a_lpf_apply(3, 28, true, _Th10),
@@ -1072,7 +986,7 @@ xa_r5a_lpf_core(Pfx, Lskip, EightOnly, Acc) ->
     _Th21 = al_cons([b, Ldone], _Th20),
     _Th22 = al_cons([lbl, Lin], _Th21),
     _Th23 = xa_sba_s(
-        "r2 237062144 27 16;r2 1310803968 27 17;n 27 27 26;mz 14 4 0;r2 1308691456 28 14;r3 1310723072 20 27 28;r2 1326253056 20 20;mz 14 3 0;r2 1308691456 28 14;r3 1310723072 21 27 28;r2 1326253056 21 21;v-mov 28 24;v-bsl b16 28 23 21",
+        "r2 237062144 27 16;r2 1310803968 27 17;n 27 27 26;mz 14 4 0;q8 28 14;r3 1310723072 20 27 28;r2 1326253056 20 20;mz 14 3 0;q8 28 14;r3 1310723072 21 27 28;r2 1326253056 21 21;v-mov 28 24;v-bsl b16 28 23 21",
         _Th22
     ),
     _Th24 = xa_r5a_lpf_apply(3, 28, true, _Th23),
@@ -1080,7 +994,7 @@ xa_r5a_lpf_core(Pfx, Lskip, EightOnly, Acc) ->
     _Th26 = xa_r5a_lpf_apply(4, 28, nil, _Th25),
     _Th27 = al_cons([cbz, 12, Ldone], _Th26),
     _Th28 = xa_sba_s(
-        "mz 14 1 0;r2 1308756992 28 14;r2 252224512 18 20;r2 1325966336 19 20;v-add h8 18 18 28;v-add h8 19 19 28;r2 1327432704 18 18;r2 1327432704 19 19;r2 237062144 20 18;r2 1310803968 20 19",
+        "mz 14 1 0;q3 28 14;r2 252224512 18 20;r2 1325966336 19 20;v-add h8 18 18 28;v-add h8 19 19 28;r2 1327432704 18 18;r2 1327432704 19 19;r2 237062144 20 18;r2 1310803968 20 19",
         _Th27
     ),
     _Th29 = xa_r5a_lpf_apply(2, 20, true, _Th28),
@@ -1119,32 +1033,31 @@ xa_r5a_vp8_lpf_ir(Lbl) ->
     lists:reverse(begin
     _Th1 = [[lbl, Lbl]],
     _Th2 = xa_sba_s(
-        "ub 15 0 16 19;cbnz 15 .Lr5l_ext;l .Lr5l_sub;ub 4 0 4 11;ub 5 3 8 15;ub 6 3 16 23;ub 6 6 63 62;ai 6 6 1;ub 8 3 0 7;ub 0 0 0 3;mz 10 0 0;ci 0 2;bc hs .Lr5l_m0;mz 10 1 0;l .Lr5l_m0;ub 9 0 0 0;cbnz 9 .Lr5l_v;sr 7 1 2;sr 7 7 2;sr 7 7 2;sr 7 7 2;ci 4 16;bc ne .Lr5l_h8ld;ldr-q 0 7 0;ar 7 7 2;ldr-q 1 7 0;ar 7 7 2;ldr-q 2 7 0;ar 7 7 2;ldr-q 3 7 0;ar 7 7 2;ldr-q 4 7 0;ar 7 7 2;ldr-q 5 7 0;ar 7 7 2;ldr-q 6 7 0;ar 7 7 2;ldr-q 7 7 0;b .Lr5l_hcore;l .Lr5l_h8ld;r2 4248829952 0 7;ar 7 7 2;r2 4248829952 1 7;ar 7 7 2;r2 4248829952 2 7;ar 7 7 2;r2 4248829952 3 7;ar 7 7 2;r2 4248829952 4 7;ar 7 7 2;r2 4248829952 5 7;ar 7 7 2;r2 4248829952 6 7;ar 7 7 2;r2 4248829952 7 7;l .Lr5l_hcore",
+        "ub 15 0 16 19;nz 15 .Lq2u;l .Lq5N;ub 4 0 4 11;ub 5 3 8 15;ub 6 3 16 23;ub 6 6 63 62;ai 6 6 1;ub 8 3 0 7;ub 0 0 0 3;mz 10 0 0;ci 0 2;bc hs .Lq2v;mz 10 1 0;l .Lq2v;ub 9 0 0 0;nz 9 .Lq05;sr 7 1 2;sr 7 7 2;sr 7 7 2;sr 7 7 2;ci 4 16;bc ne .Lq2w;lq 0 7 0;ar 7 7 2;lq 1 7 0;ar 7 7 2;lq 2 7 0;ar 7 7 2;lq 3 7 0;ar 7 7 2;lq 4 7 0;ar 7 7 2;lq 5 7 0;ar 7 7 2;lq 6 7 0;ar 7 7 2;lq 7 7 0;b .Lq2x;l .Lq2w;q4 0 7;ar 7 7 2;q4 1 7;ar 7 7 2;q4 2 7;ar 7 7 2;q4 3 7;ar 7 7 2;q4 4 7;ar 7 7 2;q4 5 7;ar 7 7 2;q4 6 7;ar 7 7 2;q4 7 7;l .Lq2x",
         _Th1
     ),
-    _Th3 = xa_r5a_lpf_core(".Lr5l_h", ".Lr5l_ret", nil, _Th2),
+    _Th3 = xa_r5a_lpf_core(".Lq5O", ".Lq6", nil, _Th2),
     _Th4 = xa_sba_s(
-        "sr 7 1 2;sr 7 7 2;sr 7 7 2;ci 4 16;bc ne .Lr5l_h8st;cbz 12 .Lr5l_h16hev;cbz 10 .Lr5l_h16in;str-q 1 7 0;l .Lr5l_h16in;ar 7 7 2;str-q 2 7 0;ar 7 7 2;str-q 3 7 0;ar 7 7 2;str-q 4 7 0;ar 7 7 2;str-q 5 7 0;cbz 10 .Lr5l_ret;ar 7 7 2;str-q 6 7 0;b .Lr5l_ret;l .Lr5l_h16hev;ar 7 7 2;ar 7 7 2;str-q 3 7 0;ar 7 7 2;str-q 4 7 0;b .Lr5l_ret;l .Lr5l_h8st;cbz 12 .Lr5l_h8hev;cbz 10 .Lr5l_h8in;r2 4244635648 1 7;l .Lr5l_h8in;ar 7 7 2;r2 4244635648 2 7;ar 7 7 2;r2 4244635648 3 7;ar 7 7 2;r2 4244635648 4 7;ar 7 7 2;r2 4244635648 5 7;cbz 10 .Lr5l_ret;ar 7 7 2;r2 4244635648 6 7;b .Lr5l_ret;l .Lr5l_h8hev;ar 7 7 2;ar 7 7 2;r2 4244635648 3 7;ar 7 7 2;r2 4244635648 4 7;b .Lr5l_ret;l .Lr5l_v;ub 11 4 3 63;l .Lr5l_vlp;si 7 1 4;r2 4248829952 0 7;ar 7 7 2;r2 4248829952 1 7;ar 7 7 2;r2 4248829952 2 7;ar 7 7 2;r2 4248829952 3 7;ar 7 7 2;r2 4248829952 4 7;ar 7 7 2;r2 4248829952 5 7;ar 7 7 2;r2 4248829952 6 7;ar 7 7 2",
+        "sr 7 1 2;sr 7 7 2;sr 7 7 2;ci 4 16;bc ne .Lq2y;cz 12 .Lq2z;cz 10 .Lq2A;sq 1 7 0;l .Lq2A;ar 7 7 2;sq 2 7 0;ar 7 7 2;sq 3 7 0;ar 7 7 2;sq 4 7 0;ar 7 7 2;sq 5 7 0;cz 10 .Lq6;ar 7 7 2;sq 6 7 0;b .Lq6;l .Lq2z;ar 7 7 2;ar 7 7 2;sq 3 7 0;ar 7 7 2;sq 4 7 0;b .Lq6;l .Lq2y;cz 12 .Lq2B;cz 10 .Lq2C;qf 1 7;l .Lq2C;ar 7 7 2;qf 2 7;ar 7 7 2;qf 3 7;ar 7 7 2;qf 4 7;ar 7 7 2;qf 5 7;cz 10 .Lq6;ar 7 7 2;qf 6 7;b .Lq6;l .Lq2B;ar 7 7 2;ar 7 7 2;qf 3 7;ar 7 7 2;qf 4 7;b .Lq6;l .Lq05;ub 11 4 3 63;l .Lq2D;si 7 1 4;q4 0 7;ar 7 7 2;q4 1 7;ar 7 7 2;q4 2 7;ar 7 7 2;q4 3 7;ar 7 7 2;q4 4 7;ar 7 7 2;q4 5 7;ar 7 7 2;q4 6 7;ar 7 7 2;q4 7 7",
         _Th3
     ),
-    _Th5 = xa_sba_s("r2 4248829952 7 7", _Th4),
-    _Th6 = xa_r5a_lpf_tr8x8(_Th5),
-    _Th7 = xa_r5a_lpf_core(".Lr5l_v", ".Lr5l_vnxt", true, _Th6),
-    _Th8 = xa_r5a_lpf_tr8x8(_Th7),
-    _Th9 = xa_sba_s("mr 7 1;cbz 12 .Lr5l_vhev;cbz 10 .Lr5l_vin", _Th8),
-    _Th10 = xa_r5a_lpf_vst_loop(0, 2, _Th9),
-    _Th11 = xa_sba_s("b .Lr5l_vnxt;l .Lr5l_vin", _Th10),
-    _Th12 = xa_r5a_lpf_vst_loop(0, 1, _Th11),
-    _Th13 = xa_sba_s("b .Lr5l_vnxt;l .Lr5l_vhev", _Th12),
-    _Th14 = xa_r5a_lpf_vst_loop(0, 0, _Th13),
-    _Th15 = xa_sba_s(
-        "l .Lr5l_vnxt;si 11 11 1;cbz 11 .Lr5l_ret;ub 14 2 61 60;ar 1 1 14;b .Lr5l_vlp;l .Lr5l_ret;mr 0 4;sx 31 28 224;ret;l .Lr5l_ext;ci 15 1;bc eq .Lr5a_vp8_res;ci 15 9;bc eq .Lr5a_vp8_p0;ci 15 11;bc eq .Lr5a_vp8_lpfp;mz 0 0 0;b .Lr5l_exit",
-        _Th14
+    _Th5 = xa_r5a_lpf_tr8x8(_Th4),
+    _Th6 = xa_r5a_lpf_core(".Lq05", ".Lqt", true, _Th5),
+    _Th7 = xa_r5a_lpf_tr8x8(_Th6),
+    _Th8 = xa_sba_s("mr 7 1;cz 12 .Lq2E;cz 10 .Lq2F", _Th7),
+    _Th9 = xa_r5a_lpf_vst_loop(0, 2, _Th8),
+    _Th10 = xa_sba_s("b .Lqt;l .Lq2F", _Th9),
+    _Th11 = xa_r5a_lpf_vst_loop(0, 1, _Th10),
+    _Th12 = xa_sba_s("b .Lqt;l .Lq2E", _Th11),
+    _Th13 = xa_r5a_lpf_vst_loop(0, 0, _Th12),
+    _Th14 = xa_sba_s(
+        "l .Lqt;si 11 11 1;cz 11 .Lq6;ub 14 2 61 60;ar 1 1 14;b .Lq2D;l .Lq6;mr 0 4;sx 31 28 224;ret;l .Lq2u;ci 15 1;bc eq .Lr5a_vp8_res;ci 15 9;bc eq .Lr5a_vp8_p0;ci 15 11;bc eq .Lr5a_vp8_lpfp;mz 0 0 0;b .Lr5l_exit",
+        _Th13
     ),
-    _Th16 = xa_r5a_vp8_res_onto(_Th15),
-    _Th17 = xa_r5a_vp8_p0_row_onto(_Th16),
-    _Th18 = xa_r5a_vp8_lpf_plane_onto(_Th17),
-    xa_sba_s("l .Lr5l_exit;sx 31 28 224;ret", _Th18)
+    _Th15 = xa_r5a_vp8_res_onto(_Th14),
+    _Th16 = xa_r5a_vp8_p0_row_onto(_Th15),
+    _Th17 = xa_r5a_vp8_lpf_plane_onto(_Th16),
+    xa_sba_s("l .Lr5l_exit;sx 31 28 224;ret", _Th17)
 end).
 
 %% Load access width in bytes for simple GPR loads usable as gap-1 `x16 -> x17` middle ops, or 0.
