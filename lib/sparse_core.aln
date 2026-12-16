@@ -636,26 +636,30 @@
   ;; Transpose / CSC conversion
   ;; ---------------------------------------------------------------------------
 
-  ;; Returns the CSC form of A (same matrix, column-compressed) in O(nnz + ncols), validating structure on every call.
+  ;; Returns the CSC form of A (same matrix, column-compressed) in O(nnz + ncols), validating structure and finiteness.
   (def csr-to-csc ((a CsrMatrix)) -> (res/Result CscMatrix str)
     (match (csr-check a)
       ((res/Err e) (res/Err e))
       ((res/Ok _nnz)
-       (match (compressed-transpose (csrmatrix-nrows a) (csrmatrix-ncols a) (csrmatrix-indptr a)
-                                    (csrmatrix-indices a) (csrmatrix-data a))
-         ((res/Err e) (res/Err e))
-         ((res/Ok tr) (res/Ok (make-cscmatrix (csrmatrix-nrows a) (csrmatrix-ncols a) (at tr 0) (at tr 1) (at tr 2))))))))
+       (if (not (vec-finite-p (csrmatrix-data a)))
+         (res/Err "sparse: matrix contains non-finite values")
+         (match (compressed-transpose (csrmatrix-nrows a) (csrmatrix-ncols a) (csrmatrix-indptr a)
+                                      (csrmatrix-indices a) (csrmatrix-data a))
+           ((res/Err e) (res/Err e))
+           ((res/Ok tr) (res/Ok (make-cscmatrix (csrmatrix-nrows a) (csrmatrix-ncols a) (at tr 0) (at tr 1) (at tr 2)))))))))
 
-  ;; Returns the CSR form of a CSC matrix in O(nnz + nrows).
+  ;; Returns the CSR form of a CSC matrix in O(nnz + nrows), validating structure and finiteness.
   (def csc-to-csr ((c CscMatrix)) -> (res/Result CsrMatrix str)
     (match (compressed-check (cscmatrix-ncols c) (cscmatrix-nrows c) (cscmatrix-indptr c) (cscmatrix-indices c)
                              (cscmatrix-data c))
       ((res/Err e) (res/Err e))
       ((res/Ok _nnz)
-       (match (compressed-transpose (cscmatrix-ncols c) (cscmatrix-nrows c) (cscmatrix-indptr c)
-                                    (cscmatrix-indices c) (cscmatrix-data c))
-         ((res/Err e) (res/Err e))
-         ((res/Ok tr) (res/Ok (make-csrmatrix (cscmatrix-nrows c) (cscmatrix-ncols c) (at tr 0) (at tr 1) (at tr 2))))))))
+       (if (not (vec-finite-p (cscmatrix-data c)))
+         (res/Err "sparse: matrix contains non-finite values")
+         (match (compressed-transpose (cscmatrix-ncols c) (cscmatrix-nrows c) (cscmatrix-indptr c)
+                                      (cscmatrix-indices c) (cscmatrix-data c))
+           ((res/Err e) (res/Err e))
+           ((res/Ok tr) (res/Ok (make-csrmatrix (cscmatrix-nrows c) (cscmatrix-ncols c) (at tr 0) (at tr 1) (at tr 2)))))))))
 
   ;; Returns A^T as a CsrMatrix (the CSC lanes of A reinterpreted) in O(nnz + ncols).
   (def csr-transpose ((a CsrMatrix)) -> (res/Result CsrMatrix str)
@@ -1616,9 +1620,9 @@
   (def csr-add ((a CsrMatrix) (b CsrMatrix)) -> (res/Result CsrMatrix str)
     (csr-axpby 1.0 a 1.0 b))
 
-  ;; Scales every stored entry by finite s (structure, explicit zeros included, is kept).
+  ;; Scales every stored entry of a canonical CSR matrix by finite s (structure, explicit zeros included, is kept).
   (def csr-scale ((a CsrMatrix) (s f64)) -> (res/Result CsrMatrix str)
-    (match (csr-check a)
+    (match (csr-validate a)
       ((res/Err e) (res/Err e))
       ((res/Ok _nnz)
        (if (not (finite-p s))
