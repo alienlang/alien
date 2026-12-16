@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 127 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 142 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -6376,6 +6376,307 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto k1 = al_if((c >= k), [&]() { return al_fx_add(c, int64_t{1}); }, [&]() { return k; });
     return xa_be_wasm_color_loop(al_tail(names), adj, al_put(m, u, c), base, k1);
   }
+}
+
+/// Return t iff exact interference-graph work `sum |across[sp]|^2` exceeds `limit`, exiting early in O(M).
+[[nodiscard]] AlVal xa_be_wasm_slot_work_over_p(auto keys, auto across, auto acc, auto limit) {
+  if (al_is_null(keys)) {
+    return nullptr;
+  } else {
+    const auto k = xa_list_len(al_get(across, al_head(keys)));
+    const auto rem = al_fx_sub(limit, acc);
+    if (k > int64_t{1073741823}) {
+      return true;
+    } else {
+      const auto k2 = al_fx_mul(k, k);
+      if (k2 > rem) {
+        return true;
+      } else {
+        return xa_be_wasm_slot_work_over_p(al_tail(keys), across, al_fx_add(acc, k2), limit);
+      }
+    }
+  }
+}
+
+/// Unwind explicit spine stack `stk` of `(val . left)` frames onto merged skew min-heap `res` (tail-recursive).
+// local
+[[nodiscard]] AlVal xa_be_wasm_fh_unwind(auto res, auto stk) {
+  if (al_is_null(stk)) {
+    return res;
+  } else {
+    const auto fr = al_head(stk);
+    return xa_be_wasm_fh_unwind(al_list(al_head(fr), res, al_tail(fr)), al_tail(stk));
+  }
+}
+
+/// Merge two persistent skew min-heaps `a` and `b` in amortized O(log K) (100% tail-recursive).
+// local
+[[nodiscard]] AlVal xa_be_wasm_fh_merge(auto a, auto b, auto stk) {
+  if (al_is_null(a)) {
+    return xa_be_wasm_fh_unwind(b, stk);
+  } else if (al_is_null(b)) {
+    return xa_be_wasm_fh_unwind(a, stk);
+  } else if (al_head(a) <= al_head(b)) {
+    return xa_be_wasm_fh_merge(
+      al_nth(int64_t{2}, a),
+      b,
+      al_cons(al_cons(al_head(a), al_nth(int64_t{1}, a)), stk)
+    );
+  } else {
+    return xa_be_wasm_fh_merge(
+      a,
+      al_nth(int64_t{2}, b),
+      al_cons(al_cons(al_head(b), al_nth(int64_t{1}, b)), stk)
+    );
+  }
+}
+
+/// Wrap safepoint keys as `(key . key)` pairs for O(S log S) ascending sort via `xa-air-ra-sort-car`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_slot_key_pairs(auto keys, auto acc) {
+  if (al_is_null(keys)) {
+    return acc;
+  } else {
+    return xa_be_wasm_slot_key_pairs(
+      al_tail(keys),
+      al_cons(al_cons(al_head(keys), al_head(keys)), acc)
+    );
+  }
+}
+
+/// Record safepoint ordinal `idx` into `first` and `last` span maps for every `val` name in `xs`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_slot_span_xs(auto xs, auto idx, auto first, auto last) {
+  if (al_is_null(xs)) {
+    return al_cons(first, last);
+  } else {
+    const auto u = al_head(xs);
+    const auto f1 = al_if(al_is_null(al_get(first, u)), [&]() { return al_put(first, u, idx); }, [&]() { return first; });
+    return xa_be_wasm_slot_span_xs(al_tail(xs), idx, f1, al_put(last, u, idx));
+  }
+}
+
+/// Walk sorted safepoint pairs `skeys` computing `(first . last)` ordinal span maps in O(sum |across[sp]|).
+// local
+[[nodiscard]] AlVal xa_be_wasm_slot_spans(auto skeys, auto across, auto idx, auto first, auto last) {
+  if (al_is_null(skeys)) {
+    return al_cons(first, last);
+  } else {
+    const auto xs = al_get(across, al_head(al_head(skeys)));
+    const auto r = xa_be_wasm_slot_span_xs(xs, idx, first, last);
+    return xa_be_wasm_slot_spans(
+      al_tail(skeys),
+      across,
+      al_fx_add(idx, int64_t{1}),
+      al_head(r),
+      al_tail(r)
+    );
+  }
+}
+
+/// Bucket unassigned variable names `ks` into `(l-starts l-ends s-starts s-ends)` maps in O(V):
+/// short intervals (`last - first <= 2`, <= 3 safepoints) use the recycled short pool `s-*`;
+/// long intervals (`last - first >= 3`, >= 4 safepoints) use the residency-protected long pool `l-*`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_slot_buckets(auto ks, auto first, auto last, auto m, auto lstarts, auto lends, auto sstarts, auto sends) {
+  if (al_is_null(ks)) {
+    return al_list(lstarts, lends, sstarts, sends);
+  } else {
+    const auto u = al_head(ks);
+    if (!(al_is_null(al_get(m, u)))) {
+      return xa_be_wasm_slot_buckets(al_tail(ks), first, last, m, lstarts, lends, sstarts, sends);
+    } else {
+      const auto fi = al_get(first, u);
+      const auto li = al_get(last, u);
+      if (al_fx_sub(li, fi) <= int64_t{2}) {
+        const auto sv = al_get(sstarts, fi);
+        const auto sev = al_get(sends, li);
+        return xa_be_wasm_slot_buckets(
+          al_tail(ks),
+          first,
+          last,
+          m,
+          lstarts,
+          lends,
+          al_put(sstarts, fi, al_cons(u, al_if(al_is_null(sv), [&]() { return nullptr; }, [&]() { return sv; }))),
+          al_put(sends, li, al_cons(u, al_if(al_is_null(sev), [&]() { return nullptr; }, [&]() { return sev; })))
+        );
+      } else {
+        const auto lv = al_get(lstarts, fi);
+        const auto ev = al_get(lends, li);
+        return xa_be_wasm_slot_buckets(
+          al_tail(ks),
+          first,
+          last,
+          m,
+          al_put(lstarts, fi, al_cons(u, al_if(al_is_null(lv), [&]() { return nullptr; }, [&]() { return lv; }))),
+          al_put(lends, li, al_cons(u, al_if(al_is_null(ev), [&]() { return nullptr; }, [&]() { return ev; }))),
+          sstarts,
+          sends
+        );
+      }
+    }
+  }
+}
+
+/// Collect all slot indices already occupied by pre-assigned entries in `m` into `acc`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_slot_pre_used(auto ks, auto m, auto acc) {
+  if (al_is_null(ks)) {
+    return acc;
+  } else {
+    return xa_be_wasm_slot_pre_used(al_tail(ks), m, al_put(acc, al_get(m, al_head(ks)), true));
+  }
+}
+
+/// Advance fresh slot counter `nk` past any pre-assigned slot index present in `pre-used`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_slot_next_free(auto nk, auto pre_used) {
+  if (al_is_null(al_get(pre_used, nk))) {
+    return nk;
+  } else {
+    return xa_be_wasm_slot_next_free(al_fx_add(nk, int64_t{1}), pre_used);
+  }
+}
+
+/// Assign minimum available shadow slots to all variables starting at safepoint ordinal `idx`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_slot_alloc_starts(auto us, auto m, auto fh, auto nk, auto pre_used) {
+  if (al_is_null(us)) {
+    return al_list(m, fh, nk);
+  } else {
+    const auto u = al_head(us);
+    if (al_is_null(fh)) {
+      const auto c = xa_be_wasm_slot_next_free(nk, pre_used);
+      return xa_be_wasm_slot_alloc_starts(
+        al_tail(us),
+        al_put(m, u, c),
+        nullptr,
+        al_fx_add(c, int64_t{1}),
+        pre_used
+      );
+    } else {
+      return xa_be_wasm_slot_alloc_starts(
+        al_tail(us),
+        al_put(m, u, al_head(fh)),
+        xa_be_wasm_fh_merge(al_nth(int64_t{1}, fh), al_nth(int64_t{2}, fh), nullptr),
+        nk,
+        pre_used
+      );
+    }
+  }
+}
+
+/// Release shadow slots of ending intervals back into skew min-heap `fh`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_slot_free_ends(auto us, auto m, auto fh) {
+  if (al_is_null(us)) {
+    return fh;
+  } else {
+    return xa_be_wasm_slot_free_ends(
+      al_tail(us),
+      m,
+      xa_be_wasm_fh_merge(al_list(al_get(m, al_head(us)), nullptr, nullptr), fh, nullptr)
+    );
+  }
+}
+
+/// Release ending long intervals: retire as exclusive (`mult == 1`) while `excl > 0`, else push to `fhl`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_slot_free_long(auto us, auto m, auto fhl, auto excl) {
+  if (al_is_null(us)) {
+    return al_cons(fhl, excl);
+  } else if (excl > int64_t{0}) {
+    return xa_be_wasm_slot_free_long(al_tail(us), m, fhl, al_fx_sub(excl, int64_t{1}));
+  } else {
+    return xa_be_wasm_slot_free_long(
+      al_tail(us),
+      m,
+      xa_be_wasm_fh_merge(al_list(al_get(m, al_head(us)), nullptr, nullptr), fhl, nullptr),
+      int64_t{0}
+    );
+  }
+}
+
+/// Sweep safepoint ordinals `idx..n-1` with disjoint long/short slot pools so long vals keep `mult == 1`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_slot_sweep(auto idx, auto n, auto lstarts, auto lends, auto sstarts, auto sends, auto m, auto fhl, auto fhs, auto nk, auto excl, auto pre_used) {
+  if (idx >= n) {
+    return al_cons(m, nk);
+  } else {
+    const auto ls = al_get(lstarts, idx);
+    const auto r1 = al_if(al_is_null(ls), [&]() { return al_list(m, fhl, nk); }, [&]() { return xa_be_wasm_slot_alloc_starts(ls, m, fhl, nk, pre_used); });
+    const auto ss = al_get(sstarts, idx);
+    const auto r2 = [&]() -> AlVal {
+      if (al_is_null(ss)) {
+        return al_list(al_nth(int64_t{0}, r1), fhs, al_nth(int64_t{2}, r1));
+      } else {
+        return xa_be_wasm_slot_alloc_starts(
+          ss,
+          al_nth(int64_t{0}, r1),
+          fhs,
+          al_nth(int64_t{2}, r1),
+          pre_used
+        );
+      }
+    }();
+    const auto m2 = al_nth(int64_t{0}, r2);
+    const auto se = al_get(sends, idx);
+    const auto fhs2 = al_if(al_is_null(se), [&]() { return al_nth(int64_t{1}, r2); }, [&]() { return xa_be_wasm_slot_free_ends(se, m2, al_nth(int64_t{1}, r2)); });
+    const auto le = al_get(lends, idx);
+    const auto fr = al_if(al_is_null(le), [&]() { return al_cons(al_nth(int64_t{1}, r1), excl); }, [&]() { return xa_be_wasm_slot_free_long(le, m2, al_nth(int64_t{1}, r1), excl); });
+    return xa_be_wasm_slot_sweep(
+      al_fx_add(idx, int64_t{1}),
+      n,
+      lstarts,
+      lends,
+      sstarts,
+      sends,
+      m2,
+      al_head(fr),
+      fhs2,
+      al_nth(int64_t{2}, r2),
+      al_tail(fr),
+      pre_used
+    );
+  }
+}
+
+/// O(M + S log S + V log V) residency-aware bucketed linear-scan allocator with exclusive-slot cap `excl-cap`.
+[[nodiscard]] AlVal xa_be_wasm_slot_scan_assign_cap(auto keys, auto across, auto m, auto base, auto excl_cap) {
+  const auto skeys = xa_air_ra_sort_car(xa_be_wasm_slot_key_pairs(keys, nullptr));
+  const auto n = xa_list_len(skeys);
+  const auto sp = xa_be_wasm_slot_spans(skeys, across, int64_t{0}, AlMap{}, AlMap{});
+  const auto bk = xa_be_wasm_slot_buckets(
+    al_map_keys(al_head(sp)),
+    al_head(sp),
+    al_tail(sp),
+    m,
+    AlMap{},
+    AlMap{},
+    AlMap{},
+    AlMap{}
+  );
+  const auto pre_used = al_if((al_len(m) == int64_t{0}), [&]() { return AlMap{}; }, [&]() { return xa_be_wasm_slot_pre_used(al_map_keys(m), m, AlMap{}); });
+  return xa_be_wasm_slot_sweep(
+    int64_t{0},
+    n,
+    al_nth(int64_t{0}, bk),
+    al_nth(int64_t{1}, bk),
+    al_nth(int64_t{2}, bk),
+    al_nth(int64_t{3}, bk),
+    m,
+    nullptr,
+    nullptr,
+    base,
+    excl_cap,
+    pre_used
+  );
+}
+
+/// O(M + S log S + V log V) residency-aware linear-scan shadow-slot allocator over sorted safepoint intervals.
+[[nodiscard]] AlVal xa_be_wasm_slot_scan_assign(auto keys, auto across, auto m, auto base) {
+  return xa_be_wasm_slot_scan_assign_cap(keys, across, m, base, int64_t{512});
 }
 
 /// Build map `slot-idx -> owner-val-name` for all variables in safepoint `xs`.

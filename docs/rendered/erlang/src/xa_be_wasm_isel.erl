@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 170 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 171 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_wasm_loc/2, xa_be_wasm_kconst_of/2, xa_be_wasm_lvt/2, xa_be_wasm_conv/3, xa_be_wasm_load_cell/2, xa_be_wasm_new_lbl/2, xa_be_wasm_emit_data/2, xa_be_wasm_static_f64_box/3, xa_be_wasm_str_const/3, xa_be_wasm_sym_const/3, xa_be_wasm_int_val/3, xa_be_wasm_tvec_const/4, xa_be_wasm_data_const/5, xa_be_wasm_op/6, xa_be_wasm_ops/5, xa_be_wasm_set/4, xa_be_wasm_wrap/2, xa_be_wasm_zmask/1, xa_be_wasm_mem_width/1, xa_be_wasm_chk_stub/1, xa_be_wasm_chk_addr/4, xa_be_wasm_chk_addr_b/4, xa_be_wasm_bias_p/1, xa_be_wasm_moff/1, xa_be_wasm_chk_limit/3, xa_be_wasm_oob_br/1, xa_be_wasm_chk_span/2, xa_be_wasm_chk_range/4, xa_be_wasm_addr/6, xa_be_wasm_vmem_addr/5, xa_be_wasm_addr_b/6, xa_be_wasm_addrx_b/8, xa_be_wasm_addrx/8, xa_be_wasm_load_ty/2, xa_be_wasm_load_ty_o/3, xa_be_wasm_store_ty/2, xa_be_wasm_store_ty_o/3, xa_be_wasm_mem_vt/1, xa_be_wasm_imm_type/1, xa_be_wasm_fn_info/2, xa_be_wasm_thunk_slot/2, xa_be_wasm_code_lbl_name/2, xa_be_wasm_spill/3, xa_be_wasm_reload/3, xa_be_wasm_reload_at/5, xa_be_wasm_any_local_val_p/2, xa_be_wasm_any_local_val_loop/2, xa_be_wasm_across/3, xa_be_wasm_unsynced/4, xa_be_wasm_ssync_drop/3, xa_be_wasm_stage/5, xa_be_wasm_argv32/2, xa_be_wasm_clear_stage/3, xa_be_wasm_recv/5, xa_be_wasm_recv_extra/5, xa_be_wasm_native_rets_p/3, xa_be_wasm_native_pops/3, xa_be_wasm_native_recv/3, xa_be_wasm_native_pad/4, xa_be_wasm_native_to_mv/3, xa_be_wasm_call_legacy/2, xa_be_wasm_info_rvts/1, xa_be_wasm_info_pvts/1, xa_be_wasm_tys_to_vts/2, xa_be_wasm_info_rvt/1, xa_be_wasm_info_nres/1, xa_be_wasm_variadic_p/2, xa_be_wasm_emit_call_core/5, xa_be_wasm_emit_call/6, xa_be_wasm_clo_callee/6, xa_be_wasm_clo_argv/3, xa_be_wasm_emit_call_clo/6, xa_be_wasm_emit_alloc/6, xa_be_wasm_emit_alloc_fill/6, xa_be_wasm_emit_clo_new/6, xa_be_wasm_clo_fill/5, xa_be_wasm_op2/5, xa_be_wasm_alu/6, xa_be_wasm_cmp_vt/2, xa_be_wasm_cmp/6, xa_be_wasm_shift/5, xa_be_wasm_mul_ovf/4, xa_be_wasm_ovf/5, xa_be_wasm_divrem/5, xa_be_wasm_divrem_fallback/5, xa_be_wasm_sdiv_m1_fix/2, xa_be_wasm_fbin/6, xa_be_wasm_fminmax/4, xa_be_wasm_fcmp/4, xa_be_wasm_opty/2, xa_be_wasm_move/4, xa_be_wasm_ld64_off_stub/1, xa_be_wasm_st64_off_stub/1, xa_be_wasm_emit_load/4, xa_be_wasm_emit_store/4, xa_be_wasm_emit_store_wb/4, xa_be_wasm_tc_addr/5, xa_be_wasm_emit_tc_load/4, xa_be_wasm_emit_tc_store/4, xa_be_wasm_emit_mem_bulk/5, xa_be_wasm_emit_atomic/5, xa_be_wasm_sys_routine_p/1, xa_be_wasm_sys_const/1, xa_be_wasm_unsup_sys_msg/2, xa_be_wasm_emit_sys/6, xa_be_wasm_take_pad/3, xa_be_wasm_scrub/3, xa_be_wasm_slot_ids/3, xa_be_wasm_scrub_loop/5, xa_be_wasm_emit_arena_exit/6, xa_be_wasm_scrub_keep_stage/3, xa_be_wasm_keep_range/3, xa_be_wasm_unstage/4, xa_be_wasm_emit_unary/5, xa_be_wasm_emit_rotr32/4, xa_be_wasm_emit_select/4, xa_be_wasm_emit_sym_addr/4, xa_be_wasm_emit_nullary_call/6, xa_be_wasm_lower_inst/6, xa_be_wasm_ffi_vt/1, xa_be_wasm_emit_call_ext/6, xa_be_wasm_ext_args/5, xa_be_wasm_host_enter/3, xa_be_wasm_wslot_id/2, xa_be_wasm_ld_k_body/5, xa_be_wasm_ld_o_body/4, xa_be_wasm_st_k_body/5, xa_be_wasm_st_o_body/4, xa_be_wasm_ldx_k_body/6, xa_be_wasm_stx_k_body/6, xa_be_wasm_ldx_o_body/5, xa_be_wasm_stx_o_body/5, xa_be_wasm_ldx_spec_stub/4, xa_be_wasm_ldx_gen_stub/3, xa_be_wasm_stx_spec_stub/4, xa_be_wasm_stx_gen_stub/3, xa_be_wasm_shl3_chk_body/1, xa_be_wasm_tag_chk_body/2, xa_be_wasm_vec_wr_body/1, xa_be_wasm_stub_peep_live/2, xa_be_wasm_stub_peep_map/1, xa_be_wasm_peep_stub_loads/3, xa_be_wasm_peep_push_drop/2, xa_be_wasm_peep_copy_fwd/2, xa_be_wasm_pcp_ext/4]).
 
@@ -3788,24 +3788,44 @@ xa_be_wasm_cf_entry_imm(Xs, Np, Sc, Tc, Seen, Imm) ->
         end
     end.
 
-%% Invalidate all straight-line copy entries whose key or source equals written local `w`.
+%% Delete every dependent local `d` in `ds` whose active source in `av` is still `w`.
 % local
-xa_be_wasm_cf_kill(Ks, W, Av) ->
-    case (Ks =:= nil orelse Ks =:= []) of
+xa_be_wasm_cf_kill_deps(Ds, W, Av) ->
+    case (Ds =:= nil orelse Ds =:= []) of
         true -> Av;
-        false -> case ((al_car(Ks) =:= W) orelse (maps:get(al_car(Ks), Av, nil) =:= W)) of
-            true -> xa_be_wasm_cf_kill(al_cdr(Ks), W, maps:remove(al_car(Ks), Av));
-            false -> xa_be_wasm_cf_kill(al_cdr(Ks), W, Av)
-        end
+        false ->
+            D = al_car(Ds),
+            Cur = maps:get(D, Av, nil),
+            xa_be_wasm_cf_kill_deps(
+                al_cdr(Ds),
+                W,
+                case ((not (Cur =:= nil orelse Cur =:= [])) andalso (Cur =:= W)) of
+                    true -> maps:remove(D, Av);
+                    false -> Av
+                end
+            )
     end.
 
-%% Forward straight-line local copies (including across `call`) and entry-prefix immutable-parameter aliases.
+%% Invalidate `w` as both copy destination and copy source in amortized O(1) via reverse map `rev` (`src -> dsts`).
 % local
-xa_be_wasm_cf_rw(Xs, Imm, Av, Acc) ->
+xa_be_wasm_cf_kill(W, Av, Rev) ->
+    Av1 = case al_null(maps:get(W, Av, nil)) of
+        true -> Av;
+        false -> maps:remove(W, Av)
+    end,
+    Ds = maps:get(W, Rev, nil),
+    case (Ds =:= nil orelse Ds =:= []) of
+        true -> al_cons(Av1, Rev);
+        false -> al_cons(xa_be_wasm_cf_kill_deps(Ds, W, Av1), maps:remove(W, Rev))
+    end.
+
+%% Forward straight-line local copies (including across `call`) and entry-prefix immutable-parameter aliases in O(N).
+% local
+xa_be_wasm_cf_rw(Xs, Imm, Av, Rev, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
         false -> case al_pairp(al_car(Xs)) of
-            true -> xa_be_wasm_cf_rw(al_cdr(Xs), Imm, Av, al_cons(al_car(Xs), Acc));
+            true -> xa_be_wasm_cf_rw(al_cdr(Xs), Imm, Av, Rev, al_cons(al_car(Xs), Acc));
             false -> case (al_car(Xs) =:= 32) of
                 true -> R1 = xa_obj_wasm_pp_uleb(al_cdr(Xs), 0, 1),
                 V = al_car(R1),
@@ -3839,29 +3859,51 @@ xa_be_wasm_cf_rw(Xs, Imm, Av, Acc) ->
                                     al_cdr(D1),
                                     Imm,
                                     Av,
+                                    Rev,
                                     case (Op2 =:= 33) of
                                         true -> Da;
                                         false -> xa_obj_wasm_local_get(U, Da)
                                     end
                                 );
                             false ->
-                                Av1 = al_put(xa_be_wasm_cf_kill(maps:keys(Av), D, Av), D, U),
+                                Kr = xa_be_wasm_cf_kill(D, Av, Rev),
+                                Av1 = al_put(al_car(Kr), D, U),
+                                Prev = maps:get(U, al_cdr(Kr), nil),
+                                Rev1 = al_put(al_cdr(Kr), U, al_cons(D, case (Prev =:= nil orelse Prev =:= []) of
+    true -> nil;
+    false -> Prev
+end)),
                                 A1 = xa_obj_wasm_op_u(Op2, D, xa_obj_wasm_bs(lists:reverse(al_cdr(Sk)), xa_obj_wasm_local_get(U, Acc))),
-                                xa_be_wasm_cf_rw(al_cdr(D1), Imm, Av1, A1)
+                                xa_be_wasm_cf_rw(al_cdr(D1), Imm, Av1, Rev1, A1)
                         end;
-                    false -> xa_be_wasm_cf_rw(al_cdr(R1), Imm, Av, xa_obj_wasm_local_get(U, Acc))
+                    false -> xa_be_wasm_cf_rw(al_cdr(R1), Imm, Av, Rev, xa_obj_wasm_local_get(U, Acc))
                 end;
                 false -> case ((al_car(Xs) =:= 33) orelse (al_car(Xs) =:= 34)) of
                     true -> R1_1 = xa_obj_wasm_pp_uleb(al_cdr(Xs), 0, 1),
-                    Av1_1 = xa_be_wasm_cf_kill(maps:keys(Av), al_car(R1_1), Av),
-                    xa_be_wasm_cf_rw(al_cdr(R1_1), Imm, Av1_1, xa_obj_wasm_op_u(al_car(Xs), al_car(R1_1), Acc));
+                    Kr_1 = xa_be_wasm_cf_kill(al_car(R1_1), Av, Rev),
+                    xa_be_wasm_cf_rw(
+                        al_cdr(R1_1),
+                        Imm,
+                        al_car(Kr_1),
+                        al_cdr(Kr_1),
+                        xa_obj_wasm_op_u(al_car(Xs), al_car(R1_1), Acc)
+                    );
                     false -> Op = al_car(Xs),
                     Cp = xa_obj_wasm_pp_copy_imm(Op, al_cdr(Xs), al_cons(Op, Acc)),
-                    Av1_2 = case al_truthy(xa_obj_wasm_pp_copy_barrier_p(Op)) of
-                        true -> #{};
-                        false -> Av
-                    end,
-                    xa_be_wasm_cf_rw(al_car(Cp), Imm, Av1_2, al_cdr(Cp))
+                    Bar = xa_obj_wasm_pp_copy_barrier_p(Op),
+                    xa_be_wasm_cf_rw(
+                        al_car(Cp),
+                        Imm,
+                        case al_truthy(Bar) of
+                            true -> #{};
+                            false -> Av
+                        end,
+                        case al_truthy(Bar) of
+                            true -> #{};
+                            false -> Rev
+                        end,
+                        al_cdr(Cp)
+                    )
                 end
             end
         end
@@ -3871,7 +3913,7 @@ xa_be_wasm_cf_rw(Xs, Imm, Av, Acc) ->
 xa_be_wasm_peep_copy_fwd(Xs, Np) ->
     Cnt = xa_be_wasm_peep_count(Xs, #{}, #{}, #{}),
     Imm = xa_be_wasm_cf_entry_imm(Xs, Np, al_nth(1, Cnt), al_nth(2, Cnt), #{}, #{}),
-    xa_be_wasm_cf_rw(Xs, Imm, #{}, nil).
+    xa_be_wasm_cf_rw(Xs, Imm, #{}, #{}, nil).
 
 %% Swapped-operand equivalent for integer commutative/flippable binops and NaN-exact float comparisons, or -1.
 % local

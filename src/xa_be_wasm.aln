@@ -927,12 +927,17 @@
            (c (let ((v (get m sl))) (if (null v) 0 v))))
       (xa-be-wasm-slot-mult (cdr ks) slots (put m sl (fx+ c 1))))))
 
-;; Assign compacted shadow slots starting at `k` via greedy interference-graph coloring over `across`, returning `(slot-map . K)`.
+;; Assign compacted shadow slots starting at `k`, returning `(slot-map . K)`.
+;; Uses exact interference-graph coloring when `sum |across[sp]|^2 <= 2^20` (zero binary-size growth on real apps)
+;; and dispatches to the O(M + S log S + V log V) safepoint-interval linear-scan allocator above `2^20`.
 (def xa-be-wasm-assign-slots (keys across m k)
-  (if (null keys)
-    (cons m k)
-    (let ((adj (xa-be-wasm-build-adj keys across (map))))
-      (xa-be-wasm-color-loop (map-keys adj) adj m k k))))
+  (cond
+    ((null keys) (cons m k))
+    ((xa-be-wasm-slot-work-over-p keys across 0 1048576)
+     (xa-be-wasm-slot-scan-assign keys across m k))
+    (t
+     (let ((adj (xa-be-wasm-build-adj keys across (map))))
+       (xa-be-wasm-color-loop (map-keys adj) adj m k k)))))
 
 ;;; Constant rematerialization (as on native, docs/AIR.md): an h.const of nil or of a fixnum is never a heap pointer,
 ;;; so each use can re-emit its tagged word as an i64.const instead of reading a local. Such a value then needs no

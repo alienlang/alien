@@ -2611,6 +2611,140 @@
             (k1 (if (fx>= c k) (fx+ c 1) k)))
        (xa-be-wasm-color-loop (cdr names) adj (put m u c) base k1)))))
 
+;; Return t iff exact interference-graph work `sum |across[sp]|^2` exceeds `limit`, exiting early in O(M).
+(def xa-be-wasm-slot-work-over-p (keys across acc limit)
+  (if (null keys)
+    nil
+    (let* ((k (xa-list-len (get across (car keys))))
+           (rem (fx- limit acc)))
+      (if (fx> k 1073741823)
+        t
+        (let ((k2 (fx* k k)))
+          (if (fx> k2 rem)
+            t
+            (xa-be-wasm-slot-work-over-p (cdr keys) across (fx+ acc k2) limit)))))))
+
+;; Unwind explicit spine stack `stk` of `(val . left)` frames onto merged skew min-heap `res` (tail-recursive).
+(def- xa-be-wasm-fh-unwind (res stk)
+  (if (null stk)
+    res
+    (let ((fr (car stk)))
+      (xa-be-wasm-fh-unwind (list (car fr) res (cdr fr)) (cdr stk)))))
+
+;; Merge two persistent skew min-heaps `a` and `b` in amortized O(log K) (100% tail-recursive).
+(def- xa-be-wasm-fh-merge (a b stk)
+  (cond
+    ((null a) (xa-be-wasm-fh-unwind b stk))
+    ((null b) (xa-be-wasm-fh-unwind a stk))
+    ((fx<= (car a) (car b))
+     (xa-be-wasm-fh-merge (nth 2 a) b (cons (cons (car a) (nth 1 a)) stk)))
+    (t (xa-be-wasm-fh-merge a (nth 2 b) (cons (cons (car b) (nth 1 b)) stk)))))
+
+;; Wrap safepoint keys as `(key . key)` pairs for O(S log S) ascending sort via `xa-air-ra-sort-car`.
+(def- xa-be-wasm-slot-key-pairs (keys acc)
+  (if (null keys) acc (xa-be-wasm-slot-key-pairs (cdr keys) (cons (cons (car keys) (car keys)) acc))))
+
+;; Record safepoint ordinal `idx` into `first` and `last` span maps for every `val` name in `xs`.
+(def- xa-be-wasm-slot-span-xs (xs idx first last)
+  (if (null xs)
+    (cons first last)
+    (let* ((u (car xs))
+           (f1 (if (null (get first u)) (put first u idx) first)))
+      (xa-be-wasm-slot-span-xs (cdr xs) idx f1 (put last u idx)))))
+
+;; Walk sorted safepoint pairs `skeys` computing `(first . last)` ordinal span maps in O(sum |across[sp]|).
+(def- xa-be-wasm-slot-spans (skeys across idx first last)
+  (if (null skeys)
+    (cons first last)
+    (let* ((xs (get across (car (car skeys))))
+           (r (xa-be-wasm-slot-span-xs xs idx first last)))
+      (xa-be-wasm-slot-spans (cdr skeys) across (fx+ idx 1) (car r) (cdr r)))))
+
+;; Bucket unassigned variable names `ks` into `(l-starts l-ends s-starts s-ends)` maps in O(V):
+;; short intervals (`last - first <= 2`, <= 3 safepoints) use the recycled short pool `s-*`;
+;; long intervals (`last - first >= 3`, >= 4 safepoints) use the residency-protected long pool `l-*`.
+(def- xa-be-wasm-slot-buckets (ks first last m lstarts lends sstarts sends)
+  (if (null ks)
+    (list lstarts lends sstarts sends)
+    (let ((u (car ks)))
+      (if (not (null (get m u)))
+        (xa-be-wasm-slot-buckets (cdr ks) first last m lstarts lends sstarts sends)
+        (let ((fi (get first u))
+              (li (get last u)))
+          (if (fx<= (fx- li fi) 2)
+            (let ((sv (get sstarts fi))
+                  (sev (get sends li)))
+              (xa-be-wasm-slot-buckets (cdr ks) first last m lstarts lends
+                (put sstarts fi (cons u (if (null sv) nil sv)))
+                (put sends li (cons u (if (null sev) nil sev)))))
+            (let ((lv (get lstarts fi))
+                  (ev (get lends li)))
+              (xa-be-wasm-slot-buckets (cdr ks) first last m
+                (put lstarts fi (cons u (if (null lv) nil lv)))
+                (put lends li (cons u (if (null ev) nil ev)))
+                sstarts sends))))))))
+
+;; Collect all slot indices already occupied by pre-assigned entries in `m` into `acc`.
+(def- xa-be-wasm-slot-pre-used (ks m acc)
+  (if (null ks) acc (xa-be-wasm-slot-pre-used (cdr ks) m (put acc (get m (car ks)) t))))
+
+;; Advance fresh slot counter `nk` past any pre-assigned slot index present in `pre-used`.
+(def- xa-be-wasm-slot-next-free (nk pre-used)
+  (if (null (get pre-used nk)) nk (xa-be-wasm-slot-next-free (fx+ nk 1) pre-used)))
+
+;; Assign minimum available shadow slots to all variables starting at safepoint ordinal `idx`.
+(def- xa-be-wasm-slot-alloc-starts (us m fh nk pre-used)
+  (if (null us)
+    (list m fh nk)
+    (let ((u (car us)))
+      (if (null fh)
+        (let ((c (xa-be-wasm-slot-next-free nk pre-used)))
+          (xa-be-wasm-slot-alloc-starts (cdr us) (put m u c) nil (fx+ c 1) pre-used))
+        (xa-be-wasm-slot-alloc-starts (cdr us) (put m u (car fh))
+          (xa-be-wasm-fh-merge (nth 1 fh) (nth 2 fh) nil) nk pre-used)))))
+
+;; Release shadow slots of ending intervals back into skew min-heap `fh`.
+(def- xa-be-wasm-slot-free-ends (us m fh)
+  (if (null us)
+    fh
+    (xa-be-wasm-slot-free-ends (cdr us) m (xa-be-wasm-fh-merge (list (get m (car us)) nil nil) fh nil))))
+
+;; Release ending long intervals: retire as exclusive (`mult == 1`) while `excl > 0`, else push to `fhl`.
+(def- xa-be-wasm-slot-free-long (us m fhl excl)
+  (cond
+    ((null us) (cons fhl excl))
+    ((fx> excl 0) (xa-be-wasm-slot-free-long (cdr us) m fhl (fx- excl 1)))
+    (t (xa-be-wasm-slot-free-long (cdr us) m (xa-be-wasm-fh-merge (list (get m (car us)) nil nil) fhl nil) 0))))
+
+;; Sweep safepoint ordinals `idx..n-1` with disjoint long/short slot pools so long vals keep `mult == 1`.
+(def- xa-be-wasm-slot-sweep (idx n lstarts lends sstarts sends m fhl fhs nk excl pre-used)
+  (if (fx>= idx n)
+    (cons m nk)
+    (let* ((ls (get lstarts idx))
+           (r1 (if (null ls) (list m fhl nk) (xa-be-wasm-slot-alloc-starts ls m fhl nk pre-used)))
+           (ss (get sstarts idx))
+           (r2 (if (null ss) (list (nth 0 r1) fhs (nth 2 r1))
+                 (xa-be-wasm-slot-alloc-starts ss (nth 0 r1) fhs (nth 2 r1) pre-used)))
+           (m2 (nth 0 r2))
+           (se (get sends idx))
+           (fhs2 (if (null se) (nth 1 r2) (xa-be-wasm-slot-free-ends se m2 (nth 1 r2))))
+           (le (get lends idx))
+           (fr (if (null le) (cons (nth 1 r1) excl) (xa-be-wasm-slot-free-long le m2 (nth 1 r1) excl))))
+      (xa-be-wasm-slot-sweep (fx+ idx 1) n lstarts lends sstarts sends m2 (car fr) fhs2 (nth 2 r2) (cdr fr) pre-used))))
+
+;; O(M + S log S + V log V) residency-aware bucketed linear-scan allocator with exclusive-slot cap `excl-cap`.
+(def xa-be-wasm-slot-scan-assign-cap (keys across m base excl-cap)
+  (let* ((skeys (xa-air-ra-sort-car (xa-be-wasm-slot-key-pairs keys nil)))
+         (n (xa-list-len skeys))
+         (sp (xa-be-wasm-slot-spans skeys across 0 (map) (map)))
+         (bk (xa-be-wasm-slot-buckets (map-keys (car sp)) (car sp) (cdr sp) m (map) (map) (map) (map)))
+         (pre-used (if (fx= (map-len m) 0) (map) (xa-be-wasm-slot-pre-used (map-keys m) m (map)))))
+    (xa-be-wasm-slot-sweep 0 n (nth 0 bk) (nth 1 bk) (nth 2 bk) (nth 3 bk) m nil nil base excl-cap pre-used)))
+
+;; O(M + S log S + V log V) residency-aware linear-scan shadow-slot allocator over sorted safepoint intervals.
+(def xa-be-wasm-slot-scan-assign (keys across m base)
+  (xa-be-wasm-slot-scan-assign-cap keys across m base 512))
+
 ;; Build map `slot-idx -> owner-val-name` for all variables in safepoint `xs`.
 (def xa-be-wasm-ssync-owners (xs slots m)
   (if (null xs)

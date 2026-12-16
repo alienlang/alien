@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 170 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 171 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3350,23 +3350,33 @@ def xa_be_wasm_cf_entry_imm(xs, np, sc, tc, seen, imm):
         cp = xa_obj_wasm_pp_copy_imm(head(xs), tail(xs), None)
         return xa_be_wasm_cf_entry_imm(head(cp), np, sc, tc, seen, imm)
 
-# Invalidate all straight-line copy entries whose key or source equals written local `w`.
+# Delete every dependent local `d` in `ds` whose active source in `av` is still `w`.
 # local
-def xa_be_wasm_cf_kill(ks, w, av):
-    if (ks is None):
+def xa_be_wasm_cf_kill_deps(ds, w, av):
+    if (ds is None):
         return av
-    elif (al_num_eq(head(ks), w) or al_num_eq(av.get(head(ks)), w)):
-        return xa_be_wasm_cf_kill(tail(ks), w, map_del(av, head(ks)))
     else:
-        return xa_be_wasm_cf_kill(tail(ks), w, av)
+        d = head(ds)
+        cur = av.get(d)
+        return xa_be_wasm_cf_kill_deps(tail(ds), w, (map_del(av, d) if ((not (cur is None)) and al_num_eq(cur, w)) else av))
 
-# Forward straight-line local copies (including across `call`) and entry-prefix immutable-parameter aliases.
+# Invalidate `w` as both copy destination and copy source in amortized O(1) via reverse map `rev` (`src -> dsts`).
 # local
-def xa_be_wasm_cf_rw(xs, imm, av, acc):
+def xa_be_wasm_cf_kill(w, av, rev):
+    av1 = (av if (av.get(w) is None) else map_del(av, w))
+    ds = rev.get(w)
+    if (ds is None):
+        return cons(av1, rev)
+    else:
+        return cons(xa_be_wasm_cf_kill_deps(ds, w, av1), map_del(rev, w))
+
+# Forward straight-line local copies (including across `call`) and entry-prefix immutable-parameter aliases in O(N).
+# local
+def xa_be_wasm_cf_rw(xs, imm, av, rev, acc):
     if (xs is None):
         return reverse(acc)
     elif pairp(head(xs)):
-        return xa_be_wasm_cf_rw(tail(xs), imm, av, cons(head(xs), acc))
+        return xa_be_wasm_cf_rw(tail(xs), imm, av, rev, cons(head(xs), acc))
     elif al_num_eq(head(xs), 32):
         r1 = xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
         v = head(r1)
@@ -3380,28 +3390,31 @@ def xa_be_wasm_cf_rw(xs, imm, av, acc):
             d = head(d1)
             da = xa_obj_wasm_bs(reverse(tail(sk)), acc)
             if al_num_eq(d, u):
-                return xa_be_wasm_cf_rw(tail(d1), imm, av, (da if al_num_eq(op2, 33) else xa_obj_wasm_local_get(u, da)))
+                return xa_be_wasm_cf_rw(tail(d1), imm, av, rev, (da if al_num_eq(op2, 33) else xa_obj_wasm_local_get(u, da)))
             else:
-                av1 = map_put(xa_be_wasm_cf_kill(map_keys(av), d, av), d, u)
+                kr = xa_be_wasm_cf_kill(d, av, rev)
+                av1 = map_put(head(kr), d, u)
+                prev = tail(kr).get(u)
+                rev1 = map_put(tail(kr), u, cons(d, (None if (prev is None) else prev)))
                 a1 = xa_obj_wasm_op_u(op2, d, xa_obj_wasm_bs(reverse(tail(sk)), xa_obj_wasm_local_get(u, acc)))
-                return xa_be_wasm_cf_rw(tail(d1), imm, av1, a1)
+                return xa_be_wasm_cf_rw(tail(d1), imm, av1, rev1, a1)
         else:
-            return xa_be_wasm_cf_rw(tail(r1), imm, av, xa_obj_wasm_local_get(u, acc))
+            return xa_be_wasm_cf_rw(tail(r1), imm, av, rev, xa_obj_wasm_local_get(u, acc))
     elif (al_num_eq(head(xs), 33) or al_num_eq(head(xs), 34)):
         r1 = xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
-        av1 = xa_be_wasm_cf_kill(map_keys(av), head(r1), av)
-        return xa_be_wasm_cf_rw(tail(r1), imm, av1, xa_obj_wasm_op_u(head(xs), head(r1), acc))
+        kr = xa_be_wasm_cf_kill(head(r1), av, rev)
+        return xa_be_wasm_cf_rw(tail(r1), imm, head(kr), tail(kr), xa_obj_wasm_op_u(head(xs), head(r1), acc))
     else:
         op = head(xs)
         cp = xa_obj_wasm_pp_copy_imm(op, tail(xs), cons(op, acc))
-        av1 = ({} if al_truthy(xa_obj_wasm_pp_copy_barrier_p(op)) else av)
-        return xa_be_wasm_cf_rw(head(cp), imm, av1, tail(cp))
+        bar = xa_obj_wasm_pp_copy_barrier_p(op)
+        return xa_be_wasm_cf_rw(head(cp), imm, ({} if al_truthy(bar) else av), ({} if al_truthy(bar) else rev), tail(cp))
 
 # Entry-prefix immutable-param copy propagation and straight-line basic-block copy forwarding (pre-pp).
 def xa_be_wasm_peep_copy_fwd(xs, np):
     cnt = xa_be_wasm_peep_count(xs, {}, {}, {})
     imm = xa_be_wasm_cf_entry_imm(xs, np, nth(1, cnt), nth(2, cnt), {}, {})
-    return xa_be_wasm_cf_rw(xs, imm, {}, None)
+    return xa_be_wasm_cf_rw(xs, imm, {}, {}, None)
 
 # Swapped-operand equivalent for integer commutative/flippable binops and NaN-exact float comparisons, or -1.
 # local
