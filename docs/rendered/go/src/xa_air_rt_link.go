@@ -274,12 +274,12 @@ func xaAirRtFullDataFormsPal(pal any) any {
 	)
 }
 
-// Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w1s/w2s/w2p/pal routine lists (eager or lazy).
+// Internal helper assembling merged runtime forms with caller-supplied core/w1n/w1d/w1s/w2s/w2p/pal routine lists (eager or lazy).
 // local
-func xaAirRtFullMergedFormsWith(w1nRs any, w1dRs any, w1sRs any, w2sRs any, w2pRs any, palRs any) any {
+func xaAirRtFullMergedFormsWith(coreRs any, w1nRs any, w1dRs any, w1sRs any, w2sRs any, w2pRs any, palRs any) any {
 	dlist := xaAirRtFullDataForms()
 	routineLists := []any{
-		xaAirRtCoreRoutines(),
+		coreRs,
 		w1nRs,
 		w1dRs,
 		w1sRs,
@@ -296,6 +296,7 @@ func xaAirRtFullMergedFormsWith(w1nRs any, w1dRs any, w1sRs any, w2sRs any, w2pR
 // Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
 func xaAirRtFullMergedForms() any {
 	return xaAirRtFullMergedFormsWith(
+		xaAirRtCoreRoutines(),
 		xaAirRtW1nRoutines(),
 		xaAirRtW1dRoutines(),
 		xaAirRtW1sRoutines(),
@@ -305,9 +306,10 @@ func xaAirRtFullMergedForms() any {
 	)
 }
 
-// Lazy variant keeping w1_num, w1_data, w1_sys, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
+// Lazy variant keeping core, w1_num, w1_data, w1_sys, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
 func xaAirRtFullMergedFormsLazy() any {
 	return xaAirRtFullMergedFormsWith(
+		xaAirRtCoreRoutinesLazy(),
 		xaAirRtW1nRoutinesLazy(),
 		xaAirRtW1dRoutinesLazy(),
 		xaAirRtW1sRoutinesLazy(),
@@ -380,7 +382,7 @@ func xaAirRtFullMergedFormsForOpt(target any, lazyP any) any {
 			xaAirRtPalWinData(),
 		}
 		routineLists := []any{
-			xaAirRtCoreRoutines(),
+			func() any { if alTruthy(lazyP) { return xaAirRtCoreRoutinesLazy() }; return xaAirRtCoreRoutines() }(),
 			func() any { if alTruthy(lazyP) { return xaAirRtW1nRoutinesLazy() }; return xaAirRtW1nRoutines() }(),
 			func() any { if alTruthy(lazyP) { return xaAirRtW1dRoutinesLazy() }; return xaAirRtW1dRoutines() }(),
 			xaAirRtW1dAeadNonx64Stubs(),

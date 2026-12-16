@@ -167,33 +167,23 @@ function xaAirRtFullDataFormsPal(pal) {
   );
 }
 
-/** Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w1s/w2s/w2p/pal routine lists (eager or lazy). */
+/** Internal helper assembling merged runtime forms with caller-supplied core/w1n/w1d/w1s/w2s/w2p/pal routine lists (eager or lazy). */
 // local
-function xaAirRtFullMergedFormsWith(w1nRs, w1dRs, w1sRs, w2sRs, w2pRs, palRs) {
+function xaAirRtFullMergedFormsWith(coreRs, w1nRs, w1dRs, w1sRs, w2sRs, w2pRs, palRs) {
   const dlist = xaAirRtFullDataForms();
-  const routineLists = [
-    xaAirRtCoreRoutines(),
-    w1nRs,
-    w1dRs,
-    w1sRs,
-    xaAirRtW1fRoutines(),
-    xaAirRtW1uRoutines(),
-    w2sRs,
-    w2pRs,
-    palRs
-  ];
+  const routineLists = [coreRs, w1nRs, w1dRs, w1sRs, xaAirRtW1fRoutines(), xaAirRtW1uRoutines(), w2sRs, w2pRs, palRs];
   const routines = xaAirRtMergeRoutineGroups(routineLists, null);
   return xaAppendFast(dlist, routines);
 }
 
 /** Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL. */
 function xaAirRtFullMergedForms() {
-  return xaAirRtFullMergedFormsWith(xaAirRtW1nRoutines(), xaAirRtW1dRoutines(), xaAirRtW1sRoutines(), xaAirRtW2sRoutines(), xaAirRtW2pRoutines(), xaAirRtPalRoutines());
+  return xaAirRtFullMergedFormsWith(xaAirRtCoreRoutines(), xaAirRtW1nRoutines(), xaAirRtW1dRoutines(), xaAirRtW1sRoutines(), xaAirRtW2sRoutines(), xaAirRtW2pRoutines(), xaAirRtPalRoutines());
 }
 
-/** Lazy variant keeping w1_num, w1_data, w1_sys, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable. */
+/** Lazy variant keeping core, w1_num, w1_data, w1_sys, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable. */
 function xaAirRtFullMergedFormsLazy() {
-  return xaAirRtFullMergedFormsWith(xaAirRtW1nRoutinesLazy(), xaAirRtW1dRoutinesLazy(), xaAirRtW1sRoutinesLazy(), xaAirRtW2sRoutinesLazy(), xaAirRtW2pRoutinesLazy(), xaAirRtPalRoutinesLazy());
+  return xaAirRtFullMergedFormsWith(xaAirRtCoreRoutinesLazy(), xaAirRtW1nRoutinesLazy(), xaAirRtW1dRoutinesLazy(), xaAirRtW1sRoutinesLazy(), xaAirRtW2sRoutinesLazy(), xaAirRtW2pRoutinesLazy(), xaAirRtPalRoutinesLazy());
 }
 
 /** Adds the arch-specific hand-assembled trampolines (GC, closure call, try/unwind, clone, JIT, longjmp) to a label map. */
@@ -266,7 +256,7 @@ function xaAirRtFullMergedFormsForOpt(target, lazyP) {
       xaAirRtPalWinData()
     ];
     const routineLists = [
-      xaAirRtCoreRoutines(),
+      (al_truthy(lazyP) ? xaAirRtCoreRoutinesLazy() : xaAirRtCoreRoutines()),
       (al_truthy(lazyP) ? xaAirRtW1nRoutinesLazy() : xaAirRtW1nRoutines()),
       (al_truthy(lazyP) ? xaAirRtW1dRoutinesLazy() : xaAirRtW1dRoutines()),
       xaAirRtW1dAeadNonx64Stubs(),
