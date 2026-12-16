@@ -579,11 +579,12 @@
          (od-x64 (sh/which "objdump"))
          (f0b (if (stringp od-x64)
                 (let* ((dd (sh/exec-cmd (list od-x64 "-d" "--disassemble=direct-alloc-gc" bxs) ""))
-                       (fd (at dd 1))
-                       (cd (count-substr fd "<rt_alloc>" 0 0)))
+                       (dls (s/split-lines (at dd 1)))
+                       (cd (count-call-target dls "<rt_alloc>" 0))
+                       (cja (count-insn-mn dls "ja" 0)))
                   (chk (cat "same x64 -Os binary direct-alloc-gc emits direct call rt_alloc (calls=" (str cd) ", 0 ja)")
-                    (and (fx= (at dd 0) 0) (fx= cd 1) (fx= (count-substr fd "\tja " 0 0) 0))
-                    (cat "cd=" (str cd) " ja=" (str (count-substr fd "\tja " 0 0))) f0))
+                    (and (fx= (at dd 0) 0) (fx= cd 1) (fx= cja 0))
+                    (cat "cd=" (str cd) " ja=" (str cja)) f0))
                 (skip-chk "same x64 -Os binary direct-alloc-gc disassembly" "objdump" f0)))
          (r1 (sh/exec-cmd (list bx1 "--call" "main") ""))
          (r2 (sh/exec-cmd (list bx2 "--call" "main") ""))
@@ -710,30 +711,33 @@
                    ta-os))
          (f2 (if (stringp od-x64)
                (let* ((dx (sh/exec-cmd (list od-x64 "-d" "--disassemble=xfn_1" tx-os) ""))
-                      (fx (at dx 1))
-                      (cx (count-substr fx "<rt_err_i64_val>" 0 0))
+                      (fxls (s/split-lines (at dx 1)))
+                      (cx (count-call-target fxls "<rt_err_i64_val>" 0))
+                      (ct (count-insn-mn-prefix fxls "test" 0))
                       (dd (sh/exec-cmd (list od-x64 "-d" "--disassemble=xfn_2" tx-os) ""))
-                      (fd (at dd 1))
-                      (cd (count-substr fd "<rt_alloc>" 0 0)))
+                      (fdls (s/split-lines (at dd 1)))
+                      (cd (count-call-target fdls "<rt_alloc>" 0))
+                      (cja (count-insn-mn fdls "ja" 0)))
                  (->> f1
                    (chk (cat "x64 5-param check5 shares 1 rt_err_i64_val trap (got " (str cx) ")")
-                     (and (fx= (at dx 0) 0) (fx= cx 1) (fx>= (count-substr fx "\ttest " 0 0) 5))
-                     (cat "cx=" (str cx)))
+                     (and (fx= (at dx 0) 0) (fx= cx 1) (fx>= ct 5))
+                     (cat "cx=" (str cx) " test=" (str ct)))
                    (chk (cat "x64 -Os direct-alloc-probe calls rt_alloc directly (got " (str cd) " call, 0 ja)")
-                     (and (fx= (at dd 0) 0) (fx= cd 1) (fx= (count-substr fd "\tja " 0 0) 0))
-                     (cat "cd=" (str cd) " ja=" (str (count-substr fd "\tja " 0 0))))))
+                     (and (fx= (at dd 0) 0) (fx= cd 1) (fx= cja 0))
+                     (cat "cd=" (str cd) " ja=" (str cja)))))
                (skip-chk "x64 objdump shared trap + alloc-direct" "objdump" f1))))
     (if (stringp od-a64)
       (let* ((da (sh/exec-cmd (list od-a64 "-d" "--disassemble=xfn_1" ta-os) ""))
-             (fa (at da 1))
-             (ca (count-substr fa "<rt_err_i64_val>" 0 0))
+             (fals (s/split-lines (at da 1)))
+             (ca (count-call-target fals "<rt_err_i64_val>" 0))
+             (ctst (count-insn-mn fals "tst" 0))
              (di (sh/exec-cmd (list od-a64 "-d" "--disassemble=xa_init_program" ta-os) ""))
-             (fi (at di 1))
-             (ci (count-substr fi "<rt_intern_buf>" 0 0)))
+             (fils (s/split-lines (at di 1)))
+             (ci (count-call-target fils "<rt_intern_buf>" 0)))
         (->> f2
           (chk (cat "a64 5-param check5 shares 1 rt_err_i64_val trap (got " (str ca) ")")
-            (and (fx= (at da 0) 0) (fx= ca 1) (fx>= (count-substr fa "\ttst\t" 0 0) 5))
-            (cat "ca=" (str ca)))
+            (and (fx= (at da 0) 0) (fx= ca 1) (fx>= ctst 5))
+            (cat "ca=" (str ca) " tst=" (str ctst)))
           (chk (cat "a64 xa_init_program uses packed 1-call rt_intern_buf loop (got " (str ci) ")")
             (and (fx= (at di 0) 0) (fx= ci 1))
             (cat "ci=" (str ci)))))
@@ -896,6 +900,14 @@
     (let ((p (parse-disasm-insn (car ls))))
       (count-insn-mn (cdr ls) want-mn (if (and (pairp p) (equal (car p) want-mn)) (fx+ acc 1) acc)))))
 
+;; Count parsed disassembly instruction lines whose mnemonic starts with `prefix` (handles `test`/`testb`/`testq`).
+(def- count-insn-mn-prefix ((ls (list str)) (prefix str) (acc i64)) -> i64
+  (if (null ls)
+    acc
+    (let ((p (parse-disasm-insn (car ls))))
+      (count-insn-mn-prefix (cdr ls) prefix
+        (if (and (pairp p) (s/starts-with (car p) prefix)) (fx+ acc 1) acc)))))
+
 ;; True when parsed disassembly mnemonic `mn` is any x86-64 or AArch64 control-flow branch/jump instruction.
 (def- branch-mn-p ((mn str)) -> bool
   (or (s/starts-with mn "j") (equal mn "b") (equal mn "br")
@@ -959,6 +971,14 @@
       (s/starts-with mn "cmov") (equal mn "cset") (equal mn "csel")
       (s/starts-with mn "ldur") (s/starts-with mn "stur")))
 
+;; True when direct branch `ops` targets exact hex address `veneer-addr` (handles both GNU and `0x`-prefixed llvm-objdump).
+(def- veneer-tgt-match-p ((ops str) (veneer-addr str)) -> bool
+  (if (fx= (len veneer-addr) 0)
+    nil
+    (let ((want (hex-to-i64 veneer-addr 0 0))
+          (got (parse-branch-tgt-addr ops)))
+      (and (fx>= want 0) (fx= got want)))))
+
 ;; True when parsed instruction line `ln` is an off-allowlist transfer OR an unclassified (closed-world rejected) opcode.
 (def- bad-transfer-line-p ((ln str) (allow (list str)) (self-sym str) (veneer-addr str)) -> bool
   (let ((p (parse-disasm-insn ln)))
@@ -972,7 +992,7 @@
           ((branch-mn-p mn)
            (not (or (equal base-sym self-sym)
                     (sym-in-list-p exact-sym allow)
-                    (and (fx> (len veneer-addr) 0) (equal mn "b.ls") (s/starts-with ops (cat veneer-addr " "))))))
+                    (and (equal mn "b.ls") (veneer-tgt-match-p ops veneer-addr)))))
           ((non-transfer-mn-p mn) nil)
           (t t))))))
 
@@ -1143,7 +1163,13 @@
                       (not (direct-alloc-must-call-p inv-ripjmp))
                       (not (direct-alloc-must-call-p inv-trapoff))
                       (fx= (count-call-target (list "  410:\te9 00 00 \tjmp 0x1234 <rt_alloc>" "  414:\t14000001 \tb 0x1234 <rt_alloc>") "<rt_alloc>" 0) 0)
-                      (fx= (count-call-target (list "  410: e8 00 00 00 00    call 0x1234 <rt_alloc>" "  414:\t94000001 \tbl 0x1234 <rt_alloc>") "<rt_alloc>" 0) 2))
+                      (fx= (count-call-target (list "  410: e8 00 00 00 00    call 0x1234 <rt_alloc>" "  414:\t94000001 \tbl 0x1234 <rt_alloc>") "<rt_alloc>" 0) 2)
+                      (not (bad-transfer-line-p "  4132b4: 54fffbc9 \tb.ls\t0x41322c <direct-alloc-gc+0xc>" gcloop-allow "gc-loop" "41322c"))
+                      (not (bad-transfer-line-p "  4132b4:\t54fffbc9 \tb.ls\t41322c <direct-alloc-gc+0xc> // b.plast" gcloop-allow "gc-loop" "41322c"))
+                      (bad-transfer-line-p "  4132b4: 54fffbc9 \tb.ls\t0x413228 <direct-alloc-gc+0x8>" gcloop-allow "gc-loop" "41322c")
+                      (bad-transfer-line-p "  4132b4: 54fffbc9 \tb.ls\t*0x41322c <direct-alloc-gc+0xc>" gcloop-allow "gc-loop" "41322c")
+                      (fx= (count-insn-mn (list "  418216: 77 50 \tja\t0x418268 <direct-alloc-gc+0x68>") "ja" 0) 1)
+                      (fx= (count-insn-mn-prefix (list "  418200: 40 f6 c6 07 \ttestb\t$0x7, %sil" "  418204: 48 f7 c7 07 00 00 00 \ttest   $0x7,%rdi") "test" 0) 2))
                  "disasm parser self-check failed")
                (chk "compile isolated gc_direct x64 -Os -g --verify-ir" (fx= (at cx 0) 0) (at cx 2))
                (chk "compile isolated gc_direct a64 -Os -g --verify-ir" (fx= (at ca 0) 0) (at ca 2))))
