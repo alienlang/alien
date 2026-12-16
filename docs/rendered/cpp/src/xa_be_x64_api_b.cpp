@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 242 fns, 0 structs | 3 effectful]
+// [Alien pure view (cpp) | 241 fns, 0 structs | 3 effectful]
 
 #include <any>
 #include <cstddef>
@@ -661,41 +661,19 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// One pruning pass of greatest-fixpoint single-value analysis over `deps`, returning `(list sv-m1 next-deps changed-p)`.
-[[nodiscard]] AlVal xa_be_x64_sv_prune_pass(auto deps, auto sv_m, auto keep, auto chg) {
-  if (al_is_null(deps)) {
-    return al_list(sv_m, keep, chg);
-  } else {
-    const auto ent = al_head(deps);
-    const auto flbl = al_head(ent);
-    if (!(al_has(sv_m, flbl))) {
-      return xa_be_x64_sv_prune_pass(al_tail(deps), sv_m, keep, chg);
-    } else if (al_truthy(xa_air_pwf_ro_cs_in_p(al_tail(ent), sv_m))) {
-      return xa_be_x64_sv_prune_pass(al_tail(deps), sv_m, al_cons(ent, keep), chg);
-    } else {
-      return xa_be_x64_sv_prune_pass(al_tail(deps), al_del(sv_m, flbl), keep, true);
-    }
-  }
-}
-
-/// Iterate single-value tailcall pruning to a fixed point.
+/// Propagate single-value tailcall disqualifications to a fixed point in strict O(V+E) via reverse-edge worklist.
 [[nodiscard]] AlVal xa_be_x64_sv_fixpoint(auto deps, auto sv_m) {
-  const auto pr = xa_be_x64_sv_prune_pass(deps, sv_m, nullptr, nullptr);
-  if (al_truthy(al_nth(int64_t{2}, pr))) {
-    return xa_be_x64_sv_fixpoint(al_nth(int64_t{1}, pr), al_nth(int64_t{0}, pr));
+  if (al_is_null(deps)) {
+    return sv_m;
   } else {
-    return al_nth(int64_t{0}, pr);
+    return xa_be_x64_sv_worklist(deps, sv_m);
   }
 }
 
-/// Compute the exact set of module function labels guaranteed to return with `gs:[224] == 0`.
+/// Compute the exact set of module function labels guaranteed to return with `gs:[224] == 0` in O(V+E).
 [[nodiscard]] AlVal xa_be_x64_compute_sv_lbls(auto funcs, auto fn_lbl_map) {
   const auto ir = xa_be_x64_sv_init_loop(funcs, fn_lbl_map, AlMap{}, nullptr);
-  if (al_is_null(al_tail(ir))) {
-    return al_head(ir);
-  } else {
-    return xa_be_x64_sv_fixpoint(al_tail(ir), al_head(ir));
-  }
+  return xa_be_x64_sv_fixpoint(al_tail(ir), al_head(ir));
 }
 
 /// Classify a call for transitive GC analysis. Only explicit, audited runtime
@@ -5412,8 +5390,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     [[maybe_unused]] const auto _x_th_4 = xa_be_x64_jit_need_irs(top_n, local_lbls, _x_th_3);
     return xa_be_x64_jit_need_lbls(udata_n, local_lbls, _x_th_4);
   }();
-  const auto ext_tbl = al_if((al_len(need) == int64_t{0}), [&]() { return AlMap{}; }, [&]() { return xa_be_x64_jit_ext_need(symalist, need, AlMap{}); });
-  const auto jc = al_list(local_lbls, ext_tbl, jitvbase);
+  const auto ext_tbl0 = al_if((al_len(need) == int64_t{0}), [&]() { return AlMap{}; }, [&]() { return xa_be_x64_jit_ext_need(symalist, need, AlMap{}); });
+  const auto bp = xa_be_x64_jit_boot_trap_patch(top_n, udata_n, local_lbls, need, ext_tbl0, symalist);
+  const auto top_n_2 = al_nth(int64_t{0}, bp);
+  const auto udata_n_2 = al_nth(int64_t{1}, bp);
+  const auto local_lbls_2 = al_nth(int64_t{2}, bp);
+  const auto ext_tbl = al_nth(int64_t{3}, bp);
+  const auto jc = al_list(local_lbls_2, ext_tbl, jitvbase);
   const auto sst0 = xa_stream_new(int64_t{0}, ext_tbl);
   const auto r1 = xa_be_x64_jit_stream_irs(u_n, jc, int64_t{0}, AlMap{}, nullptr, sst0);
   const auto r2 = xa_be_x64_jit_stream_irs(
@@ -5425,7 +5408,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     al_nth(int64_t{0}, r1)
   );
   const auto r3 = xa_be_x64_jit_stream_irs(
-    top_n,
+    top_n_2,
     jc,
     al_nth(int64_t{1}, r2),
     al_nth(int64_t{2}, r2),
@@ -5436,7 +5419,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto sst4 = al_if(al_is_null(ven_rev), [&]() { return al_nth(int64_t{0}, r3); }, [&]() { return xa_stream_add_ir(al_reverse(ven_rev), jitvbase, al_nth(int64_t{0}, r3)); });
   return xa_stream_finish_jit(
     sst4,
-    xa_be_x64_jit_rewrite_data(udata_n, local_lbls, ext_tbl, nullptr),
+    xa_be_x64_jit_rewrite_data(udata_n_2, local_lbls_2, ext_tbl, nullptr),
     jitvbase
   );
 }

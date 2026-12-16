@@ -42,6 +42,9 @@ private fun xavAmirRtUseMask(tgt: String): Long {
         tgt == "rt_unwind_return" -> {
             return 128L
         }
+        (tgt == "rt_err_i64_val" || tgt == "rt_err_val") -> {
+            return 128L
+        }
         xavTrapLabelP(tgt) != null -> {
             return 0L
         }

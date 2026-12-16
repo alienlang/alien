@@ -2903,7 +2903,9 @@ xav_x64_lower_edges() ->
         ["trap", stack, [add, [call, "rt_sb_stack_err"]], [remove]],
         ["trap", fuel, [add, [call, "rt_sandbox_fuel_err"]], [remove]],
         ["trap", oom, [add, [call, "rt_gc_oom"]], [remove]],
-        ["trap", user, [add, [call, "rt_b_error"]], [remove]],
+        ["trap", match_arity, [add, [call, "rt_err_match_arity"]], [remove]],
+        ["trap", match_fail, [add, [call, "rt_err_match_fail"]], [remove]],
+        ["trap", user, [add, [call, "rt_b_error"], [call, "rt_err_val"]], [remove]],
         ["unreachable", always, [add, [call, "rt_err_type"]], [remove]],
         ["h.catch-ret", 'values-0-1', [add, [tail, "rt_unwind_return"]], [remove]],
         [

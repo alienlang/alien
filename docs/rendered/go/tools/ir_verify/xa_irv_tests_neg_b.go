@@ -5558,6 +5558,30 @@ func xavAirNegGroup31() []any {
 			[]any{19, 5},
 			[]any{7, "rt_tail_guard"},
 		),
+		xavAmirNeg(
+			"air-mir-neg-s7-err-val-raw",
+			"xfn_s7_506",
+			0,
+			true,
+			[]any{0, "xfn_s7_506"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 0},
+			[]any{4, 7, 4194309},
+			[]any{9, "rt_err_val"},
+		),
+		xavAmirNeg(
+			"air-mir-neg-s7-err-val-tc",
+			"xfn_s7_507",
+			0,
+			true,
+			[]any{0, "xfn_s7_507"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 0},
+			[]any{70, 7, 0},
+			[]any{9, "rt_err_val"},
+		),
 	}
 }
 

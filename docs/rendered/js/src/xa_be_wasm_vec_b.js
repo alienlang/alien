@@ -1619,7 +1619,10 @@ function xaBeWasmGdTagTail(insts, ni) {
   }
 }
 
-/** Return `imm-data` label if `eb` is a 0-param non-handler block doing `h.const (imm-data K)` + `trap user_str`, else nil. */
+/**
+ * Return `imm-data` label if `eb` is a 0-param non-handler block doing `h.const (imm-data K)` + `trap user_str`,
+ * or a 0-inst 0-arg `match_arity` / `match_fail` trap block, else nil (`type` keeps single-newline `rt_err_type`).
+ */
 function xaBeWasmGdErrStr(eb) {
   if (((eb === null) ||
     pairp(xaAirBlkParams(eb)) ||
@@ -1627,8 +1630,23 @@ function xaBeWasmGdErrStr(eb) {
     return null;
   } else {
     const is = xaAirBlkInsts(eb);
+    const ni = xaAirVNinsts(is);
     const tm = xaAirBlkTerm(eb);
-    if (((xaAirVNinsts(is) === 1n) && (!(tm === null)) && al_equal(al_str(xaAirTermOp(tm)), "trap"))) {
+    if (((ni === 0n) && (!(tm === null)) && al_equal(al_str(xaAirTermOp(tm)), "trap"))) {
+      const ta = xaAirTermArgs(tm);
+      if ((xaListLen(ta) === 1n)) {
+        const k = al_str(xaAirVOpArg1(head(ta)));
+        if (al_equal(k, "match_arity")) {
+          return "rt_d_msg_match_arity";
+        } else if (al_equal(k, "match_fail")) {
+          return "rt_d_msg_match_fail";
+        } else {
+          return null;
+        }
+      } else {
+        return null;
+      }
+    } else if (((ni === 1n) && (!(tm === null)) && al_equal(al_str(xaAirTermOp(tm)), "trap"))) {
       const i0 = xaAirVInstAt(is, 0n);
       const dn = xaAirSroaDst1(i0);
       const a0 = xaAirInstArgs(i0);
@@ -2537,7 +2555,11 @@ function xaBeWasmGdOutlineBlks(blks, bi, nb, bmap, uc, dm, vt, nid, acc) {
       const err = nth(1n, nth(2n, ta));
       const eb = (bmap.get(err) ?? null);
       const estr = xaBeWasmGdErrStr(eb);
-      const rtypeP = ((!(estr === null)) ? xaBeWasmGdIsRtypeErrP(estr, dm) : null);
+      const rtypeP = (
+        (!(estr === null))
+          ? (al_equal(estr, "rt_d_msg_type") ? true : xaBeWasmGdIsRtypeErrP(estr, dm))
+          : null
+      );
       const subLen = (
         ((k === 5n) && al_truthy(rtypeP))
           ? xaBeWasmGdMatchSub104((bmap.get(ok) ?? null), v, err, bmap, uc)

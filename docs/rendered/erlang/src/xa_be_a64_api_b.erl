@@ -3716,6 +3716,8 @@ xa_be_a64_compact_exit_trap_p(Tgt) ->
             (Tgt =:= "rt_fx_ovf") orelse
             (Tgt =:= "rt_err_i64raw_ovf") orelse
             (Tgt =:= "rt_err_type") orelse
+            (Tgt =:= "rt_err_match_arity") orelse
+            (Tgt =:= "rt_err_match_fail") orelse
             (Tgt =:= "rt_err_pair") orelse
             (Tgt =:= "rt_err_not_num") orelse
             (Tgt =:= "rt_err_i64_val") orelse
@@ -4578,11 +4580,15 @@ xa_be_a64_compile_air_fn_sv_ipra(AirLFn0, FnLblMap, DataMap, Cmod, FastRaP, Chec
                 true -> IrThr;
                 false -> xa_be_a64_peep_post(IrThr)
             end,
-            IrPair = case al_truthy(LeafCabiP) of
+            IrSprel = case (al_truthy(IsrP) orelse al_truthy(LeafCabiP) orelse al_truthy(EvP)) of
                 true -> IrPost;
+                false -> xa_be_a64_sp_rel_deep_slots(IrPost, Fr)
+            end,
+            IrPair = case al_truthy(LeafCabiP) of
+                true -> IrSprel;
                 false ->
                     xa_be_a64_peep_pair_ldst_bp(
-                        IrPost,
+                        IrSprel,
                         case HasVol of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> IsrP end,
                         BpLbls
                     )
@@ -4627,9 +4633,16 @@ xa_be_a64_compile_air_fn_sv_ipra(AirLFn0, FnLblMap, DataMap, Cmod, FastRaP, Chec
                 true -> IrPp;
                 false -> xa_be_a64_compact_raw_frame(IrPp, NoTcP, NoguardP, xa_be_a64_fr_counted_p(Fr), HasFp, IpraLblM)
             end,
-            IrList = case al_truthy(IsrP) of
+            IrDts = case (al_truthy(IsrP) orelse
+                al_truthy(LeafCabiP) orelse
+                al_truthy(EvP) orelse
+                al_truthy(xa_air_dt_unsafe_p(Blks, 0, Nblks))) of
                 true -> IrList0;
-                false -> xa_be_a64_peep_strip_ft_b(IrList0)
+                false -> xa_be_a64_dedup_trap_stubs(IrList0)
+            end,
+            IrList = case al_truthy(IsrP) of
+                true -> IrDts;
+                false -> xa_be_a64_peep_strip_ft_b(IrDts)
             end,
             MinGuard = case al_truthy(xa_be_a64_fr_frameless_p(Fr)) of
                 true -> 0;

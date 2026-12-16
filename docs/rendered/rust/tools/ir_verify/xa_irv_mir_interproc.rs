@@ -58,6 +58,8 @@ fn xav_amir_rt_use_mask(tgt: String) -> i64 {
         192
     } else if (tgt == "rt_unwind_return") {
         128
+    } else if ((tgt == "rt_err_i64_val") || (tgt == "rt_err_val")) {
+        128
     } else if al_truthy(&(xav_trap_label_p(tgt))) {
         0
     } else if (tgt == "rt_tail_guard") {

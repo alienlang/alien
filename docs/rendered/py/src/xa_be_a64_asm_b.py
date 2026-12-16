@@ -1418,7 +1418,6 @@ def xa_be_a64_peep_ctop_store_p(ins):
     )
 
 # True when `xs` writes the TC catch-record top `[x28 + 208]`, disabling trap deduplication across handler depths.
-# local
 def xa_be_a64_peep_has_catch_top_p(xs):
     if (xs is None):
         return None
@@ -2885,22 +2884,31 @@ def xa_be_a64_peep_noreturn_trap_p(lbl):
                             (
                                 al_equal(lbl, "rt_err_type") or
                                 (
-                                    al_equal(lbl, "rt_err_pair") or
+                                    al_equal(lbl, "rt_err_match_arity") or
                                     (
-                                        al_equal(lbl, "rt_err_not_num") or
+                                        al_equal(lbl, "rt_err_match_fail") or
                                         (
-                                            al_equal(lbl, "rt_err_i64_val") or
+                                            al_equal(lbl, "rt_err_val") or
                                             (
-                                                al_equal(lbl, "rt_prim_oob") or
+                                                al_equal(lbl, "rt_err_pair") or
                                                 (
-                                                    al_equal(lbl, "rt_div_zero") or
+                                                    al_equal(lbl, "rt_err_not_num") or
                                                     (
-                                                        al_equal(lbl, "rt_err_arity") or
+                                                        al_equal(lbl, "rt_err_i64_val") or
                                                         (
-                                                            al_equal(lbl, "rt_err_i64raw_ovf") or
+                                                            al_equal(lbl, "rt_prim_oob") or
                                                             (
-                                                                al_equal(lbl, "rt_sb_cap_err") or
-                                                                (al_equal(lbl, "rt_gc_oom") or al_equal(lbl, "rt_err_catch_depth"))
+                                                                al_equal(lbl, "rt_div_zero") or
+                                                                (
+                                                                    al_equal(lbl, "rt_err_arity") or
+                                                                    (
+                                                                        al_equal(lbl, "rt_err_i64raw_ovf") or
+                                                                        (
+                                                                            al_equal(lbl, "rt_sb_cap_err") or
+                                                                            (al_equal(lbl, "rt_gc_oom") or al_equal(lbl, "rt_err_catch_depth"))
+                                                                        )
+                                                                    )
+                                                                )
                                                             )
                                                         )
                                                     )

@@ -1774,10 +1774,11 @@ fun xaBeA64CompileJitFromCmod(cmod0: Any?, symalist: Any?, jitvbase: Any?): Any?
     val ipr = xaBeA64InitProgramIrAs("xa_init_program", null, cmod0c, topFn, fnLblMap)
     val modf = ipr.first
     val initIr = ipr.second
-    val codeForms = reverse(xaAirRtPalConcatRev(topIrs, xaRevPrepend(initIr, xaAirRtPalConcatRev(uIrs, null))))
-    val udata = xaBeA64X86dataToA64Loop(xaBuildUserData(modf), null)
+    val codeForms0 = reverse(xaAirRtPalConcatRev(topIrs, xaRevPrepend(initIr, xaAirRtPalConcatRev(uIrs, null))))
+    val udata0 = xaBeA64X86dataToA64Loop(xaBuildUserData(modf), null)
     val extTbl = xaO2FwdAlistToMap(symalist, emptyMap())
-    return xaBeA64EmitJit(codeForms, udata, extTbl, jitvbase)
+    val bp = xaBeA64JitBootTrapPatch(codeForms0, udata0, extTbl)
+    return xaBeA64EmitJit(bp.first, bp.second, extTbl, jitvbase)
 }
 
 // Compile raw Alien AST forms (with macro/std expansion and type inference) into an in-process AArch64 JIT image.

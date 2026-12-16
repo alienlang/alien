@@ -328,7 +328,15 @@ func xaBeWasmDataConst(lbl any, boxed any, fx any, mc any, acc any) any {
 	dm := alGet(fx, "dm")
 	entry := func() any { if (dm == nil) { return nil }; return alGet(dm, lbl) }()
 	if (entry == nil) {
-		panic(alCat("unsupported on wasm32: unresolved AIR data label ", alStr(lbl)))
+		if alEqual(lbl, "rt_d_msg_match_arity") {
+			return xaBeWasmStrConst("Match error: corrupted ADT arity", mc, acc)
+		} else if alEqual(lbl, "rt_d_msg_match_fail") {
+			return xaBeWasmStrConst("Match failure", mc, acc)
+		} else if alEqual(lbl, "rt_d_msg_type") {
+			return xaBeWasmStrConst("Runtime type error\n", mc, acc)
+		} else {
+			panic(alCat("unsupported on wasm32: unresolved AIR data label ", alStr(lbl)))
+		}
 	} else {
 		kind := nth(0, entry)
 		payload := nth(1, entry)
@@ -4093,7 +4101,7 @@ func xaBeWasmPcpSinkSet(pRev any, after any, np any, gcnt any, stubM any, acc an
 
 // Single pass of extended post-coloring peepholes over forward `(loc/call/dbg/byte)` stream `xs`.
 // local
-func xaBeWasmPcpExtPass(xs any, np any, gcnt any, stubM any, cstk any, acc any, chg any) any {
+func xaBeWasmPcpExtPass(xs any, np any, gcnt any, stubM any, compactP any, cstk any, acc any, chg any) any {
 	if (xs == nil) {
 		return alCons(acc, chg)
 	} else {
@@ -4124,12 +4132,12 @@ func xaBeWasmPcpExtPass(xs any, np any, gcnt any, stubM any, cstk any, acc any, 
 					}
 				}()
 				if (!(m == nil)) {
-					return xaBeWasmPcpExtPass(alHead(m), np, gcnt, stubM, cstk, alTail(m), true)
+					return xaBeWasmPcpExtPass(alHead(m), np, gcnt, stubM, compactP, cstk, alTail(m), true)
 				} else {
-					return xaBeWasmPcpExtPass(alTail(xs), np, gcnt, stubM, cstk, alCons(x, acc), chg)
+					return xaBeWasmPcpExtPass(alTail(xs), np, gcnt, stubM, compactP, cstk, alCons(x, acc), chg)
 				}
 			} else {
-				return xaBeWasmPcpExtPass(alTail(xs), np, gcnt, stubM, cstk, alCons(x, acc), chg)
+				return xaBeWasmPcpExtPass(alTail(xs), np, gcnt, stubM, compactP, cstk, alCons(x, acc), chg)
 			}
 		} else if ((x == 65) || (x == 66)) {
 			cp0 := xaObjWasmPpCopyImm(x, alTail(xs), []any{x})
@@ -4150,13 +4158,14 @@ func xaBeWasmPcpExtPass(xs any, np any, gcnt any, stubM any, cstk any, acc any, 
 				},
 			)
 			if (!(m == nil)) {
-				return xaBeWasmPcpExtPass(alHead(m), np, gcnt, stubM, cstk, alTail(m), true)
+				return xaBeWasmPcpExtPass(alHead(m), np, gcnt, stubM, compactP, cstk, alTail(m), true)
 			} else {
 				return xaBeWasmPcpExtPass(
 					alHead(cp0),
 					np,
 					gcnt,
 					stubM,
+					compactP,
 					cstk,
 					xaObjWasmBs(reverse(alTail(cp0)), acc),
 					chg,
@@ -4165,16 +4174,34 @@ func xaBeWasmPcpExtPass(xs any, np any, gcnt any, stubM any, cstk any, acc any, 
 		} else if (x == 69) {
 			m := xaBeWasmPcpEqz(alTail(xs), cstk, acc)
 			if (!(m == nil)) {
-				return xaBeWasmPcpExtPass(alHead(m), np, gcnt, stubM, cstk, alTail(m), true)
+				return xaBeWasmPcpExtPass(alHead(m), np, gcnt, stubM, compactP, cstk, alTail(m), true)
 			} else {
-				return xaBeWasmPcpExtPass(alTail(xs), np, gcnt, stubM, cstk, alCons(69, acc), chg)
+				return xaBeWasmPcpExtPass(alTail(xs), np, gcnt, stubM, compactP, cstk, alCons(69, acc), chg)
 			}
 		} else if (x == 167) {
 			m := xaBeWasmPeepWrapExt(alTail(xs), acc)
 			if (!(m == nil)) {
-				return xaBeWasmPcpExtPass(nth(0, m), np, gcnt, stubM, cstk, nth(2, m), true)
+				return xaBeWasmPcpExtPass(nth(0, m), np, gcnt, stubM, compactP, cstk, nth(2, m), true)
 			} else {
-				return xaBeWasmPcpExtPass(alTail(xs), np, gcnt, stubM, cstk, alCons(167, acc), chg)
+				return xaBeWasmPcpExtPass(alTail(xs), np, gcnt, stubM, compactP, cstk, alCons(167, acc), chg)
+			}
+		} else if (alTruthy(compactP) && (x == 15) && (cstk == nil) && (xaBeWasmPcpNext(alTail(xs), nil) == nil)) {
+			return xaBeWasmPcpExtPass(alTail(xs), np, gcnt, stubM, compactP, cstk, acc, true)
+		} else if (x == 5) {
+			nx := func() any { if (pairp(cstk) && (alHead(cstk) == 3)) { return xaBeWasmPcpNext(alTail(xs), nil) }; return nil }()
+			if ((!(nx == nil)) && (!pairp(alHead(alHead(nx)))) && (alHead(alHead(nx)) == 11)) {
+				return xaBeWasmPcpExtPass(
+					alHead(nx),
+					np,
+					gcnt,
+					stubM,
+					compactP,
+					cstk,
+					xaObjWasmBs(reverse(alTail(nx)), acc),
+					true,
+				)
+			} else {
+				return xaBeWasmPcpExtPass(alTail(xs), np, gcnt, stubM, compactP, cstk, alCons(5, acc), chg)
 			}
 		} else {
 			cp := xaObjWasmPpCopyImm(x, alTail(xs), alCons(x, acc))
@@ -4183,7 +4210,9 @@ func xaBeWasmPcpExtPass(xs any, np any, gcnt any, stubM any, cstk any, acc any, 
 					return alCons(func() any { if (pairp(alTail(xs)) && (!pairp(alHead(alTail(xs)))) && (alHead(alTail(xs)) == 64)) { return 0 }; return 2 }(), cstk)
 				} else if (x == 3) {
 					return alCons(func() any { if (pairp(alTail(xs)) && (!pairp(alHead(alTail(xs)))) && (alHead(alTail(xs)) == 64)) { return 1 }; return 2 }(), cstk)
-				} else if ((x == 4) || (x == 6)) {
+				} else if (x == 4) {
+					return alCons(func() any { if (pairp(alTail(xs)) && (!pairp(alHead(alTail(xs)))) && (alHead(alTail(xs)) == 64)) { return 3 }; return 2 }(), cstk)
+				} else if (x == 6) {
 					return alCons(2, cstk)
 				} else if ((x == 11) || (x == 24)) {
 					if pairp(cstk) {
@@ -4195,30 +4224,30 @@ func xaBeWasmPcpExtPass(xs any, np any, gcnt any, stubM any, cstk any, acc any, 
 					return cstk
 				}
 			}()
-			return xaBeWasmPcpExtPass(alHead(cp), np, gcnt, stubM, cstk2, alTail(cp), chg)
+			return xaBeWasmPcpExtPass(alHead(cp), np, gcnt, stubM, compactP, cstk2, alTail(cp), chg)
 		}
 	}
 }
 
 // Fixpoint driver for extended post-coloring peepholes on reversed `crev`.
 // local
-func xaBeWasmPcpExtFix(crev any, np any, stubM any, fuel any) any {
+func xaBeWasmPcpExtFix(crev any, np any, stubM any, compactP any, fuel any) any {
 	if (fuel <= 0) {
 		return crev
 	} else {
 		fwd := reverse(crev)
 		gcnt := xaBeWasmPcpGcnt(fwd, map[any]any{})
-		r := xaBeWasmPcpExtPass(fwd, np, gcnt, stubM, nil, nil, nil)
+		r := xaBeWasmPcpExtPass(fwd, np, gcnt, stubM, compactP, nil, nil, nil)
 		if (!alTruthy(alTail(r))) {
 			return alHead(r)
 		} else {
-			return xaBeWasmPcpExtFix(xaBeWasmPostColorPeep(alHead(r)), np, stubM, alWrap((fuel - 1)))
+			return xaBeWasmPcpExtFix(xaBeWasmPostColorPeep(alHead(r)), np, stubM, compactP, alWrap((fuel - 1)))
 		}
 	}
 }
 
-// Run extended post-coloring peepholes (tee-set-get, duplicate const/get stores, generalized spg, i64ne0) on `crev`.
-func xaBeWasmPcpExt(crev any, np any, stubM any) any {
-	return xaBeWasmPcpExtFix(crev, np, stubM, 4)
+// Run extended post-coloring peepholes (tee-set-get, duplicate const/get stores, generalized spg, i64ne0, tail-ret) on `crev`.
+func xaBeWasmPcpExt(crev any, np any, stubM any, compactP any) any {
+	return xaBeWasmPcpExtFix(crev, np, stubM, compactP, 4)
 }
 

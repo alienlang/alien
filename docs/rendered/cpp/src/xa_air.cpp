@@ -1838,6 +1838,8 @@ template <typename A = AlVal, typename B = AlVal>
     al_equal(name, "stack") ||
     al_equal(name, "fuel") ||
     al_equal(name, "oom") ||
+    al_equal(name, "match_arity") ||
+    al_equal(name, "match_fail") ||
     al_equal(name, "user"));
 }
 

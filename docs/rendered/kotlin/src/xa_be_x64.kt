@@ -1080,7 +1080,12 @@ fun xaBeX64TermStageNeed(term: Any?): Any? {
             }
             op == "trap" -> {
                 if (pairp(args) && xaAirVOpArg1(args.first).toString() == "user") {
-                    return xaBeX64Max2(0L, xaListLen(args) - 1L)
+                    val na = xaListLen(args) - 1L
+                    if (na == 1L) {
+                        return 0L
+                    } else {
+                        return xaBeX64Max2(0L, na)
+                    }
                 } else {
                     return 0L
                 }

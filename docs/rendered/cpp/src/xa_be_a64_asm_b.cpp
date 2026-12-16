@@ -2257,7 +2257,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// True when `xs` writes the TC catch-record top `[x28 + 208]`, disabling trap deduplication across handler depths.
-// local
 [[nodiscard]] AlVal xa_be_a64_peep_has_catch_top_p(auto xs) {
   if (al_is_null(xs)) {
     return nullptr;
@@ -6251,6 +6250,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
     (al_equal(lbl, "rt_sb_stack_err") ||
       al_equal(lbl, "rt_sandbox_fuel_err") ||
       al_equal(lbl, "rt_err_type") ||
+      al_equal(lbl, "rt_err_match_arity") ||
+      al_equal(lbl, "rt_err_match_fail") ||
+      al_equal(lbl, "rt_err_val") ||
       al_equal(lbl, "rt_err_pair") ||
       al_equal(lbl, "rt_err_not_num") ||
       al_equal(lbl, "rt_err_i64_val") ||

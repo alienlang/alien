@@ -3534,6 +3534,8 @@ fun xaBeA64CompactExitTrapP(tgt: Any?): Any? {
             tgt == "rt_fx_ovf" ||
             tgt == "rt_err_i64raw_ovf" ||
             tgt == "rt_err_type" ||
+            tgt == "rt_err_match_arity" ||
+            tgt == "rt_err_match_fail" ||
             tgt == "rt_err_pair" ||
             tgt == "rt_err_not_num" ||
             tgt == "rt_err_i64_val" ||
@@ -4317,7 +4319,8 @@ private fun xaBeA64CompileAirFnSvIpra(airLFn0: Any?, fnLblMap: Any?, dataMap: An
         val irThr = xaBeA64PeepThreadJmpsLate(irScm, bpLbls)
         val hasVol = xaBeA64FnHasVolP(blks, 0L, nblks)
         val irPost = if (isrP != null) irThr else xaBeA64PeepPost(irThr)
-        val irPair = if (leafCabiP != null) irPost else xaBeA64PeepPairLdstBp(irPost, (hasVol != null || isrP != null), bpLbls)
+        val irSprel = if (isrP != null || leafCabiP != null || evP != null) irPost else xaBeA64SpRelDeepSlots(irPost, fr)
+        val irPair = if (leafCabiP != null) irSprel else xaBeA64PeepPairLdstBp(irSprel, (hasVol != null || isrP != null), bpLbls)
         val irRelo = if (isrP != null) irPair else xaBeA64PeepFinalReloads(irPair, safeSlotMin, null)
         val noTcP = xaAirVHasAttrP(xaAirFnAttrs(airLFn), "no-tc")
         val singleRetP = (noTcP != null &&
@@ -4345,7 +4348,8 @@ private fun xaBeA64CompileAirFnSvIpra(airLFn0: Any?, fnLblMap: Any?, dataMap: An
         val nGcSlots = xaBeA64FrNTot(fr)
         val totBytes = xaBeA64FrTotBelow(fr)
         val irList0 = if (isrP != null || leafCabiP != null) irPp else xaBeA64CompactRawFrame(irPp, noTcP, noguardP, xaBeA64FrCountedP(fr), hasFp, ipraLblM)
-        val irList = if (isrP != null) irList0 else xaBeA64PeepStripFtB(irList0)
+        val irDts = if (isrP != null || leafCabiP != null || evP != null || (xaAirDtUnsafeP(blks, 0L, nblks)) != null) irList0 else xaBeA64DedupTrapStubs(irList0)
+        val irList = if (isrP != null) irDts else xaBeA64PeepStripFtB(irDts)
         val minGuard = if (xaBeA64FrFramelessP(fr) != null) 0L else totBytes + 16L
         val chk = if (checkP != null) xaBeA64CheckIrFull(irList, xaBeA64FrCountedP(fr), nGcSlots, noguardP, minGuard) else Pair(true, null)
         val dfin = xaDwsA64FinishFn(

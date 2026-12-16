@@ -1300,61 +1300,10 @@ fun xaBeX64PeepRtSvP(lbl: Any?): Any? {
         lbl[0] == 114L &&
         lbl[1] == 116L &&
         lbl[2] == 95L &&
-        (run {
-            when (lbl[3]) {
-                97L -> {
-                    (lbl == "rt_add2" || lbl == "rt_add2_fold")
-                }
-                98L -> {
-                    (lbl == "rt_b_vec_ref" ||
-                        lbl == "rt_b_at" ||
-                        lbl == "rt_b_cons" ||
-                        lbl == "rt_b_vec2" ||
-                        lbl == "rt_b_equal" ||
-                        lbl == "rt_b_str_eq" ||
-                        lbl == "rt_b_bytes_skip_ws" ||
-                        lbl == "rt_b_bytes_find_html_special" ||
-                        lbl == "rt_b_bytes_scan_atom" ||
-                        lbl == "rt_b_bytes_find_byte" ||
-                        lbl == "rt_b_map_get" ||
-                        lbl == "rt_b_map_put" ||
-                        lbl == "rt_b_map_get_id_sub" ||
-                        lbl == "rt_b_map_get_sym_raw" ||
-                        lbl == "rt_b_map_has_sym_raw" ||
-                        lbl == "rt_b_map_get_str_sub" ||
-                        lbl == "rt_b_reverse" ||
-                        lbl == "rt_b_substring")
-                }
-                99L -> {
-                    lbl == "rt_cmp"
-                }
-                100L -> {
-                    lbl == "rt_div2"
-                }
-                101L -> {
-                    lbl == "rt_equal_bool"
-                }
-                102L -> {
-                    lbl == "rt_fbip_reverse"
-                }
-                109L -> {
-                    (lbl == "rt_mul2" || lbl == "rt_mod2" || lbl == "rt_mul2_fold")
-                }
-                110L -> {
-                    lbl == "rt_neg"
-                }
-                115L -> {
-                    (lbl == "rt_sub2" ||
-                        lbl == "rt_str_append2" ||
-                        lbl == "rt_sub2_fold" ||
-                        lbl == "rt_str_range_to_sym" ||
-                        lbl == "rt_str_range_to_str")
-                }
-                else -> {
-                    null
-                }
-            }
-        }) != null)
+        (xaSetHas(
+            lbl,
+            " rt_add2 rt_add2_fold rt_alloc rt_alloc_slow rt_b_vec_ref rt_b_vec2 rt_b_at rt_b_cons rt_b_equal rt_b_str_eq rt_b_bytes_skip_ws rt_b_bytes_find_html_special rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_map_get rt_b_map_put rt_b_map_get_raw rt_b_map_get_sym_raw rt_b_map_get_id_sub rt_b_map_get_str_sub rt_b_map_has rt_b_map_has_sym_raw rt_b_map_del rt_b_map_keys rt_b_make_map rt_b_reverse rt_b_substring rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_char_code_at rt_b_char_code rt_b_int rt_b_string_ref rt_b_car rt_b_cdr rt_b_bytes_concat rt_b_string_append rt_b_string_downcase rt_b_format_sexp rt_b_str rt_b_sym rt_b_len rt_b_length rt_b_nth rt_b_elt rt_b_member rt_b_append rt_b_assoc rt_b_put rt_cmp rt_div2 rt_equal_bool rt_fbip_reverse rt_fbip_map_put rt_mul2 rt_mod2 rt_mul2_fold rt_neg rt_sub2 rt_str_append2 rt_sub2_fold rt_str_range_to_sym rt_str_range_to_str "
+        )) != null)
 }
 
 // Fold `(148 r base idx sc disp)` (`lea-sib`) + following load `(2/38/135 r r disp2)` into one direct SIB load.
@@ -5278,6 +5227,8 @@ private fun xaBeX64NoreturnRt0P(nm: Any?): Any? {
             nm == "rt_err_i64raw_ovf" ||
             nm == "rt_err_type" ||
             nm == "rt_err_type_val" ||
+            nm == "rt_err_match_arity" ||
+            nm == "rt_err_match_fail" ||
             nm == "rt_err_not_num" ||
             nm == "rt_err_not_num_val" ||
             nm == "rt_err_pair" ||

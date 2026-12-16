@@ -3911,6 +3911,8 @@ func xaBeA64CompactExitTrapP(tgt any) any {
 			alEqual(tgt, "rt_fx_ovf") ||
 			alEqual(tgt, "rt_err_i64raw_ovf") ||
 			alEqual(tgt, "rt_err_type") ||
+			alEqual(tgt, "rt_err_match_arity") ||
+			alEqual(tgt, "rt_err_match_fail") ||
 			alEqual(tgt, "rt_err_pair") ||
 			alEqual(tgt, "rt_err_not_num") ||
 			alEqual(tgt, "rt_err_i64_val") ||
@@ -4788,7 +4790,8 @@ func xaBeA64CompileAirFnSvIpra(airLFn0 any, fnLblMap any, dataMap any, cmod any,
 		irThr := xaBeA64PeepThreadJmpsLate(irScm, bpLbls)
 		hasVol := xaBeA64FnHasVolP(blks, 0, nblks)
 		irPost := func() any { if alTruthy(isrP) { return irThr }; return xaBeA64PeepPost(irThr) }()
-		irPair := func() any { if alTruthy(leafCabiP) { return irPost }; return xaBeA64PeepPairLdstBp(irPost, alOr(hasVol, func() any { return isrP }), bpLbls) }()
+		irSprel := func() any { if (alTruthy(isrP) || alTruthy(leafCabiP) || alTruthy(evP)) { return irPost }; return xaBeA64SpRelDeepSlots(irPost, fr) }()
+		irPair := func() any { if alTruthy(leafCabiP) { return irSprel }; return xaBeA64PeepPairLdstBp(irSprel, alOr(hasVol, func() any { return isrP }), bpLbls) }()
 		irRelo := func() any { if alTruthy(isrP) { return irPair }; return xaBeA64PeepFinalReloads(irPair, safeSlotMin, nil) }()
 		noTcP := xaAirVHasAttrP(xaAirFnAttrs(airLFn), "no-tc")
 		singleRetP := alAnd(
@@ -4828,7 +4831,17 @@ func xaBeA64CompileAirFnSvIpra(airLFn0 any, fnLblMap any, dataMap any, cmod any,
 		nGcSlots := xaBeA64FrNTot(fr)
 		totBytes := xaBeA64FrTotBelow(fr)
 		irList0 := func() any { if (alTruthy(isrP) || alTruthy(leafCabiP)) { return irPp }; return xaBeA64CompactRawFrame(irPp, noTcP, noguardP, xaBeA64FrCountedP(fr), hasFp, ipraLblM) }()
-		irList := func() any { if alTruthy(isrP) { return irList0 }; return xaBeA64PeepStripFtB(irList0) }()
+		irDts := func() any {
+			if (alTruthy(isrP) ||
+				alTruthy(leafCabiP) ||
+				alTruthy(evP) ||
+				alTruthy(xaAirDtUnsafeP(blks, 0, nblks))) {
+				return irList0
+			} else {
+				return xaBeA64DedupTrapStubs(irList0)
+			}
+		}()
+		irList := func() any { if alTruthy(isrP) { return irDts }; return xaBeA64PeepStripFtB(irDts) }()
 		minGuard := func() any { if alTruthy(xaBeA64FrFramelessP(fr)) { return 0 }; return alWrap((totBytes + 16)) }()
 		chk := func() any { if alTruthy(checkP) { return xaBeA64CheckIrFull(irList, xaBeA64FrCountedP(fr), nGcSlots, noguardP, minGuard) }; return alCons(true, nil) }()
 		dfin := xaDwsA64FinishFn(

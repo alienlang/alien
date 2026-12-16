@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 191 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 202 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -508,6 +508,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 [[nodiscard]] AlVal xa_be_wasm_init_heap_pages(auto mc);
 [[nodiscard]] AlVal xa_be_wasm_env_import_p(auto imps, auto field);
 [[nodiscard]] AlVal xa_be_wasm_quote_refs_list(auto xs, auto mod, auto ref);
+[[nodiscard]] AlVal xa_be_wasm_promo_take_k(auto xs, auto lim, auto acc);
 [[nodiscard]] AlVal xa_be_wasm_mcu_int_params_ok_p(auto ps);
 [[nodiscard]] AlVal xa_be_wasm_mcu_scalar_ty_p(auto ty);
 [[nodiscard]] AlVal xa_be_wasm_peel_bits_insts(auto aliases, auto acc);
@@ -988,8 +989,25 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   }
 }
 
-/// Whole 64 KiB pages the runtime maps above the static image while it starts (rt_init_main_tc): the --gc-size
-/// nursery (when uses-heap) plus the symbol table (4 KiB under --wasm-embedded, 135168 B otherwise, when uses-syms).
+/// Sum exact startup perm-slab bytes needed by `rt_init_syms_wasm` across `xsyms` (`32 + ((len + 24) & -8)` per symbol).
+// local
+[[nodiscard]] AlVal xa_be_wasm_init_sym_slab_bytes(auto xsyms, auto acc) {
+  if (al_is_null(xsyms)) {
+    return acc;
+  } else {
+    const auto e = al_head(xsyms);
+    const auto nm = al_if(al_is_pair(e), [&]() { return al_tail(e); }, [&]() { return ""; });
+    const auto n = (al_is_str(nm) ? al_len(nm) : int64_t{0});
+    return xa_be_wasm_init_sym_slab_bytes(
+      al_tail(xsyms),
+      al_fx_add(acc, al_fx_add(int64_t{32}, (al_fx_add(n, int64_t{24}) & int64_t{-8})))
+    );
+  }
+}
+
+/// Whole 64 KiB pages the runtime maps above the static image while it starts (rt_init_main_tc + rt_init_syms_wasm):
+/// the --gc-size nursery (when uses-heap), the symbol table (4 KiB under --wasm-embedded, 135168 B otherwise, when
+/// uses-syms), and the page-rounded startup permanent symbol slab.
 [[nodiscard]] AlVal xa_be_wasm_init_heap_pages(auto mc) {
   const auto caps = al_get(mc, "caps");
   const auto use_h = (al_is_null(caps) || (!(al_is_null(al_get(caps, "uses-heap")))));
@@ -1017,12 +1035,23 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       return int64_t{0};
     }
   }();
-  const auto tot = al_fx_add(h_b, s_b);
-  if (tot <= int64_t{0}) {
-    return int64_t{0};
-  } else {
-    return al_div(al_fx_add(tot, int64_t{65535}), int64_t{65536});
-  }
+  const auto cm = al_get(mc, "cmod");
+  const auto syms = [&]() -> AlVal {
+    if (!al_truthy(use_s)) {
+      return nullptr;
+    } else if (al_has(mc, "live-syms")) {
+      return al_get(mc, "live-syms");
+    } else if (al_is_null(cm)) {
+      return nullptr;
+    } else {
+      return xa_cmod_xcmsymord(cm);
+    }
+  }();
+  const auto slab_b = al_if(al_truthy(use_s), [&]() { return xa_be_wasm_init_sym_slab_bytes(syms, int64_t{0}); }, [&]() { return int64_t{0}; });
+  const auto nur_p = al_if((h_b <= int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return al_div(al_fx_add(h_b, int64_t{65535}), int64_t{65536}); });
+  const auto sym_p = al_if((s_b <= int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return al_div(al_fx_add(s_b, int64_t{65535}), int64_t{65536}); });
+  const auto slab_p = al_if((slab_b <= int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return al_div(al_fx_add(slab_b, int64_t{65535}), int64_t{65536}); });
+  return al_fx_add(nur_p, al_fx_add(sym_p, slab_p));
 }
 
 /// True when an import entry of `imps` (`(module field ...)`) is `env.<field>`.
@@ -2688,6 +2717,232 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 
 /// Generate compact `xa_init_program`: loops over packed symbol/BigInt blobs and initializes only live quotes/tops.
 /// Records `(live-syms live-bigs live-quos has-init)` in `mc3`; returns `(cons record mc3)`.
+/// Count `(0 3 41 (a32 lbl 0))` loads of `"rt_val_t"`, `"rt_val_empty_str"`, and `"xsym_*"` inside reversed body `rev`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_promo_scan_body(auto rev, auto m) {
+  if (al_is_null(rev) ||
+    al_is_null(al_tail(rev)) ||
+    al_is_null(al_tail(al_tail(rev))) ||
+    al_is_null(al_tail(al_tail(al_tail(rev))))) {
+    return m;
+  } else {
+    const auto b0 = al_head(rev);
+    const auto b1 = al_head(al_tail(rev));
+    const auto b2 = al_nth(int64_t{2}, rev);
+    const auto a3 = al_nth(int64_t{3}, rev);
+    if (al_equal(b0, int64_t{0}) &&
+      al_equal(b1, int64_t{3}) &&
+      al_equal(b2, int64_t{41}) &&
+      al_is_pair(a3) &&
+      al_eq(al_head(a3), al_sym("a32")) &&
+      al_equal(al_nth(int64_t{2}, a3), int64_t{0}) &&
+      al_truthy([&]() -> AlVal {
+        const auto lbl = al_nth(int64_t{1}, a3);
+        return al_and(
+          al_is_str(lbl),
+          [&]() -> AlVal {
+            return (al_equal(lbl, "rt_val_t") ||
+              al_equal(lbl, "rt_val_empty_str") ||
+              al_string_eq_at(lbl, int64_t{0}, "xsym_"));
+          }
+        );
+      }())) {
+      const auto lbl = al_nth(int64_t{1}, a3);
+      const auto c0 = al_get(m, lbl);
+      return xa_be_wasm_promo_scan_body(
+        al_tail(al_tail(al_tail(al_tail(rev)))),
+        al_put(m, lbl, al_if(al_is_null(c0), [&]() { return int64_t{1}; }, [&]() { return al_fx_add(c0, int64_t{1}); }))
+      );
+    } else {
+      return xa_be_wasm_promo_scan_body(al_tail(rev), m);
+    }
+  }
+}
+
+/// Scan a list of compiled Wasm function records `recs` counting promotable cell loads.
+// local
+[[nodiscard]] AlVal xa_be_wasm_promo_scan_recs(auto recs, auto m) {
+  if (al_is_null(recs)) {
+    return m;
+  } else {
+    const auto r = al_head(recs);
+    const auto nm = al_nth(int64_t{0}, r);
+    if (al_equal(nm, "__wasm_rt_init") ||
+      al_equal(nm, "xa_init_program") ||
+      al_equal(nm, "rt_init_main_tc")) {
+      return xa_be_wasm_promo_scan_recs(al_tail(recs), m);
+    } else {
+      return xa_be_wasm_promo_scan_recs(
+        al_tail(recs),
+        xa_be_wasm_promo_scan_body(al_nth(int64_t{4}, r), m)
+      );
+    }
+  }
+}
+
+/// Collect `((-cnt . lbl) . lbl)` entries for `xsym_*` labels occurring `>= 3` times.
+// local
+[[nodiscard]] AlVal xa_be_wasm_promo_sym_ents(auto ks, auto cnt_m, auto acc) {
+  if (al_is_null(ks)) {
+    return acc;
+  } else {
+    const auto k = al_head(ks);
+    const auto c = al_get(cnt_m, k);
+    return xa_be_wasm_promo_sym_ents(
+      al_tail(ks),
+      cnt_m,
+      al_if((al_string_eq_at(k, int64_t{0}, "xsym_") && (!al_is_null(c)) && (c >= int64_t{3})), [&]() { return al_cons(al_cons(al_cons(al_fx_sub(int64_t{0}, c), k), k), acc); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Deterministic comparator on `((-cnt . lbl) . lbl)`: highest frequency first, then label name ascending.
+// local
+[[nodiscard]] AlVal xa_be_wasm_promo_lt(auto a, auto b) {
+  const auto ka = al_head(a);
+  const auto kb = al_head(b);
+  return al_or(
+    (al_head(ka) < al_head(kb)),
+    [&]() -> AlVal {
+      return al_and(
+        (al_head(ka) == al_head(kb)),
+        [&]() -> AlVal {
+          return xa_be_wasm_str_lt(
+            al_tail(ka),
+            al_tail(kb),
+            int64_t{0},
+            al_len(al_tail(ka)),
+            al_len(al_tail(kb))
+          );
+        }
+      );
+    }
+  );
+}
+
+/// Insert `e` into a descending-priority list `top` capped at `lim` elements (strictly O(lim) = O(1) for lim=30).
+// local
+[[nodiscard]] AlVal xa_be_wasm_promo_ins_k(auto e, auto top, auto lim, auto acc) {
+  if (lim <= int64_t{0}) {
+    return al_reverse(acc);
+  } else if (al_is_null(top)) {
+    return al_reverse(al_cons(e, acc));
+  } else if (al_truthy(xa_be_wasm_promo_lt(e, al_head(top)))) {
+    return xa_be_wasm_promo_take_k(top, al_fx_sub(lim, int64_t{1}), al_cons(e, acc));
+  } else {
+    return xa_be_wasm_promo_ins_k(
+      e,
+      al_tail(top),
+      al_fx_sub(lim, int64_t{1}),
+      al_cons(al_head(top), acc)
+    );
+  }
+}
+
+/// Append at most `lim` elements from `xs` onto reversed accumulator `acc` and reverse.
+// local
+[[nodiscard]] AlVal xa_be_wasm_promo_take_k(auto xs, auto lim, auto acc) {
+  if ((lim <= int64_t{0}) || al_is_null(xs)) {
+    return al_reverse(acc);
+  } else {
+    return xa_be_wasm_promo_take_k(
+      al_tail(xs),
+      al_fx_sub(lim, int64_t{1}),
+      al_cons(al_head(xs), acc)
+    );
+  }
+}
+
+/// Select the top `lim` (30) symbol candidates in one O(S * lim) = O(S) pass without sorting all S symbols.
+// local
+[[nodiscard]] AlVal xa_be_wasm_promo_top_k(auto es, auto lim, auto top) {
+  if (al_is_null(es)) {
+    return top;
+  } else {
+    return xa_be_wasm_promo_top_k(
+      al_tail(es),
+      lim,
+      xa_be_wasm_promo_ins_k(al_head(es), top, lim, nullptr)
+    );
+  }
+}
+
+/// Assign consecutive Wasm global indices `gidx..` to at most `rem` sorted `xsym_*` entries.
+// local
+[[nodiscard]] AlVal xa_be_wasm_promo_assign_syms(auto es, auto rem, auto gidx, auto pm, auto ps_rev) {
+  if (al_is_null(es) || (rem <= int64_t{0})) {
+    return al_list(gidx, pm, al_reverse(ps_rev));
+  } else {
+    const auto lbl = al_tail(al_head(es));
+    return xa_be_wasm_promo_assign_syms(
+      al_tail(es),
+      al_fx_sub(rem, int64_t{1}),
+      al_fx_add(gidx, int64_t{1}),
+      al_put(pm, lbl, gidx),
+      al_cons(al_cons(lbl, gidx), ps_rev)
+    );
+  }
+}
+
+/// Build `--wasm-compact` global promotion plan for `rt_val_t`, `rt_val_empty_str`, and top-30 frozen `xsym_*` slots;
+/// stores `"promo-m"`, `"promo-rt"`, `"promo-syms"`, and `"promo-n"` on `mc`.
+[[nodiscard]] AlVal xa_be_wasm_build_promo_plan(auto recs, auto mc) {
+  if (!(al_truthy(xa_be_wasm_o(mc, "compact")))) {
+    return mc;
+  } else {
+    const auto cnt_m = xa_be_wasm_promo_scan_recs(recs, AlMap{});
+    const auto gbase = al_fx_add((al_truthy(xa_be_wasm_has_tg_p(mc)) ? int64_t{30} : int64_t{28}), (al_truthy(xa_be_wasm_has_imp_p(mc)) ? int64_t{6} : int64_t{0}));
+    const auto has_t = [&]() -> AlVal {
+      const auto c = al_get(cnt_m, "rt_val_t");
+      return ((!al_is_null(c)) && (c >= int64_t{2}));
+    }();
+    const auto has_e = [&]() -> AlVal {
+      const auto c = al_get(cnt_m, "rt_val_empty_str");
+      return ((!al_is_null(c)) && (c >= int64_t{2}));
+    }();
+    const auto g1 = al_if(al_truthy(has_t), [&]() { return al_fx_add(gbase, int64_t{1}); }, [&]() { return gbase; });
+    const auto pm1 = al_if(al_truthy(has_t), [&]() { return al_put(AlMap{}, "rt_val_t", gbase); }, [&]() { return AlMap{}; });
+    const auto pr1 = al_if(al_truthy(has_t), [&]() { return al_list(al_cons("rt_val_t", gbase)); }, [&]() { return nullptr; });
+    const auto g2 = al_if(al_truthy(has_e), [&]() { return al_fx_add(g1, int64_t{1}); }, [&]() { return g1; });
+    const auto pm2 = al_if(al_truthy(has_e), [&]() { return al_put(pm1, "rt_val_empty_str", g1); }, [&]() { return pm1; });
+    const auto pr2 = al_if(al_truthy(has_e), [&]() { return al_cons(al_cons("rt_val_empty_str", g1), pr1); }, [&]() { return pr1; });
+    const auto syme = xa_be_wasm_promo_sym_ents(al_map_keys(cnt_m), cnt_m, nullptr);
+    const auto syms_s = al_if(al_is_null(syme), [&]() { return nullptr; }, [&]() { return xa_be_wasm_promo_top_k(syme, int64_t{30}, nullptr); });
+    const auto sr = xa_be_wasm_promo_assign_syms(syms_s, int64_t{30}, g2, pm2, nullptr);
+    const auto tot = al_fx_sub(al_nth(int64_t{0}, sr), gbase);
+    if (tot == int64_t{0}) {
+      return mc;
+    } else {
+      [[maybe_unused]] const auto _x_th_1 = mc;
+      [[maybe_unused]] const auto _x_th_2 = xa_be_wasm_mput("promo-m", al_nth(int64_t{1}, sr), _x_th_1);
+      [[maybe_unused]] const auto _x_th_3 = xa_be_wasm_mput("promo-rt", al_reverse(pr2), _x_th_2);
+      [[maybe_unused]] const auto _x_th_4 = xa_be_wasm_mput("promo-syms", al_nth(int64_t{2}, sr), _x_th_3);
+      return xa_be_wasm_mput("promo-n", tot, _x_th_4);
+    }
+  }
+}
+
+/// Emit `global.set G (i64.load (addr32 lbl))` initialization sequence for each `(lbl . gidx)` pair in `ps`.
+[[nodiscard]] AlVal xa_be_wasm_emit_promo_inits(auto ps, auto acc) {
+  if (al_is_null(ps)) {
+    return acc;
+  } else {
+    const auto p = al_head(ps);
+    return xa_be_wasm_emit_promo_inits(
+      al_tail(ps),
+      xa_obj_wasm_global_set(
+        al_tail(p),
+        xa_obj_wasm_mem(
+          int64_t{41},
+          int64_t{3},
+          int64_t{0},
+          xa_be_wasm_addr32(al_head(p), int64_t{0}, acc)
+        )
+      )
+    );
+  }
+}
+
 [[nodiscard]] AlVal xa_be_wasm_gen_init_program_diet(auto top_fn, auto recs, auto mc0) {
   const auto ref0 = xa_be_wasm_recs_data_lbls(recs, AlMap{});
   const auto cm0 = al_get(mc0, "cmod");
@@ -2733,7 +2988,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
         [[maybe_unused]] const auto _x_th_2 = xa_be_wasm_addr64("xa_wasm_sym_slots_start", int64_t{0}, _x_th_1);
         [[maybe_unused]] const auto _x_th_3 = xa_obj_wasm_i64_const(nsyms, _x_th_2);
         [[maybe_unused]] const auto _x_th_4 = xa_be_wasm_addr64("xa_wasm_sym_blob", int64_t{0}, _x_th_3);
-        return xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_syms_wasm", mc1), _x_th_4);
+        [[maybe_unused]] const auto _x_th_5 = xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_syms_wasm", mc1), _x_th_4);
+        return xa_be_wasm_emit_promo_inits(al_get(mc1, "promo-syms"), _x_th_5);
       }
     }();
     const auto a2 = [&]() -> AlVal {

@@ -168,6 +168,13 @@
     (t (xa-be-x64-mv-dead-in-blk-p (cdr rev-insts)
          (xa-be-x64-mv-step (car rev-insts) live lbl-to-bid live-in-m sv-m) lbl-to-bid live-in-m sv-m))))
 
+;; Eliminate redundant `(150 224 0)` (`mov gs:[224], 0`) MV-marker clears via full-CFG forward known-zero dataflow
+;; whenever every incoming path already zeroed `gs:[224]` (via an earlier clear or single-value callee in `sv-m`).
+(def xa-be-x64-mv-fwd-elim (ir ref0 sv-m)
+  (if (or (null ir) (not (xa-be-x64-mv-fwd-prescan ir sv-m 0 nil)))
+    ir
+    (xa-be-x64-mv-fwd-run ir ref0 sv-m)))
+
 ;; Eliminate dead `(150 224 0)` (`mov gs:[224], 0`) MV-marker clears in framed, catch-free functions whenever every
 ;; path overwrites `gs:[224]` before any MV read, runtime/indirect call, tailcall, or return. Returns `ir` itself when no
 ;; clear can go (every clear provably read on its straight-line path, or none dead after the CFG solve).
@@ -223,7 +230,8 @@
            (p2o (xa-be-x64-ovf-undo p2 call-arity-m mv-ret-p))
            (p3 (xa-be-x64-post-lv-br-clean p2o ref0 cold-first (xa-be-x64-fr-counted-p fr)))
            (p3h (xa-be-x64-steady-peep p3 fr has-fp-get-p call-arity-m safe-slot-min cmod-out))
-           (p4 (xa-be-x64-dead-mv-clear p3h fr sv-m))
+           (p4a (xa-be-x64-mv-fwd-elim p3h ref0 sv-m))
+           (p4 (xa-be-x64-dead-mv-clear p4a fr sv-m))
            (p4x (xa-be-x64-fwd-imm-ovf-stores (xa-be-x64-xs-peep p4 fr has-fp-get-p safe-slot-min) safe-slot-min))
            (p4n (xa-be-x64-drop-noop-tmpsave p4x fr safe-slot-min has-fp-get-p)))
       (xa-be-x64-dead-slot-stores p4n fr safe-slot-min has-fp-get-p))))

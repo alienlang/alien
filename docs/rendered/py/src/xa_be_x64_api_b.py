@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 242 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 241 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -92,35 +92,17 @@ def xa_be_x64_sv_init_loop(funcs, fn_lbl_map, sv_m, deps):
         else:
             return xa_be_x64_sv_init_loop(tail(funcs), fn_lbl_map, sv_m, deps)
 
-# One pruning pass of greatest-fixpoint single-value analysis over `deps`, returning `(list sv-m1 next-deps changed-p)`.
-def xa_be_x64_sv_prune_pass(deps, sv_m, keep, chg):
-    if (deps is None):
-        return [sv_m, keep, chg]
-    else:
-        ent = head(deps)
-        flbl = head(ent)
-        if (not (flbl in sv_m)):
-            return xa_be_x64_sv_prune_pass(tail(deps), sv_m, keep, chg)
-        elif al_truthy(xa_air_pwf_ro_cs_in_p(tail(ent), sv_m)):
-            return xa_be_x64_sv_prune_pass(tail(deps), sv_m, cons(ent, keep), chg)
-        else:
-            return xa_be_x64_sv_prune_pass(tail(deps), map_del(sv_m, flbl), keep, True)
-
-# Iterate single-value tailcall pruning to a fixed point.
+# Propagate single-value tailcall disqualifications to a fixed point in strict O(V+E) via reverse-edge worklist.
 def xa_be_x64_sv_fixpoint(deps, sv_m):
-    pr = xa_be_x64_sv_prune_pass(deps, sv_m, None, None)
-    if al_truthy(nth(2, pr)):
-        return xa_be_x64_sv_fixpoint(nth(1, pr), nth(0, pr))
+    if (deps is None):
+        return sv_m
     else:
-        return nth(0, pr)
+        return xa_be_x64_sv_worklist(deps, sv_m)
 
-# Compute the exact set of module function labels guaranteed to return with `gs:[224] == 0`.
+# Compute the exact set of module function labels guaranteed to return with `gs:[224] == 0` in O(V+E).
 def xa_be_x64_compute_sv_lbls(funcs, fn_lbl_map):
     ir = xa_be_x64_sv_init_loop(funcs, fn_lbl_map, {}, None)
-    if (tail(ir) is None):
-        return head(ir)
-    else:
-        return xa_be_x64_sv_fixpoint(tail(ir), head(ir))
+    return xa_be_x64_sv_fixpoint(tail(ir), head(ir))
 
 # Classify a call for transitive GC analysis. Only explicit, audited runtime
 # entries qualify; an instruction-level `nogc` hint is not a transitive proof.
@@ -3450,15 +3432,24 @@ def xa_be_x64_emit_jit(u_irs, init_ir, top_irs, udata, symalist, jitvbase):
                     )(xa_be_x64_jit_need_lbls(init_n, local_lbls, __th_2))
             )(xa_be_x64_jit_need_irs(u_n, local_lbls, __th_1))
     )({})
-    ext_tbl = ({} if al_num_eq(al_len(need), 0) else xa_be_x64_jit_ext_need(symalist, need, {}))
-    jc = [local_lbls, ext_tbl, jitvbase]
+    ext_tbl0 = ({} if al_num_eq(al_len(need), 0) else xa_be_x64_jit_ext_need(symalist, need, {}))
+    bp = xa_be_x64_jit_boot_trap_patch(top_n, udata_n, local_lbls, need, ext_tbl0, symalist)
+    top_n_2 = nth(0, bp)
+    udata_n_2 = nth(1, bp)
+    local_lbls_2 = nth(2, bp)
+    ext_tbl = nth(3, bp)
+    jc = [local_lbls_2, ext_tbl, jitvbase]
     sst0 = xa_stream_new(0, ext_tbl)
     r1 = xa_be_x64_jit_stream_irs(u_n, jc, 0, {}, None, sst0)
     r2 = xa_be_x64_jit_stream_irs([init_n], jc, nth(1, r1), nth(2, r1), nth(3, r1), nth(0, r1))
-    r3 = xa_be_x64_jit_stream_irs(top_n, jc, nth(1, r2), nth(2, r2), nth(3, r2), nth(0, r2))
+    r3 = xa_be_x64_jit_stream_irs(top_n_2, jc, nth(1, r2), nth(2, r2), nth(3, r2), nth(0, r2))
     ven_rev = nth(3, r3)
     sst4 = (nth(0, r3) if (ven_rev is None) else xa_stream_add_ir(reverse(ven_rev), jitvbase, nth(0, r3)))
-    return xa_stream_finish_jit(sst4, xa_be_x64_jit_rewrite_data(udata_n, local_lbls, ext_tbl, None), jitvbase)
+    return xa_stream_finish_jit(
+        sst4,
+        xa_be_x64_jit_rewrite_data(udata_n_2, local_lbls_2, ext_tbl, None),
+        jitvbase
+    )
 
 # Synthesize the JIT unit's `xa_init_program`: frame-sized gs:[504] stack check, sandbox fuel tick, counted frame,
 # symbol/bigint/quote init, the rt_w2s_jit_init_freeze hook (non-sandbox units: a multicore CLI unit's constants go

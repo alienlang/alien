@@ -814,9 +814,19 @@ fun xaAirM4bTmplErrRoots(names: Any?, acc: Any?): Any? {
     if (names == null) {
         return acc
     } else {
+        val nm = names.first
         return xaAirM4bTmplErrRoots(
             names.second,
-            if ((stringEqAt(names.first, 0L, "rt_err_")) != null) Pair(names.first, acc) else acc
+            run {
+                if ((stringEqAt(nm, 0L, "rt_err_")) != null &&
+                    !(nm == "rt_err_val") &&
+                    !(nm == "rt_err_match_arity") &&
+                    !(nm == "rt_err_match_fail")) {
+                    Pair(nm, acc)
+                } else {
+                    acc
+                }
+            }
         )
     }
 }

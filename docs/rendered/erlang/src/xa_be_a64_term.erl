@@ -1870,7 +1870,13 @@ xa_be_a64_trap_label(Kind) ->
                                                 true -> "rt_sandbox_fuel_err";
                                                 false -> case (Kind =:= "oom") of
                                                     true -> "rt_gc_oom";
-                                                    false -> "rt_err_type"
+                                                    false -> case (Kind =:= "match_arity") of
+                                                        true -> "rt_err_match_arity";
+                                                        false -> case (Kind =:= "match_fail") of
+                                                            true -> "rt_err_match_fail";
+                                                            false -> "rt_err_type"
+                                                        end
+                                                    end
                                                 end
                                             end
                                         end
@@ -2081,15 +2087,22 @@ xa_be_a64_lower_term_g2(St, Bid, AirFn, Opstr, Args, DataMap, LocMap, Vmap, Fr) 
                 false -> case (Kind =:= "user") of
                     true -> Targs = al_cdr(Args),
                     Argc = xa_list_len(Targs),
-                    _Th1_3 = St,
-                    _Th2_3 = xa_be_a64_stage_argv_loop(Targs, 0, Argc, Fr, LocMap, Vmap, DataMap, _Th1_3),
-                    _Th3_3 = xa_be_a64_emit_imm64(0, Argc, _Th2_3),
-                    _Th4_1 = xa_be_a64_emit_argv_ptr(1, Argc, Fr, _Th3_3),
-                    xa_be_a64_emit_trap_call("rt_b_error", Fr, _Th4_1);
+                    case (Argc =:= 1) of
+                        true ->
+                            _Th1_3 = St,
+                            _Th2_3 = xa_be_a64_load_op_gpr(al_car(Targs), 0, LocMap, Vmap, Fr, true, DataMap, _Th1_3),
+                            xa_be_a64_emit_trap_call("rt_err_val", Fr, _Th2_3);
+                        false ->
+                            _Th1_4 = St,
+                            _Th2_4 = xa_be_a64_stage_argv_loop(Targs, 0, Argc, Fr, LocMap, Vmap, DataMap, _Th1_4),
+                            _Th3_3 = xa_be_a64_emit_imm64(0, Argc, _Th2_4),
+                            _Th4_1 = xa_be_a64_emit_argv_ptr(1, Argc, Fr, _Th3_3),
+                            xa_be_a64_emit_trap_call("rt_b_error", Fr, _Th4_1)
+                    end;
                     false -> case ((Kind =:= "i64") andalso al_pairp(al_cdr(Args))) of
-                        true -> _Th1_4 = St,
-                        _Th2_4 = xa_be_a64_load_op_gpr(al_nth(1, Args), 0, LocMap, Vmap, Fr, nil, DataMap, _Th1_4),
-                        xa_be_a64_emit_trap_call(xa_be_a64_trap_label(Kind), Fr, _Th2_4);
+                        true -> _Th1_5 = St,
+                        _Th2_5 = xa_be_a64_load_op_gpr(al_nth(1, Args), 0, LocMap, Vmap, Fr, nil, DataMap, _Th1_5),
+                        xa_be_a64_emit_trap_call(xa_be_a64_trap_label(Kind), Fr, _Th2_5);
                         false -> xa_be_a64_emit_trap_call(xa_be_a64_trap_label(Kind), Fr, St)
                     end
                 end

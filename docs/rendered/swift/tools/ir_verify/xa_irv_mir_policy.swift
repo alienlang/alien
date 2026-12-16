@@ -2354,6 +2354,7 @@ func xavAmirVecScratchErr(_ st: XaiAmirSt, _ sz: Int64, _ tgt: String, _ fnName:
 /// `'raw`, such as a forged tag-2/tag-5 immediate) for runtime routine `tgt`, or 0 when arguments may be raw.
 private func xavAmirRtValArgN(_ tgt: String) -> Int64 {
     if (tgt == "rt_err_i64_val" ||
+        tgt == "rt_err_val" ||
         tgt == "rt_w1d_val_to_low_u64" ||
         tgt == "rt_neg" ||
         tgt == "rt_f64_unbox" ||
@@ -2676,7 +2677,7 @@ func xavAmirCallProvErr(_ op: Int64, _ tgt: Any?, _ st: XaiAmirSt, _ rtTbls: Any
         }
     } else if xavAmirVecScratchSize(tgt) > 0 {
         return xavAmirVecScratchErr(st, xavAmirVecScratchSize(tgt), tgt, fnName, idx)
-    } else if tgt == "rt_err_i64_val" {
+    } else if (tgt == "rt_err_i64_val" || tgt == "rt_err_val") {
         let pe = (clean != nil ? "" : xavAmirCheckSysvN(1, fpm, dm, tgt, -1, -1, -1, fnName, idx))
         if !(pe == "") {
             return pe

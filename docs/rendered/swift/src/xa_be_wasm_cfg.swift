@@ -4428,14 +4428,24 @@ private func xaBeWasmClrComposeLmap(_ ks: Any?, _ cmap: Any?, _ lmap: Any?, _ np
 }
 
 /// Finish one live function record through resolve, peepholes, stub-folding, `pp-body-rw`, coloring, and relocal.
-private func xaBeWasmFinishOne(_ r: Any?, _ tidx: Any?, _ amap: Any?, _ thunks: Any?, _ trapFn: Any?, _ stubM: Any?) -> Any? {
+private func xaBeWasmFinishOne(_ r: Any?, _ tidx: Any?, _ amap: Any?, _ thunks: Any?, _ trapFn: Any?, _ stubM: Any?, _ promoM: Any?, _ compactP: Any?) -> Any? {
     let np = xaObjWasmLen(nth(1, r))
-    let res0 = xaBeWasmPeepOpt(xaBeWasmResolveBody(nth(4, r), amap, thunks, nil), np)
     let fnm = nth(0, r)
+    let pm = ({
+        if (promoM == nil ||
+            fnm == "__wasm_rt_init" ||
+            fnm == "xa_init_program" ||
+            fnm == "rt_init_main_tc") {
+            return nil
+        } else {
+            return promoM
+        }
+    }())
+    let res0 = xaBeWasmPeepOpt(xaBeWasmResolveBodyPromo(nth(4, r), amap, thunks, pm, nil), np)
     let res1 = ((stringp(fnm) && (stringEqAt(fnm, 0, "__wasm_")) != nil) ? res0 : xaBeWasmPeepStubLoads(res0, stubM, !(stringp(fnm) && (stringEqAt(fnm, 0, "rt_")) != nil)))
     let rw = xaObjWasmPpBodyRw(res1, np, nth(3, r), nth(2, r), trapFn)
     let cp = xaBeWasmColorLocalsMap(rw.0, np, nth(1, r), nth(3, r))
-    let crev = xaBeWasmPcpExt(xaBeWasmPostColorPeep(cp.0), np, stubM)
+    let crev = xaBeWasmPcpExt(xaBeWasmPostColorPeep(cp.0), np, stubM, compactP)
     let cmap = cp.1
     let lr = xaBeWasmRelocalFreq(crev, np, nth(3, r))
     let nspec = (pairp(r.1.1.1.1.1) ? nth(5, r) : nil)
@@ -4481,7 +4491,7 @@ private func xaBeWasmFinishPrep(_ recs: Any?, _ idx: Any?, _ thunkBase: Any?, _ 
 }
 
 /// Worker inner loop finishing one LPT bucket of `(pos tidx rec)` items.
-private func xaBeWasmFinishLoop(_ items: Any?, _ amap: Any?, _ thunks: Any?, _ trapFn: Any?, _ stubM: Any?, _ acc: Any?) -> Any? {
+private func xaBeWasmFinishLoop(_ items: Any?, _ amap: Any?, _ thunks: Any?, _ trapFn: Any?, _ stubM: Any?, _ promoM: Any?, _ compactP: Any?, _ acc: Any?) -> Any? {
     if items == nil {
         return reverse(acc)
     } else {
@@ -4492,7 +4502,9 @@ private func xaBeWasmFinishLoop(_ items: Any?, _ amap: Any?, _ thunks: Any?, _ t
             thunks,
             trapFn,
             stubM,
-            ((nth(0, it), xaBeWasmFinishOne(nth(2, it), nth(1, it), amap, thunks, trapFn, stubM)), acc)
+            promoM,
+            compactP,
+            ((nth(0, it), xaBeWasmFinishOne(nth(2, it), nth(1, it), amap, thunks, trapFn, stubM, promoM, compactP)), acc)
         )
     }
 }
@@ -4500,7 +4512,16 @@ private func xaBeWasmFinishLoop(_ items: Any?, _ amap: Any?, _ thunks: Any?, _ t
 /// `pmap-vec` worker finishing one LPT chunk of live Wasm functions.
 func xaBeWasmFinishChunk(_ task: Any?) -> Any? {
     let sh = task.1
-    return xaBeWasmFinishLoop(task.0, nth(0, sh), nth(1, sh), nth(2, sh), nth(3, sh), nil)
+    return xaBeWasmFinishLoop(
+        task.0,
+        nth(0, sh),
+        nth(1, sh),
+        nth(2, sh),
+        nth(3, sh),
+        nth(4, sh),
+        nth(5, sh),
+        nil
+    )
 }
 
 /// Reassemble finished live records and empty stubs for dead records in exact `0..total-1` order.
@@ -4526,13 +4547,24 @@ func xaBeWasmFinishFuncsLivePar(_ recs: Any?, _ idx: Any?, _ thunkBase: Any?, _ 
     let total = nth(4, prep)
     let thunks = mc2["thunks"]
     let trapFn = xaBeWasmFidx("rt_wasm_oob_trap", mc2)
+    let promoM = mc2["promo-m"]
+    let compactP = xaBeWasmO(mc2, "compact")
     let nw = xaBeWasmChooseWorkers(liveCnt, mc2)
     let livePairs = ({
         if (liveCnt < 16 || nw <= 1) {
-            return xaBeWasmFinishLoop(xaAirOptParStripIdx(witems, nil), amap, thunks, trapFn, stubM, nil)
+            return xaBeWasmFinishLoop(
+                xaAirOptParStripIdx(witems, nil),
+                amap,
+                thunks,
+                trapFn,
+                stubM,
+                promoM,
+                compactP,
+                nil
+            )
         } else {
             let buckets = xaAirOptParLptBuckets(witems, nw)
-            let tasks = xaAirOptParMkTasks(buckets, [amap, thunks, trapFn, stubM], nil)
+            let tasks = xaAirOptParMkTasks(buckets, [amap, thunks, trapFn, stubM, promoM, compactP], nil)
             let resVec = pmapVec(xaBeWasmFinishChunk, tasks)
             return xaAirOptParMergeRunsIdx(xaBeWasmParCollectRuns(resVec, 0, Int64(resVec.count), nil))
         }

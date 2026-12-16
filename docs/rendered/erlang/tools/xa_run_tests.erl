@@ -3842,6 +3842,18 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
     ),
     xrt_mk_job(
         'temp-cmd',
+        "wave-s7-size-opt",
+        "",
+        al_vec([
+            Repo,
+            NeedCd,
+            "waves7",
+            xrt_aln_script(Repo, "tests/compiler/wave_s7_size_opt_test.aln", nil),
+            EnvS
+        ])
+    ),
+    xrt_mk_job(
+        'temp-cmd',
         "p3-a64-static-quote",
         "",
         al_vec([

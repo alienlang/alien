@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 244 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 245 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5387,6 +5387,19 @@ func xaAirH2lEmitGenCmp(info any, aOp any, bOp any, dst any, aFix any, bFix any,
 			st6 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(scr)}, src), alTail(scr))
 			return xaAirH2lOpenBlk(jblk, []any{[]any{dst, "b1", nil}}, nil, st6)
 		}
+	}
+}
+
+// Map compiler-emitted constant error messages to zero-arg AIR trap kinds with exact xa-try and stderr parity.
+// Note: `"Runtime type error\n"` is NOT mapped here because user `(error "Runtime type error\n")` appends a
+// second newline on uncaught stderr, whereas compiler type guards emit `(trap (sym type))` directly.
+func xaAirLConstTrapKind(s any) any {
+	if alEqual(s, "Match error: corrupted ADT arity") {
+		return "match_arity"
+	} else if alEqual(s, "Match failure") {
+		return "match_fail"
+	} else {
+		return nil
 	}
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 165 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 167 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -704,6 +704,28 @@ fn xav_a64_arg_bad_msg(bad: i64, pm_ptr: i64, tgt: String, fn_name: String, idx:
     }, r.to_string(), " to ", tgt)
 }
 
+/// True when `tgt` is `rt_err_val`/`rt_err_i64_val` and `x0` holds a raw/unboxed/forged-tag value (`rr` bit 0).
+pub fn xav_a64_gc_err_val_bad_p(tgt: Val, st: Vec<Val>) -> bool {
+    (
+        stringp(tgt) &&
+        (((tgt == "rt_err_val") || (tgt == "rt_err_i64_val")) && (!((al_at(st, 4) & 1) == 0)))
+    )
+}
+
+/// True when `st` proves `x0` holds an exact integer constant (`k48`) with a forged heap-pointer tag (`1..6`, excl. `nil`=7; `t` is `rt_val_t`).
+// local
+fn xav_a64_forged_val_p(st: Vec<Val>) -> bool {
+    if (al_at(st, 13)).contains_key(0) {
+        {
+            let v = (al_at(st, 13)).get(0);
+            let tg = (v & 7);
+            (if al_truthy(&(xav_a64_k48_p(v))) { ((!(tg == 0)) && (!(v == 7))) } else { None })
+        }
+    } else {
+        None
+    }
+}
+
 /// Check argument pointer and call-clobbered-dead provenance for direct `rt_*` and user calls/tail branches on AArch64:
 /// enforces staged-array windows on variadic `rt_b_*` and `rt_call_clo`, verified catch-top on `rt_arena_unwind_to`, and
 /// rejects frame/stack/TC/catch pointers or call-clobbered dead values in active argument GPRs of fixed-arity `rt_*`
@@ -774,14 +796,16 @@ fn xav_a64_rt_arg_err(tgt: String, st: Vec<Val>, ctx: Vec<Val>, fn_name: String,
         } else {
             xav_a64_arg_bad_msg(bad, pm_ptr, tgt, fn_name, idx)
         }
+    } else if ((tgt == "rt_err_i64_val") || (tgt == "rt_err_val")) {
+        if (!((pm8 & 1) == 0)) {
+            xav_a64_arg_bad_msg(1, pm_ptr, tgt, fn_name, idx)
+        } else if al_truthy(&(xav_a64_forged_val_p(st))) {
+            concat(fn_name, "@", idx.to_string(), ": forged tagged constant in x0 passed to ", tgt)
+        } else {
+            ""
+        }
     } else if (pm8 == 0) {
         ""
-    } else if (tgt == "rt_err_i64_val") {
-        if ((pm8 & 1) == 0) {
-            ""
-        } else {
-            xav_a64_arg_bad_msg(1, pm_ptr, tgt, fn_name, idx)
-        }
     } else if ((tgt == "rt_tail_guard") ||
         (tgt == "rt_unwind_return") ||
         al_truthy(&(xav_a64_trap_lbl_p(tgt)))) {

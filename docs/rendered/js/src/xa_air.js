@@ -1289,7 +1289,13 @@ function xaAirTrapValidP(name) {
                     al_equal(name, "cap") ||
                     (
                       al_equal(name, "stack") ||
-                      (al_equal(name, "fuel") || (al_equal(name, "oom") || al_equal(name, "user")))
+                      (
+                        al_equal(name, "fuel") ||
+                        (
+                          al_equal(name, "oom") ||
+                          (al_equal(name, "match_arity") || (al_equal(name, "match_fail") || al_equal(name, "user")))
+                        )
+                      )
                     )
                   )
                 )

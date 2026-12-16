@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 241 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 237 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1466,49 +1466,6 @@ def xa_be_a64_os_da_inst_p(ins):
         else None
     )
 
-# True if any successor in `ss` of block `b` (RPO number `rb`) forms an irreducible retreating edge.
-# local
-def xa_be_a64_os_da_irred_s(ss, b, rb, rn, idom):
-    if (ss is None):
-        return None
-    elif al_truthy((
-        lambda rs:
-            (
-                al_bool((not (rs is None))) and
-                (al_bool((rs <= rb)) and al_bool((not al_truthy(xa_air_v_dom_p(head(ss), b, idom)))))
-            )
-    )(rn.get(head(ss)))):
-        return True
-    else:
-        return xa_be_a64_os_da_irred_s(tail(ss), b, rb, rn, idom)
-
-# True if any reachable block in `rpo` has a non-dominating retreating edge (irreducible cycle).
-# local
-def xa_be_a64_os_da_irred_p(rpo, blks, blkidx, rn, idom):
-    if (rpo is None):
-        return None
-    elif al_truthy(xa_be_a64_os_da_irred_s(xa_air_opt_blk_succs_opt(al_vec_ref(blks, head(rpo)), blkidx, None), head(rpo), rn.get(head(rpo)), rn, idom)):
-        return True
-    else:
-        return xa_be_a64_os_da_irred_p(tail(rpo), blks, blkidx, rn, idom)
-
-# Insert all keys `ks` into loop-membership map `acc`.
-# local
-def xa_be_a64_os_da_union(ks, acc):
-    if (ks is None):
-        return acc
-    else:
-        return xa_be_a64_os_da_union(tail(ks), map_put(acc, head(ks), True))
-
-# Compute the union of all natural loop bodies using a fresh visited map per header so inner loops never truncate outer loops.
-# local
-def xa_be_a64_os_da_loop_set(hdrs, hm, preds_m, rn, acc):
-    if (hdrs is None):
-        return acc
-    else:
-        body = xa_air_opt_licm_body_wl(hm.get(head(hdrs)), map_put({}, head(hdrs), True), preds_m, rn)
-        return xa_be_a64_os_da_loop_set(tail(hdrs), hm, preds_m, rn, xa_be_a64_os_da_union(map_keys(body), acc))
-
 # Stamp `"alloc-direct"` onto eligible `l.alloc` instructions in block vector `iv`; return `nil` if unchanged.
 # local
 def xa_be_a64_os_da_rw_iv(iv, i: int, n: int, acc, chg):
@@ -1562,7 +1519,8 @@ def xa_be_a64_os_da_rw_blks(blks, i: int, nb: int, lset, acc, chg):
             acc
         ), (chg if al_truthy(chg) else al_bool((not (niv is None)))))
 
-# Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under `-Os` (bails on handlers/h.case/irreducible loops).
+# Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under `-Os`
+# (walks `switch`, `h.case`, and `h.catch.enter` edges; bails only on irreducible cycles).
 def xa_be_a64_mark_os_direct_allocs(fn):
     at = xa_air_fn_attrs(fn)
     blocks = xa_air_fn_blocks(fn)
@@ -1574,27 +1532,7 @@ def xa_be_a64_mark_os_direct_allocs(fn):
         al_truthy(xa_air_v_has_attr_p(at, "isr"))):
         return fn
     else:
-        lset = ({} if (not al_truthy(xa_air_opt_licm_has_retreat_p(blocks, 0, nb, blkidx))) else (None if (al_truthy(xa_air_opt_has_handler_p(blocks, 0, nb)) or
-            al_truthy(xa_air_opt_rpo_has_hcase_p(xa_air_opt_licm_iota(0, nb, None), blocks))) else (
-            lambda pri:
-                (
-                    lambda rpo:
-                        (
-                            lambda idom:
-                                (
-                                    lambda rn:
-                                        (
-                                            lambda hm:
-                                                (
-                                                    None
-                                                    if al_truthy(xa_be_a64_os_da_irred_p(rpo, blocks, blkidx, rn, idom))
-                                                    else xa_be_a64_os_da_loop_set(map_keys(hm), hm, nth(0, pri), rn, {})
-                                                )
-                                        )(xa_air_opt_licm_backedges(rpo, blocks, blkidx, idom, {}))
-                                )(xa_air_opt_build_rpo_num(rpo, 0, {}))
-                        )(nth(2, pri))
-                )(nth(1, pri))
-        )(xa_air_opt_blks_pri(blocks, blkidx))))
+        lset = xa_air_os_da_loop_set_ex(blocks, nb, blkidx)
         if (lset is None):
             return fn
         else:

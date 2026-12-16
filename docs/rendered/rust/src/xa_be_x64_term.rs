@@ -2105,6 +2105,12 @@ pub fn xa_be_x64_trap_label(kind: Val) -> Val {
         "oom" => {
             "rt_gc_oom"
         }
+        "match_arity" => {
+            "rt_err_match_arity"
+        }
+        "match_fail" => {
+            "rt_err_match_fail"
+        }
         _ => {
             "rt_err_type"
         }
@@ -2353,28 +2359,7 @@ pub fn xa_be_x64_lower_term_trap(bid: Val, args: Val, air_fn: Val, loc_map: Val,
             st
         )
     } else if (kind == "user") {
-        let targs = tail(args);
-        let argc = xa_list_len(targs);
-        let st1 = xa_be_x64_stage_argv_loop(targs, 0, argc, fr, loc_map, vmap, data_map, st);
-        let st2 = if ((argc > 0) &&
-                al_truthy(&(xa_be_x64_fr_counted_p(fr))) &&
-                al_truthy(&(xa_cmod_o2_p(nth(2, st1)))) &&
-                (xa_be_x64_fr_n_tot(fr) <= 50) &&
-                al_truthy(&({
-                    let fblks = xa_air_fn_blocks(air_fn);
-                    (!(al_truthy(&(xa_air_ra_blocks_have_handler_p(fblks, 0, xa_air_v_nblks(fblks))))))
-                }))) {
-            xa_be_x64_emit_nil_gc_range(xa_list_len(xa_be_x64_fr_saved_roots(fr)), xa_be_x64_fr_stage_start(fr), st1)
-        } else {
-            st1
-        };
-        let __th_1 = st2;
-        let __th_2 = xa_be_x64_emit(vec![4, 7, argc], __th_1);
-        let __th_3 = xa_be_x64_emit(
-            (if (argc == 0) { vec![4, 6, 0] } else { vec![14, 6, 5, xa_be_x64_stage_argv_off(fr, argc)] }),
-            __th_2
-        );
-        xa_be_x64_emit_trap_call("rt_b_error", fr, __th_3)
+        xa_be_x64_lower_term_trap_user(tail(args), air_fn, loc_map, vmap, fr, data_map, st)
     } else if ((kind == "i64") && pairp(tail(args))) {
         let __th_1 = st;
         let __th_2 = xa_be_x64_load_op_gpr(nth(1, args), 7, loc_map, vmap, fr, None, data_map, __th_1);

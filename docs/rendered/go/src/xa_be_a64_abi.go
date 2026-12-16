@@ -1243,7 +1243,12 @@ func xaBeA64TermStageNeed(term any) any {
 			}
 		} else if alEqual(op, "trap") {
 			if (pairp(args) && alEqual(alStr(xaAirVOpArg1(alHead(args))), "user")) {
-				return xaBeA64Max2(0, alWrap((xaListLen(args) - 1)))
+				na := alWrap((xaListLen(args) - 1))
+				if (na == 1) {
+					return 0
+				} else {
+					return xaBeA64Max2(0, na)
+				}
 			} else {
 				return 0
 			}
@@ -3524,12 +3529,16 @@ func xaBeA64MirBlocksLoopScan(i any, n any, menv any, blkAcc any, bflags any, cs
 					return sc1
 				}
 			} else if alTruthy(userTrapP) {
-				tneed := xaBeA64Max2(0, alWrap((xaListLen(tmArgs) - 1)))
-				return []any{
-					xaBeA64Max2(nth(0, sc1), tneed),
-					true,
-					nth(2, sc1),
-					xaBeA64CallUsePut(nth(3, sc1), "rt_b_error", 3),
+				na := alWrap((xaListLen(tmArgs) - 1))
+				if (na == 1) {
+					return []any{nth(0, sc1), true, nth(2, sc1), xaBeA64CallUsePut(nth(3, sc1), "rt_err_val", 1)}
+				} else {
+					return []any{
+						xaBeA64Max2(nth(0, sc1), xaBeA64Max2(0, na)),
+						true,
+						nth(2, sc1),
+						xaBeA64CallUsePut(nth(3, sc1), "rt_b_error", 3),
+					}
 				}
 			} else if alTruthy(cretP) {
 				return []any{nth(0, sc1), true, nth(2, sc1), xaBeA64CallUsePut(nth(3, sc1), "rt_arena_unwind_to", 3)}

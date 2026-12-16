@@ -10968,6 +10968,21 @@ template <typename C> inline auto al_reverse(const C& xs) {
         )
       ),
       sexp(
+        al_sym("if"),
+        sexp(
+          al_sym("or"),
+          sexp(al_sym("!="), sexp(al_sym("and"), al_sym("hdr"), int64_t{4}), int64_t{0}),
+          al_sym("in_old")
+        ),
+        sexp(
+          al_sym("store"),
+          al_sym("i64"),
+          sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{73832})),
+          int64_t{0},
+          int64_t{1}
+        )
+      ),
+      sexp(
         al_sym("$x11"),
         sexp(
           al_sym("or"),
@@ -11112,7 +11127,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
           int64_t{0}
         ),
         al_sym("u_los"),
-        sexp(al_sym("call"), "rt_lib_tc_los_bytes", al_sym("tc")),
+        sexp(
+          al_sym("load"),
+          al_sym("i64"),
+          sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{69992})),
+          int64_t{0}
+        ),
         al_sym("u_ten"),
         sexp(
           al_sym("if"),
@@ -11241,9 +11261,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
         al_sym("pool_b"),
         int64_t{0},
         al_sym("nf"),
-        int64_t{8388608},
+        int64_t{4194304},
         al_sym("nf_loc"),
-        int64_t{8388608}
+        int64_t{4194304}
       )
     ),
     sexp(
@@ -11371,7 +11391,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
           al_sym("l1"),
           sexp(al_sym("tc-load"), al_sym("gc-bytes-live")),
           al_sym("l2"),
-          sexp(al_sym("call"), "rt_lib_tc_los_bytes", al_sym("tc"))
+          sexp(
+            al_sym("load"),
+            al_sym("i64"),
+            sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{69992})),
+            int64_t{0}
+          )
         ),
         sexp(
           al_sym("store"),
@@ -11388,6 +11413,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
             int64_t{9223372036854775807LL},
             sexp(al_sym("+"), al_sym("l1"), al_sym("l2"))
           )
+        ),
+        sexp(
+          al_sym("store"),
+          al_sym("i64"),
+          sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{73832})),
+          int64_t{0},
+          int64_t{0}
         )
       )
     ),
@@ -11514,7 +11546,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
               sexp(al_sym("tc-load"), al_sym("old-start"))
             ),
             al_sym("nf_loc"),
-            int64_t{8388608}
+            int64_t{4194304}
           ),
           sexp(
             al_sym("impl"),

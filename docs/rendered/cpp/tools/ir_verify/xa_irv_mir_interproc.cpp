@@ -621,6 +621,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return int64_t{192};
   } else if (al_equal(tgt, "rt_unwind_return")) {
     return int64_t{128};
+  } else if (al_equal(tgt, "rt_err_i64_val") || al_equal(tgt, "rt_err_val")) {
+    return int64_t{128};
   } else if (al_truthy(xav_trap_label_p(tgt))) {
     return int64_t{0};
   } else if (al_equal(tgt, "rt_tail_guard")) {

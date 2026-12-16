@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 252 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 255 fns, 0 structs | 1 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -453,6 +453,50 @@ def xa_be_wasm_resolve_body(rev, amap, thunks, out):
             return xa_be_wasm_resolve_body(tail(rev), amap, thunks, xa_obj_wasm_bs(bs, out))
         else:
             return xa_be_wasm_resolve_body(tail(rev), amap, thunks, cons(x, out))
+
+# Like `xa-be-wasm-resolve-body`, additionally folding `(0 3 41 (a32 lbl 0))` loads of promoted globals in `promo-m`
+# into 2-byte `(global.get gidx)` instructions.
+def xa_be_wasm_resolve_body_promo(rev, amap, thunks, promo_m, out):
+    if (rev is None):
+        return out
+    elif (promo_m is None):
+        return xa_be_wasm_resolve_body(rev, amap, thunks, out)
+    elif (al_equal(head(rev), 0) and
+        pairp(tail(rev)) and
+        al_equal(head(tail(rev)), 3) and
+        pairp(tail(tail(rev))) and
+        al_equal(nth(2, rev), 41) and
+        pairp(tail(tail(tail(rev)))) and
+        al_truthy((
+            lambda a3:
+                (
+                    pairp(a3) and
+                    (al_eq(head(a3), sym("a32")) and (al_equal(nth(2, a3), 0) and al_bool((nth(1, a3) in promo_m))))
+                )
+        )(nth(3, rev)))):
+        g = promo_m.get(nth(1, nth(3, rev)))
+        return xa_be_wasm_resolve_body_promo(tail(tail(tail(tail(rev)))), amap, thunks, promo_m, xa_obj_wasm_bs(xa_obj_wasm_global_get(g, None), out))
+    else:
+        x = head(rev)
+        if (pairp(x) and (al_eq(head(x), sym("a64")) or al_eq(head(x), sym("a32")))):
+            lbl = nth(1, x)
+            a = amap.get(lbl)
+            _ = (raise_err(("xa-be-wasm: unresolved data label " + str(lbl))) if (a is None) else True)
+            v = (a + nth(2, x))
+            bs = (
+                xa_obj_wasm_i64_const(v, None)
+                if al_eq(head(x), sym("a64"))
+                else xa_obj_wasm_i32_const(v, None)
+            )
+            return xa_be_wasm_resolve_body_promo(tail(rev), amap, thunks, promo_m, xa_obj_wasm_bs(bs, out))
+        elif (pairp(x) and al_eq(head(x), sym("tslot"))):
+            fnm = nth(1, x)
+            sl = (None if (thunks is None) else thunks.get(fnm))
+            _ = (raise_err(("xa-be-wasm: unresolved thunk slot " + str(fnm))) if (sl is None) else True)
+            bs = xa_obj_wasm_i64_const(sl, None)
+            return xa_be_wasm_resolve_body_promo(tail(rev), amap, thunks, promo_m, xa_obj_wasm_bs(bs, out))
+        else:
+            return xa_be_wasm_resolve_body_promo(tail(rev), amap, thunks, promo_m, cons(x, out))
 
 # Return types of the hand-written wasm intrinsics called from Alien-S routines (added to the lowering sigs).
 def xa_be_wasm_intrinsic_sigs(m):
@@ -2050,7 +2094,7 @@ def xa_be_wasm_compact_specs():
 def xa_be_wasm_stub_specs():
     return xa_append_fast(
         xa_be_wasm_compact_specs(),
-        xa_be_wasm_parse_stubs_str("rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:-:- __wasm_host_enter_nest:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- rt_wasm_shadow_avail:-:6 ")
+        xa_be_wasm_parse_stubs_str("rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_lib_run_trim_gc_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:-:- __wasm_host_enter_nest:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- rt_wasm_shadow_avail:-:6 ")
     )
 
 # Append bytes [lsrc, lsrc+ln) into a capped linear-memory buffer whose i32 length lives at len-addr, optionally NUL-terminating.
@@ -2111,7 +2155,12 @@ def xa_be_wasm_stub_body(nm, mc):
             [126],
             xa_be_wasm_asm(None, lget(0), i64(7), op(131), i64(4), op(82), trap_if("rt_err_notfn", mc), lget(0), lget(2), op(167), lget(1), op(167), xa_be_wasm_load_clo_index(0, map_put({}, "ta", 3), mc), ricall(xa_be_wasm_clo_type(), mc))
         ]
-    ), "rt_call_clo_vec"(xa_be_wasm_call_vector_body(mc)), ("rt_sha256_blocks_shani"("rt_sb_longjmp", "rt_jit_invoke_tramp", "rt_lib_run_init_on_tc"))([None, xa_obj_wasm_unreachable(None)]), "rt_crc32c_hw"([None, xa_obj_wasm_i64_const(0, None)]), "rt_clone_thread"([None, xa_obj_wasm_i64_const(-38, None)]), "rt_wasm_memory_size"([[126], xa_be_wasm_asm(None, msize(), op(173), ltee(0), xa_be_wasm_sync_memlim(mc), lget(0))]), "rt_wasm_memory_grow"(
+    ), "rt_call_clo_vec"(xa_be_wasm_call_vector_body(mc)), ("rt_sha256_blocks_shani"(
+        "rt_sb_longjmp",
+        "rt_jit_invoke_tramp",
+        "rt_lib_run_init_on_tc",
+        "rt_lib_run_trim_gc_on_tc"
+    ))([None, xa_obj_wasm_unreachable(None)]), "rt_crc32c_hw"([None, xa_obj_wasm_i64_const(0, None)]), "rt_clone_thread"([None, xa_obj_wasm_i64_const(-38, None)]), "rt_wasm_memory_size"([[126], xa_be_wasm_asm(None, msize(), op(173), ltee(0), xa_be_wasm_sync_memlim(mc), lget(0))]), "rt_wasm_memory_grow"(
         [
             [127],
             xa_be_wasm_asm(None, lget(0), i64(65536), op(86), if_(64), i64(-1), ret(), end(), lget(0), op(167), mgrow(), ltee(1), i32(-1), op(71), if_(64), msize(), op(173), xa_be_wasm_sync_memlim(mc), end(), lget(1), op(172))
@@ -2947,7 +2996,7 @@ def xa_be_wasm_init_quotes(quos, fx, mc, acc):
 # recorded in mc, program init).
 def xa_be_wasm_gen_rt_init(mc):
     tc = xa_be_wasm_tc_base()
-    a = xa_be_wasm_asm(None, gget(xa_be_wasm_g_inited()), i32(2), op(78), if_(64), ret(), end(), gget(xa_be_wasm_g_inited()), if_(64), xa_be_wasm_exit_throw(mc), end(), i32(1), gset(xa_be_wasm_g_inited()), i64(1152921504606846980), gset(xa_be_wasm_g_leaf_err()), xa_be_wasm_init_try(mc), i32(tc), i64(tc), mem(55, 3, 0), i32((tc + 504)), i64((12288 if al_truthy(xa_be_wasm_compact_mem_p(mc)) else 266240)), mem(55, 3, 0), xa_be_wasm_init_sync_memlim(mc), xa_be_wasm_addr32("rt_wasm_mm_brk", 0), xa_be_wasm_addr64("rt_wasm_mmap_base", 0), mem(55, 3, 0), xa_be_wasm_init_ffi_arena(mc), i64(xa_be_wasm_shadow_hi(mc)), gset(xa_be_wasm_g_ssp()), i64(0), gset(xa_be_wasm_g_fp()), i64(0), i64(0), i64(xa_be_wasm_mg(mc, "nursery")), call_fn("rt_init_main_tc", mc), xa_be_wasm_init_call_prog(mc), xa_be_wasm_init_gc_stress(mc), i32(2), gset(xa_be_wasm_g_inited()), i64(0), gset(xa_be_wasm_g_leaf_err()), xa_be_wasm_init_catch(mc))
+    a = xa_be_wasm_asm(None, gget(xa_be_wasm_g_inited()), i32(2), op(78), if_(64), ret(), end(), gget(xa_be_wasm_g_inited()), if_(64), xa_be_wasm_exit_throw(mc), end(), i32(1), gset(xa_be_wasm_g_inited()), i64(1152921504606846980), gset(xa_be_wasm_g_leaf_err()), xa_be_wasm_init_try(mc), i32(tc), i64(tc), mem(55, 3, 0), i32((tc + 504)), i64((12288 if al_truthy(xa_be_wasm_compact_mem_p(mc)) else 266240)), mem(55, 3, 0), xa_be_wasm_init_sync_memlim(mc), xa_be_wasm_addr32("rt_wasm_mm_brk", 0), xa_be_wasm_addr64("rt_wasm_mmap_base", 0), mem(55, 3, 0), xa_be_wasm_init_ffi_arena(mc), i64(xa_be_wasm_shadow_hi(mc)), gset(xa_be_wasm_g_ssp()), i64(0), gset(xa_be_wasm_g_fp()), i64(0), i64(0), i64(xa_be_wasm_mg(mc, "nursery")), call_fn("rt_init_main_tc", mc), xa_be_wasm_emit_promo_inits(mc.get("promo-rt")), xa_be_wasm_init_call_prog(mc), xa_be_wasm_init_gc_stress(mc), i32(2), gset(xa_be_wasm_g_inited()), i64(0), gset(xa_be_wasm_g_leaf_err()), xa_be_wasm_init_catch(mc))
     return ["__wasm_rt_init", None, None, None, a]
 
 # Pre-initialize old-gen during startup only when `alien_wasm_gc_stress(1)` is armed before init.
@@ -3734,6 +3783,20 @@ def xa_be_wasm_prep_user_lmod(lmod, cmod, top_fn, fn_lbl_map, lib_p, exps, shake
     else:
         return l0
 
+# Dispatch Wasm32 function shaking, compact ordering, and `--wasm-compact --wasm-strip` 2-pass ICF.
+# local
+def xa_be_wasm_shake_dispatch(fs, nimp, shk_roots, exp_fidxs, all_nms, dbg, mc):
+    if ((not (dbg is None)) and al_truthy(xa_be_wasm_o(mc, "compact"))):
+        return xa_be_wasm_shake_compact_dbg(fs, nimp, shk_roots, all_nms)
+    elif (not (dbg is None)):
+        return xa_obj_wasm_pp_shake_dbg(fs, nimp, shk_roots)
+    elif (al_truthy(xa_be_wasm_o(mc, "compact")) and al_truthy(xa_be_wasm_o(mc, "strip"))):
+        return xa_be_wasm_shake_compact_icf(fs, nimp, shk_roots, exp_fidxs, all_nms)
+    elif al_truthy(xa_be_wasm_o(mc, "compact")):
+        return xa_be_wasm_shake_compact(fs, nimp, shk_roots, all_nms)
+    else:
+        return xa_obj_wasm_pp_shake(fs, nimp, shk_roots)
+
 # Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`) and `check-p` (`--verify-ir`).
 # Lowering marks modules with validated extern-c imports privileged for FFI.
 # !caps: (!fs-ro !exec !try)
@@ -3913,11 +3976,9 @@ def xa_be_wasm_compile_mod_opts_v(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_
     co = xa_be_wasm_compile_fns_par(own_fns, rt_dm, rt_lbl_map, True, tail(cr))
     mc2 = tail(co)
     stubs = xa_be_wasm_stub_recs(stub_specs, mc2, None)
-    gi = xa_be_wasm_gen_init_program_diet(
-        top_fn,
-        xa_append_fast(head(cu), xa_append_fast(head(cr), head(co))),
-        mc2
-    )
+    all_pre_air = xa_append_fast(head(cu), xa_append_fast(head(cr), head(co)))
+    mc2p = xa_be_wasm_build_promo_plan(xa_append_fast(stubs, all_pre_air), mc2)
+    gi = xa_be_wasm_gen_init_program_diet(top_fn, all_pre_air, mc2p)
     mc3 = tail(gi)
     rti = xa_be_wasm_gen_rt_init(mc3)
     exp_recs = xa_be_wasm_gen_exports(exps, xa_be_wasm_mput("wleaf-recs", xa_be_wasm_index_wleaf_recs(head(cu), {}), mc3), None)
@@ -3975,7 +4036,7 @@ def xa_be_wasm_compile_mod_opts_v(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_
     dbg = xa_be_wasm_o(mc6, "dbg")
     shk_roots = xa_append_fast(tslots, root_fidxs)
     all_nms = xa_append_fast(xa_be_wasm_import_names(imports, None), nth(2, fin))
-    shk = (xa_be_wasm_shake_compact_dbg(nth(0, fin), nimp, shk_roots, all_nms) if ((not (dbg is None)) and al_truthy(xa_be_wasm_o(mc6, "compact"))) else (xa_obj_wasm_pp_shake_dbg(nth(0, fin), nimp, shk_roots) if (not (dbg is None)) else (xa_be_wasm_shake_compact(nth(0, fin), nimp, shk_roots, all_nms) if al_truthy(xa_be_wasm_o(mc6, "compact")) else xa_obj_wasm_pp_shake(nth(0, fin), nimp, shk_roots))))
+    shk = xa_be_wasm_shake_dispatch(nth(0, fin), nimp, shk_roots, exp_fidxs, all_nms, dbg, mc6)
     shk_fns = head(shk)
     remap = (tail(shk) if (dbg is None) else nth(1, shk))
     dbg_rows = (None if (dbg is None) else nth(2, shk))
@@ -4066,6 +4127,14 @@ def xa_be_wasm_g64(v):
 def xa_be_wasm_g32(v):
     return [127, True, reverse(xa_obj_wasm_i32_const(v, None))]
 
+# Append `n` mutable i64 zero globals for `--wasm-compact` promoted constant slots.
+# local
+def xa_be_wasm_promo_g64s(n, acc):
+    if (n <= 0):
+        return acc
+    else:
+        return xa_be_wasm_promo_g64s(al_wrap((n - 1)), cons(xa_be_wasm_g64(0), acc))
+
 # Global declarations (indices match xa-be-wasm-g-*).
 def xa_be_wasm_globals(memlim, ffi_base, ffi_limit, mc):
     base = [
@@ -4103,8 +4172,8 @@ def xa_be_wasm_globals(memlim, ffi_base, ffi_limit, mc):
         if al_truthy(xa_be_wasm_has_tg_p(mc))
         else base
     )
-    if al_truthy(xa_be_wasm_has_imp_p(mc)):
-        return append(
+    g2 = (
+        append(
             g1,
             [
                 xa_be_wasm_g32(al_div((memlim + 4096), 65536)),
@@ -4115,8 +4184,14 @@ def xa_be_wasm_globals(memlim, ffi_base, ffi_limit, mc):
                 xa_be_wasm_g64(0)
             ]
         )
+        if al_truthy(xa_be_wasm_has_imp_p(mc))
+        else g1
+    )
+    pn = mc.get("promo-n")
+    if (numberp(pn) and (pn > 0)):
+        return append(g2, xa_be_wasm_promo_g64s(pn, None))
     else:
-        return g1
+        return g2
 
 # Set difference `out \ kill` in O(min(|out|, |kill|)) via unordered `map-fold`, short-circuiting empty maps in O(1).
 # local

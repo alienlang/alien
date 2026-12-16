@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 160 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -397,6 +397,16 @@ pub fn xa_be_x64_mv_dead_in_blk_p(rev_insts: Val, live: Val, lbl_to_bid: Val, li
     }
 }
 
+/// Eliminate redundant `(150 224 0)` (`mov gs:[224], 0`) MV-marker clears via full-CFG forward known-zero dataflow
+/// whenever every incoming path already zeroed `gs:[224]` (via an earlier clear or single-value callee in `sv-m`).
+pub fn xa_be_x64_mv_fwd_elim(ir: Val, ref0: Val, sv_m: Val) -> Val {
+    if (ir.is_none() || (!(al_truthy(&(xa_be_x64_mv_fwd_prescan(ir, sv_m, 0, None)))))) {
+        ir
+    } else {
+        xa_be_x64_mv_fwd_run(ir, ref0, sv_m)
+    }
+}
+
 /// Eliminate dead `(150 224 0)` (`mov gs:[224], 0`) MV-marker clears in framed, catch-free functions whenever every
 /// path overwrites `gs:[224]` before any MV read, runtime/indirect call, tailcall, or return. Returns `ir` itself when no
 /// clear can go (every clear provably read on its straight-line path, or none dead after the CFG solve).
@@ -486,7 +496,8 @@ pub fn xa_be_x64_peephole_sv_ex(ir_list: Val, fr: Val, has_jtbl_p: Val, has_fp_g
         let p2o = xa_be_x64_ovf_undo(p2, call_arity_m, mv_ret_p);
         let p3 = xa_be_x64_post_lv_br_clean(p2o, ref0, cold_first, xa_be_x64_fr_counted_p(fr));
         let p3h = xa_be_x64_steady_peep(p3, fr, has_fp_get_p, call_arity_m, safe_slot_min, cmod_out);
-        let p4 = xa_be_x64_dead_mv_clear(p3h, fr, sv_m);
+        let p4a = xa_be_x64_mv_fwd_elim(p3h, ref0, sv_m);
+        let p4 = xa_be_x64_dead_mv_clear(p4a, fr, sv_m);
         let p4x = xa_be_x64_fwd_imm_ovf_stores(xa_be_x64_xs_peep(p4, fr, has_fp_get_p, safe_slot_min), safe_slot_min);
         let p4n = xa_be_x64_drop_noop_tmpsave(p4x, fr, safe_slot_min, has_fp_get_p);
         xa_be_x64_dead_slot_stores(p4n, fr, safe_slot_min, has_fp_get_p)

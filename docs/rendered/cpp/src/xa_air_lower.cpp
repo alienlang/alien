@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 244 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 245 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -6653,6 +6653,19 @@ using XaAirLEffMap = std::unordered_map<std::string, int64_t>;
       );
       return xa_air_h2l_open_blk(jblk, al_list(al_list(dst, "b1", nullptr)), nullptr, st6);
     }
+  }
+}
+
+/// Map compiler-emitted constant error messages to zero-arg AIR trap kinds with exact xa-try and stderr parity.
+/// Note: `"Runtime type error\n"` is NOT mapped here because user `(error "Runtime type error\n")` appends a
+/// second newline on uncaught stderr, whereas compiler type guards emit `(trap (sym type))` directly.
+[[nodiscard]] AlVal xa_air_l_const_trap_kind(auto s) {
+  if (al_equal(s, "Match error: corrupted ADT arity")) {
+    return "match_arity";
+  } else if (al_equal(s, "Match failure")) {
+    return "match_fail";
+  } else {
+    return nullptr;
   }
 }
 

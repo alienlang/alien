@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 191 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 202 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_wasm_emit_fma/5, xa_be_wasm_emit_f16/5, xa_be_wasm_emit_vfma/4, xa_be_wasm_emit_vf16/5, xa_be_wasm_has_v128_local_p/1, xa_be_wasm_fn_has_sdot_p/3, xa_be_wasm_emit_vsdot/4, xa_be_wasm_emit_vi32ext/5, xa_be_wasm_mem_plan/4, xa_be_wasm_init_heap_pages/1, xa_be_wasm_env_import_p/2, xa_be_wasm_scan_rec_body/5, xa_be_wasm_scan_recs/6, xa_be_wasm_split_data_blocks/6, xa_be_wasm_blk_live_p/2, xa_be_wasm_flatten_live_blks/3, xa_be_wasm_dedup_loop/5, xa_be_wasm_layout_data_shaken/5, xa_obj_shake_user_lmod_pair/7, xa_be_wasm_shake_user_lmod/6, xa_be_wasm_caps_push_vec/3, xa_be_wasm_analyze_caps/5, xa_be_wasm_gen_init_program_diet/3, xa_be_wasm_prune_fn/1, xa_be_wasm_build_trees/5, xa_be_wasm_tree_of/2, xa_be_wasm_push_alu/6, xa_be_wasm_lh_match_v128/12, xa_be_wasm_mcu_marshals_nogc_p/2, xa_be_wasm_exp_nogc_int_p/1, xa_be_wasm_exps_scalar_only_p/1, xa_be_wasm_fns_no_high_tc_p/1, xa_be_wasm_mcu_cand_p/7, xa_be_wasm_shadow_lo_mc/1, xa_be_wasm_shadow_soft_mc/1, xa_be_wasm_mcu_exp_params/4, xa_be_wasm_init_sync_memlim/2, xa_be_wasm_gen_export_mcu/7, xa_be_wasm_dtree_to_switch_fn/1, xa_be_wasm_g_leaf_err/0, xa_be_wasm_msg_i64ovf/0, xa_be_wasm_lasterr_append_vec/5, xa_be_wasm_last_error_body/1, xa_be_wasm_leaf_cold_body/1, xa_be_wasm_prep_leaf_mod/3, xa_be_wasm_index_wleaf_recs/2, xa_be_wasm_init_ffi_arena/2, xa_be_wasm_save_state/3, xa_be_wasm_fns_compact_tc_ok_p/1, xa_be_wasm_compact_tc_cand_p/3, xa_be_wasm_build_rt_checked/10, xa_be_wasm_mc_nogrow/1, xa_be_wasm_nogrow_set/1]).
+-export([xa_be_wasm_emit_fma/5, xa_be_wasm_emit_f16/5, xa_be_wasm_emit_vfma/4, xa_be_wasm_emit_vf16/5, xa_be_wasm_has_v128_local_p/1, xa_be_wasm_fn_has_sdot_p/3, xa_be_wasm_emit_vsdot/4, xa_be_wasm_emit_vi32ext/5, xa_be_wasm_mem_plan/4, xa_be_wasm_init_heap_pages/1, xa_be_wasm_env_import_p/2, xa_be_wasm_scan_rec_body/5, xa_be_wasm_scan_recs/6, xa_be_wasm_split_data_blocks/6, xa_be_wasm_blk_live_p/2, xa_be_wasm_flatten_live_blks/3, xa_be_wasm_dedup_loop/5, xa_be_wasm_layout_data_shaken/5, xa_obj_shake_user_lmod_pair/7, xa_be_wasm_shake_user_lmod/6, xa_be_wasm_caps_push_vec/3, xa_be_wasm_analyze_caps/5, xa_be_wasm_build_promo_plan/2, xa_be_wasm_emit_promo_inits/2, xa_be_wasm_gen_init_program_diet/3, xa_be_wasm_prune_fn/1, xa_be_wasm_build_trees/5, xa_be_wasm_tree_of/2, xa_be_wasm_push_alu/6, xa_be_wasm_lh_match_v128/12, xa_be_wasm_mcu_marshals_nogc_p/2, xa_be_wasm_exp_nogc_int_p/1, xa_be_wasm_exps_scalar_only_p/1, xa_be_wasm_fns_no_high_tc_p/1, xa_be_wasm_mcu_cand_p/7, xa_be_wasm_shadow_lo_mc/1, xa_be_wasm_shadow_soft_mc/1, xa_be_wasm_mcu_exp_params/4, xa_be_wasm_init_sync_memlim/2, xa_be_wasm_gen_export_mcu/7, xa_be_wasm_dtree_to_switch_fn/1, xa_be_wasm_g_leaf_err/0, xa_be_wasm_msg_i64ovf/0, xa_be_wasm_lasterr_append_vec/5, xa_be_wasm_last_error_body/1, xa_be_wasm_leaf_cold_body/1, xa_be_wasm_prep_leaf_mod/3, xa_be_wasm_index_wleaf_recs/2, xa_be_wasm_init_ffi_arena/2, xa_be_wasm_save_state/3, xa_be_wasm_fns_compact_tc_ok_p/1, xa_be_wasm_compact_tc_cand_p/3, xa_be_wasm_build_rt_checked/10, xa_be_wasm_mc_nogrow/1, xa_be_wasm_nogrow_set/1]).
 
 %% Select the exact fused helper at the AIR precision; subtraction is a distinct operation, not a negation.
 % local
@@ -326,8 +326,30 @@ xa_be_wasm_mem_plan(ImagePages, Wasi, Imports, Mc) ->
         end
     end.
 
-%% Whole 64 KiB pages the runtime maps above the static image while it starts (rt_init_main_tc): the --gc-size
-%% nursery (when uses-heap) plus the symbol table (4 KiB under --wasm-embedded, 135168 B otherwise, when uses-syms).
+%% Sum exact startup perm-slab bytes needed by `rt_init_syms_wasm` across `xsyms` (`32 + ((len + 24) & -8)` per symbol).
+% local
+xa_be_wasm_init_sym_slab_bytes(Xsyms, Acc) ->
+    case (Xsyms =:= nil orelse Xsyms =:= []) of
+        true -> Acc;
+        false ->
+            E = al_car(Xsyms),
+            Nm = case (is_list(E) andalso E =/= []) of
+                true -> al_cdr(E);
+                false -> ""
+            end,
+            N = case is_list(Nm) of
+                true -> al_len(Nm);
+                false -> 0
+            end,
+            xa_be_wasm_init_sym_slab_bytes(
+                al_cdr(Xsyms),
+                al_wrap((Acc + al_wrap((32 + (al_wrap((N + 24)) band -8)))))
+            )
+    end.
+
+%% Whole 64 KiB pages the runtime maps above the static image while it starts (rt_init_main_tc + rt_init_syms_wasm):
+%% the --gc-size nursery (when uses-heap), the symbol table (4 KiB under --wasm-embedded, 135168 B otherwise, when
+%% uses-syms), and the page-rounded startup permanent symbol slab.
 xa_be_wasm_init_heap_pages(Mc) ->
     Caps = maps:get("caps", Mc, nil),
     UseH = ((Caps =:= nil orelse Caps =:= []) orelse (not al_null(maps:get("uses-heap", Caps, nil)))),
@@ -349,11 +371,36 @@ xa_be_wasm_init_heap_pages(Mc) ->
             end;
         false -> 0
     end,
-    Tot = al_wrap((HB + SB)),
-    case (Tot =< 0) of
+    Cm = maps:get("cmod", Mc, nil),
+    Syms = case (not al_truthy(UseS)) of
+        true -> nil;
+        false ->
+            case maps:is_key("live-syms", Mc) of
+                true -> maps:get("live-syms", Mc, nil);
+                false ->
+                    case (Cm =:= nil orelse Cm =:= []) of
+                        true -> nil;
+                        false -> xa_cmod_xcmsymord(Cm)
+                    end
+            end
+    end,
+    SlabB = case al_truthy(UseS) of
+        true -> xa_be_wasm_init_sym_slab_bytes(Syms, 0);
+        false -> 0
+    end,
+    NurP = case (HB =< 0) of
         true -> 0;
-        false -> al_div(al_wrap((Tot + 65535)), 65536)
-    end.
+        false -> al_div(al_wrap((HB + 65535)), 65536)
+    end,
+    SymP = case (SB =< 0) of
+        true -> 0;
+        false -> al_div(al_wrap((SB + 65535)), 65536)
+    end,
+    SlabP = case (SlabB =< 0) of
+        true -> 0;
+        false -> al_div(al_wrap((SlabB + 65535)), 65536)
+    end,
+    al_wrap((NurP + al_wrap((SymP + SlabP)))).
 
 %% True when an import entry of `imps` (`(module field ...)`) is `env.<field>`.
 xa_be_wasm_env_import_p(Imps, Field) ->
@@ -1922,6 +1969,226 @@ xa_be_wasm_quotes_refs(Quos, Mod, Ref) ->
 
 %% Generate compact `xa_init_program`: loops over packed symbol/BigInt blobs and initializes only live quotes/tops.
 %% Records `(live-syms live-bigs live-quos has-init)` in `mc3`; returns `(cons record mc3)`.
+%% Count `(0 3 41 (a32 lbl 0))` loads of `"rt_val_t"`, `"rt_val_empty_str"`, and `"xsym_*"` inside reversed body `rev`.
+% local
+xa_be_wasm_promo_scan_body(Rev, M) ->
+    case ((Rev =:= nil orelse Rev =:= []) orelse
+        al_null(al_cdr(Rev)) orelse
+        al_null(al_cdr(al_cdr(Rev))) orelse
+        al_null(al_cdr(al_cdr(al_cdr(Rev))))) of
+        true -> M;
+        false ->
+            B0 = al_car(Rev),
+            B1 = al_car(al_cdr(Rev)),
+            B2 = al_nth(2, Rev),
+            A3 = al_nth(3, Rev),
+            case ((B0 =:= 0) andalso
+                (B1 =:= 3) andalso
+                (B2 =:= 41) andalso
+                (is_list(A3) andalso A3 =/= []) andalso
+                (al_car(A3) =:= a32) andalso
+                (al_nth(2, A3) =:= 0) andalso
+                al_truthy(begin
+                    Lbl = al_nth(1, A3),
+                    case is_list(Lbl) of
+                        true ->
+                            case (Lbl =:= "rt_val_t") of
+                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                _ ->
+                                    case (Lbl =:= "rt_val_empty_str") of
+                                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                        _ ->
+                                            string_eq_at(Lbl, 0, "xsym_")
+                                    end
+                            end;
+                        false -> nil
+                    end
+                end)) of
+                true ->
+                    Lbl_1 = al_nth(1, A3),
+                    C0 = maps:get(Lbl_1, M, nil),
+                    xa_be_wasm_promo_scan_body(
+                        al_cdr(al_cdr(al_cdr(al_cdr(Rev)))),
+                        al_put(M, Lbl_1, case (C0 =:= nil orelse C0 =:= []) of
+                            true -> 1;
+                            false -> al_wrap((C0 + 1))
+                        end)
+                    );
+                false -> xa_be_wasm_promo_scan_body(al_cdr(Rev), M)
+            end
+    end.
+
+%% Scan a list of compiled Wasm function records `recs` counting promotable cell loads.
+% local
+xa_be_wasm_promo_scan_recs(Recs, M) ->
+    case (Recs =:= nil orelse Recs =:= []) of
+        true -> M;
+        false ->
+            R = al_car(Recs),
+            Nm = al_nth(0, R),
+            case ((Nm =:= "__wasm_rt_init") orelse (Nm =:= "xa_init_program") orelse (Nm =:= "rt_init_main_tc")) of
+                true -> xa_be_wasm_promo_scan_recs(al_cdr(Recs), M);
+                false -> xa_be_wasm_promo_scan_recs(al_cdr(Recs), xa_be_wasm_promo_scan_body(al_nth(4, R), M))
+            end
+    end.
+
+%% Collect `((-cnt . lbl) . lbl)` entries for `xsym_*` labels occurring `>= 3` times.
+% local
+xa_be_wasm_promo_sym_ents(Ks, CntM, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false ->
+            K = al_car(Ks),
+            C = maps:get(K, CntM, nil),
+            xa_be_wasm_promo_sym_ents(
+                al_cdr(Ks),
+                CntM,
+                case (al_truthy(string_eq_at(K, 0, "xsym_")) andalso
+                    (not (C =:= nil orelse C =:= [])) andalso
+                    (C >= 3)) of
+                    true -> al_cons(al_cons(al_cons(al_wrap((0 - C)), K), K), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Deterministic comparator on `((-cnt . lbl) . lbl)`: highest frequency first, then label name ascending.
+% local
+xa_be_wasm_promo_lt(A, B) ->
+    Ka = al_car(A),
+    Kb = al_car(B),
+    case (al_car(Ka) < al_car(Kb)) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (al_car(Ka) =:= al_car(Kb)) of
+                true ->
+                    xa_be_wasm_str_lt(al_cdr(Ka), al_cdr(Kb), 0, al_len(al_cdr(Ka)), al_len(al_cdr(Kb)));
+                false -> nil
+            end
+    end.
+
+%% Insert `e` into a descending-priority list `top` capped at `lim` elements (strictly O(lim) = O(1) for lim=30).
+% local
+xa_be_wasm_promo_ins_k(E, Top, Lim, Acc) ->
+    case (Lim =< 0) of
+        true -> lists:reverse(Acc);
+        false -> case (Top =:= nil orelse Top =:= []) of
+            true -> lists:reverse(al_cons(E, Acc));
+            false -> case al_truthy(xa_be_wasm_promo_lt(E, al_car(Top))) of
+                true -> xa_be_wasm_promo_take_k(Top, al_wrap((Lim - 1)), al_cons(E, Acc));
+                false -> xa_be_wasm_promo_ins_k(E, al_cdr(Top), al_wrap((Lim - 1)), al_cons(al_car(Top), Acc))
+            end
+        end
+    end.
+
+%% Append at most `lim` elements from `xs` onto reversed accumulator `acc` and reverse.
+% local
+xa_be_wasm_promo_take_k(Xs, Lim, Acc) ->
+    case ((Lim =< 0) orelse (Xs =:= nil orelse Xs =:= [])) of
+        true -> lists:reverse(Acc);
+        false -> xa_be_wasm_promo_take_k(al_cdr(Xs), al_wrap((Lim - 1)), al_cons(al_car(Xs), Acc))
+    end.
+
+%% Select the top `lim` (30) symbol candidates in one O(S * lim) = O(S) pass without sorting all S symbols.
+% local
+xa_be_wasm_promo_top_k(Es, Lim, Top) ->
+    case (Es =:= nil orelse Es =:= []) of
+        true -> Top;
+        false -> xa_be_wasm_promo_top_k(al_cdr(Es), Lim, xa_be_wasm_promo_ins_k(al_car(Es), Top, Lim, nil))
+    end.
+
+%% Assign consecutive Wasm global indices `gidx..` to at most `rem` sorted `xsym_*` entries.
+% local
+xa_be_wasm_promo_assign_syms(Es, Rem, Gidx, Pm, PsRev) ->
+    case ((Es =:= nil orelse Es =:= []) orelse (Rem =< 0)) of
+        true -> [Gidx, Pm, lists:reverse(PsRev)];
+        false ->
+            Lbl = al_cdr(al_car(Es)),
+            xa_be_wasm_promo_assign_syms(
+                al_cdr(Es),
+                al_wrap((Rem - 1)),
+                al_wrap((Gidx + 1)),
+                al_put(Pm, Lbl, Gidx),
+                al_cons(al_cons(Lbl, Gidx), PsRev)
+            )
+    end.
+
+%% Build `--wasm-compact` global promotion plan for `rt_val_t`, `rt_val_empty_str`, and top-30 frozen `xsym_*` slots;
+%% stores `"promo-m"`, `"promo-rt"`, `"promo-syms"`, and `"promo-n"` on `mc`.
+xa_be_wasm_build_promo_plan(Recs, Mc) ->
+    case (not al_truthy(xa_be_wasm_o(Mc, "compact"))) of
+        true -> Mc;
+        false ->
+            CntM = xa_be_wasm_promo_scan_recs(Recs, #{}),
+            Gbase = al_wrap((case al_truthy(xa_be_wasm_has_tg_p(Mc)) of
+    true -> 30;
+    false -> 28
+end + case al_truthy(xa_be_wasm_has_imp_p(Mc)) of
+    true -> 6;
+    false -> 0
+end)),
+            HasT = begin
+                C = maps:get("rt_val_t", CntM, nil),
+                ((not (C =:= nil orelse C =:= [])) andalso (C >= 2))
+            end,
+            HasE = begin
+                C_1 = maps:get("rt_val_empty_str", CntM, nil),
+                ((not (C_1 =:= nil orelse C_1 =:= [])) andalso (C_1 >= 2))
+            end,
+            G1 = case al_truthy(HasT) of
+                true -> al_wrap((Gbase + 1));
+                false -> Gbase
+            end,
+            Pm1 = case al_truthy(HasT) of
+                true -> al_put(#{}, "rt_val_t", Gbase);
+                false -> #{}
+            end,
+            Pr1 = case al_truthy(HasT) of
+                true -> [al_cons("rt_val_t", Gbase)];
+                false -> nil
+            end,
+            G2 = case al_truthy(HasE) of
+                true -> al_wrap((G1 + 1));
+                false -> G1
+            end,
+            Pm2 = case al_truthy(HasE) of
+                true -> al_put(Pm1, "rt_val_empty_str", G1);
+                false -> Pm1
+            end,
+            Pr2 = case al_truthy(HasE) of
+                true -> al_cons(al_cons("rt_val_empty_str", G1), Pr1);
+                false -> Pr1
+            end,
+            Syme = xa_be_wasm_promo_sym_ents(maps:keys(CntM), CntM, nil),
+            SymsS = case (Syme =:= nil orelse Syme =:= []) of
+                true -> nil;
+                false -> xa_be_wasm_promo_top_k(Syme, 30, nil)
+            end,
+            Sr = xa_be_wasm_promo_assign_syms(SymsS, 30, G2, Pm2, nil),
+            Tot = al_wrap((al_nth(0, Sr) - Gbase)),
+            case (Tot =:= 0) of
+                true -> Mc;
+                false ->
+                    _Th1 = Mc,
+                    _Th2 = xa_be_wasm_mput("promo-m", al_nth(1, Sr), _Th1),
+                    _Th3 = xa_be_wasm_mput("promo-rt", lists:reverse(Pr2), _Th2),
+                    _Th4 = xa_be_wasm_mput("promo-syms", al_nth(2, Sr), _Th3),
+                    xa_be_wasm_mput("promo-n", Tot, _Th4)
+            end
+    end.
+
+%% Emit `global.set G (i64.load (addr32 lbl))` initialization sequence for each `(lbl . gidx)` pair in `ps`.
+xa_be_wasm_emit_promo_inits(Ps, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> Acc;
+        false ->
+            P = al_car(Ps),
+            xa_be_wasm_emit_promo_inits(
+                al_cdr(Ps),
+                xa_obj_wasm_global_set(al_cdr(P), xa_obj_wasm_mem(41, 3, 0, xa_be_wasm_addr32(al_car(P), 0, Acc)))
+            )
+    end.
+
 xa_be_wasm_gen_init_program_diet(TopFn, Recs, Mc0) ->
     Ref0 = xa_be_wasm_recs_data_lbls(Recs, #{}),
     Cm0 = maps:get("cmod", Mc0, nil),
@@ -1979,7 +2246,8 @@ end);
                     _Th2_1 = xa_be_wasm_addr64("xa_wasm_sym_slots_start", 0, _Th1_1),
                     _Th3_1 = xa_obj_wasm_i64_const(Nsyms, _Th2_1),
                     _Th4_1 = xa_be_wasm_addr64("xa_wasm_sym_blob", 0, _Th3_1),
-                    xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_syms_wasm", Mc1), _Th4_1)
+                    _Th5 = xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_syms_wasm", Mc1), _Th4_1),
+                    xa_be_wasm_emit_promo_inits(maps:get("promo-syms", Mc1, nil), _Th5)
             end,
             A2 = case (Nbigs =:= 0) of
                 true -> A1;
@@ -1997,8 +2265,8 @@ end);
                     _Th2_3 = xa_be_wasm_addr32("xa_qs_cells", 0, _Th1_3),
                     _Th3_3 = xa_be_wasm_addr32("xqp_all", 0, _Th2_3),
                     _Th4_3 = xa_obj_wasm_i32_const(Qnc, _Th3_3),
-                    _Th5 = xa_be_wasm_addr32("xa_qs_src", 0, _Th4_3),
-                    _Th6 = xa_be_wasm_addr32("xa_qs_roots", 0, _Th5),
+                    _Th5_1 = xa_be_wasm_addr32("xa_qs_src", 0, _Th4_3),
+                    _Th6 = xa_be_wasm_addr32("xa_qs_roots", 0, _Th5_1),
                     _Th7 = xa_obj_wasm_i32_const(Qnr, _Th6),
                     xa_obj_wasm_call(xa_be_wasm_fidx("rt_wasm_qs_unpack", Mc1), _Th7)
             end,
@@ -2035,8 +2303,8 @@ end);
     _Th2_4 = xa_be_wasm_mput("live-syms", Lsyms, _Th1_4),
     _Th3_4 = xa_be_wasm_mput("live-bigs", Lbigs, _Th2_4),
     _Th4_4 = xa_be_wasm_mput("live-quos", Lquos, _Th3_4),
-    _Th5_1 = xa_be_wasm_mput("qs-bss", Qbss, _Th4_4),
-    _Th6_1 = xa_be_wasm_mput("qs-data", Qdata, _Th5_1),
+    _Th5_2 = xa_be_wasm_mput("qs-bss", Qbss, _Th4_4),
+    _Th6_1 = xa_be_wasm_mput("qs-data", Qdata, _Th5_2),
     xa_be_wasm_mput("has-init", true, _Th6_1)
 end)
     end.

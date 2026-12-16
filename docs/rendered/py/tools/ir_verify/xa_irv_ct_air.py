@@ -1436,71 +1436,83 @@ def xct_rt_err_abort_p(name: str) -> bool:
                                                                         if al_equal(name, "rt_err_type_val")
                                                                         else (
                                                                             True
-                                                                            if al_equal(name, "rt_err_i64raw_ovf")
+                                                                            if al_equal(name, "rt_err_match_arity")
                                                                             else (
                                                                                 True
-                                                                                if al_equal(name, "rt_err_i64_val")
+                                                                                if al_equal(name, "rt_err_match_fail")
                                                                                 else (
                                                                                     True
-                                                                                    if al_equal(name, "rt_err_catch_depth")
+                                                                                    if al_equal(name, "rt_err_val")
                                                                                     else (
                                                                                         True
-                                                                                        if al_equal(name, "rt_err_expects")
+                                                                                        if al_equal(name, "rt_err_i64raw_ovf")
                                                                                         else (
                                                                                             True
-                                                                                            if al_equal(name, "rt_err_len_type")
+                                                                                            if al_equal(name, "rt_err_i64_val")
                                                                                             else (
                                                                                                 True
-                                                                                                if al_equal(name, "rt_err_not_map")
+                                                                                                if al_equal(name, "rt_err_catch_depth")
                                                                                                 else (
                                                                                                     True
-                                                                                                    if al_equal(name, "rt_err_not_slice")
+                                                                                                    if al_equal(name, "rt_err_expects")
                                                                                                     else (
                                                                                                         True
-                                                                                                        if al_equal(name, "rt_err_depth")
+                                                                                                        if al_equal(name, "rt_err_len_type")
                                                                                                         else (
                                                                                                             True
-                                                                                                            if al_equal(name, "rt_err_i32_rng")
+                                                                                                            if al_equal(name, "rt_err_not_map")
                                                                                                             else (
                                                                                                                 True
-                                                                                                                if al_equal(name, "rt_err_u8_rng")
+                                                                                                                if al_equal(name, "rt_err_not_slice")
                                                                                                                 else (
                                                                                                                     True
-                                                                                                                    if al_equal(name, "rt_err_vsz")
+                                                                                                                    if al_equal(name, "rt_err_depth")
                                                                                                                     else (
                                                                                                                         True
-                                                                                                                        if al_equal(name, "rt_err_not_f64")
+                                                                                                                        if al_equal(name, "rt_err_i32_rng")
                                                                                                                         else (
                                                                                                                             True
-                                                                                                                            if al_equal(name, "rt_err_not_i64v")
+                                                                                                                            if al_equal(name, "rt_err_u8_rng")
                                                                                                                             else (
                                                                                                                                 True
-                                                                                                                                if al_equal(name, "rt_err_not_f64v")
+                                                                                                                                if al_equal(name, "rt_err_vsz")
                                                                                                                                 else (
                                                                                                                                     True
-                                                                                                                                    if al_equal(name, "rt_err_not_f32v")
+                                                                                                                                    if al_equal(name, "rt_err_not_f64")
                                                                                                                                     else (
                                                                                                                                         True
-                                                                                                                                        if al_equal(name, "rt_err_not_i32v")
+                                                                                                                                        if al_equal(name, "rt_err_not_i64v")
                                                                                                                                         else (
                                                                                                                                             True
-                                                                                                                                            if al_equal(name, "rt_err_not_u8v")
+                                                                                                                                            if al_equal(name, "rt_err_not_f64v")
                                                                                                                                             else (
                                                                                                                                                 True
-                                                                                                                                                if al_equal(name, "rt_err_f32add_len")
+                                                                                                                                                if al_equal(name, "rt_err_not_f32v")
                                                                                                                                                 else (
                                                                                                                                                     True
-                                                                                                                                                    if al_equal(name, "rt_err_i32add_len")
+                                                                                                                                                    if al_equal(name, "rt_err_not_i32v")
                                                                                                                                                     else (
                                                                                                                                                         True
-                                                                                                                                                        if al_equal(name, "rt_err_nul")
+                                                                                                                                                        if al_equal(name, "rt_err_not_u8v")
                                                                                                                                                         else (
                                                                                                                                                             True
-                                                                                                                                                            if al_equal(name, "rt_err_io")
+                                                                                                                                                            if al_equal(name, "rt_err_f32add_len")
                                                                                                                                                             else (
                                                                                                                                                                 True
-                                                                                                                                                                if al_equal(name, "rt_err_f64_int")
-                                                                                                                                                                else (True if al_equal(name, "rt_err_arena_depth") else xct_rt_err_r_alias_p(name))
+                                                                                                                                                                if al_equal(name, "rt_err_i32add_len")
+                                                                                                                                                                else (
+                                                                                                                                                                    True
+                                                                                                                                                                    if al_equal(name, "rt_err_nul")
+                                                                                                                                                                    else (
+                                                                                                                                                                        True
+                                                                                                                                                                        if al_equal(name, "rt_err_io")
+                                                                                                                                                                        else (
+                                                                                                                                                                            True
+                                                                                                                                                                            if al_equal(name, "rt_err_f64_int")
+                                                                                                                                                                            else (True if al_equal(name, "rt_err_arena_depth") else xct_rt_err_r_alias_p(name))
+                                                                                                                                                                        )
+                                                                                                                                                                    )
+                                                                                                                                                                )
                                                                                                                                                             )
                                                                                                                                                         )
                                                                                                                                                     )

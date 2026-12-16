@@ -1178,7 +1178,12 @@ export function xaBeX64TermStageNeed(term: unknown): unknown {
       }
     } else if (al_equal(op, "trap")) {
       if ((pairp(args) && al_equal(al_str(xaAirVOpArg1(head(args))), "user"))) {
-        return xaBeX64Max2(0n, al_wrap((xaListLen(args) - 1n)));
+        const na = al_wrap((xaListLen(args) - 1n));
+        if ((na === 1n)) {
+          return 0n;
+        } else {
+          return xaBeX64Max2(0n, na);
+        }
       } else {
         return 0n;
       }

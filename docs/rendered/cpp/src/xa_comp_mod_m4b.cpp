@@ -1918,15 +1918,20 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             xa_sb_has_p("rt_b_error", rt_kept),
             [&]() -> AlVal {
               return al_or(
-                xa_sb_has_p("rt_w2s_error_uncaught", rt_kept),
+                xa_sb_has_p("rt_err_val", rt_kept),
                 [&]() -> AlVal {
                   return al_or(
-                    xa_sb_has_p("rt_sb_longjmp", rt_kept),
+                    xa_sb_has_p("rt_w2s_error_uncaught", rt_kept),
                     [&]() -> AlVal {
                       return al_or(
-                        xa_sb_has_p("rt_jit_invoke_tramp", rt_kept),
+                        xa_sb_has_p("rt_sb_longjmp", rt_kept),
                         [&]() -> AlVal {
-                          return xa_sb_has_p("rt_w2p_actor_catch", rt_kept);
+                          return al_or(
+                            xa_sb_has_p("rt_jit_invoke_tramp", rt_kept),
+                            [&]() -> AlVal {
+                              return xa_sb_has_p("rt_w2p_actor_catch", rt_kept);
+                            }
+                          );
                         }
                       );
                     }

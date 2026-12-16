@@ -131,8 +131,14 @@ function xaBeWasmNfFatalRtP(nm: unknown): unknown {
       (
         al_equal(nm, "rt_err_type") ||
         (
-          al_equal(nm, "rt_err_pair") ||
-          (al_equal(nm, "rt_wasm_error_str") || al_equal(nm, "rt_b_error_str"))
+          al_equal(nm, "rt_err_match_arity") ||
+          (
+            al_equal(nm, "rt_err_match_fail") ||
+            (
+              al_equal(nm, "rt_err_pair") ||
+              (al_equal(nm, "rt_wasm_error_str") || al_equal(nm, "rt_b_error_str"))
+            )
+          )
         )
       )
     )
@@ -933,18 +939,26 @@ export function xaBeWasmLowerTerm(tm: unknown, bi: unknown, fx: unknown, mc: unk
     const kind = al_str(xaAirVOpArg1(head(args)));
     if (al_equal(kind, "user")) {
       const targs = tail(args);
-      const r = xaBeWasmStage(targs, 0n, fx, mc, acc);
-      return cons(
-        (() => {
-          const __th_1 = head(r);
-          const __th_2 = xaObjWasmI64Const(xaListLen(targs), __th_1);
-          const __th_3 = xaBeWasmArgv32(fx, __th_2);
-          const __th_4 = xaObjWasmOp(173n, __th_3);
-          const __th_5 = xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_b_error", tail(r))), __th_4);
-          return xaObjWasmUnreachable(__th_5);
-        })(),
-        tail(r)
-      );
+      if ((xaListLen(targs) === 1n)) {
+        const r = xaBeWasmOps(targs, [126n], fx, mc, acc);
+        return cons(
+          xaObjWasmUnreachable(xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_err_val", tail(r))), head(r))),
+          tail(r)
+        );
+      } else {
+        const r = xaBeWasmStage(targs, 0n, fx, mc, acc);
+        return cons(
+          (() => {
+            const __th_1 = head(r);
+            const __th_2 = xaObjWasmI64Const(xaListLen(targs), __th_1);
+            const __th_3 = xaBeWasmArgv32(fx, __th_2);
+            const __th_4 = xaObjWasmOp(173n, __th_3);
+            const __th_5 = xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_b_error", tail(r))), __th_4);
+            return xaObjWasmUnreachable(__th_5);
+          })(),
+          tail(r)
+        );
+      }
     } else {
       const fnm = xaBeWasmTrapFn(kind);
       const info = xaBeWasmFnInfo(fnm, mc);
@@ -1353,7 +1367,12 @@ export function xaBeWasmTermStage(tm: unknown, mc: unknown): unknown {
         return 0n;
       }
     } else if ((al_equal(op, "trap") && al_equal(al_str(xaAirVOpArg1(head(args))), "user"))) {
-      return al_wrap((xaListLen(args) - 1n));
+      const na = al_wrap((xaListLen(args) - 1n));
+      if ((na === 1n)) {
+        return 0n;
+      } else {
+        return na;
+      }
     } else {
       return 0n;
     }

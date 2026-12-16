@@ -3376,6 +3376,8 @@ template <typename V = AlVal>
     al_equal(tgt, "rt_err_notfn") ||
     al_equal(tgt, "rt_err_type") ||
     al_equal(tgt, "rt_err_type_val") ||
+    al_equal(tgt, "rt_err_match_arity") ||
+    al_equal(tgt, "rt_err_match_fail") ||
     al_equal(tgt, "rt_err_i64raw_ovf") ||
     al_equal(tgt, "rt_err_not_map") ||
     al_equal(tgt, "rt_err_not_slice") ||

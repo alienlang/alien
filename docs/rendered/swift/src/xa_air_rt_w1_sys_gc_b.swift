@@ -1365,7 +1365,8 @@ private func xaAirRtW1sRtGcRunPathCInner(_ acrPoolP: Any?) -> Any? {
                     "if",
                     ["u<", "live_t", ["load", "i64", ["i64->ptr", ["+", "tc", 73800]], 0]],
                     ["store", "i64", ["i64->ptr", ["+", "tc", 73800]], 0, "live_t"]
-                ]
+                ],
+                ["store", "i64", ["i64->ptr", ["+", "tc", 73832]], 0, 0]
             ]
         ],
         ["tc-store", "remset-count", 0],
@@ -6192,13 +6193,7 @@ private func xaAirRtW1sLispIoRoutinesPart01() -> Any? {
             "->",
             nil,
             ["attrs", "noguard", "noreturn"],
-            [
-                "let",
-                [["av", "ptr", ["alloca", 8]]],
-                ["store", "val", "av", 0, "msg"],
-                ["call-void", "rt_b_error", 1, "av"],
-                ["ret"]
-            ]
+            ["tailcall", "rt_b_error_str", "msg"]
         ]
     ]
 }

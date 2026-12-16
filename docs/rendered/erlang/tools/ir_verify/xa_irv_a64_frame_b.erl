@@ -5375,12 +5375,12 @@ xav_a64_gc_bset(M, R, On) ->
         end
     end.
 
-%% True when 64-bit constant `v` is GC-safe (fixnum `(v & 7) == 0`, `t` 3, or `nil` 7).
+%% True when 64-bit constant `v` is GC-safe (fixnum `(v & 7) == 0` or `nil` 7; native `t` is loaded from `rt_val_t`).
 % local
 % -spec xav_a64_gc_const_tag_p(integer()) -> boolean().
 xav_a64_gc_const_tag_p(V) ->
     Tg = (V band 7),
-    ((Tg =:= 0) orelse (V =:= 3) orelse (V =:= 7)).
+    ((Tg =:= 0) orelse (V =:= 7)).
 
 %% True when `(and-bm rd rn immr imms)` clears low 3 bits (`1 <= immr <= 61` and `imms < immr`, e.g. `-8` = 61/60).
 % local
@@ -5904,69 +5904,71 @@ xav_a64_gc_step_call(Ins, St, MetaNgc, Sn, Ln, Lf, FnName, Idx) ->
         true -> Tgt;
         false -> "<indirect>"
     end,
-    case (al_truthy(IsGc) andalso al_truthy(NeedHdr) andalso ((not al_truthy(Fr)) orelse (Hn < 0))) of
-        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R4 violation: GC-capable call " ++ Tname ++ " without counted frame header [x29-8]")};
-        false -> case (al_truthy(IsGc) andalso (MetaNgc > 0) andalso (Hn < MetaNgc)) of
-            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R4 violation: GC frame header count N=" ++ al_str(Hn) ++ " < required " ++ al_str(MetaNgc))};
-            false -> case (al_truthy(IsGc) andalso (Hn > 0) andalso (SpRel > GcLo)) of
-                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R4 violation: GC slot count N=" ++ al_str(Hn) ++ " exceeds allocated stack sp-fp=" ++ al_str(SpRel))};
-                false -> case (not (BadSl =:= 0)) of
-                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R1 violation: raw/uninit value live in GC-root slot [x29" ++ al_str(BadSl) ++ "] at call " ++ Tname)};
-                    false -> case (BadRr >= 0) of
-                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R1 violation: raw unboxed value in callee-saved GC root reg x" ++ al_str(BadRr) ++ " at call " ++ Tname)};
-                        false -> case (BadCs >= 0) of
-                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R4 violation: modified callee-saved GC root reg x" ++ al_str(BadCs) ++ " not saved in counted GC slot at call " ++ Tname)};
-                            false -> IsAlloc = (is_list(Tgt) andalso ((Tgt =:= "rt_alloc") orelse (Tgt =:= "rt_alloc_slow"))),
-                            IsF64 = case is_list(Tgt) of true -> xav_str_ends_with_p(Tgt, "$f64"); false -> nil end,
-                            IsUnbox = case is_list(Tgt) of true -> xav_rt_i64_unbox_p(Tgt); false -> nil end,
-                            IsMv = ((not al_truthy(IsF64)) andalso
-                                ((Op =:= blr) orelse
-                                    (not is_list(Tgt)) orelse
-                                    (not al_truthy(xav_str_starts_with_p(Tgt, "rt_"))) orelse
-                                    (Tgt =:= "rt_call_clo") orelse
-                                    (Tgt =:= "rt_call_clo_vec") orelse
-                                    (Tgt =:= "rt_b_funcall") orelse
-                                    (Tgt =:= "rt_b_apply"))),
-                            Rr0 = case al_truthy(IsMv) of
-                                true -> ((Rr band (254 bxor -1)) bor 261888);
-                                false -> (Rr bor 262142)
-                            end,
-                            Rr1 = xav_a64_gc_bset(
-                                Rr0,
-                                0,
-                                case IsAlloc of
-                                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                    _ ->
-                                        case IsF64 of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> IsUnbox end
-                                end
-                            ),
-                            Nfx1 = (al_at(St, 5) band (262143 bxor -1)),
-                            Pfix0 = (al_at(St, 14) band (262143 bxor -1)),
-                            FxvRet = ((Tgt =:= "rt_b_vec_ref") andalso (al_map_get_or(al_at(St, 15), 600, 0) =:= 1)),
-                            Fmask = case is_list(Tgt) of
-                                true ->
-                                    (case (al_truthy(FxvRet) orelse al_truthy(xav_a64_gc_rt_fix_ret_p(Tgt))) of
+    case al_truthy(xav_a64_gc_err_val_bad_p(Tgt, St)) of
+        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R1 violation: raw/forged value in x0 at call " ++ Tname)};
+        false -> case (al_truthy(IsGc) andalso al_truthy(NeedHdr) andalso ((not al_truthy(Fr)) orelse (Hn < 0))) of
+            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R4 violation: GC-capable call " ++ Tname ++ " without counted frame header [x29-8]")};
+            false -> case (al_truthy(IsGc) andalso (MetaNgc > 0) andalso (Hn < MetaNgc)) of
+                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R4 violation: GC frame header count N=" ++ al_str(Hn) ++ " < required " ++ al_str(MetaNgc))};
+                false -> case (al_truthy(IsGc) andalso (Hn > 0) andalso (SpRel > GcLo)) of
+                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R4 violation: GC slot count N=" ++ al_str(Hn) ++ " exceeds allocated stack sp-fp=" ++ al_str(SpRel))};
+                    false -> case (not (BadSl =:= 0)) of
+                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R1 violation: raw/uninit value live in GC-root slot [x29" ++ al_str(BadSl) ++ "] at call " ++ Tname)};
+                        false -> case (BadRr >= 0) of
+                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R1 violation: raw unboxed value in callee-saved GC root reg x" ++ al_str(BadRr) ++ " at call " ++ Tname)};
+                            false -> case (BadCs >= 0) of
+                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R4 violation: modified callee-saved GC root reg x" ++ al_str(BadCs) ++ " not saved in counted GC slot at call " ++ Tname)};
+                                false -> IsAlloc = (is_list(Tgt) andalso ((Tgt =:= "rt_alloc") orelse (Tgt =:= "rt_alloc_slow"))),
+                                IsF64 = case is_list(Tgt) of true -> xav_str_ends_with_p(Tgt, "$f64"); false -> nil end,
+                                IsUnbox = case is_list(Tgt) of true -> xav_rt_i64_unbox_p(Tgt); false -> nil end,
+                                IsMv = ((not al_truthy(IsF64)) andalso
+                                    ((Op =:= blr) orelse
+                                        (not is_list(Tgt)) orelse
+                                        (not al_truthy(xav_str_starts_with_p(Tgt, "rt_"))) orelse
+                                        (Tgt =:= "rt_call_clo") orelse
+                                        (Tgt =:= "rt_call_clo_vec") orelse
+                                        (Tgt =:= "rt_b_funcall") orelse
+                                        (Tgt =:= "rt_b_apply"))),
+                                Rr0 = case al_truthy(IsMv) of
+                                    true -> ((Rr band (254 bxor -1)) bor 261888);
+                                    false -> (Rr bor 262142)
+                                end,
+                                Rr1 = xav_a64_gc_bset(
+                                    Rr0,
+                                    0,
+                                    case IsAlloc of
+                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                        _ ->
+                                            case IsF64 of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> IsUnbox end
+                                    end
+                                ),
+                                Nfx1 = (al_at(St, 5) band (262143 bxor -1)),
+                                Pfix0 = (al_at(St, 14) band (262143 bxor -1)),
+                                FxvRet = ((Tgt =:= "rt_b_vec_ref") andalso (al_map_get_or(al_at(St, 15), 600, 0) =:= 1)),
+                                Fmask = case is_list(Tgt) of
+                                    true ->
+                                        (case (al_truthy(FxvRet) orelse al_truthy(xav_a64_gc_rt_fix_ret_p(Tgt))) of
     true -> 1;
     false -> 0
 end bor (al_map_get_or(Lf, Tgt, 0) band 255));
-                                false -> 0
-                            end,
-                            Pfix1 = (Pfix0 bor Fmask),
-                            Am1 = case al_truthy(IsGc) of
-                                true ->
-                                    case al_truthy(IsAlloc) of
-                                        true -> (xav_bit(27) bor 1);
-                                        false -> xav_bit(27)
-                                    end;
-                                false -> (al_at(St, 6) band (262143 bxor -1))
-                            end,
-                            Mvp = (Fmask band 254),
-                            Om0 = xav_a64_gc_om_call_keep(maps:keys(al_at(St, 15)), al_at(St, 15), #{}),
-                            Om1 = case (Mvp > 0) of
-                                true -> al_put(Om0, 129, Mvp);
-                                false -> Om0
-                            end,
-                            {values, true, xav_a64_gc_mk(
+                                    false -> 0
+                                end,
+                                Pfix1 = (Pfix0 bor Fmask),
+                                Am1 = case al_truthy(IsGc) of
+                                    true ->
+                                        case al_truthy(IsAlloc) of
+                                            true -> (xav_bit(27) bor 1);
+                                            false -> xav_bit(27)
+                                        end;
+                                    false -> (al_at(St, 6) band (262143 bxor -1))
+                                end,
+                                Mvp = (Fmask band 254),
+                                Om0 = xav_a64_gc_om_call_keep(maps:keys(al_at(St, 15)), al_at(St, 15), #{}),
+                                Om1 = case (Mvp > 0) of
+                                    true -> al_put(Om0, 129, Mvp);
+                                    false -> Om0
+                                end,
+                                {values, true, xav_a64_gc_mk(
     al_at(St, 0),
     Fr,
     al_at(St, 2),
@@ -5984,6 +5986,7 @@ end bor (al_map_get_or(Lf, Tgt, 0) band 255));
     Pfix1,
     Om1
 ), ""}
+                            end
                         end
                     end
                 end
@@ -7944,7 +7947,10 @@ xav_a64_gc_step_blk(Imap, I, Lim, St, MetaNgc, Sn, Ln, Lf, FnName) ->
                     is_list(xav_i1(Ins)) andalso
                     al_truthy(xav_a64_trap_lbl_p(xav_i1(Ins))) andalso
                     al_truthy(NextBrk)) of
-                    true -> {values, true, St, "", true};
+                    true -> case al_truthy(xav_a64_gc_err_val_bad_p(xav_i1(Ins), St)) of
+                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(I) ++ ": R1 violation: raw/forged value in x0 at call " ++ xav_i1(Ins)), true};
+                        false -> {values, true, St, "", true}
+                    end;
                     false -> {values, Ok, Nst, Msg} = xav_a64_gc_step_inst(Ins, St, MetaNgc, Sn, Ln, Lf, FnName, I),
                     case (not al_truthy(Ok)) of
                         true -> {values, nil, Nst, Msg, nil};
@@ -8284,27 +8290,28 @@ xav_a64_gc_wl(Wl, InM, Bmap, Imap, L2b, Jtbls, MetaNgc, Sn, Ln, Lf, FnName, Step
                                     Lim
                                 );
                                 false -> case (Top =:= b) of
-                                    true -> Ti = al_map_get_or(L2b, xav_lbl_key(xav_i1(LastIns)), -1),
+                                    true -> Btgt = xav_i1(LastIns),
+                                    Ti = al_map_get_or(L2b, xav_lbl_key(Btgt), -1),
                                     case (Ti >= 0) of
-                                        true ->
-                                            {values, W1_2, M1_2} = xav_a64_gc_push(Ti, St1, Rest, InM),
-                                            xav_a64_gc_wl(
-                                                W1_2,
-                                                M1_2,
-                                                Bmap,
-                                                Imap,
-                                                L2b,
-                                                Jtbls,
-                                                MetaNgc,
-                                                Sn,
-                                                Ln,
-                                                Lf,
-                                                FnName,
-                                                al_wrap((Steps + 1)),
-                                                Lim
-                                            );
-                                        false ->
-                                            xav_a64_gc_wl(
+                                        true -> {values, W1_2, M1_2} = xav_a64_gc_push(Ti, St1, Rest, InM),
+                                        xav_a64_gc_wl(
+                                            W1_2,
+                                            M1_2,
+                                            Bmap,
+                                            Imap,
+                                            L2b,
+                                            Jtbls,
+                                            MetaNgc,
+                                            Sn,
+                                            Ln,
+                                            Lf,
+                                            FnName,
+                                            al_wrap((Steps + 1)),
+                                            Lim
+                                        );
+                                        false -> case al_truthy(xav_a64_gc_err_val_bad_p(Btgt, St1)) of
+                                            true -> {values, nil, (FnName ++ "@" ++ al_str(LastI) ++ ": R1 violation: raw/forged value in x0 at tail call " ++ Btgt)};
+                                            false -> xav_a64_gc_wl(
                                                 Rest,
                                                 InM,
                                                 Bmap,
@@ -8319,6 +8326,7 @@ xav_a64_gc_wl(Wl, InM, Bmap, Imap, L2b, Jtbls, MetaNgc, Sn, Ln, Lf, FnName, Step
                                                 al_wrap((Steps + 1)),
                                                 Lim
                                             )
+                                        end
                                     end;
                                     false -> Tgt = case ((Top =:= tbz) orelse (Top =:= tbnz)) of
                                         true -> xav_i3(LastIns);
@@ -8391,29 +8399,33 @@ xav_a64_gc_wl(Wl, InM, Bmap, Imap, L2b, Jtbls, MetaNgc, Sn, Ln, Lf, FnName, Step
                                         xav_i1(LastIns),
                                         nil
                                     ),
-                                    {values, W1_3, M1_3} = case (Ti_1 >= 0) of
-                                        true -> xav_a64_gc_push(Ti_1, StT, Rest, InM);
-                                        false -> {values, Rest, InM}
-                                    end,
-                                    {values, W2, M2} = case (al_wrap((Bi + 1)) < al_len(Bmap)) of
-                                        true -> xav_a64_gc_push(al_wrap((Bi + 1)), StF, W1_3, M1_3);
-                                        false -> {values, W1_3, M1_3}
-                                    end,
-                                    xav_a64_gc_wl(
-                                        W2,
-                                        M2,
-                                        Bmap,
-                                        Imap,
-                                        L2b,
-                                        Jtbls,
-                                        MetaNgc,
-                                        Sn,
-                                        Ln,
-                                        Lf,
-                                        FnName,
-                                        al_wrap((Steps + 1)),
-                                        Lim
-                                    )
+                                    case ((Ti_1 < 0) andalso al_truthy(xav_a64_gc_err_val_bad_p(Tgt, StT))) of
+                                        true -> {values, nil, (FnName ++ "@" ++ al_str(LastI) ++ ": R1 violation: raw/forged value in x0 at branch " ++ Tgt)};
+                                        false ->
+                                            {values, W1_3, M1_3} = case (Ti_1 >= 0) of
+                                                true -> xav_a64_gc_push(Ti_1, StT, Rest, InM);
+                                                false -> {values, Rest, InM}
+                                            end,
+                                            {values, W2, M2} = case (al_wrap((Bi + 1)) < al_len(Bmap)) of
+                                                true -> xav_a64_gc_push(al_wrap((Bi + 1)), StF, W1_3, M1_3);
+                                                false -> {values, W1_3, M1_3}
+                                            end,
+                                            xav_a64_gc_wl(
+                                                W2,
+                                                M2,
+                                                Bmap,
+                                                Imap,
+                                                L2b,
+                                                Jtbls,
+                                                MetaNgc,
+                                                Sn,
+                                                Ln,
+                                                Lf,
+                                                FnName,
+                                                al_wrap((Steps + 1)),
+                                                Lim
+                                            )
+                                    end
                                 end
                             end
                         end

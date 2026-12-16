@@ -605,7 +605,15 @@ def xa_air_m4b_tmpl_err_roots(names, acc):
     if (names is None):
         return acc
     else:
-        return xa_air_m4b_tmpl_err_roots(tail(names), (cons(head(names), acc) if al_truthy(string_eq_at(head(names), 0, "rt_err_")) else acc))
+        nm = head(names)
+        return xa_air_m4b_tmpl_err_roots(tail(names), (
+            cons(nm, acc)
+            if (al_truthy(string_eq_at(nm, 0, "rt_err_")) and
+                (not al_equal(nm, "rt_err_val")) and
+                (not al_equal(nm, "rt_err_match_arity")) and
+                (not al_equal(nm, "rt_err_match_fail")))
+            else acc
+        ))
 
 # Raw runtime reachability from template dependency prefixes alone, reaching the same set as
 # xa-air-rt-raw-worklist-indexed: a name is a routine when the -O1 record map recs holds it, an alias in als stands for

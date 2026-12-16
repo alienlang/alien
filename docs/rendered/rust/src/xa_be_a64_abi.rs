@@ -1278,7 +1278,12 @@ pub fn xa_be_a64_term_stage_need(term: Val) -> Val {
             }
         } else if (op == "trap") {
             if (pairp(args) && (xa_air_v_op_arg1(head(args)).to_string() == "user")) {
-                xa_be_a64_max2(0, al_wrap((xa_list_len(args) - 1)))
+                let na = al_wrap((xa_list_len(args) - 1));
+                if (na == 1) {
+                    0
+                } else {
+                    xa_be_a64_max2(0, na)
+                }
             } else {
                 0
             }
@@ -3486,13 +3491,17 @@ fn xa_be_a64_mir_blocks_loop_scan(i: Val, n: Val, menv: Val, blk_acc: Val, bflag
             };
             vec![xa_be_a64_max2(nth(0, sc1), tneed), true, nth(2, sc1), cm2]
         } } else { sc1 }) }) }) } else { (if al_truthy(&(user_trap_p)) { {
-            let tneed = xa_be_a64_max2(0, al_wrap((xa_list_len(tm_args) - 1)));
-            vec![
-                xa_be_a64_max2(nth(0, sc1), tneed),
-                true,
-                nth(2, sc1),
-                xa_be_a64_call_use_put(nth(3, sc1), "rt_b_error", 3)
-            ]
+            let na = al_wrap((xa_list_len(tm_args) - 1));
+            if (na == 1) {
+                vec![nth(0, sc1), true, nth(2, sc1), xa_be_a64_call_use_put(nth(3, sc1), "rt_err_val", 1)]
+            } else {
+                vec![
+                    xa_be_a64_max2(nth(0, sc1), xa_be_a64_max2(0, na)),
+                    true,
+                    nth(2, sc1),
+                    xa_be_a64_call_use_put(nth(3, sc1), "rt_b_error", 3)
+                ]
+            }
         } } else { (if al_truthy(&(cret_p)) { vec![nth(0, sc1), true, nth(2, sc1), xa_be_a64_call_use_put(nth(3, sc1), "rt_arena_unwind_to", 3)] } else { sc1 }) }) });
         let mblk = if abn_succs.is_none() {
             xa_air_ra_mk_mblk_hc(i, bname, cold_p, handler_p, params, minsts, succs, ecs, ce_targets)

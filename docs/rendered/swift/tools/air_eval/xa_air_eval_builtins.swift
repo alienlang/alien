@@ -4014,7 +4014,21 @@ private func xaireExecTerm(_ term: XaaeAnyList, _ st: XaaeState) -> Any? {
                 if ok == nil {
                     return (nil, rvals)
                 } else if rvals == nil {
-                    return (nil, ["trap", kind, kind])
+                    return (nil, [
+                        "trap",
+                        kind,
+                        ({
+                            if kind == "match_arity" {
+                                return "Match error: corrupted ADT arity"
+                            } else if kind == "match_fail" {
+                                return "Match failure"
+                            } else if kind == "type" {
+                                return "Runtime type error\n"
+                            } else {
+                                return kind
+                            }
+                        }())
+                    ])
                 } else {
                     let (okf, parts) = xaireFmtTrapVals(rvals, dgen, mem, nil)
                     if okf == nil {

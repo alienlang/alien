@@ -1272,7 +1272,24 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       const auto plan = al_tail(pr);
       const auto tag = al_nth(int64_t{0}, plan);
       const auto data = al_nth(int64_t{1}, plan);
-      if (al_eq(tag, al_sym("call-clo-sym"))) {
+      if (al_eq(tag, al_sym("prim-error")) &&
+        (argc == int64_t{1}) &&
+        al_is_str(al_head(args)) &&
+        (!al_is_null(xa_air_l_const_trap_kind(al_head(args))))) {
+        return xa_air_l_cont(
+          al_list(al_sym("term")),
+          kstk,
+          xa_air_l_close_blk(
+            xa_air_mk_term(
+              "trap",
+              al_list(al_list(al_sym("imm-sym"), xa_air_l_const_trap_kind(al_head(args)))),
+              nullptr,
+              nullptr
+            ),
+            st
+          )
+        );
+      } else if (al_eq(tag, al_sym("call-clo-sym"))) {
         return xa_air_l_eval_args(al_cons(hd, args), env, al_sym("call-clo"), data, kstk, st);
       } else if (al_eq(tag, al_sym("prim-call-rt")) &&
         al_equal(al_nth(int64_t{0}, data), "rt_b_funcall") &&

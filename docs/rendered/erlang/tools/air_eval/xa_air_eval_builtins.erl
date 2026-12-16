@@ -3950,7 +3950,20 @@ xaire_exec_term(Term, St) ->
             case (Ok_4 =:= nil orelse Ok_4 =:= []) of
                 true -> {values, nil, Rvals};
                 false -> case (Rvals =:= nil orelse Rvals =:= []) of
-                    true -> {values, nil, [trap, Kind, Kind]};
+                    true -> {values, nil, [
+            trap,
+            Kind,
+            case (Kind =:= "match_arity") of
+                true -> "Match error: corrupted ADT arity";
+                false -> case (Kind =:= "match_fail") of
+                    true -> "Match failure";
+                    false -> case (Kind =:= "type") of
+                        true -> "Runtime type error\n";
+                        false -> Kind
+                    end
+                end
+            end
+        ]};
                     false -> {values, Okf, Parts} = xaire_fmt_trap_vals(Rvals, dgen, mem, nil),
                     case (Okf =:= nil orelse Okf =:= []) of
                         true -> {values, nil, Parts};

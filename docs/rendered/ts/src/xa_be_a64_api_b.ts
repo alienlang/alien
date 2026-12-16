@@ -3703,18 +3703,24 @@ export function xaBeA64CompactExitTrapP(tgt: unknown): unknown {
               (
                 al_equal(tgt, "rt_err_type") ||
                 (
-                  al_equal(tgt, "rt_err_pair") ||
+                  al_equal(tgt, "rt_err_match_arity") ||
                   (
-                    al_equal(tgt, "rt_err_not_num") ||
+                    al_equal(tgt, "rt_err_match_fail") ||
                     (
-                      al_equal(tgt, "rt_err_i64_val") ||
+                      al_equal(tgt, "rt_err_pair") ||
                       (
-                        al_equal(tgt, "rt_err_arity") ||
+                        al_equal(tgt, "rt_err_not_num") ||
                         (
-                          al_equal(tgt, "rt_sb_stack_err") ||
+                          al_equal(tgt, "rt_err_i64_val") ||
                           (
-                            al_equal(tgt, "rt_sb_cap_err") ||
-                            (al_equal(tgt, "rt_sandbox_fuel_err") || al_equal(tgt, "rt_gc_oom"))
+                            al_equal(tgt, "rt_err_arity") ||
+                            (
+                              al_equal(tgt, "rt_sb_stack_err") ||
+                              (
+                                al_equal(tgt, "rt_sb_cap_err") ||
+                                (al_equal(tgt, "rt_sandbox_fuel_err") || al_equal(tgt, "rt_gc_oom"))
+                              )
+                            )
                           )
                         )
                       )
@@ -4489,10 +4495,15 @@ function xaBeA64CompileAirFnSvIpra(airLFn0: unknown, fnLblMap: unknown, dataMap:
     const irThr = xaBeA64PeepThreadJmpsLate(irScm, bpLbls);
     const hasVol = xaBeA64FnHasVolP(blks, 0n, nblks);
     const irPost = (al_truthy(isrP) ? irThr : xaBeA64PeepPost(irThr));
+    const irSprel = (
+      (al_truthy(isrP) || al_truthy(leafCabiP) || al_truthy(evP))
+        ? irPost
+        : xaBeA64SpRelDeepSlots(irPost, fr)
+    );
     const irPair = (
       al_truthy(leafCabiP)
-        ? irPost
-        : xaBeA64PeepPairLdstBp(irPost, (al_truthy(hasVol) ? hasVol : isrP), bpLbls)
+        ? irSprel
+        : xaBeA64PeepPairLdstBp(irSprel, (al_truthy(hasVol) ? hasVol : isrP), bpLbls)
     );
     const irRelo = (al_truthy(isrP) ? irPair : xaBeA64PeepFinalReloads(irPair, safeSlotMin, null));
     const noTcP = xaAirVHasAttrP(xaAirFnAttrs(airLFn), "no-tc");
@@ -4521,7 +4532,15 @@ function xaBeA64CompileAirFnSvIpra(airLFn0: unknown, fnLblMap: unknown, dataMap:
         ? irPp
         : xaBeA64CompactRawFrame(irPp, noTcP, noguardP, xaBeA64FrCountedP(fr), hasFp, ipraLblM)
     );
-    const irList = (al_truthy(isrP) ? irList0 : xaBeA64PeepStripFtB(irList0));
+    const irDts = (
+      (al_truthy(isrP) ||
+        al_truthy(leafCabiP) ||
+        al_truthy(evP) ||
+        al_truthy(xaAirDtUnsafeP(blks, 0n, nblks)))
+        ? irList0
+        : xaBeA64DedupTrapStubs(irList0)
+    );
+    const irList = (al_truthy(isrP) ? irDts : xaBeA64PeepStripFtB(irDts));
     const minGuard = (al_truthy(xaBeA64FrFramelessP(fr)) ? 0n : al_wrap((totBytes + 16n)));
     const chk = (
       al_truthy(checkP)

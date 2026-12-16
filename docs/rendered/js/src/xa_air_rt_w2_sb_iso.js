@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 24 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 25 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -533,12 +533,7 @@ function xaAirRtW2sGuardG2() {
           ]
         ]
       ],
-      [sym("call-void"), "rt_write_cstr", 2n, [sym("data"), "rt_d_err_pfx"]],
-      [sym("call-void"), "rt_write_cstr", 2n, sym("msg")],
-      [sym("call-void"), "rt_fatal_nl", sym("msg")],
-      [sym("call-void"), "rt_print_backtrace"],
-      [sym("sys-void"), sym("exit_group"), 1n],
-      [sym("ret")]
+      [sym("tailcall"), "rt_fatal_str_ex", sym("msg"), 0n]
     ],
     [
       sym("routine"),
@@ -4922,12 +4917,114 @@ function xaAirRtW2sSbG6() {
   ]];
 }
 
+/** Single-argument user error trap preserving sandbox `sb == 2` scrubbing, actor catch, and exact newline parity. */
+// local
+function xaAirRtW2sGuardG2b() {
+  return [
+    [
+      sym("routine"),
+      "rt_err_val",
+      [[sym("msg"), sym("val")]],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard"), sym("noreturn")],
+      [sym("call-void"), "rt_restore_heap_regs"],
+      [
+        sym("let"),
+        [[sym("sb"), sym("i64"), [sym("tc-load"), sym("sandbox")]]],
+        [
+          sym("if"),
+          [sym("=="), sym("sb"), 0n],
+          [
+            sym("progn"),
+            [
+              sym("$x9"),
+              [sym("act_catch"), [sym("$x6"), [sym("tc-load"), sym("base")], 63392n]],
+              [sym("call-void"), "rt_w2s_jev_memo_end"],
+              [
+                sym("$x12"),
+                sym("act_catch"),
+                [
+                  sym("let"),
+                  [
+                    [sym("emsg"), sym("val"), [sym("call"), "rt_w2s_error_part", sym("msg")]],
+                    [sym("av"), sym("ptr"), [sym("alloca"), 8n]]
+                  ],
+                  [sym("store"), sym("val"), sym("av"), 0n, sym("emsg")],
+                  [
+                    sym("let"),
+                    [
+                      [
+                        sym("_ign"),
+                        sym("val"),
+                        [
+                          sym("call-rt"),
+                          "rt_jit_invoke_tramp",
+                          sym("act_catch"),
+                          1n,
+                          [sym("ptr->i64"), sym("av")],
+                          0n,
+                          0n,
+                          0n,
+                          0n
+                        ]
+                      ]
+                    ],
+                    [sym("sys-void"), sym("exit_group"), 1n],
+                    [sym("ret")]
+                  ]
+                ]
+              ]
+            ],
+            [sym("call-void"), "rt_write_cstr", 2n, [sym("data"), "rt_d_err_pfx"]],
+            [
+              sym("if"),
+              [sym("=="), [sym("and"), [sym("val->i64"), sym("msg")], 7n], 2n],
+              [sym("call-void"), "rt_write_cstr", 2n, sym("msg")],
+              [
+                sym("let"),
+                [[sym("s"), sym("val"), [sym("call"), "rt_b_format_sexp", sym("msg")]]],
+                [sym("call-void"), "rt_write_cstr", 2n, sym("s")]
+              ]
+            ],
+            [sym("call-void"), "rt_write_cstr", 2n, [sym("data"), "rt_d_nl"]],
+            [sym("call-void"), "rt_print_backtrace"],
+            [sym("sys-void"), sym("exit_group"), 1n],
+            [sym("ret")]
+          ]
+        ],
+        [
+          sym("let"),
+          [[sym("tg"), sym("i64"), [sym("and"), [sym("val->i64"), sym("msg")], 7n]]],
+          [sym("if"), [sym("=="), sym("tg"), 2n], [sym("tailcall"), "rt_fatal_str", sym("msg")]],
+          [
+            sym("$x16"),
+            [
+              sym("and"),
+              [sym("=="), sym("sb"), 2n],
+              [sym("!="), sym("tg"), 0n],
+              [sym("!="), sym("tg"), 3n],
+              [sym("!="), sym("tg"), 7n]
+            ],
+            "rt_fatal_str",
+            [sym("data"), "rt_d_w2s_msg_sb_err"]
+          ],
+          [sym("tailcall"), "rt_w2s_error_format", sym("msg")]
+        ]
+      ]
+    ]
+  ];
+}
+
 /** Raw compact guard routine group for w2_sb_iso. */
 // local
 function xaAirRtW2sGuardRaw() {
   return append(
     xaAirRtW2sGuardG1(),
-    append(xaAirRtW2sGuardG2(), append(xaAirRtW2sGuardG3(), xaAirRtW2sGuardG4()))
+    append(
+      xaAirRtW2sGuardG2(),
+      append(xaAirRtW2sGuardG2b(), append(xaAirRtW2sGuardG3(), xaAirRtW2sGuardG4()))
+    )
   );
 }
 

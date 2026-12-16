@@ -3008,7 +3008,24 @@ fun xavX64LowerEdges(): List<Any?> {
         listOf("trap", "stack", listOf("add", listOf("call", "rt_sb_stack_err")), listOf("remove")),
         listOf("trap", "fuel", listOf("add", listOf("call", "rt_sandbox_fuel_err")), listOf("remove")),
         listOf("trap", "oom", listOf("add", listOf("call", "rt_gc_oom")), listOf("remove")),
-        listOf("trap", "user", listOf("add", listOf("call", "rt_b_error")), listOf("remove")),
+        listOf(
+            "trap",
+            "match_arity",
+            listOf("add", listOf("call", "rt_err_match_arity")),
+            listOf("remove")
+        ),
+        listOf(
+            "trap",
+            "match_fail",
+            listOf("add", listOf("call", "rt_err_match_fail")),
+            listOf("remove")
+        ),
+        listOf(
+            "trap",
+            "user",
+            listOf("add", listOf("call", "rt_b_error"), listOf("call", "rt_err_val")),
+            listOf("remove")
+        ),
         listOf("unreachable", "always", listOf("add", listOf("call", "rt_err_type")), listOf("remove")),
         listOf(
             "h.catch-ret",

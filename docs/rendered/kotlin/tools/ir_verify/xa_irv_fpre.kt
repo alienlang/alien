@@ -3384,7 +3384,8 @@ private fun xavFpScanSexpSyms(x: Any?, ulbl: Map<Any?, Any?>, m: Map<Any?, Any?>
 // Collect exact allowed machine callees `Targets(A(f))` for a user AIR-L function.
 private fun xavFpAirFnTargets(airFn: Any?, userLblM: Map<Any?, Any?>): Map<Any?, Any?> {
     val base = listOf(
-        "rt_sb_stack_err", "rt_sandbox_fuel_err", "rt_err_type", "rt_err_pair",
+        "rt_sb_stack_err", "rt_sandbox_fuel_err", "rt_err_type",
+        "rt_err_match_arity", "rt_err_match_fail", "rt_err_val", "rt_err_pair",
         "rt_err_not_num", "rt_err_not_f64", "rt_err_arity", "rt_err_i64raw_ovf",
         "rt_gc_oom", "rt_err_i64_val", "rt_b_error", "rt_b_error_str",
         "rt_prim_oob", "rt_prim_oob_val", "rt_err_user", "rt_sb_cap_err",

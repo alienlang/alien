@@ -3394,6 +3394,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 // local
 [[nodiscard]] int64_t xav_amir_rt_val_arg_n(std::string tgt) {
   if (al_equal(tgt, "rt_err_i64_val") ||
+    al_equal(tgt, "rt_err_val") ||
     al_equal(tgt, "rt_w1d_val_to_low_u64") ||
     al_equal(tgt, "rt_neg") ||
     al_equal(tgt, "rt_f64_unbox") ||
@@ -3815,7 +3816,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       fn_name,
       idx
     );
-  } else if (al_equal(tgt, "rt_err_i64_val")) {
+  } else if (al_equal(tgt, "rt_err_i64_val") || al_equal(tgt, "rt_err_val")) {
     const auto pe = [&]() -> AlVal {
       if (al_truthy(clean)) {
         return "";

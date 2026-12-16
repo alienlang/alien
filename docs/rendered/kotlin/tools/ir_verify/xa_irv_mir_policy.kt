@@ -2855,6 +2855,7 @@ fun xavAmirVecScratchErr(st: XaiAmirSt, sz: Long, tgt: String, fnName: String, i
 private fun xavAmirRtValArgN(tgt: String): Long {
     when {
         (tgt == "rt_err_i64_val" ||
+            tgt == "rt_err_val" ||
             tgt == "rt_w1d_val_to_low_u64" ||
             tgt == "rt_neg" ||
             tgt == "rt_f64_unbox" ||
@@ -3282,7 +3283,7 @@ fun xavAmirCallProvErr(op: Long, tgt: Any?, st: XaiAmirSt, rtTbls: Any?, fnName:
         xavAmirVecScratchSize(tgt) > 0L -> {
             return xavAmirVecScratchErr(st, xavAmirVecScratchSize(tgt), tgt, fnName, idx)
         }
-        tgt == "rt_err_i64_val" -> {
+        (tgt == "rt_err_i64_val" || tgt == "rt_err_val") -> {
             val pe = if (clean != null) "" else xavAmirCheckSysvN(1L, fpm, dm, tgt, -1L, -1L, -1L, fnName, idx)
             if (!(pe == "")) {
                 return pe

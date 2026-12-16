@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 241 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 237 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1693,54 +1693,6 @@ fn xa_be_a64_os_da_inst_p(ins: Val) -> Val {
     }
 }
 
-/// True if any successor in `ss` of block `b` (RPO number `rb`) forms an irreducible retreating edge.
-// local
-fn xa_be_a64_os_da_irred_s(ss: Val, b: Val, rb: Val, rn: Val, idom: Val) -> Val {
-    if ss.is_none() {
-        None
-    } else if al_truthy(&({
-        let rs = rn.get(head(ss));
-        ((!rs.is_none()) && ((rs <= rb) && (!(al_truthy(&(xa_air_v_dom_p(head(ss), b, idom)))))))
-    })) {
-        true
-    } else {
-        xa_be_a64_os_da_irred_s(tail(ss), b, rb, rn, idom)
-    }
-}
-
-/// True if any reachable block in `rpo` has a non-dominating retreating edge (irreducible cycle).
-// local
-fn xa_be_a64_os_da_irred_p(rpo: Val, blks: Val, blkidx: Val, rn: Val, idom: Val) -> Val {
-    if rpo.is_none() {
-        None
-    } else if al_truthy(&(xa_be_a64_os_da_irred_s(xa_air_opt_blk_succs_opt(al_vec_ref(blks, head(rpo)), blkidx, None), head(rpo), rn.get(head(rpo)), rn, idom))) {
-        true
-    } else {
-        xa_be_a64_os_da_irred_p(tail(rpo), blks, blkidx, rn, idom)
-    }
-}
-
-/// Insert all keys `ks` into loop-membership map `acc`.
-// local
-fn xa_be_a64_os_da_union(ks: Val, acc: Val) -> Val {
-    if ks.is_none() {
-        acc
-    } else {
-        xa_be_a64_os_da_union(tail(ks), map_put(acc, head(ks), true))
-    }
-}
-
-/// Compute the union of all natural loop bodies using a fresh visited map per header so inner loops never truncate outer loops.
-// local
-fn xa_be_a64_os_da_loop_set(hdrs: Val, hm: Val, preds_m: Val, rn: Val, acc: Val) -> Val {
-    if hdrs.is_none() {
-        acc
-    } else {
-        let body = xa_air_opt_licm_body_wl(hm.get(head(hdrs)), map_put(HashMap::new(), head(hdrs), true), preds_m, rn);
-        xa_be_a64_os_da_loop_set(tail(hdrs), hm, preds_m, rn, xa_be_a64_os_da_union(map_keys(body), acc))
-    }
-}
-
 /// Stamp `"alloc-direct"` onto eligible `l.alloc` instructions in block vector `iv`; return `nil` if unchanged.
 // local
 fn xa_be_a64_os_da_rw_iv(iv: Val, i: i64, n: i64, acc: Val, chg: Val) -> Val {
@@ -1801,7 +1753,8 @@ fn xa_be_a64_os_da_rw_blks(blks: Val, i: i64, nb: i64, lset: Val, acc: Val, chg:
     }
 }
 
-/// Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under `-Os` (bails on handlers/h.case/irreducible loops).
+/// Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under `-Os`
+/// (walks `switch`, `h.case`, and `h.catch.enter` edges; bails only on irreducible cycles).
 pub fn xa_be_a64_mark_os_direct_allocs(fn_: Val) -> Val {
     let at = xa_air_fn_attrs(fn_);
     let blocks = xa_air_fn_blocks(fn_);
@@ -1813,19 +1766,7 @@ pub fn xa_be_a64_mark_os_direct_allocs(fn_: Val) -> Val {
         al_truthy(&(xa_air_v_has_attr_p(at, "isr")))) {
         fn_
     } else {
-        let lset = (if (!(al_truthy(&(xa_air_opt_licm_has_retreat_p(blocks, 0, nb, blkidx))))) { HashMap::new() } else { (if (al_truthy(&(xa_air_opt_has_handler_p(blocks, 0, nb))) ||
-            al_truthy(&(xa_air_opt_rpo_has_hcase_p(xa_air_opt_licm_iota(0, nb, None), blocks)))) { None } else { {
-            let pri = xa_air_opt_blks_pri(blocks, blkidx);
-            let rpo = nth(1, pri);
-            let idom = nth(2, pri);
-            let rn = xa_air_opt_build_rpo_num(rpo, 0, HashMap::new());
-            let hm = xa_air_opt_licm_backedges(rpo, blocks, blkidx, idom, HashMap::new());
-            if al_truthy(&(xa_be_a64_os_da_irred_p(rpo, blocks, blkidx, rn, idom))) {
-                None
-            } else {
-                xa_be_a64_os_da_loop_set(map_keys(hm), hm, nth(0, pri), rn, HashMap::new())
-            }
-        } }) });
+        let lset = xa_air_os_da_loop_set_ex(blocks, nb, blkidx);
         if lset.is_none() {
             fn_
         } else {

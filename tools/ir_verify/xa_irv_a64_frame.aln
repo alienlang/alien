@@ -440,6 +440,16 @@
            "call-clobbered dead register passed in x")
          (str r) " to " tgt)))
 
+;; True when `tgt` is `rt_err_val`/`rt_err_i64_val` and `x0` holds a raw/unboxed/forged-tag value (`rr` bit 0).
+(def xav-a64-gc-err-val-bad-p ((tgt any) (st vec)) -> bool
+  (and (stringp tgt) (or (equal tgt "rt_err_val") (equal tgt "rt_err_i64_val")) (not (fx= (fxand (at st 4) 1) 0))))
+
+;; True when `st` proves `x0` holds an exact integer constant (`k48`) with a forged heap-pointer tag (`1..6`, excl. `nil`=7; `t` is `rt_val_t`).
+(def- xav-a64-forged-val-p ((st vec)) -> bool
+  (and (has (at st 13) 0)
+       (let* ((v (get (at st 13) 0)) (tg (fxand v 7)))
+         (and (xav-a64-k48-p v) (not (fx= tg 0)) (not (fx= v 7))))))
+
 ;; Check argument pointer and call-clobbered-dead provenance for direct `rt_*` and user calls/tail branches on AArch64:
 ;; enforces staged-array windows on variadic `rt_b_*` and `rt_call_clo`, verified catch-top on `rt_arena_unwind_to`, and
 ;; rejects frame/stack/TC/catch pointers or call-clobbered dead values in active argument GPRs of fixed-arity `rt_*`
@@ -487,9 +497,12 @@
       ((equal tgt "rt_tail_guard_chk")
        (let ((bad (fxand pm 2049)))
          (if (fx= bad 0) "" (xav-a64-arg-bad-msg bad pm-ptr tgt fn-name idx))))
+      ((or (equal tgt "rt_err_i64_val") (equal tgt "rt_err_val"))
+       (cond
+         ((not (fx= (fxand pm8 1) 0)) (xav-a64-arg-bad-msg 1 pm-ptr tgt fn-name idx))
+         ((xav-a64-forged-val-p st) (cat fn-name "@" (str idx) ": forged tagged constant in x0 passed to " tgt))
+         (t "")))
       ((fx= pm8 0) "")
-      ((equal tgt "rt_err_i64_val")
-       (if (fx= (fxand pm8 1) 0) "" (xav-a64-arg-bad-msg 1 pm-ptr tgt fn-name idx)))
       ((or (equal tgt "rt_tail_guard") (equal tgt "rt_unwind_return") (xav-a64-trap-lbl-p tgt)) "")
       (t
        (let* ((ar (xav-amir-rt-arity tgt))

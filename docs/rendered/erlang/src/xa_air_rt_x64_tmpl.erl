@@ -831,10 +831,14 @@ xa_air_m4b_tmpl_err_roots(Names, Acc) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> Acc;
         false ->
+            Nm = al_car(Names),
             xa_air_m4b_tmpl_err_roots(
                 al_cdr(Names),
-                case al_truthy(string_eq_at(al_car(Names), 0, "rt_err_")) of
-                    true -> al_cons(al_car(Names), Acc);
+                case (al_truthy(string_eq_at(Nm, 0, "rt_err_")) andalso
+                    (not (Nm =:= "rt_err_val")) andalso
+                    (not (Nm =:= "rt_err_match_arity")) andalso
+                    (not (Nm =:= "rt_err_match_fail"))) of
+                    true -> al_cons(Nm, Acc);
                     false -> Acc
                 end
             )

@@ -1706,6 +1706,7 @@
            (equal tgt "rt_err_not_str") (equal tgt "rt_err_not_vec") (equal tgt "rt_err_notfn")
            (equal tgt "rt_prim_oob") (equal tgt "rt_div_zero") (equal tgt "rt_err_arity")
            (equal tgt "rt_err_i64raw_ovf") (equal tgt "rt_sb_cap_err") (equal tgt "rt_sb_stack_err")
+           (equal tgt "rt_err_match_arity") (equal tgt "rt_err_match_fail")
            (equal tgt "rt_sandbox_fuel_err") (equal tgt "rt_gc_oom"))))
 
 ;; Collect `(addr-m . br-m)` over `xs`: `addr-m` holds labels referenced by non-branch ops (`call`, `lea-rip`,

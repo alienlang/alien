@@ -1350,15 +1350,20 @@ func xaAirM4bTrampMaskFromKept(cliMainP any, rtKept any, uRefs any, bcloRefs0 an
 						xaSbHasP("rt_b_error", rtKept),
 						func() any {
 							return alOr(
-								xaSbHasP("rt_w2s_error_uncaught", rtKept),
+								xaSbHasP("rt_err_val", rtKept),
 								func() any {
 									return alOr(
-										xaSbHasP("rt_sb_longjmp", rtKept),
+										xaSbHasP("rt_w2s_error_uncaught", rtKept),
 										func() any {
 											return alOr(
-												xaSbHasP("rt_jit_invoke_tramp", rtKept),
+												xaSbHasP("rt_sb_longjmp", rtKept),
 												func() any {
-													return xaSbHasP("rt_w2p_actor_catch", rtKept)
+													return alOr(
+														xaSbHasP("rt_jit_invoke_tramp", rtKept),
+														func() any {
+															return xaSbHasP("rt_w2p_actor_catch", rtKept)
+														},
+													)
 												},
 											)
 										},

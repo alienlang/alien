@@ -4878,7 +4878,11 @@ function xaireExecTerm(term, st) {
         if ((ok === null)) {
           return [null, rvals];
         } else if ((rvals === null)) {
-          return [null, [sym("trap"), kind, kind]];
+          return [null, [
+            sym("trap"),
+            kind,
+            (al_equal(kind, "match_arity") ? "Match error: corrupted ADT arity" : (al_equal(kind, "match_fail") ? "Match failure" : (al_equal(kind, "type") ? "Runtime type error\n" : kind)))
+          ]];
         } else {
           const [okf, parts] = xaireFmtTrapVals(rvals, dgen, mem, null);
           if ((okf === null)) {
