@@ -2528,6 +2528,91 @@
        (m2h-check-sec-copy-match-cb0)
        (m2h-check-r5-empty-tile-xy)))
 
+;; Builds a mixed transparent/opaque/semi-transparent row pattern exercising da==0 SWAR, da==255, and 0<da<255 blending.
+(def- m2j-fill-da0-src! ((i i64) (n i64) (out !u8-vec)) -> !u8-vec
+  (if (fx>= i n)
+    out
+    (let* ((m (fxmod i 12))
+           (px (cond
+                 ((or (fx= m 0) (fx= m 1)) 0)
+                 ((or (fx= m 2) (fx= m 3)) (fxor 200 (fxor (fxshl 100 8) (fxor (fxshl 50 16) (fxshl 255 24)))))
+                 ((fx= m 4) (fxor 255 (fxor (fxshl 255 8) (fxor (fxshl 255 16) (fxshl 3 24)))))
+                 ((fx= m 5) (fxor 255 (fxor (fxshl 128 8) (fxor (fxshl 64 16) (fxshl 7 24)))))
+                 ((fx= m 6) (fxor 255 (fxor (fxshl 255 8) (fxor (fxshl 255 16) (fxshl 1 24)))))
+                 ((fx= m 7) (fxor 0 (fxor (fxshl 255 8) (fxor (fxshl 1 16) (fxshl 17 24)))))
+                 ((fx= m 8) (fxor 255 (fxor (fxshl 0 8) (fxor (fxshl 255 16) (fxshl 128 24)))))
+                 ((fx= m 9) (fxor 151 (fxor (fxshl 160 8) (fxor (fxshl 66 16) (fxshl 253 24)))))
+                 ((fx= m 10) (fxor 0 (fxor (fxshl 0 8) (fxor (fxshl 0 16) (fxshl 254 24)))))
+                 (t (fxor 123 (fxor (fxshl 234 8) (fxor (fxshl 45 16) (fxshl 64 24))))))))
+      (m2j-fill-da0-src! (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) px)))))
+
+;; Builds a canvas background mixing da==0 (transparent), da==100 (semi), and da==255 (opaque) pixels.
+(def- m2j-fill-da0-bg! ((i i64) (n i64) (out !u8-vec)) -> !u8-vec
+  (if (fx>= i n)
+    out
+    (let* ((k (fxmod (fxshr i 2) 3))
+           (px (cond
+                 ((fx= k 0) 0)
+                 ((fx= k 1) (fxor 40 (fxor (fxshl 80 8) (fxor (fxshl 120 16) (fxshl 100 24)))))
+                 (t (fxor 10 (fxor (fxshl 20 8) (fxor (fxshl 30 16) (fxshl 255 24))))))))
+      (m2j-fill-da0-bg! (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) px)))))
+
+;; Verifies Wave M2J da==0 SWAR bit-exactness, blend-spans!/blend-semi-loop! transitions, full-width blend, and next-full-overwrite?.
+(def- vp8l-m2j-anim-regressions () -> bool
+  (let* ((cw 48) (ch 16) (cpx (fx* cw ch))
+         (bg (m2j-fill-da0-bg! 0 cpx (u8-vec-make (fxshl cpx 2) 0)))
+         (src-full (m2j-fill-da0-src! 0 cpx (u8-vec-make (fxshl cpx 2) 0)))
+         ;; Narrow row (w=12 < 16 -> blend-row!) and medium odd-width subframe (w=33 >= 16 -> blend-spans!/blend-semi-loop!).
+         (src12 (m2j-fill-da0-src! 0 96 (u8-vec-make 384 0)))
+         (src33 (m2j-fill-da0-src! 0 330 (u8-vec-make 1320 0)))
+         (ow-px (fxor 99 (fxor (fxshl 111 8) (fxor (fxshl 222 16) (fxshl 255 24)))))
+         (ow-full (m2h-fill-solid! 0 cpx ow-px (u8-vec-make (fxshl cpx 2) 0)))
+         (k-bg (m2h-chunk "VP8L" (m2h-enc-vp8l-body cw ch bg t)))
+         (k-full (m2h-chunk "VP8L" (m2h-enc-vp8l-body cw ch src-full t)))
+         (k-12 (m2h-chunk "VP8L" (m2h-enc-vp8l-body 12 8 src12 t)))
+         (k-33 (m2h-chunk "VP8L" (m2h-enc-vp8l-body 33 10 src33 t)))
+         (k-ow (m2h-chunk "VP8L" (m2h-enc-vp8l-body cw ch ow-full t)))
+         ;; Frame 0: bg (disp=0, blend=1); Frame 1: full-width contiguous blend=0 (fx=0, fw=cw);
+         ;; Frame 2: full overwrite (triggers next-full-overwrite? lookahead on frame 1!);
+         ;; Frame 3: partial bg at (0,0) disp=0 blend=1; Frame 4: narrow 12x8 blend=0; Frame 5: odd 33x10 blend=0.
+         (wb (m2h-riff (cat (m2h-vp8x 18 cw ch) (m2h-anim 0 0)
+                            (m2h-anmf 0 0 cw ch 20 1 0 k-bg)
+                            (m2h-anmf 0 0 cw ch 20 0 0 k-full)
+                            (m2h-anmf 0 0 cw ch 20 1 0 k-ow)
+                            (m2h-anmf 0 0 cw ch 20 1 0 k-bg)
+                            (m2h-anmf 2 2 12 8 20 0 0 k-12)
+                            (m2h-anmf 4 4 33 10 20 0 0 k-33)))))
+    (match (wa/webp-decode-anim wb (wa/webp-anim-default-limits))
+      ((res/Err _) nil)
+      ((res/Ok an)
+       (let* ((frs (wa/webpanimation-frames an))
+              (f0 (img/image-bytes (wa/webpframe-image (nth 0 frs))))
+              (f1 (img/image-bytes (wa/webpframe-image (nth 1 frs))))
+              (f2 (img/image-bytes (wa/webpframe-image (nth 2 frs))))
+              (f4 (img/image-bytes (wa/webpframe-image (nth 4 frs))))
+              (f5 (img/image-bytes (wa/webpframe-image (nth 5 frs))))
+              ;; Verify exact libwebp BlendPixelNonPremult da==0 rounding on pixel 4 (sa=3, 255->254),
+              ;; pixel 5 (sa=7, 255/128/64->254/127/63), pixel 6 (sa=1 -> exact 255), pixel 7 (sa=17, 0->0, 255->254, 1->0).
+              (p4 (u8-vec-u32-at f1 (fxshl 4 2)))
+              (p5 (u8-vec-u32-at f1 (fxshl 5 2)))
+              (p6 (u8-vec-u32-at f1 (fxshl 6 2)))
+              (p7 (u8-vec-u32-at f1 (fxshl 7 2))))
+         (and (fx= (len frs) 6)
+              (fx= (u8-vec-u32-at f0 0) 0)
+              (m2h-check-blend-parity? f1 bg src-full cw 0 0 cw 0 cpx)
+              (fx= (u8-vec-u32-at f2 0) ow-px)
+              (fx= (u8-vec-u32-at f2 (fxshl (fx- cpx 1) 2)) ow-px)
+              ;; Frame 1 must remain intact after Frame 2 overwrote the canvas via next-full-overwrite?.
+              (fx= p4 (m2h-ref-blend (u8-vec-u32-at bg (fxshl 4 2)) (u8-vec-u32-at src-full (fxshl 4 2))))
+              (fx= p5 (m2h-ref-blend (u8-vec-u32-at bg (fxshl 5 2)) (u8-vec-u32-at src-full (fxshl 5 2))))
+              (fx= p6 (m2h-ref-blend (u8-vec-u32-at bg (fxshl 6 2)) (u8-vec-u32-at src-full (fxshl 6 2))))
+              (fx= p7 (m2h-ref-blend (u8-vec-u32-at bg (fxshl 7 2)) (u8-vec-u32-at src-full (fxshl 7 2))))
+              ;; Narrow blend-row! (12x8 at 2,2) and odd-width blend-spans!/blend-semi-loop! (33x10 at 4,4) match ref.
+              (fx= (u8-vec-u32-at f4 (fxshl (fx+ (fx* 2 cw) 6) 2))
+                   (m2h-ref-blend (u8-vec-u32-at bg (fxshl (fx+ (fx* 2 cw) 6) 2)) (u8-vec-u32-at src12 (fxshl 4 2))))
+              (fx= (u8-vec-u32-at f5 (fxshl (fx+ (fx* 4 cw) 36) 2))
+                   (m2h-ref-blend (u8-vec-u32-at f4 (fxshl (fx+ (fx* 4 cw) 36) 2)) (u8-vec-u32-at src33 (fxshl 32 2))))))))))
+
 ;; Runs all self-contained cases with a deterministic encoder-byte digest for target parity.
 (def main () -> str
   (cond ((not (netpbm-cases)) "FAIL: Netpbm P1-P6")
@@ -2556,4 +2641,5 @@
         ((not (equal (vp8l-w4b-d-regressions) "OK")) (cat "FAIL: Wave 4B-D VP8L regressions: " (vp8l-w4b-d-regressions)))
         ((not (vp8l-m2g-p0-fast-regressions)) "FAIL: Wave M2G VP8L Preset-0 fast-path regressions")
         ((not (vp8l-m2h-anim-and-fast-regressions)) "FAIL: Wave M2H anim & fast-path regressions")
+        ((not (vp8l-m2j-anim-regressions)) "FAIL: Wave M2J animated WebP regressions")
         (t (cat "ALL_TESTS_PASSED " (crypto/sha256-hex (cat (gif-encoded-fixture) (webp-encoded-fixture)))))))
