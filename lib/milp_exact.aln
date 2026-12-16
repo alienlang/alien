@@ -3,9 +3,12 @@
   (import stats_num :as n)
   (import rational :as q)
   (import result :as res)
-  (export residual-sign residual-within? FarkasCtx make-farkasctx
+  (export residual-sign residual-within? col-residual-sign FarkasCtx make-farkasctx
           farkas-original? farkas-original-fast? farkas-original-status rationalize-vec
-          dual-lower-bound outward-rhs difference-upper add-lower dot-lower dot-upper
+          dual-lower-bound dual-lower-bound-dyadic outward-rhs outward-rhs-scaled
+          difference-upper add-lower add-upper dot-lower dot-upper pow2-log2-exact
+          Dyadic dyadic-zero f64->dyadic dot-dyadic dyadic-add dyadic-sub dyadic-neg
+          dyadic-cmp dyadic-lt? dyadic-round-down dyadic-round-up dyadic-round-nearest
           recession? recession-ray anchor? standard-anchor? row-within? basis-lower-bound refined-dual refined-ray negative-column basis-ray basis-anchor?
           exact-row-rat exact-f64-rat exact-ulp-rat exact-cross-eq?)
 
@@ -153,7 +156,7 @@
             (let ((q (exact rhs))) (dot a x off 0 (- 0 (dyadic-value q)) (dyadic-exponent q))))))))
 
   ;; Exact sum of two dyadic rationals, normalizing exact zeros to exponent 0.
-  (def- dyadic-add ((a Dyadic) (b Dyadic)) -> Dyadic
+  (def dyadic-add ((a Dyadic) (b Dyadic)) -> Dyadic
     (let ((av (dyadic-value a)) (ae (dyadic-exponent a)) (bv (dyadic-value b)) (be (dyadic-exponent b)))
       (cond
         ((= av 0) (if (= bv 0) (make-dyadic 0 0) b))
@@ -172,8 +175,35 @@
         (make-dyadic (* av bv) (fx+ (dyadic-exponent a) (dyadic-exponent b))))))
 
   ;; Exact negation of a dyadic rational.
-  (def- dyadic-neg ((a Dyadic)) -> Dyadic
+  (def dyadic-neg ((a Dyadic)) -> Dyadic
     (make-dyadic (- 0 (dyadic-value a)) (dyadic-exponent a)))
+
+  ;; Exact zero dyadic rational.
+  (def dyadic-zero () -> Dyadic (make-dyadic 0 0))
+
+  ;; Exact conversion of a finite binary64 value to a dyadic rational.
+  (def f64->dyadic ((x f64)) -> Dyadic
+    (if (finite-f? x) (exact x) (make-dyadic 0 0)))
+
+  ;; Exact difference a - b of two dyadic rationals.
+  (def dyadic-sub ((a Dyadic) (b Dyadic)) -> Dyadic
+    (dyadic-add a (dyadic-neg b)))
+
+  ;; Exact three-way comparison (-1, 0, or 1) of two dyadic rationals without unnecessary big shifts.
+  (def dyadic-cmp ((a Dyadic) (b Dyadic)) -> i64
+    (let ((av (dyadic-value a)) (bv (dyadic-value b)))
+      (cond
+        ((and (= av 0) (= bv 0)) 0)
+        ((= av 0) (if (> bv 0) -1 1))
+        ((= bv 0) (if (> av 0) 1 -1))
+        ((and (< av 0) (> bv 0)) -1)
+        ((and (> av 0) (< bv 0)) 1)
+        (t (let ((d (dyadic-value (dyadic-add a (dyadic-neg b)))))
+             (cond ((< d 0) -1) ((> d 0) 1) (t 0)))))))
+
+  ;; Exact strict less-than predicate on two dyadic rationals.
+  (def dyadic-lt? ((a Dyadic) (b Dyadic)) -> bool
+    (fx< (dyadic-cmp a b) 0))
 
   ;; Checks A_i*x - rhs <= tol in exact dyadic arithmetic without rounding rhs + tol.
   (def residual-within? ((a f64-vec) (x f64-vec) (off i64) (rhs f64) (tol f64)) -> bool
@@ -202,6 +232,10 @@
               (if (and (fx> low 0) (fx= (fxand low (fx- low 1)) 0)) (fx- (ctz-pow2 low 0) 1074) nil))
              ((fx= low 0) (fx- exp 1023))
              (t nil))))))
+
+  ;; Exported base-2 exponent of a positive binary64 power of two (including subnormals), or nil otherwise.
+  (def pow2-log2-exact ((x f64)) -> (? i64)
+    (pow2-log2 x))
 
   ;; Exact floor(log2(x)) of a finite positive binary64, including subnormals.
   (def- floor-log2 ((x f64)) -> i64
@@ -777,12 +811,36 @@
            (slack (if (finite-f? u) (term (exact (f64- 0.0 b)) a u) (make-dyadic -1 0))))
       (if (>= (dyadic-value slack) 0) u nil)))
 
-  ;; Never invents a cap for an unbounded nonnegative coordinate.
-  (def- upper-cap ((a f64-vec) (b f64-vec) (w i64) (j i64) (i i64) (best (? f64))) -> (? f64)
-    (if (fx= i (len b)) best
-      (let* ((k (fx* i w)) (u (f64-vec-ref b i)) (v (f64-vec-ref a (fx+ k j)))
-             (cap (if (and (not (f64< u 0.0)) (f64> v 0.0) (nonnegative-row? a k (fx+ k w))) (upper-ratio u v) nil)))
-        (upper-cap a b w j (fx+ i 1) (cond ((null cap) best) ((null best) cap) (t (min-f best cap)))))))
+  ;; Exact sign (-1, 0, or 1) of column reduced cost c_j - A'_j*y without floating-point product or sum rounding.
+  (def col-residual-sign ((a f64-vec) (y f64-vec) (w i64) (j i64) (cj f64)) -> i64
+    (if (or (fx< w 1) (fx< j 0) (fx>= j w) (not (= (len a) (* (len y) w))) (not (finite-f? cj))) 1
+      (let ((v (dyadic-value (cert-dot a y j w 0 t (exact cj)))))
+        (cond ((> v 0) 1) ((< v 0) -1) (t 0)))))
+
+  ;; Updates precomputed exact upper caps for row off across columns j..w-1 in O(w) (skips ratios >= current cap).
+  (def- upper-caps-row ((a f64-vec) (off i64) (u f64) (j i64) (w i64) (caps !f64-vec)) -> !f64-vec
+    (if (fx>= j w) caps
+      (let ((v (f64-vec-ref a (fx+ off j))))
+        (if (not (f64> v 0.0))
+          (upper-caps-row a off u (fx+ j 1) w caps)
+          (let ((cur (f64-vec-ref caps j)) (est (f64/ u v)))
+            (if (and (finite-f? cur) (not (f64< est cur)))
+              (upper-caps-row a off u (fx+ j 1) w caps)
+              (let ((cap (upper-ratio u v)))
+                (upper-caps-row a off u (fx+ j 1) w
+                  (if (and (not (null cap)) (f64< cap cur)) (f64-vec-set caps j cap) caps)))))))))
+
+  ;; Precomputes tightest outward-rounded exact column caps from all nonnegative rows in one O(m*w) pass (+inf if uncapped).
+  (def- upper-caps-loop ((a f64-vec) (b f64-vec) (w i64) (i i64) (m i64) (caps !f64-vec)) -> f64-vec
+    (if (fx>= i m) caps
+      (let ((u (f64-vec-ref b i)) (k (fx* i w)))
+        (if (and (not (f64< u 0.0)) (nonnegative-row? a k (fx+ k w)))
+          (upper-caps-loop a b w (fx+ i 1) m (upper-caps-row a k u 0 w caps))
+          (upper-caps-loop a b w (fx+ i 1) m caps)))))
+
+  ;; Computes exact nonnegative-row column caps once in O(m*w); never invents a cap for an unbounded coordinate.
+  (def- exact-upper-caps ((a f64-vec) (b f64-vec) (w i64)) -> f64-vec
+    (upper-caps-loop a b w 0 (len b) (f64-vec-make w (f64/ 1.0 0.0))))
 
   ;; Reads the exponent of column slot pair j; every stored exponent is a fixnum.
   (defmacro slot-exp (v j) `(let ((e# (at ,v (fx+ (fx* 2 ,j) 1)))) (if (fixnump e#) e# 0)))
@@ -855,15 +913,17 @@
     (let ((w (len c)))
       (sum-rows a y w 0 (len y) (seed-columns c 0 w (vec-make (fxshl w 1) 0)))))
 
-  ;; Exact Lagrangian minimization over z>=0 and any independently proved finite upper faces.
-  (def- residual-correction ((a f64-vec) (b f64-vec) (c f64-vec) (cols (vec int)) (j i64) (sum Dyadic)) -> (? Dyadic)
+  ;; Exact Lagrangian minimization over z>=0 and lazily precomputed O(m*w) proved nonnegative-row upper caps.
+  (def- residual-correction ((a f64-vec) (b f64-vec) (c f64-vec) (cols (vec int)) (caps (? f64-vec))
+                             (j i64) (sum Dyadic)) -> (? Dyadic)
     (if (fx= j (len c)) sum
       (let ((w (len c)) (rv (at cols (fx* 2 j))) (re (slot-exp cols j)))
-        (if (>= rv 0) (residual-correction a b c cols (fx+ j 1) sum)
-          (let ((cap (upper-cap a b w j 0 nil)))
-            (if (null cap) nil
+        (if (>= rv 0) (residual-correction a b c cols caps (fx+ j 1) sum)
+          (let* ((cvec (if (null caps) (exact-upper-caps a b w) caps))
+                 (cap (f64-vec-ref cvec j)))
+            (if (not (finite-f? cap)) nil
               (let ((u (exact cap)))
-                (residual-correction a b c cols (fx+ j 1)
+                (residual-correction a b c cols cvec (fx+ j 1)
                   (plus sum (* rv (dyadic-value u)) (fx+ re (dyadic-exponent u)))))))))))
 
   ;; Fast AVX2 finiteness check (sum finite => every lane finite; falls back to scalar scan on overflow or small vec).
@@ -911,15 +971,17 @@
                (ivp vals w 0))))
           (t (ivp vals w 0))))))
 
-  ;; Fast Lagrangian residual correction over unboxed i64 column sums scaled by 2^(-shift).
-  (def- residual-corr-i64 ((a f64-vec) (b f64-vec) (cols i64-vec) (w i64) (j i64) (neg-sh i64) (sum Dyadic)) -> (? Dyadic)
+  ;; Fast Lagrangian residual correction over unboxed i64 column sums scaled by 2^(-shift) with lazy O(m*w) caps.
+  (def- residual-corr-i64 ((a f64-vec) (b f64-vec) (cols i64-vec) (caps (? f64-vec))
+                           (w i64) (j i64) (neg-sh i64) (sum Dyadic)) -> (? Dyadic)
     (if (fx>= j w) sum
       (let ((rv (ig cols j)))
-        (if (fx>= rv 0) (residual-corr-i64 a b cols w (fx+ j 1) neg-sh sum)
-          (let ((cap (upper-cap a b w j 0 nil)))
-            (if (null cap) nil
+        (if (fx>= rv 0) (residual-corr-i64 a b cols caps w (fx+ j 1) neg-sh sum)
+          (let* ((cvec (if (null caps) (exact-upper-caps a b w) caps))
+                 (cap (f64-vec-ref cvec j)))
+            (if (not (finite-f? cap)) nil
               (let ((u (exact cap)))
-                (residual-corr-i64 a b cols w (fx+ j 1) neg-sh
+                (residual-corr-i64 a b cols cvec w (fx+ j 1) neg-sh
                   (plus sum (* rv (dyadic-value u)) (fx+ neg-sh (dyadic-exponent u)))))))))))
 
   ;; Finds smallest dyadic shift s in [sh, 16] such that x * 2^s is an exact integer < 2^28, or -1.
@@ -956,8 +1018,8 @@
                nil)))
           (t nil)))))
 
-  ;; Certifies an actual lower bound for the supplied standard form, trying dyadic-scaled unboxed i64 sums first.
-  (def dual-lower-bound ((a f64-vec) (b f64-vec) (c f64-vec) (y f64-vec)) -> (? f64)
+  ;; Certifies an exact dyadic lower bound for the supplied standard form without premature f64 rounding.
+  (def dual-lower-bound-dyadic ((a f64-vec) (b f64-vec) (c f64-vec) (y f64-vec)) -> (? Dyadic)
     (if (and (fx= (len b) (len y)) (= (len a) (* (len b) (len c)))
              (vec-finite? a) (vec-finite? b) (vec-finite? c)
              (vec-finite? y) (nonpositive? y 0))
@@ -970,11 +1032,19 @@
                   (let* (((seed !i64-vec) (seed-cols-i64 c sc 0 w (i64-vec-make (fx+ w 1) 0)))
                          (fast (if (fx= (ig seed w) 0) seed (sum-rows-i64 a y sc w 0 m seed))))
                     (if (fx= (ig fast w) 0)
-                      (residual-correction a b c (column-sums a c y) 0 base)
-                      (residual-corr-i64 a b fast w 0 (fx- 0 sh) base)))
-                  (residual-correction a b c (column-sums a c y) 0 base))))
-        (if (null v) (recovered-bound a b c y 16384)
-          (let ((d (round-down (dyadic-value v) (dyadic-exponent v)))) (if (finite-f? d) d nil)))) nil))
+                      (residual-correction a b c (column-sums a c y) nil 0 base)
+                      (residual-corr-i64 a b fast nil w 0 (fx- 0 sh) base)))
+                  (residual-correction a b c (column-sums a c y) nil 0 base))))
+        (if (null v)
+          (let ((d (recovered-bound a b c y nil 16384))) (if (null d) nil (exact d)))
+          v))
+      nil))
+
+  ;; Certifies an actual lower bound for the supplied standard form, trying dyadic-scaled unboxed i64 sums first.
+  (def dual-lower-bound ((a f64-vec) (b f64-vec) (c f64-vec) (y f64-vec)) -> (? f64)
+    (let ((v (dual-lower-bound-dyadic a b c y)))
+      (if (null v) nil
+        (let ((d (round-down (dyadic-value v) (dyadic-exponent v)))) (if (finite-f? d) d nil)))))
 
   ;; Provides an outward-rounded affine RHS so a shifted tableau cannot exclude a source point.
   (def outward-rhs ((a f64-vec) (offset f64-vec) (start int) (b f64) (flip bool) (exponent int)) -> (? f64)
@@ -982,6 +1052,15 @@
              (fixnump exponent) (fx>= exponent -1074) (fx<= exponent 1023) (finite-f? b)
              (finite-segment? a start (fx+ start (len offset))) (n/finite-vector? offset))
       (let* ((v (cert-dot a offset start 1 0 flip (exact (if flip b (f64- 0.0 b)))))
+             (u (f64- 0.0 (round-down (dyadic-value v) (fx- (dyadic-exponent v) exponent)))))
+        (if (finite-f? u) u nil)) nil))
+
+  ;; Outward-rounded affine RHS supporting combined base and per-node power-of-two scale exponents.
+  (def outward-rhs-scaled ((a f64-vec) (offset f64-vec) (start i64) (b f64) (exponent i64)) -> (? f64)
+    (if (and (fx>= start 0) (<= (+ start (len offset)) (len a))
+             (fx>= exponent -2148) (fx<= exponent 2046) (finite-f? b)
+             (finite-segment? a start (fx+ start (len offset))) (n/finite-vector? offset))
+      (let* ((v (cert-dot a offset start 1 0 nil (exact (f64- 0.0 b))))
              (u (f64- 0.0 (round-down (dyadic-value v) (fx- (dyadic-exponent v) exponent)))))
         (if (finite-f? u) u nil)) nil))
 
@@ -1000,6 +1079,34 @@
     (if (and (finite-f? a) (finite-f? b))
       (let ((v (term (exact a) b 1.0))) (round-down (dyadic-value v) (dyadic-exponent v)))
       (bits->f64 9221120237041090560)))
+
+  ;; Carries a proven upper bound across an addition without rounding down.
+  (def add-upper ((a f64) (b f64)) -> f64
+    (if (and (finite-f? a) (finite-f? b))
+      (let ((v (term (exact a) b 1.0))) (f64- 0.0 (round-down (- 0 (dyadic-value v)) (dyadic-exponent v))))
+      (bits->f64 9221120237041090560)))
+
+  ;; Exact dyadic dot product of two equal-length finite binary64 vectors.
+  (def dot-dyadic ((a f64-vec) (b f64-vec)) -> Dyadic
+    (cert-dot a b 0 1 0 nil (make-dyadic 0 0)))
+
+  ;; Conservative downward binary64 rounding of an exact dyadic rational.
+  (def dyadic-round-down ((d Dyadic)) -> f64
+    (round-down (dyadic-value d) (dyadic-exponent d)))
+
+  ;; Conservative upward binary64 rounding of an exact dyadic rational.
+  (def dyadic-round-up ((d Dyadic)) -> f64
+    (f64- 0.0 (round-down (- 0 (dyadic-value d)) (dyadic-exponent d))))
+
+  ;; Nearest binary64 rounding of an exact dyadic rational (ties break upward).
+  (def dyadic-round-nearest ((d Dyadic)) -> f64
+    (let ((lo (dyadic-round-down d)) (hi (dyadic-round-up d)))
+      (cond
+        ((or (not (finite-f? lo)) (not (finite-f? hi)) (f64= lo hi)) lo)
+        (t (let* ((d2 (make-dyadic (* (dyadic-value d) 2) (dyadic-exponent d)))
+                  (mid (dyadic-add (exact lo) (exact hi)))
+                  (cmp (dyadic-cmp d2 mid)))
+             (if (fx< cmp 0) lo hi))))))
 
   ;; Computes c'offset with a conservative rounding direction before any pruning.
   (def dot-lower ((a f64-vec) (b f64-vec)) -> f64
@@ -1048,20 +1155,23 @@
            (let* ((d (decode x)) (z (round-down (- (dyadic-value d) 1) (dyadic-exponent d))))
              (if (finite-f? z) z nil)))))))
 
-  ;; Revalidates every reduced cost, borrowing only independently proved nonnegative row caps.
-  (def- rational-correction ((a f64-vec) (b f64-vec) (c f64-vec) (y (vec q/Rat)) (j i64) (sum q/Rat)) -> (? f64)
+  ;; Revalidates every reduced cost, borrowing lazily precomputed O(m*w) proved nonnegative-row caps.
+  (def- rational-correction ((a f64-vec) (b f64-vec) (c f64-vec) (y (vec q/Rat)) (caps (? f64-vec))
+                             (j i64) (sum q/Rat)) -> (? f64)
     (if (fx= j (len c)) (rational-down sum)
       (let* ((w (len c)) (r (q/rat-sub (rat-f64 (f64-vec-ref c j)) (rational-dot a y j w 0 (q/rat-zero)))))
-        (if (fx>= (q/rat-sign r) 0) (rational-correction a b c y (fx+ j 1) sum)
-          (let ((cap (upper-cap a b w j 0 nil)))
-            (if (null cap) nil
-              (rational-correction a b c y (fx+ j 1) (q/rat-add sum (q/rat-mul r (rat-f64 cap))))))))))
+        (if (fx>= (q/rat-sign r) 0) (rational-correction a b c y caps (fx+ j 1) sum)
+          (let* ((cvec (if (null caps) (exact-upper-caps a b w) caps))
+                 (cap (f64-vec-ref cvec j)))
+            (if (not (finite-f? cap)) nil
+              (rational-correction a b c y cvec (fx+ j 1) (q/rat-add sum (q/rat-mul r (rat-f64 cap))))))))))
 
   ;; Recover small fractions first, then try a wider denominator. The fast path stays dyadic.
-  (def- recovered-bound ((a f64-vec) (b f64-vec) (c f64-vec) (y f64-vec) (denom i64)) -> (? f64)
+  (def- recovered-bound ((a f64-vec) (b f64-vec) (c f64-vec) (y f64-vec) (caps (? f64-vec)) (denom i64)) -> (? f64)
     (let* ((r (recover y denom 0 (vec-make (len y) (q/rat-zero))))
-           (d (rational-correction a b c r 0 (rational-dot b r 0 1 0 (q/rat-zero)))))
-      (if (and (null d) (fx= denom 16384)) (recovered-bound a b c y 1048576) d)))
+           (cvec (if (null caps) (exact-upper-caps a b (len c)) caps))
+           (d (rational-correction a b c r cvec 0 (rational-dot b r 0 1 0 (q/rat-zero)))))
+      (if (and (null d) (fx= denom 16384)) (recovered-bound a b c y cvec 1048576) d)))
 
   ;; Exact rational feasible points and directions satisfy all inequalities or equalities.
   (def- rational-rows? ((a f64-vec) (b f64-vec) (sense (? i32-vec)) (x (vec q/Rat)) (ray bool) (i i64)) -> bool
@@ -1222,8 +1332,9 @@
               (if (null m) nil
                 (let* (((x0 (!vec q/Rat)) (vec-make w (q/rat-zero)))
                        (x (ray-direction m k js 0 (if (fx< entering w) (put x0 entering (q/rat-one)) x0))))
-                  (if (and (nonnegative-rationals? x 0) (rational-rows? a b nil x t 0)
-                           (fx< (q/rat-sign (rational-dot c x 0 1 0 (q/rat-zero))) 0))
+                  (if (and (nonnegative-rationals? x 0)
+                           (fx< (q/rat-sign (rational-dot c x 0 1 0 (q/rat-zero))) 0)
+                           (rational-rows? a b nil x t 0))
                     (ray-lanes x) nil)))))))))
 
   ;; Row q of the exact basic-solution system: tight row rows[q] on the basic columns (the phase-I artificial
@@ -1309,7 +1420,7 @@
             (let ((v (solve-basis (dual-system a c j s k 0 0 (vec-make (fx* k (fx+ k 1)) (q/rat-zero))) k 0 0)))
               (if (null v) nil
                 (let ((y (solved-prices v k 0 s w (vec-make h (q/rat-zero)))))
-                  (if (null y) nil (rational-correction a b c y 0 (rational-dot b y 0 1 0 (q/rat-zero))))))))))))
+                  (if (null y) nil (rational-correction a b c y nil 0 (rational-dot b y 0 1 0 (q/rat-zero))))))))))))
 
   ;; Exchanges rows r and q from column j onward.
   (def- gauss-swap ((m !f64-vec) (w i64) (r i64) (q i64) (j i64)) -> !f64-vec
