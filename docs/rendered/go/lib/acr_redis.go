@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 108 fns, 14 structs | 50 effectful]
+// [Alien pure view (go) | 121 fns, 15 structs | 54 effectful]
 // effects: spawn=3
 package acr_redis
 
@@ -162,9 +162,59 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
+func alMapGetOr(m any, k any, d any) any {
+	mp, ok := m.(map[any]any)
+	if !ok {
+		panic("map-get-or: expected map")
+	}
+	if v, found := mp[k]; found {
+		return v
+	}
+	return d
+}
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
+	return out
+}
 func alAssert(ok bool, kind string) { if !ok { panic(kind + " contract failed") } }
 func alRecv() any { return nil }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 func alSliceHeadOpt[T any](xs []T) *T {
 	if len(xs) == 0 { return nil }
 	v := xs[0]
@@ -173,7 +223,7 @@ func alSliceHeadOpt[T any](xs []T) *T {
 
 // module acr_redis
 
-// export: resp-max-depth, resp-max-bulk-len, resp-max-elems, resp-max-line-len, resp-max-push-skip, redis-max-timeout-ms, redis-pool-checkout-ms, respval, respsimple, resperror, respint, respbulk, respnull, respbool, respdouble, respbignum, respbloberror, respverbatim, resparray, respmap, respset, resppush, redisconn, make-redisconn, redisconn-p, redisconn-actor, redisconn-timeout-ms, redisconnmsg, rconncmd, rconnpipeline, rconnclose, rconnshutdown, redisconnreply, rconnvalreply, rconnpipereply, rconnclosereply, redispool, make-redispool, redispool-p, redispool-actor, redispoolmsg, rpoolcheckout, rpoolcheckin, rpooldrop, rpoolcancel, rpoolconnected, rpoolstats, rpoolstop, redispoolreply, rpoolconnreply, rpoolcancelack, rpoolstatsreply, rpoolstopreply, redispoolstats, make-redispoolstats, redispoolstats-p, redispoolstats-idle, redispoolstats-leased, redispoolstats-open, redispoolstats-waiters, redispoolstats-pending, redispoolstats-stopping, resp-encode, resp-encode-cmd, resp-decode-at, resp-decode, redis-connect, redis-cmd, redis-get, redis-set, redis-del, redis-incr, redis-pipeline, redis-close, redis-pool-start, redis-pool-checkout, redis-pool-checkin, redis-pool-drop, redis-pool-cmd, redis-pool-cmd-opts, redis-pool-stats, redis-pool-stop
+// export: resp-max-depth, resp-max-bulk-len, resp-max-elems, resp-max-line-len, resp-max-push-skip, redis-max-timeout-ms, redis-pool-checkout-ms, respval, respsimple, resperror, respint, respbulk, respnull, respbool, respdouble, respbignum, respbloberror, respverbatim, resparray, respmap, respset, resppush, redisconn, make-redisconn, redisconn-p, redisconn-actor, redisconn-timeout-ms, redisconnmsg, rconncmd, rconnpipeline, rconnclose, rconnshutdown, redisconnreply, rconnvalreply, rconnpipereply, rconnclosereply, redispool, make-redispool, redispool-p, redispool-actor, redispoolmsg, rpoolcheckout, rpoolcheckin, rpooldrop, rpoolcancel, rpoolconnected, rpoolstats, rpoolmonstats, rpoolqstats, rpoolstop, redispoolreply, rpoolconnreply, rpoolcancelack, rpoolstatsreply, rpoolmonstatsreply, rpoolqstatsreply, rpoolstopreply, redispoolstats, make-redispoolstats, redispoolstats-p, redispoolstats-idle, redispoolstats-leased, redispoolstats-open, redispoolstats-waiters, redispoolstats-pending, redispoolstats-stopping, redispoolqstats, make-redispoolqstats, redispoolqstats-p, redispoolqstats-wby-pid, redispoolqstats-qlen, redispoolqstats-wdead, redispoolqstats-wlive, redispoolqstats-mons, respscan, respscan-status, respscan-rem, respscan-depth, respscan-stack, respscan-skip, resp-scan-init, resp-scan-chunk, resp-encode, resp-encode-cmd, resp-decode-at, resp-decode, redis-connect, redis-cmd, redis-get, redis-set, redis-del, redis-incr, redis-pipeline, redis-close, redis-pool-start, redis-pool-checkout, redis-pool-checkin, redis-pool-drop, redis-pool-cmd, redis-pool-cmd-opts, redis-pool-stats, redis-pool-mon-stats, redis-pool-qstats, redis-pool-stop
 
 // import acr_net as net
 
@@ -387,6 +437,19 @@ func makeRedispoolstats(idle int64, leased int64, open int64, waiters int64, pen
 	return RedisPoolStats{Idle: idle, Leased: leased, Open: open, Waiters: waiters, Pending: pending, Stopping: stopping}
 }
 
+// Snapshot of internal pool lazy-deletion queue and monitor bookkeeping.
+type RedisPoolQStats struct {
+	WbyPid int64
+	Qlen int64
+	Wdead int64
+	Wlive int64
+	Mons int64
+}
+
+func makeRedispoolqstats(wbyPid int64, qlen int64, wdead int64, wlive int64, mons int64) RedisPoolQStats {
+	return RedisPoolQStats{WbyPid: wbyPid, Qlen: qlen, Wdead: wdead, Wlive: wlive, Mons: mons}
+}
+
 // Typed request protocol sent to a Redis connection pool manager actor. RPoolConnected is sent
 // only by the pool's own background connector actors.
 type RedisPoolMsg interface {
@@ -432,6 +495,21 @@ type RPoolStats struct {
 
 func (RPoolStats) isRedisPoolMsg() {}
 
+type RPoolMonStats struct {
+	Reply AlPid[RedisPoolReply]
+	Ref int64
+	Target AlPid[RedisPoolReply]
+}
+
+func (RPoolMonStats) isRedisPoolMsg() {}
+
+type RPoolQStats struct {
+	Reply AlPid[RedisPoolReply]
+	Ref int64
+}
+
+func (RPoolQStats) isRedisPoolMsg() {}
+
 type RPoolStop struct {
 	Reply AlPid[RedisPoolReply]
 	Ref int64
@@ -463,6 +541,21 @@ type RPoolStatsReply struct {
 }
 
 func (RPoolStatsReply) isRedisPoolReply() {}
+
+type RPoolMonStatsReply struct {
+	Ref int64
+	MonCount int64
+	TargetWaiters int64
+}
+
+func (RPoolMonStatsReply) isRedisPoolReply() {}
+
+type RPoolQStatsReply struct {
+	Ref int64
+	Stats RedisPoolQStats
+}
+
+func (RPoolQStatsReply) isRedisPoolReply() {}
 
 type RPoolStopReply struct {
 	Ref int64
@@ -1013,17 +1106,22 @@ func validBignumLoop(s string, pos int64, n int64) bool {
 	}
 }
 
+// Validate a RESP3 BigNumber payload directly from s[lo..hi) with zero slicing.
+// local
+func validBignumRange(s string, lo int64, hi int64) bool {
+	if (lo >= hi) {
+		return nil
+	} else if ((alAt(s, lo) == 45) || (alAt(s, lo) == 43)) {
+		return ((alWrap((hi - lo)) > 1) && alTruthy(validBignumLoop(s, alWrap((lo + 1)), hi)))
+	} else {
+		return validBignumLoop(s, lo, hi)
+	}
+}
+
 // Validate a RESP3 BigNumber payload string.
 // local
 func validBignumP(s string) bool {
-	n := alLen(s)
-	if (n == 0) {
-		return nil
-	} else if ((alAt(s, 0) == 45) || (alAt(s, 0) == 43)) {
-		return ((n > 1) && alTruthy(validBignumLoop(s, 1, n)))
-	} else {
-		return validBignumLoop(s, 0, n)
-	}
+	return validBignumRange(s, 0, alLen(s))
 }
 
 // Return the index of the first non-digit byte in s at or after pos (n when all digits).
@@ -1051,19 +1149,31 @@ func validDoubleExp(s string, pos int64, n int64) bool {
 	}
 }
 
-// Validate a finite RESP3 double `[+-]?digit+(.digit+)?([eE][+-]?digit+)?` before calling f64.
+// Validate a finite RESP3 double `[+-]?digit+(.digit+)?([eE][+-]?digit+)?` in s[lo..hi).
 // local
-func validDoubleP(s string) bool {
-	n := alLen(s)
-	p0 := func() any { if ((n > 0) && ((alAt(s, 0) == 45) || (alAt(s, 0) == 43))) { return 1 }; return 0 }()
-	p1 := skipDigits(s, p0, n)
+func validFiniteDoubleRange(s string, lo int64, hi int64) bool {
+	p0 := func() any { if ((lo < hi) && ((alAt(s, lo) == 45) || (alAt(s, lo) == 43))) { return alWrap((lo + 1)) }; return lo }()
+	p1 := skipDigits(s, p0, hi)
 	if (p1 == p0) {
 		return nil
-	} else if ((p1 < n) && (alAt(s, p1) == 46)) {
-		p2 := skipDigits(s, alWrap((p1 + 1)), n)
-		return ((p2 > alWrap((p1 + 1))) && alTruthy(validDoubleExp(s, p2, n)))
+	} else if ((p1 < hi) && (alAt(s, p1) == 46)) {
+		p2 := skipDigits(s, alWrap((p1 + 1)), hi)
+		return ((p2 > alWrap((p1 + 1))) && alTruthy(validDoubleExp(s, p2, hi)))
 	} else {
-		return validDoubleExp(s, p1, n)
+		return validDoubleExp(s, p1, hi)
+	}
+}
+
+// Validate any RESP3 double literal (inf, +inf, -inf, nan, or finite) directly in s[lo..hi) with zero slicing.
+// local
+func validRespDoubleRange(s string, lo int64, hi int64) bool {
+	n := alWrap((hi - lo))
+	if ((n == 3) && (alTruthy(stringEqAt(s, lo, "inf")) || alTruthy(stringEqAt(s, lo, "nan")))) {
+		return true
+	} else if ((n == 4) && (alTruthy(stringEqAt(s, lo, "+inf")) || alTruthy(stringEqAt(s, lo, "-inf")))) {
+		return true
+	} else {
+		return validFiniteDoubleRange(s, lo, hi)
 	}
 }
 
@@ -1076,28 +1186,32 @@ func parseRespDouble(s string) Result[float64, string] {
 		return ok(f64("-inf"))
 	} else if alEqual(s, "nan") {
 		return ok(f64("nan"))
-	} else if alTruthy(validDoubleP(s)) {
+	} else if alTruthy(validFiniteDoubleRange(s, 0, alLen(s))) {
 		return ok(f64(s))
 	} else {
 		return err("protocol: invalid RESP3 double literal")
 	}
 }
 
-// Decode a length-prefixed bulk payload starting after the header CRLF.
+// Decode a length-prefixed bulk payload starting after the header CRLF, rejecting a bad first trailer byte immediately.
 // local
 func decodeBulkPayload(buf string, n int64, bodyStart int64, blen int64) Result[struct{ Head string; Tail int64 }, string] {
 	if (blen > 16777216) {
 		return err("limit: RESP bulk length exceeds 16 MiB")
 	} else if (blen < 0) {
 		return err("protocol: invalid negative RESP bulk length")
-	} else if (alWrap((alWrap((bodyStart + blen)) + 2)) > n) {
-		return err("incomplete: bulk payload truncated")
 	} else {
 		end := alWrap((bodyStart + blen))
-		if ((alAt(buf, end) == 13) && (alAt(buf, alWrap((end + 1))) == 10)) {
-			return ok(alCons(alSub(buf, bodyStart, end), alWrap((end + 2))))
-		} else {
+		if (end >= n) {
+			return err("incomplete: bulk payload truncated")
+		} else if (!(alAt(buf, end) == 13)) {
 			return err("protocol: missing CRLF after RESP bulk payload")
+		} else if (alWrap((end + 1)) >= n) {
+			return err("incomplete: bulk payload truncated")
+		} else if (!(alAt(buf, alWrap((end + 1))) == 10)) {
+			return err("protocol: missing CRLF after RESP bulk payload")
+		} else {
+			return ok(alCons(alSub(buf, bodyStart, end), alWrap((end + 2))))
 		}
 	}
 }
@@ -1151,7 +1265,7 @@ func withCrlf(crVar any, buf any, n any, lstart any, body any) any {
 	}
 }
 
-// Emit an inline bounds + CRLF check for a fast-path RESP bulk string slice.
+// Emit an inline bounds + CRLF check for a fast-path RESP bulk string slice, rejecting a bad first trailer byte immediately.
 // macro
 func decodeBulkSlice(buf any, n any, bstart any, blen any) any {
 	return []any{
@@ -1164,15 +1278,26 @@ func decodeBulkSlice(buf any, n any, bstart any, blen any) any {
 		[]any{
 			alSym("cond"),
 			[]any{
-				[]any{alSym("fx>"), []any{alSym("fx+"), alSym("__end"), 2}, n},
+				[]any{alSym("fx>="), alSym("__end"), n},
+				[]any{alSym("err"), "incomplete: bulk payload truncated"},
+			},
+			[]any{
+				[]any{alSym("not"), []any{alSym("fx="), []any{alSym("byte"), buf, alSym("__end")}, 13}},
+				[]any{alSym("err"), "protocol: missing CRLF after RESP bulk payload"},
+			},
+			[]any{
+				[]any{alSym("fx>="), []any{alSym("fx+"), alSym("__end"), 1}, n},
 				[]any{alSym("err"), "incomplete: bulk payload truncated"},
 			},
 			[]any{
 				[]any{
-					alSym("and"),
-					[]any{alSym("fx="), []any{alSym("byte"), buf, alSym("__end")}, 13},
+					alSym("not"),
 					[]any{alSym("fx="), []any{alSym("byte"), buf, []any{alSym("fx+"), alSym("__end"), 1}}, 10},
 				},
+				[]any{alSym("err"), "protocol: missing CRLF after RESP bulk payload"},
+			},
+			[]any{
+				true,
 				[]any{
 					alSym("ok"),
 					[]any{
@@ -1182,7 +1307,6 @@ func decodeBulkSlice(buf any, n any, bstart any, blen any) any {
 					},
 				},
 			},
-			[]any{true, []any{alSym("err"), "protocol: missing CRLF after RESP bulk payload"}},
 		},
 	}
 }
@@ -1413,7 +1537,9 @@ func decodeRespLoop(buf string, n int64, pos int64, depth int64, frames []RespDe
 	} else {
 		prefix := alAt(buf, pos)
 		lstart := alWrap((pos + 1))
-		if (prefix == 36) {
+		if ((prefix == 13) || (prefix == 10)) {
+			return err("protocol: bare CR or LF in RESP header line")
+		} else if (prefix == 36) {
 			return letOk(
 				(p(decodeBulkFast(buf, n, lstart)))(),
 				func() any {
@@ -1610,10 +1736,12 @@ func tcpWriteAll(fd int64, data string, deadline int64) bool {
 	}
 }
 
-// Join a newest-first chunk list into one buffer with a single copy.
+// Join a newest-first chunk list into one buffer with a single copy (empty list returns "").
 // local
 func joinChunks(chunks []string) string {
-	if (alTail(chunks) == nil) {
+	if (chunks == nil) {
+		return ""
+	} else if (alTail(chunks) == nil) {
 		return alHead(chunks)
 	} else {
 		return bytesConcat(reverse(chunks))
@@ -1622,28 +1750,86 @@ func joinChunks(chunks []string) string {
 
 // Incremental O(N) RESP2/RESP3 frame-completion scanner for trickled reads (avoids O(N^2) buffer copy & re-parse).
 // status: 0 = need more bytes, 1 = frame complete or malformed (join chunks once and run resp-decode-at).
+// verb-pos: 0 = none, 1..4 = remaining body bytes until verbatim ':' separator, -1 = missing ':' detected.
 type RespScan struct {
 	Status int64
 	Rem int64
+	Depth int64
+	Stack []int64
 	Skip int64
 	LineChunks []string
 	LineLen int64
 	PrevCr bool
+	VerbPos int64
 }
 
-func makeRespscan(status int64, rem int64, skip int64, lineChunks []string, lineLen int64, prevCr bool) RespScan {
-	return RespScan{Status: status, Rem: rem, Skip: skip, LineChunks: lineChunks, LineLen: lineLen, PrevCr: prevCr}
+func makeRespscan(status int64, rem int64, depth int64, stack []int64, skip int64, lineChunks []string, lineLen int64, prevCr bool, verbPos int64) RespScan {
+	return RespScan{Status: status, Rem: rem, Depth: depth, Stack: stack, Skip: skip, LineChunks: lineChunks, LineLen: lineLen, PrevCr: prevCr, VerbPos: verbPos}
+}
+
+// Construct an initial RespScan awaiting one root RESP frame at nesting depth 0.
+func respScanInit() RespScan {
+	return makeRespscan(0, 1, 0, []any{1}, 0, nil, 0, nil, 0)
 }
 
 // Construct a terminal RespScan signaling resp-fill to join once and run resp-decode-at.
 // local
 func respScanDone() RespScan {
-	return makeRespscan(1, 0, 0, nil, 0, nil)
+	return makeRespscan(1, 0, 0, nil, 0, nil, 0, nil, 0)
 }
 
-// Advance RespScan over one complete CRLF-terminated header line s[lo..hi).
+// Pop completed 0-count frames from stack, decrementing depth for each exited aggregate level.
 // local
-func respScanLineRange(s string, lo int64, hi int64, rem int64) RespScan {
+func respScanUnwind(rem int64, depth int64, stk []int64) RespScan {
+	if (stk == nil) {
+		return respScanDone()
+	} else if (alHead(stk) <= 0) {
+		if (alTail(stk) == nil) {
+			return respScanDone()
+		} else {
+			return respScanUnwind(rem, alWrap((depth - 1)), alTail(stk))
+		}
+	} else {
+		return makeRespscan(0, rem, depth, stk, 0, nil, 0, nil, 0)
+	}
+}
+
+// Complete one leaf or bulk RESP value on top of stack and unwind finished aggregates.
+// local
+func respScanFinishItem(rem int64, depth int64, stk []int64) RespScan {
+	rem1 := alWrap((rem - 1))
+	if ((rem1 <= 0) || (stk == nil)) {
+		return respScanDone()
+	} else {
+		return respScanUnwind(rem1, depth, alCons(alWrap((alHead(stk) - 1)), alTail(stk)))
+	}
+}
+
+// Enter a nested aggregate frame expecting child-cnt items, failing fast if depth > 64 or rem exceeds cap.
+// local
+func respScanOpenAgg(rem int64, depth int64, stk []int64, childCnt int64) RespScan {
+	depth1 := alWrap((depth + 1))
+	rem1 := alWrap((alWrap((rem - 1)) + childCnt))
+	if ((depth1 > 64) || (rem1 <= 0) || (rem1 > 16842768) || (stk == nil)) {
+		return respScanDone()
+	} else {
+		return makeRespscan(
+			0,
+			rem1,
+			depth1,
+			alCons(childCnt, alCons(alWrap((alHead(stk) - 1)), alTail(stk))),
+			0,
+			nil,
+			0,
+			nil,
+			0,
+		)
+	}
+}
+
+// Advance RespScan over one complete CRLF-terminated header line s[lo..hi), validating all scalar leaf grammars.
+// local
+func respScanLineRange(s string, lo int64, hi int64, rem int64, depth int64, stk []int64) RespScan {
 	if (lo >= hi) {
 		return respScanDone()
 	} else {
@@ -1656,16 +1842,21 @@ func respScanLineRange(s string, lo int64, hi int64, rem int64) RespScan {
 			}
 			if false {
 				if ((prefix == 36) && (blen == -1)) {
-					rem1 := alWrap((rem - 1))
-					if (rem1 <= 0) {
-						return respScanDone()
-					} else {
-						return makeRespscan(0, rem1, 0, nil, 0, nil)
-					}
-				} else if ((blen < 0) || (blen > 16777216)) {
+					return respScanFinishItem(rem, depth, stk)
+				} else if ((blen < 0) || (blen > 16777216) || ((prefix == 61) && (blen < 4))) {
 					return respScanDone()
 				} else {
-					return makeRespscan(0, rem, alWrap((blen + 2)), nil, 0, nil)
+					return makeRespscan(
+						0,
+						rem,
+						depth,
+						stk,
+						alWrap((blen + 2)),
+						nil,
+						0,
+						nil,
+						func() any { if (prefix == 61) { return 4 }; return 0 }(),
+					)
 				}
 			}
 			panic("non-exhaustive")
@@ -1675,22 +1866,12 @@ func respScanLineRange(s string, lo int64, hi int64, rem int64) RespScan {
 				return respScanDone()
 			}
 			if false {
-				if ((prefix == 42) && (cnt == -1)) {
-					rem1 := alWrap((rem - 1))
-					if (rem1 <= 0) {
-						return respScanDone()
-					} else {
-						return makeRespscan(0, rem1, 0, nil, 0, nil)
-					}
+				if (((prefix == 42) && (cnt == -1)) || (cnt == 0)) {
+					return respScanFinishItem(rem, depth, stk)
 				} else if ((cnt < 0) || (cnt > 65536)) {
 					return respScanDone()
 				} else {
-					rem1 := alWrap((alWrap((rem - 1)) + cnt))
-					if ((rem1 <= 0) || (rem1 > 16842768)) {
-						return respScanDone()
-					} else {
-						return makeRespscan(0, rem1, 0, nil, 0, nil)
-					}
+					return respScanOpenAgg(rem, depth, stk, cnt)
 				}
 			}
 			panic("non-exhaustive")
@@ -1702,28 +1883,52 @@ func respScanLineRange(s string, lo int64, hi int64, rem int64) RespScan {
 			if false {
 				if ((cnt < 0) || (cnt > 65536)) {
 					return respScanDone()
+				} else if ((prefix == 37) && (cnt == 0)) {
+					return respScanFinishItem(rem, depth, stk)
 				} else {
-					rem1 := alWrap((func() any { if (prefix == 37) { return alWrap((rem - 1)) }; return rem }() + alWrap(alShl(cnt, 1))))
-					if ((rem1 <= 0) || (rem1 > 16842768)) {
-						return respScanDone()
-					} else {
-						return makeRespscan(0, rem1, 0, nil, 0, nil)
-					}
+					return respScanOpenAgg(
+						rem,
+						depth,
+						stk,
+						func() any { if (prefix == 37) { return alWrap(alShl(cnt, 1)) }; return alWrap((alWrap(alShl(cnt, 1)) + 1)) }(),
+					)
 				}
 			}
 			panic("non-exhaustive")
-		} else if ((prefix == 43) ||
-			(prefix == 45) ||
-			(prefix == 58) ||
-			(prefix == 95) ||
-			(prefix == 35) ||
-			(prefix == 44) ||
-			(prefix == 40)) {
-			rem1 := alWrap((rem - 1))
-			if (rem1 <= 0) {
+		} else if ((prefix == 43) || (prefix == 45)) {
+			return respScanFinishItem(rem, depth, stk)
+		} else if (prefix == 58) {
+			_ = parseStrictIntRange(s, lstart, hi)
+			if false {
 				return respScanDone()
+			}
+			if false {
+				return respScanFinishItem(rem, depth, stk)
+			}
+			panic("non-exhaustive")
+		} else if (prefix == 95) {
+			if (hi == lstart) {
+				return respScanFinishItem(rem, depth, stk)
 			} else {
-				return makeRespscan(0, rem1, 0, nil, 0, nil)
+				return respScanDone()
+			}
+		} else if (prefix == 35) {
+			if ((alWrap((hi - lstart)) == 1) && ((alAt(s, lstart) == 116) || (alAt(s, lstart) == 102))) {
+				return respScanFinishItem(rem, depth, stk)
+			} else {
+				return respScanDone()
+			}
+		} else if (prefix == 44) {
+			if alTruthy(validRespDoubleRange(s, lstart, hi)) {
+				return respScanFinishItem(rem, depth, stk)
+			} else {
+				return respScanDone()
+			}
+		} else if (prefix == 40) {
+			if alTruthy(validBignumRange(s, lstart, hi)) {
+				return respScanFinishItem(rem, depth, stk)
+			} else {
+				return respScanDone()
 			}
 		} else {
 			return respScanDone()
@@ -1731,68 +1936,111 @@ func respScanLineRange(s string, lo int64, hi int64, rem int64) RespScan {
 	}
 }
 
-// Incrementally scan newly arrived chunk[pos..n) in O(|chunk|), skipping bulk payloads in O(1).
-// local
+// Incrementally scan newly arrived chunk[pos..n) in O(|chunk|), skipping bulk payloads in O(1)
+// while failing fast on >64 KiB header lines, bare CR/LF, corrupt bulk trailers, malformed leaves,
+// verbatim errors, and depth > 64.
 func respScanChunk(sc RespScan, chunk string, pos int64, n int64) RespScan {
 	if ((!(respscanStatus(sc) == 0)) || (pos >= n)) {
 		return sc
 	} else if (respscanSkip(sc) > 0) {
 		avail := alWrap((n - pos))
 		sk := respscanSkip(sc)
-		if (avail < sk) {
-			return respscanWithSkip(sc, alWrap((sk - avail)))
-		} else {
-			rem1 := alWrap((respscanRem(sc) - 1))
-			if (rem1 <= 0) {
-				return respScanDone()
+		if (sk > 2) {
+			bodyRem := alWrap((sk - 2))
+			k := func() any { if (avail < bodyRem) { return avail }; return bodyRem }()
+			vp := respscanVerbPos(sc)
+			sc1 := respscanWithSkip(sc, alWrap((sk - k)))
+			sc2 := func() any {
+				if (vp <= 0) {
+					return sc1
+				} else if (k < vp) {
+					return respscanWithVerbPos(sc1, alWrap((vp - k)))
+				} else if (alAt(chunk, alWrap((pos + alWrap((vp - 1))))) == 58) {
+					return respscanWithVerbPos(sc1, 0)
+				} else {
+					return respscanWithVerbPos(sc1, -1)
+				}
+			}()
+			return respScanChunk(sc2, chunk, alWrap((pos + k)), n)
+		} else if (sk == 2) {
+			if (alAt(chunk, pos) == 13) {
+				return respScanChunk(respscanWithSkip(sc, 1), chunk, alWrap((pos + 1)), n)
 			} else {
-				return respScanChunk(makeRespscan(0, rem1, 0, nil, 0, nil), chunk, alWrap((pos + sk)), n)
+				return respScanDone()
+			}
+		} else {
+			if ((alAt(chunk, pos) == 10) && (respscanVerbPos(sc) >= 0)) {
+				return respScanChunk(
+					respScanFinishItem(respscanRem(sc), respscanDepth(sc), respscanStack(sc)),
+					chunk,
+					alWrap((pos + 1)),
+					n,
+				)
+			} else {
+				return respScanDone()
 			}
 		}
-	} else if (alTruthy(respscanPrevCr(sc)) && (alAt(chunk, pos) == 10)) {
-		raw := joinChunks(respscanLineChunks(sc))
-		rlen := alLen(raw)
-		sc1 := respScanLineRange(
-			raw,
-			0,
-			func() any { if (rlen > 0) { return alWrap((rlen - 1)) }; return 0 }(),
-			respscanRem(sc),
-		)
-		return respScanChunk(sc1, chunk, alWrap((pos + 1)), n)
+	} else if alTruthy(respscanPrevCr(sc)) {
+		if (alAt(chunk, pos) == 10) {
+			raw := joinChunks(respscanLineChunks(sc))
+			rlen := alLen(raw)
+			sc1 := respScanLineRange(
+				raw,
+				0,
+				func() any { if (rlen > 0) { return alWrap((rlen - 1)) }; return 0 }(),
+				respscanRem(sc),
+				respscanDepth(sc),
+				respscanStack(sc),
+			)
+			return respScanChunk(sc1, chunk, alWrap((pos + 1)), n)
+		} else {
+			return respScanDone()
+		}
 	} else {
 		lf := bytesFindByte(chunk, pos, 10)
 		lcs := respscanLineChunks(sc)
 		llen := respscanLineLen(sc)
 		if (lf < 0) {
 			nl := alWrap((llen + alWrap((n - pos))))
-			if (nl > 65538) {
+			cr := bytesFindByte(chunk, pos, 13)
+			maxNl := func() any { if (cr == alWrap((n - 1))) { return 65538 }; return 65537 }()
+			if ((nl > maxNl) || ((cr >= 0) && ((cr < alWrap((n - 1))) || ((llen == 0) && (cr == pos))))) {
 				return respScanDone()
 			} else {
 				seg := func() any { if (pos == 0) { return chunk }; return alSub(chunk, pos, n) }()
-				return makeRespscan(0, respscanRem(sc), 0, alCons(seg, lcs), nl, (alAt(chunk, alWrap((n - 1))) == 13))
+				return makeRespscan(
+					0,
+					respscanRem(sc),
+					respscanDepth(sc),
+					respscanStack(sc),
+					0,
+					alCons(seg, lcs),
+					nl,
+					(cr == alWrap((n - 1))),
+					0,
+				)
 			}
-		} else if ((lf > pos) && (alAt(chunk, alWrap((lf - 1))) == 13)) {
+		} else if ((lf > pos) &&
+			(bytesFindByteIn(chunk, pos, lf, 13) == alWrap((lf - 1))) &&
+			(alWrap((llen + alWrap((alWrap((lf - 1)) - pos)))) <= 65537)) {
 			sc1 := func() any {
 				if (lcs == nil) {
-					return respScanLineRange(chunk, pos, alWrap((lf - 1)), respscanRem(sc))
+					return respScanLineRange(
+						chunk,
+						pos,
+						alWrap((lf - 1)),
+						respscanRem(sc),
+						respscanDepth(sc),
+						respscanStack(sc),
+					)
 				} else {
 					line := joinChunks(alCons(alSub(chunk, pos, alWrap((lf - 1))), lcs))
-					return respScanLineRange(line, 0, alLen(line), respscanRem(sc))
+					return respScanLineRange(line, 0, alLen(line), respscanRem(sc), respscanDepth(sc), respscanStack(sc))
 				}
 			}()
 			return respScanChunk(sc1, chunk, alWrap((lf + 1)), n)
 		} else {
-			nl := alWrap((llen + alWrap((alWrap((lf + 1)) - pos))))
-			if (nl > 65538) {
-				return respScanDone()
-			} else {
-				return respScanChunk(
-					makeRespscan(0, respscanRem(sc), 0, alCons(alSub(chunk, pos, alWrap((lf + 1))), lcs), nl, nil),
-					chunk,
-					alWrap((lf + 1)),
-					n,
-				)
-			}
+			return respScanDone()
 		}
 	}
 }
@@ -1865,7 +2113,7 @@ func respFill(fd int64, chunks []string, total int64, sc RespScan, deadline int6
 				if (total >= 16842768) {
 					return err("limit: RESP frame buffer exceeded 16 MiB")
 				} else {
-					sc2 := respScanChunk(makeRespscan(0, 1, 0, nil, 0, nil), joined, 0, total)
+					sc2 := respScanChunk(respScanInit(), joined, 0, total)
 					return respFillRead(fd, []any{joined}, total, sc2, deadline, true)
 				}
 			} else {
@@ -1893,7 +2141,7 @@ func readOneResp(fd int64, cur struct{ Head string; Tail int64 }, deadline int64
 		if alTruthy(errIncompleteP(e)) {
 			rest := func() any { if (pos == 0) { return buf }; return alSub(buf, pos, alLen(buf)) }()
 			rlen := alLen(rest)
-			sc0 := respScanChunk(makeRespscan(0, 1, 0, nil, 0, nil), rest, 0, rlen)
+			sc0 := respScanChunk(respScanInit(), rest, 0, rlen)
 			return respFill(
 				fd,
 				func() any { if (rlen == 0) { return nil }; return []any{rest} }(),
@@ -2492,19 +2740,28 @@ func makePoollease(holder AlPid[RedisPoolReply], ref int64, conn RedisConn) Pool
 }
 
 // Pool manager state. open counts idle + leased + pending connects and never exceeds the pool size;
-// waiters are newest-first; mons lists callers already monitored for crash cleanup.
+// waiters (newest-first back) and waiters-out (oldest-first front) store monotonic waiter seqs for
+// amortized O(1) FIFO wakeups with lazy deletion via wlive (seq -> PoolWaiter) and wby-pid
+// (pid -> ref -> seq -> t), compacted in amortized O(1) when tombstones (wdead) exceed live + 64;
+// mons maps each monitored live caller pid to its count of currently queued waiters (0 when idle/leased;
+// removed on caller DOWN) so monitor checks and non-waiting caller exits stay O(1).
 type PoolSt struct {
 	Idle []RedisConn
-	Waiters []PoolWaiter
+	Waiters []int64
+	WaitersOut []int64
+	Wseq int64
+	Wdead int64
+	Wlive map[int64]PoolWaiter
+	WbyPid map[AlPid[RedisPoolReply]]map[int64]map[int64]bool
 	Leases []PoolLease
 	Open int64
 	Pending int64
-	Mons []AlPid[RedisPoolReply]
+	Mons map[AlPid[RedisPoolReply]]int64
 	Stopping bool
 }
 
-func makePoolst(idle []RedisConn, waiters []PoolWaiter, leases []PoolLease, open int64, pending int64, mons []AlPid[RedisPoolReply], stopping bool) PoolSt {
-	return PoolSt{Idle: idle, Waiters: waiters, Leases: leases, Open: open, Pending: pending, Mons: mons, Stopping: stopping}
+func makePoolst(idle []RedisConn, waiters []int64, waitersOut []int64, wseq int64, wdead int64, wlive map[int64]PoolWaiter, wbyPid map[AlPid[RedisPoolReply]]map[int64]map[int64]bool, leases []PoolLease, open int64, pending int64, mons map[AlPid[RedisPoolReply]]int64, stopping bool) PoolSt {
+	return PoolSt{Idle: idle, Waiters: waiters, WaitersOut: waitersOut, Wseq: wseq, Wdead: wdead, Wlive: wlive, WbyPid: wbyPid, Leases: leases, Open: open, Pending: pending, Mons: mons, Stopping: stopping}
 }
 
 // Ask a connection actor to close its socket and exit without waiting (never blocks the pool loop).
@@ -2552,30 +2809,6 @@ func sameConnP(a RedisConn, b RedisConn) bool {
 	return alEqual(redisconnActor(a), redisconnActor(b))
 }
 
-// Return t iff pid p appears in xs.
-// local
-func pidMemberP(xs []AlPid[RedisPoolReply], p AlPid[RedisPoolReply]) bool {
-	if (xs == nil) {
-		return nil
-	} else if alEqual(alHead(xs), p) {
-		return true
-	} else {
-		return pidMemberP(alTail(xs), p)
-	}
-}
-
-// Remove every occurrence of pid p from xs.
-// local
-func pidRemove(xs []AlPid[RedisPoolReply], p AlPid[RedisPoolReply], acc []AlPid[RedisPoolReply]) []AlPid[RedisPoolReply] {
-	if (xs == nil) {
-		return reverse(acc)
-	} else if alEqual(alHead(xs), p) {
-		return pidRemove(alTail(xs), p, acc)
-	} else {
-		return pidRemove(alTail(xs), p, alCons(alHead(xs), acc))
-	}
-}
-
 // Find the lease holding conn, or nil when conn is not currently leased (stale or duplicate return).
 // local
 func findLeaseConn(ls []PoolLease, conn RedisConn) *PoolLease {
@@ -2612,39 +2845,134 @@ func findLeaseRef(ls []PoolLease, holder AlPid[RedisPoolReply], ref int64) *Pool
 	}
 }
 
-// Return t iff a waiter (reply, ref) is queued.
+// Record waiter seq under wby-pid[reply][ref] in O(1).
 // local
-func waiterMemberP(ws []PoolWaiter, reply AlPid[RedisPoolReply], ref int64) bool {
-	if (ws == nil) {
-		return nil
-	} else if ((poolwaiterRef(alHead(ws)) == ref) && alEqual(poolwaiterReply(alHead(ws)), reply)) {
-		return true
+func wbyPidAdd(wbyp map[AlPid[RedisPoolReply]]map[int64]map[int64]bool, reply AlPid[RedisPoolReply], ref int64, seq int64) map[AlPid[RedisPoolReply]]map[int64]map[int64]bool {
+	rmap := alMapGetOr(wbyp, reply, map[any]any{})
+	smap := alMapGetOr(rmap, ref, map[any]any{})
+	return alNarrow[map[AlPid[RedisPoolReply]]map[int64]map[int64]bool](alPut(wbyp, reply, alPut(rmap, ref, alPut(smap, seq, true))))
+}
+
+// Remove a single served waiter seq from wby-pid[reply][ref] in O(1), pruning empty inner maps.
+// local
+func wbyPidDelSeq(wbyp map[AlPid[RedisPoolReply]]map[int64]map[int64]bool, reply AlPid[RedisPoolReply], ref int64, seq int64) map[AlPid[RedisPoolReply]]map[int64]map[int64]bool {
+	if (!(alHas(wbyp, reply))) {
+		return wbyp
 	} else {
-		return waiterMemberP(alTail(ws), reply, ref)
+		rmap := wbyp[reply]
+		if (!(alHas(rmap, ref))) {
+			return wbyp
+		} else {
+			smap1 := alDel(alGet(rmap, ref), seq)
+			rmap1 := func() any { if (alLen(smap1) == 0) { return alDel(rmap, ref) }; return alPut(rmap, ref, smap1) }()
+			if (alLen(rmap1) == 0) {
+				return alNarrow[map[AlPid[RedisPoolReply]]map[int64]map[int64]bool](alDel(wbyp, reply))
+			} else {
+				return alNarrow[map[AlPid[RedisPoolReply]]map[int64]map[int64]bool](alPut(wbyp, reply, rmap1))
+			}
+		}
 	}
 }
 
-// Remove the queued waiter (reply, ref), preserving queue order.
+// Delete every seq in seqs from wlive, returning (values wlive1 removed-count).
 // local
-func waiterRemove(ws []PoolWaiter, reply AlPid[RedisPoolReply], ref int64, acc []PoolWaiter) []PoolWaiter {
-	if (ws == nil) {
-		return reverse(acc)
-	} else if ((poolwaiterRef(alHead(ws)) == ref) && alEqual(poolwaiterReply(alHead(ws)), reply)) {
-		return waiterRemove(alTail(ws), reply, ref, acc)
+func wliveDelSeqs(seqs []int64, wlive map[int64]PoolWaiter, removed int64) (map[int64]PoolWaiter, int64) {
+	if (seqs == nil) {
+		return wlive, removed
 	} else {
-		return waiterRemove(alTail(ws), reply, ref, alCons(alHead(ws), acc))
+		s := alHead(seqs)
+		if alHas(wlive, s) {
+			return wliveDelSeqs(alTail(seqs), alDel(wlive, s), alWrap((removed + 1)))
+		} else {
+			return wliveDelSeqs(alTail(seqs), wlive, removed)
+		}
 	}
 }
 
-// Remove every queued waiter belonging to caller p (used when p exits).
+// Delete every waiter seq owned by one caller (across all its refs in rmap) from wlive.
 // local
-func waitersWithout(ws []PoolWaiter, p AlPid[RedisPoolReply], acc []PoolWaiter) []PoolWaiter {
-	if (ws == nil) {
-		return reverse(acc)
-	} else if alEqual(poolwaiterReply(alHead(ws)), p) {
-		return waitersWithout(alTail(ws), p, acc)
+func wliveDelRmap(refs []int64, rmap map[int64]map[int64]bool, wlive map[int64]PoolWaiter, removed int64) (map[int64]PoolWaiter, int64) {
+	if (refs == nil) {
+		return wlive, removed
 	} else {
-		return waitersWithout(alTail(ws), p, alCons(alHead(ws), acc))
+		smap := rmap[alHead(refs)]
+		wlive1, rem1 := wliveDelSeqs(mapKeys(smap), wlive, removed)
+		return wliveDelRmap(alTail(refs), rmap, wlive1, rem1)
+	}
+}
+
+// Keep only seqs still present in wlive, preserving original list order.
+// local
+func filterLiveSeqs(xs []int64, wlive map[int64]PoolWaiter, acc []int64) []int64 {
+	if (xs == nil) {
+		return reverse(acc)
+	} else if alHas(wlive, alHead(xs)) {
+		return filterLiveSeqs(alTail(xs), wlive, alCons(alHead(xs), acc))
+	} else {
+		return filterLiveSeqs(alTail(xs), wlive, acc)
+	}
+}
+
+// Compact tombstoned seqs from waiters/waiters-out when empty (O(1)) or wdead > live + 64 (amortized O(1)).
+// local
+func poolMaybeCompact(wb []int64, wf []int64, wlive map[int64]PoolWaiter, wdead int64) ([]int64, []int64, int64) {
+	live := alLen(wlive)
+	if (live == 0) {
+		return nil, nil, 0
+	} else if (wdead > alWrap((live + 64))) {
+		return filterLiveSeqs(wb, wlive, nil), filterLiveSeqs(wf, wlive, nil), 0
+	} else {
+		return wb, wf, wdead
+	}
+}
+
+// Pop the oldest live waiter from (wb, wf), skipping tombstones in amortized O(1) FIFO order.
+// local
+func poolPopLive(wb []int64, wf []int64, wlive map[int64]PoolWaiter, wdead int64) (*struct{ Head int64; Tail PoolWaiter }, []int64, []int64, int64) {
+	if (!(wf == nil)) {
+		s := alHead(wf)
+		wf1 := alTail(wf)
+		if alHas(wlive, s) {
+			return alCons(s, wlive[s]), wb, wf1, wdead
+		} else {
+			return poolPopLive(
+				wb,
+				wf1,
+				wlive,
+				func() any { if (wdead > 0) { return alWrap((wdead - 1)) }; return 0 }(),
+			)
+		}
+	} else if (!(wb == nil)) {
+		return poolPopLive(nil, reverse(wb), wlive, wdead)
+	} else {
+		return nil, nil, nil, 0
+	}
+}
+
+// Monitor caller p once if not yet monitored and add delta (0=immediate lease, 1=queued waiter) to mons[p].
+// local
+// !caps: !actors
+func monsMonitorAdd(ms map[AlPid[RedisPoolReply]]int64, p AlPid[RedisPoolReply], delta int64) map[AlPid[RedisPoolReply]]int64 {
+	if alHas(ms, p) {
+		if (delta == 0) {
+			return ms
+		} else {
+			return alNarrow[map[AlPid[RedisPoolReply]]int64](alPut(ms, p, alWrap((alMapGetOr(ms, p, 0) + delta))))
+		}
+	} else {
+		monitor(p)
+		return alNarrow[map[AlPid[RedisPoolReply]]int64](alPut(ms, p, delta))
+	}
+}
+
+// Decrement caller p's queued-waiter count in mons by n (clamped >= 0, keeping monitor key until DOWN).
+// local
+func monsDec(ms map[AlPid[RedisPoolReply]]int64, p AlPid[RedisPoolReply], n int64) map[AlPid[RedisPoolReply]]int64 {
+	c := alMapGetOr(ms, p, 0)
+	if (c <= 0) {
+		return ms
+	} else {
+		return alNarrow[map[AlPid[RedisPoolReply]]int64](alPut(ms, p, func() any { if (c > n) { return alWrap((c - n)) }; return 0 }()))
 	}
 }
 
@@ -2662,43 +2990,81 @@ func reapHolder(ls []PoolLease, p AlPid[RedisPoolReply], keep []PoolLease, n int
 	}
 }
 
-// Notify all queued checkout waiters (oldest first) of failure why.
+// Notify all live queued checkout waiters in seqs (oldest first) of failure why and zero their mons counts.
 // local
 // !caps: !actors
-func failWaiters(ws []PoolWaiter, why string) bool {
-	if (ws == nil) {
-		return true
+func failWaiters(seqs []int64, wlive map[int64]PoolWaiter, why string, ms map[AlPid[RedisPoolReply]]int64) map[AlPid[RedisPoolReply]]int64 {
+	if (seqs == nil) {
+		return ms
 	} else {
-		w := alHead(ws)
-		send(poolwaiterReply(w), RPoolConnReply{Ref: poolwaiterRef(w), Res: err(why)})
-		return failWaiters(alTail(ws), why)
+		s := alHead(seqs)
+		if (!(alHas(wlive, s))) {
+			return failWaiters(alTail(seqs), wlive, why, ms)
+		} else {
+			w := wlive[s]
+			reply := poolwaiterReply(w)
+			send(reply, RPoolConnReply{Ref: poolwaiterRef(w), Res: err(why)})
+			return failWaiters(
+				alTail(seqs),
+				wlive,
+				why,
+				func() any { if (alMapGetOr(ms, reply, 0) > 0) { return alPut(ms, reply, 0) }; return ms }(),
+			)
+		}
 	}
 }
 
-// Lease conn to waiter w and record the lease.
-// local
-// !caps: !actors
-func poolGrant(st PoolSt, w PoolWaiter, conn RedisConn) PoolSt {
-	send(poolwaiterReply(w), RPoolConnReply{Ref: poolwaiterRef(w), Res: ok(conn)})
-	return poolstWithLeases(
-		st,
-		alCons(makePoollease(poolwaiterReply(w), poolwaiterRef(w), conn), poolstLeases(st)),
-	)
-}
-
 // Return a healthy unleased conn to service: shut it down while stopping, hand it to the oldest
-// waiter, or park it idle.
+// live waiter in amortized O(1) FIFO order, or park it idle.
 // local
 // !caps: !actors
 func poolRelease(st PoolSt, conn RedisConn) PoolSt {
 	if alTruthy(poolstStopping(st)) {
 		shutdownConn(conn)
 		return poolstWithOpen(st, alWrap((poolstOpen(st) - 1)))
-	} else if (!(poolstWaiters(st) == nil)) {
-		rev := reverse(poolstWaiters(st))
-		return poolGrant(poolstWithWaiters(st, reverse(alTail(rev))), alHead(rev), conn)
-	} else {
+	} else if (alLen(poolstWlive(st)) <= 0) {
 		return poolstWithIdle(st, alCons(conn, poolstIdle(st)))
+	} else {
+		hit, wb1, wf1, wd1 := poolPopLive(poolstWaiters(st), poolstWaitersOut(st), poolstWlive(st), poolstWdead(st))
+		if (hit == nil) {
+			return makePoolst(
+				alCons(conn, poolstIdle(st)),
+				nil,
+				nil,
+				poolstWseq(st),
+				0,
+				poolstWlive(st),
+				poolstWbyPid(st),
+				poolstLeases(st),
+				poolstOpen(st),
+				poolstPending(st),
+				poolstMons(st),
+				poolstStopping(st),
+			)
+		} else {
+			seq := alHead(hit)
+			w := alTail(hit)
+			reply := poolwaiterReply(w)
+			ref_2 := poolwaiterRef(w)
+			wlive1 := alDel(poolstWlive(st), seq)
+			wby1 := wbyPidDelSeq(poolstWbyPid(st), reply, ref_2, seq)
+			send(reply, RPoolConnReply{Ref: ref_2, Res: ok(conn)})
+			wb2, wf2, wd2 := poolMaybeCompact(wb1, wf1, wlive1, wd1)
+			return makePoolst(
+				poolstIdle(st),
+				wb2,
+				wf2,
+				poolstWseq(st),
+				wd2,
+				wlive1,
+				wby1,
+				alCons(makePoollease(reply, ref_2, conn), poolstLeases(st)),
+				poolstOpen(st),
+				poolstPending(st),
+				monsDec(poolstMons(st), reply, 1),
+				poolstStopping(st),
+			)
+		}
 	}
 }
 
@@ -2708,7 +3074,7 @@ func poolRelease(st PoolSt, conn RedisConn) PoolSt {
 // !caps: (!io !actors)
 func poolEnsureConnects(cfg PoolCfg, st PoolSt, pself AlPid[RedisPoolMsg]) PoolSt {
 	if ((!alTruthy(poolstStopping(st))) &&
-		(poolstPending(st) < alLen(poolstWaiters(st))) &&
+		(poolstPending(st) < alLen(poolstWlive(st))) &&
 		(poolstOpen(st) < poolcfgSize(cfg))) {
 		host := poolcfgHost(cfg)
 		port := poolcfgPort(cfg)
@@ -2732,18 +3098,6 @@ func poolEnsureConnects(cfg PoolCfg, st PoolSt, pself AlPid[RedisPoolMsg]) PoolS
 	}
 }
 
-// Monitor caller p once so its leases and queued waiters are reclaimed if it exits.
-// local
-// !caps: !actors
-func poolMonitor(st PoolSt, p AlPid[RedisPoolReply]) PoolSt {
-	if alTruthy(pidMemberP(poolstMons(st), p)) {
-		return st
-	} else {
-		monitor(p)
-		return poolstWithMons(st, alCons(p, poolstMons(st)))
-	}
-}
-
 // Snapshot pool accounting for redis-pool-stats.
 // local
 func poolStatsOf(st PoolSt) RedisPoolStats {
@@ -2751,27 +3105,60 @@ func poolStatsOf(st PoolSt) RedisPoolStats {
 		alLen(poolstIdle(st)),
 		alLen(poolstLeases(st)),
 		poolstOpen(st),
-		alLen(poolstWaiters(st)),
+		alLen(poolstWlive(st)),
 		poolstPending(st),
 		poolstStopping(st),
 	)
 }
 
-// Handle a checkout: refuse while stopping, lease an idle conn, or queue and connect lazily.
+// Handle a checkout: refuse while stopping, lease an idle conn, or queue and connect lazily in O(1).
 // local
 // !caps: (!io !actors)
 func poolOnCheckout(cfg PoolCfg, st PoolSt, pself AlPid[RedisPoolMsg], reply AlPid[RedisPoolReply], ref int64) PoolSt {
 	if alTruthy(poolstStopping(st)) {
 		send(reply, RPoolConnReply{Ref: ref, Res: err("pool: stopped")})
 		return st
+	} else if (!(poolstIdle(st) == nil)) {
+		ms1 := monsMonitorAdd(poolstMons(st), reply, 0)
+		conn := alHead(poolstIdle(st))
+		send(reply, RPoolConnReply{Ref: ref, Res: ok(conn)})
+		return makePoolst(
+			alTail(poolstIdle(st)),
+			poolstWaiters(st),
+			poolstWaitersOut(st),
+			poolstWseq(st),
+			poolstWdead(st),
+			poolstWlive(st),
+			poolstWbyPid(st),
+			alCons(makePoollease(reply, ref, conn), poolstLeases(st)),
+			poolstOpen(st),
+			poolstPending(st),
+			ms1,
+			poolstStopping(st),
+		)
 	} else {
-		st1 := poolMonitor(st, reply)
-		w := makePoolwaiter(reply, ref)
-		if (!(poolstIdle(st1) == nil)) {
-			return poolGrant(poolstWithIdle(st1, alTail(poolstIdle(st1))), w, alHead(poolstIdle(st1)))
-		} else {
-			return poolEnsureConnects(cfg, poolstWithWaiters(st1, alCons(w, poolstWaiters(st1))), pself)
-		}
+		seq := poolstWseq(st)
+		wlive1 := alPut(poolstWlive(st), seq, makePoolwaiter(reply, ref))
+		wby1 := wbyPidAdd(poolstWbyPid(st), reply, ref, seq)
+		ms1 := monsMonitorAdd(poolstMons(st), reply, 1)
+		return poolEnsureConnects(
+			cfg,
+			makePoolst(
+				nil,
+				alCons(seq, poolstWaiters(st)),
+				poolstWaitersOut(st),
+				alWrap((seq + 1)),
+				poolstWdead(st),
+				wlive1,
+				wby1,
+				poolstLeases(st),
+				poolstOpen(st),
+				poolstPending(st),
+				ms1,
+				poolstStopping(st),
+			),
+			pself,
+		)
 	}
 }
 
@@ -2787,8 +3174,24 @@ func poolOnConnected(cfg PoolCfg, st PoolSt, pself AlPid[RedisPoolMsg], res Resu
 	if false {
 		st2 := poolstWithOpen(st1, alWrap((poolstOpen(st1) - 1)))
 		if ((poolstLeases(st2) == nil) && (poolstPending(st2) == 0)) {
-			failWaiters(reverse(poolstWaiters(st2)), alCat("pool: reconnect failed: ", e))
-			return poolstWithWaiters(st2, nil)
+			why := alCat("pool: reconnect failed: ", e)
+			wl := poolstWlive(st2)
+			ms1 := failWaiters(poolstWaitersOut(st2), wl, why, poolstMons(st2))
+			ms2 := failWaiters(reverse(poolstWaiters(st2)), wl, why, ms1)
+			return makePoolst(
+				poolstIdle(st2),
+				nil,
+				nil,
+				poolstWseq(st2),
+				0,
+				map[any]any{},
+				map[any]any{},
+				poolstLeases(st2),
+				poolstOpen(st2),
+				poolstPending(st2),
+				ms2,
+				poolstStopping(st2),
+			)
 		} else {
 			return st2
 		}
@@ -2796,40 +3199,114 @@ func poolOnConnected(cfg PoolCfg, st PoolSt, pself AlPid[RedisPoolMsg], res Resu
 	panic("non-exhaustive")
 }
 
-// Handle a caller exit notice: drop its waiters, shut down its leased conns, and refill capacity.
+// Handle a caller exit notice: skip waiter maps in O(1) when caller has no queued waiters,
+// lazily remove only p's queued waiters in O(waiters(p)) when wq > 0, shut down its leased
+// conns, delete its monitor entry, and refill capacity.
 // local
 // !caps: (!io !actors)
 func poolOnDown(cfg PoolCfg, st PoolSt, pself AlPid[RedisPoolMsg], p AlPid[RedisPoolReply]) PoolSt {
 	reaped := reapHolder(poolstLeases(st), p, nil, 0)
-	st1 := makePoolst(
-		poolstIdle(st),
-		waitersWithout(poolstWaiters(st), p, nil),
-		alHead(reaped),
-		alWrap((poolstOpen(st) - alTail(reaped))),
-		poolstPending(st),
-		pidRemove(poolstMons(st), p, nil),
-		poolstStopping(st),
+	wq := alMapGetOr(poolstMons(st), p, 0)
+	mons1 := alDel(poolstMons(st), p)
+	st1 := func() any {
+		if ((wq == 0) || (!(alHas(poolstWbyPid(st), p)))) {
+			return makePoolst(
+				poolstIdle(st),
+				poolstWaiters(st),
+				poolstWaitersOut(st),
+				poolstWseq(st),
+				poolstWdead(st),
+				poolstWlive(st),
+				poolstWbyPid(st),
+				alHead(reaped),
+				alWrap((poolstOpen(st) - alTail(reaped))),
+				poolstPending(st),
+				mons1,
+				poolstStopping(st),
+			)
+		} else {
+			rmap := alGet(poolstWbyPid(st), p)
+			wlive1, removed := wliveDelRmap(mapKeys(rmap), rmap, poolstWlive(st), 0)
+			wb1, wf1, wd1 := poolMaybeCompact(
+		poolstWaiters(st),
+		poolstWaitersOut(st),
+		wlive1,
+		alWrap((poolstWdead(st) + removed)),
 	)
+			return makePoolst(
+				poolstIdle(st),
+				wb1,
+				wf1,
+				poolstWseq(st),
+				wd1,
+				wlive1,
+				alDel(poolstWbyPid(st), p),
+				alHead(reaped),
+				alWrap((poolstOpen(st) - alTail(reaped))),
+				poolstPending(st),
+				mons1,
+				poolstStopping(st),
+			)
+		}
+	}()
 	return poolEnsureConnects(cfg, st1, pself)
 }
 
-// Handle a checkout cancel: dequeue the waiter, or reclaim a lease granted just before the cancel.
+// Reclaim a lease granted to (reply, ref) just before a cancel arrived, if still active.
+// local
+// !caps: !actors
+func poolCancelLease(st PoolSt, reply AlPid[RedisPoolReply], ref int64) PoolSt {
+	l := findLeaseRef(poolstLeases(st), reply, ref)
+	if (l == nil) {
+		return st
+	} else {
+		return poolRelease(
+			poolstWithLeases(st, removeLeaseConn(poolstLeases(st), poolleaseConn(l), nil)),
+			poolleaseConn(l),
+		)
+	}
+}
+
+// Handle a checkout cancel: lazily remove all matching (reply, ref) waiters in amortized O(1)
+// with exact wlive/wby-pid/mons accounting, or reclaim a lease granted just before the cancel.
 // local
 // !caps: !actors
 func poolOnCancel(st PoolSt, reply AlPid[RedisPoolReply], ref int64) PoolSt {
+	wq := alMapGetOr(poolstMons(st), reply, 0)
+	wbyp := poolstWbyPid(st)
 	st1 := func() any {
-		if alTruthy(waiterMemberP(poolstWaiters(st), reply, ref)) {
-			return poolstWithWaiters(st, waiterRemove(poolstWaiters(st), reply, ref, nil))
-		} else {
-			l := findLeaseRef(poolstLeases(st), reply, ref)
-			if (l == nil) {
-				return st
+		if ((wq > 0) && alHas(wbyp, reply)) {
+			rmap := alGet(wbyp, reply)
+			if (!(alHas(rmap, ref))) {
+				return poolCancelLease(st, reply, ref)
 			} else {
-				return poolRelease(
-					poolstWithLeases(st, removeLeaseConn(poolstLeases(st), poolleaseConn(l), nil)),
-					poolleaseConn(l),
+				smap := alGet(rmap, ref)
+				wlive1, removed := wliveDelSeqs(mapKeys(smap), poolstWlive(st), 0)
+				rmap1 := alDel(rmap, ref)
+				wby1 := func() any { if (alLen(rmap1) == 0) { return alDel(wbyp, reply) }; return alPut(wbyp, reply, rmap1) }()
+				wb1, wf1, wd1 := poolMaybeCompact(
+		poolstWaiters(st),
+		poolstWaitersOut(st),
+		wlive1,
+		alWrap((poolstWdead(st) + removed)),
+	)
+				return makePoolst(
+					poolstIdle(st),
+					wb1,
+					wf1,
+					poolstWseq(st),
+					wd1,
+					wlive1,
+					wby1,
+					poolstLeases(st),
+					poolstOpen(st),
+					poolstPending(st),
+					monsDec(poolstMons(st), reply, removed),
+					poolstStopping(st),
 				)
 			}
+		} else {
+			return poolCancelLease(st, reply, ref)
 		}
 	}()
 	send(reply, RPoolCancelAck{Ref: ref})
@@ -2894,21 +3371,59 @@ func poolStep(cfg PoolCfg, st PoolSt, pself AlPid[RedisPoolMsg]) PoolSt {
 		send(reply, RPoolStatsReply{Ref: ref_2, Stats: poolStatsOf(st)})
 		return st
 	}
+	if __xar_v, ok := __xar_msg.(RPoolMonStats); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		ref_2 := __xar_v.Ref
+		_ = ref_2
+		target := __xar_v.Target
+		_ = target
+		ms := poolstMons(st)
+		send(
+			reply,
+			RPoolMonStatsReply{Ref: ref_2, MonCount: alLen(ms), TargetWaiters: func() any { if alHas(ms, target) { return alGet(ms, target) }; return -1 }()},
+		)
+		return st
+	}
+	if __xar_v, ok := __xar_msg.(RPoolQStats); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		ref_2 := __xar_v.Ref
+		_ = ref_2
+		send(
+			reply,
+			RPoolQStatsReply{Ref: ref_2, Stats: makeRedispoolqstats(
+				alLen(poolstWbyPid(st)),
+				alWrap((alLen(poolstWaiters(st)) + alLen(poolstWaitersOut(st)))),
+				poolstWdead(st),
+				alLen(poolstWlive(st)),
+				alLen(poolstMons(st)),
+			)},
+		)
+		return st
+	}
 	if __xar_v, ok := __xar_msg.(RPoolStop); ok {
 		reply := __xar_v.Reply
 		_ = reply
 		ref_2 := __xar_v.Ref
 		_ = ref_2
 		shutdownConnList(poolstIdle(st))
-		failWaiters(reverse(poolstWaiters(st)), "pool: stopped")
+		wl := poolstWlive(st)
+		ms1 := failWaiters(poolstWaitersOut(st), wl, "pool: stopped", poolstMons(st))
+		ms2 := failWaiters(reverse(poolstWaiters(st)), wl, "pool: stopped", ms1)
 		send(reply, RPoolStopReply{Ref: ref_2, Ok: true})
 		return makePoolst(
 			nil,
 			nil,
+			nil,
+			poolstWseq(st),
+			0,
+			map[any]any{},
+			map[any]any{},
 			poolstLeases(st),
 			alWrap((poolstOpen(st) - alLen(poolstIdle(st)))),
 			poolstPending(st),
-			poolstMons(st),
+			ms2,
 			true,
 		)
 	}
@@ -2949,7 +3464,20 @@ func redisPoolStart(host string, port int64, poolSize int64, timeoutMs int64) Re
 		}
 		if false {
 			cfg := makePoolcfg(host, port, timeoutMs, poolSize)
-			st := makePoolst(conns, nil, nil, poolSize, 0, nil, nil)
+			st := makePoolst(
+				conns,
+				nil,
+				nil,
+				0,
+				0,
+				map[any]any{},
+				map[any]any{},
+				nil,
+				poolSize,
+				0,
+				map[any]any{},
+				nil,
+			)
 			actor := spawn(
 				func() any {
 					return redisPoolLoop(cfg, st)
@@ -2980,6 +3508,12 @@ func drainPoolReplies() bool {
 				return true
 			}
 			if _, ok := __xar_m.(RPoolStatsReply); ok {
+				return true
+			}
+			if _, ok := __xar_m.(RPoolMonStatsReply); ok {
+				return true
+			}
+			if _, ok := __xar_m.(RPoolQStatsReply); ok {
 				return true
 			}
 			if _, ok := __xar_m.(RPoolStopReply); ok {
@@ -3133,8 +3667,8 @@ func redisPoolCheckout(pool RedisPool, timeoutMs int64) Result[RedisConn, string
 		ref_2 := freshRef()
 		me := self()
 		send(pactor, RPoolCheckout{Reply: me, Ref: ref_2})
-		__xar_t18_tmp475 := awaitRpoolConn(pactor, ref_2, 25, timeoutMs)
-		if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp475) {
+		__xar_t18_tmp562 := awaitRpoolConn(pactor, ref_2, 25, timeoutMs)
+		if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp562) {
 			if alTruthy(__acr_rt_pid_alive(pactor)) {
 				send(pactor, RPoolCancel{Reply: me, Ref: ref_2})
 				awaitRpoolCancel(pactor, ref_2, 25, 5000)
@@ -3146,7 +3680,7 @@ func redisPoolCheckout(pool RedisPool, timeoutMs int64) Result[RedisConn, string
 				return err("pool: stopped")
 			}
 		} else {
-			res := __xar_t18_tmp475
+			res := __xar_t18_tmp562
 			return res
 		}
 	}
@@ -3345,10 +3879,158 @@ func poolRpc(pool any, reqCtor any, awaitFn any, timeoutMs any) any {
 	}
 }
 
+// Await RPoolMonStatsReply matching ref from pactor up to rem ms, fast-failing if pactor exits.
+// local
+// !caps: !actors
+func awaitRpoolMonStats(pactor AlPid[RedisPoolMsg], ref int64, slice int64, rem int64) *struct{ Head int64; Tail int64 } {
+	w := func() any {
+		if (rem <= 0) {
+			return 0
+		} else if (rem < slice) {
+			return rem
+		} else {
+			return slice
+		}
+	}()
+	got := func() any {
+		__xar_msg := alRecvTimeout(w) // recv-match
+		if __xar_msg == nil {
+			return nil
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(RPoolMonStatsReply); ok {
+				r := __xar_v.Ref
+				_ = r
+				mc := __xar_v.MonCount
+				_ = mc
+				tw := __xar_v.TargetWaiters
+				_ = tw
+				if (r == ref) {
+					return alCons(mc, tw)
+				}
+			}
+			return nil
+		}
+	}()
+	if (!(got == nil)) {
+		return got
+	} else if (alWrap((rem - w)) <= 0) {
+		return nil
+	} else if alTruthy(__acr_rt_pid_alive(pactor)) {
+		return awaitRpoolMonStats(
+			pactor,
+			ref,
+			func() any { if (slice < 250) { return alWrap((slice * 2)) }; return 250 }(),
+			alWrap((rem - w)),
+		)
+	} else {
+		__xar_msg := alRecvTimeout(0) // recv-match
+		if __xar_msg == nil {
+			return nil
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(RPoolMonStatsReply); ok {
+				r := __xar_v.Ref
+				_ = r
+				mc := __xar_v.MonCount
+				_ = mc
+				tw := __xar_v.TargetWaiters
+				_ = tw
+				if (r == ref) {
+					return alCons(mc, tw)
+				}
+			}
+			panic("non-exhaustive")
+		}
+	}
+}
+
 // Query pool accounting, returning nil if the pool does not answer within 5 seconds.
 // !caps: (!io !actors)
 func redisPoolStats(pool RedisPool) *RedisPoolStats {
 	return poolRpc(pool, rpoolstats, awaitRpoolStats, 5000)
+}
+
+// Await RPoolQStatsReply matching ref from pactor up to rem ms, fast-failing if pactor exits.
+// local
+// !caps: !actors
+func awaitRpoolQstats(pactor AlPid[RedisPoolMsg], ref int64, slice int64, rem int64) *RedisPoolQStats {
+	w := func() any {
+		if (rem <= 0) {
+			return 0
+		} else if (rem < slice) {
+			return rem
+		} else {
+			return slice
+		}
+	}()
+	got := func() any {
+		__xar_msg := alRecvTimeout(w) // recv-match
+		if __xar_msg == nil {
+			return nil
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(RPoolQStatsReply); ok {
+				r := __xar_v.Ref
+				_ = r
+				val := __xar_v.Stats
+				_ = val
+				if (r == ref) {
+					return val
+				}
+			}
+			return nil
+		}
+	}()
+	if (!(got == nil)) {
+		return got
+	} else if (alWrap((rem - w)) <= 0) {
+		return nil
+	} else if alTruthy(__acr_rt_pid_alive(pactor)) {
+		return awaitRpoolQstats(
+			pactor,
+			ref,
+			func() any { if (slice < 250) { return alWrap((slice * 2)) }; return 250 }(),
+			alWrap((rem - w)),
+		)
+	} else {
+		__xar_msg := alRecvTimeout(0) // recv-match
+		if __xar_msg == nil {
+			return nil
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(RPoolQStatsReply); ok {
+				r := __xar_v.Ref
+				_ = r
+				val := __xar_v.Stats
+				_ = val
+				if (r == ref) {
+					return val
+				}
+			}
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Query pool monitor accounting as (cons total-monitored-pids target-queued-waiters-or-neg1).
+// !caps: (!io !actors)
+func redisPoolMonStats(pool RedisPool, target AlPid[RedisPoolReply]) *struct{ Head int64; Tail int64 } {
+	pactor := redispoolActor(pool)
+	if (!alTruthy(__acr_rt_pid_alive(pactor))) {
+		return nil
+	} else {
+		drainPoolReplies()
+		ref_2 := freshRef()
+		send(pactor, RPoolMonStats{Reply: self(), Ref: ref_2, Target: target})
+		return awaitRpoolMonStats(pactor, ref_2, 25, 5000)
+	}
+}
+
+// Query internal pool lazy-deletion queue and monitor bookkeeping, returning nil if pool is stopped.
+// !caps: (!io !actors)
+func redisPoolQstats(pool RedisPool) *RedisPoolQStats {
+	return poolRpc(pool, rpoolqstats, awaitRpoolQstats, 5000)
 }
 
 // Stop a Redis connection pool: reject new checkouts, fail queued waiters, shut down idle conns now,

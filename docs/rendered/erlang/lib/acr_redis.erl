@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 108 fns, 14 structs | 50 effectful]
+% [Alien pure view (erlang) | 121 fns, 15 structs | 54 effectful]
 % effects: spawn=3
 -module(acr_redis).
--export([resp_max_depth/0, resp_max_bulk_len/0, resp_max_elems/0, resp_max_line_len/0, resp_max_push_skip/0, redis_max_timeout_ms/0, redis_pool_checkout_ms/0, resp_encode/1, resp_encode_cmd/1, resp_decode_at/2, resp_decode/1, redis_connect/3, redis_cmd/2, redis_get/2, redis_set/3, redis_del/2, redis_incr/2, redis_pipeline/2, redis_close/1, redis_pool_start/4, redis_pool_checkout/2, redis_pool_checkin/2, redis_pool_drop/2, redis_pool_cmd_opts/3, redis_pool_cmd/2, redis_pool_stats/1, redis_pool_stop/1]).
+-export([resp_max_depth/0, resp_max_bulk_len/0, resp_max_elems/0, resp_max_line_len/0, resp_max_push_skip/0, redis_max_timeout_ms/0, redis_pool_checkout_ms/0, resp_encode/1, resp_encode_cmd/1, resp_decode_at/2, resp_decode/1, resp_scan_init/0, resp_scan_chunk/4, redis_connect/3, redis_cmd/2, redis_get/2, redis_set/3, redis_del/2, redis_incr/2, redis_pipeline/2, redis_close/1, redis_pool_start/4, redis_pool_checkout/2, redis_pool_checkin/2, redis_pool_drop/2, redis_pool_cmd_opts/3, redis_pool_cmd/2, redis_pool_stats/1, redis_pool_mon_stats/2, redis_pool_qstats/1, redis_pool_stop/1]).
 
 %% Handle wrapping a live Redis TCP connection actor and its per-request timeout.
 -record(redisconn, {actor, timeout_ms}).
@@ -10,12 +10,16 @@
 %% connects), queued waiters, in-flight background connects, and whether the pool is stopping.
 -record(redispoolstats, {idle, leased, open, waiters, pending, stopping}).
 
+%% Snapshot of internal pool lazy-deletion queue and monitor bookkeeping.
+-record(redispoolqstats, {wby_pid, qlen, wdead, wlive, mons}).
+
 %% Handle wrapping a running Redis connection pool manager actor.
 -record(redispool, {actor}).
 
 %% Incremental O(N) RESP2/RESP3 frame-completion scanner for trickled reads (avoids O(N^2) buffer copy & re-parse).
 %% status: 0 = need more bytes, 1 = frame complete or malformed (join chunks once and run resp-decode-at).
--record(respscan, {status, rem_, skip, line_chunks, line_len, prev_cr}).
+%% verb-pos: 0 = none, 1..4 = remaining body bytes until verbatim ':' separator, -1 = missing ':' detected.
+-record(respscan, {status, rem_, depth, stack, skip, line_chunks, line_len, prev_cr, verb_pos}).
 
 %% Static pool configuration used by background connector actors.
 -record(poolcfg, {host, port, timeout_ms, size}).
@@ -27,8 +31,12 @@
 -record(poollease, {holder, ref, conn}).
 
 %% Pool manager state. open counts idle + leased + pending connects and never exceeds the pool size;
-%% waiters are newest-first; mons lists callers already monitored for crash cleanup.
--record(poolst, {idle, waiters, leases, open, pending, mons, stopping}).
+%% waiters (newest-first back) and waiters-out (oldest-first front) store monotonic waiter seqs for
+%% amortized O(1) FIFO wakeups with lazy deletion via wlive (seq -> PoolWaiter) and wby-pid
+%% (pid -> ref -> seq -> t), compacted in amortized O(1) when tombstones (wdead) exceed live + 64;
+%% mons maps each monitored live caller pid to its count of currently queued waiters (0 when idle/leased;
+%% removed on caller DOWN) so monitor checks and non-waiting caller exits stay O(1).
+-record(poolst, {idle, waiters, waiters_out, wseq, wdead, wlive, wby_pid, leases, open, pending, mons, stopping}).
 
 %% Unified RESP3 and RESP2 value AST supporting all wire types.
 %% -type respval() :: {respsimple, string()} | {resperror, string()} | {respint, integer()} | {respbulk, string()} | {respnull} | {respbool, boolean()} | {respdouble, float()} | {respbignum, string()} | {respbloberror, string()} | {respverbatim, string(), string()} | {resparray, list(respval())} | {respmap, list({respval(), respval()})} | {respset, list(respval())} | {resppush, list(respval())}.
@@ -41,10 +49,10 @@
 
 %% Typed request protocol sent to a Redis connection pool manager actor. RPoolConnected is sent
 %% only by the pool's own background connector actors.
-%% -type redispoolmsg() :: {rpoolcheckout, pid(), integer()} | {rpoolcheckin, redisconn()} | {rpooldrop, redisconn()} | {rpoolcancel, pid(), integer()} | {rpoolconnected, result(redisconn(), string())} | {rpoolstats, pid(), integer()} | {rpoolstop, pid(), integer()}.
+%% -type redispoolmsg() :: {rpoolcheckout, pid(), integer()} | {rpoolcheckin, redisconn()} | {rpooldrop, redisconn()} | {rpoolcancel, pid(), integer()} | {rpoolconnected, result(redisconn(), string())} | {rpoolstats, pid(), integer()} | {rpoolmonstats, pid(), integer(), pid()} | {rpoolqstats, pid(), integer()} | {rpoolstop, pid(), integer()}.
 
 %% Typed response protocol returned by a Redis connection pool manager actor.
-%% -type redispoolreply() :: {rpoolconnreply, integer(), result(redisconn(), string())} | {rpoolcancelack, integer()} | {rpoolstatsreply, integer(), redispoolstats()} | {rpoolstopreply, integer(), boolean()}.
+%% -type redispoolreply() :: {rpoolconnreply, integer(), result(redisconn(), string())} | {rpoolcancelack, integer()} | {rpoolstatsreply, integer(), redispoolstats()} | {rpoolmonstatsreply, integer(), integer(), integer()} | {rpoolqstatsreply, integer(), redispoolqstats()} | {rpoolstopreply, integer(), boolean()}.
 
 %% Explicit continuation frame for O(1)-stack RESP3 aggregate decoding under Wasm32 --wasm-no-tail-call.
 %% DecSeq kind: 0 = RespArray, 1 = RespSet, 2 = RespPush.
@@ -108,6 +116,19 @@ redispoolstats_pending(#redispoolstats{pending = Val}) -> Val.
 redispoolstats_with_pending(Rec, Val) -> Rec#redispoolstats{pending = Val}.
 redispoolstats_stopping(#redispoolstats{stopping = Val}) -> Val.
 redispoolstats_with_stopping(Rec, Val) -> Rec#redispoolstats{stopping = Val}.
+
+make_redispoolqstats(WbyPid, Qlen, Wdead, Wlive, Mons) -> #redispoolqstats{wby_pid = WbyPid, qlen = Qlen, wdead = Wdead, wlive = Wlive, mons = Mons}.
+redispoolqstats_p(X) -> is_record(X, redispoolqstats).
+redispoolqstats_wby_pid(#redispoolqstats{wby_pid = Val}) -> Val.
+redispoolqstats_with_wby_pid(Rec, Val) -> Rec#redispoolqstats{wby_pid = Val}.
+redispoolqstats_qlen(#redispoolqstats{qlen = Val}) -> Val.
+redispoolqstats_with_qlen(Rec, Val) -> Rec#redispoolqstats{qlen = Val}.
+redispoolqstats_wdead(#redispoolqstats{wdead = Val}) -> Val.
+redispoolqstats_with_wdead(Rec, Val) -> Rec#redispoolqstats{wdead = Val}.
+redispoolqstats_wlive(#redispoolqstats{wlive = Val}) -> Val.
+redispoolqstats_with_wlive(Rec, Val) -> Rec#redispoolqstats{wlive = Val}.
+redispoolqstats_mons(#redispoolqstats{mons = Val}) -> Val.
+redispoolqstats_with_mons(Rec, Val) -> Rec#redispoolqstats{mons = Val}.
 
 make_redispool(Actor) -> #redispool{actor = Actor}.
 redispool_p(X) -> is_record(X, redispool).
@@ -563,18 +584,27 @@ valid_bignum_loop(S, Pos, N) ->
             end
     end.
 
+%% Validate a RESP3 BigNumber payload directly from s[lo..hi) with zero slicing.
+% local
+% -spec valid_bignum_range(string(), integer(), integer()) -> boolean().
+valid_bignum_range(S, Lo, Hi) ->
+    case (Lo >= Hi) of
+        true -> nil;
+        false -> case ((al_at(S, Lo) =:= 45) orelse (al_at(S, Lo) =:= 43)) of
+            true -> case (al_wrap((Hi - Lo)) > 1) of
+                true ->
+                    valid_bignum_loop(S, al_wrap((Lo + 1)), Hi);
+                false -> nil
+            end;
+            false -> valid_bignum_loop(S, Lo, Hi)
+        end
+    end.
+
 %% Validate a RESP3 BigNumber payload string.
 % local
 % -spec valid_bignum_p(string()) -> boolean().
 valid_bignum_p(S) ->
-    N = al_len(S),
-    case (N =:= 0) of
-        true -> nil;
-        false -> case ((al_at(S, 0) =:= 45) orelse (al_at(S, 0) =:= 43)) of
-            true -> case (N > 1) of true -> valid_bignum_loop(S, 1, N); false -> nil end;
-            false -> valid_bignum_loop(S, 0, N)
-        end
-    end.
+    valid_bignum_range(S, 0, al_len(S)).
 
 %% Return the index of the first non-digit byte in s at or after pos (n when all digits).
 % local
@@ -603,22 +633,36 @@ valid_double_exp(S, Pos, N) ->
         end
     end.
 
-%% Validate a finite RESP3 double `[+-]?digit+(.digit+)?([eE][+-]?digit+)?` before calling f64.
+%% Validate a finite RESP3 double `[+-]?digit+(.digit+)?([eE][+-]?digit+)?` in s[lo..hi).
 % local
-% -spec valid_double_p(string()) -> boolean().
-valid_double_p(S) ->
-    N = al_len(S),
-    P0 = case ((N > 0) andalso ((al_at(S, 0) =:= 45) orelse (al_at(S, 0) =:= 43))) of
-        true -> 1;
-        false -> 0
+% -spec valid_finite_double_range(string(), integer(), integer()) -> boolean().
+valid_finite_double_range(S, Lo, Hi) ->
+    P0 = case ((Lo < Hi) andalso ((al_at(S, Lo) =:= 45) orelse (al_at(S, Lo) =:= 43))) of
+        true -> al_wrap((Lo + 1));
+        false -> Lo
     end,
-    P1 = skip_digits(S, P0, N),
+    P1 = skip_digits(S, P0, Hi),
     case (P1 =:= P0) of
         true -> nil;
-        false -> case ((P1 < N) andalso (al_at(S, P1) =:= 46)) of
-            true -> P2 = skip_digits(S, al_wrap((P1 + 1)), N),
-            case (P2 > al_wrap((P1 + 1))) of true -> valid_double_exp(S, P2, N); false -> nil end;
-            false -> valid_double_exp(S, P1, N)
+        false -> case ((P1 < Hi) andalso (al_at(S, P1) =:= 46)) of
+            true -> P2 = skip_digits(S, al_wrap((P1 + 1)), Hi),
+            case (P2 > al_wrap((P1 + 1))) of true -> valid_double_exp(S, P2, Hi); false -> nil end;
+            false -> valid_double_exp(S, P1, Hi)
+        end
+    end.
+
+%% Validate any RESP3 double literal (inf, +inf, -inf, nan, or finite) directly in s[lo..hi) with zero slicing.
+% local
+% -spec valid_resp_double_range(string(), integer(), integer()) -> boolean().
+valid_resp_double_range(S, Lo, Hi) ->
+    N = al_wrap((Hi - Lo)),
+    case ((N =:= 3) andalso
+        (al_truthy(string_eq_at(S, Lo, "inf")) orelse al_truthy(string_eq_at(S, Lo, "nan")))) of
+        true -> true;
+        false -> case ((N =:= 4) andalso
+            (al_truthy(string_eq_at(S, Lo, "+inf")) orelse al_truthy(string_eq_at(S, Lo, "-inf")))) of
+            true -> true;
+            false -> valid_finite_double_range(S, Lo, Hi)
         end
     end.
 
@@ -632,7 +676,7 @@ parse_resp_double(S) ->
             true -> ok(al_f64("-inf"));
             false -> case (S =:= "nan") of
                 true -> ok(al_f64("nan"));
-                false -> case al_truthy(valid_double_p(S)) of
+                false -> case al_truthy(valid_finite_double_range(S, 0, al_len(S))) of
                     true -> ok(al_f64(S));
                     false -> err("protocol: invalid RESP3 double literal")
                 end
@@ -640,7 +684,7 @@ parse_resp_double(S) ->
         end
     end.
 
-%% Decode a length-prefixed bulk payload starting after the header CRLF.
+%% Decode a length-prefixed bulk payload starting after the header CRLF, rejecting a bad first trailer byte immediately.
 % local
 % -spec decode_bulk_payload(string(), integer(), integer(), integer()) -> result({string(), integer()}, string()).
 decode_bulk_payload(Buf, N, BodyStart, Blen) ->
@@ -648,12 +692,18 @@ decode_bulk_payload(Buf, N, BodyStart, Blen) ->
         true -> err("limit: RESP bulk length exceeds 16 MiB");
         false -> case (Blen < 0) of
             true -> err("protocol: invalid negative RESP bulk length");
-            false -> case (al_wrap((al_wrap((BodyStart + Blen)) + 2)) > N) of
+            false -> End = al_wrap((BodyStart + Blen)),
+            case (End >= N) of
                 true -> err("incomplete: bulk payload truncated");
-                false -> End = al_wrap((BodyStart + Blen)),
-                case ((al_at(Buf, End) =:= 13) andalso (al_at(Buf, al_wrap((End + 1))) =:= 10)) of
-                    true -> ok(al_cons(al_sub(Buf, BodyStart, End), al_wrap((End + 2))));
-                    false -> err("protocol: missing CRLF after RESP bulk payload")
+                false -> case (not (al_at(Buf, End) =:= 13)) of
+                    true -> err("protocol: missing CRLF after RESP bulk payload");
+                    false -> case (al_wrap((End + 1)) >= N) of
+                        true -> err("incomplete: bulk payload truncated");
+                        false -> case (not (al_at(Buf, al_wrap((End + 1))) =:= 10)) of
+                            true -> err("protocol: missing CRLF after RESP bulk payload");
+                            false -> ok(al_cons(al_sub(Buf, BodyStart, End), al_wrap((End + 2))))
+                        end
+                    end
                 end
             end
         end
@@ -690,7 +740,7 @@ with_crlf(CrVar, Buf, N, Lstart, Body) ->
         ]
     ].
 
-%% Emit an inline bounds + CRLF check for a fast-path RESP bulk string slice.
+%% Emit an inline bounds + CRLF check for a fast-path RESP bulk string slice, rejecting a bad first trailer byte immediately.
 % @macro
 decode_bulk_slice(Buf, N, Bstart, Blen) ->
     [
@@ -698,12 +748,17 @@ decode_bulk_slice(Buf, N, Bstart, Blen) ->
         [['__bl', Blen], ['__bs', Bstart], ['__end', ['fx+', '__bs', '__bl']]],
         [
             'cond',
-            [['fx>', ['fx+', '__end', 2], N], [err, "incomplete: bulk payload truncated"]],
+            [['fx>=', '__end', N], [err, "incomplete: bulk payload truncated"]],
             [
-                ['and', ['fx=', [byte, Buf, '__end'], 13], ['fx=', [byte, Buf, ['fx+', '__end', 1]], 10]],
-                [ok, [cons, [respbulk, [sub, Buf, '__bs', '__end']], ['fx+', '__end', 2]]]
+                ['not', ['fx=', [byte, Buf, '__end'], 13]],
+                [err, "protocol: missing CRLF after RESP bulk payload"]
             ],
-            [true, [err, "protocol: missing CRLF after RESP bulk payload"]]
+            [['fx>=', ['fx+', '__end', 1], N], [err, "incomplete: bulk payload truncated"]],
+            [
+                ['not', ['fx=', [byte, Buf, ['fx+', '__end', 1]], 10]],
+                [err, "protocol: missing CRLF after RESP bulk payload"]
+            ],
+            [true, [ok, [cons, [respbulk, [sub, Buf, '__bs', '__end']], ['fx+', '__end', 2]]]]
         ]
     ].
 
@@ -886,9 +941,10 @@ decode_resp_loop(Buf, N, Pos, Depth, Frames) ->
             true -> err("incomplete: empty buffer");
             false -> Prefix = al_at(Buf, Pos),
             Lstart = al_wrap((Pos + 1)),
-            case (Prefix =:= 36) of
-                true ->
-                    let_ok(
+            case ((Prefix =:= 13) orelse (Prefix =:= 10)) of
+                true -> err("protocol: bare CR or LF in RESP header line");
+                false -> case (Prefix =:= 36) of
+                    true -> let_ok(
                         (p(decode_bulk_fast(Buf, N, Lstart)))(),
                         [begin
                             {values, Done, V, Fs, D1} = deliver_resp_frames(al_car(p), Frames, Depth),
@@ -898,8 +954,7 @@ decode_resp_loop(Buf, N, Pos, Depth, Frames) ->
                             end
                         end]
                     );
-                false ->
-                    with_crlf(
+                    false -> with_crlf(
                         cr,
                         Buf,
                         N,
@@ -995,6 +1050,7 @@ decode_resp_loop(Buf, N, Pos, Depth, Frames) ->
                             end
                         end
                     )
+                end
             end
         end
     end.
@@ -1055,21 +1111,28 @@ tcp_write_all(Fd, Data, Deadline) ->
             ((not (W =:= nil orelse W =:= [])) andalso (W =:= al_len(Data)))
     end.
 
-%% Join a newest-first chunk list into one buffer with a single copy.
+%% Join a newest-first chunk list into one buffer with a single copy (empty list returns "").
 % local
 % -spec join_chunks(list(string())) -> string().
 join_chunks(Chunks) ->
-    case al_null(al_cdr(Chunks)) of
-        true -> al_car(Chunks);
-        false -> bytes_concat(lists:reverse(Chunks))
+    case (Chunks =:= nil orelse Chunks =:= []) of
+        true -> "";
+        false -> case al_null(al_cdr(Chunks)) of
+            true -> al_car(Chunks);
+            false -> bytes_concat(lists:reverse(Chunks))
+        end
     end.
 
-make_respscan(Status, Rem, Skip, LineChunks, LineLen, PrevCr) -> #respscan{status = Status, rem_ = Rem, skip = Skip, line_chunks = LineChunks, line_len = LineLen, prev_cr = PrevCr}.
+make_respscan(Status, Rem, Depth, Stack, Skip, LineChunks, LineLen, PrevCr, VerbPos) -> #respscan{status = Status, rem_ = Rem, depth = Depth, stack = Stack, skip = Skip, line_chunks = LineChunks, line_len = LineLen, prev_cr = PrevCr, verb_pos = VerbPos}.
 respscan_p(X) -> is_record(X, respscan).
 respscan_status(#respscan{status = Val}) -> Val.
 respscan_with_status(Rec, Val) -> Rec#respscan{status = Val}.
 respscan_rem(#respscan{rem_ = Val}) -> Val.
 respscan_with_rem(Rec, Val) -> Rec#respscan{rem_ = Val}.
+respscan_depth(#respscan{depth = Val}) -> Val.
+respscan_with_depth(Rec, Val) -> Rec#respscan{depth = Val}.
+respscan_stack(#respscan{stack = Val}) -> Val.
+respscan_with_stack(Rec, Val) -> Rec#respscan{stack = Val}.
 respscan_skip(#respscan{skip = Val}) -> Val.
 respscan_with_skip(Rec, Val) -> Rec#respscan{skip = Val}.
 respscan_line_chunks(#respscan{line_chunks = Val}) -> Val.
@@ -1078,17 +1141,74 @@ respscan_line_len(#respscan{line_len = Val}) -> Val.
 respscan_with_line_len(Rec, Val) -> Rec#respscan{line_len = Val}.
 respscan_prev_cr(#respscan{prev_cr = Val}) -> Val.
 respscan_with_prev_cr(Rec, Val) -> Rec#respscan{prev_cr = Val}.
+respscan_verb_pos(#respscan{verb_pos = Val}) -> Val.
+respscan_with_verb_pos(Rec, Val) -> Rec#respscan{verb_pos = Val}.
+
+%% Construct an initial RespScan awaiting one root RESP frame at nesting depth 0.
+% -spec resp_scan_init() -> respscan().
+resp_scan_init() ->
+    make_respscan(0, 1, 0, [1], 0, nil, 0, nil, 0).
 
 %% Construct a terminal RespScan signaling resp-fill to join once and run resp-decode-at.
 % local
 % -spec resp_scan_done() -> respscan().
 resp_scan_done() ->
-    make_respscan(1, 0, 0, nil, 0, nil).
+    make_respscan(1, 0, 0, nil, 0, nil, 0, nil, 0).
 
-%% Advance RespScan over one complete CRLF-terminated header line s[lo..hi).
+%% Pop completed 0-count frames from stack, decrementing depth for each exited aggregate level.
 % local
-% -spec resp_scan_line_range(string(), integer(), integer(), integer()) -> respscan().
-resp_scan_line_range(S, Lo, Hi, Rem) ->
+% -spec resp_scan_unwind(integer(), integer(), list(integer())) -> respscan().
+resp_scan_unwind(Rem, Depth, Stk) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> resp_scan_done();
+        false -> case (al_car(Stk) =< 0) of
+            true -> case al_null(al_cdr(Stk)) of
+                true -> resp_scan_done();
+                false -> resp_scan_unwind(Rem, al_wrap((Depth - 1)), al_cdr(Stk))
+            end;
+            false -> make_respscan(0, Rem, Depth, Stk, 0, nil, 0, nil, 0)
+        end
+    end.
+
+%% Complete one leaf or bulk RESP value on top of stack and unwind finished aggregates.
+% local
+% -spec resp_scan_finish_item(integer(), integer(), list(integer())) -> respscan().
+resp_scan_finish_item(Rem, Depth, Stk) ->
+    Rem1 = al_wrap((Rem - 1)),
+    case ((Rem1 =< 0) orelse (Stk =:= nil orelse Stk =:= [])) of
+        true -> resp_scan_done();
+        false -> resp_scan_unwind(Rem1, Depth, al_cons(al_wrap((al_car(Stk) - 1)), al_cdr(Stk)))
+    end.
+
+%% Enter a nested aggregate frame expecting child-cnt items, failing fast if depth > 64 or rem exceeds cap.
+% local
+% -spec resp_scan_open_agg(integer(), integer(), list(integer()), integer()) -> respscan().
+resp_scan_open_agg(Rem, Depth, Stk, ChildCnt) ->
+    Depth1 = al_wrap((Depth + 1)),
+    Rem1 = al_wrap((al_wrap((Rem - 1)) + ChildCnt)),
+    case ((Depth1 > 64) orelse
+        (Rem1 =< 0) orelse
+        (Rem1 > 16842768) orelse
+        (Stk =:= nil orelse Stk =:= [])) of
+        true -> resp_scan_done();
+        false ->
+            make_respscan(
+                0,
+                Rem1,
+                Depth1,
+                [ChildCnt | al_cons(al_wrap((al_car(Stk) - 1)), al_cdr(Stk))],
+                0,
+                nil,
+                0,
+                nil,
+                0
+            )
+    end.
+
+%% Advance RespScan over one complete CRLF-terminated header line s[lo..hi), validating all scalar leaf grammars.
+% local
+% -spec resp_scan_line_range(string(), integer(), integer(), integer(), integer(), list(integer())) -> respscan().
+resp_scan_line_range(S, Lo, Hi, Rem, Depth, Stk) ->
     case (Lo >= Hi) of
         true -> resp_scan_done();
         false ->
@@ -1098,14 +1218,23 @@ resp_scan_line_range(S, Lo, Hi, Rem) ->
                 true -> case parse_resp_len_range(S, Lstart, Hi, (Prefix =:= 36)) of
                     _ -> resp_scan_done();
                     _ -> case ((Prefix =:= 36) andalso (blen =:= -1)) of
-                        true -> Rem1 = al_wrap((Rem - 1)),
-                        case (Rem1 =< 0) of
+                        true -> resp_scan_finish_item(Rem, Depth, Stk);
+                        false -> case ((blen < 0) orelse (blen > 16777216) orelse ((Prefix =:= 61) andalso (blen < 4))) of
                             true -> resp_scan_done();
-                            false -> make_respscan(0, Rem1, 0, nil, 0, nil)
-                        end;
-                        false -> case ((blen < 0) orelse (blen > 16777216)) of
-                            true -> resp_scan_done();
-                            false -> make_respscan(0, Rem, al_wrap((blen + 2)), nil, 0, nil)
+                            false -> make_respscan(
+                                0,
+                                Rem,
+                                Depth,
+                                Stk,
+                                al_wrap((blen + 2)),
+                                nil,
+                                0,
+                                nil,
+                                case (Prefix =:= 61) of
+                                    true -> 4;
+                                    false -> 0
+                                end
+                            )
                         end
                     end;
                     _ -> nil
@@ -1113,19 +1242,11 @@ resp_scan_line_range(S, Lo, Hi, Rem) ->
                 false -> case ((Prefix =:= 42) orelse (Prefix =:= 126) orelse (Prefix =:= 62)) of
                     true -> case parse_resp_len_range(S, Lstart, Hi, (Prefix =:= 42)) of
                         _ -> resp_scan_done();
-                        _ -> case ((Prefix =:= 42) andalso (cnt =:= -1)) of
-                            true -> Rem1_1 = al_wrap((Rem - 1)),
-                            case (Rem1_1 =< 0) of
-                                true -> resp_scan_done();
-                                false -> make_respscan(0, Rem1_1, 0, nil, 0, nil)
-                            end;
+                        _ -> case (((Prefix =:= 42) andalso (cnt =:= -1)) orelse (cnt =:= 0)) of
+                            true -> resp_scan_finish_item(Rem, Depth, Stk);
                             false -> case ((cnt < 0) orelse (cnt > 65536)) of
                                 true -> resp_scan_done();
-                                false -> Rem1_2 = al_wrap((al_wrap((Rem - 1)) + cnt)),
-                                case ((Rem1_2 =< 0) orelse (Rem1_2 > 16842768)) of
-                                    true -> resp_scan_done();
-                                    false -> make_respscan(0, Rem1_2, 0, nil, 0, nil)
-                                end
+                                false -> resp_scan_open_agg(Rem, Depth, Stk, cnt)
                             end
                         end;
                         _ -> nil
@@ -1135,39 +1256,65 @@ resp_scan_line_range(S, Lo, Hi, Rem) ->
                             _ -> resp_scan_done();
                             _ -> case ((cnt < 0) orelse (cnt > 65536)) of
                                 true -> resp_scan_done();
-                                false ->
-                                    Rem1_3 = al_wrap((case (Prefix =:= 37) of
-    true -> al_wrap((Rem - 1));
-    false -> Rem
-end + al_wrap((cnt bsl 1)))),
-                                    case ((Rem1_3 =< 0) orelse (Rem1_3 > 16842768)) of
-                                        true -> resp_scan_done();
-                                        false -> make_respscan(0, Rem1_3, 0, nil, 0, nil)
-                                    end
+                                false -> case ((Prefix =:= 37) andalso (cnt =:= 0)) of
+                                    true -> resp_scan_finish_item(Rem, Depth, Stk);
+                                    false -> resp_scan_open_agg(
+                                        Rem,
+                                        Depth,
+                                        Stk,
+                                        case (Prefix =:= 37) of
+                                            true -> al_wrap((cnt bsl 1));
+                                            false -> al_wrap((al_wrap((cnt bsl 1)) + 1))
+                                        end
+                                    )
+                                end
                             end;
                             _ -> nil
                         end;
-                        false -> case ((Prefix =:= 43) orelse
-                            (Prefix =:= 45) orelse
-                            (Prefix =:= 58) orelse
-                            (Prefix =:= 95) orelse
-                            (Prefix =:= 35) orelse
-                            (Prefix =:= 44) orelse
-                            (Prefix =:= 40)) of
-                            true -> Rem1_4 = al_wrap((Rem - 1)),
-                            case (Rem1_4 =< 0) of
-                                true -> resp_scan_done();
-                                false -> make_respscan(0, Rem1_4, 0, nil, 0, nil)
-                            end;
-                            false -> resp_scan_done()
+                        false -> case ((Prefix =:= 43) orelse (Prefix =:= 45)) of
+                            true -> resp_scan_finish_item(Rem, Depth, Stk);
+                            false -> case (Prefix =:= 58) of
+                                true -> case parse_strict_int_range(S, Lstart, Hi) of
+                                    _ -> resp_scan_done();
+                                    _ -> resp_scan_finish_item(Rem, Depth, Stk);
+                                    _ -> nil
+                                end;
+                                false -> case (Prefix =:= 95) of
+                                    true -> case (Hi =:= Lstart) of
+                                        true -> resp_scan_finish_item(Rem, Depth, Stk);
+                                        false -> resp_scan_done()
+                                    end;
+                                    false -> case (Prefix =:= 35) of
+                                        true -> case ((al_wrap((Hi - Lstart)) =:= 1) andalso
+                                            ((al_at(S, Lstart) =:= 116) orelse (al_at(S, Lstart) =:= 102))) of
+                                            true -> resp_scan_finish_item(Rem, Depth, Stk);
+                                            false -> resp_scan_done()
+                                        end;
+                                        false -> case (Prefix =:= 44) of
+                                            true -> case al_truthy(valid_resp_double_range(S, Lstart, Hi)) of
+                                                true -> resp_scan_finish_item(Rem, Depth, Stk);
+                                                false -> resp_scan_done()
+                                            end;
+                                            false -> case (Prefix =:= 40) of
+                                                true -> case al_truthy(valid_bignum_range(S, Lstart, Hi)) of
+                                                    true -> resp_scan_finish_item(Rem, Depth, Stk);
+                                                    false -> resp_scan_done()
+                                                end;
+                                                false -> resp_scan_done()
+                                            end
+                                        end
+                                    end
+                                end
+                            end
                         end
                     end
                 end
             end
     end.
 
-%% Incrementally scan newly arrived chunk[pos..n) in O(|chunk|), skipping bulk payloads in O(1).
-% local
+%% Incrementally scan newly arrived chunk[pos..n) in O(|chunk|), skipping bulk payloads in O(1)
+%% while failing fast on >64 KiB header lines, bare CR/LF, corrupt bulk trailers, malformed leaves,
+%% verbatim errors, and depth > 64.
 % -spec resp_scan_chunk(respscan(), string(), integer(), integer()) -> respscan().
 resp_scan_chunk(Sc, Chunk, Pos, N) ->
     case ((not (respscan_status(Sc) =:= 0)) orelse (Pos >= N)) of
@@ -1175,34 +1322,73 @@ resp_scan_chunk(Sc, Chunk, Pos, N) ->
         false -> case (respscan_skip(Sc) > 0) of
             true -> Avail = al_wrap((N - Pos)),
             Sk = respscan_skip(Sc),
-            case (Avail < Sk) of
-                true -> respscan_with_skip(Sc, al_wrap((Sk - Avail)));
-                false ->
-                    Rem1 = al_wrap((respscan_rem(Sc) - 1)),
-                    case (Rem1 =< 0) of
-                        true -> resp_scan_done();
-                        false -> resp_scan_chunk(make_respscan(0, Rem1, 0, nil, 0, nil), Chunk, al_wrap((Pos + Sk)), N)
+            case (Sk > 2) of
+                true -> BodyRem = al_wrap((Sk - 2)),
+                K = case (Avail < BodyRem) of
+                    true -> Avail;
+                    false -> BodyRem
+                end,
+                Vp = respscan_verb_pos(Sc),
+                Sc1 = respscan_with_skip(Sc, al_wrap((Sk - K))),
+                Sc2 = case (Vp =< 0) of
+                    true -> Sc1;
+                    false -> case (K < Vp) of
+                        true -> respscan_with_verb_pos(Sc1, al_wrap((Vp - K)));
+                        false -> case (al_at(Chunk, al_wrap((Pos + al_wrap((Vp - 1))))) =:= 58) of
+                            true -> respscan_with_verb_pos(Sc1, 0);
+                            false -> respscan_with_verb_pos(Sc1, -1)
+                        end
                     end
+                end,
+                resp_scan_chunk(Sc2, Chunk, al_wrap((Pos + K)), N);
+                false -> case (Sk =:= 2) of
+                    true -> case (al_at(Chunk, Pos) =:= 13) of
+                        true -> resp_scan_chunk(respscan_with_skip(Sc, 1), Chunk, al_wrap((Pos + 1)), N);
+                        false -> resp_scan_done()
+                    end;
+                    false -> case ((al_at(Chunk, Pos) =:= 10) andalso (respscan_verb_pos(Sc) >= 0)) of
+                        true ->
+                            resp_scan_chunk(
+                                resp_scan_finish_item(respscan_rem(Sc), respscan_depth(Sc), respscan_stack(Sc)),
+                                Chunk,
+                                al_wrap((Pos + 1)),
+                                N
+                            );
+                        false -> resp_scan_done()
+                    end
+                end
             end;
-            false -> case (al_truthy(respscan_prev_cr(Sc)) andalso (al_at(Chunk, Pos) =:= 10)) of
-                true -> Raw = join_chunks(respscan_line_chunks(Sc)),
-                Rlen = al_len(Raw),
-                Sc1 = resp_scan_line_range(
-                    Raw,
-                    0,
-                    case (Rlen > 0) of
-                        true -> al_wrap((Rlen - 1));
-                        false -> 0
-                    end,
-                    respscan_rem(Sc)
-                ),
-                resp_scan_chunk(Sc1, Chunk, al_wrap((Pos + 1)), N);
+            false -> case al_truthy(respscan_prev_cr(Sc)) of
+                true -> case (al_at(Chunk, Pos) =:= 10) of
+                    true ->
+                        Raw = join_chunks(respscan_line_chunks(Sc)),
+                        Rlen = al_len(Raw),
+                        Sc1_1 = resp_scan_line_range(
+                            Raw,
+                            0,
+                            case (Rlen > 0) of
+                                true -> al_wrap((Rlen - 1));
+                                false -> 0
+                            end,
+                            respscan_rem(Sc),
+                            respscan_depth(Sc),
+                            respscan_stack(Sc)
+                        ),
+                        resp_scan_chunk(Sc1_1, Chunk, al_wrap((Pos + 1)), N);
+                    false -> resp_scan_done()
+                end;
                 false -> Lf = bytes_find_byte(Chunk, Pos, 10),
                 Lcs = respscan_line_chunks(Sc),
                 Llen = respscan_line_len(Sc),
                 case (Lf < 0) of
                     true -> Nl = al_wrap((Llen + al_wrap((N - Pos)))),
-                    case (Nl > 65538) of
+                    Cr = bytes_find_byte(Chunk, Pos, 13),
+                    MaxNl = case (Cr =:= al_wrap((N - 1))) of
+                        true -> 65538;
+                        false -> 65537
+                    end,
+                    case ((Nl > MaxNl) orelse
+                        ((Cr >= 0) andalso ((Cr < al_wrap((N - 1))) orelse ((Llen =:= 0) andalso (Cr =:= Pos))))) of
                         true -> resp_scan_done();
                         false ->
                             Seg = case (Pos =:= 0) of
@@ -1212,38 +1398,41 @@ resp_scan_chunk(Sc, Chunk, Pos, N) ->
                             make_respscan(
                                 0,
                                 respscan_rem(Sc),
+                                respscan_depth(Sc),
+                                respscan_stack(Sc),
                                 0,
                                 al_cons(Seg, Lcs),
                                 Nl,
-                                (al_at(Chunk, al_wrap((N - 1))) =:= 13)
+                                (Cr =:= al_wrap((N - 1))),
+                                0
                             )
                     end;
-                    false -> case ((Lf > Pos) andalso (al_at(Chunk, al_wrap((Lf - 1))) =:= 13)) of
-                        true -> Sc1_1 = case (Lcs =:= nil orelse Lcs =:= []) of
-                            true -> resp_scan_line_range(Chunk, Pos, al_wrap((Lf - 1)), respscan_rem(Sc));
+                    false -> case ((Lf > Pos) andalso
+                        (bytes_find_byte_in(Chunk, Pos, Lf, 13) =:= al_wrap((Lf - 1))) andalso
+                        (al_wrap((Llen + al_wrap((al_wrap((Lf - 1)) - Pos)))) =< 65537)) of
+                        true -> Sc1_2 = case (Lcs =:= nil orelse Lcs =:= []) of
+                            true ->
+                                resp_scan_line_range(
+                                    Chunk,
+                                    Pos,
+                                    al_wrap((Lf - 1)),
+                                    respscan_rem(Sc),
+                                    respscan_depth(Sc),
+                                    respscan_stack(Sc)
+                                );
                             false ->
                                 Line = join_chunks(al_cons(al_sub(Chunk, Pos, al_wrap((Lf - 1))), Lcs)),
-                                resp_scan_line_range(Line, 0, al_len(Line), respscan_rem(Sc))
-                        end,
-                        resp_scan_chunk(Sc1_1, Chunk, al_wrap((Lf + 1)), N);
-                        false -> Nl_1 = al_wrap((Llen + al_wrap((al_wrap((Lf + 1)) - Pos)))),
-                        case (Nl_1 > 65538) of
-                            true -> resp_scan_done();
-                            false ->
-                                resp_scan_chunk(
-                                    make_respscan(
-                                        0,
-                                        respscan_rem(Sc),
-                                        0,
-                                        al_cons(al_sub(Chunk, Pos, al_wrap((Lf + 1))), Lcs),
-                                        Nl_1,
-                                        nil
-                                    ),
-                                    Chunk,
-                                    al_wrap((Lf + 1)),
-                                    N
+                                resp_scan_line_range(
+                                    Line,
+                                    0,
+                                    al_len(Line),
+                                    respscan_rem(Sc),
+                                    respscan_depth(Sc),
+                                    respscan_stack(Sc)
                                 )
-                        end
+                        end,
+                        resp_scan_chunk(Sc1_2, Chunk, al_wrap((Lf + 1)), N);
+                        false -> resp_scan_done()
                     end
                 end
             end
@@ -1320,7 +1509,7 @@ resp_fill(Fd, Chunks, Total, Sc, Deadline, Blocking) ->
                         case (Total >= 16842768) of
                             true -> err("limit: RESP frame buffer exceeded 16 MiB");
                             false ->
-                                Sc2 = resp_scan_chunk(make_respscan(0, 1, 0, nil, 0, nil), Joined, 0, Total),
+                                Sc2 = resp_scan_chunk(resp_scan_init(), Joined, 0, Total),
                                 resp_fill_read(Fd, [Joined], Total, Sc2, Deadline, true)
                         end;
                     false -> err(e)
@@ -1347,7 +1536,7 @@ read_one_resp(Fd, Cur, Deadline) ->
                     false -> al_sub(Buf, Pos, al_len(Buf))
                 end,
                 Rlen = al_len(Rest),
-                Sc0 = resp_scan_chunk(make_respscan(0, 1, 0, nil, 0, nil), Rest, 0, Rlen),
+                Sc0 = resp_scan_chunk(resp_scan_init(), Rest, 0, Rlen),
                 resp_fill(
                     Fd,
                     case (Rlen =:= 0) of
@@ -1807,12 +1996,22 @@ poollease_with_ref(Rec, Val) -> Rec#poollease{ref = Val}.
 poollease_conn(#poollease{conn = Val}) -> Val.
 poollease_with_conn(Rec, Val) -> Rec#poollease{conn = Val}.
 
-make_poolst(Idle, Waiters, Leases, Open, Pending, Mons, Stopping) -> #poolst{idle = Idle, waiters = Waiters, leases = Leases, open = Open, pending = Pending, mons = Mons, stopping = Stopping}.
+make_poolst(Idle, Waiters, WaitersOut, Wseq, Wdead, Wlive, WbyPid, Leases, Open, Pending, Mons, Stopping) -> #poolst{idle = Idle, waiters = Waiters, waiters_out = WaitersOut, wseq = Wseq, wdead = Wdead, wlive = Wlive, wby_pid = WbyPid, leases = Leases, open = Open, pending = Pending, mons = Mons, stopping = Stopping}.
 poolst_p(X) -> is_record(X, poolst).
 poolst_idle(#poolst{idle = Val}) -> Val.
 poolst_with_idle(Rec, Val) -> Rec#poolst{idle = Val}.
 poolst_waiters(#poolst{waiters = Val}) -> Val.
 poolst_with_waiters(Rec, Val) -> Rec#poolst{waiters = Val}.
+poolst_waiters_out(#poolst{waiters_out = Val}) -> Val.
+poolst_with_waiters_out(Rec, Val) -> Rec#poolst{waiters_out = Val}.
+poolst_wseq(#poolst{wseq = Val}) -> Val.
+poolst_with_wseq(Rec, Val) -> Rec#poolst{wseq = Val}.
+poolst_wdead(#poolst{wdead = Val}) -> Val.
+poolst_with_wdead(Rec, Val) -> Rec#poolst{wdead = Val}.
+poolst_wlive(#poolst{wlive = Val}) -> Val.
+poolst_with_wlive(Rec, Val) -> Rec#poolst{wlive = Val}.
+poolst_wby_pid(#poolst{wby_pid = Val}) -> Val.
+poolst_with_wby_pid(Rec, Val) -> Rec#poolst{wby_pid = Val}.
 poolst_leases(#poolst{leases = Val}) -> Val.
 poolst_with_leases(Rec, Val) -> Rec#poolst{leases = Val}.
 poolst_open(#poolst{open = Val}) -> Val.
@@ -1866,30 +2065,6 @@ open_pool_conns(Host, Port, TimeoutMs, Rem, Acc) ->
 same_conn_p(A, B) ->
     (redisconn_actor(A) =:= redisconn_actor(B)).
 
-%% Return t iff pid p appears in xs.
-% local
-% -spec pid_member_p(list(pid()), pid()) -> boolean().
-pid_member_p(Xs, P) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> nil;
-        false -> case (al_car(Xs) =:= P) of
-            true -> true;
-            false -> pid_member_p(al_cdr(Xs), P)
-        end
-    end.
-
-%% Remove every occurrence of pid p from xs.
-% local
-% -spec pid_remove(list(pid()), pid(), list(pid())) -> list(pid()).
-pid_remove(Xs, P, Acc) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> lists:reverse(Acc);
-        false -> case (al_car(Xs) =:= P) of
-            true -> pid_remove(al_cdr(Xs), P, Acc);
-            false -> pid_remove(al_cdr(Xs), P, al_cons(al_car(Xs), Acc))
-        end
-    end.
-
 %% Find the lease holding conn, or nil when conn is not currently leased (stale or duplicate return).
 % local
 % -spec find_lease_conn(list(poollease()), redisconn()) -> poollease() | nil.
@@ -1926,40 +2101,142 @@ find_lease_ref(Ls, Holder, Ref) ->
         end
     end.
 
-%% Return t iff a waiter (reply, ref) is queued.
+%% Record waiter seq under wby-pid[reply][ref] in O(1).
 % local
-% -spec waiter_member_p(list(poolwaiter()), pid(), integer()) -> boolean().
-waiter_member_p(Ws, Reply, Ref) ->
-    case (Ws =:= nil orelse Ws =:= []) of
-        true -> nil;
-        false -> case ((poolwaiter_ref(al_car(Ws)) =:= Ref) andalso (poolwaiter_reply(al_car(Ws)) =:= Reply)) of
-            true -> true;
-            false -> waiter_member_p(al_cdr(Ws), Reply, Ref)
+% -spec wby_pid_add(#{pid() => #{integer() => #{integer() => boolean()}}}, pid(), integer(), integer()) -> #{pid() => #{integer() => #{integer() => boolean()}}}.
+wby_pid_add(Wbyp, Reply, Ref, Seq) ->
+    Rmap = al_map_get_or(Wbyp, Reply, #{}),
+    Smap = al_map_get_or(Rmap, Ref, #{}),
+    al_put(Wbyp, Reply, al_put(Rmap, Ref, al_put(Smap, Seq, true))).
+
+%% Remove a single served waiter seq from wby-pid[reply][ref] in O(1), pruning empty inner maps.
+% local
+% -spec wby_pid_del_seq(#{pid() => #{integer() => #{integer() => boolean()}}}, pid(), integer(), integer()) -> #{pid() => #{integer() => #{integer() => boolean()}}}.
+wby_pid_del_seq(Wbyp, Reply, Ref, Seq) ->
+    case (not maps:is_key(Reply, Wbyp)) of
+        true -> Wbyp;
+        false ->
+            Rmap = maps:get(Reply, Wbyp, nil),
+            case (not maps:is_key(Ref, Rmap)) of
+                true -> Wbyp;
+                false ->
+                    Smap1 = maps:remove(Seq, maps:get(Ref, Rmap, nil)),
+                    Rmap1 = case (al_len(Smap1) =:= 0) of
+                        true -> maps:remove(Ref, Rmap);
+                        false -> al_put(Rmap, Ref, Smap1)
+                    end,
+                    case (al_len(Rmap1) =:= 0) of
+                        true -> maps:remove(Reply, Wbyp);
+                        false -> al_put(Wbyp, Reply, Rmap1)
+                    end
+            end
+    end.
+
+%% Delete every seq in seqs from wlive, returning (values wlive1 removed-count).
+% local
+% -spec wlive_del_seqs(list(integer()), #{integer() => poolwaiter()}, integer()) -> {#{integer() => poolwaiter()}, integer()}.
+wlive_del_seqs(Seqs, Wlive, Removed) ->
+    case (Seqs =:= nil orelse Seqs =:= []) of
+        true -> {values, Wlive, Removed};
+        false ->
+            S = al_car(Seqs),
+            case maps:is_key(S, Wlive) of
+                true -> wlive_del_seqs(al_cdr(Seqs), maps:remove(S, Wlive), al_wrap((Removed + 1)));
+                false -> wlive_del_seqs(al_cdr(Seqs), Wlive, Removed)
+            end
+    end.
+
+%% Delete every waiter seq owned by one caller (across all its refs in rmap) from wlive.
+% local
+% -spec wlive_del_rmap(list(integer()), #{integer() => #{integer() => boolean()}}, #{integer() => poolwaiter()}, integer()) -> {#{integer() => poolwaiter()}, integer()}.
+wlive_del_rmap(Refs, Rmap, Wlive, Removed) ->
+    case (Refs =:= nil orelse Refs =:= []) of
+        true -> {values, Wlive, Removed};
+        false ->
+            Smap = maps:get(al_car(Refs), Rmap, nil),
+            {values, Wlive1, Rem1} = wlive_del_seqs(maps:keys(Smap), Wlive, Removed),
+            wlive_del_rmap(al_cdr(Refs), Rmap, Wlive1, Rem1)
+    end.
+
+%% Keep only seqs still present in wlive, preserving original list order.
+% local
+% -spec filter_live_seqs(list(integer()), #{integer() => poolwaiter()}, list(integer())) -> list(integer()).
+filter_live_seqs(Xs, Wlive, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case maps:is_key(al_car(Xs), Wlive) of
+            true -> filter_live_seqs(al_cdr(Xs), Wlive, al_cons(al_car(Xs), Acc));
+            false -> filter_live_seqs(al_cdr(Xs), Wlive, Acc)
         end
     end.
 
-%% Remove the queued waiter (reply, ref), preserving queue order.
+%% Compact tombstoned seqs from waiters/waiters-out when empty (O(1)) or wdead > live + 64 (amortized O(1)).
 % local
-% -spec waiter_remove(list(poolwaiter()), pid(), integer(), list(poolwaiter())) -> list(poolwaiter()).
-waiter_remove(Ws, Reply, Ref, Acc) ->
-    case (Ws =:= nil orelse Ws =:= []) of
-        true -> lists:reverse(Acc);
-        false -> case ((poolwaiter_ref(al_car(Ws)) =:= Ref) andalso (poolwaiter_reply(al_car(Ws)) =:= Reply)) of
-            true -> waiter_remove(al_cdr(Ws), Reply, Ref, Acc);
-            false -> waiter_remove(al_cdr(Ws), Reply, Ref, al_cons(al_car(Ws), Acc))
+% -spec pool_maybe_compact(list(integer()), list(integer()), #{integer() => poolwaiter()}, integer()) -> {list(integer()), list(integer()), integer()}.
+pool_maybe_compact(Wb, Wf, Wlive, Wdead) ->
+    Live = al_len(Wlive),
+    case (Live =:= 0) of
+        true -> {values, nil, nil, 0};
+        false -> case (Wdead > al_wrap((Live + 64))) of
+            true -> {values, filter_live_seqs(Wb, Wlive, nil), filter_live_seqs(Wf, Wlive, nil), 0};
+            false -> {values, Wb, Wf, Wdead}
         end
     end.
 
-%% Remove every queued waiter belonging to caller p (used when p exits).
+%% Pop the oldest live waiter from (wb, wf), skipping tombstones in amortized O(1) FIFO order.
 % local
-% -spec waiters_without(list(poolwaiter()), pid(), list(poolwaiter())) -> list(poolwaiter()).
-waiters_without(Ws, P, Acc) ->
-    case (Ws =:= nil orelse Ws =:= []) of
-        true -> lists:reverse(Acc);
-        false -> case (poolwaiter_reply(al_car(Ws)) =:= P) of
-            true -> waiters_without(al_cdr(Ws), P, Acc);
-            false -> waiters_without(al_cdr(Ws), P, al_cons(al_car(Ws), Acc))
+% -spec pool_pop_live(list(integer()), list(integer()), #{integer() => poolwaiter()}, integer()) -> {{integer(), poolwaiter()} | nil, list(integer()), list(integer()), integer()}.
+pool_pop_live(Wb, Wf, Wlive, Wdead) ->
+    case (not (Wf =:= nil orelse Wf =:= [])) of
+        true -> S = al_car(Wf),
+        Wf1 = al_cdr(Wf),
+        case maps:is_key(S, Wlive) of
+            true -> {values, al_cons(S, maps:get(S, Wlive, nil)), Wb, Wf1, Wdead};
+            false ->
+                pool_pop_live(
+                    Wb,
+                    Wf1,
+                    Wlive,
+                    case (Wdead > 0) of
+                        true -> al_wrap((Wdead - 1));
+                        false -> 0
+                    end
+                )
+        end;
+        false -> case (not (Wb =:= nil orelse Wb =:= [])) of
+            true -> pool_pop_live(nil, lists:reverse(Wb), Wlive, Wdead);
+            false -> {values, nil, nil, nil, 0}
         end
+    end.
+
+%% Monitor caller p once if not yet monitored and add delta (0=immediate lease, 1=queued waiter) to mons[p].
+% local
+% !caps: !actors
+% -spec mons_monitor_add(#{pid() => integer()}, pid(), integer()) -> #{pid() => integer()}.
+mons_monitor_add(Ms, P, Delta) ->
+    case maps:is_key(P, Ms) of
+        true ->
+            case (Delta =:= 0) of
+                true -> Ms;
+                false -> al_put(Ms, P, al_wrap((al_map_get_or(Ms, P, 0) + Delta)))
+            end;
+        false ->
+            erlang:monitor(process, P),
+            al_put(Ms, P, Delta)
+    end.
+
+%% Decrement caller p's queued-waiter count in mons by n (clamped >= 0, keeping monitor key until DOWN).
+% local
+% -spec mons_dec(#{pid() => integer()}, pid(), integer()) -> #{pid() => integer()}.
+mons_dec(Ms, P, N) ->
+    C = al_map_get_or(Ms, P, 0),
+    case (C =< 0) of
+        true -> Ms;
+        false ->
+            al_put(Ms, P, case (C > N) of
+    true -> al_wrap((C - N));
+    false -> 0
+end)
     end.
 
 %% Split leases into those held by p (shut down, returning the count) and the rest.
@@ -1976,32 +2253,35 @@ reap_holder(Ls, P, Keep, N) ->
         end
     end.
 
-%% Notify all queued checkout waiters (oldest first) of failure why.
+%% Notify all live queued checkout waiters in seqs (oldest first) of failure why and zero their mons counts.
 % local
 % !caps: !actors
-% -spec fail_waiters(list(poolwaiter()), string()) -> boolean().
-fail_waiters(Ws, Why) ->
-    case (Ws =:= nil orelse Ws =:= []) of
-        true -> true;
+% -spec fail_waiters(list(integer()), #{integer() => poolwaiter()}, string(), #{pid() => integer()}) -> #{pid() => integer()}.
+fail_waiters(Seqs, Wlive, Why, Ms) ->
+    case (Seqs =:= nil orelse Seqs =:= []) of
+        true -> Ms;
         false ->
-            W = al_car(Ws),
-            (poolwaiter_reply(W) ! {rpoolconnreply, poolwaiter_ref(W), err(Why)}),
-            fail_waiters(al_cdr(Ws), Why)
+            S = al_car(Seqs),
+            case (not maps:is_key(S, Wlive)) of
+                true -> fail_waiters(al_cdr(Seqs), Wlive, Why, Ms);
+                false ->
+                    W = maps:get(S, Wlive, nil),
+                    Reply = poolwaiter_reply(W),
+                    (Reply ! {rpoolconnreply, poolwaiter_ref(W), err(Why)}),
+                    fail_waiters(
+                        al_cdr(Seqs),
+                        Wlive,
+                        Why,
+                        case (al_map_get_or(Ms, Reply, 0) > 0) of
+                            true -> al_put(Ms, Reply, 0);
+                            false -> Ms
+                        end
+                    )
+            end
     end.
 
-%% Lease conn to waiter w and record the lease.
-% local
-% !caps: !actors
-% -spec pool_grant(poolst(), poolwaiter(), redisconn()) -> poolst().
-pool_grant(St, W, Conn) ->
-    (poolwaiter_reply(W) ! {rpoolconnreply, poolwaiter_ref(W), ok(Conn)}),
-    poolst_with_leases(
-        St,
-        al_cons(make_poollease(poolwaiter_reply(W), poolwaiter_ref(W), Conn), poolst_leases(St))
-    ).
-
 %% Return a healthy unleased conn to service: shut it down while stopping, hand it to the oldest
-%% waiter, or park it idle.
+%% live waiter in amortized O(1) FIFO order, or park it idle.
 % local
 % !caps: !actors
 % -spec pool_release(poolst(), redisconn()) -> poolst().
@@ -2009,10 +2289,49 @@ pool_release(St, Conn) ->
     case al_truthy(poolst_stopping(St)) of
         true -> shutdown_conn(Conn),
         poolst_with_open(St, al_wrap((poolst_open(St) - 1)));
-        false -> case (not al_null(poolst_waiters(St))) of
-            true -> Rev = lists:reverse(poolst_waiters(St)),
-            pool_grant(poolst_with_waiters(St, lists:reverse(al_cdr(Rev))), al_car(Rev), Conn);
-            false -> poolst_with_idle(St, al_cons(Conn, poolst_idle(St)))
+        false -> case (al_len(poolst_wlive(St)) =< 0) of
+            true -> poolst_with_idle(St, al_cons(Conn, poolst_idle(St)));
+            false -> {values, Hit, Wb1, Wf1, Wd1} = pool_pop_live(poolst_waiters(St), poolst_waiters_out(St), poolst_wlive(St), poolst_wdead(St)),
+            case (Hit =:= nil orelse Hit =:= []) of
+                true ->
+                    make_poolst(
+                        al_cons(Conn, poolst_idle(St)),
+                        nil,
+                        nil,
+                        poolst_wseq(St),
+                        0,
+                        poolst_wlive(St),
+                        poolst_wby_pid(St),
+                        poolst_leases(St),
+                        poolst_open(St),
+                        poolst_pending(St),
+                        poolst_mons(St),
+                        poolst_stopping(St)
+                    );
+                false ->
+                    Seq = al_car(Hit),
+                    W = al_cdr(Hit),
+                    Reply = poolwaiter_reply(W),
+                    Ref = poolwaiter_ref(W),
+                    Wlive1 = maps:remove(Seq, poolst_wlive(St)),
+                    Wby1 = wby_pid_del_seq(poolst_wby_pid(St), Reply, Ref, Seq),
+                    (Reply ! {rpoolconnreply, Ref, ok(Conn)}),
+                    {values, Wb2, Wf2, Wd2} = pool_maybe_compact(Wb1, Wf1, Wlive1, Wd1),
+                    make_poolst(
+                        poolst_idle(St),
+                        Wb2,
+                        Wf2,
+                        poolst_wseq(St),
+                        Wd2,
+                        Wlive1,
+                        Wby1,
+                        al_cons(make_poollease(Reply, Ref, Conn), poolst_leases(St)),
+                        poolst_open(St),
+                        poolst_pending(St),
+                        mons_dec(poolst_mons(St), Reply, 1),
+                        poolst_stopping(St)
+                    )
+            end
         end
     end.
 
@@ -2023,7 +2342,7 @@ pool_release(St, Conn) ->
 % -spec pool_ensure_connects(poolcfg(), poolst(), pid()) -> poolst().
 pool_ensure_connects(Cfg, St, Pself) ->
     case ((not al_truthy(poolst_stopping(St))) andalso
-        (poolst_pending(St) < al_len(poolst_waiters(St))) andalso
+        (poolst_pending(St) < al_len(poolst_wlive(St))) andalso
         (poolst_open(St) < poolcfg_size(Cfg))) of
         true ->
             Host = poolcfg_host(Cfg),
@@ -2041,18 +2360,6 @@ pool_ensure_connects(Cfg, St, Pself) ->
         false -> St
     end.
 
-%% Monitor caller p once so its leases and queued waiters are reclaimed if it exits.
-% local
-% !caps: !actors
-% -spec pool_monitor(poolst(), pid()) -> poolst().
-pool_monitor(St, P) ->
-    case al_truthy(pid_member_p(poolst_mons(St), P)) of
-        true -> St;
-        false ->
-            erlang:monitor(process, P),
-            poolst_with_mons(St, al_cons(P, poolst_mons(St)))
-    end.
-
 %% Snapshot pool accounting for redis-pool-stats.
 % local
 % -spec pool_stats_of(poolst()) -> redispoolstats().
@@ -2061,27 +2368,60 @@ pool_stats_of(St) ->
         al_len(poolst_idle(St)),
         al_len(poolst_leases(St)),
         poolst_open(St),
-        al_len(poolst_waiters(St)),
+        al_len(poolst_wlive(St)),
         poolst_pending(St),
         poolst_stopping(St)
     ).
 
-%% Handle a checkout: refuse while stopping, lease an idle conn, or queue and connect lazily.
+%% Handle a checkout: refuse while stopping, lease an idle conn, or queue and connect lazily in O(1).
 % local
 % !caps: (!io !actors)
 % -spec pool_on_checkout(poolcfg(), poolst(), pid(), pid(), integer()) -> poolst().
 pool_on_checkout(Cfg, St, Pself, Reply, Ref) ->
     case al_truthy(poolst_stopping(St)) of
-        true ->
-            (Reply ! {rpoolconnreply, Ref, err("pool: stopped")}),
-            St;
-        false ->
-            St1 = pool_monitor(St, Reply),
-            W = make_poolwaiter(Reply, Ref),
-            case (not al_null(poolst_idle(St1))) of
-                true -> pool_grant(poolst_with_idle(St1, al_cdr(poolst_idle(St1))), W, al_car(poolst_idle(St1)));
-                false -> pool_ensure_connects(Cfg, poolst_with_waiters(St1, al_cons(W, poolst_waiters(St1))), Pself)
-            end
+        true -> (Reply ! {rpoolconnreply, Ref, err("pool: stopped")}),
+        St;
+        false -> case (not al_null(poolst_idle(St))) of
+            true -> Ms1 = mons_monitor_add(poolst_mons(St), Reply, 0),
+            Conn = al_car(poolst_idle(St)),
+            (Reply ! {rpoolconnreply, Ref, ok(Conn)}),
+            make_poolst(
+                al_cdr(poolst_idle(St)),
+                poolst_waiters(St),
+                poolst_waiters_out(St),
+                poolst_wseq(St),
+                poolst_wdead(St),
+                poolst_wlive(St),
+                poolst_wby_pid(St),
+                al_cons(make_poollease(Reply, Ref, Conn), poolst_leases(St)),
+                poolst_open(St),
+                poolst_pending(St),
+                Ms1,
+                poolst_stopping(St)
+            );
+            false -> Seq = poolst_wseq(St),
+            Wlive1 = al_put(poolst_wlive(St), Seq, make_poolwaiter(Reply, Ref)),
+            Wby1 = wby_pid_add(poolst_wby_pid(St), Reply, Ref, Seq),
+            Ms1_1 = mons_monitor_add(poolst_mons(St), Reply, 1),
+            pool_ensure_connects(
+                Cfg,
+                make_poolst(
+                    nil,
+                    al_cons(Seq, poolst_waiters(St)),
+                    poolst_waiters_out(St),
+                    al_wrap((Seq + 1)),
+                    poolst_wdead(St),
+                    Wlive1,
+                    Wby1,
+                    poolst_leases(St),
+                    poolst_open(St),
+                    poolst_pending(St),
+                    Ms1_1,
+                    poolst_stopping(St)
+                ),
+                Pself
+            )
+        end
     end.
 
 %% Handle a background connect result; on failure with nothing left to serve waiters, fail them.
@@ -2095,47 +2435,139 @@ pool_on_connected(Cfg, St, Pself, Res) ->
         _ -> St2 = poolst_with_open(St1, al_wrap((poolst_open(St1) - 1))),
         case (al_null(poolst_leases(St2)) andalso (poolst_pending(St2) =:= 0)) of
             true ->
-                fail_waiters(lists:reverse(poolst_waiters(St2)), ("pool: reconnect failed: " ++ e)),
-                poolst_with_waiters(St2, nil);
+                Why = ("pool: reconnect failed: " ++ e),
+                Wl = poolst_wlive(St2),
+                Ms1 = fail_waiters(poolst_waiters_out(St2), Wl, Why, poolst_mons(St2)),
+                Ms2 = fail_waiters(lists:reverse(poolst_waiters(St2)), Wl, Why, Ms1),
+                make_poolst(
+                    poolst_idle(St2),
+                    nil,
+                    nil,
+                    poolst_wseq(St2),
+                    0,
+                    #{},
+                    #{},
+                    poolst_leases(St2),
+                    poolst_open(St2),
+                    poolst_pending(St2),
+                    Ms2,
+                    poolst_stopping(St2)
+                );
             false -> St2
         end;
         _ -> nil
     end.
 
-%% Handle a caller exit notice: drop its waiters, shut down its leased conns, and refill capacity.
+%% Handle a caller exit notice: skip waiter maps in O(1) when caller has no queued waiters,
+%% lazily remove only p's queued waiters in O(waiters(p)) when wq > 0, shut down its leased
+%% conns, delete its monitor entry, and refill capacity.
 % local
 % !caps: (!io !actors)
 % -spec pool_on_down(poolcfg(), poolst(), pid(), pid()) -> poolst().
 pool_on_down(Cfg, St, Pself, P) ->
     Reaped = reap_holder(poolst_leases(St), P, nil, 0),
-    St1 = make_poolst(
-        poolst_idle(St),
-        waiters_without(poolst_waiters(St), P, nil),
-        al_car(Reaped),
-        al_wrap((poolst_open(St) - al_cdr(Reaped))),
-        poolst_pending(St),
-        pid_remove(poolst_mons(St), P, nil),
-        poolst_stopping(St)
-    ),
+    Wq = al_map_get_or(poolst_mons(St), P, 0),
+    Mons1 = maps:remove(P, poolst_mons(St)),
+    St1 = case ((Wq =:= 0) orelse (not maps:is_key(P, poolst_wby_pid(St)))) of
+        true ->
+            make_poolst(
+                poolst_idle(St),
+                poolst_waiters(St),
+                poolst_waiters_out(St),
+                poolst_wseq(St),
+                poolst_wdead(St),
+                poolst_wlive(St),
+                poolst_wby_pid(St),
+                al_car(Reaped),
+                al_wrap((poolst_open(St) - al_cdr(Reaped))),
+                poolst_pending(St),
+                Mons1,
+                poolst_stopping(St)
+            );
+        false ->
+            Rmap = maps:get(P, poolst_wby_pid(St), nil),
+            {values, Wlive1, Removed} = wlive_del_rmap(maps:keys(Rmap), Rmap, poolst_wlive(St), 0),
+            {values, Wb1, Wf1, Wd1} = pool_maybe_compact(
+                poolst_waiters(St),
+                poolst_waiters_out(St),
+                Wlive1,
+                al_wrap((poolst_wdead(St) + Removed))
+            ),
+            make_poolst(
+                poolst_idle(St),
+                Wb1,
+                Wf1,
+                poolst_wseq(St),
+                Wd1,
+                Wlive1,
+                maps:remove(P, poolst_wby_pid(St)),
+                al_car(Reaped),
+                al_wrap((poolst_open(St) - al_cdr(Reaped))),
+                poolst_pending(St),
+                Mons1,
+                poolst_stopping(St)
+            )
+    end,
     pool_ensure_connects(Cfg, St1, Pself).
 
-%% Handle a checkout cancel: dequeue the waiter, or reclaim a lease granted just before the cancel.
+%% Reclaim a lease granted to (reply, ref) just before a cancel arrived, if still active.
+% local
+% !caps: !actors
+% -spec pool_cancel_lease(poolst(), pid(), integer()) -> poolst().
+pool_cancel_lease(St, Reply, Ref) ->
+    L = find_lease_ref(poolst_leases(St), Reply, Ref),
+    case (L =:= nil orelse L =:= []) of
+        true -> St;
+        false ->
+            pool_release(
+                poolst_with_leases(St, remove_lease_conn(poolst_leases(St), poollease_conn(L), nil)),
+                poollease_conn(L)
+            )
+    end.
+
+%% Handle a checkout cancel: lazily remove all matching (reply, ref) waiters in amortized O(1)
+%% with exact wlive/wby-pid/mons accounting, or reclaim a lease granted just before the cancel.
 % local
 % !caps: !actors
 % -spec pool_on_cancel(poolst(), pid(), integer()) -> poolst().
 pool_on_cancel(St, Reply, Ref) ->
-    St1 = case al_truthy(waiter_member_p(poolst_waiters(St), Reply, Ref)) of
-        true -> poolst_with_waiters(St, waiter_remove(poolst_waiters(St), Reply, Ref, nil));
-        false ->
-            L = find_lease_ref(poolst_leases(St), Reply, Ref),
-            case (L =:= nil orelse L =:= []) of
-                true -> St;
+    Wq = al_map_get_or(poolst_mons(St), Reply, 0),
+    Wbyp = poolst_wby_pid(St),
+    St1 = case ((Wq > 0) andalso maps:is_key(Reply, Wbyp)) of
+        true ->
+            Rmap = maps:get(Reply, Wbyp, nil),
+            case (not maps:is_key(Ref, Rmap)) of
+                true -> pool_cancel_lease(St, Reply, Ref);
                 false ->
-                    pool_release(
-                        poolst_with_leases(St, remove_lease_conn(poolst_leases(St), poollease_conn(L), nil)),
-                        poollease_conn(L)
+                    Smap = maps:get(Ref, Rmap, nil),
+                    {values, Wlive1, Removed} = wlive_del_seqs(maps:keys(Smap), poolst_wlive(St), 0),
+                    Rmap1 = maps:remove(Ref, Rmap),
+                    Wby1 = case (al_len(Rmap1) =:= 0) of
+                        true -> maps:remove(Reply, Wbyp);
+                        false -> al_put(Wbyp, Reply, Rmap1)
+                    end,
+                    {values, Wb1, Wf1, Wd1} = pool_maybe_compact(
+                        poolst_waiters(St),
+                        poolst_waiters_out(St),
+                        Wlive1,
+                        al_wrap((poolst_wdead(St) + Removed))
+                    ),
+                    make_poolst(
+                        poolst_idle(St),
+                        Wb1,
+                        Wf1,
+                        poolst_wseq(St),
+                        Wd1,
+                        Wlive1,
+                        Wby1,
+                        poolst_leases(St),
+                        poolst_open(St),
+                        poolst_pending(St),
+                        mons_dec(poolst_mons(St), Reply, Removed),
+                        poolst_stopping(St)
                     )
-            end
+            end;
+        false -> pool_cancel_lease(St, Reply, Ref)
     end,
     (Reply ! {rpoolcancelack, Ref}),
     St1.
@@ -2168,16 +2600,37 @@ pool_step(Cfg, St, Pself) ->
         {rpoolconnected, Res} -> pool_on_connected(Cfg, St, Pself, Res);
         {rpoolstats, Reply_2, Ref_2} -> (Reply_2 ! {rpoolstatsreply, Ref_2, pool_stats_of(St)}),
         St;
-        {rpoolstop, Reply_3, Ref_3} -> shutdown_conn_list(poolst_idle(St)),
-        fail_waiters(lists:reverse(poolst_waiters(St)), "pool: stopped"),
-        (Reply_3 ! {rpoolstopreply, Ref_3, true}),
+        {rpoolmonstats, Reply_3, Ref_3, Target} -> Ms = poolst_mons(St),
+        (Reply_3 ! {rpoolmonstatsreply, Ref_3, al_len(Ms), case maps:is_key(Target, Ms) of
+    true -> maps:get(Target, Ms, nil);
+    false -> -1
+end}),
+        St;
+        {rpoolqstats, Reply_4, Ref_4} -> (Reply_4 ! {rpoolqstatsreply, Ref_4, make_redispoolqstats(
+    al_len(poolst_wby_pid(St)),
+    al_wrap((al_len(poolst_waiters(St)) + al_len(poolst_waiters_out(St)))),
+    poolst_wdead(St),
+    al_len(poolst_wlive(St)),
+    al_len(poolst_mons(St))
+)}),
+        St;
+        {rpoolstop, Reply_5, Ref_5} -> shutdown_conn_list(poolst_idle(St)),
+        Wl = poolst_wlive(St),
+        Ms1 = fail_waiters(poolst_waiters_out(St), Wl, "pool: stopped", poolst_mons(St)),
+        Ms2 = fail_waiters(lists:reverse(poolst_waiters(St)), Wl, "pool: stopped", Ms1),
+        (Reply_5 ! {rpoolstopreply, Ref_5, true}),
         make_poolst(
             nil,
             nil,
+            nil,
+            poolst_wseq(St),
+            0,
+            #{},
+            #{},
             poolst_leases(St),
             al_wrap((poolst_open(St) - al_len(poolst_idle(St)))),
             poolst_pending(St),
-            poolst_mons(St),
+            Ms2,
             true
         );
         [down, P, _] -> pool_on_down(Cfg, St, Pself, P);
@@ -2207,7 +2660,7 @@ redis_pool_start(Host, Port, PoolSize, TimeoutMs) ->
             case open_pool_conns(Host, Port, TimeoutMs, PoolSize, nil) of
                 _ -> err(e);
                 _ -> Cfg = make_poolcfg(Host, Port, TimeoutMs, PoolSize),
-                St = make_poolst(conns, nil, nil, PoolSize, 0, nil, nil),
+                St = make_poolst(conns, nil, nil, 0, 0, #{}, #{}, nil, PoolSize, 0, #{}, nil),
                 Actor = spawn(fun() -> al_apply(fun() -> redis_pool_loop(Cfg, St) end, nil) end),
                 ok(make_redispool(Actor));
                 _ -> nil
@@ -2224,6 +2677,8 @@ drain_pool_replies() ->
         {rpoolconnreply, _, _} -> true;
         {rpoolcancelack, _} -> true;
         {rpoolstatsreply, _, _} -> true;
+        {rpoolmonstatsreply, _, _, _} -> true;
+        {rpoolqstatsreply, _, _} -> true;
         {rpoolstopreply, _, _} -> true
     after 0 ->
         nil
@@ -2331,8 +2786,8 @@ redis_pool_checkout(Pool, TimeoutMs) ->
             Ref = fresh_ref(),
             Me = self(),
             (Pactor ! {rpoolcheckout, Me, Ref}),
-            _XarT18Tmp475 = await_rpool_conn(Pactor, Ref, 25, TimeoutMs),
-            case (_XarT18Tmp475 =:= nil orelse _XarT18Tmp475 =:= false) of
+            _XarT18Tmp562 = await_rpool_conn(Pactor, Ref, 25, TimeoutMs),
+            case (_XarT18Tmp562 =:= nil orelse _XarT18Tmp562 =:= false) of
                 true ->
                     case al_truthy(a___acr_rt_pid_alive(Pactor)) of
                         true ->
@@ -2346,7 +2801,7 @@ redis_pool_checkout(Pool, TimeoutMs) ->
                         false -> err("pool: stopped")
                     end;
                 false ->
-                    Res = _XarT18Tmp475,
+                    Res = _XarT18Tmp562,
                     Res
             end
         end
@@ -2494,11 +2949,111 @@ pool_rpc(Pool, ReqCtor, AwaitFn, TimeoutMs) ->
         ]
     ].
 
+%% Await RPoolMonStatsReply matching ref from pactor up to rem ms, fast-failing if pactor exits.
+% local
+% !caps: !actors
+% -spec await_rpool_mon_stats(pid(), integer(), integer(), integer()) -> {integer(), integer()} | nil.
+await_rpool_mon_stats(Pactor, Ref, Slice, Rem) ->
+    W = case (Rem =< 0) of
+        true -> 0;
+        false -> case (Rem < Slice) of
+            true -> Rem;
+            false -> Slice
+        end
+    end,
+    Got = receive
+        {rpoolmonstatsreply, R, Mc, Tw} when (R =:= Ref) -> al_cons(Mc, Tw)
+    after W ->
+        nil
+    end,
+    case (not (Got =:= nil orelse Got =:= [])) of
+        true -> Got;
+        false -> case (al_wrap((Rem - W)) =< 0) of
+            true -> nil;
+            false -> case al_truthy(a___acr_rt_pid_alive(Pactor)) of
+                true -> await_rpool_mon_stats(
+                    Pactor,
+                    Ref,
+                    case (Slice < 250) of
+                        true -> al_wrap((Slice * 2));
+                        false -> 250
+                    end,
+                    al_wrap((Rem - W))
+                );
+                false -> receive
+                    {rpoolmonstatsreply, R_1, Mc_1, Tw_1} when (R_1 =:= Ref) -> al_cons(Mc_1, Tw_1)
+                after 0 ->
+                    nil
+                end
+            end
+        end
+    end.
+
 %% Query pool accounting, returning nil if the pool does not answer within 5 seconds.
 % !caps: (!io !actors)
 % -spec redis_pool_stats(redispool()) -> redispoolstats() | nil.
 redis_pool_stats(Pool) ->
     pool_rpc(Pool, rpoolstats, fun await_rpool_stats/4, 5000).
+
+%% Await RPoolQStatsReply matching ref from pactor up to rem ms, fast-failing if pactor exits.
+% local
+% !caps: !actors
+% -spec await_rpool_qstats(pid(), integer(), integer(), integer()) -> redispoolqstats() | nil.
+await_rpool_qstats(Pactor, Ref, Slice, Rem) ->
+    W = case (Rem =< 0) of
+        true -> 0;
+        false -> case (Rem < Slice) of
+            true -> Rem;
+            false -> Slice
+        end
+    end,
+    Got = receive
+        {rpoolqstatsreply, R, Val} when (R =:= Ref) -> Val
+    after W ->
+        nil
+    end,
+    case (not (Got =:= nil orelse Got =:= [])) of
+        true -> Got;
+        false -> case (al_wrap((Rem - W)) =< 0) of
+            true -> nil;
+            false -> case al_truthy(a___acr_rt_pid_alive(Pactor)) of
+                true -> await_rpool_qstats(
+                    Pactor,
+                    Ref,
+                    case (Slice < 250) of
+                        true -> al_wrap((Slice * 2));
+                        false -> 250
+                    end,
+                    al_wrap((Rem - W))
+                );
+                false -> receive
+                    {rpoolqstatsreply, R_1, Val_1} when (R_1 =:= Ref) -> Val_1
+                after 0 ->
+                    nil
+                end
+            end
+        end
+    end.
+
+%% Query pool monitor accounting as (cons total-monitored-pids target-queued-waiters-or-neg1).
+% !caps: (!io !actors)
+% -spec redis_pool_mon_stats(redispool(), pid()) -> {integer(), integer()} | nil.
+redis_pool_mon_stats(Pool, Target) ->
+    Pactor = redispool_actor(Pool),
+    case (not al_truthy(a___acr_rt_pid_alive(Pactor))) of
+        true -> nil;
+        false ->
+            drain_pool_replies(),
+            Ref = fresh_ref(),
+            (Pactor ! {rpoolmonstats, self(), Ref, Target}),
+            await_rpool_mon_stats(Pactor, Ref, 25, 5000)
+    end.
+
+%% Query internal pool lazy-deletion queue and monitor bookkeeping, returning nil if pool is stopped.
+% !caps: (!io !actors)
+% -spec redis_pool_qstats(redispool()) -> redispoolqstats() | nil.
+redis_pool_qstats(Pool) ->
+    pool_rpc(Pool, rpoolqstats, fun await_rpool_qstats/4, 5000).
 
 %% Stop a Redis connection pool: reject new checkouts, fail queued waiters, shut down idle conns now,
 %% and shut down leased conns as they are returned or their holders exit.
@@ -2542,6 +3097,20 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
+
+al_map_get_or(M, K, D) when is_map(M) ->
+    case maps:find(K, M) of
+        {ok, V} -> V;
+        error -> D
+    end;
+al_map_get_or(_, _, _) -> erlang:error(badarg).
+
+al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
+al_put({al_vec, L}, I, V) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    {Prefix, [_ | Suffix]} = lists:split(K, L),
+    {al_vec, Prefix ++ [V | Suffix]}.
 
 al_len(nil) -> 0;
 al_len({al_vec, L}) -> length(L);
