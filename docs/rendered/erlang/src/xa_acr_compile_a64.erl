@@ -1465,12 +1465,12 @@ xa_acr_a64_st_expect_cfg_err_jt(Label, FnName, Ir, Jm, Needle) ->
         false -> error(("acr-a64-selftest: expected CFG reject containing \"" ++ Needle ++ "\" for " ++ Label ++ ": " ++ format_sexp(R)))
     end.
 
-%% Lower optional ACR routines for target td and verify AIR together with PAL routines when td uses PAL syscall bridges.
+%% Lower optional ACR routines for target td and verify AIR together with PAL syscall-bridge routines when td uses PAL bridges.
 % local
 xa_acr_a64_lower_and_verify_opt(Man, OptData, OptRforms, MergedSigs, Td) ->
     OptFns0 = xa_air_rt_lower_routines(OptRforms, Td, MergedSigs),
     PalFns = case al_truthy(xa_air_rt_target_pal_sys_p(Td)) of
-        true -> xa_air_rt_lower_routines(xa_air_rt_pal_routines(), Td, MergedSigs);
+        true -> xa_air_rt_lower_routines(xa_air_rt_pal_sys_routines(), Td, MergedSigs);
         false -> nil
     end,
     AllFns = xa_air_l_fix_effects_opts(xa_append_fast(OptFns0, PalFns), true),

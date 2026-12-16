@@ -1434,10 +1434,10 @@ private fun xaAcrA64StExpectCfgErrJt(label: Any?, fnName: Any?, ir: Any?, jm: An
     }
 }
 
-// Lower optional ACR routines for target td and verify AIR together with PAL routines when td uses PAL syscall bridges.
+// Lower optional ACR routines for target td and verify AIR together with PAL syscall-bridge routines when td uses PAL bridges.
 private fun xaAcrA64LowerAndVerifyOpt(man: Any?, optData: Any?, optRforms: Any?, mergedSigs: Any?, td: Any?): Any? {
     val optFns0 = xaAirRtLowerRoutines(optRforms, td, mergedSigs)
-    val palFns = if (xaAirRtTargetPalSysP(td) != null) xaAirRtLowerRoutines(xaAirRtPalRoutines(), td, mergedSigs) else null
+    val palFns = if (xaAirRtTargetPalSysP(td) != null) xaAirRtLowerRoutines(xaAirRtPalSysRoutines(), td, mergedSigs) else null
     val allFns = xaAirLFixEffectsOpts(xaAppendFast(optFns0, palFns), true)
     val optFns = xaXaoTakeN(allFns, xaListLen(optFns0), null)
     val _asmOk = xaAcrA64CheckAsmCalls(optFns, xaAcrManAsmRoots(man))

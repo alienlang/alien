@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 49 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 50 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -13779,6 +13779,51 @@ template <typename C> inline auto al_reverse(const C& xs) {
       )
     )
   ))));
+}
+
+/// Return OS/PAL syscall-bridge, threading, and --lib lifecycle routines (eagerly expanded, excluding foreign-memory
+/// FFI/mut-bytes helpers whose AIR references core/w1d data and routines).
+[[nodiscard]] AlVal xa_air_rt_pal_sys_routines() {
+  return xa_air_rt_pal_concat(
+    al_list(
+      xa_air_rt_w1n_expand_list(
+        xa_air_rt_pal_vdso_resolver(),
+        nullptr,
+        xa_air_rt_w1n_stmpl(),
+        nullptr
+      ),
+      xa_air_rt_w1n_expand_list(
+        xa_air_rt_pal_vdso_clock(),
+        nullptr,
+        xa_air_rt_w1n_stmpl(),
+        nullptr
+      ),
+      xa_air_rt_pal_core_routines(),
+      xa_air_rt_pal_fs_routines(),
+      xa_air_rt_pal_sync_net_routines(),
+      xa_air_rt_pal_compat_routines(),
+      xa_air_rt_pal_darwin_reuse_routines(),
+      xa_air_rt_w1n_expand_list(
+        xa_air_rt_pal_lib_trim_routines(),
+        nullptr,
+        xa_air_rt_w1n_stmpl(),
+        nullptr
+      ),
+      xa_air_rt_w1n_expand_list(
+        xa_air_rt_pal_lib_exit_trim_routines(),
+        nullptr,
+        xa_air_rt_w1n_stmpl(),
+        nullptr
+      ),
+      xa_air_rt_w1n_expand_list(
+        xa_air_rt_pal_lib_fast_routines(),
+        nullptr,
+        xa_air_rt_w1n_stmpl(),
+        nullptr
+      ),
+      xa_air_rt_pal_lib_routines()
+    )
+  );
 }
 
 /// Return the complete list of Alien-S v2 PAL, FFI, and --lib lifecycle runtime routines (eagerly expanded).
