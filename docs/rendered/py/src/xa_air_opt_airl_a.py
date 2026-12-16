@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 173 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 175 fns, 0 structs | 1 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1507,6 +1507,22 @@ def xa_air_opt_l_sr_unsigned_divrem(insts: list[Any], i: int, n: int, valtbl, bl
             nins = xa_air_mk_inst(dsts, "l.add", [a0, [sym("imm-i"), 0]], facts, isrc, attrs)
             cr = xa_air_opt_l_copy_to_op(d0, a0, "i64", valtbl, tag0_m, ci64_m, def_m, fit61_m, subst)
             return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, nth(1, cr), nth(2, cr), cb1_m, not_b1_m, nth(3, cr), nth(0, cr), [nth(4, cr), alloc_m, fstore1], tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, True), True)
+    elif (al_truthy(tag0_m.get("?tgt-wasm")) and (xa_air_opt_u64_pow2_exp(d) < 1)):
+        hz = xa_air_opt_tags_has_p(attrs, "nz")
+        if (al_truthy(hz) and
+            al_eq(xa_air_v_op_tag(a1), sym("imm-i")) and
+            al_num_eq(xa_air_v_op_arg1(a1), d)):
+            return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc_keep, nchg_keep)
+        else:
+            nins = xa_air_mk_inst(
+                dsts,
+                opstr,
+                [a0, [sym("imm-i"), d]],
+                facts,
+                isrc,
+                (attrs if al_truthy(hz) else xa_air_opt_attrs_set(attrs, "nz", True))
+            )
+            return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, True), True)
     else:
         acc0 = (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None))
         sr = xa_air_opt_l_emit_udivrem_sr(is_rem, dsts, a0, d, facts, isrc, attrs, valtbl, tmp_id, acc0)
@@ -1551,6 +1567,22 @@ def xa_air_opt_l_sr_signed_divrem(insts: list[Any], i: int, n: int, valtbl, bloc
             nins = xa_air_mk_inst(dsts, "l.add", [a0, [sym("imm-i"), 0]], facts, isrc, attrs)
             cr = xa_air_opt_l_copy_to_op(d0, a0, "i64", valtbl, tag0_m, ci64_m, def_m, fit61_m, subst)
             return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, nth(1, cr), nth(2, cr), cb1_m, not_b1_m, nth(3, cr), nth(0, cr), [nth(4, cr), alloc_m, fstore1], tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, True), True)
+    elif (al_truthy(tag0_m.get("?tgt-wasm")) and (xa_air_opt_u64_pow2_exp(d) < 1)):
+        hz = xa_air_opt_tags_has_p(attrs, "nz")
+        if (al_truthy(hz) and
+            al_eq(xa_air_v_op_tag(a1), sym("imm-i")) and
+            al_num_eq(xa_air_v_op_arg1(a1), d)):
+            return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc_keep, nchg_keep)
+        else:
+            nins = xa_air_mk_inst(
+                dsts,
+                opstr,
+                [a0, [sym("imm-i"), d]],
+                facts,
+                isrc,
+                (attrs if al_truthy(hz) else xa_air_opt_attrs_set(attrs, "nz", True))
+            )
+            return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, True), True)
     else:
         acc0 = (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None))
         sr = xa_air_opt_l_emit_sdivrem_sr(is_rem, dsts, a0, d, facts, isrc, attrs, valtbl, tmp_id, acc0)
@@ -2179,9 +2211,8 @@ def xa_air_opt_l_sr_rpo_loop(rpo, blocks, valtbl, tag0_m, ci64_m, cb1_m, not_b1_
         )
         return xa_air_opt_l_sr_rpo_loop(tail(rpo), blocks, valtbl, nt0, nci, ncb1, nnotb1, ndef, nfit, nsubst, ntmp, nblks_m, (cfg_chg if al_truthy(cfg_chg) else tchg), nhcase)
 
-# Runs AIR-L strength reduction with a precomputed has-hnd flag so RPO avoids re-scanning handler attrs.
-# Returns (blocks changed rpo-pair has-hcase).
-def xa_air_opt_l_sr_with_rpo_opt(blocks, valtbl, blkidx, has_hnd):
+# Runs AIR-L strength reduction with a precomputed has-hnd flag and optional `wasm-p` target flag.
+def xa_air_opt_l_sr_with_rpo_opt_tgt(blocks, valtbl, blkidx, has_hnd, wasm_p):
     nb = al_len(blocks)
     if (nb <= 0):
         return [blocks, None, None, None]
@@ -2191,8 +2222,7 @@ def xa_air_opt_l_sr_with_rpo_opt(blocks, valtbl, blkidx, has_hnd):
             if al_num_eq(nb, 1)
             else xa_air_opt_blks_rpo_opt(blocks, blkidx, has_hnd)
         )
-        rpo = head(rpo_pair)
-        rr = xa_air_opt_l_sr_rpo_loop(rpo, blocks, valtbl, {}, {}, {}, {}, {}, {}, {}, 0, {}, None, None)
+        rr = xa_air_opt_l_sr_rpo_loop(head(rpo_pair), blocks, valtbl, (map_put({}, "?tgt-wasm", True) if al_truthy(wasm_p) else {}), {}, {}, {}, {}, {}, {}, 0, {}, None, None)
         subst = nth(0, rr)
         blks_m = nth(1, rr)
         cfg_chg = nth(2, rr)
@@ -2205,31 +2235,49 @@ def xa_air_opt_l_sr_with_rpo_opt(blocks, valtbl, blkidx, has_hnd):
                 if al_num_eq(al_len(blks_m), 0)
                 else xa_air_opt_h_merge_blks(blocks, 0, nb, blks_m, None)
             )
-            all_vis = al_bool(al_num_eq(xa_air_opt_rn_count(tail(rpo_pair)), nb))
             blks1 = (
                 blks0
-                if (al_num_eq(al_len(subst), 0) or al_truthy(all_vis))
+                if (al_num_eq(al_len(subst), 0) or al_num_eq(xa_air_opt_rn_count(tail(rpo_pair)), nb))
                 else xa_air_opt_apply_subst_blks(blks0, 0, al_len(blks0), subst, None)
             )
             return [blks1, True, (None if al_truthy(cfg_chg) else rpo_pair), has_hcase]
 
-# Runs AIR-L strength reduction over a block vector, merges edited blocks, and applies deferred substitutions.
+def xa_air_opt_l_sr_with_rpo_opt(blocks, valtbl, blkidx, has_hnd):
+    return xa_air_opt_l_sr_with_rpo_opt_tgt(blocks, valtbl, blkidx, has_hnd, None)
+
 def xa_air_opt_l_sr_with_rpo(blocks, valtbl, blkidx):
     nb = al_len(blocks)
     return xa_air_opt_l_sr_with_rpo_opt(blocks, valtbl, blkidx, (None if (nb <= 1) else xa_air_opt_has_handler_p(blocks, 0, nb)))
 
-# Runs AIR-L strength reduction and algebraic simplification over raw block arrays, returning `(blocks . changed-p)`.
 def xa_air_opt_l_sr_core(blocks, valtbl, blkidx):
     sr = xa_air_opt_l_sr_with_rpo(blocks, valtbl, blkidx)
     return cons(nth(0, sr), nth(1, sr))
 
-# Standalone AIR-L strength-reduction and algebraic-simplification pass on a function.
+def xa_air_opt_wasm_div_p(fn):
+    at = xa_air_fn_attrs(fn)
+    return (
+        al_or(
+            xa_air_v_has_attr_p(at, "no-loop-vec"),
+            lambda: al_or(
+                xa_air_v_has_attr_p(at, "opt-size"),
+                lambda: al_or(
+                    xa_air_v_has_attr_p(at, "wasm-compact"),
+                    lambda: al_bool((not al_truthy(xa_air_v_has_attr_p(at, "loop-opt"))))
+                )
+            )
+        )
+        if al_truthy(xa_air_v_has_attr_p(at, "tgt-wasm"))
+        else None
+    )
+
 def xa_air_opt_l_sr(fn):
-    sr = xa_air_opt_l_sr_core(xa_air_fn_blocks(fn), xa_air_fn_valtbl(fn), xa_air_fn_blkidx(fn))
-    if (tail(sr) is None):
+    blks = xa_air_fn_blocks(fn)
+    nb = al_len(blks)
+    sr = xa_air_opt_l_sr_with_rpo_opt_tgt(blks, xa_air_fn_valtbl(fn), xa_air_fn_blkidx(fn), (None if (nb <= 1) else xa_air_opt_has_handler_p(blks, 0, nb)), xa_air_opt_wasm_div_p(fn))
+    if (nth(1, sr) is None):
         return fn
     else:
-        return xa_air_opt_rebuild_fn(fn, head(sr))
+        return xa_air_opt_rebuild_fn(fn, nth(0, sr))
 
 # True when some entry block parameter of `ps` has type `"val"`.
 # local

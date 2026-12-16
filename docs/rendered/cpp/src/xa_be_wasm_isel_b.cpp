@@ -519,6 +519,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 [[nodiscard]] AlVal xa_be_wasm_outlined_frame_p(auto fx, auto mc) {
   const auto ng = al_get(fx, "noguard");
   return ((!(al_truthy(al_get(fx, "has-hnd")))) &&
+    (!al_truthy(xa_be_wasm_try_noeh_p(mc))) &&
     (!(al_is_null(xa_be_wasm_fn_info("__wasm_epi", mc)))) &&
     (!(al_is_null(xa_be_wasm_fn_info("__wasm_epi1", mc)))) &&
     (!(al_is_null(xa_be_wasm_fn_info((al_truthy(ng) ? "__wasm_pro_ng" : "__wasm_pro"), mc)))) &&
@@ -940,7 +941,27 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     const auto tot = al_fx_add(al_fx_mul(int64_t{8}, al_fx_add(n, int64_t{2})), rb);
     const auto ng = al_get(fx, "noguard");
     const auto out_p = xa_be_wasm_outlined_frame_p(fx, mc);
-    if (al_truthy(out_p) && (n == int64_t{0}) && (rb == int64_t{0})) {
+    if ((!al_truthy(out_p)) && al_truthy(al_get(fx, "ssp-only"))) {
+      const auto ta = al_get(fx, "ta");
+      const auto nat = al_if(al_truthy(al_get(fx, "ssp384")), [&]() { return int64_t{384}; }, [&]() { return al_get(fx, "nat"); });
+      const auto lim = al_if(al_truthy(ng), [&]() { return xa_be_wasm_shadow_lo_mc(mc); }, [&]() { return xa_be_wasm_shadow_soft_mc(mc); });
+      const auto err = xa_be_wasm_fidx((al_truthy(ng) ? "rt_wasm_stack_trap" : "rt_sb_stack_err"), mc);
+      return xa_be_wasm_asm(
+        acc,
+        gget(xa_be_wasm_g_ssp()),
+        i64(nat),
+        op(int64_t{125}),
+        ltee(ta),
+        i64(lim),
+        op(int64_t{83}),
+        if_(int64_t{64}),
+        call(err),
+        xa_be_wasm_acc_append(al_if(al_truthy(xa_be_wasm_try_noeh_p(mc)), [&]() { return xa_obj_wasm_return(xa_be_wasm_push_zero_rets(al_get(fx, "res"), nullptr)); }, [&]() { return xa_obj_wasm_unreachable(nullptr); })),
+        end(),
+        lget(ta),
+        gset(xa_be_wasm_g_ssp())
+      );
+    } else if (al_truthy(out_p) && (n == int64_t{0}) && (rb == int64_t{0})) {
       [[maybe_unused]] const auto _chk = [&]() -> AlVal {
         if (tot == int64_t{16}) {
           return true;
@@ -991,7 +1012,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
         op(int64_t{83}),
         if_(int64_t{64}),
         call(err),
-        unreach(),
+        xa_be_wasm_acc_append(al_if(al_truthy(xa_be_wasm_try_noeh_p(mc)), [&]() { return xa_obj_wasm_return(xa_be_wasm_push_zero_rets(al_get(fx, "res"), nullptr)); }, [&]() { return xa_obj_wasm_unreachable(nullptr); })),
         end(),
         lget(ta),
         op(int64_t{167}),
@@ -1488,10 +1509,11 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       } else {
         [[maybe_unused]] const auto _x_th_1 = acc;
         [[maybe_unused]] const auto _x_th_2 = xa_be_wasm_conv(pvt, int64_t{126}, _x_th_1);
-        [[maybe_unused]] const auto _x_th_3 = xa_obj_wasm_i64_const(tg, _x_th_2);
+        [[maybe_unused]] const auto _x_th_3 = xa_be_wasm_try_chk(fx, mc, _x_th_2);
+        [[maybe_unused]] const auto _x_th_4 = xa_obj_wasm_i64_const(tg, _x_th_3);
         return xa_obj_wasm_call(
           al_nth(int64_t{0}, xa_be_wasm_fn_info("rt_wasm_retguard", mc)),
-          _x_th_3
+          _x_th_4
         );
       }
     }();
@@ -1564,7 +1586,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       lset(ti2),
       op(int64_t{26}),
       op(int64_t{26}),
-      op(int64_t{26}),
+      lset(ta),
       xa_be_wasm_epi(fx, al_tail(r2)),
       gget(xa_be_wasm_g_tg_ssp()),
       gget(xa_be_wasm_g_ssp()),
@@ -1635,25 +1657,24 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       const auto targs = al_tail(args);
       if (xa_list_len(targs) == int64_t{1}) {
         const auto r = xa_be_wasm_ops(targs, sexp(int64_t{126}), fx, mc, acc);
-        return al_cons(xa_obj_wasm_unreachable(
-          xa_obj_wasm_call(
-            al_nth(int64_t{0}, xa_be_wasm_fn_info("rt_err_val", al_tail(r))),
-            al_head(r)
-          )
-        ), al_tail(r));
+        const auto a1 = xa_obj_wasm_call(
+          al_nth(int64_t{0}, xa_be_wasm_fn_info("rt_err_val", al_tail(r))),
+          al_head(r)
+        );
+        return al_cons(al_if(al_truthy(xa_be_wasm_try_noeh_p(al_tail(r))), [&]() { return xa_be_wasm_try_ret(fx, al_tail(r), a1); }, [&]() { return xa_obj_wasm_unreachable(a1); }), al_tail(r));
       } else {
         const auto r = xa_be_wasm_stage(targs, int64_t{0}, fx, mc, acc);
-        return al_cons([&]() -> AlVal {
+        const auto a1 = [&]() -> AlVal {
           [[maybe_unused]] const auto _x_th_1 = al_head(r);
           [[maybe_unused]] const auto _x_th_2 = xa_obj_wasm_i64_const(xa_list_len(targs), _x_th_1);
           [[maybe_unused]] const auto _x_th_3 = xa_be_wasm_argv32(fx, _x_th_2);
           [[maybe_unused]] const auto _x_th_4 = xa_obj_wasm_op(int64_t{173}, _x_th_3);
-          [[maybe_unused]] const auto _x_th_5 = xa_obj_wasm_call(
+          return xa_obj_wasm_call(
             al_nth(int64_t{0}, xa_be_wasm_fn_info("rt_b_error", al_tail(r))),
             _x_th_4
           );
-          return xa_obj_wasm_unreachable(_x_th_5);
-        }(), al_tail(r));
+        }();
+        return al_cons(al_if(al_truthy(xa_be_wasm_try_noeh_p(al_tail(r))), [&]() { return xa_be_wasm_try_ret(fx, al_tail(r), a1); }, [&]() { return xa_obj_wasm_unreachable(a1); }), al_tail(r));
       }
     } else {
       const auto fnm = xa_be_wasm_trap_fn(kind);
@@ -1675,10 +1696,11 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       );
       const auto a1 = xa_obj_wasm_call(al_nth(int64_t{0}, info), al_head(r));
       const auto a2 = al_if(al_is_null(xa_be_wasm_info_rvt(info)), [&]() { return a1; }, [&]() { return xa_obj_wasm_drop(a1); });
-      return al_cons(xa_obj_wasm_unreachable(a2), al_tail(r));
+      return al_cons(al_if(al_truthy(xa_be_wasm_try_noeh_p(al_tail(r))), [&]() { return xa_be_wasm_try_ret(fx, al_tail(r), a2); }, [&]() { return xa_obj_wasm_unreachable(a2); }), al_tail(r));
     }
   } else if (al_equal(op, "unreachable")) {
-    return al_cons(xa_obj_wasm_unreachable(xa_obj_wasm_call(al_nth(int64_t{0}, xa_be_wasm_fn_info("rt_err_type", mc)), acc)), mc);
+    const auto a1 = xa_obj_wasm_call(al_nth(int64_t{0}, xa_be_wasm_fn_info("rt_err_type", mc)), acc);
+    return al_cons(al_if(al_truthy(xa_be_wasm_try_noeh_p(mc)), [&]() { return xa_be_wasm_try_ret(fx, mc, a1); }, [&]() { return xa_obj_wasm_unreachable(a1); }), mc);
   } else {
     throw std::runtime_error(al_str(al_cat("unsupported on wasm32: AIR terminator ", op)));
   }
@@ -2944,6 +2966,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       const auto ng_2 = xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "noguard");
       if (al_truthy(framed) &&
         (!al_truthy(has_hnd)) &&
+        (!al_truthy(xa_be_wasm_try_noeh_p(mc))) &&
         al_truthy(xa_be_wasm_o(mc, "compact")) &&
         (!(al_is_null(xa_be_wasm_fn_info("__wasm_epi", mc)))) &&
         (!(al_is_null(xa_be_wasm_fn_info("__wasm_epi1", mc)))) &&
@@ -2962,6 +2985,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       const auto ng_2 = xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "noguard");
       if (al_truthy(framed) &&
         (!al_truthy(has_hnd)) &&
+        (!al_truthy(xa_be_wasm_try_noeh_p(mc))) &&
         al_truthy(xa_be_wasm_o(mc, "compact")) &&
         (!(al_is_null(xa_be_wasm_fn_info("__wasm_epi", mc)))) &&
         (!(al_is_null(xa_be_wasm_fn_info("__wasm_epi1", mc)))) &&

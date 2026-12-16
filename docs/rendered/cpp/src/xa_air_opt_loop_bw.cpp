@@ -3350,7 +3350,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto blocks0 = xa_air_fn_blocks(fn);
   const auto valtbl0 = xa_air_fn_valtbl(fn);
   const auto blkidx0 = xa_air_fn_blkidx(fn);
-  const auto sr = xa_air_opt_l_sr_with_rpo_opt(blocks0, valtbl0, blkidx0, nullptr);
+  const auto wasm_p = xa_air_opt_wasm_div_p(fn);
+  const auto sr = xa_air_opt_l_sr_with_rpo_opt_tgt(blocks0, valtbl0, blkidx0, nullptr, wasm_p);
   const auto hc = al_nth(int64_t{3}, sr);
   const auto tr = xa_air_opt_l_jump_thread_core_opt(al_nth(int64_t{0}, sr), hc);
   const auto sc = xa_air_opt_l_simp_cfg_core(

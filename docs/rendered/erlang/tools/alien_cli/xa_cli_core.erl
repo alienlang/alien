@@ -1850,8 +1850,8 @@ xac_print_help() ->
 % !caps: !io
 % -spec xac_print_help_wasm() -> integer().
 xac_print_help_wasm() ->
-    print("  --wasm-no-eh              wasm32: emit no exception handling (no tag section, try or throw; errors trap)"),
-    print("                            a host exception thrown out of an extern-c import needs alien_wasm_reset()"),
+    print("  --wasm-no-eh              wasm32: no-EH error-flag unwinding (zero EH opcodes; catchable xa-try, traps"),
+    print("                            on uncaught errors); host exceptions from extern-c need alien_wasm_reset()"),
     print("                            from top level before the instance is reused"),
     print("  --wasm-no-simd            wasm32: emit no v128 (runtime copies lowered to i64; loops stay scalar)"),
     print("  --wasm-no-tail-call       wasm32: emit call + return instead of return_call / return_call_indirect"),

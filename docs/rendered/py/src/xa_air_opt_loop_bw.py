@@ -1970,7 +1970,8 @@ def xa_air_opt_bw_tidy(fn):
     blocks0 = xa_air_fn_blocks(fn)
     valtbl0 = xa_air_fn_valtbl(fn)
     blkidx0 = xa_air_fn_blkidx(fn)
-    sr = xa_air_opt_l_sr_with_rpo_opt(blocks0, valtbl0, blkidx0, None)
+    wasm_p = xa_air_opt_wasm_div_p(fn)
+    sr = xa_air_opt_l_sr_with_rpo_opt_tgt(blocks0, valtbl0, blkidx0, None, wasm_p)
     hc = nth(3, sr)
     tr = xa_air_opt_l_jump_thread_core_opt(nth(0, sr), hc)
     sc = xa_air_opt_l_simp_cfg_core(

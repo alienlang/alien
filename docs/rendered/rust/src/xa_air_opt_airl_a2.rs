@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 212 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 213 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -5225,13 +5225,13 @@ fn xa_air_ipa_svnm_promote_loop(fns: Val, clean_m: Val, acc: Val) -> Val {
 
 /// Re-runs strength reduction, jump threading, and CFG/param simplification up to `rem` rounds on `-O2` functions
 /// after `sc` merges single-pred blocks and exposes new local constant folds (such as `l.val.bits (h.const ...)`).
-pub fn xa_air_opt_l_sc_sr_cascade(blks: Val, blkidx: Val, valtbl: Val, rr: Val, has_hnd: Val, has_hcase: Val, chg: Val, rem: Val) -> Val {
+pub fn xa_air_opt_l_sc_sr_cascade_tgt(blks: Val, blkidx: Val, valtbl: Val, rr: Val, has_hnd: Val, has_hcase: Val, chg: Val, rem: Val, wasm_p: Val) -> Val {
     if ((rem <= 0) || (blks.len() <= 1)) {
         vec![blks, blkidx, chg, rr]
     } else {
         let vr0 = xa_air_opt_rebuild_vt_loop(blks, 0, blks.len(), HashMap::new(), None, 0);
         let vt0 = (if vr0.is_none() { valtbl } else { nth(0, vr0) });
-        let sr = xa_air_opt_l_sr_with_rpo_opt(blks, vt0, blkidx, has_hnd);
+        let sr = xa_air_opt_l_sr_with_rpo_opt_tgt(blks, vt0, blkidx, has_hnd, wasm_p);
         let sr_blks = nth(0, sr);
         let sr_chg = nth(1, sr);
         if (!al_truthy(&(sr_chg))) {
@@ -5252,12 +5252,16 @@ pub fn xa_air_opt_l_sc_sr_cascade(blks: Val, blkidx: Val, valtbl: Val, rr: Val, 
             let sc_chg = nth(2, sc);
             let sc_rr = nth(3, sc);
             if (al_truthy(&(tail(tr))) || al_truthy(&(sc_chg))) {
-                xa_air_opt_l_sc_sr_cascade(sc_blks, sc_bi, vt0, sc_rr, has_hnd, has_hcase, true, al_wrap((rem - 1)))
+                xa_air_opt_l_sc_sr_cascade_tgt(sc_blks, sc_bi, vt0, sc_rr, has_hnd, has_hcase, true, al_wrap((rem - 1)), wasm_p)
             } else {
                 vec![sc_blks, sc_bi, true, sc_rr]
             }
         }
     }
+}
+
+pub fn xa_air_opt_l_sc_sr_cascade(blks: Val, blkidx: Val, valtbl: Val, rr: Val, has_hnd: Val, has_hcase: Val, chg: Val, rem: Val) -> Val {
+    xa_air_opt_l_sc_sr_cascade_tgt(blks, blkidx, valtbl, rr, has_hnd, has_hcase, chg, rem, None)
 }
 
 /// Collects vars consumed outside `(l.eq|l.ne X 0)` (car) and outside `(l.and X 7)` (cdr) across all blocks.

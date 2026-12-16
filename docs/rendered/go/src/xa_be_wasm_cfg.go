@@ -3035,26 +3035,31 @@ func xaBeWasmMchkPlan(blks any, infos any, nb any, scfg any, ng any, valtbl any,
 
 // True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.
 func xaBeWasmInlineMemP(bi any, fx_2 any, mc any) any {
-	return alAnd(
-		(!(alTruthy(alGet(fx_2, "fn-compact")))),
+	return alOr(
+		xaBeWasmTryNoehP(mc),
 		func() any {
 			return alAnd(
-				(!(alTruthy(alGet(fx_2, "rt-p")))),
+				(!(alTruthy(alGet(fx_2, "fn-compact")))),
 				func() any {
-					return alOr(
+					return alAnd(
+						(!(alTruthy(alGet(fx_2, "rt-p")))),
 						func() any {
-							ilb := alGet(fx_2, "in-loop-blks")
-							return ((!(ilb == nil)) && (!(alGet(ilb, bi) == nil)))
-						}(),
-						func() any {
-							return alAnd(
-								alGet(fx_2, "use-tlim8"),
+							return alOr(
 								func() any {
-									return func() any {
-										scfg := alGet(fx_2, "scfg")
-										return ((!(scfg == nil)) &&
-											(!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(nth(0, scfg), bi)), "cold")))))
-									}()
+									ilb := alGet(fx_2, "in-loop-blks")
+									return ((!(ilb == nil)) && (!(alGet(ilb, bi) == nil)))
+								}(),
+								func() any {
+									return alAnd(
+										alGet(fx_2, "use-tlim8"),
+										func() any {
+											return func() any {
+												scfg := alGet(fx_2, "scfg")
+												return ((!(scfg == nil)) &&
+													(!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(nth(0, scfg), bi)), "cold")))))
+											}()
+										},
+									)
 								},
 							)
 						},
@@ -5226,7 +5231,9 @@ func xaBeWasmFinishFuncsLivePar(recs any, idx any, thunkBase any, liveSeen any, 
 	liveCnt := nth(3, prep)
 	total := nth(4, prep)
 	thunks := alGet(mc2, "thunks")
-	trapFn := xaBeWasmFidx("rt_wasm_oob_trap", mc2)
+	trapFn0 := xaBeWasmFidx("rt_wasm_oob_trap", mc2)
+	trapFn := func() any { if alTruthy(xaBeWasmTryNoehP(mc2)) { return alWrap((-1 - trapFn0)) }; return trapFn0 }()
+	stubM1 := func() any { if alTruthy(xaBeWasmTryNoehP(mc2)) { return nil }; return stubM }()
 	promoM := alGet(mc2, "promo-m")
 	compactP := xaBeWasmO(mc2, "compact")
 	nw := xaBeWasmChooseWorkers(liveCnt, mc2)
@@ -5237,14 +5244,14 @@ func xaBeWasmFinishFuncsLivePar(recs any, idx any, thunkBase any, liveSeen any, 
 				amap,
 				thunks,
 				trapFn,
-				stubM,
+				stubM1,
 				promoM,
 				compactP,
 				nil,
 			)
 		} else {
 			buckets := xaAirOptParLptBuckets(witems, nw)
-			tasks := xaAirOptParMkTasks(buckets, []any{amap, thunks, trapFn, stubM, promoM, compactP}, nil)
+			tasks := xaAirOptParMkTasks(buckets, []any{amap, thunks, trapFn, stubM1, promoM, compactP}, nil)
 			resVec := pmapVec(xaBeWasmFinishChunk, tasks)
 			return xaAirOptParMergeRunsIdx(xaBeWasmParCollectRuns(resVec, 0, alLen(resVec), nil))
 		}

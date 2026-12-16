@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 132 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 145 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -5721,4 +5721,737 @@ def xa_be_wasm_f32_exact_bits(f64_bits):
         return 1073741824
     else:
         return None
+
+# True when this module reaches `rt_b_xa_try` (`!try`).
+def xa_be_wasm_uses_try_p(mc):
+    c = mc.get("caps")
+    return (al_bool((not (c is None))) and al_bool((not (c.get("uses-try") is None))))
+
+# True when `xa-try` runs in `--wasm-no-eh` mode (error-flag unwinding, zero Wasm EH opcodes).
+def xa_be_wasm_try_noeh_p(mc):
+    return (
+        al_bool((not (xa_be_wasm_o(mc, "no-eh") is None)))
+        if al_truthy(xa_be_wasm_uses_try_p(mc))
+        else None
+    )
+
+# Push zero default return value(s) matching `rvts` during `--wasm-no-eh` `xa-try` unwinding.
+def xa_be_wasm_push_zero_rets(rvts, acc):
+    if (rvts is None):
+        return acc
+    else:
+        vt = head(rvts)
+        return xa_be_wasm_push_zero_rets(tail(rvts), (xa_obj_wasm_i64_const(0, acc) if al_num_eq(vt, 126) else (xa_obj_wasm_i32_const(0, acc) if al_num_eq(vt, 127) else (xa_obj_wasm_f64_const_bits(0, acc) if al_num_eq(vt, 124) else (xa_obj_wasm_f32_const_bits(0, acc) if al_num_eq(vt, 125) else (xa_r4w_vzero(acc) if al_num_eq(vt, 123) else xa_obj_wasm_i64_const(0, acc)))))))
+
+# Tail emitted inside `trap-if-r`: returns zero defaults matching `rv` under `--wasm-no-eh` `xa-try`, else `unreachable`.
+def xa_be_wasm_trap_tail(rv, mc, acc):
+    if al_truthy(xa_be_wasm_try_noeh_p(mc)):
+        return xa_obj_wasm_return(xa_be_wasm_push_zero_rets(rv, acc))
+    else:
+        return xa_obj_wasm_unreachable(acc)
+
+# Pop `fx`'s shadow frame and return zero default value(s) during `--wasm-no-eh` `xa-try` unwinding.
+def xa_be_wasm_try_ret(fx, mc, acc):
+    return xa_obj_wasm_return(xa_be_wasm_epi(fx, mc, xa_be_wasm_push_zero_rets(fx.get("res"), acc)))
+
+# Emit an error-flag unwind check after a potentially-trapping call in `--wasm-no-eh` `xa-try` modules (no-op otherwise).
+def xa_be_wasm_try_chk(fx, mc, acc):
+    if (not al_truthy(xa_be_wasm_try_noeh_p(mc))):
+        return acc
+    else:
+        fnm = fx.get("name")
+        if (al_equal(fnm, "rt_b_xa_try") or al_equal(fnm, "rt_wasm_try_msg")):
+            return acc
+        else:
+            return xa_be_wasm_asm(
+                acc,
+                i32((xa_be_wasm_scratch(mc) + 60)),
+                mem(40, 2, 0),
+                if_(64),
+                xa_be_wasm_try_ret(fx, mc),
+                end()
+            )
+
+# Materialize the caught error string: returns any untruncated user string stashed at `scr+72` directly (clearing
+# `scr+72`/`lasterr`), else copies the `lasterr` buffer (stripping leading `"LispError: "` while preserving exact
+# native newline semantics) into an Alien string (falling back to `rt_val_empty_str` on OOM).
+def xa_be_wasm_try_msg_body(mc):
+    if (not al_truthy(xa_be_wasm_uses_try_p(mc))):
+        return [None, xa_obj_wasm_i64_const(7, None)]
+    else:
+        le = xa_be_wasm_lasterr(mc)
+        scr = xa_be_wasm_scratch(mc)
+        scr24 = (scr + 24)
+        scr60 = (scr + 60)
+        scr72 = (scr + 72)
+        noeh = al_bool((not (xa_be_wasm_o(mc, "no-eh") is None)))
+        alloc_str = (
+            xa_be_wasm_asm(None, lget(0), op(173), call_fn("rt_str_alloc", mc))
+            if al_truthy(noeh)
+            else xa_be_wasm_asm(
+                None,
+                gget(xa_be_wasm_g_ssp()),
+                lset(3),
+                gget(xa_be_wasm_g_fp()),
+                lset(4),
+                gget(xa_be_wasm_g_tsb()),
+                lset(5),
+                try_(126),
+                lget(0),
+                op(173),
+                call_fn("rt_str_alloc", mc),
+                catch(xa_be_wasm_exit_tag()),
+                lget(3),
+                gset(xa_be_wasm_g_ssp()),
+                lget(4),
+                gset(xa_be_wasm_g_fp()),
+                lget(5),
+                gset(xa_be_wasm_g_tsb()),
+                i64(0),
+                end()
+            )
+        )
+        return [
+            ([127, 127, 126] if al_truthy(noeh) else [127, 127, 126, 126, 126, 127]),
+            xa_be_wasm_asm(
+                None,
+                i32(scr72),
+                mem(41, 3, 0),
+                ltee(2),
+                i64(0),
+                op(82),
+                if_(126),
+                i32(scr72),
+                i64(0),
+                mem(55, 3, 0),
+                i32(scr24),
+                i32(0),
+                mem(54, 2, 0),
+                i32(le),
+                i32(0),
+                mem(58, 0, 0),
+                lget(2),
+                else_(),
+                i32(scr24),
+                mem(40, 2, 0),
+                lset(0),
+                i32(le),
+                lset(1),
+                lget(0),
+                i32(11),
+                op(78),
+                if_(64),
+                lget(1),
+                mem(40, 0, 0),
+                i32(1886611788),
+                op(70),
+                lget(1),
+                mem(40, 0, 4),
+                i32(1869771333),
+                op(70),
+                op(113),
+                lget(1),
+                mem(45, 0, 8),
+                i32(114),
+                op(70),
+                op(113),
+                lget(1),
+                mem(45, 0, 9),
+                i32(58),
+                op(70),
+                op(113),
+                lget(1),
+                mem(45, 0, 10),
+                i32(32),
+                op(70),
+                op(113),
+                if_(64),
+                lget(1),
+                i32(11),
+                op(106),
+                lset(1),
+                lget(0),
+                i32(11),
+                op(107),
+                lset(0),
+                end(),
+                end(),
+                xa_be_wasm_acc_append(alloc_str),
+                ltee(2),
+                op(80),
+                if_(126),
+                i32(scr60),
+                i32(0),
+                mem(54, 2, 0),
+                i32(scr24),
+                i32(0),
+                mem(54, 2, 0),
+                i32(le),
+                i32(0),
+                mem(58, 0, 0),
+                xa_be_wasm_addr32("rt_val_empty_str", 0),
+                mem(41, 3, 0),
+                else_(),
+                lget(2),
+                op(167),
+                i32(14),
+                op(106),
+                lget(1),
+                lget(0),
+                mcopy(),
+                i32(scr24),
+                i32(0),
+                mem(54, 2, 0),
+                i32(le),
+                i32(0),
+                mem(58, 0, 0),
+                lget(2),
+                end(),
+                end()
+            )
+        ]
+
+# Push GC-rooted O(1) cached `'ok` or `'err` symbol from `rt_wasm_try_syms + off` (interning lazily once if 0).
+# local
+def xa_be_wasm_try_sym(off, lbl, nlen, mc):
+    return xa_be_wasm_asm(
+        None,
+        xa_be_wasm_addr32("rt_wasm_try_syms", off),
+        mem(41, 3, 0),
+        ltee(1),
+        op(80),
+        if_(126),
+        xa_be_wasm_addr32("rt_wasm_try_syms", off),
+        xa_be_wasm_addr64(lbl, 0),
+        i64(nlen),
+        call_fn("rt_intern_buf", mc),
+        ltee(1),
+        mem(55, 3, 0),
+        lget(1),
+        else_(),
+        lget(1),
+        end()
+    )
+
+# Body of `rt_b_xa_try(clo: val) -> #(ok res) | #(err msg)`: catches every Alien runtime error under BOTH Wasm EH
+# (`try/catch`, with `catch_all` restoring `try_depth` and outer tail-guard globals on host exceptions) and no-EH
+# `--wasm-no-eh` (`scr+56`/`scr+60`). Preserves outer `$tg_ssp`/`$tg_state`, caches `'ok`/`'err` in GC-rooted O(1)
+# `rt_wasm_try_syms`, and never poisons outer busy handles.
+def xa_be_wasm_xa_try_body(mc):
+    if (not al_truthy(xa_be_wasm_uses_try_p(mc))):
+        return [None, xa_obj_wasm_i64_const(7, None)]
+    else:
+        fx = map_put(map_put(xa_be_wasm_gen_fx(1, 2), "has-hnd", True), "res", [126])
+        sv = 14
+        tg_s = 20
+        tg_v = 21
+        tg_p = xa_be_wasm_has_tg_p(mc)
+        scr = xa_be_wasm_scratch(mc)
+        le = xa_be_wasm_lasterr(mc)
+        scr24 = (scr + 24)
+        scr56 = (scr + 56)
+        scr60 = (scr + 60)
+        scr72 = (scr + 72)
+        noeh = al_bool((not (xa_be_wasm_o(mc, "no-eh") is None)))
+        tg_save = (
+            xa_be_wasm_asm(
+                None,
+                gget(xa_be_wasm_g_tg_ssp()),
+                lset(tg_s),
+                gget(xa_be_wasm_g_tg_state()),
+                lset(tg_v),
+                i64(0),
+                gset(xa_be_wasm_g_tg_ssp()),
+                i64(0),
+                gset(xa_be_wasm_g_tg_state())
+            )
+            if al_truthy(tg_p)
+            else None
+        )
+        tg_rest = (
+            xa_be_wasm_asm(
+                None,
+                lget(tg_s),
+                gset(xa_be_wasm_g_tg_ssp()),
+                lget(tg_v),
+                gset(xa_be_wasm_g_tg_state())
+            )
+            if al_truthy(tg_p)
+            else None
+        )
+        dec_d = xa_be_wasm_asm(None, i32(scr56), i32(scr56), mem(40, 2, 0), i32(1), op(107), mem(54, 2, 0))
+        mk_vec = (
+            xa_be_wasm_asm(
+                None,
+                i32(scr60),
+                mem(40, 2, 0),
+                if_(126),
+                i64(7),
+                else_(),
+                i64(2),
+                lget(fx.get("tsb")),
+                op(173),
+                call_fn("rt_b_vec", mc),
+                end()
+            )
+            if al_truthy(noeh)
+            else xa_be_wasm_asm(None, i64(2), lget(fx.get("tsb")), op(173), call_fn("rt_b_vec", mc))
+        )
+        ok_vec = xa_be_wasm_asm(
+            None,
+            xa_be_wasm_acc_append(tg_rest),
+            xa_be_wasm_slot_put(0, xa_be_wasm_try_sym(0, "rt_wasm_ok", 2, mc), fx),
+            xa_be_wasm_acc_append(mk_vec)
+        )
+        err_vec = xa_be_wasm_asm(
+            None,
+            xa_be_wasm_restore_state(sv, mc),
+            xa_be_wasm_acc_append(tg_rest),
+            xa_be_wasm_slot_put(1, xa_be_wasm_asm(None, call_fn("rt_wasm_try_msg", mc)), fx),
+            xa_be_wasm_acc_append(dec_d),
+            xa_be_wasm_slot_put(0, xa_be_wasm_try_sym(8, "rt_wasm_err", 3, mc), fx),
+            xa_be_wasm_acc_append(mk_vec)
+        )
+        core = (
+            xa_be_wasm_asm(
+                None,
+                i32(scr60),
+                i32(0),
+                mem(54, 2, 0),
+                xa_be_wasm_slot_put(
+                    1,
+                    xa_be_wasm_asm(None, xa_be_wasm_slot_get(0, fx), i64(0), i64(0), call_fn("rt_call_clo", mc)),
+                    fx
+                ),
+                i32(scr60),
+                mem(40, 2, 0),
+                if_(126),
+                i32(scr60),
+                i32(0),
+                mem(54, 2, 0),
+                xa_be_wasm_acc_append(err_vec),
+                else_(),
+                xa_be_wasm_acc_append(dec_d),
+                xa_be_wasm_acc_append(ok_vec),
+                end()
+            )
+            if al_truthy(noeh)
+            else xa_be_wasm_asm(
+                None,
+                try_(127),
+                xa_be_wasm_slot_put(
+                    1,
+                    xa_be_wasm_asm(None, xa_be_wasm_slot_get(0, fx), i64(0), i64(0), call_fn("rt_call_clo", mc)),
+                    fx
+                ),
+                i32(0),
+                catch(xa_be_wasm_exit_tag()),
+                i32(1),
+                catch_all(),
+                i32(scr72),
+                i64(0),
+                mem(55, 3, 0),
+                xa_be_wasm_acc_append(dec_d),
+                xa_be_wasm_restore_state(sv, mc),
+                xa_be_wasm_acc_append(tg_rest),
+                rethrow(0),
+                end(),
+                if_(126),
+                xa_be_wasm_acc_append(err_vec),
+                else_(),
+                xa_be_wasm_acc_append(dec_d),
+                xa_be_wasm_acc_append(ok_vec),
+                end()
+            )
+        )
+        return [
+            xa_append_fast(xa_be_wasm_gen_locals(), xa_append_fast(xa_be_wasm_state_locals(), [126, 126])),
+            xa_be_wasm_asm(
+                None,
+                lget(0),
+                i64(7),
+                op(131),
+                i64(4),
+                op(82),
+                xa_be_wasm_acc_append(
+                    (
+                        xa_be_wasm_asm(None, if_(64), call_fn("rt_wasm_bad_try_trap", mc), i64(7), ret(), end())
+                        if al_truthy(noeh)
+                        else xa_be_wasm_asm(None, trap_if("rt_wasm_bad_try_trap", mc))
+                    )
+                ),
+                xa_be_wasm_pro(fx, mc),
+                xa_be_wasm_slot_put(0, xa_obj_wasm_local_get(0, None), fx),
+                xa_be_wasm_slot_put(1, xa_obj_wasm_i64_const(7, None), fx),
+                xa_be_wasm_save_state(sv, mc),
+                xa_be_wasm_acc_append(tg_save),
+                i32(scr24),
+                i32(0),
+                mem(54, 2, 0),
+                i32(scr72),
+                i64(0),
+                mem(55, 3, 0),
+                i32(le),
+                i32(0),
+                mem(58, 0, 0),
+                i32(scr56),
+                i32(scr56),
+                mem(40, 2, 0),
+                i32(1),
+                op(106),
+                mem(54, 2, 0),
+                xa_be_wasm_acc_append(core),
+                xa_be_wasm_epi(fx, mc)
+            )
+        ]
+
+# Body of `alien_gc_stats(out_ptr: i32) -> i32`: bounds-checks `[out_ptr, out_ptr + 40)` against `[4096, memory.size*64KiB)`
+# and writes `{bytes_alloc, bytes_live, bytes_peak, minor_cnt, major_cnt}` (5 x i64). Guards `nur_used` against arena `$hp`,
+# includes live direct old-space bump usage `old_bump - old_start`, and maintains monotonic `bytes_peak >= bytes_live`
+# in `scr+64` across both compact-TC and full-TC modules.
+def xa_be_wasm_gc_stats_body(mc):
+    tc = xa_be_wasm_tc_base()
+    scr64 = (xa_be_wasm_scratch(mc) + 64)
+    cm = xa_be_wasm_compact_mem_p(mc)
+    los_add = (None if al_truthy(cm) else xa_be_wasm_asm(None, i32((tc + 69992)), mem(41, 3, 0), op(124)))
+    pk_tc = (
+        None
+        if al_truthy(cm)
+        else xa_be_wasm_asm(
+            None,
+            i32((tc + 69968)),
+            mem(41, 3, 0),
+            ltee(4),
+            lget(2),
+            op(86),
+            if_(64),
+            lget(4),
+            lset(2),
+            end()
+        )
+    )
+    return [
+        [126, 126, 126, 126],
+        xa_be_wasm_asm(
+            None,
+            lget(0),
+            i32(4096),
+            op(73),
+            lget(0),
+            op(173),
+            i64(40),
+            op(124),
+            msize(),
+            op(173),
+            i64(16),
+            op(134),
+            op(86),
+            op(114),
+            if_(64),
+            i32(-1),
+            ret(),
+            end(),
+            i32((tc + 16)),
+            mem(41, 3, 0),
+            ltee(3),
+            i64(0),
+            op(82),
+            gget(xa_be_wasm_g_hp()),
+            lget(3),
+            op(90),
+            op(113),
+            gget(xa_be_wasm_g_hp()),
+            i32((tc + 24)),
+            mem(41, 3, 0),
+            op(88),
+            op(113),
+            if_(126),
+            gget(xa_be_wasm_g_hp()),
+            lget(3),
+            op(125),
+            else_(),
+            i64(0),
+            end(),
+            lset(1),
+            lget(0),
+            i32((tc + 160)),
+            mem(41, 3, 0),
+            lget(1),
+            op(124),
+            mem(55, 3, 0),
+            i32((tc + 40)),
+            mem(41, 3, 0),
+            ltee(3),
+            i64(0),
+            op(82),
+            i32((tc + 56)),
+            mem(41, 3, 0),
+            ltee(4),
+            lget(3),
+            op(90),
+            op(113),
+            lget(4),
+            i32((tc + 48)),
+            mem(41, 3, 0),
+            op(88),
+            op(113),
+            if_(126),
+            lget(4),
+            lget(3),
+            op(125),
+            else_(),
+            i64(0),
+            end(),
+            ltee(4),
+            i32((tc + 168)),
+            mem(41, 3, 0),
+            ltee(3),
+            op(86),
+            if_(126),
+            lget(4),
+            else_(),
+            lget(3),
+            end(),
+            lget(1),
+            op(124),
+            xa_be_wasm_acc_append(los_add),
+            lset(3),
+            lget(0),
+            lget(3),
+            mem(55, 3, 8),
+            i32(scr64),
+            mem(41, 3, 0),
+            lset(2),
+            xa_be_wasm_acc_append(pk_tc),
+            lget(3),
+            lget(2),
+            op(86),
+            if_(64),
+            lget(3),
+            lset(2),
+            i32(scr64),
+            lget(2),
+            mem(55, 3, 0),
+            end(),
+            lget(0),
+            lget(2),
+            mem(55, 3, 16),
+            lget(0),
+            i32((tc + 144)),
+            mem(41, 3, 0),
+            mem(55, 3, 24),
+            lget(0),
+            i32((tc + 152)),
+            mem(41, 3, 0),
+            mem(55, 3, 32),
+            i32(0)
+        )
+    ]
+
+# Body of `rt_wasm_reenter_push`: called lazily ONLY when an export/helper re-enters Wasm while `$act == 2`.
+# Pushes an 80-byte recovery record onto the shadow stack saving `{prev_imp_rec, $fp, arena_depth, ffi_top, cstr_top,
+# try_depth|err_flag, $tg_ssp, $tg_state, try_err_val}`, clears try/tg cells, sets `$imp_rec = rec`, `$act = 1`.
+def xa_be_wasm_reenter_push_body(mc):
+    cm = xa_be_wasm_compact_mem_p(mc)
+    tg_p = xa_be_wasm_has_tg_p(mc)
+    try_p = xa_be_wasm_uses_try_p(mc)
+    scr = xa_be_wasm_scratch(mc)
+    scr56 = (scr + 56)
+    scr60 = (scr + 60)
+    scr72 = (scr + 72)
+    st_fn = (
+        "rt_wasm_stack_trap"
+        if (xa_be_wasm_fn_info("rt_sb_stack_err", mc) is None)
+        else "rt_sb_stack_err"
+    )
+    ad_fr = (
+        xa_obj_wasm_i64_const(0, None)
+        if al_truthy(cm)
+        else xa_be_wasm_asm(None, i32(xa_be_wasm_tc_arena_depth()), mem(41, 3, 0))
+    )
+    fc_fr = (
+        xa_obj_wasm_i64_const(0, None)
+        if al_truthy(cm)
+        else xa_be_wasm_asm(None, i32(xa_be_wasm_tc_ffi_top()), mem(41, 3, 0))
+    )
+    cs_fr = (
+        xa_obj_wasm_i64_const(0, None)
+        if al_truthy(cm)
+        else xa_be_wasm_asm(None, i32(xa_be_wasm_tc_cstr_top()), mem(41, 3, 0))
+    )
+    return xa_be_wasm_asm(
+        None,
+        gget(xa_be_wasm_g_ssp()),
+        i64(xa_be_wasm_host_rec_size()),
+        op(125),
+        ltee(0),
+        i64(xa_be_wasm_shadow_soft_mc(mc)),
+        op(83),
+        if_(64),
+        call_fn(st_fn, mc),
+        xa_be_wasm_acc_append(
+            (
+                xa_be_wasm_asm(None, i32(scr60), i32(0), mem(54, 2, 0))
+                if al_truthy(xa_be_wasm_try_noeh_p(mc))
+                else None
+            )
+        ),
+        unreach(),
+        end(),
+        lget(0),
+        gset(xa_be_wasm_g_ssp()),
+        lget(0),
+        op(167),
+        gget(xa_be_wasm_g_imp_rec()),
+        mem(55, 3, 0),
+        lget(0),
+        op(167),
+        gget(xa_be_wasm_g_fp()),
+        mem(55, 3, 8),
+        lget(0),
+        op(167),
+        xa_be_wasm_acc_append(ad_fr),
+        mem(55, 3, 16),
+        lget(0),
+        op(167),
+        xa_be_wasm_acc_append(fc_fr),
+        mem(55, 3, 24),
+        lget(0),
+        op(167),
+        xa_be_wasm_acc_append(cs_fr),
+        mem(55, 3, 32),
+        xa_be_wasm_acc_append(
+            (
+                xa_be_wasm_asm(
+                    None,
+                    lget(0),
+                    op(167),
+                    i32(scr56),
+                    mem(40, 2, 0),
+                    mem(54, 2, 40),
+                    lget(0),
+                    op(167),
+                    i32(scr60),
+                    mem(40, 2, 0),
+                    mem(54, 2, 44),
+                    lget(0),
+                    op(167),
+                    i32(scr72),
+                    mem(41, 3, 0),
+                    mem(55, 3, 64),
+                    i32(scr56),
+                    i32(0),
+                    mem(54, 2, 0),
+                    i32(scr60),
+                    i32(0),
+                    mem(54, 2, 0),
+                    i32(scr72),
+                    i64(0),
+                    mem(55, 3, 0)
+                )
+                if al_truthy(try_p)
+                else None
+            )
+        ),
+        xa_be_wasm_acc_append(
+            (
+                xa_be_wasm_asm(
+                    None,
+                    lget(0),
+                    op(167),
+                    gget(xa_be_wasm_g_tg_ssp()),
+                    mem(55, 3, 48),
+                    lget(0),
+                    op(167),
+                    gget(xa_be_wasm_g_tg_state()),
+                    mem(55, 3, 56),
+                    i64(0),
+                    gset(xa_be_wasm_g_tg_ssp()),
+                    i64(0),
+                    gset(xa_be_wasm_g_tg_state())
+                )
+                if al_truthy(tg_p)
+                else None
+            )
+        ),
+        lget(0),
+        gset(xa_be_wasm_g_imp_rec()),
+        i32(1),
+        gset(xa_be_wasm_g_act())
+    )
+
+# Body of `rt_wasm_reenter_pop`: called on export/helper exit when `$imp_rec != 0`, restoring the suspended outer
+# host-import caller's `$ssp`, `$fp`, arenas, FFI, c-str, `try_depth`/`err_flag`/`try_err_val`, `$tg_*`, `$imp_rec`, and `$act = 2`.
+def xa_be_wasm_reenter_pop_body(mc):
+    tg_p = xa_be_wasm_has_tg_p(mc)
+    try_p = xa_be_wasm_uses_try_p(mc)
+    scr = xa_be_wasm_scratch(mc)
+    scr56 = (scr + 56)
+    scr60 = (scr + 60)
+    scr72 = (scr + 72)
+    return xa_be_wasm_asm(
+        None,
+        xa_be_wasm_restore_imp_rec(mc),
+        xa_be_wasm_acc_append(
+            (
+                xa_be_wasm_asm(
+                    None,
+                    i32(scr56),
+                    lget(0),
+                    mem(40, 2, 40),
+                    mem(54, 2, 0),
+                    i32(scr60),
+                    lget(0),
+                    mem(40, 2, 44),
+                    mem(54, 2, 0),
+                    i32(scr72),
+                    lget(0),
+                    mem(41, 3, 64),
+                    mem(55, 3, 0)
+                )
+                if al_truthy(try_p)
+                else None
+            )
+        ),
+        xa_be_wasm_acc_append(
+            (
+                xa_be_wasm_asm(
+                    None,
+                    lget(0),
+                    mem(41, 3, 48),
+                    gset(xa_be_wasm_g_tg_ssp()),
+                    lget(0),
+                    mem(41, 3, 56),
+                    gset(xa_be_wasm_g_tg_state())
+                )
+                if al_truthy(tg_p)
+                else None
+            )
+        ),
+        i32(2),
+        gset(xa_be_wasm_g_act()),
+        lget(0),
+        mem(41, 3, 0),
+        gset(xa_be_wasm_g_imp_rec()),
+        lget(0),
+        op(173),
+        i64(xa_be_wasm_host_rec_size()),
+        op(124),
+        gset(xa_be_wasm_g_ssp())
+    )
+
+# Extra `xa-try` string-stashing helpers (`rt_try_stash_str`, `rt_try_stash_argv`) preserving untruncated caught
+# `(error ...)` messages of any length (parsed from compact source via `xa-std-parse-lisp`: 0 B quote-init `.text`).
+def xa_be_wasm_diet_try_stash_routines(arena_p):
+    return xa_std_parse_lisp(
+        ("(routine \"rt_try_stash_str\" ((s val)) -> (i64) (attrs noguard) (let ((sc i64 (sym-addr \"rt_wasm_scratch_cells\"))) (if (or (== (zext i64 (load i32 (i64->ptr (+ sc 56)) 0)) 0) (!= (and (val->i64 s) 7) 2)) (ret 0)) " + (
+            "(if (!= (tc-load arena-depth) 0) (let ((n i64 (load i64 (i64->ptr (- (val->i64 s) 2)) 8))) (if (<= n 4084) (ret 0)) (let* ((sz i64 (and (+ n 24) -8)) (p i64 (call \"rt_old_alloc\" sz)) (pp ptr (i64->ptr p))) (store i64 pp 0 (or (shl sz 8) 16)) (store i64 pp 8 n) (store i64 pp (- sz 8) 0) (memcpy (i64->ptr (+ p 16)) (i64->ptr (+ (- (val->i64 s) 2) 16)) n) (store i64 (i64->ptr (+ sc 72)) 0 (or p 2)) (ret 1)))) "
+            if al_truthy(arena_p)
+            else ""
+        ) + "(store i64 (i64->ptr (+ sc 72)) 0 (val->i64 s)) (ret 1))) (routine \"rt_try_stash_argv\" ((argc i64) (av i64)) -> () (attrs noguard) (let ((sc i64 (sym-addr \"rt_wasm_scratch_cells\"))) (if (or (== (zext i64 (load i32 (i64->ptr (+ sc 56)) 0)) 0) (< (zext i64 (load i32 (i64->ptr (+ sc 24)) 0)) 4095) (<= argc 1) (u> argc 67108862)) (ret)) (let* ((vsz i64 (+ 16 (shl argc 3))) (vp i64 (call \"rt_alloc\" vsz)) (vpp ptr (i64->ptr vp)) (vv val (i64->val (or vp 5))) (i i64 0) (tot i64 (- argc 1))) (store i64 vpp 0 (or (shl vsz 8) 104)) (store i64 vpp 8 argc) (while (< i argc) (storex val vpp i 8 16 (nil)) (set! i (+ i 1))) (set! i 0) (while (< i argc) (let* ((a val (loadx val (i64->ptr av) i 8 0)) (s val (if (== (and (val->i64 a) 7) 2) a (call \"rt_b_format_sexp\" a)))) (set! tot (+ tot (load i64 (i64->ptr (- (val->i64 s) 2)) 8))) (if (u> tot 536870880) (ret)) (call-void \"rt_rem_slot\" (+ (- (val->i64 vv) 5) (+ 16 (shl i 3))) (val->i64 s))) (set! i (+ i 1))) (let ((out val (nil)) (dst i64 0) (pos i64 0)) " + (
+            "(if (!= (tc-load arena-depth) 0) (let* ((sz i64 (and (+ tot 24) -8)) (p i64 (call \"rt_old_alloc\" sz)) (pp ptr (i64->ptr p))) (store i64 pp 0 (or (shl sz 8) 16)) (store i64 pp 8 tot) (store i64 pp (- sz 8) 0) (set! out (i64->val (or p 2)))) (set! out (call \"rt_str_alloc\" tot))) "
+            if al_truthy(arena_p)
+            else "(set! out (call \"rt_str_alloc\" tot)) "
+        ) + "(set! dst (+ (- (val->i64 out) 2) 16)) (set! i 0) (while (< i argc) (if (> i 0) (progn (store i8 (i64->ptr dst) pos (trunc i8 32)) (set! pos (+ pos 1)))) (let* ((s val (loadx val (i64->ptr (- (val->i64 vv) 5)) i 8 16)) (so i64 (- (val->i64 s) 2)) (sl i64 (load i64 (i64->ptr so) 8))) (memcpy (i64->ptr (+ dst pos)) (i64->ptr (+ so 16)) sl) (set! pos (+ pos sl))) (set! i (+ i 1))) (store i64 (i64->ptr (+ sc 72)) 0 (val->i64 out))))))")
+    )
 

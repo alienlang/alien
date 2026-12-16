@@ -7,6 +7,7 @@
 xa_be_wasm_outlined_frame_p(Fx, Mc) ->
     Ng = maps:get("noguard", Fx, nil),
     ((not al_truthy(maps:get("has-hnd", Fx, nil))) andalso
+        (not al_truthy(xa_be_wasm_try_noeh_p(Mc))) andalso
         (not al_null(xa_be_wasm_fn_info("__wasm_epi", Mc))) andalso
         (not al_null(xa_be_wasm_fn_info("__wasm_epi1", Mc))) andalso
         (not al_null(xa_be_wasm_fn_info(
@@ -454,121 +455,164 @@ xa_be_wasm_pro(Fx, Mc, Acc) ->
             Tot = al_wrap((al_wrap((8 * al_wrap((N + 2)))) + Rb)),
             Ng = maps:get("noguard", Fx, nil),
             OutP = xa_be_wasm_outlined_frame_p(Fx, Mc),
-            case (al_truthy(OutP) andalso (N =:= 0) andalso (Rb =:= 0)) of
-                true -> _Chk = case (Tot =:= 16) of
-                    true -> true;
-                    false -> error("xa-be-wasm: __wasm_pro0 requires tot == 16")
+            case ((not al_truthy(OutP)) andalso al_truthy(maps:get("ssp-only", Fx, nil))) of
+                true -> Ta = maps:get("ta", Fx, nil),
+                Nat = case al_truthy(maps:get("ssp384", Fx, nil)) of
+                    true -> 384;
+                    false -> maps:get("nat", Fx, nil)
                 end,
-                xa_obj_wasm_call(
-                    al_nth(0, xa_be_wasm_fn_info(
-                        case al_truthy(Ng) of
-                            true -> "__wasm_pro0_ng";
-                            false -> "__wasm_pro0"
-                        end,
-                        Mc
-                    )),
-                    Acc
+                Lim = case al_truthy(Ng) of
+                    true -> xa_be_wasm_shadow_lo_mc(Mc);
+                    false -> xa_be_wasm_shadow_soft_mc(Mc)
+                end,
+                Err = xa_be_wasm_fidx(
+                    case al_truthy(Ng) of
+                        true -> "rt_wasm_stack_trap";
+                        false -> "rt_sb_stack_err"
+                    end,
+                    Mc
+                ),
+                xa_be_wasm_asm(
+                    Acc,
+                    gget(xa_be_wasm_g_ssp()),
+                    i64(Nat),
+                    op(125),
+                    ltee(Ta),
+                    i64(Lim),
+                    op(83),
+                    nil,
+                    call(Err),
+                    xa_be_wasm_acc_append(
+                        case al_truthy(xa_be_wasm_try_noeh_p(Mc)) of
+                            true -> xa_obj_wasm_return(xa_be_wasm_push_zero_rets(maps:get("res", Fx, nil), nil));
+                            false -> xa_obj_wasm_unreachable(nil)
+                        end
+                    ),
+                    end_(),
+                    lget(Ta),
+                    gset(xa_be_wasm_g_ssp())
                 );
-                false -> case (al_truthy(OutP) andalso
-                    al_truthy(maps:get("ssp-only", Fx, nil)) andalso
-                    al_truthy(maps:get("ssp384", Fx, nil))) of
-                    true -> xa_obj_wasm_call(
+                false -> case (al_truthy(OutP) andalso (N =:= 0) andalso (Rb =:= 0)) of
+                    true -> _Chk = case (Tot =:= 16) of
+                        true -> true;
+                        false -> error("xa-be-wasm: __wasm_pro0 requires tot == 16")
+                    end,
+                    xa_obj_wasm_call(
                         al_nth(0, xa_be_wasm_fn_info(
                             case al_truthy(Ng) of
-                                true -> "__wasm_pro_ssp384_ng";
-                                false -> "__wasm_pro_ssp384"
+                                true -> "__wasm_pro0_ng";
+                                false -> "__wasm_pro0"
                             end,
                             Mc
                         )),
                         Acc
                     );
-                    false -> case (al_truthy(OutP) andalso al_truthy(maps:get("ssp-only", Fx, nil))) of
-                        true -> xa_be_wasm_asm(
-                            Acc,
-                            i32(maps:get("nat", Fx, nil)),
-                            call(
-                                al_nth(0, xa_be_wasm_fn_info(
+                    false -> case (al_truthy(OutP) andalso
+                        al_truthy(maps:get("ssp-only", Fx, nil)) andalso
+                        al_truthy(maps:get("ssp384", Fx, nil))) of
+                        true -> xa_obj_wasm_call(
+                            al_nth(0, xa_be_wasm_fn_info(
+                                case al_truthy(Ng) of
+                                    true -> "__wasm_pro_ssp384_ng";
+                                    false -> "__wasm_pro_ssp384"
+                                end,
+                                Mc
+                            )),
+                            Acc
+                        );
+                        false -> case (al_truthy(OutP) andalso al_truthy(maps:get("ssp-only", Fx, nil))) of
+                            true -> xa_be_wasm_asm(
+                                Acc,
+                                i32(maps:get("nat", Fx, nil)),
+                                call(
+                                    al_nth(0, xa_be_wasm_fn_info(
+                                        case al_truthy(Ng) of
+                                            true -> "__wasm_pro_nat_ng";
+                                            false -> "__wasm_pro_nat"
+                                        end,
+                                        Mc
+                                    ))
+                                )
+                            );
+                            false -> case al_truthy(OutP) of
+                                true -> Pinfo = xa_be_wasm_fn_info(
                                     case al_truthy(Ng) of
-                                        true -> "__wasm_pro_nat_ng";
-                                        false -> "__wasm_pro_nat"
+                                        true -> "__wasm_pro_ng";
+                                        false -> "__wasm_pro"
                                     end,
                                     Mc
-                                ))
-                            )
-                        );
-                        false -> case al_truthy(OutP) of
-                            true -> Pinfo = xa_be_wasm_fn_info(
-                                case al_truthy(Ng) of
-                                    true -> "__wasm_pro_ng";
-                                    false -> "__wasm_pro"
+                                ),
+                                A0 = xa_be_wasm_asm(Acc, i32(Rb), i32(N), call(al_nth(0, Pinfo))),
+                                case ((Rb > 0) andalso (al_len(maps:get("alloca", Fx, nil)) > 0)) of
+                                    true ->
+                                        xa_be_wasm_asm(
+                                            A0,
+                                            ltee(maps:get("tsb", Fx, nil)),
+                                            i32(Rb),
+                                            op(107),
+                                            lset(maps:get("tlow", Fx, nil))
+                                        );
+                                    false -> xa_obj_wasm_local_set(maps:get("tsb", Fx, nil), A0)
+                                end;
+                                false -> Ta_1 = maps:get("ta", Fx, nil),
+                                Lim_1 = case al_truthy(Ng) of
+                                    true -> xa_be_wasm_shadow_lo_mc(Mc);
+                                    false -> xa_be_wasm_shadow_soft_mc(Mc)
                                 end,
-                                Mc
-                            ),
-                            A0 = xa_be_wasm_asm(Acc, i32(Rb), i32(N), call(al_nth(0, Pinfo))),
-                            case ((Rb > 0) andalso (al_len(maps:get("alloca", Fx, nil)) > 0)) of
-                                true ->
-                                    xa_be_wasm_asm(
-                                        A0,
-                                        ltee(maps:get("tsb", Fx, nil)),
-                                        i32(Rb),
-                                        op(107),
-                                        lset(maps:get("tlow", Fx, nil))
-                                    );
-                                false -> xa_obj_wasm_local_set(maps:get("tsb", Fx, nil), A0)
-                            end;
-                            false -> Ta = maps:get("ta", Fx, nil),
-                            Lim = case al_truthy(Ng) of
-                                true -> xa_be_wasm_shadow_lo_mc(Mc);
-                                false -> xa_be_wasm_shadow_soft_mc(Mc)
-                            end,
-                            Err = xa_be_wasm_fidx(
-                                case al_truthy(Ng) of
-                                    true -> "rt_wasm_stack_trap";
-                                    false -> "rt_sb_stack_err"
+                                Err_1 = xa_be_wasm_fidx(
+                                    case al_truthy(Ng) of
+                                        true -> "rt_wasm_stack_trap";
+                                        false -> "rt_sb_stack_err"
+                                    end,
+                                    Mc
+                                ),
+                                A0_1 = xa_be_wasm_asm(
+                                    Acc,
+                                    gget(xa_be_wasm_g_ssp()),
+                                    i64(Tot),
+                                    op(125),
+                                    ltee(Ta_1),
+                                    i64(Lim_1),
+                                    op(83),
+                                    nil,
+                                    call(Err_1),
+                                    xa_be_wasm_acc_append(
+                                        case al_truthy(xa_be_wasm_try_noeh_p(Mc)) of
+                                            true -> xa_obj_wasm_return(xa_be_wasm_push_zero_rets(maps:get("res", Fx, nil), nil));
+                                            false -> xa_obj_wasm_unreachable(nil)
+                                        end
+                                    ),
+                                    end_(),
+                                    lget(Ta_1),
+                                    op(167),
+                                    lset(maps:get("tlow", Fx, nil)),
+                                    lget(Ta_1),
+                                    i64(Rb),
+                                    op(124),
+                                    op(167),
+                                    lset(maps:get("tsb", Fx, nil)),
+                                    gget(xa_be_wasm_g_fp()),
+                                    lset(maps:get("tprev", Fx, nil)),
+                                    lget(maps:get("tsb", Fx, nil)),
+                                    lget(maps:get("tprev", Fx, nil)),
+                                    mem(55, 3, al_wrap((8 * al_wrap((N + 1))))),
+                                    lget(maps:get("tsb", Fx, nil)),
+                                    i64(N),
+                                    mem(55, 3, al_wrap((8 * N)))
+                                ),
+                                A1 = case (N > 0) of
+                                    true -> xa_be_wasm_asm(A0_1, lget(maps:get("tsb", Fx, nil)), i32(0), i32(al_wrap((8 * N))), mfill());
+                                    false -> A0_1
                                 end,
-                                Mc
-                            ),
-                            A0_1 = xa_be_wasm_asm(
-                                Acc,
-                                gget(xa_be_wasm_g_ssp()),
-                                i64(Tot),
-                                op(125),
-                                ltee(Ta),
-                                i64(Lim),
-                                op(83),
-                                nil,
-                                call(Err),
-                                unreach(),
-                                end_(),
-                                lget(Ta),
-                                op(167),
-                                lset(maps:get("tlow", Fx, nil)),
-                                lget(Ta),
-                                i64(Rb),
-                                op(124),
-                                op(167),
-                                lset(maps:get("tsb", Fx, nil)),
-                                gget(xa_be_wasm_g_fp()),
-                                lset(maps:get("tprev", Fx, nil)),
-                                lget(maps:get("tsb", Fx, nil)),
-                                lget(maps:get("tprev", Fx, nil)),
-                                mem(55, 3, al_wrap((8 * al_wrap((N + 1))))),
-                                lget(maps:get("tsb", Fx, nil)),
-                                i64(N),
-                                mem(55, 3, al_wrap((8 * N)))
-                            ),
-                            A1 = case (N > 0) of
-                                true -> xa_be_wasm_asm(A0_1, lget(maps:get("tsb", Fx, nil)), i32(0), i32(al_wrap((8 * N))), mfill());
-                                false -> A0_1
-                            end,
-                            _Th1 = A1,
-                            _Th2 = xa_obj_wasm_local_get(maps:get("tsb", Fx, nil), _Th1),
-                            _Th3 = xa_obj_wasm_op(173, _Th2),
-                            _Th4 = xa_obj_wasm_i64_const(al_wrap((8 * al_wrap((N + 1)))), _Th3),
-                            _Th5 = xa_obj_wasm_op(124, _Th4),
-                            _Th6 = xa_obj_wasm_global_set(xa_be_wasm_g_fp(), _Th5),
-                            _Th7 = xa_obj_wasm_local_get(Ta, _Th6),
-                            xa_obj_wasm_global_set(xa_be_wasm_g_ssp(), _Th7)
+                                _Th1 = A1,
+                                _Th2 = xa_obj_wasm_local_get(maps:get("tsb", Fx, nil), _Th1),
+                                _Th3 = xa_obj_wasm_op(173, _Th2),
+                                _Th4 = xa_obj_wasm_i64_const(al_wrap((8 * al_wrap((N + 1)))), _Th3),
+                                _Th5 = xa_obj_wasm_op(124, _Th4),
+                                _Th6 = xa_obj_wasm_global_set(xa_be_wasm_g_fp(), _Th5),
+                                _Th7 = xa_obj_wasm_local_get(Ta_1, _Th6),
+                                xa_obj_wasm_global_set(xa_be_wasm_g_ssp(), _Th7)
+                            end
                         end
                     end
                 end
@@ -951,8 +995,9 @@ xa_be_wasm_guard_ret(Tg, Pvt, Fx, Mc, Acc) ->
                 false ->
                     _Th1 = Acc,
                     _Th2 = xa_be_wasm_conv(Pvt, 126, _Th1),
-                    _Th3 = xa_obj_wasm_i64_const(Tg, _Th2),
-                    xa_obj_wasm_call(al_nth(0, xa_be_wasm_fn_info("rt_wasm_retguard", Mc)), _Th3)
+                    _Th3 = xa_be_wasm_try_chk(Fx, Mc, _Th2),
+                    _Th4 = xa_obj_wasm_i64_const(Tg, _Th3),
+                    xa_obj_wasm_call(al_nth(0, xa_be_wasm_fn_info("rt_wasm_retguard", Mc)), _Th4)
             end,
             _Th1_1 = A1,
             _Th2_1 = xa_obj_wasm_i32_const(1, _Th1_1),
@@ -1022,7 +1067,7 @@ xa_be_wasm_emit_tailcall_clo(Tm, Fx, Mc, Acc) ->
     lset(Ti2),
     op(26),
     op(26),
-    op(26),
+    lset(Ta),
     xa_be_wasm_epi(Fx, al_cdr(R2)),
     gget(xa_be_wasm_g_tg_ssp()),
     gget(xa_be_wasm_g_ssp()),
@@ -1091,16 +1136,23 @@ xa_be_wasm_lower_term(Tm, Bi, Fx, Mc, Acc) ->
                                         case (xa_list_len(Targs) =:= 1) of
                                             true ->
                                                 R_1 = xa_be_wasm_ops(Targs, [126], Fx, Mc, Acc),
-                                                al_cons(xa_obj_wasm_unreachable(xa_obj_wasm_call(al_nth(0, xa_be_wasm_fn_info("rt_err_val", al_cdr(R_1))), al_car(R_1))), al_cdr(R_1));
+                                                A1 = xa_obj_wasm_call(al_nth(0, xa_be_wasm_fn_info("rt_err_val", al_cdr(R_1))), al_car(R_1)),
+                                                al_cons(case al_truthy(xa_be_wasm_try_noeh_p(al_cdr(R_1))) of
+    true -> xa_be_wasm_try_ret(Fx, al_cdr(R_1), A1);
+    false -> xa_obj_wasm_unreachable(A1)
+end, al_cdr(R_1));
                                             false ->
                                                 R_2 = xa_be_wasm_stage(Targs, 0, Fx, Mc, Acc),
-                                                al_cons(begin
-    _Th1 = al_car(R_2),
-    _Th2 = xa_obj_wasm_i64_const(xa_list_len(Targs), _Th1),
-    _Th3 = xa_be_wasm_argv32(Fx, _Th2),
-    _Th4 = xa_obj_wasm_op(173, _Th3),
-    _Th5 = xa_obj_wasm_call(al_nth(0, xa_be_wasm_fn_info("rt_b_error", al_cdr(R_2))), _Th4),
-    xa_obj_wasm_unreachable(_Th5)
+                                                A1_1 = begin
+                                                    _Th1 = al_car(R_2),
+                                                    _Th2 = xa_obj_wasm_i64_const(xa_list_len(Targs), _Th1),
+                                                    _Th3 = xa_be_wasm_argv32(Fx, _Th2),
+                                                    _Th4 = xa_obj_wasm_op(173, _Th3),
+                                                    xa_obj_wasm_call(al_nth(0, xa_be_wasm_fn_info("rt_b_error", al_cdr(R_2))), _Th4)
+                                                end,
+                                                al_cons(case al_truthy(xa_be_wasm_try_noeh_p(al_cdr(R_2))) of
+    true -> xa_be_wasm_try_ret(Fx, al_cdr(R_2), A1_1);
+    false -> xa_obj_wasm_unreachable(A1_1)
 end, al_cdr(R_2))
                                         end;
                                         false -> Fnm = xa_be_wasm_trap_fn(Kind),
@@ -1111,15 +1163,22 @@ end, al_cdr(R_2))
                                         end,
                                         Np = xa_list_len(al_nth(1, Info)),
                                         R_3 = xa_be_wasm_ops(xa_be_wasm_take_pad(al_cdr(Args), Np, nil), xa_be_wasm_info_pvts(Info), Fx, Mc, Acc),
-                                        A1 = xa_obj_wasm_call(al_nth(0, Info), al_car(R_3)),
+                                        A1_2 = xa_obj_wasm_call(al_nth(0, Info), al_car(R_3)),
                                         A2 = case al_null(xa_be_wasm_info_rvt(Info)) of
-                                            true -> A1;
-                                            false -> xa_obj_wasm_drop(A1)
+                                            true -> A1_2;
+                                            false -> xa_obj_wasm_drop(A1_2)
                                         end,
-                                        al_cons(xa_obj_wasm_unreachable(A2), al_cdr(R_3))
+                                        al_cons(case al_truthy(xa_be_wasm_try_noeh_p(al_cdr(R_3))) of
+    true -> xa_be_wasm_try_ret(Fx, al_cdr(R_3), A2);
+    false -> xa_obj_wasm_unreachable(A2)
+end, al_cdr(R_3))
                                     end;
                                     false -> case (Op =:= "unreachable") of
-                                        true -> al_cons(xa_obj_wasm_unreachable(xa_obj_wasm_call(al_nth(0, xa_be_wasm_fn_info("rt_err_type", Mc)), Acc)), Mc);
+                                        true -> A1_3 = xa_obj_wasm_call(al_nth(0, xa_be_wasm_fn_info("rt_err_type", Mc)), Acc),
+                                        al_cons(case al_truthy(xa_be_wasm_try_noeh_p(Mc)) of
+    true -> xa_be_wasm_try_ret(Fx, Mc, A1_3);
+    false -> xa_obj_wasm_unreachable(A1_3)
+end, Mc);
                                         false -> error(("unsupported on wasm32: AIR terminator " ++ Op))
                                     end
                                 end
@@ -2381,6 +2440,7 @@ xa_be_wasm_mk_fx(Fn, Dm, Flm, RtP, Mc) ->
             Ng_1 = xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "noguard"),
             case (al_truthy(Framed) andalso
                 (not al_truthy(HasHnd)) andalso
+                (not al_truthy(xa_be_wasm_try_noeh_p(Mc))) andalso
                 al_truthy(xa_be_wasm_o(Mc, "compact")) andalso
                 (not al_null(xa_be_wasm_fn_info("__wasm_epi", Mc))) andalso
                 (not al_null(xa_be_wasm_fn_info("__wasm_epi1", Mc))) andalso
@@ -2410,6 +2470,7 @@ xa_be_wasm_mk_fx(Fn, Dm, Flm, RtP, Mc) ->
             Ng_2 = xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "noguard"),
             case (al_truthy(Framed) andalso
                 (not al_truthy(HasHnd)) andalso
+                (not al_truthy(xa_be_wasm_try_noeh_p(Mc))) andalso
                 al_truthy(xa_be_wasm_o(Mc, "compact")) andalso
                 (not al_null(xa_be_wasm_fn_info("__wasm_epi", Mc))) andalso
                 (not al_null(xa_be_wasm_fn_info("__wasm_epi1", Mc))) andalso

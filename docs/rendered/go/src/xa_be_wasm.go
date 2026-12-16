@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 256 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 252 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -342,59 +342,19 @@ func xaBeWasmHasTgP(mc any) any {
 	return (mapp(fns) && (!(alGet(fns, "rt_wasm_retguard_state") == nil)))
 }
 
-// True when the module declares at least one `extern-c` host import and uses the `-O2`/non-compact 1-deep global fast path.
+// True when the module declares at least one `extern-c` host import (uses lazy `$act == 2` + `$g_pages` fast path).
 func xaBeWasmHasImpP(mc any) any {
 	imps := func() any { if mapp(mc) { return alGet(mc, "imports") }; return nil }()
-	return alAnd(
-		mapp(imps),
-		func() any {
-			return alAnd(
-				(alLen(imps) > 0),
-				func() any {
-					return alOr((!(alTruthy(xaBeWasmO(mc, "compact")))), func() any { return xaBeWasmO(mc, "o2") })
-				},
-			)
-		},
-	)
+	return (mapp(imps) && (alLen(imps) > 0))
 }
 
-// First global index of the optional 6-global host-import fast-path bank (sits right after optional tail-guard globals).
-func xaBeWasmGImpBase(mc any) any {
+// Cached linear-memory page count global (`i32`, sits right after optional tail-guard globals).
+func xaBeWasmGPages(mc any) any {
 	if alTruthy(xaBeWasmHasTgP(mc)) {
 		return 30
 	} else {
 		return 28
 	}
-}
-
-// Cached linear-memory page count global (`i32`) for zero-call host-return memory-growth checks.
-func xaBeWasmGPages(mc any) any {
-	return xaBeWasmGImpBase(mc)
-}
-
-// 1-deep global host-import saved `$ssp` slot.
-func xaBeWasmGFastSsp(mc any) any {
-	return alWrap((xaBeWasmGImpBase(mc) + 1))
-}
-
-// 1-deep global host-import saved `$fp` slot.
-func xaBeWasmGFastFp(mc any) any {
-	return alWrap((xaBeWasmGImpBase(mc) + 2))
-}
-
-// 1-deep global host-import saved arena-depth slot.
-func xaBeWasmGFastAd(mc any) any {
-	return alWrap((xaBeWasmGImpBase(mc) + 3))
-}
-
-// 1-deep global host-import saved FFI-cleanup-head slot.
-func xaBeWasmGFastFc(mc any) any {
-	return alWrap((xaBeWasmGImpBase(mc) + 4))
-}
-
-// 1-deep global host-import saved c-str-scratch-top slot.
-func xaBeWasmGFastCs(mc any) any {
-	return alWrap((xaBeWasmGImpBase(mc) + 5))
 }
 
 // Lowest shadow-stack address ordinary functions may allocate down to; the 64 KiB red zone below it is reserved for
@@ -423,10 +383,10 @@ func xaBeWasmTcArenaSave() any {
 	return alWrap((xaBeWasmTcBase() + 70088))
 }
 
-// Bytes of a host import record on the shadow stack: {prev record, $fp, arena depth, FFI cleanup head, c-str scratch
-// top, $act} at offsets 0..40.
+// Bytes of a lazy re-entry host import record on the shadow stack: {prev record, $fp, arena depth, FFI cleanup head,
+// c-str scratch top, try_depth|err_flag, $tg_ssp, $tg_state} (aligned to 80 bytes).
 func xaBeWasmHostRecSize() any {
-	return 48
+	return 80
 }
 
 // Static message reported by rt_wasm_oob_trap (formatted like rt_fatal_str output).
@@ -437,6 +397,11 @@ func xaBeWasmMsgOob() any {
 // Static message reported by rt_wasm_stack_trap when the shadow stack floor is reached.
 func xaBeWasmMsgStk() any {
 	return "LispError: Stack overflow\n"
+}
+
+// Static message reported when `xa-try` receives a non-function argument (matches native x86-64/AArch64).
+func xaBeWasmMsgBadTry() any {
+	return "LispError: xa-try expects a 0-arg function\n"
 }
 
 // Type index of the uniform closure signature (env i64, argv i32, argc i32) -> i64.
@@ -568,6 +533,14 @@ func xaBeWasmAsmStep(form any) any {
 					[]any{alSym("xa-obj-wasm-if"), 64},
 					[]any{alSym("xa-obj-wasm-call"), []any{alSym("xa-be-wasm-fidx"), alHead(a), alHead(alTail(a))}},
 					[]any{alSym("xa-obj-wasm-unreachable")},
+					[]any{alSym("xa-obj-wasm-end")},
+				},
+			),
+			"trap-if-r"(
+				[]any{
+					[]any{alSym("xa-obj-wasm-if"), 64},
+					[]any{alSym("xa-obj-wasm-call"), []any{alSym("xa-be-wasm-fidx"), alHead(a), nth(2, a)}},
+					[]any{alSym("xa-be-wasm-trap-tail"), nth(1, a), nth(2, a)},
 					[]any{alSym("xa-obj-wasm-end")},
 				},
 			),
@@ -1476,6 +1449,81 @@ func xaBeWasmRtOverrideRoutines() any {
 			[]any{alSym("i64")},
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{alSym("ret"), 0},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_fatal_nl",
+			[]any{[]any{alSym("msg"), alSym("val")}},
+			alSym("->"),
+			nil,
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{alSym("obj"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("msg")}, 2}},
+					[]any{
+						alSym("n"),
+						alSym("i64"),
+						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("obj")}, 8},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym(">"), alSym("n"), 0},
+					[]any{
+						alSym("if"),
+						[]any{
+							alSym("=="),
+							[]any{
+								alSym("zext"),
+								alSym("i64"),
+								[]any{
+									alSym("load"),
+									alSym("i8"),
+									[]any{alSym("i64->ptr"), alSym("obj")},
+									[]any{alSym("+"), 15, alSym("n")},
+								},
+							},
+							10,
+						},
+						[]any{alSym("ret")},
+					},
+				},
+				[]any{alSym("call-void"), "rt_write_cstr", -3, []any{alSym("data"), "rt_d_nl"}},
+				[]any{alSym("ret")},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_b_print_err",
+			[]any{[]any{alSym("argc"), alSym("i64")}, []any{alSym("argv"), alSym("ptr")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("tailcall"), "rt_print_fd", -2, alSym("argc"), alSym("argv")},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_b_print_err_str",
+			[]any{[]any{alSym("s"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{
+				alSym("if"),
+				[]any{
+					alSym("and"),
+					[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+					[]any{alSym("=="), []any{alSym("and"), []any{alSym("tc-load"), alSym("caps-mask")}, 1}, 0},
+				},
+				[]any{alSym("call-void"), "rt_sb_cap_err"},
+			},
+			[]any{
+				alSym("if"),
+				[]any{alSym("!="), []any{alSym("and"), []any{alSym("val->i64"), alSym("s")}, 7}, 2},
+				[]any{alSym("call-void"), "rt_err_type"},
+			},
+			[]any{alSym("call-void"), "rt_write_cstr", -2, alSym("s")},
+			[]any{alSym("call-void"), "rt_write_cstr", -2, []any{alSym("data"), "rt_d_nl"}},
+			[]any{alSym("ret"), alSym("s")},
 		},
 		[]any{
 			alSym("routine"),
@@ -2813,7 +2861,7 @@ func xaBeWasmCompactSpecs() any {
 func xaBeWasmStubSpecs() any {
 	return xaAppendFast(
 		xaBeWasmCompactSpecs(),
-		xaBeWasmParseStubsStr("rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_lib_run_trim_gc_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:-:- __wasm_host_enter_nest:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- rt_wasm_shadow_avail:-:6 "),
+		xaBeWasmParseStubsStr("rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_b_xa_try:v:v rt_wasm_try_msg:-:v rt_wasm_bad_try_trap:-:- rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_lib_run_trim_gc_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:6:- rt_wasm_reenter_push:-:- rt_wasm_reenter_pop:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- rt_wasm_shadow_avail:-:6 "),
 	)
 }
 
@@ -2878,7 +2926,7 @@ func xaBeWasmLoadCloIndex(clo any, fx_2 any, mc any, acc any) any {
 
 // Dispatch apply's vector through a counted, non-moving copy of its argument values.
 func xaBeWasmCallVectorBody(mc any) any {
-	fx_2 := xaBeWasmGenFx(2, 1030)
+	fx_2 := alPut(xaBeWasmGenFx(2, 1030), "res", []any{126})
 	vec := alGet(fx_2, "ti")
 	argc := alGet(fx_2, "ti2")
 	return []any{
@@ -2890,13 +2938,13 @@ func xaBeWasmCallVectorBody(mc any) any {
 			op(131),
 			i64(4),
 			op(82),
-			trapIf("rt_err_notfn", mc),
+			trapIfR("rt_err_notfn", []any{126}, mc),
 			lget(1),
 			i64(7),
 			op(131),
 			i64(5),
 			op(82),
-			trapIf("rt_err_not_vec", mc),
+			trapIfR("rt_err_not_vec", []any{126}, mc),
 			lget(1),
 			i64(5),
 			op(125),
@@ -2907,13 +2955,13 @@ func xaBeWasmCallVectorBody(mc any) any {
 			op(131),
 			i64(104),
 			op(82),
-			trapIf("rt_err_not_vec", mc),
+			trapIfR("rt_err_not_vec", []any{126}, mc),
 			lget(vec),
 			mem(41, 3, 8),
 			ltee(alGet(fx_2, "tb")),
 			i64(1030),
 			op(86),
-			trapIf("rt_prim_oob", mc),
+			trapIfR("rt_prim_oob", []any{126}, mc),
 			lget(alGet(fx_2, "tb")),
 			op(167),
 			lset(argc),
@@ -3029,7 +3077,7 @@ func xaBeWasmStubBody(nm any, mc any) any {
 					op(131),
 					i64(4),
 					op(82),
-					trapIf("rt_err_notfn", mc),
+					trapIfR("rt_err_notfn", []any{126}, mc),
 					lget(0),
 					lget(2),
 					op(167),
@@ -3041,6 +3089,8 @@ func xaBeWasmStubBody(nm any, mc any) any {
 			},
 		),
 		"rt_call_clo_vec"(xaBeWasmCallVectorBody(mc)),
+		"rt_b_xa_try"(xaBeWasmXaTryBody(mc)),
+		"rt_wasm_try_msg"(xaBeWasmTryMsgBody(mc)),
 		"rt_sha256_blocks_shani"(
 			"rt_sb_longjmp",
 			"rt_jit_invoke_tramp",
@@ -3081,21 +3131,51 @@ func xaBeWasmStubBody(nm any, mc any) any {
 		"rt_wasm_host_write"(
 			func() any {
 				pre := xaBeWasmAsm(nil, lget(0), i64(2), op(81), if_(64), xaBeWasmLasterrAppend(1, 2, 3, mc), end())
+				tryRet := func() any {
+					if alTruthy(xaBeWasmUsesTryP(mc)) {
+						return xaBeWasmAsm(
+							nil,
+							lget(0),
+							i64(2),
+							op(81),
+							lget(0),
+							i64(-3),
+							op(81),
+							op(114),
+							i32((scr + 56)),
+							mem(40, 2, 0),
+							i32(0),
+							op(71),
+							op(113),
+							if_(64),
+							lget(2),
+							ret(),
+							end(),
+						)
+					} else {
+						return nil
+					}
+				}()
+				normFd := xaBeWasmAsm(nil, lget(0), i64(3), op(124), i64(1), op(88), if_(64), i64(2), lset(0), end())
 				if alTruthy(wasi) {
-					return xaBeWasmWasiFdIo(scr, "wasi_fd_write", mc, pre)
+					return xaBeWasmWasiFdIo(
+						scr,
+						"wasi_fd_write",
+						mc,
+						xaBeWasmAsm(pre, xaBeWasmAccAppend(tryRet), xaBeWasmAccAppend(normFd)),
+					)
 				} else {
 					return []any{
 						[]any{127, 127},
 						xaBeWasmAsm(
 							pre,
+							xaBeWasmAccAppend(tryRet),
+							xaBeWasmAccAppend(normFd),
 							lget(0),
 							i64(1),
-							op(81),
-							lget(0),
-							i64(2),
-							op(81),
-							op(114),
-							op(69),
+							op(125),
+							i64(1),
+							op(86),
 							if_(64),
 							i64(-9),
 							ret(),
@@ -3108,7 +3188,29 @@ func xaBeWasmStubBody(nm any, mc any) any {
 			}(),
 		),
 		"rt_wasm_host_read"(func() any { if alTruthy(wasi) { return xaBeWasmWasiFdIo(scr, "wasi_fd_read", mc, nil) }; return []any{nil, xaObjWasmI64Const(0, nil)} }()),
-		"rt_wasm_host_exit"(func() any { if (alTruthy(wasi) && (!(alTruthy(alGet(mc, "lib-p"))))) { return []any{nil, xaBeWasmAsm(nil, lget(0), op(167), callFn("wasi_proc_exit", mc), unreach())} }; return []any{nil, xaBeWasmAsm(nil, i32((scr + 8)), lget(0), mem(55, 3, 0), xaBeWasmExitThrow(mc))} }()),
+		"rt_wasm_host_exit"(
+			func() any {
+				tryPre := func() any {
+					if alTruthy(xaBeWasmUsesTryP(mc)) {
+						return xaBeWasmAsm(
+							nil,
+							i32((scr + 56)),
+							mem(40, 2, 0),
+							if_(64),
+							xaBeWasmAccAppend(func() any { if alTruthy(xaBeWasmO(mc, "no-eh")) { return xaBeWasmAsm(nil, i32((scr + 60)), i32(1), mem(54, 2, 0), ret()) }; return xaObjWasmThrow(xaBeWasmExitTag(), nil) }()),
+							end(),
+						)
+					} else {
+						return nil
+					}
+				}()
+				if (alTruthy(wasi) && (!(alTruthy(alGet(mc, "lib-p"))))) {
+					return []any{nil, xaBeWasmAsm(tryPre, lget(0), op(167), callFn("wasi_proc_exit", mc), unreach())}
+				} else {
+					return []any{nil, xaBeWasmAsm(tryPre, i32((scr + 8)), lget(0), mem(55, 3, 0), xaBeWasmExitThrow(mc))}
+				}
+			}(),
+		),
 		"rt_wasm_clock_ns"(
 			func() any {
 				if alTruthy(wasi) {
@@ -3180,10 +3282,12 @@ func xaBeWasmStubBody(nm any, mc any) any {
 		),
 		"rt_wasm_oob_trap"([]any{nil, xaBeWasmFatalStubBody("rt_wasm_msg_oob", alLen(xaBeWasmMsgOob()), mc)}),
 		"rt_wasm_stack_trap"([]any{nil, xaBeWasmFatalStubBody("rt_wasm_msg_stk", alLen(xaBeWasmMsgStk()), mc)}),
+		"rt_wasm_bad_try_trap"([]any{nil, xaBeWasmFatalStubBody("rt_wasm_msg_bad_try", alLen(xaBeWasmMsgBadTry()), mc)}),
 		"rt_wasm_reset_state"([]any{[]any{127, 127}, xaBeWasmResetStateBody(mc)}),
 		"rt_wasm_restore_state"([]any{[]any{127}, xaBeWasmRestoreStateBody(mc)}),
-		"rt_wasm_host_return"([]any{[]any{127, 127}, xaBeWasmHostReturnBody(mc)}),
-		"__wasm_host_enter_nest"([]any{[]any{126}, xaBeWasmHostEnterNestBody(mc)}),
+		"rt_wasm_host_return"([]any{[]any{127, 127, 126, 126}, xaBeWasmHostReturnBody(mc)}),
+		"rt_wasm_reenter_push"([]any{[]any{126}, xaBeWasmReenterPushBody(mc)}),
+		"rt_wasm_reenter_pop"([]any{[]any{127, 127}, xaBeWasmReenterPopBody(mc)}),
 		"rt_wasm_sync_memlim"(
 			[]any{
 				[]any{126},
@@ -3243,7 +3347,7 @@ func xaBeWasmChkBody(nb any, mc any) any {
 			op(125),
 			gget(xaBeWasmGLim(nb)),
 			op(86),
-			trapIf("rt_wasm_oob_trap", mc),
+			trapIfR("rt_wasm_oob_trap", []any{127}, mc),
 			lget(0),
 			op(167),
 		),
@@ -3424,7 +3528,7 @@ func xaBeWasmCompactStubBody(nm any, mc any) any {
 					op(125),
 					gget(xaBeWasmGLim(16)),
 					op(86),
-					trapIf("rt_wasm_oob_trap", mc),
+					trapIfR("rt_wasm_oob_trap", []any{127}, mc),
 					lget(0),
 					op(167),
 				),
@@ -3515,6 +3619,7 @@ func xaBeWasmCompactStubBody(nm any, mc any) any {
 					lget(0),
 					callFn("rt_alloc_slow", mc),
 					lset(2),
+					xaBeWasmAccAppend(func() any { if alTruthy(xaBeWasmTryNoehP(mc)) { return xaBeWasmAsm(nil, lget(2), op(80), if_(64), i64(0), ret(), end()) }; return nil }()),
 					end(),
 					lget(2),
 					op(167),
@@ -3532,15 +3637,21 @@ func xaBeWasmCompactStubBody(nm any, mc any) any {
 // write it to stderr (also the last-error buffer of export-c callers), then leave through rt_wasm_host_exit (WASI
 // proc_exit in a standalone WASI module, else the exit tag that export-c wrappers and the entry point catch).
 func xaBeWasmFatalStubBody(lbl any, n any, mc any) any {
-	__th_1 := nil
-	__th_2 := xaObjWasmI64Const(2, __th_1)
-	__th_3 := xaBeWasmAddr64(lbl, 0, __th_2)
-	__th_4 := xaObjWasmI64Const(n, __th_3)
-	__th_5 := xaObjWasmCall(xaBeWasmFidx("rt_wasm_host_write", mc), __th_4)
-	__th_6 := xaObjWasmDrop(__th_5)
-	__th_7 := xaObjWasmI64Const(1, __th_6)
-	__th_8 := xaObjWasmCall(xaBeWasmFidx("rt_wasm_host_exit", mc), __th_7)
-	return xaObjWasmUnreachable(__th_8)
+	a := func() any {
+		__th_1 := nil
+		__th_2 := xaObjWasmI64Const(2, __th_1)
+		__th_3 := xaBeWasmAddr64(lbl, 0, __th_2)
+		__th_4 := xaObjWasmI64Const(n, __th_3)
+		__th_5 := xaObjWasmCall(xaBeWasmFidx("rt_wasm_host_write", mc), __th_4)
+		__th_6 := xaObjWasmDrop(__th_5)
+		__th_7 := xaObjWasmI64Const(1, __th_6)
+		return xaObjWasmCall(xaBeWasmFidx("rt_wasm_host_exit", mc), __th_7)
+	}()
+	if alTruthy(xaBeWasmTryNoehP(mc)) {
+		return a
+	} else {
+		return xaObjWasmUnreachable(a)
+	}
 }
 
 // Unwind any saved wasm32 fresh-arena snapshots below $ssp (TC[70088]), then unwind with-arena depth to tgt.
@@ -3692,6 +3803,7 @@ func xaBeWasmTgOwnerEnter(tg any, fx_2 any, acc any) any {
 
 // Restore outer tail-guard globals, validate the accumulated state on the call result, set `$mvn = 1`, and return.
 func xaBeWasmTgOwnerExit(fx_2 any, mc any, acc any) any {
+	noehChk := func() any { if alTruthy(xaBeWasmTryNoehP(mc)) { return xaBeWasmAsm(nil, i32((xaBeWasmScratch(mc) + 60)), mem(40, 2, 0), if_(64), i64(0), ret(), end()) }; return nil }()
 	return xaBeWasmAsm(
 		acc,
 		lset(alGet(fx_2, "ta")),
@@ -3701,6 +3813,7 @@ func xaBeWasmTgOwnerExit(fx_2 any, mc any, acc any) any {
 		gset(xaBeWasmGTgSsp()),
 		lget(alGet(fx_2, "tc")),
 		gset(xaBeWasmGTgState()),
+		xaBeWasmAccAppend(noehChk),
 		lget(alGet(fx_2, "ta")),
 		lget(alGet(fx_2, "tprev")),
 		call(nth(0, xaBeWasmFnInfo("rt_wasm_retguard_state", mc))),
@@ -3733,25 +3846,30 @@ func xaBeWasmRestoreStateBody(mc any) any {
 	)
 }
 
-// Load the innermost host import record into local 0 and restore $ssp, $fp, $g_tsb, arena depth, FFI cleanup head, and c-str top.
-func xaBeWasmRestoreImpRec(mc any, acc any) any {
-	rec := xaObjWasmLocalGet(0, nil)
+// Load the innermost host import record into `lrec` (`i32`) using `ltmp` (`i32`) and restore $ssp, $fp, $g_tsb,
+// arena depth, FFI cleanup head, and c-str top.
+func xaBeWasmRestoreImpRecAt(lrec any, ltmp any, mc any, acc any) any {
+	rec := xaObjWasmLocalGet(lrec, nil)
 	return xaBeWasmAsm(
 		acc,
 		gget(xaBeWasmGImpRec()),
 		op(167),
-		lset(0),
-		lget(0),
+		lset(lrec),
+		lget(lrec),
 		op(173),
 		gset(xaBeWasmGSsp()),
-		lget(0),
+		lget(lrec),
 		mem(41, 3, 8),
 		gset(xaBeWasmGFp()),
-		xaBeWasmSyncTsbFromFp(1),
+		xaBeWasmSyncTsbFromFp(ltmp),
 		xaBeWasmUnwindArenaTo(xaObjWasmMem(41, 3, 16, rec), mc),
 		xaBeWasmUnwindFfiTo(xaObjWasmMem(41, 3, 24, rec), mc),
 		xaBeWasmSetCstrTop(xaObjWasmMem(41, 3, 32, rec), mc),
 	)
+}
+
+func xaBeWasmRestoreImpRec(mc any, acc any) any {
+	return xaBeWasmRestoreImpRecAt(0, 1, mc, acc)
 }
 
 // Update the cached page-count global `$g_pages` when host imports are present.
@@ -3760,112 +3878,6 @@ func xaBeWasmSyncPagesG(mc any, acc any) any {
 		return xaBeWasmAsm(acc, msize(), gset(xaBeWasmGPages(mc)))
 	} else {
 		return acc
-	}
-}
-
-// Body of `__wasm_host_enter_nest`: push a 48-byte shadow-stack host import record for reentrant depth >= 2 calls.
-func xaBeWasmHostEnterNestBody(mc any) any {
-	cm := xaBeWasmCompactMemP(mc)
-	stFn := func() any { if (xaBeWasmFnInfo("rt_sb_stack_err", mc) == nil) { return "rt_wasm_stack_trap" }; return "rt_sb_stack_err" }()
-	adFr := func() any { if alTruthy(cm) { return xaObjWasmI64Const(0, nil) }; return xaBeWasmAsm(nil, i32(xaBeWasmTcArenaDepth()), mem(41, 3, 0)) }()
-	fcFr := func() any { if alTruthy(cm) { return xaObjWasmI64Const(0, nil) }; return xaBeWasmAsm(nil, i32(xaBeWasmTcFfiTop()), mem(41, 3, 0)) }()
-	csFr := func() any { if alTruthy(cm) { return xaObjWasmI64Const(0, nil) }; return xaBeWasmAsm(nil, i32(xaBeWasmTcCstrTop()), mem(41, 3, 0)) }()
-	return xaBeWasmAsm(
-		nil,
-		gget(xaBeWasmGSsp()),
-		i64(xaBeWasmHostRecSize()),
-		op(125),
-		ltee(0),
-		i64(xaBeWasmShadowSoftMc(mc)),
-		op(83),
-		trapIf(stFn, mc),
-		lget(0),
-		gset(xaBeWasmGSsp()),
-		lget(0),
-		op(167),
-		gget(xaBeWasmGImpRec()),
-		mem(55, 3, 0),
-		lget(0),
-		op(167),
-		gget(xaBeWasmGFp()),
-		mem(55, 3, 8),
-		lget(0),
-		op(167),
-		xaBeWasmAccAppend(adFr),
-		mem(55, 3, 16),
-		lget(0),
-		op(167),
-		xaBeWasmAccAppend(fcFr),
-		mem(55, 3, 24),
-		lget(0),
-		op(167),
-		xaBeWasmAccAppend(csFr),
-		mem(55, 3, 32),
-		lget(0),
-		op(167),
-		gget(xaBeWasmGAct()),
-		op(173),
-		mem(55, 3, 40),
-		lget(0),
-		gset(xaBeWasmGImpRec()),
-		i32(0),
-		gset(xaBeWasmGAct()),
-	)
-}
-
-// Restore caller state from the 1-deep global host-import fast-path bank (`$imp_rec == -1`).
-func xaBeWasmRestoreFastImpRec(mc any, acc any) any {
-	return xaBeWasmAsm(
-		acc,
-		gget(xaBeWasmGFastSsp(mc)),
-		gset(xaBeWasmGSsp()),
-		gget(xaBeWasmGFastFp(mc)),
-		gset(xaBeWasmGFp()),
-		xaBeWasmSyncTsbFromFp(1),
-		xaBeWasmUnwindArenaTo(xaObjWasmGlobalGet(xaBeWasmGFastAd(mc), nil), mc),
-		xaBeWasmUnwindFfiTo(xaObjWasmGlobalGet(xaBeWasmGFastFc(mc), nil), mc),
-		xaBeWasmSetCstrTop(xaObjWasmGlobalGet(xaBeWasmGFastCs(mc), nil), mc),
-	)
-}
-
-// Body of rt_wasm_host_return: pop the suspended host import state (fast-path `$imp_rec == -1` or memory record),
-// resyncing memory limits and unwinding arena or FFI state left behind by any trapped nested export.
-func xaBeWasmHostReturnBody(mc any) any {
-	memPop := xaBeWasmAsm(
-		nil,
-		xaBeWasmRestoreImpRec(mc),
-		lget(0),
-		mem(41, 3, 40),
-		op(167),
-		gset(xaBeWasmGAct()),
-		lget(0),
-		mem(41, 3, 0),
-		gset(xaBeWasmGImpRec()),
-		lget(0),
-		op(173),
-		i64(xaBeWasmHostRecSize()),
-		op(124),
-		gset(xaBeWasmGSsp()),
-	)
-	if alTruthy(xaBeWasmHasImpP(mc)) {
-		return xaBeWasmAsm(
-			nil,
-			callFn("rt_wasm_sync_memlim", mc),
-			gget(xaBeWasmGImpRec()),
-			i64(-1),
-			op(81),
-			if_(64),
-			xaBeWasmRestoreFastImpRec(mc),
-			i32(1),
-			gset(xaBeWasmGAct()),
-			i64(0),
-			gset(xaBeWasmGImpRec()),
-			else_(),
-			xaBeWasmAccAppend(memPop),
-			end(),
-		)
-	} else {
-		return xaBeWasmAsm(nil, callFn("rt_wasm_sync_memlim", mc), xaBeWasmAccAppend(memPop))
 	}
 }
 
@@ -3886,26 +3898,27 @@ func xaBeWasmPoisonBusyHandles(mc any, acc any) any {
 	}
 }
 
-// Body of rt_wasm_reset_state, run when a host entry finds the in-wasm flag still set (an uncatchable trap killed the
-// previous activation): with no suspended host import return to the idle baseline, else roll back to the innermost
-// import record (`-1` fast bank or shadow-stack record), whose caller may still be live. Poisons busy handles and clears `$act`.
+// Body of rt_wasm_reset_state, run when a host entry finds `$act == 1` (an uncatchable trap killed the previous
+// activation): with no suspended host import return to idle baseline, else roll back to the innermost `$imp_rec`
+// record while clearing dead tail-guard state and `xa-try` cells for the fresh activation.
 func xaBeWasmResetStateBody(mc any) any {
 	zero := xaObjWasmI64Const(0, nil)
-	impRoll := func() any {
-		if alTruthy(xaBeWasmHasImpP(mc)) {
+	tryClr := func() any {
+		if alTruthy(xaBeWasmUsesTryP(mc)) {
 			return xaBeWasmAsm(
 				nil,
-				gget(xaBeWasmGImpRec()),
-				i64(-1),
-				op(81),
-				if_(64),
-				xaBeWasmRestoreFastImpRec(mc),
-				else_(),
-				xaBeWasmRestoreImpRec(mc),
-				end(),
+				i32((xaBeWasmScratch(mc) + 56)),
+				i32(0),
+				mem(54, 2, 0),
+				i32((xaBeWasmScratch(mc) + 60)),
+				i32(0),
+				mem(54, 2, 0),
+				i32((xaBeWasmScratch(mc) + 72)),
+				i64(0),
+				mem(55, 3, 0),
 			)
 		} else {
-			return xaBeWasmRestoreImpRec(mc, nil)
+			return nil
 		}
 	}()
 	return xaBeWasmAsm(
@@ -3919,13 +3932,14 @@ func xaBeWasmResetStateBody(mc any) any {
 		gset(xaBeWasmGFp()),
 		i32(0),
 		gset(xaBeWasmGTsb()),
-		xaBeWasmClearTg(mc),
 		xaBeWasmUnwindArenaTo(zero, mc),
 		xaBeWasmUnwindFfiTo(zero, mc),
 		xaBeWasmSetCstrTop(zero, mc),
 		else_(),
-		xaBeWasmAccAppend(impRoll),
+		xaBeWasmRestoreImpRec(mc),
 		end(),
+		xaBeWasmClearTg(mc),
+		xaBeWasmAccAppend(tryClr),
 		xaBeWasmPoisonBusyHandles(mc),
 		i32(0),
 		gset(xaBeWasmGAct()),
@@ -3934,7 +3948,7 @@ func xaBeWasmResetStateBody(mc any) any {
 
 // Root a variadic tail handoff before calling code that can allocate or enter another closure.
 func xaBeWasmThunkVar(info any, rvt any, mc any, acc any) any {
-	fx_2 := xaBeWasmGenFx(3, 1024)
+	fx_2 := alPut(xaBeWasmGenFx(3, 1024), "res", []any{126})
 	return xaBeWasmAsm(
 		acc,
 		lget(1),
@@ -3984,7 +3998,7 @@ func xaBeWasmThunkBody(nm any, mc any) any {
 			lget(2),
 			op(173),
 			callFn("rt_err_arity_clo", mc),
-			unreach(),
+			xaBeWasmTrapTail([]any{126}, mc),
 			end(),
 			lget(0),
 			gset(xaBeWasmGClo()),
@@ -4709,10 +4723,10 @@ func xaBeWasmInitCatch(mc any, acc any) any {
 	}
 }
 
-// Enter wasm from the host: refresh the linear-memory bounds-check globals after any host memory.grow(); when the
-// in-wasm flag is still set, an uncatchable trap killed the previous activation, so rt_wasm_reset_state recovers its
-// shadow stack, arenas and FFI buffers first; then mark wasm code as running.
-func xaBeWasmEnter(mc any, acc any) any {
+// Enter wasm from the host: refresh memory bounds after any host memory.grow(); if `$act == 2` (re-entering from an
+// active extern-c host import), lazily push an 80B recovery record via `rt_wasm_reenter_push` (under EH, catch stack
+// overflow and return `dflt`); if `$act == 1` (uncatchable trap killed previous activation), reset state; set `$act = 1`.
+func xaBeWasmEnterDflt(dflt any, mc any, acc any) any {
 	sync := func() any {
 		if alTruthy(xaBeWasmHasImpP(mc)) {
 			return xaBeWasmAsm(
@@ -4728,18 +4742,77 @@ func xaBeWasmEnter(mc any, acc any) any {
 			return xaBeWasmAsm(acc, callFn("rt_wasm_sync_memlim", mc))
 		}
 	}()
-	return xaBeWasmAsm(
-		sync,
-		gget(xaBeWasmGAct()),
-		if_(64),
-		callFn("rt_wasm_reset_state", mc),
-		end(),
-		i32(1),
-		gset(xaBeWasmGAct()),
-	)
+	pushFr := func() any {
+		if alTruthy(xaBeWasmO(mc, "no-eh")) {
+			return xaBeWasmAsm(nil, callFn("rt_wasm_reenter_push", mc))
+		} else {
+			return xaBeWasmAsm(
+				nil,
+				try(64),
+				callFn("rt_wasm_reenter_push", mc),
+				catch(xaBeWasmExitTag()),
+				xaBeWasmAccAppend(dflt),
+				ret(),
+				end(),
+			)
+		}
+	}()
+	if alTruthy(xaBeWasmHasImpP(mc)) {
+		return xaBeWasmAsm(
+			sync,
+			gget(xaBeWasmGAct()),
+			if_(64),
+			gget(xaBeWasmGAct()),
+			i32(2),
+			op(70),
+			if_(64),
+			xaBeWasmAccAppend(pushFr),
+			else_(),
+			callFn("rt_wasm_reset_state", mc),
+			i32(1),
+			gset(xaBeWasmGAct()),
+			end(),
+			else_(),
+			i32(1),
+			gset(xaBeWasmGAct()),
+			end(),
+		)
+	} else {
+		return xaBeWasmAsm(
+			sync,
+			gget(xaBeWasmGAct()),
+			if_(64),
+			callFn("rt_wasm_reset_state", mc),
+			end(),
+			i32(1),
+			gset(xaBeWasmGAct()),
+		)
+	}
 }
 
-// Leave wasm for the host: clear the in-wasm flag.
+func xaBeWasmEnter(mc any, acc any) any {
+	return xaBeWasmEnterDflt(nil, mc, acc)
+}
+
+// Leave wasm for the host: pop lazy re-entry record (restoring `$act = 2`) when `$imp_rec != 0`, else set `$act = 0`.
+func xaBeWasmLeaveMc(mc any, acc any) any {
+	if alTruthy(xaBeWasmHasImpP(mc)) {
+		return xaBeWasmAsm(
+			acc,
+			gget(xaBeWasmGImpRec()),
+			op(80),
+			if_(64),
+			i32(0),
+			gset(xaBeWasmGAct()),
+			else_(),
+			callFn("rt_wasm_reenter_pop", mc),
+			end(),
+		)
+	} else {
+		return xaObjWasmGlobalSet(xaBeWasmGAct(), xaObjWasmI32Const(0, acc))
+	}
+}
+
 func xaBeWasmLeave(acc any) any {
 	return xaObjWasmGlobalSet(xaBeWasmGAct(), xaObjWasmI32Const(0, acc))
 }
@@ -4803,7 +4876,8 @@ func xaBeWasmGenMain(entry any, mc any) any {
 		end(),
 	)
 	dflt := xaBeWasmAsm(nil, i32((scr + 8)), mem(40, 2, 0))
-	a0 := xaBeWasmHelperGuard(sv, 127, body, dflt, mc)
+	edflt := func() any { if alTruthy(wasi) { return xaBeWasmAsm(nil, i32(1), callFn("wasi_proc_exit", mc)) }; return xaObjWasmI32Const(1, nil) }()
+	a0 := xaBeWasmHelperGuardEx(sv, 127, body, dflt, edflt, mc)
 	if alTruthy(wasi) {
 		return []any{
 			"_start",
@@ -4929,7 +5003,7 @@ func xaBeWasmGenExport(d any, mc any) any {
 		alTruthy(xaBeWasmExpNogcIntP(d))) {
 		return xaBeWasmGenExportMcu(csym, pvts, rvt, ps, info, ret, mc)
 	} else {
-		fx_2 := alPut(xaBeWasmGenFx(nwp, func() any { if (np > 0) { return np }; return 1 }()), "has-hnd", true)
+		fx_2 := alPut(alPut(xaBeWasmGenFx(nwp, func() any { if (np > 0) { return np }; return 1 }()), "has-hnd", true), "res", func() any { if (rvt == nil) { return nil }; return []any{rvt} }())
 		sv := alWrap((nwp + 13))
 		bt := func() any { if (rvt == nil) { return 64 }; return rvt }()
 		call := func() any {
@@ -5019,20 +5093,20 @@ func xaBeWasmO(mc any, k any) any {
 // runs without try: an Alien error traps and the next host entry recovers through the in-wasm flag, but a host
 // exception thrown out of an extern-c import leaves its import record, so the host must call alien_wasm_reset() at
 // top level before reusing the instance (without catch_all that state looks like a legitimate reentrant call).
-func xaBeWasmHelperGuard(sv any, bt any, body any, dflt any, mc any) any {
+func xaBeWasmHelperGuardEx(sv any, bt any, body any, dflt any, edflt any, mc any) any {
 	if alTruthy(xaBeWasmO(mc, "no-eh")) {
 		return xaBeWasmAsm(
 			nil,
-			xaBeWasmEnter(mc),
+			xaBeWasmEnterDflt(edflt, mc),
 			xaBeWasmSaveState(sv, mc),
 			xaBeWasmAccAppend(body),
 			xaBeWasmRestoreState(sv, mc),
-			xaBeWasmLeave(),
+			xaBeWasmLeaveMc(mc),
 		)
 	} else {
 		return xaBeWasmAsm(
 			nil,
-			xaBeWasmEnter(mc),
+			xaBeWasmEnterDflt(edflt, mc),
 			xaBeWasmSaveState(sv, mc),
 			try(bt),
 			xaBeWasmAccAppend(body),
@@ -5042,13 +5116,17 @@ func xaBeWasmHelperGuard(sv any, bt any, body any, dflt any, mc any) any {
 			catchAll(),
 			xaBeWasmPoisonBusyHandles(mc),
 			xaBeWasmRestoreState(sv, mc),
-			xaBeWasmLeave(),
+			xaBeWasmLeaveMc(mc),
 			rethrow(0),
 			end(),
 			xaBeWasmRestoreState(sv, mc),
-			xaBeWasmLeave(),
+			xaBeWasmLeaveMc(mc),
 		)
 	}
+}
+
+func xaBeWasmHelperGuard(sv any, bt any, body any, dflt any, mc any) any {
+	return xaBeWasmHelperGuardEx(sv, bt, body, dflt, dflt, mc)
 }
 
 // Leave through the exit tag, or trap with `unreachable` under --wasm-no-eh (which emits no exception handling).
@@ -5067,7 +5145,7 @@ func xaBeWasmGenHelpers(mc any, libPfx any) any {
 	init := xaBeWasmFidx("__wasm_rt_init", mc)
 	pfx := func() any { if stringp(libPfx) { return libPfx }; return "" }()
 	mcu := alGet(mc, "mcu-nogc")
-	return []any{
+	base := []any{
 		func() any {
 			if alTruthy(mcu) {
 				return []any{"alien_wasm_alloc", []any{127}, []any{127}, nil, xaObjWasmI32Const(0, nil)}
@@ -5152,7 +5230,7 @@ func xaBeWasmGenHelpers(mc any, libPfx any) any {
 					nil,
 					[]any{127},
 					nil,
-					xaBeWasmAsm(nil, xaBeWasmEnter(mc), call(init), xaBeWasmLeave(), i32(0)),
+					xaBeWasmAsm(nil, xaBeWasmEnter(mc), call(init), xaBeWasmLeaveMc(mc), i32(0)),
 				}
 			} else {
 				return []any{
@@ -5173,6 +5251,17 @@ func xaBeWasmGenHelpers(mc any, libPfx any) any {
 		[]any{alCat(pfx, "alien_lib_thread_detach"), nil, []any{127}, nil, xaObjWasmI32Const(0, nil)},
 		[]any{alCat(pfx, "alien_lib_thread_trim"), nil, []any{126}, nil, xaBeWasmAsm(nil, i64(0))},
 		[]any{alCat(pfx, "alien_lib_shutdown"), nil, []any{127}, nil, xaObjWasmI32Const(0, nil)},
+	}
+	if (alTruthy(mcu) ||
+		(alGet(alGet(mc, "caps"), "uses-heap") == nil) ||
+		(!(alTruthy(alGet(mc, "lib-p"))))) {
+		return base
+	} else {
+		gs := xaBeWasmGcStatsBody(mc)
+		return append(
+			base,
+			[]any{[]any{alCat(pfx, "alien_gc_stats"), []any{127}, []any{127}, nth(0, gs), nth(1, gs)}},
+		)
 	}
 }
 
@@ -5366,6 +5455,16 @@ func xaBeWasmOwnData() any {
 		[]any{0, "rt_wasm_msg_i64ovf"},
 		[]any{48, xaBeWasmMsgI64ovf()},
 		[]any{49, 1},
+		[]any{0, "rt_wasm_msg_bad_try"},
+		[]any{48, xaBeWasmMsgBadTry()},
+		[]any{0, "rt_wasm_ok"},
+		[]any{48, "ok"},
+		[]any{0, "rt_wasm_err"},
+		[]any{48, "err"},
+		[]any{50},
+		[]any{0, "rt_wasm_try_syms"},
+		[]any{46, 0},
+		[]any{46, 0},
 		[]any{50},
 		[]any{0, "rt_wasm_image_end"},
 	}
@@ -5954,7 +6053,7 @@ func xaBeWasmCompileModOptsV(cmod any, lmod any, topFn any, fnLblMap any, dataMa
 	r3 := xaBeWasmRegAir(ownFns, alTail(r2), alHead(r2), nil)
 	gspecs := xaBeWasmGenSpecs(libP, exps)
 	r5 := xaBeWasmRegNamed(gspecs, alTail(r3), alHead(r3))
-	helpersN := 15
+	helpersN := func() any { if (alTruthy(mcuOk) || (alGet(caps, "uses-heap") == nil) || (!alTruthy(libP))) { return 15 }; return 16 }()
 	genBase := alTail(r3)
 	thunkBase := alWrap((alTail(r5) + helpersN))
 	lbl2 := xaBeWasmRtLblMap(
@@ -6172,23 +6271,7 @@ func xaBeWasmGlobals(memlim any, ffiBase any, ffiLimit any, mc any) any {
 		xaBeWasmG64(0),
 	}
 	g1 := func() any { if alTruthy(xaBeWasmHasTgP(mc)) { return append(base, []any{xaBeWasmG64(0), xaBeWasmG64(0)}) }; return base }()
-	g2 := func() any {
-		if alTruthy(xaBeWasmHasImpP(mc)) {
-			return append(
-				g1,
-				[]any{
-					xaBeWasmG32(alDiv((memlim + 4096), 65536)),
-					xaBeWasmG64(0),
-					xaBeWasmG64(0),
-					xaBeWasmG64(0),
-					xaBeWasmG64(0),
-					xaBeWasmG64(0),
-				},
-			)
-		} else {
-			return g1
-		}
-	}()
+	g2 := func() any { if alTruthy(xaBeWasmHasImpP(mc)) { return append(g1, []any{xaBeWasmG32(alDiv((memlim + 4096), 65536))}) }; return g1 }()
 	pn := alGet(mc, "promo-n")
 	if (numberp(pn) && (pn > 0)) {
 		return append(g2, xaBeWasmPromoG64s(pn, nil))

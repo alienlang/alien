@@ -4607,12 +4607,14 @@ fun xaAirLExtMarshalOne(v: Any?, ty: Any?, st: Any?): Any? {
             )
         }
         ty == "bool" -> {
+            val r1 = xaAirLEmit1("vb", "i64", "l.val.bits", listOf(listOf("var", v)), st)
+            val r2 = xaAirLEmit1("bc", "b1", "l.ne", listOf(listOf("var", r1.first), listOf("imm-i", 7L)), r1.second)
             return xaAirLEmit1(
                 "fa",
                 "i64",
-                "call.rt",
-                listOf(listOf("imm-sym", "rt_ffi_val_to_bool"), listOf("var", v)),
-                st
+                "l.zext",
+                listOf(listOf("imm-type", "i64"), listOf("var", r2.first)),
+                r2.second
             )
         }
         ty == "c-str" -> {
@@ -4781,23 +4783,25 @@ fun xaAirLExtUnmarshalRet(rty: Any?, rawV: Any?, st: Any?): Any? {
                 listOf(listOf("var", r1.first), listOf("imm-i", 32L)),
                 r1.second
             )
-            return xaAirLEmit1(
-                "rv",
-                "val",
-                "call.rt",
-                listOf(listOf("imm-sym", "rt_ffi_i64_to_val"), listOf("var", r2.first)),
+            val r3 = xaAirLEmit1(
+                "s3",
+                "i64",
+                "l.shl",
+                listOf(listOf("var", r2.first), listOf("imm-i", 3L)),
                 r2.second
             )
+            return xaAirLEmit1("rv", "val", "l.fix.word", listOf(listOf("var", r3.first)), r3.second)
         }
         rty == "u32" -> {
             val r1 = xaAirLEmit1("u1", "i64", "l.and", listOf(listOf("var", rawV), listOf("imm-i", 4294967295L)), st)
-            return xaAirLEmit1(
-                "rv",
-                "val",
-                "call.rt",
-                listOf(listOf("imm-sym", "rt_ffi_u64_to_val"), listOf("var", r1.first)),
+            val r2 = xaAirLEmit1(
+                "u2",
+                "i64",
+                "l.shl",
+                listOf(listOf("var", r1.first), listOf("imm-i", 3L)),
                 r1.second
             )
+            return xaAirLEmit1("rv", "val", "l.fix.word", listOf(listOf("var", r2.first)), r2.second)
         }
         rty == "f64" -> {
             return xaAirLEmit1(

@@ -175,6 +175,7 @@ func alPut(m any, k, v any) any {
 func xaBeWasmOutlinedFrameP(fx any, mc any) any {
 	ng := alGet(fx, "noguard")
 	return ((!(alTruthy(alGet(fx, "has-hnd")))) &&
+		(!alTruthy(xaBeWasmTryNoehP(mc))) &&
 		(!(xaBeWasmFnInfo("__wasm_epi", mc) == nil)) &&
 		(!(xaBeWasmFnInfo("__wasm_epi1", mc) == nil)) &&
 		(!(xaBeWasmFnInfo(
@@ -537,7 +538,30 @@ func xaBeWasmPro(fx any, mc any, acc any) any {
 		tot := alWrap((alWrap((8 * alWrap((n + 2)))) + rb))
 		ng := alGet(fx, "noguard")
 		outP := xaBeWasmOutlinedFrameP(fx, mc)
-		if (alTruthy(outP) && (n == 0) && (rb == 0)) {
+		if ((!alTruthy(outP)) && alTruthy(alGet(fx, "ssp-only"))) {
+			ta := alGet(fx, "ta")
+			nat := func() any { if alTruthy(alGet(fx, "ssp384")) { return 384 }; return alGet(fx, "nat") }()
+			lim := func() any { if alTruthy(ng) { return xaBeWasmShadowLoMc(mc) }; return xaBeWasmShadowSoftMc(mc) }()
+			err := xaBeWasmFidx(
+				func() any { if alTruthy(ng) { return "rt_wasm_stack_trap" }; return "rt_sb_stack_err" }(),
+				mc,
+			)
+			return xaBeWasmAsm(
+				acc,
+				gget(xaBeWasmGSsp()),
+				i64(nat),
+				op(125),
+				ltee(ta),
+				i64(lim),
+				op(83),
+				if_(64),
+				call(err),
+				xaBeWasmAccAppend(func() any { if alTruthy(xaBeWasmTryNoehP(mc)) { return xaObjWasmReturn(xaBeWasmPushZeroRets(alGet(fx, "res"), nil)) }; return xaObjWasmUnreachable(nil) }()),
+				end(),
+				lget(ta),
+				gset(xaBeWasmGSsp()),
+			)
+		} else if (alTruthy(outP) && (n == 0) && (rb == 0)) {
 			_chk := func() any { if (tot == 16) { return true }; return func() any { panic("xa-be-wasm: __wasm_pro0 requires tot == 16") }() }()
 			return xaObjWasmCall(
 				nth(
@@ -602,7 +626,7 @@ func xaBeWasmPro(fx any, mc any, acc any) any {
 				op(83),
 				if_(64),
 				call(err),
-				unreach(),
+				xaBeWasmAccAppend(func() any { if alTruthy(xaBeWasmTryNoehP(mc)) { return xaObjWasmReturn(xaBeWasmPushZeroRets(alGet(fx, "res"), nil)) }; return xaObjWasmUnreachable(nil) }()),
 				end(),
 				lget(ta),
 				op(167),
@@ -1006,8 +1030,9 @@ func xaBeWasmGuardRet(tg any, pvt any, fx any, mc any, acc any) any {
 			} else {
 				__th_1 := acc
 				__th_2 := xaBeWasmConv(pvt, 126, __th_1)
-				__th_3 := xaObjWasmI64Const(tg, __th_2)
-				return xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_wasm_retguard", mc)), __th_3)
+				__th_3 := xaBeWasmTryChk(fx, mc, __th_2)
+				__th_4 := xaObjWasmI64Const(tg, __th_3)
+				return xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_wasm_retguard", mc)), __th_4)
 			}
 		}()
 		__th_1 := a1
@@ -1070,7 +1095,7 @@ func xaBeWasmEmitTailcallClo(tm any, fx any, mc any, acc any) any {
 			lset(ti2),
 			op(26),
 			op(26),
-			op(26),
+			lset(ta),
 			xaBeWasmEpi(fx, alTail(r2)),
 			gget(xaBeWasmGTgSsp()),
 			gget(xaBeWasmGSsp()),
@@ -1135,17 +1160,18 @@ func xaBeWasmLowerTerm(tm any, bi any, fx any, mc any, acc any) any {
 			targs := alTail(args)
 			if (xaListLen(targs) == 1) {
 				r := xaBeWasmOps(targs, []any{126}, fx, mc, acc)
-				return alCons(xaObjWasmUnreachable(xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_err_val", alTail(r))), alHead(r))), alTail(r))
+				a1 := xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_err_val", alTail(r))), alHead(r))
+				return alCons(func() any { if alTruthy(xaBeWasmTryNoehP(alTail(r))) { return xaBeWasmTryRet(fx, alTail(r), a1) }; return xaObjWasmUnreachable(a1) }(), alTail(r))
 			} else {
 				r := xaBeWasmStage(targs, 0, fx, mc, acc)
-				return alCons(func() any {
+				a1 := func() any {
 					__th_1 := alHead(r)
 					__th_2 := xaObjWasmI64Const(xaListLen(targs), __th_1)
 					__th_3 := xaBeWasmArgv32(fx, __th_2)
 					__th_4 := xaObjWasmOp(173, __th_3)
-					__th_5 := xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_b_error", alTail(r))), __th_4)
-					return xaObjWasmUnreachable(__th_5)
-				}(), alTail(r))
+					return xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_b_error", alTail(r))), __th_4)
+				}()
+				return alCons(func() any { if alTruthy(xaBeWasmTryNoehP(alTail(r))) { return xaBeWasmTryRet(fx, alTail(r), a1) }; return xaObjWasmUnreachable(a1) }(), alTail(r))
 			}
 		} else {
 			fnm := xaBeWasmTrapFn(kind)
@@ -1155,10 +1181,11 @@ func xaBeWasmLowerTerm(tm any, bi any, fx any, mc any, acc any) any {
 			r := xaBeWasmOps(xaBeWasmTakePad(alTail(args), np, nil), xaBeWasmInfoPvts(info), fx, mc, acc)
 			a1 := xaObjWasmCall(nth(0, info), alHead(r))
 			a2 := func() any { if (xaBeWasmInfoRvt(info) == nil) { return a1 }; return xaObjWasmDrop(a1) }()
-			return alCons(xaObjWasmUnreachable(a2), alTail(r))
+			return alCons(func() any { if alTruthy(xaBeWasmTryNoehP(alTail(r))) { return xaBeWasmTryRet(fx, alTail(r), a2) }; return xaObjWasmUnreachable(a2) }(), alTail(r))
 		}
 	} else if alEqual(op, "unreachable") {
-		return alCons(xaObjWasmUnreachable(xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_err_type", mc)), acc)), mc)
+		a1 := xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_err_type", mc)), acc)
+		return alCons(func() any { if alTruthy(xaBeWasmTryNoehP(mc)) { return xaBeWasmTryRet(fx, mc, a1) }; return xaObjWasmUnreachable(a1) }(), mc)
 	} else {
 		panic(alCat("unsupported on wasm32: AIR terminator ", op))
 	}
@@ -2276,6 +2303,7 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 			ng_2 := xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard")
 			if (alTruthy(framed) &&
 				(!alTruthy(hasHnd)) &&
+				(!alTruthy(xaBeWasmTryNoehP(mc))) &&
 				alTruthy(xaBeWasmO(mc, "compact")) &&
 				(!(xaBeWasmFnInfo("__wasm_epi", mc) == nil)) &&
 				(!(xaBeWasmFnInfo("__wasm_epi1", mc) == nil)) &&
@@ -2300,6 +2328,7 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 			ng_2 := xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard")
 			if (alTruthy(framed) &&
 				(!alTruthy(hasHnd)) &&
+				(!alTruthy(xaBeWasmTryNoehP(mc))) &&
 				alTruthy(xaBeWasmO(mc, "compact")) &&
 				(!(xaBeWasmFnInfo("__wasm_epi", mc) == nil)) &&
 				(!(xaBeWasmFnInfo("__wasm_epi1", mc) == nil)) &&
