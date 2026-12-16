@@ -4791,6 +4791,7 @@ def xa_air_rt_w1r5_jpeg_enc_row_ext_routine():
                 [sym("!="), sym("mode"), 11],
                 [sym("!="), sym("mode"), 12],
                 [sym("!="), sym("mode"), 13],
+                [sym("!="), sym("mode"), 14],
                 [sym("!="), sym("mode"), 15]
             ],
             [sym("<"), sym("dlen"), 64],
@@ -4841,7 +4842,7 @@ def xa_air_rt_w1r5_jpeg_enc_row_ext_routine():
             ],
             [
                 sym("if"),
-                [sym("!="), [sym("and"), sym("mode"), 8], 0],
+                [sym("or"), [sym("=="), sym("mode"), 11], [sym("=="), sym("mode"), 15]],
                 [
                     sym("if"),
                     [
@@ -4857,7 +4858,7 @@ def xa_air_rt_w1r5_jpeg_enc_row_ext_routine():
                 ],
                 [
                     sym("if"),
-                    [sym("=="), [sym("and"), sym("mode"), 1], 0],
+                    [sym("or"), [sym("=="), sym("mode"), 0], [sym("=="), sym("mode"), 4]],
                     [
                         sym("if"),
                         [
@@ -4903,7 +4904,7 @@ def xa_air_rt_w1r5_jpeg_enc_row_ext_routine():
                             sym("if"),
                             [sym("or"), [sym("=="), sym("mode"), 12], [sym("=="), sym("mode"), 13]],
                             6,
-                            [sym("if"), [sym("!="), [sym("and"), sym("mode"), 1], 0], 12, 2]
+                            [sym("if"), [sym("or"), [sym("=="), sym("mode"), 0], [sym("=="), sym("mode"), 4]], 2, 12]
                         ]
                     ]
                 ]

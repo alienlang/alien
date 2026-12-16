@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 123 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 125 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -435,6 +435,21 @@ template <typename C> inline int64_t al_len(const C& c) {
   else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return c ? static_cast<int64_t>(std::string_view(c).size()) : 0;
   else { (void)c; return 0; }
 }
+template <typename C, typename I1, typename I2> inline auto al_sub(const C& c, const I1& a, const I2& b) {
+  using D = std::decay_t<C>;
+  const int64_t lo0 = al_int(a), hi0 = al_int(b);
+  if constexpr (std::is_same_v<D, std::string>) {
+    const int64_t n = static_cast<int64_t>(c.size());
+    const int64_t lo = lo0 < 0 ? 0 : (lo0 > n ? n : lo0);
+    const int64_t hi = hi0 < lo ? lo : (hi0 > n ? n : hi0);
+    return c.substr(static_cast<std::size_t>(lo), static_cast<std::size_t>(hi - lo));
+  } else if constexpr (requires { c.begin(); c.size(); }) {
+    const int64_t n = static_cast<int64_t>(c.size());
+    const int64_t lo = lo0 < 0 ? 0 : (lo0 > n ? n : lo0);
+    const int64_t hi = hi0 < lo ? lo : (hi0 > n ? n : hi0);
+    return D(c.begin() + lo, c.begin() + hi);
+  } else { (void)c; (void)lo0; (void)hi0; return AlVal{}; }
+}
 template <typename... Args> inline std::string al_cat(const Args&... args) {
   std::string out;
   (out.append(al_str(args)), ...);
@@ -491,6 +506,11 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 inline std::string al_string_downcase(std::string s) {
   for (char& c : s) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32); }
   return s;
+}
+inline int64_t al_string_find(const std::string& s, const std::string& pat, int64_t start) {
+  if (start < 0 || static_cast<std::size_t>(start) > s.size()) return -1;
+  const auto pos = s.find(pat, static_cast<std::size_t>(start));
+  return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);
 }
 inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string& pat) {
   if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;
@@ -989,369 +1009,65 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Wave 2 outlined compact helper stub specs (registered at low indices < 128 for 2-byte calls).
+// local
+[[nodiscard]] AlVal xa_be_wasm_stub_tys(auto s, int64_t i, int64_t end, auto syms, auto bytes) {
+  if (i >= end) {
+    return al_cons(al_reverse(syms), al_reverse(bytes));
+  } else {
+    const auto c = al_at(s, i);
+    if (c == int64_t{45}) {
+      return al_cons(nullptr, nullptr);
+    } else if (c == int64_t{51}) {
+      return xa_be_wasm_stub_tys(
+        s,
+        al_fx_add(i, int64_t{1}),
+        end,
+        al_cons("i32", syms),
+        al_cons(int64_t{127}, bytes)
+      );
+    } else if (c == int64_t{54}) {
+      return xa_be_wasm_stub_tys(
+        s,
+        al_fx_add(i, int64_t{1}),
+        end,
+        al_cons("i64", syms),
+        al_cons(int64_t{126}, bytes)
+      );
+    } else {
+      return xa_be_wasm_stub_tys(
+        s,
+        al_fx_add(i, int64_t{1}),
+        end,
+        al_cons("f64", syms),
+        al_cons(int64_t{124}, bytes)
+      );
+    }
+  }
+}
+
+// local
+[[nodiscard]] AlVal xa_be_wasm_parse_stubs(auto s, int64_t i, int64_t n, auto acc) {
+  if (i >= n) {
+    return al_reverse(acc);
+  } else {
+    const auto sp = al_string_find(s, " ", i);
+    const auto end = al_if((sp < int64_t{0}), [&]() { return n; }, [&]() { return sp; });
+    const auto c1 = al_string_find(s, ":", i);
+    const auto c2 = al_string_find(s, ":", al_fx_add(c1, int64_t{1}));
+    const auto ps = xa_be_wasm_stub_tys(s, al_fx_add(c1, int64_t{1}), c2, nullptr, nullptr);
+    const auto rs = xa_be_wasm_stub_tys(s, al_fx_add(c2, int64_t{1}), end, nullptr, nullptr);
+    return xa_be_wasm_parse_stubs(
+      s,
+      al_fx_add(end, int64_t{1}),
+      n,
+      al_cons(al_list(al_sub(s, i, c1), al_head(ps), al_head(rs), al_tail(ps), al_tail(rs)), acc)
+    );
+  }
+}
+
 [[nodiscard]] AlVal xa_be_wasm_diet_stub_specs() {
-  return al_list(
-    al_list("__wasm_pro_nat", al_list("i32"), nullptr, al_list(int64_t{127}), nullptr),
-    al_list("__wasm_pro_nat_ng", al_list("i32"), nullptr, al_list(int64_t{127}), nullptr),
-    al_list("__wasm_epi_ssp", al_list("i32"), nullptr, al_list(int64_t{127}), nullptr),
-    al_list("__wasm_pro_ssp384", nullptr, nullptr, nullptr, nullptr),
-    al_list("__wasm_pro_ssp384_ng", nullptr, nullptr, nullptr, nullptr),
-    al_list("__wasm_epi_ssp384", nullptr, nullptr, nullptr, nullptr),
-    al_list(
-      "__wasm_ld32",
-      al_list("i64"),
-      al_list("i64"),
-      al_list(int64_t{126}),
-      al_list(int64_t{126})
-    ),
-    al_list(
-      "__wasm_ld32_o",
-      al_list("i64", "i64"),
-      al_list("i64"),
-      al_list(int64_t{126}, int64_t{126}),
-      al_list(int64_t{126})
-    ),
-    al_list(
-      "__wasm_st32",
-      al_list("i64", "i64"),
-      nullptr,
-      al_list(int64_t{126}, int64_t{126}),
-      nullptr
-    ),
-    al_list(
-      "__wasm_st32_o",
-      al_list("i64", "i64", "i64"),
-      nullptr,
-      al_list(int64_t{126}, int64_t{126}, int64_t{126}),
-      nullptr
-    ),
-    al_list(
-      "__wasm_ld64_x8",
-      al_list("i64", "i64", "i64"),
-      al_list("i64"),
-      al_list(int64_t{126}, int64_t{126}, int64_t{126}),
-      al_list(int64_t{126})
-    ),
-    al_list(
-      "__wasm_st64_x8",
-      al_list("i64", "i64", "i64", "i64"),
-      nullptr,
-      al_list(int64_t{126}, int64_t{126}, int64_t{126}, int64_t{126}),
-      nullptr
-    ),
-    al_list(
-      "__wasm_ld64_x8_11",
-      al_list("i64", "i64"),
-      al_list("i64"),
-      al_list(int64_t{126}, int64_t{126}),
-      al_list(int64_t{126})
-    ),
-    al_list(
-      "__wasm_st64_x8_11",
-      al_list("i64", "i64", "i64"),
-      nullptr,
-      al_list(int64_t{126}, int64_t{126}, int64_t{126}),
-      nullptr
-    ),
-    al_list(
-      "__wasm_ld32_x4",
-      al_list("i64", "i64", "i64"),
-      al_list("i64"),
-      al_list(int64_t{126}, int64_t{126}, int64_t{126}),
-      al_list(int64_t{126})
-    ),
-    al_list(
-      "__wasm_st32_x4",
-      al_list("i64", "i64", "i64", "i64"),
-      nullptr,
-      al_list(int64_t{126}, int64_t{126}, int64_t{126}, int64_t{126}),
-      nullptr
-    ),
-    al_list(
-      "__wasm_ld32_x4_11",
-      al_list("i64", "i64"),
-      al_list("i64"),
-      al_list(int64_t{126}, int64_t{126}),
-      al_list(int64_t{126})
-    ),
-    al_list(
-      "__wasm_st32_x4_11",
-      al_list("i64", "i64", "i64"),
-      nullptr,
-      al_list(int64_t{126}, int64_t{126}, int64_t{126}),
-      nullptr
-    ),
-    al_list(
-      "__wasm_ld8u",
-      al_list("i64"),
-      al_list("i64"),
-      al_list(int64_t{126}),
-      al_list(int64_t{126})
-    ),
-    al_list(
-      "__wasm_ld8u_o",
-      al_list("i64", "i64"),
-      al_list("i64"),
-      al_list(int64_t{126}, int64_t{126}),
-      al_list(int64_t{126})
-    ),
-    al_list(
-      "__wasm_ld8_x1_14",
-      al_list("i64", "i64"),
-      al_list("i64"),
-      al_list(int64_t{126}, int64_t{126}),
-      al_list(int64_t{126})
-    ),
-    al_list(
-      "__wasm_ld8u_x1_14",
-      al_list("i64", "i64"),
-      al_list("i64"),
-      al_list(int64_t{126}, int64_t{126}),
-      al_list(int64_t{126})
-    ),
-    al_list(
-      "__wasm_ld8_x1_11",
-      al_list("i64", "i64"),
-      al_list("i64"),
-      al_list(int64_t{126}, int64_t{126}),
-      al_list(int64_t{126})
-    ),
-    al_list(
-      "__wasm_ld8u_x1_11",
-      al_list("i64", "i64"),
-      al_list("i64"),
-      al_list(int64_t{126}, int64_t{126}),
-      al_list(int64_t{126})
-    ),
-    al_list(
-      "__wasm_st8_x1_11",
-      al_list("i64", "i64", "i64"),
-      nullptr,
-      al_list(int64_t{126}, int64_t{126}, int64_t{126}),
-      nullptr
-    ),
-    al_list(
-      "__wasm_st8_x1_19",
-      al_list("i64", "i64", "i64"),
-      nullptr,
-      al_list(int64_t{126}, int64_t{126}, int64_t{126}),
-      nullptr
-    ),
-    al_list(
-      "__wasm_tag1_ne",
-      al_list("i64"),
-      al_list("i32"),
-      al_list(int64_t{126}),
-      al_list(int64_t{127})
-    ),
-    al_list(
-      "__wasm_tag1_eq",
-      al_list("i64"),
-      al_list("i32"),
-      al_list(int64_t{126}),
-      al_list(int64_t{127})
-    ),
-    al_list(
-      "__wasm_tag5_ne",
-      al_list("i64"),
-      al_list("i32"),
-      al_list(int64_t{126}),
-      al_list(int64_t{127})
-    ),
-    al_list(
-      "__wasm_tag5_eq",
-      al_list("i64"),
-      al_list("i32"),
-      al_list(int64_t{126}),
-      al_list(int64_t{127})
-    ),
-    al_list(
-      "__wasm_tag2_ne",
-      al_list("i64"),
-      al_list("i32"),
-      al_list(int64_t{126}),
-      al_list(int64_t{127})
-    ),
-    al_list(
-      "__wasm_tag2_eq",
-      al_list("i64"),
-      al_list("i32"),
-      al_list(int64_t{126}),
-      al_list(int64_t{127})
-    ),
-    al_list(
-      "__wasm_vec_wr",
-      al_list("i64"),
-      al_list("i64"),
-      al_list(int64_t{126}),
-      al_list(int64_t{126})
-    ),
-    al_list(
-      "__wasm_shl3_ovf",
-      al_list("i64"),
-      al_list("i32", "i64"),
-      al_list(int64_t{126}),
-      al_list(int64_t{127}, int64_t{126})
-    ),
-    al_list(
-      "__wasm_shl3_ok",
-      al_list("i64"),
-      al_list("i32", "i64"),
-      al_list(int64_t{126}),
-      al_list(int64_t{127}, int64_t{126})
-    ),
-    al_list(
-      "__wasm_sdiv",
-      al_list("i64", "i64"),
-      al_list("i64"),
-      al_list(int64_t{126}, int64_t{126}),
-      al_list(int64_t{126})
-    ),
-    al_list(
-      "__wasm_udiv",
-      al_list("i64", "i64"),
-      al_list("i64"),
-      al_list(int64_t{126}, int64_t{126}),
-      al_list(int64_t{126})
-    ),
-    al_list(
-      "__wasm_srem",
-      al_list("i64", "i64"),
-      al_list("i64"),
-      al_list(int64_t{126}, int64_t{126}),
-      al_list(int64_t{126})
-    ),
-    al_list(
-      "__wasm_urem",
-      al_list("i64", "i64"),
-      al_list("i64"),
-      al_list(int64_t{126}, int64_t{126}),
-      al_list(int64_t{126})
-    ),
-    al_list(
-      "__wasm_f64_to_i64",
-      al_list("f64"),
-      al_list("i64"),
-      al_list(int64_t{124}),
-      al_list(int64_t{126})
-    ),
-    al_list(
-      "__wasm_memcpy",
-      al_list("i64", "i64", "i64"),
-      nullptr,
-      al_list(int64_t{126}, int64_t{126}, int64_t{126}),
-      nullptr
-    ),
-    al_list(
-      "__wasm_memset",
-      al_list("i64", "i32", "i64"),
-      nullptr,
-      al_list(int64_t{126}, int64_t{127}, int64_t{126}),
-      nullptr
-    ),
-    al_list(
-      "__wasm_chk32",
-      al_list("i64"),
-      al_list("i32"),
-      al_list(int64_t{126}),
-      al_list(int64_t{127})
-    ),
-    al_list(
-      "__wasm_chk32_off",
-      al_list("i64", "i64"),
-      al_list("i32"),
-      al_list(int64_t{126}, int64_t{126}),
-      al_list(int64_t{127})
-    ),
-    al_list(
-      "rt_wasm_qs_unpack",
-      al_list("i32", "i32", "i32", "i32", "i32", "i32"),
-      nullptr,
-      al_list(
-        int64_t{127},
-        int64_t{127},
-        int64_t{127},
-        int64_t{127},
-        int64_t{127},
-        int64_t{127}
-      ),
-      nullptr
-    ),
-    al_list("__wasm_r0", nullptr, al_list("i64"), nullptr, al_list(int64_t{126})),
-    al_list("__wasm_r1", nullptr, al_list("i64"), nullptr, al_list(int64_t{126})),
-    al_list("__wasm_r2", nullptr, al_list("i64"), nullptr, al_list(int64_t{126})),
-    al_list("__wasm_r3", nullptr, al_list("i64"), nullptr, al_list(int64_t{126})),
-    al_list("__wasm_r4", nullptr, al_list("i64"), nullptr, al_list(int64_t{126})),
-    al_list("__wasm_r5", nullptr, al_list("i64"), nullptr, al_list(int64_t{126})),
-    al_list("__wasm_r6", nullptr, al_list("i64"), nullptr, al_list(int64_t{126})),
-    al_list("__wasm_r7", nullptr, al_list("i64"), nullptr, al_list(int64_t{126})),
-    al_list("__wasm_r8", nullptr, al_list("i64"), nullptr, al_list(int64_t{126})),
-    al_list("__wasm_r9", nullptr, al_list("i64"), nullptr, al_list(int64_t{126})),
-    al_list("__wasm_r10", nullptr, al_list("i64"), nullptr, al_list(int64_t{126})),
-    al_list("__wasm_r11", nullptr, al_list("i64"), nullptr, al_list(int64_t{126})),
-    al_list("__wasm_r12", nullptr, al_list("i64"), nullptr, al_list(int64_t{126})),
-    al_list("__wasm_r13", nullptr, al_list("i64"), nullptr, al_list(int64_t{126})),
-    al_list("__wasm_r14", nullptr, al_list("i64"), nullptr, al_list(int64_t{126})),
-    al_list("__wasm_r15", nullptr, al_list("i64"), nullptr, al_list(int64_t{126})),
-    al_list("__wasm_w0", al_list("i64"), nullptr, al_list(int64_t{126}), nullptr),
-    al_list("__wasm_w1", al_list("i64"), nullptr, al_list(int64_t{126}), nullptr),
-    al_list("__wasm_w2", al_list("i64"), nullptr, al_list(int64_t{126}), nullptr),
-    al_list("__wasm_w3", al_list("i64"), nullptr, al_list(int64_t{126}), nullptr),
-    al_list("__wasm_w4", al_list("i64"), nullptr, al_list(int64_t{126}), nullptr),
-    al_list("__wasm_w5", al_list("i64"), nullptr, al_list(int64_t{126}), nullptr),
-    al_list("__wasm_w6", al_list("i64"), nullptr, al_list(int64_t{126}), nullptr),
-    al_list("__wasm_w7", al_list("i64"), nullptr, al_list(int64_t{126}), nullptr),
-    al_list("__wasm_w8", al_list("i64"), nullptr, al_list(int64_t{126}), nullptr),
-    al_list("__wasm_w9", al_list("i64"), nullptr, al_list(int64_t{126}), nullptr),
-    al_list("__wasm_w10", al_list("i64"), nullptr, al_list(int64_t{126}), nullptr),
-    al_list("__wasm_w11", al_list("i64"), nullptr, al_list(int64_t{126}), nullptr),
-    al_list("__wasm_w12", al_list("i64"), nullptr, al_list(int64_t{126}), nullptr),
-    al_list("__wasm_w13", al_list("i64"), nullptr, al_list(int64_t{126}), nullptr),
-    al_list("__wasm_w14", al_list("i64"), nullptr, al_list(int64_t{126}), nullptr),
-    al_list("__wasm_w15", al_list("i64"), nullptr, al_list(int64_t{126}), nullptr),
-    al_list(
-      "__wasm_r01",
-      nullptr,
-      al_list("i64", "i64"),
-      nullptr,
-      al_list(int64_t{126}, int64_t{126})
-    ),
-    al_list(
-      "__wasm_r012",
-      nullptr,
-      al_list("i64", "i64", "i64"),
-      nullptr,
-      al_list(int64_t{126}, int64_t{126}, int64_t{126})
-    ),
-    al_list(
-      "__wasm_r23",
-      nullptr,
-      al_list("i64", "i64"),
-      nullptr,
-      al_list(int64_t{126}, int64_t{126})
-    ),
-    al_list(
-      "__wasm_w01",
-      al_list("i64", "i64"),
-      nullptr,
-      al_list(int64_t{126}, int64_t{126}),
-      nullptr
-    ),
-    al_list(
-      "__wasm_w012",
-      al_list("i64", "i64", "i64"),
-      nullptr,
-      al_list(int64_t{126}, int64_t{126}, int64_t{126}),
-      nullptr
-    ),
-    al_list(
-      "__wasm_w23",
-      al_list("i64", "i64"),
-      nullptr,
-      al_list(int64_t{126}, int64_t{126}),
-      nullptr
-    )
-  );
+  const auto s = "__wasm_pro_nat:3:- __wasm_pro_nat_ng:3:- __wasm_epi_ssp:3:- __wasm_pro_ssp384:-:- __wasm_pro_ssp384_ng:-:- __wasm_epi_ssp384:-:- __wasm_ld32:6:6 __wasm_ld32_o:66:6 __wasm_st32:66:- __wasm_st32_o:666:- __wasm_ld64_x8:666:6 __wasm_st64_x8:6666:- __wasm_ld64_x8_11:66:6 __wasm_st64_x8_11:666:- __wasm_ld32_x4:666:6 __wasm_st32_x4:6666:- __wasm_ld32_x4_11:66:6 __wasm_st32_x4_11:666:- __wasm_ld8u:6:6 __wasm_ld8u_o:66:6 __wasm_ld8_x1_14:66:6 __wasm_ld8u_x1_14:66:6 __wasm_ld8_x1_11:66:6 __wasm_ld8u_x1_11:66:6 __wasm_st8_x1_11:666:- __wasm_st8_x1_19:666:- __wasm_tag1_ne:6:3 __wasm_tag1_eq:6:3 __wasm_tag5_ne:6:3 __wasm_tag5_eq:6:3 __wasm_tag2_ne:6:3 __wasm_tag2_eq:6:3 __wasm_vec_wr:6:6 __wasm_shl3_ovf:6:36 __wasm_shl3_ok:6:36 __wasm_sdiv:66:6 __wasm_udiv:66:6 __wasm_srem:66:6 __wasm_urem:66:6 __wasm_f64_to_i64:f:6 __wasm_memcpy:666:- __wasm_memset:636:- __wasm_chk32:6:3 __wasm_chk32_off:66:3 rt_wasm_qs_unpack:333333:- __wasm_r0:-:6 __wasm_r1:-:6 __wasm_r2:-:6 __wasm_r3:-:6 __wasm_r4:-:6 __wasm_r5:-:6 __wasm_r6:-:6 __wasm_r7:-:6 __wasm_r8:-:6 __wasm_r9:-:6 __wasm_r10:-:6 __wasm_r11:-:6 __wasm_r12:-:6 __wasm_r13:-:6 __wasm_r14:-:6 __wasm_r15:-:6 __wasm_w0:6:- __wasm_w1:6:- __wasm_w2:6:- __wasm_w3:6:- __wasm_w4:6:- __wasm_w5:6:- __wasm_w6:6:- __wasm_w7:6:- __wasm_w8:6:- __wasm_w9:6:- __wasm_w10:6:- __wasm_w11:6:- __wasm_w12:6:- __wasm_w13:6:- __wasm_w14:6:- __wasm_w15:6:- __wasm_r01:-:66 __wasm_r012:-:666 __wasm_r23:-:66 __wasm_w01:66:- __wasm_w012:666:- __wasm_w23:66:- ";
+  return xa_be_wasm_parse_stubs(s, int64_t{0}, al_len(s), nullptr);
 }
 
 /// Body of outlined shadow-stack root load `__wasm_r<k>` `() -> (i64)`: loads `[$g_tsb + 8*k]`.

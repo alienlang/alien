@@ -2991,6 +2991,7 @@ xa_air_rt_w1r5_jpeg_enc_row_ext_routine() ->
                     ['!=', mode, 11],
                     ['!=', mode, 12],
                     ['!=', mode, 13],
+                    ['!=', mode, 14],
                     ['!=', mode, 15]
                 ],
                 ['<', dlen, 64],
@@ -3027,7 +3028,7 @@ xa_air_rt_w1r5_jpeg_enc_row_ext_routine() ->
                     ],
                     [
                         'if',
-                        ['!=', ['and', mode, 8], 0],
+                        ['or', ['==', mode, 11], ['==', mode, 15]],
                         [
                             'if',
                             ['or', ['u>', nmcu, [udiv, stride, 48]], ['<', ['-', rlen, roff], ['*', nrows, [shl, stride, 4]]]],
@@ -3035,7 +3036,7 @@ xa_air_rt_w1r5_jpeg_enc_row_ext_routine() ->
                         ],
                         [
                             'if',
-                            ['==', ['and', mode, 1], 0],
+                            ['or', ['==', mode, 0], ['==', mode, 4]],
                             [
                                 'if',
                                 ['or', ['u>', nmcu, [shr, stride, 3]], ['<', ['-', rlen, roff], ['*', nrows, [shl, stride, 3]]]],
@@ -3070,7 +3071,12 @@ xa_air_rt_w1r5_jpeg_enc_row_ext_routine() ->
                             [
                                 '*',
                                 nmcu,
-                                ['if', ['or', ['==', mode, 12], ['==', mode, 13]], 6, ['if', ['!=', ['and', mode, 1], 0], 12, 2]]
+                                [
+                                    'if',
+                                    ['or', ['==', mode, 12], ['==', mode, 13]],
+                                    6,
+                                    ['if', ['or', ['==', mode, 0], ['==', mode, 4]], 2, 12]
+                                ]
                             ]
                         ]
                     ]

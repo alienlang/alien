@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 123 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 125 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -435,98 +435,51 @@ fn xa_be_wasm_peep_count(xs: Val, gc: Val, sc: Val, tc: Val) -> Val {
 }
 
 /// Wave 2 outlined compact helper stub specs (registered at low indices < 128 for 2-byte calls).
+// local
+fn xa_be_wasm_stub_tys(s: Val, i: i64, end: i64, syms: Val, bytes: Val) -> Val {
+    if (i >= end) {
+        cons(reverse(syms), reverse(bytes))
+    } else {
+        let c = al_at(s, i);
+        if (c == 45) {
+            cons(None, None)
+        } else if (c == 51) {
+            xa_be_wasm_stub_tys(s, al_wrap((i + 1)), end, cons("i32", syms), cons(127, bytes))
+        } else if (c == 54) {
+            xa_be_wasm_stub_tys(s, al_wrap((i + 1)), end, cons("i64", syms), cons(126, bytes))
+        } else {
+            xa_be_wasm_stub_tys(s, al_wrap((i + 1)), end, cons("f64", syms), cons(124, bytes))
+        }
+    }
+}
+
+// local
+fn xa_be_wasm_parse_stubs(s: Val, i: i64, n: i64, acc: Val) -> Val {
+    if (i >= n) {
+        reverse(acc)
+    } else {
+        let sp = string_find(s, " ", i);
+        let end = (if (sp < 0) { n } else { sp });
+        let c1 = string_find(s, ":", i);
+        let c2 = string_find(s, ":", al_wrap((c1 + 1)));
+        let ps = xa_be_wasm_stub_tys(s, al_wrap((c1 + 1)), c2, None, None);
+        let rs = xa_be_wasm_stub_tys(s, al_wrap((c2 + 1)), end, None, None);
+        xa_be_wasm_parse_stubs(s, al_wrap((end + 1)), n, cons(
+            vec![
+                (&s[i..c1] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                head(ps),
+                head(rs),
+                tail(ps),
+                tail(rs)
+            ],
+            acc
+        ))
+    }
+}
+
 pub fn xa_be_wasm_diet_stub_specs() -> Val {
-    vec![
-        vec!["__wasm_pro_nat", vec!["i32"], None, vec![127], None],
-        vec!["__wasm_pro_nat_ng", vec!["i32"], None, vec![127], None],
-        vec!["__wasm_epi_ssp", vec!["i32"], None, vec![127], None],
-        vec!["__wasm_pro_ssp384", None, None, None, None],
-        vec!["__wasm_pro_ssp384_ng", None, None, None, None],
-        vec!["__wasm_epi_ssp384", None, None, None, None],
-        vec!["__wasm_ld32", vec!["i64"], vec!["i64"], vec![126], vec![126]],
-        vec!["__wasm_ld32_o", vec!["i64", "i64"], vec!["i64"], vec![126, 126], vec![126]],
-        vec!["__wasm_st32", vec!["i64", "i64"], None, vec![126, 126], None],
-        vec!["__wasm_st32_o", vec!["i64", "i64", "i64"], None, vec![126, 126, 126], None],
-        vec!["__wasm_ld64_x8", vec!["i64", "i64", "i64"], vec!["i64"], vec![126, 126, 126], vec![126]],
-        vec!["__wasm_st64_x8", vec!["i64", "i64", "i64", "i64"], None, vec![126, 126, 126, 126], None],
-        vec!["__wasm_ld64_x8_11", vec!["i64", "i64"], vec!["i64"], vec![126, 126], vec![126]],
-        vec!["__wasm_st64_x8_11", vec!["i64", "i64", "i64"], None, vec![126, 126, 126], None],
-        vec!["__wasm_ld32_x4", vec!["i64", "i64", "i64"], vec!["i64"], vec![126, 126, 126], vec![126]],
-        vec!["__wasm_st32_x4", vec!["i64", "i64", "i64", "i64"], None, vec![126, 126, 126, 126], None],
-        vec!["__wasm_ld32_x4_11", vec!["i64", "i64"], vec!["i64"], vec![126, 126], vec![126]],
-        vec!["__wasm_st32_x4_11", vec!["i64", "i64", "i64"], None, vec![126, 126, 126], None],
-        vec!["__wasm_ld8u", vec!["i64"], vec!["i64"], vec![126], vec![126]],
-        vec!["__wasm_ld8u_o", vec!["i64", "i64"], vec!["i64"], vec![126, 126], vec![126]],
-        vec!["__wasm_ld8_x1_14", vec!["i64", "i64"], vec!["i64"], vec![126, 126], vec![126]],
-        vec!["__wasm_ld8u_x1_14", vec!["i64", "i64"], vec!["i64"], vec![126, 126], vec![126]],
-        vec!["__wasm_ld8_x1_11", vec!["i64", "i64"], vec!["i64"], vec![126, 126], vec![126]],
-        vec!["__wasm_ld8u_x1_11", vec!["i64", "i64"], vec!["i64"], vec![126, 126], vec![126]],
-        vec!["__wasm_st8_x1_11", vec!["i64", "i64", "i64"], None, vec![126, 126, 126], None],
-        vec!["__wasm_st8_x1_19", vec!["i64", "i64", "i64"], None, vec![126, 126, 126], None],
-        vec!["__wasm_tag1_ne", vec!["i64"], vec!["i32"], vec![126], vec![127]],
-        vec!["__wasm_tag1_eq", vec!["i64"], vec!["i32"], vec![126], vec![127]],
-        vec!["__wasm_tag5_ne", vec!["i64"], vec!["i32"], vec![126], vec![127]],
-        vec!["__wasm_tag5_eq", vec!["i64"], vec!["i32"], vec![126], vec![127]],
-        vec!["__wasm_tag2_ne", vec!["i64"], vec!["i32"], vec![126], vec![127]],
-        vec!["__wasm_tag2_eq", vec!["i64"], vec!["i32"], vec![126], vec![127]],
-        vec!["__wasm_vec_wr", vec!["i64"], vec!["i64"], vec![126], vec![126]],
-        vec!["__wasm_shl3_ovf", vec!["i64"], vec!["i32", "i64"], vec![126], vec![127, 126]],
-        vec!["__wasm_shl3_ok", vec!["i64"], vec!["i32", "i64"], vec![126], vec![127, 126]],
-        vec!["__wasm_sdiv", vec!["i64", "i64"], vec!["i64"], vec![126, 126], vec![126]],
-        vec!["__wasm_udiv", vec!["i64", "i64"], vec!["i64"], vec![126, 126], vec![126]],
-        vec!["__wasm_srem", vec!["i64", "i64"], vec!["i64"], vec![126, 126], vec![126]],
-        vec!["__wasm_urem", vec!["i64", "i64"], vec!["i64"], vec![126, 126], vec![126]],
-        vec!["__wasm_f64_to_i64", vec!["f64"], vec!["i64"], vec![124], vec![126]],
-        vec!["__wasm_memcpy", vec!["i64", "i64", "i64"], None, vec![126, 126, 126], None],
-        vec!["__wasm_memset", vec!["i64", "i32", "i64"], None, vec![126, 127, 126], None],
-        vec!["__wasm_chk32", vec!["i64"], vec!["i32"], vec![126], vec![127]],
-        vec!["__wasm_chk32_off", vec!["i64", "i64"], vec!["i32"], vec![126, 126], vec![127]],
-        vec![
-            "rt_wasm_qs_unpack",
-            vec!["i32", "i32", "i32", "i32", "i32", "i32"],
-            None,
-            vec![127, 127, 127, 127, 127, 127],
-            None
-        ],
-        vec!["__wasm_r0", None, vec!["i64"], None, vec![126]],
-        vec!["__wasm_r1", None, vec!["i64"], None, vec![126]],
-        vec!["__wasm_r2", None, vec!["i64"], None, vec![126]],
-        vec!["__wasm_r3", None, vec!["i64"], None, vec![126]],
-        vec!["__wasm_r4", None, vec!["i64"], None, vec![126]],
-        vec!["__wasm_r5", None, vec!["i64"], None, vec![126]],
-        vec!["__wasm_r6", None, vec!["i64"], None, vec![126]],
-        vec!["__wasm_r7", None, vec!["i64"], None, vec![126]],
-        vec!["__wasm_r8", None, vec!["i64"], None, vec![126]],
-        vec!["__wasm_r9", None, vec!["i64"], None, vec![126]],
-        vec!["__wasm_r10", None, vec!["i64"], None, vec![126]],
-        vec!["__wasm_r11", None, vec!["i64"], None, vec![126]],
-        vec!["__wasm_r12", None, vec!["i64"], None, vec![126]],
-        vec!["__wasm_r13", None, vec!["i64"], None, vec![126]],
-        vec!["__wasm_r14", None, vec!["i64"], None, vec![126]],
-        vec!["__wasm_r15", None, vec!["i64"], None, vec![126]],
-        vec!["__wasm_w0", vec!["i64"], None, vec![126], None],
-        vec!["__wasm_w1", vec!["i64"], None, vec![126], None],
-        vec!["__wasm_w2", vec!["i64"], None, vec![126], None],
-        vec!["__wasm_w3", vec!["i64"], None, vec![126], None],
-        vec!["__wasm_w4", vec!["i64"], None, vec![126], None],
-        vec!["__wasm_w5", vec!["i64"], None, vec![126], None],
-        vec!["__wasm_w6", vec!["i64"], None, vec![126], None],
-        vec!["__wasm_w7", vec!["i64"], None, vec![126], None],
-        vec!["__wasm_w8", vec!["i64"], None, vec![126], None],
-        vec!["__wasm_w9", vec!["i64"], None, vec![126], None],
-        vec!["__wasm_w10", vec!["i64"], None, vec![126], None],
-        vec!["__wasm_w11", vec!["i64"], None, vec![126], None],
-        vec!["__wasm_w12", vec!["i64"], None, vec![126], None],
-        vec!["__wasm_w13", vec!["i64"], None, vec![126], None],
-        vec!["__wasm_w14", vec!["i64"], None, vec![126], None],
-        vec!["__wasm_w15", vec!["i64"], None, vec![126], None],
-        vec!["__wasm_r01", None, vec!["i64", "i64"], None, vec![126, 126]],
-        vec!["__wasm_r012", None, vec!["i64", "i64", "i64"], None, vec![126, 126, 126]],
-        vec!["__wasm_r23", None, vec!["i64", "i64"], None, vec![126, 126]],
-        vec!["__wasm_w01", vec!["i64", "i64"], None, vec![126, 126], None],
-        vec!["__wasm_w012", vec!["i64", "i64", "i64"], None, vec![126, 126, 126], None],
-        vec!["__wasm_w23", vec!["i64", "i64"], None, vec![126, 126], None]
-    ]
+    let s = "__wasm_pro_nat:3:- __wasm_pro_nat_ng:3:- __wasm_epi_ssp:3:- __wasm_pro_ssp384:-:- __wasm_pro_ssp384_ng:-:- __wasm_epi_ssp384:-:- __wasm_ld32:6:6 __wasm_ld32_o:66:6 __wasm_st32:66:- __wasm_st32_o:666:- __wasm_ld64_x8:666:6 __wasm_st64_x8:6666:- __wasm_ld64_x8_11:66:6 __wasm_st64_x8_11:666:- __wasm_ld32_x4:666:6 __wasm_st32_x4:6666:- __wasm_ld32_x4_11:66:6 __wasm_st32_x4_11:666:- __wasm_ld8u:6:6 __wasm_ld8u_o:66:6 __wasm_ld8_x1_14:66:6 __wasm_ld8u_x1_14:66:6 __wasm_ld8_x1_11:66:6 __wasm_ld8u_x1_11:66:6 __wasm_st8_x1_11:666:- __wasm_st8_x1_19:666:- __wasm_tag1_ne:6:3 __wasm_tag1_eq:6:3 __wasm_tag5_ne:6:3 __wasm_tag5_eq:6:3 __wasm_tag2_ne:6:3 __wasm_tag2_eq:6:3 __wasm_vec_wr:6:6 __wasm_shl3_ovf:6:36 __wasm_shl3_ok:6:36 __wasm_sdiv:66:6 __wasm_udiv:66:6 __wasm_srem:66:6 __wasm_urem:66:6 __wasm_f64_to_i64:f:6 __wasm_memcpy:666:- __wasm_memset:636:- __wasm_chk32:6:3 __wasm_chk32_off:66:3 rt_wasm_qs_unpack:333333:- __wasm_r0:-:6 __wasm_r1:-:6 __wasm_r2:-:6 __wasm_r3:-:6 __wasm_r4:-:6 __wasm_r5:-:6 __wasm_r6:-:6 __wasm_r7:-:6 __wasm_r8:-:6 __wasm_r9:-:6 __wasm_r10:-:6 __wasm_r11:-:6 __wasm_r12:-:6 __wasm_r13:-:6 __wasm_r14:-:6 __wasm_r15:-:6 __wasm_w0:6:- __wasm_w1:6:- __wasm_w2:6:- __wasm_w3:6:- __wasm_w4:6:- __wasm_w5:6:- __wasm_w6:6:- __wasm_w7:6:- __wasm_w8:6:- __wasm_w9:6:- __wasm_w10:6:- __wasm_w11:6:- __wasm_w12:6:- __wasm_w13:6:- __wasm_w14:6:- __wasm_w15:6:- __wasm_r01:-:66 __wasm_r012:-:666 __wasm_r23:-:66 __wasm_w01:66:- __wasm_w012:666:- __wasm_w23:66:- ";
+    xa_be_wasm_parse_stubs(s, 0, s.len(), None)
 }
 
 /// Body of outlined shadow-stack root load `__wasm_r<k>` `() -> (i64)`: loads `[$g_tsb + 8*k]`.

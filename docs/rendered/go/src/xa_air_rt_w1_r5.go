@@ -6521,6 +6521,7 @@ func xaAirRtW1r5JpegEncRowExtRoutine() any {
 				[]any{alSym("!="), alSym("mode"), 11},
 				[]any{alSym("!="), alSym("mode"), 12},
 				[]any{alSym("!="), alSym("mode"), 13},
+				[]any{alSym("!="), alSym("mode"), 14},
 				[]any{alSym("!="), alSym("mode"), 15},
 			},
 			[]any{alSym("<"), alSym("dlen"), 64},
@@ -6584,7 +6585,7 @@ func xaAirRtW1r5JpegEncRowExtRoutine() any {
 				},
 				[]any{
 					alSym("if"),
-					[]any{alSym("!="), []any{alSym("and"), alSym("mode"), 8}, 0},
+					[]any{alSym("or"), []any{alSym("=="), alSym("mode"), 11}, []any{alSym("=="), alSym("mode"), 15}},
 					[]any{
 						alSym("if"),
 						[]any{
@@ -6600,7 +6601,7 @@ func xaAirRtW1r5JpegEncRowExtRoutine() any {
 					},
 					[]any{
 						alSym("if"),
-						[]any{alSym("=="), []any{alSym("and"), alSym("mode"), 1}, 0},
+						[]any{alSym("or"), []any{alSym("=="), alSym("mode"), 0}, []any{alSym("=="), alSym("mode"), 4}},
 						[]any{
 							alSym("if"),
 							[]any{
@@ -6651,7 +6652,12 @@ func xaAirRtW1r5JpegEncRowExtRoutine() any {
 								alSym("if"),
 								[]any{alSym("or"), []any{alSym("=="), alSym("mode"), 12}, []any{alSym("=="), alSym("mode"), 13}},
 								6,
-								[]any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("mode"), 1}, 0}, 12, 2},
+								[]any{
+									alSym("if"),
+									[]any{alSym("or"), []any{alSym("=="), alSym("mode"), 0}, []any{alSym("=="), alSym("mode"), 4}},
+									2,
+									12,
+								},
 							},
 						},
 					},

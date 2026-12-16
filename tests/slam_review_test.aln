@@ -513,6 +513,28 @@
                  (f64* tol (f64+ 1.0 (let ((v (s/innovation-log-likelihood ib))) (if (f64< v 0.0) (f64- 0.0 v) v))))))))
 
 ;; Tests optimized ukf-step-batch: 6x2 non-diag, angles, m=3>2, extreme scales, ill-conditioned cert fallback, errors.
+;; 6x6 row-major diagonal matrix from six f64 bit patterns.
+(def- diag6-bits ((ds (list int)) (i i64) (out !f64-vec)) -> f64-vec
+  (if (null ds) out (diag6-bits (cdr ds) (fx+ i 1) (f64-vec-set out (fx* i 7) (bits->f64 (car ds))))))
+
+;; Pins the 6x2 covariance summation order (row-0 seed first, then sigma rows 1..12): the diagonal prior leaves pure
+;; cancellation residue in the off-diagonal lanes, so any reassociation of the weighted sum flips their bits.
+(def- ukf-cov6-seed-order-pin ((o s/SlamLimits)) -> bool
+  (let* ((mp (s/make-merweparams 0.3 1.0 0.0))
+         (x (f64-from-bits-list '(4609320697791605533 4602874123054131796 13822497094168507530 13837539950467800953
+                                  13824195783335136811 4605608863254407621) nil))
+         (p (diag6-bits '(4601346646573858111 4617689401351433623 4607450735431618911 4588571666845925907
+                          4594320179904931679 4610659165391247594) 0 (f64-vec-make 36 0.0)))
+         (q (diag6-bits '(4568680869951800804 4585354166270163945 4578707075160494736 4591367674110889926
+                          4568362328551909784 4589861506954567954) 0 (f64-vec-make 36 0.0)))
+         (rn (f64-from-bits-list '(4578771382989865950 13795457383046675997 13795457383046675997 4572036328246374672) nil))
+         (z (f64-from-bits-list '(4609739670725825053 4604287584789453208) nil)))
+    (match (s/ukf-step-batch o (s/make-ukfstate x p) mp ukf-id-batch q ukf6-proj2-batch z rn -1 -1)
+      ((r/Err _) nil)
+      ((r/Ok u) (let ((c (s/ukfstate-cov (s/ukfupdate-state u))))
+                  (and (equal (f64->bits (at c 4)) 4083027371446708198) (equal (f64->bits (at c 10)) 13306475910112824320)
+                       (equal (f64->bits (at c 24)) 4083027371446708198) (equal (f64->bits (at c 25)) 13306475910112824320)))))))
+
 (def- ukf-batch-opt-regressions ((o s/SlamLimits)) -> bool
   (let* ((mp (s/make-merweparams 0.7 2.0 0.0))
          (x0 (f64-vec-from-list (list 0.1 -0.2 0.7 0.5 0.04 -0.03)))
@@ -604,7 +626,7 @@
                         ((r/Err _) t) ((r/Ok _) nil)))))
     (and ok-6x2 ok-ang ok-m3 ok-ill ok-hi ok-kap ok-huge ok-rej
          (ukf-m1-chol6-regression o) (ukf-scale-and-spd2-regressions o) (ukf-6x2-consistency-regressions o)
-         (ukf-exact-chol6-regression o) (ukf-2x2-bit-pin o))))
+         (ukf-exact-chol6-regression o) (ukf-2x2-bit-pin o) (ukf-cov6-seed-order-pin o))))
 
 ;; Batch observation helper for extreme-scale correlated 6x2 UKF posterior regression.
 (def- corr-obs-loop ((pts f64-vec) (rows i64) (k i64) (out !f64-vec)) -> f64-vec
