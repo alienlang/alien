@@ -198,7 +198,7 @@ function xaAirCompileFnsTgtFactsLoop(funcs: unknown, fnLblMap: unknown, dataMap:
       const irList = nth(0n, payload);
       const newCmod = nth(1n, payload);
       const opt = xaPeepholeForMod(irList, newCmod);
-      const nsst = xaStreamAddFnIr(opt, 4194304n, sst);
+      const nsst = xaStreamAddFnIrFused(opt, 4194304n, sst);
       return xaAirCompileFnsTgtFactsLoop(tail(funcs), fnLblMap, dataMap, newCmod, fastRaP, nsst, target, nogcFns, nhrCtx);
     }
   }
@@ -450,7 +450,7 @@ function xaAirParRtLowerCompileLoopFpre(rforms: unknown, targetS: unknown, sigs:
       const res = xaAirParRtCompileOne(form, targetS, sigs, fnLblMap, dataMap, mod, target, fpre);
       const opt = head(res);
       const sst1 = xaAirM4bTmplAlignAk(sst, xaAirM4bTmplAlignKind(opt), mod);
-      const nsst = xaStreamAddFnIr(opt, 0n, sst1);
+      const nsst = xaStreamAddFnIrFused(opt, 0n, sst1);
       const nsdefs = xaParCollectStrDefs(opt, nth(1n, nsst), sdefs);
       const nbacc = ((bcloTbl === null) ? bacc : cons(xaAirRtFnBcloList(nth(2n, res), bcloTbl), bacc));
       return xaAirParRtLowerCompileLoopFpre(tail(rforms), targetS, sigs, bcloTbl, fnLblMap, dataMap, nth(1n, res), nsst, nsdefs, target, nbacc, tmpl, fpre);
@@ -1996,7 +1996,7 @@ export function xaAirStreamIrs(irs: unknown, sst: unknown): unknown {
   if ((irs === null)) {
     return sst;
   } else {
-    return xaAirStreamIrs(tail(irs), xaStreamAddFnIr(head(irs), 4194304n, sst));
+    return xaAirStreamIrs(tail(irs), xaStreamAddFnIrFused(head(irs), 4194304n, sst));
   }
 }
 
@@ -3638,7 +3638,7 @@ function xaM4bReencodeUserLoop(ufns: unknown, vbase: unknown, tbl: unknown, refM
       throw new Error(("forbidden raw-byte/align op in USER-MIR: " + flbl));
     } else {
       const pos0 = al_wrap((st - vbase));
-      const st1 = xaStreamAddFnIr(insts, vbase, [pos0, new Map(), null]);
+      const st1 = xaStreamAddFnIrFused(insts, vbase, [pos0, new Map(), null]);
       const endOff = nth(0n, st1);
       const tbl1 = xaM4bMergeTbl(nth(1n, st1), tbl);
       const refM1 = xaAirM4bCollectCodeaccLbls(nth(2n, st1), refM);

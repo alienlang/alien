@@ -202,7 +202,7 @@ xa_acr_c_compile_user_fns_seq(Funcs, FnLblMap, DataMap, Cmod, O2P, PreemptP, Tar
                 O2P,
                 PreemptP,
                 Target,
-                xa_stream_add_fn_ir(Ir, 4194304, Sst),
+                xa_stream_add_fn_ir_fused(Ir, 4194304, Sst),
                 xa_acr_c_max_frame(Mf, Ir)
             )
     end.
