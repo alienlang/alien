@@ -754,38 +754,12 @@ template <typename A = AlVal>
 
 /// Map AArch64 (and x86-alias) condition code strings or 4-bit integers to ARMv8 cond nibble 0..15.
 [[nodiscard]] AlVal xa_be_a64_cc_code(auto cc) {
-  if (al_equal(cc, "eq") || al_equal(cc, "e")) {
-    return int64_t{0};
-  } else if (al_equal(cc, "ne")) {
-    return int64_t{1};
-  } else if (al_equal(cc, "cs") || al_equal(cc, "hs") || al_equal(cc, "ae")) {
-    return int64_t{2};
-  } else if (al_equal(cc, "cc") || al_equal(cc, "lo") || al_equal(cc, "b")) {
-    return int64_t{3};
-  } else if (al_equal(cc, "mi") || al_equal(cc, "s")) {
-    return int64_t{4};
-  } else if (al_equal(cc, "pl") || al_equal(cc, "ns")) {
-    return int64_t{5};
-  } else if (al_equal(cc, "vs") || al_equal(cc, "o")) {
-    return int64_t{6};
-  } else if (al_equal(cc, "vc") || al_equal(cc, "no")) {
-    return int64_t{7};
-  } else if (al_equal(cc, "hi") || al_equal(cc, "a")) {
-    return int64_t{8};
-  } else if (al_equal(cc, "ls") || al_equal(cc, "be")) {
-    return int64_t{9};
-  } else if (al_equal(cc, "ge")) {
-    return int64_t{10};
-  } else if (al_equal(cc, "lt") || al_equal(cc, "l")) {
-    return int64_t{11};
-  } else if (al_equal(cc, "gt") || al_equal(cc, "g")) {
-    return int64_t{12};
-  } else if (al_equal(cc, "le")) {
-    return int64_t{13};
-  } else if (al_equal(cc, "al")) {
-    return int64_t{14};
-  } else if (al_equal(cc, "nv")) {
-    return int64_t{15};
+  const auto n = xa_kv_uint(
+    cc,
+    " eq:0 e:0 ne:1 cs:2 hs:2 ae:2 cc:3 lo:3 b:3 mi:4 s:4 pl:5 ns:5 vs:6 o:6 vc:7 no:7 hi:8 a:8 ls:9 be:9 ge:10 lt:11 l:11 gt:12 g:12 le:13 al:14 nv:15 "
+  );
+  if (n >= int64_t{0}) {
+    return n;
   } else if (al_is_int(cc)) {
     return (cc & int64_t{15});
   } else {

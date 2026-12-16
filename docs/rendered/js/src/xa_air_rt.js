@@ -30,6 +30,13 @@ function al_idx(i) { // integer index (BigInt) -> JS Number for array/string acc
   if (typeof i !== "bigint") throw new TypeError("index must be an integer");
   return Number(i);
 }
+function al_at(v, i) { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
 function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
@@ -636,167 +643,28 @@ function xaAirRtParseRoutineHdr(form) {
 /** Reports whether an external hand-assembled trampoline symbol is a non-GC leaf (read/write only). */
 function xaAirRtNogcExtP(fnm) {
   return (
-    al_equal(fnm, "rt_sha256_blocks_shani") ||
-    (
-      al_equal(fnm, "rt_sha1_blocks_shani") ||
-      (
-        al_equal(fnm, "rt_crc32c_hw") ||
-        (
-          al_equal(fnm, "rt_x64_detect_avx2_fma") ||
-          (
-            al_equal(fnm, "rt_x64_detect_avx512vl_dq") ||
-            (
-              al_equal(fnm, "rt_x64_detect_sse41") ||
-              (
-                al_equal(fnm, "rt_x64_detect_sha_ni") ||
-                (
-                  al_equal(fnm, "rt_aead_hw_probe") ||
-                  (
-                    al_equal(fnm, "rt_aead_aes128_ecb_hw") ||
-                    (
-                      al_equal(fnm, "rt_aead_aes_ecb_hw") ||
-                      (
-                        al_equal(fnm, "rt_aead_aes128_cbcmac_hw") ||
-                        (
-                          al_equal(fnm, "rt_aead_aes128_ctr_hw") ||
-                          (
-                            al_equal(fnm, "rt_aead_aes128_gcm_hw") ||
-                            (
-                              al_equal(fnm, "rt_aead_aes256_gcm_hw") ||
-                              (
-                                al_equal(fnm, "rt_aead_chacha20_avx2") ||
-                                (
-                                  al_equal(fnm, "rt_aead_chacha20_avx512") ||
-                                  (
-                                    al_equal(fnm, "rt_aead_aes256_gcm_siv_hw") ||
-                                    (
-                                      al_equal(fnm, "rt_argon2_fill_block_avx512") ||
-                                      (
-                                        al_equal(fnm, "rt_argon2_fill_block_avx2") ||
-                                        (
-                                          al_equal(fnm, "rt_sha512_hw_probe") ||
-                                          (
-                                            al_equal(fnm, "rt_sha512_blocks_hw") ||
-                                            (
-                                              al_equal(fnm, "rt_sha512_blocks_avx512") ||
-                                              (
-                                                al_equal(fnm, "rt_pqc_hw_probe") ||
-                                                (
-                                                  al_equal(fnm, "rt_keccak4x_hw") ||
-                                                  (
-                                                    al_equal(fnm, "rt_keccak1x_hw") ||
-                                                    (
-                                                      al_equal(fnm, "rt_keccak1x_avx512") ||
-                                                      (
-                                                        al_equal(fnm, "rt_keccak1x_absorb_avx512") ||
-                                                        (
-                                                          al_equal(fnm, "rt_pqmul_avx2") ||
-                                                          (
-                                                            al_equal(fnm, "rt_ntt_avx2") ||
-                                                            (
-                                                              al_equal(fnm, "rt_ecc_hw_probe") ||
-                                                              (
-                                                                al_equal(fnm, "rt_fe25519_mul_hw") ||
-                                                                (
-                                                                  al_equal(fnm, "rt_fe25519_sq_hw") ||
-                                                                  (
-                                                                    al_equal(fnm, "rt_p256_mont_mul_hw") ||
-                                                                    (
-                                                                      al_equal(fnm, "rt_p256_mont_sq_hw") ||
-                                                                      (
-                                                                        al_equal(fnm, "rt_fe25519_add_hw") ||
-                                                                        (
-                                                                          al_equal(fnm, "rt_fe25519_sub_hw") ||
-                                                                          (
-                                                                            al_equal(fnm, "rt_p256_add_hw") ||
-                                                                            (
-                                                                              al_equal(fnm, "rt_p256_sub_hw") ||
-                                                                              (
-                                                                                al_equal(fnm, "rt_p256_dbl_hw") ||
-                                                                                (
-                                                                                  al_equal(fnm, "rt_p256_madd_hw") ||
-                                                                                  (
-                                                                                    al_equal(fnm, "rt_fe25519_ed_dbl_hw") ||
-                                                                                    (
-                                                                                      al_equal(fnm, "rt_fe25519_ed_add_hw") ||
-                                                                                      (
-                                                                                        al_equal(fnm, "rt_ecc_lookup_hw") ||
-                                                                                        (
-                                                                                          al_equal(fnm, "rt_p384_mont_mul_hw") ||
-                                                                                          (
-                                                                                            al_equal(fnm, "rt_p384_mont_sq_hw") ||
-                                                                                            (
-                                                                                              al_equal(fnm, "rt_p384_add_hw") ||
-                                                                                              (
-                                                                                                al_equal(fnm, "rt_p384_sub_hw") ||
-                                                                                                (
-                                                                                                  al_equal(fnm, "rt_p384_lookup_hw") ||
-                                                                                                  (
-                                                                                                    al_equal(fnm, "rt_modexp_hw_probe") ||
-                                                                                                    (
-                                                                                                      al_equal(fnm, "rt_mont_mul_hw") ||
-                                                                                                      (
-                                                                                                        al_equal(fnm, "rt_mont_sqr_hw") ||
-                                                                                                        (
-                                                                                                          al_equal(fnm, "rt_mont_gather_hw") ||
-                                                                                                          (
-                                                                                                            al_equal(fnm, "rt_mont_rmodn_hw") ||
-                                                                                                            (
-                                                                                                              al_equal(fnm, "rt_ffi_bmi2_probe") ||
-                                                                                                              (al_equal(fnm, "rt_ffi_leb128_dec_bmi2") || al_equal(fnm, "rt_ffi_leb128_enc_bmi2"))
-                                                                                                            )
-                                                                                                          )
-                                                                                                        )
-                                                                                                      )
-                                                                                                    )
-                                                                                                  )
-                                                                                                )
-                                                                                              )
-                                                                                            )
-                                                                                          )
-                                                                                        )
-                                                                                      )
-                                                                                    )
-                                                                                  )
-                                                                                )
-                                                                              )
-                                                                            )
-                                                                          )
-                                                                        )
-                                                                      )
-                                                                    )
-                                                                  )
-                                                                )
-                                                              )
-                                                            )
-                                                          )
-                                                        )
-                                                      )
-                                                    )
-                                                  )
-                                                )
-                                              )
-                                            )
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
+    stringp(fnm)
+      ? (
+        (al_len(fnm) >= 11n)
+          ? (
+            (al_at(fnm, 0n) === 114n)
+              ? (
+                (al_at(fnm, 1n) === 116n)
+                  ? (
+                    (al_at(fnm, 2n) === 95n)
+                      ? xaSetHas(
+                        fnm,
+                        " rt_sha256_blocks_shani rt_sha1_blocks_shani rt_crc32c_hw rt_x64_detect_avx2_fma rt_x64_detect_avx512vl_dq rt_x64_detect_sse41 rt_x64_detect_sha_ni rt_aead_hw_probe rt_aead_aes128_ecb_hw rt_aead_aes_ecb_hw rt_aead_aes128_cbcmac_hw rt_aead_aes128_ctr_hw rt_aead_aes128_gcm_hw rt_aead_aes256_gcm_hw rt_aead_chacha20_avx2 rt_aead_chacha20_avx512 rt_aead_aes256_gcm_siv_hw rt_argon2_fill_block_avx512 rt_argon2_fill_block_avx2 rt_sha512_hw_probe rt_sha512_blocks_hw rt_sha512_blocks_avx512 rt_pqc_hw_probe rt_keccak4x_hw rt_keccak1x_hw rt_keccak1x_avx512 rt_keccak1x_absorb_avx512 rt_pqmul_avx2 rt_ntt_avx2 rt_ecc_hw_probe rt_fe25519_mul_hw rt_fe25519_sq_hw rt_p256_mont_mul_hw rt_p256_mont_sq_hw rt_fe25519_add_hw rt_fe25519_sub_hw rt_p256_add_hw rt_p256_sub_hw rt_p256_dbl_hw rt_p256_madd_hw rt_fe25519_ed_dbl_hw rt_fe25519_ed_add_hw rt_ecc_lookup_hw rt_p384_mont_mul_hw rt_p384_mont_sq_hw rt_p384_add_hw rt_p384_sub_hw rt_p384_lookup_hw rt_modexp_hw_probe rt_mont_mul_hw rt_mont_sqr_hw rt_mont_gather_hw rt_mont_rmodn_hw rt_ffi_bmi2_probe rt_ffi_leb128_dec_bmi2 rt_ffi_leb128_enc_bmi2 "
                       )
-                    )
+                      : null
                   )
-                )
+                  : null
               )
-            )
+              : null
           )
-        )
+          : null
       )
-    )
+      : null
   );
 }
 

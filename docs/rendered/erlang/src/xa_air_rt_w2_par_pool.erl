@@ -1190,7 +1190,12 @@ xa_air_rt_w2p_pool_part_07() ->
                     'if',
                     ['!=', [load, i64, sc, 0], 0],
                     ['call-void', "rt_w2p_sbin_release_all", 0],
-                    [progn, [store, i64, sc, 56, 0], [store, i64, sc, 64, 0]]
+                    [
+                        progn,
+                        [store, i64, sc, 56, 0],
+                        [store, i64, sc, 64, 0],
+                        [store, i64, ['i64->ptr', ['+', tc, 69992]], 0, 0]
+                    ]
                 ],
                 [
                     'if',
@@ -1219,6 +1224,7 @@ xa_air_rt_w2p_pool_part_07() ->
                 ['hp-set', ns],
                 ['hl-set', ne],
                 ['tc-store', 'old-bump', os],
+                ['tc-store', 'gc-bytes-live', 0],
                 ['tc-store', 'remset-count', 0],
                 ['tc-store', 'arena-depth', 0],
                 ['tc-store', 'arena-base', 0],
@@ -1237,7 +1243,7 @@ xa_air_rt_w2p_pool_part_07() ->
 %% Part 8 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_pool_enter_steal (1 routine).
 % local
 xa_air_rt_w2p_pool_part_08() ->
-    [[
+    xa_air_rt_subst('_z', xa_air_rt_gc_form(5, nil, nil), xa_air_rt_subst('_', xa_air_rt_gc_form(4, nil, nil), [[
         routine,
         "rt_w2p_pool_enter_steal",
         [[save_buf, i64], [is_nest, i64]],
@@ -1327,6 +1333,7 @@ xa_air_rt_w2p_pool_part_08() ->
                 [store, i64, sb, 2376, is_nest],
                 [store, i64, sb, 2384, ['tc-load', 'arena-epoch']],
                 [store, i64, sb, 2904, [load, i64, ['i64->ptr', ['+', tc, 73768]], 0]],
+                '_',
                 [
                     impl,
                     [
@@ -1382,6 +1389,7 @@ xa_air_rt_w2p_pool_part_08() ->
                     [store, i64, ['i64->ptr', ['+', tc, 69696]], 0, 0],
                     [store, i64, ['i64->ptr', ['+', tc, 69704]], 0, 0],
                     [store, i64, ['i64->ptr', ['+', tc, 69712]], 0, 0],
+                    '_z',
                     [store, i64, ['i64->ptr', ['+', tc, 69720]], 0, 0],
                     [store, i64, ['i64->ptr', ['+', tc, 69752]], 0, 0],
                     [store, i64, ['i64->ptr', ['+', tc, 69760]], 0, 0],
@@ -1410,176 +1418,182 @@ xa_air_rt_w2p_pool_part_08() ->
                 ]
             ]
         ]
-    ]].
+    ]])).
 
 %% Part 9 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_pool_exit_steal .. rt_w2p_pool_dec_out (3 routines).
 % local
 xa_air_rt_w2p_pool_part_09() ->
-    [
+    xa_air_rt_subst(
+        '_',
+        xa_air_rt_gc_form(6, nil, nil),
         [
-            routine,
-            "rt_w2p_pool_exit_steal",
-            [[save_buf, i64]],
-            '->',
-            nil,
-            [attrs, noguard],
             [
-                'let*',
+                routine,
+                "rt_w2p_pool_exit_steal",
+                [[save_buf, i64]],
+                '->',
+                nil,
+                [attrs, noguard],
                 [
-                    [sb, ptr, ['i64->ptr', save_buf]],
-                    [sc, i64, [load, i64, sb, 200]],
-                    [scp, ptr, ['i64->ptr', sc]],
-                    [tc, i64, ['tc-load', base]]
-                ],
-                [
-                    'if',
-                    ['!=', [load, i64, ['i64->ptr', ['+', tc, 69648]], 0], 0],
-                    ['call-void', "rt_w2p_sbin_release_all", 1],
+                    'let*',
                     [
-                        progn,
-                        [store, i64, ['i64->ptr', ['+', tc, 69704]], 0, 0],
-                        [store, i64, ['i64->ptr', ['+', tc, 69712]], 0, 0]
-                    ]
-                ],
-                [
-                    'if',
-                    ['!=', [load, i64, ['i64->ptr', ['+', tc, 69720]], 0], 0],
-                    [
-                        progn,
-                        ['call-void', "rt_w1s_fut_weak_release_all", tc, 0],
-                        ['call-void', "rt_w2p_fut_drain_dead", tc],
-                        ['call-void', "rt_w1s_fut_weak_unmap_tab", tc]
-                    ]
-                ],
-                [store, i64, scp, 0, ['tc-load', 'nursery-start']],
-                [store, i64, scp, 8, ['tc-load', 'nursery-end']],
-                [store, i64, scp, 16, ['tc-load', 'nursery-size']],
-                [store, i64, scp, 24, ['tc-load', 'old-start']],
-                [store, i64, scp, 32, ['tc-load', 'old-end']],
-                [store, i64, scp, 40, ['tc-load', 'old-start']],
-                [store, i64, scp, 48, ['tc-load', 'remset-buf']],
-                [store, i64, scp, 56, ['tc-load', 'remset-cap']],
-                [store, i64, scp, 64, ['tc-load', 'semi-size']],
-                [
-                    'let',
-                    [[sa, i64, ['tc-load', 'old-alt-start']], [se, i64, ['tc-load', 'old-alt-end']]],
+                        [sb, ptr, ['i64->ptr', save_buf]],
+                        [sc, i64, [load, i64, sb, 200]],
+                        [scp, ptr, ['i64->ptr', sc]],
+                        [tc, i64, ['tc-load', base]]
+                    ],
                     [
                         'if',
+                        ['!=', [load, i64, ['i64->ptr', ['+', tc, 69648]], 0], 0],
+                        ['call-void', "rt_w2p_sbin_release_all", 1],
                         [
-                            'and',
-                            ['!=', sa, 0],
-                            ['u>', se, sa],
-                            ['!=', sa, ['tc-load', 'nursery-start']],
-                            ['!=', sa, ['tc-load', 'old-start']]
-                        ],
-                        ['sys-void', munmap, sa, ['-', se, sa]]
-                    ]
-                ],
-                ['hp-set', [load, i64, sb, 0]],
-                ['hl-set', [load, i64, sb, 8]],
-                ['tc-store', 'nursery-start', [load, i64, sb, 16]],
-                ['tc-store', 'nursery-end', [load, i64, sb, 24]],
-                ['tc-store', 'nursery-size', [load, i64, sb, 32]],
-                ['tc-store', 'old-start', [load, i64, sb, 40]],
-                ['tc-store', 'old-end', [load, i64, sb, 48]],
-                ['tc-store', 'old-bump', [load, i64, sb, 56]],
-                ['tc-store', 'old-alt-start', [load, i64, sb, 64]],
-                ['tc-store', 'old-alt-end', [load, i64, sb, 72]],
-                ['tc-store', 'semi-size', [load, i64, sb, 80]],
-                ['tc-store', 'remset-buf', [load, i64, sb, 88]],
-                ['tc-store', 'remset-count', [load, i64, sb, 96]],
-                ['tc-store', 'remset-cap', [load, i64, sb, 104]],
-                ['tc-store', 'arena-base', [load, i64, sb, 112]],
-                ['tc-store', 'arena-epoch', [load, i64, sb, 2384]],
-                [
-                    'let',
-                    [[ad, i64, [load, i64, sb, 120]]],
-                    ['tc-store', 'arena-depth', ad],
+                            progn,
+                            [store, i64, ['i64->ptr', ['+', tc, 69704]], 0, 0],
+                            [store, i64, ['i64->ptr', ['+', tc, 69712]], 0, 0],
+                            [store, i64, ['i64->ptr', ['+', tc, 69992]], 0, 0]
+                        ]
+                    ],
                     [
                         'if',
-                        ['>', ad, 0],
+                        ['!=', [load, i64, ['i64->ptr', ['+', tc, 69720]], 0], 0],
                         [
-                            'let',
-                            [[cad, i64, ['if', ['>', ad, 64], 64, ad]]],
-                            [memcpy, ['i64->ptr', ['+', tc, 63424]], ['i64->ptr', ['+', save_buf, 256]], [shl, cad, 5]],
+                            progn,
+                            ['call-void', "rt_w1s_fut_weak_release_all", tc, 0],
+                            ['call-void', "rt_w2p_fut_drain_dead", tc],
+                            ['call-void', "rt_w1s_fut_weak_unmap_tab", tc]
+                        ]
+                    ],
+                    [store, i64, scp, 0, ['tc-load', 'nursery-start']],
+                    [store, i64, scp, 8, ['tc-load', 'nursery-end']],
+                    [store, i64, scp, 16, ['tc-load', 'nursery-size']],
+                    [store, i64, scp, 24, ['tc-load', 'old-start']],
+                    [store, i64, scp, 32, ['tc-load', 'old-end']],
+                    [store, i64, scp, 40, ['tc-load', 'old-start']],
+                    [store, i64, scp, 48, ['tc-load', 'remset-buf']],
+                    [store, i64, scp, 56, ['tc-load', 'remset-cap']],
+                    [store, i64, scp, 64, ['tc-load', 'semi-size']],
+                    [
+                        'let',
+                        [[sa, i64, ['tc-load', 'old-alt-start']], [se, i64, ['tc-load', 'old-alt-end']]],
+                        [
+                            'if',
                             [
-                                'if',
-                                ['>', cad, 1],
-                                [memcpy, ['i64->ptr', ['+', tc, 72192]], ['i64->ptr', ['+', save_buf, 2392]], [shl, cad, 3]]
+                                'and',
+                                ['!=', sa, 0],
+                                ['u>', se, sa],
+                                ['!=', sa, ['tc-load', 'nursery-start']],
+                                ['!=', sa, ['tc-load', 'old-start']]
+                            ],
+                            ['sys-void', munmap, sa, ['-', se, sa]]
+                        ]
+                    ],
+                    ['hp-set', [load, i64, sb, 0]],
+                    ['hl-set', [load, i64, sb, 8]],
+                    ['tc-store', 'nursery-start', [load, i64, sb, 16]],
+                    ['tc-store', 'nursery-end', [load, i64, sb, 24]],
+                    ['tc-store', 'nursery-size', [load, i64, sb, 32]],
+                    ['tc-store', 'old-start', [load, i64, sb, 40]],
+                    ['tc-store', 'old-end', [load, i64, sb, 48]],
+                    ['tc-store', 'old-bump', [load, i64, sb, 56]],
+                    ['tc-store', 'old-alt-start', [load, i64, sb, 64]],
+                    ['tc-store', 'old-alt-end', [load, i64, sb, 72]],
+                    ['tc-store', 'semi-size', [load, i64, sb, 80]],
+                    ['tc-store', 'remset-buf', [load, i64, sb, 88]],
+                    ['tc-store', 'remset-count', [load, i64, sb, 96]],
+                    ['tc-store', 'remset-cap', [load, i64, sb, 104]],
+                    ['tc-store', 'arena-base', [load, i64, sb, 112]],
+                    ['tc-store', 'arena-epoch', [load, i64, sb, 2384]],
+                    [
+                        'let',
+                        [[ad, i64, [load, i64, sb, 120]]],
+                        ['tc-store', 'arena-depth', ad],
+                        [
+                            'if',
+                            ['>', ad, 0],
+                            [
+                                'let',
+                                [[cad, i64, ['if', ['>', ad, 64], 64, ad]]],
+                                [memcpy, ['i64->ptr', ['+', tc, 63424]], ['i64->ptr', ['+', save_buf, 256]], [shl, cad, 5]],
+                                [
+                                    'if',
+                                    ['>', cad, 1],
+                                    [memcpy, ['i64->ptr', ['+', tc, 72192]], ['i64->ptr', ['+', save_buf, 2392]], [shl, cad, 3]]
+                                ]
                             ]
                         ]
-                    ]
-                ],
-                ['tc-store', 'non-main', [load, i64, sb, 128]],
-                ['tc-store', 'mv-roots', 0, [load, val, sb, 136]],
-                ['tc-store', 'mv-roots', 1, [load, val, sb, 144]],
-                ['tc-store', 'mv-roots', 2, [load, val, sb, 152]],
-                ['tc-store', 'mv-roots', 3, [load, val, sb, 160]],
-                ['tc-store', 'root-stash', [load, val, sb, 168]],
-                ['tc-store', 'catch-top', [load, i64, sb, 176]],
-                ['tc-store', 'mv-count', [load, i64, sb, 184]],
-                ['tc-store', 'mv-marker', [load, i64, sb, 192]],
-                ['tc-store', sandbox, [load, i64, sb, 208]],
-                ['tc-store', 'sb-stack-limit', [load, i64, sb, 216]],
-                [store, i64, ['i64->ptr', ['+', tc, 69632]], 0, [load, i64, sb, 224]],
-                [store, i64, ['i64->ptr', ['+', tc, 432]], 0, [load, i64, sb, 232]],
-                [store, i64, ['i64->ptr', ['+', tc, 69648]], 0, [load, i64, sb, 240]],
-                [store, i64, ['i64->ptr', ['+', tc, 69696]], 0, [load, i64, sb, 248]],
-                [store, i64, ['i64->ptr', ['+', tc, 69704]], 0, [load, i64, sb, 2304]],
-                [store, i64, ['i64->ptr', ['+', tc, 69712]], 0, [load, i64, sb, 2312]],
-                [store, i64, ['i64->ptr', ['+', tc, 69720]], 0, [load, i64, sb, 2320]],
-                [store, i64, ['i64->ptr', ['+', tc, 69752]], 0, [load, i64, sb, 2328]],
-                [store, i64, ['i64->ptr', ['+', tc, 69760]], 0, [load, i64, sb, 2336]],
-                [store, i64, ['i64->ptr', ['+', tc, 69768]], 0, [load, i64, sb, 2344]],
-                [store, i64, ['i64->ptr', ['+', tc, 69776]], 0, [load, i64, sb, 2352]],
-                [store, i64, ['i64->ptr', ['+', tc, 69784]], 0, [load, i64, sb, 2360]],
-                [store, i64, ['i64->ptr', ['+', tc, 69792]], 0, [load, i64, sb, 2368]],
-                [store, i64, ['i64->ptr', ['+', tc, 73768]], 0, [load, i64, sb, 2904]],
-                [
-                    impl,
+                    ],
+                    ['tc-store', 'non-main', [load, i64, sb, 128]],
+                    ['tc-store', 'mv-roots', 0, [load, val, sb, 136]],
+                    ['tc-store', 'mv-roots', 1, [load, val, sb, 144]],
+                    ['tc-store', 'mv-roots', 2, [load, val, sb, 152]],
+                    ['tc-store', 'mv-roots', 3, [load, val, sb, 160]],
+                    ['tc-store', 'root-stash', [load, val, sb, 168]],
+                    ['tc-store', 'catch-top', [load, i64, sb, 176]],
+                    ['tc-store', 'mv-count', [load, i64, sb, 184]],
+                    ['tc-store', 'mv-marker', [load, i64, sb, 192]],
+                    ['tc-store', sandbox, [load, i64, sb, 208]],
+                    ['tc-store', 'sb-stack-limit', [load, i64, sb, 216]],
+                    [store, i64, ['i64->ptr', ['+', tc, 69632]], 0, [load, i64, sb, 224]],
+                    [store, i64, ['i64->ptr', ['+', tc, 432]], 0, [load, i64, sb, 232]],
+                    [store, i64, ['i64->ptr', ['+', tc, 69648]], 0, [load, i64, sb, 240]],
+                    [store, i64, ['i64->ptr', ['+', tc, 69696]], 0, [load, i64, sb, 248]],
+                    [store, i64, ['i64->ptr', ['+', tc, 69704]], 0, [load, i64, sb, 2304]],
+                    [store, i64, ['i64->ptr', ['+', tc, 69712]], 0, [load, i64, sb, 2312]],
+                    [store, i64, ['i64->ptr', ['+', tc, 69720]], 0, [load, i64, sb, 2320]],
+                    [store, i64, ['i64->ptr', ['+', tc, 69752]], 0, [load, i64, sb, 2328]],
+                    [store, i64, ['i64->ptr', ['+', tc, 69760]], 0, [load, i64, sb, 2336]],
+                    [store, i64, ['i64->ptr', ['+', tc, 69768]], 0, [load, i64, sb, 2344]],
+                    [store, i64, ['i64->ptr', ['+', tc, 69776]], 0, [load, i64, sb, 2352]],
+                    [store, i64, ['i64->ptr', ['+', tc, 69784]], 0, [load, i64, sb, 2360]],
+                    [store, i64, ['i64->ptr', ['+', tc, 69792]], 0, [load, i64, sb, 2368]],
+                    [store, i64, ['i64->ptr', ['+', tc, 73768]], 0, [load, i64, sb, 2904]],
+                    '_',
                     [
-                        apple,
-                        [store, i64, ['i64->ptr', ['+', tc, 73776]], 0, [load, i64, sb, 2912]],
-                        [store, i64, ['i64->ptr', ['+', tc, 73784]], 0, [load, i64, sb, 2920]],
-                        [store, i64, ['i64->ptr', ['+', tc, 73792]], 0, [load, i64, sb, 2928]]
+                        impl,
+                        [
+                            apple,
+                            [store, i64, ['i64->ptr', ['+', tc, 73776]], 0, [load, i64, sb, 2912]],
+                            [store, i64, ['i64->ptr', ['+', tc, 73784]], 0, [load, i64, sb, 2920]],
+                            [store, i64, ['i64->ptr', ['+', tc, 73792]], 0, [load, i64, sb, 2928]]
+                        ]
                     ]
                 ]
-            ]
-        ],
-        [
-            routine,
-            "rt_w2p_pool_enc_out",
-            [[v, val]],
-            '->',
-            [i64],
+            ],
             [
-                'let',
-                [[w, i64, ['val->i64', v]]],
-                ['if', ['or', ['==', ['and', w, 7], 0], ['==', w, 7]], [ret, w]],
+                routine,
+                "rt_w2p_pool_enc_out",
+                [[v, val]],
+                '->',
+                [i64],
                 [
-                    'let-mv',
-                    [[m, i64], [st, i64]],
-                    [call, "rt_w2p_xfer_pack", v],
-                    ['if', ['==', m, 0], ['call-void', "rt_w2p_xfer_raise", st]],
-                    [ret, ['or', m, 1]]
+                    'let',
+                    [[w, i64, ['val->i64', v]]],
+                    ['if', ['or', ['==', ['and', w, 7], 0], ['==', w, 7]], [ret, w]],
+                    [
+                        'let-mv',
+                        [[m, i64], [st, i64]],
+                        [call, "rt_w2p_xfer_pack", v],
+                        ['if', ['==', m, 0], ['call-void', "rt_w2p_xfer_raise", st]],
+                        [ret, ['or', m, 1]]
+                    ]
                 ]
-            ]
-        ],
-        [
-            routine,
-            "rt_w2p_pool_dec_out",
-            [[enc, i64], [keep, i64]],
-            '->',
-            [val],
-            ['if', ['or', ['==', ['and', enc, 7], 0], ['==', enc, 7]], [ret, ['i64->val', enc]]],
+            ],
             [
-                'let*',
-                [[msg, i64, ['and', enc, -8]], [v, val, [call, "rt_w2p_xfer_unpack", msg]]],
-                ['if', ['==', keep, 0], ['call-void', "rt_w2p_msg_free", msg]],
-                [ret, v]
+                routine,
+                "rt_w2p_pool_dec_out",
+                [[enc, i64], [keep, i64]],
+                '->',
+                [val],
+                ['if', ['or', ['==', ['and', enc, 7], 0], ['==', enc, 7]], [ret, ['i64->val', enc]]],
+                [
+                    'let*',
+                    [[msg, i64, ['and', enc, -8]], [v, val, [call, "rt_w2p_xfer_unpack", msg]]],
+                    ['if', ['==', keep, 0], ['call-void', "rt_w2p_msg_free", msg]],
+                    [ret, v]
+                ]
             ]
         ]
-    ].
+    ).
 
 %% Part 10 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_pool_check_traps .. rt_w2p_is_ok_sym (5 routines).
 % local

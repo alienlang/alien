@@ -1300,7 +1300,12 @@ private func xaAirRtW2pPoolPart07() -> Any? {
                     "if",
                     ["!=", ["load", "i64", "sc", 0], 0],
                     ["call-void", "rt_w2p_sbin_release_all", 0],
-                    ["progn", ["store", "i64", "sc", 56, 0], ["store", "i64", "sc", 64, 0]]
+                    [
+                        "progn",
+                        ["store", "i64", "sc", 56, 0],
+                        ["store", "i64", "sc", 64, 0],
+                        ["store", "i64", ["i64->ptr", ["+", "tc", 69992]], 0, 0]
+                    ]
                 ],
                 [
                     "if",
@@ -1329,6 +1334,7 @@ private func xaAirRtW2pPoolPart07() -> Any? {
                 ["hp-set", "ns"],
                 ["hl-set", "ne"],
                 ["tc-store", "old-bump", "os"],
+                ["tc-store", "gc-bytes-live", 0],
                 ["tc-store", "remset-count", 0],
                 ["tc-store", "arena-depth", 0],
                 ["tc-store", "arena-base", 0],
@@ -1347,7 +1353,7 @@ private func xaAirRtW2pPoolPart07() -> Any? {
 
 /// Part 8 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_pool_enter_steal (1 routine).
 private func xaAirRtW2pPoolPart08() -> Any? {
-    return [["routine", "rt_w2p_pool_enter_steal", [["save_buf", "i64"], ["is_nest", "i64"]], "->", nil, ["attrs", "noguard"], [
+    return xaAirRtSubst("_z", xaAirRtGcForm(5, nil, nil), xaAirRtSubst("_", xaAirRtGcForm(4, nil, nil), [["routine", "rt_w2p_pool_enter_steal", [["save_buf", "i64"], ["is_nest", "i64"]], "->", nil, ["attrs", "noguard"], [
         "let",
         [["sc", "i64", 0], ["tc", "i64", ["tc-load", "base"]]],
         [
@@ -1430,6 +1436,7 @@ private func xaAirRtW2pPoolPart08() -> Any? {
             ["store", "i64", "sb", 2376, "is_nest"],
             ["store", "i64", "sb", 2384, ["tc-load", "arena-epoch"]],
             ["store", "i64", "sb", 2904, ["load", "i64", ["i64->ptr", ["+", "tc", 73768]], 0]],
+            "_",
             [
                 "impl",
                 [
@@ -1495,6 +1502,7 @@ private func xaAirRtW2pPoolPart08() -> Any? {
                 ["store", "i64", ["i64->ptr", ["+", "tc", 69696]], 0, 0],
                 ["store", "i64", ["i64->ptr", ["+", "tc", 69704]], 0, 0],
                 ["store", "i64", ["i64->ptr", ["+", "tc", 69712]], 0, 0],
+                "_z",
                 ["store", "i64", ["i64->ptr", ["+", "tc", 69720]], 0, 0],
                 ["store", "i64", ["i64->ptr", ["+", "tc", 69752]], 0, 0],
                 ["store", "i64", ["i64->ptr", ["+", "tc", 69760]], 0, 0],
@@ -1522,12 +1530,12 @@ private func xaAirRtW2pPoolPart08() -> Any? {
                 ["tc-store", "root-stash", [nil]]
             ]
         ]
-    ]]]
+    ]]]))
 }
 
 /// Part 9 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_pool_exit_steal .. rt_w2p_pool_dec_out (3 routines).
 private func xaAirRtW2pPoolPart09() -> Any? {
-    return [
+    return xaAirRtSubst("_", xaAirRtGcForm(6, nil, nil), [
         [
             "routine",
             "rt_w2p_pool_exit_steal",
@@ -1550,7 +1558,8 @@ private func xaAirRtW2pPoolPart09() -> Any? {
                     [
                         "progn",
                         ["store", "i64", ["i64->ptr", ["+", "tc", 69704]], 0, 0],
-                        ["store", "i64", ["i64->ptr", ["+", "tc", 69712]], 0, 0]
+                        ["store", "i64", ["i64->ptr", ["+", "tc", 69712]], 0, 0],
+                        ["store", "i64", ["i64->ptr", ["+", "tc", 69992]], 0, 0]
                     ]
                 ],
                 [
@@ -1657,6 +1666,7 @@ private func xaAirRtW2pPoolPart09() -> Any? {
                 ["store", "i64", ["i64->ptr", ["+", "tc", 69784]], 0, ["load", "i64", "sb", 2360]],
                 ["store", "i64", ["i64->ptr", ["+", "tc", 69792]], 0, ["load", "i64", "sb", 2368]],
                 ["store", "i64", ["i64->ptr", ["+", "tc", 73768]], 0, ["load", "i64", "sb", 2904]],
+                "_",
                 [
                     "impl",
                     [
@@ -1701,7 +1711,7 @@ private func xaAirRtW2pPoolPart09() -> Any? {
                 ["ret", "v"]
             ]
         ]
-    ]
+    ])
 }
 
 /// Part 10 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_pool_check_traps .. rt_w2p_is_ok_sym (5 routines).

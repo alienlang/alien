@@ -1024,38 +1024,35 @@ func xaBeA64PeepSiblingTco(ir any, fr any, hasFpGetP any, svM any) any {
 
 // Identify cold slow-path runtime helpers eligible for cold-call frameless hot-path shrink-wrapping.
 func xaBeA64CcswColdCalleeP(lbl any) any {
-	return (stringp(lbl) &&
-		(alLen(lbl) >= 6) &&
-		(alAt(lbl, 0) == 114) &&
-		(alAt(lbl, 1) == 116) &&
-		(alAt(lbl, 2) == 95) &&
-		(alEqual(lbl, "rt_b_char_code_at") ||
-			alEqual(lbl, "rt_b_vec_ref") ||
-			alEqual(lbl, "rt_b_string_ref") ||
-			alEqual(lbl, "rt_alloc") ||
-			alEqual(lbl, "rt_alloc_slow") ||
-			alEqual(lbl, "rt_alloc_big") ||
-			alEqual(lbl, "rt_add2") ||
-			alEqual(lbl, "rt_sub2") ||
-			alEqual(lbl, "rt_mul2") ||
-			alEqual(lbl, "rt_div2") ||
-			alEqual(lbl, "rt_add2_fold") ||
-			alEqual(lbl, "rt_sub2_fold") ||
-			alEqual(lbl, "rt_mul2_fold") ||
-			alEqual(lbl, "rt_mod2") ||
-			alEqual(lbl, "rt_neg") ||
-			alEqual(lbl, "rt_cmp") ||
-			alEqual(lbl, "rt_b_lt") ||
-			alEqual(lbl, "rt_b_gt") ||
-			alEqual(lbl, "rt_b_le") ||
-			alEqual(lbl, "rt_b_ge") ||
-			alEqual(lbl, "rt_b_num_eq") ||
-			alEqual(lbl, "rt_b_at") ||
-			alEqual(lbl, "rt_rem_slot") ||
-			alEqual(lbl, "rt_b_bytes_skip_ws") ||
-			alEqual(lbl, "rt_b_bytes_scan_atom") ||
-			alEqual(lbl, "rt_b_bytes_find_byte") ||
-			alEqual(lbl, "rt_b_error")))
+	return alAnd(
+		stringp(lbl),
+		func() any {
+			return alAnd(
+				(alLen(lbl) >= 6),
+				func() any {
+					return alAnd(
+						(alAt(lbl, 0) == 114),
+						func() any {
+							return alAnd(
+								(alAt(lbl, 1) == 116),
+								func() any {
+									return alAnd(
+										(alAt(lbl, 2) == 95),
+										func() any {
+											return xaSetHas(
+												lbl,
+												" rt_b_char_code_at rt_b_vec_ref rt_b_string_ref rt_alloc rt_alloc_slow rt_alloc_big rt_add2 rt_sub2 rt_mul2 rt_div2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_mod2 rt_neg rt_cmp rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_at rt_rem_slot rt_b_bytes_skip_ws rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_error ",
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // True if `ins` reads NZCV flags (delegates to shared `xa-be-a64-peep-flag-reader-p`).

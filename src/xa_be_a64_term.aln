@@ -294,33 +294,8 @@
   (let ((a (xa-air-v-get-attr attrs "ret-guard")))
     (if (null a)
       nil
-      (let ((k (cdr a)))
-        (cond
-          ((equal k "any") 0)
-          ((equal k "fix") 1)
-          ((equal k "f64") 2)
-          ((or (equal k "string") (equal k "str")) 3)
-          ((or (equal k "symbol") (equal k "sym")) 4)
-          ((equal k "pair") 5)
-          ((equal k "list") 6)
-          ((equal k "vec") 7)
-          ((equal k "map") 8)
-          ((or (equal k "closure") (equal k "clo") (equal k "fn")) 9)
-          ((equal k "slice") 10)
-          ((equal k "pid") 11)
-          ((equal k "i64-vec") 12)
-          ((equal k "f64-vec") 13)
-          ((equal k "f32-vec") 14)
-          ((equal k "i32-vec") 15)
-          ((equal k "u8-vec") 16)
-          ((equal k "number") 17)
-          ((equal k "bigint") 18)
-          ((equal k "future") 19)
-          ((equal k "raw-f64-struct") 20)
-          ((equal k "raw-i64-struct") 21)
-          ((equal k "ext-bytes") 22)
-          ((equal k "mut-bytes") 23)
-          (t nil))))))
+      (let ((n (xa-kv-uint (cdr a) " any:0 fix:1 f64:2 string:3 str:3 symbol:4 sym:4 pair:5 list:6 vec:7 map:8 closure:9 clo:9 fn:9 slice:10 pid:11 i64-vec:12 f64-vec:13 f32-vec:14 i32-vec:15 u8-vec:16 number:17 bigint:18 future:19 raw-f64-struct:20 raw-i64-struct:21 ext-bytes:22 mut-bytes:23 ")))
+        (if (fx< n 0) nil n)))))
 
 ;; Lower `tailcall.clo`: inline tag-4/arity check + true tail `br x16` (or `rt_tail_guard`) for matching closures,
 ;; falling back to GC-staged `rt_call_clo` + MV-forwarding or ret-guard epilogue for variadic or mismatched calls.
@@ -2205,15 +2180,7 @@
 
 ;; Validate that a condition code string is a legal ARMv8 condition mnemonic.
 (def xa-be-a64-chk-cc-p (cc)
-  (and (stringp cc)
-       (or (equal cc "eq") (equal cc "e") (equal cc "ne")
-           (equal cc "cs") (equal cc "hs") (equal cc "ae")
-           (equal cc "cc") (equal cc "lo") (equal cc "b")
-           (equal cc "mi") (equal cc "s") (equal cc "pl") (equal cc "ns")
-           (equal cc "vs") (equal cc "o") (equal cc "vc") (equal cc "no")
-           (equal cc "hi") (equal cc "a") (equal cc "ls") (equal cc "be")
-           (equal cc "ge") (equal cc "lt") (equal cc "l")
-           (equal cc "gt") (equal cc "g") (equal cc "le") (equal cc "al"))))
+  (xa-set-has cc " eq e ne cs hs ae cc lo b mi s pl ns vs o vc no hi a ls be ge lt l gt g le al "))
 
 ;; Validate one emitted AArch64 IR instruction's mnemonic, register ranges, immediate widths,
 ;; scaled alignment, and ARMv8 constraints (such as `stlxr` status reg != value/base reg).

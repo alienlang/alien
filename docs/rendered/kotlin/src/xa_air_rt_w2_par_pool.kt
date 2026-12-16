@@ -1690,7 +1690,12 @@ private fun xaAirRtW2pPoolPart07(): Any? {
                     "if",
                     listOf("!=", listOf("load", "i64", "sc", 0L), 0L),
                     listOf("call-void", "rt_w2p_sbin_release_all", 0L),
-                    listOf("progn", listOf("store", "i64", "sc", 56L, 0L), listOf("store", "i64", "sc", 64L, 0L))
+                    listOf(
+                        "progn",
+                        listOf("store", "i64", "sc", 56L, 0L),
+                        listOf("store", "i64", "sc", 64L, 0L),
+                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69992L)), 0L, 0L)
+                    )
                 ),
                 listOf(
                     "if",
@@ -1719,6 +1724,7 @@ private fun xaAirRtW2pPoolPart07(): Any? {
                 listOf("hp-set", "ns"),
                 listOf("hl-set", "ne"),
                 listOf("tc-store", "old-bump", "os"),
+                listOf("tc-store", "gc-bytes-live", 0L),
                 listOf("tc-store", "remset-count", 0L),
                 listOf("tc-store", "arena-depth", 0L),
                 listOf("tc-store", "arena-base", 0L),
@@ -1737,7 +1743,7 @@ private fun xaAirRtW2pPoolPart07(): Any? {
 
 // Part 8 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_pool_enter_steal (1 routine).
 private fun xaAirRtW2pPoolPart08(): Any? {
-    return listOf(listOf("routine", "rt_w2p_pool_enter_steal", listOf(listOf("save_buf", "i64"), listOf("is_nest", "i64")), "->", null, listOf("attrs", "noguard"), listOf("let", listOf(listOf("sc", "i64", 0L), listOf("tc", "i64", listOf("tc-load", "base"))), listOf(
+    return xaAirRtSubst("_z", xaAirRtGcForm(5L, null, null), xaAirRtSubst("_", xaAirRtGcForm(4L, null, null), listOf(listOf("routine", "rt_w2p_pool_enter_steal", listOf(listOf("save_buf", "i64"), listOf("is_nest", "i64")), "->", null, listOf("attrs", "noguard"), listOf("let", listOf(listOf("sc", "i64", 0L), listOf("tc", "i64", listOf("tc-load", "base"))), listOf(
         "if",
         listOf("==", "is_nest", 0L),
         listOf(
@@ -1920,6 +1926,7 @@ private fun xaAirRtW2pPoolPart08(): Any? {
             2904L,
             listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 73768L)), 0L)
         ),
+        "_",
         listOf(
             "impl",
             listOf(
@@ -2003,6 +2010,7 @@ private fun xaAirRtW2pPoolPart08(): Any? {
             listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69696L)), 0L, 0L),
             listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69704L)), 0L, 0L),
             listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69712L)), 0L, 0L),
+            "_z",
             listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69720L)), 0L, 0L),
             listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69752L)), 0L, 0L),
             listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69760L)), 0L, 0L),
@@ -2029,12 +2037,12 @@ private fun xaAirRtW2pPoolPart08(): Any? {
             listOf("tc-store", "mv-roots", 3L, listOf(null)),
             listOf("tc-store", "root-stash", listOf(null))
         )
-    ))))
+    ))))))
 }
 
 // Part 9 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_pool_exit_steal .. rt_w2p_pool_dec_out (3 routines).
 private fun xaAirRtW2pPoolPart09(): Any? {
-    return listOf(listOf("routine", "rt_w2p_pool_exit_steal", listOf(listOf("save_buf", "i64")), "->", null, listOf("attrs", "noguard"), listOf(
+    return xaAirRtSubst("_", xaAirRtGcForm(6L, null, null), listOf(listOf("routine", "rt_w2p_pool_exit_steal", listOf(listOf("save_buf", "i64")), "->", null, listOf("attrs", "noguard"), listOf(
         "let*",
         listOf(
             listOf("sb", "ptr", listOf("i64->ptr", "save_buf")),
@@ -2049,7 +2057,8 @@ private fun xaAirRtW2pPoolPart09(): Any? {
             listOf(
                 "progn",
                 listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69704L)), 0L, 0L),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69712L)), 0L, 0L)
+                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69712L)), 0L, 0L),
+                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69992L)), 0L, 0L)
             )
         ),
         listOf(
@@ -2243,6 +2252,7 @@ private fun xaAirRtW2pPoolPart09(): Any? {
             0L,
             listOf("load", "i64", "sb", 2904L)
         ),
+        "_",
         listOf(
             "impl",
             listOf(
@@ -2312,7 +2322,7 @@ private fun xaAirRtW2pPoolPart09(): Any? {
             listOf("if", listOf("==", "keep", 0L), listOf("call-void", "rt_w2p_msg_free", "msg")),
             listOf("ret", "v")
         )
-    ))
+    )))
 }
 
 // Part 10 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_pool_check_traps .. rt_w2p_is_ok_sym (5 routines).

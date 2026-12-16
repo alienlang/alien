@@ -2426,36 +2426,10 @@ xa_be_wasm_prune_keep_blks(Blks, Seen, Acc) ->
 % local
 xa_be_wasm_prune_dce_op_p(Ins, Cm, Valtbl) ->
     Op = al_str(xa_air_inst_op(Ins)),
-    case ((Op =:= "l.tc.load") orelse
-        (Op =:= "l.cpu.has") orelse
-        (Op =:= "l.add") orelse
-        (Op =:= "l.sub") orelse
-        (Op =:= "l.mul") orelse
-        (Op =:= "l.and") orelse
-        (Op =:= "l.or") orelse
-        (Op =:= "l.xor") orelse
-        (Op =:= "l.eq") orelse
-        (Op =:= "l.ne") orelse
-        (Op =:= "l.lt") orelse
-        (Op =:= "l.le") orelse
-        (Op =:= "l.gt") orelse
-        (Op =:= "l.ge") orelse
-        (Op =:= "l.ult") orelse
-        (Op =:= "l.ule") orelse
-        (Op =:= "l.ugt") orelse
-        (Op =:= "l.uge") orelse
-        (Op =:= "l.not") orelse
-        (Op =:= "l.neg") orelse
-        (Op =:= "l.select") orelse
-        (Op =:= "l.zext") orelse
-        (Op =:= "l.sext") orelse
-        (Op =:= "l.trunc") orelse
-        (Op =:= "l.i64.to.ptr") orelse
-        (Op =:= "l.ptr.to.i64") orelse
-        (Op =:= "l.val.bits") orelse
-        (Op =:= "l.val.from.i64") orelse
-        (Op =:= "h.refine") orelse
-        (Op =:= "h.const")) of
+    case al_truthy(xa_set_has(
+        Op,
+        " l.tc.load l.cpu.has l.add l.sub l.mul l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.not l.neg l.select l.zext l.sext l.trunc l.i64.to.ptr l.ptr.to.i64 l.val.bits l.val.from.i64 h.refine h.const "
+    )) of
         true -> true;
         false -> case ((Op =:= "l.load") orelse
             (Op =:= "l.load.imm") orelse
@@ -4189,35 +4163,10 @@ xa_be_wasm_pure_args_p(As) ->
 %% True when AIR-L op `op` is a pure total scalar ALU/compare/select/copy op reading zero memory, globals, or runtime state.
 % local
 xa_be_wasm_pure_op_p(Op) ->
-    ((Op =:= "l.add") orelse
-        (Op =:= "l.sub") orelse
-        (Op =:= "l.mul") orelse
-        (Op =:= "l.and") orelse
-        (Op =:= "l.or") orelse
-        (Op =:= "l.xor") orelse
-        (Op =:= "l.shl") orelse
-        (Op =:= "l.shr") orelse
-        (Op =:= "l.sar") orelse
-        (Op =:= "l.neg") orelse
-        (Op =:= "l.not") orelse
-        (Op =:= "l.eq") orelse
-        (Op =:= "l.ne") orelse
-        (Op =:= "l.lt") orelse
-        (Op =:= "l.le") orelse
-        (Op =:= "l.gt") orelse
-        (Op =:= "l.ge") orelse
-        (Op =:= "l.ult") orelse
-        (Op =:= "l.ule") orelse
-        (Op =:= "l.ugt") orelse
-        (Op =:= "l.uge") orelse
-        (Op =:= "l.select") orelse
-        (Op =:= "l.zext") orelse
-        (Op =:= "l.sext") orelse
-        (Op =:= "l.trunc") orelse
-        (Op =:= "l.copy") orelse
-        (Op =:= "l.val.bits") orelse
-        (Op =:= "l.fix.word") orelse
-        (Op =:= "h.refine")).
+    xa_set_has(
+        Op,
+        " l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.neg l.not l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.zext l.sext l.trunc l.copy l.val.bits l.fix.word h.refine "
+    ).
 
 % local
 xa_be_wasm_blk_rt_free_p(Insts, I, N) ->

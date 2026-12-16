@@ -2331,132 +2331,119 @@ private fun xaAirRtW2pLockPart10(): Any? {
 
 // Grow the shared slab table without mutating the original on mapping failure.
 private fun xaAirRtW2pSbinRegisterRoutines(): Any? {
-    return listOf(
+    return xaAirRtSubst(
+        "_",
+        xaAirRtGcForm(1L, "mbytes", null),
         listOf(
-            "routine",
-            "rt_w2p_sbin_grow",
-            listOf(listOf("tc", "i64"), listOf("tab", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
             listOf(
-                "let*",
+                "routine",
+                "rt_w2p_sbin_grow",
+                listOf(listOf("tc", "i64"), listOf("tab", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
                 listOf(
+                    "let*",
                     listOf(
-                        "cap",
-                        "i64",
-                        listOf("if", listOf("==", "tab", 0L), 0L, listOf("load", "i64", listOf("i64->ptr", "tab"), 0L))
-                    ),
-                    listOf(
-                        "len",
-                        "i64",
-                        listOf("if", listOf("==", "tab", 0L), 0L, listOf("load", "i64", listOf("i64->ptr", "tab"), 8L))
-                    ),
-                    listOf("ncap", "i64", listOf("if", listOf("==", "cap", 0L), 128L, listOf("shl", "cap", 1L))),
-                    listOf("sz", "i64", listOf("call", "rt_w1s_sbin_bytes", "ncap")),
-                    listOf("ntab", "i64", listOf("sys", "mmap", 0L, "sz", 3L, 34L, -1L, 0L))
-                ),
-                listOf(
-                    "if",
-                    listOf("or", listOf("<=", "ntab", 0L), listOf("u>", "ntab", -4096L)),
-                    listOf("ret", 0L)
-                ),
-                listOf("store", "i64", listOf("i64->ptr", "ntab"), 0L, "ncap"),
-                listOf("store", "i64", listOf("i64->ptr", "ntab"), 8L, "len"),
-                listOf(
-                    "if",
-                    listOf("!=", "tab", 0L),
-                    listOf(
-                        "progn",
                         listOf(
-                            "memcpy",
-                            listOf("i64->ptr", listOf("+", "ntab", 16L)),
-                            listOf("i64->ptr", listOf("+", "tab", 16L)),
-                            listOf("shl", "len", 3L)
+                            "cap",
+                            "i64",
+                            listOf("if", listOf("==", "tab", 0L), 0L, listOf("load", "i64", listOf("i64->ptr", "tab"), 0L))
                         ),
-                        listOf("call-void", "rt_w1s_sbin_reindex", "ntab", "len"),
-                        listOf("sys-void", "munmap", "tab", listOf("call", "rt_w1s_sbin_bytes", "cap"))
-                    )
-                ),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69648L)), 0L, "ntab"),
-                listOf("ret", "ntab")
-            )
-        ),
-        listOf(
-            "routine",
-            "rt_w2p_sbin_register_tc",
-            listOf(listOf("tc", "i64"), listOf("m", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+                        listOf(
+                            "len",
+                            "i64",
+                            listOf("if", listOf("==", "tab", 0L), 0L, listOf("load", "i64", listOf("i64->ptr", "tab"), 8L))
+                        ),
+                        listOf("ncap", "i64", listOf("if", listOf("==", "cap", 0L), 128L, listOf("shl", "cap", 1L))),
+                        listOf("sz", "i64", listOf("call", "rt_w1s_sbin_bytes", "ncap")),
+                        listOf("ntab", "i64", listOf("sys", "mmap", 0L, "sz", 3L, 34L, -1L, 0L))
+                    ),
+                    listOf(
+                        "if",
+                        listOf("or", listOf("<=", "ntab", 0L), listOf("u>", "ntab", -4096L)),
+                        listOf("ret", 0L)
+                    ),
+                    listOf("store", "i64", listOf("i64->ptr", "ntab"), 0L, "ncap"),
+                    listOf("store", "i64", listOf("i64->ptr", "ntab"), 8L, "len"),
+                    listOf(
+                        "if",
+                        listOf("!=", "tab", 0L),
+                        listOf(
+                            "progn",
+                            listOf(
+                                "memcpy",
+                                listOf("i64->ptr", listOf("+", "ntab", 16L)),
+                                listOf("i64->ptr", listOf("+", "tab", 16L)),
+                                listOf("shl", "len", 3L)
+                            ),
+                            listOf("call-void", "rt_w1s_sbin_reindex", "ntab", "len"),
+                            listOf("sys-void", "munmap", "tab", listOf("call", "rt_w1s_sbin_bytes", "cap"))
+                        )
+                    ),
+                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69648L)), 0L, "ntab"),
+                    listOf("ret", "ntab")
+                )
+            ),
             listOf(
-                "let*",
+                "routine",
+                "rt_w2p_sbin_register_tc",
+                listOf(listOf("tc", "i64"), listOf("m", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
                 listOf(
-                    listOf("tab", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 69648L)), 0L)),
-                    listOf("slot", "i64", 0L),
-                    listOf("len", "i64", 0L)
-                ),
-                listOf(
-                    "if",
-                    listOf("!=", "tab", 0L),
+                    "let*",
                     listOf(
-                        "progn",
-                        listOf("set!", "slot", listOf("call", "rt_w1s_sbin_slot", "tab", "m")),
-                        listOf(
-                            "if",
-                            listOf("!=", listOf("load", "i64", listOf("i64->ptr", "slot"), 0L), 0L),
-                            listOf("ret", 1L)
-                        ),
-                        listOf("set!", "len", listOf("load", "i64", listOf("i64->ptr", "tab"), 8L))
-                    )
-                ),
-                listOf(
-                    "if",
-                    listOf(
-                        "or",
-                        listOf("==", "tab", 0L),
-                        listOf(">=", "len", listOf("load", "i64", listOf("i64->ptr", "tab"), 0L))
+                        listOf("tab", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 69648L)), 0L)),
+                        listOf("slot", "i64", 0L),
+                        listOf("len", "i64", 0L)
                     ),
                     listOf(
-                        "progn",
-                        listOf("set!", "tab", listOf("call", "rt_w2p_sbin_grow", "tc", "tab")),
-                        listOf("if", listOf("==", "tab", 0L), listOf("ret", 0L)),
-                        listOf("set!", "slot", listOf("call", "rt_w1s_sbin_slot", "tab", "m"))
-                    )
-                ),
-                listOf("storex", "i64", listOf("i64->ptr", listOf("+", "tab", 16L)), "len", 8L, 0L, "m"),
-                listOf("store", "i64", listOf("i64->ptr", "slot"), 0L, listOf("+", "len", 1L)),
-                listOf("store", "i64", listOf("i64->ptr", "tab"), 8L, listOf("+", "len", 1L)),
-                listOf("xadd", "i64", listOf("i64->ptr", "m"), 8L, 1L),
-                listOf(
-                    "store",
-                    "i64",
-                    listOf("i64->ptr", listOf("+", "tc", 69704L)),
-                    0L,
+                        "if",
+                        listOf("!=", "tab", 0L),
+                        listOf(
+                            "progn",
+                            listOf("set!", "slot", listOf("call", "rt_w1s_sbin_slot", "tab", "m")),
+                            listOf(
+                                "if",
+                                listOf("!=", listOf("load", "i64", listOf("i64->ptr", "slot"), 0L), 0L),
+                                listOf("ret", 1L)
+                            ),
+                            listOf("set!", "len", listOf("load", "i64", listOf("i64->ptr", "tab"), 8L))
+                        )
+                    ),
                     listOf(
-                        "+",
-                        listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 69704L)), 0L),
-                        listOf("load", "i64", listOf("i64->ptr", "m"), 0L)
-                    )
-                ),
-                listOf(
-                    "store",
-                    "i64",
-                    listOf("i64->ptr", listOf("+", "tc", 69712L)),
-                    0L,
-                    listOf("+", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 69712L)), 0L), 1L)
-                ),
-                listOf("ret", 1L)
+                        "if",
+                        listOf(
+                            "or",
+                            listOf("==", "tab", 0L),
+                            listOf(">=", "len", listOf("load", "i64", listOf("i64->ptr", "tab"), 0L))
+                        ),
+                        listOf(
+                            "progn",
+                            listOf("set!", "tab", listOf("call", "rt_w2p_sbin_grow", "tc", "tab")),
+                            listOf("if", listOf("==", "tab", 0L), listOf("ret", 0L)),
+                            listOf("set!", "slot", listOf("call", "rt_w1s_sbin_slot", "tab", "m"))
+                        )
+                    ),
+                    listOf("storex", "i64", listOf("i64->ptr", listOf("+", "tab", 16L)), "len", 8L, 0L, "m"),
+                    listOf("store", "i64", listOf("i64->ptr", "slot"), 0L, listOf("+", "len", 1L)),
+                    listOf("store", "i64", listOf("i64->ptr", "tab"), 8L, listOf("+", "len", 1L)),
+                    listOf("xadd", "i64", listOf("i64->ptr", "m"), 8L, 1L),
+                    "_",
+                    listOf("ret", 1L)
+                )
+            ),
+            listOf(
+                "routine",
+                "rt_w2p_sbin_register",
+                listOf(listOf("m", "i64")),
+                "->",
+                listOf("i64"),
+                listOf("attrs", "noguard"),
+                listOf("tailcall", "rt_w2p_sbin_register_tc", listOf("tc-load", "base"), "m")
             )
-        ),
-        listOf(
-            "routine",
-            "rt_w2p_sbin_register",
-            listOf(listOf("m", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("tailcall", "rt_w2p_sbin_register_tc", listOf("tc-load", "base"), "m")
         )
     )
 }
@@ -2473,6 +2460,7 @@ private fun xaAirRtW2pLockPart11(): Any? {
             listOf("attrs", "noguard", "no-tc"),
             listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69704L)), 0L, 0L),
             listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69712L)), 0L, 0L),
+            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69992L)), 0L, 0L),
             listOf(
                 "let",
                 listOf(listOf("tab", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 69648L)), 0L))),

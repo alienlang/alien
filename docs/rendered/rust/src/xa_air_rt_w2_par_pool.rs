@@ -1984,7 +1984,8 @@ fn xa_air_rt_w2p_pool_part_07() -> Val {
                     vec![
                         sym("progn"),
                         vec![sym("store"), sym("i64"), sym("sc"), 56, 0],
-                        vec![sym("store"), sym("i64"), sym("sc"), 64, 0]
+                        vec![sym("store"), sym("i64"), sym("sc"), 64, 0],
+                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69992]], 0, 0]
                     ]
                 ],
                 vec![
@@ -2014,6 +2015,7 @@ fn xa_air_rt_w2p_pool_part_07() -> Val {
                 vec![sym("hp-set"), sym("ns")],
                 vec![sym("hl-set"), sym("ne")],
                 vec![sym("tc-store"), sym("old-bump"), sym("os")],
+                vec![sym("tc-store"), sym("gc-bytes-live"), 0],
                 vec![sym("tc-store"), sym("remset-count"), 0],
                 vec![sym("tc-store"), sym("arena-depth"), 0],
                 vec![sym("tc-store"), sym("arena-base"), 0],
@@ -2033,7 +2035,7 @@ fn xa_air_rt_w2p_pool_part_07() -> Val {
 /// Part 8 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_pool_enter_steal (1 routine).
 // local
 fn xa_air_rt_w2p_pool_part_08() -> Val {
-    vec![vec![sym("routine"), "rt_w2p_pool_enter_steal", vec![vec![sym("save_buf"), sym("i64")], vec![sym("is_nest"), sym("i64")]], sym("->"), None, vec![sym("attrs"), sym("noguard")], vec![sym("let"), vec![vec![sym("sc"), sym("i64"), 0], vec![sym("tc"), sym("i64"), vec![sym("tc-load"), sym("base")]]], vec![
+    xa_air_rt_subst(sym("_z"), xa_air_rt_gc_form(5, None, None), xa_air_rt_subst(sym("_"), xa_air_rt_gc_form(4, None, None), vec![vec![sym("routine"), "rt_w2p_pool_enter_steal", vec![vec![sym("save_buf"), sym("i64")], vec![sym("is_nest"), sym("i64")]], sym("->"), None, vec![sym("attrs"), sym("noguard")], vec![sym("let"), vec![vec![sym("sc"), sym("i64"), 0], vec![sym("tc"), sym("i64"), vec![sym("tc-load"), sym("base")]]], vec![
         sym("if"),
         vec![sym("=="), sym("is_nest"), 0],
         vec![
@@ -2231,6 +2233,7 @@ fn xa_air_rt_w2p_pool_part_08() -> Val {
             2904,
             vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 73768]], 0]
         ],
+        sym("_"),
         vec![
             sym("impl"),
             vec![
@@ -2320,6 +2323,7 @@ fn xa_air_rt_w2p_pool_part_08() -> Val {
             vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69696]], 0, 0],
             vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69704]], 0, 0],
             vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69712]], 0, 0],
+            sym("_z"),
             vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69720]], 0, 0],
             vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69752]], 0, 0],
             vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69760]], 0, 0],
@@ -2346,13 +2350,13 @@ fn xa_air_rt_w2p_pool_part_08() -> Val {
             vec![sym("tc-store"), sym("mv-roots"), 3, vec![None]],
             vec![sym("tc-store"), sym("root-stash"), vec![None]]
         ]
-    ]]]]
+    ]]]]))
 }
 
 /// Part 9 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_pool_exit_steal .. rt_w2p_pool_dec_out (3 routines).
 // local
 fn xa_air_rt_w2p_pool_part_09() -> Val {
-    vec![vec![sym("routine"), "rt_w2p_pool_exit_steal", vec![vec![sym("save_buf"), sym("i64")]], sym("->"), None, vec![sym("attrs"), sym("noguard")], vec![
+    xa_air_rt_subst(sym("_"), xa_air_rt_gc_form(6, None, None), vec![vec![sym("routine"), "rt_w2p_pool_exit_steal", vec![vec![sym("save_buf"), sym("i64")]], sym("->"), None, vec![sym("attrs"), sym("noguard")], vec![
         sym("let*"),
         vec![
             vec![sym("sb"), sym("ptr"), vec![sym("i64->ptr"), sym("save_buf")]],
@@ -2371,7 +2375,8 @@ fn xa_air_rt_w2p_pool_part_09() -> Val {
             vec![
                 sym("progn"),
                 vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69704]], 0, 0],
-                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69712]], 0, 0]
+                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69712]], 0, 0],
+                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69992]], 0, 0]
             ]
         ],
         vec![
@@ -2569,6 +2574,7 @@ fn xa_air_rt_w2p_pool_part_09() -> Val {
             0,
             vec![sym("load"), sym("i64"), sym("sb"), 2904]
         ],
+        sym("_"),
         vec![
             sym("impl"),
             vec![
@@ -2646,7 +2652,7 @@ fn xa_air_rt_w2p_pool_part_09() -> Val {
             ],
             vec![sym("ret"), sym("v")]
         ]
-    ]]
+    ]])
 }
 
 /// Part 10 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_pool_check_traps .. rt_w2p_is_ok_sym (5 routines).

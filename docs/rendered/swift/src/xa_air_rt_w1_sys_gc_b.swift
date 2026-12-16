@@ -699,7 +699,7 @@ private func xaAirRtW1sRtGcRunPreambleStmts(_ acrPoolP: Any?) -> Any? {
             ],
             ["tc-store", "gc-bytes-alloc", ["+", ["tc-load", "gc-bytes-alloc"], "used_n"]]
         ],
-        [xaAirRtW1sRtGcRunInitOldStmt(acrPoolP)]
+        [xaAirRtGcForm(9, nil, nil), xaAirRtW1sRtGcRunInitOldStmt(acrPoolP)]
     ))
 }
 
@@ -830,7 +830,7 @@ private func xaAirRtW1sRtGcRunPathBForm(_ acrPoolP: Any?) -> Any? {
                         ["call-void", "rt_w1s_fut_weak_sweep", "tc", "ns", "ne", "os", "oe", 0],
                         ["tc-store", "remset-count", 0],
                         ["tc-store", "gc-minor-cnt", ["+", ["tc-load", "gc-minor-cnt"], 1]],
-                        ["tc-store", "gc-bytes-live", ["-", "new_ob", "os"]],
+                        xaAirRtGcForm(2, ["-", "new_ob", "os"], true),
                         [
                             "if",
                             [
@@ -1360,6 +1360,7 @@ private func xaAirRtW1sRtGcRunPathCInner(_ acrPoolP: Any?) -> Any? {
                 ],
                 ["tc-store", "semi-size", "s_cur"],
                 ["tc-store", "gc-bytes-live", "live_o"],
+                alUnquoteSplice(xaAirRtGcForm(3, nil, nil)),
                 [
                     "if",
                     ["u<", "live_t", ["load", "i64", ["i64->ptr", ["+", "tc", 73800]], 0]],

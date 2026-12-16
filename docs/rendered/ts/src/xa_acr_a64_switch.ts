@@ -227,20 +227,22 @@ function xaAcrA64ClearIr(): unknown {
   const __th_1 = [[sym("ret")]];
   const __th_2 = xaAcrA64ClearPairs(1n, 8n, __th_1);
   const __th_3 = cons([sym("add-i12"), 1n, 0n, 30n], __th_2);
-  const __th_4 = cons([sym("str-x"), 31n, 1n, 160n], __th_3);
-  const __th_5 = xaAcrA64ClearPairs(1n, 10n, __th_4);
-  const __th_6 = cons([sym("add-i12"), 1n, 0n, 17n], __th_5);
-  const __th_7 = xaAcrA64ClearPairs(1n, 4n, __th_6);
-  const __th_8 = cons([sym("add-i"), 1n, 1n, 4032n], __th_7);
-  const __th_9 = cons([sym("add-i12"), 1n, 0n, 15n], __th_8);
-  const __th_10 = xaAcrA64ClearPairs(1n, 2n, __th_9);
-  const __th_11 = cons([sym("add-i"), 1n, 1n, 1952n], __th_10);
-  const __th_12 = cons([sym("add-i12"), 1n, 0n, 15n], __th_11);
-  const __th_13 = xaAcrA64ClearPairs(0n, 32n, __th_12);
-  const __th_14 = cons([sym("lbl"), "rt_acr_clear_tc"], __th_13);
-  const __th_15 = cons([sym("ret")], __th_14);
-  const __th_16 = xaAcrA64ClearPairs(0n, 16n, __th_15);
-  return cons([sym("lbl"), "rt_acr_clear_desc"], __th_16);
+  const __th_4 = cons([sym("stp-off"), 31n, 31n, 1n, 44n], __th_3);
+  const __th_5 = cons([sym("stp-off"), 31n, 31n, 1n, 42n], __th_4);
+  const __th_6 = cons([sym("str-x"), 31n, 1n, 160n], __th_5);
+  const __th_7 = xaAcrA64ClearPairs(1n, 10n, __th_6);
+  const __th_8 = cons([sym("add-i12"), 1n, 0n, 17n], __th_7);
+  const __th_9 = xaAcrA64ClearPairs(1n, 4n, __th_8);
+  const __th_10 = cons([sym("add-i"), 1n, 1n, 4032n], __th_9);
+  const __th_11 = cons([sym("add-i12"), 1n, 0n, 15n], __th_10);
+  const __th_12 = xaAcrA64ClearPairs(1n, 2n, __th_11);
+  const __th_13 = cons([sym("add-i"), 1n, 1n, 1952n], __th_12);
+  const __th_14 = cons([sym("add-i12"), 1n, 0n, 15n], __th_13);
+  const __th_15 = xaAcrA64ClearPairs(0n, 32n, __th_14);
+  const __th_16 = cons([sym("lbl"), "rt_acr_clear_tc"], __th_15);
+  const __th_17 = cons([sym("ret")], __th_16);
+  const __th_18 = xaAcrA64ClearPairs(0n, 16n, __th_17);
+  return cons([sym("lbl"), "rt_acr_clear_desc"], __th_18);
 }
 
 /** Combine switch, polling, descriptor lifetime, and memory syscall stubs for the native backend. */
