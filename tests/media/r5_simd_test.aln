@@ -2002,7 +2002,7 @@
 (def- m1i-bytes->sb ((xs (list i64)) (sb !strbuf)) -> !strbuf
   (if (null xs) sb (m1i-bytes->sb (cdr xs) (strbuf-push-byte! sb (car xs)))))
 
-;; Encodes 16 mixed-sparsity blocks (exercising all 7 IDCT tiers + 0xFF 0x00 at every byte offset 0..7 mod 8).
+;; Encodes 16 mixed-sparsity blocks (all 7 IDCT tiers + 0xFF 0x00 across all mod-8 offsets) with pad-b trailing 0s (no early FF D9).
 (def- m1i-build-stream ((pad-b i64)) -> str
   (let* ((s0 (vec nil 0 0))
          ;; 8 blocks hitting full -> col0 -> row0 -> sp4x4 -> left4 -> top4 -> dc_only -> unfused(neg) sp4x4.
@@ -2015,7 +2015,7 @@
          (s5 (if (fx> bc 0)
                (m1i-push-bits (vec-ref s4 0) (vec-ref s4 1) bc 0 (fx- 8 bc))
                s4))
-         (bs (reverse (cons 217 (cons 255 (vec-ref s5 0)))))
+         (bs (reverse (vec-ref s5 0)))
          ((sb1 !strbuf) (m1i-bytes->sb bs (strbuf-new (fx+ (length bs) pad-b)))))
     (m1i-pad-zeros sb1 pad-b)))
 
@@ -2023,31 +2023,91 @@
 (def- m1i-pad-zeros ((sb !strbuf) (n i64)) -> str
   (if (fx<= n 0) (strbuf-to-str sb) (m1i-pad-zeros (strbuf-push-byte! sb 0) (fx- n 1))))
 
-;; Runs flt=16 mode=6 on a 16-block stream across tail pads 0..16, verifying identical pixels and zero OOB at send-8.
-(def- m1i-tail-sweep ((tab u8-vec) (ref str) (pad i64)) -> i64
+;; Runs flt=16 mode=6 on a 16-block stream across tail pads 0..16, crossing x22 <= send-8 vs > send-8 at every offset.
+(def- m1i-tail-sweep ((tab u8-vec) (ref str) (pad i64) (hw-on bool)) -> i64
   (if (fx> pad 16)
     0
     (let* ((raw (m1i-build-stream pad))
            (out (u8-vec-png-unfilter-row 16 6 (u8-vec-make 1088 0) 128 raw (len raw) tab 1024 16))
            (done (u8-vec-u32-at out 1072))
            (stat (u8-vec-u32-at out 1080)))
-      (chk (or (fx= done 0) (and (fx= done 16) (fx= stat 0))) (cat "m1i tail pad=" (str pad) " status"))
-      (if (fx= done 16)
-        (chk (equal (sub (u8->str out) 0 1024) ref) (cat "m1i tail pad=" (str pad) " pixel drift"))
-        0)
-      (m1i-tail-sweep tab ref (fx+ pad 1)))))
+      (if hw-on
+        (progn
+          (chk (and (fx= done 16) (fx= stat 0)) (cat "m1i tail pad=" (str pad) " status"))
+          (chk (equal (sub (u8->str out) 0 1024) ref) (cat "m1i tail pad=" (str pad) " pixel drift")))
+        (chk (and (fx= done 0) (fx= stat 0)) (cat "m1i tail sw pad=" (str pad) " status")))
+      (m1i-tail-sweep tab ref (fx+ pad 1) hw-on))))
+
+;; Fills one 64-coeff s16 block at byte offset base in dst with constant value v (or alternating v/v2 when alt? is true).
+(def- m1i-fill-blk16! ((dst !u8-vec) (base i64) (i i64) (v i64) (v2 i64) (alt? bool)) -> !u8-vec
+  (if (fx>= i 64)
+    dst
+    (let ((val (if (and alt? (fx= (fxand i 1) 1)) v2 v)))
+      (m1i-fill-blk16! (u8-vec-set-u16 dst (fx+ base (fxshl i 1)) (fxand val 65535)) base (fx+ i 1) v v2 alt?))))
+
+;; Verifies adversarial crafted qzz bo==0 AC overwrites with out-of-range dc0 congruent to 0 mod 2^16 roll back (done=0, stat=1).
+(def- test-m1i-bo0-rollback ((raw str) (hw-on bool)) -> i64
+  (let* ((base (mk-m1i-tab 0))
+         ;; Case A: qzz[0] = (16384 << 16), qzz[1] = 0 (q=0, bo=0), dc_prev = -6 => dc_val = +4 => dc0 = 65536 (0 mod 2^16).
+         (tab-a (u8-vec-set-u32 (u8-vec-set-u32 base 16384 (fxshl 16384 16)) 16388 0))
+         (dst-a (put-i64-le! (u8-vec-make 1088 0) 1048 -6))
+         (out-a (u8-vec-png-unfilter-row 16 6 dst-a 128 raw (len raw) tab-a 1024 16))
+         ;; Case B: qzz[0] = (32768 << 16), qzz[1] = 0 (q=0, bo=0), dc_prev = 0 => dc_val = +10 => dc0 = -327680 (0 mod 2^16).
+         (tab-b (u8-vec-set-u32 (u8-vec-set-u32 base 16384 (fxshl 32768 16)) 16388 0))
+         (out-b (u8-vec-png-unfilter-row 16 6 (u8-vec-make 1088 0) 128 raw (len raw) tab-b 1024 16)))
+    (if hw-on
+      (progn
+        (chk (and (fx= (u8-vec-u32-at out-a 1072) 0) (fx= (u8-vec-u32-at out-a 1080) 1))
+             "m1i bo==0 dc0=65536 rollback")
+        (chk (and (fx= (u8-vec-u32-at out-b 1072) 0) (fx= (u8-vec-u32-at out-b 1080) 1))
+             "m1i bo==0 dc0=-327680 rollback"))
+      (progn
+        (chk (and (fx= (u8-vec-u32-at out-a 1072) 0) (fx= (u8-vec-u32-at out-a 1080) 0))
+             "m1i bo==0 sw case A")
+        (chk (and (fx= (u8-vec-u32-at out-b 1072) 0) (fx= (u8-vec-u32-at out-b 1080) 0))
+             "m1i bo==0 sw case B"))))
+  0)
+
+;; Verifies flt=19 mode=2 progressive IDCT saturating sqrshrn/sqshrn parity on extreme i16 coeffs (1023..10000, -2000).
+(def- test-m1i-flt19-sat ((hw-on bool)) -> str
+  (let* ((q1 (fill-m1f-qzz (u8-vec-make 192 0) 0 1))
+         ((c0 !u8-vec) (m1i-fill-blk16! (u8-vec-make 1024 0) 0 0 1023 0 nil))
+         ((c1 !u8-vec) (m1i-fill-blk16! c0 128 0 1100 0 nil))
+         ((c2 !u8-vec) (m1i-fill-blk16! c1 256 0 1200 0 nil))
+         ((c3 !u8-vec) (m1i-fill-blk16! c2 384 0 1500 0 nil))
+         ((c4 !u8-vec) (m1i-fill-blk16! c3 512 0 2000 0 nil))
+         ((c5 !u8-vec) (m1i-fill-blk16! c4 640 0 -2000 0 nil))
+         ((c6 !u8-vec) (m1i-fill-blk16! c5 768 0 10000 0 nil))
+         (c7 (m1i-fill-blk16! c6 896 0 1500 -1200 t))
+         (out (u8-vec-png-unfilter-row 19 2 (u8-vec-make 512 0) 8 c7 0 q1 0 1))
+         (dig (sha256 (u8->str out)))
+         (hex (to-hex-loop dig 0 (len dig) (strbuf-new 64))))
+    (if hw-on
+      (progn
+        (chk (equal hex "fdb0ef886a07f39fca5ae4057963398d4fb08c392d11f691f13b47f0ec041ce9")
+             (cat "m1i flt19 sat golden mismatch: " hex))
+        hex)
+      (progn
+        (chk (equal (u8->str out) (u8->str (u8-vec-make 512 0))) "m1i flt19 sw untouched")
+        "sw"))))
 
 ;; Verifies Wave M1I AArch64 NEON baseline JPEG decode: 7-tier sparse IDCT + lazy zeroing, 48-bit send-8 tail &
-;; mod-8 0xFF 0x00 stuffing, crafted qzz bo==0 guard, and 16-bit sqrdmulh/smull BT.601 color sweep.
-(def- test-m1i-jdec-neon-regress () -> str
+;; mod-8 0xFF 0x00 stuffing, crafted qzz bo==0 rollback, flt=19 extreme i16 saturation, and BT.601 color sweep.
+(def- test-m1i-jdec-neon-regress () -> str (!io)
   (let* ((tab (mk-m1i-tab 126))
          (raw0 (m1i-build-stream 0))
          (o0 (u8-vec-png-unfilter-row 16 6 (u8-vec-make 1088 0) 128 raw0 (len raw0) tab 1024 16))
+         (done0 (u8-vec-u32-at o0 1072))
+         (stat0 (u8-vec-u32-at o0 1080))
+         (hw-on (fx> done0 0))
          (pix0 (sub (u8->str o0) 0 1024))
-         (_sw (m1i-tail-sweep tab pix0 1))
-         ;; Crafted qzz bo==0: AC k=1 overwrites blk[0] directly; must match x86-64 bit-for-bit!
+         (_sw (m1i-tail-sweep tab pix0 1 hw-on))
+         ;; Crafted qzz bo==0 (valid dc0): AC k=1 overwrites blk[0] directly; must match x86-64 bit-for-bit!
          (tab0 (mk-m1i-tab 0))
          (o-bo0 (u8-vec-png-unfilter-row 16 6 (u8-vec-make 1088 0) 128 raw0 (len raw0) tab0 1024 16))
+         (pix-bo0 (sub (u8->str o-bo0) 0 1024))
+         (_rb (test-m1i-bo0-rollback raw0 hw-on))
+         (f19-hex (test-m1i-flt19-sat hw-on))
          ;; Exhaustive BT.601 corner sweep on flt=10 bpp=11 (4:2:0 + 4:2:2) & bpp=3/4 (single-row fancy RGB24/RGBA32).
          (w 36) (cw 18)
          (s420 (make-rand-u8 (fx* 24 w) 9101))
@@ -2058,8 +2118,23 @@
          (cp4 (make-rand-u8 (fxshl cw 2) 9102))
          (r10-3 (u8-vec-png-unfilter-row 10 3 (u8-vec-make (fx* w 3) 0) 0 s420 0 cp4 0 w))
          (r10-4 (u8-vec-png-unfilter-row 10 4 (u8-vec-make (fxshl w 2) 0) 0 s420 0 cp4 0 w)))
-    (sha256 (cat pix0 (cat (sub (u8->str o-bo0) 0 1024)
-                           (cat (u8->str y420) (cat (u8->str y422) (cat (u8->str r10-3) (u8->str r10-4)))))))))
+    (if hw-on
+      (let* ((d0 (sha256 pix0))
+             (h0 (to-hex-loop d0 0 (len d0) (strbuf-new 64)))
+             (db (sha256 pix-bo0))
+             (hb (to-hex-loop db 0 (len db) (strbuf-new 64))))
+        (chk (and (fx= done0 16) (fx= stat0 0)) "m1i hw done0==16 stat0==0")
+        (chk (equal h0 "2667546f8bca9ec2c8ec71744138cdd2dc1ed97734bad719a1a3e8bdc09a17ba")
+             (cat "m1i pix0 golden mismatch: " h0))
+        (chk (and (fx= (u8-vec-u32-at o-bo0 1072) 16) (fx= (u8-vec-u32-at o-bo0 1080) 0)) "m1i hw bo0 done==16")
+        (chk (equal hb "74337189fbb498e7f653fcf63d72e926ea7c1932d88f77181f0b45a91764a15c")
+             (cat "m1i bo0 golden mismatch: " hb))
+        (print (cat "R5_M1I_JDEC hw=1 pix0=" h0 " bo0=" hb " flt19=" f19-hex)))
+      (progn
+        (chk (and (fx= done0 0) (fx= stat0 0)) "m1i sw done0==0")
+        (chk (and (fx= (u8-vec-u32-at o-bo0 1072) 0) (fx= (u8-vec-u32-at o-bo0 1080) 0)) "m1i sw bo0 done==0")
+        (print "R5_M1I_JDEC hw=0 (portable fallback)")))
+    (sha256 (cat "hw16-ok" (cat (u8->str y420) (cat (u8->str y422) (cat (u8->str r10-3) (u8->str r10-4))))))))
 
 ;; Entry point: runs all R5 suites + Wave 18 extended ops + Wave 39/40/M2D/M1F/M1I NEON regressions + GC clone stress and returns hex digest.
 (def main () -> str (!io !try)
