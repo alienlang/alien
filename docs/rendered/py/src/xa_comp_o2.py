@@ -1748,7 +1748,8 @@ def xa_o2_sf_eval(expr, sfenv, lex, tenv, kstk, sfctx):
                     b0 = head(bnds)
                     v0 = str(xa_mac_bnd_var(b0))
                     rhs0 = nth(1, b0)
-                    return xa_o2_sf_eval(rhs0, sfenv, lex, tenv, cons([1, v0, rhs0, tail(bnds), bnds, lastb, sfenv, lex, tenv, sfenv, lex, tenv], kstk), sfctx)
+                    bcnt = xa_o2_let_bnd_counts(bnds, {})
+                    return xa_o2_sf_eval(rhs0, sfenv, lex, tenv, cons([1, v0, rhs0, tail(bnds), bcnt, lastb, sfenv, lex, tenv, sfenv, lex, tenv], kstk), sfctx)
         elif al_equal(hn, "let*"):
             if ((pairp(args) is None) or
                 (pairp(tail(args)) is None) or
@@ -1845,7 +1846,11 @@ def xa_o2_sf_cont(val, kstk, sfctx):
                 osf = nth(6, fr)
                 olex = nth(7, fr)
                 otenv = nth(8, fr)
-                dupp = al_bool((xa_o2_bce_count_bnd(allb, vn, 0) > 1))
+                dupp = (
+                    (lambda c: (al_bool((not (c is None))) and al_bool((c > 1))))(allb.get(vn))
+                    if mapp(allb)
+                    else al_bool((xa_o2_bce_count_bnd(allb, vn, 0) > 1))
+                )
                 ismut = al_bool((not (xa_sb_has_p(vn, mset) is None)))
                 nsf = xa_avl_put(
                     vn,
@@ -2036,7 +2041,11 @@ def xa_o2_tf_bind_let(bnds, allb, olex, otenv, osf, nlex, ntenv, nsf, tstate, ms
             vn = str(xa_mac_bnd_var(b0))
             rhs = nth(1, b0)
             ismut = al_bool((not (xa_sb_has_p(vn, mset) is None)))
-            isdup = al_bool((xa_o2_bce_count_bnd(allb, vn, 0) > 1))
+            isdup = (
+                (lambda c: (al_bool((not (c is None))) and al_bool((c > 1))))(allb.get(vn))
+                if mapp(allb)
+                else al_bool((xa_o2_bce_count_bnd(allb, vn, 0) > 1))
+            )
             vt = (0 if al_truthy(ismut) else xa_typ_infer_val(rhs, otenv, tstate))
             vsf = (
                 None
@@ -2126,7 +2135,7 @@ def xa_o2_tf_loop(stk, totalset, tstate, funs, ftypes, stypes, globs, mset):
                 if ((pairp(args) is None) or (xa_asm_proper_list_p(head(args)) is None)):
                     return None
                 else:
-                    lr = xa_o2_tf_bind_let(head(args), head(args), lex, tenv, sfenv, lex, tenv, sfenv, tstate, mset, totalset, globs, rem)
+                    lr = xa_o2_tf_bind_let(head(args), xa_o2_let_bnd_counts(head(args), {}), lex, tenv, sfenv, lex, tenv, sfenv, tstate, mset, totalset, globs, rem)
                     if (lr is None):
                         return None
                     else:
@@ -2679,7 +2688,6 @@ def xa_o2_cse_case_exprs(clauses, acc):
 
 # Explicit-stack check returning `t` when `stk` contains any `!ffi`, `extern-c`, indirect, or impure user call that
 # could alter external host state (such as revoking an `ext-bytes` mapping), invalidating pure user-fn CSE.
-# local
 def xa_o2_cse_scope_has_ffi_p(stk, funs, ctxinfo):
     if (stk is None):
         return None
@@ -2958,7 +2966,6 @@ def xa_o2_cse_td_bump_xs(xs, vers):
         return xa_o2_cse_td_bump_xs(tail(xs), xa_o2_cse_td_bump1((str(x) if symbolp(x) else x), vers))
 
 # Snapshots `(nm . ver)` pairs for every watched name in `watched` against current `vers`.
-# local
 def xa_o2_cse_td_snap(watched, vers, acc):
     if (watched is None):
         return acc
@@ -3005,7 +3012,6 @@ def xa_o2_cse_td_avail_hit(k, expr, avail, vers):
         return expr
 
 # Explicit-stack list driver for top-down versioned CSE and copy-prop substitution.
-# local
 def xa_o2_cse_td_list(xs, avail, cpenv, vers, kstk):
     if (xs is None):
         return xa_o2_cse_td_cont(None, kstk)
@@ -3191,7 +3197,6 @@ def xa_o2_letstar_has_cp_p(rbnds):
         )
 
 # Builds forward list of booleans `suffix-has-ffi[k]` (true when any later binding RHS or `curbody` has FFI/impure calls).
-# local
 def xa_o2_letstar_suffix_ffi(rbnds, cur_ffi, funs, ctxinfo, acc):
     if (rbnds is None):
         return acc

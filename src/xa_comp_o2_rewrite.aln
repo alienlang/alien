@@ -433,15 +433,17 @@
     nil))
 
 ;; Extends `cvenv` across parallel `let` bindings with sound `(vec ...)` element types for unmutated, non-duplicate bindings.
-(def xa-o2-rw-bind-let-cvenv (rbnds allb oshad otenv ocv mset ctxinfo acc)
+;; `bcnt` is either a precomputed O(1) binding-count map (`xa-o2-let-bnd-counts`) or the raw `allb` list.
+(def xa-o2-rw-bind-let-cvenv (rbnds bcnt oshad otenv ocv mset ctxinfo acc)
   (if (null rbnds)
     acc
     (let* ((b (car rbnds))
            (bnm (str (xa-mac-bnd-var b)))
-           (cv (if (or (not (null (xa-sb-has-p bnm mset))) (> (xa-o2-bce-count-bnd allb bnm 0) 1))
+           (dup (if (mapp bcnt) (fx> (let ((c (get bcnt bnm))) (if (null c) 0 c)) 1) (> (xa-o2-bce-count-bnd bcnt bnm 0) 1)))
+           (cv (if (or (not (null (xa-sb-has-p bnm mset))) dup)
                  nil
                  (xa-o2-rw-vec-elem-types (nth 1 b) oshad otenv mset ctxinfo))))
-      (xa-o2-rw-bind-let-cvenv (cdr rbnds) allb oshad otenv ocv mset ctxinfo (xa-avl-put bnm cv acc)))))
+      (xa-o2-rw-bind-let-cvenv (cdr rbnds) bcnt oshad otenv ocv mset ctxinfo (xa-avl-put bnm cv acc)))))
 
 ;; Extends `tenv` across parallel `let` bindings with inferred types of unmutated RHSs.
 (def xa-o2-rw-bind-let-tenv (rbnds otenv mset ctxinfo acc)
@@ -453,15 +455,17 @@
       (xa-o2-rw-bind-let-tenv (cdr rbnds) otenv mset ctxinfo (xa-avl-put bnm bt acc)))))
 
 ;; Extends `sfenv` across parallel `let` bindings with strict-fixnum proofs for unmutated, non-duplicate bindings.
-(def xa-o2-rw-bind-let-sfenv (rbnds allb oshad otenv osf mset ctxinfo acc)
+;; `bcnt` is either a precomputed O(1) binding-count map (`xa-o2-let-bnd-counts`) or the raw `allb` list.
+(def xa-o2-rw-bind-let-sfenv (rbnds bcnt oshad otenv osf mset ctxinfo acc)
   (if (null rbnds)
     acc
     (let* ((b (car rbnds))
            (bnm (str (xa-mac-bnd-var b)))
-           (ok (if (or (not (null (xa-sb-has-p bnm mset))) (> (xa-o2-bce-count-bnd allb bnm 0) 1))
+           (dup (if (mapp bcnt) (fx> (let ((c (get bcnt bnm))) (if (null c) 0 c)) 1) (> (xa-o2-bce-count-bnd bcnt bnm 0) 1)))
+           (ok (if (or (not (null (xa-sb-has-p bnm mset))) dup)
                  nil
                  (xa-o2-rw-strict-fixnum-p (nth 1 b) osf oshad otenv mset ctxinfo))))
-      (xa-o2-rw-bind-let-sfenv (cdr rbnds) allb oshad otenv osf mset ctxinfo (xa-avl-put bnm (if ok t nil) acc)))))
+      (xa-o2-rw-bind-let-sfenv (cdr rbnds) bcnt oshad otenv osf mset ctxinfo (xa-avl-put bnm (if ok t nil) acc)))))
 
 ;; Bottom-up `-O2` optimizer for parallel `let`: tries SRA, slice sinking, copy prop, CSE, and trap-free DCE
 ;; per binding.
@@ -609,7 +613,10 @@
       (xa-o2-simplify-letstar-fast rbnds renvs body mset globs ctxinfo)
       (xa-o2-simplify-letstar-loop rbnds renvs body nil mset globs ctxinfo))
     (let ((bshad (xa-sym-set-add-list (xa-cap-let-names bnds nil) shad)))
-      (xa-o2-simplify-let-loop bnds bnds 0 body mset globs shad bshad otenv osf ctxinfo nil))))
+      (if (and (pairp bnds) (pairp (cdr bnds)) (pairp (cddr bnds))
+               (pairp (cdr (cddr bnds))) (pairp (cddr (cddr bnds))))
+        (xa-o2-simplify-let-fast bnds body mset globs shad bshad otenv osf ctxinfo)
+        (xa-o2-simplify-let-loop bnds bnds 0 body mset globs shad bshad otenv osf ctxinfo nil)))))
 
 ;; Explicit-stack list driver for `-O2` bottom-up AST simplification and constructor expansion.
 (def xa-o2-rw-list (xs shad tenv sfenv cvenv kstk mset globs ctxinfo)
@@ -751,10 +758,11 @@
                        ccv)))
            (if (null btodo)
              (let* ((rbnds (if isstar nil (reverse ndone)))
+                    (bcnt (if isstar nil (xa-o2-let-bnd-counts rbnds (map))))
                     (fshad (if isstar nshad (xa-sym-set-add-list (xa-cap-let-names rbnds nil) cshad)))
                     (ftenv (if isstar ntenv (xa-o2-rw-bind-let-tenv rbnds otenv mset ctxinfo otenv)))
-                    (fsf (if isstar nsf (xa-o2-rw-bind-let-sfenv rbnds rbnds oshad otenv osf mset ctxinfo osf)))
-                    (fcv (if isstar ncv (xa-o2-rw-bind-let-cvenv rbnds rbnds oshad otenv ocv mset ctxinfo ocv))))
+                    (fsf (if isstar nsf (xa-o2-rw-bind-let-sfenv rbnds bcnt oshad otenv osf mset ctxinfo osf)))
+                    (fcv (if isstar ncv (xa-o2-rw-bind-let-cvenv rbnds bcnt oshad otenv ocv mset ctxinfo ocv))))
                (xa-o2-rw-list body fshad ftenv fsf fcv (cons (vec 9 hd rbnds oshad otenv osf ndone nrenvs) rem) mset globs ctxinfo))
              (let ((bn (car btodo)))
                (xa-o2-rw-eval (nth 1 bn) nshad ntenv nsf ncv

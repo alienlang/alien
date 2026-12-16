@@ -809,19 +809,31 @@ xa_o2_rw_vec_elem_types(Rhs, Shad, Tenv, Mset, Ctxinfo) ->
     end.
 
 %% Extends `cvenv` across parallel `let` bindings with sound `(vec ...)` element types for unmutated, non-duplicate bindings.
-xa_o2_rw_bind_let_cvenv(Rbnds, Allb, Oshad, Otenv, Ocv, Mset, Ctxinfo, Acc) ->
+%% `bcnt` is either a precomputed O(1) binding-count map (`xa-o2-let-bnd-counts`) or the raw `allb` list.
+xa_o2_rw_bind_let_cvenv(Rbnds, Bcnt, Oshad, Otenv, Ocv, Mset, Ctxinfo, Acc) ->
     case (Rbnds =:= nil orelse Rbnds =:= []) of
         true -> Acc;
         false ->
             B = al_car(Rbnds),
             Bnm = al_str(xa_mac_bnd_var(B)),
-            Cv = case ((not al_null(xa_sb_has_p(Bnm, Mset))) orelse (xa_o2_bce_count_bnd(Allb, Bnm, 0) > 1)) of
+            Dup = case is_map(Bcnt) of
+                true ->
+                    (begin
+    C = maps:get(Bnm, Bcnt, nil),
+    case (C =:= nil orelse C =:= []) of
+        true -> 0;
+        false -> C
+    end
+end > 1);
+                false -> (xa_o2_bce_count_bnd(Bcnt, Bnm, 0) > 1)
+            end,
+            Cv = case ((not al_null(xa_sb_has_p(Bnm, Mset))) orelse al_truthy(Dup)) of
                 true -> nil;
                 false -> xa_o2_rw_vec_elem_types(al_nth(1, B), Oshad, Otenv, Mset, Ctxinfo)
             end,
             xa_o2_rw_bind_let_cvenv(
                 al_cdr(Rbnds),
-                Allb,
+                Bcnt,
                 Oshad,
                 Otenv,
                 Ocv,
@@ -846,19 +858,31 @@ xa_o2_rw_bind_let_tenv(Rbnds, Otenv, Mset, Ctxinfo, Acc) ->
     end.
 
 %% Extends `sfenv` across parallel `let` bindings with strict-fixnum proofs for unmutated, non-duplicate bindings.
-xa_o2_rw_bind_let_sfenv(Rbnds, Allb, Oshad, Otenv, Osf, Mset, Ctxinfo, Acc) ->
+%% `bcnt` is either a precomputed O(1) binding-count map (`xa-o2-let-bnd-counts`) or the raw `allb` list.
+xa_o2_rw_bind_let_sfenv(Rbnds, Bcnt, Oshad, Otenv, Osf, Mset, Ctxinfo, Acc) ->
     case (Rbnds =:= nil orelse Rbnds =:= []) of
         true -> Acc;
         false ->
             B = al_car(Rbnds),
             Bnm = al_str(xa_mac_bnd_var(B)),
-            Ok = case ((not al_null(xa_sb_has_p(Bnm, Mset))) orelse (xa_o2_bce_count_bnd(Allb, Bnm, 0) > 1)) of
+            Dup = case is_map(Bcnt) of
+                true ->
+                    (begin
+    C = maps:get(Bnm, Bcnt, nil),
+    case (C =:= nil orelse C =:= []) of
+        true -> 0;
+        false -> C
+    end
+end > 1);
+                false -> (xa_o2_bce_count_bnd(Bcnt, Bnm, 0) > 1)
+            end,
+            Ok = case ((not al_null(xa_sb_has_p(Bnm, Mset))) orelse al_truthy(Dup)) of
                 true -> nil;
                 false -> xa_o2_rw_strict_fixnum_p(al_nth(1, B), Osf, Oshad, Otenv, Mset, Ctxinfo)
             end,
             xa_o2_rw_bind_let_sfenv(
                 al_cdr(Rbnds),
-                Allb,
+                Bcnt,
                 Oshad,
                 Otenv,
                 Osf,
@@ -1327,7 +1351,14 @@ xa_o2_simplify_let_with(Hd, Bnds, Rbnds, Renvs, Body, Mset, Globs, Shad, Otenv, 
             end;
         false ->
             Bshad = xa_sym_set_add_list(xa_cap_let_names(Bnds, nil), Shad),
-            xa_o2_simplify_let_loop(Bnds, Bnds, 0, Body, Mset, Globs, Shad, Bshad, Otenv, Osf, Ctxinfo, nil)
+            case ((is_list(Bnds) andalso Bnds =/= []) andalso
+                al_pairp(al_cdr(Bnds)) andalso
+                al_pairp(al_cdr(al_cdr(Bnds))) andalso
+                al_pairp(al_cdr(al_cdr(al_cdr(Bnds)))) andalso
+                al_pairp(al_cdr(al_cdr(al_cdr(al_cdr(Bnds)))))) of
+                true -> xa_o2_simplify_let_fast(Bnds, Body, Mset, Globs, Shad, Bshad, Otenv, Osf, Ctxinfo);
+                false -> xa_o2_simplify_let_loop(Bnds, Bnds, 0, Body, Mset, Globs, Shad, Bshad, Otenv, Osf, Ctxinfo, nil)
+            end
     end.
 
 %% Explicit-stack list driver for `-O2` bottom-up AST simplification and constructor expansion.
@@ -1679,6 +1710,10 @@ xa_o2_rw_cont(Val, Kstk, Mset, Globs, Ctxinfo) ->
                             true -> nil;
                             false -> lists:reverse(Ndone_1)
                         end,
+                        Bcnt = case al_truthy(Isstar) of
+                            true -> nil;
+                            false -> xa_o2_let_bnd_counts(Rbnds, #{})
+                        end,
                         Fshad = case al_truthy(Isstar) of
                             true -> Nshad;
                             false -> xa_sym_set_add_list(xa_cap_let_names(Rbnds, nil), Cshad)
@@ -1689,11 +1724,11 @@ xa_o2_rw_cont(Val, Kstk, Mset, Globs, Ctxinfo) ->
                         end,
                         Fsf = case al_truthy(Isstar) of
                             true -> Nsf;
-                            false -> xa_o2_rw_bind_let_sfenv(Rbnds, Rbnds, Oshad, Otenv, Osf, Mset, Ctxinfo, Osf)
+                            false -> xa_o2_rw_bind_let_sfenv(Rbnds, Bcnt, Oshad, Otenv, Osf, Mset, Ctxinfo, Osf)
                         end,
                         Fcv = case al_truthy(Isstar) of
                             true -> Ncv;
-                            false -> xa_o2_rw_bind_let_cvenv(Rbnds, Rbnds, Oshad, Otenv, Ocv, Mset, Ctxinfo, Ocv)
+                            false -> xa_o2_rw_bind_let_cvenv(Rbnds, Bcnt, Oshad, Otenv, Ocv, Mset, Ctxinfo, Ocv)
                         end,
                         xa_o2_rw_list(
                             Body,

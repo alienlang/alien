@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 145 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 165 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -161,6 +161,13 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
+	return out
+}
 func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 
 // Pushes a sequence onto the FBIP linear-spine verifier stack, passing `tail` only to the final expression.
@@ -5003,6 +5010,992 @@ func xaAirUiv2CollectFixOps(iv []any, i int64, n int64, m any) any {
 			m2 := func() any { if (alEq(xaAirVOpTag(a1), alSym("var")) && alTruthy(xaAirVAttrEqP(at, "k1", "fix"))) { return alPut(m1, xaAirVOpArg1(a1), true) }; return m1 }()
 			return xaAirUiv2CollectFixOps(iv, alWrap((i + 1)), n, m2)
 		}
+	}
+}
+
+// Count occurrences of each bound variable name in parallel `let` binding list `bnds` in O(N).
+// !unique: m: !map, -> !map
+func xaO2LetBndCounts(bnds any, m map[any]any) map[any]any {
+	if (bnds == nil) {
+		return m
+	} else {
+		b0 := alHead(bnds)
+		if ((pairp(b0) == nil) || (pairp(alTail(b0)) == nil) || (symbolp(xaMacBndVar(b0)) == nil)) {
+			return xaO2LetBndCounts(alTail(bnds), m)
+		} else {
+			bnm := alStr(xaMacBndVar(b0))
+			c := alGet(m, bnm)
+			return xaO2LetBndCounts(
+				alTail(bnds),
+				alPut(m, bnm, func() any { if (c == nil) { return 1 }; return alWrap((c + 1)) }()),
+			)
+		}
+	}
+}
+
+// True when `nm` occurs more than once in `bcnt`, or occurs at all when `nm != self`.
+// local
+func xaO2LetOtherInBcntP(bcnt any, self any, nm any) any {
+	c := alGet(bcnt, nm)
+	return alAnd(
+		(!(c == nil)),
+		func() any {
+			return func() any { if alEqual(nm, self) { return (c > 1) }; return true }()
+		},
+	)
+}
+
+// True when no watched variable in `ws` (other than `self`) is bound by the enclosing parallel `let` (`bcnt`).
+// local
+func xaO2LetWatchedCleanP(ws any, self any, bcnt any) any {
+	if (ws == nil) {
+		return true
+	} else if alTruthy(xaO2LetOtherInBcntP(bcnt, self, alHead(ws))) {
+		return nil
+	} else {
+		return xaO2LetWatchedCleanP(alTail(ws), self, bcnt)
+	}
+}
+
+// Build forward list of booleans `spure[k]` (true when every binding RHS strictly after `k` is trap-free pure).
+// local
+func xaO2LetSuffixPure(rbnds any, curPure any, shad any, acc any) any {
+	if (rbnds == nil) {
+		return acc
+	} else {
+		rhs := nth(1, alHead(rbnds))
+		p1 := alAnd(curPure, func() any { return xaO2TrapfreePureP(rhs, shad) })
+		return xaO2LetSuffixPure(alTail(rbnds), p1, shad, alCons(curPure, acc))
+	}
+}
+
+// Single-pass O(N) collector building `(avail . cpenv)` for parallel `let` top-down body copy-prop and CSE.
+// local
+func xaO2LetTdScan(bnds any, sffi any, cex any, bcnt any, avail any, cpenv any, mset any, globs any, shad any, otenv any, ctxinfo any) any {
+	if (bnds == nil) {
+		return alCons(avail, cpenv)
+	} else {
+		b := alHead(bnds)
+		bnm := alStr(xaMacBndVar(b))
+		rhs := nth(1, b)
+		keep := alOr(pairp(alHead(b)), func() any { return xaO2LetOtherInBcntP(bcnt, bnm, bnm) })
+		rnm := func() any { if alTruthy(keep) { return nil }; return xaO2CopyPropSymName(rhs) }()
+		cpOk := alAnd(
+			(keep == nil),
+			func() any {
+				return alAnd(
+					(xaO2UniqSymP(rhs, ctxinfo) == nil),
+					func() any {
+						return alAnd(
+							(xaSbHasP(bnm, mset) == nil),
+							func() any {
+								return alAnd(
+									xaO2CopyPropRhsP(rhs, bnm, mset, globs, xaSbHasP("t", shad), shad),
+									func() any {
+										return ((rnm == nil) || (!(alTruthy(xaO2LetOtherInBcntP(bcnt, bnm, rnm)))))
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		cpenv1 := func() any { if alTruthy(cpOk) { return alPut(cpenv, bnm, []any{rhs, 0, rnm, 0}) }; return cpenv }()
+		ck := func() any { if (alTruthy(keep) || alTruthy(cpOk) || (alLen(cex) == 0)) { return nil }; return xaO2CseFlatKey(rhs) }()
+		watched := func() any {
+			if ((ck == nil) ||
+				(!(alHas(cex, ck))) ||
+				alHas(avail, ck) ||
+				alEqual(bnm, "nil") ||
+				alEqual(bnm, "t") ||
+				(!(xaSbHasP(bnm, mset) == nil)) ||
+				(!(xaSbGet(stringDowncase(bnm), globs) == nil))) {
+				return nil
+			} else {
+				opname := alStr(alHead(rhs))
+				args := alTail(rhs)
+				argc := xaListLen(args)
+				if (alEqual(opname, bnm) ||
+					(xaO2CseOpOkP(opname, args, argc, shad, otenv, mset, ctxinfo) == nil) ||
+					((!(ctxinfo == nil)) &&
+						(!(xaSbGetVal(opname, nth(1, ctxinfo)) == nil)) &&
+						((sffi == nil) || alTruthy(alHead(sffi))))) {
+					return nil
+				} else {
+					ai := xaO2CseArgsInfo(args, bnm, otenv, shad, mset, globs, []any{bnm, opname})
+					if ((!(ai == nil)) && alTruthy(xaO2LetWatchedCleanP(alTail(ai), bnm, bcnt))) {
+						return alTail(ai)
+					} else {
+						return nil
+					}
+				}
+			}
+		}()
+		return xaO2LetTdScan(
+			alTail(bnds),
+			func() any { if (sffi == nil) { return nil }; return alTail(sffi) }(),
+			cex,
+			bcnt,
+			func() any { if (watched == nil) { return avail }; return alPut(avail, ck, []any{bnm, rhs, xaO2CseTdSnap(watched, map[any]any{}, nil)}) }(),
+			cpenv1,
+			mset,
+			globs,
+			shad,
+			otenv,
+			ctxinfo,
+		)
+	}
+}
+
+// Explicit-stack symbol collector building an O(1)-lookup `!map` of all existing symbols in scope for batch SRA.
+// local
+func xaO2SraUsedMapLoop(stk any, acc any) any {
+	if (stk == nil) {
+		return acc
+	} else {
+		x := alHead(stk)
+		rem := alTail(stk)
+		if symbolp(x) {
+			return xaO2SraUsedMapLoop(rem, alPut(acc, alStr(x), true))
+		} else if pairp(x) {
+			return xaO2SraUsedMapLoop(alCons(alHead(x), alCons(alTail(x), rem)), acc)
+		} else {
+			return xaO2SraUsedMapLoop(rem, acc)
+		}
+	}
+}
+
+// Allocates a fresh `__sra_<ctr>` temporary symbol disjoint from `used` (`!map`), `eshad`, `funs`, and `globs`.
+// local
+func xaO2SraFreshSymM(ctr int64, used any, eshad any, funs any, globs any) any {
+	nm := alCat("__sra_", alStr(ctr))
+	if (alHas(used, nm) ||
+		(!(xaSbHasP(nm, eshad) == nil)) ||
+		(!(xaSbGet(nm, funs) == nil)) ||
+		(!(xaSbGet(nm, globs) == nil)) ||
+		(!(xaSbGet(stringDowncase(nm), globs) == nil))) {
+		return xaO2SraFreshSymM(alWrap((ctr + 1)), used, eshad, funs, globs)
+	} else {
+		return alCons(alSym(nm), alCons(alWrap((ctr + 1)), alPut(used, nm, true)))
+	}
+}
+
+// Allocates one `__sra_<n>` binding per element in `elems`, threading `(ctr, used)` monotonically in O(1) amortized.
+// local
+func xaO2SraMkSymsM(elems any, ctr int64, used any, eshad any, funs any, globs any, symsAcc any, revBnds any) any {
+	if (elems == nil) {
+		return []any{reverse(symsAcc), revBnds, ctr, used}
+	} else {
+		fr := xaO2SraFreshSymM(ctr, used, eshad, funs, globs)
+		s := alHead(fr)
+		nctr := alHead(alTail(fr))
+		nused := alTail(alTail(fr))
+		return xaO2SraMkSymsM(
+			alTail(elems),
+			nctr,
+			nused,
+			eshad,
+			funs,
+			globs,
+			alCons(s, symsAcc),
+			alCons([]any{s, alHead(elems)}, revBnds),
+		)
+	}
+}
+
+// Single-pass O(|body|) non-escape validator for all parallel-`let` SRA candidates in `cands` (`vname -> spec`).
+// local
+func xaO2SraBatchCheck(stk any, cands any) any {
+	if ((stk == nil) || (alLen(cands) == 0)) {
+		return cands
+	} else {
+		it := alHead(stk)
+		rem := alTail(stk)
+		expr := nth(0, it)
+		imm := nth(1, it)
+		op := nth(2, it)
+		inLam := nth(3, it)
+		if symbolp(expr) {
+			nm := alStr(expr)
+			return xaO2SraBatchCheck(
+				rem,
+				func() any { if (alHas(cands, nm) && (xaSbHasP(nm, imm) == nil)) { return alDel(cands, nm) }; return cands }(),
+			)
+		} else if (pairp(expr) == nil) {
+			return xaO2SraBatchCheck(rem, cands)
+		} else {
+			hd := alHead(expr)
+			args := alTail(expr)
+			if (symbolp(hd) == nil) {
+				return xaO2SraBatchCheck(xaO2TfPushXs(expr, imm, op, inLam, rem), cands)
+			} else {
+				hn := alStr(hd)
+				if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
+					return xaO2SraBatchCheck(rem, cands)
+				} else if (alHas(cands, hn) && (xaSbHasP(hn, imm) == nil)) {
+					return xaO2SraBatchCheck(xaO2TfPushXs(args, imm, op, inLam, rem), alDel(cands, hn))
+				} else if alEqual(hn, "lambda") {
+					if ((pairp(args) == nil) || (xaO2ScAllSymsP(alHead(args)) == nil)) {
+						return map[any]any{}
+					} else {
+						nimm := xaSymSetAddList(alHead(args), imm)
+						nop := xaSymSetAddList(alHead(args), op)
+						return xaO2SraBatchCheck(xaO2TfPushXs(alTail(args), nimm, nop, true, rem), cands)
+					}
+				} else if alEqual(hn, "let") {
+					if ((pairp(args) == nil) ||
+						(pairp(alTail(args)) == nil) ||
+						(xaO2ScLetBndsOkP(alHead(args)) == nil)) {
+						return map[any]any{}
+					} else {
+						bnds := alHead(args)
+						bnames := xaCapLetNames(bnds, nil)
+						nimm := xaSymSetAddList(bnames, imm)
+						nop := xaSymSetAddList(bnames, op)
+						s1 := xaO2TfPushXs(alTail(args), nimm, nop, inLam, rem)
+						return xaO2SraBatchCheck(xaO2TfPushXs(xaO2CollectRhss(bnds, nil), imm, op, inLam, s1), cands)
+					}
+				} else if alEqual(hn, "let*") {
+					if ((pairp(args) == nil) || (pairp(alTail(args)) == nil)) {
+						return map[any]any{}
+					} else {
+						lr := xaO2SraLetstarChk(alHead(args), alTail(args), imm, op, inLam, rem)
+						if (lr == nil) {
+							return map[any]any{}
+						} else {
+							return xaO2SraBatchCheck(alTail(lr), cands)
+						}
+					}
+				} else if alEqual(hn, "mv-let") {
+					if ((pairp(args) == nil) ||
+						(pairp(alTail(args)) == nil) ||
+						(pairp(alTail(alTail(args))) == nil) ||
+						(xaO2ScAllSymsP(alHead(args)) == nil)) {
+						return map[any]any{}
+					} else {
+						nimm := xaSymSetAddList(alHead(args), imm)
+						nop := xaSymSetAddList(alHead(args), op)
+						s1 := xaO2TfPushXs(alTail(alTail(args)), nimm, nop, inLam, rem)
+						return xaO2SraBatchCheck(alCons([]any{nth(1, args), imm, op, inLam}, s1), cands)
+					}
+				} else if alEqual(hn, "cond") {
+					return xaO2SraBatchCheck(xaO2SraPushCondChk(args, imm, op, inLam, rem), cands)
+				} else if alEqual(hn, "case") {
+					if ((pairp(args) == nil) || (pairp(alTail(args)) == nil)) {
+						return map[any]any{}
+					} else {
+						return xaO2SraBatchCheck(
+							alCons([]any{alHead(args), imm, op, inLam}, xaO2SraPushCaseChk(alTail(args), imm, op, inLam, rem)),
+							cands,
+						)
+					}
+				} else if alEqual(hn, "__xa_setq") {
+					if ((pairp(args) == nil) || (symbolp(alHead(args)) == nil) || (pairp(alTail(args)) == nil)) {
+						return map[any]any{}
+					} else {
+						sn := alStr(alHead(args))
+						c1 := func() any { if (alHas(cands, sn) && (xaSbHasP(sn, imm) == nil)) { return alDel(cands, sn) }; return cands }()
+						return xaO2SraBatchCheck(xaO2TfPushXs(alTail(args), imm, op, inLam, rem), c1)
+					}
+				} else {
+					argc := xaListLen(args)
+					a0 := func() any { if pairp(args) { return alHead(args) }; return nil }()
+					a0n := func() any { if symbolp(a0) { return alStr(a0) }; return nil }()
+					sp := func() any { if ((!(a0n == nil)) && (inLam == nil) && (xaSbHasP(a0n, imm) == nil)) { return alGet(cands, a0n) }; return nil }()
+					if ((!(sp == nil)) && alEqual(hn, "if") && ((argc == 2) || (argc == 3))) {
+						return xaO2SraBatchCheck(xaO2TfPushXs(alTail(args), imm, op, inLam, rem), cands)
+					} else if ((!(sp == nil)) &&
+						(xaO2ShadowedP(hn, op) == nil) &&
+						alTruthy(xaO2SraValidReadP(nth(0, sp), nth(1, sp), nth(2, sp), nth(2, sp), hn, args, argc))) {
+						return xaO2SraBatchCheck(rem, cands)
+					} else {
+						return xaO2SraBatchCheck(xaO2TfPushXs(args, imm, op, inLam, rem), cands)
+					}
+				}
+			}
+		}
+	}
+}
+
+// Explicit-stack list driver for single-pass batch SRA rewriting across `sra-env` (`vname -> (kind minidx nlen syms)`).
+// local
+func xaO2SraBatchRwList(xs any, imm any, op any, kstk any, sraEnv any) any {
+	if (xs == nil) {
+		return xaO2SraBatchRwCont(nil, kstk, sraEnv)
+	} else {
+		return xaO2SraBatchRwEval(
+			alHead(xs),
+			imm,
+			op,
+			alCons([]any{0, nil, alTail(xs), imm, op}, kstk),
+			sraEnv,
+		)
+	}
+}
+
+// Explicit-stack batch SRA rewriter processing `case` clause bodies.
+// local
+func xaO2SraBatchRwClauses(cls any, imm any, op any, kstk any, sraEnv any) any {
+	if (cls == nil) {
+		return xaO2SraBatchRwCont(nil, kstk, sraEnv)
+	} else {
+		cl0 := alHead(cls)
+		return xaO2SraBatchRwList(
+			alTail(cl0),
+			imm,
+			op,
+			alCons([]any{4, nil, alTail(cls), alHead(cl0), imm, op}, kstk),
+			sraEnv,
+		)
+	}
+}
+
+// Explicit-stack batch SRA rewriter threading shadow sets across `let*` bindings and body.
+// local
+func xaO2SraBatchRwLetstar(bnds any, body any, imm any, op any, kstk any, sraEnv any) any {
+	if (bnds == nil) {
+		return xaO2SraBatchRwList(body, imm, op, alCons([]any{1, []any{alSym("let*"), nil}}, kstk), sraEnv)
+	} else {
+		b0 := alHead(bnds)
+		return xaO2SraBatchRwEval(
+			nth(1, b0),
+			imm,
+			op,
+			alCons([]any{2, alSym("let*"), nil, alTail(bnds), body, alHead(b0), imm, op, true}, kstk),
+			sraEnv,
+		)
+	}
+}
+
+// Single-pass O(|body|) batch SRA AST rewriter replacing field reads and `(if v ...)` tests for all `sra-env` vars.
+// local
+func xaO2SraBatchRwEval(expr any, imm any, op any, kstk any, sraEnv any) any {
+	if (pairp(expr) == nil) {
+		return xaO2SraBatchRwCont(expr, kstk, sraEnv)
+	} else {
+		hd := alHead(expr)
+		args := alTail(expr)
+		if (symbolp(hd) == nil) {
+			return xaO2SraBatchRwList(expr, imm, op, kstk, sraEnv)
+		} else {
+			hn := alStr(hd)
+			if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
+				return xaO2SraBatchRwCont(expr, kstk, sraEnv)
+			} else {
+				argc := xaListLen(args)
+				a0 := func() any { if pairp(args) { return alHead(args) }; return nil }()
+				a0n := func() any { if symbolp(a0) { return alStr(a0) }; return nil }()
+				ent := func() any { if ((!(a0n == nil)) && (xaSbHasP(a0n, imm) == nil)) { return alGet(sraEnv, a0n) }; return nil }()
+				if ((!(ent == nil)) &&
+					(xaO2ShadowedP(hn, op) == nil) &&
+					alTruthy(xaO2SraValidReadP(nth(0, ent), nth(1, ent), nth(2, ent), nth(2, ent), hn, args, argc))) {
+					return xaO2SraBatchRwCont(
+						xaO2SraReplVal(hn, args, nth(0, ent), nth(2, ent), nth(3, ent)),
+						kstk,
+						sraEnv,
+					)
+				} else if ((!(ent == nil)) && alEqual(hn, "if") && ((argc == 2) || (argc == 3))) {
+					return xaO2SraBatchRwList(
+						alTail(args),
+						imm,
+						op,
+						alCons([]any{1, []any{alSym("if"), []any{alSym("quote"), true}}}, kstk),
+						sraEnv,
+					)
+				} else if alEqual(hn, "let") {
+					bnds := alHead(args)
+					if (bnds == nil) {
+						return xaO2SraBatchRwList(alTail(args), imm, op, alCons([]any{1, []any{hd, nil}}, kstk), sraEnv)
+					} else {
+						b0 := alHead(bnds)
+						return xaO2SraBatchRwEval(
+							nth(1, b0),
+							imm,
+							op,
+							alCons([]any{2, hd, nil, alTail(bnds), alTail(args), alHead(b0), imm, op, nil}, kstk),
+							sraEnv,
+						)
+					}
+				} else if alEqual(hn, "let*") {
+					return xaO2SraBatchRwLetstar(alHead(args), alTail(args), imm, op, kstk, sraEnv)
+				} else if alEqual(hn, "cond") {
+					if (args == nil) {
+						return xaO2SraBatchRwCont([]any{hd}, kstk, sraEnv)
+					} else {
+						return xaO2SraBatchRwList(
+							alHead(args),
+							imm,
+							op,
+							alCons([]any{3, nil, alTail(args), imm, op}, alCons([]any{1, []any{hd}}, kstk)),
+							sraEnv,
+						)
+					}
+				} else if alEqual(hn, "case") {
+					return xaO2SraBatchRwEval(
+						alHead(args),
+						imm,
+						op,
+						alCons([]any{5, hd, alTail(args), imm, op}, kstk),
+						sraEnv,
+					)
+				} else if alEqual(hn, "mv-let") {
+					vars := alHead(args)
+					nimm := xaSymSetAddList(vars, imm)
+					nop := xaSymSetAddList(vars, op)
+					return xaO2SraBatchRwEval(
+						nth(1, args),
+						imm,
+						op,
+						alCons([]any{8, vars, alTail(alTail(args)), nimm, nop}, kstk),
+						sraEnv,
+					)
+				} else if alEqual(hn, "lambda") {
+					nimm := xaSymSetAddList(alHead(args), imm)
+					nop := xaSymSetAddList(alHead(args), op)
+					return xaO2SraBatchRwList(
+						alTail(args),
+						nimm,
+						nop,
+						alCons([]any{1, []any{hd, alHead(args)}}, kstk),
+						sraEnv,
+					)
+				} else if alEqual(hn, "__xa_setq") {
+					return xaO2SraBatchRwList(
+						alTail(args),
+						imm,
+						op,
+						alCons([]any{1, []any{hd, alHead(args)}}, kstk),
+						sraEnv,
+					)
+				} else {
+					return xaO2SraBatchRwList(args, imm, op, alCons([]any{1, []any{hd}}, kstk), sraEnv)
+				}
+			}
+		}
+	}
+}
+
+// Continuation handler for `xa-o2-sra-batch-rw-eval` rebuilding rewritten forms after batch scalar replacement.
+// local
+func xaO2SraBatchRwCont(val any, kstk any, sraEnv any) any {
+	if (kstk == nil) {
+		return val
+	} else {
+		fr := alHead(kstk)
+		rem := alTail(kstk)
+		fk := alHead(fr)
+		if (fk == 0) {
+			ndone := alCons(val, nth(1, fr))
+			todo := nth(2, fr)
+			if (todo == nil) {
+				return xaO2SraBatchRwCont(reverse(ndone), rem, sraEnv)
+			} else {
+				return xaO2SraBatchRwEval(
+					alHead(todo),
+					nth(3, fr),
+					nth(4, fr),
+					alCons([]any{0, ndone, alTail(todo), nth(3, fr), nth(4, fr)}, rem),
+					sraEnv,
+				)
+			}
+		} else if (fk == 1) {
+			return xaO2SraBatchRwCont(xaAppendFast(nth(1, fr), val), rem, sraEnv)
+		} else if (fk == 2) {
+			hd := nth(1, fr)
+			vsym := nth(5, fr)
+			ndone := alCons([]any{vsym, val}, nth(2, fr))
+			btodo := nth(3, fr)
+			body := nth(4, fr)
+			cimm := nth(6, fr)
+			cop := nth(7, fr)
+			isstar := nth(8, fr)
+			bnm := alStr(xaMacBndVar([]any{vsym, nil}))
+			nimm := func() any { if alTruthy(isstar) { return xaAvlPut(bnm, true, cimm) }; return cimm }()
+			nop := func() any { if alTruthy(isstar) { return xaAvlPut(bnm, true, cop) }; return cop }()
+			if (btodo == nil) {
+				rbnds := reverse(ndone)
+				bnames := xaCapLetNames(rbnds, nil)
+				fimm := func() any { if alTruthy(isstar) { return nimm }; return xaSymSetAddList(bnames, cimm) }()
+				fop := func() any { if alTruthy(isstar) { return nop }; return xaSymSetAddList(bnames, cop) }()
+				return xaO2SraBatchRwList(body, fimm, fop, alCons([]any{1, []any{hd, rbnds}}, rem), sraEnv)
+			} else {
+				bn := alHead(btodo)
+				return xaO2SraBatchRwEval(
+					nth(1, bn),
+					nimm,
+					nop,
+					alCons([]any{2, hd, ndone, alTail(btodo), body, alHead(bn), nimm, nop, isstar}, rem),
+					sraEnv,
+				)
+			}
+		} else if (fk == 3) {
+			ndone := alCons(val, nth(1, fr))
+			todo := nth(2, fr)
+			if (todo == nil) {
+				return xaO2SraBatchRwCont(reverse(ndone), rem, sraEnv)
+			} else {
+				return xaO2SraBatchRwList(
+					alHead(todo),
+					nth(3, fr),
+					nth(4, fr),
+					alCons([]any{3, ndone, alTail(todo), nth(3, fr), nth(4, fr)}, rem),
+					sraEnv,
+				)
+			}
+		} else if (fk == 4) {
+			ndone := alCons(alCons(nth(3, fr), val), nth(1, fr))
+			todo := nth(2, fr)
+			if (todo == nil) {
+				return xaO2SraBatchRwCont(reverse(ndone), rem, sraEnv)
+			} else {
+				nxt := alHead(todo)
+				return xaO2SraBatchRwList(
+					alTail(nxt),
+					nth(4, fr),
+					nth(5, fr),
+					alCons([]any{4, ndone, alTail(todo), alHead(nxt), nth(4, fr), nth(5, fr)}, rem),
+					sraEnv,
+				)
+			}
+		} else if (fk == 5) {
+			return xaO2SraBatchRwClauses(
+				nth(2, fr),
+				nth(3, fr),
+				nth(4, fr),
+				alCons([]any{1, []any{nth(1, fr), val}}, rem),
+				sraEnv,
+			)
+		} else {
+			return xaO2SraBatchRwList(
+				nth(2, fr),
+				nth(3, fr),
+				nth(4, fr),
+				alCons([]any{1, []any{alSym("mv-let"), nth(1, fr), val}}, rem),
+				sraEnv,
+			)
+		}
+	}
+}
+
+// Single-pass O(N) pre-filter: drops unused trap-free pure/copy-prop bindings BEFORE SRA and collects SRA candidates.
+// local
+func xaO2LetFilterCands(bnds any, bcnt any, fvs any, mset any, globs any, shad any, otenv any, osf any, ctxinfo any, kept any, liveCands any, deadSra any) any {
+	if (bnds == nil) {
+		return []any{reverse(kept), liveCands, deadSra}
+	} else {
+		b := alHead(bnds)
+		vname := alStr(xaMacBndVar(b))
+		rhs := nth(1, b)
+		keep := alOr(pairp(alHead(b)), func() any { return xaO2LetOtherInBcntP(bcnt, vname, vname) })
+		usedP := alHas(fvs, vname)
+		mutP := (!(xaSbHasP(vname, mset) == nil))
+		rnm := func() any { if (alTruthy(keep) || alTruthy(usedP) || alTruthy(mutP)) { return nil }; return xaO2CopyPropSymName(rhs) }()
+		deadPure := alAnd(
+			(keep == nil),
+			func() any {
+				return alAnd(
+					(!alTruthy(usedP)),
+					func() any {
+						return alAnd(
+							(!alTruthy(mutP)),
+							func() any {
+								return alOr(
+									alAnd(
+										(xaO2UniqSymP(rhs, ctxinfo) == nil),
+										func() any {
+											return alAnd(
+												xaO2CopyPropRhsP(rhs, vname, mset, globs, xaSbHasP("t", shad), shad),
+												func() any {
+													return ((rnm == nil) || (!(alTruthy(xaO2LetOtherInBcntP(bcnt, vname, rnm)))))
+												},
+											)
+										},
+									),
+									func() any {
+										return xaO2TfPureInP(rhs, shad, otenv, osf, mset, ctxinfo)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		if alTruthy(deadPure) {
+			return xaO2LetFilterCands(
+				alTail(bnds),
+				bcnt,
+				fvs,
+				mset,
+				globs,
+				shad,
+				otenv,
+				osf,
+				ctxinfo,
+				kept,
+				liveCands,
+				deadSra,
+			)
+		} else {
+			sp := func() any { if (alTruthy(keep) || alTruthy(mutP)) { return nil }; return xaO2SraRhsSpec(rhs, shad, otenv, mset, ctxinfo) }()
+			if (sp == nil) {
+				return xaO2LetFilterCands(
+					alTail(bnds),
+					bcnt,
+					fvs,
+					mset,
+					globs,
+					shad,
+					otenv,
+					osf,
+					ctxinfo,
+					alCons(b, kept),
+					liveCands,
+					deadSra,
+				)
+			} else if alTruthy(usedP) {
+				return xaO2LetFilterCands(
+					alTail(bnds),
+					bcnt,
+					fvs,
+					mset,
+					globs,
+					shad,
+					otenv,
+					osf,
+					ctxinfo,
+					alCons(b, kept),
+					alPut(liveCands, vname, sp),
+					deadSra,
+				)
+			} else {
+				return xaO2LetFilterCands(
+					alTail(bnds),
+					bcnt,
+					fvs,
+					mset,
+					globs,
+					shad,
+					otenv,
+					osf,
+					ctxinfo,
+					alCons(b, kept),
+					liveCands,
+					alPut(deadSra, vname, sp),
+				)
+			}
+		}
+	}
+}
+
+// Single-pass O(N) binder expansion replacing approved SRA candidates with monotonically fresh `__sra_*` bindings.
+// local
+func xaO2LetExpandSra(bnds any, okLive any, deadSra any, ctr int64, used any, bshad any, funs any, globs any, sraEnv any, kept any) any {
+	if (bnds == nil) {
+		return alCons(reverse(kept), sraEnv)
+	} else {
+		b := alHead(bnds)
+		vname := alStr(xaMacBndVar(b))
+		lsp := alGet(okLive, vname)
+		dsp := func() any { if (lsp == nil) { return alGet(deadSra, vname) }; return nil }()
+		sp := func() any { if (!(lsp == nil)) { return lsp }; return dsp }()
+		if (sp == nil) {
+			return xaO2LetExpandSra(
+				alTail(bnds),
+				okLive,
+				deadSra,
+				ctr,
+				used,
+				bshad,
+				funs,
+				globs,
+				sraEnv,
+				alCons(b, kept),
+			)
+		} else {
+			mk := xaO2SraMkSymsM(nth(3, sp), ctr, used, bshad, funs, globs, nil, nil)
+			syms := nth(0, mk)
+			revBnds := nth(1, mk)
+			nctr := nth(2, mk)
+			nused := nth(3, mk)
+			env1 := func() any { if (lsp == nil) { return sraEnv }; return alPut(sraEnv, vname, []any{nth(0, sp), nth(1, sp), nth(2, sp), syms}) }()
+			return xaO2LetExpandSra(
+				alTail(bnds),
+				okLive,
+				deadSra,
+				nctr,
+				nused,
+				bshad,
+				funs,
+				globs,
+				env1,
+				xaAppendFast(revBnds, kept),
+			)
+		}
+	}
+}
+
+// O(N + |body|) pre-DCE + batched parallel-`let` SRA driver reusing one occupied-name `!map` and monotonic counter.
+// local
+func xaO2LetPreDceSra(bnds any, bcnt any, fvs any, mset any, globs any, shad any, bshad any, otenv any, osf any, ctxinfo any, body any) any {
+	fl := xaO2LetFilterCands(
+		bnds,
+		bcnt,
+		fvs,
+		mset,
+		globs,
+		shad,
+		otenv,
+		osf,
+		ctxinfo,
+		nil,
+		map[any]any{},
+		map[any]any{},
+	)
+	kbnds := nth(0, fl)
+	liveCands := nth(1, fl)
+	deadSra := nth(2, fl)
+	if ((alLen(liveCands) == 0) && (alLen(deadSra) == 0)) {
+		return []any{kbnds, body, nil}
+	} else {
+		okLive := func() any { if (alLen(liveCands) == 0) { return map[any]any{} }; return xaO2SraBatchCheck(xaO2TfPushXs(body, nil, bshad, nil, nil), liveCands) }()
+		if ((alLen(okLive) == 0) && (alLen(deadSra) == 0)) {
+			return []any{kbnds, body, nil}
+		} else {
+			used := xaO2SraUsedMapLoop([]any{body, bnds}, map[any]any{})
+			funs := func() any { if (ctxinfo == nil) { return nil }; return nth(1, ctxinfo) }()
+			ex := xaO2LetExpandSra(kbnds, okLive, deadSra, 0, used, bshad, funs, globs, map[any]any{}, nil)
+			nbnds := alHead(ex)
+			sraEnv := alTail(ex)
+			nbody := func() any { if (alLen(sraEnv) == 0) { return body }; return xaO2SraBatchRwList(body, nil, bshad, nil, sraEnv) }()
+			return []any{nbnds, nbody, true}
+		}
+	}
+}
+
+// O(N) binding-level simplification loop for large parallel `let` blocks using pre-DCE, incremental `fvs`/`cex`/`bcnt`/`spure`,
+// and a constant budget `fb-rem` on per-binding body-scanning fallbacks (slice-sinking, fallback copy-prop, fallback CSE).
+// local
+func xaO2SimplifyLetFastLoop(bnds any, allb any, idx int64, spure any, body any, bcnt any, fvs any, cex any, fbRem int64, mset any, globs any, shad any, bshad any, otenv any, osf any, ctxinfo any, kept any) any {
+	if (bnds == nil) {
+		rk := reverse(kept)
+		if (rk == nil) {
+			return xaMacMkProgn(body)
+		} else {
+			return alCons(alSym("let"), alCons(rk, body))
+		}
+	} else {
+		b := alHead(bnds)
+		vname := alStr(xaMacBndVar(b))
+		rhs := nth(1, b)
+		keep := alOr(pairp(alHead(b)), func() any { return xaO2LetOtherInBcntP(bcnt, vname, vname) })
+		usedP := alHas(fvs, vname)
+		rnm := func() any { if alTruthy(keep) { return nil }; return xaO2CopyPropSymName(rhs) }()
+		cpOk := alAnd(
+			(keep == nil),
+			func() any {
+				return alAnd(
+					(xaO2UniqSymP(rhs, ctxinfo) == nil),
+					func() any {
+						return alAnd(
+							(xaSbHasP(vname, mset) == nil),
+							func() any {
+								return alAnd(
+									xaO2CopyPropRhsP(rhs, vname, mset, globs, xaSbHasP("t", shad), shad),
+									func() any {
+										return ((rnm == nil) || (!(alTruthy(xaO2LetOtherInBcntP(bcnt, vname, rnm)))))
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		if (alTruthy(cpOk) && (!alTruthy(usedP))) {
+			return xaO2SimplifyLetFastLoop(
+				alTail(bnds),
+				allb,
+				alWrap((idx + 1)),
+				alTail(spure),
+				body,
+				bcnt,
+				fvs,
+				cex,
+				fbRem,
+				mset,
+				globs,
+				shad,
+				bshad,
+				otenv,
+				osf,
+				ctxinfo,
+				kept,
+			)
+		} else if ((keep == nil) &&
+			(!alTruthy(usedP)) &&
+			(xaSbHasP(vname, mset) == nil) &&
+			alTruthy(xaO2TfPureInP(rhs, shad, otenv, osf, mset, ctxinfo))) {
+			return xaO2SimplifyLetFastLoop(
+				alTail(bnds),
+				allb,
+				alWrap((idx + 1)),
+				alTail(spure),
+				body,
+				bcnt,
+				fvs,
+				cex,
+				fbRem,
+				mset,
+				globs,
+				shad,
+				bshad,
+				otenv,
+				osf,
+				ctxinfo,
+				kept,
+			)
+		} else {
+			sl := func() any { if ((fbRem > 0) && (keep == nil) && alTruthy(alHead(spure))) { return xaO2SliceCallP(rhs) }; return nil }()
+			trySl := ((!(sl == nil)) &&
+				(!(alTruthy(xaO2LetOtherInBcntP(bcnt, vname, xaO2ImmName(nth(0, sl)))))) &&
+				(!(alTruthy(xaO2LetOtherInBcntP(bcnt, vname, xaO2ImmName(nth(1, sl)))))) &&
+				(!(alTruthy(xaO2LetOtherInBcntP(bcnt, vname, xaO2ImmName(nth(2, sl)))))))
+			rw := func() any { if alTruthy(trySl) { return xaO2TrySinkSlice(vname, rhs, body, mset, globs, shad, bshad) }; return nil }()
+			fb1 := func() any { if alTruthy(trySl) { return alWrap((fbRem - 1)) }; return fbRem }()
+			tryCp := alAnd(
+				(rw == nil),
+				func() any {
+					return alAnd((fb1 > 0), func() any { return alAnd(cpOk, func() any { return usedP }) })
+				},
+			)
+			cp := func() any { if alTruthy(tryCp) { return xaO2TryCopyPropLet(vname, rhs, allb, idx, body, mset, globs, xaSbHasP("t", shad), shad) }; return nil }()
+			fb2 := func() any { if alTruthy(tryCp) { return alWrap((fb1 - 1)) }; return fb1 }()
+			ck := func() any { if ((!(rw == nil)) || (!(cp == nil)) || alTruthy(cpOk) || alTruthy(keep) || (fb2 <= 0)) { return nil }; return xaO2CseFlatKey(rhs) }()
+			tryCse := ((!(ck == nil)) && alHas(cex, ck))
+			cse := func() any { if alTruthy(tryCse) { return xaO2TryCseIn(vname, rhs, body, allb, idx, nil, shad, otenv, mset, globs, ctxinfo) }; return nil }()
+			fb3 := func() any { if alTruthy(tryCse) { return alWrap((fb2 - 1)) }; return fb2 }()
+			if ((!(rw == nil)) || (!(cp == nil)) || (!(cse == nil))) {
+				nb := func() any {
+					if (!(rw == nil)) {
+						return rw
+					} else if (!(cp == nil)) {
+						return alTail(cp)
+					} else {
+						return cse
+					}
+				}()
+				nk := func() any { if (!(cse == nil)) { return alCons(b, kept) }; return kept }()
+				return xaO2SimplifyLetFastLoop(
+					alTail(bnds),
+					allb,
+					alWrap((idx + 1)),
+					alTail(spure),
+					nb,
+					bcnt,
+					xaO2FvAdd(xaPushExprsWith(nil, nil, nb), map[any]any{}),
+					xaO2CexScan(nb, map[any]any{}, map[any]any{}, nil),
+					fb3,
+					mset,
+					globs,
+					shad,
+					bshad,
+					otenv,
+					osf,
+					ctxinfo,
+					nk,
+				)
+			} else {
+				return xaO2SimplifyLetFastLoop(
+					alTail(bnds),
+					allb,
+					alWrap((idx + 1)),
+					alTail(spure),
+					body,
+					bcnt,
+					fvs,
+					cex,
+					fb3,
+					mset,
+					globs,
+					shad,
+					bshad,
+					otenv,
+					osf,
+					ctxinfo,
+					alCons(b, kept),
+				)
+			}
+		}
+	}
+}
+
+// Single-pass O(N + |body|) top-down parallel-`let` copy-prop/CSE step returning `(body' fvs' cex' bcnt rbnds)`.
+// local
+func xaO2LetTdPass(bnds any, body any, mset any, globs any, shad any, otenv any, ctxinfo any) any {
+	bcnt := xaO2LetBndCounts(bnds, map[any]any{})
+	rbnds := reverse(bnds)
+	cex0 := xaO2CexScan(body, map[any]any{}, map[any]any{}, nil)
+	funs := func() any { if (ctxinfo == nil) { return nil }; return nth(1, ctxinfo) }()
+	sffi := func() any { if ((alLen(cex0) > 0) && (!(funs == nil))) { return xaO2LetstarSuffixFfi(rbnds, xaO2CseScopeHasFfiP(body, funs, ctxinfo), funs, ctxinfo, nil) }; return nil }()
+	td := xaO2LetTdScan(
+		bnds,
+		sffi,
+		cex0,
+		bcnt,
+		map[any]any{},
+		map[any]any{},
+		mset,
+		globs,
+		shad,
+		otenv,
+		ctxinfo,
+	)
+	avail := alHead(td)
+	cpenv := alTail(td)
+	body1 := func() any { if ((alLen(avail) == 0) && (alLen(cpenv) == 0)) { return body }; return xaO2CseTdList(body, avail, cpenv, map[any]any{}, nil) }()
+	fvs1 := xaO2FvAdd(xaPushExprsWith(nil, nil, body1), map[any]any{})
+	cex1 := func() any { if alEq(body1, body) { return cex0 }; return xaO2CexScan(body1, map[any]any{}, map[any]any{}, nil) }()
+	return []any{body1, fvs1, cex1, bcnt, rbnds}
+}
+
+// Fast O(N) `-O2` optimizer for large parallel `let` blocks (`>= 5` bindings): runs single-pass top-down copy-prop/CSE,
+// pre-DCE + batched O(N + |body|) SRA with one shared occupied-name set, post-SRA top-down copy-prop, and bounded fallback.
+func xaO2SimplifyLetFast(bnds any, body any, mset any, globs any, shad any, bshad any, otenv any, osf any, ctxinfo any) any {
+	p1 := xaO2LetTdPass(bnds, body, mset, globs, shad, otenv, ctxinfo)
+	body1 := nth(0, p1)
+	fvs1 := nth(1, p1)
+	cex1 := nth(2, p1)
+	bcnt1 := nth(3, p1)
+	sr := xaO2LetPreDceSra(bnds, bcnt1, fvs1, mset, globs, shad, bshad, otenv, osf, ctxinfo, body1)
+	bnds2 := nth(0, sr)
+	body2 := nth(1, sr)
+	sraFired := nth(2, sr)
+	if (bnds2 == nil) {
+		return xaMacMkProgn(body2)
+	} else {
+		p2 := func() any { if alTruthy(sraFired) { return xaO2LetTdPass(bnds2, body2, mset, globs, shad, otenv, ctxinfo) }; return []any{body2, fvs1, cex1, bcnt1, reverse(bnds2)} }()
+		spure := xaO2LetSuffixPure(nth(4, p2), true, shad, nil)
+		return xaO2SimplifyLetFastLoop(
+			bnds2,
+			bnds2,
+			0,
+			spure,
+			nth(0, p2),
+			nth(3, p2),
+			nth(1, p2),
+			nth(2, p2),
+			16,
+			mset,
+			globs,
+			shad,
+			bshad,
+			otenv,
+			osf,
+			ctxinfo,
+			nil,
+		)
 	}
 }
 

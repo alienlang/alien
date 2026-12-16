@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 309 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 314 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -532,16 +532,6 @@ template <typename M> inline auto al_map_keys(const M& m) {
     for (const auto& kv : m) out.push_back(kv.first);
     return out;
   } else { (void)m; return std::vector<AlVal>{}; }
-}
-template <typename F, typename A, typename M> inline auto al_map_fold(F&& fn, A acc, const M& m) {
-  using DM = std::decay_t<M>;
-  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
-    for (const auto& kv : m) acc = fn(acc, kv.first, kv.second);
-    return acc;
-  } else if constexpr (std::is_same_v<DM, AlVal>) {
-    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_map_fold(std::forward<F>(fn), std::move(acc), *mp);
-    throw std::runtime_error("Expected map");
-  } else { (void)fn; (void)acc; (void)m; throw std::runtime_error("Expected map"); }
 }
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
@@ -7129,65 +7119,60 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Keep GC-/call-invariant dom-prop `ptr-m` keys across calls and merges (incl. immutable length & `ult` facts).
-/// First-byte dispatched invariant-key test for `xa-air-opt-dp-keep-ptr-inv2`.
-// local
-[[nodiscard]] bool xa_air_opt_dp_ptr_inv_key_p(auto k) {
-  if (!al_is_str(k)) {
-    return false;
+/// Insert key `k -> v` into volatile overlay map `vm` (allocating `(map)` lazily when `vm` is nil).
+[[nodiscard]] AlVal xa_air_opt_dp_vol_put(auto vm, auto k, auto v) {
+  return al_put(al_if(al_is_null(vm), [&]() { return AlMap{}; }, [&]() { return vm; }), k, v);
+}
+
+/// Lookup `k` across invariant map `inv` and volatile overlay `vol` (`vol` shadows `inv` when present).
+[[nodiscard]] AlVal xa_air_opt_dp_ov_get(auto inv, auto vol, auto k) {
+  if ((!al_is_null(vol)) && al_has(vol, k)) {
+    return al_get(vol, k);
   } else {
-    const auto n = al_len(k);
-    if (n < int64_t{3}) {
-      return false;
-    } else {
-      const auto c0 = al_at_c<0>(k);
-      if (c0 == int64_t{108}) {
-        return (al_string_eq_at(k, int64_t{0}, "lv:") ||
-          al_string_eq_at(k, int64_t{0}, "lb:") ||
-          ((n >= int64_t{4}) &&
-            (al_string_eq_at(k, int64_t{0}, "ls3:") ||
-              al_string_eq_at(k, int64_t{0}, "lb8:") ||
-              al_string_eq_at(k, int64_t{0}, "lbv:"))));
-      } else if (c0 == int64_t{117}) {
-        return (al_string_eq_at(k, int64_t{0}, "ul:") ||
-          al_string_eq_at(k, int64_t{0}, "um:") ||
-          ((n >= int64_t{4}) && al_string_eq_at(k, int64_t{0}, "ubv:")) ||
-          ((n >= int64_t{5}) && al_string_eq_at(k, int64_t{0}, "ub8v:")));
-      } else if (c0 == int64_t{115}) {
-        return ((n >= int64_t{5}) &&
-          (al_string_eq_at(k, int64_t{0}, "s104:") || al_string_eq_at(k, int64_t{0}, "shl3:")));
-      } else if (c0 == int64_t{114}) {
-        return ((n >= int64_t{4}) && al_string_eq_at(k, int64_t{0}, "ref:"));
-      } else if (c0 == int64_t{97}) {
-        return al_string_eq_at(k, int64_t{0}, "ak:");
-      } else if (c0 == int64_t{112}) {
-        return al_string_eq_at(k, int64_t{0}, "pv:");
-      } else {
-        return false;
-      }
-    }
+    return al_get(inv, k);
   }
 }
 
-[[nodiscard]] AlVal xa_air_opt_dp_keep_ptr_inv2(auto ptr_m) {
-  if (al_len(ptr_m) == int64_t{0}) {
-    return ptr_m;
-  } else if (al_truthy(al_map_fold([=](auto ok, auto k, [[maybe_unused]] auto _v) -> AlVal {
-    if (al_truthy(ok)) {
-      return xa_air_opt_dp_ptr_inv_key_p(k);
-    } else {
-      return nullptr;
-    }
-  }, true, ptr_m))) {
-    return ptr_m;
+/// Insert invariant key `k -> v` into `(inv . vol)`, removing any shadowed volatile entry for `k`.
+[[nodiscard]] AlVal xa_air_opt_dp_ov_put_inv(auto inv, auto vol, auto k, auto v) {
+  return al_cons(al_put(inv, k, v), al_if(((!al_is_null(vol)) && al_has(vol, k)), [&]() { return al_del(vol, k); }, [&]() { return vol; }));
+}
+
+/// Insert volatile key `k -> v` into `(inv . vol)` without touching invariant map `inv`.
+[[nodiscard]] AlVal xa_air_opt_dp_ov_put_vol(auto inv, auto vol, auto k, auto v) {
+  return al_cons(inv, xa_air_opt_dp_vol_put(vol, k, v));
+}
+
+/// Drop all volatile facts in strict O(1) by discarding the volatile overlay root (`vol -> nil`).
+[[nodiscard]] AlVal xa_air_opt_dp_ov_clear(auto ov) {
+  if (al_is_null(al_tail(ov))) {
+    return ov;
   } else {
-    return al_map_fold([=](auto out, auto k, auto v) -> AlVal {
-      if (xa_air_opt_dp_ptr_inv_key_p(k)) {
-        return al_put(out, k, v);
-      } else {
-        return out;
-      }
-    }, AlMap{}, ptr_m);
+    return al_cons(al_head(ov), nullptr);
+  }
+}
+
+/// True when dom-prop `add-m` key `k` is GC-/call-invariant (`"vl:"` or `"vb:"`).
+[[nodiscard]] AlVal xa_air_opt_dp_add_inv_p(auto k) {
+  return al_and(
+    al_is_str(k),
+    [&]() -> AlVal {
+      return al_and(
+        (al_len(k) >= int64_t{3}),
+        [&]() -> AlVal {
+          return (al_string_eq_at(k, int64_t{0}, "vl:") || al_string_eq_at(k, int64_t{0}, "vb:"));
+        }
+      );
+    }
+  );
+}
+
+/// Route key `k -> v` into invariant `add-m` (`"vl:"`/`"vb:"`) or volatile overlay `vadd-m`.
+[[nodiscard]] AlVal xa_air_opt_dp_put_add_ov(auto inv, auto vol, auto k, auto v) {
+  if (al_truthy(xa_air_opt_dp_add_inv_p(k))) {
+    return xa_air_opt_dp_ov_put_inv(inv, vol, k, v);
+  } else {
+    return xa_air_opt_dp_ov_put_vol(inv, vol, k, v);
   }
 }
 

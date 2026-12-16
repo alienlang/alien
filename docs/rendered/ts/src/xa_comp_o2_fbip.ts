@@ -1,6 +1,9 @@
-// [Alien pure view (ts) | 145 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 165 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function mapDel(m: any, k: any): any { const out = new Map(m); out.delete(k); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -4212,6 +4215,686 @@ export function xaAirUiv2CollectFixOps(iv: readonly unknown[], i: bigint, n: big
       );
       return xaAirUiv2CollectFixOps(iv, al_wrap((i + 1n)), n, m2);
     }
+  }
+}
+
+/** Count occurrences of each bound variable name in parallel `let` binding list `bnds` in O(N). */
+/** @unique m: !map, -> !map */
+export function xaO2LetBndCounts(bnds: unknown, m: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
+  if ((bnds === null)) {
+    return m;
+  } else {
+    const b0 = head(bnds);
+    if (((pairp(b0) === null) || (pairp(tail(b0)) === null) || (symbolp(xaMacBndVar(b0)) === null))) {
+      return xaO2LetBndCounts(tail(bnds), m);
+    } else {
+      const bnm = al_str(xaMacBndVar(b0));
+      const c = (m.get(bnm) ?? null);
+      return xaO2LetBndCounts(tail(bnds), mapPut(m, bnm, ((c === null) ? 1n : al_wrap((c + 1n)))));
+    }
+  }
+}
+
+/** True when `nm` occurs more than once in `bcnt`, or occurs at all when `nm != self`. */
+// local
+function xaO2LetOtherInBcntP(bcnt: unknown, self: unknown, nm: unknown): unknown {
+  const c = (bcnt.get(nm) ?? null);
+  return ((!(c === null)) ? (al_equal(nm, self) ? al_bool((c > 1n)) : true) : null);
+}
+
+/** True when no watched variable in `ws` (other than `self`) is bound by the enclosing parallel `let` (`bcnt`). */
+// local
+function xaO2LetWatchedCleanP(ws: unknown, self: unknown, bcnt: unknown): unknown {
+  if ((ws === null)) {
+    return true;
+  } else if (al_truthy(xaO2LetOtherInBcntP(bcnt, self, head(ws)))) {
+    return null;
+  } else {
+    return xaO2LetWatchedCleanP(tail(ws), self, bcnt);
+  }
+}
+
+/** Build forward list of booleans `spure[k]` (true when every binding RHS strictly after `k` is trap-free pure). */
+// local
+function xaO2LetSuffixPure(rbnds: unknown, curPure: unknown, shad: unknown, acc: unknown): unknown {
+  if ((rbnds === null)) {
+    return acc;
+  } else {
+    const rhs = nth(1n, head(rbnds));
+    const p1 = (al_truthy(curPure) ? xaO2TrapfreePureP(rhs, shad) : null);
+    return xaO2LetSuffixPure(tail(rbnds), p1, shad, cons(curPure, acc));
+  }
+}
+
+/** Single-pass O(N) collector building `(avail . cpenv)` for parallel `let` top-down body copy-prop and CSE. */
+// local
+function xaO2LetTdScan(bnds: unknown, sffi: unknown, cex: unknown, bcnt: unknown, avail: unknown, cpenv: unknown, mset: unknown, globs: unknown, shad: unknown, otenv: unknown, ctxinfo: unknown): unknown {
+  if ((bnds === null)) {
+    return cons(avail, cpenv);
+  } else {
+    const b = head(bnds);
+    const bnm = al_str(xaMacBndVar(b));
+    const rhs = nth(1n, b);
+    const keep = (pairp(head(b)) ? true : xaO2LetOtherInBcntP(bcnt, bnm, bnm));
+    const rnm = (al_truthy(keep) ? null : xaO2CopyPropSymName(rhs));
+    const cpOk = (
+      (keep === null)
+        ? (
+          (xaO2UniqSymP(rhs, ctxinfo) === null)
+            ? (
+              (xaSbHasP(bnm, mset) === null)
+                ? (
+                  al_truthy(xaO2CopyPropRhsP(rhs, bnm, mset, globs, xaSbHasP("t", shad), shad))
+                    ? (al_bool((rnm === null)) || al_bool((!(al_truthy(xaO2LetOtherInBcntP(bcnt, bnm, rnm))))))
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    const cpenv1 = (al_truthy(cpOk) ? mapPut(cpenv, bnm, [rhs, 0n, rnm, 0n]) : cpenv);
+    const ck = ((al_truthy(keep) || al_truthy(cpOk) || (al_len(cex) === 0n)) ? null : xaO2CseFlatKey(rhs));
+    const watched = (
+      ((ck === null) ||
+        (!cex.has(ck)) ||
+        avail.has(ck) ||
+        al_equal(bnm, "nil") ||
+        al_equal(bnm, "t") ||
+        (!(xaSbHasP(bnm, mset) === null)) ||
+        (!(xaSbGet(stringDowncase(bnm), globs) === null)))
+        ? null
+        : (() => {
+          const opname = al_str(head(rhs));
+          const args = tail(rhs);
+          const argc = xaListLen(args);
+          if ((al_equal(opname, bnm) ||
+            (xaO2CseOpOkP(opname, args, argc, shad, otenv, mset, ctxinfo) === null) ||
+            ((!(ctxinfo === null)) &&
+              (!(xaSbGetVal(opname, nth(1n, ctxinfo)) === null)) &&
+              ((sffi === null) || al_truthy(head(sffi)))))) {
+            return null;
+          } else {
+            const ai = xaO2CseArgsInfo(args, bnm, otenv, shad, mset, globs, [bnm, opname]);
+            if (((!(ai === null)) && al_truthy(xaO2LetWatchedCleanP(tail(ai), bnm, bcnt)))) {
+              return tail(ai);
+            } else {
+              return null;
+            }
+          }
+        })()
+    );
+    return xaO2LetTdScan(tail(bnds), ((sffi === null) ? null : tail(sffi)), cex, bcnt, (
+      (watched === null)
+        ? avail
+        : mapPut(avail, ck, [bnm, rhs, xaO2CseTdSnap(watched, new Map(), null)])
+    ), cpenv1, mset, globs, shad, otenv, ctxinfo);
+  }
+}
+
+/** Explicit-stack symbol collector building an O(1)-lookup `!map` of all existing symbols in scope for batch SRA. */
+// local
+function xaO2SraUsedMapLoop(stk: unknown, acc: unknown): unknown {
+  if ((stk === null)) {
+    return acc;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if (symbolp(x)) {
+      return xaO2SraUsedMapLoop(rem, mapPut(acc, al_str(x), true));
+    } else if (pairp(x)) {
+      return xaO2SraUsedMapLoop(cons(head(x), cons(tail(x), rem)), acc);
+    } else {
+      return xaO2SraUsedMapLoop(rem, acc);
+    }
+  }
+}
+
+/** Allocates a fresh `__sra_<ctr>` temporary symbol disjoint from `used` (`!map`), `eshad`, `funs`, and `globs`. */
+// local
+function xaO2SraFreshSymM(ctr: bigint, used: unknown, eshad: unknown, funs: unknown, globs: unknown): unknown {
+  const nm = ("__sra_" + al_str(ctr));
+  if ((used.has(nm) ||
+    (!(xaSbHasP(nm, eshad) === null)) ||
+    (!(xaSbGet(nm, funs) === null)) ||
+    (!(xaSbGet(nm, globs) === null)) ||
+    (!(xaSbGet(stringDowncase(nm), globs) === null)))) {
+    return xaO2SraFreshSymM(al_wrap((ctr + 1n)), used, eshad, funs, globs);
+  } else {
+    return cons(stringToSymbol(nm), cons(al_wrap((ctr + 1n)), mapPut(used, nm, true)));
+  }
+}
+
+/** Allocates one `__sra_<n>` binding per element in `elems`, threading `(ctr, used)` monotonically in O(1) amortized. */
+// local
+function xaO2SraMkSymsM(elems: unknown, ctr: bigint, used: unknown, eshad: unknown, funs: unknown, globs: unknown, symsAcc: unknown, revBnds: unknown): unknown {
+  if ((elems === null)) {
+    return [reverse(symsAcc), revBnds, ctr, used];
+  } else {
+    const fr = xaO2SraFreshSymM(ctr, used, eshad, funs, globs);
+    const s = head(fr);
+    const nctr = head(tail(fr));
+    const nused = tail(tail(fr));
+    return xaO2SraMkSymsM(tail(elems), nctr, nused, eshad, funs, globs, cons(s, symsAcc), cons([s, head(elems)], revBnds));
+  }
+}
+
+/** Single-pass O(|body|) non-escape validator for all parallel-`let` SRA candidates in `cands` (`vname -> spec`). */
+// local
+function xaO2SraBatchCheck(stk: unknown, cands: unknown): unknown {
+  if (((stk === null) || (al_len(cands) === 0n))) {
+    return cands;
+  } else {
+    const it = head(stk);
+    const rem = tail(stk);
+    const expr = nth(0n, it);
+    const imm = nth(1n, it);
+    const op = nth(2n, it);
+    const inLam = nth(3n, it);
+    if (symbolp(expr)) {
+      const nm = al_str(expr);
+      return xaO2SraBatchCheck(rem, ((cands.has(nm) && (xaSbHasP(nm, imm) === null)) ? mapDel(cands, nm) : cands));
+    } else if ((pairp(expr) === null)) {
+      return xaO2SraBatchCheck(rem, cands);
+    } else {
+      const hd = head(expr);
+      const args = tail(expr);
+      if ((symbolp(hd) === null)) {
+        return xaO2SraBatchCheck(xaO2TfPushXs(expr, imm, op, inLam, rem), cands);
+      } else {
+        const hn = al_str(hd);
+        if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
+          return xaO2SraBatchCheck(rem, cands);
+        } else if ((cands.has(hn) && (xaSbHasP(hn, imm) === null))) {
+          return xaO2SraBatchCheck(xaO2TfPushXs(args, imm, op, inLam, rem), mapDel(cands, hn));
+        } else if (al_equal(hn, "lambda")) {
+          if (((pairp(args) === null) || (xaO2ScAllSymsP(head(args)) === null))) {
+            return new Map();
+          } else {
+            const nimm = xaSymSetAddList(head(args), imm);
+            const nop = xaSymSetAddList(head(args), op);
+            return xaO2SraBatchCheck(xaO2TfPushXs(tail(args), nimm, nop, true, rem), cands);
+          }
+        } else if (al_equal(hn, "let")) {
+          if (((pairp(args) === null) ||
+            (pairp(tail(args)) === null) ||
+            (xaO2ScLetBndsOkP(head(args)) === null))) {
+            return new Map();
+          } else {
+            const bnds = head(args);
+            const bnames = xaCapLetNames(bnds, null);
+            const nimm = xaSymSetAddList(bnames, imm);
+            const nop = xaSymSetAddList(bnames, op);
+            const s1 = xaO2TfPushXs(tail(args), nimm, nop, inLam, rem);
+            return xaO2SraBatchCheck(xaO2TfPushXs(xaO2CollectRhss(bnds, null), imm, op, inLam, s1), cands);
+          }
+        } else if (al_equal(hn, "let*")) {
+          if (((pairp(args) === null) || (pairp(tail(args)) === null))) {
+            return new Map();
+          } else {
+            const lr = xaO2SraLetstarChk(head(args), tail(args), imm, op, inLam, rem);
+            if ((lr === null)) {
+              return new Map();
+            } else {
+              return xaO2SraBatchCheck(tail(lr), cands);
+            }
+          }
+        } else if (al_equal(hn, "mv-let")) {
+          if (((pairp(args) === null) ||
+            (pairp(tail(args)) === null) ||
+            (pairp(tail(tail(args))) === null) ||
+            (xaO2ScAllSymsP(head(args)) === null))) {
+            return new Map();
+          } else {
+            const nimm = xaSymSetAddList(head(args), imm);
+            const nop = xaSymSetAddList(head(args), op);
+            const s1 = xaO2TfPushXs(tail(tail(args)), nimm, nop, inLam, rem);
+            return xaO2SraBatchCheck(cons([nth(1n, args), imm, op, inLam], s1), cands);
+          }
+        } else if (al_equal(hn, "cond")) {
+          return xaO2SraBatchCheck(xaO2SraPushCondChk(args, imm, op, inLam, rem), cands);
+        } else if (al_equal(hn, "case")) {
+          if (((pairp(args) === null) || (pairp(tail(args)) === null))) {
+            return new Map();
+          } else {
+            return xaO2SraBatchCheck(cons([head(args), imm, op, inLam], xaO2SraPushCaseChk(tail(args), imm, op, inLam, rem)), cands);
+          }
+        } else if (al_equal(hn, "__xa_setq")) {
+          if (((pairp(args) === null) || (symbolp(head(args)) === null) || (pairp(tail(args)) === null))) {
+            return new Map();
+          } else {
+            const sn = al_str(head(args));
+            const c1 = ((cands.has(sn) && (xaSbHasP(sn, imm) === null)) ? mapDel(cands, sn) : cands);
+            return xaO2SraBatchCheck(xaO2TfPushXs(tail(args), imm, op, inLam, rem), c1);
+          }
+        } else {
+          const argc = xaListLen(args);
+          const a0 = (pairp(args) ? head(args) : null);
+          const a0n = (symbolp(a0) ? al_str(a0) : null);
+          const sp = (
+            ((!(a0n === null)) && (inLam === null) && (xaSbHasP(a0n, imm) === null))
+              ? (cands.get(a0n) ?? null)
+              : null
+          );
+          if (((!(sp === null)) && al_equal(hn, "if") && ((argc === 2n) || (argc === 3n)))) {
+            return xaO2SraBatchCheck(xaO2TfPushXs(tail(args), imm, op, inLam, rem), cands);
+          } else if (((!(sp === null)) &&
+            (xaO2ShadowedP(hn, op) === null) &&
+            al_truthy(xaO2SraValidReadP(nth(0n, sp), nth(1n, sp), nth(2n, sp), nth(2n, sp), hn, args, argc)))) {
+            return xaO2SraBatchCheck(rem, cands);
+          } else {
+            return xaO2SraBatchCheck(xaO2TfPushXs(args, imm, op, inLam, rem), cands);
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Explicit-stack list driver for single-pass batch SRA rewriting across `sra-env` (`vname -> (kind minidx nlen syms)`). */
+// local
+function xaO2SraBatchRwList(xs: unknown, imm: unknown, op: unknown, kstk: unknown, sraEnv: unknown): unknown {
+  if ((xs === null)) {
+    return xaO2SraBatchRwCont(null, kstk, sraEnv);
+  } else {
+    return xaO2SraBatchRwEval(head(xs), imm, op, cons([0n, null, tail(xs), imm, op], kstk), sraEnv);
+  }
+}
+
+/** Explicit-stack batch SRA rewriter processing `case` clause bodies. */
+// local
+function xaO2SraBatchRwClauses(cls: unknown, imm: unknown, op: unknown, kstk: unknown, sraEnv: unknown): unknown {
+  if ((cls === null)) {
+    return xaO2SraBatchRwCont(null, kstk, sraEnv);
+  } else {
+    const cl0 = head(cls);
+    return xaO2SraBatchRwList(tail(cl0), imm, op, cons([4n, null, tail(cls), head(cl0), imm, op], kstk), sraEnv);
+  }
+}
+
+/** Explicit-stack batch SRA rewriter threading shadow sets across `let*` bindings and body. */
+// local
+function xaO2SraBatchRwLetstar(bnds: unknown, body: unknown, imm: unknown, op: unknown, kstk: unknown, sraEnv: unknown): unknown {
+  if ((bnds === null)) {
+    return xaO2SraBatchRwList(body, imm, op, cons([1n, [sym("let*"), null]], kstk), sraEnv);
+  } else {
+    const b0 = head(bnds);
+    return xaO2SraBatchRwEval(nth(1n, b0), imm, op, cons([2n, sym("let*"), null, tail(bnds), body, head(b0), imm, op, true], kstk), sraEnv);
+  }
+}
+
+/** Single-pass O(|body|) batch SRA AST rewriter replacing field reads and `(if v ...)` tests for all `sra-env` vars. */
+// local
+function xaO2SraBatchRwEval(expr: unknown, imm: unknown, op: unknown, kstk: unknown, sraEnv: unknown): unknown {
+  if ((pairp(expr) === null)) {
+    return xaO2SraBatchRwCont(expr, kstk, sraEnv);
+  } else {
+    const hd = head(expr);
+    const args = tail(expr);
+    if ((symbolp(hd) === null)) {
+      return xaO2SraBatchRwList(expr, imm, op, kstk, sraEnv);
+    } else {
+      const hn = al_str(hd);
+      if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
+        return xaO2SraBatchRwCont(expr, kstk, sraEnv);
+      } else {
+        const argc = xaListLen(args);
+        const a0 = (pairp(args) ? head(args) : null);
+        const a0n = (symbolp(a0) ? al_str(a0) : null);
+        const ent = (((!(a0n === null)) && (xaSbHasP(a0n, imm) === null)) ? (sraEnv.get(a0n) ?? null) : null);
+        if (((!(ent === null)) &&
+          (xaO2ShadowedP(hn, op) === null) &&
+          al_truthy(xaO2SraValidReadP(nth(0n, ent), nth(1n, ent), nth(2n, ent), nth(2n, ent), hn, args, argc)))) {
+          return xaO2SraBatchRwCont(xaO2SraReplVal(hn, args, nth(0n, ent), nth(2n, ent), nth(3n, ent)), kstk, sraEnv);
+        } else if (((!(ent === null)) && al_equal(hn, "if") && ((argc === 2n) || (argc === 3n)))) {
+          return xaO2SraBatchRwList(tail(args), imm, op, cons([1n, [sym("if"), [sym("quote"), true]]], kstk), sraEnv);
+        } else if (al_equal(hn, "let")) {
+          const bnds = head(args);
+          if ((bnds === null)) {
+            return xaO2SraBatchRwList(tail(args), imm, op, cons([1n, [hd, null]], kstk), sraEnv);
+          } else {
+            const b0 = head(bnds);
+            return xaO2SraBatchRwEval(nth(1n, b0), imm, op, cons([2n, hd, null, tail(bnds), tail(args), head(b0), imm, op, null], kstk), sraEnv);
+          }
+        } else if (al_equal(hn, "let*")) {
+          return xaO2SraBatchRwLetstar(head(args), tail(args), imm, op, kstk, sraEnv);
+        } else if (al_equal(hn, "cond")) {
+          if ((args === null)) {
+            return xaO2SraBatchRwCont([hd], kstk, sraEnv);
+          } else {
+            return xaO2SraBatchRwList(head(args), imm, op, cons([3n, null, tail(args), imm, op], cons([1n, [hd]], kstk)), sraEnv);
+          }
+        } else if (al_equal(hn, "case")) {
+          return xaO2SraBatchRwEval(head(args), imm, op, cons([5n, hd, tail(args), imm, op], kstk), sraEnv);
+        } else if (al_equal(hn, "mv-let")) {
+          const vars = head(args);
+          const nimm = xaSymSetAddList(vars, imm);
+          const nop = xaSymSetAddList(vars, op);
+          return xaO2SraBatchRwEval(nth(1n, args), imm, op, cons([8n, vars, tail(tail(args)), nimm, nop], kstk), sraEnv);
+        } else if (al_equal(hn, "lambda")) {
+          const nimm = xaSymSetAddList(head(args), imm);
+          const nop = xaSymSetAddList(head(args), op);
+          return xaO2SraBatchRwList(tail(args), nimm, nop, cons([1n, [hd, head(args)]], kstk), sraEnv);
+        } else if (al_equal(hn, "__xa_setq")) {
+          return xaO2SraBatchRwList(tail(args), imm, op, cons([1n, [hd, head(args)]], kstk), sraEnv);
+        } else {
+          return xaO2SraBatchRwList(args, imm, op, cons([1n, [hd]], kstk), sraEnv);
+        }
+      }
+    }
+  }
+}
+
+/** Continuation handler for `xa-o2-sra-batch-rw-eval` rebuilding rewritten forms after batch scalar replacement. */
+// local
+function xaO2SraBatchRwCont(val: unknown, kstk: unknown, sraEnv: unknown): unknown {
+  if ((kstk === null)) {
+    return val;
+  } else {
+    const fr = head(kstk);
+    const rem = tail(kstk);
+    const fk = head(fr);
+    if ((fk === 0n)) {
+      const ndone = cons(val, nth(1n, fr));
+      const todo = nth(2n, fr);
+      if ((todo === null)) {
+        return xaO2SraBatchRwCont(reverse(ndone), rem, sraEnv);
+      } else {
+        return xaO2SraBatchRwEval(head(todo), nth(3n, fr), nth(4n, fr), cons([0n, ndone, tail(todo), nth(3n, fr), nth(4n, fr)], rem), sraEnv);
+      }
+    } else if ((fk === 1n)) {
+      return xaO2SraBatchRwCont(xaAppendFast(nth(1n, fr), val), rem, sraEnv);
+    } else if ((fk === 2n)) {
+      const hd = nth(1n, fr);
+      const vsym = nth(5n, fr);
+      const ndone = cons([vsym, val], nth(2n, fr));
+      const btodo = nth(3n, fr);
+      const body = nth(4n, fr);
+      const cimm = nth(6n, fr);
+      const cop = nth(7n, fr);
+      const isstar = nth(8n, fr);
+      const bnm = al_str(xaMacBndVar([vsym, null]));
+      const nimm = (al_truthy(isstar) ? xaAvlPut(bnm, true, cimm) : cimm);
+      const nop = (al_truthy(isstar) ? xaAvlPut(bnm, true, cop) : cop);
+      if ((btodo === null)) {
+        const rbnds = reverse(ndone);
+        const bnames = xaCapLetNames(rbnds, null);
+        const fimm = (al_truthy(isstar) ? nimm : xaSymSetAddList(bnames, cimm));
+        const fop = (al_truthy(isstar) ? nop : xaSymSetAddList(bnames, cop));
+        return xaO2SraBatchRwList(body, fimm, fop, cons([1n, [hd, rbnds]], rem), sraEnv);
+      } else {
+        const bn = head(btodo);
+        return xaO2SraBatchRwEval(nth(1n, bn), nimm, nop, cons([2n, hd, ndone, tail(btodo), body, head(bn), nimm, nop, isstar], rem), sraEnv);
+      }
+    } else if ((fk === 3n)) {
+      const ndone = cons(val, nth(1n, fr));
+      const todo = nth(2n, fr);
+      if ((todo === null)) {
+        return xaO2SraBatchRwCont(reverse(ndone), rem, sraEnv);
+      } else {
+        return xaO2SraBatchRwList(head(todo), nth(3n, fr), nth(4n, fr), cons([3n, ndone, tail(todo), nth(3n, fr), nth(4n, fr)], rem), sraEnv);
+      }
+    } else if ((fk === 4n)) {
+      const ndone = cons(cons(nth(3n, fr), val), nth(1n, fr));
+      const todo = nth(2n, fr);
+      if ((todo === null)) {
+        return xaO2SraBatchRwCont(reverse(ndone), rem, sraEnv);
+      } else {
+        const nxt = head(todo);
+        return xaO2SraBatchRwList(tail(nxt), nth(4n, fr), nth(5n, fr), cons([4n, ndone, tail(todo), head(nxt), nth(4n, fr), nth(5n, fr)], rem), sraEnv);
+      }
+    } else if ((fk === 5n)) {
+      return xaO2SraBatchRwClauses(nth(2n, fr), nth(3n, fr), nth(4n, fr), cons([1n, [nth(1n, fr), val]], rem), sraEnv);
+    } else {
+      return xaO2SraBatchRwList(nth(2n, fr), nth(3n, fr), nth(4n, fr), cons([1n, [sym("mv-let"), nth(1n, fr), val]], rem), sraEnv);
+    }
+  }
+}
+
+/** Single-pass O(N) pre-filter: drops unused trap-free pure/copy-prop bindings BEFORE SRA and collects SRA candidates. */
+// local
+function xaO2LetFilterCands(bnds: unknown, bcnt: unknown, fvs: unknown, mset: unknown, globs: unknown, shad: unknown, otenv: unknown, osf: unknown, ctxinfo: unknown, kept: unknown, liveCands: unknown, deadSra: unknown): unknown {
+  if ((bnds === null)) {
+    return [reverse(kept), liveCands, deadSra];
+  } else {
+    const b = head(bnds);
+    const vname = al_str(xaMacBndVar(b));
+    const rhs = nth(1n, b);
+    const keep = (pairp(head(b)) ? true : xaO2LetOtherInBcntP(bcnt, vname, vname));
+    const usedP = al_bool(fvs.has(vname));
+    const mutP = al_bool((!(xaSbHasP(vname, mset) === null)));
+    const rnm = ((al_truthy(keep) || al_truthy(usedP) || al_truthy(mutP)) ? null : xaO2CopyPropSymName(rhs));
+    const deadPure = (
+      (keep === null)
+        ? (
+          (!al_truthy(usedP))
+            ? (
+              (!al_truthy(mutP))
+                ? al_or(
+                  (
+                    (xaO2UniqSymP(rhs, ctxinfo) === null)
+                      ? (
+                        al_truthy(xaO2CopyPropRhsP(rhs, vname, mset, globs, xaSbHasP("t", shad), shad))
+                          ? (al_bool((rnm === null)) || al_bool((!(al_truthy(xaO2LetOtherInBcntP(bcnt, vname, rnm))))))
+                          : null
+                      )
+                      : null
+                  ),
+                  () => xaO2TfPureInP(rhs, shad, otenv, osf, mset, ctxinfo)
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    if (al_truthy(deadPure)) {
+      return xaO2LetFilterCands(tail(bnds), bcnt, fvs, mset, globs, shad, otenv, osf, ctxinfo, kept, liveCands, deadSra);
+    } else {
+      const sp = ((al_truthy(keep) || al_truthy(mutP)) ? null : xaO2SraRhsSpec(rhs, shad, otenv, mset, ctxinfo));
+      if ((sp === null)) {
+        return xaO2LetFilterCands(tail(bnds), bcnt, fvs, mset, globs, shad, otenv, osf, ctxinfo, cons(b, kept), liveCands, deadSra);
+      } else if (al_truthy(usedP)) {
+        return xaO2LetFilterCands(tail(bnds), bcnt, fvs, mset, globs, shad, otenv, osf, ctxinfo, cons(b, kept), mapPut(liveCands, vname, sp), deadSra);
+      } else {
+        return xaO2LetFilterCands(tail(bnds), bcnt, fvs, mset, globs, shad, otenv, osf, ctxinfo, cons(b, kept), liveCands, mapPut(deadSra, vname, sp));
+      }
+    }
+  }
+}
+
+/** Single-pass O(N) binder expansion replacing approved SRA candidates with monotonically fresh `__sra_*` bindings. */
+// local
+function xaO2LetExpandSra(bnds: unknown, okLive: unknown, deadSra: unknown, ctr: bigint, used: unknown, bshad: unknown, funs: unknown, globs: unknown, sraEnv: unknown, kept: unknown): unknown {
+  if ((bnds === null)) {
+    return cons(reverse(kept), sraEnv);
+  } else {
+    const b = head(bnds);
+    const vname = al_str(xaMacBndVar(b));
+    const lsp = (okLive.get(vname) ?? null);
+    const dsp = ((lsp === null) ? (deadSra.get(vname) ?? null) : null);
+    const sp = ((!(lsp === null)) ? lsp : dsp);
+    if ((sp === null)) {
+      return xaO2LetExpandSra(tail(bnds), okLive, deadSra, ctr, used, bshad, funs, globs, sraEnv, cons(b, kept));
+    } else {
+      const mk = xaO2SraMkSymsM(nth(3n, sp), ctr, used, bshad, funs, globs, null, null);
+      const syms = nth(0n, mk);
+      const revBnds = nth(1n, mk);
+      const nctr = nth(2n, mk);
+      const nused = nth(3n, mk);
+      const env1 = ((lsp === null) ? sraEnv : mapPut(sraEnv, vname, [nth(0n, sp), nth(1n, sp), nth(2n, sp), syms]));
+      return xaO2LetExpandSra(tail(bnds), okLive, deadSra, nctr, nused, bshad, funs, globs, env1, xaAppendFast(revBnds, kept));
+    }
+  }
+}
+
+/** O(N + |body|) pre-DCE + batched parallel-`let` SRA driver reusing one occupied-name `!map` and monotonic counter. */
+// local
+function xaO2LetPreDceSra(bnds: unknown, bcnt: unknown, fvs: unknown, mset: unknown, globs: unknown, shad: unknown, bshad: unknown, otenv: unknown, osf: unknown, ctxinfo: unknown, body: unknown): unknown {
+  const fl = xaO2LetFilterCands(bnds, bcnt, fvs, mset, globs, shad, otenv, osf, ctxinfo, null, new Map(), new Map());
+  const kbnds = nth(0n, fl);
+  const liveCands = nth(1n, fl);
+  const deadSra = nth(2n, fl);
+  if (((al_len(liveCands) === 0n) && (al_len(deadSra) === 0n))) {
+    return [kbnds, body, null];
+  } else {
+    const okLive = (
+      (al_len(liveCands) === 0n)
+        ? new Map()
+        : xaO2SraBatchCheck(xaO2TfPushXs(body, null, bshad, null, null), liveCands)
+    );
+    if (((al_len(okLive) === 0n) && (al_len(deadSra) === 0n))) {
+      return [kbnds, body, null];
+    } else {
+      const used = xaO2SraUsedMapLoop([body, bnds], new Map());
+      const funs = ((ctxinfo === null) ? null : nth(1n, ctxinfo));
+      const ex = xaO2LetExpandSra(kbnds, okLive, deadSra, 0n, used, bshad, funs, globs, new Map(), null);
+      const nbnds = head(ex);
+      const sraEnv = tail(ex);
+      const nbody = ((al_len(sraEnv) === 0n) ? body : xaO2SraBatchRwList(body, null, bshad, null, sraEnv));
+      return [nbnds, nbody, true];
+    }
+  }
+}
+
+/**
+ * O(N) binding-level simplification loop for large parallel `let` blocks using pre-DCE, incremental `fvs`/`cex`/`bcnt`/`spure`,
+ * and a constant budget `fb-rem` on per-binding body-scanning fallbacks (slice-sinking, fallback copy-prop, fallback CSE).
+ */
+// local
+function xaO2SimplifyLetFastLoop(bnds: unknown, allb: unknown, idx: bigint, spure: unknown, body: unknown, bcnt: unknown, fvs: unknown, cex: unknown, fbRem: bigint, mset: unknown, globs: unknown, shad: unknown, bshad: unknown, otenv: unknown, osf: unknown, ctxinfo: unknown, kept: unknown): unknown {
+  if ((bnds === null)) {
+    const rk = reverse(kept);
+    if ((rk === null)) {
+      return xaMacMkProgn(body);
+    } else {
+      return cons(sym("let"), cons(rk, body));
+    }
+  } else {
+    const b = head(bnds);
+    const vname = al_str(xaMacBndVar(b));
+    const rhs = nth(1n, b);
+    const keep = (pairp(head(b)) ? true : xaO2LetOtherInBcntP(bcnt, vname, vname));
+    const usedP = al_bool(fvs.has(vname));
+    const rnm = (al_truthy(keep) ? null : xaO2CopyPropSymName(rhs));
+    const cpOk = (
+      (keep === null)
+        ? (
+          (xaO2UniqSymP(rhs, ctxinfo) === null)
+            ? (
+              (xaSbHasP(vname, mset) === null)
+                ? (
+                  al_truthy(xaO2CopyPropRhsP(rhs, vname, mset, globs, xaSbHasP("t", shad), shad))
+                    ? (al_bool((rnm === null)) || al_bool((!(al_truthy(xaO2LetOtherInBcntP(bcnt, vname, rnm))))))
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    if ((al_truthy(cpOk) && (!al_truthy(usedP)))) {
+      return xaO2SimplifyLetFastLoop(tail(bnds), allb, al_wrap((idx + 1n)), tail(spure), body, bcnt, fvs, cex, fbRem, mset, globs, shad, bshad, otenv, osf, ctxinfo, kept);
+    } else if (((keep === null) &&
+      (!al_truthy(usedP)) &&
+      (xaSbHasP(vname, mset) === null) &&
+      al_truthy(xaO2TfPureInP(rhs, shad, otenv, osf, mset, ctxinfo)))) {
+      return xaO2SimplifyLetFastLoop(tail(bnds), allb, al_wrap((idx + 1n)), tail(spure), body, bcnt, fvs, cex, fbRem, mset, globs, shad, bshad, otenv, osf, ctxinfo, kept);
+    } else {
+      const sl = (((fbRem > 0n) && (keep === null) && al_truthy(head(spure))) ? xaO2SliceCallP(rhs) : null);
+      const trySl = (
+        al_bool((!(sl === null))) &&
+        (
+          al_bool((!(al_truthy(xaO2LetOtherInBcntP(bcnt, vname, xaO2ImmName(nth(0n, sl))))))) &&
+          (
+            al_bool((!(al_truthy(xaO2LetOtherInBcntP(bcnt, vname, xaO2ImmName(nth(1n, sl))))))) &&
+            al_bool((!(al_truthy(xaO2LetOtherInBcntP(bcnt, vname, xaO2ImmName(nth(2n, sl)))))))
+          )
+        )
+      );
+      const rw = (al_truthy(trySl) ? xaO2TrySinkSlice(vname, rhs, body, mset, globs, shad, bshad) : null);
+      const fb1 = (al_truthy(trySl) ? al_wrap((fbRem - 1n)) : fbRem);
+      const tryCp = ((rw === null) ? ((fb1 > 0n) ? (al_truthy(cpOk) ? usedP : null) : null) : null);
+      const cp = (
+        al_truthy(tryCp)
+          ? xaO2TryCopyPropLet(vname, rhs, allb, idx, body, mset, globs, xaSbHasP("t", shad), shad)
+          : null
+      );
+      const fb2 = (al_truthy(tryCp) ? al_wrap((fb1 - 1n)) : fb1);
+      const ck = (
+        ((!(rw === null)) || (!(cp === null)) || al_truthy(cpOk) || al_truthy(keep) || (fb2 <= 0n))
+          ? null
+          : xaO2CseFlatKey(rhs)
+      );
+      const tryCse = (al_bool((!(ck === null))) && al_bool(cex.has(ck)));
+      const cse = (
+        al_truthy(tryCse)
+          ? xaO2TryCseIn(vname, rhs, body, allb, idx, null, shad, otenv, mset, globs, ctxinfo)
+          : null
+      );
+      const fb3 = (al_truthy(tryCse) ? al_wrap((fb2 - 1n)) : fb2);
+      if (((!(rw === null)) || (!(cp === null)) || (!(cse === null)))) {
+        const nb = ((!(rw === null)) ? rw : ((!(cp === null)) ? tail(cp) : cse));
+        const nk = ((!(cse === null)) ? cons(b, kept) : kept);
+        return xaO2SimplifyLetFastLoop(tail(bnds), allb, al_wrap((idx + 1n)), tail(spure), nb, bcnt, xaO2FvAdd(xaPushExprsWith(null, null, nb), new Map()), xaO2CexScan(nb, new Map(), new Map(), null), fb3, mset, globs, shad, bshad, otenv, osf, ctxinfo, nk);
+      } else {
+        return xaO2SimplifyLetFastLoop(tail(bnds), allb, al_wrap((idx + 1n)), tail(spure), body, bcnt, fvs, cex, fb3, mset, globs, shad, bshad, otenv, osf, ctxinfo, cons(b, kept));
+      }
+    }
+  }
+}
+
+/** Single-pass O(N + |body|) top-down parallel-`let` copy-prop/CSE step returning `(body' fvs' cex' bcnt rbnds)`. */
+// local
+function xaO2LetTdPass(bnds: unknown, body: unknown, mset: unknown, globs: unknown, shad: unknown, otenv: unknown, ctxinfo: unknown): unknown {
+  const bcnt = xaO2LetBndCounts(bnds, new Map());
+  const rbnds = reverse(bnds);
+  const cex0 = xaO2CexScan(body, new Map(), new Map(), null);
+  const funs = ((ctxinfo === null) ? null : nth(1n, ctxinfo));
+  const sffi = (
+    ((al_len(cex0) > 0n) && (!(funs === null)))
+      ? xaO2LetstarSuffixFfi(rbnds, xaO2CseScopeHasFfiP(body, funs, ctxinfo), funs, ctxinfo, null)
+      : null
+  );
+  const td = xaO2LetTdScan(bnds, sffi, cex0, bcnt, new Map(), new Map(), mset, globs, shad, otenv, ctxinfo);
+  const avail = head(td);
+  const cpenv = tail(td);
+  const body1 = (
+    ((al_len(avail) === 0n) && (al_len(cpenv) === 0n))
+      ? body
+      : xaO2CseTdList(body, avail, cpenv, new Map(), null)
+  );
+  const fvs1 = xaO2FvAdd(xaPushExprsWith(null, null, body1), new Map());
+  const cex1 = (al_eq(body1, body) ? cex0 : xaO2CexScan(body1, new Map(), new Map(), null));
+  return [body1, fvs1, cex1, bcnt, rbnds];
+}
+
+/**
+ * Fast O(N) `-O2` optimizer for large parallel `let` blocks (`>= 5` bindings): runs single-pass top-down copy-prop/CSE,
+ * pre-DCE + batched O(N + |body|) SRA with one shared occupied-name set, post-SRA top-down copy-prop, and bounded fallback.
+ */
+export function xaO2SimplifyLetFast(bnds: unknown, body: unknown, mset: unknown, globs: unknown, shad: unknown, bshad: unknown, otenv: unknown, osf: unknown, ctxinfo: unknown): unknown {
+  const p1 = xaO2LetTdPass(bnds, body, mset, globs, shad, otenv, ctxinfo);
+  const body1 = nth(0n, p1);
+  const fvs1 = nth(1n, p1);
+  const cex1 = nth(2n, p1);
+  const bcnt1 = nth(3n, p1);
+  const sr = xaO2LetPreDceSra(bnds, bcnt1, fvs1, mset, globs, shad, bshad, otenv, osf, ctxinfo, body1);
+  const bnds2 = nth(0n, sr);
+  const body2 = nth(1n, sr);
+  const sraFired = nth(2n, sr);
+  if ((bnds2 === null)) {
+    return xaMacMkProgn(body2);
+  } else {
+    const p2 = (
+      al_truthy(sraFired)
+        ? xaO2LetTdPass(bnds2, body2, mset, globs, shad, otenv, ctxinfo)
+        : [body2, fvs1, cex1, bcnt1, reverse(bnds2)]
+    );
+    const spure = xaO2LetSuffixPure(nth(4n, p2), true, shad, null);
+    return xaO2SimplifyLetFastLoop(bnds2, bnds2, 0n, spure, nth(0n, p2), nth(3n, p2), nth(1n, p2), nth(2n, p2), 16n, mset, globs, shad, bshad, otenv, osf, ctxinfo, null);
   }
 }
 

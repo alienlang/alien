@@ -1727,17 +1727,9 @@ func xaAirH2lFpEvBad(_ us: Any?, _ mat: Any?, _ r1: Any?, _ blocks: Any?, _ nb: 
         xaAirH2lFpRdeps(es, bpm, er, cands, ncap, mat, [:]),
         [:]
     )
-    let al = xaAirH2lFpAlFix(
-        es,
-        bpm,
-        er,
-        cands,
-        ncap,
-        cb.0,
-        blkidx,
-        nth(2, xaAirOptBlksPri(blocks, blkidx)),
-        [:]
-    )
+    let id0 = nth(2, xaAirOptBlksPri(blocks, blkidx))
+    let dom = ((nb > 4 && mapp(id0)) ? xaAirVDomEuler(id0, nb) : id0)
+    let al = xaAirH2lFpAlFix(es, bpm, er, cands, ncap, cb.0, blkidx, dom, [:])
     return xaAirH2lFpMatBad(us, mat, r1, anc, al, cands, cb.1, blocks, blkidx, er, (bad, [:]))
 }
 

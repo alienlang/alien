@@ -1724,7 +1724,20 @@ func xaO2BceBindLetFacts(bnds any, allb any, outerBenv any, curBenv any, tstate 
 			return xaO2BceBindLetFacts(alTail(bnds), allb, outerBenv, curBenv, tstate, funs, mset)
 		} else {
 			vn := alStr(xaMacBndVar(b0))
-			nb := func() any { if (xaO2BceCountBnd(allb, vn, 0) > 1) { return curBenv }; return xaO2BceBindOneFact(vn, nth(1, b0), outerBenv, curBenv, tstate, funs, mset) }()
+			nb := func() any {
+				if alTruthy(func() any {
+					if mapp(allb) {
+						c := alGet(allb, vn)
+						return ((!(c == nil)) && (c > 1))
+					} else {
+						return (xaO2BceCountBnd(allb, vn, 0) > 1)
+					}
+				}()) {
+					return curBenv
+				} else {
+					return xaO2BceBindOneFact(vn, nth(1, b0), outerBenv, curBenv, tstate, funs, mset)
+				}
+			}()
 			return xaO2BceBindLetFacts(alTail(bnds), allb, outerBenv, nb, tstate, funs, mset)
 		}
 	}
@@ -2292,7 +2305,7 @@ func xaO2BceScanLoop(stk any, curfn any, mode any, tstate any, funs any, globs a
 						bnds := alHead(args)
 						bnames := xaCapLetNames(bnds, nil)
 						b1 := xaO2BceShadowNamesBenv(bnames, mset, benv)
-						nb0 := xaO2BceBindLetFacts(bnds, bnds, benv, b1, tstate, funs, mset)
+						nb0 := xaO2BceBindLetFacts(bnds, xaO2LetBndCounts(bnds, map[any]any{}), benv, b1, tstate, funs, mset)
 						nb := xaO2BcePurgeTargetsBenv(bnames, nb0)
 						s1 := xaO2BcePushListTbl(alTail(args), nb, xaSymSetAddList(bnames, pshad), tbl, rem)
 						return xaO2BceScanLoop(

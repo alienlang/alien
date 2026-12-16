@@ -2697,7 +2697,7 @@ function xaAirOptKbAlignHi(hi, step) {
  * CSEs immutable fixed-length vector length loads via `"vl:"`, scaled length shifts `(l.shl lv 3)` via `"s3:"`, and
  * pure `(l.val.bits fix_v)` within call-free regions via `"vb:"` (`(hit . prev)` / `(rec . key)`).
  */
-function xaAirOptDpFastSub(one, op, dty, args, facts, attrs, valtbl, ptrM, addM0) {
+function xaAirOptDpFastSub(one, op, dty, args, facts, attrs, valtbl, ptrM, addM, vaddM) {
   if ((!(al_truthy(one) && al_equal(dty, "i64") && (facts === null) && (attrs === null)))) {
     return null;
   } else if ((al_equal(op, "l.load") &&
@@ -2732,7 +2732,7 @@ function xaAirOptDpFastSub(one, op, dty, args, facts, attrs, valtbl, ptrM, addM0
           ptrM.has(("s104:" + vn)) ||
           ptrM.has(("s104:" + rv)))))) {
       const ck = ("vl:" + rv);
-      const hit = (addM0.get(ck) ?? null);
+      const hit = xaAirOptDpOvGet(addM, vaddM, ck);
       if ((hit === null)) {
         return cons(sym("rec"), ck);
       } else {
@@ -2749,7 +2749,7 @@ function xaAirOptDpFastSub(one, op, dty, args, facts, attrs, valtbl, ptrM, addM0
     (al_len(ptrM) > 0n) &&
     ptrM.has(("lv:" + xaAirVOpArg1(head(args)))))) {
     const k = ("s3:" + xaAirVOpArg1(head(args)));
-    const hit = (addM0.get(k) ?? null);
+    const hit = xaAirOptDpOvGet(addM, vaddM, k);
     if ((hit === null)) {
       return cons(sym("rec"), k);
     } else {
@@ -2762,7 +2762,7 @@ function xaAirOptDpFastSub(one, op, dty, args, facts, attrs, valtbl, ptrM, addM0
       return null;
     } else {
       const k = ("vb:" + vn);
-      const hit = (addM0.get(k) ?? null);
+      const hit = xaAirOptDpOvGet(addM, vaddM, k);
       if ((hit === null)) {
         return cons(sym("rec"), k);
       } else {
@@ -2770,7 +2770,7 @@ function xaAirOptDpFastSub(one, op, dty, args, facts, attrs, valtbl, ptrM, addM0
       }
     }
   } else {
-    return xaAirOptR2DpBwMulSub(op, args, valtbl, addM0);
+    return xaAirOptR2DpBwMulSub(op, args, valtbl, addM, vaddM);
   }
 }
 

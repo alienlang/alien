@@ -4139,6 +4139,9 @@ private fun xaAirOptIdomDInter2(f1: Long, f2: Long, r1: Long, r2: Long, idv: Lon
         f1 == f2 -> {
             return i64VecSet(idv, idv.size - 1L, f1)
         }
+        (f1 == 0L || f2 == 0L) -> {
+            return i64VecSet(idv, idv.size - 1L, 0L)
+        }
         r1 > r2 -> {
             val nf1 = idv[f1.toInt()]
             return xaAirOptIdomDInter2(nf1, f2, rnv[nf1.toInt()], r2, idv, rnv)
@@ -4151,9 +4154,10 @@ private fun xaAirOptIdomDInter2(f1: Long, f2: Long, r1: Long, r2: Long, idv: Lon
 }
 
 // Intersect remaining processed predecessors in `ps` into `cur`, storing result in `idv[nb + 1]` (zero borrows/allocs).
+// Entry block 0 is the unique root of the dominator tree over reachable blocks, so `cur == 0` is absorbing.
 // !unique: idv: !i64-vec, -> !i64-vec
 private fun xaAirOptIdomDMerge(ps: Any?, cur: Long, idv: LongArray, rnv: LongArray, nb: Long): LongArray {
-    if (ps == null) {
+    if (ps == null || cur == 0L) {
         return i64VecSet(idv, nb + 1L, cur)
     } else {
         val p = ps.first

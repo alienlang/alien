@@ -2166,12 +2166,13 @@ func xaO2SfEval(_ expr: Any?, _ sfenv: Any?, _ lex: Any?, _ tenv: Any?, _ kstk: 
                     let b0 = bnds.0
                     let v0 = String(xaMacBndVar(b0))
                     let rhs0 = nth(1, b0)
+                    let bcnt = xaO2LetBndCounts(bnds, [:])
                     return xaO2SfEval(
                         rhs0,
                         sfenv,
                         lex,
                         tenv,
-                        ([1, v0, rhs0, bnds.1, bnds, lastb, sfenv, lex, tenv, sfenv, lex, tenv], kstk),
+                        ([1, v0, rhs0, bnds.1, bcnt, lastb, sfenv, lex, tenv, sfenv, lex, tenv], kstk),
                         sfctx
                     )
                 }
@@ -2287,7 +2288,14 @@ func xaO2SfCont(_ val: Any?, _ kstk: Any?, _ sfctx: Any?) -> Any? {
                 let osf = nth(6, fr)
                 let olex = nth(7, fr)
                 let otenv = nth(8, fr)
-                let dupp = xaO2BceCountBnd(allb, vn, 0) > 1
+                let dupp = ({
+                    if mapp(allb) {
+                        let c = allb[vn]
+                        return (c != nil && c > 1)
+                    } else {
+                        return xaO2BceCountBnd(allb, vn, 0) > 1
+                    }
+                }())
                 let ismut = (xaSbHasP(vn, mset)) != nil
                 let nsf = xaAvlPut(vn, ((dupp == nil && ismut == nil && val != nil) ? true : nil), nth(9, fr))
                 let nlex = xaAvlPut(vn, true, nth(10, fr))
@@ -2505,7 +2513,14 @@ func xaO2TfBindLet(_ bnds: Any?, _ allb: Any?, _ olex: Any?, _ otenv: Any?, _ os
             let vn = String(xaMacBndVar(b0))
             let rhs = nth(1, b0)
             let ismut = (xaSbHasP(vn, mset)) != nil
-            let isdup = xaO2BceCountBnd(allb, vn, 0) > 1
+            let isdup = ({
+                if mapp(allb) {
+                    let c = allb[vn]
+                    return (c != nil && c > 1)
+                } else {
+                    return xaO2BceCountBnd(allb, vn, 0) > 1
+                }
+            }())
             let vt = (ismut != nil ? 0 : xaTypInferVal(rhs, otenv, tstate))
             let vsf = ((ismut != nil || isdup != nil) ? nil : xaO2StrictFixnumP(rhs, osf, olex, otenv, tstate, totalset, globs))
             return xaO2TfBindLet(
@@ -2644,7 +2659,7 @@ func xaO2TfLoop(_ stk: Any?, _ totalset: Any?, _ tstate: Any?, _ funs: Any?, _ f
                 } else {
                     let lr = xaO2TfBindLet(
                         args.0,
-                        args.0,
+                        xaO2LetBndCounts(args.0, [:]),
                         lex,
                         tenv,
                         sfenv,
@@ -3335,7 +3350,7 @@ private func xaO2CseCaseExprs(_ clauses: Any?, _ acc: Any?) -> Any? {
 
 /// Explicit-stack check returning `t` when `stk` contains any `!ffi`, `extern-c`, indirect, or impure user call that
 /// could alter external host state (such as revoking an `ext-bytes` mapping), invalidating pure user-fn CSE.
-private func xaO2CseScopeHasFfiP(_ stk: Any?, _ funs: Any?, _ ctxinfo: Any?) -> Any? {
+func xaO2CseScopeHasFfiP(_ stk: Any?, _ funs: Any?, _ ctxinfo: Any?) -> Any? {
     if stk == nil {
         return nil
     } else {
@@ -3637,7 +3652,7 @@ private func xaO2CseTdBumpXs(_ xs: Any?, _ vers: Any?) -> Any? {
 }
 
 /// Snapshots `(nm . ver)` pairs for every watched name in `watched` against current `vers`.
-private func xaO2CseTdSnap(_ watched: Any?, _ vers: Any?, _ acc: Any?) -> Any? {
+func xaO2CseTdSnap(_ watched: Any?, _ vers: Any?, _ acc: Any?) -> Any? {
     if watched == nil {
         return acc
     } else {
@@ -3684,7 +3699,7 @@ private func xaO2CseTdAvailHit(_ k: Any?, _ expr: Any?, _ avail: Any?, _ vers: A
 }
 
 /// Explicit-stack list driver for top-down versioned CSE and copy-prop substitution.
-private func xaO2CseTdList(_ xs: Any?, _ avail: Any?, _ cpenv: Any?, _ vers: Any?, _ kstk: Any?) -> Any? {
+func xaO2CseTdList(_ xs: Any?, _ avail: Any?, _ cpenv: Any?, _ vers: Any?, _ kstk: Any?) -> Any? {
     if xs == nil {
         return xaO2CseTdCont(nil, kstk)
     } else if (Int64(avail.count) == 0 && Int64(cpenv.count) == 0) {
@@ -3902,7 +3917,7 @@ private func xaO2LetstarHasCpP(_ rbnds: Any?) -> Any? {
 }
 
 /// Builds forward list of booleans `suffix-has-ffi[k]` (true when any later binding RHS or `curbody` has FFI/impure calls).
-private func xaO2LetstarSuffixFfi(_ rbnds: Any?, _ curFfi: Any?, _ funs: Any?, _ ctxinfo: Any?, _ acc: Any?) -> Any? {
+func xaO2LetstarSuffixFfi(_ rbnds: Any?, _ curFfi: Any?, _ funs: Any?, _ ctxinfo: Any?, _ acc: Any?) -> Any? {
     if rbnds == nil {
         return acc
     } else {

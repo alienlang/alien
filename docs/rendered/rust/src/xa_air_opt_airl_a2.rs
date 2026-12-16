@@ -2704,7 +2704,7 @@ pub fn xa_air_opt_kb_align_hi(hi: Val, step: Val) -> Val {
 /// Fast-path dom-prop hook: folds fact-free `(l.load (type i64) vec 3)` -> `(imm . K)` for `(len-is K)` vectors,
 /// CSEs immutable fixed-length vector length loads via `"vl:"`, scaled length shifts `(l.shl lv 3)` via `"s3:"`, and
 /// pure `(l.val.bits fix_v)` within call-free regions via `"vb:"` (`(hit . prev)` / `(rec . key)`).
-pub fn xa_air_opt_dp_fast_sub(one: Val, op: Val, dty: Val, args: Val, facts: Val, attrs: Val, valtbl: Val, ptr_m: Val, add_m0: Val) -> Val {
+pub fn xa_air_opt_dp_fast_sub(one: Val, op: Val, dty: Val, args: Val, facts: Val, attrs: Val, valtbl: Val, ptr_m: Val, add_m: Val, vadd_m: Val) -> Val {
     if (!(al_truthy(&(one)) && (dty == "i64") && facts.is_none() && attrs.is_none())) {
         None
     } else if ((op == "l.load") &&
@@ -2739,7 +2739,7 @@ pub fn xa_air_opt_dp_fast_sub(one: Val, op: Val, dty: Val, args: Val, facts: Val
                     ptr_m.contains_key(concat("s104:", vn)) ||
                     ptr_m.contains_key(concat("s104:", rv))))) {
             let ck = concat("vl:", rv);
-            let hit = add_m0.get(ck);
+            let hit = xa_air_opt_dp_ov_get(add_m, vadd_m, ck);
             if hit.is_none() {
                 cons(sym("rec"), ck)
             } else {
@@ -2756,7 +2756,7 @@ pub fn xa_air_opt_dp_fast_sub(one: Val, op: Val, dty: Val, args: Val, facts: Val
         (ptr_m.len() > 0) &&
         ptr_m.contains_key(concat("lv:", xa_air_v_op_arg1(head(args))))) {
         let k = concat("s3:", xa_air_v_op_arg1(head(args)));
-        let hit = add_m0.get(k);
+        let hit = xa_air_opt_dp_ov_get(add_m, vadd_m, k);
         if hit.is_none() {
             cons(sym("rec"), k)
         } else {
@@ -2769,7 +2769,7 @@ pub fn xa_air_opt_dp_fast_sub(one: Val, op: Val, dty: Val, args: Val, facts: Val
             None
         } else {
             let k = concat("vb:", vn);
-            let hit = add_m0.get(k);
+            let hit = xa_air_opt_dp_ov_get(add_m, vadd_m, k);
             if hit.is_none() {
                 cons(sym("rec"), k)
             } else {
@@ -2777,7 +2777,7 @@ pub fn xa_air_opt_dp_fast_sub(one: Val, op: Val, dty: Val, args: Val, facts: Val
             }
         }
     } else {
-        xa_air_opt_r2_dp_bw_mul_sub(op, args, valtbl, add_m0)
+        xa_air_opt_r2_dp_bw_mul_sub(op, args, valtbl, add_m, vadd_m)
     }
 }
 

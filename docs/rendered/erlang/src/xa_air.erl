@@ -4292,8 +4292,9 @@ xa_air_v_chk_first_pred(Preds, Idom) ->
     end.
 
 %% Intersects all processed predecessors' dominator chains to compute a block's new immediate dominator.
+%% Entry block 0 is the unique root of the dominator tree over reachable blocks, so `cur-idom == 0` is absorbing.
 xa_air_v_chk_merge_preds(Preds, CurIdom, Idom, RpoNum) ->
-    case (Preds =:= nil orelse Preds =:= []) of
+    case ((Preds =:= nil orelse Preds =:= []) orelse (CurIdom =:= 0)) of
         true -> CurIdom;
         false ->
             P = al_car(Preds),

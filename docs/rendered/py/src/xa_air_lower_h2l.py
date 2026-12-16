@@ -3309,6 +3309,8 @@ def xa_air_opt_idom_pv_loop(preds_m, b: int, nb: int, pv: list[Any]) -> list[Any
 def xa_air_opt_idom_d_inter2(f1: int, f2: int, r1: int, r2: int, idv: list[int], rnv: list[int]) -> list[int]:
     if al_num_eq(f1, f2):
         return i64_vec_set(idv, al_wrap((al_len(idv) - 1)), f1)
+    elif (al_num_eq(f1, 0) or al_num_eq(f2, 0)):
+        return i64_vec_set(idv, al_wrap((al_len(idv) - 1)), 0)
     elif (r1 > r2):
         nf1 = al_vec_ref(idv, f1)
         return xa_air_opt_idom_d_inter2(nf1, f2, al_vec_ref(rnv, nf1), r2, idv, rnv)
@@ -3317,10 +3319,11 @@ def xa_air_opt_idom_d_inter2(f1: int, f2: int, r1: int, r2: int, idv: list[int],
         return xa_air_opt_idom_d_inter2(f1, nf2, r1, al_vec_ref(rnv, nf2), idv, rnv)
 
 # Intersect remaining processed predecessors in `ps` into `cur`, storing result in `idv[nb + 1]` (zero borrows/allocs).
+# Entry block 0 is the unique root of the dominator tree over reachable blocks, so `cur == 0` is absorbing.
 # local
 # !unique: idv: !i64-vec, -> !i64-vec
 def xa_air_opt_idom_d_merge(ps, cur: int, idv: list[int], rnv: list[int], nb: int) -> list[int]:
-    if (ps is None):
+    if ((ps is None) or al_num_eq(cur, 0)):
         return i64_vec_set(idv, al_wrap((nb + 1)), cur)
     else:
         p = head(ps)

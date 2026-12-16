@@ -962,16 +962,31 @@ func xaO2RwVecElemTypes(rhs any, shad any, tenv any, mset any, ctxinfo any) any 
 }
 
 // Extends `cvenv` across parallel `let` bindings with sound `(vec ...)` element types for unmutated, non-duplicate bindings.
-func xaO2RwBindLetCvenv(rbnds any, allb any, oshad any, otenv any, ocv any, mset any, ctxinfo any, acc any) any {
+// `bcnt` is either a precomputed O(1) binding-count map (`xa-o2-let-bnd-counts`) or the raw `allb` list.
+func xaO2RwBindLetCvenv(rbnds any, bcnt any, oshad any, otenv any, ocv any, mset any, ctxinfo any, acc any) any {
 	if (rbnds == nil) {
 		return acc
 	} else {
 		b := alHead(rbnds)
 		bnm := alStr(xaMacBndVar(b))
-		cv := func() any { if ((!(xaSbHasP(bnm, mset) == nil)) || (xaO2BceCountBnd(allb, bnm, 0) > 1)) { return nil }; return xaO2RwVecElemTypes(nth(1, b), oshad, otenv, mset, ctxinfo) }()
+		dup := func() any {
+			if mapp(bcnt) {
+				return (func() any {
+					c := alGet(bcnt, bnm)
+					if (c == nil) {
+						return 0
+					} else {
+						return c
+					}
+				}() > 1)
+			} else {
+				return (xaO2BceCountBnd(bcnt, bnm, 0) > 1)
+			}
+		}()
+		cv := func() any { if ((!(xaSbHasP(bnm, mset) == nil)) || alTruthy(dup)) { return nil }; return xaO2RwVecElemTypes(nth(1, b), oshad, otenv, mset, ctxinfo) }()
 		return xaO2RwBindLetCvenv(
 			alTail(rbnds),
-			allb,
+			bcnt,
 			oshad,
 			otenv,
 			ocv,
@@ -995,16 +1010,31 @@ func xaO2RwBindLetTenv(rbnds any, otenv any, mset any, ctxinfo any, acc any) any
 }
 
 // Extends `sfenv` across parallel `let` bindings with strict-fixnum proofs for unmutated, non-duplicate bindings.
-func xaO2RwBindLetSfenv(rbnds any, allb any, oshad any, otenv any, osf any, mset any, ctxinfo any, acc any) any {
+// `bcnt` is either a precomputed O(1) binding-count map (`xa-o2-let-bnd-counts`) or the raw `allb` list.
+func xaO2RwBindLetSfenv(rbnds any, bcnt any, oshad any, otenv any, osf any, mset any, ctxinfo any, acc any) any {
 	if (rbnds == nil) {
 		return acc
 	} else {
 		b := alHead(rbnds)
 		bnm := alStr(xaMacBndVar(b))
-		ok := func() any { if ((!(xaSbHasP(bnm, mset) == nil)) || (xaO2BceCountBnd(allb, bnm, 0) > 1)) { return nil }; return xaO2RwStrictFixnumP(nth(1, b), osf, oshad, otenv, mset, ctxinfo) }()
+		dup := func() any {
+			if mapp(bcnt) {
+				return (func() any {
+					c := alGet(bcnt, bnm)
+					if (c == nil) {
+						return 0
+					} else {
+						return c
+					}
+				}() > 1)
+			} else {
+				return (xaO2BceCountBnd(bcnt, bnm, 0) > 1)
+			}
+		}()
+		ok := func() any { if ((!(xaSbHasP(bnm, mset) == nil)) || alTruthy(dup)) { return nil }; return xaO2RwStrictFixnumP(nth(1, b), osf, oshad, otenv, mset, ctxinfo) }()
 		return xaO2RwBindLetSfenv(
 			alTail(rbnds),
-			allb,
+			bcnt,
 			oshad,
 			otenv,
 			osf,
@@ -1402,7 +1432,15 @@ func xaO2SimplifyLetWith(hd any, bnds any, rbnds any, renvs any, body any, mset 
 		}
 	} else {
 		bshad := xaSymSetAddList(xaCapLetNames(bnds, nil), shad)
-		return xaO2SimplifyLetLoop(bnds, bnds, 0, body, mset, globs, shad, bshad, otenv, osf, ctxinfo, nil)
+		if (pairp(bnds) &&
+			pairp(alTail(bnds)) &&
+			pairp(alTail(alTail(bnds))) &&
+			pairp(alTail(alTail(alTail(bnds)))) &&
+			pairp(alTail(alTail(alTail(alTail(bnds)))))) {
+			return xaO2SimplifyLetFast(bnds, body, mset, globs, shad, bshad, otenv, osf, ctxinfo)
+		} else {
+			return xaO2SimplifyLetLoop(bnds, bnds, 0, body, mset, globs, shad, bshad, otenv, osf, ctxinfo, nil)
+		}
 	}
 }
 
@@ -1747,10 +1785,11 @@ func xaO2RwCont(val any, kstk any, mset any, globs any, ctxinfo any) any {
 			}()
 			if (btodo == nil) {
 				rbnds := func() any { if alTruthy(isstar) { return nil }; return reverse(ndone) }()
+				bcnt := func() any { if alTruthy(isstar) { return nil }; return xaO2LetBndCounts(rbnds, map[any]any{}) }()
 				fshad := func() any { if alTruthy(isstar) { return nshad }; return xaSymSetAddList(xaCapLetNames(rbnds, nil), cshad) }()
 				ftenv := func() any { if alTruthy(isstar) { return ntenv }; return xaO2RwBindLetTenv(rbnds, otenv, mset, ctxinfo, otenv) }()
-				fsf := func() any { if alTruthy(isstar) { return nsf }; return xaO2RwBindLetSfenv(rbnds, rbnds, oshad, otenv, osf, mset, ctxinfo, osf) }()
-				fcv := func() any { if alTruthy(isstar) { return ncv }; return xaO2RwBindLetCvenv(rbnds, rbnds, oshad, otenv, ocv, mset, ctxinfo, ocv) }()
+				fsf := func() any { if alTruthy(isstar) { return nsf }; return xaO2RwBindLetSfenv(rbnds, bcnt, oshad, otenv, osf, mset, ctxinfo, osf) }()
+				fcv := func() any { if alTruthy(isstar) { return ncv }; return xaO2RwBindLetCvenv(rbnds, bcnt, oshad, otenv, ocv, mset, ctxinfo, ocv) }()
 				return xaO2RwList(
 					body,
 					fshad,

@@ -454,13 +454,18 @@ export function xaAirOptLicmBeSuccs(ss: unknown, b: unknown, idom: unknown, hm: 
   }
 }
 
-/** Collects the header -> latches map over all reachable blocks in RPO. */
+/** Collects the header -> latches map over all reachable blocks in RPO (precomputing O(1) Euler dominance once when `nb > 4`). */
 export function xaAirOptLicmBackedges(rpo: unknown, blocks: unknown, blkidx: unknown, idom: unknown, hm: unknown): unknown {
   if ((rpo === null)) {
     return hm;
   } else {
+    const dom = (
+      (mapp(idom) && vecp(blocks) && (al_len(blocks) > 4n))
+        ? xaAirVDomEuler(idom, al_len(blocks))
+        : idom
+    );
     const b = head(rpo);
-    return xaAirOptLicmBackedges(tail(rpo), blocks, blkidx, idom, xaAirOptLicmBeSuccs(xaAirOptBlkSuccsOpt(al_vec_ref(blocks, b), blkidx, null), b, idom, hm));
+    return xaAirOptLicmBackedges(tail(rpo), blocks, blkidx, dom, xaAirOptLicmBeSuccs(xaAirOptBlkSuccsOpt(al_vec_ref(blocks, b), blkidx, null), b, dom, hm));
   }
 }
 
