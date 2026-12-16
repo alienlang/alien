@@ -440,6 +440,8 @@ def loss_and_grads(params, x, target):
 
 ![AlienPic vs Native iOS & Android: Combined 1:1 Real-Time Capture](docs/assets/touch-iteration-combined.gif)
 
+*50 FPS side-by-side live captures (`AlienPic` vs matched `SwiftPic` on iOS 26.2 and `NativePic` on Android 15); the matched iOS recording shows M1 timings (`9.1 ms` vs `3.02 s` SwiftUI), while newer M4 Pro iOS 26.2 runs measure `5.58 ms` reload (`0.21 ms` scroll, `0.024 ms` touch).*
+
 <p align="center">
   <img src="docs/assets/alien-media-showcase.gif" alt="Alien Mobile Media Studio: live EXIF-6 decode, D4 auto-orient, 3D LUT grading, and multi-format re-encode" width="640"><br>
   <em><strong>Alien Mobile Media:</strong> zero-dependency PNG, WebP, JPEG, GIF, BMP, EXIF auto-orient, and 3D LUT pipeline (<a href="docs/MEDIA-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/media/">Live Media Studio</a>).</em>
