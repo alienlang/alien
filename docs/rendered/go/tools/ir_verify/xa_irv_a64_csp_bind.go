@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 190 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 191 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5392,13 +5392,17 @@ func xavA64SaLdpSpoff(op AlSym, ins []any, so0 any, spOff any) any {
 		o2 := alWrap((o1 + 8))
 		k1 := alWrap((4000 + o1))
 		k2 := alWrap((4000 + o2))
+		u1 := alWrap((7000 + o1))
+		u2 := alWrap((7000 + o2))
 		r1 := xavI1(ins)
 		r2 := xavI2(ins)
 		s1 := func() any { if (alTruthy(fixnump(r1)) && (r1 >= 0) && (r1 < 30) && alHas(spOff, k1)) { return alPut(func() any { if (so0 == nil) { return map[any]any{} }; return so0 }(), alWrap((300 + r1)), alGet(spOff, k1)) }; return so0 }()
-		if (alTruthy(fixnump(r2)) && (r2 >= 0) && (r2 < 30) && alHas(spOff, k2)) {
-			return alPut(func() any { if (s1 == nil) { return map[any]any{} }; return s1 }(), alWrap((300 + r2)), alGet(spOff, k2))
+		s2 := func() any { if (alTruthy(fixnump(r2)) && (r2 >= 0) && (r2 < 30) && alHas(spOff, k2)) { return alPut(func() any { if (s1 == nil) { return map[any]any{} }; return s1 }(), alWrap((300 + r2)), alGet(spOff, k2)) }; return s1 }()
+		s3 := func() any { if (alTruthy(fixnump(r1)) && (r1 >= 0) && (r1 < 30) && alHas(spOff, u1)) { return alPut(func() any { if (s2 == nil) { return map[any]any{} }; return s2 }(), alWrap((500 + r1)), alGet(spOff, u1)) }; return s2 }()
+		if (alTruthy(fixnump(r2)) && (r2 >= 0) && (r2 < 30) && alHas(spOff, u2)) {
+			return alPut(func() any { if (s3 == nil) { return map[any]any{} }; return s3 }(), alWrap((500 + r2)), alGet(spOff, u2))
 		} else {
-			return s1
+			return s3
 		}
 	} else {
 		return so0
@@ -5411,7 +5415,7 @@ func xavA64SaLdSpoff(op AlSym, ins []any, d int64, off int64, spOff any, spm1a i
 	isX := ((alEq(op, alSym("ldur-x")) || alEq(op, alSym("ldr-x"))) && alEqual(xavI2(ins), 29))
 	so0 := func() any { if (spOff == nil) { return nil }; return xavA64SpoffDel(spOff, d) }()
 	so1a := func() any { if (alTruthy(hasWr) && alTruthy(isX) && (d < 19) && (off < 0)) { return alPut(func() any { if (so0 == nil) { return map[any]any{} }; return so0 }(), alWrap((100 + d)), off) }; return so0 }()
-	so1 := func() any {
+	so1b := func() any {
 		if (alTruthy(isX) &&
 			(off < 0) &&
 			(off >= -1000) &&
@@ -5420,6 +5424,17 @@ func xavA64SaLdSpoff(op AlSym, ins []any, d int64, off int64, spOff any, spm1a i
 			return alPut(func() any { if (so1a == nil) { return map[any]any{} }; return so1a }(), alWrap((300 + d)), alGet(spOff, alWrap((4000 + off))))
 		} else {
 			return so1a
+		}
+	}()
+	so1 := func() any {
+		if (alTruthy(isX) &&
+			(off < 0) &&
+			(off >= -1000) &&
+			(!(spOff == nil)) &&
+			alHas(spOff, alWrap((7000 + off)))) {
+			return alPut(func() any { if (so1b == nil) { return map[any]any{} }; return so1b }(), alWrap((500 + d)), alGet(spOff, alWrap((7000 + off))))
+		} else {
+			return so1b
 		}
 	}()
 	hit380 := alAnd(
@@ -5549,7 +5564,8 @@ func xavA64SpoffDel(so any, r int64) any {
 		return nil
 	} else {
 		s0a := func() any { if alHas(so, alWrap((300 + r))) { return alDel(so, alWrap((300 + r))) }; return so }()
-		s0b0 := func() any { if alHas(s0a, alWrap((500 + r))) { return alDel(s0a, alWrap((500 + r))) }; return s0a }()
+		s0b0a := func() any { if alHas(s0a, alWrap((500 + r))) { return alDel(s0a, alWrap((500 + r))) }; return s0a }()
+		s0b0 := func() any { if alHas(s0b0a, alWrap((550 + r))) { return alDel(s0b0a, alWrap((550 + r))) }; return s0b0a }()
 		s0b1 := func() any {
 			if (!(alHas(s0b0, 5030))) {
 				return s0b0
@@ -5619,6 +5635,10 @@ func xavA64SpoffInvalSlot(so any, lo int64, hi int64, dropAll bool) any {
 				(k < 4000) &&
 				(alTruthy(dropAll) || ((alWrap((k - 4000)) < hi) && (alWrap((k - 3992)) > lo)))) {
 				return alNarrow[map[any]any](alDel(m, k))
+			} else if ((k >= 6000) &&
+				(k < 7000) &&
+				(alTruthy(dropAll) || ((alWrap((k - 7000)) < hi) && (alWrap((k - 6992)) > lo)))) {
+				return alNarrow[map[any]any](alDel(m, k))
 			} else if ((k >= 100) &&
 				(k < 210) &&
 				(v < 0) &&
@@ -5661,6 +5681,8 @@ func xavA64SpoffJoin(a any, b any) any {
 				if (vb == v) {
 					return alNarrow[map[any]any](alPut(acc, k, v))
 				} else if ((k >= 500) && (k < 530) && (v < 2147483648) && (vb < 2147483648)) {
+					return alNarrow[map[any]any](alPut(acc, k, func() any { if (v > vb) { return v }; return vb }()))
+				} else if ((k >= 6000) && (k < 7000) && (v < 2147483648) && (vb < 2147483648)) {
 					return alNarrow[map[any]any](alPut(acc, k, func() any { if (v > vb) { return v }; return vb }()))
 				} else {
 					return acc
@@ -5730,6 +5752,53 @@ func xavA64SaGenericSpoff(op AlSym, ins []any, spOff any, tcm int64, p0 int64, p
 		}
 	} else {
 		return spOff
+	}
+}
+
+// Clear caller-parameter provenance (preserving `gen` bit 10) of `r` on a constant unsigned-bounded `(cmp-i r k)` edge
+// (`0 <= r <= k < 4096`), since a value in `[0, 4095]` cannot hold a static code/data label address.
+func xavA64SaUltSmallClear(st []any, imap []any, s int64, i0 int64) []any {
+	if (i0 < alWrap((s + 1))) {
+		return st
+	} else {
+		p1 := alAt(imap, alWrap((i0 - 1)))
+		if (alEq(alHead(p1), alSym("cmp-i")) &&
+			alTruthy(fixnump(xavI1(p1))) &&
+			(xavI1(p1) >= 0) &&
+			(xavI1(p1) < 30) &&
+			alTruthy(fixnump(xavI2(p1))) &&
+			(xavI2(p1) >= 0) &&
+			(xavI2(p1) < 4096)) {
+			r := xavI1(p1)
+			ov := xavA64PGet(r, alAt(st, 0), alAt(st, 1), alAt(st, 2), alAt(st, 3), alAt(st, 4), alAt(st, 5))
+			nv := (ov & 1024)
+			if (nv == ov) {
+				return st
+			} else {
+				q0, q1, q2, q3, q4, q5 := xavA64PSet(r, nv, alAt(st, 0), alAt(st, 1), alAt(st, 2), alAt(st, 3), alAt(st, 4), alAt(st, 5))
+				return []any{
+					q0,
+					q1,
+					q2,
+					q3,
+					q4,
+					q5,
+					alAt(st, 6),
+					alAt(st, 7),
+					alAt(st, 8),
+					alAt(st, 9),
+					alAt(st, 10),
+					alAt(st, 11),
+					alAt(st, 12),
+					alAt(st, 13),
+					alAt(st, 14),
+					alAt(st, 15),
+					alAt(st, 16),
+				}
+			}
+		} else {
+			return st
+		}
 	}
 }
 

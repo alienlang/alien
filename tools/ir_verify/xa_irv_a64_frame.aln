@@ -1666,3 +1666,29 @@
       (if (and (stringp entry) (fx= (get-or pc entry 0) 0))
         (xav-a64-gc-entry-guards-loop bm pc entry (map) 16 acc)
         acc))))
+
+;; Save spilled `500+r` unsigned upper bounds into `7000+off` (`6000..6999`) across `x29` frame stores (`-1000 <= off < 0`).
+(def xav-a64-sa-spoff-ub-store ((op sym) (ins list) so-in so-out)
+  (cond
+    ((null so-in) so-out)
+    ((and (or (eq op 'stur-x) (eq op 'str-x)) (equal (xav-i2 ins) 29) (fx< (xav-i3 ins) 0) (fx>= (xav-i3 ins) -1000)
+          (fixnump (xav-i1 ins)) (has so-in (fx+ 500 (xav-i1 ins))))
+     (put (if (null so-out) (map) so-out) (fx+ 7000 (xav-i3 ins)) (get so-in (fx+ 500 (xav-i1 ins)))))
+    ((and (eq op 'stp-off) (equal (xav-i3 ins) 29) (fixnump (xav-i4 ins)) (fx< (xav-i4 ins) 0) (fx>= (xav-i4 ins) -125))
+     (let* ((o1 (fx* 8 (xav-i4 ins))) (o2 (fx+ o1 8)) (r1 (xav-i1 ins)) (r2 (xav-i2 ins))
+            (s1 (if (and (fixnump r1) (has so-in (fx+ 500 r1)))
+                  (put (if (null so-out) (map) so-out) (fx+ 7000 o1) (get so-in (fx+ 500 r1))) so-out)))
+       (if (and (fixnump r2) (has so-in (fx+ 500 r2)))
+         (put (if (null s1) (map) s1) (fx+ 7000 o2) (get so-in (fx+ 500 r2))) s1)))
+    (t so-out)))
+
+;; Record raw 1-byte unsigned load marker `550+d -> 1` (`0..255`, preserved only across `mov-rr`, cleared on any other op).
+(def xav-a64-sa-step-u8idx ((op sym) (ins list) so-in so-out)
+  (let ((d (xav-i1 ins)))
+    (cond
+      ((not (and (fixnump d) (fx>= d 0) (fx< d 30))) so-out)
+      ((or (eq op 'ldr-b) (eq op 'ldur-b) (eq op 'ldr-rb))
+       (put (if (null so-out) (map) so-out) (fx+ 550 d) 1))
+      ((and (eq op 'mov-rr) (not (null so-in)) (fixnump (xav-i2 ins)) (has so-in (fx+ 550 (xav-i2 ins))))
+       (put (if (null so-out) (map) so-out) (fx+ 550 d) 1))
+      (t so-out))))

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 190 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 191 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -5034,6 +5034,8 @@ pub fn xav_a64_sa_ldp_spoff(op: Symbol, ins: Vec<Val>, so0: Val, sp_off: Val) ->
         let o2 = al_wrap((o1 + 8));
         let k1 = al_wrap((4000 + o1));
         let k2 = al_wrap((4000 + o2));
+        let u1 = al_wrap((7000 + o1));
+        let u2 = al_wrap((7000 + o2));
         let r1 = xav_i1(ins);
         let r2 = xav_i2(ins);
         let s1 = if (al_truthy(&(fixnump(r1))) && (r1 >= 0) && (r1 < 30) && sp_off.contains_key(k1)) {
@@ -5041,10 +5043,20 @@ pub fn xav_a64_sa_ldp_spoff(op: Symbol, ins: Vec<Val>, so0: Val, sp_off: Val) ->
         } else {
             so0
         };
-        if (al_truthy(&(fixnump(r2))) && (r2 >= 0) && (r2 < 30) && sp_off.contains_key(k2)) {
+        let s2 = if (al_truthy(&(fixnump(r2))) && (r2 >= 0) && (r2 < 30) && sp_off.contains_key(k2)) {
             map_put((if s1.is_none() { HashMap::new() } else { s1 }), al_wrap((300 + r2)), sp_off.get(k2))
         } else {
             s1
+        };
+        let s3 = if (al_truthy(&(fixnump(r1))) && (r1 >= 0) && (r1 < 30) && sp_off.contains_key(u1)) {
+            map_put((if s2.is_none() { HashMap::new() } else { s2 }), al_wrap((500 + r1)), sp_off.get(u1))
+        } else {
+            s2
+        };
+        if (al_truthy(&(fixnump(r2))) && (r2 >= 0) && (r2 < 30) && sp_off.contains_key(u2)) {
+            map_put((if s3.is_none() { HashMap::new() } else { s3 }), al_wrap((500 + r2)), sp_off.get(u2))
+        } else {
+            s3
         }
     } else {
         so0
@@ -5061,7 +5073,7 @@ pub fn xav_a64_sa_ld_spoff(op: Symbol, ins: Vec<Val>, d: i64, off: i64, sp_off: 
     } else {
         so0
     };
-    let so1 = if (al_truthy(&(is_x)) &&
+    let so1b = if (al_truthy(&(is_x)) &&
             (off < 0) &&
             (off >= -1000) &&
             (!sp_off.is_none()) &&
@@ -5069,6 +5081,15 @@ pub fn xav_a64_sa_ld_spoff(op: Symbol, ins: Vec<Val>, d: i64, off: i64, sp_off: 
         map_put((if so1a.is_none() { HashMap::new() } else { so1a }), al_wrap((300 + d)), sp_off.get(al_wrap((4000 + off))))
     } else {
         so1a
+    };
+    let so1 = if (al_truthy(&(is_x)) &&
+            (off < 0) &&
+            (off >= -1000) &&
+            (!sp_off.is_none()) &&
+            sp_off.contains_key(al_wrap((7000 + off)))) {
+        map_put((if so1b.is_none() { HashMap::new() } else { so1b }), al_wrap((500 + d)), sp_off.get(al_wrap((7000 + off))))
+    } else {
+        so1b
     };
     let hit380 = if al_truthy(&(is_x)) {
         ((!sp_off.is_none()) && (sp_off.contains_key(380) && (off == sp_off.get(380))))
@@ -5192,7 +5213,12 @@ pub fn xav_a64_spoff_del(so: Val, r: i64) -> Val {
         None
     } else {
         let s0a = (if so.contains_key(al_wrap((300 + r))) { map_del(so, al_wrap((300 + r))) } else { so });
-        let s0b0 = (if s0a.contains_key(al_wrap((500 + r))) { map_del(s0a, al_wrap((500 + r))) } else { s0a });
+        let s0b0a = (if s0a.contains_key(al_wrap((500 + r))) { map_del(s0a, al_wrap((500 + r))) } else { s0a });
+        let s0b0 = if s0b0a.contains_key(al_wrap((550 + r))) {
+            map_del(s0b0a, al_wrap((550 + r)))
+        } else {
+            s0b0a
+        };
         let s0b1 = if (!s0b0.contains_key(5030)) {
             s0b0
         } else {
@@ -5266,6 +5292,10 @@ pub fn xav_a64_spoff_inval_slot(so: Val, lo: i64, hi: i64, drop_all: bool) -> Va
                 (k < 4000) &&
                 (al_truthy(&(drop_all)) || ((al_wrap((k - 4000)) < hi) && (al_wrap((k - 3992)) > lo)))) {
                 map_del(m, k)
+            } else if ((k >= 6000) &&
+                (k < 7000) &&
+                (al_truthy(&(drop_all)) || ((al_wrap((k - 7000)) < hi) && (al_wrap((k - 6992)) > lo)))) {
+                map_del(m, k)
             } else if ((k >= 100) &&
                 (k < 210) &&
                 (v < 0) &&
@@ -5308,6 +5338,8 @@ pub fn xav_a64_spoff_join(a: Val, b: Val) -> Val {
                 if (vb == v) {
                     map_put(acc, k, v)
                 } else if ((k >= 500) && (k < 530) && (v < 2147483648) && (vb < 2147483648)) {
+                    map_put(acc, k, (if (v > vb) { v } else { vb }))
+                } else if ((k >= 6000) && (k < 7000) && (v < 2147483648) && (vb < 2147483648)) {
                     map_put(acc, k, (if (v > vb) { v } else { vb }))
                 } else {
                     acc
@@ -5377,6 +5409,62 @@ pub fn xav_a64_sa_generic_spoff(op: Symbol, ins: Vec<Val>, sp_off: Val, tcm: i64
         }
     } else {
         sp_off
+    }
+}
+
+/// Clear caller-parameter provenance (preserving `gen` bit 10) of `r` on a constant unsigned-bounded `(cmp-i r k)` edge
+/// (`0 <= r <= k < 4096`), since a value in `[0, 4095]` cannot hold a static code/data label address.
+pub fn xav_a64_sa_ult_small_clear(st: Vec<Val>, imap: Vec<Val>, s: i64, i0: i64) -> Vec<Val> {
+    if (i0 < al_wrap((s + 1))) {
+        st
+    } else {
+        let p1 = al_at(imap, al_wrap((i0 - 1)));
+        if (al_eq(head(p1), sym("cmp-i")) &&
+            al_truthy(&(fixnump(xav_i1(p1)))) &&
+            (xav_i1(p1) >= 0) &&
+            (xav_i1(p1) < 30) &&
+            al_truthy(&(fixnump(xav_i2(p1)))) &&
+            (xav_i2(p1) >= 0) &&
+            (xav_i2(p1) < 4096)) {
+            let r = xav_i1(p1);
+            let ov = xav_a64_p_get(r, al_at(st, 0), al_at(st, 1), al_at(st, 2), al_at(st, 3), al_at(st, 4), al_at(st, 5));
+            let nv = (ov & 1024);
+            if (nv == ov) {
+                st
+            } else {
+                let (q0, q1, q2, q3, q4, q5) = xav_a64_p_set(
+    r,
+    nv,
+    al_at(st, 0),
+    al_at(st, 1),
+    al_at(st, 2),
+    al_at(st, 3),
+    al_at(st, 4),
+    al_at(st, 5)
+);
+                vec![
+                    q0,
+                    q1,
+                    q2,
+                    q3,
+                    q4,
+                    q5,
+                    al_at(st, 6),
+                    al_at(st, 7),
+                    al_at(st, 8),
+                    al_at(st, 9),
+                    al_at(st, 10),
+                    al_at(st, 11),
+                    al_at(st, 12),
+                    al_at(st, 13),
+                    al_at(st, 14),
+                    al_at(st, 15),
+                    al_at(st, 16)
+                ]
+            }
+        } else {
+            st
+        }
     }
 }
 

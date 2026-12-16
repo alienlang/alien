@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 99 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 101 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2913,6 +2913,54 @@ func xavA64GcEntryFixGuards(blks any, acc XaiStrSet) XaiStrSet {
 		} else {
 			return acc
 		}
+	}
+}
+
+// Save spilled `500+r` unsigned upper bounds into `7000+off` (`6000..6999`) across `x29` frame stores (`-1000 <= off < 0`).
+func xavA64SaSpoffUbStore(op AlSym, ins []any, soIn any, soOut any) any {
+	if (soIn == nil) {
+		return soOut
+	} else if ((alEq(op, alSym("stur-x")) || alEq(op, alSym("str-x"))) &&
+		alEqual(xavI2(ins), 29) &&
+		(xavI3(ins) < 0) &&
+		(xavI3(ins) >= -1000) &&
+		alTruthy(fixnump(xavI1(ins))) &&
+		alHas(soIn, alWrap((500 + xavI1(ins))))) {
+		return alPut(func() any { if (soOut == nil) { return map[any]any{} }; return soOut }(), alWrap((7000 + xavI3(ins))), alGet(soIn, alWrap((500 + xavI1(ins)))))
+	} else if (alEq(op, alSym("stp-off")) &&
+		alEqual(xavI3(ins), 29) &&
+		alTruthy(fixnump(xavI4(ins))) &&
+		(xavI4(ins) < 0) &&
+		(xavI4(ins) >= -125)) {
+		o1 := alWrap((8 * xavI4(ins)))
+		o2 := alWrap((o1 + 8))
+		r1 := xavI1(ins)
+		r2 := xavI2(ins)
+		s1 := func() any { if (alTruthy(fixnump(r1)) && alHas(soIn, alWrap((500 + r1)))) { return alPut(func() any { if (soOut == nil) { return map[any]any{} }; return soOut }(), alWrap((7000 + o1)), alGet(soIn, alWrap((500 + r1)))) }; return soOut }()
+		if (alTruthy(fixnump(r2)) && alHas(soIn, alWrap((500 + r2)))) {
+			return alPut(func() any { if (s1 == nil) { return map[any]any{} }; return s1 }(), alWrap((7000 + o2)), alGet(soIn, alWrap((500 + r2))))
+		} else {
+			return s1
+		}
+	} else {
+		return soOut
+	}
+}
+
+// Record raw 1-byte unsigned load marker `550+d -> 1` (`0..255`, preserved only across `mov-rr`, cleared on any other op).
+func xavA64SaStepU8idx(op AlSym, ins []any, soIn any, soOut any) any {
+	d := xavI1(ins)
+	if (!(alTruthy(fixnump(d)) && (d >= 0) && (d < 30))) {
+		return soOut
+	} else if (alEq(op, alSym("ldr-b")) || alEq(op, alSym("ldur-b")) || alEq(op, alSym("ldr-rb"))) {
+		return alPut(func() any { if (soOut == nil) { return map[any]any{} }; return soOut }(), alWrap((550 + d)), 1)
+	} else if (alEq(op, alSym("mov-rr")) &&
+		(!(soIn == nil)) &&
+		alTruthy(fixnump(xavI2(ins))) &&
+		alHas(soIn, alWrap((550 + xavI2(ins))))) {
+		return alPut(func() any { if (soOut == nil) { return map[any]any{} }; return soOut }(), alWrap((550 + d)), 1)
+	} else {
+		return soOut
 	}
 }
 
