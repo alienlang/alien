@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 219 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 221 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3841,11 +3841,35 @@ fn xa_be_wasm_mvn_seed_data(ins: Val, l2n: Val, seeds: Val) -> Val {
     }
 }
 
+/// Map `(entry ...)` aliases `aliases` of AIR function `nm` to `nm` in `m`.
+// local
+fn xa_be_wasm_mvn_alias_put(aliases: Val, nm: Val, m: Val) -> Val {
+    if aliases.is_none() {
+        m
+    } else {
+        xa_be_wasm_mvn_alias_put(tail(aliases), nm, map_put(m, head(aliases), nm))
+    }
+}
+
+/// Map `(entry ...)` aliases of every AIR function in `fns` to its canonical name in `m`.
+// local
+fn xa_be_wasm_mvn_alias_map(fns: Val, m: Val) -> Val {
+    if fns.is_none() {
+        m
+    } else {
+        let f = head(fns);
+        let nm = xa_air_fn_name(f);
+        let aliases = xa_be_x64_fn_entry_aliases(xa_air_fn_attrs(f), None);
+        xa_be_wasm_mvn_alias_map(tail(fns), xa_be_wasm_mvn_alias_put(aliases, nm, m))
+    }
+}
+
 /// Compute closed-world set of AIR functions whose `$mvn` global can ever be read (`var-results`, thunks, tail-callees).
 pub fn xa_be_wasm_mvn_obs_set(fns: Val, bclo_flbls: Val, cmod: Val, flm: Val, rlm: Val) -> Val {
     let l0 = xa_be_wasm_mvn_fn_ids(fns, HashMap::new());
     let l1 = (if mapp(flm) { xa_be_wasm_mvn_flm_map(map_keys(flm), flm, l0) } else { l0 });
-    let l2n = (if mapp(rlm) { xa_be_wasm_mvn_rlm_map(map_keys(rlm), rlm, l1) } else { l1 });
+    let l2 = (if mapp(rlm) { xa_be_wasm_mvn_rlm_map(map_keys(rlm), rlm, l1) } else { l1 });
+    let l2n = xa_be_wasm_mvn_alias_map(fns, l2);
     let sc = xa_be_wasm_mvn_scan_fns(fns, l2n, HashMap::new(), HashMap::new());
     let s1 = xa_be_wasm_mvn_seed_lbls(bclo_flbls, l2n, head(sc));
     let s2 = if cmod.is_none() {

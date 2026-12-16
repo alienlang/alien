@@ -2261,11 +2261,24 @@
            (hit (if (and (pairp x) (fx= (car x) 47) (stringp (nth 1 x))) (get l2n (nth 1 x)) nil)))
       (xa-be-wasm-mvn-seed-data (cdr ins) l2n (if (null hit) seeds (put seeds hit t))))))
 
+;; Map `(entry ...)` aliases `aliases` of AIR function `nm` to `nm` in `m`.
+(def- xa-be-wasm-mvn-alias-put (aliases nm m)
+  (if (null aliases) m (xa-be-wasm-mvn-alias-put (cdr aliases) nm (put m (car aliases) nm))))
+
+;; Map `(entry ...)` aliases of every AIR function in `fns` to its canonical name in `m`.
+(def- xa-be-wasm-mvn-alias-map (fns m)
+  (if (null fns)
+    m
+    (let* ((f (car fns)) (nm (xa-air-fn-name f))
+           (aliases (xa-be-x64-fn-entry-aliases (xa-air-fn-attrs f) nil)))
+      (xa-be-wasm-mvn-alias-map (cdr fns) (xa-be-wasm-mvn-alias-put aliases nm m)))))
+
 ;; Compute closed-world set of AIR functions whose `$mvn` global can ever be read (`var-results`, thunks, tail-callees).
 (def xa-be-wasm-mvn-obs-set (fns bclo-flbls cmod flm rlm)
   (let* ((l0 (xa-be-wasm-mvn-fn-ids fns (map)))
          (l1 (if (mapp flm) (xa-be-wasm-mvn-flm-map (map-keys flm) flm l0) l0))
-         (l2n (if (mapp rlm) (xa-be-wasm-mvn-rlm-map (map-keys rlm) rlm l1) l1))
+         (l2 (if (mapp rlm) (xa-be-wasm-mvn-rlm-map (map-keys rlm) rlm l1) l1))
+         (l2n (xa-be-wasm-mvn-alias-map fns l2))
          (sc (xa-be-wasm-mvn-scan-fns fns l2n (map) (map)))
          (s1 (xa-be-wasm-mvn-seed-lbls bclo-flbls l2n (car sc)))
          (s2 (if (null cmod) s1 (xa-be-wasm-mvn-seed-data (xa-norm-insts (xa-cmod-xcmdata cmod)) l2n s1))))

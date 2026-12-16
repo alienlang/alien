@@ -1,0 +1,126 @@
+;; regress: modes=o2
+;; Pins Wasm32 `$mvn` observability for `(entry ...)` aliases (`xa-be-wasm-mvn-obs-set` -> `xa-be-wasm-mvn-alias-map`):
+;; First-class `not` (alias `rt_b_not` of `rt_b_null`) MUST reset `$mvn = 1` on return even when the program NEVER
+;; mentions `null`, across `funcall` and `apply` after 2-value and 3-value calls, matching native x86-64 across
+;; `-O1`, `-O2`, `--wasm-compact`, and `--wasm-embedded`.
+
+;; Trim trailing CR/LF characters from a string.
+(def- wnm-trim ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (fx> n 0) (or (fx= (byte s (fx- n 1)) 10) (fx= (byte s (fx- n 1)) 13)))
+      (wnm-trim (sub s 0 (fx- n 1)))
+      s)))
+
+;; Run a subprocess and require exit code 0, returning stdout.
+(def- wnm-exec-ok ((lbl str) (cmd (list str))) -> str !exec
+  (let* ((r (sys-exec cmd ""))
+         (rc (at r 0))
+         (out (at r 1))
+         (err (at r 2)))
+    (if (fx= rc 0)
+      out
+      (error (cat "wasm32_first_class_not_mvn: " lbl " failed (rc=" (str rc) "): " err "\n" out)))))
+
+;; Discover an optional host executable via PATH.
+(def- wnm-find-bin ((name str)) -> str !exec
+  (let ((r (sys-exec (list "/bin/sh" "-c" (cat "command -v " name " 2>/dev/null || true")) "")))
+    (wnm-trim (at r 1))))
+
+;; Inner fixture using ONLY first-class `not` (zero mention of `null` anywhere) via `funcall` and `apply` after
+;; 2-value and 3-value multi-value calls.
+(def- wnm-src () -> str
+  (cat
+    "(def- mk2 () (values 10 20))\n"
+    "(def- mk3 () (values 1 2 3))\n"
+    "(def- alt-fn (v) v)\n"
+    "(def- pick-fn ((i i64) f1 f2) (if (fx= i 0) f1 f2))\n"
+    "(def- run-fc (h g x)\n"
+    "  (bind (a b) (funcall h)\n"
+    "    (bind (c d) (funcall g x)\n"
+    "      (list a b c d))))\n"
+    "(def- run-ap (h g xs)\n"
+    "  (bind (a b c) (apply h '())\n"
+    "    (bind (d e f) (apply g xs)\n"
+    "      (list a b c d e f))))\n"
+    "(def xa-cli-main () !io\n"
+    "  (let* ((z (fx- (len (list 1)) 1))\n"
+    "         (f2 (pick-fn z mk2 mk3))\n"
+    "         (f3 (pick-fn z mk3 mk2))\n"
+    "         (g1 (pick-fn z not alt-fn))\n"
+    "         (g2 not)\n"
+    "         (r1 (run-fc f2 g1 nil))\n"
+    "         (r2 (run-fc f2 g2 t))\n"
+    "         (r3 (run-ap f3 g1 '(nil)))\n"
+    "         (r4 (run-ap f3 g2 '(t))))\n"
+    "    (print (format-sexp (list r1 r2 r3 r4)))\n"
+    "    0))\n"))
+
+;; Node `node:wasi` runner executing each Wasm32 binary under `alien_wasm_gc_stress(1)` (when exported) and
+;; asserting byte-exact stdout parity with native x86-64.
+(def- wnm-wasi-js () -> str
+  (cat
+    "import fs from 'node:fs';\n"
+    "import { WASI } from 'node:wasi';\n"
+    "const want = process.argv[2];\n"
+    "const paths = process.argv.slice(3);\n"
+    "const dec = new TextDecoder();\n"
+    "for (const p of paths) {\n"
+    "  const wasi = new WASI({ version: 'preview1', returnOnExit: true });\n"
+    "  let out = '', inst;\n"
+    "  const imp = { ...wasi.wasiImport };\n"
+    "  imp.fd_write = (fd, iovs, len, nw) => {\n"
+    "    const dv = new DataView(inst.exports.memory.buffer), u8 = new Uint8Array(inst.exports.memory.buffer);\n"
+    "    let tot = 0;\n"
+    "    for (let i = 0; i < len; i++) {\n"
+    "      const ptr = dv.getUint32(iovs + i * 8, true), n = dv.getUint32(iovs + i * 8 + 4, true);\n"
+    "      if (fd === 1) out += dec.decode(u8.subarray(ptr, ptr + n));\n"
+    "      tot += n;\n"
+    "    }\n"
+    "    dv.setUint32(nw, tot, true); return 0;\n"
+    "  };\n"
+    "  inst = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(p)), { wasi_snapshot_preview1: imp });\n"
+    "  if (typeof inst.exports.alien_wasm_gc_stress === 'function') inst.exports.alien_wasm_gc_stress(1);\n"
+    "  const rc = wasi.start(inst);\n"
+    "  if (rc !== 0 || out.trim() !== want) {\n"
+    "    throw new Error(p + ': rc=' + rc + ' got=' + JSON.stringify(out.trim()) + ' want=' + JSON.stringify(want));\n"
+    "  }\n"
+    "}\n"
+    "console.log('WASM32_NOT_MVN_OK');\n"))
+
+;; Compile and run native x86-64 and all four Wasm32 modes in scratch dir `dir`.
+(def- wnm-run-all ((dir str)) -> i64 (!io !fs !exec)
+  (let* ((src (cat dir "/not_mvn.aln"))
+         (xbin (cat dir "/not_mvn_x64"))
+         (wjs (cat dir "/run_wasi.mjs"))
+         (w1 (cat dir "/not_mvn_o1.wasm"))
+         (w2 (cat dir "/not_mvn_o2.wasm"))
+         (w3 (cat dir "/not_mvn_cmp.wasm"))
+         (w4 (cat dir "/not_mvn_emb.wasm"))
+         (want "((10 20 t nil) (10 20 nil nil) (1 2 3 t nil nil) (1 2 3 nil nil nil))")
+         (_w1 (write-file src (wnm-src)))
+         (_w2 (write-file wjs (wnm-wasi-js)))
+         (_cx (wnm-exec-ok "x64 -O2" (list "./build/alien" "-O2" "--file" src "--bin" xbin)))
+         (xout (wnm-trim (wnm-exec-ok "x64 run" (list xbin))))
+         (_chkx (if (equal xout want) t (error (cat "x64 mismatch: got=" xout " want=" want))))
+         (_c1 (wnm-exec-ok "wasm -O1"
+                (list "./build/alien" "-O1" "--target" "wasm32-wasi" "--verify-ir" "--file" src "--out-obj" w1)))
+         (_c2 (wnm-exec-ok "wasm -O2"
+                (list "./build/alien" "-O2" "--target" "wasm32-wasi" "--verify-ir" "--file" src "--out-obj" w2)))
+         (_c3 (wnm-exec-ok "wasm --wasm-compact"
+                (list "./build/alien" "-O2" "--target" "wasm32-wasi" "--wasm-compact" "--wasm-strip" "--verify-ir" "--file" src "--out-obj" w3)))
+         (_c4 (wnm-exec-ok "wasm --wasm-embedded"
+                (list "./build/alien" "-O2" "--target" "wasm32-wasi" "--wasm-embedded" "--verify-ir" "--file" src "--out-obj" w4)))
+         (node-bin (wnm-find-bin "node")))
+    (if (fx= (len node-bin) 0)
+      (progn (print-err "[SKIP] wasm32_first_class_not_mvn: node not found") 42)
+      (let ((out (wnm-trim (wnm-exec-ok "node run" (list node-bin wjs xout w1 w2 w3 w4)))))
+        (if (equal out "WASM32_NOT_MVN_OK")
+          42
+          (error (cat "wasm32_first_class_not_mvn: unexpected output: " out)))))))
+
+;; Entry point managing a private scratch directory around the Wasm32 first-class `not` `$mvn` parity test.
+(def main () -> i64 (!io !fs !exec !try)
+  (let* ((dir (wnm-trim (wnm-exec-ok "mktemp" (list "/usr/bin/mktemp" "-d" "/tmp/wasm32-not-mvn.XXXXXXXX"))))
+         (r (xa-try (lambda () (wnm-run-all dir)))))
+    (sys-exec (list "/bin/rm" "-rf" "--" dir) "")
+    (if (eq (at r 0) 'ok) (at r 1) (error (at r 1)))))

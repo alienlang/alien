@@ -1596,11 +1596,12 @@ func xaAirIpaAnyHotLoopOptP(fns any) any {
 	}
 }
 
-// Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init` and `"opt-size"`.
+// Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init`, `"opt-size"`, and `"wasm-compact"`.
 func xaAirIpaHofCaller(fn any, st any) any {
 	if ((!alTruthy(xaAirIpaLoopOptP(fn))) ||
 		alTruthy(xaAirIpaTopInitP(fn)) ||
 		alTruthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size")) ||
+		alTruthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact")) ||
 		(!(alTruthy(xaAirIpaBlksCloNewP(xaAirFnBlocks(fn), 0, alLen(xaAirFnBlocks(fn))))))) {
 		return alCons(fn, st)
 	} else {

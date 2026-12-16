@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 219 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 221 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5113,11 +5113,35 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
+/// Map `(entry ...)` aliases `aliases` of AIR function `nm` to `nm` in `m`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_mvn_alias_put(auto aliases, auto nm, auto m) {
+  if (al_is_null(aliases)) {
+    return m;
+  } else {
+    return xa_be_wasm_mvn_alias_put(al_tail(aliases), nm, al_put(m, al_head(aliases), nm));
+  }
+}
+
+/// Map `(entry ...)` aliases of every AIR function in `fns` to its canonical name in `m`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_mvn_alias_map(auto fns, auto m) {
+  if (al_is_null(fns)) {
+    return m;
+  } else {
+    const auto f = al_head(fns);
+    const auto nm = xa_air_fn_name(f);
+    const auto aliases = xa_be_x64_fn_entry_aliases(xa_air_fn_attrs(f), nullptr);
+    return xa_be_wasm_mvn_alias_map(al_tail(fns), xa_be_wasm_mvn_alias_put(aliases, nm, m));
+  }
+}
+
 /// Compute closed-world set of AIR functions whose `$mvn` global can ever be read (`var-results`, thunks, tail-callees).
 [[nodiscard]] AlVal xa_be_wasm_mvn_obs_set(auto fns, auto bclo_flbls, auto cmod, auto flm, auto rlm) {
   const auto l0 = xa_be_wasm_mvn_fn_ids(fns, AlMap{});
   const auto l1 = al_if(al_is_map(flm), [&]() { return xa_be_wasm_mvn_flm_map(al_map_keys(flm), flm, l0); }, [&]() { return l0; });
-  const auto l2n = al_if(al_is_map(rlm), [&]() { return xa_be_wasm_mvn_rlm_map(al_map_keys(rlm), rlm, l1); }, [&]() { return l1; });
+  const auto l2 = al_if(al_is_map(rlm), [&]() { return xa_be_wasm_mvn_rlm_map(al_map_keys(rlm), rlm, l1); }, [&]() { return l1; });
+  const auto l2n = xa_be_wasm_mvn_alias_map(fns, l2);
   const auto sc = xa_be_wasm_mvn_scan_fns(fns, l2n, AlMap{}, AlMap{});
   const auto s1 = xa_be_wasm_mvn_seed_lbls(bclo_flbls, l2n, al_head(sc));
   const auto s2 = al_if(al_is_null(cmod), [&]() { return s1; }, [&]() { return xa_be_wasm_mvn_seed_data(xa_norm_insts(xa_cmod_xcmdata(cmod)), l2n, s1); });

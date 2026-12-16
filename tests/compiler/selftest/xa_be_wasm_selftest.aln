@@ -2016,8 +2016,189 @@
          (ok-384 (and (null (xa-be-wasm-v-shadow-one fn-384 1024 336 mc-sh))
                       (not (null (xa-be-wasm-v-shadow-one fn-384 1024 335 mc-sh)))
                       (not (null (xa-be-wasm-v-shadow-one fn-384 1024 383 mc-384)))
-                      (null (xa-be-wasm-v-shadow-one fn-384 1024 384 mc-384)))))
-    (and ok-pr ok-ns ok-384)))
+                      (null (xa-be-wasm-v-shadow-one fn-384 1024 384 mc-384))))
+         ;; 4. Non-pointer `h.const` / `l.fix.word` live across call: `mk-fx` retypes them to `i64` (`k = 0`), so
+         ;; `ssp384` (384 B) applies and verifier MUST reject `avail = 383` and accept `avail = 384`, while 1020
+         ;; live fixnum `h.const` defs across a call must NOT be miscounted as 1020 GC roots (`avail = 8192` passes).
+         (fn-k384 (xa-air-mk-fn "v_sh_kconst_384" nil '("val") 0 0
+                    (xa-air-list-to-vec
+                      (list (xa-air-mk-blk 0 "entry" nil
+                              (xa-air-list-to-vec
+                                (list (xa-air-mk-inst '(("c0" "val")) "h.const" '((imm-i 42)) nil nil nil)
+                                      (xa-air-mk-inst '(("r" "val")) "call" '((imm-sym "ext")) nil nil nil)))
+                              (xa-air-mk-term "ret" '((var "c0")) nil nil) nil)))
+                    (put (put (map) "c0" '("c0" "val" nil)) "r" '("r" "val" nil)) nil (put (map) "entry" 0) nil))
+         (ok-k384 (and (not (null (xa-be-wasm-v-shadow-one fn-k384 1024 383 mc-384)))
+                       (null (xa-be-wasm-v-shadow-one fn-k384 1024 384 mc-384))))
+         (kc1020 (xa-be-wasm-st-wc-pad 1020
+                   (list (xa-air-mk-inst '(("r" "val")) "call" '((imm-sym "ext")) nil nil nil))))
+         (fn-k1020 (xa-air-mk-fn "v_sh_kconst_1020" nil '("val") 0 0
+                     (xa-air-list-to-vec
+                       (list (xa-air-mk-blk 0 "entry" nil (xa-air-list-to-vec kc1020)
+                               (xa-air-mk-term "ret"
+                                 (list (list 'var "p1") (list 'var "p1020")) nil nil) nil)))
+                     (xa-be-wasm-st-valtbl-pad 1020 (put (map) "r" '("r" "val" nil)))
+                     nil (put (map) "entry" 0) nil))
+         (ok-k1020 (null (xa-be-wasm-v-shadow-one fn-k1020 1024 8192 mc-sh)))
+         ;; 5. Static non-empty string `imm-data` constant live across call: `mc["dm"]` lets `xa-be-wasm-kconst-map`
+         ;; retype it to `i64` (`k = 0`), so `ssp384` (384 B) applies (`avail = 383` rejected, `384` accepted), while
+         ;; omitting `dm` leaves `k = 1` (`tot = 344 <= 383`, so `avail = 383` would not reject).
+         (fn-kstr (xa-air-mk-fn "v_sh_kstr_384" nil '("val") 0 0
+                    (xa-air-list-to-vec
+                      (list (xa-air-mk-blk 0 "entry" nil
+                              (xa-air-list-to-vec
+                                (list (xa-air-mk-inst '(("c0" "val")) "h.const" '((imm-data "xd_s0")) nil nil nil)
+                                      (xa-air-mk-inst '(("r" "val")) "call" '((imm-sym "ext")) nil nil nil)))
+                              (xa-air-mk-term "ret" '((var "c0")) nil nil) nil)))
+                    (put (put (map) "c0" '("c0" "val" nil)) "r" '("r" "val" nil)) nil (put (map) "entry" 0) nil))
+         (mc-dm (put mc-384 "dm" (put (map) "xd_s0" '("string" "hello"))))
+         (ok-kstr (and (not (null (xa-be-wasm-v-shadow-one fn-kstr 1024 383 mc-dm)))
+                       (null (xa-be-wasm-v-shadow-one fn-kstr 1024 384 mc-dm))
+                       (null (xa-be-wasm-v-shadow-one fn-kstr 1024 383 mc-384)))))
+    (and ok-pr ok-ns ok-384 ok-k384 ok-k1020 ok-kstr)))
+
+;; Populate `valtbl` entries `"p1".."pn"` typed `"val"` for `xa-be-wasm-st-vshadow-norm-checks`.
+(def- xa-be-wasm-st-valtbl-pad (n vt)
+  (if (fx<= n 0)
+    vt
+    (let ((nm (cat "p" (str n))))
+      (xa-be-wasm-st-valtbl-pad (fx- n 1) (put vt nm (list nm "val" nil))))))
+
+;; Verify collecting `(entry ...)` aliases are excluded from `nogc`, multi-alias `(entry "a1" "a2")` registration
+;; covers every alias in `reg-air`/`gc-complement`/`code-lbl-name`, and `xa-be-wasm-mvn-obs-set` maps `(entry ...)`
+;; aliases to canonical function names even when `rlm` self-maps them.
+(def- xa-be-wasm-st-alias-mvn-checks (f-null)
+  (let* ((f-gc (xa-air-mk-fn "rt_b_parse_lisp" '(("x" "val")) '("val") 0 0
+                 (xa-air-list-to-vec
+                   (list (xa-air-mk-blk 0 "entry" '(("x" "val"))
+                           (xa-air-list-to-vec
+                             (list (xa-air-mk-inst '(("r" "val")) "call" '((imm-sym "ext")) nil nil nil)))
+                           (xa-air-mk-term "ret" '((var "r")) nil nil) nil)))
+                 (put (put (map) "x" '("x" "val" nil)) "r" '("r" "val" nil)) nil (put (map) "entry" 0)
+                 (list (list "entry" "rt_parse_lisp_val"))))
+         (ng-cmp (xa-be-wasm-gc-complement (list f-gc) (put (map) "rt_b_parse_lisp" t) (map)))
+         (ng-full (xa-be-wasm-nogc-set (list f-gc)))
+         (ok-gc-al (and (null (get ng-cmp "rt_b_parse_lisp"))
+                        (null (get ng-cmp "rt_parse_lisp_val"))
+                        (null (get ng-full "rt_b_parse_lisp"))
+                        (null (get ng-full "rt_parse_lisp_val"))))
+         ;; Multi-alias `(entry "rt_m_a1" "rt_m_a2")` covers tail aliases in `reg-air`, `gc-complement`, and `mvn-obs-set`.
+         (f-multi (xa-air-mk-fn "rt_b_multi" '(("x" "val")) '("val") 0 0
+                    (xa-air-list-to-vec
+                      (list (xa-air-mk-blk 0 "entry" '(("x" "val")) (xa-air-list-to-vec nil)
+                              (xa-air-mk-term "ret" '((var "x")) nil nil) nil)))
+                    (put (map) "x" '("x" "val" nil)) nil (put (map) "entry" 0)
+                    (list (list "entry" "rt_m_a1" "rt_m_a2"))))
+         (mc0 (put (put (put (put (map) "fns" (map)) "lbl2name" (map)) "thunks" (map)) "nthunk" 0))
+         (mcm (car (xa-be-wasm-reg-air (list f-multi) 9 mc0 nil)))
+         (ngm (xa-be-wasm-gc-complement (list f-multi) (map) (map)))
+         (ok-multi (and (not (null (xa-be-wasm-fn-info "rt_m_a2" mcm)))
+                        (equal (xa-be-wasm-code-lbl-name "rt_m_a2" mcm) "rt_b_multi")
+                        (not (null (get ngm "rt_m_a2")))))
+         ;; `mvn-obs-set` must canonicalize `(entry ...)` aliases even when `rlm` self-maps `"rt_b_not"`.
+         (rlm (put (put (put (map) "rt_b_null" '("rt_b_null" nil 1))
+                        "rt_b_not" '("rt_b_not" nil 1))
+                   "rt_m_a2" '("rt_m_a2" nil 1)))
+         (mo1 (xa-be-wasm-mvn-obs-set (list f-null) '("rt_b_not") nil nil rlm))
+         (mo2 (xa-be-wasm-mvn-obs-set (list f-multi) '("rt_m_a2") nil nil rlm))
+         (ok-mvn (and (not (null (get mo1 "rt_b_null")))
+                      (not (null (get mo2 "rt_b_multi"))))))
+    (and ok-gc-al ok-multi ok-mvn)))
+
+;; Verify `(entry ...)` alias registration (`xa-be-wasm-reg-air`, `xa-be-wasm-code-lbl-name`, `xa-be-wasm-gc-complement`,
+;; thunk deduplication), `h.mv.call` / `rt_b_par_run` / `rt_b_force` hot-loop HOF propagation, and `"wasm-compact"`
+;; caller gating in `xa-air-ipa-spec-hof`.
+(def- xa-be-wasm-st-entry-mv-ipa-checks ()
+  (let* ((f-null (xa-air-mk-fn "rt_b_null" '(("x" "val")) '("val") 0 0
+                   (xa-air-list-to-vec
+                     (list (xa-air-mk-blk 0 "entry" '(("x" "val")) (xa-air-list-to-vec nil)
+                             (xa-air-mk-term "ret" '((var "x")) nil nil) nil)))
+                   (put (map) "x" '("x" "val" nil)) nil (put (map) "entry" 0)
+                   (list "noguard" (list "entry" "rt_b_not"))))
+         (mc0 (put (put (put (put (map) "fns" (map)) "lbl2name" (map)) "thunks" (map)) "nthunk" 0))
+         (mc1 (car (xa-be-wasm-reg-air (list f-null) 7 mc0 nil)))
+         (s1 (xa-be-wasm-thunk-slot (xa-be-wasm-code-lbl-name "rt_b_not" mc1) mc1))
+         (s2 (xa-be-wasm-thunk-slot (xa-be-wasm-code-lbl-name "rt_b_null" (cdr s1)) (cdr s1)))
+         (ng (xa-be-wasm-gc-complement (list f-null) (map) (map)))
+         (ok-ent (and (not (null (xa-be-wasm-fn-info "rt_b_not" mc1)))
+                      (equal (xa-be-wasm-fn-info "rt_b_not" mc1) (xa-be-wasm-fn-info "rt_b_null" mc1))
+                      (equal (xa-be-wasm-code-lbl-name "rt_b_not" mc1) "rt_b_null")
+                      (fx= (car s1) (car s2))
+                      (not (null (get ng "rt_b_not")))))
+         ;; `h.mv.call`, `rt_b_par_run`, and `rt_b_force` inside hot loops keep >100-inst callbacks hot (not `opt-size`).
+         (pad105 (xa-be-wasm-st-wc-pad 105 nil))
+         (mv-lp (xa-be-wasm-st-wc-mk-fn "mv_loop"
+                  (list (xa-air-mk-blk 0 "entry" nil
+                          (xa-air-list-to-vec
+                            (list (xa-air-mk-inst '(("r0" "val") ("r1" "val")) "h.mv.call"
+                                    '((var "f") (var "x")) nil nil nil)))
+                          (xa-air-mk-term "jump" '((blk-ref "entry" nil)) nil nil) nil))
+                  (put (map) "entry" 0)))
+         (par-lp (xa-be-wasm-st-wc-mk-fn "par_loop"
+                   (list (xa-air-mk-blk 0 "entry" nil
+                           (xa-air-list-to-vec
+                             (list (xa-air-mk-inst '(("r" "val")) "call.rt"
+                                     '((imm-sym "rt_b_par_run") (var "ts")) nil nil nil)))
+                           (xa-air-mk-term "jump" '((blk-ref "entry" nil)) nil nil) nil))
+                   (put (map) "entry" 0)))
+         (frc-lp (xa-be-wasm-st-wc-mk-fn "frc_loop"
+                   (list (xa-air-mk-blk 0 "entry" nil
+                           (xa-air-list-to-vec
+                             (list (xa-air-mk-inst '(("r" "val")) "call.rt"
+                                     '((imm-sym "rt_b_force") (var "fut")) nil nil nil)))
+                           (xa-air-mk-term "jump" '((blk-ref "entry" nil)) nil nil) nil))
+                   (put (map) "entry" 0)))
+         (f-mv (xa-air-mod-funcs (xa-obj-wasm-compact-o2-mod
+                 (xa-air-mk-mod "m_mv" nil
+                   (list (xa-be-wasm-st-wc-mk-setup "setup_mv" "cb_mv" pad105) mv-lp
+                         (xa-be-wasm-st-wc-mk-branchy "cb_mv")) nil))))
+         (f-par (xa-air-mod-funcs (xa-obj-wasm-compact-o2-mod
+                  (xa-air-mk-mod "m_par" nil
+                    (list (xa-be-wasm-st-wc-mk-setup "setup_par" "cb_par" pad105) par-lp
+                          (xa-be-wasm-st-wc-mk-branchy "cb_par")) nil))))
+         (f-frc (xa-air-mod-funcs (xa-obj-wasm-compact-o2-mod
+                  (xa-air-mk-mod "m_frc" nil
+                    (list (xa-be-wasm-st-wc-mk-setup "setup_frc" "cb_frc" pad105) frc-lp
+                          (xa-be-wasm-st-wc-mk-branchy "cb_frc")) nil))))
+         (ok-mv (and (not (xa-be-wasm-st-wc-has-attr f-mv "cb_mv" "opt-size"))
+                     (not (xa-be-wasm-st-wc-has-attr f-par "cb_par" "opt-size"))
+                     (not (xa-be-wasm-st-wc-has-attr f-frc "cb_frc" "opt-size"))))
+         ;; Mixed module with hot non-compact fns + a `"wasm-compact"` caller: `xa-air-ipa-spec-hof` must skip the
+         ;; `"wasm-compact"` caller (3 fns, 0 clones), while the identical hot caller without `"wasm-compact"`
+         ;; DOES specialize (4 fns, 1 clone).
+         (hof-b (xa-air-list-to-vec
+                  (list (xa-air-mk-blk 0 "entry" '(("f" "val") ("x" "val"))
+                          (xa-air-list-to-vec
+                            (list (xa-air-mk-inst '(("r" "val")) "call.clo" '((var "f") (var "x")) nil nil nil)))
+                          (xa-air-mk-term "ret" '((var "r")) nil nil) nil))))
+         (hof-fn (xa-air-opt-rebuild-fn
+                   (xa-air-mk-fn "hof" '(("f" "val") ("x" "val")) '("val") 0 0 hof-b (map) nil (map) '("loop-opt"))
+                   hof-b))
+         (cb-b (xa-air-list-to-vec
+                 (list (xa-air-mk-blk 0 "entry" '(("x" "val")) (xa-air-list-to-vec nil)
+                         (xa-air-mk-term "ret" '((var "x")) nil nil) nil))))
+         (cb-fn (xa-air-opt-rebuild-fn
+                  (xa-air-mk-fn "cb1" '(("x" "val")) '("val") 0 0 cb-b (map) nil (map) '("loop-opt"))
+                  cb-b))
+         (cc-b (xa-air-list-to-vec
+                 (list (xa-air-mk-blk 0 "entry" '(("x" "val"))
+                         (xa-air-list-to-vec
+                           (list (xa-air-mk-inst '(("c" "val")) "h.clo.new" '((imm-sym "cb1")) nil nil nil)
+                                 (xa-air-mk-inst '(("r" "val")) "call"
+                                   '((imm-sym "hof") (var "c") (var "x")) nil nil nil)))
+                         (xa-air-mk-term "ret" '((var "r")) nil nil) nil))))
+         (cmp-caller (xa-air-opt-rebuild-fn
+                       (xa-air-mk-fn "cmp_caller" '(("x" "val")) '("val") 0 0 cc-b (map) nil (map)
+                         '("loop-opt" "wasm-compact"))
+                       cc-b))
+         (hot-caller (xa-air-opt-rebuild-fn
+                       (xa-air-mk-fn "hot_caller" '(("x" "val")) '("val") 0 0 cc-b (map) nil (map) '("loop-opt"))
+                       cc-b))
+         (ipa-cmp (xa-air-ipa-spec-hof (list hof-fn cb-fn cmp-caller) (map)))
+         (ipa-hot (xa-air-ipa-spec-hof (list hof-fn cb-fn hot-caller) (map)))
+         (ok-ipa (and (fx= (xa-list-len ipa-cmp) 3) (fx= (xa-list-len ipa-hot) 4)))
+         (ok-am (xa-be-wasm-st-alias-mvn-checks f-null)))
+    (and ok-ent ok-mv ok-ipa ok-am)))
 
 ;; CLI self-test (`--call xa-be-wasm-linear-alloc-cf-selftest-cli`) verifying direct O(M + S log S + V log V)
 ;; shadow-slot linear-scan allocation, skew-heap subtree retention (M07), hybrid <=/> 2^20 threshold dispatch,
@@ -2086,8 +2267,9 @@
          (ok-wc (xa-be-wasm-st-wc-o2-gate-checks))
          (ok-hof (xa-be-wasm-st-wc-rt-hof-checks))
          (ok-vsn (xa-be-wasm-st-vshadow-norm-checks))
+         (ok-emi (xa-be-wasm-st-entry-mv-ipa-checks))
          (ok (and ok-ov ok-mh ok-pa ok-sh ok-bnd ok-lo ok-hi ok-sc
-                  ok-cfa ok-cfb ok-cfc ok-cfd ok-cfm1 ok-cfm2 ok-cfw ok-su ok-li ok-wc ok-hof ok-vsn)))
+                  ok-cfa ok-cfb ok-cfc ok-cfd ok-cfm1 ok-cfm2 ok-cfw ok-su ok-li ok-wc ok-hof ok-vsn ok-emi)))
     (if ok
       (progn
         (print (cat "[PASS] xa-be-wasm-linear-alloc-cf-selftest-cli (slot-ms=" (str dt-sc-ms) " cf-ms=" (str dt-cf-ms) ")"))
@@ -2099,6 +2281,6 @@
                     " cfa=" (str ok-cfa) " cfb=" (str ok-cfb) " cfc=" (str ok-cfc) " cfd=" (str ok-cfd)
                     " cfm1=" (str ok-cfm1) " cfm2=" (str ok-cfm2) " cfw=" (str ok-cfw)
                     " su=" (str ok-su) " li=" (str ok-li) " wc=" (str ok-wc)
-                    " hof=" (str ok-hof) " vsn=" (str ok-vsn)
+                    " hof=" (str ok-hof) " vsn=" (str ok-vsn) " emi=" (str ok-emi)
                     " slot-ms=" (str dt-sc-ms) " cf-ms=" (str dt-cf-ms)))
         1))))

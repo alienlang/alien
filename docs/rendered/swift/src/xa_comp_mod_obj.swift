@@ -3225,7 +3225,9 @@ private func xaObjWcRtHofP(_ cn: Any?) -> Any? {
             cn == "rt_b_xa_try" ||
             cn == "rt_b_pmap" ||
             cn == "rt_b_pmap_vec" ||
-            cn == "rt_b_pfold"))
+            cn == "rt_b_pfold" ||
+            cn == "rt_b_par_run" ||
+            cn == "rt_b_force"))
 }
 
 /// Scan AIR-H instructions `i..n-1` of `fnm`, returning `(list lr-p clo-call-p cmap cs clo-m)`.
@@ -3249,6 +3251,7 @@ private func xaObjWcScanInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ fnm: Any?, 
             return xaObjWcScanInsts(insts, i + 1, n, fnm, fnSet, lrP, ccP, e.0, e.1, cm2)
         } else if (op == "call.clo" ||
             op == "h.call.clo" ||
+            op == "h.mv.call" ||
             (op == "call.rt" && xaObjWcRtHofP(xaAirVCalleeName(args)) != nil)) {
             return xaObjWcScanInsts(insts, i + 1, n, fnm, fnSet, lrP, true, cmap, cs, cloM)
         } else {

@@ -6260,7 +6260,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   if ((nv <= max_slots) && ((avail_bytes <= int64_t{0}) || (worst_tot <= avail_bytes))) {
     return nullptr;
   } else {
-    const auto cfg = xa_be_wasm_cfg_info(blks, vt);
+    const auto kcs = xa_be_wasm_kconst_map(
+      blks,
+      nb,
+      al_if(al_is_null(al), [&]() { return AlMap{}; }, [&]() { return al_nth(int64_t{1}, al); }),
+      al_if(al_is_null(mc), [&]() { return nullptr; }, [&]() { return al_get(mc, "dm"); })
+    );
+    const auto kc = al_head(kcs);
+    const auto lvtbl = al_if((al_len(al_tail(kcs)) == int64_t{0}), [&]() { return vt; }, [&]() { return xa_be_wasm_kconst_valtbl(al_map_keys(al_tail(kcs)), vt); });
+    const auto cfg = xa_be_wasm_cfg_info(blks, lvtbl);
     const auto livein = xa_be_wasm_live_fix(al_nth(int64_t{2}, cfg), AlMap{}, nb);
     const auto across = xa_be_wasm_across_all(
       blks,
@@ -6268,7 +6276,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       livein,
       int64_t{0},
       nb,
-      vt,
+      lvtbl,
       nogc,
       AlMap{}
     );
@@ -6278,7 +6286,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       if (!al_truthy(has_call)) {
         return int64_t{0};
       } else {
-        const auto kc = al_head(xa_be_wasm_kconst_map(blks, nb, al_nth(int64_t{1}, al), nullptr));
         [[maybe_unused]] const auto _x_th_1 = xa_be_wasm_build_trees(blks, nb, kc, AlMap{}, al_head(sl));
         [[maybe_unused]] const auto _x_th_2 = xa_be_wasm_est_nlocals(nloc_raw, kc, AlMap{}, _x_th_1);
         [[maybe_unused]] const auto _x_th_3 = al_fx_add(ntemp, _x_th_2);

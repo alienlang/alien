@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 255 fns, 0 structs | 1 effectful]
+// [Alien pure view (js) | 256 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1501,14 +1501,26 @@ function xaBeWasmGcClose(work, rev, gcs) {
   }
 }
 
-/** Known functions outside the collecting set. */
+/** Register `(entry ...)` aliases `aliases` with value `v` in map `m`. */
+// local
+function xaBeWasmRegEntryAliases(aliases, v, m) {
+  if ((aliases === null)) {
+    return m;
+  } else {
+    return xaBeWasmRegEntryAliases(tail(aliases), v, mapPut(m, head(aliases), v));
+  }
+}
+
+/** Known functions outside the collecting set (including `(entry ...)` aliases). */
 function xaBeWasmGcComplement(fns, gcs, m) {
   if ((fns === null)) {
     return m;
   } else if ((!((gcs.get(xaAirFnName(head(fns))) ?? null) === null))) {
     return xaBeWasmGcComplement(tail(fns), gcs, m);
   } else {
-    return xaBeWasmGcComplement(tail(fns), gcs, mapPut(m, xaAirFnName(head(fns)), true));
+    const f = head(fns);
+    const m1 = xaBeWasmRegEntryAliases(xaBeX64FnEntryAliases(xaAirFnAttrs(f), null), true, mapPut(m, xaAirFnName(f), true));
+    return xaBeWasmGcComplement(tail(fns), gcs, m1);
   }
 }
 
@@ -3884,12 +3896,13 @@ function xaBeWasmDataLbls(ins, m) {
   }
 }
 
-/** Register AIR callables, enabling native fixed multi-results only for user code. */
+/** Register AIR callables (and `(entry ...)` label aliases), enabling native fixed multi-results only for user code. */
 function xaBeWasmRegAir(fns, idx, mc, userP) {
   if ((fns === null)) {
     return cons(mc, idx);
   } else {
     const f = head(fns);
+    const nm = xaAirFnName(f);
     const rets = xaAirFnRets(f);
     const varP = xaAirVHasAttrP(xaAirFnAttrs(f), "var-results");
     const rec = [
@@ -3911,7 +3924,17 @@ function xaBeWasmRegAir(fns, idx, mc, userP) {
           : null
       )
     ];
-    return xaBeWasmRegAir(tail(fns), al_wrap((idx + 1n)), mapPut(mc, "fns", mapPut((mc.get("fns") ?? null), xaAirFnName(f), rec)), userP);
+    const aliases = xaBeX64FnEntryAliases(xaAirFnAttrs(f), null);
+    const fm = xaBeWasmRegEntryAliases(aliases, rec, mapPut((mc.get("fns") ?? null), nm, rec));
+    const mc1 = (
+      (aliases === null)
+        ? mapPut(mc, "fns", fm)
+        : (() => {
+          const ea0 = (mc.get("entry-alias") ?? null);
+          return mapPut(mapPut(mc, "fns", fm), "entry-alias", xaBeWasmRegEntryAliases(aliases, nm, ((ea0 === null) ? new Map() : ea0)));
+        })()
+    );
+    return xaBeWasmRegAir(tail(fns), al_wrap((idx + 1n)), mc1, userP);
   }
 }
 
@@ -4359,19 +4382,20 @@ function xaBeWasmCompileModOptsV(cmod, lmod, topFn, fnLblMap, dataMap, libP, lib
     const __th_7 = xaBeWasmMput("raw-lbls", new Map(), __th_6);
     const __th_8 = xaBeWasmMput("f64-lbls", new Map(), __th_7);
     const __th_9 = xaBeWasmMput("caps", caps, __th_8);
-    const __th_10 = xaBeWasmMput("wasi", wasi, __th_9);
-    const __th_11 = xaBeWasmMput("lib-p", libP, __th_10);
-    const __th_12 = xaBeWasmMput("imports", nth(1n, ei), __th_11);
-    const __th_13 = xaBeWasmMput("types", mapPut(mapPut(new Map(), formatSexp(cons([126n, 127n, 127n], [126n])), 0n), formatSexp(cons(null, null)), 1n), __th_12);
-    const __th_14 = xaBeWasmMput("ntypes", 2n, __th_13);
-    const __th_15 = xaBeWasmMput("typelist", [[null, null], [[126n, 127n, 127n], [126n]]], __th_14);
-    const __th_16 = xaBeWasmMput("flm-any", fnLblMap, __th_15);
-    const __th_17 = xaBeWasmMput("wo", nth(8n, td), __th_16);
-    const __th_18 = xaBeWasmMput("mcu-nogc", mcuOk, __th_17);
-    const __th_19 = xaBeWasmMput("compact-tc", ctcOk, __th_18);
-    const __th_20 = xaBeWasmMput("wleaf-map", tail(wlPr), __th_19);
-    const __th_21 = xaBeWasmMput("par-workers", xaBeWasmReadParWorkers(), __th_20);
-    return xaBeWasmMput("nursery", (numberp(nurseryBytes) ? nurseryBytes : 4194304n), __th_21);
+    const __th_10 = xaBeWasmMput("dm", dataMap, __th_9);
+    const __th_11 = xaBeWasmMput("wasi", wasi, __th_10);
+    const __th_12 = xaBeWasmMput("lib-p", libP, __th_11);
+    const __th_13 = xaBeWasmMput("imports", nth(1n, ei), __th_12);
+    const __th_14 = xaBeWasmMput("types", mapPut(mapPut(new Map(), formatSexp(cons([126n, 127n, 127n], [126n])), 0n), formatSexp(cons(null, null)), 1n), __th_13);
+    const __th_15 = xaBeWasmMput("ntypes", 2n, __th_14);
+    const __th_16 = xaBeWasmMput("typelist", [[null, null], [[126n, 127n, 127n], [126n]]], __th_15);
+    const __th_17 = xaBeWasmMput("flm-any", fnLblMap, __th_16);
+    const __th_18 = xaBeWasmMput("wo", nth(8n, td), __th_17);
+    const __th_19 = xaBeWasmMput("mcu-nogc", mcuOk, __th_18);
+    const __th_20 = xaBeWasmMput("compact-tc", ctcOk, __th_19);
+    const __th_21 = xaBeWasmMput("wleaf-map", tail(wlPr), __th_20);
+    const __th_22 = xaBeWasmMput("par-workers", xaBeWasmReadParWorkers(), __th_21);
+    return xaBeWasmMput("nursery", (numberp(nurseryBytes) ? nurseryBytes : 4194304n), __th_22);
   })();
   const mc0b = (
     al_truthy(wasi)

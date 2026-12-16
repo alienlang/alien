@@ -4061,7 +4061,9 @@ xa_obj_wc_rt_hof_p(Cn) ->
             (Cn =:= "rt_b_xa_try") orelse
             (Cn =:= "rt_b_pmap") orelse
             (Cn =:= "rt_b_pmap_vec") orelse
-            (Cn =:= "rt_b_pfold"))).
+            (Cn =:= "rt_b_pfold") orelse
+            (Cn =:= "rt_b_par_run") orelse
+            (Cn =:= "rt_b_force"))).
 
 %% Scan AIR-H instructions `i..n-1` of `fnm`, returning `(list lr-p clo-call-p cmap cs clo-m)`.
 % local
@@ -4115,6 +4117,7 @@ xa_obj_wc_scan_insts(Insts, I, N, Fnm, FnSet, LrP, CcP, Cmap, Cs, CloM) ->
                     );
                     false -> case ((Op =:= "call.clo") orelse
                         (Op =:= "h.call.clo") orelse
+                        (Op =:= "h.mv.call") orelse
                         ((Op =:= "call.rt") andalso al_truthy(xa_obj_wc_rt_hof_p(xa_air_v_callee_name(Args))))) of
                         true -> xa_obj_wc_scan_insts(Insts, al_wrap((I + 1)), N, Fnm, FnSet, LrP, true, Cmap, Cs, CloM);
                         false -> xa_obj_wc_scan_insts(Insts, al_wrap((I + 1)), N, Fnm, FnSet, LrP, CcP, Cmap, Cs, CloM)
