@@ -271,11 +271,8 @@
           ;; +0.0 uses dependency-breaking pxor; leaf clones materialize non-zero bits via r11+movq (zero pool data),
           ;; while ordinary functions share deduplicated RIP-relative pool entries.
           (let* ((a1 (xa-air-v-op-arg1 src-op))
-                 (bits (if (eq (xa-air-v-op-tag src-op) 'imm-f) (xa-be-a64-imm-f-bits a1) a1))
-                 (dx (xa-be-x64-op-xmm-id d0-xloc)))
-            (if (and (not (equal bits 0)) (mapp data-map) (has data-map 'xa-leaf-clone-ctx))
-              (->> st (xa-be-x64-emit (list 4 11 bits)) (xa-be-x64-emit (list 79 dx 11)))
-              (xa-be-x64-emit-f64-bits-xmm bits dx st))))
+                 (bits (if (eq (xa-air-v-op-tag src-op) 'imm-f) (xa-be-a64-imm-f-bits a1) a1)))
+            (xa-be-x64-emit-f64-bits-xmm bits (xa-be-x64-op-xmm-id d0-xloc) (not (null (xa-be-leaf-ctx-of data-map))) st)))
          ((and (equal dty "f32") (eq (xa-air-v-op-tag src-op) 'imm-f))
           (let* ((dx (xa-be-x64-op-xmm-id d0-xloc))
                  (tx (if (fx>= dx 0) dx (xa-be-x64-pick-xmm-temp fr nil)))

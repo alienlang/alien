@@ -2207,6 +2207,1994 @@
              (not (xa-be-leaf-rw-single-entry-p rmpcb "entry" "ffo" 1)))
         t))))
 
+;; Wave G2-3 selftests: R18cse pure-op CSE (intra-block & cross-block dom `(l.shr _ 3)`/`l.i64.to.ptr`, attr
+;; preservation, refined `l.sar` non-widening), Rule (g) guarded `1 fast + K slow` `ffi-ptr-add` induction (positive
+;; 2-pred & R0-split 3-pred + negative unchecked/overflow/positivity), `l.cvt.i64.f64` leaf support on x86-64 (op 93)
+;; and AArch64 (`fcvtzs-xd`), dead caller-stack param elimination in `"leaf-c-abi"`, and coalesced signed 61-bit `i64`
+;; entry guards across 6-GPR SysV, Win64, and AArch64.
+(def xa-be-leaf-st-cnt-air-op (fn op)
+  (xa-be-leaf-st-cnt-air-blks (xa-air-fn-blocks fn) 0 op 0))
+(def xa-be-leaf-st-cnt-air-blks (bs i op n)
+  (if (fx>= i (xa-air-v-nblks bs)) n
+    (xa-be-leaf-st-cnt-air-blks bs (fx+ i 1) op
+      (xa-be-leaf-st-cnt-air-is (xa-air-blk-insts (xa-air-v-blk-at bs i)) 0 op n))))
+(def xa-be-leaf-st-cnt-air-is (is k op n)
+  (if (fx>= k (xa-air-v-ninsts is)) n
+    (xa-be-leaf-st-cnt-air-is is (fx+ k 1) op
+      (if (equal (xa-be-leaf-rw-op (xa-air-v-inst-at is k)) op) (fx+ n 1) n))))
+
+(def xa-be-leaf-st-g2w3-cases ()
+  (let* (;; 1. R18cse: duplicate `(l.shr q 3)` + `(l.i64.to.ptr _)` intra-block & across dominating blocks; distinct attrs stay distinct.
+         (fcse (xa-be-leaf-st-fn
+                 "(air-module m (func f ((p val) (flag val)) -> (val) (attrs (effects read) (caps ffi))
+                    (block entry ((p val) (flag val))
+                      (= (pw i64) (l.val.bits p)) (= (fw i64) (l.val.bits flag))
+                      (= (b0 i64) (l.shr pw (i 3))) (= (p0 ptr) (l.i64.to.ptr b0) (cap ffi))
+                      (= (b1 i64) (l.shr pw (i 3))) (= (p1 ptr) (l.i64.to.ptr b1) (cap ffi))
+                      (= (v0 i64) (l.load (type i64) p0 (i 0))) (= (v1 i64) (l.load (type i64) p1 (i 8)))
+                      (= (c b1) (l.ne fw (i 0))) (br c b_dom b_exit))
+                    (block b_dom ()
+                      (= (b2 i64) (l.shr pw (i 3))) (= (p2 ptr) (l.i64.to.ptr b2) (cap ffi))
+                      (= (v2 i64) (l.load (type i64) p2 (i 16)))
+                      (= (s i64) (l.add v0 v2)) (= (sr i64) (l.and s (i 1023))) (= (sh i64) (l.shl sr (i 3)))
+                      (= (rv val) (l.fix.word sh) (attr tag0 t)) (ret rv))
+                    (block b_exit ()
+                      (= (s2 i64) (l.add v0 v1)) (= (sr2 i64) (l.and s2 (i 1023))) (= (sh2 i64) (l.shl sr2 (i 3)))
+                      (= (rv2 val) (l.fix.word sh2) (attr tag0 t)) (ret rv2))))" "f"))
+         (rcse0 (xa-be-leaf-rw-of-fn fcse '(("p" . "c-ptr") ("flag" . "i64")) "i64"))
+         (rcse1 (xa-be-leaf-rw-r18cse rcse0))
+         (fcse1 (if (eq rcse1 'fail) nil (xa-be-leaf-rw-to-fn rcse1)))
+         (fattr (xa-be-leaf-st-fn
+                  "(air-module m (func f ((p val)) -> (val) (attrs (effects read) (caps ffi))
+                     (block entry ((p val))
+                       (= (pw i64) (l.val.bits p)) (= (b0 i64) (l.shr pw (i 3)))
+                       (= (p0 ptr) (l.i64.to.ptr b0) (cap ffi)) (= (p1 ptr) (l.i64.to.ptr b0))
+                       (= (v0 i64) (l.load (type i64) p0 (i 0))) (= (v1 i64) (l.ptr.to.i64 p1))
+                       (= (sv i64) (l.add v0 v1)) (= (s i64) (l.and sv (i 1023))) (= (sh i64) (l.shl s (i 3)))
+                       (= (rv val) (l.fix.word sh) (attr tag0 t)) (ret rv))))" "f"))
+         (rattr (xa-be-leaf-rw-r18cse (xa-be-leaf-rw-of-fn fattr '(("p" . "c-ptr")) "i64")))
+         ;; Cross-block `l.sar` must NOT be hoisted across a branch refinement even when the dominator walk runs
+         ;; (`(l.shr pw 3)` in `entry` forces the dominator walk; `s1` in `b_in` must NOT collapse to `s0`).
+         (fsar (xa-be-leaf-st-fn
+                 "(air-module m (func f ((p val) (n val)) -> (val) (attrs (effects read))
+                    (block entry ((p val) (n val))
+                      (= (pw i64) (l.val.bits p)) (= (b0 i64) (l.shr pw (i 3)))
+                      (= (nw i64) (l.val.bits n)) (= (s0 i64) (l.sar nw (i 3)))
+                      (= (c b1) (l.lt nw (i 64))) (br c b_in b_out))
+                    (block b_in ()
+                      (= (s1 i64) (l.sar nw (i 3))) (= (a1 i64) (l.add s1 b0)) (= (sh i64) (l.shl a1 (i 3)))
+                      (= (r val) (l.fix.word sh) (attr tag0 t)) (ret r))
+                    (block b_out ()
+                      (= (a2 i64) (l.add s0 b0)) (= (sh2 i64) (l.shl a2 (i 3)))
+                      (= (r2 val) (l.fix.word sh2) (attr tag0 t)) (ret r2))))" "f"))
+         (rsar (xa-be-leaf-rw-r18cse (xa-be-leaf-rw-of-fn fsar '(("p" . "c-ptr") ("n" . "i64")) "i64")))
+         ;; 2. Rule (g) guarded `ffi-ptr-add`: 1 fast + 2 slow (R0-split) positive + negative unchecked slow pred & overflow.
+         (fgstep-src
+           "(air-module m (func f ((p val) (n val)) -> (val) (attrs (effects read write alloc move hp trap div noreturn) (caps ffi))
+              (block entry ((p val) (n val))
+                (= (pw i64) (l.val.bits p)) (= (nw i64) (l.val.bits n)) (= (c0 b1) (l.eq pw (i 0))) (br c0 bad ok1))
+              (block bad () (= (m1 val) (h.const (i -1)) (facts fix)) (ret m1))
+              (block ok1 () (= (c1 b1) (l.le nw (i 0))) (br c1 bad ok2))
+              (block ok2 () (= (c2 b1) (l.gt nw (i 512))) (br c2 bad ok3))
+              (block ok3 () (= (qm i64) (l.add pw nw)) (= (qmv val) (l.fix.word qm) (attr tag0 t)) (jump body_0 p qmv))
+              (block body_0 ((bp_15 val) (bp_16 val)) (attrs loop-header)
+                (= (l_12 i64) (l.val.bits bp_15)) (= (l_13 i64) (l.val.bits qmv)) (= (l_17 b1) (l.ge l_12 l_13)) (br l_17 done els))
+              (block done () (= (z0 val) (h.const (i 0)) (facts fix)) (ret z0))
+              (block els ()
+                (= (nqa i64) (l.add l_12 (i 128))) (= (nqav val) (l.fix.word nqa) (attr tag0 t))
+                (= (fpw76 i64) (l.val.bits bp_16)) (= (fpt77 i64) (l.and fpw76 (i 7))) (= (fpf78 b1) (l.eq fpt77 (i 0)))
+                (br fpf78 ffp_39 ffcl_37))
+              (block ffp_39 () (= (fsu83 i64) (l.add fpw76 (i 128))) (= (fsk84 b1) (l.ge fsu83 (i 0))) (br fsk84 fff_42 ffcl_37))
+              (block fff_42 () (= (ffx85 val) (l.fix.word fsu83) (attr tag0 t)) (jump ffjn_38 ffx85))
+              (block ffcl_37 () (attrs cold) (= (v75 val) (h.const (i 16)) (facts fix))
+                (= (ffc86 val) (call.rt (sym rt_ffi_ptr_add) bp_16 v75) (cap ffi)) (jump ffjn_38 ffc86))
+              (block ffjn_38 ((ffr_87 val)) (jump body_0 nqav ffr_87))))")
+         ;; Negative: unchecked extra branch into `ffcl_37` (`nw == 8` -> `ffcl_37`) MUST fail closed (-1).
+         (fgstep-bad-src
+           "(air-module m (func f ((p val) (n val)) -> (val) (attrs (effects read write alloc move hp trap div noreturn) (caps ffi))
+              (block entry ((p val) (n val))
+                (= (pw i64) (l.val.bits p)) (= (nw i64) (l.val.bits n)) (= (c0 b1) (l.eq pw (i 0))) (br c0 bad ok1))
+              (block bad () (= (m1 val) (h.const (i -1)) (facts fix)) (ret m1))
+              (block ok1 () (= (c1 b1) (l.le nw (i 0))) (br c1 bad ok2))
+              (block ok2 () (= (c2 b1) (l.gt nw (i 512))) (br c2 bad ok3))
+              (block ok3 () (= (qm i64) (l.add pw nw)) (= (qmv val) (l.fix.word qm) (attr tag0 t)) (jump body_0 p qmv))
+              (block body_0 ((bp_15 val) (bp_16 val)) (attrs loop-header)
+                (= (l_12 i64) (l.val.bits bp_15)) (= (l_13 i64) (l.val.bits qmv)) (= (l_17 b1) (l.ge l_12 l_13)) (br l_17 done els))
+              (block done () (= (z0 val) (h.const (i 0)) (facts fix)) (ret z0))
+              (block els ()
+                (= (nqa i64) (l.add l_12 (i 128))) (= (nqav val) (l.fix.word nqa) (attr tag0 t))
+                (= (fpw76 i64) (l.val.bits bp_16)) (= (cb b1) (l.eq nw (i 8))) (br cb ffcl_37 ffp_39))
+              (block ffp_39 () (= (fsu83 i64) (l.add fpw76 (i 128))) (= (fsk84 b1) (l.ge fsu83 (i 0))) (br fsk84 fff_42 ffcl_37))
+              (block fff_42 () (= (ffx85 val) (l.fix.word fsu83) (attr tag0 t)) (jump ffjn_38 ffx85))
+              (block ffcl_37 () (attrs cold) (= (v75 val) (h.const (i 16)) (facts fix))
+                (= (ffc86 val) (call.rt (sym rt_ffi_ptr_add) bp_16 v75) (cap ffi)) (jump ffjn_38 ffc86))
+              (block ffjn_38 ((ffr_87 val)) (jump body_0 nqav ffr_87))))")
+         ;; 3. `l.cvt.i64.f64` leaf support on both x86-64 (op 93) and AArch64 (`fcvtzs-xd`).
+         (fcvt-src
+           "(air-module m (func f ((x val)) -> (val) (attrs (effects read))
+              (block entry ((x val))
+                (= (xw i64) (l.val.bits x)) (= (xs i64) (l.sar xw (i 3)))
+                (= (u f64) (l.cvt.f64.i64 xs)) (= (iv i64) (l.cvt.i64.f64 u))
+                (= (m i64) (l.and iv (i 65535))) (= (sh i64) (l.shl m (i 3)))
+                (= (r val) (l.fix.word sh) (attr tag0 t)) (ret r))))")
+         (fcvt-x64 (xa-be-leaf-st-x64-tier fcvt-src '(("x" . "i64")) "i64" nil))
+         (fcvt-w64 (xa-be-leaf-st-x64-tier fcvt-src '(("x" . "i64")) "i64" t))
+         (fcvt-a64 (xa-be-leaf-st-a64-tier fcvt-src '(("x" . "i64")) "i64"))
+         (fcvt-mir-a64 (xa-be-leaf-st-a64-mir fcvt-src '(("x" . "i64")) "i64"))
+         ;; 4. Coalesced signed 61-bit `i64` entry checks on 6-GPR SysV (`r11`), Win64 (`r11`), and AArch64 (`movz 10 4096 3`).
+         (x64-6i (xa-be-x64-leaf-chk-args-tramp3 '(("a" . "i64") ("b" . "i64") ("c" . "i64") ("d" . "i64") ("e" . "i64") ("f" . "i64")) nil t nil))
+         (w64-4i (xa-be-x64-leaf-chk-args-tramp3 '(("a" . "i64") ("b" . "i64") ("c" . "i64") ("d" . "i64")) t t nil))
+         (w64-fi (xa-be-x64-leaf-chk-args-tramp3 '(("x" . "f64") ("a" . "i64") ("b" . "i64") ("c" . "i64")) t t nil))
+         (a64-4i (xa-be-a64-leaf-check-args '(("a" . "i64") ("b" . "i64") ("c" . "i64") ("d" . "i64")) 0 ".Ls" nil))
+         (a64-fi (xa-be-a64-leaf-check-args '(("x" . "f64") ("a" . "i64") ("y" . "f64") ("b" . "i64")) 0 ".Ls" nil))
+         (a64-1i (xa-be-a64-leaf-check-args '(("a" . "i64") ("p" . "leaf-ptr56")) 0 ".Ls" nil)))
+    (list
+      (list "g2w3-r18cse-dom-intra-and-attr-safety"
+        (and (not (null fcse1))
+             (fx= (xa-be-leaf-st-cnt-air-op fcse "l.shr") 3)
+             (fx= (xa-be-leaf-st-cnt-air-op fcse "l.i64.to.ptr") 3)
+             (fx= (xa-be-leaf-st-cnt-air-op fcse1 "l.shr") 1)
+             (fx= (xa-be-leaf-st-cnt-air-op fcse1 "l.i64.to.ptr") 1)
+             ;; Distinct `(cap ffi)` vs nil attributes MUST NOT coalesce.
+             (eq rattr 'fail)
+             ;; Cross-block `l.sar` MUST NOT hoist across branch refinement.
+             (eq rsar 'fail))
+        t)
+      (list "g2w3-gstep-r0-guarded-and-neg"
+        (and (fx= (xa-be-leaf-st-x64-tier fgstep-src '(("p" . "c-ptr") ("n" . "i64")) "i64" nil) 1)
+             (fx= (xa-be-leaf-st-a64-tier fgstep-src '(("p" . "c-ptr") ("n" . "i64")) "i64") 1)
+             (fx= (xa-be-leaf-st-x64-tier fgstep-bad-src '(("p" . "c-ptr") ("n" . "i64")) "i64" nil) -1))
+        t)
+      (list "g2w3-l-cvt-i64-f64-3arch"
+        (and (fx= fcvt-x64 1) (fx= fcvt-w64 1) (fx= fcvt-a64 1)
+             (not (null fcvt-mir-a64))
+             (fx>= (xa-be-leaf-st-cnt-op fcvt-mir-a64 'fcvtzs-xd 0) 1))
+        t)
+      (list "g2w3-coalesced-i64-entry-x64-win64-a64"
+        (and ;; 6-GPR SysV: 1 bias load, 5 `lea r11` + `or rax, r11`, 1 `shr rax, 61`.
+             (fx= (xa-be-leaf-st-cnt-op x64-6i 35 0) 1)
+             (xa-be-leaf-st-has-adj x64-6i '(25 11 0) '(35 0 61))
+             (xa-be-leaf-st-has-adj x64-6i '(25 0 11) '(148 11 9 10 0 0))
+             ;; 4-GPR Win64: rcx(1), rdx(2), r8(8), r9(9) -> 1 `shr rax, 61`.
+             (fx= (xa-be-leaf-st-cnt-op w64-4i 35 0) 1)
+             (xa-be-leaf-st-has-adj w64-4i '(25 11 0) '(35 0 61))
+             (xa-be-leaf-st-has-adj w64-4i '(25 0 11) '(148 11 9 10 0 0))
+             ;; Win64 mixed (f64, i64, i64, i64): positional regs rdx(2), r8(8), r9(9).
+             (fx= (xa-be-leaf-st-cnt-op w64-fi 35 0) 1)
+             (xa-be-leaf-st-has-adj w64-fi '(25 0 11) '(148 11 9 10 0 0))
+             (xa-be-leaf-st-has-adj w64-fi '(148 11 8 10 0 0) '(148 0 2 10 0 0))
+             ;; AArch64 4x i64: `movz x10, #4096, lsl #48` + 1 `ubfm 9 9 61 63` + 1 `cbnz 9 .Ls`.
+             (fx= (xa-be-leaf-st-cnt-op a64-4i 'ubfm 0) 1) (fx= (xa-be-leaf-st-cnt-op a64-4i 'cbnz 0) 1)
+             (xa-be-leaf-st-has-adj a64-4i '(cbnz 9 ".Ls") '(ubfm 9 9 61 63))
+             (xa-be-leaf-st-has-adj a64-4i '(add-r 9 0 10) '(movz 10 4096 3))
+             ;; AArch64 mixed f64 + 2x i64: GPRs x0, x1 -> 1 `ubfm 9 9 61 63` + 1 `cbnz 9`.
+             (fx= (xa-be-leaf-st-cnt-op a64-fi 'ubfm 0) 1) (fx= (xa-be-leaf-st-cnt-op a64-fi 'cbnz 0) 1)
+             (xa-be-leaf-st-has-adj a64-fi '(orr-r 9 9 11) '(add-r 11 1 10))
+             ;; AArch64 single i64 keeps 3-insn `sbfm/cmp/b.ne` without `movz 10`.
+             (fx= (xa-be-leaf-st-cnt-op a64-1i 'sbfm 0) 1) (fx= (xa-be-leaf-st-cnt-op a64-1i 'movz 0) 0))
+        t))))
+
+;; Wave G2-3 Round-2 soundness regressions: intra-block multi-block SSA propagation, `try-r18` non-alloca rollback,
+;; IEEE-754 binary64 outward rounding above `2^53`, and narrow-width `l.shl` rejection in `trunc-id-p`.
+(def- xa-be-leaf-st-spine-s0 (k acc) (if (fx< k 1) acc (xa-be-leaf-st-spine-s0 (fx- k 1) (cons (list k k nil) acc))))
+(def- xa-be-leaf-st-mk-spine (i n sm pm)
+  (if (fx>= i n)
+    (put (put (map) "succ" sm) "pred" pm)
+    (let* ((s0 (if (fx< i (fx- n 1)) (list (list 0 (fx+ i 1) nil)) nil))
+           (sm1 (put sm i (if (fx= i 0) (xa-be-leaf-st-spine-s0 (fx- n 1) nil) s0)))
+           (p0 (if (fx> i 0) (list (list (fx- i 1) 0 nil)) nil))
+           (pm1 (put pm i (if (fx>= i 2) (cons (list 0 i nil) p0) p0))))
+      (xa-be-leaf-st-mk-spine (fx+ i 1) n sm1 pm1))))
+(def- xa-be-leaf-st-chk-idom0 (idom i n)
+  (cond ((fx>= i n) t) ((not (fx= (get idom i) 0)) nil) (t (xa-be-leaf-st-chk-idom0 idom (fx+ i 1) n))))
+;; Adversarial Tarjan (1975) interleaved link+lookup scaling harness for shared `xa-be-leaf-rw-uf-*`: repeatedly links
+;; the current class root under a fresh node `v_{i+1}` (grows deeper without union-by-rank) and probes leaf `v0` after
+;; every link, plus checks a balanced binomial-style merge tree under fresh singletons, returning `(ok-p total-hops)`.
+(def- xa-be-leaf-st-r10s-uf-scale (i n ds hops ok)
+  (if (fx>= i n)
+    (let* ((r0 (xa-be-leaf-rw-uf-res-op '(var "v0") ds))
+           (ok1 (and ok (equal (nth 0 r0) (list 'var (cat "v" (str n)))))))
+      (cons ok1 (fx+ hops (nth 2 r0))))
+    (let* ((cur (cat "v" (str i))) (nxt (cat "v" (str (fx+ i 1))))
+           (ds1 (xa-be-leaf-rw-uf-bind cur nxt (list 'var nxt) ds))
+           (r0 (xa-be-leaf-rw-uf-res-op '(var "v0") ds1))
+           (ok1 (and ok (equal (nth 0 r0) (list 'var nxt)))))
+      (xa-be-leaf-st-r10s-uf-scale (fx+ i 1) n (nth 1 r0) (fx+ hops (nth 2 r0)) ok1))))
+(def- xa-be-leaf-st-r10s-uf-bin (k stride n ds)
+  (if (fx>= stride n)
+    ds
+    (if (fx>= (fx+ k stride) n)
+      (xa-be-leaf-st-r10s-uf-bin 0 (fxshl stride 1) n ds)
+      (let ((nxt (cat "b" (str (fx+ k stride)))))
+        (xa-be-leaf-st-r10s-uf-bin (fx+ k (fxshl stride 1)) stride n
+          (xa-be-leaf-rw-uf-bind (cat "b" (str k)) nxt (list 'var nxt) ds))))))
+(def- xa-be-leaf-st-r10s-uf-bin-probe (i n ds hops ok)
+  (if (fx>= i n)
+    (cons ok hops)
+    (let* ((cur (if (fx= i 0) "b63" (cat "u" (str (fx- i 1)))))
+           (nxt (cat "u" (str i)))
+           (ds1 (xa-be-leaf-rw-uf-bind cur nxt (list 'var nxt) ds))
+           (r0 (xa-be-leaf-rw-uf-res-op '(var "b0") ds1))
+           (ok1 (and ok (equal (nth 0 r0) (list 'var nxt)))))
+      (xa-be-leaf-st-r10s-uf-bin-probe (fx+ i 1) n (nth 1 r0) (fx+ hops (nth 2 r0)) ok1))))
+;; Build a CFG with an L-link bottom-up `R10m` parameter chain `b0 -> b1(p1) -> ... -> bL(pL)` followed by a switch
+;; dispatching to K rejected multi-param `R10m` probes `q_k -> bad_k(r_k, s_k)` each reading `pL` on param 0 and
+;; failing `rp` provenance on param 1 (`u64` vs `i64`), plus helper to run K rejected probes and count DSU hops.
+(def- xa-be-leaf-st-r10m-rej-chain (i l acc)
+  (if (fx>= i l)
+    acc
+    (let* ((cur (if (fx= i 0) "entry" (cat "b" (str i))))
+           (nxt (cat "b" (str (fx+ i 1))))
+           (arg (if (fx= i 0) "a" (cat "p" (str i))))
+           (ps (if (fx= i 0) "((a i64) (b i64) (sel i64))" (cat "((p" (str i) " i64))"))))
+      (xa-be-leaf-st-r10m-rej-chain (fx+ i 1) l
+        (cat acc "(block " cur " " ps " (jump (" nxt " " arg "))) ")))))
+(def- xa-be-leaf-st-r10m-rej-sw (i k acc)
+  (if (fx>= i k)
+    acc
+    (xa-be-leaf-st-r10m-rej-sw (fx+ i 1) k (cat acc "((i " (str i) ") q" (str i) ") "))))
+(def- xa-be-leaf-st-r10m-rej-blks (i k l acc)
+  (if (fx>= i k)
+    acc
+    (let ((si (str i)) (pl (cat "p" (str l))))
+      (xa-be-leaf-st-r10m-rej-blks (fx+ i 1) k l
+        (cat acc "(block q" si " () (jump (bad" si " " pl " b))) "
+             "(block bad" si " ((r" si " i64) (s" si " i64)) (= (z" si " i64) (l.add r" si " s" si ")) (ret z" si ")) ")))))
+(def- xa-be-leaf-st-r10m-rej-rp (i k m)
+  (if (fx>= i k) m (xa-be-leaf-st-r10m-rej-rp (fx+ i 1) k (put m (cat "s" (str i)) 'u64))))
+(def- xa-be-leaf-st-r10m-qnames (i k acc)
+  (if (fx>= i k) (reverse acc) (xa-be-leaf-st-r10m-qnames (fx+ i 1) k (cons (cat "q" (str i)) acc))))
+(def- xa-be-leaf-st-r10m-no-leak-p (i k ds)
+  (cond ((fx>= i k) t)
+        ((not (equal (nth 0 (xa-be-leaf-rw-uf-res-name (cat "r" (str i)) ds)) (cat "r" (str i)))) nil)
+        (t (xa-be-leaf-st-r10m-no-leak-p (fx+ i 1) k ds))))
+(def- xa-be-leaf-st-r0-sw-arms (i k acc)
+  (if (fx>= i k) acc (xa-be-leaf-st-r0-sw-arms (fx+ i 1) k (cat acc "((i " (str i) ") cold_err) "))))
+(def- xa-be-leaf-st-r0-names (i k acc)
+  (if (fx>= i k) (reverse acc) (xa-be-leaf-st-r0-names (fx+ i 1) k (cons (cat "cold_err__e" (str i)) acc))))
+(def- xa-be-leaf-st-ref-tgts (rs acc)
+  (if (null rs) (reverse acc) (xa-be-leaf-st-ref-tgts (cdr rs) (cons (nth 1 (car rs)) acc))))
+(def- xa-be-leaf-st-r0m-arms (i n acc)
+  (if (fx>= i n) acc
+    (let ((si (str i)) (k0 (str (fx* i 2))) (k1 (str (fx+ (fx* i 2) 1))))
+      (xa-be-leaf-st-r0m-arms (fx+ i 1) n (cat acc "((i " k0 ") c" si ") ((i " k1 ") c" si ") ")))))
+(def- xa-be-leaf-st-r0m-blks (i n acc)
+  (if (fx>= i n) acc
+    (let ((si (str i)))
+      (xa-be-leaf-st-r0m-blks (fx+ i 1) n
+        (cat acc "(block c" si " () (attrs cold) (= (z" si " i64) (l.add sel (i " si "))) (= (r" si " val) (l.fix.word z" si ")) (ret r" si ")) ")))))
+(def- xa-be-leaf-st-r0m-cands (i n acc)
+  (if (fx>= i n) (reverse acc) (xa-be-leaf-st-r0m-cands (fx+ i 1) n (cons (cat "c" (str i)) acc))))
+(def- xa-be-leaf-st-r0m-steps (i n acc)
+  (if (fx>= i n) (reverse acc) (xa-be-leaf-st-r0m-steps (fx+ i 1) n (cons (list 0 'R0 (cat "c" (str i))) acc))))
+(def- xa-be-leaf-st-r0m-seq (ref cs)
+  (if (null cs) ref
+    (let ((r1 (xa-be-leaf-rw-r0 ref (car cs))))
+      (xa-be-leaf-st-r0m-seq (if (eq r1 'fail) ref r1) (cdr cs)))))
+(def- xa-be-leaf-st-r0m-seq-sc (ref rnd cs sc)
+  (if (null cs) (cons ref sc)
+    (let ((r1 (xa-be-leaf-rw-r0 ref (car cs))))
+      (if (eq r1 'fail)
+        (xa-be-leaf-st-r0m-seq-sc ref rnd (cdr cs) sc)
+        (xa-be-leaf-st-r0m-seq-sc r1 rnd (cdr cs) (cons (list rnd 'R0 (car cs)) sc))))))
+;; Build a 16-block reverse-dependent cold chain `c1 -> c2 -> ... -> c16` with 2 incoming arms per target from ONE
+;; 33-ref entry switch (`c16..c1` listed in reverse order so every split edits the next candidate's terminator).
+(def- xa-be-leaf-st-r0ch-blks (i n acc)
+  (if (fx> i n) acc
+    (let ((si (str i)))
+      (xa-be-leaf-st-r0ch-blks (fx+ i 1) n
+        (cat acc "(block c" si " () (attrs cold) "
+             (if (fx= i n)
+               (cat "(= (r" si " val) (l.fix.word sel)) (ret r" si ")) ")
+               (cat "(jump c" (str (fx+ i 1)) ")) ")))))))
+(def- xa-be-leaf-st-r0ch-arms (i n acc)
+  (if (fx> i n) acc
+    (let ((si (str i)) (k0 (str (fx* (fx- i 1) 2))) (k1 (str (fx+ (fx* (fx- i 1) 2) 1))))
+      (xa-be-leaf-st-r0ch-arms (fx+ i 1) n (cat acc "((i " k0 ") c" si ") ((i " k1 ") c" si ") ")))))
+(def- xa-be-leaf-st-r0ch-rev-cs (i acc)
+  (if (fx<= i 0) (reverse acc) (xa-be-leaf-st-r0ch-rev-cs (fx- i 1) (cons (cat "c" (str i)) acc))))
+(def- xa-be-leaf-st-r0ch-rev-steps (i acc)
+  (if (fx<= i 0) (reverse acc) (xa-be-leaf-st-r0ch-rev-steps (fx- i 1) (cons (list 0 'R0 (cat "c" (str i))) acc))))
+;; Build a forward-doubling cold chain `c1 -> (2x) c2 -> ... -> (2x) cN` (unbounded `R0` would create `2^N` copies!).
+(def- xa-be-leaf-st-r0exp-blks (i n acc)
+  (if (fx> i n) acc
+    (let ((si (str i)))
+      (xa-be-leaf-st-r0exp-blks (fx+ i 1) n
+        (cat acc "(block c" si " () (attrs cold) "
+             (if (fx= i n)
+               (cat "(= (r" si " val) (l.fix.word sel)) (ret r" si ")) ")
+               (cat "(br cond c" (str (fx+ i 1)) " c" (str (fx+ i 1)) ")) ")))))))
+(def- xa-be-leaf-st-r0exp-cs (i n acc)
+  (if (fx> i n) (reverse acc) (xa-be-leaf-st-r0exp-cs (fx+ i 1) n (cons (cat "c" (str i)) acc))))
+(def- xa-be-leaf-st-r0exp-steps (i n acc)
+  (if (fx> i n) (reverse acc) (xa-be-leaf-st-r0exp-steps (fx+ i 1) n (cons (list 0 'R0 (cat "c" (str i))) acc))))
+(def- xa-be-leaf-st-r0wide-is (i n acc)
+  (if (fx>= i n) acc
+    (xa-be-leaf-st-r0wide-is (fx+ i 1) n (cat acc "(= (w" (str i) " i64) (l.add sel (i " (str i) "))) "))))
+(def- xa-be-leaf-st-r0cum-arms (lo hi tgt acc)
+  (if (fx>= lo hi) acc
+    (xa-be-leaf-st-r0cum-arms (fx+ lo 1) hi tgt (cat acc "((i " (str lo) ") " tgt ") "))))
+(def- xa-be-leaf-st-r0cum-is (pfx i n acc)
+  (if (fx>= i n) acc
+    (xa-be-leaf-st-r0cum-is pfx (fx+ i 1) n (cat acc "(= (" pfx (str i) " i64) (l.not sel)) "))))
+(def- xa-be-leaf-st-r0var-args (i n acc)
+  (if (fx>= i n) acc (xa-be-leaf-st-r0var-args (fx+ i 1) n (cat acc " sel"))))
+(def- xa-be-leaf-st-rep-list (x n acc) (if (fx<= n 0) acc (xa-be-leaf-st-rep-list x (fx- n 1) (cons x acc))))
+(def- xa-be-leaf-st-eff-mix-init (i n acc)
+  (if (fx>= i n) (reverse acc)
+    (xa-be-leaf-st-eff-mix-init (fx+ i 1) n (cons (cons "call.rt" (cat "d" (str i))) acc))))
+(def- xa-be-leaf-st-eff-mix-ops (i n acc)
+  (if (fx>= i n) (reverse acc)
+    (let ((dn (cat "d" (str i))) (sp (cat "p" (str i))) (bf (cat "f" (str i))))
+      (xa-be-leaf-st-eff-mix-ops (fx+ i 1) n
+        (cons (list 'R5fadd "b0" bf "l.bitcast" 0) (cons (list 'R5aswap "b0" dn sp 2) acc))))))
+(def- xa-be-leaf-st-eff-mix-ref (es i n)
+  (if (fx>= i n) es
+    (let* ((dn (cat "d" (str i))) (sp (cat "p" (str i))) (bf (cat "f" (str i)))
+           (r1 (xa-be-leaf-st-eff-repl es (cons "call.rt" dn)
+                 (list (cons "l.alloca" sp) (cons "l.store" nil) (cons "l.store" nil)) nil)))
+      (xa-be-leaf-st-eff-mix-ref (cons (cons "l.bitcast" bf) r1) (fx+ i 1) n))))
+(def- xa-be-leaf-st-eff-mix-step-ok (ops em)
+  (if (null ops)
+    (cons t em)
+    (let ((r1 (xa-be-leaf-ub-eff-replay (list (car ops)) em (map))))
+      (if (not (and (pairp r1) (pairp (get (car r1) "b0")) (eq (car (get (car r1) "b0")) 'eb)))
+        (cons nil em)
+        (xa-be-leaf-st-eff-mix-step-ok (cdr ops) (car r1))))))
+(def- xa-be-leaf-st-eff-repl (es old news pre)
+  (cond ((null es) nil)
+        ((equal (car es) old) (xa-rev-prepend pre (xa-append-fast news (cdr es))))
+        (t (xa-be-leaf-st-eff-repl (cdr es) old news (cons (car es) pre)))))
+(def xa-be-leaf-st-g2w3-r2-cases ()
+  (let* (;; 1. Multi-block intra-block `R18cse` (no `l.shr`/`l.i64.to.ptr`): dropped dup `s0b` read in 1-inst successor `b_in`.
+         (fintra-src
+           "(air-module m (func f ((n val)) -> (val) (attrs (effects read))
+              (block entry ((n val))
+                (= (nw i64) (l.val.bits n)) (= (s0 i64) (l.sar nw (i 3))) (= (s0b i64) (l.sar nw (i 3)))
+                (= (c b1) (l.lt s0 (i 64))) (br c b_in b_out))
+              (block b_in () (= (r val) (l.fix.word s0b) (attr tag0 t)) (ret r))
+              (block b_out () (= (sh2 i64) (l.shl s0 (i 3))) (= (r2 val) (l.fix.word sh2) (attr tag0 t)) (ret r2))))")
+         (fintra-src2
+           "(air-module m (func f ((n val)) -> (val) (attrs (effects read))
+              (block entry ((n val))
+                (= (nw i64) (l.val.bits n)) (= (s0 i64) (l.sar nw (i 3))) (= (s0b i64) (l.sar nw (i 3)))
+                (= (c b1) (l.lt s0 (i 64))) (br c b_in b_out))
+              (block b_in () (= (q i64) (l.add s0b (i 5))) (= (sh i64) (l.shl q (i 3)))
+                (= (r val) (l.fix.word sh) (attr tag0 t)) (ret r))
+              (block b_out () (= (sh2 i64) (l.shl s0 (i 3))) (= (r2 val) (l.fix.word sh2) (attr tag0 t)) (ret r2))))")
+         (rintra0 (xa-be-leaf-rw-r18cse (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn fintra-src "f") '(("n" . "i64")) "i64")))
+         (fintra1 (if (eq rintra0 'fail) nil (xa-be-leaf-rw-to-fn rintra0)))
+         ;; 2. Direct rollback & budget-preservation check for `xa-be-leaf-ub-try-r18`:
+         ;;    `u0 = (l.shr pwb 3)` in `entry` has `[0, 2^61-1]` (out of bounds for 64-byte `l.alloca`), while
+         ;;    `u1 = (l.shr pwb 3)` in `b_ok` (after `pwb u< 400`) has `[0, 49]` (in bounds for `(l.loadx i8 buf u1 1 0)`).
+         ;;    `R18cse` hoists `u1 -> u0` (`r18-xblk = t`), breaking `alloca-mem-ok-p` inside `finish-ok-p`; `try-r18`
+         ;;    MUST roll back to `frb-s0` (dropping `R18cse` from script) and keep budget `1` intact on rollback, no-op, and hit.
+         (frb-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((pw val)) -> (i64) (attrs (effects read))
+                (block entry ((pw val))
+                  (= (buf ptr) (l.alloca (i 64)))
+                  (= (pwb i64) (l.val.bits pw)) (= (u0 i64) (l.shr pwb (i 3)))
+                  (= (c b1) (l.ult pwb (i 400))) (br c b_ok b_alt))
+                (block b_ok ()
+                  (= (u1 i64) (l.shr pwb (i 3)))
+                  (= (v i8) (l.loadx (type i8) buf u1 (i 1) (i 0)))
+                  (= (ve i64) (l.zext (type i64) v)) (ret ve))
+                (block b_alt ()
+                  (= (a i64) (l.and u0 (i 255))) (ret a))))" "f"))
+         (frb-ref (put (xa-be-leaf-rw-of-fn frb-fn '(("pw" . "i64")) "i64") "has-alloca" t))
+         (frb-r18 (xa-be-leaf-rw-r18cse frb-ref))
+         (frb-s0 (list frb-ref '((1 R12)) nil 1))
+         (frb-out (xa-be-leaf-ub-try-r18 frb-s0 2 nil))
+         (fnoop-ref (xa-be-leaf-rw-of-fn
+                      (xa-be-leaf-st-fn
+                        "(air-module m (func f ((n val)) -> (i64) (attrs (effects read))
+                           (block entry ((n val)) (= (nw i64) (l.val.bits n)) (= (a i64) (l.and nw (i 7))) (ret a))))" "f")
+                      '(("n" . "i64")) "i64"))
+         (fnoop-out (xa-be-leaf-ub-try-r18 (list fnoop-ref '((1 R12)) nil 1) 2 nil))
+         (fhit-out (xa-be-leaf-ub-try-r18 (list (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn fintra-src2 "f") '(("n" . "i64")) "i64") '((1 R12)) nil 1) 2 nil))
+         ;; 3. IEEE-754 outward rounding above `2^53`: `x = 2^59 - 1`, `2^53 + 3`, `fadd (2^53+2)+1`, `fmul (2^27+1)*(2^26+3)` (rounds UP under RN-even!).
+         (frnd-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((x val)) -> (val) (attrs (effects read))
+                (block entry ((x val))
+                  (= (xw i64) (l.val.bits x)) (= (xs i64) (l.sar xw (i 3)))
+                  (= (c0 b1) (l.ge xs (i 0))) (br c0 b1 bad))
+                (block bad () (= (z val) (h.const (i 0)) (facts fix)) (ret z))
+                (block b1 () (= (c1 b1) (l.le xs (i 576460752303423487))) (br c1 b2 bad))
+                (block b2 ()
+                  (= (fx f64) (l.cvt.f64.i64 xs)) (= (q1 i64) (l.cvt.i64.f64 fx))
+                  (= (gt1 b1) (l.gt q1 (i 576460752303423487)))
+                  (= (c2 b1) (l.le xs (i 9007199254740995))) (br c2 b3 bad))
+                (block b3 ()
+                  (= (fx2 f64) (l.cvt.f64.i64 xs)) (= (q2 i64) (l.cvt.i64.f64 fx2))
+                  (= (gt2 b1) (l.gt q2 (i 9007199254740995)))
+                  (= (f1 f64) (l.cvt.f64.i64 (i 9007199254740994))) (= (f2 f64) (l.cvt.f64.i64 (i 1)))
+                  (= (fa f64) (l.fadd f1 f2)) (= (qa i64) (l.cvt.i64.f64 fa))
+                  (= (gta b1) (l.gt qa (i 9007199254740995)))
+                  (= (m1 f64) (l.cvt.f64.i64 (i 134217729))) (= (m2 f64) (l.cvt.f64.i64 (i 67108867)))
+                  (= (fm f64) (l.fmul m1 m2)) (= (qm i64) (l.cvt.i64.f64 fm))
+                  (= (gtm b1) (l.gt qm (i 9007199724503043)))
+                  (= (r val) (h.const (i 1)) (facts fix)) (ret r))))" "f"))
+         (frnd-an (xa-be-leaf-iv-analyze frnd-fn (put (map) "x" (xa-be-leaf-iv-seed "tagged-61-signed"))))
+         (frnd-bc (if (mapp frnd-an) (get frnd-an "bc") (map)))
+         (frnd-vals (if (mapp frnd-an) (get frnd-an "vals") (map)))
+         ;; 4. Narrow `i8` `l.shl` fed directly into `l.sar` MUST NOT satisfy `(l.sar (l.shl x 3) 3) == x` in `trunc-id-p`.
+         (ftrunc-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((x val)) -> (val) (attrs (effects read))
+                (block entry ((x val))
+                  (= (xw i64) (l.val.bits x)) (= (xs i64) (l.sar xw (i 3)))
+                  (= (s8 i8) (l.shl xs (i 3))) (= (r8 i64) (l.sar s8 (i 3))) (= (bad_eq b1) (l.eq r8 xs))
+                  (= (s64 i64) (l.shl xs (i 3))) (= (r64 i64) (l.sar s64 (i 3))) (= (ok_eq b1) (l.eq r64 xs))
+                  (= (r val) (h.const (i 0)) (facts fix)) (ret r))))" "f"))
+         (ftrunc-an (xa-be-leaf-iv-analyze ftrunc-fn (put (map) "x" (xa-be-leaf-iv-seed "tagged-61-signed"))))
+         (ftrunc-bc (if (mapp ftrunc-an) (get ftrunc-an "bc") (map)))
+         ;; 5. Mixed-width `i8` `l.shl` inside `sr-lin` feeding `i64 -> f64 -> i64`: `x = 16`, `a:i8 = l.shl x 3` wraps to `-128`,
+         ;;    `b:i64 = l.shl x 2 == 64`, `d = a - b == -192`; `sr-lin` MUST NOT infer `d == 64` or fold `(l.lt q -64)` to `'false`.
+         (fsr-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((x val)) -> (val) (attrs (effects read))
+                (block entry ((x val))
+                  (= (xw i64) (l.val.bits x)) (= (xs i64) (l.sar xw (i 3)))
+                  (= (c b1) (l.eq xs (i 16))) (br c b1 b0))
+                (block b0 () (= (z val) (h.const (i 0)) (facts fix)) (ret z))
+                (block b1 ()
+                  (= (a i8) (l.shl xs (i 3))) (= (b i64) (l.shl xs (i 2)))
+                  (= (d i64) (l.sub a b))
+                  (= (df f64) (l.cvt.f64.i64 d)) (= (q i64) (l.cvt.i64.f64 df))
+                  (= (ltb b1) (l.lt q (i -64)))
+                  (= (r val) (h.const (i 1)) (facts fix)) (ret r))))" "f"))
+         (fsr-an (xa-be-leaf-iv-analyze fsr-fn (put (map) "x" (xa-be-leaf-iv-seed "tagged-61-signed"))))
+         (fsr-bc (if (mapp fsr-an) (get fsr-an "bc") (map)))
+         ;; 6. Collision-free `gcache` regression (`|` in SSA names): `("q", "mid|join")` has a valid guarded `+8`
+         ;;    recurrence, while `("q|mid", "join")` passes word `16` on every iteration; second-iteration `(l.gt w2 8)`
+         ;;    MUST NOT be folded to `'false` via a key collision on `"q|mid|join"`.
+         (fgcol-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((n val)) -> (val) (attrs (effects read))
+                (block entry ((n val))
+                  (= (z0 val) (h.const (i 0)) (facts fix))
+                  (jump lh (i 0) z0 z0))
+                (block lh ((iv i64) (q val) (q|mid val))
+                  (= (c b1) (l.lt iv (i 2))) (br c body exit))
+                (block body ()
+                  (= (w1 i64) (l.val.bits q)) (= (w2 i64) (l.val.bits q|mid))
+                  (= (gt2 b1) (l.gt w2 (i 8)))
+                  (= (m1 i64) (l.and w1 (i 7))) (= (ok1 b1) (l.eq m1 (i 0))) (br ok1 fast1 slow1))
+                (block fast1 ()
+                  (= (n1 i64) (l.add w1 (i 8))) (= (f1 val) (l.fix.word n1))
+                  (jump j1 f1))
+                (block slow1 ()
+                  (= (s1 val) (h.const (i 0)) (facts fix))
+                  (jump j1 s1))
+                (block j1 ((mid|join val))
+                  (= (k16 val) (h.const (i 2)) (facts fix))
+                  (= (dummy b1) (l.eq iv (i 0))) (br dummy j2a j2b))
+                (block j2a () (jump j2 k16))
+                (block j2b () (jump j2 k16))
+                (block j2 ((join val))
+                  (= (iv1 i64) (l.add iv (i 1)))
+                  (jump lh iv1 mid|join join))
+                (block exit () (ret q|mid))))" "f"))
+         (fgcol-an (xa-be-leaf-iv-analyze fgcol-fn (put (map) "n" (xa-be-leaf-iv-seed "tagged-61-signed"))))
+         (fgcol-bc (if (mapp fgcol-an) (get fgcol-an "bc") (map)))
+         ;; 7. Batched `R10m` parity (left- and right-associative parameterized chains + external use block +
+         ;;    `r8ncro-excl` transfer) & `eff-replay` rope followed by `R0` split.
+         (fr10-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((n val)) -> (val) (attrs (effects read))
+                (block entry ((n val))
+                  (= (w0 i64) (l.val.bits n)) (= (a0 i64) (l.sar w0 (i 3)))
+                  (jump b1 a0))
+                (block b1 ((p1 i64))
+                  (= (c1 i64) (l.add p1 (i 1)))
+                  (jump b2 p1))
+                (block b2 ((p2 i64))
+                  (= (c2 i64) (l.add p2 c1))
+                  (jump b3 p2))
+                (block b3 ((p3 i64))
+                  (= (c3 i64) (l.add p3 c2)) (= (cond b1) (l.lt c3 (i 0)))
+                  (br cond ext ext2))
+                (block ext ()
+                  (= (s1 i64) (l.add p1 p2)) (= (s2 i64) (l.add s1 p3))
+                  (= (t1 i64) (l.shl s2 (i 3))) (= (r1 val) (l.fix.word t1)) (ret r1))
+                (block ext2 ()
+                  (= (t2 i64) (l.shl c3 (i 3))) (= (r2 val) (l.fix.word t2)) (ret r2))))" "f"))
+         (fr10-r0 (put (xa-be-leaf-rw-of-fn fr10-fn '(("n" . "i64")) "i64")
+                    "r8ncro-excl" (put (put (map) "b2" t) "ext2" t)))
+         (fr10-bl (xa-be-leaf-ub-replay fr10-r0 '((1 R10m "entry") (1 R10m "entry") (1 R10m "entry"))))
+         (fr10-sl (xa-be-leaf-rw-r10m (xa-be-leaf-rw-r10m (xa-be-leaf-rw-r10m fr10-r0 "entry") "entry") "entry"))
+         (fr10-br (xa-be-leaf-ub-replay fr10-r0 '((1 R10m "b2") (1 R10m "b1") (1 R10m "entry"))))
+         (fr10-sr (xa-be-leaf-rw-r10m (xa-be-leaf-rw-r10m (xa-be-leaf-rw-r10m fr10-r0 "b2") "b1") "entry"))
+         ;; Right-associative chain terminating in a multi-arm `switch` (outgoing `pc`/`preds` deferred until flush).
+         (fsw-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((n val)) -> (val) (attrs (effects read))
+                (block entry ((n val))
+                  (= (w0 i64) (l.val.bits n)) (= (a0 i64) (l.sar w0 (i 3))) (jump b1 a0))
+                (block b1 ((p1 i64)) (= (c1 i64) (l.add p1 (i 1))) (jump b2 c1))
+                (block b2 ((p2 i64))
+                  (switch p2 ((i 0) s0) ((i 1) s1) ((i 2) s2) ((i 3) s3) ((i 4) s4) ((i 5) s5) ((i 6) s6) (default s7)))
+                (block s0 () (= (r0 val) (h.const (i 0)) (facts fix)) (ret r0))
+                (block s1 () (= (r1 val) (h.const (i 1)) (facts fix)) (ret r1))
+                (block s2 () (= (r2 val) (h.const (i 2)) (facts fix)) (ret r2))
+                (block s3 () (= (r3 val) (h.const (i 3)) (facts fix)) (ret r3))
+                (block s4 () (= (r4 val) (h.const (i 4)) (facts fix)) (ret r4))
+                (block s5 () (= (r5 val) (h.const (i 5)) (facts fix)) (ret r5))
+                (block s6 () (= (r6 val) (h.const (i 6)) (facts fix)) (ret r6))
+                (block s7 () (= (r7 val) (h.const (i 7)) (facts fix)) (ret r7))))" "f"))
+         (fsw-r0 (xa-be-leaf-rw-of-fn fsw-fn '(("n" . "i64")) "i64"))
+         (fsw-b (xa-be-leaf-ub-replay fsw-r0 '((1 R10m "b1") (1 R10m "entry"))))
+         (fsw-s (xa-be-leaf-rw-r10m (xa-be-leaf-rw-r10m fsw-r0 "b1") "entry"))
+         ;; Verify mid-batch `r10m-batch-step` leaves `preds` untouched on the switch targets until `r10m-batch-flush`.
+         (fsw-m1 (xa-be-leaf-rw-r10m-batch-step fsw-r0 "b1" (map) (map) (map) (map) (map)))
+         (fsw-m2 (if (pairp fsw-m1) (xa-be-leaf-rw-r10m-batch-step (nth 0 fsw-m1) "entry" (nth 2 fsw-m1) (nth 3 fsw-m1) (nth 4 fsw-m1) (nth 5 fsw-m1) (nth 6 fsw-m1)) 'fail))
+         ;; Unreachable 3-block cycle with parallel phi `(p1, p2) := (a0, p1)`: both param orders must reject in
+         ;; batched `R10m` replay identically to sequential `r10m` (no mid-step `repl` leakage across parallel `jargs`).
+         (fcyc1-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((n val)) -> (val) (attrs (effects read))
+                (block entry ((n val)) (= (w0 i64) (l.val.bits n)) (= (a0 i64) (l.sar w0 (i 3))) (ret n))
+                (block b2 ((p1 i64) (p2 i64)) (= (s i64) (l.add p1 p2)) (jump b1 p1))
+                (block b1 ((q i64)) (jump b0))
+                (block b0 () (jump b2 a0 q))))" "f"))
+         (fcyc2-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((n val)) -> (val) (attrs (effects read))
+                (block entry ((n val)) (= (w0 i64) (l.val.bits n)) (= (a0 i64) (l.sar w0 (i 3))) (ret n))
+                (block b2 ((p2 i64) (p1 i64)) (= (s i64) (l.add p1 p2)) (jump b1 p1))
+                (block b1 ((q i64)) (jump b0))
+                (block b0 () (jump b2 q a0))))" "f"))
+         (fcyc1-r0 (xa-be-leaf-rw-of-fn fcyc1-fn '(("n" . "i64")) "i64"))
+         (fcyc2-r0 (xa-be-leaf-rw-of-fn fcyc2-fn '(("n" . "i64")) "i64"))
+         (fcyc1-s1 (xa-be-leaf-rw-r10m fcyc1-r0 "b2"))
+         (fcyc2-s1 (xa-be-leaf-rw-r10m fcyc2-r0 "b2"))
+         ;; Direct R10/R11 selftests: `put-blk` auto-registers brand-new excluded blocks once `"r8ncro-excl-init"` is
+         ;; set, `r8nc-ro` rejects immediately when initialized + latched `"excl-del"`, and cross-join `'slow` summary
+         ;; cache serves 2 joins sharing the same slow block with distinct `zk`s identically to uncached lookup.
+         (fex-r0 (xa-be-leaf-rw-excl-ensure fr10-r0))
+         (fex-nb (xa-be-leaf-rb-mk "div_new" nil nil (xa-air-mk-term "trap" (list (list 'imm-str "div0")) nil nil) nil))
+         (fex-r1 (xa-be-leaf-rw-put-blk fex-r0 fex-nb))
+         (fex-lat (put fex-r0 "excl-del" t))
+         (fex-fc1 (xa-be-leaf-rw-r8ncro-forbid-cached fex-r0))
+         (fex-forb (cdr fex-fc1))
+         ;; Verify topology-keyed `"forb-cache"` survives `dirty` + round bump with pointer identity (`eq`).
+         (fex-fc2 (xa-be-leaf-rw-r8ncro-forbid-cached (xa-be-leaf-rw-dirty (put (car fex-fc1) "round" 7))))
+         ;; `ret`-only forbid path (zero `r8ncro-excl` entries): `"b3"` is forbidden solely as common `ret` dominator
+         ;; while sibling return blocks `"ext"` and `"ext2"` both stay allowed.
+         (fex-ro-only (xa-be-leaf-rw-r8ncro-forbid (xa-be-leaf-rw-of-fn fr10-fn '(("n" . "i64")) "i64")))
+         ;; `'all` forbid cases: (1) missing excluded key `"unr"`, (2) present-in-order DFS-unreachable excluded block
+         ;; `"dead_ex"`, and (3) zero-`ret` CFG.
+         (fex-unr-forb (xa-be-leaf-rw-r8ncro-forbid (put fex-r0 "r8ncro-excl" (put (map) "unr" t))))
+         (fex-dead-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((n val)) -> (val) (attrs (effects read))
+                (block entry ((n val)) (= (r val) (h.const (i 1)) (facts fix)) (ret r))
+                (block dead_ex () (trap \"div0\"))))" "f"))
+         (fex-dead-r0 (xa-be-leaf-rw-excl-ensure (xa-be-leaf-rw-of-fn fex-dead-fn '(("n" . "i64")) "i64")))
+         (fex-dead-forb (xa-be-leaf-rw-r8ncro-forbid fex-dead-r0))
+         (fex-noret-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((n val)) -> (val) (attrs (effects read))
+                (block entry ((n val)) (trap \"bad\"))))" "f"))
+         (fex-noret-forb (xa-be-leaf-rw-r8ncro-forbid (xa-be-leaf-rw-of-fn fex-noret-fn '(("n" . "i64")) "i64")))
+         ;; Verify `copy-cfg-caches` copies pure caches (`dom-cache`/`excl-cache`/`forb-cache`) without leaking
+         ;; semantic `"r8ncro-excl"`/`"r8ncro-excl-init"` onto `orig`, so deleting `"dead_ex"` does NOT latch `"excl-del"`.
+         (fex-orig (xa-be-leaf-rw-of-fn fex-dead-fn '(("n" . "i64")) "i64"))
+         (fex-src (car (xa-be-leaf-rw-r8ncro-forbid-cached (xa-be-leaf-rw-excl-ensure fex-orig))))
+         (fex-copied (xa-be-leaf-rw-copy-cfg-caches fex-orig fex-src))
+         (fex-copied-del (xa-be-leaf-rw-del-blk fex-copied "dead_ex"))
+         ;; Verify `R8e` across 2 terminal trap blocks preserves `"r8e-ret-cnt"` == 1 and populated `eq` `"wr-tch"`,
+         ;; rejects removing the last reachable `ret` across 2 cold-error `call.rt` + `ret` blocks, and succeeds
+         ;; across 2 cold-error `call.rt` + `ret` blocks when a third live `ret` survives (decrementing `2 -> 1`).
+         (fr8e-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((n val)) -> (val) (attrs (effects read))
+                (block entry ((n val))
+                  (= (w i64) (l.val.bits n)) (= (a i64) (l.sar w (i 3)))
+                  (= (c1 b1) (l.lt a (i 0))) (br c1 e1 ok1))
+                (block ok1 () (= (c2 b1) (l.gt a (i 9))) (br c2 e2 ok2))
+                (block e1 () (trap \"bad1\"))
+                (block e2 () (trap \"bad2\"))
+                (block ok2 () (= (r val) (h.const (i 7)) (facts fix)) (ret r))))" "f"))
+         (fr8e-r0 (xa-be-leaf-rw-of-fn fr8e-fn '(("n" . "i64")) "i64"))
+         (fr8e-r1 (xa-be-leaf-rw-r8e fr8e-r0 "e1"))
+         (fr8e-r2 (if (mapp fr8e-r1) (xa-be-leaf-rw-r8e fr8e-r1 "e2") 'fail))
+         (fr8e-2ret-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((n val)) -> (val) (attrs (effects read))
+                (block entry ((n val))
+                  (= (w i64) (l.val.bits n)) (= (a i64) (l.sar w (i 3)))
+                  (= (c1 b1) (l.lt a (i 0))) (br c1 e1 e2))
+                (block e1 () (= (r1 val) (call.rt \"rt_error\" (i 1))) (ret r1))
+                (block e2 () (= (r2 val) (call.rt \"rt_err_type\" (i 2))) (ret r2))))" "f"))
+         (fr8e-2r0 (xa-be-leaf-rw-of-fn fr8e-2ret-fn '(("n" . "i64")) "i64"))
+         (fr8e-2r1 (xa-be-leaf-rw-r8e fr8e-2r0 "e1"))
+         (fr8e-2r2 (if (mapp fr8e-2r1) (xa-be-leaf-rw-r8e fr8e-2r1 "e2") 'ok))
+         (fr8e-3ret-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((n val)) -> (val) (attrs (effects read))
+                (block entry ((n val))
+                  (= (w i64) (l.val.bits n)) (= (a i64) (l.sar w (i 3)))
+                  (= (c1 b1) (l.lt a (i 0))) (br c1 e1 mid))
+                (block mid () (= (c2 b1) (l.gt a (i 9))) (br c2 e2 ok))
+                (block e1 () (= (r1 val) (call.rt \"rt_error\" (i 1))) (ret r1))
+                (block e2 () (= (r2 val) (call.rt \"rt_err_type\" (i 2))) (ret r2))
+                (block ok () (= (r3 val) (h.const (i 7)) (facts fix)) (ret r3))))" "f"))
+         (fr8e-3r0 (xa-be-leaf-rw-of-fn fr8e-3ret-fn '(("n" . "i64")) "i64"))
+         (fr8e-3r1 (xa-be-leaf-rw-r8e fr8e-3r0 "e1"))
+         (fr8e-3r2 (if (mapp fr8e-3r1) (xa-be-leaf-rw-r8e fr8e-3r1 "e2") 'fail))
+         ;; Verify unreachable-`ret` CFG short-circuits `R8e` batch with zero budget consumed (`reach-ret-info == 0`).
+         (fr8e-uret-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((n val)) -> (val) (attrs (effects read))
+                (block entry ((n val))
+                  (= (w i64) (l.val.bits n)) (= (a i64) (l.sar w (i 3)))
+                  (= (c1 b1) (l.lt a (i 0))) (br c1 e1 e2))
+                (block e1 () (trap \"bad1\"))
+                (block e2 () (trap \"bad2\"))
+                (block dead_ret () (= (r val) (h.const (i 7)) (facts fix)) (ret r))))" "f"))
+         (fr8e-ur0 (xa-be-leaf-rw-of-fn fr8e-uret-fn '(("n" . "i64")) "i64"))
+         (fr8e-ures (xa-be-leaf-ub-try-each (list fr8e-ur0 nil nil 50) 1 'R8e '("e1" "e2")))
+         ;; Verify cold `rcnt == 1` `drop-sole-ret` skips the sole reachable `ret` without spending budget while
+         ;; outlining the sibling trap (spending exactly 1 budget unit, and cold pre-check builds zero `dom-cache`).
+         (fr8e-1ret-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((n val)) -> (val) (attrs (effects read))
+                (block entry ((n val))
+                  (= (w i64) (l.val.bits n)) (= (a i64) (l.sar w (i 3)))
+                  (= (c1 b1) (l.lt a (i 0))) (br c1 e1_ret e2_tr))
+                (block e1_ret () (= (r1 val) (call.rt \"rt_error\" (i 1))) (ret r1))
+                (block e2_tr () (trap \"bad2\"))))" "f"))
+         (fr8e-1r0 (xa-be-leaf-rw-of-fn fr8e-1ret-fn '(("n" . "i64")) "i64"))
+         (fr8e-1res (xa-be-leaf-ub-try-each (list fr8e-1r0 nil nil 50) 1 'R8e '("e1_ret" "e2_tr")))
+         ;; Verify `try-each-r8ncro` Euler-tour `[t_min, t_max]` across interleaved terminal `ret`s and chain
+         ;; non-terminal blocks (`t1_ret`, `u1`, `t2_ret`, `u2`, `t3_ret`, `r_surv`) WITH a non-PRE side arm
+         ;; (`side_np` -> `side_after` via `l.popcnt`) so `"wr-tch"` is genuinely non-empty (not the empty `(map)`
+         ;; singleton!): `u1` and `u2` dynamically become common `ret` dominators as `t1_ret`/`t2_ret` are outlined
+         ;; and are skipped in O(1) with ZERO wasted budget (exact 3 budget units spent).
+         (fr8ro-int-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((n val)) -> (val) (attrs (effects read))
+                (block entry ((n val))
+                  (= (w i64) (l.val.bits n)) (= (a i64) (l.sar w (i 3)))
+                  (= (cs b1) (l.lt a (i -99))) (br cs side_np b_main))
+                (block side_np () (= (pc i64) (l.popcnt a)) (jump side_after pc))
+                (block side_after ((spc i64)) (= (rs val) (h.const (i 9)) (facts fix)) (ret rs))
+                (block b_main () (= (c1 b1) (l.lt a (i 0))) (br c1 t1_ret u1))
+                (block u1 () (= (c2 b1) (l.lt a (i 1))) (br c2 t2_ret u2))
+                (block u2 () (= (c3 b1) (l.lt a (i 2))) (br c3 t3_ret r_surv))
+                (block t1_ret () (= (r1 val) (h.const (i 1)) (facts fix)) (ret r1))
+                (block t2_ret () (= (r2 val) (h.const (i 2)) (facts fix)) (ret r2))
+                (block t3_ret () (= (r3 val) (h.const (i 3)) (facts fix)) (ret r3))
+                (block r_surv () (= (r4 val) (h.const (i 4)) (facts fix)) (ret r4))))" "f"))
+         (fr8ro-ir0 (xa-be-leaf-rw-of-fn fr8ro-int-fn '(("n" . "i64")) "i64"))
+         ;; Note: with `side_after` as an extra surviving `ret`, `t1_ret`/`t2_ret`/`t3_ret`/`r_surv` are outlined
+         ;; while `u1`/`u2` are tested in the chain-without-side fixture `fr8ro-ch-fn`; here `side_after` is touched
+         ;; (`(has wt "side_after")`) and survives so we test BOTH non-empty `"wr-tch"` `eq` across batches AND
+         ;; `fr8ro-ch-fn` tests dynamic `[t_min, t_max]` exclusion of `u1`/`u2`/`r_surv`!
+         (fr8ro-ch-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((n val)) -> (val) (attrs (effects read))
+                (block entry ((n val))
+                  (= (w i64) (l.val.bits n)) (= (a i64) (l.sar w (i 3)))
+                  (= (c1 b1) (l.lt a (i 0))) (br c1 t1_ret u1))
+                (block u1 () (= (c2 b1) (l.lt a (i 1))) (br c2 t2_ret u2))
+                (block u2 () (= (c3 b1) (l.lt a (i 2))) (br c3 t3_ret r_surv))
+                (block t1_ret () (= (r1 val) (h.const (i 1)) (facts fix)) (ret r1))
+                (block t2_ret () (= (r2 val) (h.const (i 2)) (facts fix)) (ret r2))
+                (block t3_ret () (= (r3 val) (h.const (i 3)) (facts fix)) (ret r3))
+                (block r_surv () (= (r4 val) (h.const (i 4)) (facts fix)) (ret r4))))" "f"))
+         (fr8ro-cr0 (xa-be-leaf-rw-of-fn fr8ro-ch-fn '(("n" . "i64")) "i64"))
+         (fr8ro-ires (xa-be-leaf-ub-try-each-r8ncro (list fr8ro-cr0 nil nil 50) 1 '("t1_ret" "u1" "t2_ret" "u2" "t3_ret" "r_surv")))
+         ;; Cross-batch `"forb-cache"` + non-empty `"wr-tch"` persistence across TWO separate `try-each-r8ncro` calls
+         ;; at rounds `1 -> 2` (`"side_after"` is in `"wr-tch"`, proving it is NOT the empty `(map)` singleton!), PLUS
+         ;; two-batch skip-for-free of `"u1"` on `fr8ro-ch-fn` (proving saved forbid state skips `"u1"` at 0 budget cost).
+         (fr8ro-b1 (xa-be-leaf-ub-try-each-r8ncro (list fr8ro-ir0 nil nil 50) 1 '("t1_ret")))
+         (fr8ro-b2 (xa-be-leaf-ub-try-each-r8ncro (list (nth 0 fr8ro-b1) nil nil 50) 2 '("t2_ret")))
+         (fr8ro-cb1 (xa-be-leaf-ub-try-each-r8ncro (list fr8ro-cr0 nil nil 50) 1 '("t1_ret")))
+         (fr8ro-cb2 (xa-be-leaf-ub-try-each-r8ncro (list (nth 0 fr8ro-cb1) nil nil 50) 2 '("u1" "t2_ret")))
+         ;; Verify `R10p` + `R8` + round bump + `R10` deleting dead non-PRE `l.popcnt` + `R8` succeeds identically in
+         ;; BOTH search (`xa-be-leaf-unify`) AND translation-validator replay (`xa-be-leaf-ub-replay`) because `"tch"`
+         ;; is keyed on `(blk, order, params, ro)` and automatically misses after `R10` mutates `"blk"`!
+         (fr10-rep-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((n val)) -> (val) (attrs (effects read trap noreturn))
+                (block entry ((n val))
+                  (= (w i64) (l.val.bits n)) (= (a i64) (l.sar w (i 3)))
+                  (= (c0 b1) (l.lt a (i 0))) (br c0 y p))
+                (block y () (attrs cold) (trap \"bounds\"))
+                (block p () (= (dt i64) (l.popcnt a)) (jump j dt))
+                (block j ((q i64)) (= (c1 b1) (l.lt a (i 1))) (br c1 x r))
+                (block x () (attrs cold) (trap \"bounds\"))
+                (block r () (= (s i64) (l.shl a (i 3))) (= (rv val) (l.fix.word s) (attr tag0 t)) (ret rv))))" "f"))
+         (fr10-rep-u (xa-be-leaf-unify fr10-rep-fn '(("n" . "i64")) "i64"))
+         ;; Verify warm `O(1)` `xa-be-leaf-ub-r8e-ret-info` (`"r8e-sole"` hit + `"forb-cache"` head fallback),
+         ;; no-op `xa-be-leaf-rw-r10m-batch-flush` preserving `"r8e-ret-cnt"`/`"r8e-sole"`, and strict terminal
+         ;; `R8nc` fast path preserving `"tch"`, `"r8e-ret-cnt"`, `"r8e-sole"`, and `"dom-cache"` across 2 traps.
+         (fr8nc-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((n val)) -> (val) (attrs (effects read))
+                (block entry ((n val))
+                  (= (w i64) (l.val.bits n)) (= (a i64) (l.sar w (i 3)))
+                  (= (c1 b1) (l.lt a (i 0))) (br c1 t1 b2))
+                (block b2 () (= (c2 b1) (l.lt a (i 1))) (br c2 t2 ok))
+                (block t1 () (trap \"bad1\"))
+                (block t2 () (trap \"bad2\"))
+                (block ok () (= (s i64) (l.shl a (i 3))) (= (rv val) (l.fix.word s) (attr tag0 t)) (ret rv))))" "f"))
+         (fr8nc-r0 (car (xa-be-leaf-rw-r8ncro-forbid-cached (xa-be-leaf-rw-of-fn fr8nc-fn '(("n" . "i64")) "i64"))))
+         (fr8nc-r1 (xa-be-leaf-rw-r8nc fr8nc-r0 "t1"))
+         (fr8nc-r2 (if (mapp fr8nc-r1) (xa-be-leaf-rw-r8nc fr8nc-r1 "t2") 'fail))
+         (fr8nc-noop (if (mapp fr8nc-r2) (xa-be-leaf-rw-r10m-batch-flush fr8nc-r2 (map) (map) (map) (map) (map)) 'fail))
+         (fr8nc-w1 (if (mapp fr8nc-r2) (xa-be-leaf-ub-r8e-ret-info fr8nc-r2) nil))
+         (fr8nc-w2 (if (mapp fr8nc-r2) (xa-be-leaf-ub-r8e-ret-info (put fr8nc-r2 "r8e-sole" nil)) nil))
+         ;; Ordinary terminal `R8` fast path: 2-return + 2-trap CFG proves `term-fast` truly skips `prune`/`ret-count-sole`:
+         ;; step 1 (`t1`) prunes & sets `r8e-ret-cnt = 2`, step 2 (cold `ret` `r1`) drops `r8e-ret-cnt` to `1` while leaving
+         ;; `r8e-sole` nil (whereas full `prune` + `ret-count-sole` would set `r8e-sole = "r2"`!), and `r8e-ret-info` STILL
+         ;; recovers `(1 . "r2")` via the re-keyed `forb-cache` in O(1); step 3 (`t2`) preserves `dom-cache`/`forb-cache`/`tch`.
+         (fr8t-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((n val)) -> (val) (attrs (effects read trap noreturn))
+                (block entry ((n val))
+                  (= (w i64) (l.val.bits n)) (= (a i64) (l.sar w (i 3)))
+                  (= (c1 b1) (l.lt a (i 0))) (br c1 t1 b2))
+                (block b2 () (= (c2 b1) (l.lt a (i 1))) (br c2 r1 b3))
+                (block b3 () (= (c3 b1) (l.lt a (i 2))) (br c3 t2 r2))
+                (block t1 () (trap \"bounds\"))
+                (block t2 () (trap \"bounds\"))
+                (block r1 () (attrs cold) (= (z1 val) (call.rt \"rt_add\" n n)) (ret z1))
+                (block r2 () (= (s i64) (l.shl a (i 3))) (= (rv val) (l.fix.word s) (attr tag0 t)) (ret rv))))" "f"))
+         (fr8t-r0 (car (xa-be-leaf-rw-r8ncro-forbid-cached (xa-be-leaf-rw-of-fn fr8t-fn '(("n" . "i64")) "i64"))))
+         (fr8-r1 (xa-be-leaf-rw-r8 fr8t-r0 "t1"))
+         (fr8-r2 (if (mapp fr8-r1) (xa-be-leaf-rw-r8 fr8-r1 "r1") 'fail))
+         (fr8-r3 (if (mapp fr8-r2) (xa-be-leaf-rw-r8 fr8-r2 "t2") 'fail))
+         ;; Cross-header shared `(jidx . slow)` in `xa-be-leaf-iv-gstep-lookup` + full `xa-be-leaf-iv-analyze`:
+         ;; outer header `oh` (idx 1) and inner header `ih` (idx 2) both have non-pass-through guarded `val` params
+         ;; (`op` via `ojn`, `q` via `jn`) and share `'jidx` / `'slow` across headers, so BOTH headers reach
+         ;; `gstep-lookup` inside `xa-be-leaf-iv-analyze` AND direct queries verify `eq` pointer reuse of `'jidx`/`'slow`.
+         (fxh-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((p val) (n val)) -> (val) (attrs (effects read div))
+                (block entry ((p val) (n val))
+                  (= (w i64) (l.val.bits n)) (= (nb i64) (l.sar w (i 3)))
+                  (= (z0 i64) (l.const.i64 0)) (jump oh z0 p))
+                (block oh ((oi i64) (op val))
+                  (= (oc b1) (l.lt oi nb)) (br oc oh_pre done))
+                (block oh_pre () (jump ih z0 op))
+                (block ih ((i i64) (q val))
+                  (= (c b1) (l.lt i nb)) (br c body ostep))
+                (block body ()
+                  (= (qw i64) (l.val.bits q)) (= (cz b1) (l.gt qw (i 0))) (br cz fast slw))
+                (block fast ()
+                  (= (za i64) (l.add qw (i 8))) (= (qf val) (l.fix.word za) (attr tag0 t)) (jump jn qf))
+                (block slw ()
+                  (= (qs val) (h.const (i 16)) (facts fix)) (jump jn qs))
+                (block jn ((qn val))
+                  (= (i1 i64) (l.add i (i 1))) (jump ih i1 qn))
+                (block ostep ()
+                  (= (ow i64) (l.val.bits op)) (= (ocz b1) (l.gt ow (i 0))) (br ocz ofast oslw))
+                (block ofast ()
+                  (= (oza i64) (l.add ow (i 8))) (= (oqf val) (l.fix.word oza) (attr tag0 t)) (jump ojn oqf))
+                (block oslw ()
+                  (= (oqs val) (h.const (i 16)) (facts fix)) (jump ojn oqs))
+                (block ojn ((oqn val))
+                  (= (o1 i64) (l.add oi (i 1))) (jump oh o1 oqn))
+                (block done () (ret op))))" "f"))
+         (fxh-cfg (xa-be-leaf-iv-cfg fxh-fn))
+         (fxh-rpo (xa-be-leaf-iv-rpo fxh-cfg))
+         (fxh-pos (xa-be-leaf-iv-rpo-pos fxh-rpo 0 (map)))
+         (fxh-idom (xa-be-leaf-iv-idom fxh-cfg fxh-rpo fxh-pos))
+         (fxh-dt (xa-be-leaf-iv-dom-times (xa-be-leaf-iv-kids fxh-rpo fxh-idom (map))))
+         (fxh-l1 (xa-be-leaf-iv-gstep-lookup fxh-cfg fxh-dt 1 "qn" (xa-be-leaf-iv-ckey fxh-cfg "op") (map)))
+         (fxh-l2 (xa-be-leaf-iv-gstep-lookup fxh-cfg fxh-dt 3 "qn" (xa-be-leaf-iv-ckey fxh-cfg "q")
+                   (put (map) 'jidx (get (cdr fxh-l1) 'jidx))))
+         (fxh-l3 (xa-be-leaf-iv-gstep-lookup fxh-cfg fxh-dt 1 "qn" (xa-be-leaf-iv-ckey fxh-cfg "q")
+                   (put (put (map) 'jidx (get (cdr fxh-l2) 'jidx)) 'slow (get (cdr fxh-l2) 'slow))))
+         (fxh-an (xa-be-leaf-iv-analyze fxh-fn (map)))
+         (fxh-olp (if (mapp fxh-an) (get (get fxh-an "loops") 1) nil))
+         (fxh-ilp (if (mapp fxh-an) (get (get fxh-an "loops") 3) nil))
+         ;; Also test `xa-be-leaf-iv-match-loop` threading `(jidx . slow)` across headers `3 -> 1` directly!
+         (fxh-sp3 (xa-be-leaf-iv-split-preds (xa-be-leaf-iv-preds fxh-cfg 3) 3 fxh-idom fxh-pos (xa-be-leaf-iv-kids fxh-rpo fxh-idom (map)) fxh-dt nil nil))
+         (fxh-ml3 (xa-be-leaf-iv-match-loop fxh-cfg fxh-idom fxh-dt 3 (nth 0 fxh-sp3) (nth 1 fxh-sp3) (cons (map) (map))))
+         (fxh-sp1 (xa-be-leaf-iv-split-preds (xa-be-leaf-iv-preds fxh-cfg 1) 1 fxh-idom fxh-pos (xa-be-leaf-iv-kids fxh-rpo fxh-idom (map)) fxh-dt nil nil))
+         (fxh-ml1 (xa-be-leaf-iv-match-loop fxh-cfg fxh-idom fxh-dt 1 (nth 0 fxh-sp1) (nth 1 fxh-sp1) (cdr fxh-ml3)))
+         ;; Widening threshold index (`st["thr"]`) built lazily once on an unmatched widening loop (`gn == 2`) with
+         ;; growing aligned params `i` (`l.lt i 88`, stabilizing at `[0, 88]`) and `s` (`l.lt s 208`), plus non-identity
+         ;; RPO min-heap worklist (including re-enqueue after pop), unordered `env-eq`/`env-merge`, and O(1) `single-entry-p`.
+         (fthr-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((n val)) -> (val) (attrs (effects read div))
+                (block entry ((n val))
+                  (= (w i64) (l.val.bits n)) (= (nb i64) (l.sar w (i 3)))
+                  (jump lh (i 0) (i 0)))
+                (block lh ((i i64) (s i64))
+                  (= (c b1) (l.lt i (i 88))) (br c body done))
+                (block body ()
+                  (= (cs b1) (l.lt s (i 208)))
+                  (= (c2 b1) (l.lt nb (i 0))) (br c2 b1 b2))
+                (block b1 () (= (i1 i64) (l.add i (i 8))) (= (s1 i64) (l.add s (i 16))) (jump lh i1 s1))
+                (block b2 () (jump lh i s))
+                (block done () (= (rv val) (l.fix.word s) (attr tag0 t)) (ret rv))))" "f"))
+         (fthr-an (xa-be-leaf-iv-analyze fthr-fn (map)))
+         ;; Non-identity RPO positions: {0:30, 1:10, 2:20, 3:5} => RPO pop order is (3 1 2 0), NOT block-ID order.
+         ;; Also re-enqueue popped block 3 alongside queued 1: 3 re-enters & pops first, while 1 is deduplicated.
+         (fwl-pos (put (put (put (put (map) 0 30) 1 10) 2 20) 3 5))
+         (fwl-ps (xa-be-leaf-iv-wl-push-all (map) (map) fwl-pos '(0 2 1 3 1 2 99) 0))
+         (fwl-p0 (xa-be-leaf-iv-wl-pop (nth 0 fwl-ps) (nth 1 fwl-ps) fwl-pos (nth 2 fwl-ps)))
+         (fwl-re (xa-be-leaf-iv-wl-push-all (nth 1 fwl-p0) (nth 2 fwl-p0) fwl-pos '(3 1) (nth 3 fwl-p0)))
+         (fwl-rp0 (xa-be-leaf-iv-wl-pop (nth 0 fwl-re) (nth 1 fwl-re) fwl-pos (nth 2 fwl-re)))
+         (fwl-p1 (xa-be-leaf-iv-wl-pop (nth 1 fwl-rp0) (nth 2 fwl-rp0) fwl-pos (nth 3 fwl-rp0)))
+         (fwl-p2 (xa-be-leaf-iv-wl-pop (nth 1 fwl-p1) (nth 2 fwl-p1) fwl-pos (nth 3 fwl-p1)))
+         (fwl-p3 (xa-be-leaf-iv-wl-pop (nth 1 fwl-p2) (nth 2 fwl-p2) fwl-pos (nth 3 fwl-p2)))
+         (fse-ref (xa-be-leaf-rw-of-fn
+                    (xa-be-leaf-st-fn
+                      "(air-module m (func f ((n val)) -> (val) (attrs (effects read))
+                         (block entry ((n val)) (= (w i64) (l.val.bits n)) (= (c b1) (l.eq w (i 0))) (br c b1 b2))
+                         (block b1 () (jump j1))
+                         (block j1 () (jump jn))
+                         (block b2 () (= (c2 b1) (l.eq w (i 1))) (br c2 dup dup))
+                         (block dup () (switch w ((i 0) sw0) (default swd)))
+                         (block swd () (jump jn))
+                         (block sw0 () (jump jn))
+                         (block jn () (ret n))))" "f")
+                    '(("n" . "i64")) "i64"))
+         ;; Acyclic CFG `dt` + `pidx` + `imp-use`, unified `'eb` order-maintenance AVL replay (true first-match deletion
+         ;; across live `"sep"`, interleaved `R5fadd` positional inserts + 4-tuple deletions + `R5u64add` + small-to-large
+         ;; `R10m` prepend/append + AVL balance height check + `'fail` miss), AND direct W2 Euler-sweep index tests
+         ;; Verify acyclic CFG builds `dt` + `pidx`, unified `'eb` order-maintenance AVL replay handles interleaved
+         ;; `R5fadd`, 4-tuple deletions, `R5u64add`, mixed small-to-large `R10m` merges, and 70 consecutive interior
+         ;; same-gap `R5fadd` inserts (forcing localized dyadic relabeling past 58 bisections), plus direct W2 index,
+         ;; `bot0`/`botz` dominance, multi-pred `alias-src-an`, and `R9g` cache reuse across split + rejected probes.
+         (facyc-an (xa-be-leaf-iv-analyze
+                     (xa-be-leaf-st-fn
+                       "(air-module m (func f ((p val) (n val)) -> (val) (attrs (effects read))
+                          (block entry ((p val) (n val))
+                            (= (w i64) (l.val.bits n)) (= (c b1) (l.gt w (i 0))) (br c b1 b2))
+                          (block b1 () (jump jn p))
+                          (block b2 () (jump jn p))
+                          (block jn ((jp val)) (ret jp))))" "f")
+                     (put (map) "p" (xa-be-leaf-iv-seed "tagged-56-ptr"))))
+         (feff-em0 (put (put (put (put (map)
+                                    "b0" (list (cons "l.store" nil) (cons "l.load" "sep") (cons "l.store" nil) (cons "call.rt" "y")))
+                               "b1" (list (cons "l.load" "z1") (cons "l.load" "z2")))
+                          "bpre" (list (cons "l.load" "p0")))
+                     "bgap" (list (cons "l.load" "lo") (cons "l.load" "hi"))))
+         (feff-rep (xa-be-leaf-ub-eff-replay
+                     (list '(R5fadd "b0" "f0" "l.bitcast" 0)
+                           '(R5u "b0" nil "l.store")
+                           '(R5fadd "b0" "f2" "l.bitcast" 2)
+                           '(R5u64add "b0" "u1" "l.urem" add)
+                           '(R10m "b0" "b1")
+                           '(R5u "b0" "z1" "l.load")
+                           '(R10m "bpre" "b0")
+                           '(R5u "bpre" "u1" "l.urem")
+                           '(R5u "bpre" "p0" "l.load")
+                           '(R5fadd "bpre" "fend" "l.bitcast" 10))
+                     feff-em0 (map)))
+         ;; 8 sequential `R5fadd` inserts at pos 0 onto 2 existing elements (a skewed BST has height 10; AVL height <= 4).
+         (feff-bal (xa-be-leaf-ub-eff-replay
+                     (list '(R5fadd "b1" "a1" "l.bitcast" 0) '(R5fadd "b1" "a2" "l.bitcast" 0)
+                           '(R5fadd "b1" "a3" "l.bitcast" 0) '(R5fadd "b1" "a4" "l.bitcast" 0)
+                           '(R5fadd "b1" "a5" "l.bitcast" 0) '(R5fadd "b1" "a6" "l.bitcast" 0)
+                           '(R5fadd "b1" "a7" "l.bitcast" 0) '(R5fadd "b1" "a8" "l.bitcast" 0))
+                     feff-em0 (map)))
+         ;; Same-gap exhaustion regression (70 consecutive interior rank-1 inserts between duplicate "dup" markers on
+         ;; opposite sides of a live separator exhaust the 58-bit midpoint gap and trigger localized dyadic window
+         ;; relabeling; verifies EVERY element of the final sequence, exact leftmost-match deletion after relabeling,
+         ;; and mixed small-to-large `R10m` merging a 1-item `'eb` with a multi-item raw rope).
+         (feff-gap-log
+           (let ((mk (lambda (k) (list 'R5fadd "bgap" (cat "g" (str k)) "l.bitcast" 1))))
+             (xa-append-fast
+               (list '(R5fadd "bgap" "dup" "l.bitcast" 1)
+                     '(R5fadd "bgap" "dup" "l.bitcast" 0))
+               (xa-append-fast
+                 (list (mk 1) (mk 2) (mk 3) (mk 4) (mk 5) (mk 6) (mk 7) (mk 8) (mk 9) (mk 10)
+                       (mk 11) (mk 12) (mk 13) (mk 14) (mk 15) (mk 16) (mk 17) (mk 18) (mk 19) (mk 20)
+                       (mk 21) (mk 22) (mk 23) (mk 24) (mk 25) (mk 26) (mk 27) (mk 28) (mk 29) (mk 30)
+                       (mk 31) (mk 32) (mk 33) (mk 34) (mk 35) (mk 36) (mk 37) (mk 38) (mk 39) (mk 40)
+                       (mk 41) (mk 42) (mk 43) (mk 44) (mk 45) (mk 46) (mk 47) (mk 48) (mk 49) (mk 50)
+                       (mk 51) (mk 52) (mk 53) (mk 54) (mk 55) (mk 56) (mk 57) (mk 58) (mk 59) (mk 60)
+                       (mk 61) (mk 62) (mk 63) (mk 64) (mk 65) (mk 66) (mk 67) (mk 68) (mk 69) (mk 70))
+                 (list '(R5u "bgap" "dup" "l.bitcast")
+                       '(R5u "bgap" "g70" "l.bitcast") '(R5u "bgap" "g1" "l.bitcast")
+                       '(R5u "bpre" "p0" "l.load") '(R5fadd "bpre" "one" "l.bitcast" 0) '(R10m "bpre" "b0"))))))
+         (feff-gap-exp
+           (let ((mk (lambda (k) (cons "l.bitcast" (cat "g" (str k))))))
+             (xa-append-fast
+               (list (mk 69) (mk 68) (mk 67) (mk 66) (mk 65) (mk 64) (mk 63) (mk 62) (mk 61) (mk 60)
+                     (mk 59) (mk 58) (mk 57) (mk 56) (mk 55) (mk 54) (mk 53) (mk 52) (mk 51) (mk 50)
+                     (mk 49) (mk 48) (mk 47) (mk 46) (mk 45) (mk 44) (mk 43) (mk 42) (mk 41) (mk 40)
+                     (mk 39) (mk 38) (mk 37) (mk 36) (mk 35) (mk 34) (mk 33) (mk 32) (mk 31) (mk 30)
+                     (mk 29) (mk 28) (mk 27) (mk 26) (mk 25) (mk 24) (mk 23) (mk 22) (mk 21) (mk 20)
+                     (mk 19) (mk 18) (mk 17) (mk 16) (mk 15) (mk 14) (mk 13) (mk 12) (mk 11) (mk 10)
+                     (mk 9) (mk 8) (mk 7) (mk 6) (mk 5) (mk 4) (mk 3) (mk 2))
+               (list (cons "l.load" "lo") (cons "l.bitcast" "dup") (cons "l.load" "hi")))))
+         (feff-gap (xa-be-leaf-ub-eff-replay feff-gap-log feff-em0 (map)))
+         (feff-miss (xa-be-leaf-ub-eff-replay
+                      (list '(R5u "b0" "y" "call.rt") '(R5u "b0" "y" "call.rt"))
+                      feff-em0 (map)))
+         ;; Direct W2 Euler-sweep index fixture: nested direct guards (`arm_a` -> `nz1`), multi-pred alias param `dm`
+         ;; (`jn_a`/`jn_b` -> `jn_dm`), Z-aligned shifted divisor guard (`sib` on `w` with `d = l.sar w 3`), two
+         ;; distinct witnesses (`rej1`, `rej2`) sharing one rejected cold target (`cold_bad`), unguarded arm, direct
+         ;; `bot0`/`botz` `r9g-w2-doms-sar-p` check, and `R9g` cache reuse across a split + rejected probes.
+         (fw2-ref0 (xa-be-leaf-rw-of-fn
+                     (xa-be-leaf-st-fn
+                       "(air-module m (func f ((n val) (m val)) -> (val) (attrs (effects read div trap noreturn))
+                          (block entry ((n val) (m val))
+                            (= (w i64) (l.val.bits n)) (= (d i64) (l.sar w (i 3)))
+                            (= (m0 i64) (l.val.bits m)) (= (c0 b1) (l.eq m0 (i 0))) (br c0 arm_a arm_b))
+                          (block arm_a () (= (c1 b1) (l.ne d (i 0))) (br c1 nz1 cold1))
+                          (block nz1 () (= (c2 b1) (l.ne d (i 0))) (br c2 nz2 cold2))
+                          (block nz2 () (= (cm b1) (l.lt m0 (i 0))) (br cm jn_a jn_b))
+                          (block jn_a () (jump jn_dm d))
+                          (block jn_b () (jump jn_dm d))
+                          (block jn_dm ((dm i64)) (= (q2 i64) (l.sdiv dm dm)) (ret n))
+                          (block cold1 () (attrs cold) (trap \"bounds\"))
+                          (block cold2 () (attrs cold) (trap \"bounds\"))
+                          (block arm_b () (= (cs b1) (l.eq m0 (i 8))) (br cs sib arm_c))
+                          (block sib () (= (c3 b1) (l.ne w (i 0))) (br c3 nzs colds))
+                          (block nzs () (= (qs i64) (l.sdiv d d)) (ret m))
+                          (block colds () (attrs cold) (trap \"bounds\"))
+                          (block arm_c () (= (cc b1) (l.eq m0 (i 16))) (br cc rej_split unguarded))
+                          (block rej_split () (= (cr b1) (l.lt m0 (i 24))) (br cr rej1 rej2))
+                          (block rej1 () (= (r1 b1) (l.ne d (i 0))) (br r1 ok_r1 cold_bad))
+                          (block ok_r1 () (= (qr1 i64) (l.sdiv d d)) (ret n))
+                          (block rej2 () (= (r2 b1) (l.ne d (i 0))) (br r2 ok_r2 cold_bad))
+                          (block ok_r2 () (= (qr2 i64) (l.sdiv d d)) (ret m))
+                          (block cold_bad () (attrs cold) (ret n))
+                          (block unguarded () (= (qu i64) (l.sdiv d d)) (ret n))))" "f")
+                     '(("n" . "i64") ("m" . "i64")) "i64"))
+         (fw2-rw (xa-be-leaf-rw-w2m fw2-ref0))
+         (fw2-ref (car fw2-rw)) (fw2-wm (cdr fw2-rw)) (fw2-an (get fw2-ref "an"))
+         (fw2-km (xa-be-leaf-ub-keep-w2-map fw2-ref))
+         ;; `R9g` cache-reuse + O(1) prefix-safety fixture: `q1` splits cleanly, then `q2` and `q3` sit behind a
+         ;; non-PRE-ok `l.popcnt` in `bad` so both are rejected while reusing the post-split warmed `an`/`w2m`/`r9g-pre`.
+         (fr9g-ref0 (xa-be-leaf-rw-of-fn
+                      (xa-be-leaf-st-fn
+                        "(air-module m (func f ((n val) (m val)) -> (val) (attrs (effects read div trap noreturn))
+                           (block entry ((n val) (m val))
+                             (= (w i64) (l.val.bits n)) (= (d i64) (l.sar w (i 3)))
+                             (= (m0 i64) (l.val.bits m)) (= (c0 b1) (l.eq m0 (i 0))) (br c0 ok bad))
+                           (block ok () (= (q1 i64) (l.sdiv d d)) (ret n))
+                           (block bad () (= (pc i64) (l.popcnt d)) (= (q2 i64) (l.sdiv pc pc)) (= (q3 i64) (l.sdiv pc pc)) (ret m))))" "f")
+                      '(("n" . "i64") ("m" . "i64")) "i64"))
+         (fr9g-s1 (xa-be-leaf-ub-try-each (list fr9g-ref0 nil nil 50) 1 'R9g '("q1" "q2" "q3")))
+         (fr9g-r1 (nth 0 fr9g-s1))
+         (fr9g-s2 (xa-be-leaf-ub-try-each (list fr9g-r1 nil nil 50) 1 'R9g '("q2" "q3")))
+         (fr9g-r2 (nth 0 fr9g-s2))
+         ;; Batched `R9` equivalence: multi-block W1 + W2-witnessed batch in search vs replay (including duplicate `q3`
+         ;; destination within one batch) matches single-step `R9` on IR, `nz`, and `log`.
+         (fr9b-r0 (xa-be-leaf-rw-of-fn
+                    (xa-be-leaf-st-fn
+                      "(air-module m (func f ((n val)) -> (val) (attrs (effects read div trap noreturn))
+                         (block entry ((n val))
+                           (= (w i64) (l.val.bits n)) (= (d i64) (l.sar w (i 3)))
+                           (= (q1 i64) (l.sdiv d (i 3))) (= (c b1) (l.ne d (i 0))) (br c nz cold))
+                         (block nz ()
+                           (= (q2 i64) (l.srem q1 d)) (= (q3 i64) (l.udiv q2 (i 7)))
+                           (= (s i64) (l.shl q3 (i 3))) (= (r val) (l.fix.word s) (attr tag0 t)) (ret r))
+                         (block cold () (attrs cold) (trap \"bounds\"))))" "f")
+                    '(("n" . "i64")) "i64"))
+         (fr9b-s (xa-be-leaf-ub-try-each (list fr9b-r0 nil nil 50) 1 'R9 '("q1" "q2" "q3")))
+         (fr9b-rep (xa-be-leaf-ub-replay fr9b-r0 '((1 R9 "q1") (1 R9 "q2") (1 R9 "q3") (1 R9 "q3"))))
+         (fr9b-seq (xa-be-leaf-ub-step (xa-be-leaf-ub-step (xa-be-leaf-ub-step fr9b-r0 '(1 R9 "q1")) '(1 R9 "q2")) '(1 R9 "q3")))
+         (fr9b-seq-dup (xa-be-leaf-ub-step fr9b-seq '(1 R9 "q3")))
+         ;; Single-pass worklist `R10` DCE equivalence across 2 blocks + cascading dead chain, matching single-step `R10`.
+         (fr10b-r0 (xa-be-leaf-rw-of-fn
+                     (xa-be-leaf-st-fn
+                       "(air-module m (func f ((n val)) -> (val) (attrs (effects read))
+                          (block entry ((n val))
+                            (= (w i64) (l.val.bits n)) (= (d1 i64) (l.add w (i 1))) (jump exit))
+                          (block exit ()
+                            (= (d2 i64) (l.add d1 (i 2))) (= (d3 i64) (l.add d2 (i 3))) (ret n))))" "f")
+                     '(("n" . "i64")) "i64"))
+         (fr10b-s (xa-be-leaf-ub-dce (list fr10b-r0 nil nil 50) 1))
+         (fr10b-rep (xa-be-leaf-ub-replay fr10b-r0 (reverse (nth 1 fr10b-s))))
+         (fr10b-seq (xa-be-leaf-ub-step (xa-be-leaf-ub-step (xa-be-leaf-ub-step (xa-be-leaf-ub-step fr10b-r0 '(1 R10 "d3")) '(1 R10 "d2")) '(1 R10 "d1")) '(1 R10 "w")))
+         ;; Coalesced multi-target `R10p` equivalence: 2-predecessor wide join + multi-target `switch` + self-edge
+         ;; descending cascade + invalid-index fail-closed negative (`j >= pcnt` must reject with `'fail`, never loop),
+         ;; plus single-pass bulk `R10s` substitution equivalence (`fr10s-*`).
+         (fr10p-r0 (xa-be-leaf-rw-of-fn
+                     (xa-be-leaf-st-fn
+                       "(air-module m (func f ((a val) (b val)) -> (val) (attrs (effects read))
+                          (block entry ((a val) (b val))
+                            (= (w i64) (l.val.bits a)) (= (c b1) (l.eq w (i 0)))
+                            (br c p1 p2))
+                          (block p1 () (jump (j a b a b)))
+                          (block p2 () (jump (j b a b a)))
+                          (block j ((x0 val) (x1 val) (x2 val) (x3 val)) (ret x2))))" "f")
+                     '(("a" . "i64") ("b" . "i64")) "i64"))
+         (fr10p-dps (xa-be-leaf-ub-dead-params fr10p-r0 (cdr (get fr10p-r0 "order")) nil))
+         (fr10p-s (xa-be-leaf-ub-try-dps (list fr10p-r0 nil nil 50) 1 fr10p-dps))
+         (fr10p-rep (xa-be-leaf-ub-replay fr10p-r0 (reverse (nth 1 fr10p-s))))
+         (fr10p-seq (xa-be-leaf-ub-step (xa-be-leaf-ub-step (xa-be-leaf-ub-step fr10p-r0 '(1 R10p "j" 3)) '(1 R10p "j" 1)) '(1 R10p "j" 0)))
+         (fr10p-oob (xa-be-leaf-ub-replay fr10p-r0 '((1 R10p "j" 99))))
+         (fr10p-neg (xa-be-leaf-ub-replay fr10p-r0 '((1 R10p "j" -1))))
+         ;; Arbitrary-order (repeated index 0) single-flush `R10p` replay via Fenwick order-statistics index.
+         (fr10p-zrep (xa-be-leaf-ub-replay fr10p-r0 '((1 R10p "j" 0) (1 R10p "j" 0) (1 R10p "j" 1))))
+         (fr10p-zseq (xa-be-leaf-ub-step (xa-be-leaf-ub-step (xa-be-leaf-ub-step fr10p-r0 '(1 R10p "j" 0)) '(1 R10p "j" 0)) '(1 R10p "j" 1)))
+         (fr10p-self-r0 (xa-be-leaf-rw-of-fn
+                          (xa-be-leaf-st-fn
+                            "(air-module m (func f ((a val) (b val)) -> (val) (attrs (effects read))
+                               (block entry ((a val) (b val)) (jump (lp a b a)))
+                               (block lp ((p0 val) (p1 val) (p2 val))
+                                 (= (w i64) (l.val.bits p0)) (= (c b1) (l.eq w (i 0)))
+                                 (br c (lp p0 p0 p1) exit))
+                               (block exit () (ret a))))" "f")
+                          '(("a" . "i64") ("b" . "i64")) "i64"))
+         (fr10p-self-s (xa-be-leaf-ub-try-dps (list fr10p-self-r0 nil nil 50) 1
+                         (xa-be-leaf-ub-dead-params fr10p-self-r0 (cdr (get fr10p-self-r0 "order")) nil)))
+         (fr10p-self-rep (xa-be-leaf-ub-replay fr10p-self-r0 (reverse (nth 1 fr10p-self-s))))
+         (fr10p-self-seq (xa-be-leaf-ub-step (xa-be-leaf-ub-step fr10p-self-r0 '(1 R10p "lp" 2)) '(1 R10p "lp" 1)))
+         (fr10p-sw-r0 (xa-be-leaf-rw-of-fn
+                        (xa-be-leaf-st-fn
+                          "(air-module m (func f ((a val) (b val)) -> (val) (attrs (effects read))
+                             (block entry ((a val) (b val))
+                               (= (w i64) (l.val.bits a))
+                               (switch w ((i 0) (t0 a b)) ((i 1) (t1 b a)) (default (d a b))))
+                             (block t0 ((u0 val) (u1 val)) (ret u1))
+                             (block t1 ((v0 val) (v1 val)) (ret v0))
+                             (block d ((w0 val) (w1 val)) (ret w0))))" "f")
+                        '(("a" . "i64") ("b" . "i64")) "i64"))
+         (fr10p-sw-dps (xa-be-leaf-ub-dead-params fr10p-sw-r0 (cdr (get fr10p-sw-r0 "order")) nil))
+         (fr10p-sw-s (xa-be-leaf-ub-try-dps (list fr10p-sw-r0 nil nil 50) 1 fr10p-sw-dps))
+         (fr10p-sw-rep (xa-be-leaf-ub-replay fr10p-sw-r0 (reverse (nth 1 fr10p-sw-s))))
+         (fr10p-sw-seq (xa-be-leaf-ub-step (xa-be-leaf-ub-step (xa-be-leaf-ub-step fr10p-sw-r0 '(1 R10p "d" 1)) '(1 R10p "t1" 1)) '(1 R10p "t0" 0)))
+         ;; Coalesced multi-target `R10s` on a switch (single predecessor -> 3 targets) + transitive chain `entry -> b1 -> b2`.
+         (fr10s-sw-s (xa-be-leaf-ub-try-each (list fr10p-sw-r0 nil nil 50) 1 'R10s '("t0" "t1" "d")))
+         (fr10s-sw-rep (xa-be-leaf-ub-replay fr10p-sw-r0 (reverse (nth 1 fr10s-sw-s))))
+         (fr10s-sw-seq (xa-be-leaf-ub-step (xa-be-leaf-ub-step (xa-be-leaf-ub-step fr10p-sw-r0 '(1 R10s "t0")) '(1 R10s "t1")) '(1 R10s "d")))
+         (fr10s-ch-r0 (xa-be-leaf-rw-of-fn
+                        (xa-be-leaf-st-fn
+                          "(air-module m (func f ((a val) (b val)) -> (val) (attrs (effects read))
+                             (block entry ((a val) (b val)) (jump (b1 a b)))
+                             (block b1 ((x0 val) (x1 val)) (jump (b2 x1 x0)))
+                             (block b2 ((y0 val) (y1 val))
+                               (= (w0 i64) (l.val.bits y0)) (= (w1 i64) (l.val.bits y1))
+                               (= (s i64) (l.add w0 w1)) (= (r val) (l.fix.word s) (attr tag0 t)) (ret r))))" "f")
+                        '(("a" . "i64") ("b" . "i64")) "i64"))
+         (fr10s-ch-rep (xa-be-leaf-ub-replay fr10s-ch-r0 '((1 R10s "b2") (1 R10s "b1"))))
+         (fr10s-ch-seq (xa-be-leaf-ub-step (xa-be-leaf-ub-step fr10s-ch-r0 '(1 R10s "b2")) '(1 R10s "b1")))
+         (fr10s-ch-s (xa-be-leaf-ub-try-each (list fr10s-ch-r0 nil nil 50) 1 'R10s '("b2" "b1")))
+         (fr10s-ch2-rep (xa-be-leaf-ub-replay fr10s-ch-r0 '((1 R10s "b1") (1 R10s "b2"))))
+         (fr10s-ch2-seq (xa-be-leaf-ub-step (xa-be-leaf-ub-step fr10s-ch-r0 '(1 R10s "b1")) '(1 R10s "b2")))
+         ;; Long 6-block reverse chain `b6..b1`: assert ONE single `replay-r10s` batch consumes ALL 6 steps (`(null (nth 1 ...))`
+         ;; => `b6` rebuilt ONCE, 0 intermediate flushes), matches sequential `R10s` on IR/log/uc, and rejects reverse `rp` conflict.
+         (fr10s-rev-r0 (xa-be-leaf-rw-of-fn
+                         (xa-be-leaf-st-fn
+                           "(air-module m (func f ((a val)) -> (val) (attrs (effects read))
+                              (block entry ((a val)) (jump (b1 a)))
+                              (block b1 ((p1 val)) (jump (b2 p1)))
+                              (block b2 ((p2 val)) (jump (b3 p2)))
+                              (block b3 ((p3 val)) (jump (b4 p3)))
+                              (block b4 ((p4 val)) (jump (b5 p4)))
+                              (block b5 ((p5 val)) (jump (b6 p5)))
+                              (block b6 ((p6 val))
+                                (= (w1 i64) (l.val.bits p6)) (= (w2 i64) (l.add w1 (i 1)))
+                                (= (w3 i64) (l.add w2 (i 2))) (= (r val) (l.fix.word w3) (attr tag0 t)) (ret r))))" "f")
+                         '(("a" . "i64")) "i64"))
+         (fr10s-rev-steps '((1 R10s "b6") (1 R10s "b5") (1 R10s "b4") (1 R10s "b3") (1 R10s "b2") (1 R10s "b1")))
+         (fr10s-rev-one (xa-be-leaf-ub-replay-r10s fr10s-rev-r0 fr10s-rev-steps -1))
+         (fr10s-rev-s (xa-be-leaf-ub-try-each (list fr10s-rev-r0 nil nil 50) 1 'R10s '("b6" "b5" "b4" "b3" "b2" "b1")))
+         (fr10s-rev-seq (xa-be-leaf-ub-step (xa-be-leaf-ub-step (xa-be-leaf-ub-step
+                          (xa-be-leaf-ub-step (xa-be-leaf-ub-step (xa-be-leaf-ub-step fr10s-rev-r0 '(1 R10s "b6"))
+                            '(1 R10s "b5")) '(1 R10s "b4")) '(1 R10s "b3")) '(1 R10s "b2")) '(1 R10s "b1")))
+         (fr10s-rev-rp-fail (xa-be-leaf-ub-replay (put fr10s-rev-r0 "rp" (put (put (map) "p6" 'u64) "a" 'i64)) fr10s-rev-steps))
+         ;; Adversarial interleaved link+lookup scaling regressions on N=64 nodes (chain + binomial rank-6 tree) + imm rebind.
+         (fr10s-uf-sc (xa-be-leaf-st-r10s-uf-scale 0 64 (list (map) (map) (map)) 0 t))
+         (fr10s-uf-bin0 (xa-be-leaf-st-r10s-uf-bin 0 1 64 (list (map) (map) (map))))
+         (fr10s-uf-bin (xa-be-leaf-st-r10s-uf-bin-probe 0 64 fr10s-uf-bin0 0 t))
+         (fr10s-uf-imm (let* ((d0 (list (map) (map) (map)))
+                              (d1 (xa-be-leaf-rw-uf-bind "x2" "x1" '(var "x1") d0))
+                              (d2 (xa-be-leaf-rw-uf-bind "x1" nil '(imm-i 77) d1)))
+                         (equal (nth 0 (xa-be-leaf-rw-uf-res-op '(var "x2") d2)) '(imm-i 77))))
+         ;; Rejected multi-parameter `R10s` candidate followed by accepted reader (BOTH orders): `b_bad(p0,p1)` fails
+         ;; provenance on `p1` (`u64` vs `i64`), so `p0 -> a` MUST NOT leak into `b_next(q0) -> ret q0` (must emit `ret p0`,
+         ;; matching replay & sequential IR/log/uc in both orders `("b_bad" "b_next")` and `("b_next" "b_bad")`).
+         (fr10s-rej-src
+           "(air-module m (func f ((a val) (b val)) -> (val) (attrs (effects read))
+              (block entry ((a val) (b val)) (jump (b_bad a b)))
+              (block b_bad ((p0 val) (p1 val)) (jump (b_next p0)))
+              (block b_next ((q0 val)) (ret q0))))")
+         (fr10s-rej-r0 (put (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn fr10s-rej-src "f")
+                              '(("a" . "i64") ("b" . "i64")) "i64")
+                         "rp" (put (put (map) "p1" 'u64) "b" 'i64)))
+         (fr10s-rej-s1 (xa-be-leaf-ub-try-each (list fr10s-rej-r0 nil nil 32) 1 'R10s '("b_bad" "b_next")))
+         (fr10s-rej-s2 (xa-be-leaf-ub-try-each (list fr10s-rej-r0 nil nil 32) 1 'R10s '("b_next" "b_bad")))
+         (fr10s-rej-rep (xa-be-leaf-ub-replay fr10s-rej-r0 (reverse (nth 1 fr10s-rej-s1))))
+         (fr10s-rej-seq (xa-be-leaf-rw-r10s (xa-be-leaf-rw-bump-round fr10s-rej-r0 1) "b_next"))
+         ;; Rejected `R10m` probes compression-retention regression through PRODUCTION `xa-be-leaf-ub-r10m-loop`:
+         ;; 16-block chain merged in binomial stride-doubling order builds a verified rank-4 DSU tree (`p16` starts at
+         ;; exact depth 4 >= 2); then 32 rejected multi-param `R10m` probes (`q0..q31`) reading `p16` run through
+         ;; `xa-be-leaf-ub-r10m-loop`, compressing `p16` to depth <= 1 (would remain 4 if the loop discarded `repl1` on
+         ;; failure!), leaking zero tentative binds on `r0..r31`, and flushing identically.
+         (fr10m-rej-src
+           (cat "(air-module m (func f ((a i64) (b i64) (sel i64)) -> (i64) (attrs (effects read)) "
+                (xa-be-leaf-st-r10m-rej-chain 0 16 "")
+                "(block b16 ((p16 i64)) (switch sel " (xa-be-leaf-st-r10m-rej-sw 0 32 "") "(default qdef))) "
+                "(block qdef () (ret a)) "
+                (xa-be-leaf-st-r10m-rej-blks 0 32 16 "") "))"))
+         (fr10m-rej-r0 (put (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn fr10m-rej-src "f")
+                              '(("a" . "i64") ("b" . "i64") ("sel" . "i64")) "i64")
+                         "rp" (xa-be-leaf-st-r10m-rej-rp 0 32 (put (map) "b" 'i64))))
+         (fr10m-bin-cs '("b15" "b13" "b11" "b9" "b7" "b5" "b3" "b1" "b13" "b9" "b5" "b1" "b9" "b1" "b1"))
+         (fr10m-rej-m (xa-be-leaf-ub-r10m-loop fr10m-rej-r0 nil nil 64 1 fr10m-bin-cs
+                        (map) (map) (map) (list (map) (map) (map) nil) (map)))
+         (fr10m-repl-pre (nth 7 fr10m-rej-m))
+         (fr10m-ds-pre (list (nth 0 fr10m-repl-pre) (nth 1 fr10m-repl-pre) (nth 2 fr10m-repl-pre)))
+         (fr10m-pre-hops (nth 2 (xa-be-leaf-rw-uf-res-name "p16" fr10m-ds-pre)))
+         (fr10m-rej-p (xa-be-leaf-ub-r10m-loop (nth 0 fr10m-rej-m) (nth 1 fr10m-rej-m) nil 64 1
+                        (xa-be-leaf-st-r10m-qnames 0 32 nil)
+                        (nth 4 fr10m-rej-m) (nth 5 fr10m-rej-m) (nth 6 fr10m-rej-m) fr10m-repl-pre (nth 8 fr10m-rej-m)))
+         (fr10m-repl-post (nth 7 fr10m-rej-p))
+         (fr10m-ds-post (list (nth 0 fr10m-repl-post) (nth 1 fr10m-repl-post) (nth 2 fr10m-repl-post)))
+         (fr10m-post-hops (nth 2 (xa-be-leaf-rw-uf-res-name "p16" fr10m-ds-post)))
+         (fr10m-no-leak (xa-be-leaf-st-r10m-no-leak-p 0 32 fr10m-ds-post))
+         (fr10m-rej-fl (xa-be-leaf-rw-r10m-batch-flush (nth 0 fr10m-rej-p) (nth 4 fr10m-rej-p)
+                         (nth 5 fr10m-rej-p) (nth 6 fr10m-rej-p) fr10m-repl-post (nth 8 fr10m-rej-p)))
+         (fr10m-rej-fl0 (xa-be-leaf-rw-r10m-batch-flush (nth 0 fr10m-rej-m) (nth 4 fr10m-rej-m)
+                          (nth 5 fr10m-rej-m) (nth 6 fr10m-rej-m) fr10m-repl-pre (nth 8 fr10m-rej-m)))
+         (fr10m-rej-fl-ok (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn fr10m-rej-fl) (xa-be-leaf-rw-to-fn fr10m-rej-fl0)))
+         ;; Batched `R0` retargeting on a 32-arm switch sharing one cold target (single terminator rebuild, O(K)):
+         ;; verifies ALL 33 incoming refs (32 case arms + default) receive exact `__e0..__e32` copies and log order.
+         (fr0-sw-src
+           (cat "(air-module m (func f ((sel i64)) -> (val) (attrs (effects read)) "
+                "(block entry ((sel i64)) (switch sel " (xa-be-leaf-st-r0-sw-arms 0 32 "") "(default cold_err))) "
+                "(block cold_err () (attrs cold) (= (z i64) (l.add sel (i 1))) (= (r val) (l.fix.word z)) (ret r))))"))
+         (fr0-sw-r0 (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn fr0-sw-src "f") '(("sel" . "i64")) "i64"))
+         (fr0-sw-r1 (xa-be-leaf-rw-r0 fr0-sw-r0 "cold_err"))
+         (fr0-sw-exp (xa-be-leaf-st-r0-names 0 33 nil))
+         (fr0-sw-tgts (if (mapp fr0-sw-r1)
+                        (xa-be-leaf-st-ref-tgts (xa-be-leaf-iv-term-refs (xa-be-leaf-rb-term (xa-be-leaf-rw-blk fr0-sw-r1 "entry"))) nil)
+                        nil))
+         ;; Multi-target coalesced `R0` regression: 16 cold targets x 2 arms each on ONE switch (33 refs) + dependent
+         ;; cold chain `c_a -> c_b` verifying single-batch replay, search == replay == sequential parity (IR/order/log/uc).
+         (fr0m-src
+           (cat "(air-module m (func f ((sel i64)) -> (val) (attrs (effects read)) "
+                "(block entry ((sel i64)) (switch sel " (xa-be-leaf-st-r0m-arms 0 16 "") "(default cdef))) "
+                "(block cdef () (= (rd val) (l.fix.word sel)) (ret rd)) "
+                (xa-be-leaf-st-r0m-blks 0 16 "") "))"))
+         (fr0m-r0 (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn fr0m-src "f") '(("sel" . "i64")) "i64"))
+         (fr0m-cs (xa-be-leaf-st-r0m-cands 0 16 nil))
+         (fr0m-steps (xa-be-leaf-st-r0m-steps 0 16 nil))
+         (fr0m-one (xa-be-leaf-ub-replay-r0 fr0m-r0 fr0m-steps -1))
+         (fr0m-s (xa-be-leaf-ub-try-each (list fr0m-r0 nil nil 64) 0 'R0 fr0m-cs))
+         (fr0m-rep (xa-be-leaf-ub-replay fr0m-r0 fr0m-steps))
+         (fr0m-seq (xa-be-leaf-st-r0m-seq (xa-be-leaf-rw-bump-round fr0m-r0 0) fr0m-cs))
+         ;; Dependent cold targets `c_a -> c_b` (both orderings `("c_a" "c_b")` and `("c_b" "c_a")` flush at boundary).
+         (fr0d-src
+           "(air-module m (func f ((sel i64)) -> (val) (attrs (effects read))
+              (block entry ((sel i64)) (switch sel ((i 0) c_a) ((i 1) c_a) ((i 2) c_b) (default c_b)))
+              (block c_a () (attrs cold) (jump c_b))
+              (block c_b () (attrs cold) (= (r val) (l.fix.word sel)) (ret r))))")
+         (fr0d-r0 (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn fr0d-src "f") '(("sel" . "i64")) "i64"))
+         (fr0d-s1 (xa-be-leaf-ub-try-each (list fr0d-r0 nil nil 16) 0 'R0 '("c_a" "c_b")))
+         (fr0d-s2 (xa-be-leaf-ub-try-each (list fr0d-r0 nil nil 16) 0 'R0 '("c_b" "c_a")))
+         (fr0d-rep1 (xa-be-leaf-ub-replay fr0d-r0 '((0 R0 "c_a") (0 R0 "c_b"))))
+         (fr0d-rep2 (xa-be-leaf-ub-replay fr0d-r0 '((0 R0 "c_b") (0 R0 "c_a"))))
+         (fr0d-seq1 (xa-be-leaf-st-r0m-seq (xa-be-leaf-rw-bump-round fr0d-r0 0) '("c_a" "c_b")))
+         (fr0d-seq2 (xa-be-leaf-st-r0m-seq (xa-be-leaf-rw-bump-round fr0d-r0 0) '("c_b" "c_a")))
+         ;; Overlapping generated block names (`a__e0` split BEFORE `a` -> freed label `a__e0` reused in same batch):
+         ;; asserts emitted search script `sc`, `defm`, `order`, `log`, `uc`, and IR match sequential `R0` bit-for-bit.
+         (fr0ov-blk-src
+           "(air-module m (func f ((sel i64)) -> (val) (attrs (effects read))
+              (block entry ((sel i64)) (switch sel ((i 0) a__e0) ((i 1) a__e0) ((i 2) a) ((i 3) a) (default cdef)))
+              (block cdef () (= (rd val) (l.fix.word sel)) (ret rd))
+              (block a__e0 () (attrs cold) (= (u i64) (l.add sel (i 1))) (= (ru val) (l.fix.word u)) (ret ru))
+              (block a () (attrs cold) (= (v i64) (l.add sel (i 2))) (= (rv val) (l.fix.word v)) (ret rv))))")
+         (fr0ov-blk-r0 (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn fr0ov-blk-src "f") '(("sel" . "i64")) "i64"))
+         (fr0ov-blk-s (xa-be-leaf-ub-try-each (list fr0ov-blk-r0 nil nil 16) 0 'R0 '("a__e0" "a")))
+         (fr0ov-blk-sq (xa-be-leaf-st-r0m-seq-sc (xa-be-leaf-rw-bump-round fr0ov-blk-r0 0) 0 '("a__e0" "a") nil))
+         (fr0ov-blk-rep (xa-be-leaf-ub-replay fr0ov-blk-r0 (reverse (nth 1 fr0ov-blk-s))))
+         ;; Overlapping generated SSA def names (`a` defines `x`, `b` defines `x__e0`):
+         ;; Order 1 `("a" "b")`: `a` rejected (would collide with live `x__e0`), `b` accepted, zero `defm` corruption.
+         ;; Order 2 `("b" "a")`: `b` frees `x__e0`, then `a` reuses `x__e0`, exact `sc`/`defm`/IR parity with sequential.
+         (fr0ov-ssa-src
+           "(air-module m (func f ((sel i64)) -> (val) (attrs (effects read))
+              (block entry ((sel i64)) (switch sel ((i 0) a) ((i 1) a) ((i 2) b) ((i 3) b) (default cdef)))
+              (block cdef () (= (rd val) (l.fix.word sel)) (ret rd))
+              (block a () (attrs cold) (= (x i64) (l.add sel (i 1))) (= (ra val) (l.fix.word x)) (ret ra))
+              (block b () (attrs cold) (= (x__e0 i64) (l.add sel (i 2))) (= (rb val) (l.fix.word x__e0)) (ret rb))))")
+         (fr0ov-ssa-r0 (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn fr0ov-ssa-src "f") '(("sel" . "i64")) "i64"))
+         (fr0ov-s1 (xa-be-leaf-ub-try-each (list fr0ov-ssa-r0 nil nil 16) 0 'R0 '("a" "b")))
+         (fr0ov-q1 (xa-be-leaf-st-r0m-seq-sc (xa-be-leaf-rw-bump-round fr0ov-ssa-r0 0) 0 '("a" "b") nil))
+         (fr0ov-p1 (xa-be-leaf-ub-replay fr0ov-ssa-r0 (reverse (nth 1 fr0ov-s1))))
+         (fr0ov-s2 (xa-be-leaf-ub-try-each (list fr0ov-ssa-r0 nil nil 16) 0 'R0 '("b" "a")))
+         (fr0ov-q2 (xa-be-leaf-st-r0m-seq-sc (xa-be-leaf-rw-bump-round fr0ov-ssa-r0 0) 0 '("b" "a") nil))
+         (fr0ov-p2 (xa-be-leaf-ub-replay fr0ov-ssa-r0 (reverse (nth 1 fr0ov-s2))))
+         ;; 16-block reverse-dependent cold chain `c16..c1` hanging off ONE 33-ref entry switch:
+         ;; asserts ZERO intermediate flushes (switch rebuilt ONCE: `rebuilds == 1`, total term scans `== 18`, i.e.,
+         ;; 1 scan per original block, NEVER O(N^2)) AND exact IR/`order`/`log`/`defm`/`uc` parity vs sequential `R0`.
+         (fr0ch-src
+           (cat "(air-module m (func f ((sel i64)) -> (val) (attrs (effects read)) "
+                "(block entry ((sel i64)) (switch sel " (xa-be-leaf-st-r0ch-arms 1 16 "") "(default cdef))) "
+                "(block cdef () (= (rd val) (l.fix.word sel)) (ret rd)) "
+                (xa-be-leaf-st-r0ch-blks 1 16 "") "))"))
+         (fr0ch-r0 (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn fr0ch-src "f") '(("sel" . "i64")) "i64"))
+         (fr0ch-cs (xa-be-leaf-st-r0ch-rev-cs 16 nil))
+         (fr0ch-steps (xa-be-leaf-st-r0ch-rev-steps 16 nil))
+         (fr0ch-s (xa-be-leaf-ub-try-r0-stats (list fr0ch-r0 nil nil 64) 0 fr0ch-cs))
+         (fr0ch-rep (xa-be-leaf-ub-replay-r0 fr0ch-r0 fr0ch-steps -1))
+         (fr0ch-seq (xa-be-leaf-st-r0m-seq (xa-be-leaf-rw-bump-round fr0ch-r0 0) fr0ch-cs))
+         ;; Self-looping cold target `a__e0` followed by returning cold target `a`: MUST reject `a__e0` in single-step,
+         ;; batched search, and replay so `a__e0`'s self-loop is NEVER left dangling or hijacked into `a`'s return.
+         (fr0self-src
+           "(air-module m (func f ((sel i64)) -> (val) (attrs (effects read))
+              (block entry ((sel i64)) (switch sel ((i 0) a__e0) ((i 1) a__e0) ((i 2) a) ((i 3) a) (default cdef)))
+              (block cdef () (= (rd val) (l.fix.word sel)) (ret rd))
+              (block a__e0 () (attrs cold) (jump a__e0))
+              (block a () (attrs cold) (= (rv val) (l.fix.word sel)) (ret rv))))")
+         (fr0self-r0 (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn fr0self-src "f") '(("sel" . "i64")) "i64"))
+         (fr0self-one (xa-be-leaf-rw-r0 fr0self-r0 "a__e0"))
+         (fr0self-s (xa-be-leaf-ub-try-each (list fr0self-r0 nil nil 16) 0 'R0 '("a__e0" "a")))
+         (fr0self-rep (xa-be-leaf-ub-replay fr0self-r0 '((0 R0 "a__e0"))))
+         (fr0self-tm (xa-be-leaf-rb-term (xa-be-leaf-rw-blk (nth 0 fr0self-s) "a__e0")))
+         ;; Exponential `2^k` forward-doubling cold chain (`c1..c12`): unbounded `R0` would create 8,190 copies!
+         ;; Cumulative block cap (<= 768) halts before materializing `c9` in BOTH search and adversarial replay;
+         ;; wide-body inst cap (70 insts x 64 arms = 4410 > 4096) also rejects before cloning.
+         (fr0exp-src
+           (cat "(air-module m (func f ((sel i64)) -> (val) (attrs (effects read)) "
+                "(block entry ((sel i64)) (= (cond b1) (l.eq sel (i 0))) (br cond c1 c1)) "
+                (xa-be-leaf-st-r0exp-blks 1 12 "") "))"))
+         (fr0exp-r0 (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn fr0exp-src "f") '(("sel" . "i64")) "i64"))
+         (fr0exp-s (xa-be-leaf-ub-try-each (list fr0exp-r0 nil nil 64) 0 'R0 (xa-be-leaf-st-r0exp-cs 1 12 nil)))
+         (fr0exp-rep-ok (xa-be-leaf-ub-replay fr0exp-r0 (reverse (nth 1 fr0exp-s))))
+         (fr0exp-rep-adv (xa-be-leaf-ub-replay fr0exp-r0 (xa-be-leaf-st-r0exp-steps 1 12 nil)))
+         (fr0wide-src
+           (cat "(air-module m (func f ((sel i64)) -> (val) (attrs (effects read)) "
+                "(block entry ((sel i64)) (switch sel " (xa-be-leaf-st-r0-sw-arms 0 64 "") "(default cold_err))) "
+                "(block cold_err () (attrs cold) " (xa-be-leaf-st-r0wide-is 0 70 "")
+                "(= (r val) (l.fix.word w69)) (ret r))))"))
+         (fr0wide-r0 (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn fr0wide-src "f") '(("sel" . "i64")) "i64"))
+         (fr0wide-s (xa-be-leaf-ub-try-each (list fr0wide-r0 nil nil 16) 0 'R0 '("cold_err")))
+         ;; Two individually legal `R0` splits (`c1`, `c2`) whose sum exceeds the 4096 payload cap while staying at
+         ;; 51 << 768 blocks: search accepts `c1` and rejects `c2`; full replay, prefix/suffix `replay-n`, and
+         ;; round-bumped adversarial replay ALL fail closed (zero budget reset).
+         (fr0cum-src
+           (cat "(air-module m (func f ((sel i64)) -> (val) (attrs (effects read)) "
+                "(block entry ((sel i64)) (switch sel "
+                (xa-be-leaf-st-r0cum-arms 0 25 "c1" "") (xa-be-leaf-st-r0cum-arms 25 50 "c2" "") "(default cdef))) "
+                "(block cdef () (= (rd val) (l.fix.word sel)) (ret rd)) "
+                "(block c1 () (attrs cold) " (xa-be-leaf-st-r0cum-is "a" 0 30 "") "(= (ra val) (l.fix.word a29)) (ret ra)) "
+                "(block c2 () (attrs cold) " (xa-be-leaf-st-r0cum-is "b" 0 30 "") "(= (rb val) (l.fix.word b29)) (ret rb))))"))
+         (fr0cum-r0 (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn fr0cum-src "f") '(("sel" . "i64")) "i64"))
+         (fr0cum-s (xa-be-leaf-ub-try-each (list fr0cum-r0 nil nil 16) 0 'R0 '("c1" "c2")))
+         (fr0cum-rep-both (xa-be-leaf-ub-replay fr0cum-r0 '((0 R0 "c1") (0 R0 "c2"))))
+         (fr0cum-rep-p1 (xa-be-leaf-ub-replay-n fr0cum-r0 '((0 R0 "c1") (0 R0 "c2")) 1))
+         (fr0cum-rep-p2 (if (mapp fr0cum-rep-p1) (xa-be-leaf-ub-replay fr0cum-rep-p1 '((0 R0 "c2"))) 'fail))
+         (fr0cum-rep-r1 (xa-be-leaf-ub-replay fr0cum-r0 '((0 R0 "c1") (1 R0 "c2"))))
+         ;; Single variadic instruction (`call.clo` with 101 args x 42 switch arms -> 41 * 105 = 4305 > 4096 payload
+         ;; units while `db = 41 <= 768` and `di = 41 <= 4096`): rejected BEFORE cloning in single-step, search, replay.
+         (fr0var-src
+           (cat "(air-module m (func f ((sel val)) -> (val) (attrs (effects read)) "
+                "(block entry ((sel val)) (= (k i64) (l.unfix.word sel)) (switch k "
+                (xa-be-leaf-st-r0-sw-arms 0 41 "") "(default cold_err))) "
+                "(block cold_err () (attrs cold) (= (rv val) (call.clo sel" (xa-be-leaf-st-r0var-args 0 100 "") ")) (ret rv))))"))
+         (fr0var-r0 (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn fr0var-src "f") '(("sel" . "i64")) "i64"))
+         (fr0var-s (xa-be-leaf-ub-try-each (list fr0var-r0 nil nil 16) 0 'R0 '("cold_err")))
+         (fr0var-rep (xa-be-leaf-ub-replay fr0var-r0 '((0 R0 "cold_err"))))
+         ;; Unrelated 256-arm switch + tiny 2-pred cold block `c_tiny`: `ord-preds` builds directly from `cpreds` +
+         ;; `order` (zero terminator scans on unrelated switches), so `pbs-misses == 2` (`p1`, `p2` ONLY, never `big_sw`).
+         (fr0usw-src
+           (cat "(air-module m (func f ((sel i64)) -> (val) (attrs (effects read)) "
+                "(block entry ((sel i64)) (= (c0 b1) (l.eq sel (i 0))) (br c0 p1 p2)) "
+                "(block p1 () (= (c1 b1) (l.eq sel (i 1))) (br c1 c_tiny big_sw)) "
+                "(block p2 () (jump c_tiny)) "
+                "(block big_sw () (switch sel " (xa-be-leaf-st-r0cum-arms 0 256 "c_other" "") "(default c_other))) "
+                "(block c_other () (= (ro val) (l.fix.word sel)) (ret ro)) "
+                "(block c_tiny () (attrs cold) (= (rt val) (l.fix.word sel)) (ret rt))))"))
+         (fr0usw-r0 (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn fr0usw-src "f") '(("sel" . "i64")) "i64"))
+         (fr0usw-s (xa-be-leaf-ub-try-r0-stats (list fr0usw-r0 nil nil 16) 0 '("c_tiny")))
+         (fr0usw-rep (xa-be-leaf-ub-replay-r0 fr0usw-r0 '((0 R0 "c_tiny")) -1))
+         ;; Escaping SSA def `x` in cold target `c_esc` reached from a 256-arm switch: locality check rejects BEFORE
+         ;; `ord-preds` or slot collection -> `pbs-misses == 0` in both search and replay (never scans `big_sw`).
+         (fr0esc-src
+           (cat "(air-module m (func f ((sel i64)) -> (val) (attrs (effects read)) "
+                "(block entry ((sel i64)) (= (c0 b1) (l.eq sel (i 0))) (br c0 big_sw p2)) "
+                "(block big_sw () (switch sel ((i 0) c_esc) " (xa-be-leaf-st-r0cum-arms 1 256 "c_other" "") "(default c_other))) "
+                "(block p2 () (jump c_esc)) "
+                "(block c_other () (= (ro val) (l.fix.word sel)) (ret ro)) "
+                "(block c_esc () (attrs cold) (= (x i64) (l.add sel (i 1))) (jump c_use)) "
+                "(block c_use () (= (ru val) (l.fix.word x)) (ret ru))))"))
+         (fr0esc-r0 (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn fr0esc-src "f") '(("sel" . "i64")) "i64"))
+         (fr0esc-s (xa-be-leaf-ub-try-r0-stats (list fr0esc-r0 nil nil 16) 0 '("c_esc")))
+         (fr0esc-rep (xa-be-leaf-ub-replay fr0esc-r0 '((0 R0 "c_esc"))))
+         ;; Early-exit work-bound proof: (1) improper sentinel tails `'boom` crash unchecked `car`/`cdr` scans past
+         ;; `lim + 1`, AND (2) exact visited-cell counts from `r0-blk-cost-w` on PROPER 200-inst / 256-arm / 101-arg
+         ;; blocks catch even native `length`-then-reject regressions (`visited <= 12 << 100`).
+         (fr0var-sops (cons '(var "a") (cons '(var "a") (cons '(var "a") 'boom))))
+         (fr0var-i1 (xa-air-mk-inst '(("t0" "i64")) "l.add" '((var "a") (var "b")) nil nil nil))
+         (fr0var-sblk-i (xa-be-leaf-rb-mk "sb_i" nil (cons fr0var-i1 (cons fr0var-i1 'boom))
+                          (xa-air-mk-term "ret" '((var "t0")) nil nil) '("cold")))
+         (fr0var-sblk-t (xa-be-leaf-rb-mk "sb_t" nil nil
+                          (xa-air-mk-term "switch" (cons '(var "a")
+                            (cons '(sw-arm 0 (blk-ref "x" nil)) (cons '(sw-arm 1 (blk-ref "x" nil))
+                              (cons '(sw-arm 2 (blk-ref "x" nil)) 'boom)))) nil nil) '("cold")))
+         (fr0var-pblk-i (xa-be-leaf-rb-mk "pb_i" nil (xa-be-leaf-st-rep-list fr0var-i1 200 nil)
+                          (xa-air-mk-term "ret" '((var "t0")) nil nil) '("cold")))
+         (fr0var-pblk-t (xa-be-leaf-rb-mk "pb_t" nil nil
+                          (xa-air-mk-term "switch" (cons '(var "a")
+                            (xa-be-leaf-st-rep-list '(sw-arm 0 (blk-ref "x" nil)) 256 nil)) nil nil) '("cold")))
+         (fr0var-wi (xa-be-leaf-rw-r0-blk-cost-w fr0var-pblk-i 1 4096))
+         (fr0var-wt (xa-be-leaf-rw-r0-blk-cost-w fr0var-pblk-t 4096 5))
+         (fr0var-wa (xa-be-leaf-rw-r0-blk-cost-w (xa-be-leaf-rw-blk fr0var-r0 "cold_err") 4096 10))
+         ;; Successful dominating `R18cse` hit (`u1 -> u0` in `entry`, read in `use_blk`) followed by an unrelated
+         ;; descendant 256-arm `switch` (`big_sw`): `useb`-guided dirty tracking skips `big_sw` completely (`tvis == 0`),
+         ;; while `fr18hit2` verifies terminator substitution still runs when a descendant terminator reads `u1`.
+         (fr18hit-src
+           (cat "(air-module m (func f ((x i64) (y i64)) -> (val) (attrs (effects read)) "
+                "(block entry ((x i64) (y i64)) (= (u0 i64) (l.shr x (i 3))) (= (u1 i64) (l.shr x (i 3))) "
+                "(br y big_sw use_blk)) "
+                "(block big_sw () (switch y " (xa-be-leaf-st-r0cum-arms 0 256 "done" "") "(default done))) "
+                "(block use_blk () (= (s i64) (l.add u0 u1)) (= (r1 val) (l.fix.word s)) (ret r1)) "
+                "(block done () (= (r0 val) (l.fix.word u0)) (ret r0))))"))
+         (fr18hit-r0 (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn fr18hit-src "f") '(("x" . "i64") ("y" . "i64")) "i64"))
+         (fr18hit-w (xa-be-leaf-rw-r18cse-w fr18hit-r0))
+         (fr18hit2-src
+           "(air-module m (func f ((x i64)) -> (val) (attrs (effects read))
+              (block entry ((x i64)) (= (u0 i64) (l.shr x (i 3))) (= (u1 i64) (l.shr x (i 3))) (jump use_tm))
+              (block use_tm () (br u1 t0 t1))
+              (block t0 () (= (r0 val) (l.fix.word u0)) (ret r0))
+              (block t1 () (= (r1 val) (l.fix.word u0)) (ret r1))))")
+         (fr18hit2-r0 (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn fr18hit2-src "f") '(("x" . "i64")) "i64"))
+         (fr18hit2-w (xa-be-leaf-rw-r18cse-w fr18hit2-r0))
+         ;; Intra-only `R18cse` path (no cross-block `dom-ok` ops): `entry` drops `p1 -> p0`, then `reader` collapses
+         ;; two identical pure ops reading `p1` into one and ends in an unrelated 256-arm `switch`. Building `todo`
+         ;; from final post-local-CSE `useb` yields exact count 1 == `icnt`, visiting 0 switch cells (`tvis == 0`).
+         (fr18int-src
+           (cat "(air-module m (func f ((x i64) (y i64)) -> (val) (attrs (effects read)) "
+                "(block entry ((x i64) (y i64)) (= (p0 i64) (l.add x (i 1))) (= (p1 i64) (l.add x (i 1))) (jump reader)) "
+                "(block reader () (= (a i64) (l.add p1 (i 2))) (= (b i64) (l.add p1 (i 2))) "
+                "(switch y " (xa-be-leaf-st-r0cum-arms 0 256 "done" "") "(default done))) "
+                "(block done () (= (s i64) (l.add a b)) (= (r val) (l.fix.word s)) (ret r))))"))
+         (fr18int-r0 (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn fr18int-src "f") '(("x" . "i64") ("y" . "i64")) "i64"))
+         (fr18int-w (xa-be-leaf-rw-r18cse-w fr18int-r0))
+         ;; Shift-factored `(l.sar (l.val.bits r) 3)` header exit test (`csh = 'sar3`): verifies `inc` strict, `dec`
+         ;; non-strict, and fail-closed rejection on non-Z8 step and overflow-boundary `bhi = 2^60`.
+         (fsar3-inc-lp (xa-be-leaf-iv-puts (map) (list "steps" '(8) "shl3" nil "csh" 'sar3 "coff" 0 "valp" t "inc" t "strict" t)))
+         (fsar3-dec-lp (xa-be-leaf-iv-puts (map) (list "steps" '(-8) "shl3" nil "csh" 'sar3 "coff" 0 "valp" t "inc" nil "strict" nil)))
+         (fsar3-nz-lp (xa-be-leaf-iv-puts (map) (list "steps" '(1) "shl3" nil "csh" 'sar3 "coff" 0 "valp" nil "inc" t "strict" t)))
+         (fsar3-inc (xa-be-leaf-iv-closed-f fsar3-inc-lp (xa-be-leaf-iv-sv t 0 0 t) (xa-be-leaf-iv-sv t 0 31 nil)))
+         (fsar3-dec (xa-be-leaf-iv-closed-f fsar3-dec-lp (xa-be-leaf-iv-sv t 80 80 t) (xa-be-leaf-iv-sv t 2 10 nil)))
+         (fsar3-nz (xa-be-leaf-iv-closed-f fsar3-nz-lp (xa-be-leaf-iv-sv t 0 0 t) (xa-be-leaf-iv-sv t 0 31 nil)))
+         (fsar3-ovf (xa-be-leaf-iv-closed-f fsar3-inc-lp (xa-be-leaf-iv-sv t 0 0 t) (xa-be-leaf-iv-sv t 0 1152921504606846976 nil)))
+         ;; Masked raw `i64` loop accumulator threshold widening (`xa-be-leaf-iv-mask-hi`): keeps `(l.and _ 4294967295)`
+         ;; bounded in `[0, 4294967295]` so `R12g` cancels `(l.sar (l.shl acc 3) 3)`, while unmasked `l.add` still widens to `smax`.
+         (fmask-src
+           "(air-module m (func f ((n i64)) -> (val) (attrs (effects read))
+              (block entry ((n i64)) (jump hd (i 0) (i 0)))
+              (block hd ((i i64) (acc i64)) (= (c b1) (l.lt i n)) (br c body done))
+              (block body () (= (s i64) (l.add acc (i 17))) (= (m i64) (l.and s (i 4294967295)))
+                (= (i1 i64) (l.add i (i 1))) (jump hd i1 m))
+              (block done () (= (w i64) (l.shl acc (i 3))) (= (r val) (l.fix.word w)) (ret r))))")
+         (fmask-an (xa-be-leaf-st-an fmask-src '(("n" . "raw-i32"))))
+         (fmask-av (xa-be-leaf-iv-at fmask-an (xa-be-leaf-iv-bidx fmask-an "hd") '(var "acc")))
+         ;; Dependent chain `R0` (`c1 -> c2`): live `cpc` increments `c2` from 1 -> 2 when `c1` splits so `c2` splits in
+         ;; the same batch, and flushed `ref["pc"]` matches `sum(preds)`.
+         (fr0pc-src
+           "(air-module m (func f ((x i64)) -> (val) (attrs (effects read))
+              (block entry ((x i64)) (br x p0 p1))
+              (block p0 () (jump c1))
+              (block p1 () (jump c1))
+              (block c1 () (attrs cold) (jump c2))
+              (block c2 () (attrs cold) (= (r val) (l.fix.word x)) (ret r))))")
+         (fr0pc-r0 (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn fr0pc-src "f") '(("x" . "i64")) "i64"))
+         (fr0pc-s (xa-be-leaf-ub-try-r0-stats (list fr0pc-r0 nil nil 8) 0 '("c1" "c2")))
+         ;; No-op `R18cse` with a cross-block `(l.shr _ 3)` candidate + 256-arm switch: fallback topology builds from
+         ;; `ref["preds"]` (`O(B + |E_unique|)`) and empty `repl1` skips terminator substitution (`'fail`).
+         (fr18sw-src
+           (cat "(air-module m (func f ((x i64)) -> (val) (attrs (effects read)) "
+                "(block entry ((x i64)) (= (u i64) (l.shr x (i 3))) "
+                "(switch x " (xa-be-leaf-st-r0cum-arms 0 256 "done" "") "(default done))) "
+                "(block done () (= (r val) (l.fix.word u)) (ret r))))"))
+         (fr18sw-r0 (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn fr18sw-src "f") '(("x" . "i64")) "i64"))
+         (fr18sw-le (xa-be-leaf-rw-r18-lean-edges fr18sw-r0 (xa-be-leaf-ub-pos-map (get fr18sw-r0 "order") 0 (map))))
+         (fr18sw-r1 (xa-be-leaf-rw-r18cse fr18sw-r0))
+         ;; Mixed `R5aswap` + `R5fadd` effect replay on a 96-effect block: checks `'eb` retention immediately after EVERY
+         ;; individual `R5aswap` AND `R5fadd` step (plus a trailing standalone `R5aswap`), catching any flat-list
+         ;; degradation even when followed by `R5fadd`, and verifies exact flat-sequence parity.
+         (feff-mix-init (xa-be-leaf-st-eff-mix-init 0 96 nil))
+         (feff-mix-ops (xa-append-fast (xa-be-leaf-st-eff-mix-ops 0 48 nil) (list (list 'R5aswap "b0" "d48" "p48" 2))))
+         (feff-mix-chk (xa-be-leaf-st-eff-mix-step-ok feff-mix-ops (put (map) "b0" feff-mix-init)))
+         (feff-mix-ref (xa-be-leaf-st-eff-repl (xa-be-leaf-st-eff-mix-ref feff-mix-init 0 48) (cons "call.rt" "d48")
+                         (list (cons "l.alloca" "p48") (cons "l.store" nil) (cons "l.store" nil)) nil))
+         (fr10s-r0 (xa-be-leaf-rw-of-fn
+                     (xa-be-leaf-st-fn
+                       "(air-module m (func f ((a val) (b val)) -> (val) (attrs (effects read))
+                          (block entry ((a val) (b val)) (jump (j a b a)))
+                          (block j ((x0 val) (x1 val) (x2 val))
+                            (= (w0 i64) (l.val.bits x0)) (= (w1 i64) (l.val.bits x1)) (= (w2 i64) (l.val.bits x2))
+                            (= (s0 i64) (l.add w0 w1)) (= (s1 i64) (l.add s0 w2))
+                            (= (r val) (l.fix.word s1) (attr tag0 t)) (ret r))))" "f")
+                     '(("a" . "i64") ("b" . "i64")) "i64"))
+         (fr10s-r1 (xa-be-leaf-rw-r10s fr10s-r0 "j"))
+         ;; Eager `cfg["p1arg"]` before `cfg-xuses` (`done` branches on `d < 10`, recording block 2 as an indirect reader
+         ;; of `w` in `cfg["uses"]`!) AND multi-pred O(1) `cfg["psrc"]` lookup in `xa-be-leaf-iv-ssrc`.
+         (fp1-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((n val)) -> (val) (attrs (effects read))
+                (block entry ((n val))
+                  (= (w i64) (l.val.bits n)) (= (a i64) (l.sar w (i 3))) (jump mid a))
+                (block mid ((m i64)) (jump done m))
+                (block done ((d i64)) (= (cd b1) (l.lt d (i 10))) (br cd b_t b_f))
+                (block b_t () (= (s1 i64) (l.shl d (i 3))) (= (r1 val) (l.fix.word s1) (attr tag0 t)) (ret r1))
+                (block b_f () (= (r2 val) (h.const (i 0)) (facts fix)) (ret r2))))" "f"))
+         (fp1-cfg (xa-be-leaf-iv-cfg fp1-fn))
+         (fp1-sr (xa-be-leaf-iv-sar3-src fp1-cfg "d" 4))
+         (fpsrc-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((n val)) -> (val) (attrs (effects read))
+                (block entry ((n val))
+                  (= (w i64) (l.val.bits n)) (= (a i64) (l.sar w (i 3)))
+                  (= (c b1) (l.lt a (i 0))) (br c b1 b2))
+                (block b1 () (jump jn a))
+                (block b2 () (jump jn a))
+                (block jn ((j i64)) (= (s i64) (l.shl j (i 3))) (= (rv val) (l.fix.word s) (attr tag0 t)) (ret rv))))" "f"))
+         (fpsrc-cfg (xa-be-leaf-iv-cfg fpsrc-fn))
+         ;; Late `R8nc` O(B) dominator-tree fallback (`xa-be-leaf-ub-r8nc-cands`):
+         ;; (a) `dom-scan`: non-PRE `d_np` (`l.popcnt`) strictly dominates irreducible `ir_b` (which is `touched == true`),
+         ;; (b) `idom-scan`: pure `d_pure` strictly dominates `touched == true` irreducible `ir_b` (`d_mid` is deeper).
+         (fr8d-dom-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((n val)) -> (val) (attrs (effects read trap noreturn))
+                (block entry ((n val))
+                  (= (w i64) (l.val.bits n)) (= (a i64) (l.sar w (i 3)))
+                  (= (c0 b1) (l.lt a (i 0))) (br c0 d_np ok))
+                (block d_np () (= (pc i64) (l.popcnt a)) (jump ir_b pc))
+                (block ir_b ((q i64)) (trap \"bounds\"))
+                (block ok () (= (s i64) (l.shl a (i 3))) (= (rv val) (l.fix.word s) (attr tag0 t)) (ret rv))))" "f"))
+         (fr8d-dom-c (cdr (xa-be-leaf-ub-r8nc-cands (xa-be-leaf-rw-of-fn fr8d-dom-fn '(("n" . "i64")) "i64"))))
+         (fr8d-idom-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((n val)) -> (val) (attrs (effects read trap noreturn))
+                (block entry ((n val))
+                  (= (w i64) (l.val.bits n)) (= (a i64) (l.sar w (i 3)))
+                  (= (c0 b1) (l.lt a (i 0))) (br c0 d_top ok))
+                (block d_top () (= (a1 i64) (l.add a (i 1))) (jump d_mid a1))
+                (block d_mid ((x i64)) (= (c1 b1) (l.lt x (i 0))) (br c1 d_np1 d_np2))
+                (block d_np1 () (= (p1 i64) (l.popcnt a)) (jump ir_b p1))
+                (block d_np2 () (= (p2 i64) (l.popcnt x)) (jump ir_b p2))
+                (block ir_b ((q i64)) (trap \"bounds\"))
+                (block ok () (= (s i64) (l.shl a (i 3))) (= (rv val) (l.fix.word s) (attr tag0 t)) (ret rv))))" "f"))
+         (fr8d-idom-c (cdr (xa-be-leaf-ub-r8nc-cands (xa-be-leaf-rw-of-fn fr8d-idom-fn '(("n" . "i64")) "i64"))))
+         ;; Verify duplicate `q > 0` false-edge guards routing into the SAME slow block combine via bitwise OR (`fxor` =
+         ;; `h.fx.or`, NOT XOR) in a real counted loop (`i: i64` + `q: val`) starting at `q = 0`: slow arm supplies
+         ;; fixnum `2` (word `16`), fast arm adds `8` -> actual sequence `0 -> 16 -> 24`, so Rule (g) derives
+         ;; `'(gstep 8 8)` (`req-lo == 8`, NOT `0`), `iv-analyze` leaves `hi = (qnw > 16)` unfolded, and `R1` fails!
+         (fdg-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((n val)) -> (val) (attrs (effects read div))
+                (block entry ((n val))
+                  (= (nw i64) (l.val.bits n)) (= (ni i64) (l.sar nw (i 3)))
+                  (= (z0 i64) (l.add (i 0) (i 0)))
+                  (= (q0 val) (l.fix.word (i 0)) (attr tag0 t))
+                  (jump h z0 q0))
+                (block h ((i i64) (q val))
+                  (= (cond b1) (l.lt i (i 2))) (br cond b_g1 exit))
+                (block b_g1 ()
+                  (= (qw i64) (l.val.bits q))
+                  (= (g1 b1) (l.gt qw (i 0))) (br g1 b_g2 slw))
+                (block b_g2 ()
+                  (= (g2 b1) (l.gt qw (i 0))) (br g2 fast slw))
+                (block fast ()
+                  (= (z1 i64) (l.add qw (i 8))) (= (v1 val) (l.fix.word z1) (attr tag0 t)) (jump join v1))
+                (block slw ()
+                  (= (sv val) (l.fix.word (i 16)) (attr tag0 t)) (jump join sv))
+                (block join ((qn val))
+                  (= (qnw i64) (l.val.bits qn))
+                  (= (hi b1) (l.gt qnw (i 16)))
+                  (br hi exit_hi latch))
+                (block latch ()
+                  (= (in1 i64) (l.add i (i 1))) (jump h in1 qn))
+                (block exit_hi () (= (r1 val) (l.fix.word (i 8)) (attr tag0 t)) (ret r1))
+                (block exit () (ret q))))" "f"))
+         (fdg-cfg (xa-be-leaf-iv-cfg fdg-fn))
+         (fdg-rpo (xa-be-leaf-iv-rpo fdg-cfg))
+         (fdg-dt (xa-be-leaf-iv-dom-times
+                   (xa-be-leaf-iv-kids fdg-rpo
+                     (xa-be-leaf-iv-idom fdg-cfg fdg-rpo (xa-be-leaf-iv-rpo-pos fdg-rpo 0 (map))) (map))))
+         (fdg-gl (xa-be-leaf-iv-gstep-lookup fdg-cfg fdg-dt 1 "qn" (xa-be-leaf-iv-ckey fdg-cfg "q") (map)))
+         (fdg-r0 (xa-be-leaf-rw-of-fn fdg-fn '(("n" . "i64")) "i64"))
+         (fdg-an (cdr (xa-be-leaf-rw-an fdg-r0)))
+         (fdg-r1 (xa-be-leaf-rw-r1 fdg-r0 "join"))
+         ;; Verify terminal `R8ncro` fast path across 2 disjoint terminal `ret` arms preserves `"r8e-ret-cnt"`,
+         ;; `eq` `"wr-tch"`, `"dom-cache"` (`lt` payload identity), AND `"forb-cache"` (`tin` map identity) while
+         ;; rejecting the 3rd (sole remaining) `ret`.
+         (fr8ro-t0 (car (xa-be-leaf-rw-r8ncro-forbid-cached (xa-be-leaf-rw-excl-ensure fr8e-3r0))))
+         (fr8ro-t1 (xa-be-leaf-rw-r8nc-ro fr8ro-t0 "e1"))
+         (fr8ro-t2 (if (mapp fr8ro-t1) (xa-be-leaf-rw-r8nc-ro fr8ro-t1 "e2") 'fail))
+         (fr8ro-t3 (if (mapp fr8ro-t2) (xa-be-leaf-rw-r8nc-ro fr8ro-t2 "ok") 'ok))
+         ;; Adversarial 64-node spine-with-side-joins DAG (`0 -> 1 -> ... -> 63` plus `0 -> i` for every `i >= 2`),
+         ;; irreducible cyclic CFG (`0->1,0->2,1->2,2->1,1->3,2->3`), and 5-node forward-fixup CFG (`0->1,0->2,1->2,
+         ;; 1->4,2->3,3->4` where `dom[5]=3 != semi[5]=2` triggers forward-pass `dom[5]=dom[3]=1 => idom[4]=0`).
+         (flt-idom (xa-be-leaf-iv-idom (xa-be-leaf-st-mk-spine 0 64 (map) (map)) nil nil))
+         (flt-ok (xa-be-leaf-st-chk-idom0 flt-idom 0 64))
+         (flt-irred
+           (put (put (map) "succ"
+                  (xa-be-leaf-iv-puts (map)
+                    (list 0 '((0 1 nil) (1 2 nil)) 1 '((0 2 nil) (1 3 nil)) 2 '((0 1 nil) (1 3 nil)) 3 nil)))
+                "pred"
+                (xa-be-leaf-iv-puts (map)
+                  (list 0 nil 1 '((0 0 nil) (2 0 nil)) 2 '((0 1 nil) (1 0 nil)) 3 '((1 1 nil) (2 1 nil))))))
+         (flt-ir-id (xa-be-leaf-iv-idom flt-irred nil nil))
+         (flt-fwd
+           (put (put (map) "succ"
+                  (xa-be-leaf-iv-puts (map)
+                    (list 0 '((0 1 nil) (1 2 nil)) 1 '((0 2 nil) (1 4 nil)) 2 '((0 3 nil)) 3 '((0 4 nil)) 4 nil)))
+                "pred"
+                (xa-be-leaf-iv-puts (map)
+                  (list 0 nil 1 '((0 0 nil)) 2 '((0 1 nil) (1 0 nil)) 3 '((2 0 nil)) 4 '((1 1 nil) (3 0 nil))))))
+         (flt-fw-id (xa-be-leaf-iv-idom flt-fwd nil nil))
+         (fgsh-fn
+           (xa-be-leaf-st-fn
+             "(air-module m (func f ((n val) (p val)) -> (val) (attrs (effects read))
+                (block entry ((n val) (p val))
+                  (= (nw i64) (l.val.bits n)) (= (ni i64) (l.sar nw (i 3)))
+                  (= (z0 i64) (l.add (i 0) (i 0))) (jump h z0 p p))
+                (block h ((i i64) (q1 val) (q2 val))
+                  (= (cond b1) (l.lt i ni)) (br cond b_chk exit))
+                (block b_chk ()
+                  (= (q1w i64) (l.val.bits q1))
+                  (= (g1 b1) (l.ge q1w (i 0))) (br g1 b_sel slw))
+                (block b_sel ()
+                  (= (sel b1) (l.lt i (i 1))) (br sel f1 f2))
+                (block f1 ()
+                  (= (z1 i64) (l.add q1w (i 8))) (= (v1 val) (l.fix.word z1)) (jump j1 v1))
+                (block f2 ()
+                  (= (z2 i64) (l.add q1w (i 8))) (= (v2 val) (l.fix.word z2)) (jump j2 v2))
+                (block slw ()
+                  (= (sv val) (h.const (i 0)) (facts fix))
+                  (= (sel2 b1) (l.lt i (i 1))) (br sel2 (j1 sv) (j2 sv)))
+                (block j1 ((y1 val))
+                  (= (in1 i64) (l.add i (i 1))) (jump h in1 y1 q2))
+                (block j2 ((y2 val))
+                  (= (in2 i64) (l.add i (i 1))) (jump h in2 y2 q2))
+                (block exit () (ret q1))))" "f"))
+         (fgsh-cfg (xa-be-leaf-iv-cfg fgsh-fn))
+         (fgsh-rpo (xa-be-leaf-iv-rpo fgsh-cfg))
+         (fgsh-dt (xa-be-leaf-iv-dom-times
+                    (xa-be-leaf-iv-kids fgsh-rpo
+                      (xa-be-leaf-iv-idom fgsh-cfg fgsh-rpo (xa-be-leaf-iv-rpo-pos fgsh-rpo 0 (map))) (map))))
+         (fgsh-qk (xa-be-leaf-iv-ckey fgsh-cfg "q1"))
+         (fgsh-l1 (xa-be-leaf-iv-gstep-lookup fgsh-cfg fgsh-dt 1 "y1" fgsh-qk (map)))
+         (fgsh-l2 (xa-be-leaf-iv-gstep-lookup fgsh-cfg fgsh-dt 1 "y2" fgsh-qk (cdr fgsh-l1)))
+         (fgsh-u2 (xa-be-leaf-iv-gstep-lookup fgsh-cfg fgsh-dt 1 "y2" fgsh-qk (map)))
+         (fr10-eff
+           (xa-be-leaf-ub-eff-replay
+             (list '(R10m "a" "b") '(R0 "a" ("a_1" "a_2")))
+             (put (put (map) "a" (list (cons "l.load" "x"))) "b" (list (cons "l.store" nil)))
+             (map))))
+    (list
+      (list "g2w3-r18cse-intra-xblk-ssa"
+        (and (not (null fintra1))
+             (fx= (xa-be-leaf-st-cnt-air-op fintra1 "l.sar") 1)
+             (xa-be-leaf-ub-verify-air-p fintra1 nil)
+             (fx= (xa-be-leaf-st-x64-tier fintra-src2 '(("n" . "i64")) "i64" nil) 1))
+        t)
+      (list "g2w3-r18cse-try-rollback-vals-fx"
+        (and ;; Confirm `R18cse` genuinely hoisted `u1 -> u0` (`r18-xblk = t`), `finish-ok-p` passed before and failed after,
+             ;; and `xa-be-leaf-ub-try-r18` rolled back to `frb-s0` while preserving search budget `1` on no-op and hit!
+             (not (eq frb-r18 'fail)) (eq (get frb-r18 "r18-xblk") t)
+             (xa-be-leaf-ub-finish-ok-p frb-s0 nil)
+             (not (xa-be-leaf-ub-finish-ok-p (list frb-r18 '((2 R18cse) (1 R12)) t 1) nil))
+             (equal (nth 1 frb-out) '((1 R12))) (fx= (nth 3 frb-out) 1)
+             (equal (nth 1 fnoop-out) '((1 R12))) (fx= (nth 3 fnoop-out) 1)
+             (equal (car (nth 1 fhit-out)) '(2 R18cse)) (fx= (nth 3 fhit-out) 1))
+        t)
+      (list "g2w3-f64-ieee-outward-rounding"
+        (and (mapp frnd-an)
+             ;; Outward rounding: `2^59-1` -> `2^59`, `2^53+3` -> `2^54`, `(2^53+2)+1` -> `2^55`, `(2^27+1)*(2^26+3)` -> `2^54`.
+             (= (xa-be-leaf-iv-hi (get frnd-vals "q1")) 576460752303423488)
+             (= (xa-be-leaf-iv-hi (get frnd-vals "q2")) 18014398509481984)
+             (= (xa-be-leaf-iv-hi (get frnd-vals "qa")) 36028797018963968)
+             (= (xa-be-leaf-iv-hi (get frnd-vals "qm")) 18014398509481984)
+             ;; None of the > exact-input comparisons may be falsely folded to 'false!
+             (null (get frnd-bc "gt1")) (null (get frnd-bc "gt2"))
+             (null (get frnd-bc "gta")) (null (get frnd-bc "gtm")))
+        t)
+      (list "g2w3-trunc-id-narrow-i8-neg"
+        (and (mapp ftrunc-an) (null (get ftrunc-bc "bad_eq")) (eq (get ftrunc-bc "ok_eq") 'true))
+        t)
+      (list "g2w3-sr-lin-narrow-i8-f64-neg"
+        (and (mapp fsr-an) (null (get fsr-bc "ltb")))
+        t)
+      (list "g2w3-gcache-pipe-collision-neg"
+        (and (mapp fgcol-an) (null (get fgcol-bc "gt2"))
+             (= (xa-be-leaf-iv-hi (get (get fgcol-an "vals") "q|mid")) 16))
+        t)
+      (list "g2w3-r10m-batch-parity"
+        (and (mapp fr10-bl) (mapp fr10-sl) (mapp fr10-br) (mapp fr10-sr)
+             (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn fr10-bl) (xa-be-leaf-rw-to-fn fr10-sl))
+             (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn fr10-br) (xa-be-leaf-rw-to-fn fr10-sr))
+             (equal (get fr10-bl "order") (get fr10-sl "order"))
+             (equal (get fr10-br "order") (get fr10-sr "order"))
+             (equal (get fr10-bl "defm") (get fr10-sl "defm"))
+             (equal (get fr10-br "defm") (get fr10-sr "defm"))
+             (equal (get fr10-bl "uc") (get fr10-sl "uc"))
+             (equal (get fr10-br "uc") (get fr10-sr "uc"))
+             (equal (get fr10-bl "useb") (get fr10-sl "useb"))
+             (equal (get fr10-br "useb") (get fr10-sr "useb"))
+             (equal (get fr10-bl "pc") (get fr10-sl "pc"))
+             (equal (get fr10-br "pc") (get fr10-sr "pc"))
+             (equal (get fr10-bl "preds") (get fr10-sl "preds"))
+             (equal (get fr10-br "preds") (get fr10-sr "preds"))
+             (equal (get fr10-bl "r8ncro-excl") (get fr10-sl "r8ncro-excl"))
+             (equal (get fr10-br "r8ncro-excl") (get fr10-sr "r8ncro-excl"))
+             (get (get fr10-bl "r8ncro-excl") "entry") (get (get fr10-bl "r8ncro-excl") "ext2")
+             (not (has (get fr10-bl "r8ncro-excl") "b2"))
+             (not (has (get fr10-br "r8ncro-excl") "b2"))
+             (get (xa-be-leaf-rw-del-blk fr10-r0 "b2") "excl-del")
+             (not (get fr10-sl "excl-del"))
+             (not (get fr10-bl "excl-del"))
+             (get (get fex-r1 "r8ncro-excl") "div_new")
+             ;; Target sibling `"ext"` (which preserves `"ext2"`'s `ret` and prunes nothing excluded): unlatched
+             ;; `r8nc-ro` succeeds, latched `r8nc-ro` fails solely due to `"excl-del"`, and `r8ncro-forbid` allows
+             ;; `"ext"` while forbidding `"b3"`/`"b1"`/`"ext2"`, survives `dirty`+round bump via `"forb-cache"`,
+             ;; handles `ret`-only and `'all` cases, and Lengauer-Tarjan passes 64-node spine-with-side-joins DAG.
+             (mapp (xa-be-leaf-rw-r8nc-ro fex-r0 "ext"))
+             (eq (xa-be-leaf-rw-r8nc-ro fex-lat "ext") 'fail)
+             (mapp fex-forb) (not (has fex-forb "ext")) (has fex-forb "b3") (has fex-forb "b1") (has fex-forb "ext2")
+             (eq (get (car fex-fc1) "forb-cache") (get (car fex-fc2) "forb-cache"))
+             (has fex-ro-only "b3") (not (has fex-ro-only "ext")) (not (has fex-ro-only "ext2"))
+             (has fex-unr-forb 'all) (has fex-dead-forb 'all) (has fex-noret-forb 'all)
+             (not (get fex-copied "r8ncro-excl-init")) (null (get fex-copied "r8ncro-excl"))
+             (not (null (get fex-copied "excl-cache"))) (not (null (get fex-copied "forb-cache")))
+             (not (get fex-copied-del "excl-del"))
+             (mapp fr8e-r1) (mapp fr8e-r2) (fx= (get fr8e-r1 "r8e-ret-cnt") 1) (fx= (get fr8e-r2 "r8e-ret-cnt") 1)
+             (mapp (xa-be-leaf-rw-tch-get fr8e-r1 t)) (eq (xa-be-leaf-rw-tch-get fr8e-r1 t) (xa-be-leaf-rw-tch-get fr8e-r2 t))
+             (mapp fr8e-2r1) (fx= (get fr8e-2r1 "r8e-ret-cnt") 1) (eq fr8e-2r2 'fail)
+             (mapp fr8e-3r1) (mapp fr8e-3r2) (fx= (get fr8e-3r1 "r8e-ret-cnt") 2) (fx= (get fr8e-3r2 "r8e-ret-cnt") 1)
+             (mapp (xa-be-leaf-rw-tch-get fr8e-3r1 t)) (eq (xa-be-leaf-rw-tch-get fr8e-3r1 t) (xa-be-leaf-rw-tch-get fr8e-3r2 t))
+             (not (nth 2 fr8e-ures)) (fx= (nth 3 fr8e-ures) 50) (null (get (nth 0 fr8e-ures) "dom-cache"))
+             (nth 2 fr8e-1res) (fx= (nth 3 fr8e-1res) 49) (fx= (get (nth 0 fr8e-1res) "r8e-ret-cnt") 1)
+             (null (get (nth 0 fr8e-1res) "dom-cache"))
+             (nth 2 fr8ro-ires) (fx= (nth 3 fr8ro-ires) 47) (fx= (get (nth 0 fr8ro-ires) "r8e-ret-cnt") 1)
+             (mapp fr8ro-t1) (mapp fr8ro-t2) (eq fr8ro-t3 'fail)
+             (eq (nth 1 (nth 3 (get fr8ro-t2 "forb-cache")))
+                 (nth 1 (nth 3 (get fr8ro-t0 "forb-cache"))))
+             (fx= (get fr8ro-t1 "r8e-ret-cnt") 2) (fx= (get fr8ro-t2 "r8e-ret-cnt") 1)
+             (mapp (xa-be-leaf-rw-tch-get fr8ro-t1 t)) (eq (xa-be-leaf-rw-tch-get fr8ro-t1 t) (xa-be-leaf-rw-tch-get fr8ro-t2 t))
+             (pairp (get fr8ro-t1 "dom-cache")) (pairp (get fr8ro-t2 "dom-cache"))
+             (eq (nth 4 (get fr8ro-t1 "dom-cache")) (nth 4 (get fr8ro-t2 "dom-cache")))
+             flt-ok
+             (fx= (get flt-ir-id 1) 0) (fx= (get flt-ir-id 2) 0) (fx= (get flt-ir-id 3) 0)
+             (fx= (get flt-fw-id 1) 0) (fx= (get flt-fw-id 2) 0) (fx= (get flt-fw-id 3) 2) (fx= (get flt-fw-id 4) 0)
+             (equal (car fgsh-l1) '(gstep 8 0))
+             (equal (car fgsh-l2) '(gstep 8 0))
+             (equal (car fgsh-l2) (car fgsh-u2))
+             ;; `j2` reuses `slw`'s cached <=2-key guard summary without rescanning (`'slow` map is `eq` pointer-identical).
+             (eq (get (cdr fgsh-l1) 'slow) (get (cdr fgsh-l2) 'slow))
+             (mapp fcyc1-s1) (mapp fcyc2-s1)
+             (eq (xa-be-leaf-rw-r10m fcyc1-s1 "b0") 'fail)
+             (eq (xa-be-leaf-rw-r10m fcyc2-s1 "b0") 'fail)
+             (eq (xa-be-leaf-ub-replay fcyc1-r0 '((1 R10m "b2") (1 R10m "b0"))) 'fail)
+             (eq (xa-be-leaf-ub-replay fcyc2-r0 '((1 R10m "b2") (1 R10m "b0"))) 'fail)
+             (mapp fsw-b) (mapp fsw-s) (pairp fsw-m1) (pairp fsw-m2)
+             ;; Mid-batch `preds` stays pointer-identical (`eq`) across switch-inheriting merges until `batch-flush`.
+             (eq (get (nth 0 fsw-m1) "preds") (get fsw-r0 "preds"))
+             (eq (get (nth 0 fsw-m2) "preds") (get fsw-r0 "preds"))
+             (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn fsw-b) (xa-be-leaf-rw-to-fn fsw-s))
+             (equal (get fsw-b "pc") (get fsw-s "pc"))
+             (equal (get fsw-b "preds") (get fsw-s "preds"))
+             (equal (get fsw-b "defm") (get fsw-s "defm"))
+             (equal (get fsw-b "uc") (get fsw-s "uc"))
+             (equal (get fsw-b "useb") (get fsw-s "useb"))
+             (equal (get fsw-b "order") (get fsw-s "order"))
+             (pairp fr10-eff)
+             (equal (get (car fr10-eff) "a_1") (list (cons "l.load" "x_1") (cons "l.store" nil)))
+             (equal (get (car fr10-eff) "a_2") (list (cons "l.load" "x_2") (cons "l.store" nil))))
+        t)
+      (list "g2w3-r8ncro-xbatch-cache"
+        (let ((wt1 (xa-be-leaf-rw-tch-get (nth 0 fr8ro-b1) t))
+              (wt2 (xa-be-leaf-rw-tch-get (nth 0 fr8ro-b2) t)))
+          (and (nth 2 fr8ro-b1) (nth 2 fr8ro-b2) (fx= (nth 3 fr8ro-b2) 49)
+               (eq (nth 1 (nth 3 (get (nth 0 fr8ro-b2) "forb-cache")))
+                   (nth 1 (nth 3 (get (nth 0 fr8ro-b1) "forb-cache"))))
+               (mapp wt1) (has wt1 "side_after") (eq wt2 wt1)
+               (nth 2 fr8ro-cb1) (nth 2 fr8ro-cb2) (fx= (nth 3 fr8ro-cb2) 49)
+               (eq (nth 1 (nth 3 (get (nth 0 fr8ro-cb2) "forb-cache")))
+                   (nth 1 (nth 3 (get (nth 0 fr8ro-cb1) "forb-cache"))))))
+        t)
+      (list "g2w3-r10-replay-tch-key"
+        (and (xa-be-leaf-ub-verify-air-p fr10-rep-fn nil)
+             (not (null fr10-rep-u))
+             (mapp (xa-be-leaf-ub-replay (xa-be-leaf-rw-of-fn fr10-rep-fn '(("n" . "i64")) "i64")
+                     '((1 R10p "j" 0) (1 R8 "y") (2 R10 "dt") (2 R8 "x")))))
+        t)
+      (list "g2w3-warm-r8e-r8nc-r10m-noop"
+        (let ((fc0 (get fr8nc-r0 "forb-cache")) (fc2 (if (mapp fr8nc-r2) (get fr8nc-r2 "forb-cache") nil)))
+          (and (mapp fr8nc-r1) (mapp fr8nc-r2)
+               (fx= (get fr8nc-r1 "r8e-ret-cnt") 1) (fx= (get fr8nc-r2 "r8e-ret-cnt") 1)
+               (equal (get fr8nc-r2 "r8e-sole") "ok")
+               (mapp (xa-be-leaf-rw-tch-get fr8nc-r1 nil))
+               (eq (xa-be-leaf-rw-tch-get fr8nc-r1 nil) (xa-be-leaf-rw-tch-get fr8nc-r2 nil))
+               (eq (nth 4 (get fr8nc-r1 "dom-cache")) (nth 4 (get fr8nc-r2 "dom-cache")))
+               (pairp fc2) (eq (nth 0 fc2) (get fr8nc-r2 "blk")) (eq (nth 1 fc2) (get fr8nc-r2 "order"))
+               (eq (nth 2 fc2) (get fr8nc-r2 "r8ncro-excl"))
+               (eq (nth 1 (nth 3 fc2)) (nth 1 (nth 3 fc0)))
+               (equal (car (car (nth 3 (nth 3 fc2)))) "ok")
+               (eq fr8nc-noop fr8nc-r2)
+               (equal fr8nc-w1 '(1 . "ok"))
+               (equal fr8nc-w2 '(1 . "ok"))))
+        t)
+      (list "g2w3-r8-term-fast"
+        (and (mapp fr8-r1) (mapp fr8-r2) (mapp fr8-r3)
+             (fx= (get fr8-r1 "r8e-ret-cnt") 2) (fx= (get fr8-r2 "r8e-ret-cnt") 1) (fx= (get fr8-r3 "r8e-ret-cnt") 1)
+             (null (get fr8-r2 "r8e-sole")) (null (get fr8-r3 "r8e-sole"))
+             (equal (xa-be-leaf-ub-r8e-ret-info fr8-r3) '(1 . "r2"))
+             (eq (xa-be-leaf-rw-tch-get fr8-r1 nil) (xa-be-leaf-rw-tch-get fr8-r3 nil))
+             (eq (nth 4 (get fr8-r1 "dom-cache")) (nth 4 (get fr8-r3 "dom-cache")))
+             (eq (nth 1 (nth 3 (get fr8-r3 "forb-cache"))) (nth 1 (nth 3 (get fr8t-r0 "forb-cache")))))
+        t)
+      (list "g2w3-gstep-xheader-jidx"
+        (let ((s2 (get (get (cdr fxh-l2) 'slow) 6))
+              (s3 (get (get (cdr fxh-l3) 'slow) 6))
+              (em1 (put (put (map) "a" (xa-be-leaf-iv-const 1)) "b" (xa-be-leaf-iv-const 2)))
+              (em2 (put (put (map) "b" (xa-be-leaf-iv-const 2)) "a" (xa-be-leaf-iv-const 1)))
+              (em-bot (xa-be-leaf-iv-env-merge (put (map) "a" (xa-be-leaf-iv-const 1))
+                        (put (map) "a" (xa-be-leaf-iv-const 2))))
+              (em-ok (xa-be-leaf-iv-env-merge (put (map) "a" (xa-be-leaf-iv-const 1))
+                       (put (map) "b" (xa-be-leaf-iv-const 2)))))
+          (and (null (car fxh-l1)) (equal (car fxh-l2) '(gstep 8 8)) (equal (car fxh-l3) '(gstep 8 8))
+               (pairp (get (get (cdr fxh-l1) 'jidx) "qn"))
+               (eq (get (get (cdr fxh-l2) 'jidx) "qn") (get (get (cdr fxh-l1) 'jidx) "qn"))
+               (pairp s2) (eq s3 s2)
+               (mapp fxh-olp) (equal (nth 2 (car (get fxh-olp "g"))) '(gstep 8 8))
+               (mapp fxh-ilp) (equal (nth 2 (car (get fxh-ilp "g"))) '(gstep 8 8))
+               (pairp (get (car (cdr fxh-ml1)) "qn"))
+               (eq (get (car (cdr fxh-ml1)) "qn") (get (car (cdr fxh-ml3)) "qn"))
+               (pairp (get (cdr (cdr fxh-ml1)) 6))
+               (eq (get (cdr (cdr fxh-ml1)) 6) (get (cdr (cdr fxh-ml3)) 6))
+               (mapp fthr-an) (mapp (get fthr-an "thr")) (has (get fthr-an "thr") "i") (has (get fthr-an "thr") "s")
+               (= (xa-be-leaf-iv-lo (get (get fthr-an "vals") "i")) 0)
+               (= (xa-be-leaf-iv-hi (get (get fthr-an "vals") "i")) 88)
+               (fx= (nth 2 fwl-ps) 4) (fx= (nth 0 fwl-p0) 3) (fx= (nth 2 fwl-re) 4)
+               (equal (list (nth 0 fwl-rp0) (nth 0 fwl-p1) (nth 0 fwl-p2) (nth 0 fwl-p3)) '(3 1 2 0))
+               (fx= (nth 3 fwl-p3) 0)
+               (xa-be-leaf-iv-env-eq em1 em2)
+               (not (xa-be-leaf-iv-env-eq (put (map) "a" (xa-be-leaf-iv-const 1))
+                                          (put (map) "a" (xa-be-leaf-iv-const 2))))
+               (eq em-bot 'bot) (mapp em-ok) (xa-be-leaf-iv-env-eq em-ok em1)
+               (xa-be-leaf-rw-single-entry-p fse-ref "b1" "entry" 1)
+               (not (xa-be-leaf-rw-single-entry-p fse-ref "b1" "entry" 2))
+               (xa-be-leaf-rw-single-entry-p fse-ref "j1" "b1" 0)
+               (xa-be-leaf-rw-single-entry-p fse-ref "sw0" "dup" 3)
+               (not (xa-be-leaf-rw-single-entry-p fse-ref "sw0" "dup" 4))
+               (not (xa-be-leaf-rw-single-entry-p fse-ref "dup" "b2" 1))
+               (not (xa-be-leaf-rw-single-entry-p fse-ref "jn" "j1" 0))
+               (mapp facyc-an) (pairp (get facyc-an "dt")) (mapp (get facyc-an "pidx")) (has (get facyc-an "pidx") 3)
+               (xa-be-leaf-iv-dom-st-p facyc-an 0 3) (not (xa-be-leaf-iv-dom-st-p facyc-an 1 3))
+               (pairp feff-rep)
+               (eq (car (get (car feff-rep) "bpre")) 'eb)
+               (equal (xa-be-leaf-ub-eff-flat (get (car feff-rep) "bpre"))
+                      (list (cons "l.bitcast" "f0") (cons "l.load" "sep") (cons "l.bitcast" "f2")
+                            (cons "l.store" nil) (cons "call.rt" "y") (cons "l.load" "z2") (cons "l.bitcast" "fend")))
+               (pairp feff-bal)
+               (eq (car (get (car feff-bal) "b1")) 'eb)
+               (fx<= (nth 1 (nth 1 (get (car feff-bal) "b1"))) 4)
+               (fx= (nth 2 (nth 1 (get (car feff-bal) "b1"))) 10)
+               (pairp feff-gap)
+               (eq (car (get (car feff-gap) "bgap")) 'eb)
+               (fx<= (nth 1 (nth 1 (get (car feff-gap) "bgap"))) 8)
+               (fx= (nth 2 (nth 1 (get (car feff-gap) "bgap"))) 71)
+               (equal (xa-be-leaf-ub-eff-flat (get (car feff-gap) "bgap")) feff-gap-exp)
+               (eq (car (get (car feff-gap) "bpre")) 'eb)
+               (equal (xa-be-leaf-ub-eff-flat (get (car feff-gap) "bpre"))
+                      (list (cons "l.bitcast" "one") (cons "l.store" nil) (cons "l.load" "sep")
+                            (cons "l.store" nil) (cons "call.rt" "y")))
+               (eq feff-miss 'fail)
+               ;; Direct W2 Euler-sweep index, multi-pred `alias-src-an`, `bot0`/`botz` dominance, `R9g` cache reuse,
+               ;; and batched `R9` search/replay parity with single-step `R9`.
+               (equal (xa-be-leaf-rw-alias-src-an fw2-an "dm" 8) "d")
+               (equal (xa-be-leaf-rw-w2-wm fw2-ref fw2-an fw2-wm "nz1" "d") (cons 'w2 nil))
+               (equal (xa-be-leaf-rw-w2-sole-wm fw2-ref fw2-an fw2-wm "nz1" "d") "arm_a")
+               (equal (xa-be-leaf-rw-w2-wm fw2-ref fw2-an fw2-wm "jn_dm" "d") (cons 'w2 nil))
+               (null (xa-be-leaf-rw-w2-sole-wm fw2-ref fw2-an fw2-wm "jn_dm" "d"))
+               (equal (xa-be-leaf-rw-w2-wm fw2-ref fw2-an fw2-wm "nzs" "d") (cons 'w2 t))
+               (equal (xa-be-leaf-rw-w2-sole-wm fw2-ref fw2-an fw2-wm "nzs" "d") "sib")
+               (null (xa-be-leaf-rw-w2-wm fw2-ref fw2-an fw2-wm "unguarded" "d"))
+               (has fw2-km "sib") (not (has fw2-km "arm_a")) (not (has fw2-km "nz1"))
+               (not (has fw2-km "rej1")) (not (has fw2-km "rej2"))
+               (xa-be-leaf-rw-r9g-w2-doms-sar-p fw2-ref fw2-an fw2-wm (xa-be-leaf-iv-bidx fw2-an "nz2") "jn_dm" "d" "w")
+               (not (xa-be-leaf-rw-r9g-w2-doms-sar-p fw2-ref fw2-an fw2-wm (xa-be-leaf-iv-bidx fw2-an "entry") "nzs" "d" "w"))
+               (xa-be-leaf-rw-r9g-w2-doms-sar-p fw2-ref fw2-an fw2-wm (xa-be-leaf-iv-bidx fw2-an "nzs") "nzs" "d" "w")
+               (nth 2 fr9g-s1) (fx= (xa-list-len (nth 1 fr9g-s1)) 1) (not (nth 2 fr9g-s2))
+               (pairp (get fr9g-r1 "w2m")) (pairp (get fr9g-r1 "r9g-pre"))
+               (eq (get fr9g-r2 "w2m") (get fr9g-r1 "w2m"))
+               (eq (get fr9g-r2 "r9g-pre") (get fr9g-r1 "r9g-pre"))
+               (mapp fr9b-rep) (mapp fr9b-seq) (mapp fr9b-seq-dup)
+               (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn (nth 0 fr9b-s)) (xa-be-leaf-rw-to-fn fr9b-seq))
+               (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn fr9b-rep) (xa-be-leaf-rw-to-fn fr9b-seq-dup))
+               (equal (get (nth 0 fr9b-s) "nz") (get fr9b-seq "nz"))
+               (equal (get (nth 0 fr9b-s) "log") (get fr9b-seq "log"))
+               (equal (get fr9b-rep "nz") (get fr9b-seq-dup "nz"))
+               (equal (get fr9b-rep "log") (get fr9b-seq-dup "log"))
+               (mapp fr10b-rep) (mapp fr10b-seq)
+               (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn (nth 0 fr10b-s)) (xa-be-leaf-rw-to-fn fr10b-seq))
+               (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn fr10b-rep) (xa-be-leaf-rw-to-fn fr10b-seq))
+               (equal (get (nth 0 fr10b-s) "log") (get fr10b-seq "log"))
+               (equal (get fr10b-rep "log") (get fr10b-seq "log"))
+               (equal (get (nth 0 fr10b-s) "uc") (get fr10b-seq "uc"))
+               (equal (get fr10b-rep "uc") (get fr10b-seq "uc"))
+               (mapp fr10p-rep) (mapp fr10p-seq)
+               (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn (nth 0 fr10p-s)) (xa-be-leaf-rw-to-fn fr10p-seq))
+               (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn fr10p-rep) (xa-be-leaf-rw-to-fn fr10p-seq))
+               (equal (get (nth 0 fr10p-s) "log") (get fr10p-seq "log"))
+               (equal (get fr10p-rep "log") (get fr10p-seq "log"))
+               (equal (get (nth 0 fr10p-s) "uc") (get fr10p-seq "uc"))
+               (equal (get fr10p-rep "uc") (get fr10p-seq "uc"))
+               (eq fr10p-oob 'fail) (eq fr10p-neg 'fail)
+               (mapp fr10p-zrep) (mapp fr10p-zseq)
+               (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn fr10p-zrep) (xa-be-leaf-rw-to-fn fr10p-zseq))
+               (equal (get fr10p-zrep "log") (get fr10p-zseq "log"))
+               (equal (get fr10p-zrep "uc") (get fr10p-zseq "uc"))
+               (mapp fr10p-self-rep) (mapp fr10p-self-seq)
+               (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn (nth 0 fr10p-self-s)) (xa-be-leaf-rw-to-fn fr10p-self-seq))
+               (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn fr10p-self-rep) (xa-be-leaf-rw-to-fn fr10p-self-seq))
+               (equal (get (nth 0 fr10p-self-s) "log") (get fr10p-self-seq "log"))
+               (equal (get fr10p-self-rep "log") (get fr10p-self-seq "log"))
+               (equal (get (nth 0 fr10p-self-s) "uc") (get fr10p-self-seq "uc"))
+               (equal (get fr10p-self-rep "uc") (get fr10p-self-seq "uc"))
+               (mapp fr10p-sw-rep) (mapp fr10p-sw-seq)
+               (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn (nth 0 fr10p-sw-s)) (xa-be-leaf-rw-to-fn fr10p-sw-seq))
+               (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn fr10p-sw-rep) (xa-be-leaf-rw-to-fn fr10p-sw-seq))
+               (equal (get fr10p-sw-rep "log") (get fr10p-sw-seq "log"))
+               (equal (get fr10p-sw-rep "uc") (get fr10p-sw-seq "uc"))
+               (mapp fr10s-sw-rep) (mapp fr10s-sw-seq)
+               (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn (nth 0 fr10s-sw-s)) (xa-be-leaf-rw-to-fn fr10s-sw-seq))
+               (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn fr10s-sw-rep) (xa-be-leaf-rw-to-fn fr10s-sw-seq))
+               (equal (get fr10s-sw-rep "log") (get fr10s-sw-seq "log"))
+               (equal (get fr10s-sw-rep "uc") (get fr10s-sw-seq "uc"))
+               (mapp fr10s-ch-rep) (mapp fr10s-ch-seq)
+               (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn fr10s-ch-rep) (xa-be-leaf-rw-to-fn fr10s-ch-seq))
+               (equal (get fr10s-ch-rep "log") (get fr10s-ch-seq "log"))
+               (equal (get fr10s-ch-rep "uc") (get fr10s-ch-seq "uc"))
+               (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn (nth 0 fr10s-ch-s)) (xa-be-leaf-rw-to-fn fr10s-ch-seq))
+               (mapp fr10s-ch2-rep) (mapp fr10s-ch2-seq)
+               (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn fr10s-ch2-rep) (xa-be-leaf-rw-to-fn fr10s-ch2-seq))
+               (equal (get fr10s-ch2-rep "log") (get fr10s-ch2-seq "log"))
+               (equal (get fr10s-ch2-rep "uc") (get fr10s-ch2-seq "uc"))
+               (pairp fr10s-rev-one) (null (nth 1 fr10s-rev-one))
+               (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn (nth 0 fr10s-rev-one)) (xa-be-leaf-rw-to-fn fr10s-rev-seq))
+               (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn (nth 0 fr10s-rev-s)) (xa-be-leaf-rw-to-fn fr10s-rev-seq))
+               (equal (get (nth 0 fr10s-rev-one) "log") (get fr10s-rev-seq "log"))
+               (equal (get (nth 0 fr10s-rev-one) "uc") (get fr10s-rev-seq "uc"))
+               (eq fr10s-rev-rp-fail 'fail)
+               (car fr10s-uf-sc) (fx<= (cdr fr10s-uf-sc) 70)
+               (car fr10s-uf-bin) (fx<= (cdr fr10s-uf-bin) 75)
+               fr10s-uf-imm
+               ;; Rejected multi-param `R10s` candidate: zero leaked bindings in both orders, search == replay == seq.
+               (equal (nth 1 fr10s-rej-s1) '((1 R10s "b_next")))
+               (equal (nth 1 fr10s-rej-s2) '((1 R10s "b_next")))
+               (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn (nth 0 fr10s-rej-s1)) (xa-be-leaf-rw-to-fn fr10s-rej-seq))
+               (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn (nth 0 fr10s-rej-s2)) (xa-be-leaf-rw-to-fn fr10s-rej-seq))
+               (mapp fr10s-rej-rep)
+               (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn fr10s-rej-rep) (xa-be-leaf-rw-to-fn fr10s-rej-seq))
+               (equal (get (nth 0 fr10s-rej-s1) "log") (get fr10s-rej-seq "log"))
+               (equal (get (nth 0 fr10s-rej-s1) "uc") (get fr10s-rej-seq "uc"))
+               (equal (get (nth 0 fr10s-rej-s2) "log") (get fr10s-rej-seq "log"))
+               (equal (get (nth 0 fr10s-rej-s2) "uc") (get fr10s-rej-seq "uc"))
+               (equal (get fr10s-rej-rep "log") (get fr10s-rej-seq "log"))
+               (equal (get fr10s-rej-rep "uc") (get fr10s-rej-seq "uc"))
+               ;; Production `xa-be-leaf-ub-r10m-loop` compression retention: verified pre-probe depth == 4 (>= 2),
+               ;; post-probe depth <= 1 after 32 rejected probes (fails if loop discards `repl1`!), zero leaked binds.
+               (fx= fr10m-pre-hops 4) (not (nth 2 fr10m-rej-p)) (fx<= fr10m-post-hops 1) fr10m-no-leak fr10m-rej-fl-ok
+               (mapp fr10s-r1) (null (xa-be-leaf-rb-params (xa-be-leaf-rw-blk fr10s-r1 "j")))
+               (fx= (xa-be-leaf-rw-nuses fr10s-r1 "a") 2) (fx= (xa-be-leaf-rw-nuses fr10s-r1 "b") 1)))
+        t)
+      (list "g2w3-r0-core"
+        (list (mapp fr0-sw-r1) (null (xa-be-leaf-rw-blk fr0-sw-r1 "cold_err"))
+              (equal fr0-sw-tgts fr0-sw-exp) (equal (car (get fr0-sw-r1 "log")) (list 'R0 "cold_err" fr0-sw-exp))
+              (pairp fr0m-one) (null (nth 1 fr0m-one)) (mapp fr0m-rep)
+              (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn (nth 0 fr0m-s)) (xa-be-leaf-rw-to-fn fr0m-seq))
+              (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn fr0m-rep) (xa-be-leaf-rw-to-fn fr0m-seq))
+              (equal (get (nth 0 fr0m-s) "order") (get fr0m-seq "order")) (equal (get fr0m-rep "order") (get fr0m-seq "order"))
+              (equal (get (nth 0 fr0m-s) "log") (get fr0m-seq "log")) (equal (get fr0m-rep "log") (get fr0m-seq "log"))
+              (equal (get (nth 0 fr0m-s) "uc") (get fr0m-seq "uc")) (equal (get fr0m-rep "uc") (get fr0m-seq "uc"))
+              (mapp fr0d-rep1) (mapp fr0d-rep2)
+              (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn (nth 0 fr0d-s1)) (xa-be-leaf-rw-to-fn fr0d-seq1))
+              (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn fr0d-rep1) (xa-be-leaf-rw-to-fn fr0d-seq1))
+              (equal (get (nth 0 fr0d-s1) "order") (get fr0d-seq1 "order")) (equal (get fr0d-rep1 "log") (get fr0d-seq1 "log"))
+              (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn (nth 0 fr0d-s2)) (xa-be-leaf-rw-to-fn fr0d-seq2))
+              (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn fr0d-rep2) (xa-be-leaf-rw-to-fn fr0d-seq2))
+              (equal (get (nth 0 fr0d-s2) "order") (get fr0d-seq2 "order")) (equal (get fr0d-rep2 "log") (get fr0d-seq2 "log")))
+        '(t t t t t t t t t t t t t t t t t t t t t t t t t))
+      (list "g2w3-r0-ov"
+        (list (equal (nth 1 fr0ov-blk-s) (cdr fr0ov-blk-sq)) (equal (nth 1 fr0ov-blk-s) '((0 R0 "a") (0 R0 "a__e0")))
+              (mapp fr0ov-blk-rep)
+              (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn (nth 0 fr0ov-blk-s)) (xa-be-leaf-rw-to-fn (car fr0ov-blk-sq)))
+              (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn fr0ov-blk-rep) (xa-be-leaf-rw-to-fn (car fr0ov-blk-sq)))
+              (equal (get (nth 0 fr0ov-blk-s) "defm") (get (car fr0ov-blk-sq) "defm"))
+              (equal (get fr0ov-blk-rep "defm") (get (car fr0ov-blk-sq) "defm"))
+              (equal (get (nth 0 fr0ov-blk-s) "order") (get (car fr0ov-blk-sq) "order"))
+              (equal (get (nth 0 fr0ov-blk-s) "log") (get (car fr0ov-blk-sq) "log"))
+              (equal (nth 1 fr0ov-s1) '((0 R0 "b"))) (equal (nth 1 fr0ov-s1) (cdr fr0ov-q1)) (mapp fr0ov-p1)
+              (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn (nth 0 fr0ov-s1)) (xa-be-leaf-rw-to-fn (car fr0ov-q1)))
+              (equal (get (nth 0 fr0ov-s1) "defm") (get (car fr0ov-q1) "defm"))
+              (equal (get fr0ov-p1 "defm") (get (car fr0ov-q1) "defm"))
+              (equal (nth 1 fr0ov-s2) '((0 R0 "a") (0 R0 "b"))) (equal (nth 1 fr0ov-s2) (cdr fr0ov-q2)) (mapp fr0ov-p2)
+              (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn (nth 0 fr0ov-s2)) (xa-be-leaf-rw-to-fn (car fr0ov-q2)))
+              (equal (get (nth 0 fr0ov-s2) "defm") (get (car fr0ov-q2) "defm"))
+              (equal (get fr0ov-p2 "defm") (get (car fr0ov-q2) "defm"))
+              (has (get (nth 0 fr0ov-s2) "defm") "x__e0"))
+        '(t t t t t t t t t t t t t t t t t t t t t t))
+      (list "g2w3-r0-chain-stats"
+        (list (pairp fr0ch-rep) (null (nth 1 fr0ch-rep))
+              (fx<= (nth 0 (nth 4 fr0ch-s)) 18) (fx= (nth 1 (nth 4 fr0ch-s)) 16)
+              (fx= (nth 2 (nth 4 fr0ch-s)) 1) (fx= (nth 3 (nth 4 fr0ch-s)) 15)
+              (fx<= (nth 0 (nth 3 fr0ch-rep)) 18) (fx= (nth 1 (nth 3 fr0ch-rep)) 16)
+              (fx= (nth 2 (nth 3 fr0ch-rep)) 1) (fx= (nth 3 (nth 3 fr0ch-rep)) 15)
+              (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn (nth 0 fr0ch-s)) (xa-be-leaf-rw-to-fn fr0ch-seq))
+              (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn (nth 0 fr0ch-rep)) (xa-be-leaf-rw-to-fn fr0ch-seq))
+              (equal (get (nth 0 fr0ch-s) "order") (get fr0ch-seq "order"))
+              (equal (get (nth 0 fr0ch-s) "log") (get fr0ch-seq "log"))
+              (equal (get (nth 0 fr0ch-s) "defm") (get fr0ch-seq "defm"))
+              (equal (get (nth 0 fr0ch-rep) "defm") (get fr0ch-seq "defm"))
+              (equal (get (nth 0 fr0ch-s) "uc") (get fr0ch-seq "uc")))
+        '(t t t t t t t t t t t t t t t t t))
+      (list "g2w3-r0-self-exp"
+        (list (eq fr0self-one 'fail) (null (nth 1 fr0self-s)) (eq fr0self-rep 'fail)
+              (equal (str (xa-air-term-op fr0self-tm)) "jump")
+              (equal (nth 1 (car (xa-air-term-args fr0self-tm))) "a__e0")
+              (fx<= (map-len (get (nth 0 fr0exp-s) "blk")) 768) (fx< (xa-list-len (nth 1 fr0exp-s)) 12)
+              (mapp fr0exp-rep-ok)
+              (xa-be-leaf-ub-fn-equal-p (xa-be-leaf-rw-to-fn (nth 0 fr0exp-s)) (xa-be-leaf-rw-to-fn fr0exp-rep-ok))
+              (eq fr0exp-rep-adv 'fail)
+              (null (nth 1 fr0wide-s)) (eq (xa-be-leaf-rw-r0 fr0wide-r0 "cold_err") 'fail))
+        '(t t t t t t t t t t t t))
+      (list "g2w3-r0-cum"
+        (list (xa-list-len (nth 1 fr0cum-s)) (eq fr0cum-rep-both 'fail) (mapp fr0cum-rep-p1)
+              (eq fr0cum-rep-p2 'fail) (eq fr0cum-rep-r1 'fail))
+        '(1 t t t t))
+      (list "g2w3-r0-var"
+        (list (null (nth 1 fr0var-s)) (eq (xa-be-leaf-rw-r0 fr0var-r0 "cold_err") 'fail) (eq fr0var-rep 'fail)
+              (null (xa-be-leaf-rw-r0-blk-cost (xa-be-leaf-rw-blk fr0var-r0 "cold_err") 4096 10))
+              (equal (xa-be-leaf-rw-r0-blk-cost (xa-be-leaf-rw-blk fr0var-r0 "cold_err") 4096 104) '(1 . 104))
+              (null (car (xa-be-leaf-rw-r0-term-ops fr0var-sops 0 2 0)))
+              (null (xa-be-leaf-rw-r0-blk-cost fr0var-sblk-i 1 4096))
+              (null (xa-be-leaf-rw-r0-blk-cost fr0var-sblk-t 4096 5))
+              (null (nth 0 fr0var-wi)) (fx<= (nth 2 fr0var-wi) 12)
+              (null (nth 0 fr0var-wt)) (fx<= (nth 2 fr0var-wt) 6)
+              (null (nth 0 fr0var-wa)) (fx<= (nth 2 fr0var-wa) 12)
+              (fx= (nth 0 (nth 4 fr0usw-s)) 2) (fx= (nth 0 (nth 3 fr0usw-rep)) 2)
+              (fx= (xa-list-len (nth 1 fr0usw-s)) 1) (pairp fr0usw-rep)
+              (null (nth 1 fr0esc-s)) (fx= (nth 0 (nth 4 fr0esc-s)) 0) (eq fr0esc-rep 'fail)
+              (mapp fr18sw-le) (fx= (xa-list-len (get (get fr18sw-le "succ") 0)) 1) (eq fr18sw-r1 'fail)
+              (mapp (car fr18hit-w)) (not (has (get (car fr18hit-w) "uc") "u1")) (fx= (cdr fr18hit-w) 0)
+              (mapp (car fr18hit2-w)) (not (has (get (car fr18hit2-w) "uc") "u1")) (fx> (cdr fr18hit2-w) 0)
+              (mapp (car fr18int-w)) (not (has (get (car fr18int-w) "uc") "p1"))
+              (not (has (get (car fr18int-w) "uc") "b")) (fx= (cdr fr18int-w) 0)
+              (fx= (xa-list-len (nth 1 fr0pc-s)) 2) (fx= (get (get (nth 0 fr0pc-s) "pc") "c2__e0") 1)
+              (fx= (get (get (nth 0 fr0pc-s) "pc") "c2__e1") 1)
+              (and (pairp fsar3-inc) (= (xa-be-leaf-iv-hi (nth 0 fsar3-inc)) 248) (= (xa-be-leaf-iv-hi (nth 1 fsar3-inc)) 240))
+              (and (pairp fsar3-dec) (= (xa-be-leaf-iv-lo (nth 0 fsar3-dec)) 8) (= (xa-be-leaf-iv-lo (nth 1 fsar3-dec)) 16))
+              (null fsar3-nz) (null fsar3-ovf)
+              (and (not (eq fmask-an 'fail)) (xa-be-leaf-iv-chk-all fmask-an (get fmask-an "rpo"))
+                   (= (xa-be-leaf-iv-lo fmask-av) 0) (= (xa-be-leaf-iv-hi fmask-av) 4294967295)))
+        '(t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t))
+      (list "g2w3-eff-r5a-mix"
+        (list (car feff-mix-chk)
+              (and (car feff-mix-chk) (pairp (get (cdr feff-mix-chk) "b0")) (eq (car (get (cdr feff-mix-chk) "b0")) 'eb))
+              (and (car feff-mix-chk) (equal (xa-be-leaf-ub-eff-flat (get (cdr feff-mix-chk) "b0")) feff-mix-ref)))
+        '(t t t))
+      (list "g2w3-sar3-p1arg-o1"
+        (and (mapp (get fp1-cfg "p1arg")) (has (get fp1-cfg "p1arg") "d")
+             (equal fp1-sr '("l.sar" . (var "w")))
+             (not (null (member 2 (get (get fp1-cfg "uses") "w"))))
+             (mapp (get fpsrc-cfg "psrc")) (equal (get (get fpsrc-cfg "psrc") "j") "a")
+             (equal (xa-be-leaf-iv-ssrc fpsrc-cfg "j" 4) "a"))
+        t)
+      (list "g2w3-r8nc-dom-o1"
+        (and (equal fr8d-dom-c '("d_np"))
+             (equal fr8d-idom-c '("d_mid")))
+        t)
+      (list "g2w3-dup-guard-air-ok" (xa-be-leaf-ub-verify-air-p fdg-fn nil) t)
+      (list "g2w3-dup-guard-gstep" (car fdg-gl) '(gstep 8 8))
+      (list "g2w3-dup-guard-r1"
+        (and (mapp fdg-an) (null (get (get fdg-an "bc") "hi")) (eq fdg-r1 'fail))
+        t))))
+
 ;; Part B backend self-test entry: "OK <n>" or raises.
 (def xa-be-leaf-backend-selftest ()
   (let ((n (xa-be-leaf-st-loop "xa-be-leaf-backend-selftest"
@@ -2233,6 +4221,8 @@
                                                      (xa-append-fast (xa-be-leaf-st-r3w-shj-pos-a-cases)
                                                        (xa-append-fast (xa-be-leaf-st-r3w-shj-pos-b-cases)
                                                          (xa-append-fast (xa-be-leaf-st-r3w-shj-neg-a-cases)
-                                                           (xa-be-leaf-st-r3w-shj-neg-b-cases))))))))))))))))))))))))
+                                                           (xa-append-fast (xa-be-leaf-st-r3w-shj-neg-b-cases)
+                                                             (xa-append-fast (xa-be-leaf-st-g2w3-cases)
+                                                               (xa-be-leaf-st-g2w3-r2-cases))))))))))))))))))))))))))
              0)))
     (cat "OK " (str n))))
