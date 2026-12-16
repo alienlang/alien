@@ -7414,9 +7414,9 @@ function xaAirRtW1dBeamRun(): unknown {
   ];
 }
 
-/** The f64 beam-block routine bundle. */
+/** The f64 beam-block routine bundle with caller-supplied beam-search and code-scan groups (eager or lazy). */
 // local
-function xaAirRtW1dBeam(): unknown {
+function xaAirRtW1dBeamWith(bsRs: unknown, csRs: unknown): unknown {
   return xaAirRtW1dConcat([
     xaAirRtW1dBeamCore(),
     xaAirRtW1dBeamMerge(),
@@ -7424,27 +7424,27 @@ function xaAirRtW1dBeam(): unknown {
     xaAirRtW1dBeamSort(),
     xaAirRtW1dBeamPub(),
     xaAirRtW1dBeamStep(),
-    xaAirRtW1dBeamSearchRoutines(),
-    xaAirRtW1dCodeScanRoutines()
+    bsRs,
+    csRs
   ]);
 }
 
-/** Internal helper assembling Wave 1 Data routines with caller-supplied bytes and AEAD groups (eager or lazy). */
+/** Internal helper assembling Wave 1 Data routines with caller-supplied eager or lazy groups. */
 // local
-function xaAirRtW1dRoutinesWith(bytesRs: unknown, aeadRs: unknown): unknown {
+function xaAirRtW1dRoutinesWith(mapRs: unknown, sliceRs: unknown, vecRs: unknown, u82dRs: unknown, bytesRs: unknown, beamRs: unknown, cryptoRs: unknown, aeadRs: unknown): unknown {
   const __th_1 = xaAirRtW1dHelperRoutines();
-  const __th_2 = xaAppendFast(xaAirRtW1dMapRoutines(), __th_1);
-  const __th_3 = xaAppendFast(xaAirRtW1dSliceRoutines(), __th_2);
-  const __th_4 = xaAppendFast(xaAirRtW1dVecMakeRoutines(), __th_3);
+  const __th_2 = xaAppendFast(mapRs, __th_1);
+  const __th_3 = xaAppendFast(sliceRs, __th_2);
+  const __th_4 = xaAppendFast(vecRs, __th_3);
   const __th_5 = xaAppendFast(xaAirRtW1dStrbufFreezeRoutines(), __th_4);
   const __th_6 = xaAppendFast(xaAirRtW1dPvecRoutines(), __th_5);
-  const __th_7 = xaAppendFast(xaAirRtW1dU82dRoutines(), __th_6);
+  const __th_7 = xaAppendFast(u82dRs, __th_6);
   const __th_8 = xaAppendFast(xaAirRtW1dX64SimdRoutines(), __th_7);
   const __th_9 = xaAppendFast(bytesRs, __th_8);
   const __th_10 = xaAppendFast(xaAirRtW1dHtmlScanRoutines(), __th_9);
-  const __th_11 = xaAppendFast(xaAirRtW1dBeam(), __th_10);
+  const __th_11 = xaAppendFast(beamRs, __th_10);
   const __th_12 = xaAppendFast(xaAirRtW1dRng(), __th_11);
-  const __th_13 = xaAppendFast(xaAirRtW1dCryptoRoutines(), __th_12);
+  const __th_13 = xaAppendFast(cryptoRs, __th_12);
   const __th_14 = xaAppendFast(xaAirRtW1dPolyRoutines(), __th_13);
   const __th_15 = xaAppendFast(aeadRs, __th_14);
   return xaAppendFast(
@@ -7461,11 +7461,11 @@ function xaAirRtW1dRoutinesWith(bytesRs: unknown, aeadRs: unknown): unknown {
 
 /** Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering. */
 export function xaAirRtW1dRoutines(): unknown {
-  return xaAirRtW1dRoutinesWith(xaAirRtW1dBytesRoutines(), xaAirRtW1dAeadRoutines());
+  return xaAirRtW1dRoutinesWith(xaAirRtW1dMapRoutines(), xaAirRtW1dSliceRoutines(), xaAirRtW1dVecMakeRoutines(), xaAirRtW1dU82dRoutines(), xaAirRtW1dBytesRoutines(), xaAirRtW1dBeamWith(xaAirRtW1dBeamSearchRoutines(), xaAirRtW1dCodeScanRoutines()), xaAirRtW1dCryptoRoutines(), xaAirRtW1dAeadRoutines());
 }
 
-/** Lazy Wave 1 Data routines keeping Group E bytes and AEAD routine bodies unexpanded until actually reachable. */
+/** Lazy Wave 1 Data routines keeping compacted routine bodies unexpanded until actually reachable. */
 export function xaAirRtW1dRoutinesLazy(): unknown {
-  return xaAirRtW1dRoutinesWith(xaAirRtW1dBytesRoutinesLazy(), xaAirRtW1dAeadRoutinesLazy());
+  return xaAirRtW1dRoutinesWith(xaAirRtW1dMapRoutinesLazy(), xaAirRtW1dSliceRoutinesLazy(), xaAirRtW1dVecMakeRoutinesLazy(), xaAirRtW1dU82dRoutinesLazy(), xaAirRtW1dBytesRoutinesLazy(), xaAirRtW1dBeamWith(xaAirRtW1dBeamSearchRoutinesLazy(), xaAirRtW1dCodeScanRoutinesLazy()), xaAirRtW1dCryptoRoutinesLazy(), xaAirRtW1dAeadRoutinesLazy());
 }
 

@@ -12146,9 +12146,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
-/// The f64 beam-block routine bundle.
+/// The f64 beam-block routine bundle with caller-supplied beam-search and code-scan groups (eager or lazy).
 // local
-[[nodiscard]] AlVal xa_air_rt_w1d_beam() {
+[[nodiscard]] AlVal xa_air_rt_w1d_beam_with(auto bs_rs, auto cs_rs) {
   return xa_air_rt_w1d_concat(
     al_list(
       xa_air_rt_w1d_beam_core(),
@@ -12157,28 +12157,28 @@ template <typename C> inline auto al_reverse(const C& xs) {
       xa_air_rt_w1d_beam_sort(),
       xa_air_rt_w1d_beam_pub(),
       xa_air_rt_w1d_beam_step(),
-      xa_air_rt_w1d_beam_search_routines(),
-      xa_air_rt_w1d_code_scan_routines()
+      bs_rs,
+      cs_rs
     )
   );
 }
 
-/// Internal helper assembling Wave 1 Data routines with caller-supplied bytes and AEAD groups (eager or lazy).
+/// Internal helper assembling Wave 1 Data routines with caller-supplied eager or lazy groups.
 // local
-[[nodiscard]] AlVal xa_air_rt_w1d_routines_with(auto bytes_rs, auto aead_rs) {
+[[nodiscard]] AlVal xa_air_rt_w1d_routines_with(auto map_rs, auto slice_rs, auto vec_rs, auto u8_2d_rs, auto bytes_rs, auto beam_rs, auto crypto_rs, auto aead_rs) {
   [[maybe_unused]] const auto _x_th_1 = xa_air_rt_w1d_helper_routines();
-  [[maybe_unused]] const auto _x_th_2 = xa_append_fast(xa_air_rt_w1d_map_routines(), _x_th_1);
-  [[maybe_unused]] const auto _x_th_3 = xa_append_fast(xa_air_rt_w1d_slice_routines(), _x_th_2);
-  [[maybe_unused]] const auto _x_th_4 = xa_append_fast(xa_air_rt_w1d_vec_make_routines(), _x_th_3);
+  [[maybe_unused]] const auto _x_th_2 = xa_append_fast(map_rs, _x_th_1);
+  [[maybe_unused]] const auto _x_th_3 = xa_append_fast(slice_rs, _x_th_2);
+  [[maybe_unused]] const auto _x_th_4 = xa_append_fast(vec_rs, _x_th_3);
   [[maybe_unused]] const auto _x_th_5 = xa_append_fast(xa_air_rt_w1d_strbuf_freeze_routines(), _x_th_4);
   [[maybe_unused]] const auto _x_th_6 = xa_append_fast(xa_air_rt_w1d_pvec_routines(), _x_th_5);
-  [[maybe_unused]] const auto _x_th_7 = xa_append_fast(xa_air_rt_w1d_u8_2d_routines(), _x_th_6);
+  [[maybe_unused]] const auto _x_th_7 = xa_append_fast(u8_2d_rs, _x_th_6);
   [[maybe_unused]] const auto _x_th_8 = xa_append_fast(xa_air_rt_w1d_x64_simd_routines(), _x_th_7);
   [[maybe_unused]] const auto _x_th_9 = xa_append_fast(bytes_rs, _x_th_8);
   [[maybe_unused]] const auto _x_th_10 = xa_append_fast(xa_air_rt_w1d_html_scan_routines(), _x_th_9);
-  [[maybe_unused]] const auto _x_th_11 = xa_append_fast(xa_air_rt_w1d_beam(), _x_th_10);
+  [[maybe_unused]] const auto _x_th_11 = xa_append_fast(beam_rs, _x_th_10);
   [[maybe_unused]] const auto _x_th_12 = xa_append_fast(xa_air_rt_w1d_rng(), _x_th_11);
-  [[maybe_unused]] const auto _x_th_13 = xa_append_fast(xa_air_rt_w1d_crypto_routines(), _x_th_12);
+  [[maybe_unused]] const auto _x_th_13 = xa_append_fast(crypto_rs, _x_th_12);
   [[maybe_unused]] const auto _x_th_14 = xa_append_fast(xa_air_rt_w1d_poly_routines(), _x_th_13);
   [[maybe_unused]] const auto _x_th_15 = xa_append_fast(aead_rs, _x_th_14);
   return xa_append_fast(
@@ -12208,15 +12208,33 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering.
 [[nodiscard]] AlVal xa_air_rt_w1d_routines() {
   return xa_air_rt_w1d_routines_with(
+    xa_air_rt_w1d_map_routines(),
+    xa_air_rt_w1d_slice_routines(),
+    xa_air_rt_w1d_vec_make_routines(),
+    xa_air_rt_w1d_u8_2d_routines(),
     xa_air_rt_w1d_bytes_routines(),
+    xa_air_rt_w1d_beam_with(
+      xa_air_rt_w1d_beam_search_routines(),
+      xa_air_rt_w1d_code_scan_routines()
+    ),
+    xa_air_rt_w1d_crypto_routines(),
     xa_air_rt_w1d_aead_routines()
   );
 }
 
-/// Lazy Wave 1 Data routines keeping Group E bytes and AEAD routine bodies unexpanded until actually reachable.
+/// Lazy Wave 1 Data routines keeping compacted routine bodies unexpanded until actually reachable.
 [[nodiscard]] AlVal xa_air_rt_w1d_routines_lazy() {
   return xa_air_rt_w1d_routines_with(
+    xa_air_rt_w1d_map_routines_lazy(),
+    xa_air_rt_w1d_slice_routines_lazy(),
+    xa_air_rt_w1d_vec_make_routines_lazy(),
+    xa_air_rt_w1d_u8_2d_routines_lazy(),
     xa_air_rt_w1d_bytes_routines_lazy(),
+    xa_air_rt_w1d_beam_with(
+      xa_air_rt_w1d_beam_search_routines_lazy(),
+      xa_air_rt_w1d_code_scan_routines_lazy()
+    ),
+    xa_air_rt_w1d_crypto_routines_lazy(),
     xa_air_rt_w1d_aead_routines_lazy()
   );
 }

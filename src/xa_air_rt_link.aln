@@ -75,13 +75,13 @@
           pal)
     nil))
 
-;; Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w2s/w2p/pal routine lists (eager or lazy).
-(def- xa-air-rt-full-merged-forms-with (w1n-rs w1d-rs w2s-rs w2p-rs pal-rs)
+;; Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w1s/w2s/w2p/pal routine lists (eager or lazy).
+(def- xa-air-rt-full-merged-forms-with (w1n-rs w1d-rs w1s-rs w2s-rs w2p-rs pal-rs)
   (let* ((dlist (xa-air-rt-full-data-forms))
          (routine-lists (list (xa-air-rt-core-routines)
                               w1n-rs
                               w1d-rs
-                              (xa-air-rt-w1s-routines)
+                              w1s-rs
                               (xa-air-rt-w1f-routines)
                               (xa-air-rt-w1u-routines)
                               w2s-rs
@@ -92,11 +92,11 @@
 
 ;; Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
 (def xa-air-rt-full-merged-forms ()
-  (xa-air-rt-full-merged-forms-with (xa-air-rt-w1n-routines) (xa-air-rt-w1d-routines) (xa-air-rt-w2s-routines) (xa-air-rt-w2p-routines) (xa-air-rt-pal-routines)))
+  (xa-air-rt-full-merged-forms-with (xa-air-rt-w1n-routines) (xa-air-rt-w1d-routines) (xa-air-rt-w1s-routines) (xa-air-rt-w2s-routines) (xa-air-rt-w2p-routines) (xa-air-rt-pal-routines)))
 
-;; Lazy variant keeping w1_num, w1_data_{bytes,aead}, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
+;; Lazy variant keeping w1_num, w1_data, w1_sys, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
 (def xa-air-rt-full-merged-forms-lazy ()
-  (xa-air-rt-full-merged-forms-with (xa-air-rt-w1n-routines-lazy) (xa-air-rt-w1d-routines-lazy) (xa-air-rt-w2s-routines-lazy) (xa-air-rt-w2p-routines-lazy) (xa-air-rt-pal-routines-lazy)))
+  (xa-air-rt-full-merged-forms-with (xa-air-rt-w1n-routines-lazy) (xa-air-rt-w1d-routines-lazy) (xa-air-rt-w1s-routines-lazy) (xa-air-rt-w2s-routines-lazy) (xa-air-rt-w2p-routines-lazy) (xa-air-rt-pal-routines-lazy)))
 
 ;; Adds the arch-specific hand-assembled trampolines (GC, closure call, try/unwind, clone, JIT, longjmp) to a label map.
 (def- xa-air-rt-add-tramp-flat (s (i i64) (n i64) m)
@@ -151,7 +151,7 @@
                                  (if lazy-p (xa-air-rt-w1d-routines-lazy) (xa-air-rt-w1d-routines))
                                  (xa-air-rt-w1d-aead-nonx64-stubs)
                                  (xa-air-rt-w1d-modexp-nonx64-stubs)
-                                 (xa-air-rt-w1s-routines)
+                                 (if lazy-p (xa-air-rt-w1s-routines-lazy) (xa-air-rt-w1s-routines))
                                  (xa-air-rt-w1f-routines)
                                  (xa-air-rt-w1u-routines)
                                  (if lazy-p (xa-air-rt-w2s-routines-lazy) (xa-air-rt-w2s-routines))
@@ -957,23 +957,29 @@
   (let ((r (xa-air-rt-raw-build-maps-and-lbls forms body-m alias-m sigs err-acc (map))))
     (list (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r))))
 
-;; Computes transitive reachability directly on raw Alien-S v2 routine bodies before lowering.
-(def xa-air-rt-raw-worklist (wl visited alias-m body-m target bclo-tbl)
+;; Tail worklist helper threading the lazy-expansion table cache across reachable raw routines.
+(def- xa-air-rt-raw-worklist-loop (wl visited alias-m body-m target bclo-tbl cache)
   (if (null wl)
     visited
     (let* ((sym (car wl))
            (rest (cdr wl))
            (ch (if (stringp sym) (xa-sb-get sym alias-m) nil)))
       (if (null ch)
-        (xa-air-rt-raw-worklist rest visited alias-m body-m target bclo-tbl)
+        (xa-air-rt-raw-worklist-loop rest visited alias-m body-m target bclo-tbl cache)
         (let ((cname (cdr ch)))
           (if (not (null (xa-sb-get cname visited)))
-            (xa-air-rt-raw-worklist rest visited alias-m body-m target bclo-tbl)
+            (xa-air-rt-raw-worklist-loop rest visited alias-m body-m target bclo-tbl cache)
             (let* ((visited1 (xa-sb-put cname t visited))
-                   (bh (xa-sb-get cname body-m))
-                   (refs (if (null bh) nil
-                           (xa-air-rt-raw-scan-body (xa-air-rt-w1n-expand-lazy-body (cdr bh)) target bclo-tbl nil))))
-              (xa-air-rt-raw-worklist (xa-rev-prepend refs rest) visited1 alias-m body-m target bclo-tbl))))))))
+                   (bh (xa-sb-get cname body-m)))
+              (if (null bh)
+                (xa-air-rt-raw-worklist-loop rest visited1 alias-m body-m target bclo-tbl cache)
+                (let* ((bc (xa-air-rt-w1n-expand-lazy-body-cached (cdr bh) cache))
+                       (refs (xa-air-rt-raw-scan-body (car bc) target bclo-tbl nil)))
+                  (xa-air-rt-raw-worklist-loop (xa-rev-prepend refs rest) visited1 alias-m body-m target bclo-tbl (cdr bc)))))))))))
+
+;; Computes transitive reachability directly on raw Alien-S v2 routine bodies before lowering.
+(def xa-air-rt-raw-worklist (wl visited alias-m body-m target bclo-tbl)
+  (xa-air-rt-raw-worklist-loop wl visited alias-m body-m target bclo-tbl nil))
 
 ;; Keeps all static data forms and only the reachable raw routine forms selected by pre-lowering tree shaking.
 (def xa-air-rt-raw-filter-forms (forms visited acc)
