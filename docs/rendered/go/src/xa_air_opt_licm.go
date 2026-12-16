@@ -557,18 +557,19 @@ func xaAirOptLicmBeSuccs(ss any, b any, idom any, hm any) any {
 	}
 }
 
-// Collects the header -> latches map over all reachable blocks in RPO.
+// Collects the header -> latches map over all reachable blocks in RPO (precomputing O(1) Euler dominance once when `nb > 4`).
 func xaAirOptLicmBackedges(rpo any, blocks any, blkidx any, idom any, hm any) any {
 	if (rpo == nil) {
 		return hm
 	} else {
+		dom := func() any { if (mapp(idom) && vecp(blocks) && (alLen(blocks) > 4)) { return xaAirVDomEuler(idom, alLen(blocks)) }; return idom }()
 		b := alHead(rpo)
 		return xaAirOptLicmBackedges(
 			alTail(rpo),
 			blocks,
 			blkidx,
-			idom,
-			xaAirOptLicmBeSuccs(xaAirOptBlkSuccsOpt(alVecRef(blocks, b), blkidx, nil), b, idom, hm),
+			dom,
+			xaAirOptLicmBeSuccs(xaAirOptBlkSuccsOpt(alVecRef(blocks, b), blkidx, nil), b, dom, hm),
 		)
 	}
 }

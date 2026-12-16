@@ -1056,7 +1056,9 @@
          (cb (xa-air-h2l-fp-cand-blks blocks 0 nb cands er (xa-air-h2l-merge-maps (map-keys pdef) pdef (map)) (map)))
          (anc (xa-air-h2l-fp-anc-map (xa-air-h2l-fp-evs-of us mat r1 nil) (xa-air-h2l-fp-rdeps es bpm er cands ncap mat (map))
                 (map)))
-         (al (xa-air-h2l-fp-al-fix es bpm er cands ncap (car cb) blkidx (nth 2 (xa-air-opt-blks-pri blocks blkidx)) (map))))
+         (id0 (nth 2 (xa-air-opt-blks-pri blocks blkidx)))
+         (dom (if (and (fx> nb 4) (mapp id0)) (xa-air-v-dom-euler id0 nb) id0))
+         (al (xa-air-h2l-fp-al-fix es bpm er cands ncap (car cb) blkidx dom (map))))
     (xa-air-h2l-fp-mat-bad us mat r1 anc al cands (cdr cb) blocks blkidx er (cons bad (map)))))
 
 ;; Scan every block for candidate uses, returning `(bad deps rets mat r1)`: `rets` holds the candidates a single-value

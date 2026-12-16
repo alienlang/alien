@@ -1774,9 +1774,10 @@
                  (blkidx (xa-air-fn-blkidx fn))
                  (pri (xa-air-opt-blks-pri blocks blkidx))
                  (rpo (nth 1 pri)) (idom (nth 2 pri))
+                 (dom (if (fx> nb 4) (xa-air-v-dom-euler idom nb) idom))
                  (rpo-pos (xa-air-opt-build-rpo-num rpo 0 (map)))
                  (s (xa-air-opt-us-lca (cdr bids) (car bids) idom rpo-pos (fx+ nb 2)))
-                 (reg-m (if (fx<= s 0) nil (xa-air-opt-us-dom-set blocks 0 nb s idom (map)))))
+                 (reg-m (if (fx<= s 0) nil (xa-air-opt-us-dom-set blocks 0 nb s dom (map)))))
             (if (or (null reg-m) (fx> (map-len reg-m) 80))
               fn
               (let* ((pfx (xa-air-opt-us-pick-pfx 0 blkidx (xa-air-fn-valtbl fn)))
@@ -2375,17 +2376,17 @@
      t)
     (t (xa-air-cs-blk-aexit-p iv (fx+ i 1) n))))
 
-;; Walks blocks in reverse RPO, sinking eligible pure instructions toward their user-block LCA.
-(def- xa-air-cs-rrpo (rrpo (blocks vec) valtbl nomv has-aexit idom rpo-pos dm frefs ub-m sunk-m keep-m chg)
+;; Walks blocks in reverse RPO, sinking eligible pure instructions toward their user-block LCA (`dom` = Euler or `idom`).
+(def- xa-air-cs-rrpo (rrpo (blocks vec) valtbl nomv has-aexit idom dom rpo-pos dm frefs ub-m sunk-m keep-m chg)
   (if (null rrpo) (list sunk-m keep-m chg)
     (let* ((b (car rrpo)) (blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk))
            (dB (let ((v (get dm b))) (if (null v) 0 v)))
-           (r (xa-air-cs-scan-blk iv (fx- (vec-len iv) 1) b dB blocks valtbl nomv has-aexit idom rpo-pos dm frefs ub-m sunk-m nil nil)))
-      (xa-air-cs-rrpo (cdr rrpo) blocks valtbl nomv has-aexit idom rpo-pos dm frefs (nth 0 r) (nth 1 r)
+           (r (xa-air-cs-scan-blk iv (fx- (vec-len iv) 1) b dB blocks valtbl nomv has-aexit idom dom rpo-pos dm frefs ub-m sunk-m nil nil)))
+      (xa-air-cs-rrpo (cdr rrpo) blocks valtbl nomv has-aexit idom dom rpo-pos dm frefs (nth 0 r) (nth 1 r)
         (if (nth 3 r) (put keep-m b (nth 2 r)) keep-m) (or chg (nth 3 r))))))
 
 ;; Scans block `b` backward and sinks pure single-result instructions into dominated colder/lower-depth blocks.
-(def- xa-air-cs-scan-blk ((iv vec) (i i64) (b i64) (dB i64) (blocks vec) valtbl nomv has-aexit idom rpo-pos dm frefs ub-m sunk-m kept bchg)
+(def- xa-air-cs-scan-blk ((iv vec) (i i64) (b i64) (dB i64) (blocks vec) valtbl nomv has-aexit idom dom rpo-pos dm frefs ub-m sunk-m kept bchg)
   (if (fx< i 0) (list ub-m sunk-m kept bchg)
     (let* ((ins (vec-ref iv i)) (dsts (xa-air-inst-dsts ins)) (op (xa-air-opt-licm-opstr (xa-air-inst-op ins)))
            (as (xa-air-inst-args ins))
@@ -2401,7 +2402,7 @@
            (dT (if (null tgt) 9999 (let ((v (get dm tgt))) (if (null v) 0 v))))
            (tblk (if (null tgt) nil (vec-ref blocks tgt)))
            (tattrs (if (null tblk) nil (xa-air-blk-attrs tblk)))
-           (ok (and (not (null tgt)) (not (fx= tgt b)) (fx<= dT dB) (xa-air-v-dom-p b tgt idom)
+           (ok (and (not (null tgt)) (not (fx= tgt b)) (fx<= dT dB) (xa-air-v-dom-p b tgt dom)
                     (or nomv (fx< dT dB) (not (equal dty "val")))
                     (not (xa-air-v-has-attr-p tattrs "handler"))
                     (not (xa-air-r1-blk-pinned-uses-p blocks tgt d0))
@@ -2410,8 +2411,8 @@
       (if ok
         (let* ((ub1 (xa-air-cs-add-ops as tgt 1 (xa-air-cs-add-ops as b -1 ub-m)))
                (sm1 (put sunk-m tgt (cons ins (get sunk-m tgt)))))
-          (xa-air-cs-scan-blk iv (fx- i 1) b dB blocks valtbl nomv has-aexit idom rpo-pos dm frefs ub1 sm1 kept t))
-        (xa-air-cs-scan-blk iv (fx- i 1) b dB blocks valtbl nomv has-aexit idom rpo-pos dm frefs ub-m sunk-m (cons ins kept) bchg)))))
+          (xa-air-cs-scan-blk iv (fx- i 1) b dB blocks valtbl nomv has-aexit idom dom rpo-pos dm frefs ub1 sm1 kept t))
+        (xa-air-cs-scan-blk iv (fx- i 1) b dB blocks valtbl nomv has-aexit idom dom rpo-pos dm frefs ub-m sunk-m (cons ins kept) bchg)))))
 
 ;; Rebuilds the block vector by removing sunk instructions from source blocks and inserting them after target pinned prefixes.
 (def- xa-air-cs-rebuild-blks ((blocks vec) (b i64) (nb i64) sunk-m keep-m acc)
@@ -2433,13 +2434,14 @@
              (preds-m (nth 0 pri)) (rpo (nth 1 pri)) (idom (nth 2 pri)))
         (if (or (not (fx= (xa-list-len rpo) nb)) (xa-air-opt-rpo-has-hcase-p rpo blocks)) fn
           (let* ((rpo-pos (xa-air-opt-build-rpo-num rpo 0 (map)))
-                 (be-m (xa-air-cs-back-edges rpo blocks blkidx idom (map)))
+                 (dom (if (fx> nb 4) (xa-air-v-dom-euler idom nb) idom))
+                 (be-m (xa-air-cs-back-edges rpo blocks blkidx dom (map)))
                  (dm (xa-air-cs-loop-depths (map-keys be-m) be-m preds-m (map)))
                  (frefs (xa-air-uiv-fact-refs fn blocks 0 nb (xa-air-dbp-mark-pfacts (xa-air-fn-params fn) (map))))
                  (ub-m (xa-air-cs-build-ub rpo blocks (map)))
                  (nomv (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "sv-nomv"))
                  (has-aexit (xa-air-cs-has-aexit-p blocks 0 nb))
-                 (r (xa-air-cs-rrpo (reverse rpo) blocks (xa-air-fn-valtbl fn) nomv has-aexit idom rpo-pos dm frefs ub-m (map) (map) nil)))
+                 (r (xa-air-cs-rrpo (reverse rpo) blocks (xa-air-fn-valtbl fn) nomv has-aexit idom dom rpo-pos dm frefs ub-m (map) (map) nil)))
             (if (not (nth 2 r)) fn
               (xa-air-opt-rebuild-fn-bi fn (xa-air-cs-rebuild-blks blocks 0 nb (nth 0 r) (nth 1 r) nil) blkidx))))))))
 

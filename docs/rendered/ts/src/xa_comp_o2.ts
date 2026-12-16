@@ -2073,7 +2073,8 @@ export function xaO2SfEval(expr: unknown, sfenv: unknown, lex: unknown, tenv: un
           const b0 = head(bnds);
           const v0 = al_str(xaMacBndVar(b0));
           const rhs0 = nth(1n, b0);
-          return xaO2SfEval(rhs0, sfenv, lex, tenv, cons([1n, v0, rhs0, tail(bnds), bnds, lastb, sfenv, lex, tenv, sfenv, lex, tenv], kstk), sfctx);
+          const bcnt = xaO2LetBndCounts(bnds, new Map());
+          return xaO2SfEval(rhs0, sfenv, lex, tenv, cons([1n, v0, rhs0, tail(bnds), bcnt, lastb, sfenv, lex, tenv, sfenv, lex, tenv], kstk), sfctx);
         }
       }
     } else if (al_equal(hn, "let*")) {
@@ -2182,7 +2183,14 @@ export function xaO2SfCont(val: unknown, kstk: unknown, sfctx: unknown): unknown
         const osf = nth(6n, fr);
         const olex = nth(7n, fr);
         const otenv = nth(8n, fr);
-        const dupp = al_bool((xaO2BceCountBnd(allb, vn, 0n) > 1n));
+        const dupp = (
+          mapp(allb)
+            ? (() => {
+              const c = (allb.get(vn) ?? null);
+              return (al_bool((!(c === null))) && al_bool((c > 1n)));
+            })()
+            : al_bool((xaO2BceCountBnd(allb, vn, 0n) > 1n))
+        );
         const ismut = al_bool((!(xaSbHasP(vn, mset) === null)));
         const nsf = xaAvlPut(vn, (((dupp === null) && (ismut === null) && al_truthy(val)) ? true : null), nth(9n, fr));
         const nlex = xaAvlPut(vn, true, nth(10n, fr));
@@ -2400,7 +2408,14 @@ export function xaO2TfBindLet(bnds: unknown, allb: unknown, olex: unknown, otenv
       const vn = al_str(xaMacBndVar(b0));
       const rhs = nth(1n, b0);
       const ismut = al_bool((!(xaSbHasP(vn, mset) === null)));
-      const isdup = al_bool((xaO2BceCountBnd(allb, vn, 0n) > 1n));
+      const isdup = (
+        mapp(allb)
+          ? (() => {
+            const c = (allb.get(vn) ?? null);
+            return (al_bool((!(c === null))) && al_bool((c > 1n)));
+          })()
+          : al_bool((xaO2BceCountBnd(allb, vn, 0n) > 1n))
+      );
       const vt = (al_truthy(ismut) ? 0n : xaTypInferVal(rhs, otenv, tstate));
       const vsf = (
         (al_truthy(ismut) || al_truthy(isdup))
@@ -2500,7 +2515,7 @@ export function xaO2TfLoop(stk: unknown, totalset: unknown, tstate: unknown, fun
         if (((pairp(args) === null) || (xaAsmProperListP(head(args)) === null))) {
           return null;
         } else {
-          const lr = xaO2TfBindLet(head(args), head(args), lex, tenv, sfenv, lex, tenv, sfenv, tstate, mset, totalset, globs, rem);
+          const lr = xaO2TfBindLet(head(args), xaO2LetBndCounts(head(args), new Map()), lex, tenv, sfenv, lex, tenv, sfenv, tstate, mset, totalset, globs, rem);
           if ((lr === null)) {
             return null;
           } else {
@@ -3136,8 +3151,7 @@ function xaO2CseCaseExprs(clauses: unknown, acc: unknown): unknown {
  * Explicit-stack check returning `t` when `stk` contains any `!ffi`, `extern-c`, indirect, or impure user call that
  * could alter external host state (such as revoking an `ext-bytes` mapping), invalidating pure user-fn CSE.
  */
-// local
-function xaO2CseScopeHasFfiP(stk: unknown, funs: unknown, ctxinfo: unknown): unknown {
+export function xaO2CseScopeHasFfiP(stk: unknown, funs: unknown, ctxinfo: unknown): unknown {
   if ((stk === null)) {
     return null;
   } else {
@@ -3464,8 +3478,7 @@ function xaO2CseTdBumpXs(xs: unknown, vers: unknown): unknown {
 }
 
 /** Snapshots `(nm . ver)` pairs for every watched name in `watched` against current `vers`. */
-// local
-function xaO2CseTdSnap(watched: unknown, vers: unknown, acc: unknown): unknown {
+export function xaO2CseTdSnap(watched: unknown, vers: unknown, acc: unknown): unknown {
   if ((watched === null)) {
     return acc;
   } else {
@@ -3515,8 +3528,7 @@ function xaO2CseTdAvailHit(k: unknown, expr: unknown, avail: unknown, vers: unkn
 }
 
 /** Explicit-stack list driver for top-down versioned CSE and copy-prop substitution. */
-// local
-function xaO2CseTdList(xs: unknown, avail: unknown, cpenv: unknown, vers: unknown, kstk: unknown): unknown {
+export function xaO2CseTdList(xs: unknown, avail: unknown, cpenv: unknown, vers: unknown, kstk: unknown): unknown {
   if ((xs === null)) {
     return xaO2CseTdCont(null, kstk);
   } else if (((al_len(avail) === 0n) && (al_len(cpenv) === 0n))) {
@@ -3757,8 +3769,7 @@ function xaO2LetstarHasCpP(rbnds: unknown): unknown {
 }
 
 /** Builds forward list of booleans `suffix-has-ffi[k]` (true when any later binding RHS or `curbody` has FFI/impure calls). */
-// local
-function xaO2LetstarSuffixFfi(rbnds: unknown, curFfi: unknown, funs: unknown, ctxinfo: unknown, acc: unknown): unknown {
+export function xaO2LetstarSuffixFfi(rbnds: unknown, curFfi: unknown, funs: unknown, ctxinfo: unknown, acc: unknown): unknown {
   if ((rbnds === null)) {
     return acc;
   } else {

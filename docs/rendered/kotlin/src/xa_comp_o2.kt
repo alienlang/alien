@@ -2716,12 +2716,13 @@ fun xaO2SfEval(expr: Any?, sfenv: Any?, lex: Any?, tenv: Any?, kstk: Any?, sfctx
                             val b0 = bnds.first
                             val v0 = xaMacBndVar(b0).toString()
                             val rhs0 = nth(1L, b0)
+                            val bcnt = xaO2LetBndCounts(bnds, emptyMap())
                             return xaO2SfEval(
                                 rhs0,
                                 sfenv,
                                 lex,
                                 tenv,
-                                Pair(listOf(1L, v0, rhs0, bnds.second, bnds, lastb, sfenv, lex, tenv, sfenv, lex, tenv), kstk),
+                                Pair(listOf(1L, v0, rhs0, bnds.second, bcnt, lastb, sfenv, lex, tenv, sfenv, lex, tenv), kstk),
                                 sfctx
                             )
                         }
@@ -2856,7 +2857,14 @@ fun xaO2SfCont(`val`: Any?, kstk: Any?, sfctx: Any?): Any? {
                 val osf = nth(6L, fr)
                 val olex = nth(7L, fr)
                 val otenv = nth(8L, fr)
-                val dupp = xaO2BceCountBnd(allb, vn, 0L) > 1L
+                val dupp = run {
+                    if (mapp(allb)) {
+                        val c = allb[vn]
+                        (c != null && c > 1L)
+                    } else {
+                        xaO2BceCountBnd(allb, vn, 0L) > 1L
+                    }
+                }
                 val ismut = (xaSbHasP(vn, mset)) != null
                 val nsf = xaAvlPut(vn, if (dupp == null && ismut == null && `val` != null) true else null, nth(9L, fr))
                 val nlex = xaAvlPut(vn, true, nth(10L, fr))
@@ -3076,7 +3084,14 @@ fun xaO2TfBindLet(bnds: Any?, allb: Any?, olex: Any?, otenv: Any?, osf: Any?, nl
             val vn = xaMacBndVar(b0).toString()
             val rhs = nth(1L, b0)
             val ismut = (xaSbHasP(vn, mset)) != null
-            val isdup = xaO2BceCountBnd(allb, vn, 0L) > 1L
+            val isdup = run {
+                if (mapp(allb)) {
+                    val c = allb[vn]
+                    (c != null && c > 1L)
+                } else {
+                    xaO2BceCountBnd(allb, vn, 0L) > 1L
+                }
+            }
             val vt = if (ismut != null) 0L else xaTypInferVal(rhs, otenv, tstate)
             val vsf = if (ismut != null || isdup != null) null else xaO2StrictFixnumP(rhs, osf, olex, otenv, tstate, totalset, globs)
             return xaO2TfBindLet(
@@ -3224,8 +3239,19 @@ fun xaO2TfLoop(stk: Any?, totalset: Any?, tstate: Any?, funs: Any?, ftypes: Any?
                             return null
                         } else {
                             val lr = xaO2TfBindLet(
-                                args.first, args.first, lex, tenv, sfenv, lex, tenv, sfenv, tstate, mset,
-                                totalset, globs, rem
+                                args.first,
+                                xaO2LetBndCounts(args.first, emptyMap()),
+                                lex,
+                                tenv,
+                                sfenv,
+                                lex,
+                                tenv,
+                                sfenv,
+                                tstate,
+                                mset,
+                                totalset,
+                                globs,
+                                rem
                             )
                             if (lr == null) {
                                 return null
@@ -4085,7 +4111,7 @@ private fun xaO2CseCaseExprs(clauses: Any?, acc: Any?): Any? {
 
 // Explicit-stack check returning `t` when `stk` contains any `!ffi`, `extern-c`, indirect, or impure user call that
 // could alter external host state (such as revoking an `ext-bytes` mapping), invalidating pure user-fn CSE.
-private fun xaO2CseScopeHasFfiP(stk: Any?, funs: Any?, ctxinfo: Any?): Any? {
+fun xaO2CseScopeHasFfiP(stk: Any?, funs: Any?, ctxinfo: Any?): Any? {
     if (stk == null) {
         return null
     } else {
@@ -4461,7 +4487,7 @@ private fun xaO2CseTdBumpXs(xs: Any?, vers: Any?): Any? {
 }
 
 // Snapshots `(nm . ver)` pairs for every watched name in `watched` against current `vers`.
-private fun xaO2CseTdSnap(watched: Any?, vers: Any?, acc: Any?): Any? {
+fun xaO2CseTdSnap(watched: Any?, vers: Any?, acc: Any?): Any? {
     if (watched == null) {
         return acc
     } else {
@@ -4508,7 +4534,7 @@ private fun xaO2CseTdAvailHit(k: Any?, expr: Any?, avail: Any?, vers: Any?): Any
 }
 
 // Explicit-stack list driver for top-down versioned CSE and copy-prop substitution.
-private fun xaO2CseTdList(xs: Any?, avail: Any?, cpenv: Any?, vers: Any?, kstk: Any?): Any? {
+fun xaO2CseTdList(xs: Any?, avail: Any?, cpenv: Any?, vers: Any?, kstk: Any?): Any? {
     when {
         xs == null -> {
             return xaO2CseTdCont(null, kstk)
@@ -4801,7 +4827,7 @@ private fun xaO2LetstarHasCpP(rbnds: Any?): Any? {
 }
 
 // Builds forward list of booleans `suffix-has-ffi[k]` (true when any later binding RHS or `curbody` has FFI/impure calls).
-private fun xaO2LetstarSuffixFfi(rbnds: Any?, curFfi: Any?, funs: Any?, ctxinfo: Any?, acc: Any?): Any? {
+fun xaO2LetstarSuffixFfi(rbnds: Any?, curFfi: Any?, funs: Any?, ctxinfo: Any?, acc: Any?): Any? {
     if (rbnds == null) {
         return acc
     } else {

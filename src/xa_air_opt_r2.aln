@@ -1180,13 +1180,13 @@
 ;; Dom-prop fast-sub hook extending AIR-L GVN to `l.mul`, `l.xor`, `l.or`, `l.shr` (commutative canonicalized).
 ;; Leaves `l.shl`/`l.sar`/`l.and` intact for pre-R2 `uiv2`/`r1-bce-win`/`r2-post-dom` pattern matchers; all 7 ops
 ;; (`l.mul`, `l.xor`, `l.shr`, `l.shl`, `l.or`, `l.and`, `l.sar`) are GVN'd post-`uiv2` by `xa-air-opt-r2-gvn-fn`.
-(def xa-air-opt-r2-dp-bw-mul-sub (op args valtbl add-m0)
+(def xa-air-opt-r2-dp-bw-mul-sub (op args valtbl add-m vadd-m)
   (if (not (or (equal op "l.mul") (equal op "l.xor") (equal op "l.or") (equal op "l.shr")))
     nil
     (let ((k (xa-air-r2g-expr-key op args nil)))
       (if (null k)
         nil
-        (let ((hit (get add-m0 k)))
+        (let ((hit (xa-air-opt-dp-ov-get add-m vadd-m k)))
           (if (null hit) (cons 'rec k) (cons 'hit hit)))))))
 
 ;; Intersects two availability maps, retaining `k -> v` only when both maps bind `k` to the exact same SSA name `v`.

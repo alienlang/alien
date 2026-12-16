@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 267 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 265 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -874,29 +874,13 @@ function xaAirPwfEdgeSts(es: unknown, exits: unknown, wsite: unknown, acc: unkno
 }
 
 /** True when every edge state of `sts` maps key `k` to proof `pv`. */
-// local
-function xaAirPwfAllSameP(sts: unknown, k: unknown, pv: unknown): unknown {
+export function xaAirPwfAllSameP(sts: unknown, k: unknown, pv: unknown): unknown {
   if ((sts === null)) {
     return true;
   } else if (al_equal((head(sts).get(k) ?? null), pv)) {
     return xaAirPwfAllSameP(tail(sts), k, pv);
   } else {
     return null;
-  }
-}
-
-/** Keys of `ks` whose proof in `st0` is identical in every other edge state `sts`, added to `acc`. */
-// local
-function xaAirPwfMeetKeys(ks: unknown, st0: unknown, sts: unknown, acc: unknown): unknown {
-  if ((ks === null)) {
-    return acc;
-  } else {
-    const k = head(ks);
-    return xaAirPwfMeetKeys(tail(ks), st0, sts, (
-      al_truthy(xaAirPwfAllSameP(sts, k, (st0.get(k) ?? null)))
-        ? mapPut(acc, k, (st0.get(k) ?? null))
-        : acc
-    ));
   }
 }
 
@@ -994,27 +978,28 @@ function xaAirPwfHdrMode(mode: unknown, hdr: unknown): unknown {
 }
 
 /**
- * Proofs of the parameters `params` (from index `j`) of join `b` added to `st`, creating flags as needed: `(st . fl)`.
- * A parameter without a proof on every edge loses any proof of its name (it is bound anew here).
+ * Proofs of the parameters `params` (from index `j`) of join `b` (RPO rank `rb`) added to `st`, creating flags only
+ * for live parameters (`xa-air-pwf-live-at-p`): `(st . fl)`.
  */
 // local
-function xaAirPwfJoinParams(b: unknown, params: unknown, j: unknown, es: unknown, sts: unknown, st: unknown, fl: unknown, hdr: unknown): unknown {
+function xaAirPwfJoinParams(b: unknown, rb: unknown, params: unknown, j: unknown, es: unknown, sts: unknown, st: unknown, fl: unknown, hdr: unknown, da: unknown): unknown {
   if ((params === null)) {
     return cons(st, fl);
   } else {
     const q = head(params);
+    const qn = xaAirVParamName(q);
     const mode = (
-      al_equal(al_str(xaAirVParamType(q)), "val")
+      (al_equal(al_str(xaAirVParamType(q)), "val") && al_truthy(xaAirPwfLiveAtP(qn, rb, da)))
         ? xaAirPwfHdrMode(xaAirPwfParamMode(es, sts, j, null, true, null), hdr)
         : null
     );
     if ((mode === null)) {
-      return xaAirPwfJoinParams(b, tail(params), al_wrap((j + 1n)), es, sts, xaAirPwfKill(st, xaAirVParamName(q)), fl, hdr);
+      return xaAirPwfJoinParams(b, rb, tail(params), al_wrap((j + 1n)), es, sts, xaAirPwfKill(st, qn), fl, hdr, da);
     } else if (al_eq(head(mode), sym("yes"))) {
-      return xaAirPwfJoinParams(b, tail(params), al_wrap((j + 1n)), es, sts, mapPut(st, xaAirVParamName(q), cons(nth(1n, mode), true)), fl, hdr);
+      return xaAirPwfJoinParams(b, rb, tail(params), al_wrap((j + 1n)), es, sts, mapPut(st, qn, cons(nth(1n, mode), true)), fl, hdr, da);
     } else {
       const nf = xaAirPwfNewFlag(b, j, mode, es, sts, fl);
-      return xaAirPwfJoinParams(b, tail(params), al_wrap((j + 1n)), es, sts, mapPut(st, xaAirVParamName(q), cons(nth(1n, mode), head(nf))), tail(nf), hdr);
+      return xaAirPwfJoinParams(b, rb, tail(params), al_wrap((j + 1n)), es, sts, mapPut(st, qn, cons(nth(1n, mode), head(nf))), tail(nf), hdr, da);
     }
   }
 }
@@ -1062,32 +1047,27 @@ function xaAirPwfJoinVals(b: unknown, ks: unknown, es: unknown, sts: unknown, st
   }
 }
 
-/** Keys of the edge states `sts` missing from `base` (the values whose proofs differ between the edges). */
-// local
-function xaAirPwfCandKeys(sts: unknown, base: unknown, acc: unknown): unknown {
-  if ((sts === null)) {
-    return acc;
-  } else {
-    return xaAirPwfCandKeys(tail(sts), base, xaAirOptLicmOptionalLoop(mapKeys(head(sts)), base, acc));
-  }
-}
-
 /**
- * Entry proofs of the non-barrier join `b` (in-edges `es`) and the flags it creates: `(st . fl)`. A value proven
- * identically on every edge keeps its proof; one proven or flagged on only some edges, and every container
- * parameter with a proof on some edge, gets a flag instead. At a cycle header (`hdr`, the second walk's dominance
- * data) every proof is a flag, since a back edge's state is the first walk's exit state of its source block, and only
- * a value defined in a block that strictly dominates `b` keeps one: a parameter of `b` is bound anew by each edge and
- * a value defined inside the cycle is defined anew on each trip, so their back-edge proofs describe stale values.
+ * Entry proofs of the non-barrier join `b` (RPO rank `rb`, in-edges `es`) and the flags it creates: `(st . fl)`.
+ * Prunes SSA names dead after `rb` (`da`, `xa-air-pwf-dead-after`) so chained FBIP diamonds stay O(N) instead of O(N^2).
  */
 // local
-function xaAirPwfJoin(b: unknown, params: unknown, es: unknown, exits: unknown, wsite: unknown, fl: unknown, hdr: unknown): unknown {
+function xaAirPwfJoin(b: unknown, rb: unknown, params: unknown, es: unknown, exits: unknown, wsite: unknown, fl: unknown, hdr: unknown, da: unknown): unknown {
   const sts = xaAirPwfEdgeSts(es, exits, wsite, null);
   const st0 = head(sts);
-  const base = (al_truthy(hdr) ? new Map() : xaAirPwfMeetKeys(mapKeys(st0), st0, tail(sts), new Map()));
-  const ks = mapKeys(xaAirPwfCandKeys(sts, base, new Map()));
-  const vr = xaAirPwfJoinVals(b, (al_truthy(hdr) ? xaAirPwfOuterKeys(ks, b, hdr, null) : ks), es, sts, base, fl, hdr);
-  return xaAirPwfJoinParams(b, params, 0n, es, sts, head(vr), tail(vr), hdr);
+  if (((!al_truthy(hdr)) && (tail(sts) === null))) {
+    return xaAirPwfJoinParams(b, rb, params, 0n, es, sts, xaAirPwfPruneSt(st0, rb, da), fl, hdr, da);
+  } else {
+    const base = (al_truthy(hdr) ? new Map() : xaAirPwfMeetLive(st0, tail(sts), rb, da));
+    const cm = xaAirPwfCandLive(sts, base, rb, da, new Map());
+    const ks = ((al_len(cm) === 0n) ? null : mapKeys(cm));
+    const vr = (
+      (ks === null)
+        ? cons(base, fl)
+        : xaAirPwfJoinVals(b, (al_truthy(hdr) ? xaAirPwfOuterKeys(ks, b, hdr, null) : ks), es, sts, base, fl, hdr)
+    );
+    return xaAirPwfJoinParams(b, rb, params, 0n, es, sts, head(vr), tail(vr), hdr, da);
+  }
 }
 
 /**
@@ -1369,24 +1349,25 @@ function xaAirPwfEveryHdrs(rpo: unknown, blocks: unknown, preds: unknown, rn: un
  * a seeded state).
  */
 // local
-function xaAirPwfWalk(rpo: unknown, blocks: unknown, preds: unknown, irr: unknown, rn: unknown, wsite: unknown, exits: unknown, fl: unknown, pass2: unknown, hdrs: unknown, ev: unknown, roFns: unknown): unknown {
+function xaAirPwfWalk(rpo: unknown, blocks: unknown, preds: unknown, irr: unknown, rn: unknown, wsite: unknown, exits: unknown, fl: unknown, pass2: unknown, hdrs: unknown, ev: unknown, roFns: unknown, da: unknown): unknown {
   if ((rpo === null)) {
     return [exits, fl, hdrs];
   } else {
     const b = head(rpo);
     const blk = al_vec_ref(blocks, b);
     const es = (preds.get(b) ?? null);
+    const rb = xaAirOptRnGet(rn, b);
     const hard = xaAirPwfBarrierP(b, blk, es, irr, rn);
-    const cyc = ((!al_truthy(hard)) ? xaAirPwfRetreatP(es, xaAirOptRnGet(rn, b), rn) : null);
+    const cyc = ((!al_truthy(hard)) ? xaAirPwfRetreatP(es, rb, rn) : null);
     const carry = (al_truthy(cyc) ? xaAirPwfCarryOkP(blk, b, es, blocks, ev) : null);
     const jr = (
       (al_truthy(hard) || (al_truthy(cyc) && (!(al_truthy(pass2) && al_truthy(carry)))))
         ? cons(new Map(), fl)
-        : xaAirPwfJoin(b, xaAirBlkParams(blk), es, exits, wsite, fl, (al_truthy(cyc) ? pass2 : null))
+        : xaAirPwfJoin(b, rb, xaAirBlkParams(blk), es, exits, wsite, fl, (al_truthy(cyc) ? pass2 : null), da)
     );
     const insts = xaAirBlkInsts(blk);
     const st = xaAirPwfXfer(insts, 0n, xaAirVNinsts(insts), head(jr), roFns);
-    return xaAirPwfWalk(tail(rpo), blocks, preds, irr, rn, wsite, mapPut(exits, b, st), tail(jr), pass2, (al_truthy(carry) ? mapPut(hdrs, b, true) : hdrs), ev, roFns);
+    return xaAirPwfWalk(tail(rpo), blocks, preds, irr, rn, wsite, mapPut(exits, b, st), tail(jr), pass2, (al_truthy(carry) ? mapPut(hdrs, b, true) : hdrs), ev, roFns, da);
   }
 }
 
@@ -1730,19 +1711,20 @@ export function xaAirPwfAssemble(bv: unknown, i: unknown, nb: unknown, hmap: unk
  */
 // local
 function xaAirPwfWalks(rr: unknown, blocks: unknown, preds: unknown, irr: unknown, wsite: unknown, fl0: unknown, sites: unknown, roFns: unknown): unknown {
+  const da = xaAirPwfDeadAfter(head(rr), preds, tail(rr), sites);
   const ev = xaAirPwfEveryHdrs(head(rr), blocks, preds, tail(rr), xaAirSroaDefsDsts(sites, new Map()), xaAirPwfSuccMap(mapKeys(preds), preds, new Map()), new Map());
-  const w1 = xaAirPwfWalk(head(rr), blocks, preds, irr, tail(rr), wsite, new Map(), fl0, null, new Map(), ev, roFns);
+  const w1 = xaAirPwfWalk(head(rr), blocks, preds, irr, tail(rr), wsite, new Map(), fl0, null, new Map(), ev, roFns, da);
   if ((al_len(nth(2n, w1)) === 0n)) {
     return w1;
   } else {
     const dom = xaAirPwfDomInfo(rr, blocks, al_len(blocks), preds);
     const fl1 = nth(1n, w1);
-    const w2 = xaAirPwfWalk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0n, w1), [nth(0n, fl1), null, nth(2n, fl1), nth(3n, fl1), nth(4n, fl1)], dom, new Map(), ev, roFns);
+    const w2 = xaAirPwfWalk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0n, w1), [nth(0n, fl1), null, nth(2n, fl1), nth(3n, fl1), nth(4n, fl1)], dom, new Map(), ev, roFns, da);
     const fl2 = nth(1n, w2);
     if ((nth(1n, fl2) === null)) {
       return w2;
     } else {
-      return xaAirPwfWalk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0n, w2), [nth(0n, fl2), null, nth(2n, fl2), nth(3n, fl2), nth(4n, fl2)], dom, new Map(), ev, roFns);
+      return xaAirPwfWalk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0n, w2), [nth(0n, fl2), null, nth(2n, fl2), nth(3n, fl2), nth(4n, fl2)], dom, new Map(), ev, roFns, da);
     }
   }
 }

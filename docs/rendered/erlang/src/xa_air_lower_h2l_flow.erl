@@ -2151,17 +2151,12 @@ xa_air_h2l_fp_ev_bad(Us, Mat, R1, Blocks, Nb, Blkidx, Bpm, Er, Subst, Cands, Pde
         xa_air_h2l_fp_rdeps(Es, Bpm, Er, Cands, Ncap, Mat, #{}),
         #{}
     ),
-    Al = xa_air_h2l_fp_al_fix(
-        Es,
-        Bpm,
-        Er,
-        Cands,
-        Ncap,
-        al_car(Cb),
-        Blkidx,
-        al_nth(2, xa_air_opt_blks_pri(Blocks, Blkidx)),
-        #{}
-    ),
+    Id0 = al_nth(2, xa_air_opt_blks_pri(Blocks, Blkidx)),
+    Dom = case ((Nb > 4) andalso is_map(Id0)) of
+        true -> xa_air_v_dom_euler(Id0, Nb);
+        false -> Id0
+    end,
+    Al = xa_air_h2l_fp_al_fix(Es, Bpm, Er, Cands, Ncap, al_car(Cb), Blkidx, Dom, #{}),
     xa_air_h2l_fp_mat_bad(
         Us,
         Mat,

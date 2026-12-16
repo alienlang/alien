@@ -374,18 +374,24 @@ xa_air_opt_licm_be_succs(Ss, B, Idom, Hm) ->
         end
     end.
 
-%% Collects the header -> latches map over all reachable blocks in RPO.
+%% Collects the header -> latches map over all reachable blocks in RPO (precomputing O(1) Euler dominance once when `nb > 4`).
 xa_air_opt_licm_backedges(Rpo, Blocks, Blkidx, Idom, Hm) ->
     case (Rpo =:= nil orelse Rpo =:= []) of
         true -> Hm;
         false ->
+            Dom = case (is_map(Idom) andalso
+                (is_tuple(Blocks) andalso element(1, Blocks) =:= al_vec) andalso
+                (al_len(Blocks) > 4)) of
+                true -> xa_air_v_dom_euler(Idom, al_len(Blocks));
+                false -> Idom
+            end,
             B = al_car(Rpo),
             xa_air_opt_licm_backedges(
                 al_cdr(Rpo),
                 Blocks,
                 Blkidx,
-                Idom,
-                xa_air_opt_licm_be_succs(xa_air_opt_blk_succs_opt(al_at(Blocks, B), Blkidx, nil), B, Idom, Hm)
+                Dom,
+                xa_air_opt_licm_be_succs(xa_air_opt_blk_succs_opt(al_at(Blocks, B), Blkidx, nil), B, Dom, Hm)
             )
     end.
 

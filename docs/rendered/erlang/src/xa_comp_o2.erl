@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 178 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_euv_sym_in_list_p/2, xa_euv_bnds_has_p/2, xa_euv_loop/2, xa_exprs_use_var_p/2, xa_o2_ord_push_letstar/3, xa_o2_collect_rhss/2, xa_o2_inline_banned_head_p/1, xa_o2_inline_ast_loop/6, xa_o2_inline_shadow_idx/3, xa_o2_inline_ast_shadow/8, xa_o2_cc_inc/2, xa_o2_cc_get/2, xa_o2_cc_scan/4, xa_o2_cc_defuns/3, xa_o2_is_var_p/2, xa_o2_slice_call_p/1, xa_o2_simple_imm_p/5, xa_o2_imm_name/1, xa_o2_any_shad_p/4, xa_o2_sc_add_one/2, xa_o2_sc_add_list/2, xa_o2_sc_all_syms_p/1, xa_o2_sc_let_bnds_ok_p/1, xa_o2_sc_seq_comb/2, xa_o2_sc_br_comb/2, xa_o2_sc_seq/11, xa_o2_sc_cond/8, xa_o2_sc_case_cls/10, xa_o2_sc_letstar/10, xa_o2_sc_consumer_p/5, xa_o2_sc_consumer/9, xa_o2_sc_eval/8, xa_o2_sc_form/9, xa_o2_sc_cont/6, xa_o2_srw_list/7, xa_o2_srw_clauses/7, xa_o2_srw_letstar/8, xa_o2_srw_eval/7, xa_o2_srw_consumer/8, xa_o2_srw_form/9, xa_o2_srw_cont/6, xa_o2_is_false_lit_p/1, xa_o2_pure_atom_p/1, xa_o2_pure_atom_lex_p/2, xa_o2_all_pure_lex_p/2, xa_o2_fixnum_lit_p/1, xa_o2_not_call_arg/2, xa_o2_is_true_lit_p/2, xa_o2_simplify_if/4, xa_o2_simplify_fx2/5, xa_o2_simplify_sra/5, xa_o2_const_atom_p/1, xa_o2_shadowed_p/2, xa_o2_bshad_put/2, xa_o2_bshad_names/2, xa_o2_bshad_bnds/2, xa_o2_bshad_fns/2, xa_o2_bshad_loop/2, xa_o2_slice_call_sh/3, xa_o2_simplify_slice_call/5, xa_o2_eq_sym_q/1, xa_o2_const_eq_key/2, xa_o2_simplify_eq/4, xa_o2_simplify_and_loop/3, xa_o2_simplify_and/2, xa_o2_simplify_or_loop/3, xa_o2_simplify_or/2, xa_o2_case_datum_key/1, xa_o2_case_datums_match/2, xa_o2_case_find_loop/2, xa_o2_simplify_case/4, xa_o2_simplify_call/3, xa_o2_simplify_call_core/3, xa_o2_simplify_mvlet/3, xa_o2_let_other_binds_p/4, xa_o2_trapfree_op_p/2, xa_o2_trapfree_pure_p/2, xa_o2_funs_pure_raw_p/5, xa_o2_tf_typ_match_p/4, xa_o2_raw_i64_struct_p/2, xa_o2_raw_i64_ctor_body_p/3, xa_o2_sfenv_init_params/5, xa_o2_sfenv_shadow/2, xa_o2_sf_len_op_p/1, xa_o2_sf_fx_op_p/2, xa_o2_sf_small_int_bi_p/2, xa_o2_sf_cond_exprs/5, xa_o2_sf_eval/6, xa_o2_sf_cont/3, xa_o2_strict_fixnum_p/7, xa_o2_tf_args_match_p/8, xa_o2_tf_fx_op_p/2, xa_o2_tf_len_typ_p/2, xa_o2_tf_safe_bi_p/9, xa_o2_tf_all_fixnum_p/7, xa_o2_tf_cond_kw_p/4, xa_o2_tf_push_xs/5, xa_o2_tf_push_cond/7, xa_o2_tf_push_case/5, xa_o2_tf_bind_let/13, xa_o2_tf_push_letstar/10, xa_o2_tf_loop/8, xa_o2_tf_pure_in_p/6, xa_o2_cse_raw_struct_p/2, xa_o2_cse_boxed_struct_or_adt_p/2, xa_o2_ctx_hasraw_p/1, xa_o2_cse_bi1_p/1, xa_o2_cse_bi2_p/5, xa_o2_cse_op_ok_p/7, xa_o2_cse_args_info/7, xa_o2_cse_other_binds_p/4, xa_o2_cse_any_shad_p/2, xa_o2_cse_push_letstar/5, xa_o2_cse_occurs_loop/3, xa_o2_cse_rw_list/6, xa_o2_cse_rw_clauses/6, xa_o2_cse_rw_letstar/7, xa_o2_cse_rw_eval/6, xa_o2_cse_rw_form/8, xa_o2_cse_rw_cont/5, xa_o2_try_cse_in/11, xa_o2_cse_flat_key/1, xa_o2_fv_add/2, xa_o2_cex_scan/4, xa_o2_letstar_td_cse/6, xa_o2_copy_prop_rhs_p/6, xa_o2_special_head_p/1, xa_o2_copy_prop_sym_name/1, xa_o2_fn_uniq_names/4, xa_o2_uniq_param_names/3, xa_uq_wrap_p/1, xa_o2_uniq_bnds_add/2, xa_o2_uniq_binders_loop/2, xa_o2_uniq_sym_p/2, xa_o2_var_not_bound_loop/2, xa_o2_var_not_bound_in_p/2, xa_o2_subst_list/5, xa_o2_subst_clauses/5, xa_o2_subst_letstar/6, xa_o2_subst_eval/5, xa_o2_noncall_head_p/1, xa_o2_subst_form/7, xa_o2_subst_cont/4, xa_o2_subst_exprs/3, xa_o2_bnd_names_has_p/2, xa_o2_try_copy_prop_let/9, xa_o2_try_copy_prop_letstar/7, xa_o2_all_trapfree_pure_rhss_p/2, xa_o2_try_sink_slice/7, xa_tr_bimpl_chead/1, xa_tr_impl_any_meta/2, xa_typ_scalar_pred_fact/2, xa_typ_pred_refine_fact/2, xa_gtyp_narrow_pred_num/4, xa_gtyp_narrow_canon/2, xa_gtyp_f64p_kind/2]).
+-export([xa_euv_sym_in_list_p/2, xa_euv_bnds_has_p/2, xa_euv_loop/2, xa_exprs_use_var_p/2, xa_o2_ord_push_letstar/3, xa_o2_collect_rhss/2, xa_o2_inline_banned_head_p/1, xa_o2_inline_ast_loop/6, xa_o2_inline_shadow_idx/3, xa_o2_inline_ast_shadow/8, xa_o2_cc_inc/2, xa_o2_cc_get/2, xa_o2_cc_scan/4, xa_o2_cc_defuns/3, xa_o2_is_var_p/2, xa_o2_slice_call_p/1, xa_o2_simple_imm_p/5, xa_o2_imm_name/1, xa_o2_any_shad_p/4, xa_o2_sc_add_one/2, xa_o2_sc_add_list/2, xa_o2_sc_all_syms_p/1, xa_o2_sc_let_bnds_ok_p/1, xa_o2_sc_seq_comb/2, xa_o2_sc_br_comb/2, xa_o2_sc_seq/11, xa_o2_sc_cond/8, xa_o2_sc_case_cls/10, xa_o2_sc_letstar/10, xa_o2_sc_consumer_p/5, xa_o2_sc_consumer/9, xa_o2_sc_eval/8, xa_o2_sc_form/9, xa_o2_sc_cont/6, xa_o2_srw_list/7, xa_o2_srw_clauses/7, xa_o2_srw_letstar/8, xa_o2_srw_eval/7, xa_o2_srw_consumer/8, xa_o2_srw_form/9, xa_o2_srw_cont/6, xa_o2_is_false_lit_p/1, xa_o2_pure_atom_p/1, xa_o2_pure_atom_lex_p/2, xa_o2_all_pure_lex_p/2, xa_o2_fixnum_lit_p/1, xa_o2_not_call_arg/2, xa_o2_is_true_lit_p/2, xa_o2_simplify_if/4, xa_o2_simplify_fx2/5, xa_o2_simplify_sra/5, xa_o2_const_atom_p/1, xa_o2_shadowed_p/2, xa_o2_bshad_put/2, xa_o2_bshad_names/2, xa_o2_bshad_bnds/2, xa_o2_bshad_fns/2, xa_o2_bshad_loop/2, xa_o2_slice_call_sh/3, xa_o2_simplify_slice_call/5, xa_o2_eq_sym_q/1, xa_o2_const_eq_key/2, xa_o2_simplify_eq/4, xa_o2_simplify_and_loop/3, xa_o2_simplify_and/2, xa_o2_simplify_or_loop/3, xa_o2_simplify_or/2, xa_o2_case_datum_key/1, xa_o2_case_datums_match/2, xa_o2_case_find_loop/2, xa_o2_simplify_case/4, xa_o2_simplify_call/3, xa_o2_simplify_call_core/3, xa_o2_simplify_mvlet/3, xa_o2_let_other_binds_p/4, xa_o2_trapfree_op_p/2, xa_o2_trapfree_pure_p/2, xa_o2_funs_pure_raw_p/5, xa_o2_tf_typ_match_p/4, xa_o2_raw_i64_struct_p/2, xa_o2_raw_i64_ctor_body_p/3, xa_o2_sfenv_init_params/5, xa_o2_sfenv_shadow/2, xa_o2_sf_len_op_p/1, xa_o2_sf_fx_op_p/2, xa_o2_sf_small_int_bi_p/2, xa_o2_sf_cond_exprs/5, xa_o2_sf_eval/6, xa_o2_sf_cont/3, xa_o2_strict_fixnum_p/7, xa_o2_tf_args_match_p/8, xa_o2_tf_fx_op_p/2, xa_o2_tf_len_typ_p/2, xa_o2_tf_safe_bi_p/9, xa_o2_tf_all_fixnum_p/7, xa_o2_tf_cond_kw_p/4, xa_o2_tf_push_xs/5, xa_o2_tf_push_cond/7, xa_o2_tf_push_case/5, xa_o2_tf_bind_let/13, xa_o2_tf_push_letstar/10, xa_o2_tf_loop/8, xa_o2_tf_pure_in_p/6, xa_o2_cse_raw_struct_p/2, xa_o2_cse_boxed_struct_or_adt_p/2, xa_o2_ctx_hasraw_p/1, xa_o2_cse_bi1_p/1, xa_o2_cse_bi2_p/5, xa_o2_cse_op_ok_p/7, xa_o2_cse_args_info/7, xa_o2_cse_other_binds_p/4, xa_o2_cse_any_shad_p/2, xa_o2_cse_push_letstar/5, xa_o2_cse_occurs_loop/3, xa_o2_cse_rw_list/6, xa_o2_cse_rw_clauses/6, xa_o2_cse_rw_letstar/7, xa_o2_cse_rw_eval/6, xa_o2_cse_rw_form/8, xa_o2_cse_rw_cont/5, xa_o2_cse_scope_has_ffi_p/3, xa_o2_try_cse_in/11, xa_o2_cse_flat_key/1, xa_o2_fv_add/2, xa_o2_cex_scan/4, xa_o2_cse_td_snap/3, xa_o2_cse_td_list/5, xa_o2_letstar_suffix_ffi/5, xa_o2_letstar_td_cse/6, xa_o2_copy_prop_rhs_p/6, xa_o2_special_head_p/1, xa_o2_copy_prop_sym_name/1, xa_o2_fn_uniq_names/4, xa_o2_uniq_param_names/3, xa_uq_wrap_p/1, xa_o2_uniq_bnds_add/2, xa_o2_uniq_binders_loop/2, xa_o2_uniq_sym_p/2, xa_o2_var_not_bound_loop/2, xa_o2_var_not_bound_in_p/2, xa_o2_subst_list/5, xa_o2_subst_clauses/5, xa_o2_subst_letstar/6, xa_o2_subst_eval/5, xa_o2_noncall_head_p/1, xa_o2_subst_form/7, xa_o2_subst_cont/4, xa_o2_subst_exprs/3, xa_o2_bnd_names_has_p/2, xa_o2_try_copy_prop_let/9, xa_o2_try_copy_prop_letstar/7, xa_o2_all_trapfree_pure_rhss_p/2, xa_o2_try_sink_slice/7, xa_tr_bimpl_chead/1, xa_tr_impl_any_meta/2, xa_typ_scalar_pred_fact/2, xa_typ_pred_refine_fact/2, xa_gtyp_narrow_pred_num/4, xa_gtyp_narrow_canon/2, xa_gtyp_f64p_kind/2]).
 
 %% Checks whether a variable name appears in a binder symbol list (`mv-let`/`lambda`) so shadowing stops search.
 xa_euv_sym_in_list_p(Syms, Vname) ->
@@ -2495,12 +2495,13 @@ xa_o2_sf_eval(Expr, Sfenv, Lex, Tenv, Kstk, Sfctx) ->
                                                                 B0 = al_car(Bnds),
                                                                 V0 = al_str(xa_mac_bnd_var(B0)),
                                                                 Rhs0 = al_nth(1, B0),
+                                                                Bcnt = xa_o2_let_bnd_counts(Bnds, #{}),
                                                                 xa_o2_sf_eval(
                                                                     Rhs0,
                                                                     Sfenv,
                                                                     Lex,
                                                                     Tenv,
-                                                                    al_cons([1, V0, Rhs0, al_cdr(Bnds), Bnds, Lastb, Sfenv, Lex, Tenv, Sfenv, Lex, Tenv], Kstk),
+                                                                    al_cons([1, V0, Rhs0, al_cdr(Bnds), Bcnt, Lastb, Sfenv, Lex, Tenv, Sfenv, Lex, Tenv], Kstk),
                                                                     Sfctx
                                                                 )
                                                         end
@@ -2648,7 +2649,12 @@ xa_o2_sf_cont(Val, Kstk, Sfctx) ->
                             Osf = al_nth(6, Fr),
                             Olex = al_nth(7, Fr),
                             Otenv = al_nth(8, Fr),
-                            Dupp = (xa_o2_bce_count_bnd(Allb, Vn, 0) > 1),
+                            Dupp = case is_map(Allb) of
+                                true ->
+                                    C = maps:get(Vn, Allb, nil),
+                                    ((not (C =:= nil orelse C =:= [])) andalso (C > 1));
+                                false -> (xa_o2_bce_count_bnd(Allb, Vn, 0) > 1)
+                            end,
                             Ismut = (not al_null(xa_sb_has_p(Vn, Mset))),
                             Nsf = xa_avl_put(
                                 Vn,
@@ -2905,7 +2911,12 @@ xa_o2_tf_bind_let(Bnds, Allb, Olex, Otenv, Osf, Nlex, Ntenv, Nsf, Tstate, Mset, 
                     Vn = al_str(xa_mac_bnd_var(B0)),
                     Rhs = al_nth(1, B0),
                     Ismut = (not al_null(xa_sb_has_p(Vn, Mset))),
-                    Isdup = (xa_o2_bce_count_bnd(Allb, Vn, 0) > 1),
+                    Isdup = case is_map(Allb) of
+                        true ->
+                            C = maps:get(Vn, Allb, nil),
+                            ((not (C =:= nil orelse C =:= [])) andalso (C > 1));
+                        false -> (xa_o2_bce_count_bnd(Allb, Vn, 0) > 1)
+                    end,
                     Vt = case al_truthy(Ismut) of
                         true -> 0;
                         false -> xa_typ_infer_val(Rhs, Otenv, Tstate)
@@ -3070,7 +3081,7 @@ xa_o2_tf_loop(Stk, Totalset, Tstate, Funs, Ftypes, Stypes, Globs, Mset) ->
                                                     false ->
                                                         Lr = xa_o2_tf_bind_let(
                                                             al_car(Args),
-                                                            al_car(Args),
+                                                            xa_o2_let_bnd_counts(al_car(Args), #{}),
                                                             Lex,
                                                             Tenv,
                                                             Sfenv,
@@ -3921,7 +3932,6 @@ xa_o2_cse_case_exprs(Clauses, Acc) ->
 
 %% Explicit-stack check returning `t` when `stk` contains any `!ffi`, `extern-c`, indirect, or impure user call that
 %% could alter external host state (such as revoking an `ext-bytes` mapping), invalidating pure user-fn CSE.
-% local
 xa_o2_cse_scope_has_ffi_p(Stk, Funs, Ctxinfo) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
@@ -4330,7 +4340,6 @@ xa_o2_cse_td_bump_xs(Xs, Vers) ->
     end.
 
 %% Snapshots `(nm . ver)` pairs for every watched name in `watched` against current `vers`.
-% local
 xa_o2_cse_td_snap(Watched, Vers, Acc) ->
     case (Watched =:= nil orelse Watched =:= []) of
         true -> Acc;
@@ -4382,7 +4391,6 @@ xa_o2_cse_td_avail_hit(K, Expr, Avail, Vers) ->
     end.
 
 %% Explicit-stack list driver for top-down versioned CSE and copy-prop substitution.
-% local
 xa_o2_cse_td_list(Xs, Avail, Cpenv, Vers, Kstk) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> xa_o2_cse_td_cont(nil, Kstk);
@@ -4674,7 +4682,6 @@ xa_o2_letstar_has_cp_p(Rbnds) ->
     end.
 
 %% Builds forward list of booleans `suffix-has-ffi[k]` (true when any later binding RHS or `curbody` has FFI/impure calls).
-% local
 xa_o2_letstar_suffix_ffi(Rbnds, CurFfi, Funs, Ctxinfo, Acc) ->
     case (Rbnds =:= nil orelse Rbnds =:= []) of
         true -> Acc;

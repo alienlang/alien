@@ -349,6 +349,11 @@ template <typename T> inline bool al_is_int(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_int(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_map(const T& x) {
+  if constexpr (requires { typename std::decay_t<T>::mapped_type; }) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_map(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline int64_t al_int(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
@@ -1438,23 +1443,31 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Extends `cvenv` across parallel `let` bindings with sound `(vec ...)` element types for unmutated, non-duplicate bindings.
-[[nodiscard]] AlVal xa_o2_rw_bind_let_cvenv(auto rbnds, auto allb, auto oshad, auto otenv, auto ocv, auto mset, auto ctxinfo, auto acc) {
+/// `bcnt` is either a precomputed O(1) binding-count map (`xa-o2-let-bnd-counts`) or the raw `allb` list.
+[[nodiscard]] AlVal xa_o2_rw_bind_let_cvenv(auto rbnds, auto bcnt, auto oshad, auto otenv, auto ocv, auto mset, auto ctxinfo, auto acc) {
   if (al_is_null(rbnds)) {
     return acc;
   } else {
     const auto b = al_head(rbnds);
     const auto bnm = al_str(xa_mac_bnd_var(b));
-    const auto cv = [&]() -> AlVal {
-      if ((!(al_is_null(xa_sb_has_p(bnm, mset)))) ||
-        (xa_o2_bce_count_bnd(allb, bnm, int64_t{0}) > int64_t{1})) {
-        return nullptr;
+    const auto dup = [&]() -> AlVal {
+      if (al_is_map(bcnt)) {
+        return ([&]() -> AlVal {
+          const auto c = al_get(bcnt, bnm);
+          if (al_is_null(c)) {
+            return int64_t{0};
+          } else {
+            return c;
+          }
+        }() > int64_t{1});
       } else {
-        return xa_o2_rw_vec_elem_types(al_nth(int64_t{1}, b), oshad, otenv, mset, ctxinfo);
+        return (xa_o2_bce_count_bnd(bcnt, bnm, int64_t{0}) > int64_t{1});
       }
     }();
+    const auto cv = al_if(((!(al_is_null(xa_sb_has_p(bnm, mset)))) || al_truthy(dup)), [&]() { return nullptr; }, [&]() { return xa_o2_rw_vec_elem_types(al_nth(int64_t{1}, b), oshad, otenv, mset, ctxinfo); });
     return xa_o2_rw_bind_let_cvenv(
       al_tail(rbnds),
-      allb,
+      bcnt,
       oshad,
       otenv,
       ocv,
@@ -1478,23 +1491,31 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Extends `sfenv` across parallel `let` bindings with strict-fixnum proofs for unmutated, non-duplicate bindings.
-[[nodiscard]] AlVal xa_o2_rw_bind_let_sfenv(auto rbnds, auto allb, auto oshad, auto otenv, auto osf, auto mset, auto ctxinfo, auto acc) {
+/// `bcnt` is either a precomputed O(1) binding-count map (`xa-o2-let-bnd-counts`) or the raw `allb` list.
+[[nodiscard]] AlVal xa_o2_rw_bind_let_sfenv(auto rbnds, auto bcnt, auto oshad, auto otenv, auto osf, auto mset, auto ctxinfo, auto acc) {
   if (al_is_null(rbnds)) {
     return acc;
   } else {
     const auto b = al_head(rbnds);
     const auto bnm = al_str(xa_mac_bnd_var(b));
-    const auto ok = [&]() -> AlVal {
-      if ((!(al_is_null(xa_sb_has_p(bnm, mset)))) ||
-        (xa_o2_bce_count_bnd(allb, bnm, int64_t{0}) > int64_t{1})) {
-        return nullptr;
+    const auto dup = [&]() -> AlVal {
+      if (al_is_map(bcnt)) {
+        return ([&]() -> AlVal {
+          const auto c = al_get(bcnt, bnm);
+          if (al_is_null(c)) {
+            return int64_t{0};
+          } else {
+            return c;
+          }
+        }() > int64_t{1});
       } else {
-        return xa_o2_rw_strict_fixnum_p(al_nth(int64_t{1}, b), osf, oshad, otenv, mset, ctxinfo);
+        return (xa_o2_bce_count_bnd(bcnt, bnm, int64_t{0}) > int64_t{1});
       }
     }();
+    const auto ok = al_if(((!(al_is_null(xa_sb_has_p(bnm, mset)))) || al_truthy(dup)), [&]() { return nullptr; }, [&]() { return xa_o2_rw_strict_fixnum_p(al_nth(int64_t{1}, b), osf, oshad, otenv, mset, ctxinfo); });
     return xa_o2_rw_bind_let_sfenv(
       al_tail(rbnds),
-      allb,
+      bcnt,
       oshad,
       otenv,
       osf,
@@ -2035,20 +2056,28 @@ inline std::string al_string_downcase(std::string s) {
     }
   } else {
     const auto bshad = xa_sym_set_add_list(xa_cap_let_names(bnds, nullptr), shad);
-    return xa_o2_simplify_let_loop(
-      bnds,
-      bnds,
-      int64_t{0},
-      body,
-      mset,
-      globs,
-      shad,
-      bshad,
-      otenv,
-      osf,
-      ctxinfo,
-      nullptr
-    );
+    if (al_is_pair(bnds) &&
+      al_is_pair(al_tail(bnds)) &&
+      al_is_pair(al_tail(al_tail(bnds))) &&
+      al_is_pair(al_tail(al_tail(al_tail(bnds)))) &&
+      al_is_pair(al_tail(al_tail(al_tail(al_tail(bnds)))))) {
+      return xa_o2_simplify_let_fast(bnds, body, mset, globs, shad, bshad, otenv, osf, ctxinfo);
+    } else {
+      return xa_o2_simplify_let_loop(
+        bnds,
+        bnds,
+        int64_t{0},
+        body,
+        mset,
+        globs,
+        shad,
+        bshad,
+        otenv,
+        osf,
+        ctxinfo,
+        nullptr
+      );
+    }
   }
 }
 
@@ -2416,10 +2445,11 @@ inline std::string al_string_downcase(std::string s) {
           }();
           if (al_is_null(btodo)) {
             const auto rbnds = al_if(al_truthy(isstar), [&]() { return nullptr; }, [&]() { return al_reverse(ndone); });
+            const auto bcnt = al_if(al_truthy(isstar), [&]() { return nullptr; }, [&]() { return xa_o2_let_bnd_counts(rbnds, AlMap{}); });
             const auto fshad = al_if(al_truthy(isstar), [&]() { return nshad; }, [&]() { return xa_sym_set_add_list(xa_cap_let_names(rbnds, nullptr), cshad); });
             const auto ftenv = al_if(al_truthy(isstar), [&]() { return ntenv; }, [&]() { return xa_o2_rw_bind_let_tenv(rbnds, otenv, mset, ctxinfo, otenv); });
-            const auto fsf = al_if(al_truthy(isstar), [&]() { return nsf; }, [&]() { return xa_o2_rw_bind_let_sfenv(rbnds, rbnds, oshad, otenv, osf, mset, ctxinfo, osf); });
-            const auto fcv = al_if(al_truthy(isstar), [&]() { return ncv; }, [&]() { return xa_o2_rw_bind_let_cvenv(rbnds, rbnds, oshad, otenv, ocv, mset, ctxinfo, ocv); });
+            const auto fsf = al_if(al_truthy(isstar), [&]() { return nsf; }, [&]() { return xa_o2_rw_bind_let_sfenv(rbnds, bcnt, oshad, otenv, osf, mset, ctxinfo, osf); });
+            const auto fcv = al_if(al_truthy(isstar), [&]() { return ncv; }, [&]() { return xa_o2_rw_bind_let_cvenv(rbnds, bcnt, oshad, otenv, ocv, mset, ctxinfo, ocv); });
             return xa_o2_rw_list(
               body,
               fshad,

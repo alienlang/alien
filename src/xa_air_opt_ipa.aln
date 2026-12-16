@@ -2151,8 +2151,8 @@
 (def xa-air-opt-dp-cmp-shl3 (op a0 a1 attrs ptr-m blocks)
   (cdr (xa-air-opt-dp-cmp-shl3-lazy op a0 a1 attrs ptr-m blocks 'unset)))
 
-;; Tracks `hdr:`, `sub:`, `shl3:` keys in dom-prop `ptr-m` and `val`-typed length-load `[0, 2^60-1]` intervals in `srng`.
-(def xa-air-opt-dp-track-i64 (d0 op args valtbl ptr-m srng)
+;; Tracks volatile `hdr:`/`sub:` keys in `vptr-m`, invariant `shl3:` in `ptr-m`, and length-load `[0, 2^60-1]` intervals in `srng`.
+(def xa-air-opt-dp-track-i64 (d0 op args valtbl ptr-m vptr-m srng)
   (cond
     ((and (equal op "l.load") (pairp args) (pairp (cdr args)) (pairp (cddr args))
           (eq (xa-air-v-op-tag (car args)) 'imm-type) (equal (str (xa-air-v-op-arg1 (car args))) "i64")
@@ -2162,33 +2162,33 @@
             (off (xa-air-v-op-arg1 (nth 2 args))))
        (cond
          ((not (xa-air-v-type-is-p (xa-air-v-val-type v valtbl) "val")) nil)
-         ((equal off -5) (cons (put ptr-m (cat "hdr:" d0) rv) srng))
+         ((equal off -5) (list ptr-m (xa-air-opt-dp-vol-put vptr-m (cat "hdr:" d0) rv) srng))
          ((and (equal off 3)
                (or (and (fx> (map-len ptr-m) 0) (or (has ptr-m (cat "s104:" v)) (has ptr-m (cat "s104:" rv))))
                    (xa-air-opt-l-sr-len-load-fit61-p args valtbl)))
-          (cons ptr-m (put srng d0 (cons 0 1152921504606846975))))
+          (list ptr-m vptr-m (put srng d0 (cons 0 1152921504606846975))))
          ((and (equal off 6) (xa-air-opt-l-sr-len-load-fit61-p args valtbl))
-          (cons ptr-m (put srng d0 (cons 0 1152921504606846975))))
+          (list ptr-m vptr-m (put srng d0 (cons 0 1152921504606846975))))
          (t nil))))
-    ((and (equal op "l.and") (fx> (map-len ptr-m) 0) (pairp args) (pairp (cdr args)))
+    ((and (equal op "l.and") (not (null vptr-m)) (pairp args) (pairp (cdr args)))
      (let* ((a (car args)) (b (cadr args))
             (ta (xa-air-v-op-tag a)) (tb (xa-air-v-op-tag b))
             (hn (cond
                   ((and (eq ta 'var) (eq tb 'imm-i) (equal (xa-air-v-op-arg1 b) 248)) (xa-air-v-op-arg1 a))
                   ((and (eq tb 'var) (eq ta 'imm-i) (equal (xa-air-v-op-arg1 a) 248)) (xa-air-v-op-arg1 b))
                   (t nil)))
-            (v (if (null hn) nil (get ptr-m (cat "hdr:" hn)))))
-       (if (null v) nil (cons (put ptr-m (cat "sub:" d0) v) srng))))
+            (v (if (null hn) nil (get vptr-m (cat "hdr:" hn)))))
+       (if (null v) nil (list ptr-m (xa-air-opt-dp-vol-put vptr-m (cat "sub:" d0) v) srng))))
     ((and (equal op "l.shl") (pairp args) (pairp (cdr args))
           (eq (xa-air-v-op-tag (car args)) 'var) (eq (xa-air-v-op-tag (cadr args)) 'imm-i)
           (equal (xa-air-v-op-arg1 (cadr args)) 3)
           (xa-air-opt-dp-srng-fit61-p (xa-air-v-op-arg1 (car args)) srng))
-     (cons (put ptr-m (cat "shl3:" d0) (xa-air-v-op-arg1 (car args))) srng))
+     (list (put ptr-m (cat "shl3:" d0) (xa-air-v-op-arg1 (car args))) vptr-m srng))
     (t nil)))
 
-;; Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248)` equals a fixed-length vector subtag.
-(def xa-air-opt-dp-sub104-edge (cinfo ptr-m)
-  (if (or (fx= (map-len ptr-m) 0) (not (pairp cinfo)))
+;; Records `s104:<v>` in invariant dom-prop `ptr-m` along the edge where volatile `(hdr & 248)` equals a vector subtag.
+(def xa-air-opt-dp-sub104-edge (cinfo ptr-m vptr-m)
+  (if (or (null vptr-m) (not (pairp cinfo)))
     ptr-m
     (let* ((a (nth 1 cinfo)) (b (nth 2 cinfo))
            (ta (xa-air-v-op-tag a)) (tb (xa-air-v-op-tag b))
@@ -2196,7 +2196,7 @@
                  ((and (eq ta 'var) (eq tb 'imm-i) (xa-air-opt-dp-vec-subtag-p (xa-air-v-op-arg1 b))) (xa-air-v-op-arg1 a))
                  ((and (eq tb 'var) (eq ta 'imm-i) (xa-air-opt-dp-vec-subtag-p (xa-air-v-op-arg1 a))) (xa-air-v-op-arg1 b))
                  (t nil)))
-           (v (if (null sn) nil (get ptr-m (cat "sub:" sn)))))
+           (v (if (null sn) nil (get vptr-m (cat "sub:" sn)))))
       (if (null v) ptr-m (put ptr-m (cat "s104:" v) t)))))
 
 ;; True when `blks[b..nb)` has a post-DCE empty `(jump _)` passthrough or same-target `(br _ T T)` worth cascading.
@@ -2852,3 +2852,116 @@
              (r (xa-air-ipa-fix-fns-loop funcs cands (list (map) fm nil 0) nil nil))
              (out (if (not (nth 2 r)) funcs (xa-append-fast (nth 0 r) (reverse (nth 2 (nth 1 r)))))))
         (xa-air-ipa-mark-sv-nomv out)))))
+
+;;; ---- O(B + E) RPO-Interval Dead-After Liveness Bound for PWF (`xa-air-opt-pwf-fn-ro`) ----
+
+;; Fill `eff[i..hi] = val` in place.
+(def- xa-air-pwf-da-fill ((eff !i64-vec) (i i64) (hi i64) (val i64)) -> !i64-vec
+  (if (fx> i hi) eff (xa-air-pwf-da-fill (i64-vec-set eff i val) (fx+ i 1) hi val)))
+
+;; Sweep `max-r[0..nr)` left-to-right merging overlapping retreating-edge intervals `[L, R]` into `eff[L..R] = R`.
+(def- xa-air-pwf-da-sweep ((max-r i64-vec) (eff !i64-vec) (r i64) (nr i64) (l i64) (cur i64)) -> !i64-vec
+  (if (fx>= r nr)
+    eff
+    (let* ((mr (i64-vec-ref max-r r))
+           (c1 (if (fx> mr cur) mr cur)))
+      (if (fx= c1 r)
+        (xa-air-pwf-da-sweep max-r (xa-air-pwf-da-fill eff l r r) (fx+ r 1) nr (fx+ r 1) (fx+ r 1))
+        (xa-air-pwf-da-sweep max-r eff (fx+ r 1) nr l c1)))))
+
+;; Record every retreating edge `p -> b` (`rb <= rp`) from `es` into `max-r[rb] = max(max-r[rb], rp)`.
+(def- xa-air-pwf-da-ret-es (es (rb i64) rn (max-r !i64-vec)) -> !i64-vec
+  (if (null es)
+    max-r
+    (let ((rp (xa-air-opt-rn-get rn (nth 0 (car es)))))
+      (xa-air-pwf-da-ret-es (cdr es) rb rn
+        (if (and (not (null rp)) (fx<= rb rp) (fx> rp (i64-vec-ref max-r rb)))
+          (i64-vec-set max-r rb rp)
+          max-r)))))
+
+;; Walk `rpo` recording retreating-edge right endpoints into `max-r`.
+(def- xa-air-pwf-da-ret-rpo (rpo preds rn (max-r !i64-vec)) -> !i64-vec
+  (if (null rpo)
+    max-r
+    (let* ((b (car rpo))
+           (rb (xa-air-opt-rn-get rn b))
+           (es (get preds b)))
+      (xa-air-pwf-da-ret-rpo (cdr rpo) preds rn
+        (if (or (null rb) (null es)) max-r (xa-air-pwf-da-ret-es es rb rn max-r))))))
+
+;; Bump `da[k]` to `max(da[k], r)` in place.
+(def- xa-air-pwf-da-bump ((da !map) k (r i64)) -> !map
+  (let ((old (get da k)))
+    (if (or (null old) (fx> r old)) (put da k r) da)))
+
+;; Bump `dead-after` for every `(var v)` argument in `ops` to `ep`.
+(def- xa-air-pwf-da-ops (ops (ep i64) (da !map)) -> !map
+  (if (null ops)
+    da
+    (let ((vn (xa-air-pwf-var (car ops))))
+      (xa-air-pwf-da-ops (cdr ops) ep (if (null vn) da (xa-air-pwf-da-bump da vn ep))))))
+
+;; Bump `dead-after` for every incoming edge in `es` using predecessor effective RPO rank `eff[rn[p]]`.
+(def- xa-air-pwf-da-es (es rn (eff i64-vec) (da !map)) -> !map
+  (if (null es)
+    da
+    (let* ((e (car es))
+           (rp (xa-air-opt-rn-get rn (nth 0 e))))
+      (xa-air-pwf-da-es (cdr es) rn eff
+        (if (null rp) da (xa-air-pwf-da-ops (nth 2 e) (i64-vec-ref eff rp) da))))))
+
+;; Bump `dead-after` for every PWF site container `(nth 4 s)` at its check block `(nth 0 s)`.
+(def- xa-air-pwf-da-sites (sites rn (eff i64-vec) (da !map)) -> !map
+  (if (null sites)
+    da
+    (let* ((s (car sites))
+           (rh (xa-air-opt-rn-get rn (nth 0 s))))
+      (xa-air-pwf-da-sites (cdr sites) rn eff
+        (if (null rh) da (xa-air-pwf-da-bump da (nth 4 s) (i64-vec-ref eff rh)))))))
+
+;; Walk `rpo` collecting edge-argument `dead-after` bounds into `da`.
+(def- xa-air-pwf-da-rpo (rpo preds rn (eff i64-vec) (da !map)) -> !map
+  (if (null rpo)
+    da
+    (let ((es (get preds (car rpo))))
+      (xa-air-pwf-da-rpo (cdr rpo) preds rn eff (if (null es) da (xa-air-pwf-da-es es rn eff da))))))
+
+;; Compute exact `O(B + E)` map `ssa-name -> max-eff-rpo` such that no PWF site or edge argument can consume `v`
+;; at or after any block `b` with `rn[b] > dead-after[v]`.
+(def xa-air-pwf-dead-after (rpo preds rn sites)
+  (let* ((nr (xa-air-opt-rn-count rn))
+         (mr1 (xa-air-pwf-da-ret-rpo rpo preds rn (i64-vec-make nr 0)))
+         (eff (xa-air-pwf-da-sweep mr1 (i64-vec-make nr 0) 0 nr 0 0)))
+    (xa-air-pwf-da-rpo rpo preds rn eff (xa-air-pwf-da-sites sites rn eff (map)))))
+
+;; True when SSA name `k` can still be read by a PWF site or edge argument at or after RPO rank `rb`.
+(def xa-air-pwf-live-at-p (k (rb i64) da)
+  (let ((lim (get da k)))
+    (and (not (null lim)) (fx<= rb lim))))
+
+;; Prune dead keys from single-predecessor proof map `st` at RPO rank `rb` without sorting keys.
+(def xa-air-pwf-prune-st (st (rb i64) da)
+  (if (fx= (map-len st) 0)
+    st
+    (map-fold (lambda (acc k v) (if (xa-air-pwf-live-at-p k rb da) (put acc k v) acc)) (map) st)))
+
+;; Live keys of `st0` whose proof is identical across every other edge state in `sts`.
+(def xa-air-pwf-meet-live (st0 sts (rb i64) da)
+  (if (fx= (map-len st0) 0)
+    (map)
+    (map-fold (lambda (acc k v)
+                (if (and (xa-air-pwf-live-at-p k rb da) (xa-air-pwf-all-same-p sts k v))
+                  (put acc k v) acc))
+      (map) st0)))
+
+;; Live keys across edge states `sts` missing from `base` (differing proofs).
+(def xa-air-pwf-cand-live (sts base (rb i64) da acc)
+  (if (null sts)
+    acc
+    (let ((s (car sts)))
+      (xa-air-pwf-cand-live (cdr sts) base rb da
+        (if (fx= (map-len s) 0)
+          acc
+          (map-fold (lambda (m k _v)
+                      (if (and (not (has base k)) (xa-air-pwf-live-at-p k rb da)) (put m k t) m))
+            acc s))))))

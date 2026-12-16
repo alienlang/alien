@@ -381,13 +381,18 @@ def xa_air_opt_licm_be_succs(ss, b, idom, hm):
     else:
         return xa_air_opt_licm_be_succs(tail(ss), b, idom, hm)
 
-# Collects the header -> latches map over all reachable blocks in RPO.
+# Collects the header -> latches map over all reachable blocks in RPO (precomputing O(1) Euler dominance once when `nb > 4`).
 def xa_air_opt_licm_backedges(rpo, blocks, blkidx, idom, hm):
     if (rpo is None):
         return hm
     else:
+        dom = (
+            xa_air_v_dom_euler(idom, al_len(blocks))
+            if (mapp(idom) and vecp(blocks) and (al_len(blocks) > 4))
+            else idom
+        )
         b = head(rpo)
-        return xa_air_opt_licm_backedges(tail(rpo), blocks, blkidx, idom, xa_air_opt_licm_be_succs(xa_air_opt_blk_succs_opt(al_vec_ref(blocks, b), blkidx, None), b, idom, hm))
+        return xa_air_opt_licm_backedges(tail(rpo), blocks, blkidx, dom, xa_air_opt_licm_be_succs(xa_air_opt_blk_succs_opt(al_vec_ref(blocks, b), blkidx, None), b, dom, hm))
 
 # Loop headers in reverse RPO, so inner loops are processed before the loops that contain them.
 def xa_air_opt_licm_headers(rpo, hm, acc):

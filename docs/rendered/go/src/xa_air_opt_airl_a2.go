@@ -3494,7 +3494,7 @@ func xaAirOptKbAlignHi(hi any, step any) any {
 // Fast-path dom-prop hook: folds fact-free `(l.load (type i64) vec 3)` -> `(imm . K)` for `(len-is K)` vectors,
 // CSEs immutable fixed-length vector length loads via `"vl:"`, scaled length shifts `(l.shl lv 3)` via `"s3:"`, and
 // pure `(l.val.bits fix_v)` within call-free regions via `"vb:"` (`(hit . prev)` / `(rec . key)`).
-func xaAirOptDpFastSub(one any, op any, dty any, args any, facts any, attrs any, valtbl any, ptrM any, addM0 any) any {
+func xaAirOptDpFastSub(one any, op any, dty any, args any, facts any, attrs any, valtbl any, ptrM any, addM any, vaddM any) any {
 	if (!(alTruthy(one) && alEqual(dty, "i64") && (facts == nil) && (attrs == nil))) {
 		return nil
 	} else if (alEqual(op, "l.load") &&
@@ -3537,7 +3537,7 @@ func xaAirOptDpFastSub(one any, op any, dty any, args any, facts any, attrs any,
 					alHas(ptrM, alCat("s104:", vn)) ||
 					alHas(ptrM, alCat("s104:", rv))))) {
 			ck := alCat("vl:", rv)
-			hit := alGet(addM0, ck)
+			hit := xaAirOptDpOvGet(addM, vaddM, ck)
 			if (hit == nil) {
 				return alCons(alSym("rec"), ck)
 			} else {
@@ -3554,7 +3554,7 @@ func xaAirOptDpFastSub(one any, op any, dty any, args any, facts any, attrs any,
 		(alLen(ptrM) > 0) &&
 		alHas(ptrM, alCat("lv:", xaAirVOpArg1(alHead(args))))) {
 		k := alCat("s3:", xaAirVOpArg1(alHead(args)))
-		hit := alGet(addM0, k)
+		hit := xaAirOptDpOvGet(addM, vaddM, k)
 		if (hit == nil) {
 			return alCons(alSym("rec"), k)
 		} else {
@@ -3567,7 +3567,7 @@ func xaAirOptDpFastSub(one any, op any, dty any, args any, facts any, attrs any,
 			return nil
 		} else {
 			k := alCat("vb:", vn)
-			hit := alGet(addM0, k)
+			hit := xaAirOptDpOvGet(addM, vaddM, k)
 			if (hit == nil) {
 				return alCons(alSym("rec"), k)
 			} else {
@@ -3575,7 +3575,7 @@ func xaAirOptDpFastSub(one any, op any, dty any, args any, facts any, attrs any,
 			}
 		}
 	} else {
-		return xaAirOptR2DpBwMulSub(op, args, valtbl, addM0)
+		return xaAirOptR2DpBwMulSub(op, args, valtbl, addM, vaddM)
 	}
 }
 
