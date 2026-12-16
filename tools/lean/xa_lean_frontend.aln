@@ -560,6 +560,7 @@
           (equal s "ffi-read-str") (equal s "ffi-read-cstr")
           (equal s "ffi-read-i64") (equal s "ffi-read-i64-fx") (equal s "ffi-write-i64")
           (equal s "ffi-read-i32") (equal s "ffi-read-u32") (equal s "ffi-write-i32")
+          (equal s "ffi-read-u16") (equal s "ffi-write-u16") (equal s "ffi-read-u64")
           (equal s "ffi-read-f64") (equal s "ffi-write-f64") (equal s "ffi-read-f32") (equal s "ffi-write-f32")
           (equal s "ffi-read-u32-be") (equal s "ffi-write-u32-be") (equal s "ffi-read-u64-be") (equal s "ffi-write-u64-be")
           (equal s "ffi-read-u8") (equal s "ffi-write-u8")

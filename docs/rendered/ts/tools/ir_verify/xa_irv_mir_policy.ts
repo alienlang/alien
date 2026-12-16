@@ -1076,14 +1076,20 @@ function xavAmirRtFfiAllowP(lbl: string): boolean {
                                     (
                                       al_equal(lbl, "rt_ffi_read_str") ||
                                       (
-                                        al_equal(lbl, "rt_ffi_read_u32") ||
+                                        al_equal(lbl, "rt_ffi_read_u16") ||
                                         (
-                                          al_equal(lbl, "rt_ffi_read_u32_be") ||
+                                          al_equal(lbl, "rt_ffi_read_u32") ||
                                           (
-                                            al_equal(lbl, "rt_ffi_read_u64_be") ||
+                                            al_equal(lbl, "rt_ffi_read_u32_be") ||
                                             (
-                                              al_equal(lbl, "rt_ffi_read_u8") ||
-                                              (al_equal(lbl, "rt_ffi_read_zigzag_array") || al_equal(lbl, "rt_ffi_read_zigzag_to"))
+                                              al_equal(lbl, "rt_ffi_read_u64") ||
+                                              (
+                                                al_equal(lbl, "rt_ffi_read_u64_be") ||
+                                                (
+                                                  al_equal(lbl, "rt_ffi_read_u8") ||
+                                                  (al_equal(lbl, "rt_ffi_read_zigzag_array") || al_equal(lbl, "rt_ffi_read_zigzag_to"))
+                                                )
+                                              )
                                             )
                                           )
                                         )
@@ -1175,14 +1181,17 @@ function xavAmirRtFfiAllowP(lbl: string): boolean {
                           (
                             al_equal(lbl, "rt_ffi_write_leb128") ||
                             (
-                              al_equal(lbl, "rt_ffi_write_u32_be") ||
+                              al_equal(lbl, "rt_ffi_write_u16") ||
                               (
-                                al_equal(lbl, "rt_ffi_write_u64_be") ||
+                                al_equal(lbl, "rt_ffi_write_u32_be") ||
                                 (
-                                  al_equal(lbl, "rt_ffi_write_u8") ||
+                                  al_equal(lbl, "rt_ffi_write_u64_be") ||
                                   (
-                                    al_equal(lbl, "rt_ffi_write_zigzag") ||
-                                    (al_equal(lbl, "rt_ffi_write_zigzag_array") || al_equal(lbl, "rt_ffi_write_zigzag_from"))
+                                    al_equal(lbl, "rt_ffi_write_u8") ||
+                                    (
+                                      al_equal(lbl, "rt_ffi_write_zigzag") ||
+                                      (al_equal(lbl, "rt_ffi_write_zigzag_array") || al_equal(lbl, "rt_ffi_write_zigzag_from"))
+                                    )
                                   )
                                 )
                               )
@@ -2493,8 +2502,10 @@ function xavAmirRtArityFfi(nm: string): bigint {
           al_equal(nm, "rt_ffi_read_i64_fx") ||
           al_equal(nm, "rt_ffi_read_i64_vec") ||
           al_equal(nm, "rt_ffi_read_str") ||
+          al_equal(nm, "rt_ffi_read_u16") ||
           al_equal(nm, "rt_ffi_read_u32") ||
           al_equal(nm, "rt_ffi_read_u32_be") ||
+          al_equal(nm, "rt_ffi_read_u64") ||
           al_equal(nm, "rt_ffi_read_u64_be") ||
           al_equal(nm, "rt_ffi_read_u8"))) {
           return 2n;
@@ -2561,6 +2572,7 @@ function xavAmirRtArityFfi(nm: string): bigint {
           al_equal(nm, "rt_ffi_write_i32_vec") ||
           al_equal(nm, "rt_ffi_write_i64") ||
           al_equal(nm, "rt_ffi_write_i64_vec") ||
+          al_equal(nm, "rt_ffi_write_u16") ||
           al_equal(nm, "rt_ffi_write_u32_be") ||
           al_equal(nm, "rt_ffi_write_u64_be") ||
           al_equal(nm, "rt_ffi_write_u8"))) {

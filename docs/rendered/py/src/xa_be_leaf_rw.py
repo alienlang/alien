@@ -2249,34 +2249,43 @@ def xa_be_leaf_rw_scalar_ffi_fb_p(rs):
         (
             al_equal(rs, "rt_ffi_read_u8") or
             (
-                al_equal(rs, "rt_ffi_read_i32") or
+                al_equal(rs, "rt_ffi_read_u16") or
                 (
-                    al_equal(rs, "rt_ffi_read_u32") or
+                    al_equal(rs, "rt_ffi_read_i32") or
                     (
-                        al_equal(rs, "rt_ffi_read_u32_be") or
+                        al_equal(rs, "rt_ffi_read_u32") or
                         (
-                            al_equal(rs, "rt_ffi_read_i64") or
+                            al_equal(rs, "rt_ffi_read_u32_be") or
                             (
-                                al_equal(rs, "rt_ffi_read_i64_fx") or
+                                al_equal(rs, "rt_ffi_read_i64") or
                                 (
-                                    al_equal(rs, "rt_ffi_read_u64_be") or
+                                    al_equal(rs, "rt_ffi_read_i64_fx") or
                                     (
-                                        al_equal(rs, "rt_ffi_read_f32") or
+                                        al_equal(rs, "rt_ffi_read_u64") or
                                         (
-                                            al_equal(rs, "rt_ffi_read_f64") or
+                                            al_equal(rs, "rt_ffi_read_u64_be") or
                                             (
-                                                al_equal(rs, "rt_ffi_write_u8") or
+                                                al_equal(rs, "rt_ffi_read_f32") or
                                                 (
-                                                    al_equal(rs, "rt_ffi_write_i32") or
+                                                    al_equal(rs, "rt_ffi_read_f64") or
                                                     (
-                                                        al_equal(rs, "rt_ffi_write_u32_be") or
+                                                        al_equal(rs, "rt_ffi_write_u8") or
                                                         (
-                                                            al_equal(rs, "rt_ffi_write_i64") or
+                                                            al_equal(rs, "rt_ffi_write_u16") or
                                                             (
-                                                                al_equal(rs, "rt_ffi_write_u64_be") or
+                                                                al_equal(rs, "rt_ffi_write_i32") or
                                                                 (
-                                                                    al_equal(rs, "rt_ffi_write_f32") or
-                                                                    (al_equal(rs, "rt_ffi_write_f64") or al_equal(rs, "rt_ffi_ptr_add"))
+                                                                    al_equal(rs, "rt_ffi_write_u32_be") or
+                                                                    (
+                                                                        al_equal(rs, "rt_ffi_write_i64") or
+                                                                        (
+                                                                            al_equal(rs, "rt_ffi_write_u64_be") or
+                                                                            (
+                                                                                al_equal(rs, "rt_ffi_write_f32") or
+                                                                                (al_equal(rs, "rt_ffi_write_f64") or al_equal(rs, "rt_ffi_ptr_add"))
+                                                                            )
+                                                                        )
+                                                                    )
                                                                 )
                                                             )
                                                         )

@@ -3044,6 +3044,14 @@ xrt_mt_ml_jobs(Cfg) ->
             300
         ),
         xrt_cmd_job(
+            "ffi-u16-u64-strict-on-error",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/ffi_u16_u64_strict_on_error_test.aln", nil),
+            Env,
+            Wd,
+            180
+        ),
+        xrt_cmd_job(
             "a64-branch-mulovf-pairing",
             "",
             xrt_aln_script(Repo, "tests/multi_target/a64_branch_mulovf_pairing_test.aln", nil),

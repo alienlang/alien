@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 199 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 201 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -544,6 +544,22 @@ export function xaFfiOnErrorInRangeP(rty: unknown, v: unknown): unknown {
   }
 }
 
+/**
+ * Return the fail-closed default `:on-error` sentinel under `--strict-c-abi` when `:on-error` is omitted:
+ * `-1` for signed integers (`i32`/`i64`), `UINT32_MAX`/`UINT64_MAX` for unsigned (`u32`/`u64`), `0` (NULL/0.0/false) otherwise.
+ */
+export function xaFfiStrictDefaultOnError(rty: unknown): unknown {
+  if ((al_equal(rty, "i32") || al_equal(rty, "i64"))) {
+    return -1n;
+  } else if (al_equal(rty, "u32")) {
+    return 4294967295n;
+  } else if (al_equal(rty, "u64")) {
+    return 18446744073709551615n;
+  } else {
+    return 0n;
+  }
+}
+
 /** Validate the optional trailing `:on-error <const-int>` clause of an 8-element `export-c` form. */
 export function xaFfiParseExportOnError(form: unknown, ctx: unknown, rty: unknown): unknown {
   const kw = nth(6n, form);
@@ -561,8 +577,11 @@ export function xaFfiParseExportOnError(form: unknown, ctx: unknown, rty: unknow
   }
 }
 
-/** Parse and validate a top-level `(export-c "c_sym" alien-fn ((p0 ty0) ...) -> ret-ty [:on-error <const-int>])` form. */
-export function xaFfiParseExport(form: unknown): unknown {
+/**
+ * Parse and validate a top-level `(export-c "c_sym" alien-fn ((p0 ty0) ...) -> ret-ty [:on-error <const-int>])` form.
+ * When `strict-p` is non-nil (`--strict-c-abi`) and `:on-error` is omitted, uses the fail-closed default sentinel.
+ */
+export function xaFfiParseExportOpts(form: unknown, strictP: unknown): unknown {
   const flen = (pairp(form) ? xaFfiListLen(form) : -1n);
   if ((!((flen === 6n) || (flen === 8n)))) {
     throw new Error("FFI error: export-c requires (export-c \"c_sym\" alien-fn ((p0 ty0) ...) -> ret-ty [:on-error <const-int>])");
@@ -594,11 +613,20 @@ export function xaFfiParseExport(form: unknown): unknown {
       } else if ((xaFfiRetTypeValidP(rty) === null)) {
         throw new Error(("FFI error in " + (ctx + (": invalid FFI return type " + al_str(rawRet)))));
       } else {
-        const onErr = ((flen === 8n) ? xaFfiParseExportOnError(form, ctx, rty) : 0n);
+        const onErr = (
+          (flen === 8n)
+            ? xaFfiParseExportOnError(form, ctx, rty)
+            : (al_truthy(strictP) ? xaFfiStrictDefaultOnError(rty) : 0n)
+        );
         return xaFfiMkExportErr(cSym, al_str(afnSym), params, rty, onErr);
       }
     }
   }
+}
+
+/** Parse a top-level `(export-c ...)` form with default (non-strict) `:on-error 0` behavior. */
+export function xaFfiParseExport(form: unknown): unknown {
+  return xaFfiParseExportOpts(form, null);
 }
 
 /** Parse and validate a compile-time `(ffi-callback alien-fn ((p0 ty0) ...) -> ret-ty)` expression form. */

@@ -959,6 +959,9 @@ func xalImpureOpP(sym any) any {
 			alEqual(s, "ffi-read-i32") ||
 			alEqual(s, "ffi-read-u32") ||
 			alEqual(s, "ffi-write-i32") ||
+			alEqual(s, "ffi-read-u16") ||
+			alEqual(s, "ffi-write-u16") ||
+			alEqual(s, "ffi-read-u64") ||
 			alEqual(s, "ffi-read-f64") ||
 			alEqual(s, "ffi-write-f64") ||
 			alEqual(s, "ffi-read-f32") ||

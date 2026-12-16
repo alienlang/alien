@@ -99,7 +99,7 @@ Alien supports **12 canonical targets**: 10 hosted native/WebAssembly targets fo
   - `gs` keeps `%gs:` as the TC base (freeing `r15` as an extra GPR for register-heavy loops; uses `wrgsbase` or `arch_prctl(ARCH_SET_GS)` on entry/exit, skipping both when `old_gs == tc`).
   - `r15` emits a closed-bundle object pinning `r15` as the TC base with zero `%gs:` operands, zero `rdgsbase`/`wrgsbase`, and zero `arch_prctl(ARCH_GET_GS/ARCH_SET_GS)` syscalls (matching Android x86-64 TLS hygiene and lowering non-leaf call overhead, at the cost of one fewer GPR on long loops).
   - `--lib-tc=r15` rejects `!jit` at compile time, and `--acr --lib` rejects any explicit `--lib-tc` value (`gs` or `r15`). Separate `--lib-tc=gs` and `--lib-tc=r15` libraries coexist cleanly in the same host process when built with distinct `--lib-prefix` values.
-- `--strict-c-abi`: Reject narrow 61-bit `i64`/`fixnum` Alien target parameters when a C `i64` (`int64_t`) parameter is declared on `(export-c ...)` or `(ffi-callback ...)`, requiring full 64-bit `int` (or narrowing the C ABI parameter to `i32`/`u32`). Still permits `i64`/`fixnum` return values and C `i32`/`u32` parameters.
+- `--strict-c-abi`: Reject narrow 61-bit `i64`/`fixnum` Alien target parameters when a C `i64` (`int64_t`) parameter is declared on `(export-c ...)` or `(ffi-callback ...)`, requiring full 64-bit `int` (or narrowing the C ABI parameter to `i32`/`u32`). Still permits `i64`/`fixnum` return values and C `i32`/`u32` parameters. Also sets fail-closed default `:on-error` sentinels when `:on-error` is omitted on `(export-c ...)`: `-1` for `i32`/`i64`, `UINT32_MAX` (`4294967295`) for `u32`, `UINT64_MAX` (`18446744073709551615`) for `u64`, and `0` (`NULL`/zero) for `c-ptr`/fp/bool/void (an explicit `:on-error <const-int>`, including `:on-error 0`, always overrides).
 - `--emit-header <path>`: Emit a deterministic C99/C++-guarded header with lifecycle declarations, callback typedefs, and user exports.
 - `--emit-modulemap <path>`: Emit a Clang/Swift modulemap for the generated header. Requires `--emit-header`.
 - `--a64-lse` / `--no-a64-lse`: Force ARMv8.1-A LSE atomics or ARMv8.0 LL/SC atomics on any AArch64 target (auto-enabled on macOS, iOS Simulator, and iOS `>= 16`; overrides `ALIEN_A64_LSE`).
@@ -169,7 +169,7 @@ Static validation rules:
   - AArch64: 8 GPR and 8 FP registers (fixed stack args on Apple arm64 pack at natural alignment).
   - Win64: 4 positional register slots plus shadow space.
 - `export-c` targets must be monomorphic, non-variadic, single-return top-level `def`/`def-` functions with no affine `!T` parameters.
-- Optional fail-closed error sentinel: `(export-c "c_sym" fn ((p ty) ...) -> ret-ty :on-error <const-int>)` overrides the default `0` return sentinel on caught Alien errors and library attach/init failures for integer and pointer return types (`i64`, `int`, `u64`, `i32`, `u32`, `c-ptr`), range-checked against the C return width (`u32` range for `wasm32` `c-ptr`) and documented in `--emit-header` output when non-zero.
+- Optional fail-closed error sentinel: `(export-c "c_sym" fn ((p ty) ...) -> ret-ty :on-error <const-int>)` overrides the default error return sentinel (`0` normally; under `--strict-c-abi`, `-1` for `i32`/`i64`, `UINT32_MAX` for `u32`, `UINT64_MAX` for `u64`, and `0`/`NULL` for `c-ptr`) on caught Alien errors and library attach/init failures for integer and pointer return types (`i64`, `int`, `u64`, `i32`, `u32`, `c-ptr`), range-checked against the C return width (`u32` range for `wasm32` `c-ptr`) and documented in `--emit-header` output when non-zero. Explicit `:on-error 0` overrides the `--strict-c-abi` default.
 
 **TC-free leaf entry equivalence scope (`--lib`):** an eligible export may enter a verified TC-free leaf clone instead of the general trampoline ([design](ALIEN-LEAF-CABI-DESIGN.md#2-design-principles-and-architectural-scope)).
 
@@ -328,6 +328,18 @@ All `ffi-*` builtins require `!ffi` except the pure null-pointer helpers:
   - **Signature:** `int int f64 -> nil`
   - **Cap:** `!ffi`
   - **Behavior:** Null-checked and wrap-checked IEEE-754 binary32 store at `ptr + off` (`f64` narrowed via `cvtsd2ss`/`fcvt`; exact single-rounding for integers matching `f32-vec-set`; traps `ptr + off == 0`); inline unboxed fast path. Returns `nil`.
+- **`(ffi-read-u16 ptr off)`:**
+  - **Signature:** `int int -> int`
+  - **Cap:** `!ffi`
+  - **Behavior:** Null-checked and wrap-checked little-endian unsigned 16-bit load at `ptr + off` (returns `0..65535`; traps `ptr + off == 0`); inline AIR-L fast path.
+- **`(ffi-write-u16 ptr off val)`:**
+  - **Signature:** `int int int -> nil`
+  - **Cap:** `!ffi`
+  - **Behavior:** Null-checked and wrap-checked little-endian unsigned 16-bit store at `ptr + off` (`val` must be `0..65535`; traps `ptr + off == 0`); inline AIR-L fast path. Returns `nil`.
+- **`(ffi-read-u64 ptr off)`:**
+  - **Signature:** `int int -> int`
+  - **Cap:** `!ffi`
+  - **Behavior:** Null-checked and wrap-checked little-endian unsigned 64-bit load at `ptr + off` (returns fixnum for `< 2^60` or exact `BigInt` for `2^60..2^64-1`; traps `ptr + off == 0`); inline AIR-L fast path.
 - **`(ffi-read-u8 ptr off)`:**
   - **Signature:** `int int -> int`
   - **Cap:** `!ffi`

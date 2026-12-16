@@ -3030,15 +3030,18 @@ xa_be_leaf_rw_r8e(Ref, Bn) ->
 xa_be_leaf_rw_scalar_ffi_fb_p(Rs) ->
     ((al_len(Rs) > 11) andalso
         ((Rs =:= "rt_ffi_read_u8") orelse
+            (Rs =:= "rt_ffi_read_u16") orelse
             (Rs =:= "rt_ffi_read_i32") orelse
             (Rs =:= "rt_ffi_read_u32") orelse
             (Rs =:= "rt_ffi_read_u32_be") orelse
             (Rs =:= "rt_ffi_read_i64") orelse
             (Rs =:= "rt_ffi_read_i64_fx") orelse
+            (Rs =:= "rt_ffi_read_u64") orelse
             (Rs =:= "rt_ffi_read_u64_be") orelse
             (Rs =:= "rt_ffi_read_f32") orelse
             (Rs =:= "rt_ffi_read_f64") orelse
             (Rs =:= "rt_ffi_write_u8") orelse
+            (Rs =:= "rt_ffi_write_u16") orelse
             (Rs =:= "rt_ffi_write_i32") orelse
             (Rs =:= "rt_ffi_write_u32_be") orelse
             (Rs =:= "rt_ffi_write_i64") orelse

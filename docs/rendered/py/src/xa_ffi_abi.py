@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 199 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 201 fns, 0 structs | 1 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -464,6 +464,18 @@ def xa_ffi_on_error_in_range_p(rty, v):
     else:
         return None
 
+# Return the fail-closed default `:on-error` sentinel under `--strict-c-abi` when `:on-error` is omitted:
+# `-1` for signed integers (`i32`/`i64`), `UINT32_MAX`/`UINT64_MAX` for unsigned (`u32`/`u64`), `0` (NULL/0.0/false) otherwise.
+def xa_ffi_strict_default_on_error(rty):
+    if (al_equal(rty, "i32") or al_equal(rty, "i64")):
+        return -1
+    elif al_equal(rty, "u32"):
+        return 4294967295
+    elif al_equal(rty, "u64"):
+        return 18446744073709551615
+    else:
+        return 0
+
 # Validate the optional trailing `:on-error <const-int>` clause of an 8-element `export-c` form.
 def xa_ffi_parse_export_on_error(form, ctx, rty):
     kw = nth(6, form)
@@ -480,7 +492,8 @@ def xa_ffi_parse_export_on_error(form, ctx, rty):
         return val
 
 # Parse and validate a top-level `(export-c "c_sym" alien-fn ((p0 ty0) ...) -> ret-ty [:on-error <const-int>])` form.
-def xa_ffi_parse_export(form):
+# When `strict-p` is non-nil (`--strict-c-abi`) and `:on-error` is omitted, uses the fail-closed default sentinel.
+def xa_ffi_parse_export_opts(form, strict_p):
     flen = (xa_ffi_list_len(form) if pairp(form) else -1)
     if (not (al_num_eq(flen, 6) or al_num_eq(flen, 8))):
         raise RuntimeError("FFI error: export-c requires (export-c \"c_sym\" alien-fn ((p0 ty0) ...) -> ret-ty [:on-error <const-int>])")
@@ -512,8 +525,16 @@ def xa_ffi_parse_export(form):
             elif (xa_ffi_ret_type_valid_p(rty) is None):
                 raise RuntimeError(("FFI error in " + (ctx + (": invalid FFI return type " + str(raw_ret)))))
             else:
-                on_err = (xa_ffi_parse_export_on_error(form, ctx, rty) if al_num_eq(flen, 8) else 0)
+                on_err = (
+                    xa_ffi_parse_export_on_error(form, ctx, rty)
+                    if al_num_eq(flen, 8)
+                    else (xa_ffi_strict_default_on_error(rty) if al_truthy(strict_p) else 0)
+                )
                 return xa_ffi_mk_export_err(c_sym, str(afn_sym), params, rty, on_err)
+
+# Parse a top-level `(export-c ...)` form with default (non-strict) `:on-error 0` behavior.
+def xa_ffi_parse_export(form):
+    return xa_ffi_parse_export_opts(form, None)
 
 # Parse and validate a compile-time `(ffi-callback alien-fn ((p0 ty0) ...) -> ret-ty)` expression form.
 def xa_ffi_parse_callback(form):
