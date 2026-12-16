@@ -2002,6 +2002,19 @@
      (xa-air-opt-l-sc-compact-loop blocks (fx+ b 1) nb rpo-num blks-m merged-m absorbed next-id
        acc blkidx id-map))))
 
+;; Fast O(|rpo| + attrs) pre-check: true iff `rpo` contains at least one non-entry, non-handler, non-abnormal block with
+;; block parameters and incoming edges (necessary for `xa-air-opt-l-sc-find-elim` to inspect `mut-m` or eliminate any param).
+(def- xa-air-opt-l-sc-has-elim-blk-p (rpo blocks in-edges-m abnormal-m) -> bool
+  (if (null rpo)
+    nil
+    (let* ((b (car rpo))
+           (blk (vec-ref blocks b)))
+      (if (and (not (fx= b 0)) (pairp (xa-air-blk-params blk)) (not (has abnormal-m b))
+               (not (xa-air-opt-tags-has-p (xa-air-blk-attrs blk) "handler"))
+               (pairp (get in-edges-m b)))
+        t
+        (xa-air-opt-l-sc-has-elim-blk-p (cdr rpo) blocks in-edges-m abnormal-m)))))
+
 ;; Runs AIR-L trivial/loop-invariant block-parameter elimination, single-predecessor jump block merging,
 ;; and unreachable-block compaction; returns (blocks blkidx changed rpo-pair).
 (def xa-air-opt-l-simp-cfg-core (blocks orig-blocks blkidx valtbl rr-opt has-hnd has-hcase)
@@ -2021,8 +2034,11 @@
              (rr1 (if (null rw) rr (xa-air-opt-blks-rpo-opt bs blkidx nil)))
              (rpo1 (car rr1))
              (rn1 (cdr rr1))
-             (mut-m (xa-air-opt-l-sc-build-mut-set orig-blocks in-edges-m valtbl))
-             (el (xa-air-opt-l-sc-find-elim rpo1 bs orig-blocks in-edges-m abnormal-m rn1 valtbl mut-m (map) (map) (map)))
+             (has-el (xa-air-opt-l-sc-has-elim-blk-p rpo1 bs in-edges-m abnormal-m))
+             (el (if (not has-el)
+                   (list (map) (map) (map))
+                   (let ((mut-m (xa-air-opt-l-sc-build-mut-set orig-blocks in-edges-m valtbl)))
+                     (xa-air-opt-l-sc-find-elim rpo1 bs orig-blocks in-edges-m abnormal-m rn1 valtbl mut-m (map) (map) (map)))))
              (drop-m (nth 0 el))
              (new-bp-m (nth 1 el))
              (subst (nth 2 el))
