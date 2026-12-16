@@ -4,6 +4,7 @@
 (import flow :as f)
 (import assign :as a)
 (import milp :as m)
+(import milp_tableau :as mtab)
 
 ;; With no try capability, unexpected raises fail the entire binary and preserve the reproducer.
 (def- check ((p bool) (name str)) -> bool
@@ -202,9 +203,68 @@
          (check (funcall ok-dual (a/assign-linear-sum (alt-f64 32 0 (f64-vec-make 1024 0.0)) 32 32 'min l)) "f64 pack-i64-opt min")
          (check (funcall ok-dual (a/assign-linear-sum (alt-f64 32 0 (f64-vec-make 1024 0.0)) 32 32 'max l)) "f64 pack-i64-opt max"))))
 
+;; Converts an integer list into an f64-vec for compact MILP regression literals.
+(def- ints->f64-vec ((xs (list i64)) (out !f64-vec) (i i64)) -> f64-vec
+  (if (null xs) out (ints->f64-vec (cdr xs) (f64-vec-set out i (f64 (car xs))) (fx+ i 1))))
+
+;; Verifies canceling +/-1e6 integer objectives never falsely prune optimal -1 behind incumbent 0 due to dual defect or scale collapse.
+(def- milp-canceling-dual-defect () -> bool
+  (let* ((a-list '(-3210 -4494 2644 4126 3462 2336 284 -2909 -6482 7282
+                   -3210 -4495 2644 4127 3463 2336 284 -2911 -6482 7282
+                   -3210 -4496 2642 4127 3464 2336 285 -2911 -6480 7282
+                   -3212 -4496 2642 4127 3462 2334 284 -2911 -6481 7283
+                   -3210 -4494 2643 4126 3464 2335 284 -2911 -6482 7283
+                   -6528 -5031 8391 6731 2590 -6173 1298 -1849 366 -6996
+                   -6529 -5033 8389 6732 2591 -6174 1297 -1848 365 -6996
+                   -6528 -5032 8389 6732 2590 -6174 1298 -1849 367 -6996
+                   -6527 -5032 8389 6731 2590 -6173 1296 -1849 367 -6994
+                   -6529 -5031 8390 6733 2592 -6175 1297 -1848 367 -6995
+                   2275 4537 -1756 -5896 -3862 -1138 -8824 -2259 8208 -3349
+                   -2063 -6712 -2686 -4187 -3244 6279 6227 5331 -2454 919
+                   -5823 3416 2091 9175 -2414 -2788 2953 -6322 4768 -1541
+                   2867 7784 5637 4866 477 -5736 -1912 4261 605 -93
+                   4724 9932 9276 -282 -6272 -3681 4110 3389 9072 -7897
+                   -4312 3621 -5304 -659 4698 -6650 1710 7033 -7013 5482
+                   9425 396 -6566 3311 -2060 1650 -7547 -8001 9584 -3550
+                   -4994 -2318 -3890 -2142 2051 -4053 795 -8212 -6167 1972
+                   -142 9799 -4603 -9699 -5364 9189 8772 1797 2600 5784))
+         (b-list '(2244 2245 2247 2241 2244 6473 6469 6470 6469 6471
+                   1 4123 4610 1 12505 0 0 0 10594))
+         (c-list '(-1000000 1000000 1000000 -1000000 -1000000 1000000 -1000000 -1000000 -1 -1000000))
+         (a (ints->f64-vec a-list (f64-vec-make 190 0.0) 0))
+         (b (ints->f64-vec b-list (f64-vec-make 19 0.0) 0))
+         (c (ints->f64-vec c-list (f64-vec-make 10 0.0) 0))
+         (lo (vec-make 10 0.0)) (hi (vec-make 10 1.0)) (ig (u8-vec-make 10 1))
+         (l (lim/make-optlimits 10485760 5000 10000))
+         ;; Drop row 4 to also exercise the solve-bin01 fast path directly on the same canceling objective.
+         (a2 (ints->f64-vec (append (sub-list a-list 0 40) (sub-list a-list 50 190)) (f64-vec-make 180 0.0) 0))
+         (b2 (ints->f64-vec (append (sub-list b-list 0 4) (sub-list b-list 5 19)) (f64-vec-make 18 0.0) 0)))
+    (and
+      (check (match (m/milp-solve a b c lo hi ig l)
+               ((m/MilpOptimal v x)
+                (and (f64= v -1.0) (f64= (f64-vec-ref x 2) 1.0) (f64= (f64-vec-ref x 4) 1.0)
+                     (f64= (f64-vec-ref x 5) 1.0) (f64= (f64-vec-ref x 6) 1.0) (f64= (f64-vec-ref x 8) 1.0)))
+               (_ nil))
+        "canceling +/-1e6 integer MILP must not falsely prune optimal -1 behind incumbent 0")
+      (check (match (mtab/solve-bin01 a2 b2 c lo hi ig 5000 10000)
+               ((mtab/B01Opt v ones) (and (f64= v -1.0) (fx= ones 372)))
+               (_ nil))
+        "solve-bin01 fast path must preserve exact -1 optimum under canceling +/-1e6 objective"))))
+
+;; Extracts sublist xs[lo..hi) without relying on external helpers.
+(def- sub-list ((xs (list i64)) (lo i64) (hi i64)) -> (list i64)
+  (sub-list-loop xs 0 lo hi nil))
+
+;; Tail helper for sub-list.
+(def- sub-list-loop ((xs (list i64)) (i i64) (lo i64) (hi i64) (acc (list i64))) -> (list i64)
+  (cond
+    ((or (null xs) (fx>= i hi)) (reverse acc))
+    ((fx< i lo) (sub-list-loop (cdr xs) (fx+ i 1) lo hi acc))
+    (t (sub-list-loop (cdr xs) (fx+ i 1) lo hi (cons (car xs) acc)))))
+
 ;; Throws only for a test assertion. Any solver raise also exits the test with a failure.
 (def main () -> str
   (if (and (flow-boundaries) (cycles) (assignment-boundaries) (assignment-w7c-fastpaths) (dyadic-certificate)
-           (milp-statuses) (tiny-row) (flow-deep-chain-stack) (fuzz 0 43 (lim/opt-limits)))
+           (milp-statuses) (tiny-row) (milp-canceling-dual-defect) (flow-deep-chain-stack) (fuzz 0 43 (lim/opt-limits)))
     "COMBOPT_EDGE_OK trials=60000 raises=0 ALL_TESTS_PASSED"
     (error "combopt edge verification failed")))

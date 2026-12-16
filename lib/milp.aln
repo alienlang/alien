@@ -91,13 +91,13 @@
            (ge (lp/make-bounds (put lo j (if (null old-lo) c (max-f old-lo c))) hi)))
       (merge-queue q (leftist-node (make-job le ray value id) (Node 1 (make-job ge ray value (fx+ id 1)) (Empty) (Empty)) (Empty)))))
 
-  ;; Leave room for LP objective roundoff even when an integer objective has exact unit spacing.
+  ;; Leave room for LP objective roundoff and objective-term cancellation even when an integer objective has unit spacing.
   (def- prunable? ((model lp/Model) (open bool) (bound f64) (best (res/Option Candidate))) -> bool
     (match best
       ((res/None) nil)
       ((res/Some b)
        (and (not open)
-         (let* ((value (lp/candidate-value b)) (scale (abs-f value))
+         (let* ((value (lp/candidate-value b)) (scale (max-f (abs-f value) (lp/model-c-scale model)))
                 (delta (if (lp/model-lattice model)
                          (f64- (min-f 0.49 (max-f 1e-6 (f64* 1e-9 (f64+ 1.0 scale)))) 1.0)
                          (f64* 1e-9 (max-f 1.0 scale)))))
@@ -166,7 +166,14 @@
                (LegNext (branches rest box j (f64-vec-ref x j) value ray ticket) left (fx+ ticket 2) best))
               ((not ray) (accept-mixed model box exact value rest left ticket pivots best))
               (t (LegDone (MilpInvalid "milp: rounded point failed its primal certificate")))))
-           ((res/Some b) (if ray (LegDone (MilpUnbounded)) (LegNext rest left ticket (improve best b))))))
+           ((res/Some b)
+            (cond
+              (ray (LegDone (MilpUnbounded)))
+              ((and (lp/model-lattice model) (f64> (f64- (lp/candidate-value b) value) 0.5))
+               (if (fx>= j 0)
+                 (LegNext (branches rest box j (f64-vec-ref x j) value ray ticket) left (fx+ ticket 2) (improve best b))
+                 (LegDone (MilpInvalid "milp: snapped integer objective gap"))))
+              (t (LegNext rest left ticket (improve best b)))))))
         ((lp/has-integer? model 0)
          (match (lp/certify model box exact nil t)
            ((res/Some b) (LegNext rest left ticket (improve best b)))

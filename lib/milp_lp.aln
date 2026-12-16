@@ -5,14 +5,14 @@
   (import milp_exact :as exact)
   (import stats_num :as n)
   (import milp_eq_cert :as eqc)
-  (export Model build-model model-a model-b model-c model-integer model-width model-lattice
+  (export Model build-model model-a model-b model-c model-integer model-width model-lattice model-c-scale
     Bounds make-bounds bounds-lo bounds-hi Candidate make-candidate candidate-value candidate-x
     Probe Dead Pending Bad probe bounds-valid? round-bounds empty-box? branch-index snap certify floor-f ceil-f
     snapped? has-integer? all-ints-fixed? fix-integers single-unfixed-int)
 
   ;; Dense constraints are row-major Ax <= b; the byte mask identifies integer coordinates.
   (struct Model (a f64-vec) (b f64-vec) (c f64-vec) (integer u8-vec) (width i64)
-    (row-scales f64-vec) (integer-rows u8-vec) (lattice bool))
+    (row-scales f64-vec) (integer-rows u8-vec) (lattice bool) (c-scale f64))
 
   ;; Avoids gratuitous rescaling of ordinary tableaus, but protects tiny (including subnormal) and huge rows.
   (def- scale-of ((v f64)) -> f64
@@ -46,24 +46,25 @@
     (if (fx= i (len out)) out
       (row-flags a flags (put out i (if (discrete-row? a flags (fx* i (len flags)) 0) 1 0)) (fx+ i 1))))
 
-  ;; A nonzero coefficient needs an integer coordinate and a bounded exact objective envelope.
-  (def- lattice? ((c f64-vec) (flags u8-vec) (lo (vec (? f64))) (hi (vec (? f64))) (j i64) (sum f64)) -> bool
-    (if (fx= j (len c)) t
+  ;; Returns exact objective envelope sum_j |c_j| * max(|l_j|, |u_j|) for an integer-lattice model, or -1.0 otherwise.
+  (def- lattice-envelope ((c f64-vec) (flags u8-vec) (lo (vec (? f64))) (hi (vec (? f64))) (j i64) (sum f64)) -> f64
+    (if (fx= j (len c)) sum
       (let ((x (f64-vec-ref c j)) (l (at lo j)) (u (at hi j)))
         (cond
-          ((f64= x 0.0) (lattice? c flags lo hi (fx+ j 1) sum))
+          ((f64= x 0.0) (lattice-envelope c flags lo hi (fx+ j 1) sum))
           ((and (fx= (at flags j) 1) (not (null l)) (not (null u)) (f64< (n/abs x) 4503599627370496.0)
              (f64< (n/abs l) 4503599627370496.0) (f64< (n/abs u) 4503599627370496.0)
              (let ((k (f64->int x))) (and (fixnump k) (f64= x (f64 k)))))
            (let ((next (f64+ sum (f64* (n/abs x) (n/max-f (n/abs l) (n/abs u))))))
-             (and (f64< next 1125899906842624.0) (lattice? c flags lo hi (fx+ j 1) next))))
-          (t nil)))))
+             (if (f64< next 1125899906842624.0) (lattice-envelope c flags lo hi (fx+ j 1) next) -1.0)))
+          (t -1.0)))))
 
   ;; Precomputes scales and objective integrality after the API has checked every vector shape.
   (def build-model ((a f64-vec) (b f64-vec) (c f64-vec) (integer u8-vec) (w i64)
                     (lo (vec (? f64))) (hi (vec (? f64)))) -> Model
-    (make-model a b c integer w (denominators a b (f64-vec-make (len b) 1.0) w 0 0)
-      (row-flags a integer (u8-vec-make (len b) 0) 0) (lattice? c integer lo hi 0 0.0)))
+    (let ((env (lattice-envelope c integer lo hi 0 0.0)))
+      (make-model a b c integer w (denominators a b (f64-vec-make (len b) 1.0) w 0 0)
+        (row-flags a integer (u8-vec-make (len b) 0) 0) (not (f64< env 0.0)) (if (f64< env 0.0) 0.0 env))))
 
   ;; Division rather than a reciprocal supports finite subnormal denominators.
   (def- scaled ((x f64) (by f64)) -> f64
@@ -315,13 +316,17 @@
           (well-formed-point? m x (fx+ j 1))))))
 
   ;; Publishes an LP point with its original objective, rejecting gaps widened by shift cancellation.
+  ;; Integer-lattice relaxations keep sound dual lower bounds up to min(0.25, 1e-9 * max(1, c-scale)) when exact snapping certifies leaves.
   (def- point ((m Model) (box Bounds) (solution f64-vec) (gap f64) (ray bool)) -> Probe
     (let* ((x (translate m box solution (f64-vec-make (model-width m) 0.0) 0 nil))
            (cx (if ray 0.0 (f64-vec-dot (model-c m) x)))
-           (v (if ray 0.0 (f64- cx gap))))
+           (v (if ray 0.0 (f64- cx gap)))
+           (lim (f64* 1e-9 (n/max-f 1.0 (n/abs cx))))
+           (lat-ok (and (model-lattice m) (not (f64> gap 0.25))
+                        (not (f64> gap (f64* 1e-9 (n/max-f 1.0 (model-c-scale m))))))))
       (cond
         ((not (and (n/finite? v) (well-formed-point? m x 0))) (Bad "milp: unusable LP point"))
-        ((and (not ray) (f64> gap (f64* 1e-9 (n/max-f 1.0 (n/abs cx))))) (Bad "milp: LP primal-dual gap"))
+        ((and (not ray) (f64> gap lim) (not lat-ok)) (Bad "milp: LP primal-dual gap"))
         (t (Pending x v ray)))))
 
   ;; A ray must stay inside every original box face for all nonnegative step sizes.
