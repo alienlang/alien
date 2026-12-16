@@ -11,6 +11,7 @@
 (import webp_transform :as wt)
 (import webp_lossless :as webp)
 (import webp_encode :as we)
+(import webp_encode_p0 :as wep)
 (import webp_encode_huff :as weh)
 (import media_decode :as md)
 (import media_frame :as mf)
@@ -1999,7 +2000,17 @@
       (mk-m2g-pal180! (fx+ i 1) n
                       (u8-vec-set-u32 out (fxshl i 2) (fxor 4278190080 (fxor r (fxor (fxshl g 8) (fxshl b 16)))))))))
 
-;; Encodes im at preset 0 and checks exact decoded RGBA round-trip.
+;; Compares two RGBA8 u8-vecs pixel-by-pixel, requiring alpha==0 pixels in src to decode as [0,0,0,0].
+(def- rgba-eq-nonexact? ((dec u8-vec) (src u8-vec) (o i64) (end i64)) -> bool
+  (if (fx>= o end)
+    t
+    (let* ((sp (u8-vec-u32-at src o))
+           (want (if (fx= (fxand sp 4278190080) 0) 0 sp)))
+      (if (fx= (u8-vec-u32-at dec o) want)
+        (rgba-eq-nonexact? dec src (fx+ o 4) end)
+        nil))))
+
+;; Encodes im at preset 0 and checks decoded RGBA round-trip (zeroing RGB where alpha==0 when exact is nil).
 (def- m2g-rt-ok? ((im img/Image) (pal bool) (exact bool)) -> bool
   (let* ((lim (c/codec-default-limits))
          (opts (webp/webp-encode-opts 0 pal exact 0 0)))
@@ -2011,8 +2022,153 @@
          ((res/Ok dec)
           (if exact
             (img/image-equal? dec im)
-            (and (fx= (img/image-width dec) (img/image-width im))
-                 (fx= (img/image-height dec) (img/image-height im))))))))))
+            (let ((db (img/image-bytes dec)) (sb (img/image-bytes im)))
+              (and (fx= (img/image-width dec) (img/image-width im))
+                   (fx= (img/image-height dec) (img/image-height im))
+                   (fx= (img/image-channels dec) 4)
+                   (fx= (u8-vec-len db) (u8-vec-len sb))
+                   (rgba-eq-nonexact? db sb 0 (u8-vec-len sb)))))))))))
+
+;; Fills a 5x3300 RGBA8 image with alpha rows alternating 0 and 128 and RGB depending only on x (MEDIUM-1 bit-31 hash test).
+(def- mk-m2g-alt-alpha5! ((i i64) (n i64) (out !u8-vec)) -> u8-vec
+  (if (fx>= i n)
+    out
+    (let* ((x (fxmod i 5))
+           (y (fx/ i 5))
+           (r (fxand (fx* x 53) 255))
+           (g (fxand (fx* x 97) 255))
+           (b (fxand (fx* x 131) 255))
+           (a (if (fx= (fxand y 1) 0) 0 128))
+           (px (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl a 24))))))
+      (mk-m2g-alt-alpha5! (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) px)))))
+
+;; Verifies alpha LZ77 folds bit 31 into hash & tag so ESC=-2147483648 does not collide with 0 (<= 160 B, exact round-trip).
+(def- check-m2g-alpha-hash-bit31 () -> bool
+  (let* ((im (ok (img/image-make 5 3300 4 8 (mk-m2g-alt-alpha5! 0 16500 (u8-vec-make 66000 0)))))
+         (lim (c/codec-default-limits))
+         (opts (webp/webp-encode-opts 0 nil t 0 0)))
+    (match (webp/webp-lossless-encode-with-opts im opts lim)
+      ((res/Err _) nil)
+      ((res/Ok wp)
+       (and (fx<= (len wp) 160)
+            (match (webp/webp-lossless-decode wp)
+              ((res/Err _) nil)
+              ((res/Ok dec) (img/image-equal? dec im))))))))
+
+;; Verifies emit-{op,alpha}-exact-sb validate all bounds before exact-stream-bytes and packed emitters guard nb in [0..31].
+(def- check-m2g-exact-sb-guards () -> bool
+  (let* ((bw (weh/bitw-new 1024))
+         (bw-bad (weh/bitw-put (weh/bitw-put (weh/bitw-new 1) 1 31) 1 31))
+         (h-ok (i32-vec-make 1344 0))
+         (h-short (i32-vec-make 100 0))
+         (h-neg (i32-vec-set (i32-vec-make 1344 0) 0 -1000))
+         (tok (i32-vec-make 4 0))
+         (gc (weh/make-groupcodes (i32-vec-make 280 1) (i32-vec-make 256 1)
+                                  (i32-vec-make 256 1) (i32-vec-make 256 1) (i32-vec-make 40 1)))
+         (gc-bad-a (weh/make-groupcodes (i32-vec-make 280 1) (i32-vec-make 256 1)
+                                        (i32-vec-make 256 1) (i32-vec-make 10 1) (i32-vec-make 40 1))))
+    (and (equal (weh/emit-op-exact-sb bw h-short 0 tok 4 gc 1024) "")
+         (equal (weh/emit-alpha-exact-sb bw h-short 0 tok 4 gc 1024) "")
+         (equal (weh/emit-op-exact-sb bw h-ok -1 tok 4 gc 1024) "")
+         (equal (weh/emit-alpha-exact-sb bw h-ok -1 tok 4 gc 1024) "")
+         (equal (weh/emit-op-exact-sb bw h-ok 100 tok 4 gc 1024) "")
+         (equal (weh/emit-alpha-exact-sb bw h-ok 100 tok 4 gc 1024) "")
+         (equal (weh/emit-op-exact-sb bw h-ok 0 tok 4 gc-bad-a 1024) "")
+         (equal (weh/emit-alpha-exact-sb bw h-ok 0 tok 4 gc-bad-a 1024) "")
+         (equal (weh/emit-op-exact-sb bw h-ok 0 tok 4 gc -1) "")
+         (equal (weh/emit-alpha-exact-sb bw h-ok 0 tok 4 gc -1) "")
+         (equal (weh/emit-op-exact-sb bw-bad h-ok 0 tok 4 gc 1024) "")
+         (equal (weh/emit-alpha-exact-sb bw-bad h-ok 0 tok 4 gc 1024) "")
+         (equal (weh/emit-op-exact-sb bw h-neg 0 tok 4 gc 1024) "")
+         (equal (weh/emit-alpha-exact-sb bw h-neg 0 tok 4 gc 1024) "")
+         (equal (weh/emit-tokens-op-packed-sb (strbuf-new 64) 0 1024 0 -1 tok 4 gc) "")
+         (equal (weh/emit-tokens-op-packed-sb (strbuf-new 64) 0 1024 0 32 tok 4 gc) "")
+         (equal (weh/emit-tokens-alpha-packed-sb (strbuf-new 64) 0 1024 0 -1 tok 4 gc) "")
+         (equal (weh/emit-tokens-alpha-packed-sb (strbuf-new 64) 0 1024 0 32 tok 4 gc) ""))))
+
+;; Builds a 128x130 image where Mode 1 wins on every tile and odd pixels have RGB=L.RGB, A=L.A^128 (forced nt == -2 overflow).
+(def- mk-m2g-esc-overflow! ((w i64) (i i64) (n i64) (lr i64) (lg i64) (lb i64) (la i64)
+                            (s i64) (out !u8-vec)) -> u8-vec
+  (if (fx>= i n)
+    out
+    (let* ((x (fxmod i w))
+           (y (fx/ i w))
+           (s1 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+           (r (cond
+                ((fx= x 0) (fxand (fx* y 97) 255))
+                ((fx= (fxand x 1) 1) lr)
+                (t (fxand (fx+ lr (fx+ 1 (fxand (fxshr s1 16) 7))) 255))))
+           (g (cond
+                ((fx= x 0) (fxand (fx* y 53) 255))
+                ((fx= (fxand x 1) 1) lg)
+                (t (fxand (fx+ lg (fx+ 1 (fxand (fxshr s1 19) 7))) 255))))
+           (b (cond
+                ((fx= x 0) (fxand (fx* y 131) 255))
+                ((fx= (fxand x 1) 1) lb)
+                (t (fxand (fx+ lb (fx+ 1 (fxand (fxshr s1 22) 7))) 255))))
+           (a (cond
+                ((fx= x 0) 0)
+                ((fx= (fxand x 1) 1) (fxxor la 128))
+                (t la)))
+           (px (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl a 24))))))
+      (mk-m2g-esc-overflow! w (fx+ i 1) n r g b a s1 (u8-vec-set-u32 out (fxshl i 2) px)))))
+
+;; Verifies aborted fused alpha LZ77 (nt == -2) debits its work before run-lz77-p0 fallback (MEDIUM-3).
+(def- check-m2g-esc-overflow-budget () -> bool
+  (let* ((n 16640)
+         (im (ok (img/image-make 128 130 4 8 (mk-m2g-esc-overflow! 128 0 n 0 0 0 0 29 (u8-vec-make 66560 0)))))
+         (lim (c/codec-default-limits))
+         (tight (webp/webp-lossless-encode-with-opts im (webp/webp-encode-opts 0 nil t 0 (fx* 18 n)) lim))
+         (full (webp/webp-lossless-encode-with-opts im (webp/webp-encode-opts 0 nil t 0 0) lim)))
+    (and (match tight
+           ((res/Err e) (equal e "webp: encode work budget exceeded"))
+           ((res/Ok _) nil))
+         (match full
+           ((res/Err _) nil)
+           ((res/Ok wp)
+            (match (webp/webp-lossless-decode wp)
+              ((res/Err _) nil)
+              ((res/Ok dec) (img/image-equal? dec im))))))))
+
+;; Fills a 128x128 RGBA8 image placing colliding palette colors cols[0..k) at strided sample offsets (MEDIUM-4).
+(def- fill-m2g-collide-pal! ((cols (vec i64)) (k i64) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+  (if (fx>= i n)
+    out
+    (let* ((ci (if (fx< k 256)
+                 (if (and (fx= (fxand i 31) 0) (fx< (fxshr i 5) k)) (fxshr i 5) 0)
+                 (fxand (fxshr i 5) 255)))
+           (px (argb->rgba-u32 (at cols ci))))
+      (fill-m2g-collide-pal! cols k (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) px)))))
+
+;; Verifies pal-strided-ok? bounds/debits hash-collision probes and pal-scan-go! run-cache matches uncached pal-loop (MEDIUM-4 + LOW-1).
+(def- check-m2g-pal-strided-and-runcache () -> bool
+  (let* ((cols (apply vec (find-fib-colliding 0 1 256 nil)))
+         (n 16384)
+         (im256 (ok (img/image-make 128 128 4 8 (fill-m2g-collide-pal! cols 256 0 n (u8-vec-make 65536 0)))))
+         (im65 (ok (img/image-make 128 128 4 8 (fill-m2g-collide-pal! cols 65 0 n (u8-vec-make 65536 0)))))
+         (lim (c/codec-default-limits))
+         (tight1 (webp/webp-lossless-encode-with-opts im256 (webp/webp-encode-opts 0 t t 0 (fx+ (fxshl n 1) 1500)) lim))
+         (tight2 (webp/webp-lossless-encode-with-opts im256 (webp/webp-encode-opts 0 t t 0 (fx+ (fxshl n 1) 2048)) lim))
+         (ok256 (m2g-rt-ok? im256 t t))
+         (ok65 (m2g-rt-ok? im65 t t))
+         ;; LOW-1 direct pal-loop parity: [ff000001, ff0003d2, ff0007a4, ff0007a4], max-p=7, rem=8 -> count=0, rem=1.
+         (raw4 (u8-vec-set-u32
+                 (u8-vec-set-u32
+                   (u8-vec-set-u32
+                     (u8-vec-set-u32 (u8-vec-make 16 0) 0 4278190081)
+                     4 4278191058)
+                   8 4278192036)
+                 12 4278192036))
+         (pr4 (wep/pal-loop raw4 t 0 4 0 7 (i64-vec-make 1024 0) (i32-vec-make 256 0) (u8-vec-make 4 0) 0 8)))
+    (and (match tight1
+           ((res/Err e) (equal e "webp: encode work budget exceeded"))
+           ((res/Ok _) nil))
+         (match tight2
+           ((res/Err e) (equal e "webp: encode work budget exceeded"))
+           ((res/Ok _) nil))
+         ok256 ok65
+         (fx= (wep/palres-count pr4) 0)
+         (fx= (wep/palres-rem pr4) 1))))
 
 ;; Verifies Wave M2G VP8L Preset-0 fast-path regressions: opaque/alpha fused raw paths, rgb12 2-pixel emitter,
 ;; adversarial ESC=-2147483648 fallback & bounds checks, palette run cache, bundle-pal-1!, and odd dimensions.
@@ -2043,6 +2199,10 @@
          (m2g-rt-ok? im-pal t t)
          (m2g-rt-ok? im-1x17 t t)
          (m2g-rt-ok? im-17x1 t t)
+         (check-m2g-alpha-hash-bit31)
+         (check-m2g-exact-sb-guards)
+         (check-m2g-esc-overflow-budget)
+         (check-m2g-pal-strided-and-runcache)
          ok-esc ok-trunc ok-neg)))
 
 ;; Runs all self-contained cases with a deterministic encoder-byte digest for target parity.

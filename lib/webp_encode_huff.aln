@@ -814,7 +814,8 @@
                                  (tok i32-vec) (ntok i64) (gc GroupCodes)) -> str
     (if (and (fx>= (i32-vec-len (groupcodes-g gc)) 280) (fx>= (i32-vec-len (groupcodes-r gc)) 256)
              (fx>= (i32-vec-len (groupcodes-b gc)) 256) (fx>= (i32-vec-len (groupcodes-d gc)) 40)
-             (fx>= ntok 0) (fx<= ntok (i32-vec-len tok)) (fx>= wr 0) (fx>= cap 0))
+             (fx>= ntok 0) (fx<= ntok (i32-vec-len tok)) (fx>= wr 0) (fx>= cap 0)
+             (fx>= nb 0) (fx<= nb 31))
       (let* ((avail (fxshr (fx- (fx- cap 16) wr) 3))
              (use-fast (and (fx>= ntok 4096) (fx<= ntok avail)))
              (ctab (pack-ctab-noa gc use-fast nil)))
@@ -857,7 +858,8 @@
     (if (and (fx>= (i32-vec-len (groupcodes-g gc)) 280) (fx>= (i32-vec-len (groupcodes-r gc)) 256)
              (fx>= (i32-vec-len (groupcodes-b gc)) 256) (fx>= (i32-vec-len (groupcodes-a gc)) 256)
              (fx>= (i32-vec-len (groupcodes-d gc)) 40)
-             (fx>= ntok 0) (fx<= ntok (i32-vec-len tok)) (fx>= wr 0) (fx>= cap 0))
+             (fx>= ntok 0) (fx<= ntok (i32-vec-len tok)) (fx>= wr 0) (fx>= cap 0)
+             (fx>= nb 0) (fx<= nb 31))
       (let* ((ctab (pack-ctab-noa gc t t))
              (avail (fxshr (fx- (fx- cap 16) wr) 3)))
         (if (and (fx<= ntok avail) (fx>= (i32-vec-len ctab) 5184))
@@ -980,16 +982,21 @@
   ;; Builds exact-sized !strbuf from bw + (hist, gc) and streams opaque packed tokens with zero realloc or cap checks.
   (def emit-op-exact-sb ((bw BitW) (hist i32-vec) (hoff i64) (tok i32-vec) (ntok i64)
                          (gc GroupCodes) (cap i64)) -> str
-    (let* ((wr (bitw-written bw)) (nb (bitw-nb bw))
-           (exact-b (exact-stream-bytes hist hoff gc wr nb)))
-      (if (or (fx< wr 0) (fx> exact-b cap) (fx< ntok 0) (fx> ntok (i32-vec-len tok))
-              (fx< (i32-vec-len (groupcodes-g gc)) 280) (fx< (i32-vec-len (groupcodes-r gc)) 256)
-              (fx< (i32-vec-len (groupcodes-b gc)) 256) (fx< (i32-vec-len (groupcodes-d gc)) 40))
-        ""
-        (let* ((ctab (pack-ctab-noa gc t nil))
-               ((sb !strbuf) (bitw-to-strbuf bw (fx+ exact-b 8)))
-               (s (strbuf-to-str (emit-tok-op-exact sb (bitw-bb bw) nb tok ctab 0 ntok))))
-          (if (fx> (len s) cap) "" s)))))
+    (let ((wr (bitw-written bw)) (nb (bitw-nb bw)))
+      (if (and (fx>= wr 0) (fx>= nb 0) (fx<= nb 31) (fx>= cap 0)
+               (fx>= hoff 0) (fx<= hoff (fx- (i32-vec-len hist) 1344))
+               (fx>= ntok 0) (fx<= ntok (i32-vec-len tok))
+               (fx>= (i32-vec-len (groupcodes-g gc)) 280) (fx>= (i32-vec-len (groupcodes-r gc)) 256)
+               (fx>= (i32-vec-len (groupcodes-b gc)) 256) (fx>= (i32-vec-len (groupcodes-a gc)) 256)
+               (fx>= (i32-vec-len (groupcodes-d gc)) 40))
+        (let ((exact-b (exact-stream-bytes hist hoff gc wr nb)))
+          (if (and (fx>= exact-b wr) (fx<= exact-b cap))
+            (let* ((ctab (pack-ctab-noa gc t nil))
+                   ((sb !strbuf) (bitw-to-strbuf bw (fx+ exact-b 8)))
+                   (s (strbuf-to-str (emit-tok-op-exact sb (bitw-bb bw) nb tok ctab 0 ntok))))
+              (if (fx> (len s) cap) "" s))
+            ""))
+        "")))
 
   ;; 7-parameter loop-invariant ESC-encoded alpha token emitter (hoisted tok + ctab BCE, 2-pixel batched rgb12 LUT).
   (def- emit-tok-alpha-exact ((out !strbuf) (bb i64) (nb i64) (tok i32-vec) (ctab i32-vec) (i i64) (ntok i64)) -> !strbuf
@@ -1095,17 +1102,21 @@
   ;; Builds exact-sized !strbuf from bw + (hist, gc) and streams ESC-encoded alpha tokens with zero realloc or cap checks.
   (def emit-alpha-exact-sb ((bw BitW) (hist i32-vec) (hoff i64) (tok i32-vec) (ntok i64)
                             (gc GroupCodes) (cap i64)) -> str
-    (let* ((wr (bitw-written bw)) (nb (bitw-nb bw))
-           (exact-b (exact-stream-bytes hist hoff gc wr nb)))
-      (if (or (fx< wr 0) (fx> exact-b cap) (fx< ntok 0) (fx> ntok (i32-vec-len tok))
-              (fx< (i32-vec-len (groupcodes-g gc)) 280) (fx< (i32-vec-len (groupcodes-r gc)) 256)
-              (fx< (i32-vec-len (groupcodes-b gc)) 256) (fx< (i32-vec-len (groupcodes-a gc)) 256)
-              (fx< (i32-vec-len (groupcodes-d gc)) 40))
-        ""
-        (let* ((ctab (pack-ctab-noa gc t t))
-               ((sb !strbuf) (bitw-to-strbuf bw (fx+ exact-b 8)))
-               (s (strbuf-to-str (emit-tok-alpha-exact sb (bitw-bb bw) nb tok ctab 0 ntok))))
-          (if (fx> (len s) cap) "" s)))))
+    (let ((wr (bitw-written bw)) (nb (bitw-nb bw)))
+      (if (and (fx>= wr 0) (fx>= nb 0) (fx<= nb 31) (fx>= cap 0)
+               (fx>= hoff 0) (fx<= hoff (fx- (i32-vec-len hist) 1344))
+               (fx>= ntok 0) (fx<= ntok (i32-vec-len tok))
+               (fx>= (i32-vec-len (groupcodes-g gc)) 280) (fx>= (i32-vec-len (groupcodes-r gc)) 256)
+               (fx>= (i32-vec-len (groupcodes-b gc)) 256) (fx>= (i32-vec-len (groupcodes-a gc)) 256)
+               (fx>= (i32-vec-len (groupcodes-d gc)) 40))
+        (let ((exact-b (exact-stream-bytes hist hoff gc wr nb)))
+          (if (and (fx>= exact-b wr) (fx<= exact-b cap))
+            (let* ((ctab (pack-ctab-noa gc t t))
+                   ((sb !strbuf) (bitw-to-strbuf bw (fx+ exact-b 8)))
+                   (s (strbuf-to-str (emit-tok-alpha-exact sb (bitw-bb bw) nb tok ctab 0 ntok))))
+              (if (fx> (len s) cap) "" s))
+            ""))
+        "")))
 
   ;; Tight self-tail-recursive single-group token emitter streaming directly into !strbuf.
   ;; Refines code tables to i32-vec for LUT BCE and dispatches opaque constant-alpha streams to emit-tok-s1-noa.
